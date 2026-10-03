@@ -9,4 +9,4 @@ Generic GPU/platform layer for Zig on the standard `webgpu.h`. It knows nothing 
 - **Floating origin:** draw items keep f64 origins, and f32 is produced only at upload, as item origin − camera origin.
 - **Shaders:** WGSL only.
 
-Its first consumer is [mapper](../mapper). The design context is `/mnt/c/dev/csharp/sketches/DITest/docs/design/map-and-sync.md`. Work is tracked with `trk` (`trk next`).
+Its first consumer is [mapper](../mapper). Embedded in A2; design context is [map-and-sync.md](../../docs/design/map-and-sync.md), and work is tracked in A2's tracker.
