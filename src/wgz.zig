@@ -1,5 +1,6 @@
 //! wgz: generic Zig GPU/platform layer over the standard `webgpu.h`.
 const std = @import("std");
+const builtin = @import("builtin");
 
 /// Thin idiomatic API (devices, buffers, textures, pipelines, command encoding).
 pub const gpu = @import("gpu.zig");
@@ -10,6 +11,18 @@ pub const origin = @import("origin.zig");
 /// Surface-less device and readback helpers for tests and offline rendering (native only).
 pub const headless = if (gpu.is_wasm) struct {} else @import("headless.zig");
 
+/// Pointer events, metrics and the thread-safe input queue (platform-neutral).
+pub const input = @import("input.zig");
+
+/// Threading primitives (bounded queue, spin lock) shared by input and the frame loop.
+pub const sync = @import("sync.zig");
+
+/// Presentable window surface: configure, acquire, present (native only).
+pub const surface = if (gpu.is_wasm) struct {} else @import("surface.zig");
+
+/// Win32 child-window surface with WM_POINTER input (Windows only).
+pub const win32 = if (builtin.os.tag == .windows) @import("surface_win32.zig") else struct {};
+
 /// Raw translated `webgpu.h` (plus wgpu-native's `wgpu.h` on native targets).
 pub const c = gpu.c;
 
@@ -17,4 +30,7 @@ test {
     std.testing.refAllDecls(gpu);
     _ = @import("origin.zig");
     _ = @import("gpu_tests.zig");
+    _ = input;
+    _ = sync;
+    if (builtin.os.tag == .windows) _ = @import("surface_win32_tests.zig");
 }

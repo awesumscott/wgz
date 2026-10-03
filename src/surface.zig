@@ -1,0 +1,138 @@
+//! Presentable GPU surface over `webgpu.h` (native only). Platform backends (`surface_win32`)
+//! create one from a native window handle; configuration, acquire and present are shared.
+const std = @import("std");
+const gpu = @import("gpu.zig");
+const c = gpu.c;
+
+comptime {
+    if (gpu.is_wasm) @compileError("surface is native-only");
+}
+
+/// Presentation timing.
+pub const PresentMode = enum(u32) {
+    /// Vsync; always available.
+    fifo = c.WGPUPresentMode_Fifo,
+    fifo_relaxed = c.WGPUPresentMode_FifoRelaxed,
+    immediate = c.WGPUPresentMode_Immediate,
+    mailbox = c.WGPUPresentMode_Mailbox,
+};
+
+/// How a surface is configured.
+pub const Config = struct {
+    device: gpu.Device,
+    format: gpu.TextureFormat,
+    width: u32,
+    height: u32,
+    usage: gpu.TextureUsage = .{ .render_attachment = true },
+    present_mode: PresentMode = .fifo,
+};
+
+/// Result class of `Surface.acquire`.
+pub const AcquireStatus = enum {
+    /// Texture is usable.
+    ok,
+    /// Texture is usable but the surface no longer matches the window ideally; reconfigure soon.
+    suboptimal,
+    /// No frame yet (GPU busy or window occluded); skip this frame.
+    timeout,
+    /// Window size or properties changed; reconfigure and retry.
+    outdated,
+    /// Surface was lost; reconfigure (recreate if that keeps failing).
+    lost,
+    /// Unrecoverable for this frame (e.g. not configured, out of memory).
+    failed,
+};
+
+/// A texture acquired from the surface. Release with `Frame.deinit` after `Surface.present`.
+pub const Frame = struct {
+    status: AcquireStatus,
+    texture: ?gpu.Texture,
+
+    /// Drops the texture reference (no-op if none was returned).
+    pub fn deinit(self: Frame) void {
+        if (self.texture) |t| t.deinit();
+    }
+};
+
+/// A configurable, presentable window surface.
+pub const Surface = struct {
+    handle: @typeInfo(c.WGPUSurface).optional.child,
+
+    /// Wraps a Win32 window. `hinstance` is the module that owns the window class.
+    pub fn fromHwnd(instance: gpu.Instance, hinstance: ?*anyopaque, hwnd: *anyopaque) gpu.Error!Surface {
+        var src: c.WGPUSurfaceSourceWindowsHWND = .{
+            .chain = .{ .next = null, .sType = c.WGPUSType_SurfaceSourceWindowsHWND },
+            .hinstance = hinstance,
+            .hwnd = hwnd,
+        };
+        const desc: c.WGPUSurfaceDescriptor = .{ .nextInChain = &src.chain, .label = .{ .data = null, .length = std.math.maxInt(usize) } };
+        return .{ .handle = c.wgpuInstanceCreateSurface(instance.handle, &desc) orelse return error.CreateFailed };
+    }
+
+    /// Drops this reference.
+    pub fn deinit(self: Surface) void {
+        c.wgpuSurfaceRelease(self.handle);
+    }
+
+    /// A format the surface supports: bgra8_unorm or rgba8_unorm if offered, else the first listed.
+    pub fn preferredFormat(self: Surface, adapter: gpu.Adapter) ?gpu.TextureFormat {
+        var caps: c.WGPUSurfaceCapabilities = .{};
+        if (c.wgpuSurfaceGetCapabilities(self.handle, adapter.handle, &caps) != c.WGPUStatus_Success) return null;
+        defer c.wgpuSurfaceCapabilitiesFreeMembers(caps);
+        if (caps.formatCount == 0) return null;
+        const fmts = caps.formats[0..caps.formatCount];
+        for ([_]gpu.TextureFormat{ .bgra8_unorm, .rgba8_unorm }) |want| {
+            for (fmts) |f| if (f == @intFromEnum(want)) return want;
+        }
+        return @enumFromInt(fmts[0]);
+    }
+
+    /// Whether `mode` is supported with `adapter`.
+    pub fn supportsPresentMode(self: Surface, adapter: gpu.Adapter, mode: PresentMode) bool {
+        var caps: c.WGPUSurfaceCapabilities = .{};
+        if (c.wgpuSurfaceGetCapabilities(self.handle, adapter.handle, &caps) != c.WGPUStatus_Success) return false;
+        defer c.wgpuSurfaceCapabilitiesFreeMembers(caps);
+        for (caps.presentModes[0..caps.presentModeCount]) |m| if (m == @intFromEnum(mode)) return true;
+        return false;
+    }
+
+    /// (Re)configures the surface. Sizes must be non-zero.
+    pub fn configure(self: Surface, cfg: Config) void {
+        const cc: c.WGPUSurfaceConfiguration = .{
+            .device = cfg.device.handle,
+            .format = @intFromEnum(cfg.format),
+            .usage = @bitCast(cfg.usage),
+            .width = cfg.width,
+            .height = cfg.height,
+            .alphaMode = c.WGPUCompositeAlphaMode_Auto,
+            .presentMode = @intFromEnum(cfg.present_mode),
+        };
+        c.wgpuSurfaceConfigure(self.handle, &cc);
+    }
+
+    /// Drops the swapchain (e.g. while the window is zero-sized).
+    pub fn unconfigure(self: Surface) void {
+        c.wgpuSurfaceUnconfigure(self.handle);
+    }
+
+    /// Acquires the next texture to render to.
+    pub fn acquire(self: Surface) Frame {
+        var st: c.WGPUSurfaceTexture = .{};
+        c.wgpuSurfaceGetCurrentTexture(self.handle, &st);
+        const status: AcquireStatus = switch (st.status) {
+            c.WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal => .ok,
+            c.WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal => .suboptimal,
+            c.WGPUSurfaceGetCurrentTextureStatus_Timeout => .timeout,
+            c.WGPUSurfaceGetCurrentTextureStatus_Outdated => .outdated,
+            c.WGPUSurfaceGetCurrentTextureStatus_Lost => .lost,
+            else => .failed,
+        };
+        const tex: ?gpu.Texture = if (st.texture) |t| .{ .handle = t } else null;
+        return .{ .status = status, .texture = tex };
+    }
+
+    /// Presents the texture last returned by `acquire`.
+    pub fn present(self: Surface) void {
+        _ = c.wgpuSurfacePresent(self.handle);
+    }
+};

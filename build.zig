@@ -26,6 +26,20 @@ pub fn build(b: *std.Build) void {
     if (createWgz(b, win_target, optimize)) |wm| {
         const run_win = b.addRunArtifact(b.addTest(.{ .root_module = wm }));
         b.step("test-windows", "Cross-compile the tests for x86_64-windows and run them via WSL interop").dependOn(&run_win.step);
+
+        // Interactive Win32 demo: `zig build demo-win32 -- [seconds] [--inject]`.
+        const demo = b.addExecutable(.{
+            .name = "wgz_demo_win32",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/demo_win32.zig"),
+                .target = win_target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "wgz", .module = wm }},
+            }),
+        });
+        const run_demo = b.addRunArtifact(demo);
+        if (b.args) |args| run_demo.addArgs(args);
+        b.step("demo-win32", "Run the Win32 window demo (x86_64-windows via WSL interop)").dependOn(&run_demo.step);
     }
 
     // Zig side for wasm32-freestanding: compiles only, no wgpu-native.

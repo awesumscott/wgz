@@ -1,0 +1,459 @@
+//! Win32 child-window surface backend (Windows only).
+//!
+//! The host hands wgz a PARENT `HWND`. `ChildWindow` creates a child of it with wgz's own window
+//! class and WndProc, wraps it in a WebGPU surface, and forwards `WM_POINTER*` (and legacy mouse,
+//! when the process has not enabled mouse-in-pointer) into a thread-safe `InputQueue`, plus size
+//! and DPI changes as `Metrics`.
+//!
+//! Threading: a `ChildWindow` must be created, resized and destroyed on the thread that pumps the
+//! parent's messages (its WndProc runs there). Everything it exposes to other threads is atomic or
+//! queued: `input`, `size()` and `dpi()`. The GPU surface may be configured and presented from any
+//! one other thread (the render thread).
+//!
+//! The process's DPI awareness is the host's business; wgz never changes it.
+const std = @import("std");
+const builtin = @import("builtin");
+const input = @import("input.zig");
+const surface = @import("surface.zig");
+const gpu = @import("gpu.zig");
+
+comptime {
+    if (builtin.os.tag != .windows) @compileError("surface_win32 is Windows-only");
+}
+
+/// Opaque window handle.
+pub const HWND = *anyopaque;
+const HINSTANCE = *anyopaque;
+const WPARAM = usize;
+const LPARAM = isize;
+const LRESULT = isize;
+const WNDPROC = *const fn (HWND, u32, WPARAM, LPARAM) callconv(.winapi) LRESULT;
+
+const POINT = extern struct { x: i32, y: i32 };
+const RECT = extern struct { left: i32, top: i32, right: i32, bottom: i32 };
+
+const WNDCLASSEXW = extern struct {
+    cbSize: u32 = @sizeOf(WNDCLASSEXW),
+    style: u32 = 0,
+    lpfnWndProc: WNDPROC,
+    cbClsExtra: i32 = 0,
+    cbWndExtra: i32 = 0,
+    hInstance: ?HINSTANCE,
+    hIcon: ?*anyopaque = null,
+    hCursor: ?*anyopaque = null,
+    hbrBackground: ?*anyopaque = null,
+    lpszMenuName: ?[*:0]const u16 = null,
+    lpszClassName: [*:0]const u16,
+    hIconSm: ?*anyopaque = null,
+};
+
+const MSG = extern struct {
+    hwnd: ?HWND,
+    message: u32,
+    wParam: WPARAM,
+    lParam: LPARAM,
+    time: u32,
+    pt: POINT,
+    lPrivate: u32,
+};
+
+const POINTER_INFO = extern struct {
+    pointerType: u32,
+    pointerId: u32,
+    frameId: u32,
+    pointerFlags: u32,
+    sourceDevice: ?*anyopaque,
+    hwndTarget: ?*anyopaque,
+    ptPixelLocation: POINT,
+    ptHimetricLocation: POINT,
+    ptPixelLocationRaw: POINT,
+    ptHimetricLocationRaw: POINT,
+    dwTime: u32,
+    historyCount: u32,
+    InputData: i32,
+    dwKeyStates: u32,
+    PerformanceCount: u64,
+    ButtonChangeType: u32,
+};
+
+const POINTER_PEN_INFO = extern struct {
+    pointerInfo: POINTER_INFO,
+    penFlags: u32,
+    penMask: u32,
+    pressure: u32,
+    rotation: u32,
+    tiltX: i32,
+    tiltY: i32,
+};
+
+extern "kernel32" fn GetModuleHandleW(name: ?[*:0]const u16) callconv(.winapi) ?HINSTANCE;
+extern "kernel32" fn GetLastError() callconv(.winapi) u32;
+extern "user32" fn RegisterClassExW(*const WNDCLASSEXW) callconv(.winapi) u16;
+extern "user32" fn CreateWindowExW(ex: u32, class: [*:0]const u16, title: ?[*:0]const u16, style: u32, x: i32, y: i32, w: i32, h: i32, parent: ?HWND, menu: ?*anyopaque, inst: ?HINSTANCE, param: ?*anyopaque) callconv(.winapi) ?HWND;
+extern "user32" fn DestroyWindow(HWND) callconv(.winapi) i32;
+extern "user32" fn DefWindowProcW(HWND, u32, WPARAM, LPARAM) callconv(.winapi) LRESULT;
+extern "user32" fn SetWindowLongPtrW(HWND, i32, isize) callconv(.winapi) isize;
+extern "user32" fn GetWindowLongPtrW(HWND, i32) callconv(.winapi) isize;
+extern "user32" fn SetWindowPos(HWND, ?HWND, i32, i32, i32, i32, u32) callconv(.winapi) i32;
+extern "user32" fn GetClientRect(HWND, *RECT) callconv(.winapi) i32;
+extern "user32" fn ShowWindow(HWND, i32) callconv(.winapi) i32;
+extern "user32" fn PeekMessageW(*MSG, ?HWND, u32, u32, u32) callconv(.winapi) i32;
+extern "user32" fn TranslateMessage(*const MSG) callconv(.winapi) i32;
+extern "user32" fn DispatchMessageW(*const MSG) callconv(.winapi) LRESULT;
+extern "user32" fn PostQuitMessage(i32) callconv(.winapi) void;
+extern "user32" fn LoadCursorW(?HINSTANCE, usize) callconv(.winapi) ?*anyopaque;
+extern "user32" fn GetDpiForWindow(HWND) callconv(.winapi) u32;
+extern "user32" fn GetPointerInfo(u32, *POINTER_INFO) callconv(.winapi) i32;
+extern "user32" fn GetPointerPenInfo(u32, *POINTER_PEN_INFO) callconv(.winapi) i32;
+extern "user32" fn ScreenToClient(HWND, *POINT) callconv(.winapi) i32;
+extern "user32" fn EnableMouseInPointer(i32) callconv(.winapi) i32;
+extern "user32" fn SetCapture(HWND) callconv(.winapi) ?HWND;
+extern "user32" fn ReleaseCapture() callconv(.winapi) i32;
+extern "user32" fn AdjustWindowRectExForDpi(*RECT, u32, i32, u32, u32) callconv(.winapi) i32;
+extern "user32" fn SetProcessDpiAwarenessContext(isize) callconv(.winapi) i32;
+
+const WS_CHILD = 0x40000000;
+const WS_VISIBLE = 0x10000000;
+const WS_CLIPSIBLINGS = 0x04000000;
+const WS_CLIPCHILDREN = 0x02000000;
+const WS_OVERLAPPEDWINDOW = 0x00CF0000;
+const GWLP_USERDATA = -21;
+const SWP_NOZORDER = 0x0004;
+const SWP_NOACTIVATE = 0x0010;
+const SWP_NOMOVE = 0x0002;
+const SW_SHOW = 5;
+const PM_REMOVE = 1;
+const WM_NCCREATE = 0x0081;
+const WM_DESTROY = 0x0002;
+const WM_SIZE = 0x0005;
+const WM_ERASEBKGND = 0x0014;
+const WM_QUIT = 0x0012;
+const WM_DPICHANGED_AFTERPARENT = 0x02E3;
+const WM_DPICHANGED = 0x02E0;
+const ERROR_CLASS_ALREADY_EXISTS = 1410;
+const IDC_ARROW = 32512;
+const CW_USEDEFAULT: i32 = @bitCast(@as(u32, 0x80000000));
+
+fn lo(l: LPARAM) i32 {
+    return @as(i16, @truncate(l));
+}
+fn hi(l: LPARAM) i32 {
+    return @as(i16, @truncate(l >> 16));
+}
+fn registerClass(name: [*:0]const u16, proc: WNDPROC) bool {
+    const wc: WNDCLASSEXW = .{
+        .lpfnWndProc = proc,
+        .hInstance = GetModuleHandleW(null),
+        .hCursor = LoadCursorW(null, IDC_ARROW),
+        .lpszClassName = name,
+    };
+    if (RegisterClassExW(&wc) != 0) return true;
+    return GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
+}
+
+const child_class = std.unicode.utf8ToUtf16LeStringLiteral("WgzSurfaceWindow");
+const host_class = std.unicode.utf8ToUtf16LeStringLiteral("WgzHostWindow");
+
+/// Errors from window creation.
+pub const Error = error{ RegisterClassFailed, CreateWindowFailed };
+
+/// Called on the window thread whenever the client size or DPI changes.
+pub const MetricsHook = *const fn (ctx: ?*anyopaque, m: input.Metrics) void;
+
+/// Options for `ChildWindow.create`.
+pub const ChildOptions = struct {
+    x: i32 = 0,
+    y: i32 = 0,
+    width: u32 = 1,
+    height: u32 = 1,
+    /// Make the process deliver mouse as WM_POINTER (`EnableMouseInPointer`). This is process-wide and
+    /// disables legacy mouse messages for every window of the process, so it is off by default; the
+    /// legacy mouse path produces the same `PointerEvent`s (mouse id `input.legacy_mouse_id`).
+    mouse_in_pointer: bool = false,
+};
+
+/// A wgz-owned child window of a host-provided parent. Heap-allocated: the WndProc keeps a pointer to it.
+pub const ChildWindow = struct {
+    alloc: std.mem.Allocator,
+    hwnd: HWND,
+    hinstance: ?HINSTANCE,
+    /// Pointer and size/DPI events, drained by the host or engine from any thread.
+    input: input.InputQueue = .{},
+    width_: std.atomic.Value(u32),
+    height_: std.atomic.Value(u32),
+    dpi_: std.atomic.Value(u32),
+    hook: ?MetricsHook = null,
+    hook_ctx: ?*anyopaque = null,
+    legacy_buttons: input.Buttons = .{},
+
+    /// Creates the child inside `parent` (and shows it).
+    pub fn create(alloc: std.mem.Allocator, parent: HWND, opts: ChildOptions) (Error || std.mem.Allocator.Error)!*ChildWindow {
+        if (!registerClass(child_class, childProc)) return error.RegisterClassFailed;
+        if (opts.mouse_in_pointer) _ = EnableMouseInPointer(1);
+        const self = try alloc.create(ChildWindow);
+        errdefer alloc.destroy(self);
+        const hinst = GetModuleHandleW(null);
+        self.* = .{
+            .alloc = alloc,
+            .hwnd = undefined,
+            .hinstance = hinst,
+            .width_ = .init(opts.width),
+            .height_ = .init(opts.height),
+            .dpi_ = .init(96),
+        };
+        self.hwnd = CreateWindowExW(0, child_class, null, WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN, opts.x, opts.y, @intCast(opts.width), @intCast(opts.height), parent, null, hinst, self) orelse return error.CreateWindowFailed;
+        self.dpi_.store(GetDpiForWindow(self.hwnd), .release);
+        return self;
+    }
+
+    /// Destroys the window and frees this object. Window thread only.
+    pub fn destroy(self: *ChildWindow) void {
+        _ = DestroyWindow(self.hwnd);
+        self.alloc.destroy(self);
+    }
+
+    /// Sets the hook called (on the window thread, inside the WndProc) on size/DPI changes.
+    /// Set it right after `create`, on the window thread.
+    pub fn setMetricsHook(self: *ChildWindow, hook: ?MetricsHook, ctx: ?*anyopaque) void {
+        self.hook = hook;
+        self.hook_ctx = ctx;
+    }
+
+    /// Positions and sizes the child within its parent (physical pixels). Window thread.
+    pub fn setBounds(self: *ChildWindow, x: i32, y: i32, w: u32, h: u32) void {
+        _ = SetWindowPos(self.hwnd, null, x, y, @intCast(w), @intCast(h), SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+
+    /// Latest client size and DPI (safe from any thread).
+    pub fn metrics(self: *const ChildWindow) input.Metrics {
+        return .{ .width = self.width_.load(.acquire), .height = self.height_.load(.acquire), .dpi = self.dpi_.load(.acquire) };
+    }
+
+    /// Creates a WebGPU surface for this window.
+    pub fn createSurface(self: *const ChildWindow, instance: gpu.Instance) gpu.Error!surface.Surface {
+        return surface.Surface.fromHwnd(instance, self.hinstance, self.hwnd);
+    }
+
+    fn publish(self: *ChildWindow, m: input.Metrics) void {
+        self.width_.store(m.width, .release);
+        self.height_.store(m.height, .release);
+        self.dpi_.store(m.dpi, .release);
+        _ = self.input.push(.{ .metrics = m });
+        if (self.hook) |h| h(self.hook_ctx, m);
+    }
+
+    fn clientPoint(self: *ChildWindow, screen: POINT) POINT {
+        var p = screen;
+        _ = ScreenToClient(self.hwnd, &p);
+        return p;
+    }
+
+    fn pushPointer(self: *ChildWindow, ev: input.PointerEvent) void {
+        _ = self.input.push(.{ .pointer = ev });
+    }
+
+    fn onPointer(self: *ChildWindow, msg: u32, wparam: WPARAM, lparam: LPARAM) void {
+        const phase = input.phaseFromPointerMessage(msg) orelse return;
+        const id: u32 = @truncate(wparam & 0xFFFF);
+        var pi: POINTER_INFO = undefined;
+        if (GetPointerInfo(id, &pi) == 0) return;
+        const kind = input.kindFromWin(pi.pointerType);
+        const flags = pi.pointerFlags;
+        const buttons = input.buttonsFromPointerFlags(flags);
+        const in_contact = flags & input.pf.incontact != 0;
+        var ev: input.PointerEvent = .{ .id = id, .kind = kind, .phase = phase, .x = 0, .y = 0, .buttons = buttons, .in_contact = in_contact, .time_ms = pi.dwTime };
+        var pos = pi.ptPixelLocation;
+        if (phase == .wheel) {
+            // Wheel messages carry their own (screen) position and delta.
+            pos = .{ .x = lo(lparam), .y = hi(lparam) };
+            const delta = @as(f32, @floatFromInt(@as(i16, @truncate(@as(isize, @bitCast(wparam)) >> 16)))) / 120.0;
+            if (msg == input.wm.pointerhwheel) ev.wheel_x = delta else ev.wheel_y = delta;
+        } else {
+            ev.button = input.buttonFromChange(pi.ButtonChangeType);
+        }
+        const cp = self.clientPoint(pos);
+        ev.x = @floatFromInt(cp.x);
+        ev.y = @floatFromInt(cp.y);
+        ev.pressure = if (in_contact) 1.0 else 0.0;
+        if (kind == .pen) {
+            var pen: POINTER_PEN_INFO = undefined;
+            if (GetPointerPenInfo(id, &pen) != 0 and pen.penMask & 1 != 0) ev.pressure = @as(f32, @floatFromInt(pen.pressure)) / 1024.0;
+        }
+        if (kind == .mouse) {
+            if (phase == .down) _ = SetCapture(self.hwnd) else if (phase == .up and !buttons.any()) _ = ReleaseCapture();
+        }
+        if (phase == .cancel) ev.in_contact = false;
+        self.pushPointer(ev);
+    }
+
+    fn onLegacyMouse(self: *ChildWindow, msg: u32, wparam: WPARAM, lparam: LPARAM) void {
+        const w = input.wm;
+        var ev: input.PointerEvent = .{ .id = input.legacy_mouse_id, .kind = .mouse, .phase = .move, .x = @floatFromInt(lo(lparam)), .y = @floatFromInt(hi(lparam)) };
+        const was_any = self.legacy_buttons.any();
+        var buttons = input.buttonsFromMouseKeys(wparam);
+        switch (msg) {
+            w.mousemove => {},
+            w.lbuttondown, w.rbuttondown, w.mbuttondown, w.xbuttondown, w.lbuttonup, w.rbuttonup, w.mbuttonup, w.xbuttonup => {
+                const down = msg == w.lbuttondown or msg == w.rbuttondown or msg == w.mbuttondown or msg == w.xbuttondown;
+                ev.button = switch (msg) {
+                    w.lbuttondown, w.lbuttonup => .primary,
+                    w.rbuttondown, w.rbuttonup => .secondary,
+                    w.mbuttondown, w.mbuttonup => .middle,
+                    else => if ((wparam >> 16) & 1 != 0) .x1 else .x2,
+                };
+                // Keep our own state authoritative for the changed button.
+                switch (ev.button) {
+                    .primary => buttons.primary = down,
+                    .secondary => buttons.secondary = down,
+                    .middle => buttons.middle = down,
+                    .x1 => buttons.x1 = down,
+                    .x2 => buttons.x2 = down,
+                    .none => {},
+                }
+                if (down and !was_any) {
+                    ev.phase = .down;
+                    _ = SetCapture(self.hwnd);
+                } else if (!down and !buttons.any()) {
+                    ev.phase = .up;
+                    _ = ReleaseCapture();
+                }
+            },
+            w.mousewheel, w.mousehwheel => {
+                ev.phase = .wheel;
+                const delta = @as(f32, @floatFromInt(@as(i16, @truncate(@as(isize, @bitCast(wparam)) >> 16)))) / 120.0;
+                if (msg == w.mousehwheel) ev.wheel_x = delta else ev.wheel_y = delta;
+                // Wheel messages report screen coordinates.
+                const cp = self.clientPoint(.{ .x = lo(lparam), .y = hi(lparam) });
+                ev.x = @floatFromInt(cp.x);
+                ev.y = @floatFromInt(cp.y);
+            },
+            else => return,
+        }
+        self.legacy_buttons = buttons;
+        ev.buttons = buttons;
+        ev.in_contact = buttons.any();
+        ev.pressure = if (ev.in_contact) 1.0 else 0.0;
+        self.pushPointer(ev);
+    }
+};
+
+fn childProc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) callconv(.winapi) LRESULT {
+    if (msg == WM_NCCREATE) {
+        const cs: *const extern struct { param: ?*anyopaque } = @ptrCast(@alignCast(@as(*const anyopaque, @ptrFromInt(@as(usize, @bitCast(lparam))))));
+        _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, @bitCast(@intFromPtr(cs.param)));
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    const raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    if (raw == 0) return DefWindowProcW(hwnd, msg, wparam, lparam);
+    const self: *ChildWindow = @ptrFromInt(@as(usize, @bitCast(raw)));
+    switch (msg) {
+        WM_SIZE => {
+            self.publish(.{ .width = @as(u16, @truncate(@as(usize, @bitCast(lparam)))), .height = @as(u16, @truncate(@as(usize, @bitCast(lparam)) >> 16)), .dpi = GetDpiForWindow(hwnd) });
+            return 0;
+        },
+        WM_DPICHANGED_AFTERPARENT => {
+            const m = self.metrics();
+            self.publish(.{ .width = m.width, .height = m.height, .dpi = GetDpiForWindow(hwnd) });
+            return 0;
+        },
+        WM_ERASEBKGND => return 1,
+        input.wm.pointerupdate, input.wm.pointerdown, input.wm.pointerup, input.wm.pointerenter, input.wm.pointerleave, input.wm.pointercapturechanged, input.wm.pointerwheel, input.wm.pointerhwheel => {
+            self.onPointer(msg, wparam, lparam);
+            return 0;
+        },
+        input.wm.mousemove, input.wm.lbuttondown, input.wm.lbuttonup, input.wm.rbuttondown, input.wm.rbuttonup, input.wm.mbuttondown, input.wm.mbuttonup, input.wm.xbuttondown, input.wm.xbuttonup, input.wm.mousewheel, input.wm.mousehwheel => {
+            self.onLegacyMouse(msg, wparam, lparam);
+            return 0;
+        },
+        WM_DESTROY => {
+            _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            return 0;
+        },
+        else => return DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+/// A minimal top-level window that hosts one `ChildWindow` filling its client area. Useful for demos,
+/// tests and standalone use; real hosts (Uno's `Win32NativeWindow`) provide their own parent.
+pub const HostWindow = struct {
+    alloc: std.mem.Allocator,
+    hwnd: HWND,
+    child: ?*ChildWindow = null,
+    closed: bool = false,
+
+    /// Creates a top-level window with a client area of `width` x `height` physical pixels.
+    pub fn create(alloc: std.mem.Allocator, title: [*:0]const u16, width: u32, height: u32, visible: bool) (Error || std.mem.Allocator.Error)!*HostWindow {
+        if (!registerClass(host_class, hostProc)) return error.RegisterClassFailed;
+        const self = try alloc.create(HostWindow);
+        errdefer alloc.destroy(self);
+        self.* = .{ .alloc = alloc, .hwnd = undefined };
+        var r: RECT = .{ .left = 0, .top = 0, .right = @intCast(width), .bottom = @intCast(height) };
+        _ = AdjustWindowRectExForDpi(&r, WS_OVERLAPPEDWINDOW, 0, 0, 96);
+        self.hwnd = CreateWindowExW(0, host_class, title, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, null, null, GetModuleHandleW(null), self) orelse return error.CreateWindowFailed;
+        // The pre-window rect used 96 dpi; redo it at the monitor's real DPI.
+        self.resizeClient(width, height);
+        if (visible) _ = ShowWindow(self.hwnd, SW_SHOW);
+        return self;
+    }
+
+    /// Destroys the window (and its child) and frees this object.
+    pub fn destroy(self: *HostWindow) void {
+        if (!self.closed) _ = DestroyWindow(self.hwnd);
+        self.alloc.destroy(self);
+    }
+
+    /// Keeps `child` sized to this window's client area from now on.
+    pub fn attach(self: *HostWindow, child: *ChildWindow) void {
+        self.child = child;
+        var r: RECT = undefined;
+        _ = GetClientRect(self.hwnd, &r);
+        child.setBounds(0, 0, @intCast(r.right - r.left), @intCast(r.bottom - r.top));
+    }
+
+    /// Resizes the window so its client area is `width` x `height` physical pixels.
+    pub fn resizeClient(self: *HostWindow, width: u32, height: u32) void {
+        var r: RECT = .{ .left = 0, .top = 0, .right = @intCast(width), .bottom = @intCast(height) };
+        _ = AdjustWindowRectExForDpi(&r, WS_OVERLAPPEDWINDOW, 0, 0, GetDpiForWindow(self.hwnd));
+        _ = SetWindowPos(self.hwnd, null, 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+
+    /// Dispatches pending messages; returns false once the window has been closed.
+    pub fn pump(self: *HostWindow) bool {
+        var msg: MSG = undefined;
+        while (PeekMessageW(&msg, null, 0, 0, PM_REMOVE) != 0) {
+            if (msg.message == WM_QUIT) return false;
+            _ = TranslateMessage(&msg);
+            _ = DispatchMessageW(&msg);
+        }
+        return !self.closed;
+    }
+};
+
+fn hostProc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) callconv(.winapi) LRESULT {
+    if (msg == WM_NCCREATE) {
+        const cs: *const extern struct { param: ?*anyopaque } = @ptrCast(@alignCast(@as(*const anyopaque, @ptrFromInt(@as(usize, @bitCast(lparam))))));
+        _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, @bitCast(@intFromPtr(cs.param)));
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    const raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    if (raw == 0) return DefWindowProcW(hwnd, msg, wparam, lparam);
+    const self: *HostWindow = @ptrFromInt(@as(usize, @bitCast(raw)));
+    switch (msg) {
+        WM_SIZE => {
+            if (self.child) |ch| ch.setBounds(0, 0, @as(u16, @truncate(@as(usize, @bitCast(lparam)))), @as(u16, @truncate(@as(usize, @bitCast(lparam)) >> 16)));
+            return 0;
+        },
+        WM_DESTROY => {
+            self.closed = true;
+            _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            PostQuitMessage(0);
+            return 0;
+        },
+        else => return DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+/// Opts the process into per-monitor-v2 DPI awareness (host responsibility; here for demos and tests).
+pub fn setProcessPerMonitorDpiAware() void {
+    _ = SetProcessDpiAwarenessContext(-4);
+}

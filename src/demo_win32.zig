@@ -1,0 +1,183 @@
+//! `zig build demo-win32 [-- seconds [--inject]]`: top-level parent window + wgz child surface,
+//! cleared to an animated colour while pointer events are logged. With `--inject` the demo drives
+//! itself with synthetic touch and mouse input so the pointer path can be checked unattended.
+const std = @import("std");
+const wgz = @import("wgz");
+const gpu = wgz.gpu;
+const win32 = wgz.win32;
+const sync = wgz.sync;
+
+const POINT = extern struct { x: i32, y: i32 };
+const RECT = extern struct { left: i32, top: i32, right: i32, bottom: i32 };
+const POINTER_INFO = extern struct {
+    pointerType: u32,
+    pointerId: u32,
+    frameId: u32,
+    pointerFlags: u32,
+    sourceDevice: ?*anyopaque,
+    hwndTarget: ?*anyopaque,
+    ptPixelLocation: POINT,
+    ptHimetricLocation: POINT,
+    ptPixelLocationRaw: POINT,
+    ptHimetricLocationRaw: POINT,
+    dwTime: u32,
+    historyCount: u32,
+    InputData: i32,
+    dwKeyStates: u32,
+    PerformanceCount: u64,
+    ButtonChangeType: u32,
+};
+const POINTER_TOUCH_INFO = extern struct {
+    pointerInfo: POINTER_INFO,
+    touchFlags: u32,
+    touchMask: u32,
+    rcContact: RECT,
+    rcContactRaw: RECT,
+    orientation: u32,
+    pressure: u32,
+};
+extern "kernel32" fn GetLastError() callconv(.winapi) u32;
+extern "user32" fn ClientToScreen(win32.HWND, *POINT) callconv(.winapi) i32;
+extern "user32" fn SetCursorPos(i32, i32) callconv(.winapi) i32;
+extern "user32" fn mouse_event(u32, i32, i32, i32, usize) callconv(.winapi) void;
+
+const POINTER_TYPE_INFO = extern struct { type: u32, touchInfo: POINTER_TOUCH_INFO };
+extern "user32" fn CreateSyntheticPointerDevice(u32, u32, u32) callconv(.winapi) ?*anyopaque;
+extern "user32" fn InjectSyntheticPointerInput(?*anyopaque, [*]const POINTER_TYPE_INFO, u32) callconv(.winapi) i32;
+var touch_dev: ?*anyopaque = null;
+
+fn touch(id: u32, x: i32, y: i32, flags: u32) void {
+    var t = std.mem.zeroes(POINTER_TYPE_INFO);
+    t.type = 2;
+    t.touchInfo.pointerInfo.pointerType = 2;
+    t.touchInfo.pointerInfo.pointerId = id;
+    t.touchInfo.pointerInfo.pointerFlags = flags;
+    t.touchInfo.pointerInfo.ptPixelLocation = .{ .x = x, .y = y };
+    t.touchInfo.pointerInfo.ptPixelLocationRaw = .{ .x = x, .y = y };
+    t.touchInfo.touchMask = 1 | 2 | 4;
+    t.touchInfo.orientation = 90;
+    t.touchInfo.pressure = 512;
+    t.touchInfo.rcContact = .{ .left = x - 2, .top = y - 2, .right = x + 2, .bottom = y + 2 };
+    t.touchInfo.rcContactRaw = t.touchInfo.rcContact;
+    if (InjectSyntheticPointerInput(touch_dev, @ptrCast(&t), 1) == 0) std.debug.print("InjectSyntheticPointerInput failed, GetLastError={d}\n", .{GetLastError()});
+}
+
+/// Fires synthetic touch and mouse input at the centre of `child`, spread over a few frames.
+fn inject(child: *win32.ChildWindow, step: u32) void {
+    var p: POINT = .{ .x = @intCast(child.metrics().width / 2), .y = @intCast(child.metrics().height / 2) };
+    _ = ClientToScreen(child.hwnd, &p);
+    const DOWN = 0x1 | 0x2 | 0x4 | 0x10000;
+    const UPD = 0x2 | 0x4 | 0x20000;
+    const UP = 0x40000;
+    switch (step) {
+        0 => {
+            touch_dev = CreateSyntheticPointerDevice(2, 2, 3);
+            if (touch_dev == null) std.debug.print("CreateSyntheticPointerDevice failed, GetLastError={d}\n", .{GetLastError()});
+        },
+        1 => touch(0, p.x, p.y, DOWN),
+        2 => touch(0, p.x + 10, p.y + 5, UPD),
+        3 => touch(0, p.x + 20, p.y + 10, UP),
+        4 => _ = SetCursorPos(p.x, p.y),
+        5 => mouse_event(0x0002, 0, 0, 0, 0), // left down
+        6 => mouse_event(0x0001, 6, 3, 0, 0), // relative move
+        7 => mouse_event(0x0004, 0, 0, 0, 0), // left up
+        8 => mouse_event(0x0800, 0, 0, 120, 0), // wheel
+        else => {},
+    }
+}
+
+fn logEvent(ev: wgz.input.InputEvent) void {
+    switch (ev) {
+        .pointer => |e| std.debug.print("pointer id={d} {s} {s} at ({d:.0},{d:.0}) buttons={d} contact={} pressure={d:.2} wheel=({d:.1},{d:.1})\n", .{ e.id, @tagName(e.kind), @tagName(e.phase), e.x, e.y, @as(u8, @bitCast(e.buttons)), e.in_contact, e.pressure, e.wheel_x, e.wheel_y }),
+        .metrics => |m| std.debug.print("metrics {d}x{d} dpi={d}\n", .{ m.width, m.height, m.dpi }),
+    }
+}
+
+pub fn main(init: std.process.Init) !void {
+    const alloc = init.gpa;
+    var seconds: f64 = 4;
+    var do_inject = false;
+    var it = try init.minimal.args.iterateAllocator(alloc);
+    defer it.deinit();
+    _ = it.next();
+    while (it.next()) |a| {
+        if (std.mem.eql(u8, a, "--inject")) do_inject = true else seconds = std.fmt.parseFloat(f64, a) catch seconds;
+    }
+
+    win32.setProcessPerMonitorDpiAware();
+    const host = try win32.HostWindow.create(alloc, std.unicode.utf8ToUtf16LeStringLiteral("wgz demo-win32"), 800, 500, true);
+    defer host.destroy();
+    const child = try win32.ChildWindow.create(alloc, host.hwnd, .{ .width = 800, .height = 500 });
+    defer child.destroy();
+    host.attach(child);
+
+    const instance = try gpu.Instance.init();
+    defer instance.deinit();
+    const surf = try child.createSurface(instance);
+    defer surf.deinit();
+    const adapter = try instance.requestAdapter(.{ .backend_type = .d3d12 });
+    defer adapter.deinit();
+    const device = try adapter.requestDevice(instance, .{});
+    defer device.deinit();
+    const queue = device.queue();
+    defer queue.deinit();
+    const fmt = surf.preferredFormat(adapter) orelse return error.NoFormat;
+    std.debug.print("adapter: {s}, surface format {s}\n", .{ adapter.info().name(), @tagName(fmt) });
+
+    var cfg_w: u32 = 0;
+    var cfg_h: u32 = 0;
+    const start = sync.nowNs();
+    var frames: u32 = 0;
+    var inject_step: u32 = 0;
+    var next_inject = start + 1_200_000_000;
+    while (host.pump()) {
+        const now = sync.nowNs();
+        const t: f64 = @as(f64, @floatFromInt(now - start)) / 1e9;
+        if (t > seconds) {
+            std.debug.print("done: {d} frames in {d:.1}s\n", .{ frames, t });
+            break;
+        }
+        if (do_inject and now >= next_inject and inject_step < 10) {
+            inject(child, inject_step);
+            inject_step += 1;
+            next_inject = now + 150_000_000;
+        }
+        while (child.input.pop()) |ev| logEvent(ev);
+
+        const m = child.metrics();
+        if (m.width == 0 or m.height == 0) {
+            sync.sleepMs(16);
+            continue;
+        }
+        if (m.width != cfg_w or m.height != cfg_h) {
+            surf.configure(.{ .device = device, .format = fmt, .width = m.width, .height = m.height });
+            cfg_w = m.width;
+            cfg_h = m.height;
+        }
+        const frame = surf.acquire();
+        defer frame.deinit();
+        switch (frame.status) {
+            .ok, .suboptimal => {},
+            .outdated, .lost => {
+                cfg_w = 0;
+                continue;
+            },
+            else => continue,
+        }
+        const view = try frame.texture.?.createView(.{});
+        defer view.deinit();
+        const enc = try device.createCommandEncoder(null);
+        defer enc.deinit();
+        const r = 0.5 + 0.5 * @sin(t * 2.0);
+        const g = 0.5 + 0.5 * @sin(t * 2.0 + 2.1);
+        const b = 0.5 + 0.5 * @sin(t * 2.0 + 4.2);
+        const pass = try enc.beginRenderPass(.{ .color_attachments = &.{gpu.RenderPassColorAttachment.clear(view, .{ .r = r, .g = g, .b = b, .a = 1 })} });
+        pass.end();
+        pass.deinit();
+        const cb = try enc.finish();
+        defer cb.deinit();
+        queue.submit(&.{cb});
+        surf.present();
+        frames += 1;
+    }
+}
