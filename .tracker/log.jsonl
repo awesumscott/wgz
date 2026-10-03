@@ -1,0 +1,22 @@
+{"op":"add","id":"01M3ZRXMZ17SWGYZK2C0SPYQBV","title":"wgz: Zig API over webgpu.h, native (wgpu-native) + web (freestanding wasm + JS shim)","body":"Generic, A2-agnostic GPU/platform layer. Pinned Zig 0.16 and wgpu-native release; JS shim tracks the same webgpu.h revision. Design source: ~/.claude/plans/now-i-want-to-iterative-blum.md (A2 repo docs/design/map-and-sync.md once written).","tags":[],"short":"01M3ZRXMZ","ts":1790993945569}
+{"op":"arcDeclare","id":"01M3ZRXMZ17SWGYZK2C0SPYQBV","declared":true,"ts":1790993945574}
+{"op":"add","id":"01M3ZRXMZTJBXD19HPJQ1DH5MN","title":"Pin wgpu-native release and Zig version; build.zig skeleton with native + wasm32-freestanding targets","body":"Decide static GNU lib vs MSVC DLL on Windows.","tags":[],"short":"01M3ZRXMZT","ts":1790993945594}
+{"op":"in","task":"01M3ZRXMZTJBXD19HPJQ1DH5MN","arc":"01M3ZRXMZ17SWGYZK2C0SPYQBV","seq":1,"ts":1790993945598}
+{"op":"add","id":"01M3ZRXN0FKX3V5ZSREBN6PYZ8","title":"Zig webgpu.h bindings + thin API (device, buffers, textures incl. r32float/r8 storage, pipelines, compute)","body":"","tags":[],"short":"01M3ZRXN0","ts":1790993945615}
+{"op":"in","task":"01M3ZRXN0FKX3V5ZSREBN6PYZ8","arc":"01M3ZRXMZ17SWGYZK2C0SPYQBV","seq":2,"ts":1790993945619}
+{"op":"dep","from":"01M3ZRXN0FKX3V5ZSREBN6PYZ8","to":"01M3ZRXMZTJBXD19HPJQ1DH5MN","ts":1790993945628}
+{"op":"add","id":"01M3ZRXN1EMJNVH6972D6RZ06P","title":"Headless render-to-texture test harness (native, no surface)","body":"","tags":[],"short":"01M3ZRXN1","ts":1790993945646}
+{"op":"in","task":"01M3ZRXN1EMJNVH6972D6RZ06P","arc":"01M3ZRXMZ17SWGYZK2C0SPYQBV","seq":3,"ts":1790993945650}
+{"op":"dep","from":"01M3ZRXN1EMJNVH6972D6RZ06P","to":"01M3ZRXN0FKX3V5ZSREBN6PYZ8","ts":1790993945658}
+{"op":"add","id":"01M3ZRXN2AX7Z5HK7Y860JWW29","title":"Win32 HWND surface (child window, own WndProc, WM_POINTER input forwarding)","body":"","tags":[],"short":"01M3ZRXN2","ts":1790993945674}
+{"op":"in","task":"01M3ZRXN2AX7Z5HK7Y860JWW29","arc":"01M3ZRXMZ17SWGYZK2C0SPYQBV","seq":4,"ts":1790993945678}
+{"op":"dep","from":"01M3ZRXN2AX7Z5HK7Y860JWW29","to":"01M3ZRXN0FKX3V5ZSREBN6PYZ8","ts":1790993945686}
+{"op":"add","id":"01M3ZRXN353ZE6WPCBFV9DKHJ2","title":"Web: freestanding wasm build + hand-written JS WebGPU shim + canvas surface + rAF loop","body":"Async adapter/device init. Pointer events on canvas.","tags":[],"short":"01M3ZRXN3","ts":1790993945701}
+{"op":"in","task":"01M3ZRXN353ZE6WPCBFV9DKHJ2","arc":"01M3ZRXMZ17SWGYZK2C0SPYQBV","seq":5,"ts":1790993945704}
+{"op":"dep","from":"01M3ZRXN353ZE6WPCBFV9DKHJ2","to":"01M3ZRXN0FKX3V5ZSREBN6PYZ8","ts":1790993945711}
+{"op":"add","id":"01M3ZRXN3Z3EAX0QXFRKNACDA8","title":"Floating-origin upload helper (f64 item origin - camera origin -> f32)","body":"","tags":[],"short":"01M3ZRXN3Z","ts":1790993945727}
+{"op":"in","task":"01M3ZRXN3Z3EAX0QXFRKNACDA8","arc":"01M3ZRXMZ17SWGYZK2C0SPYQBV","seq":6,"ts":1790993945731}
+{"op":"dep","from":"01M3ZRXN3Z3EAX0QXFRKNACDA8","to":"01M3ZRXN0FKX3V5ZSREBN6PYZ8","ts":1790993945737}
+{"op":"add","id":"01M3ZRXN4P0WBN6TJET5KHXE0H","title":"Render-thread frame loop (desktop) with thread-safe command queue","body":"","tags":[],"short":"01M3ZRXN4","ts":1790993945750}
+{"op":"in","task":"01M3ZRXN4P0WBN6TJET5KHXE0H","arc":"01M3ZRXMZ17SWGYZK2C0SPYQBV","seq":7,"ts":1790993945753}
+{"op":"dep","from":"01M3ZRXN4P0WBN6TJET5KHXE0H","to":"01M3ZRXN2AX7Z5HK7Y860JWW29","ts":1790993945759}
