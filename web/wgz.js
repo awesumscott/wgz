@@ -22,7 +22,7 @@
 //    wants to do it from wasm.
 //  - Canvas: a `Surface` handle wraps the canvas's "webgpu" context. Presentation is implicit.
 //  - Frames/input: JS owns requestAnimationFrame and calls the exported `wgz_web_frame(ms)`;
-//    pointer events and canvas resizes go to `wgz_web_pointer` / `wgz_web_resize` (a wasm queue).
+//    pointer events, wheel and canvas resizes go to `wgz_web_pointer` / `wgz_web_wheel` / `wgz_web_resize` (a wasm queue).
 
 import { names, ids } from './wgz_enums.js';
 
@@ -902,6 +902,21 @@ export async function start(o) {
   };
   for (const t of Object.keys(PHASES)) canvas.addEventListener(t, onPointer);
 
+  // Wheel: DOM deltas (pixel 100 = 1 notch, line 3 = 1 notch, page = 1) become notches with the Win32
+  // sign (positive dy = away from the user = deltaY negated). preventDefault needs a non-passive
+  // listener, so the page does not scroll while the cursor is over the canvas.
+  const NOTCH = [100, 3, 1];
+  const onWheel = (e) => {
+    e.preventDefault();
+    const r = canvas.getBoundingClientRect();
+    const px = (e.clientX - r.left) * (canvas.width / r.width);
+    const py = (e.clientY - r.top) * (canvas.height / r.height);
+    const k = NOTCH[e.deltaMode] ?? 100;
+    x.wgz_web_wheel(px, py, e.deltaX / k, -e.deltaY / k, e.buttons, e.timeStamp);
+  };
+  canvas.addEventListener('wheel', onWheel, { passive: false });
+  canvas.style.touchAction = 'none'; // touch drags reach the pointer events instead of scrolling the page
+
   // Resize: canvas size or devicePixelRatio changes are applied at the start of the next frame.
   let pending = null;
   const ro = new ResizeObserver((entries) => {
@@ -946,6 +961,6 @@ export async function start(o) {
 
   return {
     adapter, device, canvas, exports: x, object: (hnd) => h.get(hnd),
-    stop() { stopped = true; cancelAnimationFrame(raf); ro.disconnect(); for (const t of Object.keys(PHASES)) canvas.removeEventListener(t, onPointer); },
+    stop() { stopped = true; cancelAnimationFrame(raf); ro.disconnect(); for (const t of Object.keys(PHASES)) canvas.removeEventListener(t, onPointer); canvas.removeEventListener('wheel', onWheel); },
   };
 }

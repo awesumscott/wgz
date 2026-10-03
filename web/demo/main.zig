@@ -90,6 +90,7 @@ pub fn frame(time_ms: f64) void {
             state.host.surface.configure(state.host.device, state.format, r.width, r.height);
             std.log.info("resize {d}x{d} dpr {d:.2}", .{ r.width, r.height, r.device_pixel_ratio });
         },
+        .wheel => |w| std.log.info("wheel ({d:.1}, {d:.1}) dx={d:.2} dy={d:.2}", .{ w.x, w.y, w.dx, w.dy }),
         .pointer => |p| {
             std.log.info("pointer {s} id={d} {s} ({d:.1}, {d:.1}) button={d} buttons={d} pressure={d:.2}", .{ @tagName(p.phase), p.pointer_id, @tagName(p.pointer_type), p.x, p.y, p.button, p.buttons, p.pressure });
             if (p.phase != .cancel and p.buttons != 0 or p.phase == .down) {
