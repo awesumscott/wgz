@@ -1,0 +1,19 @@
+.{
+    .name = .wgz,
+    .version = "0.0.0",
+    .dependencies = .{
+        .wgpu_linux_x86_64 = .{
+            .lazy = true,
+            .url = "https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip",
+            .hash = "N-V-__8AAAVLrgM9jWFLs7n4rHyodpjIYxtBBE1No8nK0pRz",
+        },
+        .wgpu_windows_x86_64_gnu = .{
+            .lazy = true,
+            .url = "https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-windows-x86_64-gnu-release.zip",
+            .hash = "N-V-__8AAIV6GgPzrhI9UgYVJuTvVgZIm4n3bPc6dMAOpPYl",
+        },
+    },
+    .fingerprint = 0x3493c2852520fa47,
+    .minimum_zig_version = "0.16.0",
+    .paths = .{ "build.zig", "build.zig.zon", "src", "README.md" },
+}
