@@ -787,8 +787,9 @@ function makeImports(h) {
 
 // Helpers that live on Host but need `ids`/enums; defined here to keep the class compact.
 Host.prototype.size64Param = function (b) { return b === -1n || BigInt.asUintN(64, b) === U64_MAX ? undefined : Number(b); };
+// Always a sequence: Chromium rejects an explicit `undefined` dynamicOffsets argument ("cannot be converted to a sequence").
 Host.prototype.dynOffsets = function (n, p) {
-  if (!n) return undefined;
+  if (!n) return [];
   const out = [];
   for (let i = 0; i < n; i++) out.push(this.u32(p + 4 * i));
   return out;
