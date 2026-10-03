@@ -1,0 +1,1276 @@
+//! Thin idiomatic Zig API over `webgpu.h` (WGSL only).
+//!
+//! Conventions:
+//! - Handle types (`Buffer`, `Texture`, ...) are small copyable values wrapping the C handle.
+//!   Ownership is explicit: whoever created a handle calls `deinit()` (drops one reference).
+//! - Enums and flag sets take their values from the translated header, so they cannot drift from
+//!   the pinned wgpu-native revision. Descriptor array elements (`BindGroupLayoutEntry`, ...) are
+//!   `extern` structs whose layout is asserted equal to the C ones, so slices pass straight through
+//!   with no allocation.
+//! - Everything funnels through `c.wgpu*` calls, so the same code runs against the native
+//!   library and against the JS shim's imports on wasm32. Functions that need wgpu-native
+//!   extensions (`poll`, blocking helpers) exist on native targets only.
+const std = @import("std");
+const builtin = @import("builtin");
+pub const c = @import("c");
+
+/// True when compiling for the browser (calls resolve to wasm imports).
+pub const is_wasm = builtin.cpu.arch == .wasm32;
+
+/// Errors surfaced by the thin API.
+pub const Error = error{
+    /// No adapter matched the request.
+    NoAdapter,
+    /// The device request failed.
+    NoDevice,
+    /// The implementation returned a null object.
+    CreateFailed,
+    /// Buffer mapping failed.
+    MapFailed,
+    /// A blocking helper gave up waiting.
+    Timeout,
+};
+
+// Spec-fixed sentinels. Defined here because the header's UINT*_MAX macros do not translate
+// on wasm32-freestanding (no libc stdint).
+const strlen_marker = std.math.maxInt(usize);
+const undefined_u32 = std.math.maxInt(u32);
+
+fn NonNull(comptime T: type) type {
+    return @typeInfo(T).optional.child;
+}
+
+fn sv(s: ?[]const u8) c.WGPUStringView {
+    if (s) |x| return .{ .data = x.ptr, .length = x.len };
+    return .{ .data = null, .length = strlen_marker };
+}
+
+fn svSlice(v: c.WGPUStringView) []const u8 {
+    if (v.data == null) return "";
+    if (v.length == strlen_marker) return std.mem.span(@as([*:0]const u8, @ptrCast(v.data)));
+    return v.data[0..v.length];
+}
+
+fn flag(b: bool) c.WGPUBool {
+    return @intFromBool(b);
+}
+
+// ---------------------------------------------------------------- enums
+
+/// Texture formats (subset commonly used; non-exhaustive so any `webgpu.h` value round-trips).
+pub const TextureFormat = enum(u32) {
+    default = c.WGPUTextureFormat_Undefined,
+    r8_unorm = c.WGPUTextureFormat_R8Unorm,
+    r8_snorm = c.WGPUTextureFormat_R8Snorm,
+    r8_uint = c.WGPUTextureFormat_R8Uint,
+    r8_sint = c.WGPUTextureFormat_R8Sint,
+    r16_uint = c.WGPUTextureFormat_R16Uint,
+    r16_float = c.WGPUTextureFormat_R16Float,
+    rg8_unorm = c.WGPUTextureFormat_RG8Unorm,
+    r32_float = c.WGPUTextureFormat_R32Float,
+    r32_uint = c.WGPUTextureFormat_R32Uint,
+    r32_sint = c.WGPUTextureFormat_R32Sint,
+    rg16_float = c.WGPUTextureFormat_RG16Float,
+    rgba8_unorm = c.WGPUTextureFormat_RGBA8Unorm,
+    rgba8_unorm_srgb = c.WGPUTextureFormat_RGBA8UnormSrgb,
+    rgba8_uint = c.WGPUTextureFormat_RGBA8Uint,
+    bgra8_unorm = c.WGPUTextureFormat_BGRA8Unorm,
+    bgra8_unorm_srgb = c.WGPUTextureFormat_BGRA8UnormSrgb,
+    rg32_float = c.WGPUTextureFormat_RG32Float,
+    rgba16_float = c.WGPUTextureFormat_RGBA16Float,
+    rgba32_float = c.WGPUTextureFormat_RGBA32Float,
+    depth16_unorm = c.WGPUTextureFormat_Depth16Unorm,
+    depth24_plus = c.WGPUTextureFormat_Depth24Plus,
+    depth32_float = c.WGPUTextureFormat_Depth32Float,
+    _,
+
+    /// Bytes per texel for uncompressed color formats wgz knows; null otherwise.
+    pub fn texelSize(self: TextureFormat) ?u32 {
+        return switch (self) {
+            .r8_unorm, .r8_snorm, .r8_uint, .r8_sint => 1,
+            .r16_uint, .r16_float, .rg8_unorm => 2,
+            .r32_float, .r32_uint, .r32_sint, .rg16_float, .rgba8_unorm, .rgba8_unorm_srgb, .rgba8_uint, .bgra8_unorm, .bgra8_unorm_srgb, .depth32_float => 4,
+            .rg32_float, .rgba16_float => 8,
+            .rgba32_float => 16,
+            else => null,
+        };
+    }
+};
+
+/// Optional device features.
+pub const Feature = enum(u32) {
+    depth_clip_control = c.WGPUFeatureName_DepthClipControl,
+    timestamp_query = c.WGPUFeatureName_TimestampQuery,
+    shader_f16 = c.WGPUFeatureName_ShaderF16,
+    bgra8_unorm_storage = c.WGPUFeatureName_BGRA8UnormStorage,
+    float32_filterable = c.WGPUFeatureName_Float32Filterable,
+    float32_blendable = c.WGPUFeatureName_Float32Blendable,
+    subgroups = c.WGPUFeatureName_Subgroups,
+    /// Enables r8unorm/r8snorm/r8uint/r8sint (and more) as storage-texture formats.
+    texture_formats_tier1 = c.WGPUFeatureName_TextureFormatsTier1,
+    texture_formats_tier2 = c.WGPUFeatureName_TextureFormatsTier2,
+    _,
+};
+
+pub const TextureDimension = enum(u32) { @"1d" = c.WGPUTextureDimension_1D, @"2d" = c.WGPUTextureDimension_2D, @"3d" = c.WGPUTextureDimension_3D };
+pub const TextureViewDimension = enum(u32) {
+    default = c.WGPUTextureViewDimension_Undefined,
+    @"1d" = c.WGPUTextureViewDimension_1D,
+    @"2d" = c.WGPUTextureViewDimension_2D,
+    @"2d_array" = c.WGPUTextureViewDimension_2DArray,
+    cube = c.WGPUTextureViewDimension_Cube,
+    cube_array = c.WGPUTextureViewDimension_CubeArray,
+    @"3d" = c.WGPUTextureViewDimension_3D,
+};
+pub const TextureAspect = enum(u32) { default = c.WGPUTextureAspect_Undefined, all = c.WGPUTextureAspect_All, stencil_only = c.WGPUTextureAspect_StencilOnly, depth_only = c.WGPUTextureAspect_DepthOnly };
+pub const TextureSampleType = enum(u32) {
+    not_used = c.WGPUTextureSampleType_BindingNotUsed,
+    default = c.WGPUTextureSampleType_Undefined,
+    float = c.WGPUTextureSampleType_Float,
+    unfilterable_float = c.WGPUTextureSampleType_UnfilterableFloat,
+    depth = c.WGPUTextureSampleType_Depth,
+    sint = c.WGPUTextureSampleType_Sint,
+    uint = c.WGPUTextureSampleType_Uint,
+};
+pub const StorageTextureAccess = enum(u32) {
+    not_used = c.WGPUStorageTextureAccess_BindingNotUsed,
+    default = c.WGPUStorageTextureAccess_Undefined,
+    write_only = c.WGPUStorageTextureAccess_WriteOnly,
+    read_only = c.WGPUStorageTextureAccess_ReadOnly,
+    read_write = c.WGPUStorageTextureAccess_ReadWrite,
+};
+pub const BufferBindingType = enum(u32) {
+    not_used = c.WGPUBufferBindingType_BindingNotUsed,
+    default = c.WGPUBufferBindingType_Undefined,
+    uniform = c.WGPUBufferBindingType_Uniform,
+    storage = c.WGPUBufferBindingType_Storage,
+    read_only_storage = c.WGPUBufferBindingType_ReadOnlyStorage,
+};
+pub const SamplerBindingType = enum(u32) {
+    not_used = c.WGPUSamplerBindingType_BindingNotUsed,
+    default = c.WGPUSamplerBindingType_Undefined,
+    filtering = c.WGPUSamplerBindingType_Filtering,
+    non_filtering = c.WGPUSamplerBindingType_NonFiltering,
+    comparison = c.WGPUSamplerBindingType_Comparison,
+};
+pub const VertexFormat = enum(u32) {
+    uint8x2 = c.WGPUVertexFormat_Uint8x2,
+    uint8x4 = c.WGPUVertexFormat_Uint8x4,
+    unorm8x4 = c.WGPUVertexFormat_Unorm8x4,
+    uint16x2 = c.WGPUVertexFormat_Uint16x2,
+    float32 = c.WGPUVertexFormat_Float32,
+    float32x2 = c.WGPUVertexFormat_Float32x2,
+    float32x3 = c.WGPUVertexFormat_Float32x3,
+    float32x4 = c.WGPUVertexFormat_Float32x4,
+    uint32 = c.WGPUVertexFormat_Uint32,
+    uint32x2 = c.WGPUVertexFormat_Uint32x2,
+    sint32 = c.WGPUVertexFormat_Sint32,
+    _,
+};
+pub const VertexStepMode = enum(u32) { default = c.WGPUVertexStepMode_Undefined, vertex = c.WGPUVertexStepMode_Vertex, instance = c.WGPUVertexStepMode_Instance };
+pub const PrimitiveTopology = enum(u32) {
+    default = c.WGPUPrimitiveTopology_Undefined,
+    point_list = c.WGPUPrimitiveTopology_PointList,
+    line_list = c.WGPUPrimitiveTopology_LineList,
+    line_strip = c.WGPUPrimitiveTopology_LineStrip,
+    triangle_list = c.WGPUPrimitiveTopology_TriangleList,
+    triangle_strip = c.WGPUPrimitiveTopology_TriangleStrip,
+};
+pub const CullMode = enum(u32) { default = c.WGPUCullMode_Undefined, none = c.WGPUCullMode_None, front = c.WGPUCullMode_Front, back = c.WGPUCullMode_Back };
+pub const FrontFace = enum(u32) { default = c.WGPUFrontFace_Undefined, ccw = c.WGPUFrontFace_CCW, cw = c.WGPUFrontFace_CW };
+pub const IndexFormat = enum(u32) { default = c.WGPUIndexFormat_Undefined, uint16 = c.WGPUIndexFormat_Uint16, uint32 = c.WGPUIndexFormat_Uint32 };
+pub const LoadOp = enum(u32) { default = c.WGPULoadOp_Undefined, load = c.WGPULoadOp_Load, clear = c.WGPULoadOp_Clear };
+pub const StoreOp = enum(u32) { default = c.WGPUStoreOp_Undefined, store = c.WGPUStoreOp_Store, discard = c.WGPUStoreOp_Discard };
+pub const BlendOperation = enum(u32) { default = c.WGPUBlendOperation_Undefined, add = c.WGPUBlendOperation_Add, subtract = c.WGPUBlendOperation_Subtract, reverse_subtract = c.WGPUBlendOperation_ReverseSubtract, min = c.WGPUBlendOperation_Min, max = c.WGPUBlendOperation_Max };
+pub const BlendFactor = enum(u32) {
+    default = c.WGPUBlendFactor_Undefined,
+    zero = c.WGPUBlendFactor_Zero,
+    one = c.WGPUBlendFactor_One,
+    src = c.WGPUBlendFactor_Src,
+    one_minus_src = c.WGPUBlendFactor_OneMinusSrc,
+    src_alpha = c.WGPUBlendFactor_SrcAlpha,
+    one_minus_src_alpha = c.WGPUBlendFactor_OneMinusSrcAlpha,
+    dst = c.WGPUBlendFactor_Dst,
+    one_minus_dst = c.WGPUBlendFactor_OneMinusDst,
+    dst_alpha = c.WGPUBlendFactor_DstAlpha,
+    one_minus_dst_alpha = c.WGPUBlendFactor_OneMinusDstAlpha,
+};
+pub const CompareFunction = enum(u32) {
+    default = c.WGPUCompareFunction_Undefined,
+    never = c.WGPUCompareFunction_Never,
+    less = c.WGPUCompareFunction_Less,
+    equal = c.WGPUCompareFunction_Equal,
+    less_equal = c.WGPUCompareFunction_LessEqual,
+    greater = c.WGPUCompareFunction_Greater,
+    not_equal = c.WGPUCompareFunction_NotEqual,
+    greater_equal = c.WGPUCompareFunction_GreaterEqual,
+    always = c.WGPUCompareFunction_Always,
+};
+pub const AddressMode = enum(u32) { default = c.WGPUAddressMode_Undefined, clamp_to_edge = c.WGPUAddressMode_ClampToEdge, repeat = c.WGPUAddressMode_Repeat, mirror_repeat = c.WGPUAddressMode_MirrorRepeat };
+pub const FilterMode = enum(u32) { default = c.WGPUFilterMode_Undefined, nearest = c.WGPUFilterMode_Nearest, linear = c.WGPUFilterMode_Linear };
+pub const MipmapFilterMode = enum(u32) { default = c.WGPUMipmapFilterMode_Undefined, nearest = c.WGPUMipmapFilterMode_Nearest, linear = c.WGPUMipmapFilterMode_Linear };
+pub const PowerPreference = enum(u32) { default = c.WGPUPowerPreference_Undefined, low_power = c.WGPUPowerPreference_LowPower, high_performance = c.WGPUPowerPreference_HighPerformance };
+pub const BackendType = enum(u32) {
+    default = c.WGPUBackendType_Undefined,
+    null = c.WGPUBackendType_Null,
+    webgpu = c.WGPUBackendType_WebGPU,
+    d3d11 = c.WGPUBackendType_D3D11,
+    d3d12 = c.WGPUBackendType_D3D12,
+    metal = c.WGPUBackendType_Metal,
+    vulkan = c.WGPUBackendType_Vulkan,
+    opengl = c.WGPUBackendType_OpenGL,
+    opengles = c.WGPUBackendType_OpenGLES,
+    _,
+};
+pub const ErrorType = enum(u32) { none = c.WGPUErrorType_NoError, validation = c.WGPUErrorType_Validation, out_of_memory = c.WGPUErrorType_OutOfMemory, internal = c.WGPUErrorType_Internal, unknown = c.WGPUErrorType_Unknown, _ };
+pub const MapStatus = enum(u32) { success = c.WGPUMapAsyncStatus_Success, cancelled = c.WGPUMapAsyncStatus_CallbackCancelled, @"error" = c.WGPUMapAsyncStatus_Error, aborted = c.WGPUMapAsyncStatus_Aborted, _ };
+
+// ---------------------------------------------------------------- flags
+
+/// Buffer usage flags (bit positions match `WGPUBufferUsage`).
+pub const BufferUsage = packed struct(u64) {
+    map_read: bool = false,
+    map_write: bool = false,
+    copy_src: bool = false,
+    copy_dst: bool = false,
+    index: bool = false,
+    vertex: bool = false,
+    uniform: bool = false,
+    storage: bool = false,
+    indirect: bool = false,
+    query_resolve: bool = false,
+    _pad: u54 = 0,
+};
+
+/// Texture usage flags (bit positions match `WGPUTextureUsage`).
+pub const TextureUsage = packed struct(u64) {
+    copy_src: bool = false,
+    copy_dst: bool = false,
+    texture_binding: bool = false,
+    storage_binding: bool = false,
+    render_attachment: bool = false,
+    transient_attachment: bool = false,
+    _pad: u58 = 0,
+};
+
+/// Shader stage visibility flags (bit positions match `WGPUShaderStage`).
+pub const ShaderStage = packed struct(u64) {
+    vertex: bool = false,
+    fragment: bool = false,
+    compute: bool = false,
+    _pad: u61 = 0,
+};
+
+/// Color write mask (bit positions match `WGPUColorWriteMask`).
+pub const ColorWriteMask = packed struct(u64) {
+    red: bool = false,
+    green: bool = false,
+    blue: bool = false,
+    alpha: bool = false,
+    _pad: u60 = 0,
+
+    /// All four channels.
+    pub const all: ColorWriteMask = .{ .red = true, .green = true, .blue = true, .alpha = true };
+};
+
+/// Buffer map direction (bit positions match `WGPUMapMode`).
+pub const MapMode = packed struct(u64) {
+    read: bool = false,
+    write: bool = false,
+    _pad: u62 = 0,
+};
+
+comptime {
+    const pairs = .{
+        .{ BufferUsage{ .map_read = true }, c.WGPUBufferUsage_MapRead },
+        .{ BufferUsage{ .copy_dst = true }, c.WGPUBufferUsage_CopyDst },
+        .{ BufferUsage{ .storage = true }, c.WGPUBufferUsage_Storage },
+        .{ BufferUsage{ .query_resolve = true }, c.WGPUBufferUsage_QueryResolve },
+        .{ TextureUsage{ .copy_src = true }, c.WGPUTextureUsage_CopySrc },
+        .{ TextureUsage{ .storage_binding = true }, c.WGPUTextureUsage_StorageBinding },
+        .{ TextureUsage{ .render_attachment = true }, c.WGPUTextureUsage_RenderAttachment },
+        .{ TextureUsage{ .transient_attachment = true }, c.WGPUTextureUsage_TransientAttachment },
+        .{ ShaderStage{ .compute = true }, c.WGPUShaderStage_Compute },
+        .{ ColorWriteMask{ .alpha = true }, c.WGPUColorWriteMask_Alpha },
+        .{ MapMode{ .write = true }, c.WGPUMapMode_Write },
+    };
+    for (pairs) |p| std.debug.assert(@as(u64, @bitCast(p[0])) == p[1]);
+}
+
+// ---------------------------------------------------------------- plain value types
+
+/// A width/height/depth (or layer count) triple.
+pub const Extent3D = extern struct {
+    width: u32,
+    height: u32 = 1,
+    depth_or_array_layers: u32 = 1,
+};
+
+/// A texel coordinate.
+pub const Origin3D = extern struct { x: u32 = 0, y: u32 = 0, z: u32 = 0 };
+
+/// RGBA color with f64 components.
+pub const Color = extern struct { r: f64 = 0, g: f64 = 0, b: f64 = 0, a: f64 = 0 };
+
+/// Adapter identification, copied out of the C struct (slices borrow from `Adapter.info`'s storage).
+pub const AdapterInfo = struct {
+    backend: BackendType,
+    vendor_id: u32,
+    device_id: u32,
+    /// Fixed-size copies so no C allocation outlives the call.
+    name_buf: [128]u8,
+    name_len: usize,
+
+    /// The device description (e.g. "llvmpipe (LLVM ...)").
+    pub fn name(self: *const AdapterInfo) []const u8 {
+        return self.name_buf[0..self.name_len];
+    }
+};
+
+// ---------------------------------------------------------------- bind group layout / bind group entries
+
+/// `buffer` member of a layout entry.
+pub const BufferBindingLayout = extern struct {
+    next_in_chain: ?*anyopaque = null,
+    type: BufferBindingType = .not_used,
+    has_dynamic_offset: c.WGPUBool = 0,
+    min_binding_size: u64 = 0,
+};
+/// `sampler` member of a layout entry.
+pub const SamplerBindingLayout = extern struct { next_in_chain: ?*anyopaque = null, type: SamplerBindingType = .not_used };
+/// `texture` member of a layout entry.
+pub const TextureBindingLayout = extern struct {
+    next_in_chain: ?*anyopaque = null,
+    sample_type: TextureSampleType = .not_used,
+    view_dimension: TextureViewDimension = .default,
+    multisampled: c.WGPUBool = 0,
+};
+/// `storage_texture` member of a layout entry.
+pub const StorageTextureBindingLayout = extern struct {
+    next_in_chain: ?*anyopaque = null,
+    access: StorageTextureAccess = .not_used,
+    format: TextureFormat = .default,
+    view_dimension: TextureViewDimension = .default,
+};
+
+/// One binding in a bind group layout. Build with the constructors below.
+pub const BindGroupLayoutEntry = extern struct {
+    next_in_chain: ?*anyopaque = null,
+    binding: u32,
+    visibility: ShaderStage,
+    binding_array_size: u32 = 0,
+    buffer: BufferBindingLayout = .{},
+    sampler: SamplerBindingLayout = .{},
+    texture: TextureBindingLayout = .{},
+    storage_texture: StorageTextureBindingLayout = .{},
+
+    /// A uniform buffer binding.
+    pub fn uniformBuffer(binding: u32, visibility: ShaderStage) BindGroupLayoutEntry {
+        return .{ .binding = binding, .visibility = visibility, .buffer = .{ .type = .uniform } };
+    }
+    /// A storage buffer binding.
+    pub fn storageBuffer(binding: u32, visibility: ShaderStage, read_only: bool) BindGroupLayoutEntry {
+        return .{ .binding = binding, .visibility = visibility, .buffer = .{ .type = if (read_only) .read_only_storage else .storage } };
+    }
+    /// A sampled texture binding.
+    pub fn sampledTexture(binding: u32, visibility: ShaderStage, sample_type: TextureSampleType, view_dimension: TextureViewDimension) BindGroupLayoutEntry {
+        return .{ .binding = binding, .visibility = visibility, .texture = .{ .sample_type = sample_type, .view_dimension = view_dimension } };
+    }
+    /// A storage texture binding (e.g. r32float or r8unorm).
+    pub fn storageTexture(binding: u32, visibility: ShaderStage, access: StorageTextureAccess, format: TextureFormat, view_dimension: TextureViewDimension) BindGroupLayoutEntry {
+        return .{ .binding = binding, .visibility = visibility, .storage_texture = .{ .access = access, .format = format, .view_dimension = view_dimension } };
+    }
+    /// A sampler binding.
+    pub fn samplerBinding(binding: u32, visibility: ShaderStage, sampler_type: SamplerBindingType) BindGroupLayoutEntry {
+        return .{ .binding = binding, .visibility = visibility, .sampler = .{ .type = sampler_type } };
+    }
+};
+
+/// One resource bound in a bind group. Build with the constructors below.
+pub const BindGroupEntry = extern struct {
+    next_in_chain: ?*anyopaque = null,
+    binding: u32,
+    buffer: c.WGPUBuffer = null,
+    offset: u64 = 0,
+    size: u64 = std.math.maxInt(u64),
+    sampler: c.WGPUSampler = null,
+    texture_view: c.WGPUTextureView = null,
+
+    /// Binds `buf` (whole buffer when `size` is `whole_size`).
+    pub fn bufferEntry(binding: u32, buf: Buffer, offset: u64, size: u64) BindGroupEntry {
+        return .{ .binding = binding, .buffer = buf.handle, .offset = offset, .size = size };
+    }
+    /// Binds a texture view.
+    pub fn view(binding: u32, tv: TextureView) BindGroupEntry {
+        return .{ .binding = binding, .texture_view = tv.handle };
+    }
+    /// Binds a sampler.
+    pub fn samplerEntry(binding: u32, s: Sampler) BindGroupEntry {
+        return .{ .binding = binding, .sampler = s.handle };
+    }
+};
+
+/// Pass as a buffer binding size to bind everything after the offset.
+pub const whole_size: u64 = std.math.maxInt(u64);
+
+// ---------------------------------------------------------------- pipeline pieces
+
+/// One vertex attribute.
+pub const VertexAttribute = extern struct {
+    next_in_chain: ?*anyopaque = null,
+    format: VertexFormat,
+    offset: u64,
+    shader_location: u32,
+};
+
+/// One vertex buffer layout.
+pub const VertexBufferLayout = extern struct {
+    next_in_chain: ?*anyopaque = null,
+    step_mode: VertexStepMode = .vertex,
+    array_stride: u64,
+    attribute_count: usize,
+    attributes: ?[*]const VertexAttribute,
+
+    /// Layout from a slice of attributes (the slice must outlive pipeline creation).
+    pub fn init(array_stride: u64, step_mode: VertexStepMode, attrs: []const VertexAttribute) VertexBufferLayout {
+        return .{ .step_mode = step_mode, .array_stride = array_stride, .attribute_count = attrs.len, .attributes = attrs.ptr };
+    }
+};
+
+/// Blend equation for one component.
+pub const BlendComponent = extern struct {
+    operation: BlendOperation = .add,
+    src_factor: BlendFactor = .one,
+    dst_factor: BlendFactor = .zero,
+};
+
+/// Color and alpha blend state.
+pub const BlendState = extern struct {
+    color: BlendComponent = .{},
+    alpha: BlendComponent = .{},
+
+    /// Standard non-premultiplied alpha blending.
+    pub const alpha_blending: BlendState = .{
+        .color = .{ .src_factor = .src_alpha, .dst_factor = .one_minus_src_alpha },
+        .alpha = .{ .src_factor = .one, .dst_factor = .one_minus_src_alpha },
+    };
+};
+
+/// One color attachment target of a fragment stage.
+pub const ColorTargetState = extern struct {
+    next_in_chain: ?*anyopaque = null,
+    format: TextureFormat,
+    blend: ?*const BlendState = null,
+    write_mask: ColorWriteMask = ColorWriteMask.all,
+};
+
+/// Vertex stage description.
+pub const VertexState = struct {
+    module: ShaderModule,
+    entry_point: ?[]const u8 = null,
+    buffers: []const VertexBufferLayout = &.{},
+};
+
+/// Fragment stage description.
+pub const FragmentState = struct {
+    module: ShaderModule,
+    entry_point: ?[]const u8 = null,
+    targets: []const ColorTargetState,
+};
+
+/// Primitive assembly state.
+pub const PrimitiveState = struct {
+    topology: PrimitiveTopology = .triangle_list,
+    front_face: FrontFace = .ccw,
+    cull_mode: CullMode = .none,
+};
+
+/// Render pipeline description.
+pub const RenderPipelineDescriptor = struct {
+    label: ?[]const u8 = null,
+    layout: ?PipelineLayout = null,
+    vertex: VertexState,
+    primitive: PrimitiveState = .{},
+    fragment: ?FragmentState = null,
+    /// Raw depth/stencil state (rarely needed by the map renderer; null = no depth test).
+    depth_stencil: ?*const c.WGPUDepthStencilState = null,
+    sample_count: u32 = 1,
+};
+
+/// Compute pipeline description.
+pub const ComputePipelineDescriptor = struct {
+    label: ?[]const u8 = null,
+    layout: ?PipelineLayout = null,
+    module: ShaderModule,
+    entry_point: ?[]const u8 = null,
+};
+
+/// A color attachment of a render pass.
+pub const RenderPassColorAttachment = extern struct {
+    next_in_chain: ?*anyopaque = null,
+    view: c.WGPUTextureView,
+    depth_slice: u32 = undefined_u32,
+    resolve_target: c.WGPUTextureView = null,
+    load_op: LoadOp,
+    store_op: StoreOp,
+    clear_value: Color = .{},
+
+    /// Attachment that clears to `clear` and stores.
+    pub fn clear(v: TextureView, clear_value: Color) RenderPassColorAttachment {
+        return .{ .view = v.handle, .load_op = .clear, .store_op = .store, .clear_value = clear_value };
+    }
+    /// Attachment that loads existing contents and stores.
+    pub fn load(v: TextureView) RenderPassColorAttachment {
+        return .{ .view = v.handle, .load_op = .load, .store_op = .store };
+    }
+};
+
+/// Render pass description.
+pub const RenderPassDescriptor = struct {
+    label: ?[]const u8 = null,
+    color_attachments: []const RenderPassColorAttachment,
+    depth_stencil: ?*const c.WGPURenderPassDepthStencilAttachment = null,
+};
+
+/// A texture region for copies.
+pub const TexelCopyTexture = struct {
+    texture: Texture,
+    mip_level: u32 = 0,
+    origin: Origin3D = .{},
+    aspect: TextureAspect = .all,
+
+    fn toC(self: TexelCopyTexture) c.WGPUTexelCopyTextureInfo {
+        return .{ .texture = self.texture.handle, .mip_level = self.mip_level, .origin = @bitCast(self.origin), .aspect = @intFromEnum(self.aspect) };
+    }
+};
+
+/// Row layout of linear data used in buffer/texture copies. `bytes_per_row` must be a multiple of 256 for buffer copies.
+pub const TexelCopyBufferLayout = struct {
+    offset: u64 = 0,
+    bytes_per_row: u32,
+    rows_per_image: u32,
+};
+
+/// Rounds `bytes` up to the 256-byte alignment required for buffer copy rows.
+pub fn alignCopyRow(bytes: u32) u32 {
+    return std.mem.alignForward(u32, bytes, 256);
+}
+
+// ---------------------------------------------------------------- descriptors
+
+/// Buffer description.
+pub const BufferDescriptor = struct {
+    label: ?[]const u8 = null,
+    size: u64,
+    usage: BufferUsage,
+    mapped_at_creation: bool = false,
+};
+
+/// Texture description.
+pub const TextureDescriptor = struct {
+    label: ?[]const u8 = null,
+    usage: TextureUsage,
+    dimension: TextureDimension = .@"2d",
+    size: Extent3D,
+    format: TextureFormat,
+    mip_level_count: u32 = 1,
+    sample_count: u32 = 1,
+};
+
+/// Texture view description; null counts mean "all remaining".
+pub const TextureViewDescriptor = struct {
+    label: ?[]const u8 = null,
+    format: TextureFormat = .default,
+    dimension: TextureViewDimension = .default,
+    base_mip_level: u32 = 0,
+    mip_level_count: ?u32 = null,
+    base_array_layer: u32 = 0,
+    array_layer_count: ?u32 = null,
+    aspect: TextureAspect = .all,
+};
+
+/// Sampler description.
+pub const SamplerDescriptor = struct {
+    label: ?[]const u8 = null,
+    address_mode_u: AddressMode = .clamp_to_edge,
+    address_mode_v: AddressMode = .clamp_to_edge,
+    address_mode_w: AddressMode = .clamp_to_edge,
+    mag_filter: FilterMode = .nearest,
+    min_filter: FilterMode = .nearest,
+    mipmap_filter: MipmapFilterMode = .nearest,
+    lod_min_clamp: f32 = 0,
+    lod_max_clamp: f32 = 32,
+    max_anisotropy: u16 = 1,
+};
+
+/// WGSL shader module description.
+pub const ShaderModuleDescriptor = struct {
+    label: ?[]const u8 = null,
+    wgsl: []const u8,
+};
+
+/// Bind group layout description.
+pub const BindGroupLayoutDescriptor = struct {
+    label: ?[]const u8 = null,
+    entries: []const BindGroupLayoutEntry,
+};
+
+/// Bind group description.
+pub const BindGroupDescriptor = struct {
+    label: ?[]const u8 = null,
+    layout: BindGroupLayout,
+    entries: []const BindGroupEntry,
+};
+
+/// Pipeline layout description.
+pub const PipelineLayoutDescriptor = struct {
+    label: ?[]const u8 = null,
+    bind_group_layouts: []const BindGroupLayout,
+};
+
+// ---------------------------------------------------------------- callbacks
+
+/// Receives uncaptured device errors (validation, out-of-memory, ...).
+pub const ErrorCallback = *const fn (kind: ErrorType, message: []const u8, ctx: ?*anyopaque) void;
+
+fn defaultOnError(kind: ErrorType, message: []const u8, ctx: ?*anyopaque) void {
+    _ = ctx;
+    std.log.err("wgpu {s}: {s}", .{ @tagName(kind), message });
+}
+
+fn uncapturedThunk(_: [*c]const c.WGPUDevice, kind: c.WGPUErrorType, message: c.WGPUStringView, ud1: ?*anyopaque, ud2: ?*anyopaque) callconv(.c) void {
+    const cb: ErrorCallback = @ptrCast(@alignCast(ud1.?));
+    cb(@enumFromInt(kind), svSlice(message), ud2);
+}
+
+/// Receives the result of an asynchronous buffer map.
+pub const MapCallback = *const fn (status: MapStatus, ctx: ?*anyopaque) void;
+
+fn mapThunk(status: c.WGPUMapAsyncStatus, _: c.WGPUStringView, ud1: ?*anyopaque, ud2: ?*anyopaque) callconv(.c) void {
+    const cb: MapCallback = @ptrCast(@alignCast(ud1.?));
+    cb(@enumFromInt(status), ud2);
+}
+
+// ---------------------------------------------------------------- Instance / Adapter / Device
+
+/// Options for `Instance.requestAdapter`.
+pub const RequestAdapterOptions = struct {
+    power_preference: PowerPreference = .default,
+    force_fallback_adapter: bool = false,
+    backend_type: BackendType = .default,
+};
+
+/// Options for `Adapter.requestDevice`.
+pub const DeviceOptions = struct {
+    label: ?[]const u8 = null,
+    required_features: []const Feature = &.{},
+    /// Start from `Adapter.limits()` and lower/raise fields; null requests the spec defaults.
+    required_limits: ?c.WGPULimits = null,
+    on_error: ErrorCallback = defaultOnError,
+    on_error_ctx: ?*anyopaque = null,
+};
+
+/// Entry point: creates adapters and surfaces.
+pub const Instance = struct {
+    handle: NonNull(c.WGPUInstance),
+
+    /// Creates an instance with default options.
+    pub fn init() Error!Instance {
+        return .{ .handle = c.wgpuCreateInstance(null) orelse return error.CreateFailed };
+    }
+    /// Drops this reference.
+    pub fn deinit(self: Instance) void {
+        c.wgpuInstanceRelease(self.handle);
+    }
+    /// Lets pending callbacks run (native: needed to complete async requests).
+    pub fn processEvents(self: Instance) void {
+        c.wgpuInstanceProcessEvents(self.handle);
+    }
+
+    /// Blocking adapter request (native only; on the web use the browser's async flow in the shim).
+    pub fn requestAdapter(self: Instance, opts: RequestAdapterOptions) Error!Adapter {
+        if (is_wasm) @compileError("blocking requestAdapter is native-only");
+        const State = struct { adapter: c.WGPUAdapter = null, done: bool = false };
+        var state: State = .{};
+        const ro: c.WGPURequestAdapterOptions = .{
+            .powerPreference = @intFromEnum(opts.power_preference),
+            .forceFallbackAdapter = flag(opts.force_fallback_adapter),
+            .backendType = @intFromEnum(opts.backend_type),
+        };
+        const thunk = struct {
+            fn f(status: c.WGPURequestAdapterStatus, adapter: c.WGPUAdapter, _: c.WGPUStringView, ud1: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
+                const s: *State = @ptrCast(@alignCast(ud1.?));
+                if (status == c.WGPURequestAdapterStatus_Success) s.adapter = adapter;
+                s.done = true;
+            }
+        }.f;
+        _ = c.wgpuInstanceRequestAdapter(self.handle, &ro, .{ .mode = c.WGPUCallbackMode_AllowProcessEvents, .callback = thunk, .userdata1 = &state });
+        var spins: usize = 0;
+        while (!state.done) : (spins += 1) {
+            if (spins > 10_000_000) return error.Timeout;
+            self.processEvents();
+        }
+        return .{ .handle = state.adapter orelse return error.NoAdapter };
+    }
+};
+
+/// A physical (or software) GPU.
+pub const Adapter = struct {
+    handle: NonNull(c.WGPUAdapter),
+
+    /// Drops this reference.
+    pub fn deinit(self: Adapter) void {
+        c.wgpuAdapterRelease(self.handle);
+    }
+    /// Identification of the adapter.
+    pub fn info(self: Adapter) AdapterInfo {
+        var ci: c.WGPUAdapterInfo = .{};
+        _ = c.wgpuAdapterGetInfo(self.handle, &ci);
+        defer c.wgpuAdapterInfoFreeMembers(ci);
+        var out: AdapterInfo = .{ .backend = @enumFromInt(ci.backendType), .vendor_id = ci.vendorID, .device_id = ci.deviceID, .name_buf = undefined, .name_len = 0 };
+        const d = svSlice(if (ci.device.length != 0) ci.device else ci.description);
+        out.name_len = @min(d.len, out.name_buf.len);
+        @memcpy(out.name_buf[0..out.name_len], d[0..out.name_len]);
+        return out;
+    }
+    /// Supported limits; a good base for `DeviceOptions.required_limits`.
+    pub fn limits(self: Adapter) c.WGPULimits {
+        var l: c.WGPULimits = .{};
+        _ = c.wgpuAdapterGetLimits(self.handle, &l);
+        return l;
+    }
+    /// Whether the adapter supports `f`.
+    pub fn hasFeature(self: Adapter, f: Feature) bool {
+        return c.wgpuAdapterHasFeature(self.handle, @intFromEnum(f)) != 0;
+    }
+
+    /// Blocking device request (native only). `instance` is pumped until the request completes.
+    pub fn requestDevice(self: Adapter, instance: Instance, opts: DeviceOptions) Error!Device {
+        if (is_wasm) @compileError("blocking requestDevice is native-only");
+        const State = struct { device: c.WGPUDevice = null, done: bool = false };
+        var state: State = .{};
+        var feats: [32]c.WGPUFeatureName = undefined;
+        const nf = @min(opts.required_features.len, feats.len);
+        for (opts.required_features[0..nf], 0..) |f, i| feats[i] = @intFromEnum(f);
+        const dd: c.WGPUDeviceDescriptor = .{
+            .label = sv(opts.label),
+            .requiredFeatureCount = nf,
+            .requiredFeatures = &feats,
+            .requiredLimits = if (opts.required_limits) |*l| l else null,
+            .uncapturedErrorCallbackInfo = .{ .callback = uncapturedThunk, .userdata1 = @ptrCast(@constCast(opts.on_error)), .userdata2 = opts.on_error_ctx },
+        };
+        const thunk = struct {
+            fn f(status: c.WGPURequestDeviceStatus, device: c.WGPUDevice, _: c.WGPUStringView, ud1: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
+                const s: *State = @ptrCast(@alignCast(ud1.?));
+                if (status == c.WGPURequestDeviceStatus_Success) s.device = device;
+                s.done = true;
+            }
+        }.f;
+        _ = c.wgpuAdapterRequestDevice(self.handle, &dd, .{ .mode = c.WGPUCallbackMode_AllowProcessEvents, .callback = thunk, .userdata1 = &state });
+        var spins: usize = 0;
+        while (!state.done) : (spins += 1) {
+            if (spins > 10_000_000) return error.Timeout;
+            instance.processEvents();
+        }
+        return .{ .handle = state.device orelse return error.NoDevice };
+    }
+};
+
+/// Logical device: creates every other resource.
+pub const Device = struct {
+    handle: NonNull(c.WGPUDevice),
+
+    /// Drops this reference.
+    pub fn deinit(self: Device) void {
+        c.wgpuDeviceRelease(self.handle);
+    }
+    /// The device's single queue (release it with `Queue.deinit`).
+    pub fn queue(self: Device) Queue {
+        return .{ .handle = c.wgpuDeviceGetQueue(self.handle).? };
+    }
+    /// Whether the device was created with `f`.
+    pub fn hasFeature(self: Device, f: Feature) bool {
+        return c.wgpuDeviceHasFeature(self.handle, @intFromEnum(f)) != 0;
+    }
+    /// Pumps GPU work and callbacks (native only). With `wait`, blocks until the queue drains. Returns true when the queue is empty.
+    pub fn poll(self: Device, wait: bool) bool {
+        if (is_wasm) @compileError("poll is native-only");
+        return c.wgpuDevicePoll(self.handle, flag(wait), null) != 0;
+    }
+
+    /// Creates a buffer.
+    pub fn createBuffer(self: Device, d: BufferDescriptor) Error!Buffer {
+        const cd: c.WGPUBufferDescriptor = .{ .label = sv(d.label), .usage = @bitCast(d.usage), .size = d.size, .mappedAtCreation = flag(d.mapped_at_creation) };
+        return .{ .handle = c.wgpuDeviceCreateBuffer(self.handle, &cd) orelse return error.CreateFailed };
+    }
+    /// Creates a texture.
+    pub fn createTexture(self: Device, d: TextureDescriptor) Error!Texture {
+        const cd: c.WGPUTextureDescriptor = .{
+            .label = sv(d.label),
+            .usage = @bitCast(d.usage),
+            .dimension = @intFromEnum(d.dimension),
+            .size = @bitCast(d.size),
+            .format = @intFromEnum(d.format),
+            .mipLevelCount = d.mip_level_count,
+            .sampleCount = d.sample_count,
+        };
+        return .{ .handle = c.wgpuDeviceCreateTexture(self.handle, &cd) orelse return error.CreateFailed };
+    }
+    /// Creates a sampler.
+    pub fn createSampler(self: Device, d: SamplerDescriptor) Error!Sampler {
+        const cd: c.WGPUSamplerDescriptor = .{
+            .label = sv(d.label),
+            .addressModeU = @intFromEnum(d.address_mode_u),
+            .addressModeV = @intFromEnum(d.address_mode_v),
+            .addressModeW = @intFromEnum(d.address_mode_w),
+            .magFilter = @intFromEnum(d.mag_filter),
+            .minFilter = @intFromEnum(d.min_filter),
+            .mipmapFilter = @intFromEnum(d.mipmap_filter),
+            .lodMinClamp = d.lod_min_clamp,
+            .lodMaxClamp = d.lod_max_clamp,
+            .maxAnisotropy = d.max_anisotropy,
+        };
+        return .{ .handle = c.wgpuDeviceCreateSampler(self.handle, &cd) orelse return error.CreateFailed };
+    }
+    /// Creates a shader module from WGSL source.
+    pub fn createShaderModule(self: Device, d: ShaderModuleDescriptor) Error!ShaderModule {
+        var src: c.WGPUShaderSourceWGSL = .{ .chain = .{ .next = null, .sType = c.WGPUSType_ShaderSourceWGSL }, .code = sv(d.wgsl) };
+        const cd: c.WGPUShaderModuleDescriptor = .{ .nextInChain = &src.chain, .label = sv(d.label) };
+        return .{ .handle = c.wgpuDeviceCreateShaderModule(self.handle, &cd) orelse return error.CreateFailed };
+    }
+    /// Creates a bind group layout.
+    pub fn createBindGroupLayout(self: Device, d: BindGroupLayoutDescriptor) Error!BindGroupLayout {
+        const cd: c.WGPUBindGroupLayoutDescriptor = .{ .label = sv(d.label), .entryCount = d.entries.len, .entries = @ptrCast(d.entries.ptr) };
+        return .{ .handle = c.wgpuDeviceCreateBindGroupLayout(self.handle, &cd) orelse return error.CreateFailed };
+    }
+    /// Creates a bind group.
+    pub fn createBindGroup(self: Device, d: BindGroupDescriptor) Error!BindGroup {
+        const cd: c.WGPUBindGroupDescriptor = .{ .label = sv(d.label), .layout = d.layout.handle, .entryCount = d.entries.len, .entries = @ptrCast(d.entries.ptr) };
+        return .{ .handle = c.wgpuDeviceCreateBindGroup(self.handle, &cd) orelse return error.CreateFailed };
+    }
+    /// Creates a pipeline layout.
+    pub fn createPipelineLayout(self: Device, d: PipelineLayoutDescriptor) Error!PipelineLayout {
+        var handles: [16]c.WGPUBindGroupLayout = undefined;
+        std.debug.assert(d.bind_group_layouts.len <= handles.len);
+        for (d.bind_group_layouts, 0..) |l, i| handles[i] = l.handle;
+        const cd: c.WGPUPipelineLayoutDescriptor = .{ .label = sv(d.label), .bindGroupLayoutCount = d.bind_group_layouts.len, .bindGroupLayouts = &handles };
+        return .{ .handle = c.wgpuDeviceCreatePipelineLayout(self.handle, &cd) orelse return error.CreateFailed };
+    }
+    /// Creates a render pipeline.
+    pub fn createRenderPipeline(self: Device, d: RenderPipelineDescriptor) Error!RenderPipeline {
+        var frag: c.WGPUFragmentState = undefined;
+        var cd: c.WGPURenderPipelineDescriptor = .{
+            .label = sv(d.label),
+            .layout = if (d.layout) |l| l.handle else null,
+            .vertex = .{
+                .module = d.vertex.module.handle,
+                .entryPoint = sv(d.vertex.entry_point),
+                .bufferCount = d.vertex.buffers.len,
+                .buffers = @ptrCast(d.vertex.buffers.ptr),
+            },
+            .primitive = .{ .topology = @intFromEnum(d.primitive.topology), .frontFace = @intFromEnum(d.primitive.front_face), .cullMode = @intFromEnum(d.primitive.cull_mode) },
+            .depthStencil = d.depth_stencil,
+            .multisample = .{ .count = d.sample_count, .mask = 0xFFFF_FFFF },
+        };
+        if (d.fragment) |f| {
+            frag = .{ .module = f.module.handle, .entryPoint = sv(f.entry_point), .targetCount = f.targets.len, .targets = @ptrCast(f.targets.ptr) };
+            cd.fragment = &frag;
+        }
+        return .{ .handle = c.wgpuDeviceCreateRenderPipeline(self.handle, &cd) orelse return error.CreateFailed };
+    }
+    /// Creates a compute pipeline.
+    pub fn createComputePipeline(self: Device, d: ComputePipelineDescriptor) Error!ComputePipeline {
+        const cd: c.WGPUComputePipelineDescriptor = .{
+            .label = sv(d.label),
+            .layout = if (d.layout) |l| l.handle else null,
+            .compute = .{ .module = d.module.handle, .entryPoint = sv(d.entry_point) },
+        };
+        return .{ .handle = c.wgpuDeviceCreateComputePipeline(self.handle, &cd) orelse return error.CreateFailed };
+    }
+    /// Starts recording commands.
+    pub fn createCommandEncoder(self: Device, label: ?[]const u8) Error!CommandEncoder {
+        const cd: c.WGPUCommandEncoderDescriptor = .{ .label = sv(label) };
+        return .{ .handle = c.wgpuDeviceCreateCommandEncoder(self.handle, &cd) orelse return error.CreateFailed };
+    }
+};
+
+/// Submission queue.
+pub const Queue = struct {
+    handle: NonNull(c.WGPUQueue),
+
+    /// Drops this reference.
+    pub fn deinit(self: Queue) void {
+        c.wgpuQueueRelease(self.handle);
+    }
+    /// Submits finished command buffers (they stay valid; `deinit` them afterwards).
+    pub fn submit(self: Queue, cmds: []const CommandBuffer) void {
+        var handles: [16]c.WGPUCommandBuffer = undefined;
+        std.debug.assert(cmds.len <= handles.len);
+        for (cmds, 0..) |cb, i| handles[i] = cb.handle;
+        c.wgpuQueueSubmit(self.handle, cmds.len, &handles);
+    }
+    /// Uploads `data` into `buf` at `offset` (offset and size must be multiples of 4).
+    pub fn writeBuffer(self: Queue, buf: Buffer, offset: u64, data: []const u8) void {
+        c.wgpuQueueWriteBuffer(self.handle, buf.handle, offset, data.ptr, data.len);
+    }
+    /// Uploads `data` into a texture region.
+    pub fn writeTexture(self: Queue, dst: TexelCopyTexture, data: []const u8, layout: TexelCopyBufferLayout, size: Extent3D) void {
+        const d = dst.toC();
+        const l: c.WGPUTexelCopyBufferLayout = .{ .offset = layout.offset, .bytesPerRow = layout.bytes_per_row, .rowsPerImage = layout.rows_per_image };
+        const s: c.WGPUExtent3D = @bitCast(size);
+        c.wgpuQueueWriteTexture(self.handle, &d, data.ptr, data.len, &l, &s);
+    }
+};
+
+// ---------------------------------------------------------------- resources
+
+/// GPU buffer.
+pub const Buffer = struct {
+    handle: NonNull(c.WGPUBuffer),
+
+    /// Drops this reference.
+    pub fn deinit(self: Buffer) void {
+        c.wgpuBufferRelease(self.handle);
+    }
+    /// Frees GPU memory immediately.
+    pub fn destroy(self: Buffer) void {
+        c.wgpuBufferDestroy(self.handle);
+    }
+    /// Size in bytes.
+    pub fn size(self: Buffer) u64 {
+        return c.wgpuBufferGetSize(self.handle);
+    }
+    /// Starts mapping; `cb` fires from `Instance.processEvents` / `Device.poll` (native) or the event loop (web).
+    pub fn mapAsync(self: Buffer, mode: MapMode, offset: usize, len: usize, cb: MapCallback, ctx: ?*anyopaque) void {
+        _ = c.wgpuBufferMapAsync(self.handle, @bitCast(mode), offset, len, .{
+            .mode = c.WGPUCallbackMode_AllowProcessEvents,
+            .callback = mapThunk,
+            .userdata1 = @ptrCast(@constCast(cb)),
+            .userdata2 = ctx,
+        });
+    }
+    /// Blocking map (native only): maps then polls `device` until done.
+    pub fn mapBlocking(self: Buffer, device: Device, mode: MapMode, offset: usize, len: usize) Error!void {
+        if (is_wasm) @compileError("mapBlocking is native-only");
+        const State = struct { status: ?MapStatus = null };
+        var state: State = .{};
+        const cb = struct {
+            fn f(status: MapStatus, ctx: ?*anyopaque) void {
+                const s: *State = @ptrCast(@alignCast(ctx.?));
+                s.status = status;
+            }
+        }.f;
+        self.mapAsync(mode, offset, len, cb, &state);
+        var spins: usize = 0;
+        while (state.status == null) : (spins += 1) {
+            if (spins > 100_000) return error.Timeout;
+            _ = device.poll(true);
+        }
+        if (state.status.? != .success) return error.MapFailed;
+    }
+    /// The mapped bytes as `[]const T` (after a successful map).
+    pub fn mappedRange(self: Buffer, comptime T: type, offset: usize, count: usize) ?[]const T {
+        const p = c.wgpuBufferGetConstMappedRange(self.handle, offset, count * @sizeOf(T)) orelse return null;
+        return @as([*]const T, @ptrCast(@alignCast(p)))[0..count];
+    }
+    /// The writable mapped bytes as `[]T` (map-write or `mapped_at_creation`).
+    pub fn mappedRangeMut(self: Buffer, comptime T: type, offset: usize, count: usize) ?[]T {
+        const p = c.wgpuBufferGetMappedRange(self.handle, offset, count * @sizeOf(T)) orelse return null;
+        return @as([*]T, @ptrCast(@alignCast(p)))[0..count];
+    }
+    /// Ends a mapping.
+    pub fn unmap(self: Buffer) void {
+        c.wgpuBufferUnmap(self.handle);
+    }
+};
+
+/// GPU texture.
+pub const Texture = struct {
+    handle: NonNull(c.WGPUTexture),
+
+    /// Drops this reference.
+    pub fn deinit(self: Texture) void {
+        c.wgpuTextureRelease(self.handle);
+    }
+    /// Frees GPU memory immediately.
+    pub fn destroy(self: Texture) void {
+        c.wgpuTextureDestroy(self.handle);
+    }
+    /// Width in texels.
+    pub fn width(self: Texture) u32 {
+        return c.wgpuTextureGetWidth(self.handle);
+    }
+    /// Height in texels.
+    pub fn height(self: Texture) u32 {
+        return c.wgpuTextureGetHeight(self.handle);
+    }
+    /// Texel format.
+    pub fn format(self: Texture) TextureFormat {
+        return @enumFromInt(c.wgpuTextureGetFormat(self.handle));
+    }
+    /// Creates a view (default descriptor = whole texture).
+    pub fn createView(self: Texture, d: TextureViewDescriptor) Error!TextureView {
+        const cd: c.WGPUTextureViewDescriptor = .{
+            .label = sv(d.label),
+            .format = @intFromEnum(d.format),
+            .dimension = @intFromEnum(d.dimension),
+            .baseMipLevel = d.base_mip_level,
+            .mipLevelCount = d.mip_level_count orelse undefined_u32,
+            .baseArrayLayer = d.base_array_layer,
+            .arrayLayerCount = d.array_layer_count orelse undefined_u32,
+            .aspect = @intFromEnum(d.aspect),
+            .usage = 0,
+        };
+        return .{ .handle = c.wgpuTextureCreateView(self.handle, &cd) orelse return error.CreateFailed };
+    }
+};
+
+/// View of a texture.
+pub const TextureView = struct {
+    handle: NonNull(c.WGPUTextureView),
+    /// Drops this reference.
+    pub fn deinit(self: TextureView) void {
+        c.wgpuTextureViewRelease(self.handle);
+    }
+};
+
+/// Sampler.
+pub const Sampler = struct {
+    handle: NonNull(c.WGPUSampler),
+    /// Drops this reference.
+    pub fn deinit(self: Sampler) void {
+        c.wgpuSamplerRelease(self.handle);
+    }
+};
+
+/// Compiled WGSL module.
+pub const ShaderModule = struct {
+    handle: NonNull(c.WGPUShaderModule),
+    /// Drops this reference.
+    pub fn deinit(self: ShaderModule) void {
+        c.wgpuShaderModuleRelease(self.handle);
+    }
+};
+
+/// Bind group layout.
+pub const BindGroupLayout = struct {
+    handle: NonNull(c.WGPUBindGroupLayout),
+    /// Drops this reference.
+    pub fn deinit(self: BindGroupLayout) void {
+        c.wgpuBindGroupLayoutRelease(self.handle);
+    }
+};
+
+/// Bind group.
+pub const BindGroup = struct {
+    handle: NonNull(c.WGPUBindGroup),
+    /// Drops this reference.
+    pub fn deinit(self: BindGroup) void {
+        c.wgpuBindGroupRelease(self.handle);
+    }
+};
+
+/// Pipeline layout.
+pub const PipelineLayout = struct {
+    handle: NonNull(c.WGPUPipelineLayout),
+    /// Drops this reference.
+    pub fn deinit(self: PipelineLayout) void {
+        c.wgpuPipelineLayoutRelease(self.handle);
+    }
+};
+
+/// Render pipeline.
+pub const RenderPipeline = struct {
+    handle: NonNull(c.WGPURenderPipeline),
+    /// Drops this reference.
+    pub fn deinit(self: RenderPipeline) void {
+        c.wgpuRenderPipelineRelease(self.handle);
+    }
+    /// The auto-derived layout of group `index` (release with `deinit`).
+    pub fn bindGroupLayout(self: RenderPipeline, index: u32) BindGroupLayout {
+        return .{ .handle = c.wgpuRenderPipelineGetBindGroupLayout(self.handle, index).? };
+    }
+};
+
+/// Compute pipeline.
+pub const ComputePipeline = struct {
+    handle: NonNull(c.WGPUComputePipeline),
+    /// Drops this reference.
+    pub fn deinit(self: ComputePipeline) void {
+        c.wgpuComputePipelineRelease(self.handle);
+    }
+    /// The auto-derived layout of group `index` (release with `deinit`).
+    pub fn bindGroupLayout(self: ComputePipeline, index: u32) BindGroupLayout {
+        return .{ .handle = c.wgpuComputePipelineGetBindGroupLayout(self.handle, index).? };
+    }
+};
+
+// ---------------------------------------------------------------- command encoding
+
+/// Finished command list.
+pub const CommandBuffer = struct {
+    handle: NonNull(c.WGPUCommandBuffer),
+    /// Drops this reference.
+    pub fn deinit(self: CommandBuffer) void {
+        c.wgpuCommandBufferRelease(self.handle);
+    }
+};
+
+/// Records passes and copies.
+pub const CommandEncoder = struct {
+    handle: NonNull(c.WGPUCommandEncoder),
+
+    /// Drops this reference.
+    pub fn deinit(self: CommandEncoder) void {
+        c.wgpuCommandEncoderRelease(self.handle);
+    }
+    /// Begins a render pass; end it with `RenderPass.end` then `deinit`.
+    pub fn beginRenderPass(self: CommandEncoder, d: RenderPassDescriptor) Error!RenderPass {
+        const cd: c.WGPURenderPassDescriptor = .{
+            .label = sv(d.label),
+            .colorAttachmentCount = d.color_attachments.len,
+            .colorAttachments = @ptrCast(d.color_attachments.ptr),
+            .depthStencilAttachment = d.depth_stencil,
+        };
+        return .{ .handle = c.wgpuCommandEncoderBeginRenderPass(self.handle, &cd) orelse return error.CreateFailed };
+    }
+    /// Begins a compute pass; end it with `ComputePass.end` then `deinit`.
+    pub fn beginComputePass(self: CommandEncoder, label: ?[]const u8) Error!ComputePass {
+        const cd: c.WGPUComputePassDescriptor = .{ .label = sv(label) };
+        return .{ .handle = c.wgpuCommandEncoderBeginComputePass(self.handle, &cd) orelse return error.CreateFailed };
+    }
+    /// Copies between buffers (offsets and size multiples of 4).
+    pub fn copyBufferToBuffer(self: CommandEncoder, src: Buffer, src_offset: u64, dst: Buffer, dst_offset: u64, size: u64) void {
+        c.wgpuCommandEncoderCopyBufferToBuffer(self.handle, src.handle, src_offset, dst.handle, dst_offset, size);
+    }
+    /// Copies a texture region into a buffer (rows aligned to 256 bytes).
+    pub fn copyTextureToBuffer(self: CommandEncoder, src: TexelCopyTexture, dst: Buffer, layout: TexelCopyBufferLayout, size: Extent3D) void {
+        const s = src.toC();
+        const d: c.WGPUTexelCopyBufferInfo = .{ .layout = .{ .offset = layout.offset, .bytesPerRow = layout.bytes_per_row, .rowsPerImage = layout.rows_per_image }, .buffer = dst.handle };
+        const e: c.WGPUExtent3D = @bitCast(size);
+        c.wgpuCommandEncoderCopyTextureToBuffer(self.handle, &s, &d, &e);
+    }
+    /// Copies buffer contents into a texture region (rows aligned to 256 bytes).
+    pub fn copyBufferToTexture(self: CommandEncoder, src: Buffer, layout: TexelCopyBufferLayout, dst: TexelCopyTexture, size: Extent3D) void {
+        const s: c.WGPUTexelCopyBufferInfo = .{ .layout = .{ .offset = layout.offset, .bytesPerRow = layout.bytes_per_row, .rowsPerImage = layout.rows_per_image }, .buffer = src.handle };
+        const d = dst.toC();
+        const e: c.WGPUExtent3D = @bitCast(size);
+        c.wgpuCommandEncoderCopyBufferToTexture(self.handle, &s, &d, &e);
+    }
+    /// Copies between textures.
+    pub fn copyTextureToTexture(self: CommandEncoder, src: TexelCopyTexture, dst: TexelCopyTexture, size: Extent3D) void {
+        const s = src.toC();
+        const d = dst.toC();
+        const e: c.WGPUExtent3D = @bitCast(size);
+        c.wgpuCommandEncoderCopyTextureToTexture(self.handle, &s, &d, &e);
+    }
+    /// Ends recording.
+    pub fn finish(self: CommandEncoder) Error!CommandBuffer {
+        return .{ .handle = c.wgpuCommandEncoderFinish(self.handle, null) orelse return error.CreateFailed };
+    }
+};
+
+/// Records draw commands.
+pub const RenderPass = struct {
+    handle: NonNull(c.WGPURenderPassEncoder),
+
+    /// Drops this reference (after `end`).
+    pub fn deinit(self: RenderPass) void {
+        c.wgpuRenderPassEncoderRelease(self.handle);
+    }
+    /// Ends the pass.
+    pub fn end(self: RenderPass) void {
+        c.wgpuRenderPassEncoderEnd(self.handle);
+    }
+    /// Selects the pipeline.
+    pub fn setPipeline(self: RenderPass, p: RenderPipeline) void {
+        c.wgpuRenderPassEncoderSetPipeline(self.handle, p.handle);
+    }
+    /// Binds a group (no dynamic offsets).
+    pub fn setBindGroup(self: RenderPass, index: u32, g: BindGroup) void {
+        c.wgpuRenderPassEncoderSetBindGroup(self.handle, index, g.handle, 0, null);
+    }
+    /// Binds a vertex buffer range.
+    pub fn setVertexBuffer(self: RenderPass, slot: u32, b: Buffer, offset: u64, size: u64) void {
+        c.wgpuRenderPassEncoderSetVertexBuffer(self.handle, slot, b.handle, offset, size);
+    }
+    /// Binds an index buffer range.
+    pub fn setIndexBuffer(self: RenderPass, b: Buffer, format: IndexFormat, offset: u64, size: u64) void {
+        c.wgpuRenderPassEncoderSetIndexBuffer(self.handle, b.handle, @intFromEnum(format), offset, size);
+    }
+    /// Sets the viewport.
+    pub fn setViewport(self: RenderPass, x: f32, y: f32, w: f32, h: f32, min_depth: f32, max_depth: f32) void {
+        c.wgpuRenderPassEncoderSetViewport(self.handle, x, y, w, h, min_depth, max_depth);
+    }
+    /// Sets the scissor rectangle.
+    pub fn setScissorRect(self: RenderPass, x: u32, y: u32, w: u32, h: u32) void {
+        c.wgpuRenderPassEncoderSetScissorRect(self.handle, x, y, w, h);
+    }
+    /// Draws non-indexed primitives.
+    pub fn draw(self: RenderPass, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32) void {
+        c.wgpuRenderPassEncoderDraw(self.handle, vertex_count, instance_count, first_vertex, first_instance);
+    }
+    /// Draws indexed primitives.
+    pub fn drawIndexed(self: RenderPass, index_count: u32, instance_count: u32, first_index: u32, base_vertex: i32, first_instance: u32) void {
+        c.wgpuRenderPassEncoderDrawIndexed(self.handle, index_count, instance_count, first_index, base_vertex, first_instance);
+    }
+};
+
+/// Records compute dispatches.
+pub const ComputePass = struct {
+    handle: NonNull(c.WGPUComputePassEncoder),
+
+    /// Drops this reference (after `end`).
+    pub fn deinit(self: ComputePass) void {
+        c.wgpuComputePassEncoderRelease(self.handle);
+    }
+    /// Ends the pass.
+    pub fn end(self: ComputePass) void {
+        c.wgpuComputePassEncoderEnd(self.handle);
+    }
+    /// Selects the pipeline.
+    pub fn setPipeline(self: ComputePass, p: ComputePipeline) void {
+        c.wgpuComputePassEncoderSetPipeline(self.handle, p.handle);
+    }
+    /// Binds a group (no dynamic offsets).
+    pub fn setBindGroup(self: ComputePass, index: u32, g: BindGroup) void {
+        c.wgpuComputePassEncoderSetBindGroup(self.handle, index, g.handle, 0, null);
+    }
+    /// Dispatches `x * y * z` workgroups.
+    pub fn dispatchWorkgroups(self: ComputePass, x: u32, y: u32, z: u32) void {
+        c.wgpuComputePassEncoderDispatchWorkgroups(self.handle, x, y, z);
+    }
+};
+
+// ---------------------------------------------------------------- layout assertions
+
+comptime {
+    const pairs = .{
+        .{ BindGroupLayoutEntry, c.WGPUBindGroupLayoutEntry },
+        .{ BufferBindingLayout, c.WGPUBufferBindingLayout },
+        .{ SamplerBindingLayout, c.WGPUSamplerBindingLayout },
+        .{ TextureBindingLayout, c.WGPUTextureBindingLayout },
+        .{ StorageTextureBindingLayout, c.WGPUStorageTextureBindingLayout },
+        .{ BindGroupEntry, c.WGPUBindGroupEntry },
+        .{ VertexAttribute, c.WGPUVertexAttribute },
+        .{ VertexBufferLayout, c.WGPUVertexBufferLayout },
+        .{ BlendComponent, c.WGPUBlendComponent },
+        .{ BlendState, c.WGPUBlendState },
+        .{ ColorTargetState, c.WGPUColorTargetState },
+        .{ RenderPassColorAttachment, c.WGPURenderPassColorAttachment },
+        .{ Extent3D, c.WGPUExtent3D },
+        .{ Origin3D, c.WGPUOrigin3D },
+        .{ Color, c.WGPUColor },
+    };
+    for (pairs) |p| {
+        if (@sizeOf(p[0]) != @sizeOf(p[1]) or @alignOf(p[0]) != @alignOf(p[1]))
+            @compileError("layout mismatch between " ++ @typeName(p[0]) ++ " and " ++ @typeName(p[1]));
+        const zf = @typeInfo(p[0]).@"struct".fields;
+        const cf = @typeInfo(p[1]).@"struct".fields;
+        if (zf.len != cf.len) @compileError("field count mismatch: " ++ @typeName(p[0]));
+        for (zf, cf) |a, b| {
+            if (@offsetOf(p[0], a.name) != @offsetOf(p[1], b.name))
+                @compileError("offset mismatch in " ++ @typeName(p[0]) ++ "." ++ a.name);
+        }
+    }
+}
