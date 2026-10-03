@@ -20,3 +20,4 @@
 {"op":"add","id":"01M3ZRXN4P0WBN6TJET5KHXE0H","title":"Render-thread frame loop (desktop) with thread-safe command queue","body":"","tags":[],"short":"01M3ZRXN4","ts":1790993945750}
 {"op":"in","task":"01M3ZRXN4P0WBN6TJET5KHXE0H","arc":"01M3ZRXMZ17SWGYZK2C0SPYQBV","seq":7,"ts":1790993945753}
 {"op":"dep","from":"01M3ZRXN4P0WBN6TJET5KHXE0H","to":"01M3ZRXN2AX7Z5HK7Y860JWW29","ts":1790993945759}
+{"op":"setPriority","id":"01M3ZRXMZTJBXD19HPJQ1DH5MN","priority":10,"ts":1791049763654}
