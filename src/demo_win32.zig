@@ -93,9 +93,42 @@ fn logEvent(ev: wgz.input.InputEvent) void {
     }
 }
 
+fn onFrame(_: ?*anyopaque, f: *wgz.frame_loop.Frame) anyerror!void {
+    const t = f.time_s;
+    const r = 0.5 + 0.5 * @sin(t * 2.0);
+    const g = 0.5 + 0.5 * @sin(t * 2.0 + 2.1);
+    const b = 0.5 + 0.5 * @sin(t * 2.0 + 4.2);
+    const enc = try f.device.createCommandEncoder(null);
+    defer enc.deinit();
+    const pass = try enc.beginRenderPass(.{ .color_attachments = &.{gpu.RenderPassColorAttachment.clear(f.view, .{ .r = r, .g = g, .b = b, .a = 1 })} });
+    pass.end();
+    pass.deinit();
+    const cb = try enc.finish();
+    defer cb.deinit();
+    f.queue.submit(&.{cb});
+}
+
+const Hook = struct {
+    loop: *wgz.frame_loop.FrameLoop,
+    fn onMetrics(ctx: ?*anyopaque, m: wgz.input.Metrics) void {
+        const self: *Hook = @ptrCast(@alignCast(ctx.?));
+        self.loop.resize(m);
+    }
+};
+
+fn logLoopEvent(ev: wgz.frame_loop.Event) void {
+    switch (ev) {
+        .reconfigured => |r| std.debug.print("loop: surface configured {d}x{d} ({s})\n", .{ r.width, r.height, @tagName(r.reason) }),
+        .surface_problem => |p| std.debug.print("loop: surface problem {s}\n", .{@tagName(p)}),
+        .frame_error => |e| std.debug.print("loop: frame error {s}\n", .{e}),
+        .gpu_error => std.debug.print("loop: gpu error {s}\n", .{ev.gpuMessage()}),
+        else => std.debug.print("loop: {s}\n", .{@tagName(ev)}),
+    }
+}
+
 pub fn main(init: std.process.Init) !void {
     const alloc = init.gpa;
-    var seconds: f64 = 4;
+    var seconds: f64 = 5;
     var do_inject = false;
     var it = try init.minimal.args.iterateAllocator(alloc);
     defer it.deinit();
@@ -111,31 +144,39 @@ pub fn main(init: std.process.Init) !void {
     defer child.destroy();
     host.attach(child);
 
+    var loop: wgz.frame_loop.FrameLoop = .{};
+    var hook: Hook = .{ .loop = &loop };
+    child.setMetricsHook(Hook.onMetrics, &hook);
+
     const instance = try gpu.Instance.init();
     defer instance.deinit();
     const surf = try child.createSurface(instance);
     defer surf.deinit();
     const adapter = try instance.requestAdapter(.{ .backend_type = .d3d12 });
     defer adapter.deinit();
-    const device = try adapter.requestDevice(instance, .{});
+    const device = try adapter.requestDevice(instance, .{ .on_error = wgz.frame_loop.FrameLoop.gpuErrorCallback, .on_error_ctx = &loop });
     defer device.deinit();
-    const queue = device.queue();
-    defer queue.deinit();
     const fmt = surf.preferredFormat(adapter) orelse return error.NoFormat;
     std.debug.print("adapter: {s}, surface format {s}\n", .{ adapter.info().name(), @tagName(fmt) });
 
-    var cfg_w: u32 = 0;
-    var cfg_h: u32 = 0;
+    loop.init(.{ .surface = surf, .device = device, .format = fmt, .metrics = child.metrics(), .on_frame = onFrame, .input = &child.input });
+    try loop.start();
+    defer loop.deinit();
+
+    // From here this thread only pumps messages, drains events and resizes the parent window.
     const start = sync.nowNs();
-    var frames: u32 = 0;
     var inject_step: u32 = 0;
     var next_inject = start + 1_200_000_000;
+    var resize_step: usize = 0;
+    const resizes = [_][2]u32{ .{ 640, 400 }, .{ 1000, 640 }, .{ 480, 320 } };
     while (host.pump()) {
         const now = sync.nowNs();
         const t: f64 = @as(f64, @floatFromInt(now - start)) / 1e9;
-        if (t > seconds) {
-            std.debug.print("done: {d} frames in {d:.1}s\n", .{ frames, t });
-            break;
+        if (t > seconds) break;
+        if (resize_step < resizes.len and t > 0.8 + @as(f64, @floatFromInt(resize_step)) * 0.9) {
+            std.debug.print("host: resize client to {d}x{d}\n", .{ resizes[resize_step][0], resizes[resize_step][1] });
+            host.resizeClient(resizes[resize_step][0], resizes[resize_step][1]);
+            resize_step += 1;
         }
         if (do_inject and now >= next_inject and inject_step < 10) {
             inject(child, inject_step);
@@ -143,41 +184,10 @@ pub fn main(init: std.process.Init) !void {
             next_inject = now + 150_000_000;
         }
         while (child.input.pop()) |ev| logEvent(ev);
-
-        const m = child.metrics();
-        if (m.width == 0 or m.height == 0) {
-            sync.sleepMs(16);
-            continue;
-        }
-        if (m.width != cfg_w or m.height != cfg_h) {
-            surf.configure(.{ .device = device, .format = fmt, .width = m.width, .height = m.height });
-            cfg_w = m.width;
-            cfg_h = m.height;
-        }
-        const frame = surf.acquire();
-        defer frame.deinit();
-        switch (frame.status) {
-            .ok, .suboptimal => {},
-            .outdated, .lost => {
-                cfg_w = 0;
-                continue;
-            },
-            else => continue,
-        }
-        const view = try frame.texture.?.createView(.{});
-        defer view.deinit();
-        const enc = try device.createCommandEncoder(null);
-        defer enc.deinit();
-        const r = 0.5 + 0.5 * @sin(t * 2.0);
-        const g = 0.5 + 0.5 * @sin(t * 2.0 + 2.1);
-        const b = 0.5 + 0.5 * @sin(t * 2.0 + 4.2);
-        const pass = try enc.beginRenderPass(.{ .color_attachments = &.{gpu.RenderPassColorAttachment.clear(view, .{ .r = r, .g = g, .b = b, .a = 1 })} });
-        pass.end();
-        pass.deinit();
-        const cb = try enc.finish();
-        defer cb.deinit();
-        queue.submit(&.{cb});
-        surf.present();
-        frames += 1;
+        while (loop.pollEvent()) |ev| logLoopEvent(ev);
+        sync.sleepMs(4);
     }
+    loop.stop();
+    while (loop.pollEvent()) |ev| logLoopEvent(ev);
+    std.debug.print("done: {d} frames\n", .{loop.frameCount()});
 }

@@ -23,6 +23,7 @@ All zig commands in this repo on `/mnt/c` need `ZIG_LOCAL_CACHE_DIR` outside the
 
 - `zig build test`: host tests. On Linux the headless harness requests the fallback adapter, so they run on lavapipe with no `VK_ICD_FILENAMES` needed.
 - `zig build test-windows`: cross-compiles the tests for x86_64-windows-gnu and runs the `.exe` from WSL (Windows interop), on D3D12 and the real GPU. One extra test repeats a compute round trip on Vulkan.
+- `zig build demo-win32 -- [seconds] [--inject]`: opens a Win32 window with a wgz child surface on the frame loop, resizes it, and logs pointer events. `--inject` drives it with synthetic touch and mouse input.
 - `zig build wasm`: compile the wasm32-freestanding side.
 - Dependents: `.wgz = .{ .path = "../wgz" }`, then `b.dependency("wgz", .{ .target = t, .optimize = o }).module("wgz")`. Only the dependent's target package is fetched; the dev steps above exist only when wgz is the root package.
 
@@ -32,5 +33,7 @@ All zig commands in this repo on `/mnt/c` need `ZIG_LOCAL_CACHE_DIR` outside the
 
 - Blocking helpers (`Instance.requestAdapter`, `Adapter.requestDevice`, `Buffer.mapBlocking`, `Device.poll`) are native-only; wasm uses async paths through the shim.
 - `r8` storage textures need the `texture_formats_tier1` feature; that test skips where the adapter lacks it (lavapipe and the Intel Arc D3D12 adapter both lack it).
+
+`wgz.surface` is the presentable surface (configure, acquire, present). `wgz.win32` (Windows only) holds `ChildWindow`, a wgz-owned child HWND of a host parent that forwards WM_POINTER input and size/DPI changes into a thread-safe `wgz.input.InputQueue`. `wgz.frame_loop` runs the render thread: hosts `post` commands, `resize`, and `pollEvent`, and the thread acquires, calls `on_frame` and presents. Create and pump the window on one thread; render on the loop's thread.
 
 Its first consumer is [mapper](../mapper). Embedded in A2; design context is [map-and-sync.md](../../docs/design/map-and-sync.md), and work is tracked in A2's tracker.

@@ -1,0 +1,97 @@
+//! Windows-only test: the frame loop on a hidden window, with resizes, a posted closure and clean stop.
+const std = @import("std");
+const gpu = @import("gpu.zig");
+const win32 = @import("surface_win32.zig");
+const input = @import("input.zig");
+const frame_loop = @import("frame_loop.zig");
+const sync = @import("sync.zig");
+
+fn clearFrame(_: ?*anyopaque, f: *frame_loop.Frame) anyerror!void {
+    const enc = try f.device.createCommandEncoder(null);
+    defer enc.deinit();
+    const pass = try enc.beginRenderPass(.{ .color_attachments = &.{gpu.RenderPassColorAttachment.clear(f.view, .{ .r = 0.2, .g = 0.2, .b = 0.6, .a = 1 })} });
+    pass.end();
+    pass.deinit();
+    const cb = try enc.finish();
+    defer cb.deinit();
+    f.queue.submit(&.{cb});
+}
+
+const Hook = struct {
+    loop: *frame_loop.FrameLoop,
+    fn onMetrics(ctx: ?*anyopaque, m: input.Metrics) void {
+        const self: *Hook = @ptrCast(@alignCast(ctx.?));
+        self.loop.resize(m);
+    }
+};
+
+fn markCalled(p: ?*anyopaque, _: *frame_loop.FrameLoop) void {
+    const flag: *std.atomic.Value(bool) = @ptrCast(@alignCast(p.?));
+    flag.store(true, .release);
+}
+
+test "frame loop: renders on its own thread, follows resizes, runs posted closures, stops cleanly" {
+    const alloc = std.testing.allocator;
+    const host = try win32.HostWindow.create(alloc, std.unicode.utf8ToUtf16LeStringLiteral("wgz loop test"), 320, 200, false);
+    defer host.destroy();
+    const child = try win32.ChildWindow.create(alloc, host.hwnd, .{ .width = 320, .height = 200 });
+    defer child.destroy();
+    host.attach(child);
+
+    var loop: frame_loop.FrameLoop = .{};
+    var hook: Hook = .{ .loop = &loop };
+    child.setMetricsHook(Hook.onMetrics, &hook);
+
+    const instance = try gpu.Instance.init();
+    defer instance.deinit();
+    const surf = try child.createSurface(instance);
+    defer surf.deinit();
+    const adapter = try instance.requestAdapter(.{ .backend_type = .d3d12 });
+    defer adapter.deinit();
+    const device = try adapter.requestDevice(instance, .{ .on_error = frame_loop.FrameLoop.gpuErrorCallback, .on_error_ctx = &loop });
+    defer device.deinit();
+    const fmt = surf.preferredFormat(adapter) orelse return error.NoFormat;
+
+    loop.init(.{ .surface = surf, .device = device, .format = fmt, .metrics = child.metrics(), .on_frame = clearFrame, .input = &child.input });
+    try loop.start();
+    defer loop.stop();
+
+    var called = std.atomic.Value(bool).init(false);
+    try std.testing.expect(loop.post(.{ .call = .{ .func = markCalled, .ctx = &called } }));
+
+    // Resize the window (on this, the window thread) while the render thread is running.
+    const sizes = [_][2]u32{ .{ 400, 240 }, .{ 500, 300 }, .{ 360, 220 } };
+    for (sizes) |s| {
+        host.resizeClient(s[0], s[1]);
+        const t0 = sync.nowNs();
+        while (sync.nowNs() - t0 < 150_000_000) {
+            _ = host.pump();
+            sync.sleepMs(5);
+        }
+    }
+
+    var saw_started = false;
+    var last_cfg: [2]u32 = .{ 0, 0 };
+    var errors: usize = 0;
+    sync.sleepMs(100);
+    while (loop.pollEvent()) |ev| switch (ev) {
+        .started => saw_started = true,
+        .reconfigured => |r| last_cfg = .{ r.width, r.height },
+        .frame_error, .gpu_error => errors += 1,
+        else => {},
+    };
+    try std.testing.expect(saw_started);
+    try std.testing.expect(called.load(.acquire));
+    try std.testing.expect(loop.frameCount() > 3);
+    try std.testing.expectEqual(@as(u32, 360), last_cfg[0]);
+    try std.testing.expectEqual(@as(u32, 220), last_cfg[1]);
+    try std.testing.expectEqual(@as(usize, 0), errors);
+
+    loop.stop();
+    try std.testing.expect(!loop.isRunning());
+    var saw_stopped = false;
+    while (loop.pollEvent()) |ev| if (ev == .stopped) {
+        saw_stopped = true;
+    };
+    try std.testing.expect(saw_stopped);
+}

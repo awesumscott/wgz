@@ -1,0 +1,414 @@
+//! Desktop render-thread frame loop (native only).
+//!
+//! Zig owns the loop: a dedicated render thread acquires the surface texture, calls the per-frame
+//! callback (update + encode + submit) and presents. Hosts never touch the GPU surface; they only
+//! enqueue work (`post`, `resize`) and drain events (`pollEvent`). Window-system message pumping
+//! stays on the window's own thread (see `surface_win32`), which feeds `resize` from its
+//! metrics hook.
+//!
+//! Threading summary:
+//! - host/window threads: `start`, `stop`, `post`, `resize`, `pollEvent` (all thread-safe)
+//! - render thread: owns the surface, device submission, `on_frame` and posted closures
+//! - `Mailbox` is the only shared state: bounded command queue, bounded event queue, and a
+//!   latest-wins slot for size/DPI so a drag-resize can never overflow or lose its final size.
+const std = @import("std");
+const gpu = @import("gpu.zig");
+const input = @import("input.zig");
+const surface = @import("surface.zig");
+const sync = @import("sync.zig");
+
+/// Host to render-thread command. Processed in FIFO order at the top of each frame.
+pub const Command = union(enum) {
+    /// Changes vsync behaviour (reconfigures the surface).
+    set_present_mode: surface.PresentMode,
+    /// Runs `func` on the render thread between frames (a "closure": capture state through `ctx`).
+    call: struct { func: *const fn (ctx: ?*anyopaque, loop: *FrameLoop) void, ctx: ?*anyopaque },
+    /// Opaque tagged command delivered to `Options.on_command`.
+    user: struct { tag: u32, a: u64 = 0, b: u64 = 0 },
+};
+
+/// Why the surface was reconfigured.
+pub const ReconfigureReason = enum { initial, resize, present_mode, outdated, lost, suboptimal };
+
+/// Render-thread to host event.
+pub const Event = union(enum) {
+    /// The render thread is running.
+    started,
+    /// The render thread exited cleanly.
+    stopped,
+    /// The surface was (re)configured at this size.
+    reconfigured: struct { width: u32, height: u32, reason: ReconfigureReason },
+    /// A frame could not be acquired (informational; the loop recovers by reconfiguring or retrying).
+    surface_problem: surface.AcquireStatus,
+    /// `on_frame` or a posted closure failed (static error name).
+    frame_error: []const u8,
+    /// Uncaptured device error, forwarded by `FrameLoop.gpuErrorCallback`.
+    gpu_error: struct { kind: gpu.ErrorType, len: u8, msg: [159]u8 },
+    /// Event produced by the engine through `Frame.emit`.
+    user: struct { tag: u32, a: u64 = 0, b: u64 = 0 },
+
+    /// The message of a `gpu_error` event.
+    pub fn gpuMessage(self: *const Event) []const u8 {
+        return switch (self.*) {
+            .gpu_error => |g| g.msg[0..g.len],
+            else => "",
+        };
+    }
+};
+
+/// Cross-thread state: command queue, event queue, latest-wins metrics slot and the run flag.
+/// Usable without a GPU, so it is unit-tested on every host.
+pub const Mailbox = struct {
+    commands: sync.BoundedQueue(Command, 256) = .{},
+    events: sync.BoundedQueue(Event, 256) = .{},
+    running: std.atomic.Value(bool) = .init(false),
+    slot_lock: sync.SpinLock = .{},
+    slot: ?input.Metrics = null,
+
+    /// Host side: enqueue a command. False when the queue is full (nothing was queued).
+    pub fn post(self: *Mailbox, cmd: Command) bool {
+        return self.commands.push(cmd);
+    }
+    /// Host side: publish the latest size/DPI; earlier unconsumed values are superseded.
+    pub fn resize(self: *Mailbox, m: input.Metrics) void {
+        self.slot_lock.lock();
+        defer self.slot_lock.unlock();
+        self.slot = m;
+    }
+    /// Host side: next event, if any.
+    pub fn pollEvent(self: *Mailbox) ?Event {
+        return self.events.pop();
+    }
+    /// Render side: next command.
+    pub fn nextCommand(self: *Mailbox) ?Command {
+        return self.commands.pop();
+    }
+    /// Render side: takes the pending size/DPI, if one was published since the last call.
+    pub fn takeMetrics(self: *Mailbox) ?input.Metrics {
+        self.slot_lock.lock();
+        defer self.slot_lock.unlock();
+        defer self.slot = null;
+        return self.slot;
+    }
+    /// Render side (or any thread): publish an event. False when the queue is full.
+    pub fn emit(self: *Mailbox, ev: Event) bool {
+        return self.events.push(ev);
+    }
+};
+
+/// What `Options.on_frame` receives each frame.
+pub const Frame = struct {
+    loop: *FrameLoop,
+    device: gpu.Device,
+    queue: gpu.Queue,
+    /// Texture to render into (view covers the whole surface texture).
+    texture: gpu.Texture,
+    view: gpu.TextureView,
+    format: gpu.TextureFormat,
+    width: u32,
+    height: u32,
+    /// UI scale (dpi / 96).
+    scale: f32,
+    /// Frames presented so far (0 for the first).
+    index: u64,
+    /// Seconds since the loop started, and since the previous frame.
+    time_s: f64,
+    dt_s: f64,
+    /// The window's input queue when `Options.input` was given; drain it here.
+    input: ?*input.InputQueue,
+
+    /// Publishes an engine event to the host.
+    pub fn emit(self: *const Frame, tag: u32, a: u64, b: u64) void {
+        _ = self.loop.mailbox.emit(.{ .user = .{ .tag = tag, .a = a, .b = b } });
+    }
+};
+
+/// Frame callback: update, encode and submit. Errors are reported as `frame_error` events.
+pub const FrameFn = *const fn (userdata: ?*anyopaque, frame: *Frame) anyerror!void;
+/// Handler for `Command.user`, run on the render thread.
+pub const CommandFn = *const fn (userdata: ?*anyopaque, loop: *FrameLoop, tag: u32, a: u64, b: u64) void;
+
+/// Loop configuration.
+pub const Options = struct {
+    surface: surface.Surface,
+    device: gpu.Device,
+    format: gpu.TextureFormat,
+    /// Initial size/DPI (use the window's current metrics).
+    metrics: input.Metrics,
+    present_mode: surface.PresentMode = .fifo,
+    on_frame: FrameFn,
+    on_command: ?CommandFn = null,
+    userdata: ?*anyopaque = null,
+    /// Window input queue exposed to `on_frame` (does not change who may drain it).
+    input: ?*input.InputQueue = null,
+};
+
+/// The render loop. Create with `var loop: FrameLoop = .{}`, then `init`, `start`; the address must
+/// stay fixed while running. `gpuErrorCallback` may be handed to the device before `init`.
+pub const FrameLoop = struct {
+    mailbox: Mailbox = .{},
+    opts: Options = undefined,
+    thread: ?std.Thread = null,
+    frames: std.atomic.Value(u64) = .init(0),
+    queue: gpu.Queue = undefined,
+
+    /// Stores the options. No GPU work happens until `start`.
+    pub fn init(self: *FrameLoop, opts: Options) void {
+        self.opts = opts;
+    }
+
+    /// Spawns the render thread. Fails if already running.
+    pub fn start(self: *FrameLoop) !void {
+        if (self.thread != null) return error.AlreadyRunning;
+        self.mailbox.running.store(true, .release);
+        self.thread = try std.Thread.spawn(.{}, run, .{self});
+    }
+
+    /// Asks the loop to exit after the current frame; does not wait. Safe from the render thread.
+    pub fn requestStop(self: *FrameLoop) void {
+        self.mailbox.running.store(false, .release);
+    }
+
+    /// Stops and joins the render thread. Idempotent. Never call from the render thread.
+    pub fn stop(self: *FrameLoop) void {
+        self.requestStop();
+        if (self.thread) |t| t.join();
+        self.thread = null;
+    }
+
+    /// Stops the loop. The surface and device stay owned by the caller.
+    pub fn deinit(self: *FrameLoop) void {
+        self.stop();
+    }
+
+    /// Host side: enqueue a command (false if the queue is full).
+    pub fn post(self: *FrameLoop, cmd: Command) bool {
+        return self.mailbox.post(cmd);
+    }
+    /// Host side: report a new window size/DPI. Latest wins; cheap enough to call from every WM_SIZE.
+    pub fn resize(self: *FrameLoop, m: input.Metrics) void {
+        self.mailbox.resize(m);
+    }
+    /// Host side: next event, if any.
+    pub fn pollEvent(self: *FrameLoop) ?Event {
+        return self.mailbox.pollEvent();
+    }
+    /// Frames presented so far.
+    pub fn frameCount(self: *const FrameLoop) u64 {
+        return self.frames.load(.monotonic);
+    }
+    /// True between `start` and the render thread's exit.
+    pub fn isRunning(self: *const FrameLoop) bool {
+        return self.mailbox.running.load(.acquire);
+    }
+
+    /// `gpu.ErrorCallback` that forwards uncaptured device errors as `gpu_error` events.
+    /// Pass `on_error = FrameLoop.gpuErrorCallback, on_error_ctx = &loop` to `Adapter.requestDevice`.
+    pub fn gpuErrorCallback(kind: gpu.ErrorType, message: []const u8, ctx: ?*anyopaque) void {
+        const self: *FrameLoop = @ptrCast(@alignCast(ctx.?));
+        var g: @FieldType(Event, "gpu_error") = .{ .kind = kind, .len = 0, .msg = undefined };
+        const n = @min(message.len, g.msg.len);
+        @memcpy(g.msg[0..n], message[0..n]);
+        g.len = @intCast(n);
+        _ = self.mailbox.emit(.{ .gpu_error = g });
+    }
+
+    fn run(self: *FrameLoop) void {
+        const o = &self.opts;
+        const mb = &self.mailbox;
+        self.queue = o.device.queue();
+        defer self.queue.deinit();
+        _ = mb.emit(.started);
+
+        var present_mode = o.present_mode;
+        var cur = o.metrics;
+        var configured = false;
+        var reason: ReconfigureReason = .initial;
+        var need_cfg = true;
+        var last_suboptimal_cfg: i96 = 0;
+        const start_ns = sync.nowNs();
+        var last_ns = start_ns;
+
+        while (mb.running.load(.acquire)) {
+            // Commands first, in order.
+            while (mb.nextCommand()) |cmd| switch (cmd) {
+                .set_present_mode => |pm| {
+                    present_mode = pm;
+                    need_cfg = true;
+                    reason = .present_mode;
+                },
+                .call => |cl| cl.func(cl.ctx, self),
+                .user => |u| if (o.on_command) |f| f(o.userdata, self, u.tag, u.a, u.b),
+            };
+            if (!mb.running.load(.acquire)) break;
+            if (mb.takeMetrics()) |m| {
+                if (m.width != cur.width or m.height != cur.height) {
+                    need_cfg = true;
+                    reason = .resize;
+                }
+                cur = m;
+            }
+
+            // A zero-sized window (minimised) has no swapchain.
+            if (cur.width == 0 or cur.height == 0) {
+                if (configured) {
+                    o.surface.unconfigure();
+                    configured = false;
+                    need_cfg = true;
+                }
+                sync.sleepMs(16);
+                continue;
+            }
+            if (need_cfg or !configured) {
+                o.surface.configure(.{ .device = o.device, .format = o.format, .width = cur.width, .height = cur.height, .present_mode = present_mode });
+                configured = true;
+                need_cfg = false;
+                _ = mb.emit(.{ .reconfigured = .{ .width = cur.width, .height = cur.height, .reason = reason } });
+            }
+
+            const fr = o.surface.acquire();
+            switch (fr.status) {
+                .ok => {},
+                .suboptimal => {
+                    // Render this frame; reconfigure at most once a second so a permanently
+                    // suboptimal surface cannot cause a reconfigure storm.
+                    const now = sync.nowNs();
+                    if (now - last_suboptimal_cfg > 1_000_000_000) {
+                        last_suboptimal_cfg = now;
+                        need_cfg = true;
+                        reason = .suboptimal;
+                    }
+                },
+                .timeout => {
+                    fr.deinit();
+                    sync.sleepMs(1);
+                    continue;
+                },
+                .outdated, .lost => {
+                    fr.deinit();
+                    _ = mb.emit(.{ .surface_problem = fr.status });
+                    need_cfg = true;
+                    reason = if (fr.status == .lost) .lost else .outdated;
+                    sync.sleepMs(1);
+                    continue;
+                },
+                .failed => {
+                    fr.deinit();
+                    _ = mb.emit(.{ .surface_problem = .failed });
+                    // Likely unconfigured or out of memory: retry from a clean configure.
+                    need_cfg = true;
+                    reason = .lost;
+                    sync.sleepMs(16);
+                    continue;
+                },
+            }
+            const tex = fr.texture orelse {
+                sync.sleepMs(1);
+                continue;
+            };
+            defer fr.deinit();
+            const view = tex.createView(.{}) catch {
+                _ = mb.emit(.{ .frame_error = "CreateFailed" });
+                continue;
+            };
+            defer view.deinit();
+
+            const now_ns = sync.nowNs();
+            var frame: Frame = .{
+                .loop = self,
+                .device = o.device,
+                .queue = self.queue,
+                .texture = tex,
+                .view = view,
+                .format = o.format,
+                .width = cur.width,
+                .height = cur.height,
+                .scale = cur.scale(),
+                .index = self.frames.load(.monotonic),
+                .time_s = @as(f64, @floatFromInt(now_ns - start_ns)) / 1e9,
+                .dt_s = @as(f64, @floatFromInt(now_ns - last_ns)) / 1e9,
+                .input = o.input,
+            };
+            last_ns = now_ns;
+            o.on_frame(o.userdata, &frame) catch |e| {
+                _ = mb.emit(.{ .frame_error = @errorName(e) });
+            };
+            o.surface.present();
+            _ = self.frames.fetchAdd(1, .monotonic);
+            _ = o.device.poll(false);
+        }
+        if (configured) o.surface.unconfigure();
+        _ = o.device.poll(true);
+        _ = mb.emit(.stopped);
+    }
+};
+
+test "mailbox: commands are FIFO and bounded" {
+    var mb: Mailbox = .{};
+    try std.testing.expect(mb.nextCommand() == null);
+    try std.testing.expect(mb.post(.{ .set_present_mode = .immediate }));
+    try std.testing.expect(mb.post(.{ .user = .{ .tag = 7, .a = 1, .b = 2 } }));
+    const c1 = mb.nextCommand().?;
+    try std.testing.expectEqual(surface.PresentMode.immediate, c1.set_present_mode);
+    const c2 = mb.nextCommand().?;
+    try std.testing.expectEqual(@as(u32, 7), c2.user.tag);
+    try std.testing.expect(mb.nextCommand() == null);
+    for (0..256) |_| try std.testing.expect(mb.post(.{ .user = .{ .tag = 0 } }));
+    try std.testing.expect(!mb.post(.{ .user = .{ .tag = 0 } }));
+    try std.testing.expectEqual(@as(u64, 1), mb.commands.dropped());
+}
+
+test "mailbox: resize slot is latest-wins and consumed once" {
+    var mb: Mailbox = .{};
+    try std.testing.expect(mb.takeMetrics() == null);
+    mb.resize(.{ .width = 100, .height = 50 });
+    mb.resize(.{ .width = 200, .height = 80, .dpi = 144 });
+    const m = mb.takeMetrics().?;
+    try std.testing.expectEqual(@as(u32, 200), m.width);
+    try std.testing.expectEqual(@as(u32, 144), m.dpi);
+    try std.testing.expect(mb.takeMetrics() == null);
+}
+
+test "mailbox: events cross threads and closures run on the consumer thread" {
+    const Ctx = struct {
+        loop: FrameLoop = .{},
+        ran_on: std.atomic.Value(u64) = .init(0),
+        fn closure(p: ?*anyopaque, _: *FrameLoop) void {
+            const self: *@This() = @ptrCast(@alignCast(p.?));
+            self.ran_on.store(tid(), .release);
+        }
+        fn tid() u64 {
+            return @intCast(std.Thread.getCurrentId());
+        }
+        // Stand-in render thread: runs closures, echoes user commands as events, exits on tag 99.
+        fn worker(self: *@This()) void {
+            while (true) {
+                const cmd = self.loop.mailbox.nextCommand() orelse {
+                    std.Thread.yield() catch {};
+                    continue;
+                };
+                switch (cmd) {
+                    .call => |cl| cl.func(cl.ctx, &self.loop),
+                    .user => |u| {
+                        _ = self.loop.mailbox.emit(.{ .user = .{ .tag = u.tag, .a = u.a + 1 } });
+                        if (u.tag == 99) return;
+                    },
+                    .set_present_mode => {},
+                }
+            }
+        }
+    };
+    var ctx: Ctx = .{};
+    const t = try std.Thread.spawn(.{}, Ctx.worker, .{&ctx});
+    try std.testing.expect(ctx.loop.post(.{ .call = .{ .func = Ctx.closure, .ctx = &ctx } }));
+    for (0..10) |i| try std.testing.expect(ctx.loop.post(.{ .user = .{ .tag = @intCast(i), .a = i } }));
+    try std.testing.expect(ctx.loop.post(.{ .user = .{ .tag = 99 } }));
+    t.join();
+    const worker_tid = ctx.ran_on.load(.acquire);
+    try std.testing.expect(worker_tid != 0 and worker_tid != Ctx.tid());
+    var n: u32 = 0;
+    while (ctx.loop.pollEvent()) |ev| : (n += 1) {
+        if (n < 10) try std.testing.expectEqual(@as(u64, n + 1), ev.user.a);
+    }
+    try std.testing.expectEqual(@as(u32, 11), n);
+}

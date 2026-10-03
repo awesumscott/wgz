@@ -20,6 +20,9 @@ pub const sync = @import("sync.zig");
 /// Presentable window surface: configure, acquire, present (native only).
 pub const surface = if (gpu.is_wasm) struct {} else @import("surface.zig");
 
+/// Render-thread frame loop with thread-safe command and event queues (native only).
+pub const frame_loop = if (gpu.is_wasm) struct {} else @import("frame_loop.zig");
+
 /// Win32 child-window surface with WM_POINTER input (Windows only).
 pub const win32 = if (builtin.os.tag == .windows) @import("surface_win32.zig") else struct {};
 
@@ -32,5 +35,9 @@ test {
     _ = @import("gpu_tests.zig");
     _ = input;
     _ = sync;
-    if (builtin.os.tag == .windows) _ = @import("surface_win32_tests.zig");
+    if (!gpu.is_wasm) _ = @import("frame_loop.zig");
+    if (builtin.os.tag == .windows) {
+        _ = @import("surface_win32_tests.zig");
+        _ = @import("frame_loop_win32_tests.zig");
+    }
 }
