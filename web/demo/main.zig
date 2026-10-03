@@ -1,0 +1,219 @@
+//! wgz web demo: animated clear colour, a pointer-steerable triangle, pointer event logging, and a
+//! few GPU self-tests (compute, buffer mapping both ways, texture upload/readback) whose results
+//! are logged to the console / page log as `selftest ... OK` or `FAILED`.
+const std = @import("std");
+const wgz = @import("wgz");
+const gpu = wgz.gpu;
+const web = wgz.web;
+
+pub const std_options = web.std_options;
+pub const panic = web.panic;
+
+comptime {
+    web.exportApp(@This());
+}
+
+const shader =
+    \\struct U { offset: vec2f, aspect: f32, angle: f32 };
+    \\@group(0) @binding(0) var<uniform> u: U;
+    \\struct VOut { @builtin(position) pos: vec4f, @location(0) color: vec3f };
+    \\@vertex fn vs(@builtin(vertex_index) i: u32) -> VOut {
+    \\  var p = array<vec2f, 3>(vec2f(0.0, 0.6), vec2f(-0.6, -0.5), vec2f(0.6, -0.5));
+    \\  var c = array<vec3f, 3>(vec3f(1.0, 0.2, 0.2), vec3f(0.2, 1.0, 0.2), vec3f(0.3, 0.4, 1.0));
+    \\  let s = sin(u.angle);
+    \\  let k = cos(u.angle);
+    \\  let q = vec2f(p[i].x * k - p[i].y * s, p[i].x * s + p[i].y * k) * 0.5;
+    \\  var o: VOut;
+    \\  o.pos = vec4f(q.x / u.aspect + u.offset.x, q.y + u.offset.y, 0.0, 1.0);
+    \\  o.color = c[i];
+    \\  return o;
+    \\}
+    \\@fragment fn fs(v: VOut) -> @location(0) vec4f { return vec4f(v.color, 1.0); }
+;
+
+const Uniforms = extern struct { offset: [2]f32 = .{ 0, 0 }, aspect: f32 = 1, angle: f32 = 0 };
+
+const State = struct {
+    host: web.Host,
+    queue: gpu.Queue,
+    format: gpu.TextureFormat,
+    pipeline: gpu.RenderPipeline,
+    uniform_buf: gpu.Buffer,
+    bind_group: gpu.BindGroup,
+    width: u32,
+    height: u32,
+    uniforms: Uniforms = .{},
+    frames: u64 = 0,
+};
+var state: State = undefined;
+
+/// Called once by the shim after the adapter, device and canvas are ready.
+pub fn init(host: web.Host) !void {
+    const info = host.adapter.info();
+    std.log.info("wgz web demo: adapter \"{s}\", {d}x{d} px, dpr {d:.2}", .{ info.name(), host.width, host.height, host.device_pixel_ratio });
+
+    const format = host.surface.preferredFormat(host.adapter);
+    host.surface.configure(host.device, format, host.width, host.height);
+
+    const module = try host.device.createShaderModule(.{ .wgsl = shader, .label = "demo" });
+    defer module.deinit();
+    const targets = [_]gpu.ColorTargetState{.{ .format = format }};
+    const pipeline = try host.device.createRenderPipeline(.{
+        .vertex = .{ .module = module, .entry_point = "vs" },
+        .fragment = .{ .module = module, .entry_point = "fs", .targets = &targets },
+    });
+    const layout = pipeline.bindGroupLayout(0);
+    defer layout.deinit();
+    const ubuf = try host.device.createBuffer(.{ .size = @sizeOf(Uniforms), .usage = .{ .uniform = true, .copy_dst = true } });
+    const entries = [_]gpu.BindGroupEntry{gpu.BindGroupEntry.bufferEntry(0, ubuf, 0, @sizeOf(Uniforms))};
+    const bg = try host.device.createBindGroup(.{ .layout = layout, .entries = &entries });
+
+    state = .{
+        .host = host,
+        .queue = host.device.queue(),
+        .format = format,
+        .pipeline = pipeline,
+        .uniform_buf = ubuf,
+        .bind_group = bg,
+        .width = host.width,
+        .height = host.height,
+    };
+    try selfTest(host.device);
+}
+
+/// Called every animation frame with the rAF timestamp.
+pub fn frame(time_ms: f64) void {
+    while (web.nextEvent()) |ev| switch (ev) {
+        .resize => |r| {
+            state.width = r.width;
+            state.height = r.height;
+            state.host.surface.configure(state.host.device, state.format, r.width, r.height);
+            std.log.info("resize {d}x{d} dpr {d:.2}", .{ r.width, r.height, r.device_pixel_ratio });
+        },
+        .pointer => |p| {
+            std.log.info("pointer {s} id={d} {s} ({d:.1}, {d:.1}) button={d} buttons={d} pressure={d:.2}", .{ @tagName(p.phase), p.pointer_id, @tagName(p.pointer_type), p.x, p.y, p.button, p.buttons, p.pressure });
+            if (p.phase != .cancel and p.buttons != 0 or p.phase == .down) {
+                state.uniforms.offset = .{
+                    @as(f32, @floatCast(p.x / @as(f64, @floatFromInt(state.width)))) * 2 - 1,
+                    1 - @as(f32, @floatCast(p.y / @as(f64, @floatFromInt(state.height)))) * 2,
+                };
+            }
+        },
+    };
+
+    const t = time_ms / 1000.0;
+    state.uniforms.aspect = @as(f32, @floatFromInt(state.width)) / @as(f32, @floatFromInt(@max(state.height, 1)));
+    state.uniforms.angle = @floatCast(t);
+    state.queue.writeBuffer(state.uniform_buf, 0, std.mem.asBytes(&state.uniforms));
+
+    const tex = state.host.surface.currentTexture() orelse return;
+    defer tex.deinit();
+    const view = tex.createView(.{}) catch return;
+    defer view.deinit();
+    const enc = state.host.device.createCommandEncoder("frame") catch return;
+    defer enc.deinit();
+    const clear: gpu.Color = .{
+        .r = 0.15 + 0.15 * @sin(t * 0.9),
+        .g = 0.20 + 0.15 * @sin(t * 1.3 + 2.0),
+        .b = 0.30 + 0.20 * @sin(t * 0.7 + 4.0),
+        .a = 1,
+    };
+    const atts = [_]gpu.RenderPassColorAttachment{.clear(view, clear)};
+    const pass = enc.beginRenderPass(.{ .color_attachments = &atts, .label = "main" }) catch return;
+    pass.setPipeline(state.pipeline);
+    pass.setBindGroup(0, state.bind_group);
+    pass.setViewport(0, 0, @floatFromInt(state.width), @floatFromInt(state.height), 0, 1);
+    pass.setScissorRect(0, 0, state.width, state.height);
+    pass.draw(3, 1, 0, 0);
+    pass.end();
+    pass.deinit();
+    const cb = enc.finish() catch return;
+    defer cb.deinit();
+    state.queue.submit(&.{cb});
+    state.host.surface.present();
+    state.frames += 1;
+}
+
+// ---------------------------------------------------------------- self tests
+
+const compute_shader =
+    \\@group(0) @binding(0) var<storage, read_write> data: array<u32>;
+    \\@compute @workgroup_size(16) fn main(@builtin(global_invocation_id) id: vec3u) { data[id.x] = data[id.x] * 2u; }
+;
+
+var readback: gpu.Buffer = undefined;
+var tex_readback: gpu.Buffer = undefined;
+
+fn selfTest(device: gpu.Device) !void {
+    const q = state.queue;
+    const n = 64;
+
+    // Mapped-at-creation upload, compute pass, copy, async map read.
+    const data = try device.createBuffer(.{ .size = n * 4, .usage = .{ .storage = true, .copy_src = true }, .mapped_at_creation = true });
+    defer data.deinit();
+    const dst = data.mappedRangeMut(u32, 0, n) orelse return error.MapFailed;
+    for (dst, 0..) |*v, i| v.* = @intCast(i);
+    data.unmap();
+
+    const cmod = try device.createShaderModule(.{ .wgsl = compute_shader });
+    defer cmod.deinit();
+    const cpipe = try device.createComputePipeline(.{ .module = cmod, .entry_point = "main" });
+    defer cpipe.deinit();
+    const cl = cpipe.bindGroupLayout(0);
+    defer cl.deinit();
+    const cbg = try device.createBindGroup(.{ .layout = cl, .entries = &.{gpu.BindGroupEntry.bufferEntry(0, data, 0, n * 4)} });
+    defer cbg.deinit();
+    readback = try device.createBuffer(.{ .size = n * 4, .usage = .{ .map_read = true, .copy_dst = true } });
+
+    // Texture upload and readback (queue.writeTexture, copyTextureToBuffer).
+    const tex = try device.createTexture(.{ .size = .{ .width = 2, .height = 2 }, .format = .rgba8_unorm, .usage = .{ .copy_dst = true, .copy_src = true } });
+    defer tex.deinit();
+    const px = [16]u8{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+    q.writeTexture(.{ .texture = tex }, &px, .{ .bytes_per_row = 8, .rows_per_image = 2 }, .{ .width = 2, .height = 2 });
+    tex_readback = try device.createBuffer(.{ .size = 512, .usage = .{ .map_read = true, .copy_dst = true } });
+
+    const enc = try device.createCommandEncoder(null);
+    defer enc.deinit();
+    const pass = try enc.beginComputePass(null);
+    pass.setPipeline(cpipe);
+    pass.setBindGroup(0, cbg);
+    pass.dispatchWorkgroups(n / 16, 1, 1);
+    pass.end();
+    pass.deinit();
+    enc.copyBufferToBuffer(data, 0, readback, 0, n * 4);
+    enc.copyTextureToBuffer(.{ .texture = tex }, tex_readback, .{ .bytes_per_row = 256, .rows_per_image = 2 }, .{ .width = 2, .height = 2 });
+    const cb = try enc.finish();
+    defer cb.deinit();
+    q.submit(&.{cb});
+
+    readback.mapAsync(.{ .read = true }, 0, n * 4, onComputeMapped, null);
+    tex_readback.mapAsync(.{ .read = true }, 0, 512, onTexMapped, null);
+}
+
+fn onComputeMapped(status: gpu.MapStatus, _: ?*anyopaque) void {
+    if (status != .success) {
+        std.log.err("selftest compute: map failed ({s})", .{@tagName(status)});
+        return;
+    }
+    const out = readback.mappedRange(u32, 0, 64) orelse {
+        std.log.err("selftest compute: no mapped range", .{});
+        return;
+    };
+    for (out, 0..) |v, i| if (v != i * 2) {
+        std.log.err("selftest compute+map FAILED at [{d}]: {d}", .{ i, v });
+        return;
+    };
+    readback.unmap();
+    std.log.info("selftest compute + mapped-at-creation + mapAsync: OK", .{});
+}
+
+fn onTexMapped(status: gpu.MapStatus, _: ?*anyopaque) void {
+    if (status != .success) {
+        std.log.err("selftest texture: map failed ({s})", .{@tagName(status)});
+        return;
+    }
+    const out = tex_readback.mappedRange(u8, 0, 512) orelse return;
+    const ok = std.mem.eql(u8, out[0..8], &.{ 1, 2, 3, 4, 5, 6, 7, 8 }) and std.mem.eql(u8, out[256..264], &.{ 9, 10, 11, 12, 13, 14, 15, 16 });
+    tex_readback.unmap();
+    if (ok) std.log.info("selftest writeTexture + copyTextureToBuffer: OK", .{}) else std.log.err("selftest texture FAILED", .{});
+}

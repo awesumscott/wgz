@@ -25,6 +25,8 @@ All zig commands in this repo on `/mnt/c` need `ZIG_LOCAL_CACHE_DIR` outside the
 - `zig build test-windows`: cross-compiles the tests for x86_64-windows-gnu and runs the `.exe` from WSL (Windows interop), on D3D12 and the real GPU. One extra test repeats a compute round trip on Vulkan.
 - `zig build demo-win32 -- [seconds] [--inject]`: opens a Win32 window with a wgz child surface on the frame loop, resizes it, and logs pointer events. `--inject` drives it with synthetic touch and mouse input.
 - `zig build wasm`: compile the wasm32-freestanding side.
+- `zig build web-demo`: builds the browser demo into `zig-out/web-demo/` (`index.html`, `demo.wasm`, `wgz.js`, `wgz_enums.js`). Serve that directory with `python3 -m http.server` and open `http://localhost:8000/` (WebGPU needs a secure context; localhost qualifies).
+- `zig build web-coverage`: builds a wasm that imports every `wgpu*` function wgz can call and checks, via `web/check_imports.py` (python3), that `web/wgz.js` defines each with the right arity. `web-demo` runs it too.
 - Dependents: `.wgz = .{ .path = "../wgz" }`, then `b.dependency("wgz", .{ .target = t, .optimize = o }).module("wgz")`. Only the dependent's target package is fetched; the dev steps above exist only when wgz is the root package.
 
 ## API
@@ -35,5 +37,15 @@ All zig commands in this repo on `/mnt/c` need `ZIG_LOCAL_CACHE_DIR` outside the
 - `r8` storage textures need the `texture_formats_tier1` feature; that test skips where the adapter lacks it (lavapipe and the Intel Arc D3D12 adapter both lack it).
 
 `wgz.surface` is the presentable surface (configure, acquire, present). `wgz.win32` (Windows only) holds `ChildWindow`, a wgz-owned child HWND of a host parent that forwards WM_POINTER input and size/DPI changes into a thread-safe `wgz.input.InputQueue`. `wgz.frame_loop` runs the render thread: hosts `post` commands, `resize`, and `pollEvent`, and the thread acquires, calls `on_frame` and presents. Create and pump the window on one thread; render on the loop's thread.
+
+## Web host
+
+`web/wgz.js` (ES module, no dependencies) plus `src/web/web.zig` (`wgz.web`).
+
+- JS acquires adapter and device, configures the canvas context, then instantiates the wasm and calls `wgz_web_start`; JS drives `requestAnimationFrame` into `wgz_web_frame(ms)`. An app root declares `pub fn init(host: web.Host) !void` and `pub fn frame(time_ms: f64) void`, calls `web.exportApp(@This())`, and sets `std_options = web.std_options` and `panic = web.panic` (std.log's default sink does not build for freestanding).
+- The shim keeps a ref-counted handle table (wasm pointer value = table index, 0 = null). Struct layouts come from the wasm itself (`wgz_layout_ptr/len`, generated at comptime from the translated header), so offsets are never hard-coded. By-value structs arrive as pointers, `u64` as BigInt, callbacks through the exported function table, scratch memory through `wgz_alloc`/`wgz_free`.
+- `web/wgz_enums.js` is generated from `webgpu.h` (`python3 web/gen_enums.py <webgpu.h>`); regenerate when the wgpu-native pin changes.
+- Input: pointer events (id, type, button, buttons, pressure, physical canvas px) and canvas resizes (CSS size or devicePixelRatio) arrive through `web.nextEvent()`.
+- Mapped ranges are staged copies in wasm memory (copied back on `unmap` for write maps).
 
 Its first consumer is [mapper](../mapper). Embedded in A2; design context is [map-and-sync.md](../../docs/design/map-and-sync.md), and work is tracked in A2's tracker.

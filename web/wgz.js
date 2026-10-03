@@ -1,0 +1,951 @@
+// wgz web host: instantiates a wgz wasm module and implements, on top of the browser's WebGPU,
+// exactly the `wgpu*` functions of webgpu.h that wgz calls (the wasm imports them from "env").
+// Hand written, no bundler, no dependencies. Follows the webgpu.h revision pinned by wgz
+// (see wgz_enums.js, generated from that header).
+//
+// Design
+//  - Handles: every JS object handed to wasm lives in a handle table (index = the wasm-side
+//    pointer value; 0 is null) with a reference count. wgpuXRelease drops one reference and frees
+//    the slot at zero. Objects themselves are garbage collected by the browser.
+//  - Structs: the wasm32 C layout of every struct the shim reads is emitted by the wasm itself
+//    (`wgz_layout_ptr/len`, built at comptime from the translated header) and parsed at startup,
+//    so no offsets are hard-coded here. By-value struct parameters (callback infos, adapter info,
+//    surface capabilities) arrive as pointers to a caller copy, as the wasm C ABI dictates, and
+//    `uint64_t`/`WGPUFuture` values arrive and return as BigInt.
+//  - Strings: WGPUStringView {data, length}; data == 0 is "absent", length == 0xFFFFFFFF
+//    (WGPU_STRLEN) means NUL-terminated. Strings going the other way are copied into wasm memory
+//    through the exported `wgz_alloc` / `wgz_free`.
+//  - Async: callbacks (map, request adapter/device, uncaptured error) are indirect-function-table
+//    entries called from a later task, never re-entrantly. Adapter and device acquisition happens
+//    in JS *before* wasm code runs (`start`), so apps get a ready device; the callback-style
+//    wgpuInstanceRequestAdapter / wgpuAdapterRequestDevice are implemented too for code that
+//    wants to do it from wasm.
+//  - Canvas: a `Surface` handle wraps the canvas's "webgpu" context. Presentation is implicit.
+//  - Frames/input: JS owns requestAnimationFrame and calls the exported `wgz_web_frame(ms)`;
+//    pointer events and canvas resizes go to `wgz_web_pointer` / `wgz_web_resize` (a wasm queue).
+
+import { names, ids } from './wgz_enums.js';
+
+const U32_MAX = 0xffffffff;
+const U64_MAX = 0xffffffffffffffffn;
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+
+/** Reverse lookup tables (WebGPU string -> header value). */
+const rev = {};
+for (const [k, arr] of Object.entries(names)) {
+  rev[k] = new Map();
+  arr.forEach((s, i) => { if (s) rev[k].set(s, i); });
+}
+
+/** Maps a header enum value to its WebGPU string; Undefined / unknown give undefined. */
+const en = (enumName, v) => names[enumName][v] ?? undefined;
+
+class Surface {
+  constructor(canvas) {
+    this.canvas = canvas;
+    this.ctx = canvas.getContext('webgpu');
+    if (!this.ctx) throw new Error('canvas.getContext("webgpu") failed');
+  }
+}
+
+class Host {
+  constructor(log) {
+    this.log = log || (() => {});
+    this.objs = [null];
+    this.rcs = [0];
+    this.freeSlots = [];
+    this.maps = new WeakMap(); // GPUBuffer -> active mapping state
+    this.exports = null;
+    this.memory = null;
+    this.table = null;
+    this.L = null;
+    this._buf = null;
+  }
+
+  // ------------------------------------------------------------ handle table
+
+  add(o) {
+    if (o === null || o === undefined) return 0;
+    const h = this.freeSlots.pop();
+    if (h === undefined) {
+      this.objs.push(o);
+      this.rcs.push(1);
+      return this.objs.length - 1;
+    }
+    this.objs[h] = o;
+    this.rcs[h] = 1;
+    return h;
+  }
+  get(h) { return h === 0 ? undefined : this.objs[h]; }
+  release(h) {
+    if (h === 0) return;
+    if (--this.rcs[h] <= 0) {
+      this.objs[h] = null;
+      this.freeSlots.push(h);
+    }
+  }
+
+  // ------------------------------------------------------------ wasm memory
+
+  bind(instance) {
+    this.exports = instance.exports;
+    this.memory = this.exports.memory;
+    this.table = this.exports.__indirect_function_table;
+    const text = dec.decode(new Uint8Array(this.memory.buffer, this.exports.wgz_layout_ptr(), this.exports.wgz_layout_len()));
+    this.L = {};
+    for (const line of text.split('\n')) {
+      if (!line) continue;
+      const [name, size, fields] = line.split(':');
+      const s = { $size: Number(size), $fsz: {} };
+      for (const f of fields.split(',')) {
+        if (!f) continue;
+        const [fname, rest] = f.split('=');
+        const [off, sz] = rest.split('/');
+        s[fname] = Number(off);
+        s.$fsz[fname] = Number(sz);
+      }
+      this.L[name] = s;
+    }
+  }
+  get dv() {
+    const b = this.memory.buffer;
+    if (b !== this._buf) {
+      this._buf = b;
+      this._dv = new DataView(b);
+      this._u8 = new Uint8Array(b);
+    }
+    return this._dv;
+  }
+  get u8() { this.dv; return this._u8; }
+
+  u32(p) { return this.dv.getUint32(p, true); }
+  i32(p) { return this.dv.getInt32(p, true); }
+  u16(p) { return this.dv.getUint16(p, true); }
+  f32(p) { return this.dv.getFloat32(p, true); }
+  f64(p) { return this.dv.getFloat64(p, true); }
+  u64(p) { return Number(this.dv.getBigUint64(p, true)); }
+  /** A u64 where all-ones (WGPU_WHOLE_SIZE) means "to the end": returns undefined for that. */
+  size64(p) {
+    const b = this.dv.getBigUint64(p, true);
+    return b === U64_MAX ? undefined : Number(b);
+  }
+  bool(p) { return this.u32(p) !== 0; }
+  w32(p, v) { this.dv.setUint32(p, v >>> 0, true); }
+  w64(p, v) { this.dv.setBigUint64(p, BigInt(v), true); }
+
+  /** Reads a WGPUStringView at p; undefined when absent. */
+  str(p) {
+    const L = this.L.StringView;
+    const data = this.u32(p + L.data);
+    if (data === 0) return undefined;
+    let len = this.u32(p + L.length);
+    if (len === U32_MAX) {
+      len = 0;
+      const u8 = this.u8;
+      while (u8[data + len] !== 0) len++;
+    }
+    return dec.decode(new Uint8Array(this.memory.buffer, data, len));
+  }
+  /** Copies a JS string into wasm memory (free with `free`). Returns [ptr, byteLength]. */
+  alloc(s) {
+    const bytes = enc.encode(s);
+    const ptr = this.exports.wgz_alloc(bytes.length + 1);
+    this.u8.set(bytes, ptr);
+    this.u8[ptr + bytes.length] = 0;
+    return [ptr, bytes.length];
+  }
+  free(ptr) { if (ptr) this.exports.wgz_free(ptr); }
+  /** Writes a StringView {ptr,len} (or the null view for undefined) at p. Returns the data ptr to free later. */
+  writeStr(p, s) {
+    const L = this.L.StringView;
+    if (s === undefined || s === null || s === '') {
+      this.w32(p + L.data, 0);
+      this.w32(p + L.length, U32_MAX);
+      return 0;
+    }
+    const [ptr, len] = this.alloc(s);
+    this.w32(p + L.data, ptr);
+    this.w32(p + L.length, len);
+    return ptr;
+  }
+
+  // ------------------------------------------------------------ callbacks
+
+  /** Reads a *CallbackInfo struct (all share the callback/userdata layout). */
+  cbInfo(structName, p) {
+    const L = this.L[structName];
+    return { fn: this.u32(p + L.callback), ud1: this.u32(p + L.userdata1), ud2: this.u32(p + L.userdata2) };
+  }
+  /** Calls a wasm callback with (…args, message*, ud1, ud2) style; `msgAt` is the index to insert the message pointer. */
+  fire(info, args, message) {
+    if (!info.fn) return;
+    const [mp] = this.alloc(message || '');
+    const sv = this.exports.wgz_alloc(8);
+    const L = this.L.StringView;
+    this.w32(sv + L.data, message ? mp : 0);
+    this.w32(sv + L.length, message ? enc.encode(message).length : U32_MAX);
+    try {
+      this.table.get(info.fn)(...args, sv, info.ud1, info.ud2);
+    } catch (e) {
+      this.log(0, `wgz: exception in wasm callback: ${e && e.message || e}`);
+      throw e;
+    } finally {
+      this.free(sv);
+      this.free(mp);
+    }
+  }
+
+  // ------------------------------------------------------------ descriptor readers
+
+  constants(count, ptr) {
+    if (!count) return undefined;
+    const L = this.L.ConstantEntry;
+    const out = {};
+    for (let i = 0; i < count; i++) {
+      const e = ptr + i * L.$size;
+      out[this.str(e + L.key)] = this.f64(e + L.value);
+    }
+    return out;
+  }
+  extent(p) {
+    const L = this.L.Extent3D;
+    return [this.u32(p + L.width), this.u32(p + L.height), this.u32(p + L.depthOrArrayLayers)];
+  }
+  texelCopyTexture(p) {
+    const L = this.L.TexelCopyTextureInfo;
+    const O = this.L.Origin3D;
+    const o = p + L.origin;
+    return {
+      texture: this.get(this.u32(p + L.texture)),
+      mipLevel: this.u32(p + L.mipLevel),
+      origin: [this.u32(o + O.x), this.u32(o + O.y), this.u32(o + O.z)],
+      aspect: en('TextureAspect', this.u32(p + L.aspect)),
+    };
+  }
+  texelCopyLayout(p) {
+    const L = this.L.TexelCopyBufferLayout;
+    const bpr = this.u32(p + L.bytesPerRow);
+    const rpi = this.u32(p + L.rowsPerImage);
+    return {
+      offset: this.u64(p + L.offset),
+      bytesPerRow: bpr === U32_MAX ? undefined : bpr,
+      rowsPerImage: rpi === U32_MAX ? undefined : rpi,
+    };
+  }
+  texelCopyBuffer(p) {
+    const L = this.L.TexelCopyBufferInfo;
+    return { buffer: this.get(this.u32(p + L.buffer)), ...this.texelCopyLayout(p + L.layout) };
+  }
+  blendComponent(p) {
+    const L = this.L.BlendComponent;
+    return {
+      operation: en('BlendOperation', this.u32(p + L.operation)),
+      srcFactor: en('BlendFactor', this.u32(p + L.srcFactor)),
+      dstFactor: en('BlendFactor', this.u32(p + L.dstFactor)),
+    };
+  }
+  stencilFace(p) {
+    const L = this.L.StencilFaceState;
+    return {
+      compare: en('CompareFunction', this.u32(p + L.compare)),
+      failOp: en('StencilOperation', this.u32(p + L.failOp)),
+      depthFailOp: en('StencilOperation', this.u32(p + L.depthFailOp)),
+      passOp: en('StencilOperation', this.u32(p + L.passOp)),
+    };
+  }
+  optBool(v) { return v === 2 ? undefined : v === 1; }
+
+  stageDesc(p, L) {
+    return {
+      module: this.get(this.u32(p + L.module)),
+      entryPoint: this.str(p + L.entryPoint),
+      constants: this.constants(this.u32(p + L.constantCount), this.u32(p + L.constants)),
+    };
+  }
+
+  // ------------------------------------------------------------ device registration
+
+  /** Hooks error/loss reporting on a device. */
+  watchDevice(device, errInfo) {
+    const h = { devicePtr: 0 };
+    device.addEventListener('uncapturederror', (ev) => {
+      const err = ev.error;
+      const msg = err && err.message || String(err);
+      this.log(0, `WebGPU ${err && err.constructor && err.constructor.name || 'error'}: ${msg}`);
+      if (errInfo && errInfo.fn) {
+        const E = ids.ErrorType;
+        const type = err instanceof GPUValidationError ? E.Validation : err instanceof GPUOutOfMemoryError ? E.OutOfMemory : err instanceof GPUInternalError ? E.Internal : E.Unknown;
+        if (!h.devicePtr) h.devicePtr = this.exports.wgz_alloc(4);
+        this.w32(h.devicePtr, this.add(device));
+        this.fire(errInfo, [h.devicePtr, type], msg);
+      }
+    });
+    device.lost.then((info) => this.log(0, `WebGPU device lost (${info.reason}): ${info.message}`));
+  }
+
+  async requestAdapter(o) {
+    if (!navigator.gpu) throw new Error('WebGPU is required but navigator.gpu is unavailable (needs a secure context such as https or localhost, and a WebGPU-capable browser)');
+    return navigator.gpu.requestAdapter(o);
+  }
+  async requestDevice(adapter, desc) {
+    return adapter.requestDevice(desc);
+  }
+}
+
+/** Builds the wasm import object ("env") over `h`. Method-style entries are what check_imports.py scans. */
+function makeImports(h) {
+  const T = (v) => h.get(v);
+  const E = ids;
+  return {
+    // ---------------------------------------------------------- host services
+    wgz_web_log(level, ptr, len) {
+      const msg = dec.decode(new Uint8Array(h.memory.buffer, ptr, len));
+      h.log(level, msg);
+    },
+
+    // ---------------------------------------------------------- instance / adapter / device
+    wgpuCreateInstance(desc) { return h.add({ kind: 'instance' }); },
+    wgpuInstanceRelease(i) { h.release(i); },
+    wgpuInstanceProcessEvents(i) { /* callbacks are delivered by the JS event loop */ },
+    wgpuInstanceRequestAdapter(instance, options, info) {
+      const L = h.L.RequestAdapterOptions;
+      const o = options ? {
+        powerPreference: en('PowerPreference', h.u32(options + L.powerPreference)),
+        forceFallbackAdapter: h.bool(options + L.forceFallbackAdapter),
+      } : {};
+      const cb = h.cbInfo('RequestAdapterCallbackInfo', info);
+      h.requestAdapter(o).then(
+        (a) => h.fire(cb, a ? [E.RequestAdapterStatus.Success, h.add(a)] : [E.RequestAdapterStatus.Unavailable, 0], a ? '' : 'no adapter'),
+        (e) => h.fire(cb, [E.RequestAdapterStatus.Error, 0], String(e && e.message || e)));
+      return 0n;
+    },
+    wgpuAdapterRelease(a) { h.release(a); },
+    wgpuAdapterHasFeature(a, f) { const n = en('FeatureName', f); return n && T(a).features.has(n) ? 1 : 0; },
+    wgpuAdapterGetLimits(a, out) { h.writeLimits(T(a).limits, out); return E.Status.Success; },
+    wgpuAdapterGetInfo(a, out) {
+      const info = T(a).info || {};
+      const L = h.L.AdapterInfo;
+      h.writeStr(out + L.vendor, info.vendor);
+      h.writeStr(out + L.architecture, info.architecture);
+      h.writeStr(out + L.device, info.device);
+      h.writeStr(out + L.description, info.description);
+      h.w32(out + L.backendType, E.BackendType.WebGPU);
+      h.w32(out + L.adapterType, E.AdapterType.Unknown);
+      h.w32(out + L.vendorID, 0);
+      h.w32(out + L.deviceID, 0);
+      h.w32(out + L.subgroupMinSize, info.subgroupMinSize || 0);
+      h.w32(out + L.subgroupMaxSize, info.subgroupMaxSize || 0);
+      return E.Status.Success;
+    },
+    wgpuAdapterInfoFreeMembers(p) {
+      const L = h.L.AdapterInfo;
+      const S = h.L.StringView;
+      for (const f of ['vendor', 'architecture', 'device', 'description']) h.free(h.u32(p + L[f] + S.data));
+    },
+    wgpuAdapterRequestDevice(adapter, desc, info) {
+      const L = h.L.DeviceDescriptor;
+      const o = { label: undefined };
+      let errInfo = null;
+      if (desc) {
+        o.label = h.str(desc + L.label);
+        const n = h.u32(desc + L.requiredFeatureCount);
+        const fp = h.u32(desc + L.requiredFeatures);
+        o.requiredFeatures = [];
+        for (let i = 0; i < n; i++) { const s = en('FeatureName', h.u32(fp + 4 * i)); if (s) o.requiredFeatures.push(s); }
+        const lim = h.u32(desc + L.requiredLimits);
+        if (lim) o.requiredLimits = h.readLimits(lim);
+        errInfo = h.cbInfo('UncapturedErrorCallbackInfo', desc + L.uncapturedErrorCallbackInfo);
+      }
+      const cb = h.cbInfo('RequestDeviceCallbackInfo', info);
+      h.requestDevice(T(adapter), o).then(
+        (d) => { h.watchDevice(d, errInfo); h.fire(cb, [E.RequestDeviceStatus.Success, h.add(d)], ''); },
+        (e) => h.fire(cb, [E.RequestDeviceStatus.Error, 0], String(e && e.message || e)));
+      return 0n;
+    },
+    wgpuDeviceRelease(d) { h.release(d); },
+    wgpuDeviceHasFeature(d, f) { const n = en('FeatureName', f); return n && T(d).features.has(n) ? 1 : 0; },
+    wgpuDeviceGetQueue(d) { return h.add(T(d).queue); },
+
+    // ---------------------------------------------------------- device: resource creation
+    wgpuDeviceCreateBuffer(dev, p) {
+      const L = h.L.BufferDescriptor;
+      const buf = T(dev).createBuffer({
+        label: h.str(p + L.label),
+        size: h.u64(p + L.size),
+        usage: h.u64(p + L.usage) & 0x3ff,
+        mappedAtCreation: h.bool(p + L.mappedAtCreation),
+      });
+      if (h.bool(p + L.mappedAtCreation)) h.maps.set(buf, { mode: 2, offset: 0, size: buf.size, ranges: [] });
+      return h.add(buf);
+    },
+    wgpuDeviceCreateTexture(dev, p) {
+      const L = h.L.TextureDescriptor;
+      const n = h.u32(p + L.viewFormatCount);
+      const vp = h.u32(p + L.viewFormats);
+      const viewFormats = [];
+      for (let i = 0; i < n; i++) viewFormats.push(en('TextureFormat', h.u32(vp + 4 * i)));
+      return h.add(T(dev).createTexture({
+        label: h.str(p + L.label),
+        usage: h.u64(p + L.usage) & 0x1f,
+        dimension: en('TextureDimension', h.u32(p + L.dimension)),
+        size: h.extent(p + L.size),
+        format: en('TextureFormat', h.u32(p + L.format)),
+        mipLevelCount: h.u32(p + L.mipLevelCount) || 1,
+        sampleCount: h.u32(p + L.sampleCount) || 1,
+        viewFormats,
+      }));
+    },
+    wgpuDeviceCreateSampler(dev, p) {
+      const L = h.L.SamplerDescriptor;
+      return h.add(T(dev).createSampler({
+        label: h.str(p + L.label),
+        addressModeU: en('AddressMode', h.u32(p + L.addressModeU)),
+        addressModeV: en('AddressMode', h.u32(p + L.addressModeV)),
+        addressModeW: en('AddressMode', h.u32(p + L.addressModeW)),
+        magFilter: en('FilterMode', h.u32(p + L.magFilter)),
+        minFilter: en('FilterMode', h.u32(p + L.minFilter)),
+        mipmapFilter: en('MipmapFilterMode', h.u32(p + L.mipmapFilter)),
+        lodMinClamp: h.f32(p + L.lodMinClamp),
+        lodMaxClamp: h.f32(p + L.lodMaxClamp),
+        compare: en('CompareFunction', h.u32(p + L.compare)),
+        maxAnisotropy: h.u16(p + L.maxAnisotropy) || 1,
+      }));
+    },
+    wgpuDeviceCreateShaderModule(dev, p) {
+      const L = h.L.ShaderModuleDescriptor;
+      const C = h.L.ChainedStruct;
+      let code;
+      for (let c = h.u32(p + L.nextInChain); c; c = h.u32(c + C.next)) {
+        if (h.u32(c + C.sType) === E.SType.ShaderSourceWGSL) code = h.str(c + h.L.ShaderSourceWGSL.code);
+      }
+      if (code === undefined) throw new Error('wgz: shader module without a WGSL source chain entry');
+      return h.add(T(dev).createShaderModule({ label: h.str(p + L.label), code }));
+    },
+    wgpuDeviceCreateBindGroupLayout(dev, p) {
+      const L = h.L.BindGroupLayoutDescriptor;
+      const EL = h.L.BindGroupLayoutEntry;
+      const n = h.u32(p + L.entryCount);
+      const ep = h.u32(p + L.entries);
+      const entries = [];
+      for (let i = 0; i < n; i++) {
+        const e = ep + i * EL.$size;
+        const ent = { binding: h.u32(e + EL.binding), visibility: h.u64(e + EL.visibility) & 7 };
+        const b = e + EL.buffer, BL = h.L.BufferBindingLayout;
+        const bt = h.u32(b + BL.type);
+        if (bt !== 0) ent.buffer = { type: en('BufferBindingType', bt) ?? 'uniform', hasDynamicOffset: h.bool(b + BL.hasDynamicOffset), minBindingSize: h.u64(b + BL.minBindingSize) };
+        const s = e + EL.sampler, SL = h.L.SamplerBindingLayout;
+        const st = h.u32(s + SL.type);
+        if (st !== 0) ent.sampler = { type: en('SamplerBindingType', st) ?? 'filtering' };
+        const t = e + EL.texture, TL = h.L.TextureBindingLayout;
+        const tt = h.u32(t + TL.sampleType);
+        if (tt !== 0) ent.texture = { sampleType: en('TextureSampleType', tt) ?? 'float', viewDimension: en('TextureViewDimension', h.u32(t + TL.viewDimension)) ?? '2d', multisampled: h.bool(t + TL.multisampled) };
+        const x = e + EL.storageTexture, XL = h.L.StorageTextureBindingLayout;
+        const xa = h.u32(x + XL.access);
+        if (xa !== 0) ent.storageTexture = { access: en('StorageTextureAccess', xa) ?? 'write-only', format: en('TextureFormat', h.u32(x + XL.format)), viewDimension: en('TextureViewDimension', h.u32(x + XL.viewDimension)) ?? '2d' };
+        entries.push(ent);
+      }
+      return h.add(T(dev).createBindGroupLayout({ label: h.str(p + L.label), entries }));
+    },
+    wgpuDeviceCreateBindGroup(dev, p) {
+      const L = h.L.BindGroupDescriptor;
+      const EL = h.L.BindGroupEntry;
+      const n = h.u32(p + L.entryCount);
+      const ep = h.u32(p + L.entries);
+      const entries = [];
+      for (let i = 0; i < n; i++) {
+        const e = ep + i * EL.$size;
+        const buffer = h.u32(e + EL.buffer), sampler = h.u32(e + EL.sampler), view = h.u32(e + EL.textureView);
+        let resource;
+        if (buffer) resource = { buffer: T(buffer), offset: h.u64(e + EL.offset), size: h.size64(e + EL.size) };
+        else if (sampler) resource = T(sampler);
+        else resource = T(view);
+        entries.push({ binding: h.u32(e + EL.binding), resource });
+      }
+      return h.add(T(dev).createBindGroup({ label: h.str(p + L.label), layout: T(h.u32(p + L.layout)), entries }));
+    },
+    wgpuDeviceCreatePipelineLayout(dev, p) {
+      const L = h.L.PipelineLayoutDescriptor;
+      const n = h.u32(p + L.bindGroupLayoutCount);
+      const lp = h.u32(p + L.bindGroupLayouts);
+      const layouts = [];
+      for (let i = 0; i < n; i++) layouts.push(T(h.u32(lp + 4 * i)));
+      return h.add(T(dev).createPipelineLayout({ label: h.str(p + L.label), bindGroupLayouts: layouts }));
+    },
+    wgpuDeviceCreateRenderPipeline(dev, p) {
+      const L = h.L.RenderPipelineDescriptor;
+      // vertex
+      const vp = p + L.vertex, VL = h.L.VertexState;
+      const vertex = h.stageDesc(vp, VL);
+      const nb = h.u32(vp + VL.bufferCount), bp = h.u32(vp + VL.buffers), BL = h.L.VertexBufferLayout, AL = h.L.VertexAttribute;
+      vertex.buffers = [];
+      for (let i = 0; i < nb; i++) {
+        const b = bp + i * BL.$size;
+        const na = h.u32(b + BL.attributeCount), ap = h.u32(b + BL.attributes);
+        const attributes = [];
+        for (let j = 0; j < na; j++) {
+          const a = ap + j * AL.$size;
+          attributes.push({ format: en('VertexFormat', h.u32(a + AL.format)), offset: h.u64(a + AL.offset), shaderLocation: h.u32(a + AL.shaderLocation) });
+        }
+        vertex.buffers.push({ arrayStride: h.u64(b + BL.arrayStride), stepMode: en('VertexStepMode', h.u32(b + BL.stepMode)), attributes });
+      }
+      // primitive
+      const pp = p + L.primitive, PL = h.L.PrimitiveState;
+      const primitive = {
+        topology: en('PrimitiveTopology', h.u32(pp + PL.topology)),
+        stripIndexFormat: en('IndexFormat', h.u32(pp + PL.stripIndexFormat)),
+        frontFace: en('FrontFace', h.u32(pp + PL.frontFace)),
+        cullMode: en('CullMode', h.u32(pp + PL.cullMode)),
+      };
+      if (h.bool(pp + PL.unclippedDepth)) primitive.unclippedDepth = true;
+      // depth/stencil
+      let depthStencil;
+      const dp = h.u32(p + L.depthStencil);
+      if (dp) {
+        const D = h.L.DepthStencilState;
+        depthStencil = {
+          format: en('TextureFormat', h.u32(dp + D.format)),
+          depthWriteEnabled: h.optBool(h.u32(dp + D.depthWriteEnabled)),
+          depthCompare: en('CompareFunction', h.u32(dp + D.depthCompare)),
+          stencilFront: h.stencilFace(dp + D.stencilFront),
+          stencilBack: h.stencilFace(dp + D.stencilBack),
+          stencilReadMask: h.u32(dp + D.stencilReadMask),
+          stencilWriteMask: h.u32(dp + D.stencilWriteMask),
+          depthBias: h.i32(dp + D.depthBias),
+          depthBiasSlopeScale: h.f32(dp + D.depthBiasSlopeScale),
+          depthBiasClamp: h.f32(dp + D.depthBiasClamp),
+        };
+      }
+      // multisample
+      const mp = p + L.multisample, ML = h.L.MultisampleState;
+      const multisample = { count: h.u32(mp + ML.count) || 1, mask: h.u32(mp + ML.mask), alphaToCoverageEnabled: h.bool(mp + ML.alphaToCoverageEnabled) };
+      // fragment
+      let fragment;
+      const fp = h.u32(p + L.fragment);
+      if (fp) {
+        const FL = h.L.FragmentState, CL = h.L.ColorTargetState, BS = h.L.BlendState;
+        fragment = h.stageDesc(fp, FL);
+        const nt = h.u32(fp + FL.targetCount), tp = h.u32(fp + FL.targets);
+        fragment.targets = [];
+        for (let i = 0; i < nt; i++) {
+          const t = tp + i * CL.$size;
+          const fmt = h.u32(t + CL.format);
+          if (fmt === 0) { fragment.targets.push(null); continue; }
+          const target = { format: en('TextureFormat', fmt), writeMask: h.u64(t + CL.writeMask) & 0xf };
+          const bl = h.u32(t + CL.blend);
+          if (bl) target.blend = { color: h.blendComponent(bl + BS.color), alpha: h.blendComponent(bl + BS.alpha) };
+          fragment.targets.push(target);
+        }
+      }
+      const layout = h.u32(p + L.layout);
+      return h.add(T(dev).createRenderPipeline({
+        label: h.str(p + L.label),
+        layout: layout ? T(layout) : 'auto',
+        vertex, primitive, depthStencil, multisample, fragment,
+      }));
+    },
+    wgpuDeviceCreateComputePipeline(dev, p) {
+      const L = h.L.ComputePipelineDescriptor;
+      const layout = h.u32(p + L.layout);
+      return h.add(T(dev).createComputePipeline({
+        label: h.str(p + L.label),
+        layout: layout ? T(layout) : 'auto',
+        compute: h.stageDesc(p + L.compute, h.L.ComputeState),
+      }));
+    },
+    wgpuDeviceCreateCommandEncoder(dev, p) {
+      return h.add(T(dev).createCommandEncoder({ label: p ? h.str(p + h.L.CommandEncoderDescriptor.label) : undefined }));
+    },
+
+    // ---------------------------------------------------------- queue
+    wgpuQueueRelease(q) { h.release(q); },
+    wgpuQueueSubmit(q, n, p) {
+      const bufs = [];
+      for (let i = 0; i < n; i++) bufs.push(T(h.u32(p + 4 * i)));
+      T(q).submit(bufs);
+    },
+    wgpuQueueWriteBuffer(q, buf, offset, data, size) {
+      data >>>= 0; size >>>= 0;
+      T(q).writeBuffer(T(buf), Number(offset), new Uint8Array(h.memory.buffer, data, size));
+    },
+    wgpuQueueWriteTexture(q, dest, data, size, layout, extent) {
+      data >>>= 0; size >>>= 0;
+      T(q).writeTexture(h.texelCopyTexture(dest), new Uint8Array(h.memory.buffer, data, size), h.texelCopyLayout(layout), h.extent(extent));
+    },
+
+    // ---------------------------------------------------------- buffer
+    wgpuBufferRelease(b) { h.release(b); },
+    wgpuBufferDestroy(b) {
+      const buf = T(b);
+      const st = h.maps.get(buf);
+      if (st) { for (const r of st.ranges) h.free(r.ptr); h.maps.delete(buf); }
+      buf.destroy();
+    },
+    wgpuBufferGetSize(b) { return BigInt(T(b).size); },
+    wgpuBufferMapAsync(b, mode, offset, size, info) {
+      const buf = T(b);
+      const flags = Number(BigInt.asUintN(32, mode)) & 3;
+      offset >>>= 0; size >>>= 0; // wasm i32 params arrive signed
+      const sz = size === U32_MAX ? undefined : size;
+      const cb = h.cbInfo('BufferMapCallbackInfo', info);
+      const S = E.MapAsyncStatus;
+      buf.mapAsync(flags, offset, sz).then(
+        () => {
+          h.maps.set(buf, { mode: flags, offset, size: sz ?? buf.size - offset, ranges: [] });
+          h.fire(cb, [S.Success], '');
+        },
+        (e) => h.fire(cb, [S.Error], String(e && e.message || e)));
+      return 0n;
+    },
+    wgpuBufferGetMappedRange(b, offset, size) { return h.mappedRange(T(b), offset, size); },
+    wgpuBufferGetConstMappedRange(b, offset, size) { return h.mappedRange(T(b), offset, size); },
+    wgpuBufferUnmap(b) {
+      const buf = T(b);
+      const st = h.maps.get(buf);
+      if (st) {
+        for (const r of st.ranges) {
+          if (st.mode & 2) new Uint8Array(r.ab).set(new Uint8Array(h.memory.buffer, r.ptr, r.len));
+          h.free(r.ptr);
+        }
+        h.maps.delete(buf);
+      }
+      buf.unmap();
+    },
+
+    // ---------------------------------------------------------- texture / view
+    wgpuTextureRelease(t) { h.release(t); },
+    wgpuTextureDestroy(t) { T(t).destroy(); },
+    wgpuTextureGetWidth(t) { return T(t).width; },
+    wgpuTextureGetHeight(t) { return T(t).height; },
+    wgpuTextureGetFormat(t) { return rev.TextureFormat.get(T(t).format) ?? 0; },
+    wgpuTextureCreateView(t, p) {
+      if (!p) return h.add(T(t).createView());
+      const L = h.L.TextureViewDescriptor;
+      const mips = h.u32(p + L.mipLevelCount), layers = h.u32(p + L.arrayLayerCount);
+      const usage = h.u64(p + L.usage) & 0x1f;
+      const d = {
+        label: h.str(p + L.label),
+        format: en('TextureFormat', h.u32(p + L.format)),
+        dimension: en('TextureViewDimension', h.u32(p + L.dimension)),
+        baseMipLevel: h.u32(p + L.baseMipLevel),
+        mipLevelCount: mips === U32_MAX ? undefined : mips,
+        baseArrayLayer: h.u32(p + L.baseArrayLayer),
+        arrayLayerCount: layers === U32_MAX ? undefined : layers,
+        aspect: en('TextureAspect', h.u32(p + L.aspect)),
+      };
+      if (usage) d.usage = usage;
+      return h.add(T(t).createView(d));
+    },
+    wgpuTextureViewRelease(v) { h.release(v); },
+
+    // ---------------------------------------------------------- misc object releases
+    wgpuSamplerRelease(x) { h.release(x); },
+    wgpuShaderModuleRelease(x) { h.release(x); },
+    wgpuBindGroupLayoutRelease(x) { h.release(x); },
+    wgpuBindGroupRelease(x) { h.release(x); },
+    wgpuPipelineLayoutRelease(x) { h.release(x); },
+    wgpuRenderPipelineRelease(x) { h.release(x); },
+    wgpuComputePipelineRelease(x) { h.release(x); },
+    wgpuCommandBufferRelease(x) { h.release(x); },
+    wgpuCommandEncoderRelease(x) { h.release(x); },
+    wgpuRenderPassEncoderRelease(x) { h.release(x); },
+    wgpuComputePassEncoderRelease(x) { h.release(x); },
+    wgpuRenderPipelineGetBindGroupLayout(p, i) { return h.add(T(p).getBindGroupLayout(i)); },
+    wgpuComputePipelineGetBindGroupLayout(p, i) { return h.add(T(p).getBindGroupLayout(i)); },
+
+    // ---------------------------------------------------------- command encoding
+    wgpuCommandEncoderFinish(e, p) {
+      return h.add(T(e).finish({ label: p ? h.str(p + h.L.CommandEncoderDescriptor.label) : undefined }));
+    },
+    wgpuCommandEncoderBeginRenderPass(e, p) {
+      const L = h.L.RenderPassDescriptor;
+      const CL = h.L.RenderPassColorAttachment;
+      const n = h.u32(p + L.colorAttachmentCount), cp = h.u32(p + L.colorAttachments);
+      const colorAttachments = [];
+      for (let i = 0; i < n; i++) {
+        const a = cp + i * CL.$size;
+        const view = h.u32(a + CL.view);
+        if (!view) { colorAttachments.push(null); continue; }
+        const slice = h.u32(a + CL.depthSlice), resolve = h.u32(a + CL.resolveTarget);
+        const cv = a + CL.clearValue, V = h.L.Color;
+        colorAttachments.push({
+          view: T(view),
+          depthSlice: slice === U32_MAX ? undefined : slice,
+          resolveTarget: resolve ? T(resolve) : undefined,
+          loadOp: en('LoadOp', h.u32(a + CL.loadOp)),
+          storeOp: en('StoreOp', h.u32(a + CL.storeOp)),
+          clearValue: { r: h.f64(cv + V.r), g: h.f64(cv + V.g), b: h.f64(cv + V.b), a: h.f64(cv + V.a) },
+        });
+      }
+      const desc = { label: h.str(p + L.label), colorAttachments };
+      const dp = h.u32(p + L.depthStencilAttachment);
+      if (dp) {
+        const D = h.L.RenderPassDepthStencilAttachment;
+        const dro = h.bool(dp + D.depthReadOnly), sro = h.bool(dp + D.stencilReadOnly);
+        const ds = { view: T(h.u32(dp + D.view)) };
+        if (dro) ds.depthReadOnly = true;
+        else { ds.depthLoadOp = en('LoadOp', h.u32(dp + D.depthLoadOp)); ds.depthStoreOp = en('StoreOp', h.u32(dp + D.depthStoreOp)); ds.depthClearValue = h.f32(dp + D.depthClearValue); }
+        if (sro) ds.stencilReadOnly = true;
+        else { ds.stencilLoadOp = en('LoadOp', h.u32(dp + D.stencilLoadOp)); ds.stencilStoreOp = en('StoreOp', h.u32(dp + D.stencilStoreOp)); ds.stencilClearValue = h.u32(dp + D.stencilClearValue); }
+        desc.depthStencilAttachment = ds;
+      }
+      return h.add(T(e).beginRenderPass(desc));
+    },
+    wgpuCommandEncoderBeginComputePass(e, p) {
+      return h.add(T(e).beginComputePass({ label: p ? h.str(p + h.L.ComputePassDescriptor.label) : undefined }));
+    },
+    wgpuCommandEncoderCopyBufferToBuffer(e, src, srcOff, dst, dstOff, size) {
+      T(e).copyBufferToBuffer(T(src), Number(srcOff), T(dst), Number(dstOff), Number(size));
+    },
+    wgpuCommandEncoderCopyBufferToTexture(e, src, dst, size) {
+      T(e).copyBufferToTexture(h.texelCopyBuffer(src), h.texelCopyTexture(dst), h.extent(size));
+    },
+    wgpuCommandEncoderCopyTextureToBuffer(e, src, dst, size) {
+      T(e).copyTextureToBuffer(h.texelCopyTexture(src), h.texelCopyBuffer(dst), h.extent(size));
+    },
+    wgpuCommandEncoderCopyTextureToTexture(e, src, dst, size) {
+      T(e).copyTextureToTexture(h.texelCopyTexture(src), h.texelCopyTexture(dst), h.extent(size));
+    },
+
+    wgpuRenderPassEncoderEnd(p) { T(p).end(); },
+    wgpuRenderPassEncoderSetPipeline(p, pl) { T(p).setPipeline(T(pl)); },
+    wgpuRenderPassEncoderSetBindGroup(p, index, group, nDyn, dynPtr) {
+      T(p).setBindGroup(index, T(group), h.dynOffsets(nDyn, dynPtr));
+    },
+    wgpuRenderPassEncoderSetVertexBuffer(p, slot, buf, offset, size) {
+      T(p).setVertexBuffer(slot, T(buf), Number(offset), h.size64Param(size));
+    },
+    wgpuRenderPassEncoderSetIndexBuffer(p, buf, format, offset, size) {
+      T(p).setIndexBuffer(T(buf), en('IndexFormat', format), Number(offset), h.size64Param(size));
+    },
+    wgpuRenderPassEncoderSetViewport(p, x, y, w, hh, minD, maxD) { T(p).setViewport(x, y, w, hh, minD, maxD); },
+    wgpuRenderPassEncoderSetScissorRect(p, x, y, w, hh) { T(p).setScissorRect(x, y, w, hh); },
+    wgpuRenderPassEncoderDraw(p, vc, ic, fv, fi) { T(p).draw(vc, ic, fv, fi); },
+    wgpuRenderPassEncoderDrawIndexed(p, ic, inst, fi, bv, fInst) { T(p).drawIndexed(ic, inst, fi, bv, fInst); },
+
+    wgpuComputePassEncoderEnd(p) { T(p).end(); },
+    wgpuComputePassEncoderSetPipeline(p, pl) { T(p).setPipeline(T(pl)); },
+    wgpuComputePassEncoderSetBindGroup(p, index, group, nDyn, dynPtr) {
+      T(p).setBindGroup(index, T(group), h.dynOffsets(nDyn, dynPtr));
+    },
+    wgpuComputePassEncoderDispatchWorkgroups(p, x, y, z) { T(p).dispatchWorkgroups(x, y, z); },
+
+    // ---------------------------------------------------------- canvas surface
+    wgpuSurfaceRelease(s) { h.release(s); },
+    wgpuSurfaceConfigure(s, p) {
+      const surf = T(s);
+      const L = h.L.SurfaceConfiguration;
+      const w = h.u32(p + L.width), hh = h.u32(p + L.height);
+      if (w && surf.canvas.width !== w) surf.canvas.width = w;
+      if (hh && surf.canvas.height !== hh) surf.canvas.height = hh;
+      const n = h.u32(p + L.viewFormatCount), vp = h.u32(p + L.viewFormats);
+      const viewFormats = [];
+      for (let i = 0; i < n; i++) viewFormats.push(en('TextureFormat', h.u32(vp + 4 * i)));
+      surf.ctx.configure({
+        device: T(h.u32(p + L.device)),
+        format: en('TextureFormat', h.u32(p + L.format)),
+        usage: (h.u64(p + L.usage) & 0x1f) || 0x10,
+        alphaMode: h.u32(p + L.alphaMode) === E.CompositeAlphaMode.Premultiplied ? 'premultiplied' : 'opaque',
+        viewFormats,
+      });
+    },
+    wgpuSurfaceGetCapabilities(s, adapter, p) {
+      const L = h.L.SurfaceCapabilities;
+      const pref = navigator.gpu.getPreferredCanvasFormat();
+      const fmts = [pref, ...['bgra8unorm', 'rgba8unorm', 'rgba16float'].filter((f) => f !== pref)].map((f) => rev.TextureFormat.get(f));
+      const arr = (vals) => { const ptr = h.exports.wgz_alloc(4 * vals.length); vals.forEach((v, i) => h.w32(ptr + 4 * i, v)); return ptr; };
+      h.w64(p + L.usages, 0x1f); // copy src/dst, texture binding, storage binding, render attachment
+      h.w32(p + L.formatCount, fmts.length);
+      h.w32(p + L.formats, arr(fmts));
+      h.w32(p + L.presentModeCount, 1);
+      h.w32(p + L.presentModes, arr([E.PresentMode.Fifo]));
+      h.w32(p + L.alphaModeCount, 2);
+      h.w32(p + L.alphaModes, arr([E.CompositeAlphaMode.Opaque, E.CompositeAlphaMode.Premultiplied]));
+      return E.Status.Success;
+    },
+    wgpuSurfaceCapabilitiesFreeMembers(p) {
+      const L = h.L.SurfaceCapabilities;
+      h.free(h.u32(p + L.formats));
+      h.free(h.u32(p + L.presentModes));
+      h.free(h.u32(p + L.alphaModes));
+    },
+    wgpuSurfaceGetCurrentTexture(s, out) {
+      const surf = T(s);
+      const L = h.L.SurfaceTexture;
+      const S = E.SurfaceGetCurrentTextureStatus;
+      if (!surf.canvas.width || !surf.canvas.height) {
+        h.w32(out + L.texture, 0);
+        h.w32(out + L.status, S.Error);
+        return;
+      }
+      h.w32(out + L.texture, h.add(surf.ctx.getCurrentTexture()));
+      h.w32(out + L.status, S.SuccessOptimal);
+    },
+    wgpuSurfacePresent(s) { return E.Status.Success; /* implicit at the end of the task */ },
+  };
+}
+
+// Helpers that live on Host but need `ids`/enums; defined here to keep the class compact.
+Host.prototype.size64Param = function (b) { return b === -1n || BigInt.asUintN(64, b) === U64_MAX ? undefined : Number(b); };
+Host.prototype.dynOffsets = function (n, p) {
+  if (!n) return undefined;
+  const out = [];
+  for (let i = 0; i < n; i++) out.push(this.u32(p + 4 * i));
+  return out;
+};
+Host.prototype.readLimits = function (p) {
+  const L = this.L.Limits;
+  const out = {};
+  for (const f of Object.keys(L)) {
+    if (f.startsWith('$') || f === 'nextInChain') continue;
+    const sz = L.$fsz[f];
+    const v = sz === 8 ? this.size64(p + L[f]) : this.u32(p + L[f]);
+    if (v !== undefined && v !== U32_MAX) out[f] = v;
+  }
+  return out;
+};
+Host.prototype.writeLimits = function (lim, p) {
+  const L = this.L.Limits;
+  for (const f of Object.keys(L)) {
+    if (f.startsWith('$') || f === 'nextInChain') continue;
+    const v = lim[f];
+    if (L.$fsz[f] === 8) this.w64(p + L[f], v === undefined ? U64_MAX : v);
+    else this.w32(p + L[f], v === undefined ? U32_MAX : v);
+  }
+};
+/** GetMappedRange: stages a copy of the mapped bytes in wasm memory; Unmap copies writes back. */
+Host.prototype.mappedRange = function (buf, offset, size) {
+  offset >>>= 0; size >>>= 0;
+  const st = this.maps.get(buf);
+  if (!st) return 0;
+  const len = size === U32_MAX ? st.offset + st.size - offset : size;
+  if (offset < st.offset || offset + len > st.offset + st.size) return 0;
+  for (const r of st.ranges) if (r.offset === offset && r.len === len) return r.ptr;
+  const ab = buf.getMappedRange(offset, len);
+  const ptr = this.exports.wgz_alloc(len);
+  if (!ptr) return 0;
+  this.u8.set(new Uint8Array(ab), ptr);
+  st.ranges.push({ offset, len, ptr, ab });
+  return ptr;
+};
+
+// ---------------------------------------------------------------- public API
+
+/**
+ * Acquires the GPU, instantiates the wasm and starts the frame loop.
+ *
+ * @param {object} o
+ * @param {string|URL|Response|BufferSource} o.wasm  The wgz-based module (URL, Response promise, or bytes).
+ * @param {HTMLCanvasElement} o.canvas  Must be sized by CSS (e.g. width/height 100%); its backing store follows its CSS size x devicePixelRatio.
+ * @param {(level:number, msg:string)=>void} [o.log]  Receives wasm and shim log lines (0 error, 1 warn, 2 info, 3 debug); also goes to console.
+ * @param {GPURequestAdapterOptions} [o.adapterOptions]
+ * @param {string[]} [o.requiredFeatures]  Device creation fails if the adapter lacks any.
+ * @param {string[]} [o.optionalFeatures]  Enabled when the adapter has them.
+ * @param {object} [o.requiredLimits]
+ * @returns {Promise<{adapter, device, canvas, exports, stop():void}>}
+ */
+export async function start(o) {
+  const canvas = o.canvas;
+  const con = ['error', 'warn', 'info', 'debug'];
+  const log = (level, msg) => {
+    console[con[level] || 'log'](`[wgz] ${msg}`);
+    if (o.log) o.log(level, msg);
+  };
+  const h = new Host(log);
+
+  const adapter = await h.requestAdapter(o.adapterOptions || {});
+  if (!adapter) throw new Error('WebGPU is required but no adapter is available');
+  const features = [...(o.requiredFeatures || []), ...(o.optionalFeatures || []).filter((f) => adapter.features.has(f))];
+  const device = await h.requestDevice(adapter, { requiredFeatures: features, requiredLimits: o.requiredLimits });
+  h.watchDevice(device, null);
+
+  canvas.style.touchAction = 'none';
+  const surface = new Surface(canvas);
+  const maxDim = device.limits.maxTextureDimension2D;
+  const dpr = () => window.devicePixelRatio || 1;
+  const measure = () => {
+    const r = canvas.getBoundingClientRect();
+    return [Math.min(maxDim, Math.max(1, Math.round(r.width * dpr()))), Math.min(maxDim, Math.max(1, Math.round(r.height * dpr())))];
+  };
+  [canvas.width, canvas.height] = measure();
+
+  const imports = makeImports(h);
+  const res = o.wasm instanceof Response || (o.wasm && typeof o.wasm.then === 'function') || typeof o.wasm === 'string' || o.wasm instanceof URL
+    ? (typeof o.wasm === 'string' || o.wasm instanceof URL ? fetch(o.wasm) : Promise.resolve(o.wasm))
+    : null;
+  let instance;
+  if (res) {
+    const response = await res;
+    try {
+      ({ instance } = await WebAssembly.instantiateStreaming(response.clone(), { env: imports }));
+    } catch (e) {
+      ({ instance } = await WebAssembly.instantiate(await response.arrayBuffer(), { env: imports }));
+    }
+  } else {
+    ({ instance } = await WebAssembly.instantiate(o.wasm, { env: imports }));
+  }
+  h.bind(instance);
+  const x = instance.exports;
+
+  const ok = x.wgz_web_start(h.add(adapter), h.add(device), h.add(surface), canvas.width, canvas.height, dpr());
+  if (!ok) throw new Error('wgz_web_start reported failure (see log)');
+
+  // Pointer input, forwarded in physical canvas pixels.
+  const PHASES = { pointerdown: 0, pointermove: 1, pointerup: 2, pointercancel: 3 };
+  const TYPES = { mouse: 0, touch: 1, pen: 2 };
+  const onPointer = (e) => {
+    const r = canvas.getBoundingClientRect();
+    const px = (e.clientX - r.left) * (canvas.width / r.width);
+    const py = (e.clientY - r.top) * (canvas.height / r.height);
+    if (e.type === 'pointerdown') { try { canvas.setPointerCapture(e.pointerId); } catch (_) { /* synthetic ids */ } }
+    x.wgz_web_pointer(PHASES[e.type], e.pointerId, TYPES[e.pointerType] ?? 3, px, py, e.button, e.buttons, e.pressure, e.timeStamp);
+  };
+  for (const t of Object.keys(PHASES)) canvas.addEventListener(t, onPointer);
+
+  // Resize: canvas size or devicePixelRatio changes are applied at the start of the next frame.
+  let pending = null;
+  const ro = new ResizeObserver((entries) => {
+    const e = entries[entries.length - 1];
+    const dp = e.devicePixelContentBoxSize && e.devicePixelContentBoxSize[0];
+    if (dp) { pending = [dp.inlineSize, dp.blockSize]; return; }
+    const cb = e.contentBoxSize && e.contentBoxSize[0];
+    const w = cb ? cb.inlineSize : e.contentRect.width, hh = cb ? cb.blockSize : e.contentRect.height;
+    pending = [Math.round(w * dpr()), Math.round(hh * dpr())];
+  });
+  try { ro.observe(canvas, { box: 'device-pixel-content-box' }); } catch (_) { ro.observe(canvas); }
+  let mq = null;
+  const watchDpr = () => {
+    mq = matchMedia(`(resolution: ${dpr()}dppx)`);
+    mq.addEventListener('change', () => { pending = measure(); watchDpr(); }, { once: true });
+  };
+  watchDpr();
+
+  // Frame loop.
+  let raf = 0, stopped = false;
+  const tick = (ms) => {
+    if (stopped) return;
+    if (pending) {
+      const w = Math.min(maxDim, Math.max(1, pending[0])), hh = Math.min(maxDim, Math.max(1, pending[1]));
+      pending = null;
+      if (w !== canvas.width || hh !== canvas.height) {
+        canvas.width = w;
+        canvas.height = hh;
+        x.wgz_web_resize(w, hh, dpr());
+      }
+    }
+    try {
+      x.wgz_web_frame(ms);
+    } catch (e) {
+      stopped = true;
+      log(0, `wasm trapped in frame: ${e && e.message || e}`);
+      return;
+    }
+    raf = requestAnimationFrame(tick);
+  };
+  raf = requestAnimationFrame(tick);
+
+  return {
+    adapter, device, canvas, exports: x,
+    stop() { stopped = true; cancelAnimationFrame(raf); ro.disconnect(); for (const t of Object.keys(PHASES)) canvas.removeEventListener(t, onPointer); },
+  };
+}

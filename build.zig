@@ -57,6 +57,8 @@ pub fn build(b: *std.Build) void {
         wasm.entry = .disabled;
         wasm.rdynamic = true;
         b.step("wasm", "Compile the wasm32-freestanding build").dependOn(&b.addInstallArtifact(wasm, .{}).step);
+
+        addWebSteps(b, wasm_target, optimize, wm);
     }
 }
 
@@ -102,4 +104,43 @@ pub fn createWgz(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.
         }
     }
     return m;
+}
+
+/// Wasm executables shared by the web steps: the shim needs the function table (callbacks) and
+/// every `export fn` (rdynamic).
+fn webExe(b: *std.Build, name: []const u8, root: []const u8, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, wgz_mod: *std.Build.Module) *std.Build.Step.Compile {
+    const exe = b.addExecutable(.{
+        .name = name,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path(root),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "wgz", .module = wgz_mod }},
+        }),
+    });
+    exe.entry = .disabled;
+    exe.rdynamic = true;
+    exe.export_table = true;
+    return exe;
+}
+
+/// `web-demo`: installs demo.wasm, wgz.js, wgz_enums.js and index.html into `zig-out/web-demo/`.
+/// `web-coverage`: builds a wasm importing every wgpu* function wgz can call and runs
+/// `web/check_imports.py` over it against `web/wgz.js` (needs python3).
+fn addWebSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, wgz_mod: *std.Build.Module) void {
+    const demo = webExe(b, "demo", "web/demo/main.zig", target, optimize, wgz_mod);
+    const web_demo = b.step("web-demo", "Build the browser demo into zig-out/web-demo (serve it with python3 -m http.server)");
+    const dir: std.Build.InstallDir = .{ .custom = "web-demo" };
+    web_demo.dependOn(&b.addInstallFileWithDir(demo.getEmittedBin(), dir, "demo.wasm").step);
+    for ([_][]const u8{ "web/wgz.js", "web/wgz_enums.js", "web/demo/index.html" }) |f| {
+        web_demo.dependOn(&b.addInstallFileWithDir(b.path(f), dir, std.fs.path.basename(f)).step);
+    }
+
+    const cov = webExe(b, "wgz_coverage", "src/web/api_coverage.zig", target, optimize, wgz_mod);
+    const check = b.addSystemCommand(&.{ "python3", "web/check_imports.py" });
+    check.addFileArg(cov.getEmittedBin());
+    check.addFileArg(b.path("web/wgz.js"));
+    const web_cov = b.step("web-coverage", "Verify the JS shim defines every wgpu* import wgz can use");
+    web_cov.dependOn(&check.step);
+    web_demo.dependOn(&check.step);
 }

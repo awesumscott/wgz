@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>wgz web demo</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #111; color: #ddd; font: 12px/1.4 ui-monospace, monospace; }
+  #wrap { position: fixed; inset: 0; }
+  canvas { display: block; width: 100%; height: 100%; }
+  #log { position: fixed; left: 0; bottom: 0; max-width: 100%; max-height: 40%; overflow: auto; margin: 0; padding: 6px 8px;
+         background: rgba(0, 0, 0, .65); white-space: pre-wrap; pointer-events: none; }
+  #fatal { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; text-align: center; padding: 2em; font-size: 16px; }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="c"></canvas></div>
+<pre id="log"></pre>
+<div id="fatal"></div>
+<script type="module">
+  import { start } from './wgz.js';
+  const logEl = document.getElementById('log');
+  const lines = [];
+  const log = (level, msg) => {
+    lines.push((level === 0 ? 'ERROR ' : level === 1 ? 'warn  ' : '') + msg);
+    if (lines.length > 40) lines.shift();
+    logEl.textContent = lines.join('\n');
+    logEl.scrollTop = logEl.scrollHeight;
+  };
+  try {
+    window.wgz = await start({ wasm: 'demo.wasm', canvas: document.getElementById('c'), log });
+  } catch (e) {
+    const f = document.getElementById('fatal');
+    f.style.display = 'flex';
+    f.textContent = String(e && e.message || e);
+    console.error(e);
+  }
+</script>
+</body>
+</html>

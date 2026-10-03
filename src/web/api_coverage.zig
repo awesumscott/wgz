@@ -1,0 +1,52 @@
+//! Root of the `web-coverage` wasm: references every non-generic function of every `gpu` handle
+//! type (except the native-only blocking helpers) plus the web host, so the resulting wasm
+//! imports every `wgpu*` function wgz can call. `web/check_imports.py` compares that list with the
+//! shim, which proves the shim covers the whole API surface. The module is only ever compiled, never run.
+const std = @import("std");
+const wgz = @import("wgz");
+const gpu = wgz.gpu;
+const web = wgz.web;
+
+/// gpu.zig logs through std.log, whose default sink does not build for freestanding wasm.
+pub const std_options = web.std_options;
+pub const panic = web.panic;
+
+const native_only = [_][]const u8{ "poll", "mapBlocking", "requestAdapter", "requestDevice" };
+
+fn skip(name: []const u8) bool {
+    for (native_only) |n| if (std.mem.eql(u8, n, name)) return true;
+    return false;
+}
+
+export fn wgz_coverage() void {
+    @setEvalBranchQuota(100_000);
+    inline for (@typeInfo(gpu).@"struct".decls) |d| {
+        if (comptime std.mem.eql(u8, d.name, "c")) continue; // raw translated header
+        const T = @field(gpu, d.name);
+        if (@TypeOf(T) != type) continue;
+        if (@typeInfo(T) != .@"struct" or !@hasField(T, "handle")) continue; // handle wrappers only
+        inline for (@typeInfo(T).@"struct".decls) |m| {
+            if (comptime !skip(m.name)) {
+                const f = @field(T, m.name);
+                const F = @TypeOf(f);
+                if (@typeInfo(F) == .@"fn" and !@typeInfo(F).@"fn".is_generic) std.mem.doNotOptimizeAway(&f);
+            }
+        }
+    }
+    // Surface path.
+    const s: web.CanvasSurface = .{ .handle = @ptrFromInt(1) };
+    const dev: gpu.Device = .{ .handle = @ptrFromInt(1) };
+    const ad: gpu.Adapter = .{ .handle = @ptrFromInt(1) };
+    std.mem.doNotOptimizeAway(s.preferredFormat(ad));
+    s.configure(dev, .bgra8_unorm, 1, 1);
+    if (s.currentTexture()) |t| t.deinit();
+    s.present();
+    s.deinit();
+    // Generic functions cannot be referenced by address; instantiate them.
+    const buf: gpu.Buffer = .{ .handle = @ptrFromInt(1) };
+    std.mem.doNotOptimizeAway(buf.mappedRange(u8, 0, 0));
+    std.mem.doNotOptimizeAway(buf.mappedRangeMut(u8, 0, 0));
+    // Adapter-level calls that are only reachable through the callback imports in native code.
+    std.mem.doNotOptimizeAway(ad.info());
+    std.mem.doNotOptimizeAway(ad.limits());
+}
