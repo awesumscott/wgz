@@ -540,7 +540,7 @@ pub const TexelCopyTexture = struct {
     aspect: TextureAspect = .all,
 
     fn toC(self: TexelCopyTexture) c.WGPUTexelCopyTextureInfo {
-        return .{ .texture = self.texture.handle, .mip_level = self.mip_level, .origin = @bitCast(self.origin), .aspect = @intFromEnum(self.aspect) };
+        return .{ .texture = self.texture.handle, .mipLevel = self.mip_level, .origin = @bitCast(self.origin), .aspect = @intFromEnum(self.aspect) };
     }
 };
 

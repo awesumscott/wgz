@@ -1,5 +1,6 @@
-//! wgz build. Exposes the `wgz` module (target-dependent) to path-dependents, a `test` step
-//! (host), and a `wasm` step that compiles the Zig side for wasm32-freestanding.
+//! wgz build. Exposes the `wgz` module (target-dependent) to path-dependents. When wgz is the
+//! root package it also offers `test` (host), `test-windows` (cross-compiled, run through WSL
+//! interop) and `wasm` (compile check) steps; dependents never trigger those targets' downloads.
 //!
 //! The wgpu-native release is fetched per target through lazy `build.zig.zon` dependencies:
 //! native targets link its static library; wasm32 only borrows its `webgpu.h` (calls become
@@ -10,13 +11,21 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    if (createWgz(b, target, optimize)) |m| {
-        b.modules.put(b.allocator, b.dupe("wgz"), m) catch @panic("OOM");
+    const m = createWgz(b, target, optimize) orelse return;
+    b.modules.put(b.allocator, b.dupe("wgz"), m) catch @panic("OOM");
 
-        const tests = b.addTest(.{ .root_module = m });
-        const run_tests = b.addRunArtifact(tests);
-        const test_step = b.step("test", "Run unit and headless GPU tests on the build target");
-        test_step.dependOn(&run_tests.step);
+    // Dev-only steps: skip when consumed as a dependency.
+    if (b.pkg_hash.len != 0) return;
+
+    const run_tests = b.addRunArtifact(b.addTest(.{ .root_module = m }));
+    b.step("test", "Run unit and headless GPU tests on the build target").dependOn(&run_tests.step);
+
+    // x86_64-windows-gnu test binary, run directly from WSL through Windows interop so the
+    // tests exercise D3D12 / the real GPU.
+    const win_target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .windows, .abi = .gnu });
+    if (createWgz(b, win_target, optimize)) |wm| {
+        const run_win = b.addRunArtifact(b.addTest(.{ .root_module = wm }));
+        b.step("test-windows", "Cross-compile the tests for x86_64-windows and run them via WSL interop").dependOn(&run_win.step);
     }
 
     // Zig side for wasm32-freestanding: compiles only, no wgpu-native.
@@ -33,8 +42,7 @@ pub fn build(b: *std.Build) void {
         });
         wasm.entry = .disabled;
         wasm.rdynamic = true;
-        const wasm_step = b.step("wasm", "Compile the wasm32-freestanding build");
-        wasm_step.dependOn(&b.addInstallArtifact(wasm, .{}).step);
+        b.step("wasm", "Compile the wasm32-freestanding build").dependOn(&b.addInstallArtifact(wasm, .{}).step);
     }
 }
 

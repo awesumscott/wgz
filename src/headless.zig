@@ -1,0 +1,144 @@
+//! Surface-less device for tests and offline rendering (native targets only).
+//!
+//! `Headless` owns an instance, adapter, device and queue, records uncaptured device errors, and
+//! offers blocking readback helpers. On Linux it asks for the fallback (software) adapter by
+//! default so tests run deterministically on lavapipe; elsewhere it takes the best real GPU.
+const std = @import("std");
+const builtin = @import("builtin");
+const gpu = @import("gpu.zig");
+
+comptime {
+    if (gpu.is_wasm) @compileError("headless is native-only");
+}
+
+/// Options for `Headless.init`.
+pub const Options = struct {
+    /// Request the CPU fallback adapter (lavapipe on Linux). Null picks per OS: software on Linux, hardware elsewhere.
+    software: ?bool = null,
+    /// Backend to request. Null picks per OS: D3D12 on Windows, otherwise whatever the adapter offers.
+    backend: ?gpu.BackendType = null,
+    required_features: []const gpu.Feature = &.{},
+    /// Features to request only if the adapter has them (query with `has`).
+    optional_features: []const gpu.Feature = &.{},
+};
+
+/// Errors from `Headless.init` beyond the thin API's own.
+pub const InitError = gpu.Error;
+
+instance: gpu.Instance,
+adapter: gpu.Adapter,
+device: gpu.Device,
+queue: gpu.Queue,
+info: gpu.AdapterInfo,
+/// Count of uncaptured device errors since init.
+error_count: usize = 0,
+/// Message of the most recent uncaptured error.
+last_error: [256]u8 = undefined,
+last_error_len: usize = 0,
+enabled: [16]gpu.Feature = undefined,
+enabled_len: usize = 0,
+
+const Headless = @This();
+
+/// Initializes in place (the error callback holds a pointer to `self`, so it must not move).
+pub fn init(self: *Headless, opts: Options) InitError!void {
+    const software = opts.software orelse (builtin.os.tag == .linux);
+    const backend = opts.backend orelse if (builtin.os.tag == .windows) gpu.BackendType.d3d12 else .default;
+    self.error_count = 0;
+    self.last_error_len = 0;
+    self.enabled_len = 0;
+    self.instance = try gpu.Instance.init();
+    errdefer self.instance.deinit();
+    self.adapter = self.instance.requestAdapter(.{ .force_fallback_adapter = software, .backend_type = backend }) catch |e| switch (e) {
+        error.NoAdapter => if (software) try self.instance.requestAdapter(.{}) else return e,
+        else => return e,
+    };
+    errdefer self.adapter.deinit();
+    self.info = self.adapter.info();
+
+    for (opts.required_features) |f| self.addFeature(f);
+    for (opts.optional_features) |f| if (self.adapter.hasFeature(f)) self.addFeature(f);
+
+    self.device = try self.adapter.requestDevice(self.instance, .{
+        .label = "wgz headless",
+        .required_features = self.enabled[0..self.enabled_len],
+        .on_error = onError,
+        .on_error_ctx = self,
+    });
+    self.queue = self.device.queue();
+}
+
+fn addFeature(self: *Headless, f: gpu.Feature) void {
+    self.enabled[self.enabled_len] = f;
+    self.enabled_len += 1;
+}
+
+/// Releases everything.
+pub fn deinit(self: *Headless) void {
+    self.queue.deinit();
+    self.device.deinit();
+    self.adapter.deinit();
+    self.instance.deinit();
+}
+
+/// Whether `f` was enabled on the device.
+pub fn has(self: *const Headless, f: gpu.Feature) bool {
+    for (self.enabled[0..self.enabled_len]) |e| if (e == f) return true;
+    return false;
+}
+
+/// The last uncaptured error message ("" if none).
+pub fn lastError(self: *const Headless) []const u8 {
+    return self.last_error[0..self.last_error_len];
+}
+
+fn onError(kind: gpu.ErrorType, message: []const u8, ctx: ?*anyopaque) void {
+    _ = kind;
+    const self: *Headless = @ptrCast(@alignCast(ctx.?));
+    self.error_count += 1;
+    self.last_error_len = @min(message.len, self.last_error.len);
+    @memcpy(self.last_error[0..self.last_error_len], message[0..self.last_error_len]);
+}
+
+/// Submits one encoder's work and waits for the GPU to finish it.
+pub fn submitAndWait(self: *Headless, enc: gpu.CommandEncoder) gpu.Error!void {
+    const cb = try enc.finish();
+    defer cb.deinit();
+    self.queue.submit(&.{cb});
+    _ = self.device.poll(true);
+}
+
+/// Copies `size` bytes of `src` (which needs `copy_src`) to the CPU. Caller frees the result.
+pub fn readBuffer(self: *Headless, alloc: std.mem.Allocator, src: gpu.Buffer, size: u64) ![]u8 {
+    const staging = try self.device.createBuffer(.{ .size = size, .usage = .{ .map_read = true, .copy_dst = true } });
+    defer staging.deinit();
+    const enc = try self.device.createCommandEncoder(null);
+    defer enc.deinit();
+    enc.copyBufferToBuffer(src, 0, staging, 0, size);
+    try self.submitAndWait(enc);
+    try staging.mapBlocking(self.device, .{ .read = true }, 0, @intCast(size));
+    defer staging.unmap();
+    const mapped = staging.mappedRange(u8, 0, @intCast(size)) orelse return error.MapFailed;
+    return alloc.dupe(u8, mapped);
+}
+
+/// Reads mip 0 of a 2D texture (which needs `copy_src`) as tightly packed rows. Caller frees the result.
+pub fn readTexture(self: *Headless, alloc: std.mem.Allocator, tex: gpu.Texture) ![]u8 {
+    const w = tex.width();
+    const h = tex.height();
+    const texel = tex.format().texelSize() orelse return error.UnsupportedFormat;
+    const row = w * texel;
+    const padded = gpu.alignCopyRow(row);
+    const staging = try self.device.createBuffer(.{ .size = @as(u64, padded) * h, .usage = .{ .map_read = true, .copy_dst = true } });
+    defer staging.deinit();
+    const enc = try self.device.createCommandEncoder(null);
+    defer enc.deinit();
+    enc.copyTextureToBuffer(.{ .texture = tex }, staging, .{ .bytes_per_row = padded, .rows_per_image = h }, .{ .width = w, .height = h });
+    try self.submitAndWait(enc);
+    try staging.mapBlocking(self.device, .{ .read = true }, 0, padded * h);
+    defer staging.unmap();
+    const mapped = staging.mappedRange(u8, 0, padded * h) orelse return error.MapFailed;
+    const out = try alloc.alloc(u8, @as(usize, row) * h);
+    for (0..h) |y| @memcpy(out[y * row ..][0..row], mapped[y * padded ..][0..row]);
+    return out;
+}

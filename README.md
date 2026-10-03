@@ -21,8 +21,16 @@ Generic GPU/platform layer for Zig on the standard `webgpu.h`. It knows nothing 
 
 All zig commands in this repo on `/mnt/c` need `ZIG_LOCAL_CACHE_DIR` outside the tree (e.g. `$HOME/.cache/zig-local/wgz`). Fetched packages unpack into the gitignored `zig-pkg/`.
 
-- `zig build test`: host tests.
+- `zig build test`: host tests. On Linux the headless harness requests the fallback adapter, so they run on lavapipe with no `VK_ICD_FILENAMES` needed.
+- `zig build test-windows`: cross-compiles the tests for x86_64-windows-gnu and runs the `.exe` from WSL (Windows interop), on D3D12 and the real GPU. One extra test repeats a compute round trip on Vulkan.
 - `zig build wasm`: compile the wasm32-freestanding side.
-- Dependents: `.wgz = .{ .path = "../wgz" }`, then `b.dependency("wgz", .{ .target = t, .optimize = o }).module("wgz")`. Its `c` import is the raw translated `webgpu.h`.
+- Dependents: `.wgz = .{ .path = "../wgz" }`, then `b.dependency("wgz", .{ .target = t, .optimize = o }).module("wgz")`. Only the dependent's target package is fetched; the dev steps above exist only when wgz is the root package.
+
+## API
+
+`wgz.gpu` is the thin API (handles with explicit `deinit`, Zig enums/flags whose values come from the translated header, extern descriptor-entry structs with comptime layout checks); `wgz.c` is the raw translated `webgpu.h` (+ `wgpu.h` on native). `wgz.headless` (native only) is a surface-less device with error capture and buffer/texture readback, used by the tests.
+
+- Blocking helpers (`Instance.requestAdapter`, `Adapter.requestDevice`, `Buffer.mapBlocking`, `Device.poll`) are native-only; wasm uses async paths through the shim.
+- `r8` storage textures need the `texture_formats_tier1` feature; that test skips where the adapter lacks it (lavapipe and the Intel Arc D3D12 adapter both lack it).
 
 Its first consumer is [mapper](../mapper). Embedded in A2; design context is [map-and-sync.md](../../docs/design/map-and-sync.md), and work is tracked in A2's tracker.
