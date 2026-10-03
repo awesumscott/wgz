@@ -842,7 +842,7 @@ Host.prototype.mappedRange = function (buf, offset, size) {
  * @param {string[]} [o.requiredFeatures]  Device creation fails if the adapter lacks any.
  * @param {string[]} [o.optionalFeatures]  Enabled when the adapter has them.
  * @param {object} [o.requiredLimits]
- * @returns {Promise<{adapter, device, canvas, exports, stop():void}>}
+ * @returns {Promise<{adapter, device, canvas, exports, object(handle:number):object|undefined, stop():void}>}  `object` resolves a wasm-side handle (e.g. a `wgz.gpu.Texture.handle`) to its JS WebGPU object, for hosts that fill resources from JS.
  */
 export async function start(o) {
   const canvas = o.canvas;
@@ -945,7 +945,7 @@ export async function start(o) {
   raf = requestAnimationFrame(tick);
 
   return {
-    adapter, device, canvas, exports: x,
+    adapter, device, canvas, exports: x, object: (hnd) => h.get(hnd),
     stop() { stopped = true; cancelAnimationFrame(raf); ro.disconnect(); for (const t of Object.keys(PHASES)) canvas.removeEventListener(t, onPointer); },
   };
 }
