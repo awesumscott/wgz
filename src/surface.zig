@@ -69,6 +69,17 @@ pub const Surface = struct {
         return .{ .handle = c.wgpuInstanceCreateSurface(instance.handle, &desc) orelse return error.CreateFailed };
     }
 
+    /// Wraps an Android `ANativeWindow*` (Vulkan). The caller keeps its own window reference and must
+    /// keep the window alive until `deinit`.
+    pub fn fromAndroidNativeWindow(instance: gpu.Instance, window: *anyopaque) gpu.Error!Surface {
+        var src: c.WGPUSurfaceSourceAndroidNativeWindow = .{
+            .chain = .{ .next = null, .sType = c.WGPUSType_SurfaceSourceAndroidNativeWindow },
+            .window = window,
+        };
+        const desc: c.WGPUSurfaceDescriptor = .{ .nextInChain = &src.chain, .label = .{ .data = null, .length = std.math.maxInt(usize) } };
+        return .{ .handle = c.wgpuInstanceCreateSurface(instance.handle, &desc) orelse return error.CreateFailed };
+    }
+
     /// Drops this reference.
     pub fn deinit(self: Surface) void {
         c.wgpuSurfaceRelease(self.handle);

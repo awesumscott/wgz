@@ -68,7 +68,12 @@ pub fn createWgz(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.
     const is_wasm = t.cpu.arch == .wasm32;
     const dep_name: []const u8 = blk: {
         if (is_wasm) break :blk "wgpu_linux_x86_64"; // header only
-        if (t.cpu.arch == .x86_64) switch (t.os.tag) {
+        if (t.abi.isAndroid()) switch (t.cpu.arch) {
+            .aarch64 => break :blk "wgpu_android_aarch64",
+            .x86_64 => break :blk "wgpu_android_x86_64",
+            else => {},
+        };
+        if (t.cpu.arch == .x86_64 and !t.abi.isAndroid()) switch (t.os.tag) {
             .linux => break :blk "wgpu_linux_x86_64",
             .windows => if (t.abi == .gnu) break :blk "wgpu_windows_x86_64_gnu",
             else => {},
@@ -81,9 +86,18 @@ pub fn createWgz(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.
         .root_source_file = b.path("src/c/wgz_c.h"),
         .target = target,
         .optimize = optimize,
-        .link_libc = !is_wasm,
+        // Android has no bundled libc; the headers need only compiler builtins, and the real sysroot
+        // reaches the final link through the consumer's `--libc` file (see native/a2map/build.zig).
+        .link_libc = !is_wasm and !t.abi.isAndroid(),
     });
     tc.addIncludePath(dep.path("include"));
+    if (t.abi.isAndroid()) {
+        // translate-c has no `--libc` file, so it gets the NDK bionic headers directly. Same NDK lookup
+        // as native/a2map/build.zig (`$A2MAP_ANDROID_NDK`, else the pinned default).
+        const sysroot = androidSysroot(b);
+        tc.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ sysroot, "usr", "include" }) });
+        tc.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ sysroot, "usr", "include", androidTriple(t.cpu.arch) }) });
+    }
     if (is_wasm) tc.addSystemIncludePath(b.path("src/c/wasm_include")) else tc.defineCMacro("WGZ_NATIVE", "1");
 
     const m = b.createModule(.{
@@ -99,11 +113,33 @@ pub fn createWgz(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.
             // The Rust static lib references the unwinder; Zig bundles LLVM libunwind.
             m.linkSystemLibrary("unwind", .{});
         }
+        if (t.abi.isAndroid()) {
+            // Bionic system libraries (logcat, ANativeWindow, dlopen for libvulkan, libm). Zig's library
+            // search ignores the `--libc` crt_dir, so link the NDK's per-API stubs by path.
+            const lib_dir = b.pathJoin(&.{ androidSysroot(b), "usr", "lib", androidTriple(t.cpu.arch), b.fmt("{d}", .{t.os.version_range.linux.android}) });
+            for ([_][]const u8{ "liblog.so", "libandroid.so", "libdl.so", "libm.so" }) |lib| {
+                m.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ lib_dir, lib }) });
+            }
+        }
         if (t.os.tag == .windows) {
             for ([_][]const u8{ "d3dcompiler_47", "ws2_32", "userenv", "bcrypt", "ntdll", "opengl32", "gdi32", "user32", "kernel32", "advapi32", "ole32", "oleaut32", "propsys", "shell32" }) |lib| m.linkSystemLibrary(lib, .{});
         }
     }
     return m;
+}
+
+fn androidSysroot(b: *std.Build) []const u8 {
+    const default_ndk = if (@import("builtin").os.tag == .windows) "C:\\tools\\android-ndk-r27c" else "/mnt/c/tools/android-ndk-r27c";
+    const ndk = b.graph.environ_map.get("A2MAP_ANDROID_NDK") orelse default_ndk;
+    return b.pathJoin(&.{ ndk, "toolchains", "llvm", "prebuilt", "windows-x86_64", "sysroot" });
+}
+
+fn androidTriple(arch: std.Target.Cpu.Arch) []const u8 {
+    return switch (arch) {
+        .aarch64 => "aarch64-linux-android",
+        .x86_64 => "x86_64-linux-android",
+        else => unreachable,
+    };
 }
 
 /// Wasm executables shared by the web steps: the shim needs the function table (callbacks) and
