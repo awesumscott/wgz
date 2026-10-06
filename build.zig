@@ -128,7 +128,9 @@ pub fn createWgz(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.
     return m;
 }
 
-fn androidSysroot(b: *std.Build) []const u8 {
+/// NDK sysroot for Android builds: `$A2MAP_ANDROID_NDK` (the NDK root), else the pinned r27c under `C:\tools`. Public so consumers
+/// (native/a2map) share the one lookup through `@import("wgz")`.
+pub fn androidSysroot(b: *std.Build) []const u8 {
     const default_ndk = if (@import("builtin").os.tag == .windows) "C:\\tools\\android-ndk-r27c" else "/mnt/c/tools/android-ndk-r27c";
     const ndk = b.graph.environ_map.get("A2MAP_ANDROID_NDK") orelse default_ndk;
     return b.pathJoin(&.{ ndk, "toolchains", "llvm", "prebuilt", "windows-x86_64", "sysroot" });
