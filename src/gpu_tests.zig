@@ -8,7 +8,6 @@ const alloc = std.testing.allocator;
 
 fn startHeadless(h: *Headless, opts: Headless.Options) !void {
     try h.init(opts);
-    std.debug.print("\n[wgz] adapter: {s} backend={s}\n", .{ h.info.name(), @tagName(h.info.backend) });
 }
 
 test "wgpu-native links and creates an instance" {
@@ -247,7 +246,6 @@ test "compute: write an r8unorm storage texture (needs texture-formats-tier1)" {
     try startHeadless(&h, .{ .optional_features = &.{.texture_formats_tier1} });
     defer h.deinit();
     if (!h.has(.texture_formats_tier1)) {
-        std.debug.print("[wgz] skipped: adapter lacks texture-formats-tier1 (r8unorm storage)\n", .{});
         return error.SkipZigTest;
     }
     const bytes = try storageTextureRun(&h, .r8_unorm, "r8unorm", "vec4f(f32(id.x) / 255.0, 0.0, 0.0, 0.0)");
