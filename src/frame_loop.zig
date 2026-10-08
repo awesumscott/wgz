@@ -1,7 +1,9 @@
 //! Desktop render-thread frame loop (native only).
 //!
 //! Zig owns the loop: a dedicated render thread acquires the surface texture, calls the per-frame
-//! callback (update + encode + submit) and presents. Hosts never touch the GPU surface; they only
+//! callback (update + encode + submit) and presents. With `Options.on_tick` the loop is idle-gated: the tick runs the
+//! host's update and says whether a frame is due; when it is not, the thread sleeps on the mailbox's `Waker` (woken by
+//! `post`, `resize`, `requestStop`, input pushes and `FrameLoop.wake`) instead of acquiring and presenting every vsync. Hosts never touch the GPU surface; they only
 //! enqueue work (`post`, `resize`) and drain events (`pollEvent`). Window-system message pumping
 //! stays on the window's own thread (see `surface_win32`), which feeds `resize` from its
 //! metrics hook.
@@ -64,16 +66,21 @@ pub const Mailbox = struct {
     running: std.atomic.Value(bool) = .init(false),
     slot_lock: sync.SpinLock = .{},
     slot: ?input.Metrics = null,
+    /// Wakes the idle render thread (see `Options.on_tick`).
+    waker: sync.Waker = .{},
 
     /// Host side: enqueue a command. False when the queue is full (nothing was queued).
     pub fn post(self: *Mailbox, cmd: Command) bool {
-        return self.commands.push(cmd);
+        if (!self.commands.push(cmd)) return false;
+        self.waker.wake();
+        return true;
     }
     /// Host side: publish the latest size/DPI; earlier unconsumed values are superseded.
     pub fn resize(self: *Mailbox, m: input.Metrics) void {
         self.slot_lock.lock();
         defer self.slot_lock.unlock();
         self.slot = m;
+        self.waker.wake();
     }
     /// Host side: next event, if any.
     pub fn pollEvent(self: *Mailbox) ?Event {
@@ -123,6 +130,34 @@ pub const Frame = struct {
     }
 };
 
+/// What `Options.on_tick` receives before each frame decision.
+pub const Tick = struct {
+    loop: *FrameLoop,
+    width: u32,
+    height: u32,
+    /// UI scale (dpi / 96).
+    scale: f32,
+    /// Seconds since the previous tick. Large after an idle spell: clamp it before animating.
+    dt_s: f64,
+    /// The window's input queue when `Options.input` was given; drain it here.
+    input: ?*input.InputQueue,
+    /// A frame is owed whatever the answer (the surface was just (re)configured, or the last frame did not complete).
+    forced: bool,
+};
+
+/// What a tick decided.
+pub const TickResult = enum {
+    /// Draw a frame now (acquire, `on_frame`, present).
+    render,
+    /// Nothing to draw and nothing to poll: sleep until woken (or `Options.idle_ms`).
+    idle,
+    /// Nothing to draw yet, but the host has work that needs ticking soon (tile decodes, readbacks): sleep `Options.poll_ms`, or until woken.
+    poll,
+};
+
+/// Per-iteration update. Runs on the render thread before the surface is acquired; its answer gates the frame.
+pub const TickFn = *const fn (userdata: ?*anyopaque, tick: *Tick) anyerror!TickResult;
+
 /// Frame callback: update, encode and submit. Errors are reported as `frame_error` events.
 pub const FrameFn = *const fn (userdata: ?*anyopaque, frame: *Frame) anyerror!void;
 /// Handler for `Command.user`, run on the render thread.
@@ -137,6 +172,13 @@ pub const Options = struct {
     metrics: input.Metrics,
     present_mode: surface.PresentMode = .fifo,
     on_frame: FrameFn,
+    /// Idle gate. When set, the loop calls it every iteration and only acquires, renders and presents when it answers
+    /// `.render` (or a frame is owed after a reconfigure). When null the loop renders every iteration (every vsync).
+    on_tick: ?TickFn = null,
+    /// Longest sleep after an `.idle` answer: a safety net for wakes that never came.
+    idle_ms: u32 = 250,
+    /// Sleep after a `.poll` answer.
+    poll_ms: u32 = 33,
     on_command: ?CommandFn = null,
     userdata: ?*anyopaque = null,
     /// Window input queue exposed to `on_frame` (does not change who may drain it).
@@ -150,11 +192,14 @@ pub const FrameLoop = struct {
     opts: Options = undefined,
     thread: ?std.Thread = null,
     frames: std.atomic.Value(u64) = .init(0),
+    /// Iterations whose tick declined to draw.
+    skipped: std.atomic.Value(u64) = .init(0),
     queue: gpu.Queue = undefined,
 
     /// Stores the options. No GPU work happens until `start`.
     pub fn init(self: *FrameLoop, opts: Options) void {
         self.opts = opts;
+        if (opts.input) |q| q.waker = &self.mailbox.waker;
     }
 
     /// Spawns the render thread. Fails if already running.
@@ -167,6 +212,17 @@ pub const FrameLoop = struct {
     /// Asks the loop to exit after the current frame; does not wait. Safe from the render thread.
     pub fn requestStop(self: *FrameLoop) void {
         self.mailbox.running.store(false, .release);
+        self.mailbox.waker.wake();
+    }
+
+    /// Wakes an idle render thread so its next tick runs now. Safe from any thread; hosts call it when state the tick reads changed.
+    pub fn wake(self: *FrameLoop) void {
+        self.mailbox.waker.wake();
+    }
+
+    /// Ticks that declined to draw since `start` (always 0 without `Options.on_tick`).
+    pub fn skippedCount(self: *const FrameLoop) u64 {
+        return self.skipped.load(.monotonic);
     }
 
     /// Stops and joins the render thread. Idempotent. Never call from the render thread.
@@ -228,6 +284,9 @@ pub const FrameLoop = struct {
         var last_suboptimal_cfg: i96 = 0;
         const start_ns = sync.nowNs();
         var last_ns = start_ns;
+        var last_tick_ns = start_ns;
+        // A frame is owed until one is presented: set by every (re)configure, whose swapchain holds no picture.
+        var owe_frame = true;
 
         while (mb.running.load(.acquire)) {
             // Commands first, in order.
@@ -264,6 +323,33 @@ pub const FrameLoop = struct {
                 configured = true;
                 need_cfg = false;
                 _ = mb.emit(.{ .reconfigured = .{ .width = cur.width, .height = cur.height, .reason = reason } });
+                owe_frame = true;
+            }
+
+            if (o.on_tick) |tick| {
+                const tick_ns = sync.nowNs();
+                var t: Tick = .{
+                    .loop = self,
+                    .width = cur.width,
+                    .height = cur.height,
+                    .scale = cur.scale(),
+                    .dt_s = @as(f64, @floatFromInt(tick_ns - last_tick_ns)) / 1e9,
+                    .input = o.input,
+                    .forced = owe_frame,
+                };
+                last_tick_ns = tick_ns;
+                const res = tick(o.userdata, &t) catch |e| blk: {
+                    _ = mb.emit(.{ .frame_error = @errorName(e) });
+                    break :blk TickResult.render;
+                };
+                if (res != .render and !owe_frame) {
+                    _ = self.skipped.fetchAdd(1, .monotonic);
+                    if (res == .poll) {
+                        _ = o.device.poll(false);
+                        _ = mb.waker.waitMs(o.poll_ms);
+                    } else _ = mb.waker.waitMs(o.idle_ms);
+                    continue;
+                }
             }
 
             const fr = o.surface.acquire();
@@ -334,6 +420,7 @@ pub const FrameLoop = struct {
                 _ = mb.emit(.{ .frame_error = @errorName(e) });
             };
             o.surface.present();
+            owe_frame = false;
             _ = self.frames.fetchAdd(1, .monotonic);
             _ = o.device.poll(false);
         }

@@ -92,6 +92,15 @@ pub const GpuTimer = struct {
         for (self.slots) |s| freeSlot(s);
     }
 
+    /// Whether a frame's timestamps are still on their way back or waiting for `collect`.
+    pub fn pending(self: *const GpuTimer) bool {
+        for (&self.slots) |*s| switch (s.state.load(.acquire)) {
+            .mapping, .ready => return true,
+            else => {},
+        };
+        return false;
+    }
+
     fn anyMapping(self: *const GpuTimer) bool {
         for (&self.slots) |*s| if (s.state.load(.acquire) == .mapping) return true;
         return false;

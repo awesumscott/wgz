@@ -17,6 +17,26 @@ pub const SpinLock = struct {
     }
 };
 
+/// Cross-thread wake-up for a thread that sleeps until there is work: `wake` from any thread, `waitMs` on the sleeper.
+/// A wake that lands before the wait is not lost (the next wait returns at once); wakes coalesce into one.
+pub const Waker = struct {
+    word: std.atomic.Value(u32) = .init(0),
+
+    /// Wakes the waiter, or makes its next `waitMs` return immediately. Safe from any thread.
+    pub fn wake(self: *Waker) void {
+        if (self.word.swap(1, .release) == 1) return;
+        std.Io.Threaded.global_single_threaded.io().futexWake(u32, &self.word.raw, 1);
+    }
+
+    /// Blocks for at most `ms` milliseconds until woken; returns whether a wake was consumed. Single sleeper only.
+    pub fn waitMs(self: *Waker, ms: u32) bool {
+        if (self.word.swap(0, .acquire) == 1) return true;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        io.futexWaitTimeout(u32, &self.word.raw, 0, .{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } }) catch {};
+        return self.word.swap(0, .acquire) == 1;
+    }
+};
+
 /// Fixed-capacity, lock-protected FIFO ring usable from any number of producer and consumer threads.
 /// `push` never blocks: when full it rejects the item and counts it in `dropped`.
 pub fn BoundedQueue(comptime T: type, comptime capacity: usize) type {
@@ -26,19 +46,24 @@ pub fn BoundedQueue(comptime T: type, comptime capacity: usize) type {
         head: usize = 0,
         len_: usize = 0,
         dropped_: std.atomic.Value(u64) = .init(0),
+        /// Woken after every accepted `push` when set, so a consumer that sleeps while idle sees new items at once.
+        waker: ?*Waker = null,
 
         const Self = @This();
 
         /// Appends `item`; returns false (and bumps `dropped`) when the queue is full.
         pub fn push(self: *Self, item: T) bool {
-            self.lock.lock();
-            defer self.lock.unlock();
-            if (self.len_ == capacity) {
-                _ = self.dropped_.fetchAdd(1, .monotonic);
-                return false;
+            {
+                self.lock.lock();
+                defer self.lock.unlock();
+                if (self.len_ == capacity) {
+                    _ = self.dropped_.fetchAdd(1, .monotonic);
+                    return false;
+                }
+                self.buf[(self.head + self.len_) % capacity] = item;
+                self.len_ += 1;
             }
-            self.buf[(self.head + self.len_) % capacity] = item;
-            self.len_ += 1;
+            if (self.waker) |w| w.wake();
             return true;
         }
         /// Removes and returns the oldest item, or null when empty.
@@ -87,6 +112,39 @@ pub fn nowNs() i96 {
     if (comptime builtin.cpu.arch == .wasm32) return @intFromFloat(wgz_web_now_ms() * 1.0e6);
     const io = std.Io.Threaded.global_single_threaded.io();
     return std.Io.Clock.awake.now(io).nanoseconds;
+}
+
+test "waker: a wake before the wait is kept, a wait without one times out, another thread wakes a sleeper" {
+    var w: Waker = .{};
+    try std.testing.expect(!w.waitMs(5));
+    w.wake();
+    w.wake();
+    try std.testing.expect(w.waitMs(1000));
+    try std.testing.expect(!w.waitMs(5));
+    const T = struct {
+        fn run(ww: *Waker) void {
+            sleepMs(20);
+            ww.wake();
+        }
+    };
+    const t0 = nowNs();
+    const th = try std.Thread.spawn(.{}, T.run, .{&w});
+    try std.testing.expect(w.waitMs(5000));
+    th.join();
+    try std.testing.expect(nowNs() - t0 < 2_000_000_000);
+}
+
+test "queue push wakes the attached waker" {
+    var w: Waker = .{};
+    var q: BoundedQueue(u32, 2) = .{ .waker = &w };
+    try std.testing.expect(!w.waitMs(1));
+    try std.testing.expect(q.push(1));
+    try std.testing.expect(w.waitMs(1));
+    try std.testing.expect(q.push(2));
+    try std.testing.expect(!q.push(3)); // full: rejected, no wake
+    _ = w.waitMs(1);
+    try std.testing.expect(!q.push(4));
+    try std.testing.expect(!w.waitMs(1));
 }
 
 test "queue is FIFO and bounded" {
