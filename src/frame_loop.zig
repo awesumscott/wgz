@@ -171,6 +171,8 @@ pub const Options = struct {
     /// Initial size/DPI (use the window's current metrics).
     metrics: input.Metrics,
     present_mode: surface.PresentMode = .fifo,
+    /// Usage of the surface textures; add `copy_dst` to copy a frame rendered elsewhere into the window (pixel capture).
+    usage: gpu.TextureUsage = .{ .render_attachment = true },
     on_frame: FrameFn,
     /// Idle gate. When set, the loop calls it every iteration and only acquires, renders and presents when it answers
     /// `.render` (or a frame is owed after a reconfigure). When null the loop renders every iteration (every vsync).
@@ -319,7 +321,7 @@ pub const FrameLoop = struct {
                 continue;
             }
             if (need_cfg or !configured) {
-                o.surface.configure(.{ .device = o.device, .format = o.format, .width = cur.width, .height = cur.height, .present_mode = present_mode });
+                o.surface.configure(.{ .device = o.device, .format = o.format, .width = cur.width, .height = cur.height, .usage = o.usage, .present_mode = present_mode });
                 configured = true;
                 need_cfg = false;
                 _ = mb.emit(.{ .reconfigured = .{ .width = cur.width, .height = cur.height, .reason = reason } });

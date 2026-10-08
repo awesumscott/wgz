@@ -242,10 +242,15 @@ pub const CanvasSurface = struct {
     /// Configures (or reconfigures) the surface at `width` x `height` physical pixels. The shim
     /// resizes the canvas backing store to match.
     pub fn configure(self: CanvasSurface, device: gpu.Device, format: gpu.TextureFormat, width: u32, height: u32) void {
+        self.configureWithUsage(device, format, width, height, .{ .render_attachment = true });
+    }
+
+    /// `configure` with explicit texture usage (add `copy_dst` to copy a frame rendered elsewhere into the canvas).
+    pub fn configureWithUsage(self: CanvasSurface, device: gpu.Device, format: gpu.TextureFormat, width: u32, height: u32, usage: gpu.TextureUsage) void {
         const cfg: c.WGPUSurfaceConfiguration = .{
             .device = device.handle,
             .format = @intFromEnum(format),
-            .usage = @bitCast(gpu.TextureUsage{ .render_attachment = true }),
+            .usage = @bitCast(usage),
             .width = width,
             .height = height,
             .alphaMode = c.WGPUCompositeAlphaMode_Opaque,
