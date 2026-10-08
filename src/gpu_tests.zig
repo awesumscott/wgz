@@ -63,7 +63,12 @@ test "render a triangle to a texture and read pixels back" {
     const attachments = [_]gpu.RenderPassColorAttachment{.clear(view, .{ .b = 1, .a = 1 })};
     const pass = try enc.beginRenderPass(.{ .color_attachments = &attachments });
     pass.setPipeline(pipe);
+    _ = gpu.takeWork();
     pass.draw(3, 1, 0, 0);
+    pass.draw(3, 4, 0, 0);
+    const work = gpu.takeWork();
+    try std.testing.expectEqual(@as(u64, 2), work.draws);
+    try std.testing.expectEqual(@as(u64, 5), work.instances);
     pass.end();
     pass.deinit();
     try h.submitAndWait(enc);
@@ -75,6 +80,25 @@ test "render a triangle to a texture and read pixels back" {
     try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 255 }, &pixel(px, 64, 4, 60));
     try std.testing.expectEqualSlices(u8, &.{ 0, 0, 255, 255 }, &pixel(px, 64, 60, 4));
     try std.testing.expectEqual(@as(usize, 0), h.error_count);
+}
+
+test "work counters count draws, instances and uploaded bytes per thread" {
+    var h: Headless = undefined;
+    try startHeadless(&h, .{});
+    defer h.deinit();
+    _ = gpu.takeWork();
+    const buf = try h.device.createBuffer(.{ .size = 64, .usage = .{ .copy_dst = true } });
+    defer buf.deinit();
+    const q = h.device.queue();
+    defer q.deinit();
+    q.writeBuffer(buf, 0, &([_]u8{0} ** 48));
+    const tex = try h.device.createTexture(.{ .size = .{ .width = 4, .height = 4 }, .format = .rgba8_unorm, .usage = .{ .render_attachment = true, .copy_dst = true } });
+    defer tex.deinit();
+    q.writeTexture(.{ .texture = tex }, &([_]u8{0} ** 64), .{ .bytes_per_row = 16, .rows_per_image = 4 }, .{ .width = 4, .height = 4 });
+    const w = gpu.takeWork();
+    try std.testing.expectEqual(@as(u64, 48 + 64), w.bytes_uploaded);
+    try std.testing.expectEqual(@as(u64, 0), w.draws);
+    try std.testing.expectEqual(@as(u64, 0), gpu.takeWork().bytes_uploaded);
 }
 
 test "render with a vertex buffer, uniform buffer and explicit layouts" {

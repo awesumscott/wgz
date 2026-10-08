@@ -304,6 +304,8 @@ function makeImports(h) {
       h.log(level, msg);
     },
 
+    wgz_web_now_ms() { return performance.now(); },
+
     // ---------------------------------------------------------- instance / adapter / device
     wgpuCreateInstance(desc) { return h.add({ kind: 'instance' }); },
     wgpuInstanceRelease(i) { h.release(i); },

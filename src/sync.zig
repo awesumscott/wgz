@@ -1,6 +1,7 @@
 //! Small threading primitives shared by the input queue and the frame loop. They avoid `std.Io`
 //! so they work from plain OS threads (window thread, render thread, host threads) with no setup.
 const std = @import("std");
+const builtin = @import("builtin");
 
 /// Test-and-set spin lock with yielding back-off. Only ever guards a few-instruction critical section.
 pub const SpinLock = struct {
@@ -79,8 +80,11 @@ pub fn sleepMs(ms: u32) void {
     io.sleep(.fromMilliseconds(ms), .awake) catch {};
 }
 
-/// Monotonic clock in nanoseconds.
+extern "env" fn wgz_web_now_ms() f64;
+
+/// Monotonic clock in nanoseconds (the browser's `performance.now()` on wasm, so about microsecond resolution there).
 pub fn nowNs() i96 {
+    if (comptime builtin.cpu.arch == .wasm32) return @intFromFloat(wgz_web_now_ms() * 1.0e6);
     const io = std.Io.Threaded.global_single_threaded.io();
     return std.Io.Clock.awake.now(io).nanoseconds;
 }

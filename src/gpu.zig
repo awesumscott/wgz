@@ -894,6 +894,23 @@ pub const Device = struct {
     }
 };
 
+/// Work recorded on the calling thread since its last `takeWork`: draw calls, instances drawn and bytes uploaded through
+/// `Queue.writeBuffer`/`writeTexture`. Plain integer increments (no atomics); a render thread reads and resets them per frame.
+pub const Work = struct {
+    draws: u64 = 0,
+    instances: u64 = 0,
+    bytes_uploaded: u64 = 0,
+};
+
+threadlocal var work: Work = .{};
+
+/// Returns this thread's recorded work and starts counting from zero.
+pub fn takeWork() Work {
+    const w = work;
+    work = .{};
+    return w;
+}
+
 /// Submission queue.
 pub const Queue = struct {
     handle: NonNull(c.WGPUQueue),
@@ -911,10 +928,12 @@ pub const Queue = struct {
     }
     /// Uploads `data` into `buf` at `offset` (offset and size must be multiples of 4).
     pub fn writeBuffer(self: Queue, buf: Buffer, offset: u64, data: []const u8) void {
+        work.bytes_uploaded += data.len;
         c.wgpuQueueWriteBuffer(self.handle, buf.handle, offset, data.ptr, data.len);
     }
     /// Uploads `data` into a texture region.
     pub fn writeTexture(self: Queue, dst: TexelCopyTexture, data: []const u8, layout: TexelCopyBufferLayout, size: Extent3D) void {
+        work.bytes_uploaded += data.len;
         const d = dst.toC();
         const l: c.WGPUTexelCopyBufferLayout = .{ .offset = layout.offset, .bytesPerRow = layout.bytes_per_row, .rowsPerImage = layout.rows_per_image };
         const s: c.WGPUExtent3D = @bitCast(size);
@@ -1208,10 +1227,14 @@ pub const RenderPass = struct {
     }
     /// Draws non-indexed primitives.
     pub fn draw(self: RenderPass, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32) void {
+        work.draws += 1;
+        work.instances += instance_count;
         c.wgpuRenderPassEncoderDraw(self.handle, vertex_count, instance_count, first_vertex, first_instance);
     }
     /// Draws indexed primitives.
     pub fn drawIndexed(self: RenderPass, index_count: u32, instance_count: u32, first_index: u32, base_vertex: i32, first_instance: u32) void {
+        work.draws += 1;
+        work.instances += instance_count;
         c.wgpuRenderPassEncoderDrawIndexed(self.handle, index_count, instance_count, first_index, base_vertex, first_instance);
     }
 };
