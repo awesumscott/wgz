@@ -20,6 +20,8 @@ pub fn build(b: *std.Build) void {
     const run_tests = b.addRunArtifact(b.addTest(.{ .root_module = m }));
     b.step("test", "Run unit and headless GPU tests on the build target").dependOn(&run_tests.step);
 
+    addCoverageStep(b, "wgz", createWgz(b, target, .Debug) orelse return, null);
+
     // x86_64-windows-gnu test binary, run directly from WSL through Windows interop so the
     // tests exercise D3D12 / the real GPU.
     const win_target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .windows, .abi = .gnu });
@@ -181,4 +183,19 @@ fn addWebSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     const web_cov = b.step("web-coverage", "Verify the JS shim defines every wgpu* import wgz can use");
     web_cov.dependOn(&check.step);
     web_demo.dependOn(&check.step);
+}
+
+/// `coverage` step: builds the Debug test exe and runs it under kcov (line coverage from DWARF),
+/// restricted to this package's `src`. Output goes to `-Dcoverage-out` (default
+/// `$HOME/.cache/a2-coverage/<lib>`), never into the repo. Driven by `run/native-coverage.sh`.
+fn addCoverageStep(b: *std.Build, lib: []const u8, m: *std.Build.Module, cwd: ?std.Build.LazyPath) void {
+    const out_opt = b.option([]const u8, "coverage-out", "Directory kcov writes the `coverage` step output to");
+    const out = out_opt orelse b.fmt("{s}/.cache/a2-coverage/{s}", .{ b.graph.environ_map.get("HOME") orelse ".", lib });
+    const exe = b.addTest(.{ .root_module = m, .use_llvm = true });
+    const kcov = b.addSystemCommand(&.{"kcov"});
+    kcov.addPrefixedDirectoryArg("--include-path=", b.path("src"));
+    kcov.addArg(out);
+    kcov.addArtifactArg(exe);
+    if (cwd) |c| kcov.setCwd(c);
+    b.step("coverage", "Run the Debug tests under kcov (line coverage of src)").dependOn(&kcov.step);
 }
