@@ -491,6 +491,8 @@ test "mailbox: events cross threads and closures run on the consumer thread" {
     };
     var ctx: Ctx = .{};
     const t = try std.Thread.spawn(.{}, Ctx.worker, .{&ctx});
+    // Let the worker find an empty mailbox first so its idle yield path runs.
+    std.Io.sleep(std.testing.io, .fromMilliseconds(20), .awake) catch {};
     try std.testing.expect(ctx.loop.post(.{ .call = .{ .func = Ctx.closure, .ctx = &ctx } }));
     for (0..10) |i| try std.testing.expect(ctx.loop.post(.{ .user = .{ .tag = @intCast(i), .a = i } }));
     try std.testing.expect(ctx.loop.post(.{ .user = .{ .tag = 99 } }));

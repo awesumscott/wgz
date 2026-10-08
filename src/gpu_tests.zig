@@ -395,9 +395,46 @@ test "gpu timer: a busy ring skips timing instead of stalling, and slots recycle
         if (try timedFrame(&h, &timer, t.view, t.pipe, 1)) timed += 1;
     }
     try std.testing.expectEqual(GpuTimer.frames_in_flight, timed);
+    try std.testing.expect(timer.pending());
     _ = h.device.poll(true);
     try std.testing.expect(timer.collect() != null);
     try std.testing.expect(try timedFrame(&h, &timer, t.view, t.pipe, 1));
     _ = h.device.poll(true);
     try std.testing.expectEqual(@as(usize, 0), h.error_count);
+}
+
+test "requestDevice: an optional feature the adapter has is enabled, one it lacks is dropped" {
+    var h: Headless = undefined;
+    try startHeadless(&h, .{});
+    defer h.deinit();
+    var have: ?gpu.Feature = null;
+    var lack: ?gpu.Feature = null;
+    for (std.enums.values(gpu.Feature)) |f| {
+        if (h.adapter.hasFeature(f)) have = f else lack = f;
+    }
+    const f = have orelse return error.SkipZigTest;
+    var feats: [2]gpu.Feature = .{ f, lack orelse f };
+    const dev = try h.adapter.requestDevice(h.instance, .{ .optional_features = feats[0..if (lack == null) 1 else 2] });
+    defer dev.deinit();
+    try std.testing.expect(dev.hasFeature(f));
+    if (lack) |l| try std.testing.expect(!dev.hasFeature(l));
+}
+
+test "gpu timer: a frame that records no interval frees its slot and stays untimed" {
+    var h: Headless = undefined;
+    try startHeadless(&h, .{ .optional_features = &.{.timestamp_query} });
+    defer h.deinit();
+    if (!h.has(.timestamp_query)) return error.SkipZigTest;
+    var timer: GpuTimer = undefined;
+    try std.testing.expect(try timer.init(h.device, h.queue));
+    defer timer.deinit();
+    for (0..GpuTimer.frames_in_flight + 2) |_| {
+        try std.testing.expect(timer.beginFrame());
+        try std.testing.expect(timer.hasInterval());
+        const enc = try h.device.createCommandEncoder(null);
+        defer enc.deinit();
+        timer.endFrame(enc);
+        try std.testing.expect(!timer.hasInterval());
+        try std.testing.expect(!timer.pending());
+    }
 }
