@@ -41,6 +41,7 @@ test {
     _ = @import("origin.zig");
     _ = @import("gpu_timer.zig");
     _ = @import("gpu_tests.zig");
+    _ = @import("fault_tests.zig");
     _ = input;
     _ = sync;
     if (!gpu.is_wasm) _ = @import("frame_loop.zig");

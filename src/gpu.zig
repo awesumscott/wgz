@@ -14,6 +14,9 @@ const std = @import("std");
 const builtin = @import("builtin");
 pub const c = @import("c");
 
+/// Test-only creation failure injection (inert outside test builds).
+pub const fault = @import("fault.zig");
+
 /// True when compiling for the browser (calls resolve to wasm imports).
 pub const is_wasm = builtin.cpu.arch == .wasm32;
 
@@ -36,6 +39,13 @@ pub const Error = error{
 const strlen_marker = std.math.maxInt(usize);
 const undefined_u32 = std.math.maxInt(u32);
 const query_index_undefined = std.math.maxInt(u32);
+
+/// Unwraps a freshly created handle (null becomes `CreateFailed`) and counts it for `fault.live`.
+fn made(h: anytype) Error!@typeInfo(@TypeOf(h)).optional.child {
+    const p = h orelse return error.CreateFailed;
+    fault.made();
+    return p;
+}
 
 fn NonNull(comptime T: type) type {
     return @typeInfo(T).optional.child;
@@ -698,10 +708,12 @@ pub const Instance = struct {
 
     /// Creates an instance with default options.
     pub fn init() Error!Instance {
-        return .{ .handle = c.wgpuCreateInstance(null) orelse return error.CreateFailed };
+        if (fault.hit(.instance)) return error.CreateFailed;
+        return .{ .handle = try made(c.wgpuCreateInstance(null)) };
     }
     /// Drops this reference.
     pub fn deinit(self: Instance) void {
+        fault.dropped();
         c.wgpuInstanceRelease(self.handle);
     }
     /// Lets pending callbacks run (native: needed to complete async requests).
@@ -712,6 +724,7 @@ pub const Instance = struct {
     /// Blocking adapter request (native only; on the web use the browser's async flow in the shim).
     pub fn requestAdapter(self: Instance, opts: RequestAdapterOptions) Error!Adapter {
         if (is_wasm) @compileError("blocking requestAdapter is native-only");
+        if (fault.hit(.adapter)) return error.NoAdapter;
         const State = struct { adapter: c.WGPUAdapter = null, done: bool = false };
         var state: State = .{};
         const ro: c.WGPURequestAdapterOptions = .{
@@ -727,12 +740,15 @@ pub const Instance = struct {
             }
         }.f;
         _ = c.wgpuInstanceRequestAdapter(self.handle, &ro, .{ .mode = c.WGPUCallbackMode_AllowProcessEvents, .callback = thunk, .userdata1 = &state });
+        const stalled = fault.stall();
         var spins: usize = 0;
-        while (!state.done) : (spins += 1) {
-            if (spins > 10_000_000) return error.Timeout;
+        while (!state.done or stalled) : (spins += 1) {
+            if (spins > fault.spinLimit(10_000_000)) return error.Timeout;
             self.processEvents();
         }
-        return .{ .handle = state.adapter orelse return error.NoAdapter };
+        const h = state.adapter orelse return error.NoAdapter;
+        fault.made();
+        return .{ .handle = h };
     }
 };
 
@@ -742,6 +758,7 @@ pub const Adapter = struct {
 
     /// Drops this reference.
     pub fn deinit(self: Adapter) void {
+        fault.dropped();
         c.wgpuAdapterRelease(self.handle);
     }
     /// Identification of the adapter.
@@ -769,6 +786,7 @@ pub const Adapter = struct {
     /// Blocking device request (native only). `instance` is pumped until the request completes.
     pub fn requestDevice(self: Adapter, instance: Instance, opts: DeviceOptions) Error!Device {
         if (is_wasm) @compileError("blocking requestDevice is native-only");
+        if (fault.hit(.device)) return error.NoDevice;
         const State = struct { device: c.WGPUDevice = null, done: bool = false };
         var state: State = .{};
         var feats: [32]c.WGPUFeatureName = undefined;
@@ -796,12 +814,15 @@ pub const Adapter = struct {
             }
         }.f;
         _ = c.wgpuAdapterRequestDevice(self.handle, &dd, .{ .mode = c.WGPUCallbackMode_AllowProcessEvents, .callback = thunk, .userdata1 = &state });
+        const stalled = fault.stall();
         var spins: usize = 0;
-        while (!state.done) : (spins += 1) {
-            if (spins > 10_000_000) return error.Timeout;
+        while (!state.done or stalled) : (spins += 1) {
+            if (spins > fault.spinLimit(10_000_000)) return error.Timeout;
             instance.processEvents();
         }
-        return .{ .handle = state.device orelse return error.NoDevice };
+        const h = state.device orelse return error.NoDevice;
+        fault.made();
+        return .{ .handle = h };
     }
 };
 
@@ -811,6 +832,7 @@ pub const Device = struct {
 
     /// Drops this reference.
     pub fn deinit(self: Device) void {
+        fault.dropped();
         c.wgpuDeviceRelease(self.handle);
     }
     /// The device's single queue (release it with `Queue.deinit`).
@@ -829,11 +851,13 @@ pub const Device = struct {
 
     /// Creates a buffer.
     pub fn createBuffer(self: Device, d: BufferDescriptor) Error!Buffer {
+        if (fault.hit(.buffer)) return error.CreateFailed;
         const cd: c.WGPUBufferDescriptor = .{ .label = sv(d.label), .usage = @bitCast(d.usage), .size = d.size, .mappedAtCreation = flag(d.mapped_at_creation) };
-        return .{ .handle = c.wgpuDeviceCreateBuffer(self.handle, &cd) orelse return error.CreateFailed };
+        return .{ .handle = try made(c.wgpuDeviceCreateBuffer(self.handle, &cd)) };
     }
     /// Creates a texture.
     pub fn createTexture(self: Device, d: TextureDescriptor) Error!Texture {
+        if (fault.hit(.texture)) return error.CreateFailed;
         const cd: c.WGPUTextureDescriptor = .{
             .label = sv(d.label),
             .usage = @bitCast(d.usage),
@@ -843,10 +867,11 @@ pub const Device = struct {
             .mipLevelCount = d.mip_level_count,
             .sampleCount = d.sample_count,
         };
-        return .{ .handle = c.wgpuDeviceCreateTexture(self.handle, &cd) orelse return error.CreateFailed };
+        return .{ .handle = try made(c.wgpuDeviceCreateTexture(self.handle, &cd)) };
     }
     /// Creates a sampler.
     pub fn createSampler(self: Device, d: SamplerDescriptor) Error!Sampler {
+        if (fault.hit(.sampler)) return error.CreateFailed;
         const cd: c.WGPUSamplerDescriptor = .{
             .label = sv(d.label),
             .addressModeU = @intFromEnum(d.address_mode_u),
@@ -859,34 +884,39 @@ pub const Device = struct {
             .lodMaxClamp = d.lod_max_clamp,
             .maxAnisotropy = d.max_anisotropy,
         };
-        return .{ .handle = c.wgpuDeviceCreateSampler(self.handle, &cd) orelse return error.CreateFailed };
+        return .{ .handle = try made(c.wgpuDeviceCreateSampler(self.handle, &cd)) };
     }
     /// Creates a shader module from WGSL source.
     pub fn createShaderModule(self: Device, d: ShaderModuleDescriptor) Error!ShaderModule {
+        if (fault.hit(.shader_module)) return error.CreateFailed;
         var src: c.WGPUShaderSourceWGSL = .{ .chain = .{ .next = null, .sType = c.WGPUSType_ShaderSourceWGSL }, .code = sv(d.wgsl) };
         const cd: c.WGPUShaderModuleDescriptor = .{ .nextInChain = &src.chain, .label = sv(d.label) };
-        return .{ .handle = c.wgpuDeviceCreateShaderModule(self.handle, &cd) orelse return error.CreateFailed };
+        return .{ .handle = try made(c.wgpuDeviceCreateShaderModule(self.handle, &cd)) };
     }
     /// Creates a bind group layout.
     pub fn createBindGroupLayout(self: Device, d: BindGroupLayoutDescriptor) Error!BindGroupLayout {
+        if (fault.hit(.bind_group_layout)) return error.CreateFailed;
         const cd: c.WGPUBindGroupLayoutDescriptor = .{ .label = sv(d.label), .entryCount = d.entries.len, .entries = @ptrCast(d.entries.ptr) };
-        return .{ .handle = c.wgpuDeviceCreateBindGroupLayout(self.handle, &cd) orelse return error.CreateFailed };
+        return .{ .handle = try made(c.wgpuDeviceCreateBindGroupLayout(self.handle, &cd)) };
     }
     /// Creates a bind group.
     pub fn createBindGroup(self: Device, d: BindGroupDescriptor) Error!BindGroup {
+        if (fault.hit(.bind_group)) return error.CreateFailed;
         const cd: c.WGPUBindGroupDescriptor = .{ .label = sv(d.label), .layout = d.layout.handle, .entryCount = d.entries.len, .entries = @ptrCast(d.entries.ptr) };
-        return .{ .handle = c.wgpuDeviceCreateBindGroup(self.handle, &cd) orelse return error.CreateFailed };
+        return .{ .handle = try made(c.wgpuDeviceCreateBindGroup(self.handle, &cd)) };
     }
     /// Creates a pipeline layout.
     pub fn createPipelineLayout(self: Device, d: PipelineLayoutDescriptor) Error!PipelineLayout {
+        if (fault.hit(.pipeline_layout)) return error.CreateFailed;
         var handles: [16]c.WGPUBindGroupLayout = undefined;
         std.debug.assert(d.bind_group_layouts.len <= handles.len);
         for (d.bind_group_layouts, 0..) |l, i| handles[i] = l.handle;
         const cd: c.WGPUPipelineLayoutDescriptor = .{ .label = sv(d.label), .bindGroupLayoutCount = d.bind_group_layouts.len, .bindGroupLayouts = &handles };
-        return .{ .handle = c.wgpuDeviceCreatePipelineLayout(self.handle, &cd) orelse return error.CreateFailed };
+        return .{ .handle = try made(c.wgpuDeviceCreatePipelineLayout(self.handle, &cd)) };
     }
     /// Creates a render pipeline.
     pub fn createRenderPipeline(self: Device, d: RenderPipelineDescriptor) Error!RenderPipeline {
+        if (fault.hit(.render_pipeline)) return error.CreateFailed;
         var frag: c.WGPUFragmentState = undefined;
         var cd: c.WGPURenderPipelineDescriptor = .{
             .label = sv(d.label),
@@ -905,26 +935,29 @@ pub const Device = struct {
             frag = .{ .module = f.module.handle, .entryPoint = sv(f.entry_point), .targetCount = f.targets.len, .targets = @ptrCast(f.targets.ptr) };
             cd.fragment = &frag;
         }
-        return .{ .handle = c.wgpuDeviceCreateRenderPipeline(self.handle, &cd) orelse return error.CreateFailed };
+        return .{ .handle = try made(c.wgpuDeviceCreateRenderPipeline(self.handle, &cd)) };
     }
     /// Creates a compute pipeline.
     pub fn createComputePipeline(self: Device, d: ComputePipelineDescriptor) Error!ComputePipeline {
+        if (fault.hit(.compute_pipeline)) return error.CreateFailed;
         const cd: c.WGPUComputePipelineDescriptor = .{
             .label = sv(d.label),
             .layout = if (d.layout) |l| l.handle else null,
             .compute = .{ .module = d.module.handle, .entryPoint = sv(d.entry_point) },
         };
-        return .{ .handle = c.wgpuDeviceCreateComputePipeline(self.handle, &cd) orelse return error.CreateFailed };
+        return .{ .handle = try made(c.wgpuDeviceCreateComputePipeline(self.handle, &cd)) };
     }
     /// Creates a query set (`timestamp` needs the `timestamp_query` feature).
     pub fn createQuerySet(self: Device, d: QuerySetDescriptor) Error!QuerySet {
+        if (fault.hit(.query_set)) return error.CreateFailed;
         const cd: c.WGPUQuerySetDescriptor = .{ .label = sv(d.label), .type = @intFromEnum(d.type), .count = d.count };
-        return .{ .handle = c.wgpuDeviceCreateQuerySet(self.handle, &cd) orelse return error.CreateFailed };
+        return .{ .handle = try made(c.wgpuDeviceCreateQuerySet(self.handle, &cd)) };
     }
     /// Starts recording commands.
     pub fn createCommandEncoder(self: Device, label: ?[]const u8) Error!CommandEncoder {
+        if (fault.hit(.command_encoder)) return error.CreateFailed;
         const cd: c.WGPUCommandEncoderDescriptor = .{ .label = sv(label) };
-        return .{ .handle = c.wgpuDeviceCreateCommandEncoder(self.handle, &cd) orelse return error.CreateFailed };
+        return .{ .handle = try made(c.wgpuDeviceCreateCommandEncoder(self.handle, &cd)) };
     }
 };
 
@@ -987,6 +1020,7 @@ pub const Buffer = struct {
 
     /// Drops this reference.
     pub fn deinit(self: Buffer) void {
+        fault.dropped();
         c.wgpuBufferRelease(self.handle);
     }
     /// Frees GPU memory immediately.
@@ -1018,9 +1052,10 @@ pub const Buffer = struct {
             }
         }.f;
         self.mapAsync(mode, offset, len, cb, &state);
+        const stalled = fault.stall();
         var spins: usize = 0;
-        while (state.status == null) : (spins += 1) {
-            if (spins > 100_000) return error.Timeout;
+        while (state.status == null or stalled) : (spins += 1) {
+            if (spins > fault.spinLimit(100_000)) return error.Timeout;
             _ = device.poll(true);
         }
         if (state.status.? != .success) return error.MapFailed;
@@ -1047,6 +1082,7 @@ pub const QuerySet = struct {
 
     /// Drops this reference.
     pub fn deinit(self: QuerySet) void {
+        fault.dropped();
         c.wgpuQuerySetRelease(self.handle);
     }
     /// Frees GPU memory immediately.
@@ -1065,6 +1101,7 @@ pub const Texture = struct {
 
     /// Drops this reference.
     pub fn deinit(self: Texture) void {
+        fault.dropped();
         c.wgpuTextureRelease(self.handle);
     }
     /// Frees GPU memory immediately.
@@ -1085,6 +1122,7 @@ pub const Texture = struct {
     }
     /// Creates a view (default descriptor = whole texture).
     pub fn createView(self: Texture, d: TextureViewDescriptor) Error!TextureView {
+        if (fault.hit(.texture_view)) return error.CreateFailed;
         const cd: c.WGPUTextureViewDescriptor = .{
             .label = sv(d.label),
             .format = @intFromEnum(d.format),
@@ -1096,7 +1134,7 @@ pub const Texture = struct {
             .aspect = @intFromEnum(d.aspect),
             .usage = 0,
         };
-        return .{ .handle = c.wgpuTextureCreateView(self.handle, &cd) orelse return error.CreateFailed };
+        return .{ .handle = try made(c.wgpuTextureCreateView(self.handle, &cd)) };
     }
 };
 
@@ -1105,6 +1143,7 @@ pub const TextureView = struct {
     handle: NonNull(c.WGPUTextureView),
     /// Drops this reference.
     pub fn deinit(self: TextureView) void {
+        fault.dropped();
         c.wgpuTextureViewRelease(self.handle);
     }
 };
@@ -1114,6 +1153,7 @@ pub const Sampler = struct {
     handle: NonNull(c.WGPUSampler),
     /// Drops this reference.
     pub fn deinit(self: Sampler) void {
+        fault.dropped();
         c.wgpuSamplerRelease(self.handle);
     }
 };
@@ -1123,6 +1163,7 @@ pub const ShaderModule = struct {
     handle: NonNull(c.WGPUShaderModule),
     /// Drops this reference.
     pub fn deinit(self: ShaderModule) void {
+        fault.dropped();
         c.wgpuShaderModuleRelease(self.handle);
     }
 };
@@ -1132,6 +1173,7 @@ pub const BindGroupLayout = struct {
     handle: NonNull(c.WGPUBindGroupLayout),
     /// Drops this reference.
     pub fn deinit(self: BindGroupLayout) void {
+        fault.dropped();
         c.wgpuBindGroupLayoutRelease(self.handle);
     }
 };
@@ -1141,6 +1183,7 @@ pub const BindGroup = struct {
     handle: NonNull(c.WGPUBindGroup),
     /// Drops this reference.
     pub fn deinit(self: BindGroup) void {
+        fault.dropped();
         c.wgpuBindGroupRelease(self.handle);
     }
 };
@@ -1150,6 +1193,7 @@ pub const PipelineLayout = struct {
     handle: NonNull(c.WGPUPipelineLayout),
     /// Drops this reference.
     pub fn deinit(self: PipelineLayout) void {
+        fault.dropped();
         c.wgpuPipelineLayoutRelease(self.handle);
     }
 };
@@ -1159,6 +1203,7 @@ pub const RenderPipeline = struct {
     handle: NonNull(c.WGPURenderPipeline),
     /// Drops this reference.
     pub fn deinit(self: RenderPipeline) void {
+        fault.dropped();
         c.wgpuRenderPipelineRelease(self.handle);
     }
     /// The auto-derived layout of group `index` (release with `deinit`).
@@ -1172,6 +1217,7 @@ pub const ComputePipeline = struct {
     handle: NonNull(c.WGPUComputePipeline),
     /// Drops this reference.
     pub fn deinit(self: ComputePipeline) void {
+        fault.dropped();
         c.wgpuComputePipelineRelease(self.handle);
     }
     /// The auto-derived layout of group `index` (release with `deinit`).
@@ -1187,6 +1233,7 @@ pub const CommandBuffer = struct {
     handle: NonNull(c.WGPUCommandBuffer),
     /// Drops this reference.
     pub fn deinit(self: CommandBuffer) void {
+        fault.dropped();
         c.wgpuCommandBufferRelease(self.handle);
     }
 };
@@ -1197,10 +1244,12 @@ pub const CommandEncoder = struct {
 
     /// Drops this reference.
     pub fn deinit(self: CommandEncoder) void {
+        fault.dropped();
         c.wgpuCommandEncoderRelease(self.handle);
     }
     /// Begins a render pass; end it with `RenderPass.end` then `deinit`.
     pub fn beginRenderPass(self: CommandEncoder, d: RenderPassDescriptor) Error!RenderPass {
+        if (fault.hit(.render_pass)) return error.CreateFailed;
         var tw: c.WGPUPassTimestampWrites = undefined;
         if (d.timestamp_writes) |w| tw = .{
             .querySet = w.query_set.handle,
@@ -1214,12 +1263,13 @@ pub const CommandEncoder = struct {
             .depthStencilAttachment = d.depth_stencil,
             .timestampWrites = if (d.timestamp_writes != null) &tw else null,
         };
-        return .{ .handle = c.wgpuCommandEncoderBeginRenderPass(self.handle, &cd) orelse return error.CreateFailed };
+        return .{ .handle = try made(c.wgpuCommandEncoderBeginRenderPass(self.handle, &cd)) };
     }
     /// Begins a compute pass; end it with `ComputePass.end` then `deinit`.
     pub fn beginComputePass(self: CommandEncoder, label: ?[]const u8) Error!ComputePass {
+        if (fault.hit(.compute_pass)) return error.CreateFailed;
         const cd: c.WGPUComputePassDescriptor = .{ .label = sv(label) };
-        return .{ .handle = c.wgpuCommandEncoderBeginComputePass(self.handle, &cd) orelse return error.CreateFailed };
+        return .{ .handle = try made(c.wgpuCommandEncoderBeginComputePass(self.handle, &cd)) };
     }
     /// Writes `count` resolved query results (8 bytes each) from `first` into `dst` (needs `query_resolve`) at `dst_offset` (a multiple of 256).
     pub fn resolveQuerySet(self: CommandEncoder, qs: QuerySet, first: u32, count: u32, dst: Buffer, dst_offset: u64) void {
@@ -1252,7 +1302,8 @@ pub const CommandEncoder = struct {
     }
     /// Ends recording.
     pub fn finish(self: CommandEncoder) Error!CommandBuffer {
-        return .{ .handle = c.wgpuCommandEncoderFinish(self.handle, null) orelse return error.CreateFailed };
+        if (fault.hit(.command_buffer)) return error.CreateFailed;
+        return .{ .handle = try made(c.wgpuCommandEncoderFinish(self.handle, null)) };
     }
 };
 
@@ -1262,6 +1313,7 @@ pub const RenderPass = struct {
 
     /// Drops this reference (after `end`).
     pub fn deinit(self: RenderPass) void {
+        fault.dropped();
         c.wgpuRenderPassEncoderRelease(self.handle);
     }
     /// Ends the pass.
@@ -1320,6 +1372,7 @@ pub const ComputePass = struct {
 
     /// Drops this reference (after `end`).
     pub fn deinit(self: ComputePass) void {
+        fault.dropped();
         c.wgpuComputePassEncoderRelease(self.handle);
     }
     /// Ends the pass.
