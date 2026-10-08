@@ -864,6 +864,7 @@ Host.prototype.mappedRange = function (buf, offset, size) {
  * @param {GPURequestAdapterOptions} [o.adapterOptions]
  * @param {string[]} [o.requiredFeatures]  Device creation fails if the adapter lacks any.
  * @param {string[]} [o.optionalFeatures]  Enabled when the adapter has them.
+ * @param {(ms:number)=>void} [o.onFrame]  Called right after each `wgz_web_frame` on the same requestAnimationFrame (one loop for the app's JS-side pumps).
  * @param {object} [o.requiredLimits]
  * @returns {Promise<{adapter, device, canvas, exports, object(handle:number):object|undefined, stop():void}>}  `object` resolves a wasm-side handle (e.g. a `wgz.gpu.Texture.handle`) to its JS WebGPU object, for hosts that fill resources from JS.
  */
@@ -973,6 +974,7 @@ export async function start(o) {
     }
     try {
       x.wgz_web_frame(ms);
+      if (o.onFrame) o.onFrame(ms);
     } catch (e) {
       stopped = true;
       log(0, `wasm trapped in frame: ${e && e.message || e}`);
