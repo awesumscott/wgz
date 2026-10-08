@@ -5,6 +5,9 @@ const builtin = @import("builtin");
 /// Thin idiomatic API (devices, buffers, textures, pipelines, command encoding).
 pub const gpu = @import("gpu.zig");
 
+/// Asynchronous GPU timestamps: a ring of query sets and readback buffers, results a frame or two late.
+pub const gpu_timer = @import("gpu_timer.zig");
+
 /// Floating-origin helpers: f64 positions minus an f64 camera origin, rounded to f32 at upload.
 pub const origin = @import("origin.zig");
 
@@ -36,6 +39,7 @@ pub const c = gpu.c;
 test {
     std.testing.refAllDecls(gpu);
     _ = @import("origin.zig");
+    _ = @import("gpu_timer.zig");
     _ = @import("gpu_tests.zig");
     _ = input;
     _ = sync;

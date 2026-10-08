@@ -35,6 +35,7 @@ pub const Error = error{
 // on wasm32-freestanding (no libc stdint).
 const strlen_marker = std.math.maxInt(usize);
 const undefined_u32 = std.math.maxInt(u32);
+const query_index_undefined = std.math.maxInt(u32);
 
 fn NonNull(comptime T: type) type {
     return @typeInfo(T).optional.child;
@@ -525,11 +526,30 @@ pub const RenderPassColorAttachment = extern struct {
     }
 };
 
+/// Kind of a query set.
+pub const QueryType = enum(u32) { occlusion = c.WGPUQueryType_Occlusion, timestamp = c.WGPUQueryType_Timestamp };
+
+/// Query set description. A `timestamp` set needs the `timestamp_query` device feature.
+pub const QuerySetDescriptor = struct {
+    label: ?[]const u8 = null,
+    type: QueryType = .timestamp,
+    count: u32,
+};
+
+/// Where a pass writes its begin and end timestamps (indices into `query_set`; null skips that end).
+pub const PassTimestampWrites = struct {
+    query_set: QuerySet,
+    beginning: ?u32 = null,
+    end: ?u32 = null,
+};
+
 /// Render pass description.
 pub const RenderPassDescriptor = struct {
     label: ?[]const u8 = null,
     color_attachments: []const RenderPassColorAttachment,
     depth_stencil: ?*const c.WGPURenderPassDepthStencilAttachment = null,
+    /// Timestamps at the pass boundaries; needs the `timestamp_query` feature.
+    timestamp_writes: ?PassTimestampWrites = null,
 };
 
 /// A texture region for copies.
@@ -664,6 +684,8 @@ pub const RequestAdapterOptions = struct {
 pub const DeviceOptions = struct {
     label: ?[]const u8 = null,
     required_features: []const Feature = &.{},
+    /// Requested only when the adapter has them; check `Device.hasFeature` afterwards.
+    optional_features: []const Feature = &.{},
     /// Start from `Adapter.limits()` and lower/raise fields; null requests the spec defaults.
     required_limits: ?c.WGPULimits = null,
     on_error: ErrorCallback = defaultOnError,
@@ -750,8 +772,15 @@ pub const Adapter = struct {
         const State = struct { device: c.WGPUDevice = null, done: bool = false };
         var state: State = .{};
         var feats: [32]c.WGPUFeatureName = undefined;
-        const nf = @min(opts.required_features.len, feats.len);
-        for (opts.required_features[0..nf], 0..) |f, i| feats[i] = @intFromEnum(f);
+        var nf: usize = 0;
+        for (opts.required_features) |f| if (nf < feats.len) {
+            feats[nf] = @intFromEnum(f);
+            nf += 1;
+        };
+        for (opts.optional_features) |f| if (nf < feats.len and self.hasFeature(f)) {
+            feats[nf] = @intFromEnum(f);
+            nf += 1;
+        };
         const dd: c.WGPUDeviceDescriptor = .{
             .label = sv(opts.label),
             .requiredFeatureCount = nf,
@@ -887,6 +916,11 @@ pub const Device = struct {
         };
         return .{ .handle = c.wgpuDeviceCreateComputePipeline(self.handle, &cd) orelse return error.CreateFailed };
     }
+    /// Creates a query set (`timestamp` needs the `timestamp_query` feature).
+    pub fn createQuerySet(self: Device, d: QuerySetDescriptor) Error!QuerySet {
+        const cd: c.WGPUQuerySetDescriptor = .{ .label = sv(d.label), .type = @intFromEnum(d.type), .count = d.count };
+        return .{ .handle = c.wgpuDeviceCreateQuerySet(self.handle, &cd) orelse return error.CreateFailed };
+    }
     /// Starts recording commands.
     pub fn createCommandEncoder(self: Device, label: ?[]const u8) Error!CommandEncoder {
         const cd: c.WGPUCommandEncoderDescriptor = .{ .label = sv(label) };
@@ -925,6 +959,10 @@ pub const Queue = struct {
         std.debug.assert(cmds.len <= handles.len);
         for (cmds, 0..) |cb, i| handles[i] = cb.handle;
         c.wgpuQueueSubmit(self.handle, cmds.len, &handles);
+    }
+    /// Nanoseconds per timestamp tick (native only; the browser reports timestamps in nanoseconds, so 1).
+    pub fn timestampPeriod(self: Queue) f32 {
+        return if (is_wasm) 1.0 else c.wgpuQueueGetTimestampPeriod(self.handle);
     }
     /// Uploads `data` into `buf` at `offset` (offset and size must be multiples of 4).
     pub fn writeBuffer(self: Queue, buf: Buffer, offset: u64, data: []const u8) void {
@@ -1000,6 +1038,24 @@ pub const Buffer = struct {
     /// Ends a mapping.
     pub fn unmap(self: Buffer) void {
         c.wgpuBufferUnmap(self.handle);
+    }
+};
+
+/// A set of GPU queries (timestamps).
+pub const QuerySet = struct {
+    handle: NonNull(c.WGPUQuerySet),
+
+    /// Drops this reference.
+    pub fn deinit(self: QuerySet) void {
+        c.wgpuQuerySetRelease(self.handle);
+    }
+    /// Frees GPU memory immediately.
+    pub fn destroy(self: QuerySet) void {
+        c.wgpuQuerySetDestroy(self.handle);
+    }
+    /// Number of queries.
+    pub fn count(self: QuerySet) u32 {
+        return c.wgpuQuerySetGetCount(self.handle);
     }
 };
 
@@ -1145,11 +1201,18 @@ pub const CommandEncoder = struct {
     }
     /// Begins a render pass; end it with `RenderPass.end` then `deinit`.
     pub fn beginRenderPass(self: CommandEncoder, d: RenderPassDescriptor) Error!RenderPass {
+        var tw: c.WGPUPassTimestampWrites = undefined;
+        if (d.timestamp_writes) |w| tw = .{
+            .querySet = w.query_set.handle,
+            .beginningOfPassWriteIndex = w.beginning orelse query_index_undefined,
+            .endOfPassWriteIndex = w.end orelse query_index_undefined,
+        };
         const cd: c.WGPURenderPassDescriptor = .{
             .label = sv(d.label),
             .colorAttachmentCount = d.color_attachments.len,
             .colorAttachments = @ptrCast(d.color_attachments.ptr),
             .depthStencilAttachment = d.depth_stencil,
+            .timestampWrites = if (d.timestamp_writes != null) &tw else null,
         };
         return .{ .handle = c.wgpuCommandEncoderBeginRenderPass(self.handle, &cd) orelse return error.CreateFailed };
     }
@@ -1157,6 +1220,10 @@ pub const CommandEncoder = struct {
     pub fn beginComputePass(self: CommandEncoder, label: ?[]const u8) Error!ComputePass {
         const cd: c.WGPUComputePassDescriptor = .{ .label = sv(label) };
         return .{ .handle = c.wgpuCommandEncoderBeginComputePass(self.handle, &cd) orelse return error.CreateFailed };
+    }
+    /// Writes `count` resolved query results (8 bytes each) from `first` into `dst` (needs `query_resolve`) at `dst_offset` (a multiple of 256).
+    pub fn resolveQuerySet(self: CommandEncoder, qs: QuerySet, first: u32, count: u32, dst: Buffer, dst_offset: u64) void {
+        c.wgpuCommandEncoderResolveQuerySet(self.handle, qs.handle, first, count, dst.handle, dst_offset);
     }
     /// Copies between buffers (offsets and size multiples of 4).
     pub fn copyBufferToBuffer(self: CommandEncoder, src: Buffer, src_offset: u64, dst: Buffer, dst_offset: u64, size: u64) void {
@@ -1200,6 +1267,14 @@ pub const RenderPass = struct {
     /// Ends the pass.
     pub fn end(self: RenderPass) void {
         c.wgpuRenderPassEncoderEnd(self.handle);
+    }
+    /// Opens a labelled group that frame-capture tools (RenderDoc, PIX) show; close it with `popDebugGroup` before `end`.
+    pub fn pushDebugGroup(self: RenderPass, label: []const u8) void {
+        c.wgpuRenderPassEncoderPushDebugGroup(self.handle, sv(label));
+    }
+    /// Closes the innermost debug group.
+    pub fn popDebugGroup(self: RenderPass) void {
+        c.wgpuRenderPassEncoderPopDebugGroup(self.handle);
     }
     /// Selects the pipeline.
     pub fn setPipeline(self: RenderPass, p: RenderPipeline) void {

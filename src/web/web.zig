@@ -94,6 +94,7 @@ const layout_structs = [_][]const u8{
     "WGPUBindGroupLayoutDescriptor",  "WGPUColorTargetState",               "WGPUComputePipelineDescriptor",
     "WGPUDeviceDescriptor",           "WGPURenderPassDescriptor",           "WGPUTextureViewDescriptor",
     "WGPUVertexState",                "WGPUFragmentState",                  "WGPURenderPipelineDescriptor",
+    "WGPUQuerySetDescriptor",         "WGPUPassTimestampWrites",
 };
 
 /// One line per struct: `Name:size:field=offset/size,...` (without the `WGPU` prefix). The shim

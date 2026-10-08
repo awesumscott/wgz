@@ -291,3 +291,113 @@ test "uncaptured validation errors reach the error callback" {
     try std.testing.expect(h.error_count > 0);
     try std.testing.expect(h.lastError().len > 0);
 }
+
+// ---------------------------------------------------------------- GPU timer
+
+const GpuTimer = @import("gpu_timer.zig").GpuTimer;
+
+/// Records and submits one frame of `passes` timed render passes (each draws a full-target triangle) and returns whether it was timed.
+fn timedFrame(h: *Headless, timer: *GpuTimer, view: gpu.TextureView, pipe: gpu.RenderPipeline, passes: u32) !bool {
+    const timed = timer.beginFrame();
+    const enc = try h.device.createCommandEncoder(null);
+    defer enc.deinit();
+    for (0..passes) |i| {
+        const attachments = [_]gpu.RenderPassColorAttachment{if (i == 0) .clear(view, .{ .a = 1 }) else .load(view)};
+        const pass = try enc.beginRenderPass(.{ .color_attachments = &attachments, .timestamp_writes = timer.nextInterval(@intCast(10 + i)) });
+        pass.pushDebugGroup("test group");
+        pass.setPipeline(pipe);
+        pass.draw(3, 1, 0, 0);
+        pass.popDebugGroup();
+        pass.end();
+        pass.deinit();
+    }
+    timer.endFrame(enc);
+    const cb = try enc.finish();
+    defer cb.deinit();
+    h.queue.submit(&.{cb});
+    timer.submitted();
+    return timed;
+}
+
+fn timerTarget(h: *Headless) !struct { tex: gpu.Texture, view: gpu.TextureView, pipe: gpu.RenderPipeline, module: gpu.ShaderModule } {
+    const tex = try h.device.createTexture(.{ .size = .{ .width = 256, .height = 256 }, .format = .rgba8_unorm, .usage = .{ .render_attachment = true } });
+    const view = try tex.createView(.{});
+    const module = try h.device.createShaderModule(.{ .wgsl = tri_wgsl });
+    const targets = [_]gpu.ColorTargetState{.{ .format = .rgba8_unorm }};
+    const pipe = try h.device.createRenderPipeline(.{
+        .vertex = .{ .module = module, .entry_point = "vs" },
+        .fragment = .{ .module = module, .entry_point = "fs", .targets = &targets },
+    });
+    return .{ .tex = tex, .view = view, .pipe = pipe, .module = module };
+}
+
+test "gpu timer: absent timestamp-query feature reports unsupported and times nothing" {
+    var h: Headless = undefined;
+    try startHeadless(&h, .{});
+    defer h.deinit();
+    var timer: GpuTimer = undefined;
+    try std.testing.expect(!try timer.init(h.device, h.queue));
+}
+
+test "gpu timer: per-pass intervals arrive nonzero and plausible a frame or two late" {
+    var h: Headless = undefined;
+    try startHeadless(&h, .{ .optional_features = &.{.timestamp_query} });
+    defer h.deinit();
+    if (!h.has(.timestamp_query)) return error.SkipZigTest;
+    var timer: GpuTimer = undefined;
+    try std.testing.expect(try timer.init(h.device, h.queue));
+    defer timer.deinit();
+    const t = try timerTarget(&h);
+    defer {
+        t.pipe.deinit();
+        t.module.deinit();
+        t.view.deinit();
+        t.tex.deinit();
+    }
+
+    var got: ?GpuTimer.Result = null;
+    var frames: u32 = 0;
+    while (got == null and frames < 50) : (frames += 1) {
+        try std.testing.expect(try timedFrame(&h, &timer, t.view, t.pipe, 3));
+        _ = h.device.poll(true);
+        got = timer.collect();
+    }
+    const r = got orelse return error.NoTimingResult;
+    try std.testing.expectEqual(@as(u32, 3), r.count);
+    try std.testing.expectEqualSlices(u8, &.{ 10, 11, 12 }, r.tags[0..3]);
+    var total: u64 = 0;
+    for (r.ns[0..r.count]) |ns| {
+        try std.testing.expect(ns < std.time.ns_per_s);
+        total += ns;
+    }
+    try std.testing.expect(total > 0);
+    try std.testing.expectEqual(@as(usize, 0), h.error_count);
+}
+
+test "gpu timer: a busy ring skips timing instead of stalling, and slots recycle" {
+    var h: Headless = undefined;
+    try startHeadless(&h, .{ .optional_features = &.{.timestamp_query} });
+    defer h.deinit();
+    if (!h.has(.timestamp_query)) return error.SkipZigTest;
+    var timer: GpuTimer = undefined;
+    try std.testing.expect(try timer.init(h.device, h.queue));
+    defer timer.deinit();
+    const t = try timerTarget(&h);
+    defer {
+        t.pipe.deinit();
+        t.module.deinit();
+        t.view.deinit();
+        t.tex.deinit();
+    }
+    // Never polling: maps cannot complete, so after `frames_in_flight` timed frames the next ones are untimed.
+    var timed: u32 = 0;
+    for (0..GpuTimer.frames_in_flight + 3) |_| {
+        if (try timedFrame(&h, &timer, t.view, t.pipe, 1)) timed += 1;
+    }
+    try std.testing.expectEqual(GpuTimer.frames_in_flight, timed);
+    _ = h.device.poll(true);
+    try std.testing.expect(timer.collect() != null);
+    try std.testing.expect(try timedFrame(&h, &timer, t.view, t.pipe, 1));
+    _ = h.device.poll(true);
+    try std.testing.expectEqual(@as(usize, 0), h.error_count);
+}

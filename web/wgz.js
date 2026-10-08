@@ -381,6 +381,13 @@ function makeImports(h) {
       if (h.bool(p + L.mappedAtCreation)) h.maps.set(buf, { mode: 2, offset: 0, size: buf.size, ranges: [] });
       return h.add(buf);
     },
+    wgpuDeviceCreateQuerySet(dev, p) {
+      const L = h.L.QuerySetDescriptor;
+      return h.add(T(dev).createQuerySet({ label: h.str(p + L.label), type: h.u32(p + L.type) === E.QueryType.Occlusion ? 'occlusion' : 'timestamp', count: h.u32(p + L.count) }));
+    },
+    wgpuQuerySetRelease(q) { h.release(q); },
+    wgpuQuerySetDestroy(q) { T(q).destroy(); },
+    wgpuQuerySetGetCount(q) { return T(q).count; },
     wgpuDeviceCreateTexture(dev, p) {
       const L = h.L.TextureDescriptor;
       const n = h.u32(p + L.viewFormatCount);
@@ -691,10 +698,21 @@ function makeImports(h) {
         else { ds.stencilLoadOp = en('LoadOp', h.u32(dp + D.stencilLoadOp)); ds.stencilStoreOp = en('StoreOp', h.u32(dp + D.stencilStoreOp)); ds.stencilClearValue = h.u32(dp + D.stencilClearValue); }
         desc.depthStencilAttachment = ds;
       }
+      const tp = h.u32(p + L.timestampWrites);
+      if (tp) {
+        const W = h.L.PassTimestampWrites;
+        const b = h.u32(tp + W.beginningOfPassWriteIndex), en_ = h.u32(tp + W.endOfPassWriteIndex);
+        desc.timestampWrites = { querySet: T(h.u32(tp + W.querySet)) };
+        if (b !== U32_MAX) desc.timestampWrites.beginningOfPassWriteIndex = b;
+        if (en_ !== U32_MAX) desc.timestampWrites.endOfPassWriteIndex = en_;
+      }
       return h.add(T(e).beginRenderPass(desc));
     },
     wgpuCommandEncoderBeginComputePass(e, p) {
       return h.add(T(e).beginComputePass({ label: p ? h.str(p + h.L.ComputePassDescriptor.label) : undefined }));
+    },
+    wgpuCommandEncoderResolveQuerySet(e, qs, first, count, dst, dstOff) {
+      T(e).resolveQuerySet(T(qs), first, count, T(dst), Number(dstOff));
     },
     wgpuCommandEncoderCopyBufferToBuffer(e, src, srcOff, dst, dstOff, size) {
       T(e).copyBufferToBuffer(T(src), Number(srcOff), T(dst), Number(dstOff), Number(size));
@@ -710,6 +728,8 @@ function makeImports(h) {
     },
 
     wgpuRenderPassEncoderEnd(p) { T(p).end(); },
+    wgpuRenderPassEncoderPushDebugGroup(p, label) { T(p).pushDebugGroup(h.str(label)); },
+    wgpuRenderPassEncoderPopDebugGroup(p) { T(p).popDebugGroup(); },
     wgpuRenderPassEncoderSetPipeline(p, pl) { T(p).setPipeline(T(pl)); },
     wgpuRenderPassEncoderSetBindGroup(p, index, group, nDyn, dynPtr) {
       T(p).setBindGroup(index, T(group), h.dynOffsets(nDyn, dynPtr));
