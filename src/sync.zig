@@ -17,6 +17,27 @@ pub const SpinLock = struct {
     }
 };
 
+/// Blocking futex mutex: an uncontended acquire is one compare-exchange, a contended one parks the thread instead of burning a core.
+/// The right lock for sections that can run long (allocation, copying) or that threads of different priority share; a no-op on
+/// single-threaded targets (wasm), where nothing can contend. Not recursive.
+pub const Mutex = if (builtin.single_threaded or builtin.cpu.arch == .wasm32) struct {
+    /// No-op: one thread.
+    pub fn lock(_: *@This()) void {}
+    /// No-op.
+    pub fn unlock(_: *@This()) void {}
+} else struct {
+    mutex: std.Io.Mutex = .init,
+
+    /// Acquires the lock, sleeping while another thread holds it.
+    pub fn lock(self: *@This()) void {
+        self.mutex.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+    }
+    /// Releases the lock.
+    pub fn unlock(self: *@This()) void {
+        self.mutex.unlock(std.Io.Threaded.global_single_threaded.io());
+    }
+};
+
 /// Cross-thread wake-up for a thread that sleeps until there is work: `wake` from any thread, `waitMs` on the sleeper.
 /// A wake that lands before the wait is not lost (the next wait returns at once); wakes coalesce into one.
 pub const Waker = struct {
@@ -195,4 +216,86 @@ test "queue survives concurrent producers and a consumer" {
     }
     for (threads) |t| t.join();
     try std.testing.expectEqual(@as(usize, per * producers), total);
+}
+
+/// Process CPU time (Linux only; 0 elsewhere): spinning shows up here as time that did no work.
+pub fn cpuNs() i96 {
+    if (builtin.os.tag != .linux) return 0;
+    var ts: std.os.linux.timespec = undefined;
+    if (std.os.linux.clock_gettime(.PROCESS_CPUTIME_ID, &ts) != 0) return 0;
+    return @as(i96, ts.sec) * 1_000_000_000 + ts.nsec;
+}
+
+test "mutex excludes concurrent increments" {
+    if (builtin.single_threaded or builtin.cpu.arch == .wasm32) return error.SkipZigTest;
+    const T = struct {
+        m: Mutex = .{},
+        n: u64 = 0,
+        fn run(self: *@This()) void {
+            for (0..20000) |_| {
+                self.m.lock();
+                self.n += 1;
+                self.m.unlock();
+            }
+        }
+    };
+    var s: T = .{};
+    var th: [4]std.Thread = undefined;
+    for (&th) |*x| x.* = try std.Thread.spawn(.{}, T.run, .{&s});
+    for (th) |x| x.join();
+    try std.testing.expectEqual(@as(u64, 80000), s.n);
+}
+
+/// Contention bench: `threads` threads each take the lock `iters` times and spin `work` dependent operations inside it, every
+/// `long_every`-th time holding `long_work` instead (a stand-in for a buffer growth). Returns wall and process CPU time.
+fn benchLock(comptime L: type, threads: usize, iters: usize, work: usize, long_every: usize, long_work: usize) !struct { wall_ns: i96, cpu_ns: i96 } {
+    const B = struct {
+        l: L = .{},
+        n: u64 = 0,
+        iters: usize,
+        work: usize,
+        long_every: usize,
+        long_work: usize,
+        fn spin(k: usize, seed: u64) u64 {
+            var x = seed;
+            for (0..k) |_| x = x *% 6364136223846793005 +% 1442695040888963407;
+            return x;
+        }
+        fn run(self: *@This()) void {
+            var sink: u64 = 0;
+            for (0..self.iters) |i| {
+                self.l.lock();
+                self.n += 1;
+                sink +%= spin(if (self.long_every != 0 and i % self.long_every == 0) self.long_work else self.work, self.n);
+                self.l.unlock();
+            }
+            std.mem.doNotOptimizeAway(sink);
+        }
+    };
+    var b: B = .{ .iters = iters, .work = work, .long_every = long_every, .long_work = long_work };
+    const ths = try std.testing.allocator.alloc(std.Thread, threads);
+    defer std.testing.allocator.free(ths);
+    const t0 = nowNs();
+    const c0 = cpuNs();
+    for (ths) |*x| x.* = try std.Thread.spawn(.{}, B.run, .{&b});
+    for (ths) |x| x.join();
+    const dt = nowNs() - t0;
+    try std.testing.expectEqual(@as(u64, threads * iters), b.n);
+    return .{ .wall_ns = dt, .cpu_ns = cpuNs() - c0 };
+}
+
+
+test "bench: spin lock against futex mutex (4 threads, 32 threads oversubscribed, long holds)" {
+    if (builtin.single_threaded or builtin.cpu.arch == .wasm32) return error.SkipZigTest;
+    const cases = [_]struct { name: []const u8, threads: usize, iters: usize, work: usize, long_every: usize, long_work: usize }{
+        .{ .name = "4 threads, tiny section", .threads = 4, .iters = 200_000, .work = 2, .long_every = 0, .long_work = 0 },
+        .{ .name = "32 threads (2x cores), tiny section", .threads = 32, .iters = 50_000, .work = 2, .long_every = 0, .long_work = 0 },
+        .{ .name = "4 threads, 1 in 100 holds ~50 us", .threads = 4, .iters = 20_000, .work = 2, .long_every = 100, .long_work = 30_000 },
+        .{ .name = "32 threads, 1 in 100 holds ~50 us", .threads = 32, .iters = 4_000, .work = 2, .long_every = 100, .long_work = 30_000 },
+    };
+    for (cases) |c| {
+        const spin = try benchLock(SpinLock, c.threads, c.iters, c.work, c.long_every, c.long_work);
+        const mtx = try benchLock(Mutex, c.threads, c.iters, c.work, c.long_every, c.long_work);
+        std.debug.print("\nlock bench ({s}) {s}: spin {d} ms wall / {d} ms cpu, mutex {d} ms wall / {d} ms cpu\n", .{ @tagName(builtin.mode), c.name, @divTrunc(spin.wall_ns, 1_000_000), @divTrunc(spin.cpu_ns, 1_000_000), @divTrunc(mtx.wall_ns, 1_000_000), @divTrunc(mtx.cpu_ns, 1_000_000) });
+    }
 }

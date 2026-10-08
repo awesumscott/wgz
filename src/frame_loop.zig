@@ -77,9 +77,11 @@ pub const Mailbox = struct {
     }
     /// Host side: publish the latest size/DPI; earlier unconsumed values are superseded.
     pub fn resize(self: *Mailbox, m: input.Metrics) void {
-        self.slot_lock.lock();
-        defer self.slot_lock.unlock();
-        self.slot = m;
+        {
+            self.slot_lock.lock();
+            defer self.slot_lock.unlock();
+            self.slot = m;
+        }
         self.waker.wake();
     }
     /// Host side: next event, if any.
