@@ -76,9 +76,9 @@ def main():
             print(f"{m}.{n}({', '.join(ps)}) -> {', '.join(rs) or 'void'}")
         return
     src = open(sys.argv[2], encoding="utf-8").read()
-    # `name(a, b) {` method entries at 4+ spaces of indentation; arity = top-level comma count.
+    # `name(a, b) {` method entries at 2+ levels of indentation (tabs; 4+ spaces for legacy); arity = top-level comma count.
     defs = {}
-    for m in re.finditer(r"^[ ]{4,}(?:async )?(\w+)\(([^)]*)\)\s*\{", src, re.M):
+    for m in re.finditer(r"^(?:[ ]{4,}|\t{2,})(?:async )?(\w+)\(([^)]*)\)\s*\{", src, re.M):
         params = [p for p in m.group(2).split(",") if p.strip()]
         defs[m.group(1)] = len(params)
     missing, bad = [], []
