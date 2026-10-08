@@ -866,6 +866,7 @@ Host.prototype.mappedRange = function (buf, offset, size) {
  * @param {string[]} [o.optionalFeatures]  Enabled when the adapter has them.
  * @param {(ms:number)=>void} [o.onFrame]  Called right after each `wgz_web_frame` on the same requestAnimationFrame (one loop for the app's JS-side pumps).
  * @param {object} [o.requiredLimits]
+ * @param {boolean} [o.manualFrames]  No requestAnimationFrame loop: the host calls the wasm's own step export instead (tests, tooling); size changes are not applied.
  * @returns {Promise<{adapter, device, canvas, exports, object(handle:number):object|undefined, stop():void}>}  `object` resolves a wasm-side handle (e.g. a `wgz.gpu.Texture.handle`) to its JS WebGPU object, for hosts that fill resources from JS.
  */
 export async function start(o) {
@@ -982,7 +983,7 @@ export async function start(o) {
     }
     raf = requestAnimationFrame(tick);
   };
-  raf = requestAnimationFrame(tick);
+  if (!o.manualFrames) raf = requestAnimationFrame(tick);
 
   return {
     adapter, device, canvas, exports: x, object: (hnd) => h.get(hnd),
