@@ -107,10 +107,10 @@ test "fault: every wrapper reports CreateFailed when its creation is the one tha
         try createEverything(&h);
         try t.expectEqual(live, fault.live());
     }
-    // Every kind but the ones made elsewhere (instance, adapter and device by Headless, query sets by GpuTimer) failed once.
+    // Every kind but the ones made elsewhere (threads, instance/adapter/device by Headless, query sets by GpuTimer) failed once.
     for (seen, 0..) |s, i| {
         const kind: fault.Kind = @enumFromInt(i);
-        const elsewhere = kind == .instance or kind == .adapter or kind == .device or kind == .query_set;
+        const elsewhere = kind == .thread or kind == .instance or kind == .adapter or kind == .device or kind == .query_set;
         try t.expectEqual(!elsewhere, s);
     }
     try t.expectEqual(@as(usize, 0), h.error_count);
@@ -244,4 +244,18 @@ test "fault: a blocking map whose callback never fires times out and the buffer 
     fault.reset();
     try b.mapBlocking(h.device, .{ .read = true }, 0, 16);
     b.unmap();
+}
+
+fn noop() void {}
+
+test "fault: spawn fails with SystemResources when armed and otherwise starts the thread" {
+    fault.reset();
+    defer fault.reset();
+    fault.failAfter(1);
+    const first = try fault.spawn(.{}, noop, .{});
+    first.join();
+    try t.expectError(error.SystemResources, fault.spawn(.{}, noop, .{}));
+    try t.expectEqual(fault.Kind.thread, fault.injectedKind());
+    const after = try fault.spawn(.{}, noop, .{});
+    after.join();
 }

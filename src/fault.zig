@@ -1,4 +1,4 @@
-//! Test-only GPU fault injection. wgpu reports failed creations as a null handle (which the wrappers turn into
+//! Test-only GPU (and thread) fault injection. wgpu reports failed creations as a null handle (which the wrappers turn into
 //! `error.CreateFailed` / `NoAdapter` / `NoDevice`) or, for invalid descriptors, as a valid-looking error object plus an
 //! uncaptured-error callback. Neither can be provoked on demand, so each wrapper asks `hit` before calling into wgpu and
 //! returns the same error it would for a null handle when told to. Nothing was created, so there is nothing to release.
@@ -13,7 +13,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 /// Which wrapper a creation came from.
-pub const Kind = enum { instance, adapter, device, buffer, texture, texture_view, sampler, shader_module, bind_group_layout, bind_group, pipeline_layout, render_pipeline, compute_pipeline, query_set, command_encoder, render_pass, compute_pass, command_buffer };
+pub const Kind = enum { thread, instance, adapter, device, buffer, texture, texture_view, sampler, shader_module, bind_group_layout, bind_group, pipeline_layout, render_pipeline, compute_pipeline, query_set, command_encoder, render_pass, compute_pass, command_buffer };
 
 const none = std.math.maxInt(u64);
 var seen: std.atomic.Value(u64) = .init(0);
@@ -23,6 +23,13 @@ var last: std.atomic.Value(u8) = .init(0);
 var stall_next: std.atomic.Value(bool) = .init(false);
 var live_count: std.atomic.Value(i64) = .init(0);
 var spin_cap: std.atomic.Value(u64) = .init(0);
+
+/// `std.Thread.spawn`, except that the armed creation fails with `error.SystemResources` (as the OS would when out of threads).
+/// Thread failures cannot be reached with a failing allocator, which is not thread safe.
+pub fn spawn(config: std.Thread.SpawnConfig, comptime function: anytype, args: anytype) std.Thread.SpawnError!std.Thread {
+    if (hit(.thread)) return error.SystemResources;
+    return std.Thread.spawn(config, function, args);
+}
 
 /// Called by a wrapper before it creates `kind`; true means "fail this creation".
 pub fn hit(kind: Kind) bool {
