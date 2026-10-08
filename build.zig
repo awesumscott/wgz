@@ -194,6 +194,7 @@ fn addCoverageStep(b: *std.Build, lib: []const u8, m: *std.Build.Module, cwd: ?s
     const exe = b.addTest(.{ .root_module = m, .use_llvm = true });
     const kcov = b.addSystemCommand(&.{"kcov"});
     kcov.addPrefixedDirectoryArg("--include-path=", b.path("src"));
+    kcov.addArg("--exclude-pattern=_tests.zig");
     kcov.addArg(out);
     kcov.addArtifactArg(exe);
     if (cwd) |c| kcov.setCwd(c);
