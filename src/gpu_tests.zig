@@ -169,7 +169,7 @@ test "compute: storage buffer round trip" {
 }
 
 test "compute: storage buffer round trip on Vulkan (Windows only; the default there is D3D12)" {
-    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    if (@import("builtin").target.os.tag != .windows) return error.SkipZigTest;
     try computeRoundTrip(.{ .backend = .vulkan });
 }
 
