@@ -4,15 +4,21 @@
 //!
 //! The wgpu-native release is fetched per target through lazy `build.zig.zon` dependencies:
 //! native targets link its static library; wasm32 only borrows its `webgpu.h` (calls become
-//! extern imports for the JS shim).
+//! extern imports for the JS shim). The C headers are translated by the `translate_c` package.
+//!
+//! Option `-Dandroid-ndk=<NDK root>` (default: the pinned r27c under `C:\tools`) names the NDK for Android
+//! targets. It is a build option rather than an environment read so the configure cache keys on it;
+//! dependents forward it to every package that declares it.
 const std = @import("std");
+const Translator = @import("translate_c").Translator;
 
-pub fn build(b: *std.Build) void {
+pub fn build(b: *std.Build) !void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    const m = createWgz(b, target, optimize) orelse return;
-    b.modules.put(b.allocator, b.dupe("wgz"), m) catch @panic("OOM");
+    const ndk = androidNdkOption(b);
+    const m = try createWgz(b, target, optimize, ndk);
+    b.modules.put(b.allocator, b.graph.dupeString("wgz"), m) catch @panic("OOM");
 
     // Dev-only steps: skip when consumed as a dependency.
     if (b.pkg_hash.len != 0) return;
@@ -20,12 +26,13 @@ pub fn build(b: *std.Build) void {
     const run_tests = b.addRunArtifact(b.addTest(.{ .root_module = m }));
     b.step("test", "Run unit and headless GPU tests on the build target").dependOn(&run_tests.step);
 
-    addCoverageStep(b, "wgz", createWgz(b, target, .Debug) orelse return, null);
+    addCoverageStep(b, try createWgz(b, target, .debug, ndk), null);
 
     // x86_64-windows-gnu test binary, run directly from WSL through Windows interop so the
     // tests exercise D3D12 / the real GPU.
     const win_target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .windows, .abi = .gnu });
-    if (createWgz(b, win_target, optimize)) |wm| {
+    {
+        const wm = try createWgz(b, win_target, optimize, ndk);
         const run_win = b.addRunArtifact(b.addTest(.{ .root_module = wm }));
         b.step("test-windows", "Cross-compile the tests for x86_64-windows and run them via WSL interop").dependOn(&run_win.step);
 
@@ -40,13 +47,14 @@ pub fn build(b: *std.Build) void {
             }),
         });
         const run_demo = b.addRunArtifact(demo);
-        if (b.args) |args| run_demo.addArgs(args);
+        run_demo.addPassthruArgs();
         b.step("demo-win32", "Run the Win32 window demo (x86_64-windows via WSL interop)").dependOn(&run_demo.step);
     }
 
     // Zig side for wasm32-freestanding: compiles only, no wgpu-native.
     const wasm_target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding });
-    if (createWgz(b, wasm_target, optimize)) |wm| {
+    {
+        const wm = try createWgz(b, wasm_target, optimize, ndk);
         const wasm = b.addExecutable(.{
             .name = "wgz_check",
             .root_module = b.createModule(.{
@@ -64,8 +72,9 @@ pub fn build(b: *std.Build) void {
     }
 }
 
-/// Builds the `wgz` module for `target`. Returns null while a lazy dependency is still being fetched.
-pub fn createWgz(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) ?*std.Build.Module {
+/// Builds the `wgz` module for `target`. `ndk` is the NDK root (see `androidNdkOption`), used only for Android targets.
+/// Fails with `error.LazyDependencyNeeded` until the build system has fetched the lazy wgpu-native package.
+pub fn createWgz(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, ndk: []const u8) !*std.Build.Module {
     const t = target.result;
     const is_wasm = t.cpu.arch == .wasm32;
     const dep_name: []const u8 = blk: {
@@ -82,24 +91,17 @@ pub fn createWgz(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.
         };
         std.debug.panic("wgz: no pinned wgpu-native build for {s}-{s}-{s}", .{ @tagName(t.cpu.arch), @tagName(t.os.tag), @tagName(t.abi) });
     };
-    const dep = b.lazyDependency(dep_name, .{}) orelse return null;
+    const dep = try b.dependencyLazy(dep_name, .{});
 
-    const tc = b.addTranslateC(.{
-        .root_source_file = b.path("src/c/wgz_c.h"),
+    // Android has no bundled libc: translate-c reads the same NDK libc file the final link uses.
+    const tc: Translator = .init(b.dependency("translate_c", .{}), .{
+        .c_source_file = b.path("src/c/wgz_c.h"),
         .target = target,
         .optimize = optimize,
-        // Android has no bundled libc; the headers need only compiler builtins, and the real sysroot
-        // reaches the final link through the consumer's `--libc` file (see native/a2map/build.zig).
-        .link_libc = !is_wasm and !t.abi.isAndroid(),
+        .link_libc = !is_wasm,
+        .libc_file = if (t.abi.isAndroid()) androidLibcFile(b, ndk, target) else null,
     });
     tc.addIncludePath(dep.path("include"));
-    if (t.abi.isAndroid()) {
-        // translate-c has no `--libc` file, so it gets the NDK bionic headers directly. Same NDK lookup
-        // as native/a2map/build.zig (`$A2MAP_ANDROID_NDK`, else the pinned default).
-        const sysroot = androidSysroot(b);
-        tc.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ sysroot, "usr", "include" }) });
-        tc.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ sysroot, "usr", "include", androidTriple(t.cpu.arch) }) });
-    }
     if (is_wasm) tc.addSystemIncludePath(b.path("src/c/wasm_include")) else tc.defineCMacro("WGZ_NATIVE", "1");
 
     const m = b.createModule(.{
@@ -107,7 +109,7 @@ pub fn createWgz(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.
         .target = target,
         .optimize = optimize,
         .link_libc = if (is_wasm) null else true,
-        .imports = &.{.{ .name = "c", .module = tc.createModule() }},
+        .imports = &.{.{ .name = "c", .module = tc.mod }},
     });
     if (!is_wasm) {
         m.addObjectFile(dep.path("lib/libwgpu_native.a"));
@@ -118,7 +120,7 @@ pub fn createWgz(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.
         if (t.abi.isAndroid()) {
             // Bionic system libraries (logcat, ANativeWindow, dlopen for libvulkan, libm). Zig's library
             // search ignores the `--libc` crt_dir, so link the NDK's per-API stubs by path.
-            const lib_dir = b.pathJoin(&.{ androidSysroot(b), "usr", "lib", androidTriple(t.cpu.arch), b.fmt("{d}", .{t.os.version_range.linux.android}) });
+            const lib_dir = b.pathJoin(&.{ androidSysroot(b, ndk), "usr", "lib", androidTriple(t.cpu.arch), b.fmt("{d}", .{t.os.version_range.linux.android}) });
             for ([_][]const u8{ "liblog.so", "libandroid.so", "libdl.so", "libm.so" }) |lib| {
                 m.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ lib_dir, lib }) });
             }
@@ -130,12 +132,45 @@ pub fn createWgz(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.
     return m;
 }
 
-/// NDK sysroot for Android builds: `$A2MAP_ANDROID_NDK` (the NDK root), else the pinned r27c under `C:\tools`. Public so consumers
-/// (native/a2map) share the one lookup through `@import("wgz")`.
-pub fn androidSysroot(b: *std.Build) []const u8 {
-    const default_ndk = if (@import("builtin").os.tag == .windows) "C:\\tools\\android-ndk-r27c" else "/mnt/c/tools/android-ndk-r27c";
-    const ndk = b.graph.environ_map.get("A2MAP_ANDROID_NDK") orelse default_ndk;
+/// Module `mod_name` of the path dependency `dep_name` built with `args`. A dependency whose own `build` needed a lazy
+/// package (wgz's wgpu-native) returns before registering its module and the build system only records the need, so this
+/// propagates `error.LazyDependencyNeeded` from the dependent as `dependencyLazy` documents; the build system then fetches
+/// and reruns the configuration. Shared so mapper and a2map need no copy.
+pub fn dependencyModule(b: *std.Build, dep_name: []const u8, mod_name: []const u8, args: anytype) !*std.Build.Module {
+    const dep = try b.dependencyLazy(dep_name, args);
+    if (b.graph.needed_lazy_dependencies.count() != 0) return error.LazyDependencyNeeded;
+    return dep.module(mod_name);
+}
+
+/// Declares and reads `-Dandroid-ndk`, the NDK root for Android builds (default: the pinned r27c under `C:\tools`, reached
+/// as `/mnt/c/tools` from WSL). A builder may declare an option once, so each package's `build` calls this once and
+/// passes the value down; dependents forward it as `.@"android-ndk"` to every `b.dependency` that builds Android targets.
+pub fn androidNdkOption(b: *std.Build) []const u8 {
+    const default_ndk = if (b.graph.host.result.os.tag == .windows) "C:\\tools\\android-ndk-r27c" else "/mnt/c/tools/android-ndk-r27c";
+    return b.option([]const u8, "android-ndk", "Android NDK root (default: the pinned r27c under C:\\tools)") orelse default_ndk;
+}
+
+/// NDK sysroot (bionic headers and per-API stubs) under the NDK root `ndk`. Public so consumers share the one lookup through `@import("wgz")`.
+pub fn androidSysroot(b: *std.Build, ndk: []const u8) []const u8 {
     return b.pathJoin(&.{ ndk, "toolchains", "llvm", "prebuilt", "windows-x86_64", "sysroot" });
+}
+
+/// Writes the `--libc` file for an Android `target` against the NDK sysroot (Zig bundles no bionic). Used for the final
+/// link by every package that links Android code and for translate-c here, so the two see the same headers. 0.17 format:
+/// `cc_dir` must be non-empty on Linux/Android, and `darwin_sdk_dir` is a field of its own.
+pub fn androidLibcFile(b: *std.Build, ndk: []const u8, target: std.Build.ResolvedTarget) std.Build.LazyPath {
+    const t = target.result;
+    const triple = androidTriple(t.cpu.arch);
+    return b.addWriteFiles().add(b.fmt("libc-{s}.txt", .{triple}), b.fmt(
+        \\include_dir={[s]s}/usr/include
+        \\sys_include_dir={[s]s}/usr/include/{[t]s}
+        \\crt_dir={[s]s}/usr/lib/{[t]s}/{[l]d}
+        \\msvc_lib_dir=
+        \\kernel32_lib_dir=
+        \\cc_dir={[s]s}/usr/lib/{[t]s}/{[l]d}
+        \\darwin_sdk_dir=
+        \\
+    , .{ .s = androidSysroot(b, ndk), .t = triple, .l = t.os.version_range.linux.android }));
 }
 
 fn androidTriple(arch: std.Target.Cpu.Arch) []const u8 {
@@ -148,7 +183,7 @@ fn androidTriple(arch: std.Target.Cpu.Arch) []const u8 {
 
 /// Wasm executables shared by the web steps: the shim needs the function table (callbacks) and
 /// every `export fn` (rdynamic).
-fn webExe(b: *std.Build, name: []const u8, root: []const u8, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, wgz_mod: *std.Build.Module) *std.Build.Step.Compile {
+fn webExe(b: *std.Build, name: []const u8, root: []const u8, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, wgz_mod: *std.Build.Module) *std.Build.Step.Compile {
     const exe = b.addExecutable(.{
         .name = name,
         .root_module = b.createModule(.{
@@ -167,36 +202,39 @@ fn webExe(b: *std.Build, name: []const u8, root: []const u8, target: std.Build.R
 /// `web-demo`: installs demo.wasm, wgz.js, wgz_enums.js and index.html into `zig-out/web-demo/`.
 /// `web-coverage`: builds a wasm importing every wgpu* function wgz can call and runs
 /// `web/check_imports.py` over it against `web/wgz.js` (needs python3).
-fn addWebSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, wgz_mod: *std.Build.Module) void {
+fn addWebSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, wgz_mod: *std.Build.Module) void {
     const demo = webExe(b, "demo", "web/demo/main.zig", target, optimize, wgz_mod);
     const web_demo = b.step("web-demo", "Build the browser demo into zig-out/web-demo (serve it with python3 -m http.server)");
     const dir: std.Build.InstallDir = .{ .custom = "web-demo" };
     web_demo.dependOn(&b.addInstallFileWithDir(demo.getEmittedBin(), dir, "demo.wasm").step);
     for ([_][]const u8{ "web/wgz.js", "web/wgz_enums.js", "web/demo/index.html" }) |f| {
-        web_demo.dependOn(&b.addInstallFileWithDir(b.path(f), dir, std.fs.path.basename(f)).step);
+        web_demo.dependOn(&b.addInstallFileWithDir(b.path(f), dir, std.Io.Dir.path.basename(f)).step);
     }
 
     const cov = webExe(b, "wgz_coverage", "src/web/api_coverage.zig", target, optimize, wgz_mod);
     const check = b.addSystemCommand(&.{ "python3", "web/check_imports.py" });
-    check.addFileArg(cov.getEmittedBin());
-    check.addFileArg(b.path("web/wgz.js"));
+    check.addFileArg2(cov.getEmittedBin(), .{});
+    check.addFileArg2(b.path("web/wgz.js"), .{});
     const web_cov = b.step("web-coverage", "Verify the JS shim defines every wgpu* import wgz can use");
     web_cov.dependOn(&check.step);
     web_demo.dependOn(&check.step);
 }
 
 /// `coverage` step: builds the Debug test exe and runs it under kcov (line coverage from DWARF),
-/// restricted to this package's `src`. Output goes to `-Dcoverage-out` (default
-/// `$HOME/.cache/a2-coverage/<lib>`), never into the repo. Driven by `run/native-coverage.sh`.
-fn addCoverageStep(b: *std.Build, lib: []const u8, m: *std.Build.Module, cwd: ?std.Build.LazyPath) void {
-    const out_opt = b.option([]const u8, "coverage-out", "Directory kcov writes the `coverage` step output to");
-    const out = out_opt orelse b.fmt("{s}/.cache/a2-coverage/{s}", .{ b.graph.environ_map.get("HOME") orelse ".", lib });
+/// restricted to this package's `src`. Output goes to the required `-Dcoverage-out=<dir>`, never into the repo
+/// (without it the step fails with a message). Driven by `run/native-coverage.sh`, which passes it.
+fn addCoverageStep(b: *std.Build, m: *std.Build.Module, cwd: ?std.Build.LazyPath) void {
+    const step = b.step("coverage", "Run the Debug tests under kcov (line coverage of src)");
+    const out = b.option([]const u8, "coverage-out", "Directory kcov writes the `coverage` step output to (required by the step)") orelse {
+        step.dependOn(&b.addFail("coverage needs -Dcoverage-out=<dir> (run/native-coverage.sh passes it)").step);
+        return;
+    };
     const exe = b.addTest(.{ .root_module = m, .use_llvm = true });
     const kcov = b.addSystemCommand(&.{"kcov"});
-    kcov.addPrefixedDirectoryArg("--include-path=", b.path("src"));
+    kcov.addDirectoryArg2(b.path("src"), .{ .prefix = "--include-path=" });
     kcov.addArg("--exclude-pattern=_tests.zig");
     kcov.addArg(out);
-    kcov.addArtifactArg(exe);
+    kcov.addArtifactArg2(exe, .{});
     if (cwd) |c| kcov.setCwd(c);
-    b.step("coverage", "Run the Debug tests under kcov (line coverage of src)").dependOn(&kcov.step);
+    step.dependOn(&kcov.step);
 }
