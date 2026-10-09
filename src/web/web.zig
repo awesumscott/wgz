@@ -26,7 +26,7 @@ pub fn logLine(level: u32, msg: []const u8) void {
 /// Formatted console logging (truncates at 2 KiB).
 pub fn log(level: u32, comptime fmt: []const u8, args: anytype) void {
     var buf: [2048]u8 = undefined;
-    const s = std.fmt.bufPrint(&buf, fmt, args) catch &buf;
+    const s = std.mem.print(&buf, fmt, args) catch &buf;
     logLine(level, s);
 }
 
@@ -106,10 +106,10 @@ const layout_text = blk: {
     for (layout_structs) |name| {
         const T = @field(c, name);
         s = s ++ name["WGPU".len..] ++ std.fmt.comptimePrint(":{d}:", .{@sizeOf(T)});
-        const fields = @typeInfo(T).@"struct".fields;
-        for (fields, 0..) |f, i| {
-            s = s ++ f.name ++ std.fmt.comptimePrint("={d}/{d}", .{ @offsetOf(T, f.name), @sizeOf(f.type) });
-            if (i + 1 < fields.len) s = s ++ ",";
+        const info = @typeInfo(T).@"struct";
+        for (info.field_names, info.field_types, 0..) |fname, F, i| {
+            s = s ++ fname ++ std.fmt.comptimePrint("={d}/{d}", .{ @offsetOf(T, fname), @sizeOf(F) });
+            if (i + 1 < info.field_names.len) s = s ++ ",";
         }
         s = s ++ "\n";
     }
@@ -249,7 +249,7 @@ pub const CanvasSurface = struct {
     pub fn configureWithUsage(self: CanvasSurface, device: gpu.Device, format: gpu.TextureFormat, width: u32, height: u32, usage: gpu.TextureUsage) void {
         const cfg: c.WGPUSurfaceConfiguration = .{
             .device = device.handle,
-            .format = @intFromEnum(format),
+            .format = @backingInt(format),
             .usage = @bitCast(usage),
             .width = width,
             .height = height,
@@ -264,7 +264,7 @@ pub const CanvasSurface = struct {
         var caps: c.WGPUSurfaceCapabilities = .{};
         _ = c.wgpuSurfaceGetCapabilities(self.handle, adapter.handle, &caps);
         defer c.wgpuSurfaceCapabilitiesFreeMembers(caps);
-        return if (caps.formatCount > 0) @enumFromInt(caps.formats[0]) else .bgra8_unorm;
+        return if (caps.formatCount > 0) @fromBackingInt(caps.formats[0]) else .bgra8_unorm;
     }
 
     /// This frame's texture, or null when the canvas has no drawable size. Valid for the current

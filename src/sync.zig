@@ -20,7 +20,7 @@ pub const SpinLock = struct {
 /// Blocking futex mutex: an uncontended acquire is one compare-exchange, a contended one parks the thread instead of burning a core.
 /// The right lock for sections that can run long (allocation, copying) or that threads of different priority share; a no-op on
 /// single-threaded targets (wasm), where nothing can contend. Not recursive.
-pub const Mutex = if (builtin.single_threaded or builtin.cpu.arch == .wasm32) struct {
+pub const Mutex = if (builtin.single_threaded or builtin.target.cpu.arch == .wasm32) struct {
     /// No-op: one thread.
     pub fn lock(_: *@This()) void {}
     /// No-op.
@@ -130,7 +130,7 @@ extern "env" fn wgz_web_now_ms() f64;
 
 /// Monotonic clock in nanoseconds (the browser's `performance.now()` on wasm, so about microsecond resolution there).
 pub fn nowNs() i96 {
-    if (comptime builtin.cpu.arch == .wasm32) return @intFromFloat(wgz_web_now_ms() * 1.0e6);
+    if (comptime builtin.target.cpu.arch == .wasm32) return @intFromFloat(wgz_web_now_ms() * 1.0e6);
     const io = std.Io.Threaded.global_single_threaded.io();
     return std.Io.Clock.awake.now(io).nanoseconds;
 }
@@ -201,9 +201,9 @@ test "queue survives concurrent producers and a consumer" {
     };
     var threads: [producers]std.Thread = undefined;
     for (&threads, 0..) |*t, k| t.* = try std.Thread.spawn(.{}, P.run, .{ &q, &done, @as(u32, @intCast(k)) * per });
-    var seen = [_]u32{0} ** producers;
+    var seen: [producers]u32 = @splat(0);
     var total: usize = 0;
-    var last = [_]i64{-1} ** producers;
+    var last: [producers]i64 = @splat(-1);
     while (total < per * producers) {
         if (q.pop()) |v| {
             const k = v / per;
@@ -220,14 +220,14 @@ test "queue survives concurrent producers and a consumer" {
 
 /// Process CPU time (Linux only; 0 elsewhere): spinning shows up here as time that did no work.
 pub fn cpuNs() i96 {
-    if (builtin.os.tag != .linux) return 0;
+    if (builtin.target.os.tag != .linux) return 0;
     var ts: std.os.linux.timespec = undefined;
     if (std.os.linux.clock_gettime(.PROCESS_CPUTIME_ID, &ts) != 0) return 0;
     return @as(i96, ts.sec) * 1_000_000_000 + ts.nsec;
 }
 
 test "mutex excludes concurrent increments" {
-    if (builtin.single_threaded or builtin.cpu.arch == .wasm32) return error.SkipZigTest;
+    if (builtin.single_threaded or builtin.target.cpu.arch == .wasm32) return error.SkipZigTest;
     const T = struct {
         m: Mutex = .{},
         n: u64 = 0,
@@ -285,7 +285,7 @@ fn benchLock(comptime L: type, threads: usize, iters: usize, work: usize, long_e
 }
 
 test "bench: spin lock against futex mutex (4 threads, 32 threads oversubscribed, long holds)" {
-    if (builtin.single_threaded or builtin.cpu.arch == .wasm32) return error.SkipZigTest;
+    if (builtin.single_threaded or builtin.target.cpu.arch == .wasm32) return error.SkipZigTest;
     const cases = [_]struct { name: []const u8, threads: usize, iters: usize, work: usize, long_every: usize, long_work: usize }{
         .{ .name = "4 threads, tiny section", .threads = 4, .iters = 200_000, .work = 2, .long_every = 0, .long_work = 0 },
         .{ .name = "32 threads (2x cores), tiny section", .threads = 32, .iters = 50_000, .work = 2, .long_every = 0, .long_work = 0 },

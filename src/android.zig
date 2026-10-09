@@ -5,7 +5,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 comptime {
-    if (!builtin.abi.isAndroid()) @compileError("android is Android-only");
+    if (!builtin.target.abi.isAndroid()) @compileError("android is Android-only");
 }
 
 extern "log" fn __android_log_write(prio: c_int, tag: [*:0]const u8, text: [*:0]const u8) c_int;
@@ -18,7 +18,7 @@ const prio_error = 6;
 /// Writes one line to logcat under the tag `wgz` (or the log scope's name when it is not `default`).
 pub fn logFn(comptime level: std.log.Level, comptime scope: @EnumLiteral(), comptime fmt: []const u8, args: anytype) void {
     var buf: [1024]u8 = undefined;
-    const text = std.fmt.bufPrintZ(&buf, fmt, args) catch blk: {
+    const text = std.mem.printSentinel(&buf, fmt, args, 0) catch blk: {
         // Truncated: keep what fits, still terminated.
         buf[buf.len - 1] = 0;
         break :blk buf[0 .. buf.len - 1 :0];

@@ -91,10 +91,10 @@ test "work counters count draws, instances and uploaded bytes per thread" {
     defer buf.deinit();
     const q = h.device.queue();
     defer q.deinit();
-    q.writeBuffer(buf, 0, &([_]u8{0} ** 48));
+    q.writeBuffer(buf, 0, &@as([48]u8, @splat(0)));
     const tex = try h.device.createTexture(.{ .size = .{ .width = 4, .height = 4 }, .format = .rgba8_unorm, .usage = .{ .render_attachment = true, .copy_dst = true } });
     defer tex.deinit();
-    q.writeTexture(.{ .texture = tex }, &([_]u8{0} ** 64), .{ .bytes_per_row = 16, .rows_per_image = 4 }, .{ .width = 4, .height = 4 });
+    q.writeTexture(.{ .texture = tex }, &@as([64]u8, @splat(0)), .{ .bytes_per_row = 16, .rows_per_image = 4 }, .{ .width = 4, .height = 4 });
     const w = gpu.takeWork();
     try std.testing.expectEqual(@as(u64, 48 + 64), w.bytes_uploaded);
     try std.testing.expectEqual(@as(u64, 0), w.draws);
@@ -220,7 +220,7 @@ fn computeRoundTrip(opts: Headless.Options) !void {
 /// Dispatches a WGSL compute shader that writes `value(x, y)` into a w*h storage texture of `format`
 /// and returns the readback. `wgsl_format` is the WGSL texel format name.
 fn storageTextureRun(h: *Headless, format: gpu.TextureFormat, wgsl_format: []const u8, store: []const u8) ![]u8 {
-    const src = try std.fmt.allocPrint(alloc,
+    const src = try alloc.print(
         \\@group(0) @binding(0) var out: texture_storage_2d<{s}, write>;
         \\@compute @workgroup_size(4, 4) fn main(@builtin(global_invocation_id) id: vec3u) {{
         \\    textureStore(out, vec2i(id.xy), {s});

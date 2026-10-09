@@ -94,7 +94,7 @@ test "fault: every wrapper reports CreateFailed when its creation is the one tha
     try createEverything(&h);
     const total = fault.created();
     try t.expectEqual(@as(u64, 15), total);
-    var seen: [@typeInfo(fault.Kind).@"enum".fields.len]bool = @splat(false);
+    var seen: [@typeInfo(fault.Kind).@"enum".field_names.len]bool = @splat(false);
     const live = fault.live();
     for (0..total) |k| {
         fault.reset();
@@ -102,14 +102,14 @@ test "fault: every wrapper reports CreateFailed when its creation is the one tha
         try t.expectError(error.CreateFailed, createEverything(&h));
         try t.expect(fault.injected());
         try t.expectEqual(live, fault.live());
-        seen[@intFromEnum(fault.injectedKind())] = true;
+        seen[@backingInt(fault.injectedKind())] = true;
         fault.reset();
         try createEverything(&h);
         try t.expectEqual(live, fault.live());
     }
     // Every kind but the ones made elsewhere (threads, instance/adapter/device by Headless, query sets by GpuTimer) failed once.
     for (seen, 0..) |s, i| {
-        const kind: fault.Kind = @enumFromInt(i);
+        const kind: fault.Kind = @fromBackingInt(@intCast(i));
         const elsewhere = kind == .thread or kind == .instance or kind == .adapter or kind == .device or kind == .query_set;
         try t.expectEqual(!elsewhere, s);
     }
@@ -155,7 +155,7 @@ test "fault: Headless readback helpers fail cleanly at each creation and still r
     h.queue.writeBuffer(src, 0, &[_]u8{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 });
     const tex = try h.device.createTexture(.{ .size = .{ .width = 2, .height = 2 }, .format = .rgba8_unorm, .usage = .{ .copy_src = true, .copy_dst = true } });
     defer tex.deinit();
-    h.queue.writeTexture(.{ .texture = tex }, &([_]u8{ 9, 8, 7, 6 } ** 4), .{ .bytes_per_row = 8, .rows_per_image = 2 }, .{ .width = 2, .height = 2 });
+    h.queue.writeTexture(.{ .texture = tex }, &@as([16]u8, std.simd.repeat(16, [_]u8{ 9, 8, 7, 6 })), .{ .bytes_per_row = 8, .rows_per_image = 2 }, .{ .width = 2, .height = 2 });
     const live = fault.live();
     for (0..3) |k| {
         fault.reset();

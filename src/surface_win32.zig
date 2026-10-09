@@ -18,7 +18,7 @@ const surface = @import("surface.zig");
 const gpu = @import("gpu.zig");
 
 comptime {
-    if (builtin.os.tag != .windows) @compileError("surface_win32 is Windows-only");
+    if (builtin.target.os.tag != .windows) @compileError("surface_win32 is Windows-only");
 }
 
 /// Opaque window handle.

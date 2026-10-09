@@ -18,7 +18,7 @@ pub const c = @import("c");
 pub const fault = @import("fault.zig");
 
 /// True when compiling for the browser (calls resolve to wasm imports).
-pub const is_wasm = builtin.cpu.arch == .wasm32;
+pub const is_wasm = builtin.target.cpu.arch == .wasm32;
 
 /// Errors surfaced by the thin API.
 pub const Error = error{
@@ -317,6 +317,11 @@ pub const Extent3D = extern struct {
     depth_or_array_layers: u32 = 1,
 };
 
+/// Reinterprets an `Extent3D` as its C twin (layouts are asserted equal below; extern structs cannot be `@bitCast`).
+fn extentToC(e: Extent3D) c.WGPUExtent3D {
+    return @as(*align(1) const c.WGPUExtent3D, @ptrCast(&e)).*;
+}
+
 /// A texel coordinate.
 pub const Origin3D = extern struct { x: u32 = 0, y: u32 = 0, z: u32 = 0 };
 
@@ -570,7 +575,7 @@ pub const TexelCopyTexture = struct {
     aspect: TextureAspect = .all,
 
     fn toC(self: TexelCopyTexture) c.WGPUTexelCopyTextureInfo {
-        return .{ .texture = self.texture.handle, .mipLevel = self.mip_level, .origin = @bitCast(self.origin), .aspect = @intFromEnum(self.aspect) };
+        return .{ .texture = self.texture.handle, .mipLevel = self.mip_level, .origin = @as(*align(1) const c.WGPUOrigin3D, @ptrCast(&self.origin)).*, .aspect = @backingInt(self.aspect) };
     }
 };
 
@@ -670,7 +675,7 @@ fn defaultOnError(kind: ErrorType, message: []const u8, ctx: ?*anyopaque) void {
 
 fn uncapturedThunk(_: [*c]const c.WGPUDevice, kind: c.WGPUErrorType, message: c.WGPUStringView, ud1: ?*anyopaque, ud2: ?*anyopaque) callconv(.c) void {
     const cb: ErrorCallback = @ptrCast(@alignCast(ud1.?));
-    cb(@enumFromInt(kind), svSlice(message), ud2);
+    cb(@fromBackingInt(kind), svSlice(message), ud2);
 }
 
 /// Receives the result of an asynchronous buffer map.
@@ -678,7 +683,7 @@ pub const MapCallback = *const fn (status: MapStatus, ctx: ?*anyopaque) void;
 
 fn mapThunk(status: c.WGPUMapAsyncStatus, _: c.WGPUStringView, ud1: ?*anyopaque, ud2: ?*anyopaque) callconv(.c) void {
     const cb: MapCallback = @ptrCast(@alignCast(ud1.?));
-    cb(@enumFromInt(status), ud2);
+    cb(@fromBackingInt(status), ud2);
 }
 
 // ---------------------------------------------------------------- Instance / Adapter / Device
@@ -728,9 +733,9 @@ pub const Instance = struct {
         const State = struct { adapter: c.WGPUAdapter = null, done: bool = false };
         var state: State = .{};
         const ro: c.WGPURequestAdapterOptions = .{
-            .powerPreference = @intFromEnum(opts.power_preference),
+            .powerPreference = @backingInt(opts.power_preference),
             .forceFallbackAdapter = flag(opts.force_fallback_adapter),
-            .backendType = @intFromEnum(opts.backend_type),
+            .backendType = @backingInt(opts.backend_type),
         };
         const thunk = struct {
             fn f(status: c.WGPURequestAdapterStatus, adapter: c.WGPUAdapter, _: c.WGPUStringView, ud1: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
@@ -766,7 +771,7 @@ pub const Adapter = struct {
         var ci: c.WGPUAdapterInfo = .{};
         _ = c.wgpuAdapterGetInfo(self.handle, &ci);
         defer c.wgpuAdapterInfoFreeMembers(ci);
-        var out: AdapterInfo = .{ .backend = @enumFromInt(ci.backendType), .vendor_id = ci.vendorID, .device_id = ci.deviceID, .name_buf = undefined, .name_len = 0 };
+        var out: AdapterInfo = .{ .backend = @fromBackingInt(ci.backendType), .vendor_id = ci.vendorID, .device_id = ci.deviceID, .name_buf = undefined, .name_len = 0 };
         const d = svSlice(if (ci.device.length != 0) ci.device else ci.description);
         out.name_len = @min(d.len, out.name_buf.len);
         @memcpy(out.name_buf[0..out.name_len], d[0..out.name_len]);
@@ -780,7 +785,7 @@ pub const Adapter = struct {
     }
     /// Whether the adapter supports `f`.
     pub fn hasFeature(self: Adapter, f: Feature) bool {
-        return c.wgpuAdapterHasFeature(self.handle, @intFromEnum(f)) != 0;
+        return c.wgpuAdapterHasFeature(self.handle, @backingInt(f)) != 0;
     }
 
     /// Blocking device request (native only). `instance` is pumped until the request completes.
@@ -792,11 +797,11 @@ pub const Adapter = struct {
         var feats: [32]c.WGPUFeatureName = undefined;
         var nf: usize = 0;
         for (opts.required_features) |f| if (nf < feats.len) {
-            feats[nf] = @intFromEnum(f);
+            feats[nf] = @backingInt(f);
             nf += 1;
         };
         for (opts.optional_features) |f| if (nf < feats.len and self.hasFeature(f)) {
-            feats[nf] = @intFromEnum(f);
+            feats[nf] = @backingInt(f);
             nf += 1;
         };
         const dd: c.WGPUDeviceDescriptor = .{
@@ -841,7 +846,7 @@ pub const Device = struct {
     }
     /// Whether the device was created with `f`.
     pub fn hasFeature(self: Device, f: Feature) bool {
-        return c.wgpuDeviceHasFeature(self.handle, @intFromEnum(f)) != 0;
+        return c.wgpuDeviceHasFeature(self.handle, @backingInt(f)) != 0;
     }
     /// Pumps GPU work and callbacks (native only). With `wait`, blocks until the queue drains. Returns true when the queue is empty.
     pub fn poll(self: Device, wait: bool) bool {
@@ -861,9 +866,9 @@ pub const Device = struct {
         const cd: c.WGPUTextureDescriptor = .{
             .label = sv(d.label),
             .usage = @bitCast(d.usage),
-            .dimension = @intFromEnum(d.dimension),
-            .size = @bitCast(d.size),
-            .format = @intFromEnum(d.format),
+            .dimension = @backingInt(d.dimension),
+            .size = extentToC(d.size),
+            .format = @backingInt(d.format),
             .mipLevelCount = d.mip_level_count,
             .sampleCount = d.sample_count,
         };
@@ -874,12 +879,12 @@ pub const Device = struct {
         if (fault.hit(.sampler)) return error.CreateFailed;
         const cd: c.WGPUSamplerDescriptor = .{
             .label = sv(d.label),
-            .addressModeU = @intFromEnum(d.address_mode_u),
-            .addressModeV = @intFromEnum(d.address_mode_v),
-            .addressModeW = @intFromEnum(d.address_mode_w),
-            .magFilter = @intFromEnum(d.mag_filter),
-            .minFilter = @intFromEnum(d.min_filter),
-            .mipmapFilter = @intFromEnum(d.mipmap_filter),
+            .addressModeU = @backingInt(d.address_mode_u),
+            .addressModeV = @backingInt(d.address_mode_v),
+            .addressModeW = @backingInt(d.address_mode_w),
+            .magFilter = @backingInt(d.mag_filter),
+            .minFilter = @backingInt(d.min_filter),
+            .mipmapFilter = @backingInt(d.mipmap_filter),
             .lodMinClamp = d.lod_min_clamp,
             .lodMaxClamp = d.lod_max_clamp,
             .maxAnisotropy = d.max_anisotropy,
@@ -927,7 +932,7 @@ pub const Device = struct {
                 .bufferCount = d.vertex.buffers.len,
                 .buffers = @ptrCast(d.vertex.buffers.ptr),
             },
-            .primitive = .{ .topology = @intFromEnum(d.primitive.topology), .frontFace = @intFromEnum(d.primitive.front_face), .cullMode = @intFromEnum(d.primitive.cull_mode) },
+            .primitive = .{ .topology = @backingInt(d.primitive.topology), .frontFace = @backingInt(d.primitive.front_face), .cullMode = @backingInt(d.primitive.cull_mode) },
             .depthStencil = d.depth_stencil,
             .multisample = .{ .count = d.sample_count, .mask = 0xFFFF_FFFF },
         };
@@ -950,7 +955,7 @@ pub const Device = struct {
     /// Creates a query set (`timestamp` needs the `timestamp_query` feature).
     pub fn createQuerySet(self: Device, d: QuerySetDescriptor) Error!QuerySet {
         if (fault.hit(.query_set)) return error.CreateFailed;
-        const cd: c.WGPUQuerySetDescriptor = .{ .label = sv(d.label), .type = @intFromEnum(d.type), .count = d.count };
+        const cd: c.WGPUQuerySetDescriptor = .{ .label = sv(d.label), .type = @backingInt(d.type), .count = d.count };
         return .{ .handle = try made(c.wgpuDeviceCreateQuerySet(self.handle, &cd)) };
     }
     /// Starts recording commands.
@@ -1007,7 +1012,7 @@ pub const Queue = struct {
         work.bytes_uploaded += data.len;
         const d = dst.toC();
         const l: c.WGPUTexelCopyBufferLayout = .{ .offset = layout.offset, .bytesPerRow = layout.bytes_per_row, .rowsPerImage = layout.rows_per_image };
-        const s: c.WGPUExtent3D = @bitCast(size);
+        const s = extentToC(size);
         c.wgpuQueueWriteTexture(self.handle, &d, data.ptr, data.len, &l, &s);
     }
 };
@@ -1118,20 +1123,20 @@ pub const Texture = struct {
     }
     /// Texel format.
     pub fn format(self: Texture) TextureFormat {
-        return @enumFromInt(c.wgpuTextureGetFormat(self.handle));
+        return @fromBackingInt(c.wgpuTextureGetFormat(self.handle));
     }
     /// Creates a view (default descriptor = whole texture).
     pub fn createView(self: Texture, d: TextureViewDescriptor) Error!TextureView {
         if (fault.hit(.texture_view)) return error.CreateFailed;
         const cd: c.WGPUTextureViewDescriptor = .{
             .label = sv(d.label),
-            .format = @intFromEnum(d.format),
-            .dimension = @intFromEnum(d.dimension),
+            .format = @backingInt(d.format),
+            .dimension = @backingInt(d.dimension),
             .baseMipLevel = d.base_mip_level,
             .mipLevelCount = d.mip_level_count orelse undefined_u32,
             .baseArrayLayer = d.base_array_layer,
             .arrayLayerCount = d.array_layer_count orelse undefined_u32,
-            .aspect = @intFromEnum(d.aspect),
+            .aspect = @backingInt(d.aspect),
             .usage = 0,
         };
         return .{ .handle = try made(c.wgpuTextureCreateView(self.handle, &cd)) };
@@ -1283,21 +1288,21 @@ pub const CommandEncoder = struct {
     pub fn copyTextureToBuffer(self: CommandEncoder, src: TexelCopyTexture, dst: Buffer, layout: TexelCopyBufferLayout, size: Extent3D) void {
         const s = src.toC();
         const d: c.WGPUTexelCopyBufferInfo = .{ .layout = .{ .offset = layout.offset, .bytesPerRow = layout.bytes_per_row, .rowsPerImage = layout.rows_per_image }, .buffer = dst.handle };
-        const e: c.WGPUExtent3D = @bitCast(size);
+        const e = extentToC(size);
         c.wgpuCommandEncoderCopyTextureToBuffer(self.handle, &s, &d, &e);
     }
     /// Copies buffer contents into a texture region (rows aligned to 256 bytes).
     pub fn copyBufferToTexture(self: CommandEncoder, src: Buffer, layout: TexelCopyBufferLayout, dst: TexelCopyTexture, size: Extent3D) void {
         const s: c.WGPUTexelCopyBufferInfo = .{ .layout = .{ .offset = layout.offset, .bytesPerRow = layout.bytes_per_row, .rowsPerImage = layout.rows_per_image }, .buffer = src.handle };
         const d = dst.toC();
-        const e: c.WGPUExtent3D = @bitCast(size);
+        const e = extentToC(size);
         c.wgpuCommandEncoderCopyBufferToTexture(self.handle, &s, &d, &e);
     }
     /// Copies between textures.
     pub fn copyTextureToTexture(self: CommandEncoder, src: TexelCopyTexture, dst: TexelCopyTexture, size: Extent3D) void {
         const s = src.toC();
         const d = dst.toC();
-        const e: c.WGPUExtent3D = @bitCast(size);
+        const e = extentToC(size);
         c.wgpuCommandEncoderCopyTextureToTexture(self.handle, &s, &d, &e);
     }
     /// Ends recording.
@@ -1342,7 +1347,7 @@ pub const RenderPass = struct {
     }
     /// Binds an index buffer range.
     pub fn setIndexBuffer(self: RenderPass, b: Buffer, format: IndexFormat, offset: u64, size: u64) void {
-        c.wgpuRenderPassEncoderSetIndexBuffer(self.handle, b.handle, @intFromEnum(format), offset, size);
+        c.wgpuRenderPassEncoderSetIndexBuffer(self.handle, b.handle, @backingInt(format), offset, size);
     }
     /// Sets the viewport.
     pub fn setViewport(self: RenderPass, x: f32, y: f32, w: f32, h: f32, min_depth: f32, max_depth: f32) void {
@@ -1416,12 +1421,12 @@ comptime {
     for (pairs) |p| {
         if (@sizeOf(p[0]) != @sizeOf(p[1]) or @alignOf(p[0]) != @alignOf(p[1]))
             @compileError("layout mismatch between " ++ @typeName(p[0]) ++ " and " ++ @typeName(p[1]));
-        const zf = @typeInfo(p[0]).@"struct".fields;
-        const cf = @typeInfo(p[1]).@"struct".fields;
+        const zf = @typeInfo(p[0]).@"struct".field_names;
+        const cf = @typeInfo(p[1]).@"struct".field_names;
         if (zf.len != cf.len) @compileError("field count mismatch: " ++ @typeName(p[0]));
         for (zf, cf) |a, b| {
-            if (@offsetOf(p[0], a.name) != @offsetOf(p[1], b.name))
-                @compileError("offset mismatch in " ++ @typeName(p[0]) ++ "." ++ a.name);
+            if (@offsetOf(p[0], a) != @offsetOf(p[1], b))
+                @compileError("offset mismatch in " ++ @typeName(p[0]) ++ "." ++ a);
         }
     }
 }

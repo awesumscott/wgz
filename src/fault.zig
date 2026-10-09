@@ -36,7 +36,7 @@ pub fn hit(kind: Kind) bool {
     if (comptime !builtin.is_test) return false;
     const n = seen.fetchAdd(1, .monotonic);
     if (n != target.load(.monotonic)) return false;
-    last.store(@intFromEnum(kind), .monotonic);
+    last.store(@backingInt(kind), .monotonic);
     fired.store(true, .release);
     return true;
 }
@@ -53,7 +53,7 @@ pub fn injected() bool {
 
 /// The kind of the creation that failed. Only meaningful after `injected()`.
 pub fn injectedKind() Kind {
-    return @enumFromInt(last.load(.monotonic));
+    return @fromBackingInt(@intCast(last.load(.monotonic)));
 }
 
 /// Creations seen since the last `reset`, failed or not.

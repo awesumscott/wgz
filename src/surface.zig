@@ -93,9 +93,9 @@ pub const Surface = struct {
         if (caps.formatCount == 0) return null;
         const fmts = caps.formats[0..caps.formatCount];
         for ([_]gpu.TextureFormat{ .bgra8_unorm, .rgba8_unorm }) |want| {
-            for (fmts) |f| if (f == @intFromEnum(want)) return want;
+            for (fmts) |f| if (f == @backingInt(want)) return want;
         }
-        return @enumFromInt(fmts[0]);
+        return @fromBackingInt(fmts[0]);
     }
 
     /// Whether `mode` is supported with `adapter`.
@@ -103,7 +103,7 @@ pub const Surface = struct {
         var caps: c.WGPUSurfaceCapabilities = .{};
         if (c.wgpuSurfaceGetCapabilities(self.handle, adapter.handle, &caps) != c.WGPUStatus_Success) return false;
         defer c.wgpuSurfaceCapabilitiesFreeMembers(caps);
-        for (caps.presentModes[0..caps.presentModeCount]) |m| if (m == @intFromEnum(mode)) return true;
+        for (caps.presentModes[0..caps.presentModeCount]) |m| if (m == @backingInt(mode)) return true;
         return false;
     }
 
@@ -111,12 +111,12 @@ pub const Surface = struct {
     pub fn configure(self: Surface, cfg: Config) void {
         const cc: c.WGPUSurfaceConfiguration = .{
             .device = cfg.device.handle,
-            .format = @intFromEnum(cfg.format),
+            .format = @backingInt(cfg.format),
             .usage = @bitCast(cfg.usage),
             .width = cfg.width,
             .height = cfg.height,
             .alphaMode = c.WGPUCompositeAlphaMode_Auto,
-            .presentMode = @intFromEnum(cfg.present_mode),
+            .presentMode = @backingInt(cfg.present_mode),
         };
         c.wgpuSurfaceConfigure(self.handle, &cc);
     }
