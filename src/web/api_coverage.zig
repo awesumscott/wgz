@@ -20,14 +20,14 @@ fn skip(name: []const u8) bool {
 
 export fn wgz_coverage() void {
     @setEvalBranchQuota(100_000);
-    inline for (@typeInfo(gpu).@"struct".decls) |d| {
-        if (comptime std.mem.eql(u8, d.name, "c")) continue; // raw translated header
-        const T = @field(gpu, d.name);
+    inline for (@typeInfo(gpu).@"struct".decl_names) |d| {
+        if (comptime std.mem.eql(u8, d, "c")) continue; // raw translated header
+        const T = @field(gpu, d);
         if (@TypeOf(T) != type) continue;
         if (@typeInfo(T) != .@"struct" or !@hasField(T, "handle")) continue; // handle wrappers only
-        inline for (@typeInfo(T).@"struct".decls) |m| {
-            if (comptime !skip(m.name)) {
-                const f = @field(T, m.name);
+        inline for (@typeInfo(T).@"struct".decl_names) |m| {
+            if (comptime !skip(m)) {
+                const f = @field(T, m);
                 const F = @TypeOf(f);
                 if (@typeInfo(F) == .@"fn" and !@typeInfo(F).@"fn".is_generic) std.mem.doNotOptimizeAway(&f);
             }
