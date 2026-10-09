@@ -100,6 +100,9 @@ pub fn createWgz(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.
         .optimize = optimize,
         .link_libc = !is_wasm,
         .libc_file = if (t.abi.isAndroid()) androidLibcFile(b, ndk, target) else null,
+        // Zero-default every C struct field (the package's default is none, unlike 0.16's built-in translate-c):
+        // gpu.zig builds descriptors as `.{ .label = … }` and relies on nextInChain/timestampWrites/… defaulting to null/0.
+        .default_init = true,
     });
     tc.addIncludePath(dep.path("include"));
     if (is_wasm) tc.addSystemIncludePath(b.path("src/c/wasm_include")) else tc.defineCMacro("WGZ_NATIVE", "1");
