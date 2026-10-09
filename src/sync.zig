@@ -284,7 +284,6 @@ fn benchLock(comptime L: type, threads: usize, iters: usize, work: usize, long_e
     return .{ .wall_ns = dt, .cpu_ns = cpuNs() - c0 };
 }
 
-
 test "bench: spin lock against futex mutex (4 threads, 32 threads oversubscribed, long holds)" {
     if (builtin.single_threaded or builtin.cpu.arch == .wasm32) return error.SkipZigTest;
     const cases = [_]struct { name: []const u8, threads: usize, iters: usize, work: usize, long_every: usize, long_work: usize }{
