@@ -31,7 +31,7 @@ All zig commands in this repo on `/mnt/c` need `ZIG_LOCAL_CACHE_DIR` outside the
 
 ## API
 
-`wgz.gpu` is the thin API (handles with explicit `deinit`, Zig enums/flags whose values come from the translated header, extern descriptor-entry structs with comptime layout checks); `wgz.c` is the raw translated `webgpu.h` (+ `wgpu.h` on native). `wgz.headless` (native only) is a surface-less device with error capture and buffer/texture readback, used by the tests.
+`wgz.gpu` is the thin API (handles with explicit `deinit`, Zig enums/flags whose values come from the translated header, extern descriptor-entry structs with comptime layout checks); `wgz.c` is the raw translated `webgpu.h` (+ `wgpu.h` on native). `wgz.headless` (native only) is a surface-less device with error capture and buffer/texture readback, used by the tests. `wgz.gpu.fault` (test builds only) makes the Nth wrapper creation fail as a null handle would, stalls blocking requests into their timeouts, fails thread spawns, and counts live handles, so dependents can sweep GPU-failure paths and catch leaks or double releases.
 
 - Blocking helpers (`Instance.requestAdapter`, `Adapter.requestDevice`, `Buffer.mapBlocking`, `Device.poll`) are native-only; wasm uses async paths through the shim.
 - `r8` storage textures need the `texture_formats_tier1` feature; that test skips where the adapter lacks it (lavapipe and the Intel Arc D3D12 adapter both lack it).
