@@ -19,7 +19,7 @@ Generic GPU/platform layer for Zig on the standard `webgpu.h`. It knows nothing 
 
 ## Build
 
-All zig commands in this repo on `/mnt/c` need `ZIG_LOCAL_CACHE_DIR` outside the tree (e.g. `$HOME/.cache/zig-local/wgz`). Fetched packages unpack into the gitignored `zig-pkg/`.
+Fetched packages unpack into the gitignored `zig-pkg/`. A checkout on a Windows drive under WSL (`/mnt/c`) needs `ZIG_LOCAL_CACHE_DIR` outside the tree; an in-tree `.zig-cache` fails there with AccessDenied.
 
 - `zig build test`: host tests. On Linux the headless harness requests the fallback adapter, so they run on lavapipe with no `VK_ICD_FILENAMES` needed.
 - `zig build test-windows`: cross-compiles the tests for x86_64-windows-gnu and runs the `.exe` from WSL (Windows interop), on D3D12 and the real GPU. One extra test repeats a compute round trip on Vulkan.
@@ -27,7 +27,8 @@ All zig commands in this repo on `/mnt/c` need `ZIG_LOCAL_CACHE_DIR` outside the
 - `zig build wasm`: compile the wasm32-freestanding side.
 - `zig build web-demo`: builds the browser demo into `zig-out/web-demo/` (`index.html`, `demo.wasm`, `wgz.js`, `wgz_enums.js`). Serve that directory with `python3 -m http.server` and open `http://localhost:8000/` (WebGPU needs a secure context; localhost qualifies).
 - `zig build web-coverage`: builds a wasm that imports every `wgpu*` function wgz can call and checks, via `web/check_imports.py` (python3), that `web/wgz.js` defines each with the right arity. `web-demo` runs it too.
-- Dependents: `.wgz = .{ .path = "../wgz" }`, then `b.dependency("wgz", .{ .target = t, .optimize = o }).module("wgz")`. Only the dependent's target package is fetched; the dev steps above exist only when wgz is the root package.
+- `zig build coverage -Dcoverage-out=<dir>`: the Debug tests under kcov; `tools/coverage.sh [--check|--update [--force]]` drives it and ratchets `coverage-baseline.json`.
+- Dependents: a `.path` dependency on this checkout (or a vendored copy), then `b.dependency("wgz", .{ .target = t, .optimize = o }).module("wgz")`. Only the dependent's target package is fetched; the dev steps above exist only when wgz is the root package.
 
 ## API
 
@@ -48,4 +49,4 @@ All zig commands in this repo on `/mnt/c` need `ZIG_LOCAL_CACHE_DIR` outside the
 - Input: pointer events (id, type, button, buttons, pressure, physical canvas px) and canvas resizes (CSS size or devicePixelRatio) arrive through `web.nextEvent()`.
 - Mapped ranges are staged copies in wasm memory (copied back on `unmap` for write maps).
 
-Its first consumer is [mapper](../mapper). Embedded in A2; design context is [map-and-sync.md](../../docs/design/map-and-sync.md), and work is tracked in A2's tracker.
+Consumers: A2's map renderer (mapper, a2map), which vendors a copy under `native/wgz`, and guitar-tutor. Work is tracked in `.tracker/` (`trk`), projected to `docs/TODO.md`.

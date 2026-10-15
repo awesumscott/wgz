@@ -1,0 +1,38 @@
+{
+	"coverage": {
+		"percent": 99.78,
+		"covered": 914,
+		"total": 916,
+		"tests": {
+			"passed": 39,
+			"skipped": 2,
+			"failed": 0
+		},
+		"files": {
+			"fault.zig": 100.0,
+			"frame_loop.zig": 100.0,
+			"gpu.zig": 99.44,
+			"gpu_timer.zig": 100.0,
+			"headless.zig": 100.0,
+			"input.zig": 100.0,
+			"origin.zig": 100.0,
+			"sync.zig": 100.0,
+			"wgz.zig": 100.0
+		},
+		"not_measured_files": [
+			"android.zig",
+			"demo_win32.zig",
+			"surface.zig",
+			"surface_win32.zig",
+			"wasm_check.zig",
+			"web/api_coverage.zig",
+			"web/web.zig"
+		]
+	},
+	"notes": [
+		"Unmeasured by construction: Windows-only code (test-windows, D3D12/win32 surfaces), Android-only and web/wasm-only code.",
+		"kcov sees only code compiled into the Linux Debug test exe, so files absent from the per-file list are not measured at all.",
+		"*_tests.zig files are excluded, inline `test` blocks still count; line coverage only (Zig 0.17 has no branch instrumentation)."
+	],
+	"tolerance": 0.1
+}

@@ -1,0 +1,11 @@
+root = true
+
+# Tabs for indentation, spaces only for alignment within a line. Zig follows `zig fmt`.
+[*.{js,mjs}]
+indent_style = tab
+tab_width = 4
+indent_size = tab
+
+[web/wgz_enums.js]
+indent_style = unset
+indent_size = unset

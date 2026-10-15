@@ -225,11 +225,11 @@ fn addWebSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.la
 
 /// `coverage` step: builds the Debug test exe and runs it under kcov (line coverage from DWARF),
 /// restricted to this package's `src`. Output goes to the required `-Dcoverage-out=<dir>`, never into the repo
-/// (without it the step fails with a message). Driven by `run/native-coverage.sh`, which passes it.
+/// (without it the step fails with a message). Driven by `tools/coverage.sh`, which passes it.
 fn addCoverageStep(b: *std.Build, m: *std.Build.Module, cwd: ?std.Build.LazyPath) void {
     const step = b.step("coverage", "Run the Debug tests under kcov (line coverage of src)");
     const out = b.option([]const u8, "coverage-out", "Directory kcov writes the `coverage` step output to (required by the step)") orelse {
-        step.dependOn(&b.addFail("coverage needs -Dcoverage-out=<dir> (run/native-coverage.sh passes it)").step);
+        step.dependOn(&b.addFail("coverage needs -Dcoverage-out=<dir> (tools/coverage.sh passes it)").step);
         return;
     };
     const exe = b.addTest(.{ .root_module = m, .use_llvm = true });
