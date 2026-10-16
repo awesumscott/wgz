@@ -51,10 +51,16 @@ export fn wgz_coverage() void {
     // MSAA descriptor fields (sample counts, resolve target) are marshalled by the same imports; keep them compiling.
     const msaa_color = gpu.RenderPassColorAttachment{ .view = null, .resolve_target = null, .load_op = .clear, .store_op = .discard };
     const msaa_tex: gpu.TextureDescriptor = .{ .size = .{ .width = 1, .height = 1 }, .format = .depth32_float, .usage = .{ .render_attachment = true }, .sample_count = 4 };
-    const msaa_pipe: gpu.RenderPipelineDescriptor = .{ .vertex = .{ .module = .{ .handle = @ptrFromInt(1) } }, .sample_count = 4 };
+    const msaa_pipe: gpu.RenderPipelineDescriptor = .{
+        .vertex = .{ .module = .{ .handle = @ptrFromInt(1) } },
+        .depth_stencil = .{ .format = .depth24_plus_stencil8, .depth_write_enabled = true, .depth_compare = .greater, .stencil_front = .{ .compare = .equal, .pass_op = .increment_clamp } },
+        .sample_count = 4,
+    };
+    const msaa_depth: gpu.RenderPassDescriptor = .{ .color_attachments = &.{}, .depth_stencil = .{ .view = .{ .handle = @ptrFromInt(1) }, .stencil_load_op = .clear, .stencil_store_op = .store } };
     std.mem.doNotOptimizeAway(&msaa_color);
     std.mem.doNotOptimizeAway(&msaa_tex);
     std.mem.doNotOptimizeAway(&msaa_pipe);
+    std.mem.doNotOptimizeAway(&msaa_depth);
     // Adapter-level calls that are only reachable through the callback imports in native code.
     std.mem.doNotOptimizeAway(ad.info());
     std.mem.doNotOptimizeAway(ad.limits());

@@ -208,6 +208,7 @@ fn selfTest(device: gpu.Device) !void {
     readback.mapAsync(.{ .read = true }, 0, n * 4, onComputeMapped, null);
     tex_readback.mapAsync(.{ .read = true }, 0, 512, onTexMapped, null);
     try selfTestMsaa(device);
+    try selfTestReversedZ(device);
 }
 
 fn onComputeMapped(status: gpu.MapStatus, _: ?*anyopaque) void {
@@ -275,11 +276,10 @@ fn selfTestMsaa(device: gpu.Device) !void {
     const module = try device.createShaderModule(.{ .wgsl = msaa_shader });
     defer module.deinit();
     const targets = [_]gpu.ColorTargetState{.{ .format = .rgba8_unorm }};
-    const ds: gpu.c.WGPUDepthStencilState = .{ .format = @backingInt(gpu.TextureFormat.depth32_float), .depthWriteEnabled = gpu.c.WGPUOptionalBool_True, .depthCompare = gpu.c.WGPUCompareFunction_Less };
     const pipe = try device.createRenderPipeline(.{
         .vertex = .{ .module = module, .entry_point = "vs" },
         .fragment = .{ .module = module, .entry_point = "fs", .targets = &targets },
-        .depth_stencil = &ds,
+        .depth_stencil = .{ .format = .depth32_float, .depth_write_enabled = true, .depth_compare = .less },
         .sample_count = 4,
     });
     defer pipe.deinit();
@@ -291,8 +291,7 @@ fn selfTestMsaa(device: gpu.Device) !void {
     attachment.resolve_target = resolve_view.handle;
     attachment.store_op = .discard;
     const attachments = [_]gpu.RenderPassColorAttachment{attachment};
-    const dsa: gpu.c.WGPURenderPassDepthStencilAttachment = .{ .view = depth_view.handle, .depthLoadOp = gpu.c.WGPULoadOp_Clear, .depthStoreOp = gpu.c.WGPUStoreOp_Discard, .depthClearValue = 1.0 };
-    const pass = try enc.beginRenderPass(.{ .color_attachments = &attachments, .depth_stencil = &dsa });
+    const pass = try enc.beginRenderPass(.{ .color_attachments = &attachments, .depth_stencil = .{ .view = depth_view, .depth_store_op = .discard } });
     pass.setPipeline(pipe);
     pass.draw(3, 1, 0, 0);
     pass.draw(3, 1, 0, 1);
@@ -321,4 +320,74 @@ fn onMsaaMapped(status: gpu.MapStatus, _: ?*anyopaque) void {
     const ok = std.mem.eql(u8, lower_left, &.{ 255, 0, 0, 255 }) and std.mem.eql(u8, upper_right, &.{ 0, 0, 255, 255 }) and blended > 0;
     msaa_readback.unmap();
     if (ok) std.log.info("selftest msaa 4x + depth + resolve: OK", .{}) else std.log.err("selftest msaa FAILED (blended {d})", .{blended});
+}
+
+// ---------------------------------------------------------------- reversed-Z self test
+
+// Instance 0: nearer in reversed Z (z 0.7), red, lower-left half. Instance 1: farther (z 0.3), blue, covers everything, drawn later.
+const reversed_z_shader =
+    \\struct VO { @builtin(position) pos: vec4f, @location(0) color: vec4f }
+    \\@vertex fn vs(@builtin(vertex_index) i: u32, @builtin(instance_index) inst: u32) -> VO {
+    \\  var half = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(-1.0, 1.0));
+    \\  var all = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+    \\  var o: VO;
+    \\  if (inst == 0u) { o.pos = vec4f(half[i], 0.7, 1.0); o.color = vec4f(1.0, 0.0, 0.0, 1.0); }
+    \\  else { o.pos = vec4f(all[i], 0.3, 1.0); o.color = vec4f(0.0, 0.0, 1.0, 1.0); }
+    \\  return o;
+    \\}
+    \\@fragment fn fs(v: VO) -> @location(0) vec4f { return v.color; }
+;
+
+var reversed_z_readback: gpu.Buffer = undefined;
+
+/// Depth32float cleared to 0 with compare `greater`: the nearer (larger z) triangle must survive the later, farther one.
+fn selfTestReversedZ(device: gpu.Device) !void {
+    const size: gpu.Extent3D = .{ .width = msaa_size, .height = msaa_size };
+    const color = try device.createTexture(.{ .size = size, .format = .rgba8_unorm, .usage = .{ .render_attachment = true, .copy_src = true } });
+    defer color.deinit();
+    const color_view = try color.createView(.{});
+    defer color_view.deinit();
+    const depth = try device.createTexture(.{ .size = size, .format = .depth32_float, .usage = .{ .render_attachment = true } });
+    defer depth.deinit();
+    const depth_view = try depth.createView(.{});
+    defer depth_view.deinit();
+    const module = try device.createShaderModule(.{ .wgsl = reversed_z_shader });
+    defer module.deinit();
+    const targets = [_]gpu.ColorTargetState{.{ .format = .rgba8_unorm }};
+    const pipe = try device.createRenderPipeline(.{
+        .vertex = .{ .module = module, .entry_point = "vs" },
+        .fragment = .{ .module = module, .entry_point = "fs", .targets = &targets },
+        .depth_stencil = .{ .format = .depth32_float, .depth_write_enabled = true, .depth_compare = .greater },
+    });
+    defer pipe.deinit();
+
+    reversed_z_readback = try device.createBuffer(.{ .size = 256 * msaa_size, .usage = .{ .map_read = true, .copy_dst = true } });
+    const enc = try device.createCommandEncoder(null);
+    defer enc.deinit();
+    const attachments = [_]gpu.RenderPassColorAttachment{.clear(color_view, .{ .a = 1 })};
+    const pass = try enc.beginRenderPass(.{
+        .color_attachments = &attachments,
+        .depth_stencil = .{ .view = depth_view, .depth_clear_value = 0.0, .depth_store_op = .discard },
+    });
+    pass.setPipeline(pipe);
+    pass.draw(3, 1, 0, 0);
+    pass.draw(3, 1, 0, 1);
+    pass.end();
+    pass.deinit();
+    enc.copyTextureToBuffer(.{ .texture = color }, reversed_z_readback, .{ .bytes_per_row = 256, .rows_per_image = msaa_size }, size);
+    const cb = try enc.finish();
+    defer cb.deinit();
+    state.queue.submit(&.{cb});
+    reversed_z_readback.mapAsync(.{ .read = true }, 0, 256 * msaa_size, onReversedZMapped, null);
+}
+
+fn onReversedZMapped(status: gpu.MapStatus, _: ?*anyopaque) void {
+    if (status != .success) {
+        std.log.err("selftest reversed-z: map failed ({s})", .{@tagName(status)});
+        return;
+    }
+    const out = reversed_z_readback.mappedRange(u8, 0, 256 * msaa_size) orelse return;
+    const ok = std.mem.eql(u8, out[13 * 256 + 2 * 4 ..][0..4], &.{ 255, 0, 0, 255 }) and std.mem.eql(u8, out[2 * 256 + 13 * 4 ..][0..4], &.{ 0, 0, 255, 255 });
+    reversed_z_readback.unmap();
+    if (ok) std.log.info("selftest reversed-z depth: OK", .{}) else std.log.err("selftest reversed-z FAILED", .{});
 }

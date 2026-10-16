@@ -91,8 +91,11 @@ pub const TextureFormat = enum(u32) {
     rgba16_float = c.WGPUTextureFormat_RGBA16Float,
     rgba32_float = c.WGPUTextureFormat_RGBA32Float,
     depth16_unorm = c.WGPUTextureFormat_Depth16Unorm,
+    stencil8 = c.WGPUTextureFormat_Stencil8,
     depth24_plus = c.WGPUTextureFormat_Depth24Plus,
+    depth24_plus_stencil8 = c.WGPUTextureFormat_Depth24PlusStencil8,
     depth32_float = c.WGPUTextureFormat_Depth32Float,
+    depth32_float_stencil8 = c.WGPUTextureFormat_Depth32FloatStencil8,
     _,
 
     /// Bytes per texel for uncompressed color formats wgz knows; null otherwise.
@@ -216,6 +219,17 @@ pub const CompareFunction = enum(u32) {
     not_equal = c.WGPUCompareFunction_NotEqual,
     greater_equal = c.WGPUCompareFunction_GreaterEqual,
     always = c.WGPUCompareFunction_Always,
+};
+pub const StencilOperation = enum(u32) {
+    default = c.WGPUStencilOperation_Undefined,
+    keep = c.WGPUStencilOperation_Keep,
+    zero = c.WGPUStencilOperation_Zero,
+    replace = c.WGPUStencilOperation_Replace,
+    invert = c.WGPUStencilOperation_Invert,
+    increment_clamp = c.WGPUStencilOperation_IncrementClamp,
+    decrement_clamp = c.WGPUStencilOperation_DecrementClamp,
+    increment_wrap = c.WGPUStencilOperation_IncrementWrap,
+    decrement_wrap = c.WGPUStencilOperation_DecrementWrap,
 };
 pub const AddressMode = enum(u32) { default = c.WGPUAddressMode_Undefined, clamp_to_edge = c.WGPUAddressMode_ClampToEdge, repeat = c.WGPUAddressMode_Repeat, mirror_repeat = c.WGPUAddressMode_MirrorRepeat };
 pub const FilterMode = enum(u32) { default = c.WGPUFilterMode_Undefined, nearest = c.WGPUFilterMode_Nearest, linear = c.WGPUFilterMode_Linear };
@@ -501,6 +515,60 @@ pub const PrimitiveState = struct {
     cull_mode: CullMode = .none,
 };
 
+/// Stencil test and update for one face. The defaults (always pass, keep) leave the stencil buffer unused.
+pub const StencilFaceState = struct {
+    compare: CompareFunction = .always,
+    /// Update when the stencil test fails.
+    fail_op: StencilOperation = .keep,
+    /// Update when the stencil test passes but the depth test fails.
+    depth_fail_op: StencilOperation = .keep,
+    /// Update when both tests pass.
+    pass_op: StencilOperation = .keep,
+
+    /// The C twin.
+    pub fn toC(self: StencilFaceState) c.WGPUStencilFaceState {
+        return .{
+            .compare = @backingInt(self.compare),
+            .failOp = @backingInt(self.fail_op),
+            .depthFailOp = @backingInt(self.depth_fail_op),
+            .passOp = @backingInt(self.pass_op),
+        };
+    }
+};
+
+/// Depth and stencil state of a render pipeline. The defaults make an unused stencil correct (always pass, keep, masks all ones, as in WebGPU).
+/// For a stencil-only format (`stencil8`) the depth fields are ignored.
+pub const DepthStencilState = struct {
+    format: TextureFormat,
+    /// Whether passing fragments write their depth.
+    depth_write_enabled: bool = false,
+    depth_compare: CompareFunction = .always,
+    stencil_front: StencilFaceState = .{},
+    stencil_back: StencilFaceState = .{},
+    stencil_read_mask: u32 = 0xFFFF_FFFF,
+    stencil_write_mask: u32 = 0xFFFF_FFFF,
+    depth_bias: i32 = 0,
+    depth_bias_slope_scale: f32 = 0,
+    depth_bias_clamp: f32 = 0,
+
+    /// The C twin (every field set; the translated structs' defaults are not the WebGPU ones).
+    pub fn toC(self: DepthStencilState) c.WGPUDepthStencilState {
+        return .{
+            .nextInChain = null,
+            .format = @backingInt(self.format),
+            .depthWriteEnabled = if (self.depth_write_enabled) c.WGPUOptionalBool_True else c.WGPUOptionalBool_False,
+            .depthCompare = @backingInt(self.depth_compare),
+            .stencilFront = self.stencil_front.toC(),
+            .stencilBack = self.stencil_back.toC(),
+            .stencilReadMask = self.stencil_read_mask,
+            .stencilWriteMask = self.stencil_write_mask,
+            .depthBias = self.depth_bias,
+            .depthBiasSlopeScale = self.depth_bias_slope_scale,
+            .depthBiasClamp = self.depth_bias_clamp,
+        };
+    }
+};
+
 /// Render pipeline description.
 pub const RenderPipelineDescriptor = struct {
     label: ?[]const u8 = null,
@@ -508,8 +576,8 @@ pub const RenderPipelineDescriptor = struct {
     vertex: VertexState,
     primitive: PrimitiveState = .{},
     fragment: ?FragmentState = null,
-    /// Raw depth/stencil state (rarely needed by the map renderer; null = no depth test).
-    depth_stencil: ?*const c.WGPUDepthStencilState = null,
+    /// Depth/stencil state; null = no depth or stencil test.
+    depth_stencil: ?DepthStencilState = null,
     sample_count: u32 = 1,
 };
 
@@ -558,11 +626,53 @@ pub const PassTimestampWrites = struct {
     end: ?u32 = null,
 };
 
+/// The depth/stencil attachment of a render pass.
+///
+/// A load/store pair left undefined is what WebGPU requires for an aspect the view's format lacks
+/// (depth-only formats have no stencil aspect, `stencil8` has no depth aspect) and for a read-only
+/// aspect, so `null` ops, and the ops of an aspect marked read-only, are passed as undefined. A
+/// depth-only format therefore needs no stencil settings: leave the stencil ops `null`.
+pub const RenderPassDepthStencilAttachment = struct {
+    view: TextureView,
+    /// Ignored (passed undefined) when `depth_read_only`; null for a format without depth.
+    depth_load_op: ?LoadOp = .clear,
+    /// Ignored (passed undefined) when `depth_read_only`; null for a format without depth.
+    depth_store_op: ?StoreOp = .store,
+    /// Used when `depth_load_op` is `.clear`.
+    depth_clear_value: f32 = 1.0,
+    depth_read_only: bool = false,
+    /// Null (the default) for a format without a stencil aspect; ignored when `stencil_read_only`.
+    stencil_load_op: ?LoadOp = null,
+    /// Null (the default) for a format without a stencil aspect; ignored when `stencil_read_only`.
+    stencil_store_op: ?StoreOp = null,
+    /// Used when `stencil_load_op` is `.clear`.
+    stencil_clear_value: u32 = 0,
+    stencil_read_only: bool = false,
+
+    /// The C twin (every field set).
+    pub fn toC(self: RenderPassDepthStencilAttachment) c.WGPURenderPassDepthStencilAttachment {
+        const dw = !self.depth_read_only;
+        const sw = !self.stencil_read_only;
+        return .{
+            .nextInChain = null,
+            .view = self.view.handle,
+            .depthLoadOp = if (dw) @backingInt(self.depth_load_op orelse .default) else c.WGPULoadOp_Undefined,
+            .depthStoreOp = if (dw) @backingInt(self.depth_store_op orelse .default) else c.WGPUStoreOp_Undefined,
+            .depthClearValue = self.depth_clear_value,
+            .depthReadOnly = flag(self.depth_read_only),
+            .stencilLoadOp = if (sw) @backingInt(self.stencil_load_op orelse .default) else c.WGPULoadOp_Undefined,
+            .stencilStoreOp = if (sw) @backingInt(self.stencil_store_op orelse .default) else c.WGPUStoreOp_Undefined,
+            .stencilClearValue = self.stencil_clear_value,
+            .stencilReadOnly = flag(self.stencil_read_only),
+        };
+    }
+};
+
 /// Render pass description.
 pub const RenderPassDescriptor = struct {
     label: ?[]const u8 = null,
     color_attachments: []const RenderPassColorAttachment,
-    depth_stencil: ?*const c.WGPURenderPassDepthStencilAttachment = null,
+    depth_stencil: ?RenderPassDepthStencilAttachment = null,
     /// Timestamps at the pass boundaries; needs the `timestamp_query` feature.
     timestamp_writes: ?PassTimestampWrites = null,
 };
@@ -923,6 +1033,8 @@ pub const Device = struct {
     pub fn createRenderPipeline(self: Device, d: RenderPipelineDescriptor) Error!RenderPipeline {
         if (fault.hit(.render_pipeline)) return error.CreateFailed;
         var frag: c.WGPUFragmentState = undefined;
+        var ds: c.WGPUDepthStencilState = undefined;
+        if (d.depth_stencil) |x| ds = x.toC();
         var cd: c.WGPURenderPipelineDescriptor = .{
             .label = sv(d.label),
             .layout = if (d.layout) |l| l.handle else null,
@@ -933,7 +1045,7 @@ pub const Device = struct {
                 .buffers = @ptrCast(d.vertex.buffers.ptr),
             },
             .primitive = .{ .topology = @backingInt(d.primitive.topology), .frontFace = @backingInt(d.primitive.front_face), .cullMode = @backingInt(d.primitive.cull_mode) },
-            .depthStencil = d.depth_stencil,
+            .depthStencil = if (d.depth_stencil != null) &ds else null,
             .multisample = .{ .count = d.sample_count, .mask = 0xFFFF_FFFF },
         };
         if (d.fragment) |f| {
@@ -1261,11 +1373,13 @@ pub const CommandEncoder = struct {
             .beginningOfPassWriteIndex = w.beginning orelse query_index_undefined,
             .endOfPassWriteIndex = w.end orelse query_index_undefined,
         };
+        var dsa: c.WGPURenderPassDepthStencilAttachment = undefined;
+        if (d.depth_stencil) |x| dsa = x.toC();
         const cd: c.WGPURenderPassDescriptor = .{
             .label = sv(d.label),
             .colorAttachmentCount = d.color_attachments.len,
             .colorAttachments = @ptrCast(d.color_attachments.ptr),
-            .depthStencilAttachment = d.depth_stencil,
+            .depthStencilAttachment = if (d.depth_stencil != null) &dsa else null,
             .timestampWrites = if (d.timestamp_writes != null) &tw else null,
         };
         return .{ .handle = try made(c.wgpuCommandEncoderBeginRenderPass(self.handle, &cd)) };

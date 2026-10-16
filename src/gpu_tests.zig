@@ -475,11 +475,10 @@ fn msaaFrame(h: *Headless, pipe_samples: u32, submit: bool, resolved: gpu.Textur
     const module = try h.device.createShaderModule(.{ .wgsl = msaa_wgsl });
     defer module.deinit();
     const targets = [_]gpu.ColorTargetState{.{ .format = .rgba8_unorm }};
-    const ds: gpu.c.WGPUDepthStencilState = .{ .format = @backingInt(gpu.TextureFormat.depth32_float), .depthWriteEnabled = gpu.c.WGPUOptionalBool_True, .depthCompare = gpu.c.WGPUCompareFunction_Less };
     const pipe = try h.device.createRenderPipeline(.{
         .vertex = .{ .module = module, .entry_point = "vs" },
         .fragment = .{ .module = module, .entry_point = "fs", .targets = &targets },
-        .depth_stencil = &ds,
+        .depth_stencil = .{ .format = .depth32_float, .depth_write_enabled = true, .depth_compare = .less },
         .sample_count = pipe_samples,
     });
     defer pipe.deinit();
@@ -490,8 +489,7 @@ fn msaaFrame(h: *Headless, pipe_samples: u32, submit: bool, resolved: gpu.Textur
     attachment.resolve_target = resolve_view.handle;
     attachment.store_op = .discard; // only the resolved texture is kept
     const attachments = [_]gpu.RenderPassColorAttachment{attachment};
-    const dsa: gpu.c.WGPURenderPassDepthStencilAttachment = .{ .view = depth_view.handle, .depthLoadOp = gpu.c.WGPULoadOp_Clear, .depthStoreOp = gpu.c.WGPUStoreOp_Discard, .depthClearValue = 1.0 };
-    const pass = try enc.beginRenderPass(.{ .color_attachments = &attachments, .depth_stencil = &dsa });
+    const pass = try enc.beginRenderPass(.{ .color_attachments = &attachments, .depth_stencil = .{ .view = depth_view, .depth_store_op = .discard } });
     pass.setPipeline(pipe);
     pass.draw(3, 1, 0, 0); // near first: without a working depth test the far triangle would overwrite it
     pass.draw(3, 1, 0, 1);
@@ -533,4 +531,250 @@ test "msaa: a 1x pipeline against 4x attachments is a captured validation error 
     _ = h.device.poll(true);
     h.instance.processEvents();
     try std.testing.expect(h.error_count > 0);
+}
+
+// ---------------------------------------------------------------- depth / stencil
+
+test "DepthStencilState defaults make an unused stencil correct and convert every field" {
+    const d = (gpu.DepthStencilState{ .format = .depth24_plus }).toC();
+    try std.testing.expectEqual(@as(u32, gpu.c.WGPUTextureFormat_Depth24Plus), @as(u32, @intCast(d.format)));
+    try std.testing.expectEqual(@as(u32, gpu.c.WGPUOptionalBool_False), d.depthWriteEnabled);
+    try std.testing.expectEqual(@as(u32, gpu.c.WGPUCompareFunction_Always), d.depthCompare);
+    inline for (.{ d.stencilFront, d.stencilBack }) |f| {
+        try std.testing.expectEqual(@as(u32, gpu.c.WGPUCompareFunction_Always), f.compare);
+        try std.testing.expectEqual(@as(u32, gpu.c.WGPUStencilOperation_Keep), f.failOp);
+        try std.testing.expectEqual(@as(u32, gpu.c.WGPUStencilOperation_Keep), f.depthFailOp);
+        try std.testing.expectEqual(@as(u32, gpu.c.WGPUStencilOperation_Keep), f.passOp);
+    }
+    try std.testing.expectEqual(@as(u32, 0xFFFF_FFFF), d.stencilReadMask);
+    try std.testing.expectEqual(@as(u32, 0xFFFF_FFFF), d.stencilWriteMask);
+    try std.testing.expectEqual(@as(i32, 0), d.depthBias);
+    try std.testing.expectEqual(@as(f32, 0), d.depthBiasSlopeScale);
+    try std.testing.expectEqual(@as(f32, 0), d.depthBiasClamp);
+    try std.testing.expectEqual(@as(?*anyopaque, null), @as(?*anyopaque, d.nextInChain));
+}
+
+test "DepthStencilState full setting converts to the C struct" {
+    const d = (gpu.DepthStencilState{
+        .format = .depth24_plus_stencil8,
+        .depth_write_enabled = true,
+        .depth_compare = .greater_equal,
+        .stencil_front = .{ .compare = .equal, .fail_op = .zero, .depth_fail_op = .invert, .pass_op = .increment_wrap },
+        .stencil_back = .{ .compare = .never, .fail_op = .replace, .depth_fail_op = .decrement_clamp, .pass_op = .decrement_wrap },
+        .stencil_read_mask = 0x0F,
+        .stencil_write_mask = 0xF0,
+        .depth_bias = -3,
+        .depth_bias_slope_scale = 1.5,
+        .depth_bias_clamp = 0.25,
+    }).toC();
+    try std.testing.expectEqual(@as(u32, gpu.c.WGPUTextureFormat_Depth24PlusStencil8), d.format);
+    try std.testing.expectEqual(@as(u32, gpu.c.WGPUOptionalBool_True), d.depthWriteEnabled);
+    try std.testing.expectEqual(@as(u32, gpu.c.WGPUCompareFunction_GreaterEqual), d.depthCompare);
+    try std.testing.expectEqual(@as(u32, gpu.c.WGPUCompareFunction_Equal), d.stencilFront.compare);
+    try std.testing.expectEqual(@as(u32, gpu.c.WGPUStencilOperation_Zero), d.stencilFront.failOp);
+    try std.testing.expectEqual(@as(u32, gpu.c.WGPUStencilOperation_Invert), d.stencilFront.depthFailOp);
+    try std.testing.expectEqual(@as(u32, gpu.c.WGPUStencilOperation_IncrementWrap), d.stencilFront.passOp);
+    try std.testing.expectEqual(@as(u32, gpu.c.WGPUCompareFunction_Never), d.stencilBack.compare);
+    try std.testing.expectEqual(@as(u32, gpu.c.WGPUStencilOperation_Replace), d.stencilBack.failOp);
+    try std.testing.expectEqual(@as(u32, gpu.c.WGPUStencilOperation_DecrementClamp), d.stencilBack.depthFailOp);
+    try std.testing.expectEqual(@as(u32, gpu.c.WGPUStencilOperation_DecrementWrap), d.stencilBack.passOp);
+    try std.testing.expectEqual(@as(u32, 0x0F), d.stencilReadMask);
+    try std.testing.expectEqual(@as(u32, 0xF0), d.stencilWriteMask);
+    try std.testing.expectEqual(@as(i32, -3), d.depthBias);
+    try std.testing.expectEqual(@as(f32, 1.5), d.depthBiasSlopeScale);
+    try std.testing.expectEqual(@as(f32, 0.25), d.depthBiasClamp);
+}
+
+test "RenderPassDepthStencilAttachment defaults leave the stencil ops undefined" {
+    const view: gpu.TextureView = .{ .handle = @ptrFromInt(8) };
+    const a = (gpu.RenderPassDepthStencilAttachment{ .view = view }).toC();
+    try std.testing.expectEqual(view.handle, a.view);
+    try std.testing.expectEqual(@as(u32, gpu.c.WGPULoadOp_Clear), a.depthLoadOp);
+    try std.testing.expectEqual(@as(u32, gpu.c.WGPUStoreOp_Store), a.depthStoreOp);
+    try std.testing.expectEqual(@as(f32, 1.0), a.depthClearValue);
+    try std.testing.expectEqual(@as(gpu.c.WGPUBool, 0), a.depthReadOnly);
+    try std.testing.expectEqual(@as(u32, gpu.c.WGPULoadOp_Undefined), a.stencilLoadOp);
+    try std.testing.expectEqual(@as(u32, gpu.c.WGPUStoreOp_Undefined), a.stencilStoreOp);
+    try std.testing.expectEqual(@as(u32, 0), a.stencilClearValue);
+    try std.testing.expectEqual(@as(gpu.c.WGPUBool, 0), a.stencilReadOnly);
+    try std.testing.expectEqual(@as(?*anyopaque, null), @as(?*anyopaque, a.nextInChain));
+}
+
+test "RenderPassDepthStencilAttachment full setting and read-only aspects" {
+    const view: gpu.TextureView = .{ .handle = @ptrFromInt(8) };
+    const a = (gpu.RenderPassDepthStencilAttachment{
+        .view = view,
+        .depth_load_op = .load,
+        .depth_store_op = .discard,
+        .depth_clear_value = 0.5,
+        .stencil_load_op = .clear,
+        .stencil_store_op = .store,
+        .stencil_clear_value = 7,
+    }).toC();
+    try std.testing.expectEqual(@as(u32, gpu.c.WGPULoadOp_Load), a.depthLoadOp);
+    try std.testing.expectEqual(@as(u32, gpu.c.WGPUStoreOp_Discard), a.depthStoreOp);
+    try std.testing.expectEqual(@as(f32, 0.5), a.depthClearValue);
+    try std.testing.expectEqual(@as(u32, gpu.c.WGPULoadOp_Clear), a.stencilLoadOp);
+    try std.testing.expectEqual(@as(u32, gpu.c.WGPUStoreOp_Store), a.stencilStoreOp);
+    try std.testing.expectEqual(@as(u32, 7), a.stencilClearValue);
+
+    // A read-only aspect must leave its ops undefined whatever they were set to.
+    const ro = (gpu.RenderPassDepthStencilAttachment{ .view = view, .depth_read_only = true, .stencil_load_op = .load, .stencil_store_op = .store, .stencil_read_only = true }).toC();
+    try std.testing.expectEqual(@as(gpu.c.WGPUBool, 1), ro.depthReadOnly);
+    try std.testing.expectEqual(@as(u32, gpu.c.WGPULoadOp_Undefined), ro.depthLoadOp);
+    try std.testing.expectEqual(@as(u32, gpu.c.WGPUStoreOp_Undefined), ro.depthStoreOp);
+    try std.testing.expectEqual(@as(gpu.c.WGPUBool, 1), ro.stencilReadOnly);
+    try std.testing.expectEqual(@as(u32, gpu.c.WGPULoadOp_Undefined), ro.stencilLoadOp);
+    try std.testing.expectEqual(@as(u32, gpu.c.WGPUStoreOp_Undefined), ro.stencilStoreOp);
+}
+
+const depth_size = 32;
+
+const reversed_z_wgsl =
+    \\struct VO { @builtin(position) pos: vec4f, @location(0) color: vec4f }
+    \\@vertex fn vs(@builtin(vertex_index) i: u32, @builtin(instance_index) inst: u32) -> VO {
+    \\    // Instance 0: nearer in reversed Z (z 0.7), red, lower-left half. Instance 1: farther (z 0.3), blue, covers everything.
+    \\    var half = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(-1.0, 1.0));
+    \\    var all = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+    \\    var o: VO;
+    \\    if (inst == 0u) { o.pos = vec4f(half[i], 0.7, 1.0); o.color = vec4f(1.0, 0.0, 0.0, 1.0); }
+    \\    else { o.pos = vec4f(all[i], 0.3, 1.0); o.color = vec4f(0.0, 0.0, 1.0, 1.0); }
+    \\    return o;
+    \\}
+    \\@fragment fn fs(v: VO) -> @location(0) vec4f { return v.color; }
+;
+
+test "depth: reversed Z (clear 0, compare greater) keeps the nearer triangle drawn first" {
+    var h: Headless = undefined;
+    try startHeadless(&h, .{});
+    defer h.deinit();
+    const size: gpu.Extent3D = .{ .width = depth_size, .height = depth_size };
+    const color = try h.device.createTexture(.{ .size = size, .format = .rgba8_unorm, .usage = .{ .render_attachment = true, .copy_src = true } });
+    defer color.deinit();
+    const color_view = try color.createView(.{});
+    defer color_view.deinit();
+    const depth = try h.device.createTexture(.{ .size = size, .format = .depth32_float, .usage = .{ .render_attachment = true } });
+    defer depth.deinit();
+    const depth_view = try depth.createView(.{});
+    defer depth_view.deinit();
+    const module = try h.device.createShaderModule(.{ .wgsl = reversed_z_wgsl });
+    defer module.deinit();
+    const targets = [_]gpu.ColorTargetState{.{ .format = .rgba8_unorm }};
+    const pipe = try h.device.createRenderPipeline(.{
+        .vertex = .{ .module = module, .entry_point = "vs" },
+        .fragment = .{ .module = module, .entry_point = "fs", .targets = &targets },
+        .depth_stencil = .{ .format = .depth32_float, .depth_write_enabled = true, .depth_compare = .greater },
+    });
+    defer pipe.deinit();
+    const enc = try h.device.createCommandEncoder(null);
+    defer enc.deinit();
+    const attachments = [_]gpu.RenderPassColorAttachment{.clear(color_view, .{ .a = 1 })};
+    const pass = try enc.beginRenderPass(.{
+        .color_attachments = &attachments,
+        .depth_stencil = .{ .view = depth_view, .depth_clear_value = 0.0, .depth_store_op = .discard },
+    });
+    pass.setPipeline(pipe);
+    pass.draw(3, 1, 0, 0);
+    pass.draw(3, 1, 0, 1);
+    pass.end();
+    pass.deinit();
+    try h.submitAndWait(enc);
+    const px = try h.readTexture(alloc, color);
+    defer alloc.free(px);
+    try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 255 }, &pixel(px, depth_size, 4, 28));
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 255, 255 }, &pixel(px, depth_size, 28, 4));
+    try std.testing.expectEqual(@as(usize, 0), h.error_count);
+}
+
+const stencil_wgsl =
+    \\@vertex fn vs(@builtin(vertex_index) i: u32, @builtin(instance_index) inst: u32) -> @builtin(position) vec4f {
+    \\    var half = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(-1.0, 1.0));
+    \\    var all = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+    \\    if (inst == 0u) { return vec4f(half[i], 0.5, 1.0); }
+    \\    return vec4f(all[i], 0.5, 1.0);
+    \\}
+    \\@fragment fn fs() -> @location(0) vec4f { return vec4f(0.0, 1.0, 0.0, 1.0); }
+;
+
+test "stencil: a masking draw increments the stencil and a second draw only shows where it is non-zero" {
+    var h: Headless = undefined;
+    try startHeadless(&h, .{});
+    defer h.deinit();
+    const size: gpu.Extent3D = .{ .width = depth_size, .height = depth_size };
+    const color = try h.device.createTexture(.{ .size = size, .format = .rgba8_unorm, .usage = .{ .render_attachment = true, .copy_src = true } });
+    defer color.deinit();
+    const color_view = try color.createView(.{});
+    defer color_view.deinit();
+    const ds = try h.device.createTexture(.{ .size = size, .format = .depth24_plus_stencil8, .usage = .{ .render_attachment = true } });
+    defer ds.deinit();
+    const ds_view = try ds.createView(.{});
+    defer ds_view.deinit();
+    const module = try h.device.createShaderModule(.{ .wgsl = stencil_wgsl });
+    defer module.deinit();
+    const mask_targets = [_]gpu.ColorTargetState{.{ .format = .rgba8_unorm, .write_mask = .{} }};
+    const mask_face: gpu.StencilFaceState = .{ .pass_op = .increment_clamp };
+    const mask_pipe = try h.device.createRenderPipeline(.{
+        .vertex = .{ .module = module, .entry_point = "vs" },
+        .fragment = .{ .module = module, .entry_point = "fs", .targets = &mask_targets },
+        .depth_stencil = .{ .format = .depth24_plus_stencil8, .stencil_front = mask_face, .stencil_back = mask_face },
+    });
+    defer mask_pipe.deinit();
+    const targets = [_]gpu.ColorTargetState{.{ .format = .rgba8_unorm }};
+    const read_face: gpu.StencilFaceState = .{ .compare = .not_equal }; // reference 0: passes where the stencil was incremented
+    const read_pipe = try h.device.createRenderPipeline(.{
+        .vertex = .{ .module = module, .entry_point = "vs" },
+        .fragment = .{ .module = module, .entry_point = "fs", .targets = &targets },
+        .depth_stencil = .{ .format = .depth24_plus_stencil8, .stencil_front = read_face, .stencil_back = read_face },
+    });
+    defer read_pipe.deinit();
+    const enc = try h.device.createCommandEncoder(null);
+    defer enc.deinit();
+    const attachments = [_]gpu.RenderPassColorAttachment{.clear(color_view, .{ .a = 1 })};
+    const pass = try enc.beginRenderPass(.{
+        .color_attachments = &attachments,
+        .depth_stencil = .{ .view = ds_view, .depth_store_op = .discard, .stencil_load_op = .clear, .stencil_store_op = .discard },
+    });
+    pass.setPipeline(mask_pipe);
+    pass.draw(3, 1, 0, 0);
+    pass.setPipeline(read_pipe);
+    pass.draw(3, 1, 0, 1);
+    pass.end();
+    pass.deinit();
+    try h.submitAndWait(enc);
+    const px = try h.readTexture(alloc, color);
+    defer alloc.free(px);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 255, 0, 255 }, &pixel(px, depth_size, 4, 28));
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 255 }, &pixel(px, depth_size, 28, 4));
+    try std.testing.expectEqual(@as(usize, 0), h.error_count);
+}
+
+test "depth-only attachment with stencil ops left at their defaults validates cleanly" {
+    var h: Headless = undefined;
+    try startHeadless(&h, .{});
+    defer h.deinit();
+    const size: gpu.Extent3D = .{ .width = depth_size, .height = depth_size };
+    inline for (.{ gpu.TextureFormat.depth32_float, gpu.TextureFormat.depth16_unorm, gpu.TextureFormat.depth24_plus }) |fmt| {
+        const depth = try h.device.createTexture(.{ .size = size, .format = fmt, .usage = .{ .render_attachment = true } });
+        defer depth.deinit();
+        const view = try depth.createView(.{});
+        defer view.deinit();
+        const module = try h.device.createShaderModule(.{ .wgsl = stencil_wgsl });
+        defer module.deinit();
+        const pipe = try h.device.createRenderPipeline(.{
+            .vertex = .{ .module = module, .entry_point = "vs" },
+            .depth_stencil = .{ .format = fmt, .depth_write_enabled = true, .depth_compare = .less },
+        });
+        defer pipe.deinit();
+        const enc = try h.device.createCommandEncoder(null);
+        defer enc.deinit();
+        const pass = try enc.beginRenderPass(.{ .color_attachments = &.{}, .depth_stencil = .{ .view = view } });
+        pass.setPipeline(pipe);
+        pass.draw(3, 1, 0, 0);
+        pass.end();
+        pass.deinit();
+        try h.submitAndWait(enc);
+        _ = h.device.poll(true);
+        h.instance.processEvents();
+        try std.testing.expectEqual(@as(usize, 0), h.error_count);
+    }
 }
