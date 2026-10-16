@@ -852,6 +852,45 @@ Host.prototype.mappedRange = function (buf, offset, size) {
 	return ptr;
 };
 
+// ---------------------------------------------------------------- app imports
+
+/**
+ * Creates the context handed to an app's `imports` function. `memory()` and `instance()` throw until `bind`
+ * is called with the instantiated module.
+ * @returns {{ctx: {memory(): WebAssembly.Memory, instance(): WebAssembly.Instance}, bind(instance: WebAssembly.Instance): void}}
+ */
+export function makeImportContext() {
+	let instance = null;
+	const need = () => {
+		if (!instance) throw new Error('wgz: the wasm module is not instantiated yet (memory()/instance() are usable only from inside an import call)');
+		return instance;
+	};
+	return {
+		ctx: { memory: () => need().exports.memory, instance: need },
+		bind(i) { instance = i; },
+	};
+}
+
+/**
+ * Merges an app's import functions into wgz's `env` imports.
+ * @param {object} wgzImports  wgz's own imports (not mutated).
+ * @param {((ctx: object) => object)|undefined} appImports  The app's `imports` option; undefined returns `wgzImports` as is.
+ * @param {object} ctx  Passed to `appImports`.
+ * @returns {object} A new object holding both sets.
+ * @throws {Error} If `appImports` is not a function or returns a non-object, a value is not a function, or a name collides with a wgz import.
+ */
+export function mergeImports(wgzImports, appImports, ctx) {
+	if (appImports === undefined || appImports === null) return wgzImports;
+	if (typeof appImports !== 'function') throw new Error('wgz: the imports option must be a function (ctx) => object');
+	const app = appImports(ctx);
+	if (!app || typeof app !== 'object') throw new Error('wgz: the imports function must return an object of functions');
+	const bad = Object.keys(app).filter((k) => typeof app[k] !== 'function');
+	if (bad.length) throw new Error(`wgz: app imports must be functions, not: ${bad.join(', ')}`);
+	const clash = Object.keys(app).filter((k) => Object.hasOwn(wgzImports, k));
+	if (clash.length) throw new Error(`wgz: app imports collide with wgz imports: ${clash.join(', ')}`);
+	return { ...wgzImports, ...app };
+}
+
 // ---------------------------------------------------------------- public API
 
 /**
@@ -866,8 +905,9 @@ Host.prototype.mappedRange = function (buf, offset, size) {
  * @param {string[]} [o.optionalFeatures]  Enabled when the adapter has them.
  * @param {(ms:number)=>void} [o.onFrame]  Called right after each `wgz_web_frame` on the same requestAnimationFrame (one loop for the app's JS-side pumps).
  * @param {object} [o.requiredLimits]
+ * @param {(ctx:{memory():WebAssembly.Memory, instance():WebAssembly.Instance})=>Object<string,Function>} [o.imports]  The app's own wasm imports, merged into the "env" module and called once before instantiation. `ctx.memory()` / `ctx.instance()` work inside the returned functions (including during the app's `init`) but throw before instantiation. A name that collides with a wgz import, or a non-function value, makes `start` throw before instantiating.
  * @param {boolean} [o.manualFrames]  No requestAnimationFrame loop: the host calls the wasm's own step export instead (tests, tooling); size changes are not applied.
- * @returns {Promise<{adapter, device, canvas, exports, object(handle:number):object|undefined, stop():void}>}  `object` resolves a wasm-side handle (e.g. a `wgz.gpu.Texture.handle`) to its JS WebGPU object, for hosts that fill resources from JS.
+ * @returns {Promise<{adapter, device, canvas, instance, memory, exports, object(handle:number):object|undefined, stop():void}>}  `object` resolves a wasm-side handle (e.g. a `wgz.gpu.Texture.handle`) to its JS WebGPU object, for hosts that fill resources from JS.
  */
 export async function start(o) {
 	const canvas = o.canvas;
@@ -894,7 +934,8 @@ export async function start(o) {
 	};
 	[canvas.width, canvas.height] = measure();
 
-	const imports = makeImports(h);
+	const importCtx = makeImportContext();
+	const imports = mergeImports(makeImports(h), o.imports, importCtx.ctx);
 	const res = o.wasm instanceof Response || (o.wasm && typeof o.wasm.then === 'function') || typeof o.wasm === 'string' || o.wasm instanceof URL
 		? (typeof o.wasm === 'string' || o.wasm instanceof URL ? fetch(o.wasm) : Promise.resolve(o.wasm))
 		: null;
@@ -910,6 +951,7 @@ export async function start(o) {
 		({ instance } = await WebAssembly.instantiate(o.wasm, { env: imports }));
 	}
 	h.bind(instance);
+	importCtx.bind(instance);
 	const x = instance.exports;
 
 	const ok = x.wgz_web_start(h.add(adapter), h.add(device), h.add(surface), canvas.width, canvas.height, dpr());
@@ -986,7 +1028,7 @@ export async function start(o) {
 	if (!o.manualFrames) raf = requestAnimationFrame(tick);
 
 	return {
-		adapter, device, canvas, exports: x, object: (hnd) => h.get(hnd),
+		adapter, device, canvas, instance, memory: instance.exports.memory, exports: x, object: (hnd) => h.get(hnd),
 		stop() { stopped = true; cancelAnimationFrame(raf); ro.disconnect(); for (const t of Object.keys(PHASES)) canvas.removeEventListener(t, onPointer); canvas.removeEventListener('wheel', onWheel); },
 	};
 }
