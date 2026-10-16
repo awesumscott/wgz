@@ -12,3 +12,6 @@
 {"op":"add","id":"01M51RSYHZR9QEEBB2KJZD5ZJQ","title":"W4: MSAA proven: headless 4x render with depth and a resolve target (native + test-windows), web shim path checked","body":"guitar-tutor's 3D view needs depth + MSAA. gpu.zig has sample_count/resolve_target and wgz.js marshals multisample.count and resolveTarget, but no test renders with sample_count > 1.","tags":[],"short":"01M51RSYH","ts":1792134675007}
 {"op":"in","task":"01M51RSYHZR9QEEBB2KJZD5ZJQ","arc":"01M51PQWHK3A34DN7T03FS3JZW","seq":3,"ts":1792134675022}
 {"op":"setState","id":"01M51RSYHZR9QEEBB2KJZD5ZJQ","state":"leased","holder":"lane-msaa","ts":1792134675090}
+{"op":"setState","id":"01M51RSYHZR9QEEBB2KJZD5ZJQ","state":"done","ts":1792135000003}
+{"op":"add","id":"01M51S3VYMGK8MRYFW4SPDY2BT","title":"Typed wrappers for depth/stencil state and the render-pass depth attachment (today raw c.WGPUDepthStencilState / c.WGPURenderPassDepthStencilAttachment)","body":"Seen in W4: MSAA+depth works, but pipelines and passes fill the raw webgpu.h structs (WGPUOptionalBool, @backingInt formats). guitar-tutor's 3D view will hit this first.","tags":[],"short":"01M51S3VY","ts":1792135000020}
+{"op":"setPriority","id":"01M51S3VYMGK8MRYFW4SPDY2BT","priority":60,"ts":1792135000027}
