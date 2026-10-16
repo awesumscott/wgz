@@ -231,6 +231,8 @@ pub const ChildWindow = struct {
     ime_on: bool = true,
     /// Window thread only: pairs up the UTF-16 units of `WM_CHAR`.
     utf16: input.Utf16Assembler = .{},
+    /// Window thread only: keys currently down, released with `up` events when focus is lost.
+    held: input.HeldKeys = .{},
 
     /// Creates the child inside `parent` (and shows it).
     pub fn create(alloc: std.mem.Allocator, parent: HWND, opts: ChildOptions) (Error || std.mem.Allocator.Error)!*ChildWindow {
@@ -360,13 +362,15 @@ pub const ChildWindow = struct {
             ext = mapped >> 8 == 0xE0 or input.isExtendedVirtualKey(@truncate(wparam));
         }
         if (input.isFakeShift(scan, ext)) return;
-        _ = self.input.push(.{ .key = .{
+        const ev: input.KeyEvent = .{
             .key = input.keyFromScan(scan, ext),
             .phase = phase,
             .repeat = input.isRepeat(phase, lparam),
             .mods = currentMods(),
             .time_ms = @bitCast(GetMessageTime()),
-        } });
+        };
+        self.held.track(ev);
+        _ = self.input.push(.{ .key = ev });
     }
 
     fn onChar(self: *ChildWindow, wparam: WPARAM) void {
@@ -493,6 +497,12 @@ fn childProc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) callconv(.win
             // Alt+F4, the system menu and menu accelerators still need the default handling.
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         },
+        input.wm.syschar => {
+            // Alt+letter is a shortcut, not text; swallowing it also stops the menu-mnemonic beep. Alt+Space opens the system menu.
+            if (wparam == ' ') return DefWindowProcW(hwnd, msg, wparam, lparam);
+            return 0;
+        },
+        input.wm.sysdeadchar => return 0,
         input.wm.char => {
             self.onChar(wparam);
             return 0;
@@ -504,6 +514,8 @@ fn childProc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) callconv(.win
         },
         input.wm.killfocus => {
             self.utf16 = .{};
+            // Keys held while focus leaves would never see their release: report it now, before the focus event.
+            while (self.held.drain()) |k| _ = self.input.push(.{ .key = .{ .key = k, .phase = .up, .mods = ChildWindow.currentMods(), .time_ms = @bitCast(GetMessageTime()) } });
             _ = self.input.push(.{ .focus = false });
             return 0;
         },

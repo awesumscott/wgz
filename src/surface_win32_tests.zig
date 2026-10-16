@@ -14,6 +14,8 @@ const WM_KEYUP = input.wm.keyup;
 const WM_SYSKEYDOWN = input.wm.syskeydown;
 const WM_SYSKEYUP = input.wm.syskeyup;
 const WM_CHAR = input.wm.char;
+const WM_SYSCHAR = input.wm.syschar;
+const WM_SYSDEADCHAR = input.wm.sysdeadchar;
 const WM_SETFOCUS = input.wm.setfocus;
 const WM_KILLFOCUS = input.wm.killfocus;
 
@@ -344,4 +346,49 @@ test "focus: a pointer going down takes keyboard focus" {
         else => {},
     };
     try std.testing.expect(saw_down);
+}
+
+test "text: Alt+letter (WM_SYSCHAR, WM_SYSDEADCHAR) is swallowed and never text" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    const alt: isize = keyLParam(0x1E, false, false, false) | (1 << 29);
+    try std.testing.expectEqual(@as(isize, 0), SendMessageW(rig.child.hwnd, WM_SYSCHAR, 'a', alt));
+    try std.testing.expectEqual(@as(isize, 0), SendMessageW(rig.child.hwnd, WM_SYSDEADCHAR, '`', alt));
+    try rig.expectEmpty();
+    rig.child.setTextInput(true, .{});
+    try std.testing.expectEqual(@as(isize, 0), SendMessageW(rig.child.hwnd, WM_SYSCHAR, 'a', alt));
+    try rig.expectEmpty();
+    rig.child.setTextInput(false, .{});
+}
+
+test "focus: keys still down when focus is lost are released before the focus event" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    rig.send(WM_KEYDOWN, 0x10, keyLParam(0x2A, false, false, false));
+    rig.send(WM_KEYDOWN, 'A', keyLParam(0x1E, false, false, false));
+    rig.send(WM_KEYDOWN, 'A', keyLParam(0x1E, false, true, false)); // auto-repeat
+    rig.send(WM_KEYDOWN, 'B', keyLParam(0x30, false, false, false));
+    rig.send(WM_KEYUP, 'B', keyLParam(0x30, false, true, true));
+    rig.drain();
+    rig.send(WM_KEYDOWN, 'A', keyLParam(0x1E, false, false, false));
+    rig.send(WM_KEYDOWN, 0x10, keyLParam(0x2A, false, false, false));
+    while (rig.child.input.pop()) |_| {}
+    rig.send(WM_KILLFOCUS, 0, 0);
+    var k = try rig.popKey();
+    try std.testing.expect(k.key == .a and k.phase == .up and !k.repeat);
+    k = try rig.popKey();
+    try std.testing.expect(k.key == .shift_left and k.phase == .up);
+    try std.testing.expect(!(try rig.popFocus()));
+    try rig.expectEmpty();
+    // Nothing is left down: a second loss reports only the focus event.
+    rig.send(WM_KILLFOCUS, 0, 0);
+    try std.testing.expect(!(try rig.popFocus()));
+    // A key released normally is not released again.
+    rig.send(WM_KEYDOWN, 'C', keyLParam(0x2E, false, false, false));
+    rig.send(WM_KEYUP, 'C', keyLParam(0x2E, false, true, true));
+    _ = try rig.popKey();
+    _ = try rig.popKey();
+    rig.send(WM_KILLFOCUS, 0, 0);
+    try std.testing.expect(!(try rig.popFocus()));
+    try rig.expectEmpty();
 }

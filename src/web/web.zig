@@ -236,8 +236,14 @@ export fn wgz_web_resize(width: u32, height: u32, dpr: f64) void {
     push(.{ .resize = .{ .width = width, .height = height, .device_pixel_ratio = dpr } });
 }
 
+var held: input.HeldKeys = .{};
+var last_key: input.KeyEvent = .{ .key = .unidentified, .phase = .up };
+
 export fn wgz_web_key(ordinal: u32, down: u32, repeat: u32, mods: u32, time_ms: f64) void {
-    push(.{ .key = input.keyEventFromWeb(ordinal, down != 0, repeat != 0, mods, time_ms) });
+    const ev = input.keyEventFromWeb(ordinal, down != 0, repeat != 0, mods, time_ms);
+    held.track(ev);
+    last_key = ev;
+    push(.{ .key = ev });
 }
 
 export fn wgz_web_text(codepoint: u32) void {
@@ -245,6 +251,8 @@ export fn wgz_web_text(codepoint: u32) void {
 }
 
 export fn wgz_web_focus(focused: u32) void {
+    // Keys held while focus leaves would never see their keyup: release them first, with the latest known modifiers and time.
+    if (focused == 0) while (held.drain()) |k| push(.{ .key = .{ .key = k, .phase = .up, .mods = last_key.mods, .time_ms = last_key.time_ms } });
     push(.{ .focus = focused != 0 });
 }
 

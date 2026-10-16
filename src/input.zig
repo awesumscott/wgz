@@ -193,7 +193,8 @@ pub const Mods = packed struct(u8) {
     _pad: u3 = 0,
 };
 
-/// One key transition. `repeat` is true for the auto-repeats of a held key (always false for `up`).
+/// One key transition. `repeat` is true for the auto-repeats of a held key (always false for `up`). Losing focus (`InputEvent.focus`
+/// false) is preceded by an `up` for every key still down.
 pub const KeyEvent = struct {
     key: Key,
     phase: KeyPhase,
@@ -201,6 +202,46 @@ pub const KeyEvent = struct {
     mods: Mods = .{},
     /// Platform timestamp in milliseconds.
     time_ms: u32 = 0,
+};
+
+/// The keys currently down, built from the key events a backend emits so focus loss can release them.
+/// `.unidentified` is not tracked.
+pub const HeldKeys = struct {
+    bits: [2]u64 = .{ 0, 0 },
+
+    fn slot(key: Key) struct { usize, u6 } {
+        const n = @backingInt(key);
+        return .{ n >> 6, @intCast(n & 63) };
+    }
+
+    /// Records a key going down.
+    pub fn press(self: *HeldKeys, key: Key) void {
+        if (key == .unidentified) return;
+        const s = slot(key);
+        self.bits[s[0]] |= @as(u64, 1) << s[1];
+    }
+
+    /// Records a key coming up.
+    pub fn release(self: *HeldKeys, key: Key) void {
+        const s = slot(key);
+        self.bits[s[0]] &= ~(@as(u64, 1) << s[1]);
+    }
+
+    /// Applies a key event: `down` presses, `up` releases.
+    pub fn track(self: *HeldKeys, ev: KeyEvent) void {
+        if (ev.phase == .down) self.press(ev.key) else self.release(ev.key);
+    }
+
+    /// Removes and returns one held key (lowest ordinal first), or null when none is down. Call until null on focus loss.
+    pub fn drain(self: *HeldKeys) ?Key {
+        for (&self.bits, 0..) |*w, i| {
+            if (w.* == 0) continue;
+            const b: u6 = @intCast(@ctz(w.*));
+            w.* &= w.* - 1;
+            return @fromBackingInt(@intCast(i * 64 + b));
+        }
+        return null;
+    }
 };
 
 /// Caret box in physical pixels relative to the surface's client origin; where the IME places its candidate window.
@@ -221,7 +262,8 @@ pub const InputEvent = union(enum) {
     /// One committed Unicode codepoint, delivered only while text input is on (`setTextInput`). Never a
     /// control character (below 0x20, 0x7F, 0x80-0x9F) or a surrogate.
     text: u21,
-    /// The surface gained (true) or lost (false) keyboard focus. Held keys are not released on loss, so clear key state on false.
+    /// The surface gained (true) or lost (false) keyboard focus. Before a `false`, an `up` key event is delivered for every
+    /// key still down, so after `focus == false` no key is down.
     focus: bool,
 };
 
@@ -261,6 +303,8 @@ pub const wm = struct {
     pub const syskeyup = 0x0105;
     pub const setfocus = 0x0007;
     pub const killfocus = 0x0008;
+    pub const syschar = 0x0106;
+    pub const sysdeadchar = 0x0107;
 };
 
 /// POINTER_INPUT_TYPE to `PointerKind`.
@@ -698,4 +742,24 @@ test "timeFromWeb wraps like a 32-bit tick count and rejects garbage" {
     try T.expectEqual(@as(u32, 0), timeFromWeb(-1));
     try T.expectEqual(@as(u32, 0), timeFromWeb(std.math.nan(f64)));
     try T.expectEqual(@as(u32, 0), timeFromWeb(std.math.inf(f64)));
+}
+
+test "HeldKeys tracks presses and releases and drains what is left" {
+    const T = std.testing;
+    var h: HeldKeys = .{};
+    try T.expectEqual(@as(?Key, null), h.drain());
+    h.press(.shift_left);
+    h.press(.a);
+    h.press(.a);
+    h.press(.numpad_equal); // highest ordinal, second word
+    h.press(.unidentified);
+    h.track(.{ .key = .b, .phase = .down });
+    h.track(.{ .key = .b, .phase = .up });
+    h.release(.shift_left);
+    h.release(.z); // never pressed
+    try T.expectEqual(@as(?Key, .a), h.drain());
+    try T.expectEqual(@as(?Key, .numpad_equal), h.drain());
+    try T.expectEqual(@as(?Key, null), h.drain());
+    h.press(.a);
+    try T.expectEqual(@as(?Key, .a), h.drain());
 }
