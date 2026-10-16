@@ -6,3 +6,5 @@
 {"op":"in","task":"01M51PQWJBGW8JBS6YKHYQJ2PF","arc":"01M51PQWHK3A34DN7T03FS3JZW","seq":1,"ts":1792132510289}
 {"op":"add","id":"01M51PQWJSHP8RG7ZHM5WVPF0G","title":"W3: keyboard and text input (Key/KeyEvent/Mods, text u21, focus) on Win32 and web, setTextInput(enabled, rect)","body":"Contract: ~/dev/sketches/guitar-tutor/docs/wgz-response.md (W3). Win32: WM_KEYDOWN/UP/SYSKEY*, WM_CHAR with surrogate pairs, WM_SETFOCUS/KILLFOCUS, SetFocus on pointer down, HostWindow forwards focus; key mapping from scan code + extended flag as pure tested functions in input.zig. Web: tabindex canvas keys, hidden textarea for text (input/compositionend), web.Event gains key/text/focus with the shared input types.","tags":[],"short":"01M51PQWJS","ts":1792132510297}
 {"op":"in","task":"01M51PQWJSHP8RG7ZHM5WVPF0G","arc":"01M51PQWHK3A34DN7T03FS3JZW","seq":2,"ts":1792132510303}
+{"op":"setState","id":"01M51PQWJBGW8JBS6YKHYQJ2PF","state":"done","ts":1792132780464}
+{"op":"setState","id":"01M51PQWJSHP8RG7ZHM5WVPF0G","state":"leased","holder":"lane-keys","ts":1792132780476}

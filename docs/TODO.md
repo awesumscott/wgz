@@ -7,15 +7,7 @@
 
 ## guitar-tutor support  (01M51PQWH)
 
-- [ ] `01M51PQWJ` (seq 1) W1: app-supplied JS imports in start() (imports(ctx) option, returns instance + memory)
-
-  <details><summary>Contract: ~/dev/sketches/guitar-tutor/docs/wgz-response.md (W1).…</summary>
-
-  Contract: ~/dev/sketches/guitar-tutor/docs/wgz-response.md (W1). Building in lane-imports.
-
-  </details>
-
-- [ ] `01M51PQWJS` (seq 2) W3: keyboard and text input (Key/KeyEvent/Mods, text u21, focus) on Win32 and web, setTextInput(enabled, rect)
+- [c] `01M51PQWJS` (seq 2) W3: keyboard and text input (Key/KeyEvent/Mods, text u21, focus) on Win32 and web, setTextInput(enabled, rect)
 
   <details><summary>Contract: ~/dev/sketches/guitar-tutor/docs/wgz-response.md (W3). Win32:…</summary>
 
