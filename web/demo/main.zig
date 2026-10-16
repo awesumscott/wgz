@@ -207,6 +207,7 @@ fn selfTest(device: gpu.Device) !void {
 
     readback.mapAsync(.{ .read = true }, 0, n * 4, onComputeMapped, null);
     tex_readback.mapAsync(.{ .read = true }, 0, 512, onTexMapped, null);
+    try selfTestMsaa(device);
 }
 
 fn onComputeMapped(status: gpu.MapStatus, _: ?*anyopaque) void {
@@ -235,4 +236,89 @@ fn onTexMapped(status: gpu.MapStatus, _: ?*anyopaque) void {
     const ok = std.mem.eql(u8, out[0..8], &.{ 1, 2, 3, 4, 5, 6, 7, 8 }) and std.mem.eql(u8, out[256..264], &.{ 9, 10, 11, 12, 13, 14, 15, 16 });
     tex_readback.unmap();
     if (ok) std.log.info("selftest writeTexture + copyTextureToBuffer: OK", .{}) else std.log.err("selftest texture FAILED", .{});
+}
+
+// ---------------------------------------------------------------- MSAA self test
+
+const msaa_shader =
+    \\struct VO { @builtin(position) pos: vec4f, @location(0) color: vec4f }
+    \\@vertex fn vs(@builtin(vertex_index) i: u32, @builtin(instance_index) inst: u32) -> VO {
+    \\  var near = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(-1.0, 1.0));
+    \\  var far = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+    \\  var o: VO;
+    \\  if (inst == 0u) { o.pos = vec4f(near[i], 0.3, 1.0); o.color = vec4f(1.0, 0.0, 0.0, 1.0); }
+    \\  else { o.pos = vec4f(far[i], 0.7, 1.0); o.color = vec4f(0.0, 0.0, 1.0, 1.0); }
+    \\  return o;
+    \\}
+    \\@fragment fn fs(v: VO) -> @location(0) vec4f { return v.color; }
+;
+
+const msaa_size = 16;
+var msaa_readback: gpu.Buffer = undefined;
+
+/// Renders a near red and a far blue triangle into 4x MSAA colour + depth32float, resolves into a 1x texture and reads it back.
+fn selfTestMsaa(device: gpu.Device) !void {
+    const size: gpu.Extent3D = .{ .width = msaa_size, .height = msaa_size };
+    const color = try device.createTexture(.{ .size = size, .format = .rgba8_unorm, .usage = .{ .render_attachment = true }, .sample_count = 4 });
+    defer color.deinit();
+    const color_view = try color.createView(.{});
+    defer color_view.deinit();
+    const depth = try device.createTexture(.{ .size = size, .format = .depth32_float, .usage = .{ .render_attachment = true }, .sample_count = 4 });
+    defer depth.deinit();
+    const depth_view = try depth.createView(.{});
+    defer depth_view.deinit();
+    const resolved = try device.createTexture(.{ .size = size, .format = .rgba8_unorm, .usage = .{ .render_attachment = true, .copy_src = true } });
+    defer resolved.deinit();
+    const resolve_view = try resolved.createView(.{});
+    defer resolve_view.deinit();
+
+    const module = try device.createShaderModule(.{ .wgsl = msaa_shader });
+    defer module.deinit();
+    const targets = [_]gpu.ColorTargetState{.{ .format = .rgba8_unorm }};
+    const ds: gpu.c.WGPUDepthStencilState = .{ .format = @backingInt(gpu.TextureFormat.depth32_float), .depthWriteEnabled = gpu.c.WGPUOptionalBool_True, .depthCompare = gpu.c.WGPUCompareFunction_Less };
+    const pipe = try device.createRenderPipeline(.{
+        .vertex = .{ .module = module, .entry_point = "vs" },
+        .fragment = .{ .module = module, .entry_point = "fs", .targets = &targets },
+        .depth_stencil = &ds,
+        .sample_count = 4,
+    });
+    defer pipe.deinit();
+
+    msaa_readback = try device.createBuffer(.{ .size = 256 * msaa_size, .usage = .{ .map_read = true, .copy_dst = true } });
+    const enc = try device.createCommandEncoder(null);
+    defer enc.deinit();
+    var attachment = gpu.RenderPassColorAttachment.clear(color_view, .{ .a = 1 });
+    attachment.resolve_target = resolve_view.handle;
+    attachment.store_op = .discard;
+    const attachments = [_]gpu.RenderPassColorAttachment{attachment};
+    const dsa: gpu.c.WGPURenderPassDepthStencilAttachment = .{ .view = depth_view.handle, .depthLoadOp = gpu.c.WGPULoadOp_Clear, .depthStoreOp = gpu.c.WGPUStoreOp_Discard, .depthClearValue = 1.0 };
+    const pass = try enc.beginRenderPass(.{ .color_attachments = &attachments, .depth_stencil = &dsa });
+    pass.setPipeline(pipe);
+    pass.draw(3, 1, 0, 0);
+    pass.draw(3, 1, 0, 1);
+    pass.end();
+    pass.deinit();
+    enc.copyTextureToBuffer(.{ .texture = resolved }, msaa_readback, .{ .bytes_per_row = 256, .rows_per_image = msaa_size }, size);
+    const cb = try enc.finish();
+    defer cb.deinit();
+    state.queue.submit(&.{cb});
+    msaa_readback.mapAsync(.{ .read = true }, 0, 256 * msaa_size, onMsaaMapped, null);
+}
+
+fn onMsaaMapped(status: gpu.MapStatus, _: ?*anyopaque) void {
+    if (status != .success) {
+        std.log.err("selftest msaa: map failed ({s})", .{@tagName(status)});
+        return;
+    }
+    const out = msaa_readback.mappedRange(u8, 0, 256 * msaa_size) orelse return;
+    const lower_left = out[13 * 256 + 2 * 4 ..][0..4];
+    const upper_right = out[2 * 256 + 13 * 4 ..][0..4];
+    var blended: usize = 0;
+    for (0..msaa_size) |i| {
+        const p = out[i * 256 + i * 4 ..][0..4];
+        if (p[0] > 0 and p[0] < 255 and p[2] > 0 and p[2] < 255) blended += 1;
+    }
+    const ok = std.mem.eql(u8, lower_left, &.{ 255, 0, 0, 255 }) and std.mem.eql(u8, upper_right, &.{ 0, 0, 255, 255 }) and blended > 0;
+    msaa_readback.unmap();
+    if (ok) std.log.info("selftest msaa 4x + depth + resolve: OK", .{}) else std.log.err("selftest msaa FAILED (blended {d})", .{blended});
 }
