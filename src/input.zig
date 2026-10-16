@@ -1,6 +1,7 @@
-//! Platform-neutral pointer input: the event types a window backend forwards and the thread-safe
-//! queue the host or engine drains. Also holds the pure numeric mappings from Win32 constants, kept
-//! here (not in the Windows-only file) so they are unit-tested on every host.
+//! Platform-neutral input: the pointer and keyboard event types a window backend forwards and the
+//! thread-safe queue the host or engine drains. Also holds the pure numeric mappings from Win32
+//! constants (and the text helpers shared with the web host), kept here (not in the Windows-only
+//! file) so they are unit-tested on every host.
 const std = @import("std");
 const sync = @import("sync.zig");
 
@@ -63,11 +64,165 @@ pub const Metrics = struct {
     }
 };
 
+/// Physical key, named after the DOM `KeyboardEvent.code` values (layout-independent: `.a` is the key at
+/// the QWERTY "A" position whatever it types). Typed characters come only from `InputEvent.text`.
+/// The declaration order is the ordinal the web shim's table (`web/wgz.js`) uses; a test keeps the two in sync.
+pub const Key = enum(u8) {
+    unidentified,
+    a,
+    b,
+    c,
+    d,
+    e,
+    f,
+    g,
+    h,
+    i,
+    j,
+    k,
+    l,
+    m,
+    n,
+    o,
+    p,
+    q,
+    r,
+    s,
+    t,
+    u,
+    v,
+    w,
+    x,
+    y,
+    z,
+    digit0,
+    digit1,
+    digit2,
+    digit3,
+    digit4,
+    digit5,
+    digit6,
+    digit7,
+    digit8,
+    digit9,
+    f1,
+    f2,
+    f3,
+    f4,
+    f5,
+    f6,
+    f7,
+    f8,
+    f9,
+    f10,
+    f11,
+    f12,
+    enter,
+    escape,
+    backspace,
+    tab,
+    space,
+    minus,
+    equal,
+    bracket_left,
+    bracket_right,
+    backslash,
+    semicolon,
+    quote,
+    backquote,
+    comma,
+    period,
+    slash,
+    intl_backslash,
+    arrow_left,
+    arrow_right,
+    arrow_up,
+    arrow_down,
+    home,
+    end,
+    page_up,
+    page_down,
+    insert,
+    delete,
+    shift_left,
+    shift_right,
+    control_left,
+    control_right,
+    alt_left,
+    alt_right,
+    meta_left,
+    meta_right,
+    context_menu,
+    caps_lock,
+    num_lock,
+    scroll_lock,
+    pause,
+    print_screen,
+    numpad0,
+    numpad1,
+    numpad2,
+    numpad3,
+    numpad4,
+    numpad5,
+    numpad6,
+    numpad7,
+    numpad8,
+    numpad9,
+    numpad_add,
+    numpad_subtract,
+    numpad_multiply,
+    numpad_divide,
+    numpad_decimal,
+    numpad_enter,
+    numpad_equal,
+};
+
+/// Key went down or came up.
+pub const KeyPhase = enum(u8) { down, up };
+
+/// Modifier state at the time of a key event (after the event, so pressing Shift reports `shift`).
+/// On Windows AltGr arrives as `ctrl` + `alt` (the system synthesises a left Ctrl for it).
+pub const Mods = packed struct(u8) {
+    shift: bool = false,
+    ctrl: bool = false,
+    alt: bool = false,
+    /// Windows key / Command / Meta.
+    super: bool = false,
+    /// Caps Lock is toggled on.
+    caps: bool = false,
+    _pad: u3 = 0,
+};
+
+/// One key transition. `repeat` is true for the auto-repeats of a held key (always false for `up`).
+pub const KeyEvent = struct {
+    key: Key,
+    phase: KeyPhase,
+    repeat: bool = false,
+    mods: Mods = .{},
+    /// Platform timestamp in milliseconds.
+    time_ms: u32 = 0,
+};
+
+/// Caret box in physical pixels relative to the surface's client origin; where the IME places its candidate window.
+pub const Rect = struct {
+    x: f32 = 0,
+    y: f32 = 0,
+    width: f32 = 0,
+    height: f32 = 0,
+};
+
 /// Everything a window backend forwards.
 pub const InputEvent = union(enum) {
     pointer: PointerEvent,
     /// Client size or DPI changed.
     metrics: Metrics,
+    /// Physical key transition; delivered whenever the surface has keyboard focus.
+    key: KeyEvent,
+    /// One committed Unicode codepoint, delivered only while text input is on (`setTextInput`). Never a
+    /// control character (below 0x20, 0x7F, 0x80-0x9F) or a surrogate.
+    text: u21,
+    /// The surface gained (true) or lost (false) keyboard focus. Held keys are not released on loss, so clear key state on false.
+    focus: bool,
 };
 
 /// Thread-safe input queue: the window thread pushes, the host or engine drains.
@@ -99,6 +254,13 @@ pub const wm = struct {
     pub const pointercapturechanged = 0x024C;
     pub const pointerwheel = 0x024E;
     pub const pointerhwheel = 0x024F;
+    pub const keydown = 0x0100;
+    pub const keyup = 0x0101;
+    pub const char = 0x0102;
+    pub const syskeydown = 0x0104;
+    pub const syskeyup = 0x0105;
+    pub const setfocus = 0x0007;
+    pub const killfocus = 0x0008;
 };
 
 /// POINTER_INPUT_TYPE to `PointerKind`.
@@ -165,6 +327,130 @@ pub fn phaseFromPointerMessage(msg: u32) ?PointerPhase {
     };
 }
 
+// ---------------------------------------------------------------- keyboard mappings
+
+const Pair = struct { u8, Key };
+
+fn scanTable(comptime pairs: []const Pair) [256]Key {
+    var t: [256]Key = @splat(.unidentified);
+    for (pairs) |p| t[p[0]] = p[1];
+    return t;
+}
+
+/// Set-1 make codes where the extended flag is clear. The QWERTY rows, digits and F1-F10 are contiguous runs.
+const scan_base = blk: {
+    var pairs: []const Pair = &.{
+        .{ 0x01, .escape },         .{ 0x0C, .minus },          .{ 0x0D, .equal },           .{ 0x0E, .backspace },
+        .{ 0x0F, .tab },            .{ 0x1A, .bracket_left },   .{ 0x1B, .bracket_right },   .{ 0x1C, .enter },
+        .{ 0x1D, .control_left },   .{ 0x27, .semicolon },      .{ 0x28, .quote },           .{ 0x29, .backquote },
+        .{ 0x2A, .shift_left },     .{ 0x2B, .backslash },      .{ 0x33, .comma },           .{ 0x34, .period },
+        .{ 0x35, .slash },          .{ 0x36, .shift_right },    .{ 0x37, .numpad_multiply }, .{ 0x38, .alt_left },
+        .{ 0x39, .space },          .{ 0x3A, .caps_lock },      .{ 0x45, .pause },           .{ 0x46, .scroll_lock },
+        .{ 0x47, .numpad7 },        .{ 0x48, .numpad8 },        .{ 0x49, .numpad9 },         .{ 0x4A, .numpad_subtract },
+        .{ 0x4B, .numpad4 },        .{ 0x4C, .numpad5 },        .{ 0x4D, .numpad6 },         .{ 0x4E, .numpad_add },
+        .{ 0x4F, .numpad1 },        .{ 0x50, .numpad2 },        .{ 0x51, .numpad3 },         .{ 0x52, .numpad0 },
+        .{ 0x53, .numpad_decimal }, .{ 0x56, .intl_backslash }, .{ 0x57, .f11 },             .{ 0x58, .f12 },
+        .{ 0x59, .numpad_equal },
+    };
+    const runs = [_]struct { u8, []const Key }{
+        .{ 0x02, &.{ .digit1, .digit2, .digit3, .digit4, .digit5, .digit6, .digit7, .digit8, .digit9, .digit0 } },
+        .{ 0x10, &.{ .q, .w, .e, .r, .t, .y, .u, .i, .o, .p } },
+        .{ 0x1E, &.{ .a, .s, .d, .f, .g, .h, .j, .k, .l } },
+        .{ 0x2C, &.{ .z, .x, .c, .v, .b, .n, .m } },
+        .{ 0x3B, &.{ .f1, .f2, .f3, .f4, .f5, .f6, .f7, .f8, .f9, .f10 } },
+    };
+    for (runs) |run| for (run[1], 0..) |k, i| {
+        pairs = pairs ++ &[_]Pair{.{ run[0] + i, k }};
+    };
+    break :blk scanTable(pairs);
+};
+
+/// Set-1 make codes with the extended flag (0xE0 prefix): the navigation cluster, right-hand modifiers and the numpad's Enter and Divide.
+const scan_extended = scanTable(&.{
+    .{ 0x1C, .numpad_enter }, .{ 0x1D, .control_right }, .{ 0x35, .numpad_divide }, .{ 0x37, .print_screen },
+    .{ 0x38, .alt_right },    .{ 0x45, .num_lock },      .{ 0x47, .home },          .{ 0x48, .arrow_up },
+    .{ 0x49, .page_up },      .{ 0x4B, .arrow_left },    .{ 0x4D, .arrow_right },   .{ 0x4F, .end },
+    .{ 0x50, .arrow_down },   .{ 0x51, .page_down },     .{ 0x52, .insert },        .{ 0x53, .delete },
+    .{ 0x5B, .meta_left },    .{ 0x5C, .meta_right },    .{ 0x5D, .context_menu },
+});
+
+/// Key for a Win32 key message's scan code (lParam bits 16-23, set-1 make code) and extended-key flag (bit 24).
+/// Layout-independent, unlike the virtual-key code. Unknown scan codes give `.unidentified`.
+pub fn keyFromScan(scan: u8, extended: bool) Key {
+    return if (extended) scan_extended[scan] else scan_base[scan];
+}
+
+/// The scan code (bits 16-23) of a key message's lParam.
+pub fn scanFromLParam(lparam: isize) u8 {
+    return @truncate(@as(usize, @bitCast(lparam)) >> 16);
+}
+
+/// The extended-key flag (bit 24) of a key message's lParam.
+pub fn extendedFromLParam(lparam: isize) bool {
+    return (@as(usize, @bitCast(lparam)) >> 24) & 1 != 0;
+}
+
+/// True for the fake Shift that Windows injects around extended navigation keys while Shift or Num Lock is
+/// active (scan 0x2A / 0x36 with the extended flag); wgz drops those.
+pub fn isFakeShift(scan: u8, extended: bool) bool {
+    return extended and (scan == 0x2A or scan == 0x36);
+}
+
+/// Phase of a WM_KEYDOWN/WM_SYSKEYDOWN/WM_KEYUP/WM_SYSKEYUP message, or null for other messages.
+pub fn phaseFromKeyMessage(msg: u32) ?KeyPhase {
+    return switch (msg) {
+        wm.keydown, wm.syskeydown => .down,
+        wm.keyup, wm.syskeyup => .up,
+        else => null,
+    };
+}
+
+/// True when a key-down message is an auto-repeat (lParam bit 30, the previous key state). Always false for key-up.
+pub fn isRepeat(phase: KeyPhase, lparam: isize) bool {
+    return phase == .down and (@as(usize, @bitCast(lparam)) >> 30) & 1 != 0;
+}
+
+/// Key for a message that carries no scan code (injected input): `mapped` is `MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX)`,
+/// scan in the low byte and 0xE0 in the high byte for extended keys.
+pub fn keyFromMappedScan(mapped: u32) Key {
+    return keyFromScan(@truncate(mapped), mapped >> 8 == 0xE0);
+}
+
+/// Key for an ordinal of `Key` (what the web shim passes), or `.unidentified` when out of range.
+pub fn keyFromOrdinal(n: u32) Key {
+    return std.enums.fromInt(Key, n) orelse .unidentified;
+}
+
+// ---------------------------------------------------------------- text
+
+/// True for the codepoints that may reach `InputEvent.text`: Unicode scalar values that are not
+/// control characters (below 0x20, 0x7F, 0x80-0x9F).
+pub fn isTextCodepoint(cp: u32) bool {
+    if (cp < 0x20 or (cp >= 0x7F and cp <= 0x9F)) return false;
+    return cp <= 0x10FFFF and !(cp >= 0xD800 and cp <= 0xDFFF);
+}
+
+/// Assembles UTF-16 code units (WM_CHAR delivers one at a time) into codepoints. Unpaired surrogates are dropped.
+pub const Utf16Assembler = struct {
+    high: u16 = 0,
+
+    /// Feeds one code unit; returns the completed codepoint, or null while a pair is half-seen or the unit was dropped.
+    /// A high surrogate not followed by a low one is dropped, and the follower is then processed normally.
+    pub fn push(self: *Utf16Assembler, unit: u16) ?u21 {
+        const pending = self.high;
+        self.high = 0;
+        if (unit >= 0xD800 and unit <= 0xDBFF) {
+            self.high = unit;
+            return null;
+        }
+        if (unit >= 0xDC00 and unit <= 0xDFFF) {
+            if (pending == 0) return null;
+            return 0x10000 + ((@as(u21, pending) - 0xD800) << 10) + (unit - 0xDC00);
+        }
+        return unit;
+    }
+};
+
 test "pointer flag and change mappings" {
     try std.testing.expectEqual(PointerKind.touch, kindFromWin(2));
     try std.testing.expectEqual(PointerKind.mouse, kindFromWin(4));
@@ -184,4 +470,175 @@ test "pointer flag and change mappings" {
 test "metrics scale" {
     const m: Metrics = .{ .width = 10, .height = 10, .dpi = 144 };
     try std.testing.expectEqual(@as(f32, 1.5), m.scale());
+}
+
+test "keyFromScan: main block, rows and function keys" {
+    const T = std.testing;
+    try T.expectEqual(Key.escape, keyFromScan(0x01, false));
+    try T.expectEqual(Key.digit1, keyFromScan(0x02, false));
+    try T.expectEqual(Key.digit0, keyFromScan(0x0B, false));
+    try T.expectEqual(Key.q, keyFromScan(0x10, false));
+    try T.expectEqual(Key.a, keyFromScan(0x1E, false));
+    try T.expectEqual(Key.z, keyFromScan(0x2C, false));
+    try T.expectEqual(Key.m, keyFromScan(0x32, false));
+    try T.expectEqual(Key.f1, keyFromScan(0x3B, false));
+    try T.expectEqual(Key.f10, keyFromScan(0x44, false));
+    try T.expectEqual(Key.f11, keyFromScan(0x57, false));
+    try T.expectEqual(Key.f12, keyFromScan(0x58, false));
+    try T.expectEqual(Key.space, keyFromScan(0x39, false));
+    try T.expectEqual(Key.backslash, keyFromScan(0x2B, false));
+    try T.expectEqual(Key.intl_backslash, keyFromScan(0x56, false));
+    try T.expectEqual(Key.shift_left, keyFromScan(0x2A, false));
+    try T.expectEqual(Key.shift_right, keyFromScan(0x36, false));
+    try T.expectEqual(Key.control_left, keyFromScan(0x1D, false));
+    try T.expectEqual(Key.alt_left, keyFromScan(0x38, false));
+    try T.expectEqual(Key.caps_lock, keyFromScan(0x3A, false));
+}
+
+test "keyFromScan: extended flag separates the navigation cluster from the numpad" {
+    const T = std.testing;
+    const pairs = [_]struct { u8, Key, Key }{
+        .{ 0x47, .numpad7, .home },
+        .{ 0x48, .numpad8, .arrow_up },
+        .{ 0x49, .numpad9, .page_up },
+        .{ 0x4B, .numpad4, .arrow_left },
+        .{ 0x4D, .numpad6, .arrow_right },
+        .{ 0x4F, .numpad1, .end },
+        .{ 0x50, .numpad2, .arrow_down },
+        .{ 0x51, .numpad3, .page_down },
+        .{ 0x52, .numpad0, .insert },
+        .{ 0x53, .numpad_decimal, .delete },
+        .{ 0x1C, .enter, .numpad_enter },
+        .{ 0x35, .slash, .numpad_divide },
+        .{ 0x1D, .control_left, .control_right },
+        .{ 0x38, .alt_left, .alt_right },
+        .{ 0x37, .numpad_multiply, .print_screen },
+        .{ 0x45, .pause, .num_lock },
+    };
+    for (pairs) |p| {
+        try T.expectEqual(p[1], keyFromScan(p[0], false));
+        try T.expectEqual(p[2], keyFromScan(p[0], true));
+    }
+    try T.expectEqual(Key.numpad5, keyFromScan(0x4C, false));
+    try T.expectEqual(Key.numpad_add, keyFromScan(0x4E, false));
+    try T.expectEqual(Key.numpad_subtract, keyFromScan(0x4A, false));
+    try T.expectEqual(Key.numpad_equal, keyFromScan(0x59, false));
+    try T.expectEqual(Key.scroll_lock, keyFromScan(0x46, false));
+    try T.expectEqual(Key.meta_left, keyFromScan(0x5B, true));
+    try T.expectEqual(Key.meta_right, keyFromScan(0x5C, true));
+    try T.expectEqual(Key.context_menu, keyFromScan(0x5D, true));
+}
+
+test "keyFromScan: every scan code decodes and unknown ones are unidentified" {
+    const T = std.testing;
+    try T.expectEqual(Key.unidentified, keyFromScan(0x00, false));
+    try T.expectEqual(Key.unidentified, keyFromScan(0xFF, true));
+    try T.expectEqual(Key.unidentified, keyFromScan(0x2A, true));
+    // Every named non-modifier key but the web-only ones is reachable from some scan code.
+    var seen: [256]bool = @splat(false);
+    for (0..256) |i| for ([_]bool{ false, true }) |ext| {
+        seen[@backingInt(keyFromScan(@intCast(i), ext))] = true;
+    };
+    for (std.enums.values(Key)) |k| try T.expect(k == .unidentified or seen[@backingInt(k)]);
+}
+
+test "fake shift, lParam fields, message phases and repeat" {
+    const T = std.testing;
+    try T.expect(isFakeShift(0x2A, true));
+    try T.expect(isFakeShift(0x36, true));
+    try T.expect(!isFakeShift(0x2A, false));
+    try T.expect(!isFakeShift(0x1D, true));
+    // scan 0x4B, extended, previous state down (repeat), repeat count 1.
+    const l: isize = (1 << 24) | (0x4B << 16) | (1 << 30) | 1;
+    try T.expectEqual(@as(u8, 0x4B), scanFromLParam(l));
+    try T.expect(extendedFromLParam(l));
+    try T.expect(!extendedFromLParam(0x4B << 16));
+    try T.expect(isRepeat(.down, l));
+    try T.expect(!isRepeat(.up, l)); // key-up always has bit 30 set
+    try T.expect(!isRepeat(.down, 0x1E << 16));
+    // Bit 31 (transition state) set, as on key-up, must not disturb the scan code.
+    const up: isize = @bitCast(@as(usize, 0xC0000000) | (0x1E << 16) | 1);
+    try T.expectEqual(@as(u8, 0x1E), scanFromLParam(up));
+    try T.expectEqual(@as(?KeyPhase, .down), phaseFromKeyMessage(wm.keydown));
+    try T.expectEqual(@as(?KeyPhase, .down), phaseFromKeyMessage(wm.syskeydown));
+    try T.expectEqual(@as(?KeyPhase, .up), phaseFromKeyMessage(wm.keyup));
+    try T.expectEqual(@as(?KeyPhase, .up), phaseFromKeyMessage(wm.syskeyup));
+    try T.expectEqual(@as(?KeyPhase, null), phaseFromKeyMessage(wm.char));
+}
+
+test "keyFromMappedScan and keyFromOrdinal" {
+    const T = std.testing;
+    try T.expectEqual(Key.a, keyFromMappedScan(0x1E));
+    try T.expectEqual(Key.arrow_left, keyFromMappedScan(0xE04B));
+    try T.expectEqual(Key.numpad4, keyFromMappedScan(0x4B));
+    try T.expectEqual(Key.unidentified, keyFromMappedScan(0));
+    try T.expectEqual(Key.a, keyFromOrdinal(@backingInt(Key.a)));
+    try T.expectEqual(Key.numpad_equal, keyFromOrdinal(@backingInt(Key.numpad_equal)));
+    try T.expectEqual(Key.unidentified, keyFromOrdinal(@as(u32, @backingInt(Key.numpad_equal)) + 1));
+    try T.expectEqual(Key.unidentified, keyFromOrdinal(0xFFFF_FFFF));
+}
+
+test "Mods layout is the shim's packing and defaults are clear" {
+    const T = std.testing;
+    try T.expectEqual(@as(u8, 0), @as(u8, @bitCast(Mods{})));
+    try T.expectEqual(@as(u8, 1), @as(u8, @bitCast(Mods{ .shift = true })));
+    try T.expectEqual(@as(u8, 2), @as(u8, @bitCast(Mods{ .ctrl = true })));
+    try T.expectEqual(@as(u8, 4), @as(u8, @bitCast(Mods{ .alt = true })));
+    try T.expectEqual(@as(u8, 8), @as(u8, @bitCast(Mods{ .super = true })));
+    try T.expectEqual(@as(u8, 16), @as(u8, @bitCast(Mods{ .caps = true })));
+    const ev: KeyEvent = .{ .key = .a, .phase = .down };
+    try T.expect(!ev.repeat and ev.time_ms == 0);
+    const r: Rect = .{};
+    try T.expectEqual(@as(f32, 0), r.width);
+}
+
+test "isTextCodepoint filters controls and non-scalars" {
+    const T = std.testing;
+    try T.expect(!isTextCodepoint(0));
+    try T.expect(!isTextCodepoint('\n'));
+    try T.expect(!isTextCodepoint(0x08));
+    try T.expect(!isTextCodepoint(0x1F));
+    try T.expect(isTextCodepoint(' '));
+    try T.expect(isTextCodepoint('~'));
+    try T.expect(!isTextCodepoint(0x7F));
+    try T.expect(!isTextCodepoint(0x80));
+    try T.expect(!isTextCodepoint(0x9F));
+    try T.expect(isTextCodepoint(0xA0));
+    try T.expect(isTextCodepoint(0xE9));
+    try T.expect(!isTextCodepoint(0xD800));
+    try T.expect(!isTextCodepoint(0xDFFF));
+    try T.expect(isTextCodepoint(0xE000));
+    try T.expect(isTextCodepoint(0x1F600));
+    try T.expect(isTextCodepoint(0x10FFFF));
+    try T.expect(!isTextCodepoint(0x110000));
+}
+
+test "Utf16Assembler pairs surrogates and drops lone ones" {
+    const T = std.testing;
+    var a: Utf16Assembler = .{};
+    try T.expectEqual(@as(?u21, 'a'), a.push('a'));
+    try T.expectEqual(@as(?u21, 0xE9), a.push(0xE9));
+    // U+1F600 = D83D DE00
+    try T.expectEqual(@as(?u21, null), a.push(0xD83D));
+    try T.expectEqual(@as(?u21, 0x1F600), a.push(0xDE00));
+    // U+10000 and U+10FFFF, the extremes.
+    try T.expectEqual(@as(?u21, null), a.push(0xD800));
+    try T.expectEqual(@as(?u21, 0x10000), a.push(0xDC00));
+    try T.expectEqual(@as(?u21, null), a.push(0xDBFF));
+    try T.expectEqual(@as(?u21, 0x10FFFF), a.push(0xDFFF));
+    // A lone low surrogate is dropped, and does not poison what follows.
+    try T.expectEqual(@as(?u21, null), a.push(0xDE00));
+    try T.expectEqual(@as(?u21, 'b'), a.push('b'));
+    // A lone high surrogate is dropped when something else follows, which is processed normally.
+    try T.expectEqual(@as(?u21, null), a.push(0xD83D));
+    try T.expectEqual(@as(?u21, 'c'), a.push('c'));
+    try T.expectEqual(@as(?u21, null), a.push(0xDE00));
+    // Two highs in a row: the first is dropped, the second pairs.
+    try T.expectEqual(@as(?u21, null), a.push(0xD83D));
+    try T.expectEqual(@as(?u21, null), a.push(0xD83D));
+    try T.expectEqual(@as(?u21, 0x1F600), a.push(0xDE00));
+    // A pair split by a non-surrogate does not combine.
+    try T.expectEqual(@as(?u21, null), a.push(0xD83D));
+    try T.expectEqual(@as(?u21, 'x'), a.push('x'));
+    try T.expectEqual(@as(?u21, null), a.push(0xDE00));
 }
