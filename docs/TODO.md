@@ -42,7 +42,7 @@
 
   </details>
 
-- [ ] `01M51S3VY` Typed wrappers for depth/stencil state and the render-pass depth attachment (today raw c.WGPUDepthStencilState / c.WGPURenderPassDepthStencilAttachment)
+- [c] `01M51S3VY` Typed wrappers for depth/stencil state and the render-pass depth attachment (today raw c.WGPUDepthStencilState / c.WGPURenderPassDepthStencilAttachment)
 
   <details><summary>Seen in W4: MSAA+depth works, but pipelines and passes fill the raw…</summary>
 
