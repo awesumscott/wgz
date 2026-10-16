@@ -7,7 +7,30 @@
 
 ## guitar-tutor support  (01M51PQWH)
 
-*(no open members under this arc)*
+- [ ] `01M51YG7B` Wire tools/browser-smoke/keyboard.cjs into a build step (zig build web-smoke)
+
+  <details><summary>The W3 smoke (24 checks: focus, keys, mods, text gating, IME via CDP,…</summary>
+
+  The W3 smoke (24 checks: focus, keys, mods, text gating, IME via CDP, preventDefault, held-key release, stop() cleanup, keyboard-off page) runs by hand today; the header of tools/browser-smoke/keyboard.cjs has the steps (serve zig-out/web-demo plus an index_nokb.html copy without keyboard: true). Shape: a build step that generates the no-keyboard page, serves zig-out/web-demo on a free port, runs the script and stops the server; playwright and Chromium paths from WGZ_PLAYWRIGHT / WGZ_CHROMIUM (default A2's tests/web copy and ~/.cache/ms-playwright/chromium-1243). Skip with a message when neither is available. Passed 24/24 on 2026-10-16 at 732e8bb+.
+
+  </details>
+
+- [ ] `01M51YG7C` W3 keyboard/text input: paths not yet exercised (real IME on Windows and web, AltGr and non-US layouts, Firefox/Safari, real Alt keys)
+
+  <details><summary>From the W3 lane reports (2026-10-16). Tested: SendMessage-driven Win32…</summary>
+
+  From the W3 lane reports (2026-10-16). Tested: SendMessage-driven Win32 tests (test-windows 64/65), demo-win32 --inject (SendInput scan codes and Unicode packets), headless Chromium smoke 24/24 including IME emulated through CDP imeSetComposition. NOT exercised: (1) a real Windows IME (Japanese/Chinese): ImmAssociateContext/ImmSetCompositionWindow/ImmSetCandidateWindow run but nothing observes the candidate placement; (2) a real browser IME, and the CDP artifact where insertText re-focused the textarea after earlier IME use; (3) AltGr (arrives as ctrl+alt) and non-US layouts on Windows; (4) Firefox and Safari ordering of compositionend vs input (handled by clearing the textarea after each commit); (5) WM_SYSCHAR/Alt+Space and held-key release via real keyboard input rather than SendMessage; (6) WM_POINTERDOWN focus grab with a real pointer id. Only matters once a consumer opts in to keyboard (A2 and guitar-tutor leave it off).
+
+  </details>
+
+- [ ] `01M51YG7CM` Web input events use their own shapes (web.PointerEvent/WheelEvent/ResizeEvent) instead of input.zig's PointerEvent/Metrics
+
+  <details><summary>Noticed in the guitar-tutor review (2026-10-15): native delivers…</summary>
+
+  Noticed in the guitar-tutor review (2026-10-15): native delivers wgz.input.InputEvent (pointer with PointerKind/Phase/Buttons, metrics), web delivers web.Event with separate pointer/wheel/resize structs in the DOM's encoding; W3 made key/text/focus shared, pointer is still split, so every consumer writes two translations (see A2 a2map host_win32.zig toNavInput vs host_web.zig pumpEvents). Shape: web.Event carries input.PointerEvent (wheel as phase .wheel with notches, like Win32) and input.Metrics for resizes; keep the JS wire format, convert in web.zig. Breaking for consumers' switches: sync, then fix a2map (and guitar-tutor) together.
+
+  </details>
+
 
 ## Arc-less
 
