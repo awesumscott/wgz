@@ -9,6 +9,8 @@ Generic GPU/platform layer for Zig on the standard `webgpu.h`. It knows nothing 
 - **Floating origin:** draw items keep f64 origins, and f32 is produced only at upload, as item origin − camera origin.
 - **Shaders:** WGSL only.
 
+Out of scope, by ruling (2026-10-15, guitar-tutor proposal): font atlases and text layout ([sdffont](../sdffont), std-only, no GPU), 2D batching and other drawing layers, audio, file dialogs and other host-shell services, and UI-framework hosting glue (e.g. Uno's native-element wrappers). wgz owns only what needs the GPU or a platform window/input path; anything a consumer can build on top without touching those stays in the consumer until a second one needs it.
+
 ## Pins
 
 - **Zig** 0.17.0 (`minimum_zig_version`).
