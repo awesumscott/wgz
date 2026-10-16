@@ -22,4 +22,4 @@ Work is tracked in-repo with `trk` (`.tracker/`), projected to `docs/TODO.md`; n
 
 ## Consumers
 
-A2 (`/mnt/c/dev/csharp/sketches/DITest`) vendors this repo into `native/wgz` with `run/sync-wgz.sh`; change wgz here, never in A2's copy. guitar-tutor (`~/dev/sketches/guitar-tutor`) depends on this checkout by path.
+A2 (`/mnt/c/dev/csharp/sketches/DITest`) vendors this repo into `native/wgz` with `run/sync-vendored.sh wgz`; change wgz here, never in A2's copy. guitar-tutor (`~/dev/sketches/guitar-tutor`) depends on this checkout by path.
