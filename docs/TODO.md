@@ -5,6 +5,25 @@
 
 > Arc-less drift: 1 remaining task(s) belong to no arc (`trk list --no-arc`).
 
+## guitar-tutor support  (01M51PQWH)
+
+- [ ] `01M51PQWJ` (seq 1) W1: app-supplied JS imports in start() (imports(ctx) option, returns instance + memory)
+
+  <details><summary>Contract: ~/dev/sketches/guitar-tutor/docs/wgz-response.md (W1).…</summary>
+
+  Contract: ~/dev/sketches/guitar-tutor/docs/wgz-response.md (W1). Building in lane-imports.
+
+  </details>
+
+- [ ] `01M51PQWJS` (seq 2) W3: keyboard and text input (Key/KeyEvent/Mods, text u21, focus) on Win32 and web, setTextInput(enabled, rect)
+
+  <details><summary>Contract: ~/dev/sketches/guitar-tutor/docs/wgz-response.md (W3). Win32:…</summary>
+
+  Contract: ~/dev/sketches/guitar-tutor/docs/wgz-response.md (W3). Win32: WM_KEYDOWN/UP/SYSKEY*, WM_CHAR with surrogate pairs, WM_SETFOCUS/KILLFOCUS, SetFocus on pointer down, HostWindow forwards focus; key mapping from scan code + extended flag as pure tested functions in input.zig. Web: tabindex canvas keys, hidden textarea for text (input/compositionend), web.Event gains key/text/focus with the shared input types.
+
+  </details>
+
+
 ## Arc-less
 
 - [ ] `01M50N4WP` frame_loop_win32_tests 'renders on its own thread, follows resizes' fails intermittently under test-windows
