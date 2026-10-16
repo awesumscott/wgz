@@ -438,3 +438,99 @@ test "gpu timer: a frame that records no interval frees its slot and stays untim
         try std.testing.expect(!timer.pending());
     }
 }
+
+// ---------------------------------------------------------------- MSAA
+
+const msaa_wgsl =
+    \\struct VO { @builtin(position) pos: vec4f, @location(0) color: vec4f }
+    \\@vertex fn vs(@builtin(vertex_index) i: u32, @builtin(instance_index) inst: u32) -> VO {
+    \\    // Instance 0: near (z 0.3), red, lower-left half. Instance 1: far (z 0.7), blue, covers everything.
+    \\    var near = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(-1.0, 1.0));
+    \\    var far = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+    \\    var o: VO;
+    \\    if (inst == 0u) { o.pos = vec4f(near[i], 0.3, 1.0); o.color = vec4f(1.0, 0.0, 0.0, 1.0); }
+    \\    else { o.pos = vec4f(far[i], 0.7, 1.0); o.color = vec4f(0.0, 0.0, 1.0, 1.0); }
+    \\    return o;
+    \\}
+    \\@fragment fn fs(v: VO) -> @location(0) vec4f { return v.color; }
+;
+
+const msaa_size = 64;
+
+/// Draws the near (red) triangle before the far (blue) one into 4x MSAA color + depth, resolving into `resolved` (1x, `copy_src`).
+/// With `submit` false the encoder is only finished (wgpu-native panics when a submitted buffer is invalid).
+fn msaaFrame(h: *Headless, pipe_samples: u32, submit: bool, resolved: gpu.Texture) !void {
+    const size: gpu.Extent3D = .{ .width = msaa_size, .height = msaa_size };
+    const color = try h.device.createTexture(.{ .size = size, .format = .rgba8_unorm, .usage = .{ .render_attachment = true }, .sample_count = 4 });
+    defer color.deinit();
+    const color_view = try color.createView(.{});
+    defer color_view.deinit();
+    const depth = try h.device.createTexture(.{ .size = size, .format = .depth32_float, .usage = .{ .render_attachment = true }, .sample_count = 4 });
+    defer depth.deinit();
+    const depth_view = try depth.createView(.{});
+    defer depth_view.deinit();
+    const resolve_view = try resolved.createView(.{});
+    defer resolve_view.deinit();
+
+    const module = try h.device.createShaderModule(.{ .wgsl = msaa_wgsl });
+    defer module.deinit();
+    const targets = [_]gpu.ColorTargetState{.{ .format = .rgba8_unorm }};
+    const ds: gpu.c.WGPUDepthStencilState = .{ .format = @backingInt(gpu.TextureFormat.depth32_float), .depthWriteEnabled = gpu.c.WGPUOptionalBool_True, .depthCompare = gpu.c.WGPUCompareFunction_Less };
+    const pipe = try h.device.createRenderPipeline(.{
+        .vertex = .{ .module = module, .entry_point = "vs" },
+        .fragment = .{ .module = module, .entry_point = "fs", .targets = &targets },
+        .depth_stencil = &ds,
+        .sample_count = pipe_samples,
+    });
+    defer pipe.deinit();
+
+    const enc = try h.device.createCommandEncoder(null);
+    defer enc.deinit();
+    var attachment = gpu.RenderPassColorAttachment.clear(color_view, .{ .a = 1 });
+    attachment.resolve_target = resolve_view.handle;
+    attachment.store_op = .discard; // only the resolved texture is kept
+    const attachments = [_]gpu.RenderPassColorAttachment{attachment};
+    const dsa: gpu.c.WGPURenderPassDepthStencilAttachment = .{ .view = depth_view.handle, .depthLoadOp = gpu.c.WGPULoadOp_Clear, .depthStoreOp = gpu.c.WGPUStoreOp_Discard, .depthClearValue = 1.0 };
+    const pass = try enc.beginRenderPass(.{ .color_attachments = &attachments, .depth_stencil = &dsa });
+    pass.setPipeline(pipe);
+    pass.draw(3, 1, 0, 0); // near first: without a working depth test the far triangle would overwrite it
+    pass.draw(3, 1, 0, 1);
+    pass.end();
+    pass.deinit();
+    if (submit) try h.submitAndWait(enc) else (try enc.finish()).deinit();
+}
+
+test "msaa: 4x color and depth resolve into a 1x texture with the depth test applied and blended edges" {
+    var h: Headless = undefined;
+    try startHeadless(&h, .{});
+    defer h.deinit();
+    const resolved = try h.device.createTexture(.{ .size = .{ .width = msaa_size, .height = msaa_size }, .format = .rgba8_unorm, .usage = .{ .render_attachment = true, .copy_src = true } });
+    defer resolved.deinit();
+    try msaaFrame(&h, 4, true, resolved);
+    try std.testing.expectEqual(@as(usize, 0), h.error_count);
+
+    const px = try h.readTexture(alloc, resolved);
+    defer alloc.free(px);
+    // Lower-left is covered by both triangles: the nearer red one wins. Upper-right only by the far blue one.
+    try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 255 }, &pixel(px, msaa_size, 8, 56));
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 255, 255 }, &pixel(px, msaa_size, 56, 8));
+    // Along the red/blue diagonal, partial coverage resolves to a mix of both; a 1x render has only pure pixels.
+    var blended: usize = 0;
+    for (0..msaa_size) |y| {
+        const p = pixel(px, msaa_size, @intCast(y), @intCast(y));
+        if (p[0] > 0 and p[0] < 255 and p[2] > 0 and p[2] < 255) blended += 1;
+    }
+    try std.testing.expect(blended > 0);
+}
+
+test "msaa: a 1x pipeline against 4x attachments is a captured validation error at finish" {
+    var h: Headless = undefined;
+    try startHeadless(&h, .{});
+    defer h.deinit();
+    const resolved = try h.device.createTexture(.{ .size = .{ .width = msaa_size, .height = msaa_size }, .format = .rgba8_unorm, .usage = .{ .render_attachment = true, .copy_src = true } });
+    defer resolved.deinit();
+    try msaaFrame(&h, 1, false, resolved);
+    _ = h.device.poll(true);
+    h.instance.processEvents();
+    try std.testing.expect(h.error_count > 0);
+}
