@@ -230,8 +230,22 @@ fn addWebSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.la
     demo_check.addArg("demo_note");
     web_demo.dependOn(&demo_check.step);
 
+    // The key table in wgz.js must match `input.Key`: the test compares it with the names this tool prints.
+    const key_names = b.addExecutable(.{
+        .name = "key_names",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/key_names.zig"),
+            .target = b.graph.host,
+            .imports = &.{.{ .name = "input", .module = b.createModule(.{ .root_source_file = b.path("src/input.zig"), .target = b.graph.host }) }},
+        }),
+    });
+    const run_names = b.addRunArtifact(key_names);
+    const names_file = run_names.captureStdOut(.{});
+
     const web_test = b.step("web-test", "Run the JS shim's Node tests (node --test web/test/)");
-    const node = b.addSystemCommand(&.{ "node", "--test", "web/test/" });
+    // The runner hands the key names to `node --test web/test/` through WGZ_KEY_NAMES (plain `node --test web/test/` skips that one test).
+    const node = b.addSystemCommand(&.{ "node", "web/run_tests.mjs" });
+    node.addFileArg2(names_file, .{});
     node.setCwd(b.path("."));
     web_test.dependOn(&node.step);
 }

@@ -23,6 +23,10 @@
 //  - Canvas: a `Surface` handle wraps the canvas's "webgpu" context. Presentation is implicit.
 //  - Frames/input: JS owns requestAnimationFrame and calls the exported `wgz_web_frame(ms)`;
 //    pointer events, wheel and canvas resizes go to `wgz_web_pointer` / `wgz_web_wheel` / `wgz_web_resize` (a wasm queue).
+//  - Keyboard: the canvas gets a tabindex and keydown/keyup become `wgz_web_key(ordinal, down, repeat, mods, ms)` (physical
+//    `e.code` through KEY_CODES). Committed text comes from a hidden <textarea> next to the canvas, focused only while the
+//    wasm has text input on (`wgz_web_set_text_input` import) and delivered as `wgz_web_text(codepoint)`; focus entering or
+//    leaving the canvas+textarea pair becomes `wgz_web_focus(0|1)`.
 
 import { names, ids } from './wgz_enums.js';
 
@@ -58,6 +62,7 @@ class Host {
 		this.maps = new WeakMap(); // GPUBuffer -> active mapping state
 		this.exports = null;
 		this.memory = null;
+		this.textInput = null; // the hidden-textarea controller, set by start()
 		this.table = null;
 		this.L = null;
 		this._buf = null;
@@ -305,6 +310,11 @@ function makeImports(h) {
 		},
 
 		wgz_web_now_ms() { return performance.now(); },
+
+		// Turns the hidden textarea on (placed at the caret box, in physical canvas pixels) or off. Set up by `start`.
+		wgz_web_set_text_input(enabled, x, y, w, hgt) {
+			if (h.textInput) h.textInput.set(!!enabled, { x, y, width: w, height: hgt });
+		},
 
 		// ---------------------------------------------------------- instance / adapter / device
 		wgpuCreateInstance(desc) { return h.add({ kind: 'instance' }); },
@@ -852,6 +862,195 @@ Host.prototype.mappedRange = function (buf, offset, size) {
 	return ptr;
 };
 
+// ---------------------------------------------------------------- keyboard and text helpers
+
+/**
+ * DOM `KeyboardEvent.code` of every `wgz.input.Key`, indexed by the enum's ordinal (index 0 is `unidentified`).
+ * `web/test/input.test.mjs` compares it with the names printed from `src/input.zig` (`zig build web-test`), so edit
+ * the two together.
+ */
+export const KEY_CODES = [
+	'', 'KeyA', 'KeyB', 'KeyC', 'KeyD', 'KeyE', 'KeyF', 'KeyG',
+	'KeyH', 'KeyI', 'KeyJ', 'KeyK', 'KeyL', 'KeyM', 'KeyN', 'KeyO',
+	'KeyP', 'KeyQ', 'KeyR', 'KeyS', 'KeyT', 'KeyU', 'KeyV', 'KeyW',
+	'KeyX', 'KeyY', 'KeyZ', 'Digit0', 'Digit1', 'Digit2', 'Digit3', 'Digit4',
+	'Digit5', 'Digit6', 'Digit7', 'Digit8', 'Digit9', 'F1', 'F2', 'F3',
+	'F4', 'F5', 'F6', 'F7', 'F8', 'F9', 'F10', 'F11',
+	'F12', 'Enter', 'Escape', 'Backspace', 'Tab', 'Space', 'Minus', 'Equal',
+	'BracketLeft', 'BracketRight', 'Backslash', 'Semicolon', 'Quote', 'Backquote', 'Comma', 'Period',
+	'Slash', 'IntlBackslash', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End',
+	'PageUp', 'PageDown', 'Insert', 'Delete', 'ShiftLeft', 'ShiftRight', 'ControlLeft', 'ControlRight',
+	'AltLeft', 'AltRight', 'MetaLeft', 'MetaRight', 'ContextMenu', 'CapsLock', 'NumLock', 'ScrollLock',
+	'Pause', 'PrintScreen', 'Numpad0', 'Numpad1', 'Numpad2', 'Numpad3', 'Numpad4', 'Numpad5',
+	'Numpad6', 'Numpad7', 'Numpad8', 'Numpad9', 'NumpadAdd', 'NumpadSubtract', 'NumpadMultiply', 'NumpadDivide',
+	'NumpadDecimal', 'NumpadEnter', 'NumpadEqual',
+];
+
+const KEY_ORDINALS = new Map(KEY_CODES.map((c, i) => [c, i]));
+// Firefox before 118 reported the Windows/Command key as OSLeft/OSRight.
+KEY_ORDINALS.set('OSLeft', KEY_ORDINALS.get('MetaLeft'));
+KEY_ORDINALS.set('OSRight', KEY_ORDINALS.get('MetaRight'));
+
+/**
+ * The DOM code for a Zig `input.Key` tag name (`bracket_left` -> `BracketLeft`, `a` -> `KeyA`). Used by the table test.
+ * @param {string} tag
+ * @returns {string}
+ */
+export function tagToCode(tag) {
+	if (/^[a-z]$/.test(tag)) return 'Key' + tag.toUpperCase();
+	return tag.split('_').map((p) => p[0].toUpperCase() + p.slice(1)).join('');
+}
+
+/**
+ * The `wgz.input.Key` ordinal for a `KeyboardEvent.code`; 0 (`unidentified`) for unknown or empty codes.
+ * @param {string} code
+ * @returns {number}
+ */
+export function keyOrdinal(code) {
+	return KEY_ORDINALS.get(code) ?? 0;
+}
+
+/**
+ * Packs a keyboard event's modifiers into the `wgz.input.Mods` bits: shift 1, ctrl 2, alt 4, super (Meta) 8, caps 16.
+ * @param {{shiftKey:boolean, ctrlKey:boolean, altKey:boolean, metaKey:boolean, getModifierState(name:string):boolean}} e
+ * @returns {number}
+ */
+export function packMods(e) {
+	return (e.shiftKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.altKey ? 4 : 0) | (e.metaKey ? 8 : 0) | (e.getModifierState('CapsLock') ? 16 : 0);
+}
+
+/**
+ * True for the codepoints text input may deliver: Unicode scalar values that are not control characters
+ * (below 0x20, 0x7F, 0x80-0x9F). Mirrors `input.isTextCodepoint`.
+ * @param {number} cp
+ * @returns {boolean}
+ */
+export function isTextCodepoint(cp) {
+	if (cp < 0x20 || (cp >= 0x7f && cp <= 0x9f)) return false;
+	return cp <= 0x10ffff && !(cp >= 0xd800 && cp <= 0xdfff);
+}
+
+/**
+ * Splits committed text into codepoints, dropping control characters and unpaired surrogates.
+ * @param {string|null|undefined} str
+ * @returns {number[]}
+ */
+export function textCodepoints(str) {
+	const out = [];
+	for (const ch of str || '') {
+		const cp = ch.codePointAt(0);
+		if (isTextCodepoint(cp)) out.push(cp);
+	}
+	return out;
+}
+
+const PREVENT_KEYS = new Set(['Space', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Tab', 'Backspace', 'PageUp', 'PageDown', 'Home', 'End']);
+
+/**
+ * Whether a keydown should be cancelled so the page does not scroll, tab away, navigate back and so on: Space, arrows,
+ * Tab, Backspace, PageUp/Down, Home/End and F1-F12 except F5 and F12. Ctrl/Meta combinations are browser shortcuts and are
+ * left alone. In the text-input textarea Space must still type, and nothing is cancelled during IME composition.
+ * @param {{code:string, ctrlKey:boolean, metaKey:boolean, isComposing:boolean, keyCode:number}} e
+ * @param {boolean} inTextarea  The event came from the hidden textarea rather than the canvas.
+ * @returns {boolean}
+ */
+export function shouldPreventDefault(e, inTextarea) {
+	if (e.ctrlKey || e.metaKey || e.isComposing || e.keyCode === 229) return false;
+	if (inTextarea && e.code === 'Space') return false;
+	if (PREVENT_KEYS.has(e.code)) return true;
+	return /^F([1-9]|1[0-2])$/.test(e.code) && e.code !== 'F5' && e.code !== 'F12';
+}
+
+/**
+ * Converts a caret box in physical canvas pixels (the `rect` of `setTextInput`) to viewport CSS pixels using the canvas's
+ * client rect, i.e. through whatever scale the canvas is displayed at (devicePixelRatio and CSS stretching). Width and
+ * height are at least 1 CSS px so the textarea stays focusable.
+ * @param {{x:number, y:number, width:number, height:number}} rect
+ * @param {{left:number, top:number, width:number, height:number}} client  `canvas.getBoundingClientRect()`
+ * @param {number} canvasW  `canvas.width`
+ * @param {number} canvasH  `canvas.height`
+ * @returns {{left:number, top:number, width:number, height:number}}
+ */
+export function caretCssRect(rect, client, canvasW, canvasH) {
+	const sx = canvasW > 0 ? client.width / canvasW : 1;
+	const sy = canvasH > 0 ? client.height / canvasH : 1;
+	return { left: client.left + rect.x * sx, top: client.top + rect.y * sy, width: Math.max(1, rect.width * sx), height: Math.max(1, rect.height * sy) };
+}
+
+/**
+ * One step of the focus tracker for the canvas + textarea pair: `focusin` on either gains focus, `focusout` loses it
+ * unless focus is moving to the other half of the pair, so `focus` events fire once per real change.
+ * @param {boolean} focused  Current state.
+ * @param {'focusin'|'focusout'} type
+ * @param {boolean} relatedIsOurs  The event's relatedTarget is the canvas or the textarea.
+ * @returns {{focused:boolean, emit:boolean}}  `emit` is true when a `focus` event should be sent (with `focused`).
+ */
+export function focusStep(focused, type, relatedIsOurs) {
+	if (type === 'focusin') return { focused: true, emit: !focused };
+	if (relatedIsOurs) return { focused, emit: false };
+	return { focused: false, emit: focused };
+}
+
+const TEXTAREA_STYLE = 'position:fixed;left:-9999px;top:0;width:1px;height:1px;margin:0;padding:0;border:0;outline:0;opacity:0;' +
+	'resize:none;overflow:hidden;background:transparent;color:transparent;caret-color:transparent;pointer-events:none;font-size:16px;z-index:-1';
+
+/**
+ * The hidden `<textarea>` that receives committed text and IME composition for a canvas. It sits off screen until text
+ * input is on, then at the caret box so the browser's IME popup appears there. Created next to the canvas.
+ * @param {HTMLCanvasElement} canvas
+ * @param {(cp:number)=>void} sendText  Called once per committed codepoint.
+ * @returns {{el:HTMLTextAreaElement, set(enabled:boolean, rect:{x:number,y:number,width:number,height:number}):void, isOn():boolean, destroy():void}}
+ */
+function makeTextInput(canvas, sendText) {
+	const doc = canvas.ownerDocument;
+	const ta = doc.createElement('textarea');
+	ta.setAttribute('style', TEXTAREA_STYLE);
+	ta.tabIndex = -1;
+	ta.setAttribute('aria-hidden', 'true');
+	ta.setAttribute('autocomplete', 'off');
+	ta.setAttribute('autocorrect', 'off');
+	ta.setAttribute('autocapitalize', 'off');
+	ta.spellcheck = false;
+	canvas.insertAdjacentElement('afterend', ta);
+	let on = false;
+	const commit = () => {
+		const v = ta.value;
+		ta.value = '';
+		if (on) for (const cp of textCodepoints(v)) sendText(cp);
+	};
+	// Plain typing, paste and dead keys land in `input`; IME results arrive with compositionend (and, in Chromium, an
+	// `input` with isComposing true just before it, which is ignored here). Each commit clears the textarea, so a browser
+	// that fires both after the composition ends cannot deliver the text twice.
+	const onInput = (e) => { if (!e.isComposing) commit(); };
+	const onCompEnd = () => commit();
+	ta.addEventListener('input', onInput);
+	ta.addEventListener('compositionend', onCompEnd);
+	return {
+		el: ta,
+		isOn: () => on,
+		set(enabled, rect) {
+			on = enabled;
+			if (enabled) {
+				const css = caretCssRect(rect, canvas.getBoundingClientRect(), canvas.width, canvas.height);
+				ta.style.left = css.left + 'px';
+				ta.style.top = css.top + 'px';
+				ta.style.width = css.width + 'px';
+				ta.style.height = css.height + 'px';
+				if (doc.activeElement !== ta) ta.focus({ preventScroll: true });
+			} else {
+				ta.value = '';
+				ta.style.left = '-9999px';
+				if (doc.activeElement === ta) canvas.focus({ preventScroll: true });
+			}
+		},
+		destroy() {
+			ta.removeEventListener('input', onInput);
+			ta.removeEventListener('compositionend', onCompEnd);
+			ta.remove();
+		},
+	};
+}
+
 // ---------------------------------------------------------------- app imports
 
 /**
@@ -934,6 +1133,13 @@ export async function start(o) {
 	};
 	[canvas.width, canvas.height] = measure();
 
+	// Keyboard focus: the canvas must be focusable, and text arrives through a hidden textarea beside it.
+	const ownTabindex = !canvas.hasAttribute('tabindex');
+	if (ownTabindex) { canvas.tabIndex = 0; canvas.style.outline = 'none'; }
+	let wx = null; // the wasm exports, once instantiated
+	h.textInput = makeTextInput(canvas, (cp) => wx.wgz_web_text(cp));
+	const ta = h.textInput.el;
+
 	const importCtx = makeImportContext();
 	const imports = mergeImports(makeImports(h), o.imports, importCtx.ctx);
 	const res = o.wasm instanceof Response || (o.wasm && typeof o.wasm.then === 'function') || typeof o.wasm === 'string' || o.wasm instanceof URL
@@ -953,6 +1159,7 @@ export async function start(o) {
 	h.bind(instance);
 	importCtx.bind(instance);
 	const x = instance.exports;
+	wx = x;
 
 	const ok = x.wgz_web_start(h.add(adapter), h.add(device), h.add(surface), canvas.width, canvas.height, dpr());
 	if (!ok) throw new Error('wgz_web_start reported failure (see log)');
@@ -968,6 +1175,28 @@ export async function start(o) {
 		x.wgz_web_pointer(PHASES[e.type], e.pointerId, TYPES[e.pointerType] ?? 3, px, py, e.button, e.buttons, e.pressure, e.timeStamp);
 	};
 	for (const t of Object.keys(PHASES)) canvas.addEventListener(t, onPointer);
+
+	// Keys: physical position via e.code; modifiers and auto-repeat as the DOM reports them. They keep flowing while the
+	// hidden textarea has focus. Keys the page would act on (scroll, tab away, navigate) are cancelled.
+	const onKey = (e) => {
+		const down = e.type === 'keydown';
+		if (down && shouldPreventDefault(e, e.currentTarget === ta)) e.preventDefault();
+		x.wgz_web_key(keyOrdinal(e.code), down ? 1 : 0, e.repeat ? 1 : 0, packMods(e), e.timeStamp);
+	};
+	for (const el of [canvas, ta]) for (const t of ['keydown', 'keyup']) el.addEventListener(t, onKey);
+
+	// Focus of the canvas+textarea pair, reported once per real change. A click on the canvas while text input is on
+	// hands focus on to the textarea so typing keeps working.
+	let focused = false;
+	const ours = (t) => t === canvas || t === ta;
+	const onFocus = (e) => {
+		const step = focusStep(focused, e.type, ours(e.relatedTarget));
+		focused = step.focused;
+		if (step.emit) x.wgz_web_focus(focused ? 1 : 0);
+		if (e.type === 'focusin' && e.target === canvas && h.textInput.isOn()) ta.focus({ preventScroll: true });
+	};
+	for (const el of [canvas, ta]) for (const t of ['focusin', 'focusout']) el.addEventListener(t, onFocus);
+	if (canvas.ownerDocument.activeElement === canvas) { focused = true; x.wgz_web_focus(1); }
 
 	// Wheel: DOM deltas (pixel 100 = 1 notch, line 3 = 1 notch, page = 1) become notches with the Win32
 	// sign (positive dy = away from the user = deltaY negated). preventDefault needs a non-passive
@@ -1029,6 +1258,15 @@ export async function start(o) {
 
 	return {
 		adapter, device, canvas, instance, memory: instance.exports.memory, exports: x, object: (hnd) => h.get(hnd),
-		stop() { stopped = true; cancelAnimationFrame(raf); ro.disconnect(); for (const t of Object.keys(PHASES)) canvas.removeEventListener(t, onPointer); canvas.removeEventListener('wheel', onWheel); },
+		stop() {
+			stopped = true; cancelAnimationFrame(raf); ro.disconnect();
+			for (const t of Object.keys(PHASES)) canvas.removeEventListener(t, onPointer);
+			canvas.removeEventListener('wheel', onWheel);
+			for (const el of [canvas, ta]) {
+				for (const t of ['keydown', 'keyup']) el.removeEventListener(t, onKey);
+				for (const t of ['focusin', 'focusout']) el.removeEventListener(t, onFocus);
+			}
+			h.textInput.destroy();
+		},
 	};
 }

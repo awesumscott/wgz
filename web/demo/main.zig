@@ -1,5 +1,6 @@
 //! wgz web demo: animated clear colour, a pointer-steerable triangle, pointer event logging, and a
-//! few GPU self-tests (compute, buffer mapping both ways, texture upload/readback) whose results
+//! keyboard, text and focus event logging (Enter toggles text input; with it on, typed characters and IME text are
+//! logged as `text`, with it off only `key` events arrive), and a few GPU self-tests (compute, buffer mapping both ways, texture upload/readback) whose results
 //! are logged to the console / page log as `selftest ... OK` or `FAILED`.
 const std = @import("std");
 const wgz = @import("wgz");
@@ -47,6 +48,7 @@ const State = struct {
     height: u32,
     uniforms: Uniforms = .{},
     frames: u64 = 0,
+    text_input: bool = false,
 };
 var state: State = undefined;
 
@@ -95,6 +97,17 @@ pub fn frame(time_ms: f64) void {
             state.host.surface.configure(state.host.device, state.format, r.width, r.height);
             std.log.info("resize {d}x{d} dpr {d:.2}", .{ r.width, r.height, r.device_pixel_ratio });
         },
+        .key => |k| {
+            std.log.info("key {s} {s}{s} mods={d}", .{ @tagName(k.key), @tagName(k.phase), if (k.repeat) " (repeat)" else "", @as(u8, @bitCast(k.mods)) });
+            if (k.key == .enter and k.phase == .down and !k.repeat) {
+                state.text_input = !state.text_input;
+                // Caret box in physical pixels; here a 2x18 px bar near the lower left, where an IME popup would show.
+                web.setTextInput(state.text_input, .{ .x = 40, .y = @as(f32, @floatFromInt(state.height)) - 80, .width = 2, .height = 18 });
+                std.log.info("toggle: text input {s}", .{if (state.text_input) "on, type to see text events" else "off, only key events"});
+            }
+        },
+        .text => |cp| std.log.info("text U+{X:0>4}", .{cp}),
+        .focus => |f| std.log.info("focus {s}", .{if (f) "gained" else "lost"}),
         .wheel => |w| std.log.info("wheel ({d:.1}, {d:.1}) dx={d:.2} dy={d:.2}", .{ w.x, w.y, w.dx, w.dy }),
         .pointer => |p| {
             std.log.info("pointer {s} id={d} {s} ({d:.1}, {d:.1}) button={d} buttons={d} pressure={d:.2}", .{ @tagName(p.phase), p.pointer_id, @tagName(p.pointer_type), p.x, p.y, p.button, p.buttons, p.pressure });
