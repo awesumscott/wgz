@@ -107,10 +107,10 @@ test "fault: every wrapper reports CreateFailed when its creation is the one tha
         try createEverything(&h);
         try t.expectEqual(live, fault.live());
     }
-    // Every kind but the ones made elsewhere (threads, instance/adapter/device by Headless, query sets by GpuTimer) failed once.
+    // Every kind but the ones made elsewhere (threads, instance/adapter/device by Headless, query sets by GpuTimer, surface acquires by a window surface) failed once.
     for (seen, 0..) |s, i| {
         const kind: fault.Kind = @fromBackingInt(@intCast(i));
-        const elsewhere = kind == .thread or kind == .instance or kind == .adapter or kind == .device or kind == .query_set;
+        const elsewhere = kind == .thread or kind == .instance or kind == .adapter or kind == .device or kind == .query_set or kind == .surface_acquire;
         try t.expectEqual(!elsewhere, s);
     }
     try t.expectEqual(@as(usize, 0), h.error_count);

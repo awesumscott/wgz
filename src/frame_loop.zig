@@ -8,6 +8,13 @@
 //! stays on the window's own thread (see `surface_win32`), which feeds `resize` from its
 //! metrics hook.
 //!
+//! Owed frames: once a tick answers `.render` (or a surface was just (re)configured) a frame is owed until one is
+//! presented. A failed acquire (timeout, outdated, lost, failed) or a failed texture view never drops it: the loop
+//! retries with a short bounded backoff (1 to 16 ms, interruptible by `wake`/`requestStop`), reconfiguring first when the
+//! surface is outdated or lost, and the retry ticks with `Tick.forced` set and renders whatever the tick answers. A host
+//! whose tick consumes its dirty state to answer `.render` therefore needs no second wake to get that frame on screen.
+//! Wakes are never lost either: `Waker` latches a wake that arrives while the loop is between deciding to idle and sleeping.
+//!
 //! Threading summary:
 //! - host/window threads: `start`, `stop`, `post`, `resize`, `pollEvent` (all thread-safe)
 //! - render thread: owns the surface, device submission, `on_frame` and posted closures
@@ -143,7 +150,8 @@ pub const Tick = struct {
     dt_s: f64,
     /// The window's input queue when `Options.input` was given; drain it here.
     input: ?*input.InputQueue,
-    /// A frame is owed whatever the answer (the surface was just (re)configured, or the last frame did not complete).
+    /// A frame is owed whatever the answer (the surface was just (re)configured, or the last frame did not complete: its acquire or
+    /// view failed and it is being retried).
     forced: bool,
 };
 
@@ -273,6 +281,15 @@ pub const FrameLoop = struct {
         _ = self.mailbox.emit(.{ .gpu_error = g });
     }
 
+    const max_failures: u5 = 4;
+
+    /// Pause before retrying an owed frame: 1, 2, 4, 8, then 16 ms. Sleeps on the waker, so a stop (or any wake) cuts it short.
+    fn retryPause(mb: *Mailbox, failures: *u5) void {
+        const ms = @as(u32, 1) << failures.*;
+        if (failures.* < max_failures) failures.* += 1;
+        _ = mb.waker.waitMs(ms);
+    }
+
     fn run(self: *FrameLoop) void {
         const o = &self.opts;
         const mb = &self.mailbox;
@@ -291,6 +308,8 @@ pub const FrameLoop = struct {
         var last_tick_ns = start_ns;
         // A frame is owed until one is presented: set by every (re)configure, whose swapchain holds no picture.
         var owe_frame = true;
+        // Consecutive frames that failed before presenting; paces the retries (1, 2, 4 ... 16 ms) so a window that cannot present does not spin.
+        var failures: u5 = 0;
 
         while (mb.running.load(.acquire)) {
             // Commands first, in order.
@@ -356,6 +375,9 @@ pub const FrameLoop = struct {
                 }
             }
 
+            // From here a frame is owed until one is presented: the tick may have consumed the host's dirty state to
+            // answer `.render`, so a failed acquire or view must be retried, not forgotten.
+            owe_frame = true;
             const fr = o.surface.acquire();
             switch (fr.status) {
                 .ok => {},
@@ -371,7 +393,7 @@ pub const FrameLoop = struct {
                 },
                 .timeout => {
                     fr.deinit();
-                    sync.sleepMs(1);
+                    retryPause(mb, &failures);
                     continue;
                 },
                 .outdated, .lost => {
@@ -379,7 +401,7 @@ pub const FrameLoop = struct {
                     _ = mb.emit(.{ .surface_problem = fr.status });
                     need_cfg = true;
                     reason = if (fr.status == .lost) .lost else .outdated;
-                    sync.sleepMs(1);
+                    retryPause(mb, &failures);
                     continue;
                 },
                 .failed => {
@@ -388,17 +410,19 @@ pub const FrameLoop = struct {
                     // Likely unconfigured or out of memory: retry from a clean configure.
                     need_cfg = true;
                     reason = .lost;
-                    sync.sleepMs(16);
+                    failures = max_failures;
+                    retryPause(mb, &failures);
                     continue;
                 },
             }
             const tex = fr.texture orelse {
-                sync.sleepMs(1);
+                retryPause(mb, &failures);
                 continue;
             };
             defer fr.deinit();
             const view = tex.createView(.{}) catch {
                 _ = mb.emit(.{ .frame_error = "CreateFailed" });
+                retryPause(mb, &failures);
                 continue;
             };
             defer view.deinit();
@@ -425,6 +449,7 @@ pub const FrameLoop = struct {
             };
             o.surface.present();
             owe_frame = false;
+            failures = 0;
             _ = self.frames.fetchAdd(1, .monotonic);
             _ = o.device.poll(false);
         }

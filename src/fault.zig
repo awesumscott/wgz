@@ -13,7 +13,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 /// Which wrapper a creation came from.
-pub const Kind = enum { thread, instance, adapter, device, buffer, texture, texture_view, sampler, shader_module, bind_group_layout, bind_group, pipeline_layout, render_pipeline, compute_pipeline, query_set, command_encoder, render_pass, compute_pass, command_buffer };
+pub const Kind = enum { thread, instance, adapter, device, buffer, texture, texture_view, sampler, shader_module, bind_group_layout, bind_group, pipeline_layout, render_pipeline, compute_pipeline, query_set, command_encoder, render_pass, compute_pass, command_buffer, surface_acquire };
 
 const none = std.math.maxInt(u64);
 var seen: std.atomic.Value(u64) = .init(0);

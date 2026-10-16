@@ -128,6 +128,8 @@ pub const Surface = struct {
 
     /// Acquires the next texture to render to.
     pub fn acquire(self: Surface) Frame {
+        // Test seam: the armed acquire reports a timeout (no texture), as an occluded window or a busy GPU does.
+        if (gpu.fault.hit(.surface_acquire)) return .{ .status = .timeout, .texture = null };
         var st: c.WGPUSurfaceTexture = .{};
         c.wgpuSurfaceGetCurrentTexture(self.handle, &st);
         const status: AcquireStatus = switch (st.status) {
