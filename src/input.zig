@@ -410,10 +410,19 @@ pub fn isRepeat(phase: KeyPhase, lparam: isize) bool {
     return phase == .down and (@as(usize, @bitCast(lparam)) >> 30) & 1 != 0;
 }
 
-/// Key for a message that carries no scan code (injected input): `mapped` is `MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX)`,
-/// scan in the low byte and 0xE0 in the high byte for extended keys.
-pub fn keyFromMappedScan(mapped: u32) Key {
-    return keyFromScan(@truncate(mapped), mapped >> 8 == 0xE0);
+/// True for the virtual keys whose scan code is shared with a numpad key and distinguished only by the extended flag:
+/// the navigation cluster, Windows and menu keys, right-hand Ctrl and Alt, numpad Divide and Num Lock.
+pub fn isExtendedVirtualKey(vk: u32) bool {
+    return switch (vk) {
+        0x21...0x28, 0x2C...0x2E, 0x5B...0x5D, 0x6F, 0x90, 0xA3, 0xA5 => true,
+        else => false,
+    };
+}
+
+/// Key for a message that carries no scan code (injected input): `vk` is the virtual key and `mapped` is
+/// `MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX)` (scan in the low byte, 0xE0 in the high byte for some extended keys).
+pub fn keyFromVirtualKey(vk: u32, mapped: u32) Key {
+    return keyFromScan(@truncate(mapped), mapped >> 8 == 0xE0 or isExtendedVirtualKey(vk));
 }
 
 /// Key for an ordinal of `Key` (what the web shim passes), or `.unidentified` when out of range.
@@ -566,12 +575,17 @@ test "fake shift, lParam fields, message phases and repeat" {
     try T.expectEqual(@as(?KeyPhase, null), phaseFromKeyMessage(wm.char));
 }
 
-test "keyFromMappedScan and keyFromOrdinal" {
+test "keyFromVirtualKey and keyFromOrdinal" {
     const T = std.testing;
-    try T.expectEqual(Key.a, keyFromMappedScan(0x1E));
-    try T.expectEqual(Key.arrow_left, keyFromMappedScan(0xE04B));
-    try T.expectEqual(Key.numpad4, keyFromMappedScan(0x4B));
-    try T.expectEqual(Key.unidentified, keyFromMappedScan(0));
+    try T.expectEqual(Key.a, keyFromVirtualKey('A', 0x1E));
+    try T.expectEqual(Key.arrow_left, keyFromVirtualKey(0x25, 0xE04B));
+    try T.expectEqual(Key.arrow_left, keyFromVirtualKey(0x25, 0x4B)); // MapVirtualKey omits the prefix on some systems
+    try T.expectEqual(Key.numpad4, keyFromVirtualKey(0x64, 0x4B));
+    try T.expectEqual(Key.delete, keyFromVirtualKey(0x2E, 0x53));
+    try T.expectEqual(Key.numpad_divide, keyFromVirtualKey(0x6F, 0x35));
+    try T.expectEqual(Key.unidentified, keyFromVirtualKey(0xFF, 0));
+    for ([_]u32{ 0x20, 0x29, 0x2B, 0x2F, 0x5A, 0x5E, 0x6E, 0x70, 0x8F, 0x91, 0xA2, 0xA4, 0xA6 }) |vk| try T.expect(!isExtendedVirtualKey(vk));
+    for ([_]u32{ 0x21, 0x28, 0x2C, 0x2E, 0x5B, 0x5D, 0x6F, 0x90, 0xA3, 0xA5 }) |vk| try T.expect(isExtendedVirtualKey(vk));
     try T.expectEqual(Key.a, keyFromOrdinal(@backingInt(Key.a)));
     try T.expectEqual(Key.numpad_equal, keyFromOrdinal(@backingInt(Key.numpad_equal)));
     try T.expectEqual(Key.unidentified, keyFromOrdinal(@as(u32, @backingInt(Key.numpad_equal)) + 1));

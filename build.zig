@@ -129,7 +129,7 @@ pub fn createWgz(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.
             }
         }
         if (t.os.tag == .windows) {
-            for ([_][]const u8{ "d3dcompiler_47", "ws2_32", "userenv", "bcrypt", "ntdll", "opengl32", "gdi32", "user32", "kernel32", "advapi32", "ole32", "oleaut32", "propsys", "shell32" }) |lib| m.linkSystemLibrary(lib, .{});
+            for ([_][]const u8{ "d3dcompiler_47", "ws2_32", "userenv", "bcrypt", "ntdll", "opengl32", "gdi32", "imm32", "user32", "kernel32", "advapi32", "ole32", "oleaut32", "propsys", "shell32" }) |lib| m.linkSystemLibrary(lib, .{});
         }
     }
     return m;

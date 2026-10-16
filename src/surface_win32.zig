@@ -2,12 +2,17 @@
 //!
 //! The host hands wgz a PARENT `HWND`. `ChildWindow` creates a child of it with wgz's own window
 //! class and WndProc, wraps it in a WebGPU surface, and forwards `WM_POINTER*` (and legacy mouse,
-//! when the process has not enabled mouse-in-pointer) into a thread-safe `InputQueue`, plus size
-//! and DPI changes as `Metrics`.
+//! when the process has not enabled mouse-in-pointer), keyboard keys, committed text and focus
+//! changes into a thread-safe `InputQueue`, plus size and DPI changes as `Metrics`.
+//!
+//! Keyboard: the window takes focus when a pointer goes down on it. Keys are identified by scan code
+//! (physical position), never by virtual key. `WM_CHAR` text (typed characters and IME commits, which
+//! `DefWindowProc` turns into `WM_CHAR`) is forwarded only while `setTextInput(true, ..)` is in effect.
+//! The pump must call `TranslateMessage` (as `HostWindow.pump` does) or no `WM_CHAR` is ever generated.
 //!
 //! Threading: a `ChildWindow` must be created, resized and destroyed on the thread that pumps the
 //! parent's messages (its WndProc runs there). Everything it exposes to other threads is atomic or
-//! queued: `input`, `size()` and `dpi()`. The GPU surface may be configured and presented from any
+//! queued: `input`, `size()`, `dpi()` and `setTextInput`. The GPU surface may be configured and presented from any
 //! one other thread (the render thread).
 //!
 //! The process's DPI awareness is the host's business; wgz never changes it.
@@ -15,6 +20,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const input = @import("input.zig");
 const surface = @import("surface.zig");
+const sync = @import("sync.zig");
 const gpu = @import("gpu.zig");
 
 comptime {
@@ -31,6 +37,9 @@ const WNDPROC = *const fn (HWND, u32, WPARAM, LPARAM) callconv(.winapi) LRESULT;
 
 const POINT = extern struct { x: i32, y: i32 };
 const RECT = extern struct { left: i32, top: i32, right: i32, bottom: i32 };
+const HIMC = *anyopaque;
+const COMPOSITIONFORM = extern struct { dwStyle: u32, ptCurrentPos: POINT, rcArea: RECT };
+const CANDIDATEFORM = extern struct { dwIndex: u32, dwStyle: u32, ptCurrentPos: POINT, rcArea: RECT };
 
 const WNDCLASSEXW = extern struct {
     cbSize: u32 = @sizeOf(WNDCLASSEXW),
@@ -111,6 +120,18 @@ extern "user32" fn SetCapture(HWND) callconv(.winapi) ?HWND;
 extern "user32" fn ReleaseCapture() callconv(.winapi) i32;
 extern "user32" fn AdjustWindowRectExForDpi(*RECT, u32, i32, u32, u32) callconv(.winapi) i32;
 extern "user32" fn SetProcessDpiAwarenessContext(isize) callconv(.winapi) i32;
+extern "user32" fn SetFocus(?HWND) callconv(.winapi) ?HWND;
+extern "user32" fn GetFocus() callconv(.winapi) ?HWND;
+extern "user32" fn GetKeyState(i32) callconv(.winapi) i16;
+extern "user32" fn GetMessageTime() callconv(.winapi) i32;
+extern "user32" fn MapVirtualKeyW(u32, u32) callconv(.winapi) u32;
+extern "user32" fn PostMessageW(HWND, u32, WPARAM, LPARAM) callconv(.winapi) i32;
+extern "imm32" fn ImmGetContext(HWND) callconv(.winapi) ?HIMC;
+extern "imm32" fn ImmReleaseContext(HWND, HIMC) callconv(.winapi) i32;
+extern "imm32" fn ImmSetCompositionWindow(HIMC, *const COMPOSITIONFORM) callconv(.winapi) i32;
+extern "imm32" fn ImmSetCandidateWindow(HIMC, *const CANDIDATEFORM) callconv(.winapi) i32;
+extern "imm32" fn ImmAssociateContext(HWND, ?HIMC) callconv(.winapi) ?HIMC;
+extern "imm32" fn ImmAssociateContextEx(HWND, ?HIMC, u32) callconv(.winapi) i32;
 
 const WS_CHILD = 0x40000000;
 const WS_VISIBLE = 0x10000000;
@@ -131,6 +152,20 @@ const WM_QUIT = 0x0012;
 const WM_DPICHANGED_AFTERPARENT = 0x02E3;
 const WM_DPICHANGED = 0x02E0;
 const ERROR_CLASS_ALREADY_EXISTS = 1410;
+/// Private message (window class wgz-owned): apply the text-input state on the window thread.
+const WM_WGZ_TEXT_INPUT = 0x8000 + 1; // WM_APP + 1
+const MAPVK_VK_TO_VSC_EX = 4;
+const VK_SHIFT = 0x10;
+const VK_CONTROL = 0x11;
+const VK_MENU = 0x12;
+const VK_CAPITAL = 0x14;
+const VK_LWIN = 0x5B;
+const VK_RWIN = 0x5C;
+/// Injected Unicode characters (`KEYEVENTF_UNICODE`) arrive as this virtual key with no scan code; they are text, not keys.
+const VK_PACKET = 0xE7;
+const IACE_DEFAULT = 0x10;
+const CFS_POINT = 0x0002;
+const CFS_EXCLUDE = 0x0080;
 const IDC_ARROW = 32512;
 const CW_USEDEFAULT: i32 = @bitCast(@as(u32, 0x80000000));
 
@@ -185,6 +220,17 @@ pub const ChildWindow = struct {
     hook: ?MetricsHook = null,
     hook_ctx: ?*anyopaque = null,
     legacy_buttons: input.Buttons = .{},
+    /// Text input is on (any thread sets it; the window thread reads it for `WM_CHAR`).
+    text_input_: std.atomic.Value(bool) = .init(false),
+    /// Caret box last given to `setTextInput`, guarded by `caret_lock`.
+    caret: input.Rect = .{},
+    caret_lock: sync.SpinLock = .{},
+    /// A `WM_WGZ_TEXT_INPUT` is already queued, so further `setTextInput` calls need not post another.
+    apply_posted: std.atomic.Value(bool) = .init(false),
+    /// Window thread only: whether the IME context is currently associated with the window.
+    ime_on: bool = true,
+    /// Window thread only: pairs up the UTF-16 units of `WM_CHAR`.
+    utf16: input.Utf16Assembler = .{},
 
     /// Creates the child inside `parent` (and shows it).
     pub fn create(alloc: std.mem.Allocator, parent: HWND, opts: ChildOptions) (Error || std.mem.Allocator.Error)!*ChildWindow {
@@ -203,6 +249,7 @@ pub const ChildWindow = struct {
         };
         self.hwnd = CreateWindowExW(0, child_class, null, WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN, opts.x, opts.y, @intCast(opts.width), @intCast(opts.height), parent, null, hinst, self) orelse return error.CreateWindowFailed;
         self.dpi_.store(GetDpiForWindow(self.hwnd), .release);
+        self.applyTextInput(); // text input starts off, so the IME stays out of the way
         return self;
     }
 
@@ -222,6 +269,21 @@ pub const ChildWindow = struct {
     /// Positions and sizes the child within its parent (physical pixels). Window thread.
     pub fn setBounds(self: *ChildWindow, x: i32, y: i32, w: u32, h: u32) void {
         _ = SetWindowPos(self.hwnd, null, x, y, @intCast(w), @intCast(h), SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+
+    /// Turns text input on or off and tells the IME where the caret is (`caret`: physical pixels in client
+    /// coordinates, used to place the candidate window). While on, committed characters, including IME
+    /// results, arrive as `InputEvent.text`; while off, none do and the IME is detached. Call it again
+    /// whenever the caret moves. Safe from any thread (typically the render thread): the state is stored
+    /// atomically and the IME part is applied on the window thread through a posted message, so it takes
+    /// effect once the window thread next pumps, while the gating of `text` events is immediate.
+    pub fn setTextInput(self: *ChildWindow, enabled: bool, caret: input.Rect) void {
+        self.caret_lock.lock();
+        self.caret = caret;
+        self.caret_lock.unlock();
+        self.text_input_.store(enabled, .release);
+        if (self.apply_posted.swap(true, .acq_rel)) return;
+        if (PostMessageW(self.hwnd, WM_WGZ_TEXT_INPUT, 0, 0) == 0) self.apply_posted.store(false, .release);
     }
 
     /// Latest client size and DPI (safe from any thread).
@@ -246,6 +308,71 @@ pub const ChildWindow = struct {
         var p = screen;
         _ = ScreenToClient(self.hwnd, &p);
         return p;
+    }
+
+    /// Window thread: attach or detach the IME and place its windows at the caret box.
+    fn applyTextInput(self: *ChildWindow) void {
+        const on = self.text_input_.load(.acquire);
+        if (on != self.ime_on) {
+            if (on) _ = ImmAssociateContextEx(self.hwnd, null, IACE_DEFAULT) else _ = ImmAssociateContext(self.hwnd, null);
+            self.ime_on = on;
+        }
+        if (!on) return;
+        self.caret_lock.lock();
+        const r = self.caret;
+        self.caret_lock.unlock();
+        const himc = ImmGetContext(self.hwnd) orelse return;
+        defer _ = ImmReleaseContext(self.hwnd, himc);
+        const x: i32 = @intFromFloat(@round(r.x));
+        const y: i32 = @intFromFloat(@round(r.y));
+        const w: i32 = @intFromFloat(@round(r.width));
+        const h: i32 = @intFromFloat(@round(r.height));
+        const comp: COMPOSITIONFORM = .{ .dwStyle = CFS_POINT, .ptCurrentPos = .{ .x = x, .y = y }, .rcArea = .{ .left = 0, .top = 0, .right = 0, .bottom = 0 } };
+        _ = ImmSetCompositionWindow(himc, &comp);
+        // Candidate list below the caret line, kept off the caret box itself.
+        const cand: CANDIDATEFORM = .{ .dwIndex = 0, .dwStyle = CFS_EXCLUDE, .ptCurrentPos = .{ .x = x, .y = y + h }, .rcArea = .{ .left = x, .top = y, .right = x + w, .bottom = y + h } };
+        _ = ImmSetCandidateWindow(himc, &cand);
+    }
+
+    fn takeFocus(self: *ChildWindow) void {
+        if (GetFocus() != self.hwnd) _ = SetFocus(self.hwnd);
+    }
+
+    fn currentMods() input.Mods {
+        return .{
+            .shift = GetKeyState(VK_SHIFT) < 0,
+            .ctrl = GetKeyState(VK_CONTROL) < 0,
+            .alt = GetKeyState(VK_MENU) < 0,
+            .super = GetKeyState(VK_LWIN) < 0 or GetKeyState(VK_RWIN) < 0,
+            .caps = GetKeyState(VK_CAPITAL) & 1 != 0,
+        };
+    }
+
+    fn onKey(self: *ChildWindow, msg: u32, wparam: WPARAM, lparam: LPARAM) void {
+        const phase = input.phaseFromKeyMessage(msg) orelse return;
+        if (wparam == VK_PACKET) return;
+        var scan = input.scanFromLParam(lparam);
+        var ext = input.extendedFromLParam(lparam);
+        if (scan == 0) {
+            // Injected without a scan code: recover the physical key from the virtual key.
+            const mapped = MapVirtualKeyW(@truncate(wparam), MAPVK_VK_TO_VSC_EX);
+            scan = @truncate(mapped);
+            ext = mapped >> 8 == 0xE0 or input.isExtendedVirtualKey(@truncate(wparam));
+        }
+        if (input.isFakeShift(scan, ext)) return;
+        _ = self.input.push(.{ .key = .{
+            .key = input.keyFromScan(scan, ext),
+            .phase = phase,
+            .repeat = input.isRepeat(phase, lparam),
+            .mods = currentMods(),
+            .time_ms = @bitCast(GetMessageTime()),
+        } });
+    }
+
+    fn onChar(self: *ChildWindow, wparam: WPARAM) void {
+        const cp = self.utf16.push(@truncate(wparam)) orelse return;
+        if (!self.text_input_.load(.acquire) or !input.isTextCodepoint(cp)) return;
+        _ = self.input.push(.{ .text = cp });
     }
 
     fn pushPointer(self: *ChildWindow, ev: input.PointerEvent) void {
@@ -357,11 +484,44 @@ fn childProc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) callconv(.win
             return 0;
         },
         WM_ERASEBKGND => return 1,
-        input.wm.pointerupdate, input.wm.pointerdown, input.wm.pointerup, input.wm.pointerenter, input.wm.pointerleave, input.wm.pointercapturechanged, input.wm.pointerwheel, input.wm.pointerhwheel => {
+        input.wm.keydown, input.wm.keyup => {
+            self.onKey(msg, wparam, lparam);
+            return 0;
+        },
+        input.wm.syskeydown, input.wm.syskeyup => {
+            self.onKey(msg, wparam, lparam);
+            // Alt+F4, the system menu and menu accelerators still need the default handling.
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        },
+        input.wm.char => {
+            self.onChar(wparam);
+            return 0;
+        },
+        input.wm.setfocus => {
+            self.applyTextInput(); // the IME context may have been reset while another window had focus
+            _ = self.input.push(.{ .focus = true });
+            return 0;
+        },
+        input.wm.killfocus => {
+            self.utf16 = .{};
+            _ = self.input.push(.{ .focus = false });
+            return 0;
+        },
+        WM_WGZ_TEXT_INPUT => {
+            self.apply_posted.store(false, .release);
+            self.applyTextInput();
+            return 0;
+        },
+        input.wm.pointerdown, input.wm.lbuttondown, input.wm.rbuttondown, input.wm.mbuttondown, input.wm.xbuttondown => {
+            self.takeFocus();
+            if (msg == input.wm.pointerdown) self.onPointer(msg, wparam, lparam) else self.onLegacyMouse(msg, wparam, lparam);
+            return 0;
+        },
+        input.wm.pointerupdate, input.wm.pointerup, input.wm.pointerenter, input.wm.pointerleave, input.wm.pointercapturechanged, input.wm.pointerwheel, input.wm.pointerhwheel => {
             self.onPointer(msg, wparam, lparam);
             return 0;
         },
-        input.wm.mousemove, input.wm.lbuttondown, input.wm.lbuttonup, input.wm.rbuttondown, input.wm.rbuttonup, input.wm.mbuttondown, input.wm.mbuttonup, input.wm.xbuttondown, input.wm.xbuttonup, input.wm.mousewheel, input.wm.mousehwheel => {
+        input.wm.mousemove, input.wm.lbuttonup, input.wm.rbuttonup, input.wm.mbuttonup, input.wm.xbuttonup, input.wm.mousewheel, input.wm.mousehwheel => {
             self.onLegacyMouse(msg, wparam, lparam);
             return 0;
         },
@@ -441,6 +601,11 @@ fn hostProc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) callconv(.wina
     switch (msg) {
         WM_SIZE => {
             if (self.child) |ch| ch.setBounds(0, 0, @as(u16, @truncate(@as(usize, @bitCast(lparam)))), @as(u16, @truncate(@as(usize, @bitCast(lparam)) >> 16)));
+            return 0;
+        },
+        input.wm.setfocus => {
+            // Keyboard focus belongs to the wgz child, which reports it.
+            if (self.child) |ch| _ = SetFocus(ch.hwnd);
             return 0;
         },
         WM_DESTROY => {
