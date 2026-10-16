@@ -42,11 +42,13 @@
 
 ## Arc-less
 
-- [ ] `01M50N4WP` frame_loop_win32_tests 'renders on its own thread, follows resizes' fails intermittently under test-windows
+- [c] `01M50N4WP` frame_loop Win32 tests flake under test-windows (hidden window): 'renders on its own thread, follows resizes' and 'with on_tick: idle renders nothing' — possibly a dropped frame after wake
 
   <details><summary>Moved from A2's tracker (01M4D2WWB) at the repo split. Seen 2026-10-07:…</summary>
 
   Moved from A2's tracker (01M4D2WWB) at the repo split. Seen 2026-10-07: failed once in ~5 test-windows runs on a hidden window, passed otherwise; suspected the `frameCount() > 3` timing assertion now that the loop idles when nothing changes (dirty-gated rendering), but not confirmed against the pre-dirtygate base. Repro: loop `zig build test-windows` and capture the failure output; fix by driving frames deterministically (force render via render.always / an explicit wake, or wait for a frame-count condition with a deadline) instead of sleeping.
+
+  2026-10-16 (focus-fix lane, cd8ed07): with the focus tests fixed, test-windows still fails ~1 run in 4-10, always frame_loop 'with on_tick: idle renders nothing, ...': after the tick answer switches to render and the loop is woken, frameCount() stays at 1 for 300 ms (assertion loop.frameCount() > frames0 + 1). Suspect the surface acquire not returning ok on the hidden window, so the woken frame is dropped; acquire status not yet captured. If the loop drops a woken frame instead of retrying, it is a real bug for dirty-gated apps (stale picture until the next wake), not only a test problem.
 
   </details>
 
