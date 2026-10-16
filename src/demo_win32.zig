@@ -1,6 +1,8 @@
 //! `zig build demo-win32 [-- seconds [--inject]]`: top-level parent window + wgz child surface,
-//! cleared to an animated colour while pointer events are logged. With `--inject` the demo drives
-//! itself with synthetic touch and mouse input so the pointer path can be checked unattended.
+//! cleared to an animated colour while pointer, key, text and focus events are logged. Type into the
+//! window to see keys; text input is switched on and off by the demo itself (`--inject` does it around
+//! its typing). With `--inject` the demo drives itself with synthetic touch, mouse and keyboard input
+//! so the input paths can be checked unattended.
 const std = @import("std");
 const wgz = @import("wgz");
 const gpu = wgz.gpu;
@@ -40,6 +42,37 @@ extern "kernel32" fn GetLastError() callconv(.winapi) u32;
 extern "user32" fn ClientToScreen(win32.HWND, *POINT) callconv(.winapi) i32;
 extern "user32" fn SetCursorPos(i32, i32) callconv(.winapi) i32;
 extern "user32" fn mouse_event(u32, i32, i32, i32, usize) callconv(.winapi) void;
+extern "user32" fn SendInput(u32, [*]const INPUT, i32) callconv(.winapi) u32;
+extern "user32" fn SetForegroundWindow(win32.HWND) callconv(.winapi) i32;
+
+const KEYBDINPUT = extern struct { wVk: u16 = 0, wScan: u16, dwFlags: u32, time: u32 = 0, dwExtraInfo: usize = 0 };
+/// `INPUT` of type keyboard; the union is as large as MOUSEINPUT, hence the tail.
+const INPUT = extern struct { type: u32 = 1, ki: KEYBDINPUT, _tail: [8]u8 = @splat(0) };
+const KEYEVENTF_EXTENDEDKEY = 0x1;
+const KEYEVENTF_KEYUP = 0x2;
+const KEYEVENTF_UNICODE = 0x4;
+const KEYEVENTF_SCANCODE = 0x8;
+
+fn sendKey(scan: u16, extended: bool, up: bool) void {
+    const ev: INPUT = .{ .ki = .{ .wScan = scan, .dwFlags = KEYEVENTF_SCANCODE | (if (extended) @as(u32, KEYEVENTF_EXTENDEDKEY) else 0) | (if (up) @as(u32, KEYEVENTF_KEYUP) else 0) } };
+    if (SendInput(1, @ptrCast(&ev), @sizeOf(INPUT)) != 1) std.debug.print("SendInput failed, GetLastError={d}\n", .{GetLastError()});
+}
+
+/// Press and release the key at `scan`.
+fn tap(scan: u16, extended: bool) void {
+    sendKey(scan, extended, false);
+    sendKey(scan, extended, true);
+}
+
+/// Types one UTF-16 code unit as a Unicode packet, the way an on-screen keyboard or IME injects text.
+fn typeUnit(unit: u16) void {
+    for ([_]u32{ 0, KEYEVENTF_KEYUP }) |up| {
+        const ev: INPUT = .{ .ki = .{ .wScan = unit, .dwFlags = KEYEVENTF_UNICODE | up } };
+        _ = SendInput(1, @ptrCast(&ev), @sizeOf(INPUT));
+    }
+}
+
+const caret: wgz.input.Rect = .{ .x = 40, .y = 60, .width = 2, .height = 18 };
 
 const POINTER_TYPE_INFO = extern struct { type: u32, touchInfo: POINTER_TOUCH_INFO };
 extern "user32" fn CreateSyntheticPointerDevice(u32, u32, u32) callconv(.winapi) ?*anyopaque;
@@ -82,6 +115,33 @@ fn inject(child: *win32.ChildWindow, step: u32) void {
         6 => mouse_event(0x0001, 6, 3, 0, 0), // relative move
         7 => mouse_event(0x0004, 0, 0, 0, 0), // left up
         8 => mouse_event(0x0800, 0, 0, 120, 0), // wheel
+        // Keyboard, scan-code based. Text input is off here, so the key arrives but no text.
+        9 => {
+            child.setTextInput(false, caret);
+            tap(0x1E, false); // A
+        },
+        // Text input on: the same key now also yields 'a'; Shift+B gives 'B' with the shift modifier.
+        10 => {
+            child.setTextInput(true, caret);
+            tap(0x1E, false);
+            sendKey(0x2A, false, false);
+            tap(0x30, false); // B
+            sendKey(0x2A, false, true);
+        },
+        // Extended keys (right arrow, numpad 6, numpad Enter, Enter) are keys only; Enter's CR is filtered out of the text.
+        11 => {
+            tap(0x4D, true);
+            tap(0x4D, false);
+            tap(0x1C, true);
+            tap(0x1C, false);
+        },
+        // Unicode packets: an accented letter, and an emoji as a surrogate pair that must come out as one text event.
+        12 => {
+            typeUnit(0x00E9);
+            typeUnit(0xD83D);
+            typeUnit(0xDE00);
+        },
+        13 => child.setTextInput(false, caret),
         else => {},
     }
 }
@@ -90,6 +150,9 @@ fn logEvent(ev: wgz.input.InputEvent) void {
     switch (ev) {
         .pointer => |e| std.debug.print("pointer id={d} {s} {s} at ({d:.0},{d:.0}) buttons={d} contact={} pressure={d:.2} wheel=({d:.1},{d:.1})\n", .{ e.id, @tagName(e.kind), @tagName(e.phase), e.x, e.y, @as(u8, @bitCast(e.buttons)), e.in_contact, e.pressure, e.wheel_x, e.wheel_y }),
         .metrics => |m| std.debug.print("metrics {d}x{d} dpi={d}\n", .{ m.width, m.height, m.dpi }),
+        .key => |k| std.debug.print("key {s} {s}{s} mods={d} t={d}\n", .{ @tagName(k.key), @tagName(k.phase), if (k.repeat) " (repeat)" else "", @as(u8, @bitCast(k.mods)), k.time_ms }),
+        .text => |cp| std.debug.print("text U+{X:0>4}\n", .{cp}),
+        .focus => |f| std.debug.print("focus {s}\n", .{if (f) "gained" else "lost"}),
     }
 }
 
@@ -143,6 +206,7 @@ pub fn main(init: std.process.Init) !void {
     const child = try win32.ChildWindow.create(alloc, host.hwnd, .{ .width = 800, .height = 500 });
     defer child.destroy();
     host.attach(child);
+    _ = SetForegroundWindow(host.hwnd);
 
     var loop: wgz.frame_loop.FrameLoop = .{};
     var hook: Hook = .{ .loop = &loop };
@@ -178,7 +242,7 @@ pub fn main(init: std.process.Init) !void {
             host.resizeClient(resizes[resize_step][0], resizes[resize_step][1]);
             resize_step += 1;
         }
-        if (do_inject and now >= next_inject and inject_step < 10) {
+        if (do_inject and now >= next_inject and inject_step < 14) {
             inject(child, inject_step);
             inject_step += 1;
             next_inject = now + 150_000_000;
