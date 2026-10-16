@@ -696,7 +696,7 @@ const stencil_wgsl =
     \\@fragment fn fs() -> @location(0) vec4f { return vec4f(0.0, 1.0, 0.0, 1.0); }
 ;
 
-test "stencil: a masking draw increments the stencil and a second draw only shows where it is non-zero" {
+test "stencil: a replace draw with reference 1 marks a region and an equal-1 draw colours only inside it" {
     var h: Headless = undefined;
     try startHeadless(&h, .{});
     defer h.deinit();
@@ -712,7 +712,7 @@ test "stencil: a masking draw increments the stencil and a second draw only show
     const module = try h.device.createShaderModule(.{ .wgsl = stencil_wgsl });
     defer module.deinit();
     const mask_targets = [_]gpu.ColorTargetState{.{ .format = .rgba8_unorm, .write_mask = .{} }};
-    const mask_face: gpu.StencilFaceState = .{ .pass_op = .increment_clamp };
+    const mask_face: gpu.StencilFaceState = .{ .pass_op = .replace };
     const mask_pipe = try h.device.createRenderPipeline(.{
         .vertex = .{ .module = module, .entry_point = "vs" },
         .fragment = .{ .module = module, .entry_point = "fs", .targets = &mask_targets },
@@ -720,7 +720,7 @@ test "stencil: a masking draw increments the stencil and a second draw only show
     });
     defer mask_pipe.deinit();
     const targets = [_]gpu.ColorTargetState{.{ .format = .rgba8_unorm }};
-    const read_face: gpu.StencilFaceState = .{ .compare = .not_equal }; // reference 0: passes where the stencil was incremented
+    const read_face: gpu.StencilFaceState = .{ .compare = .equal };
     const read_pipe = try h.device.createRenderPipeline(.{
         .vertex = .{ .module = module, .entry_point = "vs" },
         .fragment = .{ .module = module, .entry_point = "fs", .targets = &targets },
@@ -734,6 +734,7 @@ test "stencil: a masking draw increments the stencil and a second draw only show
         .color_attachments = &attachments,
         .depth_stencil = .{ .view = ds_view, .depth_store_op = .discard, .stencil_load_op = .clear, .stencil_store_op = .discard },
     });
+    pass.setStencilReference(1);
     pass.setPipeline(mask_pipe);
     pass.draw(3, 1, 0, 0);
     pass.setPipeline(read_pipe);

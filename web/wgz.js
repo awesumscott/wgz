@@ -750,6 +750,7 @@ function makeImports(h) {
 		wgpuRenderPassEncoderSetIndexBuffer(p, buf, format, offset, size) {
 			T(p).setIndexBuffer(T(buf), en('IndexFormat', format), Number(offset), h.size64Param(size));
 		},
+		wgpuRenderPassEncoderSetStencilReference(p, ref) { T(p).setStencilReference(ref); },
 		wgpuRenderPassEncoderSetViewport(p, x, y, w, hh, minD, maxD) { T(p).setViewport(x, y, w, hh, minD, maxD); },
 		wgpuRenderPassEncoderSetScissorRect(p, x, y, w, hh) { T(p).setScissorRect(x, y, w, hh); },
 		wgpuRenderPassEncoderDraw(p, vc, ic, fv, fi) { T(p).draw(vc, ic, fv, fi); },

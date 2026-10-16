@@ -1467,6 +1467,10 @@ pub const RenderPass = struct {
     pub fn setViewport(self: RenderPass, x: f32, y: f32, w: f32, h: f32, min_depth: f32, max_depth: f32) void {
         c.wgpuRenderPassEncoderSetViewport(self.handle, x, y, w, h, min_depth, max_depth);
     }
+    /// Sets the stencil reference value used by the stencil compare and `.replace` operations of later draws (default 0).
+    pub fn setStencilReference(self: RenderPass, reference: u32) void {
+        c.wgpuRenderPassEncoderSetStencilReference(self.handle, reference);
+    }
     /// Sets the scissor rectangle.
     pub fn setScissorRect(self: RenderPass, x: u32, y: u32, w: u32, h: u32) void {
         c.wgpuRenderPassEncoderSetScissorRect(self.handle, x, y, w, h);

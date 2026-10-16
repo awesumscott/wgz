@@ -209,6 +209,7 @@ fn selfTest(device: gpu.Device) !void {
     tex_readback.mapAsync(.{ .read = true }, 0, 512, onTexMapped, null);
     try selfTestMsaa(device);
     try selfTestReversedZ(device);
+    try selfTestStencil(device);
 }
 
 fn onComputeMapped(status: gpu.MapStatus, _: ?*anyopaque) void {
@@ -390,4 +391,82 @@ fn onReversedZMapped(status: gpu.MapStatus, _: ?*anyopaque) void {
     const ok = std.mem.eql(u8, out[13 * 256 + 2 * 4 ..][0..4], &.{ 255, 0, 0, 255 }) and std.mem.eql(u8, out[2 * 256 + 13 * 4 ..][0..4], &.{ 0, 0, 255, 255 });
     reversed_z_readback.unmap();
     if (ok) std.log.info("selftest reversed-z depth: OK", .{}) else std.log.err("selftest reversed-z FAILED", .{});
+}
+
+// ---------------------------------------------------------------- stencil reference self test
+
+// Instance 0 covers the lower-left half, instance 1 everything; both green.
+const stencil_shader =
+    \\@vertex fn vs(@builtin(vertex_index) i: u32, @builtin(instance_index) inst: u32) -> @builtin(position) vec4f {
+    \\  var half = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(-1.0, 1.0));
+    \\  var all = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+    \\  if (inst == 0u) { return vec4f(half[i], 0.5, 1.0); }
+    \\  return vec4f(all[i], 0.5, 1.0);
+    \\}
+    \\@fragment fn fs() -> @location(0) vec4f { return vec4f(0.0, 1.0, 0.0, 1.0); }
+;
+
+var stencil_readback: gpu.Buffer = undefined;
+
+/// Draw 1 (always, replace, reference 1, no colour) marks the lower-left half; draw 2 (equal 1) colours only inside it.
+fn selfTestStencil(device: gpu.Device) !void {
+    const size: gpu.Extent3D = .{ .width = msaa_size, .height = msaa_size };
+    const color = try device.createTexture(.{ .size = size, .format = .rgba8_unorm, .usage = .{ .render_attachment = true, .copy_src = true } });
+    defer color.deinit();
+    const color_view = try color.createView(.{});
+    defer color_view.deinit();
+    const ds = try device.createTexture(.{ .size = size, .format = .depth24_plus_stencil8, .usage = .{ .render_attachment = true } });
+    defer ds.deinit();
+    const ds_view = try ds.createView(.{});
+    defer ds_view.deinit();
+    const module = try device.createShaderModule(.{ .wgsl = stencil_shader });
+    defer module.deinit();
+    const mask_targets = [_]gpu.ColorTargetState{.{ .format = .rgba8_unorm, .write_mask = .{} }};
+    const targets = [_]gpu.ColorTargetState{.{ .format = .rgba8_unorm }};
+    const mark: gpu.StencilFaceState = .{ .pass_op = .replace };
+    const test_eq: gpu.StencilFaceState = .{ .compare = .equal };
+    const mask_pipe = try device.createRenderPipeline(.{
+        .vertex = .{ .module = module, .entry_point = "vs" },
+        .fragment = .{ .module = module, .entry_point = "fs", .targets = &mask_targets },
+        .depth_stencil = .{ .format = .depth24_plus_stencil8, .stencil_front = mark, .stencil_back = mark },
+    });
+    defer mask_pipe.deinit();
+    const read_pipe = try device.createRenderPipeline(.{
+        .vertex = .{ .module = module, .entry_point = "vs" },
+        .fragment = .{ .module = module, .entry_point = "fs", .targets = &targets },
+        .depth_stencil = .{ .format = .depth24_plus_stencil8, .stencil_front = test_eq, .stencil_back = test_eq },
+    });
+    defer read_pipe.deinit();
+
+    stencil_readback = try device.createBuffer(.{ .size = 256 * msaa_size, .usage = .{ .map_read = true, .copy_dst = true } });
+    const enc = try device.createCommandEncoder(null);
+    defer enc.deinit();
+    const attachments = [_]gpu.RenderPassColorAttachment{.clear(color_view, .{ .a = 1 })};
+    const pass = try enc.beginRenderPass(.{
+        .color_attachments = &attachments,
+        .depth_stencil = .{ .view = ds_view, .depth_store_op = .discard, .stencil_load_op = .clear, .stencil_store_op = .discard },
+    });
+    pass.setStencilReference(1);
+    pass.setPipeline(mask_pipe);
+    pass.draw(3, 1, 0, 0);
+    pass.setPipeline(read_pipe);
+    pass.draw(3, 1, 0, 1);
+    pass.end();
+    pass.deinit();
+    enc.copyTextureToBuffer(.{ .texture = color }, stencil_readback, .{ .bytes_per_row = 256, .rows_per_image = msaa_size }, size);
+    const cb = try enc.finish();
+    defer cb.deinit();
+    state.queue.submit(&.{cb});
+    stencil_readback.mapAsync(.{ .read = true }, 0, 256 * msaa_size, onStencilMapped, null);
+}
+
+fn onStencilMapped(status: gpu.MapStatus, _: ?*anyopaque) void {
+    if (status != .success) {
+        std.log.err("selftest stencil reference: map failed ({s})", .{@tagName(status)});
+        return;
+    }
+    const out = stencil_readback.mappedRange(u8, 0, 256 * msaa_size) orelse return;
+    const ok = std.mem.eql(u8, out[13 * 256 + 2 * 4 ..][0..4], &.{ 0, 255, 0, 255 }) and std.mem.eql(u8, out[2 * 256 + 13 * 4 ..][0..4], &.{ 0, 0, 0, 255 });
+    stencil_readback.unmap();
+    if (ok) std.log.info("selftest stencil reference: OK", .{}) else std.log.err("selftest stencil reference FAILED", .{});
 }
