@@ -205,6 +205,7 @@ fn webExe(b: *std.Build, name: []const u8, root: []const u8, target: std.Build.R
 /// `web-demo`: installs demo.wasm, wgz.js, wgz_enums.js and index.html into `zig-out/web-demo/`.
 /// `web-coverage`: builds a wasm importing every wgpu* function wgz can call and runs
 /// `web/check_imports.py` over it against `web/wgz.js` (needs python3).
+/// `web-test`: `node --test web/test/` (needs node).
 fn addWebSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, wgz_mod: *std.Build.Module) void {
     const demo = webExe(b, "demo", "web/demo/main.zig", target, optimize, wgz_mod);
     const web_demo = b.step("web-demo", "Build the browser demo into zig-out/web-demo (serve it with python3 -m http.server)");
@@ -221,6 +222,18 @@ fn addWebSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.la
     const web_cov = b.step("web-coverage", "Verify the JS shim defines every wgpu* import wgz can use");
     web_cov.dependOn(&check.step);
     web_demo.dependOn(&check.step);
+
+    // The demo supplies `demo_note` itself (index.html), so that import is accepted rather than looked up in wgz.js.
+    const demo_check = b.addSystemCommand(&.{ "python3", "web/check_imports.py" });
+    demo_check.addFileArg2(demo.getEmittedBin(), .{});
+    demo_check.addFileArg2(b.path("web/wgz.js"), .{});
+    demo_check.addArg("demo_note");
+    web_demo.dependOn(&demo_check.step);
+
+    const web_test = b.step("web-test", "Run the JS shim's Node tests (node --test web/test/)");
+    const node = b.addSystemCommand(&.{ "node", "--test", "web/test/" });
+    node.setCwd(b.path("."));
+    web_test.dependOn(&node.step);
 }
 
 /// `coverage` step: builds the Debug test exe and runs it under kcov (line coverage from DWARF),

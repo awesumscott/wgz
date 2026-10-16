@@ -5,7 +5,8 @@ Parses a wasm binary's import section and verifies that every imported function 
 web/wgz.js (a method-style entry `name(args) {` inside the `wgpu`/`env` import tables) and that
 the declared parameter count matches the function's arity in the wasm signature, where known.
 
-usage: check_imports.py <file.wasm> [wgz.js]    (exit 1 on any missing import)
+usage: check_imports.py <file.wasm> <wgz.js> [app_import ...]    (exit 1 on any missing import)
+       Names after wgz.js are imports the app supplies itself (start's `imports` option); they are accepted without a shim definition.
        check_imports.py <file.wasm> --list      (print imports with signatures)
 """
 import re
@@ -82,7 +83,10 @@ def main():
         params = [p for p in m.group(2).split(",") if p.strip()]
         defs[m.group(1)] = len(params)
     missing, bad = [], []
+    app = set(sys.argv[3:])
     for mod, name, ps, rs in imports:
+        if name in app:
+            continue
         if name not in defs:
             missing.append(f"{mod}.{name}")
         elif defs[name] != len(ps):

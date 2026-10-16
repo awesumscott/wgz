@@ -33,6 +33,9 @@ const shader =
 
 const Uniforms = extern struct { offset: [2]f32 = .{ 0, 0 }, aspect: f32 = 1, angle: f32 = 0 };
 
+/// Supplied by the page through `start({ imports })` (see index.html).
+extern "env" fn demo_note(ptr: [*]const u8, len: usize) void;
+
 const State = struct {
     host: web.Host,
     queue: gpu.Queue,
@@ -78,6 +81,8 @@ pub fn init(host: web.Host) !void {
         .width = host.width,
         .height = host.height,
     };
+    const note = "hello from wasm";
+    demo_note(note.ptr, note.len);
     try selfTest(host.device);
 }
 

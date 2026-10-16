@@ -28,7 +28,14 @@
     logEl.scrollTop = logEl.scrollHeight;
   };
   try {
-    window.wgz = await start({ wasm: 'demo.wasm', canvas: document.getElementById('c'), log });
+    window.wgz = await start({ wasm: 'demo.wasm', canvas: document.getElementById('c'), log,
+      // An app-supplied import; the wasm calls it from init, so ctx.memory() must already work there.
+      imports: (ctx) => ({
+        demo_note(ptr, len) {
+          log(2, 'demo_note: ' + new TextDecoder().decode(new Uint8Array(ctx.memory().buffer, ptr, len)));
+        },
+      }),
+    });
   } catch (e) {
     const f = document.getElementById('fatal');
     f.style.display = 'flex';
