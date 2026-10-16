@@ -7,7 +7,14 @@
 
 ## guitar-tutor support  (01M51PQWH)
 
-*(no open members under this arc)*
+- [c] `01M51RSYH` (seq 3) W4: MSAA proven: headless 4x render with depth and a resolve target (native + test-windows), web shim path checked
+
+  <details><summary>guitar-tutor's 3D view needs depth + MSAA. gpu.zig has…</summary>
+
+  guitar-tutor's 3D view needs depth + MSAA. gpu.zig has sample_count/resolve_target and wgz.js marshals multisample.count and resolveTarget, but no test renders with sample_count > 1.
+
+  </details>
+
 
 ## Arc-less
 

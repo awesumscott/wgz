@@ -9,3 +9,6 @@
 {"op":"setState","id":"01M51PQWJBGW8JBS6YKHYQJ2PF","state":"done","ts":1792132780464}
 {"op":"setState","id":"01M51PQWJSHP8RG7ZHM5WVPF0G","state":"leased","holder":"lane-keys","ts":1792132780476}
 {"op":"setState","id":"01M51PQWJSHP8RG7ZHM5WVPF0G","state":"done","ts":1792134663579}
+{"op":"add","id":"01M51RSYHZR9QEEBB2KJZD5ZJQ","title":"W4: MSAA proven: headless 4x render with depth and a resolve target (native + test-windows), web shim path checked","body":"guitar-tutor's 3D view needs depth + MSAA. gpu.zig has sample_count/resolve_target and wgz.js marshals multisample.count and resolveTarget, but no test renders with sample_count > 1.","tags":[],"short":"01M51RSYH","ts":1792134675007}
+{"op":"in","task":"01M51RSYHZR9QEEBB2KJZD5ZJQ","arc":"01M51PQWHK3A34DN7T03FS3JZW","seq":3,"ts":1792134675022}
+{"op":"setState","id":"01M51RSYHZR9QEEBB2KJZD5ZJQ","state":"leased","holder":"lane-msaa","ts":1792134675090}
