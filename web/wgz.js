@@ -1135,6 +1135,7 @@ export async function start(o) {
 
 	// Keyboard focus: the canvas must be focusable, and text arrives through a hidden textarea beside it.
 	const ownTabindex = !canvas.hasAttribute('tabindex');
+	const prevOutline = canvas.style.outline;
 	if (ownTabindex) { canvas.tabIndex = 0; canvas.style.outline = 'none'; }
 	let wx = null; // the wasm exports, once instantiated
 	h.textInput = makeTextInput(canvas, (cp) => wx.wgz_web_text(cp));
@@ -1267,6 +1268,7 @@ export async function start(o) {
 				for (const t of ['focusin', 'focusout']) el.removeEventListener(t, onFocus);
 			}
 			h.textInput.destroy();
+			if (ownTabindex) { canvas.removeAttribute('tabindex'); canvas.style.outline = prevOutline; }
 		},
 	};
 }
