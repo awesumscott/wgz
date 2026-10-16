@@ -33,6 +33,8 @@ export fn wgz_coverage() void {
             }
         }
     }
+    // Input path: the text-input import's arity is checked against the shim.
+    web.setTextInput(true, .{});
     // Surface path.
     const s: web.CanvasSurface = .{ .handle = @ptrFromInt(1) };
     const dev: gpu.Device = .{ .handle = @ptrFromInt(1) };

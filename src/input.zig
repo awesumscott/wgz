@@ -430,6 +430,23 @@ pub fn keyFromOrdinal(n: u32) Key {
     return std.enums.fromInt(Key, n) orelse .unidentified;
 }
 
+/// Millisecond timestamp from a (fractional) web `timeStamp`: wraps modulo 2^32 like Win32 tick counts; garbage gives 0.
+pub fn timeFromWeb(t: f64) u32 {
+    if (!(t >= 0 and t < 1e15)) return 0;
+    return @intFromFloat(@mod(t, 4294967296.0));
+}
+
+/// A `KeyEvent` from the raw values the web shim passes: the `Key` ordinal, the `Mods` bit pattern and a `timeStamp`.
+pub fn keyEventFromWeb(ordinal: u32, down: bool, repeat: bool, mods: u32, time_ms: f64) KeyEvent {
+    return .{
+        .key = keyFromOrdinal(ordinal),
+        .phase = if (down) .down else .up,
+        .repeat = down and repeat,
+        .mods = @bitCast(@as(u8, @truncate(mods & 0x1F))),
+        .time_ms = timeFromWeb(time_ms),
+    };
+}
+
 // ---------------------------------------------------------------- text
 
 /// True for the codepoints that may reach `InputEvent.text`: Unicode scalar values that are not
@@ -655,4 +672,30 @@ test "Utf16Assembler pairs surrogates and drops lone ones" {
     try T.expectEqual(@as(?u21, null), a.push(0xD83D));
     try T.expectEqual(@as(?u21, 'x'), a.push('x'));
     try T.expectEqual(@as(?u21, null), a.push(0xDE00));
+}
+
+test "keyEventFromWeb decodes the shim's raw arguments" {
+    const T = std.testing;
+    const down = keyEventFromWeb(@backingInt(Key.arrow_up), true, true, 0b10011, 1234.7);
+    try T.expectEqual(Key.arrow_up, down.key);
+    try T.expectEqual(KeyPhase.down, down.phase);
+    try T.expect(down.repeat);
+    try T.expect(down.mods.shift and down.mods.ctrl and down.mods.caps and !down.mods.alt and !down.mods.super);
+    try T.expectEqual(@as(u32, 1234), down.time_ms);
+    // Key-up never repeats; reserved mod bits and out-of-range keys are discarded.
+    const up = keyEventFromWeb(9999, false, true, 0xFF, 5);
+    try T.expectEqual(Key.unidentified, up.key);
+    try T.expectEqual(KeyPhase.up, up.phase);
+    try T.expect(!up.repeat);
+    try T.expectEqual(@as(u8, 0x1F), @as(u8, @bitCast(up.mods)));
+}
+
+test "timeFromWeb wraps like a 32-bit tick count and rejects garbage" {
+    const T = std.testing;
+    try T.expectEqual(@as(u32, 0), timeFromWeb(0));
+    try T.expectEqual(@as(u32, 41), timeFromWeb(41.9));
+    try T.expectEqual(@as(u32, 5), timeFromWeb(4294967296.0 + 5.5));
+    try T.expectEqual(@as(u32, 0), timeFromWeb(-1));
+    try T.expectEqual(@as(u32, 0), timeFromWeb(std.math.nan(f64)));
+    try T.expectEqual(@as(u32, 0), timeFromWeb(std.math.inf(f64)));
 }

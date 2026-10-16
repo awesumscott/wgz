@@ -12,9 +12,11 @@
 //! and panics reach the browser console.
 const std = @import("std");
 const gpu = @import("../gpu.zig");
+const input = @import("../input.zig");
 const c = gpu.c;
 
 extern "env" fn wgz_web_log(level: u32, ptr: [*]const u8, len: usize) void;
+extern "env" fn wgz_web_set_text_input(enabled: u32, x: f32, y: f32, w: f32, h: f32) void;
 
 // ---------------------------------------------------------------- logging
 
@@ -175,6 +177,12 @@ pub const Event = union(enum) {
     pointer: PointerEvent,
     wheel: WheelEvent,
     resize: ResizeEvent,
+    /// Physical key transition while the canvas (or its text textarea) has focus.
+    key: input.KeyEvent,
+    /// One committed codepoint; arrives only while text input is on (`setTextInput`), never a control character.
+    text: u21,
+    /// The canvas gained (true) or lost (false) keyboard focus; moving focus to its own text textarea is not a change.
+    focus: bool,
 };
 
 const queue_capacity = 512;
@@ -226,6 +234,26 @@ export fn wgz_web_wheel(x: f64, y: f64, dx: f64, dy: f64, buttons: u32, time_ms:
 
 export fn wgz_web_resize(width: u32, height: u32, dpr: f64) void {
     push(.{ .resize = .{ .width = width, .height = height, .device_pixel_ratio = dpr } });
+}
+
+export fn wgz_web_key(ordinal: u32, down: u32, repeat: u32, mods: u32, time_ms: f64) void {
+    push(.{ .key = input.keyEventFromWeb(ordinal, down != 0, repeat != 0, mods, time_ms) });
+}
+
+export fn wgz_web_text(codepoint: u32) void {
+    if (input.isTextCodepoint(codepoint)) push(.{ .text = @intCast(codepoint) });
+}
+
+export fn wgz_web_focus(focused: u32) void {
+    push(.{ .focus = focused != 0 });
+}
+
+/// Turns text input on or off. While on, committed text (typing, paste, IME results) arrives as `Event.text`,
+/// through a hidden `<textarea>` the shim places at `caret` (physical canvas pixels) so the browser's IME popup
+/// appears there; call it again when the caret moves. Turning it on moves keyboard focus to that textarea (key
+/// events keep flowing), turning it off hands focus back to the canvas.
+pub fn setTextInput(enabled: bool, caret: input.Rect) void {
+    wgz_web_set_text_input(@intFromBool(enabled), caret.x, caret.y, caret.width, caret.height);
 }
 
 // ---------------------------------------------------------------- canvas surface
