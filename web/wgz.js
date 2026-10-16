@@ -1105,6 +1105,7 @@ export function mergeImports(wgzImports, appImports, ctx) {
  * @param {(ms:number)=>void} [o.onFrame]  Called right after each `wgz_web_frame` on the same requestAnimationFrame (one loop for the app's JS-side pumps).
  * @param {object} [o.requiredLimits]
  * @param {(ctx:{memory():WebAssembly.Memory, instance():WebAssembly.Instance})=>Object<string,Function>} [o.imports]  The app's own wasm imports, merged into the "env" module and called once before instantiation. `ctx.memory()` / `ctx.instance()` work inside the returned functions (including during the app's `init`) but throw before instantiation. A name that collides with a wgz import, or a non-function value, makes `start` throw before instantiating.
+ * @param {boolean} [o.keyboard]  Opt in to keyboard handling (default false, so a page or UI framework that owns the keyboard keeps it): gives the canvas a tabindex, forwards keys, text (through a hidden textarea) and focus to the wasm, and cancels default actions of keys the page would act on. Without it none of that exists and `web.setTextInput` does nothing.
  * @param {boolean} [o.manualFrames]  No requestAnimationFrame loop: the host calls the wasm's own step export instead (tests, tooling); size changes are not applied.
  * @returns {Promise<{adapter, device, canvas, instance, memory, exports, object(handle:number):object|undefined, stop():void}>}  `object` resolves a wasm-side handle (e.g. a `wgz.gpu.Texture.handle`) to its JS WebGPU object, for hosts that fill resources from JS.
  */
@@ -1133,13 +1134,17 @@ export async function start(o) {
 	};
 	[canvas.width, canvas.height] = measure();
 
-	// Keyboard focus: the canvas must be focusable, and text arrives through a hidden textarea beside it.
-	const ownTabindex = !canvas.hasAttribute('tabindex');
+	// Keyboard (opt-in): the canvas must be focusable, and text arrives through a hidden textarea beside it.
+	const keyboard = !!o.keyboard;
+	const ownTabindex = keyboard && !canvas.hasAttribute('tabindex');
 	const prevOutline = canvas.style.outline;
-	if (ownTabindex) { canvas.tabIndex = 0; canvas.style.outline = 'none'; }
 	let wx = null; // the wasm exports, once instantiated
-	h.textInput = makeTextInput(canvas, (cp) => wx.wgz_web_text(cp));
-	const ta = h.textInput.el;
+	let ta = null;
+	if (keyboard) {
+		if (ownTabindex) { canvas.tabIndex = 0; canvas.style.outline = 'none'; }
+		h.textInput = makeTextInput(canvas, (cp) => wx.wgz_web_text(cp));
+		ta = h.textInput.el;
+	}
 
 	const importCtx = makeImportContext();
 	const imports = mergeImports(makeImports(h), o.imports, importCtx.ctx);
@@ -1177,27 +1182,30 @@ export async function start(o) {
 	};
 	for (const t of Object.keys(PHASES)) canvas.addEventListener(t, onPointer);
 
-	// Keys: physical position via e.code; modifiers and auto-repeat as the DOM reports them. They keep flowing while the
-	// hidden textarea has focus. Keys the page would act on (scroll, tab away, navigate) are cancelled.
-	const onKey = (e) => {
-		const down = e.type === 'keydown';
-		if (down && shouldPreventDefault(e, e.currentTarget === ta)) e.preventDefault();
-		x.wgz_web_key(keyOrdinal(e.code), down ? 1 : 0, e.repeat ? 1 : 0, packMods(e), e.timeStamp);
-	};
-	for (const el of [canvas, ta]) for (const t of ['keydown', 'keyup']) el.addEventListener(t, onKey);
+	let onKey = null, onFocus = null;
+	if (keyboard) {
+		// Keys: physical position via e.code; modifiers and auto-repeat as the DOM reports them. They keep flowing while the
+		// hidden textarea has focus. Keys the page would act on (scroll, tab away, navigate) are cancelled.
+		onKey = (e) => {
+			const down = e.type === 'keydown';
+			if (down && shouldPreventDefault(e, e.currentTarget === ta)) e.preventDefault();
+			x.wgz_web_key(keyOrdinal(e.code), down ? 1 : 0, e.repeat ? 1 : 0, packMods(e), e.timeStamp);
+		};
+		for (const el of [canvas, ta]) for (const t of ['keydown', 'keyup']) el.addEventListener(t, onKey);
 
-	// Focus of the canvas+textarea pair, reported once per real change. A click on the canvas while text input is on
-	// hands focus on to the textarea so typing keeps working.
-	let focused = false;
-	const ours = (t) => t === canvas || t === ta;
-	const onFocus = (e) => {
-		const step = focusStep(focused, e.type, ours(e.relatedTarget));
-		focused = step.focused;
-		if (step.emit) x.wgz_web_focus(focused ? 1 : 0);
-		if (e.type === 'focusin' && e.target === canvas && h.textInput.isOn()) ta.focus({ preventScroll: true });
-	};
-	for (const el of [canvas, ta]) for (const t of ['focusin', 'focusout']) el.addEventListener(t, onFocus);
-	if (canvas.ownerDocument.activeElement === canvas) { focused = true; x.wgz_web_focus(1); }
+		// Focus of the canvas+textarea pair, reported once per real change. A click on the canvas while text input is on
+		// hands focus on to the textarea so typing keeps working.
+		let focused = false;
+		const ours = (t) => t === canvas || t === ta;
+		onFocus = (e) => {
+			const step = focusStep(focused, e.type, ours(e.relatedTarget));
+			focused = step.focused;
+			if (step.emit) x.wgz_web_focus(focused ? 1 : 0);
+			if (e.type === 'focusin' && e.target === canvas && h.textInput.isOn()) ta.focus({ preventScroll: true });
+		};
+		for (const el of [canvas, ta]) for (const t of ['focusin', 'focusout']) el.addEventListener(t, onFocus);
+		if (canvas.ownerDocument.activeElement === canvas) { focused = true; x.wgz_web_focus(1); }
+	}
 
 	// Wheel: DOM deltas (pixel 100 = 1 notch, line 3 = 1 notch, page = 1) become notches with the Win32
 	// sign (positive dy = away from the user = deltaY negated). preventDefault needs a non-passive
@@ -1263,11 +1271,11 @@ export async function start(o) {
 			stopped = true; cancelAnimationFrame(raf); ro.disconnect();
 			for (const t of Object.keys(PHASES)) canvas.removeEventListener(t, onPointer);
 			canvas.removeEventListener('wheel', onWheel);
-			for (const el of [canvas, ta]) {
+			if (keyboard) for (const el of [canvas, ta]) {
 				for (const t of ['keydown', 'keyup']) el.removeEventListener(t, onKey);
 				for (const t of ['focusin', 'focusout']) el.removeEventListener(t, onFocus);
 			}
-			h.textInput.destroy();
+			if (h.textInput) h.textInput.destroy();
 			if (ownTabindex) { canvas.removeAttribute('tabindex'); canvas.style.outline = prevOutline; }
 		},
 	};

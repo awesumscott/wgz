@@ -203,7 +203,7 @@ pub fn main(init: std.process.Init) !void {
     win32.setProcessPerMonitorDpiAware();
     const host = try win32.HostWindow.create(alloc, std.unicode.utf8ToUtf16LeStringLiteral("wgz demo-win32"), 800, 500, true);
     defer host.destroy();
-    const child = try win32.ChildWindow.create(alloc, host.hwnd, .{ .width = 800, .height = 500 });
+    const child = try win32.ChildWindow.create(alloc, host.hwnd, .{ .width = 800, .height = 500, .keyboard = true });
     defer child.destroy();
     host.attach(child);
     _ = SetForegroundWindow(host.hwnd);

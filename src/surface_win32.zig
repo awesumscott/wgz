@@ -5,7 +5,7 @@
 //! when the process has not enabled mouse-in-pointer), keyboard keys, committed text and focus
 //! changes into a thread-safe `InputQueue`, plus size and DPI changes as `Metrics`.
 //!
-//! Keyboard: the window takes focus when a pointer goes down on it. Keys are identified by scan code
+//! Keyboard (opt-in with `ChildOptions.keyboard`, off by default so a UI framework hosting the surface keeps the keyboard): the window takes focus when a pointer goes down on it. Keys are identified by scan code
 //! (physical position), never by virtual key. `WM_CHAR` text (typed characters and IME commits, which
 //! `DefWindowProc` turns into `WM_CHAR`) is forwarded only while `setTextInput(true, ..)` is in effect.
 //! The pump must call `TranslateMessage` (as `HostWindow.pump` does) or no `WM_CHAR` is ever generated.
@@ -205,6 +205,11 @@ pub const ChildOptions = struct {
     /// disables legacy mouse messages for every window of the process, so it is off by default; the
     /// legacy mouse path produces the same `PointerEvent`s (mouse id `input.legacy_mouse_id`).
     mouse_in_pointer: bool = false,
+    /// Handle keyboard input: take keyboard focus when a pointer goes down, and forward keys, text and focus changes
+    /// (and manage the IME for `setTextInput`). Off by default so a host UI framework that owns the keyboard (Uno, WinUI)
+    /// keeps it: with `false` the window never takes focus or touches the IME and key, char and focus messages get plain
+    /// `DefWindowProc` handling, as before keyboard support existed. `setTextInput` is then a no-op.
+    keyboard: bool = false,
 };
 
 /// A wgz-owned child window of a host-provided parent. Heap-allocated: the WndProc keeps a pointer to it.
@@ -219,6 +224,8 @@ pub const ChildWindow = struct {
     dpi_: std.atomic.Value(u32),
     hook: ?MetricsHook = null,
     hook_ctx: ?*anyopaque = null,
+    /// `ChildOptions.keyboard`.
+    keyboard: bool,
     legacy_buttons: input.Buttons = .{},
     /// Text input is on (any thread sets it; the window thread reads it for `WM_CHAR`).
     text_input_: std.atomic.Value(bool) = .init(false),
@@ -245,13 +252,14 @@ pub const ChildWindow = struct {
             .alloc = alloc,
             .hwnd = undefined,
             .hinstance = hinst,
+            .keyboard = opts.keyboard,
             .width_ = .init(opts.width),
             .height_ = .init(opts.height),
             .dpi_ = .init(96),
         };
         self.hwnd = CreateWindowExW(0, child_class, null, WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN, opts.x, opts.y, @intCast(opts.width), @intCast(opts.height), parent, null, hinst, self) orelse return error.CreateWindowFailed;
         self.dpi_.store(GetDpiForWindow(self.hwnd), .release);
-        self.applyTextInput(); // text input starts off, so the IME stays out of the way
+        if (self.keyboard) self.applyTextInput(); // text input starts off, so the IME stays out of the way
         return self;
     }
 
@@ -278,8 +286,10 @@ pub const ChildWindow = struct {
     /// results, arrive as `InputEvent.text`; while off, none do and the IME is detached. Call it again
     /// whenever the caret moves. Safe from any thread (typically the render thread): the state is stored
     /// atomically and the IME part is applied on the window thread through a posted message, so it takes
-    /// effect once the window thread next pumps, while the gating of `text` events is immediate.
+    /// effect once the window thread next pumps, while the gating of `text` events is immediate. A no-op unless the
+    /// window was created with `ChildOptions.keyboard`.
     pub fn setTextInput(self: *ChildWindow, enabled: bool, caret: input.Rect) void {
+        if (!self.keyboard) return;
         self.caret_lock.lock();
         self.caret = caret;
         self.caret_lock.unlock();
@@ -477,6 +487,10 @@ fn childProc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) callconv(.win
     const raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
     if (raw == 0) return DefWindowProcW(hwnd, msg, wparam, lparam);
     const self: *ChildWindow = @ptrFromInt(@as(usize, @bitCast(raw)));
+    if (!self.keyboard) switch (msg) {
+        input.wm.keydown, input.wm.keyup, input.wm.syskeydown, input.wm.syskeyup, input.wm.char, input.wm.syschar, input.wm.sysdeadchar, input.wm.setfocus, input.wm.killfocus, WM_WGZ_TEXT_INPUT => return DefWindowProcW(hwnd, msg, wparam, lparam),
+        else => {},
+    };
     switch (msg) {
         WM_SIZE => {
             self.publish(.{ .width = @as(u16, @truncate(@as(usize, @bitCast(lparam)))), .height = @as(u16, @truncate(@as(usize, @bitCast(lparam)) >> 16)), .dpi = GetDpiForWindow(hwnd) });
@@ -525,7 +539,7 @@ fn childProc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) callconv(.win
             return 0;
         },
         input.wm.pointerdown, input.wm.lbuttondown, input.wm.rbuttondown, input.wm.mbuttondown, input.wm.xbuttondown => {
-            self.takeFocus();
+            if (self.keyboard) self.takeFocus();
             if (msg == input.wm.pointerdown) self.onPointer(msg, wparam, lparam) else self.onLegacyMouse(msg, wparam, lparam);
             return 0;
         },
@@ -617,8 +631,11 @@ fn hostProc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) callconv(.wina
         },
         input.wm.setfocus => {
             // Keyboard focus belongs to the wgz child, which reports it.
-            if (self.child) |ch| _ = SetFocus(ch.hwnd);
-            return 0;
+            if (self.child) |ch| if (ch.keyboard) {
+                _ = SetFocus(ch.hwnd);
+                return 0;
+            };
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
         },
         WM_DESTROY => {
             self.closed = true;

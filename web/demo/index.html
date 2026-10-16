@@ -30,7 +30,7 @@
     logEl.scrollTop = logEl.scrollHeight;
   };
   try {
-    window.wgz = await start({ wasm: 'demo.wasm', canvas: document.getElementById('c'), log,
+    window.wgz = await start({ wasm: 'demo.wasm', canvas: document.getElementById('c'), log, keyboard: true,
       // An app-supplied import; the wasm calls it from init, so ctx.memory() must already work there.
       imports: (ctx) => ({
         demo_note(ptr, len) {

@@ -259,7 +259,8 @@ export fn wgz_web_focus(focused: u32) void {
 /// Turns text input on or off. While on, committed text (typing, paste, IME results) arrives as `Event.text`,
 /// through a hidden `<textarea>` the shim places at `caret` (physical canvas pixels) so the browser's IME popup
 /// appears there; call it again when the caret moves. Turning it on moves keyboard focus to that textarea (key
-/// events keep flowing), turning it off hands focus back to the canvas.
+/// events keep flowing), turning it off hands focus back to the canvas. A no-op unless the page started the shim with
+/// `keyboard: true`.
 pub fn setTextInput(enabled: bool, caret: input.Rect) void {
     wgz_web_set_text_input(@intFromBool(enabled), caret.x, caret.y, caret.width, caret.height);
 }

@@ -33,10 +33,14 @@ const Rig = struct {
     child: *win32.ChildWindow,
 
     fn init() !Rig {
+        return initOpts(true);
+    }
+
+    fn initOpts(keyboard: bool) !Rig {
         const alloc = std.testing.allocator;
         const host = try win32.HostWindow.create(alloc, std.unicode.utf8ToUtf16LeStringLiteral("wgz key test"), 200, 120, false);
         errdefer host.destroy();
-        const child = try win32.ChildWindow.create(alloc, host.hwnd, .{ .width = 200, .height = 120 });
+        const child = try win32.ChildWindow.create(alloc, host.hwnd, .{ .width = 200, .height = 120, .keyboard = keyboard });
         host.attach(child);
         var r: Rig = .{ .host = host, .child = child };
         r.drain();
@@ -390,5 +394,37 @@ test "focus: keys still down when focus is lost are released before the focus ev
     _ = try rig.popKey();
     rig.send(WM_KILLFOCUS, 0, 0);
     try std.testing.expect(!(try rig.popFocus()));
+    try rig.expectEmpty();
+}
+
+test "keyboard off (the default): no focus grab, no key, text or focus events, setTextInput is a no-op" {
+    var rig = try Rig.initOpts(false);
+    defer rig.deinit();
+    try std.testing.expect(GetFocus() != rig.child.hwnd);
+    rig.send(input.wm.pointerdown, 1, 0);
+    rig.send(input.wm.lbuttondown, 1, 0x00050005);
+    rig.send(input.wm.lbuttonup, 0, 0x00050005);
+    try std.testing.expect(GetFocus() != rig.child.hwnd);
+    var saw_down = false;
+    while (rig.child.input.pop()) |ev| switch (ev) {
+        .pointer => |p| if (p.phase == .down) {
+            saw_down = true;
+        },
+        else => try std.testing.expect(false),
+    };
+    try std.testing.expect(saw_down);
+
+    rig.child.setTextInput(true, .{ .x = 1, .y = 2, .width = 3, .height = 4 });
+    rig.drain();
+    rig.send(WM_KEYDOWN, 'A', keyLParam(0x1E, false, false, false));
+    rig.send(WM_KEYUP, 'A', keyLParam(0x1E, false, true, true));
+    rig.send(WM_SYSKEYDOWN, 'A', keyLParam(0x1E, false, false, false) | (1 << 29));
+    rig.send(WM_CHAR, 'a', 1);
+    rig.send(WM_SETFOCUS, 0, 0);
+    rig.send(WM_KILLFOCUS, 0, 0);
+    try rig.expectEmpty();
+    // The host does not forward its focus to a child that has the keyboard off.
+    _ = SendMessageW(rig.host.hwnd, WM_SETFOCUS, 0, 0);
+    try std.testing.expect(GetFocus() != rig.child.hwnd);
     try rig.expectEmpty();
 }
