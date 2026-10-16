@@ -23,3 +23,7 @@
 {"op":"in","task":"01M51YG7CMHWMY6P17DXRK3MY1","arc":"01M51PQWHK3A34DN7T03FS3JZW","seq":0,"ts":1792140647831}
 {"op":"setPriority","id":"01M51S3VYMGK8MRYFW4SPDY2BT","priority":10,"ts":1792140984694}
 {"op":"setState","id":"01M51S3VYMGK8MRYFW4SPDY2BT","state":"leased","holder":"lane-depth","ts":1792140984713}
+{"op":"setState","id":"01M51S3VYMGK8MRYFW4SPDY2BT","state":"done","ts":1792143205917}
+{"op":"add","id":"01M520Y9H3KFRZ0R12WHNVYNF3","title":"RenderPass.setBlendConstant and the rest of the RenderPass encoder surface not yet wrapped (only setPipeline/BindGroup/Vertex/Index/Viewport/Scissor/StencilReference)","body":"Noticed while adding setStencilReference (2026-10-16): wgpuRenderPassEncoderSetBlendConstant, draw*Indirect, push/pop debug groups, insertDebugMarker, beginOcclusionQuery/endOcclusionQuery and executeBundles have no wrapper (and no shim import). Add each with a shim entry (check_imports arity) and a test when a consumer needs it; blend constant first (guitar-tutor's see-through hand may use constant alpha).","tags":[],"short":"01M520Y9H","ts":1792143205923}
+{"op":"setPriority","id":"01M520Y9H3KFRZ0R12WHNVYNF3","priority":60,"ts":1792143205926}
+{"op":"in","task":"01M520Y9H3KFRZ0R12WHNVYNF3","arc":"01M51PQWHK3A34DN7T03FS3JZW","seq":0,"ts":1792143205929}
