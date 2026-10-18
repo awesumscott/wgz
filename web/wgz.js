@@ -53,7 +53,7 @@ class Surface {
 	}
 }
 
-class Host {
+export class Host {
 	constructor(log) {
 		this.log = log || (() => {});
 		this.objs = [null];
@@ -286,7 +286,8 @@ class Host {
 				this.fire(errInfo, [h.devicePtr, type], msg);
 			}
 		});
-		device.lost.then((info) => this.log(0, `WebGPU device lost (${info.reason}): ${info.message}`));
+		// The browser resolves `lost` with reason 'destroyed' only for the app's own device.destroy(): a deliberate shutdown, logged at debug (3) rather than as an error.
+		device.lost.then((info) => this.log(info.reason === 'destroyed' ? 3 : 0, `WebGPU device lost (${info.reason}): ${info.message}`));
 	}
 
 	async requestAdapter(o) {
