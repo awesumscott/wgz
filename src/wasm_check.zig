@@ -34,7 +34,7 @@ export fn wgz_smoke_device(handle: ?*anyopaque) u32 {
     return 1;
 }
 
-/// Compiles and runs the cross-thread queue on the single-threaded wasm path (regression guard: it once failed to build there).
+/// Compiles the cross-thread queue on the single-threaded wasm path (regression guard: it once failed to build there; never called).
 export fn wgz_smoke_queue() u32 {
     const sync = @import("wgz").sync;
     var waker: sync.Waker = .{};
