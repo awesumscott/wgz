@@ -1,18 +1,30 @@
-//! Small threading primitives shared by the input queue and the frame loop. They avoid `std.Io`
-//! so they work from plain OS threads (window thread, render thread, host threads) with no setup.
+//! Small threading primitives shared by the input queue and the frame loop. `SpinLock`, `Waker` and `BoundedQueue` avoid
+//! `std.Io` setup so they work from plain OS threads (window thread, render thread, host threads) with nothing to initialise.
+//! On single-threaded targets (`builtin.single_threaded`, and wasm32 where threads are unavailable) the same API compiles to
+//! plain single-thread code: locks are no-ops, a `Waker` only remembers a pending wake and never sleeps, and the queue's
+//! drop counter is a plain integer (wasm32 has no 64-bit atomics). One queue type can therefore serve desktop and web.
 const std = @import("std");
 const builtin = @import("builtin");
 
+/// True where nothing can run concurrently or sleep (single-threaded builds, wasm32).
+const single = builtin.single_threaded or builtin.target.cpu.arch == .wasm32;
+
 /// Test-and-set spin lock with yielding back-off. Only ever guards a few-instruction critical section.
-pub const SpinLock = struct {
+/// A no-op on single-threaded targets (wasm), where nothing can contend.
+pub const SpinLock = if (single) struct {
+    /// No-op: one thread.
+    pub fn lock(_: *@This()) void {}
+    /// No-op.
+    pub fn unlock(_: *@This()) void {}
+} else struct {
     locked: std.atomic.Value(bool) = .init(false),
 
     /// Acquires the lock.
-    pub fn lock(self: *SpinLock) void {
+    pub fn lock(self: *@This()) void {
         while (self.locked.cmpxchgWeak(false, true, .acquire, .monotonic) != null) std.Thread.yield() catch {};
     }
     /// Releases the lock.
-    pub fn unlock(self: *SpinLock) void {
+    pub fn unlock(self: *@This()) void {
         self.locked.store(false, .release);
     }
 };
@@ -20,7 +32,7 @@ pub const SpinLock = struct {
 /// Blocking futex mutex: an uncontended acquire is one compare-exchange, a contended one parks the thread instead of burning a core.
 /// The right lock for sections that can run long (allocation, copying) or that threads of different priority share; a no-op on
 /// single-threaded targets (wasm), where nothing can contend. Not recursive.
-pub const Mutex = if (builtin.single_threaded or builtin.target.cpu.arch == .wasm32) struct {
+pub const Mutex = if (single) struct {
     /// No-op: one thread.
     pub fn lock(_: *@This()) void {}
     /// No-op.
@@ -40,17 +52,32 @@ pub const Mutex = if (builtin.single_threaded or builtin.target.cpu.arch == .was
 
 /// Cross-thread wake-up for a thread that sleeps until there is work: `wake` from any thread, `waitMs` on the sleeper.
 /// A wake that lands before the wait is not lost (the next wait returns at once); wakes coalesce into one.
-pub const Waker = struct {
+/// On single-threaded targets (wasm) nothing can sleep: `wake` records a pending wake and `waitMs` returns at once,
+/// reporting (and consuming) it.
+pub const Waker = if (single) struct {
+    pending: bool = false,
+
+    /// Records a wake for the next `waitMs`; repeated wakes coalesce.
+    pub fn wake(self: *@This()) void {
+        self.pending = true;
+    }
+    /// Returns whether a wake was pending, consuming it; never sleeps.
+    pub fn waitMs(self: *@This(), _: u32) bool {
+        const p = self.pending;
+        self.pending = false;
+        return p;
+    }
+} else struct {
     word: std.atomic.Value(u32) = .init(0),
 
     /// Wakes the waiter, or makes its next `waitMs` return immediately. Safe from any thread.
-    pub fn wake(self: *Waker) void {
+    pub fn wake(self: *@This()) void {
         if (self.word.swap(1, .release) == 1) return;
         std.Io.Threaded.global_single_threaded.io().futexWake(u32, &self.word.raw, 1);
     }
 
     /// Blocks for at most `ms` milliseconds until woken; returns whether a wake was consumed. Single sleeper only.
-    pub fn waitMs(self: *Waker, ms: u32) bool {
+    pub fn waitMs(self: *@This(), ms: u32) bool {
         if (self.word.swap(0, .acquire) == 1) return true;
         const io = std.Io.Threaded.global_single_threaded.io();
         io.futexWaitTimeout(u32, &self.word.raw, 0, .{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } }) catch {};
@@ -59,14 +86,15 @@ pub const Waker = struct {
 };
 
 /// Fixed-capacity, lock-protected FIFO ring usable from any number of producer and consumer threads.
-/// `push` never blocks: when full it rejects the item and counts it in `dropped`.
+/// `push` never blocks: when full it rejects the item and counts it in `dropped`. Same API on every target (see the module header
+/// for the single-threaded behaviour).
 pub fn BoundedQueue(comptime T: type, comptime capacity: usize) type {
     return struct {
         lock: SpinLock = .{},
         buf: [capacity]T = undefined,
         head: usize = 0,
         len_: usize = 0,
-        dropped_: std.atomic.Value(u64) = .init(0),
+        dropped_: if (single) u64 else std.atomic.Value(u64) = if (single) 0 else .init(0),
         /// Woken after every accepted `push` when set, so a consumer that sleeps while idle sees new items at once.
         waker: ?*Waker = null,
 
@@ -78,7 +106,7 @@ pub fn BoundedQueue(comptime T: type, comptime capacity: usize) type {
                 self.lock.lock();
                 defer self.lock.unlock();
                 if (self.len_ == capacity) {
-                    _ = self.dropped_.fetchAdd(1, .monotonic);
+                    if (single) self.dropped_ += 1 else _ = self.dropped_.fetchAdd(1, .monotonic);
                     return false;
                 }
                 self.buf[(self.head + self.len_) % capacity] = item;
@@ -115,7 +143,7 @@ pub fn BoundedQueue(comptime T: type, comptime capacity: usize) type {
         }
         /// Items rejected because the queue was full, since creation.
         pub fn dropped(self: *const Self) u64 {
-            return self.dropped_.load(.monotonic);
+            return if (single) self.dropped_ else self.dropped_.load(.monotonic);
         }
     };
 }
@@ -227,7 +255,7 @@ pub fn cpuNs() i96 {
 }
 
 test "mutex excludes concurrent increments" {
-    if (builtin.single_threaded or builtin.target.cpu.arch == .wasm32) return error.SkipZigTest;
+    if (single) return error.SkipZigTest;
     const T = struct {
         m: Mutex = .{},
         n: u64 = 0,
@@ -285,7 +313,7 @@ fn benchLock(comptime L: type, threads: usize, iters: usize, work: usize, long_e
 }
 
 test "bench: spin lock against futex mutex (4 threads, 32 threads oversubscribed, long holds)" {
-    if (builtin.single_threaded or builtin.target.cpu.arch == .wasm32) return error.SkipZigTest;
+    if (single) return error.SkipZigTest;
     const cases = [_]struct { name: []const u8, threads: usize, iters: usize, work: usize, long_every: usize, long_work: usize }{
         .{ .name = "4 threads, tiny section", .threads = 4, .iters = 200_000, .work = 2, .long_every = 0, .long_work = 0 },
         .{ .name = "32 threads (2x cores), tiny section", .threads = 32, .iters = 50_000, .work = 2, .long_every = 0, .long_work = 0 },
