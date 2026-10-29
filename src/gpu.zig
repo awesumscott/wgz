@@ -85,6 +85,7 @@ pub const TextureFormat = enum(u32) {
     rgba8_unorm = c.WGPUTextureFormat_RGBA8Unorm,
     rgba8_unorm_srgb = c.WGPUTextureFormat_RGBA8UnormSrgb,
     rgba8_uint = c.WGPUTextureFormat_RGBA8Uint,
+    rgb10_a2_unorm = c.WGPUTextureFormat_RGB10A2Unorm,
     bgra8_unorm = c.WGPUTextureFormat_BGRA8Unorm,
     bgra8_unorm_srgb = c.WGPUTextureFormat_BGRA8UnormSrgb,
     rg32_float = c.WGPUTextureFormat_RG32Float,
@@ -103,7 +104,7 @@ pub const TextureFormat = enum(u32) {
         return switch (self) {
             .r8_unorm, .r8_snorm, .r8_uint, .r8_sint => 1,
             .r16_uint, .r16_float, .rg8_unorm => 2,
-            .r32_float, .r32_uint, .r32_sint, .rg16_float, .rgba8_unorm, .rgba8_unorm_srgb, .rgba8_uint, .bgra8_unorm, .bgra8_unorm_srgb, .depth32_float => 4,
+            .r32_float, .r32_uint, .r32_sint, .rg16_float, .rgb10_a2_unorm, .rgba8_unorm, .rgba8_unorm_srgb, .rgba8_uint, .bgra8_unorm, .bgra8_unorm_srgb, .depth32_float => 4,
             .rg32_float, .rgba16_float => 8,
             .rgba32_float => 16,
             else => null,
@@ -1325,6 +1326,7 @@ pub const RenderPipeline = struct {
     }
     /// The auto-derived layout of group `index` (release with `deinit`).
     pub fn bindGroupLayout(self: RenderPipeline, index: u32) BindGroupLayout {
+        fault.made(); // the layout's deinit counts as a drop
         return .{ .handle = c.wgpuRenderPipelineGetBindGroupLayout(self.handle, index).? };
     }
 };
@@ -1339,6 +1341,7 @@ pub const ComputePipeline = struct {
     }
     /// The auto-derived layout of group `index` (release with `deinit`).
     pub fn bindGroupLayout(self: ComputePipeline, index: u32) BindGroupLayout {
+        fault.made(); // the layout's deinit counts as a drop
         return .{ .handle = c.wgpuComputePipelineGetBindGroupLayout(self.handle, index).? };
     }
 };

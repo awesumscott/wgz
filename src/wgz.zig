@@ -14,6 +14,12 @@ pub const origin = @import("origin.zig");
 /// Surface-less device and readback helpers for tests and offline rendering (native only).
 pub const headless = if (gpu.is_wasm) struct {} else @import("headless.zig");
 
+/// Acid-style scenes (grids of one-feature tiles), their comparator and references; every target renders the same commands.
+pub const acid = @import("acid.zig");
+
+/// Native driver of the acid scenes: blocking readback and PNG output (native only).
+pub const acid_native = if (gpu.is_wasm) struct {} else @import("acid_native.zig");
+
 /// Pointer events, metrics and the thread-safe input queue (platform-neutral).
 pub const input = @import("input.zig");
 
@@ -44,6 +50,9 @@ test {
     _ = @import("origin.zig");
     _ = @import("gpu_timer.zig");
     _ = @import("gpu_tests.zig");
+    _ = @import("png.zig");
+    _ = acid;
+    if (!gpu.is_wasm) _ = @import("acid_tests.zig");
     _ = @import("fault_tests.zig");
     _ = input;
     _ = sync;

@@ -30,6 +30,22 @@ pub fn build(b: *std.Build) !void {
 
     addCoverageStep(b, try createWgz(b, target, .debug, ndk), null);
 
+    // Rewrites the acid references from wgpu-native on lavapipe. Explicit and separate: no test run ever writes them.
+    const baseline = b.addExecutable(.{
+        .name = "acid_baseline",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/acid_baseline.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "wgz", .module = m }},
+        }),
+    });
+    const run_baseline = b.addRunArtifact(baseline);
+    run_baseline.addArg("src/acid/ref");
+    run_baseline.setCwd(b.path("."));
+    run_baseline.has_side_effects = true;
+    b.step("acid-baseline", "Rewrite src/acid/ref/*.png from wgpu-native on lavapipe (review by eye, then commit)").dependOn(&run_baseline.step);
+
     // x86_64-windows-gnu test binary, run directly from WSL through Windows interop so the
     // tests exercise D3D12 / the real GPU.
     const win_target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .windows, .abi = .gnu });

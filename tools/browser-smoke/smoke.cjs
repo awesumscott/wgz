@@ -1,6 +1,6 @@
 // Headless-Chromium smoke of the web demo (`zig build web-smoke`, which builds `web-demo` first).
 // Serves zig-out/web-demo itself (node:http, port 0), drives Chromium through Playwright and closes both on every exit path.
-// Fails on any demo selftest that reports FAILED or never reports, any console error line (wgz ERROR-level logs included) and
+// Fails on any acid tile that reports FAILED or never reports, any console error line (wgz ERROR-level logs included) and
 // any pageerror; then runs the keyboard, text and focus input checks, once with `?keyboard=0` for the keyboard-off page.
 // Exit 0 on pass or skip (no Playwright or Chromium: a message says so), 1 on a failed check, 2 on an exception.
 // WGZ_PLAYWRIGHT: path of a playwright package (default: playwright-core from tools/browser-smoke/node_modules, `npm ci` there);
@@ -9,14 +9,13 @@ const fs = require('node:fs');
 const http = require('node:http');
 const path = require('node:path');
 
-// Every selftest in web/demo/main.zig must log one of these as `selftest <name>: OK`; one that stays silent fails the run.
-const SELFTESTS = [
-	'compute + mapped-at-creation + mapAsync',
-	'writeTexture + copyTextureToBuffer',
-	'msaa 4x + depth + resolve',
-	'reversed-z depth',
-	'stencil reference',
-];
+// The demo announces the acid tile list (`wgz.acid.scenes`, the same list the native tests run) as one
+// `acid tiles: <scene>/<tile> ...` line, then every tile must log `acid <scene>/<tile>: OK`; a silent tile fails the run.
+const acidTiles = (logs) => {
+	const l = logs.find((x) => x.startsWith('acid tiles:'));
+	return l ? l.slice('acid tiles:'.length).trim().split(/\s+/).filter(Boolean) : [];
+};
+const acidOk = (logs, tile) => logs.includes('acid ' + tile + ': OK');
 const ROOT = path.resolve(__dirname, '../../zig-out/web-demo');
 const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.wasm': 'application/wasm' };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -53,20 +52,21 @@ async function run(browser, base) {
 			const t = m.text().replace(/^\[wgz\] /, '');
 			logs.push(t);
 			if (m.type() === 'error') problems.push(`${tag} console error: ${t}`);
-			if (/^selftest .*FAILED/.test(t)) problems.push(`${tag} ${t}`);
+			if (/^acid .*FAILED/.test(t)) problems.push(`${tag} ${t}`);
 		});
 		pg.on('pageerror', (e) => { logs.push('PAGEERROR ' + e.message); problems.push(`${tag} pageerror: ${e.message}`); });
 	};
-	const reported = (logs) => SELFTESTS.every((n) => logs.some((l) => l.startsWith('selftest ' + n + ': OK')));
+	const reported = (logs) => { const t = acidTiles(logs); return t.length > 0 && t.every((n) => acidOk(logs, n)); };
 
 	const page = await browser.newPage({ viewport: { width: 800, height: 500 } });
 	const logs = [];
 	watch(page, logs, 'keyboard-on page');
 	await page.goto(base + '/');
 
-	// Every selftest must report OK; a FAILED or silent one stops the wait (and fails below).
+	// Every announced acid tile must report OK; a FAILED or silent one stops the wait (and fails below).
 	for (let i = 0; i < 600 && !reported(logs) && !problems.length; i++) await sleep(100);
-	for (const name of SELFTESTS) check('selftest ' + name + ' reported OK', logs.some((l) => l.startsWith('selftest ' + name + ': OK')), logs.filter((l) => l.startsWith('selftest')));
+	check('acid tile list announced', acidTiles(logs).length > 0, logs.filter((l) => l.startsWith('acid')));
+	for (const tile of acidTiles(logs)) check('acid ' + tile + ' reported OK', acidOk(logs, tile), logs.filter((l) => l.startsWith('acid ' + tile)));
 	check('no console errors or pageerrors while the demo started', problems.length === 0, problems);
 
 	const mark = () => logs.length;
@@ -223,7 +223,7 @@ async function run(browser, base) {
 		// Stopped once two reads 300 ms apart agree.
 		const settle = async () => { let a = await frames(); for (let i = 0; i < 40; i++) { await sleep(300); const b = await frames(); if (b === a) return b; a = b; } return -1; };
 		const idleAt = await settle();
-		check('idle page: selftests reported OK', reported(logs3), logs3.filter((l) => l.startsWith('selftest')));
+		check('idle page: acid tiles reported OK', reported(logs3), logs3.filter((l) => l.startsWith('acid')));
 		check('idle page: frame calls stop after the demo answers idle', idleAt >= 30, idleAt);
 		await sleep(600);
 		check('idle page: still no frames 600 ms later', (await frames()) === idleAt, [idleAt, await frames()]);
@@ -256,7 +256,7 @@ async function run(browser, base) {
 		check('idle page: JS wake() runs exactly one frame for three wakes', woken === 1, woken);
 		await p3.close();
 	}
-	check('no console errors, pageerrors or FAILED selftests in the whole run', problems.length === 0, problems);
+	check('no console errors, pageerrors or FAILED acid tiles in the whole run', problems.length === 0, problems);
 	const bad = results.filter((r) => !r).length;
 	console.log(`${results.length - bad}/${results.length} checks passed`);
 	return bad === 0;

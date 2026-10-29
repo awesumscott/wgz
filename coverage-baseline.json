@@ -1,25 +1,30 @@
 {
 	"coverage": {
-		"percent": 99.82,
-		"covered": 1136,
-		"total": 1138,
+		"percent": 99.9,
+		"covered": 1922,
+		"total": 1924,
 		"tests": {
-			"passed": 50,
-			"skipped": 2,
+			"passed": 78,
+			"skipped": 3,
 			"failed": 0
 		},
 		"files": {
+			"acid.zig": 100.0,
+			"acid_native.zig": 100.0,
 			"fault.zig": 100.0,
 			"frame_loop.zig": 100.0,
-			"gpu.zig": 99.44,
+			"gpu.zig": 99.52,
 			"gpu_timer.zig": 100.0,
 			"headless.zig": 100.0,
 			"input.zig": 100.0,
 			"origin.zig": 100.0,
+			"png.zig": 100.0,
 			"sync.zig": 100.0,
+			"tick.zig": 100.0,
 			"wgz.zig": 100.0
 		},
 		"not_measured_files": [
+			"acid_baseline.zig",
 			"android.zig",
 			"demo_win32.zig",
 			"surface.zig",
