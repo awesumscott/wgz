@@ -37,6 +37,8 @@ pub const frame_loop = if (gpu.is_wasm) struct {} else @import("frame_loop.zig")
 
 /// Win32 child-window surface with WM_POINTER input (Windows only).
 pub const win32 = if (builtin.target.os.tag == .windows) @import("surface_win32.zig") else struct {};
+/// Synthetic multi-touch injection for tests and demos (Windows only).
+pub const touch_inject = if (builtin.target.os.tag == .windows) @import("touch_inject_win32.zig") else struct {};
 /// Android helpers: logcat sink for `std.log` (Android only).
 pub const android = if (builtin.target.abi.isAndroid()) @import("android.zig") else struct {};
 /// Browser host: canvas surface, input queue, app entry exports (wasm only).
@@ -56,6 +58,7 @@ test {
     _ = @import("fault_tests.zig");
     _ = input;
     _ = sync;
+    _ = @import("input_queue.zig");
     _ = tick;
     if (!gpu.is_wasm) _ = @import("frame_loop.zig");
     if (builtin.target.os.tag == .windows) {

@@ -3,6 +3,8 @@ const std = @import("std");
 const gpu = @import("gpu.zig");
 const win32 = @import("surface_win32.zig");
 const input = @import("input.zig");
+const sync = @import("sync.zig");
+const touch_inject = @import("touch_inject_win32.zig");
 
 extern "user32" fn SendMessageW(win32.HWND, u32, usize, isize) callconv(.winapi) isize;
 extern "user32" fn SetFocus(?win32.HWND) callconv(.winapi) ?win32.HWND;
@@ -37,6 +39,21 @@ const Rig = struct {
 
     fn init() !Rig {
         return initOpts(true);
+    }
+
+    /// A visible host `w` x `h` with a child filling it, so injected touch lands on the child.
+    fn initVisible(w: u32, h: u32) !Rig {
+        win32.setProcessPerMonitorDpiAware(); // injected coordinates are physical pixels
+        const alloc = std.testing.allocator;
+        const host = try win32.HostWindow.create(alloc, std.unicode.utf8ToUtf16LeStringLiteral("wgz touch test"), w, h, true);
+        errdefer host.destroy();
+        const child = try win32.ChildWindow.create(alloc, host.hwnd, .{ .width = w, .height = h });
+        host.attach(child);
+        // Above the person's other windows for the test's duration (touch goes to the window under the point).
+        _ = SetWindowPos(host.hwnd, @ptrFromInt(@as(usize, @bitCast(@as(isize, -1)))), 0, 0, 0, 0, 0x1 | 0x2 | 0x10); // NOSIZE | NOMOVE | NOACTIVATE
+        var r: Rig = .{ .host = host, .child = child };
+        r.drain();
+        return r;
     }
 
     fn initOpts(keyboard: bool) !Rig {
@@ -459,4 +476,196 @@ test "keyboard off (the default): no focus grab, no key, text or focus events, s
     _ = SendMessageW(rig.host.hwnd, WM_SETFOCUS, 0, 0);
     try std.testing.expect(GetFocus() != rig.child.hwnd);
     try rig.expectEmpty();
+}
+
+extern "user32" fn SetWindowPos(win32.HWND, ?win32.HWND, i32, i32, i32, i32, u32) callconv(.winapi) i32;
+extern "user32" fn WindowFromPoint(ScreenPoint) callconv(.winapi) ?win32.HWND;
+const ScreenPoint = extern struct { x: i32, y: i32 };
+extern "user32" fn ClientToScreen(win32.HWND, *ScreenPoint) callconv(.winapi) i32;
+
+/// A screen point for the `col`-th of 10 columns and `row`-th of 8 rows of contacts inside the child's client area, shifted by `dx`.
+fn contactAt(rig: *Rig, i: u32, dx: i32) touch_inject.Contact {
+    var p: ScreenPoint = .{ .x = 20 + @as(i32, @intCast(i % 10)) * 60, .y = 15 + @as(i32, @intCast(i / 10)) * 45 };
+    _ = ClientToScreen(rig.child.hwnd, &p);
+    return .{ .id = i, .x = p.x + dx, .y = p.y, .phase = .update };
+}
+
+/// Injects one report of `n` contacts, all with `phase`, at offset `dx`, then pumps so the window procedure sees the pointer messages.
+fn report(rig: *Rig, inj: *touch_inject.Injector, n: u32, phase: touch_inject.Phase, dx: i32) !void {
+    var cs: [touch_inject.max_contacts]touch_inject.Contact = undefined;
+    for (0..n) |i| {
+        cs[i] = contactAt(rig, @intCast(i), dx);
+        cs[i].phase = phase;
+    }
+    try deliver(rig, inj, cs[0..n]);
+}
+
+fn deliver(rig: *Rig, inj: *touch_inject.Injector, cs: []const touch_inject.Contact) !void {
+    const n: u32 = @intCast(cs.len);
+    if (WindowFromPoint(.{ .x = cs[0].x, .y = cs[0].y }) != rig.child.hwnd) {
+        std.debug.print("skipping: another window covers the test window, so injected touch would not reach it\n", .{});
+        return error.SkipZigTest;
+    }
+    const before = rig.child.input.pushedTotal();
+    inj.frame(cs[0..n]) catch |e| {
+        std.debug.print("touch injection of {d} contacts failed: {s} GetLastError={d}\n", .{ n, @errorName(e), touch_inject.last_failure.code });
+        return e;
+    };
+    // Delivery is asynchronous (the input stack takes up to a few hundred ms): pump until at least `n` events were queued,
+    // then until nothing new arrives for 15 ms (contacts not updated for about 100 ms are lifted by Windows).
+    var waited: u32 = 0;
+    var quiet: u32 = 0;
+    var seen = rig.child.input.pushedTotal();
+    while (waited < 3000 and (rig.child.input.pushedTotal() - before < n or quiet < 15)) {
+        sync.sleepMs(5);
+        waited += 5;
+        _ = rig.host.pump();
+        const now = rig.child.input.pushedTotal();
+        quiet = if (now == seen) quiet + 5 else 0;
+        seen = now;
+    }
+}
+
+const TouchTally = struct {
+    downs: [touch_inject.max_contacts]u32 = @splat(0),
+    ups: [touch_inject.max_contacts]u32 = @splat(0),
+    ids: [touch_inject.max_contacts]u32 = undefined,
+    n: usize = 0,
+    cancels: usize = 0,
+    moves: usize = 0,
+    start_x: [touch_inject.max_contacts]f32 = @splat(0),
+    last_x: [touch_inject.max_contacts]f32 = @splat(-1),
+
+    fn downsSeen(self: *const TouchTally) u32 {
+        var d: u32 = 0;
+        for (self.downs[0..self.n]) |v| d += v;
+        return d;
+    }
+
+    fn slot(self: *TouchTally, id: u32) !usize {
+        for (self.ids[0..self.n], 0..) |v, i| if (v == id) return i;
+        if (self.n == self.ids.len) return error.TooManyDistinctIds;
+        self.ids[self.n] = id;
+        self.n += 1;
+        return self.n - 1;
+    }
+
+    /// Consumes the queue; fails when a touch event for a contact arrives out of order (move before down, anything after up).
+    fn drain(self: *TouchTally, rig: *Rig) !void {
+        _ = rig.host.pump();
+        while (rig.child.input.pop()) |ev| switch (ev) {
+            .pointer => |p| {
+                if (p.kind != .touch) continue;
+                if (p.phase == .enter or p.phase == .leave or p.phase == .wheel) continue;
+                const s = try self.slot(p.id);
+                switch (p.phase) {
+                    .down => {
+                        self.downs[s] += 1;
+                        self.start_x[s] = p.x;
+                        try std.testing.expectEqual(@as(u32, 1), self.downs[s]);
+                    },
+                    .move => {
+                        self.moves += 1;
+                        try std.testing.expect(self.downs[s] == 1 and self.ups[s] == 0);
+                        self.last_x[s] = p.x;
+                    },
+                    .up => {
+                        self.ups[s] += 1;
+                        try std.testing.expect(self.downs[s] == 1);
+                    },
+                    .cancel => self.cancels += 1,
+                    else => {},
+                }
+            },
+            else => {},
+        };
+    }
+};
+
+fn expectAllContacts(t: *const TouchTally, n: usize) !void {
+    try std.testing.expectEqual(n, t.n); // distinct ids
+    for (0..t.n) |i| {
+        try std.testing.expectEqual(@as(u32, 1), t.downs[i]);
+        try std.testing.expectEqual(@as(u32, 1), t.ups[i]);
+    }
+    try std.testing.expectEqual(@as(usize, 0), t.cancels);
+}
+
+extern "user32" fn GetSystemMetrics(i32) callconv(.winapi) i32;
+
+const TouchRig = struct { rig: Rig, inj: touch_inject.Injector };
+
+/// A rig plus an injector for `n` simultaneous contacts. Skips (with the evidence printed) when this machine's input stack
+/// does not deliver `n` injected contacts as continuous drags: the development machine (no touch digitizer) lifted every contact after its first report, so each update arrived as a new down and up.
+fn touchRig(n: u32) !TouchRig {
+    var rig = try Rig.initVisible(900, 500);
+    errdefer rig.deinit();
+    var inj = touch_inject.Injector.create(n) catch |e| {
+        std.debug.print("touch device for {d} contacts failed: {s} {s} GetLastError={d}\n", .{ n, @errorName(e), touch_inject.last_failure.call, touch_inject.last_failure.code });
+        return e;
+    };
+    errdefer inj.destroy();
+    // Probe: n contacts down, one update, all up must come back as n contacts with stable ids (a down, a move and an up each).
+    try report(&rig, &inj, n, .down, 0);
+    try report(&rig, &inj, n, .update, 1);
+    try report(&rig, &inj, n, .up, 1);
+    var probe: TouchTally = .{};
+    try probe.drain(&rig);
+    if (probe.n != n or probe.downsSeen() != n or probe.moves == 0) {
+        std.debug.print("skipping: {d} injected contacts (down, one update, up) came back as {d} distinct pointer ids with {d} downs and {d} moves (SM_DIGITIZER={d}, SM_MAXIMUMTOUCHES={d}); the injection calls returned success\n", .{ n, probe.n, probe.downsSeen(), probe.moves, GetSystemMetrics(94), GetSystemMetrics(95) });
+        return error.SkipZigTest;
+    }
+    return .{ .rig = rig, .inj = inj };
+}
+
+fn multiTouchDrained(n: u32) !void {
+    var t = try touchRig(n);
+    defer t.rig.deinit();
+    defer t.inj.destroy();
+    var tally: TouchTally = .{};
+    try report(&t.rig, &t.inj, n, .down, 0);
+    try tally.drain(&t.rig);
+    for (1..4) |k| {
+        try report(&t.rig, &t.inj, n, .update, @intCast(k));
+        try tally.drain(&t.rig);
+    }
+    try report(&t.rig, &t.inj, n, .up, 4);
+    try tally.drain(&t.rig);
+    try expectAllContacts(&tally, n);
+    try std.testing.expect(tally.moves >= n);
+    try std.testing.expectEqual(@as(u64, 0), t.rig.child.input.dropped());
+    try std.testing.expectEqual(@as(u64, 0), t.rig.child.input.lostTransitions());
+}
+
+fn multiTouchUndrained(n: u32) !void {
+    var t = try touchRig(n);
+    defer t.rig.deinit();
+    defer t.inj.destroy();
+    var tally: TouchTally = .{};
+    try report(&t.rig, &t.inj, n, .down, 0);
+    // Enough update reports of n moves to overflow the 1024-event queue that nobody drains (for 80 contacts: 20 x 80 = 1600).
+    const reports: u32 = @max(20, 1600 / n);
+    for (1..reports + 1) |k| try report(&t.rig, &t.inj, n, .update, @intCast(k));
+    try report(&t.rig, &t.inj, n, .up, @intCast(reports + 1));
+    try tally.drain(&t.rig);
+    try expectAllContacts(&tally, n);
+    try std.testing.expectEqual(@as(u64, 0), t.rig.child.input.lostTransitions());
+    // Each contact's latest move survived: its last reported move is the final update, `reports` px from its own start.
+    for (0..n) |i| try std.testing.expectEqual(@as(f32, @floatFromInt(reports)), tally.last_x[i] - tally.start_x[i]);
+}
+
+test "multi-touch: 2 injected contacts each get a down and an up with a stable distinct id, none dropped" {
+    try multiTouchDrained(2);
+}
+
+test "multi-touch: 80 injected contacts each get a down and an up with a stable distinct id, none dropped (skipped where the machine's injection is not faithful)" {
+    try multiTouchDrained(80);
+}
+
+test "multi-touch: 2 contacts never drained across many reports still lose no down or up" {
+    try multiTouchUndrained(2);
+}
+
+test "multi-touch: 80 contacts never drained across more reports than the queue holds still lose no down or up (skipped where the machine's injection is not faithful)" {
+    try multiTouchUndrained(80);
 }

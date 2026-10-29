@@ -132,34 +132,30 @@ export fn wgz_layout_len() usize {
 // ---------------------------------------------------------------- input / events
 
 const queue_capacity = 512;
-var queue: [queue_capacity]input.InputEvent = undefined;
-var queue_head: usize = 0;
-var queue_len: usize = 0;
-var dropped: usize = 0;
+var queue: input.EventQueue(queue_capacity) = .{};
 
 fn push(e: input.InputEvent) void {
-    if (queue_len == queue_capacity) {
-        dropped += 1;
-        return;
-    }
-    queue[(queue_head + queue_len) % queue_capacity] = e;
-    queue_len += 1;
+    _ = queue.push(e);
 }
 
 /// Pops the oldest pending event, or null when the queue is empty. Call until null each frame. The same `input.InputEvent`
 /// the native backend delivers: pointer and wheel (phase `.wheel`) in physical canvas pixels, `metrics` for a canvas resize
-/// (CSS size or devicePixelRatio changed), `key`, `text` and `focus`.
+/// (CSS size or devicePixelRatio changed), `key`, `text` and `focus`. When the app does not drain, the queue (512) coalesces
+/// superseded pointer moves before it loses anything; see `input_queue.zig`.
 pub fn nextEvent() ?input.InputEvent {
-    if (queue_len == 0) return null;
-    const e = queue[queue_head];
-    queue_head = (queue_head + 1) % queue_capacity;
-    queue_len -= 1;
-    return e;
+    return queue.pop();
 }
 
-/// Number of events discarded because the app did not drain the queue (capacity 512).
+/// Number of events lost because the app did not drain the queue (capacity 512) even after coalescing: evicted moves and
+/// rejected events. Superseded moves that coalescing merged are not counted.
 pub fn droppedEvents() usize {
-    return dropped;
+    return @intCast(queue.dropped());
+}
+
+/// Number of lost events that were state changes (pointer down/up/cancel/enter/leave, key, text, focus, metrics); nonzero means a
+/// contact or key may be stuck.
+pub fn lostTransitions() usize {
+    return @intCast(queue.lostTransitions());
 }
 
 export fn wgz_web_pointer(phase: u32, pointer_id: i32, pointer_type: u32, x: f64, y: f64, button: i32, buttons: u32, pressure: f32, time_ms: f64) void {

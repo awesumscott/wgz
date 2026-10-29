@@ -142,9 +142,58 @@ fn inject(child: *win32.ChildWindow, step: u32) void {
             typeUnit(0xDE00);
         },
         13 => child.setTextInput(false, caret),
+        // Multi-touch: a device for 80 contacts, then 80 contacts down, three update reports, 80 up.
+        14 => multi_inj = wgz.touch_inject.Injector.create(multi_contacts) catch |e| {
+            std.debug.print("multitouch: device for {d} contacts failed: {s} {s} GetLastError={d}\n", .{ multi_contacts, @errorName(e), wgz.touch_inject.last_failure.call, wgz.touch_inject.last_failure.code });
+            return;
+        },
+        15...19 => {
+            var inj = multi_inj orelse return;
+            const phase: wgz.touch_inject.Phase = if (step == 15) .down else if (step == 19) .up else .update;
+            var cs: [multi_contacts]wgz.touch_inject.Contact = undefined;
+            for (&cs, 0..) |*c, i| {
+                var q: POINT = .{ .x = 20 + @as(i32, @intCast(i % 10)) * 40 + @as(i32, @intCast(step - 15)), .y = 20 + @as(i32, @intCast(i / 10)) * 30 };
+                _ = ClientToScreen(child.hwnd, &q);
+                c.* = .{ .id = @intCast(i), .x = q.x, .y = q.y, .phase = phase };
+            }
+            inj.frame(&cs) catch |e| std.debug.print("multitouch: injecting {d} contacts failed: {s} {s} GetLastError={d}\n", .{ cs.len, @errorName(e), wgz.touch_inject.last_failure.call, wgz.touch_inject.last_failure.code });
+            if (step == 19) inj.destroy();
+        },
         else => {},
     }
 }
+
+/// Contacts the demo's multi-touch injection uses.
+const multi_contacts = 80;
+const inject_steps = 20;
+var multi_inj: ?wgz.touch_inject.Injector = null;
+
+/// Counts the touch contacts that arrive from step 15 on: distinct ids with one down and one up each.
+const MultiTally = struct {
+    ids: [multi_contacts * 2]u32 = undefined,
+    n: usize = 0,
+    downs: usize = 0,
+    ups: usize = 0,
+    moves: usize = 0,
+    cancels: usize = 0,
+
+    fn add(self: *MultiTally, e: wgz.input.PointerEvent) void {
+        if (e.kind != .touch) return;
+        switch (e.phase) {
+            .down => {
+                self.downs += 1;
+                if (std.mem.indexOfScalar(u32, self.ids[0..self.n], e.id) == null and self.n < self.ids.len) {
+                    self.ids[self.n] = e.id;
+                    self.n += 1;
+                }
+            },
+            .up => self.ups += 1,
+            .move => self.moves += 1,
+            .cancel => self.cancels += 1,
+            else => {},
+        }
+    }
+};
 
 fn logEvent(ev: wgz.input.InputEvent) void {
     switch (ev) {
@@ -192,14 +241,19 @@ fn logLoopEvent(ev: wgz.frame_loop.Event) void {
 pub fn main(init: std.process.Init) !void {
     const alloc = init.gpa;
     var seconds: f64 = 5;
+    var seconds_given = false;
     var do_inject = false;
     var it = try init.minimal.args.iterateAllocator(alloc);
     defer it.deinit();
     _ = it.next();
     while (it.next()) |a| {
-        if (std.mem.eql(u8, a, "--inject")) do_inject = true else seconds = std.fmt.parseFloat(f64, a) catch seconds;
+        if (std.mem.eql(u8, a, "--inject")) do_inject = true else if (std.fmt.parseFloat(f64, a)) |v| {
+            seconds = v;
+            seconds_given = true;
+        } else |_| {}
     }
 
+    if (do_inject and !seconds_given) seconds = 10; // the injected script alone takes about 6 s
     win32.setProcessPerMonitorDpiAware();
     const host = try win32.HostWindow.create(alloc, std.unicode.utf8ToUtf16LeStringLiteral("wgz demo-win32"), 800, 500, true);
     defer host.destroy();
@@ -230,6 +284,7 @@ pub fn main(init: std.process.Init) !void {
     // From here this thread only pumps messages, drains events and resizes the parent window.
     const start = sync.nowNs();
     var inject_step: u32 = 0;
+    var tally: MultiTally = .{};
     var next_inject = start + 1_200_000_000;
     var resize_step: usize = 0;
     const resizes = [_][2]u32{ .{ 640, 400 }, .{ 1000, 640 }, .{ 480, 320 } };
@@ -242,16 +297,35 @@ pub fn main(init: std.process.Init) !void {
             host.resizeClient(resizes[resize_step][0], resizes[resize_step][1]);
             resize_step += 1;
         }
-        if (do_inject and now >= next_inject and inject_step < 14) {
+        if (do_inject and now >= next_inject and inject_step < inject_steps) {
             inject(child, inject_step);
             inject_step += 1;
             next_inject = now + 150_000_000;
         }
-        while (child.input.pop()) |ev| logEvent(ev);
+        while (child.input.pop()) |ev| {
+            if (inject_step > 15) switch (ev) {
+                .pointer => |e| if (e.kind == .touch) {
+                    tally.add(e);
+                    continue;
+                },
+                else => {},
+            };
+            logEvent(ev);
+        }
         while (loop.pollEvent()) |ev| logLoopEvent(ev);
         sync.sleepMs(4);
     }
     loop.stop();
     while (loop.pollEvent()) |ev| logLoopEvent(ev);
     std.debug.print("done: {d} frames\n", .{loop.frameCount()});
+    if (do_inject and inject_step >= inject_steps) {
+        const q = &child.input;
+        const consistent = tally.n == tally.downs and tally.downs == tally.ups and tally.cancels == 0 and q.dropped() == 0 and q.lostTransitions() == 0;
+        const full = consistent and tally.n == multi_contacts;
+        // A machine without a touch digitizer delivered at most 2 injected simultaneous contacts: report it, do not fail.
+        const verdict = if (full) "PASS" else if (consistent) "LIMITED (the machine delivered fewer injected contacts than 80; every delivered one had its down and up)" else "FAIL";
+        const ok = consistent;
+        std.debug.print("multitouch: {d} contacts: distinct ids={d} downs={d} ups={d} moves={d} cancels={d} queue dropped={d} lost transitions={d} coalesced={d}: {s}\n", .{ multi_contacts, tally.n, tally.downs, tally.ups, tally.moves, tally.cancels, q.dropped(), q.lostTransitions(), q.coalesced(), verdict });
+        if (!ok) return error.MultiTouchFailed;
+    }
 }

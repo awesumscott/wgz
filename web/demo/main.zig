@@ -54,6 +54,8 @@ const State = struct {
     text_input: bool = false,
 };
 var state: State = undefined;
+/// `web.droppedEvents()` as last logged; a change is reported once as `events dropped=...` (the smoke test fails on that line).
+var reported_dropped: usize = 0;
 
 /// Called once by the shim after the adapter, device and canvas are ready.
 pub fn init(host: web.Host) !void {
@@ -134,6 +136,10 @@ fn draw(time_ms: f64) void {
             }
         },
     };
+    if (web.droppedEvents() != reported_dropped) {
+        reported_dropped = web.droppedEvents();
+        std.log.warn("events dropped={d} lost_transitions={d}", .{ reported_dropped, web.lostTransitions() });
+    }
 
     const t = time_ms / 1000.0;
     state.uniforms.aspect = @as(f32, @floatFromInt(state.width)) / @as(f32, @floatFromInt(@max(state.height, 1)));

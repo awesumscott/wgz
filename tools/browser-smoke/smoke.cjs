@@ -198,6 +198,50 @@ async function run(browser, base) {
 		const after = await page.evaluate(() => { const c = document.getElementById('c'); return [c.getAttribute('tabindex'), c.style.outline, document.querySelectorAll('textarea').length]; });
 		check('stop() restores tabindex/outline and removes the textarea', before[0] === '0' && after[0] === null && after[1] === '' && after[2] === 0, { before, after });
 
+	// Multi-touch. Chromium's CDP caps Input.dispatchTouchEvent at 16 touch points ("Exceeded maximum touch points limit of 16"),
+	// so real browser touches are checked at 16 and 80 contacts are dispatched as synthetic pointer events (each its own pointerId).
+	// Both must deliver every down and up, with distinct ids and nothing dropped by the event queue.
+	{
+		const p4 = await browser.newPage({ viewport: { width: 800, height: 500 }, hasTouch: true });
+		const logs4 = [];
+		watch(p4, logs4, 'touch page');
+		await p4.goto(base + '/');
+		for (let i = 0; i < 600 && !reported(logs4) && !problems.length; i++) await sleep(100);
+		const ptr = (ph) => logs4.filter((l) => l.startsWith('pointer ' + ph + ' ') && / touch /.test(l)).map((l) => +/id=(\d+)/.exec(l)[1]);
+		const sorted = (a) => a.slice().sort((x, y) => x - y).join();
+		const dropped = () => logs4.filter((l) => l.startsWith('events dropped='));
+		const cdp4 = await p4.context().newCDPSession(p4);
+		const grid = (n, dx) => Array.from({ length: n }, (_, i) => ({ x: 20 + (i % 10) * 70 + dx, y: 20 + Math.floor(i / 10) * 55, id: i + 1 }));
+		const touch = (type, touchPoints) => cdp4.send('Input.dispatchTouchEvent', { type, touchPoints });
+		await touch('touchStart', grid(16, 0));
+		for (let k = 1; k <= 5; k++) await touch('touchMove', grid(16, k));
+		await touch('touchEnd', []);
+		for (let i = 0; i < 50 && ptr('up').length < 16; i++) await sleep(100);
+		check('16 CDP touches: 16 distinct ids down, the same 16 up', ptr('down').length === 16 && new Set(ptr('down')).size === 16 && sorted(ptr('down')) === sorted(ptr('up')), [ptr('down'), ptr('up')]);
+
+		// 80 contacts in one synchronous burst (no frame drains in between): 80 downs + 12 rounds of 80 moves + 80 ups is far
+		// more than the 512-event queue, so this also exercises move coalescing; the last position of every contact must survive.
+		const m = logs4.length;
+		await p4.evaluate(() => {
+			const c = document.getElementById('c');
+			const fire = (type, id, x, y) => c.dispatchEvent(new PointerEvent(type, { pointerId: 100 + id, pointerType: 'touch', isPrimary: id === 0, clientX: x, clientY: y, button: type === 'pointermove' ? -1 : 0, buttons: type === 'pointerup' ? 0 : 1, pressure: type === 'pointerup' ? 0 : 0.5, bubbles: true }));
+			for (let i = 0; i < 80; i++) fire('pointerdown', i, 10 + i, 20);
+			for (let k = 1; k <= 12; k++) for (let i = 0; i < 80; i++) fire('pointermove', i, 10 + i, 20 + k);
+			for (let i = 0; i < 80; i++) fire('pointerup', i, 10 + i, 33);
+		});
+		for (let i = 0; i < 100 && logs4.slice(m).filter((l) => l.startsWith('pointer up ')).length < 80; i++) await sleep(100);
+		const got = logs4.slice(m).filter((l) => l.startsWith('pointer '));
+		const of = (ph) => got.filter((l) => l.startsWith('pointer ' + ph + ' ')).map((l) => +/id=(\d+)/.exec(l)[1]);
+		check('80 touches: 80 distinct ids went down', of('down').length === 80 && new Set(of('down')).size === 80, [of('down').length, new Set(of('down')).size]);
+		check('80 touches: the same 80 ids came up, none cancelled', sorted(of('down')) === sorted(of('up')) && of('up').length === 80 && of('cancel').length === 0, [of('up').length, of('cancel').length]);
+		const lastMove = new Map();
+		for (const l of got) { const r = /^pointer move id=(\d+) touch \(([\d.]+), ([\d.]+)\)/.exec(l); if (r) lastMove.set(+r[1], +r[3]); }
+		check('80 touches: every contact\'s last move (the 12th round) survived coalescing', lastMove.size === 80 && [...lastMove.values()].every((y) => Math.abs(y - 32) < 1), [lastMove.size, [...lastMove.values()].slice(0, 5)]);
+		const orderOk = of('down').every((id) => { const at = (ph) => got.findIndex((l) => l.startsWith(`pointer ${ph} id=${id} `)); return at('down') < at('up') && got.every((l, i) => !l.startsWith(`pointer move id=${id} `) || (i > at('down') && i < at('up'))); });
+		check('80 touches: each contact\'s moves stay between its down and its up', orderOk);
+		check('80 touches: nothing dropped by the event queue', dropped().length === 0, dropped());
+		await p4.close();
+	}
 	// Keyboard off: the same page with ?keyboard=0.
 	{
 		const p2 = await browser.newPage({ viewport: { width: 800, height: 500 } });

@@ -263,8 +263,11 @@ pub const InputEvent = union(enum) {
     focus: bool,
 };
 
-/// Thread-safe input queue: the window thread pushes, the host or engine drains.
-pub const InputQueue = sync.BoundedQueue(InputEvent, 1024);
+/// Thread-safe input queue: the window thread pushes, the host or engine drains. Pointer moves are coalesced only when full.
+pub const InputQueue = EventQueue(1024);
+
+/// The bounded event queue type with a chosen capacity (`InputQueue` is 1024); see `input_queue.zig` for the overflow policy.
+pub const EventQueue = @import("input_queue.zig").EventQueue;
 
 /// Pointer id used for the legacy (non-WM_POINTER) mouse.
 pub const legacy_mouse_id: u32 = 0x8000_0000;
