@@ -7,17 +7,7 @@
 
 ## guitar-tutor support  (01M51PQWH)
 
-- [c] <a id="01M51YG7CMHWMY6P17DXRK3MY1"></a>`01M51YG7CM` Web delivers input.InputEvent: web.nextEvent() returns the shared union, Metrics carries an exact scale
-
-  <details><summary>Native delivers input.InputEvent; web delivers web.Event with its own…</summary>
-
-  Native delivers input.InputEvent; web delivers web.Event with its own PointerEvent/WheelEvent/ResizeEvent in the DOM's encoding, so every consumer writes two translations (A2 a2map host_win32.zig toNavInput vs host_web.zig pumpEvents; guitar-tutor host_web.zig). Key/text/focus are already shared. Shape:
-  - web.nextEvent() returns ?input.InputEvent; delete web.Event and its pointer/wheel/resize structs. Keep the JS wire format; convert in web.zig: DOM button 0/1/2/3/4 -> Button primary/middle/secondary/x1/x2 (-1 -> none), buttons bitmask -> Buttons, pointerType -> PointerKind, in_contact from phase and buttons, wheel -> phase .wheel with wheel_x/wheel_y in notches (Win32 sign, as today), timeStamp -> time_ms.
-  - Metrics: replace `dpi: u32` with `scale: f32` (Win32 fills dpi/96). Browser zoom gives fractional devicePixelRatio (1.1, 0.9) that an integer dpi cannot hold, and both consumers use the exact ratio today (a2map host_web.zig .scale = device_pixel_ratio; guitar-tutor ui_scale = device_pixel_ratio). Breaking on native too.
-  - Breaking for both consumers: fix guitar-tutor (path dependency, breaks immediately) and a2map (at its next sync-vendored) in the same pass, each in its own repo.
-
-  </details>
-
+*(no open members under this arc)*
 
 ## Repo tooling  (01M646JE8)
 
@@ -28,26 +18,14 @@ Standing category: build-side scripts, checks and dev steps that serve wgz's own
 </details>
 
 
-- [c] `01M64DSPW` Acid-style tiled scenes: one feature per tile, rendered on every target, compared per tile within a tolerance
-
-  <details><summary>Cross-target output check that also serves the Zig port later…</summary>
-
-  Cross-target output check that also serves the Zig port later (docs/design/zig-webgpu-port.md, Testing). Shape:
-  - A few composite scenes, each a grid of tiles with one feature per tile: blend modes, depth and stencil, MSAA resolve, texture formats and sampling, compute writes, buffer mapping. Shared scene code, so every target renders identical commands.
-  - Targets: wgpu-native on lavapipe (zig build test), D3D12 and Vulkan on the real GPU (test-windows), Chromium (web-smoke).
-  - One comparator with a tolerance argument: tol = 0 where output must be bitwise-equal (copies, clears, integer formats), a stated per-tile tolerance where implementations legitimately differ (blending, filtering, rasterization rules). Failures name the tile and target.
-  - Reference: wgpu-native's output, reviewed once by eye and checked in; a disagreeing target is investigated, not re-baselined. Each run also writes the whole scene as an image to look at.
-  - The web demo's five readback selftests fold into the first scene's tiles.
-
-  </details>
-
+*(no open members under this arc)*
 
 ## A2 support  (01M647Q7Y)
 
 Work A2 (map renderer: mapper, a2map) needs from wgz.
 
 
-- [ ] `01M647QFJ` Verify and harden 80 simultaneous touches (Win32 and web)
+- [c] `01M647QFJ` Verify and harden 80 simultaneous touches (Win32 and web)
 
   <details><summary>A2 must support hardware with 1 to 80 simultaneous touches. Each…</summary>
 
@@ -55,5 +33,4 @@ Work A2 (map renderer: mapper, a2map) needs from wgz.
 
   </details>
 
-- [c] [`01M51YG7CM`](#01M51YG7CMHWMY6P17DXRK3MY1) Web delivers input.InputEvent: web.nextEvent() returns the shared union, Metrics carries an exact scale
 

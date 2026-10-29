@@ -70,3 +70,8 @@
 {"op":"setState","id":"01M64DSPWDTT4CJNM2TSMFX002","state":"leased","holder":"lane-acid","ts":1793297992206}
 {"op":"setState","id":"01M64A9A9S5WTNXKEM384TDRWS","state":"done","ts":1793298489894}
 {"op":"appendBody","id":"01M64A9A9S5WTNXKEM384TDRWS","text":"2026-10-29: done in d9619dd (+747a0f0 fmt). Not exercised by a test: web.wake() called from wasm (only the JS wake() and the import's JS side are).","ts":1793298489913}
+{"op":"setState","id":"01M647QFJRCX4ACDKSAXM8YD1P","state":"leased","holder":"lane-touch","ts":1793298834458}
+{"op":"appendBody","id":"01M51YG7CMHWMY6P17DXRK3MY1","text":"2026-10-29: done in 142eb82 + e344d3d (web pen contact only while the tip is down). Consumers fixed, uncommitted for review: guitar-tutor (gesture.fromInput shared by both hosts; ui_scale = exact metrics.scale) and A2 (synced to e344d3d; Navigator.fromInput shared; host_android builds .scale; a2map build.zig runs the vendored tools/check_imports.zig, which run/sync-vendored.sh now vendors, since wgz dropped web/check_imports.py).","ts":1793299744016}
+{"op":"setState","id":"01M51YG7CMHWMY6P17DXRK3MY1","state":"done","ts":1793299744036}
+{"op":"appendBody","id":"01M64DSPWDTT4CJNM2TSMFX002","text":"2026-10-29: done in 7e13a9c. 3 scenes x 8 tiles (core, blend, formats); tolerances 0 or 1 with measured reasons (D3D12/Intel Arc: blend alpha, rgba8_srgb, rgb10a2unorm, linear; SwiftShader: msaa and four blend tiles). References reviewed by eye. Also fixed: Render/ComputePipeline.bindGroupLayout missed fault.made(). Known gap: deleting a tile from acid.scenes is not caught by web-smoke (the list is announced by the demo).","ts":1793300054075}
+{"op":"setState","id":"01M64DSPWDTT4CJNM2TSMFX002","state":"done","ts":1793300054096}
