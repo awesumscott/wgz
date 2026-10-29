@@ -14,7 +14,7 @@ pub const TickResult = enum(u32) {
 
     /// The word `wgz_web_frame` returns to the page for this answer.
     pub fn toWord(self: TickResult) u32 {
-        return @intFromEnum(self);
+        return @backingInt(self);
     }
 
     /// The answer for a word returned by `wgz_web_frame`; anything unknown reads as `.render` (keep going).
