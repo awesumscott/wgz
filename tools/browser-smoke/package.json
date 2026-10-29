@@ -1,0 +1,8 @@
+{
+	"name": "wgz-browser-smoke",
+	"private": true,
+	"description": "Headless-Chromium smoke of the wgz web demo (zig build web-smoke)",
+	"dependencies": {
+		"playwright-core": "1.63.0"
+	}
+}

@@ -1,6 +1,6 @@
 //! Root of the `web-coverage` wasm: references every non-generic function of every `gpu` handle
 //! type (except the native-only blocking helpers) plus the web host, so the resulting wasm
-//! imports every `wgpu*` function wgz can call. `web/check_imports.py` compares that list with the
+//! imports every `wgpu*` function wgz can call. `tools/check_imports.zig` compares that list with the
 //! shim, which proves the shim covers the whole API surface. The module is only ever compiled, never run.
 const std = @import("std");
 const wgz = @import("wgz");

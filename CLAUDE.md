@@ -7,7 +7,7 @@ Generic GPU/platform layer (see README). It stays app-agnostic: nothing here kno
 - TDD: write tests before implementation.
 - Zig follows `zig fmt`; JS uses tabs for indentation, spaces only for alignment within a line.
 - Doc comments on all public APIs.
-- `python3 tools/check-style.py` enforces both; run it with the tests before committing.
+- `zig build check-style` enforces both; run it with the tests before committing.
 
 ## Build
 

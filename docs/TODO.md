@@ -7,36 +7,62 @@
 
 ## guitar-tutor support  (01M51PQWH)
 
-- [ ] `01M51YG7B` Wire tools/browser-smoke/keyboard.cjs into a build step (zig build web-smoke)
+- [ ] <a id="01M51YG7BJWM26A055H81T6JNY"></a>`01M51YG7B` web-smoke: run the web demo's selftests and the keyboard checks in headless Chromium (zig build web-smoke)
 
-  <details><summary>The W3 smoke (24 checks: focus, keys, mods, text gating, IME via CDP,…</summary>
+  <details><summary>The web demo's GPU selftests (web/demo/main.zig: compute + mapAsync,…</summary>
 
-  The W3 smoke (24 checks: focus, keys, mods, text gating, IME via CDP, preventDefault, held-key release, stop() cleanup, keyboard-off page) runs by hand today; the header of tools/browser-smoke/keyboard.cjs has the steps (serve zig-out/web-demo plus an index_nokb.html copy without keyboard: true). Shape: a build step that generates the no-keyboard page, serves zig-out/web-demo on a free port, runs the script and stops the server; playwright and Chromium paths from WGZ_PLAYWRIGHT / WGZ_CHROMIUM (default A2's tests/web copy and ~/.cache/ms-playwright/chromium-1243). Skip with a message when neither is available. Passed 24/24 on 2026-10-16 at 732e8bb+.
-
-  </details>
-
-- [ ] `01M51YG7C` W3 keyboard/text input: paths not yet exercised (real IME on Windows and web, AltGr and non-US layouts, Firefox/Safari, real Alt keys)
-
-  <details><summary>From the W3 lane reports (2026-10-16). Tested: SendMessage-driven Win32…</summary>
-
-  From the W3 lane reports (2026-10-16). Tested: SendMessage-driven Win32 tests (test-windows 64/65), demo-win32 --inject (SendInput scan codes and Unicode packets), headless Chromium smoke 24/24 including IME emulated through CDP imeSetComposition. NOT exercised: (1) a real Windows IME (Japanese/Chinese): ImmAssociateContext/ImmSetCompositionWindow/ImmSetCandidateWindow run but nothing observes the candidate placement; (2) a real browser IME, and the CDP artifact where insertText re-focused the textarea after earlier IME use; (3) AltGr (arrives as ctrl+alt) and non-US layouts on Windows; (4) Firefox and Safari ordering of compositionend vs input (handled by clearing the textarea after each commit); (5) WM_SYSCHAR/Alt+Space and held-key release via real keyboard input rather than SendMessage; (6) WM_POINTERDOWN focus grab with a real pointer id. Only matters once a consumer opts in to keyboard (A2 and guitar-tutor leave it off).
+  The web demo's GPU selftests (web/demo/main.zig: compute + mapAsync, writeTexture, msaa, stencil reference) are the only real-browser check of the shim's WebGPU translation, and nothing automated reads them; tools/browser-smoke/keyboard.cjs (24 checks, passed 24/24 on 2026-10-16 at 732e8bb+) runs by hand. Shape:
+  - One Node script (Node only, no Python) serves zig-out/web-demo itself on port 0 (node:http), drives headless Chromium, and closes server and browser on every exit path.
+  - Fails on any `selftest ... FAILED`, any ERROR log line, or a pageerror, after waiting for every selftest to report; then runs the keyboard checks.
+  - The keyboard-off page is the demo with `?keyboard=0` (index.html reads location.search), not a sed-generated copy.
+  - tools/browser-smoke/ gets its own package.json + lockfile pinning playwright-core (no browser download); chromium.executablePath() finds the matching build in ~/.cache/ms-playwright; WGZ_PLAYWRIGHT / WGZ_CHROMIUM stay as overrides. No default path into A2's checkout.
+  - `zig build web-smoke` depends on web-demo; when Playwright or Chromium is missing it skips with a clear message.
 
   </details>
 
-- [ ] `01M51YG7CM` Web input events use their own shapes (web.PointerEvent/WheelEvent/ResizeEvent) instead of input.zig's PointerEvent/Metrics
+- [ ] <a id="01M51YG7CMHWMY6P17DXRK3MY1"></a>`01M51YG7CM` Web delivers input.InputEvent: web.nextEvent() returns the shared union, Metrics carries an exact scale
 
-  <details><summary>Noticed in the guitar-tutor review (2026-10-15): native delivers…</summary>
+  <details><summary>Native delivers input.InputEvent; web delivers web.Event with its own…</summary>
 
-  Noticed in the guitar-tutor review (2026-10-15): native delivers wgz.input.InputEvent (pointer with PointerKind/Phase/Buttons, metrics), web delivers web.Event with separate pointer/wheel/resize structs in the DOM's encoding; W3 made key/text/focus shared, pointer is still split, so every consumer writes two translations (see A2 a2map host_win32.zig toNavInput vs host_web.zig pumpEvents). Shape: web.Event carries input.PointerEvent (wheel as phase .wheel with notches, like Win32) and input.Metrics for resizes; keep the JS wire format, convert in web.zig. Breaking for consumers' switches: sync, then fix a2map (and guitar-tutor) together.
-
-  </details>
-
-- [ ] `01M520Y9H` RenderPass.setBlendConstant and the rest of the RenderPass encoder surface not yet wrapped (only setPipeline/BindGroup/Vertex/Index/Viewport/Scissor/StencilReference)
-
-  <details><summary>Noticed while adding setStencilReference (2026-10-16):…</summary>
-
-  Noticed while adding setStencilReference (2026-10-16): wgpuRenderPassEncoderSetBlendConstant, draw*Indirect, push/pop debug groups, insertDebugMarker, beginOcclusionQuery/endOcclusionQuery and executeBundles have no wrapper (and no shim import). Add each with a shim entry (check_imports arity) and a test when a consumer needs it; blend constant first (guitar-tutor's see-through hand may use constant alpha).
+  Native delivers input.InputEvent; web delivers web.Event with its own PointerEvent/WheelEvent/ResizeEvent in the DOM's encoding, so every consumer writes two translations (A2 a2map host_win32.zig toNavInput vs host_web.zig pumpEvents; guitar-tutor host_web.zig). Key/text/focus are already shared. Shape:
+  - web.nextEvent() returns ?input.InputEvent; delete web.Event and its pointer/wheel/resize structs. Keep the JS wire format; convert in web.zig: DOM button 0/1/2/3/4 -> Button primary/middle/secondary/x1/x2 (-1 -> none), buttons bitmask -> Buttons, pointerType -> PointerKind, in_contact from phase and buttons, wheel -> phase .wheel with wheel_x/wheel_y in notches (Win32 sign, as today), timeStamp -> time_ms.
+  - Metrics: replace `dpi: u32` with `scale: f32` (Win32 fills dpi/96). Browser zoom gives fractional devicePixelRatio (1.1, 0.9) that an integer dpi cannot hold, and both consumers use the exact ratio today (a2map host_web.zig .scale = device_pixel_ratio; guitar-tutor ui_scale = device_pixel_ratio). Breaking on native too.
+  - Breaking for both consumers: fix guitar-tutor (path dependency, breaks immediately) and a2map (at its next sync-vendored) in the same pass, each in its own repo.
 
   </details>
 
+
+## Repo tooling  (01M646JE8)
+
+<details><summary>Standing category: build-side scripts, checks and dev steps that serve…</summary>
+
+Standing category: build-side scripts, checks and dev steps that serve wgz's own development rather than a consumer.
+
+</details>
+
+
+- [ ] `01M646JSD` Replace the Python tooling with Zig (check-style, check_imports, gen_enums as a build step, coverage ratchet)
+
+  <details><summary>Zig is the one runtime every contributor already has; Node stays only…</summary>
+
+  Zig is the one runtime every contributor already has; Node stays only where JS is the subject (web-test, browser smoke). Python today: tools/check-style.py (every commit), web/check_imports.py (web-coverage, web-demo), web/gen_enums.py (by hand on a wgpu-native pin change), and the heredoc inside tools/coverage.sh. Shape: each becomes a Zig tool run by a build step (precedent: tools/key_names.zig). wgz_enums.js is generated by the build from the translate_c output of webgpu.h instead of a separate header parse, so a pin change cannot leave it stale; it stays byte-identical to today's file for the current pin. Same checks and messages as the scripts they replace; README/CLAUDE.md updated; no python3 left in build.zig or tools/.
+
+  </details>
+
+
+## A2 support  (01M647Q7Y)
+
+Work A2 (map renderer: mapper, a2map) needs from wgz.
+
+
+- [ ] `01M647QFJ` Verify and harden 80 simultaneous touches (Win32 and web)
+
+  <details><summary>A2 must support hardware with 1 to 80 simultaneous touches. Each…</summary>
+
+  A2 must support hardware with 1 to 80 simultaneous touches. Each contact already arrives as its own pointer event (web pointerId with touch-action none and pointer capture; Win32 WM_POINTER id), and nothing caps the count, but nothing tests it. Shape:\n- Tests first: 80 injected contacts on Win32 (InitializeTouchInjection/InjectTouchInput, up to 256) in test-windows and demo-win32 --inject; 80 touch points through CDP Input.dispatchTouchEvent in web-smoke. Assert every contact's down and up arrive, ids are distinct and stable, nothing is dropped.\n- Queue overflow: web queue is 512 (drops, counted by droppedEvents()), native InputQueue 1024; 80 contacts produce 80 moves per digitizer report, so a slow frame or late drain can lose an up and leave a stuck contact. Measure; the likely fix is coalescing a pointer's pending moves in the queue (latest per id, never merging down/up/cancel), bounding it by contacts rather than time.\n- Report grouping: per-contact events carry no marker of which belong to one digitizer report (Win32 POINTER_INFO.frameId; DOM has none, but a rAF drain sees one frame's moves together). Read A2's gesture code to decide whether wgz should expose it.\nBuilds on 01M51YG7CM (shared PointerEvent) and 01M51YG7B (web-smoke).
+
+  </details>
+
+- [ ] [`01M51YG7B`](#01M51YG7BJWM26A055H81T6JNY) web-smoke: run the web demo's selftests and the keyboard checks in headless Chromium (zig build web-smoke)
+- [ ] [`01M51YG7CM`](#01M51YG7CMHWMY6P17DXRK3MY1) Web delivers input.InputEvent: web.nextEvent() returns the shared union, Metrics carries an exact scale
 

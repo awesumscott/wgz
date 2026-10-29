@@ -299,7 +299,7 @@ export class Host {
 	}
 }
 
-/** Builds the wasm import object ("env") over `h`. Method-style entries are what check_imports.py scans. */
+/** Builds the wasm import object ("env") over `h`. Method-style entries are what tools/check_imports.zig scans. */
 function makeImports(h) {
 	const T = (v) => h.get(v);
 	const E = ids;

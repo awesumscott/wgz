@@ -24,7 +24,9 @@ pub fn build(b: *std.Build) !void {
     if (b.pkg_hash.len != 0) return;
 
     const run_tests = b.addRunArtifact(b.addTest(.{ .root_module = m }));
-    b.step("test", "Run unit and headless GPU tests on the build target").dependOn(&run_tests.step);
+    const test_step = b.step("test", "Run unit and headless GPU tests on the build target");
+    test_step.dependOn(&run_tests.step);
+    const check_enums = try addTools(b, test_step);
 
     addCoverageStep(b, try createWgz(b, target, .debug, ndk), null);
 
@@ -68,7 +70,7 @@ pub fn build(b: *std.Build) !void {
         wasm.rdynamic = true;
         b.step("wasm", "Compile the wasm32-freestanding build").dependOn(&b.addInstallArtifact(wasm, .{}).step);
 
-        addWebSteps(b, wasm_target, optimize, wm);
+        addWebSteps(b, wasm_target, optimize, wm, check_enums);
     }
 }
 
@@ -204,11 +206,12 @@ fn webExe(b: *std.Build, name: []const u8, root: []const u8, target: std.Build.R
 
 /// `web-demo`: installs demo.wasm, wgz.js, wgz_enums.js and index.html into `zig-out/web-demo/`.
 /// `web-coverage`: builds a wasm importing every wgpu* function wgz can call and runs
-/// `web/check_imports.py` over it against `web/wgz.js` (needs python3).
+/// `tools/check_imports.zig` over it against `web/wgz.js`.
 /// `web-test`: `node --test web/test/` (needs node).
-fn addWebSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, wgz_mod: *std.Build.Module) void {
+fn addWebSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, wgz_mod: *std.Build.Module, check_enums: *std.Build.Step) void {
     const demo = webExe(b, "demo", "web/demo/main.zig", target, optimize, wgz_mod);
-    const web_demo = b.step("web-demo", "Build the browser demo into zig-out/web-demo (serve it with python3 -m http.server)");
+    const web_demo = b.step("web-demo", "Build the browser demo into zig-out/web-demo (serve it with any static file server)");
+    web_demo.dependOn(check_enums);
     const dir: std.Build.InstallDir = .{ .custom = "web-demo" };
     web_demo.dependOn(&b.addInstallFileWithDir(demo.getEmittedBin(), dir, "demo.wasm").step);
     for ([_][]const u8{ "web/wgz.js", "web/wgz_enums.js", "web/demo/index.html" }) |f| {
@@ -216,7 +219,8 @@ fn addWebSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.la
     }
 
     const cov = webExe(b, "wgz_coverage", "src/web/api_coverage.zig", target, optimize, wgz_mod);
-    const check = b.addSystemCommand(&.{ "python3", "web/check_imports.py" });
+    const check_imports = b.addExecutable(.{ .name = "check_imports", .root_module = hostTool(b, "tools/check_imports.zig", &.{}) });
+    const check = b.addRunArtifact(check_imports);
     check.addFileArg2(cov.getEmittedBin(), .{});
     check.addFileArg2(b.path("web/wgz.js"), .{});
     const web_cov = b.step("web-coverage", "Verify the JS shim defines every wgpu* import wgz can use");
@@ -224,7 +228,7 @@ fn addWebSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.la
     web_demo.dependOn(&check.step);
 
     // The demo supplies `demo_note` itself (index.html), so that import is accepted rather than looked up in wgz.js.
-    const demo_check = b.addSystemCommand(&.{ "python3", "web/check_imports.py" });
+    const demo_check = b.addRunArtifact(check_imports);
     demo_check.addFileArg2(demo.getEmittedBin(), .{});
     demo_check.addFileArg2(b.path("web/wgz.js"), .{});
     demo_check.addArg("demo_note");
@@ -248,6 +252,15 @@ fn addWebSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.la
     node.addFileArg2(names_file, .{});
     node.setCwd(b.path("."));
     web_test.dependOn(&node.step);
+    web_test.dependOn(check_enums);
+
+    // Skips (exit 0, with a message) when Playwright or Chromium is missing.
+    const web_smoke = b.step("web-smoke", "Run the web demo's selftests and keyboard checks in headless Chromium (needs node + playwright-core)");
+    const smoke = b.addSystemCommand(&.{ "node", "tools/browser-smoke/smoke.cjs" });
+    smoke.setCwd(b.path("."));
+    smoke.has_side_effects = true;
+    smoke.step.dependOn(web_demo);
+    web_smoke.dependOn(&smoke.step);
 }
 
 /// `coverage` step: builds the Debug test exe and runs it under kcov (line coverage from DWARF),
@@ -267,4 +280,50 @@ fn addCoverageStep(b: *std.Build, m: *std.Build.Module, cwd: ?std.Build.LazyPath
     kcov.addArtifactArg2(exe, .{});
     if (cwd) |c| kcov.setCwd(c);
     step.dependOn(&kcov.step);
+}
+
+/// A tool under `tools/` built for the host, with `imports`.
+fn hostTool(b: *std.Build, file: []const u8, imports: []const std.Build.Module.Import) *std.Build.Module {
+    return b.createModule(.{ .root_source_file = b.path(file), .target = b.graph.host, .imports = imports });
+}
+
+/// Zig tools that replace scripting: each tool's tests join `test_step`.
+/// `check-style`: zig fmt and JS indentation over the tracked files. `gen-enums`: rewrites `web/wgz_enums.js` from the
+/// translated `webgpu.h`. `check-enums`: fails when the checked-in `web/wgz_enums.js` differs from that output; returned so
+/// the steps that ship or load the file can depend on it. `tools/coverage.zig` is run by `tools/coverage.sh`.
+fn addTools(b: *std.Build, test_step: *std.Build.Step) !*std.Build.Step {
+    // webgpu.h alone (no WGZ_NATIVE, so no wgpu.h), exactly what the wasm build sees; enum values are target independent.
+    const dep = try b.dependencyLazy("wgpu_linux_x86_64", .{});
+    const tc: Translator = .init(b.dependency("translate_c", .{}), .{
+        .c_source_file = b.path("src/c/wgz_c.h"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+        .link_libc = true,
+    });
+    tc.addIncludePath(dep.path("include"));
+    const enums_mod = hostTool(b, "tools/gen_enums.zig", &.{.{ .name = "c", .module = tc.mod }});
+
+    for ([_][]const u8{ "tools/check_style.zig", "tools/check_imports.zig", "tools/coverage.zig" }) |f| {
+        test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = hostTool(b, f, &.{}) })).step);
+    }
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = enums_mod })).step);
+
+    const style = b.addRunArtifact(b.addExecutable(.{ .name = "check_style", .root_module = hostTool(b, "tools/check_style.zig", &.{}) }));
+    style.addArg(b.graph.zig_exe);
+    style.setCwd(b.path("."));
+    style.has_side_effects = true; // reads the working tree, which is not an input the cache can see
+    b.step("check-style", "Fail on JS indented with spaces and on Zig that is not zig fmt clean").dependOn(&style.step);
+
+    const gen = b.addExecutable(.{ .name = "gen_enums", .root_module = enums_mod });
+    const update = b.addUpdateSourceFiles();
+    update.addCopyFileToSource(b.addRunArtifact(gen).captureStdOut(.{}), "web/wgz_enums.js");
+    b.step("gen-enums", "Regenerate web/wgz_enums.js from the translated webgpu.h").dependOn(&update.step);
+
+    const check = b.addRunArtifact(gen);
+    check.addArg("--check");
+    check.addFileArg2(b.path("web/wgz_enums.js"), .{});
+    const check_step = b.step("check-enums", "Fail when web/wgz_enums.js is stale against the translated webgpu.h");
+    check_step.dependOn(&check.step);
+    test_step.dependOn(&check.step);
+    return &check.step;
 }

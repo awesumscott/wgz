@@ -1427,6 +1427,8 @@ pub const CommandEncoder = struct {
 };
 
 /// Records draw commands.
+/// Not wrapped yet (added with a shim entry when a consumer needs one): setBlendConstant (with `BlendFactor.constant`),
+/// draw*Indirect, insertDebugMarker, occlusion queries, executeBundles.
 pub const RenderPass = struct {
     handle: NonNull(c.WGPURenderPassEncoder),
 
