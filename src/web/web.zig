@@ -131,68 +131,13 @@ export fn wgz_layout_len() usize {
 
 // ---------------------------------------------------------------- input / events
 
-/// Pointer device kinds, in the encoding the shim uses.
-pub const PointerType = enum(u8) { mouse = 0, touch = 1, pen = 2, unknown = 3 };
-
-/// Pointer event phase.
-pub const PointerPhase = enum(u8) { down = 0, move = 1, up = 2, cancel = 3 };
-
-/// One pointer event; positions are physical canvas pixels (canvas.width/height space).
-pub const PointerEvent = struct {
-    phase: PointerPhase,
-    pointer_id: i32,
-    pointer_type: PointerType,
-    x: f64,
-    y: f64,
-    /// Button that changed (-1 for none, i.e. plain moves), per DOM `PointerEvent.button`.
-    button: i32,
-    /// Bitmask of buttons currently down, per DOM `PointerEvent.buttons`.
-    buttons: u32,
-    pressure: f32,
-    /// DOM `timeStamp` in milliseconds.
-    time_ms: f64,
-};
-
-/// A wheel or trackpad scroll over the canvas. `dx`/`dy` are in notches with the Win32 sign
-/// (positive `dy` = wheel rolled away from the user, i.e. DOM `deltaY` negated); the shim has already
-/// converted DOM line/page/pixel units (a pixel delta of 100 is one notch, so trackpads give fractions).
-pub const WheelEvent = struct {
-    x: f64,
-    y: f64,
-    dx: f64,
-    dy: f64,
-    /// Bitmask of buttons currently down, per DOM `MouseEvent.buttons`.
-    buttons: u32,
-    time_ms: f64,
-};
-
-/// The canvas backing store changed size (CSS size or devicePixelRatio changed).
-pub const ResizeEvent = struct {
-    width: u32,
-    height: u32,
-    device_pixel_ratio: f64,
-};
-
-/// Events delivered from the page, in arrival order.
-pub const Event = union(enum) {
-    pointer: PointerEvent,
-    wheel: WheelEvent,
-    resize: ResizeEvent,
-    /// Physical key transition while the canvas (or its text textarea) has focus.
-    key: input.KeyEvent,
-    /// One committed codepoint; arrives only while text input is on (`setTextInput`), never a control character.
-    text: u21,
-    /// The canvas gained (true) or lost (false) keyboard focus; moving focus to its own text textarea is not a change.
-    focus: bool,
-};
-
 const queue_capacity = 512;
-var queue: [queue_capacity]Event = undefined;
+var queue: [queue_capacity]input.InputEvent = undefined;
 var queue_head: usize = 0;
 var queue_len: usize = 0;
 var dropped: usize = 0;
 
-fn push(e: Event) void {
+fn push(e: input.InputEvent) void {
     if (queue_len == queue_capacity) {
         dropped += 1;
         return;
@@ -201,8 +146,10 @@ fn push(e: Event) void {
     queue_len += 1;
 }
 
-/// Pops the oldest pending event, or null when the queue is empty. Call until null each frame.
-pub fn nextEvent() ?Event {
+/// Pops the oldest pending event, or null when the queue is empty. Call until null each frame. The same `input.InputEvent`
+/// the native backend delivers: pointer and wheel (phase `.wheel`) in physical canvas pixels, `metrics` for a canvas resize
+/// (CSS size or devicePixelRatio changed), `key`, `text` and `focus`.
+pub fn nextEvent() ?input.InputEvent {
     if (queue_len == 0) return null;
     const e = queue[queue_head];
     queue_head = (queue_head + 1) % queue_capacity;
@@ -216,25 +163,15 @@ pub fn droppedEvents() usize {
 }
 
 export fn wgz_web_pointer(phase: u32, pointer_id: i32, pointer_type: u32, x: f64, y: f64, button: i32, buttons: u32, pressure: f32, time_ms: f64) void {
-    push(.{ .pointer = .{
-        .phase = std.enums.fromInt(PointerPhase, phase) orelse .move,
-        .pointer_id = pointer_id,
-        .pointer_type = std.enums.fromInt(PointerType, pointer_type) orelse .unknown,
-        .x = x,
-        .y = y,
-        .button = button,
-        .buttons = buttons,
-        .pressure = pressure,
-        .time_ms = time_ms,
-    } });
+    push(.{ .pointer = input.pointerEventFromWeb(phase, pointer_id, pointer_type, x, y, button, buttons, pressure, time_ms) });
 }
 
 export fn wgz_web_wheel(x: f64, y: f64, dx: f64, dy: f64, buttons: u32, time_ms: f64) void {
-    push(.{ .wheel = .{ .x = x, .y = y, .dx = dx, .dy = dy, .buttons = buttons, .time_ms = time_ms } });
+    push(.{ .pointer = input.wheelEventFromWeb(x, y, dx, dy, buttons, time_ms) });
 }
 
 export fn wgz_web_resize(width: u32, height: u32, dpr: f64) void {
-    push(.{ .resize = .{ .width = width, .height = height, .device_pixel_ratio = dpr } });
+    push(.{ .metrics = input.metricsFromWeb(width, height, dpr) });
 }
 
 var held: input.HeldKeys = .{};
@@ -257,7 +194,7 @@ export fn wgz_web_focus(focused: u32) void {
     push(.{ .focus = focused != 0 });
 }
 
-/// Turns text input on or off. While on, committed text (typing, paste, IME results) arrives as `Event.text`,
+/// Turns text input on or off. While on, committed text (typing, paste, IME results) arrives as `InputEvent.text`,
 /// through a hidden `<textarea>` the shim places at `caret` (physical canvas pixels) so the browser's IME popup
 /// appears there; call it again when the caret moves. Turning it on moves keyboard focus to that textarea (key
 /// events keep flowing), turning it off hands focus back to the canvas. A no-op unless the page started the shim with
@@ -331,10 +268,8 @@ pub const Host = struct {
     adapter: gpu.Adapter,
     device: gpu.Device,
     surface: CanvasSurface,
-    /// Initial canvas size in physical pixels.
-    width: u32,
-    height: u32,
-    device_pixel_ratio: f64,
+    /// Initial canvas size in physical pixels and devicePixelRatio, the same shape as later `metrics` events.
+    metrics: input.Metrics,
 };
 
 /// The idle-gating answer a frame can return (see `exportApp`); the same type as `frame_loop.TickResult`.
@@ -363,9 +298,7 @@ pub fn exportApp(comptime App: type) void {
                 .adapter = .{ .handle = @ptrFromInt(adapter) },
                 .device = .{ .handle = @ptrFromInt(device) },
                 .surface = .{ .handle = @ptrFromInt(surface) },
-                .width = width,
-                .height = height,
-                .device_pixel_ratio = dpr,
+                .metrics = input.metricsFromWeb(width, height, dpr),
             };
             App.init(host) catch |err| {
                 log(0, "init failed: {s}", .{@errorName(err)});

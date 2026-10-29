@@ -114,7 +114,7 @@ test "hidden parent + child: window metrics and surface configure/acquire/presen
     var m = child.metrics();
     try std.testing.expectEqual(@as(u32, 320), m.width);
     try std.testing.expectEqual(@as(u32, 200), m.height);
-    try std.testing.expect(m.dpi >= 96);
+    try std.testing.expect(m.scale >= 1.0);
 
     // WM_SIZE reaches the child and is published to the queue.
     host.resizeClient(400, 240);

@@ -52,16 +52,12 @@ pub const PointerEvent = struct {
     time_ms: u32 = 0,
 };
 
-/// Surface geometry. `dpi` is 96 at 100% scale.
+/// Surface geometry. `scale` is the UI scale factor: 1.0 at 96 dpi on Windows (dpi / 96), the exact
+/// `devicePixelRatio` on the web (browser zoom makes it fractional, e.g. 1.1 or 0.9).
 pub const Metrics = struct {
     width: u32,
     height: u32,
-    dpi: u32 = 96,
-
-    /// UI scale factor (1.0 at 96 dpi).
-    pub fn scale(self: Metrics) f32 {
-        return @as(f32, @floatFromInt(self.dpi)) / 96.0;
-    }
+    scale: f32 = 1.0,
 };
 
 /// Physical key, named after the DOM `KeyboardEvent.code` values (layout-independent: `.a` is the key at
@@ -255,7 +251,7 @@ pub const Rect = struct {
 /// Everything a window backend forwards.
 pub const InputEvent = union(enum) {
     pointer: PointerEvent,
-    /// Client size or DPI changed.
+    /// Client size or scale changed.
     metrics: Metrics,
     /// Physical key transition; delivered whenever the surface has keyboard focus.
     key: KeyEvent,
@@ -491,6 +487,93 @@ pub fn keyEventFromWeb(ordinal: u32, down: bool, repeat: bool, mods: u32, time_m
     };
 }
 
+// ---------------------------------------------------------------- web pointer / wheel / metrics mappings
+
+/// DOM `PointerEvent.button` (0 primary, 1 middle, 2 secondary, 3 back, 4 forward; -1 none) to `Button`.
+pub fn buttonFromDom(button: i32) Button {
+    return switch (button) {
+        0 => .primary,
+        1 => .middle,
+        2 => .secondary,
+        3 => .x1,
+        4 => .x2,
+        else => .none,
+    };
+}
+
+/// DOM `buttons` bitmask (1 primary, 2 secondary, 4 middle, 8 back, 16 forward) to `Buttons`.
+pub fn buttonsFromDom(mask: u32) Buttons {
+    return .{ .primary = mask & 1 != 0, .secondary = mask & 2 != 0, .middle = mask & 4 != 0, .x1 = mask & 8 != 0, .x2 = mask & 16 != 0 };
+}
+
+/// The shim's pointer-type code (0 mouse, 1 touch, 2 pen, anything else unknown) to `PointerKind`.
+pub fn kindFromWeb(code: u32) PointerKind {
+    return switch (code) {
+        0 => .mouse,
+        1 => .touch,
+        2 => .pen,
+        else => .unknown,
+    };
+}
+
+/// A `PointerEvent` from the shim's raw arguments (`wgz_web_pointer`): phase code (0 down, 1 move, 2 up,
+/// 3 cancel; anything else is a move), DOM `pointerId`, type code, canvas position, DOM `button`/`buttons`, `pressure` and
+/// `timeStamp`. `in_contact` is true for `down` and for a move with a button down; pressure is the DOM value for pens
+/// and 1 while in contact (0 otherwise) for other devices, as on Windows.
+pub fn pointerEventFromWeb(phase: u32, id: i32, kind: u32, x: f64, y: f64, button: i32, buttons: u32, pressure: f32, time_ms: f64) PointerEvent {
+    const ph: PointerPhase = switch (phase) {
+        0 => .down,
+        2 => .up,
+        3 => .cancel,
+        else => .move,
+    };
+    const b = buttonsFromDom(buttons);
+    const k = kindFromWeb(kind);
+    const contact = ph == .down or (ph == .move and b.any());
+    return .{
+        .id = @intCast(@max(id, 0)),
+        .kind = k,
+        .phase = ph,
+        .x = @floatCast(x),
+        .y = @floatCast(y),
+        .buttons = b,
+        .button = buttonFromDom(button),
+        .in_contact = contact,
+        .pressure = if (k == .pen) std.math.clamp(pressure, 0, 1) else if (contact) 1.0 else 0.0,
+        .time_ms = timeFromWeb(time_ms),
+    };
+}
+
+/// A wheel `PointerEvent` from the shim's raw arguments (`wgz_web_wheel`): canvas position, deltas already in notches with the
+/// Win32 sign, DOM `buttons` and `timeStamp`. The wheel is the mouse (`legacy_mouse_id`).
+pub fn wheelEventFromWeb(x: f64, y: f64, dx: f64, dy: f64, buttons: u32, time_ms: f64) PointerEvent {
+    const b = buttonsFromDom(buttons);
+    return .{
+        .id = legacy_mouse_id,
+        .kind = .mouse,
+        .phase = .wheel,
+        .x = @floatCast(x),
+        .y = @floatCast(y),
+        .buttons = b,
+        .in_contact = b.any(),
+        .pressure = if (b.any()) 1.0 else 0.0,
+        .wheel_x = @floatCast(dx),
+        .wheel_y = @floatCast(dy),
+        .time_ms = timeFromWeb(time_ms),
+    };
+}
+
+/// UI scale for a Windows DPI value (96 is 1.0).
+pub fn scaleFromDpi(dpi: u32) f32 {
+    return @as(f32, @floatFromInt(dpi)) / 96.0;
+}
+
+/// `Metrics` from a canvas size and `devicePixelRatio`; a non-finite or non-positive ratio becomes 1.
+pub fn metricsFromWeb(width: u32, height: u32, dpr: f64) Metrics {
+    const ok = std.math.isFinite(dpr) and dpr > 0;
+    return .{ .width = width, .height = height, .scale = if (ok) @floatCast(dpr) else 1.0 };
+}
+
 // ---------------------------------------------------------------- text
 
 /// True for the codepoints that may reach `InputEvent.text`: Unicode scalar values that are not
@@ -535,11 +618,6 @@ test "pointer flag and change mappings" {
     try std.testing.expect(m.primary and m.x2 and !m.middle);
     try std.testing.expectEqual(@as(?PointerPhase, .down), phaseFromPointerMessage(wm.pointerdown));
     try std.testing.expectEqual(@as(?PointerPhase, null), phaseFromPointerMessage(0x0100));
-}
-
-test "metrics scale" {
-    const m: Metrics = .{ .width = 10, .height = 10, .dpi = 144 };
-    try std.testing.expectEqual(@as(f32, 1.5), m.scale());
 }
 
 test "keyFromScan: main block, rows and function keys" {
@@ -732,6 +810,115 @@ test "keyEventFromWeb decodes the shim's raw arguments" {
     try T.expectEqual(KeyPhase.up, up.phase);
     try T.expect(!up.repeat);
     try T.expectEqual(@as(u8, 0x1F), @as(u8, @bitCast(up.mods)));
+}
+
+test "DOM button codes map to Button, with -1 and unknown as none" {
+    const T = std.testing;
+    try T.expectEqual(Button.primary, buttonFromDom(0));
+    try T.expectEqual(Button.middle, buttonFromDom(1));
+    try T.expectEqual(Button.secondary, buttonFromDom(2));
+    try T.expectEqual(Button.x1, buttonFromDom(3));
+    try T.expectEqual(Button.x2, buttonFromDom(4));
+    try T.expectEqual(Button.none, buttonFromDom(-1));
+    try T.expectEqual(Button.none, buttonFromDom(5));
+}
+
+test "DOM buttons bitmask maps bit by bit (1 primary, 2 secondary, 4 middle, 8 back, 16 forward)" {
+    const T = std.testing;
+    try T.expect(!buttonsFromDom(0).any());
+    try T.expectEqual(Buttons{ .primary = true }, buttonsFromDom(1));
+    try T.expectEqual(Buttons{ .secondary = true }, buttonsFromDom(2));
+    try T.expectEqual(Buttons{ .middle = true }, buttonsFromDom(4));
+    try T.expectEqual(Buttons{ .x1 = true }, buttonsFromDom(8));
+    try T.expectEqual(Buttons{ .x2 = true }, buttonsFromDom(16));
+    try T.expectEqual(Buttons{ .primary = true, .middle = true, .x2 = true }, buttonsFromDom(1 | 4 | 16));
+    try T.expect(!buttonsFromDom(32).any());
+}
+
+test "kindFromWeb maps the shim's type codes" {
+    const T = std.testing;
+    try T.expectEqual(PointerKind.mouse, kindFromWeb(0));
+    try T.expectEqual(PointerKind.touch, kindFromWeb(1));
+    try T.expectEqual(PointerKind.pen, kindFromWeb(2));
+    try T.expectEqual(PointerKind.unknown, kindFromWeb(3));
+    try T.expectEqual(PointerKind.unknown, kindFromWeb(99));
+}
+
+test "pointerEventFromWeb: down, move, up and cancel" {
+    const T = std.testing;
+    const d = pointerEventFromWeb(0, 7, 0, 10.5, 20.25, 2, 2, 0.5, 1234.9);
+    try T.expectEqual(PointerPhase.down, d.phase);
+    try T.expectEqual(@as(u32, 7), d.id);
+    try T.expectEqual(PointerKind.mouse, d.kind);
+    try T.expectEqual(@as(f32, 10.5), d.x);
+    try T.expectEqual(@as(f32, 20.25), d.y);
+    try T.expectEqual(Button.secondary, d.button);
+    try T.expectEqual(Buttons{ .secondary = true }, d.buttons);
+    try T.expect(d.in_contact);
+    try T.expectEqual(@as(f32, 1.0), d.pressure);
+    try T.expectEqual(@as(u32, 1234), d.time_ms);
+
+    // Hover: a move with no button is not in contact. A move with a button down is.
+    const h = pointerEventFromWeb(1, 0, 0, 1, 2, -1, 0, 0, 0);
+    try T.expectEqual(PointerPhase.move, h.phase);
+    try T.expectEqual(Button.none, h.button);
+    try T.expect(!h.in_contact);
+    try T.expectEqual(@as(f32, 0), h.pressure);
+    const m = pointerEventFromWeb(1, 0, 1, 1, 2, -1, 1, 0.3, 0);
+    try T.expect(m.in_contact);
+    try T.expectEqual(PointerKind.touch, m.kind);
+
+    const u = pointerEventFromWeb(2, 0, 0, 1, 2, 0, 0, 0, 0);
+    try T.expectEqual(PointerPhase.up, u.phase);
+    try T.expect(!u.in_contact);
+    try T.expectEqual(Button.primary, u.button);
+    const c = pointerEventFromWeb(3, 0, 1, 1, 2, -1, 0, 0, 0);
+    try T.expectEqual(PointerPhase.cancel, c.phase);
+    try T.expect(!c.in_contact);
+    try T.expectEqual(PointerPhase.move, pointerEventFromWeb(42, 0, 0, 0, 0, -1, 0, 0, 0).phase);
+}
+
+test "pointerEventFromWeb: pen keeps its pressure; ids are non-negative" {
+    const T = std.testing;
+    const p = pointerEventFromWeb(1, 3, 2, 0, 0, -1, 1, 0.25, 0);
+    try T.expectEqual(PointerKind.pen, p.kind);
+    try T.expectEqual(@as(f32, 0.25), p.pressure);
+    try T.expectEqual(@as(f32, 1.0), pointerEventFromWeb(1, 3, 2, 0, 0, -1, 1, 7, 0).pressure);
+    try T.expectEqual(@as(u32, 0), pointerEventFromWeb(1, -5, 0, 0, 0, -1, 0, 0, 0).id);
+    try T.expectEqual(@as(u32, 0x7FFF_FFFF), pointerEventFromWeb(1, 0x7FFF_FFFF, 0, 0, 0, -1, 0, 0, 0).id);
+}
+
+test "wheelEventFromWeb keeps position and notches on a wheel-phase mouse event" {
+    const T = std.testing;
+    const w = wheelEventFromWeb(30, 40, -0.5, 2, 4, 99.5);
+    try T.expectEqual(PointerPhase.wheel, w.phase);
+    try T.expectEqual(PointerKind.mouse, w.kind);
+    try T.expectEqual(legacy_mouse_id, w.id);
+    try T.expectEqual(@as(f32, 30), w.x);
+    try T.expectEqual(@as(f32, 40), w.y);
+    try T.expectEqual(@as(f32, -0.5), w.wheel_x);
+    try T.expectEqual(@as(f32, 2), w.wheel_y);
+    try T.expectEqual(Buttons{ .middle = true }, w.buttons);
+    try T.expect(w.in_contact);
+    try T.expectEqual(@as(u32, 99), w.time_ms);
+    try T.expect(!wheelEventFromWeb(0, 0, 0, 1, 0, 0).in_contact);
+}
+
+test "scaleFromDpi is dpi / 96" {
+    try std.testing.expectEqual(@as(f32, 1.0), scaleFromDpi(96));
+    try std.testing.expectEqual(@as(f32, 1.5), scaleFromDpi(144));
+    try std.testing.expectEqual(@as(f32, 2.0), scaleFromDpi(192));
+}
+
+test "metricsFromWeb keeps a fractional devicePixelRatio and defaults a bad one to 1" {
+    const T = std.testing;
+    const m = metricsFromWeb(800, 600, 1.1);
+    try T.expectEqual(@as(u32, 800), m.width);
+    try T.expectEqual(@as(u32, 600), m.height);
+    try T.expectEqual(@as(f32, 1.1), m.scale);
+    try T.expectEqual(@as(f32, 0.9), metricsFromWeb(1, 1, 0.9).scale);
+    try T.expectEqual(@as(f32, 1.0), metricsFromWeb(1, 1, 0).scale);
+    try T.expectEqual(@as(f32, 1.0), metricsFromWeb(1, 1, std.math.nan(f64)).scale);
 }
 
 test "timeFromWeb wraps like a 32-bit tick count and rejects garbage" {

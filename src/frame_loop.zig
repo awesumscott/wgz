@@ -123,7 +123,7 @@ pub const Frame = struct {
     format: gpu.TextureFormat,
     width: u32,
     height: u32,
-    /// UI scale (dpi / 96).
+    /// UI scale (dpi / 96 on Windows, devicePixelRatio on the web).
     scale: f32,
     /// Frames presented so far (0 for the first).
     index: u64,
@@ -144,7 +144,7 @@ pub const Tick = struct {
     loop: *FrameLoop,
     width: u32,
     height: u32,
-    /// UI scale (dpi / 96).
+    /// UI scale (dpi / 96 on Windows, devicePixelRatio on the web).
     scale: f32,
     /// Seconds since the previous tick. Large after an idle spell: clamp it before animating.
     dt_s: f64,
@@ -348,7 +348,7 @@ pub const FrameLoop = struct {
                     .loop = self,
                     .width = cur.width,
                     .height = cur.height,
-                    .scale = cur.scale(),
+                    .scale = cur.scale,
                     .dt_s = @as(f64, @floatFromInt(tick_ns - last_tick_ns)) / 1e9,
                     .input = o.input,
                     .forced = owe_frame,
@@ -430,7 +430,7 @@ pub const FrameLoop = struct {
                 .format = o.format,
                 .width = cur.width,
                 .height = cur.height,
-                .scale = cur.scale(),
+                .scale = cur.scale,
                 .index = self.frames.load(.monotonic),
                 .time_s = @as(f64, @floatFromInt(now_ns - start_ns)) / 1e9,
                 .dt_s = @as(f64, @floatFromInt(now_ns - last_ns)) / 1e9,
@@ -471,10 +471,10 @@ test "mailbox: resize slot is latest-wins and consumed once" {
     var mb: Mailbox = .{};
     try std.testing.expect(mb.takeMetrics() == null);
     mb.resize(.{ .width = 100, .height = 50 });
-    mb.resize(.{ .width = 200, .height = 80, .dpi = 144 });
+    mb.resize(.{ .width = 200, .height = 80, .scale = 1.5 });
     const m = mb.takeMetrics().?;
     try std.testing.expectEqual(@as(u32, 200), m.width);
-    try std.testing.expectEqual(@as(u32, 144), m.dpi);
+    try std.testing.expectEqual(@as(f32, 1.5), m.scale);
     try std.testing.expect(mb.takeMetrics() == null);
 }
 

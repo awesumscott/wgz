@@ -57,10 +57,10 @@ var state: State = undefined;
 /// Called once by the shim after the adapter, device and canvas are ready.
 pub fn init(host: web.Host) !void {
     const info = host.adapter.info();
-    std.log.info("wgz web demo: adapter \"{s}\", {d}x{d} px, dpr {d:.2}", .{ info.name(), host.width, host.height, host.device_pixel_ratio });
+    std.log.info("wgz web demo: adapter \"{s}\", {d}x{d} px, dpr {d:.2}", .{ info.name(), host.metrics.width, host.metrics.height, host.metrics.scale });
 
     const format = host.surface.preferredFormat(host.adapter);
-    host.surface.configure(host.device, format, host.width, host.height);
+    host.surface.configure(host.device, format, host.metrics.width, host.metrics.height);
 
     const module = try host.device.createShaderModule(.{ .wgsl = shader, .label = "demo" });
     defer module.deinit();
@@ -82,8 +82,8 @@ pub fn init(host: web.Host) !void {
         .pipeline = pipeline,
         .uniform_buf = ubuf,
         .bind_group = bg,
-        .width = host.width,
-        .height = host.height,
+        .width = host.metrics.width,
+        .height = host.metrics.height,
     };
     const note = "hello from wasm";
     demo_note(note.ptr, note.len);
@@ -102,11 +102,11 @@ pub fn frame(time_ms: f64) web.TickResult {
 
 fn draw(time_ms: f64) void {
     while (web.nextEvent()) |ev| switch (ev) {
-        .resize => |r| {
+        .metrics => |r| {
             state.width = r.width;
             state.height = r.height;
             state.host.surface.configure(state.host.device, state.format, r.width, r.height);
-            std.log.info("resize {d}x{d} dpr {d:.2}", .{ r.width, r.height, r.device_pixel_ratio });
+            std.log.info("resize {d}x{d} dpr {d:.2}", .{ r.width, r.height, r.scale });
         },
         .key => |k| {
             std.log.info("key {s} {s}{s} mods={d}", .{ @tagName(k.key), @tagName(k.phase), if (k.repeat) " (repeat)" else "", @as(u8, @bitCast(k.mods)) });
@@ -119,13 +119,16 @@ fn draw(time_ms: f64) void {
         },
         .text => |cp| std.log.info("text U+{X:0>4}", .{cp}),
         .focus => |f| std.log.info("focus {s}", .{if (f) "gained" else "lost"}),
-        .wheel => |w| std.log.info("wheel ({d:.1}, {d:.1}) dx={d:.2} dy={d:.2}", .{ w.x, w.y, w.dx, w.dy }),
         .pointer => |p| {
-            std.log.info("pointer {s} id={d} {s} ({d:.1}, {d:.1}) button={d} buttons={d} pressure={d:.2}", .{ @tagName(p.phase), p.pointer_id, @tagName(p.pointer_type), p.x, p.y, p.button, p.buttons, p.pressure });
-            if (p.phase != .cancel and p.buttons != 0 or p.phase == .down) {
+            if (p.phase == .wheel) {
+                std.log.info("wheel ({d:.1}, {d:.1}) dx={d:.2} dy={d:.2}", .{ p.x, p.y, p.wheel_x, p.wheel_y });
+                continue;
+            }
+            std.log.info("pointer {s} id={d} {s} ({d:.1}, {d:.1}) button={s} buttons={d} pressure={d:.2}", .{ @tagName(p.phase), p.id, @tagName(p.kind), p.x, p.y, @tagName(p.button), @as(u8, @bitCast(p.buttons)), p.pressure });
+            if (p.phase != .cancel and p.buttons.any() or p.phase == .down) {
                 state.uniforms.offset = .{
-                    @as(f32, @floatCast(p.x / @as(f64, @floatFromInt(state.width)))) * 2 - 1,
-                    1 - @as(f32, @floatCast(p.y / @as(f64, @floatFromInt(state.height)))) * 2,
+                    p.x / @as(f32, @floatFromInt(state.width)) * 2 - 1,
+                    1 - p.y / @as(f32, @floatFromInt(state.height)) * 2,
                 };
             }
         },

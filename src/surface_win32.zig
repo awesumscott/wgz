@@ -12,7 +12,7 @@
 //!
 //! Threading: a `ChildWindow` must be created, resized and destroyed on the thread that pumps the
 //! parent's messages (its WndProc runs there). Everything it exposes to other threads is atomic or
-//! queued: `input`, `size()`, `dpi()` and `setTextInput`. The GPU surface may be configured and presented from any
+//! queued: `input`, `metrics()` and `setTextInput`. The GPU surface may be configured and presented from any
 //! one other thread (the render thread).
 //!
 //! The process's DPI awareness is the host's business; wgz never changes it.
@@ -221,7 +221,7 @@ pub const ChildWindow = struct {
     input: input.InputQueue = .{},
     width_: std.atomic.Value(u32),
     height_: std.atomic.Value(u32),
-    dpi_: std.atomic.Value(u32),
+    scale_bits: std.atomic.Value(u32),
     hook: ?MetricsHook = null,
     hook_ctx: ?*anyopaque = null,
     /// `ChildOptions.keyboard`.
@@ -255,10 +255,10 @@ pub const ChildWindow = struct {
             .keyboard = opts.keyboard,
             .width_ = .init(opts.width),
             .height_ = .init(opts.height),
-            .dpi_ = .init(96),
+            .scale_bits = .init(@bitCast(@as(f32, 1.0))),
         };
         self.hwnd = CreateWindowExW(0, child_class, null, WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN, opts.x, opts.y, @intCast(opts.width), @intCast(opts.height), parent, null, hinst, self) orelse return error.CreateWindowFailed;
-        self.dpi_.store(GetDpiForWindow(self.hwnd), .release);
+        self.scale_bits.store(@bitCast(input.scaleFromDpi(GetDpiForWindow(self.hwnd))), .release);
         if (self.keyboard) self.applyTextInput(); // text input starts off, so the IME stays out of the way
         return self;
     }
@@ -300,7 +300,7 @@ pub const ChildWindow = struct {
 
     /// Latest client size and DPI (safe from any thread).
     pub fn metrics(self: *const ChildWindow) input.Metrics {
-        return .{ .width = self.width_.load(.acquire), .height = self.height_.load(.acquire), .dpi = self.dpi_.load(.acquire) };
+        return .{ .width = self.width_.load(.acquire), .height = self.height_.load(.acquire), .scale = @bitCast(self.scale_bits.load(.acquire)) };
     }
 
     /// Creates a WebGPU surface for this window.
@@ -311,7 +311,7 @@ pub const ChildWindow = struct {
     fn publish(self: *ChildWindow, m: input.Metrics) void {
         self.width_.store(m.width, .release);
         self.height_.store(m.height, .release);
-        self.dpi_.store(m.dpi, .release);
+        self.scale_bits.store(@bitCast(m.scale), .release);
         _ = self.input.push(.{ .metrics = m });
         if (self.hook) |h| h(self.hook_ctx, m);
     }
@@ -493,12 +493,12 @@ fn childProc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) callconv(.win
     };
     switch (msg) {
         WM_SIZE => {
-            self.publish(.{ .width = @as(u16, @truncate(@as(usize, @bitCast(lparam)))), .height = @as(u16, @truncate(@as(usize, @bitCast(lparam)) >> 16)), .dpi = GetDpiForWindow(hwnd) });
+            self.publish(.{ .width = @as(u16, @truncate(@as(usize, @bitCast(lparam)))), .height = @as(u16, @truncate(@as(usize, @bitCast(lparam)) >> 16)), .scale = input.scaleFromDpi(GetDpiForWindow(hwnd)) });
             return 0;
         },
         WM_DPICHANGED_AFTERPARENT => {
             const m = self.metrics();
-            self.publish(.{ .width = m.width, .height = m.height, .dpi = GetDpiForWindow(hwnd) });
+            self.publish(.{ .width = m.width, .height = m.height, .scale = input.scaleFromDpi(GetDpiForWindow(hwnd)) });
             return 0;
         },
         WM_ERASEBKGND => return 1,

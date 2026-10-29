@@ -149,7 +149,7 @@ fn inject(child: *win32.ChildWindow, step: u32) void {
 fn logEvent(ev: wgz.input.InputEvent) void {
     switch (ev) {
         .pointer => |e| std.debug.print("pointer id={d} {s} {s} at ({d:.0},{d:.0}) buttons={d} contact={} pressure={d:.2} wheel=({d:.1},{d:.1})\n", .{ e.id, @tagName(e.kind), @tagName(e.phase), e.x, e.y, @as(u8, @bitCast(e.buttons)), e.in_contact, e.pressure, e.wheel_x, e.wheel_y }),
-        .metrics => |m| std.debug.print("metrics {d}x{d} dpi={d}\n", .{ m.width, m.height, m.dpi }),
+        .metrics => |m| std.debug.print("metrics {d}x{d} scale={d:.2}\n", .{ m.width, m.height, m.scale }),
         .key => |k| std.debug.print("key {s} {s}{s} mods={d} t={d}\n", .{ @tagName(k.key), @tagName(k.phase), if (k.repeat) " (repeat)" else "", @as(u8, @bitCast(k.mods)), k.time_ms }),
         .text => |cp| std.debug.print("text U+{X:0>4}\n", .{cp}),
         .focus => |f| std.debug.print("focus {s}\n", .{if (f) "gained" else "lost"}),
