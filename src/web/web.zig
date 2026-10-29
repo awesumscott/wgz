@@ -16,6 +16,7 @@ const input = @import("../input.zig");
 const c = gpu.c;
 
 extern "env" fn wgz_web_log(level: u32, ptr: [*]const u8, len: usize) void;
+extern "env" fn wgz_web_wake() void;
 extern "env" fn wgz_web_set_text_input(enabled: u32, x: f32, y: f32, w: f32, h: f32) void;
 
 // ---------------------------------------------------------------- logging
@@ -336,9 +337,26 @@ pub const Host = struct {
     device_pixel_ratio: f64,
 };
 
-/// Exports `wgz_web_start` and `wgz_web_frame` for `App`, which must declare
-/// `pub fn init(host: Host) !void` and `pub fn frame(time_ms: f64) void`.
+/// The idle-gating answer a frame can return (see `exportApp`); the same type as `frame_loop.TickResult`.
+pub const TickResult = @import("../tick.zig").TickResult;
+
+/// Asks the page to schedule a frame if none is pending. Call it when the app has work that arrived outside the page's own
+/// events (a fetch or decode finished, a timer fired). Cheap and safe to call repeatedly: any number of wakes before the
+/// next frame schedule one, and a wake during a frame that answers `.idle` still schedules another. From JS, use the `wake()`
+/// that `start` returns.
+pub fn wake() void {
+    wgz_web_wake();
+}
+
+/// Exports `wgz_web_start` and `wgz_web_frame` for `App`, which must declare `pub fn init(host: Host) !void` and a frame:
+/// `pub fn frame(time_ms: f64) void` renders on every `requestAnimationFrame`; `pub fn frame(time_ms: f64) TickResult` is
+/// idle-gated: `.render` draws now, `.idle` stops scheduling frames until a wake, `.poll` keeps scheduling without drawing.
+/// Wake sources are any queued input event (pointer, wheel, key, text, focus), a canvas resize or devicePixelRatio change,
+/// and `wake()`. `time_ms` is the rAF timestamp, so after an idle spell it jumps far past the previous frame's: clamp dt before
+/// animating. `wgz_web_frame` returns the answer as a `u32` (`TickResult.toWord`); a `void` frame returns 0, "keep going".
 pub fn exportApp(comptime App: type) void {
+    const result = @typeInfo(@TypeOf(App.frame)).@"fn".return_type.?;
+    comptime if (result != void and result != TickResult) @compileError("App.frame must return void or web.TickResult");
     const S = struct {
         fn start(adapter: u32, device: u32, surface: u32, width: u32, height: u32, dpr: f64) callconv(.c) u32 {
             const host: Host = .{
@@ -355,8 +373,12 @@ pub fn exportApp(comptime App: type) void {
             };
             return 1;
         }
-        fn frame(time_ms: f64) callconv(.c) void {
-            App.frame(time_ms);
+        fn frame(time_ms: f64) callconv(.c) u32 {
+            if (result == void) {
+                App.frame(time_ms);
+                return TickResult.render.toWord();
+            }
+            return App.frame(time_ms).toWord();
         }
     };
     @export(&S.start, .{ .name = "wgz_web_start" });

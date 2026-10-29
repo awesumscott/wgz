@@ -155,15 +155,8 @@ pub const Tick = struct {
     forced: bool,
 };
 
-/// What a tick decided.
-pub const TickResult = enum {
-    /// Draw a frame now (acquire, `on_frame`, present).
-    render,
-    /// Nothing to draw and nothing to poll: sleep until woken (or `Options.idle_ms`).
-    idle,
-    /// Nothing to draw yet, but the host has work that needs ticking soon (tile decodes, readbacks): sleep `Options.poll_ms`, or until woken.
-    poll,
-};
+/// What a tick decided (shared with the web host).
+pub const TickResult = @import("tick.zig").TickResult;
 
 /// Per-iteration update. Runs on the render thread before the surface is acquired; its answer gates the frame.
 pub const TickFn = *const fn (userdata: ?*anyopaque, tick: *Tick) anyerror!TickResult;

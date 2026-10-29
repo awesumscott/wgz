@@ -21,7 +21,9 @@
 //    wgpuInstanceRequestAdapter / wgpuAdapterRequestDevice are implemented too for code that
 //    wants to do it from wasm.
 //  - Canvas: a `Surface` handle wraps the canvas's "webgpu" context. Presentation is implicit.
-//  - Frames/input: JS owns requestAnimationFrame and calls the exported `wgz_web_frame(ms)`;
+//  - Frames/input: JS owns requestAnimationFrame and calls the exported `wgz_web_frame(ms)`, which returns a TickResult word
+//    (0 render, 1 idle, 2 poll; a void app frame returns 0). After an idle answer rAF is not re-armed until input, a resize or
+//    `wgz_web_wake()` (the import behind `web.wake()`) restarts it, see `createFrameScheduler`;
 //    pointer events, wheel and canvas resizes go to `wgz_web_pointer` / `wgz_web_wheel` / `wgz_web_resize` (a wasm queue).
 //  - Keyboard: the canvas gets a tabindex and keydown/keyup become `wgz_web_key(ordinal, down, repeat, mods, ms)` (physical
 //    `e.code` through KEY_CODES). Committed text comes from a hidden <textarea> next to the canvas, focused only while the
@@ -63,6 +65,7 @@ export class Host {
 		this.exports = null;
 		this.memory = null;
 		this.textInput = null; // the hidden-textarea controller, set by start()
+		this.wake = () => {}; // schedules a frame, set by start()
 		this.table = null;
 		this.L = null;
 		this._buf = null;
@@ -311,6 +314,9 @@ function makeImports(h) {
 		},
 
 		wgz_web_now_ms() { return performance.now(); },
+
+		// `web.wake()`: schedule a frame if none is pending. Bound by `start`.
+		wgz_web_wake() { h.wake(); },
 
 		// Turns the hidden textarea on (placed at the caret box, in physical canvas pixels) or off. Set up by `start`.
 		wgz_web_set_text_input(enabled, x, y, w, hgt) {
@@ -1092,6 +1098,38 @@ export function mergeImports(wgzImports, appImports, ctx) {
 	return { ...wgzImports, ...app };
 }
 
+// ---------------------------------------------------------------- frame scheduling
+
+/** `wgz_web_frame` answers (src/tick.zig `TickResult`): draw now, stop scheduling until a wake, keep scheduling without drawing. */
+export const FRAME_RENDER = 0, FRAME_IDLE = 1, FRAME_POLL = 2;
+
+/**
+ * The requestAnimationFrame loop with idle gating. `run(ms)` makes one frame and returns its answer word; the loop schedules
+ * the next frame unless the answer was `FRAME_IDLE`. `wake()` schedules a frame when none is pending (any number of wakes
+ * before it runs schedule one), including from inside `run`, so a wake during the frame that answers idle is never lost.
+ * `manual` makes `start` and `wake` no-ops (the host steps the wasm itself).
+ * @param {{raf:(cb:(ms:number)=>void)=>any, caf:(id:any)=>void, run:(ms:number)=>number, manual?:boolean}} o
+ */
+export function createFrameScheduler(o) {
+	let id = null, stopped = false;
+	const schedule = () => {
+		if (o.manual || stopped || id !== null) return;
+		id = o.raf(tick);
+	};
+	const tick = (ms) => {
+		id = null;
+		if (stopped) return;
+		const answer = o.run(ms);
+		if (answer !== FRAME_IDLE) schedule();
+	};
+	return {
+		start: schedule,
+		wake: schedule,
+		stop() { stopped = true; if (id !== null) o.caf(id); id = null; },
+		isScheduled: () => id !== null,
+	};
+}
+
 // ---------------------------------------------------------------- public API
 
 /**
@@ -1108,8 +1146,9 @@ export function mergeImports(wgzImports, appImports, ctx) {
  * @param {object} [o.requiredLimits]
  * @param {(ctx:{memory():WebAssembly.Memory, instance():WebAssembly.Instance})=>Object<string,Function>} [o.imports]  The app's own wasm imports, merged into the "env" module and called once before instantiation. `ctx.memory()` / `ctx.instance()` work inside the returned functions (including during the app's `init`) but throw before instantiation. A name that collides with a wgz import, or a non-function value, makes `start` throw before instantiating.
  * @param {boolean} [o.keyboard]  Opt in to keyboard handling (default false, so a page or UI framework that owns the keyboard keeps it): gives the canvas a tabindex, forwards keys, text (through a hidden textarea) and focus to the wasm, and cancels default actions of keys the page would act on. Without it none of that exists and `web.setTextInput` does nothing.
- * @param {boolean} [o.manualFrames]  No requestAnimationFrame loop: the host calls the wasm's own step export instead (tests, tooling); size changes are not applied.
- * @returns {Promise<{adapter, device, canvas, instance, memory, exports, object(handle:number):object|undefined, stop():void}>}  `object` resolves a wasm-side handle (e.g. a `wgz.gpu.Texture.handle`) to its JS WebGPU object, for hosts that fill resources from JS.
+ * @param {boolean} [o.manualFrames]  No requestAnimationFrame loop: the host calls the wasm's own step export instead (tests, tooling); size changes are not applied, and `wake()` does nothing.
+ * The loop is idle-gated when the app's frame returns a `TickResult` (see `web.exportApp`): after an idle answer rAF is re-armed by queued input, a canvas resize or devicePixelRatio change, the wasm's `web.wake()`, or the returned `wake()` (for app-side imports, e.g. a fetch that finished). Any number of wakes before the next frame schedule one.
+ * @returns {Promise<{adapter, device, canvas, instance, memory, exports, object(handle:number):object|undefined, wake():void, stop():void}>}  `object` resolves a wasm-side handle (e.g. a `wgz.gpu.Texture.handle`) to its JS WebGPU object, for hosts that fill resources from JS.
  */
 export async function start(o) {
 	const canvas = o.canvas;
@@ -1118,7 +1157,12 @@ export async function start(o) {
 		console[con[level] || 'log'](`[wgz] ${msg}`);
 		if (o.log) o.log(level, msg);
 	};
+	let runFrame = () => FRAME_IDLE;
 	const h = new Host(log);
+
+	let pending = null; // canvas size change waiting for the next frame
+	const sched = createFrameScheduler({ raf: (cb) => requestAnimationFrame(cb), caf: (i) => cancelAnimationFrame(i), run: (ms) => runFrame(ms), manual: !!o.manualFrames });
+	h.wake = sched.wake;
 
 	const adapter = await h.requestAdapter(o.adapterOptions || {});
 	if (!adapter) throw new Error('WebGPU is required but no adapter is available');
@@ -1144,7 +1188,7 @@ export async function start(o) {
 	let ta = null;
 	if (keyboard) {
 		if (ownTabindex) { canvas.tabIndex = 0; canvas.style.outline = 'none'; }
-		h.textInput = makeTextInput(canvas, (cp) => wx.wgz_web_text(cp));
+		h.textInput = makeTextInput(canvas, (cp) => { wx.wgz_web_text(cp); h.wake(); });
 		ta = h.textInput.el;
 	}
 
@@ -1181,6 +1225,7 @@ export async function start(o) {
 		const py = (e.clientY - r.top) * (canvas.height / r.height);
 		if (e.type === 'pointerdown') { try { canvas.setPointerCapture(e.pointerId); } catch (_) { /* synthetic ids */ } }
 		x.wgz_web_pointer(PHASES[e.type], e.pointerId, TYPES[e.pointerType] ?? 3, px, py, e.button, e.buttons, e.pressure, e.timeStamp);
+		sched.wake();
 	};
 	for (const t of Object.keys(PHASES)) canvas.addEventListener(t, onPointer);
 
@@ -1192,6 +1237,7 @@ export async function start(o) {
 			const down = e.type === 'keydown';
 			if (down && shouldPreventDefault(e, e.currentTarget === ta)) e.preventDefault();
 			x.wgz_web_key(keyOrdinal(e.code), down ? 1 : 0, e.repeat ? 1 : 0, packMods(e), e.timeStamp);
+			sched.wake();
 		};
 		for (const el of [canvas, ta]) for (const t of ['keydown', 'keyup']) el.addEventListener(t, onKey);
 
@@ -1202,11 +1248,11 @@ export async function start(o) {
 		onFocus = (e) => {
 			const step = focusStep(focused, e.type, ours(e.relatedTarget));
 			focused = step.focused;
-			if (step.emit) x.wgz_web_focus(focused ? 1 : 0);
+			if (step.emit) { x.wgz_web_focus(focused ? 1 : 0); sched.wake(); }
 			if (e.type === 'focusin' && e.target === canvas && h.textInput.isOn()) ta.focus({ preventScroll: true });
 		};
 		for (const el of [canvas, ta]) for (const t of ['focusin', 'focusout']) el.addEventListener(t, onFocus);
-		if (canvas.ownerDocument.activeElement === canvas) { focused = true; x.wgz_web_focus(1); }
+		if (canvas.ownerDocument.activeElement === canvas) { focused = true; x.wgz_web_focus(1); sched.wake(); }
 	}
 
 	// Wheel: DOM deltas (pixel 100 = 1 notch, line 3 = 1 notch, page = 1) become notches with the Win32
@@ -1220,32 +1266,31 @@ export async function start(o) {
 		const py = (e.clientY - r.top) * (canvas.height / r.height);
 		const k = NOTCH[e.deltaMode] ?? 100;
 		x.wgz_web_wheel(px, py, e.deltaX / k, -e.deltaY / k, e.buttons, e.timeStamp);
+		sched.wake();
 	};
 	canvas.addEventListener('wheel', onWheel, { passive: false });
 	canvas.style.touchAction = 'none'; // touch drags reach the pointer events instead of scrolling the page
 
 	// Resize: canvas size or devicePixelRatio changes are applied at the start of the next frame.
-	let pending = null;
 	const ro = new ResizeObserver((entries) => {
 		const e = entries[entries.length - 1];
 		const dp = e.devicePixelContentBoxSize && e.devicePixelContentBoxSize[0];
-		if (dp) { pending = [dp.inlineSize, dp.blockSize]; return; }
+		if (dp) { pending = [dp.inlineSize, dp.blockSize]; sched.wake(); return; }
 		const cb = e.contentBoxSize && e.contentBoxSize[0];
 		const w = cb ? cb.inlineSize : e.contentRect.width, hh = cb ? cb.blockSize : e.contentRect.height;
 		pending = [Math.round(w * dpr()), Math.round(hh * dpr())];
+		sched.wake();
 	});
 	try { ro.observe(canvas, { box: 'device-pixel-content-box' }); } catch (_) { ro.observe(canvas); }
 	let mq = null;
 	const watchDpr = () => {
 		mq = matchMedia(`(resolution: ${dpr()}dppx)`);
-		mq.addEventListener('change', () => { pending = measure(); watchDpr(); }, { once: true });
+		mq.addEventListener('change', () => { pending = measure(); sched.wake(); watchDpr(); }, { once: true });
 	};
 	watchDpr();
 
-	// Frame loop.
-	let raf = 0, stopped = false;
-	const tick = (ms) => {
-		if (stopped) return;
+	// Frame loop: the wasm's answer decides whether another frame is scheduled (see createFrameScheduler).
+	runFrame = (ms) => {
 		if (pending) {
 			const w = Math.min(maxDim, Math.max(1, pending[0])), hh = Math.min(maxDim, Math.max(1, pending[1]));
 			pending = null;
@@ -1256,21 +1301,22 @@ export async function start(o) {
 			}
 		}
 		try {
-			x.wgz_web_frame(ms);
+			const answer = x.wgz_web_frame(ms);
 			if (o.onFrame) o.onFrame(ms);
+			return answer;
 		} catch (e) {
-			stopped = true;
+			sched.stop();
 			log(0, `wasm trapped in frame: ${e && e.message || e}`);
-			return;
+			return FRAME_IDLE;
 		}
-		raf = requestAnimationFrame(tick);
 	};
-	if (!o.manualFrames) raf = requestAnimationFrame(tick);
+	sched.start();
 
 	return {
 		adapter, device, canvas, instance, memory: instance.exports.memory, exports: x, object: (hnd) => h.get(hnd),
+		wake: sched.wake,
 		stop() {
-			stopped = true; cancelAnimationFrame(raf); ro.disconnect();
+			sched.stop(); ro.disconnect();
 			for (const t of Object.keys(PHASES)) canvas.removeEventListener(t, onPointer);
 			canvas.removeEventListener('wheel', onWheel);
 			if (keyboard) for (const el of [canvas, ta]) {

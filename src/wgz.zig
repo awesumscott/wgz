@@ -20,6 +20,9 @@ pub const input = @import("input.zig");
 /// Threading primitives (bounded queue, spin lock) shared by input and the frame loop.
 pub const sync = @import("sync.zig");
 
+/// The idle-gating answer (`TickResult`) shared by the native frame loop and the web host.
+pub const tick = @import("tick.zig");
+
 /// Presentable window surface: configure, acquire, present (native only).
 pub const surface = if (gpu.is_wasm) struct {} else @import("surface.zig");
 
@@ -44,6 +47,7 @@ test {
     _ = @import("fault_tests.zig");
     _ = input;
     _ = sync;
+    _ = tick;
     if (!gpu.is_wasm) _ = @import("frame_loop.zig");
     if (builtin.target.os.tag == .windows) {
         _ = @import("surface_win32_tests.zig");

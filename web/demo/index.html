@@ -30,9 +30,13 @@
     logEl.scrollTop = logEl.scrollHeight;
   };
   try {
-    window.wgz = await start({ wasm: 'demo.wasm', canvas: document.getElementById('c'), log, keyboard: new URLSearchParams(location.search).get('keyboard') !== '0',
+    // ?idle=1: the demo answers .idle once settled. window.__frames counts the wasm frame calls (the smoke test watches it).
+    const idleMode = new URLSearchParams(location.search).get('idle') === '1' ? 1 : 0;
+    window.__frames = 0;
+    window.wgz = await start({ onFrame: () => { window.__frames++; }, wasm: 'demo.wasm', canvas: document.getElementById('c'), log, keyboard: new URLSearchParams(location.search).get('keyboard') !== '0',
       // An app-supplied import; the wasm calls it from init, so ctx.memory() must already work there.
       imports: (ctx) => ({
+        demo_idle_mode: () => idleMode,
         demo_note(ptr, len) {
           log(2, 'demo_note: ' + new TextDecoder().decode(new Uint8Array(ctx.memory().buffer, ptr, len)));
         },

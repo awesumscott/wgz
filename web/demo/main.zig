@@ -36,6 +36,8 @@ const Uniforms = extern struct { offset: [2]f32 = .{ 0, 0 }, aspect: f32 = 1, an
 
 /// Supplied by the page through `start({ imports })` (see index.html).
 extern "env" fn demo_note(ptr: [*]const u8, len: usize) void;
+/// Supplied by the page: nonzero for `?idle=1`, which makes `frame` idle-gated.
+extern "env" fn demo_idle_mode() u32;
 
 const State = struct {
     host: web.Host,
@@ -88,8 +90,17 @@ pub fn init(host: web.Host) !void {
     try selfTest(host.device);
 }
 
-/// Called every animation frame with the rAF timestamp.
-pub fn frame(time_ms: f64) void {
+/// Frames drawn before the idle-gated page (`?idle=1`) starts answering `.idle`; by then the async selftests have been submitted.
+const idle_settle_frames = 30;
+
+/// Called on every animation frame with the rAF timestamp. By default the demo renders every frame; with `?idle=1` (the page's
+/// `demo_idle_mode` import) it answers `.idle` once settled, so frames then run only after input, a resize or a wake.
+pub fn frame(time_ms: f64) web.TickResult {
+    draw(time_ms);
+    return if (demo_idle_mode() != 0 and state.frames >= idle_settle_frames) .idle else .render;
+}
+
+fn draw(time_ms: f64) void {
     while (web.nextEvent()) |ev| switch (ev) {
         .resize => |r| {
             state.width = r.width;

@@ -212,6 +212,50 @@ async function run(browser, base) {
 		check('keyboard off: click does not focus the canvas, no tabindex, no textarea', st.active === 'BODY' && st.tabindex === null && st.textareas === 0, st);
 		check('keyboard off: no key/text/focus events', !logs2.some((l) => /^(key|text|focus) /.test(l)), logs2.filter((l) => /key|focus/.test(l)));
 	}
+	// Idle gating: ?idle=1 makes the demo answer .idle once settled; frames then run only after a wake.
+	{
+		const p3 = await browser.newPage({ viewport: { width: 800, height: 500 } });
+		const logs3 = [];
+		watch(p3, logs3, 'idle page');
+		await p3.goto(base + '/?idle=1');
+		for (let i = 0; i < 600 && !reported(logs3) && !problems.length; i++) await sleep(100);
+		const frames = () => p3.evaluate(() => window.__frames);
+		// Stopped once two reads 300 ms apart agree.
+		const settle = async () => { let a = await frames(); for (let i = 0; i < 40; i++) { await sleep(300); const b = await frames(); if (b === a) return b; a = b; } return -1; };
+		const idleAt = await settle();
+		check('idle page: selftests reported OK', reported(logs3), logs3.filter((l) => l.startsWith('selftest')));
+		check('idle page: frame calls stop after the demo answers idle', idleAt >= 30, idleAt);
+		await sleep(600);
+		check('idle page: still no frames 600 ms later', (await frames()) === idleAt, [idleAt, await frames()]);
+
+		await p3.mouse.move(300, 200);
+		await sleep(300);
+		const afterMove = await frames();
+		check('idle page: pointer input wakes a frame, then it idles again', afterMove > idleAt && (await settle()) === (await frames()), [idleAt, afterMove]);
+
+		let base3 = await settle();
+		await p3.mouse.click(400, 250);
+		await sleep(300);
+		check('idle page: a click resumes frame calls', (await frames()) > base3, [base3, await frames()]);
+		check('idle page: the click reached the app', logs3.some((l) => l.startsWith('pointer down')), logs3.filter((l) => l.startsWith('pointer')));
+
+		base3 = await settle();
+		await p3.keyboard.press('KeyA');
+		await sleep(300);
+		check('idle page: a key wakes a frame', (await frames()) > base3, [base3, await frames()]);
+
+		base3 = await settle();
+		await p3.setViewportSize({ width: 640, height: 400 });
+		await sleep(400);
+		check('idle page: a canvas resize wakes a frame', (await frames()) > base3 && logs3.some((l) => /^resize 640x400/.test(l)), [base3, await frames(), logs3.filter((l) => l.startsWith('resize'))]);
+
+		base3 = await settle();
+		await p3.evaluate(() => { window.wgz.wake(); window.wgz.wake(); window.wgz.wake(); });
+		await sleep(300);
+		const woken = (await frames()) - base3;
+		check('idle page: JS wake() runs exactly one frame for three wakes', woken === 1, woken);
+		await p3.close();
+	}
 	check('no console errors, pageerrors or FAILED selftests in the whole run', problems.length === 0, problems);
 	const bad = results.filter((r) => !r).length;
 	console.log(`${results.length - bad}/${results.length} checks passed`);

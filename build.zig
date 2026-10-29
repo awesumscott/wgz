@@ -227,11 +227,12 @@ fn addWebSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.la
     web_cov.dependOn(&check.step);
     web_demo.dependOn(&check.step);
 
-    // The demo supplies `demo_note` itself (index.html), so that import is accepted rather than looked up in wgz.js.
+    // The demo supplies `demo_note` and `demo_idle_mode` itself (index.html), so that import is accepted rather than looked up in wgz.js.
     const demo_check = b.addRunArtifact(check_imports);
     demo_check.addFileArg2(demo.getEmittedBin(), .{});
     demo_check.addFileArg2(b.path("web/wgz.js"), .{});
     demo_check.addArg("demo_note");
+    demo_check.addArg("demo_idle_mode");
     web_demo.dependOn(&demo_check.step);
 
     // The key table in wgz.js must match `input.Key`: the test compares it with the names this tool prints.
