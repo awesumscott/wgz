@@ -518,8 +518,9 @@ pub fn kindFromWeb(code: u32) PointerKind {
 
 /// A `PointerEvent` from the shim's raw arguments (`wgz_web_pointer`): phase code (0 down, 1 move, 2 up,
 /// 3 cancel; anything else is a move), DOM `pointerId`, type code, canvas position, DOM `button`/`buttons`, `pressure` and
-/// `timeStamp`. `in_contact` is true for `down` and for a move with a button down; pressure is the DOM value for pens
-/// and 1 while in contact (0 otherwise) for other devices, as on Windows.
+/// `timeStamp`. `in_contact` is true for `down` and for a move with a button down, except that a pen is in contact only while
+/// its tip (primary) is down, as on Windows (a barrel button pressed while hovering is a DOM pointerdown, not contact); pressure
+/// is the DOM value for pens and 1 while in contact (0 otherwise) for other devices, as on Windows.
 pub fn pointerEventFromWeb(phase: u32, id: i32, kind: u32, x: f64, y: f64, button: i32, buttons: u32, pressure: f32, time_ms: f64) PointerEvent {
     const ph: PointerPhase = switch (phase) {
         0 => .down,
@@ -529,7 +530,7 @@ pub fn pointerEventFromWeb(phase: u32, id: i32, kind: u32, x: f64, y: f64, butto
     };
     const b = buttonsFromDom(buttons);
     const k = kindFromWeb(kind);
-    const contact = ph == .down or (ph == .move and b.any());
+    const contact = if (k == .pen) (ph == .down or ph == .move) and b.primary else ph == .down or (ph == .move and b.any());
     return .{
         .id = @intCast(@max(id, 0)),
         .kind = k,
@@ -886,6 +887,15 @@ test "pointerEventFromWeb: pen keeps its pressure; ids are non-negative" {
     try T.expectEqual(@as(f32, 1.0), pointerEventFromWeb(1, 3, 2, 0, 0, -1, 1, 7, 0).pressure);
     try T.expectEqual(@as(u32, 0), pointerEventFromWeb(1, -5, 0, 0, 0, -1, 0, 0, 0).id);
     try T.expectEqual(@as(u32, 0x7FFF_FFFF), pointerEventFromWeb(1, 0x7FFF_FFFF, 0, 0, 0, -1, 0, 0, 0).id);
+}
+
+test "pointerEventFromWeb: a pen is in contact only while its tip (primary) is down, as on Windows" {
+    const T = std.testing;
+    // Barrel button pressed while hovering: the DOM fires pointerdown with buttons = 2, but the tip is not touching.
+    try T.expect(!pointerEventFromWeb(0, 3, 2, 0, 0, 2, 2, 0, 0).in_contact);
+    try T.expect(!pointerEventFromWeb(1, 3, 2, 0, 0, -1, 2, 0, 0).in_contact);
+    try T.expect(pointerEventFromWeb(0, 3, 2, 0, 0, 0, 1, 0.4, 0).in_contact);
+    try T.expect(pointerEventFromWeb(1, 3, 2, 0, 0, -1, 1 | 2, 0.4, 0).in_contact);
 }
 
 test "wheelEventFromWeb keeps position and notches on a wheel-phase mouse event" {
