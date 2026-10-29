@@ -324,8 +324,7 @@ pub fn main(init: std.process.Init) !void {
         const full = consistent and tally.n == multi_contacts;
         // A machine without a touch digitizer delivered at most 2 injected simultaneous contacts: report it, do not fail.
         const verdict = if (full) "PASS" else if (consistent) "LIMITED (the machine delivered fewer injected contacts than 80; every delivered one had its down and up)" else "FAIL";
-        const ok = consistent;
         std.debug.print("multitouch: {d} contacts: distinct ids={d} downs={d} ups={d} moves={d} cancels={d} queue dropped={d} lost transitions={d} coalesced={d}: {s}\n", .{ multi_contacts, tally.n, tally.downs, tally.ups, tally.moves, tally.cancels, q.dropped(), q.lostTransitions(), q.coalesced(), verdict });
-        if (!ok) return error.MultiTouchFailed;
+        if (!consistent) return error.MultiTouchFailed;
     }
 }

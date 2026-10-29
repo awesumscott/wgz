@@ -1,6 +1,6 @@
 //! Windows-only synthetic multi-touch for tests and the demo's `--inject`: a touch `CreateSyntheticPointerDevice` and one
-//! `InjectSyntheticPointerInput` call per contact of a report (see `Injector.frame`). Windows accepts 1 to 256 simultaneous
-//! contacts per device.
+//! `InjectSyntheticPointerInput` call per report carrying all its contacts (see `Injector.frame`). Windows accepts 1 to 256
+//! simultaneous contacts per device.
 const std = @import("std");
 const sync = @import("sync.zig");
 
@@ -83,7 +83,7 @@ pub const Injector = struct {
         DestroySyntheticPointerDevice(self.dev);
     }
 
-    /// Injects one report: all `contacts` (at most 256), one injection call each. On failure `last_failure` has the details.
+    /// Injects one report: all `contacts` (at most 256) in one injection call. On failure `last_failure` has the details.
     pub fn frame(self: *Injector, contacts: []const Contact) error{InjectFailed}!void {
         std.debug.assert(contacts.len <= max_contacts);
         var infos: [max_contacts]POINTER_TYPE_INFO = undefined;

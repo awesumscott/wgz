@@ -25,11 +25,11 @@ Standing category: build-side scripts, checks and dev steps that serve wgz's own
 Work A2 (map renderer: mapper, a2map) needs from wgz.
 
 
-- [c] `01M647QFJ` Verify and harden 80 simultaneous touches (Win32 and web)
+- [ ] `01M64NNEM` Make the Win32 80-contact injection tests run for real (they skip on the dev machine)
 
-  <details><summary>A2 must support hardware with 1 to 80 simultaneous touches. Each…</summary>
+  <details><summary>surface_win32_tests.zig's four multi-touch tests and demo-win32…</summary>
 
-  A2 must support hardware with 1 to 80 simultaneous touches. Each contact already arrives as its own pointer event (web pointerId with touch-action none and pointer capture; Win32 WM_POINTER id), and nothing caps the count, but nothing tests it. Shape:\n- Tests first: 80 injected contacts on Win32 (InitializeTouchInjection/InjectTouchInput, up to 256) in test-windows and demo-win32 --inject; 80 touch points through CDP Input.dispatchTouchEvent in web-smoke. Assert every contact's down and up arrive, ids are distinct and stable, nothing is dropped.\n- Queue overflow: web queue is 512 (drops, counted by droppedEvents()), native InputQueue 1024; 80 contacts produce 80 moves per digitizer report, so a slow frame or late drain can lose an up and leave a stuck contact. Measure; the likely fix is coalescing a pointer's pending moves in the queue (latest per id, never merging down/up/cancel), bounding it by contacts rather than time.\n- Report grouping: per-contact events carry no marker of which belong to one digitizer report (Win32 POINTER_INFO.frameId; DOM has none, but a rAF drain sees one frame's moves together). Read A2's gesture code to decide whether wgz should expose it.\nBuilds on 01M51YG7CM (shared PointerEvent) and 01M51YG7B (web-smoke).
+  surface_win32_tests.zig's four multi-touch tests and demo-win32 --inject's 80-contact stage skip/report LIMITED: InjectSyntheticPointerInput delivered nothing for 3+ contacts per call, and 2 contacts came back as a fresh down/up per report. Untested lead: deliver() waits for asynchronous delivery (up to hundreds of ms) between reports, while Windows lifts contacts not updated for about 100 ms, so the re-created contacts may be the harness, not the machine; inject updates on a steady short period (e.g. every 10 ms) and drain afterwards. Also try: pointerIds 0..n-1 with every contact present in every report, frame-consistent flags. A real touch screen settles it either way.
 
   </details>
 
