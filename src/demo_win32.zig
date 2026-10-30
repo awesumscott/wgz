@@ -75,6 +75,7 @@ fn typeUnit(unit: u16) void {
 const caret: wgz.input.Rect = .{ .x = 40, .y = 60, .width = 2, .height = 18 };
 
 const POINTER_TYPE_INFO = extern struct { type: u32, touchInfo: POINTER_TOUCH_INFO };
+extern "user32" fn DestroySyntheticPointerDevice(?*anyopaque) callconv(.winapi) void;
 extern "user32" fn CreateSyntheticPointerDevice(u32, u32, u32) callconv(.winapi) ?*anyopaque;
 extern "user32" fn InjectSyntheticPointerInput(?*anyopaque, [*]const POINTER_TYPE_INFO, u32) callconv(.winapi) i32;
 var touch_dev: ?*anyopaque = null;
@@ -110,7 +111,10 @@ fn inject(child: *win32.ChildWindow, step: u32) void {
         1 => touch(0, p.x, p.y, DOWN),
         2 => touch(0, p.x + 10, p.y + 5, UPD),
         3 => touch(0, p.x + 20, p.y + 10, UP),
-        4 => _ = SetCursorPos(p.x, p.y),
+        4 => {
+            DestroySyntheticPointerDevice(touch_dev);
+            _ = SetCursorPos(p.x, p.y);
+        },
         5 => mouse_event(0x0002, 0, 0, 0, 0), // left down
         6 => mouse_event(0x0001, 6, 3, 0, 0), // relative move
         7 => mouse_event(0x0004, 0, 0, 0, 0), // left up
@@ -157,7 +161,6 @@ fn inject(child: *win32.ChildWindow, step: u32) void {
                 c.* = .{ .id = @intCast(i), .x = q.x, .y = q.y, .phase = phase };
             }
             inj.frame(&cs) catch |e| std.debug.print("multitouch: injecting {d} contacts failed: {s} {s} GetLastError={d}\n", .{ cs.len, @errorName(e), wgz.touch_inject.last_failure.call, wgz.touch_inject.last_failure.code });
-            if (step == 19) inj.destroy();
         },
         else => {},
     }
@@ -300,7 +303,8 @@ pub fn main(init: std.process.Init) !void {
         if (do_inject and now >= next_inject and inject_step < inject_steps) {
             inject(child, inject_step);
             inject_step += 1;
-            next_inject = now + 150_000_000;
+            // The multi-touch reports follow each other on a digitizer-like period: Windows lifts a contact not refreshed for about 100 ms.
+            next_inject = now + (if (inject_step > 14) @as(u64, 16_000_000) else 150_000_000);
         }
         while (child.input.pop()) |ev| {
             if (inject_step > 15) switch (ev) {
@@ -318,6 +322,7 @@ pub fn main(init: std.process.Init) !void {
     loop.stop();
     while (loop.pollEvent()) |ev| logLoopEvent(ev);
     std.debug.print("done: {d} frames\n", .{loop.frameCount()});
+    if (multi_inj) |*inj| inj.destroy(); // only now: destroying a digitizer drops the events it still has in flight
     if (do_inject and inject_step >= inject_steps) {
         const q = &child.input;
         const consistent = tally.n == tally.downs and tally.downs == tally.ups and tally.cancels == 0 and q.dropped() == 0 and q.lostTransitions() == 0;

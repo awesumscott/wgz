@@ -51,6 +51,7 @@ const Rig = struct {
         host.attach(child);
         // Above the person's other windows for the test's duration (touch goes to the window under the point).
         _ = SetWindowPos(host.hwnd, @ptrFromInt(@as(usize, @bitCast(@as(isize, -1)))), 0, 0, 0, 0, 0x1 | 0x2 | 0x10); // NOSIZE | NOMOVE | NOACTIVATE
+        _ = SetForegroundWindow(host.hwnd);
         var r: Rig = .{ .host = host, .child = child };
         r.drain();
         return r;
@@ -478,6 +479,7 @@ test "keyboard off (the default): no focus grab, no key, text or focus events, s
     try rig.expectEmpty();
 }
 
+extern "user32" fn SetForegroundWindow(win32.HWND) callconv(.winapi) i32;
 extern "user32" fn SetWindowPos(win32.HWND, ?win32.HWND, i32, i32, i32, i32, u32) callconv(.winapi) i32;
 extern "user32" fn WindowFromPoint(ScreenPoint) callconv(.winapi) ?win32.HWND;
 const ScreenPoint = extern struct { x: i32, y: i32 };
@@ -511,17 +513,19 @@ fn deliver(rig: *Rig, inj: *touch_inject.Injector, cs: []const touch_inject.Cont
         std.debug.print("touch injection of {d} contacts failed: {s} GetLastError={d}\n", .{ n, @errorName(e), touch_inject.last_failure.code });
         return e;
     };
-    // Delivery is asynchronous (the input stack takes up to a few hundred ms): pump until at least `n` events were queued,
-    // then until nothing new arrives for 15 ms (contacts not updated for about 100 ms are lifted by Windows).
+    // Delivery is asynchronous, and Windows lifts an injected contact that is not refreshed for about 100 ms, so the next report
+    // must follow on a short cadence like a real digitizer's. Down and update reports only pump for one such period; the
+    // closing up report waits until its events have arrived and then nothing new comes for a while.
     var waited: u32 = 0;
     var quiet: u32 = 0;
     var seen = rig.child.input.pushedTotal();
-    while (waited < 3000 and (rig.child.input.pushedTotal() - before < n or quiet < 15)) {
-        sync.sleepMs(5);
-        waited += 5;
+    const cadence_ms = 8;
+    while (if (cs[0].phase == .up) waited < 3000 and (rig.child.input.pushedTotal() - before < n or quiet < 50) else waited < cadence_ms) {
+        sync.sleepMs(4);
+        waited += 4;
         _ = rig.host.pump();
         const now = rig.child.input.pushedTotal();
-        quiet = if (now == seen) quiet + 5 else 0;
+        quiet = if (now == seen) quiet + 4 else 0;
         seen = now;
     }
 }
@@ -596,7 +600,7 @@ extern "user32" fn GetSystemMetrics(i32) callconv(.winapi) i32;
 const TouchRig = struct { rig: Rig, inj: touch_inject.Injector };
 
 /// A rig plus an injector for `n` simultaneous contacts. Skips (with the evidence printed) when this machine's input stack
-/// does not deliver `n` injected contacts as continuous drags: the development machine (no touch digitizer) lifted every contact after its first report, so each update arrived as a new down and up.
+/// does not deliver `n` injected contacts as continuous drags (a down, a move and an up each, under stable ids).
 fn touchRig(n: u32) !TouchRig {
     var rig = try Rig.initVisible(900, 500);
     errdefer rig.deinit();
@@ -637,6 +641,9 @@ fn multiTouchDrained(n: u32) !void {
     try std.testing.expectEqual(@as(u64, 0), t.rig.child.input.lostTransitions());
 }
 
+/// Each undrained update moves its contacts by `k % sweep` px from the start, so a long run stays inside the window.
+const sweep = 37;
+
 fn multiTouchUndrained(n: u32) !void {
     var t = try touchRig(n);
     defer t.rig.deinit();
@@ -645,20 +652,20 @@ fn multiTouchUndrained(n: u32) !void {
     try report(&t.rig, &t.inj, n, .down, 0);
     // Enough update reports of n moves to overflow the 1024-event queue that nobody drains (for 80 contacts: 20 x 80 = 1600).
     const reports: u32 = @max(20, 1600 / n);
-    for (1..reports + 1) |k| try report(&t.rig, &t.inj, n, .update, @intCast(k));
-    try report(&t.rig, &t.inj, n, .up, @intCast(reports + 1));
+    for (1..reports + 1) |k| try report(&t.rig, &t.inj, n, .update, @intCast(k % sweep));
+    try report(&t.rig, &t.inj, n, .up, @intCast(reports % sweep));
     try tally.drain(&t.rig);
     try expectAllContacts(&tally, n);
     try std.testing.expectEqual(@as(u64, 0), t.rig.child.input.lostTransitions());
-    // Each contact's latest move survived: its last reported move is the final update, `reports` px from its own start.
-    for (0..n) |i| try std.testing.expectEqual(@as(f32, @floatFromInt(reports)), tally.last_x[i] - tally.start_x[i]);
+    // Each contact's latest move survived: its last reported move is the final update, `reports % sweep` px from its own start.
+    for (0..n) |i| try std.testing.expectEqual(@as(f32, @floatFromInt(reports % sweep)), tally.last_x[i] - tally.start_x[i]);
 }
 
 test "multi-touch: 2 injected contacts each get a down and an up with a stable distinct id, none dropped" {
     try multiTouchDrained(2);
 }
 
-test "multi-touch: 80 injected contacts each get a down and an up with a stable distinct id, none dropped (skipped where the machine's injection is not faithful)" {
+test "multi-touch: 80 injected contacts each get a down and an up with a stable distinct id, none dropped" {
     try multiTouchDrained(80);
 }
 
@@ -666,6 +673,6 @@ test "multi-touch: 2 contacts never drained across many reports still lose no do
     try multiTouchUndrained(2);
 }
 
-test "multi-touch: 80 contacts never drained across more reports than the queue holds still lose no down or up (skipped where the machine's injection is not faithful)" {
+test "multi-touch: 80 contacts never drained across more reports than the queue holds still lose no down or up" {
     try multiTouchUndrained(80);
 }
