@@ -25,12 +25,5 @@ Standing category: build-side scripts, checks and dev steps that serve wgz's own
 Work A2 (map renderer: mapper, a2map) needs from wgz.
 
 
-- [ ] `01M64NNEM` Make the Win32 80-contact injection tests run for real (they skip on the dev machine)
-
-  <details><summary>surface_win32_tests.zig's four multi-touch tests and demo-win32…</summary>
-
-  surface_win32_tests.zig's four multi-touch tests and demo-win32 --inject's 80-contact stage skip/report LIMITED: InjectSyntheticPointerInput delivered nothing for 3+ contacts per call, and 2 contacts came back as a fresh down/up per report. Untested lead: deliver() waits for asynchronous delivery (up to hundreds of ms) between reports, while Windows lifts contacts not updated for about 100 ms, so the re-created contacts may be the harness, not the machine; inject updates on a steady short period (e.g. every 10 ms) and drain afterwards. Also try: pointerIds 0..n-1 with every contact present in every report, frame-consistent flags. A real touch screen settles it either way.
-
-  </details>
-
+*(no open members under this arc)*
 
