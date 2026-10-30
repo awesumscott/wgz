@@ -8,9 +8,11 @@
 //! fails when it is stale. Regenerate when the wgpu-native pin (and with it webgpu.h) changes.
 //!
 //! Output: `names[Enum][value]` = the WebGPU (JS API) string for string-valued enums (null for the header's
-//! Undefined / BindingNotUsed), and `ids[Enum][Name]` = numeric value for every enum.
+//! Undefined / BindingNotUsed), `ids[Enum][Name]` = numeric value for every enum, and `pointerPhase[name]` = the
+//! `input.PointerPhase` value the shim passes to `wgz_web_pointer`.
 const std = @import("std");
 const c = @import("c");
+const input = @import("input");
 
 /// One member of a header enum.
 pub const Member = struct { name: []const u8, value: u64 };
@@ -178,6 +180,17 @@ pub fn generate(arena: std.mem.Allocator, w: *std.Io.Writer, enums: []const Enum
     try w.writeAll("};\n");
 }
 
+/// Appends `export const <js_name> = { member: value, ... }` for the Zig enum `E`, so JS passes the numbers Zig decodes.
+pub fn writeZigEnum(w: *std.Io.Writer, comptime js_name: []const u8, comptime E: type) std.Io.Writer.Error!void {
+    try w.writeAll("/** " ++ js_name ++ ".<member> -> the value of the wgz Zig enum of that name. */\n");
+    try w.writeAll("export const " ++ js_name ++ " = { ");
+    inline for (comptime std.enums.values(E), 0..) |v, i| {
+        if (i != 0) try w.writeAll(", ");
+        try w.print("{s}: {d}", .{ @tagName(v), @backingInt(v) });
+    }
+    try w.writeAll(" };\n");
+}
+
 /// The enums of namespace `ns` (a translate-c module): every `enum_WGPU<Name>` typedef, with the `WGPU<Name>_<Member>`
 /// constants in declaration order (the translator does not keep header order, so `generate` sorts the enums). `Force32` sentinels are dropped.
 fn collect(comptime ns: type) []const Enum {
@@ -207,6 +220,7 @@ pub fn main(init: std.process.Init) !void {
     const argv = try init.minimal.args.toSlice(arena);
     var out: std.Io.Writer.Allocating = .init(arena);
     try generate(arena, &out.writer, comptime collect(c));
+    try writeZigEnum(&out.writer, "pointerPhase", input.PointerPhase);
     if (argv.len == 3 and std.mem.eql(u8, argv[1], "--check")) {
         const have = std.Io.Dir.cwd().readFileAlloc(io, argv[2], arena, .unlimited) catch "";
         if (std.mem.eql(u8, have, out.written())) return;
@@ -297,6 +311,17 @@ test "generate writes a names row per string enum and an ids row per enum" {
     try std.testing.expect(std.mem.indexOf(u8, text, "  AddressMode: { \"Undefined\": 0, \"ClampToEdge\": 1, \"MirrorRepeat\": 3 },\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "  Extra: { \"A\": 7 },\n") != null);
     try std.testing.expect(std.mem.endsWith(u8, text, "};\n"));
+}
+
+test "writeZigEnum lists a Zig enum's members with their values" {
+    var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer aw.deinit();
+    try writeZigEnum(&aw.writer, "pointerPhase", input.PointerPhase);
+    try std.testing.expectEqualStrings(
+        "/** pointerPhase.<member> -> the value of the wgz Zig enum of that name. */\n" ++
+            "export const pointerPhase = { down: 0, move: 1, up: 2, cancel: 3, enter: 4, leave: 5, wheel: 6 };\n",
+        aw.written(),
+    );
 }
 
 test "ids list the enums sorted by name regardless of the translator's order" {

@@ -525,15 +525,13 @@ pub fn kindFromWeb(code: u32) PointerKind {
 /// its tip (primary) is down, as on Windows (a barrel button pressed while hovering is a DOM pointerdown, not contact); pressure
 /// is the DOM value for pens and 1 while in contact (0 otherwise) for other devices, as on Windows.
 pub fn pointerEventFromWeb(phase: u32, id: i32, kind: u32, x: f64, y: f64, button: i32, buttons: u32, pressure: f32, time_ms: f64) PointerEvent {
-    const ph: PointerPhase = switch (phase) {
-        0 => .down,
-        2 => .up,
-        3 => .cancel,
-        else => .move,
+    const ph: PointerPhase = switch (std.enums.fromInt(PointerPhase, phase) orelse .move) {
+        .wheel => .move, // wheels have their own export
+        else => |p| p,
     };
     const b = buttonsFromDom(buttons);
     const k = kindFromWeb(kind);
-    const contact = if (k == .pen) (ph == .down or ph == .move) and b.primary else ph == .down or (ph == .move and b.any());
+    const contact = if (k == .pen) (ph == .down or ph == .move or ph == .enter or ph == .leave) and b.primary else ph == .down or ((ph == .move or ph == .enter or ph == .leave) and b.any());
     return .{
         .id = @intCast(@max(id, 0)),
         .kind = k,
@@ -880,6 +878,33 @@ test "pointerEventFromWeb: down, move, up and cancel" {
     try T.expectEqual(PointerPhase.cancel, c.phase);
     try T.expect(!c.in_contact);
     try T.expectEqual(PointerPhase.move, pointerEventFromWeb(42, 0, 0, 0, 0, -1, 0, 0, 0).phase);
+}
+
+test "pointerEventFromWeb: enter and leave keep the pointer's state, as WM_POINTERENTER/LEAVE do" {
+    const T = std.testing;
+    const e = pointerEventFromWeb(@backingInt(PointerPhase.enter), 4, 0, 3, 4, -1, 0, 0, 55);
+    try T.expectEqual(PointerPhase.enter, e.phase);
+    try T.expectEqual(@as(u32, 4), e.id);
+    try T.expectEqual(PointerKind.mouse, e.kind);
+    try T.expectEqual(@as(f32, 3), e.x);
+    try T.expectEqual(@as(f32, 4), e.y);
+    try T.expectEqual(Button.none, e.button);
+    try T.expect(!e.in_contact);
+    try T.expectEqual(@as(f32, 0), e.pressure);
+    try T.expectEqual(@as(u32, 55), e.time_ms);
+    // Leaving with a button held (the drag left the canvas): still in contact.
+    const l = pointerEventFromWeb(@backingInt(PointerPhase.leave), 4, 0, 3, 4, -1, 1, 0.5, 0);
+    try T.expectEqual(PointerPhase.leave, l.phase);
+    try T.expect(l.in_contact);
+    try T.expectEqual(@as(f32, 1.0), l.pressure);
+    // Touch and pen leave after their pointerup: buttons are 0, so not in contact.
+    const t = pointerEventFromWeb(@backingInt(PointerPhase.leave), 9, 1, 3, 4, -1, 0, 0, 0);
+    try T.expectEqual(PointerKind.touch, t.kind);
+    try T.expect(!t.in_contact);
+    try T.expect(!pointerEventFromWeb(@backingInt(PointerPhase.leave), 9, 2, 0, 0, -1, 0, 0, 0).in_contact);
+    try T.expect(pointerEventFromWeb(@backingInt(PointerPhase.enter), 9, 2, 0, 0, -1, 1, 0.4, 0).in_contact);
+    // The wheel phase is not a web pointer phase.
+    try T.expectEqual(PointerPhase.move, pointerEventFromWeb(@backingInt(PointerPhase.wheel), 0, 0, 0, 0, -1, 0, 0, 0).phase);
 }
 
 test "pointerEventFromWeb: pen keeps its pressure; ids are non-negative" {

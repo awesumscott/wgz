@@ -140,7 +140,9 @@ fn push(e: input.InputEvent) void {
 
 /// Pops the oldest pending event, or null when the queue is empty. Call until null each frame. The same `input.InputEvent`
 /// the native backend delivers: pointer and wheel (phase `.wheel`) in physical canvas pixels, `metrics` for a canvas resize
-/// (CSS size or devicePixelRatio changed), `key`, `text` and `focus`. When the app does not drain, the queue (512) coalesces
+/// (CSS size or devicePixelRatio changed), `key`, `text` and `focus`. Pointers also report `.enter`/`.leave` for every kind (DOM
+/// pointerenter/pointerleave, as WM_POINTERENTER/LEAVE); the pointer is captured on down, so a drag released off the canvas gets
+/// its `.leave` after the `.up`, as do touch and pen. When the app does not drain, the queue (512) coalesces
 /// superseded pointer moves before it loses anything; see `input_queue.zig`.
 pub fn nextEvent() ?input.InputEvent {
     return queue.pop();

@@ -30,7 +30,7 @@
 //    wasm has text input on (`wgz_web_set_text_input` import) and delivered as `wgz_web_text(codepoint)`; focus entering or
 //    leaving the canvas+textarea pair becomes `wgz_web_focus(0|1)`.
 
-import { names, ids } from './wgz_enums.js';
+import { names, ids, pointerPhase } from './wgz_enums.js';
 
 const U32_MAX = 0xffffffff;
 const U64_MAX = 0xffffffffffffffffn;
@@ -1217,7 +1217,7 @@ export async function start(o) {
 	if (!ok) throw new Error('wgz_web_start reported failure (see log)');
 
 	// Pointer input, forwarded in physical canvas pixels.
-	const PHASES = { pointerdown: 0, pointermove: 1, pointerup: 2, pointercancel: 3 };
+	const PHASES = { pointerdown: pointerPhase.down, pointermove: pointerPhase.move, pointerup: pointerPhase.up, pointercancel: pointerPhase.cancel, pointerenter: pointerPhase.enter, pointerleave: pointerPhase.leave };
 	const TYPES = { mouse: 0, touch: 1, pen: 2 };
 	const onPointer = (e) => {
 		const r = canvas.getBoundingClientRect();

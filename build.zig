@@ -318,7 +318,8 @@ fn addTools(b: *std.Build, test_step: *std.Build.Step) !*std.Build.Step {
         .link_libc = true,
     });
     tc.addIncludePath(dep.path("include"));
-    const enums_mod = hostTool(b, "tools/gen_enums.zig", &.{.{ .name = "c", .module = tc.mod }});
+    const input_mod = hostTool(b, "src/input.zig", &.{});
+    const enums_mod = hostTool(b, "tools/gen_enums.zig", &.{ .{ .name = "c", .module = tc.mod }, .{ .name = "input", .module = input_mod } });
 
     for ([_][]const u8{ "tools/check_style.zig", "tools/check_imports.zig", "tools/coverage.zig" }) |f| {
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = hostTool(b, f, &.{}) })).step);

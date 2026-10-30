@@ -87,3 +87,5 @@ export const ids = {
   WaitStatus: { "Success": 1, "TimedOut": 2, "Error": 3 },
   WGSLLanguageFeatureName: { "ReadonlyAndReadwriteStorageTextures": 1, "Packed4x8IntegerDotProduct": 2, "UnrestrictedPointerParameters": 3, "PointerCompositeAccess": 4, "UniformBufferStandardLayout": 5, "SubgroupId": 6, "TextureAndSamplerLet": 7, "SubgroupUniformity": 8, "TextureFormatsTier1": 9, "LinearIndexing": 10 },
 };
+/** pointerPhase.<member> -> the value of the wgz Zig enum of that name. */
+export const pointerPhase = { down: 0, move: 1, up: 2, cancel: 3, enter: 4, leave: 5, wheel: 6 };

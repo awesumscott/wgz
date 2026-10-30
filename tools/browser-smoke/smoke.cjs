@@ -198,6 +198,41 @@ async function run(browser, base) {
 		const after = await page.evaluate(() => { const c = document.getElementById('c'); return [c.getAttribute('tabindex'), c.style.outline, document.querySelectorAll('textarea').length]; });
 		check('stop() restores tabindex/outline and removes the textarea', before[0] === '0' && after[0] === null && after[1] === '' && after[2] === 0, { before, after });
 
+	// Pointer enter/leave. The canvas is narrowed so there is page outside it. A hover crossing the edge yields enter then leave;
+	// a press-drag-out-release keeps the pointer captured, so the DOM delays pointerleave until the release (down, moves, up, leave).
+	{
+		const p5 = await browser.newPage({ viewport: { width: 800, height: 500 } });
+		const logs5 = [];
+		watch(p5, logs5, 'enter/leave page');
+		await p5.goto(base + '/');
+		for (let i = 0; i < 600 && !reported(logs5) && !problems.length; i++) await sleep(100);
+		await p5.evaluate(() => { document.getElementById('wrap').style.right = '400px'; });
+		await sleep(300);
+		await p5.mouse.move(600, 250);
+		await sleep(200);
+		const ph = (m) => logs5.slice(m).filter((l) => /^pointer (enter|leave|down|up|cancel) /.test(l)).map((l) => l.split(' ')[1]);
+		let m5 = logs5.length;
+		await p5.mouse.move(100, 100);
+		await p5.mouse.move(120, 110);
+		await sleep(200);
+		check('mouse onto the canvas: pointer enter, then moves', ph(m5).join() === 'enter' && logs5.slice(m5).some((l) => /^pointer enter .* mouse \(100\.0, 100\.0\)/.test(l)) && logs5.slice(m5).some((l) => l.startsWith('pointer move ')), logs5.slice(m5));
+		m5 = logs5.length;
+		await p5.mouse.move(600, 250);
+		await sleep(200);
+		check('mouse off the canvas: pointer leave', ph(m5).join() === 'leave', logs5.slice(m5));
+		m5 = logs5.length;
+		await p5.mouse.move(100, 100);
+		await p5.mouse.down();
+		await p5.mouse.move(600, 250, { steps: 4 });
+		await sleep(100);
+		check('drag out while pressed: no leave yet (captured)', ph(m5).join() === 'enter,down', logs5.slice(m5));
+		await p5.mouse.up();
+		await sleep(200);
+		check('release outside: up, then leave', ph(m5).join() === 'enter,down,up,leave', logs5.slice(m5));
+		check('enter/leave: nothing dropped', !logs5.some((l) => l.startsWith('events dropped=')), logs5.filter((l) => l.startsWith('events dropped=')));
+		await p5.close();
+	}
+
 	// Multi-touch. Chromium's CDP caps Input.dispatchTouchEvent at 16 touch points ("Exceeded maximum touch points limit of 16"),
 	// so real browser touches are checked at 16 and 80 contacts are dispatched as synthetic pointer events (each its own pointerId).
 	// Both must deliver every down and up, with distinct ids and nothing dropped by the event queue.
