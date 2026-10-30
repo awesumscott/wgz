@@ -519,9 +519,9 @@ pub fn kindFromWeb(code: u32) PointerKind {
     };
 }
 
-/// A `PointerEvent` from the shim's raw arguments (`wgz_web_pointer`): phase code (0 down, 1 move, 2 up,
-/// 3 cancel; anything else is a move), DOM `pointerId`, type code, canvas position, DOM `button`/`buttons`, `pressure` and
-/// `timeStamp`. `in_contact` is true for `down` and for a move with a button down, except that a pen is in contact only while
+/// A `PointerEvent` from the shim's raw arguments (`wgz_web_pointer`): phase code (a `PointerPhase` value other than
+/// `wheel`; anything else is a move), DOM `pointerId`, type code, canvas position, DOM `button`/`buttons`, `pressure` and
+/// `timeStamp`. `in_contact` is true for `down` and for a move, enter or leave with a button down, except that a pen is in contact only while
 /// its tip (primary) is down, as on Windows (a barrel button pressed while hovering is a DOM pointerdown, not contact); pressure
 /// is the DOM value for pens and 1 while in contact (0 otherwise) for other devices, as on Windows.
 pub fn pointerEventFromWeb(phase: u32, id: i32, kind: u32, x: f64, y: f64, button: i32, buttons: u32, pressure: f32, time_ms: f64) PointerEvent {
@@ -531,7 +531,10 @@ pub fn pointerEventFromWeb(phase: u32, id: i32, kind: u32, x: f64, y: f64, butto
     };
     const b = buttonsFromDom(buttons);
     const k = kindFromWeb(kind);
-    const contact = if (k == .pen) (ph == .down or ph == .move or ph == .enter or ph == .leave) and b.primary else ph == .down or ((ph == .move or ph == .enter or ph == .leave) and b.any());
+    const held = switch (ph) {
+        .down, .move, .enter, .leave => if (k == .pen) b.primary else ph == .down or b.any(),
+        else => false,
+    };
     return .{
         .id = @intCast(@max(id, 0)),
         .kind = k,
@@ -540,8 +543,8 @@ pub fn pointerEventFromWeb(phase: u32, id: i32, kind: u32, x: f64, y: f64, butto
         .y = @floatCast(y),
         .buttons = b,
         .button = buttonFromDom(button),
-        .in_contact = contact,
-        .pressure = if (k == .pen) std.math.clamp(pressure, 0, 1) else if (contact) 1.0 else 0.0,
+        .in_contact = held,
+        .pressure = if (k == .pen) std.math.clamp(pressure, 0, 1) else if (held) 1.0 else 0.0,
         .time_ms = timeFromWeb(time_ms),
     };
 }
