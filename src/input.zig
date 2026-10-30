@@ -263,16 +263,21 @@ pub const InputEvent = union(enum) {
     focus: bool,
 };
 
-/// Simultaneous pointer contacts whose `down`, `up` and `cancel` events wgz's own queues (`InputQueue`, the web host's
-/// queue) are guaranteed never to lose, even when the app does not drain between a contact's `down` and its `up`. This is a
+/// Simultaneous pointer contacts whose transitions (`enter`, `down`, `up`, `cancel`, `leave`) wgz's own queues (`InputQueue`,
+/// the web host's queue) are guaranteed never to lose, even when the app does not drain between a contact's `enter` and its
+/// `leave`. This is a
 /// delivery guarantee of the queues, not a hardware limit: contacts beyond it are still delivered, only without that
 /// undrained guarantee. Size per-contact tables from it.
 pub const max_contacts = 256;
 
+/// Transitions one contact can leave queued undrained: `enter`, `down`, `up` (or `cancel`) and `leave` (touch and pen get
+/// enter/leave too, on Win32 and the web). Every queue wgz owns holds `transitions_per_contact * max_contacts` events, since
+/// once moves are coalesced away nothing but transitions can be kept.
+pub const transitions_per_contact = 4;
+
 const queue_capacity = 1024;
 comptime {
-    // Every contact's down and up must fit undrained: nothing but transitions can be kept once moves are coalesced away.
-    if (queue_capacity < 2 * max_contacts) @compileError("InputQueue must hold a down and an up for max_contacts contacts");
+    if (queue_capacity < transitions_per_contact * max_contacts) @compileError("InputQueue must hold every transition of max_contacts contacts");
 }
 
 /// Thread-safe input queue: the window thread pushes, the host or engine drains. Pointer moves are coalesced only when full.

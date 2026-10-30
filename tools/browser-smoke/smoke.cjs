@@ -255,7 +255,7 @@ async function run(browser, base) {
 		check('16 CDP touches: 16 distinct ids down, the same 16 up', ptr('down').length === 16 && new Set(ptr('down')).size === 16 && sorted(ptr('down')) === sorted(ptr('up')), [ptr('down'), ptr('up')]);
 
 		// 80 contacts in one synchronous burst (no frame drains in between): 80 downs + 12 rounds of 80 moves + 80 ups is far
-		// more than the 512-event queue, so this also exercises move coalescing; the last position of every contact must survive.
+		// more than the 1024-event queue, so this also exercises move coalescing; the last position of every contact must survive.
 		const m = logs4.length;
 		await p4.evaluate(() => {
 			const c = document.getElementById('c');

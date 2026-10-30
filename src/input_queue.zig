@@ -13,8 +13,8 @@
 //!  3. Still full (the queue holds only transitions): the new event is rejected and counted in `dropped`. When it is a
 //!     transition (`down`, `up`, `cancel`, `enter`, `leave`, key, text, focus or metrics) it is also counted in
 //!     `lostTransitions`, so a host can tell that a contact may be stuck. That needs more undrained transitions than
-//!     `capacity`, which `input.max_contacts` contacts' worth of down/up pairs cannot reach: wgz's own queues hold at least
-//!     twice that.
+//!     `capacity`, which `input.max_contacts` contacts' transitions cannot reach: wgz's own queues hold
+//!     `input.transitions_per_contact` per contact.
 //! Hover moves and wheel events are not transitions: a wheel is lost by step 3 only.
 const std = @import("std");
 const sync = @import("sync.zig");
@@ -199,43 +199,30 @@ fn ptr(id: u32, phase: input.PointerPhase, x: f32) input.InputEvent {
     return .{ .pointer = .{ .id = id, .kind = .touch, .phase = phase, .x = x, .y = 0, .in_contact = phase != .up } };
 }
 
-test "max_contacts contacts' moves undrained on the smallest real queue: every down/up survives, each contact's latest position wins" {
+test "max_contacts contacts undrained on the smallest queue the guarantee allows: every transition survives, in order" {
     const T = std.testing;
-    var q: EventQueue(512) = .{};
     const n = input.max_contacts;
+    var q: EventQueue(input.transitions_per_contact * n) = .{};
+    for (0..n) |id| try T.expect(q.push(ptr(@intCast(id), .enter, 0)));
     for (0..n) |id| try T.expect(q.push(ptr(@intCast(id), .down, 0)));
     var x: f32 = 1;
     while (x <= 40) : (x += 1) for (0..n) |id| try T.expect(q.push(ptr(@intCast(id), .move, x + @as(f32, @floatFromInt(id)) * 1000)));
     for (0..n) |id| try T.expect(q.push(ptr(@intCast(id), .up, 41 + @as(f32, @floatFromInt(id)) * 1000)));
+    for (0..n) |id| try T.expect(q.push(ptr(@intCast(id), .leave, 41 + @as(f32, @floatFromInt(id)) * 1000)));
     try T.expectEqual(@as(u64, 0), q.lostTransitions());
     try T.expect(q.coalesced() + q.dropped() > 0); // the moves really did overflow the queue
 
-    var downs: [n]u32 = @splat(0);
-    var ups: [n]u32 = @splat(0);
-    var last_x: [n]f32 = @splat(-1);
-    var state: [n]u8 = @splat(0); // 0 none, 1 down seen, 2 up seen
+    // At exactly this capacity the queue ends holding only transitions: each contact's enter, down, up and leave, in order,
+    // the up carrying the contact's last position.
+    const order = [_]input.PointerPhase{ .enter, .down, .up, .leave };
+    var state: [n]usize = @splat(0);
     while (q.pop()) |e| {
         const p = e.pointer;
-        switch (p.phase) {
-            .down => {
-                downs[p.id] += 1;
-                try T.expectEqual(@as(u8, 0), state[p.id]);
-                state[p.id] = 1;
-            },
-            .move => try T.expectEqual(@as(u8, 1), state[p.id]), // never ahead of its down or after its up
-            .up => {
-                ups[p.id] += 1;
-                state[p.id] = 2;
-            },
-            else => unreachable,
-        }
-        last_x[p.id] = p.x;
+        try T.expectEqual(order[state[p.id]], p.phase);
+        state[p.id] += 1;
+        if (p.phase == .up) try T.expectEqual(41 + @as(f32, @floatFromInt(p.id)) * 1000, p.x);
     }
-    for (0..n) |id| {
-        try T.expectEqual(@as(u32, 1), downs[id]);
-        try T.expectEqual(@as(u32, 1), ups[id]);
-        try T.expectEqual(41 + @as(f32, @floatFromInt(id)) * 1000, last_x[id]);
-    }
+    for (state) |s| try T.expectEqual(order.len, s);
 }
 
 test "a queue kept full of moves keeps every contact's latest position" {

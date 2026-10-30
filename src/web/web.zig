@@ -131,10 +131,9 @@ export fn wgz_layout_len() usize {
 
 // ---------------------------------------------------------------- input / events
 
-const queue_capacity = 512;
+const queue_capacity = 1024;
 comptime {
-    // Every contact's down and up must fit undrained: nothing but transitions can be kept once moves are coalesced away.
-    if (queue_capacity < 2 * input.max_contacts) @compileError("the web queue must hold a down and an up for max_contacts contacts");
+    if (queue_capacity < input.transitions_per_contact * input.max_contacts) @compileError("the web queue must hold every transition of max_contacts contacts");
 }
 var queue: input.EventQueue(queue_capacity) = .{};
 
@@ -146,13 +145,13 @@ fn push(e: input.InputEvent) void {
 /// the native backend delivers: pointer and wheel (phase `.wheel`) in physical canvas pixels, `metrics` for a canvas resize
 /// (CSS size or devicePixelRatio changed), `key`, `text` and `focus`. Pointers also report `.enter`/`.leave` for every kind (DOM
 /// pointerenter/pointerleave, as WM_POINTERENTER/LEAVE); the pointer is captured on down, so a drag released off the canvas gets
-/// its `.leave` after the `.up`, as do touch and pen. When the app does not drain, the queue (512) coalesces
+/// its `.leave` after the `.up`, as do touch and pen. When the app does not drain, the queue (1024) coalesces
 /// superseded pointer moves before it loses anything; see `input_queue.zig`.
 pub fn nextEvent() ?input.InputEvent {
     return queue.pop();
 }
 
-/// Number of events lost because the app did not drain the queue (capacity 512) even after coalescing: evicted moves and
+/// Number of events lost because the app did not drain the queue (capacity 1024) even after coalescing: evicted moves and
 /// rejected events. Superseded moves that coalescing merged are not counted.
 pub fn droppedEvents() usize {
     return @intCast(queue.dropped());
