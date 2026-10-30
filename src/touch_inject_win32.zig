@@ -2,6 +2,7 @@
 //! of `per_device` contacts each, and one `InjectSyntheticPointerInput` call per device and report (see `Injector.frame`).
 const std = @import("std");
 const sync = @import("sync.zig");
+const input = @import("input.zig");
 
 const POINT = extern struct { x: i32, y: i32 };
 const RECT = extern struct { left: i32, top: i32, right: i32, bottom: i32 };
@@ -49,8 +50,8 @@ const flag_down = 0x10000;
 const flag_update = 0x20000;
 const flag_up = 0x40000;
 
-/// Most contacts one `Injector` can carry.
-pub const max_contacts = 256;
+/// Most contacts one `Injector` can carry: `input.max_contacts`, the most wgz's queues guarantee to deliver undrained.
+pub const max_contacts = input.max_contacts;
 
 /// Contacts one synthetic digitizer carries. The development machine (no touch digitizer) delivers nothing at all from an
 /// injection call of 3 or more contacts, however many the device was created for (measured with 3 and 80 on devices of 3, 80

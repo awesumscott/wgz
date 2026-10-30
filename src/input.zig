@@ -263,8 +263,20 @@ pub const InputEvent = union(enum) {
     focus: bool,
 };
 
+/// Simultaneous pointer contacts whose `down`, `up` and `cancel` events wgz's own queues (`InputQueue`, the web host's
+/// queue) are guaranteed never to lose, even when the app does not drain between a contact's `down` and its `up`. This is a
+/// delivery guarantee of the queues, not a hardware limit: contacts beyond it are still delivered, only without that
+/// undrained guarantee. Size per-contact tables from it.
+pub const max_contacts = 256;
+
+const queue_capacity = 1024;
+comptime {
+    // Every contact's down and up must fit undrained: nothing but transitions can be kept once moves are coalesced away.
+    if (queue_capacity < 2 * max_contacts) @compileError("InputQueue must hold a down and an up for max_contacts contacts");
+}
+
 /// Thread-safe input queue: the window thread pushes, the host or engine drains. Pointer moves are coalesced only when full.
-pub const InputQueue = EventQueue(1024);
+pub const InputQueue = EventQueue(queue_capacity);
 
 /// The bounded event queue type with a chosen capacity (`InputQueue` is 1024); see `input_queue.zig` for the overflow policy.
 pub const EventQueue = @import("input_queue.zig").EventQueue;

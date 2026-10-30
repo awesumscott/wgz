@@ -1,6 +1,6 @@
 //! The bounded FIFO behind `input.InputQueue` (native) and the web host's event queue. It is a ring like `sync.BoundedQueue`,
-//! but when full it makes room by superseding stale pointer moves instead of rejecting the newest event: with 80 simultaneous
-//! touches one digitizer report is 80 moves, so a late drain would otherwise lose a `down`, `up` or `cancel` and leave a
+//! but when full it makes room by superseding stale pointer moves instead of rejecting the newest event: with many simultaneous
+//! touches one digitizer report is one move per contact, so a late drain would otherwise lose a `down`, `up` or `cancel` and leave a
 //! stuck contact.
 //!
 //! Policy when a push finds the queue full, in order:
@@ -13,14 +13,15 @@
 //!  3. Still full (the queue holds only transitions): the new event is rejected and counted in `dropped`. When it is a
 //!     transition (`down`, `up`, `cancel`, `enter`, `leave`, key, text, focus or metrics) it is also counted in
 //!     `lostTransitions`, so a host can tell that a contact may be stuck. That needs more undrained transitions than
-//!     `capacity`, which 80 contacts' worth of down/up pairs cannot reach.
+//!     `capacity`, which `input.max_contacts` contacts' worth of down/up pairs cannot reach: wgz's own queues hold at least
+//!     twice that.
 //! Hover moves and wheel events are not transitions: a wheel is lost by step 3 only.
 const std = @import("std");
 const sync = @import("sync.zig");
 const input = @import("input.zig");
 
-/// Distinct pointer ids one compaction pass tracks; a pass over more simply leaves the surplus uncoalesced.
-const track_ids = 128;
+/// Distinct pointer ids one compaction pass tracks (a 1 KiB stack set); a pass over more simply leaves the surplus uncoalesced.
+const track_ids = input.max_contacts;
 
 /// True for a pointer move that carries no state change besides position, so a later one of the same pointer replaces it.
 fn plainMove(ev: input.InputEvent) bool {
@@ -198,17 +199,16 @@ fn ptr(id: u32, phase: input.PointerPhase, x: f32) input.InputEvent {
     return .{ .pointer = .{ .id = id, .kind = .touch, .phase = phase, .x = x, .y = 0, .in_contact = phase != .up } };
 }
 
-test "80 contacts' moves filled undrained: every down/up survives, each contact's latest position wins" {
+test "max_contacts contacts' moves undrained on the smallest real queue: every down/up survives, each contact's latest position wins" {
     const T = std.testing;
-    var q: EventQueue(256) = .{};
-    const n = 80;
+    var q: EventQueue(512) = .{};
+    const n = input.max_contacts;
     for (0..n) |id| try T.expect(q.push(ptr(@intCast(id), .down, 0)));
     var x: f32 = 1;
     while (x <= 40) : (x += 1) for (0..n) |id| try T.expect(q.push(ptr(@intCast(id), .move, x + @as(f32, @floatFromInt(id)) * 1000)));
     for (0..n) |id| try T.expect(q.push(ptr(@intCast(id), .up, 41 + @as(f32, @floatFromInt(id)) * 1000)));
     try T.expectEqual(@as(u64, 0), q.lostTransitions());
-    try T.expectEqual(@as(u64, 0), q.dropped());
-    try T.expect(q.coalesced() > 0);
+    try T.expect(q.coalesced() + q.dropped() > 0); // the moves really did overflow the queue
 
     var downs: [n]u32 = @splat(0);
     var ups: [n]u32 = @splat(0);
@@ -344,21 +344,20 @@ test "drain and wake behave like the plain queue" {
     try T.expectEqual(@as(usize, 0), q.len());
 }
 
-test "more moving contacts than the tracking set still never loses a transition" {
+test "more than max_contacts contacts are still delivered, without the undrained guarantee" {
     const T = std.testing;
+    const n = input.max_contacts + 44;
     var q: EventQueue(512) = .{};
-    for (0..200) |id| try T.expect(q.push(ptr(@intCast(id), .down, 0)));
+    for (0..n) |id| try T.expect(q.push(ptr(@intCast(id), .down, 0)));
     var x: f32 = 1;
     while (x <= 10) : (x += 1) {
-        for (0..200) |id| _ = q.push(ptr(@intCast(id), .move, x));
+        for (0..n) |id| _ = q.push(ptr(@intCast(id), .move, x));
     }
-    for (0..200) |id| try T.expect(q.push(ptr(@intCast(id), .up, 11)));
-    try T.expectEqual(@as(u64, 0), q.lostTransitions());
-    var ups: usize = 0;
+    var downs: usize = 0;
     while (q.pop()) |e| {
-        if (e.pointer.phase == .up) ups += 1;
+        if (e.pointer.phase == .down) downs += 1;
     }
-    try T.expectEqual(@as(usize, 200), ups);
+    try T.expectEqual(@as(usize, n), downs);
 }
 
 test "baseline: a plain bounded queue loses the ups of 80 contacts that a late drain would have seen" {

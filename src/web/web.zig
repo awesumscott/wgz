@@ -132,6 +132,10 @@ export fn wgz_layout_len() usize {
 // ---------------------------------------------------------------- input / events
 
 const queue_capacity = 512;
+comptime {
+    // Every contact's down and up must fit undrained: nothing but transitions can be kept once moves are coalesced away.
+    if (queue_capacity < 2 * input.max_contacts) @compileError("the web queue must hold a down and an up for max_contacts contacts");
+}
 var queue: input.EventQueue(queue_capacity) = .{};
 
 fn push(e: input.InputEvent) void {
