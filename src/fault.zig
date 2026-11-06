@@ -70,7 +70,7 @@ pub fn reset() void {
     spin_cap.store(0, .monotonic);
 }
 
-/// Makes the next blocking request or map ignore its callback, so the wrapper's timeout loop runs to its limit.
+/// Makes the next blocking request or map stop pumping events, so its callback stays pending, the wrapper's timeout loop runs to its limit and the callback can only fire after the wrapper has returned.
 pub fn stallNext() void {
     stall_next.store(true, .monotonic);
 }
