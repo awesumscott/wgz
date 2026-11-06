@@ -113,3 +113,11 @@
 {"op":"docref","id":"01M6SAAPMR823QJD1BNYSS54RB","doc_id":"wgsl-front-end","ts":1793999858798}
 {"op":"appendBody","id":"01M6SAAWM9KNSWED9X09RM7H36","text":"2026-11-06, from the WGSL inventory: A2 composes its shaders at comptime with ++ and comptimePrint (a shared prelude, spliced fragments, constants such as TEAR_K), and acid.zig substitutes NEAR_Z the same way, so a helper that only takes .wgsl files does not cover them; gpu_tests.zig's storage-texture test formats WGSL at runtime and needs another route in a port build. spirv-val is not installed; the tests need it fetched or built. Builds on slice 10's IR (01M6SBJER), not the whole front end.","ts":1793999858823}
 {"op":"setState","id":"01M6SBH9M714M5006ZDHS0JXGK","state":"leased","holder":"wgsl-slice1-worktree","ts":1793999862440}
+{"op":"setState","id":"01M6SAAWN5EHH4ZRYDEKN6D5A5","state":"done","ts":1794000392811}
+{"op":"add","id":"01M6SC34MPE38651CGE882JV68","title":"Vulkan backend: instance, adapter, device, queue, buffers, mapping, event and error model (no shaders)","body":"Split from the compute task so it can start before the SPIR-V emitter: everything up to and including buffer copies and mapAsync/mapping on lavapipe, the processEvents/poll callback model wgz's blocking requests use, adapter info/limits/features, and the uncaptured-error callback with WebGPU validation for the calls covered. The skip-list entries for those tests come off.","tags":[],"short":"01M6SC34M","ts":1794000392854}
+{"op":"in","task":"01M6SC34MPE38651CGE882JV68","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":5,"ts":1794000392877}
+{"op":"dep","from":"01M6SC34MPE38651CGE882JV68","to":"01M6SAAWN5EHH4ZRYDEKN6D5A5","ts":1794000392884}
+{"op":"docref","id":"01M6SC34MPE38651CGE882JV68","doc_id":"webgpu-port","section_id":"Backends","ts":1794000392898}
+{"op":"dep","from":"01M6SAB018FZXRMQV3V9TWA6NP","to":"01M6SC34MPE38651CGE882JV68","ts":1794000399466}
+{"op":"setTitle","id":"01M6SAB018FZXRMQV3V9TWA6NP","title":"Vulkan backend: shader modules from SPIR-V, bind groups and layouts, compute pipelines and passes","ts":1794000399500}
+{"op":"setState","id":"01M6SC34MPE38651CGE882JV68","state":"leased","holder":"vulkan-device-worktree","ts":1794000399523}

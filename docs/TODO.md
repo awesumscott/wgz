@@ -56,15 +56,15 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [c] `01M6SAAWN` (seq 5) Run wgz's suites and acid scenes against the port behind the build option (lavapipe in test, real GPU in test-windows) (docs/design/zig-webgpu-port.md#Testing)
+- [c] `01M6SC34M` (seq 5) Vulkan backend: instance, adapter, device, queue, buffers, mapping, event and error model (no shaders) (docs/design/zig-webgpu-port.md#Backends)
 
-  <details><summary>Same tests, same compareTile tolerances against src/acid/ref…</summary>
+  <details><summary>Split from the compute task so it can start before the SPIR-V emitter:…</summary>
 
-  Same tests, same compareTile tolerances against src/acid/ref (wgpu-native on lavapipe); a disagreement is investigated as a bug in one implementation or wgz leaning on a wgpu quirk, never re-baselined. Tests the port does not yet support are skipped by name with a reason, so the skip list measures progress.
+  Split from the compute task so it can start before the SPIR-V emitter: everything up to and including buffer copies and mapAsync/mapping on lavapipe, the processEvents/poll callback model wgz's blocking requests use, adapter info/limits/features, and the uncaptured-error callback with WebGPU validation for the calls covered. The skip-list entries for those tests come off.
 
   </details>
 
-- [ ] `01M6SAB01` (seq 6) Vulkan backend: instance, adapter, device, queue, buffers, mapping, compute pipelines and passes (docs/design/zig-webgpu-port.md#Backends)
+- [ ] `01M6SAB01` (seq 6) Vulkan backend: shader modules from SPIR-V, bind groups and layouts, compute pipelines and passes (docs/design/zig-webgpu-port.md#Backends)
 
   <details><summary>The headless path first: enough for wgz's compute and buffer-readback…</summary>
 
