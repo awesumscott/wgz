@@ -191,3 +191,8 @@
 {"op":"appendBody","id":"01M6SD4BEKKQNCHM4S72G1JP99","text":"Vulkan 1.3 is the floor; older Android devices stay on wgpu-native. No 1.1/1.2 code path.","ts":1794004273613}
 {"op":"setRuling","id":"01M6SD4BEKKQNCHM4S72G1JP99","by":"scott","cites":[],"ts":1794004273632}
 {"op":"setState","id":"01M6SD4BEKKQNCHM4S72G1JP99","state":"done","ts":1794004273639}
+{"op":"add","id":"01M6SG0VYB5EJW90PFDBE4AT3Q","title":"Coverage run measures the port (src/port) too, not only the default-impl test exe","body":"Since slice a1 the port is real code, but tools/coverage.sh runs kcov on the default (wgpu-native) test exe, so src/port is listed as unmeasured; a1's author measured it once by hand (100% bar panic and log paths). Add the port-unit exe (and ideally the port-mode wgz suite) to the coverage run and baseline, so CLAUDE.md's rule (unreachable branches deleted or made reachable, never excluded) applies to the port as it grows.","tags":[],"short":"01M6SG0VY","ts":1794004512715}
+{"op":"in","task":"01M6SG0VYB5EJW90PFDBE4AT3Q","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":13,"ts":1794004512721}
+{"op":"setState","id":"01M6SBHJG886QDHGHTCYG3CY53","state":"done","ts":1794006698806}
+{"op":"setState","id":"01M6SBHQDQNAVVEJAVFDXW6XB7","state":"leased","holder":"wgsl-slice4-worktree","ts":1794006698851}
+{"op":"appendBody","id":"01M6SBJ8QJ60GK42FJ61WZH042","text":"2026-11-06, from slice 3 (d963e97): Tint validates @builtin and @interpolate enumerant names at parse time, we leave them to this slice; @builtin(position, <depth mode>) is rejected even for valid depth modes because the AST has no slot for it — check both oracles and accept if they do.","ts":1794006699000}
