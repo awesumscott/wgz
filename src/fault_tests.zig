@@ -1,5 +1,6 @@
 //! Tests of the GPU creation fault seam and of the wgz cleanup it reaches.
 const std = @import("std");
+const builtin = @import("builtin");
 const gpu = @import("gpu.zig");
 const GpuTimer = @import("gpu_timer.zig").GpuTimer;
 const Headless = @import("headless.zig");
@@ -213,13 +214,15 @@ test "fault: GpuTimer.init fails at every creation without keeping anything, and
 test "fault: a blocking adapter or device request whose callback never fires times out" {
     fault.reset();
     defer fault.reset();
+    // The port has no software adapter on Windows (wgpu-native picks WARP there).
+    const fallback = builtin.target.os.tag == .linux;
     const i = try inst();
     defer i.deinit();
     fault.limitSpins(50);
     fault.stallNext();
-    try t.expectError(error.Timeout, i.requestAdapter(.{ .force_fallback_adapter = true }));
+    try t.expectError(error.Timeout, i.requestAdapter(.{ .force_fallback_adapter = fallback }));
     fault.reset();
-    const a = try i.requestAdapter(.{ .force_fallback_adapter = true });
+    const a = try i.requestAdapter(.{ .force_fallback_adapter = fallback });
     defer a.deinit();
     fault.limitSpins(50);
     fault.stallNext();

@@ -1,0 +1,344 @@
+//! Vulkan access for the port: the translated `vulkan_core.h`, the platform structs it leaves out, the runtime loader, the
+//! dispatch tables and the `VkResult` to error mapping. Nothing here links against Vulkan: the loader library is opened at runtime,
+//! so a machine without one still starts and `requestAdapter` answers `Unavailable`.
+const std = @import("std");
+const builtin = @import("builtin");
+const object = @import("object.zig");
+
+/// The translated `vulkan_core.h` (no prototypes).
+pub const c = @import("vk_c");
+
+/// A Vulkan 1.x.y version number (`VK_MAKE_API_VERSION(0, major, minor, patch)`, a function-like macro translate-c skips).
+pub fn makeVersion(major: u32, minor: u32, patch: u32) u32 {
+    return (major << 22) | (minor << 12) | patch;
+}
+
+/// The Vulkan version the port requires of instance and device.
+pub const required_version = makeVersion(1, 3, 0);
+
+/// Major.minor of a packed version, for messages.
+pub fn versionMajor(v: u32) u32 {
+    return v >> 22;
+}
+
+/// Minor of a packed version.
+pub fn versionMinor(v: u32) u32 {
+    return (v >> 12) & 0x3ff;
+}
+
+// ---------------------------------------------------------------- platform structs
+
+/// `VkWin32SurfaceCreateInfoKHR`, declared here so translate-c needs no `windows.h`.
+pub const Win32SurfaceCreateInfo = extern struct {
+    sType: c.VkStructureType = 1000009000,
+    pNext: ?*const anyopaque = null,
+    flags: u32 = 0,
+    hinstance: ?*anyopaque = null,
+    hwnd: ?*anyopaque = null,
+};
+
+/// `VkAndroidSurfaceCreateInfoKHR`, declared here so translate-c needs no NDK headers.
+pub const AndroidSurfaceCreateInfo = extern struct {
+    sType: c.VkStructureType = 1000008000,
+    pNext: ?*const anyopaque = null,
+    flags: u32 = 0,
+    window: ?*anyopaque = null,
+};
+
+/// `PFN_vkCreateWin32SurfaceKHR`.
+pub const PFN_vkCreateWin32SurfaceKHR = ?*const fn (c.VkInstance, *const Win32SurfaceCreateInfo, ?*const c.VkAllocationCallbacks, *c.VkSurfaceKHR) callconv(.c) c.VkResult;
+
+/// `PFN_vkCreateAndroidSurfaceKHR`.
+pub const PFN_vkCreateAndroidSurfaceKHR = ?*const fn (c.VkInstance, *const AndroidSurfaceCreateInfo, ?*const c.VkAllocationCallbacks, *c.VkSurfaceKHR) callconv(.c) c.VkResult;
+
+// ---------------------------------------------------------------- results
+
+/// Every way a Vulkan call the port makes can fail.
+pub const Error = error{ OutOfHostMemory, OutOfDeviceMemory, DeviceLost, SurfaceLost, OutOfDate, Timeout, NotReady, Unknown };
+
+/// Maps a `VkResult` to success (`SUCCESS` and the other non-error codes, such as `INCOMPLETE` and `SUBOPTIMAL_KHR`) or an `Error`.
+pub fn check(r: c.VkResult) Error!void {
+    return switch (r) {
+        c.VK_TIMEOUT => error.Timeout,
+        c.VK_NOT_READY => error.NotReady,
+        c.VK_ERROR_OUT_OF_HOST_MEMORY => error.OutOfHostMemory,
+        c.VK_ERROR_OUT_OF_DEVICE_MEMORY => error.OutOfDeviceMemory,
+        c.VK_ERROR_DEVICE_LOST => error.DeviceLost,
+        c.VK_ERROR_SURFACE_LOST_KHR => error.SurfaceLost,
+        c.VK_ERROR_OUT_OF_DATE_KHR => error.OutOfDate,
+        else => if (r < 0) error.Unknown else {},
+    };
+}
+
+/// Calls the Vulkan function `f` (a dispatch table field, or the function pointer inside one) and maps its `VkResult`.
+/// Slice e hooks fault injection in here.
+pub fn call(f: anytype, args: anytype) Error!void {
+    const fp = if (@typeInfo(@TypeOf(f)) == .optional) f.? else f;
+    return check(@call(.auto, fp, args));
+}
+
+// ---------------------------------------------------------------- dispatch tables
+
+/// A table of Vulkan entry points: one field per name, typed `PFN_<name>`, null until loaded.
+/// `required` names must all resolve for `load` to succeed; `optional` ones may stay null.
+fn Dispatch(comptime required: []const []const u8, comptime optional: []const []const u8) type {
+    const names = required ++ optional;
+    const types = blk: {
+        var list: [names.len]type = undefined;
+        for (names, 0..) |n, i| list[i] = @field(c, "PFN_" ++ n);
+        break :blk list;
+    };
+    const attrs = blk: {
+        var list: [names.len]std.lang.Type.Struct.FieldAttributes = undefined;
+        for (types, 0..) |T, i| list[i] = .{ .default_value_ptr = @ptrCast(&@as(T, null)) };
+        break :blk list;
+    };
+    return struct {
+        /// The entry points, `table.vkCreateDevice.?(...)`.
+        pub const Table = @Struct(.auto, null, names, &types, &attrs);
+
+        /// Resolves every name through `getter.get(handle, name)`; the first missing required name is reported in `missing`.
+        pub fn load(handle: anytype, getter: anytype, missing: *[]const u8) error{MissingFunction}!Table {
+            var t: Table = .{};
+            inline for (names, 0..) |n, i| {
+                const raw = getter.get(handle, n ++ "\x00");
+                if (raw) |f| {
+                    @field(t, n) = @ptrCast(f);
+                } else if (i < required.len) {
+                    missing.* = n;
+                    return error.MissingFunction;
+                }
+            }
+            return t;
+        }
+    };
+}
+
+/// Entry points reached through `vkGetInstanceProcAddr(null, ...)`.
+pub const BaseDispatch = Dispatch(&.{
+    "vkCreateInstance",
+    "vkEnumerateInstanceExtensionProperties",
+    "vkEnumerateInstanceLayerProperties",
+}, &.{
+    // Absent on a Vulkan 1.0 loader, which the port rejects.
+    "vkEnumerateInstanceVersion",
+});
+
+/// Entry points loaded for one `VkInstance`.
+pub const InstanceDispatch = Dispatch(&.{
+    "vkDestroyInstance",
+    "vkEnumeratePhysicalDevices",
+    "vkGetPhysicalDeviceProperties2",
+    "vkGetPhysicalDeviceFeatures2",
+    "vkGetPhysicalDeviceQueueFamilyProperties",
+    "vkEnumerateDeviceExtensionProperties",
+    "vkCreateDevice",
+    "vkGetDeviceProcAddr",
+}, &.{
+    // Present only when `VK_EXT_debug_utils` was enabled.
+    "vkCreateDebugUtilsMessengerEXT",
+    "vkDestroyDebugUtilsMessengerEXT",
+});
+
+/// Entry points loaded for one `VkDevice`.
+pub const DeviceDispatch = Dispatch(&.{
+    "vkDestroyDevice",
+    "vkGetDeviceQueue",
+    "vkCreateSemaphore",
+    "vkDestroySemaphore",
+    "vkGetSemaphoreCounterValue",
+    "vkWaitSemaphores",
+    "vkDeviceWaitIdle",
+}, &.{});
+
+/// The base entry points.
+pub const BaseFns = BaseDispatch.Table;
+/// The per-instance entry points.
+pub const InstanceFns = InstanceDispatch.Table;
+/// The per-device entry points.
+pub const DeviceFns = DeviceDispatch.Table;
+
+/// Resolves names through the loader's `vkGetInstanceProcAddr`.
+pub const InstanceGetter = struct {
+    gipa: *const fn (c.VkInstance, [*c]const u8) callconv(.c) c.PFN_vkVoidFunction,
+
+    /// `vkGetInstanceProcAddr(instance, name)`; a null `instance` asks for the loader's own functions.
+    pub fn get(self: InstanceGetter, instance: c.VkInstance, name: [*:0]const u8) c.PFN_vkVoidFunction {
+        return self.gipa(instance, name);
+    }
+};
+
+/// Resolves names through an instance's `vkGetDeviceProcAddr`.
+pub const DeviceGetter = struct {
+    gdpa: *const fn (c.VkDevice, [*c]const u8) callconv(.c) c.PFN_vkVoidFunction,
+
+    /// `vkGetDeviceProcAddr(device, name)`.
+    pub fn get(self: DeviceGetter, device: c.VkDevice, name: [*:0]const u8) c.PFN_vkVoidFunction {
+        return self.gdpa(device, name);
+    }
+};
+
+// ---------------------------------------------------------------- loader
+
+const is_windows = builtin.target.os.tag == .windows;
+
+/// The loader library's file name on this target.
+pub const library_name: [:0]const u8 = if (is_windows) "vulkan-1.dll" else if (builtin.target.abi.isAndroid()) "libvulkan.so" else "libvulkan.so.1";
+
+const win = struct {
+    extern "kernel32" fn LoadLibraryW(name: [*:0]const u16) callconv(.winapi) ?*anyopaque;
+    extern "kernel32" fn GetProcAddress(module: *anyopaque, name: [*:0]const u8) callconv(.winapi) ?*anyopaque;
+    extern "kernel32" fn FreeLibrary(module: *anyopaque) callconv(.winapi) c_int;
+};
+
+fn openLibrary(comptime name: [:0]const u8) ?*anyopaque {
+    if (is_windows) return win.LoadLibraryW(std.unicode.utf8ToUtf16LeStringLiteral(name));
+    return std.c.dlopen(name, .{ .NOW = true });
+}
+
+fn symbol(lib: *anyopaque, name: [*:0]const u8) ?*anyopaque {
+    if (is_windows) return win.GetProcAddress(lib, name);
+    return std.c.dlsym(lib, name);
+}
+
+fn closeLibrary(lib: *anyopaque) void {
+    if (is_windows) _ = win.FreeLibrary(lib) else _ = std.c.dlclose(lib);
+}
+
+/// `vkGetInstanceProcAddr`, the loader's one entry point.
+pub const GetInstanceProcAddr = *const fn (c.VkInstance, [*c]const u8) callconv(.c) c.PFN_vkVoidFunction;
+
+const Loader = struct {
+    mutex: object.Mutex = .{},
+    refs: u32 = 0,
+    lib: ?*anyopaque = null,
+    gipa: ?GetInstanceProcAddr = null,
+};
+
+var loader: Loader = .{};
+
+/// Opens the loader on the first call and counts the reference; every successful call needs a `releaseLoader`.
+pub fn acquireLoader() error{LoaderMissing}!InstanceGetter {
+    loader.mutex.lock();
+    defer loader.mutex.unlock();
+    if (loader.refs == 0) {
+        const lib = openLibrary(library_name) orelse return error.LoaderMissing;
+        const gipa: ?GetInstanceProcAddr = @ptrCast(symbol(lib, "vkGetInstanceProcAddr"));
+        loader.gipa = gipa orelse {
+            closeLibrary(lib);
+            return error.LoaderMissing;
+        };
+        loader.lib = lib;
+    }
+    loader.refs += 1;
+    return .{ .gipa = loader.gipa.? };
+}
+
+/// Drops a reference taken by `acquireLoader`; the last one closes the library.
+pub fn releaseLoader() void {
+    loader.mutex.lock();
+    defer loader.mutex.unlock();
+    std.debug.assert(loader.refs > 0);
+    loader.refs -= 1;
+    if (loader.refs == 0) {
+        closeLibrary(loader.lib.?);
+        loader.lib = null;
+        loader.gipa = null;
+    }
+}
+
+/// References currently held on the loader.
+pub fn loaderRefs() u32 {
+    loader.mutex.lock();
+    defer loader.mutex.unlock();
+    return loader.refs;
+}
+
+// ---------------------------------------------------------------- tests
+
+test "makeVersion packs and unpacks" {
+    const v = makeVersion(1, 3, 280);
+    try std.testing.expectEqual(@as(u32, 1), versionMajor(v));
+    try std.testing.expectEqual(@as(u32, 3), versionMinor(v));
+    try std.testing.expectEqual(@as(u32, 280), v & 0xfff);
+}
+
+test "check maps error codes and passes the non-error ones" {
+    try check(c.VK_SUCCESS);
+    try check(c.VK_INCOMPLETE);
+    try check(c.VK_SUBOPTIMAL_KHR);
+    try std.testing.expectError(error.Timeout, check(c.VK_TIMEOUT));
+    try std.testing.expectError(error.NotReady, check(c.VK_NOT_READY));
+    try std.testing.expectError(error.OutOfHostMemory, check(c.VK_ERROR_OUT_OF_HOST_MEMORY));
+    try std.testing.expectError(error.OutOfDeviceMemory, check(c.VK_ERROR_OUT_OF_DEVICE_MEMORY));
+    try std.testing.expectError(error.DeviceLost, check(c.VK_ERROR_DEVICE_LOST));
+    try std.testing.expectError(error.SurfaceLost, check(c.VK_ERROR_SURFACE_LOST_KHR));
+    try std.testing.expectError(error.OutOfDate, check(c.VK_ERROR_OUT_OF_DATE_KHR));
+    try std.testing.expectError(error.Unknown, check(c.VK_ERROR_INITIALIZATION_FAILED));
+    try std.testing.expectError(error.Unknown, check(c.VK_ERROR_UNKNOWN));
+}
+
+test "call unwraps the entry point and maps its result" {
+    const S = struct {
+        fn ok(_: u32) callconv(.c) c.VkResult {
+            return c.VK_SUCCESS;
+        }
+        fn lost(_: u32) callconv(.c) c.VkResult {
+            return c.VK_ERROR_DEVICE_LOST;
+        }
+    };
+    try call(@as(?*const fn (u32) callconv(.c) c.VkResult, &S.ok), .{1});
+    try std.testing.expectError(error.DeviceLost, call(@as(?*const fn (u32) callconv(.c) c.VkResult, &S.lost), .{1}));
+}
+
+test "platform structs match the Vulkan layouts on 64-bit targets" {
+    if (@sizeOf(usize) != 8) return error.SkipZigTest;
+    try std.testing.expectEqual(@as(usize, 40), @sizeOf(Win32SurfaceCreateInfo));
+    try std.testing.expectEqual(@as(usize, 24), @offsetOf(Win32SurfaceCreateInfo, "hinstance"));
+    try std.testing.expectEqual(@as(usize, 32), @offsetOf(Win32SurfaceCreateInfo, "hwnd"));
+    try std.testing.expectEqual(@as(usize, 32), @sizeOf(AndroidSurfaceCreateInfo));
+    try std.testing.expectEqual(@as(usize, 24), @offsetOf(AndroidSurfaceCreateInfo, "window"));
+}
+
+/// A getter that knows a fixed set of names, for the table tests.
+const FakeGetter = struct {
+    known: []const []const u8,
+
+    fn dummy() callconv(.c) void {}
+
+    pub fn get(self: FakeGetter, _: ?*anyopaque, name: [*:0]const u8) c.PFN_vkVoidFunction {
+        for (self.known) |k| if (std.mem.eql(u8, k, std.mem.span(name))) return &dummy;
+        return null;
+    }
+};
+
+test "a table loads every required name and leaves missing optional ones null" {
+    const T = Dispatch(&.{ "vkDestroyInstance", "vkCreateDevice" }, &.{"vkCreateDebugUtilsMessengerEXT"});
+    var missing: []const u8 = "";
+    const t = try T.load(@as(?*anyopaque, null), FakeGetter{ .known = &.{ "vkDestroyInstance", "vkCreateDevice" } }, &missing);
+    try std.testing.expect(t.vkDestroyInstance != null);
+    try std.testing.expect(t.vkCreateDevice != null);
+    const f: *const fn () callconv(.c) void = @ptrCast(t.vkCreateDevice.?);
+    f(); // the fake entry point is callable
+    try std.testing.expect(t.vkCreateDebugUtilsMessengerEXT == null);
+}
+
+test "a table load names the first missing required entry" {
+    const T = Dispatch(&.{ "vkDestroyInstance", "vkCreateDevice" }, &.{});
+    var missing: []const u8 = "";
+    try std.testing.expectError(error.MissingFunction, T.load(@as(?*anyopaque, null), FakeGetter{ .known = &.{"vkDestroyInstance"} }, &missing));
+    try std.testing.expectEqualStrings("vkCreateDevice", missing);
+}
+
+test "the loader is shared and refcounted" {
+    const first = acquireLoader() catch return error.SkipZigTest; // no Vulkan loader on this machine
+    const second = try acquireLoader();
+    try std.testing.expect(first.gipa == second.gipa);
+    try std.testing.expectEqual(@as(u32, 2), loaderRefs());
+    releaseLoader();
+    try std.testing.expectEqual(@as(u32, 1), loaderRefs());
+    releaseLoader();
+    try std.testing.expectEqual(@as(u32, 0), loaderRefs());
+    _ = try acquireLoader(); // reopens after the last release
+    releaseLoader();
+}

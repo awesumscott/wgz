@@ -1,5 +1,6 @@
-//! Zig implementation of webgpu.h, linked in place of libwgpu_native.a by `-Dgpu-impl=port`. For now every function is a
-//! stub that panics naming itself; a Vulkan backend replaces them one by one.
+//! Zig implementation of webgpu.h, imported by wgz in place of libwgpu_native.a by `-Dgpu-impl=port`. Instance, adapter, device
+//! and queue run on Vulkan (`docs/design/vulkan-backend.md`); every other function is still a stub that panics naming itself,
+//! and a slice of the backend replaces them one by one.
 //!
 //! The set of functions is every `wgpu*` symbol wgz calls on native targets (webgpu.h, plus the two wgpu-native extensions
 //! `wgpuDevicePoll` and `wgpuQueueGetTimestampPeriod` from wgpu.h). Completeness is checked three ways:
@@ -9,6 +10,18 @@
 //! Keep one `pub export fn wgpuName(` per function: that tool reads this file as text.
 const std = @import("std");
 const c = @import("c");
+const object = @import("object.zig");
+const adapter_mod = @import("adapter.zig");
+const instance_mod = @import("instance.zig");
+const device_mod = @import("device.zig");
+
+const Instance = instance_mod.Instance;
+const Adapter = adapter_mod.Adapter;
+const Device = device_mod.Device;
+const Queue = device_mod.Queue;
+
+/// Allocates the strings of `wgpuAdapterGetInfo`, which `wgpuAdapterInfoFreeMembers` frees without any handle to find an allocator by.
+const info_allocator = std.heap.smp_allocator;
 
 /// Panic message of the stub for `name`.
 pub fn notImplementedMessage(comptime name: []const u8) []const u8 {
@@ -27,6 +40,16 @@ comptime {
     }
 }
 
+// Their tests run on every `zig build test`.
+test {
+    _ = @import("vk.zig");
+    _ = @import("object.zig");
+    _ = @import("errors.zig");
+    _ = @import("events.zig");
+    _ = @import("adapter.zig");
+    _ = @import("driver_tests.zig");
+}
+
 test "stub message names the function" {
     try std.testing.expectEqualStrings("wgz port: wgpuFoo not implemented", notImplementedMessage("wgpuFoo"));
 }
@@ -37,34 +60,40 @@ test "every export is a stub the header declares" {
     }
 }
 
-/// Stub: panics.
-pub export fn wgpuAdapterGetInfo(_: ?*c.struct_WGPUAdapterImpl, _: [*c]c.struct_WGPUAdapterInfo) callconv(.c) c_uint {
-    notImplemented("wgpuAdapterGetInfo");
+/// Fills `info` from the physical device; its strings are owned by the caller until `wgpuAdapterInfoFreeMembers`.
+pub export fn wgpuAdapterGetInfo(adapter: ?*c.struct_WGPUAdapterImpl, info: [*c]c.struct_WGPUAdapterInfo) callconv(.c) c_uint {
+    const a = object.cast(Adapter, adapter, "wgpuAdapterGetInfo");
+    info.* = adapter_mod.fillInfo(info_allocator, &a.desc) catch return c.WGPUStatus_Error;
+    return c.WGPUStatus_Success;
 }
 
-/// Stub: panics.
-pub export fn wgpuAdapterGetLimits(_: ?*c.struct_WGPUAdapterImpl, _: [*c]c.struct_WGPULimits) callconv(.c) c_uint {
-    notImplemented("wgpuAdapterGetLimits");
+/// Writes the limits the adapter reports.
+pub export fn wgpuAdapterGetLimits(adapter: ?*c.struct_WGPUAdapterImpl, limits: [*c]c.struct_WGPULimits) callconv(.c) c_uint {
+    const a = object.cast(Adapter, adapter, "wgpuAdapterGetLimits");
+    limits.* = a.limits;
+    return c.WGPUStatus_Success;
 }
 
-/// Stub: panics.
-pub export fn wgpuAdapterHasFeature(_: ?*c.struct_WGPUAdapterImpl, _: c_uint) callconv(.c) u32 {
-    notImplemented("wgpuAdapterHasFeature");
+/// Whether the adapter reports `feature`.
+pub export fn wgpuAdapterHasFeature(adapter: ?*c.struct_WGPUAdapterImpl, feature: c_uint) callconv(.c) u32 {
+    return @intFromBool(object.cast(Adapter, adapter, "wgpuAdapterHasFeature").hasFeature(feature));
 }
 
-/// Stub: panics.
-pub export fn wgpuAdapterInfoFreeMembers(_: c.struct_WGPUAdapterInfo) callconv(.c) void {
-    notImplemented("wgpuAdapterInfoFreeMembers");
+/// Frees the strings `wgpuAdapterGetInfo` allocated.
+pub export fn wgpuAdapterInfoFreeMembers(info: c.struct_WGPUAdapterInfo) callconv(.c) void {
+    adapter_mod.freeInfo(info_allocator, info);
 }
 
-/// Stub: panics.
-pub export fn wgpuAdapterRelease(_: ?*c.struct_WGPUAdapterImpl) callconv(.c) void {
-    notImplemented("wgpuAdapterRelease");
+/// Drops a reference to the adapter.
+pub export fn wgpuAdapterRelease(adapter: ?*c.struct_WGPUAdapterImpl) callconv(.c) void {
+    object.release(object.cast(Adapter, adapter, "wgpuAdapterRelease"));
 }
 
-/// Stub: panics.
-pub export fn wgpuAdapterRequestDevice(_: ?*c.struct_WGPUAdapterImpl, _: [*c]const c.struct_WGPUDeviceDescriptor, _: c.struct_WGPURequestDeviceCallbackInfo) callconv(.c) c.struct_WGPUFuture {
-    notImplemented("wgpuAdapterRequestDevice");
+/// Creates a device on the adapter; the callback fires per its mode.
+pub export fn wgpuAdapterRequestDevice(adapter: ?*c.struct_WGPUAdapterImpl, descriptor: [*c]const c.struct_WGPUDeviceDescriptor, callback: c.struct_WGPURequestDeviceCallbackInfo) callconv(.c) c.struct_WGPUFuture {
+    const a = object.cast(Adapter, adapter, "wgpuAdapterRequestDevice");
+    const d: ?*const c.struct_WGPUDeviceDescriptor = descriptor;
+    return a.requestDevice(d, callback);
 }
 
 /// Stub: panics.
@@ -197,9 +226,10 @@ pub export fn wgpuComputePipelineRelease(_: ?*c.struct_WGPUComputePipelineImpl) 
     notImplemented("wgpuComputePipelineRelease");
 }
 
-/// Stub: panics.
+/// Creates an instance. A machine without Vulkan still gets one; its adapter requests answer `Unavailable`.
 pub export fn wgpuCreateInstance(_: [*c]const c.struct_WGPUInstanceDescriptor) callconv(.c) ?*c.struct_WGPUInstanceImpl {
-    notImplemented("wgpuCreateInstance");
+    const inst = instance_mod.createSystem() catch return null;
+    return object.handleOf(?*c.struct_WGPUInstanceImpl, inst);
 }
 
 /// Stub: panics.
@@ -257,24 +287,30 @@ pub export fn wgpuDeviceCreateTexture(_: ?*c.struct_WGPUDeviceImpl, _: [*c]const
     notImplemented("wgpuDeviceCreateTexture");
 }
 
-/// Stub: panics.
-pub export fn wgpuDeviceGetQueue(_: ?*c.struct_WGPUDeviceImpl) callconv(.c) ?*c.struct_WGPUQueueImpl {
-    notImplemented("wgpuDeviceGetQueue");
+/// The device's queue, with a device reference that `wgpuQueueRelease` drops.
+pub export fn wgpuDeviceGetQueue(device: ?*c.struct_WGPUDeviceImpl) callconv(.c) ?*c.struct_WGPUQueueImpl {
+    const d = object.cast(Device, device, "wgpuDeviceGetQueue");
+    object.retain(d);
+    return object.handleOf(?*c.struct_WGPUQueueImpl, &d.queue);
 }
 
-/// Stub: panics.
-pub export fn wgpuDeviceHasFeature(_: ?*c.struct_WGPUDeviceImpl, _: c_uint) callconv(.c) u32 {
-    notImplemented("wgpuDeviceHasFeature");
+/// Whether the device was created with `feature`.
+pub export fn wgpuDeviceHasFeature(device: ?*c.struct_WGPUDeviceImpl, feature: c_uint) callconv(.c) u32 {
+    const d = object.cast(Device, device, "wgpuDeviceHasFeature");
+    return @intFromBool(if (adapter_mod.featureFromName(feature)) |f| d.features.contains(f) else false);
 }
 
-/// Stub: panics.
-pub export fn wgpuDevicePoll(_: ?*c.struct_WGPUDeviceImpl, _: u32, _: [*c]const u64) callconv(.c) u32 {
-    notImplemented("wgpuDevicePoll");
+/// Retires finished submissions and fires this device's ready callbacks, waiting for the queue to drain if `wait`. Returns
+/// whether nothing is outstanding. A submission index is not supported (wgz passes none).
+pub export fn wgpuDevicePoll(device: ?*c.struct_WGPUDeviceImpl, wait: u32, submission_index: [*c]const u64) callconv(.c) u32 {
+    const d = object.cast(Device, device, "wgpuDevicePoll");
+    if (object.checked and submission_index != null) @panic("wgz port: wgpuDevicePoll does not take a submission index");
+    return @intFromBool(d.poll(wait != 0));
 }
 
-/// Stub: panics.
-pub export fn wgpuDeviceRelease(_: ?*c.struct_WGPUDeviceImpl) callconv(.c) void {
-    notImplemented("wgpuDeviceRelease");
+/// Drops a reference to the device.
+pub export fn wgpuDeviceRelease(device: ?*c.struct_WGPUDeviceImpl) callconv(.c) void {
+    object.release(object.cast(Device, device, "wgpuDeviceRelease"));
 }
 
 /// Stub: panics.
@@ -282,19 +318,21 @@ pub export fn wgpuInstanceCreateSurface(_: ?*c.struct_WGPUInstanceImpl, _: [*c]c
     notImplemented("wgpuInstanceCreateSurface");
 }
 
-/// Stub: panics.
-pub export fn wgpuInstanceProcessEvents(_: ?*c.struct_WGPUInstanceImpl) callconv(.c) void {
-    notImplemented("wgpuInstanceProcessEvents");
+/// Retires every device's finished submissions and fires every ready callback.
+pub export fn wgpuInstanceProcessEvents(instance: ?*c.struct_WGPUInstanceImpl) callconv(.c) void {
+    object.cast(Instance, instance, "wgpuInstanceProcessEvents").processEvents();
 }
 
-/// Stub: panics.
-pub export fn wgpuInstanceRelease(_: ?*c.struct_WGPUInstanceImpl) callconv(.c) void {
-    notImplemented("wgpuInstanceRelease");
+/// Drops a reference to the instance.
+pub export fn wgpuInstanceRelease(instance: ?*c.struct_WGPUInstanceImpl) callconv(.c) void {
+    object.release(object.cast(Instance, instance, "wgpuInstanceRelease"));
 }
 
-/// Stub: panics.
-pub export fn wgpuInstanceRequestAdapter(_: ?*c.struct_WGPUInstanceImpl, _: [*c]const c.struct_WGPURequestAdapterOptions, _: c.struct_WGPURequestAdapterCallbackInfo) callconv(.c) c.struct_WGPUFuture {
-    notImplemented("wgpuInstanceRequestAdapter");
+/// Chooses an adapter now and delivers the answer per the callback mode (`Unavailable` when nothing fits).
+pub export fn wgpuInstanceRequestAdapter(instance: ?*c.struct_WGPUInstanceImpl, options: [*c]const c.struct_WGPURequestAdapterOptions, callback: c.struct_WGPURequestAdapterCallbackInfo) callconv(.c) c.struct_WGPUFuture {
+    const i = object.cast(Instance, instance, "wgpuInstanceRequestAdapter");
+    const o: ?*const c.struct_WGPURequestAdapterOptions = options;
+    return i.requestAdapter(o, callback);
 }
 
 /// Stub: panics.
@@ -317,14 +355,14 @@ pub export fn wgpuQuerySetRelease(_: ?*c.struct_WGPUQuerySetImpl) callconv(.c) v
     notImplemented("wgpuQuerySetRelease");
 }
 
-/// Stub: panics.
-pub export fn wgpuQueueGetTimestampPeriod(_: ?*c.struct_WGPUQueueImpl) callconv(.c) f32 {
-    notImplemented("wgpuQueueGetTimestampPeriod");
+/// Nanoseconds per timestamp tick.
+pub export fn wgpuQueueGetTimestampPeriod(queue: ?*c.struct_WGPUQueueImpl) callconv(.c) f32 {
+    return object.cast(Queue, queue, "wgpuQueueGetTimestampPeriod").timestampPeriod();
 }
 
-/// Stub: panics.
-pub export fn wgpuQueueRelease(_: ?*c.struct_WGPUQueueImpl) callconv(.c) void {
-    notImplemented("wgpuQueueRelease");
+/// Drops the device reference `wgpuDeviceGetQueue` took.
+pub export fn wgpuQueueRelease(queue: ?*c.struct_WGPUQueueImpl) callconv(.c) void {
+    object.release(object.cast(Queue, queue, "wgpuQueueRelease").device());
 }
 
 /// Stub: panics.

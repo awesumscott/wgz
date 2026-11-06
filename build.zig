@@ -9,6 +9,9 @@
 //! Option `-Dgpu-impl=wgpu_native|port` (default wgpu_native) picks what implements webgpu.h on native targets: wgpu-native's
 //! static library, or the Zig port under `src/port/` (see `GpuImpl`). Web builds ignore it.
 //!
+//! Option `-Dport-validation=true|false` (port builds; default: on in Debug and ReleaseSafe, off otherwise) keeps or drops the port's
+//! runtime validation that wgz's own suites already prove (see `docs/design/vulkan-backend.md`, "Validation and errors").
+//!
 //! Option `-Dandroid-ndk=<NDK root>` (default: the pinned r27c under `C:\tools`) names the NDK for Android
 //! targets. It is a build option rather than an environment read so the configure cache keys on it;
 //! dependents forward it to every package that declares it.
@@ -21,7 +24,8 @@ pub fn build(b: *std.Build) !void {
 
     const ndk = androidNdkOption(b);
     const impl = gpuImplOption(b);
-    const m = try createWgz(b, target, optimize, ndk, impl);
+    const validation = portValidationOption(b);
+    const m = try createWgz(b, target, optimize, ndk, impl, validation);
     b.modules.put(b.allocator, b.graph.dupeString("wgz"), m) catch @panic("OOM");
 
     // Dev-only steps: skip when consumed as a dependency.
@@ -32,12 +36,13 @@ pub fn build(b: *std.Build) !void {
     test_step.dependOn(&run_tests.step);
     const check_enums = try addTools(b, test_step);
 
-    // The port's own tests (export types against the header, stub message) run on every `zig build test`, whatever -Dgpu-impl is.
-    const c_mod = m.import_table.get("c").?;
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = createPort(b, target, optimize, c_mod) })).step);
+    // The port's own tests (export types against the header, the Vulkan-free cores) run on every `zig build test`, whatever -Dgpu-impl is.
+    const port_unit = b.step("port-unit", "Run the port's own unit tests (Vulkan-free cores, the fake driver and, if present, the system loader)");
+    port_unit.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = try createStandalonePort(b, target, optimize, ndk, validation) })).step);
+    test_step.dependOn(port_unit);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = hostTool(b, "src/port/skips.zig", &.{}) })).step);
 
-    addCoverageStep(b, try createWgz(b, target, .debug, ndk, impl), null);
+    addCoverageStep(b, try createWgz(b, target, .debug, ndk, impl, validation), null);
 
     // Rewrites the acid references from wgpu-native on lavapipe. Explicit and separate: no test run ever writes them.
     const baseline = b.addExecutable(.{
@@ -59,7 +64,7 @@ pub fn build(b: *std.Build) !void {
     // tests exercise D3D12 / the real GPU.
     const win_target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .windows, .abi = .gnu });
     {
-        const wm = try createWgz(b, win_target, optimize, ndk, impl);
+        const wm = try createWgz(b, win_target, optimize, ndk, impl, validation);
         const run_win = b.addRunArtifact(testExe(b, wm, impl));
         b.step("test-windows", "Cross-compile the tests for x86_64-windows and run them via WSL interop").dependOn(&run_win.step);
 
@@ -86,16 +91,20 @@ pub fn build(b: *std.Build) !void {
     if (impl == .port) {
         port_test.dependOn(&run_tests.step); // already the port
     } else {
-        port_test.dependOn(&b.addRunArtifact(testExe(b, try createWgz(b, target, optimize, ndk, .port), .port)).step);
+        port_test.dependOn(&b.addRunArtifact(testExe(b, try createWgz(b, target, optimize, ndk, .port, validation), .port)).step);
     }
     port_link.dependOn(port_test);
-    port_link.dependOn(&testExe(b, try createWgz(b, win_target, optimize, ndk, .port), .port).step);
+    // Runs the skipped tests too, to find entries that can come off the list (it reports the ones that pass).
+    const try_skipped = b.addRunArtifact(testExe(b, try createWgz(b, target, optimize, ndk, .port, validation), .port));
+    try_skipped.addArg("--try-skipped");
+    b.step("port-try-skipped", "Run the port tests including the skipped ones; those that pass are reported as removable from src/port/skips.zig").dependOn(&try_skipped.step);
+    port_link.dependOn(&testExe(b, try createWgz(b, win_target, optimize, ndk, .port, validation), .port).step);
     test_step.dependOn(port_link);
 
     // Zig side for wasm32-freestanding: compiles only, no wgpu-native.
     const wasm_target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding });
     {
-        const wm = try createWgz(b, wasm_target, optimize, ndk, .wgpu_native);
+        const wm = try createWgz(b, wasm_target, optimize, ndk, .wgpu_native, validation);
         const wasm = b.addExecutable(.{
             .name = "wgz_check",
             .root_module = b.createModule(.{
@@ -136,21 +145,117 @@ pub fn gpuImplOption(b: *std.Build) GpuImpl {
     return b.option(GpuImpl, "gpu-impl", "webgpu.h implementation on native targets: wgpu_native (default) or the Zig port") orelse .wgpu_native;
 }
 
-/// The Zig webgpu.h port for `target`, importing the translated header module `c_mod`. Its exports replace libwgpu_native.
-pub fn createPort(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, c_mod: *std.Build.Module) *std.Build.Module {
+/// What the port module imports.
+pub const PortImports = struct {
+    /// The translated webgpu.h (and wgpu.h), the same module wgz uses.
+    c: *std.Build.Module,
+    /// The translated `vulkan_core.h`.
+    vk_c: *std.Build.Module,
+    /// `src/fault.zig`, shared with wgz so the fault globals are one set.
+    fault: *std.Build.Module,
+    /// `wgz_options`.
+    options: *std.Build.Module,
+};
+
+/// The Zig webgpu.h port for `target`. Its exports replace libwgpu_native; wgz imports it as `wgz_port` (see `createWgz`).
+pub fn createPort(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, imports: PortImports) *std.Build.Module {
     return b.createModule(.{
         .root_source_file = b.path("src/port/port.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "c", .module = c_mod }},
+        .imports = &.{
+            .{ .name = "c", .module = imports.c },
+            .{ .name = "vk_c", .module = imports.vk_c },
+            .{ .name = "fault", .module = imports.fault },
+            .{ .name = "wgz_options", .module = imports.options },
+        },
     });
 }
 
+/// The port with freshly built inputs, for its own test step (which runs whatever `-Dgpu-impl` is).
+fn createStandalonePort(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, ndk: []const u8, validation: ?bool) !*std.Build.Module {
+    return createPort(b, target, optimize, .{
+        .c = try translateWebgpu(b, target, optimize, ndk),
+        .vk_c = try translateVulkan(b, target, optimize),
+        .fault = faultModule(b, target, optimize),
+        .options = optionsModule(b, .port, validation, optimize),
+    });
+}
+
+/// `src/fault.zig` as a module: wgz and the port import the same one, so the globals and `builtin.is_test` are shared.
+fn faultModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) *std.Build.Module {
+    return b.createModule(.{ .root_source_file = b.path("src/fault.zig"), .target = target, .optimize = optimize });
+}
+
+/// `wgz_options`: `gpu_impl` and `port_validation` (`validation`, or on in Debug and ReleaseSafe).
+fn optionsModule(b: *std.Build, impl: GpuImpl, validation: ?bool, optimize: std.lang.Optimize) *std.Build.Module {
+    const opts = b.addOptions();
+    opts.addOption(GpuImpl, "gpu_impl", impl);
+    opts.addOption(bool, "port_validation", validation orelse (optimize == .debug or optimize == .safe));
+    return opts.createModule();
+}
+
+/// `webgpu.h` from webgpu-headers and `wgpu.h` from the wgpu-native tag, both source packages (byte-identical to the release
+/// zip's copies), laid out as `webgpu/webgpu.h` and `webgpu/wgpu.h` for `src/c/wgz_c.h`.
+fn sourceHeaders(b: *std.Build) !std.Build.LazyPath {
+    const webgpu = try b.dependencyLazy("webgpu_headers", .{});
+    const wgpu = try b.dependencyLazy("wgpu_native_src", .{});
+    const files = b.addWriteFiles();
+    _ = files.addCopyFile(webgpu.path("webgpu.h"), "webgpu/webgpu.h");
+    _ = files.addCopyFile(wgpu.path("ffi/wgpu.h"), "webgpu/wgpu.h");
+    return files.getDirectory();
+}
+
+/// webgpu.h plus wgpu.h translated from the source header packages (a native target), for the port.
+fn translateWebgpu(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, ndk: []const u8) !*std.Build.Module {
+    const tc = webgpuTranslator(b, target, optimize, ndk);
+    tc.addIncludePath(try sourceHeaders(b));
+    tc.defineCMacro("WGZ_NATIVE", "1");
+    return tc.mod;
+}
+
+/// The translation of `src/c/wgz_c.h`; the caller adds the include path of whichever header packages it uses.
+fn webgpuTranslator(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, ndk: []const u8) Translator {
+    const t = target.result;
+    const is_wasm = t.cpu.arch == .wasm32;
+    // Android has no bundled libc: translate-c reads the same NDK libc file the final link uses.
+    return .init(b.dependency("translate_c", .{}), .{
+        .c_source_file = b.path("src/c/wgz_c.h"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = !is_wasm,
+        .libc_file = if (t.abi.isAndroid()) androidLibcFile(b, ndk, target) else null,
+        // Zero-default every C struct field (the package's default is none, unlike 0.16's built-in translate-c):
+        // gpu.zig builds descriptors as `.{ .label = … }` and relies on nextInChain/timestampWrites/… defaulting to null/0.
+        .default_init = true,
+    });
+}
+
+/// `vulkan_core.h` of the pinned Vulkan-Headers without prototypes (the loader is opened at runtime).
+fn translateVulkan(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) !*std.Build.Module {
+    const headers = try b.dependencyLazy("vulkan_headers", .{});
+    const tc: Translator = .init(b.dependency("translate_c", .{}), .{
+        .c_source_file = b.path("src/c/vk_c.h"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = false,
+        .default_init = true,
+    });
+    tc.addIncludePath(headers.path("include"));
+    return tc.mod;
+}
+
+/// Declares and reads `-Dport-validation`; null means the build mode's default (on in Debug and ReleaseSafe). A builder may declare
+/// an option once, so each package's `build` calls this once and passes the value down.
+pub fn portValidationOption(b: *std.Build) ?bool {
+    return b.option(bool, "port-validation", "Port runtime validation on/off (default: on in Debug and ReleaseSafe, off in ReleaseFast and ReleaseSmall)");
+}
+
 /// Builds the `wgz` module for `target`. `ndk` is the NDK root (see `androidNdkOption`), used only for Android targets.
-/// `impl` picks the native webgpu.h implementation (ignored for wasm).
-/// Fails with `error.LazyDependencyNeeded` until the build system has fetched the lazy wgpu-native package.
-pub fn createWgz(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, ndk: []const u8, impl: GpuImpl) !*std.Build.Module {
+/// `impl` picks the native webgpu.h implementation (ignored for wasm); `validation` is `-Dport-validation` (see `portValidationOption`).
+/// Fails with `error.LazyDependencyNeeded` until the build system has fetched the lazy packages (wgpu-native, or the port's headers).
+pub fn createWgz(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, ndk: []const u8, impl: GpuImpl, validation: ?bool) !*std.Build.Module {
     const t = target.result;
     const is_wasm = t.cpu.arch == .wasm32;
     const dep_name: []const u8 = blk: {
@@ -167,34 +272,43 @@ pub fn createWgz(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.
         };
         std.debug.panic("wgz: no pinned wgpu-native build for {s}-{s}-{s}", .{ @tagName(t.cpu.arch), @tagName(t.os.tag), @tagName(t.abi) });
     };
-    const dep = try b.dependencyLazy(dep_name, .{});
+    const is_port = !is_wasm and impl == .port;
+    // A port build downloads no binary: its headers are source packages.
+    const dep = if (is_port) null else try b.dependencyLazy(dep_name, .{});
 
-    // Android has no bundled libc: translate-c reads the same NDK libc file the final link uses.
-    const tc: Translator = .init(b.dependency("translate_c", .{}), .{
-        .c_source_file = b.path("src/c/wgz_c.h"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = !is_wasm,
-        .libc_file = if (t.abi.isAndroid()) androidLibcFile(b, ndk, target) else null,
-        // Zero-default every C struct field (the package's default is none, unlike 0.16's built-in translate-c):
-        // gpu.zig builds descriptors as `.{ .label = … }` and relies on nextInChain/timestampWrites/… defaulting to null/0.
-        .default_init = true,
-    });
-    tc.addIncludePath(dep.path("include"));
+    const tc = webgpuTranslator(b, target, optimize, ndk);
+    if (dep) |d| tc.addIncludePath(d.path("include")) else tc.addIncludePath(try sourceHeaders(b));
     if (is_wasm) tc.addSystemIncludePath(b.path("src/c/wasm_include")) else tc.defineCMacro("WGZ_NATIVE", "1");
 
+    const fault_mod = faultModule(b, target, optimize);
+    const options_mod = optionsModule(b, if (is_wasm) .wgpu_native else impl, validation, optimize);
     const m = b.createModule(.{
         .root_source_file = b.path("src/wgz.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = if (is_wasm) null else true,
-        .imports = &.{.{ .name = "c", .module = tc.mod }},
+        .imports = &.{
+            .{ .name = "c", .module = tc.mod },
+            .{ .name = "fault", .module = fault_mod },
+            .{ .name = "wgz_options", .module = options_mod },
+        },
     });
-    if (!is_wasm and impl == .port) {
-        // The port exports every wgpu* symbol wgz calls; a missing one is a link error.
-        m.addObject(b.addObject(.{ .name = "wgz_port", .root_module = createPort(b, target, optimize, tc.mod) }));
+    if (is_port) {
+        // The port exports every wgpu* symbol wgz calls (a missing one is a link error); wgz.zig imports it, so it is one
+        // compilation with the tests and shares the fault module and `builtin.is_test`.
+        m.addImport("wgz_port", createPort(b, target, optimize, .{
+            .c = tc.mod,
+            .vk_c = try translateVulkan(b, target, optimize),
+            .fault = fault_mod,
+            .options = options_mod,
+        }));
+        if (t.abi.isAndroid()) {
+            // dlopen for libvulkan, logcat; the NDK's per-API stubs by path (Zig's library search ignores the `--libc` crt_dir).
+            const lib_dir = b.pathJoin(&.{ androidSysroot(b, ndk), "usr", "lib", androidTriple(t.cpu.arch), b.fmt("{d}", .{t.os.version_range.linux.android}) });
+            for ([_][]const u8{ "libdl.so", "liblog.so" }) |lib| m.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ lib_dir, lib }) });
+        }
     } else if (!is_wasm) {
-        m.addObjectFile(dep.path("lib/libwgpu_native.a"));
+        m.addObjectFile(dep.?.path("lib/libwgpu_native.a"));
         if (t.os.tag == .linux or t.os.tag == .windows) {
             // The Rust static lib references the unwinder; Zig bundles LLVM libunwind.
             m.linkSystemLibrary("unwind", .{});

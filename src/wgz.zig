@@ -47,6 +47,11 @@ pub const web = if (gpu.is_wasm) @import("web/web.zig") else struct {};
 /// Raw translated `webgpu.h` (plus wgpu-native's `wgpu.h` on native targets).
 pub const c = gpu.c;
 
+// A port build is one compilation with the tests: the port's exports replace wgpu-native's library, and it shares `gpu.fault`.
+comptime {
+    if (gpu.impl == .port) _ = @import("wgz_port");
+}
+
 test {
     std.testing.refAllDecls(gpu);
     _ = @import("origin.zig");

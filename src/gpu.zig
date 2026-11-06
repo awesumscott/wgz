@@ -15,7 +15,19 @@ const builtin = @import("builtin");
 pub const c = @import("c");
 
 /// Test-only creation failure injection (inert outside test builds).
-pub const fault = @import("fault.zig");
+pub const fault = @import("fault");
+
+const options = @import("wgz_options");
+
+/// What implements `webgpu.h` on native targets (the build's `-Dgpu-impl`; always `wgpu_native` on the web).
+pub const Impl = @TypeOf(options.gpu_impl);
+
+/// The build's `-Dgpu-impl`.
+pub const impl: Impl = options.gpu_impl;
+
+/// Whether this build reports validation errors: true on wgpu-native and the web, the build's `-Dport-validation` on the port.
+/// Tests that assert a validation error skip when it is false.
+pub const validates: bool = impl != .port or options.port_validation;
 
 /// True when compiling for the browser (calls resolve to wasm imports).
 pub const is_wasm = builtin.target.cpu.arch == .wasm32;

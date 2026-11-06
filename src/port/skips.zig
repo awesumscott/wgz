@@ -70,48 +70,49 @@ pub fn reachedPort(stderr: []const u8) ?[]const u8 {
 
 /// Every test the port cannot run yet.
 pub const entries: []const Entry = &.{
-    .{ .name = "gpu_tests.test.wgpu-native links and creates an instance", .reason = device },
-    .{ .name = "gpu_tests.test.headless: device without a surface and adapter info", .reason = device },
-    .{ .name = "gpu_tests.test.render a triangle to a texture and read pixels back", .reason = render },
-    .{ .name = "gpu_tests.test.work counters count draws, instances and uploaded bytes per thread", .reason = render },
-    .{ .name = "gpu_tests.test.render with a vertex buffer, uniform buffer and explicit layouts", .reason = render },
-    .{ .name = "gpu_tests.test.compute: storage buffer round trip", .reason = buffers },
-    .{ .name = "gpu_tests.test.compute: write an r32float storage texture", .reason = render },
-    .{ .name = "gpu_tests.test.compute: write an r8unorm storage texture (needs texture-formats-tier1)", .reason = render },
-    .{ .name = "gpu_tests.test.uncaptured validation errors reach the error callback", .reason = buffers },
-    .{ .name = "gpu_tests.test.gpu timer: absent timestamp-query feature reports unsupported and times nothing", .reason = render },
-    .{ .name = "gpu_tests.test.gpu timer: per-pass intervals arrive nonzero and plausible a frame or two late", .reason = render },
-    .{ .name = "gpu_tests.test.gpu timer: a busy ring skips timing instead of stalling, and slots recycle", .reason = render },
-    .{ .name = "gpu_tests.test.requestDevice: an optional feature the adapter has is enabled, one it lacks is dropped", .reason = device },
-    .{ .name = "gpu_tests.test.gpu timer: a frame that records no interval frees its slot and stays untimed", .reason = render },
-    .{ .name = "gpu_tests.test.msaa: 4x color and depth resolve into a 1x texture with the depth test applied and blended edges", .reason = render },
-    .{ .name = "gpu_tests.test.msaa: a 1x pipeline against 4x attachments is a captured validation error at finish", .reason = render },
-    .{ .name = "gpu_tests.test.depth: reversed Z (clear 0, compare greater) keeps the nearer triangle drawn first", .reason = render },
-    .{ .name = "gpu_tests.test.stencil: a replace draw with reference 1 marks a region and an equal-1 draw colours only inside it", .reason = render },
-    .{ .name = "gpu_tests.test.depth-only attachment with stencil ops left at their defaults validates cleanly", .reason = render },
-    .{ .name = "acid_tests.test.acid: a creation failure at any point fails render cleanly and leaks nothing", .reason = render },
-    .{ .name = "acid_tests.test.acid scenes match the references on this target", .reason = render },
-    .{ .name = "fault_tests.test.fault: disarmed it only counts creations and fails nothing", .reason = device },
-    .{ .name = "fault_tests.test.fault: failAfter(k) fails exactly the creation after k others, once, and reset disarms it", .reason = buffers },
-    .{ .name = "fault_tests.test.fault: every wrapper reports CreateFailed when its creation is the one that fails, and the next run succeeds", .reason = render },
-    .{ .name = "fault_tests.test.fault: a Headless.init that loses its instance, adapter or device returns the error and releases what it made", .reason = device },
-    .{ .name = "fault_tests.test.fault: Headless readback helpers fail cleanly at each creation and still read afterwards", .reason = render },
-    .{ .name = "fault_tests.test.fault: GpuTimer.init fails at every creation without keeping anything, and then succeeds", .reason = render },
-    .{ .name = "fault_tests.test.fault: a blocking adapter or device request whose callback never fires times out", .reason = device },
-    .{ .name = "fault_tests.test.fault: a blocking map whose callback never fires times out and the buffer maps once it fires", .reason = buffers },
-    .{ .name = "gpu_tests.test.compute: storage buffer round trip on Vulkan (Windows only; the default there is D3D12)", .reason = buffers },
-    .{ .name = "acid_tests.test.acid scenes match the references on Vulkan (Windows only; the default there is D3D12)", .reason = render },
+    .{ .name = "gpu_tests.test.render a triangle to a texture and read pixels back", .reason = slice_c2 },
+    .{ .name = "gpu_tests.test.work counters count draws, instances and uploaded bytes per thread", .reason = slice_c1_shader },
+    .{ .name = "gpu_tests.test.render with a vertex buffer, uniform buffer and explicit layouts", .reason = slice_c2 },
+    .{ .name = "gpu_tests.test.compute: storage buffer round trip", .reason = slice_b },
+    .{ .name = "gpu_tests.test.compute: write an r32float storage texture", .reason = slice_c4 },
+    .{ .name = "gpu_tests.test.compute: write an r8unorm storage texture (needs texture-formats-tier1)", .reason = slice_c4 },
+    .{ .name = "gpu_tests.test.uncaptured validation errors reach the error callback", .reason = slice_a2 },
+    .{ .name = "gpu_tests.test.gpu timer: per-pass intervals arrive nonzero and plausible a frame or two late", .reason = slice_c5_shader },
+    .{ .name = "gpu_tests.test.gpu timer: a busy ring skips timing instead of stalling, and slots recycle", .reason = slice_c5_shader },
+    .{ .name = "gpu_tests.test.gpu timer: a frame that records no interval frees its slot and stays untimed", .reason = slice_c5_shader },
+    .{ .name = "gpu_tests.test.msaa: 4x color and depth resolve into a 1x texture with the depth test applied and blended edges", .reason = slice_c3 },
+    .{ .name = "gpu_tests.test.msaa: a 1x pipeline against 4x attachments is a captured validation error at finish", .reason = slice_c3 },
+    .{ .name = "gpu_tests.test.depth: reversed Z (clear 0, compare greater) keeps the nearer triangle drawn first", .reason = slice_c3 },
+    .{ .name = "gpu_tests.test.stencil: a replace draw with reference 1 marks a region and an equal-1 draw colours only inside it", .reason = slice_c3 },
+    .{ .name = "gpu_tests.test.depth-only attachment with stencil ops left at their defaults validates cleanly", .reason = slice_c3 },
+    .{ .name = "acid_tests.test.acid: a creation failure at any point fails render cleanly and leaks nothing", .reason = slice_c4 },
+    .{ .name = "acid_tests.test.acid scenes match the references on this target", .reason = slice_c4 },
+    .{ .name = "fault_tests.test.fault: failAfter(k) fails exactly the creation after k others, once, and reset disarms it", .reason = slice_a2 },
+    .{ .name = "fault_tests.test.fault: every wrapper reports CreateFailed when its creation is the one that fails, and the next run succeeds", .reason = slice_c2 },
+    .{ .name = "fault_tests.test.fault: Headless readback helpers fail cleanly at each creation and still read afterwards", .reason = slice_c1 },
+    .{ .name = "fault_tests.test.fault: GpuTimer.init fails at every creation without keeping anything, and then succeeds", .reason = slice_c5 },
+    .{ .name = "fault_tests.test.fault: a blocking map whose callback never fires times out and the buffer maps once it fires", .reason = slice_a2 },
+    .{ .name = "gpu_tests.test.compute: storage buffer round trip on Vulkan (Windows only; the default there is D3D12)", .reason = slice_b },
+    .{ .name = "acid_tests.test.acid scenes match the references on Vulkan (Windows only; the default there is D3D12)", .reason = slice_c4 },
     // Windows-only tests: a window surface needs the surfaces slice.
-    .{ .name = "surface_win32_tests.test.hidden parent + child: window metrics and surface configure/acquire/present", .reason = surfaces, .only_on = .windows },
-    .{ .name = "frame_loop_win32_tests.test.frame loop: renders on its own thread, follows resizes, runs posted closures, stops cleanly", .reason = surfaces, .only_on = .windows },
-    .{ .name = "frame_loop_win32_tests.test.frame loop with on_tick: idle renders nothing, a wake or post ticks at once, render resumes frames, stop wakes the sleeper", .reason = surfaces, .only_on = .windows },
-    .{ .name = "frame_loop_win32_tests.test.frame loop: a frame the tick asked for is retried until presented after a failed acquire or view, without a second wake", .reason = surfaces, .only_on = .windows },
+    .{ .name = "surface_win32_tests.test.hidden parent + child: window metrics and surface configure/acquire/present", .reason = slice_d, .only_on = .windows },
+    .{ .name = "frame_loop_win32_tests.test.frame loop: renders on its own thread, follows resizes, runs posted closures, stops cleanly", .reason = slice_d, .only_on = .windows },
+    .{ .name = "frame_loop_win32_tests.test.frame loop with on_tick: idle renders nothing, a wake or post ticks at once, render resumes frames, stop wakes the sleeper", .reason = slice_d, .only_on = .windows },
+    .{ .name = "frame_loop_win32_tests.test.frame loop: a frame the tick asked for is retried until presented after a failed acquire or view, without a second wake", .reason = slice_d, .only_on = .windows },
 };
 
-const device = "needs wgpuCreateInstance and the adapter/device/queue slice";
-const buffers = "needs buffers and compute (a device first)";
-const surfaces = "needs window surfaces (and textures and render before them)";
-const render = "needs textures and render (a device first)";
+/// The slice of `docs/design/vulkan-backend.md` that clears each entry. A test that makes a shader module also waits for the WGSL
+/// emitter (01M6SAAWM), whichever slice its other needs belong to; the `_shader` ones are tests of earlier slices that do.
+const slice_a2 = "slice a2: buffers, mapping, copies and submission";
+const slice_b = "slice b: shader modules, bind groups and compute (and the WGSL emitter, 01M6SAAWM)";
+const slice_c1 = "slice c1: textures, copies and attachment-only passes";
+const slice_c1_shader = "slice c1: textures, copies and attachment-only passes (and the WGSL emitter, 01M6SAAWM)";
+const slice_c2 = "slice c2: render pipelines and draws (and the WGSL emitter, 01M6SAAWM)";
+const slice_c3 = "slice c3: depth, stencil and MSAA (and the WGSL emitter, 01M6SAAWM)";
+const slice_c4 = "slice c4: sampling, storage textures, formats and acid (and the WGSL emitter, 01M6SAAWM)";
+const slice_c5 = "slice c5: query sets and timestamps";
+const slice_c5_shader = "slice c5: query sets and timestamps (and the WGSL emitter, 01M6SAAWM)";
+const slice_d = "slice d: surfaces and present";
 
 test "find returns the entry of a listed name only" {
     const list = [_]Entry{ .{ .name = "a", .reason = "r1" }, .{ .name = "b", .reason = "r2" } };

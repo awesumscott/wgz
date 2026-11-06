@@ -15,7 +15,7 @@ comptime {
 pub const Options = struct {
     /// Request the CPU fallback adapter (lavapipe on Linux). Null picks per OS: software on Linux, hardware elsewhere.
     software: ?bool = null,
-    /// Backend to request. Null picks per OS: D3D12 on Windows, otherwise whatever the adapter offers.
+    /// Backend to request. Null picks Vulkan on the port, otherwise per OS: D3D12 on Windows, whatever the adapter offers elsewhere.
     backend: ?gpu.BackendType = null,
     required_features: []const gpu.Feature = &.{},
     /// Features to request only if the adapter has them (query with `has`).
@@ -43,7 +43,7 @@ const Headless = @This();
 /// Initializes in place (the error callback holds a pointer to `self`, so it must not move).
 pub fn init(self: *Headless, opts: Options) InitError!void {
     const software = opts.software orelse (builtin.target.os.tag == .linux);
-    const backend = opts.backend orelse if (builtin.target.os.tag == .windows) gpu.BackendType.d3d12 else .default;
+    const backend = opts.backend orelse if (gpu.impl == .port) gpu.BackendType.vulkan else if (builtin.target.os.tag == .windows) .d3d12 else .default;
     self.error_count = 0;
     self.last_error_len = 0;
     self.enabled_len = 0;

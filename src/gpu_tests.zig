@@ -280,6 +280,7 @@ test "compute: write an r8unorm storage texture (needs texture-formats-tier1)" {
 }
 
 test "uncaptured validation errors reach the error callback" {
+    if (!gpu.validates) return error.SkipZigTest;
     var h: Headless = undefined;
     try startHeadless(&h, .{});
     defer h.deinit();
@@ -522,6 +523,7 @@ test "msaa: 4x color and depth resolve into a 1x texture with the depth test app
 }
 
 test "msaa: a 1x pipeline against 4x attachments is a captured validation error at finish" {
+    if (!gpu.validates) return error.SkipZigTest;
     var h: Headless = undefined;
     try startHeadless(&h, .{});
     defer h.deinit();
