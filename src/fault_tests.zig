@@ -259,3 +259,84 @@ test "fault: spawn fails with SystemResources when armed and otherwise starts th
     const after = try fault.spawn(.{}, noop, .{});
     after.join();
 }
+
+const canary_len = 16 * 1024;
+
+/// Fills a large stack array with a pattern so it covers the frames a returned helper used, runs `fire` (which completes or aborts the pending request) and reports whether any byte changed.
+noinline fn stackSurvivesLateCallback(ctx: anytype, comptime fire: fn (@TypeOf(ctx)) void) bool {
+    var canary: [canary_len]u8 = undefined;
+    @memset(&canary, 0xAB);
+    std.mem.doNotOptimizeAway(&canary);
+    fire(ctx);
+    std.mem.doNotOptimizeAway(&canary);
+    for (canary) |b| if (b != 0xAB) return false;
+    return true;
+}
+
+fn timedOutMap(b: gpu.Buffer, d: gpu.Device) !void {
+    fault.limitSpins(50);
+    fault.stallNext();
+    try t.expectError(error.Timeout, b.mapBlocking(d, .{ .read = true }, 0, 16));
+}
+
+test "fault: a timed-out blocking map does not write into the dead frame when it completes or aborts later" {
+    fault.reset();
+    defer fault.reset();
+    var h: Headless = undefined;
+    try h.init(.{});
+    defer h.deinit();
+    const Fire = struct {
+        fn complete(d: gpu.Device) void {
+            _ = d.poll(true);
+        }
+        fn abort(b: gpu.Buffer) void {
+            b.unmap();
+        }
+    };
+    const b = try h.device.createBuffer(.{ .size = 16, .usage = .{ .map_read = true, .copy_dst = true } });
+    defer b.deinit();
+    try timedOutMap(b, h.device);
+    try t.expect(stackSurvivesLateCallback(h.device, Fire.complete));
+    b.unmap();
+    fault.reset();
+    try timedOutMap(b, h.device);
+    try t.expect(stackSurvivesLateCallback(b, Fire.abort));
+    _ = h.device.poll(true);
+    fault.reset();
+    try b.mapBlocking(h.device, .{ .read = true }, 0, 16);
+    b.unmap();
+}
+
+fn timedOutAdapter(i: gpu.Instance) !void {
+    fault.limitSpins(50);
+    fault.stallNext();
+    try t.expectError(error.Timeout, i.requestAdapter(.{ .force_fallback_adapter = true }));
+}
+
+fn timedOutDevice(a: gpu.Adapter, i: gpu.Instance) !void {
+    fault.limitSpins(50);
+    fault.stallNext();
+    try t.expectError(error.Timeout, a.requestDevice(i, .{}));
+}
+
+test "fault: a timed-out adapter or device request does not write into the dead frame when it completes later" {
+    fault.reset();
+    defer fault.reset();
+    const i = try inst();
+    defer i.deinit();
+    const Fire = struct {
+        fn pump(inst_: gpu.Instance) void {
+            inst_.processEvents();
+        }
+    };
+    try timedOutAdapter(i);
+    try t.expect(stackSurvivesLateCallback(i, Fire.pump));
+    fault.reset();
+    const a = try i.requestAdapter(.{ .force_fallback_adapter = true });
+    defer a.deinit();
+    try timedOutDevice(a, i);
+    try t.expect(stackSurvivesLateCallback(i, Fire.pump));
+    fault.reset();
+    const d = try a.requestDevice(i, .{});
+    d.deinit();
+}
