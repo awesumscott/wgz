@@ -27,7 +27,7 @@ pub fn build(b: *std.Build) !void {
     // Dev-only steps: skip when consumed as a dependency.
     if (b.pkg_hash.len != 0) return;
 
-    const run_tests = b.addRunArtifact(b.addTest(.{ .root_module = m }));
+    const run_tests = b.addRunArtifact(testExe(b, m, impl));
     const test_step = b.step("test", "Run unit and headless GPU tests on the build target");
     test_step.dependOn(&run_tests.step);
     const check_enums = try addTools(b, test_step);
@@ -35,6 +35,7 @@ pub fn build(b: *std.Build) !void {
     // The port's own tests (export types against the header, stub message) run on every `zig build test`, whatever -Dgpu-impl is.
     const c_mod = m.import_table.get("c").?;
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = createPort(b, target, optimize, c_mod) })).step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = hostTool(b, "src/port/skips.zig", &.{}) })).step);
 
     addCoverageStep(b, try createWgz(b, target, .debug, ndk, impl), null);
 
@@ -59,7 +60,7 @@ pub fn build(b: *std.Build) !void {
     const win_target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .windows, .abi = .gnu });
     {
         const wm = try createWgz(b, win_target, optimize, ndk, impl);
-        const run_win = b.addRunArtifact(b.addTest(.{ .root_module = wm }));
+        const run_win = b.addRunArtifact(testExe(b, wm, impl));
         b.step("test-windows", "Cross-compile the tests for x86_64-windows and run them via WSL interop").dependOn(&run_win.step);
 
         // Interactive Win32 demo: `zig build demo-win32 -- [seconds] [--inject]`.
@@ -77,13 +78,18 @@ pub fn build(b: *std.Build) !void {
         b.step("demo-win32", "Run the Win32 window demo (x86_64-windows via WSL interop)").dependOn(&run_demo.step);
     }
 
-    // `port-link`: the test exe linked against the Zig port (host and Windows), compiled but never run: its first GPU call
-    // would panic. Part of `test` so a missing or mistyped export fails the fast loop.
-    const port_link = b.step("port-link", "Link the test exe against the Zig webgpu.h port for the host and x86_64-windows (not run)");
-    for ([_]std.Build.ResolvedTarget{ target, win_target }) |t| {
-        const pm = try createWgz(b, t, optimize, ndk, .port);
-        port_link.dependOn(&b.addTest(.{ .root_module = pm }).step);
+    // The test exe built against the Zig port. Host: run (`port-test`, and part of `test`, so the skip list stays true and a
+    // missing or mistyped export fails the fast loop; the exe is the one `port-link` linked before, so the run is all it adds).
+    // Windows: only linked here; running it is `test-windows -Dgpu-impl=port`.
+    const port_test = b.step("port-test", "Run the tests against the Zig webgpu.h port on the host; tests it cannot run yet are skipped by name (src/port/skips.zig)");
+    const port_link = b.step("port-link", "Link the test exe against the Zig webgpu.h port for the host (also run, see port-test) and x86_64-windows");
+    if (impl == .port) {
+        port_test.dependOn(&run_tests.step); // already the port
+    } else {
+        port_test.dependOn(&b.addRunArtifact(testExe(b, try createWgz(b, target, optimize, ndk, .port), .port)).step);
     }
+    port_link.dependOn(port_test);
+    port_link.dependOn(&testExe(b, try createWgz(b, win_target, optimize, ndk, .port), .port).step);
     test_step.dependOn(port_link);
 
     // Zig side for wasm32-freestanding: compiles only, no wgpu-native.
@@ -105,6 +111,15 @@ pub fn build(b: *std.Build) !void {
 
         port_link.dependOn(addWebSteps(b, wasm_target, optimize, wm, check_enums));
     }
+}
+
+/// The test exe for `m`. A port build gets `src/port/test_runner.zig`, which skips the tests `src/port/skips.zig` lists and
+/// names any other test that reaches an unimplemented port function, instead of letting the first one panic the whole run.
+fn testExe(b: *std.Build, m: *std.Build.Module, impl: GpuImpl) *std.Build.Step.Compile {
+    return b.addTest(.{
+        .root_module = m,
+        .test_runner = if (impl == .port) .{ .path = b.path("src/port/test_runner.zig"), .mode = .simple } else null,
+    });
 }
 
 /// What implements webgpu.h for native targets.
