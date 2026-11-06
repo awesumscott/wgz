@@ -809,6 +809,50 @@ fn mapThunk(status: c.WGPUMapAsyncStatus, _: c.WGPUStringView, ud1: ?*anyopaque,
     cb(@fromBackingInt(status), ud2);
 }
 
+/// Completion state of a blocking request, shared between the waiting call and the callback.
+/// It is heap-allocated because the callback may fire after the waiter has timed out and returned:
+/// whichever side finishes second frees it, and a result the waiter abandoned is released by the callback.
+fn Pending(comptime T: type) type {
+    return struct {
+        const Self = @This();
+        const waiting = 0;
+        const done = 1;
+        const abandoned = 2;
+
+        result: ?T = null,
+        phase: std.atomic.Value(u8) = .init(waiting),
+
+        fn create() Error!*Self {
+            const self = std.heap.c_allocator.create(Self) catch return error.CreateFailed;
+            self.* = .{};
+            return self;
+        }
+        /// Callback side: publishes `result` (null on failure). Returns true when the waiter had already given up, in which case the state is freed and the caller must release its copy of `result`.
+        fn complete(self: *Self, result: ?T) bool {
+            self.result = result;
+            if (self.phase.swap(done, .acq_rel) == abandoned) {
+                std.heap.c_allocator.destroy(self);
+                return true;
+            }
+            return false;
+        }
+        fn isDone(self: *Self) bool {
+            return self.phase.load(.acquire) == done;
+        }
+        /// Waiter side after `isDone`: takes the result and frees the state.
+        fn take(self: *Self) ?T {
+            const r = self.result;
+            std.heap.c_allocator.destroy(self);
+            return r;
+        }
+        /// Waiter side on timeout: hands the state to the callback. Returns the result if the callback finished in the meantime (the caller then owns and must release it), else null.
+        fn abandon(self: *Self) ?T {
+            if (self.phase.swap(abandoned, .acq_rel) == done) return self.take();
+            return null;
+        }
+    };
+}
+
 // ---------------------------------------------------------------- Instance / Adapter / Device
 
 /// Options for `Instance.requestAdapter`.
@@ -853,8 +897,7 @@ pub const Instance = struct {
     pub fn requestAdapter(self: Instance, opts: RequestAdapterOptions) Error!Adapter {
         if (is_wasm) @compileError("blocking requestAdapter is native-only");
         if (fault.hit(.adapter)) return error.NoAdapter;
-        const State = struct { adapter: c.WGPUAdapter = null, done: bool = false };
-        var state: State = .{};
+        const state = try Pending(NonNull(c.WGPUAdapter)).create();
         const ro: c.WGPURequestAdapterOptions = .{
             .powerPreference = @backingInt(opts.power_preference),
             .forceFallbackAdapter = flag(opts.force_fallback_adapter),
@@ -862,19 +905,22 @@ pub const Instance = struct {
         };
         const thunk = struct {
             fn f(status: c.WGPURequestAdapterStatus, adapter: c.WGPUAdapter, _: c.WGPUStringView, ud1: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
-                const s: *State = @ptrCast(@alignCast(ud1.?));
-                if (status == c.WGPURequestAdapterStatus_Success) s.adapter = adapter;
-                s.done = true;
+                const s: *Pending(NonNull(c.WGPUAdapter)) = @ptrCast(@alignCast(ud1.?));
+                const got = if (status == c.WGPURequestAdapterStatus_Success) adapter else null;
+                if (s.complete(got) and got != null) c.wgpuAdapterRelease(got);
             }
         }.f;
-        _ = c.wgpuInstanceRequestAdapter(self.handle, &ro, .{ .mode = c.WGPUCallbackMode_AllowProcessEvents, .callback = thunk, .userdata1 = &state });
+        _ = c.wgpuInstanceRequestAdapter(self.handle, &ro, .{ .mode = c.WGPUCallbackMode_AllowProcessEvents, .callback = thunk, .userdata1 = state });
         const stalled = fault.stall();
         var spins: usize = 0;
-        while (!state.done or stalled) : (spins += 1) {
-            if (spins > fault.spinLimit(10_000_000)) return error.Timeout;
-            self.processEvents();
+        while (!state.isDone() or stalled) : (spins += 1) {
+            if (spins > fault.spinLimit(10_000_000)) {
+                if (state.abandon()) |late| c.wgpuAdapterRelease(late);
+                return error.Timeout;
+            }
+            if (!stalled) self.processEvents();
         }
-        const h = state.adapter orelse return error.NoAdapter;
+        const h = state.take() orelse return error.NoAdapter;
         fault.made();
         return .{ .handle = h };
     }
@@ -915,8 +961,7 @@ pub const Adapter = struct {
     pub fn requestDevice(self: Adapter, instance: Instance, opts: DeviceOptions) Error!Device {
         if (is_wasm) @compileError("blocking requestDevice is native-only");
         if (fault.hit(.device)) return error.NoDevice;
-        const State = struct { device: c.WGPUDevice = null, done: bool = false };
-        var state: State = .{};
+        const state = try Pending(NonNull(c.WGPUDevice)).create();
         var feats: [32]c.WGPUFeatureName = undefined;
         var nf: usize = 0;
         for (opts.required_features) |f| if (nf < feats.len) {
@@ -936,19 +981,22 @@ pub const Adapter = struct {
         };
         const thunk = struct {
             fn f(status: c.WGPURequestDeviceStatus, device: c.WGPUDevice, _: c.WGPUStringView, ud1: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
-                const s: *State = @ptrCast(@alignCast(ud1.?));
-                if (status == c.WGPURequestDeviceStatus_Success) s.device = device;
-                s.done = true;
+                const s: *Pending(NonNull(c.WGPUDevice)) = @ptrCast(@alignCast(ud1.?));
+                const got = if (status == c.WGPURequestDeviceStatus_Success) device else null;
+                if (s.complete(got) and got != null) c.wgpuDeviceRelease(got);
             }
         }.f;
-        _ = c.wgpuAdapterRequestDevice(self.handle, &dd, .{ .mode = c.WGPUCallbackMode_AllowProcessEvents, .callback = thunk, .userdata1 = &state });
+        _ = c.wgpuAdapterRequestDevice(self.handle, &dd, .{ .mode = c.WGPUCallbackMode_AllowProcessEvents, .callback = thunk, .userdata1 = state });
         const stalled = fault.stall();
         var spins: usize = 0;
-        while (!state.done or stalled) : (spins += 1) {
-            if (spins > fault.spinLimit(10_000_000)) return error.Timeout;
-            instance.processEvents();
+        while (!state.isDone() or stalled) : (spins += 1) {
+            if (spins > fault.spinLimit(10_000_000)) {
+                if (state.abandon()) |late| c.wgpuDeviceRelease(late);
+                return error.Timeout;
+            }
+            if (!stalled) instance.processEvents();
         }
-        const h = state.device orelse return error.NoDevice;
+        const h = state.take() orelse return error.NoDevice;
         fault.made();
         return .{ .handle = h };
     }
@@ -1173,22 +1221,24 @@ pub const Buffer = struct {
     /// Blocking map (native only): maps then polls `device` until done.
     pub fn mapBlocking(self: Buffer, device: Device, mode: MapMode, offset: usize, len: usize) Error!void {
         if (is_wasm) @compileError("mapBlocking is native-only");
-        const State = struct { status: ?MapStatus = null };
-        var state: State = .{};
+        const state = try Pending(MapStatus).create();
         const cb = struct {
             fn f(status: MapStatus, ctx: ?*anyopaque) void {
-                const s: *State = @ptrCast(@alignCast(ctx.?));
-                s.status = status;
+                const s: *Pending(MapStatus) = @ptrCast(@alignCast(ctx.?));
+                _ = s.complete(status);
             }
         }.f;
-        self.mapAsync(mode, offset, len, cb, &state);
+        self.mapAsync(mode, offset, len, cb, state);
         const stalled = fault.stall();
         var spins: usize = 0;
-        while (state.status == null or stalled) : (spins += 1) {
-            if (spins > fault.spinLimit(100_000)) return error.Timeout;
-            _ = device.poll(true);
+        while (!state.isDone() or stalled) : (spins += 1) {
+            if (spins > fault.spinLimit(100_000)) {
+                _ = state.abandon();
+                return error.Timeout;
+            }
+            if (!stalled) _ = device.poll(true);
         }
-        if (state.status.? != .success) return error.MapFailed;
+        if (state.take().? != .success) return error.MapFailed;
     }
     /// The mapped bytes as `[]const T` (after a successful map).
     pub fn mappedRange(self: Buffer, comptime T: type, offset: usize, count: usize) ?[]const T {

@@ -184,3 +184,7 @@
 {"op":"in","task":"01M6SD4BEKKQNCHM4S72G1JP99","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":14,"ts":1794001481182}
 {"op":"dep","from":"01M6SABC1Z75G57KFF5JC38FSA","to":"01M6SD4BDQ7MNWYHRQE794VGHJ","ts":1794001484856}
 {"op":"setState","id":"01M6SD4BDQ7MNWYHRQE794VGHJ","state":"leased","holder":"mapblocking-worktree","ts":1794001521406}
+{"op":"setState","id":"01M6SBHD7XVPH8QVGG903MD0QK","state":"done","ts":1794002553389}
+{"op":"setState","id":"01M6SBHJG886QDHGHTCYG3CY53","state":"leased","holder":"wgsl-slice3-worktree","ts":1794002553414}
+{"op":"appendBody","id":"01M6SBHJG886QDHGHTCYG3CY53","text":"2026-11-06, from slice 2 (d8f89b4): check every parse-error wording the parser invented against Tint (list in that commit's report: the 'expected X for USE' family, 'unable to parse ...', attribute errors, and the made-up ones such as 'invalid left side of assignment', 'structures must have at least one member'); and stop src/port/wgsl/corpus/web_demo.wgsl drifting from the shader in web/demo/main.zig, which nothing checks today.","ts":1794002553440}
+{"op":"setState","id":"01M6SD4BDQ7MNWYHRQE794VGHJ","state":"done","ts":1794003890095}

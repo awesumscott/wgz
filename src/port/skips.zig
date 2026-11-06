@@ -92,6 +92,7 @@ pub const entries: []const Entry = &.{
     .{ .name = "fault_tests.test.fault: Headless readback helpers fail cleanly at each creation and still read afterwards", .reason = slice_c1 },
     .{ .name = "fault_tests.test.fault: GpuTimer.init fails at every creation without keeping anything, and then succeeds", .reason = slice_c5 },
     .{ .name = "fault_tests.test.fault: a blocking map whose callback never fires times out and the buffer maps once it fires", .reason = slice_a2 },
+    .{ .name = "fault_tests.test.fault: a timed-out blocking map does not write into the dead frame when it completes or aborts later", .reason = slice_a2 },
     .{ .name = "gpu_tests.test.compute: storage buffer round trip on Vulkan (Windows only; the default there is D3D12)", .reason = slice_b },
     .{ .name = "acid_tests.test.acid scenes match the references on Vulkan (Windows only; the default there is D3D12)", .reason = slice_c4 },
     // Windows-only tests: a window surface needs the surfaces slice.
