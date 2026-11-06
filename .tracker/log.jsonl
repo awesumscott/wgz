@@ -183,3 +183,4 @@
 {"op":"decisionDeclare","id":"01M6SD4BEKKQNCHM4S72G1JP99","declared":true,"ts":1794001481177}
 {"op":"in","task":"01M6SD4BEKKQNCHM4S72G1JP99","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":14,"ts":1794001481182}
 {"op":"dep","from":"01M6SABC1Z75G57KFF5JC38FSA","to":"01M6SD4BDQ7MNWYHRQE794VGHJ","ts":1794001484856}
+{"op":"setState","id":"01M6SD4BDQ7MNWYHRQE794VGHJ","state":"leased","holder":"mapblocking-worktree","ts":1794001521406}
