@@ -196,3 +196,4 @@
 {"op":"setState","id":"01M6SBHJG886QDHGHTCYG3CY53","state":"done","ts":1794006698806}
 {"op":"setState","id":"01M6SBHQDQNAVVEJAVFDXW6XB7","state":"leased","holder":"wgsl-slice4-worktree","ts":1794006698851}
 {"op":"appendBody","id":"01M6SBJ8QJ60GK42FJ61WZH042","text":"2026-11-06, from slice 3 (d963e97): Tint validates @builtin and @interpolate enumerant names at parse time, we leave them to this slice; @builtin(position, <depth mode>) is rejected even for valid depth modes because the AST has no slot for it — check both oracles and accept if they do.","ts":1794006699000}
+{"op":"setState","id":"01M6SC34MPE38651CGE882JV68","state":"done","ts":1794007289109}
