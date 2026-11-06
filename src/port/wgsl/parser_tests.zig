@@ -1,37 +1,12 @@
-//! Parser tests: round trips over synthetic files that cover every grammar production, tree shapes, and the parse errors.
+//! Parser tests: round trips over synthetic files that cover every grammar production, and tree shapes.
 const std = @import("std");
 const parser = @import("parser.zig");
 const source = @import("source.zig");
 const diag = @import("diag.zig");
+const harness = @import("harness_tests.zig");
 
-/// Parses `text` (which must parse), renders it, parses the output and checks the trees are identical and that
-/// rendering is a fixed point. Returns the canonical text, allocated from `gpa` (an arena).
-pub fn expectRoundTrip(gpa: std.mem.Allocator, text: []const u8) ![]const u8 {
-    const first = try parser.parse(gpa, text);
-    if (first.diagnostic) |d| {
-        const lc = source.lineCol(text, d.span.start);
-        std.debug.print("unexpected error {d}:{d} '{s}'\n", .{ lc.line, lc.col, d.message });
-        return error.TestUnexpectedResult;
-    }
-    var out: std.Io.Writer.Allocating = .init(gpa);
-    try first.ast.render(&out.writer);
-    const canonical = out.written();
-    const second = try parser.parse(gpa, canonical);
-    if (second.diagnostic) |d| {
-        const lc = source.lineCol(canonical, d.span.start);
-        std.debug.print("rendered text does not parse: {d}:{d} '{s}'\n{s}\n", .{ lc.line, lc.col, d.message, canonical });
-        return error.TestUnexpectedResult;
-    }
-    var d1: std.Io.Writer.Allocating = .init(gpa);
-    var d2: std.Io.Writer.Allocating = .init(gpa);
-    try first.ast.dump(&d1.writer);
-    try second.ast.dump(&d2.writer);
-    try std.testing.expectEqualStrings(d1.written(), d2.written());
-    var again: std.Io.Writer.Allocating = .init(gpa);
-    try second.ast.render(&again.writer);
-    try std.testing.expectEqualStrings(canonical, again.written());
-    return canonical;
-}
+/// See `harness_tests.zig`.
+pub const expectRoundTrip = harness.expectRoundTrip;
 
 fn roundTrip(text: []const u8) !void {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -150,8 +125,7 @@ test "functions and attributes" {
         \\@compute @workgroup_size(N * 2) fn c4() {}
         \\@diagnostic(off, derivative_uniformity) fn d1() {}
         \\@diagnostic(error, a.b) fn d2() {}
-        \\@custom_attr @custom_args(1, a + b, vec2f(0.0)) @no_args() fn c5() {}
-        \\@const fn k() -> i32 { return 1i; }
+        \\@id(1) @size(a + b) @align(vec2f(0.0)) fn c5() {}
         \\@subgroup_size(8) fn sg() {}
         \\fn body_attrs() @diagnostic(off, x) { }
         \\fn ret_attrs() -> @location(0) f32 @diagnostic(off, x) { return 1.0; }
@@ -184,8 +158,8 @@ test "statements" {
         \\    @diagnostic(off, derivative_uniformity) { }
         \\    if (x > 0.0) { return 1.0; } else if x < 0.0 { return 2.0; } else { return 3.0; }
         \\    if x == 1.0 {}
-        \\    @diagnostic(warning, foo) if x == 1.0 { } else @bar { }
-        \\    if (a) @baz { }
+        \\    @diagnostic(warning, foo) if x == 1.0 { } else @size(2) { }
+        \\    if (a) @size(3) { }
         \\    for (var i = 0u; i < n; i++) { continue; }
         \\    for (;;) { break; }
         \\    for (var j = 0; j < 3; j = j + 1) {}
@@ -193,17 +167,17 @@ test "statements" {
         \\    for (let k = 1; k < 2; k += 1) {}
         \\    for (const q = 1; ; ) {}
         \\    for (foo(); ; ) {}
-        \\    @attr for (_ = 0; ; z--) {}
+        \\    @id(1) for (_ = 0; ; z--) {}
         \\    while x < 10.0 { x += 1.0; }
         \\    while (true) { break; }
-        \\    @attr while true @inner { }
+        \\    @id(1) while true @size(4) { }
         \\    loop { x += 1.0; if x > 5.0 { break; } continuing { x -= 0.5; break if x < 0.0; } }
         \\    loop { continuing { } }
         \\    loop { continuing { break if true; } }
         \\    loop { }
-        \\    @a loop @b { continuing @c { x++; } }
+        \\    @binding(1) loop @group(2) { continuing @align(3) { x++; } }
         \\    switch z { case 1, 2: { } case 3 { } case 4, default: { } default { } }
-        \\    switch (z) @attr { default: {} case 5, { } case 6: @x { } }
+        \\    switch (z) @id(1) { default: {} case 5, { } case 6: @size(5) { } }
         \\    switch z { default: { break; } }
         \\    discard;
         \\    const_assert true;
@@ -367,111 +341,8 @@ test "a later phase's constructs are in the tree, not errors" {
     try roundTrip("enable f16; override o: f16 = 1h; alias A = array<f16, 2>; fn f() { switch 1 { default {} } loop { break; } while true {} }");
 }
 
-test "parse errors: the common faults, in Tint's words" {
-    try expectError("fn f() {\n    let x = 1\n¶}\n", "expected ';' for variable declaration");
-    try expectError("fn f() {\n    var x = 1\n¶}\n", "expected ';' for variable declaration");
-    try expectError("fn f() {\n    return 1\n¶}\n", "expected ';' for return statement");
-    try expectError("fn f() {\n    x = 1\n¶}\n", "expected ';' for assignment statement");
-    try expectError("fn f() {\n    g(1)\n¶}\n", "expected ';' for function call");
-    try expectError("fn f() {\n    break\n¶}\n", "expected ';' for break statement");
-    try expectError("fn f() {\n    continue\n¶}\n", "expected ';' for continue statement");
-    try expectError("fn f() {\n    discard\n¶}\n", "expected ';' for discard statement");
-    try expectError("const x = 1\n¶", "expected ';' for 'const' declaration");
-    try expectError("override x = 1\n¶", "expected ';' for 'override' declaration");
-    try expectError("var<private> x = 1\n¶", "expected ';' for variable declaration");
-    try expectError("alias A = u32\n¶", "expected ';' for alias declaration");
-    try expectError("fn f() {\n    g(1, 2¶;\n}\n", "expected ')' for function call");
-    try expectError("fn f() {\n    let x = (1 + 2¶;\n}\n", "expected ')' for expression");
-    try expectError("fn f(a: f32 ¶{\n}\n", "expected ')' for function declaration");
-    try expectError("fn f() {\n    let x = a[1¶;\n}\n", "expected ']' for array accessor");
-    try expectError("fn f() {\n    let x = 1;\n¶", "expected '}' for function body");
-    try expectError("fn f() {\n    if (a) {\n    let x = 1;\n}\n¶", "expected '}' for function body");
-    try expectError("fn f() {\n    { let x = 1;\n}¶", "expected '}' for function body");
-    try expectError("fn f() {\n    loop { break;\n¶", "expected '}' for loop");
-    try expectError("struct S { a: f32 ¶b: f32 }", "expected '}' for struct declaration");
-    try expectError("fn f() ¶let x = 1;", "expected '{' for function body");
-    try expectError("fn f() { if (a) ¶return; }", "expected '{' for block statement");
-    try expectError("fn f() {\n    let x = 1 + ¶;\n}\n", "unable to parse right side of + expression");
-    try expectError("const x = 1 - ¶);", "unable to parse right side of - expression");
-    try expectError("const x = a << ¶;", "unable to parse right side of << expression");
-    try expectError("const x = a && ¶;", "unable to parse right side of && expression");
-    try expectError("const x = a < ¶;", "unable to parse right side of < expression");
-    try expectError("const x = a & ¶;", "unable to parse right side of & expression");
-    try expectError("const x = a * ¶;", "unable to parse right side of * expression");
-    try expectError("const x = -¶;", "unable to parse right side of - expression");
-    try expectError("const x = !¶;", "unable to parse right side of ! expression");
-    try expectError("fn f() { x = ¶; }", "unable to parse right side of assignment");
-    try expectError("fn f() { x += ¶; }", "unable to parse right side of assignment");
-    try expectError("fn f() { _ = ¶; }", "unable to parse right side of assignment");
-    try expectError("@group ¶var<uniform> u: S;", "expected '(' for group attribute");
-    try expectError("@location ¶fn f() {}", "expected '(' for location attribute");
-    try expectError("@builtin\n¶fn f() {}", "expected '(' for builtin attribute");
-    try expectError("@workgroup_size ¶fn f() {}", "expected '(' for workgroup_size attribute");
-    try expectError("@location(¶) var x: f32;", "expected expression for location attribute");
-    try expectError("@workgroup_size(¶) fn f() {}", "expected expression for workgroup_size attribute");
-    try expectError("@builtin(¶) var x: f32;", "expected identifier for builtin attribute");
-    try expectError("@builtin(¶1) var x: f32;", "expected identifier for builtin attribute");
-    try expectError("@location(1 ¶2) var x: f32;", "expected ')' for location attribute");
-    try expectError("@location(1, ¶2) var x: f32;", "expected ')' for location attribute");
-    try expectError("@workgroup_size(1, 2, 3, ¶4) fn f() {}", "expected ')' for workgroup_size attribute");
-    try expectError("@interpolate(a, b, ¶c) fn f() {}", "expected ')' for interpolate attribute");
-    try expectError("@diagnostic ¶fn f() {}", "expected '(' for diagnostic attribute");
-    try expectError("@diagnostic(off ¶) fn f() {}", "expected ',' for diagnostic attribute");
-    try expectError("@¶1 fn f() {}", "expected attribute name after '@'");
-    try expectError("fn ¶() {}", "expected identifier for function declaration");
-    try expectError("fn f(¶1: f32) {}", "expected identifier for parameter");
-    try expectError("fn f(a ¶f32) {}", "expected ':' for parameter");
-    try expectError("fn f(a: ¶1) {}", "invalid type for function parameter");
-    try expectError("struct S { a: ¶; }", "invalid type for struct member");
-    try expectError("struct ¶{ a: f32 }", "expected identifier for struct declaration");
-    try expectError("struct S ¶a: f32 }", "expected '{' for struct declaration");
-    try expectError("struct S { ¶}", "structures must have at least one member");
-    try expectError("struct S { a ¶f32 }", "expected ':' for struct member");
-    try expectError("fn f() { let ¶= 1; }", "expected identifier for 'let' declaration");
-    try expectError("fn f() { let x ¶; }", "expected '=' for 'let' declaration");
-    try expectError("fn f() { let x = ¶; }", "missing initializer for 'let' declaration");
-    try expectError("fn f() { var x = ¶; }", "missing initializer for variable declaration");
-    try expectError("fn f() { var x: ¶= 1; }", "invalid type for variable declaration");
-    try expectError("const ¶= 1;", "expected identifier for 'const' declaration");
-    try expectError("fn f() { if ¶{} }", "unable to parse condition expression");
-    try expectError("fn f() { while ¶{} }", "unable to parse condition expression");
-    try expectError("fn f() { switch ¶{} }", "unable to parse selector expression");
-    try expectError("fn f() { switch 1 { case ¶{} } }", "expected case selector");
-    try expectError("fn f() { switch 1 { ¶x } }", "expected '}' for switch statement");
-    try expectError("fn f() { let x = a[¶]; }", "unable to parse expression inside []");
-    try expectError("fn f() { let x = (¶); }", "unable to parse expression inside ()");
-    try expectError("fn f() { let x = a.¶; }", "expected identifier for member accessor");
-    try expectError("fn f() { for (¶{}) {} }", "expected ';' for initializer in for loop");
-    try expectError("fn f() { for (;¶) {} }", "expected ';' for condition in for loop");
-    try expectError("fn f() { for (;; ¶{}) {} }", "expected ')' for for loop");
-    try expectError("fn f() { for (;; ¶}", "expected ')' for for loop");
-    try expectError("fn f() { for (; ¶@; ) {} }", "unable to parse condition expression");
-    try expectError("fn f() { for (;; i++ ¶{} }", "expected ')' for for loop");
-    try expectError("fn f() { @a ¶let x = 1; }", "expected 'if', 'for', 'while', 'loop', 'switch' or '{' after attributes");
-    try expectError("fn f() { x ¶y; }", "expected '=' for assignment");
-    try expectError("fn f() { (a + b) ¶= 1; }", "invalid left side of assignment");
-    try expectError("fn f() { a.b ¶< c++; }", "expected '=' for assignment");
-    try expectError("fn f() { (a + b) ¶++; }", "invalid left side of assignment");
-    try expectError("fn f() { loop { continuing { break if ¶; } } }", "unable to parse condition expression");
-    try expectError("fn f() { loop { continuing { break if true ¶} } }", "expected ';' for break-if statement");
-    try expectError("fn f() { loop { continuing { } ¶x } }", "expected '}' for loop");
-    try expectError("const_assert ¶;", "unable to parse condition expression");
-    try expectError("const_assert true¶", "expected ';' for const assertion");
-    try expectError("enable ¶;", "expected identifier for enable directive");
-    try expectError("requires a ¶b;", "expected ';' for requires directive");
-    try expectError("diagnostic(off, ¶);", "expected identifier for diagnostic rule");
-    try expectError("diagnostic(off, a.¶);", "expected identifier for diagnostic rule");
-    try expectError("diagnostic(off, a) ¶fn f() {}", "expected ';' for diagnostic directive");
-    try expectError("alias ¶= u32;", "expected identifier for alias declaration");
-    try expectError("@group(0) ¶struct S { a: f32 }", "expected declaration after attributes");
-    try expectError("fn f() {}\n¶enable f16;", "'enable' directives must come before all declarations");
-    try expectError("fn f() {}\n¶requires a;", "'requires' directives must come before all declarations");
-    try expectError("fn f() {}\n¶diagnostic(off, a);", "'diagnostic' directives must come before all declarations");
-    try expectError("¶let x = 1;", "statement found outside of function body");
-    try expectError("¶x = 1;", "statement found outside of function body");
-    try expectError("¶}", "unexpected token");
-    try expectError("fn f() -> ¶{ }", "invalid type for function return type");
-}
+// The parse errors themselves (each message and position, measured on Tint) are the cases in `cases/parse/`, run by
+// `case_tests.zig`: one file per fault, checked against Tint by `zig build wgsl-oracle`.
 
 test "the first error stops the parse" {
     try expectError("fn f() { let x = 1 + ¶; let y = ; }", "unable to parse right side of + expression");
@@ -500,9 +371,9 @@ test "nesting is limited, not recursed without bound" {
     defer arena.deinit();
     const gpa = arena.allocator();
     const deep_expr = try std.mem.concat(gpa, u8, &.{ "const x = ", rep(200, "("), "1", rep(200, ")"), ";" });
-    try std.testing.expectEqualStrings("maximum parser recursion depth reached", (try parser.parse(gpa, deep_expr)).diagnostic.?.message);
+    try std.testing.expectEqualStrings("maximum parser recursive depth reached", (try parser.parse(gpa, deep_expr)).diagnostic.?.message);
     const deep_stmt = try std.mem.concat(gpa, u8, &.{ "fn f() ", rep(200, "{"), rep(200, "}") });
-    try std.testing.expectEqualStrings("maximum parser recursion depth reached", (try parser.parse(gpa, deep_stmt)).diagnostic.?.message);
+    try std.testing.expectEqualStrings("maximum parser recursive depth reached", (try parser.parse(gpa, deep_stmt)).diagnostic.?.message);
     const ok = try std.mem.concat(gpa, u8, &.{ "const x = ", rep(100, "("), "1", rep(100, ")"), ";" });
     try std.testing.expect((try parser.parse(gpa, ok)).diagnostic == null);
 }
@@ -513,12 +384,12 @@ test "lexical errors are reported when the parse reaches them" {
     const gpa = arena.allocator();
     // The lexer's error, though the tokens before it are a truncated function.
     const lex_err = (try parser.parse(gpa, "fn f() { let x = 1e; }")).diagnostic.?;
-    try std.testing.expectEqualStrings("malformed floating point exponent", lex_err.message);
+    try std.testing.expectEqualStrings("incomplete exponent for floating point literal: 1e", lex_err.message);
     // A parse error before the lexical one wins.
     try expectError("fn f() { let x = 1 + ¶; let y = 1e; }", "unable to parse right side of + expression");
     // A lexically bad tail after a complete module is still an error.
     const tail = (try parser.parse(gpa, "fn f() {} #")).diagnostic.?;
-    try std.testing.expectEqualStrings("invalid character '#'", tail.message);
+    try std.testing.expectEqualStrings("invalid character found", tail.message);
 }
 
 test "a parse error renders like Tint" {
