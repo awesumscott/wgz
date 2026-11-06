@@ -335,7 +335,7 @@ test "fault: a timed-out adapter or device request does not write into the dead 
     try timedOutAdapter(i);
     try t.expect(stackSurvivesLateCallback(i, Fire.pump));
     fault.reset();
-    const a = try i.requestAdapter(.{ .force_fallback_adapter = true });
+    const a = try i.requestAdapter(.{ .force_fallback_adapter = builtin.target.os.tag == .linux });
     defer a.deinit();
     try timedOutDevice(a, i);
     try t.expect(stackSurvivesLateCallback(i, Fire.pump));
