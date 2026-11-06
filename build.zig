@@ -35,7 +35,8 @@ pub fn build(b: *std.Build) !void {
     const test_step = b.step("test", "Run unit and headless GPU tests on the build target");
     test_step.dependOn(&run_tests.step);
     const check_enums = try addTools(b, test_step);
-    try addWgsl(b, test_step, target, m);
+    // naga is wgpu-native's compiler, so its oracle tool links wgpu-native whatever `-Dgpu-impl` says.
+    try addWgsl(b, test_step, target, if (impl == .wgpu_native) m else try createWgz(b, target, optimize, ndk, .wgpu_native, validation));
 
     // The port's own tests (export types against the header, the Vulkan-free cores) run on every `zig build test`, whatever -Dgpu-impl is.
     const port_unit = b.step("port-unit", "Run the port's own unit tests (Vulkan-free cores, the fake driver and, if present, the system loader)");
