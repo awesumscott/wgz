@@ -1,10 +1,10 @@
 {
 	"coverage": {
-		"percent": 99.9,
-		"covered": 1922,
-		"total": 1924,
+		"percent": 99.95,
+		"covered": 3692,
+		"total": 3694,
 		"tests": {
-			"passed": 78,
+			"passed": 142,
 			"skipped": 3,
 			"failed": 0
 		},
@@ -17,8 +17,17 @@
 			"gpu_timer.zig": 100.0,
 			"headless.zig": 100.0,
 			"input.zig": 100.0,
+			"input_queue.zig": 100.0,
 			"origin.zig": 100.0,
 			"png.zig": 100.0,
+			"port/wgsl/ast.zig": 100.0,
+			"port/wgsl/ast_render.zig": 100.0,
+			"port/wgsl/diag.zig": 100.0,
+			"port/wgsl/lexer.zig": 100.0,
+			"port/wgsl/parser.zig": 100.0,
+			"port/wgsl/source.zig": 100.0,
+			"port/wgsl/templates.zig": 100.0,
+			"port/wgsl/wgsl.zig": 100.0,
 			"sync.zig": 100.0,
 			"tick.zig": 100.0,
 			"wgz.zig": 100.0
@@ -27,8 +36,12 @@
 			"acid_baseline.zig",
 			"android.zig",
 			"demo_win32.zig",
+			"port/port.zig",
+			"port/skips.zig",
+			"port/test_runner.zig",
 			"surface.zig",
 			"surface_win32.zig",
+			"touch_inject_win32.zig",
 			"wasm_check.zig",
 			"web/api_coverage.zig",
 			"web/web.zig"
