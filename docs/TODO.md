@@ -56,29 +56,35 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [c] `01M6SC34M` (seq 5) Vulkan backend: instance, adapter, device, queue, buffers, mapping, event and error model (no shaders) (docs/design/zig-webgpu-port.md#Backends)
+- [c] `01M6SC34M` (seq 5) Vulkan slice a1: instance, adapter, device, queue, events, errors, build wiring (port imported into wgz, headers from source) (docs/design/zig-webgpu-port.md#Backends) (docs/design/vulkan-backend.md)
 
-  <details><summary>Split from the compute task so it can start before the SPIR-V emitter:…</summary>
+  <details><summary>Slice a1 of docs/design/vulkan-backend.md. Clears the skip entries the…</summary>
 
-  Split from the compute task so it can start before the SPIR-V emitter: everything up to and including buffer copies and mapAsync/mapping on lavapipe, the processEvents/poll callback model wgz's blocking requests use, adapter info/limits/features, and the uncaptured-error callback with WebGPU validation for the calls covered. The skip-list entries for those tests come off.
-
-  </details>
-
-- [ ] `01M6SAB01` (seq 6) Vulkan backend: shader modules from SPIR-V, bind groups and layouts, compute pipelines and passes (docs/design/zig-webgpu-port.md#Backends)
-
-  <details><summary>The headless path first: enough for wgz's compute and buffer-readback…</summary>
-
-  The headless path first: enough for wgz's compute and buffer-readback tests on lavapipe. Includes the processEvents/callback model wgz's blocking requests rely on, bind groups and layouts, and the uncaptured-error callback with WebGPU validation for the calls covered.
+  Slice a1 of docs/design/vulkan-backend.md. Clears the skip entries the design lists for a1.
 
   </details>
 
-- [ ] `01M6SAB3E` (seq 7) Vulkan backend: textures, samplers, render pipelines and passes (blend, depth and stencil, MSAA resolve), texture copies (docs/design/zig-webgpu-port.md#Backends)
+- [ ] `01M6SAB01` (seq 6) Vulkan slice b: shader modules from SPIR-V, bind groups and layouts, compute (docs/design/zig-webgpu-port.md#Backends) (docs/design/vulkan-backend.md)
+
+  Slice b of docs/design/vulkan-backend.md.
+
+- [ ] `01M6SD35X` (seq 6) Vulkan slice a2: memory sub-allocator, buffers, mapping, writeBuffer, copyBufferToBuffer, submit, poll (docs/design/vulkan-backend.md)
+
+  Slice a2 of docs/design/vulkan-backend.md.
+
+- [ ] `01M6SAB3E` (seq 7) Vulkan backend: textures, samplers, render pipelines and passes (blend, depth and stencil, MSAA resolve), texture copies (docs/design/zig-webgpu-port.md#Backends) (docs/design/vulkan-backend.md)
 
   <details><summary>Whatever the acid scenes (core, blend, formats) and gpu_tests exercise,…</summary>
 
   Whatever the acid scenes (core, blend, formats) and gpu_tests exercise, with texture format support reported per adapter the way wgpu-native reports it (e.g. no r8unorm storage without texture-formats-tier1).
 
+  2026-11-06: split into Vulkan slices c1-c5 (docs/design/vulkan-backend.md); done when they are.
+
   </details>
+
+- [ ] `01M6SD38M` (seq 7) Vulkan slice c1: textures, views, writeTexture, texture copies, clear-only render passes (docs/design/vulkan-backend.md)
+
+  Slice c1 of docs/design/vulkan-backend.md; needs no shaders.
 
 - [ ] `01M6SABBV` (seq 8) First milestone: zig build test passes with the port selected, and the core acid scene matches wgpu-native on lavapipe (docs/design/zig-webgpu-port.md#First milestone)
 
@@ -88,19 +94,39 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M6SABBY` (seq 9) Vulkan backend: surfaces and present (Win32, Android), with frame_loop's pacing and present latency chosen rather than worked around (docs/design/zig-webgpu-port.md#Why)
+- [ ] `01M6SD3B0` (seq 8) Vulkan slice c2: render pipelines and draws (docs/design/vulkan-backend.md)
+
+  Slice c2 of docs/design/vulkan-backend.md.
+
+- [ ] `01M6SABBY` (seq 9) Vulkan slice d: surfaces and present (Win32, Android), frame_loop pacing (docs/design/zig-webgpu-port.md#Why) (docs/design/vulkan-backend.md)
 
   <details><summary>Covers the surface tests and the frame_loop Win32 tests under…</summary>
 
   Covers the surface tests and the frame_loop Win32 tests under test-windows on the real GPU, and the Win32 demo running on the port. Present mode, swapchain image count and acquire behaviour picked for frame_loop's dirty-gated loop.
 
+  2026-11-06: slice d of docs/design/vulkan-backend.md; needs no shaders. FIFO with 2 images, acquire bounded at 100 ms, hidden window -> Timeout.
+
   </details>
 
-- [ ] `01M6SABC1` (seq 10) Driver-level fault injection in the port: real allocation failure, device loss mid-submit, hung fences (docs/design/zig-webgpu-port.md#Why)
+- [ ] `01M6SD3FJ` (seq 9) Vulkan slice c3: depth, stencil, MSAA (docs/design/vulkan-backend.md)
+
+  Slice c3 of docs/design/vulkan-backend.md.
+
+- [ ] `01M6SABC1` (seq 10) Vulkan slice e: driver-level fault injection (docs/design/zig-webgpu-port.md#Why) (docs/design/vulkan-backend.md)
 
   <details><summary>Driven through the same gpu.fault points as the wrapper-level seam, so…</summary>
 
   Driven through the same gpu.fault points as the wrapper-level seam, so fault_tests run against faults raised inside the implementation, not only faked around it.
+
+  2026-11-06: slice e of docs/design/vulkan-backend.md; the acquire/present hooks need slice d (01M6SABBY).
+
+  </details>
+
+- [ ] `01M6SD3J3` (seq 10) Vulkan slice c4: sampling, storage textures, formats, acid scenes (docs/design/vulkan-backend.md)
+
+  <details><summary>Slice c4 of docs/design/vulkan-backend.md. Also needs the emitter's…</summary>
+
+  Slice c4 of docs/design/vulkan-backend.md. Also needs the emitter's route for WGSL that gpu_tests formats at runtime (see 01M6SAAWM).
 
   </details>
 
@@ -112,11 +138,23 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
+- [ ] `01M6SD3FM` (seq 11) Vulkan slice c5: query sets and timestamps (docs/design/vulkan-backend.md)
+
+  Slice c5 of docs/design/vulkan-backend.md.
+
 - [?] `01M6SABMJ` (seq 12) D3D12 backend for the port: how do shaders reach DXIL (DXC at build time, an own emitter, or Vulkan-only on Windows)?
 
   <details><summary>DXIL is LLVM bitcode, in practice produced by Microsoft's DXC. Vulkan…</summary>
 
   DXIL is LLVM bitcode, in practice produced by Microsoft's DXC. Vulkan already runs on Windows GPUs, so a D3D12 backend is only needed where Vulkan drivers are missing or worse. Decide after the first milestone, with real-GPU numbers from test-windows on Vulkan.
+
+  </details>
+
+- [ ] `01M6SD4BD` (seq 12) Buffer.mapBlocking timeout leaves its map callback pointing at a dead stack frame
+
+  <details><summary>Found in the Vulkan backend design (2026-11-06), not port-specific:…</summary>
+
+  Found in the Vulkan backend design (2026-11-06), not port-specific: when mapBlocking really times out it returns while the pending map's callback still holds a pointer to its stack state; a later completion or abort (unmap, release) writes into a dead frame. The existing fault test does not hit it because its map completes. Fix before slice e's hung-fence injection makes real timeouts reachable; a test that times out and then lets the map complete or abort must stay clean.
 
   </details>
 
@@ -128,15 +166,15 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [c] `01M6SBH9M` (seq 31) WGSL slice 1: source, diagnostics, lexer, template discovery (docs/design/wgsl-front-end.md#Slices)
+- [?] `01M6SD4BE` (seq 14) Android device floor for the port: is Vulkan 1.3 acceptable (older devices stay on wgpu-native), or must the port support Vulkan 1.1 drivers too?
 
-  <details><summary>Slice 1 of docs/design/wgsl-front-end.md: byte spans, WGSL line breaks,…</summary>
+  <details><summary>The design requires 1.3 (timeline semaphores, dynamic rendering,…</summary>
 
-  Slice 1 of docs/design/wgsl-front-end.md: byte spans, WGSL line breaks, Tint-style diagnostic rendering, lexer, template discovery.
+  The design requires 1.3 (timeline semaphores, dynamic rendering, synchronization2: one code path; both test devices report 1.4). Supporting 1.1/1.2 Android drivers means a second path: render-pass objects, fences, legacy barriers. wgpu-native stays the default, so a 1.3 floor only limits where the port can replace it.
 
   </details>
 
-- [ ] `01M6SBHD7` (seq 32) WGSL slice 2: parser and AST for the full grammar (docs/design/wgsl-front-end.md#Slices)
+- [c] `01M6SBHD7` (seq 32) WGSL slice 2: parser and AST for the full grammar (docs/design/wgsl-front-end.md#Slices)
 
   <details><summary>Slice 2 of docs/design/wgsl-front-end.md: parse/render round-trip,…</summary>
 

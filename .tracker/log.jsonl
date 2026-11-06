@@ -123,3 +123,63 @@
 {"op":"setState","id":"01M6SC34MPE38651CGE882JV68","state":"leased","holder":"vulkan-device-worktree","ts":1794000399523}
 {"op":"setState","id":"01M6SBH9M714M5006ZDHS0JXGK","state":"done","ts":1794000784550}
 {"op":"setState","id":"01M6SBHD7XVPH8QVGG903MD0QK","state":"leased","holder":"wgsl-slice2-worktree","ts":1794000784585}
+{"op":"setDocPath","doc_id":"vulkan-backend","path":"docs/design/vulkan-backend.md","ts":1794001442697}
+{"op":"setTitle","id":"01M6SC34MPE38651CGE882JV68","title":"Vulkan slice a1: instance, adapter, device, queue, events, errors, build wiring (port imported into wgz, headers from source)","ts":1794001442718}
+{"op":"setBody","id":"01M6SC34MPE38651CGE882JV68","body":"Slice a1 of docs/design/vulkan-backend.md. Clears the skip entries the design lists for a1.","ts":1794001442722}
+{"op":"docref","id":"01M6SC34MPE38651CGE882JV68","doc_id":"vulkan-backend","ts":1794001442725}
+{"op":"add","id":"01M6SD35XQKBB84GK0RAPM96BN","title":"Vulkan slice a2: memory sub-allocator, buffers, mapping, writeBuffer, copyBufferToBuffer, submit, poll","body":"Slice a2 of docs/design/vulkan-backend.md.","tags":[],"short":"01M6SD35X","ts":1794001442743}
+{"op":"in","task":"01M6SD35XQKBB84GK0RAPM96BN","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":6,"ts":1794001442747}
+{"op":"dep","from":"01M6SD35XQKBB84GK0RAPM96BN","to":"01M6SC34MPE38651CGE882JV68","ts":1794001442750}
+{"op":"docref","id":"01M6SD35XQKBB84GK0RAPM96BN","doc_id":"vulkan-backend","ts":1794001442753}
+{"op":"add","id":"01M6SD38M8WYV84F9T2CB7Z8HZ","title":"Vulkan slice c1: textures, views, writeTexture, texture copies, clear-only render passes","body":"Slice c1 of docs/design/vulkan-backend.md; needs no shaders.","tags":[],"short":"01M6SD38M","ts":1794001445512}
+{"op":"in","task":"01M6SD38M8WYV84F9T2CB7Z8HZ","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":7,"ts":1794001445521}
+{"op":"dep","from":"01M6SD38M8WYV84F9T2CB7Z8HZ","to":"01M6SD35XQKBB84GK0RAPM96BN","ts":1794001445525}
+{"op":"docref","id":"01M6SD38M8WYV84F9T2CB7Z8HZ","doc_id":"vulkan-backend","ts":1794001445530}
+{"op":"add","id":"01M6SD3B00JFKKY5CSK6RG6H12","title":"Vulkan slice c2: render pipelines and draws","body":"Slice c2 of docs/design/vulkan-backend.md.","tags":[],"short":"01M6SD3B0","ts":1794001447936}
+{"op":"in","task":"01M6SD3B00JFKKY5CSK6RG6H12","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":8,"ts":1794001447940}
+{"op":"dep","from":"01M6SD3B00JFKKY5CSK6RG6H12","to":"01M6SAB018FZXRMQV3V9TWA6NP","ts":1794001447943}
+{"op":"dep","from":"01M6SD3B00JFKKY5CSK6RG6H12","to":"01M6SD38M8WYV84F9T2CB7Z8HZ","ts":1794001447947}
+{"op":"docref","id":"01M6SD3B00JFKKY5CSK6RG6H12","doc_id":"vulkan-backend","ts":1794001447950}
+{"op":"add","id":"01M6SD3FJRHCGA7PS041CNJQBR","title":"Vulkan slice c3: depth, stencil, MSAA","body":"Slice c3 of docs/design/vulkan-backend.md.","tags":[],"short":"01M6SD3FJ","ts":1794001452632}
+{"op":"in","task":"01M6SD3FJRHCGA7PS041CNJQBR","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":9,"ts":1794001452642}
+{"op":"dep","from":"01M6SD3FJRHCGA7PS041CNJQBR","to":"01M6SD3B00JFKKY5CSK6RG6H12","ts":1794001452647}
+{"op":"docref","id":"01M6SD3FJRHCGA7PS041CNJQBR","doc_id":"vulkan-backend","ts":1794001452652}
+{"op":"add","id":"01M6SD3FM31S9NH5ZDE6FFCY5R","title":"Vulkan slice c5: query sets and timestamps","body":"Slice c5 of docs/design/vulkan-backend.md.","tags":[],"short":"01M6SD3FM","ts":1794001452675}
+{"op":"in","task":"01M6SD3FM31S9NH5ZDE6FFCY5R","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":11,"ts":1794001452681}
+{"op":"dep","from":"01M6SD3FM31S9NH5ZDE6FFCY5R","to":"01M6SD3B00JFKKY5CSK6RG6H12","ts":1794001452685}
+{"op":"docref","id":"01M6SD3FM31S9NH5ZDE6FFCY5R","doc_id":"vulkan-backend","ts":1794001452690}
+{"op":"add","id":"01M6SD3J31PNENTV416BMEXY4S","title":"Vulkan slice c4: sampling, storage textures, formats, acid scenes","body":"Slice c4 of docs/design/vulkan-backend.md. Also needs the emitter's route for WGSL that gpu_tests formats at runtime (see 01M6SAAWM).","tags":[],"short":"01M6SD3J3","ts":1794001455201}
+{"op":"in","task":"01M6SD3J31PNENTV416BMEXY4S","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":10,"ts":1794001455212}
+{"op":"dep","from":"01M6SD3J31PNENTV416BMEXY4S","to":"01M6SD3FJRHCGA7PS041CNJQBR","ts":1794001455217}
+{"op":"docref","id":"01M6SD3J31PNENTV416BMEXY4S","doc_id":"vulkan-backend","ts":1794001455223}
+{"op":"undep","from":"01M6SAB018FZXRMQV3V9TWA6NP","to":"01M6SC34MPE38651CGE882JV68","ts":1794001460493}
+{"op":"undep","from":"01M6SAB018FZXRMQV3V9TWA6NP","to":"01M6SAAPKVZ2RB8BDGWYJYS42V","ts":1794001460504}
+{"op":"undep","from":"01M6SAB018FZXRMQV3V9TWA6NP","to":"01M6SAAWN5EHH4ZRYDEKN6D5A5","ts":1794001460510}
+{"op":"undep","from":"01M6SABBYCNVAJJVKAQR51K671","to":"01M6SAB3EHK5N49V44DYHXWH24","ts":1794001460532}
+{"op":"undep","from":"01M6SABC1Z75G57KFF5JC38FSA","to":"01M6SAB018FZXRMQV3V9TWA6NP","ts":1794001460558}
+{"op":"undep","from":"01M6SAB3EHK5N49V44DYHXWH24","to":"01M6SAB018FZXRMQV3V9TWA6NP","ts":1794001460581}
+{"op":"dep","from":"01M6SAB018FZXRMQV3V9TWA6NP","to":"01M6SD35XQKBB84GK0RAPM96BN","ts":1794001471099}
+{"op":"setTitle","id":"01M6SAB018FZXRMQV3V9TWA6NP","title":"Vulkan slice b: shader modules from SPIR-V, bind groups and layouts, compute","ts":1794001471125}
+{"op":"setBody","id":"01M6SAB018FZXRMQV3V9TWA6NP","body":"Slice b of docs/design/vulkan-backend.md.","ts":1794001471130}
+{"op":"docref","id":"01M6SAB018FZXRMQV3V9TWA6NP","doc_id":"vulkan-backend","ts":1794001471135}
+{"op":"dep","from":"01M6SAB3EHK5N49V44DYHXWH24","to":"01M6SD38M8WYV84F9T2CB7Z8HZ","ts":1794001471158}
+{"op":"dep","from":"01M6SAB3EHK5N49V44DYHXWH24","to":"01M6SD3B00JFKKY5CSK6RG6H12","ts":1794001471163}
+{"op":"dep","from":"01M6SAB3EHK5N49V44DYHXWH24","to":"01M6SD3FJRHCGA7PS041CNJQBR","ts":1794001471168}
+{"op":"dep","from":"01M6SAB3EHK5N49V44DYHXWH24","to":"01M6SD3J31PNENTV416BMEXY4S","ts":1794001471173}
+{"op":"dep","from":"01M6SAB3EHK5N49V44DYHXWH24","to":"01M6SD3FM31S9NH5ZDE6FFCY5R","ts":1794001471178}
+{"op":"appendBody","id":"01M6SAB3EHK5N49V44DYHXWH24","text":"2026-11-06: split into Vulkan slices c1-c5 (docs/design/vulkan-backend.md); done when they are.","ts":1794001471198}
+{"op":"docref","id":"01M6SAB3EHK5N49V44DYHXWH24","doc_id":"vulkan-backend","ts":1794001471203}
+{"op":"dep","from":"01M6SABBYCNVAJJVKAQR51K671","to":"01M6SD38M8WYV84F9T2CB7Z8HZ","ts":1794001471221}
+{"op":"setTitle","id":"01M6SABBYCNVAJJVKAQR51K671","title":"Vulkan slice d: surfaces and present (Win32, Android), frame_loop pacing","ts":1794001471243}
+{"op":"appendBody","id":"01M6SABBYCNVAJJVKAQR51K671","text":"2026-11-06: slice d of docs/design/vulkan-backend.md; needs no shaders. FIFO with 2 images, acquire bounded at 100 ms, hidden window -> Timeout.","ts":1794001471247}
+{"op":"docref","id":"01M6SABBYCNVAJJVKAQR51K671","doc_id":"vulkan-backend","ts":1794001471250}
+{"op":"dep","from":"01M6SABC1Z75G57KFF5JC38FSA","to":"01M6SD35XQKBB84GK0RAPM96BN","ts":1794001471268}
+{"op":"setTitle","id":"01M6SABC1Z75G57KFF5JC38FSA","title":"Vulkan slice e: driver-level fault injection","ts":1794001471290}
+{"op":"appendBody","id":"01M6SABC1Z75G57KFF5JC38FSA","text":"2026-11-06: slice e of docs/design/vulkan-backend.md; the acquire/present hooks need slice d (01M6SABBY).","ts":1794001471294}
+{"op":"docref","id":"01M6SABC1Z75G57KFF5JC38FSA","doc_id":"vulkan-backend","ts":1794001471296}
+{"op":"add","id":"01M6SD4BDQ7MNWYHRQE794VGHJ","title":"Buffer.mapBlocking timeout leaves its map callback pointing at a dead stack frame","body":"Found in the Vulkan backend design (2026-11-06), not port-specific: when mapBlocking really times out it returns while the pending map's callback still holds a pointer to its stack state; a later completion or abort (unmap, release) writes into a dead frame. The existing fault test does not hit it because its map completes. Fix before slice e's hung-fence injection makes real timeouts reachable; a test that times out and then lets the map complete or abort must stay clean.","tags":[],"short":"01M6SD4BD","ts":1794001481143}
+{"op":"in","task":"01M6SD4BDQ7MNWYHRQE794VGHJ","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":12,"ts":1794001481152}
+{"op":"add","id":"01M6SD4BEKKQNCHM4S72G1JP99","title":"Android device floor for the port: is Vulkan 1.3 acceptable (older devices stay on wgpu-native), or must the port support Vulkan 1.1 drivers too?","body":"The design requires 1.3 (timeline semaphores, dynamic rendering, synchronization2: one code path; both test devices report 1.4). Supporting 1.1/1.2 Android drivers means a second path: render-pass objects, fences, legacy barriers. wgpu-native stays the default, so a 1.3 floor only limits where the port can replace it.","tags":[],"short":"01M6SD4BE","ts":1794001481171}
+{"op":"decisionDeclare","id":"01M6SD4BEKKQNCHM4S72G1JP99","declared":true,"ts":1794001481177}
+{"op":"in","task":"01M6SD4BEKKQNCHM4S72G1JP99","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":14,"ts":1794001481182}
+{"op":"dep","from":"01M6SABC1Z75G57KFF5JC38FSA","to":"01M6SD4BDQ7MNWYHRQE794VGHJ","ts":1794001484856}

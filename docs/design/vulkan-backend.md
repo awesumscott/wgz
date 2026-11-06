@@ -1,0 +1,393 @@
+# Vulkan backend
+
+The port's only backend for now (`zig-webgpu-port.md`). It implements exactly the functions in `src/port/port.zig`, for Linux, Windows and Android. Shaders arrive as SPIR-V plus reflection produced at build time (`wgsl-front-end.md`; the emitter is task 01M6SAAWM).
+
+## Measured facts (2026-11-06)
+
+Probes: a raw Vulkan program (translate-c'd `vulkan_core.h`, loader opened at runtime) and a wgpu-native v29.0.1.1 program through `wgz`, each run on lavapipe in WSL and on the Intel Arc 140T through `test-windows`-style interop.
+
+- Versions: lavapipe (Mesa, llvmpipe LLVM 19.1.7) reports Vulkan 1.4.305. The Arc 140T Windows driver 101.8974 reports Vulkan 1.4.356, and Windows has `vulkan-1.dll`. Both have `timelineSemaphore`, `dynamicRendering` and `synchronization2`. WSL enumerates only llvmpipe.
+- Memory:
+  - lavapipe: one memory type (`DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT|HOST_CACHED`) and one heap; `maxMemoryAllocationCount` 2^32−1, `bufferImageGranularity` 64, `nonCoherentAtomSize` 64.
+  - Arc: types `0x1`, `0x7` and `0xF` on one 36 GB heap; `maxMemoryAllocationCount` 9,493,871, granularity 1.
+  - Both are UMA, so every type that matters is host-visible.
+- Arc formats and queues: `S8_UINT` is unsupported; `D24_UNORM_S8_UINT` and `X8_D24_UNORM_PACK32` are supported. `timestampPeriod` is 52.083 ns with 36 valid bits. Queue family 0 is graphics, compute and transfer.
+- `R8_UNORM` storage: both devices support it, yet wgpu-native reports no `TextureFormatsTier1` (0x13) on either. Standard features wgpu-native reports on Vulkan: 0x2–0x5 (plus 0x6 on Arc), 0x9–0x11 and 0x15, never 0x1.
+- wgpu-native v29 behaviour, identical on lavapipe, Arc Vulkan and Arc D3D12:
+  - The uncaptured error fires synchronously inside the failing call.
+  - A failed creation returns a non-null invalid object, and `GetSize` on it returns the descriptor's size. Using it is a validation error naming it.
+  - An encoder error (an unaligned copy) is reported only at `finish`, which still returns non-null.
+  - `mapAsync` never fires inside the call. On a buffer with no pending GPU work it fires at the next `processEvents`.
+  - `unmap` of a pending map, and releasing a buffer with a pending map, fire `Aborted` synchronously inside that call.
+  - `GetQueue` returns a distinct handle per call, each released.
+  - `poll(false)` with nothing pending returns true.
+  - `GetTimestampPeriod` returns Vulkan's `timestampPeriod`.
+- Headers: the release zip's `webgpu.h` and `wgpu.h` are byte-identical to webgpu-headers at `673658bc2bd70ec39fc55ebe6bb0173cf6d0a603` (the submodule commit at wgpu-native `v29.0.1.1`) and to wgpu-native `v29.0.1.1:ffi/wgpu.h`.
+- translate-c of Vulkan-Headers `v1.4.335` `vulkan_core.h` (`VK_NO_PROTOTYPES`) works with the pinned `translate_c` package on 0.17. The output is 1.27 MB, compiled lazily, and the probe exe is 138 KB at ReleaseSmall on Linux.
+- Import libraries: Zig bundles none for `vulkan-1`. The NDK has `libvulkan.so` stubs.
+- No consumer reads adapter limits (wgz, A2 and guitar-tutor checked). Feature queries are `timestamp_query` (GpuTimer, A2's map tests), `texture_formats_tier1` (one test) and the optional-feature test.
+
+## Decisions
+
+### Bindings and loading
+
+- Bindings come from translate-c of `vulkan_core.h` with `VK_NO_PROTOTYPES`, through the `Translator` already used for `webgpu.h`.
+  - Vulkan-Headers is a lazy `build.zig.zon` dependency (git tag `v1.4.335`, pinned by hash: a source download), fetched only when `-Dgpu-impl=port`.
+  - The Win32 and Android surface create-info structs and their two PFNs are hand-declared in `vk.zig`, so translate-c needs neither `windows.h` nor the NDK's Vulkan headers.
+- Against vulkan-zig: it adds a generator and a per-Zig-version branch to bump on every Zig upgrade, beside a translator wgz already pins. Its typed wrappers amount to the dispatch and result layer below, about 150 lines. Its generator was not run here: auto-mode policy refused executing the fetched code. It does have a `zig-0.17-compat` branch.
+- Against hand-written bindings: no headers or SDK exist on this machine to check struct layouts against, while translate-c's layouts are exact by construction.
+- Loader: opened at runtime, never linked.
+  - Names: `libvulkan.so.1` on Linux, `libvulkan.so` on Android (`dlopen`; Android links the NDK's `libdl.so`), `vulkan-1.dll` on Windows (`LoadLibraryW`/`GetProcAddress` declared as kernel32 externs, since `std.DynLib` has no Windows implementation).
+  - Linking would need an import library per target, which Zig lacks for Windows (measured).
+  - A missing loader becomes `requestAdapter` → `Unavailable` instead of an exe that will not start.
+  - Loaded on the first `wgpuCreateInstance`, refcounted across instances.
+- Dispatch: `vk.zig` builds `BaseFns`, `InstanceFns` and `DeviceFns` at comptime from name lists. Each field has type `@field(c, "PFN_" ++ name)` and is loaded with `vkGet*ProcAddr`. A missing required entry rejects the adapter.
+- Calls and results: every `VkResult`-returning call goes through `vk.call(op, f, args)`, which maps results to a Zig error set (`OutOfHostMemory`, `OutOfDeviceMemory`, `DeviceLost`, `SurfaceLost`, `OutOfDate`, `Timeout`, `NotReady`, `Unknown`) and holds the fault hook.
+- Required version: a Vulkan 1.3 instance and device. That makes timeline semaphores, dynamic rendering, `synchronization2` and `maintenance4` core, so the backend has one code path: no render-pass/framebuffer cache, no fence pools, no extension fallbacks. Both test devices are 1.4. Older devices (some Android) keep wgpu-native, which stays the default build.
+- Debug layer: with `WGZ_VK_VALIDATION=1` set and `VK_LAYER_KHRONOS_validation` installed, it is enabled and its messages go to `std.log`. It is not installed here, so no test relies on it.
+
+### Headers in port builds
+
+`webgpu.h` comes from webgpu-headers at `673658bc…` and `wgpu.h` from the wgpu-native git tag `v29.0.1.1`; both are lazy source dependencies (measured identical to the zip's copies). The build assembles them into a `WriteFiles` `include/webgpu/` dir for `src/c/wgz_c.h`. With that, a port build downloads no binary.
+
+### Object model
+
+- Handles and casts: every handle points to a Zig struct whose first field is `Object { refs: std.atomic.Value(u32), state: enum { valid, invalid, destroyed } }`. In Debug the struct also carries `magic: u32` and `kind`. `port.zig` converts handles with `obj.cast(T, handle, "wgpuFoo")`, which in Debug panics with the function name on a wrong-kind or freed handle.
+- Refcounting: public and internal references share one count, and a release that reaches zero destroys at once. That is safe because every user keeps a reference:
+  - device → adapter → instance;
+  - each child → device;
+  - view → texture;
+  - bind group → layout and every bound buffer, view and sampler;
+  - pipeline layout → bind group layouts;
+  - pipeline → layout, auto layouts and modules;
+  - encoder and command buffer → every object their commands reference (a ref list);
+  - a submission → its command buffers' ref lists, until it retires.
+- The queue is a field of the device: `GetQueue` adds a device reference and `QueueRelease` drops one. `AddRef` is not exported (wgz never calls it).
+- `destroy` (buffer, texture, query set) marks the object `destroyed` immediately. Its Vulkan objects and memory go to the device's deferred-free list keyed by `last_use_serial` and are freed when that serial retires.
+- Allocation: each instance owns an allocator, reached from every object below it.
+  - Debug: `std.heap.DebugAllocator`, whose leak check runs when the instance is torn down and panics listing the leaks.
+  - Other modes: `std.heap.smp_allocator`.
+  - Test builds wrap it in the fault allocator.
+  - An encoder's command stream lives in an arena that is freed with its command buffer.
+- Threads: wgz creates a device on one thread, uses it from the frame-loop render thread, and releases objects from either; the error callback runs on the calling thread.
+  - Each device has one `std.Thread.Mutex` around its shared state: submissions, allocators, pending writes, the deferred list, descriptor pools, the state tracker and swapchains.
+  - The instance has one mutex for its adapter list and ready-callback list.
+  - Encoders and passes are single-threaded, per `webgpu.h`.
+  - Callbacks (uncaptured error, map, request, lost) are collected under the lock and fired after it is released, so they may call back into the API.
+
+### Validation and errors
+
+- Uncaptured errors: `device.fail(kind, "wgpuDeviceCreateBuffer", fmt, args)` formats `In wgpuDeviceCreateBuffer: <message>` into a stack buffer. The uncaptured callback fires synchronously before the call returns, as wgpu-native does. Error scopes are not implemented, since wgz imports none.
+- Invalid objects:
+  - A creation that fails validation, or hits a Vulkan out-of-memory (reported as `out_of_memory`), returns a non-null object in state `invalid`. It keeps the descriptor fields its getters return (size, width, height, format, count).
+  - Only a failure to allocate the object struct itself returns null, which wgz turns into `CreateFailed`.
+  - Any call given an invalid or destroyed object is a validation error naming the argument (`buffer is invalid`) and does nothing.
+- Encoders: an encoder keeps its first error and ignores later commands. `finish` reports that error and returns an invalid command buffer.
+- Submit: a submit containing an invalid, destroyed-resource or already-submitted command buffer is a validation error and submits nothing from that call. It never panics (wgpu-native does; see the session finding of 2026-10-16).
+- Device lost: no further errors are reported, creations return invalid objects silently, submits do nothing and maps resolve `Aborted`.
+- Rules: each call implements the WebGPU spec's validation steps for the descriptor fields wgz can produce. The slices list the calls they cover, and every rule gets a unit test in that call's `validate` function.
+- Build mode: comptime `validation: bool` from `-Dport-validation=true|false`, default true in Debug and ReleaseSafe and false in ReleaseFast and ReleaseSmall.
+  - `false` drops: usage-flag checks, alignment, format and descriptor compatibility, layout against shader, render-pass compatibility, encoder state machine and limit checks.
+  - Always kept, first: object state (invalid, destroyed, mapped, lost). It comes from runtime events (out-of-memory, device loss, mapping) that build-time shader validation cannot rule out.
+  - Always kept, second: bounds checks on everything that indexes host memory or a GPU range (mapped ranges, `writeBuffer`/`writeTexture`, copies, bind ranges, draw and index ranges). A miss there corrupts memory or faults the device instead of reporting an error.
+  - What may go is what wgz's Debug suites already prove for its fixed call patterns, on both implementations, with shaders validated at build time.
+  - wgz gets `gpu.validates` (comptime bool: true on wgpu-native and web, the option's value on the port). Tests that assert a validation error skip when it is false.
+
+### Events and callbacks
+
+- Callback modes: `AllowProcessEvents` (all wgz uses) and `AllowSpontaneous` (fires inline when ready). `WaitAnyOnly` panics in Debug: the port has no `wgpuInstanceWaitAny`, so such a callback could never fire. Futures carry ids from a counter and nothing reads them.
+- Ready list: the instance keeps a list of pending callbacks, each tagged with its device (null for adapter requests). `requestAdapter` and `requestDevice` do their work synchronously and queue the callback.
+- Serials: each device has one timeline semaphore and the counters `submitted` and `completed`. A submission record holds its serial, command buffers to recycle, ref lists, staging allocations and maps waiting on it.
+- `retire` reads `vkGetSemaphoreCounterValue`, pops completed records (drop refs, free staging, recycle command buffers, run deferred frees), and moves maps whose serial has completed to the ready list.
+- `mapAsync`:
+  - A validation failure is reported as an error and queues the callback with `Error`.
+  - Otherwise the buffer becomes `pending` and waits for `max(last_use_serial, pending_write_serial)`. Pending writes touching it are flushed (submitted) first. If the serial has already completed, the callback is queued at once.
+  - It never fires inside the call (measured).
+- Cancelled maps: `unmap` of a pending map, and a release that frees a buffer with a pending map, fire `Aborted` synchronously inside the call (measured).
+- Pumping:
+  - `wgpuInstanceProcessEvents` retires every device of the instance, then fires every ready callback.
+  - `wgpuDevicePoll(wait, null)` flushes pending writes, waits if `wait` with `vkWaitSemaphores(submitted, hang_timeout)`, retires, and fires the ready callbacks tagged with this device. It returns `submitted == completed`. wgz always passes a null submission index; a non-null one is a Debug assertion.
+- Hang timeout: 10 s by default. On expiry the device is lost with reason `Unknown` and the message names the stuck serial. The fault API lowers it.
+- Device lost: the callback fires once through the ready list, on loss or with `Destroyed` when the device is torn down, and only when one was given (wgz passes none until slice e).
+
+### Memory
+
+- Sub-allocator (`alloc.zig`, pure, unit-tested without Vulkan):
+  - Pools are keyed by `(memory type, linear | optimal)`, so `bufferImageGranularity` never applies.
+  - Blocks are 32 MiB, or heap size / 8 when that is smaller. Each block has a first-fit, offset-ordered free list with coalescing.
+  - Requests of 8 MiB or more, or with `prefersDedicatedAllocation`, get their own `vkAllocateMemory`.
+  - An empty block is freed unless it is the pool's last.
+  - The reason is Android drivers that report the minimum `maxMemoryAllocationCount` of 4096; both test devices are effectively unlimited.
+- Memory types:
+  - Buffers and textures without map usage: `DEVICE_LOCAL`.
+  - `MAP_READ`: `HOST_VISIBLE`, preferring `HOST_CACHED`.
+  - `MAP_WRITE` and staging: `HOST_VISIBLE|HOST_COHERENT`.
+  - Host-visible blocks are mapped once when created and stay mapped. Non-coherent ranges are invalidated when a read map completes and flushed on unmap, rounded to `nonCoherentAtomSize`.
+- Mapping: `getMappedRange` returns a slice of the persistent mapping after the state and range checks. `mappedAtCreation` on memory that is not host-visible maps a staging allocation instead, and `unmap` records the copy into pending writes.
+- Zero-init (WebGPU requires it):
+  - Buffers are `memset` when host-visible, otherwise filled with `vkCmdFillBuffer` in pending writes.
+  - Textures are cleared at creation with `vkCmdClearColorImage`/`vkCmdClearDepthStencilImage` in pending writes. Every image gets `TRANSFER_DST` internally.
+  - Swapchain images are not cleared; their load op decides.
+- Pending writes: a device-owned command buffer collecting `writeBuffer`/`writeTexture` copies, zero-inits and mapped-at-creation copies. The next `vkQueueSubmit2` submits it first, in the same batch. `poll` and `mapAsync` flush it when non-empty.
+- Staging: each write takes its own allocation from the upload pool, freed when the consuming serial retires. `writeTexture` repacks rows tightly, so the copy's `bufferRowLength` is always the copy width and any source `bytesPerRow` works.
+
+### Synchronization
+
+- Deferred recording:
+  - Encoders record into a CPU command stream. `finish` validates it.
+  - `submit` translates every command buffer of the call into Vulkan, under the device lock and in submission order, so barriers are computed against the exact global resource state. No submit-time prologue is needed, and render-pass barriers can come before `vkCmdBeginRendering` because the pass's whole usage set is known.
+  - Translation uses one primary command buffer per submit call, recycled by serial.
+- State tracker (`state.zig`, pure):
+  - Buffers are tracked whole: last write (stage, access) and the read stages since it.
+  - Textures are tracked whole: one layout plus last write and reads since.
+  - A usage scope that needs two layouts on different subresources of one texture uses `GENERAL` for that scope. wgz never does this today, but it stays correct if one does.
+- Usage table (stage, access, layout per usage): copy source and destination, vertex, index, uniform, storage read and read-write per shader stage, sampled, storage texture, color attachment, depth-stencil attachment and depth-stencil read-only, resolve, query-resolve destination, present.
+- Barriers: emitted before each copy and dispatch, and before each render pass for its usage set (gathered while the pass records). Read after read in the same layout needs none; any write or layout change gets one.
+  - All of them go into one `vkCmdPipelineBarrier2`: one global memory barrier covers the buffers, plus image barriers for layout changes.
+  - Dispatches are separate usage scopes, so a storage write in one dispatch is barriered before the next one that touches the resource.
+- One queue, so there are no queue-family ownership transfers.
+
+### Adapter reporting
+
+- Accepted physical devices: `apiVersion` ≥ 1.3, a queue family with `GRAPHICS|COMPUTE`, and the features `independentBlend`, `fragmentStoresAndAtomics`, `fullDrawIndexUint32` and `depthBiasClamp`. The device also enables `samplerAnisotropy` and `VK_KHR_swapchain` when present.
+- `requestAdapter`:
+  - Backend: `backendType` must be `Undefined` or `Vulkan`; anything else gets `Unavailable`.
+  - Fallback: `forceFallbackAdapter` takes only `PHYSICAL_DEVICE_TYPE_CPU` (lavapipe). With none, the status is `Unavailable`. Windows has no CPU Vulkan device, while wgpu-native picks WARP there, which affects one test (slice a1).
+  - Ranking: discrete before integrated before virtual before CPU; `low_power` swaps the first two.
+- Info: `device` = `deviceName`, `description` = `driverName driverInfo`, `vendor` and `architecture` empty, `backendType` Vulkan, `adapterType` from `deviceType`, plus `vendorID` and `deviceID`. The strings are allocated and freed by `wgpuAdapterInfoFreeMembers`. Headless's name on lavapipe is then `llvmpipe (LLVM 19.1.7, 256 bits)`, as with wgpu-native.
+- Features: the port reports a feature when the Vulkan device supports it and the slice that implements it has landed, never otherwise.
+
+  | Feature | Vulkan condition | Slice |
+  |---|---|---|
+  | `timestamp_query` | `timestampComputeAndGraphics` and `timestampPeriod` > 0 | c5 |
+  | `depth32float_stencil8` | `D32_SFLOAT_S8_UINT` depth-stencil attachment and sampled | c3 |
+  | `float32_filterable` | `SAMPLED_IMAGE_FILTER_LINEAR` on R32/RG32/RGBA32 float | c4 |
+  | `float32_blendable` | `COLOR_ATTACHMENT_BLEND` on the same | c4 |
+  | `bgra8_unorm_storage` | `STORAGE_IMAGE` on `B8G8R8A8_UNORM` | c4 |
+
+  Never reported:
+  - `texture_formats_tier1`/`tier2`: wgpu-native v29 reports neither on either measured Vulkan adapter, so r8unorm storage stays unavailable exactly as in the default build.
+  - `shader_f16`, `subgroups`, clip distances, dual-source blending and primitive index: the front end has none of them.
+  - `depth_clip_control` and compression formats: wgz uses none.
+  - `CoreFeaturesAndLimits`: wgpu-native does not report it either.
+- Limits: each starts at the WebGPU default and is raised to the Vulkan value the port can honour.
+  - Texture sizes come from `maxImageDimension*`, and `maxBindGroups` is `min(maxBoundDescriptorSets, 8)`.
+  - Per-stage counts come from `maxPerStageDescriptor*`; binding sizes from `maxUniformBufferRange`/`maxStorageBufferRange`; `maxBufferSize` from `maintenance4`; vertex and compute limits from their Vulkan counterparts.
+  - Offset alignments are `max(Vulkan, 32)` (wgpu-native reports 32 on lavapipe, where Vulkan says 16).
+  - `maxInterStageShaderVariables` is `min(maxVertexOutputComponents, maxFragmentInputComponents) / 4 − 1`, which gives 31, as measured.
+  - Nothing reads these, so parity with wgpu-native's numbers is not a goal. The port enforces what it reports.
+- `requestDevice`: features outside the adapter's, or limits beyond them, end the request with status `Error` and a message. Unset limits get the defaults. Several devices per adapter are allowed (the optional-feature test makes a second one).
+- Format table (`format.zig`): for each WebGPU format wgz can name it holds the VkFormat, texel size, aspects and the spec's capabilities (renderable, blendable, multisample, storage including feature-gated ones, sample types), intersected with `optimalTilingFeatures`.
+  - `depth24plus` uses `X8_D24_UNORM_PACK32` if it is a depth attachment, else `D32_SFLOAT`.
+  - `depth24plus-stencil8` uses `D24_UNORM_S8_UINT`, else `D32_SFLOAT_S8_UINT`.
+  - `stencil8` uses `S8_UINT`, else either of those two (Arc lacks `S8_UINT`).
+
+### Surfaces and present
+
+- Extensions: the instance enables `VK_KHR_surface`, `VK_KHR_win32_surface` and `VK_KHR_android_surface` when the loader offers them, and `VK_EXT_debug_utils` for debug groups. Without `VK_KHR_swapchain` on the device, `configure` is an error.
+- Creation and capabilities:
+  - `wgpuInstanceCreateSurface` reads the HWND or ANativeWindow chain and creates the matching `VkSurfaceKHR`. The surface holds an instance reference.
+  - `GetCapabilities` maps surface formats to WebGPU formats in driver order: BGRA8 and RGBA8 (UNORM and SRGB), RGBA16F, RGB10A2, with the `SRGB_NONLINEAR` colour space. It also maps present modes and alpha modes. Usages are `render_attachment|copy_src|copy_dst|texture_binding`, limited to `supportedUsageFlags`.
+- `configure`:
+  - Validates the format and present mode against the capabilities. Unsupported is a validation error, as in wgpu-core.
+  - Recreating: waits for the queue to idle, creates the swapchain with `oldSwapchain`, then destroys the old one.
+  - Extent: the configured size, clamped to the min and max image extent. When `currentExtent` is defined and differs, acquires report `SuccessSuboptimal`.
+  - Image count: `max(minImageCount, 2)`, or `max(minImageCount, 3)` for mailbox, clamped to `maxImageCount`. `frame_loop` renders on demand and presents at most one frame per wake, so a third FIFO image would add one vsync of latency and no throughput.
+  - `preTransform` is `IDENTITY` when supported, else `currentTransform`. Alpha mode `Auto` becomes `OPAQUE` when supported, else the first supported mode.
+- Acquire:
+  - `vkAcquireNextImageKHR` runs with a 100 ms timeout. That bound keeps `FrameLoop.stop` under its tested 500 ms, and an occluded or hidden window becomes `Timeout`, which `frame_loop` already retries with backoff while keeping the owed frame, instead of parking the render thread in the driver.
+  - Results: `SUCCESS` → `SuccessOptimal`, `SUBOPTIMAL` → `SuccessSuboptimal`, `TIMEOUT`/`NOT_READY` → `Timeout`, `OUT_OF_DATE` → `Outdated`, `SURFACE_LOST` → `Lost`; `DEVICE_LOST` and out-of-memory → `Error`, with device loss recorded.
+  - A zero `currentExtent` (minimised) makes acquire return `Outdated`.
+  - Acquire semaphores come from a ring of image count + 1 binary semaphores, each reused only after the serial that waited on it retires. This also bounds frames in flight to the image count.
+  - The returned texture wraps the image (no memory of its own, layout `UNDEFINED`) and holds a surface reference. A second acquire before present is a validation error.
+- Submit and present:
+  - The first submit that references the surface texture waits on its acquire semaphore at `ALL_COMMANDS`.
+  - `wgpuSurfacePresent` submits a small command buffer with its own serial. It transitions the image to `PRESENT_SRC`, waits on the acquire semaphore if no submit consumed it (an `on_frame` that failed), and signals the image's render-finished semaphore. Then it calls `vkQueuePresentKHR`.
+  - A present result of `SUBOPTIMAL` or `OUT_OF_DATE` makes the next acquire return `Outdated`, so `frame_loop` reconfigures.
+- Android: `SURFACE_LOST` (the app paused) becomes `Lost`, and the app recreates the surface from its new ANativeWindow.
+
+### Fault injection
+
+- Shared state: `src/fault.zig` becomes the `fault` module, imported by both wgz and the port. The port is imported into the wgz module (slice a1 makes this build change) rather than linked as a separate object. Only then do `builtin.is_test` and the fault globals belong to the same compilation as the tests.
+- Additions to `fault.zig` (inert outside tests, counted like `failAfter`):
+  - `failVk(op: VkOp, after: u64)`: the matching Vulkan call returns its failure. `allocate_memory` → `OUT_OF_DEVICE_MEMORY`; `create_object` (buffer, image, view, sampler, pipeline, descriptor pool or set, swapchain) → `OUT_OF_HOST_MEMORY`; `queue_submit` → `DEVICE_LOST`, without submitting; `acquire` → `OUT_OF_DATE` or `SURFACE_LOST` (an argument); `present` → `OUT_OF_DATE`.
+  - `hangAfterSubmit(n)`: the port's reading of the timeline stays below the serial of the (n+1)th submit. The GPU work really completes but the port is told it did not, so `poll(true)` reaches the hang timeout and the device is lost.
+  - `hangTimeoutMs(ms)` lowers the 10 s hang timeout.
+  - `failHostAlloc(after)` fails the instance allocator's (after+1)th allocation.
+- These run inside `vk.call` and the allocator wrapper, so they exercise the same code paths as real failures.
+- wgz gets `DeviceOptions.on_lost` (callback and context, passed as `deviceLostCallbackInfo` with `AllowProcessEvents`), and Headless records the lost reason.
+
+### Shaders
+
+- Descriptor: in a port build, `WGPUShaderModuleDescriptor.nextInChain` is a `WGPUShaderSourceSPIRV` (`codeSize` in 32-bit words). Its `chain.next` is a `WgzShaderReflection` with the private `sType` `0x7A47_0001`, outside every `webgpu.h` range; wgpu-native never receives one, because only port builds produce SPIR-V.
+- WGSL in a port build is the emitter's compile error. If a WGSL source reaches the port anyway, the port reports `WGSL is not accepted by the port; shaders are compiled at build time`.
+- The ABI is extern structs in `src/port/shader_abi.zig`, imported by the emitter's build step and the port. Version 1:
+  - `WgzShaderReflection { chain, version: u32 = 1, entry_point_count: u32, entry_points: [*]const WgzEntryPoint }`
+  - `WgzEntryPoint { name: WGPUStringView, stage: WGPUShaderStage, workgroup_size: [3]u32, resource_count, resources: [*]const WgzResource, input_count, inputs: [*]const WgzIo, output_count, outputs: [*]const WgzIo }`
+  - `WgzResource { group, binding: u32, kind: enum(u32) { uniform_buffer, storage_buffer, read_only_storage_buffer, filtering_sampler, comparison_sampler, sampled_texture, storage_texture }, min_binding_size: u64, sample_type: WGPUTextureSampleType, view_dimension: WGPUTextureViewDimension, multisampled: u32, storage_format: WGPUTextureFormat, storage_access: WGPUStorageTextureAccess }`
+  - `WgzIo { location: u32, scalar: enum(u32) { f32, i32, u32 }, components: u32, interpolation: u32 }`, for user locations only, builtins excluded.
+  - `resources` is the IR's `EntryPoint.resources` (statically used, transitively through calls). `min_binding_size` is the store type's size, or for a runtime-sized array the size with one element.
+- SPIR-V contract for the emitter:
+  - SPIR-V 1.3. Descriptor set = `@group`, binding = `@binding`. One `OpEntryPoint` per WGSL entry point, under the WGSL name.
+  - Clip space is WebGPU's and the emitter must not flip y: the port sets negative-height viewports (core since 1.1), and front face maps straight across, as wgpu-hal does.
+  - `vertex_index`/`instance_index` map to `VertexIndex`/`InstanceIndex`, which include the first vertex and instance in both APIs.
+  - `frag_depth` needs `DepthReplacing`.
+- Auto layout (`layout: auto`): the union of the pipeline's stages' resources, per group. Visibility is the stages that use a binding.
+  - Buffers get their type and `min_binding_size`.
+  - `f32` textures get the filterable `float` sample type, as in wgpu; textures also get their view dimension and multisampled flag.
+  - Storage textures get format, access and dimension; samplers get `filtering` or `comparison`.
+  - Groups below the highest one used get empty layouts.
+  - `GetBindGroupLayout(i)` returns a new reference to group `i`'s layout. An out-of-range `i` is a validation error and returns an invalid layout.
+- Pipeline validation from reflection: every resource is in the layout with a compatible type and visibility; vertex inputs are covered by buffer attributes with compatible formats; fragment outputs match the targets; fragment inputs are a subset of the vertex outputs by location and type; the workgroup size is within limits.
+
+## Source layout
+
+Everything is under `src/port/`. Each file keeps a Vulkan-free core with its unit tests, run by the existing `createPort` test step on every `zig build test`.
+
+- `port.zig`: the exports, unchanged in form (one `pub export fn wgpuName(` per function; the stubs are replaced in place). Each export casts its handles and calls the module that implements it.
+- `vk.zig`: translated module import, hand-declared platform structs, dispatch tables, `call`, the loader.
+- `object.zig`: `Object`, `cast`, refcount helpers.
+- `events.zig`: the ready list, callback-mode handling, futures.
+- `errors.zig`: `fail`, message formatting, `validation` constant.
+- `instance.zig`, `adapter.zig` (selection, info, features, limits), `device.zig` (creation, lock, serials, retire, poll, pending writes, deferred frees, loss), `queue.zig` (submit, writeBuffer, writeTexture).
+- `alloc.zig` (sub-allocator), `buffer.zig`, `texture.zig` (textures, views), `sampler.zig`, `format.zig`.
+- `encoder.zig` (CPU command stream, pass encoders, `finish` validation), `translate.zig` (stream to Vulkan at submit), `state.zig` (usage table and barrier computation).
+- `shader_abi.zig`, `shader.zig`, `layout.zig` (bind group layouts, pipeline layouts, auto layout), `bind_group.zig` (descriptor pools with `FREE_DESCRIPTOR_SET`, sets), `pipeline.zig`, `query.zig`, `surface.zig`.
+
+## Build changes
+
+- Build options: a `wgz_options` module with `gpu_impl` and `port_validation`, imported by wgz (`gpu.impl`, `gpu.validates`) and by the port.
+- With `impl == .port`:
+  - The port module is imported by wgz (`comptime { _ = @import("wgz_port"); }` in `wgz.zig`), not linked as an object.
+  - The `c` module comes from the source header packages.
+  - The Vulkan-Headers translation is the port's `vk_c` import.
+  - Android links the NDK's `libdl.so` and `liblog.so`.
+- Unchanged: the default build and the web build.
+
+## Slices
+
+Each slice is done when these pass:
+
+- `zig build test` (which includes `port-test` on lavapipe);
+- `zig build test -Dgpu-impl=port`;
+- `zig build test-windows` and `zig build test-windows -Dgpu-impl=port` (the latter is Vulkan on the Arc);
+- `zig build check-style` and `tools/coverage.sh --check`.
+
+Tests are written first: a slice's port-unit tests and its newly unskipped wgz tests fail before it lands. An entry leaves `src/port/skips.zig` only when its test passes on both hosts, or skips itself for its stated reason. Each slice rewrites the reasons of the entries it leaves to name the slice that will clear them. `--try-skipped` finds candidates. Until the emitter exists, every test that creates a shader module stays listed.
+
+1. **a1, instance to queue, event and error model** (01M6SC34M, part 1). Depends on nothing.
+   - Build changes above: options module, the port imported by wgz, the `fault` module, source headers, Vulkan-Headers.
+   - `vk.zig` and the loader; `object`, `events`, `errors`.
+   - Instance, `requestAdapter` (selection, fallback, backend filter), adapter info, features (none yet), limits, `hasFeature`; `requestDevice` (feature and limit checks); `GetQueue`/`QueueRelease`; `processEvents`; `poll` with nothing submitted; `GetTimestampPeriod`; every release on those objects.
+   - wgz-side changes:
+     - `Headless.Options.backend` defaults to `.vulkan` when `gpu.impl == .port`, keeping D3D12 for wgpu-native on Windows.
+     - The fault test's adapter request uses `force_fallback_adapter` only on Linux (the port has no fallback adapter on Windows).
+     - `gpu.impl` and `gpu.validates`.
+   - Unit tests: adapter ranking and filtering over fake physical-device descriptions; info string ownership; the limits mapping from a fake `VkPhysicalDeviceLimits`; `requestDevice` rejection paths; the callback-mode rules; refcount teardown order (releasing instance, adapter or device in any order frees all, and DebugAllocator finds no leak).
+   - Clears:
+     - `wgpu-native links and creates an instance`
+     - `headless: device without a surface and adapter info`
+     - `requestDevice: an optional feature the adapter has is enabled, one it lacks is dropped` (skips itself until c5 reports `timestamp_query`)
+     - `gpu timer: absent timestamp-query feature reports unsupported and times nothing`
+     - `fault: disarmed it only counts creations and fails nothing`
+     - `fault: a Headless.init that loses its instance, adapter or device returns the error and releases what it made`
+     - `fault: a blocking adapter or device request whose callback never fires times out`
+2. **a2, buffers, mapping, copies, submission** (01M6SC34M, part 2). Depends on a1.
+   - Covered: `alloc.zig`; buffers (create with zero-init, `mappedAtCreation`, `GetSize`, `Destroy`, `MapAsync`, `GetMappedRange`, `GetConstMappedRange`, `Unmap`, release with a pending map); `writeBuffer` through staging and pending writes; command encoder, `copyBufferToBuffer`, `finish`, command buffer release; `Submit` with the timeline semaphore, ref lists and retire; `poll(wait)` with the hang timeout; `state.zig` for buffer usages.
+   - Validation for those calls:
+     - buffer usage: non-empty, `MAP_READ` only with `COPY_DST`, `MAP_WRITE` only with `COPY_SRC`;
+     - size: a multiple of 4 when mapped at creation, at most `maxBufferSize`;
+     - `writeBuffer`: offset and size multiples of 4, in bounds, `COPY_DST`;
+     - map: mode against usage, offset a multiple of 8, size a multiple of 4, in range, state;
+     - copies: 4-aligned, in bounds, usages, source ≠ destination;
+     - encoder state, and the submit-time checks above.
+   - Unit tests: the sub-allocator (fit, coalesce, dedicated threshold, empty-block release, separate linear and optimal pools); memory-type choice over fake memory properties; the buffer barrier rules; one test per validation rule; map state transitions including `Aborted` inside `unmap` and release.
+   - Clears:
+     - `uncaptured validation errors reach the error callback`
+     - `fault: failAfter(k) fails exactly the creation after k others, once, and reset disarms it`
+     - `fault: a blocking map whose callback never fires times out and the buffer maps once it fires`
+3. **c1, textures, copies, attachment-only passes** (01M6SAB3E, part 1). Depends on a2; not on the emitter.
+   - Covered: `format.zig`; textures with zero-init; views; `GetWidth`/`GetHeight`/`GetFormat`; `Destroy`; `writeTexture`; `copyBufferToTexture`, `copyTextureToBuffer`, `copyTextureToTexture`; `beginRenderPass` with color attachments only (load or clear, store or discard), `end`, release; texture state tracking.
+   - Validation: texture descriptor (format capabilities, usage, size, mips); view against texture; copy layouts (`bytesPerRow` a multiple of 256 for encoder copies, rows, aspects, bounds, usages); attachment usage and size match.
+   - Unit tests: the format table against the spec table; the depth and stencil fallbacks over fake format properties; texture barrier and layout rules, including the `GENERAL` fallback; `writeTexture` repacking.
+   - Clears:
+     - `work counters count draws, instances and uploaded bytes per thread`
+     - `fault: Headless readback helpers fail cleanly at each creation and still read afterwards`
+   - Acceptance also: the acid `clear`, `buffer_to_texture` and `write_texture` tiles match their references, run through a temporary port-only test that renders just those tiles with `acid.compareTile`. It is deleted in c4.
+4. **d, surfaces and present** (01M6SABBY). Depends on c1; not on the emitter.
+   - Covered: everything under "Surfaces and present".
+   - wgz-side changes: the Win32 tests' adapter requests use the same default-backend rule as Headless.
+   - Unit tests: capability mapping; image-count and extent choice; the result-to-status table; semaphore-ring reuse.
+   - Acceptance also: `zig build demo-win32 -Dgpu-impl=port -- 5` runs, and `--inject` delivers its input.
+   - Clears (Windows only):
+     - `hidden parent + child: window metrics and surface configure/acquire/present`
+     - `frame loop: renders on its own thread, follows resizes, runs posted closures, stops cleanly`
+     - `frame loop with on_tick: idle renders nothing, a wake or post ticks at once, render resumes frames, stop wakes the sleeper`
+     - `frame loop: a frame the tick asked for is retried until presented after a failed acquire or view, without a second wake`
+   - The Android surface is built (the `aarch64-linux-android` port build compiles and links) but not run; no Android runner exists.
+5. **e, driver-level fault injection** (01M6SABC1). Depends on a2; its acquire and present parts depend on d.
+   - Covered: everything under "Fault injection", including `on_lost`.
+   - New tests in `fault_tests.zig`, which skip unless `gpu.impl == .port`:
+     - each `failVk` op makes the creation an invalid object with an `out_of_memory` error, and the next one succeeds;
+     - device lost at submit: the pending map gets `Aborted`, `on_lost` fires once, later calls are silent no-ops, and teardown frees everything (no DebugAllocator leak);
+     - a hung submission makes `poll(true)` return within the lowered timeout with the device lost;
+     - a host-allocation sweep over `Headless.init` plus `readBuffer` leaks nothing at any failure point;
+     - on Windows, acquire and present faults make `frame_loop` retry and present the owed frame.
+   - Clears no entries.
+6. **b, shader modules, bind groups, compute** (01M6SAB01). Depends on a2 and on the emitter (01M6SAAWM), which must also emit the reflection above.
+   - Covered: `shader_abi.zig`; `CreateShaderModule` from SPIR-V plus reflection; bind group layouts; bind groups with buffers (views and samplers come in c4); pipeline layouts; compute pipelines with explicit and auto layout; `GetBindGroupLayout`; compute pass (`setPipeline`, `setBindGroup` without dynamic offsets, `dispatchWorkgroups`, `end`); storage-buffer barriers between dispatches.
+   - Validation: binding uniqueness and types, bind group entries against layout (resource kind, usage, ranges, `minBindingSize`), pipeline against reflection, the dispatch limit.
+   - Unit tests: auto-layout derivation from hand-built reflection tables; the pipeline-layout compatibility rules; descriptor pool growth and set freeing.
+   - Clears:
+     - `compute: storage buffer round trip`
+     - `compute: storage buffer round trip on Vulkan (Windows only; the default there is D3D12)`
+7. **c2, render pipelines and draws** (01M6SAB3E, part 2). Depends on b and c1.
+   - Covered:
+     - render pipelines: dynamic rendering formats, vertex input, primitive state, color targets, blend, write mask, dynamic viewport/scissor/stencil reference;
+     - pass state: `setPipeline`, `setBindGroup`, `setVertexBuffer`, `setIndexBuffer`, `setViewport` (negative height), `setScissorRect`, `draw`, `drawIndexed`, `pushDebugGroup`/`popDebugGroup` through `VK_EXT_debug_utils` (no-ops without it);
+     - default viewport and scissor at pass begin;
+     - uniform buffers in bind groups.
+   - Validation: pipeline against pass attachments, vertex buffer coverage, index format and range, draw ranges, debug-group balance.
+   - Clears:
+     - `render a triangle to a texture and read pixels back`
+     - `render with a vertex buffer, uniform buffer and explicit layouts`
+     - `fault: every wrapper reports CreateFailed when its creation is the one that fails, and the next run succeeds`
+   - Acceptance also: the blend scene's tiles (the temporary acid test from c1 grows to cover them).
+8. **c3, depth, stencil, MSAA** (01M6SAB3E, part 3). Depends on c2.
+   - Covered:
+     - depth-stencil formats, attachments (load and store ops, read-only aspects, clear values) and pipeline state;
+     - multisampled textures and pipelines, resolve targets (`resolveMode` average);
+     - the `depth32float_stencil8` feature.
+   - Validation: stencil ops on depth-only formats; sample-count match between pipeline and attachments (the error at `finish`); resolve target format, size and sample count.
+   - Clears:
+     - `msaa: 4x color and depth resolve into a 1x texture with the depth test applied and blended edges`
+     - `msaa: a 1x pipeline against 4x attachments is a captured validation error at finish`
+     - `depth: reversed Z (clear 0, compare greater) keeps the nearer triangle drawn first`
+     - `stencil: a replace draw with reference 1 marks a region and an equal-1 draw colours only inside it`
+     - `depth-only attachment with stencil ops left at their defaults validates cleanly`
+9. **c4, sampling, storage textures, formats; acid** (01M6SAB3E, part 4). Depends on c3, and on the emitter giving runtime-formatted WGSL a port-build route (`gpu_tests.zig`'s `storageTextureRun`; noted on 01M6SAAWM).
+   - Covered:
+     - samplers (address modes, filters, lod clamps, anisotropy clamped to 1 without `samplerAnisotropy`, compare);
+     - sampled and storage texture bindings; mip levels;
+     - the c4 features in the feature table.
+   - The temporary acid test is deleted in favour of the real ones.
+   - Clears:
+     - `compute: write an r32float storage texture`
+     - `compute: write an r8unorm storage texture (needs texture-formats-tier1)` (skips itself: tier1 is never reported)
+     - `acid scenes match the references on this target`
+     - `acid scenes match the references on Vulkan (Windows only; the default there is D3D12)`
+     - `acid: a creation failure at any point fails render cleanly and leaks nothing`
+10. **c5, query sets and timestamps** (01M6SAB3E, part 5). Depends on c2.
+    - Covered:
+      - `CreateQuerySet` (timestamp), `GetCount`, `Destroy`;
+      - render-pass `timestampWrites`: `vkCmdWriteTimestamp2` at begin and end, with the pool range reset before the pass;
+      - `resolveQuerySet` copies only the indices written earlier in the same command buffer, with `64_BIT|WAIT`, and fills the rest with zero, so a never-written query cannot hang the copy;
+      - `timestamp_query` in the feature table.
+    - Clears:
+      - `gpu timer: per-pass intervals arrive nonzero and plausible a frame or two late`
+      - `gpu timer: a busy ring skips timing instead of stalling, and slots recycle`
+      - `gpu timer: a frame that records no interval frees its slot and stays untimed`
+      - `fault: GpuTimer.init fails at every creation without keeping anything, and then succeeds`
+    - The optional-feature test now runs instead of skipping.
+
+The first milestone (01M6SABBV) is reached when a1–c5 are done: the host skip list is then empty (d's entries are Windows-only). The size measurement (01M6SABMC) follows d.
