@@ -43,6 +43,8 @@ pub const Queue = struct {
 /// A logical device.
 pub const Device = struct {
     object: object.Object,
+    /// Tags this device's callbacks; unlike the address it is never reused.
+    id: u64,
     adapter: *Adapter,
     handle: vc.VkDevice,
     fns: vk.DeviceFns,
@@ -96,6 +98,7 @@ pub const Device = struct {
 
         self.* = .{
             .object = .init(.device),
+            .id = inst.nextId(),
             .adapter = adapter,
             .handle = handle,
             .fns = fns,
@@ -118,20 +121,28 @@ pub const Device = struct {
         const inst = self.instance();
         const adapter = self.adapter;
         inst.unregisterDevice(self);
+        inst.forgetDevice(self.id);
         const was_lost = self.lost.load(.acquire);
         if (!was_lost) vk.call(self.fns.vkDeviceWaitIdle, .{self.handle}) catch {};
         self.fns.vkDestroySemaphore.?(self.handle, self.timeline, null);
         self.fns.vkDestroyDevice.?(self.handle, null);
         if (!was_lost and self.lost_info.callback != null) {
             inst.deliver(.{
-                .tag = self,
+                .tag = self.id,
                 .message = .init("the device was destroyed"),
                 .payload = .{ .lost = .{ .info = self.lost_info, .reason = c.WGPUDeviceLostReason_Destroyed } },
-            }, self.lost_info.mode);
+            }, self.lostMode());
         }
+        self.queue.object.poison();
         self.object.poison();
         inst.allocator().destroy(self);
         object.release(adapter);
+    }
+
+    /// How the loss callback fires. A callback with the zero mode `WGPU_DEVICE_LOST_CALLBACK_INFO_INIT` leaves is pumped like
+    /// `AllowProcessEvents`; with no callback nothing is ever delivered, so the mode is not looked at.
+    pub fn lostMode(self: *const Device) c.WGPUCallbackMode {
+        return if (self.lost_info.mode == 0) c.WGPUCallbackMode_AllowProcessEvents else self.lost_info.mode;
     }
 
     /// Whether the device has been lost.
@@ -152,7 +163,7 @@ pub const Device = struct {
         if (self.lost.swap(true, .acq_rel)) return null;
         self.sink.lost.store(true, .release);
         if (self.lost_info.callback == null) return null;
-        return .{ .tag = self, .message = message, .payload = .{ .lost = .{ .info = self.lost_info, .reason = reason } } };
+        return .{ .tag = self.id, .message = message, .payload = .{ .lost = .{ .info = self.lost_info, .reason = reason, .device = object.handleOf(c.WGPUDevice, self) } } };
     }
 
     // ------------------------------------------------------------ serials
@@ -175,18 +186,22 @@ pub const Device = struct {
         return self.retireLocked();
     }
 
-    /// Waits until the GPU reaches `submitted`, for at most the hang timeout; a device that does not is lost. Caller holds the mutex.
-    fn waitLocked(self: *Device) ?events.Entry {
+    /// Waits until the GPU reaches serial `target`, for at most the hang timeout; a device that does not is lost. Takes no lock for
+    /// the wait (other threads keep using the device meanwhile), only to record a loss; the report is returned for the caller to deliver.
+    fn waitFor(self: *Device, target: u64) ?events.Entry {
+        var value = target;
         const info: vc.VkSemaphoreWaitInfo = .{
             .sType = vc.VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
             .semaphoreCount = 1,
             .pSemaphores = &self.timeline,
-            .pValues = &self.submitted,
+            .pValues = &value,
         };
         const timeout_ns = @as(u64, self.hang_timeout_ms) * std.time.ns_per_ms;
         vk.call(self.fns.vkWaitSemaphores, .{ self.handle, &info, timeout_ns }) catch |e| {
+            self.mutex.lock();
+            defer self.mutex.unlock();
             return self.loseLocked(c.WGPUDeviceLostReason_Unknown, switch (e) {
-                error.Timeout => .print("the device hung: submission {d} did not complete within {d} ms", .{ self.submitted, self.hang_timeout_ms }),
+                error.Timeout => .print("the device hung: submission {d} did not complete within {d} ms", .{ target, self.hang_timeout_ms }),
                 else => .print("the device was lost: vkWaitSemaphores failed with {t}", .{e}),
             });
         };
@@ -197,16 +212,16 @@ pub const Device = struct {
     /// callbacks tagged with this device. Returns whether nothing is outstanding (a lost device has nothing that can finish).
     pub fn poll(self: *Device, wait: bool) bool {
         self.mutex.lock();
-        var lost: ?events.Entry = null;
-        if (!self.lost.load(.acquire)) {
-            if (wait and self.submitted > self.completed) lost = self.waitLocked();
-            if (lost == null) lost = self.retireLocked();
-        }
+        const target: u64 = if (wait and !self.lost.load(.acquire) and self.submitted > self.completed) self.submitted else 0;
+        self.mutex.unlock();
+        var lost: ?events.Entry = if (target != 0) self.waitFor(target) else null;
+        self.mutex.lock();
+        if (lost == null and !self.lost.load(.acquire)) lost = self.retireLocked();
         const idle = self.lost.load(.acquire) or self.submitted == self.completed;
         self.mutex.unlock();
         const inst = self.instance();
-        if (lost) |e| inst.deliver(e, self.lost_info.mode);
-        inst.fireReady(self, null);
+        if (lost) |e| inst.deliver(e, self.lostMode());
+        inst.fireReady(self.id, null);
         return idle;
     }
 };

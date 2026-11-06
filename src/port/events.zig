@@ -63,15 +63,18 @@ pub const Message = struct {
 pub const Payload = union(enum) {
     adapter: struct { info: c.WGPURequestAdapterCallbackInfo, status: c.WGPURequestAdapterStatus, adapter: c.WGPUAdapter },
     device: struct { info: c.WGPURequestDeviceCallbackInfo, status: c.WGPURequestDeviceStatus, device: c.WGPUDevice },
-    lost: struct { info: c.WGPUDeviceLostCallbackInfo, reason: c.WGPUDeviceLostReason },
+    /// `device` is the live device the loss is reported for; it is null when the device is gone (destroyed, or forgotten by
+    /// `Ready.forgetDevice` while the report waited).
+    lost: struct { info: c.WGPUDeviceLostCallbackInfo, reason: c.WGPUDeviceLostReason, device: c.WGPUDevice = null },
 };
 
 /// One ready callback.
 pub const Entry = struct {
     /// Order of arrival, set by `Ready.push`.
     seq: u64 = 0,
-    /// The device whose `poll` may fire it, or null for instance-level ones (adapter and device requests).
-    tag: ?*const anyopaque = null,
+    /// The id (`Instance.nextId`) of the device whose `poll` may fire it, or 0 for instance-level ones (adapter and device
+    /// requests). Ids are never reused, unlike addresses.
+    tag: u64 = 0,
     message: Message = .{},
     payload: Payload,
 };
@@ -82,8 +85,8 @@ pub fn fire(e: *const Entry) void {
         .adapter => |a| if (a.info.callback) |cb| cb(a.status, a.adapter, e.message.view(), a.info.userdata1, a.info.userdata2),
         .device => |d| if (d.info.callback) |cb| cb(d.status, d.device, e.message.view(), d.info.userdata1, d.info.userdata2),
         .lost => |l| if (l.info.callback) |cb| {
-            var no_device: c.WGPUDevice = null; // the device is being destroyed, or already gone
-            cb(&no_device, l.reason, e.message.view(), l.info.userdata1, l.info.userdata2);
+            var device = l.device; // null when the device is being destroyed or already gone
+            cb(&device, l.reason, e.message.view(), l.info.userdata1, l.info.userdata2);
         },
     }
 }
@@ -106,14 +109,21 @@ pub const Ready = struct {
         return self.next_seq;
     }
 
-    /// Removes and returns the oldest entry below `limit` that `only` (a device tag, or null for any) allows.
-    pub fn take(self: *Ready, only: ?*const anyopaque, limit: u64) ?Entry {
+    /// Removes and returns the oldest entry below `limit` that `only` (a device tag, or 0 for any) allows.
+    pub fn take(self: *Ready, only: u64, limit: u64) ?Entry {
         for (self.list.items, 0..) |e, i| {
             if (e.seq >= limit) return null;
-            if (only != null and e.tag != only) continue;
+            if (only != 0 and e.tag != only) continue;
             return self.list.orderedRemove(i);
         }
         return null;
+    }
+
+    /// Detaches the waiting loss reports of the device tagged `tag` from its handle, which is about to be freed.
+    pub fn forgetDevice(self: *Ready, tag: u64) void {
+        for (self.list.items) |*e| {
+            if (e.tag == tag and e.payload == .lost) e.payload.lost.device = null;
+        }
     }
 
     /// Frees the list.
@@ -223,30 +233,28 @@ test "ready entries come out oldest first" {
     try ready.push(std.testing.allocator, r.adapterEntry(1, "a"));
     try ready.push(std.testing.allocator, r.adapterEntry(2, "b"));
     const limit = ready.mark();
-    try std.testing.expectEqualStrings("a", ready.take(null, limit).?.message.text());
-    try std.testing.expectEqualStrings("b", ready.take(null, limit).?.message.text());
-    try std.testing.expect(ready.take(null, limit) == null);
+    try std.testing.expectEqualStrings("a", ready.take(0, limit).?.message.text());
+    try std.testing.expectEqualStrings("b", ready.take(0, limit).?.message.text());
+    try std.testing.expect(ready.take(0, limit) == null);
 }
 
 test "take honours the device tag and the cut-off" {
     var r: Recorder = .{};
     var ready: Ready = .{};
     defer ready.deinit(std.testing.allocator);
-    var d1: u8 = 0;
-    var d2: u8 = 0;
     var e = r.adapterEntry(1, "none");
     try ready.push(std.testing.allocator, e);
-    e.tag = &d1;
+    e.tag = 1;
     try ready.push(std.testing.allocator, e);
-    e.tag = &d2;
+    e.tag = 2;
     try ready.push(std.testing.allocator, e);
     const limit = ready.mark();
     try ready.push(std.testing.allocator, e); // arrives after the cut-off
-    try std.testing.expect(ready.take(&d2, limit).?.tag == @as(?*const anyopaque, &d2));
-    try std.testing.expect(ready.take(&d2, limit) == null); // the later d2 entry waits
-    try std.testing.expect(ready.take(&d1, limit).?.tag == @as(?*const anyopaque, &d1));
-    try std.testing.expect(ready.take(null, limit).?.tag == null);
-    try std.testing.expect(ready.take(null, limit) == null);
+    try std.testing.expect(ready.take(2, limit).?.tag == 2);
+    try std.testing.expect(ready.take(2, limit) == null); // the later d2 entry waits
+    try std.testing.expect(ready.take(1, limit).?.tag == 1);
+    try std.testing.expect(ready.take(0, limit).?.tag == 0);
+    try std.testing.expect(ready.take(0, limit) == null);
     try std.testing.expectEqual(@as(usize, 1), ready.list.items.len);
 }
 
@@ -256,4 +264,31 @@ test "futures carry increasing ids" {
     const b = f.make();
     try std.testing.expect(b.id > a.id);
     try std.testing.expect(a.id != 0);
+}
+
+test "forgetDevice detaches only that device's waiting loss reports" {
+    var r: Recorder = .{};
+    var ready: Ready = .{};
+    defer ready.deinit(std.testing.allocator);
+    var handle: u8 = 0;
+    const live: c.WGPUDevice = @ptrCast(&handle);
+    const lost: Payload = .{ .lost = .{ .info = .{}, .reason = c.WGPUDeviceLostReason_Unknown, .device = live } };
+    try ready.push(std.testing.allocator, .{ .tag = 1, .payload = lost });
+    try ready.push(std.testing.allocator, .{ .tag = 2, .payload = lost });
+    try ready.push(std.testing.allocator, r.adapterEntry(1, "x"));
+    ready.forgetDevice(1);
+    try std.testing.expect(ready.list.items[0].payload.lost.device == null);
+    try std.testing.expect(ready.list.items[1].payload.lost.device != null);
+}
+
+test "a loss report hands its live device to the callback" {
+    const Seen = struct {
+        var device: c.WGPUDevice = null;
+        fn on(d: [*c]const c.WGPUDevice, _: c.WGPUDeviceLostReason, _: c.WGPUStringView, _: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
+            device = d.*;
+        }
+    };
+    var handle: u8 = 0;
+    fire(&.{ .payload = .{ .lost = .{ .info = .{ .callback = Seen.on }, .reason = c.WGPUDeviceLostReason_Unknown, .device = @ptrCast(&handle) } } });
+    try std.testing.expect(@intFromPtr(Seen.device) == @intFromPtr(&handle));
 }

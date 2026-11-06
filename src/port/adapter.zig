@@ -39,9 +39,9 @@ pub const Description = struct {
         .depth_bias_clamp = true,
         .sampler_anisotropy = true,
     },
-    limits: vc.VkPhysicalDeviceLimits = .{},
+    limits: vc.VkPhysicalDeviceLimits = typicalLimits(),
     /// `VkPhysicalDeviceMaintenance4Properties.maxBufferSize`.
-    max_buffer_size: u64 = 0,
+    max_buffer_size: u64 = 1 << 32,
     /// Whether the device offers `VK_KHR_swapchain`.
     has_swapchain: bool = false,
 
@@ -117,11 +117,26 @@ pub fn hasExtension(list: []const vc.VkExtensionProperties, wanted: []const u8) 
 
 // ---------------------------------------------------------------- selection
 
-/// Whether the port can run on `d`: Vulkan 1.3, a graphics and compute queue family, and the features wgz's pipelines need.
+/// Whether the port can run on `d`: Vulkan 1.3, a graphics and compute queue family, the features wgz's pipelines need, and at
+/// least WebGPU's default limits (see `unmetLimit`).
 pub fn accepts(d: *const Description) bool {
+    return meetsRequirements(d) and unmetLimit(d) == null;
+}
+
+/// Everything `accepts` asks except the limits.
+pub fn meetsRequirements(d: *const Description) bool {
     return d.api_version >= vk.required_version and d.queue_family != null and
         d.features.independent_blend and d.features.fragment_stores_and_atomics and
         d.features.full_draw_index_uint32 and d.features.depth_bias_clamp;
+}
+
+/// The first device in `descs` that is acceptable but for its limits, with the limit it falls short on; the reason to give when
+/// nothing is accepted.
+pub fn limitRejection(descs: []const Description) ?struct { index: usize, limit: []const u8 } {
+    for (descs, 0..) |*d, i| {
+        if (meetsRequirements(d)) if (unmetLimit(d)) |l| return .{ .index = i, .limit = l };
+    }
+    return null;
 }
 
 /// Why no adapter was chosen.
@@ -305,45 +320,60 @@ pub fn defaultLimits() Limits {
     return l;
 }
 
-/// Lifts a maximum-class limit to `v` if that is more than the default.
-fn raise(l: *Limits, comptime name: []const u8, v: u64) void {
-    @field(l, name) = @max(@field(l, name), clampTo(name, v));
+/// Sets a limit to the Vulkan value the port can honour.
+fn setLimit(l: *Limits, comptime name: []const u8, v: u64) void {
+    @field(l, name) = clampTo(name, v);
 }
 
-/// The limits the port reports for `d`: each starts at the WebGPU default and is raised to the Vulkan value the port can honour.
+/// The limits `d` offers, from its Vulkan limits. The ones Vulkan has no counterpart for keep WebGPU's default.
 pub fn limitsFor(d: *const Description) Limits {
     const v = &d.limits;
     var l = defaultLimits();
-    raise(&l, "maxTextureDimension1D", v.maxImageDimension1D);
-    raise(&l, "maxTextureDimension2D", v.maxImageDimension2D);
-    raise(&l, "maxTextureDimension3D", v.maxImageDimension3D);
-    raise(&l, "maxTextureArrayLayers", v.maxImageArrayLayers);
-    raise(&l, "maxBindGroups", @min(v.maxBoundDescriptorSets, 8));
-    raise(&l, "maxDynamicUniformBuffersPerPipelineLayout", v.maxDescriptorSetUniformBuffersDynamic);
-    raise(&l, "maxDynamicStorageBuffersPerPipelineLayout", v.maxDescriptorSetStorageBuffersDynamic);
-    raise(&l, "maxSampledTexturesPerShaderStage", v.maxPerStageDescriptorSampledImages);
-    raise(&l, "maxSamplersPerShaderStage", v.maxPerStageDescriptorSamplers);
-    raise(&l, "maxStorageBuffersPerShaderStage", v.maxPerStageDescriptorStorageBuffers);
-    raise(&l, "maxStorageTexturesPerShaderStage", v.maxPerStageDescriptorStorageImages);
-    raise(&l, "maxUniformBuffersPerShaderStage", v.maxPerStageDescriptorUniformBuffers);
-    raise(&l, "maxUniformBufferBindingSize", v.maxUniformBufferRange);
-    raise(&l, "maxStorageBufferBindingSize", v.maxStorageBufferRange);
+    setLimit(&l, "maxTextureDimension1D", v.maxImageDimension1D);
+    setLimit(&l, "maxTextureDimension2D", v.maxImageDimension2D);
+    setLimit(&l, "maxTextureDimension3D", v.maxImageDimension3D);
+    setLimit(&l, "maxTextureArrayLayers", v.maxImageArrayLayers);
+    setLimit(&l, "maxBindGroups", @min(v.maxBoundDescriptorSets, 8));
+    setLimit(&l, "maxDynamicUniformBuffersPerPipelineLayout", v.maxDescriptorSetUniformBuffersDynamic);
+    setLimit(&l, "maxDynamicStorageBuffersPerPipelineLayout", v.maxDescriptorSetStorageBuffersDynamic);
+    setLimit(&l, "maxSampledTexturesPerShaderStage", v.maxPerStageDescriptorSampledImages);
+    setLimit(&l, "maxSamplersPerShaderStage", v.maxPerStageDescriptorSamplers);
+    setLimit(&l, "maxStorageBuffersPerShaderStage", v.maxPerStageDescriptorStorageBuffers);
+    setLimit(&l, "maxStorageTexturesPerShaderStage", v.maxPerStageDescriptorStorageImages);
+    setLimit(&l, "maxUniformBuffersPerShaderStage", v.maxPerStageDescriptorUniformBuffers);
+    setLimit(&l, "maxUniformBufferBindingSize", v.maxUniformBufferRange);
+    setLimit(&l, "maxStorageBufferBindingSize", v.maxStorageBufferRange);
     // wgpu-native reports 32 on lavapipe, where Vulkan says 16.
-    l.minUniformBufferOffsetAlignment = clampTo("minUniformBufferOffsetAlignment", @max(v.minUniformBufferOffsetAlignment, 32));
-    l.minStorageBufferOffsetAlignment = clampTo("minStorageBufferOffsetAlignment", @max(v.minStorageBufferOffsetAlignment, 32));
-    raise(&l, "maxVertexBuffers", v.maxVertexInputBindings);
-    raise(&l, "maxBufferSize", d.max_buffer_size);
-    raise(&l, "maxVertexAttributes", v.maxVertexInputAttributes);
-    raise(&l, "maxVertexBufferArrayStride", v.maxVertexInputBindingStride);
-    raise(&l, "maxInterStageShaderVariables", @as(u64, @min(v.maxVertexOutputComponents, v.maxFragmentInputComponents) / 4) -| 1);
-    raise(&l, "maxColorAttachments", @min(v.maxColorAttachments, 8));
-    raise(&l, "maxComputeWorkgroupStorageSize", v.maxComputeSharedMemorySize);
-    raise(&l, "maxComputeInvocationsPerWorkgroup", v.maxComputeWorkGroupInvocations);
-    raise(&l, "maxComputeWorkgroupSizeX", v.maxComputeWorkGroupSize[0]);
-    raise(&l, "maxComputeWorkgroupSizeY", v.maxComputeWorkGroupSize[1]);
-    raise(&l, "maxComputeWorkgroupSizeZ", v.maxComputeWorkGroupSize[2]);
-    raise(&l, "maxComputeWorkgroupsPerDimension", @min(v.maxComputeWorkGroupCount[0], @min(v.maxComputeWorkGroupCount[1], v.maxComputeWorkGroupCount[2])));
+    setLimit(&l, "minUniformBufferOffsetAlignment", @max(v.minUniformBufferOffsetAlignment, 32));
+    setLimit(&l, "minStorageBufferOffsetAlignment", @max(v.minStorageBufferOffsetAlignment, 32));
+    setLimit(&l, "maxVertexBuffers", v.maxVertexInputBindings);
+    setLimit(&l, "maxBufferSize", d.max_buffer_size);
+    setLimit(&l, "maxVertexAttributes", v.maxVertexInputAttributes);
+    setLimit(&l, "maxVertexBufferArrayStride", v.maxVertexInputBindingStride);
+    setLimit(&l, "maxInterStageShaderVariables", @as(u64, @min(v.maxVertexOutputComponents, v.maxFragmentInputComponents) / 4) -| 1);
+    setLimit(&l, "maxColorAttachments", @min(v.maxColorAttachments, 8));
+    setLimit(&l, "maxComputeWorkgroupStorageSize", v.maxComputeSharedMemorySize);
+    setLimit(&l, "maxComputeInvocationsPerWorkgroup", v.maxComputeWorkGroupInvocations);
+    setLimit(&l, "maxComputeWorkgroupSizeX", v.maxComputeWorkGroupSize[0]);
+    setLimit(&l, "maxComputeWorkgroupSizeY", v.maxComputeWorkGroupSize[1]);
+    setLimit(&l, "maxComputeWorkgroupSizeZ", v.maxComputeWorkGroupSize[2]);
+    setLimit(&l, "maxComputeWorkgroupsPerDimension", @min(v.maxComputeWorkGroupCount[0], @min(v.maxComputeWorkGroupCount[1], v.maxComputeWorkGroupCount[2])));
     return l;
+}
+
+/// The first limit of `d` that falls short of WebGPU's default (a maximum below it, an alignment above it), or null. A device
+/// with one is not a WebGPU adapter: the spec requires every adapter to offer at least the defaults, and the port reports and
+/// enforces what Vulkan gives rather than claiming more.
+pub fn unmetLimit(d: *const Description) ?[]const u8 {
+    const l = limitsFor(d);
+    inline for (rows) |r| {
+        const have: u64 = @field(l, r.name);
+        switch (r.class) {
+            .maximum => if (have < r.default) return r.name,
+            .alignment => if (have > r.default) return r.name,
+        }
+    }
+    return null;
 }
 
 /// The limits a device gets when it asks for `requested` (null: all defaults) on an adapter reporting `supported`.
@@ -585,7 +615,8 @@ test "no feature is reported yet, and unknown feature names map to none" {
     try testing.expect(featureFromName(0xdead) == null);
 }
 
-fn lavapipeLimits() vc.VkPhysicalDeviceLimits {
+/// Vulkan limits like lavapipe's, which clear every WebGPU default: what hand-built descriptions start with.
+pub fn typicalLimits() vc.VkPhysicalDeviceLimits {
     return .{
         .maxImageDimension1D = 16384,
         .maxImageDimension2D = 16384,
@@ -626,8 +657,8 @@ test "limits start at the WebGPU defaults" {
     try testing.expectEqual(@as(u32, 0), l.maxImmediateSize);
 }
 
-test "limits are raised to the Vulkan values the port can honour" {
-    var d: Description = .{ .limits = lavapipeLimits(), .max_buffer_size = 1 << 32 };
+test "limits are the Vulkan values the port can honour" {
+    var d: Description = .{ .limits = typicalLimits(), .max_buffer_size = 1 << 32 };
     const l = limitsFor(&d);
     try testing.expectEqual(@as(u32, 16384), l.maxTextureDimension1D);
     try testing.expectEqual(@as(u32, 16384), l.maxTextureDimension2D);
@@ -644,12 +675,43 @@ test "limits are raised to the Vulkan values the port can honour" {
     try testing.expectEqual(@as(u32, 1024), l.maxComputeWorkgroupSizeZ);
     try testing.expectEqual(@as(u32, 65535), l.maxComputeWorkgroupsPerDimension);
     try testing.expectEqual(@as(u32, 8), l.maxColorAttachments);
-    d.limits.maxVertexInputBindings = 4; // below the default: the default stays
-    try testing.expectEqual(@as(u32, 8), limitsFor(&d).maxVertexBuffers);
+    d.limits.maxVertexInputBindings = 4; // below the default: reported as it is, and the device is refused (see unmetLimit)
+    try testing.expectEqual(@as(u32, 4), limitsFor(&d).maxVertexBuffers);
+}
+
+test "a device below a WebGPU default limit is no adapter, and says which limit" {
+    var d = testDesc("weak", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
+    try testing.expect(unmetLimit(&d) == null);
+    d.limits.maxVertexInputBindings = 4;
+    try testing.expectEqualStrings("maxVertexBuffers", unmetLimit(&d).?);
+    try testing.expect(!accepts(&d));
+    try testing.expect(meetsRequirements(&d));
+    d = testDesc("weak", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
+    d.limits.minUniformBufferOffsetAlignment = 512; // an alignment above the default is a shortfall too
+    try testing.expectEqualStrings("minUniformBufferOffsetAlignment", unmetLimit(&d).?);
+    d = testDesc("weak", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
+    d.max_buffer_size = 1 << 20;
+    try testing.expectEqualStrings("maxBufferSize", unmetLimit(&d).?);
+    d = testDesc("weak", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
+    d.limits.maxImageDimension2D = 4096;
+    try testing.expect(!accepts(&d));
+    try testing.expectError(error.NoAdapter, select(&.{d}, .{}));
+}
+
+test "limitRejection finds a device that fails only on limits" {
+    var weak = testDesc("weak", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
+    weak.limits.maxImageDimension2D = 4096;
+    var old = testDesc("old", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
+    old.api_version = vk.makeVersion(1, 2, 0);
+    old.limits.maxImageDimension2D = 4096;
+    const r = limitRejection(&.{ old, weak }).?;
+    try testing.expectEqual(@as(usize, 1), r.index);
+    try testing.expectEqualStrings("maxTextureDimension2D", r.limit);
+    try testing.expect(limitRejection(&.{ old, testDesc("ok", vc.VK_PHYSICAL_DEVICE_TYPE_CPU) }) == null);
 }
 
 test "offset alignments are at least 32 and inter-stage variables follow the component counts" {
-    var d: Description = .{ .limits = lavapipeLimits() };
+    var d: Description = .{ .limits = typicalLimits() };
     var l = limitsFor(&d);
     try testing.expectEqual(@as(u32, 32), l.minUniformBufferOffsetAlignment);
     try testing.expectEqual(@as(u32, 32), l.minStorageBufferOffsetAlignment);
@@ -664,7 +726,7 @@ test "offset alignments are at least 32 and inter-stage variables follow the com
 }
 
 test "maxBindGroups is capped at 8 and the dispatch limit is the smallest axis" {
-    var d: Description = .{ .limits = lavapipeLimits() };
+    var d: Description = .{ .limits = typicalLimits() };
     d.limits.maxBoundDescriptorSets = 32;
     d.limits.maxComputeWorkGroupCount = .{ 65535, 1000000, 70000 };
     d.limits.maxColorAttachments = 16;
@@ -675,7 +737,7 @@ test "maxBindGroups is capped at 8 and the dispatch limit is the smallest axis" 
 }
 
 test "resolving no requested limits gives the defaults" {
-    const d: Description = .{ .limits = lavapipeLimits() };
+    const d: Description = .{ .limits = typicalLimits() };
     const supported = limitsFor(&d);
     var failed: []const u8 = "";
     const got = try resolveLimits(&supported, null, &failed);
@@ -683,7 +745,7 @@ test "resolving no requested limits gives the defaults" {
 }
 
 test "unset requested limits take the default and set ones within the adapter's are kept" {
-    const d: Description = .{ .limits = lavapipeLimits() };
+    const d: Description = .{ .limits = typicalLimits() };
     const supported = limitsFor(&d);
     var req: Limits = .{};
     inline for (rows) |r| @field(req, r.name) = if (FieldType(r.name) == u64) undefined_u64 else undefined_u32;
@@ -701,7 +763,7 @@ test "unset requested limits take the default and set ones within the adapter's 
 }
 
 test "a requested limit better than the adapter's is refused by name" {
-    const d: Description = .{ .limits = lavapipeLimits() };
+    const d: Description = .{ .limits = typicalLimits() };
     const supported = limitsFor(&d);
     var req: Limits = .{};
     inline for (rows) |r| @field(req, r.name) = if (FieldType(r.name) == u64) undefined_u64 else undefined_u32;

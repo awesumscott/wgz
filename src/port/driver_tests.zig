@@ -9,6 +9,7 @@ const adapter_mod = @import("adapter.zig");
 const instance_mod = @import("instance.zig");
 const device_mod = @import("device.zig");
 const fake = @import("fake_vk.zig");
+const port = @import("port.zig");
 
 const t = std.testing;
 const vc = vk.c;
@@ -20,7 +21,8 @@ const process = c.WGPUCallbackMode_AllowProcessEvents;
 const spontaneous = c.WGPUCallbackMode_AllowSpontaneous;
 
 fn fakeDevice(name: []const u8, device_type: vc.VkPhysicalDeviceType) fake.Device {
-    var d: adapter_mod.Description = .{ .device_type = device_type, .limits = .{ .timestampPeriod = 52.083 } };
+    var d: adapter_mod.Description = .{ .device_type = device_type };
+    d.limits.timestampPeriod = 52.083;
     adapter_mod.setName(&d, name);
     return .{ .desc = d };
 }
@@ -67,6 +69,7 @@ const DeviceResult = struct {
     text: [256]u8 = undefined,
     text_len: usize = 0,
     lost_calls: usize = 0,
+    lost_device: c.WGPUDevice = null,
     lost_reason: c.WGPUDeviceLostReason = 0,
     lost_text: [256]u8 = undefined,
     lost_len: usize = 0,
@@ -83,9 +86,10 @@ const DeviceResult = struct {
         @memcpy(self.text[0..msg.length], msg.data[0..msg.length]);
     }
 
-    fn onLost(_: [*c]const c.WGPUDevice, reason: c.WGPUDeviceLostReason, msg: c.WGPUStringView, ud1: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
+    fn onLost(device: [*c]const c.WGPUDevice, reason: c.WGPUDeviceLostReason, msg: c.WGPUStringView, ud1: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
         const self: *DeviceResult = @ptrCast(@alignCast(ud1.?));
         self.lost_calls += 1;
+        self.lost_device = device.*;
         self.lost_reason = reason;
         self.lost_len = msg.length;
         @memcpy(self.lost_text[0..msg.length], msg.data[0..msg.length]);
@@ -128,7 +132,7 @@ const Stack = struct {
     fn init(self: *Stack, lost_mode: ?c.WGPUCallbackMode) !void {
         self.dev_result = .{};
         self.inst = try newInstance();
-        errdefer object.release(self.inst);
+        errdefer self.inst.releasePublic();
         var ar: AdapterResult = .{};
         _ = self.inst.requestAdapter(null, ar.info(process));
         self.inst.processEvents();
@@ -153,7 +157,7 @@ test "an instance whose loader lacks an entry point answers Unavailable and stil
     inst.processEvents();
     try eq(c.WGPURequestAdapterStatus_Unavailable, r.status);
     try t.expectEqualStrings("the Vulkan loader lacks vkCreateInstance", r.message());
-    object.release(inst);
+    inst.releasePublic();
     try t.expectEqual(@as(i32, 0), fake.seen.live_instances);
 }
 
@@ -164,7 +168,7 @@ test "an old loader, a 1.0 loader and a failing vkCreateInstance each give a rea
     _ = inst.requestAdapter(null, r.info(process));
     inst.processEvents();
     try t.expectEqualStrings("the Vulkan loader is version 1.2, 1.3 is needed", r.message());
-    object.release(inst);
+    inst.releasePublic();
 
     fake.reset(.{ .hidden = &.{"vkEnumerateInstanceVersion"} });
     inst = try newInstance();
@@ -172,7 +176,7 @@ test "an old loader, a 1.0 loader and a failing vkCreateInstance each give a rea
     _ = inst.requestAdapter(null, r.info(process));
     inst.processEvents();
     try t.expectEqualStrings("the Vulkan loader is version 1.0, 1.3 is needed", r.message());
-    object.release(inst);
+    inst.releasePublic();
 
     fake.reset(.{ .create_instance = vc.VK_ERROR_INCOMPATIBLE_DRIVER });
     inst = try newInstance();
@@ -181,7 +185,7 @@ test "an old loader, a 1.0 loader and a failing vkCreateInstance each give a rea
     inst.processEvents();
     try eq(c.WGPURequestAdapterStatus_Unavailable, r.status);
     try t.expectEqualStrings("vkCreateInstance failed: Unknown", r.message());
-    object.release(inst);
+    inst.releasePublic();
 
     fake.reset(.{ .hidden = &.{"vkEnumeratePhysicalDevices"} });
     inst = try newInstance();
@@ -189,14 +193,14 @@ test "an old loader, a 1.0 loader and a failing vkCreateInstance each give a rea
     _ = inst.requestAdapter(null, r.info(process));
     inst.processEvents();
     try t.expectEqualStrings("the Vulkan instance lacks vkEnumeratePhysicalDevices", r.message());
-    object.release(inst);
+    inst.releasePublic();
     try t.expectEqual(@as(i32, 0), fake.seen.live_instances);
 }
 
 test "the instance enables the surface and debug extensions the loader offers" {
     fake.reset(.{});
     const inst = try newInstance();
-    defer object.release(inst);
+    defer inst.releasePublic();
     try t.expect(fake.seen.hasInstanceExtension("VK_KHR_surface"));
     try t.expect(fake.seen.hasInstanceExtension("VK_EXT_debug_utils"));
     try t.expect(!fake.seen.hasInstanceExtension("VK_KHR_win32_surface")); // the loader did not offer it
@@ -208,23 +212,23 @@ test "WGZ_VK_VALIDATION asks for the validation layer and routes its messages to
     var inst = try Instance.create(std.heap.page_allocator, true, .{ .fake = fake.getter() }, true);
     try t.expectEqual(@as(u32, 1), fake.seen.enabled_layer_count);
     try t.expectEqual(@as(i32, 1), fake.seen.live_messengers);
-    object.release(inst);
+    inst.releasePublic();
     try t.expectEqual(@as(i32, 0), fake.seen.live_messengers);
     // Not asked for: not enabled even though offered. Asked for but not installed: nothing is enabled.
     inst = try Instance.create(std.heap.page_allocator, true, .{ .fake = fake.getter() }, false);
     try t.expectEqual(@as(u32, 0), fake.seen.enabled_layer_count);
-    object.release(inst);
+    inst.releasePublic();
     fake.reset(.{});
     inst = try Instance.create(std.heap.page_allocator, true, .{ .fake = fake.getter() }, true);
     try t.expectEqual(@as(u32, 0), fake.seen.enabled_layer_count);
     try t.expectEqual(@as(i32, 0), fake.seen.live_messengers);
-    object.release(inst);
+    inst.releasePublic();
 }
 
 test "a process-events callback waits for processEvents and a spontaneous one fires inline" {
     fake.reset(.{ .devices = &.{fakeDevice("gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)} });
     const inst = try newInstance();
-    defer object.release(inst);
+    defer inst.releasePublic();
     var queued: AdapterResult = .{};
     const f1 = inst.requestAdapter(null, queued.info(process));
     try t.expectEqual(@as(usize, 0), queued.calls);
@@ -247,7 +251,7 @@ test "requestAdapter takes the best device, honours low power and fallback, and 
         fakeDevice("dgpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU),
     } });
     const inst = try newInstance();
-    defer object.release(inst);
+    defer inst.releasePublic();
 
     var r: AdapterResult = .{};
     _ = inst.requestAdapter(null, r.info(spontaneous));
@@ -284,13 +288,13 @@ test "requestAdapter says Unavailable when no device is accepted or a fallback i
     _ = inst.requestAdapter(null, r.info(spontaneous));
     try t.expectEqualStrings("dgpu", r.adapterPtr().desc.name());
     object.release(r.adapterPtr());
-    object.release(inst);
+    inst.releasePublic();
 
     var no_gfx = fakeDevice("compute-only", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
     no_gfx.graphics = false;
     fake.reset(.{ .devices = &.{no_gfx} });
     inst = try newInstance();
-    defer object.release(inst);
+    defer inst.releasePublic();
     r = .{};
     _ = inst.requestAdapter(null, r.info(spontaneous));
     try eq(c.WGPURequestAdapterStatus_Unavailable, r.status);
@@ -304,7 +308,7 @@ test "the adapter reports its description, info, no features and the Vulkan time
     d.desc.limits.maxImageDimension2D = 32768;
     fake.reset(.{ .devices = &.{d} });
     const inst = try newInstance();
-    defer object.release(inst);
+    defer inst.releasePublic();
     var r: AdapterResult = .{};
     _ = inst.requestAdapter(null, r.info(spontaneous));
     const a = r.adapterPtr();
@@ -331,7 +335,7 @@ test "requestDevice makes a device with a timeline semaphore, the 1.3 features a
     defer {
         object.release(s.device);
         object.release(s.adapter);
-        object.release(s.inst);
+        s.inst.releasePublic();
     }
     try t.expect(fake.seen.timeline_semaphore_created);
     try t.expect(fake.seen.timeline_semaphore_enabled);
@@ -352,7 +356,7 @@ test "a device on an adapter without a swapchain extension enables none" {
     defer {
         object.release(s.device);
         object.release(s.adapter);
-        object.release(s.inst);
+        s.inst.releasePublic();
     }
     try t.expectEqual(@as(u32, 0), fake.seen.device_extension_count);
 }
@@ -370,7 +374,7 @@ test "several devices can share an adapter" {
     object.release(second.devicePtr());
     object.release(s.device);
     object.release(s.adapter);
-    object.release(s.inst);
+    s.inst.releasePublic();
     try t.expectEqual(@as(i32, 0), fake.seen.live_devices);
 }
 
@@ -384,13 +388,13 @@ test "requestDevice with no descriptor uses the defaults" {
     try eq(c.WGPURequestDeviceStatus_Success, dr.status);
     object.release(dr.devicePtr());
     object.release(ar.adapterPtr());
-    object.release(inst);
+    inst.releasePublic();
 }
 
 test "requestDevice grants a feature the adapter reports and the device has it" {
     fake.reset(.{ .devices = &.{fakeDevice("gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)} });
     const inst = try newInstance();
-    defer object.release(inst);
+    defer inst.releasePublic();
     var ar: AdapterResult = .{};
     _ = inst.requestAdapter(null, ar.info(spontaneous));
     const a = ar.adapterPtr();
@@ -413,7 +417,7 @@ test "requestDevice grants a feature the adapter reports and the device has it" 
 test "requestDevice rejects a feature the adapter lacks, with a message" {
     fake.reset(.{ .devices = &.{fakeDevice("gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)} });
     const inst = try newInstance();
-    defer object.release(inst);
+    defer inst.releasePublic();
     var ar: AdapterResult = .{};
     _ = inst.requestAdapter(null, ar.info(spontaneous));
     const a = ar.adapterPtr();
@@ -435,7 +439,7 @@ test "requestDevice rejects a feature the adapter lacks, with a message" {
 test "requestDevice rejects a limit beyond the adapter's, naming it, and accepts one within" {
     fake.reset(.{ .devices = &.{fakeDevice("gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)} });
     const inst = try newInstance();
-    defer object.release(inst);
+    defer inst.releasePublic();
     var ar: AdapterResult = .{};
     _ = inst.requestAdapter(null, ar.info(spontaneous));
     const a = ar.adapterPtr();
@@ -469,7 +473,7 @@ test "a failing vkCreateDevice ends the request with Error and leaves nothing be
     try eq(c.WGPURequestDeviceStatus_Error, dr.status);
     try t.expectEqualStrings("cannot create the device: OutOfDeviceMemory", dr.message());
     object.release(ar.adapterPtr());
-    object.release(inst);
+    inst.releasePublic();
 }
 
 test "a device whose entry point is missing is not created" {
@@ -482,7 +486,7 @@ test "a device whose entry point is missing is not created" {
     try eq(c.WGPURequestDeviceStatus_Error, dr.status);
     try t.expectEqual(@as(i32, 0), fake.seen.live_devices);
     object.release(ar.adapterPtr());
-    object.release(inst);
+    inst.releasePublic();
 }
 
 test "the queue is the device's: GetQueue adds a device reference and the timestamp period comes from Vulkan" {
@@ -490,15 +494,15 @@ test "the queue is the device's: GetQueue adds a device reference and the timest
     var s: Stack = undefined;
     try s.init(null);
     const before = s.device.object.refs.load(.monotonic);
-    object.retain(s.device); // wgpuDeviceGetQueue
+    const queue = port.wgpuDeviceGetQueue(object.handleOf(c.WGPUDevice, s.device));
     try t.expectEqual(before + 1, s.device.object.refs.load(.monotonic));
-    try t.expect(s.device.queue.device() == s.device);
-    try t.expectEqual(@as(f32, 52.083), s.device.queue.timestampPeriod());
-    object.release(s.device.queue.device()); // wgpuQueueRelease
+    try t.expect(object.cast(device_mod.Queue, queue, "test").device() == s.device);
+    try t.expectEqual(@as(f32, 52.083), port.wgpuQueueGetTimestampPeriod(queue));
+    port.wgpuQueueRelease(queue);
     try t.expectEqual(before, s.device.object.refs.load(.monotonic));
     object.release(s.device);
     object.release(s.adapter);
-    object.release(s.inst);
+    s.inst.releasePublic();
 }
 
 test "releasing the instance, adapter, device and queue in any order frees everything" {
@@ -507,7 +511,7 @@ test "releasing the instance, adapter, device and queue in any order frees every
         fake.reset(.{ .devices = &.{fakeDevice("gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)} });
         var s: Stack = undefined;
         try s.init(null);
-        object.retain(s.device); // the queue handle
+        const queue = port.wgpuDeviceGetQueue(object.handleOf(c.WGPUDevice, s.device));
         var remaining = [_]u8{ 0, 1, 2, 3 };
         var left: usize = 4;
         var rest = code;
@@ -515,10 +519,10 @@ test "releasing the instance, adapter, device and queue in any order frees every
             const pick = rest % left;
             rest /= left;
             switch (remaining[pick]) {
-                0 => object.release(s.inst),
+                0 => s.inst.releasePublic(),
                 1 => object.release(s.adapter),
                 2 => object.release(s.device),
-                else => object.release(s.device.queue.device()),
+                else => port.wgpuQueueRelease(queue),
             }
             remaining[pick] = remaining[left - 1];
         }
@@ -537,7 +541,7 @@ test "an uncaptured error reaches the descriptor's callback synchronously and st
     defer {
         object.release(s.device);
         object.release(s.adapter);
-        object.release(s.inst);
+        s.inst.releasePublic();
     }
     s.device.fail(.validation, "wgpuDeviceCreateBuffer", "size {d} is not valid", .{3});
     try t.expectEqual(@as(usize, 1), s.dev_result.errors);
@@ -557,7 +561,7 @@ test "poll with nothing submitted returns true, and the serials follow the timel
     defer {
         object.release(s.device);
         object.release(s.adapter);
-        object.release(s.inst);
+        s.inst.releasePublic();
     }
     try t.expect(s.device.poll(false));
     try t.expect(s.device.poll(true));
@@ -583,7 +587,7 @@ test "poll(true) waits on the submitted serial with the hang timeout" {
     defer {
         object.release(s.device);
         object.release(s.adapter);
-        object.release(s.inst);
+        s.inst.releasePublic();
     }
     try t.expectEqual(device_mod.default_hang_timeout_ms, s.device.hang_timeout_ms);
     s.device.submitted = 4;
@@ -611,7 +615,7 @@ test "a submission that does not complete in the hang timeout loses the device o
     s.inst.processEvents();
     object.release(s.device);
     object.release(s.adapter);
-    object.release(s.inst);
+    s.inst.releasePublic();
     try t.expectEqual(@as(usize, 1), s.dev_result.lost_calls); // no Destroyed report on top
     try t.expectEqual(@as(u32, 0), fake.seen.idle_waits); // a lost device is not waited on
 }
@@ -626,7 +630,7 @@ test "other wait failures lose the device too" {
     try t.expectEqualStrings("the device was lost: vkWaitSemaphores failed with DeviceLost", s.dev_result.lost_text[0..s.dev_result.lost_len]);
     object.release(s.device);
     object.release(s.adapter);
-    object.release(s.inst);
+    s.inst.releasePublic();
 }
 
 test "a device that cannot read its timeline is lost, from poll or from processEvents" {
@@ -642,7 +646,7 @@ test "a device that cannot read its timeline is lost, from poll or from processE
         try t.expect(std.mem.indexOf(u8, s.dev_result.lost_text[0..s.dev_result.lost_len], "vkGetSemaphoreCounterValue") != null);
         object.release(s.device);
         object.release(s.adapter);
-        object.release(s.inst);
+        s.inst.releasePublic();
         try t.expectEqual(@as(usize, 1), s.dev_result.lost_calls);
     }
 }
@@ -658,7 +662,7 @@ test "a loss without a callback reports nothing but still silences errors" {
     try t.expectEqual(@as(usize, 0), s.dev_result.lost_calls);
     object.release(s.device);
     object.release(s.adapter);
-    object.release(s.inst);
+    s.inst.releasePublic();
 }
 
 test "destroying a device reports Destroyed to its loss callback once: inline, from processEvents, or at instance teardown" {
@@ -671,7 +675,7 @@ test "destroying a device reports Destroyed to its loss callback once: inline, f
     try t.expectEqual(@as(c.WGPUDeviceLostReason, c.WGPUDeviceLostReason_Destroyed), s.dev_result.lost_reason);
     try t.expectEqual(@as(u32, 1), fake.seen.idle_waits);
     object.release(s.adapter);
-    object.release(s.inst);
+    s.inst.releasePublic();
     try t.expectEqual(@as(usize, 1), s.dev_result.lost_calls);
 
     // Process events: queued, then fired by the pump.
@@ -682,7 +686,7 @@ test "destroying a device reports Destroyed to its loss callback once: inline, f
     s.inst.processEvents();
     try t.expectEqual(@as(usize, 1), s.dev_result.lost_calls);
     object.release(s.adapter);
-    object.release(s.inst);
+    s.inst.releasePublic();
     try t.expectEqual(@as(usize, 1), s.dev_result.lost_calls);
 
     // Never pumped: the instance's teardown still reports it.
@@ -691,7 +695,7 @@ test "destroying a device reports Destroyed to its loss callback once: inline, f
     object.release(s.device);
     object.release(s.adapter);
     try t.expectEqual(@as(usize, 0), s.dev_result.lost_calls);
-    object.release(s.inst);
+    s.inst.releasePublic();
     try t.expectEqual(@as(usize, 1), s.dev_result.lost_calls);
 }
 
@@ -708,7 +712,7 @@ test "poll fires only the callbacks tagged with its device" {
     try t.expectEqual(@as(usize, 1), s.dev_result.lost_calls);
     object.release(other.adapterPtr());
     object.release(s.adapter);
-    object.release(s.inst);
+    s.inst.releasePublic();
 }
 
 // ---------------------------------------------------------------- allocation failure
@@ -717,7 +721,7 @@ test "poll fires only the callbacks tagged with its device" {
 fn stackOn(parent: std.mem.Allocator) !void {
     fake.reset(.{ .devices = &.{fakeDevice("gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)} });
     const inst = try Instance.create(parent, false, .{ .fake = fake.getter() }, false);
-    defer object.release(inst);
+    defer inst.releasePublic();
     inst.processEvents();
     for ([_]c.WGPUCallbackMode{ process, spontaneous }) |mode| {
         var ar: AdapterResult = .{};
@@ -771,15 +775,44 @@ test "a device request that cannot be queued fires with an error and frees the d
         if (dr.status == c.WGPURequestDeviceStatus_Success) object.release(dr.devicePtr()) else try t.expect(dr.device == null);
         try t.expectEqual(@as(i32, 0), fake.seen.live_devices);
         object.release(a);
-        object.release(inst);
+        inst.releasePublic();
     }
 }
 
-test "the validation layer's messages are logged by severity" {
+const Sunk = struct {
+    var level: ?std.log.Level = null;
+    var text: [64]u8 = undefined;
+    var len: usize = 0;
+    var calls: usize = 0;
+
+    fn sink(l: std.log.Level, msg: []const u8) void {
+        level = l;
+        len = msg.len;
+        @memcpy(text[0..msg.len], msg);
+        calls += 1;
+    }
+};
+
+test "the validation layer's messages reach the sink at their severity and never abort the call" {
+    const saved = instance_mod.message_sink;
+    defer instance_mod.message_sink = saved;
+    instance_mod.message_sink = Sunk.sink;
+    Sunk.calls = 0;
     const data: vc.VkDebugUtilsMessengerCallbackDataEXT = .{ .pMessage = "layer says hi" };
-    // Info is below the test log level, so it prints nothing; warnings and errors are covered where they would fail the run.
-    try t.expectEqual(@as(vc.VkBool32, 0), instance_mod.debugMessage(vc.VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT, 0, &data, null));
-    try t.expectEqual(@as(vc.VkBool32, 0), instance_mod.debugMessage(vc.VK_DEBUG_UTILS_MESSAGE_SEVERITY_VERBOSE_BIT_EXT, 0, null, null));
+    const cases = [_]struct { vc.VkDebugUtilsMessageSeverityFlagBitsEXT, std.log.Level }{
+        .{ vc.VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT, .err },
+        .{ vc.VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT, .warn },
+        .{ vc.VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT, .info },
+        .{ vc.VK_DEBUG_UTILS_MESSAGE_SEVERITY_VERBOSE_BIT_EXT, .debug },
+    };
+    for (cases) |cs| {
+        try t.expectEqual(@as(vc.VkBool32, 0), instance_mod.debugMessage(cs[0], 0, &data, null));
+        try t.expectEqual(cs[1], Sunk.level.?);
+        try t.expectEqualStrings("layer says hi", Sunk.text[0..Sunk.len]);
+    }
+    try t.expectEqual(@as(usize, 4), Sunk.calls);
+    _ = instance_mod.debugMessage(vc.VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT, 0, null, null);
+    try t.expectEqual(@as(usize, 0), Sunk.len); // no data: an empty message
 }
 
 // ---------------------------------------------------------------- pure helpers of the instance
@@ -811,7 +844,7 @@ test "the system loader finds a device, makes a device, polls and tears down (sk
     var ar: AdapterResult = .{};
     _ = inst.requestAdapter(null, ar.info(spontaneous));
     if (ar.status != c.WGPURequestAdapterStatus_Success) {
-        object.release(inst);
+        inst.releasePublic();
         return error.SkipZigTest;
     }
     const a = ar.adapterPtr();
@@ -828,11 +861,244 @@ test "the system loader finds a device, makes a device, polls and tears down (sk
     try t.expect(d.queue.timestampPeriod() >= 0);
     object.release(d);
     object.release(a);
-    object.release(inst);
+    inst.releasePublic();
     try t.expectEqual(@as(u32, 0), vk.loaderRefs());
 }
 
 /// `expectEqual` for a translated C constant (typed `c_int`) against a value of the field's unsigned type.
 fn eq(expected: anytype, actual: anytype) !void {
     try t.expectEqual(@as(@TypeOf(actual), @intCast(expected)), actual);
+}
+
+// ---------------------------------------------------------------- instance release, ids, locks, loss under allocation failure
+
+test "releasing the instance with a request still queued cancels it once and frees what it carried" {
+    fake.reset(.{ .devices = &.{fakeDevice("gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)} });
+    // An adapter request nobody pumped.
+    var inst = try newInstance();
+    var ar: AdapterResult = .{};
+    _ = inst.requestAdapter(null, ar.info(process));
+    try t.expectEqual(@as(usize, 0), ar.calls);
+    inst.releasePublic();
+    try t.expectEqual(@as(usize, 1), ar.calls);
+    try eq(c.WGPURequestAdapterStatus_CallbackCancelled, ar.status);
+    try t.expect(ar.adapter == null);
+    try t.expectEqual(@as(i32, 0), fake.seen.live_instances); // the adapter it carried held the instance; now both are gone
+
+    // A device request nobody pumped: the adapter is the user's, the device it carries is freed.
+    inst = try newInstance();
+    ar = .{};
+    _ = inst.requestAdapter(null, ar.info(spontaneous));
+    const a = ar.adapterPtr();
+    var dr: DeviceResult = .{};
+    _ = a.requestDevice(null, dr.info(process));
+    try t.expectEqual(@as(i32, 1), fake.seen.live_devices);
+    inst.releasePublic();
+    try t.expectEqual(@as(usize, 1), dr.calls);
+    try eq(c.WGPURequestDeviceStatus_CallbackCancelled, dr.status);
+    try t.expect(dr.device == null);
+    try t.expectEqual(@as(i32, 0), fake.seen.live_devices);
+    try t.expectEqual(@as(i32, 1), fake.seen.live_instances); // the user's adapter still holds it
+
+    // With no public reference left a new queued request cannot be pumped either: it is cancelled at once.
+    var late: DeviceResult = .{};
+    _ = a.requestDevice(null, late.info(process));
+    try t.expectEqual(@as(usize, 1), late.calls);
+    try eq(c.WGPURequestDeviceStatus_CallbackCancelled, late.status);
+    try t.expectEqual(@as(i32, 0), fake.seen.live_devices);
+    object.release(a);
+    try t.expectEqual(@as(i32, 0), fake.seen.live_instances);
+}
+
+test "an instance released while another public reference remains keeps its queue" {
+    fake.reset(.{ .devices = &.{fakeDevice("gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)} });
+    const inst = try newInstance();
+    inst.public_refs.store(2, .monotonic);
+    object.retain(inst);
+    var ar: AdapterResult = .{};
+    _ = inst.requestAdapter(null, ar.info(process));
+    inst.releasePublic();
+    try t.expectEqual(@as(usize, 0), ar.calls);
+    inst.processEvents();
+    try eq(c.WGPURequestAdapterStatus_Success, ar.status);
+    object.release(ar.adapterPtr());
+    inst.releasePublic();
+}
+
+test "a device's loss report is not fired by a new device that reuses its address" {
+    // smp_allocator hands a freed slot back; the leak-checking allocators never reuse an address.
+    var reused = false;
+    var attempt: usize = 0;
+    while (attempt < 16 and !reused) : (attempt += 1) {
+        fake.reset(.{ .devices = &.{fakeDevice("gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)} });
+        const inst = try Instance.create(std.heap.smp_allocator, false, .{ .fake = fake.getter() }, false);
+        var ar: AdapterResult = .{};
+        _ = inst.requestAdapter(null, ar.info(spontaneous));
+        const a = ar.adapterPtr();
+        var first: DeviceResult = .{};
+        const first_desc = first.descriptor(process);
+        _ = a.requestDevice(&first_desc, first.info(spontaneous));
+        const first_address = @intFromPtr(first.devicePtr());
+        object.release(first.devicePtr()); // queues "Destroyed", tagged with the first device
+        var second: DeviceResult = .{};
+        const second_desc = second.descriptor(process);
+        _ = a.requestDevice(&second_desc, second.info(spontaneous));
+        const d = second.devicePtr();
+        if (@intFromPtr(d) == first_address) {
+            reused = true;
+            _ = d.poll(false);
+            try t.expectEqual(@as(usize, 0), first.lost_calls); // the new device's poll is not the old one's
+            try t.expectEqual(@as(usize, 0), second.lost_calls);
+            inst.processEvents();
+            try t.expectEqual(@as(usize, 1), first.lost_calls);
+            try t.expect(first.lost_device == null);
+        }
+        object.release(d);
+        object.release(a);
+        inst.releasePublic();
+    }
+    if (!reused) return error.TestUnexpectedResult; // smp_allocator should hand the freed slot back; if not, this test proves nothing
+}
+
+test "a loss callback gets the live device when the device is lost and none when it is destroyed" {
+    fake.reset(.{ .devices = &.{fakeDevice("gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)}, .wait_result = vc.VK_TIMEOUT });
+    var s: Stack = undefined;
+    try s.init(c.WGPUCallbackMode_AllowProcessEvents);
+    s.device.submitted = 1;
+    s.device.hang_timeout_ms = 1;
+    _ = s.device.poll(true);
+    try t.expectEqual(@as(usize, 1), s.dev_result.lost_calls);
+    try t.expect(s.dev_result.lost_device == s.dev_result.device);
+    object.release(s.device);
+    object.release(s.adapter);
+    s.inst.releasePublic();
+
+    fake.reset(.{ .devices = &.{fakeDevice("gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)} });
+    try s.init(c.WGPUCallbackMode_AllowSpontaneous);
+    object.release(s.device);
+    try t.expectEqual(@as(usize, 1), s.dev_result.lost_calls);
+    try t.expect(s.dev_result.lost_device == null);
+    object.release(s.adapter);
+    s.inst.releasePublic();
+}
+
+test "a loss callback with the zero mode is pumped like AllowProcessEvents instead of panicking" {
+    fake.reset(.{ .devices = &.{fakeDevice("gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)}, .wait_result = vc.VK_TIMEOUT });
+    var s: Stack = undefined;
+    try s.init(0);
+    s.device.submitted = 1;
+    s.device.hang_timeout_ms = 1;
+    _ = s.device.poll(true);
+    try t.expectEqual(@as(usize, 1), s.dev_result.lost_calls);
+    object.release(s.device);
+    object.release(s.adapter);
+    s.inst.releasePublic();
+    try t.expectEqual(@as(usize, 1), s.dev_result.lost_calls);
+}
+
+var lock_probe_device: ?*Device = null;
+var lock_probe_instance: ?*Instance = null;
+var lock_probe_hits: u32 = 0;
+
+fn probeDeviceLock() void {
+    // Inside vkWaitSemaphores: the device must be usable by other threads, so its mutex is free.
+    const d = lock_probe_device orelse return;
+    if (d.mutex.tryLock()) {
+        d.mutex.unlock();
+        lock_probe_hits += 1;
+    }
+}
+
+fn probeInstanceLock() void {
+    // Inside vkGetSemaphoreCounterValue, called from processEvents: the instance mutex is free (the device's is held).
+    const i = lock_probe_instance orelse return;
+    if (i.mutex.tryLock()) {
+        i.mutex.unlock();
+        lock_probe_hits += 1;
+    }
+}
+
+test "poll waits on the semaphore without holding the device lock" {
+    fake.reset(.{ .devices = &.{fakeDevice("gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)}, .on_wait = probeDeviceLock });
+    var s: Stack = undefined;
+    try s.init(null);
+    lock_probe_device = s.device;
+    lock_probe_hits = 0;
+    s.device.submitted = 2;
+    fake.config.counter_value = 2;
+    try t.expect(s.device.poll(true));
+    try t.expectEqual(@as(u32, 1), lock_probe_hits);
+    object.release(s.device);
+    object.release(s.adapter);
+    s.inst.releasePublic();
+}
+
+test "processEvents retires a device without holding the instance lock" {
+    fake.reset(.{ .devices = &.{fakeDevice("gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)}, .on_counter = probeInstanceLock });
+    var s: Stack = undefined;
+    try s.init(null);
+    lock_probe_instance = s.inst;
+    lock_probe_hits = 0;
+    s.inst.processEvents();
+    try t.expectEqual(@as(u32, 1), lock_probe_hits);
+    // The pin is dropped again: the device frees normally.
+    try t.expectEqual(@as(u32, 1), s.device.object.refs.load(.monotonic));
+    object.release(s.device);
+    object.release(s.adapter);
+    s.inst.releasePublic();
+    try t.expectEqual(@as(i32, 0), fake.seen.live_devices);
+}
+
+test "a loss found by processEvents is reported even when the ready list cannot grow" {
+    var offset: usize = 0;
+    while (offset < 4) : (offset += 1) {
+        fake.reset(.{ .devices = &.{fakeDevice("gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)}, .counter_result = vc.VK_ERROR_DEVICE_LOST });
+        var failing = t.FailingAllocator.init(t.allocator, .{});
+        const inst = try Instance.create(failing.allocator(), false, .{ .fake = fake.getter() }, false);
+        var ar: AdapterResult = .{};
+        _ = inst.requestAdapter(null, ar.info(spontaneous));
+        const a = ar.adapterPtr();
+        var dr: DeviceResult = .{};
+        const desc = dr.descriptor(process);
+        _ = a.requestDevice(&desc, dr.info(spontaneous));
+        failing.fail_index = failing.alloc_index + offset;
+        inst.processEvents();
+        try t.expectEqual(@as(usize, 1), dr.lost_calls);
+        try t.expectEqual(@as(c.WGPUDeviceLostReason, c.WGPUDeviceLostReason_Unknown), dr.lost_reason);
+        object.release(dr.devicePtr());
+        object.release(a);
+        inst.releasePublic();
+        try t.expectEqual(@as(usize, 1), dr.lost_calls);
+    }
+}
+
+test "adapter info and limits keep the caller's nextInChain" {
+    fake.reset(.{ .devices = &.{fakeDevice("gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)} });
+    const inst = try newInstance();
+    defer inst.releasePublic();
+    var ar: AdapterResult = .{};
+    _ = inst.requestAdapter(null, ar.info(spontaneous));
+    defer object.release(ar.adapterPtr());
+    var chain: c.WGPUChainedStruct = .{};
+    var info: c.WGPUAdapterInfo = .{ .nextInChain = &chain };
+    try eq(c.WGPUStatus_Success, port.wgpuAdapterGetInfo(ar.adapter, &info));
+    defer port.wgpuAdapterInfoFreeMembers(info);
+    try t.expect(info.nextInChain == &chain);
+    try t.expect(info.device.length != 0);
+    var limits: c.WGPULimits = .{ .nextInChain = &chain };
+    try eq(c.WGPUStatus_Success, port.wgpuAdapterGetLimits(ar.adapter, &limits));
+    try t.expect(limits.nextInChain == &chain);
+    try t.expect(limits.maxBindGroups >= 4);
+}
+
+test "an adapter below WebGPU's default limits is Unavailable, naming the limit" {
+    var weak = fakeDevice("weak gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
+    weak.desc.limits.maxImageDimension2D = 4096;
+    fake.reset(.{ .devices = &.{weak} });
+    const inst = try newInstance();
+    defer inst.releasePublic();
+    var ar: AdapterResult = .{};
+    _ = inst.requestAdapter(null, ar.info(spontaneous));
+    try eq(c.WGPURequestAdapterStatus_Unavailable, ar.status);
+    try t.expectEqualStrings("weak gpu is below WebGPU's minimum for maxTextureDimension2D, so it is not a WebGPU adapter", ar.message());
 }

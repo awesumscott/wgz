@@ -343,3 +343,18 @@ test "fault: a timed-out adapter or device request does not write into the dead 
     const d = try a.requestDevice(i, .{});
     d.deinit();
 }
+
+test "fault: releasing the instance while a timed-out request is still queued completes it without writing into the dead frame" {
+    fault.reset();
+    defer fault.reset();
+    const i = try inst();
+    try timedOutAdapter(i);
+    // The request was never pumped. Releasing the instance must complete it (the port cancels it), and the callback frees the
+    // heap state the waiter handed over; a use of the dead frame or a double free would crash here.
+    i.deinit();
+    fault.reset();
+    const j = try inst();
+    defer j.deinit();
+    const a = try j.requestAdapter(.{ .force_fallback_adapter = builtin.target.os.tag == .linux });
+    a.deinit();
+}

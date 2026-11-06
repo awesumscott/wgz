@@ -99,6 +99,16 @@ pub fn build(b: *std.Build) !void {
     try_skipped.addArg("--try-skipped");
     b.step("port-try-skipped", "Run the port tests including the skipped ones; those that pass are reported as removable from src/port/skips.zig").dependOn(&try_skipped.step);
     port_link.dependOn(&testExe(b, try createWgz(b, win_target, optimize, ndk, .port, validation), .port).step);
+    // Compile-only port builds for targets the host cannot run, so a cast that is fine on x86_64 but not on aarch64 (alignment) or
+    // a missing platform branch fails here: Android arm64 (the NDK is a build option) and Linux and Windows arm64, which have no
+    // wgpu-native package at all.
+    for ([_]std.Target.Query{
+        .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .android, .android_api_level = 29 },
+        .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu },
+        .{ .cpu_arch = .aarch64, .os_tag = .windows, .abi = .gnu },
+    }) |q| {
+        port_link.dependOn(&testExe(b, try createWgz(b, b.resolveTargetQuery(q), optimize, ndk, .port, validation), .port).step);
+    }
     test_step.dependOn(port_link);
 
     // Zig side for wasm32-freestanding: compiles only, no wgpu-native.
@@ -252,29 +262,31 @@ pub fn portValidationOption(b: *std.Build) ?bool {
     return b.option(bool, "port-validation", "Port runtime validation on/off (default: on in Debug and ReleaseSafe, off in ReleaseFast and ReleaseSmall)");
 }
 
+/// The lazy dependency holding the pinned wgpu-native build (or, for wasm, only its headers) for `t`.
+fn wgpuNativeDepName(t: std.Target) []const u8 {
+    if (t.cpu.arch == .wasm32) return "wgpu_linux_x86_64"; // header only
+    if (t.abi.isAndroid()) switch (t.cpu.arch) {
+        .aarch64 => return "wgpu_android_aarch64",
+        .x86_64 => return "wgpu_android_x86_64",
+        else => {},
+    };
+    if (t.cpu.arch == .x86_64 and !t.abi.isAndroid()) switch (t.os.tag) {
+        .linux => return "wgpu_linux_x86_64",
+        .windows => if (t.abi == .gnu) return "wgpu_windows_x86_64_gnu",
+        else => {},
+    };
+    std.debug.panic("wgz: no pinned wgpu-native build for {s}-{s}-{s}", .{ @tagName(t.cpu.arch), @tagName(t.os.tag), @tagName(t.abi) });
+}
+
 /// Builds the `wgz` module for `target`. `ndk` is the NDK root (see `androidNdkOption`), used only for Android targets.
 /// `impl` picks the native webgpu.h implementation (ignored for wasm); `validation` is `-Dport-validation` (see `portValidationOption`).
 /// Fails with `error.LazyDependencyNeeded` until the build system has fetched the lazy packages (wgpu-native, or the port's headers).
 pub fn createWgz(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, ndk: []const u8, impl: GpuImpl, validation: ?bool) !*std.Build.Module {
     const t = target.result;
     const is_wasm = t.cpu.arch == .wasm32;
-    const dep_name: []const u8 = blk: {
-        if (is_wasm) break :blk "wgpu_linux_x86_64"; // header only
-        if (t.abi.isAndroid()) switch (t.cpu.arch) {
-            .aarch64 => break :blk "wgpu_android_aarch64",
-            .x86_64 => break :blk "wgpu_android_x86_64",
-            else => {},
-        };
-        if (t.cpu.arch == .x86_64 and !t.abi.isAndroid()) switch (t.os.tag) {
-            .linux => break :blk "wgpu_linux_x86_64",
-            .windows => if (t.abi == .gnu) break :blk "wgpu_windows_x86_64_gnu",
-            else => {},
-        };
-        std.debug.panic("wgz: no pinned wgpu-native build for {s}-{s}-{s}", .{ @tagName(t.cpu.arch), @tagName(t.os.tag), @tagName(t.abi) });
-    };
     const is_port = !is_wasm and impl == .port;
-    // A port build downloads no binary: its headers are source packages.
-    const dep = if (is_port) null else try b.dependencyLazy(dep_name, .{});
+    // A port build downloads no wgpu-native package (and so needs none for its target): its headers are source packages.
+    const dep = if (is_port) null else try b.dependencyLazy(wgpuNativeDepName(t), .{});
 
     const tc = webgpuTranslator(b, target, optimize, ndk);
     if (dep) |d| tc.addIncludePath(d.path("include")) else tc.addIncludePath(try sourceHeaders(b));

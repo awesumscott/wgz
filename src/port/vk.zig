@@ -223,7 +223,7 @@ pub fn acquireLoader() error{LoaderMissing}!InstanceGetter {
     defer loader.mutex.unlock();
     if (loader.refs == 0) {
         const lib = openLibrary(library_name) orelse return error.LoaderMissing;
-        const gipa: ?GetInstanceProcAddr = @ptrCast(symbol(lib, "vkGetInstanceProcAddr"));
+        const gipa: ?GetInstanceProcAddr = @ptrCast(@alignCast(symbol(lib, "vkGetInstanceProcAddr")));
         loader.gipa = gipa orelse {
             closeLibrary(lib);
             return error.LoaderMissing;

@@ -69,16 +69,30 @@ fn hasLayer(list: []const vc.VkLayerProperties, name: []const u8) bool {
     return false;
 }
 
-/// The validation layer's callback: logs by severity and never aborts the call that triggered it.
+/// Where the validation layer's messages go; tests swap it to see them.
+pub var message_sink: *const fn (level: std.log.Level, msg: []const u8) void = logMessage;
+
+fn logMessage(level: std.log.Level, msg: []const u8) void {
+    switch (level) {
+        .err => log.err("{s}", .{msg}),
+        .warn => log.warn("{s}", .{msg}),
+        .info => log.info("{s}", .{msg}),
+        .debug => log.debug("{s}", .{msg}),
+    }
+}
+
+/// The log level of a `VkDebugUtilsMessageSeverityFlagBitsEXT`.
+pub fn messageLevel(severity: vc.VkDebugUtilsMessageSeverityFlagBitsEXT) std.log.Level {
+    if (severity & vc.VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT != 0) return .err;
+    if (severity & vc.VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT != 0) return .warn;
+    if (severity & vc.VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT != 0) return .info;
+    return .debug;
+}
+
+/// The validation layer's callback: passes the message to `message_sink` at its severity and never aborts the call that triggered it.
 pub fn debugMessage(severity: vc.VkDebugUtilsMessageSeverityFlagBitsEXT, _: vc.VkDebugUtilsMessageTypeFlagsEXT, data: [*c]const vc.VkDebugUtilsMessengerCallbackDataEXT, _: ?*anyopaque) callconv(.c) vc.VkBool32 {
     const msg: []const u8 = if (data != null and data.*.pMessage != null) std.mem.span(data.*.pMessage) else "";
-    if (severity & vc.VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT != 0) {
-        log.err("{s}", .{msg});
-    } else if (severity & vc.VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT != 0) {
-        log.warn("{s}", .{msg});
-    } else {
-        log.info("{s}", .{msg});
-    }
+    message_sink(messageLevel(severity), msg);
     return 0;
 }
 
@@ -200,6 +214,12 @@ pub const Instance = struct {
     futures: events.Futures = .{},
     /// Every live device, so `processEvents` can retire their submissions.
     devices: std.ArrayList(*Device) = .empty,
+    /// References held through the public handle (`wgpuInstanceRelease`). The adapters and devices under the instance hold
+    /// internal ones, in `object.refs` only: when the last public reference goes, queued callbacks that nobody can pump any more
+    /// are cancelled, which also releases the adapters and devices they carry.
+    public_refs: std.atomic.Value(u32) = .init(1),
+    /// Source of the ids that tag device callbacks (never 0, never reused).
+    last_id: std.atomic.Value(u64) = .init(0),
 
     pub const kind: object.Kind = .instance;
 
@@ -230,13 +250,33 @@ pub const Instance = struct {
         return &self.state.live;
     }
 
-    /// Frees the instance. Callbacks of lost devices that were never pumped still fire, so each loss is reported once.
+    /// A fresh id for tagging a device's callbacks.
+    pub fn nextId(self: *Instance) u64 {
+        return self.last_id.fetchAdd(1, .monotonic) + 1;
+    }
+
+    /// `wgpuInstanceRelease`: drops a public reference. The last one cancels every queued callback (nobody holds a handle to pump
+    /// them), then drops the reference itself; the instance lives on until the adapters and devices under it are gone.
+    pub fn releasePublic(self: *Instance) void {
+        if (self.public_refs.fetchSub(1, .acq_rel) == 1) self.cancelQueued();
+        object.release(self);
+    }
+
+    /// Fires every queued callback as cancelled (a loss report as it is) and frees what they carry.
+    fn cancelQueued(self: *Instance) void {
+        while (true) {
+            self.mutex.lock();
+            const next = self.ready.take(0, self.ready.mark());
+            self.mutex.unlock();
+            abandon(next orelse return, .cancelled);
+        }
+    }
+
+    /// Frees the instance, whose last reference is gone; by then nothing is queued, since a callback is queued only while a
+    /// public reference exists and carries a reference of its own.
     pub fn destroy(self: *Instance) void {
         std.debug.assert(self.devices.items.len == 0);
-        const limit = self.ready.mark();
-        while (self.ready.take(null, limit)) |e| {
-            if (e.payload == .lost) events.fire(&e);
-        }
+        std.debug.assert(self.ready.list.items.len == 0);
         const gpa = self.allocator();
         gpa.free(self.descs);
         gpa.free(self.physicals);
@@ -265,6 +305,13 @@ pub const Instance = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
         try self.devices.append(self.allocator(), d);
+    }
+
+    /// Detaches the waiting loss reports of the device `id` from its handle, which is about to be freed.
+    pub fn forgetDevice(self: *Instance, id: u64) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.ready.forgetDevice(id);
     }
 
     /// Removes `d`; after this `processEvents` no longer touches it.
@@ -321,7 +368,10 @@ pub const Instance = struct {
         }) catch |e| {
             entry.message = switch (e) {
                 error.BackendUnavailable => .print("the {s} backend is not available; the port only has Vulkan", .{backendName(o.backendType)}),
-                error.NoAdapter => .init(if (o.forceFallbackAdapter != 0) "no software Vulkan device (a CPU device type)" else "no Vulkan device with the features the port needs"),
+                error.NoAdapter => if (adapter_mod.limitRejection(self.descs)) |r|
+                    .print("{s} is below WebGPU's minimum for {s}, so it is not a WebGPU adapter", .{ self.descs[r.index].name(), r.limit })
+                else
+                    .init(if (o.forceFallbackAdapter != 0) "no software Vulkan device (a CPU device type)" else "no Vulkan device with the features the port needs"),
             };
             result.status = c.WGPURequestAdapterStatus_Unavailable;
             return;
@@ -358,14 +408,15 @@ pub const Instance = struct {
     }
 
     fn enqueue(self: *Instance, entry: events.Entry) void {
+        if (self.public_refs.load(.acquire) == 0) return abandon(entry, .cancelled); // no handle left to pump it
         self.mutex.lock();
         const pushed = self.ready.push(self.allocator(), entry);
         self.mutex.unlock();
-        pushed catch failOnOom(entry);
+        pushed catch abandon(entry, .oom);
     }
 
     /// Fires the ready callbacks that arrived before `limit` (null: before now) and that `only` allows, with no lock held.
-    pub fn fireReady(self: *Instance, only: ?*const anyopaque, limit: ?u64) void {
+    pub fn fireReady(self: *Instance, only: u64, limit: ?u64) void {
         self.mutex.lock();
         const cut = limit orelse self.ready.mark();
         self.mutex.unlock();
@@ -378,35 +429,48 @@ pub const Instance = struct {
         }
     }
 
-    /// `wgpuInstanceProcessEvents`: retires every device's finished submissions, then fires every ready callback.
+    /// `wgpuInstanceProcessEvents`: retires every device's finished submissions, then fires every ready callback. No lock is held
+    /// while a device is retired: each device is pinned with a reference instead, so one that is being destroyed is skipped.
     pub fn processEvents(self: *Instance) void {
-        self.mutex.lock();
-        for (self.devices.items) |d| {
-            if (d.retire()) |lost| {
-                // A device that turned out lost reports it from this pump; if the list cannot grow the report is dropped.
-                self.ready.push(self.allocator(), lost) catch {};
+        var i: usize = 0;
+        while (true) {
+            self.mutex.lock();
+            if (i >= self.devices.items.len) {
+                self.mutex.unlock();
+                break;
             }
+            const d = self.devices.items[i];
+            i += 1;
+            const pinned = d.object.tryRetain();
+            self.mutex.unlock();
+            if (!pinned) continue;
+            if (d.retire()) |lost| self.deliver(lost, d.lostMode());
+            object.release(d);
         }
-        const limit = self.ready.mark();
-        self.mutex.unlock();
-        self.fireReady(null, limit);
+        self.fireReady(0, null);
     }
 };
 
-/// A callback that cannot be queued fires now with an error instead of being lost, and what it would have handed over is freed.
-fn failOnOom(entry: events.Entry) void {
+/// Why a callback fires without its work done.
+const Abandon = enum { oom, cancelled };
+
+/// A callback that cannot be queued (`oom`) or can never be pumped (`cancelled`) fires now instead of being lost, once, with the
+/// matching status; what it would have handed over is freed. A loss report fires unchanged.
+fn abandon(entry: events.Entry, why: Abandon) void {
     var e = entry;
-    e.message = .init("out of memory");
+    const text = if (why == .oom) "out of memory" else "the instance was released";
     switch (e.payload) {
         .adapter => |*a| {
             if (a.adapter) |h| object.release(object.cast(adapter_mod.Adapter, h, "wgpuInstanceRequestAdapter"));
             a.adapter = null;
-            a.status = c.WGPURequestAdapterStatus_Error;
+            e.message = .init(text);
+            a.status = if (why == .oom) c.WGPURequestAdapterStatus_Error else c.WGPURequestAdapterStatus_CallbackCancelled;
         },
         .device => |*d| {
             if (d.device) |h| object.release(object.cast(Device, h, "wgpuAdapterRequestDevice"));
             d.device = null;
-            d.status = c.WGPURequestDeviceStatus_Error;
+            e.message = .init(text);
+            d.status = if (why == .oom) c.WGPURequestDeviceStatus_Error else c.WGPURequestDeviceStatus_CallbackCancelled;
         },
         .lost => {},
     }

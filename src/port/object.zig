@@ -33,6 +33,11 @@ pub const Mutex = struct {
         self.inner.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
     }
 
+    /// Takes the lock if it is free; true when it did.
+    pub fn tryLock(self: *Mutex) bool {
+        return self.inner.tryLock();
+    }
+
     /// Releases the lock.
     pub fn unlock(self: *Mutex) void {
         self.inner.unlock(std.Io.Threaded.global_single_threaded.io());
@@ -65,6 +70,15 @@ pub const Object = struct {
     pub fn retain(self: *Object) void {
         const old = self.refs.fetchAdd(1, .monotonic);
         std.debug.assert(old != 0);
+    }
+
+    /// Adds a reference unless the count already reached zero (the object is being destroyed); true when it was added.
+    pub fn tryRetain(self: *Object) bool {
+        var cur = self.refs.load(.monotonic);
+        while (cur != 0) {
+            cur = self.refs.cmpxchgWeak(cur, cur + 1, .acq_rel, .monotonic) orelse return true;
+        }
+        return false;
     }
 
     /// Drops a reference; true when it was the last, i.e. the caller must destroy the object.
@@ -134,6 +148,16 @@ test "an object starts with one reference and the last release destroys it" {
     try std.testing.expect(destroyed);
 }
 
+test "tryRetain adds a reference to a live object and refuses a dead one" {
+    var o: Object = .init(.device);
+    try std.testing.expect(o.tryRetain());
+    try std.testing.expectEqual(@as(u32, 2), o.refs.load(.monotonic));
+    try std.testing.expect(!o.drop());
+    try std.testing.expect(o.drop());
+    try std.testing.expect(!o.tryRetain());
+    try std.testing.expectEqual(@as(u32, 0), o.refs.load(.monotonic));
+}
+
 test "state defaults to valid and is settable" {
     var o: Object = .init(.device);
     try std.testing.expectEqual(State.valid, o.state());
@@ -162,6 +186,9 @@ test "poison marks a freed object" {
 test "the mutex excludes and can be retaken" {
     var m: Mutex = .{};
     m.lock();
+    try std.testing.expect(!m.tryLock());
+    m.unlock();
+    try std.testing.expect(m.tryLock());
     m.unlock();
     m.lock();
     m.unlock();

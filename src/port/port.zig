@@ -63,14 +63,18 @@ test "every export is a stub the header declares" {
 /// Fills `info` from the physical device; its strings are owned by the caller until `wgpuAdapterInfoFreeMembers`.
 pub export fn wgpuAdapterGetInfo(adapter: ?*c.struct_WGPUAdapterImpl, info: [*c]c.struct_WGPUAdapterInfo) callconv(.c) c_uint {
     const a = object.cast(Adapter, adapter, "wgpuAdapterGetInfo");
+    const next = info.*.nextInChain; // the caller's chain is not ours to overwrite
     info.* = adapter_mod.fillInfo(info_allocator, &a.desc) catch return c.WGPUStatus_Error;
+    info.*.nextInChain = next;
     return c.WGPUStatus_Success;
 }
 
 /// Writes the limits the adapter reports.
 pub export fn wgpuAdapterGetLimits(adapter: ?*c.struct_WGPUAdapterImpl, limits: [*c]c.struct_WGPULimits) callconv(.c) c_uint {
     const a = object.cast(Adapter, adapter, "wgpuAdapterGetLimits");
+    const next = limits.*.nextInChain;
     limits.* = a.limits;
+    limits.*.nextInChain = next;
     return c.WGPUStatus_Success;
 }
 
@@ -323,9 +327,9 @@ pub export fn wgpuInstanceProcessEvents(instance: ?*c.struct_WGPUInstanceImpl) c
     object.cast(Instance, instance, "wgpuInstanceProcessEvents").processEvents();
 }
 
-/// Drops a reference to the instance.
+/// Drops a public reference to the instance; the last one cancels the callbacks still queued.
 pub export fn wgpuInstanceRelease(instance: ?*c.struct_WGPUInstanceImpl) callconv(.c) void {
-    object.release(object.cast(Instance, instance, "wgpuInstanceRelease"));
+    object.cast(Instance, instance, "wgpuInstanceRelease").releasePublic();
 }
 
 /// Chooses an adapter now and delivers the answer per the callback mode (`Unavailable` when nothing fits).

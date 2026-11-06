@@ -26,6 +26,9 @@ pub const Config = struct {
     hidden: []const []const u8 = &.{},
     wait_result: vc.VkResult = vc.VK_SUCCESS,
     counter_result: vc.VkResult = vc.VK_SUCCESS,
+    /// Called from inside `vkWaitSemaphores` and `vkGetSemaphoreCounterValue`, to check what the port holds while it is there.
+    on_wait: ?*const fn () void = null,
+    on_counter: ?*const fn () void = null,
     /// What `vkGetSemaphoreCounterValue` reports.
     counter_value: u64 = 0,
 };
@@ -266,11 +269,13 @@ const impl = struct {
     }
 
     pub fn vkGetSemaphoreCounterValue(_: vc.VkDevice, _: vc.VkSemaphore, out: [*c]u64) callconv(.c) vc.VkResult {
+        if (config.on_counter) |f| f();
         out.* = config.counter_value;
         return config.counter_result;
     }
 
     pub fn vkWaitSemaphores(_: vc.VkDevice, info: [*c]const vc.VkSemaphoreWaitInfo, timeout: u64) callconv(.c) vc.VkResult {
+        if (config.on_wait) |f| f();
         seen.wait_calls += 1;
         seen.wait_timeout_ns = timeout;
         seen.wait_value = info.*.pValues[0];
