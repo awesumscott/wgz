@@ -27,3 +27,117 @@ Work A2 (map renderer: mapper, a2map) needs from wgz.
 
 *(no open members under this arc)*
 
+## Zig WebGPU port  (01M6SAA71)
+
+<details><summary>A Zig implementation of the webgpu.h subset wgz calls (the web-coverage…</summary>
+
+A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import list), selected by a build option beside wgpu-native, which stays the default. Goals: binary size (wgpu-native is ~11 MB of the 11 MB Win32 demo), differential testing of wgz against two implementations, one language to the driver, build-time shader compilation, deeper fault injection. Vulkan first. It implements the same API, so on its own it does not lift the WebGPU capability ceiling; native-only features are a separate wgz API question.
+
+</details>
+
+
+- [ ] `01M6SAAPJ` (seq 1) Design doc: capability ceiling, shader policy for native-only features, and current state (docs/design/zig-webgpu-port.md)
+
+  <details><summary>Add to zig-webgpu-port.md: the port implements the same API as…</summary>
+
+  Add to zig-webgpu-port.md: the port implements the same API as wgpu-native, so by itself it gives desktop no hardware features beyond WebGPU; native-only features (push constants, binding arrays, multi-draw-indirect, mesh shaders, ...) are a wgz API tier, available on wgpu-native today through wgpu.h, and need a shader-variant policy because one WGSL source cannot use them on web. Name what the port does add: less runtime validation (shaders already validated at build time), and room for extensions wgpu lacks. Also bring the doc up to date: the acid scenes and compareTile already exist (src/acid.zig), and the function count comes from web-coverage, not a hard-coded 88.
+
+  </details>
+
+- [ ] `01M6SAAPK` (seq 2) Build option selecting the port, with a stub exporting the web-coverage function list (docs/design/zig-webgpu-port.md)
+
+  <details><summary>A build option (wgpu-native default) links a Zig library exporting…</summary>
+
+  A build option (wgpu-native default) links a Zig library exporting every wgpu* function wgz calls, initially each one failing loudly, in place of libwgpu_native. The function list and signatures come from the same source web-coverage uses for web/wgz.js, so one arity/signature check covers the JS shim and the port. The port backs only the webgpu.h symbols; whatever wgz takes from wgpu.h must be listed and either ported or gated off in a port build.
+
+  </details>
+
+- [ ] `01M6SAAPM` (seq 3) WGSL front end: parse and validate consumers' WGSL, with errors in the browser's terms (docs/design/zig-webgpu-port.md#Shaders: compiled at build time)
+
+  <details><summary>Coverage is the WGSL wgz and its consumers (A2, guitar-tutor) actually…</summary>
+
+  Coverage is the WGSL wgz and its consumers (A2, guitar-tutor) actually write, extended on demand. Each construct is tested for the same accept/reject as naga and Tint, and errors read like the browser's so a shader fails the same way on web and native. Runs only on the build machine.
+
+  </details>
+
+- [ ] `01M6SAAWM` (seq 4) SPIR-V emitter and build step: consumers' embedded WGSL becomes SPIR-V blobs at build time; runtime WGSL is a build error in a port build (docs/design/zig-webgpu-port.md#Shaders: compiled at build time)
+
+  <details><summary>wgz exposes a build helper a consumer calls on its .wgsl files; in a…</summary>
+
+  wgz exposes a build helper a consumer calls on its .wgsl files; in a port build it yields SPIR-V modules to embed, on web it passes the WGSL through unchanged, so the consumer writes one shader and one call. createShaderModule with WGSL text fails to compile in a port build (no silent compiler fallback). The output is checked with spirv-val in tests.
+
+  </details>
+
+- [ ] `01M6SAAWN` (seq 5) Run wgz's suites and acid scenes against the port behind the build option (lavapipe in test, real GPU in test-windows) (docs/design/zig-webgpu-port.md#Testing)
+
+  <details><summary>Same tests, same compareTile tolerances against src/acid/ref…</summary>
+
+  Same tests, same compareTile tolerances against src/acid/ref (wgpu-native on lavapipe); a disagreement is investigated as a bug in one implementation or wgz leaning on a wgpu quirk, never re-baselined. Tests the port does not yet support are skipped by name with a reason, so the skip list measures progress.
+
+  </details>
+
+- [ ] `01M6SAB01` (seq 6) Vulkan backend: instance, adapter, device, queue, buffers, mapping, compute pipelines and passes (docs/design/zig-webgpu-port.md#Backends)
+
+  <details><summary>The headless path first: enough for wgz's compute and buffer-readback…</summary>
+
+  The headless path first: enough for wgz's compute and buffer-readback tests on lavapipe. Includes the processEvents/callback model wgz's blocking requests rely on, bind groups and layouts, and the uncaptured-error callback with WebGPU validation for the calls covered.
+
+  </details>
+
+- [ ] `01M6SAB3E` (seq 7) Vulkan backend: textures, samplers, render pipelines and passes (blend, depth and stencil, MSAA resolve), texture copies (docs/design/zig-webgpu-port.md#Backends)
+
+  <details><summary>Whatever the acid scenes (core, blend, formats) and gpu_tests exercise,…</summary>
+
+  Whatever the acid scenes (core, blend, formats) and gpu_tests exercise, with texture format support reported per adapter the way wgpu-native reports it (e.g. no r8unorm storage without texture-formats-tier1).
+
+  </details>
+
+- [ ] `01M6SABBV` (seq 8) First milestone: zig build test passes with the port selected, and the core acid scene matches wgpu-native on lavapipe (docs/design/zig-webgpu-port.md#First milestone)
+
+  <details><summary>Done when the port's skip list for zig build test is empty apart from…</summary>
+
+  Done when the port's skip list for zig build test is empty apart from surface/present tests, and every tile of the core scene is within its tolerance.
+
+  </details>
+
+- [ ] `01M6SABBY` (seq 9) Vulkan backend: surfaces and present (Win32, Android), with frame_loop's pacing and present latency chosen rather than worked around (docs/design/zig-webgpu-port.md#Why)
+
+  <details><summary>Covers the surface tests and the frame_loop Win32 tests under…</summary>
+
+  Covers the surface tests and the frame_loop Win32 tests under test-windows on the real GPU, and the Win32 demo running on the port. Present mode, swapchain image count and acquire behaviour picked for frame_loop's dirty-gated loop.
+
+  </details>
+
+- [ ] `01M6SABC1` (seq 10) Driver-level fault injection in the port: real allocation failure, device loss mid-submit, hung fences (docs/design/zig-webgpu-port.md#Why)
+
+  <details><summary>Driven through the same gpu.fault points as the wrapper-level seam, so…</summary>
+
+  Driven through the same gpu.fault points as the wrapper-level seam, so fault_tests run against faults raised inside the implementation, not only faked around it.
+
+  </details>
+
+- [ ] `01M6SABMC` (seq 11) Measure ReleaseSmall Win32 demo size on the port against wgpu-native, and record it in the design doc (docs/design/zig-webgpu-port.md#Why)
+
+  <details><summary>The size claim is the port's main shipping argument; measure it once…</summary>
+
+  The size claim is the port's main shipping argument; measure it once the demo runs on the port, with the shader blobs counted.
+
+  </details>
+
+- [?] `01M6SABMJ` (seq 12) D3D12 backend for the port: how do shaders reach DXIL (DXC at build time, an own emitter, or Vulkan-only on Windows)?
+
+  <details><summary>DXIL is LLVM bitcode, in practice produced by Microsoft's DXC. Vulkan…</summary>
+
+  DXIL is LLVM bitcode, in practice produced by Microsoft's DXC. Vulkan already runs on Windows GPUs, so a D3D12 backend is only needed where Vulkan drivers are missing or worse. Decide after the first milestone, with real-GPU numbers from test-windows on Vulkan.
+
+  </details>
+
+- [?] `01M6SABMM` (seq 13) Metal backend for the port: MSL compiled on device, a Mac-built metallib, or no Apple target?
+
+  <details><summary>MSL on the device puts a compiler back in the runtime path; a metallib…</summary>
+
+  MSL on the device puts a compiler back in the runtime path; a metallib needs a Mac in the build. No consumer targets Apple today, so this waits for one.
+
+  </details>
+
+
