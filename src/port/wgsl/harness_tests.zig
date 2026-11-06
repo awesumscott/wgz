@@ -1,0 +1,102 @@
+//! Helpers shared by the front end's test files and by `case_tests.zig`: the parse/render round trip,
+//! the no-crash exercise of every phase so far, and the byte-level mutator behind the no-crash loops.
+const std = @import("std");
+const lexer = @import("lexer.zig");
+const templates = @import("templates.zig");
+const parser = @import("parser.zig");
+const source = @import("source.zig");
+const diag = @import("diag.zig");
+
+/// Parses `text` (which must parse), renders it, parses the output and checks the trees are identical and that
+/// rendering is a fixed point. Returns the canonical text, allocated from `gpa` (an arena).
+pub fn expectRoundTrip(gpa: std.mem.Allocator, text: []const u8) ![]const u8 {
+    const first = try parser.parse(gpa, text);
+    if (first.diagnostic) |d| {
+        const lc = source.lineCol(text, d.span.start);
+        std.debug.print("unexpected error {d}:{d} '{s}'\n", .{ lc.line, lc.col, d.message });
+        return error.TestUnexpectedResult;
+    }
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    try first.ast.render(&out.writer);
+    const canonical = out.written();
+    const second = try parser.parse(gpa, canonical);
+    if (second.diagnostic) |d| {
+        const lc = source.lineCol(canonical, d.span.start);
+        std.debug.print("rendered text does not parse: {d}:{d} '{s}'\n{s}\n", .{ lc.line, lc.col, d.message, canonical });
+        return error.TestUnexpectedResult;
+    }
+    var d1: std.Io.Writer.Allocating = .init(gpa);
+    var d2: std.Io.Writer.Allocating = .init(gpa);
+    try first.ast.dump(&d1.writer);
+    try second.ast.dump(&d2.writer);
+    try std.testing.expectEqualStrings(d1.written(), d2.written());
+    var again: std.Io.Writer.Allocating = .init(gpa);
+    try second.ast.render(&again.writer);
+    try std.testing.expectEqualStrings(canonical, again.written());
+    return canonical;
+}
+
+/// Lexes, discovers templates and parses `text`, rendering every diagnostic and round-tripping what parses.
+pub fn exercise(arena: std.mem.Allocator, text: []const u8) !void {
+    const r = try lexer.lex(arena, text);
+    try std.testing.expect(r.tokens.len > 0);
+    try std.testing.expectEqual(lexer.Tag.eof, r.tokens[r.tokens.len - 1].tag);
+    var prev_end: u32 = 0;
+    for (r.tokens) |t| {
+        try std.testing.expect(t.start >= prev_end);
+        try std.testing.expect(t.start + t.len <= text.len);
+        prev_end = t.start + t.len;
+    }
+    const out = try templates.discover(arena, r.tokens);
+    try std.testing.expectEqual(lexer.Tag.eof, out[out.len - 1].tag);
+    prev_end = 0;
+    for (out) |t| {
+        try std.testing.expect(t.start >= prev_end);
+        try std.testing.expect(t.start + t.len <= text.len);
+        prev_end = t.start + t.len;
+    }
+    if (r.diagnostic) |d| {
+        try std.testing.expect(d.span.start <= text.len);
+        var w: std.Io.Writer.Discarding = .init(&.{});
+        try diag.render(&w.writer, .{ .path = "fuzz.wgsl", .text = text }, d);
+    }
+    const parsed = try parser.parse(arena, text);
+    if (parsed.diagnostic) |d| {
+        try std.testing.expect(d.span.start <= text.len);
+        var w: std.Io.Writer.Discarding = .init(&.{});
+        try diag.render(&w.writer, .{ .path = "fuzz.wgsl", .text = text }, d);
+    } else {
+        _ = try expectRoundTrip(arena, text);
+    }
+}
+
+/// Applies one to four random edits (byte flip, deletion, splice from `pool`) to `buf[0..len]` and returns the new length.
+/// `buf` must have room for the splices (they are skipped when it does not).
+pub fn mutate(rand: std.Random, buf: []u8, len_in: usize, pool: []const []const u8) usize {
+    var len = len_in;
+    for (0..1 + rand.uintLessThan(usize, 4)) |_| {
+        switch (rand.uintLessThan(u8, 3)) {
+            0 => if (len > 0) { // byte flip
+                buf[rand.uintLessThan(usize, len)] = rand.int(u8);
+            },
+            1 => if (len > 0) { // deletion
+                const at = rand.uintLessThan(usize, len);
+                const n = @min(1 + rand.uintLessThan(usize, 8), len - at);
+                std.mem.copyForwards(u8, buf[at..], buf[at + n .. len]);
+                len -= n;
+            },
+            else => { // splice a slice of another sample in
+                const other = pool[rand.uintLessThan(usize, pool.len)];
+                const from = rand.uintLessThan(usize, other.len);
+                const n = @min(1 + rand.uintLessThan(usize, 16), other.len - from);
+                if (len + n <= buf.len) {
+                    const at = rand.uintLessThan(usize, len + 1);
+                    std.mem.copyBackwards(u8, buf[at + n .. len + n], buf[at..len]);
+                    @memcpy(buf[at..][0..n], other[from..][0..n]);
+                    len += n;
+                }
+            },
+        }
+    }
+    return len;
+}

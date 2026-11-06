@@ -59,6 +59,29 @@ pub fn lineCol(text: []const u8, offset: usize) LineCol {
     return .{ .line = l.number, .col = @as(u32, @intCast(@min(offset, text.len) - l.span.start)) + 1 };
 }
 
+/// Where Tint reports an error at the end of the text: the end, or the start of the final line break when the text ends with one
+/// (`const x = 1\n` reports at column 12 of line 1, not at line 2).
+pub fn errorEnd(text: []const u8) u32 {
+    for ([_]usize{ 3, 2, 1 }) |n| {
+        if (text.len >= n and lineBreakLen(text, text.len - n) == n) return @intCast(text.len - n);
+    }
+    return @intCast(text.len);
+}
+
+test "an error at the end of the text sits before the final line break" {
+    try std.testing.expectEqual(@as(u32, 0), errorEnd(""));
+    try std.testing.expectEqual(@as(u32, 3), errorEnd("abc"));
+    for ([_][]const u8{ "\n", "\r\n", "\r", "\x0B", "\x0C", "\u{85}", "\u{2028}", "\u{2029}" }) |b| {
+        var buf: [16]u8 = undefined;
+        const text = std.fmt.bufPrint(&buf, "abc{s}", .{b}) catch unreachable;
+        try std.testing.expectEqual(@as(u32, 3), errorEnd(text));
+    }
+    // Only one break is backed over, and a break in the middle is not the end.
+    try std.testing.expectEqual(@as(u32, 4), errorEnd("abc\n\n"));
+    try std.testing.expectEqual(@as(u32, 5), errorEnd("a\nb  \n"));
+    try std.testing.expectEqual(@as(u32, 4), errorEnd("a\nb "));
+}
+
 test "every line break form starts a new line" {
     const breaks = [_][]const u8{ "\n", "\r\n", "\r", "\x0B", "\x0C", "\u{85}", "\u{2028}", "\u{2029}" };
     for (breaks) |b| {

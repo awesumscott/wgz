@@ -16,6 +16,14 @@ pub const Diagnostic = struct {
     notes: []const Note = &.{},
 };
 
+/// What an `unsupported` diagnostic's message says after the quoted construct: valid WGSL that the front end does not handle.
+pub const unsupported_suffix = " is not supported by the wgz WGSL front end";
+
+/// The message of the `unsupported` diagnostic for `construct`, allocated from `gpa`.
+pub fn unsupportedMessage(gpa: std.mem.Allocator, construct: []const u8) std.mem.Allocator.Error![]u8 {
+    return std.fmt.allocPrint(gpa, "'{s}'" ++ unsupported_suffix, .{construct});
+}
+
 fn header(w: *std.Io.Writer, src: source.Source, severity: []const u8, span: source.Span, message: []const u8) std.Io.Writer.Error!void {
     const lc = source.lineCol(src.text, span.start);
     try w.print("{s}:{d}:{d}: {s}: {s}\n", .{ src.path, lc.line, lc.col, severity, message });
@@ -52,6 +60,12 @@ pub fn renderAll(w: *std.Io.Writer, src: source.Source, ds: []const Diagnostic) 
 
 fn isContinuation(c: u8) bool {
     return c & 0xC0 == 0x80;
+}
+
+test "the unsupported message quotes the construct" {
+    const m = try unsupportedMessage(std.testing.allocator, "thing");
+    defer std.testing.allocator.free(m);
+    try std.testing.expectEqualStrings("'thing' is not supported by the wgz WGSL front end", m);
 }
 
 test "a diagnostic with a note renders to golden text" {
