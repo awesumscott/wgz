@@ -36,23 +36,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 </details>
 
 
-- [ ] `01M6SAAPJ` (seq 1) Design doc: capability ceiling, shader policy for native-only features, and current state (docs/design/zig-webgpu-port.md)
-
-  <details><summary>Add to zig-webgpu-port.md: the port implements the same API as…</summary>
-
-  Add to zig-webgpu-port.md: the port implements the same API as wgpu-native, so by itself it gives desktop no hardware features beyond WebGPU; native-only features (push constants, binding arrays, multi-draw-indirect, mesh shaders, ...) are a wgz API tier, available on wgpu-native today through wgpu.h, and need a shader-variant policy because one WGSL source cannot use them on web. Name what the port does add: less runtime validation (shaders already validated at build time), and room for extensions wgpu lacks. Also bring the doc up to date: the acid scenes and compareTile already exist (src/acid.zig), and the function count comes from web-coverage, not a hard-coded 88.
-
-  </details>
-
-- [ ] `01M6SAAPK` (seq 2) Build option selecting the port, with a stub exporting the web-coverage function list (docs/design/zig-webgpu-port.md)
-
-  <details><summary>A build option (wgpu-native default) links a Zig library exporting…</summary>
-
-  A build option (wgpu-native default) links a Zig library exporting every wgpu* function wgz calls, initially each one failing loudly, in place of libwgpu_native. The function list and signatures come from the same source web-coverage uses for web/wgz.js, so one arity/signature check covers the JS shim and the port. The port backs only the webgpu.h symbols; whatever wgz takes from wgpu.h must be listed and either ported or gated off in a port build.
-
-  </details>
-
-- [ ] `01M6SAAPM` (seq 3) WGSL front end: parse and validate consumers' WGSL, with errors in the browser's terms (docs/design/zig-webgpu-port.md#Shaders: compiled at build time)
+- [c] `01M6SAAPM` (seq 3) WGSL front end: parse and validate consumers' WGSL, with errors in the browser's terms (docs/design/zig-webgpu-port.md#Shaders: compiled at build time)
 
   <details><summary>Coverage is the WGSL wgz and its consumers (A2, guitar-tutor) actually…</summary>
 
