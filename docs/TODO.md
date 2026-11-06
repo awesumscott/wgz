@@ -56,14 +56,6 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [c] `01M6SC34M` (seq 5) Vulkan slice a1: instance, adapter, device, queue, events, errors, build wiring (port imported into wgz, headers from source) (docs/design/zig-webgpu-port.md#Backends) (docs/design/vulkan-backend.md)
-
-  <details><summary>Slice a1 of docs/design/vulkan-backend.md. Clears the skip entries the…</summary>
-
-  Slice a1 of docs/design/vulkan-backend.md. Clears the skip entries the design lists for a1.
-
-  </details>
-
 - [ ] `01M6SAB01` (seq 6) Vulkan slice b: shader modules from SPIR-V, bind groups and layouts, compute (docs/design/zig-webgpu-port.md#Backends) (docs/design/vulkan-backend.md)
 
   Slice b of docs/design/vulkan-backend.md.
@@ -150,14 +142,6 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M6SD4BD` (seq 12) Buffer.mapBlocking timeout leaves its map callback pointing at a dead stack frame
-
-  <details><summary>Found in the Vulkan backend design (2026-11-06), not port-specific:…</summary>
-
-  Found in the Vulkan backend design (2026-11-06), not port-specific: when mapBlocking really times out it returns while the pending map's callback still holds a pointer to its stack state; a later completion or abort (unmap, release) writes into a dead frame. The existing fault test does not hit it because its map completes. Fix before slice e's hung-fence injection makes real timeouts reachable; a test that times out and then lets the map complete or abort must stay clean.
-
-  </details>
-
 - [?] `01M6SABMM` (seq 13) Metal backend for the port: MSL compiled on device, a Mac-built metallib, or no Apple target?
 
   <details><summary>MSL on the device puts a compiler back in the runtime path; a metallib…</summary>
@@ -166,33 +150,13 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [?] `01M6SD4BE` (seq 14) Android device floor for the port: is Vulkan 1.3 acceptable (older devices stay on wgpu-native), or must the port support Vulkan 1.1 drivers too?
+- [ ] `01M6SG0VY` (seq 13) Coverage run measures the port (src/port) too, not only the default-impl test exe
 
-  <details><summary>The design requires 1.3 (timeline semaphores, dynamic rendering,…</summary>
+  <details><summary>Since slice a1 the port is real code, but tools/coverage.sh runs kcov…</summary>
 
-  The design requires 1.3 (timeline semaphores, dynamic rendering, synchronization2: one code path; both test devices report 1.4). Supporting 1.1/1.2 Android drivers means a second path: render-pass objects, fences, legacy barriers. wgpu-native stays the default, so a 1.3 floor only limits where the port can replace it.
-
-  </details>
-
-- [c] `01M6SBHD7` (seq 32) WGSL slice 2: parser and AST for the full grammar (docs/design/wgsl-front-end.md#Slices)
-
-  <details><summary>Slice 2 of docs/design/wgsl-front-end.md: parse/render round-trip,…</summary>
-
-  Slice 2 of docs/design/wgsl-front-end.md: parse/render round-trip, Tint-worded parse errors, wgsl-check clean on guitar-tutor's files.
+  Since slice a1 the port is real code, but tools/coverage.sh runs kcov on the default (wgpu-native) test exe, so src/port is listed as unmeasured; a1's author measured it once by hand (100% bar panic and log paths). Add the port-unit exe (and ideally the port-mode wgz suite) to the coverage run and baseline, so CLAUDE.md's rule (unreachable branches deleted or made reachable, never excluded) applies to the port as it grows.
 
   </details>
-
-- [ ] `01M6SBHJG` (seq 33) WGSL slice 3: conformance harness and oracles (case files, wgsl-check, naga and Tint runners, wgsl-oracle) (docs/design/wgsl-front-end.md#Oracle and conformance cases)
-
-  <details><summary>Slice 3 of docs/design/wgsl-front-end.md. Acceptance: wgsl-oracle…</summary>
-
-  Slice 3 of docs/design/wgsl-front-end.md. Acceptance: wgsl-oracle passes on all cases and reproduces the measured disagreement table.
-
-  </details>
-
-- [ ] `01M6SBHQD` (seq 34) WGSL slice 4: name resolution (docs/design/wgsl-front-end.md#Slices)
-
-  Slice 4 of docs/design/wgsl-front-end.md.
 
 - [ ] `01M6SBHWC` (seq 35) WGSL slice 5: types, expressions, constant evaluation (docs/design/wgsl-front-end.md#Slices)
 
@@ -204,13 +168,23 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
 - [ ] `01M6SBJ4E` (seq 37) WGSL slice 7: statements and functions (docs/design/wgsl-front-end.md#Slices)
 
+  <details><summary>Slice 7 of docs/design/wgsl-front-end.md.</summary>
+
   Slice 7 of docs/design/wgsl-front-end.md.
+
+  2026-11-06, from slice 4 (7e9c0d9): function recursion is already a cycle error in resolve (as in Tint), so 'no recursion' is covered. Out-of-scope statements (switch, loop, while) are scoped by resolve but not yet flagged unsupported; this slice flags them.
+
+  </details>
 
 - [ ] `01M6SBJ8Q` (seq 38) WGSL slice 8: module interface (address spaces, layout, attributes, entry points, bindings) (docs/design/wgsl-front-end.md#Slices)
 
   <details><summary>Slice 8 of docs/design/wgsl-front-end.md. Acceptance includes…</summary>
 
   Slice 8 of docs/design/wgsl-front-end.md. Acceptance includes wgsl-check clean on guitar-tutor's and A2's shaders.
+
+  2026-11-06, from slice 3 (d963e97): Tint validates @builtin and @interpolate enumerant names at parse time, we leave them to this slice; @builtin(position, &lt;depth mode>) is rejected even for valid depth modes because the AST has no slot for it — check both oracles and accept if they do.
+
+  2026-11-06, from slice 4 (7e9c0d9): @builtin and @interpolate enumerant names are now checked in resolve with Tint's messages; that part of the note above is done. The depth-mode slot remains. Address-space and texel-format support checks are left to slices 5 and 8.
 
   </details>
 
