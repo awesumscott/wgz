@@ -1,9 +1,11 @@
 //! Helpers shared by the front end's test files and by `case_tests.zig`: the parse/render round trip,
-//! the no-crash exercise of every phase so far, and the byte-level mutator behind the no-crash loops.
+//! the no-crash exercise of every phase so far (lexing through name resolution), and the byte-level mutator behind the no-crash loops.
 const std = @import("std");
 const lexer = @import("lexer.zig");
 const templates = @import("templates.zig");
 const parser = @import("parser.zig");
+const resolve = @import("resolve.zig");
+const ast = @import("ast.zig");
 const source = @import("source.zig");
 const diag = @import("diag.zig");
 
@@ -36,7 +38,8 @@ pub fn expectRoundTrip(gpa: std.mem.Allocator, text: []const u8) ![]const u8 {
     return canonical;
 }
 
-/// Lexes, discovers templates and parses `text`, rendering every diagnostic and round-tripping what parses.
+/// Lexes, discovers templates, parses and resolves `text`, rendering every diagnostic and round-tripping what parses. A module
+/// that resolves has a reference for every identifier and each module-scope declaration once, after the ones it depends on.
 pub fn exercise(arena: std.mem.Allocator, text: []const u8) !void {
     const r = try lexer.lex(arena, text);
     try std.testing.expect(r.tokens.len > 0);
@@ -67,6 +70,32 @@ pub fn exercise(arena: std.mem.Allocator, text: []const u8) !void {
         try diag.render(&w.writer, .{ .path = "fuzz.wgsl", .text = text }, d);
     } else {
         _ = try expectRoundTrip(arena, text);
+        try exerciseResolve(arena, text, parsed.ast);
+    }
+}
+
+fn exerciseResolve(arena: std.mem.Allocator, text: []const u8, tree: ast.Ast) !void {
+    const res = try resolve.resolve(arena, tree);
+    try std.testing.expectEqual(tree.nodes.len, res.refs.len);
+    if (res.diagnostic) |d| {
+        try std.testing.expect(d.span.start <= text.len);
+        for (d.notes) |n| try std.testing.expect(n.span.start <= text.len);
+        var w: std.Io.Writer.Discarding = .init(&.{});
+        try diag.render(&w.writer, .{ .path = "fuzz.wgsl", .text = text }, d);
+        try std.testing.expectEqual(@as(usize, 0), res.order.len);
+        return;
+    }
+    const root = tree.data(0);
+    var globals: usize = 0;
+    for (tree.list(root.lhs, root.rhs)) |n| switch (tree.tag(n)) {
+        .fn_decl, .var_decl, .const_decl, .struct_decl => globals += 1,
+        else => {},
+    };
+    try std.testing.expectEqual(globals, res.order.len);
+    for (res.refs, 0..) |maybe, i| {
+        const ref = maybe orelse continue;
+        try std.testing.expectEqual(ast.Tag.ident, tree.tag(@intCast(i)));
+        if (ref == .decl) try std.testing.expect(ref.decl < tree.nodes.len);
     }
 }
 

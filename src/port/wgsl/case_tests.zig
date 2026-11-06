@@ -20,7 +20,12 @@ test "every live case gives the verdict its header states" {
             continue;
         };
         const src: wgsl.Source = .{ .path = c.name, .text = c.text };
-        var result = try wgsl.compile(std.testing.allocator, src);
+        const last = std.meta.stringToEnum(wgsl.Phase, c.phase) orelse {
+            std.debug.print("{s}/{s}: live phase is not a wgsl.Phase\n", .{ c.phase, c.name });
+            failed += 1;
+            continue;
+        };
+        var result = try wgsl.compileThrough(std.testing.allocator, src, last);
         defer result.deinit();
         if (try case.mismatch(std.testing.allocator, src, h, result.diagnostics)) |why| {
             defer std.testing.allocator.free(why);
@@ -41,11 +46,16 @@ test "every case file, live or not, has a readable header" {
     }
 }
 
-test "the corpus parses clean and round trips" {
+test "the corpus parses clean, resolves clean and round trips" {
     try std.testing.expect(cases.corpus.len > 0);
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    for (cases.corpus) |c| _ = try harness.expectRoundTrip(arena.allocator(), c.text);
+    for (cases.corpus) |c| {
+        _ = try harness.expectRoundTrip(arena.allocator(), c.text);
+        var result = try wgsl.compile(std.testing.allocator, .{ .path = c.name, .text = c.text });
+        defer result.deinit();
+        try std.testing.expectEqual(@as(usize, 0), result.diagnostics.len);
+    }
 }
 
 test "every accept case round trips through the renderer" {

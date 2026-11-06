@@ -1,10 +1,10 @@
 {
 	"coverage": {
-		"percent": 99.95,
-		"covered": 3957,
-		"total": 3959,
+		"percent": 99.96,
+		"covered": 4554,
+		"total": 4556,
 		"tests": {
-			"passed": 158,
+			"passed": 177,
 			"skipped": 3,
 			"failed": 0
 		},
@@ -13,7 +13,7 @@
 			"acid_native.zig": 100.0,
 			"fault.zig": 100.0,
 			"frame_loop.zig": 100.0,
-			"gpu.zig": 99.52,
+			"gpu.zig": 99.55,
 			"gpu_timer.zig": 100.0,
 			"headless.zig": 100.0,
 			"input.zig": 100.0,
@@ -26,6 +26,7 @@
 			"port/wgsl/diag.zig": 100.0,
 			"port/wgsl/lexer.zig": 100.0,
 			"port/wgsl/parser.zig": 100.0,
+			"port/wgsl/resolve.zig": 100.0,
 			"port/wgsl/source.zig": 100.0,
 			"port/wgsl/templates.zig": 100.0,
 			"port/wgsl/wgsl.zig": 100.0,

@@ -1,6 +1,6 @@
 //! No-crash test for the front end's phases so far: a seeded mutation loop (byte flips, deletions, splices) over WGSL
-//! samples, asserting lexing, template discovery, parsing, rendering and diagnostic rendering return and keep their
-//! invariants (a mutant that parses renders to text that parses to the same tree).
+//! samples, asserting lexing, template discovery, parsing, rendering, name resolution and diagnostic rendering return and
+//! keep their invariants (a mutant that parses renders to text that parses to the same tree, and resolves).
 //! `std.testing.fuzz` is not used: a plain seeded loop runs identically in `zig build test` and under coverage.
 const std = @import("std");
 const harness = @import("harness_tests.zig");
@@ -14,6 +14,8 @@ const samples = [_][]const u8{
     "texture_storage_2d<r32float, write> t; 1.e 0x 01 1e+ __x target #",
     "enable f16; diagnostic(off, a.b); @group(0) @binding(0) var<uniform> u: S; @compute @workgroup_size(8, 1) fn main(@builtin(global_invocation_id) id: vec3u) {}\n",
     "fn f(a: f32) -> f32 { var i = 0u; for (var j = 0; j < 3; j++) { i += 1u; } loop { if (a > 1.0) { break; } continuing { i++; break if i > 4u; } } switch i { case 1, 2: { return -a; } default { discard; } } while true { _ = a; } return (a + 1.0) * a[i].x; }\n",
+    "struct S { a: array<S, 2> } const k = k2; const k2 = k; fn f(p: S) { let max = p; let p = max; var<private> v: ptr<function, f32>; f(g(p)); } fn g(x: S) -> S { { let x = x; } for (var i = 0; i < 2; i++) { var i = 1u; } return x; }\n",
+    "@group(0) @binding(0) var<storage, read_write> a: array<vec4f>; @group(0) @binding(1) var t: texture_storage_2d<r32float, write>; fn f() { let r = read; var s: texture_2d<f32>; let q = sinh(read_write(a)); loop { let z = 1; continuing { z = x; } } }\n",
     "const A = 1 << 2 | 3; alias V = array<vec2<f32>, 4>; override o: f32; const_assert A > 0; struct S { @align(16) a: f32, b: ptr<function, u32>, } ;;\n",
 };
 
