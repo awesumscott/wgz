@@ -4,12 +4,15 @@
 //! as unsupported where it would have to read one as a name.
 //!
 //! The first error stops parsing (Tint reports the first parse error, and so does the rest of the pipeline).
-//! Messages follow Tint's: `expected 'X' for USE`, `unable to parse right side of OP expression`, and so on.
+//! Messages and positions are Tint's, measured with Chromium 153 on one case file per message
+//! (`cases/parse/`, checked by `zig build wgsl-oracle`): `expected 'X' for USE`, `unable to parse right side of OP
+//! expression`, and so on. An error at the end of the text is reported before the final line break (`source.errorEnd`).
 const std = @import("std");
 const lexer = @import("lexer.zig");
 const templates = @import("templates.zig");
 const diag = @import("diag.zig");
 const ast = @import("ast.zig");
+const source = @import("source.zig");
 
 const Tag = lexer.Tag;
 const Index = ast.Index;
@@ -18,12 +21,16 @@ const Range = ast.Range;
 /// A parse: the tree and the first error, if any. After an error the tree is incomplete and must not be used.
 pub const Result = struct { ast: ast.Ast, diagnostic: ?diag.Diagnostic };
 
-/// Nesting limit of expressions and statements (Tint's is 128 as well); deeper input is an error, not a stack overflow.
+/// Nesting limit (Tint's is 128 as well); deeper input is an error, not a stack overflow. What holds a level, as measured
+/// on Tint: each unary-expression level, each type specifier, the function body, and each compound statement (block, `if`,
+/// `for`, `while`, `loop`, `switch`). A simple statement only checks that one more level would still fit.
 const max_depth = 128;
+
+const depth_message = "maximum parser recursive depth reached";
 
 const Error = error{ OutOfMemory, ParseFailed };
 
-const unsupported_ident = "'non-ASCII identifier' is not supported by the wgz WGSL front end";
+const unsupported_ident = "'non-ASCII identifier'" ++ diag.unsupported_suffix;
 
 /// Lexes, discovers templates and parses `text`. All allocations come from `gpa`, which is meant to be an arena;
 /// the tree borrows `text`. A lexical error is reported when the parse reaches it (a parse error before it wins).
@@ -83,6 +90,8 @@ const Parser = struct {
     scratch: std.ArrayList(u32) = .empty,
     failure: ?diag.Diagnostic = null,
     fail_tok: u32 = 0,
+    /// The last binary operator token of the expression being parsed (for the "mixing" error); each expression keeps its own.
+    last_op: ?u32 = null,
 
     // ---- tokens ----
 
@@ -110,7 +119,9 @@ const Parser = struct {
     }
 
     fn failStatic(p: *Parser, tok: u32, msg: []const u8) Error {
-        p.failure = .{ .span = p.toks[tok].span(), .message = msg };
+        var span = p.toks[tok].span();
+        if (p.toks[tok].tag == .eof) span.start = source.errorEnd(p.text);
+        p.failure = .{ .span = span, .message = msg };
         p.fail_tok = tok;
         return error.ParseFailed;
     }
@@ -122,16 +133,21 @@ const Parser = struct {
 
     fn expect(p: *Parser, comptime t: Tag, comptime use: []const u8) Error!u32 {
         if (p.tag() == t) return p.next();
-        return p.failStatic(p.pos, "expected '" ++ comptime punct(t) ++ "' for " ++ use);
+        return p.failStatic(p.pos, "expected '" ++ comptime punct(t) ++ "'" ++ (if (use.len == 0) "" else " for " ++ use));
     }
 
-    /// An identifier token; a non-ASCII one is unsupported, anything else is `expected identifier for USE`.
-    fn expectIdent(p: *Parser, comptime use: []const u8) Error!u32 {
+    /// An identifier token; a non-ASCII one is unsupported, anything else is `msg`.
+    fn expectIdentMsg(p: *Parser, msg: []const u8) Error!u32 {
         switch (p.tag()) {
             .ident => return p.next(),
             .non_ascii_ident => return p.failStatic(p.pos, unsupported_ident),
-            else => return p.failStatic(p.pos, "expected identifier for " ++ use),
+            else => return p.failStatic(p.pos, msg),
         }
+    }
+
+    /// An identifier token, or `expected identifier for USE`.
+    fn expectIdent(p: *Parser, comptime use: []const u8) Error!u32 {
+        return p.expectIdentMsg("expected identifier for " ++ use);
     }
 
     // ---- nodes and lists ----
@@ -185,9 +201,10 @@ const Parser = struct {
     fn parseNameDirective(p: *Parser, comptime t: ast.Tag) Error!Index {
         const kw = p.next();
         const use = comptime if (t == .enable_directive) "enable directive" else "requires directive";
+        const bad_name = comptime if (t == .enable_directive) "expected extension" else "invalid feature name for requires";
         const top = p.scratch.items.len;
-        try p.push(try p.expectIdent(use));
-        while (p.eatIf(.comma) != null and p.tag() == .ident) try p.push(p.next());
+        try p.push(try p.expectIdentMsg(bad_name));
+        while (p.eatIf(.comma) != null and p.tag() != .semicolon) try p.push(try p.expectIdentMsg(bad_name));
         _ = try p.expect(.semicolon, use);
         const r = try p.commit(top);
         return p.addNode(t, kw, r.start, r.end);
@@ -195,14 +212,14 @@ const Parser = struct {
 
     /// `( severity , rule [,] )` with the rule `name` or `name.name`; returns the severity token and the `extra` index of the rule tokens.
     fn parseDiagnosticControl(p: *Parser) Error!struct { severity: u32, rule: u32 } {
-        _ = try p.expect(.l_paren, "diagnostic attribute");
-        const sev = try p.expectIdent("diagnostic severity");
-        _ = try p.expect(.comma, "diagnostic attribute");
-        const first = try p.expectIdent("diagnostic rule");
+        _ = try p.expect(.l_paren, "diagnostic control");
+        const sev = try p.expectIdentMsg("expected severity control");
+        _ = try p.expect(.comma, "diagnostic control");
+        const first = try p.expectIdentMsg("expected diagnostic rule name");
         var second: u32 = ast.no_token;
-        if (p.eatIf(.period) != null) second = try p.expectIdent("diagnostic rule");
+        if (p.eatIf(.period) != null) second = try p.expectIdentMsg("expected diagnostic rule name");
         _ = p.eatIf(.comma);
-        _ = try p.expect(.r_paren, "diagnostic attribute");
+        _ = try p.expect(.r_paren, "diagnostic control");
         return .{ .severity = sev, .rule = try p.addExtra(.{ first, second }) };
     }
 
@@ -214,37 +231,69 @@ const Parser = struct {
     }
 
     fn parseGlobal(p: *Parser) Error!Index {
+        const none: Range = .{ .start = 0, .end = 0 };
         switch (p.tag()) {
             .semicolon => return p.addNode(.empty, p.next(), 0, 0),
             .kw_const_assert => return p.parseConstAssert(),
             .kw_struct => return p.parseStruct(),
             .kw_alias => {
                 const kw = p.next();
-                const name = try p.expectIdent("alias declaration");
-                _ = try p.expect(.eq, "alias declaration");
-                const ty = try p.parseTypeSpecifier("alias declaration");
-                _ = try p.expect(.semicolon, "alias declaration");
+                const name = try p.expectIdentMsg("expected identifier for type alias");
+                _ = try p.expect(.eq, "type alias");
+                const ty = try p.parseTypeSpecifier("invalid type alias");
+                _ = try p.expect(.semicolon, "type alias");
                 return p.addNode(.alias_decl, kw, name, ty);
             },
             .kw_const => {
-                const n = try p.parseValueDecl(.const_decl, "'const' declaration", .{ .start = 0, .end = 0 });
+                const n = try p.parseValueDecl(.const_decl, "'const' declaration", none);
                 _ = try p.expect(.semicolon, "'const' declaration");
                 return n;
             },
-            .kw_fn, .kw_var, .kw_override => return p.parseAttributed(.{ .start = 0, .end = 0 }),
-            .at => return p.parseAttributed(try p.parseAttrs()),
-            .kw_enable => return p.failStatic(p.pos, "'enable' directives must come before all declarations"),
-            .kw_requires => return p.failStatic(p.pos, "'requires' directives must come before all declarations"),
-            .kw_diagnostic => return p.failStatic(p.pos, "'diagnostic' directives must come before all declarations"),
-            .kw_let, .kw_if, .kw_for, .kw_while, .kw_loop, .kw_switch, .kw_return, .kw_break, .kw_continue, .kw_discard, .ident, .l_brace => {
-                return p.failStatic(p.pos, "statement found outside of function body");
+            .kw_fn, .kw_var, .kw_override => return p.parseDecl(none),
+            .at => {
+                const attrs = try p.parseAttrs();
+                switch (p.tag()) {
+                    .kw_fn, .kw_var, .kw_override => return p.parseDecl(attrs),
+                    .kw_let => return p.failStatic(p.pos, module_let),
+                    .kw_const => return p.failStatic(p.pos, "'const' declaration does not accept attributes"),
+                    .kw_struct, .kw_alias, .kw_const_assert => return p.failStatic(p.firstAttrToken(attrs), "unexpected attributes"),
+                    else => return p.failStatic(p.pos, "expected declaration after attributes"),
+                }
             },
-            else => return p.failStatic(p.pos, "unexpected token"),
+            .kw_enable, .kw_requires, .kw_diagnostic => return p.failStatic(p.pos, "directives must come before all global declarations"),
+            .kw_let => return p.failStatic(p.pos, module_let),
+            else => return p.misplacedStatement(),
         }
     }
 
+    const module_let = "module-scope 'let' is invalid, use 'const'";
+
+    /// The name token of the first attribute of the non-empty `attrs`.
+    fn firstAttrToken(p: *const Parser, attrs: Range) u32 {
+        return p.nodes.items(.main_token)[p.extra.items[attrs.start]];
+    }
+
+    /// The error for a token that starts no declaration: "statement found outside of function body" when the text parses
+    /// as one statement from here (Tint tries), else "unexpected token". The attempt leaves no trace in the tree.
+    fn misplacedStatement(p: *Parser) Error {
+        const at = p.pos;
+        const nodes_len = p.nodes.len;
+        const extra_len = p.extra.items.len;
+        const scratch_len = p.scratch.items.len;
+        const parsed = p.parseStatement() catch |e| switch (e) {
+            error.OutOfMemory => return e,
+            error.ParseFailed => null,
+        };
+        p.nodes.shrinkRetainingCapacity(nodes_len);
+        p.extra.shrinkRetainingCapacity(extra_len);
+        p.scratch.shrinkRetainingCapacity(scratch_len);
+        p.pos = at;
+        p.failure = null;
+        return p.failStatic(at, if (parsed != null) "statement found outside of function body" else "unexpected token");
+    }
+
     /// A declaration that may carry attributes: `fn`, `var` or `override`.
-    fn parseAttributed(p: *Parser, attrs: Range) Error!Index {
+    fn parseDecl(p: *Parser, attrs: Range) Error!Index {
         switch (p.tag()) {
             .kw_fn => return p.parseFn(attrs),
             .kw_var => {
@@ -252,19 +301,18 @@ const Parser = struct {
                 _ = try p.expect(.semicolon, "variable declaration");
                 return n;
             },
-            .kw_override => {
+            else => {
                 const n = try p.parseValueDecl(.override_decl, "'override' declaration", attrs);
                 _ = try p.expect(.semicolon, "'override' declaration");
                 return n;
             },
-            else => return p.failStatic(p.pos, "expected declaration after attributes"),
         }
     }
 
     fn parseConstAssert(p: *Parser) Error!Index {
         const kw = p.next();
         const cond = (try p.parseExpression()) orelse return p.failStatic(p.pos, "unable to parse condition expression");
-        _ = try p.expect(.semicolon, "const assertion");
+        _ = try p.expect(.semicolon, "const assertion declaration");
         return p.addNode(.const_assert, kw, cond, 0);
     }
 
@@ -278,12 +326,12 @@ const Parser = struct {
             const attrs = try p.parseAttrs();
             const member = try p.expectIdent("struct member");
             _ = try p.expect(.colon, "struct member");
-            const ty = try p.parseTypeSpecifier("struct member");
+            const ty = try p.parseTypeSpecifier("invalid type for struct member");
             try p.push(try p.addNode(.struct_member, member, ty, try p.addExtra(attrs)));
             if (p.eatIf(.comma) == null) break;
         }
         if (p.scratch.items.len == top and p.tag() == .r_brace) {
-            return p.failStatic(p.pos, "structures must have at least one member");
+            return p.failStatic(name, "structures must have at least one member");
         }
         _ = try p.expect(.r_brace, "struct declaration");
         return p.addNode(.struct_decl, kw, name, try p.commitAt(top));
@@ -294,11 +342,12 @@ const Parser = struct {
         const name = try p.expectIdent("function declaration");
         _ = try p.expect(.l_paren, "function declaration");
         const top = p.scratch.items.len;
-        while (p.tag() != .r_paren) {
+        // Anything but an attribute or a name ends the list, and `)` is then what is missing.
+        while (p.tag() == .at or p.tag() == .ident or p.tag() == .non_ascii_ident) {
             const pattrs = try p.parseAttrs();
             const pname = try p.expectIdent("parameter");
             _ = try p.expect(.colon, "parameter");
-            const ty = try p.parseTypeSpecifier("function parameter");
+            const ty = try p.parseTypeSpecifier("invalid type for parameter");
             try p.push(try p.addNode(.fn_param, pname, ty, try p.addExtra(pattrs)));
             if (p.eatIf(.comma) == null) break;
         }
@@ -308,9 +357,9 @@ const Parser = struct {
         var ret_type: Index = ast.none;
         if (p.eatIf(.arrow) != null) {
             ret_attrs = try p.parseAttrs();
-            ret_type = try p.parseTypeSpecifier("function return type");
+            ret_type = try p.parseTypeSpecifier("unable to determine function return type");
         }
-        const body = try p.parseCompound("function body");
+        const body = try p.parseBlockAfter(try p.parseAttrs(), "function body", false);
         const extra = try p.addExtra(ast.FnDecl{
             .attrs_start = attrs.start,
             .attrs_end = attrs.end,
@@ -328,13 +377,17 @@ const Parser = struct {
     fn parseVar(p: *Parser, attrs: Range) Error!Index {
         const kw = p.next();
         var tmpl: Range = .{ .start = 0, .end = 0 };
-        if (p.tag() == .template_args_start) tmpl = try p.parseTemplateArgs();
+        if (p.tag() == .template_args_start) {
+            tmpl = try p.parseVarTemplate();
+        } else if (p.tag() == .lt) {
+            return p.failStatic(p.pos, "missing closing '>' for variable declaration");
+        }
         const name = try p.expectIdent("variable declaration");
         var ty: Index = ast.none;
-        if (p.eatIf(.colon) != null) ty = try p.parseTypeSpecifier("variable declaration");
+        if (p.eatIf(.colon) != null) ty = try p.parseTypeSpecifier("invalid type for variable declaration");
         var init: Index = ast.none;
         if (p.eatIf(.eq) != null) {
-            init = (try p.parseExpression()) orelse return p.failStatic(p.pos, "missing initializer for variable declaration");
+            init = (try p.parseExpression()) orelse return p.failStatic(p.pos, "missing initializer for 'var' declaration");
         }
         const extra = try p.addExtra(ast.VarDecl{
             .attrs_start = attrs.start,
@@ -348,12 +401,27 @@ const Parser = struct {
         return p.addNode(.var_decl, kw, extra, 0);
     }
 
+    /// `var`'s `< address_space [, access_mode] [,] >`: the first two arguments are required where they are present.
+    fn parseVarTemplate(p: *Parser) Error!Range {
+        _ = p.next();
+        const top = p.scratch.items.len;
+        const space = (try p.parseExpression()) orelse return p.failStatic(p.pos, "expected expression for 'var' address space");
+        try p.push(space);
+        if (p.eatIf(.comma) != null and p.tag() != .template_args_end) {
+            const mode = (try p.parseExpression()) orelse return p.failStatic(p.pos, "expected expression for 'var' access mode");
+            try p.push(mode);
+            _ = p.eatIf(.comma);
+        }
+        _ = try p.expect(.template_args_end, "variable declaration");
+        return p.commit(top);
+    }
+
     /// `const`, `let` or `override`: name, optional type, then `= init` (optional only for `override`).
     fn parseValueDecl(p: *Parser, comptime t: ast.Tag, comptime use: []const u8, attrs: Range) Error!Index {
         const kw = p.next();
         const name = try p.expectIdent(use);
         var ty: Index = ast.none;
-        if (p.eatIf(.colon) != null) ty = try p.parseTypeSpecifier(use);
+        if (p.eatIf(.colon) != null) ty = try p.parseTypeSpecifier("invalid type for " ++ use);
         var init: Index = ast.none;
         if (t != .override_decl or p.tag() == .eq) {
             _ = try p.expect(.eq, use);
@@ -377,29 +445,32 @@ const Parser = struct {
         return p.commit(top);
     }
 
-    const ArgKind = enum { none, one, workgroup, names, interpolate, any };
+    /// How an attribute takes its arguments.
+    const ArgKind = enum { none, one, workgroup, builtin, interpolate, forbidden };
 
-    fn attrKind(name: []const u8) ArgKind {
+    /// The attributes Tint knows by name; any other name is `expected attribute`. `const` is known and refused.
+    fn attrKind(name: []const u8) ?ArgKind {
         const kinds = std.StaticStringMap(ArgKind).initComptime(.{
             .{ "compute", .none },
             .{ "fragment", .none },
             .{ "vertex", .none },
             .{ "invariant", .none },
             .{ "must_use", .none },
-            .{ "const", .none },
+            .{ "const", .forbidden },
             .{ "align", .one },
             .{ "binding", .one },
             .{ "blend_src", .one },
             .{ "group", .one },
             .{ "id", .one },
+            .{ "input_attachment_index", .one },
             .{ "location", .one },
             .{ "size", .one },
             .{ "subgroup_size", .one },
             .{ "workgroup_size", .workgroup },
-            .{ "builtin", .names },
+            .{ "builtin", .builtin },
             .{ "interpolate", .interpolate },
         });
-        return kinds.get(name) orelse .any;
+        return kinds.get(name);
     }
 
     fn parseAttr(p: *Parser) Error!Index {
@@ -412,49 +483,70 @@ const Parser = struct {
                 return p.addNode(.attr_diagnostic, kw, c.severity, c.rule);
             },
             .non_ascii_ident => return p.failStatic(p.pos, unsupported_ident),
-            else => return p.failStatic(p.pos, "expected attribute name after '@'"),
+            else => return p.failStatic(p.pos, "expected attribute"),
         }
         const name_tok = p.next();
         const name = p.tokText(name_tok);
-        const kind = attrKind(name);
-        if (kind == .none) return p.addNode(.attr, name_tok, 0, 0);
-        if (p.tag() != .l_paren) {
-            if (kind == .any) return p.addNode(.attr, name_tok, 0, 0);
-            return p.failFmt(p.pos, "expected '(' for {s} attribute", .{name});
+        const kind = attrKind(name) orelse return p.failStatic(name_tok, "expected attribute");
+        switch (kind) {
+            .none => {
+                if (p.tag() == .l_paren) return p.failFmt(p.pos, "{s} attribute doesn't take parenthesis", .{name});
+                return p.addNode(.attr, name_tok, 0, 0);
+            },
+            .forbidden => return p.failStatic(name_tok, "const attribute may not appear in shaders"),
+            else => {},
         }
+        if (p.tag() != .l_paren) return p.failFmt(p.pos, "expected '(' for {s} attribute", .{name});
         _ = p.next();
         const top = p.scratch.items.len;
-        const max: usize = switch (kind) {
-            .one, .names => 1,
-            .interpolate => 2,
-            .workgroup => 3,
-            .any, .none => std.math.maxInt(usize),
-        };
-        const named = kind == .names or kind == .interpolate;
-        while (p.scratch.items.len - top < max and p.tag() != .r_paren) {
-            if (named) {
-                if (p.tag() != .ident) return p.failFmt(p.pos, "expected identifier for {s} attribute", .{name});
-                try p.push(try p.parseIdentNoTemplate());
-            } else {
-                const e = (try p.parseExpression()) orelse return p.failFmt(p.pos, "expected expression for {s} attribute", .{name});
-                try p.push(e);
-            }
-            if (p.eatIf(.comma) == null) break;
+        switch (kind) {
+            .builtin => {
+                try p.push(try p.parseNameArg("expected builtin value name"));
+                // Tint's second argument is a depth mode name, which the AST has no place for.
+                if (p.eatIf(.comma) != null and p.tag() != .r_paren) return p.failStatic(p.pos, "expected builtin depth mode name");
+            },
+            .interpolate => {
+                try p.push(try p.parseNameArg("expected interpolation type name"));
+                if (p.eatIf(.comma) != null and p.tag() != .r_paren) {
+                    try p.push(try p.parseNameArg("expected interpolation sampling name"));
+                    _ = p.eatIf(.comma);
+                }
+            },
+            else => while (p.tag() != .r_paren) {
+                try p.push((try p.parseExpression()) orelse break);
+                if (p.eatIf(.comma) == null) break;
+            },
         }
-        if (p.scratch.items.len == top and kind != .any) return p.failFmt(p.pos, "expected {s} for {s} attribute", .{ if (named) "identifier" else "expression", name });
-        const args = try p.commit(top);
         if (p.tag() != .r_paren) return p.failFmt(p.pos, "expected ')' for {s} attribute", .{name});
         _ = p.next();
+        const args = try p.commit(top);
+        const count = args.end - args.start;
+        if (kind == .one and count != 1) {
+            if (count == 0) return p.failFmt(name_tok, "{s} expects 1 argument", .{name});
+            return p.failFmt(name_tok, "{s} expects 1 argument, got {d}", .{ name, count });
+        }
+        if (kind == .workgroup and count == 0) return p.failFmt(name_tok, "{s} expects at least 1 argument", .{name});
+        if (kind == .workgroup and count > 3) return p.failFmt(name_tok, "{s} expects at most 3 arguments, got {d}", .{ name, count });
         return p.addNode(.attr_args, name_tok, args.start, args.end);
+    }
+
+    /// An enumerant name argument (`@builtin(position)`); anything but an identifier is `msg`.
+    fn parseNameArg(p: *Parser, msg: []const u8) Error!Index {
+        if (p.tag() != .ident) return p.failStatic(p.pos, msg);
+        return p.parseIdentNoTemplate();
     }
 
     // ---- types and expressions ----
 
-    fn parseTypeSpecifier(p: *Parser, comptime use: []const u8) Error!Index {
+    /// A type specifier; `invalid` is the message when none starts here. It holds a level of depth.
+    fn parseTypeSpecifier(p: *Parser, comptime invalid: []const u8) Error!Index {
+        p.depth += 1;
+        defer p.depth -= 1;
+        if (p.depth > max_depth) return p.failStatic(p.pos, depth_message);
         switch (p.tag()) {
-            .ident => return p.parseIdentWithTemplate(),
+            .ident => return p.parseIdentWithTemplate("expected expression for type template argument list"),
             .non_ascii_ident => return p.failStatic(p.pos, unsupported_ident),
-            else => return p.failStatic(p.pos, "invalid type for " ++ use),
+            else => return p.failStatic(p.pos, invalid),
         }
     }
 
@@ -462,19 +554,19 @@ const Parser = struct {
         return p.addNode(.ident, p.next(), 0, 0);
     }
 
-    fn parseIdentWithTemplate(p: *Parser) Error!Index {
+    fn parseIdentWithTemplate(p: *Parser, comptime empty_arg: []const u8) Error!Index {
         const t = p.next();
         var r: Range = .{ .start = 0, .end = 0 };
-        if (p.tag() == .template_args_start) r = try p.parseTemplateArgs();
+        if (p.tag() == .template_args_start) r = try p.parseTemplateArgs(empty_arg);
         return p.addNode(.ident, t, r.start, r.end);
     }
 
-    /// At `template_args_start`: `< expr {, expr} [,] >`.
-    fn parseTemplateArgs(p: *Parser) Error!Range {
+    /// At `template_args_start`: `< expr {, expr} [,] >`. `empty_arg` is the message for a missing expression.
+    fn parseTemplateArgs(p: *Parser, comptime empty_arg: []const u8) Error!Range {
         _ = p.next();
         const top = p.scratch.items.len;
         while (true) {
-            const e = (try p.parseExpression()) orelse return p.failStatic(p.pos, "expected expression for template argument list");
+            const e = (try p.parseExpression()) orelse return p.failStatic(p.pos, empty_arg);
             try p.push(e);
             if (p.eatIf(.comma) == null or p.tag() == .template_args_end) break;
         }
@@ -482,16 +574,36 @@ const Parser = struct {
         return p.commit(top);
     }
 
+    fn isBinaryOp(t: Tag) bool {
+        return switch (t) {
+            .amp, .caret, .pipe, .amp_amp, .pipe_pipe, .lt, .lt_eq, .gt, .gt_eq, .eq_eq, .bang_eq, .lt_lt, .gt_gt, .plus, .minus, .star, .slash, .percent => true,
+            else => false,
+        };
+    }
+
+    /// Returns `node` as the finished expression. A binary operator right behind it can only be one the grammar does not
+    /// chain with the last one (`a < b < c`, `a || b && c`, `a << 1 + 2`): Tint's `mixing 'X' and 'Y' requires parenthesis`.
+    fn endExpression(p: *Parser, node: Index) Error!Index {
+        if (p.last_op) |op| {
+            if (isBinaryOp(p.tag())) return p.failFmt(op, "mixing '{s}' and '{s}' requires parenthesis", .{ p.tokText(op), p.tokText(p.pos) });
+        }
+        return node;
+    }
+
     fn parseExpression(p: *Parser) Error!?Index {
+        const outer_op = p.last_op;
+        p.last_op = null;
+        defer p.last_op = outer_op;
         const first = (try p.parseUnary()) orelse return null;
         switch (p.tag()) {
             .amp, .caret, .pipe => |op| {
                 var lhs = first;
                 while (p.tag() == op) {
                     const t = p.next();
+                    p.last_op = t;
                     lhs = try p.addNode(.binary, t, lhs, try p.parseOperand(t));
                 }
-                return lhs;
+                return try p.endExpression(lhs);
             },
             else => {},
         }
@@ -500,11 +612,12 @@ const Parser = struct {
             .amp_amp, .pipe_pipe => |op| while (p.tag() == op) {
                 const t = p.next();
                 const rhs = try p.parseRelational(try p.parseOperand(t));
+                p.last_op = t;
                 lhs = try p.addNode(.binary, t, lhs, rhs);
             },
             else => {},
         }
-        return lhs;
+        return try p.endExpression(lhs);
     }
 
     /// The unary expression after operator token `op`, or the error for a missing right-hand side.
@@ -517,6 +630,7 @@ const Parser = struct {
         switch (p.tag()) {
             .lt, .lt_eq, .gt, .gt_eq, .eq_eq, .bang_eq => {
                 const t = p.next();
+                p.last_op = t;
                 const rhs = try p.parseShift(try p.parseOperand(t));
                 return p.addNode(.binary, t, lhs, rhs);
             },
@@ -528,6 +642,7 @@ const Parser = struct {
         switch (p.tag()) {
             .lt_lt, .gt_gt => {
                 const t = p.next();
+                p.last_op = t;
                 return p.addNode(.binary, t, first, try p.parseOperand(t));
             },
             else => {},
@@ -535,6 +650,7 @@ const Parser = struct {
         var lhs = try p.parseMultiplicative(first);
         while (p.tag() == .plus or p.tag() == .minus) {
             const t = p.next();
+            p.last_op = t;
             const rhs = try p.parseMultiplicative(try p.parseOperand(t));
             lhs = try p.addNode(.binary, t, lhs, rhs);
         }
@@ -545,6 +661,7 @@ const Parser = struct {
         var lhs = first;
         while (p.tag() == .star or p.tag() == .slash or p.tag() == .percent) {
             const t = p.next();
+            p.last_op = t;
             lhs = try p.addNode(.binary, t, lhs, try p.parseOperand(t));
         }
         return lhs;
@@ -553,18 +670,20 @@ const Parser = struct {
     fn parseUnary(p: *Parser) Error!?Index {
         p.depth += 1;
         defer p.depth -= 1;
-        if (p.depth > max_depth) return p.failStatic(p.pos, "maximum parser recursion depth reached");
+        if (p.depth > max_depth) return p.failStatic(p.pos, depth_message);
         switch (p.tag()) {
             .bang, .amp, .star, .minus, .tilde => {
                 const t = p.next();
                 return try p.addNode(.unary, t, try p.parseOperand(t), 0);
             },
+            // Tint reads `--x` as two negations; naga rejects it, so the stricter verdict is ours.
+            .minus_minus => return p.failStatic(p.pos, "expected expression, found '--'"),
             else => return p.parsePostfix(),
         }
     }
 
     fn parsePostfix(p: *Parser) Error!?Index {
-        var node: Index = switch (p.tag()) {
+        const node: Index = switch (p.tag()) {
             .ident => try p.parseIdentOrCall(),
             .non_ascii_ident => return p.failStatic(p.pos, unsupported_ident),
             .int_literal => try p.addNode(.int_literal, p.next(), 0, 0),
@@ -572,12 +691,18 @@ const Parser = struct {
             .kw_true, .kw_false => try p.addNode(.bool_literal, p.next(), 0, 0),
             .l_paren => blk: {
                 const open = p.next();
-                const inner = (try p.parseExpression()) orelse return p.failStatic(p.pos, "unable to parse expression inside ()");
-                _ = try p.expect(.r_paren, "expression");
+                const inner = (try p.parseExpression()) orelse return p.failStatic(p.pos, "unable to parse expression");
+                _ = try p.expect(.r_paren, "");
                 break :blk try p.addNode(.paren, open, inner, 0);
             },
             else => return null,
         };
+        return try p.parseAccessors(node);
+    }
+
+    /// Member (`.x`) and index (`[i]`) accesses after `base`.
+    fn parseAccessors(p: *Parser, base: Index) Error!Index {
+        var node = base;
         while (true) {
             switch (p.tag()) {
                 .period => {
@@ -588,8 +713,7 @@ const Parser = struct {
                 .l_bracket => {
                     const open = p.next();
                     const idx = (try p.parseExpression()) orelse return p.failStatic(p.pos, "unable to parse expression inside []");
-                    if (p.tag() != .r_bracket) return p.failStatic(p.pos, "expected ']' for array accessor");
-                    _ = p.next();
+                    _ = try p.expect(.r_bracket, "index accessor");
                     node = try p.addNode(.index, open, node, idx);
                 },
                 else => return node,
@@ -598,29 +722,33 @@ const Parser = struct {
     }
 
     fn parseIdentOrCall(p: *Parser) Error!Index {
-        const callee = try p.parseIdentWithTemplate();
+        const callee = try p.parseIdentWithTemplate("expected expression for template argument list");
         if (p.tag() != .l_paren) return callee;
         const open = p.next();
         const top = p.scratch.items.len;
         while (p.tag() != .r_paren) {
-            const e = (try p.parseExpression()) orelse break;
+            const e = (try p.parseExpression()) orelse return p.failStatic(p.pos, "expected expression for function call");
             try p.push(e);
-            if (p.eatIf(.comma) == null) break;
+            if (p.eatIf(.comma) == null and p.tag() != .r_paren) return p.failStatic(p.pos, "expected ',' for function call");
         }
-        const args = try p.commitAt(top);
-        _ = try p.expect(.r_paren, "function call");
-        return p.addNode(.call, open, callee, args);
+        _ = p.next(); // ')'
+        return p.addNode(.call, open, callee, try p.commitAt(top));
     }
 
     // ---- statements ----
 
-    /// A `{ ... }` with its attributes parsed here. `use` names the construct in `expected '{'`/`'}'` errors.
+    /// A `{ ... }` with its attributes parsed here. `use` names the construct in `expected '{'`/`'}'` errors (empty: none).
     fn parseCompound(p: *Parser, comptime use: []const u8) Error!Index {
-        return p.parseBlockAfter(try p.parseAttrs(), use);
+        return p.parseBlockAfter(try p.parseAttrs(), use, true);
     }
 
-    fn parseBlockAfter(p: *Parser, attrs: Range, comptime use: []const u8) Error!Index {
+    /// `{ statements }` after `attrs`. The statements see one more level of depth unless this is a function body.
+    fn parseBlockAfter(p: *Parser, attrs: Range, comptime use: []const u8, hold: bool) Error!Index {
         const open = try p.expect(.l_brace, use);
+        if (hold) p.depth += 1;
+        defer if (hold) {
+            p.depth -= 1;
+        };
         const stmts = try p.parseStatements(use);
         const extra = try p.addExtra(ast.Block{ .attrs_start = attrs.start, .attrs_end = attrs.end, .stmts_start = stmts.start, .stmts_end = stmts.end });
         return p.addNode(.block, open, extra, 0);
@@ -641,18 +769,27 @@ const Parser = struct {
         };
     }
 
-    /// One statement, or null when the next token cannot start one.
+    /// One statement, or null when the next token cannot start one. A statement is refused when fewer than two levels of depth
+    /// are left for it; a simple one holds one level while it is parsed, a compound one holds one in its blocks.
     fn parseStatement(p: *Parser) Error!?Index {
-        p.depth += 1;
-        defer p.depth -= 1;
-        if (p.depth > max_depth) return p.failStatic(p.pos, "maximum parser recursion depth reached");
+        if (p.depth + 2 > max_depth) return p.failStatic(p.pos, depth_message);
         switch (p.tag()) {
-            .semicolon => return try p.addNode(.empty, p.next(), 0, 0),
             .at => {
                 const attrs = try p.parseAttrs();
                 return try p.parseCompoundStatement(attrs);
             },
             .kw_if, .kw_for, .kw_while, .kw_loop, .kw_switch, .l_brace => return try p.parseCompoundStatement(.{ .start = 0, .end = 0 }),
+            else => {
+                p.depth += 1;
+                defer p.depth -= 1;
+                return p.parseSimpleStatement();
+            },
+        }
+    }
+
+    fn parseSimpleStatement(p: *Parser) Error!?Index {
+        switch (p.tag()) {
+            .semicolon => return try p.addNode(.empty, p.next(), 0, 0),
             .kw_return => {
                 const kw = p.next();
                 var value: Index = ast.none;
@@ -664,6 +801,7 @@ const Parser = struct {
             .kw_continue => return try p.parseKeywordStatement(.continue_stmt, "continue statement"),
             .kw_discard => return try p.parseKeywordStatement(.discard_stmt, "discard statement"),
             .kw_const_assert => return try p.parseConstAssert(),
+            .plus_plus, .minus_minus => return p.failStatic(p.pos, "prefix increment and decrement operators are not supported"),
             .kw_var, .kw_let, .kw_const => {
                 const n = try p.parseLocalDecl();
                 _ = try p.expect(.semicolon, "variable declaration");
@@ -673,7 +811,13 @@ const Parser = struct {
                 if (!isSimpleStart(t)) return null;
                 const n = try p.parseSimple();
                 if (p.tag() != .semicolon) {
-                    return p.failStatic(p.pos, if (p.nodes.items(.tag)[n] == .call_stmt) "expected ';' for function call" else "expected ';' for assignment statement");
+                    const use = switch (p.nodes.items(.tag)[n]) {
+                        .call_stmt => "function call",
+                        .phony_assign => "assignment statement",
+                        .assign => if (p.toks[p.nodes.items(.main_token)[n]].tag == .eq) "assignment statement" else "statement",
+                        else => "statement",
+                    };
+                    return p.failFmt(p.pos, "expected ';' for {s}", .{use});
                 }
                 _ = p.next();
                 return n;
@@ -698,28 +842,29 @@ const Parser = struct {
 
     fn parseCompoundStatement(p: *Parser, attrs: Range) Error!Index {
         switch (p.tag()) {
-            .l_brace => return p.parseBlockAfter(attrs, "block statement"),
+            .l_brace => return p.parseBlockAfter(attrs, "block statement", true),
             .kw_if => return p.parseIf(attrs),
             .kw_for => return p.parseFor(attrs),
             .kw_while => {
                 const kw = p.next();
-                const cond = (try p.parseExpression()) orelse return p.failStatic(p.pos, "unable to parse condition expression");
-                const body = try p.parseCompound("block statement");
+                const cond = (try p.parseExpression()) orelse return p.failStatic(p.pos, "unable to parse while condition expression");
+                const body = try p.parseCompound("while loop");
                 return p.addNode(.while_stmt, kw, try p.addExtra(ast.While{ .attrs_start = attrs.start, .attrs_end = attrs.end, .cond = cond, .body = body }), 0);
             },
             .kw_loop => return p.parseLoop(attrs),
             .kw_switch => return p.parseSwitch(attrs),
-            else => return p.failStatic(p.pos, "expected 'if', 'for', 'while', 'loop', 'switch' or '{' after attributes"),
+            // Only reachable after attributes: a statement that is not compound takes none.
+            else => return p.failStatic(p.firstAttrToken(attrs), "unexpected attributes"),
         }
     }
 
     fn parseIf(p: *Parser, attrs: Range) Error!Index {
         const kw = p.next();
         const cond = (try p.parseExpression()) orelse return p.failStatic(p.pos, "unable to parse condition expression");
-        const then = try p.parseCompound("block statement");
+        const then = try p.parseCompound("if statement");
         var otherwise: Index = ast.none;
         if (p.eatIf(.kw_else) != null) {
-            otherwise = if (p.tag() == .kw_if) try p.parseIf(.{ .start = 0, .end = 0 }) else try p.parseCompound("block statement");
+            otherwise = if (p.tag() == .kw_if) try p.parseIf(.{ .start = 0, .end = 0 }) else try p.parseCompound("else statement");
         }
         const extra = try p.addExtra(ast.If{ .attrs_start = attrs.start, .attrs_end = attrs.end, .cond = cond, .then = then, .otherwise = otherwise });
         return p.addNode(.if_stmt, kw, extra, 0);
@@ -736,10 +881,9 @@ const Parser = struct {
             };
         }
         _ = try p.expect(.semicolon, "initializer in for loop");
+        // A condition that does not parse is no error of its own: the missing `;` is.
         var cond: Index = ast.none;
-        if (p.tag() != .semicolon and p.tag() != .r_paren) {
-            cond = (try p.parseExpression()) orelse return p.failStatic(p.pos, "unable to parse condition expression");
-        }
+        if (p.tag() != .semicolon) cond = (try p.parseExpression()) orelse ast.none;
         _ = try p.expect(.semicolon, "condition in for loop");
         var update: Index = ast.none;
         if (p.tag() != .r_paren) {
@@ -747,7 +891,7 @@ const Parser = struct {
             update = try p.parseSimple();
         }
         _ = try p.expect(.r_paren, "for loop");
-        const body = try p.parseCompound("block statement");
+        const body = try p.parseCompound("for loop");
         const extra = try p.addExtra(ast.For{ .attrs_start = attrs.start, .attrs_end = attrs.end, .init = init, .cond = cond, .update = update, .body = body });
         return p.addNode(.for_stmt, kw, extra, 0);
     }
@@ -756,6 +900,8 @@ const Parser = struct {
         const kw = p.next();
         const body_attrs = try p.parseAttrs();
         _ = try p.expect(.l_brace, "loop");
+        p.depth += 1;
+        defer p.depth -= 1;
         const top = p.scratch.items.len;
         while (try p.parseStatement()) |s| try p.push(s);
         const stmts = try p.commit(top);
@@ -777,7 +923,9 @@ const Parser = struct {
     fn parseContinuing(p: *Parser) Error!Index {
         const kw = p.next();
         const attrs = try p.parseAttrs();
-        _ = try p.expect(.l_brace, "continuing block");
+        _ = try p.expect(.l_brace, "");
+        p.depth += 1;
+        defer p.depth -= 1;
         const top = p.scratch.items.len;
         while (!(p.tag() == .kw_break and p.peekTag(1) == .kw_if)) {
             try p.push((try p.parseStatement()) orelse break);
@@ -785,12 +933,12 @@ const Parser = struct {
         const stmts = try p.commit(top);
         var break_if: Index = ast.none;
         if (p.tag() == .kw_break and p.peekTag(1) == .kw_if) {
+            const break_tok = p.next();
             _ = p.next();
-            _ = p.next();
-            break_if = (try p.parseExpression()) orelse return p.failStatic(p.pos, "unable to parse condition expression");
-            _ = try p.expect(.semicolon, "break-if statement");
+            break_if = (try p.parseExpression()) orelse return p.failStatic(break_tok, "expected expression for `break-if`");
+            _ = try p.expect(.semicolon, "`break-if` statement");
         }
-        _ = try p.expect(.r_brace, "continuing block");
+        _ = try p.expect(.r_brace, "");
         const extra = try p.addExtra(ast.Continuing{ .attrs_start = attrs.start, .attrs_end = attrs.end, .stmts_start = stmts.start, .stmts_end = stmts.end, .break_if = break_if });
         return p.addNode(.continuing, kw, extra, 0);
     }
@@ -800,6 +948,8 @@ const Parser = struct {
         const selector = (try p.parseExpression()) orelse return p.failStatic(p.pos, "unable to parse selector expression");
         const body_attrs = try p.parseAttrs();
         _ = try p.expect(.l_brace, "switch statement");
+        p.depth += 1;
+        defer p.depth -= 1;
         const top = p.scratch.items.len;
         while (true) {
             switch (p.tag()) {
@@ -807,7 +957,7 @@ const Parser = struct {
                 .kw_default => {
                     const d = p.next();
                     _ = p.eatIf(.colon);
-                    try p.push(try p.addNode(.default_clause, d, 0, try p.parseCompound("block statement")));
+                    try p.push(try p.addNode(.default_clause, d, 0, try p.parseCompound("case statement")));
                 },
                 else => break,
             }
@@ -833,52 +983,59 @@ const Parser = struct {
             if (p.tag() == .kw_default) {
                 try p.push(try p.addNode(.default_selector, p.next(), 0, 0));
             } else {
-                const e = (try p.parseExpression()) orelse return p.failStatic(p.pos, "expected case selector");
+                const e = (try p.parseExpression()) orelse return p.failStatic(p.pos, "expected case selector expression or `default`");
                 try p.push(e);
             }
             if (p.eatIf(.comma) == null or p.tag() == .colon or p.tag() == .l_brace or p.tag() == .at) break;
         }
         const selectors = try p.commitAt(top);
         _ = p.eatIf(.colon);
-        return p.addNode(.case_clause, kw, selectors, try p.parseCompound("block statement"));
+        return p.addNode(.case_clause, kw, selectors, try p.parseCompound("case statement"));
+    }
+
+    /// The spec's `lhs_expression`: `*` or `&` over one, or a name, a call or a parenthesized one, then member and index accesses.
+    fn parseLhs(p: *Parser) Error!Index {
+        p.depth += 1;
+        defer p.depth -= 1;
+        if (p.depth > max_depth) return p.failStatic(p.pos, depth_message);
+        switch (p.tag()) {
+            .star, .amp => {
+                const t = p.next();
+                return p.addNode(.unary, t, try p.parseLhs(), 0);
+            },
+            .l_paren => {
+                const open = p.next();
+                const inner = try p.parseLhs();
+                _ = try p.expect(.r_paren, "");
+                return p.parseAccessors(try p.addNode(.paren, open, inner, 0));
+            },
+            .ident => return p.parseAccessors(try p.parseIdentOrCall()),
+            .non_ascii_ident => return p.failStatic(p.pos, unsupported_ident),
+            else => return p.failStatic(p.pos, "missing expression"),
+        }
     }
 
     /// An assignment, increment, decrement, phony assignment or call statement, without its `;`.
     fn parseSimple(p: *Parser) Error!Index {
         if (p.tag() == .underscore) {
             const u = p.next();
-            _ = try p.expect(.eq, "assignment statement");
+            if (p.tag() != .eq) return p.failStatic(p.pos, "expected '=' for assignment");
+            _ = p.next();
             const rhs = (try p.parseExpression()) orelse return p.failStatic(p.pos, "unable to parse right side of assignment");
             return p.addNode(.phony_assign, u, rhs, 0);
         }
-        const lhs = (try p.parseUnary()).?;
+        const lhs = try p.parseLhs();
         switch (p.tag()) {
             .eq, .plus_eq, .minus_eq, .star_eq, .slash_eq, .percent_eq, .amp_eq, .pipe_eq, .caret_eq, .lt_lt_eq, .gt_gt_eq => {
-                if (!p.validLhs(lhs)) return p.failStatic(p.pos, "invalid left side of assignment");
                 const t = p.next();
                 const rhs = (try p.parseExpression()) orelse return p.failStatic(p.pos, "unable to parse right side of assignment");
                 return p.addNode(.assign, t, lhs, rhs);
             },
-            .plus_plus, .minus_minus => |op| {
-                if (!p.validLhs(lhs)) return p.failStatic(p.pos, "invalid left side of assignment");
-                return p.addNode(if (op == .plus_plus) .increment else .decrement, p.next(), lhs, 0);
-            },
+            .plus_plus, .minus_minus => |op| return p.addNode(if (op == .plus_plus) .increment else .decrement, p.next(), lhs, 0),
             else => {
                 if (p.nodes.items(.tag)[lhs] == .call) return p.addNode(.call_stmt, p.nodes.items(.main_token)[lhs], lhs, 0);
                 return p.failStatic(p.pos, "expected '=' for assignment");
             },
         }
-    }
-
-    /// The spec's `lhs_expression` shape: a name or call, member and index accesses, parentheses, `&` and `*`.
-    fn validLhs(p: *Parser, i: Index) bool {
-        const d = p.nodes.items(.data)[i];
-        return switch (p.nodes.items(.tag)[i]) {
-            .ident => d.lhs == d.rhs,
-            .call => true,
-            .member, .index, .paren => p.validLhs(d.lhs),
-            .unary => (p.toks[p.nodes.items(.main_token)[i]].tag == .amp or p.toks[p.nodes.items(.main_token)[i]].tag == .star) and p.validLhs(d.lhs),
-            else => false,
-        };
     }
 };

@@ -1,7 +1,7 @@
 //! Round trips over wgz's own shaders. They are not copied: the WGSL is read out of the Zig sources that embed it
 //! (`\\` multiline strings and the one-line string in `wasm_check.zig`), so a shader that changes there is tested as it
-//! changes. The exception is `web/demo/main.zig`, which sits outside this module's package path: `corpus/web_demo.wgsl`
-//! is a copy of its shader.
+//! changes. The web demo's shader is `web/demo/demo.wgsl`, outside this module's package path; `case_tests.zig` reads it
+//! through the build's `cases` module.
 const std = @import("std");
 const tests = @import("parser_tests.zig");
 
@@ -93,11 +93,4 @@ test "wasm_check.zig shader round trips" {
     defer arena.deinit();
     const found = try oneLineShaders(arena.allocator(), @embedFile("../../wasm_check.zig"));
     try expectAllRoundTrip(found, 1);
-}
-
-test "the web demo shader round trips" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    const canonical = try tests.expectRoundTrip(arena.allocator(), @embedFile("corpus/web_demo.wgsl"));
-    try std.testing.expect(std.mem.indexOf(u8, canonical, "fn vs(@builtin(vertex_index) i: u32) -> VOut {") != null);
 }

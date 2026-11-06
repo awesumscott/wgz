@@ -333,7 +333,7 @@ const Lexer = struct {
         if (!ascii) return self.push(.non_ascii_ident, start, i);
         if (std.mem.eql(u8, w, "_")) return self.push(.underscore, start, i);
         if (w.len >= 2 and w[0] == '_' and w[1] == '_') {
-            return self.fail(start, w.len, "identifiers must not start with two underscores", .{});
+            return self.fail(start, w.len, "identifiers must not start with two or more underscores", .{});
         }
         if (keywords.get(w)) |tag| return self.push(tag, start, i);
         if (reserved.has(w)) return self.fail(start, w.len, "'{s}' is a reserved keyword", .{w});
@@ -366,6 +366,8 @@ const Lexer = struct {
         var has_exp = false;
         var bad: ?[]const u8 = null;
         var int_digits: usize = 0;
+        // The end of the literal text a message quotes (the incomplete exponent's), else 0.
+        var bad_text_end: usize = 0;
         if (hex) {
             i += 2;
             const d1 = self.digitsFrom(i, true);
@@ -378,12 +380,12 @@ const Lexer = struct {
                 frac = d2 - (i + 1);
                 i = d2;
             }
-            if (int_digits + frac == 0) bad = "malformed hexadecimal literal";
+            if (int_digits + frac == 0) bad = "integer or float hex literal has no significant digits";
             if (bad == null) {
                 if (self.exponent(i, true)) |e| {
                     has_exp = e != i;
                     i = e;
-                } else |_| bad = "malformed hexadecimal float exponent";
+                } else |_| bad = "expected an exponent value for hex float";
             }
             if (bad == null and has_exp) is_float = true;
         } else {
@@ -400,10 +402,12 @@ const Lexer = struct {
                     is_float = true;
                 }
                 i = e;
-            } else |_| bad = "malformed floating point exponent";
+            } else |_| {
+                bad = "incomplete exponent for floating point literal: ";
+                bad_text_end = i + 1 + @as(usize, if (self.peek(i + 1) == '+' or self.peek(i + 1) == '-') 1 else 0);
+            }
         }
         if (bad == null) {
-            const pre_float = is_float;
             const c = self.peek(i);
             if (hex) {
                 if (is_float) {
@@ -415,9 +419,8 @@ const Lexer = struct {
                 is_float = c == 'f' or c == 'h';
                 i += 1;
             }
-            if (!hex and !pre_float and int_digits > 1 and t[start] == '0') {
-                bad = "leading zeros are not allowed in decimal integers";
-            } else if (isIdentContinue(self.peek(i))) bad = "invalid suffix for numeric literal";
+            // A suffix that does not fit ends the literal: `1x` is the integer `1` and the name `x`, as in Tint.
+            if (!hex and !is_float and int_digits > 1 and t[start] == '0') bad = "integer literal cannot have leading 0s";
         }
         if (bad) |msg| {
             var end = i;
@@ -425,7 +428,7 @@ const Lexer = struct {
             if (end < t.len and (t[end] == '+' or t[end] == '-') and std.mem.indexOfScalar(u8, "eEpP", t[end - 1]) != null) {
                 end = self.digitsFrom(end + 1, false);
             }
-            return self.fail(start, end - start, "{s}", .{msg});
+            return self.fail(start, end - start, "{s}{s}", .{ msg, if (bad_text_end != 0) t[start..bad_text_end] else "" });
         }
         try self.push(if (is_float) .float_literal else .int_literal, start, i);
     }
@@ -465,8 +468,7 @@ const Lexer = struct {
             else => null,
         };
         if (pick) |k| return self.push(k.tag, p, p + k.len);
-        if (c < 0x20 or c == 0x7F) return self.fail(p, 1, "invalid character 0x{x:0>2}", .{c});
-        try self.fail(p, 1, "invalid character '{c}'", .{c});
+        try self.fail(p, 1, "invalid character found", .{});
     }
 
     fn run(self: *Lexer) error{OutOfMemory}!void {
@@ -571,27 +573,35 @@ test "hex float literals and suffixes" {
     try expectOneLiteral("0x1.8f", .float_literal, .none); // f is a digit here
 }
 
-test "malformed literals are rejected" {
-    try expectLexError("0x", 0, 2, "malformed hexadecimal literal");
-    try expectLexError("0x.", 0, 3, "malformed hexadecimal literal");
-    try expectLexError("0xg", 0, 3, "malformed hexadecimal literal");
-    try expectLexError("0x1p", 0, 4, "malformed hexadecimal float exponent");
-    try expectLexError("0x1p+", 0, 5, "malformed hexadecimal float exponent");
-    try expectLexError("1e", 0, 2, "malformed floating point exponent");
-    try expectLexError("1.5e+", 0, 5, "malformed floating point exponent");
-    try expectLexError("01", 0, 2, "leading zeros are not allowed in decimal integers");
-    try expectLexError("007u", 0, 4, "leading zeros are not allowed in decimal integers");
-    try expectLexError("01f", 0, 3, "leading zeros are not allowed in decimal integers");
-    try expectLexError("1.5u", 0, 4, "invalid suffix for numeric literal");
-    try expectLexError("1.5ff", 0, 5, "invalid suffix for numeric literal");
-    try expectLexError("1e3u", 0, 4, "invalid suffix for numeric literal");
-    try expectLexError("1x", 0, 2, "invalid suffix for numeric literal");
-    try expectLexError("1uu", 0, 3, "invalid suffix for numeric literal");
-    try expectLexError("0x1.8h", 0, 6, "invalid suffix for numeric literal");
-    try expectLexError("0x1.8u", 0, 6, "invalid suffix for numeric literal");
-    try expectLexError("0x1fh", 0, 5, "invalid suffix for numeric literal");
-    try expectLexError("1_000", 0, 5, "invalid suffix for numeric literal");
-    try expectLexError("  x = 12abc;", 6, 5, "invalid suffix for numeric literal");
+test "malformed literals are rejected, in Tint's words" {
+    try expectLexError("0x", 0, 2, "integer or float hex literal has no significant digits");
+    try expectLexError("0x.", 0, 3, "integer or float hex literal has no significant digits");
+    try expectLexError("0xg", 0, 3, "integer or float hex literal has no significant digits");
+    try expectLexError("0x1p", 0, 4, "expected an exponent value for hex float");
+    try expectLexError("0x1p+", 0, 5, "expected an exponent value for hex float");
+    try expectLexError("1e", 0, 2, "incomplete exponent for floating point literal: 1e");
+    try expectLexError("1.5e+", 0, 5, "incomplete exponent for floating point literal: 1.5e+");
+    try expectLexError(".5e-;", 0, 4, "incomplete exponent for floating point literal: .5e-");
+    try expectLexError("1e+h", 0, 3, "incomplete exponent for floating point literal: 1e+");
+    try expectLexError("01", 0, 2, "integer literal cannot have leading 0s");
+    try expectLexError("007u", 0, 4, "integer literal cannot have leading 0s");
+    try expectLexError("00", 0, 2, "integer literal cannot have leading 0s");
+}
+
+test "a suffix that does not fit ends the literal and starts a name" {
+    // Tint lexes `1x` as the integer `1` and the identifier `x`; the parser then finds the missing `;`.
+    try expectTags("1.5u", &.{ .float_literal, .ident });
+    try expectTags("1.5ff", &.{ .float_literal, .ident });
+    try expectTags("1e3u", &.{ .float_literal, .ident });
+    try expectTags("1x", &.{ .int_literal, .ident });
+    try expectTags("1uu", &.{ .int_literal, .ident });
+    try expectTags("0x1.8h", &.{ .float_literal, .ident });
+    try expectTags("0x1.8u", &.{ .float_literal, .ident });
+    try expectTags("0x1fh", &.{ .int_literal, .ident });
+    try expectTags("1_000", &.{ .int_literal, .ident });
+    try expectTags("12abc", &.{ .int_literal, .ident });
+    try expectTags("1i2", &.{ .int_literal, .int_literal });
+    try expectTags("01f", &.{.float_literal});
 }
 
 test "a period not followed by a digit is a token and member access is not a literal" {
@@ -653,8 +663,8 @@ test "reserved words are errors, keywords are tags, near misses are identifiers"
 
 test "underscores and identifier rules" {
     try expectTags("_ _a a_ a1_b _1", &.{ .underscore, .ident, .ident, .ident, .ident });
-    try expectLexError("__x", 0, 3, "identifiers must not start with two underscores");
-    try expectLexError("a __", 2, 2, "identifiers must not start with two underscores");
+    try expectLexError("__x", 0, 3, "identifiers must not start with two or more underscores");
+    try expectLexError("a __", 2, 2, "identifiers must not start with two or more underscores");
 }
 
 test "non-ASCII identifier runs are their own tag and invalid UTF-8 is an error" {
@@ -666,12 +676,12 @@ test "non-ASCII identifier runs are their own tag and invalid UTF-8 is an error"
 }
 
 test "invalid characters" {
-    try expectLexError("a # b", 2, 1, "invalid character '#'");
-    try expectLexError("a $", 2, 1, "invalid character '$'");
-    try expectLexError("\"s\"", 0, 1, "invalid character '\"'");
-    try expectLexError("?", 0, 1, "invalid character '?'");
-    try expectLexError("a\x00", 1, 1, "invalid character 0x00");
-    try expectLexError("\x7f", 0, 1, "invalid character 0x7f");
+    try expectLexError("a # b", 2, 1, "invalid character found");
+    try expectLexError("a $", 2, 1, "invalid character found");
+    try expectLexError("\"s\"", 0, 1, "invalid character found");
+    try expectLexError("?", 0, 1, "invalid character found");
+    try expectLexError("a\x00", 1, 1, "invalid character found");
+    try expectLexError("\x7f", 0, 1, "invalid character found");
 }
 
 test "every punctuation token, longest match" {
