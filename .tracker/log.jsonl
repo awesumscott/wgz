@@ -51,3 +51,6 @@
 {"op":"add","id":"01M6SABMMYFR0EQGB5AD5AA8Q9","title":"Metal backend for the port: MSL compiled on device, a Mac-built metallib, or no Apple target?","body":"MSL on the device puts a compiler back in the runtime path; a metallib needs a Mac in the build. No consumer targets Apple today, so this waits for one.","tags":[],"short":"01M6SABMM","ts":1793998574238}
 {"op":"decisionDeclare","id":"01M6SABMMYFR0EQGB5AD5AA8Q9","declared":true,"ts":1793998574247}
 {"op":"in","task":"01M6SABMMYFR0EQGB5AD5AA8Q9","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":13,"ts":1793998574256}
+{"op":"setState","id":"01M6SAAPJY3ZT0AGF6AQ2SBQ3A","state":"done","ts":1793999119171}
+{"op":"setState","id":"01M6SAAPKVZ2RB8BDGWYJYS42V","state":"leased","holder":"port-stub-worktree","ts":1793999119218}
+{"op":"setState","id":"01M6SAAPMR823QJD1BNYSS54RB","state":"leased","holder":"wgsl-design","ts":1793999119248}

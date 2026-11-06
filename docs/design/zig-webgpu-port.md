@@ -13,8 +13,14 @@ A standalone Zig implementation of the `webgpu.h` subset wgz calls, selectable a
 
 ## Scope
 
-- The API surface is the import list `web-coverage` already maintains (88 `wgpu*` functions today): the port is the native counterpart of `web/wgz.js`, and the same arity check can cover it.
+- The API surface is the import list `web-coverage` already maintains: the port is the native counterpart of `web/wgz.js`, and the same check covers it.
 - Not a general WebGPU implementation: no functions wgz does not call, no WebGPU conformance claim beyond what the suites below measure.
+
+## Capability ceiling
+
+The port implements the same API wgpu-native does, so by itself it gives desktop no hardware feature WebGPU lacks. Native-only features (push constants, binding arrays, multi-draw-indirect, mesh shaders, ray queries) are a question for wgz's API, not for the implementation behind it: wgpu-native already offers many through `wgpu.h`, and a native tier in `gpu.Feature` can expose them today. Any such feature a shader touches also needs a shader-variant policy, because one WGSL source must still compile in the browser.
+
+What the port adds on top: shaders are validated at build time and the call patterns are wgz's own, so a release build can drop most of wgpu's runtime validation and state tracking; and owning the implementation leaves room for extensions wgpu does not have, lowered straight to Vulkan.
 
 ## Shaders: compiled at build time
 
@@ -33,9 +39,9 @@ Vulkan first: SPIR-V is a documented binary format a Zig emitter can produce dir
 ## Testing
 
 - Differential: wgz's suites (`test`, `test-windows`, `web-smoke`) run against both implementations behind a build option.
-- Output comparison has one comparator with a tolerance argument (`tol = 0` where output must be bitwise-equal: copies, clears, integer formats; a stated per-test tolerance where implementations legitimately differ: blending, filtering, rasterization rules). One mechanism, per-test numbers; never two harnesses that can disagree about something else. Same design as eeepc's `compareRegion`.
-- Acid-style scenes: a few composite scenes, each a grid of tiles with one feature per tile (blend modes, depth and stencil, MSAA resolve, texture formats and sampling, compute writes, buffer mapping), rendered by every target: wgpu-native on lavapipe, D3D12 and Vulkan on the real GPU, Chromium in `web-smoke`, and the port. Each tile is compared to a reference within its tolerance and reported by name, so a failure says which feature on which target; the whole scene is also saved as an image to look at. The reference is wgpu-native's output, reviewed once by eye and checked in; a target that disagrees is investigated, not re-baselined.
+- Output comparison is `acid.compareTile`, one comparator with a per-tile tolerance (zero where output must be bitwise-equal; a stated reason wherever implementations legitimately differ).
+- The acid scenes (`src/acid.zig`: core, blend, formats; references in `src/acid/ref`, from wgpu-native on lavapipe) already run on every existing target; the port is one more. A disagreement is investigated, not re-baselined.
 
 ## First milestone
 
-The 88-function subset on Vulkan, with build-time SPIR-V, passing `zig build test` with a build option selecting the port, plus the first Acid scene matching wgpu-native on lavapipe.
+The `web-coverage` subset on Vulkan, with build-time SPIR-V, passing `zig build test` with a build option selecting the port, plus the core acid scene matching wgpu-native on lavapipe.
