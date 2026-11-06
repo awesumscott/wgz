@@ -188,3 +188,6 @@
 {"op":"setState","id":"01M6SBHJG886QDHGHTCYG3CY53","state":"leased","holder":"wgsl-slice3-worktree","ts":1794002553414}
 {"op":"appendBody","id":"01M6SBHJG886QDHGHTCYG3CY53","text":"2026-11-06, from slice 2 (d8f89b4): check every parse-error wording the parser invented against Tint (list in that commit's report: the 'expected X for USE' family, 'unable to parse ...', attribute errors, and the made-up ones such as 'invalid left side of assignment', 'structures must have at least one member'); and stop src/port/wgsl/corpus/web_demo.wgsl drifting from the shader in web/demo/main.zig, which nothing checks today.","ts":1794002553440}
 {"op":"setState","id":"01M6SD4BDQ7MNWYHRQE794VGHJ","state":"done","ts":1794003890095}
+{"op":"appendBody","id":"01M6SD4BEKKQNCHM4S72G1JP99","text":"Vulkan 1.3 is the floor; older Android devices stay on wgpu-native. No 1.1/1.2 code path.","ts":1794004273613}
+{"op":"setRuling","id":"01M6SD4BEKKQNCHM4S72G1JP99","by":"scott","cites":[],"ts":1794004273632}
+{"op":"setState","id":"01M6SD4BEKKQNCHM4S72G1JP99","state":"done","ts":1794004273639}
