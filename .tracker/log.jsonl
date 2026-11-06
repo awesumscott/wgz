@@ -197,3 +197,6 @@
 {"op":"setState","id":"01M6SBHQDQNAVVEJAVFDXW6XB7","state":"leased","holder":"wgsl-slice4-worktree","ts":1794006698851}
 {"op":"appendBody","id":"01M6SBJ8QJ60GK42FJ61WZH042","text":"2026-11-06, from slice 3 (d963e97): Tint validates @builtin and @interpolate enumerant names at parse time, we leave them to this slice; @builtin(position, <depth mode>) is rejected even for valid depth modes because the AST has no slot for it — check both oracles and accept if they do.","ts":1794006699000}
 {"op":"setState","id":"01M6SC34MPE38651CGE882JV68","state":"done","ts":1794007289109}
+{"op":"setState","id":"01M6SBHQDQNAVVEJAVFDXW6XB7","state":"done","ts":1794008740498}
+{"op":"appendBody","id":"01M6SBJ4E7QGV46NA66JXP9WQ8","text":"2026-11-06, from slice 4 (7e9c0d9): function recursion is already a cycle error in resolve (as in Tint), so 'no recursion' is covered. Out-of-scope statements (switch, loop, while) are scoped by resolve but not yet flagged unsupported; this slice flags them.","ts":1794008740525}
+{"op":"appendBody","id":"01M6SBJ8QJ60GK42FJ61WZH042","text":"2026-11-06, from slice 4 (7e9c0d9): @builtin and @interpolate enumerant names are now checked in resolve with Tint's messages; that part of the note above is done. The depth-mode slot remains. Address-space and texel-format support checks are left to slices 5 and 8.","ts":1794008740550}
