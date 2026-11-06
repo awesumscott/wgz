@@ -6,6 +6,9 @@
 //! native targets link its static library; wasm32 only borrows its `webgpu.h` (calls become
 //! extern imports for the JS shim). The C headers are translated by the `translate_c` package.
 //!
+//! Option `-Dgpu-impl=wgpu_native|port` (default wgpu_native) picks what implements webgpu.h on native targets: wgpu-native's
+//! static library, or the Zig port under `src/port/` (see `GpuImpl`). Web builds ignore it.
+//!
 //! Option `-Dandroid-ndk=<NDK root>` (default: the pinned r27c under `C:\tools`) names the NDK for Android
 //! targets. It is a build option rather than an environment read so the configure cache keys on it;
 //! dependents forward it to every package that declares it.
@@ -17,7 +20,8 @@ pub fn build(b: *std.Build) !void {
     const optimize = b.standardOptimizeOption(.{});
 
     const ndk = androidNdkOption(b);
-    const m = try createWgz(b, target, optimize, ndk);
+    const impl = gpuImplOption(b);
+    const m = try createWgz(b, target, optimize, ndk, impl);
     b.modules.put(b.allocator, b.graph.dupeString("wgz"), m) catch @panic("OOM");
 
     // Dev-only steps: skip when consumed as a dependency.
@@ -28,7 +32,11 @@ pub fn build(b: *std.Build) !void {
     test_step.dependOn(&run_tests.step);
     const check_enums = try addTools(b, test_step);
 
-    addCoverageStep(b, try createWgz(b, target, .debug, ndk), null);
+    // The port's own tests (export types against the header, stub message) run on every `zig build test`, whatever -Dgpu-impl is.
+    const c_mod = m.import_table.get("c").?;
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = createPort(b, target, optimize, c_mod) })).step);
+
+    addCoverageStep(b, try createWgz(b, target, .debug, ndk, impl), null);
 
     // Rewrites the acid references from wgpu-native on lavapipe. Explicit and separate: no test run ever writes them.
     const baseline = b.addExecutable(.{
@@ -50,7 +58,7 @@ pub fn build(b: *std.Build) !void {
     // tests exercise D3D12 / the real GPU.
     const win_target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .windows, .abi = .gnu });
     {
-        const wm = try createWgz(b, win_target, optimize, ndk);
+        const wm = try createWgz(b, win_target, optimize, ndk, impl);
         const run_win = b.addRunArtifact(b.addTest(.{ .root_module = wm }));
         b.step("test-windows", "Cross-compile the tests for x86_64-windows and run them via WSL interop").dependOn(&run_win.step);
 
@@ -69,10 +77,19 @@ pub fn build(b: *std.Build) !void {
         b.step("demo-win32", "Run the Win32 window demo (x86_64-windows via WSL interop)").dependOn(&run_demo.step);
     }
 
+    // `port-link`: the test exe linked against the Zig port (host and Windows), compiled but never run: its first GPU call
+    // would panic. Part of `test` so a missing or mistyped export fails the fast loop.
+    const port_link = b.step("port-link", "Link the test exe against the Zig webgpu.h port for the host and x86_64-windows (not run)");
+    for ([_]std.Build.ResolvedTarget{ target, win_target }) |t| {
+        const pm = try createWgz(b, t, optimize, ndk, .port);
+        port_link.dependOn(&b.addTest(.{ .root_module = pm }).step);
+    }
+    test_step.dependOn(port_link);
+
     // Zig side for wasm32-freestanding: compiles only, no wgpu-native.
     const wasm_target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding });
     {
-        const wm = try createWgz(b, wasm_target, optimize, ndk);
+        const wm = try createWgz(b, wasm_target, optimize, ndk, .wgpu_native);
         const wasm = b.addExecutable(.{
             .name = "wgz_check",
             .root_module = b.createModule(.{
@@ -86,13 +103,39 @@ pub fn build(b: *std.Build) !void {
         wasm.rdynamic = true;
         b.step("wasm", "Compile the wasm32-freestanding build").dependOn(&b.addInstallArtifact(wasm, .{}).step);
 
-        addWebSteps(b, wasm_target, optimize, wm, check_enums);
+        port_link.dependOn(addWebSteps(b, wasm_target, optimize, wm, check_enums));
     }
 }
 
+/// What implements webgpu.h for native targets.
+pub const GpuImpl = enum {
+    /// wgpu-native's prebuilt static library (default).
+    wgpu_native,
+    /// The Zig implementation under `src/port/`.
+    port,
+};
+
+/// Declares and reads `-Dgpu-impl`. A builder may declare an option once, so each package's `build` calls this once and passes
+/// the value down; dependents forward it as `.@"gpu-impl"` to every `b.dependency` that builds wgz.
+pub fn gpuImplOption(b: *std.Build) GpuImpl {
+    return b.option(GpuImpl, "gpu-impl", "webgpu.h implementation on native targets: wgpu_native (default) or the Zig port") orelse .wgpu_native;
+}
+
+/// The Zig webgpu.h port for `target`, importing the translated header module `c_mod`. Its exports replace libwgpu_native.
+pub fn createPort(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, c_mod: *std.Build.Module) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = b.path("src/port/port.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "c", .module = c_mod }},
+    });
+}
+
 /// Builds the `wgz` module for `target`. `ndk` is the NDK root (see `androidNdkOption`), used only for Android targets.
+/// `impl` picks the native webgpu.h implementation (ignored for wasm).
 /// Fails with `error.LazyDependencyNeeded` until the build system has fetched the lazy wgpu-native package.
-pub fn createWgz(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, ndk: []const u8) !*std.Build.Module {
+pub fn createWgz(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, ndk: []const u8, impl: GpuImpl) !*std.Build.Module {
     const t = target.result;
     const is_wasm = t.cpu.arch == .wasm32;
     const dep_name: []const u8 = blk: {
@@ -132,7 +175,10 @@ pub fn createWgz(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.
         .link_libc = if (is_wasm) null else true,
         .imports = &.{.{ .name = "c", .module = tc.mod }},
     });
-    if (!is_wasm) {
+    if (!is_wasm and impl == .port) {
+        // The port exports every wgpu* symbol wgz calls; a missing one is a link error.
+        m.addObject(b.addObject(.{ .name = "wgz_port", .root_module = createPort(b, target, optimize, tc.mod) }));
+    } else if (!is_wasm) {
         m.addObjectFile(dep.path("lib/libwgpu_native.a"));
         if (t.os.tag == .linux or t.os.tag == .windows) {
             // The Rust static lib references the unwinder; Zig bundles LLVM libunwind.
@@ -224,7 +270,8 @@ fn webExe(b: *std.Build, name: []const u8, root: []const u8, target: std.Build.R
 /// `web-coverage`: builds a wasm importing every wgpu* function wgz can call and runs
 /// `tools/check_imports.zig` over it against `web/wgz.js`.
 /// `web-test`: `node --test web/test/` (needs node).
-fn addWebSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, wgz_mod: *std.Build.Module, check_enums: *std.Build.Step) void {
+/// Returns the step that checks the Zig port's exports against the same coverage wasm (also part of `web-coverage`).
+fn addWebSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, wgz_mod: *std.Build.Module, check_enums: *std.Build.Step) *std.Build.Step {
     const demo = webExe(b, "demo", "web/demo/main.zig", target, optimize, wgz_mod);
     const web_demo = b.step("web-demo", "Build the browser demo into zig-out/web-demo (serve it with any static file server)");
     web_demo.dependOn(check_enums);
@@ -242,6 +289,13 @@ fn addWebSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.la
     const web_cov = b.step("web-coverage", "Verify the JS shim defines every wgpu* import wgz can use");
     web_cov.dependOn(&check.step);
     web_demo.dependOn(&check.step);
+
+    // The port's `pub export fn wgpu*` set and arities against the very same import list.
+    const port_check = b.addRunArtifact(check_imports);
+    port_check.addFileArg2(cov.getEmittedBin(), .{});
+    port_check.addArg("--port");
+    port_check.addFileArg2(b.path("src/port/port.zig"), .{});
+    web_cov.dependOn(&port_check.step);
 
     // The demo supplies `demo_note` and `demo_idle_mode` itself (index.html), so that import is accepted rather than looked up in wgz.js.
     const demo_check = b.addRunArtifact(check_imports);
@@ -278,6 +332,7 @@ fn addWebSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.la
     smoke.has_side_effects = true;
     smoke.step.dependOn(web_demo);
     web_smoke.dependOn(&smoke.step);
+    return &port_check.step;
 }
 
 /// `coverage` step: builds the Debug test exe and runs it under kcov (line coverage from DWARF),
