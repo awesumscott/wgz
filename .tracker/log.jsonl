@@ -121,3 +121,5 @@
 {"op":"dep","from":"01M6SAB018FZXRMQV3V9TWA6NP","to":"01M6SC34MPE38651CGE882JV68","ts":1794000399466}
 {"op":"setTitle","id":"01M6SAB018FZXRMQV3V9TWA6NP","title":"Vulkan backend: shader modules from SPIR-V, bind groups and layouts, compute pipelines and passes","ts":1794000399500}
 {"op":"setState","id":"01M6SC34MPE38651CGE882JV68","state":"leased","holder":"vulkan-device-worktree","ts":1794000399523}
+{"op":"setState","id":"01M6SBH9M714M5006ZDHS0JXGK","state":"done","ts":1794000784550}
+{"op":"setState","id":"01M6SBHD7XVPH8QVGG903MD0QK","state":"leased","holder":"wgsl-slice2-worktree","ts":1794000784585}
