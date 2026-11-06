@@ -7,6 +7,8 @@
 //! usage: check_imports <file.wasm> <wgz.js> [app_import ...]    (exit 1 on any missing import or arity mismatch)
 //!        Names after wgz.js are imports the app supplies itself (start's `imports` option); they are accepted without a shim definition.
 //!        check_imports <file.wasm> --list                       (print imports with signatures)
+//!        check_imports <file.wasm> --port <port.zig>            (the same check of the `wgpu*` imports against the Zig port's
+//!        `pub export fn wgpuName(...)` declarations, so the shim and the port are measured against one list)
 const std = @import("std");
 
 /// One imported wasm function.
@@ -111,6 +113,43 @@ pub fn parseShimArities(arena: std.mem.Allocator, src: []const u8) std.mem.Alloc
     return defs;
 }
 
+/// Parameter counts of the `pub export fn wgpu...(` declarations (at column 0) in the Zig port source `src`, keyed by name.
+/// The parameter list may span lines; its end is the parenthesis matching the opening one.
+pub fn parsePortArities(arena: std.mem.Allocator, src: []const u8) std.mem.Allocator.Error!std.StringHashMapUnmanaged(usize) {
+    const prefix = "pub export fn ";
+    var defs: std.StringHashMapUnmanaged(usize) = .empty;
+    var at: usize = 0;
+    while (std.mem.indexOfPos(u8, src, at, prefix)) |start| {
+        at = start + prefix.len;
+        if (start != 0 and src[start - 1] != '\n') continue;
+        const open = std.mem.indexOfScalarPos(u8, src, at, '(') orelse break;
+        const name = src[at..open];
+        if (!std.mem.startsWith(u8, name, "wgpu")) continue;
+        var depth: usize = 1;
+        var arity: usize = 0;
+        var seen = false; // a token since the last top-level comma
+        var k = open + 1;
+        while (k < src.len and depth > 0) : (k += 1) {
+            switch (src[k]) {
+                '(', '[' => {
+                    depth += 1;
+                    seen = true;
+                },
+                ')', ']' => depth -= 1,
+                ',' => if (depth == 1) {
+                    if (seen) arity += 1;
+                    seen = false;
+                },
+                ' ', '\t', '\r', '\n' => {},
+                else => seen = true,
+            }
+        }
+        if (seen) arity += 1;
+        try defs.put(arena, name, arity);
+    }
+    return defs;
+}
+
 /// Length of the leading indentation of `ln` if it is 4+ spaces or 2+ tabs, else 0.
 fn indentOf(ln: []const u8) usize {
     var n: usize = 0;
@@ -121,9 +160,9 @@ fn indentOf(ln: []const u8) usize {
     return if (n >= 2) n else 0;
 }
 
-/// Compares `imports` with the shim's `defs`, writing a `MISSING` / `ARITY` line per problem and a summary line.
-/// Names in `app` are accepted without a definition. Returns whether everything matched.
-pub fn report(w: *std.Io.Writer, imports: []const Import, defs: std.StringHashMapUnmanaged(usize), app: []const []const u8) !bool {
+/// Compares `imports` with the definitions `defs` (of the shim, or of the port when `who` is "port"), writing a `MISSING` / `ARITY`
+/// line per problem and a summary line. Names in `app` are accepted without a definition. Returns whether everything matched.
+pub fn report(w: *std.Io.Writer, imports: []const Import, defs: std.StringHashMapUnmanaged(usize), app: []const []const u8, who: []const u8) !bool {
     var missing: usize = 0;
     var bad: usize = 0;
     for (imports) |im| {
@@ -137,7 +176,7 @@ pub fn report(w: *std.Io.Writer, imports: []const Import, defs: std.StringHashMa
         if (isApp(app, im.name)) continue;
         const have = defs.get(im.name) orelse continue;
         if (have != im.params.len) {
-            try w.print("ARITY {s}.{s}: wasm has {d} params, shim declares {d}\n", .{ im.module, im.name, im.params.len, have });
+            try w.print("ARITY {s}.{s}: wasm has {d} params, {s} declares {d}\n", .{ im.module, im.name, im.params.len, who, have });
             bad += 1;
         }
     }
@@ -198,10 +237,19 @@ fn run(arena: std.mem.Allocator, io: std.Io, w: *std.Io.Writer, args: []const [:
         try listImports(w, imports);
         return true;
     }
+    if (std.mem.eql(u8, args[1], "--port")) {
+        if (args.len != 3) return error.Usage;
+        const src = try std.Io.Dir.cwd().readFileAlloc(io, args[2], arena, .unlimited);
+        var gpu_imports: std.ArrayList(Import) = .empty;
+        for (imports) |im| {
+            if (std.mem.startsWith(u8, im.name, "wgpu")) try gpu_imports.append(arena, im);
+        }
+        return report(w, gpu_imports.items, try parsePortArities(arena, src), &.{}, "port");
+    }
     const src = try std.Io.Dir.cwd().readFileAlloc(io, args[1], arena, .unlimited);
     const defs = try parseShimArities(arena, src);
     const app: []const []const u8 = @ptrCast(args[2..]);
-    return report(w, imports, defs, app);
+    return report(w, imports, defs, app, "shim");
 }
 
 /// A wasm module importing `env.<name>` functions with the given parameter counts (all i32, no results).
@@ -294,13 +342,13 @@ test "report flags missing, arity-mismatched and accepts app imports" {
     try defs.put(a, "arity", 3);
     var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer aw.deinit();
-    try std.testing.expect(!try report(&aw.writer, ims, defs, &.{"demo_note"}));
+    try std.testing.expect(!try report(&aw.writer, ims, defs, &.{"demo_note"}, "shim"));
     try std.testing.expectEqualStrings(
         "MISSING env.gone\nARITY env.arity: wasm has 2 params, shim declares 3\n4 imports, 1 missing, 1 arity mismatches\n",
         aw.written(),
     );
     aw.clearRetainingCapacity();
-    try std.testing.expect(try report(&aw.writer, ims[0..1], defs, &.{}));
+    try std.testing.expect(try report(&aw.writer, ims[0..1], defs, &.{}, "shim"));
     try std.testing.expectEqualStrings("1 imports, 0 missing, 0 arity mismatches\n", aw.written());
 }
 
@@ -313,4 +361,35 @@ test "list prints signatures" {
     defer aw.deinit();
     try listImports(&aw.writer, ims);
     try std.testing.expectEqualStrings("env.f(i32, i32) -> void\nenv.g() -> void\n", aw.written());
+}
+
+test "port arities come from pub export fn declarations, across lines and nested brackets" {
+    var ar: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer ar.deinit();
+    const src =
+        "/// Stub: panics.\n" ++
+        "pub export fn wgpuA(_: ?*c.struct_X, _: [*c]const c.struct_Y) callconv(.c) void {\n    notImplemented(\"wgpuA\");\n}\n" ++
+        "pub export fn wgpuB() callconv(.c) void {}\n" ++
+        "pub export fn wgpuC(\n    _: u32,\n    _: u32,\n    _: u32,\n) callconv(.c) u32 {}\n" ++
+        "    pub export fn wgpuIndented(_: u32) callconv(.c) void {}\n" ++
+        "pub export fn other(_: u32) callconv(.c) void {}\n";
+    const d = try parsePortArities(ar.allocator(), src);
+    try std.testing.expectEqual(@as(usize, 2), d.get("wgpuA").?);
+    try std.testing.expectEqual(@as(usize, 0), d.get("wgpuB").?);
+    try std.testing.expectEqual(@as(usize, 3), d.get("wgpuC").?);
+    try std.testing.expect(!d.contains("wgpuIndented"));
+    try std.testing.expect(!d.contains("other"));
+}
+
+test "a port report names the port" {
+    var ar: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const ims = try parseImports(a, try testWasm(a, &.{.{ "wgpuA", 2 }}));
+    var defs: std.StringHashMapUnmanaged(usize) = .empty;
+    try defs.put(a, "wgpuA", 1);
+    var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer aw.deinit();
+    try std.testing.expect(!try report(&aw.writer, ims, defs, &.{}, "port"));
+    try std.testing.expectEqualStrings("ARITY env.wgpuA: wasm has 2 params, port declares 1\n1 imports, 0 missing, 1 arity mismatches\n", aw.written());
 }
