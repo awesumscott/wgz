@@ -59,6 +59,7 @@ test {
     _ = input;
     _ = sync;
     _ = @import("input_queue.zig");
+    _ = @import("port/wgsl/wgsl.zig");
     _ = tick;
     if (!gpu.is_wasm) _ = @import("frame_loop.zig");
     if (builtin.target.os.tag == .windows) {
