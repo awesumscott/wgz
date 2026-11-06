@@ -99,6 +99,8 @@ pub const entries: []const Entry = &.{
     .{ .name = "fault_tests.test.fault: GpuTimer.init fails at every creation without keeping anything, and then succeeds", .reason = render },
     .{ .name = "fault_tests.test.fault: a blocking adapter or device request whose callback never fires times out", .reason = device },
     .{ .name = "fault_tests.test.fault: a blocking map whose callback never fires times out and the buffer maps once it fires", .reason = buffers },
+    .{ .name = "fault_tests.test.fault: a timed-out blocking map does not write into the dead frame when it completes or aborts later", .reason = buffers },
+    .{ .name = "fault_tests.test.fault: a timed-out adapter or device request does not write into the dead frame when it completes later", .reason = device },
     .{ .name = "gpu_tests.test.compute: storage buffer round trip on Vulkan (Windows only; the default there is D3D12)", .reason = buffers },
     .{ .name = "acid_tests.test.acid scenes match the references on Vulkan (Windows only; the default there is D3D12)", .reason = render },
     // Windows-only tests: a window surface needs the surfaces slice.
