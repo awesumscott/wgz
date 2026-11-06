@@ -1,0 +1,210 @@
+# WGSL front end
+
+The build-time half of the port's shader path (`zig-webgpu-port.md`, "Shaders: compiled at build time"): it parses and validates WGSL and hands a typed, resolved IR to the SPIR-V emitter (task 01M6SAAWM). It is a plain Zig library under `src/port/wgsl/`, built for the host, unit-tested in `zig build test`, and knows nothing about any consumer.
+
+## Acceptance rule
+
+A shader is accepted only if both oracles accept it: Tint (Chrome, the web target) and naga (Firefox, and wgpu-native, which is wgz's default native backend). Where they disagree, the stricter verdict wins, so a shader that builds for the port also loads on every target wgz ships to. Error text follows Tint's wording; for a rejection only naga makes, the message is ours, written in Tint's style.
+
+Disagreements already measured (Chromium 1243 / Chrome 153, wgpu-native v29.0.1.1):
+
+| Program | Tint | naga | Front end |
+|---|---|---|---|
+| `textureSample` under a branch on `@builtin(position)` | reject (uniformity) | accept | reject |
+| `u32` fragment input without `@interpolate(flat)` | reject | accept | reject |
+| `array<f32, 4>` in a `var<uniform>` struct | accept (`uniform_buffer_standard_layout` shipped) | reject | reject, message: `uniform storage requires that array elements are aligned to 16 bytes, but array element of type 'f32' has a stride of 4 bytes` |
+| `let x = 1u - 2u;` | accept | accept | accept |
+
+## Inventory (first scope)
+
+Measured 2026-11-06 over every WGSL source: wgz (`src/acid.zig` 10 shaders, `src/gpu_tests.zig` 7, `src/fault_tests.zig` 1, `src/wasm_check.zig` 1, `web/demo/main.zig` 1), guitar-tutor (`engine/src/renderer.wgsl` 947 lines, `scene.wgsl` 339), A2 (`mapper/src/proj/morph.wgsl`, a prelude concatenated in front of 12 shaders in `layers/`, `tiles/`, `terrain/`, `analysis/`, `proj/proj_gpu_tests.zig`, `map_tests.zig`). That is 35 complete shaders, about 1850 lines, and naga and Tint accept all of them.
+
+Some shaders are assembled at comptime with `++` and `comptimePrint` (A2's prelude, `hillshade.wgsl_math`, `mesh.wgsl_inputs` and `TEAR_K`; wgz's acid `NEAR_Z` substitution), and one is formatted at runtime (`gpu_tests.zig` `storageTextureRun`, whose texel format and store expression are `{s}` arguments). The front end takes whole source text, so producing that text is the build helper's problem (01M6SAAWM).
+
+- Scalars: `bool`, `i32`, `u32`, `f32`, plus AbstractInt and AbstractFloat literals (decimal, `u` suffix, `e` exponents, `f` suffix). No `f16`, no hex literals.
+- Vectors: only the alias spellings, `vec2f/3f/4f`, `vec2i`, `vec2u/3u/4u`, and bool vectors as comparison results. Uses splat, component and mixed constructors, swizzles (`.xyz`, `.rgba`), single-component assignment (`clip.z = …`), and vector comparisons feeding `select`.
+- Matrices: `mat3x3f` and `mat4x4f` as uniform members, multiplied by vectors.
+- Arrays: fixed `array<T, N>` (private, function and uniform members, element types vec2f/3f/4f, u32 and a struct), indexed at runtime, including value arrays. Runtime-sized `array<u32|f32|vec4f>` in storage.
+- Structs: user structs as uniform blocks, vertex inputs, stage outputs and function values. Zero-initialised with `var o: S;` and never built with a constructor. No `@size`/`@align`.
+- Resources: `texture_2d<f32>`, `texture_storage_2d<r32float|r8unorm, write>`, `sampler`. No depth, multisampled, cube or array textures, and no comparison samplers.
+- Address spaces: function, `private` (with a const initializer), `uniform`, `storage` (`read`, `read_write`) and handle.
+- Module scope: `struct`, `const` (typed, e.g. `const PI: f32 = …`), `var` with `@group`/`@binding`, `fn`. No `override`, `alias`, `enable`, `requires`, `diagnostic` or `const_assert`.
+- Attributes: `@vertex`, `@fragment`, `@compute`, `@workgroup_size(x[, y])`, `@location`, `@builtin`, `@interpolate(flat)`, `@group`, `@binding`.
+- Builtins (`@builtin`): `position` (vertex out, fragment in), `vertex_index`, `instance_index`, `global_invocation_id`, `frag_depth` and `sample_mask` (fragment out, guitar-tutor).
+- Built-in functions: `abs atan2 clamp cos cosh cross dot exp floor fract fwidth inverseSqrt length log max min mix normalize pow reflect round select sin smoothstep sqrt step`, `arrayLength(&g)` (the only `&` in the corpus), `textureSample`, `textureSampleLevel`, `textureLoad`, `textureStore`, `textureDimensions`, and value conversions `f32()`, `u32()`, `i32()`, `vec2i()`.
+- Operators: arithmetic, `%` and the bitwise `& | ~ << >>` on u32, comparisons, `&& || !`, unary `-`, `+= *= |= &=`, `i++`.
+- Statements: `let`, `var` with and without initializer, assignment, `if`/`else if`/`else`, `for (var i …; cond; i++ | j = j + 1u)`, `break`, `continue`, `return`, `discard`. No `switch`, `loop`, `while`, `continuing`, call statements, `_ =`, user pointers, atomics, workgroup variables or barriers.
+
+A construct is in scope together with all of its type variants: if `vec2f + vec2f` is in, `vecN<T> + vecN<T>` is in for every `T` and `N`, and the `vec3<f32>` template spelling comes along with the alias. Anything else is extended on demand. Each extension adds its cases and an inventory line.
+
+The grammar is the exception: the parser covers all of WGSL, so that a construct outside scope fails with `'<construct>' is not supported by the wgz WGSL front end` at its span. That error is not a WGSL error and is never reported as one. Non-ASCII identifiers (allowed by WGSL, and accepted by Tint) are in this unsupported category until needed.
+
+## Pipeline and modules
+
+`lex → templates → parse → resolve → check → uniformity → lower`. Each phase stops the pipeline on its first error, as Tint's resolver does, so no error cascades.
+
+All under `src/port/wgsl/`:
+
+- `wgsl.zig`: the public API (below) and the test root that imports every file.
+- `source.zig`: `Span { start: u32, len: u32 }` as byte offsets. Line and column are computed on demand: lines split on WGSL's line breaks (`\n`, `\r\n`, `\r`, `\v`, `\f`, U+0085, U+2028, U+2029), and columns are 1-based UTF-8 **bytes**. Tint's printed `:L:C` counts bytes too (measured: `getCompilationInfo().linePos` counts UTF-16 units and naga counts codepoints).
+- `diag.zig`: `Diagnostic { severity: error|warning|note, span, message, notes: []Note }` and the renderer.
+- `lexer.zig`: tokens are `{ tag, start, len }` in one array. Covers blankspace, `//` and nested `/* */` comments, every literal form of the spec grammar (hex and hex floats included), keywords, reserved words (using one as a name is an error) and the context-dependent names.
+- `templates.zig`: the spec's template-list discovery pass, which retags `<`/`>` tokens as `template_args_start/end` before parsing, so `array<vec2f, 3>` and `a < b || c > d` both parse.
+- `ast.zig`, `parser.zig`: recursive descent over the spec's recursive-descent grammar. The storage follows `std.zig.Ast`: `MultiArrayList(Node { tag, main_token, data: { lhs, rhs: u32 } })` plus `extra_data: []u32`, with nodes referred to by `u32` index. `ast.render` prints canonical WGSL for round-trip tests.
+- `resolve.zig`: module scope is order-independent, and a cycle is an error. Function scopes are lexical. Shadowing follows the spec (a local `max` hides the builtin; redeclaring in the same scope is an error). Predeclared types, functions and enumerants (address spaces, access modes, texel formats, builtin names, interpolation types) are resolved only in the positions where they are valid. Writes a side table: identifier node → declaration.
+- `types.zig`: an interned type pool (`TypeId: u32`) holding scalars (abstract ones too), vector, matrix, array (count or runtime, stride), struct (members with offset, align, size), atomic, ptr/ref (address space, access, store type), sampler, texture (kind, dim, sampled type or texel format, access). Also holds the conversion rank, concretization, `AlignOf`/`SizeOf`/layout per the spec, and the uniform/storage layout constraints. `fmt` names types the way Tint does: `vec3<f32>`, `mat2x2<f32>`, `abstract-float`, `array<f32, 4>`, `ptr<storage, f32, read>`.
+- `value.zig`, `consteval.zig`: `Value` is a scalar of any kind (AbstractInt as i64, AbstractFloat as f64) or a composite. Evaluates every const-expression: module and function `const`, array counts, `@workgroup_size`, `@location`/`@binding` arguments, and all-const operator and builtin calls. Reports Tint's errors (division by zero, out-of-range values for the concrete type, domain errors such as `sqrt` of a negative), but only where both oracles reject (see `1u - 2u` above).
+- `builtins.zig`: one table of overloads for built-in functions, operators and constructors (`T`, `vecN<T>`, `S` type-parameter patterns), with a const-eval hook per entry and stage restrictions (fragment-only, uniformity-required). Overload resolution follows the spec's, abstract arguments included.
+- `check.zig`: types every expression (side table: node → TypeId, plus a Value for const ones) and applies the load rule. Validates statements, declarations, attributes and entry points (rules listed under the slices), and resource bindings, which must be unique per entry point, transitively through calls.
+- `uniformity.zig`: the spec's uniformity analysis over the typed AST, implemented to the letter: a per-function graph, the CF/value/param tags, function tags and call-site tagging. It runs on the AST rather than the IR because the spec's rules are written against syntax (`&&`, `for`, `continuing`) and because the notes must point at source. Its result feeds diagnostics only; SPIR-V needs nothing from it.
+- `ir.zig`, `lower.zig`, `ir_print.zig`, `ir_verify.zig`: the IR (below), lowering from the typed AST, a deterministic text dump for golden tests, and a verifier the lowering tests run after every lowering.
+
+Memory: `compile` creates one arena from the caller's allocator. Tokens, AST, side tables, IR and diagnostics all live in it, and `Result.deinit` frees it. Cross-references are `u32` indices, never pointers, so arrays can grow. The source is borrowed and must outlive the `Result` (diagnostics and IR spans index into it).
+
+## API
+
+```zig
+pub const Source = struct { path: []const u8, text: []const u8 };
+pub const Options = struct { features: FeatureSet = .{} }; // device features that gate WGSL (shader_f16, texture_formats_tier1 texel formats); empty until a case needs one
+pub const Result = struct {
+    module: ?ir.Module,          // null iff any error
+    diagnostics: []const Diagnostic,
+    pub fn deinit(self: *Result) void;
+    pub fn render(self: Result, w: *std.Io.Writer, src: Source) !void;
+};
+pub fn compile(gpa: std.mem.Allocator, src: Source, opts: Options) error{OutOfMemory}!Result;
+```
+
+Bad input never makes `compile` return an error or panic.
+
+Rendered format (Tint's layout, prefixed with the path and with a colon after the column so `zig build` and editors pick it up):
+
+```
+shaders/a.wgsl:2:7: error: cannot initialize 'let' of type 'f32' with value of type 'u32'
+  let x: f32 = 1u;
+      ^
+shaders/a.wgsl:1:14: note: 'let i' declared here
+```
+
+The caret line copies the source line's tabs and underlines `span.len` (clipped to the end of the line). Messages measured from Tint, as wording references:
+
+- `unresolved value 'NAME'`
+- `redeclaration of 'x'`, with note `'x' previously declared here`
+- `cannot initialize 'let' of type 'A' with value of type 'B'`
+- `cannot modify 'let'`, with note `'let i' declared here`
+- `no matching call to 'max(abstract-float, u32)'` and `no matching overload for 'operator * (mat2x2<f32>, vec3<f32>)'`: only the first line is compared, and the candidate list is optional
+- `struct member b not found`
+- `index 2 out of bounds [0..1]`
+- `integer division by zero is invalid`
+- `sqrt must be called with a value >= 0`
+- `missing return at end of function`
+- `a compute shader must include '@workgroup_size' in its attributes`
+- `integral user-defined fragment inputs must have a '@interpolate(flat)' attribute`
+- `entry point 'vs' references multiple variables that use the same resource binding '@group(0)', '@binding(0)'`, with note `first resource binding usage declared here`
+- `'textureSample' must only be called from uniform control flow`, with notes `control flow depends on possibly non-uniform value` and `builtin 'p' of 'fs' may be non-uniform`
+- `unable to parse right side of + expression`
+
+Not front-end work: pipeline-creation checks (layout against shader, vertex-to-fragment IO matching, overrides). The port runtime does those from the IR's reflection.
+
+## IR
+
+The IR is shaped so that emitting SPIR-V is a linear walk: every type is concrete, every name is resolved, every conversion and load is explicit, and evaluation order is the order of instructions.
+
+- `Module`:
+  - `types`: the pool, abstract types removed.
+  - `constants: []Value`.
+  - `globals: []Global { name, space, access, type, binding: ?{ group, binding }, init: ?ConstId, span }`.
+  - `functions: []Function { name, params: []{ name, type, span }, result: ?TypeId, locals: []{ name, type, init: ?ConstId }, body: Block, span }`.
+  - `entry_points`.
+- `EntryPoint { name, stage, function, workgroup_size: ?[3]u32, inputs: []Io, outputs: []Io, resources: []GlobalId }`:
+  - `Io { source: { param or result, member: ?u32 }, type, kind: builtin(Builtin) | location{ n, interpolation: { type, sampling } }, invariant }`.
+  - `resources` are the globals statically used, transitively through calls; that is the reflection for pipeline validation and `layout: auto`.
+  - The function keeps its WGSL parameters and result. The emitter writes the wrapper that loads Input variables, calls the function and stores Output variables.
+- `Block = []InstId`. Each `Inst` has `span` and `type: ?TypeId`.
+  - Values: `constant`, `param`, `global_ptr`, `local_ptr`, `load(ptr)`, `access(base, index)` and `access_const(base, u32)`; on a pointer these yield a pointer (OpAccessChain), on a value a value. A dynamic index into a value array is marked so the emitter spills it to a Function variable. Also `swizzle(base, comps, n)`, `splat`, `compose(type, args)`, `convert(scalar_kind, arg)`, `unary`, `binary` (no `&&`/`||`), `select`, `builtin(Fn, args)` (math functions and `arrayLength`), texture ops (`sample { level: auto|lod|bias|grad, offset }`, `load_texel`, `store_texel`, `dimensions`) and `call(FuncId, args)`.
+  - Control: `store(ptr, value)`, `if(cond, then: Block, else: Block)`, `loop(body: Block, continuing: Block, break_if: ?InstId)`, `break`, `continue`, `return(?value)`, `discard`. `switch` and barriers are added on demand.
+- Lowering:
+  - `let` names an existing instruction and emits nothing.
+  - Module `const` is inlined as constants.
+  - `for` becomes `loop { if (!cond) { break } body } continuing { update }`.
+  - `a && b` becomes a bool local and an `if` that stores `b` into it, then a load. `||` is the same with the condition inverted.
+  - `x op= y` and `x++` evaluate the left-hand pointer once, then `load`/`binary`/`store`.
+  - Single-component assignment is a `store` through `access_const` on the vector pointer.
+  - Abstract operands are concretized at their use site.
+  - `var o: S;` gets a zero-value constant initializer.
+
+## Oracle and conformance cases
+
+Cases live in `src/port/wgsl/cases/<phase>/<name>.wgsl`, one fault per reject case, with header comments:
+
+```
+// expect: reject 2:7 cannot initialize 'let' of type 'f32' with value of type 'u32'
+// naga: accept        (only when an oracle differs from `expect`; says why)
+```
+
+`expect` is `accept`, `reject L:C first-line-of-message` or `unsupported <construct>`. Reject cases are single-fault because Tint's first error depends on its pass order; with one fault, the position and message are comparable.
+
+`build.zig` lists the case directories that are live (`parse`, `resolve`, `types`, …; each slice adds its own). At configure time it enumerates them, copies them with a `WriteFiles` step and writes a generated `cases.zig` of `@embedFile`s beside the copies, so the build cache tracks every case file.
+
+- `zig build test` runs every live case through `compile` and checks the verdict. For a reject it also checks the first error's line, byte column and the first line of its message. `unsupported` expects the unsupported diagnostic at the stated construct.
+- `zig build wgsl-check -- files…` (host tool `tools/wgsl_check.zig`) prints rendered diagnostics and exits 1 on error. It is the developer's probe for any file, consumers' shaders included, and the base the build helper's compiler executable grows from.
+- `zig build wgsl-oracle [-- files…]`, verified working in a scratch prototype:
+  - naga: `tools/wgsl_naga.zig`, a host exe linking wgpu-native through the `wgz` module. For each file it creates a `Device` (`Adapter.requestDevice` with its own `on_error`, since `Headless.last_error` truncates at 256 bytes), calls `createShaderModule`, and records accept, or reject plus the full uncaptured-error text. naga reports synchronously in that call; its location is `┌─ wgsl:L:C` with codepoint columns.
+  - Tint: `tools/browser-smoke/wgsl_tint.cjs`, reusing that directory's pinned `playwright-core`, Chromium 1243 and `smoke.cjs`'s launch flags. A `node:http` page on 127.0.0.1 gives a secure context; one device, then per case `pushErrorScope('validation')`, `createShaderModule`, `getCompilationInfo()` and `popErrorScope()`. The verdict is an `error` message present. The comparable position and message come from the scope error's text (`Error while parsing WGSL: :L:C error: …`, byte columns). It skips with a message when Chromium or Playwright is missing, like `web-smoke`.
+  - `tools/wgsl_oracle.zig` reads both JSON-lines outputs and the case headers through the same header parser the test uses. It fails when an oracle's verdict differs from `expect` without an override line, or when a Tint rejection's position or first line differs from `expect`. Given plain files, it prints the naga, Tint and front-end verdicts side by side.
+  - A new or changed case must pass `wgsl-oracle` before it is committed. `zig build test` needs no browser or GPU.
+
+## Slices
+
+Each slice lands with its unit tests and cases, `zig build test`, `check-style` and `tools/coverage.sh --check` passing; the front-end tests are in the coverage run. Every phase also gets a no-crash test: a seeded mutation loop (byte flips, token deletions, splices) over all cases, asserting `compile` returns. Use `std.testing.fuzz` instead if it works on 0.17.
+
+1. **Source, diagnostics, lexer, templates.** `source`, `diag`, `lexer`, `templates`. Tests:
+   - every literal form and suffix, and rejection of malformed literals;
+   - nested comments and an unterminated `/*`;
+   - every line break form, and byte columns over a line with multi-byte text;
+   - reserved words;
+   - the spec's template-discovery examples, `array<vec2f, 3>(…)`, `a<b>(c)` and `x < y || z > w`;
+   - the rendered output of one diagnostic with a note, against golden text.
+   Depends on nothing.
+2. **Parser and AST, full grammar.** `ast`, `parser`, `ast.render`. Tests:
+   - parse → render → parse gives an identical tree for wgz's own shaders and for synthetic files covering every grammar production;
+   - Tint-worded parse errors for the common faults (missing `;`, `)`, `}`, a bad right-hand side, an attribute without arguments).
+   `wgsl-check` runs and finds no parse error on guitar-tutor's two files. Depends on 1.
+3. **Conformance harness and oracles.** The case format, the generated `cases.zig`, the `test` runner, `wgsl-check`, `wgsl-naga`, `wgsl_tint.cjs`, `wgsl-oracle`. The first live directory is `cases/parse`. Seed cases: the four measured disagreements (inactive until their phase is live) and the parse rejects from slice 2. Acceptance: `wgsl-oracle` passes on all cases and reproduces the disagreement table above. Depends on 2.
+4. **Name resolution.** `resolve`, `cases/resolve`. Covers:
+   - order-independent module scope, and cycle errors;
+   - shadowing of builtins, types and module names by locals, and redeclaration;
+   - unresolved names, and an enumerant used outside its position;
+   - `unsupported` cases for out-of-scope declarations.
+   Depends on 3.
+5. **Types, expressions, const-eval.** `types`, `value`, `consteval`, the operator and constructor parts of `builtins`, and `check` for expressions. Covers:
+   - type expressions in alias and template spellings, with templates validated;
+   - abstract numerics, conversion rank and concretization;
+   - every inventory operator over its type variants, swizzles, indexing (const out of bounds is an error), member access;
+   - constructors and conversions;
+   - const-eval of all of the above, with its errors;
+   - Tint's type names.
+   Cases: `cases/types`. Depends on 4.
+6. **Built-in functions.** The rest of `builtins`: the inventory functions over all their overloads, with const-eval and its domain errors, and the texture functions with their exact parameter lists (coords type per dim, level and offset rules). Unknown or out-of-scope builtins are `unsupported`, and calling a non-function is an error. Cases: `cases/builtins`. Depends on 5.
+7. **Statements and functions.** `check` for function bodies. Covers:
+   - `let`, `var` and `const` rules (types, initializer required or optional, `let` immutability);
+   - assignment, compound assignment and increment (reference, access, type);
+   - `if` and `for` conditions must be `bool`;
+   - `break`/`continue` placement and missing return;
+   - `return` type, and function calls (arity, types, no recursion);
+   - stage-restricted builtins and `discard` reached from the wrong stage, transitively.
+   Cases: `cases/statements`. Depends on 6.
+8. **Module interface.** Covers:
+   - address space rules (what may live where; access modes, defaults and legality; a runtime array only last in storage; `arrayLength` operand);
+   - layout (AlignOf, SizeOf, offsets and strides), and the uniform constraints at naga's strictness (see the acceptance rule);
+   - attribute validity and duplicates;
+   - entry points: stage attributes, `@workgroup_size` required on compute and in range, IO types, builtin type, direction and stage, locations unique per direction, `flat` required on integers, struct IO flattening;
+   - resource bindings unique per entry point.
+   Cases: `cases/interface`. Acceptance: `wgsl-check` clean on guitar-tutor's files and on A2's shaders composed by hand (morph.wgsl + the layer text, with `hillshade.wgsl_math`, `mesh.wgsl_inputs` and a `TEAR_K` const spliced in where the Zig `++` puts them). Depends on 7.
+9. **Uniformity.** `uniformity`. The spec algorithm, with Tint's error and its note chain (the control-flow note, then the source of non-uniformity). Covers derivatives (`fwidth`, implicit-lod `textureSample`), non-uniform parameters, return values and pointer writes through calls, the effect of `discard` (none), and loops with `break`/`continue`. Cases: `cases/uniformity`, each carrying `// naga: accept` where naga is weaker. Depends on 8.
+10. **IR and lowering.** `ir`, `lower`, `ir_print`, `ir_verify`. Tests:
+    - golden IR dumps for wgz's own shaders and one synthetic file per lowering rule (for, `&&`/`||`, compound and increment, swizzle store, zero-init, dynamic value-array index, struct IO flattening, transitive `resources`);
+    - `ir_verify` (every type concrete, every instruction defined before use, blocks well formed) passes on every accept case.
+    `compile` now returns a `Module`. Depends on 8 (independent of 9).
+
+The SPIR-V emitter (01M6SAAWM) can start against slice 10's IR while slice 9 is in progress.

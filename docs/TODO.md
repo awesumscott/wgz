@@ -36,11 +36,13 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 </details>
 
 
-- [c] `01M6SAAPM` (seq 3) WGSL front end: parse and validate consumers' WGSL, with errors in the browser's terms (docs/design/zig-webgpu-port.md#Shaders: compiled at build time)
+- [ ] `01M6SAAPM` (seq 3) WGSL front end: parse and validate consumers' WGSL, with errors in the browser's terms (docs/design/zig-webgpu-port.md#Shaders: compiled at build time) (docs/design/wgsl-front-end.md)
 
   <details><summary>Coverage is the WGSL wgz and its consumers (A2, guitar-tutor) actually…</summary>
 
   Coverage is the WGSL wgz and its consumers (A2, guitar-tutor) actually write, extended on demand. Each construct is tested for the same accept/reject as naga and Tint, and errors read like the browser's so a shader fails the same way on web and native. Runs only on the build machine.
+
+  2026-11-06: designed in docs/design/wgsl-front-end.md and split into slices 1-10; done when all are. Acceptance rule: accept only what both Tint and naga accept, because Chrome runs Tint and both Firefox and the default native backend (wgpu-native) run naga, so a shader either one rejects already fails on a target wgz ships to. Oracles verified working here: Tint through headless Chromium 1243 (tools/browser-smoke's playwright-core), naga through wgz's own wgpu-native build; no naga CLI, cargo or spirv-val installed.
 
   </details>
 
@@ -50,9 +52,11 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   wgz exposes a build helper a consumer calls on its .wgsl files; in a port build it yields SPIR-V modules to embed, on web it passes the WGSL through unchanged, so the consumer writes one shader and one call. createShaderModule with WGSL text fails to compile in a port build (no silent compiler fallback). The output is checked with spirv-val in tests.
 
+  2026-11-06, from the WGSL inventory: A2 composes its shaders at comptime with ++ and comptimePrint (a shared prelude, spliced fragments, constants such as TEAR_K), and acid.zig substitutes NEAR_Z the same way, so a helper that only takes .wgsl files does not cover them; gpu_tests.zig's storage-texture test formats WGSL at runtime and needs another route in a port build. spirv-val is not installed; the tests need it fetched or built. Builds on slice 10's IR (01M6SBJER), not the whole front end.
+
   </details>
 
-- [ ] `01M6SAAWN` (seq 5) Run wgz's suites and acid scenes against the port behind the build option (lavapipe in test, real GPU in test-windows) (docs/design/zig-webgpu-port.md#Testing)
+- [c] `01M6SAAWN` (seq 5) Run wgz's suites and acid scenes against the port behind the build option (lavapipe in test, real GPU in test-windows) (docs/design/zig-webgpu-port.md#Testing)
 
   <details><summary>Same tests, same compareTile tolerances against src/acid/ref…</summary>
 
@@ -121,6 +125,70 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
   <details><summary>MSL on the device puts a compiler back in the runtime path; a metallib…</summary>
 
   MSL on the device puts a compiler back in the runtime path; a metallib needs a Mac in the build. No consumer targets Apple today, so this waits for one.
+
+  </details>
+
+- [c] `01M6SBH9M` (seq 31) WGSL slice 1: source, diagnostics, lexer, template discovery (docs/design/wgsl-front-end.md#Slices)
+
+  <details><summary>Slice 1 of docs/design/wgsl-front-end.md: byte spans, WGSL line breaks,…</summary>
+
+  Slice 1 of docs/design/wgsl-front-end.md: byte spans, WGSL line breaks, Tint-style diagnostic rendering, lexer, template discovery.
+
+  </details>
+
+- [ ] `01M6SBHD7` (seq 32) WGSL slice 2: parser and AST for the full grammar (docs/design/wgsl-front-end.md#Slices)
+
+  <details><summary>Slice 2 of docs/design/wgsl-front-end.md: parse/render round-trip,…</summary>
+
+  Slice 2 of docs/design/wgsl-front-end.md: parse/render round-trip, Tint-worded parse errors, wgsl-check clean on guitar-tutor's files.
+
+  </details>
+
+- [ ] `01M6SBHJG` (seq 33) WGSL slice 3: conformance harness and oracles (case files, wgsl-check, naga and Tint runners, wgsl-oracle) (docs/design/wgsl-front-end.md#Oracle and conformance cases)
+
+  <details><summary>Slice 3 of docs/design/wgsl-front-end.md. Acceptance: wgsl-oracle…</summary>
+
+  Slice 3 of docs/design/wgsl-front-end.md. Acceptance: wgsl-oracle passes on all cases and reproduces the measured disagreement table.
+
+  </details>
+
+- [ ] `01M6SBHQD` (seq 34) WGSL slice 4: name resolution (docs/design/wgsl-front-end.md#Slices)
+
+  Slice 4 of docs/design/wgsl-front-end.md.
+
+- [ ] `01M6SBHWC` (seq 35) WGSL slice 5: types, expressions, constant evaluation (docs/design/wgsl-front-end.md#Slices)
+
+  Slice 5 of docs/design/wgsl-front-end.md.
+
+- [ ] `01M6SBJ18` (seq 36) WGSL slice 6: built-in functions (docs/design/wgsl-front-end.md#Slices)
+
+  Slice 6 of docs/design/wgsl-front-end.md.
+
+- [ ] `01M6SBJ4E` (seq 37) WGSL slice 7: statements and functions (docs/design/wgsl-front-end.md#Slices)
+
+  Slice 7 of docs/design/wgsl-front-end.md.
+
+- [ ] `01M6SBJ8Q` (seq 38) WGSL slice 8: module interface (address spaces, layout, attributes, entry points, bindings) (docs/design/wgsl-front-end.md#Slices)
+
+  <details><summary>Slice 8 of docs/design/wgsl-front-end.md. Acceptance includes…</summary>
+
+  Slice 8 of docs/design/wgsl-front-end.md. Acceptance includes wgsl-check clean on guitar-tutor's and A2's shaders.
+
+  </details>
+
+- [ ] `01M6SBJEQ` (seq 39) WGSL slice 9: uniformity analysis (docs/design/wgsl-front-end.md#Slices)
+
+  <details><summary>Slice 9 of docs/design/wgsl-front-end.md: the spec's algorithm with…</summary>
+
+  Slice 9 of docs/design/wgsl-front-end.md: the spec's algorithm with Tint's error and note chain.
+
+  </details>
+
+- [ ] `01M6SBJER` (seq 40) WGSL slice 10: IR and lowering (compile returns a Module) (docs/design/wgsl-front-end.md#IR)
+
+  <details><summary>Slice 10 of docs/design/wgsl-front-end.md: golden IR dumps, ir_verify…</summary>
+
+  Slice 10 of docs/design/wgsl-front-end.md: golden IR dumps, ir_verify on every accept case. Independent of slice 9, so the SPIR-V emitter can start here.
 
   </details>
 
