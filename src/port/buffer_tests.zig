@@ -1459,6 +1459,29 @@ test "after the last public release, a zero-fill still pending is flushed and a 
     try expectNothingLive();
 }
 
+test "a submit that cannot get memory for its record reports out of memory and submits nothing, and can be retried" {
+    var failing: FailOnce = .{ .backing = t.allocator, .fail_at = std.math.maxInt(usize) };
+    var rig: Rig = undefined;
+    try rig.initOn(.{}, failing.allocator(), false);
+    const a = rig.buffer(copy_src | copy_dst, 16);
+    const b = rig.buffer(copy_src | copy_dst, 16);
+    const enc = rig.encoder();
+    port.wgpuCommandEncoderCopyBufferToBuffer(enc, a, 0, b, 0, 16);
+    const cb = port.wgpuCommandEncoderFinish(enc, null);
+    failing.fail_at = failing.index; // the submission record is the first allocation of the submit
+    port.wgpuQueueSubmit(rig.queue, 1, &[_]c.WGPUCommandBuffer{cb});
+    try t.expect(failing.failed);
+    try t.expectEqualStrings("In wgpuQueueSubmit: out of memory", rig.lastError());
+    try t.expectEqual(@as(u32, 0), fake.seen.submits);
+    port.wgpuQueueSubmit(rig.queue, 1, &[_]c.WGPUCommandBuffer{cb});
+    try t.expectEqual(@as(u32, 1), fake.seen.submits);
+    port.wgpuCommandBufferRelease(cb);
+    port.wgpuCommandEncoderRelease(enc);
+    port.wgpuBufferRelease(a);
+    port.wgpuBufferRelease(b);
+    try rig.deinit();
+}
+
 // ---------------------------------------------------------------- failure sweeps
 
 /// Everything the slice does, once; every call may fail and nothing may leak or crash.
