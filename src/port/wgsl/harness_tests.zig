@@ -172,7 +172,7 @@ fn exerciseCheck(arena: std.mem.Allocator, text: []const u8, tree: ast.Ast, res:
         return;
     }
     // Whatever the front end accepts lowers to a module that satisfies the IR's invariants.
-    const module = try lower.lower(arena, tree, res, checked);
+    const module = (try lower.lower(arena, tree, res, checked)).module.?;
     if (try ir_verify.verify(arena, &module)) |violation| {
         std.debug.print("IR violation: {f}\n{s}\n", .{ violation, text });
         return error.TestUnexpectedResult;

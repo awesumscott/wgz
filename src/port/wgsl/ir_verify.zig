@@ -3,21 +3,27 @@
 //!
 //! Module:
 //! - Every type a global, constant, parameter, result, local or instruction names is concrete: no abstract type anywhere inside it,
-//!   no reference type, no `invalid`; a pointer type only as an instruction's type or a parameter's.
+//!   no reference type, no `invalid`; a pointer type only as an instruction's type (a parameter is never a pointer: the front end
+//!   does not support `ptr` parameters).
 //! - A constant's value has the shape of its type (scalar tags, composite lengths, matrix columns).
 //! - A global has a binding exactly when its space is uniform, storage or handle; only a `private` one has an initializer, of its type.
 //! - Functions are in dependency order (a call goes to a smaller id). An entry point's function is not called, `workgroup_size`
 //!   is set exactly for compute with no zero component, `inputs` and `outputs` name existing parameters or members with their
-//!   types, and `resources` are bound globals in increasing order that include every bound global its call tree uses.
+//!   types, and `resources` are exactly the bound globals the instructions of its call tree refer to, in increasing order. Only a
+//!   fragment entry point reaches a `discard`, an implicit-level `sample` or `fwidth`.
 //!
 //! Functions:
 //! - Every instruction is listed in exactly one block, and uses only instructions defined earlier in its own block or an
-//!   enclosing one. A terminator (`break`, `continue`, `return`, `discard`) is the last instruction of its block. `break` and
+//!   enclosing one. A terminator (`break`, `continue`, `return`) is the last instruction of its block (`discard` is not one). `break` and
 //!   `continue` are inside a loop's body (not its `continuing` block, unless a loop of its own encloses them).
 //! - The body starts with one `param` instruction per parameter, in order, and has no other `param`. A function without a result
 //!   ends with `return`.
 //! - An instruction has a type exactly when it produces a value (a call of a function without a result produces none), and its
 //!   operands have the types its `ir.Op` documents; `access` marks `spill` exactly for a dynamic index into an array or matrix value.
+//! - WGSL's run-time guarantees are in the instructions: a dynamic `access` into a fixed-size array, vector or matrix is clamped
+//!   (`min(index, count - 1)`) unless it goes through a pointer to `uniform` or `storage` memory; an integer `/` or `%` has a
+//!   divisor that is a nonzero constant (not -1 for `i32`) or a `select`; a shift amount is a constant below 32 or `& 31`; a
+//!   float to integer `convert` takes a `clamp` result; `arrayLength` takes a global or a member of a global.
 //! - A `store` writes through a pointer that is not read-only, with a value of the pointee's type; `return` carries the result.
 const std = @import("std");
 const ir = @import("ir.zig");
@@ -232,22 +238,34 @@ const Verifier = struct {
             try v.require(prev == null or prev.? < g, "entry point {s}: resources not in increasing order", .{ep.name});
             prev = g;
         }
-        // Every bound global the call tree uses is a resource.
+        // The resources are the bound globals the call tree refers to, and a vertex or compute shader reaches no fragment-only operation.
         const reach = try v.gpa.alloc(bool, m.functions.len);
         @memset(reach, false);
         reach[ep.function] = true;
+        const used = try v.gpa.alloc(bool, m.globals.len);
+        @memset(used, false);
         var fi: usize = ep.function + 1;
         while (fi > 0) {
             fi -= 1;
             if (!reach[fi]) continue;
-            for (m.functions[fi].insts) |inst| switch (inst.op) {
-                .call => |c| reach[c.func] = true,
-                .global_ptr => |g| if (m.globals[g].binding != null) {
-                    try v.require(std.mem.indexOfScalar(ir.GlobalId, ep.resources, g) != null, "entry point {s}: uses global {d}, which is not among its resources", .{ ep.name, g });
-                },
-                else => {},
-            };
+            for (m.functions[fi].insts) |inst| {
+                switch (inst.op) {
+                    .call => |c| reach[c.func] = true,
+                    .global_ptr => |g| used[g] = true,
+                    else => {},
+                }
+                const fragment_only = switch (inst.op) {
+                    .discard => true,
+                    .sample => |s| s.level == .auto,
+                    .builtin => |b| b.fn_ == .fwidth,
+                    else => false,
+                };
+                try v.require(!fragment_only or ep.stage == .fragment, "entry point {s}: only a fragment shader may discard, sample with an implicit level or take derivatives", .{ep.name});
+            }
         }
+        var expected: std.ArrayList(ir.GlobalId) = .empty;
+        for (used, m.globals, 0..) |u, g, i| if (u and g.binding != null) try expected.append(v.gpa, @intCast(i));
+        try v.require(std.mem.eql(ir.GlobalId, expected.items, ep.resources), "entry point {s}: resources are not exactly the bound globals its call tree uses", .{ep.name});
     }
 
     // ---- functions ----
@@ -272,7 +290,7 @@ const Verifier = struct {
         if (f.result == null) {
             try v.require(f.body.len > 0, "a function without a result ends with return or discard", .{});
             const last = f.insts[f.body[f.body.len - 1]].op;
-            try v.require(last == .return_ or last == .discard, "a function without a result ends with return or discard", .{});
+            try v.require(last == .return_, "a function without a result ends with return", .{});
         }
     }
 
@@ -338,6 +356,9 @@ const Verifier = struct {
                 try v.require(isInt(try v.use(a.index)), "access: index is not i32 or u32", .{});
                 const part = try v.partOf(base, null, in.type.?);
                 try v.require(a.spill == (pool.get(base) != .ptr and part.spills), "access: spill must be set exactly for an array or matrix value", .{});
+                const through = if (pool.get(base) == .ptr) pool.get(base).ptr.space else .function;
+                const buffer = through == .uniform or through == .storage;
+                if (part.count != null and !buffer) try v.require(v.isClampTo(a.index, part.count.? - 1), "access: a dynamic index outside buffer memory must be clamped with min(index, count - 1)", .{});
             },
             .access_const => |a| _ = try v.partOf(try v.use(a.base), a.index, in.type.?),
             .swizzle => |s| {
@@ -356,6 +377,10 @@ const Verifier = struct {
                 const from = v.shapeOf(try v.use(a)) orelse return v.fail("convert: operand is not a scalar or vector", .{});
                 const to = v.shapeOf(in.type.?) orelse return v.fail("convert: result is not a scalar or vector", .{});
                 try v.require(from.n == to.n and from.elem != to.elem, "convert: needs the same size and a different component type", .{});
+                if (from.elem == .f32 and isInt(to.elem)) {
+                    const operand = v.func.?.insts[a].op;
+                    try v.require(operand == .builtin and operand.builtin.fn_ == .clamp, "convert: a float to integer conversion takes a clamped operand", .{});
+                }
             },
             .unary => |u| {
                 const t = try v.use(u.arg);
@@ -368,7 +393,10 @@ const Verifier = struct {
                 };
                 try v.require(ok, "unary: operator does not apply to the operand type", .{});
             },
-            .binary => |b| try v.binary(b.op, try v.use(b.lhs), try v.use(b.rhs), in.type.?),
+            .binary => |b| {
+                try v.binary(b.op, try v.use(b.lhs), try v.use(b.rhs), in.type.?);
+                try v.guards(b.op, b.rhs);
+            },
             .select => |s| {
                 const cond = try v.use(s.cond);
                 const yes = try v.use(s.if_true);
@@ -449,7 +477,7 @@ const Verifier = struct {
         try v.require(t == .vec and t.vec.n == 2 and isInt(t.vec.elem), "texel coordinates are a vec2 of i32 or u32", .{});
     }
 
-    const Part = struct { spills: bool };
+    const Part = struct { spills: bool, count: ?u32 };
 
     /// Checks the type `result` of indexing a pointer or value of type `base` (`index` null: a dynamic index; else a constant).
     fn partOf(v: *Verifier, base: TypeId, index: ?u32, result: TypeId) Error!Part {
@@ -484,7 +512,7 @@ const Verifier = struct {
         if (index != null and count != null) try v.require(index.? < count.?, "access_const: index out of range", .{});
         const want = if (through) |p| v.find(.{ .ptr = .{ .space = p.space, .store = elem, .access = p.access } }) else elem;
         try v.require(want == result, "access: wrong result type", .{});
-        return .{ .spills = spills };
+        return .{ .spills = spills, .count = count };
     }
 
     fn compose(v: *Verifier, parts: []const InstId, ty: TypeId) Error!void {
@@ -563,6 +591,42 @@ const Verifier = struct {
         try v.require(want != null and want.? == result, "product: not a matrix product of these operands", .{});
     }
 
+    /// The scalar a constant instruction (or a splat of one) holds.
+    fn constScalar(v: *Verifier, id: InstId) ?ir.Value {
+        var in = v.func.?.insts[id];
+        if (in.op == .splat) in = v.func.?.insts[in.op.splat];
+        if (in.op != .constant) return null;
+        const value = v.m.constants[in.op.constant].value;
+        return if (value == .splat) value.splat.elem.* else value;
+    }
+
+    /// Whether the instruction is `min(u32 index, count)` with a constant `count`.
+    fn isClampTo(v: *Verifier, id: InstId, max: u32) bool {
+        const in = v.func.?.insts[id];
+        if (in.op != .builtin or in.op.builtin.fn_ != .min or in.op.builtin.args.len != 2) return false;
+        const limit = v.constScalar(in.op.builtin.args[1]) orelse return false;
+        return limit == .u32 and limit.u32 == max and v.func.?.insts[in.op.builtin.args[0]].type.? == .u32;
+    }
+
+    /// What lowering guarantees about the right operand of an integer `/` or `%` and of a shift.
+    fn guards(v: *Verifier, op: ir.BinaryOp, rhs: InstId) Error!void {
+        const in = v.func.?.insts[rhs];
+        switch (op) {
+            .div, .rem => {
+                const elem = v.shapeOf(in.type.?).?.elem;
+                if (elem == .f32) return;
+                const safe = in.op == .select or if (v.constScalar(rhs)) |c| (if (elem == .i32) c.i32 != 0 and c.i32 != -1 else c.u32 != 0) else false;
+                try v.require(safe, "{s}: the divisor must be a safe constant or a select", .{@tagName(op)});
+            },
+            .shl, .shr => {
+                const masked = in.op == .binary and in.op.binary.op == .bit_and and if (v.constScalar(in.op.binary.rhs)) |c| c == .u32 and c.u32 == 31 else false;
+                const small = if (v.constScalar(rhs)) |c| c.u32 < 32 else false;
+                try v.require(masked or small, "{s}: the amount must be masked with 31 or a constant below 32", .{@tagName(op)});
+            },
+            else => {},
+        }
+    }
+
     fn arity(f: ir.BuiltinFn) usize {
         return switch (f) {
             .abs, .cos, .cosh, .exp, .floor, .fract, .fwidth, .inverseSqrt, .length, .log, .normalize, .round, .sin, .sqrt, .arrayLength => 1,
@@ -578,6 +642,9 @@ const Verifier = struct {
         if (f == .arrayLength) {
             const p = pool.get(first);
             try v.require(p == .ptr and p.ptr.space == .storage and pool.get(p.ptr.store) == .array and pool.get(p.ptr.store).array.count == null and result == .u32, "arrayLength: a pointer to a runtime-sized storage array, result u32", .{});
+            const target = v.func.?.insts[args[0]].op;
+            const root = if (target == .access_const) v.func.?.insts[target.access_const.base].op else target;
+            try v.require(root == .global_ptr, "arrayLength: the array is a global or a member of a global", .{});
             return;
         }
         for (args[1..]) |a| try v.require(try v.use(a) == first, "builtin {s}: arguments of one type", .{@tagName(f)});

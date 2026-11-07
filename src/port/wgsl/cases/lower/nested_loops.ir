@@ -1,0 +1,92 @@
+fn#0 "f"(n: u32) -> u32 {
+  local $0 "total" : u32
+  local $1 "i" : u32
+  local $2 "j" : u32
+  %0 = param 0 : u32
+  %1 = const 0u : u32
+  %2 = local_ptr $0 "total" : ptr<function, u32, read_write>
+  store %2 %1
+  %4 = const 0u : u32
+  %5 = local_ptr $1 "i" : ptr<function, u32, read_write>
+  store %5 %4
+  loop {
+    %8 = local_ptr $1 "i" : ptr<function, u32, read_write>
+    %9 = load %8 : u32
+    %10 = lt %9 %0 : bool
+    %11 = not %10 : bool
+    if %11 {
+      break
+    } else {
+    }
+    %14 = const 0u : u32
+    %15 = local_ptr $2 "j" : ptr<function, u32, read_write>
+    store %15 %14
+    loop {
+      %18 = local_ptr $2 "j" : ptr<function, u32, read_write>
+      %19 = load %18 : u32
+      %20 = lt %19 %0 : bool
+      %21 = not %20 : bool
+      if %21 {
+        break
+      } else {
+      }
+      %24 = local_ptr $2 "j" : ptr<function, u32, read_write>
+      %25 = load %24 : u32
+      %26 = const 2u : u32
+      %27 = eq %25 %26 : bool
+      if %27 {
+        break
+      } else {
+      }
+      %30 = local_ptr $1 "i" : ptr<function, u32, read_write>
+      %31 = load %30 : u32
+      %32 = const 1u : u32
+      %33 = eq %31 %32 : bool
+      if %33 {
+        continue
+      } else {
+      }
+      %36 = local_ptr $0 "total" : ptr<function, u32, read_write>
+      %37 = load %36 : u32
+      %38 = const 10u : u32
+      %39 = local_ptr $1 "i" : ptr<function, u32, read_write>
+      %40 = load %39 : u32
+      %41 = mul %38 %40 : u32
+      %42 = local_ptr $2 "j" : ptr<function, u32, read_write>
+      %43 = load %42 : u32
+      %44 = add %41 %43 : u32
+      %45 = const 1u : u32
+      %46 = add %44 %45 : u32
+      %47 = add %37 %46 : u32
+      store %36 %47
+    } continuing {
+      %49 = local_ptr $2 "j" : ptr<function, u32, read_write>
+      %50 = load %49 : u32
+      %51 = const 1u : u32
+      %52 = add %50 %51 : u32
+      store %49 %52
+    }
+    %54 = local_ptr $1 "i" : ptr<function, u32, read_write>
+    %55 = load %54 : u32
+    %56 = const 2u : u32
+    %57 = eq %55 %56 : bool
+    if %57 {
+      continue
+    } else {
+    }
+    %60 = local_ptr $0 "total" : ptr<function, u32, read_write>
+    %61 = load %60 : u32
+    %62 = const 1000u : u32
+    %63 = add %61 %62 : u32
+    store %60 %63
+  } continuing {
+    %65 = local_ptr $1 "i" : ptr<function, u32, read_write>
+    %66 = load %65 : u32
+    %67 = const 1u : u32
+    %68 = add %66 %67 : u32
+    store %65 %68
+  }
+  %70 = local_ptr $0 "total" : ptr<function, u32, read_write>
+  %71 = load %70 : u32
+  return %71
+}

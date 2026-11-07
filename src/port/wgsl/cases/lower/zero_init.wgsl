@@ -1,4 +1,5 @@
 // expect: accept
+// run f() = 1.5
 struct S { a: f32, b: vec2<i32>, c: array<u32, 3> }
 struct T { s: S, m: mat2x2f }
 var<private> g: T;

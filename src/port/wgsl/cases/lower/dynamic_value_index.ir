@@ -8,20 +8,32 @@ fn#0 "f"(i: u32, j: i32) -> f32 {
   %5 = local_ptr $0 "var_arr" : ptr<function, array<f32, 4>, read_write>
   store %5 %2
   %7 = const (10i, 20i, 30i) : array<i32, 3>
-  %8 = access %7 %1 spill : i32
-  %9 = access %2 %0 spill : f32
-  %10 = access %3 %1 spill : vec3<f32>
-  %11 = access_const %10 [0] : f32
-  %12 = add %9 %11 : f32
-  %13 = access %4 %0 : f32
-  %14 = add %12 %13 : f32
-  %15 = local_ptr $0 "var_arr" : ptr<function, array<f32, 4>, read_write>
-  %16 = access %15 %0 : ptr<function, f32, read_write>
-  %17 = load %16 : f32
-  %18 = add %14 %17 : f32
-  %19 = convert %8 : f32
-  %20 = add %18 %19 : f32
-  %21 = access_const %2 [2] : f32
-  %22 = add %20 %21 : f32
-  return %22
+  %8 = convert %1 : u32
+  %9 = const 2u : u32
+  %10 = min %8 %9 : u32
+  %11 = access %7 %10 spill : i32
+  %12 = const 3u : u32
+  %13 = min %0 %12 : u32
+  %14 = access %2 %13 spill : f32
+  %15 = convert %1 : u32
+  %16 = const 2u : u32
+  %17 = min %15 %16 : u32
+  %18 = access %3 %17 spill : vec3<f32>
+  %19 = access_const %18 [0] : f32
+  %20 = add %14 %19 : f32
+  %21 = const 2u : u32
+  %22 = min %0 %21 : u32
+  %23 = access %4 %22 : f32
+  %24 = add %20 %23 : f32
+  %25 = local_ptr $0 "var_arr" : ptr<function, array<f32, 4>, read_write>
+  %26 = const 3u : u32
+  %27 = min %0 %26 : u32
+  %28 = access %25 %27 : ptr<function, f32, read_write>
+  %29 = load %28 : f32
+  %30 = add %24 %29 : f32
+  %31 = convert %11 : f32
+  %32 = add %30 %31 : f32
+  %33 = access_const %2 [2] : f32
+  %34 = add %32 %33 : f32
+  return %34
 }

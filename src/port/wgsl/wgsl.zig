@@ -97,8 +97,11 @@ pub fn compileThrough(gpa: std.mem.Allocator, src: Source, last: Phase) error{Ou
         }
         checked_out = checked;
     }
+    var outcome: lower.Outcome = .{};
+    if (first == null and last == .lower) outcome = try lower.lower(a, parsed.ast, resolution.?, checked_out.?);
+    if (outcome.diagnostic) |d| first = d;
     const diagnostics: []const Diagnostic = if (first) |d| try a.dupe(Diagnostic, &.{d}) else &.{};
-    const module: ?ir.Module = if (first == null and last == .lower) try lower.lower(a, parsed.ast, resolution.?, checked_out.?) else null;
+    const module = outcome.module;
     return .{ .arena = arena, .diagnostics = diagnostics, .module = module };
 }
 
@@ -146,5 +149,6 @@ test {
     _ = @import("interface_tests.zig");
     _ = @import("golden_tests.zig");
     _ = @import("ir_tests.zig");
+    _ = @import("ir_interp_tests.zig");
     _ = @import("uniformity_tests.zig");
 }

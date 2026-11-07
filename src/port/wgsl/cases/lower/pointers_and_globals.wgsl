@@ -1,4 +1,6 @@
 // expect: accept
+// global st = (0u, (0.0, 0.0, 0.0))
+// run f() = 3u ; st = (3u, (7.0, 0.0, 0.0))
 struct S { n: u32, data: array<f32> }
 @group(0) @binding(0) var<storage, read_write> st: S;
 var<private> counter: array<i32, 3>;

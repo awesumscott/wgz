@@ -1,4 +1,8 @@
 // expect: accept
+// run f(5) = 1
+// run f(-9) = -1
+// run f(0) = 0
+// run g(7) =
 fn f(a: i32) -> i32 {
 	if (a > 0) { return 1; } else if (a < -5) { return -1; } else { return 0; }
 }

@@ -1,0 +1,45 @@
+fn#0 "toi"(x: f32) -> i32 {
+  %0 = param 0 : f32
+  %1 = eq %0 %0 : bool
+  %2 = const 0.0f : f32
+  %3 = select %1 ? %0 : %2 : f32
+  %4 = const -2147483600.0f : f32
+  %5 = const 2147483500.0f : f32
+  %6 = clamp %3 %4 %5 : f32
+  %7 = convert %6 : i32
+  %8 = const 2147483600.0f : f32
+  %9 = ge %3 %8 : bool
+  %10 = const 2147483647i : i32
+  %11 = select %9 ? %10 : %7 : i32
+  return %11
+}
+fn#1 "tou"(x: f32) -> u32 {
+  %0 = param 0 : f32
+  %1 = eq %0 %0 : bool
+  %2 = const 0.0f : f32
+  %3 = select %1 ? %0 : %2 : f32
+  %4 = const 0.0f : f32
+  %5 = const 4294967000.0f : f32
+  %6 = clamp %3 %4 %5 : f32
+  %7 = convert %6 : u32
+  %8 = const 4294967300.0f : f32
+  %9 = ge %3 %8 : bool
+  %10 = const 4294967295u : u32
+  %11 = select %9 ? %10 : %7 : u32
+  return %11
+}
+fn#2 "vtoi"(x: vec2<f32>) -> vec2<i32> {
+  %0 = param 0 : vec2<f32>
+  %1 = eq %0 %0 : vec2<bool>
+  %2 = const splat(0.0f x 2) : vec2<f32>
+  %3 = select %1 ? %0 : %2 : vec2<f32>
+  %4 = const splat(-2147483600.0f x 2) : vec2<f32>
+  %5 = const splat(2147483500.0f x 2) : vec2<f32>
+  %6 = clamp %3 %4 %5 : vec2<f32>
+  %7 = convert %6 : vec2<i32>
+  %8 = const splat(2147483600.0f x 2) : vec2<f32>
+  %9 = ge %3 %8 : vec2<bool>
+  %10 = const splat(2147483647i x 2) : vec2<i32>
+  %11 = select %9 ? %10 : %7 : vec2<i32>
+  return %11
+}

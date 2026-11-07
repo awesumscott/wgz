@@ -1,4 +1,5 @@
 // expect: accept
+// run vs(((1.0, 2.0, 3.0), (0.5, 0.25), 9u), (10.0, 20.0, 30.0, 40.0)) = ((11.0, 22.0, 33.0, 41.0), (0.5, 0.25), 9u, 1.0)
 struct VsIn { @location(0) pos: vec3f, @location(1) uv: vec2f, @builtin(vertex_index) vi: u32 }
 struct VsOut { @builtin(position) clip: vec4f, @location(0) uv: vec2f, @location(1) @interpolate(flat) id: u32, @location(2) @interpolate(linear, centroid) w: f32 }
 @vertex fn vs(in: VsIn, @location(2) extra: vec4f) -> VsOut {

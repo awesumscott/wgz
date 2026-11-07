@@ -1,4 +1,5 @@
 // expect: accept
+// run f(2.0, 3) = 25.0
 struct S { a: f32, b: vec2f }
 fn f(x: f32, y: i32) -> f32 {
 	let a = vec2f(x);

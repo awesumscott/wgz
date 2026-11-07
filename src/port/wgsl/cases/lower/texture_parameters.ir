@@ -1,0 +1,36 @@
+global @0 "t" handle read group(0) binding(0) : texture_2d<f32>
+global @1 "s" handle read group(0) binding(1) : sampler
+fn#0 "sample_at"(tex: texture_2d<f32>, smp: sampler, uv: vec2<f32>) -> vec4<f32> {
+  %0 = param 0 : texture_2d<f32>
+  %1 = param 1 : sampler
+  %2 = param 2 : vec2<f32>
+  %3 = const 0.0f : f32
+  %4 = sample %0 %1 %2 lod %3 : vec4<f32>
+  return %4
+}
+fn#1 "size_of"(tex: texture_2d<f32>) -> vec2<u32> {
+  %0 = param 0 : texture_2d<f32>
+  %1 = dimensions %0 : vec2<u32>
+  return %1
+}
+fn#2 "fs"(uv: vec2<f32>) -> vec4<f32> {
+  %0 = param 0 : vec2<f32>
+  %1 = global_ptr @0 "t" : ptr<handle, texture_2d<f32>, read>
+  %2 = load %1 : texture_2d<f32>
+  %3 = global_ptr @1 "s" : ptr<handle, sampler, read>
+  %4 = load %3 : sampler
+  %5 = call fn#0 "sample_at" %2 %4 %0 : vec4<f32>
+  %6 = global_ptr @0 "t" : ptr<handle, texture_2d<f32>, read>
+  %7 = load %6 : texture_2d<f32>
+  %8 = call fn#1 "size_of" %7 : vec2<u32>
+  %9 = convert %8 : vec2<f32>
+  %10 = const 0.0f : f32
+  %11 = const 0.0f : f32
+  %12 = compose %9 %10 %11 : vec4<f32>
+  %13 = add %5 %12 : vec4<f32>
+  return %13
+}
+entry fragment "fs" fn#2
+  in param 0 location(0) perspective,center : vec2<f32>
+  out result location(0) perspective,center : vec4<f32>
+  resources @0 @1

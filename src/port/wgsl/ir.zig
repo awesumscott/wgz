@@ -48,6 +48,8 @@ pub const Const = struct { type: TypeId, value: Value };
 
 /// A module-scope `var`. `type` is the store type; `binding` is set exactly for resources (uniform, storage, handle).
 /// `init` is set for `private` variables (a constant, the zero value when the source gives none) and never for the others.
+/// A `workgroup` variable has none, and the emitter always zero-initializes it (an OpConstantNull initializer, which needs
+/// `shaderZeroInitializeWorkgroupMemory`).
 pub const Global = struct {
     name: []const u8,
     space: types.AddressSpace,
@@ -110,7 +112,7 @@ pub const BinaryOp = enum {
     mul,
     div,
     rem,
-    /// `&`, `|` and `^` also take bools (logical and, or, not-equal).
+    /// `&` and `|` also take bools (logical and, or).
     bit_and,
     bit_or,
     bit_xor,
@@ -187,7 +189,9 @@ pub const Level = union(enum) {
 /// `base[index]` with an index that is not a constant.
 pub const Access = struct {
     base: InstId,
-    /// An `i32` or `u32` value.
+    /// A `u32` value in range: lowering clamps it with `min(index, count - 1)` (an `i32` index converted first) wherever WGSL
+    /// requires an in-range access. Not clamped, because the Vulkan robustness features cover it: any index into a pointer to
+    /// `uniform` or `storage` memory (`robustBufferAccess`), and an index into a runtime-sized array.
     index: InstId,
     /// Set when `base` is a value (not a pointer) of array or matrix type: SPIR-V can only index such a value with a constant,
     /// so the emitter stores it to a function variable and indexes that. Never set otherwise (a vector value is indexed in
@@ -238,13 +242,16 @@ pub const Op = union(enum) {
     /// components flattened), a matrix its column vectors, an array its elements, a struct its members.
     compose: []const InstId,
     /// The scalar or vector conversion to `Inst.type` (same shape, a different component type) of the operand: `f32(i)`,
-    /// `vec3f(vu)`, `bool(x)`. Float to integer truncates with saturation. Never between equal types.
+    /// `vec3f(vu)`, `bool(x)`. A float to integer conversion only ever takes an operand lowering has clamped into the target's range
+    /// (and `NaN` made 0), so it is the plain truncating instruction. Never between equal types.
     convert: InstId,
     unary: struct { op: UnaryOp, arg: InstId },
     /// Both operands have one type, and the result is it (or the bool type of the same shape for a comparison), except:
     /// a shift's right operand is `u32` (or a vector of them), and the products `mat * vec`, `vec * mat`, `mat * mat`,
     /// `mat * scalar` and `scalar * mat`, whose operand types decide the SPIR-V instruction. A scalar meeting a vector has
-    /// been `splat` by lowering, so no other mixed shape appears.
+    /// been `splat` by lowering, so no other mixed shape appears. An integer `/` or `%` has a divisor lowering made safe (never
+    /// 0, and never -1 under the most negative `i32`: `x / 0` is `x`, `x % 0` is 0), a shift amount is reduced modulo 32 (or is a
+    /// constant below it), so none of these is undefined in SPIR-V. Matrix `+` and `-` are column by column in SPIR-V.
     binary: struct { op: BinaryOp, lhs: InstId, rhs: InstId },
     /// `cond ? if_true : if_false`. A scalar `cond` for scalar values, else a bool vector of the values' size.
     select: struct { cond: InstId, if_true: InstId, if_false: InstId },
@@ -275,7 +282,9 @@ pub const Op = union(enum) {
     continue_,
     /// No value. The result of a function with one, else null.
     return_: ?InstId,
-    /// No value. Ends the invocation of a fragment shader.
+    /// No value. The invocation becomes a helper invocation (OpDemoteToHelperInvocationEXT, SPV_EXT_demote_to_helper_invocation, Vulkan
+    /// 1.3's `shaderDemoteToHelperInvocation`): execution continues, but it writes nothing to memory and its outputs are discarded.
+    /// Not a terminator. Only fragment entry points reach one.
     discard,
 
     /// Whether the instruction produces no value.
@@ -286,10 +295,10 @@ pub const Op = union(enum) {
         };
     }
 
-    /// Whether the instruction ends its block (nothing follows it there).
+    /// Whether the instruction ends its block (nothing follows it there). `discard` does not: the invocation goes on.
     pub fn isTerminator(op: Op) bool {
         return switch (op) {
-            .break_, .continue_, .return_, .discard => true,
+            .break_, .continue_, .return_ => true,
             else => false,
         };
     }

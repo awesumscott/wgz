@@ -144,7 +144,7 @@ test "an allocation failure in lowering is reported and nothing leaks" {
 }
 
 fn lowerWith(gpa: Allocator, tree: wgsl.ast.Ast, res: wgsl.resolve.Resolution, checked: wgsl.check.Checked) !ir.Module {
-    return wgsl.lower.lower(gpa, tree, res, checked);
+    return (try wgsl.lower.lower(gpa, tree, res, checked)).module.?;
 }
 
 // ---- the verifier rejects what the emitter cannot take ----
@@ -237,7 +237,7 @@ test "violations: module" {
             @constCast(m.entry_points)[0].workgroup_size = .{ 1, 0, 1 };
         }
     }.e);
-    try broken("transitive_resources", .call, "is not among its resources", struct {
+    try broken("transitive_resources", .call, "resources are not exactly", struct {
         fn e(m: *ir.Module, _: *ir.Inst) void {
             @constCast(m.entry_points)[0].resources = &.{ 0, 1, 2 };
         }
@@ -650,4 +650,60 @@ test "the dump shows a module the verifier rejects, abstract constants included"
     out.clearRetainingCapacity();
     try wgsl.ir_print.print(&out.writer, m);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "const 1.5fa : i32") != null);
+}
+
+fn findBinary(m: *ir.Module, op: ir.BinaryOp) *ir.Inst {
+    for (m.functions) |f| for (@constCast(f.insts)) |*i| if (i.op == .binary and i.op.binary.op == op) return i;
+    std.debug.panic("no {s}", .{@tagName(op)});
+}
+
+test "violations: WGSL's run-time guarantees" {
+    try broken("dynamic_index_clamp", .access, "must be clamped", struct {
+        fn e(_: *ir.Module, i: *ir.Inst) void {
+            i.op.access.index = 0; // the unclamped parameter
+        }
+    }.e);
+    try broken("integer_guards", .param, "the divisor must be", struct {
+        fn e(m: *ir.Module, _: *ir.Inst) void {
+            findBinary(m, .div).op.binary.rhs = 1;
+        }
+    }.e);
+    try broken("shift_guards", .param, "the amount must be masked", struct {
+        fn e(m: *ir.Module, _: *ir.Inst) void {
+            findBinary(m, .shl).op.binary.rhs = 1;
+        }
+    }.e);
+    try broken("float_to_integer", .convert, "takes a clamped operand", struct {
+        fn e(_: *ir.Module, i: *ir.Inst) void {
+            i.op.convert = 0;
+        }
+    }.e);
+}
+
+test "violations: entry points" {
+    try broken("discard_continues", .discard, "only a fragment shader", struct {
+        fn e(m: *ir.Module, _: *ir.Inst) void {
+            @constCast(m.entry_points)[0].stage = .vertex;
+        }
+    }.e);
+    try broken("transitive_resources", .call, "resources are not exactly", struct {
+        fn e(m: *ir.Module, _: *ir.Inst) void {
+            @constCast(m.entry_points)[0].resources = &.{ 0, 1, 2, 3, 4 };
+        }
+    }.e);
+}
+
+test "code after a discard is kept, and the function still ends with a return" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const result = try lowered(arena.allocator(), lowerCase("discard_continues"));
+    const f = result.module.?.functions[1];
+    var after_discard = false;
+    var stores: usize = 0;
+    for (f.body) |id| {
+        if (f.insts[id].op == .if_) after_discard = true;
+        if (after_discard and f.insts[id].op == .store) stores += 1;
+    }
+    try std.testing.expect(stores >= 2); // `n = side()` and `o[0] = n` are still lowered
+    try std.testing.expect(f.insts[f.body[f.body.len - 1]].op == .return_);
 }

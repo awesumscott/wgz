@@ -1,4 +1,6 @@
 // expect: accept
+// run f(1u) = ; s = (1u, (0.0, -1.0, 0.0))
+// run f(3u) = ; s = (1u, (0.0, -1.0, 0.0))
 struct S { n: u32, v: vec3f }
 var<private> s: S;
 fn f(i: u32) {

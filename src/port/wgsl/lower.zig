@@ -15,6 +15,7 @@ const ast = @import("ast.zig");
 const builtins = @import("builtins.zig");
 const check = @import("check.zig");
 const consteval = @import("consteval.zig");
+const diag = @import("diag.zig");
 const ir = @import("ir.zig");
 const resolve = @import("resolve.zig");
 const source = @import("source.zig");
@@ -26,10 +27,19 @@ const InstId = ir.InstId;
 const TypeId = types.TypeId;
 const Value = ir.Value;
 
-/// Lowers a module that `check.check` accepted (no diagnostic). Everything is allocated from `gpa`, an arena.
-pub fn lower(gpa: Allocator, tree: ast.Ast, res: resolve.Resolution, checked: check.Checked) Allocator.Error!ir.Module {
+/// What lowering produced: the module, or the diagnostic for a statement the front end does not support, which the checker
+/// would have refused (so `compile` never sees one).
+pub const Outcome = struct { module: ?ir.Module = null, diagnostic: ?diag.Diagnostic = null };
+
+/// Lowers a module that `check.check` accepted (no diagnostic); the checker's tables are consumed (the type pool grows).
+/// Everything is allocated from `gpa`, an arena.
+pub fn lower(gpa: Allocator, tree: ast.Ast, res: resolve.Resolution, checked: check.Checked) Allocator.Error!Outcome {
     var l: Lowerer = .{ .gpa = gpa, .tree = tree, .res = res, .checked = checked, .pool = checked.pool };
-    return l.module();
+    const m = l.module() catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Unsupported => return .{ .diagnostic = l.refused },
+    };
+    return .{ .module = m };
 }
 
 /// A scalar constant by type and bits, for sharing equal ones.
@@ -54,8 +64,10 @@ const Lowerer = struct {
     /// `let` and parameter declaration to the instruction that holds the value; `var` declaration to local.
     value_of: std.AutoHashMapUnmanaged(Index, InstId) = .empty,
     local_of: std.AutoHashMapUnmanaged(Index, ir.LocalId) = .empty,
+    /// Set along with `error.Unsupported`.
+    refused: ?diag.Diagnostic = null,
 
-    const Error = Allocator.Error;
+    const Error = Allocator.Error || error{Unsupported};
 
     // ---- module ----
 
@@ -89,8 +101,7 @@ const Lowerer = struct {
         for (fn_nodes.items, functions) |node, *out| out.* = try l.function(node);
         const entries = try l.gpa.alloc(ir.EntryPoint, iface.entry_points.len);
         for (iface.entry_points, entries) |ep, *out| {
-            const resources = try l.gpa.alloc(ir.GlobalId, ep.resources.len);
-            for (ep.resources, resources) |node, *r| r.* = l.global_of.get(node).?;
+            const resources = try l.resourcesOf(functions, globals, l.func_of.get(ep.function).?);
             const f = l.tree.extraData(ast.FnDecl, l.tree.data(ep.function).lhs);
             out.* = .{
                 .name = l.tree.tokenText(f.name_token),
@@ -103,6 +114,29 @@ const Lowerer = struct {
             };
         }
         return .{ .types = l.pool, .constants = l.constants.items, .globals = globals, .functions = functions, .entry_points = entries };
+    }
+
+    /// The bound globals that the instructions of function `entry` and of the functions it calls refer to, in increasing order.
+    /// (Statements after a `return` were not lowered, so a resource only they name is not one.)
+    fn resourcesOf(l: *Lowerer, functions: []const ir.Function, globals: []const ir.Global, entry: ir.FuncId) Error![]const ir.GlobalId {
+        const reached = try l.gpa.alloc(bool, functions.len);
+        @memset(reached, false);
+        const used = try l.gpa.alloc(bool, globals.len);
+        @memset(used, false);
+        reached[entry] = true;
+        var f: usize = entry + 1;
+        while (f > 0) { // callees have smaller ids, so one pass downwards sees every caller before its callees
+            f -= 1;
+            if (!reached[f]) continue;
+            for (functions[f].insts) |in| switch (in.op) {
+                .call => |c| reached[c.func] = true,
+                .global_ptr => |g| used[g] = true,
+                else => {},
+            };
+        }
+        var out: std.ArrayList(ir.GlobalId) = .empty;
+        for (used, globals, 0..) |u, g, i| if (u and g.binding != null) try out.append(l.gpa, @intCast(i));
+        return out.items;
     }
 
     /// The constant value of the expression `node` as its consumer sees it; null when it is not a constant.
@@ -222,6 +256,12 @@ const Lowerer = struct {
 
     // ---- statements ----
 
+    /// A construct the checker would have refused: lowering stops with its diagnostic.
+    fn refuse(l: *Lowerer, node: Index, what: []const u8) Error {
+        l.refused = .{ .span = l.tree.mainSpan(node), .message = try diag.unsupportedMessage(l.gpa, what) };
+        return error.Unsupported;
+    }
+
     fn block(l: *Lowerer, node: Index) Error!void {
         const b = l.tree.extraData(ast.Block, l.tree.data(node).lhs);
         try l.statements(b.stmts_start, b.stmts_end);
@@ -279,7 +319,13 @@ const Lowerer = struct {
                 _ = try l.emit(null, span, .{ .store = .{ .ptr = ptr, .value = next } });
             },
             .call_stmt => _ = try l.natural(d.lhs),
-            else => {}, // empty, and `const` (inlined)
+            .empty, .const_decl => {}, // `const` is inlined
+            .while_stmt => return l.refuse(node, "while"),
+            .loop_stmt => return l.refuse(node, "loop"),
+            .switch_stmt => return l.refuse(node, "switch"),
+            .phony_assign => return l.refuse(node, "phony assignment"),
+            // Not statements.
+            .root, .enable_directive, .requires_directive, .diagnostic_directive, .fn_decl, .fn_param, .override_decl, .alias_decl, .struct_decl, .struct_member, .const_assert, .attr, .attr_args, .attr_diagnostic, .ident, .call, .int_literal, .float_literal, .bool_literal, .paren, .unary, .binary, .member, .index, .continuing, .case_clause, .default_clause, .default_selector => return l.refuse(node, "statement"),
         }
     }
 
@@ -401,7 +447,93 @@ const Lowerer = struct {
             .scalar_vec => lhs = try l.splat(lhs, l.typeOf(rhs), span),
             else => {},
         }
+        // WGSL defines what SPIR-V leaves undefined: integer division by zero, overflow, and shifts by the bit width or more.
+        if ((op == .div or op == .rem) and l.pool.scalarOf(l.typeOf(rhs)).? != .f32) rhs = try l.safeDivisor(lhs, rhs, span);
+        if (op == .shl or op == .shr) rhs = try l.shiftAmount(rhs, span);
         return l.emit(resolution.result, span, .{ .binary = .{ .op = ir.BinaryOp.fromWgsl(op).?, .lhs = lhs, .rhs = rhs } });
+    }
+
+    /// The bool type (a vector of it, for a vector) with the shape of `ty`.
+    fn boolLike(l: *Lowerer, ty: TypeId) Error!TypeId {
+        return switch (l.pool.get(ty)) {
+            .vec => |v| l.pool.vec(v.n, .bool),
+            else => .bool,
+        };
+    }
+
+    /// A constant of the scalar or vector type `ty` (a splat for a vector) whose components are all `scalar`.
+    fn shaped(l: *Lowerer, ty: TypeId, scalar: Value, span: source.Span) Error!InstId {
+        switch (l.pool.get(ty)) {
+            .vec => |v| {
+                const elem = try l.gpa.create(Value);
+                elem.* = scalar;
+                return l.constInst(ty, .{ .splat = .{ .elem = elem, .count = v.n } }, span);
+            },
+            else => return l.constInst(ty, scalar, span),
+        }
+    }
+
+    /// The scalar a constant instruction holds, or that of a splat of a constant; null for anything else.
+    fn constScalar(l: *const Lowerer, id: InstId) ?Value {
+        var in = l.insts.items[id];
+        if (in.op == .splat) in = l.insts.items[in.op.splat];
+        if (in.op != .constant) return null;
+        const v = l.constants.items[in.op.constant].value;
+        return if (v == .splat) v.splat.elem.* else v;
+    }
+
+    /// `rhs`, unless it can be zero (or -1 under `lhs` = the most negative `i32`): then `rhs` with 1 for the offending components,
+    /// which makes `lhs / rhs` be `lhs` and `lhs % rhs` be 0, as WGSL says.
+    fn safeDivisor(l: *Lowerer, lhs: InstId, rhs: InstId, span: source.Span) Error!InstId {
+        const ty = l.typeOf(rhs);
+        const signed = l.pool.scalarOf(ty).? == .i32;
+        if (l.constScalar(rhs)) |c| {
+            if (if (signed) c.i32 != 0 and c.i32 != -1 else c.u32 != 0) return rhs;
+        }
+        const flag = try l.boolLike(ty);
+        const one: Value = if (signed) .{ .i32 = 1 } else .{ .u32 = 1 };
+        const none: Value = if (signed) .{ .i32 = 0 } else .{ .u32 = 0 };
+        var bad = try l.emit(flag, span, .{ .binary = .{ .op = .eq, .lhs = rhs, .rhs = try l.shaped(ty, none, span) } });
+        if (signed) {
+            const minus_one = try l.emit(flag, span, .{ .binary = .{ .op = .eq, .lhs = rhs, .rhs = try l.shaped(ty, .{ .i32 = -1 }, span) } });
+            const most_negative = try l.emit(flag, span, .{ .binary = .{ .op = .eq, .lhs = lhs, .rhs = try l.shaped(ty, .{ .i32 = std.math.minInt(i32) }, span) } });
+            const overflow = try l.emit(flag, span, .{ .binary = .{ .op = .bit_and, .lhs = minus_one, .rhs = most_negative } });
+            bad = try l.emit(flag, span, .{ .binary = .{ .op = .bit_or, .lhs = bad, .rhs = overflow } });
+        }
+        return l.emit(ty, span, .{ .select = .{ .cond = bad, .if_true = try l.shaped(ty, one, span), .if_false = rhs } });
+    }
+
+    /// A shift amount reduced modulo the bit width (32), unless it is a constant below it.
+    fn shiftAmount(l: *Lowerer, amount: InstId, span: source.Span) Error!InstId {
+        if (l.constScalar(amount)) |c| if (c.u32 < 32) return amount;
+        const ty = l.typeOf(amount);
+        return l.emit(ty, span, .{ .binary = .{ .op = .bit_and, .lhs = amount, .rhs = try l.shaped(ty, .{ .u32 = 31 }, span) } });
+    }
+
+    /// `i32(x)` and `u32(x)` for a float `x`: NaN becomes 0 and out-of-range values saturate, as WGSL says (SPIR-V leaves both undefined).
+    fn floatToInteger(l: *Lowerer, x: InstId, ty: TypeId, span: source.Span) Error!InstId {
+        const float_ty = l.typeOf(x);
+        const flag = try l.boolLike(float_ty);
+        const signed = l.pool.scalarOf(ty).? == .i32;
+        const ordered = try l.emit(flag, span, .{ .binary = .{ .op = .eq, .lhs = x, .rhs = x } });
+        const clean = try l.emit(float_ty, span, .{ .select = .{ .cond = ordered, .if_true = x, .if_false = try l.shaped(float_ty, .{ .f32 = 0 }, span) } });
+        // The largest float below the integer limit is what the convert may take; the limit itself and above is the maximum.
+        const low: f32 = if (signed) -2147483648.0 else 0.0;
+        const high: f32 = if (signed) 2147483520.0 else 4294967040.0;
+        const limit: f32 = if (signed) 2147483648.0 else 4294967296.0;
+        const maximum: Value = if (signed) .{ .i32 = std.math.maxInt(i32) } else .{ .u32 = std.math.maxInt(u32) };
+        const args = try l.gpa.dupe(InstId, &.{ clean, try l.shaped(float_ty, .{ .f32 = low }, span), try l.shaped(float_ty, .{ .f32 = high }, span) });
+        const clamped = try l.emit(float_ty, span, .{ .builtin = .{ .fn_ = .clamp, .args = args } });
+        const converted = try l.emit(ty, span, .{ .convert = clamped });
+        const beyond = try l.emit(flag, span, .{ .binary = .{ .op = .ge, .lhs = clean, .rhs = try l.shaped(float_ty, .{ .f32 = limit }, span) } });
+        return l.emit(ty, span, .{ .select = .{ .cond = beyond, .if_true = try l.shaped(ty, maximum, span), .if_false = converted } });
+    }
+
+    /// `index` clamped into [0, count - 1], as WGSL requires of an out-of-range dynamic index.
+    fn clampIndex(l: *Lowerer, index_in: InstId, count: u32, span: source.Span) Error!InstId {
+        const index_u32 = if (l.typeOf(index_in) == .u32) index_in else try l.emit(.u32, span, .{ .convert = index_in });
+        const args = try l.gpa.dupe(InstId, &.{ index_u32, try l.constInst(.u32, .{ .u32 = count - 1 }, span) });
+        return l.emit(.u32, span, .{ .builtin = .{ .fn_ = .min, .args = args } });
     }
 
     /// A chain `a + b + c ...` is walked iteratively, so its length does not use the stack.
@@ -496,8 +628,17 @@ const Lowerer = struct {
         };
         const ty = try l.partType(base, element);
         if (l.constIndex(d.rhs)) |i| return l.emit(ty, span, .{ .access_const = .{ .base = base, .index = i } });
-        const idx = try l.value(d.rhs);
-        const spill = l.pool.get(l.typeOf(base)) != .ptr and store != .vec;
+        var idx = try l.value(d.rhs);
+        // Buffers rely on robust buffer access; every other dynamic index is clamped here.
+        const fixed: ?u32 = switch (store) {
+            .array => |a| a.count,
+            .vec => |v| v.n,
+            else => store.mat.cols,
+        };
+        const bt = l.pool.get(l.typeOf(base));
+        const buffer = bt == .ptr and (bt.ptr.space == .uniform or bt.ptr.space == .storage);
+        if (fixed != null and !buffer) idx = try l.clampIndex(idx, fixed.?, span);
+        const spill = bt != .ptr and store != .vec;
         return l.emit(ty, span, .{ .access = .{ .base = base, .index = idx, .spill = spill } });
     }
 
@@ -568,6 +709,8 @@ const Lowerer = struct {
 
     fn convertTo(l: *Lowerer, v: InstId, ty: TypeId, span: source.Span) Error!InstId {
         if (l.typeOf(v) == ty) return v;
+        const target = l.pool.scalarOf(ty).?;
+        if (l.pool.scalarOf(l.typeOf(v)).? == .f32 and (target == .i32 or target == .u32)) return l.floatToInteger(v, ty, span);
         return l.emit(ty, span, .{ .convert = v });
     }
 
@@ -600,3 +743,37 @@ const Lowerer = struct {
         }
     }
 };
+
+const parser = @import("parser.zig");
+
+fn checkedFor(arena: Allocator, text: []const u8) !struct { tree: ast.Ast, res: resolve.Resolution, checked: check.Checked } {
+    const parsed = try parser.parse(arena, text);
+    const lits = try check.scanLiterals(arena, parsed.ast);
+    const res = try resolve.resolve(arena, parsed.ast);
+    return .{ .tree = parsed.ast, .res = res, .checked = try check.check(arena, parsed.ast, res, lits) };
+}
+
+test "lowering refuses the statements the checker refuses, with the checker's wording" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const texts = [_][]const u8{ "fn f() { while (true) {} }", "fn f() { loop {} }", "fn f() { switch 1 { default {} } }", "fn f() { _ = 1; }" };
+    const words = [_][]const u8{ "while", "loop", "switch", "phony assignment" };
+    for (texts, words) |text, word| {
+        const c = try checkedFor(arena.allocator(), text);
+        try std.testing.expect(c.checked.diagnostic != null);
+        const outcome = try lower(arena.allocator(), c.tree, c.res, c.checked);
+        try std.testing.expect(outcome.module == null);
+        const want = try diag.unsupportedMessage(arena.allocator(), word);
+        try std.testing.expectEqualStrings(want, outcome.diagnostic.?.message);
+    }
+}
+
+test "a node that is not a statement is refused" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const c = try checkedFor(arena.allocator(), "fn f() {}");
+    var l: Lowerer = .{ .gpa = arena.allocator(), .tree = c.tree, .res = c.res, .checked = c.checked, .pool = c.checked.pool };
+    try l.beginBlock();
+    try std.testing.expectError(error.Unsupported, l.statement(0));
+    try std.testing.expectEqualStrings("'statement' is not supported by the wgz WGSL front end", l.refused.?.message);
+}

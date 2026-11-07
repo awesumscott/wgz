@@ -1,0 +1,38 @@
+global @0 "o" storage read_write group(0) binding(0) : array<u32, 2>
+fn#0 "side"() -> u32 {
+  %0 = const 7u : u32
+  return %0
+}
+fn#1 "fs"(x: f32) -> vec4<f32> {
+  local $0 "n" : u32
+  %0 = param 0 : f32
+  %1 = const 0u : u32
+  %2 = local_ptr $0 "n" : ptr<function, u32, read_write>
+  store %2 %1
+  %4 = const 0.5f : f32
+  %5 = lt %0 %4 : bool
+  if %5 {
+    discard
+  } else {
+  }
+  %8 = local_ptr $0 "n" : ptr<function, u32, read_write>
+  %9 = call fn#0 "side" : u32
+  store %8 %9
+  %11 = global_ptr @0 "o" : ptr<storage, array<u32, 2>, read_write>
+  %12 = access_const %11 [0] : ptr<storage, u32, read_write>
+  %13 = local_ptr $0 "n" : ptr<function, u32, read_write>
+  %14 = load %13 : u32
+  store %12 %14
+  %16 = fwidth %0 : f32
+  %17 = local_ptr $0 "n" : ptr<function, u32, read_write>
+  %18 = load %17 : u32
+  %19 = convert %18 : f32
+  %20 = const 0.0f : f32
+  %21 = const 0.0f : f32
+  %22 = compose %16 %19 %20 %21 : vec4<f32>
+  return %22
+}
+entry fragment "fs" fn#1
+  in param 0 location(0) perspective,center : f32
+  out result location(0) perspective,center : vec4<f32>
+  resources @0
