@@ -1,6 +1,8 @@
-//! A software Vulkan for the port's unit tests: the entry points a1 calls, answering from a `Config`. The whole instance, adapter
-//! and device stack runs against it with no driver, so refcount teardown, selection over several devices, rejection paths and
-//! device loss are tested without a GPU. Global state, reset by every test; tests run one at a time.
+//! A software Vulkan for the port's unit tests: the entry points the port calls, answering from a `Config`. The whole instance,
+//! adapter, device, memory, buffer and queue stack runs against it with no driver, so refcount teardown, selection over several
+//! devices, rejection paths, device loss, copies and mapping are tested without a GPU. Memory is real (heap bytes, poisoned when a
+//! buffer is bound to it so a missing zero-init shows), queue submission executes the recorded copies and fills at once, and the
+//! timeline advances with it unless `auto_complete` is off. Global state, reset by every test; tests run one at a time.
 const std = @import("std");
 const vk = @import("vk.zig");
 const adapter = @import("adapter.zig");
@@ -31,6 +33,16 @@ pub const Config = struct {
     on_counter: ?*const fn () void = null,
     /// What `vkGetSemaphoreCounterValue` reports.
     counter_value: u64 = 0,
+    /// Whether `vkQueueSubmit2` raises the timeline to the serial it signals at once (the GPU is infinitely fast). Off, the test
+    /// moves `counter_value` itself.
+    auto_complete: bool = true,
+    /// `VkMemoryRequirements.memoryTypeBits` and `alignment` of every buffer, and whether the driver prefers dedicated memory.
+    type_bits: u32 = 0xFFFF_FFFF,
+    buffer_alignment: u64 = 16,
+    prefer_dedicated: bool = false,
+    /// Fail the call after this many (of the memory, buffer, command and submit calls that return a result), with `fail_result`.
+    fail_at: ?u32 = null,
+    fail_result: vc.VkResult = vc.VK_ERROR_OUT_OF_DEVICE_MEMORY,
 };
 
 /// What the fake driver saw.
@@ -53,6 +65,39 @@ pub const Seen = struct {
     wait_timeout_ns: u64 = 0,
     wait_value: u64 = 0,
     idle_waits: u32 = 0,
+    live_memories: i32 = 0,
+    live_buffers: i32 = 0,
+    live_pools: i32 = 0,
+    memory_allocs: u32 = 0,
+    dedicated_allocs: u32 = 0,
+    last_memory_size: u64 = 0,
+    last_memory_type: u32 = 0,
+    mapped_memories: i32 = 0,
+    buffer_creates: u32 = 0,
+    last_buffer_size: u64 = 0,
+    last_buffer_usage: u32 = 0,
+    cmd_allocs: u32 = 0,
+    submits: u32 = 0,
+    /// The command buffers of the last submit and the serial it signalled; `submit_cmds` is how many each submit carried.
+    last_submit_cmds: u32 = 0,
+    last_signal: u64 = 0,
+    submit_cmds: [32]u32 = @splat(0),
+    barrier_calls: u32 = 0,
+    memory_barriers: u32 = 0,
+    host_barriers: u32 = 0,
+    last_barrier_src_stage: u64 = 0,
+    last_barrier_dst_stage: u64 = 0,
+    copies: u32 = 0,
+    fills: u32 = 0,
+    flushes: u32 = 0,
+    invalidates: u32 = 0,
+    last_flush_offset: u64 = 0,
+    last_flush_size: u64 = 0,
+    /// Things the port did that Vulkan forbids (copies out of range, missing usage, an unended command buffer submitted).
+    violations: u32 = 0,
+    /// Calls that count for `Config.fail_at`, and whether one was failed.
+    counted_calls: u32 = 0,
+    failed_a_call: bool = false,
 
     /// Whether the instance was created with the extension `name`.
     pub fn hasInstanceExtension(self: *const Seen, name: []const u8) bool {
@@ -70,6 +115,15 @@ pub var seen: Seen = .{};
 pub fn reset(c: Config) void {
     config = c;
     seen = .{};
+    for (&cmds) |*cmd| {
+        cmd.ops.deinit(std.heap.page_allocator);
+        cmd.* = .{};
+    }
+    for (&mems) |*m| {
+        if (m.used) std.heap.page_allocator.free(m.data);
+        m.* = .{};
+    }
+    bufs = @splat(.{});
 }
 
 /// The fake loader.
@@ -279,6 +333,8 @@ const impl = struct {
         seen.wait_calls += 1;
         seen.wait_timeout_ns = timeout;
         seen.wait_value = info.*.pValues[0];
+        // A wait that succeeds means the GPU got there.
+        if (config.wait_result == vc.VK_SUCCESS) config.counter_value = @max(config.counter_value, info.*.pValues[0]);
         return config.wait_result;
     }
 
@@ -286,4 +342,316 @@ const impl = struct {
         seen.idle_waits += 1;
         return vc.VK_SUCCESS;
     }
+
+    pub fn vkGetPhysicalDeviceMemoryProperties(physical: vc.VkPhysicalDevice, out: [*c]vc.VkPhysicalDeviceMemoryProperties) callconv(.c) void {
+        out.* = config.devices[deviceIndex(physical)].desc.memory;
+    }
+
+    pub fn vkAllocateMemory(_: vc.VkDevice, info: [*c]const vc.VkMemoryAllocateInfo, _: [*c]const vc.VkAllocationCallbacks, out: [*c]vc.VkDeviceMemory) callconv(.c) vc.VkResult {
+        if (failNow()) return config.fail_result;
+        const i = for (&mems, 0..) |*m, i| {
+            if (!m.used) break i;
+        } else return vc.VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        const size: usize = @intCast(info.*.allocationSize);
+        mems[i] = .{ .used = true, .data = std.heap.page_allocator.alloc(u8, size) catch return vc.VK_ERROR_OUT_OF_HOST_MEMORY };
+        var node: [*c]const vc.VkBaseInStructure = @ptrCast(@alignCast(info.*.pNext));
+        while (node != null) : (node = node.*.pNext) {
+            if (node.*.sType == vc.VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO) seen.dedicated_allocs += 1;
+        }
+        out.* = handle(vc.VkDeviceMemory, memory_tag + i * 8);
+        seen.live_memories += 1;
+        seen.memory_allocs += 1;
+        seen.last_memory_size = size;
+        seen.last_memory_type = info.*.memoryTypeIndex;
+        return vc.VK_SUCCESS;
+    }
+
+    pub fn vkFreeMemory(_: vc.VkDevice, memory: vc.VkDeviceMemory, _: [*c]const vc.VkAllocationCallbacks) callconv(.c) void {
+        const m = &mems[memoryIndex(memory)];
+        std.debug.assert(m.used);
+        if (m.mapped) seen.mapped_memories -= 1;
+        std.heap.page_allocator.free(m.data);
+        m.* = .{};
+        seen.live_memories -= 1;
+    }
+
+    pub fn vkMapMemory(_: vc.VkDevice, memory: vc.VkDeviceMemory, _: vc.VkDeviceSize, _: vc.VkDeviceSize, _: vc.VkMemoryMapFlags, out: [*c]?*anyopaque) callconv(.c) vc.VkResult {
+        if (failNow()) return config.fail_result;
+        const m = &mems[memoryIndex(memory)];
+        m.mapped = true;
+        seen.mapped_memories += 1;
+        out.* = m.data.ptr;
+        return vc.VK_SUCCESS;
+    }
+
+    pub fn vkFlushMappedMemoryRanges(_: vc.VkDevice, count: u32, ranges: [*c]const vc.VkMappedMemoryRange) callconv(.c) vc.VkResult {
+        if (failNow()) return config.fail_result;
+        for (ranges[0..count]) |r| checkRange(r);
+        seen.flushes += 1;
+        seen.last_flush_offset = ranges[0].offset;
+        seen.last_flush_size = ranges[0].size;
+        return vc.VK_SUCCESS;
+    }
+
+    pub fn vkInvalidateMappedMemoryRanges(_: vc.VkDevice, count: u32, ranges: [*c]const vc.VkMappedMemoryRange) callconv(.c) vc.VkResult {
+        if (failNow()) return config.fail_result;
+        for (ranges[0..count]) |r| checkRange(r);
+        seen.invalidates += 1;
+        seen.last_flush_offset = ranges[0].offset;
+        seen.last_flush_size = ranges[0].size;
+        return vc.VK_SUCCESS;
+    }
+
+    pub fn vkCreateBuffer(_: vc.VkDevice, info: [*c]const vc.VkBufferCreateInfo, _: [*c]const vc.VkAllocationCallbacks, out: [*c]vc.VkBuffer) callconv(.c) vc.VkResult {
+        if (failNow()) return config.fail_result;
+        const i = for (&bufs, 0..) |*b, i| {
+            if (!b.used) break i;
+        } else return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
+        if (info.*.size == 0) seen.violations += 1;
+        bufs[i] = .{ .used = true, .size = info.*.size, .usage = info.*.usage };
+        out.* = handle(vc.VkBuffer, buffer_tag + i * 8);
+        seen.live_buffers += 1;
+        seen.buffer_creates += 1;
+        seen.last_buffer_size = info.*.size;
+        seen.last_buffer_usage = info.*.usage;
+        return vc.VK_SUCCESS;
+    }
+
+    pub fn vkDestroyBuffer(_: vc.VkDevice, buffer: vc.VkBuffer, _: [*c]const vc.VkAllocationCallbacks) callconv(.c) void {
+        const b = &bufs[bufferIndex(buffer)];
+        std.debug.assert(b.used);
+        b.* = .{};
+        seen.live_buffers -= 1;
+    }
+
+    pub fn vkGetBufferMemoryRequirements2(_: vc.VkDevice, info: [*c]const vc.VkBufferMemoryRequirementsInfo2, out: [*c]vc.VkMemoryRequirements2) callconv(.c) void {
+        const b = bufs[bufferIndex(info.*.buffer)];
+        out.*.memoryRequirements = .{
+            .size = std.mem.alignForward(u64, b.size, config.buffer_alignment),
+            .alignment = config.buffer_alignment,
+            .memoryTypeBits = config.type_bits,
+        };
+        var node: [*c]vc.VkBaseOutStructure = @ptrCast(@alignCast(out.*.pNext));
+        while (node != null) : (node = node.*.pNext) {
+            if (node.*.sType == vc.VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS) {
+                const d: [*c]vc.VkMemoryDedicatedRequirements = @ptrCast(@alignCast(node));
+                d.*.prefersDedicatedAllocation = @intFromBool(config.prefer_dedicated);
+            }
+        }
+    }
+
+    pub fn vkBindBufferMemory2(_: vc.VkDevice, count: u32, infos: [*c]const vc.VkBindBufferMemoryInfo) callconv(.c) vc.VkResult {
+        if (failNow()) return config.fail_result;
+        for (infos[0..count]) |info| {
+            const b = &bufs[bufferIndex(info.buffer)];
+            const m = &mems[memoryIndex(info.memory)];
+            if (info.memoryOffset + b.size > m.data.len or b.bound) {
+                seen.violations += 1;
+                continue;
+            }
+            b.bound = true;
+            b.mem = memoryIndex(info.memory);
+            b.offset = info.memoryOffset;
+            @memset(m.data[@intCast(b.offset)..][0..@intCast(b.size)], 0xAA);
+        }
+        return vc.VK_SUCCESS;
+    }
+
+    pub fn vkCreateCommandPool(_: vc.VkDevice, _: [*c]const vc.VkCommandPoolCreateInfo, _: [*c]const vc.VkAllocationCallbacks, out: [*c]vc.VkCommandPool) callconv(.c) vc.VkResult {
+        if (failNow()) return config.fail_result;
+        out.* = handle(vc.VkCommandPool, 0x8000);
+        seen.live_pools += 1;
+        return vc.VK_SUCCESS;
+    }
+
+    pub fn vkDestroyCommandPool(_: vc.VkDevice, _: vc.VkCommandPool, _: [*c]const vc.VkAllocationCallbacks) callconv(.c) void {
+        seen.live_pools -= 1;
+        for (&cmds) |*cmd| {
+            cmd.ops.deinit(std.heap.page_allocator);
+            cmd.* = .{};
+        }
+    }
+
+    pub fn vkAllocateCommandBuffers(_: vc.VkDevice, info: [*c]const vc.VkCommandBufferAllocateInfo, out: [*c]vc.VkCommandBuffer) callconv(.c) vc.VkResult {
+        if (failNow()) return config.fail_result;
+        for (0..info.*.commandBufferCount) |n| {
+            const i = for (&cmds, 0..) |*cmd, i| {
+                if (!cmd.used) break i;
+            } else return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
+            cmds[i] = .{ .used = true };
+            out[n] = handle(vc.VkCommandBuffer, cmd_tag + i * 8);
+            seen.cmd_allocs += 1;
+        }
+        return vc.VK_SUCCESS;
+    }
+
+    pub fn vkResetCommandBuffer(cmd: vc.VkCommandBuffer, _: vc.VkCommandBufferResetFlags) callconv(.c) vc.VkResult {
+        if (failNow()) return config.fail_result;
+        const slot = &cmds[cmdIndex(cmd)];
+        slot.ops.clearRetainingCapacity();
+        slot.state = .initial;
+        return vc.VK_SUCCESS;
+    }
+
+    pub fn vkBeginCommandBuffer(cmd: vc.VkCommandBuffer, _: [*c]const vc.VkCommandBufferBeginInfo) callconv(.c) vc.VkResult {
+        if (failNow()) return config.fail_result;
+        const slot = &cmds[cmdIndex(cmd)];
+        if (slot.state != .initial) seen.violations += 1;
+        slot.state = .recording;
+        return vc.VK_SUCCESS;
+    }
+
+    pub fn vkEndCommandBuffer(cmd: vc.VkCommandBuffer) callconv(.c) vc.VkResult {
+        if (failNow()) return config.fail_result;
+        const slot = &cmds[cmdIndex(cmd)];
+        if (slot.state != .recording) seen.violations += 1;
+        slot.state = .executable;
+        return vc.VK_SUCCESS;
+    }
+
+    pub fn vkCmdCopyBuffer(cmd: vc.VkCommandBuffer, src: vc.VkBuffer, dst: vc.VkBuffer, count: u32, regions: [*c]const vc.VkBufferCopy) callconv(.c) void {
+        const slot = &cmds[cmdIndex(cmd)];
+        if (slot.state != .recording) seen.violations += 1;
+        for (regions[0..count]) |r| slot.ops.append(std.heap.page_allocator, .{ .copy = .{ .src = bufferIndex(src), .dst = bufferIndex(dst), .src_offset = r.srcOffset, .dst_offset = r.dstOffset, .size = r.size } }) catch @panic("fake: out of memory");
+    }
+
+    pub fn vkCmdFillBuffer(cmd: vc.VkCommandBuffer, dst: vc.VkBuffer, offset: vc.VkDeviceSize, size: vc.VkDeviceSize, value: u32) callconv(.c) void {
+        const slot = &cmds[cmdIndex(cmd)];
+        if (slot.state != .recording) seen.violations += 1;
+        slot.ops.append(std.heap.page_allocator, .{ .fill = .{ .dst = bufferIndex(dst), .offset = offset, .size = size, .value = value } }) catch @panic("fake: out of memory");
+    }
+
+    pub fn vkCmdPipelineBarrier2(cmd: vc.VkCommandBuffer, info: [*c]const vc.VkDependencyInfo) callconv(.c) void {
+        const slot = &cmds[cmdIndex(cmd)];
+        if (slot.state != .recording) seen.violations += 1;
+        slot.ops.append(std.heap.page_allocator, .{ .barrier = .{ .count = info.*.memoryBarrierCount, .first = info.*.pMemoryBarriers[0] } }) catch @panic("fake: out of memory");
+    }
+
+    pub fn vkQueueSubmit2(_: vc.VkQueue, count: u32, submits: [*c]const vc.VkSubmitInfo2, _: vc.VkFence) callconv(.c) vc.VkResult {
+        if (failNow()) return config.fail_result;
+        for (submits[0..count]) |sub| {
+            if (seen.submits < seen.submit_cmds.len) seen.submit_cmds[seen.submits] = sub.commandBufferInfoCount;
+            seen.submits += 1;
+            seen.last_submit_cmds = sub.commandBufferInfoCount;
+            for (sub.pCommandBufferInfos[0..sub.commandBufferInfoCount]) |ci| execute(&cmds[cmdIndex(ci.commandBuffer)]);
+            const signal = sub.pSignalSemaphoreInfos[0].value;
+            seen.last_signal = signal;
+            if (config.auto_complete) config.counter_value = @max(config.counter_value, signal);
+        }
+        return vc.VK_SUCCESS;
+    }
 };
+
+// ---------------------------------------------------------------- memory, buffers and commands
+
+const memory_tag = 0x10_0000;
+const buffer_tag = 0x20_0000;
+const cmd_tag = 0x30_0000;
+
+const Mem = struct {
+    used: bool = false,
+    mapped: bool = false,
+    data: []u8 = &.{},
+};
+
+const Buf = struct {
+    used: bool = false,
+    bound: bool = false,
+    size: u64 = 0,
+    usage: u32 = 0,
+    mem: usize = 0,
+    offset: u64 = 0,
+};
+
+const Op = union(enum) {
+    copy: struct { src: usize, dst: usize, src_offset: u64, dst_offset: u64, size: u64 },
+    fill: struct { dst: usize, offset: u64, size: u64, value: u32 },
+    barrier: struct { count: u32, first: vc.VkMemoryBarrier2 },
+};
+
+const Cmd = struct {
+    used: bool = false,
+    state: enum { initial, recording, executable } = .initial,
+    ops: std.ArrayList(Op) = .empty,
+};
+
+var mems: [64]Mem = @splat(.{});
+var bufs: [256]Buf = @splat(.{});
+var cmds: [64]Cmd = @splat(.{});
+
+fn memoryIndex(m: vc.VkDeviceMemory) usize {
+    return (@intFromPtr(m) - memory_tag) / 8;
+}
+
+fn bufferIndex(b: vc.VkBuffer) usize {
+    return (@intFromPtr(b) - buffer_tag) / 8;
+}
+
+fn cmdIndex(cmd: vc.VkCommandBuffer) usize {
+    return (@intFromPtr(cmd) - cmd_tag) / 8;
+}
+
+/// Counts a fallible call and says whether to fail it.
+fn failNow() bool {
+    const n = seen.counted_calls;
+    seen.counted_calls += 1;
+    if (config.fail_at) |k| {
+        if (k == n) {
+            seen.failed_a_call = true;
+            return true;
+        }
+    }
+    return false;
+}
+
+fn checkRange(r: vc.VkMappedMemoryRange) void {
+    const m = mems[memoryIndex(r.memory)];
+    const size = if (r.size == vc.VK_WHOLE_SIZE) 0 else r.size;
+    if (!m.mapped or r.offset + size > m.data.len) seen.violations += 1;
+}
+
+fn bufferBytes(i: usize, offset: u64, size: u64) ?[]u8 {
+    const b = bufs[i];
+    if (!b.used or !b.bound or offset + size > b.size) return null;
+    return mems[b.mem].data[@intCast(b.offset + offset)..][0..@intCast(size)];
+}
+
+fn execute(cmd: *Cmd) void {
+    if (cmd.state != .executable) seen.violations += 1;
+    for (cmd.ops.items) |op| switch (op) {
+        .copy => |cp| {
+            const src = bufferBytes(cp.src, cp.src_offset, cp.size);
+            const dst = bufferBytes(cp.dst, cp.dst_offset, cp.size);
+            if (src == null or dst == null or cp.size == 0 or cp.src == cp.dst or
+                bufs[cp.src].usage & vc.VK_BUFFER_USAGE_TRANSFER_SRC_BIT == 0 or bufs[cp.dst].usage & vc.VK_BUFFER_USAGE_TRANSFER_DST_BIT == 0)
+            {
+                seen.violations += 1;
+                continue;
+            }
+            @memcpy(dst.?, src.?);
+            seen.copies += 1;
+        },
+        .fill => |f| {
+            const dst = bufferBytes(f.dst, f.offset, f.size) orelse {
+                seen.violations += 1;
+                continue;
+            };
+            if (f.size % 4 != 0 or f.offset % 4 != 0) seen.violations += 1;
+            for (dst) |*byte| byte.* = @truncate(f.value);
+            seen.fills += 1;
+        },
+        .barrier => |b| {
+            seen.barrier_calls += 1;
+            seen.memory_barriers += b.count;
+            seen.last_barrier_src_stage = b.first.srcStageMask;
+            seen.last_barrier_dst_stage = b.first.dstStageMask;
+            if (b.first.dstStageMask == vc.VK_PIPELINE_STAGE_2_HOST_BIT) seen.host_barriers += 1;
+        },
+    };
+}
+
+/// The bytes the GPU would see in the Vulkan buffer in slot `index` (slots are handed out lowest first), or null if the slot is
+/// free or unbound.
+pub fn bufferContents(index: usize) ?[]u8 {
+    return bufferBytes(index, 0, bufs[index].size);
+}

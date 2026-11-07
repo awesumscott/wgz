@@ -472,6 +472,11 @@ fn abandon(entry: events.Entry, why: Abandon) void {
             e.message = .init(text);
             d.status = if (why == .oom) c.WGPURequestDeviceStatus_Error else c.WGPURequestDeviceStatus_CallbackCancelled;
         },
+        .map => |m| return m.run(m.ctx, m.token, if (why == .oom) .oom else .cancelled),
+        .map_done => |*d| {
+            e.message = .init(text);
+            d.status = if (why == .oom) c.WGPUMapAsyncStatus_Error else c.WGPUMapAsyncStatus_CallbackCancelled;
+        },
         .lost => {},
     }
     events.fire(&e);

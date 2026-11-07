@@ -10,7 +10,7 @@ const builtin = @import("builtin");
 pub const checked = builtin.mode == .debug;
 
 /// What a handle points to.
-pub const Kind = enum(u8) { instance, adapter, device, queue };
+pub const Kind = enum(u8) { instance, adapter, device, queue, buffer, command_encoder, command_buffer };
 
 /// How usable an object is. Calls given anything but `valid` report a validation error naming the argument and do nothing.
 pub const State = enum(u8) {

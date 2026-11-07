@@ -40,6 +40,8 @@ pub const Description = struct {
         .sampler_anisotropy = true,
     },
     limits: vc.VkPhysicalDeviceLimits = typicalLimits(),
+    /// The memory types and heaps.
+    memory: vc.VkPhysicalDeviceMemoryProperties = typicalMemory(),
     /// `VkPhysicalDeviceMaintenance4Properties.maxBufferSize`.
     max_buffer_size: u64 = 1 << 32,
     /// Whether the device offers `VK_KHR_swapchain`.
@@ -79,6 +81,7 @@ pub fn describe(gpa: Allocator, fns: *const vk.InstanceFns, physical: vc.VkPhysi
     d.driver_info = drv.driverInfo;
     d.limits = props.properties.limits;
     d.max_buffer_size = m4.maxBufferSize;
+    fns.vkGetPhysicalDeviceMemoryProperties.?(physical, &d.memory);
 
     var feats: vc.VkPhysicalDeviceFeatures2 = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
     fns.vkGetPhysicalDeviceFeatures2.?(physical, &feats);
@@ -645,7 +648,22 @@ pub fn typicalLimits() vc.VkPhysicalDeviceLimits {
         .maxComputeWorkGroupSize = .{ 1024, 1024, 1024 },
         .maxComputeWorkGroupCount = .{ 65535, 65535, 65535 },
         .timestampPeriod = 1.0,
+        .nonCoherentAtomSize = 64,
     };
+}
+
+/// Vulkan memory like lavapipe's (one type that is everything, on one heap): what hand-built descriptions start with.
+pub fn typicalMemory() vc.VkPhysicalDeviceMemoryProperties {
+    var m: vc.VkPhysicalDeviceMemoryProperties = std.mem.zeroes(vc.VkPhysicalDeviceMemoryProperties);
+    m.memoryTypeCount = 1;
+    m.memoryTypes[0] = .{
+        .propertyFlags = vc.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | vc.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+            vc.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | vc.VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+        .heapIndex = 0,
+    };
+    m.memoryHeapCount = 1;
+    m.memoryHeaps[0] = .{ .size = 1 << 32, .flags = vc.VK_MEMORY_HEAP_DEVICE_LOCAL_BIT };
+    return m;
 }
 
 test "limits start at the WebGPU defaults" {

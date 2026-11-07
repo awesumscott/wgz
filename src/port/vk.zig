@@ -77,6 +77,25 @@ pub fn call(f: anytype, args: anytype) Error!void {
     return check(@call(.auto, fp, args));
 }
 
+/// The bits of a Vulkan handle (a pointer on 64-bit targets, an integer on 32-bit ones), 0 for null. Lets code that does not care
+/// about the handle's type (the sub-allocator) store it.
+pub fn handleBits(h: anytype) u64 {
+    return switch (@typeInfo(@TypeOf(h))) {
+        .int => h,
+        .optional => if (h) |p| @intFromPtr(p) else 0,
+        else => @compileError("not a Vulkan handle: " ++ @typeName(@TypeOf(h))),
+    };
+}
+
+/// The handle of type `T` (a nullable pointer or an integer) with the given bits (see `handleBits`).
+pub fn handleFrom(comptime T: type, bits: u64) T {
+    return switch (@typeInfo(T)) {
+        .int => bits,
+        .optional => if (bits == 0) null else @ptrFromInt(@as(usize, @intCast(bits))),
+        else => @compileError("not a Vulkan handle: " ++ @typeName(T)),
+    };
+}
+
 // ---------------------------------------------------------------- dispatch tables
 
 /// A table of Vulkan entry points: one field per name, typed `PFN_<name>`, null until loaded.
@@ -134,6 +153,7 @@ pub const InstanceDispatch = Dispatch(&.{
     "vkEnumerateDeviceExtensionProperties",
     "vkCreateDevice",
     "vkGetDeviceProcAddr",
+    "vkGetPhysicalDeviceMemoryProperties",
 }, &.{
     // Present only when `VK_EXT_debug_utils` was enabled.
     "vkCreateDebugUtilsMessengerEXT",
@@ -149,6 +169,25 @@ pub const DeviceDispatch = Dispatch(&.{
     "vkGetSemaphoreCounterValue",
     "vkWaitSemaphores",
     "vkDeviceWaitIdle",
+    "vkAllocateMemory",
+    "vkFreeMemory",
+    "vkMapMemory",
+    "vkFlushMappedMemoryRanges",
+    "vkInvalidateMappedMemoryRanges",
+    "vkCreateBuffer",
+    "vkDestroyBuffer",
+    "vkGetBufferMemoryRequirements2",
+    "vkBindBufferMemory2",
+    "vkCreateCommandPool",
+    "vkDestroyCommandPool",
+    "vkAllocateCommandBuffers",
+    "vkResetCommandBuffer",
+    "vkBeginCommandBuffer",
+    "vkEndCommandBuffer",
+    "vkCmdCopyBuffer",
+    "vkCmdFillBuffer",
+    "vkCmdPipelineBarrier2",
+    "vkQueueSubmit2",
 }, &.{});
 
 /// The base entry points.
@@ -289,6 +328,17 @@ test "call unwraps the entry point and maps its result" {
     };
     try call(@as(?*const fn (u32) callconv(.c) c.VkResult, &S.ok), .{1});
     try std.testing.expectError(error.DeviceLost, call(@as(?*const fn (u32) callconv(.c) c.VkResult, &S.lost), .{1}));
+}
+
+test "handle bits round trip through the handle types" {
+    var x: u8 = 0;
+    const p: c.VkBuffer = @ptrCast(&x);
+    try std.testing.expectEqual(@as(u64, @intFromPtr(&x)), handleBits(p));
+    try std.testing.expect(handleFrom(c.VkBuffer, handleBits(p)) == p);
+    try std.testing.expectEqual(@as(u64, 0), handleBits(@as(c.VkBuffer, null)));
+    try std.testing.expect(handleFrom(c.VkBuffer, 0) == null);
+    try std.testing.expectEqual(@as(u64, 7), handleBits(@as(u64, 7)));
+    try std.testing.expectEqual(@as(u64, 9), handleFrom(u64, 9));
 }
 
 test "platform structs match the Vulkan layouts on 64-bit targets" {

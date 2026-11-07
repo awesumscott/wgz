@@ -63,6 +63,7 @@ Probes: a raw Vulkan program (translate-c'd `vulkan_core.h`, loader opened at ru
   - encoder and command buffer → every object their commands reference (a ref list);
   - a submission → its command buffers' ref lists, until it retires.
 - The queue is a field of the device: `GetQueue` adds a device reference and `QueueRelease` drops one. `AddRef` is not exported (wgz never calls it).
+- Public references (the handle `requestDevice` or `createBuffer` returned, `GetQueue`) are also counted apart, as the instance's are: the last public release of a buffer fires its pending map as `Aborted`, and the last one of a device waits for the GPU and retires, which drops the references its submissions hold (otherwise a device whose handles are all gone but whose work never retires would live on).
 - `destroy` (buffer, texture, query set) marks the object `destroyed` immediately. Its Vulkan objects and memory go to the device's deferred-free list keyed by `last_use_serial` and are freed when that serial retires.
 - Allocation: each instance owns an allocator, reached from every object below it.
   - Debug: `std.heap.DebugAllocator`, whose leak check runs when the instance is torn down and panics listing the leaks.
@@ -145,6 +146,7 @@ Probes: a raw Vulkan program (translate-c'd `vulkan_core.h`, loader opened at ru
 - Barriers: emitted before each copy and dispatch, and before each render pass for its usage set (gathered while the pass records). Read after read in the same layout needs none; any write or layout change gets one.
   - All of them go into one `vkCmdPipelineBarrier2`: one global memory barrier covers the buffers, plus image barriers for layout changes.
   - Dispatches are separate usage scopes, so a storage write in one dispatch is barriered before the next one that touches the resource.
+  - Waiting on the timeline does not make GPU writes visible to the host (coherent memory only spares the flush and invalidate), so a command buffer that writes a `MAP_READ` buffer ends with a global barrier to the `HOST` stage.
 - One queue, so there are no queue-family ownership transfers.
 
 ### Adapter reporting

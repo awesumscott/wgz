@@ -1,5 +1,5 @@
 //! Zig implementation of webgpu.h, imported by wgz in place of libwgpu_native.a by `-Dgpu-impl=port`. Instance, adapter, device
-//! and queue run on Vulkan (`docs/design/vulkan-backend.md`); every other function is still a stub that panics naming itself,
+//! and queue, buffers, copies and submission run on Vulkan (`docs/design/vulkan-backend.md`); every other function is still a stub that panics naming itself,
 //! and a slice of the backend replaces them one by one.
 //!
 //! The set of functions is every `wgpu*` symbol wgz calls on native targets (webgpu.h, plus the two wgpu-native extensions
@@ -14,7 +14,13 @@ const object = @import("object.zig");
 const adapter_mod = @import("adapter.zig");
 const instance_mod = @import("instance.zig");
 const device_mod = @import("device.zig");
+const buffer_mod = @import("buffer.zig");
+const encoder_mod = @import("encoder.zig");
+const queue_mod = @import("queue.zig");
 
+const Buffer = buffer_mod.Buffer;
+const CommandEncoder = encoder_mod.CommandEncoder;
+const CommandBuffer = encoder_mod.CommandBuffer;
 const Instance = instance_mod.Instance;
 const Adapter = adapter_mod.Adapter;
 const Device = device_mod.Device;
@@ -47,7 +53,13 @@ test {
     _ = @import("errors.zig");
     _ = @import("events.zig");
     _ = @import("adapter.zig");
+    _ = @import("alloc.zig");
+    _ = @import("state.zig");
+    _ = @import("buffer.zig");
+    _ = @import("encoder.zig");
+    _ = @import("queue.zig");
     _ = @import("driver_tests.zig");
+    _ = @import("buffer_tests.zig");
 }
 
 test "stub message names the function" {
@@ -110,44 +122,45 @@ pub export fn wgpuBindGroupRelease(_: ?*c.struct_WGPUBindGroupImpl) callconv(.c)
     notImplemented("wgpuBindGroupRelease");
 }
 
-/// Stub: panics.
-pub export fn wgpuBufferDestroy(_: ?*c.struct_WGPUBufferImpl) callconv(.c) void {
-    notImplemented("wgpuBufferDestroy");
+/// Marks the buffer destroyed: a pending map aborts and the memory is freed once the GPU is done with it.
+pub export fn wgpuBufferDestroy(buffer: ?*c.struct_WGPUBufferImpl) callconv(.c) void {
+    object.cast(Buffer, buffer, "wgpuBufferDestroy").destroyNow();
 }
 
-/// Stub: panics.
-pub export fn wgpuBufferGetConstMappedRange(_: ?*c.struct_WGPUBufferImpl, _: usize, _: usize) callconv(.c) ?*const anyopaque {
-    notImplemented("wgpuBufferGetConstMappedRange");
+/// The mapped bytes at `offset`, or null when the buffer is not mapped there.
+pub export fn wgpuBufferGetConstMappedRange(buffer: ?*c.struct_WGPUBufferImpl, offset: usize, size: usize) callconv(.c) ?*const anyopaque {
+    return object.cast(Buffer, buffer, "wgpuBufferGetConstMappedRange").mappedRange(offset, size, false);
 }
 
-/// Stub: panics.
-pub export fn wgpuBufferGetMappedRange(_: ?*c.struct_WGPUBufferImpl, _: usize, _: usize) callconv(.c) ?*anyopaque {
-    notImplemented("wgpuBufferGetMappedRange");
+/// The writable mapped bytes at `offset`, or null (a read mapping is not writable).
+pub export fn wgpuBufferGetMappedRange(buffer: ?*c.struct_WGPUBufferImpl, offset: usize, size: usize) callconv(.c) ?*anyopaque {
+    return object.cast(Buffer, buffer, "wgpuBufferGetMappedRange").mappedRange(offset, size, true);
 }
 
-/// Stub: panics.
-pub export fn wgpuBufferGetSize(_: ?*c.struct_WGPUBufferImpl) callconv(.c) u64 {
-    notImplemented("wgpuBufferGetSize");
+/// The size the buffer was created with (also for an invalid buffer).
+pub export fn wgpuBufferGetSize(buffer: ?*c.struct_WGPUBufferImpl) callconv(.c) u64 {
+    return object.cast(Buffer, buffer, "wgpuBufferGetSize").size;
 }
 
-/// Stub: panics.
-pub export fn wgpuBufferMapAsync(_: ?*c.struct_WGPUBufferImpl, _: u64, _: usize, _: usize, _: c.struct_WGPUBufferMapCallbackInfo) callconv(.c) c.struct_WGPUFuture {
-    notImplemented("wgpuBufferMapAsync");
+/// Starts a map; the callback fires from `processEvents` or `poll`, never inside the call (except a failed start in
+/// `AllowSpontaneous` mode).
+pub export fn wgpuBufferMapAsync(buffer: ?*c.struct_WGPUBufferImpl, mode: u64, offset: usize, size: usize, callback: c.struct_WGPUBufferMapCallbackInfo) callconv(.c) c.struct_WGPUFuture {
+    return object.cast(Buffer, buffer, "wgpuBufferMapAsync").mapAsync(mode, offset, size, callback);
 }
 
-/// Stub: panics.
-pub export fn wgpuBufferRelease(_: ?*c.struct_WGPUBufferImpl) callconv(.c) void {
-    notImplemented("wgpuBufferRelease");
+/// Drops a reference; the last one aborts a pending map before the buffer is freed.
+pub export fn wgpuBufferRelease(buffer: ?*c.struct_WGPUBufferImpl) callconv(.c) void {
+    object.cast(Buffer, buffer, "wgpuBufferRelease").releasePublic();
 }
 
-/// Stub: panics.
-pub export fn wgpuBufferUnmap(_: ?*c.struct_WGPUBufferImpl) callconv(.c) void {
-    notImplemented("wgpuBufferUnmap");
+/// Ends a mapping, or aborts a pending map.
+pub export fn wgpuBufferUnmap(buffer: ?*c.struct_WGPUBufferImpl) callconv(.c) void {
+    object.cast(Buffer, buffer, "wgpuBufferUnmap").unmap();
 }
 
-/// Stub: panics.
-pub export fn wgpuCommandBufferRelease(_: ?*c.struct_WGPUCommandBufferImpl) callconv(.c) void {
-    notImplemented("wgpuCommandBufferRelease");
+/// Drops a reference to the command buffer.
+pub export fn wgpuCommandBufferRelease(command_buffer: ?*c.struct_WGPUCommandBufferImpl) callconv(.c) void {
+    object.release(object.cast(CommandBuffer, command_buffer, "wgpuCommandBufferRelease"));
 }
 
 /// Stub: panics.
@@ -160,9 +173,10 @@ pub export fn wgpuCommandEncoderBeginRenderPass(_: ?*c.struct_WGPUCommandEncoder
     notImplemented("wgpuCommandEncoderBeginRenderPass");
 }
 
-/// Stub: panics.
-pub export fn wgpuCommandEncoderCopyBufferToBuffer(_: ?*c.struct_WGPUCommandEncoderImpl, _: ?*c.struct_WGPUBufferImpl, _: u64, _: ?*c.struct_WGPUBufferImpl, _: u64, _: u64) callconv(.c) void {
-    notImplemented("wgpuCommandEncoderCopyBufferToBuffer");
+/// Records a buffer-to-buffer copy.
+pub export fn wgpuCommandEncoderCopyBufferToBuffer(encoder: ?*c.struct_WGPUCommandEncoderImpl, source: ?*c.struct_WGPUBufferImpl, source_offset: u64, destination: ?*c.struct_WGPUBufferImpl, destination_offset: u64, size: u64) callconv(.c) void {
+    const e = object.cast(CommandEncoder, encoder, "wgpuCommandEncoderCopyBufferToBuffer");
+    e.copyBufferToBuffer(object.cast(Buffer, source, "wgpuCommandEncoderCopyBufferToBuffer"), source_offset, object.cast(Buffer, destination, "wgpuCommandEncoderCopyBufferToBuffer"), destination_offset, size);
 }
 
 /// Stub: panics.
@@ -180,14 +194,15 @@ pub export fn wgpuCommandEncoderCopyTextureToTexture(_: ?*c.struct_WGPUCommandEn
     notImplemented("wgpuCommandEncoderCopyTextureToTexture");
 }
 
-/// Stub: panics.
-pub export fn wgpuCommandEncoderFinish(_: ?*c.struct_WGPUCommandEncoderImpl, _: [*c]const c.struct_WGPUCommandBufferDescriptor) callconv(.c) ?*c.struct_WGPUCommandBufferImpl {
-    notImplemented("wgpuCommandEncoderFinish");
+/// Ends the recording. An encoder that hit an error reports it here and returns an invalid command buffer.
+pub export fn wgpuCommandEncoderFinish(encoder: ?*c.struct_WGPUCommandEncoderImpl, _: [*c]const c.struct_WGPUCommandBufferDescriptor) callconv(.c) ?*c.struct_WGPUCommandBufferImpl {
+    const cb = object.cast(CommandEncoder, encoder, "wgpuCommandEncoderFinish").finish() catch return null;
+    return object.handleOf(?*c.struct_WGPUCommandBufferImpl, cb);
 }
 
-/// Stub: panics.
-pub export fn wgpuCommandEncoderRelease(_: ?*c.struct_WGPUCommandEncoderImpl) callconv(.c) void {
-    notImplemented("wgpuCommandEncoderRelease");
+/// Drops a reference to the encoder.
+pub export fn wgpuCommandEncoderRelease(encoder: ?*c.struct_WGPUCommandEncoderImpl) callconv(.c) void {
+    object.release(object.cast(CommandEncoder, encoder, "wgpuCommandEncoderRelease"));
 }
 
 /// Stub: panics.
@@ -246,14 +261,17 @@ pub export fn wgpuDeviceCreateBindGroupLayout(_: ?*c.struct_WGPUDeviceImpl, _: [
     notImplemented("wgpuDeviceCreateBindGroupLayout");
 }
 
-/// Stub: panics.
-pub export fn wgpuDeviceCreateBuffer(_: ?*c.struct_WGPUDeviceImpl, _: [*c]const c.struct_WGPUBufferDescriptor) callconv(.c) ?*c.struct_WGPUBufferImpl {
-    notImplemented("wgpuDeviceCreateBuffer");
+/// Creates a buffer. A descriptor that fails validation, or memory that cannot be had, gives an invalid buffer after an error.
+pub export fn wgpuDeviceCreateBuffer(device: ?*c.struct_WGPUDeviceImpl, descriptor: [*c]const c.struct_WGPUBufferDescriptor) callconv(.c) ?*c.struct_WGPUBufferImpl {
+    const d = object.cast(Device, device, "wgpuDeviceCreateBuffer");
+    const b = Buffer.create(d, descriptor) catch return null;
+    return object.handleOf(?*c.struct_WGPUBufferImpl, b);
 }
 
-/// Stub: panics.
-pub export fn wgpuDeviceCreateCommandEncoder(_: ?*c.struct_WGPUDeviceImpl, _: [*c]const c.struct_WGPUCommandEncoderDescriptor) callconv(.c) ?*c.struct_WGPUCommandEncoderImpl {
-    notImplemented("wgpuDeviceCreateCommandEncoder");
+/// Starts recording commands.
+pub export fn wgpuDeviceCreateCommandEncoder(device: ?*c.struct_WGPUDeviceImpl, _: [*c]const c.struct_WGPUCommandEncoderDescriptor) callconv(.c) ?*c.struct_WGPUCommandEncoderImpl {
+    const e = CommandEncoder.create(object.cast(Device, device, "wgpuDeviceCreateCommandEncoder")) catch return null;
+    return object.handleOf(?*c.struct_WGPUCommandEncoderImpl, e);
 }
 
 /// Stub: panics.
@@ -294,7 +312,7 @@ pub export fn wgpuDeviceCreateTexture(_: ?*c.struct_WGPUDeviceImpl, _: [*c]const
 /// The device's queue, with a device reference that `wgpuQueueRelease` drops.
 pub export fn wgpuDeviceGetQueue(device: ?*c.struct_WGPUDeviceImpl) callconv(.c) ?*c.struct_WGPUQueueImpl {
     const d = object.cast(Device, device, "wgpuDeviceGetQueue");
-    object.retain(d);
+    d.retainPublic();
     return object.handleOf(?*c.struct_WGPUQueueImpl, &d.queue);
 }
 
@@ -314,7 +332,7 @@ pub export fn wgpuDevicePoll(device: ?*c.struct_WGPUDeviceImpl, wait: u32, submi
 
 /// Drops a reference to the device.
 pub export fn wgpuDeviceRelease(device: ?*c.struct_WGPUDeviceImpl) callconv(.c) void {
-    object.release(object.cast(Device, device, "wgpuDeviceRelease"));
+    object.cast(Device, device, "wgpuDeviceRelease").releasePublic();
 }
 
 /// Stub: panics.
@@ -366,17 +384,27 @@ pub export fn wgpuQueueGetTimestampPeriod(queue: ?*c.struct_WGPUQueueImpl) callc
 
 /// Drops the device reference `wgpuDeviceGetQueue` took.
 pub export fn wgpuQueueRelease(queue: ?*c.struct_WGPUQueueImpl) callconv(.c) void {
-    object.release(object.cast(Queue, queue, "wgpuQueueRelease").device());
+    object.cast(Queue, queue, "wgpuQueueRelease").device().releasePublic();
 }
 
-/// Stub: panics.
-pub export fn wgpuQueueSubmit(_: ?*c.struct_WGPUQueueImpl, _: usize, _: [*c]const ?*c.struct_WGPUCommandBufferImpl) callconv(.c) void {
-    notImplemented("wgpuQueueSubmit");
+/// Submits finished command buffers, together with the pending writes.
+pub export fn wgpuQueueSubmit(queue: ?*c.struct_WGPUQueueImpl, count: usize, commands: [*c]const ?*c.struct_WGPUCommandBufferImpl) callconv(.c) void {
+    const d = object.cast(Queue, queue, "wgpuQueueSubmit").device();
+    var stack: [16]*CommandBuffer = undefined;
+    var heap: ?[]*CommandBuffer = null;
+    defer if (heap) |h| d.gpa().free(h);
+    const list: []*CommandBuffer = if (count <= stack.len) stack[0..count] else blk: {
+        heap = d.gpa().alloc(*CommandBuffer, count) catch return d.fail(.out_of_memory, "wgpuQueueSubmit", "out of memory", .{});
+        break :blk heap.?;
+    };
+    for (list, 0..) |*slot, i| slot.* = object.cast(CommandBuffer, commands[i], "wgpuQueueSubmit");
+    queue_mod.submit(d, list);
 }
 
-/// Stub: panics.
-pub export fn wgpuQueueWriteBuffer(_: ?*c.struct_WGPUQueueImpl, _: ?*c.struct_WGPUBufferImpl, _: u64, _: ?*const anyopaque, _: usize) callconv(.c) void {
-    notImplemented("wgpuQueueWriteBuffer");
+/// Copies `data` into the buffer through a staging buffer, ordered with the submissions around it.
+pub export fn wgpuQueueWriteBuffer(queue: ?*c.struct_WGPUQueueImpl, buffer: ?*c.struct_WGPUBufferImpl, offset: u64, data: ?*const anyopaque, size: usize) callconv(.c) void {
+    const bytes: []const u8 = if (size == 0) &.{} else @as([*]const u8, @ptrCast(data.?))[0..size];
+    queue_mod.writeBuffer(object.cast(Queue, queue, "wgpuQueueWriteBuffer").device(), object.cast(Buffer, buffer, "wgpuQueueWriteBuffer"), offset, bytes);
 }
 
 /// Stub: panics.
