@@ -3,6 +3,8 @@
 //! Called without arguments it checks `skips.zig` against the tests that exist, then runs every test that is not listed in its
 //! own child process (this exe with `--only <index>`), so a test that reaches an unimplemented port function aborts only its
 //! child and the parent reports it by name. Listed tests are skipped without running; the count is printed at the end.
+//! A test whose name declares a panic (`skips.expectedPanic`) passes only when its child dies with a panic whose message starts with it.
+//! `--no-skips` ignores the skip list (an exe of tests that are not the wgz suite, such as the port's own unit tests).
 //! `--list` prints the test names, `--try-skipped` also runs the listed tests (to find entries that can come off).
 //! `WGZ_TEST_WRAPPER` (space-separated words, e.g. `kcov <options> <dir>`) is put before every child's command, so a tool that
 //! cannot follow the exec of a child can wrap each one instead (`tools/coverage.sh` does this with kcov).
@@ -37,9 +39,14 @@ pub fn main(init: std.process.Init.Minimal) !void {
         for (tests) |t| try w.print("{s}\n", .{t.name});
         return w.flush();
     }
-    const try_skipped = args.len >= 2 and std.mem.eql(u8, args[1], "--try-skipped");
+    var try_skipped = false;
+    var no_skips = false;
+    for (args[1..]) |a| {
+        if (std.mem.eql(u8, a, "--try-skipped")) try_skipped = true;
+        if (std.mem.eql(u8, a, "--no-skips")) no_skips = true;
+    }
 
-    const all = try gpa.dupe(skips.Entry, skips.entries); // runtime, so an empty list indexes like any other
+    const all = try gpa.dupe(skips.Entry, if (no_skips) &.{} else skips.entries); // runtime, so an empty list indexes like any other
     const list = skips.forOs(all, builtin.target.os.tag, try gpa.alloc(skips.Entry, all.len));
     const names = try gpa.alloc([]const u8, tests.len);
     for (tests, names) |t, *n| n.* = t.name;
@@ -77,7 +84,16 @@ pub fn main(init: std.process.Init.Minimal) !void {
             .exited => |c| c,
             else => 255,
         };
-        if (code == 0) {
+        if (skips.expectedPanic(t.name)) |msg| {
+            if (code == exit_skip) {
+                self_skipped += 1;
+            } else if (code != 0 and diedWith(res.stderr, msg)) {
+                passed += 1;
+            } else {
+                failed += 1;
+                try w.print("FAIL \"{s}\" was declared to panic with \"{s}\" but {s}\n{s}\n", .{ t.name, msg, if (code == 0) "passed" else "died of something else:", if (code == 0) "" else res.stderr });
+            }
+        } else if (code == 0) {
             passed += 1;
             if (listed) |e| try w.print("\"{s}\" passes but is listed as skipped ({s})\n", .{ t.name, e.reason });
         } else if (listed != null) {
@@ -96,6 +112,16 @@ pub fn main(init: std.process.Init.Minimal) !void {
     try w.print("port: {d} passed, {d} failed, {d} tests skipped, see src/port/skips.zig ({d} more skipped themselves)\n", .{ passed, failed, skipped, self_skipped });
     try w.flush();
     if (failed != 0) std.process.exit(1);
+}
+
+/// Whether `stderr` has a panic line that starts with `msg` (a stack trace names the test, so the bare text would match it).
+fn diedWith(stderr: []const u8, msg: []const u8) bool {
+    var lines = std.mem.splitScalar(u8, stderr, '\n');
+    while (lines.next()) |line| {
+        const at = std.mem.find(u8, line, " panic: ") orelse continue;
+        if (std.mem.startsWith(u8, line[at + " panic: ".len ..], msg)) return true;
+    }
+    return false;
 }
 
 /// Runs one test in this process with a fresh testing allocator; returns the exit code for the parent.

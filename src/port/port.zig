@@ -48,6 +48,7 @@ test {
     _ = @import("events.zig");
     _ = @import("adapter.zig");
     _ = @import("driver_tests.zig");
+    _ = @import("panic_tests.zig");
 }
 
 test "stub message names the function" {

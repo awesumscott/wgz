@@ -1,10 +1,10 @@
 {
 	"coverage": {
-		"percent": 97.37,
-		"covered": 6034,
-		"total": 6197,
+		"percent": 97.41,
+		"covered": 6046,
+		"total": 6207,
 		"tests": {
-			"passed": 439,
+			"passed": 445,
 			"skipped": 29,
 			"failed": 0
 		},
@@ -25,8 +25,8 @@
 			"port/errors.zig": 100.0,
 			"port/events.zig": 100.0,
 			"port/fake_vk.zig": 100.0,
-			"port/instance.zig": 99.58,
-			"port/object.zig": 97.73,
+			"port/instance.zig": 100.0,
+			"port/object.zig": 98.86,
 			"port/port.zig": 26.17,
 			"port/skips.zig": 100.0,
 			"port/vk.zig": 100.0,

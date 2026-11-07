@@ -68,6 +68,18 @@ pub fn reachedPort(stderr: []const u8) ?[]const u8 {
     return name;
 }
 
+const panics_marker = ".test.panics \"";
+
+/// The message a test is declared to die with, or null for an ordinary test. A test declares it in its name, as
+/// `test "panics \"<message>\": what it checks"`: the runner then requires its child to die with a panic whose message starts with `<message>`, and
+/// fails the test if the child passes or dies of anything else.
+pub fn expectedPanic(test_name: []const u8) ?[]const u8 {
+    const at = std.mem.find(u8, test_name, panics_marker) orelse return null;
+    const rest = test_name[at + panics_marker.len ..];
+    const end = std.mem.find(u8, rest, "\": ") orelse return null;
+    return if (end == 0) null else rest[0..end];
+}
+
 /// Every test the port cannot run yet.
 pub const entries: []const Entry = &.{
     .{ .name = "gpu_tests.test.render a triangle to a texture and read pixels back", .reason = slice_c2 },
@@ -166,4 +178,11 @@ test "the checked-in list has reasons and no repeats" {
         try std.testing.expect(e.reason.len != 0);
         for (entries[0..i]) |earlier| try std.testing.expect(!std.mem.eql(u8, earlier.name, e.name));
     }
+}
+
+test "expectedPanic reads the message out of a panics test name" {
+    try std.testing.expectEqualStrings("wgz port: x: handle is null", expectedPanic("panic_tests.test.panics \"wgz port: x: handle is null\": a null handle").?);
+    try std.testing.expect(expectedPanic("panic_tests.test.a plain test") == null);
+    try std.testing.expect(expectedPanic("a.test.panics \"unterminated") == null);
+    try std.testing.expect(expectedPanic("a.test.panics \"\": empty message") == null);
 }
