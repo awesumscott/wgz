@@ -18,17 +18,19 @@ The back half of the port's build-time shader path (`zig-webgpu-port.md`, "Shade
 
 `src/port/wgsl/spirv/`, exported as `wgsl.spirv`. It lives under the `wgsl` module's root because Zig modules cannot import above their root directory, and the host tool, the wgz tests and the validation tests all reach it through `wgsl.zig`.
 
-- `spec.zig`: the subset of the SPIR-V grammar the emitter uses, written by hand: `Op`, `Capability`, `StorageClass`, `Decoration`, `BuiltIn`, `ExecutionModel`, `ExecutionMode`, `Dim`, `ImageFormat`, `ImageOperands` and the `GLSL.std.450` instruction numbers. A test checks every value against SPIRV-Headers' grammar JSON (fetched for the validation tests), so consumer builds never fetch SPIRV-Headers.
+- `spec.zig`: the subset of the SPIR-V grammar the emitter uses, written by hand: `Op`, `Capability`, `AddressingModel`, `MemoryModel`, `StorageClass`, `Decoration`, `BuiltIn`, `ExecutionModel`, `ExecutionMode`, `Dim`, `ImageFormat`, `ImageOperands` and the `GLSL.std.450` instruction numbers. Field names are the grammar's own spelling (an `Op` without its `Op` prefix; `Dim.@"2D"`; a name with aliases takes the primary one, `DemoteToHelperInvocation`). A test checks every name and value against SPIRV-Headers' `spirv.core.grammar.json` and `extinst.glsl.std.450.grammar.json`, read as data from the `spirv_grammar` module that wgz's own build generates from the lazy `spirv_headers` dependency (`vulkan-sdk-1.4.335.0`; slice 1 reuses the entry). Consumer builds never fetch SPIRV-Headers.
 - `builder.zig`: sections, ids and instruction encoding.
 - `emit.zig`: the IR walk.
-- `reflect.zig`: reflection from the IR (below).
+- `reflect.zig`: reflection from the IR (below), slice 7.
 - `reader.zig`: an instruction iterator over words, used by the unit tests to assert facts about the output.
+- `dis.zig`, `golden.zig`: a disassembler for the subset (opcode and enumerant names, `%N` ids) and the golden dumps built on it, `spirv/golden/*.spvasm` (one per lowering case, `lower_<name>`, and one per file of wgz's own shaders; a shader the emitter cannot write yet dumps as `; not yet emitted`). `zig build spirv-golden` is their only writer. They are the fallback of "Validating the output"; slice 1 may replace the disassembler with spirv-dis.
 
 ```zig
 pub const Options = struct { debug_names: bool = true };
 pub const Output = struct { words: []const u32, reflection: reflect.Reflection };
 /// `module` must pass `ir_verify`. Everything is allocated in `arena`.
 pub fn emit(arena: std.mem.Allocator, module: *const ir.Module, opts: Options) error{OutOfMemory}!Output;
+// As built by slice 2: `Output` has `words` only (reflection is slice 7) and `emit` also fails with `error.NotYetEmitted`, see "Slices".
 ```
 
 The emitter trusts the verifier's invariants and has no error path for bad IR. Its switches over IR and pool types are exhaustive, so a new IR construct is a compile error here.
@@ -200,7 +202,10 @@ Texel formats map to `ImageFormat` through an exhaustive switch over the front e
   - `r16*`: `R16ui` `R16i` `R16f`
   - `rg16*`: `Rg16ui` `Rg16i` `Rg16f`
   - `rgb10a2uint` `Rgb10a2ui`, `rgb10a2unorm` `Rgb10A2`, `rg11b10ufloat` `R11fG11fB10f`
+- `r16unorm` `R16`, `r16snorm` `R16Snorm`, `rg16unorm` `Rg16`, `rg16snorm` `Rg16Snorm`, `rgba16unorm` `Rgba16`, `rgba16snorm` `Rgba16Snorm` add `StorageImageExtendedFormats` too (the front end accepts them behind the tier1 feature; slice 2 added them so the switch is exhaustive over its formats, and a test pins that).
 - `bgra8unorm` (write-only) is `Unknown` plus `StorageImageWriteWithoutFormat`.
+
+The image and `sampler` types and the handle globals are slice 2's (they are globals); slice 5 adds the instructions.
 
 ### Capabilities and extensions
 
@@ -378,10 +383,12 @@ Fallback, if the library cannot be built with Zig 0.17's clang on the Linux host
 
 wgz's default build can consume emitted SPIR-V today (see the measured facts), which gives three oracles before Vulkan slice b exists.
 
-- `spirv_naga_tests.zig`, in the wgz test module from slice 2 on, checks naga's acceptance:
+- `src/spirv_naga_tests.zig` (not under `src/port/wgsl/`: a file there that imports `gpu.zig` breaks the host `wgsl` module, whose root is `wgsl.zig`, because the compiler resolves a file import's module path before analysis), in the wgz test module from slice 2 on, checks naga's acceptance:
   - Every accept case is compiled, emitted and passed through `c.wgpuDeviceCreateShaderModule` with a `WGPUShaderSourceSPIRV` on the headless device. A captured error fails the test.
   - Modules containing `discard` are expected to fail with naga's unsupported-extension error. That assertion turns red when a wgpu-native bump adds the extension.
-  - Any other naga rejection of a module spirv-val accepts is listed in the test with the reason, never worked around in the emitter.
+  - Any other naga rejection of a module spirv-val accepts is listed in the test with the reason, never worked around in the emitter. The test also asserts that naga still refuses it. Slice 2 found one: `SampleMask`, in either direction (naga's validator wants its own `u32` built-in type for an input; its SPIR-V front end keeps the array's zero initializer on an output it retyped), so `interface/accept_all_builtins` is listed and a shader that uses `sample_mask` cannot take the naga route.
+  - A second finding: naga refuses the `OpConstantNull` initializer of a `Workgroup` variable ("Initializer can't be used with address space WorkGroup"), which Vulkan needs for WGSL's zero-initialized workgroup memory. The emitter keeps it, since the port is the product, so a module that reaches a workgroup variable cannot take the naga route either; the accept cases that declare one never reach it from an entry point today, and a test pins the refusal. The differential suite (slice 6/7) and the execution harness therefore cannot run `sample_mask` or workgroup-memory shaders through our SPIR-V on wgpu-native; wgz's own shaders use neither, and slice 7 decides whether a `Options` switch that omits the initializer (naga leaves such memory uninitialized) is worth having for A2's.
+  - Until spirv-val is built (slice 1), the hook for its verdict is `Rig.check`, which today returns naga's alone.
   - It skips itself when `gpu.impl == .port`.
 - The execution harness, `src/port/wgsl/spirv/exec_tests.zig` (slice 3):
   - The IR interpreter moves from `ir_interp_tests.zig` to `ir_interp.zig`, so the harness can call it.
@@ -413,6 +420,7 @@ Each slice lands with its tests written first, and with `zig build test`, `test 
    - `param`, `global_ptr`, `local_ptr`, `load`, `store`, `access`/`access_const` on pointers, `call`, `return`;
    - entry-point wrappers with all builtins, interpolation, `Invariant`, `sample_mask` and struct flattening; execution modes; the capabilities these need.
    - Also `spirv_naga_tests.zig`.
+   - As built: the handle globals and their image types (slice 5 has only the instructions left), `dis.zig` and the goldens (the fallback above), and `NotYetEmitted` for every operation outside the list. Of the accept cases, 131 modules emit and pass naga, 41 stop at `NotYetEmitted`, 5 are excluded for `discard` and 1 is a listed naga refusal (the numbers are printed by the test).
    - Unit tests (via `reader.zig`):
      - a struct used both as a uniform root and as a function value yields a `block` and a `plain` struct;
      - `Offset` and `MatrixStride 8` on a `mat2x2` member;

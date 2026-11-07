@@ -224,6 +224,24 @@ fn sourceHeaders(b: *std.Build) !std.Build.LazyPath {
     return files.getDirectory();
 }
 
+/// The `spirv_grammar` module: `core` and `glsl` are the text of SPIRV-Headers' `spirv.core.grammar.json` and
+/// `extinst.glsl.std.450.grammar.json` (pinned lazy dependency `spirv_headers`, read as data only), for the grammar test of
+/// `src/port/wgsl/spirv/spec.zig`.
+fn spirvGrammar(b: *std.Build) !*std.Build.Module {
+    if (spirv_grammar_cache) |m| return m;
+    const headers = try b.dependencyLazy("spirv_headers", .{});
+    const files = b.addWriteFiles();
+    _ = files.addCopyFile(headers.path("include/spirv/unified1/spirv.core.grammar.json"), "core.json");
+    _ = files.addCopyFile(headers.path("include/spirv/unified1/extinst.glsl.std.450.grammar.json"), "glsl.json");
+    const root = files.add("grammar.zig", "pub const core = @embedFile(\"core.json\");\npub const glsl = @embedFile(\"glsl.json\");\n");
+    const m = b.createModule(.{ .root_source_file = root });
+    spirv_grammar_cache = m;
+    return m;
+}
+
+/// Set by the first `spirvGrammar` call, like `wgsl_cases_cache`.
+var spirv_grammar_cache: ?*std.Build.Module = null;
+
 /// webgpu.h plus wgpu.h translated from the source header packages (a native target), for the port.
 fn translateWebgpu(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, ndk: []const u8) !*std.Build.Module {
     const tc = webgpuTranslator(b, target, optimize, ndk);
@@ -314,6 +332,8 @@ pub fn createWgz(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.
     });
     // The front end's case runner (src/port/wgsl/case_tests.zig) is part of this module's tests; dependents have no such tests.
     if (b.pkg_hash.len == 0) m.addImport("wgsl_cases", (try wgslCases(b)).module);
+    // Likewise the SPIR-V grammar the emitter's `spec.zig` is checked against (SPIRV-Headers, read as data).
+    if (b.pkg_hash.len == 0) m.addImport("spirv_grammar", try spirvGrammar(b));
     if (is_port) {
         // The port exports every wgpu* symbol wgz calls (a missing one is a link error); wgz.zig imports it, so it is one
         // compilation with the tests and shares the fault module and `builtin.is_test`.
@@ -663,6 +683,13 @@ fn addWgsl(b: *std.Build, test_step: *std.Build.Step, target: std.Build.Resolved
     run_golden.setCwd(b.path("."));
     run_golden.has_side_effects = true;
     b.step("wgsl-golden", "Rewrite the WGSL IR goldens (src/port/wgsl/golden/*.ir, cases/lower/*.ir); review the diff, then commit").dependOn(&run_golden.step);
+
+    // The SPIR-V goldens, likewise.
+    const spirv_golden_exe = b.addExecutable(.{ .name = "spirv_golden", .root_module = hostTool(b, "tools/spirv_golden.zig", &.{wgsl_import}) });
+    const run_spirv_golden = b.addRunArtifact(spirv_golden_exe);
+    run_spirv_golden.setCwd(b.path("."));
+    run_spirv_golden.has_side_effects = true;
+    b.step("spirv-golden", "Rewrite the SPIR-V goldens (src/port/wgsl/spirv/golden/*.spvasm); review the diff, then commit").dependOn(&run_spirv_golden.step);
 
     const run_check = b.addRunArtifact(check_exe);
     run_check.setCwd(b.path("."));

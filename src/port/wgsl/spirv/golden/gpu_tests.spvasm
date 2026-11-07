@@ -1,0 +1,16 @@
+=== shader 0 ===
+; not yet emitted
+=== shader 1 ===
+; not yet emitted
+=== shader 2 ===
+; not yet emitted
+=== shader 3 ===
+shader:1:51: error: unresolved texel format 'x'
+@group(0) @binding(0) var out: texture_storage_2d<x, write>;
+                                                  ^
+=== shader 4 ===
+; not yet emitted
+=== shader 5 ===
+; not yet emitted
+=== shader 6 ===
+; not yet emitted

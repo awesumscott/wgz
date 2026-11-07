@@ -1,0 +1,50 @@
+//! `spirv-golden`: rewrites the SPIR-V goldens (`zig build spirv-golden`, run from the repository root). The golden test compares
+//! against them and never writes; this explicit step is the only writer. Review the diff before committing it.
+//!
+//! It writes `src/port/wgsl/spirv/golden/<name>.spvasm` for each of wgz's own shader files (`wgsl.golden.sources`) and
+//! `lower_<name>.spvasm` for each synthetic lowering case.
+const std = @import("std");
+const wgsl = @import("wgsl");
+
+const golden_dir = "src/port/wgsl/spirv/golden";
+const lower_dir = "src/port/wgsl/cases/lower";
+
+fn writeAll(gpa: std.mem.Allocator, io: std.Io, w: *std.Io.Writer) !void {
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(io, golden_dir);
+    for (wgsl.golden.sources) |s| {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const text = try cwd.readFileAlloc(io, s.path, a, .unlimited);
+        const shaders = try wgsl.golden.shadersOf(a, s.kind, text);
+        const dump = try wgsl.spirv.golden.dumpAll(a, shaders);
+        const path = try std.fmt.allocPrint(a, "{s}/{s}.spvasm", .{ golden_dir, s.name });
+        try cwd.writeFile(io, .{ .sub_path = path, .data = dump });
+        try w.print("{s}: {d} shaders\n", .{ path, shaders.len });
+    }
+    var dir = try cwd.openDir(io, lower_dir, .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".wgsl")) continue;
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const text = try dir.readFileAlloc(io, entry.name, a, .unlimited);
+        var out: std.Io.Writer.Allocating = .init(a);
+        const stem = entry.name[0 .. entry.name.len - ".wgsl".len];
+        try wgsl.spirv.golden.dump(a, &out.writer, stem, text);
+        const path = try std.fmt.allocPrint(a, "{s}/lower_{s}.spvasm", .{ golden_dir, stem });
+        try cwd.writeFile(io, .{ .sub_path = path, .data = out.written() });
+        try w.print("{s}\n", .{path});
+    }
+}
+
+/// Entry point.
+pub fn main(init: std.process.Init) !void {
+    var out: std.Io.Writer.Allocating = .init(init.gpa);
+    defer out.deinit();
+    try writeAll(init.gpa, init.io, &out.writer);
+    try std.Io.File.stdout().writeStreamingAll(init.io, out.written());
+}
