@@ -5,9 +5,9 @@
 //! What is checked here: type expressions (alias and template spellings, template arguments, array counts), struct
 //! declarations, `const`/`let`/`var` declarations and their initializers, and every expression: literals, names,
 //! operators, constructors and conversions, member access and swizzles, indexing, `&` and `*`. Statements are walked so
-//! that the expressions in them are typed; their own rules (assignment, conditions, `return`, calls, ...) belong to the
-//! statements slice. A call to a built-in or user function has type `unknown` (see `types.zig`) until the slices that check
-//! calls land.
+//! that the expressions in them are typed; their own rules (assignment, conditions, `return`, ...) belong to the statements
+//! slice. A call to a built-in function is resolved against `builtins.resolveCall`, its arguments converted and, when they
+//! are all constant, evaluated; a call to a user function has type `unknown` (see `types.zig`) until that slice lands.
 //!
 //! The side tables in `Checked`:
 //! - `node_types[n]`: the type of expression node `n` as written: a name that refers to a `var` has a `ref` type, an
@@ -155,6 +155,11 @@ const Checker = struct {
     depth: u32 = 0,
     /// Whether the declaration being checked is at module scope (naga cannot fold some constants there).
     module_scope: bool = false,
+    /// The first call, since the enclosing constant-expression context began, that naga cannot evaluate as a constant
+    /// (`builtins.Fn.nagaCannotFold`) though all its arguments are constants.
+    naga_gap: ?Index = null,
+    /// The call node that is a whole statement (its value, if any, is discarded).
+    stmt_call: Index = ast.none,
 
     // ---- diagnostics and spans ----
 
@@ -276,6 +281,12 @@ const Checker = struct {
     fn typeExpr(c: *Checker, node: Index) Error!TypeId {
         try c.enter(node);
         defer c.depth -= 1;
+        if (c.tree.tag(node) != .ident) {
+            // A template argument that is a value, not a type: `vec3<1>`.
+            const info = try c.expr(node);
+            if (info.ty == .unknown) return c.failAt(node, "cannot use value as type", .{});
+            return c.failAt(node, "cannot use value of type '{s}' as type", .{try c.typeName(c.pool.loaded(info.ty))});
+        }
         const spec = try c.specOf(node);
         const ty = try c.complete(spec) orelse {
             const after = c.endToken(node) + 1;
@@ -380,8 +391,8 @@ const Checker = struct {
 
     /// The count of `array<T, count>`: a constant `i32` or `u32` expression greater than zero.
     fn arrayCount(c: *Checker, node: Index) Error!u32 {
-        var info = try c.expr(node);
-        if (info.ty == .unknown) return c.failSpan(c.nodeSpan(node), try diag.unsupportedMessage(c.gpa, "built-in function call in an array count"));
+        var info = try c.constExpr(node);
+        if (info.ty == .unknown) return c.failSpan(c.nodeSpan(node), try diag.unsupportedMessage(c.gpa, "user function call in an array count"));
         info = try c.concretize(node, info);
         if (info.ty != .i32 and info.ty != .u32) {
             return c.failAt(node, "array count must evaluate to an integer expression, but is type '{s}'", .{try c.typeName(info.ty)});
@@ -404,6 +415,21 @@ const Checker = struct {
         const info = try c.exprInner(node);
         try c.record(node, info);
         return info;
+    }
+
+    /// `expr` for an expression that must be a constant: a call naga cannot fold inside it is an error.
+    fn constExpr(c: *Checker, node: Index) Error!Info {
+        const outer = c.naga_gap;
+        c.naga_gap = null;
+        const info = try c.expr(node);
+        if (c.naga_gap) |gap| return c.nagaGapError(gap);
+        c.naga_gap = outer;
+        return info;
+    }
+
+    fn nagaGapError(c: *Checker, call_node: Index) Error {
+        const name = c.tree.tokenText(c.tree.mainToken(c.tree.data(call_node).lhs));
+        return c.failAt(call_node, "built-in function '{s}' is not supported in a const-expression", .{name});
     }
 
     fn exprInner(c: *Checker, node: Index) Error!Info {
@@ -432,6 +458,7 @@ const Checker = struct {
 
     fn identifier(c: *Checker, node: Index) Error!Info {
         const decl = c.res.refs[node].?.decl;
+        if (c.templateArgs(node).len != 0) return c.failAt(node, "variable '{s}' does not take template arguments", .{c.tree.tokenText(c.tree.mainToken(node))});
         const ty = c.node_types[decl];
         if (ty == .invalid) return unknown;
         return .{ .ty = ty, .value = c.values.get(decl) };
@@ -699,11 +726,32 @@ const Checker = struct {
         const d = c.tree.data(node);
         const callee = d.lhs;
         const arg_nodes = c.tree.rangeAt(d.rhs);
+        if (c.res.refs[callee].? == .decl and c.tree.tag(c.res.refs[callee].?.decl) == .fn_decl and c.templateArgs(callee).len != 0) {
+            return c.failAt(callee, "function '{s}' does not take template arguments", .{c.tree.tokenText(c.tree.mainToken(callee))});
+        }
         const args = try c.gpa.alloc(Info, arg_nodes.len);
+        const gaps = try c.gpa.alloc(?Index, arg_nodes.len);
         var any_unknown = false;
-        for (arg_nodes, args) |a, *out| {
+        for (arg_nodes, args, gaps) |a, *out, *gap| {
+            const outer = c.naga_gap;
+            c.naga_gap = null;
             out.* = try c.load(a, try c.expr(a));
+            gap.* = c.naga_gap;
+            c.naga_gap = outer orelse gap.*;
             if (out.ty == .unknown) any_unknown = true;
+        }
+        switch (c.res.refs[callee].?) {
+            .predeclared => |p| if (p.entry().kind == .function) {
+                if (any_unknown) return unknown;
+                const f = builtins.Fn.byName(p.entry().name).?;
+                if (c.templateArgs(callee).len != 0) {
+                    const written = c.tree.tokens[c.startToken(callee)];
+                    const close = c.tree.tokens[c.endToken(callee)];
+                    return c.failAt(node, "no matching call to '{s}({s})'", .{ c.tree.text[written.start .. close.start + close.len], try c.argList(args) });
+                }
+                return c.builtinCall(node, f, arg_nodes, args, gaps);
+            },
+            .decl => {},
         }
         const is_type = switch (c.res.refs[callee].?) {
             .decl => |dn| c.tree.tag(dn) == .struct_decl,
@@ -753,6 +801,61 @@ const Checker = struct {
         return out;
     }
 
+    /// A call of a built-in function: resolves the overload, converts the arguments, checks the texture offset and
+    /// evaluates the call when all its arguments are constants. `gaps` holds, per argument, a call inside it that naga
+    /// cannot fold.
+    fn builtinCall(c: *Checker, node: Index, f: builtins.Fn, arg_nodes: []const u32, args: []const Info, gaps: []const ?Index) Error!Info {
+        const arg_types = try c.gpa.alloc(TypeId, args.len);
+        for (args, arg_types) |a, *t| t.* = a.ty;
+        var resolved = try builtins.resolveCall(&c.pool, f, arg_types) orelse
+            return c.failAt(node, "no matching call to '{s}({s})'", .{ f.text(), try c.argList(args) });
+        if (f == .select and args[2].value == null and c.pool.isAbstract(resolved.result.?)) {
+            // The selected values are only constants if the condition is: otherwise they become concrete.
+            const concrete = try c.pool.concretize(resolved.result.?);
+            resolved.result = concrete;
+            resolved.params[0] = concrete;
+            resolved.params[1] = concrete;
+        }
+        const is_stmt = c.stmt_call == node;
+        if (resolved.result == null and !is_stmt) return c.failAt(node, "builtin function '{s}' does not return a value", .{f.text()});
+        if (resolved.result != null and f.mustUse() and is_stmt) return c.failAt(node, "ignoring return value of builtin '{s}'", .{f.text()});
+        const params = resolved.paramTypes();
+        const converted = try c.gpa.alloc(Info, args.len);
+        for (arg_nodes, args, params, converted) |a, info, want, *out| out.* = try c.convertTo(a, info, want);
+        if (f == .textureSample or f == .textureSampleLevel) {
+            const offset_at: usize = if (f == .textureSample) 3 else 4;
+            if (args.len > offset_at) try c.checkOffset(f, arg_nodes[offset_at], converted[offset_at], gaps[offset_at]);
+        }
+        var out: Info = .{ .ty = resolved.result orelse .invalid };
+        if (!f.isConst()) return out;
+        const values = try c.gpa.alloc(Value, args.len);
+        for (converted, values) |info, *v| v.* = info.value orelse return out;
+        var ctx: consteval.Ctx = .{ .gpa = c.gpa };
+        out.value = consteval.call(&ctx, f, values) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.ConstEval => return c.failSpan(c.nodeSpan(node), ctx.message),
+        };
+        if (f.nagaCannotFold()) {
+            // naga cannot concretize the abstract result of `mix` and `smoothstep` at runtime, but it can that of `reflect`.
+            if (f != .reflect and c.pool.isAbstract(out.ty)) return c.nagaGapError(node);
+            if (c.naga_gap == null) c.naga_gap = node;
+        }
+        return out;
+    }
+
+    /// The `offset` argument of a texture sample: a constant `vec2<i32>` with every component in [-8, 7].
+    fn checkOffset(c: *Checker, f: builtins.Fn, node: Index, offset: Info, gap: ?Index) Error!void {
+        const v = offset.value orelse
+            return c.failAt(node, "the 'offset' argument of '{s}' must be a const-expression", .{f.text()});
+        if (gap) |g| return c.nagaGapError(g);
+        for (0..v.count()) |i| {
+            const x = v.at(@intCast(i)).i32;
+            if (x < -8 or x > 7) {
+                return c.failAt(node, "each component of the offset argument must be at least -8 and at most 7. offset component {d} is {d}", .{ i, x });
+            }
+        }
+    }
+
     fn argList(c: *Checker, args: []const Info) Allocator.Error![]const u8 {
         var out: std.ArrayList(u8) = .empty;
         for (args, 0..) |a, i| {
@@ -791,11 +894,43 @@ const Checker = struct {
         return c.tree.tokens[if (named) c.nameToken(node) else c.tree.mainToken(node)].span();
     }
 
+    /// The first expression, children before parents and left to right, that is not a constant: where Tint reports a
+    /// non-constant `const` initializer.
+    fn firstRuntime(c: *Checker, root: Index) Allocator.Error!Index {
+        const Item = struct { node: Index, visited: bool };
+        var stack: std.ArrayList(Item) = .empty;
+        try stack.append(c.gpa, .{ .node = root, .visited = false });
+        // The root is the last node visited, and it has no value, so the loop returns before the stack runs out.
+        while (true) {
+            const item = stack.pop().?;
+            if (item.visited) {
+                if (!c.values.contains(item.node)) return item.node;
+                continue;
+            }
+            try stack.append(c.gpa, .{ .node = item.node, .visited = true });
+            const d = c.tree.data(item.node);
+            switch (c.tree.tag(item.node)) {
+                .binary, .index => {
+                    try stack.append(c.gpa, .{ .node = d.rhs, .visited = false });
+                    try stack.append(c.gpa, .{ .node = d.lhs, .visited = false });
+                },
+                .unary, .paren, .member => try stack.append(c.gpa, .{ .node = d.lhs, .visited = false }),
+                .call => {
+                    const args = c.tree.rangeAt(d.rhs);
+                    var i = args.len;
+                    while (i > 0) : (i -= 1) try stack.append(c.gpa, .{ .node = args[i - 1], .visited = false });
+                },
+                else => {}, // a literal or a name
+            }
+        }
+    }
+
     /// Converts the initializer of a declaration to the declared type, or to its own (concretized, for `let` and `var`).
     fn initialize(c: *Checker, decl: Index, word: []const u8, declared: ?TypeId, init_node: Index) Error!Info {
-        const init = try c.load(init_node, try c.expr(init_node));
+        const const_required = std.mem.eql(u8, word, "const") or (c.module_scope and std.mem.eql(u8, word, "var"));
+        const init = try c.load(init_node, if (const_required) try c.constExpr(init_node) else try c.expr(init_node));
         if (std.mem.eql(u8, word, "const") and init.value == null and init.ty != .unknown) {
-            return c.failAt(init_node, "const initializer requires a const-expression, but expression is a runtime-expression", .{});
+            return c.failAt(try c.firstRuntime(init_node), "const initializer requires a const-expression, but expression is a runtime-expression", .{});
         }
         const target = declared orelse if (std.mem.eql(u8, word, "const")) init.ty else try c.pool.concretize(init.ty);
         if (init.ty == .unknown or target == .unknown) return .{ .ty = if (declared != null) target else .unknown };
@@ -846,7 +981,7 @@ const Checker = struct {
             const name = c.tree.tokenText(c.tree.mainToken(a));
             if (std.mem.eql(u8, name, "builtin") or std.mem.eql(u8, name, "interpolate")) continue;
             const d = c.tree.data(a);
-            for (c.tree.list(d.lhs, d.rhs)) |arg| _ = try c.expr(arg);
+            for (c.tree.list(d.lhs, d.rhs)) |arg| _ = try c.constExpr(arg);
         }
     }
 
@@ -967,7 +1102,11 @@ const Checker = struct {
                 _ = try c.expr(d.lhs);
                 _ = try c.expr(d.rhs);
             },
-            .phony_assign, .increment, .decrement, .call_stmt => _ = try c.expr(d.lhs),
+            .call_stmt => {
+                c.stmt_call = d.lhs;
+                _ = try c.expr(d.lhs);
+            },
+            .phony_assign, .increment, .decrement => _ = try c.expr(d.lhs),
             else => {}, // break, continue, discard, empty
         }
     }
@@ -1030,8 +1169,13 @@ test "an allocation failure at any point is reported and nothing leaks" {
         \\const V = vec3(1, 2.5, 3) * 2 + vec3f(-1);
         \\const M = mat2x2(1, 2, 3, 4) * vec2(1, 1);
         \\const N = -vec2(1.5) + f32(K) + f32(S(1, array(vec2i(), vec2i(1, 2))).b[1].y) + array<f32, K>()[2];
+        \\const B = max(vec3f(1), abs(V)) + cross(V, V) + vec3f(dot(V, V), length(V), sqrt(2.0)) + select(V, V, true) + vec3f(pow(2.0, 3.0));
         \\var<private> g: S;
+        \\@group(0) @binding(0) var tex: texture_2d<f32>;
+        \\@group(0) @binding(1) var smp: sampler;
+        \\@group(0) @binding(2) var<storage> rt: array<u32>;
         \\fn f(i: u32, p: mat3x3f) -> f32 {
+        \\  let sample = textureSampleLevel(tex, smp, vec2f(0), 1.0, vec2(1, -1)) + vec4f(f32(arrayLength(&rt)));
         \\  var v = vec4f(V, 1);
         \\  let q = &v;
         \\  v.xy = vec2f(1.0);
@@ -1098,4 +1242,139 @@ test "a texture constructor without its template is reported after the name" {
     const d = checked.diagnostic.?;
     try std.testing.expectEqualStrings("expected '<' for 'texture_2d'", d.message);
     try std.testing.expectEqual(@as(u32, 27), d.span.start);
+}
+
+const Parsed = struct { tree: ast.Ast, checked: Checked };
+
+/// Parses, resolves and types `text` with one arena; the tests look nodes up in the tree.
+fn checkTree(arena: Allocator, text: []const u8) !Parsed {
+    const parsed = try parser.parse(arena, text);
+    try std.testing.expect(parsed.diagnostic == null);
+    const lits = try scanLiterals(arena, parsed.ast);
+    const res = try resolve.resolve(arena, parsed.ast);
+    try std.testing.expect(res.diagnostic == null);
+    const checked = try check(arena, parsed.ast, res, lits);
+    try std.testing.expect(checked.diagnostic == null);
+    return .{ .tree = parsed.ast, .checked = checked };
+}
+
+/// The `n`-th call node (in node order) whose callee is `name`.
+fn callNamed(tree: ast.Ast, name: []const u8, n: usize) Index {
+    var seen: usize = 0;
+    const found: ?Index = for (tree.nodes.items(.tag), 0..) |tag, i| {
+        if (tag != .call) continue;
+        const callee: Index = tree.data(@intCast(i)).lhs;
+        if (!std.mem.eql(u8, tree.tokenText(tree.mainToken(callee)), name)) continue;
+        if (seen == n) break @intCast(i);
+        seen += 1;
+    } else null;
+    return found.?;
+}
+
+fn argNode(tree: ast.Ast, call: Index, k: usize) Index {
+    return tree.rangeAt(tree.data(call).rhs)[k];
+}
+
+test "a built-in call is typed from its overload, its arguments are converted and constants are folded" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const p = try checkTree(arena.allocator(),
+        \\const a = max(1, 2u);
+        \\const b = clamp(vec2(5.0, -1.0), vec2f(0), vec2(1));
+        \\const c = length(vec2f(3, 4));
+        \\fn f(x: u32) { let d = max(x, 3); }
+    );
+    const ty = p.checked.node_types;
+    const max0 = callNamed(p.tree, "max", 0);
+    try std.testing.expectEqual(TypeId.u32, ty[max0]);
+    try std.testing.expect(p.checked.values.get(max0).?.eql(.{ .u32 = 2 }));
+    const one = p.checked.adjusted.get(argNode(p.tree, max0, 0)).?;
+    try std.testing.expectEqual(TypeId.u32, one.ty);
+    try std.testing.expect(one.value.?.eql(.{ .u32 = 1 }));
+    // The argument that already has the parameter type is left alone.
+    try std.testing.expect(p.checked.adjusted.get(argNode(p.tree, max0, 1)) == null);
+
+    const clamp0 = callNamed(p.tree, "clamp", 0);
+    var pool = p.checked.pool;
+    try std.testing.expectEqual(try pool.vec(2, .f32), ty[clamp0]);
+    const folded = p.checked.values.get(clamp0).?;
+    try std.testing.expect(folded.at(0).eql(.{ .f32 = 1 }) and folded.at(1).eql(.{ .f32 = 0 }));
+    try std.testing.expect(p.checked.values.get(callNamed(p.tree, "length", 0)).?.eql(.{ .f32 = 5 }));
+
+    // With a runtime argument the call has a type and no value.
+    const max1 = callNamed(p.tree, "max", 1);
+    try std.testing.expectEqual(TypeId.u32, ty[max1]);
+    try std.testing.expect(!p.checked.values.contains(max1));
+}
+
+test "select with abstract values and a runtime condition produces concrete values" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const p = try checkTree(arena.allocator(),
+        \\const k = select(1.5, 2.5, true);
+        \\fn f(x: u32) { let a = select(1, 2, x > 1u); }
+    );
+    try std.testing.expectEqual(TypeId.abstract_float, p.checked.node_types[callNamed(p.tree, "select", 0)]);
+    try std.testing.expect(p.checked.values.get(callNamed(p.tree, "select", 0)).?.eql(.{ .abstract_float = 2.5 }));
+    const runtime = callNamed(p.tree, "select", 1);
+    try std.testing.expectEqual(TypeId.i32, p.checked.node_types[runtime]);
+    try std.testing.expect(!p.checked.values.contains(runtime));
+    try std.testing.expectEqual(TypeId.i32, p.checked.adjusted.get(argNode(p.tree, runtime, 0)).?.ty);
+}
+
+test "texture calls convert their arguments and have the texel type" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const p = try checkTree(arena.allocator(),
+        \\@group(0) @binding(0) var t: texture_2d<f32>;
+        \\@group(0) @binding(1) var s: sampler;
+        \\@group(0) @binding(2) var w: texture_storage_2d<rgba8unorm, write>;
+        \\fn f() {
+        \\  let a = textureSampleLevel(t, s, vec2f(0), 1, vec2(1, -1));
+        \\  textureStore(w, vec2(1, 2), vec4(1));
+        \\}
+    );
+    var pool = p.checked.pool;
+    const sample = callNamed(p.tree, "textureSampleLevel", 0);
+    try std.testing.expectEqual(try pool.vec(4, .f32), p.checked.node_types[sample]);
+    try std.testing.expectEqual(TypeId.f32, p.checked.adjusted.get(argNode(p.tree, sample, 3)).?.ty);
+    const offset = p.checked.adjusted.get(argNode(p.tree, sample, 4)).?;
+    try std.testing.expectEqual(try pool.vec(2, .i32), offset.ty);
+    try std.testing.expect(offset.value.?.at(1).eql(.{ .i32 = -1 }));
+    // The load rule gives the handle variables their texture and sampler types.
+    try std.testing.expectEqual(try pool.textureSampled(.f32), p.checked.adjusted.get(argNode(p.tree, sample, 0)).?.ty);
+    const store = callNamed(p.tree, "textureStore", 0);
+    try std.testing.expectEqual(TypeId.invalid, p.checked.node_types[store]);
+    try std.testing.expectEqual(try pool.vec(2, .i32), p.checked.adjusted.get(argNode(p.tree, store, 1)).?.ty);
+    try std.testing.expectEqual(try pool.vec(4, .f32), p.checked.adjusted.get(argNode(p.tree, store, 2)).?.ty);
+}
+
+test "a user function call keeps the unknown type and stays acceptable to built-ins" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const p = try checkTree(arena.allocator(),
+        \\fn g() -> f32 { return 1; }
+        \\fn f() { let a = max(g(), 1.0); let b = sin(g()) + 1; }
+    );
+    try std.testing.expectEqual(TypeId.unknown, p.checked.node_types[callNamed(p.tree, "max", 0)]);
+    try std.testing.expectEqual(TypeId.unknown, p.checked.node_types[callNamed(p.tree, "sin", 0)]);
+}
+
+test "a template argument that is a value is not a type" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const checked = try checkWith(arena.allocator(), arena.allocator(), "const a = vec3<1 + 2>(); ");
+    try std.testing.expectEqualStrings("cannot use value of type 'abstract-int' as type", checked.diagnostic.?.message);
+    try std.testing.expectEqual(@as(u32, 15), checked.diagnostic.?.span.start);
+    const unknown_arg = try checkWith(arena.allocator(), arena.allocator(), "fn g() -> f32 { return 1; } fn f() { let a = vec3<1 + g()>(); }");
+    try std.testing.expectEqualStrings("cannot use value as type", unknown_arg.diagnostic.?.message);
+}
+
+test "the first non-constant sub-expression is where a const initializer fails" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const text = "fn f(x: f32) { const a = max(1.0, sqrt(abs(x))); }";
+    const checked = try checkWith(arena.allocator(), arena.allocator(), text);
+    try std.testing.expectEqualStrings("const initializer requires a const-expression, but expression is a runtime-expression", checked.diagnostic.?.message);
+    try std.testing.expectEqual(@as(u32, @intCast(std.mem.indexOf(u8, text, "x)").?)), checked.diagnostic.?.span.start);
 }

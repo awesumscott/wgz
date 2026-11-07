@@ -14,6 +14,10 @@ Disagreements already measured (Chromium 1243 / Chrome 153, wgpu-native v29.0.1.
 | `u32` fragment input without `@interpolate(flat)` | reject | accept | reject |
 | `array<f32, 4>` in a `var<uniform>` struct | accept (`uniform_buffer_standard_layout` shipped) | reject | reject, message: `uniform storage requires that array elements are aligned to 16 bytes, but array element of type 'f32' has a stride of 4 bytes` |
 | `let x = 1u - 2u;` | accept | accept | accept |
+| `pow(-1.0, 2.0)`, `pow(0.0, 0.0)` and the other `pow` results Tint reports as unrepresentable, `inverseSqrt(0.0)` | reject | accept | reject |
+| `mix`, `reflect` or `smoothstep` with constant arguments where a constant is required (`const`, module `var` initializer, array count, attribute, texture offset); also `mix`/`smoothstep` with abstract arguments anywhere | accept | reject (not implemented as a constant expression) | reject, message: `built-in function 'mix' is not supported in a const-expression` |
+| texture `offset` component outside [-8, 7]; `textureLoad` of a write-only and `textureStore` to a read-only storage texture | reject | accept | reject |
+| `fwidth(1)` (abstract integer argument) | accept | reject | reject, `no matching call to 'fwidth(abstract-int)'` |
 
 ## Inventory (first scope)
 
@@ -194,6 +198,14 @@ Each slice lands with its unit tests and cases, `zig build test`, `check-style` 
    - The checker follows postfix chains (`a.b.c...`) recursively and stops at 512 links with an error; binary chains are iterative.
    - naga is stricter than Tint on constant `&`/`|` of bools at module scope (it rejects them), so the front end does too.
 6. **Built-in functions.** The rest of `builtins`: the inventory functions over all their overloads, with const-eval and its domain errors, and the texture functions with their exact parameter lists (coords type per dim, level and offset rules). Unknown or out-of-scope builtins are `unsupported`, and calling a non-function is an error. Cases: `cases/builtins`. Depends on 5.
+   Decisions later slices rely on:
+   - `builtins.Fn` is the supported inventory; `resolveCall(pool, Fn, loaded arg types)` returns the parameter types and the result (null for `textureStore`), as code per function family (a scalar type `T` picked by smallest total conversion rank, a vector/scalar layout), not a data table. `check` converts each argument to its parameter type (so `adjusted` holds the conversions); the call's `Fn` is `Fn.byName` of the callee's predeclared name and its type is `node_types[call]` (`invalid` for `textureStore`).
+   - A call with all-constant arguments of a `@const` function is folded by `consteval.call` (`f32` computed in `f64`, rounded once; `round` ties to even). Its errors are Tint's, at the call; texture offset errors at the `offset` argument.
+   - `select` with abstract values and a runtime condition makes them `i32`/`f32`; with a constant condition the result stays abstract.
+   - A call that is a whole statement discards its value (`stmt_call`): a value-returning built-in there is `ignoring return value of builtin 'max'`, and `textureStore` used as a value is an error. Slice 7 reuses `stmt_call` for user functions.
+   - Stage restrictions (`textureSample` is fragment-only, `fwidth`) and uniformity are not in `Fn`; slices 7 and 9 add them. A user function call keeps type `unknown`, so an array count that is one is still `unsupported`.
+   - `constExpr` wraps every expression that must be constant. A `const` initializer that is not constant fails at its first non-constant sub-expression (children before parents, left to right), not at the whole initializer.
+   - A type position holding a value (`vec3<1>`) and template arguments on a value, a user function or a built-in function are errors (found by the no-crash loop).
 7. **Statements and functions.** `check` for function bodies. Covers:
    - `let`, `var` and `const` rules (types, initializer required or optional, `let` immutability);
    - assignment, compound assignment and increment (reference, access, type);
