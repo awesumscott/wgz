@@ -200,3 +200,6 @@
 {"op":"setState","id":"01M6SBHQDQNAVVEJAVFDXW6XB7","state":"done","ts":1794008740498}
 {"op":"appendBody","id":"01M6SBJ4E7QGV46NA66JXP9WQ8","text":"2026-11-06, from slice 4 (7e9c0d9): function recursion is already a cycle error in resolve (as in Tint), so 'no recursion' is covered. Out-of-scope statements (switch, loop, while) are scoped by resolve but not yet flagged unsupported; this slice flags them.","ts":1794008740525}
 {"op":"appendBody","id":"01M6SBJ8QJ60GK42FJ61WZH042","text":"2026-11-06, from slice 4 (7e9c0d9): @builtin and @interpolate enumerant names are now checked in resolve with Tint's messages; that part of the note above is done. The depth-mode slot remains. Address-space and texel-format support checks are left to slices 5 and 8.","ts":1794008740550}
+{"op":"setState","id":"01M6SBHWCGAB1928748R5XBK2A","state":"leased","holder":"wgsl-slice5-worktree","ts":1794068654938}
+{"op":"setState","id":"01M6SD35XQKBB84GK0RAPM96BN","state":"leased","holder":"vulkan-a2-worktree","ts":1794068654958}
+{"op":"setState","id":"01M6SG0VYB5EJW90PFDBE4AT3Q","state":"leased","holder":"port-coverage-worktree","ts":1794068654979}
