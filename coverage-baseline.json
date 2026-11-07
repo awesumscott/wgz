@@ -1,10 +1,10 @@
 {
 	"coverage": {
-		"percent": 97.37,
-		"covered": 6034,
-		"total": 6197,
+		"percent": 98.0,
+		"covered": 7975,
+		"total": 8138,
 		"tests": {
-			"passed": 439,
+			"passed": 503,
 			"skipped": 29,
 			"failed": 0
 		},
@@ -32,13 +32,18 @@
 			"port/vk.zig": 100.0,
 			"port/wgsl/ast.zig": 100.0,
 			"port/wgsl/ast_render.zig": 100.0,
+			"port/wgsl/builtins.zig": 100.0,
 			"port/wgsl/case.zig": 100.0,
+			"port/wgsl/check.zig": 100.0,
+			"port/wgsl/consteval.zig": 100.0,
 			"port/wgsl/diag.zig": 100.0,
 			"port/wgsl/lexer.zig": 100.0,
 			"port/wgsl/parser.zig": 100.0,
 			"port/wgsl/resolve.zig": 100.0,
 			"port/wgsl/source.zig": 100.0,
 			"port/wgsl/templates.zig": 100.0,
+			"port/wgsl/types.zig": 100.0,
+			"port/wgsl/value.zig": 100.0,
 			"port/wgsl/wgsl.zig": 100.0,
 			"sync.zig": 100.0,
 			"tick.zig": 100.0,
