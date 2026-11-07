@@ -36,17 +36,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 </details>
 
 
-- [ ] `01M6SAAPM` (seq 3) WGSL front end: parse and validate consumers' WGSL, with errors in the browser's terms (docs/design/zig-webgpu-port.md#Shaders: compiled at build time) (docs/design/wgsl-front-end.md)
-
-  <details><summary>Coverage is the WGSL wgz and its consumers (A2, guitar-tutor) actually…</summary>
-
-  Coverage is the WGSL wgz and its consumers (A2, guitar-tutor) actually write, extended on demand. Each construct is tested for the same accept/reject as naga and Tint, and errors read like the browser's so a shader fails the same way on web and native. Runs only on the build machine.
-
-  2026-11-06: designed in docs/design/wgsl-front-end.md and split into slices 1-10; done when all are. Acceptance rule: accept only what both Tint and naga accept, because Chrome runs Tint and both Firefox and the default native backend (wgpu-native) run naga, so a shader either one rejects already fails on a target wgz ships to. Oracles verified working here: Tint through headless Chromium 1243 (tools/browser-smoke's playwright-core), naga through wgz's own wgpu-native build; no naga CLI, cargo or spirv-val installed.
-
-  </details>
-
-- [ ] `01M6SAAWM` (seq 4) SPIR-V emitter and build step: consumers' embedded WGSL becomes SPIR-V blobs at build time; runtime WGSL is a build error in a port build (docs/design/zig-webgpu-port.md#Shaders: compiled at build time)
+- [ ] `01M6SAAWM` (seq 4) SPIR-V emitter and build step: consumers' embedded WGSL becomes SPIR-V blobs at build time; runtime WGSL is a build error in a port build (docs/design/zig-webgpu-port.md#Shaders: compiled at build time) (docs/design/spirv-emitter.md)
 
   <details><summary>wgz exposes a build helper a consumer calls on its .wgsl files; in a…</summary>
 
@@ -54,15 +44,13 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   2026-11-06, from the WGSL inventory: A2 composes its shaders at comptime with ++ and comptimePrint (a shared prelude, spliced fragments, constants such as TEAR_K), and acid.zig substitutes NEAR_Z the same way, so a helper that only takes .wgsl files does not cover them; gpu_tests.zig's storage-texture test formats WGSL at runtime and needs another route in a port build. spirv-val is not installed; the tests need it fetched or built. Builds on slice 10's IR (01M6SBJER), not the whole front end.
 
+  2026-11-07: designed in docs/design/spirv-emitter.md, split into emitter slices 1-7; done when they are.
+
   </details>
 
 - [ ] `01M6SAB01` (seq 6) Vulkan slice b: shader modules from SPIR-V, bind groups and layouts, compute (docs/design/zig-webgpu-port.md#Backends) (docs/design/vulkan-backend.md)
 
   Slice b of docs/design/vulkan-backend.md.
-
-- [ ] `01M6SD35X` (seq 6) Vulkan slice a2: memory sub-allocator, buffers, mapping, writeBuffer, copyBufferToBuffer, submit, poll (docs/design/vulkan-backend.md)
-
-  Slice a2 of docs/design/vulkan-backend.md.
 
 - [ ] `01M6SAB3E` (seq 7) Vulkan backend: textures, samplers, render pipelines and passes (blend, depth and stencil, MSAA resolve), texture copies (docs/design/zig-webgpu-port.md#Backends) (docs/design/vulkan-backend.md)
 
@@ -73,10 +61,6 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
   2026-11-06: split into Vulkan slices c1-c5 (docs/design/vulkan-backend.md); done when they are.
 
   </details>
-
-- [ ] `01M6SD38M` (seq 7) Vulkan slice c1: textures, views, writeTexture, texture copies, clear-only render passes (docs/design/vulkan-backend.md)
-
-  Slice c1 of docs/design/vulkan-backend.md; needs no shaders.
 
 - [ ] `01M6SABBV` (seq 8) First milestone: zig build test passes with the port selected, and the core acid scene matches wgpu-native on lavapipe (docs/design/zig-webgpu-port.md#First milestone)
 
@@ -90,7 +74,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   Slice c2 of docs/design/vulkan-backend.md.
 
-- [ ] `01M6SABBY` (seq 9) Vulkan slice d: surfaces and present (Win32, Android), frame_loop pacing (docs/design/zig-webgpu-port.md#Why) (docs/design/vulkan-backend.md)
+- [c] `01M6SABBY` (seq 9) Vulkan slice d: surfaces and present (Win32, Android), frame_loop pacing (docs/design/zig-webgpu-port.md#Why) (docs/design/vulkan-backend.md)
 
   <details><summary>Covers the surface tests and the frame_loop Win32 tests under…</summary>
 
@@ -116,9 +100,9 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
 - [ ] `01M6SD3J3` (seq 10) Vulkan slice c4: sampling, storage textures, formats, acid scenes (docs/design/vulkan-backend.md)
 
-  <details><summary>Slice c4 of docs/design/vulkan-backend.md. Also needs the emitter's…</summary>
+  <details><summary>Slice c4 of docs/design/vulkan-backend.md. The runtime-formatted WGSL…</summary>
 
-  Slice c4 of docs/design/vulkan-backend.md. Also needs the emitter's route for WGSL that gpu_tests formats at runtime (see 01M6SAAWM).
+  Slice c4 of docs/design/vulkan-backend.md. The runtime-formatted WGSL in gpu_tests becomes comptime shader-set entries in emitter slice 6/7 (docs/design/spirv-emitter.md), so no runtime-WGSL route is needed.
 
   </details>
 
@@ -150,7 +134,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M6SG0VY` (seq 13) Coverage run measures the port (src/port) too, not only the default-impl test exe
+- [s] `01M6SG0VY` (seq 13) Coverage run measures the port (src/port) too, not only the default-impl test exe
 
   <details><summary>Since slice a1 the port is real code, but tools/coverage.sh runs kcov…</summary>
 
@@ -158,49 +142,55 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M6SBHWC` (seq 35) WGSL slice 5: types, expressions, constant evaluation (docs/design/wgsl-front-end.md#Slices)
+- [?] `01M6VW9X8` (seq 40) May wgz's dev build run SPIRV-Tools' upstream python3 table generators to build spirv-val from source, or must they be ported to Zig?
 
-  Slice 5 of docs/design/wgsl-front-end.md.
+  <details><summary>Only wgz's own dev steps (not consumers' builds) would need python3.…</summary>
 
-- [ ] `01M6SBJ18` (seq 36) WGSL slice 6: built-in functions (docs/design/wgsl-front-end.md#Slices)
-
-  Slice 6 of docs/design/wgsl-front-end.md.
-
-- [ ] `01M6SBJ4E` (seq 37) WGSL slice 7: statements and functions (docs/design/wgsl-front-end.md#Slices)
-
-  <details><summary>Slice 7 of docs/design/wgsl-front-end.md.</summary>
-
-  Slice 7 of docs/design/wgsl-front-end.md.
-
-  2026-11-06, from slice 4 (7e9c0d9): function recursion is already a cycle error in resolve (as in Tint), so 'no recursion' is covered. Out-of-scope statements (switch, loop, while) are scoped by resolve but not yet flagged unsupported; this slice flags them.
+  Only wgz's own dev steps (not consumers' builds) would need python3. Upstream's generators are the authority on their own table formats, which change between releases; a Zig port must be re-checked on every bump. build.zig otherwise prefers Zig tools over scripting.
 
   </details>
 
-- [ ] `01M6SBJ8Q` (seq 38) WGSL slice 8: module interface (address spaces, layout, attributes, entry points, bindings) (docs/design/wgsl-front-end.md#Slices)
+- [ ] `01M6VW929` (seq 41) Emitter slice 1: SPIRV-Tools built from source (spirv-val, spirv-dis) as a pinned lazy source dependency (docs/design/spirv-emitter.md#Validating the output)
 
-  <details><summary>Slice 8 of docs/design/wgsl-front-end.md. Acceptance includes…</summary>
+  <details><summary>Slice 1 of docs/design/spirv-emitter.md. Waits on the ruling about…</summary>
 
-  Slice 8 of docs/design/wgsl-front-end.md. Acceptance includes wgsl-check clean on guitar-tutor's and A2's shaders.
-
-  2026-11-06, from slice 3 (d963e97): Tint validates @builtin and @interpolate enumerant names at parse time, we leave them to this slice; @builtin(position, &lt;depth mode>) is rejected even for valid depth modes because the AST has no slot for it — check both oracles and accept if they do.
-
-  2026-11-06, from slice 4 (7e9c0d9): @builtin and @interpolate enumerant names are now checked in resolve with Tint's messages; that part of the note above is done. The depth-mode slot remains. Address-space and texel-format support checks are left to slices 5 and 8.
+  Slice 1 of docs/design/spirv-emitter.md. Waits on the ruling about running upstream's python3 table generators at build time.
 
   </details>
 
-- [ ] `01M6SBJEQ` (seq 39) WGSL slice 9: uniformity analysis (docs/design/wgsl-front-end.md#Slices)
+- [c] `01M6VW95H` (seq 42) Emitter slice 2: binary builder, module skeleton, types/layout/constants/globals/decorations, memory ops, calls, entry-point wrappers (docs/design/spirv-emitter.md#Slices)
 
-  <details><summary>Slice 9 of docs/design/wgsl-front-end.md: the spec's algorithm with…</summary>
+  <details><summary>Slice 2 of docs/design/spirv-emitter.md. Validates through…</summary>
 
-  Slice 9 of docs/design/wgsl-front-end.md: the spec's algorithm with Tint's error and note chain.
+  Slice 2 of docs/design/spirv-emitter.md. Validates through wgpu-native's naga SPIR-V front end until slice 1 provides spirv-val (the doc's fallback); adds spirv-val checks once slice 1 lands.
 
   </details>
 
-- [ ] `01M6SBJER` (seq 40) WGSL slice 10: IR and lowering (compile returns a Module) (docs/design/wgsl-front-end.md#IR)
+- [ ] `01M6VW9AZ` (seq 43) Emitter slice 3: expressions, GLSL.std.450, spills, and the three-oracle execution harness (cases/exec) (docs/design/spirv-emitter.md#Slices)
 
-  <details><summary>Slice 10 of docs/design/wgsl-front-end.md: golden IR dumps, ir_verify…</summary>
+  Slice 3 of docs/design/spirv-emitter.md.
 
-  Slice 10 of docs/design/wgsl-front-end.md: golden IR dumps, ir_verify on every accept case. Independent of slice 9, so the SPIR-V emitter can start here.
+- [ ] `01M6VW9FS` (seq 44) Emitter slice 4: structured control flow (selection and loop merges, OpUnreachable, discard as demote) (docs/design/spirv-emitter.md#Slices)
+
+  Slice 4 of docs/design/spirv-emitter.md.
+
+- [ ] `01M6VW9FT` (seq 45) Emitter slice 5: textures (image types, format table, texture ops, capabilities) (docs/design/spirv-emitter.md#Slices)
+
+  Slice 5 of docs/design/spirv-emitter.md.
+
+- [c] `01M6VW9B1` (seq 46) Emitter slice 6: shader sets, gpu.ShaderModuleDescriptor.code, wgz's own shaders migrated (WGSL format, behaviour unchanged) (docs/design/spirv-emitter.md#Build helper)
+
+  <details><summary>Slice 6 of docs/design/spirv-emitter.md; independent of the emitter…</summary>
+
+  Slice 6 of docs/design/spirv-emitter.md; independent of the emitter slices. Breaks consumers' descriptor use (.wgsl → .code): A2 and guitar-tutor each need the small change the doc describes, made in their own repos.
+
+  </details>
+
+- [ ] `01M6VW9K9` (seq 47) Emitter slice 7: SPIR-V format — reflection, shader_abi.zig, wgsl_compile step, createShaderModule SPIR-V branch, -Dshader-format=spirv, spirv-native-test (docs/design/spirv-emitter.md#Slices)
+
+  <details><summary>Slice 7 of docs/design/spirv-emitter.md. Unblocks Vulkan slice b and…</summary>
+
+  Slice 7 of docs/design/spirv-emitter.md. Unblocks Vulkan slice b and removes c4's need for a runtime-WGSL route.
 
   </details>
 
