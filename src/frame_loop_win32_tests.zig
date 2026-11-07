@@ -58,7 +58,7 @@ test "frame loop: renders on its own thread, follows resizes, runs posted closur
     defer instance.deinit();
     const surf = try child.createSurface(instance);
     defer surf.deinit();
-    const adapter = try instance.requestAdapter(.{ .backend_type = .d3d12 });
+    const adapter = try instance.requestAdapter(.{ .backend_type = gpu.default_backend });
     defer adapter.deinit();
     const device = try adapter.requestDevice(instance, .{ .on_error = frame_loop.FrameLoop.gpuErrorCallback, .on_error_ctx = &loop });
     defer device.deinit();
@@ -146,7 +146,7 @@ test "frame loop with on_tick: idle renders nothing, a wake or post ticks at onc
     defer instance.deinit();
     const surf = try child.createSurface(instance);
     defer surf.deinit();
-    const adapter = try instance.requestAdapter(.{ .backend_type = .d3d12 });
+    const adapter = try instance.requestAdapter(.{ .backend_type = gpu.default_backend });
     defer adapter.deinit();
     const device = try adapter.requestDevice(instance, .{ .on_error = frame_loop.FrameLoop.gpuErrorCallback, .on_error_ctx = &loop });
     defer device.deinit();
@@ -235,7 +235,7 @@ test "frame loop: a frame the tick asked for is retried until presented after a 
     defer instance.deinit();
     const surf = try child.createSurface(instance);
     defer surf.deinit();
-    const adapter = try instance.requestAdapter(.{ .backend_type = .d3d12 });
+    const adapter = try instance.requestAdapter(.{ .backend_type = gpu.default_backend });
     defer adapter.deinit();
     const device = try adapter.requestDevice(instance, .{ .on_error = frame_loop.FrameLoop.gpuErrorCallback, .on_error_ctx = &loop });
     defer device.deinit();

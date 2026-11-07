@@ -131,6 +131,7 @@ fn writeTextureLocked(dev: *Device, side: encoder.TextureSide, data: []const u8,
             @memcpy(out[(z * extent.y + y) * row_bytes ..][0..row_bytes], data[from..][0..row_bytes]);
         }
     }
+    try dev.reserveSurfaceWaitsLocked(@intFromBool(tex.swap != null));
     const cmd = try dev.pendingCommandsLocked();
     try dev.notePendingTextureLocked(tex);
     const texels: texture_mod.TexelRegion = .{ .mip = side.mip, .origin = side.origin, .aspect = aspect };
@@ -224,6 +225,7 @@ fn submitLocked(dev: *Device, cbs: []const *CommandBuffer, leftover: *std.ArrayL
     errdefer if (node_ours) dev.dropSubmission(node);
     try leftover.ensureTotalCapacity(gpa, total);
     try dev.pending.refs.ensureUnusedCapacity(gpa, total);
+    try dev.reserveSurfaceWaitsLocked(translate.surfaceUses(cbs));
 
     // From here on the trackers change, so a failure loses the device instead of unwinding.
     const cmd = try dev.beginCommandsLocked();

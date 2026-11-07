@@ -61,6 +61,10 @@ pub const AdapterResult = struct {
     }
 };
 
+/// Called from inside every uncaptured-error and device-lost callback `DeviceResult` receives, so a test can check what the port
+/// holds while a callback runs. Tests that set it clear it again.
+pub var callback_probe: ?*const fn () void = null;
+
 /// Records one device request, loss reports and uncaptured errors.
 pub const DeviceResult = struct {
     calls: usize = 0,
@@ -88,6 +92,7 @@ pub const DeviceResult = struct {
 
     pub fn onLost(device: [*c]const c.WGPUDevice, reason: c.WGPUDeviceLostReason, msg: c.WGPUStringView, ud1: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
         const self: *DeviceResult = @ptrCast(@alignCast(ud1.?));
+        if (callback_probe) |f| f();
         self.lost_calls += 1;
         self.lost_device = device.*;
         self.lost_reason = reason;
@@ -97,6 +102,7 @@ pub const DeviceResult = struct {
 
     pub fn onError(_: [*c]const c.WGPUDevice, _: c.WGPUErrorType, msg: c.WGPUStringView, ud1: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
         const self: *DeviceResult = @ptrCast(@alignCast(ud1.?));
+        if (callback_probe) |f| f();
         self.errors += 1;
         self.error_len = msg.length;
         @memcpy(self.error_text[0..msg.length], msg.data[0..msg.length]);

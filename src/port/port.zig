@@ -18,6 +18,7 @@ const buffer_mod = @import("buffer.zig");
 const encoder_mod = @import("encoder.zig");
 const queue_mod = @import("queue.zig");
 const texture_mod = @import("texture.zig");
+const surface_mod = @import("surface.zig");
 
 const Buffer = buffer_mod.Buffer;
 const Texture = texture_mod.Texture;
@@ -29,8 +30,10 @@ const Instance = instance_mod.Instance;
 const Adapter = adapter_mod.Adapter;
 const Device = device_mod.Device;
 const Queue = device_mod.Queue;
+const Surface = surface_mod.Surface;
 
-/// Allocates the strings of `wgpuAdapterGetInfo`, which `wgpuAdapterInfoFreeMembers` frees without any handle to find an allocator by.
+/// Allocates the strings of `wgpuAdapterGetInfo` and the arrays of `wgpuSurfaceGetCapabilities`, which their `FreeMembers` free
+/// without any handle to find an allocator by.
 const info_allocator = std.heap.smp_allocator;
 
 /// Panic message of the stub for `name`.
@@ -71,6 +74,8 @@ test {
     _ = @import("pass_tests.zig");
     _ = @import("review_tests.zig");
     _ = @import("texture_fault_tests.zig");
+    _ = @import("surface.zig");
+    _ = @import("surface_tests.zig");
 }
 
 test "stub message names the function" {
@@ -374,9 +379,12 @@ pub export fn wgpuDeviceRelease(device: ?*c.struct_WGPUDeviceImpl) callconv(.c) 
     object.cast(Device, device, "wgpuDeviceRelease").releasePublic();
 }
 
-/// Stub: panics.
-pub export fn wgpuInstanceCreateSurface(_: ?*c.struct_WGPUInstanceImpl, _: [*c]const c.struct_WGPUSurfaceDescriptor) callconv(.c) ?*c.struct_WGPUSurfaceImpl {
-    notImplemented("wgpuInstanceCreateSurface");
+/// Makes a surface for the Win32 or Android window the descriptor's chain names; null when it cannot (no such source, or Vulkan
+/// refuses).
+pub export fn wgpuInstanceCreateSurface(instance: ?*c.struct_WGPUInstanceImpl, descriptor: [*c]const c.struct_WGPUSurfaceDescriptor) callconv(.c) ?*c.struct_WGPUSurfaceImpl {
+    const i = object.cast(Instance, instance, "wgpuInstanceCreateSurface");
+    const d: ?*const c.struct_WGPUSurfaceDescriptor = descriptor;
+    return object.handleOf(?*c.struct_WGPUSurfaceImpl, Surface.create(i, d));
 }
 
 /// Retires every device's finished submissions and fires every ready callback.
@@ -537,39 +545,41 @@ pub export fn wgpuShaderModuleRelease(_: ?*c.struct_WGPUShaderModuleImpl) callco
     notImplemented("wgpuShaderModuleRelease");
 }
 
-/// Stub: panics.
-pub export fn wgpuSurfaceCapabilitiesFreeMembers(_: c.struct_WGPUSurfaceCapabilities) callconv(.c) void {
-    notImplemented("wgpuSurfaceCapabilitiesFreeMembers");
+/// Frees the arrays `wgpuSurfaceGetCapabilities` allocated.
+pub export fn wgpuSurfaceCapabilitiesFreeMembers(capabilities: c.struct_WGPUSurfaceCapabilities) callconv(.c) void {
+    surface_mod.freeCapabilities(info_allocator, capabilities);
 }
 
-/// Stub: panics.
-pub export fn wgpuSurfaceConfigure(_: ?*c.struct_WGPUSurfaceImpl, _: [*c]const c.struct_WGPUSurfaceConfiguration) callconv(.c) void {
-    notImplemented("wgpuSurfaceConfigure");
+/// Replaces the surface's swapchain; a bad request is an uncaptured error of the device.
+pub export fn wgpuSurfaceConfigure(surface: ?*c.struct_WGPUSurfaceImpl, config: [*c]const c.struct_WGPUSurfaceConfiguration) callconv(.c) void {
+    object.cast(Surface, surface, "wgpuSurfaceConfigure").configure(config);
 }
 
-/// Stub: panics.
-pub export fn wgpuSurfaceGetCapabilities(_: ?*c.struct_WGPUSurfaceImpl, _: ?*c.struct_WGPUAdapterImpl, _: [*c]c.struct_WGPUSurfaceCapabilities) callconv(.c) c_uint {
-    notImplemented("wgpuSurfaceGetCapabilities");
+/// What the surface offers the adapter.
+pub export fn wgpuSurfaceGetCapabilities(surface: ?*c.struct_WGPUSurfaceImpl, adapter: ?*c.struct_WGPUAdapterImpl, capabilities: [*c]c.struct_WGPUSurfaceCapabilities) callconv(.c) c_uint {
+    return object.cast(Surface, surface, "wgpuSurfaceGetCapabilities").capabilities(object.cast(Adapter, adapter, "wgpuSurfaceGetCapabilities"), info_allocator, capabilities);
 }
 
-/// Stub: panics.
-pub export fn wgpuSurfaceGetCurrentTexture(_: ?*c.struct_WGPUSurfaceImpl, _: [*c]c.struct_WGPUSurfaceTexture) callconv(.c) void {
-    notImplemented("wgpuSurfaceGetCurrentTexture");
+/// Acquires the surface's current texture (the caller owns a reference to it) or says why not.
+pub export fn wgpuSurfaceGetCurrentTexture(surface: ?*c.struct_WGPUSurfaceImpl, surface_texture: [*c]c.struct_WGPUSurfaceTexture) callconv(.c) void {
+    const got = object.cast(Surface, surface, "wgpuSurfaceGetCurrentTexture").acquire();
+    surface_texture.*.status = got.status;
+    surface_texture.*.texture = object.handleOf(?*c.struct_WGPUTextureImpl, got.texture);
 }
 
-/// Stub: panics.
-pub export fn wgpuSurfacePresent(_: ?*c.struct_WGPUSurfaceImpl) callconv(.c) c_uint {
-    notImplemented("wgpuSurfacePresent");
+/// Presents the current texture.
+pub export fn wgpuSurfacePresent(surface: ?*c.struct_WGPUSurfaceImpl) callconv(.c) c_uint {
+    return object.cast(Surface, surface, "wgpuSurfacePresent").present();
 }
 
-/// Stub: panics.
-pub export fn wgpuSurfaceRelease(_: ?*c.struct_WGPUSurfaceImpl) callconv(.c) void {
-    notImplemented("wgpuSurfaceRelease");
+/// Drops a reference to the surface.
+pub export fn wgpuSurfaceRelease(surface: ?*c.struct_WGPUSurfaceImpl) callconv(.c) void {
+    object.release(object.cast(Surface, surface, "wgpuSurfaceRelease"));
 }
 
-/// Stub: panics.
-pub export fn wgpuSurfaceUnconfigure(_: ?*c.struct_WGPUSurfaceImpl) callconv(.c) void {
-    notImplemented("wgpuSurfaceUnconfigure");
+/// Drops the surface's swapchain.
+pub export fn wgpuSurfaceUnconfigure(surface: ?*c.struct_WGPUSurfaceImpl) callconv(.c) void {
+    object.cast(Surface, surface, "wgpuSurfaceUnconfigure").unconfigure();
 }
 
 /// Creates a view (a null descriptor means the defaults: the whole texture). A bad view is an invalid object after an error.

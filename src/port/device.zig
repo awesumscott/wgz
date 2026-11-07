@@ -5,7 +5,9 @@
 //! Locking: the device mutex guards the serials, the submissions, pending writes, the deferred frees, the allocator and the
 //! state of every buffer. Callbacks fire with no lock held, GPU waits happen with no lock held (`poll` reads its target under the
 //! lock, waits, then retires under the lock again), and references to objects are dropped with no lock held, because the last
-//! one destroys the object, which takes the lock. The device mutex is never held while taking the instance mutex.
+//! one destroys the object, which takes the lock. The device mutex is never held while taking the instance mutex. The queue mutex
+//! guards the `VkQueue`: a submit takes it inside the device mutex, a present or the idle wait of a swapchain's destruction takes
+//! it alone, so waiting on the presentation engine holds no device lock.
 const std = @import("std");
 const c = @import("c");
 const vk = @import("vk.zig");
@@ -17,6 +19,7 @@ const adapter_mod = @import("adapter.zig");
 const buffer_mod = @import("buffer.zig");
 const texture_mod = @import("texture.zig");
 const translate = @import("translate.zig");
+const surface_mod = @import("surface.zig");
 const Instance = @import("instance.zig").Instance;
 
 const Allocator = std.mem.Allocator;
@@ -109,6 +112,9 @@ pub const Device = struct {
     fns: vk.DeviceFns,
     vk_queue: vc.VkQueue,
     queue: Queue,
+    /// Guards `vk_queue`: `submitLocked` takes it inside `mutex`; presenting and the idle wait before a swapchain is destroyed take it
+    /// alone, so that waiting on the presentation engine does not hold the device mutex. Never taken before `mutex`.
+    queue_mutex: object.Mutex = .{},
     /// Guards everything below that is not set once at creation.
     mutex: object.Mutex = .{},
     /// Counts submissions: `submitted` is the last serial handed to the queue, `completed` the last the GPU reached.
@@ -146,6 +152,10 @@ pub const Device = struct {
     waiting_maps: std.ArrayList(*Buffer) = .empty,
     /// A loss found where nothing could deliver it, for the next `retire` to return.
     lost_report: ?events.Entry = null,
+    /// The acquire semaphores the commands recorded since the last submission wait for: the slots, and the wait infos made from them
+    /// (same length). Room is reserved before recording (`reserveSurfaceWaitsLocked`) so that noting a wait cannot fail.
+    waits: std.ArrayList(*surface_mod.Slot) = .empty,
+    wait_infos: std.ArrayList(vc.VkSemaphoreSubmitInfo) = .empty,
 
     pub const kind: object.Kind = .device;
 
@@ -234,6 +244,8 @@ pub const Device = struct {
         for (self.deferred.items) |d| self.freeNow(d);
         self.deferred.deinit(allocator);
         self.waiting_maps.deinit(allocator);
+        self.waits.deinit(allocator);
+        self.wait_infos.deinit(allocator);
         self.free_cmds.deinit(allocator);
         self.memory.deinit();
         self.fns.vkDestroyCommandPool.?(self.handle, self.cmd_pool, null);
@@ -542,7 +554,32 @@ pub const Device = struct {
     /// next serial; `main_refs` and the pending writes' refs go with it (the caller reserved room for them in `pending.refs`).
     /// Caller holds the mutex, and on failure (nothing was submitted) loses the device. `node` is consumed either way.
     pub fn submitLocked(self: *Device, node: *Submission, main: vc.VkCommandBuffer, main_refs: *std.ArrayList(Ref)) SubmitError!void {
+        return self.submitSignallingLocked(node, main, main_refs, null);
+    }
+
+    /// Makes room for `n` more acquire-semaphore waits in the next submission. Caller holds the mutex.
+    pub fn reserveSurfaceWaitsLocked(self: *Device, n: usize) error{OutOfMemory}!void {
+        try self.waits.ensureUnusedCapacity(self.gpa(), n);
+        try self.wait_infos.ensureUnusedCapacity(self.gpa(), n);
+    }
+
+    /// Makes `slot`'s acquire semaphore a wait of the next submission (the first use of a surface texture). Caller holds the mutex
+    /// and has reserved room.
+    pub fn noteSurfaceWaitLocked(self: *Device, slot: *surface_mod.Slot) void {
+        self.waits.appendAssumeCapacity(slot);
+        self.wait_infos.appendAssumeCapacity(.{
+            .sType = vc.VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+            .semaphore = slot.semaphore,
+            .stageMask = vc.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+        });
+    }
+
+    /// As `submitLocked`, and the submission also signals the binary semaphore `signal` (a swapchain image's render-finished
+    /// semaphore, which the present waits on). It waits for the acquire semaphores the recorded commands noted, which it then
+    /// owns: their slots are free again once this submission's serial retires.
+    pub fn submitSignallingLocked(self: *Device, node: *Submission, main: vc.VkCommandBuffer, main_refs: *std.ArrayList(Ref), signal: vc.VkSemaphore) SubmitError!void {
         errdefer self.dropSubmission(node);
+        errdefer self.clearWaitsLocked();
         var infos: [2]vc.VkCommandBufferSubmitInfo = undefined;
         var n: u8 = 0;
         for ([2]vc.VkCommandBuffer{ self.pending.cmd, main }) |cmd| {
@@ -555,20 +592,31 @@ pub const Device = struct {
         }
         node.cmd_count = n;
         node.serial = self.submitted + 1;
-        const signal: vc.VkSemaphoreSubmitInfo = .{
+        var signals: [2]vc.VkSemaphoreSubmitInfo = .{ .{
             .sType = vc.VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
             .semaphore = self.timeline,
             .value = node.serial,
             .stageMask = vc.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-        };
+        }, .{
+            .sType = vc.VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+            .semaphore = signal,
+            .stageMask = vc.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+        } };
         const info: vc.VkSubmitInfo2 = .{
             .sType = vc.VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+            .waitSemaphoreInfoCount = @intCast(self.wait_infos.items.len),
+            .pWaitSemaphoreInfos = self.wait_infos.items.ptr,
             .commandBufferInfoCount = n,
             .pCommandBufferInfos = &infos,
-            .signalSemaphoreInfoCount = 1,
-            .pSignalSemaphoreInfos = &signal,
+            .signalSemaphoreInfoCount = if (signal != null) 2 else 1,
+            .pSignalSemaphoreInfos = &signals,
         };
-        try vk.call(self.fns.vkQueueSubmit2, .{ self.vk_queue, 1, &info, null });
+        self.queue_mutex.lock();
+        const submitted = vk.call(self.fns.vkQueueSubmit2, .{ self.vk_queue, 1, &info, null });
+        self.queue_mutex.unlock();
+        try submitted;
+        for (self.waits.items) |slot| slot.consume(node.serial);
+        self.clearWaitsLocked();
         self.submitted = node.serial;
         self.pending.refs.appendSliceAssumeCapacity(main_refs.items);
         main_refs.clearRetainingCapacity();
@@ -595,6 +643,7 @@ pub const Device = struct {
     /// held. Caller holds the mutex.
     fn dropPendingLocked(self: *Device) std.ArrayList(Ref) {
         const refs = self.pending.refs;
+        self.clearWaitsLocked();
         if (self.pending.cmd != null) self.free_cmds.appendAssumeCapacity(self.pending.cmd);
         self.pending = .{};
         var i: usize = 0;
@@ -619,8 +668,14 @@ pub const Device = struct {
     }
 
     /// What the GPU is taken to have finished: what the timeline says, or everything once the GPU is dead.
-    fn doneThrough(self: *const Device) u64 {
+    pub fn doneThrough(self: *const Device) u64 {
         return if (self.gpu_dead.load(.acquire)) std.math.maxInt(u64) else self.completed;
+    }
+
+    /// Reads the timeline so that `doneThrough` is current and returns a loss it found. Unlike `retire` it drops no references,
+    /// so a caller that holds a lock of its own may use it. Caller holds the mutex.
+    pub fn refreshLocked(self: *Device) ?events.Entry {
+        return self.takeLostLocked(self.retireLocked());
     }
 
     /// Reads the timeline, then retires: recycles the command buffers of finished submissions, runs deferred frees, drops the
@@ -704,6 +759,27 @@ pub const Device = struct {
             });
         };
         return null;
+    }
+
+    fn clearWaitsLocked(self: *Device) void {
+        self.waits.clearRetainingCapacity();
+        self.wait_infos.clearRetainingCapacity();
+    }
+
+    /// Waits until the queue has finished everything it was given, presentation included: what must be true before a swapchain is
+    /// destroyed. Holds only the queue mutex while it waits. A failure loses the device.
+    pub fn waitQueueIdle(self: *Device) void {
+        if (self.gpu_dead.load(.acquire)) return;
+        self.queue_mutex.lock();
+        const idle = vk.call(self.fns.vkQueueWaitIdle, .{self.vk_queue});
+        self.queue_mutex.unlock();
+        idle catch |e| {
+            var lost: ?events.Entry = null;
+            self.mutex.lock();
+            self.loseOnError("vkQueueWaitIdle", e, &lost);
+            self.mutex.unlock();
+            if (lost) |entry| self.instance().deliver(entry, self.lostMode());
+        };
     }
 
     /// `wgpuDevicePoll`: submits pending writes; with `wait`, blocks until everything submitted has completed; retires finished

@@ -1,6 +1,6 @@
 //! A software Vulkan for the port's unit tests: the entry points the port calls, answering from a `Config`. The whole instance,
 //! adapter, device, memory, buffer and queue stack runs against it with no driver, so refcount teardown, selection over several
-//! devices, rejection paths, device loss, copies and mapping are tested without a GPU. Memory is real (heap bytes, poisoned when a
+//! devices, rejection paths, device loss, copies, mapping, window surfaces and swapchains are tested without a GPU. Memory is real (heap bytes, poisoned when a
 //! buffer is bound to it so a missing zero-init shows), a submission's recorded copies and fills execute when the timeline counter reaches its serial
 //! (at once unless `auto_complete` is off, which leaves the counter to the test), and destroying, freeing or resetting what an
 //! unfinished submission uses is counted as a violation. Global state, reset by every test; tests run one at a time.
@@ -46,6 +46,59 @@ pub const Config = struct {
     /// Fail the call after this many (of the memory, buffer, command and submit calls that return a result), with `fail_result`.
     fail_at: ?u32 = null,
     fail_result: vc.VkResult = vc.VK_ERROR_OUT_OF_DEVICE_MEMORY,
+    /// Whether the loader offers `VK_KHR_win32_surface` and `VK_KHR_android_surface` (besides `VK_KHR_surface`, which it always does).
+    platform_surfaces: bool = false,
+    /// The window surface and what presenting to it does.
+    surface: SurfaceConfig = .{},
+    /// What `vkCreateWin32SurfaceKHR`, `vkCreateAndroidSurfaceKHR` and `vkCreateSwapchainKHR` answer.
+    create_surface: vc.VkResult = vc.VK_SUCCESS,
+    create_swapchain: vc.VkResult = vc.VK_SUCCESS,
+    /// What `vkAcquireNextImageKHR` and `vkQueuePresentKHR` answer, for as long as it is not `SUCCESS`: an error code fails the call;
+    /// `SUBOPTIMAL_KHR` lets the call work and then says so. Tests change it between frames.
+    acquire_result: vc.VkResult = vc.VK_SUCCESS,
+    present_result: vc.VkResult = vc.VK_SUCCESS,
+    /// Called from inside `vkAcquireNextImageKHR` and `vkQueuePresentKHR`, to check what the port holds while it is there.
+    on_acquire: ?*const fn () void = null,
+    on_present: ?*const fn () void = null,
+    /// How many images the driver makes beyond the count a swapchain asks for.
+    extra_images: u32 = 0,
+    /// What `vkQueueWaitIdle` answers (after the queue drained).
+    queue_idle_result: vc.VkResult = vc.VK_SUCCESS,
+    /// Fails the creation of the binary semaphore with this index (counted from the last `reset`; the timeline is not binary).
+    fail_binary_semaphore_at: ?u32 = null,
+};
+
+/// A window surface. The defaults are a Win32 window: its client area is the only extent a swapchain may have, and a swapchain of
+/// another size is out of date.
+pub const SurfaceConfig = struct {
+    /// What `vkGetPhysicalDeviceSurfaceSupportKHR` says of every queue family.
+    supported: bool = true,
+    /// The window's client size (`currentExtent`). Tests change it to resize the window.
+    extent: [2]u32 = .{ 640, 480 },
+    /// Whether the extent is the one a swapchain must have (Win32), or the swapchain decides it (`currentExtent` undefined, as on
+    /// Wayland), clamped to `min_extent` and `max_extent`.
+    extent_fixed: bool = true,
+    min_extent: [2]u32 = .{ 1, 1 },
+    max_extent: [2]u32 = .{ 4096, 4096 },
+    min_images: u32 = 2,
+    /// 0: no limit.
+    max_images: u32 = 0,
+    usage: vc.VkImageUsageFlags = vc.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vc.VK_IMAGE_USAGE_TRANSFER_SRC_BIT | vc.VK_IMAGE_USAGE_TRANSFER_DST_BIT | vc.VK_IMAGE_USAGE_SAMPLED_BIT,
+    alpha: vc.VkCompositeAlphaFlagsKHR = vc.VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR | vc.VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR,
+    transforms: vc.VkSurfaceTransformFlagsKHR = vc.VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
+    current_transform: vc.VkSurfaceTransformFlagBitsKHR = vc.VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
+    formats: []const vc.VkSurfaceFormatKHR = &.{
+        .{ .format = vc.VK_FORMAT_B8G8R8A8_UNORM, .colorSpace = vc.VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
+        .{ .format = vc.VK_FORMAT_R8G8B8A8_UNORM, .colorSpace = vc.VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
+    },
+    modes: []const vc.VkPresentModeKHR = &.{ vc.VK_PRESENT_MODE_FIFO_KHR, vc.VK_PRESENT_MODE_MAILBOX_KHR, vc.VK_PRESENT_MODE_IMMEDIATE_KHR },
+    /// The window is hidden or covered: no image ever becomes available, so an acquire times out.
+    occluded: bool = false,
+    /// The window is gone.
+    lost: bool = false,
+    /// Whether a swapchain of another size than the window's is out of date (Win32). Off, the driver accepts it and calls it
+    /// suboptimal (the compositor scales).
+    resize_out_of_date: bool = true,
 };
 
 /// What the fake driver saw.
@@ -126,6 +179,40 @@ pub const Seen = struct {
     last_copy_image_height: u32 = 0,
     last_copy_aspect: u32 = 0,
     last_copy_offset: u64 = 0,
+    live_surfaces: i32 = 0,
+    live_swapchains: i32 = 0,
+    binary_semaphores: u32 = 0,
+    win32_surfaces: u32 = 0,
+    android_surfaces: u32 = 0,
+    /// The window handle of the last surface made (the HWND or the ANativeWindow), and the Win32 module handle.
+    last_window: usize = 0,
+    last_hinstance: usize = 0,
+    swapchain_creates: u32 = 0,
+    /// The create info of the last swapchain.
+    last_swapchain_images: u32 = 0,
+    last_swapchain_extent: [2]u32 = .{ 0, 0 },
+    last_swapchain_format: u32 = 0,
+    last_swapchain_usage: u32 = 0,
+    last_swapchain_mode: u32 = 0,
+    last_swapchain_alpha: u32 = 0,
+    last_swapchain_transform: u32 = 0,
+    last_swapchain_had_old: bool = false,
+    acquires: u32 = 0,
+    acquire_timeouts: u32 = 0,
+    /// The timeout of the last acquire, and the image it returned.
+    acquire_timeout_ns: u64 = 0,
+    last_acquired_image: u32 = 0,
+    presents: u32 = 0,
+    /// Presents that reached the screen (their work had executed).
+    presents_shown: u32 = 0,
+    /// The image index of the last present, and the first bytes of that image when it was shown.
+    last_present_image: u32 = 0,
+    shown_pixels: [16]u8 = @splat(0),
+    queue_idle_waits: u32 = 0,
+    /// Wait infos of every submit so far, those of the last one, and the binary semaphores signalled.
+    submit_waits: u32 = 0,
+    last_submit_waits: u32 = 0,
+    binary_signals: u32 = 0,
     /// Things the port did that Vulkan forbids (copies out of range, missing usage, an unended command buffer submitted).
     violations: u32 = 0,
     /// Calls that count for `Config.fail_at`, and whether one was failed.
@@ -185,6 +272,10 @@ pub fn reset(c: Config) void {
     views = @splat(.{});
     pass_count = 0;
     pool_count = 0;
+    sems = @splat(.{});
+    surfs = @splat(.{});
+    swaps = @splat(.{});
+    pending_presents = @splat(null);
 }
 
 /// The fake loader.
@@ -249,8 +340,8 @@ const impl = struct {
     }
 
     pub fn vkEnumerateInstanceExtensionProperties(_: [*c]const u8, count: [*c]u32, out: [*c]vc.VkExtensionProperties) callconv(.c) vc.VkResult {
-        const list = [_]vc.VkExtensionProperties{ extension("VK_KHR_surface"), extension("VK_EXT_debug_utils") };
-        return twoCall(vc.VkExtensionProperties, &list, count, out);
+        const list = [_]vc.VkExtensionProperties{ extension("VK_KHR_surface"), extension("VK_EXT_debug_utils"), extension("VK_KHR_win32_surface"), extension("VK_KHR_android_surface") };
+        return twoCall(vc.VkExtensionProperties, list[0..if (config.platform_surfaces) 4 else 2], count, out);
     }
 
     pub fn vkEnumerateInstanceLayerProperties(count: [*c]u32, out: [*c]vc.VkLayerProperties) callconv(.c) vc.VkResult {
@@ -381,14 +472,29 @@ const impl = struct {
 
     pub fn vkCreateSemaphore(_: vc.VkDevice, info: [*c]const vc.VkSemaphoreCreateInfo, _: [*c]const vc.VkAllocationCallbacks, out: [*c]vc.VkSemaphore) callconv(.c) vc.VkResult {
         const type_info: [*c]const vc.VkSemaphoreTypeCreateInfo = @ptrCast(@alignCast(info.*.pNext));
-        seen.timeline_semaphore_created = type_info != null and type_info.*.sType == vc.VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO and
+        const timeline = type_info != null and type_info.*.sType == vc.VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO and
             type_info.*.semaphoreType == vc.VK_SEMAPHORE_TYPE_TIMELINE and type_info.*.initialValue == 0;
-        out.* = handle(vc.VkSemaphore, 0x5000);
+        if (timeline) seen.timeline_semaphore_created = true;
+        if (!timeline) {
+            const n = seen.binary_semaphores;
+            seen.binary_semaphores += 1;
+            if (config.fail_binary_semaphore_at == n) return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        const i = for (&sems, 0..) |*sm, i| {
+            if (!sm.used) break i;
+        } else return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
+        sems[i] = .{ .used = true, .timeline = timeline };
+        out.* = handle(vc.VkSemaphore, sem_tag + i * 8);
         seen.live_semaphores += 1;
         return vc.VK_SUCCESS;
     }
 
-    pub fn vkDestroySemaphore(_: vc.VkDevice, _: vc.VkSemaphore, _: [*c]const vc.VkAllocationCallbacks) callconv(.c) void {
+    pub fn vkDestroySemaphore(_: vc.VkDevice, semaphore: vc.VkSemaphore, _: [*c]const vc.VkAllocationCallbacks) callconv(.c) void {
+        const sm = &sems[semIndex(semaphore)];
+        std.debug.assert(sm.used);
+        // Work that waits on it or signals it has to have run.
+        if (!dead and (sm.wait_serial > executed_through or sm.signal_serial > executed_through)) violate(@src());
+        sm.* = .{};
         seen.live_semaphores -= 1;
     }
 
@@ -414,7 +520,15 @@ const impl = struct {
 
     pub fn vkDeviceWaitIdle(_: vc.VkDevice) callconv(.c) vc.VkResult {
         seen.idle_waits += 1;
+        drainQueue();
         return vc.VK_SUCCESS;
+    }
+
+    pub fn vkQueueWaitIdle(_: vc.VkQueue) callconv(.c) vc.VkResult {
+        if (config.on_wait) |f| f();
+        seen.queue_idle_waits += 1;
+        drainQueue();
+        return config.queue_idle_result;
     }
 
     pub fn vkGetPhysicalDeviceMemoryProperties(physical: vc.VkPhysicalDevice, out: [*c]vc.VkPhysicalDeviceMemoryProperties) callconv(.c) void {
@@ -668,7 +782,7 @@ const impl = struct {
     pub fn vkDestroyImage(_: vc.VkDevice, image: vc.VkImage, _: [*c]const vc.VkAllocationCallbacks) callconv(.c) void {
         const im = &imgs[imageIndex(image)];
         std.debug.assert(im.used);
-        if (imageBusy(im.*)) violate(@src());
+        if (imageBusy(im.*) or im.swap) violate(@src()); // a swapchain's images go with the swapchain
         im.* = .{};
         seen.live_images -= 1;
     }
@@ -794,6 +908,11 @@ const impl = struct {
             const signal = sub.pSignalSemaphoreInfos[0].value;
             seen.last_signal = signal;
             var entry: Queued = .{ .serial = signal };
+            seen.submit_waits += sub.waitSemaphoreInfoCount;
+            seen.last_submit_waits = sub.waitSemaphoreInfoCount;
+            if (sub.signalSemaphoreInfoCount > 1) seen.binary_signals += sub.signalSemaphoreInfoCount - 1;
+            if (sub.waitSemaphoreInfoCount != 0) for (sub.pWaitSemaphoreInfos[0..sub.waitSemaphoreInfoCount]) |w| waitBinary(w.semaphore, signal);
+            if (sub.signalSemaphoreInfoCount > 1) for (sub.pSignalSemaphoreInfos[1..sub.signalSemaphoreInfoCount]) |sg| signalBinary(sg.semaphore, signal);
             for (sub.pCommandBufferInfos[0..sub.commandBufferInfoCount]) |ci| {
                 const idx = cmdIndex(ci.commandBuffer);
                 entry.cmds[entry.n] = idx;
@@ -805,7 +924,9 @@ const impl = struct {
                         bufs[cp.dst].inflight = signal;
                     },
                     .fill => |f| bufs[f.dst].inflight = signal,
-                    .barrier => {},
+                    .barrier => |b| for (b.images[0..b.image_count]) |ib| {
+                        imgs[ib.img].inflight = signal;
+                    },
                     .buffer_image => |bi| {
                         bufs[bi.buf].inflight = signal;
                         imgs[bi.img].inflight = signal;
@@ -829,7 +950,373 @@ const impl = struct {
         syncExecute();
         return vc.VK_SUCCESS;
     }
+
+    // ------------------------------------------------------------ surfaces and swapchains
+
+    pub fn vkCreateWin32SurfaceKHR(_: vc.VkInstance, info: *const vk.Win32SurfaceCreateInfo, _: ?*const vc.VkAllocationCallbacks, out: *vc.VkSurfaceKHR) callconv(.c) vc.VkResult {
+        if (config.create_surface != vc.VK_SUCCESS) return config.create_surface;
+        if (failNow()) return config.fail_result;
+        out.* = makeSurface(@intFromPtr(info.hwnd)) orelse return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
+        seen.win32_surfaces += 1;
+        seen.last_hinstance = @intFromPtr(info.hinstance);
+        return vc.VK_SUCCESS;
+    }
+
+    pub fn vkCreateAndroidSurfaceKHR(_: vc.VkInstance, info: *const vk.AndroidSurfaceCreateInfo, _: ?*const vc.VkAllocationCallbacks, out: *vc.VkSurfaceKHR) callconv(.c) vc.VkResult {
+        if (config.create_surface != vc.VK_SUCCESS) return config.create_surface;
+        if (failNow()) return config.fail_result;
+        out.* = makeSurface(@intFromPtr(info.window)) orelse return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
+        seen.android_surfaces += 1;
+        return vc.VK_SUCCESS;
+    }
+
+    pub fn vkDestroySurfaceKHR(_: vc.VkInstance, surface: vc.VkSurfaceKHR, _: [*c]const vc.VkAllocationCallbacks) callconv(.c) void {
+        const sf = &surfs[surfIndex(surface)];
+        std.debug.assert(sf.used);
+        if (sf.swapchains != 0) violate(@src()); // every swapchain made from it has to be gone
+        sf.* = .{};
+        seen.live_surfaces -= 1;
+    }
+
+    pub fn vkGetPhysicalDeviceSurfaceSupportKHR(_: vc.VkPhysicalDevice, _: u32, surface: vc.VkSurfaceKHR, out: [*c]vc.VkBool32) callconv(.c) vc.VkResult {
+        if (!surfs[surfIndex(surface)].used) violate(@src());
+        out.* = @intFromBool(config.surface.supported);
+        return vc.VK_SUCCESS;
+    }
+
+    pub fn vkGetPhysicalDeviceSurfaceCapabilitiesKHR(_: vc.VkPhysicalDevice, surface: vc.VkSurfaceKHR, out: [*c]vc.VkSurfaceCapabilitiesKHR) callconv(.c) vc.VkResult {
+        if (!surfs[surfIndex(surface)].used) violate(@src());
+        const sf = config.surface;
+        if (sf.lost) return vc.VK_ERROR_SURFACE_LOST_KHR;
+        const current: vc.VkExtent2D = .{ .width = sf.extent[0], .height = sf.extent[1] };
+        out.* = .{
+            .minImageCount = sf.min_images,
+            .maxImageCount = sf.max_images,
+            .currentExtent = if (sf.extent_fixed) current else .{ .width = 0xFFFF_FFFF, .height = 0xFFFF_FFFF },
+            .minImageExtent = if (sf.extent_fixed) current else .{ .width = sf.min_extent[0], .height = sf.min_extent[1] },
+            .maxImageExtent = if (sf.extent_fixed) current else .{ .width = sf.max_extent[0], .height = sf.max_extent[1] },
+            .maxImageArrayLayers = 1,
+            .supportedTransforms = sf.transforms,
+            .currentTransform = sf.current_transform,
+            .supportedCompositeAlpha = sf.alpha,
+            .supportedUsageFlags = sf.usage,
+        };
+        return vc.VK_SUCCESS;
+    }
+
+    pub fn vkGetPhysicalDeviceSurfaceFormatsKHR(_: vc.VkPhysicalDevice, _: vc.VkSurfaceKHR, count: [*c]u32, out: [*c]vc.VkSurfaceFormatKHR) callconv(.c) vc.VkResult {
+        return twoCall(vc.VkSurfaceFormatKHR, config.surface.formats, count, out);
+    }
+
+    pub fn vkGetPhysicalDeviceSurfacePresentModesKHR(_: vc.VkPhysicalDevice, _: vc.VkSurfaceKHR, count: [*c]u32, out: [*c]vc.VkPresentModeKHR) callconv(.c) vc.VkResult {
+        return twoCall(vc.VkPresentModeKHR, config.surface.modes, count, out);
+    }
+
+    pub fn vkCreateSwapchainKHR(_: vc.VkDevice, info: [*c]const vc.VkSwapchainCreateInfoKHR, _: [*c]const vc.VkAllocationCallbacks, out: [*c]vc.VkSwapchainKHR) callconv(.c) vc.VkResult {
+        if (config.create_swapchain != vc.VK_SUCCESS) return config.create_swapchain;
+        if (failNow()) return config.fail_result;
+        const ci = info.*;
+        const sf_index = surfIndex(ci.surface);
+        const sf = &surfs[sf_index];
+        const cfg = config.surface;
+        // What Vulkan requires of a swapchain's description.
+        const format_ok = for (cfg.formats) |f| {
+            if (f.format == ci.imageFormat and f.colorSpace == ci.imageColorSpace) break true;
+        } else false;
+        const mode_ok = std.mem.indexOfScalar(vc.VkPresentModeKHR, cfg.modes, ci.presentMode) != null;
+        const width_ok = if (cfg.extent_fixed) ci.imageExtent.width == cfg.extent[0] else ci.imageExtent.width >= cfg.min_extent[0] and ci.imageExtent.width <= cfg.max_extent[0];
+        const height_ok = if (cfg.extent_fixed) ci.imageExtent.height == cfg.extent[1] else ci.imageExtent.height >= cfg.min_extent[1] and ci.imageExtent.height <= cfg.max_extent[1];
+        const broken = !sf.used or !format_ok or !mode_ok or !width_ok or !height_ok or ci.imageExtent.width == 0 or ci.imageExtent.height == 0 or
+            ci.minImageCount < cfg.min_images or (cfg.max_images != 0 and ci.minImageCount > cfg.max_images) or
+            ci.imageUsage & ~cfg.usage != 0 or ci.imageUsage == 0 or @popCount(ci.compositeAlpha) != 1 or ci.compositeAlpha & cfg.alpha == 0 or
+            @popCount(ci.preTransform) != 1 or ci.preTransform & cfg.transforms == 0 or ci.imageArrayLayers != 1 or ci.imageSharingMode != vc.VK_SHARING_MODE_EXCLUSIVE;
+        if (bad(broken, @src())) return vc.VK_ERROR_INITIALIZATION_FAILED;
+        const old: ?usize = if (ci.oldSwapchain != null) swapIndex(ci.oldSwapchain) else null;
+        // A window belongs to one live, unretired swapchain.
+        if (sf.current) |cur| {
+            if (old == null or old.? != cur) return vc.VK_ERROR_NATIVE_WINDOW_IN_USE_KHR;
+        }
+        const i = for (&swaps, 0..) |*sw, i| {
+            if (!sw.used) break i;
+        } else return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
+        const n: u32 = @min(ci.minImageCount + config.extra_images, max_swap_images);
+        var sw: Swap = .{ .used = true, .surface = sf_index, .n = n, .extent = .{ ci.imageExtent.width, ci.imageExtent.height } };
+        for (sw.img[0..n]) |*img_slot| {
+            const slot = firstFree(&imgs) orelse @panic("fake: out of image slots");
+            const mem_slot = firstFree(&mems) orelse @panic("fake: out of memory slots");
+            var im: Img = .{
+                .used = true,
+                .bound = true,
+                .swap = true,
+                .format = ci.imageFormat,
+                .width = ci.imageExtent.width,
+                .height = ci.imageExtent.height,
+                .usage = ci.imageUsage,
+            };
+            im.bytes = imageBytesTotal(im);
+            mems[mem_slot] = .{ .used = true, .data = std.heap.page_allocator.alloc(u8, @intCast(im.bytes)) catch @panic("fake: out of memory") };
+            @memset(mems[mem_slot].data, 0xAA);
+            im.mem = mem_slot;
+            imgs[slot] = im;
+            img_slot.* = slot;
+            seen.live_images += 1;
+        }
+        swaps[i] = sw;
+        if (old) |o| swaps[o].retired = true;
+        sf.current = i;
+        sf.swapchains += 1;
+        out.* = handle(vc.VkSwapchainKHR, swap_tag + i * 8);
+        seen.live_swapchains += 1;
+        seen.swapchain_creates += 1;
+        seen.last_swapchain_images = ci.minImageCount;
+        seen.last_swapchain_extent = .{ ci.imageExtent.width, ci.imageExtent.height };
+        seen.last_swapchain_format = ci.imageFormat;
+        seen.last_swapchain_usage = ci.imageUsage;
+        seen.last_swapchain_mode = ci.presentMode;
+        seen.last_swapchain_alpha = ci.compositeAlpha;
+        seen.last_swapchain_transform = ci.preTransform;
+        seen.last_swapchain_had_old = old != null;
+        return vc.VK_SUCCESS;
+    }
+
+    pub fn vkDestroySwapchainKHR(_: vc.VkDevice, swapchain: vc.VkSwapchainKHR, _: [*c]const vc.VkAllocationCallbacks) callconv(.c) void {
+        const i = swapIndex(swapchain);
+        const sw = &swaps[i];
+        std.debug.assert(sw.used);
+        // Presentation may still be using the images unless the queue was waited on, and so may work that was submitted.
+        if (sw.dirty_since_idle and !dead) violate(@src());
+        for (sw.img[0..sw.n]) |slot| {
+            if (imageBusy(imgs[slot])) violate(@src());
+            for (views) |v| if (v.used and v.image == slot) violate(@src()); // views have to go first
+            freeSwapImage(slot);
+        }
+        const sf = &surfs[sw.surface];
+        if (sf.current == i) sf.current = null;
+        sf.swapchains -= 1;
+        sw.* = .{};
+        seen.live_swapchains -= 1;
+    }
+
+    pub fn vkGetSwapchainImagesKHR(_: vc.VkDevice, swapchain: vc.VkSwapchainKHR, count: [*c]u32, out: [*c]vc.VkImage) callconv(.c) vc.VkResult {
+        const sw = swaps[swapIndex(swapchain)];
+        var list: [max_swap_images]vc.VkImage = undefined;
+        for (sw.img[0..sw.n], list[0..sw.n]) |slot, *h| h.* = handle(vc.VkImage, image_tag + slot * 8);
+        return twoCall(vc.VkImage, list[0..sw.n], count, out);
+    }
+
+    pub fn vkAcquireNextImageKHR(_: vc.VkDevice, swapchain: vc.VkSwapchainKHR, timeout: u64, semaphore: vc.VkSemaphore, fence: vc.VkFence, index: [*c]u32) callconv(.c) vc.VkResult {
+        if (config.on_acquire) |f| f();
+        seen.acquires += 1;
+        seen.acquire_timeout_ns = timeout;
+        if (failNow()) return config.fail_result;
+        const sw = &swaps[swapIndex(swapchain)];
+        if (bad(!sw.used or fence != null or semaphore == null, @src())) return vc.VK_ERROR_INITIALIZATION_FAILED;
+        const cfg = config.surface;
+        if (config.acquire_result != vc.VK_SUCCESS and config.acquire_result != vc.VK_SUBOPTIMAL_KHR) return config.acquire_result;
+        if (sw.retired) return vc.VK_ERROR_OUT_OF_DATE_KHR;
+        if (cfg.lost) return vc.VK_ERROR_SURFACE_LOST_KHR;
+        if (cfg.extent_fixed and cfg.resize_out_of_date and (sw.extent[0] != cfg.extent[0] or sw.extent[1] != cfg.extent[1])) return vc.VK_ERROR_OUT_OF_DATE_KHR;
+        // A hidden or covered window never frees an image; neither does a full set of images in flight.
+        const free_image: ?usize = if (cfg.occluded) null else for (sw.state[0..sw.n], 0..) |st, k| {
+            if (st == .free) break k;
+        } else null;
+        const chosen = free_image orelse {
+            seen.acquire_timeouts += 1;
+            return if (timeout == 0) vc.VK_NOT_READY else vc.VK_TIMEOUT;
+        };
+        const sm = &sems[semIndex(semaphore)];
+        // The semaphore has to be unsignalled and not waited on by work that has not run.
+        if (bad(sm.timeline or sm.signaled or (!dead and sm.wait_serial > executed_through), @src())) return vc.VK_ERROR_INITIALIZATION_FAILED;
+        sm.signaled = true;
+        sm.signal_serial = 0;
+        sw.state[chosen] = .acquired;
+        // An acquired image has undefined contents.
+        const im = imgs[sw.img[chosen]];
+        @memset(mems[im.mem].data, 0xAA);
+        index.* = @intCast(chosen);
+        seen.last_acquired_image = @intCast(chosen);
+        return config.acquire_result;
+    }
+
+    pub fn vkQueuePresentKHR(_: vc.VkQueue, info: [*c]const vc.VkPresentInfoKHR) callconv(.c) vc.VkResult {
+        if (config.on_present) |f| f();
+        seen.presents += 1;
+        if (failNow()) return config.fail_result;
+        const pi = info.*;
+        if (bad(pi.swapchainCount != 1 or pi.waitSemaphoreCount != 1, @src())) return vc.VK_ERROR_INITIALIZATION_FAILED;
+        const sw_index = swapIndex(pi.pSwapchains[0]);
+        const sw = &swaps[sw_index];
+        const image = pi.pImageIndices[0];
+        seen.last_present_image = image;
+        const sm = &sems[semIndex(pi.pWaitSemaphores[0])];
+        if (bad(sm.timeline or !sm.signaled, @src())) return vc.VK_ERROR_INITIALIZATION_FAILED;
+        sm.signaled = false;
+        if (bad(!sw.used or image >= sw.n or sw.state[image] != .acquired, @src())) return vc.VK_ERROR_INITIALIZATION_FAILED;
+        const cfg = config.surface;
+        const failed = (config.present_result != vc.VK_SUCCESS and config.present_result != vc.VK_SUBOPTIMAL_KHR);
+        if (failed or cfg.lost or (cfg.extent_fixed and cfg.resize_out_of_date and (sw.extent[0] != cfg.extent[0] or sw.extent[1] != cfg.extent[1]))) {
+            // Nothing is shown; the image goes back to the swapchain.
+            sw.state[image] = .free;
+            if (failed) return config.present_result;
+            return if (cfg.lost) vc.VK_ERROR_SURFACE_LOST_KHR else vc.VK_ERROR_OUT_OF_DATE_KHR;
+        }
+        sw.dirty_since_idle = true;
+        sw.state[image] = .queued;
+        const pp: PendingPresent = .{ .swap = sw_index, .image = image, .serial = sm.signal_serial };
+        if (pp.serial <= executed_through) {
+            completePresent(pp);
+        } else {
+            const slot = for (&pending_presents) |*slot| {
+                if (slot.* == null) break slot;
+            } else @panic("fake: too many presents waiting for the GPU");
+            slot.* = pp;
+        }
+        return config.present_result;
+    }
 };
+
+// ---------------------------------------------------------------- semaphores, surfaces and swapchains
+
+const sem_tag = 0x60_0000;
+const surface_tag = 0x70_0000;
+const swap_tag = 0x80_0000;
+const max_swap_images = 8;
+
+/// A semaphore. The timeline is the one the port numbers its submissions with. A binary one is signalled by an acquire or a
+/// submission and consumed by one wait (a submission's or a present's); signalling it twice or waiting on it unsignalled is a
+/// violation, and so is destroying it, or acquiring with it again, while work that uses it has not run.
+const Sem = struct {
+    used: bool = false,
+    timeline: bool = false,
+    signaled: bool = false,
+    /// The serial of the submission that waits for it, or signals it (0: an acquire signalled it).
+    wait_serial: u64 = 0,
+    signal_serial: u64 = 0,
+};
+
+var sems: [64]Sem = @splat(.{});
+
+fn semIndex(h: vc.VkSemaphore) usize {
+    return (@intFromPtr(h) - sem_tag) / 8;
+}
+
+/// A submission with serial `serial` waits for the binary semaphore `h`.
+fn waitBinary(h: vc.VkSemaphore, serial: u64) void {
+    const sm = &sems[semIndex(h)];
+    if (sm.timeline or !sm.signaled) violate(@src());
+    sm.signaled = false;
+    sm.wait_serial = serial;
+}
+
+/// A submission with serial `serial` signals the binary semaphore `h`.
+fn signalBinary(h: vc.VkSemaphore, serial: u64) void {
+    const sm = &sems[semIndex(h)];
+    if (sm.timeline or sm.signaled or (!dead and sm.wait_serial > executed_through)) violate(@src());
+    sm.signaled = true;
+    sm.signal_serial = serial;
+}
+
+const Surf = struct {
+    used: bool = false,
+    window: usize = 0,
+    /// The swapchain that is not retired, if any.
+    current: ?usize = null,
+    /// Swapchains made from it and not destroyed yet.
+    swapchains: u32 = 0,
+};
+
+var surfs: [8]Surf = @splat(.{});
+
+fn surfIndex(h: vc.VkSurfaceKHR) usize {
+    return (@intFromPtr(h) - surface_tag) / 8;
+}
+
+fn makeSurface(window: usize) ?vc.VkSurfaceKHR {
+    const i = for (&surfs, 0..) |*sf, i| {
+        if (!sf.used) break i;
+    } else return null;
+    surfs[i] = .{ .used = true, .window = window };
+    seen.live_surfaces += 1;
+    seen.last_window = window;
+    return handle(vc.VkSurfaceKHR, surface_tag + i * 8);
+}
+
+/// Where a swapchain image is: with the application, waiting for its picture to be shown, or being shown.
+const SwapImage = enum { free, acquired, queued, displayed };
+
+const Swap = struct {
+    used: bool = false,
+    surface: usize = 0,
+    retired: bool = false,
+    n: u32 = 0,
+    extent: [2]u32 = .{ 0, 0 },
+    img: [max_swap_images]usize = @splat(0),
+    state: [max_swap_images]SwapImage = @splat(.free),
+    /// A present has happened since the queue was last waited on: destroying the swapchain now could pull the images from under it.
+    dirty_since_idle: bool = false,
+};
+
+var swaps: [4]Swap = @splat(.{});
+
+fn swapIndex(h: vc.VkSwapchainKHR) usize {
+    return (@intFromPtr(h) - swap_tag) / 8;
+}
+
+const PendingPresent = struct { swap: usize, image: u32, serial: u64 };
+
+/// Presents whose work (the transition to PRESENT_SRC) has not executed yet.
+var pending_presents: [8]?PendingPresent = @splat(null);
+
+/// The index of the first unused entry of `list`.
+fn firstFree(list: anytype) ?usize {
+    return for (list, 0..) |*e, k| {
+        if (!e.used) break k;
+    } else null;
+}
+
+fn freeSwapImage(slot: usize) void {
+    const im = &imgs[slot];
+    std.heap.page_allocator.free(mems[im.mem].data);
+    mems[im.mem] = .{};
+    im.* = .{};
+    seen.live_images -= 1;
+}
+
+/// The picture of a present reaches the screen: the image has to be in PRESENT_SRC by then. The image shown before goes back to the
+/// swapchain.
+fn completePresent(pp: PendingPresent) void {
+    const sw = &swaps[pp.swap];
+    if (!sw.used) return;
+    const slot = sw.img[pp.image];
+    if (imgs[slot].layout != vc.VK_IMAGE_LAYOUT_PRESENT_SRC_KHR) violate(@src());
+    seen.presents_shown += 1;
+    const data = mems[imgs[slot].mem].data;
+    @memcpy(&seen.shown_pixels, data[0..seen.shown_pixels.len]);
+    for (sw.state[0..sw.n]) |*st| {
+        if (st.* == .displayed) st.* = .free;
+    }
+    sw.state[pp.image] = .displayed;
+}
+
+/// The slot of the fake image behind image `image` of the swapchain in slot `swapchain`, for `imageContents` and the like.
+pub fn swapchainImage(swapchain: usize, image: usize) usize {
+    return swaps[swapchain].img[image];
+}
+
+/// How many images the swapchain in slot `swapchain` has, and the state of image `image`: free, acquired, queued or displayed.
+pub fn swapchainImageCount(swapchain: usize) usize {
+    return swaps[swapchain].n;
+}
+
+/// The name of the state of a swapchain image (`free`, `acquired`, `queued` or `displayed`).
+pub fn swapchainImageState(swapchain: usize, image: usize) []const u8 {
+    return @tagName(swaps[swapchain].state[image]);
+}
+
+/// Whether the swapchain in slot `swapchain` is retired (replaced by a newer one but not destroyed yet).
+pub fn swapchainRetired(swapchain: usize) bool {
+    return swaps[swapchain].retired;
+}
 
 // ---------------------------------------------------------------- memory, buffers and commands
 
@@ -868,6 +1355,19 @@ fn syncExecute() void {
         queued_len -= 1;
         std.mem.copyForwards(Queued, queued[i..queued_len], queued[i + 1 .. queued_len + 1]);
     }
+    for (&pending_presents) |*slot| {
+        const pp = slot.* orelse continue;
+        if (pp.serial > executed_through) continue;
+        slot.* = null;
+        completePresent(pp);
+    }
+}
+
+/// The GPU finishes everything that was submitted, as `vkQueueWaitIdle` and `vkDeviceWaitIdle` wait for, presentation included.
+fn drainQueue() void {
+    for (queued[0..queued_len]) |q| config.counter_value = @max(config.counter_value, q.serial);
+    syncExecute();
+    for (&swaps) |*sw| sw.dirty_since_idle = false;
 }
 
 /// Whether a submission that has not executed yet uses the buffer (destroying it then is a violation, unless the GPU is gone).
@@ -918,6 +1418,8 @@ const Img = struct {
     samples: u32 = 1,
     usage: u32 = 0,
     three_d: bool = false,
+    /// Owned by a swapchain: no memory of its own to bind, and it goes back to UNDEFINED contents each time it is acquired.
+    swap: bool = false,
     bytes: u64 = 0,
     /// The layout after the work that has executed.
     layout: vc.VkImageLayout = vc.VK_IMAGE_LAYOUT_UNDEFINED,
@@ -1224,7 +1726,7 @@ fn execute(cmd: *Cmd) void {
                 // The old layout must be what the image is in (UNDEFINED discards the contents, which is allowed but the port
                 // never does it for an image that has any).
                 if (ib.old != im.layout and ib.old != vc.VK_IMAGE_LAYOUT_UNDEFINED) violate(@src());
-                if (ib.old == vc.VK_IMAGE_LAYOUT_UNDEFINED and im.layout != vc.VK_IMAGE_LAYOUT_UNDEFINED) violate(@src());
+                if (ib.old == vc.VK_IMAGE_LAYOUT_UNDEFINED and im.layout != vc.VK_IMAGE_LAYOUT_UNDEFINED and !im.swap) violate(@src());
                 if (!ib.whole) violate(@src()); // the fake tracks one layout per image
                 im.layout = ib.new;
             }

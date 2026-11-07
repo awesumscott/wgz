@@ -44,8 +44,10 @@ pub fn copyFromStaging(dev: *Device, cmd: vc.VkCommandBuffer, staging: vc.VkBuff
     if (dst.usage & map_read != 0) dev.pending.host_barrier = true;
 }
 
-/// The barrier for using `tex` as `usages` in one scope, added to `batch`; returns the layout the scope's commands see.
+/// The barrier for using `tex` as `usages` in one scope, added to `batch`; returns the layout the scope's commands see. The first
+/// use of a surface texture also takes its acquire semaphore in as a wait of the submission these commands go out in.
 fn textureScope(batch: anytype, tex: *Texture, usages: state.TextureUsages) vc.VkImageLayout {
+    tex.useSurfaceLocked();
     batch.addImage(tex.tracker.useScope(usages), tex.image, tex.imageAspects());
     return state.TextureState.scopeLayout(usages);
 }
@@ -53,6 +55,7 @@ fn textureScope(batch: anytype, tex: *Texture, usages: state.TextureUsages) vc.V
 const copy_dst_only = state.TextureUsages.initMany(&.{.copy_dst});
 const copy_src_only = state.TextureUsages.initMany(&.{.copy_src});
 const attachment_only = state.TextureUsages.initMany(&.{.color_attachment});
+const present_only = state.TextureUsages.initMany(&.{.present});
 
 /// Zero-fills the uninitialised subresources of `r` (marking them initialised) with clears in `cmd`, just before the barrier of
 /// the use that needs their contents. Does nothing for subresources already initialised. Caller holds the device mutex and `cmd`
@@ -101,6 +104,38 @@ pub fn copyStagingToTexture(dev: *Device, cmd: vc.VkCommandBuffer, staging: vc.V
     const layout = textureScope(&batch, tex, copy_dst_only);
     emit(dev, cmd, &batch);
     dev.fns.vkCmdCopyBufferToImage.?(cmd, staging, tex.image, layout, 1, &copy);
+}
+
+fn pendingWait(tex: *const Texture) usize {
+    return if (tex.swap) |s| @intFromBool(s.wait_pending) else 0;
+}
+
+/// How many acquire-semaphore waits the commands of `cbs` can add to their submission: one for each use of a surface texture that
+/// still has its semaphore to take in (a texture used twice counts twice, since this only sizes the reservation).
+pub fn surfaceUses(cbs: []const *encoder.CommandBuffer) usize {
+    var n: usize = 0;
+    for (cbs) |cb| {
+        for (cb.commands) |command| switch (command) {
+            .copy_buffer, .end_render_pass => {},
+            .copy_buffer_to_texture, .copy_texture_to_buffer => |copy| n += pendingWait(copy.texture),
+            .copy_texture_to_texture => |copy| n += pendingWait(copy.src) + pendingWait(copy.dst),
+            .begin_render_pass => |pass| for (pass.colors) |att| {
+                n += pendingWait(att.view.texture);
+            },
+        };
+    }
+    return n;
+}
+
+/// Records the end of a surface texture's frame: a frame nothing drew into is zero-filled first (the presentation engine must not
+/// show whatever the image held), then the image goes to `PRESENT_SRC`. `can_clear` says whether the swapchain's images can be
+/// cleared (they were created with `TRANSFER_DST`). Caller holds the device mutex; `serial` is the submission's.
+pub fn present(dev: *Device, cmd: vc.VkCommandBuffer, tex: *Texture, can_clear: bool, serial: u64) void {
+    if (can_clear) ensureInit(dev, cmd, tex, .{ .mip = 0, .layer = 0, .layers = 1, .aspect = .all });
+    var batch: state.Batch(1) = .{};
+    _ = textureScope(&batch, tex, present_only);
+    emit(dev, cmd, &batch);
+    tex.last_use_serial = serial;
 }
 
 /// Makes the writes recorded so far visible to the host (for buffers the CPU maps to read after the submission completes).

@@ -43,7 +43,7 @@ const Headless = @This();
 /// Initializes in place (the error callback holds a pointer to `self`, so it must not move).
 pub fn init(self: *Headless, opts: Options) InitError!void {
     const software = opts.software orelse (builtin.target.os.tag == .linux);
-    const backend = opts.backend orelse if (gpu.impl == .port) gpu.BackendType.vulkan else if (builtin.target.os.tag == .windows) .d3d12 else .default;
+    const backend = opts.backend orelse gpu.default_backend;
     self.error_count = 0;
     self.last_error_len = 0;
     self.enabled_len = 0;

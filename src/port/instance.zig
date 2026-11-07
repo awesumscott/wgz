@@ -37,7 +37,30 @@ pub const Live = struct {
     messenger: vc.VkDebugUtilsMessengerEXT = null,
     /// Whether `Source.system` took a reference on the loader.
     holds_loader: bool,
+    /// The surface extensions that were enabled.
+    surfaces: SurfaceExtensions = .{},
 };
+
+/// Which surface extensions an instance was created with.
+pub const SurfaceExtensions = struct {
+    /// `VK_KHR_surface`: capabilities and presentation queries.
+    base: bool = false,
+    /// `VK_KHR_win32_surface`.
+    win32: bool = false,
+    /// `VK_KHR_android_surface`.
+    android: bool = false,
+};
+
+fn surfaceExtensions(enabled: []const [*:0]const u8) SurfaceExtensions {
+    var out: SurfaceExtensions = .{};
+    for (enabled) |e| {
+        const name = std.mem.span(e);
+        if (std.mem.eql(u8, name, "VK_KHR_surface")) out.base = true;
+        if (std.mem.eql(u8, name, "VK_KHR_win32_surface")) out.win32 = true;
+        if (std.mem.eql(u8, name, "VK_KHR_android_surface")) out.android = true;
+    }
+    return out;
+}
 
 /// Whether the instance can serve adapters.
 pub const State = union(enum) {
@@ -175,7 +198,7 @@ fn start(gpa: Allocator, getter: vk.InstanceGetter, holds_loader: bool, want_val
         }
         return unavailable("the Vulkan instance lacks {s}", .{missing.*});
     };
-    var live: Live = .{ .getter = getter, .handle = handle, .fns = fns, .holds_loader = holds_loader };
+    var live: Live = .{ .getter = getter, .handle = handle, .fns = fns, .holds_loader = holds_loader, .surfaces = surfaceExtensions(extensions) };
     if (layer_count != 0) createMessenger(&live, extensions);
     return .{ .live = live };
 }

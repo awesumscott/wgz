@@ -16,6 +16,7 @@ const format = @import("format.zig");
 const state_mod = @import("state.zig");
 const adapter_mod = @import("adapter.zig");
 const device_mod = @import("device.zig");
+const surface_mod = @import("surface.zig");
 
 const Allocator = std.mem.Allocator;
 const vc = vk.c;
@@ -404,8 +405,20 @@ pub const Texture = struct {
     init_bits: []u64 = &.{},
     /// Bits per (mip, layer): 2 for a format with both depth and stencil, else 1.
     aspect_count: u8 = 1,
+    /// Set on a surface texture, whose `image` belongs to a swapchain (the texture holds a reference to it).
+    swap: ?Presentable = null,
 
     pub const kind: object.Kind = .texture;
+
+    /// What a surface texture knows of its swapchain image.
+    pub const Presentable = struct {
+        chain: *surface_mod.Swapchain,
+        index: u32,
+        /// The acquire semaphore of the image.
+        slot: *surface_mod.Slot,
+        /// Whether no submission has taken the acquire semaphore yet. Guarded by the device mutex.
+        wait_pending: bool,
+    };
 
     /// A range of subresources: `mips` levels from `mip`, `layers` layers from `layer`, and `aspect`.
     pub const SubRange = struct {
@@ -536,6 +549,28 @@ pub const Texture = struct {
         return self;
     }
 
+    /// A texture for a swapchain image of `info`, made before the image is acquired so that acquiring cannot fail for want of
+    /// memory. It owns no image yet: `Surface.acquire` fills in `image` and `swap`. Its subresource starts uninitialised, like every
+    /// texture's: the contents of an acquired image are undefined, so a load becomes a clear to zero.
+    pub fn createPresentable(dev: *Device, info: Info, resolved: format.Resolved) Allocator.Error!*Texture {
+        const self = try dev.gpa().create(Texture);
+        errdefer dev.gpa().destroy(self);
+        const words = try dev.gpa().alloc(u64, 1);
+        words[0] = 0;
+        self.* = .{ .object = .init(.texture), .device = dev, .id = dev.instance().nextId(), .info = info, .resolved = resolved, .init_bits = words };
+        object.retain(dev);
+        return self;
+    }
+
+    /// Takes the acquire semaphore of a surface texture into the next submission the first time a command uses it. Caller holds the
+    /// device mutex and has checked `Device.surfaceWaitRoom`.
+    pub fn useSurfaceLocked(self: *Texture) void {
+        const s = &(self.swap orelse return);
+        if (!s.wait_pending) return;
+        s.wait_pending = false;
+        self.device.noteSurfaceWaitLocked(s.slot);
+    }
+
     /// Creates the image and binds its memory. The contents are not cleared: every subresource starts uninitialised (see
     /// `init_bits`). Caller holds the device mutex; on failure nothing is left behind.
     fn allocateLocked(self: *Texture) (vk.Error || error{OutOfMemory})!void {
@@ -559,9 +594,11 @@ pub const Texture = struct {
         dev.mutex.lock();
         self.releaseResourcesLocked();
         dev.mutex.unlock();
+        const chain = if (self.swap) |s| s.chain else null;
         dev.gpa().free(self.init_bits);
         self.object.poison();
         dev.gpa().destroy(self);
+        if (chain) |ch| object.release(ch);
         object.release(dev);
     }
 

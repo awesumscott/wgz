@@ -89,11 +89,6 @@ pub const entries: []const Entry = &.{
     .{ .name = "fault_tests.test.fault: GpuTimer.init fails at every creation without keeping anything, and then succeeds", .reason = slice_c5 },
     .{ .name = "gpu_tests.test.compute: storage buffer round trip on Vulkan (Windows only; the default there is D3D12)", .reason = slice_b },
     .{ .name = "acid_tests.test.acid scenes match the references on Vulkan (Windows only; the default there is D3D12)", .reason = slice_c4 },
-    // Windows-only tests: a window surface needs the surfaces slice.
-    .{ .name = "surface_win32_tests.test.hidden parent + child: window metrics and surface configure/acquire/present", .reason = slice_d, .only_on = .windows },
-    .{ .name = "frame_loop_win32_tests.test.frame loop: renders on its own thread, follows resizes, runs posted closures, stops cleanly", .reason = slice_d, .only_on = .windows },
-    .{ .name = "frame_loop_win32_tests.test.frame loop with on_tick: idle renders nothing, a wake or post ticks at once, render resumes frames, stop wakes the sleeper", .reason = slice_d, .only_on = .windows },
-    .{ .name = "frame_loop_win32_tests.test.frame loop: a frame the tick asked for is retried until presented after a failed acquire or view, without a second wake", .reason = slice_d, .only_on = .windows },
 };
 
 /// The slice of `docs/design/vulkan-backend.md` that clears each entry. A test that makes a shader module also waits for the WGSL
@@ -104,7 +99,6 @@ const slice_c3 = "slice c3: depth, stencil and MSAA (and the WGSL emitter, 01M6S
 const slice_c4 = "slice c4: sampling, storage textures, formats and acid (and the WGSL emitter, 01M6SAAWM)";
 const slice_c5 = "slice c5: query sets and timestamps";
 const slice_c5_shader = "slice c5: query sets and timestamps (and the WGSL emitter, 01M6SAAWM)";
-const slice_d = "slice d: surfaces and present";
 
 test "find returns the entry of a listed name only" {
     const list = [_]Entry{ .{ .name = "a", .reason = "r1" }, .{ .name = "b", .reason = "r2" } };

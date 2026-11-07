@@ -153,7 +153,7 @@ test "hidden parent + child: window metrics and surface configure/acquire/presen
     defer instance.deinit();
     const surf = try child.createSurface(instance);
     defer surf.deinit();
-    const adapter = try instance.requestAdapter(.{ .backend_type = .d3d12 });
+    const adapter = try instance.requestAdapter(.{ .backend_type = gpu.default_backend });
     defer adapter.deinit();
     const device = try adapter.requestDevice(instance, .{});
     defer device.deinit();

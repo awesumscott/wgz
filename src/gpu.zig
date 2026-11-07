@@ -260,6 +260,9 @@ pub const BackendType = enum(u32) {
     opengles = c.WGPUBackendType_OpenGLES,
     _,
 };
+/// The backend a request names by default: Vulkan on the port (its only backend), D3D12 on Windows with wgpu-native (as the tests
+/// and the demo ran before the port), else whatever the adapter offers. `Headless` and the Win32 tests and demo all use this one rule.
+pub const default_backend: BackendType = if (impl == .port) .vulkan else if (builtin.target.os.tag == .windows) .d3d12 else .default;
 pub const ErrorType = enum(u32) { none = c.WGPUErrorType_NoError, validation = c.WGPUErrorType_Validation, out_of_memory = c.WGPUErrorType_OutOfMemory, internal = c.WGPUErrorType_Internal, unknown = c.WGPUErrorType_Unknown, _ };
 pub const MapStatus = enum(u32) { success = c.WGPUMapAsyncStatus_Success, cancelled = c.WGPUMapAsyncStatus_CallbackCancelled, @"error" = c.WGPUMapAsyncStatus_Error, aborted = c.WGPUMapAsyncStatus_Aborted, _ };
 

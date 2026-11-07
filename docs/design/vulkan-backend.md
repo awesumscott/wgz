@@ -71,7 +71,7 @@ Probes: a raw Vulkan program (translate-c'd `vulkan_core.h`, loader opened at ru
   - Test builds wrap it in the fault allocator.
   - An encoder's command stream lives in an arena that is freed with its command buffer.
 - Threads: wgz creates a device on one thread, uses it from the frame-loop render thread, and releases objects from either; the error callback runs on the calling thread.
-  - Each device has one `std.Thread.Mutex` around its shared state: submissions, allocators, pending writes, the deferred list, descriptor pools, the state tracker and swapchains.
+  - Each device has one `std.Thread.Mutex` around its shared state: submissions, allocators, pending writes, the deferred list, descriptor pools, the state tracker and the semaphore slots of swapchains. Each surface has a mutex of its own (see "Surfaces and present").
   - The instance has one mutex for its adapter list and ready-callback list.
   - Encoders and passes are single-threaded, per `webgpu.h`.
   - Callbacks (uncaptured error, map, request, lost) are collected under the lock and fired after it is released, so they may call back into the API.
@@ -193,25 +193,41 @@ Probes: a raw Vulkan program (translate-c'd `vulkan_core.h`, loader opened at ru
 ### Surfaces and present
 
 - Extensions: the instance enables `VK_KHR_surface`, `VK_KHR_win32_surface` and `VK_KHR_android_surface` when the loader offers them, and `VK_EXT_debug_utils` for debug groups. Without `VK_KHR_swapchain` on the device, `configure` is an error.
+- Objects (`surface.zig`):
+  - A `Surface` (the handle) owns a `Native` (the `VkSurfaceKHR`, which holds the instance) and, while configured, a device reference and a `Swapchain`.
+  - A swapchain holds the device and the `Native`; it owns the images, the acquire-semaphore ring and one render-finished semaphore per image.
+  - Each surface texture holds its swapchain, so the swapchain and the window live until the last texture, view and submission using them is gone. Its destruction first waits for the queue to idle (presentation included).
+  - `Surface.mutex` serialises configure, unconfigure, acquire and present, which a swapchain's calls need. It is a leaf below the device mutex that nothing the device does takes. References, errors and loss callbacks wait until it is released (`Pending.settle`).
+  - The device has a `queue_mutex` for `vk_queue`: `submitLocked` takes it inside the device mutex, and the present and the idle wait take it alone. Waiting on the presentation engine therefore does not hold the device mutex.
 - Creation and capabilities:
-  - `wgpuInstanceCreateSurface` reads the HWND or ANativeWindow chain and creates the matching `VkSurfaceKHR`. The surface holds an instance reference.
-  - `GetCapabilities` maps surface formats to WebGPU formats in driver order: BGRA8 and RGBA8 (UNORM and SRGB), RGBA16F, RGB10A2, with the `SRGB_NONLINEAR` colour space. It also maps present modes and alpha modes. Usages are `render_attachment|copy_src|copy_dst|texture_binding`, limited to `supportedUsageFlags`.
+  - `wgpuInstanceCreateSurface` reads the HWND or ANativeWindow chain and creates the matching `VkSurfaceKHR`. It returns null, which wgz turns into `CreateFailed`, when there is no such source, the platform extension is missing or Vulkan refuses: creation has no device to report to.
+  - `GetCapabilities` maps surface formats to WebGPU formats in driver order: BGRA8 and RGBA8 (UNORM and SRGB), RGBA16F, RGB10A2, with the `SRGB_NONLINEAR` colour space.
+    - Present modes come in `webgpu.h` order; alpha modes as opaque, premultiplied, unpremultiplied, inherit, so that `Auto` is the first.
+    - Usages follow `supportedUsageFlags`: `render_attachment` (colour attachment), `texture_binding` (sampled), `copy_dst` (transfer destination) and `copy_src` (transfer source and destination, since every texture is cleared before its first read).
+    - A device without `VK_KHR_swapchain`, or a queue family that cannot present to the window, gets `Error` and empty capabilities.
+    - The arrays come from the allocator `wgpuAdapterGetInfo` uses and `FreeMembers` frees them.
 - `configure`:
-  - Validates the format and present mode against the capabilities. Unsupported is a validation error, as in wgpu-core.
-  - Recreating: waits for the queue to idle, creates the swapchain with `oldSwapchain`, then destroys the old one.
-  - Extent: the configured size, clamped to the min and max image extent. When `currentExtent` is defined and differs, acquires report `SuccessSuboptimal`.
-  - Image count: `max(minImageCount, 2)`, or `max(minImageCount, 3)` for mailbox, clamped to `maxImageCount`. `frame_loop` renders on demand and presents at most one frame per wake, so a third FIFO image would add one vsync of latency and no throughput.
-  - `preTransform` is `IDENTITY` when supported, else `currentTransform`. Alpha mode `Auto` becomes `OPAQUE` when supported, else the first supported mode.
-- Acquire:
-  - `vkAcquireNextImageKHR` runs with a 100 ms timeout. That bound keeps `FrameLoop.stop` under its tested 500 ms, and an occluded or hidden window becomes `Timeout`, which `frame_loop` already retries with backoff while keeping the owed frame, instead of parking the render thread in the driver.
+  - Validates the format, usage, present mode and alpha mode against the capabilities, and refuses view formats. A problem is an uncaptured validation error of the device, as in wgpu-core, and the previous configuration stays.
+  - Recreating: the new swapchain is created with `oldSwapchain` and the old one released. It is destroyed with its last user, since a view of an earlier frame can still hold it.
+  - `unconfigure` destroys a swapchain nothing else uses at once. One that is still used is kept as `retired`, for the next configure to pass as `oldSwapchain` (a window belongs to one unretired swapchain).
+  - A configure that fails after validation leaves the surface unconfigured and reports the failure (device loss as a loss).
+  - Extent: the configured size, clamped to the min and max image extent. A zero extent (a minimised window) makes no swapchain: the surface is configured, and acquires report `Outdated` until it is configured again.
+  - Image count: `max(minImageCount, 2)`, or `max(minImageCount, 3)` for mailbox, clamped to `maxImageCount`. `frame_loop` renders on demand and presents at most one frame per wake, so a third FIFO image would add one vsync of latency and no throughput. A driver that makes more images than asked for is used whole.
+  - `preTransform` is `IDENTITY` when supported, else `currentTransform`. Alpha mode `Auto` is the first supported mode, which is `OPAQUE` when supported.
+  - The image usage is the texture usage's Vulkan flags (which always include `TRANSFER_DST`) limited to `supportedUsageFlags`.
+- Acquire (`getCurrentTexture`):
+  - `vkAcquireNextImageKHR` runs with a 100 ms timeout and no device lock. That bound keeps `FrameLoop.stop` under its tested 500 ms, and an occluded or hidden window becomes `Timeout`, which `frame_loop` already retries with backoff while keeping the owed frame, instead of parking the render thread in the driver.
   - Results: `SUCCESS` → `SuccessOptimal`, `SUBOPTIMAL` → `SuccessSuboptimal`, `TIMEOUT`/`NOT_READY` → `Timeout`, `OUT_OF_DATE` → `Outdated`, `SURFACE_LOST` → `Lost`; `DEVICE_LOST` and out-of-memory → `Error`, with device loss recorded.
-  - A zero `currentExtent` (minimised) makes acquire return `Outdated`.
-  - Acquire semaphores come from a ring of image count + 1 binary semaphores, each reused only after the serial that waited on it retires. This also bounds frames in flight to the image count.
-  - The returned texture wraps the image (no memory of its own, layout `UNDEFINED`) and holds a surface reference. A second acquire before present is a validation error.
+  - `Outdated` and `Lost` are remembered until the next configure, so the driver is not asked again.
+  - Before acquiring, the surface asks the driver for `currentExtent`. A zero extent (minimised) is `Outdated`; one that is defined and differs from the swapchain's makes the acquire `SuccessSuboptimal` (a driver may call it out of date itself, as Win32 does).
+  - Acquire semaphores come from a ring of image count + 1 binary semaphores. A slot is free when no acquire or unsubmitted image holds it and, if a submission waited on it, that serial has completed (the acquire reads the timeline first). This also bounds frames in flight to the image count.
+  - The returned texture wraps the image (no memory of its own) and holds the swapchain. Every acquire is a new `Texture` with a fresh tracker (layout `UNDEFINED`) and every subresource uninitialised: the contents of an acquired image are undefined, so a `LOAD` becomes a clear to zero.
+  - Design change: a second `getCurrentTexture` before `present` returns the same texture (a new reference, same status) instead of a validation error. `frame_loop` drops the texture without presenting when it cannot make a view and retries; with an error that retry would fail, and a dropped image cannot be handed back to Vulkan. The texture stays current until `present`, a configure or an unconfigure expires it (state `destroyed`).
 - Submit and present:
-  - The first submit that references the surface texture waits on its acquire semaphore at `ALL_COMMANDS`.
-  - `wgpuSurfacePresent` submits a small command buffer with its own serial. It transitions the image to `PRESENT_SRC`, waits on the acquire semaphore if no submit consumed it (an `on_frame` that failed), and signals the image's render-finished semaphore. Then it calls `vkQueuePresentKHR`.
-  - A present result of `SUBOPTIMAL` or `OUT_OF_DATE` makes the next acquire return `Outdated`, so `frame_loop` reconfigures.
+  - The first use of the surface texture in a submission (or in a `writeTexture` that goes out with the next one) takes its acquire semaphore as a wait at `ALL_COMMANDS`: `Texture.useSurfaceLocked` from the one place every texture use passes (`translate.textureScope`), into `Device.waits`, whose room is reserved before recording. The slot is consumed with that submission's serial.
+  - `wgpuSurfacePresent` submits a small command buffer with its own serial, holding the texture until it retires. It zero-fills a frame nothing drew into (when the swapchain images can be cleared), transitions the image to `PRESENT_SRC` with the usual usage barrier, waits on the acquire semaphore if no submit consumed it, and signals the image's render-finished semaphore. Then it calls `vkQueuePresentKHR` under the queue mutex only, and expires the texture.
+  - A present result of `SUBOPTIMAL` or `OUT_OF_DATE` makes the next acquire return `Outdated`, so `frame_loop` reconfigures; `SURFACE_LOST` makes it `Lost`. The present itself succeeds (an out-of-date one shows nothing). `DEVICE_LOST` loses the device and the present is an error.
+  - A present with nothing acquired is a validation error. A present that cannot allocate fails and leaves the texture current, so presenting again is allowed.
 - Android: `SURFACE_LOST` (the app paused) becomes `Lost`, and the app recreates the surface from its new ANativeWindow.
 
 ### Fault injection
@@ -334,6 +350,7 @@ Tests are written first: a slice's port-unit tests and its newly unskipped wgz t
      - `frame loop with on_tick: idle renders nothing, a wake or post ticks at once, render resumes frames, stop wakes the sleeper`
      - `frame loop: a frame the tick asked for is retried until presented after a failed acquire or view, without a second wake`
    - The Android surface is built (the `aarch64-linux-android` port build compiles and links) but not run; no Android runner exists.
+   - Built (what later slices start from): the fake driver models surfaces (size, occluded, lost), swapchains (images owned by the swapchain, acquire/present with timeouts, out of date and suboptimal, undefined contents after an acquire), binary semaphores and the queue's idle wait, and counts as violations a semaphore signalled twice or waited on unsignalled, a swapchain or semaphore destroyed with work in flight, a swapchain destroyed before the queue idled, views left on its images, and a window with two live unretired swapchains. Slice e's acquire and present faults hook `vk.callCode`, which `surface.zig` calls for both. The frame loop must poll after each frame (`frame_loop` does): only `poll` and `processEvents` retire submissions, and with them the command buffers and the references a submission holds.
 5. **e, driver-level fault injection** (01M6SABC1). Depends on a2; its acquire and present parts depend on d.
    - Covered: everything under "Fault injection", including `on_lost`.
    - New tests in `fault_tests.zig`, which skip unless `gpu.impl == .port`:

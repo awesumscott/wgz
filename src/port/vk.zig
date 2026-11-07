@@ -77,6 +77,14 @@ pub fn call(f: anytype, args: anytype) Error!void {
     return check(@call(.auto, fp, args));
 }
 
+/// As `call`, but returns the success code too, for the calls whose success has shades (`SUBOPTIMAL_KHR` of acquire and present).
+pub fn callCode(f: anytype, args: anytype) Error!c.VkResult {
+    const fp = if (@typeInfo(@TypeOf(f)) == .optional) f.? else f;
+    const r = @call(.auto, fp, args);
+    try check(r);
+    return r;
+}
+
 /// The bits of a Vulkan handle (a pointer on 64-bit targets, an integer on 32-bit ones), 0 for null. Lets code that does not care
 /// about the handle's type (the sub-allocator) store it.
 pub fn handleBits(h: anytype) u64 {
@@ -98,13 +106,18 @@ pub fn handleFrom(comptime T: type, bits: u64) T {
 
 // ---------------------------------------------------------------- dispatch tables
 
+/// The `PFN_<name>` type of an entry point: the translated header's, or the one declared above for the platform surface calls.
+fn pfnType(comptime name: []const u8) type {
+    return if (@hasDecl(c, "PFN_" ++ name)) @field(c, "PFN_" ++ name) else @field(@This(), "PFN_" ++ name);
+}
+
 /// A table of Vulkan entry points: one field per name, typed `PFN_<name>`, null until loaded.
 /// `required` names must all resolve for `load` to succeed; `optional` ones may stay null.
 fn Dispatch(comptime required: []const []const u8, comptime optional: []const []const u8) type {
     const names = required ++ optional;
     const types = blk: {
         var list: [names.len]type = undefined;
-        for (names, 0..) |n, i| list[i] = @field(c, "PFN_" ++ n);
+        for (names, 0..) |n, i| list[i] = pfnType(n);
         break :blk list;
     };
     const attrs = blk: {
@@ -159,6 +172,14 @@ pub const InstanceDispatch = Dispatch(&.{
     // Present only when `VK_EXT_debug_utils` was enabled.
     "vkCreateDebugUtilsMessengerEXT",
     "vkDestroyDebugUtilsMessengerEXT",
+    // Present only when the loader offered `VK_KHR_surface`, and (the two creators) the platform's own surface extension.
+    "vkDestroySurfaceKHR",
+    "vkGetPhysicalDeviceSurfaceSupportKHR",
+    "vkGetPhysicalDeviceSurfaceCapabilitiesKHR",
+    "vkGetPhysicalDeviceSurfaceFormatsKHR",
+    "vkGetPhysicalDeviceSurfacePresentModesKHR",
+    "vkCreateWin32SurfaceKHR",
+    "vkCreateAndroidSurfaceKHR",
 });
 
 /// Entry points loaded for one `VkDevice`.
@@ -202,7 +223,15 @@ pub const DeviceDispatch = Dispatch(&.{
     "vkCmdEndRendering",
     "vkCmdPipelineBarrier2",
     "vkQueueSubmit2",
-}, &.{});
+    "vkQueueWaitIdle",
+}, &.{
+    // Present only when the device was created with `VK_KHR_swapchain`.
+    "vkCreateSwapchainKHR",
+    "vkDestroySwapchainKHR",
+    "vkGetSwapchainImagesKHR",
+    "vkAcquireNextImageKHR",
+    "vkQueuePresentKHR",
+});
 
 /// The base entry points.
 pub const BaseFns = BaseDispatch.Table;
