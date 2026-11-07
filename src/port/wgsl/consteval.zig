@@ -1,4 +1,4 @@
-//! Constant evaluation: literals, conversions, the operators and the constructors over `Value`s, with Tint's errors.
+//! Constant evaluation: literals, conversions, the operators, the constructors and the built-in functions over `Value`s, with Tint's errors.
 //!
 //! Exactness follows the spec. `abstract-int` is an `i64` and every operation that leaves it is an error; `i32` and `u32`
 //! wrap, except division and remainder of the minimum by -1 and the shifts that lose bits or change the sign.
@@ -537,6 +537,238 @@ pub fn construct(ctx: *Ctx, pool: *const Pool, ok: builtins.Ok, args: []const Va
     }
 }
 
+// ---- built-in functions ----
+
+fn isComposite(v: Value) bool {
+    return v == .composite or v == .splat;
+}
+
+/// The float in `v` (`abstract-float` or `f32`).
+fn floatOf(v: Value) f64 {
+    return switch (v) {
+        .f32 => |x| x,
+        else => v.abstract_float, // the overloads of the float functions only take floats
+    };
+}
+
+fn floatTypeName(like: Value) []const u8 {
+    return if (like == .f32) "f32" else "abstract-float";
+}
+
+fn nonFiniteText(x: f64) []const u8 {
+    if (std.math.isNan(x)) return "nan";
+    return if (x < 0) "-inf" else "inf";
+}
+
+/// A float of the kind of `like` holding `r`, rounded once for `f32`; null when the result is not finite.
+fn rounded(like: Value, r: f64) ?Value {
+    if (like == .f32) {
+        const narrow: f32 = @floatCast(r);
+        return if (std.math.isFinite(narrow)) .{ .f32 = narrow } else null;
+    }
+    return if (std.math.isFinite(r)) .{ .abstract_float = r } else null;
+}
+
+/// `rounded`, or Tint's "value inf cannot be represented as 'f32'".
+fn finite(ctx: *Ctx, like: Value, r: f64) Error!Value {
+    return rounded(like, r) orelse {
+        const shown: f64 = if (like == .f32) @as(f32, @floatCast(r)) else r;
+        return ctx.fail("value {s} cannot be represented as '{s}'", .{ nonFiniteText(shown), floatTypeName(like) });
+    };
+}
+
+/// A float of the kind of `like` holding `x`, which is already representable.
+fn floatLike(like: Value, x: f64) Value {
+    return if (like == .f32) .{ .f32 = @floatCast(x) } else .{ .abstract_float = x };
+}
+
+fn compare(a: Value, b: Value) std.math.Order {
+    return switch (a) {
+        .abstract_int => |x| std.math.order(x, b.abstract_int),
+        .i32 => |x| std.math.order(x, b.i32),
+        .u32 => |x| std.math.order(x, b.u32),
+        .abstract_float => |x| std.math.order(x, b.abstract_float),
+        else => std.math.order(a.f32, b.f32), // only numeric scalars are ordered
+    };
+}
+
+fn roundHalfEven(x: f64) f64 {
+    if (@abs(x - @trunc(x)) == 0.5) return 2.0 * @round(x / 2.0);
+    return @round(x);
+}
+
+fn arith(ctx: *Ctx, op: builtins.BinaryOp, a: Value, b: Value) Error!Value {
+    return scalarBinary(ctx, op, a, b);
+}
+
+/// The value 1 of the numeric kind of `like`.
+fn oneLike(like: Value) Value {
+    return switch (like) {
+        .abstract_float => .{ .abstract_float = 1 },
+        .f32 => .{ .f32 = 1 },
+        .abstract_int => .{ .abstract_int = 1 },
+        .i32 => .{ .i32 = 1 },
+        else => .{ .u32 = 1 },
+    };
+}
+
+fn domainError(ctx: *Ctx, name: []const u8, relation: []const u8) Error {
+    return ctx.fail("{s} must be called with a value {s}", .{ name, relation });
+}
+
+/// A function of one float.
+fn unaryFloat(ctx: *Ctx, f: builtins.Fn, a: Value) Error!Value {
+    const x = floatOf(a);
+    const r: f64 = switch (f) {
+        .cos => @cos(x),
+        .sin => @sin(x),
+        .cosh => std.math.cosh(x),
+        .floor => @floor(x),
+        .fract => x - @floor(x),
+        .round => roundHalfEven(x),
+        .sqrt => if (x < 0) return domainError(ctx, "sqrt", ">= 0") else @sqrt(x),
+        .inverseSqrt => if (x <= 0) return domainError(ctx, "inverseSqrt", "> 0") else 1.0 / @sqrt(x),
+        .log => if (x <= 0) return domainError(ctx, "log", "> 0") else @log(x),
+        .exp => blk: {
+            const e = @exp(x);
+            if (rounded(a, e) == null) return ctx.fail("e^{s} cannot be represented as '{s}'", .{ try scalarText(ctx, a), floatTypeName(a) });
+            break :blk e;
+        },
+        else => unreachable,
+    };
+    return finite(ctx, a, r);
+}
+
+fn powScalar(ctx: *Ctx, a: Value, b: Value) Error!Value {
+    const x = floatOf(a);
+    const y = floatOf(b);
+    const bad = x < 0 or (x == 0 and y <= 0);
+    const r = std.math.pow(f64, x, y);
+    if (!bad) if (rounded(a, r)) |v| return v;
+    return ctx.fail("'{s} ^ {s}' cannot be represented as '{s}'", .{ try scalarText(ctx, a), try scalarText(ctx, b), floatTypeName(a) });
+}
+
+fn clampScalar(ctx: *Ctx, e: Value, low: Value, high: Value) Error!Value {
+    if (compare(low, high) == .gt) {
+        return ctx.fail("clamp called with 'low' ({s}) greater than 'high' ({s})", .{ try scalarText(ctx, low), try scalarText(ctx, high) });
+    }
+    const upper = if (compare(e, low) == .lt) low else e;
+    return if (compare(upper, high) == .gt) high else upper;
+}
+
+fn smoothstepScalar(ctx: *Ctx, low: Value, high: Value, x: Value) Error!Value {
+    if (compare(low, high) == .eq) {
+        return ctx.fail("smoothstep called with 'low' ({s}) equal to 'high' ({s})", .{ try scalarText(ctx, low), try scalarText(ctx, high) });
+    }
+    const zero_v = floatLike(x, 0);
+    const ratio = try arith(ctx, .div, try arith(ctx, .sub, x, low), try arith(ctx, .sub, high, low));
+    const t = try clampScalar(ctx, ratio, zero_v, oneLike(x));
+    const three = floatLike(x, 3);
+    const two = floatLike(x, 2);
+    const inner = try arith(ctx, .sub, three, try arith(ctx, .mul, two, t));
+    return arith(ctx, .mul, try arith(ctx, .mul, t, t), inner);
+}
+
+fn absScalar(v: Value) Value {
+    return switch (v) {
+        .abstract_int => |x| .{ .abstract_int = if (x < 0) 0 -% x else x },
+        .i32 => |x| .{ .i32 = if (x < 0) 0 -% x else x },
+        .abstract_float => |x| .{ .abstract_float = @abs(x) },
+        .f32 => |x| .{ .f32 = @abs(x) },
+        else => v, // u32
+    };
+}
+
+/// A function applied to one component of each argument (`args` all scalars).
+fn scalarCall(ctx: *Ctx, f: builtins.Fn, args: []const Value) Error!Value {
+    switch (f) {
+        .abs => return absScalar(args[0]),
+        .max => return if (compare(args[0], args[1]) == .lt) args[1] else args[0],
+        .min => return if (compare(args[1], args[0]) == .lt) args[1] else args[0],
+        .clamp => return clampScalar(ctx, args[0], args[1], args[2]),
+        .atan2 => return finite(ctx, args[0], std.math.atan2(floatOf(args[0]), floatOf(args[1]))),
+        .pow => return powScalar(ctx, args[0], args[1]),
+        .step => return floatLike(args[0], if (compare(args[1], args[0]) == .lt) 0 else 1),
+        .smoothstep => return smoothstepScalar(ctx, args[0], args[1], args[2]),
+        .mix => {
+            const e3 = args[2];
+            const left = try arith(ctx, .mul, args[0], try arith(ctx, .sub, oneLike(e3), e3));
+            return arith(ctx, .add, left, try arith(ctx, .mul, args[1], e3));
+        },
+        else => return unaryFloat(ctx, f, args[0]),
+    }
+}
+
+/// `scalarCall` over the components of the composite arguments, scalar arguments applying to every component.
+fn componentwise(ctx: *Ctx, f: builtins.Fn, args: []const Value) Error!Value {
+    var n: u32 = 0;
+    var any = false;
+    for (args) |a| if (isComposite(a)) {
+        n = a.count();
+        any = true;
+        break;
+    };
+    if (!any) return scalarCall(ctx, f, args);
+    const out = try ctx.gpa.alloc(Value, n);
+    var buf: [3]Value = undefined;
+    for (out, 0..) |*o, i| {
+        for (args, buf[0..args.len]) |a, *b| b.* = if (isComposite(a)) a.at(@intCast(i)) else a;
+        o.* = try scalarCall(ctx, f, buf[0..args.len]);
+    }
+    return .{ .composite = out };
+}
+
+fn dotOf(ctx: *Ctx, a: Value, b: Value) Error!Value {
+    return dot(ctx, a.count(), ColOf{ .v = a }, ColOf{ .v = b });
+}
+
+fn lengthOf(ctx: *Ctx, e: Value) Error!Value {
+    if (!isComposite(e)) return absScalar(e);
+    const sum = try dotOf(ctx, e, e);
+    return finite(ctx, sum, @sqrt(floatOf(sum)));
+}
+
+fn crossOf(ctx: *Ctx, a: Value, b: Value) Error!Value {
+    const out = try ctx.gpa.alloc(Value, 3);
+    for (out, 0..) |*o, i| {
+        const j: u32 = @intCast((i + 1) % 3);
+        const k: u32 = @intCast((i + 2) % 3);
+        const left = try arith(ctx, .mul, a.at(j), b.at(k));
+        const right = try arith(ctx, .mul, a.at(k), b.at(j));
+        o.* = try arith(ctx, .sub, left, right);
+    }
+    return .{ .composite = out };
+}
+
+fn selectOf(ctx: *Ctx, f: Value, t: Value, cond: Value) Error!Value {
+    if (!isComposite(cond)) return if (cond.bool) t else f;
+    const out = try ctx.gpa.alloc(Value, cond.count());
+    for (out, 0..) |*o, i| o.* = if (cond.at(@intCast(i)).bool) t.at(@intCast(i)) else f.at(@intCast(i));
+    return .{ .composite = out };
+}
+
+/// Evaluates the call of the built-in function `f` (a `@const` one, see `builtins.Fn.isConst`) whose arguments `args`
+/// are constants of the parameter types `builtins.resolveCall` chose. Reports Tint's domain and overflow errors.
+pub fn call(ctx: *Ctx, f: builtins.Fn, args: []const Value) Error!Value {
+    switch (f) {
+        .dot => return dotOf(ctx, args[0], args[1]),
+        .length => return lengthOf(ctx, args[0]),
+        .normalize => {
+            const len = try lengthOf(ctx, args[0]);
+            if (floatOf(len) == 0) return ctx.fail("zero length vector can not be normalized", .{});
+            return lift(ctx, .div, args[0], len);
+        },
+        .cross => return crossOf(ctx, args[0], args[1]),
+        .reflect => {
+            const d = try dotOf(ctx, args[1], args[0]);
+            const k = try arith(ctx, .mul, floatLike(d, 2), d);
+            return lift(ctx, .sub, args[0], try lift(ctx, .mul, args[1], k));
+        },
+        .select => return selectOf(ctx, args[0], args[1], args[2]),
+        else => return componentwise(ctx, f, args),
+    }
+}
+
 const testing = std.testing;
 
 fn testCtx(arena: *std.heap.ArenaAllocator) Ctx {
@@ -884,4 +1116,157 @@ test "prefix operators on splats, and zero values of abstract types" {
     try testing.expectEqual(@as(u32, 2), m.count());
     try testing.expectEqual(@as(u32, 3), m.at(1).count());
     try testing.expect(m.at(1).at(2).eql(.{ .abstract_float = 0 }));
+}
+
+fn af(x: f64) Value {
+    return .{ .abstract_float = x };
+}
+
+fn f32v(x: f32) Value {
+    return .{ .f32 = x };
+}
+
+fn vec(items: []const Value) Value {
+    return .{ .composite = items };
+}
+
+fn callOk(arena: *std.heap.ArenaAllocator, f: builtins.Fn, args: []const Value) !Value {
+    var ctx = testCtx(arena);
+    return call(&ctx, f, args);
+}
+
+fn expectCall(arena: *std.heap.ArenaAllocator, want: Value, f: builtins.Fn, args: []const Value) !void {
+    try testing.expect((try callOk(arena, f, args)).eql(want));
+}
+
+fn expectCallFails(arena: *std.heap.ArenaAllocator, message: []const u8, f: builtins.Fn, args: []const Value) !void {
+    var ctx = testCtx(arena);
+    try expectFails(&ctx, message, call(&ctx, f, args));
+}
+
+test "integer functions" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = &arena;
+    try expectCall(a, ai(3), .abs, &.{ai(-3)});
+    try expectCall(a, .{ .i32 = std.math.minInt(i32) }, .abs, &.{.{ .i32 = std.math.minInt(i32) }});
+    try expectCall(a, .{ .u32 = 7 }, .abs, &.{.{ .u32 = 7 }});
+    try expectCall(a, ai(5), .max, &.{ ai(5), ai(2) });
+    try expectCall(a, ai(2), .min, &.{ ai(5), ai(2) });
+    try expectCall(a, .{ .u32 = 3 }, .clamp, &.{ .{ .u32 = 9 }, .{ .u32 = 1 }, .{ .u32 = 3 } });
+    try expectCall(a, .{ .i32 = 1 }, .clamp, &.{ .{ .i32 = -9 }, .{ .i32 = 1 }, .{ .i32 = 3 } });
+    try expectCall(a, .{ .i32 = 2 }, .clamp, &.{ .{ .i32 = 2 }, .{ .i32 = 1 }, .{ .i32 = 3 } });
+    try expectCallFails(a, "clamp called with 'low' (3) greater than 'high' (2)", .clamp, &.{ ai(1), ai(3), ai(2) });
+    // Componentwise, a scalar applying to every component; the failing component is the one reported.
+    const lows = [_]Value{ ai(0), ai(5) };
+    const highs = [_]Value{ ai(2), ai(4) };
+    const xs = [_]Value{ ai(1), ai(1) };
+    try expectCallFails(a, "clamp called with 'low' (5) greater than 'high' (4)", .clamp, &.{ vec(&xs), vec(&lows), vec(&highs) });
+    const mx = try callOk(a, .max, &.{ vec(&xs), vec(&.{ ai(3), ai(0) }) });
+    try testing.expect(mx.eql(vec(&.{ ai(3), ai(1) })));
+}
+
+test "float functions" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = &arena;
+    try expectCall(a, af(2), .sqrt, &.{af(4)});
+    try expectCall(a, f32v(@floatCast(@sqrt(@as(f64, 2.0)))), .sqrt, &.{f32v(2)});
+    try expectCall(a, af(0.5), .inverseSqrt, &.{af(4)});
+    try expectCall(a, af(1), .exp, &.{af(0)});
+    try expectCall(a, af(0), .log, &.{af(1)});
+    try expectCall(a, af(0), .sin, &.{af(0)});
+    try expectCall(a, af(1), .cos, &.{af(0)});
+    try expectCall(a, af(1), .cosh, &.{af(0)});
+    try expectCall(a, af(8), .pow, &.{ af(2), af(3) });
+    try expectCall(a, af(0), .pow, &.{ af(0), af(2) });
+    try expectCall(a, af(1), .floor, &.{af(1.75)});
+    try expectCall(a, af(-2), .floor, &.{af(-1.25)});
+    try expectCall(a, af(0.75), .fract, &.{af(-1.25)});
+    try expectCall(a, f32v(1), .fract, &.{f32v(-1e-10)}); // rounds up to 1, which the spec allows
+    try expectCall(a, af(std.math.pi / 4.0), .atan2, &.{ af(1), af(1) });
+    try expectCall(a, af(0), .atan2, &.{ af(0), af(0) });
+    try expectCall(a, af(-1.5), .min, &.{ af(-1.5), af(2) });
+    try expectCall(a, af(2), .max, &.{ af(-1.5), af(2) });
+    try expectCall(a, f32v(2.5), .abs, &.{f32v(-2.5)});
+    try expectCall(a, af(0.5), .clamp, &.{ af(-1), af(0.5), af(0.75) });
+    try expectCall(a, af(1), .step, &.{ af(0.5), af(0.5) });
+    try expectCall(a, af(0), .step, &.{ af(0.5), af(0.25) });
+    try expectCall(a, af(0.5), .smoothstep, &.{ af(0), af(1), af(0.5) });
+    try expectCall(a, af(1), .smoothstep, &.{ af(0), af(1), af(7) });
+    try expectCall(a, af(1), .smoothstep, &.{ af(1), af(0), af(-7) }); // edge0 above edge1 descends
+    try expectCall(a, af(2), .mix, &.{ af(1), af(3), af(0.5) });
+    try expectCall(a, f32v(2.5), .mix, &.{ f32v(1), f32v(3), f32v(0.75) });
+    // Componentwise with a scalar factor.
+    const lo = [_]Value{ af(0), af(10) };
+    const hi = [_]Value{ af(2), af(20) };
+    try expectCall(a, vec(&.{ af(1), af(15) }), .mix, &.{ vec(&lo), vec(&hi), af(0.5) });
+}
+
+test "round goes to the even neighbour on a tie" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = &arena;
+    const cases = [_][2]f64{ .{ 0.5, 0 }, .{ 1.5, 2 }, .{ 2.5, 2 }, .{ 3.5, 4 }, .{ -0.5, -0.0 }, .{ -2.5, -2 }, .{ 2.4, 2 }, .{ 2.6, 3 }, .{ -2.6, -3 } };
+    for (cases) |c| try expectCall(a, af(c[1]), .round, &.{af(c[0])});
+}
+
+test "float domain errors and overflow" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = &arena;
+    try expectCallFails(a, "sqrt must be called with a value >= 0", .sqrt, &.{af(-1)});
+    try expectCall(a, af(0), .sqrt, &.{af(0)});
+    try expectCallFails(a, "inverseSqrt must be called with a value > 0", .inverseSqrt, &.{af(0)});
+    try expectCallFails(a, "log must be called with a value > 0", .log, &.{af(0)});
+    try expectCallFails(a, "e^1000.0 cannot be represented as 'abstract-float'", .exp, &.{af(1000)});
+    try expectCallFails(a, "e^100.0 cannot be represented as 'f32'", .exp, &.{f32v(100)});
+    try expectCallFails(a, "value inf cannot be represented as 'f32'", .cosh, &.{f32v(100)});
+    try expectCallFails(a, "value inf cannot be represented as 'abstract-float'", .cosh, &.{af(1000)});
+    try expectCallFails(a, "'-1.0 ^ 2.0' cannot be represented as 'abstract-float'", .pow, &.{ af(-1), af(2) });
+    try expectCallFails(a, "'0.0 ^ 0.0' cannot be represented as 'abstract-float'", .pow, &.{ af(0), af(0) });
+    try expectCallFails(a, "'10.0 ^ 100.0' cannot be represented as 'f32'", .pow, &.{ f32v(10), f32v(100) });
+    try expectCallFails(a, "smoothstep called with 'low' (1.0) equal to 'high' (1.0)", .smoothstep, &.{ af(1), af(1), af(0.5) });
+    try expectCallFails(a, "clamp called with 'low' (3.0) greater than 'high' (2.0)", .clamp, &.{ af(1), af(3), af(2) });
+}
+
+test "vector functions" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = &arena;
+    const v34 = [_]Value{ af(3), af(4) };
+    const v12 = [_]Value{ af(1), af(2) };
+    try expectCall(a, af(11), .dot, &.{ vec(&v34), vec(&v12) });
+    try expectCall(a, af(5), .length, &.{vec(&v34)});
+    try expectCall(a, af(3), .length, &.{af(-3)});
+    try expectCall(a, vec(&.{ af(0.6), af(0.8) }), .normalize, &.{vec(&v34)});
+    const x = [_]Value{ af(1), af(0), af(0) };
+    const y = [_]Value{ af(0), af(1), af(0) };
+    try expectCall(a, vec(&.{ af(0), af(0), af(1) }), .cross, &.{ vec(&x), vec(&y) });
+    try expectCall(a, vec(&.{ af(0), af(0), af(-1) }), .cross, &.{ vec(&y), vec(&x) });
+    // reflect(e1, e2) = e1 - 2 * dot(e2, e1) * e2
+    const incoming = [_]Value{ af(1), af(-1) };
+    const normal = [_]Value{ af(0), af(1) };
+    try expectCall(a, vec(&.{ af(1), af(1) }), .reflect, &.{ vec(&incoming), vec(&normal) });
+    // Integer dot products wrap like the operators.
+    const big = [_]Value{ .{ .i32 = std.math.maxInt(i32) }, .{ .i32 = 0 } };
+    const two = [_]Value{ .{ .i32 = 2 }, .{ .i32 = 0 } };
+    try expectCall(a, .{ .i32 = -2 }, .dot, &.{ vec(&big), vec(&two) });
+    const nothing = [_]Value{ af(0), af(0) };
+    try expectCallFails(a, "zero length vector can not be normalized", .normalize, &.{vec(&nothing)});
+    const huge = [_]Value{ f32v(3e38), f32v(3e38) };
+    try expectCallFails(a, "'300000000549775575777803994281145270272.0 * 300000000549775575777803994281145270272.0' cannot be represented as 'f32'", .length, &.{vec(&huge)});
+}
+
+test "select picks per component" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = &arena;
+    try expectCall(a, ai(2), .select, &.{ ai(1), ai(2), .{ .bool = true } });
+    try expectCall(a, ai(1), .select, &.{ ai(1), ai(2), .{ .bool = false } });
+    const f = [_]Value{ ai(1), ai(2) };
+    const t = [_]Value{ ai(3), ai(4) };
+    const cond = [_]Value{ .{ .bool = true }, .{ .bool = false } };
+    try expectCall(a, vec(&.{ ai(3), ai(2) }), .select, &.{ vec(&f), vec(&t), vec(&cond) });
+    try expectCall(a, vec(&t), .select, &.{ vec(&f), vec(&t), .{ .bool = true } });
 }
