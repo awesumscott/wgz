@@ -315,8 +315,8 @@ pub const Buffer = struct {
         var kind_: errors.Kind = .validation;
         var queued: ?QueuedMap = null;
         var lost: ?events.Entry = null;
-        if (dev.isLost()) {
-            message = "the device is lost";
+        if (dev.isLost() or dev.closed.load(.acquire)) {
+            message = if (dev.isLost()) "the device is lost" else "the device was released";
             status = c.WGPUMapAsyncStatus_Aborted;
         } else if (self.stateProblem()) |m| {
             message = m;
@@ -488,7 +488,9 @@ pub const Buffer = struct {
             const m = self.map.mapped;
             self.map = .unmapped;
             if (m.staging) |s| {
-                self.uploadStagingLocked(s, &lost) catch |e| {
+                if (dev.closed.load(.acquire)) {
+                    dev.freeBufferLocked(s, 0); // nothing could send the copy; the buffer is going nowhere either
+                } else self.uploadStagingLocked(s, &lost) catch |e| {
                     problem = std.fmt.bufPrint(&text, "cannot upload the initial contents: {t}", .{e}) catch "cannot upload the initial contents";
                 };
             } else if (m.mode == .write and !self.coherent) {

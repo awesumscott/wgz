@@ -115,6 +115,9 @@ pub const Device = struct {
     lost_info: c.WGPUDeviceLostCallbackInfo,
     /// Set once, by the first loss; later losses report nothing.
     lost: std.atomic.Value(bool) = .init(false),
+    /// Set when the last public reference is gone. Nothing may start GPU work after that (nobody could retire it, and its
+    /// references would keep the device alive for ever): `mapAsync` is aborted and a mapped-at-creation upload is dropped.
+    closed: std.atomic.Value(bool) = .init(false),
 
     cmd_pool: vc.VkCommandPool = null,
     /// Command buffers made from the pool, and the ones free for reuse (its capacity is kept at `cmd_total`).
@@ -256,6 +259,7 @@ pub const Device = struct {
         var lost: ?events.Entry = null;
         var dropped: std.ArrayList(Ref) = .empty;
         self.mutex.lock();
+        self.closed.store(true, .release);
         // Without room to submit them the pending writes are dropped: nothing will use the device after this.
         self.flushLocked() catch {
             dropped = self.dropPendingLocked();

@@ -1301,6 +1301,28 @@ test "no feature is reported for the adapter or the device yet" {
     try rig.deinit();
 }
 
+test "after the last public device release a map is aborted and an upload is dropped, so nothing outlives the device" {
+    var rig: Rig = undefined;
+    try rig.init(.{ .devices = &.{discrete()} });
+    const rb = rig.buffer(map_read | copy_dst, 16);
+    const m = rig.mappedBuffer(copy_dst, 16); // staging: unmap would record an upload
+    port.wgpuQueueRelease(rig.queue);
+    port.wgpuDeviceRelease(rig.dev); // the buffers keep the device object alive, the public handles are gone
+    var rec: MapRecord = .{};
+    rig.map(rb, c.WGPUMapMode_Read, 0, 16, &rec, process);
+    rig.pump();
+    try t.expectEqual(@as(u32, 1), rec.calls);
+    try t.expectEqual(@as(c.WGPUMapAsyncStatus, c.WGPUMapAsyncStatus_Aborted), rec.status);
+    try t.expectEqualStrings("the device was released", rec.message());
+    port.wgpuBufferUnmap(m);
+    try t.expectEqual(@as(usize, 0), rig.device.pending.refs.items.len);
+    port.wgpuBufferRelease(rb);
+    port.wgpuBufferRelease(m);
+    port.wgpuAdapterRelease(rig.adapter);
+    port.wgpuInstanceRelease(object.handleOf(c.WGPUInstance, rig.inst));
+    try expectNothingLive();
+}
+
 // ---------------------------------------------------------------- failure sweeps
 
 /// Everything the slice does, once; every call may fail and nothing may leak or crash.
