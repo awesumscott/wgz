@@ -1,0 +1,46 @@
+fn#0 "f"(a: i32) -> i32 {
+  %0 = param 0 : i32
+  %1 = const 0i : i32
+  %2 = gt %0 %1 : bool
+  if %2 {
+    %4 = const 1i : i32
+    return %4
+  } else {
+    %6 = const -5i : i32
+    %7 = lt %0 %6 : bool
+    if %7 {
+      %9 = const -1i : i32
+      return %9
+    } else {
+      %11 = const 0i : i32
+      return %11
+    }
+  }
+}
+fn#1 "g"(a: i32) {
+  %0 = param 0 : i32
+  %1 = const 3i : i32
+  %2 = gt %0 %1 : bool
+  if %2 {
+    return
+  } else {
+  }
+  return
+}
+fn#2 "fs"(v: f32) -> vec4<f32> {
+  %0 = param 0 : f32
+  %1 = const 0.0f : f32
+  %2 = lt %0 %1 : bool
+  if %2 {
+    discard
+  } else {
+  }
+  %5 = const 1i : i32
+  %6 = call fn#0 "f" %5 : i32
+  %7 = convert %6 : f32
+  %8 = splat %7 : vec4<f32>
+  return %8
+}
+entry fragment "fs" fn#2
+  in param 0 location(0) perspective,center : f32
+  out result location(0) perspective,center : vec4<f32>

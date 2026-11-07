@@ -11,6 +11,8 @@ const types = @import("types.zig");
 const ast = @import("ast.zig");
 const source = @import("source.zig");
 const diag = @import("diag.zig");
+const lower = @import("lower.zig");
+const ir_verify = @import("ir_verify.zig");
 
 /// Parses `text` (which must parse), renders it, parses the output and checks the trees are identical and that
 /// rendering is a fixed point. Returns the canonical text, allocated from `gpa` (an arena).
@@ -160,6 +162,12 @@ fn exerciseCheck(arena: std.mem.Allocator, text: []const u8, tree: ast.Ast, res:
     var it = checked.values.keyIterator();
     while (it.next()) |k| try std.testing.expect(checked.node_types[k.*] != types.TypeId.invalid);
     try exerciseInterface(tree, checked);
+    // Whatever the front end accepts lowers to a module that satisfies the IR's invariants.
+    const module = try lower.lower(arena, tree, res, checked);
+    if (try ir_verify.verify(arena, &module)) |violation| {
+        std.debug.print("IR violation: {f}\n{s}\n", .{ violation, text });
+        return error.TestUnexpectedResult;
+    }
 }
 
 /// A module that checked clean has an interface in which every global is a `var` (bound exactly when it is a resource), and

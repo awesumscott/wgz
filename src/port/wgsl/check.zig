@@ -592,7 +592,12 @@ pub const Checker = struct {
     }
 
     fn binaryOp(c: *const Checker, node: Index) builtins.BinaryOp {
-        return switch (c.tree.tokenTag(c.tree.mainToken(node))) {
+        return binaryOpOf(c.tree.tokenTag(c.tree.mainToken(node)));
+    }
+
+    /// The operator a binary operator token stands for.
+    pub fn binaryOpOf(tag: lexer.Tag) builtins.BinaryOp {
+        return switch (tag) {
             .plus => .add,
             .minus => .sub,
             .star => .mul,
@@ -624,9 +629,16 @@ pub const Checker = struct {
         if ((op == .div or op == .rem) and r.value != null and consteval.hasIntegerZero(r.value.?)) {
             return c.failAt(node, "integer division by zero is invalid", .{});
         }
-        const l2 = try c.convertTo(d.lhs, l, resolution.lhs);
+        // `1 << x`: an abstract left operand shifted by a run-time amount has nothing to stay abstract for, so it is concrete.
+        var result_ty = resolution.result;
+        var lhs_ty = resolution.lhs;
+        if ((op == .shl or op == .shr) and r.value == null and c.pool.isAbstract(lhs_ty)) {
+            lhs_ty = try c.pool.concretize(lhs_ty);
+            result_ty = lhs_ty;
+        }
+        const l2 = try c.convertTo(d.lhs, l, lhs_ty);
         const r2 = try c.convertTo(d.rhs, r, resolution.rhs);
-        var out: Info = .{ .ty = resolution.result };
+        var out: Info = .{ .ty = result_ty };
         if (l2.value != null and r2.value != null) {
             if (c.module_scope and (op == .bit_and or op == .bit_or) and c.pool.scalarOf(resolution.lhs).? == .bool) {
                 return c.failAt(node, "operator {s} is not supported on bool constants at module scope", .{op.symbol()});
@@ -715,28 +727,24 @@ pub const Checker = struct {
         return out;
     }
 
+    /// The element type and count of indexing a value of type `store` (a runtime-sized array has no count); null when it cannot be indexed.
+    fn elementOf(c: *Checker, store: TypeId) Allocator.Error!?struct { element: TypeId, count: ?u32 } {
+        return switch (c.pool.get(store)) {
+            .array => |a| .{ .element = a.elem, .count = a.count },
+            .vec => |v| .{ .element = v.elem, .count = v.n },
+            .mat => |m| .{ .element = try c.pool.vec(m.rows, m.elem), .count = m.cols },
+            else => null,
+        };
+    }
+
     fn indexExpr(c: *Checker, node: Index) Error!Info {
         const d = c.tree.data(node);
         const base = try c.expr(d.lhs);
         const index_info = try c.expr(d.rhs);
         const ind = c.indirection(base.ty);
-        var element: TypeId = undefined;
-        var count: ?u32 = null;
-        switch (c.pool.get(ind.store)) {
-            .array => |a| {
-                element = a.elem;
-                count = a.count;
-            },
-            .vec => |v| {
-                element = v.elem;
-                count = v.n;
-            },
-            .mat => |m| {
-                element = try c.pool.vec(m.rows, m.elem);
-                count = m.cols;
-            },
-            else => return c.failAt(node, "cannot index type '{s}'", .{try c.typeName(ind.store)}),
-        }
+        const first = try c.elementOf(ind.store) orelse return c.failAt(node, "cannot index type '{s}'", .{try c.typeName(ind.store)});
+        var element = first.element;
+        const count = first.count;
         var idx = try c.load(d.rhs, index_info);
         idx = try c.concretize(d.rhs, idx);
         if (idx.ty != .i32 and idx.ty != .u32) {
@@ -752,6 +760,11 @@ pub const Checker = struct {
                 if (at < 0 or at >= n) return c.failAt(d.rhs, "index {d} out of bounds [0..{d}]", .{ at, n - 1 });
             }
             position = @intCast(at);
+        }
+        if (position == null and base.value != null and c.pool.isAbstract(base.ty)) {
+            // A constant abstract value indexed at run time has to be concrete (an element that does not fit is an error here).
+            const concrete = try c.concretize(d.lhs, base);
+            element = (try c.elementOf(concrete.ty)).?.element;
         }
         var out: Info = .{ .ty = try c.derived(ind, element) };
         if (base.value != null and position != null) out.value = base.value.?.at(position.?);
@@ -1322,7 +1335,7 @@ pub const Checker = struct {
     }
 
     /// The operator of a compound assignment token.
-    fn compoundOp(tag: lexer.Tag) builtins.BinaryOp {
+    pub fn compoundOp(tag: lexer.Tag) builtins.BinaryOp {
         return switch (tag) {
             .plus_eq => .add,
             .minus_eq => .sub,

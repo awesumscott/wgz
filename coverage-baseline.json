@@ -1,10 +1,10 @@
 {
 	"coverage": {
-		"percent": 99.25,
-		"covered": 13297,
-		"total": 13397,
+		"percent": 99.29,
+		"covered": 14262,
+		"total": 14364,
 		"tests": {
-			"passed": 788,
+			"passed": 820,
 			"skipped": 24,
 			"failed": 0
 		},
@@ -45,8 +45,13 @@
 			"port/wgsl/check.zig": 100.0,
 			"port/wgsl/consteval.zig": 100.0,
 			"port/wgsl/diag.zig": 100.0,
+			"port/wgsl/golden.zig": 100.0,
 			"port/wgsl/interface.zig": 100.0,
+			"port/wgsl/ir.zig": 100.0,
+			"port/wgsl/ir_print.zig": 99.4,
+			"port/wgsl/ir_verify.zig": 100.0,
 			"port/wgsl/lexer.zig": 100.0,
+			"port/wgsl/lower.zig": 99.73,
 			"port/wgsl/parser.zig": 100.0,
 			"port/wgsl/resolve.zig": 100.0,
 			"port/wgsl/source.zig": 100.0,

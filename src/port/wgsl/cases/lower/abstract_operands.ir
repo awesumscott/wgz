@@ -1,0 +1,43 @@
+fn#0 "f"(x: f32, i: i32) -> f32 {
+  local $0 "c" : i32
+  %0 = param 0 : f32
+  %1 = param 1 : i32
+  %2 = const 1.0f : f32
+  %3 = add %0 %2 : f32
+  %4 = const 2.0f : f32
+  %5 = mul %4 %0 : f32
+  %6 = const 4i : i32
+  %7 = local_ptr $0 "c" : ptr<function, i32, read_write>
+  store %7 %6
+  %9 = local_ptr $0 "c" : ptr<function, i32, read_write>
+  %10 = local_ptr $0 "c" : ptr<function, i32, read_write>
+  %11 = load %10 : i32
+  %12 = const 1i : i32
+  %13 = add %11 %12 : i32
+  store %9 %13
+  %15 = const 108.0f : f32
+  %16 = add %15 %0 : f32
+  %17 = const (1.5f, 2.5f) : array<f32, 2>
+  %18 = access %17 %1 spill : f32
+  %19 = const 1i : i32
+  %20 = const 2i : i32
+  %21 = const 0i : i32
+  %22 = gt %1 %21 : bool
+  %23 = select %22 ? %20 : %19 : i32
+  %24 = add %3 %5 : f32
+  %25 = local_ptr $0 "c" : ptr<function, i32, read_write>
+  %26 = load %25 : i32
+  %27 = convert %26 : f32
+  %28 = add %24 %27 : f32
+  %29 = add %28 %16 : f32
+  %30 = add %29 %18 : f32
+  %31 = convert %23 : f32
+  %32 = add %30 %31 : f32
+  %33 = const 2.0f : f32
+  %34 = pow %0 %33 : f32
+  %35 = add %32 %34 : f32
+  %36 = const 0.0f : f32
+  %37 = max %0 %36 : f32
+  %38 = add %35 %37 : f32
+  return %38
+}

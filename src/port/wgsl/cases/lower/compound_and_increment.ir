@@ -1,0 +1,58 @@
+struct S size 32 align 16 { n: u32 @0, v: vec3<f32> @16, }
+global @0 "s" private read_write : S = (0u, splat(0.0f x 3))
+fn#0 "f"(i: u32) {
+  local $0 "a" : array<i32, 4>
+  local $1 "k" : i32
+  %0 = param 0 : u32
+  %1 = const splat(0i x 4) : array<i32, 4>
+  %2 = local_ptr $0 "a" : ptr<function, array<i32, 4>, read_write>
+  store %2 %1
+  %4 = local_ptr $0 "a" : ptr<function, array<i32, 4>, read_write>
+  %5 = access %4 %0 : ptr<function, i32, read_write>
+  %6 = load %5 : i32
+  %7 = const 2i : i32
+  %8 = add %6 %7 : i32
+  store %5 %8
+  %10 = local_ptr $0 "a" : ptr<function, array<i32, 4>, read_write>
+  %11 = const 1u : u32
+  %12 = add %0 %11 : u32
+  %13 = access %10 %12 : ptr<function, i32, read_write>
+  %14 = load %13 : i32
+  %15 = const 1u : u32
+  %16 = shl %14 %15 : i32
+  store %13 %16
+  %18 = global_ptr @0 "s" : ptr<private, S, read_write>
+  %19 = access_const %18 [0] : ptr<private, u32, read_write>
+  %20 = load %19 : u32
+  %21 = const 1u : u32
+  %22 = add %20 %21 : u32
+  store %19 %22
+  %24 = global_ptr @0 "s" : ptr<private, S, read_write>
+  %25 = access_const %24 [1] : ptr<private, vec3<f32>, read_write>
+  %26 = load %25 : vec3<f32>
+  %27 = const 2.0f : f32
+  %28 = splat %27 : vec3<f32>
+  %29 = mul %26 %28 : vec3<f32>
+  store %25 %29
+  %31 = global_ptr @0 "s" : ptr<private, S, read_write>
+  %32 = access_const %31 [1] : ptr<private, vec3<f32>, read_write>
+  %33 = access_const %32 [1] : ptr<private, f32, read_write>
+  %34 = load %33 : f32
+  %35 = const 1.0f : f32
+  %36 = sub %34 %35 : f32
+  store %33 %36
+  %38 = const 3i : i32
+  %39 = local_ptr $1 "k" : ptr<function, i32, read_write>
+  store %39 %38
+  %41 = local_ptr $1 "k" : ptr<function, i32, read_write>
+  %42 = load %41 : i32
+  %43 = const 1i : i32
+  %44 = sub %42 %43 : i32
+  store %41 %44
+  %46 = local_ptr $1 "k" : ptr<function, i32, read_write>
+  %47 = load %46 : i32
+  %48 = const 4i : i32
+  %49 = bit_or %47 %48 : i32
+  store %46 %49
+  return
+}

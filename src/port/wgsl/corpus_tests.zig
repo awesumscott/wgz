@@ -4,58 +4,10 @@
 //! through the build's `cases` module.
 const std = @import("std");
 const tests = @import("parser_tests.zig");
+const golden = @import("golden.zig");
 
-/// The WGSL blocks of a Zig source: each run of `\\` lines is one block. A block that follows a line ending in
-/// `prelude ++` is also returned with the first block (the shared prelude) in front of it, as the code composes it.
-/// Format arguments (`{s}`) become the name `x` and `{{`/`}}` their literal brace.
-fn blocks(gpa: std.mem.Allocator, zig_source: []const u8) ![]const []const u8 {
-    var out: std.ArrayList([]const u8) = .empty;
-    var cur: std.Io.Writer.Allocating = .init(gpa);
-    var in_block = false;
-    var after_prelude = false;
-    var prelude: []const u8 = "";
-    var lines = std.mem.splitScalar(u8, zig_source, '\n');
-    while (true) {
-        const line = lines.next();
-        const trimmed = if (line) |l| std.mem.trimStart(u8, l, " \t") else "";
-        if (line != null and std.mem.startsWith(u8, trimmed, "\\\\")) {
-            if (in_block) try cur.writer.writeByte('\n');
-            try cur.writer.writeAll(trimmed[2..]);
-            in_block = true;
-            continue;
-        }
-        if (in_block) {
-            var text = cur.written();
-            if (std.mem.indexOf(u8, text, "{s}") != null) {
-                text = try std.mem.replaceOwned(u8, gpa, text, "{s}", "x");
-                text = try std.mem.replaceOwned(u8, gpa, text, "{{", "{");
-                text = try std.mem.replaceOwned(u8, gpa, text, "}}", "}");
-            }
-            text = try gpa.dupe(u8, text);
-            if (after_prelude) {
-                try out.append(gpa, try std.mem.concat(gpa, u8, &.{ prelude, "\n", text }));
-            } else try out.append(gpa, text);
-            if (out.items.len == 1 and std.mem.indexOf(u8, text, "@vertex fn vs(") != null) prelude = text;
-            cur = .init(gpa);
-            in_block = false;
-        }
-        if (line == null) break;
-        after_prelude = std.mem.endsWith(u8, std.mem.trimEnd(u8, trimmed, " \t\r"), "prelude ++");
-    }
-    return out.items;
-}
-
-fn oneLineShaders(gpa: std.mem.Allocator, zig_source: []const u8) ![]const []const u8 {
-    var out: std.ArrayList([]const u8) = .empty;
-    const key = ".wgsl = \"";
-    var rest = zig_source;
-    while (std.mem.indexOf(u8, rest, key)) |at| {
-        rest = rest[at + key.len ..];
-        const end = std.mem.indexOfScalar(u8, rest, '"').?;
-        try out.append(gpa, rest[0..end]);
-    }
-    return out.items;
-}
+const blocks = golden.blocks;
+const oneLineShaders = golden.oneLineShaders;
 
 fn expectAllRoundTrip(shaders: []const []const u8, expected_count: usize) !void {
     try std.testing.expectEqual(expected_count, shaders.len);
