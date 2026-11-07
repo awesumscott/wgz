@@ -341,28 +341,28 @@ const Emitter = struct {
     fn constId(e: *Emitter, t: TypeId, v: Value, layout: Layout) Allocator.Error!Id {
         const l = e.norm(t, layout);
         const ty = try e.tyId(t, l);
-        switch (e.pool.get(t)) {
-            .bool => return e.constInst(if (v.bool) .ConstantTrue else .ConstantFalse, ty, &.{}),
-            .i32, .abstract_int => return e.constInst(.Constant, ty, &.{@bitCast(v.i32)}),
-            .u32 => return e.constInst(.Constant, ty, &.{v.u32}),
-            .f32, .abstract_float => return e.constInst(.Constant, ty, &.{@bitCast(v.f32)}),
-            .vec => |vec| return e.composite(ty, vec.elem, v, vec.n, .plain),
-            .mat => |mt| {
-                const column = try e.typeInst(.TypeVector, &.{ try e.tyId(mt.elem, .plain), mt.rows });
-                const parts = try e.arena.alloc(u32, mt.cols);
-                for (parts, 0..) |*p, c| p.* = try e.composite(column, mt.elem, v.at(@intCast(c)), mt.rows, .plain);
-                return e.constInst(.ConstantComposite, ty, parts);
-            },
-            .array => |a| return e.composite(ty, a.elem, v, a.count.?, childLayout(l)),
-            .@"struct" => {
-                const members = e.pool.structInfo(t).members;
-                const parts = try e.arena.alloc(u32, members.len);
-                for (members, parts, 0..) |m, *p, k| p.* = try e.constId(m.type, v.at(@intCast(k)), childLayout(l));
-                return e.constInst(.ConstantComposite, ty, parts);
-            },
-            // Handles and pointers have no constants.
-            else => unreachable,
+        // The constant's own kind says what it is; a composite then takes its shape from the type, a struct being the one left.
+        switch (v) {
+            .bool => |x| return e.constInst(if (x) .ConstantTrue else .ConstantFalse, ty, &.{}),
+            .i32 => |x| return e.constInst(.Constant, ty, &.{@bitCast(x)}),
+            .u32 => |x| return e.constInst(.Constant, ty, &.{x}),
+            .f32 => |x| return e.constInst(.Constant, ty, &.{@bitCast(x)}),
+            else => {},
         }
+        const info = e.pool.get(t);
+        if (info == .vec) return e.composite(ty, info.vec.elem, v, info.vec.n, .plain);
+        if (info == .array) return e.composite(ty, info.array.elem, v, info.array.count.?, childLayout(l));
+        if (info == .mat) {
+            const mt = info.mat;
+            const column = try e.typeInst(.TypeVector, &.{ try e.tyId(mt.elem, .plain), mt.rows });
+            const parts = try e.arena.alloc(u32, mt.cols);
+            for (parts, 0..) |*p, c| p.* = try e.composite(column, mt.elem, v.at(@intCast(c)), mt.rows, .plain);
+            return e.constInst(.ConstantComposite, ty, parts);
+        }
+        const members = e.pool.structInfo(t).members;
+        const parts = try e.arena.alloc(u32, members.len);
+        for (members, parts, 0..) |m, *p, k| p.* = try e.constId(m.type, v.at(@intCast(k)), childLayout(l));
+        return e.constInst(.ConstantComposite, ty, parts);
     }
 
     /// A composite of `n` elements of type `elem`, whose values are those of `v`; a splat's element is built once.
