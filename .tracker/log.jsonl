@@ -204,3 +204,5 @@
 {"op":"setState","id":"01M6SD35XQKBB84GK0RAPM96BN","state":"leased","holder":"vulkan-a2-worktree","ts":1794068654958}
 {"op":"setState","id":"01M6SG0VYB5EJW90PFDBE4AT3Q","state":"leased","holder":"port-coverage-worktree","ts":1794068654979}
 {"op":"setState","id":"01M6SG0VYB5EJW90PFDBE4AT3Q","state":"submitted","ts":1794070927375}
+{"op":"setState","id":"01M6SBHWCGAB1928748R5XBK2A","state":"done","ts":1794071950408}
+{"op":"setState","id":"01M6SBJ18KRPX1916YKR9WBYDM","state":"leased","holder":"wgsl-slice6-worktree","ts":1794071950449}

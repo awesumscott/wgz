@@ -5,6 +5,8 @@ const lexer = @import("lexer.zig");
 const templates = @import("templates.zig");
 const parser = @import("parser.zig");
 const resolve = @import("resolve.zig");
+const check = @import("check.zig");
+const types = @import("types.zig");
 const ast = @import("ast.zig");
 const source = @import("source.zig");
 const diag = @import("diag.zig");
@@ -38,8 +40,9 @@ pub fn expectRoundTrip(gpa: std.mem.Allocator, text: []const u8) ![]const u8 {
     return canonical;
 }
 
-/// Lexes, discovers templates, parses and resolves `text`, rendering every diagnostic and round-tripping what parses. A module
-/// that resolves has a reference for every identifier and each module-scope declaration once, after the ones it depends on.
+/// Lexes, discovers templates, parses, resolves and types `text`, rendering every diagnostic and round-tripping what parses. A
+/// module that resolves has a reference for every identifier and each module-scope declaration once, after the ones it depends
+/// on; one that also types has a type for every literal and name.
 pub fn exercise(arena: std.mem.Allocator, text: []const u8) !void {
     const r = try lexer.lex(arena, text);
     try std.testing.expect(r.tokens.len > 0);
@@ -75,6 +78,12 @@ pub fn exercise(arena: std.mem.Allocator, text: []const u8) !void {
 }
 
 fn exerciseResolve(arena: std.mem.Allocator, text: []const u8, tree: ast.Ast) !void {
+    const lits = try check.scanLiterals(arena, tree);
+    if (lits.diagnostic) |d| {
+        try std.testing.expect(d.span.start < text.len);
+        var w: std.Io.Writer.Discarding = .init(&.{});
+        try diag.render(&w.writer, .{ .path = "fuzz.wgsl", .text = text }, d);
+    }
     const res = try resolve.resolve(arena, tree);
     try std.testing.expectEqual(tree.nodes.len, res.refs.len);
     if (res.diagnostic) |d| {
@@ -92,6 +101,7 @@ fn exerciseResolve(arena: std.mem.Allocator, text: []const u8, tree: ast.Ast) !v
         else => {},
     };
     try std.testing.expectEqual(globals, res.order.len);
+    if (lits.diagnostic == null) try exerciseCheck(arena, text, tree, res, lits);
     for (res.refs, 0..) |maybe, i| {
         const ref = maybe orelse continue;
         try std.testing.expectEqual(ast.Tag.ident, tree.tag(@intCast(i)));
@@ -128,4 +138,23 @@ pub fn mutate(rand: std.Random, buf: []u8, len_in: usize, pool: []const []const 
         }
     }
     return len;
+}
+
+/// Types a module that resolved: a diagnostic is renderable and in range; a clean module has a type for every literal and
+/// every name that refers to a declaration, and no constant value of a node that has no type.
+fn exerciseCheck(arena: std.mem.Allocator, text: []const u8, tree: ast.Ast, res: resolve.Resolution, lits: check.Literals) !void {
+    const checked = try check.check(arena, tree, res, lits);
+    try std.testing.expectEqual(tree.nodes.len, checked.node_types.len);
+    if (checked.diagnostic) |d| {
+        try std.testing.expect(d.span.start <= text.len and d.span.end() <= text.len);
+        var w: std.Io.Writer.Discarding = .init(&.{});
+        try diag.render(&w.writer, .{ .path = "fuzz.wgsl", .text = text }, d);
+        return;
+    }
+    for (tree.nodes.items(.tag), 0..) |tag, i| switch (tag) {
+        .int_literal, .float_literal, .bool_literal => try std.testing.expect(checked.node_types[i] != types.TypeId.invalid),
+        else => {},
+    };
+    var it = checked.values.keyIterator();
+    while (it.next()) |k| try std.testing.expect(checked.node_types[k.*] != types.TypeId.invalid);
 }

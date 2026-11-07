@@ -1,6 +1,6 @@
 //! No-crash test for the front end's phases so far: a seeded mutation loop (byte flips, deletions, splices) over WGSL
-//! samples, asserting lexing, template discovery, parsing, rendering, name resolution and diagnostic rendering return and
-//! keep their invariants (a mutant that parses renders to text that parses to the same tree, and resolves).
+//! samples, asserting lexing, template discovery, parsing, rendering, name resolution, typing and diagnostic rendering return
+//! and keep their invariants (a mutant that parses renders to text that parses to the same tree, and resolves).
 //! `std.testing.fuzz` is not used: a plain seeded loop runs identically in `zig build test` and under coverage.
 const std = @import("std");
 const harness = @import("harness_tests.zig");
@@ -17,6 +17,9 @@ const samples = [_][]const u8{
     "struct S { a: array<S, 2> } const k = k2; const k2 = k; fn f(p: S) { let max = p; let p = max; var<private> v: ptr<function, f32>; f(g(p)); } fn g(x: S) -> S { { let x = x; } for (var i = 0; i < 2; i++) { var i = 1u; } return x; }\n",
     "@group(0) @binding(0) var<storage, read_write> a: array<vec4f>; @group(0) @binding(1) var t: texture_storage_2d<r32float, write>; fn f() { let r = read; var s: texture_2d<f32>; let q = sinh(read_write(a)); loop { let z = 1; continuing { z = x; } } }\n",
     "const A = 1 << 2 | 3; alias V = array<vec2<f32>, 4>; override o: f32; const_assert A > 0; struct S { @align(16) a: f32, b: ptr<function, u32>, } ;;\n",
+    "struct S { a: f32, b: vec2<i32>, c: array<u32, 3> } const K = 3u; const V = vec3(1, 2.5, 3) * 2; var<private> g: S = S(1, vec2(1, 2), array(1u, 2u, 3u)); fn f(p: mat3x3f, i: u32) -> f32 { var v = vec4f(V, 1); v.xy = vec2f(v.zw); let m = p * v.xyz + vec3f(g.a); return m[i % 3u] + f32(g.c[K - 1u]) + v.w; }\n",
+    "const A = 1 << 62; const B = 9223372036854775807 + 1; const C: i32 = -2147483648; const D: u32 = 4294967295; const E = 1e308 * 10; const F = 1.0f / 0.0f; const G = (-2147483647i - 1i) / -1i; const H = 5 / 0; const I = 0xffffffffu << 1u; const J = array<f32, 2 + 1>(1, 2, 3)[1]; const L = vec3u(1, 2, 3) >> vec3u(1);\n",
+    "fn f(a: ptr<function, i32>) { var x = 1; let p = &x; let q = *p + 1; var arr: array<vec2f, 2>; let r = &arr[1]; let s = (*r).y; let t = arr[x].x + arr[1][0]; var m = mat2x3f(); let u = m[1][2]; let w = !(x < 3) && (u > 1.0 || t <= 2); let z = -(x ^ 3) | ~x & x; }\n",
 };
 
 test "mutated samples never crash the lexer or template discovery" {

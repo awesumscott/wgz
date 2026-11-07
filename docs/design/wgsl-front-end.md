@@ -186,7 +186,13 @@ Each slice lands with its unit tests and cases, `zig build test`, `check-style` 
    - constructors and conversions;
    - const-eval of all of the above, with its errors;
    - Tint's type names.
-   Cases: `cases/types`. Depends on 4.
+   Cases: `cases/types`. Depends on 4. Decisions later slices rely on:
+   - `check` writes `node_types` (per node: expression type, `ref` for a `var` name, abstract types kept; declaration and type-expression nodes hold the declared type), `values` (constants, in `node_types`' type) and `adjusted` (what the consumer sees after the load rule or an abstract conversion, with the converted constant). Lowering reads `adjusted` first.
+   - A call to a built-in or user function has type `types.unknown`, which every check accepts and which makes the enclosing expression `unknown`; slices 6 and 7 replace it. Statements are only walked for their expressions (`let`/`var`/`const` initializers are checked; assignment, conditions, `return` and the rest are slice 7).
+   - Literals that do not fit are found by a scan before name resolution (`check.scanLiterals`), because Tint reports them while parsing.
+   - Operators and constructors are code in `builtins.zig` (types in, types out), not a table; slice 6 adds the function table beside them. `types.zig` has no layout yet (slice 8).
+   - The checker follows postfix chains (`a.b.c...`) recursively and stops at 512 links with an error; binary chains are iterative.
+   - naga is stricter than Tint on constant `&`/`|` of bools at module scope (it rejects them), so the front end does too.
 6. **Built-in functions.** The rest of `builtins`: the inventory functions over all their overloads, with const-eval and its domain errors, and the texture functions with their exact parameter lists (coords type per dim, level and offset rules). Unknown or out-of-scope builtins are `unsupported`, and calling a non-function is an error. Cases: `cases/builtins`. Depends on 5.
 7. **Statements and functions.** `check` for function bodies. Covers:
    - `let`, `var` and `const` rules (types, initializer required or optional, `let` immutability);
