@@ -7,10 +7,11 @@
 //! submission using it is gone. The swapchain waits for the queue to idle before it destroys anything.
 //!
 //! Locking. `Surface.mutex` serialises configure, unconfigure, acquire and present (a swapchain's functions need external
-//! synchronisation); it is a leaf below the device mutex and nothing the device does ever takes it. The acquire (bounded at 100 ms)
-//! and the present run with no device lock held. The present takes the device's queue mutex alone, so waiting on the presentation
-//! engine does not stop other threads recording. References are dropped, errors reported and loss callbacks fired after the
-//! surface mutex is released (`Pending.settle`).
+//! synchronisation). It is the outermost lock: the order is surface, then queue, then device (acquire and present take the device
+//! and queue mutexes while holding it, and nothing the device does takes it). The acquire (bounded at 100 ms) runs with no device
+//! lock held, and so does `vkQueuePresentKHR`, which holds only the queue mutex: the device mutex is never held while waiting for
+//! the queue, so a present that blocks in the driver stalls the threads that want the queue and no others. References are
+//! dropped, errors reported and loss callbacks fired after the surface mutex is released (`Pending.settle`).
 //!
 //! One texture at a time. `getCurrentTexture` returns the surface's current texture, acquiring an image only when there is none; the
 //! texture stays current, and keeps being returned, until `present` (or a reconfigure) expires it. A caller that dropped it without
@@ -192,8 +193,12 @@ pub fn chooseExtent(caps: *const vc.VkSurfaceCapabilitiesKHR, width: u32, height
     };
 }
 
-/// The pre-transform of a swapchain: identity when the surface allows it, else the surface's own current transform.
+/// The pre-transform of a swapchain: the surface's own current transform when it allows it (Android 10+ calls a swapchain with
+/// any other transform suboptimal, which a rotated device would be for good), else identity, else the current transform. The
+/// images are then in the surface's orientation; wgz does not expose the rotation yet, so a rotating Android host reads it from
+/// the window size it passes (the surface's `currentExtent` already has width and height swapped).
 pub fn chooseTransform(caps: *const vc.VkSurfaceCapabilitiesKHR) vc.VkSurfaceTransformFlagBitsKHR {
+    if (caps.supportedTransforms & caps.currentTransform != 0) return caps.currentTransform;
     return if (caps.supportedTransforms & vc.VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR != 0) vc.VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR else caps.currentTransform;
 }
 
@@ -524,6 +529,9 @@ pub const Surface = struct {
     outdated: bool = false,
     /// The window is gone (`SURFACE_LOST`): acquires say `Lost` until a configure.
     lost: bool = false,
+    /// A present said the swapchain still works but no longer fits (`SUBOPTIMAL`): acquires say `SuccessSuboptimal` until a configure,
+    /// and the frame loop reconfigures on its own schedule.
+    suboptimal: bool = false,
 
     pub const kind: object.Kind = .surface;
 
@@ -628,6 +636,7 @@ pub const Surface = struct {
     /// surface unconfigured. A texture acquired before is expired.
     pub fn configure(self: *Surface, cfg: *const c.WGPUSurfaceConfiguration) void {
         const dev = object.cast(Device, cfg.device, "wgpuSurfaceConfigure");
+        if (dev.retire()) |entry| dev.instance().deliver(entry, dev.lostMode());
         while (true) {
             var p: Pending = .{};
             self.mutex.lock();
@@ -692,6 +701,7 @@ pub const Surface = struct {
         self.config = null;
         self.outdated = false;
         self.lost = false;
+        self.suboptimal = false;
 
         const extent = chooseExtent(&caps.vulkan, cfg.width, cfg.height);
         var made: ?*Swapchain = null;
@@ -717,13 +727,15 @@ pub const Surface = struct {
         object.retain(dev);
         self.config = .{ .device = dev, .format = cfg.format, .resolved = resolved, .usage = cfg.usage, .width = cfg.width, .height = cfg.height, .mode = chosen.mode };
         self.swapchain = made;
-        p.old = old;
+        // With no swapchain made (a window with no area) the old one is still the window's: the next configure retires it.
+        if (made == null) self.retired = old else p.old = old;
         return false;
     }
 
     /// `wgpuSurfaceUnconfigure`: drops the swapchain and expires the current texture. A swapchain nothing else uses is destroyed at
     /// once; one that textures still use is kept, for the next configure to retire.
     pub fn unconfigure(self: *Surface) void {
+        self.retireDevice();
         var p: Pending = .{};
         self.mutex.lock();
         self.unconfigureLocked(&p, false);
@@ -839,7 +851,7 @@ pub const Surface = struct {
         tex.swap = .{ .chain = sc, .index = index, .slot = slot, .wait_pending = true };
         object.retain(sc);
         self.current = tex;
-        self.current_suboptimal = verdict == .suboptimal or resized;
+        self.current_suboptimal = verdict == .suboptimal or resized or self.suboptimal;
         object.retain(tex);
         return .{ .status = acquireStatus(if (self.current_suboptimal) .suboptimal else .success), .texture = tex };
     }
@@ -923,7 +935,8 @@ pub const Surface = struct {
         self.takeCurrent(p);
         switch (verdictOf(result.?)) {
             .success => {},
-            .suboptimal, .out_of_date => self.outdated = true,
+            .suboptimal => self.suboptimal = true,
+            .out_of_date => self.outdated = true,
             .surface_lost => self.lost = true,
             .device_lost => {
                 p.lose(dev, "vkQueuePresentKHR", error.DeviceLost);
@@ -951,7 +964,6 @@ fn submitPresent(dev: *Device, tex: *Texture, leftover: *std.ArrayList(device_mo
     errdefer if (node_ours) dev.dropSubmission(node);
     try leftover.ensureTotalCapacity(gpa, 1);
     try dev.pending.refs.ensureUnusedCapacity(gpa, 1);
-    try dev.reserveSurfaceWaitsLocked(1);
     const cmd = try dev.beginCommandsLocked();
     const chain = tex.swap.?.chain;
     translate.present(dev, cmd, tex, chain.can_clear, dev.submitted + 1);

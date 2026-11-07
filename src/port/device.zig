@@ -156,9 +156,11 @@ pub const Device = struct {
     /// A loss found where nothing could deliver it, for the next `retire` to return.
     lost_report: ?events.Entry = null,
     /// The acquire semaphores the commands recorded since the last submission wait for: the slots, and the wait infos made from them
-    /// (same length). Room is reserved before recording (`reserveSurfaceWaitsLocked`) so that noting a wait cannot fail.
+    /// (same length).
     waits: std.ArrayList(*surface_mod.Slot) = .empty,
     wait_infos: std.ArrayList(vc.VkSemaphoreSubmitInfo) = .empty,
+    /// A wait could not be noted (out of memory while recording, where nothing can unwind): the next submission fails.
+    waits_failed: bool = false,
 
     pub const kind: object.Kind = .device;
 
@@ -560,21 +562,22 @@ pub const Device = struct {
         return self.submitSignallingLocked(node, main, main_refs, null);
     }
 
-    /// Makes room for `n` more acquire-semaphore waits in the next submission. Caller holds the mutex.
-    pub fn reserveSurfaceWaitsLocked(self: *Device, n: usize) error{OutOfMemory}!void {
-        try self.waits.ensureUnusedCapacity(self.gpa(), n);
-        try self.wait_infos.ensureUnusedCapacity(self.gpa(), n);
-    }
-
-    /// Makes `slot`'s acquire semaphore a wait of the next submission (the first use of a surface texture). Caller holds the mutex
-    /// and has reserved room.
+    /// Makes `slot`'s acquire semaphore a wait of the next submission (the first use of a surface texture). Caller holds the mutex.
+    /// This runs where commands are recorded and trackers already changed, so it cannot fail: running out of memory is remembered
+    /// and fails the submission (which loses the device, as any failure past that point does).
     pub fn noteSurfaceWaitLocked(self: *Device, slot: *surface_mod.Slot) void {
-        self.waits.appendAssumeCapacity(slot);
-        self.wait_infos.appendAssumeCapacity(.{
+        const info: vc.VkSemaphoreSubmitInfo = .{
             .sType = vc.VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
             .semaphore = slot.semaphore,
             .stageMask = vc.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-        });
+        };
+        self.waits.append(self.gpa(), slot) catch {
+            self.waits_failed = true;
+            return;
+        };
+        self.wait_infos.append(self.gpa(), info) catch {
+            self.waits_failed = true;
+        };
     }
 
     /// As `submitLocked`, and the submission also signals the binary semaphore `signal` (a swapchain image's render-finished
@@ -583,6 +586,7 @@ pub const Device = struct {
     pub fn submitSignallingLocked(self: *Device, node: *Submission, main: vc.VkCommandBuffer, main_refs: *std.ArrayList(Ref), signal: vc.VkSemaphore) SubmitError!void {
         errdefer self.dropSubmission(node);
         errdefer self.clearWaitsLocked();
+        if (self.waits_failed) return error.OutOfHostMemory;
         var infos: [2]vc.VkCommandBufferSubmitInfo = undefined;
         var n: u8 = 0;
         for ([2]vc.VkCommandBuffer{ self.pending.cmd, main }) |cmd| {
@@ -765,6 +769,7 @@ pub const Device = struct {
     fn clearWaitsLocked(self: *Device) void {
         self.waits.clearRetainingCapacity();
         self.wait_infos.clearRetainingCapacity();
+        self.waits_failed = false;
     }
 
     /// Whether work is no longer taken: the device is lost, or its last public reference is gone (nobody could poll it, so what it

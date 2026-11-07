@@ -557,7 +557,10 @@ pub const Texture = struct {
         errdefer dev.gpa().destroy(self);
         const words = try dev.gpa().alloc(u64, 1);
         words[0] = 0;
-        self.* = .{ .object = .init(.texture), .device = dev, .id = dev.instance().nextId(), .info = info, .resolved = resolved, .init_bits = words };
+        // The tracker starts as if ALL_COMMANDS had written the image: the first transition then waits for that stage, which is the
+        // stage the acquire semaphore is waited on at, so the transition cannot overlap the presentation engine's use.
+        const after_acquire: state_mod.TextureState = .{ .used = true, .layout = vc.VK_IMAGE_LAYOUT_UNDEFINED, .write = .{ .stage = vc.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT } };
+        self.* = .{ .object = .init(.texture), .device = dev, .id = dev.instance().nextId(), .info = info, .resolved = resolved, .init_bits = words, .tracker = after_acquire };
         object.retain(dev);
         return self;
     }
@@ -614,6 +617,7 @@ pub const Texture = struct {
     /// `wgpuTextureDestroy`: the texture is unusable from now on and its image is freed once the GPU is done with it.
     pub fn destroyNow(self: *Texture) void {
         if (self.object.state() == .invalid) return;
+        if (self.swap != null) return self.device.fail(.validation, "wgpuTextureDestroy", "a surface texture cannot be destroyed; present it or reconfigure the surface", .{});
         const dev = self.device;
         dev.mutex.lock();
         self.object.setState(.destroyed);

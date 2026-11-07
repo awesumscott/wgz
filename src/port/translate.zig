@@ -106,27 +106,6 @@ pub fn copyStagingToTexture(dev: *Device, cmd: vc.VkCommandBuffer, staging: vc.V
     dev.fns.vkCmdCopyBufferToImage.?(cmd, staging, tex.image, layout, 1, &copy);
 }
 
-fn pendingWait(tex: *const Texture) usize {
-    return if (tex.swap) |s| @intFromBool(s.wait_pending) else 0;
-}
-
-/// How many acquire-semaphore waits the commands of `cbs` can add to their submission: one for each use of a surface texture that
-/// still has its semaphore to take in (a texture used twice counts twice, since this only sizes the reservation).
-pub fn surfaceUses(cbs: []const *encoder.CommandBuffer) usize {
-    var n: usize = 0;
-    for (cbs) |cb| {
-        for (cb.commands) |command| switch (command) {
-            .copy_buffer, .end_render_pass => {},
-            .copy_buffer_to_texture, .copy_texture_to_buffer => |copy| n += pendingWait(copy.texture),
-            .copy_texture_to_texture => |copy| n += pendingWait(copy.src) + pendingWait(copy.dst),
-            .begin_render_pass => |pass| for (pass.colors) |att| {
-                n += pendingWait(att.view.texture);
-            },
-        };
-    }
-    return n;
-}
-
 /// Records the end of a surface texture's frame: a frame nothing drew into is zero-filled first (the presentation engine must not
 /// show whatever the image held), then the image goes to `PRESENT_SRC`. `can_clear` says whether the swapchain's images can be
 /// cleared (they were created with `TRANSFER_DST`). Caller holds the device mutex; `serial` is the submission's.

@@ -911,7 +911,7 @@ const impl = struct {
             seen.submit_waits += sub.waitSemaphoreInfoCount;
             seen.last_submit_waits = sub.waitSemaphoreInfoCount;
             if (sub.signalSemaphoreInfoCount > 1) seen.binary_signals += sub.signalSemaphoreInfoCount - 1;
-            if (sub.waitSemaphoreInfoCount != 0) for (sub.pWaitSemaphoreInfos[0..sub.waitSemaphoreInfoCount]) |w| waitBinary(w.semaphore, signal);
+            if (sub.waitSemaphoreInfoCount != 0) for (sub.pWaitSemaphoreInfos[0..sub.waitSemaphoreInfoCount]) |w| waitBinary(w.semaphore, signal, w.stageMask);
             if (sub.signalSemaphoreInfoCount > 1) for (sub.pSignalSemaphoreInfos[1..sub.signalSemaphoreInfoCount]) |sg| signalBinary(sg.semaphore, signal);
             for (sub.pCommandBufferInfos[0..sub.commandBufferInfoCount]) |ci| {
                 const idx = cmdIndex(ci.commandBuffer);
@@ -1129,6 +1129,7 @@ const impl = struct {
         if (bad(sm.timeline or sm.signaled or (!dead and sm.wait_serial > executed_through), @src())) return vc.VK_ERROR_INITIALIZATION_FAILED;
         sm.signaled = true;
         sm.signal_serial = 0;
+        sm.acquire_image = sw.img[chosen];
         sw.state[chosen] = .acquired;
         // An acquired image has undefined contents.
         const im = imgs[sw.img[chosen]];
@@ -1192,6 +1193,8 @@ const Sem = struct {
     /// The serial of the submission that waits for it, or signals it (0: an acquire signalled it).
     wait_serial: u64 = 0,
     signal_serial: u64 = 0,
+    /// The image an acquire signalled it for, until a submission waits on it.
+    acquire_image: ?usize = null,
 };
 
 var sems: [64]Sem = @splat(.{});
@@ -1201,11 +1204,19 @@ fn semIndex(h: vc.VkSemaphore) usize {
 }
 
 /// A submission with serial `serial` waits for the binary semaphore `h`.
-fn waitBinary(h: vc.VkSemaphore, serial: u64) void {
+fn waitBinary(h: vc.VkSemaphore, serial: u64, stage_mask: u64) void {
     const sm = &sems[semIndex(h)];
     if (sm.timeline or !sm.signaled) violate(@src());
     sm.signaled = false;
     sm.wait_serial = serial;
+    // The image the wait releases stays the presentation engine's until a barrier chains to the wait's stages.
+    if (sm.acquire_image) |image| imgs[image].wait_mask = stage_mask;
+    sm.acquire_image = null;
+}
+
+/// Whether a barrier whose first scope is `src` is ordered after a semaphore wait at `mask`.
+fn covers(src: u64, mask: u64) bool {
+    return src & vc.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT != 0 or src & mask == mask;
 }
 
 /// A submission with serial `serial` signals the binary semaphore `h`.
@@ -1420,6 +1431,9 @@ const Img = struct {
     three_d: bool = false,
     /// Owned by a swapchain: no memory of its own to bind, and it goes back to UNDEFINED contents each time it is acquired.
     swap: bool = false,
+    /// After a submission waited on this swapchain image's acquire semaphore: the stages of the wait. Until a barrier whose first
+    /// scope covers them, any use of the image may overlap the presentation engine's.
+    wait_mask: u64 = 0,
     bytes: u64 = 0,
     /// The layout after the work that has executed.
     layout: vc.VkImageLayout = vc.VK_IMAGE_LAYOUT_UNDEFINED,
@@ -1464,6 +1478,7 @@ const dirty_bits = 512;
 /// Disjoint subresources never conflict (clearing two layers back to back needs no barrier between).
 fn touch(i: usize, mip: u32, mips: u32, layer: u32, layers: u32, aspect_mask: u32, writes: bool) void {
     const im = &imgs[i];
+    if (im.wait_mask != 0) violate(@src()); // used before a barrier chained to the acquire wait
     if (mip + mips > im.mips or layer + layers > im.layers) return; // out of range: the caller counts that
     var hazard = false;
     const planes_hit = [2]bool{ aspect_mask & ~@as(u32, vc.VK_IMAGE_ASPECT_STENCIL_BIT) != 0, aspect_mask & vc.VK_IMAGE_ASPECT_STENCIL_BIT != 0 };
@@ -1720,6 +1735,10 @@ fn execute(cmd: *Cmd) void {
                 logBarrier(ib);
                 seen.image_barriers += 1;
                 const im = &imgs[ib.img];
+                if (im.wait_mask != 0) {
+                    if (!covers(ib.src_stage, im.wait_mask)) violate(@src());
+                    im.wait_mask = 0;
+                }
                 if (ib.src_access & write_accesses != 0) im.dirty = .empty;
                 // The barrier names every aspect the image has: a depth-stencil image needs both in one barrier.
                 if (bad(ib.aspect != formatAspects(im.format), @src())) continue;

@@ -213,13 +213,18 @@ test "the swapchain extent is the configured size clamped to the surface's exten
     try t.expectEqual(surface_mod.Extent{ .width = 0, .height = 0 }, surface_mod.chooseExtent(&caps, 640, 480));
 }
 
-test "the pre-transform is identity when allowed, else the surface's own" {
+test "the pre-transform is the surface's own when allowed (a rotated device is not permanently suboptimal), else identity" {
     var caps = std.mem.zeroes(vc.VkSurfaceCapabilitiesKHR);
     caps.supportedTransforms = vc.VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR | vc.VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR;
     caps.currentTransform = vc.VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR;
+    try t.expectEqual(@as(vc.VkSurfaceTransformFlagBitsKHR, vc.VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR), surface_mod.chooseTransform(&caps));
+    caps.currentTransform = vc.VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    try t.expectEqual(@as(vc.VkSurfaceTransformFlagBitsKHR, vc.VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR), surface_mod.chooseTransform(&caps));
+    // a current transform the surface does not list: identity if it can, else whatever it has
+    caps.currentTransform = vc.VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR;
     try t.expectEqual(@as(vc.VkSurfaceTransformFlagBitsKHR, vc.VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR), surface_mod.chooseTransform(&caps));
     caps.supportedTransforms = vc.VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR;
-    try t.expectEqual(@as(vc.VkSurfaceTransformFlagBitsKHR, vc.VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR), surface_mod.chooseTransform(&caps));
+    try t.expectEqual(@as(vc.VkSurfaceTransformFlagBitsKHR, vc.VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR), surface_mod.chooseTransform(&caps));
 }
 
 test "the image usage keeps what the surface supports, TRANSFER_DST included only when it does" {
@@ -809,6 +814,8 @@ test "a frame: the first submit waits for the acquire semaphore, the present tra
     const into = fake.imageBarrier(0);
     try t.expectEqual(@as(vc.VkImageLayout, vc.VK_IMAGE_LAYOUT_UNDEFINED), into.old);
     try t.expectEqual(@as(vc.VkImageLayout, vc.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL), into.new);
+    // the transition chains to the wait on the acquire semaphore (ALL_COMMANDS): presentation is done with the image first
+    try t.expectEqual(@as(u64, vc.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT), into.src_stage);
     const out = fake.imageBarrier(1);
     try t.expectEqual(@as(vc.VkImageLayout, vc.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL), out.old);
     try t.expectEqual(@as(vc.VkImageLayout, vc.VK_IMAGE_LAYOUT_PRESENT_SRC_KHR), out.new);
@@ -844,6 +851,7 @@ test "a frame that draws nothing is shown zero-filled, not as whatever the image
     try t.expectEqualSlices(u8, &@as([16]u8, @splat(0)), &fake.seen.shown_pixels);
     try t.expectEqual(@as(u32, 2), fake.seen.image_barriers); // UNDEFINED to the clear's layout, then to PRESENT_SRC
     try t.expectEqual(@as(vc.VkImageLayout, vc.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL), fake.imageBarrier(0).new);
+    try t.expectEqual(@as(u64, vc.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT), fake.imageBarrier(0).src_stage);
     try t.expectEqual(@as(vc.VkImageLayout, vc.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL), fake.imageBarrier(1).old);
     port.wgpuTextureRelease(st.texture);
     try s.deinit();
@@ -1008,7 +1016,7 @@ test "a window that is resized but whose driver copes is suboptimal, and the fra
     try s.deinit();
 }
 
-test "a suboptimal acquire or present from the driver: the frame is drawn, and a suboptimal present makes the next acquire outdated" {
+test "a suboptimal acquire or present from the driver: the frame is drawn, and the surface stays suboptimal (not outdated) until configured" {
     var s: SRig = undefined;
     try s.init(.{});
     s.configure(64, 64);
@@ -1023,7 +1031,15 @@ test "a suboptimal acquire or present from the driver: the frame is drawn, and a
     try t.expectEqual(@as(u32, 1), fake.seen.presents_shown);
     fake.config.present_result = vc.VK_SUCCESS;
     port.wgpuTextureRelease(st.texture);
-    try expectStatus(outdated, s.acquire());
+    // the frame_loop renders suboptimal frames and reconfigures at most once a second: no rebuilding every other frame
+    for (0..3) |_| {
+        const next = s.acquire();
+        try expectStatus(suboptimal, next);
+        try t.expect(s.draw(next.texture, load_clear));
+        try dt.eq(c.WGPUStatus_Success, s.present());
+        port.wgpuTextureRelease(next.texture);
+    }
+    try t.expectEqual(@as(u32, 1), fake.seen.swapchain_creates);
     s.configure(64, 64);
     const again = s.acquire();
     try expectStatus(optimal, again);
@@ -1087,7 +1103,7 @@ test "a minimised window has no area: configure makes no swapchain, acquire is o
     s.configure(64, 64);
     try t.expectEqual(@as(usize, 0), s.errorCount());
     try t.expectEqual(creates, fake.seen.swapchain_creates);
-    try t.expectEqual(@as(i32, 0), fake.seen.live_swapchains);
+    try t.expectEqual(@as(i32, 1), fake.seen.live_swapchains); // the old swapchain is kept, retired, until a new one replaces it
     try expectStatus(outdated, s.acquire());
     fake.config.surface.extent = .{ 640, 480 };
     s.configure(640, 480);
@@ -1663,5 +1679,59 @@ test "a long run of frames with no poll keeps the submissions and command buffer
     s.rig.device.mutex.unlock();
     try t.expect(live <= 4);
     try t.expectEqual(@as(u32, 60), fake.seen.presents_shown);
+    try s.deinit();
+}
+
+// ---------------------------------------------------------------- review round 2
+
+test "a first transition that does not chain to the acquire wait is a violation the fake catches" {
+    var s: SRig = undefined;
+    try s.init(.{});
+    s.configure(64, 64);
+    const st = s.acquire();
+    // break the seed of the tracker: the transition now has no source stage, so nothing orders it after the wait
+    object.cast(texture_mod.Texture, st.texture, "test").tracker.write = .{};
+    try t.expect(s.draw(st.texture, load_clear));
+    try t.expectEqual(@as(u32, 1), fake.seen.violations);
+    fake.seen.violations = 0;
+    port.wgpuTextureRelease(st.texture);
+    try s.deinit();
+}
+
+test "a window minimised with a frame in flight keeps its swapchain to retire, so restoring it works" {
+    var s: SRig = undefined;
+    try s.init(.{});
+    s.configure(640, 480);
+    const st = s.acquire(); // the app still holds the frame's texture (or a view of it) when the window shrinks
+    try t.expect(s.draw(st.texture, load_clear));
+    try dt.eq(c.WGPUStatus_Success, s.present());
+    fake.config.surface.extent = .{ 0, 0 };
+    try expectStatus(outdated, s.acquire());
+    s.configure(640, 480);
+    try t.expectEqual(@as(usize, 0), s.errorCount());
+    fake.config.surface.extent = .{ 640, 480 };
+    s.configure(640, 480);
+    try t.expectEqual(@as(usize, 0), s.errorCount());
+    try t.expect(fake.seen.last_swapchain_had_old);
+    try s.frame(load_clear);
+    port.wgpuTextureRelease(st.texture);
+    try t.expectEqual(@as(i32, 1), fake.seen.live_swapchains);
+    try s.deinit();
+}
+
+test "a surface texture cannot be destroyed: it is a validation error and the texture stays current" {
+    var s: SRig = undefined;
+    try s.init(.{});
+    s.configure(64, 64);
+    const st = s.acquire();
+    port.wgpuTextureDestroy(st.texture);
+    try t.expectEqual(@as(usize, 1), s.errorCount());
+    try t.expectEqualStrings("In wgpuTextureDestroy: a surface texture cannot be destroyed; present it or reconfigure the surface", s.rig.lastError());
+    const again = s.acquire();
+    try t.expect(again.texture == st.texture);
+    try t.expect(s.draw(again.texture, load_clear));
+    try dt.eq(c.WGPUStatus_Success, s.present());
+    port.wgpuTextureRelease(again.texture);
+    port.wgpuTextureRelease(st.texture);
     try s.deinit();
 }
