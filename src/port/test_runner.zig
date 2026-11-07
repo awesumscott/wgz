@@ -4,6 +4,8 @@
 //! own child process (this exe with `--only <index>`), so a test that reaches an unimplemented port function aborts only its
 //! child and the parent reports it by name. Listed tests are skipped without running; the count is printed at the end.
 //! `--list` prints the test names, `--try-skipped` also runs the listed tests (to find entries that can come off).
+//! `WGZ_TEST_WRAPPER` (space-separated words, e.g. `kcov <options> <dir>`) is put before every child's command, so a tool that
+//! cannot follow the exec of a child can wrap each one instead (`tools/coverage.sh` does this with kcov).
 const std = @import("std");
 const builtin = @import("builtin");
 const skips = @import("skips.zig");
@@ -52,6 +54,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
     }
 
     const exe = try std.process.executablePathAlloc(io, gpa);
+    const wrapper = init.environ.getAlloc(gpa, "WGZ_TEST_WRAPPER") catch "";
+    var prefix: std.ArrayList([]const u8) = .empty;
+    var words = std.mem.tokenizeScalar(u8, wrapper, ' ');
+    while (words.next()) |word| try prefix.append(gpa, word);
     var passed: usize = 0;
     var skipped: usize = 0; // by the list
     var self_skipped: usize = 0; // error.SkipZigTest from the test itself
@@ -64,7 +70,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
         }
         var idx_buf: [20]u8 = undefined;
         const idx = std.fmt.bufPrint(&idx_buf, "{d}", .{i}) catch unreachable;
-        const res = try std.process.run(gpa, io, .{ .argv = &.{ exe, "--only", idx } });
+        const argv = try std.mem.concat(gpa, []const u8, &.{ prefix.items, &.{ exe, "--only", idx } });
+        defer gpa.free(argv);
+        const res = try std.process.run(gpa, io, .{ .argv = argv });
         const code: u8 = switch (res.term) {
             .exited => |c| c,
             else => 255,

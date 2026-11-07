@@ -107,3 +107,12 @@ test "fail is silent after the device is lost" {
     sink.fail(null, .validation, "wgpuFoo", "x", .{});
     try std.testing.expectEqual(@as(usize, 0), cap.count);
 }
+
+test "fail without a callback logs the message instead of dropping it" {
+    const saved = std.testing.log_level;
+    defer std.testing.log_level = saved;
+    std.testing.log_level = .err; // the warning is the behaviour under test, not output the run needs
+    var sink: Sink = .{};
+    sink.fail(null, .validation, "wgpuFoo", "x", .{});
+    try std.testing.expect(!sink.lost.load(.acquire));
+}

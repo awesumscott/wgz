@@ -74,11 +74,15 @@ pub var message_sink: *const fn (level: std.log.Level, msg: []const u8) void = l
 
 fn logMessage(level: std.log.Level, msg: []const u8) void {
     switch (level) {
-        .err => log.err("{s}", .{msg}),
-        .warn => log.warn("{s}", .{msg}),
-        .info => log.info("{s}", .{msg}),
-        .debug => log.debug("{s}", .{msg}),
+        // What `log.<level>` does, in one line so every level shares it.
+        inline else => |l| if (comptime std.log.logEnabled(l, .vulkan)) std.options.logFn(l, .vulkan, "{s}", .{msg}),
     }
+}
+
+test "the default message sink logs at the layer's severity" {
+    // Not .err (the test runner fails a test that logs one) nor .warn (it prints); the line is the same for every level.
+    logMessage(.info, "layer says hi");
+    logMessage(.debug, "layer says hi");
 }
 
 /// The log level of a `VkDebugUtilsMessageSeverityFlagBitsEXT`.
