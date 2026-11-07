@@ -25,7 +25,7 @@ const process = c.WGPUCallbackMode_AllowProcessEvents;
 const spontaneous = c.WGPUCallbackMode_AllowSpontaneous;
 
 /// Records map callbacks.
-const MapRecord = struct {
+pub const MapRecord = struct {
     calls: u32 = 0,
     status: c.WGPUMapAsyncStatus = 0,
     text: [256]u8 = undefined,
@@ -33,7 +33,7 @@ const MapRecord = struct {
     /// Called from inside the callback, to see what the port holds there.
     probe: ?*const fn () void = null,
 
-    fn onMap(status: c.WGPUMapAsyncStatus, msg: c.WGPUStringView, ud1: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
+    pub fn onMap(status: c.WGPUMapAsyncStatus, msg: c.WGPUStringView, ud1: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
         const self: *MapRecord = @ptrCast(@alignCast(ud1.?));
         self.calls += 1;
         self.status = status;
@@ -42,17 +42,17 @@ const MapRecord = struct {
         if (self.probe) |p| p();
     }
 
-    fn info(self: *MapRecord, mode: c.WGPUCallbackMode) c.WGPUBufferMapCallbackInfo {
+    pub fn info(self: *MapRecord, mode: c.WGPUCallbackMode) c.WGPUBufferMapCallbackInfo {
         return .{ .mode = mode, .callback = onMap, .userdata1 = self };
     }
 
-    fn message(self: *const MapRecord) []const u8 {
+    pub fn message(self: *const MapRecord) []const u8 {
         return self.text[0..self.len];
     }
 };
 
 /// A device on the fake driver, with its queue, driven through the exports.
-const Rig = struct {
+pub const Rig = struct {
     inst: *instance_mod.Instance,
     adapter: c.WGPUAdapter,
     device: *device_mod.Device,
@@ -60,12 +60,12 @@ const Rig = struct {
     dev: c.WGPUDevice,
     queue: c.WGPUQueue,
 
-    fn init(self: *Rig, cfg: fake.Config) !void {
+    pub fn init(self: *Rig, cfg: fake.Config) !void {
         try self.initOn(cfg, std.heap.page_allocator, true);
     }
 
     /// As `init`, with `parent` as the instance's allocator (`leak_check`: the instance wraps it in the leak-checking allocator).
-    fn initOn(self: *Rig, cfg: fake.Config, parent: std.mem.Allocator, leak_check: bool) !void {
+    pub fn initOn(self: *Rig, cfg: fake.Config, parent: std.mem.Allocator, leak_check: bool) !void {
         var config = cfg;
         if (config.devices.len == 0) config.devices = &.{dt.fakeDevice("gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)};
         fake.reset(config);
@@ -88,7 +88,7 @@ const Rig = struct {
     }
 
     /// Releases everything and checks the fake driver holds nothing.
-    fn deinit(self: *Rig) !void {
+    pub fn deinit(self: *Rig) !void {
         port.wgpuQueueRelease(self.queue);
         port.wgpuDeviceRelease(self.dev);
         port.wgpuAdapterRelease(self.adapter);
@@ -96,34 +96,34 @@ const Rig = struct {
         try expectNothingLive();
     }
 
-    fn errorCount(self: *const Rig) usize {
+    pub fn errorCount(self: *const Rig) usize {
         return self.dev_result.errors;
     }
 
-    fn lastError(self: *const Rig) []const u8 {
+    pub fn lastError(self: *const Rig) []const u8 {
         return self.dev_result.error_text[0..self.dev_result.error_len];
     }
 
-    fn buffer(self: *Rig, usage: u64, size: u64) c.WGPUBuffer {
+    pub fn buffer(self: *Rig, usage: u64, size: u64) c.WGPUBuffer {
         const d: c.WGPUBufferDescriptor = .{ .usage = usage, .size = size };
         return port.wgpuDeviceCreateBuffer(self.dev, &d);
     }
 
-    fn mappedBuffer(self: *Rig, usage: u64, size: u64) c.WGPUBuffer {
+    pub fn mappedBuffer(self: *Rig, usage: u64, size: u64) c.WGPUBuffer {
         const d: c.WGPUBufferDescriptor = .{ .usage = usage, .size = size, .mappedAtCreation = 1 };
         return port.wgpuDeviceCreateBuffer(self.dev, &d);
     }
 
-    fn write(self: *Rig, buf: c.WGPUBuffer, offset: u64, data: []const u8) void {
+    pub fn write(self: *Rig, buf: c.WGPUBuffer, offset: u64, data: []const u8) void {
         port.wgpuQueueWriteBuffer(self.queue, buf, offset, data.ptr, data.len);
     }
 
-    fn encoder(self: *Rig) c.WGPUCommandEncoder {
+    pub fn encoder(self: *Rig) c.WGPUCommandEncoder {
         return port.wgpuDeviceCreateCommandEncoder(self.dev, null);
     }
 
     /// Records one copy, finishes and submits it.
-    fn copy(self: *Rig, src: c.WGPUBuffer, src_offset: u64, dst: c.WGPUBuffer, dst_offset: u64, size: u64) void {
+    pub fn copy(self: *Rig, src: c.WGPUBuffer, src_offset: u64, dst: c.WGPUBuffer, dst_offset: u64, size: u64) void {
         const enc = self.encoder();
         port.wgpuCommandEncoderCopyBufferToBuffer(enc, src, src_offset, dst, dst_offset, size);
         const cb = port.wgpuCommandEncoderFinish(enc, null);
@@ -132,26 +132,28 @@ const Rig = struct {
         port.wgpuCommandBufferRelease(cb);
     }
 
-    fn map(self: *Rig, buf: c.WGPUBuffer, mode: u64, offset: usize, size: usize, rec: *MapRecord, cb_mode: c.WGPUCallbackMode) void {
+    pub fn map(self: *Rig, buf: c.WGPUBuffer, mode: u64, offset: usize, size: usize, rec: *MapRecord, cb_mode: c.WGPUCallbackMode) void {
         _ = self;
         _ = port.wgpuBufferMapAsync(buf, mode, offset, size, rec.info(cb_mode));
     }
 
-    fn pump(self: *Rig) void {
+    pub fn pump(self: *Rig) void {
         port.wgpuInstanceProcessEvents(object.handleOf(c.WGPUInstance, self.inst));
     }
 
     /// The bytes of a mapped buffer.
-    fn bytes(buf: c.WGPUBuffer, offset: usize, len: usize) ?[]const u8 {
+    pub fn bytes(buf: c.WGPUBuffer, offset: usize, len: usize) ?[]const u8 {
         const p = port.wgpuBufferGetConstMappedRange(buf, offset, len) orelse return null;
         return @as([*]const u8, @ptrCast(p))[0..len];
     }
 };
 
-fn expectNothingLive() !void {
+pub fn expectNothingLive() !void {
     try t.expectEqual(@as(i32, 0), fake.seen.live_instances);
     try t.expectEqual(@as(i32, 0), fake.seen.live_devices);
     try t.expectEqual(@as(i32, 0), fake.seen.live_buffers);
+    try t.expectEqual(@as(i32, 0), fake.seen.live_images);
+    try t.expectEqual(@as(i32, 0), fake.seen.live_views);
     try t.expectEqual(@as(i32, 0), fake.seen.live_memories);
     try t.expectEqual(@as(i32, 0), fake.seen.live_pools);
     try t.expectEqual(@as(i32, 0), fake.seen.live_semaphores);
@@ -159,7 +161,7 @@ fn expectNothingLive() !void {
 }
 
 /// Memory like a discrete GPU's: device-local only, plain host memory, cached host memory.
-fn discrete() fake.Device {
+pub fn discrete() fake.Device {
     var d = dt.fakeDevice("discrete", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
     d.desc.memory = std.mem.zeroes(vc.VkPhysicalDeviceMemoryProperties);
     const local = vc.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
@@ -175,7 +177,7 @@ fn discrete() fake.Device {
 }
 
 /// Host-visible memory that is not coherent: device-local, host-cached and plain host types.
-fn noncoherent() fake.Device {
+pub fn noncoherent() fake.Device {
     var d = discrete();
     d.desc.memory.memoryTypes[0].propertyFlags |= vc.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
     d.desc.memory.memoryTypes[2].propertyFlags = vc.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | vc.VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
@@ -1553,13 +1555,13 @@ test "a Vulkan failure at any call ends cleanly and leaks nothing, whatever the 
 }
 
 /// An allocator that fails its `fail_at`th allocation and no other, so every later step runs after the failure.
-const FailOnce = struct {
+pub const FailOnce = struct {
     backing: std.mem.Allocator,
     fail_at: usize,
     index: usize = 0,
     failed: bool = false,
 
-    fn allocator(self: *FailOnce) std.mem.Allocator {
+    pub fn allocator(self: *FailOnce) std.mem.Allocator {
         return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
     }
 

@@ -10,7 +10,7 @@ const builtin = @import("builtin");
 pub const checked = builtin.mode == .debug;
 
 /// What a handle points to.
-pub const Kind = enum(u8) { instance, adapter, device, queue, buffer, command_encoder, command_buffer };
+pub const Kind = enum(u8) { instance, adapter, device, queue, buffer, texture, texture_view, command_encoder, command_buffer, render_pass_encoder };
 
 /// How usable an object is. Calls given anything but `valid` report a validation error naming the argument and do nothing.
 pub const State = enum(u8) {
@@ -24,12 +24,17 @@ pub const State = enum(u8) {
 const live_magic: u32 = 0x57475A4F;
 const dead_magic: u32 = 0xDEADC0DE;
 
+/// Test builds only: called with the mutex at the start of every `Mutex.lock`, before the lock is taken, so a test can run another API call at
+/// exactly that point (the lock is free there, so the call does not deadlock). The hook must disarm itself while it runs.
+pub var lock_hook: if (builtin.is_test) ?*const fn (*const Mutex) void else void = if (builtin.is_test) null else {};
+
 /// A blocking futex mutex, as `sync.zig`'s (the port is a separate module and cannot import it).
 pub const Mutex = struct {
     inner: std.Io.Mutex = .init,
 
     /// Acquires the lock, sleeping while another thread holds it.
     pub fn lock(self: *Mutex) void {
+        if (builtin.is_test) if (lock_hook) |hook| hook(self);
         self.inner.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
     }
 

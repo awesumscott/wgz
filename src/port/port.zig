@@ -17,10 +17,14 @@ const device_mod = @import("device.zig");
 const buffer_mod = @import("buffer.zig");
 const encoder_mod = @import("encoder.zig");
 const queue_mod = @import("queue.zig");
+const texture_mod = @import("texture.zig");
 
 const Buffer = buffer_mod.Buffer;
+const Texture = texture_mod.Texture;
+const TextureView = texture_mod.TextureView;
 const CommandEncoder = encoder_mod.CommandEncoder;
 const CommandBuffer = encoder_mod.CommandBuffer;
+const RenderPassEncoder = encoder_mod.RenderPassEncoder;
 const Instance = instance_mod.Instance;
 const Adapter = adapter_mod.Adapter;
 const Device = device_mod.Device;
@@ -55,11 +59,17 @@ test {
     _ = @import("adapter.zig");
     _ = @import("alloc.zig");
     _ = @import("state.zig");
+    _ = @import("format.zig");
     _ = @import("buffer.zig");
+    _ = @import("texture.zig");
     _ = @import("encoder.zig");
     _ = @import("queue.zig");
     _ = @import("driver_tests.zig");
     _ = @import("buffer_tests.zig");
+    _ = @import("texture_tests.zig");
+    _ = @import("copy_tests.zig");
+    _ = @import("pass_tests.zig");
+    _ = @import("texture_fault_tests.zig");
 }
 
 test "stub message names the function" {
@@ -168,9 +178,12 @@ pub export fn wgpuCommandEncoderBeginComputePass(_: ?*c.struct_WGPUCommandEncode
     notImplemented("wgpuCommandEncoderBeginComputePass");
 }
 
-/// Stub: panics.
-pub export fn wgpuCommandEncoderBeginRenderPass(_: ?*c.struct_WGPUCommandEncoderImpl, _: [*c]const c.struct_WGPURenderPassDescriptor) callconv(.c) ?*c.struct_WGPURenderPassEncoderImpl {
-    notImplemented("wgpuCommandEncoderBeginRenderPass");
+/// Starts a render pass with color attachments. The encoder is locked until the pass ends; an invalid descriptor gives a pass that
+/// ignores its commands, and the encoder reports the error at finish.
+pub export fn wgpuCommandEncoderBeginRenderPass(encoder: ?*c.struct_WGPUCommandEncoderImpl, descriptor: [*c]const c.struct_WGPURenderPassDescriptor) callconv(.c) ?*c.struct_WGPURenderPassEncoderImpl {
+    const e = object.cast(CommandEncoder, encoder, "wgpuCommandEncoderBeginRenderPass");
+    const pass = e.beginRenderPass(descriptor) catch return null;
+    return object.handleOf(?*c.struct_WGPURenderPassEncoderImpl, pass);
 }
 
 /// Records a buffer-to-buffer copy.
@@ -179,19 +192,41 @@ pub export fn wgpuCommandEncoderCopyBufferToBuffer(encoder: ?*c.struct_WGPUComma
     e.copyBufferToBuffer(object.cast(Buffer, source, "wgpuCommandEncoderCopyBufferToBuffer"), source_offset, object.cast(Buffer, destination, "wgpuCommandEncoderCopyBufferToBuffer"), destination_offset, size);
 }
 
-/// Stub: panics.
-pub export fn wgpuCommandEncoderCopyBufferToTexture(_: ?*c.struct_WGPUCommandEncoderImpl, _: [*c]const c.struct_WGPUTexelCopyBufferInfo, _: [*c]const c.struct_WGPUTexelCopyTextureInfo, _: [*c]const c.struct_WGPUExtent3D) callconv(.c) void {
-    notImplemented("wgpuCommandEncoderCopyBufferToTexture");
+fn textureSide(info: *const c.struct_WGPUTexelCopyTextureInfo, comptime op: []const u8) encoder_mod.TextureSide {
+    return .{
+        .texture = object.cast(Texture, info.texture, op),
+        .mip = info.mipLevel,
+        .origin = .{ .x = info.origin.x, .y = info.origin.y, .z = info.origin.z },
+        .aspect = info.aspect,
+    };
 }
 
-/// Stub: panics.
-pub export fn wgpuCommandEncoderCopyTextureToBuffer(_: ?*c.struct_WGPUCommandEncoderImpl, _: [*c]const c.struct_WGPUTexelCopyTextureInfo, _: [*c]const c.struct_WGPUTexelCopyBufferInfo, _: [*c]const c.struct_WGPUExtent3D) callconv(.c) void {
-    notImplemented("wgpuCommandEncoderCopyTextureToBuffer");
+fn extentOf(e: *const c.struct_WGPUExtent3D) texture_mod.Triple {
+    return .{ .x = e.width, .y = e.height, .z = e.depthOrArrayLayers };
 }
 
-/// Stub: panics.
-pub export fn wgpuCommandEncoderCopyTextureToTexture(_: ?*c.struct_WGPUCommandEncoderImpl, _: [*c]const c.struct_WGPUTexelCopyTextureInfo, _: [*c]const c.struct_WGPUTexelCopyTextureInfo, _: [*c]const c.struct_WGPUExtent3D) callconv(.c) void {
-    notImplemented("wgpuCommandEncoderCopyTextureToTexture");
+fn layoutOf(l: c.struct_WGPUTexelCopyBufferLayout) texture_mod.DataLayout {
+    return .{ .offset = l.offset, .bytes_per_row = l.bytesPerRow, .rows_per_image = l.rowsPerImage };
+}
+
+/// Records a buffer-to-texture copy (`bytesPerRow` a multiple of 256). A bad copy fails the encoder, reported at finish.
+pub export fn wgpuCommandEncoderCopyBufferToTexture(encoder: ?*c.struct_WGPUCommandEncoderImpl, source: [*c]const c.struct_WGPUTexelCopyBufferInfo, destination: [*c]const c.struct_WGPUTexelCopyTextureInfo, copy_size: [*c]const c.struct_WGPUExtent3D) callconv(.c) void {
+    const e = object.cast(CommandEncoder, encoder, "wgpuCommandEncoderCopyBufferToTexture");
+    const buf = object.cast(Buffer, source.*.buffer, "wgpuCommandEncoderCopyBufferToTexture");
+    e.copyBufferTexture(.from_buffer, buf, layoutOf(source.*.layout), textureSide(destination, "wgpuCommandEncoderCopyBufferToTexture"), extentOf(copy_size));
+}
+
+/// Records a texture-to-buffer copy (`bytesPerRow` a multiple of 256). A bad copy fails the encoder, reported at finish.
+pub export fn wgpuCommandEncoderCopyTextureToBuffer(encoder: ?*c.struct_WGPUCommandEncoderImpl, source: [*c]const c.struct_WGPUTexelCopyTextureInfo, destination: [*c]const c.struct_WGPUTexelCopyBufferInfo, copy_size: [*c]const c.struct_WGPUExtent3D) callconv(.c) void {
+    const e = object.cast(CommandEncoder, encoder, "wgpuCommandEncoderCopyTextureToBuffer");
+    const buf = object.cast(Buffer, destination.*.buffer, "wgpuCommandEncoderCopyTextureToBuffer");
+    e.copyBufferTexture(.to_buffer, buf, layoutOf(destination.*.layout), textureSide(source, "wgpuCommandEncoderCopyTextureToBuffer"), extentOf(copy_size));
+}
+
+/// Records a texture-to-texture copy. A bad copy fails the encoder, reported at finish.
+pub export fn wgpuCommandEncoderCopyTextureToTexture(encoder: ?*c.struct_WGPUCommandEncoderImpl, source: [*c]const c.struct_WGPUTexelCopyTextureInfo, destination: [*c]const c.struct_WGPUTexelCopyTextureInfo, copy_size: [*c]const c.struct_WGPUExtent3D) callconv(.c) void {
+    const e = object.cast(CommandEncoder, encoder, "wgpuCommandEncoderCopyTextureToTexture");
+    e.copyTextureToTexture(textureSide(source, "wgpuCommandEncoderCopyTextureToTexture"), textureSide(destination, "wgpuCommandEncoderCopyTextureToTexture"), extentOf(copy_size));
 }
 
 /// Ends the recording. An encoder that hit an error reports it here and returns an invalid command buffer.
@@ -304,9 +339,12 @@ pub export fn wgpuDeviceCreateShaderModule(_: ?*c.struct_WGPUDeviceImpl, _: [*c]
     notImplemented("wgpuDeviceCreateShaderModule");
 }
 
-/// Stub: panics.
-pub export fn wgpuDeviceCreateTexture(_: ?*c.struct_WGPUDeviceImpl, _: [*c]const c.struct_WGPUTextureDescriptor) callconv(.c) ?*c.struct_WGPUTextureImpl {
-    notImplemented("wgpuDeviceCreateTexture");
+/// Creates a texture, zero-initialised. A descriptor that fails validation, or memory that cannot be had, gives an invalid texture
+/// after an error.
+pub export fn wgpuDeviceCreateTexture(device: ?*c.struct_WGPUDeviceImpl, descriptor: [*c]const c.struct_WGPUTextureDescriptor) callconv(.c) ?*c.struct_WGPUTextureImpl {
+    const d = object.cast(Device, device, "wgpuDeviceCreateTexture");
+    const t = Texture.create(d, descriptor) catch return null;
+    return object.handleOf(?*c.struct_WGPUTextureImpl, t);
 }
 
 /// The device's queue, with a device reference that `wgpuQueueRelease` drops.
@@ -407,9 +445,10 @@ pub export fn wgpuQueueWriteBuffer(queue: ?*c.struct_WGPUQueueImpl, buffer: ?*c.
     queue_mod.writeBuffer(object.cast(Queue, queue, "wgpuQueueWriteBuffer").device(), object.cast(Buffer, buffer, "wgpuQueueWriteBuffer"), offset, bytes);
 }
 
-/// Stub: panics.
-pub export fn wgpuQueueWriteTexture(_: ?*c.struct_WGPUQueueImpl, _: [*c]const c.struct_WGPUTexelCopyTextureInfo, _: ?*const anyopaque, _: usize, _: [*c]const c.struct_WGPUTexelCopyBufferLayout, _: [*c]const c.struct_WGPUExtent3D) callconv(.c) void {
-    notImplemented("wgpuQueueWriteTexture");
+/// Copies `data` into a texture region through a staging buffer, repacking its rows, ordered with the submissions around it.
+pub export fn wgpuQueueWriteTexture(queue: ?*c.struct_WGPUQueueImpl, destination: [*c]const c.struct_WGPUTexelCopyTextureInfo, data: ?*const anyopaque, data_size: usize, data_layout: [*c]const c.struct_WGPUTexelCopyBufferLayout, write_size: [*c]const c.struct_WGPUExtent3D) callconv(.c) void {
+    const bytes: []const u8 = if (data_size == 0) &.{} else @as([*]const u8, @ptrCast(data.?))[0..data_size];
+    queue_mod.writeTexture(object.cast(Queue, queue, "wgpuQueueWriteTexture").device(), textureSide(destination, "wgpuQueueWriteTexture"), bytes, layoutOf(data_layout.*), extentOf(write_size));
 }
 
 /// Stub: panics.
@@ -422,9 +461,9 @@ pub export fn wgpuRenderPassEncoderDrawIndexed(_: ?*c.struct_WGPURenderPassEncod
     notImplemented("wgpuRenderPassEncoderDrawIndexed");
 }
 
-/// Stub: panics.
-pub export fn wgpuRenderPassEncoderEnd(_: ?*c.struct_WGPURenderPassEncoderImpl) callconv(.c) void {
-    notImplemented("wgpuRenderPassEncoderEnd");
+/// Ends the pass, which unlocks its encoder.
+pub export fn wgpuRenderPassEncoderEnd(pass: ?*c.struct_WGPURenderPassEncoderImpl) callconv(.c) void {
+    object.cast(RenderPassEncoder, pass, "wgpuRenderPassEncoderEnd").end();
 }
 
 /// Stub: panics.
@@ -437,9 +476,9 @@ pub export fn wgpuRenderPassEncoderPushDebugGroup(_: ?*c.struct_WGPURenderPassEn
     notImplemented("wgpuRenderPassEncoderPushDebugGroup");
 }
 
-/// Stub: panics.
-pub export fn wgpuRenderPassEncoderRelease(_: ?*c.struct_WGPURenderPassEncoderImpl) callconv(.c) void {
-    notImplemented("wgpuRenderPassEncoderRelease");
+/// Drops a reference to the pass; one released without ending leaves its encoder failed.
+pub export fn wgpuRenderPassEncoderRelease(pass: ?*c.struct_WGPURenderPassEncoderImpl) callconv(.c) void {
+    object.release(object.cast(RenderPassEncoder, pass, "wgpuRenderPassEncoderRelease"));
 }
 
 /// Stub: panics.
@@ -532,37 +571,40 @@ pub export fn wgpuSurfaceUnconfigure(_: ?*c.struct_WGPUSurfaceImpl) callconv(.c)
     notImplemented("wgpuSurfaceUnconfigure");
 }
 
-/// Stub: panics.
-pub export fn wgpuTextureCreateView(_: ?*c.struct_WGPUTextureImpl, _: [*c]const c.struct_WGPUTextureViewDescriptor) callconv(.c) ?*c.struct_WGPUTextureViewImpl {
-    notImplemented("wgpuTextureCreateView");
+/// Creates a view (a null descriptor means the defaults: the whole texture). A bad view is an invalid object after an error.
+pub export fn wgpuTextureCreateView(texture: ?*c.struct_WGPUTextureImpl, descriptor: [*c]const c.struct_WGPUTextureViewDescriptor) callconv(.c) ?*c.struct_WGPUTextureViewImpl {
+    const t = object.cast(Texture, texture, "wgpuTextureCreateView");
+    const d: ?*const c.struct_WGPUTextureViewDescriptor = descriptor;
+    const v = t.createView(d) catch return null;
+    return object.handleOf(?*c.struct_WGPUTextureViewImpl, v);
 }
 
-/// Stub: panics.
-pub export fn wgpuTextureDestroy(_: ?*c.struct_WGPUTextureImpl) callconv(.c) void {
-    notImplemented("wgpuTextureDestroy");
+/// Marks the texture destroyed; its image is freed once the GPU is done with it.
+pub export fn wgpuTextureDestroy(texture: ?*c.struct_WGPUTextureImpl) callconv(.c) void {
+    object.cast(Texture, texture, "wgpuTextureDestroy").destroyNow();
 }
 
-/// Stub: panics.
-pub export fn wgpuTextureGetFormat(_: ?*c.struct_WGPUTextureImpl) callconv(.c) c_uint {
-    notImplemented("wgpuTextureGetFormat");
+/// The format the texture was created with (also for an invalid texture).
+pub export fn wgpuTextureGetFormat(texture: ?*c.struct_WGPUTextureImpl) callconv(.c) c_uint {
+    return object.cast(Texture, texture, "wgpuTextureGetFormat").info.format;
 }
 
-/// Stub: panics.
-pub export fn wgpuTextureGetHeight(_: ?*c.struct_WGPUTextureImpl) callconv(.c) u32 {
-    notImplemented("wgpuTextureGetHeight");
+/// The height the texture was created with (also for an invalid texture).
+pub export fn wgpuTextureGetHeight(texture: ?*c.struct_WGPUTextureImpl) callconv(.c) u32 {
+    return object.cast(Texture, texture, "wgpuTextureGetHeight").info.height;
 }
 
-/// Stub: panics.
-pub export fn wgpuTextureGetWidth(_: ?*c.struct_WGPUTextureImpl) callconv(.c) u32 {
-    notImplemented("wgpuTextureGetWidth");
+/// The width the texture was created with (also for an invalid texture).
+pub export fn wgpuTextureGetWidth(texture: ?*c.struct_WGPUTextureImpl) callconv(.c) u32 {
+    return object.cast(Texture, texture, "wgpuTextureGetWidth").info.width;
 }
 
-/// Stub: panics.
-pub export fn wgpuTextureRelease(_: ?*c.struct_WGPUTextureImpl) callconv(.c) void {
-    notImplemented("wgpuTextureRelease");
+/// Drops a reference to the texture.
+pub export fn wgpuTextureRelease(texture: ?*c.struct_WGPUTextureImpl) callconv(.c) void {
+    object.release(object.cast(Texture, texture, "wgpuTextureRelease"));
 }
 
-/// Stub: panics.
-pub export fn wgpuTextureViewRelease(_: ?*c.struct_WGPUTextureViewImpl) callconv(.c) void {
-    notImplemented("wgpuTextureViewRelease");
+/// Drops a reference to the view.
+pub export fn wgpuTextureViewRelease(view: ?*c.struct_WGPUTextureViewImpl) callconv(.c) void {
+    object.release(object.cast(TextureView, view, "wgpuTextureViewRelease"));
 }

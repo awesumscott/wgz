@@ -15,6 +15,7 @@ const errors = @import("errors.zig");
 const alloc = @import("alloc.zig");
 const adapter_mod = @import("adapter.zig");
 const buffer_mod = @import("buffer.zig");
+const texture_mod = @import("texture.zig");
 const translate = @import("translate.zig");
 const Instance = @import("instance.zig").Instance;
 
@@ -22,6 +23,8 @@ const Allocator = std.mem.Allocator;
 const vc = vk.c;
 const Adapter = adapter_mod.Adapter;
 const Buffer = buffer_mod.Buffer;
+const Texture = texture_mod.Texture;
+const TextureView = texture_mod.TextureView;
 
 /// How long `poll(true)` waits for a submission before it calls the device hung and lost, in milliseconds.
 pub const default_hang_timeout_ms: u32 = 10_000;
@@ -35,19 +38,23 @@ pub const SubmitError = vk.Error;
 /// An object a submission or pending write keeps alive until the GPU is done with it.
 pub const Ref = union(enum) {
     buffer: *Buffer,
+    texture: *Texture,
+    view: *TextureView,
 
     /// Drops the reference. Never call with the device mutex held.
     pub fn release(self: Ref) void {
         switch (self) {
             .buffer => |b| object.release(b),
+            .texture => |t| object.release(t),
+            .view => |v| object.release(v),
         }
     }
 };
 
-/// A buffer or staging copy that is not free to destroy until `serial` has completed.
+/// A buffer, image or staging copy that is not free to destroy until `serial` has completed.
 const Deferred = struct {
     serial: u64,
-    buffer: vc.VkBuffer,
+    resource: union(enum) { buffer: vc.VkBuffer, image: vc.VkImage },
     allocation: ?alloc.Allocation,
 };
 
@@ -318,11 +325,12 @@ pub const Device = struct {
         return .{ .ctx = self, .allocate = backendAllocate, .free = backendFree };
     }
 
-    fn backendAllocate(ctx: *anyopaque, memory_type: u32, size: u64, dedicated_for: u64) vk.Error!alloc.Memory {
+    fn backendAllocate(ctx: *anyopaque, memory_type: u32, size: u64, dedicated_for: u64, kind_: alloc.Kind) vk.Error!alloc.Memory {
         const self: *Device = @ptrCast(@alignCast(ctx));
         const dedicated: vc.VkMemoryDedicatedAllocateInfo = .{
             .sType = vc.VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
-            .buffer = vk.handleFrom(vc.VkBuffer, dedicated_for),
+            .buffer = if (kind_ == .linear) vk.handleFrom(vc.VkBuffer, dedicated_for) else null,
+            .image = if (kind_ == .optimal) vk.handleFrom(vc.VkImage, dedicated_for) else null,
         };
         const info: vc.VkMemoryAllocateInfo = .{
             .sType = vc.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
@@ -400,8 +408,52 @@ pub const Device = struct {
         };
     }
 
+    /// An image for `info` bound to device-local memory. Caller holds the mutex.
+    pub fn createImageLocked(self: *Device, info: *const vc.VkImageCreateInfo) vk.Error!texture_mod.ImageMemory {
+        // Like buffers: make room now so that freeing the image can never fail.
+        self.deferred.ensureTotalCapacity(self.gpa(), self.resources + 1) catch return error.OutOfHostMemory;
+        var image: vc.VkImage = null;
+        try vk.call(self.fns.vkCreateImage, .{ self.handle, info, null, &image });
+        errdefer self.fns.vkDestroyImage.?(self.handle, image, null);
+
+        var dedicated: vc.VkMemoryDedicatedRequirements = .{ .sType = vc.VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS };
+        var req: vc.VkMemoryRequirements2 = .{ .sType = vc.VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, .pNext = &dedicated };
+        const req_info: vc.VkImageMemoryRequirementsInfo2 = .{ .sType = vc.VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2, .image = image };
+        self.fns.vkGetImageMemoryRequirements2.?(self.handle, &req_info, &req);
+        const required, const preferred = buffer_mod.MemoryClass.device_local.flags();
+        const memory_type = buffer_mod.chooseMemoryType(&self.adapter.desc.memory, req.memoryRequirements.memoryTypeBits, required, preferred) orelse return error.OutOfDeviceMemory;
+        const allocation = try self.memory.alloc(.{
+            .size = req.memoryRequirements.size,
+            .alignment = req.memoryRequirements.alignment,
+            .memory_type = memory_type,
+            .kind = .optimal,
+            .prefers_dedicated = dedicated.prefersDedicatedAllocation != 0 or dedicated.requiresDedicatedAllocation != 0,
+            .resource = vk.handleBits(image),
+        });
+        errdefer self.memory.free(allocation);
+        const bind: vc.VkBindImageMemoryInfo = .{
+            .sType = vc.VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO,
+            .image = image,
+            .memory = vk.handleFrom(vc.VkDeviceMemory, allocation.memory),
+            .memoryOffset = allocation.offset,
+        };
+        try vk.call(self.fns.vkBindImageMemory2, .{ self.handle, 1, &bind });
+        self.resources += 1;
+        return .{ .image = image, .allocation = allocation };
+    }
+
+    /// An image view for `info`. Views are destroyed with the last reference to them, which no submission holds any more.
+    pub fn createViewLocked(self: *Device, info: *const vc.VkImageViewCreateInfo) vk.Error!vc.VkImageView {
+        var view: vc.VkImageView = null;
+        try vk.call(self.fns.vkCreateImageView, .{ self.handle, info, null, &view });
+        return view;
+    }
+
     fn freeNow(self: *Device, d: Deferred) void {
-        self.fns.vkDestroyBuffer.?(self.handle, d.buffer, null);
+        switch (d.resource) {
+            .buffer => |b| self.fns.vkDestroyBuffer.?(self.handle, b, null),
+            .image => |i| self.fns.vkDestroyImage.?(self.handle, i, null),
+        }
         if (d.allocation) |a| self.memory.free(a);
         self.resources -= 1;
     }
@@ -409,8 +461,16 @@ pub const Device = struct {
     /// Destroys the Vulkan buffer and memory once `serial` has completed (at once if it has, or if the device is lost). Cannot
     /// fail: `createBufferLocked` kept room in the deferred list for every buffer it made. Caller holds the mutex.
     pub fn freeBufferLocked(self: *Device, mem: buffer_mod.Memory, serial: u64) void {
-        const d: Deferred = .{ .serial = serial, .buffer = mem.buffer, .allocation = mem.allocation };
-        if (serial <= self.completed or self.gpu_dead.load(.acquire)) return self.freeNow(d);
+        self.deferFree(.{ .serial = serial, .resource = .{ .buffer = mem.buffer }, .allocation = mem.allocation });
+    }
+
+    /// The same for an image made by `createImageLocked`. Caller holds the mutex.
+    pub fn freeImageLocked(self: *Device, mem: texture_mod.ImageMemory, serial: u64) void {
+        self.deferFree(.{ .serial = serial, .resource = .{ .image = mem.image }, .allocation = mem.allocation });
+    }
+
+    fn deferFree(self: *Device, d: Deferred) void {
+        if (d.serial <= self.completed or self.gpu_dead.load(.acquire)) return self.freeNow(d);
         self.deferred.appendAssumeCapacity(d);
     }
 
@@ -456,6 +516,13 @@ pub const Device = struct {
         try self.pending.refs.append(self.gpa(), .{ .buffer = buf });
         object.retain(buf);
         buf.last_use_serial = self.submitted + 1;
+    }
+
+    /// The same for a texture.
+    pub fn notePendingTextureLocked(self: *Device, tex: *Texture) error{OutOfMemory}!void {
+        try self.pending.refs.append(self.gpa(), .{ .texture = tex });
+        object.retain(tex);
+        tex.last_use_serial = self.submitted + 1;
     }
 
     /// A submission record, made before anything is recorded so that the submit cannot fail for want of one afterwards.

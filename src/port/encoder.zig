@@ -1,22 +1,64 @@
 //! Command encoders and command buffers. An encoder records into a CPU command stream, validating each command as it goes; it
 //! keeps its first error and ignores later commands, and `finish` reports that error and returns an invalid command buffer
 //! (`docs/design/vulkan-backend.md`, "Validation and errors"). The stream is translated to Vulkan when the buffer is submitted.
+//!
+//! A render pass locks its encoder from `beginRenderPass` to the pass's `end`: any other command, or `finish`, while it is open is
+//! an encoder error.
 const std = @import("std");
 const c = @import("c");
 const object = @import("object.zig");
 const events = @import("events.zig");
 const errors = @import("errors.zig");
+const format = @import("format.zig");
 const device_mod = @import("device.zig");
 const buffer_mod = @import("buffer.zig");
+const texture_mod = @import("texture.zig");
 
 const Allocator = std.mem.Allocator;
 const Device = device_mod.Device;
 const Buffer = buffer_mod.Buffer;
+const Texture = texture_mod.Texture;
+const TextureView = texture_mod.TextureView;
 const Ref = device_mod.Ref;
+const Triple = texture_mod.Triple;
+const TexelRegion = texture_mod.TexelRegion;
+
+/// A color attachment of a render pass, as recorded.
+pub const ColorAttachment = struct {
+    view: *TextureView,
+    /// Clear at the start (else load).
+    clear: bool,
+    clear_value: [4]f64,
+    /// Discard at the end (else store).
+    discard: bool,
+};
+
+/// A render pass, as recorded: its attachments and the extent they share.
+pub const RenderPass = struct {
+    colors: []const ColorAttachment,
+    width: u32,
+    height: u32,
+};
+
+/// A copy between a buffer and a texture, as recorded. `row_texels` and `image_rows` are zero for tightly packed data.
+pub const BufferTextureCopy = struct {
+    buffer: *Buffer,
+    offset: u64,
+    row_texels: u32,
+    image_rows: u32,
+    texture: *Texture,
+    region: TexelRegion,
+    extent: Triple,
+};
 
 /// One recorded command.
 pub const Command = union(enum) {
     copy_buffer: struct { src: *Buffer, src_offset: u64, dst: *Buffer, dst_offset: u64, size: u64 },
+    copy_buffer_to_texture: BufferTextureCopy,
+    copy_texture_to_buffer: BufferTextureCopy,
+    copy_texture_to_texture: struct { src: *Texture, src_region: TexelRegion, dst: *Texture, dst_region: TexelRegion, extent: Triple },
+    begin_render_pass: RenderPass,
+    end_render_pass,
 };
 
 /// What stopped an encoder.
@@ -40,6 +82,114 @@ pub fn copyProblem(src: *const Buffer, src_offset: u64, dst: *const Buffer, dst_
     return null;
 }
 
+/// The buffer side of a copy with a texture.
+pub const BufferSide = struct {
+    buffer: *const Buffer,
+    layout: texture_mod.DataLayout,
+};
+
+/// The texture side of a copy (or of `writeTexture`).
+pub const TextureSide = struct {
+    texture: *const Texture,
+    mip: u32,
+    origin: Triple,
+    aspect: c.WGPUTextureAspect,
+};
+
+/// Why a copy between a buffer and a texture is not allowed, or null. `dir` is `.to_buffer` for a texture-to-buffer copy.
+pub fn bufferTextureProblem(dev: *const Device, b: BufferSide, t: TextureSide, extent: Triple, dir: format.Direction) ?events.Message {
+    if (b.buffer.object.state() == .invalid) return .init("the buffer is invalid");
+    if (t.texture.object.state() == .invalid) return .init("the texture is invalid");
+    if (b.buffer.device != dev or t.texture.device != dev) return .init("the buffer or the texture belongs to another device than the encoder");
+    const spec = t.texture.resolved.?.spec;
+    if (errors.validation) {
+        const want_buffer: u64 = if (dir == .to_buffer) c.WGPUBufferUsage_CopyDst else c.WGPUBufferUsage_CopySrc;
+        const want_texture: u64 = if (dir == .to_buffer) c.WGPUTextureUsage_CopySrc else c.WGPUTextureUsage_CopyDst;
+        if (b.buffer.usage & want_buffer == 0) return .print("the buffer lacks the {s} usage", .{if (dir == .to_buffer) "COPY_DST" else "COPY_SRC"});
+        if (t.texture.info.usage & want_texture == 0) return .print("the texture lacks the {s} usage", .{if (dir == .to_buffer) "COPY_SRC" else "COPY_DST"});
+    }
+    const aspect = format.aspectOf(spec, t.aspect) orelse return .init("the texture's format has no such aspect");
+    const texel = format.copyTexel(spec, aspect, dir) orelse return .print("the {s} format {s} cannot be copied {s} this way (a depth-stencil format is copied one aspect at a time, and not every aspect can be)", .{ if (spec.isDepthStencil()) "depth-stencil" else "color", spec.name, if (dir == .to_buffer) "to a buffer" else "from a buffer" });
+    var text: [256]u8 = undefined;
+    if (texture_mod.rangeProblem(&text, t.texture.info, .{ .mip = t.mip, .origin = t.origin, .aspect = aspect }, extent)) |m| return .init(m);
+    if (texture_mod.layoutProblem(&text, b.layout, texel, extent, b.buffer.size, 256)) |m| return .init(m);
+    if (errors.validation) {
+        const align_to: u64 = if (spec.isDepthStencil()) 4 else texel;
+        if (b.layout.offset % align_to != 0) return .print("the buffer offset {d} is not a multiple of {d}", .{ b.layout.offset, align_to });
+    }
+    return null;
+}
+
+/// Why a texture-to-texture copy is not allowed, or null.
+pub fn textureTextureProblem(dev: *const Device, src: TextureSide, dst: TextureSide, extent: Triple) ?events.Message {
+    if (src.texture.object.state() == .invalid) return .init("the source texture is invalid");
+    if (dst.texture.object.state() == .invalid) return .init("the destination texture is invalid");
+    if (src.texture.device != dev or dst.texture.device != dev) return .init("a texture belongs to another device than the encoder");
+    const s = src.texture.info;
+    const d = dst.texture.info;
+    if (s.format != d.format) return .init("the textures have different formats");
+    if (s.dimension != d.dimension) return .init("the textures have different dimensions");
+    const spec = src.texture.resolved.?.spec;
+    const src_aspect = format.aspectOf(spec, src.aspect) orelse return .init("the format has no such source aspect");
+    const dst_aspect = format.aspectOf(spec, dst.aspect) orelse return .init("the format has no such destination aspect");
+    if (errors.validation) {
+        if (s.usage & c.WGPUTextureUsage_CopySrc == 0) return .init("the source texture lacks the COPY_SRC usage");
+        if (d.usage & c.WGPUTextureUsage_CopyDst == 0) return .init("the destination texture lacks the COPY_DST usage");
+        if (src_aspect != .all or dst_aspect != .all) return .init("a texture-to-texture copy names all aspects of the format");
+    }
+    var text: [256]u8 = undefined;
+    if (texture_mod.rangeProblem(&text, s, .{ .mip = src.mip, .origin = src.origin, .aspect = src_aspect }, extent)) |m| return .print("source: {s}", .{m});
+    if (texture_mod.rangeProblem(&text, d, .{ .mip = dst.mip, .origin = dst.origin, .aspect = dst_aspect }, extent)) |m| return .print("destination: {s}", .{m});
+    if (spec.isDepthStencil() and (extent.x != s.mipWidth(src.mip) or extent.y != s.mipHeight(src.mip) or src.origin.x != 0 or src.origin.y != 0 or dst.origin.x != 0 or dst.origin.y != 0)) {
+        return .init("a depth-stencil texture is copied whole");
+    }
+    if (src.texture == dst.texture and texture_mod.overlaps(.{ .mip = src.mip, .origin = src.origin, .aspect = src_aspect }, extent, .{ .mip = dst.mip, .origin = dst.origin, .aspect = dst_aspect }, extent)) {
+        return .init("the source and destination are the same texels of one texture");
+    }
+    return null;
+}
+
+/// Why a render pass descriptor is not allowed, or null. A descriptor with something the port does not do yet is reported as such.
+pub fn renderPassProblem(dev: *const Device, desc: *const c.WGPURenderPassDescriptor) ?events.Message {
+    if (desc.depthStencilAttachment != null) return .init("depth-stencil attachments arrive with slice c3 of the port");
+    if (desc.timestampWrites != null) return .init("timestamp writes arrive with slice c5 of the port");
+    if (desc.colorAttachmentCount == 0) return .init("a render pass has at least one attachment");
+    if (desc.colorAttachmentCount > dev.limits.maxColorAttachments) return .print("{d} color attachments are above maxColorAttachments {d}", .{ desc.colorAttachmentCount, dev.limits.maxColorAttachments });
+    var width: u32 = 0;
+    var height: u32 = 0;
+    var bytes: u32 = 0;
+    for (desc.colorAttachments[0..desc.colorAttachmentCount], 0..) |att, i| {
+        const view: *const TextureView = object.cast(TextureView, att.view, "wgpuCommandEncoderBeginRenderPass");
+        if (view.object.state() == .invalid) return .print("color attachment {d} is an invalid texture view", .{i});
+        if (view.texture.device != dev) return .print("color attachment {d} belongs to another device than the encoder", .{i});
+        if (att.resolveTarget != null) return .init("resolve targets arrive with slice c3 of the port");
+        if (att.loadOp != c.WGPULoadOp_Load and att.loadOp != c.WGPULoadOp_Clear) return .print("color attachment {d} has no load op (Load or Clear)", .{i});
+        if (att.storeOp != c.WGPUStoreOp_Store and att.storeOp != c.WGPUStoreOp_Discard) return .print("color attachment {d} has no store op (Store or Discard)", .{i});
+        const spec = view.texture.resolved.?.spec;
+        const dimension_ok = view.info.dimension == c.WGPUTextureViewDimension_2D or view.info.dimension == c.WGPUTextureViewDimension_3D;
+        if (!dimension_ok or view.info.mip_count != 1 or view.info.layer_count != 1) return .print("color attachment {d} is not a single-level, single-layer 2D or 3D view", .{i});
+        if (view.texture.info.dimension == c.WGPUTextureDimension_3D and att.depthSlice == texture_mod.undefined_u32) return .print("color attachment {d} is a 3D texture and needs a depth slice", .{i});
+        if (view.texture.info.dimension != c.WGPUTextureDimension_3D and att.depthSlice != texture_mod.undefined_u32) return .print("color attachment {d} has a depth slice but is not a 3D texture", .{i});
+        if (view.texture.info.dimension == c.WGPUTextureDimension_3D) return .init("3D color attachments arrive with a later slice of the port");
+        if (i == 0) {
+            width = view.width();
+            height = view.height();
+        } else if (view.width() != width or view.height() != height) {
+            return .print("color attachment {d} is {d}x{d}, the first is {d}x{d}", .{ i, view.width(), view.height(), width, height });
+        }
+        if (!errors.validation) continue;
+        if (view.info.usage & c.WGPUTextureUsage_RenderAttachment == 0) return .print("color attachment {d} lacks the RENDER_ATTACHMENT usage", .{i});
+        if (!spec.render or spec.isDepthStencil()) return .print("color attachment {d} has the format {s}, which is not a color render target", .{ i, spec.name });
+        bytes += spec.texel;
+        for (desc.colorAttachments[0..i]) |earlier| {
+            const other: *const TextureView = object.cast(TextureView, earlier.view, "wgpuCommandEncoderBeginRenderPass");
+            if (other.texture == view.texture and other.info.base_mip == view.info.base_mip and other.info.base_layer == view.info.base_layer) return .print("color attachment {d} is the same texture subresource as an earlier attachment", .{i});
+        }
+    }
+    if (errors.validation and bytes > dev.limits.maxColorAttachmentBytesPerSample) return .print("the attachments take {d} bytes per sample, above maxColorAttachmentBytesPerSample {d}", .{ bytes, dev.limits.maxColorAttachmentBytesPerSample });
+    return null;
+}
+
 /// A command encoder.
 pub const CommandEncoder = struct {
     object: object.Object,
@@ -51,6 +201,8 @@ pub const CommandEncoder = struct {
     refs: std.ArrayList(Ref) = .empty,
     failure: ?Failure = null,
     finished: bool = false,
+    /// Whether a render pass is open (it holds the encoder's lock).
+    pass_open: bool = false,
 
     pub const kind: object.Kind = .command_encoder;
 
@@ -77,13 +229,31 @@ pub const CommandEncoder = struct {
         if (self.failure == null) self.failure = .{ .kind = kind_, .message = m };
     }
 
-    /// Whether the encoder takes commands: a finished one reports the misuse now, a failed one swallows them.
+    /// Whether the encoder takes commands: a finished one reports the misuse now, a failed one swallows them, and one with an open
+    /// pass fails.
     fn accepts(self: *CommandEncoder, comptime op: []const u8) bool {
         if (self.finished) {
             self.device.fail(.validation, op, "the encoder was already finished", .{});
             return false;
         }
+        if (self.pass_open and self.failure == null) {
+            self.stop(.validation, .print(op ++ ": the encoder is locked by a render pass that has not ended", .{}));
+            return false;
+        }
         return self.failure == null;
+    }
+
+    /// Room for `n` more references and one more command.
+    fn reserve(self: *CommandEncoder, n: usize) bool {
+        self.refs.ensureUnusedCapacity(self.device.gpa(), n) catch {
+            self.stop(.out_of_memory, .init("out of memory"));
+            return false;
+        };
+        self.commands.ensureUnusedCapacity(self.arena.allocator(), 1) catch {
+            self.stop(.out_of_memory, .init("out of memory"));
+            return false;
+        };
+        return true;
     }
 
     /// `wgpuCommandEncoderCopyBufferToBuffer`.
@@ -91,14 +261,101 @@ pub const CommandEncoder = struct {
         if (!self.accepts("wgpuCommandEncoderCopyBufferToBuffer")) return;
         if (copyProblem(src, src_offset, dst, dst_offset, size)) |m| return self.stop(.validation, m);
         if (size == 0) return; // valid, and Vulkan has nothing to do
-        const gpa = self.device.gpa();
-        self.refs.ensureUnusedCapacity(gpa, 2) catch return self.stop(.out_of_memory, .init("out of memory"));
-        self.commands.append(self.arena.allocator(), .{ .copy_buffer = .{ .src = src, .src_offset = src_offset, .dst = dst, .dst_offset = dst_offset, .size = size } }) catch
-            return self.stop(.out_of_memory, .init("out of memory"));
+        if (!self.reserve(2)) return;
+        self.commands.appendAssumeCapacity(.{ .copy_buffer = .{ .src = src, .src_offset = src_offset, .dst = dst, .dst_offset = dst_offset, .size = size } });
         object.retain(src);
         object.retain(dst);
         self.refs.appendAssumeCapacity(.{ .buffer = src });
         self.refs.appendAssumeCapacity(.{ .buffer = dst });
+    }
+
+    /// `wgpuCommandEncoderCopyBufferToTexture` and `...CopyTextureToBuffer`.
+    pub fn copyBufferTexture(self: *CommandEncoder, comptime dir: format.Direction, buf: *Buffer, layout: texture_mod.DataLayout, side: TextureSide, extent: Triple) void {
+        const op = if (dir == .to_buffer) "wgpuCommandEncoderCopyTextureToBuffer" else "wgpuCommandEncoderCopyBufferToTexture";
+        if (!self.accepts(op)) return;
+        if (bufferTextureProblem(self.device, .{ .buffer = buf, .layout = layout }, side, extent, dir)) |m| return self.stop(.validation, m);
+        if (extent.x == 0 or extent.y == 0 or extent.z == 0) return; // valid, and there is nothing to copy
+        const tex: *Texture = @constCast(side.texture);
+        const spec = tex.resolved.?.spec;
+        const aspect = format.aspectOf(spec, side.aspect).?;
+        const texel = format.copyTexel(spec, aspect, dir).?;
+        if (!self.reserve(2)) return;
+        const copy: BufferTextureCopy = .{
+            .buffer = buf,
+            .offset = layout.offset,
+            .row_texels = if (layout.bytes_per_row == texture_mod.undefined_u32) 0 else layout.bytes_per_row / texel,
+            .image_rows = if (layout.rows_per_image == texture_mod.undefined_u32) 0 else layout.rows_per_image,
+            .texture = tex,
+            .region = .{ .mip = side.mip, .origin = side.origin, .aspect = aspect },
+            .extent = extent,
+        };
+        self.commands.appendAssumeCapacity(if (dir == .to_buffer) .{ .copy_texture_to_buffer = copy } else .{ .copy_buffer_to_texture = copy });
+        object.retain(buf);
+        object.retain(tex);
+        self.refs.appendAssumeCapacity(.{ .buffer = buf });
+        self.refs.appendAssumeCapacity(.{ .texture = tex });
+    }
+
+    /// `wgpuCommandEncoderCopyTextureToTexture`.
+    pub fn copyTextureToTexture(self: *CommandEncoder, src: TextureSide, dst: TextureSide, extent: Triple) void {
+        if (!self.accepts("wgpuCommandEncoderCopyTextureToTexture")) return;
+        if (textureTextureProblem(self.device, src, dst, extent)) |m| return self.stop(.validation, m);
+        if (extent.x == 0 or extent.y == 0 or extent.z == 0) return;
+        const s: *Texture = @constCast(src.texture);
+        const d: *Texture = @constCast(dst.texture);
+        const spec = s.resolved.?.spec;
+        const aspect = format.aspectOf(spec, src.aspect).?;
+        if (!self.reserve(2)) return;
+        self.commands.appendAssumeCapacity(.{ .copy_texture_to_texture = .{
+            .src = s,
+            .src_region = .{ .mip = src.mip, .origin = src.origin, .aspect = aspect },
+            .dst = d,
+            .dst_region = .{ .mip = dst.mip, .origin = dst.origin, .aspect = aspect },
+            .extent = extent,
+        } });
+        object.retain(s);
+        object.retain(d);
+        self.refs.appendAssumeCapacity(.{ .texture = s });
+        self.refs.appendAssumeCapacity(.{ .texture = d });
+    }
+
+    /// `wgpuCommandEncoderBeginRenderPass`: a pass encoder that records into this encoder until it ends. The result is a dead pass
+    /// (it takes commands and ignores them) when the encoder cannot take it or the descriptor is invalid; the encoder then holds
+    /// the error for `finish`.
+    pub fn beginRenderPass(self: *CommandEncoder, desc: *const c.WGPURenderPassDescriptor) Allocator.Error!*RenderPassEncoder {
+        const pass = try RenderPassEncoder.create(self);
+        if (!self.accepts("wgpuCommandEncoderBeginRenderPass")) return pass;
+        if (renderPassProblem(self.device, desc)) |m| {
+            self.stop(.validation, m);
+            return pass;
+        }
+        const n = desc.colorAttachmentCount;
+        const colors = self.arena.allocator().alloc(ColorAttachment, n) catch {
+            self.stop(.out_of_memory, .init("out of memory"));
+            return pass;
+        };
+        if (!self.reserve(n)) return pass;
+        var width: u32 = 0;
+        var height: u32 = 0;
+        for (desc.colorAttachments[0..n], colors, 0..) |att, *out, i| {
+            const view = object.cast(TextureView, att.view, "wgpuCommandEncoderBeginRenderPass");
+            out.* = .{
+                .view = view,
+                .clear = att.loadOp == c.WGPULoadOp_Clear,
+                .clear_value = .{ att.clearValue.r, att.clearValue.g, att.clearValue.b, att.clearValue.a },
+                .discard = att.storeOp == c.WGPUStoreOp_Discard,
+            };
+            if (i == 0) {
+                width = view.width();
+                height = view.height();
+            }
+            object.retain(view);
+            self.refs.appendAssumeCapacity(.{ .view = view });
+        }
+        self.commands.appendAssumeCapacity(.{ .begin_render_pass = .{ .colors = colors, .width = width, .height = height } });
+        self.pass_open = true;
+        pass.recording = true;
+        return pass;
     }
 
     /// `wgpuCommandEncoderFinish`: a command buffer that holds the commands, or an invalid one after reporting the encoder's
@@ -110,6 +367,7 @@ pub const CommandEncoder = struct {
             return CommandBuffer.createInvalid(dev);
         }
         self.finished = true;
+        if (self.pass_open) self.stop(.validation, .init("a render pass has not ended"));
         if (self.failure) |f| {
             dev.fail(f.kind, "wgpuCommandEncoderFinish", "{s}", .{f.message.text()});
             return CommandBuffer.createInvalid(dev);
@@ -123,6 +381,52 @@ pub const CommandEncoder = struct {
         self.commands = .empty;
         self.refs = .empty;
         return cb;
+    }
+};
+
+/// A render pass encoder. It records into its command encoder until `end`.
+pub const RenderPassEncoder = struct {
+    object: object.Object,
+    encoder: *CommandEncoder,
+    /// Whether the pass is the one holding the encoder's lock; a dead pass swallows everything.
+    recording: bool = false,
+    ended: bool = false,
+
+    pub const kind: object.Kind = .render_pass_encoder;
+
+    /// A pass encoder (one reference) holding a reference to `enc`.
+    pub fn create(enc: *CommandEncoder) Allocator.Error!*RenderPassEncoder {
+        const self = try enc.device.gpa().create(RenderPassEncoder);
+        self.* = .{ .object = .init(.render_pass_encoder), .encoder = enc };
+        object.retain(enc);
+        return self;
+    }
+
+    /// `wgpuRenderPassEncoderEnd`: closes the pass and unlocks the encoder.
+    pub fn end(self: *RenderPassEncoder) void {
+        const enc = self.encoder;
+        if (self.ended) {
+            enc.stop(.validation, .init("wgpuRenderPassEncoderEnd: the pass has already ended"));
+            return;
+        }
+        self.ended = true;
+        if (!self.recording) return;
+        enc.pass_open = false;
+        if (enc.failure != null) return;
+        // `beginRenderPass` reserved the room for the begin command only; the end command may need more.
+        enc.commands.append(enc.arena.allocator(), .end_render_pass) catch enc.stop(.out_of_memory, .init("out of memory"));
+    }
+
+    /// Frees the pass; one that never ended leaves its encoder failed.
+    pub fn destroy(self: *RenderPassEncoder) void {
+        const enc = self.encoder;
+        if (self.recording and !self.ended) {
+            enc.stop(.validation, .init("a render pass was released without ending"));
+            enc.pass_open = false;
+        }
+        self.object.poison();
+        enc.device.gpa().destroy(self);
+        object.release(enc);
     }
 };
 

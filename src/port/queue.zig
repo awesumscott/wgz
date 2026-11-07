@@ -14,10 +14,13 @@ const translate = @import("translate.zig");
 const encoder = @import("encoder.zig");
 const device_mod = @import("device.zig");
 const buffer_mod = @import("buffer.zig");
+const texture_mod = @import("texture.zig");
+const format = @import("format.zig");
 
 const vc = vk.c;
 const Device = device_mod.Device;
 const Buffer = buffer_mod.Buffer;
+const Texture = texture_mod.Texture;
 const CommandBuffer = encoder.CommandBuffer;
 
 /// Something to report once the lock is released.
@@ -71,6 +74,70 @@ fn writeLocked(dev: *Device, buf: *Buffer, offset: u64, data: []const u8) (vk.Er
     dev.freeBufferLocked(staging, dev.submitted + 1); // the serial of the submission that sends the copy
 }
 
+/// Why `wgpuQueueWriteTexture` cannot write, or null. `texel` is the bytes per texel of the aspect, known once the aspect is.
+pub fn writeTextureProblem(dev: *const Device, side: encoder.TextureSide, data_len: u64, layout: texture_mod.DataLayout, extent: texture_mod.Triple) ?events.Message {
+    const tex = side.texture;
+    if (tex.stateProblem()) |m| return .init(m);
+    if (tex.device != dev) return .init("the texture belongs to another device");
+    if (errors.validation and tex.info.usage & c.WGPUTextureUsage_CopyDst == 0) return .init("the texture lacks the COPY_DST usage");
+    const spec = tex.resolved.?.spec;
+    const aspect = format.aspectOf(spec, side.aspect) orelse return .init("the texture's format has no such aspect");
+    const texel = format.copyTexel(spec, aspect, .from_buffer) orelse return .print("the format {s} cannot be written this way (a depth-stencil format is written one aspect at a time, and not every aspect can be)", .{spec.name});
+    var text: [256]u8 = undefined;
+    if (texture_mod.rangeProblem(&text, tex.info, .{ .mip = side.mip, .origin = side.origin, .aspect = aspect }, extent)) |m| return .init(m);
+    if (texture_mod.layoutProblem(&text, layout, texel, extent, data_len, 1)) |m| return .init(m);
+    return null;
+}
+
+/// `wgpuQueueWriteTexture`: repacks `data` tightly into a staging buffer now and records the copy into the device's pending writes.
+pub fn writeTexture(dev: *Device, side: encoder.TextureSide, data: []const u8, layout: texture_mod.DataLayout, extent: texture_mod.Triple) void {
+    var report: ?Report = null;
+    var lost: ?events.Entry = null;
+    dev.mutex.lock();
+    if (dev.isLost()) {
+        dev.mutex.unlock();
+        return;
+    }
+    if (writeTextureProblem(dev, side, data.len, layout, extent)) |m| {
+        report = .{ .kind = .validation, .message = m };
+    } else if (extent.x != 0 and extent.y != 0 and extent.z != 0) {
+        writeTextureLocked(dev, side, data, layout, extent) catch |e| switch (e) {
+            error.DeviceLost => dev.loseOnError("recording a texture write", e, &lost),
+            else => report = .{ .kind = .out_of_memory, .message = .print("cannot write the texture: {t}", .{e}) },
+        };
+    }
+    dev.mutex.unlock();
+    if (lost) |e| dev.instance().deliver(e, dev.lostMode());
+    if (report) |r| dev.fail(r.kind, "wgpuQueueWriteTexture", "{s}", .{r.message.text()});
+}
+
+fn writeTextureLocked(dev: *Device, side: encoder.TextureSide, data: []const u8, layout: texture_mod.DataLayout, extent: texture_mod.Triple) (vk.Error || error{OutOfMemory})!void {
+    const tex: *Texture = @constCast(side.texture);
+    const r = tex.resolved.?;
+    const aspect = format.aspectOf(r.spec, side.aspect).?;
+    const texel: u64 = format.copyTexel(r.spec, aspect, .from_buffer).?;
+    const row_bytes = @as(u64, extent.x) * texel;
+    const total = row_bytes * extent.y * extent.z;
+    const src_row: u64 = if (layout.bytes_per_row == texture_mod.undefined_u32) row_bytes else layout.bytes_per_row;
+    const src_rows: u64 = if (layout.rows_per_image == texture_mod.undefined_u32) extent.y else layout.rows_per_image;
+    const staging = try dev.createBufferLocked(buffer_mod.vkSize(total), vc.VK_BUFFER_USAGE_TRANSFER_SRC_BIT, .upload);
+    errdefer dev.freeBufferLocked(staging, 0);
+    const out = staging.allocation.mapped.?;
+    var z: u64 = 0;
+    while (z < extent.z) : (z += 1) {
+        var y: u64 = 0;
+        while (y < extent.y) : (y += 1) {
+            const from = layout.offset + z * src_rows * src_row + y * src_row;
+            @memcpy(out[(z * extent.y + y) * row_bytes ..][0..row_bytes], data[from..][0..row_bytes]);
+        }
+    }
+    const cmd = try dev.pendingCommandsLocked();
+    try dev.notePendingTextureLocked(tex);
+    const region = texture_mod.bufferImageRegion(tex.info, r, .{ .mip = side.mip, .origin = side.origin, .aspect = aspect }, extent, 0, extent.x, extent.y);
+    translate.copyStagingToTexture(dev, cmd, staging.buffer, tex, region);
+    dev.freeBufferLocked(staging, dev.submitted + 1); // the serial of the submission that sends the copy
+}
+
 /// The first reason the command buffers of a submit cannot all be submitted, or null.
 pub fn submitProblem(dev: *const Device, cbs: []const *CommandBuffer) ?events.Message {
     for (cbs, 0..) |cb, i| {
@@ -82,6 +149,18 @@ pub fn submitProblem(dev: *const Device, cbs: []const *CommandBuffer) ?events.Me
                 if (bufferProblem(copy.src)) |m| return m;
                 if (bufferProblem(copy.dst)) |m| return m;
             },
+            .copy_buffer_to_texture, .copy_texture_to_buffer => |copy| {
+                if (bufferProblem(copy.buffer)) |m| return m;
+                if (textureProblem(copy.texture)) |m| return m;
+            },
+            .copy_texture_to_texture => |copy| {
+                if (textureProblem(copy.src)) |m| return m;
+                if (textureProblem(copy.dst)) |m| return m;
+            },
+            .begin_render_pass => |pass| for (pass.colors) |att| {
+                if (att.view.stateProblem()) |m| return .print("a render pass uses a texture view, but {s}", .{m});
+            },
+            .end_render_pass => {},
         };
     }
     return null;
@@ -90,6 +169,11 @@ pub fn submitProblem(dev: *const Device, cbs: []const *CommandBuffer) ?events.Me
 fn bufferProblem(buf: *const Buffer) ?events.Message {
     if (buf.stateProblem()) |m| return .print("a command uses a buffer, but {s}", .{m});
     if (buf.map != .unmapped) return .init("a command uses a buffer that is mapped or has a map pending");
+    return null;
+}
+
+fn textureProblem(tex: *const Texture) ?events.Message {
+    if (tex.stateProblem()) |m| return .print("a command uses a texture, but {s}", .{m});
     return null;
 }
 

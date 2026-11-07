@@ -34,8 +34,9 @@ pub const Memory = struct {
 pub const Backend = struct {
     ctx: *anyopaque,
     /// A block of `size` bytes from `memory_type`. `dedicated` is the bits of the resource the block is for when the
-    /// allocation is dedicated (the backend chains `VkMemoryDedicatedAllocateInfo` for it), else 0.
-    allocate: *const fn (ctx: *anyopaque, memory_type: u32, size: u64, dedicated: u64) Error!Memory,
+    /// allocation is dedicated (the backend chains `VkMemoryDedicatedAllocateInfo` for it), else 0; `kind` says whether that
+    /// resource is a buffer (`linear`) or an image (`optimal`).
+    allocate: *const fn (ctx: *anyopaque, memory_type: u32, size: u64, dedicated: u64, kind: Kind) Error!Memory,
     free: *const fn (ctx: *anyopaque, memory: Memory) void,
 };
 
@@ -158,7 +159,7 @@ pub const Allocator = struct {
     }
 
     fn newBlock(self: *Allocator, p: *Pool, memory_type: u32, size: u64, resource: u64, is_dedicated: bool) Error!*Block {
-        const memory = try self.backend.allocate(self.backend.ctx, memory_type, size, if (is_dedicated) resource else 0);
+        const memory = try self.backend.allocate(self.backend.ctx, memory_type, size, if (is_dedicated) resource else 0, p.kind);
         errdefer self.backend.free(self.backend.ctx, memory);
         const b = self.gpa.create(Block) catch return error.OutOfHostMemory;
         errdefer self.gpa.destroy(b);
@@ -292,7 +293,7 @@ const Fake = struct {
         return .{ .ctx = self, .allocate = allocate, .free = freeMemory };
     }
 
-    fn allocate(ctx: *anyopaque, memory_type: u32, size: u64, dedicated_for: u64) Error!Memory {
+    fn allocate(ctx: *anyopaque, memory_type: u32, size: u64, dedicated_for: u64, _: Kind) Error!Memory {
         const self: *Fake = @ptrCast(@alignCast(ctx));
         if (self.fail) return error.OutOfDeviceMemory;
         self.allocated += 1;

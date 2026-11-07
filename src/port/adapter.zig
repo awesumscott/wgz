@@ -6,6 +6,7 @@ const c = @import("c");
 const vk = @import("vk.zig");
 const object = @import("object.zig");
 const events = @import("events.zig");
+const format = @import("format.zig");
 const Instance = @import("instance.zig").Instance;
 const Device = @import("device.zig").Device;
 
@@ -46,6 +47,8 @@ pub const Description = struct {
     max_buffer_size: u64 = 1 << 32,
     /// Whether the device offers `VK_KHR_swapchain`.
     has_swapchain: bool = false,
+    /// What the device can do with each VkFormat the format table uses (`optimalTilingFeatures`); everything by default.
+    format_props: format.Props = .{},
 
     /// `deviceName` as a slice.
     pub fn name(self: *const Description) []const u8 {
@@ -82,6 +85,7 @@ pub fn describe(gpa: Allocator, fns: *const vk.InstanceFns, physical: vc.VkPhysi
     d.limits = props.properties.limits;
     d.max_buffer_size = m4.maxBufferSize;
     fns.vkGetPhysicalDeviceMemoryProperties.?(physical, &d.memory);
+    d.format_props = format.Props.query(fns, physical);
 
     var feats: vc.VkPhysicalDeviceFeatures2 = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
     fns.vkGetPhysicalDeviceFeatures2.?(physical, &feats);

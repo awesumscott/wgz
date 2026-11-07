@@ -129,6 +129,8 @@ Probes: a raw Vulkan program (translate-c'd `vulkan_core.h`, loader opened at ru
   - Buffers are `memset` when host-visible, otherwise filled with `vkCmdFillBuffer` in pending writes.
   - Textures are cleared at creation with `vkCmdClearColorImage`/`vkCmdClearDepthStencilImage` in pending writes. Every image gets `TRANSFER_DST` internally.
   - Swapchain images are not cleared; their load op decides.
+  - A discarded attachment (`storeOp` discard) reads back as zeros, because WebGPU treats a discarded subresource as uninitialised. c1 stores it with `DONT_CARE` and clears it to zero after the pass (single-sample color only). c3 revisits this for depth and multisampled attachments, which `vkCmdClear*` cannot clear outside a pass.
+  - A `stencil8` or `depth24plus-stencil8` texture on a combined Vulkan format has both aspects in the image: barriers, clears and attachment views name both, while copies and sampled views name the one aspect the WebGPU call asks for.
 - Pending writes: a device-owned command buffer collecting `writeBuffer`/`writeTexture` copies, zero-inits and mapped-at-creation copies. The next `vkQueueSubmit2` submits it first, in the same batch. `poll` and `mapAsync` flush it when non-empty.
 - Staging: each write takes its own allocation from the upload pool, freed when the consuming serial retires. `writeTexture` repacks rows tightly, so the copy's `bufferRowLength` is always the copy width and any source `bytesPerRow` works.
 
@@ -140,8 +142,9 @@ Probes: a raw Vulkan program (translate-c'd `vulkan_core.h`, loader opened at ru
   - Translation uses one primary command buffer per submit call, recycled by serial.
 - State tracker (`state.zig`, pure):
   - Buffers are tracked whole: last write (stage, access) and the read stages since it.
-  - Textures are tracked whole: one layout plus last write and reads since.
-  - A usage scope that needs two layouts on different subresources of one texture uses `GENERAL` for that scope. wgz never does this today, but it stays correct if one does.
+  - Textures are tracked whole: one layout plus last write and reads since, with the reads made visible per usage inside the current layout (a layout change makes none visible).
+  - A usage scope that needs two layouts on different subresources of one texture uses `GENERAL` for that scope. A copy inside one texture is such a scope (`useScope` over copy source and destination), and `TextureState.useScope` returns one barrier computed against the state before the scope, so its usages do not wait for each other. This is built in c1.
+  - A pass's usage set is gathered from the commands between its `begin_render_pass` and `end_render_pass` entries of the stream. c1's passes hold only their attachments; c2 extends the gathering to the bound resources.
 - Usage table (stage, access, layout per usage): copy source and destination, vertex, index, uniform, storage read and read-write per shader stage, sampled, storage texture, color attachment, depth-stencil attachment and depth-stencil read-only, resolve, query-resolve destination, present.
 - Barriers: emitted before each copy and dispatch, and before each render pass for its usage set (gathered while the pass records). Read after read in the same layout needs none; any write or layout change gets one.
   - All of them go into one `vkCmdPipelineBarrier2`: one global memory barrier covers the buffers, plus image barriers for layout changes.
@@ -316,6 +319,7 @@ Tests are written first: a slice's port-unit tests and its newly unskipped wgz t
      - `work counters count draws, instances and uploaded bytes per thread`
      - `fault: Headless readback helpers fail cleanly at each creation and still read afterwards`
    - Acceptance also: the acid `clear`, `buffer_to_texture` and `write_texture` tiles match their references, run through a temporary port-only test that renders just those tiles with `acid.compareTile`. It is deleted in c4.
+   - Built (what later slices start from): multisampled textures and depth-stencil and resolve attachments (c3), timestamp writes (c5) and 3D attachments (a later slice) are refused with an error message that names the slice. Encoder copies require `bytesPerRow` to be a multiple of 256 when given and `writeTexture` does not. A depth-stencil texture is copied one aspect at a time: `depth24plus` has no copyable depth, and the 32-bit depth aspects can only be copied to a buffer.
 4. **d, surfaces and present** (01M6SABBY). Depends on c1; not on the emitter.
    - Covered: everything under "Surfaces and present".
    - wgz-side changes: the Win32 tests' adapter requests use the same default-backend rule as Headless.

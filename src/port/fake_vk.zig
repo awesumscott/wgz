@@ -40,6 +40,8 @@ pub const Config = struct {
     /// `VkMemoryRequirements.memoryTypeBits` and `alignment` of every buffer, and whether the driver prefers dedicated memory.
     type_bits: u32 = 0xFFFF_FFFF,
     buffer_alignment: u64 = 16,
+    /// The same for images.
+    image_alignment: u64 = 64,
     prefer_dedicated: bool = false,
     /// Fail the call after this many (of the memory, buffer, command and submit calls that return a result), with `fail_result`.
     fail_at: ?u32 = null,
@@ -95,6 +97,30 @@ pub const Seen = struct {
     last_flush_offset: u64 = 0,
     last_flush_size: u64 = 0,
     last_bind_offset: u64 = 0,
+    live_images: i32 = 0,
+    live_views: i32 = 0,
+    image_creates: u32 = 0,
+    view_creates: u32 = 0,
+    /// The create info of the last image: format, size, mips, layers, samples, usage.
+    last_image_format: u32 = 0,
+    last_image_extent: [3]u32 = .{ 0, 0, 0 },
+    last_image_mips: u32 = 0,
+    last_image_layers: u32 = 0,
+    last_image_samples: u32 = 0,
+    last_image_usage: u32 = 0,
+    last_image_flags: u32 = 0,
+    last_image_type: u32 = 0,
+    /// The last view: type and aspect mask.
+    last_view_type: u32 = 0,
+    last_view_aspect: u32 = 0,
+    image_barriers: u32 = 0,
+    /// Buffer-image and image-image copies, and clears, executed.
+    image_copies: u32 = 0,
+    clears: u32 = 0,
+    /// Render passes executed and their clears (a CLEAR load op), and attachments stored with DONT_CARE.
+    passes: u32 = 0,
+    pass_clears: u32 = 0,
+    discards: u32 = 0,
     /// Things the port did that Vulkan forbids (copies out of range, missing usage, an unended command buffer submitted).
     violations: u32 = 0,
     /// Calls that count for `Config.fail_at`, and whether one was failed.
@@ -113,6 +139,19 @@ pub const Seen = struct {
 pub var config: Config = .{};
 pub var seen: Seen = .{};
 
+/// Counts something the port did that Vulkan forbids. `where` is the call site, kept so a debugger breakpoint here shows which
+/// check of the fake tripped.
+fn violate(where: std.builtin.SourceLocation) void {
+    _ = where;
+    seen.violations += 1;
+}
+
+/// Counts a violation when `broken` and returns it, so a check is one line.
+fn bad(broken: bool, where: std.builtin.SourceLocation) bool {
+    if (broken) violate(where);
+    return broken;
+}
+
 /// Starts a test with `c` and clears what was seen.
 pub fn reset(c: Config) void {
     config = c;
@@ -129,6 +168,10 @@ pub fn reset(c: Config) void {
         m.* = .{};
     }
     bufs = @splat(.{});
+    imgs = @splat(.{});
+    views = @splat(.{});
+    pass_count = 0;
+    pool_count = 0;
 }
 
 /// The fake loader.
@@ -388,7 +431,10 @@ const impl = struct {
         const m = &mems[memoryIndex(memory)];
         std.debug.assert(m.used);
         for (bufs) |b| {
-            if (b.used and b.bound and b.mem == memoryIndex(memory) and busy(b)) seen.violations += 1;
+            if (b.used and b.bound and b.mem == memoryIndex(memory) and busy(b)) violate(@src());
+        }
+        for (imgs) |im| {
+            if (im.used and im.bound and im.mem == memoryIndex(memory) and imageBusy(im)) violate(@src());
         }
         if (m.mapped) seen.mapped_memories -= 1;
         std.heap.page_allocator.free(m.data);
@@ -428,7 +474,7 @@ const impl = struct {
         const i = for (&bufs, 0..) |*b, i| {
             if (!b.used) break i;
         } else return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
-        if (info.*.size == 0) seen.violations += 1;
+        if (info.*.size == 0) violate(@src());
         bufs[i] = .{ .used = true, .size = info.*.size, .usage = info.*.usage };
         out.* = handle(vc.VkBuffer, buffer_tag + i * 8);
         seen.live_buffers += 1;
@@ -441,7 +487,7 @@ const impl = struct {
     pub fn vkDestroyBuffer(_: vc.VkDevice, buffer: vc.VkBuffer, _: [*c]const vc.VkAllocationCallbacks) callconv(.c) void {
         const b = &bufs[bufferIndex(buffer)];
         std.debug.assert(b.used);
-        if (busy(b.*)) seen.violations += 1;
+        if (busy(b.*)) violate(@src());
         b.* = .{};
         seen.live_buffers -= 1;
     }
@@ -467,10 +513,7 @@ const impl = struct {
         for (infos[0..count]) |info| {
             const b = &bufs[bufferIndex(info.buffer)];
             const m = &mems[memoryIndex(info.memory)];
-            if (info.memoryOffset + b.size > m.data.len or b.bound) {
-                seen.violations += 1;
-                continue;
-            }
+            if (bad(info.memoryOffset + b.size > m.data.len or b.bound, @src())) continue;
             b.bound = true;
             b.mem = memoryIndex(info.memory);
             b.offset = info.memoryOffset;
@@ -482,14 +525,18 @@ const impl = struct {
 
     pub fn vkCreateCommandPool(_: vc.VkDevice, _: [*c]const vc.VkCommandPoolCreateInfo, _: [*c]const vc.VkAllocationCallbacks, out: [*c]vc.VkCommandPool) callconv(.c) vc.VkResult {
         if (failNow()) return config.fail_result;
-        out.* = handle(vc.VkCommandPool, 0x8000);
+        out.* = handle(vc.VkCommandPool, 0x8000 + pool_count * 8);
+        pool_count += 1;
         seen.live_pools += 1;
         return vc.VK_SUCCESS;
     }
 
-    pub fn vkDestroyCommandPool(_: vc.VkDevice, _: vc.VkCommandPool, _: [*c]const vc.VkAllocationCallbacks) callconv(.c) void {
+    pub fn vkDestroyCommandPool(_: vc.VkDevice, pool: vc.VkCommandPool, _: [*c]const vc.VkAllocationCallbacks) callconv(.c) void {
         seen.live_pools -= 1;
+        // Only the pool's own command buffers go with it (a second device keeps its own).
+        const index = (@intFromPtr(pool) - 0x8000) / 8;
         for (&cmds) |*cmd| {
+            if (cmd.used and cmd.pool != index) continue;
             cmd.ops.deinit(std.heap.page_allocator);
             cmd.* = .{};
         }
@@ -501,7 +548,7 @@ const impl = struct {
             const i = for (&cmds, 0..) |*cmd, i| {
                 if (!cmd.used) break i;
             } else return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
-            cmds[i] = .{ .used = true };
+            cmds[i] = .{ .used = true, .pool = (@intFromPtr(info.*.commandPool) - 0x8000) / 8 };
             out[n] = handle(vc.VkCommandBuffer, cmd_tag + i * 8);
             seen.cmd_allocs += 1;
         }
@@ -511,7 +558,7 @@ const impl = struct {
     pub fn vkResetCommandBuffer(cmd: vc.VkCommandBuffer, _: vc.VkCommandBufferResetFlags) callconv(.c) vc.VkResult {
         if (failNow()) return config.fail_result;
         const slot = &cmds[cmdIndex(cmd)];
-        if (slot.inflight and !dead) seen.violations += 1;
+        if (slot.inflight and !dead) violate(@src());
         slot.ops.clearRetainingCapacity();
         slot.state = .initial;
         return vc.VK_SUCCESS;
@@ -520,7 +567,7 @@ const impl = struct {
     pub fn vkBeginCommandBuffer(cmd: vc.VkCommandBuffer, _: [*c]const vc.VkCommandBufferBeginInfo) callconv(.c) vc.VkResult {
         if (failNow()) return config.fail_result;
         const slot = &cmds[cmdIndex(cmd)];
-        if (slot.state != .initial) seen.violations += 1;
+        if (slot.state != .initial) violate(@src());
         slot.state = .recording;
         return vc.VK_SUCCESS;
     }
@@ -528,27 +575,194 @@ const impl = struct {
     pub fn vkEndCommandBuffer(cmd: vc.VkCommandBuffer) callconv(.c) vc.VkResult {
         if (failNow()) return config.fail_result;
         const slot = &cmds[cmdIndex(cmd)];
-        if (slot.state != .recording) seen.violations += 1;
+        if (slot.state != .recording) violate(@src());
         slot.state = .executable;
         return vc.VK_SUCCESS;
     }
 
     pub fn vkCmdCopyBuffer(cmd: vc.VkCommandBuffer, src: vc.VkBuffer, dst: vc.VkBuffer, count: u32, regions: [*c]const vc.VkBufferCopy) callconv(.c) void {
         const slot = &cmds[cmdIndex(cmd)];
-        if (slot.state != .recording) seen.violations += 1;
+        if (slot.state != .recording) violate(@src());
         for (regions[0..count]) |r| slot.ops.append(std.heap.page_allocator, .{ .copy = .{ .src = bufferIndex(src), .dst = bufferIndex(dst), .src_offset = r.srcOffset, .dst_offset = r.dstOffset, .size = r.size } }) catch @panic("fake: out of memory");
     }
 
     pub fn vkCmdFillBuffer(cmd: vc.VkCommandBuffer, dst: vc.VkBuffer, offset: vc.VkDeviceSize, size: vc.VkDeviceSize, value: u32) callconv(.c) void {
         const slot = &cmds[cmdIndex(cmd)];
-        if (slot.state != .recording) seen.violations += 1;
+        if (slot.state != .recording) violate(@src());
         slot.ops.append(std.heap.page_allocator, .{ .fill = .{ .dst = bufferIndex(dst), .offset = offset, .size = size, .value = value } }) catch @panic("fake: out of memory");
     }
 
     pub fn vkCmdPipelineBarrier2(cmd: vc.VkCommandBuffer, info: [*c]const vc.VkDependencyInfo) callconv(.c) void {
         const slot = &cmds[cmdIndex(cmd)];
-        if (slot.state != .recording) seen.violations += 1;
-        slot.ops.append(std.heap.page_allocator, .{ .barrier = .{ .count = info.*.memoryBarrierCount, .first = info.*.pMemoryBarriers[0] } }) catch @panic("fake: out of memory");
+        if (slot.state != .recording) violate(@src());
+        var op: Op = .{ .barrier = .{ .count = info.*.memoryBarrierCount, .first = .{ .sType = vc.VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 } } };
+        if (info.*.memoryBarrierCount != 0) op.barrier.first = info.*.pMemoryBarriers[0];
+        for (info.*.pImageMemoryBarriers[0..info.*.imageMemoryBarrierCount]) |ib| {
+            if (op.barrier.image_count == op.barrier.images.len) @panic("fake: too many image barriers in one call");
+            op.barrier.images[op.barrier.image_count] = .{ .img = imageIndex(ib.image), .old = ib.oldLayout, .new = ib.newLayout, .aspect = ib.subresourceRange.aspectMask, .src_stage = ib.srcStageMask, .dst_stage = ib.dstStageMask, .whole = ib.subresourceRange.levelCount == vc.VK_REMAINING_MIP_LEVELS and ib.subresourceRange.layerCount == vc.VK_REMAINING_ARRAY_LAYERS and ib.subresourceRange.baseMipLevel == 0 and ib.subresourceRange.baseArrayLayer == 0 };
+            op.barrier.image_count += 1;
+        }
+        slot.ops.append(std.heap.page_allocator, op) catch @panic("fake: out of memory");
+    }
+
+    pub fn vkGetPhysicalDeviceFormatProperties(physical: vc.VkPhysicalDevice, f: vc.VkFormat, out: [*c]vc.VkFormatProperties) callconv(.c) void {
+        out.* = .{ .optimalTilingFeatures = config.devices[deviceIndex(physical)].desc.format_props.get(f) };
+    }
+
+    pub fn vkCreateImage(_: vc.VkDevice, info: [*c]const vc.VkImageCreateInfo, _: [*c]const vc.VkAllocationCallbacks, out: [*c]vc.VkImage) callconv(.c) vc.VkResult {
+        if (failNow()) return config.fail_result;
+        const i = for (&imgs, 0..) |*im, i| {
+            if (!im.used) break i;
+        } else return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
+        const ci = info.*;
+        const three_d = ci.imageType == vc.VK_IMAGE_TYPE_3D;
+        var im: Img = .{
+            .used = true,
+            .format = ci.format,
+            .width = ci.extent.width,
+            .height = ci.extent.height,
+            .depth = if (three_d) ci.extent.depth else 1,
+            .mips = ci.mipLevels,
+            .layers = ci.arrayLayers,
+            .samples = ci.samples,
+            .usage = ci.usage,
+            .three_d = three_d,
+        };
+        if (ci.extent.width == 0 or ci.extent.height == 0 or ci.extent.depth == 0 or ci.mipLevels == 0 or ci.arrayLayers == 0) violate(@src());
+        if (ci.initialLayout != vc.VK_IMAGE_LAYOUT_UNDEFINED or ci.tiling != vc.VK_IMAGE_TILING_OPTIMAL) violate(@src());
+        if (three_d and ci.arrayLayers != 1) violate(@src());
+        im.bytes = imageBytesTotal(im);
+        imgs[i] = im;
+        out.* = handle(vc.VkImage, image_tag + i * 8);
+        seen.live_images += 1;
+        seen.image_creates += 1;
+        seen.last_image_format = ci.format;
+        seen.last_image_extent = .{ ci.extent.width, ci.extent.height, ci.extent.depth };
+        seen.last_image_mips = ci.mipLevels;
+        seen.last_image_layers = ci.arrayLayers;
+        seen.last_image_samples = ci.samples;
+        seen.last_image_usage = ci.usage;
+        seen.last_image_flags = ci.flags;
+        seen.last_image_type = ci.imageType;
+        return vc.VK_SUCCESS;
+    }
+
+    pub fn vkDestroyImage(_: vc.VkDevice, image: vc.VkImage, _: [*c]const vc.VkAllocationCallbacks) callconv(.c) void {
+        const im = &imgs[imageIndex(image)];
+        std.debug.assert(im.used);
+        if (imageBusy(im.*)) violate(@src());
+        im.* = .{};
+        seen.live_images -= 1;
+    }
+
+    pub fn vkGetImageMemoryRequirements2(_: vc.VkDevice, info: [*c]const vc.VkImageMemoryRequirementsInfo2, out: [*c]vc.VkMemoryRequirements2) callconv(.c) void {
+        const im = imgs[imageIndex(info.*.image)];
+        out.*.memoryRequirements = .{
+            .size = std.mem.alignForward(u64, im.bytes, config.image_alignment),
+            .alignment = config.image_alignment,
+            .memoryTypeBits = config.type_bits,
+        };
+        var node: [*c]vc.VkBaseOutStructure = @ptrCast(@alignCast(out.*.pNext));
+        while (node != null) : (node = node.*.pNext) {
+            if (node.*.sType == vc.VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS) {
+                const d: [*c]vc.VkMemoryDedicatedRequirements = @ptrCast(@alignCast(node));
+                d.*.prefersDedicatedAllocation = @intFromBool(config.prefer_dedicated);
+            }
+        }
+    }
+
+    pub fn vkBindImageMemory2(_: vc.VkDevice, count: u32, infos: [*c]const vc.VkBindImageMemoryInfo) callconv(.c) vc.VkResult {
+        if (failNow()) return config.fail_result;
+        for (infos[0..count]) |info| {
+            const im = &imgs[imageIndex(info.image)];
+            const m = &mems[memoryIndex(info.memory)];
+            if (bad(info.memoryOffset + im.bytes > m.data.len or im.bound, @src())) continue;
+            im.bound = true;
+            im.mem = memoryIndex(info.memory);
+            im.offset = info.memoryOffset;
+            seen.last_bind_offset = info.memoryOffset;
+            @memset(m.data[@intCast(im.offset)..][0..@intCast(im.bytes)], 0xAA);
+        }
+        return vc.VK_SUCCESS;
+    }
+
+    pub fn vkCreateImageView(_: vc.VkDevice, info: [*c]const vc.VkImageViewCreateInfo, _: [*c]const vc.VkAllocationCallbacks, out: [*c]vc.VkImageView) callconv(.c) vc.VkResult {
+        if (failNow()) return config.fail_result;
+        const i = for (&views, 0..) |*v, i| {
+            if (!v.used) break i;
+        } else return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
+        const ci = info.*;
+        const image = imageIndex(ci.image);
+        const im = imgs[image];
+        const r = ci.subresourceRange;
+        const mips = if (r.levelCount == vc.VK_REMAINING_MIP_LEVELS) im.mips - r.baseMipLevel else r.levelCount;
+        const layers = if (r.layerCount == vc.VK_REMAINING_ARRAY_LAYERS) im.layers - r.baseArrayLayer else r.layerCount;
+        if (!im.used or r.baseMipLevel + mips > im.mips or r.baseArrayLayer + layers > im.layers or mips == 0 or layers == 0) violate(@src());
+        if (ci.format != im.format) violate(@src());
+        views[i] = .{ .used = true, .image = image, .format = ci.format, .base_mip = r.baseMipLevel, .mips = mips, .base_layer = r.baseArrayLayer, .layers = layers, .aspect = r.aspectMask };
+        out.* = handle(vc.VkImageView, view_tag + i * 8);
+        seen.live_views += 1;
+        seen.view_creates += 1;
+        seen.last_view_type = ci.viewType;
+        seen.last_view_aspect = r.aspectMask;
+        return vc.VK_SUCCESS;
+    }
+
+    pub fn vkDestroyImageView(_: vc.VkDevice, view: vc.VkImageView, _: [*c]const vc.VkAllocationCallbacks) callconv(.c) void {
+        const v = &views[viewIndex(view)];
+        std.debug.assert(v.used);
+        if (v.inflight > executed_through and !dead) violate(@src());
+        v.* = .{};
+        seen.live_views -= 1;
+    }
+
+    pub fn vkCmdCopyBufferToImage(cmd: vc.VkCommandBuffer, src: vc.VkBuffer, dst: vc.VkImage, layout: vc.VkImageLayout, count: u32, regions: [*c]const vc.VkBufferImageCopy) callconv(.c) void {
+        const slot = &cmds[cmdIndex(cmd)];
+        if (slot.state != .recording) violate(@src());
+        for (regions[0..count]) |r| slot.ops.append(std.heap.page_allocator, .{ .buffer_image = .{ .to_image = true, .buf = bufferIndex(src), .img = imageIndex(dst), .layout = layout, .region = r } }) catch @panic("fake: out of memory");
+    }
+
+    pub fn vkCmdCopyImageToBuffer(cmd: vc.VkCommandBuffer, src: vc.VkImage, layout: vc.VkImageLayout, dst: vc.VkBuffer, count: u32, regions: [*c]const vc.VkBufferImageCopy) callconv(.c) void {
+        const slot = &cmds[cmdIndex(cmd)];
+        if (slot.state != .recording) violate(@src());
+        for (regions[0..count]) |r| slot.ops.append(std.heap.page_allocator, .{ .buffer_image = .{ .to_image = false, .buf = bufferIndex(dst), .img = imageIndex(src), .layout = layout, .region = r } }) catch @panic("fake: out of memory");
+    }
+
+    pub fn vkCmdCopyImage(cmd: vc.VkCommandBuffer, src: vc.VkImage, src_layout: vc.VkImageLayout, dst: vc.VkImage, dst_layout: vc.VkImageLayout, count: u32, regions: [*c]const vc.VkImageCopy) callconv(.c) void {
+        const slot = &cmds[cmdIndex(cmd)];
+        if (slot.state != .recording) violate(@src());
+        for (regions[0..count]) |r| slot.ops.append(std.heap.page_allocator, .{ .image_image = .{ .src = imageIndex(src), .dst = imageIndex(dst), .src_layout = src_layout, .dst_layout = dst_layout, .region = r } }) catch @panic("fake: out of memory");
+    }
+
+    pub fn vkCmdClearColorImage(cmd: vc.VkCommandBuffer, image: vc.VkImage, layout: vc.VkImageLayout, color: [*c]const vc.VkClearColorValue, count: u32, ranges: [*c]const vc.VkImageSubresourceRange) callconv(.c) void {
+        const slot = &cmds[cmdIndex(cmd)];
+        if (slot.state != .recording) violate(@src());
+        for (ranges[0..count]) |r| slot.ops.append(std.heap.page_allocator, .{ .clear_image = .{ .img = imageIndex(image), .layout = layout, .range = r, .color = color.*, .depth_stencil = false, .ds = .{} } }) catch @panic("fake: out of memory");
+    }
+
+    pub fn vkCmdClearDepthStencilImage(cmd: vc.VkCommandBuffer, image: vc.VkImage, layout: vc.VkImageLayout, value: [*c]const vc.VkClearDepthStencilValue, count: u32, ranges: [*c]const vc.VkImageSubresourceRange) callconv(.c) void {
+        const slot = &cmds[cmdIndex(cmd)];
+        if (slot.state != .recording) violate(@src());
+        for (ranges[0..count]) |r| slot.ops.append(std.heap.page_allocator, .{ .clear_image = .{ .img = imageIndex(image), .layout = layout, .range = r, .color = .{ .uint32 = .{ 0, 0, 0, 0 } }, .depth_stencil = true, .ds = value.* } }) catch @panic("fake: out of memory");
+    }
+
+    pub fn vkCmdBeginRendering(cmd: vc.VkCommandBuffer, info: [*c]const vc.VkRenderingInfo) callconv(.c) void {
+        const slot = &cmds[cmdIndex(cmd)];
+        if (slot.state != .recording) violate(@src());
+        var op: Op = .{ .begin_rendering = .{ .count = @intCast(info.*.colorAttachmentCount), .width = info.*.renderArea.extent.width, .height = info.*.renderArea.extent.height } };
+        if (info.*.layerCount != 1 or info.*.colorAttachmentCount > op.begin_rendering.att.len or info.*.pDepthAttachment != null or info.*.pStencilAttachment != null) violate(@src());
+        const n = @min(info.*.colorAttachmentCount, op.begin_rendering.att.len);
+        op.begin_rendering.count = @intCast(n);
+        for (info.*.pColorAttachments[0..n], op.begin_rendering.att[0..n]) |a, *out| {
+            out.* = .{ .view = viewIndex(a.imageView), .layout = a.imageLayout, .load = a.loadOp, .store = a.storeOp, .color = a.clearValue.color };
+        }
+        slot.ops.append(std.heap.page_allocator, op) catch @panic("fake: out of memory");
+    }
+
+    pub fn vkCmdEndRendering(cmd: vc.VkCommandBuffer) callconv(.c) void {
+        const slot = &cmds[cmdIndex(cmd)];
+        if (slot.state != .recording) violate(@src());
+        slot.ops.append(std.heap.page_allocator, .end_rendering) catch @panic("fake: out of memory");
     }
 
     pub fn vkQueueSubmit2(_: vc.VkQueue, count: u32, submits: [*c]const vc.VkSubmitInfo2, _: vc.VkFence) callconv(.c) vc.VkResult {
@@ -572,6 +786,20 @@ const impl = struct {
                     },
                     .fill => |f| bufs[f.dst].inflight = signal,
                     .barrier => {},
+                    .buffer_image => |bi| {
+                        bufs[bi.buf].inflight = signal;
+                        imgs[bi.img].inflight = signal;
+                    },
+                    .image_image => |ii| {
+                        imgs[ii.src].inflight = signal;
+                        imgs[ii.dst].inflight = signal;
+                    },
+                    .clear_image => |cl| imgs[cl.img].inflight = signal,
+                    .begin_rendering => |br| for (br.att[0..br.count]) |a| {
+                        views[a.view].inflight = signal;
+                        imgs[views[a.view].image].inflight = signal;
+                    },
+                    .end_rendering => {},
                 };
             }
             queued[queued_len] = entry;
@@ -638,15 +866,202 @@ const Buf = struct {
     offset: u64 = 0,
 };
 
+const ImgBar = struct { img: usize, old: vc.VkImageLayout, new: vc.VkImageLayout, aspect: u32, src_stage: u64, dst_stage: u64, whole: bool };
+
+const Attachment = struct { view: usize, layout: vc.VkImageLayout, load: vc.VkAttachmentLoadOp, store: vc.VkAttachmentStoreOp, color: vc.VkClearColorValue };
+
 const Op = union(enum) {
     copy: struct { src: usize, dst: usize, src_offset: u64, dst_offset: u64, size: u64 },
     fill: struct { dst: usize, offset: u64, size: u64, value: u32 },
-    barrier: struct { count: u32, first: vc.VkMemoryBarrier2 },
+    barrier: struct { count: u32, first: vc.VkMemoryBarrier2, images: [4]ImgBar = undefined, image_count: u8 = 0 },
+    buffer_image: struct { to_image: bool, buf: usize, img: usize, layout: vc.VkImageLayout, region: vc.VkBufferImageCopy },
+    image_image: struct { src: usize, dst: usize, src_layout: vc.VkImageLayout, dst_layout: vc.VkImageLayout, region: vc.VkImageCopy },
+    clear_image: struct { img: usize, layout: vc.VkImageLayout, range: vc.VkImageSubresourceRange, color: vc.VkClearColorValue, depth_stencil: bool, ds: vc.VkClearDepthStencilValue },
+    begin_rendering: struct { att: [8]Attachment = undefined, count: u8 = 0, width: u32, height: u32 },
+    end_rendering,
 };
+
+const image_tag = 0x40_0000;
+const view_tag = 0x50_0000;
+
+const Img = struct {
+    used: bool = false,
+    bound: bool = false,
+    mem: usize = 0,
+    offset: u64 = 0,
+    format: vc.VkFormat = 0,
+    width: u32 = 0,
+    height: u32 = 0,
+    depth: u32 = 1,
+    mips: u32 = 1,
+    layers: u32 = 1,
+    samples: u32 = 1,
+    usage: u32 = 0,
+    three_d: bool = false,
+    bytes: u64 = 0,
+    /// The layout after the work that has executed.
+    layout: vc.VkImageLayout = vc.VK_IMAGE_LAYOUT_UNDEFINED,
+    inflight: u64 = 0,
+};
+
+const View = struct {
+    used: bool = false,
+    image: usize = 0,
+    format: vc.VkFormat = 0,
+    base_mip: u32 = 0,
+    mips: u32 = 0,
+    base_layer: u32 = 0,
+    layers: u32 = 0,
+    aspect: u32 = 0,
+    inflight: u64 = 0,
+};
+
+var imgs: [64]Img = @splat(.{});
+var views: [64]View = @splat(.{});
+
+const TexelSize = struct { f: vc.VkFormat, bytes: u32 };
+
+const texel_sizes = [_]TexelSize{
+    .{ .f = vc.VK_FORMAT_R8_UNORM, .bytes = 1 },
+    .{ .f = vc.VK_FORMAT_R8_SNORM, .bytes = 1 },
+    .{ .f = vc.VK_FORMAT_R8_UINT, .bytes = 1 },
+    .{ .f = vc.VK_FORMAT_R8_SINT, .bytes = 1 },
+    .{ .f = vc.VK_FORMAT_S8_UINT, .bytes = 1 },
+    .{ .f = vc.VK_FORMAT_R16_UINT, .bytes = 2 },
+    .{ .f = vc.VK_FORMAT_R16_SFLOAT, .bytes = 2 },
+    .{ .f = vc.VK_FORMAT_R8G8_UNORM, .bytes = 2 },
+    .{ .f = vc.VK_FORMAT_D16_UNORM, .bytes = 2 },
+    .{ .f = vc.VK_FORMAT_R32_SFLOAT, .bytes = 4 },
+    .{ .f = vc.VK_FORMAT_R32_UINT, .bytes = 4 },
+    .{ .f = vc.VK_FORMAT_R32_SINT, .bytes = 4 },
+    .{ .f = vc.VK_FORMAT_R16G16_SFLOAT, .bytes = 4 },
+    .{ .f = vc.VK_FORMAT_R8G8B8A8_UNORM, .bytes = 4 },
+    .{ .f = vc.VK_FORMAT_R8G8B8A8_SRGB, .bytes = 4 },
+    .{ .f = vc.VK_FORMAT_R8G8B8A8_UINT, .bytes = 4 },
+    .{ .f = vc.VK_FORMAT_A2B10G10R10_UNORM_PACK32, .bytes = 4 },
+    .{ .f = vc.VK_FORMAT_B8G8R8A8_UNORM, .bytes = 4 },
+    .{ .f = vc.VK_FORMAT_B8G8R8A8_SRGB, .bytes = 4 },
+    .{ .f = vc.VK_FORMAT_X8_D24_UNORM_PACK32, .bytes = 4 },
+    .{ .f = vc.VK_FORMAT_D32_SFLOAT, .bytes = 4 },
+    .{ .f = vc.VK_FORMAT_D24_UNORM_S8_UINT, .bytes = 4 },
+    .{ .f = vc.VK_FORMAT_R32G32_SFLOAT, .bytes = 8 },
+    .{ .f = vc.VK_FORMAT_R16G16B16A16_SFLOAT, .bytes = 8 },
+    .{ .f = vc.VK_FORMAT_D32_SFLOAT_S8_UINT, .bytes = 8 },
+    .{ .f = vc.VK_FORMAT_R32G32B32A32_SFLOAT, .bytes = 16 },
+};
+
+/// Bytes per texel of the fake's image storage. A depth-stencil texel holds its planes side by side (see `plane`). A format the
+/// fake does not model counts as a violation and gets four bytes.
+fn texelBytes(f: vc.VkFormat) u32 {
+    var found: ?u32 = null;
+    for (texel_sizes) |e| found = if (e.f == f) e.bytes else found;
+    return found orelse blk: {
+        violate(@src());
+        break :blk 4;
+    };
+}
+
+const Plane = struct { f: vc.VkFormat, aspect: u32, off: u32, size: u32 };
+const PlaneRange = struct { off: u32, size: u32 };
+
+/// The depth and stencil planes of the depth-stencil formats.
+const planes = [_]Plane{
+    .{ .f = vc.VK_FORMAT_D16_UNORM, .aspect = vc.VK_IMAGE_ASPECT_DEPTH_BIT, .off = 0, .size = 2 },
+    .{ .f = vc.VK_FORMAT_X8_D24_UNORM_PACK32, .aspect = vc.VK_IMAGE_ASPECT_DEPTH_BIT, .off = 0, .size = 4 },
+    .{ .f = vc.VK_FORMAT_D32_SFLOAT, .aspect = vc.VK_IMAGE_ASPECT_DEPTH_BIT, .off = 0, .size = 4 },
+    .{ .f = vc.VK_FORMAT_S8_UINT, .aspect = vc.VK_IMAGE_ASPECT_STENCIL_BIT, .off = 0, .size = 1 },
+    .{ .f = vc.VK_FORMAT_D24_UNORM_S8_UINT, .aspect = vc.VK_IMAGE_ASPECT_DEPTH_BIT, .off = 0, .size = 3 },
+    .{ .f = vc.VK_FORMAT_D24_UNORM_S8_UINT, .aspect = vc.VK_IMAGE_ASPECT_STENCIL_BIT, .off = 3, .size = 1 },
+    .{ .f = vc.VK_FORMAT_D32_SFLOAT_S8_UINT, .aspect = vc.VK_IMAGE_ASPECT_DEPTH_BIT, .off = 0, .size = 4 },
+    .{ .f = vc.VK_FORMAT_D32_SFLOAT_S8_UINT, .aspect = vc.VK_IMAGE_ASPECT_STENCIL_BIT, .off = 4, .size = 1 },
+};
+
+/// Where the bytes of `aspect` (one Vulkan aspect bit) live in a texel of format `f`, and how many; null if the format lacks it.
+fn plane(f: vc.VkFormat, aspect: u32) ?PlaneRange {
+    var found: ?PlaneRange = if (aspect == vc.VK_IMAGE_ASPECT_COLOR_BIT) .{ .off = 0, .size = texelBytes(f) } else null;
+    for (planes) |p| found = if (p.f == f and p.aspect == aspect) .{ .off = p.off, .size = p.size } else found;
+    return found;
+}
+
+fn mipDim(v: u32, mip: u32) u32 {
+    return @max(1, v >> @intCast(mip));
+}
+
+fn subresourceBytes(im: Img, mip: u32) u64 {
+    return @as(u64, mipDim(im.width, mip)) * mipDim(im.height, mip) * (if (im.three_d) mipDim(im.depth, mip) else 1) * texelBytes(im.format);
+}
+
+fn imageBytesTotal(im: Img) u64 {
+    var total: u64 = 0;
+    for (0..im.mips) |m| total += subresourceBytes(im, @intCast(m)) * im.layers;
+    return total;
+}
+
+fn subresourceOffset(im: Img, mip: u32, layer: u32) u64 {
+    var off: u64 = 0;
+    for (0..mip) |m| off += subresourceBytes(im, @intCast(m)) * im.layers;
+    return off + subresourceBytes(im, mip) * layer;
+}
+
+fn imageIndex(i: vc.VkImage) usize {
+    return (@intFromPtr(i) - image_tag) / 8;
+}
+
+fn viewIndex(v: vc.VkImageView) usize {
+    return (@intFromPtr(v) - view_tag) / 8;
+}
+
+fn imageBusy(im: Img) bool {
+    return im.inflight > executed_through and !dead;
+}
+
+/// The bytes of mip `mip`, array layer `layer` of image `i` (all depth slices of a 3D mip), or null if the image is not bound.
+fn subresourceBytesOf(i: usize, mip: u32, layer: u32) ?[]u8 {
+    const im = imgs[i];
+    if (!im.used or !im.bound or mip >= im.mips or layer >= im.layers) return null;
+    return mems[im.mem].data[@intCast(im.offset + subresourceOffset(im, mip, layer))..][0..@intCast(subresourceBytes(im, mip))];
+}
+
+/// The whole contents of the image in slot `index` as the GPU would see them (mip-major, then layer), or null if the slot is free
+/// or unbound.
+pub fn imageContents(index: usize) ?[]u8 {
+    const im = imgs[index];
+    if (!im.used or !im.bound) return null;
+    return mems[im.mem].data[@intCast(im.offset)..][0..@intCast(im.bytes)];
+}
+
+/// The bytes of one mip of one array layer of the image in slot `index`.
+pub fn imageSubresource(index: usize, mip: u32, layer: u32) ?[]u8 {
+    return subresourceBytesOf(index, mip, layer);
+}
+
+/// The layout the image in slot `index` has after the work executed so far.
+pub fn imageLayout(index: usize) vc.VkImageLayout {
+    return imgs[index].layout;
+}
+
+/// Whether the slot holds a live image.
+pub fn imageLive(index: usize) bool {
+    return imgs[index].used;
+}
+
+/// Width, height and depth of the image in slot `index`.
+pub fn imageSize(index: usize) [3]u32 {
+    const im = imgs[index];
+    return .{ im.width, im.height, im.depth };
+}
+
+/// The attachments of the render pass being executed.
+var pass_open: [8]Attachment = undefined;
+var pass_count: u8 = 0;
+
+/// Command pools created so far (the pool handle is its index), reset with the fake.
+var pool_count: usize = 0;
 
 const Cmd = struct {
     inflight: bool = false,
     used: bool = false,
+    pool: usize = 0,
     state: enum { initial, recording, executable } = .initial,
     ops: std.ArrayList(Op) = .empty,
 };
@@ -684,7 +1099,7 @@ fn failNow() bool {
 fn checkRange(r: vc.VkMappedMemoryRange) void {
     const m = mems[memoryIndex(r.memory)];
     const size = if (r.size == vc.VK_WHOLE_SIZE) 0 else r.size;
-    if (!m.mapped or r.offset + size > m.data.len) seen.violations += 1;
+    if (!m.mapped or r.offset + size > m.data.len) violate(@src());
 }
 
 fn bufferBytes(i: usize, offset: u64, size: u64) ?[]u8 {
@@ -694,26 +1109,20 @@ fn bufferBytes(i: usize, offset: u64, size: u64) ?[]u8 {
 }
 
 fn execute(cmd: *Cmd) void {
-    if (cmd.state != .executable) seen.violations += 1;
+    if (cmd.state != .executable) violate(@src());
     for (cmd.ops.items) |op| switch (op) {
         .copy => |cp| {
             const src = bufferBytes(cp.src, cp.src_offset, cp.size);
             const dst = bufferBytes(cp.dst, cp.dst_offset, cp.size);
-            if (src == null or dst == null or cp.size == 0 or cp.src == cp.dst or
-                bufs[cp.src].usage & vc.VK_BUFFER_USAGE_TRANSFER_SRC_BIT == 0 or bufs[cp.dst].usage & vc.VK_BUFFER_USAGE_TRANSFER_DST_BIT == 0)
-            {
-                seen.violations += 1;
-                continue;
-            }
+            const broken = src == null or dst == null or cp.size == 0 or cp.src == cp.dst or
+                bufs[cp.src].usage & vc.VK_BUFFER_USAGE_TRANSFER_SRC_BIT == 0 or bufs[cp.dst].usage & vc.VK_BUFFER_USAGE_TRANSFER_DST_BIT == 0;
+            if (bad(broken, @src())) continue;
             @memcpy(dst.?, src.?);
             seen.copies += 1;
         },
         .fill => |f| {
-            const dst = bufferBytes(f.dst, f.offset, f.size) orelse {
-                seen.violations += 1;
-                continue;
-            };
-            if (f.size % 4 != 0 or f.offset % 4 != 0) seen.violations += 1;
+            const dst = bufferBytes(f.dst, f.offset, f.size) orelse return violate(@src());
+            if (f.size % 4 != 0 or f.offset % 4 != 0) violate(@src());
             for (dst) |*byte| byte.* = @truncate(f.value);
             seen.fills += 1;
         },
@@ -723,12 +1132,295 @@ fn execute(cmd: *Cmd) void {
             seen.last_barrier_src_stage = b.first.srcStageMask;
             seen.last_barrier_dst_stage = b.first.dstStageMask;
             if (b.first.dstStageMask == vc.VK_PIPELINE_STAGE_2_HOST_BIT) seen.host_barriers += 1;
+            for (b.images[0..b.image_count]) |ib| {
+                seen.image_barriers += 1;
+                const im = &imgs[ib.img];
+                // The old layout must be what the image is in (UNDEFINED discards the contents, which is allowed but the port
+                // never does it for an image that has any).
+                if (ib.old != im.layout and ib.old != vc.VK_IMAGE_LAYOUT_UNDEFINED) violate(@src());
+                if (ib.old == vc.VK_IMAGE_LAYOUT_UNDEFINED and im.layout != vc.VK_IMAGE_LAYOUT_UNDEFINED) violate(@src());
+                if (!ib.whole) violate(@src()); // the fake tracks one layout per image
+                im.layout = ib.new;
+            }
         },
+        .buffer_image => |bi| execBufferImage(bi),
+        .image_image => |ii| execImageImage(ii),
+        .clear_image => |ci| execClear(ci),
+        .begin_rendering => |br| execBegin(br),
+        .end_rendering => execEnd(),
     };
+}
+
+fn layoutIs(actual: vc.VkImageLayout, wanted: vc.VkImageLayout) bool {
+    return actual == wanted or actual == vc.VK_IMAGE_LAYOUT_GENERAL;
+}
+
+/// Executes a buffer-image copy region texel by texel, checking what Vulkan requires of it (usage, layout, aspect, bounds, offset
+/// alignment); a miss is a violation and the copy does not happen.
+fn execBufferImage(bi: anytype) void {
+    const r = bi.region;
+    const im = imgs[bi.img];
+    const buf = bufs[bi.buf];
+    seen.image_copies += 1;
+    const sub = r.imageSubresource;
+    const want_usage: u32 = if (bi.to_image) vc.VK_IMAGE_USAGE_TRANSFER_DST_BIT else vc.VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    const buf_usage: u32 = if (bi.to_image) vc.VK_BUFFER_USAGE_TRANSFER_SRC_BIT else vc.VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    const want_layout: vc.VkImageLayout = if (bi.to_image) vc.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL else vc.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    if (bad(!im.used or !buf.used or im.usage & want_usage == 0 or buf.usage & buf_usage == 0 or !layoutIs(im.layout, want_layout) or bi.layout != im.layout, @src())) return;
+    const pl = plane(im.format, sub.aspectMask) orelse return violate(@src());
+    if (bad(im.samples != 1 or sub.mipLevel >= im.mips or sub.baseArrayLayer + sub.layerCount > im.layers, @src())) return;
+    const mw = mipDim(im.width, sub.mipLevel);
+    const mh = mipDim(im.height, sub.mipLevel);
+    const md = if (im.three_d) mipDim(im.depth, sub.mipLevel) else 1;
+    const e = r.imageExtent;
+    const o = r.imageOffset;
+    if (bad(o.x < 0 or o.y < 0 or o.z < 0 or @as(i64, o.x) + e.width > mw or @as(i64, o.y) + e.height > mh or @as(i64, o.z) + e.depth > md or (!im.three_d and (o.z != 0 or e.depth != 1)), @src())) return;
+    const row_texels: u64 = if (r.bufferRowLength == 0) e.width else r.bufferRowLength;
+    const rows: u64 = if (r.bufferImageHeight == 0) e.height else r.bufferImageHeight;
+    if (row_texels < e.width or rows < e.height) violate(@src());
+    const texel = pl.size;
+    // Vulkan wants the offset to be a multiple of the texel size (and of 4 for a depth-stencil image).
+    const align_to: u64 = if (sub.aspectMask == vc.VK_IMAGE_ASPECT_COLOR_BIT) texel else 4;
+    if (r.bufferOffset % align_to != 0) violate(@src());
+    var layer: u32 = 0;
+    while (layer < sub.layerCount) : (layer += 1) {
+        const data = subresourceBytesOf(bi.img, sub.mipLevel, sub.baseArrayLayer + layer) orelse return violate(@src());
+        var z: u32 = 0;
+        while (z < e.depth) : (z += 1) {
+            var y: u32 = 0;
+            while (y < e.height) : (y += 1) {
+                const slice_index = @as(u64, layer) * e.depth + z;
+                const buf_off = r.bufferOffset + (slice_index * rows + y) * row_texels * texel;
+                const row_len = @as(u64, e.width) * texel;
+                const bytes = bufferBytes(bi.buf, buf_off, row_len) orelse return violate(@src());
+                var x: u32 = 0;
+                while (x < e.width) : (x += 1) {
+                    const img_texel = ((@as(u64, @intCast(o.z)) + z) * mh + (@as(u64, @intCast(o.y)) + y)) * mw + @as(u64, @intCast(o.x)) + x;
+                    const img_off = img_texel * texelBytes(im.format) + pl.off;
+                    const b = bytes[x * texel ..][0..texel];
+                    const d = data[@intCast(img_off)..][0..texel];
+                    if (bi.to_image) @memcpy(d, b) else @memcpy(b, d);
+                }
+            }
+        }
+    }
+}
+
+fn execImageImage(ii: anytype) void {
+    const r = ii.region;
+    const src = imgs[ii.src];
+    const dst = imgs[ii.dst];
+    seen.image_copies += 1;
+    const broken = !src.used or !dst.used or src.usage & vc.VK_IMAGE_USAGE_TRANSFER_SRC_BIT == 0 or dst.usage & vc.VK_IMAGE_USAGE_TRANSFER_DST_BIT == 0 or
+        !layoutIs(src.layout, vc.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) or !layoutIs(dst.layout, vc.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) or
+        ii.src_layout != src.layout or ii.dst_layout != dst.layout or src.format != dst.format or src.samples != 1 or dst.samples != 1;
+    if (bad(broken, @src())) return;
+    if (ii.src == ii.dst and (r.srcSubresource.mipLevel == r.dstSubresource.mipLevel)) {
+        const a0 = r.srcSubresource.baseArrayLayer;
+        const b0 = r.dstSubresource.baseArrayLayer;
+        if (a0 < b0 + r.dstSubresource.layerCount and b0 < a0 + r.srcSubresource.layerCount) violate(@src()); // overlapping layers of one mip
+    }
+    const sub_s = r.srcSubresource;
+    const sub_d = r.dstSubresource;
+    const e = r.extent;
+    const broken_range = sub_s.layerCount != sub_d.layerCount or sub_s.aspectMask != sub_d.aspectMask or sub_s.mipLevel >= src.mips or sub_d.mipLevel >= dst.mips or
+        sub_s.baseArrayLayer + sub_s.layerCount > src.layers or sub_d.baseArrayLayer + sub_d.layerCount > dst.layers;
+    if (bad(broken_range, @src())) return;
+    const pl = plane(src.format, sub_s.aspectMask) orelse return violate(@src());
+    const sw = mipDim(src.width, sub_s.mipLevel);
+    const sh = mipDim(src.height, sub_s.mipLevel);
+    const sd = if (src.three_d) mipDim(src.depth, sub_s.mipLevel) else 1;
+    const dw = mipDim(dst.width, sub_d.mipLevel);
+    const dh = mipDim(dst.height, sub_d.mipLevel);
+    const dd = if (dst.three_d) mipDim(dst.depth, sub_d.mipLevel) else 1;
+    const so = r.srcOffset;
+    const d_o = r.dstOffset;
+    const broken_box = so.x < 0 or so.y < 0 or so.z < 0 or d_o.x < 0 or d_o.y < 0 or d_o.z < 0 or
+        @as(i64, so.x) + e.width > sw or @as(i64, so.y) + e.height > sh or @as(i64, so.z) + e.depth > sd or
+        @as(i64, d_o.x) + e.width > dw or @as(i64, d_o.y) + e.height > dh or @as(i64, d_o.z) + e.depth > dd;
+    if (bad(broken_box, @src())) return;
+    const tb = texelBytes(src.format);
+    var layer: u32 = 0;
+    while (layer < sub_s.layerCount) : (layer += 1) {
+        const sdata = subresourceBytesOf(ii.src, sub_s.mipLevel, sub_s.baseArrayLayer + layer).?;
+        const ddata = subresourceBytesOf(ii.dst, sub_d.mipLevel, sub_d.baseArrayLayer + layer).?;
+        var z: u32 = 0;
+        while (z < e.depth) : (z += 1) {
+            var y: u32 = 0;
+            while (y < e.height) : (y += 1) {
+                var x: u32 = 0;
+                while (x < e.width) : (x += 1) {
+                    const s_off = (((@as(u64, @intCast(so.z)) + z) * sh + @as(u64, @intCast(so.y)) + y) * sw + @as(u64, @intCast(so.x)) + x) * tb + pl.off;
+                    const d_off = (((@as(u64, @intCast(d_o.z)) + z) * dh + @as(u64, @intCast(d_o.y)) + y) * dw + @as(u64, @intCast(d_o.x)) + x) * tb + pl.off;
+                    // The source may be the destination: copy through a small buffer so overlapping texels behave.
+                    var tmp: [16]u8 = undefined;
+                    @memcpy(tmp[0..pl.size], sdata[@intCast(s_off)..][0..pl.size]);
+                    @memcpy(ddata[@intCast(d_off)..][0..pl.size], tmp[0..pl.size]);
+                }
+            }
+        }
+    }
+}
+
+/// The bytes a clear value gives one texel of format `f`. Zero is zero in every format; other values are modelled for the formats the
+/// tests clear to.
+fn clearTexel(f: vc.VkFormat, color: vc.VkClearColorValue, out: *[16]u8) usize {
+    const n = texelBytes(f);
+    const v = color.float32;
+    const zero = color.uint32[0] == 0 and color.uint32[1] == 0 and color.uint32[2] == 0 and color.uint32[3] == 0;
+    @memset(out[0..n], 0);
+    if (zero) return n;
+    const unorm8 = struct {
+        fn of(x: f32) u8 {
+            return @intFromFloat(@round(std.math.clamp(x, 0, 1) * 255));
+        }
+    }.of;
+    switch (f) {
+        vc.VK_FORMAT_R8_UNORM => out[0] = unorm8(v[0]),
+        vc.VK_FORMAT_R8G8_UNORM => out[0..2].* = .{ unorm8(v[0]), unorm8(v[1]) },
+        vc.VK_FORMAT_R8G8B8A8_UNORM => out[0..4].* = .{ unorm8(v[0]), unorm8(v[1]), unorm8(v[2]), unorm8(v[3]) },
+        vc.VK_FORMAT_B8G8R8A8_UNORM => out[0..4].* = .{ unorm8(v[2]), unorm8(v[1]), unorm8(v[0]), unorm8(v[3]) },
+        vc.VK_FORMAT_R32_SFLOAT => out[0..4].* = @bitCast(v[0]),
+        vc.VK_FORMAT_R32G32B32A32_SFLOAT => out[0..16].* = @bitCast(v),
+        vc.VK_FORMAT_R32_UINT, vc.VK_FORMAT_R8G8B8A8_UINT => {
+            const u = color.uint32;
+            if (f == vc.VK_FORMAT_R32_UINT) out[0..4].* = @bitCast(u[0]) else out[0..4].* = .{ @truncate(u[0]), @truncate(u[1]), @truncate(u[2]), @truncate(u[3]) };
+        },
+        vc.VK_FORMAT_R32_SINT => out[0..4].* = @bitCast(color.int32[0]),
+        else => violate(@src()),
+    }
+    return n;
+}
+
+fn fillSubresource(im_index: usize, mip: u32, layer: u32, aspect: u32, texel: []const u8, plane_filter: bool) void {
+    const im = imgs[im_index];
+    const data = subresourceBytesOf(im_index, mip, layer) orelse return violate(@src());
+    const tb = texelBytes(im.format);
+    const pl = if (plane_filter) plane(im.format, aspect) else null;
+    var i: usize = 0;
+    while (i < data.len) : (i += tb) {
+        if (pl) |p| {
+            @memcpy(data[i + p.off ..][0..p.size], texel[0..p.size]);
+        } else @memcpy(data[i..][0..tb], texel[0..tb]);
+    }
+}
+
+fn execClear(ci: anytype) void {
+    const im = imgs[ci.img];
+    seen.clears += 1;
+    if (bad(!im.used or im.usage & vc.VK_IMAGE_USAGE_TRANSFER_DST_BIT == 0 or !layoutIs(im.layout, vc.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) or ci.layout != im.layout or im.samples != 1, @src())) return;
+    const r = ci.range;
+    const mips = if (r.levelCount == vc.VK_REMAINING_MIP_LEVELS) im.mips - r.baseMipLevel else r.levelCount;
+    const layers = if (r.layerCount == vc.VK_REMAINING_ARRAY_LAYERS) im.layers - r.baseArrayLayer else r.layerCount;
+    if (bad(r.baseMipLevel + mips > im.mips or r.baseArrayLayer + layers > im.layers, @src())) return;
+    var texel: [16]u8 = undefined;
+    if (ci.depth_stencil) {
+        // Only the zero clear is modelled for depth-stencil: every plane gets zero bytes.
+        if (ci.ds.depth != 0 or ci.ds.stencil != 0) @panic("fake: depth-stencil clear value other than zero");
+        @memset(&texel, 0);
+        if (r.aspectMask & vc.VK_IMAGE_ASPECT_COLOR_BIT != 0) violate(@src());
+    } else {
+        if (r.aspectMask != vc.VK_IMAGE_ASPECT_COLOR_BIT) violate(@src());
+        _ = clearTexel(im.format, ci.color, &texel);
+    }
+    var m = r.baseMipLevel;
+    while (m < r.baseMipLevel + mips) : (m += 1) {
+        var l = r.baseArrayLayer;
+        while (l < r.baseArrayLayer + layers) : (l += 1) fillSubresource(ci.img, m, l, r.aspectMask, &texel, ci.depth_stencil);
+    }
+}
+
+fn execBegin(br: anytype) void {
+    seen.passes += 1;
+    if (pass_count != 0) violate(@src()); // no nesting
+    pass_count = br.count;
+    for (br.att[0..br.count], 0..) |a, i| {
+        pass_open[i] = a;
+        const v = views[a.view];
+        const im = imgs[v.image];
+        const broken = !v.used or !im.used or im.usage & vc.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT == 0 or !layoutIs(im.layout, vc.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) or a.layout != im.layout or
+            v.mips != 1 or v.layers != 1 or mipDim(im.width, v.base_mip) < br.width or mipDim(im.height, v.base_mip) < br.height;
+        if (bad(broken, @src())) continue;
+        if (a.load == vc.VK_ATTACHMENT_LOAD_OP_CLEAR) {
+            seen.pass_clears += 1;
+            var texel: [16]u8 = undefined;
+            _ = clearTexel(im.format, a.color, &texel);
+            fillSubresource(v.image, v.base_mip, v.base_layer, vc.VK_IMAGE_ASPECT_COLOR_BIT, &texel, false);
+        } else if (a.load == vc.VK_ATTACHMENT_LOAD_OP_DONT_CARE) {
+            violate(@src()); // WebGPU has no such load op
+        }
+    }
+}
+
+fn execEnd() void {
+    for (pass_open[0..pass_count]) |a| {
+        if (a.store != vc.VK_ATTACHMENT_STORE_OP_DONT_CARE) continue;
+        seen.discards += 1;
+        const v = views[a.view];
+        if (!v.used) continue;
+        const poison: [16]u8 = @splat(0xDD);
+        fillSubresource(v.image, v.base_mip, v.base_layer, vc.VK_IMAGE_ASPECT_COLOR_BIT, &poison, false);
+    }
+    pass_count = 0;
 }
 
 /// The bytes the GPU would see in the Vulkan buffer in slot `index` (slots are handed out lowest first), or null if the slot is
 /// free or unbound.
 pub fn bufferContents(index: usize) ?[]u8 {
     return bufferBytes(index, 0, bufs[index].size);
+}
+
+test "the fake counts a format or a clear value it does not model as a violation instead of guessing" {
+    reset(.{});
+    defer reset(.{});
+    const dev: vc.VkDevice = null;
+    var odd: vc.VkImageCreateInfo = .{
+        .sType = vc.VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .imageType = vc.VK_IMAGE_TYPE_2D,
+        .format = vc.VK_FORMAT_R8G8B8_UNORM, // no row of the port uses it
+        .extent = .{ .width = 1, .height = 1, .depth = 1 },
+        .mipLevels = 1,
+        .arrayLayers = 1,
+        .samples = vc.VK_SAMPLE_COUNT_1_BIT,
+        .tiling = vc.VK_IMAGE_TILING_OPTIMAL,
+        .usage = vc.VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+    };
+    var image: vc.VkImage = null;
+    try vk.check(impl.vkCreateImage(dev, &odd, null, &image));
+    try std.testing.expectEqual(@as(u32, 1), seen.violations); // texelBytes
+    impl.vkDestroyImage(dev, image, null);
+
+    // A format the fake stores but cannot convert a clear value for: the clear is the violation.
+    seen.violations = 0;
+    odd.format = vc.VK_FORMAT_R16_UINT;
+    try vk.check(impl.vkCreateImage(dev, &odd, null, &image));
+    const mem_info: vc.VkMemoryAllocateInfo = .{ .sType = vc.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = 64 };
+    var memory: vc.VkDeviceMemory = null;
+    try vk.check(impl.vkAllocateMemory(dev, &mem_info, null, &memory));
+    try vk.check(impl.vkBindImageMemory2(dev, 1, &[_]vc.VkBindImageMemoryInfo{.{ .sType = vc.VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO, .image = image, .memory = memory }}));
+    var pool: vc.VkCommandPool = null;
+    try vk.check(impl.vkCreateCommandPool(dev, &.{ .sType = vc.VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO }, null, &pool));
+    var cmd: vc.VkCommandBuffer = null;
+    try vk.check(impl.vkAllocateCommandBuffers(dev, &.{ .sType = vc.VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool, .commandBufferCount = 1 }, &cmd));
+    try vk.check(impl.vkBeginCommandBuffer(cmd, &.{ .sType = vc.VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO }));
+    const move: vc.VkImageMemoryBarrier2 = .{
+        .sType = vc.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+        .oldLayout = vc.VK_IMAGE_LAYOUT_UNDEFINED,
+        .newLayout = vc.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        .image = image,
+        .subresourceRange = .{ .aspectMask = vc.VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = vc.VK_REMAINING_MIP_LEVELS, .layerCount = vc.VK_REMAINING_ARRAY_LAYERS },
+    };
+    impl.vkCmdPipelineBarrier2(cmd, &.{ .sType = vc.VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &move });
+    const color: vc.VkClearColorValue = .{ .uint32 = .{ 5, 0, 0, 0 } };
+    const range: vc.VkImageSubresourceRange = .{ .aspectMask = vc.VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1 };
+    impl.vkCmdClearColorImage(cmd, image, vc.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &color, 1, &range);
+    try vk.check(impl.vkEndCommandBuffer(cmd));
+    const submit_cmd: vc.VkCommandBufferSubmitInfo = .{ .sType = vc.VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cmd };
+    const signal: vc.VkSemaphoreSubmitInfo = .{ .sType = vc.VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .value = 1 };
+    const submit: vc.VkSubmitInfo2 = .{ .sType = vc.VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .commandBufferInfoCount = 1, .pCommandBufferInfos = &submit_cmd, .signalSemaphoreInfoCount = 1, .pSignalSemaphoreInfos = &signal };
+    try vk.check(impl.vkQueueSubmit2(null, 1, &submit, null));
+    try std.testing.expectEqual(@as(u32, 1), seen.violations);
+    impl.vkDestroyCommandPool(dev, pool, null);
+    impl.vkDestroyImage(dev, image, null);
+    impl.vkFreeMemory(dev, memory, null);
 }

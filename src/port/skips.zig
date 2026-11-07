@@ -71,7 +71,6 @@ pub fn reachedPort(stderr: []const u8) ?[]const u8 {
 /// Every test the port cannot run yet.
 pub const entries: []const Entry = &.{
     .{ .name = "gpu_tests.test.render a triangle to a texture and read pixels back", .reason = slice_c2 },
-    .{ .name = "gpu_tests.test.work counters count draws, instances and uploaded bytes per thread", .reason = slice_c1_shader },
     .{ .name = "gpu_tests.test.render with a vertex buffer, uniform buffer and explicit layouts", .reason = slice_c2 },
     .{ .name = "gpu_tests.test.compute: storage buffer round trip", .reason = slice_b },
     .{ .name = "gpu_tests.test.compute: write an r32float storage texture", .reason = slice_c4 },
@@ -87,7 +86,6 @@ pub const entries: []const Entry = &.{
     .{ .name = "acid_tests.test.acid: a creation failure at any point fails render cleanly and leaks nothing", .reason = slice_c4 },
     .{ .name = "acid_tests.test.acid scenes match the references on this target", .reason = slice_c4 },
     .{ .name = "fault_tests.test.fault: every wrapper reports CreateFailed when its creation is the one that fails, and the next run succeeds", .reason = slice_c2 },
-    .{ .name = "fault_tests.test.fault: Headless readback helpers fail cleanly at each creation and still read afterwards", .reason = slice_c1 },
     .{ .name = "fault_tests.test.fault: GpuTimer.init fails at every creation without keeping anything, and then succeeds", .reason = slice_c5 },
     .{ .name = "gpu_tests.test.compute: storage buffer round trip on Vulkan (Windows only; the default there is D3D12)", .reason = slice_b },
     .{ .name = "acid_tests.test.acid scenes match the references on Vulkan (Windows only; the default there is D3D12)", .reason = slice_c4 },
@@ -101,8 +99,6 @@ pub const entries: []const Entry = &.{
 /// The slice of `docs/design/vulkan-backend.md` that clears each entry. A test that makes a shader module also waits for the WGSL
 /// emitter (01M6SAAWM), whichever slice its other needs belong to; the `_shader` ones are tests of earlier slices that do.
 const slice_b = "slice b: shader modules, bind groups and compute (and the WGSL emitter, 01M6SAAWM)";
-const slice_c1 = "slice c1: textures, copies and attachment-only passes";
-const slice_c1_shader = "slice c1: textures, copies and attachment-only passes (and the WGSL emitter, 01M6SAAWM)";
 const slice_c2 = "slice c2: render pipelines and draws (and the WGSL emitter, 01M6SAAWM)";
 const slice_c3 = "slice c3: depth, stencil and MSAA (and the WGSL emitter, 01M6SAAWM)";
 const slice_c4 = "slice c4: sampling, storage textures, formats and acid (and the WGSL emitter, 01M6SAAWM)";
