@@ -502,8 +502,15 @@ const Parser = struct {
         switch (kind) {
             .builtin => {
                 try p.push(try p.parseNameArg("expected builtin value name"));
-                // Tint's second argument is a depth mode name, which the AST has no place for.
-                if (p.eatIf(.comma) != null and p.tag() != .r_paren) return p.failStatic(p.pos, "expected builtin depth mode name");
+                // Tint's second argument is a depth mode, `greater` or `less`: it is the attribute's second argument,
+                // which the interface phase refuses (naga does not take one).
+                if (p.eatIf(.comma) != null and p.tag() != .r_paren) {
+                    const mode = p.tokText(p.pos);
+                    if (p.tag() != .ident or !(std.mem.eql(u8, mode, "greater") or std.mem.eql(u8, mode, "less"))) {
+                        return p.failStatic(p.pos, "expected builtin depth mode name");
+                    }
+                    try p.push(try p.parseNameArg("expected builtin depth mode name"));
+                }
             },
             .interpolate => {
                 try p.push(try p.parseNameArg("expected interpolation type name"));

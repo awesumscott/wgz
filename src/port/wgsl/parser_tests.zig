@@ -129,6 +129,8 @@ test "functions and attributes" {
         \\@subgroup_size(8) fn sg() {}
         \\fn body_attrs() @diagnostic(off, x) { }
         \\fn ret_attrs() -> @location(0) f32 @diagnostic(off, x) { return 1.0; }
+        \\@fragment fn depth() -> @builtin(frag_depth, greater) f32 { return 0.0; }
+        \\@fragment fn depth2() -> @builtin(frag_depth, less) f32 { return 0.0; }
         \\
     );
 }
