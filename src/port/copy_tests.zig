@@ -40,7 +40,7 @@ const viewOf = tt.viewOf;
 const clearPass = tt.clearPass;
 
 /// Finishes `enc` (released) and returns the finish error, or "" when there was none.
-fn finishError(rig: *Rig, enc: c.WGPUCommandEncoder) []const u8 {
+pub fn finishError(rig: *Rig, enc: c.WGPUCommandEncoder) []const u8 {
     const before = rig.errorCount();
     const cb = port.wgpuCommandEncoderFinish(enc, null);
     port.wgpuCommandBufferRelease(cb);
@@ -48,7 +48,7 @@ fn finishError(rig: *Rig, enc: c.WGPUCommandEncoder) []const u8 {
     return if (rig.errorCount() == before) "" else rig.lastError();
 }
 
-fn layoutIs(index: usize, wanted: c_uint) !void {
+pub fn layoutIs(index: usize, wanted: c_uint) !void {
     try t.expectEqual(@as(vc.VkImageLayout, wanted), fake.imageLayout(index));
 }
 
@@ -95,7 +95,7 @@ test "writeTexture takes any bytesPerRow, an undefined stride for one row, and w
     try t.expectEqualSlices(u8, data[7..11], mip1[12..16]);
     try t.expectEqual(@as(u8, 0), mip1[0]);
     try t.expectEqualSlices(u8, data[8..24], fake.imageSubresource(0, 0, 0).?[48..64]);
-    try t.expectEqual(@as(u8, 0), fake.imageSubresource(0, 0, 1).?[0]); // the other layer is untouched
+    try t.expectEqual(@as(u8, 0xAA), fake.imageSubresource(0, 0, 1).?[0]); // the other layer is untouched, and not cleared either
     port.wgpuTextureRelease(tex);
     try rig.deinit();
 }
@@ -126,7 +126,7 @@ test "an empty writeTexture is valid and records nothing" {
     var rig: Rig = undefined;
     try rig.init(.{});
     const tex = simple(&rig, 4, 4, rgba8, copy_dst);
-    writeTex(&rig, copyTex(tex, 0, 0, 0, 0), "", layout(0, 16, 4), extent(0, 4, 1));
+    writeTex(&rig, copyTex(tex, 0, 0, 0, 0), &pattern(64), layout(0, 16, 4), extent(0, 4, 1)); // the rows still need their strides, so data
     writeTex(&rig, copyTex(tex, 0, 4, 4, 0), "", layout(0, undefined_u32, undefined_u32), extent(0, 0, 0));
     try t.expectEqual(@as(usize, 0), rig.errorCount());
     poll(&rig);
@@ -136,7 +136,7 @@ test "an empty writeTexture is valid and records nothing" {
 }
 
 /// Writes `extent` at `origin` of mip `mip` with `data_len` bytes laid out as `l` and returns the error ("" for none).
-fn writeError(rig: *Rig, tex: c.WGPUTexture, mip: u32, org: [3]u32, aspect: c.WGPUTextureAspect, data_len: usize, l: c.WGPUTexelCopyBufferLayout, e: c.WGPUExtent3D) []const u8 {
+pub fn writeError(rig: *Rig, tex: c.WGPUTexture, mip: u32, org: [3]u32, aspect: c.WGPUTextureAspect, data_len: usize, l: c.WGPUTexelCopyBufferLayout, e: c.WGPUExtent3D) []const u8 {
     var data: [1024]u8 = @splat(7);
     var dst = copyTex(tex, mip, org[0], org[1], org[2]);
     dst.aspect = aspect;
@@ -187,7 +187,7 @@ test "writeTexture to a depth-stencil texture takes one copyable aspect at a tim
     // the D24S8 stencil plane is the fourth byte of each texel
     const texels = pixels(2);
     try t.expectEqual(@as(u8, 7), texels[3]);
-    try t.expectEqual(@as(u8, 0), texels[0]);
+    try t.expectEqual(@as(u8, 0xAA), texels[0]); // the depth plane is nobody's business
     port.wgpuTextureRelease(d16);
     port.wgpuTextureRelease(d32);
     port.wgpuTextureRelease(d24s8);
@@ -270,6 +270,15 @@ test "a texture copied twice in a row needs no second barrier, and a write after
     try t.expect(submit(&rig, enc));
     // creation (UNDEFINED to DST), the first read (DST to SRC), the write (SRC to DST); the second read shares the first's barrier
     try t.expectEqual(@as(u32, 3), fake.seen.image_barriers);
+    const read_wait = fake.imageBarrier(1); // the lazy clear's write must be visible to the read
+    try t.expectEqual(@as(vc.VkImageLayout, vc.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL), read_wait.new);
+    try t.expectEqual(@as(u64, vc.VK_ACCESS_2_TRANSFER_WRITE_BIT), read_wait.src_access);
+    try t.expectEqual(@as(u64, vc.VK_ACCESS_2_TRANSFER_READ_BIT), read_wait.dst_access);
+    const write_wait = fake.imageBarrier(2); // the write waits for the reads and the earlier write
+    try t.expectEqual(@as(vc.VkImageLayout, vc.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL), write_wait.old);
+    try t.expectEqual(@as(u64, vc.VK_ACCESS_2_TRANSFER_WRITE_BIT), write_wait.src_access);
+    try t.expect(write_wait.src_stage & vc.VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT != 0);
+    try t.expectEqual(@as(u64, vc.VK_ACCESS_2_TRANSFER_WRITE_BIT), write_wait.dst_access);
     try layoutIs(0, vc.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     port.wgpuBufferRelease(buf);
     port.wgpuTextureRelease(tex);
@@ -277,7 +286,7 @@ test "a texture copied twice in a row needs no second barrier, and a write after
 }
 
 /// Records a buffer-to-texture copy (or, with `to_buffer`, the reverse) and returns the finish error, "" for none.
-fn bufferCopyError(rig: *Rig, to_buffer: bool, buf: c.WGPUBuffer, bl: c.WGPUTexelCopyBufferInfo, tex: c.WGPUTexture, mip: u32, org: [3]u32, aspect: c.WGPUTextureAspect, e: c.WGPUExtent3D) []const u8 {
+pub fn bufferCopyError(rig: *Rig, to_buffer: bool, buf: c.WGPUBuffer, bl: c.WGPUTexelCopyBufferInfo, tex: c.WGPUTexture, mip: u32, org: [3]u32, aspect: c.WGPUTextureAspect, e: c.WGPUExtent3D) []const u8 {
     _ = buf;
     const enc = rig.encoder();
     var texinfo = copyTex(tex, mip, org[0], org[1], org[2]);

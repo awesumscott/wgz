@@ -282,15 +282,50 @@ pub fn copyTexel(s: *const Spec, aspect: Aspect, direction: Direction) ?u32 {
     }
 }
 
-/// The aspect a `WGPUTextureAspect` names for format `s`: `Undefined` and `All` mean every aspect; null when the format lacks the
-/// named aspect. `all` for a format with both depth and stencil stays `.all`.
+/// The aspect that is the whole of format `s`: `all` for a color format or one with both depth and stencil, else its one aspect.
+pub fn wholeAspect(s: *const Spec) Aspect {
+    if (s.aspects.depth and !s.aspects.stencil) return .depth;
+    if (s.aspects.stencil and !s.aspects.depth) return .stencil;
+    return .all;
+}
+
+/// The aspect a `WGPUTextureAspect` names for format `s`: `Undefined` and `All` mean the whole format, which for a format with a
+/// single aspect is that aspect (so `stencil8` with `All` is `.stencil`, and a copy of it names only the stencil plane); null
+/// when the format lacks the named aspect.
 pub fn aspectOf(s: *const Spec, wgpu_aspect: c.WGPUTextureAspect) ?Aspect {
     return switch (wgpu_aspect) {
-        c.WGPUTextureAspect_Undefined, c.WGPUTextureAspect_All => .all,
+        c.WGPUTextureAspect_Undefined, c.WGPUTextureAspect_All => wholeAspect(s),
         c.WGPUTextureAspect_DepthOnly => if (s.aspects.depth) .depth else null,
         c.WGPUTextureAspect_StencilOnly => if (s.aspects.stencil) .stencil else null,
         else => null,
     };
+}
+
+/// The WebGPU format of one aspect of format `s`: the depth format of a depth-stencil format, `stencil8` for its stencil, or null
+/// for a color format.
+pub fn aspectFormat(s: *const Spec, aspect: Aspect) ?c.WGPUTextureFormat {
+    return switch (aspect) {
+        .all => if (s.isDepthStencil()) null else s.format,
+        .stencil => if (s.aspects.stencil) c.WGPUTextureFormat_Stencil8 else null,
+        .depth => switch (s.format) {
+            c.WGPUTextureFormat_Depth24PlusStencil8 => c.WGPUTextureFormat_Depth24Plus,
+            c.WGPUTextureFormat_Depth32FloatStencil8 => c.WGPUTextureFormat_Depth32Float,
+            else => if (s.aspects.depth) s.format else null,
+        },
+    };
+}
+
+/// Whether textures of formats `a` and `b` can be copied between: the same format, or the same but for sRGB.
+pub fn copyCompatible(a: c.WGPUTextureFormat, b: c.WGPUTextureFormat) bool {
+    if (a == b) return true;
+    const pairs = [_][2]c.WGPUTextureFormat{
+        .{ c.WGPUTextureFormat_RGBA8Unorm, c.WGPUTextureFormat_RGBA8UnormSrgb },
+        .{ c.WGPUTextureFormat_BGRA8Unorm, c.WGPUTextureFormat_BGRA8UnormSrgb },
+    };
+    for (pairs) |p| {
+        if ((a == p[0] and b == p[1]) or (a == p[1] and b == p[0])) return true;
+    }
+    return false;
 }
 
 /// The Vulkan aspect mask of `aspect` on the image of `r`. `all` is every aspect the image has; a copy of a color or
@@ -477,6 +512,28 @@ test "aspects: undefined and all mean every aspect, depth and stencil need the f
     try t.expectEqual(@as(?Aspect, .depth), aspectOf(d24s8, c.WGPUTextureAspect_DepthOnly));
     try t.expectEqual(@as(?Aspect, .stencil), aspectOf(d24s8, c.WGPUTextureAspect_StencilOnly));
     try t.expectEqual(@as(?Aspect, null), aspectOf(spec(c.WGPUTextureFormat_Depth32Float).?, c.WGPUTextureAspect_StencilOnly));
+    // a format with one aspect: All is that aspect
+    try t.expectEqual(@as(?Aspect, .depth), aspectOf(spec(c.WGPUTextureFormat_Depth32Float).?, c.WGPUTextureAspect_All));
+    try t.expectEqual(@as(?Aspect, .depth), aspectOf(spec(c.WGPUTextureFormat_Depth16Unorm).?, c.WGPUTextureAspect_Undefined));
+    try t.expectEqual(@as(?Aspect, .depth), aspectOf(spec(c.WGPUTextureFormat_Depth24Plus).?, c.WGPUTextureAspect_All));
+    try t.expectEqual(@as(?Aspect, .stencil), aspectOf(spec(c.WGPUTextureFormat_Stencil8).?, c.WGPUTextureAspect_All));
+    try t.expectEqual(Aspect.all, wholeAspect(d24s8));
+}
+
+test "the format of one aspect, and which formats copy between each other" {
+    const d24s8 = spec(c.WGPUTextureFormat_Depth24PlusStencil8).?;
+    const d32s8 = spec(c.WGPUTextureFormat_Depth32FloatStencil8).?;
+    try t.expectEqual(@as(?c.WGPUTextureFormat, c.WGPUTextureFormat_Depth24Plus), aspectFormat(d24s8, .depth));
+    try t.expectEqual(@as(?c.WGPUTextureFormat, c.WGPUTextureFormat_Depth32Float), aspectFormat(d32s8, .depth));
+    try t.expectEqual(@as(?c.WGPUTextureFormat, c.WGPUTextureFormat_Stencil8), aspectFormat(d24s8, .stencil));
+    try t.expectEqual(@as(?c.WGPUTextureFormat, c.WGPUTextureFormat_Depth16Unorm), aspectFormat(spec(c.WGPUTextureFormat_Depth16Unorm).?, .depth));
+    try t.expectEqual(@as(?c.WGPUTextureFormat, null), aspectFormat(spec(c.WGPUTextureFormat_Depth16Unorm).?, .stencil));
+    try t.expectEqual(@as(?c.WGPUTextureFormat, c.WGPUTextureFormat_RGBA8Unorm), aspectFormat(spec(c.WGPUTextureFormat_RGBA8Unorm).?, .all));
+    try t.expectEqual(@as(?c.WGPUTextureFormat, null), aspectFormat(d24s8, .all));
+    try t.expect(copyCompatible(c.WGPUTextureFormat_RGBA8Unorm, c.WGPUTextureFormat_RGBA8UnormSrgb));
+    try t.expect(copyCompatible(c.WGPUTextureFormat_BGRA8UnormSrgb, c.WGPUTextureFormat_BGRA8Unorm));
+    try t.expect(copyCompatible(c.WGPUTextureFormat_R8Unorm, c.WGPUTextureFormat_R8Unorm));
+    try t.expect(!copyCompatible(c.WGPUTextureFormat_RGBA8Unorm, c.WGPUTextureFormat_BGRA8Unorm));
 }
 
 test "Props round-trips features, ignores formats no row uses, and queries every candidate" {

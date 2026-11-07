@@ -54,34 +54,53 @@ const copy_dst_only = state.TextureUsages.initMany(&.{.copy_dst});
 const copy_src_only = state.TextureUsages.initMany(&.{.copy_src});
 const attachment_only = state.TextureUsages.initMany(&.{.color_attachment});
 
-/// Zero-fills a new texture with a clear in the pending-writes buffer. Caller has called `Device.notePendingTextureLocked(tex)`.
-pub fn zeroTexture(dev: *Device, cmd: vc.VkCommandBuffer, tex: *Texture) void {
-    var batch: state.Batch(1) = .{};
-    _ = textureScope(&batch, tex, copy_dst_only);
-    emit(dev, cmd, &batch);
-    const range: vc.VkImageSubresourceRange = .{
-        .aspectMask = tex.imageAspects(),
-        .baseMipLevel = 0,
-        .levelCount = vc.VK_REMAINING_MIP_LEVELS,
-        .baseArrayLayer = 0,
-        .layerCount = vc.VK_REMAINING_ARRAY_LAYERS,
-    };
-    if (tex.resolved.?.spec.isDepthStencil()) {
-        const zero: vc.VkClearDepthStencilValue = .{ .depth = 0, .stencil = 0 };
-        dev.fns.vkCmdClearDepthStencilImage.?(cmd, tex.image, vc.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &range);
-    } else {
-        const zero: vc.VkClearColorValue = .{ .uint32 = .{ 0, 0, 0, 0 } };
-        dev.fns.vkCmdClearColorImage.?(cmd, tex.image, vc.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &range);
+/// Zero-fills the uninitialised subresources of `r` (marking them initialised) with clears in `cmd`, just before the barrier of
+/// the use that needs their contents. Does nothing for subresources already initialised. Caller holds the device mutex and `cmd`
+/// is the next thing the queue runs for `tex`: the lazy-initialisation state is only meaningful in queue order.
+pub fn ensureInit(dev: *Device, cmd: vc.VkCommandBuffer, tex: *Texture, r: Texture.SubRange) void {
+    var runs: [16]Texture.Run = undefined;
+    while (true) {
+        const n = tex.takeUninitLocked(r, &runs);
+        if (n == 0) return;
+        var batch: state.Batch(1) = .{};
+        const layout = textureScope(&batch, tex, copy_dst_only);
+        emit(dev, cmd, &batch);
+        for (runs[0..n]) |run| {
+            const range: vc.VkImageSubresourceRange = .{
+                .aspectMask = tex.runAspectMask(run.aspect_index),
+                .baseMipLevel = run.mip,
+                .levelCount = 1,
+                .baseArrayLayer = run.layer,
+                .layerCount = run.layers,
+            };
+            if (tex.resolved.?.spec.isDepthStencil()) {
+                const zero: vc.VkClearDepthStencilValue = .{ .depth = 0, .stencil = 0 };
+                dev.fns.vkCmdClearDepthStencilImage.?(cmd, tex.image, layout, &zero, 1, &range);
+            } else {
+                const zero: vc.VkClearColorValue = .{ .uint32 = .{ 0, 0, 0, 0 } };
+                dev.fns.vkCmdClearColorImage.?(cmd, tex.image, layout, &zero, 1, &range);
+            }
+        }
+        if (n < runs.len) return;
     }
+}
+
+/// Prepares the subresources a copy of `extent` at `region` writes: a copy that overwrites them whole just initialises them, a
+/// partial one zero-fills the rest first.
+pub fn prepareWrite(dev: *Device, cmd: vc.VkCommandBuffer, tex: *Texture, region: texture_mod.TexelRegion, extent: texture_mod.Triple) void {
+    const range = texture_mod.copyRange(tex.info, region, extent);
+    if (texture_mod.coversWhole(tex.info, region, extent)) return tex.setInitLocked(range, true);
+    ensureInit(dev, cmd, tex, range);
 }
 
 /// Records a copy from a staging buffer into `tex` in the pending-writes buffer. Caller has called
 /// `Device.notePendingTextureLocked(tex)`.
-pub fn copyStagingToTexture(dev: *Device, cmd: vc.VkCommandBuffer, staging: vc.VkBuffer, tex: *Texture, region: vc.VkBufferImageCopy) void {
+pub fn copyStagingToTexture(dev: *Device, cmd: vc.VkCommandBuffer, staging: vc.VkBuffer, tex: *Texture, copy: vc.VkBufferImageCopy, region: texture_mod.TexelRegion, extent: texture_mod.Triple) void {
+    prepareWrite(dev, cmd, tex, region, extent);
     var batch: state.Batch(1) = .{};
     const layout = textureScope(&batch, tex, copy_dst_only);
     emit(dev, cmd, &batch);
-    dev.fns.vkCmdCopyBufferToImage.?(cmd, staging, tex.image, layout, 1, &region);
+    dev.fns.vkCmdCopyBufferToImage.?(cmd, staging, tex.image, layout, 1, &copy);
 }
 
 /// Makes the writes recorded so far visible to the host (for buffers the CPU maps to read after the submission completes).
@@ -140,16 +159,20 @@ fn beginPass(dev: *Device, cmd: vc.VkCommandBuffer, pass: *const encoder.RenderP
     emit(dev, cmd, &batch);
     var infos: [8]vc.VkRenderingAttachmentInfo = undefined;
     for (pass.colors, infos[0..pass.colors.len]) |att, *info| {
+        const tex = att.view.texture;
+        // Loading a subresource nobody has written (or that a pass discarded) reads zeros: a load becomes a clear to zero.
+        const unwritten = !att.clear and tex.isUninitLocked(attachmentRange(att.view));
         info.* = .{
             .sType = vc.VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
             .imageView = att.view.handle,
             .imageLayout = vc.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-            .loadOp = loadOp(att.clear),
-            // A discarded attachment is zeroed after the pass (see `endPass`), so Vulkan may drop it.
+            .loadOp = loadOp(att.clear or unwritten),
             .storeOp = if (att.discard) vc.VK_ATTACHMENT_STORE_OP_DONT_CARE else vc.VK_ATTACHMENT_STORE_OP_STORE,
-            .clearValue = .{ .color = clearColor(att.view.texture.resolved.?, att.clear_value) },
+            .clearValue = .{ .color = clearColor(tex.resolved.?, if (unwritten) .{ 0, 0, 0, 0 } else att.clear_value) },
         };
     }
+    // What the pass leaves behind: defined contents if stored, undefined (so uninitialised again) if discarded.
+    for (pass.colors) |att| att.view.texture.setInitLocked(attachmentRange(att.view), !att.discard);
     const rendering: vc.VkRenderingInfo = .{
         .sType = vc.VK_STRUCTURE_TYPE_RENDERING_INFO,
         .renderArea = .{ .offset = .{ .x = 0, .y = 0 }, .extent = .{ .width = pass.width, .height = pass.height } },
@@ -160,20 +183,15 @@ fn beginPass(dev: *Device, cmd: vc.VkCommandBuffer, pass: *const encoder.RenderP
     dev.fns.vkCmdBeginRendering.?(cmd, &rendering);
 }
 
-/// Ends a render pass. WebGPU reads a discarded attachment back as zeros (the subresource counts as uninitialised and is cleared
-/// before its next use), so each one is cleared here.
-fn endPass(dev: *Device, cmd: vc.VkCommandBuffer, pass: *const encoder.RenderPass) void {
+/// The one subresource a color attachment view is.
+fn attachmentRange(view: *const texture_mod.TextureView) Texture.SubRange {
+    return .{ .mip = view.info.base_mip, .layer = view.info.base_layer, .layers = 1, .aspect = .all };
+}
+
+/// Ends a render pass. A discarded attachment was stored with `DONT_CARE` and is already marked uninitialised; the next use that
+/// reads it zero-fills it (see `ensureInit`), or the next pass that loads it clears it.
+fn endPass(dev: *Device, cmd: vc.VkCommandBuffer) void {
     dev.fns.vkCmdEndRendering.?(cmd);
-    for (pass.colors) |att| {
-        if (!att.discard) continue;
-        const tex = att.view.texture;
-        var batch: state.Batch(1) = .{};
-        const layout = textureScope(&batch, tex, copy_dst_only);
-        emit(dev, cmd, &batch);
-        const range: vc.VkImageSubresourceRange = .{ .aspectMask = vc.VK_IMAGE_ASPECT_COLOR_BIT, .baseMipLevel = att.view.info.base_mip, .levelCount = 1, .baseArrayLayer = att.view.info.base_layer, .layerCount = 1 };
-        const zero: vc.VkClearColorValue = .{ .uint32 = .{ 0, 0, 0, 0 } };
-        dev.fns.vkCmdClearColorImage.?(cmd, tex.image, layout, &zero, 1, &range);
-    }
 }
 
 fn imageSubresource(region: texture_mod.TexelRegion, tex: *const Texture, extent: texture_mod.Triple) vc.VkImageSubresourceLayers {
@@ -196,7 +214,6 @@ fn imageOffset(region: texture_mod.TexelRegion, tex: *const Texture) vc.VkOffset
 pub fn record(dev: *Device, cmd: vc.VkCommandBuffer, cbs: []const *encoder.CommandBuffer, serial: u64) bool {
     var host_visible_write = false;
     for (cbs) |cb| {
-        var open_pass: ?*const encoder.RenderPass = null;
         for (cb.commands) |*command| switch (command.*) {
             .copy_buffer => |copy| {
                 var batch: state.Batch(2) = .{};
@@ -209,6 +226,7 @@ pub fn record(dev: *Device, cmd: vc.VkCommandBuffer, cbs: []const *encoder.Comma
                 if (copy.dst.usage & map_read != 0) host_visible_write = true;
             },
             .copy_buffer_to_texture => |copy| {
+                prepareWrite(dev, cmd, copy.texture, copy.region, copy.extent);
                 var batch: state.Batch(2) = .{};
                 batch.add(copy.buffer.tracker.use(.copy_src));
                 const layout = textureScope(&batch, copy.texture, copy_dst_only);
@@ -219,6 +237,7 @@ pub fn record(dev: *Device, cmd: vc.VkCommandBuffer, cbs: []const *encoder.Comma
                 copy.texture.last_use_serial = serial;
             },
             .copy_texture_to_buffer => |copy| {
+                ensureInit(dev, cmd, copy.texture, texture_mod.copyRange(copy.texture.info, copy.region, copy.extent));
                 var batch: state.Batch(2) = .{};
                 batch.add(copy.buffer.tracker.use(.copy_dst));
                 const layout = textureScope(&batch, copy.texture, copy_src_only);
@@ -230,6 +249,8 @@ pub fn record(dev: *Device, cmd: vc.VkCommandBuffer, cbs: []const *encoder.Comma
                 if (copy.buffer.usage & map_read != 0) host_visible_write = true;
             },
             .copy_texture_to_texture => |copy| {
+                ensureInit(dev, cmd, copy.src, texture_mod.copyRange(copy.src.info, copy.src_region, copy.extent));
+                prepareWrite(dev, cmd, copy.dst, copy.dst_region, copy.extent);
                 var batch: state.Batch(2) = .{};
                 var src_layout: vc.VkImageLayout = undefined;
                 var dst_layout: vc.VkImageLayout = undefined;
@@ -253,14 +274,8 @@ pub fn record(dev: *Device, cmd: vc.VkCommandBuffer, cbs: []const *encoder.Comma
                 copy.src.last_use_serial = serial;
                 copy.dst.last_use_serial = serial;
             },
-            .begin_render_pass => |*pass| {
-                beginPass(dev, cmd, pass, serial);
-                open_pass = pass;
-            },
-            .end_render_pass => {
-                endPass(dev, cmd, open_pass.?);
-                open_pass = null;
-            },
+            .begin_render_pass => |*pass| beginPass(dev, cmd, pass, serial),
+            .end_render_pass => endPass(dev, cmd),
         };
     }
     return host_visible_write;

@@ -133,8 +133,10 @@ fn writeTextureLocked(dev: *Device, side: encoder.TextureSide, data: []const u8,
     }
     const cmd = try dev.pendingCommandsLocked();
     try dev.notePendingTextureLocked(tex);
-    const region = texture_mod.bufferImageRegion(tex.info, r, .{ .mip = side.mip, .origin = side.origin, .aspect = aspect }, extent, 0, extent.x, extent.y);
-    translate.copyStagingToTexture(dev, cmd, staging.buffer, tex, region);
+    const texels: texture_mod.TexelRegion = .{ .mip = side.mip, .origin = side.origin, .aspect = aspect };
+    // The staging data is tightly packed: strides of zero say so, and Vulkan needs no more for one row or one image.
+    const copy = texture_mod.bufferImageRegion(tex.info, r, texels, extent, 0, if (extent.y == 1 and extent.z == 1) 0 else extent.x, if (extent.z == 1) 0 else extent.y);
+    translate.copyStagingToTexture(dev, cmd, staging.buffer, tex, copy, texels, extent);
     dev.freeBufferLocked(staging, dev.submitted + 1); // the serial of the submission that sends the copy
 }
 

@@ -14,7 +14,6 @@ const errors = @import("errors.zig");
 const alloc = @import("alloc.zig");
 const format = @import("format.zig");
 const state_mod = @import("state.zig");
-const translate = @import("translate.zig");
 const adapter_mod = @import("adapter.zig");
 const device_mod = @import("device.zig");
 
@@ -178,8 +177,14 @@ pub const ViewInfo = struct {
 pub fn resolveView(buf: []u8, tex: Info, d: *const c.WGPUTextureViewDescriptor) union(enum) { ok: ViewInfo, problem: []const u8 } {
     const spec = format.spec(tex.format) orelse return .{ .problem = "the texture's format is unknown" };
     const fmt = if (d.format == c.WGPUTextureFormat_Undefined) tex.format else d.format;
-    if (fmt != tex.format) return .{ .problem = "the view's format differs from the texture's, and the port has no view formats" };
     const aspect = format.aspectOf(spec, d.aspect) orelse return .{ .problem = "the format has no such aspect" };
+    if (fmt != tex.format) {
+        // The one other format a view may have: the own format of the single aspect it shows (stencil8 for the stencil of a
+        // depth-stencil texture).
+        const single = d.aspect == c.WGPUTextureAspect_DepthOnly or d.aspect == c.WGPUTextureAspect_StencilOnly;
+        const own = if (single) format.aspectFormat(spec, aspect) else null;
+        if (own != fmt) return .{ .problem = "the view's format differs from the texture's, and the port has no view formats" };
+    }
     const dimension: c.WGPUTextureViewDimension = if (d.dimension != c.WGPUTextureViewDimension_Undefined) d.dimension else switch (tex.dimension) {
         c.WGPUTextureDimension_1D => c.WGPUTextureViewDimension_1D,
         c.WGPUTextureDimension_3D => c.WGPUTextureViewDimension_3D,
@@ -313,12 +318,15 @@ pub fn layoutProblem(buf: []u8, layout: DataLayout, texel: u32, extent: Triple, 
     return null;
 }
 
-/// The bytes a copy of `extent` reads or writes from `layout.offset` on (zero for an empty copy). Saturates instead of overflowing.
+/// The bytes a copy of `extent` reads or writes from `layout.offset` on, by the spec's formula: `bytesPerRow * rowsPerImage *
+/// (depth - 1)` when there is depth, plus `bytesPerRow * (height - 1) + bytesInLastRow` when there is height (each term stands
+/// alone: an empty width still needs the rows' strides). Saturates instead of overflowing.
 pub fn requiredBytes(layout: DataLayout, texel: u32, extent: Triple) u64 {
-    if (extent.x == 0 or extent.y == 0 or extent.z == 0) return 0;
     const row: u64 = if (layout.bytes_per_row == undefined_u32) @as(u64, extent.x) * texel else layout.bytes_per_row;
     const rows: u64 = if (layout.rows_per_image == undefined_u32) extent.y else layout.rows_per_image;
-    return (row *| rows *| (extent.z - 1)) +| (row *| (extent.y - 1)) +| (@as(u64, extent.x) * texel);
+    const images: u64 = if (extent.z > 0) row *| rows *| (extent.z - 1) else 0;
+    const last: u64 = if (extent.y > 0) (row *| (extent.y - 1)) +| (@as(u64, extent.x) * texel) else 0;
+    return images +| last;
 }
 
 /// Why a copy of `extent` at `region` does not fit mip `region.mip` of a texture of `info`, or null. Always checked: the numbers
@@ -335,9 +343,11 @@ pub fn rangeProblem(buf: []u8, info: Info, region: TexelRegion, extent: Triple) 
     return null;
 }
 
-/// Whether two regions of one texture overlap (the same mip, and layer or depth ranges that meet): a copy between them is invalid.
-pub fn overlaps(a: TexelRegion, a_extent: Triple, b: TexelRegion, b_extent: Triple) bool {
+/// Whether two regions of one texture overlap, so a copy between them is invalid: the same mip and layer ranges that meet. The
+/// subresource of a 3D texture is the whole mip level, so two regions of one mip always overlap.
+pub fn overlaps(three_d: bool, a: TexelRegion, a_extent: Triple, b: TexelRegion, b_extent: Triple) bool {
     if (a.mip != b.mip) return false;
+    if (three_d) return true;
     return a.origin.z < b.origin.z + b_extent.z and b.origin.z < a.origin.z + a_extent.z;
 }
 
@@ -353,6 +363,20 @@ pub fn bufferImageRegion(info: Info, r: format.Resolved, region: TexelRegion, ex
         .imageOffset = .{ .x = @intCast(region.origin.x), .y = @intCast(region.origin.y), .z = if (is_3d) @intCast(region.origin.z) else 0 },
         .imageExtent = .{ .width = extent.x, .height = extent.y, .depth = if (is_3d) extent.z else 1 },
     };
+}
+
+/// The subresources a copy of `extent` at `region` touches, in the form `Texture` tracks initialisation in: the layers it spans
+/// for a 2D texture, the one subresource of the mip for the others.
+pub fn copyRange(info: Info, region: TexelRegion, extent: Triple) Texture.SubRange {
+    const is_2d = info.dimension == c.WGPUTextureDimension_2D;
+    return .{ .mip = region.mip, .layer = if (is_2d) region.origin.z else 0, .layers = if (is_2d) extent.z else 1, .aspect = region.aspect };
+}
+
+/// Whether a copy of `extent` at `region` overwrites every texel of each subresource it touches (all of a mip's width and height,
+/// and for a 3D texture all of its depth), so it initialises them without a clear.
+pub fn coversWhole(info: Info, region: TexelRegion, extent: Triple) bool {
+    const whole_depth = info.dimension != c.WGPUTextureDimension_3D or (region.origin.z == 0 and extent.z == info.mipDepth(region.mip));
+    return region.origin.x == 0 and region.origin.y == 0 and extent.x == info.mipWidth(region.mip) and extent.y == info.mipHeight(region.mip) and whole_depth;
 }
 
 // ---------------------------------------------------------------- the objects
@@ -373,8 +397,112 @@ pub const Texture = struct {
     tracker: state_mod.TextureState = .{},
     /// The serial of the last submission (or pending write) that uses the texture.
     last_use_serial: u64 = 0,
+    /// One bit per subresource (mip, layer, aspect), set once its contents are defined. A texture starts with none set and is
+    /// never cleared at creation: the first use that reads a subresource zero-fills it (`translate.ensureInit`), a use that
+    /// overwrites it whole just sets the bit, and a discarded attachment clears it again. Read and written only where the queue
+    /// order is known, by `translate.record` and the pending-writes recorders, both under the device mutex.
+    init_bits: []u64 = &.{},
+    /// Bits per (mip, layer): 2 for a format with both depth and stencil, else 1.
+    aspect_count: u8 = 1,
 
     pub const kind: object.Kind = .texture;
+
+    /// A range of subresources: `mips` levels from `mip`, `layers` layers from `layer`, and `aspect`.
+    pub const SubRange = struct {
+        mip: u32,
+        mips: u32 = 1,
+        layer: u32,
+        layers: u32,
+        aspect: format.Aspect,
+    };
+
+    /// A run of `layers` consecutive uninitialised layers of one mip and aspect (`aspect_index` 0 is color or depth, 1 stencil).
+    pub const Run = struct { mip: u32, layer: u32, layers: u32, aspect_index: u8 };
+
+    fn aspectIndices(self: *const Texture, aspect: format.Aspect) [2]u8 {
+        if (self.aspect_count == 1) return .{ 0, 1 };
+        return switch (aspect) {
+            .depth => .{ 0, 1 },
+            .stencil => .{ 1, 2 },
+            .all => .{ 0, 2 },
+        };
+    }
+
+    fn bitOf(self: *const Texture, mip: u32, layer: u32, aspect_index: u8) usize {
+        return (@as(usize, mip) * self.info.layers() + layer) * self.aspect_count + aspect_index;
+    }
+
+    fn setBit(self: *Texture, i: usize, on: bool) void {
+        const mask = @as(u64, 1) << @intCast(i % 64);
+        if (on) self.init_bits[i / 64] |= mask else self.init_bits[i / 64] &= ~mask;
+    }
+
+    fn bitIsSet(self: *const Texture, i: usize) bool {
+        return self.init_bits[i / 64] & (@as(u64, 1) << @intCast(i % 64)) != 0;
+    }
+
+    /// Marks the subresources of `r` initialised or, with `on` false, uninitialised. Caller holds the device mutex.
+    pub fn setInitLocked(self: *Texture, r: SubRange, on: bool) void {
+        const asp = self.aspectIndices(r.aspect);
+        var m = r.mip;
+        while (m < r.mip + r.mips) : (m += 1) {
+            var a = asp[0];
+            while (a < asp[1]) : (a += 1) {
+                var l = r.layer;
+                while (l < r.layer + r.layers) : (l += 1) self.setBit(self.bitOf(m, l, a), on);
+            }
+        }
+    }
+
+    /// Whether any subresource of `r` is uninitialised. Caller holds the device mutex.
+    pub fn isUninitLocked(self: *const Texture, r: SubRange) bool {
+        const asp = self.aspectIndices(r.aspect);
+        var m = r.mip;
+        while (m < r.mip + r.mips) : (m += 1) {
+            var a = asp[0];
+            while (a < asp[1]) : (a += 1) {
+                var l = r.layer;
+                while (l < r.layer + r.layers) : (l += 1) {
+                    if (!self.bitIsSet(self.bitOf(m, l, a))) return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /// Writes the uninitialised subresources of `r` into `out` as runs of layers and marks them initialised (the caller clears
+    /// them). Returns how many runs it wrote; a full `out` means there may be more. Caller holds the device mutex.
+    pub fn takeUninitLocked(self: *Texture, r: SubRange, out: []Run) usize {
+        const asp = self.aspectIndices(r.aspect);
+        var n: usize = 0;
+        var m = r.mip;
+        while (m < r.mip + r.mips) : (m += 1) {
+            var a = asp[0];
+            while (a < asp[1]) : (a += 1) {
+                var l = r.layer;
+                while (l < r.layer + r.layers) {
+                    if (self.bitIsSet(self.bitOf(m, l, a))) {
+                        l += 1;
+                        continue;
+                    }
+                    if (n == out.len) return n;
+                    var end = l;
+                    while (end < r.layer + r.layers and !self.bitIsSet(self.bitOf(m, end, a))) end += 1;
+                    out[n] = .{ .mip = m, .layer = l, .layers = end - l, .aspect_index = a };
+                    n += 1;
+                    self.setInitLocked(.{ .mip = m, .layer = l, .layers = end - l, .aspect = if (self.aspect_count == 1) .all else if (a == 0) .depth else .stencil }, true);
+                    l = end;
+                }
+            }
+        }
+        return n;
+    }
+
+    /// The Vulkan aspect mask of the aspect index of a run.
+    pub fn runAspectMask(self: *const Texture, aspect_index: u8) vc.VkImageAspectFlags {
+        if (self.aspect_count == 1) return self.imageAspects();
+        return if (aspect_index == 0) vc.VK_IMAGE_ASPECT_DEPTH_BIT else vc.VK_IMAGE_ASPECT_STENCIL_BIT;
+    }
 
     /// A texture for `desc`: valid, or invalid (with the descriptor's size and format) after reporting why. Only failing to allocate
     /// the struct itself fails.
@@ -408,19 +536,21 @@ pub const Texture = struct {
         return self;
     }
 
-    /// Creates the image, binds its memory and zero-initialises it with a clear in the pending writes. Caller holds the device
-    /// mutex; on failure nothing is left behind.
+    /// Creates the image and binds its memory. The contents are not cleared: every subresource starts uninitialised (see
+    /// `init_bits`). Caller holds the device mutex; on failure nothing is left behind.
     fn allocateLocked(self: *Texture) (vk.Error || error{OutOfMemory})!void {
         const dev = self.device;
         const r = self.resolved.?;
+        const aspects: u8 = if (r.spec.aspects.depth and r.spec.aspects.stencil) 2 else 1;
+        const bits = @as(usize, self.info.mip_levels) * self.info.layers() * aspects;
+        const words = try dev.gpa().alloc(u64, (bits + 63) / 64);
+        errdefer dev.gpa().free(words);
+        @memset(words, 0);
         const mem = try dev.createImageLocked(&imageInfo(self.info, r));
-        errdefer dev.freeImageLocked(mem, 0);
-        // The clear is the last fallible step: once recorded, the texture must live until the pending writes retire.
-        const cmd = try dev.pendingCommandsLocked();
-        try dev.notePendingTextureLocked(self);
+        self.init_bits = words;
+        self.aspect_count = aspects;
         self.image = mem.image;
         self.allocation = mem.allocation;
-        translate.zeroTexture(dev, cmd, self);
     }
 
     /// Frees the texture once its last reference is gone: nothing uses it any more, so its image goes at the next retire.
@@ -429,6 +559,7 @@ pub const Texture = struct {
         dev.mutex.lock();
         self.releaseResourcesLocked();
         dev.mutex.unlock();
+        dev.gpa().free(self.init_bits);
         self.object.poison();
         dev.gpa().destroy(self);
         object.release(dev);
@@ -497,9 +628,9 @@ pub const TextureView = struct {
         if (dev.isLost()) {
             self.info = placeholder(tex);
             self.object.setState(.invalid);
-        } else if (tex.stateProblem()) |m| {
+        } else if (tex.object.state() == .invalid) {
             self.info = placeholder(tex);
-            problem = .{ .kind = .validation, .message = m };
+            problem = .{ .kind = .validation, .message = "the texture is invalid" };
         } else switch (resolveView(&text, tex.info, d)) {
             .problem => |m| {
                 self.info = placeholder(tex);
@@ -528,9 +659,11 @@ pub const TextureView = struct {
         return .{ .format = tex.info.format, .dimension = c.WGPUTextureViewDimension_2D, .base_mip = 0, .mip_count = 1, .base_layer = 0, .layer_count = 1, .aspect = .all, .usage = 0 };
     }
 
-    /// Makes the Vulkan view. Caller holds the device mutex (the texture's image can be freed under it).
+    /// Makes the Vulkan view. Caller holds the device mutex, which is what `Destroy` takes to free the image: a texture destroyed
+    /// by now (before the call or while it was starting) gets a valid view with no Vulkan view, which `submit` refuses to use.
     fn makeLocked(self: *TextureView) vk.Error!void {
         const tex = self.texture;
+        if (tex.object.state() == .destroyed) return;
         const r = tex.resolved.?;
         const info: vc.VkImageViewCreateInfo = .{
             .sType = vc.VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
@@ -937,7 +1070,8 @@ test "view types, image usage and image create info" {
 
 test "the bytes a copy needs follow the spec's formula" {
     const l: DataLayout = .{ .offset = 0, .bytes_per_row = 256, .rows_per_image = 4 };
-    try t.expectEqual(@as(u64, 0), requiredBytes(l, 4, .{ .x = 0, .y = 4, .z = 1 }));
+    try t.expectEqual(@as(u64, 256 * 3), requiredBytes(l, 4, .{ .x = 0, .y = 4, .z = 1 })); // an empty width still strides over its rows
+    try t.expectEqual(@as(u64, 512), requiredBytes(l, 4, .{ .x = 0, .y = 3, .z = 1 }));
     try t.expectEqual(@as(u64, 0), requiredBytes(l, 4, .{ .x = 4, .y = 0, .z = 1 }));
     try t.expectEqual(@as(u64, 16), requiredBytes(l, 4, .{ .x = 4, .y = 1, .z = 1 }));
     try t.expectEqual(@as(u64, 256 * 2 + 16), requiredBytes(l, 4, .{ .x = 4, .y = 3, .z = 1 }));
@@ -1014,11 +1148,13 @@ test "regions of one texture overlap when the mip is shared and the layers or sl
             return .{ .x = 1, .y = 1, .z = n };
         }
     }.z;
-    try t.expect(overlaps(r(0, 0), e(2), r(0, 1), e(2)));
-    try t.expect(overlaps(r(0, 1), e(1), r(0, 1), e(1)));
-    try t.expect(!overlaps(r(0, 0), e(1), r(0, 1), e(1)));
-    try t.expect(!overlaps(r(0, 0), e(5), r(1, 0), e(5)));
-    try t.expect(!overlaps(r(2, 3), e(2), r(2, 0), e(3)));
+    try t.expect(overlaps(false, r(0, 0), e(2), r(0, 1), e(2)));
+    try t.expect(overlaps(false, r(0, 1), e(1), r(0, 1), e(1)));
+    try t.expect(!overlaps(false, r(0, 0), e(1), r(0, 1), e(1)));
+    try t.expect(!overlaps(false, r(0, 0), e(5), r(1, 0), e(5)));
+    try t.expect(!overlaps(false, r(2, 3), e(2), r(2, 0), e(3)));
+    try t.expect(overlaps(true, r(0, 0), e(1), r(0, 3), e(1))); // the subresource of a 3D texture is the whole mip
+    try t.expect(!overlaps(true, r(0, 0), e(1), r(1, 0), e(1)));
 }
 
 test "buffer-image regions: layers for 2D, slices for 3D, a stencil aspect on a combined image" {

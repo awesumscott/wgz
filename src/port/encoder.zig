@@ -127,7 +127,7 @@ pub fn textureTextureProblem(dev: *const Device, src: TextureSide, dst: TextureS
     if (src.texture.device != dev or dst.texture.device != dev) return .init("a texture belongs to another device than the encoder");
     const s = src.texture.info;
     const d = dst.texture.info;
-    if (s.format != d.format) return .init("the textures have different formats");
+    if (!format.copyCompatible(s.format, d.format)) return .init("the textures have different formats");
     if (s.dimension != d.dimension) return .init("the textures have different dimensions");
     const spec = src.texture.resolved.?.spec;
     const src_aspect = format.aspectOf(spec, src.aspect) orelse return .init("the format has no such source aspect");
@@ -135,7 +135,7 @@ pub fn textureTextureProblem(dev: *const Device, src: TextureSide, dst: TextureS
     if (errors.validation) {
         if (s.usage & c.WGPUTextureUsage_CopySrc == 0) return .init("the source texture lacks the COPY_SRC usage");
         if (d.usage & c.WGPUTextureUsage_CopyDst == 0) return .init("the destination texture lacks the COPY_DST usage");
-        if (src_aspect != .all or dst_aspect != .all) return .init("a texture-to-texture copy names all aspects of the format");
+        if (src_aspect != format.wholeAspect(spec) or dst_aspect != format.wholeAspect(spec)) return .init("a texture-to-texture copy names all aspects of the format");
     }
     var text: [256]u8 = undefined;
     if (texture_mod.rangeProblem(&text, s, .{ .mip = src.mip, .origin = src.origin, .aspect = src_aspect }, extent)) |m| return .print("source: {s}", .{m});
@@ -143,7 +143,7 @@ pub fn textureTextureProblem(dev: *const Device, src: TextureSide, dst: TextureS
     if (spec.isDepthStencil() and (extent.x != s.mipWidth(src.mip) or extent.y != s.mipHeight(src.mip) or src.origin.x != 0 or src.origin.y != 0 or dst.origin.x != 0 or dst.origin.y != 0)) {
         return .init("a depth-stencil texture is copied whole");
     }
-    if (src.texture == dst.texture and texture_mod.overlaps(.{ .mip = src.mip, .origin = src.origin, .aspect = src_aspect }, extent, .{ .mip = dst.mip, .origin = dst.origin, .aspect = dst_aspect }, extent)) {
+    if (src.texture == dst.texture and texture_mod.overlaps(s.dimension == c.WGPUTextureDimension_3D, .{ .mip = src.mip, .origin = src.origin, .aspect = src_aspect }, extent, .{ .mip = dst.mip, .origin = dst.origin, .aspect = dst_aspect }, extent)) {
         return .init("the source and destination are the same texels of one texture");
     }
     return null;
@@ -283,8 +283,8 @@ pub const CommandEncoder = struct {
         const copy: BufferTextureCopy = .{
             .buffer = buf,
             .offset = layout.offset,
-            .row_texels = if (layout.bytes_per_row == texture_mod.undefined_u32) 0 else layout.bytes_per_row / texel,
-            .image_rows = if (layout.rows_per_image == texture_mod.undefined_u32) 0 else layout.rows_per_image,
+            .row_texels = if (layout.bytes_per_row == texture_mod.undefined_u32 or (extent.y == 1 and extent.z == 1)) 0 else layout.bytes_per_row / texel,
+            .image_rows = if (layout.rows_per_image == texture_mod.undefined_u32 or extent.z == 1) 0 else layout.rows_per_image,
             .texture = tex,
             .region = .{ .mip = side.mip, .origin = side.origin, .aspect = aspect },
             .extent = extent,

@@ -69,6 +69,7 @@ test {
     _ = @import("texture_tests.zig");
     _ = @import("copy_tests.zig");
     _ = @import("pass_tests.zig");
+    _ = @import("review_tests.zig");
     _ = @import("texture_fault_tests.zig");
 }
 

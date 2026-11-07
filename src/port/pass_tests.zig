@@ -72,7 +72,7 @@ test "texture to texture copies a region between textures, mips and layers" {
     const mip1 = fake.imageSubresource(1, 1, 1).?;
     try t.expectEqualSlices(u8, data[20..28], mip1[8..16]);
     try t.expectEqual(@as(u8, 0), mip1[0]);
-    try t.expectEqual(@as(u8, 0), fake.imageSubresource(1, 1, 0).?[8]);
+    try t.expectEqual(@as(u8, 0xAA), fake.imageSubresource(1, 1, 0).?[8]); // another layer of b: not touched, not cleared
     try layoutIs(0, vc.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     try layoutIs(1, vc.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     port.wgpuTextureRelease(a);
@@ -214,10 +214,21 @@ test "a 2D texture and a 3D one cannot be copied between, and a depth texture is
         enc = rig.encoder();
         port.wgpuCommandEncoderCopyTextureToTexture(enc, &s, &d, &extent(4, 4, 1));
         try t.expectEqualStrings("", finishError(&rig, enc));
+        // a combined format is copied with both aspects, not one
+        const ca = simple(&rig, 4, 4, c.WGPUTextureFormat_Depth24PlusStencil8, copy_dst | copy_src);
+        const cb = simple(&rig, 4, 4, c.WGPUTextureFormat_Depth24PlusStencil8, copy_dst | copy_src);
         enc = rig.encoder();
+        s = copyTex(ca, 0, 0, 0, 0);
+        d = copyTex(cb, 0, 0, 0, 0);
         s.aspect = c.WGPUTextureAspect_DepthOnly;
         port.wgpuCommandEncoderCopyTextureToTexture(enc, &s, &d, &extent(4, 4, 1));
         try t.expectEqualStrings("In wgpuCommandEncoderFinish: a texture-to-texture copy names all aspects of the format", finishError(&rig, enc));
+        enc = rig.encoder();
+        s.aspect = c.WGPUTextureAspect_All;
+        port.wgpuCommandEncoderCopyTextureToTexture(enc, &s, &d, &extent(4, 4, 1));
+        try t.expectEqualStrings("", finishError(&rig, enc));
+        port.wgpuTextureRelease(ca);
+        port.wgpuTextureRelease(cb);
         port.wgpuTextureRelease(da);
         port.wgpuTextureRelease(db);
     }
@@ -347,8 +358,8 @@ test "a discarded attachment reads back as zeros, as WebGPU requires" {
     clearPass(&rig, enc, v, clear, discard);
     try t.expect(submit(&rig, enc));
     try t.expectEqual(@as(u32, 1), fake.seen.discards); // Vulkan was told it may drop the contents
-    try t.expectEqualSlices(u8, &@as([16]u8, @splat(0)), pixels(0));
-    try layoutIs(0, vc.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    try t.expectEqualSlices(u8, &@as([16]u8, @splat(0xDD)), pixels(0)); // Vulkan may drop it; zeros come when something reads it
+    try layoutIs(0, vc.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     // and the texture can be used again afterwards
     const enc2 = rig.encoder();
     clearPass(&rig, enc2, v, clear, store);
@@ -422,7 +433,7 @@ test "two layers of one texture as two attachments are one barrier, and a mip as
     try t.expectEqual(@as(usize, 0), rig.errorCount());
     try t.expectEqual(@as(u32, 2), fake.seen.passes);
     try t.expectEqual(@as(u32, 3), fake.seen.pass_clears);
-    try t.expectEqual(@as(u32, 2), fake.seen.image_barriers); // creation, then one transition for both layers; the second pass finds it in place
+    try t.expectEqual(@as(u32, 1), fake.seen.image_barriers); // one transition for both layers; the second pass only waits for the first pass's writes
     try t.expectEqualSlices(u8, &.{ 51, 102, 153, 204 }, fake.imageSubresource(0, 0, 1).?[0..4]);
     try t.expectEqualSlices(u8, &.{ 51, 102, 153, 204 }, fake.imageSubresource(0, 1, 0).?[0..4]);
     port.wgpuTextureViewRelease(l0);
