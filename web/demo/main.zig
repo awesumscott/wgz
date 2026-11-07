@@ -15,7 +15,8 @@ comptime {
     web.exportApp(@This());
 }
 
-/// The demo's one shader. A file of its own so the WGSL front end's tests (build.zig `cases`) read the very text the demo compiles.
+/// The demo's one shader. A file of its own so the WGSL front end's tests (build.zig `cases`) read the very text the demo compiles;
+/// it is wasm-only, so it passes the text as `.code = .{ .wgsl = shader }` instead of going through a shader set.
 const shader = @embedFile("demo.wgsl");
 
 const Uniforms = extern struct { offset: [2]f32 = .{ 0, 0 }, aspect: f32 = 1, angle: f32 = 0 };
@@ -50,7 +51,7 @@ pub fn init(host: web.Host) !void {
     const format = host.surface.preferredFormat(host.adapter);
     host.surface.configure(host.device, format, host.metrics.width, host.metrics.height);
 
-    const module = try host.device.createShaderModule(.{ .wgsl = shader, .label = "demo" });
+    const module = try host.device.createShaderModule(.{ .code = .{ .wgsl = shader }, .label = "demo" });
     defer module.deinit();
     const targets = [_]gpu.ColorTargetState{.{ .format = format }};
     const pipeline = try host.device.createRenderPipeline(.{

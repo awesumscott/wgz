@@ -457,3 +457,15 @@ Each slice lands with its tests written first, and with `zig build test`, `test 
    - Removes c4's dependency on a runtime-text route; c4's storage-texture and acid entries also need slice 5.
 
 `vulkan-backend.md` needs two edits when slice b starts: the device features under "What the port's device must enable", and `WgzIo`'s two interpolation fields.
+
+## Slice 6 as built
+
+- `gpu.ShaderModuleDescriptor.wgsl` is gone and `.code: gpu.ShaderCode` replaces it, with no deprecation alias. In a `spirv` build the old field cannot exist, so a shim would only defer the break to the first SPIR-V build, and consumers already have to add a shader set.
+- `build.zig` gains `ShaderFormat`, `ShaderFormatChoice`, `shaderFormatOption` (consumers forward it as `.@"shader-format"`, like `.@"gpu-impl"`), `ShaderSet` and `shaderModule`. `createWgz` takes the choice as a last parameter and resolves it with the target, so a port build can later resolve `auto` to `spirv` in one place.
+- Until slice 7, `auto` is `wgsl`, `spirv` is a configure error, and `shader_abi` holds only `Format`, `format` and `ShaderCode` (its `spirv` arm is a compile error). It imports `wgz_options` only; `c` and the extern structs arrive with `reflect.zig`.
+- The dump runs once per (builder, set root, imports, format). wgz's own set, the `wgz_shader_texts` module and the golden tool share one run. A generated root is never shared, because its display name does not identify it.
+- Shader names are limited to letters, digits and `_`, since each becomes `<name>.wgsl`; anything else is a compile error in the dump.
+- The generated module takes its target and optimize mode from the `shader_abi` module it imports, so it always matches the `wgz` module it is used with.
+- Goldens: `golden/shaders.ir` has one section per entry of wgz's set, named. `acid.ir`, `gpu_tests.ir` and `fault_tests.ir` and the `\\`-block extractor (`golden.blocks`) are gone. `wasm_check.ir` and `demo.ir` stay, since both shaders are wasm-only and sit outside the set. The corpus round trips read the same texts.
+- `tools/wgsl_naga.zig` calls `wgpuDeviceCreateShaderModule` with a chained `WGPUShaderSourceWGSL` instead of `gpu.createShaderModule`: it judges runtime WGSL text, which a `spirv` build of wgz has no field for.
+- The fixture `tests/shader_consumer` is built by a nested `zig build test` (step in `zig build test`, always run, with this build's `-Dgpu-impl` and `-Dshader-format`). Its cache is under wgz's local cache, and its first run fetches wgz's lazy packages into the fixture's own `zig-pkg/` (gitignored).

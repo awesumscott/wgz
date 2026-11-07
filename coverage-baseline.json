@@ -1,11 +1,11 @@
 {
 	"coverage": {
 		"percent": 99.34,
-		"covered": 15006,
-		"total": 15106,
+		"covered": 14981,
+		"total": 15081,
 		"tests": {
-			"passed": 862,
-			"skipped": 24,
+			"passed": 865,
+			"skipped": 25,
 			"failed": 0
 		},
 		"files": {
@@ -67,7 +67,10 @@
 		"not_measured_files": [
 			"acid_baseline.zig",
 			"android.zig",
+			"build/shader_dump.zig",
 			"demo_win32.zig",
+			"port/shader_abi.zig",
+			"shaders.zig",
 			"surface.zig",
 			"surface_win32.zig",
 			"touch_inject_win32.zig",

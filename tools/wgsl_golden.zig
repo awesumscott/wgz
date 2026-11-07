@@ -1,16 +1,28 @@
 //! `wgsl-golden`: rewrites the WGSL IR goldens (`zig build wgsl-golden`, run from the repository root). The golden test compares
 //! against them and never writes; this explicit step is the only writer. Review the diff before committing it.
 //!
-//! It writes `src/port/wgsl/golden/<name>.ir` for each of wgz's own shader files (`wgsl.golden.sources`) and
+//! It writes `src/port/wgsl/golden/shaders.ir` for wgz's shader set (the composed texts of the shader build step, `wgz_shader_texts`),
+//! `src/port/wgsl/golden/<name>.ir` for each of the wasm-only shader files (`wgsl.golden.sources`) and
 //! `src/port/wgsl/cases/lower/<name>.ir` beside each synthetic lowering case.
 const std = @import("std");
 const wgsl = @import("wgsl");
+const texts = @import("wgz_shader_texts");
 
 const golden_dir = "src/port/wgsl/golden";
 const lower_dir = "src/port/wgsl/cases/lower";
 
 fn writeAll(gpa: std.mem.Allocator, io: std.Io, w: *std.Io.Writer) !void {
     const cwd = std.Io.Dir.cwd();
+    {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var named: [texts.all.len]wgsl.golden.Named = undefined;
+        for (texts.all, &named) |t, *n| n.* = .{ .name = t.name, .text = t.text };
+        const path = golden_dir ++ "/shaders.ir";
+        try cwd.writeFile(io, .{ .sub_path = path, .data = try wgsl.golden.dumpNamed(a, &named) });
+        try w.print("{s}: {d} shaders\n", .{ path, named.len });
+    }
     for (wgsl.golden.sources) |s| {
         var arena: std.heap.ArenaAllocator = .init(gpa);
         defer arena.deinit();
