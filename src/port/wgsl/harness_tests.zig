@@ -6,6 +6,7 @@ const templates = @import("templates.zig");
 const parser = @import("parser.zig");
 const resolve = @import("resolve.zig");
 const check = @import("check.zig");
+const interface = @import("interface.zig");
 const types = @import("types.zig");
 const ast = @import("ast.zig");
 const source = @import("source.zig");
@@ -158,4 +159,42 @@ fn exerciseCheck(arena: std.mem.Allocator, text: []const u8, tree: ast.Ast, res:
     };
     var it = checked.values.keyIterator();
     while (it.next()) |k| try std.testing.expect(checked.node_types[k.*] != types.TypeId.invalid);
+    try exerciseInterface(tree, checked);
+}
+
+/// A module that checked clean has an interface in which every global is a `var` (bound exactly when it is a resource), and
+/// every entry point is a function whose used variables are globals in declaration order, whose resources are the bound ones
+/// among them, and whose inputs and outputs have a type and unique locations.
+fn exerciseInterface(tree: ast.Ast, checked: check.Checked) !void {
+    const iface = checked.interface;
+    for (iface.globals, 0..) |g, i| {
+        try std.testing.expectEqual(ast.Tag.var_decl, tree.tag(g.node));
+        if (i > 0) try std.testing.expect(iface.globals[i - 1].node < g.node);
+        const resource = g.space == .uniform or g.space == .storage or g.space == .handle;
+        try std.testing.expectEqual(resource, g.binding != null);
+        try std.testing.expect(checked.pool.sizeOf(g.type) > 0);
+    }
+    for (iface.entry_points) |ep| {
+        try std.testing.expectEqual(ast.Tag.fn_decl, tree.tag(ep.function));
+        try std.testing.expectEqual(ep.stage == .compute, ep.workgroup_size != null);
+        var last: ast.Index = 0;
+        var bound: usize = 0;
+        for (ep.used) |v| {
+            try std.testing.expect(v > last);
+            last = v;
+            for (iface.globals) |g| {
+                if (g.node == v and g.binding != null) bound += 1;
+            }
+        }
+        try std.testing.expectEqual(bound, ep.resources.len);
+        for ([_][]const interface.Io{ ep.inputs, ep.outputs }) |ios| {
+            for (ios, 0..) |io, i| {
+                try std.testing.expect(io.type != types.TypeId.invalid);
+                if (io.kind != .location) continue;
+                for (ios[0..i]) |other| {
+                    if (other.kind == .location) try std.testing.expect(other.kind.location.n != io.kind.location.n);
+                }
+            }
+        }
+    }
 }
