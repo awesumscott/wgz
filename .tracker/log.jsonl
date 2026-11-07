@@ -209,3 +209,6 @@
 {"op":"setState","id":"01M6SD35XQKBB84GK0RAPM96BN","state":"done","ts":1794073942631}
 {"op":"setState","id":"01M6SD38M8WYV84F9T2CB7Z8HZ","state":"leased","holder":"vulkan-c1-worktree","ts":1794073942666}
 {"op":"appendBody","id":"01M6SD38M8WYV84F9T2CB7Z8HZ","text":"2026-11-07, from a2: src/port/queue.zig's writeLocked errdefer (free the staging buffer when pendingCommandsLocked or notePendingUseLocked fails after staging was created) is the one a2 line no test reaches; cover it with a fault test (writeTexture shares the shape). Also inherited from a2's review, tracked here: the destroy/unmap vs mapAsync race fix has no test.","ts":1794073942708}
+{"op":"setState","id":"01M6SBJ18KRPX1916YKR9WBYDM","state":"done","ts":1794075245408}
+{"op":"setState","id":"01M6SBJ4E7QGV46NA66JXP9WQ8","state":"leased","holder":"wgsl-slice7-worktree","ts":1794075245438}
+{"op":"appendBody","id":"01M6SBJ4E7QGV46NA66JXP9WQ8","text":"2026-11-07, from slice 6 (bce84bb): `(f32)` in a type position is rejected by resolve while Tint accepts it; check naga, and if both accept, fix resolve. User function calls still type as `unknown` (and a user call as an array count is `unsupported`); this slice types them.","ts":1794075245468}
