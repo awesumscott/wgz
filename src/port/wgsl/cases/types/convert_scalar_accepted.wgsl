@@ -1,0 +1,19 @@
+// expect: accept
+const a = f32(true);
+const b = bool(1.5);
+const c = i32(1.5);
+const d = i32(1.5f);
+const e = i32(1e10f);
+const f = u32(-1i);
+const g = i32(3000000000u);
+const h = u32(1e10);
+const i = i32(-1.5f);
+const j = u32(-0.5f);
+const k = u32(2.9f);
+const l = i32(2147483520.0f);
+const m = i32(2147483648.0f);
+const n = i32();
+const o = bool(0);
+const p = f32(1u << 31u);
+const q = u32(i32(-5));
+const r = bool(0u);

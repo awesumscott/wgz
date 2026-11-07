@@ -501,7 +501,7 @@ fn addCoverageStep(b: *std.Build, m: *std.Build.Module, cwd: ?std.Build.LazyPath
 
 /// Phases of `src/port/wgsl/cases/` whose cases `zig build test` runs; each front-end slice adds its own. The other phase
 /// directories hold cases for later slices: only `wgsl-oracle` looks at them, so the measured oracle verdicts are on record.
-const live_phases = [_][]const u8{ "parse", "resolve" };
+const live_phases = [_][]const u8{ "parse", "resolve", "types" };
 
 /// Files outside the cases directory that both the front end and the oracles must accept: shaders the repo ships, read
 /// from their one home instead of copied (a copy can drift). Each is copied into the case set as `corpus/<basename>`.

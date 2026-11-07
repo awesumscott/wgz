@@ -15,6 +15,16 @@ pub const ast = @import("ast.zig");
 pub const parser = @import("parser.zig");
 /// Name resolution.
 pub const resolve = @import("resolve.zig");
+/// Typing of expressions.
+pub const check = @import("check.zig");
+/// Overload resolution of operators and constructors.
+pub const builtins = @import("builtins.zig");
+/// Constant evaluation.
+pub const consteval = @import("consteval.zig");
+/// Types.
+pub const types = @import("types.zig");
+/// Constant values.
+pub const value = @import("value.zig");
 /// Conformance case headers and their check.
 pub const case = @import("case.zig");
 /// A source file: path and text.
@@ -40,24 +50,39 @@ pub const Result = struct {
 };
 
 /// The front end's phases in pipeline order. A conformance case in `cases/<phase>/` is judged by the pipeline up to that phase.
-pub const Phase = enum { parse, resolve };
+pub const Phase = enum { parse, resolve, types };
 
-/// Runs the front end over `src` up to and including `last` (parsing and name resolution so far; each later phase adds its
-/// checks here). Bad input never makes it return an error or panic. `src.text` must outlive the result's use of spans into it.
+/// Runs the front end over `src` up to and including `last` (parsing, name resolution and the typing of expressions so far;
+/// each later phase adds its checks here). Bad input never makes it return an error or panic. `src.text` must outlive the
+/// result's use of spans into it.
 pub fn compileThrough(gpa: std.mem.Allocator, src: Source, last: Phase) error{OutOfMemory}!Result {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     errdefer arena.deinit();
-    const parsed = try parser.parse(arena.allocator(), src.text);
+    const a = arena.allocator();
+    const parsed = try parser.parse(a, src.text);
     var first: ?Diagnostic = parsed.diagnostic;
-    if (first == null and @backingInt(last) >= @backingInt(Phase.resolve)) first = (try resolve.resolve(arena.allocator(), parsed.ast)).diagnostic;
-    const diagnostics: []const Diagnostic = if (first) |d| try arena.allocator().dupe(Diagnostic, &.{d}) else &.{};
+    // Tint reads literals while parsing, so a literal that does not fit comes before any resolver error.
+    var literals: ?check.Literals = null;
+    if (first == null and @backingInt(last) >= @backingInt(Phase.types)) {
+        literals = try check.scanLiterals(a, parsed.ast);
+        first = literals.?.diagnostic;
+    }
+    var resolution: ?resolve.Resolution = null;
+    if (first == null and @backingInt(last) >= @backingInt(Phase.resolve)) {
+        resolution = try resolve.resolve(a, parsed.ast);
+        first = resolution.?.diagnostic;
+    }
+    if (first == null and @backingInt(last) >= @backingInt(Phase.types)) {
+        first = (try check.check(a, parsed.ast, resolution.?, literals.?)).diagnostic;
+    }
+    const diagnostics: []const Diagnostic = if (first) |d| try a.dupe(Diagnostic, &.{d}) else &.{};
     return .{ .arena = arena, .diagnostics = diagnostics };
 }
 
 /// Runs the whole front end over `src`. Bad input never makes it return an error or panic. `src.text` must outlive the
 /// result's use of spans into it.
 pub fn compile(gpa: std.mem.Allocator, src: Source) error{OutOfMemory}!Result {
-    return compileThrough(gpa, src, .resolve);
+    return compileThrough(gpa, src, .types);
 }
 
 test "compile accepts a module and reports the first parse error with its rendering" {
