@@ -25,6 +25,8 @@ pub const consteval = @import("consteval.zig");
 pub const types = @import("types.zig");
 /// Address spaces, layout, attributes, entry points and resource bindings.
 pub const interface = @import("interface.zig");
+/// Uniformity analysis.
+pub const uniformity = @import("uniformity.zig");
 /// Constant values.
 pub const value = @import("value.zig");
 /// The IR the SPIR-V emitter walks.
@@ -64,7 +66,7 @@ pub const Result = struct {
 };
 
 /// The front end's phases in pipeline order. A conformance case in `cases/<phase>/` is judged by the pipeline up to that phase.
-pub const Phase = enum { parse, resolve, types, builtins, statements, interface, lower };
+pub const Phase = enum { parse, resolve, types, builtins, statements, interface, uniformity, lower };
 
 /// Runs the front end over `src` up to and including `last` (parsing, name resolution, and typing, which `types` through `interface` share;
 /// each later phase adds its checks there). Bad input never makes it return an error or panic. `src.text` must outlive the
@@ -86,13 +88,17 @@ pub fn compileThrough(gpa: std.mem.Allocator, src: Source, last: Phase) error{Ou
         resolution = try resolve.resolve(a, parsed.ast);
         first = resolution.?.diagnostic;
     }
-    var checked: ?check.Checked = null;
+    var checked_out: ?check.Checked = null;
     if (first == null and @backingInt(last) >= @backingInt(Phase.types)) {
-        checked = try check.check(a, parsed.ast, resolution.?, literals.?);
-        first = checked.?.diagnostic;
+        var checked = try check.check(a, parsed.ast, resolution.?, literals.?);
+        first = checked.diagnostic;
+        if (first == null and @backingInt(last) >= @backingInt(Phase.uniformity)) {
+            first = try uniformity.analyze(a, parsed.ast, resolution.?, &checked);
+        }
+        checked_out = checked;
     }
     const diagnostics: []const Diagnostic = if (first) |d| try a.dupe(Diagnostic, &.{d}) else &.{};
-    const module: ?ir.Module = if (first == null and last == .lower) try lower.lower(a, parsed.ast, resolution.?, checked.?) else null;
+    const module: ?ir.Module = if (first == null and last == .lower) try lower.lower(a, parsed.ast, resolution.?, checked_out.?) else null;
     return .{ .arena = arena, .diagnostics = diagnostics, .module = module };
 }
 
@@ -140,4 +146,5 @@ test {
     _ = @import("interface_tests.zig");
     _ = @import("golden_tests.zig");
     _ = @import("ir_tests.zig");
+    _ = @import("uniformity_tests.zig");
 }

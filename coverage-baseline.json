@@ -1,10 +1,10 @@
 {
 	"coverage": {
-		"percent": 99.3,
-		"covered": 14281,
-		"total": 14382,
+		"percent": 99.28,
+		"covered": 13860,
+		"total": 13960,
 		"tests": {
-			"passed": 824,
+			"passed": 814,
 			"skipped": 24,
 			"failed": 0
 		},
@@ -57,6 +57,7 @@
 			"port/wgsl/source.zig": 100.0,
 			"port/wgsl/templates.zig": 100.0,
 			"port/wgsl/types.zig": 100.0,
+			"port/wgsl/uniformity.zig": 100.0,
 			"port/wgsl/value.zig": 100.0,
 			"port/wgsl/wgsl.zig": 100.0,
 			"sync.zig": 100.0,

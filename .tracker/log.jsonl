@@ -220,3 +220,4 @@
 {"op":"setState","id":"01M6SBJEQBSXWM6AQKYX4QGX41","state":"leased","holder":"wgsl-slice9-worktree","ts":1794080203146}
 {"op":"setState","id":"01M6SBJERB137JYPV16A74G190","state":"leased","holder":"wgsl-slice10-worktree","ts":1794080203167}
 {"op":"appendBody","id":"01M6SBJEQBSXWM6AQKYX4QGX41","text":"2026-11-07, from slice 8 (c0bfabe): Tint's `array count (N) must be less than 65536` for arrays outside storage buffers is unchecked (naga accepts), so the front end accepts what Tint rejects, breaking the acceptance rule. Fix it in this slice (probe Tint's blame position).","ts":1794080203187}
+{"op":"setState","id":"01M6SBJEQBSXWM6AQKYX4QGX41","state":"done","ts":1794083469286}
