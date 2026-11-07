@@ -312,10 +312,7 @@ fn varSpan(c: *const Checker, node: Index) source.Span {
 
 /// The declaration from `var` to the end of its type (or name), which is what Tint's binding notes underline.
 fn varDeclSpan(c: *const Checker, node: Index) source.Span {
-    const v = c.tree.extraData(ast.VarDecl, c.tree.data(node).lhs);
-    const first = c.tree.tokens[c.tree.mainToken(node)];
-    const last = c.tree.tokens[if (v.type != ast.none) c.endToken(v.type) else v.name_token];
-    return .{ .start = first.start, .len = last.start + last.len - first.start };
+    return c.varDeclSpan(node);
 }
 
 /// The first part of `ty` that cannot be in a buffer, and where Tint blames it: the type as written for a plain or array type,
@@ -382,6 +379,7 @@ pub fn globalVar(c: *Checker, node: Index) Error!void {
         .workgroup => if (c.runtimeSized(store)) return c.failSpan(var_span, "variables in 'workgroup' address space must have a fixed footprint"),
         else => {},
     }
+    if (space != .storage and space != .handle) try c.varArrayCount(node, store);
     if (v.init != ast.none and space != .private) {
         return c.failSpan(var_span, try std.fmt.allocPrint(c.gpa, "var of address space '{s}' cannot have an initializer. var initializers are only supported for the address spaces 'private' and 'function'", .{@tagName(space)}));
     }

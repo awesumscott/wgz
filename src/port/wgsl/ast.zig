@@ -246,6 +246,59 @@ pub const Ast = struct {
         return self.extra[r.start..r.end];
     }
 
+    /// The leftmost token of the expression or type `node`.
+    pub fn startToken(self: Ast, node: Index) u32 {
+        var n = node;
+        while (true) switch (self.tag(n)) {
+            .binary, .index, .member, .call => n = self.data(n).lhs,
+            else => return self.mainToken(n),
+        };
+    }
+
+    /// The token that closes the bracket opened at `open`.
+    pub fn closer(self: Ast, open: u32, open_tag: lexer.Tag, close_tag: lexer.Tag) u32 {
+        var depth: u32 = 0;
+        var t = open;
+        while (true) : (t += 1) { // the parser only builds brackets that close
+            const tok = self.tokenTag(t);
+            if (tok == open_tag) depth += 1;
+            if (tok == close_tag) {
+                depth -= 1;
+                if (depth == 0) return t;
+            }
+        }
+    }
+
+    /// The rightmost token of the expression or type `node`.
+    pub fn endToken(self: Ast, node: Index) u32 {
+        var n = node;
+        while (true) {
+            const d = self.data(n);
+            switch (self.tag(n)) {
+                .unary => n = d.lhs,
+                .binary => n = d.rhs,
+                .paren, .call => return self.closer(self.mainToken(n), .l_paren, .r_paren),
+                .index => return self.closer(self.mainToken(n), .l_bracket, .r_bracket),
+                .ident => {
+                    const t = self.mainToken(n);
+                    if (d.lhs == d.rhs) return t;
+                    return self.closer(t + 1, .template_args_start, .template_args_end);
+                },
+                else => return self.mainToken(n),
+            }
+        }
+    }
+
+    /// The source of `node`. A parenthesized expression is its inner expression (as in Tint), but an operator expression
+    /// that starts with one starts at its parenthesis.
+    pub fn nodeSpan(self: Ast, node: Index) source.Span {
+        var n = node;
+        while (self.tag(n) == .paren) n = self.data(n).lhs;
+        const first = self.tokens[self.startToken(n)];
+        const last = self.tokens[self.endToken(n)];
+        return .{ .start = first.start, .len = last.start + last.len - first.start };
+    }
+
     /// Writes canonical WGSL for the tree. Parsing the output gives an identical tree (see `dump`).
     pub fn render(self: Ast, w: *std.Io.Writer) std.Io.Writer.Error!void {
         return render_impl.render(self, w);
