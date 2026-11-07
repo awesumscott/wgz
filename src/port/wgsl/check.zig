@@ -23,6 +23,7 @@ const ast = @import("ast.zig");
 const builtins = @import("builtins.zig");
 const consteval = @import("consteval.zig");
 const diag = @import("diag.zig");
+const interface = @import("interface.zig");
 const lexer = @import("lexer.zig");
 const resolve = @import("resolve.zig");
 const source = @import("source.zig");
@@ -43,6 +44,8 @@ pub const Checked = struct {
     node_types: []const TypeId,
     values: std.AutoHashMapUnmanaged(Index, Value),
     adjusted: std.AutoHashMapUnmanaged(Index, Adjusted),
+    /// The module's global variables and entry points as `interface.zig` validated them. Empty when there is a diagnostic.
+    interface: interface.Interface,
     /// The first error, if any.
     diagnostic: ?diag.Diagnostic,
 };
@@ -79,10 +82,11 @@ pub fn scanLiterals(gpa: Allocator, tree: ast.Ast) Allocator.Error!Literals {
     return result;
 }
 
-const Error = error{ OutOfMemory, Failed };
+/// The error set of the checker's functions: `Failed` means `Checker.failure` holds the diagnostic.
+pub const Error = error{ OutOfMemory, Failed };
 
 /// An expression's type and, when it is a constant, its value.
-const Info = struct { ty: TypeId, value: ?Value = null };
+pub const Info = struct { ty: TypeId, value: ?Value = null };
 
 /// What a type name denotes before its template arguments are all known.
 const Spec = struct {
@@ -139,8 +143,7 @@ fn classify(name: []const u8) Class {
     return .{ .mat_alias = .{ .cols = cols, .rows = rows } };
 }
 
-/// A pipeline stage, as an entry point attribute names it.
-const Stage = enum { vertex, fragment, compute };
+const Stage = interface.Stage;
 
 /// A `discard` or a fragment-only built-in call in a function.
 const Use = struct { function: Index, node: Index, kind: enum { discard, fragment_builtin } };
@@ -148,8 +151,8 @@ const Use = struct { function: Index, node: Index, kind: enum { discard, fragmen
 /// A call from one user function to another.
 const CallEdge = struct { caller: Index, callee: Index };
 
-/// The module-scope state of one checking run.
-const Checker = struct {
+/// The module-scope state of one checking run. `interface.zig` validates declarations through it.
+pub const Checker = struct {
     gpa: Allocator,
     tree: ast.Ast,
     res: resolve.Resolution,
@@ -176,78 +179,56 @@ const Checker = struct {
     /// What each function does that only some pipeline stages may, and which functions it calls: checked per entry point at the end.
     uses: std.ArrayList(Use) = .empty,
     calls: std.ArrayList(CallEdge) = .empty,
+    /// The first array whose size only naga refuses, found in the declaration being checked: reported after the declaration's
+    /// own checks, which are Tint's and come first.
+    size_gap: ?struct { node: Index, bytes: u64 } = null,
+    /// What `interface.zig` collects: global variables, entry points, and every use of a module-scope variable or call of a function.
+    iface: interface.State = .{},
 
     // ---- diagnostics and spans ----
 
-    fn failSpan(c: *Checker, span: source.Span, message: []const u8) Error {
+    /// Records `message` at `span` as the diagnostic and returns `error.Failed`.
+    pub fn failSpan(c: *Checker, span: source.Span, message: []const u8) Error {
         c.failure = .{ .span = span, .message = message };
         return error.Failed;
     }
 
-    fn failAt(c: *Checker, node: Index, comptime fmt: []const u8, args: anytype) Error {
+    /// `failSpan` at the source of `node`, with a formatted message.
+    pub fn failAt(c: *Checker, node: Index, comptime fmt: []const u8, args: anytype) Error {
         const message = try std.fmt.allocPrint(c.gpa, fmt, args);
         return c.failSpan(c.nodeSpan(node), message);
     }
 
-    fn failToken(c: *Checker, token: u32, comptime fmt: []const u8, args: anytype) Error {
+    /// `failSpan` at token `token`, with a formatted message.
+    pub fn failToken(c: *Checker, token: u32, comptime fmt: []const u8, args: anytype) Error {
         const message = try std.fmt.allocPrint(c.gpa, fmt, args);
         return c.failSpan(c.tree.tokens[token].span(), message);
     }
 
-    fn typeName(c: *Checker, ty: TypeId) Allocator.Error![]const u8 {
+    /// The name of `ty` as Tint prints it.
+    pub fn typeName(c: *Checker, ty: TypeId) Allocator.Error![]const u8 {
         return c.pool.name(c.gpa, ty);
     }
 
     /// The leftmost token of the expression or type `node`.
-    fn startToken(c: *const Checker, node: Index) u32 {
-        var n = node;
-        while (true) switch (c.tree.tag(n)) {
-            .binary, .index, .member, .call => n = c.tree.data(n).lhs,
-            else => return c.tree.mainToken(n),
-        };
+    pub fn startToken(c: *const Checker, node: Index) u32 {
+        return c.tree.startToken(node);
     }
 
     /// The token that closes the bracket opened at `open`.
-    fn closer(c: *const Checker, open: u32, open_tag: lexer.Tag, close_tag: lexer.Tag) u32 {
-        var depth: u32 = 0;
-        var t = open;
-        while (true) : (t += 1) { // the parser only builds brackets that close
-            const tag = c.tree.tokenTag(t);
-            if (tag == open_tag) depth += 1;
-            if (tag == close_tag) {
-                depth -= 1;
-                if (depth == 0) return t;
-            }
-        }
+    pub fn closer(c: *const Checker, open: u32, open_tag: lexer.Tag, close_tag: lexer.Tag) u32 {
+        return c.tree.closer(open, open_tag, close_tag);
     }
 
-    fn endToken(c: *const Checker, node: Index) u32 {
-        var n = node;
-        while (true) {
-            const d = c.tree.data(n);
-            switch (c.tree.tag(n)) {
-                .unary => n = d.lhs,
-                .binary => n = d.rhs,
-                .paren, .call => return c.closer(c.tree.mainToken(n), .l_paren, .r_paren),
-                .index => return c.closer(c.tree.mainToken(n), .l_bracket, .r_bracket),
-                .ident => {
-                    const t = c.tree.mainToken(n);
-                    if (d.lhs == d.rhs) return t;
-                    return c.closer(t + 1, .template_args_start, .template_args_end);
-                },
-                else => return c.tree.mainToken(n),
-            }
-        }
+    /// The rightmost token of the expression or type `node`.
+    pub fn endToken(c: *const Checker, node: Index) u32 {
+        return c.tree.endToken(node);
     }
 
     /// The source of `node`. A parenthesized expression is its inner expression (as in Tint), but an operator expression
     /// that starts with one starts at its parenthesis.
-    fn nodeSpan(c: *const Checker, node: Index) source.Span {
-        var n = node;
-        while (c.tree.tag(n) == .paren) n = c.tree.data(n).lhs;
-        const first = c.tree.tokens[c.startToken(n)];
-        const last = c.tree.tokens[c.endToken(n)];
-        return .{ .start = first.start, .len = last.start + last.len - first.start };
+    pub fn nodeSpan(c: *const Checker, node: Index) source.Span {
+        return c.tree.nodeSpan(node);
     }
 
     fn record(c: *Checker, node: Index, info: Info) Allocator.Error!void {
@@ -267,7 +248,7 @@ const Checker = struct {
 
     /// Converts the expression `node` (value `info`, loaded) to `target`, to which its type converts automatically. A
     /// constant that does not fit is an error at `node`.
-    fn convertTo(c: *Checker, node: Index, info: Info, target: TypeId) Error!Info {
+    pub fn convertTo(c: *Checker, node: Index, info: Info, target: TypeId) Error!Info {
         if (info.ty == target) return info;
         var out: Info = .{ .ty = target };
         if (info.value) |v| {
@@ -383,6 +364,11 @@ const Checker = struct {
                 const elem = try c.typeExpr(args[0]);
                 try c.checkArrayElement(args[0], elem);
                 const count: ?u32 = if (args.len == 2) try c.arrayCount(args[1]) else null;
+                if (count) |n| {
+                    const bytes = c.pool.stride(elem) *| n;
+                    if (bytes > interface.max_size) return c.failAt(args[1], "array byte size (0x{x}) must not exceed 0xffffffff bytes", .{bytes});
+                    if (bytes > interface.max_naga_size and c.size_gap == null) c.size_gap = .{ .node = args[1], .bytes = bytes };
+                }
                 return .{ .form = .{ .array = .{ .elem = elem, .count = count, .runtime = args.len == 1 } }, .base_name = name };
             },
             .texture_2d => {
@@ -395,6 +381,9 @@ const Checker = struct {
             .texture_storage_2d => {
                 if (args.len != 2) return c.failAt(node, "'texture_storage_2d' requires 2 template arguments", .{});
                 const format = c.res.refs[args[0]].?.predeclared;
+                if (interface.needsTier1(format.entry().name)) {
+                    return c.failAt(args[0], "texel format '{s}' requires the 'texture_formats_tier1' feature", .{format.entry().name});
+                }
                 const access = accessOf(c.res.refs[args[1]].?.predeclared.entry().name);
                 return .{ .form = .{ .other = try c.pool.textureStorage(format, access) }, .base_name = name };
             },
@@ -480,6 +469,10 @@ const Checker = struct {
         const decl = c.res.refs[node].?.decl;
         if (c.templateArgs(node).len != 0) return c.failAt(node, "variable '{s}' does not take template arguments", .{c.tree.tokenText(c.tree.mainToken(node))});
         const ty = c.node_types[decl];
+        // A module-scope variable (a local `var` has a `function` reference type) used in a body.
+        if (c.in_body and c.tree.tag(decl) == .var_decl and c.pool.get(ty).ref.space != .function) {
+            try c.iface.refs.append(c.gpa, .{ .function = c.cur_fn, .target = decl, .node = node, .kind = .global });
+        }
         return .{ .ty = ty, .value = c.values.get(decl) };
     }
 
@@ -542,7 +535,7 @@ const Checker = struct {
     }
 
     /// The name token of a `const` or `let` declaration.
-    fn nameToken(c: *const Checker, decl: Index) u32 {
+    pub fn nameToken(c: *const Checker, decl: Index) u32 {
         return c.tree.extraData(ast.ValueDecl, c.tree.data(decl).lhs).name_token;
     }
 
@@ -567,7 +560,12 @@ const Checker = struct {
     }
 
     fn binaryOp(c: *const Checker, node: Index) builtins.BinaryOp {
-        return switch (c.tree.tokenTag(c.tree.mainToken(node))) {
+        return binaryOpOf(c.tree.tokenTag(c.tree.mainToken(node)));
+    }
+
+    /// The operator a binary operator token stands for.
+    pub fn binaryOpOf(tag: lexer.Tag) builtins.BinaryOp {
+        return switch (tag) {
             .plus => .add,
             .minus => .sub,
             .star => .mul,
@@ -599,9 +597,16 @@ const Checker = struct {
         if ((op == .div or op == .rem) and r.value != null and consteval.hasIntegerZero(r.value.?)) {
             return c.failAt(node, "integer division by zero is invalid", .{});
         }
-        const l2 = try c.convertTo(d.lhs, l, resolution.lhs);
+        // `1 << x`: an abstract left operand shifted by a run-time amount has nothing to stay abstract for, so it is concrete.
+        var result_ty = resolution.result;
+        var lhs_ty = resolution.lhs;
+        if ((op == .shl or op == .shr) and r.value == null and c.pool.isAbstract(lhs_ty)) {
+            lhs_ty = try c.pool.concretize(lhs_ty);
+            result_ty = lhs_ty;
+        }
+        const l2 = try c.convertTo(d.lhs, l, lhs_ty);
         const r2 = try c.convertTo(d.rhs, r, resolution.rhs);
-        var out: Info = .{ .ty = resolution.result };
+        var out: Info = .{ .ty = result_ty };
         if (l2.value != null and r2.value != null) {
             if (c.module_scope and (op == .bit_and or op == .bit_or) and c.pool.scalarOf(resolution.lhs).? == .bool) {
                 return c.failAt(node, "operator {s} is not supported on bool constants at module scope", .{op.symbol()});
@@ -690,28 +695,24 @@ const Checker = struct {
         return out;
     }
 
+    /// The element type and count of indexing a value of type `store` (a runtime-sized array has no count); null when it cannot be indexed.
+    fn elementOf(c: *Checker, store: TypeId) Allocator.Error!?struct { element: TypeId, count: ?u32 } {
+        return switch (c.pool.get(store)) {
+            .array => |a| .{ .element = a.elem, .count = a.count },
+            .vec => |v| .{ .element = v.elem, .count = v.n },
+            .mat => |m| .{ .element = try c.pool.vec(m.rows, m.elem), .count = m.cols },
+            else => null,
+        };
+    }
+
     fn indexExpr(c: *Checker, node: Index) Error!Info {
         const d = c.tree.data(node);
         const base = try c.expr(d.lhs);
         const index_info = try c.expr(d.rhs);
         const ind = c.indirection(base.ty);
-        var element: TypeId = undefined;
-        var count: ?u32 = null;
-        switch (c.pool.get(ind.store)) {
-            .array => |a| {
-                element = a.elem;
-                count = a.count;
-            },
-            .vec => |v| {
-                element = v.elem;
-                count = v.n;
-            },
-            .mat => |m| {
-                element = try c.pool.vec(m.rows, m.elem);
-                count = m.cols;
-            },
-            else => return c.failAt(node, "cannot index type '{s}'", .{try c.typeName(ind.store)}),
-        }
+        const first = try c.elementOf(ind.store) orelse return c.failAt(node, "cannot index type '{s}'", .{try c.typeName(ind.store)});
+        var element = first.element;
+        const count = first.count;
         var idx = try c.load(d.rhs, index_info);
         idx = try c.concretize(d.rhs, idx);
         if (idx.ty != .i32 and idx.ty != .u32) {
@@ -727,6 +728,11 @@ const Checker = struct {
                 if (at < 0 or at >= n) return c.failAt(d.rhs, "index {d} out of bounds [0..{d}]", .{ at, n - 1 });
             }
             position = @intCast(at);
+        }
+        if (position == null and base.value != null and c.pool.isAbstract(base.ty)) {
+            // A constant abstract value indexed at run time has to be concrete (an element that does not fit is an error here).
+            const concrete = try c.concretize(d.lhs, base);
+            element = (try c.elementOf(concrete.ty)).?.element;
         }
         var out: Info = .{ .ty = try c.derived(ind, element) };
         if (base.value != null and position != null) out.value = base.value.?.at(position.?);
@@ -830,6 +836,7 @@ const Checker = struct {
         const result = c.node_types[fn_node];
         if (result == .invalid and c.stmt_call != node) return c.failAt(node, "function '{s}' does not return a value", .{name});
         try c.calls.append(c.gpa, .{ .caller = c.cur_fn, .callee = fn_node });
+        try c.iface.refs.append(c.gpa, .{ .function = c.cur_fn, .target = fn_node, .node = node, .kind = .call });
         return .{ .ty = result };
     }
 
@@ -988,8 +995,24 @@ const Checker = struct {
                 return c.badInstantiation(result.ty, .local_let, name_span, note);
             }
         }
+        // A local `let` or `const` is blamed at its name, a module-scope `const` at the whole declaration.
+        const name_span = c.tree.tokens[v.name_token].span();
+        const first = c.tree.tokens[c.tree.mainToken(node)];
+        const last = c.tree.tokens[c.endToken(v.init)];
+        const at: source.Span = if (c.module_scope) .{ .start = first.start, .len = last.start + last.len - first.start } else name_span;
+        const var_name = c.tree.tokenText(v.name_token);
+        const instantiating = if (std.mem.eql(u8, word, "let")) try std.fmt.allocPrint(c.gpa, "'let {s}'", .{var_name}) else try std.fmt.allocPrint(c.gpa, "'const' {s}", .{var_name});
+        try c.limitArrayCount(result.ty, at, .{ .span = at, .message = try std.fmt.allocPrint(c.gpa, "while instantiating {s}", .{instantiating}) }, false);
         c.node_types[node] = result.ty;
         if (result.value) |val| if (std.mem.eql(u8, word, "const")) try c.values.put(c.gpa, node, val);
+    }
+
+    /// The address space or access mode a `var<...>` template argument names. Name resolution has judged every name there, so
+    /// what is left to refuse is an expression that is not a name (`var<1>`).
+    fn enumArg(c: *Checker, node: Index, what: []const u8) Error!resolve.Predeclared {
+        if (c.tree.tag(node) == .ident) return c.res.refs[node].?.predeclared;
+        const info = try c.expr(node);
+        return c.failAt(node, "cannot use value of type '{s}' as {s}", .{ try c.typeName(c.pool.loaded(info.ty)), what });
     }
 
     fn variable(c: *Checker, node: Index) Error!void {
@@ -997,9 +1020,10 @@ const Checker = struct {
         try c.attributes(v.attrs_start, v.attrs_end);
         const tmpl = c.tree.list(v.tmpl_start, v.tmpl_end);
         const var_token = c.tree.tokens[c.tree.mainToken(node)];
-        if (!c.module_scope and tmpl.len > 0 and spaceOf(c.res.refs[tmpl[0]].?.predeclared.entry().name) != .function) {
+        if (!c.module_scope and tmpl.len > 0 and spaceOf((try c.enumArg(tmpl[0], "address space")).entry().name) != .function) {
             return c.failSpan(var_token.span(), "function-scope 'var' declaration must use 'function' address space");
         }
+        if (!c.module_scope and tmpl.len > 1) return c.failSpan(var_token.span(), "only variables in <storage> address space may specify an access mode");
         const declared: ?TypeId = if (v.type != ast.none) try c.typeExpr(v.type) else null;
         if (declared == null and v.init == ast.none) return c.failSpan(var_token.span(), "var declaration requires a type or initializer");
         var ty: TypeId = declared orelse .invalid;
@@ -1010,9 +1034,10 @@ const Checker = struct {
                 const note: diag.Note = .{ .span = var_token.span(), .message = try std.fmt.allocPrint(c.gpa, "while instantiating 'var' {s}", .{c.tree.tokenText(v.name_token)}) };
                 return c.badInstantiation(ty, .local_var, at, note);
             }
+            try c.varArrayCount(node, ty);
         }
         var space: types.AddressSpace = if (c.module_scope) .private else .function;
-        if (tmpl.len > 0) space = spaceOf(c.res.refs[tmpl[0]].?.predeclared.entry().name);
+        if (tmpl.len > 0) space = spaceOf((try c.enumArg(tmpl[0], "address space")).entry().name);
         switch (c.pool.get(ty)) {
             .sampler, .texture_sampled, .texture_storage => space = .handle,
             else => {},
@@ -1021,7 +1046,7 @@ const Checker = struct {
             .storage, .uniform, .handle => .read,
             else => .read_write,
         };
-        if (tmpl.len > 1) access = accessOf(c.res.refs[tmpl[1]].?.predeclared.entry().name);
+        if (tmpl.len > 1) access = accessOf((try c.enumArg(tmpl[1], "access")).entry().name);
         if (c.pool.get(ty) == .texture_storage) access = c.pool.get(ty).texture_storage.access;
         c.node_types[node] = try c.pool.ref(space, ty, access);
     }
@@ -1073,11 +1098,10 @@ const Checker = struct {
             try c.attributes(pa.start, pa.end);
             const ty = try c.typeExpr(pd.lhs);
             c.node_types[p] = ty;
-            if (c.runtimeSized(ty)) {
-                const name_token = c.tree.mainToken(p);
-                const note: diag.Note = .{ .span = c.tree.tokens[name_token].span(), .message = try std.fmt.allocPrint(c.gpa, "while instantiating parameter {s}", .{c.tree.tokenText(name_token)}) };
-                return c.badInstantiation(ty, .param, c.nodeSpan(pd.lhs), note);
-            }
+            const name_token = c.tree.mainToken(p);
+            const note: diag.Note = .{ .span = c.tree.tokens[name_token].span(), .message = try std.fmt.allocPrint(c.gpa, "while instantiating parameter {s}", .{c.tree.tokenText(name_token)}) };
+            if (c.runtimeSized(ty)) return c.badInstantiation(ty, .param, c.nodeSpan(pd.lhs), note);
+            try c.limitArrayCount(ty, c.nodeSpan(pd.lhs), note, false);
         }
         try c.attributes(f.ret_attrs_start, f.ret_attrs_end);
         c.ret_type = .invalid;
@@ -1089,6 +1113,8 @@ const Checker = struct {
                 const note: diag.Note = .{ .span = c.nodeSpan(f.ret_type), .message = try std.fmt.allocPrint(c.gpa, "while instantiating return type for {s}", .{c.tree.tokenText(f.name_token)}) };
                 return c.badInstantiation(ty, .ret, c.nodeSpan(f.ret_type), note);
             }
+            const ret_note: diag.Note = .{ .span = c.nodeSpan(f.ret_type), .message = try std.fmt.allocPrint(c.gpa, "while instantiating return type for {s}", .{c.tree.tokenText(f.name_token)}) };
+            try c.limitArrayCount(ty, c.nodeSpan(f.ret_type), ret_note, true);
         }
         c.cur_fn = node;
         c.in_body = true;
@@ -1104,7 +1130,7 @@ const Checker = struct {
     // ---- types that may be instantiated ----
 
     /// What keeps a type from being the type of a variable, `let`, parameter or result.
-    const Bad = union(enum) {
+    pub const Bad = union(enum) {
         /// A runtime-sized array.
         runtime_array,
         /// A structure whose last member is a runtime-sized array.
@@ -1114,7 +1140,7 @@ const Checker = struct {
     };
 
     /// Whether `ty` is a runtime-sized array or a structure that ends in one (only the last member can be).
-    fn runtimeSized(c: *const Checker, ty: TypeId) bool {
+    pub fn runtimeSized(c: *const Checker, ty: TypeId) bool {
         switch (c.pool.get(ty)) {
             .array => |a| return a.count == null,
             .@"struct" => {
@@ -1126,7 +1152,7 @@ const Checker = struct {
     }
 
     /// Why `ty` cannot be the type of a variable or a result, or null when it can.
-    fn instantiation(c: *const Checker, ty: TypeId) ?Bad {
+    pub fn instantiation(c: *const Checker, ty: TypeId) ?Bad {
         return switch (c.pool.get(ty)) {
             .array => |a| if (a.count == null) .runtime_array else null,
             .@"struct" => if (c.runtimeSized(ty)) .{ .in_struct = ty } else null,
@@ -1135,12 +1161,90 @@ const Checker = struct {
         };
     }
 
-    const Instance = enum { local_var, local_let, param, ret };
+    /// The array counts Tint accepts in a type that is instantiated (a variable, `let`, `const` or parameter) outside a
+    /// storage buffer are below this.
+    pub const array_count_limit: u32 = 65536;
+
+    /// One structure on the way to an array with too many elements: the structure and the index of its member.
+    const StructStep = struct { ty: TypeId, member: usize };
+
+    /// The count of the first array in `ty` (the array before its element, members in order) that has `array_count_limit`
+    /// elements or more. `chain` receives the structures and members one goes through to reach it.
+    fn bigArray(c: *Checker, ty: TypeId, chain: *std.ArrayList(StructStep)) Allocator.Error!?u32 {
+        switch (c.pool.get(ty)) {
+            .array => |a| {
+                if (a.count) |n| if (n >= array_count_limit) return n;
+                return c.bigArray(a.elem, chain);
+            },
+            .@"struct" => {
+                for (c.pool.structInfo(ty).members, 0..) |m, i| {
+                    try chain.append(c.gpa, .{ .ty = ty, .member = i });
+                    if (try c.bigArray(m.type, chain)) |n| return n;
+                    _ = chain.pop();
+                }
+                return null;
+            },
+            else => return null,
+        }
+    }
+
+    /// Reports an array with too many elements in `ty`, which is instantiated where `note` says. A plain type is blamed at `at`
+    /// (the type as written, or the declaration when none is); inside a structure the blame is the member's type, with a note
+    /// for each structure member on the way. `only_struct` limits the check to a type that is a structure (Tint accepts a
+    /// function returning an array, however big, or an array of structures).
+    pub fn limitArrayCount(c: *Checker, ty: TypeId, at: source.Span, note: diag.Note, only_struct: bool) Error!void {
+        if (only_struct and c.pool.get(ty) != .@"struct") return;
+        var chain: std.ArrayList(StructStep) = .empty;
+        const n = (try c.bigArray(ty, &chain)) orelse return;
+        const message = try std.fmt.allocPrint(c.gpa, "array count ({d}) must be less than {d}", .{ n, array_count_limit });
+        var notes: std.ArrayList(diag.Note) = .empty;
+        var span = at;
+        var i = chain.items.len;
+        while (i > 0) {
+            i -= 1;
+            const info = c.pool.structInfo(chain.items[i].ty);
+            const member = c.tree.rangeAt(c.tree.data(info.node).rhs)[chain.items[i].member];
+            if (i + 1 == chain.items.len) span = c.nodeSpan(c.tree.data(member).lhs);
+            const name_token = c.tree.mainToken(member);
+            try notes.append(c.gpa, .{
+                .span = c.tree.tokens[name_token].span(),
+                .message = try std.fmt.allocPrint(c.gpa, "while analyzing structure member {s}.{s}", .{ info.name, c.tree.tokenText(name_token) }),
+            });
+        }
+        try notes.append(c.gpa, note);
+        c.failure = .{ .span = span, .message = message, .notes = notes.items };
+        return error.Failed;
+    }
+
+    /// The declaration of the `var` `node` from `var` to the end of its type or, without one, its name: what Tint's
+    /// "while instantiating" note underlines.
+    pub fn varDeclSpan(c: *const Checker, node: Index) source.Span {
+        const v = c.tree.extraData(ast.VarDecl, c.tree.data(node).lhs);
+        const first = c.tree.tokens[c.tree.mainToken(node)];
+        const last = c.tree.tokens[if (v.type != ast.none) c.endToken(v.type) else v.name_token];
+        return .{ .start = first.start, .len = last.start + last.len - first.start };
+    }
+
+    /// Checks the array counts of the type `ty` of the `var` `node`, which is not in a storage buffer.
+    pub fn varArrayCount(c: *Checker, node: Index, ty: TypeId) Error!void {
+        const v = c.tree.extraData(ast.VarDecl, c.tree.data(node).lhs);
+        const decl = c.varDeclSpan(node);
+        const note: diag.Note = .{ .span = decl, .message = try std.fmt.allocPrint(c.gpa, "while instantiating 'var' {s}", .{c.tree.tokenText(v.name_token)}) };
+        // Without a declared type Tint blames the declaration, `var` and the name.
+        try c.limitArrayCount(ty, if (v.type != ast.none) c.nodeSpan(v.type) else decl, note, false);
+    }
+
+    /// Where a type is instantiated, which decides the wording of the error.
+    pub const Instance = enum { local_var, private_var, local_let, param, ret };
 
     /// The error for a type `ty` that has an `instantiation` problem, used in `use`. `at` is where a plain type is blamed;
     /// a structure is blamed at the type of its runtime-sized member, with `note` saying where it was instantiated.
-    fn badInstantiation(c: *Checker, ty: TypeId, use: Instance, at: source.Span, note: diag.Note) Error {
-        const runtime_message = if (use == .local_var) "runtime-sized arrays cannot be used in the <function> address space" else "runtime-sized arrays must be used with an address space";
+    pub fn badInstantiation(c: *Checker, ty: TypeId, use: Instance, at: source.Span, note: diag.Note) Error {
+        const runtime_message = switch (use) {
+            .local_var => "runtime-sized arrays cannot be used in the <function> address space",
+            .private_var => "runtime-sized arrays cannot be used in the <private> address space",
+            else => "runtime-sized arrays must be used with an address space",
+        };
         switch (c.instantiation(ty).?) {
             .runtime_array => return c.failSpan(at, if (use == .ret) "function return type must be a constructible type" else runtime_message),
             .in_struct => {
@@ -1162,10 +1266,10 @@ const Checker = struct {
     // ---- statements ----
 
     /// The ways execution can leave a statement (the spec's behavior analysis) as a set of the bits below.
-    const behavior_next: u4 = 1;
-    const behavior_break: u4 = 2;
-    const behavior_continue: u4 = 4;
-    const behavior_return: u4 = 8;
+    pub const behavior_next: u4 = 1;
+    pub const behavior_break: u4 = 2;
+    pub const behavior_continue: u4 = 4;
+    pub const behavior_return: u4 = 8;
 
     /// The behavior of a statement by the spec's rules (`spec`), and by naga's, which assumes every loop can exit (`naga`).
     const Behavior = struct {
@@ -1283,14 +1387,14 @@ const Checker = struct {
     }
 
     /// The behavior of a loop whose body (with its exit test) behaves `before` and whose `continuing` behaves `after`.
-    fn loopBehavior(before: u4, after: u4) u4 {
+    pub fn loopBehavior(before: u4, after: u4) u4 {
         if (before == behavior_return) return behavior_return;
         if ((before | after) & behavior_break == 0) return (before | after) & ~(behavior_continue | behavior_next);
         return (before | after | behavior_next) & ~(behavior_break | behavior_continue);
     }
 
     /// The operator of a compound assignment token.
-    fn compoundOp(tag: lexer.Tag) builtins.BinaryOp {
+    pub fn compoundOp(tag: lexer.Tag) builtins.BinaryOp {
         return switch (tag) {
             .plus_eq => .add,
             .minus_eq => .sub,
@@ -1396,7 +1500,7 @@ const Checker = struct {
     }
 
     /// The pipeline stage of a function that is an entry point.
-    fn stageOf(c: *const Checker, f: ast.FnDecl) ?Stage {
+    pub fn stageOf(c: *const Checker, f: ast.FnDecl) ?Stage {
         for (c.tree.list(f.attrs_start, f.attrs_end)) |a| {
             if (c.tree.tag(a) != .attr) continue;
             if (std.meta.stringToEnum(Stage, c.tree.tokenText(c.tree.mainToken(a)))) |s| return s;
@@ -1405,11 +1509,26 @@ const Checker = struct {
     }
 
     /// The span from a function's `fn` to the end of its name, which is where Tint's call-chain notes point.
-    fn fnHeadSpan(c: *const Checker, fn_node: Index) source.Span {
+    pub fn fnHeadSpan(c: *const Checker, fn_node: Index) source.Span {
         const f = c.tree.extraData(ast.FnDecl, c.tree.data(fn_node).lhs);
         const first = c.tree.tokens[c.tree.mainToken(fn_node)];
         const name = c.tree.tokens[f.name_token];
         return .{ .start = first.start, .len = name.start + name.len - first.start };
+    }
+
+    /// Appends Tint's notes `called by function 'g'` ... `called by entry point 'main'` for the calls that lead from the entry
+    /// point `entry` to function `from`, which `parent` maps (each function reached to the one that first called it).
+    /// Nothing when `from` is the entry point itself.
+    pub fn callChain(c: *Checker, notes: *std.ArrayList(diag.Note), parent: std.AutoHashMapUnmanaged(Index, Index), entry: Index, from: Index) Allocator.Error!void {
+        var f = from;
+        if (f == entry) return;
+        while (true) {
+            const name = c.tree.tokenText(c.tree.extraData(ast.FnDecl, c.tree.data(f).lhs).name_token);
+            const kind = if (f == entry) "entry point" else "function";
+            try notes.append(c.gpa, .{ .span = c.fnHeadSpan(f), .message = try std.fmt.allocPrint(c.gpa, "called by {s} '{s}'", .{ kind, name }) });
+            if (f == entry) break;
+            f = parent.get(f).?;
+        }
     }
 
     /// Reports the first `discard` or fragment-only built-in that an entry point of another stage reaches, directly or
@@ -1436,14 +1555,7 @@ const Checker = struct {
             for (c.uses.items) |use| {
                 if (!parent.contains(use.function)) continue;
                 var notes: std.ArrayList(diag.Note) = .empty;
-                var f = use.function;
-                if (f != entry) while (true) {
-                    const name = c.tree.tokenText(c.tree.extraData(ast.FnDecl, c.tree.data(f).lhs).name_token);
-                    const kind = if (f == entry) "entry point" else "function";
-                    try notes.append(c.gpa, .{ .span = c.fnHeadSpan(f), .message = try std.fmt.allocPrint(c.gpa, "called by {s} '{s}'", .{ kind, name }) });
-                    if (f == entry) break;
-                    f = parent.get(f).?;
-                };
+                try c.callChain(&notes, parent, entry, use.function);
                 const message = switch (use.kind) {
                     .discard => try std.fmt.allocPrint(c.gpa, "discard statement cannot be used in {s} pipeline stage", .{@tagName(stage)}),
                     .fragment_builtin => try std.fmt.allocPrint(c.gpa, "built-in cannot be used by {s} pipeline stage", .{@tagName(stage)}),
@@ -1459,26 +1571,35 @@ const Checker = struct {
         for (c.res.order) |node| {
             c.module_scope = true;
             switch (c.tree.tag(node)) {
-                .struct_decl => try c.structDecl(node),
-                .var_decl => try c.variable(node),
+                .struct_decl => {
+                    try c.structDecl(node);
+                    try interface.structDecl(c, node);
+                },
+                .var_decl => {
+                    try c.variable(node);
+                    try interface.globalVar(c, node);
+                },
                 .const_decl => try c.valueDecl(node, "const"),
                 else => {
                     c.module_scope = false;
                     try c.function(node);
+                    try interface.function(c, node);
                 },
             }
+            if (c.size_gap) |gap| return c.failAt(gap.node, "array byte size (0x{x}) must not exceed 0x40000000 bytes", .{gap.bytes});
         }
         try c.stages();
+        try interface.finish(c);
     }
 };
 
 /// The address space `name` (the resolver only lets address space names through).
-fn spaceOf(name: []const u8) types.AddressSpace {
+pub fn spaceOf(name: []const u8) types.AddressSpace {
     return std.meta.stringToEnum(types.AddressSpace, name).?;
 }
 
 /// The access mode `name` (the resolver only lets access mode names through).
-fn accessOf(name: []const u8) types.Access {
+pub fn accessOf(name: []const u8) types.Access {
     return std.meta.stringToEnum(types.Access, name).?;
 }
 
@@ -1491,7 +1612,7 @@ pub fn check(gpa: Allocator, tree: ast.Ast, res: resolve.Resolution, literals: L
         error.OutOfMemory => return error.OutOfMemory,
         error.Failed => {},
     };
-    return .{ .pool = c.pool, .node_types = node_types, .values = c.values, .adjusted = c.adjusted, .diagnostic = c.failure };
+    return .{ .pool = c.pool, .node_types = node_types, .values = c.values, .adjusted = c.adjusted, .interface = if (c.failure == null) c.iface.result() else .{ .globals = &.{}, .entry_points = &.{} }, .diagnostic = c.failure };
 }
 
 const parser = @import("parser.zig");
@@ -1527,6 +1648,11 @@ test "an allocation failure at any point is reported and nothing leaks" {
         \\  let t = p * (*q).xyz + g.a - f32(i % 3u) + f32(!true) + f32(u32(-1i) >> 2u);
         \\  return t.x + (*q)[i] + f32(g.b[1].x);
         \\}
+        \\struct Io { @builtin(position) p: vec4f, @location(0) @interpolate(flat) i: u32, @location(1) c: vec2f }
+        \\@group(1) @binding(0) var<uniform> uu: array<vec4f, 2>;
+        \\@vertex fn vs(@location(0) a: vec2f, @builtin(vertex_index) vi: u32) -> Io { return Io(vec4f(a, uu[0].x, f(vi, mat3x3f())), vi, a); }
+        \\@fragment fn fs(v: Io) -> @location(0) vec4f { return vec4f(v.c, 0.0, f(v.i, mat3x3f())); }
+        \\@compute @workgroup_size(2, 1u) fn cs(@builtin(global_invocation_id) id: vec3u) { let r = f(id.x, mat3x3f()); }
     ;
     var parse_arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer parse_arena.deinit();
@@ -1815,7 +1941,7 @@ test "a stage error names the calls that lead from the entry point to it" {
     try std.testing.expectEqual(@as(usize, 0), direct.notes.len);
     _ = try checkTree(a, "fn k() { discard; } fn m() { k(); } @fragment fn fs() { m(); } @compute @workgroup_size(1) fn cs() { }");
     // Two entry points reach the same function: the first one to be wrong is reported.
-    const two = try failure(a, "fn k() { discard; } @fragment fn fs() { k(); } @vertex fn vs() { k(); }");
+    const two = try failure(a, "fn k() { discard; } @fragment fn fs() { k(); } @vertex fn vs() -> @builtin(position) vec4f { k(); return vec4f(); }");
     try std.testing.expectEqualStrings("discard statement cannot be used in vertex pipeline stage", two.message);
 }
 
@@ -1838,6 +1964,38 @@ test "a type with a runtime-sized array is blamed where the array is, with the u
     _ = try checkTree(a, "struct S { n: u32, b: array<u32> } @group(0) @binding(0) var<storage, read_write> s: S; fn f() { s.b[0] = s.n; let p = &s.b; }");
 }
 
+test "an array of 65536 elements or more is blamed where it is instantiated, with the notes Tint gives" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const struct_text = "struct A { a: array<f32, 70000> }\nstruct B { x: f32, y: A }\nvar<private> v: B;";
+    const d = try failure(a, struct_text);
+    try std.testing.expectEqualStrings("array count (70000) must be less than 65536", d.message);
+    try std.testing.expectEqualStrings("array<f32, 70000>", struct_text[d.span.start..][0..d.span.len]);
+    try std.testing.expectEqual(@as(usize, 3), d.notes.len);
+    try std.testing.expectEqualStrings("while analyzing structure member A.a", d.notes[0].message);
+    try std.testing.expectEqualStrings("while analyzing structure member B.y", d.notes[1].message);
+    try std.testing.expectEqualStrings("while instantiating 'var' v", d.notes[2].message);
+    try std.testing.expectEqualStrings("var<private> v: B", struct_text[d.notes[2].span.start..][0..d.notes[2].span.len]);
+    const plain_text = "fn f() { var a: array<array<f32, 65536>, 2>; }";
+    const plain = try failure(a, plain_text);
+    try std.testing.expectEqualStrings("array count (65536) must be less than 65536", plain.message);
+    try std.testing.expectEqualStrings("array<array<f32, 65536>, 2>", plain_text[plain.span.start..][0..plain.span.len]);
+    try std.testing.expectEqualStrings("while instantiating 'var' a", plain.notes[0].message);
+    try std.testing.expectEqualStrings("var a: array<array<f32, 65536>, 2>", plain_text[plain.notes[0].span.start..][0..plain.notes[0].span.len]);
+    const inferred = try failure(a, "fn f() { var x = array<f32, 65536>(); }");
+    try std.testing.expectEqualStrings("var x", "fn f() { var x = array<f32, 65536>(); }"[inferred.span.start..][0..inferred.span.len]);
+    const param = try failure(a, "fn f(p: array<f32, 65536>) {}");
+    try std.testing.expectEqualStrings("while instantiating parameter p", param.notes[0].message);
+    const ret = try failure(a, "struct A { a: array<f32, 65536> } fn f() -> A { return A(); }");
+    try std.testing.expectEqualStrings("while instantiating return type for f", ret.notes[1].message);
+    const module_const = try failure(a, "const k = array<f32, 65536>();");
+    try std.testing.expectEqualStrings("while instantiating 'const' k", module_const.notes[0].message);
+    try std.testing.expectEqualStrings("const k = array<f32, 65536>()", "const k = array<f32, 65536>();"[module_const.span.start..][0..module_const.span.len]);
+    // Below the limit, in a storage buffer, as a plain result type, or never instantiated, an array is fine.
+    _ = try checkTree(a, "struct S { a: array<f32, 70000> } @group(0) @binding(0) var<storage, read_write> s: S; var<private> p: array<f32, 65535>; fn f() -> array<f32, 65536> { return array<f32, 65536>(); } fn g() { let x = array<f32, 65536>()[0]; }");
+}
+
 test "break and continue are legal in loop bodies only, and loops that cannot exit are errors" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -1853,4 +2011,16 @@ test "break and continue are legal in loop bodies only, and loops that cannot ex
     // By the spec the loop never falls off the end, but naga's analysis cannot see that.
     const naga_only = try failure(a, "fn f() -> i32 { for (;;) { return 1; } }");
     try std.testing.expectEqualStrings("missing return at end of function", naga_only.message);
+}
+
+test "a var template argument that is a value, not a name, is refused" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const texts = [_][]const u8{ "var<private, 1> x: i32;", "var<1> x: i32;", "fn f() { var<1 + 1> x: i32; }" };
+    const words = [_][]const u8{ "access", "address space", "address space" };
+    for (texts, words) |text, word| {
+        const d = try failure(arena.allocator(), text);
+        const want = try std.fmt.allocPrint(arena.allocator(), "cannot use value of type 'abstract-int' as {s}", .{word});
+        try std.testing.expectEqualStrings(want, d.message);
+    }
 }

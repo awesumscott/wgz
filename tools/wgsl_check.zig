@@ -1,7 +1,7 @@
 //! `wgsl-check`: runs the WGSL front end over files and prints its diagnostics (`zig build wgsl-check -- file.wgsl...`).
 //!
 //! usage: wgsl_check <file.wgsl>...    prints `path: ok` for a clean file and the rendered diagnostics for the others;
-//!        exit 1 when any file has an error or cannot be read. It is the probe for any file, a consumer's shaders included.
+//!        exit 1 when any file has an error, lowers to IR the verifier rejects, or cannot be read. It is the probe for any file, a consumer's shaders included.
 const std = @import("std");
 const wgsl = @import("wgsl");
 
@@ -11,6 +11,13 @@ fn checkText(gpa: std.mem.Allocator, w: *std.Io.Writer, path: []const u8, text: 
     var result = try wgsl.compile(gpa, src);
     defer result.deinit();
     if (result.diagnostics.len == 0) {
+        // An accepted file must also lower to IR that satisfies the verifier; anything else is a front-end bug.
+        var scratch: std.heap.ArenaAllocator = .init(gpa);
+        defer scratch.deinit();
+        if (try wgsl.ir_verify.verify(scratch.allocator(), &result.module.?)) |violation| {
+            try w.print("{s}: IR violation: {f}\n", .{ path, violation });
+            return false;
+        }
         try w.print("{s}: ok\n", .{path});
         return true;
     }

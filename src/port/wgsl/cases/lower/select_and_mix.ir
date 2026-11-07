@@ -1,0 +1,38 @@
+fn#0 "pick"(c: bool, a: f32, b: f32) -> f32 {
+  %0 = param 0 : bool
+  %1 = param 1 : f32
+  %2 = param 2 : f32
+  %3 = select %0 ? %1 : %2 : f32
+  return %3
+}
+fn#1 "vpick"(c: bool, a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
+  %0 = param 0 : bool
+  %1 = param 1 : vec2<f32>
+  %2 = param 2 : vec2<f32>
+  %3 = splat %0 : vec2<bool>
+  %4 = select %3 ? %1 : %2 : vec2<f32>
+  return %4
+}
+fn#2 "vmix"(a: vec3<f32>, b: vec3<f32>, t: f32) -> vec3<f32> {
+  %0 = param 0 : vec3<f32>
+  %1 = param 1 : vec3<f32>
+  %2 = param 2 : f32
+  %3 = splat %2 : vec3<f32>
+  %4 = mix %0 %1 %3 : vec3<f32>
+  return %4
+}
+fn#3 "sw"(a: vec4<f32>) -> vec3<f32> {
+  %0 = param 0 : vec4<f32>
+  %1 = swizzle %0 .zyx : vec3<f32>
+  return %1
+}
+fn#4 "vs"(v: vec2<f32>, s: f32) -> vec2<f32> {
+  %0 = param 0 : vec2<f32>
+  %1 = param 1 : f32
+  %2 = splat %1 : vec2<f32>
+  %3 = mul %0 %2 : vec2<f32>
+  %4 = splat %1 : vec2<f32>
+  %5 = div %4 %0 : vec2<f32>
+  %6 = sub %3 %5 : vec2<f32>
+  return %6
+}

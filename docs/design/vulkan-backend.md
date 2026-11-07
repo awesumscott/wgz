@@ -157,7 +157,7 @@ Probes: a raw Vulkan program (translate-c'd `vulkan_core.h`, loader opened at ru
 
 ### Adapter reporting
 
-- Accepted physical devices: `apiVersion` ≥ 1.3, a queue family with `GRAPHICS|COMPUTE`, and the features `independentBlend`, `fragmentStoresAndAtomics`, `fullDrawIndexUint32` and `depthBiasClamp`. The device also enables `samplerAnisotropy` and `VK_KHR_swapchain` when present.
+- Accepted physical devices: `apiVersion` ≥ 1.3, a queue family with `GRAPHICS|COMPUTE`, and the features `independentBlend`, `fragmentStoresAndAtomics`, `fullDrawIndexUint32` and `depthBiasClamp`. The device enables the features the SPIR-V from the WGSL front end relies on (`wgsl-front-end.md`, "IR"), and the adapter is refused without them: `robustBufferAccess` and `robustImageAccess` (buffer and texel accesses are the only ones lowering leaves unclamped), `uniformBufferStandardLayout` (a `mat2x2` in a uniform buffer has a column stride of 8, which std140 cannot express), `shaderDemoteToHelperInvocation` (`discard` continues as a helper invocation) and `shaderZeroInitializeWorkgroupMemory` (workgroup variables start as zero). The device also enables `samplerAnisotropy` and `VK_KHR_swapchain` when present.
 - `requestAdapter`:
   - Backend: `backendType` must be `Undefined` or `Vulkan`; anything else gets `Unavailable`.
   - Fallback: `forceFallbackAdapter` takes only `PHYSICAL_DEVICE_TYPE_CPU` (lavapipe). With none, the status is `Unavailable`. Windows has no CPU Vulkan device, while wgpu-native picks WARP there, which affects one test (slice a1).

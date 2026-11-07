@@ -1,0 +1,30 @@
+struct S size 8 align 4 { n: u32 @0, data: array<f32> @4, }
+global @0 "st" storage read_write group(0) binding(0) : S
+global @1 "counter" private read_write : array<i32, 3> = splat(0i x 3)
+fn#0 "f"() -> u32 {
+  local $0 "x" : i32
+  %0 = const 1i : i32
+  %1 = local_ptr $0 "x" : ptr<function, i32, read_write>
+  store %1 %0
+  %3 = global_ptr @1 "counter" : ptr<private, array<i32, 3>, read_write>
+  %4 = local_ptr $0 "x" : ptr<function, i32, read_write>
+  %5 = const 7i : i32
+  store %4 %5
+  %7 = local_ptr $0 "x" : ptr<function, i32, read_write>
+  %8 = global_ptr @0 "st" : ptr<storage, S, read_write>
+  %9 = access_const %8 [1] : ptr<storage, array<f32>, read_write>
+  %10 = arrayLength %9 : u32
+  %11 = global_ptr @0 "st" : ptr<storage, S, read_write>
+  %12 = access_const %11 [1] : ptr<storage, array<f32>, read_write>
+  %13 = access_const %12 [0] : ptr<storage, f32, read_write>
+  %14 = load %7 : i32
+  %15 = access_const %3 [0] : ptr<private, i32, read_write>
+  %16 = load %15 : i32
+  %17 = add %14 %16 : i32
+  %18 = convert %17 : f32
+  store %13 %18
+  %20 = global_ptr @0 "st" : ptr<storage, S, read_write>
+  %21 = access_const %20 [0] : ptr<storage, u32, read_write>
+  store %21 %10
+  return %10
+}

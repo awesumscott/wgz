@@ -22,6 +22,15 @@ Disagreements already measured (Chromium 1243 / Chrome 153, wgpu-native v29.0.1.
 | `for (;;) { }`, `for (;;) { discard; }` (a `for` with no way out) | reject (`for-loop does not exit`) | accept | reject |
 | `fn f() -> i32 { for (;;) { return 1; } }`, and a function whose result relies on such a loop never exiting | accept (its behavior is {Return}) | reject (not all paths return) | reject, `missing return at end of function` |
 | `x /= 0` and `x %= 0u` (compound assignment, variable numerator) | reject | accept | reject, `integer division by zero is invalid` |
+| In `uniform`, a struct or array member not at a multiple of 16, or a member within 16 bytes (rounded size) after a struct member | accept | reject | reject, `uniform storage requires that the offset of struct member …` (ours) |
+| Integral vertex output without `@interpolate(flat)`; `@location` in a compute shader | reject | accept | reject, Tint's messages |
+| `var<storage, read_write>`, a writable storage texture, or `var<workgroup>` used by a stage that may not (vertex; vertex; vertex and fragment) | reject | accept | reject, Tint's messages with the call chain as notes |
+| `@workgroup_size` with mixed `i32`/`u32` arguments, or on a function that is not an entry point | reject | accept | reject, Tint's messages |
+| `@workgroup_size` component above 16384 | accept | reject | reject, `'@workgroup_size' argument must be at most 16384` |
+| An array or struct above 1 GiB (Tint's limit is `0xffffffff` bytes) | accept | reject | reject, `array byte size (0x…) must not exceed 0x40000000 bytes` |
+| `@builtin(frag_depth, greater)`, `@builtin(workgroup_index)`, 16-bit norm storage texel formats (`r16unorm`, …) | accept | reject | reject, messages ours |
+| A constant abstract value that does not fit `i32`/`f32` once it must be concrete at run time: `array(1, 3000000000)[i]`, `3000000000 << c` | reject | accept | reject, `value 3000000000 cannot be represented as 'i32'` |
+| An array of 65536 elements or more in a `var` outside `storage`, a `let`, `const` or parameter (also inside a struct) | reject (`array count (N) must be less than 65536`) | accept | reject |
 
 ## Inventory (first scope)
 
@@ -41,7 +50,7 @@ Some shaders are assembled at comptime with `++` and `comptimePrint` (A2's prelu
 - Builtins (`@builtin`): `position` (vertex out, fragment in), `vertex_index`, `instance_index`, `global_invocation_id`, `frag_depth` and `sample_mask` (fragment out, guitar-tutor).
 - Built-in functions: `abs atan2 clamp cos cosh cross dot exp floor fract fwidth inverseSqrt length log max min mix normalize pow reflect round select sin smoothstep sqrt step`, `arrayLength(&g)` (the only `&` in the corpus), `textureSample`, `textureSampleLevel`, `textureLoad`, `textureStore`, `textureDimensions`, and value conversions `f32()`, `u32()`, `i32()`, `vec2i()`.
 - Operators: arithmetic, `%` and the bitwise `& | ~ << >>` on u32, comparisons, `&& || !`, unary `-`, `+= *= |= &=`, `i++`.
-- Statements: `let`, `var` with and without initializer, assignment, `if`/`else if`/`else`, `for (var i …; cond; i++ | j = j + 1u)`, `break`, `continue`, `return`, `discard`. No `switch`, `loop`, `while`, `continuing`, call statements, `_ =`, user pointers, atomics, workgroup variables or barriers.
+- Statements: `let`, `var` with and without initializer, assignment, `if`/`else if`/`else`, `for (var i …; cond; i++ | j = j + 1u)`, `break`, `continue`, `return`, `discard`. No `switch`, `loop`, `while`, `continuing`, call statements, `_ =`, user pointers, atomics or barriers; `var<workgroup>` is accepted though no consumer uses it.
 
 A construct is in scope together with all of its type variants: if `vec2f + vec2f` is in, `vecN<T> + vecN<T>` is in for every `T` and `N`, and the `vec3<f32>` template spelling comes along with the alias. Anything else is extended on demand. Each extension adds its cases and an inventory line.
 
@@ -65,7 +74,7 @@ All under `src/port/wgsl/`:
 - `builtins.zig`: one table of overloads for built-in functions, operators and constructors (`T`, `vecN<T>`, `S` type-parameter patterns), with a const-eval hook per entry and stage restrictions (fragment-only, uniformity-required). Overload resolution follows the spec's, abstract arguments included.
 - `check.zig`: types every expression (side table: node → TypeId, plus a Value for const ones) and applies the load rule. Validates statements, declarations, attributes and entry points (rules listed under the slices), and resource bindings, which must be unique per entry point, transitively through calls.
 - `uniformity.zig`: the spec's uniformity analysis over the typed AST, implemented to the letter: a per-function graph, the CF/value/param tags, function tags and call-site tagging. It runs on the AST rather than the IR because the spec's rules are written against syntax (`&&`, `for`, `continuing`) and because the notes must point at source. Its result feeds diagnostics only; SPIR-V needs nothing from it.
-- `ir.zig`, `lower.zig`, `ir_print.zig`, `ir_verify.zig`: the IR (below), lowering from the typed AST, a deterministic text dump for golden tests, and a verifier the lowering tests run after every lowering.
+- `ir.zig`, `lower.zig`, `ir_print.zig`, `ir_verify.zig`: the IR (below), lowering from the typed tree, a deterministic text dump, and a verifier that every lowering test, the case runner and the no-crash loops run after lowering. `golden.zig` holds the dump comparison and the extraction of wgz's own shaders for the golden tests.
 
 Memory: `compile` creates one arena from the caller's allocator. Tokens, AST, side tables, IR and diagnostics all live in it, and `Result.deinit` frees it. Cross-references are `u32` indices, never pointers, so arrays can grow. The source is borrowed and must outlive the `Result` (diagnostics and IR spans index into it).
 
@@ -75,7 +84,7 @@ Memory: `compile` creates one arena from the caller's allocator. Tokens, AST, si
 pub const Source = struct { path: []const u8, text: []const u8 };
 pub const Options = struct { features: FeatureSet = .{} }; // device features that gate WGSL (shader_f16, texture_formats_tier1 texel formats); empty until a case needs one
 pub const Result = struct {
-    module: ?ir.Module,          // null iff any error
+    module: ?ir.Module,          // null iff any error (or `compileThrough` stopped before `Phase.lower`)
     diagnostics: []const Diagnostic,
     pub fn deinit(self: *Result) void;
     pub fn render(self: Result, w: *std.Io.Writer, src: Source) !void;
@@ -116,30 +125,43 @@ Not front-end work: pipeline-creation checks (layout against shader, vertex-to-f
 
 ## IR
 
-The IR is shaped so that emitting SPIR-V is a linear walk: every type is concrete, every name is resolved, every conversion and load is explicit, and evaluation order is the order of instructions.
+The IR is shaped so that emitting SPIR-V is a linear walk: every type is concrete, every name is resolved, every conversion and load is explicit, and evaluation order is the order of instructions. `ir.zig` has the definitions, each documented; `ir_verify.zig` lists what it checks, which is what the emitter may assume.
 
-- `Module`:
-  - `types`: the pool, abstract types removed.
-  - `constants: []Value`.
-  - `globals: []Global { name, space, access, type, binding: ?{ group, binding }, init: ?ConstId, span }`.
-  - `functions: []Function { name, params: []{ name, type, span }, result: ?TypeId, locals: []{ name, type, init: ?ConstId }, body: Block, span }`.
-  - `entry_points`.
-- `EntryPoint { name, stage, function, workgroup_size: ?[3]u32, inputs: []Io, outputs: []Io, resources: []GlobalId }`:
-  - `Io { source: { param or result, member: ?u32 }, type, kind: builtin(Builtin) | location{ n, interpolation: { type, sampling } }, invariant }`.
-  - `resources` are the globals statically used, transitively through calls; that is the reflection for pipeline validation and `layout: auto`.
-  - The function keeps its WGSL parameters and result. The emitter writes the wrapper that loads Input variables, calls the function and stores Output variables.
-- `Block = []InstId`. Each `Inst` has `span` and `type: ?TypeId`.
-  - Values: `constant`, `param`, `global_ptr`, `local_ptr`, `load(ptr)`, `access(base, index)` and `access_const(base, u32)`; on a pointer these yield a pointer (OpAccessChain), on a value a value. A dynamic index into a value array is marked so the emitter spills it to a Function variable. Also `swizzle(base, comps, n)`, `splat`, `compose(type, args)`, `convert(scalar_kind, arg)`, `unary`, `binary` (no `&&`/`||`), `select`, `builtin(Fn, args)` (math functions and `arrayLength`), texture ops (`sample { level: auto|lod|bias|grad, offset }`, `load_texel`, `store_texel`, `dimensions`) and `call(FuncId, args)`.
-  - Control: `store(ptr, value)`, `if(cond, then: Block, else: Block)`, `loop(body: Block, continuing: Block, break_if: ?InstId)`, `break`, `continue`, `return(?value)`, `discard`. `switch` and barriers are added on demand.
+- `Module { types, constants: []Const, globals, functions, entry_points }`. `types` is the checker's pool: it still holds abstract, reference and unused types, but nothing in the module refers to one. Struct layout (`offset`, `align_`, `size`) and `Pool.sizeOf` are there for the reflection. `Const { type, value }`, equal scalars shared; a matrix is a composite of columns and `splat` stands for equal elements.
+- `Global { name, space, access, type (store type), binding: ?{ group, binding }, init: ?ConstId, span }`. A `private` variable always has `init` (the zero value when the source gives none); `workgroup` ones have none and the emitter zero-initializes them.
+- `Function { name, params, result: ?TypeId, locals, insts, body: Block, span }`, in dependency order: a function only calls smaller ids, entry points included in the list and never called. Instructions are per function (`InstId` indexes `insts`); a `Block` is a slice of ids, and every instruction is in exactly one block. Locals are function-wide (`Local { name, type, span }`); a `var` declaration is a `store` at its declaration point, so a declaration inside a loop re-initializes. There is no `Local.init`.
+- `EntryPoint { name, stage, function, workgroup_size: ?[3]u32, inputs, outputs, resources: []GlobalId }`, `Io` as `interface.Io` (`param == null` is the result, `member` when the parameter or result is a struct, `kind: builtin | location { n, interpolation }`, `invariant`). `resources` are exactly the bound globals the call tree's `global_ptr`s name, in increasing id (the verifier checks the equality). The function keeps its WGSL parameters and result; the emitter writes the wrapper that loads the input variables, calls the function and stores the output variables.
+- Reflection (`WgzShaderReflection`, see `vulkan-backend.md`, "Shaders") needs nothing beyond the module: the resource kind is `Global.space`/`access`/`type` (`uniform` is a uniform buffer; `storage` with `read` or `read_write` a read-only or plain storage buffer; a `sampler` handle; `texture_sampled`/`texture_storage` handles with sample type, format and access in the type), `min_binding_size` is `types.sizeOf(Global.type)`, the IO scalar and component count come from `Io.type`, the interpolation from `Io.kind`.
+- Values: `constant`, `param` (one per parameter, first in the body), `global_ptr`, `local_ptr`, `load`, `access` (dynamic index) and `access_const` (constant index, struct member, vector component), `swizzle`, `splat`, `compose`, `convert`, `unary`, `binary`, `select`, `builtin`, `sample`, `load_texel`, `dimensions`, `call`. A pointer-typed instruction is `ptr<space, store, access>`: a variable's address, or the address of a part of one. `access` and `access_const` on a pointer give a pointer (OpAccessChain), on a value a value.
+  - `access` on an array or matrix **value** carries `spill = true`: the emitter stores the value to a function variable and indexes that. A vector value is indexed in place (OpVectorExtractDynamic).
+  - A scalar meeting a vector is `splat` by lowering (all operators, `select`'s condition, `mix`'s weight), so `binary` operands share one type, except the matrix products (`mat * vec`, `vec * mat`, `mat * mat`, `mat * scalar`, `scalar * mat`), whose operand types decide the instruction, and shifts, whose amount is `u32`.
+  - `convert` goes between scalar kinds of one shape; an identity conversion is never emitted. Matrices are `f32`, so a matrix conversion is the identity.
+  - `compose` builds a vector from scalars and vectors (components flattened), a matrix from its column vectors (lowering composes scalar arguments into columns first), an array from elements, a struct from members. A constant composite is a `constant`, not a `compose`.
+  - `select` takes a bool vector condition when the values are vectors. `builtin` is the math functions, `dot`/`cross`/`length`/`normalize`/`reflect` and `arrayLength`; its arguments all have one type. `arrayLength`'s argument is a pointer to a runtime-sized `storage` array, either a global or a member of a global struct.
+  - Texture operations take texture and sampler **values**, a `load` of the handle global. `sample { texture, sampler, coords, level: auto | lod, offset: ?ConstId }`; `load_texel { texture, coords, level }` (`level` null for storage textures); `store_texel`; `dimensions { texture, level }`. Bias and gradient levels are added with their built-ins.
+- Control: `store`, `if_ { cond, then, else_ }`, `loop { body, continuing }`, `break_`, `continue_`, `return_`, `discard`; `switch`, `break if` and barriers are added on demand. The loop exit test of a `for` is an `if` at the start of the body, and `continue_` runs `continuing`. A terminator (`break`, `continue`, `return`) is the last instruction of its block; lowering drops the unreachable statements after one. A function without a result ends with `return`; a function with a result may end without a terminator after an `if` whose arms all return, or a loop that never exits, and the emitter closes it with OpUnreachable.
+  - `discard` is not a terminator: WGSL demotes the invocation to a helper (execution continues, writes have no effect), which is OpDemoteToHelperInvocationEXT (SPV_EXT_demote_to_helper_invocation; Vulkan 1.3 core `shaderDemoteToHelperInvocation`). Statements after it are lowered. Only fragment entry points reach one, an implicit-level `sample` or `fwidth`.
+- Run-time guarantees are in the IR, built from existing instructions, so the emitter adds none and the verifier checks them:
+  - A dynamic index into a fixed-size array, vector or matrix is `min(u32(index), count - 1)`, unless the base is a pointer into `uniform` or `storage` memory, where `robustBufferAccess` applies (as it does to runtime-sized arrays and to `textureLoad`, with `robustImageAccess`). A value indexed this way is spilled after the clamp.
+  - An integer `/` or `%` divides by `select(divisor == 0 || (lhs == INT_MIN && divisor == -1), 1, divisor)`, so `x / 0` is `x` and `x % 0` is 0; a constant divisor that cannot be 0 or -1 skips the guard.
+  - A runtime shift amount is `amount & 31`.
+  - A float to integer conversion is `select(x >= limit, MAX, convert(clamp(select(x == x, x, 0), lo, hi)))` with `hi` the largest float below the limit, so NaN is 0 and out-of-range values saturate.
+- Emitter notes:
+  - `mat + mat` and `mat - mat` are not one SPIR-V instruction (OpFAdd/OpFSub need vectors): the emitter does them column by column.
+  - `sample_mask` is a `u32` in WGSL and an array of one `u32` in SPIR-V.
+  - Every buffer type (`uniform` and `storage` globals of any type, not only a bare runtime array) needs a Block-decorated struct wrapper in SPIR-V, unless it already is a struct.
+  - A `workgroup` global is always zero-initialized by the emitter (an OpConstantNull initializer; `shaderZeroInitializeWorkgroupMemory`).
+  - Intern SPIR-V types lazily from the types that instructions and globals reach. `Module.types` keeps the checker's pool (abstract, reference and unused types included), so never iterate it.
 - Lowering:
-  - `let` names an existing instruction and emits nothing.
-  - Module `const` is inlined as constants.
-  - `for` becomes `loop { if (!cond) { break } body } continuing { update }`.
-  - `a && b` becomes a bool local and an `if` that stores `b` into it, then a load. `||` is the same with the condition inverted.
-  - `x op= y` and `x++` evaluate the left-hand pointer once, then `load`/`binary`/`store`.
+  - `let` names an existing instruction and emits nothing. Module and function `const` are inlined as constants, and so is any constant subexpression.
+  - `for` becomes `init; loop { if (!cond) { break } body } continuing { update }`.
+  - `a && b` stores `a` in a bool local and runs `if (a) { store b }`, then loads the local. `||` is the same with the condition inverted.
+  - `x op= y` and `x++` evaluate the left-hand pointer once, then `load`/`binary`/`store`. An assignment evaluates its left side before its right.
   - Single-component assignment is a `store` through `access_const` on the vector pointer.
-  - Abstract operands are concretized at their use site.
-  - `var o: S;` gets a zero-value constant initializer.
+  - Abstract operands are concretized at their use site (the checker's `adjusted` table), and a constant is always one `constant` instruction of its consumer's type.
+  - `var o: S;` is `store(local_ptr, zero constant)`.
+  - `EntryPoint.resources` is computed from the instructions of the call tree, so it is exact: a resource named only in code after a `return` is not one.
+  - Statements after a terminator are dropped. Nested blocks are flattened (locals are function-wide, a `let` is an instruction).
 
 ## Oracle and conformance cases
 
@@ -233,10 +255,39 @@ Each slice lands with its unit tests and cases, `zig build test`, `check-style` 
    - entry points: stage attributes, `@workgroup_size` required on compute and in range, IO types, builtin type, direction and stage, locations unique per direction, `flat` required on integers, struct IO flattening;
    - resource bindings unique per entry point.
    Cases: `cases/interface`. Acceptance: `wgsl-check` clean on guitar-tutor's files and on A2's shaders composed by hand (morph.wgsl + the layer text, with `hillshade.wgsl_math`, `mesh.wgsl_inputs` and a `TEAR_K` const spliced in where the Zig `++` puts them). Depends on 7.
+   Decisions later slices rely on:
+   - `interface.zig` holds the rules; `check.zig` calls its hooks as it reaches each module-scope declaration (struct, `var`, function after its body) and `finish` after the last, so errors come in Tint's order. `Checked.interface` is `{ globals, entry_points }`, both in source order, and empty when there is a diagnostic. `Phase.interface` is the whole pipeline now (`compile` runs it).
+   - `Global { node, space, access, type (store type), binding: ?{ group, binding } }` for every module-scope `var`; `binding` is set exactly for uniform, storage and handle variables. `handle` is not a name a program can write (`var<handle>` is an unresolved address space).
+   - `EntryPoint { function (the fn_decl node), stage, workgroup_size: ?[3]u32, inputs, outputs, used, resources }`. `used` is every module-scope `var` node the function or its callees refer to (also unused branches, and private and workgroup variables); `resources` is the bound subset; both in declaration order, not Tint's order of first use. `workgroup_size` is set exactly for compute, missing components 1.
+   - `Io { param: ?u32, member: ?u32, type, kind: builtin(Builtin) | location{ n, interpolation }, invariant }`: one per parameter or struct member in order, `param == null` is the result, `member` is set when the parameter or result is a struct. `interpolation` is resolved (`perspective, center` for floats, `flat, first` for integers, `flat` alone gives `first`) for every location, and only matters for vertex outputs and fragment inputs. Builtins are the twelve of `interface.Builtin`; the extension-only ones and `workgroup_index` are errors.
+   - Struct layout lives in the type pool: `Member { offset, align_, size }`, `StructInfo { align_, size }`, set when the struct is declared with `@align` and `@size` applied; `Pool.alignOf`, `sizeOf` and `stride` give the rest, a runtime-sized array counting one element (the minimum binding size). Sizes are `u64`; arrays and structs are at most 1 GiB.
+   - `@group`, `@binding`, `@location`, `@align`, `@size` arguments are read from `Checked.values` (an abstract integer is converted to `i32` first); `@workgroup_size` arguments likewise, and the grid is Tint's: each component at least 1, the product at most `0xffffffff`.
+   - `@builtin(frag_depth, greater|less)` parses (the mode is the attribute's second argument) and is refused in the interface, so no mode reaches lowering; every attribute that is valid but unsupported (`@must_use`, `@subgroup_size`) is an `unsupported` error and `blend_src`, `id` and `input_attachment_index` are invalid where they appear.
+   - Storage buffers are only held to the Tint layout rules; `uniform` also to naga's (array stride a multiple of 16, a struct or array member at a multiple of 16, 16 bytes of rounded size after a struct member), reported at the `var`.
+   - Tint's `array count (N) must be less than 65536` is checked in slice 9 (`Checker.limitArrayCount`), where a type is instantiated.
 9. **Uniformity.** `uniformity`. The spec algorithm, with Tint's error and its note chain (the control-flow note, then the source of non-uniformity). Covers derivatives (`fwidth`, implicit-lod `textureSample`), non-uniform parameters, return values and pointer writes through calls, the effect of `discard` (none), and loops with `break`/`continue`. Cases: `cases/uniformity`, each carrying `// naga: accept` where naga is weaker. Depends on 8.
+   Decisions later slices rely on:
+   - `wgsl.Phase.uniformity` is the whole pipeline now (`compile` runs it). `uniformity.analyze(arena, tree, resolution, &checked)` returns the first failure or null and runs only on a module that checked clean; nothing else reads its graph.
+   - The spec's two phases per function, callees first (`resolution.order`), over a graph of `u32` nodes: tags are kept per function (call site, parameter, parameter return, function). Every function is analysed, also one no entry point reaches.
+   - Not implemented, because nothing can reach it: pointer parameters and results (`ptr<...>` in a type position is `unsupported`, so there are no `param_i_contents` nodes or pointer parameter tags), barriers, subgroup and quad built-ins, `diagnostic` filters (severities other than `error` and the potential-trigger-sets), `switch`, `while`, `loop`. A pointer-typed `let` is desugared as the spec says: its initializer's view and index values are captured where the `let` is.
+   - Only `fwidth` and `textureSample` need uniform control flow and return non-uniform values; `textureLoad` of a `read_write` storage texture returns a non-uniform value; `textureSampleLevel`, `textureDimensions`, the other loads and every other built-in just pass their arguments to their result. `discard` changes nothing. Handle, uniform and read-only storage variables are uniform; private, workgroup and `read_write` storage variables read non-uniform; only `workgroup_id` and `num_workgroups` among entry point inputs are uniform, and a struct parameter is uniform only if all its inputs are.
+   - `for` is analysed as its desugaring (`loop { if !cond { break; } body continuing { update } }`) by the spec's rules; the loop's variable heads, `break` and `continue` values are joined as the spec's value-analysis table says, including `Vout(s2)` after a loop whose body breaks.
+   - A control-flow construct (`if`, the `for` exit test, `&&`, `||`) gets a node of its own in front of the value it depends on, labelled with the construct's span; that label and the source's label are what the notes show.
+   - Tint's error is reproduced (measured over thousands of generated programs, all agreeing in verdict, position and message, and in the whole note chain but for a handful where several paths lead to the source): at the built-in's call; `called by 'g' from 'f'` / `called indirectly by 'h' from 'f'` when the requirement is a callee's; then `control flow depends on possibly non-uniform value` at the control-flow construct nearest the source, then the source (`builtin 'p' of 'fs'`, `user-defined input`, `parameter 'i' of 'fs'` for a struct, `return value of 'g'`, `reading from module-scope private variable 'pv'`, `reading from read_write storage buffer 'rw'`, `reading from 'p'` through a pointer `let`). For a requirement on a parameter the callee's control-flow note and `parameter 'v' of 'g'` (at the declaration) come first, then `possibly non-uniform value passed here` at the argument, then the argument's source (a parameter of the caller shows at its use).
+   - Tint's choice among several faults is the last requirement in the function (the graph is explored depth first, most recently added edge first); a call-site requirement of a callee is named by the first requirement in source order that reaches the callee's start; a call adds its parameter requirements before its call-site requirement. The ordering was fitted to Tint on the generated programs and is not in the spec.
+   - Unit tests compare whole chains (`uniformity_tests.zig`, each verified against Tint); the cases compare position and first line. The no-crash loop runs the analysis on every module that checks clean.
 10. **IR and lowering.** `ir`, `lower`, `ir_print`, `ir_verify`. Tests:
     - golden IR dumps for wgz's own shaders and one synthetic file per lowering rule (for, `&&`/`||`, compound and increment, swizzle store, zero-init, dynamic value-array index, struct IO flattening, transitive `resources`);
-    - `ir_verify` (every type concrete, every instruction defined before use, blocks well formed) passes on every accept case.
+    - `ir_verify` (every type concrete, every instruction defined before use, blocks well formed, the emitter's invariants) passes on every accept case of every phase directory and on the consumers' shaders, and the no-crash loops lower and verify every mutant that compiles.
     `compile` now returns a `Module`. Depends on 8 (independent of 9).
+    Decisions the emitter relies on (the IR section has the shapes):
+    - `wgsl.Phase.lower` is the whole pipeline; `Result.module` is set exactly when `compile` found no error. `lower.lower(gpa, tree, res, checked)` consumes the checker's tables (it adds to the type pool), so it is called once per check.
+    - Goldens: `src/port/wgsl/golden/<name>.ir` for each file of `golden.sources` (wgz's Zig sources and `web/demo/demo.wgsl`, one `=== shader N ===` section per shader), and `cases/lower/<name>.ir` beside each synthetic lowering case (accept cases, judged by the full pipeline; the generated `cases.zig` carries the golden as `Case.ir`). `golden_tests.zig` compares and never writes; `zig build wgsl-golden` rewrites every golden, like `acid-baseline` for the acid references. Review the diff, then commit.
+    - Spans are not in the dump, instruction ids are function-local, and statements take an id without printing it.
+    - `wgsl-check` also runs the verifier on files that compile.
+    - `ir_interp_tests.zig` is a reference interpreter (no textures) that gives instructions their SPIR-V meaning and traps where SPIR-V is undefined. `// global`, `// run` and `// trap` lines in a `cases/lower` header (grammar in the file) run functions on given inputs and compare results and module-scope variables, which pins semantics the verifier cannot: operand order, matrix fill order, compound operators, short-circuit order, evaluation order, and every guard above.
+    - `var<workgroup>` stays supported: no consumer shader uses it, but slice 8 verified its rules against both oracles in nine cases, and lowering it needs only the zero initializer. Barriers and atomics remain out of scope.
+    - The checker was tightened where lowering found a hole: a constant abstract value indexed at run time (`array(1, 2)[i]`) and an abstract left operand shifted by a run-time amount (`1 << c`) are concretized there, with the `i32`/`f32` range error, instead of leaving a non-constant abstract expression for lowering to meet.
+    - Deviations from the first IR sketch: `Local.init` is gone (a `var` declaration is a `store`, so declarations in loops re-initialize), instructions are per function, `loop` has no `break_if` and `sample` no bias or gradient levels until the checker accepts them, and `Global.init` is set for every `private` variable.
 
 The SPIR-V emitter (01M6SAAWM) can start against slice 10's IR while slice 9 is in progress.

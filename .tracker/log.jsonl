@@ -216,3 +216,57 @@
 {"op":"setState","id":"01M6SBJ8QJ60GK42FJ61WZH042","state":"leased","holder":"wgsl-slice8-worktree","ts":1794077000011}
 {"op":"setState","id":"01M6SD38M8WYV84F9T2CB7Z8HZ","state":"done","ts":1794079794826}
 {"op":"setState","id":"01M6SABBYCNVAJJVKAQR51K671","state":"leased","holder":"vulkan-d-worktree","ts":1794079794884}
+{"op":"setState","id":"01M6SBJ8QJ60GK42FJ61WZH042","state":"done","ts":1794080203125}
+{"op":"setState","id":"01M6SBJEQBSXWM6AQKYX4QGX41","state":"leased","holder":"wgsl-slice9-worktree","ts":1794080203146}
+{"op":"setState","id":"01M6SBJERB137JYPV16A74G190","state":"leased","holder":"wgsl-slice10-worktree","ts":1794080203167}
+{"op":"appendBody","id":"01M6SBJEQBSXWM6AQKYX4QGX41","text":"2026-11-07, from slice 8 (c0bfabe): Tint's `array count (N) must be less than 65536` for arrays outside storage buffers is unchecked (naga accepts), so the front end accepts what Tint rejects, breaking the acceptance rule. Fix it in this slice (probe Tint's blame position).","ts":1794080203187}
+{"op":"setState","id":"01M6SBJEQBSXWM6AQKYX4QGX41","state":"done","ts":1794083469286}
+{"op":"setState","id":"01M6SBJERB137JYPV16A74G190","state":"done","ts":1794084290289}
+{"op":"setState","id":"01M6SAAPMR823QJD1BNYSS54RB","state":"done","ts":1794084290311}
+{"op":"setDocPath","doc_id":"spirv-emitter","path":"docs/design/spirv-emitter.md","ts":1794084469339}
+{"op":"add","id":"01M6VW929NJJCBWWAFS4X70E0T","title":"Emitter slice 1: SPIRV-Tools built from source (spirv-val, spirv-dis) as a pinned lazy source dependency","body":"Slice 1 of docs/design/spirv-emitter.md. Waits on the ruling about running upstream's python3 table generators at build time.","tags":[],"short":"01M6VW929","ts":1794084473141}
+{"op":"in","task":"01M6VW929NJJCBWWAFS4X70E0T","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":41,"ts":1794084473149}
+{"op":"docref","id":"01M6VW929NJJCBWWAFS4X70E0T","doc_id":"spirv-emitter","section_id":"Validating the output","ts":1794084473154}
+{"op":"add","id":"01M6VW95HFW410ZVMHNS6NRJX6","title":"Emitter slice 2: binary builder, module skeleton, types/layout/constants/globals/decorations, memory ops, calls, entry-point wrappers","body":"Slice 2 of docs/design/spirv-emitter.md. Validates through wgpu-native's naga SPIR-V front end until slice 1 provides spirv-val (the doc's fallback); adds spirv-val checks once slice 1 lands.","tags":[],"short":"01M6VW95H","ts":1794084476463}
+{"op":"in","task":"01M6VW95HFW410ZVMHNS6NRJX6","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":42,"ts":1794084476469}
+{"op":"docref","id":"01M6VW95HFW410ZVMHNS6NRJX6","doc_id":"spirv-emitter","section_id":"Slices","ts":1794084476473}
+{"op":"add","id":"01M6VW9AZSCQ622XEH51YB3JN6","title":"Emitter slice 3: expressions, GLSL.std.450, spills, and the three-oracle execution harness (cases/exec)","body":"Slice 3 of docs/design/spirv-emitter.md.","tags":[],"short":"01M6VW9AZ","ts":1794084482041}
+{"op":"in","task":"01M6VW9AZSCQ622XEH51YB3JN6","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":43,"ts":1794084482053}
+{"op":"dep","from":"01M6VW9AZSCQ622XEH51YB3JN6","to":"01M6VW95HFW410ZVMHNS6NRJX6","ts":1794084482058}
+{"op":"docref","id":"01M6VW9AZSCQ622XEH51YB3JN6","doc_id":"spirv-emitter","section_id":"Slices","ts":1794084482063}
+{"op":"add","id":"01M6VW9B100C5P4VMZDPCEQDP3","title":"Emitter slice 6: shader sets, gpu.ShaderModuleDescriptor.code, wgz's own shaders migrated (WGSL format, behaviour unchanged)","body":"Slice 6 of docs/design/spirv-emitter.md; independent of the emitter slices. Breaks consumers' descriptor use (.wgsl → .code): A2 and guitar-tutor each need the small change the doc describes, made in their own repos.","tags":[],"short":"01M6VW9B1","ts":1794084482080}
+{"op":"in","task":"01M6VW9B100C5P4VMZDPCEQDP3","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":46,"ts":1794084482086}
+{"op":"docref","id":"01M6VW9B100C5P4VMZDPCEQDP3","doc_id":"spirv-emitter","section_id":"Build helper","ts":1794084482090}
+{"op":"add","id":"01M6VW9FS1P2TFAP88PQBZ16RR","title":"Emitter slice 4: structured control flow (selection and loop merges, OpUnreachable, discard as demote)","body":"Slice 4 of docs/design/spirv-emitter.md.","tags":[],"short":"01M6VW9FS","ts":1794084486945}
+{"op":"in","task":"01M6VW9FS1P2TFAP88PQBZ16RR","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":44,"ts":1794084486953}
+{"op":"dep","from":"01M6VW9FS1P2TFAP88PQBZ16RR","to":"01M6VW9AZSCQ622XEH51YB3JN6","ts":1794084486958}
+{"op":"docref","id":"01M6VW9FS1P2TFAP88PQBZ16RR","doc_id":"spirv-emitter","section_id":"Slices","ts":1794084486962}
+{"op":"add","id":"01M6VW9FT5FVPR8W45W5Z2NM13","title":"Emitter slice 5: textures (image types, format table, texture ops, capabilities)","body":"Slice 5 of docs/design/spirv-emitter.md.","tags":[],"short":"01M6VW9FT","ts":1794084486981}
+{"op":"in","task":"01M6VW9FT5FVPR8W45W5Z2NM13","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":45,"ts":1794084486986}
+{"op":"dep","from":"01M6VW9FT5FVPR8W45W5Z2NM13","to":"01M6VW9AZSCQ622XEH51YB3JN6","ts":1794084486991}
+{"op":"docref","id":"01M6VW9FT5FVPR8W45W5Z2NM13","doc_id":"spirv-emitter","section_id":"Slices","ts":1794084486996}
+{"op":"add","id":"01M6VW9K9B6PPNQ09081BH6GRQ","title":"Emitter slice 7: SPIR-V format — reflection, shader_abi.zig, wgsl_compile step, createShaderModule SPIR-V branch, -Dshader-format=spirv, spirv-native-test","body":"Slice 7 of docs/design/spirv-emitter.md. Unblocks Vulkan slice b and removes c4's need for a runtime-WGSL route.","tags":[],"short":"01M6VW9K9","ts":1794084490539}
+{"op":"in","task":"01M6VW9K9B6PPNQ09081BH6GRQ","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":47,"ts":1794084490551}
+{"op":"dep","from":"01M6VW9K9B6PPNQ09081BH6GRQ","to":"01M6VW9FS1P2TFAP88PQBZ16RR","ts":1794084490557}
+{"op":"dep","from":"01M6VW9K9B6PPNQ09081BH6GRQ","to":"01M6VW9FT5FVPR8W45W5Z2NM13","ts":1794084490561}
+{"op":"dep","from":"01M6VW9K9B6PPNQ09081BH6GRQ","to":"01M6VW9B100C5P4VMZDPCEQDP3","ts":1794084490566}
+{"op":"docref","id":"01M6VW9K9B6PPNQ09081BH6GRQ","doc_id":"spirv-emitter","section_id":"Slices","ts":1794084490574}
+{"op":"dep","from":"01M6SAAWM9KNSWED9X09RM7H36","to":"01M6VW929NJJCBWWAFS4X70E0T","ts":1794084500548}
+{"op":"dep","from":"01M6SAAWM9KNSWED9X09RM7H36","to":"01M6VW95HFW410ZVMHNS6NRJX6","ts":1794084500574}
+{"op":"dep","from":"01M6SAAWM9KNSWED9X09RM7H36","to":"01M6VW9AZSCQ622XEH51YB3JN6","ts":1794084500579}
+{"op":"dep","from":"01M6SAAWM9KNSWED9X09RM7H36","to":"01M6VW9FS1P2TFAP88PQBZ16RR","ts":1794084500584}
+{"op":"dep","from":"01M6SAAWM9KNSWED9X09RM7H36","to":"01M6VW9FT5FVPR8W45W5Z2NM13","ts":1794084500588}
+{"op":"dep","from":"01M6SAAWM9KNSWED9X09RM7H36","to":"01M6VW9B100C5P4VMZDPCEQDP3","ts":1794084500594}
+{"op":"dep","from":"01M6SAAWM9KNSWED9X09RM7H36","to":"01M6VW9K9B6PPNQ09081BH6GRQ","ts":1794084500601}
+{"op":"undep","from":"01M6SAAWM9KNSWED9X09RM7H36","to":"01M6SBJERB137JYPV16A74G190","ts":1794084500620}
+{"op":"undep","from":"01M6SAB018FZXRMQV3V9TWA6NP","to":"01M6SAAWM9KNSWED9X09RM7H36","ts":1794084500650}
+{"op":"dep","from":"01M6SAB018FZXRMQV3V9TWA6NP","to":"01M6VW9K9B6PPNQ09081BH6GRQ","ts":1794084500673}
+{"op":"setBody","id":"01M6SD3J31PNENTV416BMEXY4S","body":"Slice c4 of docs/design/vulkan-backend.md. The runtime-formatted WGSL in gpu_tests becomes comptime shader-set entries in emitter slice 6/7 (docs/design/spirv-emitter.md), so no runtime-WGSL route is needed.","ts":1794084500695}
+{"op":"appendBody","id":"01M6SAAWM9KNSWED9X09RM7H36","text":"2026-11-07: designed in docs/design/spirv-emitter.md, split into emitter slices 1-7; done when they are.","ts":1794084500719}
+{"op":"docref","id":"01M6SAAWM9KNSWED9X09RM7H36","doc_id":"spirv-emitter","ts":1794084500723}
+{"op":"add","id":"01M6VW9X867Y79HN6F1HEAGMWB","title":"May wgz's dev build run SPIRV-Tools' upstream python3 table generators to build spirv-val from source, or must they be ported to Zig?","body":"Only wgz's own dev steps (not consumers' builds) would need python3. Upstream's generators are the authority on their own table formats, which change between releases; a Zig port must be re-checked on every bump. build.zig otherwise prefers Zig tools over scripting.","tags":[],"short":"01M6VW9X8","ts":1794084500742}
+{"op":"decisionDeclare","id":"01M6VW9X867Y79HN6F1HEAGMWB","declared":true,"ts":1794084500746}
+{"op":"in","task":"01M6VW9X867Y79HN6F1HEAGMWB","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":40,"ts":1794084500750}
+{"op":"dep","from":"01M6VW929NJJCBWWAFS4X70E0T","to":"01M6VW9X867Y79HN6F1HEAGMWB","ts":1794084500753}
+{"op":"setState","id":"01M6VW95HFW410ZVMHNS6NRJX6","state":"leased","holder":"emitter-s2-worktree","ts":1794084508457}
+{"op":"setState","id":"01M6VW9B100C5P4VMZDPCEQDP3","state":"leased","holder":"emitter-s6-worktree","ts":1794084508482}

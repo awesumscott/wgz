@@ -6,10 +6,14 @@ const templates = @import("templates.zig");
 const parser = @import("parser.zig");
 const resolve = @import("resolve.zig");
 const check = @import("check.zig");
+const interface = @import("interface.zig");
+const uniformity = @import("uniformity.zig");
 const types = @import("types.zig");
 const ast = @import("ast.zig");
 const source = @import("source.zig");
 const diag = @import("diag.zig");
+const lower = @import("lower.zig");
+const ir_verify = @import("ir_verify.zig");
 
 /// Parses `text` (which must parse), renders it, parses the output and checks the trees are identical and that
 /// rendering is a fixed point. Returns the canonical text, allocated from `gpa` (an arena).
@@ -158,4 +162,56 @@ fn exerciseCheck(arena: std.mem.Allocator, text: []const u8, tree: ast.Ast, res:
     };
     var it = checked.values.keyIterator();
     while (it.next()) |k| try std.testing.expect(checked.node_types[k.*] != types.TypeId.invalid);
+    try exerciseInterface(tree, checked);
+    if (try uniformity.analyze(arena, tree, res, &checked)) |d| {
+        try std.testing.expect(d.span.start <= text.len and d.span.end() <= text.len);
+        try std.testing.expect(std.mem.endsWith(u8, d.message, "must only be called from uniform control flow"));
+        for (d.notes) |n| try std.testing.expect(n.span.start <= text.len and n.span.end() <= text.len);
+        var w: std.Io.Writer.Discarding = .init(&.{});
+        try diag.render(&w.writer, .{ .path = "fuzz.wgsl", .text = text }, d);
+        return;
+    }
+    // Whatever the front end accepts lowers to a module that satisfies the IR's invariants.
+    const module = (try lower.lower(arena, tree, res, checked)).module.?;
+    if (try ir_verify.verify(arena, &module)) |violation| {
+        std.debug.print("IR violation: {f}\n{s}\n", .{ violation, text });
+        return error.TestUnexpectedResult;
+    }
+}
+
+/// A module that checked clean has an interface in which every global is a `var` (bound exactly when it is a resource), and
+/// every entry point is a function whose used variables are globals in declaration order, whose resources are the bound ones
+/// among them, and whose inputs and outputs have a type and unique locations.
+fn exerciseInterface(tree: ast.Ast, checked: check.Checked) !void {
+    const iface = checked.interface;
+    for (iface.globals, 0..) |g, i| {
+        try std.testing.expectEqual(ast.Tag.var_decl, tree.tag(g.node));
+        if (i > 0) try std.testing.expect(iface.globals[i - 1].node < g.node);
+        const resource = g.space == .uniform or g.space == .storage or g.space == .handle;
+        try std.testing.expectEqual(resource, g.binding != null);
+        try std.testing.expect(checked.pool.sizeOf(g.type) > 0);
+    }
+    for (iface.entry_points) |ep| {
+        try std.testing.expectEqual(ast.Tag.fn_decl, tree.tag(ep.function));
+        try std.testing.expectEqual(ep.stage == .compute, ep.workgroup_size != null);
+        var last: ast.Index = 0;
+        var bound: usize = 0;
+        for (ep.used) |v| {
+            try std.testing.expect(v > last);
+            last = v;
+            for (iface.globals) |g| {
+                if (g.node == v and g.binding != null) bound += 1;
+            }
+        }
+        try std.testing.expectEqual(bound, ep.resources.len);
+        for ([_][]const interface.Io{ ep.inputs, ep.outputs }) |ios| {
+            for (ios, 0..) |io, i| {
+                try std.testing.expect(io.type != types.TypeId.invalid);
+                if (io.kind != .location) continue;
+                for (ios[0..i]) |other| {
+                    if (other.kind == .location) try std.testing.expect(other.kind.location.n != io.kind.location.n);
+                }
+            }
+        }
+    }
 }
