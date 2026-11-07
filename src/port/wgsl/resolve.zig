@@ -617,7 +617,9 @@ const Resolver = struct {
                     while (i > 0) : (i -= 1) try r.work.append(r.gpa, .{ .node = args[i - 1], .position = .value });
                     try r.work.append(r.gpa, .{ .node = d.lhs, .position = .call });
                 },
-                .paren, .unary, .member => try r.work.append(r.gpa, .{ .node = d.lhs, .position = .value }),
+                // Parentheses around a type argument leave it a type: `array<(f32), 2>`.
+                .paren => try r.work.append(r.gpa, .{ .node = d.lhs, .position = if (item.position == .type) .type else .value }),
+                .unary, .member => try r.work.append(r.gpa, .{ .node = d.lhs, .position = .value }),
                 .binary, .index => {
                     try r.work.append(r.gpa, .{ .node = d.rhs, .position = .value });
                     try r.work.append(r.gpa, .{ .node = d.lhs, .position = .value });

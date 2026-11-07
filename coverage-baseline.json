@@ -1,10 +1,10 @@
 {
 	"coverage": {
-		"percent": 98.72,
-		"covered": 10296,
-		"total": 10429,
+		"percent": 98.76,
+		"covered": 10603,
+		"total": 10736,
 		"tests": {
-			"passed": 640,
+			"passed": 650,
 			"skipped": 25,
 			"failed": 0
 		},

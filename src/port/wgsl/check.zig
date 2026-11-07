@@ -7,7 +7,7 @@
 //! operators, constructors and conversions, member access and swizzles, indexing, `&` and `*`. Statements are walked so
 //! that the expressions in them are typed; their own rules (assignment, conditions, `return`, ...) belong to the statements
 //! slice. A call to a built-in function is resolved against `builtins.resolveCall`, its arguments converted and, when they
-//! are all constant, evaluated; a call to a user function has type `unknown` (see `types.zig`) until that slice lands.
+//! are all constant, evaluated; a call to a user function is checked against the callee's parameters and has its result type.
 //!
 //! The side tables in `Checked`:
 //! - `node_types[n]`: the type of expression node `n` as written: a name that refers to a `var` has a `ref` type, an
@@ -84,8 +84,6 @@ const Error = error{ OutOfMemory, Failed };
 /// An expression's type and, when it is a constant, its value.
 const Info = struct { ty: TypeId, value: ?Value = null };
 
-const unknown: Info = .{ .ty = .unknown };
-
 /// What a type name denotes before its template arguments are all known.
 const Spec = struct {
     form: Form,
@@ -141,6 +139,15 @@ fn classify(name: []const u8) Class {
     return .{ .mat_alias = .{ .cols = cols, .rows = rows } };
 }
 
+/// A pipeline stage, as an entry point attribute names it.
+const Stage = enum { vertex, fragment, compute };
+
+/// A `discard` or a fragment-only built-in call in a function.
+const Use = struct { function: Index, node: Index, kind: enum { discard, fragment_builtin } };
+
+/// A call from one user function to another.
+const CallEdge = struct { caller: Index, callee: Index };
+
 /// The module-scope state of one checking run.
 const Checker = struct {
     gpa: Allocator,
@@ -160,6 +167,15 @@ const Checker = struct {
     naga_gap: ?Index = null,
     /// The call node that is a whole statement (its value, if any, is discarded).
     stmt_call: Index = ast.none,
+    /// The function being checked, its result type (`invalid` for none), and whether its body is being checked (as opposed to its signature).
+    cur_fn: Index = ast.none,
+    ret_type: TypeId = .invalid,
+    in_body: bool = false,
+    /// How many loop bodies enclose the statement being checked.
+    loop_depth: u32 = 0,
+    /// What each function does that only some pipeline stages may, and which functions it calls: checked per entry point at the end.
+    uses: std.ArrayList(Use) = .empty,
+    calls: std.ArrayList(CallEdge) = .empty,
 
     // ---- diagnostics and spans ----
 
@@ -252,7 +268,7 @@ const Checker = struct {
     /// Converts the expression `node` (value `info`, loaded) to `target`, to which its type converts automatically. A
     /// constant that does not fit is an error at `node`.
     fn convertTo(c: *Checker, node: Index, info: Info, target: TypeId) Error!Info {
-        if (info.ty == target or info.ty == .unknown or target == .unknown) return info;
+        if (info.ty == target) return info;
         var out: Info = .{ .ty = target };
         if (info.value) |v| {
             var ctx: consteval.Ctx = .{ .gpa = c.gpa };
@@ -281,10 +297,15 @@ const Checker = struct {
     fn typeExpr(c: *Checker, node: Index) Error!TypeId {
         try c.enter(node);
         defer c.depth -= 1;
+        if (c.tree.tag(node) == .paren) {
+            // A template argument may be parenthesized: `array<(f32), 2>`.
+            const ty = try c.typeExpr(c.tree.data(node).lhs);
+            c.node_types[node] = ty;
+            return ty;
+        }
         if (c.tree.tag(node) != .ident) {
             // A template argument that is a value, not a type: `vec3<1>`.
             const info = try c.expr(node);
-            if (info.ty == .unknown) return c.failAt(node, "cannot use value as type", .{});
             return c.failAt(node, "cannot use value of type '{s}' as type", .{try c.typeName(c.pool.loaded(info.ty))});
         }
         const spec = try c.specOf(node);
@@ -392,7 +413,6 @@ const Checker = struct {
     /// The count of `array<T, count>`: a constant `i32` or `u32` expression greater than zero.
     fn arrayCount(c: *Checker, node: Index) Error!u32 {
         var info = try c.constExpr(node);
-        if (info.ty == .unknown) return c.failSpan(c.nodeSpan(node), try diag.unsupportedMessage(c.gpa, "user function call in an array count"));
         info = try c.concretize(node, info);
         if (info.ty != .i32 and info.ty != .u32) {
             return c.failAt(node, "array count must evaluate to an integer expression, but is type '{s}'", .{try c.typeName(info.ty)});
@@ -460,7 +480,6 @@ const Checker = struct {
         const decl = c.res.refs[node].?.decl;
         if (c.templateArgs(node).len != 0) return c.failAt(node, "variable '{s}' does not take template arguments", .{c.tree.tokenText(c.tree.mainToken(node))});
         const ty = c.node_types[decl];
-        if (ty == .invalid) return unknown;
         return .{ .ty = ty, .value = c.values.get(decl) };
     }
 
@@ -471,7 +490,6 @@ const Checker = struct {
             .amp => return c.addressOf(node),
             .star => {
                 const operand = try c.expr(d.lhs);
-                if (operand.ty == .unknown) return unknown;
                 if (c.pool.get(operand.ty) != .ptr) {
                     return c.failAt(d.lhs, "cannot dereference expression of type '{s}'", .{try c.typeName(c.pool.loaded(operand.ty))});
                 }
@@ -486,7 +504,6 @@ const Checker = struct {
             else => .complement,
         };
         const operand = try c.load(d.lhs, try c.expr(d.lhs));
-        if (operand.ty == .unknown) return unknown;
         const resolution = builtins.resolveUnary(&c.pool, op, operand.ty) orelse
             return c.failAt(node, "no matching overload for 'operator {s} ({s})'", .{ op.symbol(), try c.typeName(operand.ty) });
         var out: Info = .{ .ty = resolution.result };
@@ -500,7 +517,6 @@ const Checker = struct {
     fn addressOf(c: *Checker, node: Index) Error!Info {
         const operand_node = c.tree.data(node).lhs;
         const operand = try c.expr(operand_node);
-        if (operand.ty == .unknown) return unknown;
         if (c.pool.get(operand.ty) != .ref) {
             var inner = operand_node;
             while (c.tree.tag(inner) == .paren) inner = c.tree.data(inner).lhs;
@@ -578,7 +594,6 @@ const Checker = struct {
         const op = c.binaryOp(node);
         const l = try c.load(d.lhs, lhs_info);
         const r = try c.load(d.rhs, try c.expr(d.rhs));
-        if (l.ty == .unknown or r.ty == .unknown) return unknown;
         const resolution = (try builtins.resolveBinary(&c.pool, op, l.ty, r.ty)) orelse
             return c.failAt(node, "no matching overload for 'operator {s} ({s}, {s})'", .{ op.symbol(), try c.typeName(l.ty), try c.typeName(r.ty) });
         if ((op == .div or op == .rem) and r.value != null and consteval.hasIntegerZero(r.value.?)) {
@@ -603,7 +618,6 @@ const Checker = struct {
     fn memberExpr(c: *Checker, node: Index) Error!Info {
         const d = c.tree.data(node);
         const base = try c.expr(d.lhs);
-        if (base.ty == .unknown) return unknown;
         const ind = c.indirection(base.ty);
         const store = ind.store;
         const name_token = c.tree.mainToken(node);
@@ -680,7 +694,6 @@ const Checker = struct {
         const d = c.tree.data(node);
         const base = try c.expr(d.lhs);
         const index_info = try c.expr(d.rhs);
-        if (base.ty == .unknown or index_info.ty == .unknown) return unknown;
         const ind = c.indirection(base.ty);
         var element: TypeId = undefined;
         var count: ?u32 = null;
@@ -731,18 +744,15 @@ const Checker = struct {
         }
         const args = try c.gpa.alloc(Info, arg_nodes.len);
         const gaps = try c.gpa.alloc(?Index, arg_nodes.len);
-        var any_unknown = false;
         for (arg_nodes, args, gaps) |a, *out, *gap| {
             const outer = c.naga_gap;
             c.naga_gap = null;
             out.* = try c.load(a, try c.expr(a));
             gap.* = c.naga_gap;
             c.naga_gap = outer orelse gap.*;
-            if (out.ty == .unknown) any_unknown = true;
         }
         switch (c.res.refs[callee].?) {
             .predeclared => |p| if (p.entry().kind == .function) {
-                if (any_unknown) return unknown;
                 const f = builtins.Fn.byName(p.entry().name).?;
                 if (c.templateArgs(callee).len != 0) {
                     const written = c.tree.tokens[c.startToken(callee)];
@@ -751,13 +761,8 @@ const Checker = struct {
                 }
                 return c.builtinCall(node, f, arg_nodes, args, gaps);
             },
-            .decl => {},
+            .decl => |dn| if (c.tree.tag(dn) == .fn_decl) return c.userCall(node, dn, arg_nodes, args),
         }
-        const is_type = switch (c.res.refs[callee].?) {
-            .decl => |dn| c.tree.tag(dn) == .struct_decl,
-            .predeclared => |p| p.entry().kind == .type,
-        };
-        if (!is_type) return unknown;
         const spec = try c.specOf(callee);
         const target: builtins.Target = switch (spec.form) {
             .scalar => |t| .{ .scalar = t },
@@ -767,7 +772,6 @@ const Checker = struct {
             .other => |t| if (c.pool.get(t) == .@"struct") .{ .@"struct" = t } else return c.failAt(node, "type is not constructible", .{}),
             .missing => return c.failToken(c.endToken(callee) + 1, "expected '<' for '{s}'", .{spec.base_name}),
         };
-        if (any_unknown) return .{ .ty = try c.complete(spec) orelse .unknown };
         const arg_types = try c.gpa.alloc(TypeId, args.len);
         for (args, arg_types) |a, *t| t.* = a.ty;
         const resolved = try builtins.resolveConstructor(&c.pool, target, arg_types);
@@ -775,6 +779,9 @@ const Checker = struct {
             .ok => |o| o,
             .fail => |f| return c.constructorFailure(node, spec, f, arg_nodes, args),
         };
+        if (c.stmt_call == node) {
+            return c.failAt(node, "value {s} evaluated but not used", .{if (ok.kind == .convert) "conversion" else "constructor"});
+        }
         // Arguments convert to the element, member or component type (an explicit conversion does it itself).
         const values = try c.gpa.alloc(Value, args.len);
         var all_const = true;
@@ -801,6 +808,31 @@ const Checker = struct {
         return out;
     }
 
+    /// A call of the user function `fn_node`: the arguments must match the parameters, which they convert to, and the call has the
+    /// function's result type (`invalid` for none, which only a call statement may leave unused). Name resolution has already
+    /// refused calls outside function bodies.
+    fn userCall(c: *Checker, node: Index, fn_node: Index, arg_nodes: []const u32, args: []const Info) Error!Info {
+        const callee = c.tree.data(node).lhs;
+        const name = c.tree.tokenText(c.tree.mainToken(callee));
+        const f = c.tree.extraData(ast.FnDecl, c.tree.data(fn_node).lhs);
+        if (c.stageOf(f) != null) return c.failAt(callee, "entry point functions cannot be the target of a function call", .{});
+        const params = c.tree.list(f.params_start, f.params_end);
+        if (args.len != params.len) {
+            return c.failAt(node, "too {s} arguments in call to '{s}', expected {d}, got {d}", .{ if (args.len < params.len) "few" else "many", name, params.len, args.len });
+        }
+        for (arg_nodes, args, params, 1..) |a, info, param, position| {
+            const want = c.node_types[param];
+            if (c.pool.conversionRank(info.ty, want) == null) {
+                return c.failAt(a, "type mismatch for argument {d} in call to '{s}', expected '{s}', got '{s}'", .{ position, name, try c.typeName(want), try c.typeName(info.ty) });
+            }
+            _ = try c.convertTo(a, info, want);
+        }
+        const result = c.node_types[fn_node];
+        if (result == .invalid and c.stmt_call != node) return c.failAt(node, "function '{s}' does not return a value", .{name});
+        try c.calls.append(c.gpa, .{ .caller = c.cur_fn, .callee = fn_node });
+        return .{ .ty = result };
+    }
+
     /// A call of a built-in function: resolves the overload, converts the arguments, checks the texture offset and
     /// evaluates the call when all its arguments are constants. `gaps` holds, per argument, a call inside it that naga
     /// cannot fold.
@@ -822,6 +854,7 @@ const Checker = struct {
         const params = resolved.paramTypes();
         const converted = try c.gpa.alloc(Info, args.len);
         for (arg_nodes, args, params, converted) |a, info, want, *out| out.* = try c.convertTo(a, info, want);
+        if (f.fragmentOnly() and c.in_body) try c.uses.append(c.gpa, .{ .function = c.cur_fn, .node = node, .kind = .fragment_builtin });
         if (f == .textureSample or f == .textureSampleLevel) {
             const offset_at: usize = if (f == .textureSample) 3 else 4;
             if (args.len > offset_at) try c.checkOffset(f, arg_nodes[offset_at], converted[offset_at], gaps[offset_at]);
@@ -929,11 +962,10 @@ const Checker = struct {
     fn initialize(c: *Checker, decl: Index, word: []const u8, declared: ?TypeId, init_node: Index) Error!Info {
         const const_required = std.mem.eql(u8, word, "const") or (c.module_scope and std.mem.eql(u8, word, "var"));
         const init = try c.load(init_node, if (const_required) try c.constExpr(init_node) else try c.expr(init_node));
-        if (std.mem.eql(u8, word, "const") and init.value == null and init.ty != .unknown) {
+        if (std.mem.eql(u8, word, "const") and init.value == null) {
             return c.failAt(try c.firstRuntime(init_node), "const initializer requires a const-expression, but expression is a runtime-expression", .{});
         }
         const target = declared orelse if (std.mem.eql(u8, word, "const")) init.ty else try c.pool.concretize(init.ty);
-        if (init.ty == .unknown or target == .unknown) return .{ .ty = if (declared != null) target else .unknown };
         if (c.pool.conversionRank(init.ty, target) == null) {
             if (c.pool.isAbstract(init.ty)) {
                 return c.failAt(init_node, "cannot convert value of type '{s}' to type '{s}'", .{ try c.typeName(init.ty), try c.typeName(target) });
@@ -949,6 +981,13 @@ const Checker = struct {
         try c.attributes(v.attrs_start, v.attrs_end);
         const declared: ?TypeId = if (v.type != ast.none) try c.typeExpr(v.type) else null;
         const result = try c.initialize(node, word, declared, v.init);
+        if (std.mem.eql(u8, word, "let")) {
+            if (c.runtimeSized(result.ty)) {
+                const name_span = c.tree.tokens[v.name_token].span();
+                const note: diag.Note = .{ .span = name_span, .message = try std.fmt.allocPrint(c.gpa, "while instantiating 'let {s}'", .{c.tree.tokenText(v.name_token)}) };
+                return c.badInstantiation(result.ty, .local_let, name_span, note);
+            }
+        }
         c.node_types[node] = result.ty;
         if (result.value) |val| if (std.mem.eql(u8, word, "const")) try c.values.put(c.gpa, node, val);
     }
@@ -957,9 +996,21 @@ const Checker = struct {
         const v = c.tree.extraData(ast.VarDecl, c.tree.data(node).lhs);
         try c.attributes(v.attrs_start, v.attrs_end);
         const tmpl = c.tree.list(v.tmpl_start, v.tmpl_end);
+        const var_token = c.tree.tokens[c.tree.mainToken(node)];
+        if (!c.module_scope and tmpl.len > 0 and spaceOf(c.res.refs[tmpl[0]].?.predeclared.entry().name) != .function) {
+            return c.failSpan(var_token.span(), "function-scope 'var' declaration must use 'function' address space");
+        }
         const declared: ?TypeId = if (v.type != ast.none) try c.typeExpr(v.type) else null;
-        var ty: TypeId = declared orelse .unknown;
+        if (declared == null and v.init == ast.none) return c.failSpan(var_token.span(), "var declaration requires a type or initializer");
+        var ty: TypeId = declared orelse .invalid;
         if (v.init != ast.none) ty = (try c.initialize(node, "var", declared, v.init)).ty;
+        if (!c.module_scope) {
+            if (c.instantiation(ty) != null) {
+                const at = if (declared != null) c.nodeSpan(v.type) else var_token.span();
+                const note: diag.Note = .{ .span = var_token.span(), .message = try std.fmt.allocPrint(c.gpa, "while instantiating 'var' {s}", .{c.tree.tokenText(v.name_token)}) };
+                return c.badInstantiation(ty, .local_var, at, note);
+            }
+        }
         var space: types.AddressSpace = if (c.module_scope) .private else .function;
         if (tmpl.len > 0) space = spaceOf(c.res.refs[tmpl[0]].?.predeclared.entry().name);
         switch (c.pool.get(ty)) {
@@ -972,7 +1023,7 @@ const Checker = struct {
         };
         if (tmpl.len > 1) access = accessOf(c.res.refs[tmpl[1]].?.predeclared.entry().name);
         if (c.pool.get(ty) == .texture_storage) access = c.pool.get(ty).texture_storage.access;
-        c.node_types[node] = if (ty == .unknown) ty else try c.pool.ref(space, ty, access);
+        c.node_types[node] = try c.pool.ref(space, ty, access);
     }
 
     fn attributes(c: *Checker, start: u32, end: u32) Error!void {
@@ -1020,94 +1071,387 @@ const Checker = struct {
             const pd = c.tree.data(p);
             const pa = c.tree.extraData(ast.Range, pd.rhs);
             try c.attributes(pa.start, pa.end);
-            c.node_types[p] = try c.typeExpr(pd.lhs);
+            const ty = try c.typeExpr(pd.lhs);
+            c.node_types[p] = ty;
+            if (c.runtimeSized(ty)) {
+                const name_token = c.tree.mainToken(p);
+                const note: diag.Note = .{ .span = c.tree.tokens[name_token].span(), .message = try std.fmt.allocPrint(c.gpa, "while instantiating parameter {s}", .{c.tree.tokenText(name_token)}) };
+                return c.badInstantiation(ty, .param, c.nodeSpan(pd.lhs), note);
+            }
         }
         try c.attributes(f.ret_attrs_start, f.ret_attrs_end);
-        if (f.ret_type != ast.none) c.node_types[node] = try c.typeExpr(f.ret_type);
-        try c.block(f.body);
+        c.ret_type = .invalid;
+        if (f.ret_type != ast.none) {
+            const ty = try c.typeExpr(f.ret_type);
+            c.node_types[node] = ty;
+            c.ret_type = ty;
+            if (c.instantiation(ty) != null) {
+                const note: diag.Note = .{ .span = c.nodeSpan(f.ret_type), .message = try std.fmt.allocPrint(c.gpa, "while instantiating return type for {s}", .{c.tree.tokenText(f.name_token)}) };
+                return c.badInstantiation(ty, .ret, c.nodeSpan(f.ret_type), note);
+            }
+        }
+        c.cur_fn = node;
+        c.in_body = true;
+        defer c.in_body = false;
+        const body = try c.block(f.body);
+        // naga does not see that a loop without a way out never falls off the end, so its analysis has to accept the body too.
+        if (f.ret_type != ast.none and (body.spec != behavior_return or body.naga != behavior_return)) {
+            const close = c.closer(c.tree.mainToken(f.body), .l_brace, .r_brace);
+            return c.failToken(close, "missing return at end of function", .{});
+        }
+    }
+
+    // ---- types that may be instantiated ----
+
+    /// What keeps a type from being the type of a variable, `let`, parameter or result.
+    const Bad = union(enum) {
+        /// A runtime-sized array.
+        runtime_array,
+        /// A structure whose last member is a runtime-sized array.
+        in_struct: TypeId,
+        /// Pointers, textures and samplers: not constructible, but fine for a `let` or a parameter.
+        handle,
+    };
+
+    /// Whether `ty` is a runtime-sized array or a structure that ends in one (only the last member can be).
+    fn runtimeSized(c: *const Checker, ty: TypeId) bool {
+        switch (c.pool.get(ty)) {
+            .array => |a| return a.count == null,
+            .@"struct" => {
+                const members = c.pool.structInfo(ty).members;
+                return c.runtimeSized(members[members.len - 1].type);
+            },
+            else => return false,
+        }
+    }
+
+    /// Why `ty` cannot be the type of a variable or a result, or null when it can.
+    fn instantiation(c: *const Checker, ty: TypeId) ?Bad {
+        return switch (c.pool.get(ty)) {
+            .array => |a| if (a.count == null) .runtime_array else null,
+            .@"struct" => if (c.runtimeSized(ty)) .{ .in_struct = ty } else null,
+            .ptr, .sampler, .texture_sampled, .texture_storage => .handle,
+            else => null,
+        };
+    }
+
+    const Instance = enum { local_var, local_let, param, ret };
+
+    /// The error for a type `ty` that has an `instantiation` problem, used in `use`. `at` is where a plain type is blamed;
+    /// a structure is blamed at the type of its runtime-sized member, with `note` saying where it was instantiated.
+    fn badInstantiation(c: *Checker, ty: TypeId, use: Instance, at: source.Span, note: diag.Note) Error {
+        const runtime_message = if (use == .local_var) "runtime-sized arrays cannot be used in the <function> address space" else "runtime-sized arrays must be used with an address space";
+        switch (c.instantiation(ty).?) {
+            .runtime_array => return c.failSpan(at, if (use == .ret) "function return type must be a constructible type" else runtime_message),
+            .in_struct => {
+                const info = c.pool.structInfo(ty);
+                const members = c.tree.rangeAt(c.tree.data(info.node).rhs);
+                const last = members[members.len - 1];
+                const member_note: diag.Note = .{
+                    .span = c.tree.tokens[c.tree.mainToken(last)].span(),
+                    .message = try std.fmt.allocPrint(c.gpa, "while analyzing structure member {s}.{s}", .{ info.name, c.tree.tokenText(c.tree.mainToken(last)) }),
+                };
+                const notes = try c.gpa.dupe(diag.Note, &.{ member_note, note });
+                c.failure = .{ .span = c.nodeSpan(c.tree.data(last).lhs), .message = runtime_message, .notes = notes };
+                return error.Failed;
+            },
+            .handle => return c.failSpan(at, if (use == .ret) "function return type must be a constructible type" else "function-scope 'var' must have a constructible type"),
+        }
     }
 
     // ---- statements ----
 
-    fn block(c: *Checker, node: Index) Error!void {
+    /// The ways execution can leave a statement (the spec's behavior analysis) as a set of the bits below.
+    const behavior_next: u4 = 1;
+    const behavior_break: u4 = 2;
+    const behavior_continue: u4 = 4;
+    const behavior_return: u4 = 8;
+
+    /// The behavior of a statement by the spec's rules (`spec`), and by naga's, which assumes every loop can exit (`naga`).
+    const Behavior = struct {
+        spec: u4,
+        naga: u4,
+
+        fn of(bits: u4) Behavior {
+            return .{ .spec = bits, .naga = bits };
+        }
+    };
+
+    fn block(c: *Checker, node: Index) Error!Behavior {
         const b = c.tree.extraData(ast.Block, c.tree.data(node).lhs);
         try c.attributes(b.attrs_start, b.attrs_end);
-        try c.statements(b.stmts_start, b.stmts_end);
+        return c.statements(b.stmts_start, b.stmts_end);
     }
 
-    fn statements(c: *Checker, start: u32, end: u32) Error!void {
-        for (c.tree.list(start, end)) |s| try c.statement(s);
+    /// The statements in order. The behavior of a sequence is that of its statements up to the first that cannot fall through.
+    fn statements(c: *Checker, start: u32, end: u32) Error!Behavior {
+        var acc: Behavior = .of(behavior_next);
+        for (c.tree.list(start, end)) |s| {
+            const b = try c.statement(s);
+            if (acc.spec & behavior_next != 0) acc.spec = (acc.spec & ~behavior_next) | b.spec;
+            if (acc.naga & behavior_next != 0) acc.naga = (acc.naga & ~behavior_next) | b.naga;
+        }
+        return acc;
     }
 
-    /// Types the expressions of a statement. The statement's own rules are not checked here.
-    fn statement(c: *Checker, node: Index) Error!void {
+    /// The condition of an `if` or `for`: a `bool`.
+    fn condition(c: *Checker, node: Index, what: []const u8) Error!void {
+        const info = try c.load(node, try c.expr(node));
+        if (info.ty != .bool) return c.failAt(node, "{s} must be bool, got {s}", .{ what, try c.typeName(info.ty) });
+    }
+
+    fn unsupported(c: *Checker, node: Index, construct: []const u8) Error {
+        return c.failSpan(c.tree.mainSpan(node), try diag.unsupportedMessage(c.gpa, construct));
+    }
+
+    /// Checks a statement and returns its behavior.
+    fn statement(c: *Checker, node: Index) Error!Behavior {
         const d = c.tree.data(node);
+        const next: Behavior = .of(behavior_next);
         switch (c.tree.tag(node)) {
-            .block => try c.block(node),
+            .block => return c.block(node),
             .var_decl => try c.variable(node),
             .let_decl => try c.valueDecl(node, "let"),
             .const_decl => try c.valueDecl(node, "const"),
-            .return_stmt => if (d.lhs != ast.none) {
-                _ = try c.expr(d.lhs);
+            .return_stmt => {
+                try c.returnStatement(node);
+                return .of(behavior_return);
             },
             .if_stmt => {
                 const s = c.tree.extraData(ast.If, d.lhs);
                 try c.attributes(s.attrs_start, s.attrs_end);
-                _ = try c.expr(s.cond);
-                try c.block(s.then);
-                if (s.otherwise != ast.none) try c.statement(s.otherwise);
+                try c.condition(s.cond, "if statement condition");
+                const then = try c.block(s.then);
+                const otherwise = if (s.otherwise != ast.none) try c.statement(s.otherwise) else next;
+                return .{ .spec = then.spec | otherwise.spec, .naga = then.naga | otherwise.naga };
             },
-            .for_stmt => {
-                const s = c.tree.extraData(ast.For, d.lhs);
-                try c.attributes(s.attrs_start, s.attrs_end);
-                if (s.init != ast.none) try c.statement(s.init);
-                if (s.cond != ast.none) _ = try c.expr(s.cond);
-                if (s.update != ast.none) try c.statement(s.update);
-                try c.block(s.body);
+            .for_stmt => return c.forStatement(node),
+            .break_stmt => {
+                if (c.loop_depth == 0) return c.failSpan(c.tree.mainSpan(node), "break statement must be in a loop or switch case");
+                return .of(behavior_break);
             },
-            .while_stmt => {
-                const s = c.tree.extraData(ast.While, d.lhs);
-                try c.attributes(s.attrs_start, s.attrs_end);
-                _ = try c.expr(s.cond);
-                try c.block(s.body);
+            .continue_stmt => {
+                if (c.loop_depth == 0) return c.failSpan(c.tree.mainSpan(node), "continue statement must be in a loop");
+                return .of(behavior_continue);
             },
-            .loop_stmt => {
-                const s = c.tree.extraData(ast.Loop, d.lhs);
-                try c.attributes(s.attrs_start, s.attrs_end);
-                try c.attributes(s.body_attrs_start, s.body_attrs_end);
-                try c.statements(s.stmts_start, s.stmts_end);
-                if (s.continuing != ast.none) {
-                    const cont = c.tree.extraData(ast.Continuing, c.tree.data(s.continuing).lhs);
-                    try c.attributes(cont.attrs_start, cont.attrs_end);
-                    try c.statements(cont.stmts_start, cont.stmts_end);
-                    if (cont.break_if != ast.none) _ = try c.expr(cont.break_if);
-                }
-            },
-            .switch_stmt => {
-                const s = c.tree.extraData(ast.Switch, d.lhs);
-                try c.attributes(s.attrs_start, s.attrs_end);
-                _ = try c.expr(s.selector);
-                try c.attributes(s.body_attrs_start, s.body_attrs_end);
-                for (c.tree.list(s.clauses_start, s.clauses_end)) |clause| {
-                    const cd = c.tree.data(clause);
-                    if (c.tree.tag(clause) == .case_clause) {
-                        for (c.tree.rangeAt(cd.lhs)) |sel| {
-                            if (c.tree.tag(sel) != .default_selector) _ = try c.expr(sel);
-                        }
-                    }
-                    try c.block(cd.rhs);
-                }
-            },
-            .assign => {
-                _ = try c.expr(d.lhs);
-                _ = try c.expr(d.rhs);
-            },
+            .discard_stmt => try c.uses.append(c.gpa, .{ .function = c.cur_fn, .node = node, .kind = .discard }),
+            .assign => try c.assignment(node),
+            .increment, .decrement => try c.increment(node),
             .call_stmt => {
                 c.stmt_call = d.lhs;
                 _ = try c.expr(d.lhs);
             },
-            .phony_assign, .increment, .decrement => _ = try c.expr(d.lhs),
-            else => {}, // break, continue, discard, empty
+            .while_stmt => return c.unsupported(node, "while"),
+            .loop_stmt => return c.unsupported(node, "loop"),
+            .switch_stmt => return c.unsupported(node, "switch"),
+            .phony_assign => return c.unsupported(node, "phony assignment"),
+            else => {}, // empty (const_assert is refused by name resolution)
+        }
+        return next;
+    }
+
+    fn returnStatement(c: *Checker, node: Index) Error!void {
+        const value_node = c.tree.data(node).lhs;
+        const want = c.ret_type;
+        var info: Info = .{ .ty = .invalid };
+        if (value_node != ast.none) info = try c.load(value_node, try c.expr(value_node));
+        if (info.ty == want) return;
+        if (info.ty != .invalid and want != .invalid and c.pool.conversionRank(info.ty, want) != null) {
+            _ = try c.convertTo(value_node, info, want);
+            return;
+        }
+        const returned_name = if (info.ty == .invalid) "void" else try c.typeName(info.ty);
+        const want_name = if (want == .invalid) "void" else try c.typeName(want);
+        return c.failToken(c.tree.mainToken(node), "return statement type must match its function return type, returned '{s}', expected '{s}'", .{ returned_name, want_name });
+    }
+
+    /// `for (init; cond; update) body`, whose behavior is that of `{ init; loop { if !cond { break; } body continuing { update } } }`.
+    fn forStatement(c: *Checker, node: Index) Error!Behavior {
+        const s = c.tree.extraData(ast.For, c.tree.data(node).lhs);
+        try c.attributes(s.attrs_start, s.attrs_end);
+        if (s.init != ast.none) _ = try c.statement(s.init);
+        if (s.cond != ast.none) try c.condition(s.cond, "for-loop condition");
+        const update: Behavior = if (s.update != ast.none) try c.statement(s.update) else .of(behavior_next);
+        c.loop_depth += 1;
+        const body = try c.block(s.body);
+        c.loop_depth -= 1;
+        // The exit test lets the loop break; what follows it is the body.
+        const exit: u4 = if (s.cond != ast.none) behavior_break else 0;
+        const spec = loopBehavior(exit | body.spec, update.spec);
+        if (spec == 0) return c.failSpan(c.tree.mainSpan(node), "for-loop does not exit");
+        return .{ .spec = spec, .naga = (exit | body.naga | update.naga | behavior_next) & ~(behavior_break | behavior_continue) };
+    }
+
+    /// The behavior of a loop whose body (with its exit test) behaves `before` and whose `continuing` behaves `after`.
+    fn loopBehavior(before: u4, after: u4) u4 {
+        if (before == behavior_return) return behavior_return;
+        if ((before | after) & behavior_break == 0) return (before | after) & ~(behavior_continue | behavior_next);
+        return (before | after | behavior_next) & ~(behavior_break | behavior_continue);
+    }
+
+    /// The operator of a compound assignment token.
+    fn compoundOp(tag: lexer.Tag) builtins.BinaryOp {
+        return switch (tag) {
+            .plus_eq => .add,
+            .minus_eq => .sub,
+            .star_eq => .mul,
+            .slash_eq => .div,
+            .percent_eq => .rem,
+            .amp_eq => .bit_and,
+            .pipe_eq => .bit_or,
+            .caret_eq => .bit_xor,
+            .lt_lt_eq => .shl,
+            else => .shr, // gt_gt_eq
+        };
+    }
+
+    /// The error for an assignment (`verb` "assign to") or increment ("modify") whose left side `lhs_node`, of type `ty`, is not
+    /// a reference. Tint names a `let`, `const` or parameter, and points at where it was declared.
+    fn notAssignable(c: *Checker, lhs_node: Index, ty: TypeId, verb: []const u8) Error {
+        const assign = verb[0] == 'a';
+        var root = lhs_node;
+        var through_parts = false;
+        while (true) switch (c.tree.tag(root)) {
+            .paren => root = c.tree.data(root).lhs,
+            .member, .index => {
+                root = c.tree.data(root).lhs;
+                through_parts = true;
+            },
+            else => break,
+        };
+        var message: []const u8 = try std.fmt.allocPrint(c.gpa, "cannot {s} value of type '{s}'", .{ verb, try c.typeName(ty) });
+        var notes: std.ArrayList(diag.Note) = .empty;
+        if (c.tree.tag(root) == .ident) if (c.res.refs[root]) |ref| if (ref == .decl) {
+            const decl = ref.decl;
+            const root_span = c.nodeSpan(root);
+            switch (c.tree.tag(decl)) {
+                .let_decl, .const_decl => {
+                    const word = if (c.tree.tag(decl) == .let_decl) "let" else "const";
+                    const name = c.tree.tokenText(c.nameToken(decl));
+                    const declared: diag.Note = .{ .span = c.tree.tokens[c.nameToken(decl)].span(), .message = try std.fmt.allocPrint(c.gpa, "'{s} {s}' declared here", .{ word, name }) };
+                    if (assign) {
+                        if (!through_parts) message = try std.fmt.allocPrint(c.gpa, "cannot assign to '{s} {s}'", .{ word, name });
+                        try notes.append(c.gpa, .{ .span = root_span, .message = try std.fmt.allocPrint(c.gpa, "'{s}' variables are immutable", .{word}) });
+                        try notes.append(c.gpa, declared);
+                    } else if (c.tree.tag(decl) == .let_decl) {
+                        if (!through_parts) message = "cannot modify 'let'";
+                        try notes.append(c.gpa, declared);
+                    }
+                },
+                .fn_param => {
+                    const name = c.tree.tokenText(c.tree.mainToken(decl));
+                    const declared: diag.Note = .{ .span = c.tree.tokens[c.tree.mainToken(decl)].span(), .message = try std.fmt.allocPrint(c.gpa, "parameter '{s}' declared here", .{name}) };
+                    if (assign) {
+                        if (!through_parts) message = try std.fmt.allocPrint(c.gpa, "cannot assign to parameter '{s}'", .{name});
+                        try notes.append(c.gpa, .{ .span = root_span, .message = "parameters are immutable" });
+                    } else if (!through_parts) {
+                        message = "cannot modify function parameter";
+                    }
+                    try notes.append(c.gpa, declared);
+                },
+                else => {},
+            }
+        };
+        c.failure = .{ .span = c.nodeSpan(lhs_node), .message = message, .notes = notes.items };
+        return error.Failed;
+    }
+
+    fn assignment(c: *Checker, node: Index) Error!void {
+        const d = c.tree.data(node);
+        const op_token = c.tree.mainToken(node);
+        const lhs = try c.expr(d.lhs);
+        const rhs = try c.load(d.rhs, try c.expr(d.rhs));
+        if (!c.pool.isRef(lhs.ty)) return c.notAssignable(d.lhs, lhs.ty, "assign to");
+        const r = c.pool.get(lhs.ty).ref;
+        if (c.instantiation(r.store) != null) return c.failToken(op_token, "storage type of assignment must be constructible", .{});
+        if (r.access == .read) return c.failToken(op_token, "cannot store into a read-only type '{s}'", .{try c.typeName(lhs.ty)});
+        var assigned = rhs.ty;
+        if (c.tree.tokenTag(op_token) != .eq) {
+            const op = compoundOp(c.tree.tokenTag(op_token));
+            const resolution = (try builtins.resolveBinary(&c.pool, op, r.store, rhs.ty)) orelse
+                return c.failToken(op_token, "no matching overload for 'operator {s}= ({s}, {s})'", .{ op.symbol(), try c.typeName(r.store), try c.typeName(rhs.ty) });
+            if ((op == .div or op == .rem) and rhs.value != null and consteval.hasIntegerZero(rhs.value.?)) {
+                return c.failToken(op_token, "integer division by zero is invalid", .{});
+            }
+            _ = try c.convertTo(d.rhs, rhs, resolution.rhs);
+            assigned = resolution.result;
+        }
+        if (c.pool.conversionRank(assigned, r.store) == null) {
+            if (c.pool.isAbstract(assigned)) {
+                return c.failAt(d.rhs, "cannot convert value of type '{s}' to type '{s}'", .{ try c.typeName(assigned), try c.typeName(r.store) });
+            }
+            return c.failToken(op_token, "cannot assign '{s}' to '{s}'", .{ try c.typeName(assigned), try c.typeName(r.store) });
+        }
+        if (c.tree.tokenTag(op_token) == .eq) _ = try c.convertTo(d.rhs, rhs, r.store);
+    }
+
+    fn increment(c: *Checker, node: Index) Error!void {
+        const d = c.tree.data(node);
+        const word = if (c.tree.tag(node) == .increment) "increment" else "decrement";
+        const lhs = try c.expr(d.lhs);
+        if (!c.pool.isRef(lhs.ty)) return c.notAssignable(d.lhs, lhs.ty, "modify");
+        const r = c.pool.get(lhs.ty).ref;
+        if (r.store != .i32 and r.store != .u32) return c.failAt(d.lhs, "{s} statement can only be applied to an integer scalar", .{word});
+        if (r.access == .read) return c.failToken(c.tree.mainToken(node), "cannot modify read-only type '{s}'", .{try c.typeName(lhs.ty)});
+    }
+
+    /// The pipeline stage of a function that is an entry point.
+    fn stageOf(c: *const Checker, f: ast.FnDecl) ?Stage {
+        for (c.tree.list(f.attrs_start, f.attrs_end)) |a| {
+            if (c.tree.tag(a) != .attr) continue;
+            if (std.meta.stringToEnum(Stage, c.tree.tokenText(c.tree.mainToken(a)))) |s| return s;
+        }
+        return null;
+    }
+
+    /// The span from a function's `fn` to the end of its name, which is where Tint's call-chain notes point.
+    fn fnHeadSpan(c: *const Checker, fn_node: Index) source.Span {
+        const f = c.tree.extraData(ast.FnDecl, c.tree.data(fn_node).lhs);
+        const first = c.tree.tokens[c.tree.mainToken(fn_node)];
+        const name = c.tree.tokens[f.name_token];
+        return .{ .start = first.start, .len = name.start + name.len - first.start };
+    }
+
+    /// Reports the first `discard` or fragment-only built-in that an entry point of another stage reaches, directly or
+    /// through calls. Tint reports these after every function is checked, so type errors in later functions come first.
+    fn stages(c: *Checker) Error!void {
+        const top = c.tree.data(0);
+        for (c.tree.list(top.lhs, top.rhs)) |entry| {
+            if (c.tree.tag(entry) != .fn_decl) continue;
+            const stage = c.stageOf(c.tree.extraData(ast.FnDecl, c.tree.data(entry).lhs)) orelse continue;
+            if (stage == .fragment) continue;
+            // The functions the entry point reaches, each with the one that first called it.
+            var parent: std.AutoHashMapUnmanaged(Index, Index) = .empty;
+            try parent.put(c.gpa, entry, entry);
+            var queue: std.ArrayList(Index) = .empty;
+            try queue.append(c.gpa, entry);
+            var head: usize = 0;
+            while (head < queue.items.len) : (head += 1) {
+                for (c.calls.items) |edge| {
+                    if (edge.caller != queue.items[head] or parent.contains(edge.callee)) continue;
+                    try parent.put(c.gpa, edge.callee, edge.caller);
+                    try queue.append(c.gpa, edge.callee);
+                }
+            }
+            for (c.uses.items) |use| {
+                if (!parent.contains(use.function)) continue;
+                var notes: std.ArrayList(diag.Note) = .empty;
+                var f = use.function;
+                if (f != entry) while (true) {
+                    const name = c.tree.tokenText(c.tree.extraData(ast.FnDecl, c.tree.data(f).lhs).name_token);
+                    const kind = if (f == entry) "entry point" else "function";
+                    try notes.append(c.gpa, .{ .span = c.fnHeadSpan(f), .message = try std.fmt.allocPrint(c.gpa, "called by {s} '{s}'", .{ kind, name }) });
+                    if (f == entry) break;
+                    f = parent.get(f).?;
+                };
+                const message = switch (use.kind) {
+                    .discard => try std.fmt.allocPrint(c.gpa, "discard statement cannot be used in {s} pipeline stage", .{@tagName(stage)}),
+                    .fragment_builtin => try std.fmt.allocPrint(c.gpa, "built-in cannot be used by {s} pipeline stage", .{@tagName(stage)}),
+                };
+                const span = if (use.kind == .discard) c.tree.mainSpan(use.node) else c.nodeSpan(use.node);
+                c.failure = .{ .span = span, .message = message, .notes = notes.items };
+                return error.Failed;
+            }
         }
     }
 
@@ -1124,6 +1468,7 @@ const Checker = struct {
                 },
             }
         }
+        try c.stages();
     }
 };
 
@@ -1178,9 +1523,9 @@ test "an allocation failure at any point is reported and nothing leaks" {
         \\  let sample = textureSampleLevel(tex, smp, vec2f(0), 1.0, vec2(1, -1)) + vec4f(f32(arrayLength(&rt)));
         \\  var v = vec4f(V, 1);
         \\  let q = &v;
-        \\  v.xy = vec2f(1.0);
+        \\  v.x = 1.0;
         \\  let t = p * (*q).xyz + g.a - f32(i % 3u) + f32(!true) + f32(u32(-1i) >> 2u);
-        \\  return t + (*q)[i] + f32(g.b[1].x);
+        \\  return t.x + (*q)[i] + f32(g.b[1].x);
         \\}
     ;
     var parse_arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -1349,15 +1694,36 @@ test "texture calls convert their arguments and have the texel type" {
     try std.testing.expectEqual(try pool.vec(4, .f32), p.checked.adjusted.get(argNode(p.tree, store, 2)).?.ty);
 }
 
-test "a user function call keeps the unknown type and stays acceptable to built-ins" {
+test "a user function call has the callee's result type and converts its arguments to the parameters" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const p = try checkTree(arena.allocator(),
-        \\fn g() -> f32 { return 1; }
-        \\fn f() { let a = max(g(), 1.0); let b = sin(g()) + 1; }
+        \\fn g(a: f32, b: vec2u) -> f32 { return a; }
+        \\fn h() { }
+        \\fn f(x: u32) { let a = max(g(1, vec2(x)), 1.0); h(); g(2.5, vec2u()); }
     );
-    try std.testing.expectEqual(TypeId.unknown, p.checked.node_types[callNamed(p.tree, "max", 0)]);
-    try std.testing.expectEqual(TypeId.unknown, p.checked.node_types[callNamed(p.tree, "sin", 0)]);
+    var pool = p.checked.pool;
+    const g0 = callNamed(p.tree, "g", 0);
+    try std.testing.expectEqual(TypeId.f32, p.checked.node_types[g0]);
+    try std.testing.expectEqual(TypeId.f32, p.checked.node_types[callNamed(p.tree, "max", 0)]);
+    const one = p.checked.adjusted.get(argNode(p.tree, g0, 0)).?;
+    try std.testing.expectEqual(TypeId.f32, one.ty);
+    try std.testing.expect(one.value.?.eql(.{ .f32 = 1 }));
+    try std.testing.expectEqual(try pool.vec(2, .u32), p.checked.node_types[argNode(p.tree, g0, 1)]);
+    // A call has no value: the result of a call is never a constant.
+    try std.testing.expect(!p.checked.values.contains(g0));
+    // A function without a result has none, which only a call statement may use.
+    try std.testing.expectEqual(TypeId.invalid, p.checked.node_types[callNamed(p.tree, "h", 0)]);
+}
+
+test "a function is checked after the functions it calls" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const scalar = try checkWith(a, a, "fn f() { let x = g(); } fn g() -> i32 { let y: u32 = 1i; return 1; }");
+    try std.testing.expectEqualStrings("cannot initialize 'let' of type 'u32' with value of type 'i32'", scalar.diagnostic.?.message);
+    const local = try checkWith(a, a, "fn g() -> u32 { return 1; } fn f() { var a: array<f32, g()>; }");
+    try std.testing.expectEqualStrings("array count must evaluate to a constant integer expression or override variable", local.diagnostic.?.message);
 }
 
 test "a template argument that is a value is not a type" {
@@ -1366,8 +1732,8 @@ test "a template argument that is a value is not a type" {
     const checked = try checkWith(arena.allocator(), arena.allocator(), "const a = vec3<1 + 2>(); ");
     try std.testing.expectEqualStrings("cannot use value of type 'abstract-int' as type", checked.diagnostic.?.message);
     try std.testing.expectEqual(@as(u32, 15), checked.diagnostic.?.span.start);
-    const unknown_arg = try checkWith(arena.allocator(), arena.allocator(), "fn g() -> f32 { return 1; } fn f() { let a = vec3<1 + g()>(); }");
-    try std.testing.expectEqualStrings("cannot use value as type", unknown_arg.diagnostic.?.message);
+    const call_arg = try checkWith(arena.allocator(), arena.allocator(), "fn g() -> f32 { return 1; } fn f() { let a = vec3<1 + g()>(); }");
+    try std.testing.expectEqualStrings("cannot use value of type 'f32' as type", call_arg.diagnostic.?.message);
 }
 
 test "the first non-constant sub-expression is where a const initializer fails" {
@@ -1377,4 +1743,114 @@ test "the first non-constant sub-expression is where a const initializer fails" 
     const checked = try checkWith(arena.allocator(), arena.allocator(), text);
     try std.testing.expectEqualStrings("const initializer requires a const-expression, but expression is a runtime-expression", checked.diagnostic.?.message);
     try std.testing.expectEqual(@as(u32, @intCast(std.mem.indexOf(u8, text, "x)").?)), checked.diagnostic.?.span.start);
+}
+
+/// The diagnostic of checking `text`, which must be an error.
+fn failure(arena: Allocator, text: []const u8) !diag.Diagnostic {
+    const checked = try checkWith(arena, arena, text);
+    return checked.diagnostic.?;
+}
+
+test "assigning to a let, const or parameter names where it was declared" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const let = try failure(a, "fn f() { let i = 1; i = 2; }");
+    try std.testing.expectEqualStrings("cannot assign to 'let i'", let.message);
+    try std.testing.expectEqual(@as(usize, 2), let.notes.len);
+    try std.testing.expectEqualStrings("'let' variables are immutable", let.notes[0].message);
+    try std.testing.expectEqualStrings("'let i' declared here", let.notes[1].message);
+    try std.testing.expectEqual(@as(u32, 13), let.notes[1].span.start);
+
+    const param = try failure(a, "fn f(p: i32) { p = 1; }");
+    try std.testing.expectEqualStrings("cannot assign to parameter 'p'", param.message);
+    try std.testing.expectEqualStrings("parameters are immutable", param.notes[0].message);
+    try std.testing.expectEqualStrings("parameter 'p' declared here", param.notes[1].message);
+
+    const constant = try failure(a, "fn f() { const c = 1; c = 2; }");
+    try std.testing.expectEqualStrings("cannot assign to 'const c'", constant.message);
+    try std.testing.expectEqualStrings("'const c' declared here", constant.notes[1].message);
+
+    // Through a member or an index the message is about the value, and the notes still name the declaration.
+    const part = try failure(a, "fn f() { let v = vec2f(); v.x = 1.0; }");
+    try std.testing.expectEqualStrings("cannot assign to value of type 'f32'", part.message);
+    try std.testing.expectEqualStrings("'let v' declared here", part.notes[1].message);
+    const param_part = try failure(a, "fn f(v: vec2f) { v[0] = 1.0; }");
+    try std.testing.expectEqualStrings("cannot assign to value of type 'f32'", param_part.message);
+    try std.testing.expectEqualStrings("parameter 'v' declared here", param_part.notes[1].message);
+
+    const increment = try failure(a, "fn f() { let i = 1; i++; }");
+    try std.testing.expectEqualStrings("cannot modify 'let'", increment.message);
+    try std.testing.expectEqualStrings("'let i' declared here", increment.notes[0].message);
+    const increment_param = try failure(a, "fn f(p: i32) { p++; }");
+    try std.testing.expectEqualStrings("cannot modify function parameter", increment_param.message);
+    const increment_part = try failure(a, "fn f(v: vec2i) { v.x++; }");
+    try std.testing.expectEqualStrings("cannot modify value of type 'i32'", increment_part.message);
+    const increment_let_part = try failure(a, "fn f() { let v = vec2i(); v.x++; }");
+    try std.testing.expectEqualStrings("cannot modify value of type 'i32'", increment_let_part.message);
+    try std.testing.expectEqual(@as(usize, 1), increment_let_part.notes.len);
+    const call = try failure(a, "fn g() -> i32 { return 1; } fn f() { g() = 1; }");
+    try std.testing.expectEqual(@as(usize, 0), call.notes.len);
+}
+
+test "a stage error names the calls that lead from the entry point to it" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const text =
+        \\fn g() { discard; }
+        \\fn h() { g(); }
+        \\@compute @workgroup_size(1) fn main() { h(); }
+    ;
+    const d = try failure(a, text);
+    try std.testing.expectEqualStrings("discard statement cannot be used in compute pipeline stage", d.message);
+    try std.testing.expectEqual(@as(usize, 3), d.notes.len);
+    try std.testing.expectEqualStrings("called by function 'g'", d.notes[0].message);
+    try std.testing.expectEqualStrings("called by function 'h'", d.notes[1].message);
+    try std.testing.expectEqualStrings("called by entry point 'main'", d.notes[2].message);
+    try std.testing.expectEqualStrings("fn g", text[d.notes[0].span.start..][0..d.notes[0].span.len]);
+    try std.testing.expectEqualStrings("fn main", text[d.notes[2].span.start..][0..d.notes[2].span.len]);
+    // Used directly by the entry point there is no chain; a function no entry point reaches is not judged; fragment is fine.
+    const direct = try failure(a, "@vertex fn v() { discard; }");
+    try std.testing.expectEqual(@as(usize, 0), direct.notes.len);
+    _ = try checkTree(a, "fn k() { discard; } fn m() { k(); } @fragment fn fs() { m(); } @compute @workgroup_size(1) fn cs() { }");
+    // Two entry points reach the same function: the first one to be wrong is reported.
+    const two = try failure(a, "fn k() { discard; } @fragment fn fs() { k(); } @vertex fn vs() { k(); }");
+    try std.testing.expectEqualStrings("discard statement cannot be used in vertex pipeline stage", two.message);
+}
+
+test "a type with a runtime-sized array is blamed where the array is, with the use as a note" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const text = "struct S { a: u32, b: array<u32> }\nfn f(p: S) { }";
+    const d = try failure(a, text);
+    try std.testing.expectEqualStrings("runtime-sized arrays must be used with an address space", d.message);
+    try std.testing.expectEqualStrings("array<u32>", text[d.span.start..][0..d.span.len]);
+    try std.testing.expectEqualStrings("while analyzing structure member S.b", d.notes[0].message);
+    try std.testing.expectEqualStrings("while instantiating parameter p", d.notes[1].message);
+    const local = try failure(a, "struct S { b: array<u32> } fn f() { var x: S; }");
+    try std.testing.expectEqualStrings("runtime-sized arrays cannot be used in the <function> address space", local.message);
+    try std.testing.expectEqualStrings("while instantiating 'var' x", local.notes[1].message);
+    const result = try failure(a, "struct S { b: array<u32> } fn f() -> S { }");
+    try std.testing.expectEqualStrings("while instantiating return type for f", result.notes[1].message);
+    // A runtime-sized array in a storage buffer is what the language is for.
+    _ = try checkTree(a, "struct S { n: u32, b: array<u32> } @group(0) @binding(0) var<storage, read_write> s: S; fn f() { s.b[0] = s.n; let p = &s.b; }");
+}
+
+test "break and continue are legal in loop bodies only, and loops that cannot exit are errors" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    _ = try checkTree(a, "fn f() { for (var i = 0; i < 2; i++) { if (i == 1) { continue; } { break; } } }");
+    const outside = try failure(a, "fn f() { for (var i = 0; i < 2; i++) { } continue; }");
+    try std.testing.expectEqualStrings("continue statement must be in a loop", outside.message);
+    // The spec's behaviors: a loop with no way out has no behavior at all, which is an error.
+    const forever = try failure(a, "fn f() { for (;;) { } }");
+    try std.testing.expectEqualStrings("for-loop does not exit", forever.message);
+    _ = try checkTree(a, "fn f() { for (;;) { break; } }");
+    _ = try checkTree(a, "fn f() -> i32 { for (;;) { break; } return 1; }");
+    // By the spec the loop never falls off the end, but naga's analysis cannot see that.
+    const naga_only = try failure(a, "fn f() -> i32 { for (;;) { return 1; } }");
+    try std.testing.expectEqualStrings("missing return at end of function", naga_only.message);
 }

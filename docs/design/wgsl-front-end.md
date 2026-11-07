@@ -18,6 +18,10 @@ Disagreements already measured (Chromium 1243 / Chrome 153, wgpu-native v29.0.1.
 | `mix`, `reflect` or `smoothstep` with constant arguments where a constant is required (`const`, module `var` initializer, array count, attribute, texture offset); also `mix`/`smoothstep` with abstract arguments anywhere | accept | reject (not implemented as a constant expression) | reject, message: `built-in function 'mix' is not supported in a const-expression` |
 | texture `offset` component outside [-8, 7]; `textureLoad` of a write-only and `textureStore` to a read-only storage texture | reject | accept | reject |
 | `fwidth(1)` (abstract integer argument) | accept | reject | reject, `no matching call to 'fwidth(abstract-int)'` |
+| `v.xy = …` or `v.xy += …` (assigning to a swizzle of several components, also through a pointer) | accept | reject | reject, `cannot assign to value of type 'vec2<f32>'` |
+| `for (;;) { }`, `for (;;) { discard; }` (a `for` with no way out) | reject (`for-loop does not exit`) | accept | reject |
+| `fn f() -> i32 { for (;;) { return 1; } }`, and a function whose result relies on such a loop never exiting | accept (its behavior is {Return}) | reject (not all paths return) | reject, `missing return at end of function` |
+| `x /= 0` and `x %= 0u` (compound assignment, variable numerator) | reject | accept | reject, `integer division by zero is invalid` |
 
 ## Inventory (first scope)
 
@@ -192,7 +196,7 @@ Each slice lands with its unit tests and cases, `zig build test`, `check-style` 
    - Tint's type names.
    Cases: `cases/types`. Depends on 4. Decisions later slices rely on:
    - `check` writes `node_types` (per node: expression type, `ref` for a `var` name, abstract types kept; declaration and type-expression nodes hold the declared type), `values` (constants, in `node_types`' type) and `adjusted` (what the consumer sees after the load rule or an abstract conversion, with the converted constant). Lowering reads `adjusted` first.
-   - A call to a built-in or user function has type `types.unknown`, which every check accepts and which makes the enclosing expression `unknown`; slices 6 and 7 replace it. Statements are only walked for their expressions (`let`/`var`/`const` initializers are checked; assignment, conditions, `return` and the rest are slice 7).
+   - A call to a built-in or user function had type `types.unknown` until slices 6 and 7, which removed it. Statements were only walked for their expressions until slice 7.
    - Literals that do not fit are found by a scan before name resolution (`check.scanLiterals`), because Tint reports them while parsing.
    - Operators and constructors are code in `builtins.zig` (types in, types out), not a table; slice 6 adds the function table beside them. `types.zig` has no layout yet (slice 8).
    - The checker follows postfix chains (`a.b.c...`) recursively and stops at 512 links with an error; binary chains are iterative.
@@ -203,7 +207,7 @@ Each slice lands with its unit tests and cases, `zig build test`, `check-style` 
    - A call with all-constant arguments of a `@const` function is folded by `consteval.call` (`f32` computed in `f64`, rounded once; `round` ties to even). Its errors are Tint's, at the call; texture offset errors at the `offset` argument.
    - `select` with abstract values and a runtime condition makes them `i32`/`f32`; with a constant condition the result stays abstract.
    - A call that is a whole statement discards its value (`stmt_call`): a value-returning built-in there is `ignoring return value of builtin 'max'`, and `textureStore` used as a value is an error. Slice 7 reuses `stmt_call` for user functions.
-   - Stage restrictions (`textureSample` is fragment-only, `fwidth`) and uniformity are not in `Fn`; slices 7 and 9 add them. A user function call keeps type `unknown`, so an array count that is one is still `unsupported`.
+   - Stage restrictions (`textureSample` is fragment-only, `fwidth`) and uniformity are not in `Fn`; slices 7 and 9 add them.
    - `constExpr` wraps every expression that must be constant. A `const` initializer that is not constant fails at its first non-constant sub-expression (children before parents, left to right), not at the whole initializer.
    - A type position holding a value (`vec3<1>`) and template arguments on a value, a user function or a built-in function are errors (found by the no-crash loop).
 7. **Statements and functions.** `check` for function bodies. Covers:
@@ -214,6 +218,14 @@ Each slice lands with its unit tests and cases, `zig build test`, `check-style` 
    - `return` type, and function calls (arity, types, no recursion);
    - stage-restricted builtins and `discard` reached from the wrong stage, transitively.
    Cases: `cases/statements`. Depends on 6.
+   Decisions later slices rely on:
+   - `wgsl.Phase.statements` is the whole pipeline so far (`compile`). `types.unknown` is gone: a user call has the callee's result type (`node_types[fn_decl]`, `invalid` for none, which only a call statement may drop), its arguments are converted to the parameter types (`node_types[fn_param]`, `adjusted`), and a call is never a constant. Calls outside function bodies were already refused by name resolution.
+   - Statements return a behavior (the spec's {Next, Break, Continue, Return}) for the statements in scope: sequences, blocks, `if`, `for` (desugared as the spec says), `return`, `break`, `continue`. A function with a result must behave exactly {Return} (error at its closing brace), and a `for` whose behavior is empty is `for-loop does not exit`. naga assumes every loop can exit, so the same check runs a second time with that rule and fails alike (table above).
+   - `while`, `loop` (with `continuing` and `break if`), `switch` and `_ =` are `unsupported`, flagged when the walk reaches them (not before, so an earlier ordinary error wins).
+   - Stage restrictions: `discard` and `Fn.fragmentOnly` (`fwidth`, `textureSample`) are recorded per function with the call edges between user functions. After every function is checked, each non-fragment entry point (the function carries `@vertex` or `@compute`; slice 8 validates attributes) reports the first one it reaches, with Tint's notes `called by function 'g'` up to `called by entry point 'main'`. An entry point cannot be called (error at the callee).
+   - The assignment and increment errors, their positions and notes are Tint's: a `let`, `const` or parameter on the left names its declaration in a note; positions are the left side, except type, read-only and constructibility errors, which sit on the operator. A compound assignment is `lhs = lhs op rhs` with the operator's overload for the left side's store type.
+   - `Checker.instantiation` classifies a type as constructible, runtime-sized (a runtime array, or a struct ending in one), or a handle (pointer, texture, sampler). A `let` and a parameter reject the first two, a local `var` and a result reject all but constructible. Slice 8 reuses it for module-scope `var` and storage.
+   - A parenthesized type is accepted inside template arguments (`array<(f32), 2>`: Tint and naga accept it) and rejected as an annotation (`x: (f32)`: both reject, in the parser). Name resolution keeps parentheses transparent in type position only.
 8. **Module interface.** Covers:
    - address space rules (what may live where; access modes, defaults and legality; a runtime array only last in storage; `arrayLength` operand);
    - layout (AlignOf, SizeOf, offsets and strides), and the uniform constraints at naga's strictness (see the acceptance rule);

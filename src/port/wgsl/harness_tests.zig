@@ -147,6 +147,7 @@ fn exerciseCheck(arena: std.mem.Allocator, text: []const u8, tree: ast.Ast, res:
     try std.testing.expectEqual(tree.nodes.len, checked.node_types.len);
     if (checked.diagnostic) |d| {
         try std.testing.expect(d.span.start <= text.len and d.span.end() <= text.len);
+        for (d.notes) |n| try std.testing.expect(n.span.start <= text.len and n.span.end() <= text.len);
         var w: std.Io.Writer.Discarding = .init(&.{});
         try diag.render(&w.writer, .{ .path = "fuzz.wgsl", .text = text }, d);
         return;

@@ -50,7 +50,7 @@ pub const Result = struct {
 };
 
 /// The front end's phases in pipeline order. A conformance case in `cases/<phase>/` is judged by the pipeline up to that phase.
-pub const Phase = enum { parse, resolve, types, builtins };
+pub const Phase = enum { parse, resolve, types, builtins, statements };
 
 /// Runs the front end over `src` up to and including `last` (parsing, name resolution and the typing of expressions so far;
 /// each later phase adds its checks here). Bad input never makes it return an error or panic. `src.text` must outlive the
@@ -82,7 +82,7 @@ pub fn compileThrough(gpa: std.mem.Allocator, src: Source, last: Phase) error{Ou
 /// Runs the whole front end over `src`. Bad input never makes it return an error or panic. `src.text` must outlive the
 /// result's use of spans into it.
 pub fn compile(gpa: std.mem.Allocator, src: Source) error{OutOfMemory}!Result {
-    return compileThrough(gpa, src, .builtins);
+    return compileThrough(gpa, src, .statements);
 }
 
 test "compile accepts a module and reports the first parse error with its rendering" {

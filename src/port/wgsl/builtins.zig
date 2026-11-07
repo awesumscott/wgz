@@ -291,6 +291,11 @@ pub const Fn = enum {
         };
     }
 
+    /// Whether only a fragment shader may call the function (the derivative and implicit-level sampling functions).
+    pub fn fragmentOnly(f: Fn) bool {
+        return f == .fwidth or f == .textureSample;
+    }
+
     /// Whether naga cannot evaluate a call with constant arguments as a constant expression (it reports "Not implemented
     /// as constant expression"), which the front end treats as an error where a constant is required.
     pub fn nagaCannotFold(f: Fn) bool {

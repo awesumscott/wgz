@@ -2,8 +2,7 @@
 //! concretization of the abstract numeric types, and `name`, which prints types the way Tint does in messages
 //! (`vec3<f32>`, `mat2x3<f32>`, `abstract-float`, `array<f32, 4>`, `ref<function, i32, read_write>`).
 //!
-//! `unknown` is not a WGSL type: it is the type of an expression whose type a later slice computes (the result of a call
-//! to a built-in or user function), and every check accepts it. Layout (sizes, alignments, strides) is not here yet.
+//! Layout (sizes, alignments, strides) is not here yet.
 const std = @import("std");
 const resolve = @import("resolve.zig");
 
@@ -17,7 +16,6 @@ pub const TypeId = enum(u32) {
     i32,
     u32,
     f32,
-    unknown,
     sampler,
     /// No type: the entry of a node that is not an expression or declaration.
     invalid = std.math.maxInt(u32),
@@ -44,7 +42,6 @@ pub const Type = union(enum) {
     i32,
     u32,
     f32,
-    unknown,
     sampler,
     vec: struct { n: u8, elem: TypeId },
     /// `cols` columns of `vec<rows>`.
@@ -74,7 +71,7 @@ pub const Pool = struct {
     /// A pool holding the fixed types. `gpa` is meant to be an arena: nothing is freed.
     pub fn init(gpa: Allocator) Allocator.Error!Pool {
         var p: Pool = .{ .gpa = gpa };
-        inline for (.{ .abstract_int, .abstract_float, .bool, .i32, .u32, .f32, .unknown, .sampler }) |tag| {
+        inline for (.{ .abstract_int, .abstract_float, .bool, .i32, .u32, .f32, .sampler }) |tag| {
             const t: Type = tag;
             _ = try p.intern(t);
         }
@@ -251,7 +248,6 @@ pub const Pool = struct {
             .i32 => try w.writeAll("i32"),
             .u32 => try w.writeAll("u32"),
             .f32 => try w.writeAll("f32"),
-            .unknown => try w.writeAll("<unknown>"),
             .sampler => try w.writeAll("sampler"),
             .vec => |v| {
                 try w.print("vec{d}<", .{v.n});
@@ -329,7 +325,6 @@ test "names are Tint's" {
         .{ .abstract_float, "abstract-float" },
         .{ .bool, "bool" },
         .{ .u32, "u32" },
-        .{ .unknown, "<unknown>" },
         .{ .sampler, "sampler" },
         .{ v3, "vec3<f32>" },
         .{ try p.vec(2, .bool), "vec2<bool>" },
