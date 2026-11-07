@@ -127,6 +127,26 @@ pub fn mapProblem(buf: []u8, usage: u64, buffer_size: u64, mode: u64, offset: u6
 
 // ---------------------------------------------------------------- the object
 
+const Sync = enum { flush, invalidate };
+
+/// Flushes or invalidates `[offset, offset + size)` of an allocation in non-coherent memory, rounded out to `nonCoherentAtomSize`
+/// (the allocation owns whole atoms, see `Device.createBufferLocked`, so the range never reaches a neighbour).
+fn syncAllocation(dev: *Device, a: alloc.Allocation, offset: u64, size: u64, how: Sync) vk.Error!void {
+    const atom: u64 = @max(dev.adapter.desc.limits.nonCoherentAtomSize, 1);
+    const begin = std.mem.alignBackward(u64, a.offset + offset, atom);
+    const end = @min(std.mem.alignForward(u64, a.offset + offset + size, atom), a.block_size);
+    const range: vc.VkMappedMemoryRange = .{
+        .sType = vc.VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+        .memory = vk.handleFrom(vc.VkDeviceMemory, a.memory),
+        .offset = begin,
+        .size = end - begin,
+    };
+    switch (how) {
+        .flush => try vk.call(dev.fns.vkFlushMappedMemoryRanges, .{ dev.handle, 1, &range }),
+        .invalidate => try vk.call(dev.fns.vkInvalidateMappedMemoryRanges, .{ dev.handle, 1, &range }),
+    }
+}
+
 /// How a mapped buffer may be used.
 pub const MapMode = enum { read, write };
 
@@ -234,6 +254,8 @@ pub const Buffer = struct {
         // The fill is the last fallible step: once recorded, the buffer must live until the pending writes retire.
         if (host_visible) {
             @memset(mem.allocation.mapped.?[0..size], 0);
+            // Non-coherent memory keeps the zeros in the CPU's cache until flushed; the first read map invalidates it.
+            if (!mem.coherent) try syncAllocation(dev, mem.allocation, 0, size, .flush);
         } else if (staging == null) {
             const cmd = try dev.pendingCommandsLocked();
             try dev.notePendingUseLocked(self);
@@ -281,12 +303,13 @@ pub const Buffer = struct {
     /// `wgpuBufferDestroy`: the buffer is unusable from now on, its pending map aborts, and its memory is freed once the GPU is done.
     pub fn destroyNow(self: *Buffer) void {
         if (self.object.state() == .invalid) return;
-        self.abortPending("the buffer was destroyed");
         const dev = self.device;
         dev.mutex.lock();
+        const taken = self.takePendingLocked();
         self.object.setState(.destroyed);
         self.releaseResourcesLocked();
         dev.mutex.unlock();
+        self.fireAborted(taken, "the buffer was destroyed");
     }
 
     /// Why a call on this buffer cannot go ahead because of its state, or null. For `.valid` buffers only.
@@ -431,47 +454,46 @@ pub const Buffer = struct {
         self.map = .{ .mapped = .{ .mode = p.mode, .offset = p.offset, .size = p.size, .staging = null } };
     }
 
-    const Sync = enum { flush, invalidate };
-
-    /// Flushes or invalidates `[offset, offset + size)` of the buffer's non-coherent memory, rounded out to `nonCoherentAtomSize`.
+    /// Flushes or invalidates `[offset, offset + size)` of the buffer's non-coherent memory.
     fn syncRange(self: *Buffer, offset: u64, size: u64, how: Sync) vk.Error!void {
-        const dev = self.device;
-        const a = self.allocation.?;
-        const atom: u64 = @max(dev.adapter.desc.limits.nonCoherentAtomSize, 1);
-        const begin = std.mem.alignBackward(u64, a.offset + offset, atom);
-        const end = @min(std.mem.alignForward(u64, a.offset + offset + size, atom), a.block_size);
-        const range: vc.VkMappedMemoryRange = .{
-            .sType = vc.VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
-            .memory = vk.handleFrom(vc.VkDeviceMemory, a.memory),
-            .offset = begin,
-            .size = end - begin,
+        return syncAllocation(self.device, self.allocation.?, offset, size, how);
+    }
+
+    /// A pending map taken out of its buffer, to be resolved with no lock held.
+    const Taken = struct { info: c.WGPUBufferMapCallbackInfo, queued: bool };
+
+    /// Takes the pending map, if any, leaving the buffer unmapped; it stops being waited for. Caller holds the mutex, and
+    /// changes the buffer's state in the same critical section so that no map can start in between.
+    fn takePendingLocked(self: *Buffer) ?Taken {
+        const p = switch (self.map) {
+            .pending => |p| p,
+            else => return null,
         };
-        switch (how) {
-            .flush => try vk.call(dev.fns.vkFlushMappedMemoryRanges, .{ dev.handle, 1, &range }),
-            .invalidate => try vk.call(dev.fns.vkInvalidateMappedMemoryRanges, .{ dev.handle, 1, &range }),
+        self.map = .unmapped;
+        if (!p.queued) {
+            const i = std.mem.indexOfScalar(*Buffer, self.device.waiting_maps.items, self).?;
+            _ = self.device.waiting_maps.orderedRemove(i);
         }
+        return .{ .info = p.info, .queued = p.queued };
+    }
+
+    /// Fires the callback of a map taken by `takePendingLocked` as `Aborted`, with no lock held, and drops the map's reference.
+    fn fireAborted(self: *Buffer, t: ?Taken, why: []const u8) void {
+        const taken = t orelse return;
+        if (taken.info.callback) |cb| {
+            const message: events.Message = .init(why);
+            cb(c.WGPUMapAsyncStatus_Aborted, message.view(), taken.info.userdata1, taken.info.userdata2);
+        }
+        // A queued entry holds its own reference and drops it when it finds the map gone.
+        if (!taken.queued) object.release(self);
     }
 
     /// Resolves a pending map as `Aborted` (nothing if there is none). Fires its callback with no lock held.
     fn abortPending(self: *Buffer, why: []const u8) void {
-        const dev = self.device;
-        dev.mutex.lock();
-        const p = switch (self.map) {
-            .pending => |p| p,
-            else => return dev.mutex.unlock(),
-        };
-        self.map = .unmapped;
-        if (!p.queued) {
-            const i = std.mem.indexOfScalar(*Buffer, dev.waiting_maps.items, self).?;
-            _ = dev.waiting_maps.orderedRemove(i);
-        }
-        dev.mutex.unlock();
-        if (p.info.callback) |cb| {
-            const message: events.Message = .init(why);
-            cb(c.WGPUMapAsyncStatus_Aborted, message.view(), p.info.userdata1, p.info.userdata2);
-        }
-        // A queued entry holds its own reference and drops it when it finds the map gone.
-        if (!p.queued) object.release(self);
+        self.device.mutex.lock();
+        const taken = self.takePendingLocked();
+        self.device.mutex.unlock();
+        self.fireAborted(taken, why);
     }
 
     /// `wgpuBufferUnmap`: ends a mapping, aborts a pending map, and for a buffer mapped at creation in memory the CPU cannot see
@@ -499,10 +521,11 @@ pub const Buffer = struct {
                 };
             }
         }
+        const taken = self.takePendingLocked();
         dev.mutex.unlock();
         if (lost) |e| dev.instance().deliver(e, dev.lostMode());
         if (problem) |m| dev.fail(.validation, "wgpuBufferUnmap", "{s}", .{m});
-        self.abortPending("the buffer was unmapped");
+        self.fireAborted(taken, "the buffer was unmapped");
     }
 
     /// Records the copy of the staging buffer of a buffer mapped at creation into pending writes, and frees the staging memory

@@ -73,8 +73,9 @@ pub const BufferState = struct {
     used: bool = false,
     /// The last write, `access == 0` when there is none.
     write: Access = .{},
-    /// The stages (and accesses) that read the buffer after the last write and are made visible to it already.
-    visible: Access = .{},
+    /// The uses that read the buffer after the last write and are made visible to it already. Per use, not per stage and access:
+    /// a barrier to (vertex, uniform) and one to (fragment, storage read) do not cover (fragment, uniform).
+    visible: std.EnumSet(Usage) = .empty,
     /// The stages that read since the last write, whether or not they needed a barrier (they must finish before the next write).
     read_stages: u64 = 0,
 
@@ -93,15 +94,14 @@ pub const BufferState = struct {
                 .dst_access = next.access,
             } else null;
             self.write = next;
-            self.visible = .{};
+            self.visible = .empty;
             self.read_stages = 0;
             return barrier;
         }
         self.read_stages |= next.stage;
         if (self.write.access == 0) return null;
-        if (self.visible.stage & next.stage == next.stage and self.visible.access & next.access == next.access) return null;
-        self.visible.stage |= next.stage;
-        self.visible.access |= next.access;
+        if (self.visible.contains(usage)) return null;
+        self.visible.insert(usage);
         return .{ .src_stage = self.write.stage, .src_access = self.write.access, .dst_stage = next.stage, .dst_access = next.access };
     }
 };
@@ -164,6 +164,18 @@ test "reads after reads need nothing, and a read already made visible is not bar
     try t.expectEqual(Usage.vertex.access().stage, b.dst_stage);
     try expectBarrier(null, s.use(.vertex));
     try expectBarrier(null, s.use(.copy_src));
+}
+
+test "visibility is per usage: a barrier to one stage and access does not cover another combination" {
+    var s: BufferState = .{};
+    _ = s.use(.copy_dst);
+    try t.expect(s.use(.uniform_vertex) != null);
+    try t.expect(s.use(.storage_read_fragment) != null);
+    // (fragment, uniform) was never made visible, though vertex-uniform and fragment-storage each were
+    const b = s.use(.uniform_fragment).?;
+    try t.expectEqual(Usage.uniform_fragment.access().stage, b.dst_stage);
+    try expectBarrier(null, s.use(.uniform_fragment));
+    try expectBarrier(null, s.use(.uniform_vertex));
 }
 
 test "reads of a never-written buffer need no barrier" {

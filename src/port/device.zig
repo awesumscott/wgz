@@ -118,6 +118,10 @@ pub const Device = struct {
     /// Set when the last public reference is gone. Nothing may start GPU work after that (nobody could retire it, and its
     /// references would keep the device alive for ever): `mapAsync` is aborted and a mapped-at-creation upload is dropped.
     closed: std.atomic.Value(bool) = .init(false),
+    /// Set when the GPU itself is gone (`VK_ERROR_DEVICE_LOST`), so nothing it was using needs to outlive the loss. A device that
+    /// is only declared lost because a submission did not complete in time is not dead: the GPU may still be running, and
+    /// what it uses is freed when it says it is done (or when the device is destroyed, after it has drained).
+    gpu_dead: std.atomic.Value(bool) = .init(false),
 
     cmd_pool: vc.VkCommandPool = null,
     /// Command buffers made from the pool, and the ones free for reuse (its capacity is kept at `cmd_total`).
@@ -215,7 +219,7 @@ pub const Device = struct {
         inst.unregisterDevice(self);
         inst.forgetDevice(self.id);
         const was_lost = self.lost.load(.acquire);
-        if (!was_lost) vk.call(self.fns.vkDeviceWaitIdle, .{self.handle}) catch {};
+        vk.call(self.fns.vkDeviceWaitIdle, .{self.handle}) catch {}; // returns at once on a device that is really lost
         const allocator = self.gpa();
         std.debug.assert(self.pending.refs.items.len == 0 and self.waiting_maps.items.len == 0);
         self.pending.refs.deinit(allocator);
@@ -264,7 +268,7 @@ pub const Device = struct {
         self.flushLocked() catch {
             dropped = self.dropPendingLocked();
         };
-        const target: u64 = if (!self.lost.load(.acquire) and self.submitted > self.completed) self.submitted else 0;
+        const target: u64 = if (!self.gpu_dead.load(.acquire) and self.submitted > self.completed) self.submitted else 0;
         self.mutex.unlock();
         for (dropped.items) |r| r.release();
         dropped.deinit(self.gpa());
@@ -302,6 +306,7 @@ pub const Device = struct {
 
     /// Loses the device because the Vulkan call `what` failed with `e`. Caller holds the mutex; the report (if any) goes in `out`.
     pub fn loseOnError(self: *Device, comptime what: []const u8, e: anyerror, out: *?events.Entry) void {
+        if (e == error.DeviceLost) self.gpu_dead.store(true, .release);
         if (self.loseLocked(c.WGPUDeviceLostReason_Unknown, .print("the device was lost: " ++ what ++ " failed with {t}", .{e}))) |entry| {
             if (out.* == null) out.* = entry;
         }
@@ -362,9 +367,18 @@ pub const Device = struct {
         self.fns.vkGetBufferMemoryRequirements2.?(self.handle, &req_info, &req);
         const required, const preferred = class.flags();
         const memory_type = buffer_mod.chooseMemoryType(&self.adapter.desc.memory, req.memoryRequirements.memoryTypeBits, required, preferred) orelse return error.OutOfDeviceMemory;
+        const flags = self.adapter.desc.memory.memoryTypes[memory_type].propertyFlags;
+        var need = req.memoryRequirements.size;
+        var alignment = req.memoryRequirements.alignment;
+        if (flags & vc.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT != 0 and flags & vc.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT == 0) {
+            // Flushes and invalidates cover whole atoms; this buffer's atoms must be its own.
+            const atom: u64 = @max(self.adapter.desc.limits.nonCoherentAtomSize, 1);
+            alignment = @max(alignment, atom);
+            need = std.mem.alignForward(u64, need, atom);
+        }
         const allocation = try self.memory.alloc(.{
-            .size = req.memoryRequirements.size,
-            .alignment = req.memoryRequirements.alignment,
+            .size = need,
+            .alignment = alignment,
             .memory_type = memory_type,
             .kind = .linear,
             .prefers_dedicated = dedicated.prefersDedicatedAllocation != 0 or dedicated.requiresDedicatedAllocation != 0,
@@ -378,7 +392,6 @@ pub const Device = struct {
             .memoryOffset = allocation.offset,
         };
         try vk.call(self.fns.vkBindBufferMemory2, .{ self.handle, 1, &bind });
-        const flags = self.adapter.desc.memory.memoryTypes[memory_type].propertyFlags;
         self.resources += 1;
         return .{
             .buffer = buf,
@@ -397,7 +410,7 @@ pub const Device = struct {
     /// fail: `createBufferLocked` kept room in the deferred list for every buffer it made. Caller holds the mutex.
     pub fn freeBufferLocked(self: *Device, mem: buffer_mod.Memory, serial: u64) void {
         const d: Deferred = .{ .serial = serial, .buffer = mem.buffer, .allocation = mem.allocation };
-        if (serial <= self.completed or self.lost.load(.acquire)) return self.freeNow(d);
+        if (serial <= self.completed or self.gpu_dead.load(.acquire)) return self.freeNow(d);
         self.deferred.appendAssumeCapacity(d);
     }
 
@@ -528,18 +541,19 @@ pub const Device = struct {
 
     /// Reads the timeline and records how far the GPU got. Returns a loss report if reading failed. Caller holds the mutex.
     fn retireLocked(self: *Device) ?events.Entry {
-        if (self.lost.load(.acquire)) return null;
+        if (self.gpu_dead.load(.acquire)) return null;
         var value: u64 = 0;
         vk.call(self.fns.vkGetSemaphoreCounterValue, .{ self.handle, self.timeline, &value }) catch |e| {
+            if (e == error.DeviceLost) self.gpu_dead.store(true, .release);
             return self.loseLocked(c.WGPUDeviceLostReason_Unknown, .print("the device was lost: vkGetSemaphoreCounterValue failed with {t}", .{e}));
         };
         self.completed = @max(self.completed, value);
         return null;
     }
 
-    /// What the GPU is taken to have finished: everything, once the device is lost (nothing more can complete or matter).
+    /// What the GPU is taken to have finished: what the timeline says, or everything once the GPU is dead.
     fn doneThrough(self: *const Device) u64 {
-        return if (self.lost.load(.acquire)) std.math.maxInt(u64) else self.completed;
+        return if (self.gpu_dead.load(.acquire)) std.math.maxInt(u64) else self.completed;
     }
 
     /// Reads the timeline, then retires: recycles the command buffers of finished submissions, runs deferred frees, drops the
@@ -577,7 +591,7 @@ pub const Device = struct {
             s.refs.deinit(allocator);
             allocator.destroy(s);
         }
-        self.queueReadyMaps(through);
+        self.queueReadyMaps(if (self.lost.load(.acquire)) std.math.maxInt(u64) else through); // maps on a lost device resolve Aborted
         return lost;
     }
 
@@ -616,6 +630,7 @@ pub const Device = struct {
         vk.call(self.fns.vkWaitSemaphores, .{ self.handle, &info, timeout_ns }) catch |e| {
             self.mutex.lock();
             defer self.mutex.unlock();
+            if (e != error.Timeout) self.gpu_dead.store(true, .release);
             return self.loseLocked(c.WGPUDeviceLostReason_Unknown, switch (e) {
                 error.Timeout => .print("the device hung: submission {d} did not complete within {d} ms", .{ target, self.hang_timeout_ms }),
                 else => .print("the device was lost: vkWaitSemaphores failed with {t}", .{e}),

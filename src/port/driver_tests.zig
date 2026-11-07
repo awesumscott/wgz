@@ -617,7 +617,7 @@ test "a submission that does not complete in the hang timeout loses the device o
     object.release(s.adapter);
     s.inst.releasePublic();
     try t.expectEqual(@as(usize, 1), s.dev_result.lost_calls); // no Destroyed report on top
-    try t.expectEqual(@as(u32, 0), fake.seen.idle_waits); // a lost device is not waited on
+    try t.expectEqual(@as(u32, 1), fake.seen.idle_waits); // a hung device is drained before it is destroyed (its GPU may still run)
 }
 
 test "other wait failures lose the device too" {

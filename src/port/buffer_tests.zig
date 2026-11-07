@@ -1019,11 +1019,12 @@ test "non-coherent memory is invalidated when a read map completes and flushed a
     try t.expectEqual(@as(u64, 0), fake.seen.last_flush_offset); // rounded down to 64
     try t.expectEqual(@as(u64, 64), fake.seen.last_flush_size); // 8..48 rounds to 0..64
     port.wgpuBufferUnmap(rb);
-    try t.expectEqual(@as(u32, 0), fake.seen.flushes); // reads are not flushed
+    const at_create = fake.seen.flushes; // the zero-fill of each new buffer
+    try t.expectEqual(@as(u32, 1), at_create);
     const lb = rig.mappedBuffer(copy_src | copy_dst, 100); // device-local type, host-visible but not coherent
     @memcpy(@as([*]u8, @ptrCast(port.wgpuBufferGetMappedRange(lb, 0, 100).?))[0..4], "flsh");
     port.wgpuBufferUnmap(lb);
-    try t.expectEqual(@as(u32, 1), fake.seen.flushes);
+    try t.expectEqual(at_create + 2, fake.seen.flushes); // its zero-fill and the unmap
     try t.expectEqual(@as(u64, 128), fake.seen.last_flush_size);
     port.wgpuBufferRelease(rb);
     port.wgpuBufferRelease(lb);
@@ -1032,7 +1033,7 @@ test "non-coherent memory is invalidated when a read map completes and flushed a
 
 // ---------------------------------------------------------------- loss, hang and teardown
 
-test "a hung submission loses the device: the pending map is aborted and nothing leaks" {
+test "a hung submission loses the device, but nothing it may still be using is freed until the GPU has finished" {
     var rig: Rig = undefined;
     try rig.init(.{ .auto_complete = false, .wait_result = vc.VK_TIMEOUT });
     rig.device.hang_timeout_ms = 3;
@@ -1050,6 +1051,28 @@ test "a hung submission loses the device: the pending map is aborted and nothing
     try t.expectEqual(@as(u64, 3 * std.time.ns_per_ms), fake.seen.wait_timeout_ns);
     port.wgpuBufferRelease(a);
     port.wgpuBufferRelease(rb);
+    _ = port.wgpuDevicePoll(rig.dev, 0, null);
+    try t.expectEqual(@as(i32, 2), fake.seen.live_buffers); // the GPU never said it was done: its buffers stay
+    try t.expectEqual(@as(u32, 0), fake.seen.violations);
+    fake.config.counter_value = fake.seen.last_signal; // it was only slow
+    fake.config.wait_result = vc.VK_SUCCESS;
+    _ = port.wgpuDevicePoll(rig.dev, 0, null);
+    try t.expectEqual(@as(i32, 0), fake.seen.live_buffers);
+    try rig.deinit();
+    try t.expect(fake.seen.idle_waits >= 1); // the device is destroyed only after the queue drained
+}
+
+test "the last public release waits for a hung GPU again, and the device is destroyed only after it drained" {
+    var rig: Rig = undefined;
+    try rig.init(.{ .auto_complete = false, .wait_result = vc.VK_TIMEOUT });
+    rig.device.hang_timeout_ms = 3;
+    const a = rig.buffer(copy_src | copy_dst, 16);
+    const b = rig.buffer(copy_src | copy_dst, 16);
+    rig.copy(a, 0, b, 0, 16);
+    try t.expect(port.wgpuDevicePoll(rig.dev, 1, null) != 0);
+    port.wgpuBufferRelease(a);
+    port.wgpuBufferRelease(b);
+    fake.config.wait_result = vc.VK_SUCCESS; // the quiesce at the last release waits again, and this time the GPU is there
     try rig.deinit();
 }
 
@@ -1317,6 +1340,119 @@ test "after the last public device release a map is aborted and an upload is dro
     port.wgpuBufferUnmap(m);
     try t.expectEqual(@as(usize, 0), rig.device.pending.refs.items.len);
     port.wgpuBufferRelease(rb);
+    port.wgpuBufferRelease(m);
+    port.wgpuAdapterRelease(rig.adapter);
+    port.wgpuInstanceRelease(object.handleOf(c.WGPUInstance, rig.inst));
+    try expectNothingLive();
+}
+
+test "writeBuffer to a mapped or map-pending buffer is refused and changes nothing" {
+    var rig: Rig = undefined;
+    try rig.init(.{ .auto_complete = false });
+    const rb = rig.buffer(map_read | copy_dst, 16);
+    var rec: MapRecord = .{};
+    rig.map(rb, c.WGPUMapMode_Read, 0, 16, &rec, process);
+    rig.write(rb, 0, "abcd"); // the map is pending
+    try t.expectEqualStrings("In wgpuQueueWriteBuffer: the buffer is mapped or has a map pending", rig.lastError());
+    rig.pump();
+    try t.expectEqual(@as(c.WGPUMapAsyncStatus, c.WGPUMapAsyncStatus_Success), rec.status);
+    rig.write(rb, 0, "abcd"); // the map is done
+    try t.expectEqualStrings("In wgpuQueueWriteBuffer: the buffer is mapped or has a map pending", rig.lastError());
+    try t.expectEqual(@as(usize, 2), rig.errorCount());
+    _ = port.wgpuDevicePoll(rig.dev, 1, null);
+    try t.expectEqualSlices(u8, &@as([16]u8, @splat(0)), Rig.bytes(rb, 0, 16).?); // the CPU's view is untouched
+    try t.expectEqual(@as(u32, 0), fake.seen.submits);
+    port.wgpuBufferUnmap(rb);
+    rig.write(rb, 0, "abcd");
+    try t.expectEqual(@as(usize, 2), rig.errorCount());
+    port.wgpuBufferRelease(rb);
+    try rig.deinit();
+}
+
+test "a mapped-at-creation buffer cannot be written until it is unmapped" {
+    var rig: Rig = undefined;
+    try rig.init(.{});
+    const b = rig.mappedBuffer(copy_dst, 16);
+    rig.write(b, 0, "abcd");
+    try t.expectEqualStrings("In wgpuQueueWriteBuffer: the buffer is mapped or has a map pending", rig.lastError());
+    port.wgpuBufferRelease(b);
+    try rig.deinit();
+}
+
+test "zero-initialised host memory that is not coherent is flushed, and so reads zeros after an invalidate" {
+    var rig: Rig = undefined;
+    try rig.init(.{ .devices = &.{noncoherent()} });
+    const rb = rig.buffer(map_read | copy_dst, 100);
+    try t.expectEqual(@as(u32, 1), fake.seen.flushes);
+    try t.expectEqual(@as(u64, 128), fake.seen.last_flush_size); // 100 bytes rounded out to the 64 byte atom
+    const lb = rig.buffer(copy_src | copy_dst, 100); // device-local type, host-visible, not coherent
+    try t.expectEqual(@as(u32, 2), fake.seen.flushes);
+    port.wgpuBufferRelease(rb);
+    port.wgpuBufferRelease(lb);
+    try rig.deinit();
+}
+
+test "buffers in non-coherent memory start on an atom and fill whole atoms, so syncing one never reaches a neighbour" {
+    var rig: Rig = undefined;
+    try rig.init(.{ .devices = &.{noncoherent()} });
+    const first = rig.buffer(map_read | copy_dst, 8);
+    try t.expectEqual(@as(u64, 0), fake.seen.last_bind_offset);
+    const second = rig.buffer(map_read | copy_dst, 8);
+    try t.expectEqual(@as(u64, 64), fake.seen.last_bind_offset);
+    var rec: MapRecord = .{};
+    rig.map(second, c.WGPUMapMode_Read, 0, 8, &rec, process);
+    rig.pump();
+    try t.expectEqual(@as(u64, 64), fake.seen.last_flush_offset);
+    try t.expectEqual(@as(u64, 64), fake.seen.last_flush_size);
+    port.wgpuBufferUnmap(second);
+    port.wgpuBufferRelease(first);
+    port.wgpuBufferRelease(second);
+    try rig.deinit();
+    // coherent memory keeps the driver's own alignment
+    try rig.init(.{});
+    const x = rig.buffer(copy_dst, 8);
+    const y = rig.buffer(copy_dst, 8);
+    try t.expectEqual(@as(u64, 16), fake.seen.last_bind_offset);
+    port.wgpuBufferRelease(x);
+    port.wgpuBufferRelease(y);
+    try rig.deinit();
+}
+
+test "a copy between buffers of two devices is an encoder error" {
+    if (!errors.validation) return error.SkipZigTest;
+    var rig: Rig = undefined;
+    try rig.init(.{});
+    var second: dt.DeviceResult = .{};
+    const desc = second.descriptor(null);
+    _ = port.wgpuAdapterRequestDevice(rig.adapter, &desc, second.info(process));
+    rig.pump();
+    const other = second.devicePtr();
+    const d: c.WGPUBufferDescriptor = .{ .usage = copy_src | copy_dst, .size = 16 };
+    const foreign = port.wgpuDeviceCreateBuffer(object.handleOf(c.WGPUDevice, other), &d);
+    const mine = rig.buffer(copy_src | copy_dst, 16);
+    const enc = rig.encoder();
+    port.wgpuCommandEncoderCopyBufferToBuffer(enc, mine, 0, foreign, 0, 4);
+    const cb = port.wgpuCommandEncoderFinish(enc, null);
+    try t.expectEqualStrings("In wgpuCommandEncoderFinish: the buffers belong to another device than the encoder", rig.lastError());
+    port.wgpuCommandBufferRelease(cb);
+    port.wgpuCommandEncoderRelease(enc);
+    port.wgpuBufferRelease(foreign);
+    port.wgpuBufferRelease(mine);
+    other.releasePublic();
+    try rig.deinit();
+}
+
+test "after the last public release, a zero-fill still pending is flushed and a late unmap or map changes nothing" {
+    var rig: Rig = undefined;
+    try rig.init(.{ .devices = &.{discrete()} });
+    const local = rig.buffer(copy_dst, 16); // zero-filled through pending writes
+    const m = rig.mappedBuffer(copy_dst, 16);
+    port.wgpuQueueRelease(rig.queue);
+    port.wgpuDeviceRelease(rig.dev);
+    port.wgpuBufferUnmap(m);
+    try t.expectEqual(@as(usize, 0), rig.device.pending.refs.items.len);
+    try t.expectEqual(@as(u32, 1), fake.seen.fills);
+    port.wgpuBufferRelease(local);
     port.wgpuBufferRelease(m);
     port.wgpuAdapterRelease(rig.adapter);
     port.wgpuInstanceRelease(object.handleOf(c.WGPUInstance, rig.inst));

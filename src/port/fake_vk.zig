@@ -1,8 +1,9 @@
 //! A software Vulkan for the port's unit tests: the entry points the port calls, answering from a `Config`. The whole instance,
 //! adapter, device, memory, buffer and queue stack runs against it with no driver, so refcount teardown, selection over several
 //! devices, rejection paths, device loss, copies and mapping are tested without a GPU. Memory is real (heap bytes, poisoned when a
-//! buffer is bound to it so a missing zero-init shows), queue submission executes the recorded copies and fills at once, and the
-//! timeline advances with it unless `auto_complete` is off. Global state, reset by every test; tests run one at a time.
+//! buffer is bound to it so a missing zero-init shows), a submission's recorded copies and fills execute when the timeline counter reaches its serial
+//! (at once unless `auto_complete` is off, which leaves the counter to the test), and destroying, freeing or resetting what an
+//! unfinished submission uses is counted as a violation. Global state, reset by every test; tests run one at a time.
 const std = @import("std");
 const vk = @import("vk.zig");
 const adapter = @import("adapter.zig");
@@ -93,6 +94,7 @@ pub const Seen = struct {
     invalidates: u32 = 0,
     last_flush_offset: u64 = 0,
     last_flush_size: u64 = 0,
+    last_bind_offset: u64 = 0,
     /// Things the port did that Vulkan forbids (copies out of range, missing usage, an unended command buffer submitted).
     violations: u32 = 0,
     /// Calls that count for `Config.fail_at`, and whether one was failed.
@@ -115,6 +117,9 @@ pub var seen: Seen = .{};
 pub fn reset(c: Config) void {
     config = c;
     seen = .{};
+    queued_len = 0;
+    executed_through = 0;
+    dead = false;
     for (&cmds) |*cmd| {
         cmd.ops.deinit(std.heap.page_allocator);
         cmd.* = .{};
@@ -333,6 +338,8 @@ const impl = struct {
 
     pub fn vkGetSemaphoreCounterValue(_: vc.VkDevice, _: vc.VkSemaphore, out: [*c]u64) callconv(.c) vc.VkResult {
         if (config.on_counter) |f| f();
+        if (config.counter_result == vc.VK_ERROR_DEVICE_LOST) dead = true;
+        syncExecute();
         out.* = config.counter_value;
         return config.counter_result;
     }
@@ -344,6 +351,8 @@ const impl = struct {
         seen.wait_value = info.*.pValues[0];
         // A wait that succeeds means the GPU got there.
         if (config.wait_result == vc.VK_SUCCESS) config.counter_value = @max(config.counter_value, info.*.pValues[0]);
+        if (config.wait_result == vc.VK_ERROR_DEVICE_LOST) dead = true;
+        syncExecute();
         return config.wait_result;
     }
 
@@ -378,6 +387,9 @@ const impl = struct {
     pub fn vkFreeMemory(_: vc.VkDevice, memory: vc.VkDeviceMemory, _: [*c]const vc.VkAllocationCallbacks) callconv(.c) void {
         const m = &mems[memoryIndex(memory)];
         std.debug.assert(m.used);
+        for (bufs) |b| {
+            if (b.used and b.bound and b.mem == memoryIndex(memory) and busy(b)) seen.violations += 1;
+        }
         if (m.mapped) seen.mapped_memories -= 1;
         std.heap.page_allocator.free(m.data);
         m.* = .{};
@@ -429,6 +441,7 @@ const impl = struct {
     pub fn vkDestroyBuffer(_: vc.VkDevice, buffer: vc.VkBuffer, _: [*c]const vc.VkAllocationCallbacks) callconv(.c) void {
         const b = &bufs[bufferIndex(buffer)];
         std.debug.assert(b.used);
+        if (busy(b.*)) seen.violations += 1;
         b.* = .{};
         seen.live_buffers -= 1;
     }
@@ -461,6 +474,7 @@ const impl = struct {
             b.bound = true;
             b.mem = memoryIndex(info.memory);
             b.offset = info.memoryOffset;
+            seen.last_bind_offset = info.memoryOffset;
             @memset(m.data[@intCast(b.offset)..][0..@intCast(b.size)], 0xAA);
         }
         return vc.VK_SUCCESS;
@@ -497,6 +511,7 @@ const impl = struct {
     pub fn vkResetCommandBuffer(cmd: vc.VkCommandBuffer, _: vc.VkCommandBufferResetFlags) callconv(.c) vc.VkResult {
         if (failNow()) return config.fail_result;
         const slot = &cmds[cmdIndex(cmd)];
+        if (slot.inflight and !dead) seen.violations += 1;
         slot.ops.clearRetainingCapacity();
         slot.state = .initial;
         return vc.VK_SUCCESS;
@@ -542,11 +557,28 @@ const impl = struct {
             if (seen.submits < seen.submit_cmds.len) seen.submit_cmds[seen.submits] = sub.commandBufferInfoCount;
             seen.submits += 1;
             seen.last_submit_cmds = sub.commandBufferInfoCount;
-            for (sub.pCommandBufferInfos[0..sub.commandBufferInfoCount]) |ci| execute(&cmds[cmdIndex(ci.commandBuffer)]);
             const signal = sub.pSignalSemaphoreInfos[0].value;
             seen.last_signal = signal;
+            var entry: Queued = .{ .serial = signal };
+            for (sub.pCommandBufferInfos[0..sub.commandBufferInfoCount]) |ci| {
+                const idx = cmdIndex(ci.commandBuffer);
+                entry.cmds[entry.n] = idx;
+                entry.n += 1;
+                cmds[idx].inflight = true;
+                for (cmds[idx].ops.items) |op| switch (op) {
+                    .copy => |cp| {
+                        bufs[cp.src].inflight = signal;
+                        bufs[cp.dst].inflight = signal;
+                    },
+                    .fill => |f| bufs[f.dst].inflight = signal,
+                    .barrier => {},
+                };
+            }
+            queued[queued_len] = entry;
+            queued_len += 1;
             if (config.auto_complete) config.counter_value = @max(config.counter_value, signal);
         }
+        syncExecute();
         return vc.VK_SUCCESS;
     }
 };
@@ -563,7 +595,41 @@ const Mem = struct {
     data: []u8 = &.{},
 };
 
+const Queued = struct { serial: u64, cmds: [2]usize = .{ 0, 0 }, n: u8 = 0 };
+
+var queued: [64]Queued = undefined;
+var queued_len: usize = 0;
+/// The highest serial whose work has executed.
+var executed_through: u64 = 0;
+/// Set once the fake has reported `VK_ERROR_DEVICE_LOST`: the GPU is gone, so nothing is still using what the port frees.
+var dead: bool = false;
+
+/// Runs the submissions whose serial the timeline has reached, in order.
+fn syncExecute() void {
+    var i: usize = 0;
+    while (i < queued_len) {
+        if (queued[i].serial > config.counter_value) {
+            i += 1;
+            continue;
+        }
+        for (queued[i].cmds[0..queued[i].n]) |idx| {
+            execute(&cmds[idx]);
+            cmds[idx].inflight = false;
+        }
+        executed_through = @max(executed_through, queued[i].serial);
+        queued_len -= 1;
+        std.mem.copyForwards(Queued, queued[i..queued_len], queued[i + 1 .. queued_len + 1]);
+    }
+}
+
+/// Whether a submission that has not executed yet uses the buffer (destroying it then is a violation, unless the GPU is gone).
+fn busy(b: Buf) bool {
+    return b.inflight > executed_through and !dead;
+}
+
 const Buf = struct {
+    /// The serial of the last submission that uses it.
+    inflight: u64 = 0,
     used: bool = false,
     bound: bool = false,
     size: u64 = 0,
@@ -579,6 +645,7 @@ const Op = union(enum) {
 };
 
 const Cmd = struct {
+    inflight: bool = false,
     used: bool = false,
     state: enum { initial, recording, executable } = .initial,
     ops: std.ArrayList(Op) = .empty,
@@ -607,6 +674,7 @@ fn failNow() bool {
     if (config.fail_at) |k| {
         if (k == n) {
             seen.failed_a_call = true;
+            if (config.fail_result == vc.VK_ERROR_DEVICE_LOST) dead = true;
             return true;
         }
     }

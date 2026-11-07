@@ -29,6 +29,7 @@ const Report = struct {
 /// Why `writeBuffer` cannot write, or null.
 pub fn writeProblem(buf: *const Buffer, dev: *const Device, offset: u64, size: u64) ?events.Message {
     if (buf.stateProblem()) |m| return .init(m);
+    if (buf.map != .unmapped) return .init("the buffer is mapped or has a map pending");
     if (offset > buf.size or size > buf.size - offset) return .print("the write of {d} bytes at offset {d} runs past the buffer's {d} bytes", .{ size, offset, buf.size });
     if (!errors.validation) return null;
     if (buf.device != dev) return .init("the buffer belongs to another device");

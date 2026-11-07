@@ -34,6 +34,7 @@ pub fn copyProblem(src: *const Buffer, src_offset: u64, dst: *const Buffer, dst_
     if (!errors.validation) return null;
     if (src.usage & c.WGPUBufferUsage_CopySrc == 0) return .init("the source buffer lacks the COPY_SRC usage");
     if (dst.usage & c.WGPUBufferUsage_CopyDst == 0) return .init("the destination buffer lacks the COPY_DST usage");
+    if (src.device != dst.device) return .init("the buffers belong to another device than the encoder");
     if (src_offset % 4 != 0 or dst_offset % 4 != 0 or size % 4 != 0) return .print("the offsets {d} and {d} and the size {d} must be multiples of 4", .{ src_offset, dst_offset, size });
     if (src == dst) return .init("the source and destination are the same buffer");
     return null;
