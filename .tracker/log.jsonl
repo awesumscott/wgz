@@ -214,3 +214,5 @@
 {"op":"appendBody","id":"01M6SBJ4E7QGV46NA66JXP9WQ8","text":"2026-11-07, from slice 6 (bce84bb): `(f32)` in a type position is rejected by resolve while Tint accepts it; check naga, and if both accept, fix resolve. User function calls still type as `unknown` (and a user call as an array count is `unsupported`); this slice types them.","ts":1794075245468}
 {"op":"setState","id":"01M6SBJ4E7QGV46NA66JXP9WQ8","state":"done","ts":1794076999982}
 {"op":"setState","id":"01M6SBJ8QJ60GK42FJ61WZH042","state":"leased","holder":"wgsl-slice8-worktree","ts":1794077000011}
+{"op":"setState","id":"01M6SD38M8WYV84F9T2CB7Z8HZ","state":"done","ts":1794079794826}
+{"op":"setState","id":"01M6SABBYCNVAJJVKAQR51K671","state":"leased","holder":"vulkan-d-worktree","ts":1794079794884}
