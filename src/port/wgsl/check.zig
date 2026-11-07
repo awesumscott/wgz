@@ -1031,12 +1031,20 @@ pub const Checker = struct {
         if (result.value) |val| if (std.mem.eql(u8, word, "const")) try c.values.put(c.gpa, node, val);
     }
 
+    /// The address space or access mode a `var<...>` template argument names. Name resolution has judged every name there, so
+    /// what is left to refuse is an expression that is not a name (`var<1>`).
+    fn enumArg(c: *Checker, node: Index, what: []const u8) Error!resolve.Predeclared {
+        if (c.tree.tag(node) == .ident) return c.res.refs[node].?.predeclared;
+        const info = try c.expr(node);
+        return c.failAt(node, "cannot use value of type '{s}' as {s}", .{ try c.typeName(c.pool.loaded(info.ty)), what });
+    }
+
     fn variable(c: *Checker, node: Index) Error!void {
         const v = c.tree.extraData(ast.VarDecl, c.tree.data(node).lhs);
         try c.attributes(v.attrs_start, v.attrs_end);
         const tmpl = c.tree.list(v.tmpl_start, v.tmpl_end);
         const var_token = c.tree.tokens[c.tree.mainToken(node)];
-        if (!c.module_scope and tmpl.len > 0 and spaceOf(c.res.refs[tmpl[0]].?.predeclared.entry().name) != .function) {
+        if (!c.module_scope and tmpl.len > 0 and spaceOf((try c.enumArg(tmpl[0], "address space")).entry().name) != .function) {
             return c.failSpan(var_token.span(), "function-scope 'var' declaration must use 'function' address space");
         }
         if (!c.module_scope and tmpl.len > 1) return c.failSpan(var_token.span(), "only variables in <storage> address space may specify an access mode");
@@ -1052,7 +1060,7 @@ pub const Checker = struct {
             }
         }
         var space: types.AddressSpace = if (c.module_scope) .private else .function;
-        if (tmpl.len > 0) space = spaceOf(c.res.refs[tmpl[0]].?.predeclared.entry().name);
+        if (tmpl.len > 0) space = spaceOf((try c.enumArg(tmpl[0], "address space")).entry().name);
         switch (c.pool.get(ty)) {
             .sampler, .texture_sampled, .texture_storage => space = .handle,
             else => {},
@@ -1061,7 +1069,7 @@ pub const Checker = struct {
             .storage, .uniform, .handle => .read,
             else => .read_write,
         };
-        if (tmpl.len > 1) access = accessOf(c.res.refs[tmpl[1]].?.predeclared.entry().name);
+        if (tmpl.len > 1) access = accessOf((try c.enumArg(tmpl[1], "access")).entry().name);
         if (c.pool.get(ty) == .texture_storage) access = c.pool.get(ty).texture_storage.access;
         c.node_types[node] = try c.pool.ref(space, ty, access);
     }
@@ -1920,4 +1928,16 @@ test "break and continue are legal in loop bodies only, and loops that cannot ex
     // By the spec the loop never falls off the end, but naga's analysis cannot see that.
     const naga_only = try failure(a, "fn f() -> i32 { for (;;) { return 1; } }");
     try std.testing.expectEqualStrings("missing return at end of function", naga_only.message);
+}
+
+test "a var template argument that is a value, not a name, is refused" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const texts = [_][]const u8{ "var<private, 1> x: i32;", "var<1> x: i32;", "fn f() { var<1 + 1> x: i32; }" };
+    const words = [_][]const u8{ "access", "address space", "address space" };
+    for (texts, words) |text, word| {
+        const d = try failure(arena.allocator(), text);
+        const want = try std.fmt.allocPrint(arena.allocator(), "cannot use value of type 'abstract-int' as {s}", .{word});
+        try std.testing.expectEqualStrings(want, d.message);
+    }
 }

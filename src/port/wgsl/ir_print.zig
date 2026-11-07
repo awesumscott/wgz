@@ -69,7 +69,9 @@ const Printer = struct {
                 if (std.mem.indexOfAny(u8, text, ".e") == null) try w.writeAll(".0");
                 try w.writeByte('f');
             },
-            .abstract_int, .abstract_float => unreachable, // constants are concrete
+            // Never in a verified module; printed so that a module the verifier rejects can still be read.
+            .abstract_int => |x| try w.print("{d}ia", .{x}),
+            .abstract_float => |x| try w.print("{d}fa", .{x}),
             .splat => |s| {
                 try w.writeAll("splat(");
                 try p.value(s.elem.*);

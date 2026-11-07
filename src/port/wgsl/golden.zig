@@ -109,4 +109,3 @@ pub fn oneLineShaders(gpa: std.mem.Allocator, zig_source: []const u8) ![]const [
     }
     return out.items;
 }
-

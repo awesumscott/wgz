@@ -352,10 +352,10 @@ const Lowerer = struct {
     /// The constant index of an `a[i]`, null when `i` is not a constant.
     fn constIndex(l: *Lowerer, node: Index) ?u32 {
         const v = l.constValue(node) orelse return null;
+        // The checker converts an index to `i32` or `u32`.
         return switch (v) {
             .i32 => |x| @intCast(x),
-            .u32 => |x| x,
-            else => unreachable, // the checker converts an index to i32 or u32
+            else => v.u32,
         };
     }
 
@@ -459,11 +459,15 @@ const Lowerer = struct {
         const name = l.tree.tokenText(l.tree.mainToken(node));
         const store = l.storeOf(base);
         if (l.pool.get(store) == .@"struct") {
+            // The checker found the member.
+            var at: usize = 0;
+            var ty: TypeId = .invalid;
             for (l.pool.structInfo(store).members, 0..) |m, i| {
                 if (!std.mem.eql(u8, m.name, name)) continue;
-                return l.emit(try l.partType(base, m.type), span, .{ .access_const = .{ .base = base, .index = @intCast(i) } });
+                at = i;
+                ty = m.type;
             }
-            unreachable; // the checker found the member
+            return l.emit(try l.partType(base, ty), span, .{ .access_const = .{ .base = base, .index = @intCast(at) } });
         }
         const vt = l.pool.get(store).vec;
         var comps: [4]u8 = undefined;

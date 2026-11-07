@@ -635,3 +635,19 @@ test "an allocation failure in the verifier is reported" {
     var failing: std.testing.FailingAllocator = .init(arena.allocator(), .{ .fail_index = 0 });
     try std.testing.expectError(error.OutOfMemory, verify(failing.allocator(), &result.module.?));
 }
+
+test "the dump shows a module the verifier rejects, abstract constants included" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var result = try lowered(arena.allocator(), "fn f() -> i32 { return 1; }");
+    const m = &result.module.?;
+    @constCast(m.constants)[0].value = .{ .abstract_int = 7 };
+    try std.testing.expect(try verify(arena.allocator(), m) != null);
+    var out: std.Io.Writer.Allocating = .init(arena.allocator());
+    try wgsl.ir_print.print(&out.writer, m);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "const 7ia : i32") != null);
+    @constCast(m.constants)[0].value = .{ .abstract_float = 1.5 };
+    out.clearRetainingCapacity();
+    try wgsl.ir_print.print(&out.writer, m);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "const 1.5fa : i32") != null);
+}
