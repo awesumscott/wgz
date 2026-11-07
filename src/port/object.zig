@@ -35,7 +35,8 @@ pub const Mutex = struct {
 
     /// Takes the lock if it is free; true when it did.
     pub fn tryLock(self: *Mutex) bool {
-        return self.inner.tryLock();
+        const taken = self.inner.tryLock();
+        return taken;
     }
 
     /// Releases the lock.

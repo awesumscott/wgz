@@ -85,6 +85,15 @@ fn lookup(name: []const u8) vc.PFN_vkVoidFunction {
     return null;
 }
 
+test "the fake loader returns null for a name it does not implement or hides" {
+    reset(.{});
+    try std.testing.expect(lookup("vkNoSuchFunction") == null);
+    try std.testing.expect(lookup("vkCreateInstance") != null);
+    reset(.{ .hidden = &.{"vkCreateInstance"} });
+    defer reset(.{});
+    try std.testing.expect(lookup("vkCreateInstance") == null);
+}
+
 fn handle(comptime T: type, tag: usize) T {
     return @ptrFromInt(tag);
 }

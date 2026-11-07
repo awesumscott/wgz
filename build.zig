@@ -44,7 +44,12 @@ pub fn build(b: *std.Build) !void {
     test_step.dependOn(port_unit);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = hostTool(b, "src/port/skips.zig", &.{}) })).step);
 
-    addCoverageStep(b, try createWgz(b, target, .debug, ndk, impl, validation), null);
+    addCoverageStep(b, .{
+        .wgz = try createWgz(b, target, .debug, ndk, .wgpu_native, validation),
+        .port_wgz = try createWgz(b, target, .debug, ndk, .port, validation),
+        .port_unit = try createStandalonePort(b, target, .debug, ndk, validation),
+        .skips = hostTool(b, "src/port/skips.zig", &.{}),
+    });
 
     // Rewrites the acid references from wgpu-native on lavapipe. Explicit and separate: no test run ever writes them.
     const baseline = b.addExecutable(.{
@@ -480,23 +485,64 @@ fn addWebSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.la
     return &port_check.step;
 }
 
-/// `coverage` step: builds the Debug test exe and runs it under kcov (line coverage from DWARF),
-/// restricted to this package's `src`. Output goes to the required `-Dcoverage-out=<dir>`, never into the repo
-/// (without it the step fails with a message). Driven by `tools/coverage.sh`, which passes it.
-fn addCoverageStep(b: *std.Build, m: *std.Build.Module, cwd: ?std.Build.LazyPath) void {
-    const step = b.step("coverage", "Run the Debug tests under kcov (line coverage of src)");
+/// The Debug modules whose tests `coverage` runs under kcov.
+const CoverageModules = struct {
+    /// wgz on wgpu-native: the default test run.
+    wgz: *std.Build.Module,
+    /// wgz on the Zig port: the same suite on lavapipe under `src/port/test_runner.zig`, one child process per test.
+    port_wgz: *std.Build.Module,
+    /// The port's own unit tests (fake Vulkan driver, Vulkan-free cores).
+    port_unit: *std.Build.Module,
+    /// The tests of `src/port/skips.zig`, which `test_runner.zig` imports but `port_unit` does not.
+    skips: *std.Build.Module,
+};
+
+/// `coverage` step: builds the Debug test exes (`mods`) and runs each under kcov (line coverage from DWARF), restricted to this
+/// package's `src`, then merges the runs into `<out>/merged` (`kcov --merge`: a line counts when any run reached it). kcov does
+/// not follow a child that execs, which is how the port-mode exe runs every test, so that exe asks its runner to put the kcov
+/// command before each child (`WGZ_TEST_WRAPPER`) and the children accumulate into one output directory. Output goes to the
+/// required `-Dcoverage-out=<dir>`, never into the repo (without it the step fails with a message). Driven by
+/// `tools/coverage.sh`, which passes it.
+fn addCoverageStep(b: *std.Build, mods: CoverageModules) void {
+    const step = b.step("coverage", "Run the Debug tests (wgpu-native, port, port unit, skips) under kcov and merge (line coverage of src)");
     const out = b.option([]const u8, "coverage-out", "Directory kcov writes the `coverage` step output to (required by the step)") orelse {
         step.dependOn(&b.addFail("coverage needs -Dcoverage-out=<dir> (tools/coverage.sh passes it)").step);
         return;
     };
-    const exe = b.addTest(.{ .root_module = m, .use_llvm = true });
-    const kcov = b.addSystemCommand(&.{"kcov"});
-    kcov.addDirectoryArg2(b.path("src"), .{ .prefix = "--include-path=" });
-    kcov.addArg("--exclude-pattern=_tests.zig");
-    kcov.addArg(out);
-    kcov.addArtifactArg2(exe, .{});
-    if (cwd) |c| kcov.setCwd(c);
-    step.dependOn(&kcov.step);
+    const merge = b.addSystemCommand(&.{ "kcov", "--merge" });
+    merge.has_side_effects = true;
+    merge.addArg(b.fmt("{s}/merged", .{out}));
+    const runs = [_]struct { name: []const u8, mod: *std.Build.Module, wrapped: bool }{
+        .{ .name = "wgz", .mod = mods.wgz, .wrapped = false },
+        .{ .name = "port", .mod = mods.port_wgz, .wrapped = true },
+        .{ .name = "port-unit", .mod = mods.port_unit, .wrapped = false },
+        .{ .name = "skips", .mod = mods.skips, .wrapped = false },
+    };
+    const include = "--include-path=./src"; // the build root is the run steps' cwd
+    // The runner is the harness, not code under test (like the `_tests.zig` files).
+    const exclude = "--exclude-pattern=_tests.zig,test_runner.zig";
+    for (runs) |r| {
+        const exe = b.addTest(.{
+            .root_module = r.mod,
+            .use_llvm = true,
+            .test_runner = if (r.wrapped) .{ .path = b.path("src/port/test_runner.zig"), .mode = .simple } else null,
+        });
+        const dir = b.fmt("{s}/{s}", .{ out, r.name });
+        const mkdir = b.addSystemCommand(&.{ "mkdir", "-p", dir }); // kcov does not create its output directory
+        mkdir.has_side_effects = true;
+        const run = if (r.wrapped) b.addRunArtifact(exe) else b.addSystemCommand(&.{"kcov"});
+        run.has_side_effects = true; // the point is the files kcov writes, so never a cache hit
+        run.step.dependOn(&mkdir.step);
+        if (r.wrapped) {
+            run.setEnvironmentVariable("WGZ_TEST_WRAPPER", b.fmt("kcov {s} {s} {s}", .{ include, exclude, dir }));
+        } else {
+            run.addArgs(&.{ include, exclude, dir });
+            run.addArtifactArg2(exe, .{});
+        }
+        merge.step.dependOn(&run.step);
+        merge.addArg(dir);
+    }
+    step.dependOn(&merge.step);
 }
 
 /// Phases of `src/port/wgsl/cases/` whose cases `zig build test` runs; each front-end slice adds its own. The other phase

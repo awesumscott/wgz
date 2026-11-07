@@ -1,11 +1,11 @@
 {
 	"coverage": {
-		"percent": 99.96,
-		"covered": 4554,
-		"total": 4556,
+		"percent": 97.37,
+		"covered": 6034,
+		"total": 6197,
 		"tests": {
-			"passed": 177,
-			"skipped": 3,
+			"passed": 439,
+			"skipped": 29,
 			"failed": 0
 		},
 		"files": {
@@ -20,6 +20,16 @@
 			"input_queue.zig": 100.0,
 			"origin.zig": 100.0,
 			"png.zig": 100.0,
+			"port/adapter.zig": 100.0,
+			"port/device.zig": 100.0,
+			"port/errors.zig": 100.0,
+			"port/events.zig": 100.0,
+			"port/fake_vk.zig": 100.0,
+			"port/instance.zig": 99.58,
+			"port/object.zig": 97.73,
+			"port/port.zig": 26.17,
+			"port/skips.zig": 100.0,
+			"port/vk.zig": 100.0,
 			"port/wgsl/ast.zig": 100.0,
 			"port/wgsl/ast_render.zig": 100.0,
 			"port/wgsl/case.zig": 100.0,
@@ -38,9 +48,6 @@
 			"acid_baseline.zig",
 			"android.zig",
 			"demo_win32.zig",
-			"port/port.zig",
-			"port/skips.zig",
-			"port/test_runner.zig",
 			"surface.zig",
 			"surface_win32.zig",
 			"touch_inject_win32.zig",
@@ -51,8 +58,9 @@
 	},
 	"notes": [
 		"Unmeasured by construction: Windows-only code (test-windows, D3D12/win32 surfaces), Android-only and web/wasm-only code.",
-		"kcov sees only code compiled into the Linux Debug test exe, so files absent from the per-file list are not measured at all.",
-		"*_tests.zig files are excluded, inline `test` blocks still count; line coverage only (Zig 0.17 has no branch instrumentation)."
+		"kcov sees only code compiled into the Linux Debug test exes (wgpu-native suite, port suite on lavapipe, port unit tests, skip list), so files absent from the per-file list are not measured at all.",
+		"*_tests.zig files and the port test runner are excluded, inline `test` blocks still count; line coverage only (Zig 0.17 has no branch instrumentation).",
+		"Tests passed is the sum over the runs, so a test the wgpu-native and the port suites both run counts twice."
 	],
 	"tolerance": 0.1
 }

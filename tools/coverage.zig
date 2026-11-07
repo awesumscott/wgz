@@ -1,7 +1,10 @@
-//! Line coverage (kcov over the Debug LLVM-backend test exe) for `src/`, and the `coverage-baseline.json` ratchet.
+//! Line coverage (kcov over the Debug LLVM-backend test exes) for `src/`, and the `coverage-baseline.json` ratchet.
+//! `zig build coverage` runs the wgpu-native suite, the Zig port's suite (per-test child processes), the port's unit tests and
+//! the skip-list tests, and merges them; the numbers here are the merge's.
 //! Run through `tools/coverage.sh [--check|--update [--force]]`, which sets the environment below and runs this file.
 //!
 //! - no flag: build, run under kcov and report.
+//! - a leftover kcov on the output directory, or another run holding `<out>.lock`, fails the run at once instead of stalling it.
 //! - `--check`: also fail when line coverage is more than `tolerance` below the baseline or fewer tests passed.
 //! - `--update`: also rewrite the baseline, unless coverage is below it and `--force` is absent.
 //!
@@ -15,8 +18,9 @@ pub const tolerance = 0.1;
 /// Printed after every report and stored in the baseline.
 pub const notes = [_][]const u8{
     "Unmeasured by construction: Windows-only code (test-windows, D3D12/win32 surfaces), Android-only and web/wasm-only code.",
-    "kcov sees only code compiled into the Linux Debug test exe, so files absent from the per-file list are not measured at all.",
-    "*_tests.zig files are excluded, inline `test` blocks still count; line coverage only (Zig 0.17 has no branch instrumentation).",
+    "kcov sees only code compiled into the Linux Debug test exes (wgpu-native suite, port suite on lavapipe, port unit tests, skip list), so files absent from the per-file list are not measured at all.",
+    "*_tests.zig files and the port test runner are excluded, inline `test` blocks still count; line coverage only (Zig 0.17 has no branch instrumentation).",
+    "Tests passed is the sum over the runs, so a test the wgpu-native and the port suites both run counts twice.",
 };
 
 /// Test counts from the test runner's summary line.
@@ -63,19 +67,42 @@ fn lastNumbers(text: []const u8, comptime n: usize, comptime pattern: []const []
     return found;
 }
 
-/// Test counts from the last `N passed; N skipped; N failed` line of `text`, else the last `All N tests passed`.
+/// The sum of the test counts over every summary line in `text`: one per exe run (`N passed; N skipped; N failed.` or
+/// `All N tests passed.` from the default runner, `port: N passed, N failed, N tests skipped, ... (N more skipped themselves)`
+/// from the port runner). Null when no line is a summary.
 pub fn parseTestSummary(text: []const u8) ?Tests {
-    if (lastNumbers(text, 3, &.{ " passed; ", " skipped; ", " failed" })) |v| return .{ .passed = v[0], .skipped = v[1], .failed = v[2] };
-    // `All N tests passed` has the number in the middle, so scan for its prefix.
-    var found: ?u64 = null;
-    var rest = text;
-    while (std.mem.indexOf(u8, rest, "All ")) |at| {
-        rest = rest[at + 4 ..];
-        if (lastNumbers(rest[0..@min(rest.len, 24)], 1, &.{" tests passed"})) |v| {
-            if (std.ascii.isDigit(rest[0])) found = v[0];
+    var sum: Tests = .{ .passed = 0, .skipped = 0, .failed = 0 };
+    var any = false;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "port: ")) {
+            if (lastNumbers(line, 3, &.{ " passed, ", " failed, ", " tests skipped" })) |v| {
+                const own = lastNumbers(line, 1, &.{" more skipped themselves"}) orelse .{0};
+                sum = .{ .passed = sum.passed + v[0], .skipped = sum.skipped + v[2] + own[0], .failed = sum.failed + v[1] };
+                any = true;
+            }
+        } else if (lastNumbers(line, 3, &.{ " passed; ", " skipped; ", " failed" })) |v| {
+            sum = .{ .passed = sum.passed + v[0], .skipped = sum.skipped + v[1], .failed = sum.failed + v[2] };
+            any = true;
+        } else if (std.mem.startsWith(u8, line, "All ")) {
+            if (lastNumbers(line[4..], 1, &.{" tests passed"})) |v| {
+                sum.passed += v[0];
+                any = true;
+            }
         }
     }
-    return if (found) |p| .{ .passed = p, .skipped = 0, .failed = 0 } else null;
+    return if (any) sum else null;
+}
+
+/// Whether `cmdline` (a `/proc/<pid>/cmdline`, NUL-separated) is a kcov working on `out` or below it.
+pub fn isKcovOn(cmdline: []const u8, out: []const u8) bool {
+    var args = std.mem.splitScalar(u8, cmdline, 0);
+    const exe = args.next() orelse return false;
+    if (!std.mem.eql(u8, std.fs.path.basename(exe), "kcov")) return false;
+    while (args.next()) |a| {
+        if (std.mem.startsWith(u8, a, out) and (a.len == out.len or a[out.len] == '/')) return true;
+    }
+    return false;
 }
 
 fn jsonNum(v: ?std.json.Value) u64 {
@@ -119,7 +146,7 @@ pub fn percentOf(covered: u64, total: u64) f64 {
 }
 
 /// Assembles the result from the measured `files`, the test counts and the `src/` `.zig` files on disk (`on_disk`,
-/// relative to `src/`) that kcov did not see (`_tests.zig` files excluded).
+/// relative to `src/`) that kcov did not see (`_tests.zig` files and `test_runner.zig` excluded).
 pub fn buildResult(arena: std.mem.Allocator, files: []const FileCov, tests: Tests, on_disk: []const []const u8) !Result {
     var cov: u64 = 0;
     var tot: u64 = 0;
@@ -129,7 +156,7 @@ pub fn buildResult(arena: std.mem.Allocator, files: []const FileCov, tests: Test
     }
     var absent: std.ArrayList([]const u8) = .empty;
     for (on_disk) |rel| {
-        if (!std.mem.endsWith(u8, rel, ".zig") or std.mem.endsWith(u8, rel, "_tests.zig")) continue;
+        if (!std.mem.endsWith(u8, rel, ".zig") or std.mem.endsWith(u8, rel, "_tests.zig") or std.mem.endsWith(u8, rel, "test_runner.zig")) continue;
         const seen = for (files) |f| {
             if (std.mem.eql(u8, f.name, rel)) break true;
         } else false;
@@ -246,11 +273,33 @@ pub fn parseBaseline(arena: std.mem.Allocator, text: []const u8) !?Baseline {
     return .{ .percent = percent, .passed = jsonNum(tests.get("passed")) };
 }
 
+/// The pid of a running kcov working on `out`, if any (a leftover from an interrupted run).
+fn strayKcov(arena: std.mem.Allocator, io: std.Io, out: []const u8) !?[]const u8 {
+    var proc = std.Io.Dir.openDirAbsolute(io, "/proc", .{ .iterate = true }) catch return null; // no /proc: nothing to check
+    defer proc.close(io);
+    var it = proc.iterate();
+    while (try it.next(io)) |e| {
+        if (e.kind != .directory or e.name.len == 0 or !std.ascii.isDigit(e.name[0])) continue;
+        const path = try std.fmt.allocPrint(arena, "/proc/{s}/cmdline", .{e.name});
+        // /proc files report size 0, so read them as a stream.
+        const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch continue; // exited meanwhile
+        defer file.close(io);
+        var rbuf: [512]u8 = undefined;
+        var fr = file.readerStreaming(io, &rbuf);
+        const cmd = fr.interface.allocRemaining(arena, .limited(1 << 16)) catch continue;
+        if (isKcovOn(cmd, out)) return try arena.dupe(u8, e.name);
+    }
+    return null;
+}
+
 const Mode = enum { report, check, update };
 
 /// Runs the build under kcov and measures; returns the result and, when the run is unusable, why.
 fn measure(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, root: []const u8, out: []const u8) !struct { ?Result, ?[]const u8 } {
     const cwd = std.Io.Dir.cwd();
+    if (try strayKcov(arena, io, out)) |pid| {
+        return .{ null, try std.fmt.allocPrint(arena, "a kcov (pid {s}) is still running on {s}; kill it (kill {s}) and rerun", .{ pid, out, pid }) };
+    }
     cwd.deleteTree(io, out) catch {};
     try cwd.createDirPath(io, out);
     const zig = env.get("ZIG") orelse "zig";
@@ -262,25 +311,12 @@ fn measure(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Environ
         return .{ null, "no test summary line (tests did not run under kcov)" };
     };
 
-    var best: ?[]const u8 = null;
-    var best_total: u64 = 0;
-    var dir = try cwd.openDir(io, out, .{ .iterate = true });
-    defer dir.close(io);
-    var it = dir.iterate();
-    while (try it.next(io)) |e| {
-        if (!std.mem.startsWith(u8, e.name, "test")) continue;
-        const path = try std.fmt.allocPrint(arena, "{s}/{s}/coverage.json", .{ out, e.name });
-        const json = cwd.readFileAlloc(io, path, arena, .unlimited) catch continue;
-        const total = try kcovTotal(arena, json);
-        if (best == null or total > best_total) {
-            best = json;
-            best_total = total;
-        }
-    }
-    if (best == null or best_total == 0) return .{ null, "kcov recorded no lines" };
+    const path = try std.fmt.allocPrint(arena, "{s}/merged/kcov-merged/coverage.json", .{out});
+    const best = cwd.readFileAlloc(io, path, arena, .unlimited) catch return .{ null, "kcov wrote no merged coverage.json" };
+    if (try kcovTotal(arena, best) == 0) return .{ null, "kcov recorded no lines" };
 
     const src = try std.fmt.allocPrint(arena, "{s}/src/", .{root});
-    const files = try kcovFiles(arena, best.?, src);
+    const files = try kcovFiles(arena, best, src);
     var on_disk: std.ArrayList([]const u8) = .empty;
     var src_dir = try cwd.openDir(io, src, .{ .iterate = true });
     defer src_dir.close(io);
@@ -322,6 +358,14 @@ pub fn main(init: std.process.Init) !void {
     var buf: std.Io.Writer.Allocating = .init(arena);
     const w = &buf.writer;
     const stdout = std.Io.File.stdout();
+    // Held until the process exits: a second run on the same output directory would delete it under the first.
+    const lock_path = try std.fmt.allocPrint(arena, "{s}.lock", .{out});
+    if (std.fs.path.dirname(out)) |parent| try cwd.createDirPath(io, parent);
+    const lock_file = try cwd.createFile(io, lock_path, .{ .truncate = false });
+    if (!try lock_file.tryLock(io, .exclusive)) {
+        try stdout.writeStreamingAll(io, "ERROR another tools/coverage.sh run is using this output directory (lock held)\n");
+        std.process.exit(1);
+    }
     try stdout.writeStreamingAll(io, "== building and running under kcov ...\n");
     const result, const err = try measure(arena, io, env, root, out);
     if (result) |r| try writeReport(arena, w, r);
@@ -359,16 +403,26 @@ pub fn main(init: std.process.Init) !void {
     try stdout.writeStreamingAll(io, buf.written());
 }
 
-test "summary line: the last passed/skipped/failed line wins" {
-    const t = parseTestSummary("noise\n3 passed; 1 skipped; 0 failed.\nmore\n59 passed; 2 skipped; 4 failed.\n").?;
-    try std.testing.expectEqual(Tests{ .passed = 59, .skipped = 2, .failed = 4 }, t);
+test "summary lines of every run are summed, in all three runner forms" {
+    const t = parseTestSummary("noise\n3 passed; 1 skipped; 0 failed.\nmore\n59 passed; 2 skipped; 4 failed.\n" ++
+        "All 12 tests passed.\nport: 155 passed, 2 failed, 25 tests skipped, see src/port/skips.zig (1 more skipped themselves)\n").?;
+    try std.testing.expectEqual(Tests{ .passed = 3 + 59 + 12 + 155, .skipped = 1 + 2 + 25 + 1, .failed = 4 + 2 }, t);
 }
 
-test "summary line: the all-passed form is the fallback" {
-    const t = parseTestSummary("blah\nAll 12 tests passed.\nAll 7 tests passed.\n").?;
-    try std.testing.expectEqual(Tests{ .passed = 7, .skipped = 0, .failed = 0 }, t);
+test "summary lines: a lone all-passed line counts and prose or nothing does not" {
+    try std.testing.expectEqual(Tests{ .passed = 7, .skipped = 0, .failed = 0 }, parseTestSummary("blah\nAll 7 tests passed.\n").?);
     try std.testing.expect(parseTestSummary("All tests passed. 5 passed") == null);
+    try std.testing.expect(parseTestSummary("port: nothing useful") == null);
     try std.testing.expect(parseTestSummary("") == null);
+}
+
+test "a kcov command line is recognised by its program and the directory it writes" {
+    try std.testing.expect(isKcovOn("/usr/bin/kcov\x00--include-path=/r/src\x00/o/wgz\x00/r/.zig-cache/test\x00", "/o"));
+    try std.testing.expect(isKcovOn("kcov\x00/o\x00t", "/o"));
+    try std.testing.expect(!isKcovOn("kcov\x00/other\x00t", "/o"));
+    try std.testing.expect(!isKcovOn("kcov\x00/o2/x\x00t", "/o"));
+    try std.testing.expect(!isKcovOn("zig\x00build\x00/o/x", "/o"));
+    try std.testing.expect(!isKcovOn("", "/o"));
 }
 
 test "kcov json: numbers may be strings, only src files count and their names are relative" {
@@ -399,10 +453,10 @@ fn sample(arena: std.mem.Allocator) !Result {
         .{ .name = "b.zig", .covered = 5, .total = 5 },
         .{ .name = "a.zig", .covered = 8, .total = 10 },
     });
-    return buildResult(arena, files, .{ .passed = 59, .skipped = 2, .failed = 0 }, &.{ "a.zig", "b.zig", "z.zig", "b_tests.zig", "web/w.zig", "readme.md" });
+    return buildResult(arena, files, .{ .passed = 59, .skipped = 2, .failed = 0 }, &.{ "a.zig", "b.zig", "z.zig", "b_tests.zig", "port/test_runner.zig", "web/w.zig", "readme.md" });
 }
 
-test "result totals, and src zig files kcov missed (not tests) are listed sorted" {
+test "result totals, and src zig files kcov missed (not tests or the test runner) are listed sorted" {
     var ar: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer ar.deinit();
     const r = try sample(ar.allocator());

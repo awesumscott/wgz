@@ -217,18 +217,24 @@ const Loader = struct {
 
 var loader: Loader = .{};
 
+/// Opens the library `name` and finds its `vkGetInstanceProcAddr`; a library without one is closed again.
+fn openLoader(comptime name: [:0]const u8) error{LoaderMissing}!struct { lib: *anyopaque, gipa: GetInstanceProcAddr } {
+    const lib = openLibrary(name) orelse return error.LoaderMissing;
+    const gipa: ?GetInstanceProcAddr = @ptrCast(@alignCast(symbol(lib, "vkGetInstanceProcAddr")));
+    return .{ .lib = lib, .gipa = gipa orelse {
+        closeLibrary(lib);
+        return error.LoaderMissing;
+    } };
+}
+
 /// Opens the loader on the first call and counts the reference; every successful call needs a `releaseLoader`.
 pub fn acquireLoader() error{LoaderMissing}!InstanceGetter {
     loader.mutex.lock();
     defer loader.mutex.unlock();
     if (loader.refs == 0) {
-        const lib = openLibrary(library_name) orelse return error.LoaderMissing;
-        const gipa: ?GetInstanceProcAddr = @ptrCast(@alignCast(symbol(lib, "vkGetInstanceProcAddr")));
-        loader.gipa = gipa orelse {
-            closeLibrary(lib);
-            return error.LoaderMissing;
-        };
-        loader.lib = lib;
+        const opened = try openLoader(library_name);
+        loader.gipa = opened.gipa;
+        loader.lib = opened.lib;
     }
     loader.refs += 1;
     return .{ .gipa = loader.gipa.? };
@@ -341,4 +347,10 @@ test "the loader is shared and refcounted" {
     try std.testing.expectEqual(@as(u32, 0), loaderRefs());
     _ = try acquireLoader(); // reopens after the last release
     releaseLoader();
+}
+
+test "a library without vkGetInstanceProcAddr is no loader" {
+    // The C library is there and has no such entry; where it is not (a libc under another name) the open fails the same way.
+    try std.testing.expectError(error.LoaderMissing, openLoader(if (is_windows) "kernel32.dll" else if (builtin.target.abi.isAndroid()) "libc.so" else "libc.so.6"));
+    try std.testing.expectError(error.LoaderMissing, openLoader("wgz-no-such-library.so"));
 }
