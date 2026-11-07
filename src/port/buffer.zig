@@ -332,7 +332,7 @@ pub const Buffer = struct {
         var text: [256]u8 = undefined;
         const whole = size == std.math.maxInt(usize);
 
-        dev.mutex.lock();
+        const queue_held = dev.lockForFlush(); // starting a map submits the pending writes
         var message: ?[]const u8 = null;
         var status: c.WGPUMapAsyncStatus = c.WGPUMapAsyncStatus_Error;
         var kind_: errors.Kind = .validation;
@@ -359,7 +359,7 @@ pub const Buffer = struct {
             }
         }
         // `message` may point into `text`, which outlives the unlock below.
-        dev.mutex.unlock();
+        dev.unlockForFlush(queue_held);
 
         if (lost) |e| inst.deliver(e, dev.lostMode());
         if (message) |m| {

@@ -47,7 +47,7 @@ pub fn writeBuffer(dev: *Device, buf: *Buffer, offset: u64, data: []const u8) vo
     var report: ?Report = null;
     var lost: ?events.Entry = null;
     dev.mutex.lock();
-    if (dev.isLost()) {
+    if (dev.refusesWork()) {
         dev.mutex.unlock();
         return;
     }
@@ -94,7 +94,7 @@ pub fn writeTexture(dev: *Device, side: encoder.TextureSide, data: []const u8, l
     var report: ?Report = null;
     var lost: ?events.Entry = null;
     dev.mutex.lock();
-    if (dev.isLost()) {
+    if (dev.refusesWork()) {
         dev.mutex.unlock();
         return;
     }
@@ -189,9 +189,13 @@ pub fn submit(dev: *Device, cbs: []const *CommandBuffer) void {
     const gpa = dev.gpa();
     defer leftover.deinit(gpa);
 
+    // What the GPU has finished is retired first, so an app that never polls does not pile submissions up.
+    if (dev.retire()) |entry| dev.instance().deliver(entry, dev.lostMode());
+    dev.queue_mutex.lock(); // before the device mutex, which never waits for the queue
     dev.mutex.lock();
-    if (dev.isLost()) {
+    if (dev.refusesWork()) {
         dev.mutex.unlock();
+        dev.queue_mutex.unlock();
         return;
     }
     if (submitProblem(dev, cbs)) |m| {
@@ -207,6 +211,7 @@ pub fn submit(dev: *Device, cbs: []const *CommandBuffer) void {
         dev.lost_report = null;
     }
     dev.mutex.unlock();
+    dev.queue_mutex.unlock();
 
     for (leftover.items) |r| r.release();
     if (lost) |e| dev.instance().deliver(e, dev.lostMode());

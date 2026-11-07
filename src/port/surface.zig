@@ -767,10 +767,23 @@ pub const Surface = struct {
         self.swapchain = null;
     }
 
+    /// Retires what the device's queue has finished, so that an app that never polls does not pile submissions up (the frame's
+    /// work is what the surface adds). A counter read: nothing waits. Runs with no lock held.
+    fn retireDevice(self: *Surface) void {
+        self.mutex.lock();
+        const dev = if (self.config) |cfg| cfg.device else null;
+        if (dev) |d| object.retain(d);
+        self.mutex.unlock();
+        const d = dev orelse return;
+        if (d.retire()) |entry| d.instance().deliver(entry, d.lostMode());
+        object.release(d);
+    }
+
     // ------------------------------------------------------------ acquire
 
     /// `wgpuSurfaceGetCurrentTexture`. See the file comment for the statuses; the acquire waits at most `acquire_timeout_ns`.
     pub fn acquire(self: *Surface) Acquired {
+        self.retireDevice();
         var p: Pending = .{};
         self.mutex.lock();
         const got = self.acquireLocked(&p);
@@ -849,6 +862,7 @@ pub const Surface = struct {
     /// `wgpuSurfacePresent`: shows the current texture. Success even when the presentation engine reports the swapchain out of date
     /// (the picture is dropped and the next acquire is `Outdated`); an error when nothing was acquired.
     pub fn present(self: *Surface) c_uint {
+        self.retireDevice();
         var p: Pending = .{};
         self.mutex.lock();
         const status = self.presentLocked(&p);
@@ -864,7 +878,7 @@ pub const Surface = struct {
             p.fail(dev, .validation, .init("no texture was acquired from the surface, or it was presented already"));
             return c.WGPUStatus_Error;
         };
-        if (dev.isLost()) {
+        if (dev.refusesWork()) { // lost, or no handle left to poll it: the picture is dropped
             self.takeCurrent(p);
             return c.WGPUStatus_Error;
         }
@@ -873,6 +887,9 @@ pub const Surface = struct {
 
         var leftover: std.ArrayList(device_mod.Ref) = .empty;
         defer leftover.deinit(dev.gpa());
+        // The queue is taken before the device mutex, and kept from the submit to the present, which is then the next thing the queue
+        // does. The device mutex is free while the present waits in the driver.
+        dev.queue_mutex.lock();
         dev.mutex.lock();
         const submitted = submitPresent(dev, tex, &leftover);
         var lost_entry: ?events.Entry = null;
@@ -881,6 +898,16 @@ pub const Surface = struct {
             else => dev.loseOnError("presenting", e, &lost_entry),
         }
         dev.mutex.unlock();
+        const present_info: vc.VkPresentInfoKHR = .{
+            .sType = vc.VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+            .waitSemaphoreCount = 1,
+            .pWaitSemaphores = &sc.render_done[index],
+            .swapchainCount = 1,
+            .pSwapchains = &sc.handle,
+            .pImageIndices = &index,
+        };
+        const result: ?vk.Error!vc.VkResult = if (submitted) |_| vk.callCode(dev.fns.vkQueuePresentKHR, .{ dev.vk_queue, &present_info }) else |_| null;
+        dev.queue_mutex.unlock();
         if (lost_entry) |en| p.loseLocked(dev, en);
         for (leftover.items) |r| r.release();
         leftover.clearRetainingCapacity();
@@ -893,20 +920,8 @@ pub const Surface = struct {
             return c.WGPUStatus_Error;
         };
 
-        // The picture goes to the presentation engine with no device lock held, and only the queue held.
-        const present_info: vc.VkPresentInfoKHR = .{
-            .sType = vc.VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
-            .waitSemaphoreCount = 1,
-            .pWaitSemaphores = &sc.render_done[index],
-            .swapchainCount = 1,
-            .pSwapchains = &sc.handle,
-            .pImageIndices = &index,
-        };
-        dev.queue_mutex.lock();
-        const result = vk.callCode(dev.fns.vkQueuePresentKHR, .{ dev.vk_queue, &present_info });
-        dev.queue_mutex.unlock();
         self.takeCurrent(p);
-        switch (verdictOf(result)) {
+        switch (verdictOf(result.?)) {
             .success => {},
             .suboptimal, .out_of_date => self.outdated = true,
             .surface_lost => self.lost = true,

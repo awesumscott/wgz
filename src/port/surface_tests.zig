@@ -1498,3 +1498,170 @@ test "a queue that fails its idle wait while a swapchain is destroyed loses the 
     fake.config.queue_idle_result = vc.VK_SUCCESS;
     try s.deinit();
 }
+
+// ---------------------------------------------------------------- work after the last public release, lock order, retirement
+
+test "work after the last public device release is refused, so nothing is left to retire and everything goes" {
+    var s: SRig = undefined;
+    try s.init(.{});
+    s.configure(640, 480);
+    const buf = s.rig.buffer(tt.buf_dst, 16);
+    const tex = tt.simple(&s.rig, 4, 4, tt.rgba8, tt.copy_dst);
+    try s.frame(load_clear);
+    port.wgpuQueueRelease(s.rig.queue);
+    port.wgpuDeviceRelease(s.rig.dev);
+    port.wgpuAdapterRelease(s.rig.adapter);
+    try t.expectEqual(@as(i32, 1), fake.seen.live_devices); // the surface still has its device
+    // nothing can retire what the device is given now (nobody holds a handle to poll it), so it is refused: a submit, a
+    // buffer write, a texture write and a present
+    const before = fake.seen.submits;
+    const st = s.acquire();
+    try expectStatus(optimal, st);
+    try t.expect(s.draw(st.texture, load_clear));
+    s.rig.write(buf, 0, &@as([16]u8, @splat(1)));
+    const data = tt.pattern(64);
+    tt.writeTex(&s.rig, tt.copyTex(tex, 0, 0, 0, 0), &data, tt.layout(0, 16, 4), tt.extent(4, 4, 1));
+    try dt.eq(c.WGPUStatus_Error, s.present());
+    try t.expectEqual(before, fake.seen.submits);
+    try t.expectEqual(@as(usize, 0), s.errorCount());
+    port.wgpuTextureRelease(st.texture);
+    port.wgpuBufferRelease(buf);
+    port.wgpuTextureRelease(tex);
+    port.wgpuSurfaceRelease(s.surface);
+    port.wgpuInstanceRelease(object.handleOf(c.WGPUInstance, s.rig.inst));
+    try bt.expectNothingLive();
+}
+
+var order_device: *device_mod.Device = undefined;
+var order_checked: u32 = 0;
+var order_bad: u32 = 0;
+
+/// Whenever a thread is about to take the queue mutex it holds no device lock.
+fn queueBeforeDevice(m: *const object.Mutex) void {
+    if (m != &order_device.queue_mutex) return;
+    order_checked += 1;
+    if (!order_device.mutex.tryLock()) order_bad += 1 else order_device.mutex.unlock();
+}
+
+test "the queue mutex is always taken before the device mutex: submit, present, flushes and the last release never wait for the queue under the device lock" {
+    var s: SRig = undefined;
+    try s.init(.{});
+    s.configure(64, 64);
+    order_device = s.rig.device;
+    order_checked = 0;
+    order_bad = 0;
+    object.lock_hook = queueBeforeDevice;
+    defer object.lock_hook = null;
+    try s.frame(load_clear); // submit, present, poll
+    // a poll, a map and a release that each have pending writes to submit
+    const buf = s.rig.buffer(tt.buf_dst | tt.map_read, 16);
+    s.rig.write(buf, 0, &@as([16]u8, @splat(1)));
+    _ = port.wgpuDevicePoll(s.rig.dev, 1, null);
+    s.rig.write(buf, 0, &@as([16]u8, @splat(2)));
+    var rec: bt.MapRecord = .{};
+    _ = port.wgpuBufferMapAsync(buf, c.WGPUMapMode_Read, 0, 16, rec.info(process));
+    _ = port.wgpuDevicePoll(s.rig.dev, 1, null);
+    port.wgpuBufferUnmap(buf);
+    s.rig.write(buf, 0, &@as([16]u8, @splat(3)));
+    port.wgpuBufferRelease(buf);
+    object.lock_hook = null;
+    try t.expect(order_checked >= 4); // the submit, the present, the poll and the map each took it
+    try t.expectEqual(@as(u32, 0), order_bad);
+    port.wgpuQueueRelease(s.rig.queue); // the last release flushes too
+    port.wgpuDeviceRelease(s.rig.dev);
+    port.wgpuAdapterRelease(s.rig.adapter);
+    port.wgpuSurfaceRelease(s.surface);
+    port.wgpuInstanceRelease(object.handleOf(c.WGPUInstance, s.rig.inst));
+    try bt.expectNothingLive();
+}
+
+const blocking = struct {
+    var in_present = std.atomic.Value(bool).init(false);
+    var release = std.atomic.Value(bool).init(false);
+    var waiting = std.atomic.Value(bool).init(false);
+    var armed = std.atomic.Value(bool).init(false);
+
+    fn onPresent() void {
+        in_present.store(true, .release);
+        while (!release.load(.acquire)) std.Thread.yield() catch {};
+    }
+
+    fn hook(m: *const object.Mutex) void {
+        if (armed.load(.acquire) and m == &order_device.queue_mutex) waiting.store(true, .release);
+    }
+
+    fn presentThread(surface: c.WGPUSurface) void {
+        _ = port.wgpuSurfacePresent(surface);
+    }
+
+    fn submitThread(queue: c.WGPUQueue, cb: c.WGPUCommandBuffer) void {
+        port.wgpuQueueSubmit(queue, 1, &[_]c.WGPUCommandBuffer{cb});
+    }
+};
+
+test "a submit on another thread waits for a blocked present without holding the device lock" {
+    var s: SRig = undefined;
+    try s.init(.{});
+    s.configure(64, 64);
+    order_device = s.rig.device;
+    const a = s.rig.buffer(tt.buf_src | tt.buf_dst, 16);
+    const b = s.rig.buffer(tt.buf_dst, 16);
+    const enc = s.rig.encoder();
+    port.wgpuCommandEncoderCopyBufferToBuffer(enc, a, 0, b, 0, 16);
+    const cb = port.wgpuCommandEncoderFinish(enc, null);
+    port.wgpuCommandEncoderRelease(enc);
+
+    const st = s.acquire();
+    try t.expect(s.draw(st.texture, load_clear));
+    blocking.in_present.store(false, .release);
+    blocking.release.store(false, .release);
+    blocking.waiting.store(false, .release);
+    fake.config.on_present = blocking.onPresent;
+    const presenter = try std.Thread.spawn(.{}, blocking.presentThread, .{s.surface});
+    while (!blocking.in_present.load(.acquire)) std.Thread.yield() catch {};
+
+    // the present sits in the driver holding the queue
+    blocking.armed.store(true, .release);
+    object.lock_hook = blocking.hook;
+    const submitter = try std.Thread.spawn(.{}, blocking.submitThread, .{ s.rig.queue, cb });
+    while (!blocking.waiting.load(.acquire)) std.Thread.yield() catch {};
+    std.Io.sleep(std.testing.io, .fromMilliseconds(30), .awake) catch {};
+    // the submit is waiting for the queue; the device is free for everyone else
+    try t.expect(s.rig.device.mutex.tryLock());
+    s.rig.device.mutex.unlock();
+    s.rig.write(a, 0, &@as([16]u8, @splat(9))); // takes the device mutex
+    object.lock_hook = null;
+    blocking.armed.store(false, .release);
+
+    blocking.release.store(true, .release);
+    presenter.join();
+    submitter.join();
+    fake.config.on_present = null;
+    port.wgpuCommandBufferRelease(cb);
+    port.wgpuTextureRelease(st.texture);
+    port.wgpuBufferRelease(a);
+    port.wgpuBufferRelease(b);
+    try s.deinit();
+}
+
+test "a long run of frames with no poll keeps the submissions and command buffers bounded" {
+    var s: SRig = undefined;
+    try s.init(.{});
+    s.configure(64, 64);
+    for (0..60) |_| {
+        const st = s.acquire();
+        try expectStatus(optimal, st);
+        try t.expect(s.draw(st.texture, load_clear));
+        try dt.eq(c.WGPUStatus_Success, s.present());
+        port.wgpuTextureRelease(st.texture);
+    }
+    try t.expect(fake.seen.cmd_allocs <= 6);
+    var live: usize = 0;
+    s.rig.device.mutex.lock();
+    var node = s.rig.device.sub_head;
+    while (node) |n| : (node = n.next) live += 1;
+    s.rig.device.mutex.unlock();
+    try t.expect(live <= 4);
+    try t.expectEqual(@as(u32, 60), fake.seen.presents_shown);
+    try s.deinit();
+}

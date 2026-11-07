@@ -6,8 +6,10 @@
 //! state of every buffer. Callbacks fire with no lock held, GPU waits happen with no lock held (`poll` reads its target under the
 //! lock, waits, then retires under the lock again), and references to objects are dropped with no lock held, because the last
 //! one destroys the object, which takes the lock. The device mutex is never held while taking the instance mutex. The queue mutex
-//! guards the `VkQueue`: a submit takes it inside the device mutex, a present or the idle wait of a swapchain's destruction takes
-//! it alone, so waiting on the presentation engine holds no device lock.
+//! guards the `VkQueue`: whatever submits takes it before the device mutex (`lockForFlush`, or both at once as `Queue.submit` and
+//! the present do) and holds it across `vkQueueSubmit2`; a present or the idle wait of a swapchain's destruction takes it alone.
+//! The device mutex is never held while waiting for the queue, so a present that blocks in the driver stalls only the threads that
+//! want the queue.
 const std = @import("std");
 const c = @import("c");
 const vk = @import("vk.zig");
@@ -112,8 +114,9 @@ pub const Device = struct {
     fns: vk.DeviceFns,
     vk_queue: vc.VkQueue,
     queue: Queue,
-    /// Guards `vk_queue`: `submitLocked` takes it inside `mutex`; presenting and the idle wait before a swapchain is destroyed take it
-    /// alone, so that waiting on the presentation engine does not hold the device mutex. Never taken before `mutex`.
+    /// Guards `vk_queue`. Whoever submits takes it before `mutex` and keeps it across the submit; presenting and the idle wait before
+    /// a swapchain is destroyed take it alone. Nothing waits for it while holding `mutex`, so a present that blocks in the driver
+    /// does not hold up threads that only need the device.
     queue_mutex: object.Mutex = .{},
     /// Guards everything below that is not set once at creation.
     mutex: object.Mutex = .{},
@@ -281,14 +284,14 @@ pub const Device = struct {
     fn quiesce(self: *Device) void {
         var lost: ?events.Entry = null;
         var dropped: std.ArrayList(Ref) = .empty;
-        self.mutex.lock();
+        const queue_held = self.lockForFlush();
         self.closed.store(true, .release);
         // Without room to submit them the pending writes are dropped: nothing will use the device after this.
         self.flushLocked() catch {
             dropped = self.dropPendingLocked();
         };
         const target: u64 = if (!self.gpu_dead.load(.acquire) and self.submitted > self.completed) self.submitted else 0;
-        self.mutex.unlock();
+        self.unlockForFlush(queue_held);
         for (dropped.items) |r| r.release();
         dropped.deinit(self.gpa());
         if (target != 0) lost = self.waitFor(target);
@@ -611,10 +614,8 @@ pub const Device = struct {
             .signalSemaphoreInfoCount = if (signal != null) 2 else 1,
             .pSignalSemaphoreInfos = &signals,
         };
-        self.queue_mutex.lock();
-        const submitted = vk.call(self.fns.vkQueueSubmit2, .{ self.vk_queue, 1, &info, null });
-        self.queue_mutex.unlock();
-        try submitted;
+        std.debug.assert(!self.queue_mutex.tryLock()); // the caller holds the queue, taken before the device mutex
+        try vk.call(self.fns.vkQueueSubmit2, .{ self.vk_queue, 1, &info, null });
         for (self.waits.items) |slot| slot.consume(node.serial);
         self.clearWaitsLocked();
         self.submitted = node.serial;
@@ -766,6 +767,29 @@ pub const Device = struct {
         self.wait_infos.clearRetainingCapacity();
     }
 
+    /// Whether work is no longer taken: the device is lost, or its last public reference is gone (nobody could poll it, so what it
+    /// was given would never retire).
+    pub fn refusesWork(self: *const Device) bool {
+        return self.lost.load(.acquire) or self.closed.load(.acquire);
+    }
+
+    /// Locks the device mutex for a section that may submit the pending writes. The queue mutex goes first when there are any (the
+    /// section is then entered with both); returns whether it was taken, for `unlockForFlush`.
+    pub fn lockForFlush(self: *Device) bool {
+        self.mutex.lock();
+        if (self.pending.cmd == null) return false; // nothing to submit, and the section cannot add to it
+        self.mutex.unlock();
+        self.queue_mutex.lock();
+        self.mutex.lock();
+        return true;
+    }
+
+    /// Ends a section begun with `lockForFlush`.
+    pub fn unlockForFlush(self: *Device, queue_held: bool) void {
+        self.mutex.unlock();
+        if (queue_held) self.queue_mutex.unlock();
+    }
+
     /// Waits until the queue has finished everything it was given, presentation included: what must be true before a swapchain is
     /// destroyed. Holds only the queue mutex while it waits. A failure loses the device.
     pub fn waitQueueIdle(self: *Device) void {
@@ -786,10 +810,10 @@ pub const Device = struct {
     /// submissions and fires the callbacks tagged with this device. Returns whether nothing is outstanding (a lost device has
     /// nothing that can finish).
     pub fn poll(self: *Device, wait: bool) bool {
-        self.mutex.lock();
+        const queue_held = self.lockForFlush();
         self.flushLocked() catch {}; // out of memory: the writes stay pending and go out with the next submission
         const target: u64 = if (wait and !self.lost.load(.acquire) and self.submitted > self.completed) self.submitted else 0;
-        self.mutex.unlock();
+        self.unlockForFlush(queue_held);
         var lost: ?events.Entry = if (target != 0) self.waitFor(target) else null;
         if (self.retire()) |e| lost = lost orelse e;
         self.mutex.lock();
