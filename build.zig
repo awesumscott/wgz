@@ -40,7 +40,10 @@ pub fn build(b: *std.Build) !void {
 
     // The port's own tests (export types against the header, the Vulkan-free cores) run on every `zig build test`, whatever -Dgpu-impl is.
     const port_unit = b.step("port-unit", "Run the port's own unit tests (Vulkan-free cores, the fake driver and, if present, the system loader)");
-    port_unit.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = try createStandalonePort(b, target, optimize, ndk, validation) })).step);
+    // Under the port's runner (a child per test, so `panics "...": ` tests can die), without the wgz suite's skip list.
+    const run_port_unit = b.addRunArtifact(b.addTest(.{ .root_module = try createStandalonePort(b, target, optimize, ndk, validation), .test_runner = portRunner(b) }));
+    run_port_unit.addArg("--no-skips");
+    port_unit.dependOn(&run_port_unit.step);
     test_step.dependOn(port_unit);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = hostTool(b, "src/port/skips.zig", &.{}) })).step);
 
@@ -139,12 +142,17 @@ pub fn build(b: *std.Build) !void {
     }
 }
 
+/// `src/port/test_runner.zig` as a test runner.
+fn portRunner(b: *std.Build) std.Build.Step.Compile.TestRunner {
+    return .{ .path = b.path("src/port/test_runner.zig"), .mode = .simple };
+}
+
 /// The test exe for `m`. A port build gets `src/port/test_runner.zig`, which skips the tests `src/port/skips.zig` lists and
 /// names any other test that reaches an unimplemented port function, instead of letting the first one panic the whole run.
 fn testExe(b: *std.Build, m: *std.Build.Module, impl: GpuImpl) *std.Build.Step.Compile {
     return b.addTest(.{
         .root_module = m,
-        .test_runner = if (impl == .port) .{ .path = b.path("src/port/test_runner.zig"), .mode = .simple } else null,
+        .test_runner = if (impl == .port) portRunner(b) else null,
     });
 }
 
@@ -515,7 +523,7 @@ fn addCoverageStep(b: *std.Build, mods: CoverageModules) void {
     const runs = [_]struct { name: []const u8, mod: *std.Build.Module, wrapped: bool }{
         .{ .name = "wgz", .mod = mods.wgz, .wrapped = false },
         .{ .name = "port", .mod = mods.port_wgz, .wrapped = true },
-        .{ .name = "port-unit", .mod = mods.port_unit, .wrapped = false },
+        .{ .name = "port-unit", .mod = mods.port_unit, .wrapped = true },
         .{ .name = "skips", .mod = mods.skips, .wrapped = false },
     };
     const include = "--include-path=./src"; // the build root is the run steps' cwd
@@ -525,7 +533,7 @@ fn addCoverageStep(b: *std.Build, mods: CoverageModules) void {
         const exe = b.addTest(.{
             .root_module = r.mod,
             .use_llvm = true,
-            .test_runner = if (r.wrapped) .{ .path = b.path("src/port/test_runner.zig"), .mode = .simple } else null,
+            .test_runner = if (r.wrapped) portRunner(b) else null,
         });
         const dir = b.fmt("{s}/{s}", .{ out, r.name });
         const mkdir = b.addSystemCommand(&.{ "mkdir", "-p", dir }); // kcov does not create its output directory
@@ -534,6 +542,7 @@ fn addCoverageStep(b: *std.Build, mods: CoverageModules) void {
         run.has_side_effects = true; // the point is the files kcov writes, so never a cache hit
         run.step.dependOn(&mkdir.step);
         if (r.wrapped) {
+            if (std.mem.eql(u8, r.name, "port-unit")) run.addArg("--no-skips");
             run.setEnvironmentVariable("WGZ_TEST_WRAPPER", b.fmt("kcov {s} {s} {s}", .{ include, exclude, dir }));
         } else {
             run.addArgs(&.{ include, exclude, dir });

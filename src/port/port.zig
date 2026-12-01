@@ -68,6 +68,7 @@ test {
     _ = @import("encoder.zig");
     _ = @import("queue.zig");
     _ = @import("driver_tests.zig");
+    _ = @import("panic_tests.zig");
     _ = @import("buffer_tests.zig");
     _ = @import("texture_tests.zig");
     _ = @import("copy_tests.zig");

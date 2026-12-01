@@ -3,7 +3,10 @@
 //! Called without arguments it checks `skips.zig` against the tests that exist, then runs every test that is not listed in its
 //! own child process (this exe with `--only <index>`), so a test that reaches an unimplemented port function aborts only its
 //! child and the parent reports it by name. Listed tests are skipped without running; the count is printed at the end.
+//! A test whose name declares a panic (`skips.expectedPanic`) passes only when its child dies with a panic whose message starts with it.
+//! `--no-skips` ignores the skip list (an exe of tests that are not the wgz suite, such as the port's own unit tests).
 //! `--list` prints the test names, `--try-skipped` also runs the listed tests (to find entries that can come off).
+//! As under Zig's own runner, a test that logs an error fails, and only warnings and errors are printed.
 //! `WGZ_TEST_WRAPPER` (space-separated words, e.g. `kcov <options> <dir>`) is put before every child's command, so a tool that
 //! cannot follow the exec of a child can wrap each one instead (`tools/coverage.sh` does this with kcov).
 const std = @import("std");
@@ -11,6 +14,20 @@ const builtin = @import("builtin");
 const skips = @import("skips.zig");
 
 const Io = std.Io;
+
+/// Routes `std.log` through `log`, which counts errors.
+pub const std_options: std.Options = .{ .logFn = log };
+
+/// Errors logged by the test running in this process.
+var log_err_count: usize = 0;
+
+/// Zig's test runner's log function: counts `.err` messages and prints those at or above `std.testing.log_level`.
+pub fn log(comptime level: std.log.Level, comptime scope: @EnumLiteral(), comptime format: []const u8, args: anytype) void {
+    if (@backingInt(level) <= @backingInt(std.log.Level.err)) log_err_count +|= 1;
+    if (@backingInt(level) <= @backingInt(std.testing.log_level)) {
+        std.debug.print("[" ++ @tagName(scope) ++ "] (" ++ @tagName(level) ++ "): " ++ format ++ "\n", args);
+    }
+}
 
 /// Child exit code for a test that returned `error.SkipZigTest`.
 const exit_skip = 77;
@@ -26,7 +43,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     if (args.len >= 3 and std.mem.eql(u8, args[1], "--only")) {
         const idx = try std.fmt.parseInt(usize, args[2], 10);
-        std.process.exit(runOne(tests[idx]));
+        std.process.exit(runOne(tests[idx], init.environ));
     }
 
     var out_buf: [512]u8 = undefined;
@@ -37,9 +54,14 @@ pub fn main(init: std.process.Init.Minimal) !void {
         for (tests) |t| try w.print("{s}\n", .{t.name});
         return w.flush();
     }
-    const try_skipped = args.len >= 2 and std.mem.eql(u8, args[1], "--try-skipped");
+    var try_skipped = false;
+    var no_skips = false;
+    for (args[1..]) |a| {
+        if (std.mem.eql(u8, a, "--try-skipped")) try_skipped = true;
+        if (std.mem.eql(u8, a, "--no-skips")) no_skips = true;
+    }
 
-    const all = try gpa.dupe(skips.Entry, skips.entries); // runtime, so an empty list indexes like any other
+    const all = try gpa.dupe(skips.Entry, if (no_skips) &.{} else skips.entries); // runtime, so an empty list indexes like any other
     const list = skips.forOs(all, builtin.target.os.tag, try gpa.alloc(skips.Entry, all.len));
     const names = try gpa.alloc([]const u8, tests.len);
     for (tests, names) |t, *n| n.* = t.name;
@@ -77,7 +99,16 @@ pub fn main(init: std.process.Init.Minimal) !void {
             .exited => |c| c,
             else => 255,
         };
-        if (code == 0) {
+        if (skips.expectedPanic(t.name)) |msg| {
+            if (code == exit_skip) {
+                self_skipped += 1;
+            } else if (code != 0 and skips.diedWith(res.stderr, msg)) {
+                passed += 1;
+            } else {
+                failed += 1;
+                try w.print("FAIL \"{s}\" was declared to panic with \"{s}\" but {s}\n{s}\n", .{ t.name, msg, if (code == 0) "passed" else "died of something else:", if (code == 0) "" else res.stderr });
+            }
+        } else if (code == 0) {
             passed += 1;
             if (listed) |e| try w.print("\"{s}\" passes but is listed as skipped ({s})\n", .{ t.name, e.reason });
         } else if (listed != null) {
@@ -98,10 +129,12 @@ pub fn main(init: std.process.Init.Minimal) !void {
     if (failed != 0) std.process.exit(1);
 }
 
-/// Runs one test in this process with a fresh testing allocator; returns the exit code for the parent.
-fn runOne(t: std.builtin.TestFn) u8 {
+/// Runs one test in this process with a fresh testing allocator; returns the exit code for the parent. A test that logged an
+/// error fails even if it returned normally.
+fn runOne(t: std.builtin.TestFn, environ: std.process.Environ) u8 {
+    std.testing.environ = environ;
     std.testing.allocator_instance = .init(std.heap.page_allocator, .{});
-    std.testing.io_instance = .init(std.testing.allocator, .{});
+    std.testing.io_instance = .init(std.testing.allocator, .{ .environ = environ });
     const code: u8 = if (t.func()) |_| 0 else |err| switch (err) {
         error.SkipZigTest => exit_skip,
         else => blk: {
@@ -110,5 +143,9 @@ fn runOne(t: std.builtin.TestFn) u8 {
         },
     };
     if (std.testing.allocator_instance.deinit() != 0) return exit_fail;
+    if (code == 0 and log_err_count != 0) {
+        std.debug.print("{d} errors were logged.\n", .{log_err_count});
+        return exit_fail;
+    }
     return code;
 }
