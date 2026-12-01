@@ -1,0 +1,66 @@
+=== shader 0 ===
+; SPIR-V 1.3, bound 34
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Vertex %23 "vs" %19 %21
+OpEntryPoint Fragment %28 "fs" %27
+OpEntryPoint GLCompute %31 "cs"
+OpExecutionMode %28 OriginUpperLeft
+OpExecutionMode %31 LocalSize 1 1 1
+OpName %8 "i"
+OpName %1 "vs"
+OpName %2 "fs"
+OpName %3 "cs"
+OpName %19 "i"
+OpName %21 "result"
+OpName %27 "result"
+OpDecorate %19 BuiltIn VertexIndex
+OpDecorate %21 BuiltIn Position
+OpDecorate %27 Location 0
+%4 = OpTypeFloat 32
+%5 = OpTypeVector %4 4
+%6 = OpTypeInt 32 0
+%7 = OpTypeFunction %5 %6
+%10 = OpConstant %4 0
+%11 = OpConstant %4 1065353216
+%12 = OpConstantComposite %5 %10 %10 %10 %11
+%13 = OpTypeFunction %5
+%15 = OpConstantComposite %5 %11 %11 %11 %11
+%16 = OpTypeVoid
+%17 = OpTypeFunction %16
+%20 = OpTypePointer Input %6
+%19 = OpVariable %20 Input
+%22 = OpTypePointer Output %5
+%21 = OpVariable %22 Output
+%27 = OpVariable %22 Output
+%1 = OpFunction %5 0 %7
+%8 = OpFunctionParameter %6
+%9 = OpLabel
+OpReturnValue %12
+OpFunctionEnd
+%2 = OpFunction %5 0 %13
+%14 = OpLabel
+OpReturnValue %15
+OpFunctionEnd
+%3 = OpFunction %16 0 %17
+%18 = OpLabel
+OpReturn
+OpFunctionEnd
+%23 = OpFunction %16 0 %17
+%24 = OpLabel
+%25 = OpLoad %6 %19
+%26 = OpFunctionCall %5 %1 %25
+OpStore %21 %26
+OpReturn
+OpFunctionEnd
+%28 = OpFunction %16 0 %17
+%29 = OpLabel
+%30 = OpFunctionCall %5 %2
+OpStore %27 %30
+OpReturn
+OpFunctionEnd
+%31 = OpFunction %16 0 %17
+%32 = OpLabel
+%33 = OpFunctionCall %16 %3
+OpReturn
+OpFunctionEnd

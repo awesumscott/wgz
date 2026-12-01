@@ -41,6 +41,11 @@
             .url = "https://github.com/gfx-rs/wgpu-native/archive/refs/tags/v29.0.1.1.tar.gz",
             .hash = "N-V-__8AAGZgCQDUAOUHz64elg-OuzXi_mnfrRl5JrrRr_P5",
         },
+        .spirv_headers = .{
+            .lazy = true,
+            .url = "https://github.com/KhronosGroup/SPIRV-Headers/archive/refs/tags/vulkan-sdk-1.4.335.0.tar.gz",
+            .hash = "N-V-__8AAIqcPACY91uCoQsijKtJiTYl3AujuuyVnJgNzt_x",
+        },
     },
     .fingerprint = 0x3493c2852520fa47,
     .minimum_zig_version = "0.17.0",

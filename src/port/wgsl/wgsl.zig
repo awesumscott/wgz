@@ -39,6 +39,8 @@ pub const ir_print = @import("ir_print.zig");
 pub const golden = @import("golden.zig");
 /// The IR's invariants, checked.
 pub const ir_verify = @import("ir_verify.zig");
+/// The SPIR-V emitter.
+pub const spirv = @import("spirv/spirv.zig");
 /// Conformance case headers and their check.
 pub const case = @import("case.zig");
 /// A source file: path and text.
