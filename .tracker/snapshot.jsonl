@@ -39,11 +39,182 @@
 {"op":"setState","id":"01M66PFQTNMG4MGVB3S3P7JNE3","state":"done","ts":0}
 {"op":"add","id":"01M66YKCQ19SQ5AM97G13E6Q14","title":"input: export the most simultaneous pointer contacts wgz delivers (a public constant), so consumers size their contact tables from it","body":"A2 needs it (2026-10-30): a2map's navigator raised its contact cap to 80 to match wgz, but wgz exports no constant for that limit (input_queue.zig is sized for 80 contacts' down/up pairs; touch_inject.max_contacts = 256 is only the Windows test injector's), so A2 hard-codes 80 in native/a2map/src/nav.zig with a comment. Export it (e.g. input.max_contacts) and use it to size input_queue; A2 then imports it on the next sync.\n\n2026-10-30 done (f3e2224 + follow-up): input.max_contacts = 256, the contacts whose transitions the queues never lose undrained; input.transitions_per_contact = 4 (enter, down, up/cancel, leave: touch and pen get enter/leave on both platforms), so both queues are now 1024 with comptime checks; compaction tracks max_contacts ids; touch_inject.max_contacts reuses it. A2: replace the hard-coded 80 in nav.zig with wgz.input.max_contacts after syncing.","tags":[],"short":"01M66YKCQ","ts":0,"wm":1793396505303}
 {"op":"setState","id":"01M66YKCQ19SQ5AM97G13E6Q14","state":"done","ts":0}
+{"op":"add","id":"01M6SAA71658H5VA07Z9ZSA7XP","title":"Zig WebGPU port","body":"A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import list), selected by a build option beside wgpu-native, which stays the default. Goals: binary size (wgpu-native is ~11 MB of the 11 MB Win32 demo), differential testing of wgz against two implementations, one language to the driver, build-time shader compilation, deeper fault injection. Vulkan first. It implements the same API, so on its own it does not lift the WebGPU capability ceiling; native-only features are a separate wgz API question.","tags":[],"short":"01M6SAA71","ts":0,"wm":1793998527532}
+{"op":"docref","id":"01M6SAA71658H5VA07Z9ZSA7XP","doc_id":"webgpu-port","ts":0}
+{"op":"arcDeclare","id":"01M6SAA71658H5VA07Z9ZSA7XP","declared":true,"ts":0}
+{"op":"add","id":"01M6SAAPJY3ZT0AGF6AQ2SBQ3A","title":"Design doc: capability ceiling, shader policy for native-only features, and current state","body":"Add to zig-webgpu-port.md: the port implements the same API as wgpu-native, so by itself it gives desktop no hardware features beyond WebGPU; native-only features (push constants, binding arrays, multi-draw-indirect, mesh shaders, ...) are a wgz API tier, available on wgpu-native today through wgpu.h, and need a shader-variant policy because one WGSL source cannot use them on web. Name what the port does add: less runtime validation (shaders already validated at build time), and room for extensions wgpu lacks. Also bring the doc up to date: the acid scenes and compareTile already exist (src/acid.zig), and the function count comes from web-coverage, not a hard-coded 88.","tags":[],"short":"01M6SAAPJ","ts":0,"wm":1793999119171}
+{"op":"setState","id":"01M6SAAPJY3ZT0AGF6AQ2SBQ3A","state":"done","ts":0}
+{"op":"docref","id":"01M6SAAPJY3ZT0AGF6AQ2SBQ3A","doc_id":"webgpu-port","ts":0}
+{"op":"add","id":"01M6SAAPKVZ2RB8BDGWYJYS42V","title":"Build option selecting the port, with a stub exporting the web-coverage function list","body":"A build option (wgpu-native default) links a Zig library exporting every wgpu* function wgz calls, initially each one failing loudly, in place of libwgpu_native. The function list and signatures come from the same source web-coverage uses for web/wgz.js, so one arity/signature check covers the JS shim and the port. The port backs only the webgpu.h symbols; whatever wgz takes from wgpu.h must be listed and either ported or gated off in a port build.","tags":[],"short":"01M6SAAPK","ts":0,"wm":1793999569962}
+{"op":"setState","id":"01M6SAAPKVZ2RB8BDGWYJYS42V","state":"done","ts":0}
+{"op":"docref","id":"01M6SAAPKVZ2RB8BDGWYJYS42V","doc_id":"webgpu-port","ts":0}
+{"op":"add","id":"01M6SAAPMR823QJD1BNYSS54RB","title":"WGSL front end: parse and validate consumers' WGSL, with errors in the browser's terms","body":"Coverage is the WGSL wgz and its consumers (A2, guitar-tutor) actually write, extended on demand. Each construct is tested for the same accept/reject as naga and Tint, and errors read like the browser's so a shader fails the same way on web and native. Runs only on the build machine.\n\n2026-11-06: designed in docs/design/wgsl-front-end.md and split into slices 1-10; done when all are. Acceptance rule: accept only what both Tint and naga accept, because Chrome runs Tint and both Firefox and the default native backend (wgpu-native) run naga, so a shader either one rejects already fails on a target wgz ships to. Oracles verified working here: Tint through headless Chromium 1243 (tools/browser-smoke's playwright-core), naga through wgz's own wgpu-native build; no naga CLI, cargo or spirv-val installed.","tags":[],"short":"01M6SAAPM","ts":0,"wm":1794084290311}
+{"op":"setState","id":"01M6SAAPMR823QJD1BNYSS54RB","state":"done","ts":0}
+{"op":"docref","id":"01M6SAAPMR823QJD1BNYSS54RB","doc_id":"webgpu-port","section_id":"Shaders: compiled at build time","ts":0}
+{"op":"docref","id":"01M6SAAPMR823QJD1BNYSS54RB","doc_id":"wgsl-front-end","ts":0}
+{"op":"add","id":"01M6SAAWM9KNSWED9X09RM7H36","title":"SPIR-V emitter and build step: consumers' embedded WGSL becomes SPIR-V blobs at build time; runtime WGSL is a build error in a port build","body":"wgz exposes a build helper a consumer calls on its .wgsl files; in a port build it yields SPIR-V modules to embed, on web it passes the WGSL through unchanged, so the consumer writes one shader and one call. createShaderModule with WGSL text fails to compile in a port build (no silent compiler fallback). The output is checked with spirv-val in tests.\n\n2026-11-06, from the WGSL inventory: A2 composes its shaders at comptime with ++ and comptimePrint (a shared prelude, spliced fragments, constants such as TEAR_K), and acid.zig substitutes NEAR_Z the same way, so a helper that only takes .wgsl files does not cover them; gpu_tests.zig's storage-texture test formats WGSL at runtime and needs another route in a port build. spirv-val is not installed; the tests need it fetched or built. Builds on slice 10's IR (01M6SBJER), not the whole front end.\n\n2026-11-07: designed in docs/design/spirv-emitter.md, split into emitter slices 1-7; done when they are.","tags":[],"short":"01M6SAAWM","ts":0,"wm":1794084500723}
+{"op":"docref","id":"01M6SAAWM9KNSWED9X09RM7H36","doc_id":"webgpu-port","section_id":"Shaders: compiled at build time","ts":0}
+{"op":"docref","id":"01M6SAAWM9KNSWED9X09RM7H36","doc_id":"spirv-emitter","ts":0}
+{"op":"add","id":"01M6SAAWN5EHH4ZRYDEKN6D5A5","title":"Run wgz's suites and acid scenes against the port behind the build option (lavapipe in test, real GPU in test-windows)","body":"Same tests, same compareTile tolerances against src/acid/ref (wgpu-native on lavapipe); a disagreement is investigated as a bug in one implementation or wgz leaning on a wgpu quirk, never re-baselined. Tests the port does not yet support are skipped by name with a reason, so the skip list measures progress.","tags":[],"short":"01M6SAAWN","ts":0,"wm":1794000392811}
+{"op":"setState","id":"01M6SAAWN5EHH4ZRYDEKN6D5A5","state":"done","ts":0}
+{"op":"docref","id":"01M6SAAWN5EHH4ZRYDEKN6D5A5","doc_id":"webgpu-port","section_id":"Testing","ts":0}
+{"op":"add","id":"01M6SAB018FZXRMQV3V9TWA6NP","title":"Vulkan slice b: shader modules from SPIR-V, bind groups and layouts, compute","body":"Slice b of docs/design/vulkan-backend.md.","tags":[],"short":"01M6SAB01","ts":0,"wm":1794001471135}
+{"op":"docref","id":"01M6SAB018FZXRMQV3V9TWA6NP","doc_id":"webgpu-port","section_id":"Backends","ts":0}
+{"op":"docref","id":"01M6SAB018FZXRMQV3V9TWA6NP","doc_id":"vulkan-backend","ts":0}
+{"op":"add","id":"01M6SAB3EHK5N49V44DYHXWH24","title":"Vulkan backend: textures, samplers, render pipelines and passes (blend, depth and stencil, MSAA resolve), texture copies","body":"Whatever the acid scenes (core, blend, formats) and gpu_tests exercise, with texture format support reported per adapter the way wgpu-native reports it (e.g. no r8unorm storage without texture-formats-tier1).\n\n2026-11-06: split into Vulkan slices c1-c5 (docs/design/vulkan-backend.md); done when they are.","tags":[],"short":"01M6SAB3E","ts":0,"wm":1794001471203}
+{"op":"docref","id":"01M6SAB3EHK5N49V44DYHXWH24","doc_id":"webgpu-port","section_id":"Backends","ts":0}
+{"op":"docref","id":"01M6SAB3EHK5N49V44DYHXWH24","doc_id":"vulkan-backend","ts":0}
+{"op":"add","id":"01M6SABBV0J1K1ZYD2G6AB8S68","title":"First milestone: zig build test passes with the port selected, and the core acid scene matches wgpu-native on lavapipe","body":"Done when the port's skip list for zig build test is empty apart from surface/present tests, and every tile of the core scene is within its tolerance.","tags":[],"short":"01M6SABBV","ts":0,"wm":1793998565242}
+{"op":"docref","id":"01M6SABBV0J1K1ZYD2G6AB8S68","doc_id":"webgpu-port","section_id":"First milestone","ts":0}
+{"op":"add","id":"01M6SABBYCNVAJJVKAQR51K671","title":"Vulkan slice d: surfaces and present (Win32, Android), frame_loop pacing","body":"Covers the surface tests and the frame_loop Win32 tests under test-windows on the real GPU, and the Win32 demo running on the port. Present mode, swapchain image count and acquire behaviour picked for frame_loop's dirty-gated loop.\n\n2026-11-06: slice d of docs/design/vulkan-backend.md; needs no shaders. FIFO with 2 images, acquire bounded at 100 ms, hidden window -> Timeout.","tags":[],"short":"01M6SABBY","ts":0,"wm":1794079794884}
+{"op":"setState","id":"01M6SABBYCNVAJJVKAQR51K671","state":"leased","holder":"vulkan-d-worktree","ts":1794079794884}
+{"op":"docref","id":"01M6SABBYCNVAJJVKAQR51K671","doc_id":"webgpu-port","section_id":"Why","ts":0}
+{"op":"docref","id":"01M6SABBYCNVAJJVKAQR51K671","doc_id":"vulkan-backend","ts":0}
+{"op":"add","id":"01M6SABC1Z75G57KFF5JC38FSA","title":"Vulkan slice e: driver-level fault injection","body":"Driven through the same gpu.fault points as the wrapper-level seam, so fault_tests run against faults raised inside the implementation, not only faked around it.\n\n2026-11-06: slice e of docs/design/vulkan-backend.md; the acquire/present hooks need slice d (01M6SABBY).","tags":[],"short":"01M6SABC1","ts":0,"wm":1794001471296}
+{"op":"docref","id":"01M6SABC1Z75G57KFF5JC38FSA","doc_id":"webgpu-port","section_id":"Why","ts":0}
+{"op":"docref","id":"01M6SABC1Z75G57KFF5JC38FSA","doc_id":"vulkan-backend","ts":0}
+{"op":"add","id":"01M6SABMCPCFHJ6QFPJR7W8SFH","title":"Measure ReleaseSmall Win32 demo size on the port against wgpu-native, and record it in the design doc","body":"The size claim is the port's main shipping argument; measure it once the demo runs on the port, with the shader blobs counted.","tags":[],"short":"01M6SABMC","ts":0,"wm":1793998574011}
+{"op":"docref","id":"01M6SABMCPCFHJ6QFPJR7W8SFH","doc_id":"webgpu-port","section_id":"Why","ts":0}
+{"op":"add","id":"01M6SABMJ8Z5DMGQ43V7M45FEG","title":"D3D12 backend for the port: how do shaders reach DXIL (DXC at build time, an own emitter, or Vulkan-only on Windows)?","body":"DXIL is LLVM bitcode, in practice produced by Microsoft's DXC. Vulkan already runs on Windows GPUs, so a D3D12 backend is only needed where Vulkan drivers are missing or worse. Decide after the first milestone, with real-GPU numbers from test-windows on Vulkan.","tags":[],"short":"01M6SABMJ","ts":0,"wm":1793998574167}
+{"op":"decisionDeclare","id":"01M6SABMJ8Z5DMGQ43V7M45FEG","declared":true,"ts":0}
+{"op":"add","id":"01M6SABMMYFR0EQGB5AD5AA8Q9","title":"Metal backend for the port: MSL compiled on device, a Mac-built metallib, or no Apple target?","body":"MSL on the device puts a compiler back in the runtime path; a metallib needs a Mac in the build. No consumer targets Apple today, so this waits for one.","tags":[],"short":"01M6SABMM","ts":0,"wm":1793998574247}
+{"op":"decisionDeclare","id":"01M6SABMMYFR0EQGB5AD5AA8Q9","declared":true,"ts":0}
+{"op":"add","id":"01M6SBH9M714M5006ZDHS0JXGK","title":"WGSL slice 1: source, diagnostics, lexer, template discovery","body":"Slice 1 of docs/design/wgsl-front-end.md: byte spans, WGSL line breaks, Tint-style diagnostic rendering, lexer, template discovery.","tags":[],"short":"01M6SBH9M","ts":0,"wm":1794000784550}
+{"op":"setState","id":"01M6SBH9M714M5006ZDHS0JXGK","state":"done","ts":0}
+{"op":"docref","id":"01M6SBH9M714M5006ZDHS0JXGK","doc_id":"wgsl-front-end","section_id":"Slices","ts":0}
+{"op":"add","id":"01M6SBHD7XVPH8QVGG903MD0QK","title":"WGSL slice 2: parser and AST for the full grammar","body":"Slice 2 of docs/design/wgsl-front-end.md: parse/render round-trip, Tint-worded parse errors, wgsl-check clean on guitar-tutor's files.","tags":[],"short":"01M6SBHD7","ts":0,"wm":1794002553389}
+{"op":"setState","id":"01M6SBHD7XVPH8QVGG903MD0QK","state":"done","ts":0}
+{"op":"docref","id":"01M6SBHD7XVPH8QVGG903MD0QK","doc_id":"wgsl-front-end","section_id":"Slices","ts":0}
+{"op":"add","id":"01M6SBHJG886QDHGHTCYG3CY53","title":"WGSL slice 3: conformance harness and oracles (case files, wgsl-check, naga and Tint runners, wgsl-oracle)","body":"Slice 3 of docs/design/wgsl-front-end.md. Acceptance: wgsl-oracle passes on all cases and reproduces the measured disagreement table.\n\n2026-11-06, from slice 2 (d8f89b4): check every parse-error wording the parser invented against Tint (list in that commit's report: the 'expected X for USE' family, 'unable to parse ...', attribute errors, and the made-up ones such as 'invalid left side of assignment', 'structures must have at least one member'); and stop src/port/wgsl/corpus/web_demo.wgsl drifting from the shader in web/demo/main.zig, which nothing checks today.","tags":[],"short":"01M6SBHJG","ts":0,"wm":1794006698806}
+{"op":"setState","id":"01M6SBHJG886QDHGHTCYG3CY53","state":"done","ts":0}
+{"op":"docref","id":"01M6SBHJG886QDHGHTCYG3CY53","doc_id":"wgsl-front-end","section_id":"Oracle and conformance cases","ts":0}
+{"op":"add","id":"01M6SBHQDQNAVVEJAVFDXW6XB7","title":"WGSL slice 4: name resolution","body":"Slice 4 of docs/design/wgsl-front-end.md.","tags":[],"short":"01M6SBHQD","ts":0,"wm":1794008740498}
+{"op":"setState","id":"01M6SBHQDQNAVVEJAVFDXW6XB7","state":"done","ts":0}
+{"op":"docref","id":"01M6SBHQDQNAVVEJAVFDXW6XB7","doc_id":"wgsl-front-end","section_id":"Slices","ts":0}
+{"op":"add","id":"01M6SBHWCGAB1928748R5XBK2A","title":"WGSL slice 5: types, expressions, constant evaluation","body":"Slice 5 of docs/design/wgsl-front-end.md.","tags":[],"short":"01M6SBHWC","ts":0,"wm":1794071950408}
+{"op":"setState","id":"01M6SBHWCGAB1928748R5XBK2A","state":"done","ts":0}
+{"op":"docref","id":"01M6SBHWCGAB1928748R5XBK2A","doc_id":"wgsl-front-end","section_id":"Slices","ts":0}
+{"op":"add","id":"01M6SBJ18KRPX1916YKR9WBYDM","title":"WGSL slice 6: built-in functions","body":"Slice 6 of docs/design/wgsl-front-end.md.","tags":[],"short":"01M6SBJ18","ts":0,"wm":1794075245408}
+{"op":"setState","id":"01M6SBJ18KRPX1916YKR9WBYDM","state":"done","ts":0}
+{"op":"docref","id":"01M6SBJ18KRPX1916YKR9WBYDM","doc_id":"wgsl-front-end","section_id":"Slices","ts":0}
+{"op":"add","id":"01M6SBJ4E7QGV46NA66JXP9WQ8","title":"WGSL slice 7: statements and functions","body":"Slice 7 of docs/design/wgsl-front-end.md.\n\n2026-11-06, from slice 4 (7e9c0d9): function recursion is already a cycle error in resolve (as in Tint), so 'no recursion' is covered. Out-of-scope statements (switch, loop, while) are scoped by resolve but not yet flagged unsupported; this slice flags them.\n\n2026-11-07, from slice 6 (bce84bb): `(f32)` in a type position is rejected by resolve while Tint accepts it; check naga, and if both accept, fix resolve. User function calls still type as `unknown` (and a user call as an array count is `unsupported`); this slice types them.","tags":[],"short":"01M6SBJ4E","ts":0,"wm":1794076999982}
+{"op":"setState","id":"01M6SBJ4E7QGV46NA66JXP9WQ8","state":"done","ts":0}
+{"op":"docref","id":"01M6SBJ4E7QGV46NA66JXP9WQ8","doc_id":"wgsl-front-end","section_id":"Slices","ts":0}
+{"op":"add","id":"01M6SBJ8QJ60GK42FJ61WZH042","title":"WGSL slice 8: module interface (address spaces, layout, attributes, entry points, bindings)","body":"Slice 8 of docs/design/wgsl-front-end.md. Acceptance includes wgsl-check clean on guitar-tutor's and A2's shaders.\n\n2026-11-06, from slice 3 (d963e97): Tint validates @builtin and @interpolate enumerant names at parse time, we leave them to this slice; @builtin(position, <depth mode>) is rejected even for valid depth modes because the AST has no slot for it — check both oracles and accept if they do.\n\n2026-11-06, from slice 4 (7e9c0d9): @builtin and @interpolate enumerant names are now checked in resolve with Tint's messages; that part of the note above is done. The depth-mode slot remains. Address-space and texel-format support checks are left to slices 5 and 8.","tags":[],"short":"01M6SBJ8Q","ts":0,"wm":1794080203125}
+{"op":"setState","id":"01M6SBJ8QJ60GK42FJ61WZH042","state":"done","ts":0}
+{"op":"docref","id":"01M6SBJ8QJ60GK42FJ61WZH042","doc_id":"wgsl-front-end","section_id":"Slices","ts":0}
+{"op":"add","id":"01M6SBJEQBSXWM6AQKYX4QGX41","title":"WGSL slice 9: uniformity analysis","body":"Slice 9 of docs/design/wgsl-front-end.md: the spec's algorithm with Tint's error and note chain.\n\n2026-11-07, from slice 8 (c0bfabe): Tint's `array count (N) must be less than 65536` for arrays outside storage buffers is unchecked (naga accepts), so the front end accepts what Tint rejects, breaking the acceptance rule. Fix it in this slice (probe Tint's blame position).","tags":[],"short":"01M6SBJEQ","ts":0,"wm":1794083469286}
+{"op":"setState","id":"01M6SBJEQBSXWM6AQKYX4QGX41","state":"done","ts":0}
+{"op":"docref","id":"01M6SBJEQBSXWM6AQKYX4QGX41","doc_id":"wgsl-front-end","section_id":"Slices","ts":0}
+{"op":"add","id":"01M6SBJERB137JYPV16A74G190","title":"WGSL slice 10: IR and lowering (compile returns a Module)","body":"Slice 10 of docs/design/wgsl-front-end.md: golden IR dumps, ir_verify on every accept case. Independent of slice 9, so the SPIR-V emitter can start here.","tags":[],"short":"01M6SBJER","ts":0,"wm":1794084290289}
+{"op":"setState","id":"01M6SBJERB137JYPV16A74G190","state":"done","ts":0}
+{"op":"docref","id":"01M6SBJERB137JYPV16A74G190","doc_id":"wgsl-front-end","section_id":"IR","ts":0}
+{"op":"add","id":"01M6SC34MPE38651CGE882JV68","title":"Vulkan slice a1: instance, adapter, device, queue, events, errors, build wiring (port imported into wgz, headers from source)","body":"Slice a1 of docs/design/vulkan-backend.md. Clears the skip entries the design lists for a1.","tags":[],"short":"01M6SC34M","ts":0,"wm":1794007289109}
+{"op":"setState","id":"01M6SC34MPE38651CGE882JV68","state":"done","ts":0}
+{"op":"docref","id":"01M6SC34MPE38651CGE882JV68","doc_id":"webgpu-port","section_id":"Backends","ts":0}
+{"op":"docref","id":"01M6SC34MPE38651CGE882JV68","doc_id":"vulkan-backend","ts":0}
+{"op":"add","id":"01M6SD35XQKBB84GK0RAPM96BN","title":"Vulkan slice a2: memory sub-allocator, buffers, mapping, writeBuffer, copyBufferToBuffer, submit, poll","body":"Slice a2 of docs/design/vulkan-backend.md.","tags":[],"short":"01M6SD35X","ts":0,"wm":1794073942631}
+{"op":"setState","id":"01M6SD35XQKBB84GK0RAPM96BN","state":"done","ts":0}
+{"op":"docref","id":"01M6SD35XQKBB84GK0RAPM96BN","doc_id":"vulkan-backend","ts":0}
+{"op":"add","id":"01M6SD38M8WYV84F9T2CB7Z8HZ","title":"Vulkan slice c1: textures, views, writeTexture, texture copies, clear-only render passes","body":"Slice c1 of docs/design/vulkan-backend.md; needs no shaders.\n\n2026-11-07, from a2: src/port/queue.zig's writeLocked errdefer (free the staging buffer when pendingCommandsLocked or notePendingUseLocked fails after staging was created) is the one a2 line no test reaches; cover it with a fault test (writeTexture shares the shape). Also inherited from a2's review, tracked here: the destroy/unmap vs mapAsync race fix has no test.","tags":[],"short":"01M6SD38M","ts":0,"wm":1794079794826}
+{"op":"setState","id":"01M6SD38M8WYV84F9T2CB7Z8HZ","state":"done","ts":0}
+{"op":"docref","id":"01M6SD38M8WYV84F9T2CB7Z8HZ","doc_id":"vulkan-backend","ts":0}
+{"op":"add","id":"01M6SD3B00JFKKY5CSK6RG6H12","title":"Vulkan slice c2: render pipelines and draws","body":"Slice c2 of docs/design/vulkan-backend.md.","tags":[],"short":"01M6SD3B0","ts":0,"wm":1794001447950}
+{"op":"docref","id":"01M6SD3B00JFKKY5CSK6RG6H12","doc_id":"vulkan-backend","ts":0}
+{"op":"add","id":"01M6SD3FJRHCGA7PS041CNJQBR","title":"Vulkan slice c3: depth, stencil, MSAA","body":"Slice c3 of docs/design/vulkan-backend.md.","tags":[],"short":"01M6SD3FJ","ts":0,"wm":1794001452652}
+{"op":"docref","id":"01M6SD3FJRHCGA7PS041CNJQBR","doc_id":"vulkan-backend","ts":0}
+{"op":"add","id":"01M6SD3FM31S9NH5ZDE6FFCY5R","title":"Vulkan slice c5: query sets and timestamps","body":"Slice c5 of docs/design/vulkan-backend.md.","tags":[],"short":"01M6SD3FM","ts":0,"wm":1794001452690}
+{"op":"docref","id":"01M6SD3FM31S9NH5ZDE6FFCY5R","doc_id":"vulkan-backend","ts":0}
+{"op":"add","id":"01M6SD3J31PNENTV416BMEXY4S","title":"Vulkan slice c4: sampling, storage textures, formats, acid scenes","body":"Slice c4 of docs/design/vulkan-backend.md. The runtime-formatted WGSL in gpu_tests becomes comptime shader-set entries in emitter slice 6/7 (docs/design/spirv-emitter.md), so no runtime-WGSL route is needed.","tags":[],"short":"01M6SD3J3","ts":0,"wm":1794084500695}
+{"op":"docref","id":"01M6SD3J31PNENTV416BMEXY4S","doc_id":"vulkan-backend","ts":0}
+{"op":"add","id":"01M6SD4BDQ7MNWYHRQE794VGHJ","title":"Buffer.mapBlocking timeout leaves its map callback pointing at a dead stack frame","body":"Found in the Vulkan backend design (2026-11-06), not port-specific: when mapBlocking really times out it returns while the pending map's callback still holds a pointer to its stack state; a later completion or abort (unmap, release) writes into a dead frame. The existing fault test does not hit it because its map completes. Fix before slice e's hung-fence injection makes real timeouts reachable; a test that times out and then lets the map complete or abort must stay clean.","tags":[],"short":"01M6SD4BD","ts":0,"wm":1794003890095}
+{"op":"setState","id":"01M6SD4BDQ7MNWYHRQE794VGHJ","state":"done","ts":0}
+{"op":"add","id":"01M6SD4BEKKQNCHM4S72G1JP99","title":"Android device floor for the port: is Vulkan 1.3 acceptable (older devices stay on wgpu-native), or must the port support Vulkan 1.1 drivers too?","body":"The design requires 1.3 (timeline semaphores, dynamic rendering, synchronization2: one code path; both test devices report 1.4). Supporting 1.1/1.2 Android drivers means a second path: render-pass objects, fences, legacy barriers. wgpu-native stays the default, so a 1.3 floor only limits where the port can replace it.\n\nVulkan 1.3 is the floor; older Android devices stay on wgpu-native. No 1.1/1.2 code path.","tags":[],"short":"01M6SD4BE","ts":0,"wm":1794004273639}
+{"op":"setState","id":"01M6SD4BEKKQNCHM4S72G1JP99","state":"done","ts":0}
+{"op":"setRuling","id":"01M6SD4BEKKQNCHM4S72G1JP99","by":"scott","cites":[],"ts":0}
+{"op":"decisionDeclare","id":"01M6SD4BEKKQNCHM4S72G1JP99","declared":true,"ts":0}
+{"op":"add","id":"01M6SG0VYB5EJW90PFDBE4AT3Q","title":"Coverage run measures the port (src/port) too, not only the default-impl test exe","body":"Since slice a1 the port is real code, but tools/coverage.sh runs kcov on the default (wgpu-native) test exe, so src/port is listed as unmeasured; a1's author measured it once by hand (100% bar panic and log paths). Add the port-unit exe (and ideally the port-mode wgz suite) to the coverage run and baseline, so CLAUDE.md's rule (unreachable branches deleted or made reachable, never excluded) applies to the port as it grows.","tags":[],"short":"01M6SG0VY","ts":0,"wm":1794070927375}
+{"op":"setState","id":"01M6SG0VYB5EJW90PFDBE4AT3Q","state":"submitted","ts":0}
+{"op":"add","id":"01M6VW929NJJCBWWAFS4X70E0T","title":"Emitter slice 1: SPIRV-Tools built from source (spirv-val, spirv-dis) as a pinned lazy source dependency","body":"Slice 1 of docs/design/spirv-emitter.md. Waits on the ruling about running upstream's python3 table generators at build time.","tags":[],"short":"01M6VW929","ts":0,"wm":1794084473154}
+{"op":"docref","id":"01M6VW929NJJCBWWAFS4X70E0T","doc_id":"spirv-emitter","section_id":"Validating the output","ts":0}
+{"op":"add","id":"01M6VW95HFW410ZVMHNS6NRJX6","title":"Emitter slice 2: binary builder, module skeleton, types/layout/constants/globals/decorations, memory ops, calls, entry-point wrappers","body":"Slice 2 of docs/design/spirv-emitter.md. Validates through wgpu-native's naga SPIR-V front end until slice 1 provides spirv-val (the doc's fallback); adds spirv-val checks once slice 1 lands.","tags":[],"short":"01M6VW95H","ts":0,"wm":1794084508457}
+{"op":"setState","id":"01M6VW95HFW410ZVMHNS6NRJX6","state":"leased","holder":"emitter-s2-worktree","ts":1794084508457}
+{"op":"docref","id":"01M6VW95HFW410ZVMHNS6NRJX6","doc_id":"spirv-emitter","section_id":"Slices","ts":0}
+{"op":"add","id":"01M6VW9AZSCQ622XEH51YB3JN6","title":"Emitter slice 3: expressions, GLSL.std.450, spills, and the three-oracle execution harness (cases/exec)","body":"Slice 3 of docs/design/spirv-emitter.md.","tags":[],"short":"01M6VW9AZ","ts":0,"wm":1794084482063}
+{"op":"docref","id":"01M6VW9AZSCQ622XEH51YB3JN6","doc_id":"spirv-emitter","section_id":"Slices","ts":0}
+{"op":"add","id":"01M6VW9B100C5P4VMZDPCEQDP3","title":"Emitter slice 6: shader sets, gpu.ShaderModuleDescriptor.code, wgz's own shaders migrated (WGSL format, behaviour unchanged)","body":"Slice 6 of docs/design/spirv-emitter.md; independent of the emitter slices. Breaks consumers' descriptor use (.wgsl → .code): A2 and guitar-tutor each need the small change the doc describes, made in their own repos.","tags":[],"short":"01M6VW9B1","ts":0,"wm":1794084508482}
+{"op":"setState","id":"01M6VW9B100C5P4VMZDPCEQDP3","state":"leased","holder":"emitter-s6-worktree","ts":1794084508482}
+{"op":"docref","id":"01M6VW9B100C5P4VMZDPCEQDP3","doc_id":"spirv-emitter","section_id":"Build helper","ts":0}
+{"op":"add","id":"01M6VW9FS1P2TFAP88PQBZ16RR","title":"Emitter slice 4: structured control flow (selection and loop merges, OpUnreachable, discard as demote)","body":"Slice 4 of docs/design/spirv-emitter.md.","tags":[],"short":"01M6VW9FS","ts":0,"wm":1794084486962}
+{"op":"docref","id":"01M6VW9FS1P2TFAP88PQBZ16RR","doc_id":"spirv-emitter","section_id":"Slices","ts":0}
+{"op":"add","id":"01M6VW9FT5FVPR8W45W5Z2NM13","title":"Emitter slice 5: textures (image types, format table, texture ops, capabilities)","body":"Slice 5 of docs/design/spirv-emitter.md.","tags":[],"short":"01M6VW9FT","ts":0,"wm":1794084486996}
+{"op":"docref","id":"01M6VW9FT5FVPR8W45W5Z2NM13","doc_id":"spirv-emitter","section_id":"Slices","ts":0}
+{"op":"add","id":"01M6VW9K9B6PPNQ09081BH6GRQ","title":"Emitter slice 7: SPIR-V format — reflection, shader_abi.zig, wgsl_compile step, createShaderModule SPIR-V branch, -Dshader-format=spirv, spirv-native-test","body":"Slice 7 of docs/design/spirv-emitter.md. Unblocks Vulkan slice b and removes c4's need for a runtime-WGSL route.","tags":[],"short":"01M6VW9K9","ts":0,"wm":1794084490574}
+{"op":"docref","id":"01M6VW9K9B6PPNQ09081BH6GRQ","doc_id":"spirv-emitter","section_id":"Slices","ts":0}
+{"op":"add","id":"01M6VW9X867Y79HN6F1HEAGMWB","title":"May wgz's dev build run SPIRV-Tools' upstream python3 table generators to build spirv-val from source, or must they be ported to Zig?","body":"Only wgz's own dev steps (not consumers' builds) would need python3. Upstream's generators are the authority on their own table formats, which change between releases; a Zig port must be re-checked on every bump. build.zig otherwise prefers Zig tools over scripting.","tags":[],"short":"01M6VW9X8","ts":0,"wm":1794084500746}
+{"op":"decisionDeclare","id":"01M6VW9X867Y79HN6F1HEAGMWB","declared":true,"ts":0}
+{"op":"add","id":"01M8R44HJXAW0VG0QHF9DH6WVX","title":"prism support","body":"Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled in prism 2026-12-01 (prism decision 01M8QSBZJ): prism's desktop pixel window host is a wgz shell, so prism grows no per-OS window code of its own; the Linux and macOS window/input paths it needs are built here, once, for every wgz consumer.","tags":[],"short":"01M8R44HJ","ts":0,"wm":1796105979507}
+{"op":"arcDeclare","id":"01M8R44HJXAW0VG0QHF9DH6WVX","declared":true,"ts":0}
+{"op":"add","id":"01M8R44HMSK6NWPFG4Y9TQM8YR","title":"Linux desktop window + input: an X11 (and/or Wayland) window that wgz owns, its Vulkan surface, and key/text/IME/pointer/focus/metrics into input.InputQueue — the Linux counterpart of win32 HostWindow/ChildWindow (design first)","body":"Why: prism ruled (its decision 01M8QSBZJ, 2026-12-01) to build its desktop window host on wgz rather than SDL3 or its own X11 code, and to wait for Linux/macOS until wgz has them. Today wgz's surfaces are a Win32 child HWND, Android ANativeWindow and the web canvas; README lists X11 and CAMetalLayer as later. Not urgent: prism ships Windows first.\n\nDesign first (a Fable agent): X11 vs Wayland vs both, and how each gets a Vulkan surface (VK_KHR_xcb/xlib_surface need a real libxcb/Xlib connection, VK_KHR_wayland_surface a libwayland wl_display: decide what C client library wgz accepts, and how that fits the Zig port's goal of one language to the driver); the input path to the same input.InputEvent contract the Win32 and web backends already meet (Key = DOM code from the physical keycode, text only while setTextInput is on with the caret rect placing the platform IME, focus loss releases held keys, pointer ids/wheel/enter-leave, Metrics.scale fractional); frame_loop on Linux; what this WSL2 box can gate (lavapipe, WSLg X11/Wayland sockets, Xvfb) vs hands-on. Inputs: prism's docs/desktop-host.md (its Shell interface and the per-OS research), wgz's surface_win32.zig and input.zig contracts.","tags":["design","linux"],"short":"01M8R44HM","ts":0,"wm":1796105979545}
 {"op":"dep","from":"01M647QFJRCX4ACDKSAXM8YD1P","to":"01M51YG7BJWM26A055H81T6JNY","ts":0}
 {"op":"dep","from":"01M647QFJRCX4ACDKSAXM8YD1P","to":"01M51YG7CMHWMY6P17DXRK3MY1","ts":0}
 {"op":"dep","from":"01M64A9A9S5WTNXKEM384TDRWS","to":"01M51YG7BJWM26A055H81T6JNY","ts":0}
 {"op":"dep","from":"01M64DSPWDTT4CJNM2TSMFX002","to":"01M51YG7BJWM26A055H81T6JNY","ts":0}
 {"op":"dep","from":"01M64NNEMEBPZNXC93ZRP73T4B","to":"01M647QFJRCX4ACDKSAXM8YD1P","ts":0}
+{"op":"dep","from":"01M6SAAPMR823QJD1BNYSS54RB","to":"01M6SBH9M714M5006ZDHS0JXGK","ts":0}
+{"op":"dep","from":"01M6SAAPMR823QJD1BNYSS54RB","to":"01M6SBHD7XVPH8QVGG903MD0QK","ts":0}
+{"op":"dep","from":"01M6SAAPMR823QJD1BNYSS54RB","to":"01M6SBHJG886QDHGHTCYG3CY53","ts":0}
+{"op":"dep","from":"01M6SAAPMR823QJD1BNYSS54RB","to":"01M6SBHQDQNAVVEJAVFDXW6XB7","ts":0}
+{"op":"dep","from":"01M6SAAPMR823QJD1BNYSS54RB","to":"01M6SBHWCGAB1928748R5XBK2A","ts":0}
+{"op":"dep","from":"01M6SAAPMR823QJD1BNYSS54RB","to":"01M6SBJ18KRPX1916YKR9WBYDM","ts":0}
+{"op":"dep","from":"01M6SAAPMR823QJD1BNYSS54RB","to":"01M6SBJ4E7QGV46NA66JXP9WQ8","ts":0}
+{"op":"dep","from":"01M6SAAPMR823QJD1BNYSS54RB","to":"01M6SBJ8QJ60GK42FJ61WZH042","ts":0}
+{"op":"dep","from":"01M6SAAPMR823QJD1BNYSS54RB","to":"01M6SBJEQBSXWM6AQKYX4QGX41","ts":0}
+{"op":"dep","from":"01M6SAAPMR823QJD1BNYSS54RB","to":"01M6SBJERB137JYPV16A74G190","ts":0}
+{"op":"dep","from":"01M6SAAWM9KNSWED9X09RM7H36","to":"01M6VW929NJJCBWWAFS4X70E0T","ts":0}
+{"op":"dep","from":"01M6SAAWM9KNSWED9X09RM7H36","to":"01M6VW95HFW410ZVMHNS6NRJX6","ts":0}
+{"op":"dep","from":"01M6SAAWM9KNSWED9X09RM7H36","to":"01M6VW9AZSCQ622XEH51YB3JN6","ts":0}
+{"op":"dep","from":"01M6SAAWM9KNSWED9X09RM7H36","to":"01M6VW9B100C5P4VMZDPCEQDP3","ts":0}
+{"op":"dep","from":"01M6SAAWM9KNSWED9X09RM7H36","to":"01M6VW9FS1P2TFAP88PQBZ16RR","ts":0}
+{"op":"dep","from":"01M6SAAWM9KNSWED9X09RM7H36","to":"01M6VW9FT5FVPR8W45W5Z2NM13","ts":0}
+{"op":"dep","from":"01M6SAAWM9KNSWED9X09RM7H36","to":"01M6VW9K9B6PPNQ09081BH6GRQ","ts":0}
+{"op":"dep","from":"01M6SAAWN5EHH4ZRYDEKN6D5A5","to":"01M6SAAPKVZ2RB8BDGWYJYS42V","ts":0}
+{"op":"dep","from":"01M6SAB018FZXRMQV3V9TWA6NP","to":"01M6SD35XQKBB84GK0RAPM96BN","ts":0}
+{"op":"dep","from":"01M6SAB018FZXRMQV3V9TWA6NP","to":"01M6VW9K9B6PPNQ09081BH6GRQ","ts":0}
+{"op":"dep","from":"01M6SAB3EHK5N49V44DYHXWH24","to":"01M6SD38M8WYV84F9T2CB7Z8HZ","ts":0}
+{"op":"dep","from":"01M6SAB3EHK5N49V44DYHXWH24","to":"01M6SD3B00JFKKY5CSK6RG6H12","ts":0}
+{"op":"dep","from":"01M6SAB3EHK5N49V44DYHXWH24","to":"01M6SD3FJRHCGA7PS041CNJQBR","ts":0}
+{"op":"dep","from":"01M6SAB3EHK5N49V44DYHXWH24","to":"01M6SD3FM31S9NH5ZDE6FFCY5R","ts":0}
+{"op":"dep","from":"01M6SAB3EHK5N49V44DYHXWH24","to":"01M6SD3J31PNENTV416BMEXY4S","ts":0}
+{"op":"dep","from":"01M6SABBV0J1K1ZYD2G6AB8S68","to":"01M6SAB3EHK5N49V44DYHXWH24","ts":0}
+{"op":"dep","from":"01M6SABBYCNVAJJVKAQR51K671","to":"01M6SD38M8WYV84F9T2CB7Z8HZ","ts":0}
+{"op":"dep","from":"01M6SABC1Z75G57KFF5JC38FSA","to":"01M6SD35XQKBB84GK0RAPM96BN","ts":0}
+{"op":"dep","from":"01M6SABC1Z75G57KFF5JC38FSA","to":"01M6SD4BDQ7MNWYHRQE794VGHJ","ts":0}
+{"op":"dep","from":"01M6SABMCPCFHJ6QFPJR7W8SFH","to":"01M6SABBYCNVAJJVKAQR51K671","ts":0}
+{"op":"dep","from":"01M6SBHD7XVPH8QVGG903MD0QK","to":"01M6SBH9M714M5006ZDHS0JXGK","ts":0}
+{"op":"dep","from":"01M6SBHJG886QDHGHTCYG3CY53","to":"01M6SBHD7XVPH8QVGG903MD0QK","ts":0}
+{"op":"dep","from":"01M6SBHQDQNAVVEJAVFDXW6XB7","to":"01M6SBHJG886QDHGHTCYG3CY53","ts":0}
+{"op":"dep","from":"01M6SBHWCGAB1928748R5XBK2A","to":"01M6SBHQDQNAVVEJAVFDXW6XB7","ts":0}
+{"op":"dep","from":"01M6SBJ18KRPX1916YKR9WBYDM","to":"01M6SBHWCGAB1928748R5XBK2A","ts":0}
+{"op":"dep","from":"01M6SBJ4E7QGV46NA66JXP9WQ8","to":"01M6SBJ18KRPX1916YKR9WBYDM","ts":0}
+{"op":"dep","from":"01M6SBJ8QJ60GK42FJ61WZH042","to":"01M6SBJ4E7QGV46NA66JXP9WQ8","ts":0}
+{"op":"dep","from":"01M6SBJEQBSXWM6AQKYX4QGX41","to":"01M6SBJ8QJ60GK42FJ61WZH042","ts":0}
+{"op":"dep","from":"01M6SBJERB137JYPV16A74G190","to":"01M6SBJ8QJ60GK42FJ61WZH042","ts":0}
+{"op":"dep","from":"01M6SC34MPE38651CGE882JV68","to":"01M6SAAWN5EHH4ZRYDEKN6D5A5","ts":0}
+{"op":"dep","from":"01M6SD35XQKBB84GK0RAPM96BN","to":"01M6SC34MPE38651CGE882JV68","ts":0}
+{"op":"dep","from":"01M6SD38M8WYV84F9T2CB7Z8HZ","to":"01M6SD35XQKBB84GK0RAPM96BN","ts":0}
+{"op":"dep","from":"01M6SD3B00JFKKY5CSK6RG6H12","to":"01M6SAB018FZXRMQV3V9TWA6NP","ts":0}
+{"op":"dep","from":"01M6SD3B00JFKKY5CSK6RG6H12","to":"01M6SD38M8WYV84F9T2CB7Z8HZ","ts":0}
+{"op":"dep","from":"01M6SD3FJRHCGA7PS041CNJQBR","to":"01M6SD3B00JFKKY5CSK6RG6H12","ts":0}
+{"op":"dep","from":"01M6SD3FM31S9NH5ZDE6FFCY5R","to":"01M6SD3B00JFKKY5CSK6RG6H12","ts":0}
+{"op":"dep","from":"01M6SD3J31PNENTV416BMEXY4S","to":"01M6SD3FJRHCGA7PS041CNJQBR","ts":0}
+{"op":"dep","from":"01M6VW929NJJCBWWAFS4X70E0T","to":"01M6VW9X867Y79HN6F1HEAGMWB","ts":0}
+{"op":"dep","from":"01M6VW9AZSCQ622XEH51YB3JN6","to":"01M6VW95HFW410ZVMHNS6NRJX6","ts":0}
+{"op":"dep","from":"01M6VW9FS1P2TFAP88PQBZ16RR","to":"01M6VW9AZSCQ622XEH51YB3JN6","ts":0}
+{"op":"dep","from":"01M6VW9FT5FVPR8W45W5Z2NM13","to":"01M6VW9AZSCQ622XEH51YB3JN6","ts":0}
+{"op":"dep","from":"01M6VW9K9B6PPNQ09081BH6GRQ","to":"01M6VW9B100C5P4VMZDPCEQDP3","ts":0}
+{"op":"dep","from":"01M6VW9K9B6PPNQ09081BH6GRQ","to":"01M6VW9FS1P2TFAP88PQBZ16RR","ts":0}
+{"op":"dep","from":"01M6VW9K9B6PPNQ09081BH6GRQ","to":"01M6VW9FT5FVPR8W45W5Z2NM13","ts":0}
 {"op":"in","task":"01M51PQWJBGW8JBS6YKHYQJ2PF","arc":"01M51PQWHK3A34DN7T03FS3JZW","seq":1,"ts":0}
 {"op":"in","task":"01M51PQWJSHP8RG7ZHM5WVPF0G","arc":"01M51PQWHK3A34DN7T03FS3JZW","seq":2,"ts":0}
 {"op":"in","task":"01M51RSYHZR9QEEBB2KJZD5ZJQ","arc":"01M51PQWHK3A34DN7T03FS3JZW","seq":3,"ts":0}
@@ -57,3 +228,49 @@
 {"op":"in","task":"01M64NNEMEBPZNXC93ZRP73T4B","arc":"01M647Q7YHWC60BABSDRMREFV6","seq":0,"ts":0}
 {"op":"in","task":"01M66PFQTNMG4MGVB3S3P7JNE3","arc":"01M647Q7YHWC60BABSDRMREFV6","seq":0,"ts":0}
 {"op":"in","task":"01M66YKCQ19SQ5AM97G13E6Q14","arc":"01M647Q7YHWC60BABSDRMREFV6","seq":0,"ts":0}
+{"op":"in","task":"01M6SAAPJY3ZT0AGF6AQ2SBQ3A","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":1,"ts":0}
+{"op":"in","task":"01M6SAAPKVZ2RB8BDGWYJYS42V","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":2,"ts":0}
+{"op":"in","task":"01M6SAAPMR823QJD1BNYSS54RB","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":3,"ts":0}
+{"op":"in","task":"01M6SAAWM9KNSWED9X09RM7H36","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":4,"ts":0}
+{"op":"in","task":"01M6SAAWN5EHH4ZRYDEKN6D5A5","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":5,"ts":0}
+{"op":"in","task":"01M6SAB018FZXRMQV3V9TWA6NP","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":6,"ts":0}
+{"op":"in","task":"01M6SAB3EHK5N49V44DYHXWH24","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":7,"ts":0}
+{"op":"in","task":"01M6SABBV0J1K1ZYD2G6AB8S68","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":8,"ts":0}
+{"op":"in","task":"01M6SABBYCNVAJJVKAQR51K671","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":9,"ts":0}
+{"op":"in","task":"01M6SABC1Z75G57KFF5JC38FSA","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":10,"ts":0}
+{"op":"in","task":"01M6SABMCPCFHJ6QFPJR7W8SFH","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":11,"ts":0}
+{"op":"in","task":"01M6SABMJ8Z5DMGQ43V7M45FEG","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":12,"ts":0}
+{"op":"in","task":"01M6SABMMYFR0EQGB5AD5AA8Q9","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":13,"ts":0}
+{"op":"in","task":"01M6SBH9M714M5006ZDHS0JXGK","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":31,"ts":0}
+{"op":"in","task":"01M6SBHD7XVPH8QVGG903MD0QK","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":32,"ts":0}
+{"op":"in","task":"01M6SBHJG886QDHGHTCYG3CY53","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":33,"ts":0}
+{"op":"in","task":"01M6SBHQDQNAVVEJAVFDXW6XB7","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":34,"ts":0}
+{"op":"in","task":"01M6SBHWCGAB1928748R5XBK2A","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":35,"ts":0}
+{"op":"in","task":"01M6SBJ18KRPX1916YKR9WBYDM","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":36,"ts":0}
+{"op":"in","task":"01M6SBJ4E7QGV46NA66JXP9WQ8","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":37,"ts":0}
+{"op":"in","task":"01M6SBJ8QJ60GK42FJ61WZH042","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":38,"ts":0}
+{"op":"in","task":"01M6SBJEQBSXWM6AQKYX4QGX41","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":39,"ts":0}
+{"op":"in","task":"01M6SBJERB137JYPV16A74G190","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":40,"ts":0}
+{"op":"in","task":"01M6SC34MPE38651CGE882JV68","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":5,"ts":0}
+{"op":"in","task":"01M6SD35XQKBB84GK0RAPM96BN","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":6,"ts":0}
+{"op":"in","task":"01M6SD38M8WYV84F9T2CB7Z8HZ","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":7,"ts":0}
+{"op":"in","task":"01M6SD3B00JFKKY5CSK6RG6H12","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":8,"ts":0}
+{"op":"in","task":"01M6SD3FJRHCGA7PS041CNJQBR","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":9,"ts":0}
+{"op":"in","task":"01M6SD3FM31S9NH5ZDE6FFCY5R","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":11,"ts":0}
+{"op":"in","task":"01M6SD3J31PNENTV416BMEXY4S","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":10,"ts":0}
+{"op":"in","task":"01M6SD4BDQ7MNWYHRQE794VGHJ","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":12,"ts":0}
+{"op":"in","task":"01M6SD4BEKKQNCHM4S72G1JP99","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":14,"ts":0}
+{"op":"in","task":"01M6SG0VYB5EJW90PFDBE4AT3Q","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":13,"ts":0}
+{"op":"in","task":"01M6VW929NJJCBWWAFS4X70E0T","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":41,"ts":0}
+{"op":"in","task":"01M6VW95HFW410ZVMHNS6NRJX6","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":42,"ts":0}
+{"op":"in","task":"01M6VW9AZSCQ622XEH51YB3JN6","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":43,"ts":0}
+{"op":"in","task":"01M6VW9B100C5P4VMZDPCEQDP3","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":46,"ts":0}
+{"op":"in","task":"01M6VW9FS1P2TFAP88PQBZ16RR","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":44,"ts":0}
+{"op":"in","task":"01M6VW9FT5FVPR8W45W5Z2NM13","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":45,"ts":0}
+{"op":"in","task":"01M6VW9K9B6PPNQ09081BH6GRQ","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":47,"ts":0}
+{"op":"in","task":"01M6VW9X867Y79HN6F1HEAGMWB","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":40,"ts":0}
+{"op":"in","task":"01M8R44HMSK6NWPFG4Y9TQM8YR","arc":"01M8R44HJXAW0VG0QHF9DH6WVX","seq":0,"ts":0}
+{"op":"setDocPath","doc_id":"spirv-emitter","path":"docs/design/spirv-emitter.md","ts":0}
+{"op":"setDocPath","doc_id":"vulkan-backend","path":"docs/design/vulkan-backend.md","ts":0}
+{"op":"setDocPath","doc_id":"webgpu-port","path":"docs/design/zig-webgpu-port.md","ts":0}
+{"op":"setDocPath","doc_id":"wgsl-front-end","path":"docs/design/wgsl-front-end.md","ts":0}
