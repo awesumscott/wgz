@@ -112,7 +112,8 @@ const unsupported_builtin_functions = [_][]const u8{
     "quadSwapX",                 "quadSwapY",
 };
 
-const address_spaces = [_][]const u8{ "function", "private", "workgroup", "uniform", "storage", "handle" };
+/// The address spaces a program can name. `handle` is the space of textures and samplers; the language gives it no name.
+const address_spaces = [_][]const u8{ "function", "private", "workgroup", "uniform", "storage" };
 const access_modes = [_][]const u8{ "read", "write", "read_write" };
 const texel_formats = [_][]const u8{
     "bgra8unorm",   "r16float",    "r16sint",    "r16snorm",    "r16uint",       "r16unorm",    "r32float",    "r32sint",    "r32uint",
@@ -617,7 +618,9 @@ const Resolver = struct {
                     while (i > 0) : (i -= 1) try r.work.append(r.gpa, .{ .node = args[i - 1], .position = .value });
                     try r.work.append(r.gpa, .{ .node = d.lhs, .position = .call });
                 },
-                .paren, .unary, .member => try r.work.append(r.gpa, .{ .node = d.lhs, .position = .value }),
+                // Parentheses around a type argument leave it a type: `array<(f32), 2>`.
+                .paren => try r.work.append(r.gpa, .{ .node = d.lhs, .position = if (item.position == .type) .type else .value }),
+                .unary, .member => try r.work.append(r.gpa, .{ .node = d.lhs, .position = .value }),
                 .binary, .index => {
                     try r.work.append(r.gpa, .{ .node = d.rhs, .position = .value });
                     try r.work.append(r.gpa, .{ .node = d.lhs, .position = .value });
@@ -1073,7 +1076,9 @@ test "the table has no duplicate names and Tint's spellings" {
     try std.testing.expect(!predeclared("vec2h").?.entry().supported);
     try std.testing.expect(predeclared("read_write").?.entry().kind == .access);
     try std.testing.expect(predeclared("rgba8unorm").?.entry().kind == .texel_format);
-    try std.testing.expect(predeclared("handle").?.entry().kind == .address_space);
+    try std.testing.expect(predeclared("handle") == null);
+    try std.testing.expect(predeclared("uniform").?.entry().supported);
+    try std.testing.expect(predeclared("workgroup").?.entry().supported);
     for (supported_builtin_functions) |name| try std.testing.expect(predeclared(name).?.entry().supported);
     for (unsupported_builtin_functions) |name| try std.testing.expect(!predeclared(name).?.entry().supported);
 }

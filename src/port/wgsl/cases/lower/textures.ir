@@ -1,0 +1,70 @@
+global @0 "t" handle read group(0) binding(0) : texture_2d<f32>
+global @1 "ti" handle read group(0) binding(1) : texture_2d<u32>
+global @2 "s" handle read group(0) binding(2) : sampler
+global @3 "w" handle write group(0) binding(3) : texture_storage_2d<rgba8unorm, write>
+global @4 "r" handle read_write group(0) binding(4) : texture_storage_2d<r32uint, read_write>
+fn#0 "fs"(uv: vec2<f32>) -> vec4<f32> {
+  %0 = param 0 : vec2<f32>
+  %1 = global_ptr @0 "t" : ptr<handle, texture_2d<f32>, read>
+  %2 = load %1 : texture_2d<f32>
+  %3 = global_ptr @2 "s" : ptr<handle, sampler, read>
+  %4 = load %3 : sampler
+  %5 = sample %2 %4 %0 : vec4<f32>
+  %6 = global_ptr @0 "t" : ptr<handle, texture_2d<f32>, read>
+  %7 = load %6 : texture_2d<f32>
+  %8 = global_ptr @2 "s" : ptr<handle, sampler, read>
+  %9 = load %8 : sampler
+  %10 = sample %7 %9 %0 offset (1i, -1i) : vec4<f32>
+  %11 = global_ptr @0 "t" : ptr<handle, texture_2d<f32>, read>
+  %12 = load %11 : texture_2d<f32>
+  %13 = global_ptr @2 "s" : ptr<handle, sampler, read>
+  %14 = load %13 : sampler
+  %15 = const 2.0f : f32
+  %16 = sample %12 %14 %0 lod %15 offset (0i, 1i) : vec4<f32>
+  %17 = global_ptr @0 "t" : ptr<handle, texture_2d<f32>, read>
+  %18 = load %17 : texture_2d<f32>
+  %19 = const (1i, 2i) : vec2<i32>
+  %20 = const 0i : i32
+  %21 = load_texel %18 %19 level %20 : vec4<f32>
+  %22 = global_ptr @1 "ti" : ptr<handle, texture_2d<u32>, read>
+  %23 = load %22 : texture_2d<u32>
+  %24 = const (1u, 2u) : vec2<u32>
+  %25 = const 1i : i32
+  %26 = load_texel %23 %24 level %25 : vec4<u32>
+  %27 = global_ptr @4 "r" : ptr<handle, texture_storage_2d<r32uint, read_write>, read_write>
+  %28 = load %27 : texture_storage_2d<r32uint, read_write>
+  %29 = const (3i, 4i) : vec2<i32>
+  %30 = load_texel %28 %29 : vec4<u32>
+  %31 = global_ptr @0 "t" : ptr<handle, texture_2d<f32>, read>
+  %32 = load %31 : texture_2d<f32>
+  %33 = dimensions %32 : vec2<u32>
+  %34 = global_ptr @0 "t" : ptr<handle, texture_2d<f32>, read>
+  %35 = load %34 : texture_2d<f32>
+  %36 = const 1i : i32
+  %37 = dimensions %35 level %36 : vec2<u32>
+  %38 = add %33 %37 : vec2<u32>
+  %39 = global_ptr @3 "w" : ptr<handle, texture_storage_2d<rgba8unorm, write>, write>
+  %40 = load %39 : texture_storage_2d<rgba8unorm, write>
+  %41 = dimensions %40 : vec2<u32>
+  %42 = add %38 %41 : vec2<u32>
+  %43 = global_ptr @3 "w" : ptr<handle, texture_storage_2d<rgba8unorm, write>, write>
+  %44 = load %43 : texture_storage_2d<rgba8unorm, write>
+  %45 = convert %42 : vec2<i32>
+  %46 = add %5 %10 : vec4<f32>
+  %47 = add %46 %16 : vec4<f32>
+  %48 = add %47 %21 : vec4<f32>
+  store_texel %44 %45 %48
+  %50 = global_ptr @4 "r" : ptr<handle, texture_storage_2d<r32uint, read_write>, read_write>
+  %51 = load %50 : texture_storage_2d<r32uint, read_write>
+  %52 = const splat(1u x 2) : vec2<u32>
+  %53 = access_const %26 [0] : u32
+  %54 = access_const %30 [0] : u32
+  %55 = add %53 %54 : u32
+  %56 = splat %55 : vec4<u32>
+  store_texel %51 %52 %56
+  return %5
+}
+entry fragment "fs" fn#0
+  in param 0 location(0) perspective,center : vec2<f32>
+  out result location(0) perspective,center : vec4<f32>
+  resources @0 @1 @2 @3 @4

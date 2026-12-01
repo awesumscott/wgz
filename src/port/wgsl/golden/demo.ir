@@ -1,0 +1,110 @@
+=== shader 0 ===
+struct U size 16 align 8 { offset: vec2<f32> @0, aspect: f32 @8, angle: f32 @12, }
+struct VOut size 32 align 16 { pos: vec4<f32> @0, color: vec3<f32> @16, }
+global @0 "u" uniform read group(0) binding(0) : U
+fn#0 "vs"(i: u32) -> VOut {
+  local $0 "p" : array<vec2<f32>, 3>
+  local $1 "c" : array<vec3<f32>, 3>
+  local $2 "o" : VOut
+  %0 = param 0 : u32
+  %1 = const ((0.0f, 0.6f), (-0.6f, -0.5f), (0.6f, -0.5f)) : array<vec2<f32>, 3>
+  %2 = local_ptr $0 "p" : ptr<function, array<vec2<f32>, 3>, read_write>
+  store %2 %1
+  %4 = const ((1.0f, 0.2f, 0.2f), (0.2f, 1.0f, 0.2f), (0.3f, 0.4f, 1.0f)) : array<vec3<f32>, 3>
+  %5 = local_ptr $1 "c" : ptr<function, array<vec3<f32>, 3>, read_write>
+  store %5 %4
+  %7 = global_ptr @0 "u" : ptr<uniform, U, read>
+  %8 = access_const %7 [2] : ptr<uniform, f32, read>
+  %9 = load %8 : f32
+  %10 = sin %9 : f32
+  %11 = global_ptr @0 "u" : ptr<uniform, U, read>
+  %12 = access_const %11 [2] : ptr<uniform, f32, read>
+  %13 = load %12 : f32
+  %14 = cos %13 : f32
+  %15 = local_ptr $0 "p" : ptr<function, array<vec2<f32>, 3>, read_write>
+  %16 = const 2u : u32
+  %17 = min %0 %16 : u32
+  %18 = access %15 %17 : ptr<function, vec2<f32>, read_write>
+  %19 = access_const %18 [0] : ptr<function, f32, read_write>
+  %20 = load %19 : f32
+  %21 = mul %20 %14 : f32
+  %22 = local_ptr $0 "p" : ptr<function, array<vec2<f32>, 3>, read_write>
+  %23 = const 2u : u32
+  %24 = min %0 %23 : u32
+  %25 = access %22 %24 : ptr<function, vec2<f32>, read_write>
+  %26 = access_const %25 [1] : ptr<function, f32, read_write>
+  %27 = load %26 : f32
+  %28 = mul %27 %10 : f32
+  %29 = sub %21 %28 : f32
+  %30 = local_ptr $0 "p" : ptr<function, array<vec2<f32>, 3>, read_write>
+  %31 = const 2u : u32
+  %32 = min %0 %31 : u32
+  %33 = access %30 %32 : ptr<function, vec2<f32>, read_write>
+  %34 = access_const %33 [0] : ptr<function, f32, read_write>
+  %35 = load %34 : f32
+  %36 = mul %35 %10 : f32
+  %37 = local_ptr $0 "p" : ptr<function, array<vec2<f32>, 3>, read_write>
+  %38 = const 2u : u32
+  %39 = min %0 %38 : u32
+  %40 = access %37 %39 : ptr<function, vec2<f32>, read_write>
+  %41 = access_const %40 [1] : ptr<function, f32, read_write>
+  %42 = load %41 : f32
+  %43 = mul %42 %14 : f32
+  %44 = add %36 %43 : f32
+  %45 = compose %29 %44 : vec2<f32>
+  %46 = const 0.5f : f32
+  %47 = splat %46 : vec2<f32>
+  %48 = mul %45 %47 : vec2<f32>
+  %49 = const (splat(0.0f x 4), splat(0.0f x 3)) : VOut
+  %50 = local_ptr $2 "o" : ptr<function, VOut, read_write>
+  store %50 %49
+  %52 = local_ptr $2 "o" : ptr<function, VOut, read_write>
+  %53 = access_const %52 [0] : ptr<function, vec4<f32>, read_write>
+  %54 = access_const %48 [0] : f32
+  %55 = global_ptr @0 "u" : ptr<uniform, U, read>
+  %56 = access_const %55 [1] : ptr<uniform, f32, read>
+  %57 = load %56 : f32
+  %58 = div %54 %57 : f32
+  %59 = global_ptr @0 "u" : ptr<uniform, U, read>
+  %60 = access_const %59 [0] : ptr<uniform, vec2<f32>, read>
+  %61 = access_const %60 [0] : ptr<uniform, f32, read>
+  %62 = load %61 : f32
+  %63 = add %58 %62 : f32
+  %64 = access_const %48 [1] : f32
+  %65 = global_ptr @0 "u" : ptr<uniform, U, read>
+  %66 = access_const %65 [0] : ptr<uniform, vec2<f32>, read>
+  %67 = access_const %66 [1] : ptr<uniform, f32, read>
+  %68 = load %67 : f32
+  %69 = add %64 %68 : f32
+  %70 = const 0.0f : f32
+  %71 = const 1.0f : f32
+  %72 = compose %63 %69 %70 %71 : vec4<f32>
+  store %53 %72
+  %74 = local_ptr $2 "o" : ptr<function, VOut, read_write>
+  %75 = access_const %74 [1] : ptr<function, vec3<f32>, read_write>
+  %76 = local_ptr $1 "c" : ptr<function, array<vec3<f32>, 3>, read_write>
+  %77 = const 2u : u32
+  %78 = min %0 %77 : u32
+  %79 = access %76 %78 : ptr<function, vec3<f32>, read_write>
+  %80 = load %79 : vec3<f32>
+  store %75 %80
+  %82 = local_ptr $2 "o" : ptr<function, VOut, read_write>
+  %83 = load %82 : VOut
+  return %83
+}
+fn#1 "fs"(v: VOut) -> vec4<f32> {
+  %0 = param 0 : VOut
+  %1 = access_const %0 [1] : vec3<f32>
+  %2 = const 1.0f : f32
+  %3 = compose %1 %2 : vec4<f32>
+  return %3
+}
+entry vertex "vs" fn#0
+  in param 0 builtin(vertex_index) : u32
+  out result member 0 builtin(position) : vec4<f32>
+  out result member 1 location(0) perspective,center : vec3<f32>
+  resources @0
+entry fragment "fs" fn#1
+  in param 0 member 0 builtin(position) : vec4<f32>
+  in param 0 member 1 location(0) perspective,center : vec3<f32>
+  out result location(0) perspective,center : vec4<f32>

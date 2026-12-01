@@ -1,0 +1,62 @@
+global @0 "u" uniform read group(0) binding(0) : vec4<f32>
+global @1 "out" storage read_write group(0) binding(1) : array<f32>
+global @2 "t" handle read group(1) binding(0) : texture_2d<f32>
+global @3 "s" handle read group(1) binding(1) : sampler
+global @4 "unused" storage read group(2) binding(0) : array<u32>
+global @5 "scratch" private read_write : f32 = 0.0f
+fn#0 "leaf"(p: vec2<f32>) -> vec4<f32> {
+  %0 = param 0 : vec2<f32>
+  %1 = global_ptr @2 "t" : ptr<handle, texture_2d<f32>, read>
+  %2 = load %1 : texture_2d<f32>
+  %3 = global_ptr @3 "s" : ptr<handle, sampler, read>
+  %4 = load %3 : sampler
+  %5 = const 0.0f : f32
+  %6 = sample %2 %4 %0 lod %5 : vec4<f32>
+  return %6
+}
+fn#1 "mid"(i: u32) {
+  %0 = param 0 : u32
+  %1 = global_ptr @1 "out" : ptr<storage, array<f32>, read_write>
+  %2 = access %1 %0 : ptr<storage, f32, read_write>
+  %3 = global_ptr @0 "u" : ptr<uniform, vec4<f32>, read>
+  %4 = load %3 : vec4<f32>
+  %5 = swizzle %4 .xy : vec2<f32>
+  %6 = call fn#0 "leaf" %5 : vec4<f32>
+  %7 = access_const %6 [0] : f32
+  %8 = global_ptr @0 "u" : ptr<uniform, vec4<f32>, read>
+  %9 = access_const %8 [3] : ptr<uniform, f32, read>
+  %10 = load %9 : f32
+  %11 = add %7 %10 : f32
+  store %2 %11
+  return
+}
+fn#2 "cs"(id: vec3<u32>) {
+  %0 = param 0 : vec3<u32>
+  %1 = access_const %0 [0] : u32
+  call fn#1 "mid" %1
+  %3 = global_ptr @5 "scratch" : ptr<private, f32, read_write>
+  %4 = const 1.0f : f32
+  store %3 %4
+  return
+}
+fn#3 "fs"(p: vec4<f32>) -> vec4<f32> {
+  %0 = param 0 : vec4<f32>
+  %1 = swizzle %0 .xy : vec2<f32>
+  %2 = call fn#0 "leaf" %1 : vec4<f32>
+  %3 = global_ptr @0 "u" : ptr<uniform, vec4<f32>, read>
+  %4 = load %3 : vec4<f32>
+  %5 = add %2 %4 : vec4<f32>
+  return %5
+}
+fn#4 "dead"() -> u32 {
+  %0 = global_ptr @4 "unused" : ptr<storage, array<u32>, read>
+  %1 = arrayLength %0 : u32
+  return %1
+}
+entry compute "cs" fn#2 workgroup_size(4, 2, 1)
+  in param 0 builtin(global_invocation_id) : vec3<u32>
+  resources @0 @1 @2 @3
+entry fragment "fs" fn#3
+  in param 0 builtin(position) : vec4<f32>
+  out result location(0) perspective,center : vec4<f32>
+  resources @0 @2 @3

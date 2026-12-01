@@ -20,26 +20,26 @@ const Device = device_mod.Device;
 const process = c.WGPUCallbackMode_AllowProcessEvents;
 const spontaneous = c.WGPUCallbackMode_AllowSpontaneous;
 
-fn fakeDevice(name: []const u8, device_type: vc.VkPhysicalDeviceType) fake.Device {
+pub fn fakeDevice(name: []const u8, device_type: vc.VkPhysicalDeviceType) fake.Device {
     var d: adapter_mod.Description = .{ .device_type = device_type };
     d.limits.timestampPeriod = 52.083;
     adapter_mod.setName(&d, name);
     return .{ .desc = d };
 }
 
-fn newInstance() !*Instance {
+pub fn newInstance() !*Instance {
     return Instance.create(std.heap.page_allocator, true, .{ .fake = fake.getter() }, false);
 }
 
 /// Records one adapter request.
-const AdapterResult = struct {
+pub const AdapterResult = struct {
     calls: usize = 0,
     status: c.WGPURequestAdapterStatus = 0,
     adapter: c.WGPUAdapter = null,
     text: [256]u8 = undefined,
     text_len: usize = 0,
 
-    fn onResult(status: c.WGPURequestAdapterStatus, adapter: c.WGPUAdapter, msg: c.WGPUStringView, ud1: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
+    pub fn onResult(status: c.WGPURequestAdapterStatus, adapter: c.WGPUAdapter, msg: c.WGPUStringView, ud1: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
         const self: *AdapterResult = @ptrCast(@alignCast(ud1.?));
         self.calls += 1;
         self.status = status;
@@ -48,21 +48,21 @@ const AdapterResult = struct {
         @memcpy(self.text[0..msg.length], msg.data[0..msg.length]);
     }
 
-    fn info(self: *AdapterResult, mode: c.WGPUCallbackMode) c.WGPURequestAdapterCallbackInfo {
+    pub fn info(self: *AdapterResult, mode: c.WGPUCallbackMode) c.WGPURequestAdapterCallbackInfo {
         return .{ .mode = mode, .callback = onResult, .userdata1 = self };
     }
 
-    fn message(self: *const AdapterResult) []const u8 {
+    pub fn message(self: *const AdapterResult) []const u8 {
         return self.text[0..self.text_len];
     }
 
-    fn adapterPtr(self: *const AdapterResult) *Adapter {
+    pub fn adapterPtr(self: *const AdapterResult) *Adapter {
         return object.cast(Adapter, self.adapter, "test");
     }
 };
 
 /// Records one device request, loss reports and uncaptured errors.
-const DeviceResult = struct {
+pub const DeviceResult = struct {
     calls: usize = 0,
     status: c.WGPURequestDeviceStatus = 0,
     device: c.WGPUDevice = null,
@@ -77,7 +77,7 @@ const DeviceResult = struct {
     error_text: [256]u8 = undefined,
     error_len: usize = 0,
 
-    fn onResult(status: c.WGPURequestDeviceStatus, device: c.WGPUDevice, msg: c.WGPUStringView, ud1: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
+    pub fn onResult(status: c.WGPURequestDeviceStatus, device: c.WGPUDevice, msg: c.WGPUStringView, ud1: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
         const self: *DeviceResult = @ptrCast(@alignCast(ud1.?));
         self.calls += 1;
         self.status = status;
@@ -86,7 +86,7 @@ const DeviceResult = struct {
         @memcpy(self.text[0..msg.length], msg.data[0..msg.length]);
     }
 
-    fn onLost(device: [*c]const c.WGPUDevice, reason: c.WGPUDeviceLostReason, msg: c.WGPUStringView, ud1: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
+    pub fn onLost(device: [*c]const c.WGPUDevice, reason: c.WGPUDeviceLostReason, msg: c.WGPUStringView, ud1: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
         const self: *DeviceResult = @ptrCast(@alignCast(ud1.?));
         self.lost_calls += 1;
         self.lost_device = device.*;
@@ -95,41 +95,41 @@ const DeviceResult = struct {
         @memcpy(self.lost_text[0..msg.length], msg.data[0..msg.length]);
     }
 
-    fn onError(_: [*c]const c.WGPUDevice, _: c.WGPUErrorType, msg: c.WGPUStringView, ud1: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
+    pub fn onError(_: [*c]const c.WGPUDevice, _: c.WGPUErrorType, msg: c.WGPUStringView, ud1: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
         const self: *DeviceResult = @ptrCast(@alignCast(ud1.?));
         self.errors += 1;
         self.error_len = msg.length;
         @memcpy(self.error_text[0..msg.length], msg.data[0..msg.length]);
     }
 
-    fn info(self: *DeviceResult, mode: c.WGPUCallbackMode) c.WGPURequestDeviceCallbackInfo {
+    pub fn info(self: *DeviceResult, mode: c.WGPUCallbackMode) c.WGPURequestDeviceCallbackInfo {
         return .{ .mode = mode, .callback = onResult, .userdata1 = self };
     }
 
-    fn descriptor(self: *DeviceResult, lost_mode: ?c.WGPUCallbackMode) c.WGPUDeviceDescriptor {
+    pub fn descriptor(self: *DeviceResult, lost_mode: ?c.WGPUCallbackMode) c.WGPUDeviceDescriptor {
         return .{
             .deviceLostCallbackInfo = if (lost_mode) |m| .{ .mode = m, .callback = onLost, .userdata1 = self } else .{},
             .uncapturedErrorCallbackInfo = .{ .callback = onError, .userdata1 = self },
         };
     }
 
-    fn message(self: *const DeviceResult) []const u8 {
+    pub fn message(self: *const DeviceResult) []const u8 {
         return self.text[0..self.text_len];
     }
 
-    fn devicePtr(self: *const DeviceResult) *Device {
+    pub fn devicePtr(self: *const DeviceResult) *Device {
         return object.cast(Device, self.device, "test");
     }
 };
 
 /// An instance, an adapter chosen by `.{}` and a device on it, each with one reference.
-const Stack = struct {
+pub const Stack = struct {
     inst: *Instance,
     adapter: *Adapter,
     device: *Device,
     dev_result: DeviceResult = .{},
 
-    fn init(self: *Stack, lost_mode: ?c.WGPUCallbackMode) !void {
+    pub fn init(self: *Stack, lost_mode: ?c.WGPUCallbackMode) !void {
         self.dev_result = .{};
         self.inst = try newInstance();
         errdefer self.inst.releasePublic();
@@ -617,7 +617,7 @@ test "a submission that does not complete in the hang timeout loses the device o
     object.release(s.adapter);
     s.inst.releasePublic();
     try t.expectEqual(@as(usize, 1), s.dev_result.lost_calls); // no Destroyed report on top
-    try t.expectEqual(@as(u32, 0), fake.seen.idle_waits); // a lost device is not waited on
+    try t.expectEqual(@as(u32, 1), fake.seen.idle_waits); // a hung device is drained before it is destroyed (its GPU may still run)
 }
 
 test "other wait failures lose the device too" {
@@ -866,7 +866,7 @@ test "the system loader finds a device, makes a device, polls and tears down (sk
 }
 
 /// `expectEqual` for a translated C constant (typed `c_int`) against a value of the field's unsigned type.
-fn eq(expected: anytype, actual: anytype) !void {
+pub fn eq(expected: anytype, actual: anytype) !void {
     try t.expectEqual(@as(@TypeOf(actual), @intCast(expected)), actual);
 }
 

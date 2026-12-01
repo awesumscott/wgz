@@ -1,0 +1,74 @@
+global @0 "u" uniform read group(0) binding(0) : mat2x2<f32>
+fn#0 "add"(a: mat2x2<f32>, b: mat2x2<f32>) -> mat2x2<f32> {
+  %0 = param 0 : mat2x2<f32>
+  %1 = param 1 : mat2x2<f32>
+  %2 = add %0 %1 : mat2x2<f32>
+  return %2
+}
+fn#1 "sub"(a: mat2x2<f32>, b: mat2x2<f32>) -> mat2x2<f32> {
+  %0 = param 0 : mat2x2<f32>
+  %1 = param 1 : mat2x2<f32>
+  %2 = sub %0 %1 : mat2x2<f32>
+  return %2
+}
+fn#2 "mat_vec"(a: mat2x2<f32>, v: vec2<f32>) -> vec2<f32> {
+  %0 = param 0 : mat2x2<f32>
+  %1 = param 1 : vec2<f32>
+  %2 = mul %0 %1 : vec2<f32>
+  return %2
+}
+fn#3 "vec_mat"(v: vec2<f32>, a: mat2x2<f32>) -> vec2<f32> {
+  %0 = param 0 : vec2<f32>
+  %1 = param 1 : mat2x2<f32>
+  %2 = mul %0 %1 : vec2<f32>
+  return %2
+}
+fn#4 "mat_mat"(a: mat2x2<f32>, b: mat2x2<f32>) -> mat2x2<f32> {
+  %0 = param 0 : mat2x2<f32>
+  %1 = param 1 : mat2x2<f32>
+  %2 = mul %0 %1 : mat2x2<f32>
+  return %2
+}
+fn#5 "scaled"(a: mat2x2<f32>) -> mat2x2<f32> {
+  %0 = param 0 : mat2x2<f32>
+  %1 = const 2.0f : f32
+  %2 = mul %1 %0 : mat2x2<f32>
+  return %2
+}
+fn#6 "fill"(a: f32, b: f32, c: f32, d: f32) -> mat2x2<f32> {
+  %0 = param 0 : f32
+  %1 = param 1 : f32
+  %2 = param 2 : f32
+  %3 = param 3 : f32
+  %4 = compose %0 %1 : vec2<f32>
+  %5 = compose %2 %3 : vec2<f32>
+  %6 = compose %4 %5 : mat2x2<f32>
+  return %6
+}
+fn#7 "rect"() -> f32 {
+  %0 = const ((1.0f, 2.0f), (3.0f, 4.0f), (5.0f, 6.0f)) : mat3x2<f32>
+  %1 = access_const %0 [2] : vec2<f32>
+  %2 = access_const %1 [0] : f32
+  %3 = const 10.0f : f32
+  %4 = mul %2 %3 : f32
+  %5 = access_const %0 [1] : vec2<f32>
+  %6 = access_const %5 [1] : f32
+  %7 = add %4 %6 : f32
+  return %7
+}
+fn#8 "column"(i: u32) -> vec2<f32> {
+  %0 = param 0 : u32
+  %1 = global_ptr @0 "u" : ptr<uniform, mat2x2<f32>, read>
+  %2 = load %1 : mat2x2<f32>
+  %3 = const 1u : u32
+  %4 = min %0 %3 : u32
+  %5 = access %2 %4 spill : vec2<f32>
+  return %5
+}
+fn#9 "column_of_uniform"(i: u32) -> vec2<f32> {
+  %0 = param 0 : u32
+  %1 = global_ptr @0 "u" : ptr<uniform, mat2x2<f32>, read>
+  %2 = access %1 %0 : ptr<uniform, vec2<f32>, read>
+  %3 = load %2 : vec2<f32>
+  return %3
+}

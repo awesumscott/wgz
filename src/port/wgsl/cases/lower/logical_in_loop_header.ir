@@ -1,0 +1,80 @@
+global @0 "calls" private read_write : u32 = 0u
+fn#0 "tick"(v: bool) -> bool {
+  %0 = param 0 : bool
+  %1 = global_ptr @0 "calls" : ptr<private, u32, read_write>
+  %2 = load %1 : u32
+  %3 = const 1u : u32
+  %4 = add %2 %3 : u32
+  store %1 %4
+  return %0
+}
+fn#1 "f"(n: u32) -> u32 {
+  local $0 "s" : u32
+  local $1 "i" : u32
+  local $2 "and" : bool
+  local $3 "or" : bool
+  %0 = param 0 : u32
+  %1 = const 0u : u32
+  %2 = local_ptr $0 "s" : ptr<function, u32, read_write>
+  store %2 %1
+  %4 = const 0u : u32
+  %5 = local_ptr $1 "i" : ptr<function, u32, read_write>
+  store %5 %4
+  loop {
+    %8 = local_ptr $1 "i" : ptr<function, u32, read_write>
+    %9 = load %8 : u32
+    %10 = lt %9 %0 : bool
+    %11 = local_ptr $2 "and" : ptr<function, bool, read_write>
+    store %11 %10
+    if %10 {
+      %14 = const true : bool
+      %15 = call fn#0 "tick" %14 : bool
+      %16 = local_ptr $2 "and" : ptr<function, bool, read_write>
+      store %16 %15
+    } else {
+    }
+    %18 = local_ptr $2 "and" : ptr<function, bool, read_write>
+    %19 = load %18 : bool
+    %20 = not %19 : bool
+    if %20 {
+      break
+    } else {
+    }
+    %23 = local_ptr $0 "s" : ptr<function, u32, read_write>
+    %24 = load %23 : u32
+    %25 = const 1u : u32
+    %26 = add %24 %25 : u32
+    store %23 %26
+  } continuing {
+    %28 = local_ptr $1 "i" : ptr<function, u32, read_write>
+    %29 = local_ptr $1 "i" : ptr<function, u32, read_write>
+    %30 = load %29 : u32
+    %31 = const 1u : u32
+    %32 = add %30 %31 : u32
+    %33 = local_ptr $1 "i" : ptr<function, u32, read_write>
+    %34 = load %33 : u32
+    %35 = const 2u : u32
+    %36 = add %34 %35 : u32
+    %37 = const false : bool
+    %38 = call fn#0 "tick" %37 : bool
+    %39 = local_ptr $3 "or" : ptr<function, bool, read_write>
+    store %39 %38
+    %41 = not %38 : bool
+    if %41 {
+      %43 = local_ptr $1 "i" : ptr<function, u32, read_write>
+      %44 = load %43 : u32
+      %45 = const 0u : u32
+      %46 = gt %44 %45 : bool
+      %47 = local_ptr $3 "or" : ptr<function, bool, read_write>
+      store %47 %46
+    } else {
+    }
+    %49 = local_ptr $3 "or" : ptr<function, bool, read_write>
+    %50 = load %49 : bool
+    %51 = select %50 ? %36 : %32 : u32
+    store %28 %51
+  }
+  %53 = local_ptr $0 "s" : ptr<function, u32, read_write>
+  %54 = load %53 : u32
+  return %54
+}

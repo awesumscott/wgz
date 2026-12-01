@@ -79,7 +79,7 @@ test "mutated cases never crash the front end" {
     for (cases.all) |c| if (c.text.len < 600) try pool.append(std.testing.allocator, c.text);
     for (cases.corpus) |c| try pool.append(std.testing.allocator, c.text);
     var buf: [4096]u8 = undefined;
-    for (0..2000) |_| {
+    for (0..4000) |_| {
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         const base = pool.items[rand.uintLessThan(usize, pool.items.len)];
@@ -88,6 +88,7 @@ test "mutated cases never crash the front end" {
         const len = harness.mutate(rand, &buf, start.len, pool.items);
         try harness.exercise(arena.allocator(), buf[0..len]);
         var result = try wgsl.compile(arena.allocator(), .{ .path = "m.wgsl", .text = buf[0..len] });
+        if (result.module) |*m| try std.testing.expect((try wgsl.ir_verify.verify(arena.allocator(), m)) == null);
         result.deinit();
     }
 }

@@ -1,0 +1,5 @@
+=== shader 0 ===
+fn#0 "main"() {
+  return
+}
+entry compute "main" fn#0 workgroup_size(1, 1, 1)

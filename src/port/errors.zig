@@ -94,6 +94,12 @@ test "fail calls the uncaptured callback synchronously with the type and message
     try std.testing.expectEqual(@as(c.WGPUErrorType, c.WGPUErrorType_OutOfMemory), cap.kind);
 }
 
+test "fail with no callback only logs" {
+    var sink: Sink = .{};
+    sink.fail(null, .validation, "wgpuFoo", "x", .{});
+    try std.testing.expect(!sink.lost.load(.acquire));
+}
+
 test "fail is silent after the device is lost" {
     var cap: Capture = .{};
     var sink = cap.sink();

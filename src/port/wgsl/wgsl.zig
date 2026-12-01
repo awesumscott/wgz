@@ -15,6 +15,30 @@ pub const ast = @import("ast.zig");
 pub const parser = @import("parser.zig");
 /// Name resolution.
 pub const resolve = @import("resolve.zig");
+/// Typing of expressions.
+pub const check = @import("check.zig");
+/// Overload resolution of operators, constructors and built-in functions.
+pub const builtins = @import("builtins.zig");
+/// Constant evaluation.
+pub const consteval = @import("consteval.zig");
+/// Types.
+pub const types = @import("types.zig");
+/// Address spaces, layout, attributes, entry points and resource bindings.
+pub const interface = @import("interface.zig");
+/// Uniformity analysis.
+pub const uniformity = @import("uniformity.zig");
+/// Constant values.
+pub const value = @import("value.zig");
+/// The IR the SPIR-V emitter walks.
+pub const ir = @import("ir.zig");
+/// Lowering from the typed tree to the IR.
+pub const lower = @import("lower.zig");
+/// Text dump of the IR.
+pub const ir_print = @import("ir_print.zig");
+/// Golden IR dumps and the extraction of wgz's own shaders.
+pub const golden = @import("golden.zig");
+/// The IR's invariants, checked.
+pub const ir_verify = @import("ir_verify.zig");
 /// Conformance case headers and their check.
 pub const case = @import("case.zig");
 /// A source file: path and text.
@@ -27,6 +51,8 @@ pub const Result = struct {
     arena: std.heap.ArenaAllocator,
     /// Empty when the source is accepted. Each phase stops at its first error and later phases do not run, so there is at most one so far.
     diagnostics: []const Diagnostic,
+    /// The lowered module: set exactly when the whole pipeline (`compile`, `Phase.lower`) ran and found no error. Lives in the arena.
+    module: ?ir.Module = null,
 
     /// Frees the diagnostics.
     pub fn deinit(self: *Result) void {
@@ -40,24 +66,49 @@ pub const Result = struct {
 };
 
 /// The front end's phases in pipeline order. A conformance case in `cases/<phase>/` is judged by the pipeline up to that phase.
-pub const Phase = enum { parse, resolve };
+pub const Phase = enum { parse, resolve, types, builtins, statements, interface, uniformity, lower };
 
-/// Runs the front end over `src` up to and including `last` (parsing and name resolution so far; each later phase adds its
-/// checks here). Bad input never makes it return an error or panic. `src.text` must outlive the result's use of spans into it.
+/// Runs the front end over `src` up to and including `last` (parsing, name resolution, and typing, which `types` through `interface` share;
+/// each later phase adds its checks there). Bad input never makes it return an error or panic. `src.text` must outlive the
+/// result's use of spans into it.
 pub fn compileThrough(gpa: std.mem.Allocator, src: Source, last: Phase) error{OutOfMemory}!Result {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     errdefer arena.deinit();
-    const parsed = try parser.parse(arena.allocator(), src.text);
+    const a = arena.allocator();
+    const parsed = try parser.parse(a, src.text);
     var first: ?Diagnostic = parsed.diagnostic;
-    if (first == null and @backingInt(last) >= @backingInt(Phase.resolve)) first = (try resolve.resolve(arena.allocator(), parsed.ast)).diagnostic;
-    const diagnostics: []const Diagnostic = if (first) |d| try arena.allocator().dupe(Diagnostic, &.{d}) else &.{};
-    return .{ .arena = arena, .diagnostics = diagnostics };
+    // Tint reads literals while parsing, so a literal that does not fit comes before any resolver error.
+    var literals: ?check.Literals = null;
+    if (first == null and @backingInt(last) >= @backingInt(Phase.types)) {
+        literals = try check.scanLiterals(a, parsed.ast);
+        first = literals.?.diagnostic;
+    }
+    var resolution: ?resolve.Resolution = null;
+    if (first == null and @backingInt(last) >= @backingInt(Phase.resolve)) {
+        resolution = try resolve.resolve(a, parsed.ast);
+        first = resolution.?.diagnostic;
+    }
+    var checked_out: ?check.Checked = null;
+    if (first == null and @backingInt(last) >= @backingInt(Phase.types)) {
+        var checked = try check.check(a, parsed.ast, resolution.?, literals.?);
+        first = checked.diagnostic;
+        if (first == null and @backingInt(last) >= @backingInt(Phase.uniformity)) {
+            first = try uniformity.analyze(a, parsed.ast, resolution.?, &checked);
+        }
+        checked_out = checked;
+    }
+    var outcome: lower.Outcome = .{};
+    if (first == null and last == .lower) outcome = try lower.lower(a, parsed.ast, resolution.?, checked_out.?);
+    if (outcome.diagnostic) |d| first = d;
+    const diagnostics: []const Diagnostic = if (first) |d| try a.dupe(Diagnostic, &.{d}) else &.{};
+    const module = outcome.module;
+    return .{ .arena = arena, .diagnostics = diagnostics, .module = module };
 }
 
-/// Runs the whole front end over `src`. Bad input never makes it return an error or panic. `src.text` must outlive the
+/// Runs the whole front end over `src`; `Result.module` is set when it is accepted. Bad input never makes it return an error or panic. `src.text` must outlive the
 /// result's use of spans into it.
 pub fn compile(gpa: std.mem.Allocator, src: Source) error{OutOfMemory}!Result {
-    return compileThrough(gpa, src, .resolve);
+    return compileThrough(gpa, src, .lower);
 }
 
 test "compile accepts a module and reports the first parse error with its rendering" {
@@ -95,4 +146,9 @@ test {
     _ = @import("corpus_tests.zig");
     _ = @import("nocrash_tests.zig");
     _ = @import("case_tests.zig");
+    _ = @import("interface_tests.zig");
+    _ = @import("golden_tests.zig");
+    _ = @import("ir_tests.zig");
+    _ = @import("ir_interp_tests.zig");
+    _ = @import("uniformity_tests.zig");
 }

@@ -1,0 +1,74 @@
+struct S size 32 align 8 { a: f32 @0, b: vec2<i32> @8, c: array<u32, 3> @16, }
+struct T size 48 align 8 { s: S @0, m: mat2x2<f32> @32, }
+global @0 "g" private read_write : T = ((0.0f, splat(0i x 2), splat(0u x 3)), splat(splat(0.0f x 2) x 2))
+global @1 "h" private read_write : f32 = 1.5f
+fn#0 "f"() -> f32 {
+  local $0 "o" : S
+  local $1 "t" : T
+  local $2 "n" : i32
+  local $3 "i" : i32
+  local $4 "inner" : vec3<f32>
+  %0 = const (0.0f, splat(0i x 2), splat(0u x 3)) : S
+  %1 = local_ptr $0 "o" : ptr<function, S, read_write>
+  store %1 %0
+  %3 = const ((0.0f, splat(0i x 2), splat(0u x 3)), splat(splat(0.0f x 2) x 2)) : T
+  %4 = local_ptr $1 "t" : ptr<function, T, read_write>
+  store %4 %3
+  %6 = const 0i : i32
+  %7 = local_ptr $2 "n" : ptr<function, i32, read_write>
+  store %7 %6
+  %9 = const 0i : i32
+  %10 = local_ptr $3 "i" : ptr<function, i32, read_write>
+  store %10 %9
+  loop {
+    %13 = local_ptr $3 "i" : ptr<function, i32, read_write>
+    %14 = load %13 : i32
+    %15 = const 2i : i32
+    %16 = lt %14 %15 : bool
+    %17 = not %16 : bool
+    if %17 {
+      break
+    } else {
+    }
+    %20 = const splat(0.0f x 3) : vec3<f32>
+    %21 = local_ptr $4 "inner" : ptr<function, vec3<f32>, read_write>
+    store %21 %20
+    %23 = local_ptr $4 "inner" : ptr<function, vec3<f32>, read_write>
+    %24 = access_const %23 [0] : ptr<function, f32, read_write>
+    %25 = load %24 : f32
+    %26 = const 1.0f : f32
+    %27 = add %25 %26 : f32
+    store %24 %27
+    %29 = local_ptr $2 "n" : ptr<function, i32, read_write>
+    %30 = load %29 : i32
+    %31 = local_ptr $3 "i" : ptr<function, i32, read_write>
+    %32 = load %31 : i32
+    %33 = add %30 %32 : i32
+    store %29 %33
+  } continuing {
+    %35 = local_ptr $3 "i" : ptr<function, i32, read_write>
+    %36 = load %35 : i32
+    %37 = const 1i : i32
+    %38 = add %36 %37 : i32
+    store %35 %38
+  }
+  %40 = local_ptr $0 "o" : ptr<function, S, read_write>
+  %41 = access_const %40 [0] : ptr<function, f32, read_write>
+  %42 = load %41 : f32
+  %43 = local_ptr $1 "t" : ptr<function, T, read_write>
+  %44 = access_const %43 [1] : ptr<function, mat2x2<f32>, read_write>
+  %45 = access_const %44 [1] : ptr<function, vec2<f32>, read_write>
+  %46 = access_const %45 [0] : ptr<function, f32, read_write>
+  %47 = load %46 : f32
+  %48 = add %42 %47 : f32
+  %49 = global_ptr @0 "g" : ptr<private, T, read_write>
+  %50 = access_const %49 [1] : ptr<private, mat2x2<f32>, read_write>
+  %51 = access_const %50 [0] : ptr<private, vec2<f32>, read_write>
+  %52 = access_const %51 [1] : ptr<private, f32, read_write>
+  %53 = load %52 : f32
+  %54 = add %48 %53 : f32
+  %55 = global_ptr @1 "h" : ptr<private, f32, read_write>
+  %56 = load %55 : f32
+  %57 = add %54 %56 : f32
+  return %57
+}

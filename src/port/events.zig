@@ -59,8 +59,17 @@ pub const Message = struct {
     }
 };
 
+/// Why a map callback runs: its turn came, or it can never be pumped (the instance was released) or queued (out of memory).
+pub const MapOutcome = enum { ready, cancelled, oom };
+
 /// A callback waiting to fire, with its arguments.
 pub const Payload = union(enum) {
+    /// A buffer map that is waiting for its turn. The buffer owns the callback and decides the status when `run` is called, so
+    /// that a map unmapped or released in the meantime fires once, as `Aborted`, and this entry then does nothing. `run` also
+    /// drops the reference the entry holds on the buffer.
+    map: struct { ctx: *anyopaque, run: *const fn (ctx: *anyopaque, token: u64, outcome: MapOutcome) void, token: u64 },
+    /// A map callback with its status already decided (a validation failure).
+    map_done: struct { info: c.WGPUBufferMapCallbackInfo, status: c.WGPUMapAsyncStatus },
     adapter: struct { info: c.WGPURequestAdapterCallbackInfo, status: c.WGPURequestAdapterStatus, adapter: c.WGPUAdapter },
     device: struct { info: c.WGPURequestDeviceCallbackInfo, status: c.WGPURequestDeviceStatus, device: c.WGPUDevice },
     /// `device` is the live device the loss is reported for; it is null when the device is gone (destroyed, or forgotten by
@@ -82,6 +91,8 @@ pub const Entry = struct {
 /// Calls the callback of `e`. Callbacks without a function are dropped.
 pub fn fire(e: *const Entry) void {
     switch (e.payload) {
+        .map => |m| m.run(m.ctx, m.token, .ready),
+        .map_done => |d| if (d.info.callback) |cb| cb(d.status, e.message.view(), d.info.userdata1, d.info.userdata2),
         .adapter => |a| if (a.info.callback) |cb| cb(a.status, a.adapter, e.message.view(), a.info.userdata1, a.info.userdata2),
         .device => |d| if (d.info.callback) |cb| cb(d.status, d.device, e.message.view(), d.info.userdata1, d.info.userdata2),
         .lost => |l| if (l.info.callback) |cb| {

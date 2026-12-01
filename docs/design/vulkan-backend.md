@@ -63,6 +63,7 @@ Probes: a raw Vulkan program (translate-c'd `vulkan_core.h`, loader opened at ru
   - encoder and command buffer → every object their commands reference (a ref list);
   - a submission → its command buffers' ref lists, until it retires.
 - The queue is a field of the device: `GetQueue` adds a device reference and `QueueRelease` drops one. `AddRef` is not exported (wgz never calls it).
+- Public references (the handle `requestDevice` or `createBuffer` returned, `GetQueue`) are also counted apart, as the instance's are: the last public release of a buffer fires its pending map as `Aborted`, and the last one of a device waits for the GPU and retires, which drops the references its submissions hold (otherwise a device whose handles are all gone but whose work never retires would live on).
 - `destroy` (buffer, texture, query set) marks the object `destroyed` immediately. Its Vulkan objects and memory go to the device's deferred-free list keyed by `last_use_serial` and are freed when that serial retires.
 - Allocation: each instance owns an allocator, reached from every object below it.
   - Debug: `std.heap.DebugAllocator`, whose leak check runs when the instance is torn down and panics listing the leaks.
@@ -126,8 +127,13 @@ Probes: a raw Vulkan program (translate-c'd `vulkan_core.h`, loader opened at ru
 - Mapping: `getMappedRange` returns a slice of the persistent mapping after the state and range checks. `mappedAtCreation` on memory that is not host-visible maps a staging allocation instead, and `unmap` records the copy into pending writes.
 - Zero-init (WebGPU requires it):
   - Buffers are `memset` when host-visible, otherwise filled with `vkCmdFillBuffer` in pending writes.
-  - Textures are cleared at creation with `vkCmdClearColorImage`/`vkCmdClearDepthStencilImage` in pending writes. Every image gets `TRANSFER_DST` internally.
+  - Textures are initialised lazily (Dawn-style), never at creation. Each texture has a bit per subresource (mip, layer, and depth or stencil aspect), set when its contents are defined, kept beside the state tracker and touched only where queue order is known: `translate.record` and the pending-writes recorders, both under the device mutex. Every image still gets `TRANSFER_DST` internally.
+    - Creation leaves every bit clear and emits no clear.
+    - `storeOp` store, or a copy that overwrites whole subresources (all of a mip level for each layer, all slices of a 3D mip), sets the bits. `storeOp` discard stores with `DONT_CARE` and clears them.
+    - `loadOp` load on a clear bit is rewritten to `LOAD_OP_CLEAR` with a zero clear value. That rewrite is the only way to zero a transient attachment, and it covers depth and multisampled attachments too (c3).
+    - A copy source, a partial copy destination and, from c4, a sampled or storage binding emit `vkCmdClearColorImage`/`vkCmdClearDepthStencilImage` for the clear bits of the subresources they touch, right before that use's barrier (`translate.ensureInit`), and set them. These commands work outside a pass and on multisampled images; only transient attachments cannot be cleared that way. A depth-stencil texture clears each aspect on its own, so reading stencil leaves depth alone.
   - Swapchain images are not cleared; their load op decides.
+  - A format with one aspect resolves aspect `All` to it. `stencil8` on `D24_UNORM_S8_UINT` therefore names `STENCIL` in copies, views and sampled bindings (VUID-VkDescriptorImageInfo-imageView-01976), while barriers and clears name every aspect the Vulkan image has. An attachment view of it (c3) names what the render pass needs.
 - Pending writes: a device-owned command buffer collecting `writeBuffer`/`writeTexture` copies, zero-inits and mapped-at-creation copies. The next `vkQueueSubmit2` submits it first, in the same batch. `poll` and `mapAsync` flush it when non-empty.
 - Staging: each write takes its own allocation from the upload pool, freed when the consuming serial retires. `writeTexture` repacks rows tightly, so the copy's `bufferRowLength` is always the copy width and any source `bytesPerRow` works.
 
@@ -139,17 +145,19 @@ Probes: a raw Vulkan program (translate-c'd `vulkan_core.h`, loader opened at ru
   - Translation uses one primary command buffer per submit call, recycled by serial.
 - State tracker (`state.zig`, pure):
   - Buffers are tracked whole: last write (stage, access) and the read stages since it.
-  - Textures are tracked whole: one layout plus last write and reads since.
-  - A usage scope that needs two layouts on different subresources of one texture uses `GENERAL` for that scope. wgz never does this today, but it stays correct if one does.
+  - Textures are tracked whole: one layout plus last write and reads since, with the reads made visible per usage inside the current layout (a layout change makes none visible).
+  - A usage scope that needs two layouts on different subresources of one texture uses `GENERAL` for that scope. A copy inside one texture is such a scope (`useScope` over copy source and destination), and `TextureState.useScope` returns one barrier computed against the state before the scope, so its usages do not wait for each other. This is built in c1.
+  - A pass's usage set is gathered from the commands between its `begin_render_pass` and `end_render_pass` entries of the stream. c1's passes hold only their attachments; c2 extends the gathering to the bound resources.
 - Usage table (stage, access, layout per usage): copy source and destination, vertex, index, uniform, storage read and read-write per shader stage, sampled, storage texture, color attachment, depth-stencil attachment and depth-stencil read-only, resolve, query-resolve destination, present.
 - Barriers: emitted before each copy and dispatch, and before each render pass for its usage set (gathered while the pass records). Read after read in the same layout needs none; any write or layout change gets one.
   - All of them go into one `vkCmdPipelineBarrier2`: one global memory barrier covers the buffers, plus image barriers for layout changes.
   - Dispatches are separate usage scopes, so a storage write in one dispatch is barriered before the next one that touches the resource.
+  - Waiting on the timeline does not make GPU writes visible to the host (coherent memory only spares the flush and invalidate), so a command buffer that writes a `MAP_READ` buffer ends with a global barrier to the `HOST` stage.
 - One queue, so there are no queue-family ownership transfers.
 
 ### Adapter reporting
 
-- Accepted physical devices: `apiVersion` ≥ 1.3, a queue family with `GRAPHICS|COMPUTE`, and the features `independentBlend`, `fragmentStoresAndAtomics`, `fullDrawIndexUint32` and `depthBiasClamp`. The device also enables `samplerAnisotropy` and `VK_KHR_swapchain` when present.
+- Accepted physical devices: `apiVersion` ≥ 1.3, a queue family with `GRAPHICS|COMPUTE`, and the features `independentBlend`, `fragmentStoresAndAtomics`, `fullDrawIndexUint32` and `depthBiasClamp`. The device enables the features the SPIR-V from the WGSL front end relies on (`wgsl-front-end.md`, "IR"), and the adapter is refused without them: `robustBufferAccess` and `robustImageAccess` (buffer and texel accesses are the only ones lowering leaves unclamped), `uniformBufferStandardLayout` (a `mat2x2` in a uniform buffer has a column stride of 8, which std140 cannot express), `shaderDemoteToHelperInvocation` (`discard` continues as a helper invocation) and `shaderZeroInitializeWorkgroupMemory` (workgroup variables start as zero). The device also enables `samplerAnisotropy` and `VK_KHR_swapchain` when present.
 - `requestAdapter`:
   - Backend: `backendType` must be `Undefined` or `Vulkan`; anything else gets `Unavailable`.
   - Fallback: `forceFallbackAdapter` takes only `PHYSICAL_DEVICE_TYPE_CPU` (lavapipe). With none, the status is `Unavailable`. Windows has no CPU Vulkan device, while wgpu-native picks WARP there, which affects one test (slice a1).
@@ -314,6 +322,7 @@ Tests are written first: a slice's port-unit tests and its newly unskipped wgz t
      - `work counters count draws, instances and uploaded bytes per thread`
      - `fault: Headless readback helpers fail cleanly at each creation and still read afterwards`
    - Acceptance also: the acid `clear`, `buffer_to_texture` and `write_texture` tiles match their references, run through a temporary port-only test that renders just those tiles with `acid.compareTile`. It is deleted in c4.
+   - Built (what later slices start from): multisampled textures and depth-stencil and resolve attachments (c3), timestamp writes (c5) and 3D attachments (a later slice) are refused with an error message that names the slice. Encoder copies require `bytesPerRow` to be a multiple of 256 when given and `writeTexture` does not. A depth-stencil texture is copied one aspect at a time: `depth24plus` has no copyable depth, and the 32-bit depth aspects can only be copied to a buffer.
 4. **d, surfaces and present** (01M6SABBY). Depends on c1; not on the emitter.
    - Covered: everything under "Surfaces and present".
    - wgz-side changes: the Win32 tests' adapter requests use the same default-backend rule as Headless.
