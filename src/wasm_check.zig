@@ -17,7 +17,7 @@ export fn wgz_smoke_device(handle: ?*anyopaque) u32 {
     defer buf.deinit();
     const tex = dev.createTexture(.{ .size = .{ .width = 4, .height = 4 }, .format = .r32_float, .usage = .{ .storage_binding = true, .copy_src = true } }) catch return 0;
     defer tex.deinit();
-    const module = dev.createShaderModule(.{ .wgsl = "@compute @workgroup_size(1) fn main() {}" }) catch return 0;
+    const module = dev.createShaderModule(.{ .code = .{ .wgsl = "@compute @workgroup_size(1) fn main() {}" } }) catch return 0;
     defer module.deinit();
     const pipe = dev.createComputePipeline(.{ .module = module, .entry_point = "main" }) catch return 0;
     defer pipe.deinit();

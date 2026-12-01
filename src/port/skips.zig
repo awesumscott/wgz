@@ -94,6 +94,7 @@ pub fn diedWith(stderr: []const u8, msg: []const u8) bool {
 
 /// Every test the port cannot run yet.
 pub const entries: []const Entry = &.{
+    .{ .name = "gpu_tests.test.shader module: a descriptor takes the generated ShaderCode, with or without a label", .reason = slice_b },
     .{ .name = "gpu_tests.test.render a triangle to a texture and read pixels back", .reason = slice_c2 },
     .{ .name = "gpu_tests.test.render with a vertex buffer, uniform buffer and explicit layouts", .reason = slice_c2 },
     .{ .name = "gpu_tests.test.compute: storage buffer round trip", .reason = slice_b },

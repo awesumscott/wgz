@@ -30,9 +30,12 @@ fn emit(w: *std.Io.Writer, v: Verdict) !void {
 /// Compiles `wgsl` on `device` and reports whether it was accepted. `errors` collects what the device reported meanwhile.
 fn verdict(device: gpu.Device, errors: *Errors, file: []const u8, wgsl: []const u8) Verdict {
     errors.text.clearRetainingCapacity();
-    const module = device.createShaderModule(.{ .wgsl = wgsl }) catch null;
+    // Through the C API, not `gpu.ShaderCode`: the verdict is on runtime WGSL text, which a SPIR-V build of wgz has no field for.
+    var src: gpu.c.WGPUShaderSourceWGSL = .{ .chain = .{ .next = null, .sType = gpu.c.WGPUSType_ShaderSourceWGSL }, .code = .{ .data = wgsl.ptr, .length = wgsl.len } };
+    const descriptor: gpu.c.WGPUShaderModuleDescriptor = .{ .nextInChain = &src.chain };
+    const module = gpu.c.wgpuDeviceCreateShaderModule(device.handle, &descriptor);
     _ = device.poll(true);
-    if (module) |m| m.deinit();
+    if (module) |m| gpu.c.wgpuShaderModuleRelease(m);
     if (module != null and errors.text.items.len == 0) return .{ .file = file, .accept = true };
     return .{ .file = file, .accept = false, .message = if (errors.text.items.len != 0) errors.text.items else "createShaderModule failed" };
 }

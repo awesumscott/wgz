@@ -1,0 +1,222 @@
+//! wgz's own shader set: every shader the acid scenes and the native tests create. The build runs this file on the host
+//! (`src/build/shader_dump.zig`), so it imports `std` only; each `pub` byte string is one shader, reachable as `wgz_shaders.<name>`
+//! (a `gpu.ShaderCode`). The scene or test that draws with a shader says what it checks; the comment here says what the text is.
+const std = @import("std");
+
+// ---------------------------------------------------------------- acid scenes
+
+/// The full-screen triangle vertex stage every acid fragment shader shares.
+const prelude =
+    \\@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    \\  var p = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+    \\  return vec4f(p[i], 0.0, 1.0);
+    \\}
+;
+
+/// Doubles every word of a storage buffer.
+pub const acid_compute =
+    \\@group(0) @binding(0) var<storage, read_write> data: array<u32>;
+    \\@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3u) { data[id.x] = data[id.x] * 2u; }
+;
+
+// A triangle over the lower-left half of the tile whose hypotenuse (x + y = -0.1) misses every pixel centre, so no
+// implementation has a tie to break, and one covering everything.
+const depth_shader = prelude ++
+    \\struct VO { @builtin(position) pos: vec4f, @location(0) color: vec4f }
+    \\@vertex fn vs2(@builtin(vertex_index) i: u32, @builtin(instance_index) inst: u32) -> VO {
+    \\  var lo = array<vec2f, 3>(vec2f(0.9, -1.0), vec2f(-1.0, 0.9), vec2f(-1.0, -1.0));
+    \\  var hi = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+    \\  var o: VO;
+    \\  if (inst == 0u) { o.pos = vec4f(lo[i], NEAR_Z, 1.0); o.color = vec4f(1.0, 0.0, 0.0, 1.0); }
+    \\  else { o.pos = vec4f(hi[i], FAR_Z, 1.0); o.color = vec4f(0.0, 0.0, 1.0, 1.0); }
+    \\  return o;
+    \\}
+    \\@fragment fn fs2(v: VO) -> @location(0) vec4f { return v.color; }
+;
+
+fn depthShader(comptime near_z: []const u8, comptime far_z: []const u8) []const u8 {
+    comptime {
+        var s: []const u8 = depth_shader;
+        s = replaceAll(s, "NEAR_Z", near_z);
+        return replaceAll(s, "FAR_Z", far_z);
+    }
+}
+
+fn replaceAll(comptime s: []const u8, comptime from: []const u8, comptime to: []const u8) []const u8 {
+    comptime {
+        @setEvalBranchQuota(100_000);
+        var out: []const u8 = "";
+        var i: usize = 0;
+        while (i < s.len) {
+            if (std.mem.startsWith(u8, s[i..], from)) {
+                out = out ++ to;
+                i += from.len;
+            } else {
+                out = out ++ s[i..][0..1];
+                i += 1;
+            }
+        }
+        return out;
+    }
+}
+
+/// The two depth triangles with the near one at z 0.3 and the far one at z 0.7.
+pub const acid_depth_near = depthShader("0.3", "0.7");
+/// The same triangles for reversed Z: near at 0.7, far at 0.3.
+pub const acid_depth_far = depthShader("0.7", "0.3");
+
+/// Two triangles at one depth, for the stencil scene.
+pub const acid_stencil = prelude ++
+    \\@vertex fn vs2(@builtin(vertex_index) i: u32, @builtin(instance_index) inst: u32) -> @builtin(position) vec4f {
+    \\  var lo = array<vec2f, 3>(vec2f(0.9, -1.0), vec2f(-1.0, 0.9), vec2f(-1.0, -1.0));
+    \\  var hi = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+    \\  if (inst == 0u) { return vec4f(lo[i], 0.5, 1.0); }
+    \\  return vec4f(hi[i], 0.5, 1.0);
+    \\}
+    \\@fragment fn fs() -> @location(0) vec4f { return vec4f(0.0, 1.0, 0.0, 1.0); }
+;
+
+/// A flat red fill.
+pub const acid_flat = prelude ++
+    \\@fragment fn fs() -> @location(0) vec4f { return vec4f(1.0, 0.0, 0.0, 1.0); }
+;
+
+/// A vertical-gradient destination and a horizontal-gradient source with alpha, for the blend scene.
+pub const acid_blend = prelude ++
+    \\@fragment fn fs_dst(@builtin(position) p: vec4f) -> @location(0) vec4f {
+    \\  let v = p.y / 32.0;
+    \\  return vec4f(0.8 - 0.6 * v, 0.4, 0.2 + 0.6 * v, 0.8);
+    \\}
+    \\@fragment fn fs_src(@builtin(position) p: vec4f) -> @location(0) vec4f {
+    \\  let u = p.x / 32.0;
+    \\  return vec4f(u, 1.0 - u, 0.6, 0.2 + 0.7 * u);
+    \\}
+;
+
+/// Samples a texture with one sampler.
+pub const acid_sample = prelude ++
+    \\@group(0) @binding(0) var t: texture_2d<f32>;
+    \\@group(0) @binding(1) var s: sampler;
+    \\@fragment fn fs(@builtin(position) p: vec4f) -> @location(0) vec4f { return textureSample(t, s, p.xy / 32.0); }
+;
+
+/// Loads texels without a sampler (an unfilterable format).
+pub const acid_load = prelude ++
+    \\@group(0) @binding(0) var t: texture_2d<f32>;
+    \\@fragment fn fs(@builtin(position) p: vec4f) -> @location(0) vec4f {
+    \\  let v = textureLoad(t, vec2i(p.xy / 4.0), 0);
+    \\  return vec4f(v.r, 1.0 - v.r, 0.0, 1.0);
+    \\}
+;
+
+/// Samples with a repeating and a mirroring sampler side by side.
+pub const acid_address = prelude ++
+    \\@group(0) @binding(0) var t: texture_2d<f32>;
+    \\@group(0) @binding(1) var repeat_s: sampler;
+    \\@group(0) @binding(2) var mirror_s: sampler;
+    \\@fragment fn fs(@builtin(position) p: vec4f) -> @location(0) vec4f {
+    \\  let uv = p.xy / 32.0 * 3.0;
+    \\  let a = textureSample(t, repeat_s, uv);
+    \\  let b = textureSample(t, mirror_s, uv);
+    \\  return select(a, b, p.x >= 16.0);
+    \\}
+;
+
+/// Samples one mip level per column.
+pub const acid_mip = prelude ++
+    \\@group(0) @binding(0) var t: texture_2d<f32>;
+    \\@group(0) @binding(1) var s: sampler;
+    \\@fragment fn fs(@builtin(position) p: vec4f) -> @location(0) vec4f {
+    \\  return textureSampleLevel(t, s, fract(p.xy / 8.0), floor(p.x / 8.0));
+    \\}
+;
+
+// ---------------------------------------------------------------- native tests (gpu_tests.zig, fault_tests.zig)
+
+/// A red triangle over the lower-left half of the target.
+pub const tri =
+    \\@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    \\    var p = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(-1.0, 1.0));
+    \\    return vec4f(p[i], 0.0, 1.0);
+    \\}
+    \\@fragment fn fs() -> @location(0) vec4f { return vec4f(1.0, 0.0, 0.0, 1.0); }
+;
+
+/// A vertex-buffer position and a uniform colour.
+pub const uniform_color =
+    \\struct U { color: vec4f }
+    \\@group(0) @binding(0) var<uniform> u: U;
+    \\@vertex fn vs(@location(0) p: vec2f) -> @builtin(position) vec4f { return vec4f(p, 0.0, 1.0); }
+    \\@fragment fn fs() -> @location(0) vec4f { return u.color; }
+;
+
+/// `data[i] = data[i] * 2 + 1` over a storage buffer.
+pub const compute_round_trip =
+    \\@group(0) @binding(0) var<storage, read_write> data: array<u32>;
+    \\@compute @workgroup_size(8) fn main(@builtin(global_invocation_id) id: vec3u) {
+    \\    data[id.x] = data[id.x] * 2u + 1u;
+    \\}
+;
+
+/// A compute shader writing `store` into a storage texture of WGSL texel format `format`.
+fn storageWrite(comptime format: []const u8, comptime store: []const u8) []const u8 {
+    return std.fmt.comptimePrint(
+        \\@group(0) @binding(0) var out: texture_storage_2d<{s}, write>;
+        \\@compute @workgroup_size(4, 4) fn main(@builtin(global_invocation_id) id: vec3u) {{
+        \\    textureStore(out, vec2i(id.xy), {s});
+        \\}}
+    , .{ format, store });
+}
+
+/// Writes an `r32float` storage texture.
+pub const storage_r32float = storageWrite("r32float", "vec4f(f32(id.x) + f32(id.y) * 100.0, 0.0, 0.0, 0.0)");
+/// Writes an `r8unorm` storage texture.
+pub const storage_r8unorm = storageWrite("r8unorm", "vec4f(f32(id.x) / 255.0, 0.0, 0.0, 0.0)");
+
+/// Two instanced triangles at depths 0.3 (red) and 0.7 (blue), for the MSAA test.
+pub const msaa =
+    \\struct VO { @builtin(position) pos: vec4f, @location(0) color: vec4f }
+    \\@vertex fn vs(@builtin(vertex_index) i: u32, @builtin(instance_index) inst: u32) -> VO {
+    \\    // Instance 0: near (z 0.3), red, lower-left half. Instance 1: far (z 0.7), blue, covers everything.
+    \\    var near = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(-1.0, 1.0));
+    \\    var far = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+    \\    var o: VO;
+    \\    if (inst == 0u) { o.pos = vec4f(near[i], 0.3, 1.0); o.color = vec4f(1.0, 0.0, 0.0, 1.0); }
+    \\    else { o.pos = vec4f(far[i], 0.7, 1.0); o.color = vec4f(0.0, 0.0, 1.0, 1.0); }
+    \\    return o;
+    \\}
+    \\@fragment fn fs(v: VO) -> @location(0) vec4f { return v.color; }
+;
+
+/// The same pair with the depths swapped, for reversed Z.
+pub const reversed_z =
+    \\struct VO { @builtin(position) pos: vec4f, @location(0) color: vec4f }
+    \\@vertex fn vs(@builtin(vertex_index) i: u32, @builtin(instance_index) inst: u32) -> VO {
+    \\    // Instance 0: nearer in reversed Z (z 0.7), red, lower-left half. Instance 1: farther (z 0.3), blue, covers everything.
+    \\    var half = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(-1.0, 1.0));
+    \\    var all = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+    \\    var o: VO;
+    \\    if (inst == 0u) { o.pos = vec4f(half[i], 0.7, 1.0); o.color = vec4f(1.0, 0.0, 0.0, 1.0); }
+    \\    else { o.pos = vec4f(all[i], 0.3, 1.0); o.color = vec4f(0.0, 0.0, 1.0, 1.0); }
+    \\    return o;
+    \\}
+    \\@fragment fn fs(v: VO) -> @location(0) vec4f { return v.color; }
+;
+
+/// Two instanced triangles at one depth with a green fragment, for the stencil test.
+pub const stencil =
+    \\@vertex fn vs(@builtin(vertex_index) i: u32, @builtin(instance_index) inst: u32) -> @builtin(position) vec4f {
+    \\    var half = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(-1.0, 1.0));
+    \\    var all = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+    \\    if (inst == 0u) { return vec4f(half[i], 0.5, 1.0); }
+    \\    return vec4f(all[i], 0.5, 1.0);
+    \\}
+    \\@fragment fn fs() -> @location(0) vec4f { return vec4f(0.0, 1.0, 0.0, 1.0); }
+;
+
+/// One entry point of each stage, for the creation-fault tests.
+pub const tiny =
+    \\@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f { return vec4f(0.0, 0.0, 0.0, 1.0); }
+    \\@fragment fn fs() -> @location(0) vec4f { return vec4f(1.0); }
+    \\@compute @workgroup_size(1) fn cs() {}
+;

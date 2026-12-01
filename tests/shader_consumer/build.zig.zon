@@ -1,0 +1,11 @@
+.{
+    .name = .shader_consumer,
+    .version = "0.0.0",
+    .dependencies = .{
+        .wgz = .{ .path = "../.." },
+        .sets = .{ .path = "sets" },
+    },
+    .fingerprint = 0xecea7fb70ae78875,
+    .minimum_zig_version = "0.17.0",
+    .paths = .{ "build.zig", "build.zig.zon", "src", "sets" },
+}

@@ -12,6 +12,9 @@
 //! Option `-Dport-validation=true|false` (port builds; default: on in Debug and ReleaseSafe, off otherwise) keeps or drops the port's
 //! runtime validation that wgz's own suites already prove (see `docs/design/vulkan-backend.md`, "Validation and errors").
 //!
+//! Option `-Dshader-format=auto|wgsl|spirv` (default auto) picks what a shader module is made from (see `ShaderFormat`). Consumers
+//! build their shaders with `shaderModule`, which reads the format back from the `wgz` module they link.
+//!
 //! Option `-Dandroid-ndk=<NDK root>` (default: the pinned r27c under `C:\tools`) names the NDK for Android
 //! targets. It is a build option rather than an environment read so the configure cache keys on it;
 //! dependents forward it to every package that declares it.
@@ -25,8 +28,11 @@ pub fn build(b: *std.Build) !void {
     const ndk = androidNdkOption(b);
     const impl = gpuImplOption(b);
     const validation = portValidationOption(b);
-    const m = try createWgz(b, target, optimize, ndk, impl, validation);
+    const shader_choice = shaderFormatOption(b);
+    const m = try createWgz(b, target, optimize, ndk, impl, validation, shader_choice);
     b.modules.put(b.allocator, b.graph.dupeString("wgz"), m) catch @panic("OOM");
+    const abi = m.import_table.get("shader_abi").?;
+    shader_configs.put(b.allocator, b, .{ .format = resolveShaderFormat(shader_choice, impl, target.result.cpu.arch == .wasm32), .abi = abi, .debug_names = optimize == .debug or optimize == .safe }) catch @panic("OOM");
 
     // Dev-only steps: skip when consumed as a dependency.
     if (b.pkg_hash.len != 0) return;
@@ -35,8 +41,9 @@ pub fn build(b: *std.Build) !void {
     const test_step = b.step("test", "Run unit and headless GPU tests on the build target");
     test_step.dependOn(&run_tests.step);
     const check_enums = try addTools(b, test_step);
+    addShaderStepTests(b, test_step, optimize, impl, shader_choice);
     // naga is wgpu-native's compiler, so its oracle tool links wgpu-native whatever `-Dgpu-impl` says.
-    try addWgsl(b, test_step, target, if (impl == .wgpu_native) m else try createWgz(b, target, optimize, ndk, .wgpu_native, validation));
+    try addWgsl(b, test_step, target, if (impl == .wgpu_native) m else try createWgz(b, target, optimize, ndk, .wgpu_native, validation, shader_choice));
 
     // The port's own tests (export types against the header, the Vulkan-free cores) run on every `zig build test`, whatever -Dgpu-impl is.
     const port_unit = b.step("port-unit", "Run the port's own unit tests (Vulkan-free cores, the fake driver and, if present, the system loader)");
@@ -48,8 +55,8 @@ pub fn build(b: *std.Build) !void {
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = hostTool(b, "src/port/skips.zig", &.{}) })).step);
 
     addCoverageStep(b, .{
-        .wgz = try createWgz(b, target, .debug, ndk, .wgpu_native, validation),
-        .port_wgz = try createWgz(b, target, .debug, ndk, .port, validation),
+        .wgz = try createWgz(b, target, .debug, ndk, .wgpu_native, validation, shader_choice),
+        .port_wgz = try createWgz(b, target, .debug, ndk, .port, validation, shader_choice),
         .port_unit = try createStandalonePort(b, target, .debug, ndk, validation),
         .skips = hostTool(b, "src/port/skips.zig", &.{}),
     });
@@ -74,7 +81,7 @@ pub fn build(b: *std.Build) !void {
     // tests exercise D3D12 / the real GPU.
     const win_target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .windows, .abi = .gnu });
     {
-        const wm = try createWgz(b, win_target, optimize, ndk, impl, validation);
+        const wm = try createWgz(b, win_target, optimize, ndk, impl, validation, shader_choice);
         const run_win = b.addRunArtifact(testExe(b, wm, impl));
         b.step("test-windows", "Cross-compile the tests for x86_64-windows and run them via WSL interop").dependOn(&run_win.step);
 
@@ -101,14 +108,14 @@ pub fn build(b: *std.Build) !void {
     if (impl == .port) {
         port_test.dependOn(&run_tests.step); // already the port
     } else {
-        port_test.dependOn(&b.addRunArtifact(testExe(b, try createWgz(b, target, optimize, ndk, .port, validation), .port)).step);
+        port_test.dependOn(&b.addRunArtifact(testExe(b, try createWgz(b, target, optimize, ndk, .port, validation, shader_choice), .port)).step);
     }
     port_link.dependOn(port_test);
     // Runs the skipped tests too, to find entries that can come off the list (it reports the ones that pass).
-    const try_skipped = b.addRunArtifact(testExe(b, try createWgz(b, target, optimize, ndk, .port, validation), .port));
+    const try_skipped = b.addRunArtifact(testExe(b, try createWgz(b, target, optimize, ndk, .port, validation, shader_choice), .port));
     try_skipped.addArg("--try-skipped");
     b.step("port-try-skipped", "Run the port tests including the skipped ones; those that pass are reported as removable from src/port/skips.zig").dependOn(&try_skipped.step);
-    port_link.dependOn(&testExe(b, try createWgz(b, win_target, optimize, ndk, .port, validation), .port).step);
+    port_link.dependOn(&testExe(b, try createWgz(b, win_target, optimize, ndk, .port, validation, shader_choice), .port).step);
     // Compile-only port builds for targets the host cannot run, so a cast that is fine on x86_64 but not on aarch64 (alignment) or
     // a missing platform branch fails here: Android arm64 (the NDK is a build option) and Linux and Windows arm64, which have no
     // wgpu-native package at all.
@@ -117,14 +124,14 @@ pub fn build(b: *std.Build) !void {
         .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu },
         .{ .cpu_arch = .aarch64, .os_tag = .windows, .abi = .gnu },
     }) |q| {
-        port_link.dependOn(&testExe(b, try createWgz(b, b.resolveTargetQuery(q), optimize, ndk, .port, validation), .port).step);
+        port_link.dependOn(&testExe(b, try createWgz(b, b.resolveTargetQuery(q), optimize, ndk, .port, validation, shader_choice), .port).step);
     }
     test_step.dependOn(port_link);
 
     // Zig side for wasm32-freestanding: compiles only, no wgpu-native.
     const wasm_target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding });
     {
-        const wm = try createWgz(b, wasm_target, optimize, ndk, .wgpu_native, validation);
+        const wm = try createWgz(b, wasm_target, optimize, ndk, .wgpu_native, validation, shader_choice);
         const wasm = b.addExecutable(.{
             .name = "wgz_check",
             .root_module = b.createModule(.{
@@ -204,7 +211,7 @@ fn createStandalonePort(b: *std.Build, target: std.Build.ResolvedTarget, optimiz
         .c = try translateWebgpu(b, target, optimize, ndk),
         .vk_c = try translateVulkan(b, target, optimize),
         .fault = faultModule(b, target, optimize),
-        .options = optionsModule(b, .port, validation, optimize),
+        .options = optionsModule(b, .port, resolveShaderFormat(.auto, .port, false), validation, optimize),
     });
 }
 
@@ -213,10 +220,11 @@ fn faultModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.la
     return b.createModule(.{ .root_source_file = b.path("src/fault.zig"), .target = target, .optimize = optimize });
 }
 
-/// `wgz_options`: `gpu_impl` and `port_validation` (`validation`, or on in Debug and ReleaseSafe).
-fn optionsModule(b: *std.Build, impl: GpuImpl, validation: ?bool, optimize: std.lang.Optimize) *std.Build.Module {
+/// `wgz_options`: `gpu_impl`, `shader_format` and `port_validation` (`validation`, or on in Debug and ReleaseSafe).
+fn optionsModule(b: *std.Build, impl: GpuImpl, shader_format: ShaderFormat, validation: ?bool, optimize: std.lang.Optimize) *std.Build.Module {
     const opts = b.addOptions();
     opts.addOption(GpuImpl, "gpu_impl", impl);
+    opts.addOption(ShaderFormat, "shader_format", shader_format);
     opts.addOption(bool, "port_validation", validation orelse (optimize == .debug or optimize == .safe));
     return opts.createModule();
 }
@@ -295,6 +303,133 @@ pub fn portValidationOption(b: *std.Build) ?bool {
     return b.option(bool, "port-validation", "Port runtime validation on/off (default: on in Debug and ReleaseSafe, off in ReleaseFast and ReleaseSmall)");
 }
 
+/// What a shader module is made from in a build (docs/design/spirv-emitter.md).
+pub const ShaderFormat = enum {
+    /// WGSL text, handed to wgpu-native or the browser as is.
+    wgsl,
+    /// SPIR-V compiled at build time (the Zig port).
+    spirv,
+};
+
+/// The values of `-Dshader-format`.
+pub const ShaderFormatChoice = enum {
+    /// `spirv` for a port build and `wgsl` otherwise (until the SPIR-V emitter lands, always `wgsl`).
+    auto,
+    wgsl,
+    spirv,
+};
+
+/// Declares and reads `-Dshader-format`. A builder may declare an option once, so each package's `build` calls this once and passes the
+/// value down; dependents forward it as `.@"shader-format"` to every `b.dependency` that builds wgz.
+pub fn shaderFormatOption(b: *std.Build) ShaderFormatChoice {
+    return b.option(ShaderFormatChoice, "shader-format", "What shader modules are made from: auto (default), wgsl or spirv") orelse .auto;
+}
+
+/// The format a build with `choice` and `impl` produces; wasm builds are always `wgsl`.
+fn resolveShaderFormat(choice: ShaderFormatChoice, impl: GpuImpl, is_wasm: bool) ShaderFormat {
+    _ = impl;
+    if (is_wasm) return .wgsl;
+    return switch (choice) {
+        .auto, .wgsl => .wgsl,
+        .spirv => std.process.fatal("-Dshader-format=spirv needs the SPIR-V emitter (docs/design/spirv-emitter.md, slice 7), which has not landed", .{}),
+    };
+}
+
+/// What `build` records about the `wgz` module it exports, for `shaderModule`.
+const ShaderConfig = struct {
+    format: ShaderFormat,
+    /// The `shader_abi` module that wgz and the generated shader modules share.
+    abi: *std.Build.Module,
+    /// Whether generated SPIR-V keeps debug names (off for ReleaseFast and ReleaseSmall).
+    debug_names: bool,
+};
+
+/// Module-level state: Zig 0.17 gives a dependent's `@import("wgz")` and the build runner the same `build.zig` struct, so what
+/// `build` records here (keyed by its `*std.Build`) is what `shaderModule` finds through `Dependency.builder`.
+var shader_configs: std.AutoArrayHashMapUnmanaged(*std.Build, ShaderConfig) = .empty;
+
+/// A consumer's shader set: one Zig file whose `pub` declarations of byte-string type are the shaders. It is composed with `++`,
+/// `std.fmt.comptimePrint` and `@embedFile` as in any Zig file; its import closure must build for the host (`std`, std-only files and
+/// `imports`, but not `wgz`). Other `pub` declarations are ignored.
+pub const ShaderSet = struct {
+    /// The set's Zig file.
+    root: std.Build.LazyPath,
+    /// Modules the set imports, built for the host.
+    imports: []const std.Build.Module.Import = &.{},
+};
+
+/// The shader dump of one set in one format (see `src/build/shader_dump.zig`): its output directory, and the modules generated from
+/// it, one per `shader_abi` module (a compilation holding two modules with the same root file fails).
+const ShaderDump = struct {
+    out: std.Build.LazyPath,
+    modules: std.AutoArrayHashMapUnmanaged(*std.Build.Module, *std.Build.Module) = .empty,
+};
+
+var shader_dumps: std.StringArrayHashMapUnmanaged(*ShaderDump) = .empty;
+
+/// Writes what identifies the file `root` names: the build root of the package it is in and its path there, so that equal files are
+/// equal however they are named, and files that print alike (`LazyPath.format` drops the package) are not.
+fn writeRootIdentity(w: *std.Io.Writer, root: std.Build.LazyPath) std.Io.Writer.Error!void {
+    switch (root) {
+        .src_path => |p| try w.print("src|{f}|{s}", .{ p.owner.root, p.sub_path }),
+        .dependency => |d| try w.print("src|{f}|{s}", .{ d.dependency.builder.root, d.sub_path }),
+        .generated => |g| try w.print("generated|{d}|{d}|{s}", .{ @backingInt(g.index), g.up, g.sub_path }),
+        .cwd_relative => |p| try w.print("cwd|{s}", .{p}),
+        .relative => |r| try w.print("{t}|{s}", .{ r.base, r.sub_path }),
+    }
+}
+
+/// Runs the dump executable for `set` in `format`, once per distinct (owner, set file, imports, format). `owner` is the builder the
+/// steps belong to (the consumer's) and `wgz_b` the one holding `src/build/shader_dump.zig`.
+fn shaderDump(owner: *std.Build, wgz_b: *std.Build, format: ShaderFormat, set: ShaderSet) *ShaderDump {
+    var key: std.Io.Writer.Allocating = .init(owner.allocator);
+    key.writer.print("{*}|{s}|", .{ owner, @tagName(format) }) catch @panic("OOM");
+    writeRootIdentity(&key.writer, set.root) catch @panic("OOM");
+    for (set.imports) |i| key.writer.print("|{s}={*}", .{ i.name, i.module }) catch @panic("OOM");
+    const entry = shader_dumps.getOrPut(owner.allocator, key.written()) catch @panic("OOM");
+    if (entry.found_existing) return entry.value_ptr.*;
+    const set_mod = owner.createModule(.{ .root_source_file = set.root, .target = owner.graph.host, .imports = set.imports });
+    const exe = owner.addExecutable(.{
+        .name = "shader_dump",
+        .root_module = owner.createModule(.{
+            .root_source_file = wgz_b.path("src/build/shader_dump.zig"),
+            .target = owner.graph.host,
+            .optimize = .debug,
+            .imports = &.{.{ .name = "shader_set", .module = set_mod }},
+        }),
+    });
+    const run = owner.addRunArtifact(exe);
+    run.addArg(@tagName(format));
+    const dump = owner.allocator.create(ShaderDump) catch @panic("OOM");
+    dump.* = .{ .out = run.addOutputDirectoryArg("shaders") };
+    entry.value_ptr.* = dump;
+    return dump;
+}
+
+/// The module of `set`'s shaders in `cfg`'s format: one `pub const <name>: shader_abi.ShaderCode` per shader. Equal requests get
+/// the same module.
+fn shaderSetModule(owner: *std.Build, wgz_b: *std.Build, cfg: ShaderConfig, set: ShaderSet) *std.Build.Module {
+    const dump = shaderDump(owner, wgz_b, cfg.format, set);
+    const entry = dump.modules.getOrPut(owner.allocator, cfg.abi) catch @panic("OOM");
+    if (!entry.found_existing) entry.value_ptr.* = owner.createModule(.{
+        .root_source_file = dump.out.path(owner, "shaders.zig"),
+        .target = cfg.abi.resolved_target,
+        .optimize = cfg.abi.optimize,
+        .imports = &.{.{ .name = "shader_abi", .module = cfg.abi }},
+    });
+    return entry.value_ptr.*;
+}
+
+/// The module of `set`'s shaders, in the shader format of the wgz dependency `dep_name` built with `args` (pass the same `args` as for
+/// the `wgz` module). A shader is `module.<name>`, a `wgz.gpu.ShaderCode` for `createShaderModule(.{ .code = … })`.
+/// Propagates `error.LazyDependencyNeeded` like `dependencyModule`.
+pub fn shaderModule(b: *std.Build, dep_name: []const u8, args: anytype, set: ShaderSet) !*std.Build.Module {
+    const dep = try b.dependencyLazy(dep_name, args);
+    if (b.graph.needed_lazy_dependencies.count() != 0) return error.LazyDependencyNeeded;
+    const cfg = shader_configs.get(dep.builder) orelse @panic("wgz: shaderModule found no shader configuration for the wgz dependency; wgz's `build` records it, so is this build.zig a copy of wgz's?");
+    return shaderSetModule(b, dep.builder, cfg, set);
+}
+
 /// The lazy dependency holding the pinned wgpu-native build (or, for wasm, only its headers) for `t`.
 fn wgpuNativeDepName(t: std.Target) []const u8 {
     if (t.cpu.arch == .wasm32) return "wgpu_linux_x86_64"; // header only
@@ -314,7 +449,7 @@ fn wgpuNativeDepName(t: std.Target) []const u8 {
 /// Builds the `wgz` module for `target`. `ndk` is the NDK root (see `androidNdkOption`), used only for Android targets.
 /// `impl` picks the native webgpu.h implementation (ignored for wasm); `validation` is `-Dport-validation` (see `portValidationOption`).
 /// Fails with `error.LazyDependencyNeeded` until the build system has fetched the lazy packages (wgpu-native, or the port's headers).
-pub fn createWgz(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, ndk: []const u8, impl: GpuImpl, validation: ?bool) !*std.Build.Module {
+pub fn createWgz(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, ndk: []const u8, impl: GpuImpl, validation: ?bool, shader_choice: ShaderFormatChoice) !*std.Build.Module {
     const t = target.result;
     const is_wasm = t.cpu.arch == .wasm32;
     const is_port = !is_wasm and impl == .port;
@@ -326,7 +461,14 @@ pub fn createWgz(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.
     if (is_wasm) tc.addSystemIncludePath(b.path("src/c/wasm_include")) else tc.defineCMacro("WGZ_NATIVE", "1");
 
     const fault_mod = faultModule(b, target, optimize);
-    const options_mod = optionsModule(b, if (is_wasm) .wgpu_native else impl, validation, optimize);
+    const shader_format = resolveShaderFormat(shader_choice, impl, is_wasm);
+    const options_mod = optionsModule(b, if (is_wasm) .wgpu_native else impl, shader_format, validation, optimize);
+    const abi_mod = b.createModule(.{
+        .root_source_file = b.path("src/port/shader_abi.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "wgz_options", .module = options_mod }},
+    });
     const m = b.createModule(.{
         .root_source_file = b.path("src/wgz.zig"),
         .target = target,
@@ -336,12 +478,19 @@ pub fn createWgz(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.
             .{ .name = "c", .module = tc.mod },
             .{ .name = "fault", .module = fault_mod },
             .{ .name = "wgz_options", .module = options_mod },
+            .{ .name = "shader_abi", .module = abi_mod },
         },
     });
+    // wgz's own shaders (src/shaders.zig), built by the same step consumers use.
+    const own: ShaderConfig = .{ .format = shader_format, .abi = abi_mod, .debug_names = optimize == .debug or optimize == .safe };
+    m.addImport("wgz_shaders", shaderSetModule(b, b, own, .{ .root = b.path("src/shaders.zig") }));
     // The front end's case runner (src/port/wgsl/case_tests.zig) is part of this module's tests; dependents have no such tests.
-    if (b.pkg_hash.len == 0) m.addImport("wgsl_cases", (try wgslCases(b)).module);
-    // Likewise the SPIR-V grammar the emitter's `spec.zig` is checked against (SPIRV-Headers, read as data).
-    if (b.pkg_hash.len == 0) m.addImport("spirv_grammar", try spirvGrammar(b));
+    if (b.pkg_hash.len == 0) {
+        m.addImport("wgsl_cases", (try wgslCases(b)).module);
+        m.addImport("wgz_shader_texts", shaderTextsModule(b));
+        // Likewise the SPIR-V grammar the emitter's `spec.zig` is checked against (SPIRV-Headers, read as data).
+        m.addImport("spirv_grammar", try spirvGrammar(b));
+    }
     if (is_port) {
         // The port exports every wgpu* symbol wgz calls (a missing one is a link error); wgz.zig imports it, so it is one
         // compilation with the tests and shares the fault module and `builtin.is_test`.
@@ -574,6 +723,13 @@ fn addCoverageStep(b: *std.Build, mods: CoverageModules) void {
     step.dependOn(&merge.step);
 }
 
+/// `wgz_shader_texts`: the composed text of each shader of wgz's own set (`texts.zig` of the shader dump), for the root package's
+/// tests. The dump is the same run `wgz_shaders` is built from, so the texts are the very ones the tests create modules from.
+fn shaderTextsModule(b: *std.Build) *std.Build.Module {
+    const dump = shaderDump(b, b, .wgsl, .{ .root = b.path("src/shaders.zig") });
+    return b.createModule(.{ .root_source_file = dump.out.path(b, "texts.zig"), .target = b.graph.host });
+}
+
 /// Phases of `src/port/wgsl/cases/` whose cases `zig build test` runs; each front-end slice adds its own. The other phase
 /// directories hold cases for later slices: only `wgsl-oracle` looks at them, so the measured oracle verdicts are on record.
 const live_phases = [_][]const u8{ "parse", "resolve", "types", "builtins", "statements", "interface", "uniformity", "lower" };
@@ -687,7 +843,7 @@ fn addWgsl(b: *std.Build, test_step: *std.Build.Step, target: std.Build.Resolved
     }
 
     // Rewrites the IR goldens. Explicit and separate, like acid-baseline: no test run ever writes them.
-    const golden_exe = b.addExecutable(.{ .name = "wgsl_golden", .root_module = hostTool(b, "tools/wgsl_golden.zig", &.{wgsl_import}) });
+    const golden_exe = b.addExecutable(.{ .name = "wgsl_golden", .root_module = hostTool(b, "tools/wgsl_golden.zig", &.{ wgsl_import, .{ .name = "wgz_shader_texts", .module = shaderTextsModule(b) } }) });
     const run_golden = b.addRunArtifact(golden_exe);
     run_golden.setCwd(b.path("."));
     run_golden.has_side_effects = true;
@@ -731,6 +887,26 @@ fn addWgsl(b: *std.Build, test_step: *std.Build.Step, target: std.Build.Resolved
     compare.addPassthruArgs();
     compare.stdio = .inherit;
     b.step("wgsl-oracle", "Compare naga's and Tint's verdicts on every WGSL case (or the files after --) with the case headers").dependOn(&compare.step);
+}
+
+/// The shader build step's own tests: the dump tool's (on wgz's own set), and the fixture package `tests/shader_consumer`, which a
+/// nested `zig build test` builds exactly as an external dependent would (a path dependency on this checkout, `shaderModule` calls)
+/// with this build's `-Doptimize`, `-Dgpu-impl` and `-Dshader-format`. The nested build reads files the cache cannot see, so it
+/// always runs.
+fn addShaderStepTests(b: *std.Build, test_step: *std.Build.Step, optimize: std.lang.Optimize, impl: GpuImpl, shader_choice: ShaderFormatChoice) void {
+    const set_mod = b.createModule(.{ .root_source_file = b.path("src/shaders.zig"), .target = b.graph.host });
+    const dump_mod = hostTool(b, "src/build/shader_dump.zig", &.{.{ .name = "shader_set", .module = set_mod }});
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = dump_mod })).step);
+
+    const nested = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "test" });
+    nested.addArg("--cache-dir");
+    nested.addDirectoryArg(std.Build.LazyPath.cache_root.path(b, "shader_consumer"));
+    nested.addArg(b.fmt("-Doptimize={t}", .{optimize}));
+    nested.addArg(b.fmt("-Dgpu-impl={s}", .{@tagName(impl)}));
+    nested.addArg(b.fmt("-Dshader-format={s}", .{@tagName(shader_choice)}));
+    nested.setCwd(b.path("tests/shader_consumer"));
+    nested.has_side_effects = true;
+    test_step.dependOn(&nested.step);
 }
 
 /// A tool under `tools/` built for the host, with `imports`.

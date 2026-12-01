@@ -11,6 +11,7 @@
 const std = @import("std");
 const gpu = @import("gpu.zig");
 const png = @import("png.zig");
+const wgz_shaders = @import("wgz_shaders");
 
 /// Side of a tile in pixels.
 pub const tile_px: u32 = 32;
@@ -89,8 +90,8 @@ pub const Recorder = struct {
         return self.enc.beginRenderPass(.{ .color_attachments = &atts });
     }
 
-    fn shader(self: *Recorder, wgsl: []const u8) Error!gpu.ShaderModule {
-        return self.device.createShaderModule(.{ .wgsl = wgsl });
+    fn shader(self: *Recorder, code: gpu.ShaderCode) Error!gpu.ShaderModule {
+        return self.device.createShaderModule(.{ .code = code });
     }
 
     fn pipeline(self: *Recorder, module: gpu.ShaderModule, o: PipeOptions) Error!gpu.RenderPipeline {
@@ -215,15 +216,6 @@ pub fn reportTile(buf: []u8, scene: *const Scene, index: usize, got: []const u8,
     return .{ .ok = false, .text = std.fmt.bufPrint(buf, "acid {s}/{s}: FAILED ({s})", .{ scene.name, tile.name, describe(&detail, r, tile.tol) }) catch buf[0..0] };
 }
 
-// ---------------------------------------------------------------- shared shader text
-
-const prelude =
-    \\@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
-    \\  var p = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
-    \\  return vec4f(p[i], 0.0, 1.0);
-    \\}
-;
-
 // ---------------------------------------------------------------- core scene
 
 /// Whole-tile clear to a colour whose channels are exact in unorm8.
@@ -276,11 +268,6 @@ fn writeTextureTile(r: *Recorder) Error!void {
     r.emit(t);
 }
 
-const compute_shader =
-    \\@group(0) @binding(0) var<storage, read_write> data: array<u32>;
-    \\@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3u) { data[id.x] = data[id.x] * 2u; }
-;
-
 /// Mapped-at-creation storage buffer, compute doubles every word, the result is copied into the tile. Each byte stays below
 /// 128 before doubling, so no carries cross channels and the packed words are exactly the pixels.
 fn computeTile(r: *Recorder) Error!void {
@@ -294,7 +281,7 @@ fn computeTile(r: *Recorder) Error!void {
     }
     buf.unmap();
 
-    const module = try r.shader(compute_shader);
+    const module = try r.shader(wgz_shaders.acid_compute);
     defer module.deinit();
     const pipe = try r.device.createComputePipeline(.{ .module = module, .entry_point = "main" });
     defer pipe.deinit();
@@ -313,47 +300,6 @@ fn computeTile(r: *Recorder) Error!void {
     defer t.deinit();
     r.enc.copyBufferToTexture(buf, .{ .bytes_per_row = 256, .rows_per_image = tile_px }, .{ .texture = t }, .{ .width = tile_px, .height = tile_px });
     r.emit(t);
-}
-
-// A triangle over the lower-left half of the tile whose hypotenuse (x + y = -0.1) misses every pixel centre, so no
-// implementation has a tie to break, and one covering everything.
-const depth_shader = prelude ++
-    \\struct VO { @builtin(position) pos: vec4f, @location(0) color: vec4f }
-    \\@vertex fn vs2(@builtin(vertex_index) i: u32, @builtin(instance_index) inst: u32) -> VO {
-    \\  var lo = array<vec2f, 3>(vec2f(0.9, -1.0), vec2f(-1.0, 0.9), vec2f(-1.0, -1.0));
-    \\  var hi = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
-    \\  var o: VO;
-    \\  if (inst == 0u) { o.pos = vec4f(lo[i], NEAR_Z, 1.0); o.color = vec4f(1.0, 0.0, 0.0, 1.0); }
-    \\  else { o.pos = vec4f(hi[i], FAR_Z, 1.0); o.color = vec4f(0.0, 0.0, 1.0, 1.0); }
-    \\  return o;
-    \\}
-    \\@fragment fn fs2(v: VO) -> @location(0) vec4f { return v.color; }
-;
-
-fn depthShader(comptime near_z: []const u8, comptime far_z: []const u8) []const u8 {
-    comptime {
-        var s: []const u8 = depth_shader;
-        s = replaceAll(s, "NEAR_Z", near_z);
-        return replaceAll(s, "FAR_Z", far_z);
-    }
-}
-
-fn replaceAll(comptime s: []const u8, comptime from: []const u8, comptime to: []const u8) []const u8 {
-    comptime {
-        @setEvalBranchQuota(100_000);
-        var out: []const u8 = "";
-        var i: usize = 0;
-        while (i < s.len) {
-            if (std.mem.startsWith(u8, s[i..], from)) {
-                out = out ++ to;
-                i += from.len;
-            } else {
-                out = out ++ s[i..][0..1];
-                i += 1;
-            }
-        }
-        return out;
-    }
 }
 
 fn depthPipeline(r: *Recorder, module: gpu.ShaderModule, ds: gpu.DepthStencilState, samples: u32) Error!gpu.RenderPipeline {
@@ -382,7 +328,7 @@ fn msaaTile(r: *Recorder) Error!void {
     const resolve_view = try resolved.createView(.{});
     defer resolve_view.deinit();
 
-    const module = try r.shader(comptime depthShader("0.3", "0.7"));
+    const module = try r.shader(wgz_shaders.acid_depth_near);
     defer module.deinit();
     const pipe = try depthPipeline(r, module, .{ .format = .depth32_float, .depth_write_enabled = true, .depth_compare = .less }, 4);
     defer pipe.deinit();
@@ -410,7 +356,7 @@ fn reversedZTile(r: *Recorder) Error!void {
     defer depth.deinit();
     const depth_view = try depth.createView(.{});
     defer depth_view.deinit();
-    const module = try r.shader(comptime depthShader("0.7", "0.3"));
+    const module = try r.shader(wgz_shaders.acid_depth_far);
     defer module.deinit();
     const pipe = try depthPipeline(r, module, .{ .format = .depth32_float, .depth_write_enabled = true, .depth_compare = .greater }, 1);
     defer pipe.deinit();
@@ -425,16 +371,6 @@ fn reversedZTile(r: *Recorder) Error!void {
     r.emit(t);
 }
 
-const stencil_shader = prelude ++
-    \\@vertex fn vs2(@builtin(vertex_index) i: u32, @builtin(instance_index) inst: u32) -> @builtin(position) vec4f {
-    \\  var lo = array<vec2f, 3>(vec2f(0.9, -1.0), vec2f(-1.0, 0.9), vec2f(-1.0, -1.0));
-    \\  var hi = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
-    \\  if (inst == 0u) { return vec4f(lo[i], 0.5, 1.0); }
-    \\  return vec4f(hi[i], 0.5, 1.0);
-    \\}
-    \\@fragment fn fs() -> @location(0) vec4f { return vec4f(0.0, 1.0, 0.0, 1.0); }
-;
-
 /// Draw 1 (always, replace, reference 1, no colour) marks the lower-left half; draw 2 (equal 1) colours only inside it.
 fn stencilTile(r: *Recorder) Error!void {
     const t = try r.target();
@@ -445,7 +381,7 @@ fn stencilTile(r: *Recorder) Error!void {
     defer ds.deinit();
     const ds_view = try ds.createView(.{});
     defer ds_view.deinit();
-    const module = try r.shader(stencil_shader);
+    const module = try r.shader(wgz_shaders.acid_stencil);
     defer module.deinit();
     const mark: gpu.StencilFaceState = .{ .pass_op = .replace };
     const test_eq: gpu.StencilFaceState = .{ .compare = .equal };
@@ -479,17 +415,13 @@ fn stencilTile(r: *Recorder) Error!void {
     r.emit(t);
 }
 
-const flat_shader = prelude ++
-    \\@fragment fn fs() -> @location(0) vec4f { return vec4f(1.0, 0.0, 0.0, 1.0); }
-;
-
 /// A full-tile draw clipped by a scissor rectangle; pixel-aligned, so exact.
 fn scissorTile(r: *Recorder) Error!void {
     const t = try r.target();
     defer t.deinit();
     const view = try t.createView(.{});
     defer view.deinit();
-    const module = try r.shader(flat_shader);
+    const module = try r.shader(wgz_shaders.acid_flat);
     defer module.deinit();
     const pipe = try r.pipeline(module, .{});
     defer pipe.deinit();
@@ -504,17 +436,6 @@ fn scissorTile(r: *Recorder) Error!void {
 
 // ---------------------------------------------------------------- blend scene
 
-const blend_shader = prelude ++
-    \\@fragment fn fs_dst(@builtin(position) p: vec4f) -> @location(0) vec4f {
-    \\  let v = p.y / 32.0;
-    \\  return vec4f(0.8 - 0.6 * v, 0.4, 0.2 + 0.6 * v, 0.8);
-    \\}
-    \\@fragment fn fs_src(@builtin(position) p: vec4f) -> @location(0) vec4f {
-    \\  let u = p.x / 32.0;
-    \\  return vec4f(u, 1.0 - u, 0.6, 0.2 + 0.7 * u);
-    \\}
-;
-
 /// Draws a vertical-gradient destination, then a horizontal-gradient source with alpha under `state`.
 fn blendTile(comptime state: gpu.BlendState) *const fn (*Recorder) Error!void {
     return struct {
@@ -523,7 +444,7 @@ fn blendTile(comptime state: gpu.BlendState) *const fn (*Recorder) Error!void {
             defer t.deinit();
             const view = try t.createView(.{});
             defer view.deinit();
-            const module = try r.shader(blend_shader);
+            const module = try r.shader(wgz_shaders.acid_blend);
             defer module.deinit();
             const dst_pipe = try r.pipeline(module, .{ .fs = "fs_dst" });
             defer dst_pipe.deinit();
@@ -544,40 +465,6 @@ fn blendTile(comptime state: gpu.BlendState) *const fn (*Recorder) Error!void {
 const blend_tol: Tol = .{ .max_diff = 1, .reason = "blend factor multiplies on unorm8 round differently per implementation (SwiftShader is 1 off where the others agree)" };
 
 // ---------------------------------------------------------------- formats scene
-
-const sample_shader = prelude ++
-    \\@group(0) @binding(0) var t: texture_2d<f32>;
-    \\@group(0) @binding(1) var s: sampler;
-    \\@fragment fn fs(@builtin(position) p: vec4f) -> @location(0) vec4f { return textureSample(t, s, p.xy / 32.0); }
-;
-
-const load_shader = prelude ++
-    \\@group(0) @binding(0) var t: texture_2d<f32>;
-    \\@fragment fn fs(@builtin(position) p: vec4f) -> @location(0) vec4f {
-    \\  let v = textureLoad(t, vec2i(p.xy / 4.0), 0);
-    \\  return vec4f(v.r, 1.0 - v.r, 0.0, 1.0);
-    \\}
-;
-
-const address_shader = prelude ++
-    \\@group(0) @binding(0) var t: texture_2d<f32>;
-    \\@group(0) @binding(1) var repeat_s: sampler;
-    \\@group(0) @binding(2) var mirror_s: sampler;
-    \\@fragment fn fs(@builtin(position) p: vec4f) -> @location(0) vec4f {
-    \\  let uv = p.xy / 32.0 * 3.0;
-    \\  let a = textureSample(t, repeat_s, uv);
-    \\  let b = textureSample(t, mirror_s, uv);
-    \\  return select(a, b, p.x >= 16.0);
-    \\}
-;
-
-const mip_shader = prelude ++
-    \\@group(0) @binding(0) var t: texture_2d<f32>;
-    \\@group(0) @binding(1) var s: sampler;
-    \\@fragment fn fs(@builtin(position) p: vec4f) -> @location(0) vec4f {
-    \\  return textureSampleLevel(t, s, fract(p.xy / 8.0), floor(p.x / 8.0));
-    \\}
-;
 
 fn f16bits(x: f32) u16 {
     const h: f16 = @floatCast(x);
@@ -606,13 +493,13 @@ const Sampled = struct {
     }
 };
 
-/// Draws one full-tile pass sampling `texture` (and `samplers`) with `shader_src`; `layout` null = the pipeline's own.
-fn drawSampled(r: *Recorder, shader_src: []const u8, view: gpu.TextureView, samplers: []const gpu.SamplerDescriptor, explicit_layout: bool) Error!void {
+/// Draws one full-tile pass sampling `texture` (and `samplers`) with `code`; `layout` null = the pipeline's own.
+fn drawSampled(r: *Recorder, code: gpu.ShaderCode, view: gpu.TextureView, samplers: []const gpu.SamplerDescriptor, explicit_layout: bool) Error!void {
     const t = try r.target();
     defer t.deinit();
     const tv = try t.createView(.{});
     defer tv.deinit();
-    const module = try r.shader(shader_src);
+    const module = try r.shader(code);
     defer module.deinit();
 
     var bgl: ?gpu.BindGroupLayout = null;
@@ -659,7 +546,7 @@ fn r8Tile(r: *Recorder) Error!void {
     for (&px, 0..) |*b, i| b.* = @truncate(i * 31 + i / 8 * 17);
     const s = try Sampled.init(r, .r8_unorm, 8, &px, 8);
     defer s.deinit();
-    try drawSampled(r, sample_shader, s.view, &.{nearest}, false);
+    try drawSampled(r, wgz_shaders.acid_sample, s.view, &.{nearest}, false);
 }
 
 /// 4x4 rgba8unorm-srgb: sampling decodes to linear.
@@ -668,7 +555,7 @@ fn srgbTile(r: *Recorder) Error!void {
     for (&px, 0..) |*b, i| b.* = if (i % 4 == 3) 255 else @truncate(i * 13 + 20);
     const s = try Sampled.init(r, .rgba8_unorm_srgb, 4, &px, 16);
     defer s.deinit();
-    try drawSampled(r, sample_shader, s.view, &.{nearest}, false);
+    try drawSampled(r, wgz_shaders.acid_sample, s.view, &.{nearest}, false);
 }
 
 /// 4x4 rgba16float with values that are not exactly representable in half precision.
@@ -683,7 +570,7 @@ fn rgba16fTile(r: *Recorder) Error!void {
     }
     const s = try Sampled.init(r, .rgba16_float, 4, std.mem.sliceAsBytes(&px), 32);
     defer s.deinit();
-    try drawSampled(r, sample_shader, s.view, &.{nearest}, false);
+    try drawSampled(r, wgz_shaders.acid_sample, s.view, &.{nearest}, false);
 }
 
 /// 8x8 r32float read with textureLoad through an unfilterable layout.
@@ -692,7 +579,7 @@ fn r32fTile(r: *Recorder) Error!void {
     for (&px, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i)) / 63.0;
     const s = try Sampled.init(r, .r32_float, 8, std.mem.sliceAsBytes(&px), 32);
     defer s.deinit();
-    try drawSampled(r, load_shader, s.view, &.{}, true);
+    try drawSampled(r, wgz_shaders.acid_load, s.view, &.{}, true);
 }
 
 /// 4x4 rgb10a2unorm (10-bit channels, 2-bit alpha).
@@ -704,7 +591,7 @@ fn rgb10a2Tile(r: *Recorder) Error!void {
     }
     const s = try Sampled.init(r, .rgb10_a2_unorm, 4, std.mem.sliceAsBytes(&px), 16);
     defer s.deinit();
-    try drawSampled(r, sample_shader, s.view, &.{nearest}, false);
+    try drawSampled(r, wgz_shaders.acid_sample, s.view, &.{nearest}, false);
 }
 
 fn colorTexture4(r: *Recorder) Error!Sampled {
@@ -720,14 +607,14 @@ fn colorTexture4(r: *Recorder) Error!Sampled {
 fn linearTile(r: *Recorder) Error!void {
     const s = try colorTexture4(r);
     defer s.deinit();
-    try drawSampled(r, sample_shader, s.view, &.{.{ .mag_filter = .linear, .min_filter = .linear }}, false);
+    try drawSampled(r, wgz_shaders.acid_sample, s.view, &.{.{ .mag_filter = .linear, .min_filter = .linear }}, false);
 }
 
 /// 4x4 rgba8 sampled over 3 repeats: left half with `repeat`, right half with `mirror_repeat`, nearest.
 fn addressTile(r: *Recorder) Error!void {
     const s = try colorTexture4(r);
     defer s.deinit();
-    try drawSampled(r, address_shader, s.view, &.{ .{ .address_mode_u = .repeat, .address_mode_v = .repeat }, .{ .address_mode_u = .mirror_repeat, .address_mode_v = .mirror_repeat } }, false);
+    try drawSampled(r, wgz_shaders.acid_address, s.view, &.{ .{ .address_mode_u = .repeat, .address_mode_v = .repeat }, .{ .address_mode_u = .mirror_repeat, .address_mode_v = .mirror_repeat } }, false);
 }
 
 /// 8x8 texture with four mip levels, each a different flat colour, sampled at explicit LODs 0..3 across the tile.
@@ -743,7 +630,7 @@ fn mipTile(r: *Recorder) Error!void {
     }
     const view = try tex.createView(.{});
     defer view.deinit();
-    try drawSampled(r, mip_shader, view, &.{.{ .mipmap_filter = .nearest }}, false);
+    try drawSampled(r, wgz_shaders.acid_mip, view, &.{.{ .mipmap_filter = .nearest }}, false);
 }
 
 // ---------------------------------------------------------------- scenes

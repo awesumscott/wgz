@@ -19,6 +19,8 @@ pub const fault = @import("fault");
 
 const options = @import("wgz_options");
 
+const shader_abi = @import("shader_abi");
+
 /// What implements `webgpu.h` on native targets (the build's `-Dgpu-impl`; always `wgpu_native` on the web).
 pub const Impl = @TypeOf(options.gpu_impl);
 
@@ -764,10 +766,15 @@ pub const SamplerDescriptor = struct {
     max_anisotropy: u16 = 1,
 };
 
-/// WGSL shader module description.
+/// What a shader module is made from: the WGSL text in a `wgsl` build. Shaders come from a shader set compiled by the build
+/// (`wgz_build.shaderModule`, docs/design/spirv-emitter.md), each entry of which is a `ShaderCode`; only code that has no build
+/// step (the web demo, wasm checks) writes `.{ .wgsl = text }` itself, and in a SPIR-V build that field does not exist.
+pub const ShaderCode = shader_abi.ShaderCode;
+
+/// Shader module description.
 pub const ShaderModuleDescriptor = struct {
     label: ?[]const u8 = null,
-    wgsl: []const u8,
+    code: ShaderCode,
 };
 
 /// Bind group layout description.
@@ -1065,12 +1072,17 @@ pub const Device = struct {
         };
         return .{ .handle = try made(c.wgpuDeviceCreateSampler(self.handle, &cd)) };
     }
-    /// Creates a shader module from WGSL source.
+    /// Creates a shader module from `d.code` (WGSL source in a `wgsl` build).
     pub fn createShaderModule(self: Device, d: ShaderModuleDescriptor) Error!ShaderModule {
         if (fault.hit(.shader_module)) return error.CreateFailed;
-        var src: c.WGPUShaderSourceWGSL = .{ .chain = .{ .next = null, .sType = c.WGPUSType_ShaderSourceWGSL }, .code = sv(d.wgsl) };
-        const cd: c.WGPUShaderModuleDescriptor = .{ .nextInChain = &src.chain, .label = sv(d.label) };
-        return .{ .handle = try made(c.wgpuDeviceCreateShaderModule(self.handle, &cd)) };
+        switch (shader_abi.format) {
+            .wgsl => {
+                var src: c.WGPUShaderSourceWGSL = .{ .chain = .{ .next = null, .sType = c.WGPUSType_ShaderSourceWGSL }, .code = sv(d.code.wgsl) };
+                const cd: c.WGPUShaderModuleDescriptor = .{ .nextInChain = &src.chain, .label = sv(d.label) };
+                return .{ .handle = try made(c.wgpuDeviceCreateShaderModule(self.handle, &cd)) };
+            },
+            .spirv => comptime unreachable,
+        }
     }
     /// Creates a bind group layout.
     pub fn createBindGroupLayout(self: Device, d: BindGroupLayoutDescriptor) Error!BindGroupLayout {

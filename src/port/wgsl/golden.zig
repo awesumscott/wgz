@@ -1,8 +1,9 @@
-//! Golden IR dumps: the text a lowered shader must dump to, and the extraction of wgz's own shaders from the Zig sources that
-//! embed them. The test (`golden_tests.zig`) compares; only the `wgsl-golden` build step (`tools/wgsl_golden.zig`) writes.
+//! Golden IR dumps: the text a lowered shader must dump to. wgz's own shader set arrives as composed texts from the shader build
+//! step (`wgz_shader_texts`, see `src/shaders.zig`); the two shaders outside it are read from their files. The test
+//! (`golden_tests.zig`) compares; only the `wgsl-golden` build step (`tools/wgsl_golden.zig`) writes.
 //!
-//! Goldens live beside what they describe: `cases/lower/<name>.ir` for the synthetic lowering cases, and
-//! `golden/<name>.ir` for each entry of `sources`, one section per shader of the file.
+//! Goldens live beside what they describe: `cases/lower/<name>.ir` for the synthetic lowering cases, `golden/shaders.ir` for the
+//! shader set (one section per shader, named) and `golden/<name>.ir` for each entry of `sources`.
 const std = @import("std");
 const ir_print = @import("ir_print.zig");
 const wgsl = @import("wgsl.zig");
@@ -11,8 +12,6 @@ const Allocator = std.mem.Allocator;
 
 /// How the shaders of a source file are found.
 pub const Kind = enum {
-    /// `\\` multiline strings in a Zig file (`blocks`).
-    blocks,
     /// `.wgsl = "..."` one-line strings in a Zig file (`oneLineShaders`).
     one_line,
     /// The file is one shader.
@@ -22,11 +21,8 @@ pub const Kind = enum {
 /// A file of the repository that holds shaders of wgz's own, relative to the repository root. Its golden is `golden/<name>.ir`.
 pub const Source = struct { name: []const u8, path: []const u8, kind: Kind };
 
-/// wgz's own shaders.
+/// wgz's own shaders that are not in its shader set: the wasm-only ones.
 pub const sources = [_]Source{
-    .{ .name = "acid", .path = "src/acid.zig", .kind = .blocks },
-    .{ .name = "gpu_tests", .path = "src/gpu_tests.zig", .kind = .blocks },
-    .{ .name = "fault_tests", .path = "src/fault_tests.zig", .kind = .blocks },
     .{ .name = "wasm_check", .path = "src/wasm_check.zig", .kind = .one_line },
     .{ .name = "demo", .path = "web/demo/demo.wgsl", .kind = .plain },
 };
@@ -34,7 +30,6 @@ pub const sources = [_]Source{
 /// The shaders in `text`, a file of kind `kind`.
 pub fn shadersOf(gpa: Allocator, kind: Kind, text: []const u8) ![]const []const u8 {
     return switch (kind) {
-        .blocks => blocks(gpa, text),
         .one_line => oneLineShaders(gpa, text),
         .plain => gpa.dupe([]const u8, &.{text}),
     };
@@ -58,46 +53,20 @@ pub fn dumpAll(gpa: Allocator, shaders: []const []const u8) ![]u8 {
     return out.toOwnedSlice();
 }
 
-/// The WGSL blocks of a Zig source: each run of `\\` lines is one block. A block that follows a line ending in
-/// `prelude ++` is also returned with the first block (the shared prelude) in front of it, as the code composes it.
-/// Format arguments (`{s}`) become the name `x` and `{{`/`}}` their literal brace.
-pub fn blocks(gpa: std.mem.Allocator, zig_source: []const u8) ![]const []const u8 {
-    var out: std.ArrayList([]const u8) = .empty;
-    var cur: std.Io.Writer.Allocating = .init(gpa);
-    var in_block = false;
-    var after_prelude = false;
-    var prelude: []const u8 = "";
-    var lines = std.mem.splitScalar(u8, zig_source, '\n');
-    while (true) {
-        const line = lines.next();
-        const trimmed = if (line) |l| std.mem.trimStart(u8, l, " \t") else "";
-        if (line != null and std.mem.startsWith(u8, trimmed, "\\\\")) {
-            if (in_block) try cur.writer.writeByte('\n');
-            try cur.writer.writeAll(trimmed[2..]);
-            in_block = true;
-            continue;
-        }
-        if (in_block) {
-            var text = cur.written();
-            if (std.mem.indexOf(u8, text, "{s}") != null) {
-                text = try std.mem.replaceOwned(u8, gpa, text, "{s}", "x");
-                text = try std.mem.replaceOwned(u8, gpa, text, "{{", "{");
-                text = try std.mem.replaceOwned(u8, gpa, text, "}}", "}");
-            }
-            text = try gpa.dupe(u8, text);
-            if (after_prelude) {
-                try out.append(gpa, try std.mem.concat(gpa, u8, &.{ prelude, "\n", text }));
-            } else try out.append(gpa, text);
-            if (out.items.len == 1 and std.mem.indexOf(u8, text, "@vertex fn vs(") != null) prelude = text;
-            cur = .init(gpa);
-            in_block = false;
-        }
-        if (line == null) break;
-        after_prelude = std.mem.endsWith(u8, std.mem.trimEnd(u8, trimmed, " \t\r"), "prelude ++");
+/// A shader of the shader set: its name and composed text.
+pub const Named = struct { name: []const u8, text: []const u8 };
+
+/// The dump of every shader of the set, each under a `=== shader <name> ===` line.
+pub fn dumpNamed(gpa: Allocator, shaders: []const Named) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    for (shaders) |s| {
+        try out.writer.print("=== shader {s} ===\n", .{s.name});
+        try dump(gpa, &out.writer, s.name, s.text);
     }
-    return out.items;
+    return out.toOwnedSlice();
 }
 
+/// The string of each `.wgsl = "..."` in a Zig source.
 pub fn oneLineShaders(gpa: std.mem.Allocator, zig_source: []const u8) ![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     const key = ".wgsl = \"";

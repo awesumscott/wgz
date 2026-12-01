@@ -4,6 +4,7 @@ const builtin = @import("builtin");
 const gpu = @import("gpu.zig");
 const GpuTimer = @import("gpu_timer.zig").GpuTimer;
 const Headless = @import("headless.zig");
+const wgz_shaders = @import("wgz_shaders");
 const fault = gpu.fault;
 const t = std.testing;
 
@@ -42,12 +43,6 @@ test "fault: failAfter(k) fails exactly the creation after k others, once, and r
     try t.expectEqual(@as(u64, 0), fault.created());
 }
 
-const tiny_wgsl =
-    \\@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f { return vec4f(0.0, 0.0, 0.0, 1.0); }
-    \\@fragment fn fs() -> @location(0) vec4f { return vec4f(1.0); }
-    \\@compute @workgroup_size(1) fn cs() {}
-;
-
 /// One of every creation the thin API wraps, in a fixed order; releases whatever it made. The first failure propagates.
 fn createEverything(h: *Headless) !void {
     const d = h.device;
@@ -59,7 +54,7 @@ fn createEverything(h: *Headless) !void {
     defer view.deinit();
     const smp = try d.createSampler(.{});
     defer smp.deinit();
-    const sm = try d.createShaderModule(.{ .wgsl = tiny_wgsl });
+    const sm = try d.createShaderModule(.{ .code = wgz_shaders.tiny });
     defer sm.deinit();
     const bgl = try d.createBindGroupLayout(.{ .entries = &.{.{ .binding = 0, .visibility = .{ .vertex = true }, .buffer = .{ .type = .uniform } }} });
     defer bgl.deinit();

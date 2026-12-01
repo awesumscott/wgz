@@ -1,48 +1,38 @@
-//! Round trips over wgz's own shaders. They are not copied: the WGSL is read out of the Zig sources that embed it
-//! (`\\` multiline strings and the one-line string in `wasm_check.zig`), so a shader that changes there is tested as it
-//! changes. The web demo's shader is `web/demo/demo.wgsl`, outside this module's package path; `case_tests.zig` reads it
-//! through the build's `cases` module.
+//! Round trips over wgz's own shaders. They are not copied: the texts come from the shader build step (`wgz_shader_texts`, the
+//! composed text of each entry of `src/shaders.zig`), plus the one-line string in `wasm_check.zig`, so a shader that changes is
+//! tested as it changes. The web demo's shader is `web/demo/demo.wgsl`, outside this module's package path; `case_tests.zig` reads
+//! it through the build's `cases` module.
 const std = @import("std");
+const texts = @import("wgz_shader_texts");
+const wgz_shaders = @import("wgz_shaders");
 const tests = @import("parser_tests.zig");
 const golden = @import("golden.zig");
 
-const blocks = golden.blocks;
-const oneLineShaders = golden.oneLineShaders;
-
-fn expectAllRoundTrip(shaders: []const []const u8, expected_count: usize) !void {
-    try std.testing.expectEqual(expected_count, shaders.len);
+test "the shader set's shaders round trip" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    for (shaders) |s| _ = try tests.expectRoundTrip(arena.allocator(), s);
+    // The set holds the 10 acid shaders and the 9 of the native tests.
+    try std.testing.expect(texts.all.len >= 19);
+    for (texts.all) |s| _ = try tests.expectRoundTrip(arena.allocator(), s.text);
 }
 
-test "acid.zig shaders round trip" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    const found = try blocks(arena.allocator(), @embedFile("../../acid.zig"));
-    // The 10 shaders of the inventory, plus the prelude block they share.
-    try expectAllRoundTrip(found, found.len);
-    try std.testing.expect(found.len >= 10);
-}
-
-test "gpu_tests.zig shaders round trip" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    const found = try blocks(arena.allocator(), @embedFile("../../gpu_tests.zig"));
-    try expectAllRoundTrip(found, found.len);
-    try std.testing.expect(found.len >= 7);
-}
-
-test "fault_tests.zig shaders round trip" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    const found = try blocks(arena.allocator(), @embedFile("../../fault_tests.zig"));
-    try expectAllRoundTrip(found, 1);
+test "the shader set's names are unique, and wgz_shaders holds each text" {
+    const decls = @typeInfo(wgz_shaders).@"struct".decl_names;
+    for (texts.all, 0..) |s, i| {
+        try std.testing.expect(s.text.len > 0);
+        for (texts.all[i + 1 ..]) |other| try std.testing.expect(!std.mem.eql(u8, s.name, other.name));
+        // `wgz_shaders` is built from the same dump, so what the tests create modules from is the text checked here.
+        inline for (decls) |n| {
+            if (std.mem.eql(u8, n, s.name)) try std.testing.expectEqualStrings(s.text, @field(wgz_shaders, n).wgsl);
+        }
+    }
+    try std.testing.expectEqual(texts.all.len, decls.len);
 }
 
 test "wasm_check.zig shader round trips" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    const found = try oneLineShaders(arena.allocator(), @embedFile("../../wasm_check.zig"));
-    try expectAllRoundTrip(found, 1);
+    const found = try golden.oneLineShaders(arena.allocator(), @embedFile("../../wasm_check.zig"));
+    try std.testing.expectEqual(@as(usize, 1), found.len);
+    for (found) |s| _ = try tests.expectRoundTrip(arena.allocator(), s);
 }

@@ -3,6 +3,7 @@
 const std = @import("std");
 const gpu = @import("gpu.zig");
 const Headless = @import("headless.zig");
+const wgz_shaders = @import("wgz_shaders");
 
 const alloc = std.testing.allocator;
 
@@ -23,13 +24,18 @@ test "headless: device without a surface and adapter info" {
     try std.testing.expectEqual(@as(usize, 0), h.error_count);
 }
 
-const tri_wgsl =
-    \\@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
-    \\    var p = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(-1.0, 1.0));
-    \\    return vec4f(p[i], 0.0, 1.0);
-    \\}
-    \\@fragment fn fs() -> @location(0) vec4f { return vec4f(1.0, 0.0, 0.0, 1.0); }
-;
+test "shader module: a descriptor takes the generated ShaderCode, with or without a label" {
+    comptime std.debug.assert(@TypeOf(@as(gpu.ShaderModuleDescriptor, undefined).code) == gpu.ShaderCode);
+    comptime std.debug.assert(@TypeOf(wgz_shaders.tri) == gpu.ShaderCode);
+    var h: Headless = undefined;
+    try startHeadless(&h, .{});
+    defer h.deinit();
+    const labelled = try h.device.createShaderModule(.{ .label = "tri", .code = wgz_shaders.tri });
+    labelled.deinit();
+    const plain = try h.device.createShaderModule(.{ .code = wgz_shaders.tri });
+    plain.deinit();
+    try std.testing.expectEqual(@as(usize, 0), h.error_count);
+}
 
 fn pixel(data: []const u8, w: u32, x: u32, y: u32) [4]u8 {
     return data[(y * w + x) * 4 ..][0..4].*;
@@ -49,7 +55,7 @@ test "render a triangle to a texture and read pixels back" {
     const view = try tex.createView(.{});
     defer view.deinit();
 
-    const module = try h.device.createShaderModule(.{ .wgsl = tri_wgsl });
+    const module = try h.device.createShaderModule(.{ .code = wgz_shaders.tri });
     defer module.deinit();
     const targets = [_]gpu.ColorTargetState{.{ .format = .rgba8_unorm }};
     const pipe = try h.device.createRenderPipeline(.{
@@ -106,13 +112,7 @@ test "render with a vertex buffer, uniform buffer and explicit layouts" {
     try startHeadless(&h, .{});
     defer h.deinit();
 
-    const wgsl =
-        \\struct U { color: vec4f }
-        \\@group(0) @binding(0) var<uniform> u: U;
-        \\@vertex fn vs(@location(0) p: vec2f) -> @builtin(position) vec4f { return vec4f(p, 0.0, 1.0); }
-        \\@fragment fn fs() -> @location(0) vec4f { return u.color; }
-    ;
-    const module = try h.device.createShaderModule(.{ .wgsl = wgsl });
+    const module = try h.device.createShaderModule(.{ .code = wgz_shaders.uniform_color });
     defer module.deinit();
     const bgl = try h.device.createBindGroupLayout(.{ .entries = &.{.uniformBuffer(0, .{ .fragment = true })} });
     defer bgl.deinit();
@@ -178,13 +178,7 @@ fn computeRoundTrip(opts: Headless.Options) !void {
     try startHeadless(&h, opts);
     defer h.deinit();
 
-    const wgsl =
-        \\@group(0) @binding(0) var<storage, read_write> data: array<u32>;
-        \\@compute @workgroup_size(8) fn main(@builtin(global_invocation_id) id: vec3u) {
-        \\    data[id.x] = data[id.x] * 2u + 1u;
-        \\}
-    ;
-    const module = try h.device.createShaderModule(.{ .wgsl = wgsl });
+    const module = try h.device.createShaderModule(.{ .code = wgz_shaders.compute_round_trip });
     defer module.deinit();
     const pipe = try h.device.createComputePipeline(.{ .module = module, .entry_point = "main" });
     defer pipe.deinit();
@@ -217,17 +211,10 @@ fn computeRoundTrip(opts: Headless.Options) !void {
     try std.testing.expectEqual(@as(usize, 0), h.error_count);
 }
 
-/// Dispatches a WGSL compute shader that writes `value(x, y)` into a w*h storage texture of `format`
-/// and returns the readback. `wgsl_format` is the WGSL texel format name.
-fn storageTextureRun(h: *Headless, format: gpu.TextureFormat, wgsl_format: []const u8, store: []const u8) ![]u8 {
-    const src = try alloc.print(
-        \\@group(0) @binding(0) var out: texture_storage_2d<{s}, write>;
-        \\@compute @workgroup_size(4, 4) fn main(@builtin(global_invocation_id) id: vec3u) {{
-        \\    textureStore(out, vec2i(id.xy), {s});
-        \\}}
-    , .{ wgsl_format, store });
-    defer alloc.free(src);
-    const module = try h.device.createShaderModule(.{ .wgsl = src });
+/// Dispatches the compute shader `code` (see `wgz_shaders.storage_*`) that writes a storage texture of `format`
+/// and returns the readback.
+fn storageTextureRun(h: *Headless, format: gpu.TextureFormat, code: gpu.ShaderCode) ![]u8 {
+    const module = try h.device.createShaderModule(.{ .code = code });
     defer module.deinit();
     const bgl = try h.device.createBindGroupLayout(.{ .entries = &.{.storageTexture(0, .{ .compute = true }, .write_only, format, .@"2d")} });
     defer bgl.deinit();
@@ -257,7 +244,7 @@ test "compute: write an r32float storage texture" {
     var h: Headless = undefined;
     try startHeadless(&h, .{});
     defer h.deinit();
-    const bytes = try storageTextureRun(&h, .r32_float, "r32float", "vec4f(f32(id.x) + f32(id.y) * 100.0, 0.0, 0.0, 0.0)");
+    const bytes = try storageTextureRun(&h, .r32_float, wgz_shaders.storage_r32float);
     defer alloc.free(bytes);
     const vals = std.mem.bytesAsSlice(f32, bytes);
     for (0..8) |y| for (0..8) |x|
@@ -272,7 +259,7 @@ test "compute: write an r8unorm storage texture (needs texture-formats-tier1)" {
     if (!h.has(.texture_formats_tier1)) {
         return error.SkipZigTest;
     }
-    const bytes = try storageTextureRun(&h, .r8_unorm, "r8unorm", "vec4f(f32(id.x) / 255.0, 0.0, 0.0, 0.0)");
+    const bytes = try storageTextureRun(&h, .r8_unorm, wgz_shaders.storage_r8unorm);
     defer alloc.free(bytes);
     for (0..8) |y| for (0..8) |x|
         try std.testing.expectEqual(@as(u8, @intCast(x)), bytes[y * 8 + x]);
@@ -323,7 +310,7 @@ fn timedFrame(h: *Headless, timer: *GpuTimer, view: gpu.TextureView, pipe: gpu.R
 fn timerTarget(h: *Headless) !struct { tex: gpu.Texture, view: gpu.TextureView, pipe: gpu.RenderPipeline, module: gpu.ShaderModule } {
     const tex = try h.device.createTexture(.{ .size = .{ .width = 256, .height = 256 }, .format = .rgba8_unorm, .usage = .{ .render_attachment = true } });
     const view = try tex.createView(.{});
-    const module = try h.device.createShaderModule(.{ .wgsl = tri_wgsl });
+    const module = try h.device.createShaderModule(.{ .code = wgz_shaders.tri });
     const targets = [_]gpu.ColorTargetState{.{ .format = .rgba8_unorm }};
     const pipe = try h.device.createRenderPipeline(.{
         .vertex = .{ .module = module, .entry_point = "vs" },
@@ -442,20 +429,6 @@ test "gpu timer: a frame that records no interval frees its slot and stays untim
 
 // ---------------------------------------------------------------- MSAA
 
-const msaa_wgsl =
-    \\struct VO { @builtin(position) pos: vec4f, @location(0) color: vec4f }
-    \\@vertex fn vs(@builtin(vertex_index) i: u32, @builtin(instance_index) inst: u32) -> VO {
-    \\    // Instance 0: near (z 0.3), red, lower-left half. Instance 1: far (z 0.7), blue, covers everything.
-    \\    var near = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(-1.0, 1.0));
-    \\    var far = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
-    \\    var o: VO;
-    \\    if (inst == 0u) { o.pos = vec4f(near[i], 0.3, 1.0); o.color = vec4f(1.0, 0.0, 0.0, 1.0); }
-    \\    else { o.pos = vec4f(far[i], 0.7, 1.0); o.color = vec4f(0.0, 0.0, 1.0, 1.0); }
-    \\    return o;
-    \\}
-    \\@fragment fn fs(v: VO) -> @location(0) vec4f { return v.color; }
-;
-
 const msaa_size = 64;
 
 /// Draws the near (red) triangle before the far (blue) one into 4x MSAA color + depth, resolving into `resolved` (1x, `copy_src`).
@@ -473,7 +446,7 @@ fn msaaFrame(h: *Headless, pipe_samples: u32, submit: bool, resolved: gpu.Textur
     const resolve_view = try resolved.createView(.{});
     defer resolve_view.deinit();
 
-    const module = try h.device.createShaderModule(.{ .wgsl = msaa_wgsl });
+    const module = try h.device.createShaderModule(.{ .code = wgz_shaders.msaa });
     defer module.deinit();
     const targets = [_]gpu.ColorTargetState{.{ .format = .rgba8_unorm }};
     const pipe = try h.device.createRenderPipeline(.{
@@ -632,20 +605,6 @@ test "RenderPassDepthStencilAttachment full setting and read-only aspects" {
 
 const depth_size = 32;
 
-const reversed_z_wgsl =
-    \\struct VO { @builtin(position) pos: vec4f, @location(0) color: vec4f }
-    \\@vertex fn vs(@builtin(vertex_index) i: u32, @builtin(instance_index) inst: u32) -> VO {
-    \\    // Instance 0: nearer in reversed Z (z 0.7), red, lower-left half. Instance 1: farther (z 0.3), blue, covers everything.
-    \\    var half = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(-1.0, 1.0));
-    \\    var all = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
-    \\    var o: VO;
-    \\    if (inst == 0u) { o.pos = vec4f(half[i], 0.7, 1.0); o.color = vec4f(1.0, 0.0, 0.0, 1.0); }
-    \\    else { o.pos = vec4f(all[i], 0.3, 1.0); o.color = vec4f(0.0, 0.0, 1.0, 1.0); }
-    \\    return o;
-    \\}
-    \\@fragment fn fs(v: VO) -> @location(0) vec4f { return v.color; }
-;
-
 test "depth: reversed Z (clear 0, compare greater) keeps the nearer triangle drawn first" {
     var h: Headless = undefined;
     try startHeadless(&h, .{});
@@ -659,7 +618,7 @@ test "depth: reversed Z (clear 0, compare greater) keeps the nearer triangle dra
     defer depth.deinit();
     const depth_view = try depth.createView(.{});
     defer depth_view.deinit();
-    const module = try h.device.createShaderModule(.{ .wgsl = reversed_z_wgsl });
+    const module = try h.device.createShaderModule(.{ .code = wgz_shaders.reversed_z });
     defer module.deinit();
     const targets = [_]gpu.ColorTargetState{.{ .format = .rgba8_unorm }};
     const pipe = try h.device.createRenderPipeline(.{
@@ -688,16 +647,6 @@ test "depth: reversed Z (clear 0, compare greater) keeps the nearer triangle dra
     try std.testing.expectEqual(@as(usize, 0), h.error_count);
 }
 
-const stencil_wgsl =
-    \\@vertex fn vs(@builtin(vertex_index) i: u32, @builtin(instance_index) inst: u32) -> @builtin(position) vec4f {
-    \\    var half = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(-1.0, 1.0));
-    \\    var all = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
-    \\    if (inst == 0u) { return vec4f(half[i], 0.5, 1.0); }
-    \\    return vec4f(all[i], 0.5, 1.0);
-    \\}
-    \\@fragment fn fs() -> @location(0) vec4f { return vec4f(0.0, 1.0, 0.0, 1.0); }
-;
-
 test "stencil: a replace draw with reference 1 marks a region and an equal-1 draw colours only inside it" {
     var h: Headless = undefined;
     try startHeadless(&h, .{});
@@ -711,7 +660,7 @@ test "stencil: a replace draw with reference 1 marks a region and an equal-1 dra
     defer ds.deinit();
     const ds_view = try ds.createView(.{});
     defer ds_view.deinit();
-    const module = try h.device.createShaderModule(.{ .wgsl = stencil_wgsl });
+    const module = try h.device.createShaderModule(.{ .code = wgz_shaders.stencil });
     defer module.deinit();
     const mask_targets = [_]gpu.ColorTargetState{.{ .format = .rgba8_unorm, .write_mask = .{} }};
     const mask_face: gpu.StencilFaceState = .{ .pass_op = .replace };
@@ -761,7 +710,7 @@ test "depth-only attachment with stencil ops left at their defaults validates cl
         defer depth.deinit();
         const view = try depth.createView(.{});
         defer view.deinit();
-        const module = try h.device.createShaderModule(.{ .wgsl = stencil_wgsl });
+        const module = try h.device.createShaderModule(.{ .code = wgz_shaders.stencil });
         defer module.deinit();
         const pipe = try h.device.createRenderPipeline(.{
             .vertex = .{ .module = module, .entry_point = "vs" },

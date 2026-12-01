@@ -7,7 +7,7 @@ Generic GPU/platform layer for Zig on the standard `webgpu.h`. It knows nothing 
 - **Surfaces:** Win32 child HWND (with WM_POINTER, keyboard, text and focus input), web canvas (pointer, keyboard, text, focus), and later X11, CAMetalLayer and ANativeWindow.
 - **Frame loop:** a render thread on desktop and `requestAnimationFrame` on web. Hosts feed it through a thread-safe command queue.
 - **Floating origin:** draw items keep f64 origins, and f32 is produced only at upload, as item origin − camera origin.
-- **Shaders:** WGSL only.
+- **Shaders:** WGSL. A consumer lists its shaders in a shader set (one Zig file of `pub` byte strings) and builds it with `wgz_build.shaderModule`; `gpu.Device.createShaderModule` takes the resulting `gpu.ShaderCode`.
 
 Out of scope, by ruling (2026-10-15, guitar-tutor proposal): font atlases and text layout ([sdffont](../sdffont), std-only, no GPU), 2D batching and other drawing layers, audio, file dialogs and other host-shell services, and UI-framework hosting glue (e.g. Uno's native-element wrappers). wgz owns only what needs the GPU or a platform window/input path; anything a consumer can build on top without touching those stays in the consumer until a second one needs it.
 
