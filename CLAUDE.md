@@ -14,7 +14,7 @@ Generic GPU/platform layer (see README). It stays app-agnostic: nothing here kno
 - Zig 0.17.0: Linux `~/opt/zig-x86_64-linux-0.17.0/zig`, which the `~/.local/bin/zig` wrapper picks from `minimum_zig_version` (the scripts also take `$ZIG`), Windows `C:\tools\zig-x86_64-windows-0.17.0`.
 - `zig build test` is the fast loop; `zig build test-windows` runs the Windows test exe from WSL on D3D12 and the real GPU. A passed run is cached (use a fresh `--cache-dir` to re-execute), and `failed command: …/test` beside "N/N tests passed" only means a test wrote to stderr.
 - Coverage: `tools/coverage.sh --check` (kcov, line coverage of `src/`) fails more than 0.1 below `coverage-baseline.json` or on fewer tests; `--update` only raises it without `--force`. An unreachable branch is deleted or made reachable, never excluded.
-- A fresh worktree lacks the gitignored `zig-pkg/`; copy it from the main checkout or let `zig build` refetch.
+- A fresh worktree lacks the gitignored `zig-pkg/` and `tests/shader_consumer/zig-pkg/`; copy them from the main checkout or let `zig build` refetch.
 
 ## Tracker
 
