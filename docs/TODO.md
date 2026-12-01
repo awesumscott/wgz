@@ -195,3 +195,23 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
   </details>
 
 
+## prism support  (01M8R44HJ)
+
+<details><summary>Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled…</summary>
+
+Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled in prism 2026-12-01 (prism decision 01M8QSBZJ): prism's desktop pixel window host is a wgz shell, so prism grows no per-OS window code of its own; the Linux and macOS window/input paths it needs are built here, once, for every wgz consumer.
+
+</details>
+
+
+- [ ] `01M8R44HM` Linux desktop window + input: an X11 (and/or Wayland) window that wgz owns, its Vulkan surface, and key/text/IME/pointer/focus/metrics into input.InputQueue — the Linux counterpart of win32 HostWindow/ChildWindow (design first) #linux #design
+
+  <details><summary>Why: prism ruled (its decision 01M8QSBZJ, 2026-12-01) to build its…</summary>
+
+  Why: prism ruled (its decision 01M8QSBZJ, 2026-12-01) to build its desktop window host on wgz rather than SDL3 or its own X11 code, and to wait for Linux/macOS until wgz has them. Today wgz's surfaces are a Win32 child HWND, Android ANativeWindow and the web canvas; README lists X11 and CAMetalLayer as later. Not urgent: prism ships Windows first.
+
+  Design first (a Fable agent): X11 vs Wayland vs both, and how each gets a Vulkan surface (VK_KHR_xcb/xlib_surface need a real libxcb/Xlib connection, VK_KHR_wayland_surface a libwayland wl_display: decide what C client library wgz accepts, and how that fits the Zig port's goal of one language to the driver); the input path to the same input.InputEvent contract the Win32 and web backends already meet (Key = DOM code from the physical keycode, text only while setTextInput is on with the caret rect placing the platform IME, focus loss releases held keys, pointer ids/wheel/enter-leave, Metrics.scale fractional); frame_loop on Linux; what this WSL2 box can gate (lavapipe, WSLg X11/Wayland sockets, Xvfb) vs hands-on. Inputs: prism's docs/desktop-host.md (its Shell interface and the per-OS research), wgz's surface_win32.zig and input.zig contracts.
+
+  </details>
+
+
