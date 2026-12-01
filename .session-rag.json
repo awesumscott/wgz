@@ -1,0 +1,1 @@
+{ "doc": { "globs": ["docs/design/*.md", "README.md", "CLAUDE.md"], "exclude": ["zig-pkg", ".zig-cache", ".claude"] } }
