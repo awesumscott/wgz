@@ -204,7 +204,7 @@ Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled in prism 
 </details>
 
 
-- [ ] `01M8R44HM` Linux desktop window + input: an X11 (and/or Wayland) window that wgz owns, its Vulkan surface, and key/text/IME/pointer/focus/metrics into input.InputQueue — the Linux counterpart of win32 HostWindow/ChildWindow (design first) #linux #design
+- [ ] `01M8R44HM` Linux desktop window + input: an X11 (and/or Wayland) window that wgz owns, its Vulkan surface, and key/text/IME/pointer/focus/metrics into input.InputQueue — the Linux counterpart of win32 HostWindow/ChildWindow (design first) #design #linux
 
   <details><summary>Why: prism ruled (its decision 01M8QSBZJ, 2026-12-01) to build its…</summary>
 
