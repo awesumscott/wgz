@@ -85,6 +85,18 @@ fn expectMemoryTyped(arena: std.mem.Allocator, insts: []const Inst) !void {
     }
 }
 
+/// `text` compiled, verified, put through `samples.unclamp` and emitted.
+fn emitUnclamped(arena: std.mem.Allocator, text: []const u8) !Emitted {
+    const result = try wgsl.compile(arena, .{ .path = "t.wgsl", .text = text });
+    var module = result.module.?;
+    try std.testing.expect((try wgsl.ir_verify.verify(arena, &module)) == null);
+    spirv.samples.unclamp(&module);
+    const out = try spirv.emit(arena, &module, .{});
+    const insts = try reader.decode(arena, out.words);
+    try expectMemoryTyped(arena, insts);
+    return .{ .words = out.words, .insts = insts };
+}
+
 fn emitText(arena: std.mem.Allocator, text: []const u8) !Emitted {
     return emitWith(arena, text, .{});
 }
@@ -322,6 +334,25 @@ test "only reachable functions are emitted, and debug names can be left out" {
     try std.testing.expectEqual(@as(usize, 0), reader.count(bare.insts, .Name));
     try std.testing.expectEqual(@as(usize, 0), reader.count(bare.insts, .MemberName));
     try std.testing.expectEqual(named.insts.len - reader.count(named.insts, .Name), bare.insts.len);
+    // every_function keeps unused, and needs no Linkage while there is an entry point.
+    const every = try emitWith(arena.allocator(), source, .{ .every_function = true });
+    try std.testing.expectEqual(@as(usize, 4), reader.count(every.insts, .Function));
+    try std.testing.expect(reader.idNamed(every.insts, "unused") != null);
+    try std.testing.expect(!every.capability(.Linkage));
+}
+
+test "every_function emits a module without an entry point, declaring Linkage" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const source = "fn f(x: u32) -> u32 { return x; }\nfn g() -> u32 { return f(1u); }";
+    const lone = try emitWith(arena.allocator(), source, .{ .every_function = true });
+    try std.testing.expectEqual(@as(usize, 2), reader.count(lone.insts, .Function));
+    try std.testing.expectEqual(@as(usize, 0), reader.count(lone.insts, .EntryPoint));
+    try std.testing.expect(lone.capability(.Linkage));
+    // By default such a module holds no function at all.
+    const none = try emitText(arena.allocator(), source);
+    try std.testing.expectEqual(@as(usize, 0), reader.count(none.insts, .Function));
+    try std.testing.expect(!none.capability(.Linkage));
 }
 
 test "globals of every address space, with their initializers and decorations" {
@@ -508,4 +539,37 @@ test "loads and stores through buffer pointers keep the buffer's layout and conv
     // l = b.x[i] converts explicit to plain, b.x[1] = l plain to explicit; b.x[0] = b.x[i] stays explicit.
     try std.testing.expectEqual(@as(usize, 4), reader.count(s.insts, .CompositeExtract));
     try std.testing.expectEqual(@as(usize, 2), reader.count(s.insts, .CompositeConstruct));
+}
+
+test "a dynamic index into an array or matrix value spills it to a function variable declared with the locals" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const sample = for (spirv.samples.all) |x| {
+        if (x.unclamp) break x;
+    } else return error.TestUnexpectedResult;
+    const e = try emitUnclamped(arena.allocator(), sample.text);
+    const function_class = @backingInt(spec.StorageClass.Function);
+    // a, b and c, then one spill variable each in pick, column and fromBuffer.
+    var variables: usize = 0;
+    for (e.insts, 0..) |i, k| {
+        if (i.op != .Variable or i.operands[2] != function_class) continue;
+        variables += 1;
+        // Variables open the function's first block.
+        try std.testing.expect(e.insts[k - 1].op == .Label or e.insts[k - 1].op == .Variable);
+    }
+    try std.testing.expectEqual(@as(usize, 6), variables);
+    // Each spill stores the base, chains to the element in Function storage and loads it.
+    var spills: usize = 0;
+    for (e.insts) |i| {
+        if (i.op != .AccessChain) continue;
+        const v = reader.findWith(e.insts, .Variable, 1, i.operands[2]) orelse continue;
+        if (v.operands[2] != function_class) continue; // &u, member 0 of its wrapper
+        spills += 1;
+        _ = e.instOf(.Load, 2, i.operands[1]);
+        _ = e.instOf(.Store, 0, i.operands[2]);
+    }
+    try std.testing.expectEqual(@as(usize, 3), spills);
+    // The buffer's explicit array is converted to the plain spill variable's type: two elements taken apart, one rebuilt.
+    try std.testing.expectEqual(@as(usize, 2), reader.count(e.insts, .CompositeExtract));
+    try std.testing.expectEqual(@as(usize, 1), reader.count(e.insts, .CompositeConstruct));
 }

@@ -11,6 +11,8 @@ pub const reader = @import("reader.zig");
 pub const check = @import("check.zig");
 /// A disassembler for the subset the emitter writes.
 pub const dis = @import("dis.zig");
+/// Programs the accept cases do not reach, for the naga runner and the goldens.
+pub const samples = @import("samples.zig");
 /// Golden disassemblies.
 pub const golden = @import("golden.zig");
 /// Emission options.
@@ -28,6 +30,7 @@ test {
     _ = reader;
     _ = dis;
     _ = check;
+    _ = samples;
     _ = emit_mod;
     _ = @import("emit_tests.zig");
     _ = @import("golden_tests.zig");

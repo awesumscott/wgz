@@ -2,7 +2,7 @@
 //! against them and never writes; this explicit step is the only writer. Review the diff before committing it.
 //!
 //! It writes `src/port/wgsl/spirv/golden/<name>.spvasm` for each of wgz's own shader files (`wgsl.golden.sources`) and
-//! `lower_<name>.spvasm` for each synthetic lowering case.
+//! `lower_<name>.spvasm` for each synthetic lowering case, and `samples.spvasm` for the samples (`wgsl.spirv.samples`).
 const std = @import("std");
 const wgsl = @import("wgsl");
 
@@ -22,6 +22,12 @@ fn writeAll(gpa: std.mem.Allocator, io: std.Io, w: *std.Io.Writer) !void {
         const path = try std.fmt.allocPrint(a, "{s}/{s}.spvasm", .{ golden_dir, s.name });
         try cwd.writeFile(io, .{ .sub_path = path, .data = dump });
         try w.print("{s}: {d} shaders\n", .{ path, shaders.len });
+    }
+    {
+        const dump = try wgsl.spirv.golden.dumpSamples(gpa);
+        defer gpa.free(dump);
+        try cwd.writeFile(io, .{ .sub_path = golden_dir ++ "/samples.spvasm", .data = dump });
+        try w.print("{s}/samples.spvasm: {d} samples\n", .{ golden_dir, wgsl.spirv.samples.all.len });
     }
     var dir = try cwd.openDir(io, lower_dir, .{ .iterate = true });
     defer dir.close(io);

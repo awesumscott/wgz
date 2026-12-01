@@ -124,6 +124,7 @@ pub const Op = enum(u16) {
 /// Capabilities the emitter declares.
 pub const Capability = enum(u32) {
     Shader = 1,
+    Linkage = 5,
     ImageQuery = 50,
     SampleRateShading = 35,
     StorageImageExtendedFormats = 49,

@@ -54,6 +54,12 @@ test "wgz's own shaders emit SPIR-V that disassembles to its golden" {
     }
 }
 
+test "the samples emit SPIR-V that disassembles to their golden" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    try expectSame("samples", @embedFile("golden/samples.spvasm"), try golden.dumpSamples(arena.allocator()));
+}
+
 test "the synthetic lowering cases emit SPIR-V that disassembles to their golden" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();

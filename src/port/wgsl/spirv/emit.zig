@@ -24,6 +24,9 @@ const Value = value_mod.Value;
 pub const Options = struct {
     /// Write `OpName` and `OpMemberName` for functions, parameters, locals, globals, IO variables, structs and their members.
     debug_names: bool = true,
+    /// Emit every function, not only those an entry point reaches, and declare `Linkage` when the module has no entry point, so
+    /// that it stays valid. For the golden dumps, which show the code of modules without entry points.
+    every_function: bool = false,
 };
 
 /// A finished module.
@@ -87,6 +90,8 @@ const FnCtx = struct {
     f: *const ir.Function,
     vals: []Val,
     locals: []Id,
+    /// The spill variable of each spilled `access`, by instruction.
+    spills: []Id,
     params: []Id,
     body: Words = .empty,
 };
@@ -169,6 +174,7 @@ const Emitter = struct {
 
     fn run(e: *Emitter) Error!void {
         try e.b.capability(.Shader);
+        if (e.opts.every_function and e.m.entry_points.len == 0) try e.b.capability(.Linkage);
         try e.b.put(&e.b.memory_model, .MemoryModel, &.{ @backingInt(spec.AddressingModel.Logical), @backingInt(spec.MemoryModel.GLSL450) });
         try e.markReachable();
         for (e.m.functions, 0..) |_, fi| {
@@ -180,10 +186,11 @@ const Emitter = struct {
         for (e.m.entry_points) |*ep| try e.entryPoint(ep);
     }
 
-    /// The functions the entry points reach through calls. A callee's id is smaller than its caller's.
+    /// The functions the entry points reach through calls (every function with `every_function`). A callee's id is smaller than
+    /// its caller's.
     fn markReachable(e: *Emitter) Allocator.Error!void {
         e.reachable = try e.arena.alloc(bool, e.m.functions.len);
-        @memset(e.reachable, false);
+        @memset(e.reachable, e.opts.every_function);
         for (e.m.entry_points) |ep| e.reachable[ep.function] = true;
         var fi = e.m.functions.len;
         while (fi > 0) {
@@ -439,6 +446,7 @@ const Emitter = struct {
             .f = f,
             .vals = try e.arena.alloc(Val, f.insts.len),
             .locals = try e.arena.alloc(Id, f.locals.len),
+            .spills = try e.arena.alloc(Id, f.insts.len),
             .params = try e.arena.alloc(Id, f.params.len),
         };
         try e.b.put(&e.b.functions, .Function, &.{ result_ty, fid, 0, fn_ty });
@@ -454,6 +462,12 @@ const Emitter = struct {
             const ptr = try e.pointerTo(.Function, try e.tyId(l.type, .plain));
             try e.b.put(&e.b.functions, .Variable, &.{ ptr, id.*, @backingInt(spec.StorageClass.Function) });
             if (e.opts.debug_names) try e.b.name(id.*, l.name);
+        }
+        for (f.insts, c.spills) |in, *id| {
+            if (in.op != .access or !in.op.access.spill) continue;
+            id.* = e.b.newId();
+            const ptr = try e.pointerTo(.Function, try e.tyId(f.insts[in.op.access.base].type.?, .plain));
+            try e.b.put(&e.b.functions, .Variable, &.{ ptr, id.*, @backingInt(spec.StorageClass.Function) });
         }
         try e.block(&c, f.body);
         try e.b.functions.appendSlice(e.arena, c.body.items);
@@ -523,7 +537,8 @@ const Emitter = struct {
                 try e.chain(c, i, a.base, try e.constU32(a.index));
             },
             .access => |a| {
-                if (e.pool.get(c.f.insts[a.base].type.?) != .ptr or a.spill) return error.NotYetEmitted;
+                if (a.spill) return e.spill(c, i, a);
+                if (e.pool.get(c.f.insts[a.base].type.?) != .ptr) return error.NotYetEmitted;
                 try e.chain(c, i, a.base, c.vals[a.index].id);
             },
             .call => |call| {
@@ -557,6 +572,19 @@ const Emitter = struct {
             .discard,
             => return error.NotYetEmitted,
         }
+    }
+
+    /// A spilled `access` (instruction `i`): the base, as a plain value, is stored to its spill variable, and the element is
+    /// loaded through an `OpAccessChain` into it.
+    fn spill(e: *Emitter, c: *FnCtx, i: ir.InstId, a: ir.Access) Allocator.Error!void {
+        const variable = c.spills[i];
+        try e.b.put(&c.body, .Store, &.{ variable, try e.valueAs(c, a.base, .plain) });
+        const elem = try e.tyId(c.f.insts[i].type.?, .plain);
+        const ptr = e.b.newId();
+        try e.b.put(&c.body, .AccessChain, &.{ try e.pointerTo(.Function, elem), ptr, variable, c.vals[a.index].id });
+        const id = e.b.newId();
+        try e.b.put(&c.body, .Load, &.{ elem, id, ptr });
+        c.vals[i] = .{ .id = id };
     }
 
     /// `OpAccessChain` from pointer `base` by one index; the result is instruction `i`.
