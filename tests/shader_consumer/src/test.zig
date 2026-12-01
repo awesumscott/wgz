@@ -24,3 +24,14 @@ test "only the byte strings are shaders" {
     try std.testing.expect(!@hasDecl(shaders, "tile_size"));
     try std.testing.expect(!@hasDecl(shaders, "notAShader"));
 }
+
+test "each distinct set file gets its own module, however its path is named" {
+    const sets_shaders = @import("sets_shaders");
+    const sets_shaders_dep = @import("sets_shaders_dep");
+    const sets_other = @import("sets_other");
+    try std.testing.expect(!@hasDecl(sets_shaders, "hello"));
+    try std.testing.expectEqualStrings("@compute @workgroup_size(2) fn main() {}", sets_shaders.from_sets.wgsl);
+    try std.testing.expectEqualStrings("@compute @workgroup_size(2) fn main() {}", sets_shaders_dep.from_sets.wgsl);
+    try std.testing.expect(!@hasDecl(sets_other, "from_sets"));
+    try std.testing.expectEqualStrings("@compute @workgroup_size(3) fn main() {}", sets_other.other.wgsl);
+}

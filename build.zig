@@ -41,7 +41,7 @@ pub fn build(b: *std.Build) !void {
     const test_step = b.step("test", "Run unit and headless GPU tests on the build target");
     test_step.dependOn(&run_tests.step);
     const check_enums = try addTools(b, test_step);
-    addShaderStepTests(b, test_step, impl, shader_choice);
+    addShaderStepTests(b, test_step, optimize, impl, shader_choice);
     // naga is wgpu-native's compiler, so its oracle tool links wgpu-native whatever `-Dgpu-impl` says.
     try addWgsl(b, test_step, target, if (impl == .wgpu_native) m else try createWgz(b, target, optimize, ndk, .wgpu_native, validation, shader_choice));
 
@@ -326,29 +326,42 @@ var shader_configs: std.AutoArrayHashMapUnmanaged(*std.Build, ShaderConfig) = .e
 /// `std.fmt.comptimePrint` and `@embedFile` as in any Zig file; its import closure must build for the host (`std`, std-only files and
 /// `imports`, but not `wgz`). Other `pub` declarations are ignored.
 pub const ShaderSet = struct {
+    /// The set's Zig file.
     root: std.Build.LazyPath,
     /// Modules the set imports, built for the host.
     imports: []const std.Build.Module.Import = &.{},
 };
 
-/// The output directory of the shader dump of one set (see `src/build/shader_dump.zig`), shared by every module generated from it.
-const ShaderDump = struct { out: std.Build.LazyPath };
+/// The shader dump of one set in one format (see `src/build/shader_dump.zig`): its output directory, and the modules generated from
+/// it, one per `shader_abi` module (a compilation holding two modules with the same root file fails).
+const ShaderDump = struct {
+    out: std.Build.LazyPath,
+    modules: std.AutoArrayHashMapUnmanaged(*std.Build.Module, *std.Build.Module) = .empty,
+};
 
-var shader_dumps: std.StringArrayHashMapUnmanaged(ShaderDump) = .empty;
+var shader_dumps: std.StringArrayHashMapUnmanaged(*ShaderDump) = .empty;
 
-/// Runs the dump executable for `set` in `format`, once per distinct (set, format). `owner` is the builder the steps belong to
-/// (the consumer's) and `wgz_b` the one holding `src/build/shader_dump.zig`.
-fn shaderDump(owner: *std.Build, wgz_b: *std.Build, format: ShaderFormat, set: ShaderSet) ShaderDump {
+/// Writes what identifies the file `root` names: the build root of the package it is in and its path there, so that equal files are
+/// equal however they are named, and files that print alike (`LazyPath.format` drops the package) are not.
+fn writeRootIdentity(w: *std.Io.Writer, root: std.Build.LazyPath) std.Io.Writer.Error!void {
+    switch (root) {
+        .src_path => |p| try w.print("src|{f}|{s}", .{ p.owner.root, p.sub_path }),
+        .dependency => |d| try w.print("src|{f}|{s}", .{ d.dependency.builder.root, d.sub_path }),
+        .generated => |g| try w.print("generated|{d}|{d}|{s}", .{ @backingInt(g.index), g.up, g.sub_path }),
+        .cwd_relative => |p| try w.print("cwd|{s}", .{p}),
+        .relative => |r| try w.print("{t}|{s}", .{ r.base, r.sub_path }),
+    }
+}
+
+/// Runs the dump executable for `set` in `format`, once per distinct (owner, set file, imports, format). `owner` is the builder the
+/// steps belong to (the consumer's) and `wgz_b` the one holding `src/build/shader_dump.zig`.
+fn shaderDump(owner: *std.Build, wgz_b: *std.Build, format: ShaderFormat, set: ShaderSet) *ShaderDump {
     var key: std.Io.Writer.Allocating = .init(owner.allocator);
-    key.writer.print("{*}|{f}|{s}", .{ owner, set.root, @tagName(format) }) catch @panic("OOM");
+    key.writer.print("{*}|{s}|", .{ owner, @tagName(format) }) catch @panic("OOM");
+    writeRootIdentity(&key.writer, set.root) catch @panic("OOM");
     for (set.imports) |i| key.writer.print("|{s}={*}", .{ i.name, i.module }) catch @panic("OOM");
-    // A generated root's name is just "generated", which would make different sets look alike: those are never shared.
-    var scratch: ShaderDump = undefined;
-    const slot = if (set.root != .generated) found: {
-        const entry = shader_dumps.getOrPut(owner.allocator, key.written()) catch @panic("OOM");
-        if (entry.found_existing) return entry.value_ptr.*;
-        break :found entry.value_ptr;
-    } else &scratch;
+    const entry = shader_dumps.getOrPut(owner.allocator, key.written()) catch @panic("OOM");
+    if (entry.found_existing) return entry.value_ptr.*;
     const set_mod = owner.createModule(.{ .root_source_file = set.root, .target = owner.graph.host, .imports = set.imports });
     const exe = owner.addExecutable(.{
         .name = "shader_dump",
@@ -361,19 +374,24 @@ fn shaderDump(owner: *std.Build, wgz_b: *std.Build, format: ShaderFormat, set: S
     });
     const run = owner.addRunArtifact(exe);
     run.addArg(@tagName(format));
-    slot.* = .{ .out = run.addOutputDirectoryArg("shaders") };
-    return slot.*;
+    const dump = owner.allocator.create(ShaderDump) catch @panic("OOM");
+    dump.* = .{ .out = run.addOutputDirectoryArg("shaders") };
+    entry.value_ptr.* = dump;
+    return dump;
 }
 
-/// The module of `set`'s shaders in `cfg`'s format: one `pub const <name>: shader_abi.ShaderCode` per shader.
+/// The module of `set`'s shaders in `cfg`'s format: one `pub const <name>: shader_abi.ShaderCode` per shader. Equal requests get
+/// the same module.
 fn shaderSetModule(owner: *std.Build, wgz_b: *std.Build, cfg: ShaderConfig, set: ShaderSet) *std.Build.Module {
     const dump = shaderDump(owner, wgz_b, cfg.format, set);
-    return owner.createModule(.{
+    const entry = dump.modules.getOrPut(owner.allocator, cfg.abi) catch @panic("OOM");
+    if (!entry.found_existing) entry.value_ptr.* = owner.createModule(.{
         .root_source_file = dump.out.path(owner, "shaders.zig"),
         .target = cfg.abi.resolved_target,
         .optimize = cfg.abi.optimize,
         .imports = &.{.{ .name = "shader_abi", .module = cfg.abi }},
     });
+    return entry.value_ptr.*;
 }
 
 /// The module of `set`'s shaders, in the shader format of the wgz dependency `dep_name` built with `args` (pass the same `args` as for
@@ -836,9 +854,10 @@ fn addWgsl(b: *std.Build, test_step: *std.Build.Step, target: std.Build.Resolved
 }
 
 /// The shader build step's own tests: the dump tool's (on wgz's own set), and the fixture package `tests/shader_consumer`, which a
-/// nested `zig build test` builds exactly as an external dependent would (a path dependency on this checkout, one `shaderModule`
-/// call) with this build's `-Dgpu-impl` and `-Dshader-format`. The nested build reads files the cache cannot see, so it always runs.
-fn addShaderStepTests(b: *std.Build, test_step: *std.Build.Step, impl: GpuImpl, shader_choice: ShaderFormatChoice) void {
+/// nested `zig build test` builds exactly as an external dependent would (a path dependency on this checkout, `shaderModule` calls)
+/// with this build's `-Doptimize`, `-Dgpu-impl` and `-Dshader-format`. The nested build reads files the cache cannot see, so it
+/// always runs.
+fn addShaderStepTests(b: *std.Build, test_step: *std.Build.Step, optimize: std.lang.Optimize, impl: GpuImpl, shader_choice: ShaderFormatChoice) void {
     const set_mod = b.createModule(.{ .root_source_file = b.path("src/shaders.zig"), .target = b.graph.host });
     const dump_mod = hostTool(b, "src/build/shader_dump.zig", &.{.{ .name = "shader_set", .module = set_mod }});
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = dump_mod })).step);
@@ -846,6 +865,7 @@ fn addShaderStepTests(b: *std.Build, test_step: *std.Build.Step, impl: GpuImpl, 
     const nested = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "test" });
     nested.addArg("--cache-dir");
     nested.addDirectoryArg(std.Build.LazyPath.cache_root.path(b, "shader_consumer"));
+    nested.addArg(b.fmt("-Doptimize={t}", .{optimize}));
     nested.addArg(b.fmt("-Dgpu-impl={s}", .{@tagName(impl)}));
     nested.addArg(b.fmt("-Dshader-format={s}", .{@tagName(shader_choice)}));
     nested.setCwd(b.path("tests/shader_consumer"));

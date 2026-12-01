@@ -1,6 +1,7 @@
-//! A package that consumes wgz the way an external dependent does: a path dependency, one `shaderModule` call, and a test that
-//! checks what the generated module holds. wgz's own `zig build test` runs this build, so the helper cannot rot unseen.
-//! `-Dgpu-impl` and `-Dshader-format` are forwarded to wgz like any dependent does.
+//! A package that consumes wgz the way an external dependent does: a path dependency, `shaderModule` calls (its own set and sets in
+//! the `sets` package) and a test that checks what the generated modules hold. wgz's own `zig build test` runs this build, so the
+//! helper cannot rot unseen.
+//! `-Doptimize`, `-Dgpu-impl` and `-Dshader-format` are forwarded to wgz like any dependent does.
 const std = @import("std");
 const wgz_build = @import("wgz");
 
@@ -20,11 +21,23 @@ pub fn build(b: *std.Build) !void {
         .root = b.path("src/shaders.zig"),
         .imports = &.{.{ .name = "fragments", .module = fragments }},
     });
+    // Sets elsewhere: one at the same sub path in another package (its builder's `src_path`) and two through `dependency` paths, the
+    // first of which is the same file as the former. Each distinct file gets its own module.
+    const sets = b.dependency("sets", .{});
+    const sets_shaders = try wgz_build.shaderModule(b, "wgz", dep_args, .{ .root = sets.builder.path("src/shaders.zig") });
+    const sets_shaders_dep = try wgz_build.shaderModule(b, "wgz", dep_args, .{ .root = sets.path("src/shaders.zig") });
+    const sets_other = try wgz_build.shaderModule(b, "wgz", dep_args, .{ .root = sets.path("src/other.zig") });
     const tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/test.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{ .{ .name = "wgz", .module = wgz }, .{ .name = "shaders", .module = shaders } },
+        .imports = &.{
+            .{ .name = "wgz", .module = wgz },
+            .{ .name = "shaders", .module = shaders },
+            .{ .name = "sets_shaders", .module = sets_shaders },
+            .{ .name = "sets_shaders_dep", .module = sets_shaders_dep },
+            .{ .name = "sets_other", .module = sets_other },
+        },
     }) });
     b.step("test", "Check the generated shader module").dependOn(&b.addRunArtifact(tests).step);
 }
