@@ -850,7 +850,7 @@ fn addWgsl(b: *std.Build, test_step: *std.Build.Step, target: std.Build.Resolved
     b.step("wgsl-golden", "Rewrite the WGSL IR goldens (src/port/wgsl/golden/*.ir, cases/lower/*.ir); review the diff, then commit").dependOn(&run_golden.step);
 
     // The SPIR-V goldens, likewise.
-    const spirv_golden_exe = b.addExecutable(.{ .name = "spirv_golden", .root_module = hostTool(b, "tools/spirv_golden.zig", &.{wgsl_import}) });
+    const spirv_golden_exe = b.addExecutable(.{ .name = "spirv_golden", .root_module = hostTool(b, "tools/spirv_golden.zig", &.{ wgsl_import, .{ .name = "wgz_shader_texts", .module = shaderTextsModule(b) } }) });
     const run_spirv_golden = b.addRunArtifact(spirv_golden_exe);
     run_spirv_golden.setCwd(b.path("."));
     run_spirv_golden.has_side_effects = true;

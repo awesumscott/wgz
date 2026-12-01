@@ -1,10 +1,12 @@
 //! `spirv-golden`: rewrites the SPIR-V goldens (`zig build spirv-golden`, run from the repository root). The golden test compares
 //! against them and never writes; this explicit step is the only writer. Review the diff before committing it.
 //!
-//! It writes `src/port/wgsl/spirv/golden/<name>.spvasm` for each of wgz's own shader files (`wgsl.golden.sources`) and
+//! It writes `src/port/wgsl/spirv/golden/shaders.spvasm` for wgz's shader set (the composed texts of the shader build step,
+//! `wgz_shader_texts`), `<name>.spvasm` for each of the wasm-only shader files (`wgsl.golden.sources`),
 //! `lower_<name>.spvasm` for each synthetic lowering case, and `samples.spvasm` for the samples (`wgsl.spirv.samples`).
 const std = @import("std");
 const wgsl = @import("wgsl");
+const texts = @import("wgz_shader_texts");
 
 const golden_dir = "src/port/wgsl/spirv/golden";
 const lower_dir = "src/port/wgsl/cases/lower";
@@ -12,6 +14,15 @@ const lower_dir = "src/port/wgsl/cases/lower";
 fn writeAll(gpa: std.mem.Allocator, io: std.Io, w: *std.Io.Writer) !void {
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, golden_dir);
+    {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        var named: [texts.all.len]wgsl.golden.Named = undefined;
+        for (texts.all, &named) |t, *n| n.* = .{ .name = t.name, .text = t.text };
+        const path = golden_dir ++ "/shaders.spvasm";
+        try cwd.writeFile(io, .{ .sub_path = path, .data = try wgsl.spirv.golden.dumpNamed(arena.allocator(), &named) });
+        try w.print("{s}: {d} shaders\n", .{ path, named.len });
+    }
     for (wgsl.golden.sources) |s| {
         var arena: std.heap.ArenaAllocator = .init(gpa);
         defer arena.deinit();

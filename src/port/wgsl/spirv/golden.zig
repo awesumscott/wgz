@@ -44,6 +44,16 @@ pub fn dumpAll(gpa: Allocator, shaders: []const []const u8) ![]u8 {
     return out.toOwnedSlice();
 }
 
+/// The dump of every shader of a shader set, each under a `=== shader <name> ===` line: the text of `golden/shaders.spvasm`.
+pub fn dumpNamed(gpa: Allocator, shaders: []const wgsl.golden.Named) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    for (shaders) |s| {
+        try out.writer.print("=== shader {s} ===\n", .{s.name});
+        try dump(gpa, &out.writer, s.name, s.text);
+    }
+    return out.toOwnedSlice();
+}
+
 /// The dump of every sample, each under a `=== <name> ===` line: the text of `golden/samples.spvasm`.
 pub fn dumpSamples(gpa: Allocator) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(gpa);
