@@ -74,16 +74,6 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   Slice c2 of docs/design/vulkan-backend.md.
 
-- [c] `01M6SABBY` (seq 9) Vulkan slice d: surfaces and present (Win32, Android), frame_loop pacing (docs/design/zig-webgpu-port.md#Why) (docs/design/vulkan-backend.md)
-
-  <details><summary>Covers the surface tests and the frame_loop Win32 tests under…</summary>
-
-  Covers the surface tests and the frame_loop Win32 tests under test-windows on the real GPU, and the Win32 demo running on the port. Present mode, swapchain image count and acquire behaviour picked for frame_loop's dirty-gated loop.
-
-  2026-11-06: slice d of docs/design/vulkan-backend.md; needs no shaders. FIFO with 2 images, acquire bounded at 100 ms, hidden window -> Timeout.
-
-  </details>
-
 - [ ] `01M6SD3FJ` (seq 9) Vulkan slice c3: depth, stencil, MSAA (docs/design/vulkan-backend.md)
 
   Slice c3 of docs/design/vulkan-backend.md.
@@ -134,14 +124,6 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [s] `01M6SG0VY` (seq 13) Coverage run measures the port (src/port) too, not only the default-impl test exe
-
-  <details><summary>Since slice a1 the port is real code, but tools/coverage.sh runs kcov…</summary>
-
-  Since slice a1 the port is real code, but tools/coverage.sh runs kcov on the default (wgpu-native) test exe, so src/port is listed as unmeasured; a1's author measured it once by hand (100% bar panic and log paths). Add the port-unit exe (and ideally the port-mode wgz suite) to the coverage run and baseline, so CLAUDE.md's rule (unreachable branches deleted or made reachable, never excluded) applies to the port as it grows.
-
-  </details>
-
 - [?] `01M6VW9X8` (seq 40) May wgz's dev build run SPIRV-Tools' upstream python3 table generators to build spirv-val from source, or must they be ported to Zig?
 
   <details><summary>Only wgz's own dev steps (not consumers' builds) would need python3.…</summary>
@@ -158,14 +140,6 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [c] `01M6VW95H` (seq 42) Emitter slice 2: binary builder, module skeleton, types/layout/constants/globals/decorations, memory ops, calls, entry-point wrappers (docs/design/spirv-emitter.md#Slices)
-
-  <details><summary>Slice 2 of docs/design/spirv-emitter.md. Validates through…</summary>
-
-  Slice 2 of docs/design/spirv-emitter.md. Validates through wgpu-native's naga SPIR-V front end until slice 1 provides spirv-val (the doc's fallback); adds spirv-val checks once slice 1 lands.
-
-  </details>
-
 - [ ] `01M6VW9AZ` (seq 43) Emitter slice 3: expressions, GLSL.std.450, spills, and the three-oracle execution harness (cases/exec) (docs/design/spirv-emitter.md#Slices)
 
   Slice 3 of docs/design/spirv-emitter.md.
@@ -177,14 +151,6 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 - [ ] `01M6VW9FT` (seq 45) Emitter slice 5: textures (image types, format table, texture ops, capabilities) (docs/design/spirv-emitter.md#Slices)
 
   Slice 5 of docs/design/spirv-emitter.md.
-
-- [c] `01M6VW9B1` (seq 46) Emitter slice 6: shader sets, gpu.ShaderModuleDescriptor.code, wgz's own shaders migrated (WGSL format, behaviour unchanged) (docs/design/spirv-emitter.md#Build helper)
-
-  <details><summary>Slice 6 of docs/design/spirv-emitter.md; independent of the emitter…</summary>
-
-  Slice 6 of docs/design/spirv-emitter.md; independent of the emitter slices. Breaks consumers' descriptor use (.wgsl → .code): A2 and guitar-tutor each need the small change the doc describes, made in their own repos.
-
-  </details>
 
 - [ ] `01M6VW9K9` (seq 47) Emitter slice 7: SPIR-V format — reflection, shader_abi.zig, wgsl_compile step, createShaderModule SPIR-V branch, -Dshader-format=spirv, spirv-native-test (docs/design/spirv-emitter.md#Slices)
 
