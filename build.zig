@@ -142,13 +142,13 @@ pub fn build(b: *std.Build) !void {
     }
 }
 
-/// The test exe for `m`. A port build gets `src/port/test_runner.zig`, which skips the tests `src/port/skips.zig` lists and
-/// names any other test that reaches an unimplemented port function, instead of letting the first one panic the whole run.
 /// `src/port/test_runner.zig` as a test runner.
 fn portRunner(b: *std.Build) std.Build.Step.Compile.TestRunner {
     return .{ .path = b.path("src/port/test_runner.zig"), .mode = .simple };
 }
 
+/// The test exe for `m`. A port build gets `src/port/test_runner.zig`, which skips the tests `src/port/skips.zig` lists and
+/// names any other test that reaches an unimplemented port function, instead of letting the first one panic the whole run.
 fn testExe(b: *std.Build, m: *std.Build.Module, impl: GpuImpl) *std.Build.Step.Compile {
     return b.addTest(.{
         .root_module = m,

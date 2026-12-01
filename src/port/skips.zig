@@ -80,6 +80,18 @@ pub fn expectedPanic(test_name: []const u8) ?[]const u8 {
     return if (end == 0) null else rest[0..end];
 }
 
+/// Whether `stderr` has a panic line whose message starts with `msg`: `panic: ` at the start of a line (a single-threaded
+/// build) or after a thread prefix (`thread <id> panic: `). Only panic lines count, since a stack trace names the test and so holds the message too.
+pub fn diedWith(stderr: []const u8, msg: []const u8) bool {
+    const marker = "panic: ";
+    var lines = std.mem.splitScalar(u8, stderr, '\n');
+    while (lines.next()) |line| {
+        const at = if (std.mem.startsWith(u8, line, marker)) 0 else (std.mem.find(u8, line, " " ++ marker) orelse continue) + 1;
+        if (std.mem.startsWith(u8, line[at + marker.len ..], msg)) return true;
+    }
+    return false;
+}
+
 /// Every test the port cannot run yet.
 pub const entries: []const Entry = &.{
     .{ .name = "gpu_tests.test.render a triangle to a texture and read pixels back", .reason = slice_c2 },
@@ -176,4 +188,13 @@ test "expectedPanic reads the message out of a panics test name" {
     try std.testing.expect(expectedPanic("panic_tests.test.a plain test") == null);
     try std.testing.expect(expectedPanic("a.test.panics \"unterminated") == null);
     try std.testing.expect(expectedPanic("a.test.panics \"\": empty message") == null);
+}
+
+test "diedWith finds the panic line, with or without a thread prefix" {
+    try std.testing.expect(diedWith("thread 42 panic: wgz port: x: handle is null\n???:?:?: 0x0 in f\n", "wgz port: x: handle"));
+    try std.testing.expect(diedWith("panic: wgz port: x: handle is null\n", "wgz port: x: handle")); // a single-threaded build
+    try std.testing.expect(!diedWith("thread 42 panic: index out of bounds\n", "wgz port: x"));
+    // A stack frame names the test, whose name holds the message; that is not a panic line.
+    try std.testing.expect(!diedWith("in panic_tests.test.panics \"wgz port: x\": y\n", "wgz port: x"));
+    try std.testing.expect(!diedWith("", "wgz port: x"));
 }
