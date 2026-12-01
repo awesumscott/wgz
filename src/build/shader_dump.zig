@@ -32,8 +32,17 @@ fn isText(comptime T: type) bool {
     };
 }
 
+/// The first two of `list` that are equal ignoring case, which would be one file on a case-insensitive file system (Windows).
+fn caseClash(comptime list: []const []const u8) ?[2][]const u8 {
+    comptime {
+        for (list, 0..) |a, i| for (list[0..i]) |b| if (std.ascii.eqlIgnoreCase(a, b)) return .{ b, a };
+        return null;
+    }
+}
+
 /// The names of `set`'s shaders, in declaration order: its `pub` declarations of byte-string type. Other declarations (constants the
-/// Zig side shares, functions) are ignored. Names become file names, so they are limited to letters, digits and `_`.
+/// Zig side shares, functions) are ignored. Names become file names, so they are limited to letters, digits and `_`, and may not
+/// differ only in case.
 fn names(comptime set: type) []const []const u8 {
     comptime {
         var out: []const []const u8 = &.{};
@@ -42,6 +51,7 @@ fn names(comptime set: type) []const []const u8 {
             for (n) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '_') @compileError("shader name '" ++ n ++ "' is not a plain identifier");
             out = out ++ &[_][]const u8{n};
         }
+        if (caseClash(out)) |c| @compileError("shader names '" ++ c[0] ++ "' and '" ++ c[1] ++ "' differ only in case, so their files would collide on a case-insensitive file system");
         return out;
     }
 }
@@ -132,6 +142,13 @@ test "names lists the pub byte-string declarations in declaration order" {
     try std.testing.expectEqualStrings("composed", got[1]);
     try std.testing.expectEqualStrings("x_1", got[2]);
     _ = fixture.private_text;
+}
+
+test "caseClash finds names that differ only in case, which would be one file on a case-insensitive file system" {
+    try std.testing.expectEqual(@as(?[2][]const u8, null), comptime caseClash(&.{ "a", "b", "a_1" }));
+    const clash = comptime caseClash(&.{ "blit", "Fill", "fill" }).?;
+    try std.testing.expectEqualStrings("Fill", clash[0]);
+    try std.testing.expectEqualStrings("fill", clash[1]);
 }
 
 test "the manifest, the texts module and the wgsl shaders module" {
