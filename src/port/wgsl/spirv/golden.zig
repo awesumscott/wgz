@@ -11,6 +11,7 @@ const wgsl = @import("../wgsl.zig");
 const dis = @import("dis.zig");
 const emit = @import("emit.zig");
 const check = @import("check.zig");
+const reader = @import("reader.zig");
 const samples = @import("samples.zig");
 
 const Allocator = std.mem.Allocator;
@@ -29,10 +30,7 @@ fn dumpWith(gpa: Allocator, w: *std.Io.Writer, name: []const u8, text: []const u
     var module = result.module orelse return result.render(w, .{ .path = name, .text = text });
     if (unclamp) samples.unclamp(&module);
     const out = emit.emit(arena.allocator(), &module, .{ .every_function = true }) catch |e| return if (e == error.NotYetEmitted) w.writeAll("; not yet emitted\n") else e;
-    if (try check.memoryOf(arena.allocator(), out.words)) |why| {
-        std.debug.print("{s}: {s}\n", .{ name, why });
-        return error.BadModule;
-    }
+    try check.expectMemory(arena.allocator(), name, try reader.decode(arena.allocator(), out.words));
     try dis.print(w, out.words);
 }
 

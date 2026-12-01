@@ -73,16 +73,8 @@ fn emitWith(arena: std.mem.Allocator, text: []const u8, opts: spirv.Options) !Em
     try std.testing.expect((try wgsl.ir_verify.verify(arena, &module)) == null);
     const out = try spirv.emit(arena, &module, opts);
     const insts = try reader.decode(arena, out.words);
-    try expectMemoryTyped(arena, insts);
+    try spirv.check.expectMemory(arena, "t.wgsl", insts);
     return .{ .words = out.words, .insts = insts };
-}
-
-/// Fails, naming the instruction, unless `check.memory` passes `insts`.
-fn expectMemoryTyped(arena: std.mem.Allocator, insts: []const Inst) !void {
-    if (try spirv.check.memory(arena, insts)) |why| {
-        std.debug.print("{s}\n", .{why});
-        return error.TestUnexpectedResult;
-    }
 }
 
 /// `text` compiled, verified, put through `samples.unclamp` and emitted.
@@ -93,7 +85,7 @@ fn emitUnclamped(arena: std.mem.Allocator, text: []const u8) !Emitted {
     spirv.samples.unclamp(&module);
     const out = try spirv.emit(arena, &module, .{});
     const insts = try reader.decode(arena, out.words);
-    try expectMemoryTyped(arena, insts);
+    try spirv.check.expectMemory(arena, "t.wgsl", insts);
     return .{ .words = out.words, .insts = insts };
 }
 

@@ -91,6 +91,13 @@ pub fn memoryOf(gpa: Allocator, words: []const u32) (reader.Error || Allocator.E
     return memory(gpa, try reader.decode(gpa, words));
 }
 
+/// Fails with `error.BadModule`, printing `name` and why, unless `memory` passes `insts`.
+pub fn expectMemory(gpa: Allocator, name: []const u8, insts: []const Inst) (Allocator.Error || error{BadModule})!void {
+    const why = (try memory(gpa, insts)) orelse return;
+    std.debug.print("{s}: {s}\n", .{ name, why });
+    return error.BadModule;
+}
+
 const testing = std.testing;
 
 /// The types and values the tests' modules share: %1 u32, %2 struct { u32, %3 }, %3 runtime array of u32, %4 vec2 u32,
@@ -164,10 +171,7 @@ test "each disagreement is named" {
     };
     for (cases) |c| {
         const why = (try verdict(a, c.body)) orelse return error.TestUnexpectedResult;
-        if (std.mem.indexOf(u8, why, c.says) == null) {
-            std.debug.print("expected \"{s}\" in \"{s}\"\n", .{ c.says, why });
-            return error.TestUnexpectedResult;
-        }
+        try testing.expect(std.mem.indexOf(u8, why, c.says) != null);
     }
 }
 
@@ -182,6 +186,10 @@ test "the matrix and array parts of a chain" {
     try b.put(&b.globals, .TypePointer, &.{ 30, private, 6 });
     try b.put(&b.globals, .Variable, &.{ 30, 31, private });
     try b.put(&b.functions, .AccessChain, &.{ 8, 32, 31, 10, 10, 11 }); // array element, matrix column, vector component
-    try testing.expectEqual(@as(?[]const u8, null), try memoryOf(arena.allocator(), try b.finish()));
+    const insts = try reader.decode(arena.allocator(), try b.finish());
+    try expectMemory(arena.allocator(), "matrix", insts);
     try testing.expectError(error.BadHeader, memoryOf(arena.allocator(), &.{1}));
+    const load_of_constant: Inst = .{ .op = .Load, .operands = &.{ 1, 33, 10 } };
+    const bad = try std.mem.concat(arena.allocator(), Inst, &.{ insts, &.{load_of_constant} });
+    try testing.expectError(error.BadModule, expectMemory(arena.allocator(), "a load of a constant", bad));
 }
