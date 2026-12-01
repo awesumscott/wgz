@@ -1,10 +1,10 @@
 {
 	"coverage": {
 		"percent": 99.37,
-		"covered": 15732,
-		"total": 15832,
+		"covered": 15888,
+		"total": 15988,
 		"tests": {
-			"passed": 927,
+			"passed": 941,
 			"skipped": 29,
 			"failed": 0
 		},
@@ -56,10 +56,12 @@
 			"port/wgsl/resolve.zig": 100.0,
 			"port/wgsl/source.zig": 100.0,
 			"port/wgsl/spirv/builder.zig": 100.0,
+			"port/wgsl/spirv/check.zig": 100.0,
 			"port/wgsl/spirv/dis.zig": 100.0,
 			"port/wgsl/spirv/emit.zig": 100.0,
 			"port/wgsl/spirv/golden.zig": 100.0,
 			"port/wgsl/spirv/reader.zig": 100.0,
+			"port/wgsl/spirv/samples.zig": 100.0,
 			"port/wgsl/spirv/spec.zig": 100.0,
 			"port/wgsl/spirv/spirv.zig": 100.0,
 			"port/wgsl/templates.zig": 100.0,
