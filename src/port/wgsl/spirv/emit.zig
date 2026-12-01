@@ -251,9 +251,9 @@ const Emitter = struct {
         return if (l == .block and e.pool.get(t) == .array) .explicit else l;
     }
 
-    /// The SPIR-V type of IR type `t` in layout `layout`. A pointer type is a pointer to its store type in that layout.
+    /// The SPIR-V type of IR type `t` in layout `layout`. A pointer type is a pointer to its store type in that layout (the
+    /// pointer itself has none, so `layout` is the pointee's).
     fn tyId(e: *Emitter, t: TypeId, layout: Layout) Allocator.Error!Id {
-        const l = e.norm(t, layout);
         switch (e.pool.get(t)) {
             .bool => return e.typeInst(.TypeBool, &.{}),
             .i32, .abstract_int => return e.typeInst(.TypeInt, &.{ 32, 1 }),
@@ -277,8 +277,9 @@ const Emitter = struct {
                 const channel: TypeId = if (std.mem.endsWith(u8, name, "uint")) .u32 else if (std.mem.endsWith(u8, name, "sint")) .i32 else .f32;
                 return e.typeInst(.TypeImage, &.{ try e.tyId(channel, .plain), @backingInt(spec.Dim.@"2D"), 0, 0, 0, 2, @backingInt(format.image) });
             },
-            .ptr, .ref => |p| return e.pointerTo(storageClass(p.space), try e.tyId(p.store, l)),
+            .ptr, .ref => |p| return e.pointerTo(storageClass(p.space), try e.tyId(p.store, layout)),
             .array, .@"struct" => {
+                const l = e.norm(t, layout);
                 if (e.ir_types.get(.{ .t = t, .l = l })) |id| return id;
                 const id = if (e.pool.get(t) == .array) try e.arrayType(e.pool.get(t).array.elem, e.pool.get(t).array.count, l) else try e.structType(t, l);
                 try e.ir_types.put(e.arena, .{ .t = t, .l = l }, id);
@@ -561,7 +562,7 @@ const Emitter = struct {
     /// `OpAccessChain` from pointer `base` by one index; the result is instruction `i`.
     fn chain(e: *Emitter, c: *FnCtx, i: ir.InstId, base: ir.InstId, index: Id) Allocator.Error!void {
         const p = c.vals[base];
-        const layout = e.norm(c.f.insts[i].type.?, childLayout(p.layout));
+        const layout = e.norm(e.pool.get(c.f.insts[i].type.?).ptr.store, childLayout(p.layout));
         const id = e.b.newId();
         try e.b.put(&c.body, .AccessChain, &.{ try e.tyId(c.f.insts[i].type.?, layout), id, p.id, index });
         c.vals[i] = .{ .id = id, .layout = layout };

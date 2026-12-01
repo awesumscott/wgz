@@ -72,7 +72,17 @@ fn emitWith(arena: std.mem.Allocator, text: []const u8, opts: spirv.Options) !Em
     };
     try std.testing.expect((try wgsl.ir_verify.verify(arena, &module)) == null);
     const out = try spirv.emit(arena, &module, opts);
-    return .{ .words = out.words, .insts = try reader.decode(arena, out.words) };
+    const insts = try reader.decode(arena, out.words);
+    try expectMemoryTyped(arena, insts);
+    return .{ .words = out.words, .insts = insts };
+}
+
+/// Fails, naming the instruction, unless `check.memory` passes `insts`.
+fn expectMemoryTyped(arena: std.mem.Allocator, insts: []const Inst) !void {
+    if (try spirv.check.memory(arena, insts)) |why| {
+        std.debug.print("{s}\n", .{why});
+        return error.TestUnexpectedResult;
+    }
 }
 
 fn emitText(arena: std.mem.Allocator, text: []const u8) !Emitted {
@@ -147,6 +157,8 @@ test "a buffer that is not a struct is wrapped in a block struct, reached by an 
         \\@group(0) @binding(0) var<storage, read_write> buf: array<u32>;
         \\@compute @workgroup_size(1) fn main() { buf[1] = 7u; }
     );
+    // One runtime array, the explicit one: the access chains point at the wrapper's member, not at a plain copy.
+    try std.testing.expectEqual(@as(usize, 1), reader.count(e.insts, .TypeRuntimeArray));
     const runtime = e.insts[
         blk: {
             for (e.insts, 0..) |i, k| if (i.op == .TypeRuntimeArray) break :blk k;
@@ -472,4 +484,28 @@ test "a dynamic index into a runtime array is one access chain" {
     // &buf, &buf[i], &buf[i].y
     try std.testing.expectEqual(@as(usize, 3), reader.count(e.insts, .AccessChain));
     try std.testing.expectEqual(@as(usize, 1), reader.count(e.insts, .Store));
+}
+
+test "loads and stores through buffer pointers keep the buffer's layout and convert where they meet a plain variable" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const u = try emitText(arena.allocator(),
+        \\@group(0) @binding(0) var<uniform> u: array<vec4f, 2>;
+        \\@compute @workgroup_size(1) fn main() { var x = u; }
+    );
+    // The load reads the explicit array through the wrapper's member; the local takes a plain copy built from its two elements.
+    try std.testing.expectEqual(@as(usize, 2), reader.count(u.insts, .TypeArray));
+    try std.testing.expectEqual(@as(usize, 2), reader.count(u.insts, .CompositeExtract));
+    try std.testing.expectEqual(@as(usize, 1), reader.count(u.insts, .CompositeConstruct));
+    const s = try emitText(arena.allocator(),
+        \\struct S { x: array<array<f32, 2>> }
+        \\@group(0) @binding(0) var<storage, read_write> b: S;
+        \\@compute @workgroup_size(1) fn main(@builtin(local_invocation_index) i: u32) { var l = b.x[i]; b.x[1] = l; b.x[0] = b.x[i]; }
+    );
+    // One runtime array, the explicit one; the nested array exists explicit (in the buffer) and plain (the local).
+    try std.testing.expectEqual(@as(usize, 1), reader.count(s.insts, .TypeRuntimeArray));
+    try std.testing.expectEqual(@as(usize, 2), reader.count(s.insts, .TypeArray));
+    // l = b.x[i] converts explicit to plain, b.x[1] = l plain to explicit; b.x[0] = b.x[i] stays explicit.
+    try std.testing.expectEqual(@as(usize, 4), reader.count(s.insts, .CompositeExtract));
+    try std.testing.expectEqual(@as(usize, 2), reader.count(s.insts, .CompositeConstruct));
 }

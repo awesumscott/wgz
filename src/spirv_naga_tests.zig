@@ -23,6 +23,8 @@ const c = gpu.c;
 /// Every uncaptured device error since the last reset, one per line.
 const Errors = struct {
     text: std.ArrayList(u8) = .empty,
+    /// What `Rig.check` allocates, freed with the rig.
+    scratch: std.heap.ArenaAllocator = .init(std.testing.allocator),
 
     fn onError(kind: gpu.ErrorType, message: []const u8, ctx: ?*anyopaque) void {
         _ = kind;
@@ -51,6 +53,7 @@ const Rig = struct {
         rig.adapter.deinit();
         rig.instance.deinit();
         rig.errors.text.deinit(std.testing.allocator);
+        rig.errors.scratch.deinit();
     }
 
     /// Creates a shader module from `words`; the text naga reported when it refuses them, null when it accepts.
@@ -69,8 +72,10 @@ const Rig = struct {
         return if (rig.errors.text.items.len != 0) rig.errors.text.items else "createShaderModule failed";
     }
 
-    /// The verdicts on `words`. Slice 1 adds spirv-val's here (`spirv_tools.validate(words)`).
+    /// The verdicts on `words`: `spirv.check.memory` first, because naga rebuilds types from the operands and accepts result types
+    /// that disagree with them, then naga's. Slice 1 adds spirv-val's here (`spirv_tools.validate(words)`).
     fn check(rig: *Rig, words: []const u32) ?[]const u8 {
+        if (spirv.check.memoryOf(rig.errors.scratch.allocator(), words) catch |e| @errorName(e)) |why| return why;
         return rig.createModule(words);
     }
 };
@@ -160,7 +165,7 @@ fn one(rig: *Rig, tally: *Tally, phase: []const u8, name: []const u8, text: []co
         return;
     }
     if (refusal) |why| {
-        std.debug.print("{s}: naga refuses the SPIR-V: {s}\n", .{ label, why });
+        std.debug.print("{s}: the SPIR-V is refused: {s}\n", .{ label, why });
         tally.failed += 1;
         return;
     }
@@ -243,7 +248,7 @@ test "naga accepts the SPIR-V of programs that exercise layouts, handles, consta
         };
         const out = try spirv.emit(arena.allocator(), &module, .{});
         if (rig.check(out.words)) |why| {
-            std.debug.print("{s}: naga refuses the SPIR-V: {s}\n", .{ sample.name, why });
+            std.debug.print("{s}: the SPIR-V is refused: {s}\n", .{ sample.name, why });
             failed += 1;
         }
     }

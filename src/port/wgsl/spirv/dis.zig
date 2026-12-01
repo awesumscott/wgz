@@ -187,6 +187,12 @@ fn imageOperands(w: *std.Io.Writer, v: u32) std.Io.Writer.Error!void {
     }
 }
 
+/// The result type of `inst`, its first operand; null for an instruction without one.
+pub fn resultType(inst: reader.Inst) ?u32 {
+    const shape = shape_of[@backingInt(inst.op)].?;
+    return if (shape.len > 0 and shape[0] == 't') inst.operands[0] else null;
+}
+
 /// Writes the disassembly of `words`, which must be a well-formed module (as `reader.Reader` accepts it).
 pub fn print(w: *std.Io.Writer, words: []const u32) (reader.Error || std.Io.Writer.Error)!void {
     var r: reader.Reader = try .init(words);
