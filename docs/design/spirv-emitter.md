@@ -88,7 +88,7 @@ One wrapper per entry point: `void()`, named in `OpEntryPoint` by the WGSL name 
 - The wrapper loads every Input variable, builds each struct parameter with `OpCompositeConstruct` from its members in member order (`Io.member`), calls the WGSL function, takes the result apart with `OpCompositeExtract`, and stores each Output variable.
 - A location variable gets `Location n`. Vertex outputs and fragment inputs also get their interpolation decorations: `linear` is `NoPerspective`, `flat` is `Flat`, `centroid` sampling is `Centroid` and `sample` sampling is `Sample`, while `perspective` and `center` add nothing. Vertex inputs and fragment outputs get none, as Vulkan requires (VUID 06201/06202).
 - `@invariant` is `Invariant` on a vertex output, and is dropped on a fragment input.
-- Integer fragment inputs get `Flat`. The front end guarantees `flat` for locations; the emitter adds it to the integer builtins `sample_index` and `sample_mask`, as Tint does, unless spirv-val refuses it (slice 2 settles this with a case).
+- Integer fragment inputs get `Flat`. The front end guarantees `flat` for locations; the emitter adds it to the integer builtins `sample_index` and `sample_mask`, as Tint does, unless spirv-val refuses it (open until spirv-val runs, see slice 2's notes).
 
 | WGSL builtin | Stage, direction | SPIR-V | Notes |
 |---|---|---|---|
@@ -421,6 +421,9 @@ Each slice lands with its tests written first, and with `zig build test`, `test 
    - entry-point wrappers with all builtins, interpolation, `Invariant`, `sample_mask` and struct flattening; execution modes; the capabilities these need.
    - Also `spirv_naga_tests.zig`.
    - As built: the handle globals and their image types (slice 5 has only the instructions left), `dis.zig` and the goldens (the fallback above), and `NotYetEmitted` for every operation outside the list. Of the accept cases, 131 modules emit and pass naga, 41 stop at `NotYetEmitted`, 5 are excluded for `discard` and 1 is a listed naga refusal (the numbers are printed by the test).
+     - Spills are emitted, but every verified spill takes a `min` clamp (slice 3), so no case reaches them yet. Their unit test and the spill sample (`spirv/samples.zig`, which also feeds the naga runner and `golden/samples.spvasm`) drop the clamp with `samples.unclamp` before emitting.
+     - `check.zig` checks every `OpAccessChain`, `OpLoad` and `OpStore` type against its operands, over every module the unit tests, the goldens and the naga runner emit: naga rebuilds types from the operands and accepted pointers to the wrong layout of a type.
+     - Whether `Flat` belongs on the `SampleId` and `SampleMask` inputs stays open until spirv-val runs over the output (slice 1). Meanwhile the emitter adds it, as Tint does, and naga accepts it on `SampleId` (its `SampleMask` refusal is the listed one).
    - Unit tests (via `reader.zig`):
      - a struct used both as a uniform root and as a function value yields a `block` and a `plain` struct;
      - `Offset` and `MatrixStride 8` on a `mat2x2` member;
