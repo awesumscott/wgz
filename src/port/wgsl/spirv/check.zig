@@ -3,8 +3,10 @@
 //! object has the pointee's type; every `OpCompositeExtract` result type is the part its indexes select; every
 //! `OpCompositeConstruct` constituent is the member, element or column its position calls for (for a vector, components of its
 //! component type adding up to its size); and the operands of the componentwise instructions (arithmetic, bitwise and logical
-//! operators, `OpSelect`'s objects, the `GLSL.std.450` functions but `Length`) have the result type. Types are compared by id,
-//! as SPIR-V requires.
+//! operators, `OpSelect`'s objects, the `GLSL.std.450` functions but `Length`) have the result type. Comparisons take operands
+//! of one type and give bools of their width; conversions keep the component count; a shuffle's result has its vectors'
+//! component type and one component per index; a dot product gives their component type; and the matrix products' operands and
+//! results have the shapes the products call for. Types are compared by id, as SPIR-V requires.
 //!
 //! naga's SPIR-V front end rebuilds types from the operands and so accepts a result type that disagrees with them; this check
 //! runs over every module the emitter's unit tests, the goldens and the naga runner emit until spirv-val joins them (slice 1).
@@ -95,6 +97,122 @@ const Module = struct {
         }
         return null;
     }
+
+    const Vec = struct { comp: u32, n: u32 };
+    const Mat = struct { col: u32, cols: u32 };
+
+    /// The type of value `id`, 0 when it has none.
+    fn typeOf(m: *const Module, id: u32) u32 {
+        return m.types.get(id) orelse 0;
+    }
+
+    /// The component type and count of `ty`: a vector's, or a scalar as one component.
+    fn vecOf(m: *const Module, ty: u32) Vec {
+        const d = m.defs.get(ty) orelse return .{ .comp = ty, .n = 1 };
+        return if (d.op == .TypeVector) .{ .comp = d.operands[1], .n = d.operands[2] } else .{ .comp = ty, .n = 1 };
+    }
+
+    /// The column type and count of matrix type `ty`; null when it is not one.
+    fn matOf(m: *const Module, ty: u32) ?Mat {
+        const d = m.defs.get(ty) orelse return null;
+        return if (d.op == .TypeMatrix) .{ .col = d.operands[1], .cols = d.operands[2] } else null;
+    }
+
+    fn isBool(m: *const Module, ty: u32) bool {
+        const d = m.defs.get(ty) orelse return false;
+        return d.op == .TypeBool;
+    }
+
+    /// `Op<name> %<result>: ` and the formatted rest.
+    fn say(gpa: Allocator, i: Inst, comptime fmt: []const u8, args: anytype) Allocator.Error![]const u8 {
+        const head = try std.fmt.allocPrint(gpa, "Op{s} %{d}: ", .{ @tagName(i.op), i.operands[1] });
+        return std.mem.concat(gpa, u8, &.{ head, try std.fmt.allocPrint(gpa, fmt, args) });
+    }
+
+    const MatOrWhy = union(enum) { mat: Mat, why: []const u8 };
+
+    /// The matrix type of operand `id` of `i`, or why it has none.
+    fn matrix(m: *const Module, gpa: Allocator, i: Inst, id: u32) Allocator.Error!MatOrWhy {
+        if (m.matOf(m.typeOf(id))) |mt| return .{ .mat = mt };
+        return .{ .why = try say(gpa, i, "operand %{d} is not a matrix", .{id}) };
+    }
+
+    /// Checks the shapes of a comparison, conversion, shuffle, dot product or matrix product `i`.
+    fn shapes(m: *const Module, gpa: Allocator, i: Inst) Allocator.Error!?[]const u8 {
+        const result = i.operands[0];
+        const ops = i.operands[2..];
+        switch (i.op) {
+            .ConvertFToU, .ConvertFToS, .ConvertSToF, .ConvertUToF, .Bitcast => {
+                const r = m.vecOf(result).n;
+                const o = m.vecOf(m.typeOf(ops[0])).n;
+                if (r != o) return try say(gpa, i, "the result type %{d} has {d} components, the operand {d}", .{ result, r, o });
+            },
+            .VectorShuffle => {
+                const a = m.vecOf(m.typeOf(ops[0]));
+                const b = m.vecOf(m.typeOf(ops[1]));
+                if (b.comp != a.comp) return try say(gpa, i, "operand %{d} has components of %{d}, not %{d}", .{ ops[1], b.comp, a.comp });
+                const r = m.vecOf(result);
+                if (r.comp != a.comp or r.n != ops.len - 2) return try say(gpa, i, "the result type %{d} is not {d} components of %{d}", .{ result, ops.len - 2, a.comp });
+            },
+            .Dot => {
+                const t = m.typeOf(ops[0]);
+                if (try m.same(gpa, i, ops[1..2], t)) |why| return why;
+                if (result != m.vecOf(t).comp) return try say(gpa, i, "the result type %{d} is not %{d}", .{ result, m.vecOf(t).comp });
+            },
+            .MatrixTimesScalar => {
+                if (try m.same(gpa, i, ops[0..1], result)) |why| return why;
+                const a = switch (try m.matrix(gpa, i, ops[0])) {
+                    .mat => |mt| mt,
+                    .why => |why| return why,
+                };
+                if (try m.same(gpa, i, ops[1..2], m.vecOf(a.col).comp)) |why| return why;
+            },
+            .MatrixTimesVector => {
+                const a = switch (try m.matrix(gpa, i, ops[0])) {
+                    .mat => |mt| mt,
+                    .why => |why| return why,
+                };
+                const c = m.vecOf(a.col).comp;
+                const v = m.vecOf(m.typeOf(ops[1]));
+                if (v.comp != c or v.n != a.cols) return try say(gpa, i, "operand %{d} has type %{d}, not {d} components of %{d}", .{ ops[1], m.typeOf(ops[1]), a.cols, c });
+                if (result != a.col) return try say(gpa, i, "the result type %{d} is not %{d}", .{ result, a.col });
+            },
+            .VectorTimesMatrix => {
+                const b = switch (try m.matrix(gpa, i, ops[1])) {
+                    .mat => |mt| mt,
+                    .why => |why| return why,
+                };
+                if (try m.same(gpa, i, ops[0..1], b.col)) |why| return why;
+                const c = m.vecOf(b.col).comp;
+                const r = m.vecOf(result);
+                if (r.comp != c or r.n != b.cols) return try say(gpa, i, "the result type %{d} is not {d} components of %{d}", .{ result, b.cols, c });
+            },
+            .MatrixTimesMatrix => {
+                const a = switch (try m.matrix(gpa, i, ops[0])) {
+                    .mat => |mt| mt,
+                    .why => |why| return why,
+                };
+                const b = switch (try m.matrix(gpa, i, ops[1])) {
+                    .mat => |mt| mt,
+                    .why => |why| return why,
+                };
+                const c = m.vecOf(a.col).comp;
+                const bv = m.vecOf(b.col);
+                if (bv.comp != c or bv.n != a.cols) return try say(gpa, i, "operand %{d} has columns of %{d}, not {d} components of %{d}", .{ ops[1], b.col, a.cols, c });
+                const r = m.matOf(result) orelse Mat{ .col = 0, .cols = 0 };
+                if (r.col != a.col or r.cols != b.cols) return try say(gpa, i, "the result type %{d} is not {d} columns of %{d}", .{ result, b.cols, a.col });
+            },
+            // The comparisons: operands of one type, the result bool of their width.
+            else => {
+                const t = m.typeOf(ops[0]);
+                if (try m.same(gpa, i, ops[1..2], t)) |why| return why;
+                const r = m.vecOf(result);
+                const n = m.vecOf(t).n;
+                if (!m.isBool(r.comp) or r.n != n) return try say(gpa, i, "the result type %{d} is not bool of {d} components", .{ result, n });
+            },
+        }
+        return null;
+    }
 };
 
 /// The first instruction of `insts` whose types disagree, described; null when none does. Allocated from `gpa`, meant to
@@ -146,6 +264,9 @@ pub fn types(gpa: Allocator, insts: []const Inst) Allocator.Error!?[]const u8 {
             .Select => if (try m.same(gpa, i, i.operands[3..], i.operands[0])) |why| return why,
             .ExtInst => if (i.operands[3] != @backingInt(spec.Glsl.Length)) {
                 if (try m.same(gpa, i, i.operands[4..], i.operands[0])) |why| return why;
+            },
+            .ConvertFToU, .ConvertFToS, .ConvertSToF, .ConvertUToF, .Bitcast, .VectorShuffle, .Dot, .MatrixTimesScalar, .MatrixTimesVector, .VectorTimesMatrix, .MatrixTimesMatrix, .IEqual, .INotEqual, .UGreaterThan, .SGreaterThan, .UGreaterThanEqual, .SGreaterThanEqual, .ULessThan, .SLessThan, .ULessThanEqual, .SLessThanEqual, .FOrdEqual, .FUnordNotEqual, .FOrdLessThan, .FOrdGreaterThan, .FOrdLessThanEqual, .FOrdGreaterThanEqual, .LogicalEqual, .LogicalNotEqual => {
+                if (try m.shapes(gpa, i)) |why| return why;
             },
             else => {},
         }
@@ -298,4 +419,68 @@ test "composites, arithmetic and extended instructions agree with their operands
     }
     // Length's result is the scalar of its vector operand, so its operands are not compared with it.
     try testing.expectEqual(@as(?[]const u8, null), try verdict(a, &(good ++ .{&.{ op(.ExtInst), 1, 30, 99, @backingInt(spec.Glsl.Length), 23 }})));
+}
+
+test "comparisons, conversions, shuffles, dot products and matrix products have the shapes of their operands" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // %40 bool, %41 bvec2, %42 f32, %43 vec2, %44 mat2, %45 vec3, %46 mat2x3 (two vec3 columns), %47 mat3x2, %48 mat3x3, and a
+    // value of each: %50 f32, %51 vec2, %52 mat2, %53 vec3, %54 mat2x3, %55 mat3x2, %56 a u32 vec2 (%4).
+    const good = [_][]const u32{
+        &.{ op(.TypeBool), 40 },
+        &.{ op(.TypeVector), 41, 40, 2 },
+        &.{ op(.TypeFloat), 42, 32 },
+        &.{ op(.TypeVector), 43, 42, 2 },
+        &.{ op(.TypeMatrix), 44, 43, 2 },
+        &.{ op(.TypeVector), 45, 42, 3 },
+        &.{ op(.TypeMatrix), 46, 45, 2 },
+        &.{ op(.TypeMatrix), 47, 43, 3 },
+        &.{ op(.TypeMatrix), 48, 45, 3 },
+        &.{ op(.FunctionParameter), 42, 50 },
+        &.{ op(.FunctionParameter), 43, 51 },
+        &.{ op(.FunctionParameter), 44, 52 },
+        &.{ op(.FunctionParameter), 45, 53 },
+        &.{ op(.FunctionParameter), 46, 54 },
+        &.{ op(.FunctionParameter), 47, 55 },
+        &.{ op(.FunctionParameter), 4, 56 },
+        &.{ op(.IEqual), 41, 60, 56, 56 },
+        &.{ op(.ULessThan), 40, 61, 10, 11 },
+        &.{ op(.FOrdLessThan), 41, 62, 51, 51 },
+        &.{ op(.ConvertUToF), 43, 63, 56 },
+        &.{ op(.Bitcast), 1, 64, 50 },
+        &.{ op(.VectorShuffle), 45, 65, 51, 51, 0, 1, 0 },
+        &.{ op(.Dot), 42, 66, 51, 51 },
+        &.{ op(.MatrixTimesScalar), 46, 67, 54, 50 },
+        &.{ op(.MatrixTimesVector), 45, 68, 54, 51 },
+        &.{ op(.VectorTimesMatrix), 43, 69, 53, 54 },
+        &.{ op(.MatrixTimesMatrix), 48, 70, 54, 55 },
+    };
+    try testing.expectEqual(@as(?[]const u8, null), try verdict(a, &good));
+    const cases = [_]struct { last: []const u32, says: []const u8 }{
+        .{ .last = &.{ op(.IEqual), 40, 80, 56, 56 }, .says = "OpIEqual %80: the result type %40 is not bool of 2 components" },
+        .{ .last = &.{ op(.FOrdEqual), 40, 80, 50, 10 }, .says = "OpFOrdEqual %80: operand %10 has type %1, not %42" },
+        .{ .last = &.{ op(.ConvertUToF), 42, 80, 56 }, .says = "OpConvertUToF %80: the result type %42 has 1 components, the operand 2" },
+        .{ .last = &.{ op(.VectorShuffle), 43, 80, 51, 51, 0, 1, 0 }, .says = "OpVectorShuffle %80: the result type %43 is not 3 components of %42" },
+        .{ .last = &.{ op(.VectorShuffle), 45, 80, 51, 56, 0, 1, 0 }, .says = "OpVectorShuffle %80: operand %56 has components of %1, not %42" },
+        .{ .last = &.{ op(.Dot), 1, 80, 51, 51 }, .says = "OpDot %80: the result type %1 is not %42" },
+        .{ .last = &.{ op(.Dot), 42, 80, 51, 53 }, .says = "OpDot %80: operand %53 has type %45, not %43" },
+        .{ .last = &.{ op(.MatrixTimesScalar), 46, 80, 54, 10 }, .says = "OpMatrixTimesScalar %80: operand %10 has type %1, not %42" },
+        .{ .last = &.{ op(.MatrixTimesScalar), 44, 80, 54, 50 }, .says = "OpMatrixTimesScalar %80: operand %54 has type %46, not %44" },
+        .{ .last = &.{ op(.MatrixTimesVector), 43, 80, 54, 51 }, .says = "OpMatrixTimesVector %80: the result type %43 is not %45" },
+        .{ .last = &.{ op(.MatrixTimesVector), 45, 80, 54, 53 }, .says = "OpMatrixTimesVector %80: operand %53 has type %45, not 2 components of %42" },
+        .{ .last = &.{ op(.VectorTimesMatrix), 43, 80, 51, 54 }, .says = "OpVectorTimesMatrix %80: operand %51 has type %43, not %45" },
+        .{ .last = &.{ op(.VectorTimesMatrix), 45, 80, 53, 54 }, .says = "OpVectorTimesMatrix %80: the result type %45 is not 2 components of %42" },
+        .{ .last = &.{ op(.MatrixTimesMatrix), 44, 80, 54, 55 }, .says = "OpMatrixTimesMatrix %80: the result type %44 is not 3 columns of %45" },
+        .{ .last = &.{ op(.MatrixTimesMatrix), 48, 80, 54, 54 }, .says = "OpMatrixTimesMatrix %80: operand %54 has columns of %45, not 2 components of %42" },
+        .{ .last = &.{ op(.MatrixTimesVector), 45, 80, 51, 51 }, .says = "OpMatrixTimesVector %80: operand %51 is not a matrix" },
+        .{ .last = &.{ op(.MatrixTimesScalar), 42, 80, 50, 50 }, .says = "OpMatrixTimesScalar %80: operand %50 is not a matrix" },
+        .{ .last = &.{ op(.VectorTimesMatrix), 43, 80, 51, 51 }, .says = "OpVectorTimesMatrix %80: operand %51 is not a matrix" },
+        .{ .last = &.{ op(.MatrixTimesMatrix), 48, 80, 51, 54 }, .says = "OpMatrixTimesMatrix %80: operand %51 is not a matrix" },
+        .{ .last = &.{ op(.MatrixTimesMatrix), 48, 80, 54, 51 }, .says = "OpMatrixTimesMatrix %80: operand %51 is not a matrix" },
+    };
+    for (cases) |c| {
+        const why = (try verdict(a, &(good ++ .{c.last}))) orelse return error.TestUnexpectedResult;
+        try testing.expect(std.mem.indexOf(u8, why, c.says) != null);
+    }
 }
