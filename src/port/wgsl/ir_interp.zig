@@ -7,6 +7,7 @@
 //!   // global NAME = VALUE                 the initial value of a module-scope variable
 //!   // run FN(ARG, ...) = RESULT           call FN and compare its result
 //!   // run FN(ARG, ...) = RESULT ; NAME = VALUE ; ...   and the named globals afterwards (`=` and no RESULT for a function without one)
+//!   // run FN(ARG, ...) = RESULT ~ TOL     floats within TOL (relative, absolute below 1) instead of `run_tolerance`
 //!   // trap FN(ARG, ...)                   the call must trap
 //! A value is a scalar (`1`, `-2`, `3u`, `1.5`, `nan`, `inf`, `true`) or a parenthesized list of values (a vector, matrix as its
 //! columns, array or struct). Stores to module-scope variables after a `discard` have no effect (helper invocations).
@@ -644,6 +645,8 @@ pub const Run = struct {
     result: ?V,
     /// The expected values of globals after the call.
     globals: []const GlobalValue,
+    /// How close floats must come to `result`: `run_tolerance`, or the `~ TOL` after the result.
+    tolerance: f32 = run_tolerance,
 };
 
 /// The run lines of a case and the globals they start from.
@@ -762,6 +765,7 @@ pub fn parseHeader(gpa: Allocator, m: *const ir.Module, text: []const u8) Header
         if (is_run) {
             if (!p.eat('=')) return error.BadHeader;
             if (f.result) |rt| run.result = try p.value(rt);
+            if (p.eat('~')) run.tolerance = try std.fmt.parseFloat(f32, p.token());
             var after: std.ArrayList(GlobalValue) = .empty;
             while (p.eat(';')) try after.append(gpa, try p.global(m));
             run.globals = after.items;

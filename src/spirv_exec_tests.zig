@@ -1,0 +1,463 @@
+//! The SPIR-V execution harness (docs/design/spirv-emitter.md, "Execution testing"). Every `// run` line of the `lower` and
+//! `exec` cases whose function takes and returns host-shareable values (bools travel as `u32`) runs three ways:
+//! - the case's WGSL, with a compute entry point `wgz_exec` appended that calls the function, through naga's WGSL front end;
+//! - the same text compiled by the port's front end and emitted as SPIR-V (`wgz_exec` its only entry point), through naga's
+//!   SPIR-V front end;
+//! - the IR interpreter (`wgsl.ir_interp`).
+//! One dispatch per function runs all its lines, one invocation each, reading the arguments from `wgz_in` and writing results to
+//! `wgz_out`, both packed with the layouts of the port's type pool. Integers and bools must agree exactly; floats within 2 ULP
+//! between the two GPU paths and within the run line's tolerance against the interpreter and the expected value. Until the
+//! emitter writes control flow (slice 4), a function it cannot emit yet runs the WGSL and interpreter legs only, and is counted.
+//! Where naga, or the platform compiler behind it, departs from WGSL, the line or function is listed with why (`naga_results`,
+//! `naga_refuses`), and the check that it still does goes red when it stops.
+//!
+//! Lines the GPU cannot run are counted by reason: the case sets module-scope variables (`// global`), the function is an entry
+//! point, has no result, takes or returns a value that is not host-shareable, or reaches a bound or workgroup variable.
+//!
+//! It lives beside `spirv_naga_tests.zig`, not under `src/port/wgsl/`, for the same reason. A port build has no WGSL leg and the
+//! test sits in `src/port/skips.zig` until the port creates shader modules (Vulkan slice b).
+const std = @import("std");
+const cases = @import("wgsl_cases");
+const wgsl = @import("port/wgsl/wgsl.zig");
+const gpu = @import("gpu.zig");
+const Headless = @import("headless.zig");
+
+const c = gpu.c;
+const ir = wgsl.ir;
+const interp = wgsl.ir_interp;
+const types = wgsl.types;
+const Allocator = std.mem.Allocator;
+const TypeId = types.TypeId;
+const V = interp.V;
+
+/// Why a run line does not take the GPU route.
+const Skip = enum {
+    /// The case sets the initial values of module-scope variables, which the appended entry point cannot.
+    globals,
+    entry_point,
+    no_result,
+    not_host_shareable,
+    /// It reaches a variable with a binding or in workgroup memory.
+    resources,
+};
+
+/// A leg of the harness that runs on the GPU.
+const Leg = enum { wgsl, spirv };
+
+const saturation = "naga's float-to-integer conversion clamps to the largest float below the limit (2147483520, 4294967040) where WGSL saturates to the limit (as Tint does), and takes NaN to the low end (WGSL leaves NaN's result indeterminate; the port's lowering picks 0)";
+const unordered = "naga's SPIR-V back end writes a float != as OpFOrdNotEqual, which is false for NaN; WGSL's != is true";
+const nan_folded = "DXC folds the lowering's NaN test x == x to true (HLSL assumes no NaN), so the NaN reaches naga's clamp of the conversion";
+
+/// Run lines whose result on a leg differs from WGSL's (or from the port's choice where WGSL leaves it open) because of naga or
+/// the platform compiler behind it, on `backend` (every backend when null), with why. Never worked around in the emitter or the
+/// cases: the leg is left out of that line's comparison, and the check that it still differs goes red when that changes.
+const naga_results = [_]struct { case: []const u8, line: []const u8, leg: Leg, backend: ?gpu.BackendType = null, reason: []const u8 }{
+    .{ .case = "lower/float_to_integer", .line = "run toi(3000000000.0) = 2147483647", .leg = .wgsl, .reason = saturation },
+    .{ .case = "lower/float_to_integer", .line = "run toi(nan) = 0", .leg = .wgsl, .reason = saturation },
+    .{ .case = "lower/float_to_integer", .line = "run tou(5000000000.0) = 4294967295u", .leg = .wgsl, .reason = saturation },
+    .{ .case = "exec/conversions", .line = "run i_from_f(10000000000.0) = 2147483647", .leg = .wgsl, .reason = saturation },
+    .{ .case = "exec/conversions", .line = "run i_from_f(nan) = 0", .leg = .wgsl, .reason = saturation },
+    .{ .case = "exec/conversions", .line = "run i_from_f(inf) = 2147483647", .leg = .wgsl, .reason = saturation },
+    .{ .case = "exec/conversions", .line = "run u_from_f(10000000000.0) = 4294967295u", .leg = .wgsl, .reason = saturation },
+    .{ .case = "exec/conversions", .line = "run u_from_f(inf) = 4294967295u", .leg = .wgsl, .reason = saturation },
+    .{ .case = "exec/conversions", .line = "run vi_from_f((1.5, -1.5, 3000000000.0)) = (1, -1, 2147483647)", .leg = .wgsl, .reason = saturation },
+    .{ .case = "exec/conversions", .line = "run vu_from_f((1.5, -1.5, 5000000000.0, nan)) = (1u, 0u, 4294967295u, 0u)", .leg = .wgsl, .reason = saturation },
+    .{ .case = "lower/float_to_integer", .line = "run toi(nan) = 0", .leg = .spirv, .backend = .d3d12, .reason = nan_folded },
+    .{ .case = "exec/conversions", .line = "run i_from_f(nan) = 0", .leg = .spirv, .backend = .d3d12, .reason = nan_folded },
+    .{ .case = "exec/comparisons", .line = "run eq_f(nan, nan) = (false, true)", .leg = .wgsl, .backend = .vulkan, .reason = unordered },
+    .{ .case = "exec/comparisons", .line = "run eq_f(nan, nan) = (false, true)", .leg = .spirv, .backend = .vulkan, .reason = unordered },
+    .{ .case = "exec/conversions", .line = "run b_from_f(nan) = true", .leg = .spirv, .backend = .vulkan, .reason = unordered ++ " (our OpFUnordNotEqual is read as != and written back so)" },
+    .{ .case = "exec/conversions", .line = "run vb_from_f((nan, 0.0)) = (true, false)", .leg = .spirv, .backend = .vulkan, .reason = unordered ++ " (our OpFUnordNotEqual is read as != and written back so)" },
+};
+
+const logical_vector = "OpLogicalAnd and OpLogicalOr take bool vectors in SPIR-V (Tint writes them too); naga's SPIR-V front end reads them as its LogicalAnd and LogicalOr, which take scalars only";
+
+/// Functions whose emitted SPIR-V naga's front end refuses although it follows the spec, with what naga says. Never worked around
+/// in the emitter: their lines run through WGSL and the interpreter, and the check that naga still refuses goes red when a
+/// wgpu-native bump fixes it.
+const naga_refuses = [_]struct { case: []const u8, func: []const u8, message: []const u8, reason: []const u8 }{
+    .{ .case = "exec/bitwise_and_shifts", .func = "vand_b", .message = "Incompatible operands: LogicalAnd(vec2<bool>, _)", .reason = logical_vector },
+    .{ .case = "exec/bitwise_and_shifts", .func = "vor_b", .message = "Incompatible operands: LogicalOr(vec2<bool>, _)", .reason = logical_vector },
+    // The guards of a vector integer division or remainder combine their tests with a vector `&` and `|`.
+    .{ .case = "exec/integer_arithmetic", .func = "vdiv_i", .message = "Incompatible operands: LogicalAnd(vec3<bool>, _)", .reason = logical_vector },
+    .{ .case = "exec/integer_arithmetic", .func = "vrem", .message = "Incompatible operands: LogicalAnd(vec3<bool>, _)", .reason = logical_vector },
+    .{ .case = "lower/integer_guards", .func = "vdiv", .message = "Incompatible operands: LogicalAnd(vec2<bool>, _)", .reason = logical_vector },
+};
+
+/// What the run lines came to.
+const Tally = struct {
+    three_way: usize = 0,
+    /// Run through WGSL and the interpreter only: the emitter cannot write the function yet.
+    not_emitted: usize = 0,
+    /// Run through WGSL and the interpreter only: naga refuses the function's SPIR-V as listed in `naga_refuses`.
+    refused_lines: usize = 0,
+    /// The entries of `naga_refuses` seen.
+    refused: usize = 0,
+    /// The entries of `naga_results` seen.
+    deviations: usize = 0,
+    skipped: std.EnumArray(Skip, usize) = .initFill(0),
+    failed: usize = 0,
+};
+
+test "every run line agrees across naga's WGSL, naga's reading of the emitted SPIR-V and the IR interpreter" {
+    var h: Headless = undefined;
+    try h.init(.{});
+    defer h.deinit();
+    var tally: Tally = .{};
+    for (cases.all) |case| {
+        if (!std.mem.eql(u8, case.phase, "lower") and !std.mem.eql(u8, case.phase, "exec")) continue;
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        try runCase(arena.allocator(), &h, &tally, case.phase, case.name, case.text);
+    }
+    std.debug.print("spirv/exec on {s}: {d} run lines agree three ways, {d} through WGSL and the interpreter only (not emitted yet), {d} so because naga refuses their SPIR-V as listed, {d} listed naga deviations; not on the GPU:", .{ @tagName(h.info.backend), tally.three_way, tally.not_emitted, tally.refused_lines, tally.deviations });
+    for (std.enums.values(Skip)) |s| std.debug.print(" {d} {s}", .{ tally.skipped.get(s), @tagName(s) });
+    std.debug.print("\n", .{});
+    try std.testing.expectEqual(@as(usize, 0), tally.failed);
+    try std.testing.expectEqual(naga_refuses.len, tally.refused);
+    var deviations: usize = 0;
+    for (naga_results) |d| {
+        if (d.backend == null or d.backend.? == h.info.backend) deviations += 1;
+    }
+    try std.testing.expectEqual(deviations, tally.deviations);
+    try std.testing.expect(tally.three_way >= 200);
+}
+
+/// The type a value of type `t` travels as in a buffer: a bool (or vector of them) as `u32`; null when it cannot travel.
+fn wire(pool: *types.Pool, t: TypeId) Allocator.Error!?TypeId {
+    return switch (pool.get(t)) {
+        .bool => .u32,
+        .vec => |v| if (v.elem == .bool) try pool.vec(v.n, .u32) else t,
+        else => if (pool.hostShareable(t)) t else null,
+    };
+}
+
+/// Why function `fi` of `m` cannot run on the GPU; null when it can.
+fn skipOf(gpa: Allocator, m: *const ir.Module, fi: ir.FuncId) Allocator.Error!?Skip {
+    for (m.entry_points) |ep| if (ep.function == fi) return .entry_point;
+    const f = &m.functions[fi];
+    const result = f.result orelse return .no_result;
+    const pool: *types.Pool = @constCast(&m.types);
+    if (try wire(pool, result) == null) return .not_host_shareable;
+    for (f.params) |p| if (try wire(pool, p.type) == null) return .not_host_shareable;
+    // Callees have smaller ids, so one backward sweep over the call graph finds everything `fi` reaches.
+    const reached = try gpa.alloc(bool, m.functions.len);
+    @memset(reached, false);
+    reached[fi] = true;
+    var k = fi + 1;
+    while (k > 0) {
+        k -= 1;
+        if (!reached[k]) continue;
+        for (m.functions[k].insts) |in| switch (in.op) {
+            .call => |call| reached[call.func] = true,
+            .global_ptr => |g| if (m.globals[g].binding != null or m.globals[g].space == .workgroup) return .resources,
+            else => {},
+        };
+    }
+    return null;
+}
+
+/// Compiles `text`, then runs each of its functions' run lines.
+fn runCase(a: Allocator, h: *Headless, tally: *Tally, phase: []const u8, name: []const u8, text: []const u8) !void {
+    const result = try wgsl.compile(a, .{ .path = name, .text = text });
+    const m = &result.module.?;
+    const header = try interp.parseHeader(a, m, text);
+    var funcs: std.AutoArrayHashMapUnmanaged(ir.FuncId, std.ArrayList(interp.Run)) = .empty;
+    for (header.runs) |run| {
+        if (run.trap) continue;
+        const slot = try funcs.getOrPut(a, run.func);
+        if (!slot.found_existing) slot.value_ptr.* = .empty;
+        try slot.value_ptr.append(a, run);
+    }
+    for (funcs.keys(), funcs.values()) |fi, runs| {
+        const skip: ?Skip = if (header.globals.len != 0) .globals else try skipOf(a, m, fi);
+        if (skip) |s| {
+            tally.skipped.getPtr(s).* += runs.items.len;
+            continue;
+        }
+        try runFunction(a, h, tally, .{ .phase = phase, .name = name, .text = text, .m = m }, fi, runs.items);
+    }
+}
+
+const Case = struct { phase: []const u8, name: []const u8, text: []const u8, m: *const ir.Module };
+
+/// The case's text with the `wgz_exec` entry point appended for function `fi`, its bindings in group `group`.
+fn harnessText(a: Allocator, case: Case, fi: ir.FuncId, group: u32) ![]const u8 {
+    const pool: *types.Pool = @constCast(&case.m.types);
+    const f = &case.m.functions[fi];
+    var out: std.Io.Writer.Allocating = .init(a);
+    const w = &out.writer;
+    try w.print("{s}\n", .{case.text});
+    if (f.params.len != 0) {
+        try w.writeAll("struct wgz_In {");
+        for (f.params, 0..) |p, k| try w.print(" p{d}: {s},", .{ k, try pool.name(a, (try wire(pool, p.type)).?) });
+        try w.print(" }}\n@group({d}) @binding(0) var<storage, read> wgz_in: array<wgz_In>;\n", .{group});
+    }
+    const result = f.result.?;
+    const out_type = try pool.name(a, (try wire(pool, result)).?);
+    try w.print("@group({d}) @binding(1) var<storage, read_write> wgz_out: array<{s}>;\n", .{ group, out_type });
+    try w.writeAll("@compute @workgroup_size(1) fn wgz_exec(@builtin(global_invocation_id) wgz_id: vec3u) {\n\twgz_out[wgz_id.x] = ");
+    // A bool travels as a u32: converted on the way in and out.
+    const bool_result = (try wire(pool, result)).? != result;
+    if (bool_result) try w.print("{s}(", .{out_type});
+    try w.print("{s}(", .{f.name});
+    for (f.params, 0..) |p, k| {
+        if (k != 0) try w.writeAll(", ");
+        if ((try wire(pool, p.type)).? != p.type) {
+            try w.print("{s}(wgz_in[wgz_id.x].p{d})", .{ try pool.name(a, p.type), k });
+        } else try w.print("wgz_in[wgz_id.x].p{d}", .{k});
+    }
+    try w.writeAll(if (bool_result) "));\n}\n" else ");\n}\n");
+    return out.written();
+}
+
+/// The bytes of `v`, a value of type `t`, at `at` in `bytes`, laid out as in a storage buffer. A bool is written as a `u32`.
+fn store(pool: *types.Pool, t: TypeId, v: V, bytes: []u8, at: usize) Allocator.Error!void {
+    switch (pool.get(t)) {
+        .vec, .mat, .array, .@"struct" => for (v.agg, 0..) |part, k| {
+            const pt, const offset = try partOf(pool, t, k);
+            try store(pool, pt, part, bytes, at + offset);
+        },
+        else => {
+            const word: u32 = switch (v) {
+                .b => |x| @intFromBool(x),
+                .i => |x| @bitCast(x),
+                .u => |x| x,
+                else => @bitCast(v.f),
+            };
+            std.mem.writeInt(u32, bytes[at..][0..4], word, .little);
+        },
+    }
+}
+
+/// The value of type `t` at `at` in `bytes`; a `u32` is a bool when `as` (the value's own type) says so.
+fn load(a: Allocator, pool: *types.Pool, t: TypeId, as: TypeId, bytes: []const u8, at: usize) Allocator.Error!V {
+    switch (pool.get(t)) {
+        .vec, .mat, .array, .@"struct" => {
+            const n: usize = switch (pool.get(t)) {
+                .vec => |vt| vt.n,
+                .mat => |mt| mt.cols,
+                .array => |at_| at_.count.?,
+                else => pool.structInfo(t).members.len,
+            };
+            const parts = try a.alloc(V, n);
+            for (parts, 0..) |*p, k| {
+                const pt, const offset = try partOf(pool, t, k);
+                const own, _ = try partOf(pool, as, k);
+                p.* = try load(a, pool, pt, own, bytes, at + offset);
+            }
+            return .{ .agg = parts };
+        },
+        else => {
+            const word = std.mem.readInt(u32, bytes[at..][0..4], .little);
+            return switch (pool.get(as)) {
+                .bool => .{ .b = word != 0 },
+                .i32 => .{ .i = @bitCast(word) },
+                .u32 => .{ .u = word },
+                else => .{ .f = @bitCast(word) },
+            };
+        },
+    }
+}
+
+/// The type and offset of part `k` of a vector, matrix (a column), array or struct `t`.
+fn partOf(pool: *types.Pool, t: TypeId, k: usize) Allocator.Error!struct { TypeId, usize } {
+    return switch (pool.get(t)) {
+        .vec => |v| .{ v.elem, 4 * k },
+        .mat => |mt| blk: {
+            const column = try pool.vec(mt.rows, mt.elem);
+            break :blk .{ column, k * pool.stride(column) };
+        },
+        .array => |ar| .{ ar.elem, k * pool.stride(ar.elem) },
+        else => .{ pool.structInfo(t).members[k].type, pool.structInfo(t).members[k].offset },
+    };
+}
+
+/// Shader code for one leg.
+const Code = union(enum) { wgsl: []const u8, spirv: []const u32 };
+
+/// What a dispatch came to: the output bytes, or the device's error.
+const Outcome = union(enum) { bytes: []u8, refused: []const u8 };
+
+/// Runs `wgz_exec` of `code` over `n` invocations: `input` (null without parameters) is bound at binding 0 of `group`, the
+/// `out_size` bytes of output at binding 1.
+fn dispatch(a: Allocator, h: *Headless, code: Code, group: u32, input: ?[]const u8, out_size: u64, n: u32) !Outcome {
+    const errors = h.error_count;
+    var wgsl_source: c.WGPUShaderSourceWGSL = undefined;
+    var spirv_source: c.WGPUShaderSourceSPIRV = undefined;
+    const chain: *c.WGPUChainedStruct = switch (code) {
+        .wgsl => |text| blk: {
+            wgsl_source = .{ .chain = .{ .next = null, .sType = c.WGPUSType_ShaderSourceWGSL }, .code = .{ .data = text.ptr, .length = text.len } };
+            break :blk &wgsl_source.chain;
+        },
+        .spirv => |words| blk: {
+            spirv_source = .{ .chain = .{ .next = null, .sType = c.WGPUSType_ShaderSourceSPIRV }, .codeSize = @intCast(words.len), .code = words.ptr };
+            break :blk &spirv_source.chain;
+        },
+    };
+    const desc: c.WGPUShaderModuleDescriptor = .{ .nextInChain = chain };
+    const handle = c.wgpuDeviceCreateShaderModule(h.device.handle, &desc).?;
+    defer c.wgpuShaderModuleRelease(handle);
+    _ = h.device.poll(true);
+    if (h.error_count != errors) return .{ .refused = try a.dupe(u8, h.lastError()) };
+    const pipe = try h.device.createComputePipeline(.{ .module = .{ .handle = handle }, .entry_point = "wgz_exec" });
+    defer pipe.deinit();
+    if (h.error_count != errors) return .{ .refused = try a.dupe(u8, h.lastError()) };
+    const storage: gpu.BufferUsage = .{ .storage = true, .copy_dst = true, .copy_src = true };
+    const out = try h.device.createBuffer(.{ .size = out_size, .usage = storage });
+    defer out.deinit();
+    var entries: [2]gpu.BindGroupEntry = undefined;
+    entries[0] = .bufferEntry(1, out, 0, gpu.whole_size);
+    var in_buf: ?gpu.Buffer = null;
+    defer if (in_buf) |b| b.deinit();
+    if (input) |bytes| {
+        in_buf = try h.device.createBuffer(.{ .size = bytes.len, .usage = storage });
+        h.queue.writeBuffer(in_buf.?, 0, bytes);
+        entries[1] = .bufferEntry(0, in_buf.?, 0, gpu.whole_size);
+    }
+    const bgl = pipe.bindGroupLayout(group);
+    defer bgl.deinit();
+    const bind = try h.device.createBindGroup(.{ .layout = bgl, .entries = entries[0..if (input == null) 1 else 2] });
+    defer bind.deinit();
+    const enc = try h.device.createCommandEncoder(null);
+    defer enc.deinit();
+    const pass = try enc.beginComputePass(null);
+    pass.setPipeline(pipe);
+    pass.setBindGroup(group, bind);
+    pass.dispatchWorkgroups(n, 1, 1);
+    pass.end();
+    pass.deinit();
+    try h.submitAndWait(enc);
+    const bytes = try h.readBuffer(a, out, out_size);
+    if (h.error_count != errors) return .{ .refused = try a.dupe(u8, h.lastError()) };
+    return .{ .bytes = bytes };
+}
+
+/// The distance in units in the last place between `x` and `y` (0 for two NaNs and for -0 and +0).
+fn ulps(x: f32, y: f32) u64 {
+    if (std.math.isNan(x) and std.math.isNan(y)) return 0;
+    const ordered = struct {
+        fn f(v: f32) i64 {
+            const i: i32 = @bitCast(v);
+            return if (i < 0) -@as(i64, i & 0x7fff_ffff) else i;
+        }
+    }.f;
+    return @abs(ordered(x) - ordered(y));
+}
+
+/// Whether the two GPU results agree: exactly, floats within 2 ULP.
+fn gpuAgree(x: V, y: V) bool {
+    return switch (x) {
+        .f => y == .f and ulps(x.f, y.f) <= 2,
+        .agg => |items| y == .agg and items.len == y.agg.len and for (items, y.agg) |p, q| {
+            if (!gpuAgree(p, q)) break false;
+        } else true,
+        else => interp.approxEqual(x, y, 0),
+    };
+}
+
+/// Runs the lines `runs` of function `fi` three ways and compares.
+fn runFunction(a: Allocator, h: *Headless, tally: *Tally, case: Case, fi: ir.FuncId, runs: []const interp.Run) !void {
+    // The harness's bindings take the first group the case does not use.
+    var group: u32 = 0;
+    for (case.m.globals) |g| if (g.binding) |b| {
+        group = @max(group, b.group + 1);
+    };
+    const text = try harnessText(a, case, fi, group);
+    const compiled = try wgsl.compile(a, .{ .path = case.name, .text = text });
+    const hm = compiled.module orelse {
+        std.debug.print("{s}/{s}: the harness text does not compile:\n", .{ case.phase, case.name });
+        var w: std.Io.Writer.Allocating = .init(a);
+        try compiled.render(&w.writer, .{ .path = case.name, .text = text });
+        std.debug.print("{s}\n", .{w.written()});
+        tally.failed += runs.len;
+        return;
+    };
+    const pool: *types.Pool = @constCast(&hm.types);
+    const f = &case.m.functions[fi];
+    var in_type: ?TypeId = null;
+    var out_type: TypeId = undefined;
+    for (hm.globals) |g| {
+        if (std.mem.eql(u8, g.name, "wgz_in")) in_type = pool.get(g.type).array.elem;
+        if (std.mem.eql(u8, g.name, "wgz_out")) out_type = pool.get(g.type).array.elem;
+    }
+    const n: u32 = @intCast(runs.len);
+    var input: ?[]u8 = null;
+    if (in_type) |t| {
+        const stride = pool.stride(t);
+        input = try a.alloc(u8, stride * n);
+        @memset(input.?, 0);
+        for (runs, 0..) |run, k| try store(pool, t, .{ .agg = @constCast(run.args) }, input.?, k * stride);
+    }
+    const out_stride = pool.stride(out_type);
+    const label = try std.fmt.allocPrint(a, "{s}/{s}", .{ case.phase, case.name });
+    // A port build has no WGSL leg: its shader modules are SPIR-V only.
+    var via_wgsl: ?[]u8 = null;
+    if (gpu.impl != .port) switch (try dispatch(a, h, .{ .wgsl = text }, group, input, out_stride * n, n)) {
+        .bytes => |bytes| via_wgsl = bytes,
+        .refused => |why| {
+            std.debug.print("{s}: {s}: the WGSL does not run: {s}\n", .{ label, f.name, why });
+            tally.failed += runs.len;
+            return;
+        },
+    };
+
+    // The SPIR-V leg: the harness module with `wgz_exec` as its only entry point.
+    var only = hm;
+    for (hm.entry_points) |*ep| if (std.mem.eql(u8, ep.name, "wgz_exec")) {
+        only.entry_points = @as(*const [1]ir.EntryPoint, ep);
+    };
+    var via_spirv: ?[]u8 = null;
+    var emitted = true;
+    if (wgsl.spirv.emit(a, &only, .{})) |out| {
+        switch (try dispatch(a, h, .{ .spirv = out.words }, group, input, out_stride * n, n)) {
+            .bytes => |bytes| via_spirv = bytes,
+            .refused => |why| {
+                const known = for (naga_refuses) |r| {
+                    if (std.mem.eql(u8, r.case, label) and std.mem.eql(u8, r.func, f.name)) break r;
+                } else null;
+                if (known == null or std.mem.indexOf(u8, why, known.?.message) == null) {
+                    std.debug.print("{s}: {s}: the SPIR-V does not run: {s}\n", .{ label, f.name, why });
+                    tally.failed += runs.len;
+                    return;
+                }
+                tally.refused += 1;
+            },
+        }
+    } else |e| switch (e) {
+        error.NotYetEmitted => emitted = false,
+        error.OutOfMemory => return error.OutOfMemory,
+    }
+
+    const own = f.result.?;
+    for (runs, 0..) |run, k| {
+        var mc: interp.Machine = try .init(a, case.m, &.{});
+        const mine = (try mc.call(run.func, run.args)).?;
+        var got: [2]?V = .{ null, null };
+        for ([_]?[]u8{ via_wgsl, via_spirv }, &got) |bytes, *g| {
+            if (bytes) |b| g.* = try load(a, pool, out_type, own, b, k * out_stride);
+        }
+        var ok = true;
+        var listed: [2]bool = .{ false, false };
+        for (got, &listed, [_]Leg{ .wgsl, .spirv }) |g, *l, leg| {
+            const x = g orelse continue;
+            const agrees = interp.approxEqual(mine, x, run.tolerance) and interp.approxEqual(run.result.?, x, run.tolerance);
+            l.* = for (naga_results) |d| {
+                if (d.leg == leg and std.mem.eql(u8, d.case, label) and std.mem.eql(u8, d.line, run.line) and (d.backend == null or d.backend.? == h.info.backend)) break true;
+            } else false;
+            if (!l.*) {
+                ok = ok and agrees;
+            } else if (agrees) {
+                std.debug.print("{s}: `{s}`: the {s} leg agrees now; drop it from naga_results\n", .{ label, run.line, @tagName(leg) });
+                ok = false;
+            } else tally.deviations += 1;
+        }
+        if (got[0] != null and got[1] != null and !listed[0] and !listed[1]) ok = ok and gpuAgree(got[0].?, got[1].?);
+        if (!ok) {
+            std.debug.print("{s}: `{s}`\n  interpreter {any}\n  wgsl {any}\n  spirv {any}\n", .{ label, run.line, mine, got[0], got[1] });
+            tally.failed += 1;
+        } else if (via_spirv != null) {
+            tally.three_way += 1;
+        } else if (emitted) tally.refused_lines += 1 else tally.not_emitted += 1;
+    }
+}

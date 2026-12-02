@@ -1,5 +1,5 @@
 //! The `// run` and `// trap` lines of the lowering and execution cases, run through the IR interpreter (`ir_interp.zig`). It
-//! pins what the verifier cannot: that lowering computes what WGSL says. Float results compare within `run_tolerance`.
+//! pins what the verifier cannot: that lowering computes what WGSL says. Float results compare within the line's tolerance.
 const std = @import("std");
 const cases = @import("wgsl_cases");
 const wgsl = @import("wgsl.zig");
@@ -25,7 +25,7 @@ fn runCase(gpa: std.mem.Allocator, name: []const u8, text: []const u8) !usize {
         }
         const ret = try got;
         if (run.result) |want| {
-            if (!interp.approxEqual(want, ret.?, interp.run_tolerance)) {
+            if (!interp.approxEqual(want, ret.?, run.tolerance)) {
                 std.debug.print("{s}: `{s}` returned {any}\n", .{ name, run.line, ret.? });
                 return error.TestUnexpectedResult;
             }
@@ -71,7 +71,9 @@ test "a header line that names nothing or is malformed is BadHeader" {
     }) |line| {
         try std.testing.expectError(error.BadHeader, interp.parseHeader(a, m, line));
     }
-    const ok = try interp.parseHeader(a, m, "// global g = 3u\n// run f((1.0, 2.0)) = 1.0 ; g = 3u\n// trap f((nan, inf))\n// other\nfn x() {}\n// run ignored() = 0\n");
+    const ok = try interp.parseHeader(a, m, "// global g = 3u\n// run f((1.0, 2.0)) = 1.0 ~ 0.5 ; g = 3u\n// trap f((nan, inf))\n// other\nfn x() {}\n// run ignored() = 0\n");
+    try std.testing.expectEqual(@as(f32, 0.5), ok.runs[0].tolerance);
+    try std.testing.expectEqual(interp.run_tolerance, ok.runs[1].tolerance);
     try std.testing.expectEqual(@as(usize, 1), ok.globals.len);
     try std.testing.expectEqual(@as(usize, 2), ok.runs.len);
     try std.testing.expect(ok.runs[1].trap and ok.runs[1].result == null);

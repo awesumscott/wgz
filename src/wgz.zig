@@ -67,6 +67,7 @@ test {
     _ = @import("input_queue.zig");
     _ = @import("port/wgsl/wgsl.zig");
     _ = @import("spirv_naga_tests.zig");
+    if (!gpu.is_wasm) _ = @import("spirv_exec_tests.zig");
     _ = tick;
     if (!gpu.is_wasm) _ = @import("frame_loop.zig");
     if (builtin.target.os.tag == .windows) {
