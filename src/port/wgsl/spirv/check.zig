@@ -293,14 +293,8 @@ test "composites, arithmetic and extended instructions agree with their operands
         .{ .last = &.{ op(.ExtInst), 4, 30, 99, umin, 10, 11 }, .says = "OpExtInst %30: operand %10 has type %1, not %4" },
     };
     for (cases) |c| {
-        const why = (try verdict(a, &(good ++ .{c.last}))) orelse {
-            std.debug.print("passed: {s}\n", .{c.says});
-            return error.TestUnexpectedResult;
-        };
-        if (std.mem.indexOf(u8, why, c.says) == null) {
-            std.debug.print("said: {s}\nwant: {s}\n", .{ why, c.says });
-            return error.TestUnexpectedResult;
-        }
+        const why = (try verdict(a, &(good ++ .{c.last}))) orelse return error.TestUnexpectedResult;
+        try testing.expect(std.mem.indexOf(u8, why, c.says) != null);
     }
     // Length's result is the scalar of its vector operand, so its operands are not compared with it.
     try testing.expectEqual(@as(?[]const u8, null), try verdict(a, &(good ++ .{&.{ op(.ExtInst), 1, 30, 99, @backingInt(spec.Glsl.Length), 23 }})));

@@ -80,6 +80,29 @@ test "a header line that names nothing or is malformed is BadHeader" {
     try std.testing.expect(std.math.isNan(ok.runs[1].args[0].agg[0].f));
 }
 
+test "the interpreter traps where SPIR-V is undefined, and on textures" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const result = try wgsl.compile(a, .{ .path = "t.wgsl", .text =
+        \\@group(0) @binding(0) var t: texture_2d<f32>;
+        \\fn fetch() -> vec4f { return textureLoad(t, vec2i(0, 0), 0); }
+        \\fn div(x: i32, y: i32) -> i32 { return x / y; }
+    });
+    const m = &result.module.?;
+    var mc: interp.Machine = try .init(a, m, &.{});
+    try std.testing.expectError(error.Trap, mc.call(0, &.{}));
+    // The division without lowering's guard: its divisor replaced by the raw parameter.
+    const insts = @constCast(m.functions[1].insts);
+    const y = for (insts, 0..) |in, k| {
+        if (in.op == .param and in.op.param == 1) break k;
+    } else unreachable;
+    for (insts) |*in| {
+        if (in.op == .binary and in.op.binary.op == .div) in.op.binary.rhs = @intCast(y);
+    }
+    try std.testing.expectError(error.Trap, mc.call(1, &.{ .{ .i = 1 }, .{ .i = 0 } }));
+}
+
 test "approxEqual compares within the tolerance and never matches a pointer" {
     const one: interp.V = .{ .f = 1.0 };
     try std.testing.expect(interp.approxEqual(one, .{ .f = 1.000001 }, 1e-5));

@@ -119,8 +119,6 @@ pub const Machine = struct {
             .bool => |x| return .{ .b = x },
             .i32 => |x| return .{ .i = x },
             .u32 => |x| return .{ .u = x },
-            .f32 => |x| return .{ .f = x },
-            .abstract_int, .abstract_float => return .{ .b = false },
             .composite => |items| {
                 const out = try mc.gpa.alloc(V, items.len);
                 for (items, out) |item, *o| o.* = try mc.fromValue(item);
@@ -131,6 +129,8 @@ pub const Machine = struct {
                 for (out) |*o| o.* = try mc.fromValue(s.elem.*);
                 return .{ .agg = out };
             },
+            // f32: IR constants are concrete.
+            else => return .{ .f = v.f32 },
         }
     }
 
@@ -198,7 +198,7 @@ pub const Machine = struct {
             .global_ptr => |g| return .{ .ptr = .{ .root = .{ .global = g }, .path = &.{} } },
             .local_ptr => |l| return .{ .ptr = .{ .root = .{ .local = l }, .path = &.{} } },
             .load => |p| return try mc.clone(mc.deref(frame, vals[p].ptr).*),
-            .access => |a| return try mc.index(frame, vals[a.base], try mc.indexOf(vals[a.index])),
+            .access => |a| return try mc.index(frame, vals[a.base], vals[a.index].u),
             .access_const => |a| return try mc.index(frame, vals[a.base], a.index),
             .swizzle => |s| {
                 const out = try mc.gpa.alloc(V, s.n);
@@ -224,10 +224,7 @@ pub const Machine = struct {
             .unary => |u| return try mc.unary(u.op, vals[u.arg]),
             .binary => |b| return try mc.binary(b.op, vals[b.lhs], vals[b.rhs]),
             .select => |s| return try mc.selectV(vals[s.cond], vals[s.if_true], vals[s.if_false]),
-            .builtin => |b| {
-                if (b.fn_ == .arrayLength) return .{ .u = @intCast(mc.deref(frame, vals[b.args[0]].ptr).agg.len) };
-                return try builtinOf(mc, b.fn_, b.args, vals);
-            },
+            .builtin => |b| return try builtinOf(mc, frame, b.fn_, b.args, vals),
             .call => |c| {
                 const args = try mc.gpa.alloc(V, c.args.len);
                 for (c.args, args) |a, *o| o.* = vals[a];
@@ -243,16 +240,9 @@ pub const Machine = struct {
                 mc.discarded = true;
                 return null;
             },
-            .sample, .load_texel, .store_texel, .dimensions => return trap("textures are not interpreted", .{}),
-            .if_, .loop, .break_, .continue_, .return_ => unreachable, // handled by `block`
+            // The texture instructions; `block` runs the control flow.
+            else => return trap("{s} is not interpreted", .{@tagName(in.op)}),
         }
-    }
-
-    fn indexOf(_: *Machine, v: V) Error!u32 {
-        return switch (v) {
-            .i => |x| if (x < 0) trap("negative index {d}", .{x}) else @intCast(x),
-            else => v.u,
-        };
     }
 
     /// `base[i]` for a pointer (a pointer to the part) or a value (the part).
@@ -396,73 +386,69 @@ pub const Machine = struct {
     }
 };
 
+/// `a op b` on scalars. The verifier admits no other operator on each kind, so the last prong of each covers what is left.
 fn scalarBinary(op: ir.BinaryOp, a: V, b: V) Error!V {
     switch (a) {
         .b => |x| {
             const y = b.b;
-            return .{ .b = switch (op) {
-                .bit_and => x and y,
-                .bit_or => x or y,
-                .eq => x == y,
-                .ne => x != y,
-                else => return trap("bool operator {s}", .{@tagName(op)}),
-            } };
+            return .{
+                .b = switch (op) {
+                    .bit_and => x and y,
+                    .bit_or => x or y,
+                    .eq => x == y,
+                    else => x != y, // ne
+                },
+            };
         },
-        .i => |x| {
-            if (op == .shl or op == .shr) {
+        .i => |x| switch (op) {
+            .shl, .shr => {
                 if (b.u >= 32) return trap("shift by {d}", .{b.u});
                 const s: u5 = @intCast(b.u);
                 return .{ .i = if (op == .shl) x << s else x >> s };
-            }
-            const y = b.i;
-            switch (op) {
-                .add => return .{ .i = x +% y },
-                .sub => return .{ .i = x -% y },
-                .mul => return .{ .i = x *% y },
-                .div, .rem => {
-                    if (y == 0 or (x == std.math.minInt(i32) and y == -1)) return trap("i32 {s} {d} by {d}", .{ @tagName(op), x, y });
-                    return .{ .i = if (op == .div) @divTrunc(x, y) else @rem(x, y) };
-                },
-                .bit_and => return .{ .i = x & y },
-                .bit_or => return .{ .i = x | y },
-                .bit_xor => return .{ .i = x ^ y },
-                .eq => return .{ .b = x == y },
-                .ne => return .{ .b = x != y },
-                .lt => return .{ .b = x < y },
-                .le => return .{ .b = x <= y },
-                .gt => return .{ .b = x > y },
-                .ge => return .{ .b = x >= y },
-                .shl, .shr => unreachable,
-            }
+            },
+            .add => return .{ .i = x +% b.i },
+            .sub => return .{ .i = x -% b.i },
+            .mul => return .{ .i = x *% b.i },
+            .div, .rem => {
+                const y = b.i;
+                if (y == 0 or (x == std.math.minInt(i32) and y == -1)) return trap("i32 {s} {d} by {d}", .{ @tagName(op), x, y });
+                return .{ .i = if (op == .div) @divTrunc(x, y) else @rem(x, y) };
+            },
+            .bit_and => return .{ .i = x & b.i },
+            .bit_or => return .{ .i = x | b.i },
+            .bit_xor => return .{ .i = x ^ b.i },
+            .eq => return .{ .b = x == b.i },
+            .ne => return .{ .b = x != b.i },
+            .lt => return .{ .b = x < b.i },
+            .le => return .{ .b = x <= b.i },
+            .gt => return .{ .b = x > b.i },
+            .ge => return .{ .b = x >= b.i },
         },
-        .u => |x| {
-            if (op == .shl or op == .shr) {
+        .u => |x| switch (op) {
+            .shl, .shr => {
                 if (b.u >= 32) return trap("shift by {d}", .{b.u});
                 const s: u5 = @intCast(b.u);
                 return .{ .u = if (op == .shl) x << s else x >> s };
-            }
-            const y = b.u;
-            switch (op) {
-                .add => return .{ .u = x +% y },
-                .sub => return .{ .u = x -% y },
-                .mul => return .{ .u = x *% y },
-                .div, .rem => {
-                    if (y == 0) return trap("u32 {s} {d} by 0", .{ @tagName(op), x });
-                    return .{ .u = if (op == .div) x / y else x % y };
-                },
-                .bit_and => return .{ .u = x & y },
-                .bit_or => return .{ .u = x | y },
-                .bit_xor => return .{ .u = x ^ y },
-                .eq => return .{ .b = x == y },
-                .ne => return .{ .b = x != y },
-                .lt => return .{ .b = x < y },
-                .le => return .{ .b = x <= y },
-                .gt => return .{ .b = x > y },
-                .ge => return .{ .b = x >= y },
-                .shl, .shr => unreachable,
-            }
+            },
+            .add => return .{ .u = x +% b.u },
+            .sub => return .{ .u = x -% b.u },
+            .mul => return .{ .u = x *% b.u },
+            .div, .rem => {
+                if (b.u == 0) return trap("u32 {s} {d} by 0", .{ @tagName(op), x });
+                return .{ .u = if (op == .div) x / b.u else x % b.u };
+            },
+            .bit_and => return .{ .u = x & b.u },
+            .bit_or => return .{ .u = x | b.u },
+            .bit_xor => return .{ .u = x ^ b.u },
+            .eq => return .{ .b = x == b.u },
+            .ne => return .{ .b = x != b.u },
+            .lt => return .{ .b = x < b.u },
+            .le => return .{ .b = x <= b.u },
+            .gt => return .{ .b = x > b.u },
+            .ge => return .{ .b = x >= b.u },
         },
-        .f => |x| {
+        else => {
+            const x = a.f;
             const y = b.f;
             switch (op) {
                 .add => return .{ .f = x + y },
@@ -475,11 +461,9 @@ fn scalarBinary(op: ir.BinaryOp, a: V, b: V) Error!V {
                 .lt => return .{ .b = x < y },
                 .le => return .{ .b = x <= y },
                 .gt => return .{ .b = x > y },
-                .ge => return .{ .b = x >= y },
-                else => return trap("float operator {s}", .{@tagName(op)}),
+                else => return .{ .b = x >= y }, // ge
             }
         },
-        else => return trap("operator on a non-scalar", .{}),
     }
 }
 
@@ -579,14 +563,11 @@ fn dotV(x: V, y: V) f32 {
     return s;
 }
 
-fn builtinOf(mc: *Machine, f: ir.BuiltinFn, args: []const ir.InstId, vals: []V) Error!V {
+fn builtinOf(mc: *Machine, frame: *Frame, f: ir.BuiltinFn, args: []const ir.InstId, vals: []V) Error!V {
     const a = try mc.gpa.alloc(V, args.len);
     for (args, a) |id, *o| o.* = vals[id];
     switch (f) {
-        .cos, .cosh, .sin, .exp, .log, .floor, .fract, .round, .sqrt, .inverseSqrt, .pow, .atan2, .step, .fwidth => switch (f) {
-            inline .cos, .cosh, .sin, .exp, .log, .floor, .fract, .round, .sqrt, .inverseSqrt, .pow, .atan2, .step, .fwidth => |k| return zipN(mc, a, applyFloat(k)),
-            else => unreachable,
-        },
+        inline .cos, .cosh, .sin, .exp, .log, .floor, .fract, .round, .sqrt, .inverseSqrt, .pow, .atan2, .step, .fwidth => |k| return zipN(mc, a, applyFloat(k)),
         .abs => return zipN(mc, a, absF),
         .max => return zipN(mc, a, minmax(true)),
         .min => return zipN(mc, a, minmax(false)),
@@ -625,7 +606,7 @@ fn builtinOf(mc: *Machine, f: ir.BuiltinFn, args: []const ir.InstId, vals: []V) 
             out[2] = .{ .f = x[0].f * y[1].f - x[1].f * y[0].f };
             return .{ .agg = out };
         },
-        .arrayLength => return trap("arrayLength needs the frame", .{}),
+        .arrayLength => return .{ .u = @intCast(mc.deref(frame, vals[args[0]].ptr).agg.len) },
     }
 }
 
