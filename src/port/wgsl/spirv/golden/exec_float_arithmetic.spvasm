@@ -1,0 +1,112 @@
+; SPIR-V 1.3, bound 59
+OpCapability Shader
+OpCapability Linkage
+OpMemoryModel Logical GLSL450
+OpName %13 "a"
+OpName %14 "b"
+OpName %1 "add_f"
+OpName %17 "a"
+OpName %18 "b"
+OpName %2 "sub_f"
+OpName %21 "a"
+OpName %22 "b"
+OpName %3 "mul_f"
+OpName %25 "a"
+OpName %26 "b"
+OpName %4 "div_f"
+OpName %29 "a"
+OpName %30 "b"
+OpName %5 "rem_f"
+OpName %35 "a"
+OpName %36 "b"
+OpName %6 "vadd"
+OpName %41 "a"
+OpName %42 "b"
+OpName %7 "vsub"
+OpName %47 "a"
+OpName %48 "b"
+OpName %8 "vmul"
+OpName %51 "a"
+OpName %52 "b"
+OpName %9 "vdiv"
+OpName %55 "a"
+OpName %56 "b"
+OpName %10 "vrem"
+%11 = OpTypeFloat 32
+%12 = OpTypeFunction %11 %11 %11
+%33 = OpTypeVector %11 4
+%34 = OpTypeFunction %33 %33 %33
+%39 = OpTypeVector %11 3
+%40 = OpTypeFunction %39 %39 %39
+%45 = OpTypeVector %11 2
+%46 = OpTypeFunction %45 %45 %45
+%1 = OpFunction %11 0 %12
+%13 = OpFunctionParameter %11
+%14 = OpFunctionParameter %11
+%15 = OpLabel
+%16 = OpFAdd %11 %13 %14
+OpReturnValue %16
+OpFunctionEnd
+%2 = OpFunction %11 0 %12
+%17 = OpFunctionParameter %11
+%18 = OpFunctionParameter %11
+%19 = OpLabel
+%20 = OpFSub %11 %17 %18
+OpReturnValue %20
+OpFunctionEnd
+%3 = OpFunction %11 0 %12
+%21 = OpFunctionParameter %11
+%22 = OpFunctionParameter %11
+%23 = OpLabel
+%24 = OpFMul %11 %21 %22
+OpReturnValue %24
+OpFunctionEnd
+%4 = OpFunction %11 0 %12
+%25 = OpFunctionParameter %11
+%26 = OpFunctionParameter %11
+%27 = OpLabel
+%28 = OpFDiv %11 %25 %26
+OpReturnValue %28
+OpFunctionEnd
+%5 = OpFunction %11 0 %12
+%29 = OpFunctionParameter %11
+%30 = OpFunctionParameter %11
+%31 = OpLabel
+%32 = OpFRem %11 %29 %30
+OpReturnValue %32
+OpFunctionEnd
+%6 = OpFunction %33 0 %34
+%35 = OpFunctionParameter %33
+%36 = OpFunctionParameter %33
+%37 = OpLabel
+%38 = OpFAdd %33 %35 %36
+OpReturnValue %38
+OpFunctionEnd
+%7 = OpFunction %39 0 %40
+%41 = OpFunctionParameter %39
+%42 = OpFunctionParameter %39
+%43 = OpLabel
+%44 = OpFSub %39 %41 %42
+OpReturnValue %44
+OpFunctionEnd
+%8 = OpFunction %45 0 %46
+%47 = OpFunctionParameter %45
+%48 = OpFunctionParameter %45
+%49 = OpLabel
+%50 = OpFMul %45 %47 %48
+OpReturnValue %50
+OpFunctionEnd
+%9 = OpFunction %45 0 %46
+%51 = OpFunctionParameter %45
+%52 = OpFunctionParameter %45
+%53 = OpLabel
+%54 = OpFDiv %45 %51 %52
+OpReturnValue %54
+OpFunctionEnd
+%10 = OpFunction %39 0 %40
+%55 = OpFunctionParameter %39
+%56 = OpFunctionParameter %39
+%57 = OpLabel
+%58 = OpFRem %39 %55 %56
+OpReturnValue %58
+OpFunctionEnd

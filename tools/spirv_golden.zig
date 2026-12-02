@@ -3,13 +3,16 @@
 //!
 //! It writes `src/port/wgsl/spirv/golden/shaders.spvasm` for wgz's shader set (the composed texts of the shader build step,
 //! `wgz_shader_texts`), `<name>.spvasm` for each of the wasm-only shader files (`wgsl.golden.sources`),
-//! `lower_<name>.spvasm` for each synthetic lowering case, and `samples.spvasm` for the samples (`wgsl.spirv.samples`).
+//! `<phase>_<name>.spvasm` for each case of `cases/lower` and `cases/exec`, and `samples.spvasm` for the samples
+//! (`wgsl.spirv.samples`).
 const std = @import("std");
 const wgsl = @import("wgsl");
 const texts = @import("wgz_shader_texts");
 
 const golden_dir = "src/port/wgsl/spirv/golden";
-const lower_dir = "src/port/wgsl/cases/lower";
+const cases_dir = "src/port/wgsl/cases";
+/// The case phases with goldens: their files emitted with every function.
+const phases = [_][]const u8{ "lower", "exec" };
 
 fn writeAll(gpa: std.mem.Allocator, io: std.Io, w: *std.Io.Writer) !void {
     const cwd = std.Io.Dir.cwd();
@@ -40,21 +43,23 @@ fn writeAll(gpa: std.mem.Allocator, io: std.Io, w: *std.Io.Writer) !void {
         try cwd.writeFile(io, .{ .sub_path = golden_dir ++ "/samples.spvasm", .data = dump });
         try w.print("{s}/samples.spvasm: {d} samples\n", .{ golden_dir, wgsl.spirv.samples.all.len });
     }
-    var dir = try cwd.openDir(io, lower_dir, .{ .iterate = true });
-    defer dir.close(io);
-    var it = dir.iterate();
-    while (try it.next(io)) |entry| {
-        if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".wgsl")) continue;
-        var arena: std.heap.ArenaAllocator = .init(gpa);
-        defer arena.deinit();
-        const a = arena.allocator();
-        const text = try dir.readFileAlloc(io, entry.name, a, .unlimited);
-        var out: std.Io.Writer.Allocating = .init(a);
-        const stem = entry.name[0 .. entry.name.len - ".wgsl".len];
-        try wgsl.spirv.golden.dump(a, &out.writer, stem, text);
-        const path = try std.fmt.allocPrint(a, "{s}/lower_{s}.spvasm", .{ golden_dir, stem });
-        try cwd.writeFile(io, .{ .sub_path = path, .data = out.written() });
-        try w.print("{s}\n", .{path});
+    inline for (phases) |phase| {
+        var dir = try cwd.openDir(io, cases_dir ++ "/" ++ phase, .{ .iterate = true });
+        defer dir.close(io);
+        var it = dir.iterate();
+        while (try it.next(io)) |entry| {
+            if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".wgsl")) continue;
+            var arena: std.heap.ArenaAllocator = .init(gpa);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const text = try dir.readFileAlloc(io, entry.name, a, .unlimited);
+            var out: std.Io.Writer.Allocating = .init(a);
+            const stem = entry.name[0 .. entry.name.len - ".wgsl".len];
+            try wgsl.spirv.golden.dump(a, &out.writer, stem, text);
+            const path = try std.fmt.allocPrint(a, "{s}/{s}_{s}.spvasm", .{ golden_dir, phase, stem });
+            try cwd.writeFile(io, .{ .sub_path = path, .data = out.written() });
+            try w.print("{s}\n", .{path});
+        }
     }
 }
 

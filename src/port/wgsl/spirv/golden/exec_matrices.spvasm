@@ -1,0 +1,134 @@
+; SPIR-V 1.3, bound 86
+OpCapability Shader
+OpCapability Linkage
+OpMemoryModel Logical GLSL450
+OpName %15 "m"
+OpName %16 "v"
+OpName %1 "mv"
+OpName %20 "v"
+OpName %21 "m"
+OpName %2 "vm"
+OpName %27 "a"
+OpName %28 "b"
+OpName %3 "mm"
+OpName %32 "m"
+OpName %33 "s"
+OpName %4 "ms"
+OpName %37 "s"
+OpName %38 "m"
+OpName %5 "sm"
+OpName %42 "a"
+OpName %43 "b"
+OpName %6 "add3"
+OpName %57 "a"
+OpName %58 "b"
+OpName %7 "sub4x2"
+OpName %76 "m"
+OpName %77 "v"
+OpName %8 "mv4"
+OpName %82 "a"
+OpName %83 "b"
+OpName %9 "mm2"
+%10 = OpTypeFloat 32
+%11 = OpTypeVector %10 3
+%12 = OpTypeMatrix %11 2
+%13 = OpTypeVector %10 2
+%14 = OpTypeFunction %11 %12 %13
+%19 = OpTypeFunction %13 %11 %12
+%24 = OpTypeMatrix %11 3
+%25 = OpTypeMatrix %13 3
+%26 = OpTypeFunction %24 %12 %25
+%31 = OpTypeFunction %12 %12 %10
+%36 = OpTypeFunction %12 %10 %12
+%41 = OpTypeFunction %24 %24 %24
+%55 = OpTypeMatrix %13 4
+%56 = OpTypeFunction %55 %55 %55
+%73 = OpTypeVector %10 4
+%74 = OpTypeMatrix %73 4
+%75 = OpTypeFunction %73 %74 %73
+%80 = OpTypeMatrix %13 2
+%81 = OpTypeFunction %80 %80 %80
+%1 = OpFunction %11 0 %14
+%15 = OpFunctionParameter %12
+%16 = OpFunctionParameter %13
+%17 = OpLabel
+%18 = OpMatrixTimesVector %11 %15 %16
+OpReturnValue %18
+OpFunctionEnd
+%2 = OpFunction %13 0 %19
+%20 = OpFunctionParameter %11
+%21 = OpFunctionParameter %12
+%22 = OpLabel
+%23 = OpVectorTimesMatrix %13 %20 %21
+OpReturnValue %23
+OpFunctionEnd
+%3 = OpFunction %24 0 %26
+%27 = OpFunctionParameter %12
+%28 = OpFunctionParameter %25
+%29 = OpLabel
+%30 = OpMatrixTimesMatrix %24 %27 %28
+OpReturnValue %30
+OpFunctionEnd
+%4 = OpFunction %12 0 %31
+%32 = OpFunctionParameter %12
+%33 = OpFunctionParameter %10
+%34 = OpLabel
+%35 = OpMatrixTimesScalar %12 %32 %33
+OpReturnValue %35
+OpFunctionEnd
+%5 = OpFunction %12 0 %36
+%37 = OpFunctionParameter %10
+%38 = OpFunctionParameter %12
+%39 = OpLabel
+%40 = OpMatrixTimesScalar %12 %38 %37
+OpReturnValue %40
+OpFunctionEnd
+%6 = OpFunction %24 0 %41
+%42 = OpFunctionParameter %24
+%43 = OpFunctionParameter %24
+%44 = OpLabel
+%45 = OpCompositeExtract %11 %42 0
+%46 = OpCompositeExtract %11 %43 0
+%47 = OpFAdd %11 %45 %46
+%48 = OpCompositeExtract %11 %42 1
+%49 = OpCompositeExtract %11 %43 1
+%50 = OpFAdd %11 %48 %49
+%51 = OpCompositeExtract %11 %42 2
+%52 = OpCompositeExtract %11 %43 2
+%53 = OpFAdd %11 %51 %52
+%54 = OpCompositeConstruct %24 %47 %50 %53
+OpReturnValue %54
+OpFunctionEnd
+%7 = OpFunction %55 0 %56
+%57 = OpFunctionParameter %55
+%58 = OpFunctionParameter %55
+%59 = OpLabel
+%60 = OpCompositeExtract %13 %57 0
+%61 = OpCompositeExtract %13 %58 0
+%62 = OpFSub %13 %60 %61
+%63 = OpCompositeExtract %13 %57 1
+%64 = OpCompositeExtract %13 %58 1
+%65 = OpFSub %13 %63 %64
+%66 = OpCompositeExtract %13 %57 2
+%67 = OpCompositeExtract %13 %58 2
+%68 = OpFSub %13 %66 %67
+%69 = OpCompositeExtract %13 %57 3
+%70 = OpCompositeExtract %13 %58 3
+%71 = OpFSub %13 %69 %70
+%72 = OpCompositeConstruct %55 %62 %65 %68 %71
+OpReturnValue %72
+OpFunctionEnd
+%8 = OpFunction %73 0 %75
+%76 = OpFunctionParameter %74
+%77 = OpFunctionParameter %73
+%78 = OpLabel
+%79 = OpMatrixTimesVector %73 %76 %77
+OpReturnValue %79
+OpFunctionEnd
+%9 = OpFunction %80 0 %81
+%82 = OpFunctionParameter %80
+%83 = OpFunctionParameter %80
+%84 = OpLabel
+%85 = OpMatrixTimesMatrix %80 %82 %83
+OpReturnValue %85
+OpFunctionEnd

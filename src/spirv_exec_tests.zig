@@ -1,8 +1,8 @@
 //! The SPIR-V execution harness (docs/design/spirv-emitter.md, "Execution testing"). Every `// run` line of the `lower` and
 //! `exec` cases whose function takes and returns host-shareable values (bools travel as `u32`) runs three ways:
 //! - the case's WGSL, with a compute entry point `wgz_exec` appended that calls the function, through naga's WGSL front end;
-//! - the same text compiled by the port's front end and emitted as SPIR-V (`wgz_exec` its only entry point), through naga's
-//!   SPIR-V front end;
+//! - the same text compiled by the port's front end and emitted as SPIR-V (`wgz_exec` its only entry point), checked by
+//!   `spirv.check.types`, through naga's SPIR-V front end;
 //! - the IR interpreter (`wgsl.ir_interp`).
 //! One dispatch per function runs all its lines, one invocation each, reading the arguments from `wgz_in` and writing results to
 //! `wgz_out`, both packed with the layouts of the port's type pool. Integers and bools must agree exactly; floats within 2 ULP
@@ -44,9 +44,9 @@ const Skip = enum {
 /// A leg of the harness that runs on the GPU.
 const Leg = enum { wgsl, spirv };
 
-const saturation = "naga's float-to-integer conversion clamps to the largest float below the limit (2147483520, 4294967040) where WGSL saturates to the limit (as Tint does), and takes NaN to the low end (WGSL leaves NaN's result indeterminate; the port's lowering picks 0)";
+const saturation = "naga's float-to-integer conversion clamps to the largest float below the limit (2147483520, 4294967040) where WGSL saturates to the limit (as Tint does), and takes NaN to the low end (WGSL leaves NaN's result indeterminate; the lowering's 0 is not guaranteed either)";
 const unordered = "naga's SPIR-V back end writes a float != as OpFOrdNotEqual, which is false for NaN; WGSL's != is true";
-const nan_folded = "DXC folds the lowering's NaN test x == x to true (HLSL assumes no NaN), so the NaN reaches naga's clamp of the conversion";
+const nan_folded = "DXC folds the lowering's NaN test x == x to true (HLSL assumes no NaN, as a Vulkan driver may without SignedZeroInfNanPreserve), so the NaN reaches naga's clamp of the conversion; WGSL leaves the result indeterminate, so this is no defect";
 
 /// Run lines whose result on a leg differs from WGSL's (or from the port's choice where WGSL leaves it open) because of naga or
 /// the platform compiler behind it, on `backend` (every backend when null), with why. Never worked around in the emitter or the
@@ -410,6 +410,12 @@ fn runFunction(a: Allocator, h: *Headless, tally: *Tally, case: Case, fi: ir.Fun
     var via_spirv: ?[]u8 = null;
     var emitted = true;
     if (wgsl.spirv.emit(a, &only, .{})) |out| {
+        // naga rebuilds types from the operands, so a wrong result type would pass its leg unseen.
+        if (try wgsl.spirv.check.typesOf(a, out.words)) |why| {
+            std.debug.print("{s}: {s}: the SPIR-V fails check.types: {s}\n", .{ label, f.name, why });
+            tally.failed += runs.len;
+            return;
+        }
         switch (try dispatch(a, h, .{ .spirv = out.words }, group, input, out_stride * n, n)) {
             .bytes => |bytes| via_spirv = bytes,
             .refused => |why| {
