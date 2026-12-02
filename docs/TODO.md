@@ -124,14 +124,6 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [c] `01M6VW929` (seq 41) Emitter slice 1: SPIRV-Tools built from source (spirv-val, spirv-dis) as a pinned lazy source dependency (docs/design/spirv-emitter.md#Validating the output)
-
-  <details><summary>Slice 1 of docs/design/spirv-emitter.md. Waits on the ruling about…</summary>
-
-  Slice 1 of docs/design/spirv-emitter.md. Waits on the ruling about running upstream's python3 table generators at build time.
-
-  </details>
-
 - [c] `01M6VW9AZ` (seq 43) Emitter slice 3: expressions, GLSL.std.450, spills, and the three-oracle execution harness (cases/exec) (docs/design/spirv-emitter.md#Slices)
 
   Slice 3 of docs/design/spirv-emitter.md.
