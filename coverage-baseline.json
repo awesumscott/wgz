@@ -1,11 +1,11 @@
 {
 	"coverage": {
-		"percent": 99.52,
-		"covered": 16841,
-		"total": 16922,
+		"percent": 99.54,
+		"covered": 17573,
+		"total": 17654,
 		"tests": {
-			"passed": 1033,
-			"skipped": 30,
+			"passed": 1066,
+			"skipped": 31,
 			"failed": 0
 		},
 		"files": {
@@ -49,6 +49,7 @@
 			"port/wgsl/golden.zig": 100.0,
 			"port/wgsl/interface.zig": 100.0,
 			"port/wgsl/ir.zig": 100.0,
+			"port/wgsl/ir_interp.zig": 100.0,
 			"port/wgsl/ir_print.zig": 100.0,
 			"port/wgsl/ir_verify.zig": 100.0,
 			"port/wgsl/lexer.zig": 100.0,
@@ -62,7 +63,6 @@
 			"port/wgsl/spirv/emit.zig": 100.0,
 			"port/wgsl/spirv/golden.zig": 100.0,
 			"port/wgsl/spirv/reader.zig": 100.0,
-			"port/wgsl/spirv/samples.zig": 100.0,
 			"port/wgsl/spirv/spec.zig": 100.0,
 			"port/wgsl/spirv/spirv.zig": 100.0,
 			"port/wgsl/spirv_tools.zig": 100.0,
@@ -81,6 +81,7 @@
 			"build/shader_dump.zig",
 			"demo_win32.zig",
 			"port/shader_abi.zig",
+			"port/wgsl/spirv/samples.zig",
 			"shaders.zig",
 			"surface.zig",
 			"surface_win32.zig",
