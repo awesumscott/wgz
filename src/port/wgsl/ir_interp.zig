@@ -519,7 +519,7 @@ fn applyFloat(comptime kind: ir.BuiltinFn) fn ([]const V) V {
                 .log => @log(x),
                 .floor => @floor(x),
                 .fract => x - @floor(x),
-                .round => @round(x),
+                .round => roundEven(x),
                 .sqrt => @sqrt(x),
                 .inverseSqrt => 1.0 / @sqrt(x),
                 .abs => @abs(x),
@@ -531,6 +531,14 @@ fn applyFloat(comptime kind: ir.BuiltinFn) fn ([]const V) V {
             } };
         }
     }.f;
+}
+
+/// The integer nearest to `x`, halfway cases to the even one (WGSL's `round`, `GLSL.std.450 RoundEven`).
+fn roundEven(x: f32) f32 {
+    const f = @floor(x);
+    const d = x - f;
+    if (d != 0.5) return @round(x);
+    return if (@mod(f, 2.0) == 0) f else f + 1;
 }
 
 fn minmax(comptime is_max: bool) fn ([]const V) V {
@@ -584,7 +592,16 @@ fn builtinOf(mc: *Machine, f: ir.BuiltinFn, args: []const ir.InstId, vals: []V) 
         .clamp => return zipN(mc, a, clampF),
         .mix => return zipN(mc, a, mixF),
         .smoothstep => return zipN(mc, a, smoothF),
-        .dot => return .{ .f = if (a[0] == .agg) dotV(a[0], a[1]) else a[0].f * a[1].f },
+        .dot => {
+            // Integer dot products wrap, like the multiplications and additions they are.
+            var sum: V = switch (a[0].agg[0]) {
+                .i => .{ .i = 0 },
+                .u => .{ .u = 0 },
+                else => .{ .f = 0 },
+            };
+            for (a[0].agg, a[1].agg) |p, q| sum = try scalarBinary(.add, sum, try scalarBinary(.mul, p, q));
+            return sum;
+        },
         .length => return .{ .f = if (a[0] == .agg) @sqrt(dotV(a[0], a[0])) else @abs(a[0].f) },
         .normalize => {
             const len = @sqrt(dotV(a[0], a[0]));

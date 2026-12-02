@@ -732,7 +732,8 @@ fn shaderTextsModule(b: *std.Build) *std.Build.Module {
 
 /// Phases of `src/port/wgsl/cases/` whose cases `zig build test` runs; each front-end slice adds its own. The other phase
 /// directories hold cases for later slices: only `wgsl-oracle` looks at them, so the measured oracle verdicts are on record.
-const live_phases = [_][]const u8{ "parse", "resolve", "types", "builtins", "statements", "interface", "uniformity", "lower" };
+/// `exec` holds accept cases with run lines only, judged by the whole pipeline (docs/design/spirv-emitter.md, "Execution testing").
+const live_phases = [_][]const u8{ "parse", "resolve", "types", "builtins", "statements", "interface", "uniformity", "lower", "exec" };
 
 /// Files outside the cases directory that both the front end and the oracles must accept: shaders the repo ships, read
 /// from their one home instead of copied (a copy can drift). Each is copied into the case set as `corpus/<basename>`.

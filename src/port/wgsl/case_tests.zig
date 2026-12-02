@@ -20,7 +20,8 @@ test "every live case gives the verdict its header states" {
             continue;
         };
         const src: wgsl.Source = .{ .path = c.name, .text = c.text };
-        const last = std.meta.stringToEnum(wgsl.Phase, c.phase) orelse {
+        // The execution cases run the whole pipeline.
+        const last = if (std.mem.eql(u8, c.phase, "exec")) .lower else std.meta.stringToEnum(wgsl.Phase, c.phase) orelse {
             std.debug.print("{s}/{s}: live phase is not a wgsl.Phase\n", .{ c.phase, c.name });
             failed += 1;
             continue;
