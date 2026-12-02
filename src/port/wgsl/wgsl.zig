@@ -37,6 +37,8 @@ pub const lower = @import("lower.zig");
 pub const ir_print = @import("ir_print.zig");
 /// Golden IR dumps and the extraction of wgz's own shaders.
 pub const golden = @import("golden.zig");
+/// A reference interpreter for the IR.
+pub const ir_interp = @import("ir_interp.zig");
 /// The IR's invariants, checked.
 pub const ir_verify = @import("ir_verify.zig");
 /// The SPIR-V emitter.
