@@ -124,10 +124,6 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [c] `01M6VW9AZ` (seq 43) Emitter slice 3: expressions, GLSL.std.450, spills, and the three-oracle execution harness (cases/exec) (docs/design/spirv-emitter.md#Slices)
-
-  Slice 3 of docs/design/spirv-emitter.md.
-
 - [ ] `01M6VW9FS` (seq 44) Emitter slice 4: structured control flow (selection and loop merges, OpUnreachable, discard as demote) (docs/design/spirv-emitter.md#Slices)
 
   Slice 4 of docs/design/spirv-emitter.md.

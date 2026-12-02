@@ -7,3 +7,4 @@
 {"op":"setState","id":"01M6VW929NJJCBWWAFS4X70E0T","state":"leased","holder":"emitter-s1-worktree","ts":1796244489055}
 {"op":"setState","id":"01M6VW9AZSCQ622XEH51YB3JN6","state":"leased","holder":"emitter-s3-worktree","ts":1796244489064}
 {"op":"setState","id":"01M6VW929NJJCBWWAFS4X70E0T","state":"done","ts":1796250917427}
+{"op":"setState","id":"01M6VW9AZSCQ622XEH51YB3JN6","state":"done","ts":1796254263699}
