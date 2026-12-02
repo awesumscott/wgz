@@ -510,7 +510,9 @@ const Lowerer = struct {
         return l.emit(ty, span, .{ .binary = .{ .op = .bit_and, .lhs = amount, .rhs = try l.shaped(ty, .{ .u32 = 31 }, span) } });
     }
 
-    /// `i32(x)` and `u32(x)` for a float `x`: NaN becomes 0 and out-of-range values saturate, as WGSL says (SPIR-V leaves both undefined).
+    /// `i32(x)` and `u32(x)` for a float `x`: out-of-range values saturate, as WGSL says (SPIR-V leaves them undefined). NaN, whose
+    /// result WGSL leaves indeterminate, is tested with `x == x` and made 0; without `SignedZeroInfNanPreserve` a driver may fold
+    /// that test (DXC does), so 0 is what the interpreter and lavapipe give, not a guarantee.
     fn floatToInteger(l: *Lowerer, x: InstId, ty: TypeId, span: source.Span) Error!InstId {
         const float_ty = l.typeOf(x);
         const flag = try l.boolLike(float_ty);
