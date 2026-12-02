@@ -1,0 +1,217 @@
+//! spirv-val over the emitter's output, and the SPIRV-Tools wrapper's own tests (docs/design/spirv-emitter.md, "Validating the
+//! output"). The root of its own host test module, linked with SPIRV-Tools (C++), so the wgz module never links C++.
+//!
+//! Every accept case, corpus file, sample and entry of wgz's shader set the emitter can write is validated in the Vulkan 1.3
+//! environment with `uniformBufferStandardLayout`. A module spirv-val rejects is an emitter bug: it is fixed in the emitter, never
+//! listed here. Modules the emitter cannot write yet (`error.NotYetEmitted`) are counted and printed.
+const std = @import("std");
+const cases = @import("wgsl_cases");
+const texts = @import("wgz_shader_texts");
+const wgsl = @import("wgsl");
+const spirv_tools = @import("spirv_tools.zig");
+const spirv = wgsl.spirv;
+
+const gpa = std.testing.allocator;
+
+/// Assembles a fixture, failing with the assembler's message when it does not assemble.
+fn assembleFixture(text: []const u8) ![]u32 {
+    var diag: spirv_tools.Diagnostic = undefined;
+    return spirv_tools.assemble(gpa, text, &diag) catch |e| {
+        if (e == error.Invalid) {
+            defer diag.deinit(gpa);
+            std.debug.print("the fixture does not assemble: {s}\n", .{diag.text});
+        }
+        return e;
+    };
+}
+
+test "a minimal compute shader assembles and validates clean" {
+    const words = try assembleFixture(@embedFile("spirv/fixtures/compute_minimal.spvasm"));
+    defer gpa.free(words);
+    try std.testing.expectEqual(@as(u32, 0x07230203), words[0]);
+    // SPIR-V 1.3, the version the emitter writes.
+    try std.testing.expectEqual(@as(u32, 0x00010300), words[1]);
+    try std.testing.expect(try spirv_tools.validate(gpa, words, .{}) == null);
+}
+
+test "a storage buffer struct without Block fails with spirv-val's message" {
+    const words = try assembleFixture(@embedFile("spirv/fixtures/storage_missing_block.spvasm"));
+    defer gpa.free(words);
+    var diag = (try spirv_tools.validate(gpa, words, .{})).?;
+    defer diag.deinit(gpa);
+    try std.testing.expect(std.mem.indexOf(u8, diag.text, "Block") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diag.text, "StorageBuffer") != null);
+}
+
+test "MatrixStride 8 on a mat2x2 uniform member fails without the standard layout option and passes with it" {
+    const words = try assembleFixture(@embedFile("spirv/fixtures/uniform_mat2x2_stride8.spvasm"));
+    defer gpa.free(words);
+    var diag = (try spirv_tools.validate(gpa, words, .{ .uniform_buffer_standard_layout = false })).?;
+    defer diag.deinit(gpa);
+    try std.testing.expect(std.mem.indexOf(u8, diag.text, "Matrix with a stride 8 not satisfying alignment to 16") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diag.text, "uniformBufferStandardLayout") != null);
+    try std.testing.expect(try spirv_tools.validate(gpa, words, .{}) == null);
+}
+
+test "disassembly prints numeric ids and no header, and assembles back to the same words" {
+    const words = try assembleFixture(@embedFile("spirv/fixtures/compute_minimal.spvasm"));
+    defer gpa.free(words);
+    const text = try spirv_tools.disassemble(gpa, words, null);
+    defer gpa.free(text);
+    try std.testing.expect(std.mem.startsWith(u8, text, "OpCapability Shader\n"));
+    try std.testing.expect(std.mem.indexOf(u8, text, "OpEntryPoint GLCompute %") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "%main") == null);
+    const again = try assembleFixture(text);
+    defer gpa.free(again);
+    try std.testing.expectEqualSlices(u32, words, again);
+}
+
+test "assembly that does not parse and words that are not a module report SPIRV-Tools' diagnostic" {
+    var diag: spirv_tools.Diagnostic = undefined;
+    try std.testing.expectError(error.Invalid, spirv_tools.assemble(gpa, "OpCapability Shader\n%1 = OpNoSuchThing\n", &diag));
+    try std.testing.expectEqual(@as(usize, 1), diag.line);
+    try std.testing.expect(diag.text.len > 0);
+    diag.deinit(gpa);
+    try std.testing.expectError(error.Invalid, spirv_tools.assemble(gpa, "OpBogus\n", null));
+    // An empty module is refused for its missing entry point alone (see `Tally.no_entry_point`).
+    const empty = try assembleFixture("OpCapability Shader\nOpMemoryModel Logical GLSL450\n");
+    defer gpa.free(empty);
+    var no_entry = (try spirv_tools.validate(gpa, empty, .{})).?;
+    defer no_entry.deinit(gpa);
+    try std.testing.expect(std.mem.startsWith(u8, no_entry.text, no_entry_point_message));
+
+    const not_a_module = [_]u32{ 0x07230203, 0x00010300, 0, 1, 0, 0xdeadbeef };
+    try std.testing.expectError(error.Invalid, spirv_tools.disassemble(gpa, &not_a_module, &diag));
+    try std.testing.expect(diag.text.len > 0);
+    diag.deinit(gpa);
+    try std.testing.expectError(error.Invalid, spirv_tools.disassemble(gpa, &not_a_module, null));
+    var invalid = (try spirv_tools.validate(gpa, &not_a_module, .{})).?;
+    defer invalid.deinit(gpa);
+    try std.testing.expect(invalid.text.len > 0);
+}
+
+test "the wrapper frees what it allocated when an allocation fails" {
+    const words = try assembleFixture(@embedFile("spirv/fixtures/storage_missing_block.spvasm"));
+    defer gpa.free(words);
+    const S = struct {
+        fn run(a: std.mem.Allocator, w: []const u32) !void {
+            const text = try spirv_tools.disassemble(a, w, null);
+            defer a.free(text);
+            const back = try spirv_tools.assemble(a, text, null);
+            defer a.free(back);
+            if (try spirv_tools.validate(a, back, .{})) |d| d.deinit(a);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(gpa, S.run, .{words});
+}
+
+/// What the modules came to.
+const Tally = struct {
+    valid: usize = 0,
+    not_yet: usize = 0,
+    no_ir: usize = 0,
+    /// Modules without an entry point: valid WGSL, but SPIR-V without `Linkage` (which Vulkan does not allow) must have one, so
+    /// spirv-val refuses them for that alone. They hold nothing but the header, since only reachable functions are emitted, and the
+    /// port creates no `VkShaderModule` for one.
+    no_entry_point: usize = 0,
+    invalid: usize = 0,
+};
+
+/// spirv-val's message for a module without `OpEntryPoint`.
+const no_entry_point_message = "No OpEntryPoint instruction was found.";
+
+/// Compiles, emits and validates `text`, counting the outcome in `tally` and printing spirv-val's message for an invalid module.
+fn validateText(tally: *Tally, label: []const u8, text: []const u8, unclamp: bool) !void {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const result = try wgsl.compile(arena.allocator(), .{ .path = label, .text = text });
+    var module = result.module orelse {
+        tally.no_ir += 1;
+        return;
+    };
+    if (unclamp) spirv.samples.unclamp(&module);
+    const out = spirv.emit(arena.allocator(), &module, .{}) catch |e| switch (e) {
+        error.NotYetEmitted => {
+            tally.not_yet += 1;
+            return;
+        },
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    if (try spirv_tools.validate(arena.allocator(), out.words, .{})) |diag| {
+        if (module.entry_points.len == 0 and std.mem.startsWith(u8, diag.text, no_entry_point_message)) {
+            tally.no_entry_point += 1;
+            return;
+        }
+        std.debug.print("{s}: spirv-val rejects the SPIR-V: {s}\n", .{ label, diag.text });
+        tally.invalid += 1;
+        return;
+    }
+    tally.valid += 1;
+}
+
+test "spirv-val accepts the SPIR-V of every accept case and corpus file the emitter can write" {
+    var tally: Tally = .{};
+    for (cases.all) |case| {
+        const h = try wgsl.case.parseHeader(case.text);
+        if (!case.live or h.expect != .accept) continue;
+        var buf: [256]u8 = undefined;
+        try validateText(&tally, try std.fmt.bufPrint(&buf, "{s}/{s}", .{ case.phase, case.name }), case.text, false);
+    }
+    for (cases.corpus) |case| try validateText(&tally, case.name, case.text, false);
+    std.debug.print("spirv-val, cases: {d} valid, {d} without an entry point, {d} not emitted yet, {d} without IR\n", .{ tally.valid, tally.no_entry_point, tally.not_yet, tally.no_ir });
+    try std.testing.expectEqual(@as(usize, 0), tally.invalid);
+    try std.testing.expect(tally.valid > 0);
+}
+
+test "spirv-val accepts the SPIR-V of every sample" {
+    var tally: Tally = .{};
+    for (spirv.samples.all) |s| try validateText(&tally, s.name, s.text, s.unclamp);
+    try std.testing.expectEqual(@as(usize, 0), tally.invalid);
+    try std.testing.expectEqual(@as(usize, 0), tally.no_ir);
+    try std.testing.expectEqual(spirv.samples.all.len, tally.valid);
+}
+
+test "spirv-val accepts the SPIR-V of every shader of wgz's set the emitter can write" {
+    var tally: Tally = .{};
+    for (texts.all) |t| try validateText(&tally, t.name, t.text, false);
+    std.debug.print("spirv-val, wgz_shaders: {d} valid, {d} not emitted yet\n", .{ tally.valid, tally.not_yet });
+    try std.testing.expectEqual(@as(usize, 0), tally.invalid);
+    try std.testing.expectEqual(@as(usize, 0), tally.no_ir);
+    try std.testing.expect(tally.valid > 0);
+}
+
+test "spirv-val accepts the modules naga refuses (sample_mask in both directions, a workgroup variable's zero initializer)" {
+    for ([_][]const u8{
+        "@fragment fn fs(@builtin(sample_mask) m: u32) {}",
+        "@fragment fn fs() -> @builtin(sample_mask) u32 { return 1u; }",
+        "var<workgroup> w: array<u32, 4>;\n@compute @workgroup_size(1) fn main() { w[1] = 5u; }",
+    }) |text| {
+        var tally: Tally = .{};
+        try validateText(&tally, "naga refuses", text, false);
+        try std.testing.expectEqual(@as(usize, 1), tally.valid);
+    }
+}
+
+test "SampleId and SampleMask fragment inputs need Flat, which the emitter writes" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const result = try wgsl.compile(a, .{ .path = "flat.wgsl", .text = "@fragment fn fs(@builtin(sample_index) i: u32, @builtin(sample_mask) m: u32) {}" });
+    const words = (try spirv.emit(a, &result.module.?, .{})).words;
+    try std.testing.expect(try spirv_tools.validate(a, words, .{}) == null);
+    // The same module without its `OpDecorate %x Flat`s: spirv-val requires Flat on integer fragment inputs, built-ins included.
+    var stripped: std.ArrayList(u32) = .empty;
+    try stripped.appendSlice(a, words[0..5]);
+    var flats: usize = 0;
+    var i: usize = 5;
+    while (i < words.len) {
+        const n = words[i] >> 16;
+        if (words[i] & 0xffff == @backingInt(spirv.spec.Op.Decorate) and words[i + 2] == @backingInt(spirv.spec.Decoration.Flat)) {
+            flats += 1;
+        } else try stripped.appendSlice(a, words[i .. i + n]);
+        i += n;
+    }
+    try std.testing.expectEqual(@as(usize, 2), flats);
+    const refused = (try spirv_tools.validate(a, stripped.items, .{})).?;
+    try std.testing.expect(std.mem.indexOf(u8, refused.text, "VUID-StandaloneSpirv-Flat-04744") != null);
+}

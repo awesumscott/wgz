@@ -44,6 +44,9 @@ pub fn build(b: *std.Build) !void {
     addShaderStepTests(b, test_step, optimize, impl, shader_choice);
     // naga is wgpu-native's compiler, so its oracle tool links wgpu-native whatever `-Dgpu-impl` says.
     try addWgsl(b, test_step, target, if (impl == .wgpu_native) m else try createWgz(b, target, optimize, ndk, .wgpu_native, validation, shader_choice));
+    // spirv-val over the emitter's output, in a module of its own so the wgz module never links C++.
+    const spirv_val = try spirvValTests(b);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = spirv_val })).step);
 
     // The port's own tests (export types against the header, the Vulkan-free cores) run on every `zig build test`, whatever -Dgpu-impl is.
     const port_unit = b.step("port-unit", "Run the port's own unit tests (Vulkan-free cores, the fake driver and, if present, the system loader)");
@@ -59,6 +62,7 @@ pub fn build(b: *std.Build) !void {
         .port_wgz = try createWgz(b, target, .debug, ndk, .port, validation, shader_choice),
         .port_unit = try createStandalonePort(b, target, .debug, ndk, validation),
         .skips = hostTool(b, "src/port/skips.zig", &.{}),
+        .spirv_val = spirv_val,
     });
 
     // Rewrites the acid references from wgpu-native on lavapipe. Explicit and separate: no test run ever writes them.
@@ -257,6 +261,130 @@ fn spirvGrammar(b: *std.Build) !*std.Build.Module {
 
 /// Set by the first `spirvGrammar` call, like `wgsl_cases_cache`.
 var spirv_grammar_cache: ?*std.Build.Module = null;
+
+/// The `.cpp` files of `SPIRV_SOURCES` in SPIRV-Tools' `source/CMakeLists.txt` at the pinned tag, relative to `source/`: the core
+/// library (assembler, disassembler, grammar tables) and the validator. `util/timer.cpp` is left out: CMake adds it only with
+/// `SPIRV_TIMER_ENABLED`, which serves the optimizer's profiling.
+const spirv_tools_sources = [_][]const u8{
+    "util/bit_vector.cpp",                    "util/parse_number.cpp",            "util/string_utils.cpp",
+    "assembly_grammar.cpp",                   "binary.cpp",                       "diagnostic.cpp",
+    "disassemble.cpp",                        "ext_inst.cpp",                     "extensions.cpp",
+    "libspirv.cpp",                           "name_mapper.cpp",                  "opcode.cpp",
+    "operand.cpp",                            "parsed_operand.cpp",               "print.cpp",
+    "software_version.cpp",                   "spirv_endian.cpp",                 "spirv_fuzzer_options.cpp",
+    "spirv_optimizer_options.cpp",            "spirv_reducer_options.cpp",        "spirv_target_env.cpp",
+    "spirv_validator_options.cpp",            "table.cpp",                        "table2.cpp",
+    "text.cpp",                               "text_handler.cpp",                 "to_string.cpp",
+    "val/validate.cpp",                       "val/validate_adjacency.cpp",       "val/validate_annotation.cpp",
+    "val/validate_arithmetics.cpp",           "val/validate_atomics.cpp",         "val/validate_barriers.cpp",
+    "val/validate_bitwise.cpp",               "val/validate_builtins.cpp",        "val/validate_capability.cpp",
+    "val/validate_cfg.cpp",                   "val/validate_composites.cpp",      "val/validate_constants.cpp",
+    "val/validate_conversion.cpp",            "val/validate_debug.cpp",           "val/validate_decorations.cpp",
+    "val/validate_derivatives.cpp",           "val/validate_dot_product.cpp",     "val/validate_extensions.cpp",
+    "val/validate_execution_limitations.cpp", "val/validate_explicit_layout.cpp", "val/validate_function.cpp",
+    "val/validate_graph.cpp",                 "val/validate_group.cpp",           "val/validate_id.cpp",
+    "val/validate_image.cpp",                 "val/validate_interfaces.cpp",      "val/validate_instruction.cpp",
+    "val/validate_layout.cpp",                "val/validate_literals.cpp",        "val/validate_logicals.cpp",
+    "val/validate_logical_pointers.cpp",      "val/validate_memory.cpp",          "val/validate_memory_semantics.cpp",
+    "val/validate_mesh_shading.cpp",          "val/validate_misc.cpp",            "val/validate_mode_setting.cpp",
+    "val/validate_non_uniform.cpp",           "val/validate_pipe.cpp",            "val/validate_primitives.cpp",
+    "val/validate_ray_query.cpp",             "val/validate_ray_tracing.cpp",     "val/validate_ray_tracing_reorder.cpp",
+    "val/validate_scopes.cpp",                "val/validate_small_type_uses.cpp", "val/validate_tensor_layout.cpp",
+    "val/validate_tensor.cpp",                "val/validate_type.cpp",            "val/validate_invalid_type.cpp",
+    "val/basic_block.cpp",                    "val/construct.cpp",                "val/function.cpp",
+    "val/instruction.cpp",                    "val/validation_state.cpp",
+};
+
+/// The `--extinst=<prefix>,<grammar>` arguments `source/CMakeLists.txt` passes `utils/ggt.py`, in its order; the grammars are
+/// SPIRV-Headers' `include/spirv/unified1/extinst.<name>.grammar.json`.
+const spirv_tools_extinsts = [_]struct { prefix: []const u8, name: []const u8 }{
+    .{ .prefix = "", .name = "glsl.std.450" },
+    .{ .prefix = "", .name = "opencl.std.100" },
+    .{ .prefix = "CLDEBUG100_", .name = "opencl.debuginfo.100" },
+    .{ .prefix = "SHDEBUG100_", .name = "nonsemantic.shader.debuginfo" },
+    .{ .prefix = "", .name = "spv-amd-shader-explicit-vertex-parameter" },
+    .{ .prefix = "", .name = "spv-amd-shader-trinary-minmax" },
+    .{ .prefix = "", .name = "spv-amd-gcn-shader" },
+    .{ .prefix = "", .name = "spv-amd-shader-ballot" },
+    .{ .prefix = "", .name = "debuginfo" },
+    .{ .prefix = "", .name = "nonsemantic.clspvreflection" },
+    .{ .prefix = "", .name = "nonsemantic.vkspreflection" },
+    .{ .prefix = "TOSA_", .name = "tosa.001000.1" },
+    .{ .prefix = "", .name = "arm.motion-engine.100" },
+    .{ .prefix = "", .name = "nonsemantic.graph.debuginfo" },
+    .{ .prefix = "", .name = "arm.experimental-ml-operations" },
+    .{ .prefix = "", .name = "nonsemantic.debugprintf" },
+};
+
+/// SPIRV-Tools built from source for wgz's own dev steps (docs/design/spirv-emitter.md, "Validating the output"): `lib`, a host
+/// static library (C++17, libc++) of the core and the validator, and `c`, its `libspirv.h` translated. Consumers never reach this.
+const SpirvTools = struct { lib: *std.Build.Step.Compile, c: *std.Build.Module };
+
+/// Set by the first `spirvTools` call, like `wgsl_cases_cache`.
+var spirv_tools_cache: ?SpirvTools = null;
+
+/// Builds `SpirvTools` from the lazy `spirv_tools` and `spirv_headers` packages. The generated tables come from upstream's own
+/// Python scripts with the arguments of the pinned `source/CMakeLists.txt`; without `python3` on the PATH the step that looks for
+/// it fails, naming it.
+fn spirvTools(b: *std.Build) !SpirvTools {
+    if (spirv_tools_cache) |s| return s;
+    const tools = try b.dependencyLazy("spirv_tools", .{});
+    const headers = try b.dependencyLazy("spirv_headers", .{});
+    const python = b.findProgramLazy(.{ .names = &.{"python3"} });
+    const grammars = headers.path("include/spirv/unified1");
+    const gen = b.addWriteFiles();
+
+    const ggt = spirvToolsGenerator(b, python, tools, "ggt.py");
+    _ = gen.addCopyFile(ggt.addPrefixedOutputFileArg("--core-tables-body-output=", "core_tables_body.inc"), "core_tables_body.inc");
+    _ = gen.addCopyFile(ggt.addPrefixedOutputFileArg("--core-tables-header-output=", "core_tables_header.inc"), "core_tables_header.inc");
+    ggt.addPrefixedFileArg("--spirv-core-grammar=", grammars.path(b, "spirv.core.grammar.json"));
+    for (spirv_tools_extinsts) |e| {
+        ggt.addPrefixedFileArg(b.fmt("--extinst={s},", .{e.prefix}), grammars.path(b, b.fmt("extinst.{s}.grammar.json", .{e.name})));
+    }
+
+    const registry = spirvToolsGenerator(b, python, tools, "generate_registry_tables.py");
+    registry.addPrefixedFileArg("--xml=", headers.path("include/spirv/spir-v.xml"));
+    _ = gen.addCopyFile(registry.addPrefixedOutputFileArg("--generator-output=", "generators.inc"), "generators.inc");
+
+    const version = spirvToolsGenerator(b, python, tools, "update_build_version.py");
+    version.addFileArg(tools.path("CHANGES"));
+    _ = gen.addCopyFile(version.addOutputFileArg("build-version.inc"), "build-version.inc");
+    // The package sits inside this repository's tree, so the script's `git describe` would describe wgz; pin the text instead.
+    version.setEnvironmentVariable("FORCED_BUILD_VERSION_DESCRIPTION", "built by wgz from the pinned release tarball");
+
+    for ([_][2][]const u8{ .{ "DebugInfo", "debuginfo" }, .{ "OpenCLDebugInfo100", "opencl.debuginfo.100" } }) |h| {
+        const lang = spirvToolsGenerator(b, python, tools, "generate_language_headers.py");
+        lang.addPrefixedFileArg("--extinst-grammar=", grammars.path(b, b.fmt("extinst.{s}.grammar.json", .{h[1]})));
+        const name = b.fmt("{s}.h", .{h[0]});
+        _ = gen.addCopyFile(lang.addPrefixedOutputFileArg("--extinst-output-path=", name), name);
+    }
+
+    const mod = b.createModule(.{ .target = b.graph.host, .optimize = .fast, .link_libcpp = true });
+    // spvtools_default_compile_options of the top-level CMakeLists, for clang. Linux needs no platform define at this tag.
+    mod.addCSourceFiles(.{ .root = tools.path("source"), .files = &spirv_tools_sources, .flags = &.{ "-std=c++17", "-fno-exceptions", "-fno-rtti", "-ftemplate-depth=1024" } });
+    for ([_]std.Build.LazyPath{ tools.path(""), tools.path("include"), gen.getDirectory(), headers.path("include") }) |p| mod.addIncludePath(p);
+    const lib = b.addLibrary(.{ .name = "spirv_tools", .linkage = .static, .root_module = mod });
+
+    const tc: Translator = .init(b.dependency("translate_c", .{}), .{
+        .c_source_file = tools.path("include/spirv-tools/libspirv.h"),
+        .target = b.graph.host,
+        .optimize = .debug,
+        .link_libc = true,
+    });
+    const s: SpirvTools = .{ .lib = lib, .c = tc.mod };
+    spirv_tools_cache = s;
+    return s;
+}
+
+/// A run of SPIRV-Tools' `utils/<script>` under `python`. `-B` keeps it from writing `__pycache__` into the package, and `-E -s`
+/// from reading the environment's Python settings and the user's site packages.
+fn spirvToolsGenerator(b: *std.Build, python: std.Build.LazyPath, tools: *std.Build.Dependency, script: []const u8) *std.Build.Step.Run {
+    const run = std.Build.Step.Run.create(b, b.fmt("SPIRV-Tools {s}", .{script}));
+    run.addFileArg(python);
+    run.addArgs(&.{ "-B", "-E", "-s" });
+    run.addFileArg(tools.path(b.fmt("utils/{s}", .{script})));
+    return run;
+}
 
 /// webgpu.h plus wgpu.h translated from the source header packages (a native target), for the port.
 fn translateWebgpu(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, ndk: []const u8) !*std.Build.Module {
@@ -672,6 +800,8 @@ const CoverageModules = struct {
     port_unit: *std.Build.Module,
     /// The tests of `src/port/skips.zig`, which `test_runner.zig` imports but `port_unit` does not.
     skips: *std.Build.Module,
+    /// spirv-val over the emitter's output and the SPIRV-Tools wrapper (`src/port/wgsl/spirv_val_tests.zig`).
+    spirv_val: *std.Build.Module,
 };
 
 /// `coverage` step: builds the Debug test exes (`mods`) and runs each under kcov (line coverage from DWARF), restricted to this
@@ -681,7 +811,7 @@ const CoverageModules = struct {
 /// required `-Dcoverage-out=<dir>`, never into the repo (without it the step fails with a message). Driven by
 /// `tools/coverage.sh`, which passes it.
 fn addCoverageStep(b: *std.Build, mods: CoverageModules) void {
-    const step = b.step("coverage", "Run the Debug tests (wgpu-native, port, port unit, skips) under kcov and merge (line coverage of src)");
+    const step = b.step("coverage", "Run the Debug tests (wgpu-native, port, port unit, skips, spirv-val) under kcov and merge (line coverage of src)");
     const out = b.option([]const u8, "coverage-out", "Directory kcov writes the `coverage` step output to (required by the step)") orelse {
         step.dependOn(&b.addFail("coverage needs -Dcoverage-out=<dir> (tools/coverage.sh passes it)").step);
         return;
@@ -694,6 +824,7 @@ fn addCoverageStep(b: *std.Build, mods: CoverageModules) void {
         .{ .name = "port", .mod = mods.port_wgz, .wrapped = true },
         .{ .name = "port-unit", .mod = mods.port_unit, .wrapped = true },
         .{ .name = "skips", .mod = mods.skips, .wrapped = false },
+        .{ .name = "spirv-val", .mod = mods.spirv_val, .wrapped = false },
     };
     const include = "--include-path=./src"; // the build root is the run steps' cwd
     // The runner is the harness, not code under test (like the `_tests.zig` files).
@@ -721,6 +852,25 @@ fn addCoverageStep(b: *std.Build, mods: CoverageModules) void {
         merge.addArg(dir);
     }
     step.dependOn(&merge.step);
+}
+
+/// The root module of `src/port/wgsl/spirv_val_tests.zig` (host, Debug), linked with `spirvTools`. It imports the front end as the
+/// module `wgsl`, so the front end's own tests stay in the wgz test module.
+fn spirvValTests(b: *std.Build) !*std.Build.Module {
+    const st = try spirvTools(b);
+    const m = b.createModule(.{
+        .root_source_file = b.path("src/port/wgsl/spirv_val_tests.zig"),
+        .target = b.graph.host,
+        .link_libcpp = true,
+        .imports = &.{
+            .{ .name = "spirv_tools_c", .module = st.c },
+            .{ .name = "wgsl", .module = hostTool(b, "src/port/wgsl/wgsl.zig", &.{}) },
+            .{ .name = "wgsl_cases", .module = (try wgslCases(b)).module },
+            .{ .name = "wgz_shader_texts", .module = shaderTextsModule(b) },
+        },
+    });
+    m.linkLibrary(st.lib);
+    return m;
 }
 
 /// `wgz_shader_texts`: the composed text of each shader of wgz's own set (`texts.zig` of the shader dump), for the root package's
@@ -855,6 +1005,25 @@ fn addWgsl(b: *std.Build, test_step: *std.Build.Step, target: std.Build.Resolved
     run_spirv_golden.setCwd(b.path("."));
     run_spirv_golden.has_side_effects = true;
     b.step("spirv-golden", "Rewrite the SPIR-V goldens (src/port/wgsl/spirv/golden/*.spvasm); review the diff, then commit").dependOn(&run_spirv_golden.step);
+
+    // `spirv -- files...`: the disassembly and spirv-val's verdict, through SPIRV-Tools built from source.
+    const st = try spirvTools(b);
+    const spirv_tools_mod = b.createModule(.{
+        .root_source_file = b.path("src/port/wgsl/spirv_tools.zig"),
+        .target = b.graph.host,
+        .link_libcpp = true,
+        .imports = &.{.{ .name = "spirv_tools_c", .module = st.c }},
+    });
+    spirv_tools_mod.linkLibrary(st.lib);
+    const spirv_mod = hostTool(b, "tools/spirv.zig", &.{ wgsl_import, .{ .name = "spirv_tools", .module = spirv_tools_mod } });
+    const spirv_tests = b.addRunArtifact(b.addTest(.{ .root_module = spirv_mod }));
+    spirv_tests.setCwd(b.path(".")); // the tests read the fixtures under src/
+    test_step.dependOn(&spirv_tests.step);
+    const run_spirv = b.addRunArtifact(b.addExecutable(.{ .name = "spirv", .root_module = spirv_mod }));
+    run_spirv.setCwd(b.path("."));
+    run_spirv.addPassthruArgs();
+    run_spirv.has_side_effects = true;
+    b.step("spirv", "Print the SPIR-V disassembly and spirv-val's verdict for the given files (-- file.wgsl|file.spvasm...); exit 1 unless valid").dependOn(&run_spirv.step);
 
     const run_check = b.addRunArtifact(check_exe);
     run_check.setCwd(b.path("."));

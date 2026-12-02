@@ -1,0 +1,24 @@
+; A minimal compute shader that stores to a storage buffer: valid.
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main"
+               OpExecutionMode %main LocalSize 1 1 1
+               OpDecorate %S Block
+               OpMemberDecorate %S 0 Offset 0
+               OpDecorate %buf DescriptorSet 0
+               OpDecorate %buf Binding 0
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+       %uint = OpTypeInt 32 0
+          %S = OpTypeStruct %uint
+      %p_buf = OpTypePointer StorageBuffer %S
+     %p_uint = OpTypePointer StorageBuffer %uint
+     %uint_0 = OpConstant %uint 0
+     %uint_7 = OpConstant %uint 7
+        %buf = OpVariable %p_buf StorageBuffer
+       %main = OpFunction %void None %fn
+      %entry = OpLabel
+          %x = OpAccessChain %p_uint %buf %uint_0
+               OpStore %x %uint_7
+               OpReturn
+               OpFunctionEnd

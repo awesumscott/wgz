@@ -4,8 +4,8 @@
 //!
 //! A dump emits every function (`Options.every_function`), so a lowering case without an entry point shows its code. A shader the
 //! emitter cannot write yet dumps as `; not yet emitted`, so each slice that widens the subset shows up as a golden diff to
-//! review. Every dumped module passes `check.memory`. The disassembler is `dis.zig` (the fallback of
-//! docs/design/spirv-emitter.md until spirv-val and spirv-dis are built from source).
+//! review. Every dumped module passes `check.memory`. The disassembler is `dis.zig`, so the goldens need no C++; spirv-val judges
+//! the same modules in `spirv_val_tests.zig`.
 const std = @import("std");
 const wgsl = @import("../wgsl.zig");
 const dis = @import("dis.zig");

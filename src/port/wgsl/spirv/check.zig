@@ -3,7 +3,8 @@
 //! object has the pointee's type. Types are compared by id, as SPIR-V requires.
 //!
 //! naga's SPIR-V front end rebuilds types from the operands and so accepts a result type that disagrees with them; this check
-//! runs over every module the emitter's unit tests, the goldens and the naga runner emit until spirv-val joins them (slice 1).
+//! runs over every module the emitter's unit tests, the goldens and the naga runner emit. spirv-val checks the same rules in
+//! `spirv_val_tests.zig`; this check keeps them in the wgz test module, which never links SPIRV-Tools.
 const std = @import("std");
 const spec = @import("spec.zig");
 const reader = @import("reader.zig");

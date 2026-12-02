@@ -1,0 +1,28 @@
+; A mat2x2<f32> uniform member with MatrixStride 8: valid only with uniformBufferStandardLayout.
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main"
+               OpExecutionMode %main LocalSize 1 1 1
+               OpDecorate %U Block
+               OpMemberDecorate %U 0 Offset 0
+               OpMemberDecorate %U 0 ColMajor
+               OpMemberDecorate %U 0 MatrixStride 8
+               OpDecorate %u DescriptorSet 0
+               OpDecorate %u Binding 0
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+      %float = OpTypeFloat 32
+    %v2float = OpTypeVector %float 2
+     %mat2v2 = OpTypeMatrix %v2float 2
+          %U = OpTypeStruct %mat2v2
+        %p_u = OpTypePointer Uniform %U
+      %p_mat = OpTypePointer Uniform %mat2v2
+       %uint = OpTypeInt 32 0
+     %uint_0 = OpConstant %uint 0
+          %u = OpVariable %p_u Uniform
+       %main = OpFunction %void None %fn
+      %entry = OpLabel
+          %x = OpAccessChain %p_mat %u %uint_0
+          %m = OpLoad %mat2v2 %x
+               OpReturn
+               OpFunctionEnd

@@ -2,8 +2,9 @@
 //!
 //! wgpu-native's `wgpuDeviceCreateShaderModule` takes a chained `WGPUShaderSourceSPIRV`, parses the words with naga's SPIR-V front
 //! end (strict capabilities), and runs naga's validator over the result, so a module naga accepts is well formed by an independent
-//! reading of the spec. It is the validator until SPIRV-Tools is built from source (slice 1): the hook for spirv-val is `check`
-//! below, which is where `spirv_tools.validate(words)` joins the verdict.
+//! reading of the spec. spirv-val's verdict on the same accept cases and samples is `src/port/wgsl/spirv_val_tests.zig`, a module
+//! of its own because SPIRV-Tools is C++ and this file is part of the wgz test module; it also confirms that spirv-val accepts the
+//! modules naga refuses below.
 //!
 //! Every accept case (and corpus file) is compiled and emitted, then:
 //! - a module with a `discard` is excluded, by name, because naga's SPIR-V front end lacks `SPV_EXT_demote_to_helper_invocation`
@@ -73,7 +74,7 @@ const Rig = struct {
     }
 
     /// The verdicts on `words`: `spirv.check.memory` first, because naga rebuilds types from the operands and accepts result types
-    /// that disagree with them, then naga's. Slice 1 adds spirv-val's here (`spirv_tools.validate(words)`).
+    /// that disagree with them, then naga's.
     fn check(rig: *Rig, words: []const u32) ?[]const u8 {
         if (spirv.check.memoryOf(rig.errors.scratch.allocator(), words) catch |e| @errorName(e)) |why| return why;
         return rig.createModule(words);

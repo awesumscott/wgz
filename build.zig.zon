@@ -43,8 +43,13 @@
         },
         .spirv_headers = .{
             .lazy = true,
-            .url = "https://github.com/KhronosGroup/SPIRV-Headers/archive/refs/tags/vulkan-sdk-1.4.335.0.tar.gz",
-            .hash = "N-V-__8AAIqcPACY91uCoQsijKtJiTYl3AujuuyVnJgNzt_x",
+            .url = "https://github.com/KhronosGroup/SPIRV-Headers/archive/496543121ce6419f23d6fa5d7194ba66c36212d2.tar.gz",
+            .hash = "N-V-__8AAGbTPwCpO5RqFsSkao-YQrp4sYtjDvquqfjmh9pW",
+        },
+        .spirv_tools = .{
+            .lazy = true,
+            .url = "https://github.com/KhronosGroup/SPIRV-Tools/archive/refs/tags/v2026.4.tar.gz",
+            .hash = "N-V-__8AAJchlwH1qcBdsMbVmaIHJzBaNoJi0UqKXq1Ah8A3",
         },
     },
     .fingerprint = 0x3493c2852520fa47,

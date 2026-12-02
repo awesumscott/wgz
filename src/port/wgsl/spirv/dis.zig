@@ -1,6 +1,6 @@
 //! A disassembler for the subset of SPIR-V the emitter writes, for the golden files and for reading test failures. It prints opcode
-//! and enumerant names from `spec.zig` and ids as `%N`, one instruction per line, and is not a general tool: it is the fallback of
-//! docs/design/spirv-emitter.md, "Validating the output", until spirv-val and spirv-dis are built from source.
+//! and enumerant names from `spec.zig` and ids as `%N`, one instruction per line, and is not a general tool. It keeps the goldens in
+//! the wgz test module, which never links SPIRV-Tools (C++); spirv-dis is `zig build spirv` and `spirv_tools.disassemble`.
 //!
 //! The operand shape of every opcode is a string, one character per operand: `t` result type, `r` result id (printed first, as
 //! `%N = `), `i` id, `l` literal, `s` literal string, `S` storage class, `c` capability, `x` execution model, `f` image format,
