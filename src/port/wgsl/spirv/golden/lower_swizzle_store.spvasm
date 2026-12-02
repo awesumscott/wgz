@@ -1,1 +1,47 @@
-; not yet emitted
+; SPIR-V 1.3, bound 37
+OpCapability Shader
+OpCapability Linkage
+OpMemoryModel Logical GLSL450
+OpName %6 "clip"
+OpName %1 "f"
+%2 = OpTypeFloat 32
+%3 = OpTypeVector %2 4
+%4 = OpTypeFunction %3
+%7 = OpTypePointer Function %3
+%8 = OpConstant %2 1065353216
+%9 = OpConstant %2 1073741824
+%10 = OpConstant %2 1077936128
+%11 = OpConstant %2 1082130432
+%12 = OpConstantComposite %3 %8 %9 %10 %11
+%13 = OpTypeInt 32 0
+%14 = OpConstant %13 2
+%16 = OpTypePointer Function %2
+%17 = OpConstant %13 3
+%20 = OpConstant %2 1056964608
+%22 = OpConstant %13 0
+%27 = OpTypeVector %2 3
+%30 = OpTypeVector %2 2
+%1 = OpFunction %3 0 %4
+%5 = OpLabel
+%6 = OpVariable %7 Function
+OpStore %6 %12
+%15 = OpAccessChain %16 %6 %14
+%18 = OpAccessChain %16 %6 %17
+%19 = OpLoad %2 %18
+%21 = OpFMul %2 %19 %20
+OpStore %15 %21
+%23 = OpAccessChain %16 %6 %22
+%24 = OpLoad %2 %23
+%25 = OpFAdd %2 %24 %8
+OpStore %23 %25
+%26 = OpLoad %3 %6
+%28 = OpVectorShuffle %27 %26 %26 2 1 0
+%29 = OpLoad %3 %6
+%31 = OpVectorShuffle %30 %29 %29 3 2
+%32 = OpCompositeExtract %2 %31 0
+%33 = OpCompositeConstruct %3 %28 %32
+%34 = OpLoad %3 %6
+%35 = OpVectorShuffle %3 %34 %34 0 0 1 1
+%36 = OpFAdd %3 %33 %35
+OpReturnValue %36
+OpFunctionEnd

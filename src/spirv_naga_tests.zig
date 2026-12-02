@@ -72,10 +72,10 @@ const Rig = struct {
         return if (rig.errors.text.items.len != 0) rig.errors.text.items else "createShaderModule failed";
     }
 
-    /// The verdicts on `words`: `spirv.check.memory` first, because naga rebuilds types from the operands and accepts result types
+    /// The verdicts on `words`: `spirv.check.types` first, because naga rebuilds types from the operands and accepts result types
     /// that disagree with them, then naga's. Slice 1 adds spirv-val's here (`spirv_tools.validate(words)`).
     fn check(rig: *Rig, words: []const u32) ?[]const u8 {
-        if (spirv.check.memoryOf(rig.errors.scratch.allocator(), words) catch |e| @errorName(e)) |why| return why;
+        if (spirv.check.typesOf(rig.errors.scratch.allocator(), words) catch |e| @errorName(e)) |why| return why;
         return rig.createModule(words);
     }
 };
@@ -98,7 +98,20 @@ const naga_refuses = [_]struct { case: []const u8, message: []const u8, reason: 
         .message = "Initializer doesn't match the variable type",
         .reason = "SampleMask, an array of one u32 in SPIR-V as the spec requires (Tint writes the same): naga's validator wants its own built-in type, u32, for an input, and its SPIR-V front end keeps the array's zero initializer on an output it retyped",
     },
+    .{
+        .case = "interface/accept_workgroup_memory_in_compute",
+        .message = workgroup_refusal,
+        .reason = workgroup_reason,
+    },
+    .{
+        .case = "lower/workgroup_variables",
+        .message = workgroup_refusal,
+        .reason = workgroup_reason,
+    },
 };
+
+const workgroup_refusal = "Initializer can't be used with address space WorkGroup";
+const workgroup_reason = "the OpConstantNull initializer of a Workgroup variable, which Vulkan needs for WGSL's zero-initialized workgroup memory (shaderZeroInitializeWorkgroupMemory); naga's IR has no initializer in that address space";
 
 /// What the cases came to.
 const Tally = struct {
@@ -182,12 +195,11 @@ test "naga accepts the SPIR-V of the samples (layouts, handles, constants, IO, s
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         const result = try wgsl.compile(arena.allocator(), .{ .path = sample.name, .text = sample.text });
-        var module = result.module orelse {
+        const module = result.module orelse {
             std.debug.print("{s}: does not compile\n", .{sample.name});
             failed += 1;
             continue;
         };
-        if (sample.unclamp) spirv.samples.unclamp(&module);
         const out = try spirv.emit(arena.allocator(), &module, .{});
         if (rig.check(out.words)) |why| {
             std.debug.print("{s}: the SPIR-V is refused: {s}\n", .{ sample.name, why });
@@ -209,7 +221,7 @@ test "naga refuses the zero initializer of a workgroup variable" {
     const text = "var<workgroup> w: array<u32, 4>;\n@compute @workgroup_size(1) fn main() { w[1] = 5u; }";
     const result = try wgsl.compile(arena.allocator(), .{ .path = "w.wgsl", .text = text });
     const why = rig.check((try spirv.emit(arena.allocator(), &result.module.?, .{})).words).?;
-    try std.testing.expect(std.mem.indexOf(u8, why, "Initializer can't be used with address space WorkGroup") != null);
+    try std.testing.expect(std.mem.indexOf(u8, why, workgroup_refusal) != null);
 }
 
 test "naga refuses the SampleMask array, input and output" {

@@ -2,8 +2,8 @@
 //! invariants and has no error path for bad IR; its switches over IR operations are exhaustive, so a new construct is a compile
 //! error here.
 //!
-//! Until the slices that cover them have landed, an IR operation outside the supported subset makes `emit` fail with
-//! `error.NotYetEmitted` (see `supported`).
+//! Until the slices that cover them have landed, an IR operation outside the supported subset (control flow and textures)
+//! makes `emit` fail with `error.NotYetEmitted`.
 const std = @import("std");
 const ir = @import("../ir.zig");
 const types = @import("../types.zig");
@@ -159,6 +159,74 @@ fn childLayout(l: Layout) Layout {
     return if (l == .plain) .plain else .explicit;
 }
 
+/// The component kind of a type: signed or unsigned integer, float, bool. Indexes the operator tables.
+const Kind = enum(u2) { s, u, f, b };
+
+/// The SPIR-V instruction of each binary operator by its operands' component kind (`Kind` order); null where WGSL has no such
+/// operator. Matrix products are chosen by shape instead.
+const binary_ops = std.EnumArray(ir.BinaryOp, [4]?spec.Op).init(.{
+    .add = .{ .IAdd, .IAdd, .FAdd, null },
+    .sub = .{ .ISub, .ISub, .FSub, null },
+    .mul = .{ .IMul, .IMul, .FMul, null },
+    .div = .{ .SDiv, .UDiv, .FDiv, null },
+    // WGSL's `%` truncates, as OpSRem and OpFRem do (the result takes the dividend's sign).
+    .rem = .{ .SRem, .UMod, .FRem, null },
+    .bit_and = .{ .BitwiseAnd, .BitwiseAnd, null, .LogicalAnd },
+    .bit_or = .{ .BitwiseOr, .BitwiseOr, null, .LogicalOr },
+    .bit_xor = .{ .BitwiseXor, .BitwiseXor, null, null },
+    .shl = .{ .ShiftLeftLogical, .ShiftLeftLogical, null, null },
+    .shr = .{ .ShiftRightArithmetic, .ShiftRightLogical, null, null },
+    .eq = .{ .IEqual, .IEqual, .FOrdEqual, .LogicalEqual },
+    // Unordered: NaN != x is true, as in WGSL.
+    .ne = .{ .INotEqual, .INotEqual, .FUnordNotEqual, .LogicalNotEqual },
+    .lt = .{ .SLessThan, .ULessThan, .FOrdLessThan, null },
+    .le = .{ .SLessThanEqual, .ULessThanEqual, .FOrdLessThanEqual, null },
+    .gt = .{ .SGreaterThan, .UGreaterThan, .FOrdGreaterThan, null },
+    .ge = .{ .SGreaterThanEqual, .UGreaterThanEqual, .FOrdGreaterThanEqual, null },
+});
+
+/// The SPIR-V instruction of each prefix operator by its operand's component kind.
+const unary_ops = std.EnumArray(ir.UnaryOp, [4]?spec.Op).init(.{
+    .neg = .{ .SNegate, null, .FNegate, null },
+    .not = .{ null, null, null, .LogicalNot },
+    .complement = .{ .Not, .Not, null, null },
+});
+
+/// The conversion between numeric component kinds, by result kind, then operand kind.
+const convert_ops = [3][3]?spec.Op{
+    .{ null, .Bitcast, .ConvertFToS },
+    .{ .Bitcast, null, .ConvertFToU },
+    .{ .ConvertSToF, .ConvertUToF, null },
+};
+
+/// The `GLSL.std.450` instruction of each built-in function by its first argument's component kind; null where there is none
+/// (the functions `builtin` writes otherwise, and `abs` of `u32`, which is its operand).
+const glsl_ops = std.EnumArray(ir.BuiltinFn, [3]?spec.Glsl).initDefault(.{ null, null, null }, .{
+    .abs = .{ .SAbs, null, .FAbs },
+    .atan2 = .{ null, null, .Atan2 },
+    .cos = .{ null, null, .Cos },
+    .cosh = .{ null, null, .Cosh },
+    .sin = .{ null, null, .Sin },
+    .exp = .{ null, null, .Exp },
+    .log = .{ null, null, .Log },
+    .pow = .{ null, null, .Pow },
+    .sqrt = .{ null, null, .Sqrt },
+    .inverseSqrt = .{ null, null, .InverseSqrt },
+    .floor = .{ null, null, .Floor },
+    .fract = .{ null, null, .Fract },
+    // WGSL rounds halfway cases to even.
+    .round = .{ null, null, .RoundEven },
+    .min = .{ .SMin, .UMin, .FMin },
+    .max = .{ .SMax, .UMax, .FMax },
+    .mix = .{ null, null, .FMix },
+    .smoothstep = .{ null, null, .SmoothStep },
+    .step = .{ null, null, .Step },
+    .cross = .{ null, null, .Cross },
+    .length = .{ null, null, .Length },
+    .normalize = .{ null, null, .Normalize },
+    .reflect = .{ null, null, .Reflect },
+});
+
 const Emitter = struct {
     arena: Allocator,
     m: *const ir.Module,
@@ -171,6 +239,8 @@ const Emitter = struct {
     global_infos: []?GlobalInfo,
     func_ids: []Id,
     reachable: []bool = &.{},
+    /// The `GLSL.std.450` import, once used.
+    glsl_set: ?Id = null,
 
     fn run(e: *Emitter) Error!void {
         try e.b.capability(.Shader);
@@ -533,14 +603,42 @@ const Emitter = struct {
                 try e.b.put(&c.body, .Store, &.{ p.id, try e.valueAs(c, s.value, p.layout) });
             },
             .access_const => |a| {
-                if (e.pool.get(c.f.insts[a.base].type.?) != .ptr) return error.NotYetEmitted;
-                try e.chain(c, i, a.base, try e.constU32(a.index));
+                if (e.pool.get(c.f.insts[a.base].type.?) == .ptr) return e.chain(c, i, a.base, try e.constU32(a.index));
+                // A part of a value keeps the value's layout: a member of a struct loaded from a buffer is explicit.
+                const base = c.vals[a.base];
+                const layout = e.norm(in.type.?, childLayout(base.layout));
+                const id = e.b.newId();
+                try e.b.put(&c.body, .CompositeExtract, &.{ try e.tyId(in.type.?, layout), id, base.id, a.index });
+                c.vals[i] = .{ .id = id, .layout = layout };
             },
             .access => |a| {
                 if (a.spill) return e.spill(c, i, a);
-                if (e.pool.get(c.f.insts[a.base].type.?) != .ptr) return error.NotYetEmitted;
-                try e.chain(c, i, a.base, c.vals[a.index].id);
+                if (e.pool.get(c.f.insts[a.base].type.?) == .ptr) return e.chain(c, i, a.base, c.vals[a.index].id);
+                try e.value(c, i, .VectorExtractDynamic, &.{ c.vals[a.base].id, c.vals[a.index].id });
             },
+            .swizzle => |s| {
+                const base = c.vals[s.base].id;
+                const operands = try e.arena.alloc(u32, s.n + 2);
+                operands[0] = base;
+                operands[1] = base;
+                for (operands[2..], s.comps[0..s.n]) |*o, k| o.* = k;
+                try e.value(c, i, .VectorShuffle, operands);
+            },
+            .splat => |x| {
+                const parts = try e.arena.alloc(u32, e.pool.get(in.type.?).vec.n);
+                @memset(parts, c.vals[x].id);
+                try e.value(c, i, .CompositeConstruct, parts);
+            },
+            .compose => |parts| {
+                const ids = try e.arena.alloc(u32, parts.len);
+                for (parts, ids) |p, *id| id.* = try e.valueAs(c, p, .plain);
+                try e.value(c, i, .CompositeConstruct, ids);
+            },
+            .convert => |x| try e.conversion(c, i, x),
+            .unary => |u| try e.value(c, i, unary_ops.get(u.op)[@backingInt(e.kind(in.type.?))].?, &.{c.vals[u.arg].id}),
+            .binary => |bin| try e.binary(c, i, bin.op, bin.lhs, bin.rhs),
+            .select => |s| try e.value(c, i, .Select, &.{ c.vals[s.cond].id, c.vals[s.if_true].id, c.vals[s.if_false].id }),
+            .builtin => |call| try e.builtin(c, i, call.fn_, call.args),
             .call => |call| {
                 const args = try e.arena.alloc(u32, call.args.len + 3);
                 args[0] = if (in.type) |t| try e.tyId(t, .plain) else try e.voidType();
@@ -553,14 +651,6 @@ const Emitter = struct {
             .return_ => |r| {
                 if (r) |v| try e.b.put(&c.body, .ReturnValue, &.{try e.valueAs(c, v, .plain)}) else try e.b.put(&c.body, .Return, &.{});
             },
-            .swizzle,
-            .splat,
-            .compose,
-            .convert,
-            .unary,
-            .binary,
-            .select,
-            .builtin,
             .sample,
             .load_texel,
             .store_texel,
@@ -571,6 +661,135 @@ const Emitter = struct {
             .continue_,
             .discard,
             => return error.NotYetEmitted,
+        }
+    }
+
+    /// Writes `op %type %id operands...` for instruction `i`, whose value it becomes (plain, of the instruction's type).
+    fn value(e: *Emitter, c: *FnCtx, i: ir.InstId, o: spec.Op, operands: []const u32) Allocator.Error!void {
+        c.vals[i] = .{ .id = try e.bodyInst(c, o, try e.tyId(c.f.insts[i].type.?, .plain), operands) };
+    }
+
+    /// Writes `o %ty %id operands...` to the body; the new id.
+    fn bodyInst(e: *Emitter, c: *FnCtx, o: spec.Op, ty: Id, operands: []const u32) Allocator.Error!Id {
+        const id = e.b.newId();
+        try e.b.putJoined(&c.body, o, &.{ ty, id }, operands);
+        return id;
+    }
+
+    /// `OpExtInst %ty %id %GLSL.std.450 g args...`, importing the set on first use; the new id.
+    fn glsl(e: *Emitter, c: *FnCtx, g: spec.Glsl, ty: Id, args: []const u32) Allocator.Error!Id {
+        if (e.glsl_set == null) e.glsl_set = try e.b.importSet("GLSL.std.450");
+        const id = e.b.newId();
+        try e.b.putJoined(&c.body, .ExtInst, &.{ ty, id, e.glsl_set.?, @backingInt(g) }, args);
+        return id;
+    }
+
+    /// The component kind of scalar, vector or matrix type `t`.
+    fn kind(e: *const Emitter, t: TypeId) Kind {
+        const scalar = switch (e.pool.get(t)) {
+            .vec => |v| v.elem,
+            .mat => |mt| mt.elem,
+            else => t,
+        };
+        return switch (e.pool.get(scalar)) {
+            .i32, .abstract_int => .s,
+            .u32 => .u,
+            .bool => .b,
+            else => .f,
+        };
+    }
+
+    /// The constant of numeric scalar or vector type `t` whose components are all `n`.
+    fn constAll(e: *Emitter, t: TypeId, n: u8) Allocator.Error!Id {
+        const scalar: Value = switch (e.kind(t)) {
+            .s => .{ .i32 = n },
+            .u => .{ .u32 = n },
+            else => .{ .f32 = @floatFromInt(n) },
+        };
+        if (e.pool.get(t) != .vec) return e.constId(t, scalar, .plain);
+        const elem = try e.arena.create(Value);
+        elem.* = scalar;
+        return e.constId(t, .{ .splat = .{ .elem = elem, .count = e.pool.get(t).vec.n } }, .plain);
+    }
+
+    /// `convert` (instruction `i`) of operand `x`: to and from bool by comparison and selection, the rest by one instruction.
+    fn conversion(e: *Emitter, c: *FnCtx, i: ir.InstId, x: ir.InstId) Allocator.Error!void {
+        const to = c.f.insts[i].type.?;
+        const from = c.f.insts[x].type.?;
+        const v = c.vals[x].id;
+        const kt = e.kind(to);
+        const kf = e.kind(from);
+        if (kf == .b) return e.value(c, i, .Select, &.{ v, try e.constAll(to, 1), try e.constAll(to, 0) });
+        // NaN converts to true: unordered not-equal.
+        if (kt == .b) return e.value(c, i, if (kf == .f) .FUnordNotEqual else .INotEqual, &.{ v, try e.constAll(from, 0) });
+        try e.value(c, i, convert_ops[@backingInt(kt)][@backingInt(kf)].?, &.{v});
+    }
+
+    fn isMat(e: *const Emitter, t: TypeId) bool {
+        return e.pool.get(t) == .mat;
+    }
+
+    /// `binary` (instruction `i`).
+    fn binary(e: *Emitter, c: *FnCtx, i: ir.InstId, o: ir.BinaryOp, lhs: ir.InstId, rhs: ir.InstId) Allocator.Error!void {
+        const lt = c.f.insts[lhs].type.?;
+        const rt = c.f.insts[rhs].type.?;
+        const l = c.vals[lhs].id;
+        const r = c.vals[rhs].id;
+        if (o == .mul and (e.isMat(lt) or e.isMat(rt))) {
+            if (e.isMat(lt) and e.isMat(rt)) return e.value(c, i, .MatrixTimesMatrix, &.{ l, r });
+            if (e.pool.get(rt) == .vec) return e.value(c, i, .MatrixTimesVector, &.{ l, r });
+            if (e.pool.get(lt) == .vec) return e.value(c, i, .VectorTimesMatrix, &.{ l, r });
+            // A matrix and a scalar: the matrix first.
+            return e.value(c, i, .MatrixTimesScalar, if (e.isMat(lt)) &.{ l, r } else &.{ r, l });
+        }
+        const sop = binary_ops.get(o)[@backingInt(e.kind(lt))].?;
+        if (!e.isMat(lt)) return e.value(c, i, sop, &.{ l, r });
+        // Matrix + and -: column by column.
+        const mt = e.pool.get(lt).mat;
+        const column = try e.typeInst(.TypeVector, &.{ try e.tyId(mt.elem, .plain), mt.rows });
+        const parts = try e.arena.alloc(u32, mt.cols);
+        for (parts, 0..) |*p, k| {
+            const x = try e.bodyInst(c, .CompositeExtract, column, &.{ l, @intCast(k) });
+            const y = try e.bodyInst(c, .CompositeExtract, column, &.{ r, @intCast(k) });
+            p.* = try e.bodyInst(c, sop, column, &.{ x, y });
+        }
+        try e.value(c, i, .CompositeConstruct, parts);
+    }
+
+    /// `builtin` (instruction `i`) of `f` with `args`.
+    fn builtin(e: *Emitter, c: *FnCtx, i: ir.InstId, f: ir.BuiltinFn, args: []const ir.InstId) Allocator.Error!void {
+        const ty = try e.tyId(c.f.insts[i].type.?, .plain);
+        const at = c.f.insts[args[0]].type.?;
+        const k = @backingInt(e.kind(at));
+        const ids = try e.arena.alloc(u32, args.len);
+        for (args, ids) |a, *id| id.* = c.vals[a].id;
+        switch (f) {
+            .clamp => {
+                // WGSL's min(max(e, lo), hi); GLSL's FClamp is undefined for lo > hi.
+                const lower = try e.glsl(c, glsl_ops.get(.max)[k].?, ty, ids[0..2]);
+                c.vals[i] = .{ .id = try e.glsl(c, glsl_ops.get(.min)[k].?, ty, &.{ lower, ids[2] }) };
+            },
+            .dot => {
+                if (k == @backingInt(Kind.f)) return e.value(c, i, .Dot, ids);
+                // Integers: the components of the product, summed.
+                const product = try e.bodyInst(c, .IMul, try e.tyId(at, .plain), ids);
+                var sum = try e.bodyInst(c, .CompositeExtract, ty, &.{ product, 0 });
+                for (1..e.pool.get(at).vec.n) |n| {
+                    const part = try e.bodyInst(c, .CompositeExtract, ty, &.{ product, @intCast(n) });
+                    sum = try e.bodyInst(c, .IAdd, ty, &.{ sum, part });
+                }
+                c.vals[i] = .{ .id = sum };
+            },
+            .fwidth => try e.value(c, i, .Fwidth, ids),
+            .arrayLength => {
+                // The pointer is the global itself (a wrapped runtime array, member 0) or its struct's last member.
+                const p = c.f.insts[args[0]].op;
+                const gid: ir.GlobalId, const member: u32 = if (p == .global_ptr) .{ p.global_ptr, 0 } else .{ c.f.insts[p.access_const.base].op.global_ptr, p.access_const.index };
+                try e.value(c, i, .ArrayLength, &.{ (try e.globalInfo(gid)).id, member });
+            },
+            // abs of a u32 is its operand.
+            .abs => c.vals[i] = if (k == @backingInt(Kind.u)) c.vals[args[0]] else .{ .id = try e.glsl(c, glsl_ops.get(.abs)[k].?, ty, ids) },
+            else => c.vals[i] = .{ .id = try e.glsl(c, glsl_ops.get(f)[k].?, ty, ids) },
         }
     }
 

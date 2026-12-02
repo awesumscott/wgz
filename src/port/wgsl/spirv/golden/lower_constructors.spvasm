@@ -1,1 +1,102 @@
-; not yet emitted
+; SPIR-V 1.3, bound 91
+OpCapability Shader
+OpCapability Linkage
+%41 = OpExtInstImport "GLSL.std.450"
+OpMemoryModel Logical GLSL450
+OpName %5 "x"
+OpName %6 "y"
+OpName %21 "S"
+OpMemberName %21 0 "a"
+OpMemberName %21 1 "b"
+OpName %1 "f"
+%2 = OpTypeFloat 32
+%3 = OpTypeInt 32 1
+%4 = OpTypeFunction %2 %2 %3
+%8 = OpTypeVector %2 2
+%10 = OpTypeVector %2 3
+%12 = OpTypeVector %2 4
+%16 = OpTypeMatrix %8 2
+%21 = OpTypeStruct %2 %8
+%23 = OpConstant %2 1065353216
+%26 = OpTypeInt 32 0
+%27 = OpConstant %26 2
+%28 = OpTypeArray %8 %27
+%31 = OpTypeBool
+%32 = OpTypeVector %31 2
+%34 = OpConstant %2 0
+%35 = OpConstantComposite %8 %34 %34
+%37 = OpConstant %2 3472883712
+%38 = OpConstantComposite %8 %37 %37
+%39 = OpConstant %2 1325400063
+%40 = OpConstantComposite %8 %39 %39
+%44 = OpTypeVector %3 2
+%46 = OpConstant %2 1325400064
+%47 = OpConstantComposite %8 %46 %46
+%49 = OpConstant %3 2147483647
+%50 = OpConstantComposite %44 %49 %49
+%55 = OpConstant %2 1333788671
+%59 = OpConstant %2 1333788672
+%61 = OpConstant %26 4294967295
+%66 = OpConstant %3 0
+%1 = OpFunction %2 0 %4
+%5 = OpFunctionParameter %2
+%6 = OpFunctionParameter %3
+%7 = OpLabel
+%9 = OpCompositeConstruct %8 %5 %5
+%11 = OpCompositeConstruct %10 %9 %5
+%13 = OpCompositeConstruct %12 %5 %11
+%14 = OpConvertSToF %2 %6
+%15 = OpCompositeConstruct %8 %14 %5
+%17 = OpCompositeConstruct %16 %9 %15
+%18 = OpCompositeConstruct %8 %5 %5
+%19 = OpCompositeConstruct %8 %5 %5
+%20 = OpCompositeConstruct %16 %18 %19
+%22 = OpCompositeConstruct %21 %5 %9
+%24 = OpCompositeConstruct %8 %23 %23
+%25 = OpFAdd %8 %9 %24
+%29 = OpCompositeConstruct %28 %9 %25
+%30 = OpCompositeConstruct %8 %5 %5
+%33 = OpFOrdEqual %32 %30 %30
+%36 = OpSelect %8 %33 %30 %35
+%42 = OpExtInst %8 %41 FMax %36 %38
+%43 = OpExtInst %8 %41 FMin %42 %40
+%45 = OpConvertFToS %44 %43
+%48 = OpFOrdGreaterThanEqual %32 %36 %47
+%51 = OpSelect %44 %48 %50 %45
+%52 = OpBitcast %26 %6
+%53 = OpFOrdEqual %31 %5 %5
+%54 = OpSelect %2 %53 %5 %34
+%56 = OpExtInst %2 %41 FMax %54 %34
+%57 = OpExtInst %2 %41 FMin %56 %55
+%58 = OpConvertFToU %26 %57
+%60 = OpFOrdGreaterThanEqual %31 %54 %59
+%62 = OpSelect %26 %60 %61 %58
+%63 = OpIAdd %26 %52 %62
+%64 = OpConvertSToF %2 %6
+%65 = OpFAdd %2 %64 %23
+%67 = OpINotEqual %31 %6 %66
+%68 = OpCompositeExtract %2 %11 2
+%69 = OpCompositeExtract %2 %13 3
+%70 = OpFAdd %2 %68 %69
+%71 = OpCompositeExtract %8 %17 0
+%72 = OpCompositeExtract %2 %71 0
+%73 = OpFAdd %2 %70 %72
+%74 = OpCompositeExtract %8 %20 1
+%75 = OpCompositeExtract %2 %74 1
+%76 = OpFAdd %2 %73 %75
+%77 = OpCompositeExtract %8 %22 1
+%78 = OpCompositeExtract %2 %77 0
+%79 = OpFAdd %2 %76 %78
+%80 = OpCompositeExtract %8 %29 1
+%81 = OpCompositeExtract %2 %80 1
+%82 = OpFAdd %2 %79 %81
+%83 = OpCompositeExtract %3 %51 0
+%84 = OpConvertSToF %2 %83
+%85 = OpFAdd %2 %82 %84
+%86 = OpConvertUToF %2 %63
+%87 = OpFAdd %2 %85 %86
+%88 = OpFAdd %2 %87 %65
+%89 = OpSelect %2 %67 %23 %34
+%90 = OpFAdd %2 %88 %89
+OpReturnValue %90
+OpFunctionEnd

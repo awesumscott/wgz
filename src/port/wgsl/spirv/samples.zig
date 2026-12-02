@@ -1,13 +1,10 @@
 //! Programs the accept cases do not reach: the layouts, handles, constants, IO and spills the emitter writes. The naga runner
 //! (`src/spirv_naga_tests.zig`) checks that naga takes each one, and `golden/samples.spvasm` pins what they emit.
-const ir = @import("../ir.zig");
 
 /// A named program.
 pub const Sample = struct {
     name: []const u8,
     text: []const u8,
-    /// Apply `unclamp` before emitting.
-    unclamp: bool = false,
 };
 
 /// Every sample.
@@ -67,7 +64,7 @@ pub const all = [_]Sample{
     \\@fragment fn fs() -> @builtin(frag_depth) f32 { return 0.5; }
     \\@compute @workgroup_size(4, 2) fn main(@builtin(local_invocation_id) a: vec3u, @builtin(global_invocation_id) c: vec3u, @builtin(workgroup_id) d: vec3u, @builtin(num_workgroups) f: vec3u) {}
     },
-    .{ .name = "spills of array and matrix values, one loaded from a buffer", .unclamp = true, .text =
+    .{ .name = "spills of array and matrix values, one loaded from a buffer", .text =
     \\fn pick(a: array<vec2f, 3>, i: u32) -> vec2f { return a[i]; }
     \\fn column(m: mat2x2f, i: u32) -> vec2f { return m[i]; }
     \\@group(0) @binding(0) var<uniform> u: array<vec4f, 2>;
@@ -79,15 +76,3 @@ pub const all = [_]Sample{
     \\}
     },
 };
-
-/// Replaces every `min` builtin of `m` with its first operand. A spill's index is always clamped with `min`, which slice 3
-/// emits; without the clamp a module with a spill emits in slice 2. The result fails `ir_verify` for the missing clamp only,
-/// which the emitter does not read. Only for samples whose `min`s are all such clamps.
-pub fn unclamp(m: *ir.Module) void {
-    for (m.functions) |f| {
-        const insts = @constCast(f.insts);
-        for (insts) |*i| {
-            if (i.op == .builtin and i.op.builtin.fn_ == .min) i.op = insts[i.op.builtin.args[0]].op;
-        }
-    }
-}
