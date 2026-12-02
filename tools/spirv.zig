@@ -1,14 +1,25 @@
 //! `spirv`: the emitter's counterpart of `wgsl-check` (`zig build spirv -- file...`). For each file it prints the SPIR-V's
 //! disassembly (spirv-dis, numeric ids) and spirv-val's verdict in the Vulkan 1.3 environment with `uniformBufferStandardLayout`.
 //!
-//! usage: spirv <file.wgsl|file.spvasm>...    a `.spvasm` file is assembled (SPIR-V 1.3), anything else is compiled as WGSL and
-//!        emitted; exit 1 when any file does not compile, assemble or validate, or cannot be read.
+//! usage: spirv <file.wgsl|file.spvasm|file.spv>...    a `.spvasm` file is assembled (SPIR-V 1.3), a `.spv` file is read as
+//!        native-endian words, anything else is compiled as WGSL and emitted; exit 1 when any file does not compile, assemble,
+//!        parse or validate, or cannot be read.
 const std = @import("std");
 const wgsl = @import("wgsl");
 const spirv_tools = @import("spirv_tools");
 
-/// The words of `text` (assembled or compiled, by `path`'s extension) in `arena`, or null after writing why there are none to `w`.
+/// The words of `text` (assembled, read or compiled, by `path`'s extension) in `arena`, or null after writing why there are none
+/// to `w`.
 fn wordsOf(arena: std.mem.Allocator, w: *std.Io.Writer, path: []const u8, text: []const u8) !?[]const u32 {
+    if (std.mem.endsWith(u8, path, ".spv")) {
+        if (text.len % 4 != 0) {
+            try w.print("{s}: error: {d} bytes is not a whole number of words\n", .{ path, text.len });
+            return null;
+        }
+        const words = try arena.alloc(u32, text.len / 4);
+        @memcpy(std.mem.sliceAsBytes(words), text);
+        return words;
+    }
     if (std.mem.endsWith(u8, path, ".spvasm")) {
         var diag: spirv_tools.Diagnostic = undefined;
         return spirv_tools.assemble(arena, text, &diag) catch |e| {
@@ -37,7 +48,13 @@ fn report(gpa: std.mem.Allocator, w: *std.Io.Writer, path: []const u8, text: []c
     defer arena.deinit();
     const a = arena.allocator();
     const words = try wordsOf(a, w, path, text) orelse return false;
-    try w.print("; {s}\n{s}", .{ path, try spirv_tools.disassemble(a, words, null) });
+    var diag: spirv_tools.Diagnostic = undefined;
+    const listing = spirv_tools.disassemble(a, words, &diag) catch |e| {
+        if (e != error.Invalid) return e;
+        try w.print("{s}: error: {s} (word {d})\n", .{ path, diag.text, diag.index });
+        return false;
+    };
+    try w.print("; {s}\n{s}", .{ path, listing });
     const verdict = try spirv_tools.validate(a, words, .{});
     try w.print("{s}: spirv-val: {s}\n", .{ path, if (verdict) |d| d.text else "valid" });
     return verdict == null;
@@ -45,7 +62,7 @@ fn report(gpa: std.mem.Allocator, w: *std.Io.Writer, path: []const u8, text: []c
 
 fn run(gpa: std.mem.Allocator, io: std.Io, w: *std.Io.Writer, files: []const [:0]const u8) !bool {
     if (files.len == 0) {
-        try w.writeAll("usage: spirv <file.wgsl|file.spvasm>...\n");
+        try w.writeAll("usage: spirv <file.wgsl|file.spvasm|file.spv>...\n");
         return false;
     }
     var all_valid = true;
@@ -105,6 +122,24 @@ test "WGSL is compiled and emitted; front-end errors, unwritten modules and bad 
     out.clearRetainingCapacity();
     try std.testing.expect(!try report(gpa, &out.writer, "d.spvasm", "OpCapability Shader\n%1 = OpNoSuchThing\n"));
     try std.testing.expect(std.mem.startsWith(u8, out.written(), "d.spvasm:2:"));
+}
+
+test "a binary .spv is read as words; words that do not parse print SPIRV-Tools' message instead of failing the tool" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    const gpa = std.testing.allocator;
+    const not_a_module = [_]u32{ 0x07230203, 0x00010300, 0, 1, 0, 0xdeadbeef };
+    try std.testing.expect(!try report(gpa, &out.writer, "e.spv", std.mem.sliceAsBytes(&not_a_module)));
+    try std.testing.expect(std.mem.startsWith(u8, out.written(), "e.spv: error: "));
+    try std.testing.expect(out.written().len > "e.spv: error: \n".len);
+    out.clearRetainingCapacity();
+    try std.testing.expect(!try report(gpa, &out.writer, "f.spv", "abc"));
+    try std.testing.expectEqualStrings("f.spv: error: 3 bytes is not a whole number of words\n", out.written());
+    out.clearRetainingCapacity();
+    const words = try @import("spirv_tools").assemble(gpa, "OpCapability Shader\nOpMemoryModel Logical GLSL450\n", null);
+    defer gpa.free(words);
+    try std.testing.expect(!try report(gpa, &out.writer, "g.spv", std.mem.sliceAsBytes(words)));
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "OpMemoryModel Logical GLSL450\ng.spv: spirv-val: ") != null);
 }
 
 test "no files is a usage error and a missing file is reported" {

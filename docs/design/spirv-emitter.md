@@ -88,7 +88,7 @@ One wrapper per entry point: `void()`, named in `OpEntryPoint` by the WGSL name 
 - The wrapper loads every Input variable, builds each struct parameter with `OpCompositeConstruct` from its members in member order (`Io.member`), calls the WGSL function, takes the result apart with `OpCompositeExtract`, and stores each Output variable.
 - A location variable gets `Location n`. Vertex outputs and fragment inputs also get their interpolation decorations: `linear` is `NoPerspective`, `flat` is `Flat`, `centroid` sampling is `Centroid` and `sample` sampling is `Sample`, while `perspective` and `center` add nothing. Vertex inputs and fragment outputs get none, as Vulkan requires (VUID 06201/06202).
 - `@invariant` is `Invariant` on a vertex output, and is dropped on a fragment input.
-- Integer fragment inputs get `Flat`. The front end guarantees `flat` for locations; the emitter adds it to the integer builtins `sample_index` and `sample_mask`, as Tint does; spirv-val requires it there too (VUID-StandaloneSpirv-Flat-04744).
+- Integer fragment inputs get `Flat`. The front end guarantees `flat` for locations; the emitter adds it to the integer builtins `sample_index` and `sample_mask`, as Tint does. spirv-val requires it on `sample_index` (VUID-StandaloneSpirv-Flat-04744, which covers integer scalars and vectors) and allows it on `sample_mask`, an array.
 
 | WGSL builtin | Stage, direction | SPIR-V | Notes |
 |---|---|---|---|
@@ -423,7 +423,7 @@ Each slice lands with its tests written first, and with `zig build test`, `test 
    - As built: the handle globals and their image types (slice 5 has only the instructions left), `dis.zig` and the goldens (the fallback above), and `NotYetEmitted` for every operation outside the list. Of the accept cases, 131 modules emit and pass naga, 41 stop at `NotYetEmitted`, 5 are excluded for `discard` and 1 is a listed naga refusal (the numbers are printed by the test).
      - Spills are emitted, but every verified spill takes a `min` clamp (slice 3), so no case reaches them yet. Their unit test and the spill sample (`spirv/samples.zig`, which also feeds the naga runner and `golden/samples.spvasm`) drop the clamp with `samples.unclamp` before emitting.
      - `check.zig` checks every `OpAccessChain`, `OpLoad` and `OpStore` type against its operands, over every module the unit tests, the goldens and the naga runner emit: naga rebuilds types from the operands and accepted pointers to the wrong layout of a type.
-     - `Flat` on the `SampleId` and `SampleMask` inputs, as Tint writes it: slice 1 found spirv-val requires it (a test strips it and gets VUID-StandaloneSpirv-Flat-04744). naga accepts it on `SampleId` (its `SampleMask` refusal is the listed one).
+     - `Flat` on the `SampleId` and `SampleMask` inputs, as Tint writes it: slice 1 found spirv-val requires it on `SampleId` (stripped, VUID-StandaloneSpirv-Flat-04744) and allows it on `SampleMask` (stripped, still valid); a test strips each alone. naga accepts it on `SampleId` (its `SampleMask` refusal is the listed one).
    - Unit tests (via `reader.zig`):
      - a struct used both as a uniform root and as a function value yields a `block` and a `plain` struct;
      - `Offset` and `MatrixStride 8` on a `mat2x2` member;
@@ -482,10 +482,10 @@ Each slice lands with its tests written first, and with `zig build test`, `test 
   - `assemble` and `disassemble` fail with `error.Invalid` and fill an optional `*Diagnostic`.
   - `assemble` targets SPIR-V 1.3, the emitter's version, and keeps numeric ids.
 - `spirv_val_tests.zig` imports the front end as the module `wgsl`: importing `wgsl.zig` by path would pull the front end's own tests into it. The grammar check of `spec.zig` stays in the wgz test module, where slice 2 put it; it needs no C++.
-- Modules without an entry point are valid WGSL, but SPIR-V without `Linkage` (which Vulkan forbids) must have one, so spirv-val refuses them for that alone. The runner counts them and checks that this is the only message; since only reachable functions are emitted, they hold nothing else. The port must not hand one to `vkCreateShaderModule` (Vulkan slice b).
-- Of the accept cases and the corpus file, 20 modules validate, 112 have no entry point, 46 stop at `NotYetEmitted` and 2 have no IR. Every sample validates, and so does the one `wgz_shaders` entry the emitter writes (18 stop at `NotYetEmitted`). spirv-val also accepts the modules naga refuses (`SampleMask` both ways, the workgroup initializer). It found no emitter bug.
+- Modules without an entry point are valid WGSL, but SPIR-V without `Linkage` (which Vulkan forbids) must have one. Emitted normally they hold only the header, so the port must not hand one to `vkCreateShaderModule` (Vulkan slice b). The runner emits them with `every_function`, which declares `Linkage`, and validates them in the universal SPIR-V 1.3 environment (`spirv_tools.Env`), so their function bodies get the CFG, type and dominance checks; the Vulkan rules apply only to modules with an entry point.
+- Of the accept cases and the corpus file, 20 modules validate in Vulkan 1.3, 49 without an entry point validate with `Linkage`, 109 stop at `NotYetEmitted` (every function is emitted for the latter, so more reach unwritten operations) and 2 have no IR. Every sample validates, and so does the one `wgz_shaders` entry the emitter writes (18 stop at `NotYetEmitted`). spirv-val also accepts the modules naga refuses (`SampleMask` both ways, the workgroup initializer). It found no emitter bug.
 - The goldens stay on `dis.zig`. They are a review aid, and the authority on validity is spirv-val, so spirv-dis would add nothing a reviewer reads. `dis.zig`'s names come from `spec.zig`, which the grammar test pins to SPIRV-Headers, and it keeps the goldens, `zig build spirv-golden` and `check.zig` in the C++-free wgz module and in the fast loop.
-- `zig build spirv` takes `.wgsl` (compiled and emitted) and `.spvasm` (assembled) files. Its tests join `test`, and the coverage run includes `spirv_val_tests`.
+- `zig build spirv` takes `.wgsl` (compiled and emitted), `.spvasm` (assembled) and `.spv` (words) files, and prints SPIRV-Tools' message for words that do not parse. Its tests join `test`, and the coverage run includes `spirv_val_tests`.
 
 ## Slice 6 as built
 

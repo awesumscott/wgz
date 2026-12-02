@@ -22,8 +22,18 @@ pub const Diagnostic = struct {
     }
 };
 
+/// The environment `validate` judges a module in.
+pub const Env = enum {
+    /// Vulkan 1.3, which the port targets.
+    vulkan_1_3,
+    /// SPIR-V 1.3 without an API's rules: for modules with `Linkage` and no entry point, which Vulkan forbids, so the bodies of
+    /// functions no entry point reaches can still be validated.
+    universal_1_3,
+};
+
 /// How `validate` judges a module.
 pub const ValidateOptions = struct {
+    env: Env = .vulkan_1_3,
     /// Lay out uniform buffers by the storage-buffer rules, as the port's devices do (`uniformBufferStandardLayout`).
     uniform_buffer_standard_layout: bool = true,
 };
@@ -53,9 +63,12 @@ fn fail(gpa: Allocator, d: c.spv_diagnostic, out: ?*Diagnostic) Error {
     return error.Invalid;
 }
 
-/// spirv-val in the Vulkan 1.3 environment: null when `words` are a valid module, else the first problem found.
+/// spirv-val in `opts.env`: null when `words` are a valid module, else the first problem found.
 pub fn validate(gpa: Allocator, words: []const u32, opts: ValidateOptions) Allocator.Error!?Diagnostic {
-    const ctx = c.spvContextCreate(c.SPV_ENV_VULKAN_1_3);
+    const ctx = c.spvContextCreate(switch (opts.env) {
+        .vulkan_1_3 => c.SPV_ENV_VULKAN_1_3,
+        .universal_1_3 => c.SPV_ENV_UNIVERSAL_1_3,
+    });
     defer c.spvContextDestroy(ctx);
     const options = c.spvValidatorOptionsCreate();
     defer c.spvValidatorOptionsDestroy(options);

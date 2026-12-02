@@ -709,7 +709,8 @@ const Emitter = struct {
                 };
                 try e.b.decorate(id, .BuiltIn, &.{@backingInt(target)});
                 if (bi == .sample_index) try e.b.capability(.SampleRateShading);
-                // Integer built-ins of fragment inputs are flat, as Vulkan requires of any integer fragment input.
+                // Vulkan requires Flat on SampleId, an integer fragment input (VUID-StandaloneSpirv-Flat-04744); SampleMask, an
+                // array, only allows it and gets it as Tint writes it.
                 if (input and (bi == .sample_index or bi == .sample_mask)) try e.b.decorate(id, .Flat, &.{});
                 if (io.invariant and !input) try e.b.decorate(id, .Invariant, &.{});
             },
