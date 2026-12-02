@@ -2,3 +2,7 @@
 {"op":"setState","id":"01M6VW95HFW410ZVMHNS6NRJX6","state":"done","ts":1796118965925}
 {"op":"setState","id":"01M6VW9B100C5P4VMZDPCEQDP3","state":"done","ts":1796118965954}
 {"op":"setState","id":"01M6SG0VYB5EJW90PFDBE4AT3Q","state":"done","ts":1796118965983}
+{"op":"appendBody","id":"01M6VW9X867Y79HN6F1HEAGMWB","text":"Allowed: wgz's own dev steps may run SPIRV-Tools' upstream python3 table generators to build spirv-val/spirv-dis from source (consumers' builds never need python3). Upstream's generators stay the authority on their table formats, so a SPIRV-Tools bump needs no re-check of a port. A dev step that needs python3 and cannot find it fails naming it.","ts":1796244489041}
+{"op":"setState","id":"01M6VW9X867Y79HN6F1HEAGMWB","state":"done","ts":1796244489046}
+{"op":"setState","id":"01M6VW929NJJCBWWAFS4X70E0T","state":"leased","holder":"emitter-s1-worktree","ts":1796244489055}
+{"op":"setState","id":"01M6VW9AZSCQ622XEH51YB3JN6","state":"leased","holder":"emitter-s3-worktree","ts":1796244489064}

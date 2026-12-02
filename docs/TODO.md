@@ -124,15 +124,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [?] `01M6VW9X8` (seq 40) May wgz's dev build run SPIRV-Tools' upstream python3 table generators to build spirv-val from source, or must they be ported to Zig?
-
-  <details><summary>Only wgz's own dev steps (not consumers' builds) would need python3.…</summary>
-
-  Only wgz's own dev steps (not consumers' builds) would need python3. Upstream's generators are the authority on their own table formats, which change between releases; a Zig port must be re-checked on every bump. build.zig otherwise prefers Zig tools over scripting.
-
-  </details>
-
-- [ ] `01M6VW929` (seq 41) Emitter slice 1: SPIRV-Tools built from source (spirv-val, spirv-dis) as a pinned lazy source dependency (docs/design/spirv-emitter.md#Validating the output)
+- [c] `01M6VW929` (seq 41) Emitter slice 1: SPIRV-Tools built from source (spirv-val, spirv-dis) as a pinned lazy source dependency (docs/design/spirv-emitter.md#Validating the output)
 
   <details><summary>Slice 1 of docs/design/spirv-emitter.md. Waits on the ruling about…</summary>
 
@@ -140,7 +132,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M6VW9AZ` (seq 43) Emitter slice 3: expressions, GLSL.std.450, spills, and the three-oracle execution harness (cases/exec) (docs/design/spirv-emitter.md#Slices)
+- [c] `01M6VW9AZ` (seq 43) Emitter slice 3: expressions, GLSL.std.450, spills, and the three-oracle execution harness (cases/exec) (docs/design/spirv-emitter.md#Slices)
 
   Slice 3 of docs/design/spirv-emitter.md.
 
