@@ -114,6 +114,7 @@ pub const entries: []const Entry = &.{
     .{ .name = "fault_tests.test.fault: GpuTimer.init fails at every creation without keeping anything, and then succeeds", .reason = slice_c5 },
     .{ .name = "gpu_tests.test.compute: storage buffer round trip on Vulkan (Windows only; the default there is D3D12)", .reason = slice_b },
     .{ .name = "acid_tests.test.acid scenes match the references on Vulkan (Windows only; the default there is D3D12)", .reason = slice_c4 },
+    .{ .name = "spirv_exec_tests.test.every run line agrees across naga's WGSL, naga's reading of the emitted SPIR-V and the IR interpreter", .reason = slice_b },
 };
 
 /// The slice of `docs/design/vulkan-backend.md` that clears each entry. A test that makes a shader module also waits for the WGSL

@@ -1,4 +1,4 @@
-//! Unit tests of the emitter's output, asserted through `reader.zig` (docs/design/spirv-emitter.md, "Slices", slice 2).
+//! Unit tests of the emitter's output, asserted through `reader.zig` (docs/design/spirv-emitter.md, "Slices", slices 2 and 3).
 const std = @import("std");
 const wgsl = @import("../wgsl.zig");
 const spirv = @import("spirv.zig");
@@ -73,19 +73,7 @@ fn emitWith(arena: std.mem.Allocator, text: []const u8, opts: spirv.Options) !Em
     try std.testing.expect((try wgsl.ir_verify.verify(arena, &module)) == null);
     const out = try spirv.emit(arena, &module, opts);
     const insts = try reader.decode(arena, out.words);
-    try spirv.check.expectMemory(arena, "t.wgsl", insts);
-    return .{ .words = out.words, .insts = insts };
-}
-
-/// `text` compiled, verified, put through `samples.unclamp` and emitted.
-fn emitUnclamped(arena: std.mem.Allocator, text: []const u8) !Emitted {
-    const result = try wgsl.compile(arena, .{ .path = "t.wgsl", .text = text });
-    var module = result.module.?;
-    try std.testing.expect((try wgsl.ir_verify.verify(arena, &module)) == null);
-    spirv.samples.unclamp(&module);
-    const out = try spirv.emit(arena, &module, .{});
-    const insts = try reader.decode(arena, out.words);
-    try spirv.check.expectMemory(arena, "t.wgsl", insts);
+    try spirv.check.expectTypes(arena, "t.wgsl", insts);
     return .{ .words = out.words, .insts = insts };
 }
 
@@ -537,9 +525,9 @@ test "a dynamic index into an array or matrix value spills it to a function vari
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const sample = for (spirv.samples.all) |x| {
-        if (x.unclamp) break x;
+        if (std.mem.startsWith(u8, x.name, "spills")) break x;
     } else return error.TestUnexpectedResult;
-    const e = try emitUnclamped(arena.allocator(), sample.text);
+    const e = try emitText(arena.allocator(), sample.text);
     const function_class = @backingInt(spec.StorageClass.Function);
     // a, b and c, then one spill variable each in pick, column and fromBuffer.
     var variables: usize = 0;
@@ -564,4 +552,319 @@ test "a dynamic index into an array or matrix value spills it to a function vari
     // The buffer's explicit array is converted to the plain spill variable's type: two elements taken apart, one rebuilt.
     try std.testing.expectEqual(@as(usize, 2), reader.count(e.insts, .CompositeExtract));
     try std.testing.expectEqual(@as(usize, 1), reader.count(e.insts, .CompositeConstruct));
+}
+
+// ---- slice 3: expressions ----
+
+/// `text` emitted with every function, so that functions no entry point reaches show their code.
+fn emitFns(arena: std.mem.Allocator, text: []const u8) !Emitted {
+    return emitWith(arena, text, .{ .every_function = true });
+}
+
+/// Whether `e` has an `OpExtInst` of `GLSL.std.450` instruction `g`.
+fn hasGlsl(e: Emitted, g: spec.Glsl) bool {
+    for (e.insts) |i| {
+        if (i.op == .ExtInst and i.operands[3] == @backingInt(g)) return true;
+    }
+    return false;
+}
+
+/// How many `OpExtInst` instructions `e` has.
+fn extInsts(e: Emitted) usize {
+    return reader.count(e.insts, .ExtInst);
+}
+
+test "swizzle, splat and compose" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const sw = try emitFns(a, "fn f(v: vec4f) -> vec3f { return v.zyx; }");
+    const shuffle = sw.insts[std.mem.indexOfScalar(spec.Op, opsOf(a, sw), .VectorShuffle).?];
+    // %r = OpVectorShuffle %vec3 %v %v 2 1 0
+    try std.testing.expectEqual(shuffle.operands[2], shuffle.operands[3]);
+    try std.testing.expectEqualSlices(u32, &.{ 2, 1, 0 }, shuffle.operands[4..]);
+    const sp = try emitFns(a, "fn f(s: f32) -> vec3f { return vec3f(s); }");
+    const splat = sp.insts[std.mem.indexOfScalar(spec.Op, opsOf(a, sp), .CompositeConstruct).?];
+    try std.testing.expectEqual(@as(usize, 5), splat.operands.len);
+    try std.testing.expect(splat.operands[2] == splat.operands[3] and splat.operands[3] == splat.operands[4]);
+    const co = try emitFns(a,
+        \\struct S { a: array<f32, 2>, m: mat2x2f, v: vec3f }
+        \\fn f(x: f32, p: vec2f) -> S { return S(array<f32, 2>(x, x), mat2x2f(p, p), vec3f(p, x)); }
+    );
+    // The array, the matrix of two columns, the vector of a vector and a scalar, and the struct.
+    try std.testing.expectEqual(@as(usize, 4), reader.count(co.insts, .CompositeConstruct));
+    for (co.insts) |i| {
+        if (i.op == .CompositeConstruct) try std.testing.expect(i.operands.len == 4 or i.operands.len == 5);
+    }
+}
+
+/// The opcodes of `e`'s instructions, in order.
+fn opsOf(arena: std.mem.Allocator, e: Emitted) []const spec.Op {
+    const ops = arena.alloc(spec.Op, e.insts.len) catch @panic("out of memory");
+    for (e.insts, ops) |i, *o| o.* = i.op;
+    return ops;
+}
+
+test "conversions follow the operand and result component types" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rows = [_]struct { from: []const u8, to: []const u8, op: spec.Op }{
+        .{ .from = "i32", .to = "f32", .op = .ConvertSToF },
+        .{ .from = "u32", .to = "f32", .op = .ConvertUToF },
+        .{ .from = "f32", .to = "i32", .op = .ConvertFToS },
+        .{ .from = "f32", .to = "u32", .op = .ConvertFToU },
+        .{ .from = "i32", .to = "u32", .op = .Bitcast },
+        .{ .from = "u32", .to = "i32", .op = .Bitcast },
+        .{ .from = "vec2<i32>", .to = "vec2<bool>", .op = .INotEqual },
+        .{ .from = "u32", .to = "bool", .op = .INotEqual },
+        .{ .from = "f32", .to = "bool", .op = .FUnordNotEqual },
+        .{ .from = "vec3<bool>", .to = "vec3f", .op = .Select },
+        .{ .from = "bool", .to = "u32", .op = .Select },
+        .{ .from = "bool", .to = "i32", .op = .Select },
+    };
+    for (rows) |r| {
+        const text = try std.fmt.allocPrint(a, "fn f(x: {s}) -> {s} {{ return {s}(x); }}", .{ r.from, r.to, r.to });
+        const e = try emitFns(a, text);
+        if (!e.has(r.op)) {
+            std.debug.print("{s}: no {s}\n", .{ text, @tagName(r.op) });
+            return error.TestUnexpectedResult;
+        }
+    }
+    // bool to f32: OpSelect between the constants 1.0 and 0.0, splat for a vector.
+    const v = try emitFns(a, "fn f(x: vec2<bool>) -> vec2f { return vec2f(x); }");
+    try std.testing.expectEqual(@as(usize, 2), reader.count(v.insts, .ConstantComposite));
+}
+
+test "unary operators" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const e = try emitFns(arena.allocator(),
+        \\fn a(x: i32) -> i32 { return -x; }
+        \\fn b(x: vec2f) -> vec2f { return -x; }
+        \\fn c(x: bool) -> bool { return !x; }
+        \\fn d(x: vec3<u32>) -> vec3<u32> { return ~x; }
+    );
+    for ([_]spec.Op{ .SNegate, .FNegate, .LogicalNot, .Not }) |op| try std.testing.expectEqual(@as(usize, 1), reader.count(e.insts, op));
+}
+
+test "binary operators map by operand type" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Row = struct { t: []const u8, expr: []const u8, r: []const u8 = "", op: spec.Op };
+    const rows = [_]Row{
+        .{ .t = "i32", .expr = "a + b", .op = .IAdd },
+        .{ .t = "vec2<u32>", .expr = "a - b", .op = .ISub },
+        .{ .t = "f32", .expr = "a + b", .op = .FAdd },
+        .{ .t = "vec4f", .expr = "a - b", .op = .FSub },
+        .{ .t = "i32", .expr = "a * b", .op = .IMul },
+        .{ .t = "f32", .expr = "a * b", .op = .FMul },
+        .{ .t = "i32", .expr = "a / b", .op = .SDiv },
+        .{ .t = "u32", .expr = "a / b", .op = .UDiv },
+        .{ .t = "f32", .expr = "a / b", .op = .FDiv },
+        .{ .t = "i32", .expr = "a % b", .op = .SRem },
+        .{ .t = "u32", .expr = "a % b", .op = .UMod },
+        .{ .t = "vec2f", .expr = "a % b", .op = .FRem },
+        .{ .t = "i32", .expr = "a & b", .op = .BitwiseAnd },
+        .{ .t = "u32", .expr = "a | b", .op = .BitwiseOr },
+        .{ .t = "vec2<i32>", .expr = "a ^ b", .op = .BitwiseXor },
+        .{ .t = "bool", .expr = "a & b", .op = .LogicalAnd },
+        .{ .t = "vec2<bool>", .expr = "a | b", .r = "vec2<bool>", .op = .LogicalOr },
+        .{ .t = "i32", .expr = "a << s", .op = .ShiftLeftLogical },
+        .{ .t = "i32", .expr = "a >> s", .op = .ShiftRightArithmetic },
+        .{ .t = "u32", .expr = "a >> s", .op = .ShiftRightLogical },
+        .{ .t = "i32", .expr = "a == b", .r = "bool", .op = .IEqual },
+        .{ .t = "u32", .expr = "a != b", .r = "bool", .op = .INotEqual },
+        .{ .t = "f32", .expr = "a == b", .r = "bool", .op = .FOrdEqual },
+        .{ .t = "f32", .expr = "a != b", .r = "bool", .op = .FUnordNotEqual },
+        .{ .t = "bool", .expr = "a == b", .r = "bool", .op = .LogicalEqual },
+        .{ .t = "bool", .expr = "a != b", .r = "bool", .op = .LogicalNotEqual },
+        .{ .t = "i32", .expr = "a < b", .r = "bool", .op = .SLessThan },
+        .{ .t = "i32", .expr = "a <= b", .r = "bool", .op = .SLessThanEqual },
+        .{ .t = "i32", .expr = "a > b", .r = "bool", .op = .SGreaterThan },
+        .{ .t = "i32", .expr = "a >= b", .r = "bool", .op = .SGreaterThanEqual },
+        .{ .t = "u32", .expr = "a < b", .r = "bool", .op = .ULessThan },
+        .{ .t = "u32", .expr = "a <= b", .r = "bool", .op = .ULessThanEqual },
+        .{ .t = "u32", .expr = "a > b", .r = "bool", .op = .UGreaterThan },
+        .{ .t = "u32", .expr = "a >= b", .r = "bool", .op = .UGreaterThanEqual },
+        .{ .t = "vec3f", .expr = "a < b", .r = "vec3<bool>", .op = .FOrdLessThan },
+        .{ .t = "f32", .expr = "a <= b", .r = "bool", .op = .FOrdLessThanEqual },
+        .{ .t = "f32", .expr = "a > b", .r = "bool", .op = .FOrdGreaterThan },
+        .{ .t = "f32", .expr = "a >= b", .r = "bool", .op = .FOrdGreaterThanEqual },
+    };
+    for (rows) |r| {
+        const text = try std.fmt.allocPrint(a, "fn f(a: {s}, b: {s}, s: u32) -> {s} {{ return {s}; }}", .{ r.t, r.t, if (r.r.len == 0) r.t else r.r, r.expr });
+        const e = try emitFns(a, text);
+        if (!e.has(r.op)) {
+            std.debug.print("{s}: no {s}\n", .{ text, @tagName(r.op) });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "matrix sums go column by column, and each product has its instruction, matrix first" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const sum = try emitFns(a, "fn f(a: mat2x3f, b: mat2x3f) -> mat2x3f { return a - b; }");
+    try std.testing.expectEqual(@as(usize, 2), reader.count(sum.insts, .FSub));
+    try std.testing.expectEqual(@as(usize, 4), reader.count(sum.insts, .CompositeExtract));
+    try std.testing.expectEqual(@as(usize, 1), reader.count(sum.insts, .CompositeConstruct));
+    const products = try emitFns(a,
+        \\fn mv(m: mat2x3f, v: vec2f) -> vec3f { return m * v; }
+        \\fn vm(v: vec3f, m: mat2x3f) -> vec2f { return v * m; }
+        \\fn mm(a: mat2x3f, b: mat3x2f) -> mat3x3f { return a * b; }
+        \\fn ms(m: mat2x3f, s: f32) -> mat2x3f { return m * s; }
+        \\fn sm(s: f32, m: mat2x3f) -> mat2x3f { return s * m; }
+    );
+    try std.testing.expectEqual(@as(usize, 1), reader.count(products.insts, .MatrixTimesVector));
+    try std.testing.expectEqual(@as(usize, 1), reader.count(products.insts, .VectorTimesMatrix));
+    try std.testing.expectEqual(@as(usize, 1), reader.count(products.insts, .MatrixTimesMatrix));
+    try std.testing.expectEqual(@as(usize, 2), reader.count(products.insts, .MatrixTimesScalar));
+    // In both scalar products the matrix (a parameter of matrix type) is the first operand.
+    for (products.insts) |i| {
+        if (i.op != .MatrixTimesScalar) continue;
+        const param = reader.findWith(products.insts, .FunctionParameter, 1, i.operands[2]).?;
+        try std.testing.expect(reader.findWith(products.insts, .TypeMatrix, 0, param.operands[0]) != null);
+    }
+}
+
+test "select is OpSelect, with a scalar or a vector condition" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const e = try emitFns(arena.allocator(),
+        \\fn a(x: f32, y: f32, c: bool) -> f32 { return select(x, y, c); }
+        \\fn b(x: vec2f, y: vec2f, c: vec2<bool>) -> vec2f { return select(x, y, c); }
+    );
+    try std.testing.expectEqual(@as(usize, 2), reader.count(e.insts, .Select));
+    // WGSL's select(f, t, c) is c ? t : f: OpSelect takes the condition, then the true value (y), then the false one (x).
+    for (e.insts) |i| {
+        if (i.op != .Select) continue;
+        const y = reader.findWith(e.insts, .FunctionParameter, 1, i.operands[3]).?;
+        try std.testing.expectEqualStrings("y", reader.nameOf(e.insts, y.operands[1]).?);
+    }
+}
+
+test "the built-in functions are GLSL.std.450 instructions by component type, imported once" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rows = [_]struct { params: []const u8, r: []const u8, call: []const u8, g: spec.Glsl }{
+        .{ .params = "x: f32", .r = "f32", .call = "abs(x)", .g = .FAbs },
+        .{ .params = "x: vec2<i32>", .r = "vec2<i32>", .call = "abs(x)", .g = .SAbs },
+        .{ .params = "x: f32, y: f32", .r = "f32", .call = "atan2(x, y)", .g = .Atan2 },
+        .{ .params = "x: f32", .r = "f32", .call = "cos(x)", .g = .Cos },
+        .{ .params = "x: f32", .r = "f32", .call = "cosh(x)", .g = .Cosh },
+        .{ .params = "x: f32", .r = "f32", .call = "sin(x)", .g = .Sin },
+        .{ .params = "x: f32", .r = "f32", .call = "exp(x)", .g = .Exp },
+        .{ .params = "x: f32", .r = "f32", .call = "log(x)", .g = .Log },
+        .{ .params = "x: f32, y: f32", .r = "f32", .call = "pow(x, y)", .g = .Pow },
+        .{ .params = "x: f32", .r = "f32", .call = "sqrt(x)", .g = .Sqrt },
+        .{ .params = "x: f32", .r = "f32", .call = "inverseSqrt(x)", .g = .InverseSqrt },
+        .{ .params = "x: f32", .r = "f32", .call = "floor(x)", .g = .Floor },
+        .{ .params = "x: f32", .r = "f32", .call = "fract(x)", .g = .Fract },
+        .{ .params = "x: f32", .r = "f32", .call = "round(x)", .g = .RoundEven },
+        .{ .params = "x: f32, y: f32", .r = "f32", .call = "min(x, y)", .g = .FMin },
+        .{ .params = "x: i32, y: i32", .r = "i32", .call = "min(x, y)", .g = .SMin },
+        .{ .params = "x: u32, y: u32", .r = "u32", .call = "min(x, y)", .g = .UMin },
+        .{ .params = "x: vec2f, y: vec2f", .r = "vec2f", .call = "max(x, y)", .g = .FMax },
+        .{ .params = "x: i32, y: i32", .r = "i32", .call = "max(x, y)", .g = .SMax },
+        .{ .params = "x: u32, y: u32", .r = "u32", .call = "max(x, y)", .g = .UMax },
+        .{ .params = "x: f32, y: f32, t: f32", .r = "f32", .call = "mix(x, y, t)", .g = .FMix },
+        .{ .params = "x: f32, y: f32, t: f32", .r = "f32", .call = "smoothstep(x, y, t)", .g = .SmoothStep },
+        .{ .params = "x: f32, y: f32", .r = "f32", .call = "step(x, y)", .g = .Step },
+        .{ .params = "x: vec3f, y: vec3f", .r = "vec3f", .call = "cross(x, y)", .g = .Cross },
+        .{ .params = "x: vec3f", .r = "f32", .call = "length(x)", .g = .Length },
+        .{ .params = "x: vec3f", .r = "vec3f", .call = "normalize(x)", .g = .Normalize },
+        .{ .params = "x: vec3f, y: vec3f", .r = "vec3f", .call = "reflect(x, y)", .g = .Reflect },
+    };
+    for (rows) |r| {
+        const text = try std.fmt.allocPrint(a, "fn f({s}) -> {s} {{ return {s}; }} fn g({s}) -> {s} {{ return {s}; }}", .{ r.params, r.r, r.call, r.params, r.r, r.call });
+        const e = try emitFns(a, text);
+        if (!hasGlsl(e, r.g)) {
+            std.debug.print("{s}: no {s}\n", .{ text, @tagName(r.g) });
+            return error.TestUnexpectedResult;
+        }
+        try std.testing.expectEqual(@as(usize, 1), reader.count(e.insts, .ExtInstImport));
+        const set = for (e.insts) |i| {
+            if (i.op == .ExtInstImport) break i;
+        } else unreachable;
+        try std.testing.expectEqualStrings("GLSL.std.450", set.string(1).text);
+    }
+}
+
+test "abs of u32 is its operand; clamp is min of max, never FClamp" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const u = try emitFns(a, "fn f(x: u32) -> u32 { return abs(x); }");
+    try std.testing.expectEqual(@as(usize, 0), extInsts(u));
+    try std.testing.expectEqual(@as(usize, 0), reader.count(u.insts, .ExtInstImport));
+    const param = for (u.insts) |i| {
+        if (i.op == .FunctionParameter) break i;
+    } else unreachable;
+    _ = u.instOf(.ReturnValue, 0, param.operands[1]);
+    const c = try emitFns(a,
+        \\fn f(x: f32, lo: f32, hi: f32) -> f32 { return clamp(x, lo, hi); }
+        \\fn g(x: vec2<i32>, lo: vec2<i32>, hi: vec2<i32>) -> vec2<i32> { return clamp(x, lo, hi); }
+        \\fn h(x: u32, lo: u32, hi: u32) -> u32 { return clamp(x, lo, hi); }
+    );
+    try std.testing.expect(!hasGlsl(c, .FClamp));
+    for ([_]spec.Glsl{ .FMax, .FMin, .SMax, .SMin, .UMax, .UMin }) |g| try std.testing.expect(hasGlsl(c, g));
+    // min(max(x, lo), hi): the max's result is the min's first operand.
+    for (c.insts) |i| {
+        if (i.op != .ExtInst or i.operands[3] != @backingInt(spec.Glsl.FMin)) continue;
+        const inner = reader.findWith(c.insts, .ExtInst, 1, i.operands[4]).?;
+        try std.testing.expectEqual(@as(u32, @backingInt(spec.Glsl.FMax)), inner.operands[3]);
+    }
+}
+
+test "dot is OpDot on floats and a sum of products on integers; fwidth is OpFwidth" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try emitFns(a, "fn f(x: vec3f, y: vec3f) -> f32 { return dot(x, y); }");
+    try std.testing.expectEqual(@as(usize, 1), reader.count(f.insts, .Dot));
+    const i = try emitFns(a, "fn f(x: vec3<i32>, y: vec3<i32>) -> i32 { return dot(x, y); }");
+    try std.testing.expectEqual(@as(usize, 0), reader.count(i.insts, .Dot));
+    try std.testing.expectEqual(@as(usize, 1), reader.count(i.insts, .IMul));
+    try std.testing.expectEqual(@as(usize, 3), reader.count(i.insts, .CompositeExtract));
+    try std.testing.expectEqual(@as(usize, 2), reader.count(i.insts, .IAdd));
+    const w = try emitFns(a, "fn f(x: vec2f) -> vec2f { return fwidth(x); }");
+    try std.testing.expectEqual(@as(usize, 1), reader.count(w.insts, .Fwidth));
+}
+
+test "arrayLength names the variable and the member of the runtime array" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const e = try emitText(arena.allocator(),
+        \\struct S { n: u32, rt: array<f32> }
+        \\@group(0) @binding(0) var<storage, read_write> s: S;
+        \\@group(0) @binding(1) var<storage, read_write> w: array<u32>;
+        \\@compute @workgroup_size(1) fn main() { w[0] = arrayLength(&s.rt) + arrayLength(&w); }
+    );
+    const s = reader.idNamed(e.insts, "s").?;
+    const w = reader.idNamed(e.insts, "w").?;
+    try std.testing.expectEqual(@as(u32, 1), e.instOf(.ArrayLength, 2, s).operands[3]);
+    try std.testing.expectEqual(@as(u32, 0), e.instOf(.ArrayLength, 2, w).operands[3]);
+}
+
+test "a value is indexed in place: a vector dynamically, any composite by a constant, keeping a buffer's layout" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const v = try emitFns(a, "fn f(v: vec4f, i: u32) -> f32 { return v[i]; }");
+    try std.testing.expectEqual(@as(usize, 1), reader.count(v.insts, .VectorExtractDynamic));
+    try std.testing.expectEqual(@as(usize, 0), reader.count(v.insts, .Variable));
+    // The member of a struct loaded from a buffer is an explicit array; returning it converts it to the plain one (two elements
+    // taken apart, one rebuilt), so three extracts in all.
+    const s = try emitText(a,
+        \\struct S { a: array<f32, 2>, b: f32 }
+        \\@group(0) @binding(0) var<storage, read_write> s: S;
+        \\fn f() -> array<f32, 2> { let v = s; return v.a; }
+        \\@compute @workgroup_size(1) fn main() { var x = f(); }
+    );
+    try std.testing.expectEqual(@as(usize, 3), reader.count(s.insts, .CompositeExtract));
+    try std.testing.expectEqual(@as(usize, 1), reader.count(s.insts, .CompositeConstruct));
 }

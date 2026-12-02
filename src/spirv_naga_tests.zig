@@ -10,7 +10,8 @@
 //! - a module with a `discard` is excluded, by name, because naga's SPIR-V front end lacks `SPV_EXT_demote_to_helper_invocation`
 //!   (the string is absent from `libwgpu_native.a`); once the emitter writes `discard` (slice 4) the assertion that naga refuses
 //!   the extension replaces the exclusion, and goes red when a wgpu-native bump adds it;
-//! - a module the emitter cannot write yet (`error.NotYetEmitted`) is counted and named in the summary;
+//! - a module the emitter cannot write yet (`error.NotYetEmitted`), and one without an entry point (nothing in it is reachable), is
+//!   counted in the summary;
 //! - any other module must be accepted.
 //! The whole file is skipped for the Zig port, which has no SPIR-V front end of its own to ask.
 const std = @import("std");
@@ -73,10 +74,10 @@ const Rig = struct {
         return if (rig.errors.text.items.len != 0) rig.errors.text.items else "createShaderModule failed";
     }
 
-    /// The verdicts on `words`: `spirv.check.memory` first, because naga rebuilds types from the operands and accepts result types
+    /// The verdicts on `words`: `spirv.check.types` first, because naga rebuilds types from the operands and accepts result types
     /// that disagree with them, then naga's.
     fn check(rig: *Rig, words: []const u32) ?[]const u8 {
-        if (spirv.check.memoryOf(rig.errors.scratch.allocator(), words) catch |e| @errorName(e)) |why| return why;
+        if (spirv.check.typesOf(rig.errors.scratch.allocator(), words) catch |e| @errorName(e)) |why| return why;
         return rig.createModule(words);
     }
 };
@@ -99,13 +100,27 @@ const naga_refuses = [_]struct { case: []const u8, message: []const u8, reason: 
         .message = "Initializer doesn't match the variable type",
         .reason = "SampleMask, an array of one u32 in SPIR-V as the spec requires (Tint writes the same): naga's validator wants its own built-in type, u32, for an input, and its SPIR-V front end keeps the array's zero initializer on an output it retyped",
     },
+    .{
+        .case = "interface/accept_workgroup_memory_in_compute",
+        .message = workgroup_refusal,
+        .reason = workgroup_reason,
+    },
+    .{
+        .case = "lower/workgroup_variables",
+        .message = workgroup_refusal,
+        .reason = workgroup_reason,
+    },
 };
+
+const workgroup_refusal = "Initializer can't be used with address space WorkGroup";
+const workgroup_reason = "the OpConstantNull initializer of a Workgroup variable, which Vulkan needs for WGSL's zero-initialized workgroup memory (shaderZeroInitializeWorkgroupMemory); naga's IR has no initializer in that address space";
 
 /// What the cases came to.
 const Tally = struct {
     accepted: usize = 0,
     not_yet: usize = 0,
     no_ir: usize = 0,
+    no_entry_point: usize = 0,
     failed: usize = 0,
     excluded: std.ArrayList([]const u8) = .empty,
     known_refused: std.ArrayList([]const u8) = .empty,
@@ -130,7 +145,7 @@ test "naga accepts the SPIR-V of every accept case the emitter can write" {
         try one(&rig, &tally, case.phase, case.name, case.text);
     }
     for (cases.corpus) |case| try one(&rig, &tally, "corpus", case.name, case.text);
-    std.debug.print("spirv/naga: {d} accepted, {d} not emitted yet, {d} without IR, {d} refused by naga as listed, {d} excluded (discard: naga lacks SPV_EXT_demote_to_helper_invocation):", .{ tally.accepted, tally.not_yet, tally.no_ir, tally.known_refused.items.len, tally.excluded.items.len });
+    std.debug.print("spirv/naga: {d} accepted, {d} not emitted yet, {d} without IR, {d} with no entry point, {d} refused by naga as listed, {d} excluded (discard: naga lacks SPV_EXT_demote_to_helper_invocation):", .{ tally.accepted, tally.not_yet, tally.no_ir, tally.no_entry_point, tally.known_refused.items.len, tally.excluded.items.len });
     for (tally.excluded.items) |name| std.debug.print(" {s}", .{name});
     std.debug.print("\n", .{});
     try std.testing.expectEqual(@as(usize, 0), tally.failed);
@@ -147,6 +162,11 @@ fn one(rig: *Rig, tally: *Tally, phase: []const u8, name: []const u8, text: []co
         tally.no_ir += 1;
         return;
     };
+    // Without an entry point the module is a header: nothing is reachable, so there is nothing for naga to judge.
+    if (module.entry_points.len == 0) {
+        tally.no_entry_point += 1;
+        return;
+    }
     const label = try std.fmt.allocPrint(std.testing.allocator, "{s}/{s}", .{ phase, name });
     if (hasDiscard(&module)) return tally.excluded.append(std.testing.allocator, label);
     defer std.testing.allocator.free(label);
@@ -183,12 +203,11 @@ test "naga accepts the SPIR-V of the samples (layouts, handles, constants, IO, s
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         const result = try wgsl.compile(arena.allocator(), .{ .path = sample.name, .text = sample.text });
-        var module = result.module orelse {
+        const module = result.module orelse {
             std.debug.print("{s}: does not compile\n", .{sample.name});
             failed += 1;
             continue;
         };
-        if (sample.unclamp) spirv.samples.unclamp(&module);
         const out = try spirv.emit(arena.allocator(), &module, .{});
         if (rig.check(out.words)) |why| {
             std.debug.print("{s}: the SPIR-V is refused: {s}\n", .{ sample.name, why });
@@ -210,7 +229,7 @@ test "naga refuses the zero initializer of a workgroup variable" {
     const text = "var<workgroup> w: array<u32, 4>;\n@compute @workgroup_size(1) fn main() { w[1] = 5u; }";
     const result = try wgsl.compile(arena.allocator(), .{ .path = "w.wgsl", .text = text });
     const why = rig.check((try spirv.emit(arena.allocator(), &result.module.?, .{})).words).?;
-    try std.testing.expect(std.mem.indexOf(u8, why, "Initializer can't be used with address space WorkGroup") != null);
+    try std.testing.expect(std.mem.indexOf(u8, why, workgroup_refusal) != null);
 }
 
 test "naga refuses the SampleMask array, input and output" {

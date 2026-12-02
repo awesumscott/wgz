@@ -32,8 +32,8 @@ queue: gpu.Queue,
 info: gpu.AdapterInfo,
 /// Count of uncaptured device errors since init.
 error_count: usize = 0,
-/// Message of the most recent uncaptured error.
-last_error: [256]u8 = undefined,
+/// Message of the most recent uncaptured error, truncated (naga's validation reports run past 256 bytes before naming the cause).
+last_error: [2048]u8 = undefined,
 last_error_len: usize = 0,
 enabled: [16]gpu.Feature = undefined,
 enabled_len: usize = 0,

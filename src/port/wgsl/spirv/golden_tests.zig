@@ -1,4 +1,4 @@
-//! The golden disassemblies (`golden.zig`): the synthetic lowering cases, wgz's shader set, its wasm-only shaders and the samples must emit SPIR-V that disassembles to
+//! The golden disassemblies (`golden.zig`): the synthetic lowering and execution cases, wgz's shader set, its wasm-only shaders and the samples must emit SPIR-V that disassembles to
 //! exactly the checked-in text. A normal test run never writes a golden; `zig build spirv-golden` rewrites them.
 const std = @import("std");
 const cases = @import("wgsl_cases");
@@ -56,17 +56,17 @@ test "the samples emit SPIR-V that disassembles to their golden" {
     try expectSame("samples", @embedFile("golden/samples.spvasm"), try golden.dumpSamples(arena.allocator()));
 }
 
-test "the synthetic lowering cases emit SPIR-V that disassembles to their golden" {
+test "the synthetic lowering and execution cases emit SPIR-V that disassembles to their golden" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var n: usize = 0;
-    @setEvalBranchQuota(100_000);
+    @setEvalBranchQuota(200_000);
     inline for (cases.all) |c| {
-        if (comptime std.mem.eql(u8, c.phase, "lower")) {
+        if (comptime std.mem.eql(u8, c.phase, "lower") or std.mem.eql(u8, c.phase, "exec")) {
             n += 1;
             var out: std.Io.Writer.Allocating = .init(arena.allocator());
             try golden.dump(arena.allocator(), &out.writer, c.name, c.text);
-            try expectSame(c.name, @embedFile("golden/lower_" ++ c.name ++ ".spvasm"), out.written());
+            try expectSame(c.name, @embedFile("golden/" ++ c.phase ++ "_" ++ c.name ++ ".spvasm"), out.written());
         }
     }
     try std.testing.expect(n > 0);

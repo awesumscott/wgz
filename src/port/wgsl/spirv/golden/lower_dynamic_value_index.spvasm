@@ -1,1 +1,79 @@
-; not yet emitted
+; SPIR-V 1.3, bound 66
+OpCapability Shader
+OpCapability Linkage
+%39 = OpExtInstImport "GLSL.std.450"
+OpMemoryModel Logical GLSL450
+OpName %6 "i"
+OpName %7 "j"
+OpName %9 "var_arr"
+OpName %1 "f"
+%2 = OpTypeFloat 32
+%3 = OpTypeInt 32 0
+%4 = OpTypeInt 32 1
+%5 = OpTypeFunction %2 %3 %4
+%10 = OpConstant %3 4
+%11 = OpTypeArray %2 %10
+%12 = OpTypePointer Function %11
+%14 = OpConstant %3 3
+%15 = OpTypeArray %4 %14
+%16 = OpTypePointer Function %15
+%19 = OpTypeVector %2 3
+%20 = OpTypeMatrix %19 3
+%21 = OpTypePointer Function %20
+%22 = OpConstant %2 1065353216
+%23 = OpConstant %2 1073741824
+%24 = OpConstant %2 1077936128
+%25 = OpConstant %2 1082130432
+%26 = OpConstantComposite %11 %22 %23 %24 %25
+%27 = OpConstant %2 0
+%28 = OpConstantComposite %19 %22 %27 %27
+%29 = OpConstantComposite %19 %27 %22 %27
+%30 = OpConstantComposite %19 %27 %27 %22
+%31 = OpConstantComposite %20 %28 %29 %30
+%32 = OpConstantComposite %19 %22 %23 %24
+%33 = OpConstant %4 10
+%34 = OpConstant %4 20
+%35 = OpConstant %4 30
+%36 = OpConstantComposite %15 %33 %34 %35
+%38 = OpConstant %3 2
+%42 = OpTypePointer Function %4
+%46 = OpTypePointer Function %2
+%51 = OpTypePointer Function %19
+%1 = OpFunction %2 0 %5
+%6 = OpFunctionParameter %3
+%7 = OpFunctionParameter %4
+%8 = OpLabel
+%9 = OpVariable %12 Function
+%13 = OpVariable %16 Function
+%17 = OpVariable %12 Function
+%18 = OpVariable %21 Function
+OpStore %9 %26
+%37 = OpBitcast %3 %7
+%40 = OpExtInst %3 %39 UMin %37 %38
+OpStore %13 %36
+%41 = OpAccessChain %42 %13 %40
+%43 = OpLoad %4 %41
+%44 = OpExtInst %3 %39 UMin %6 %14
+OpStore %17 %26
+%45 = OpAccessChain %46 %17 %44
+%47 = OpLoad %2 %45
+%48 = OpBitcast %3 %7
+%49 = OpExtInst %3 %39 UMin %48 %38
+OpStore %18 %31
+%50 = OpAccessChain %51 %18 %49
+%52 = OpLoad %19 %50
+%53 = OpCompositeExtract %2 %52 0
+%54 = OpFAdd %2 %47 %53
+%55 = OpExtInst %3 %39 UMin %6 %38
+%56 = OpVectorExtractDynamic %2 %32 %55
+%57 = OpFAdd %2 %54 %56
+%58 = OpExtInst %3 %39 UMin %6 %14
+%59 = OpAccessChain %46 %9 %58
+%60 = OpLoad %2 %59
+%61 = OpFAdd %2 %57 %60
+%62 = OpConvertSToF %2 %43
+%63 = OpFAdd %2 %61 %62
+%64 = OpCompositeExtract %2 %26 2
+%65 = OpFAdd %2 %63 %64
+OpReturnValue %65
+OpFunctionEnd

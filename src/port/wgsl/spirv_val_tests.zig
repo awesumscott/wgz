@@ -112,15 +112,14 @@ const Tally = struct {
 };
 
 /// Compiles, emits and validates `text`, counting the outcome in `tally` and printing spirv-val's message for an invalid module.
-fn validateText(tally: *Tally, label: []const u8, text: []const u8, unclamp: bool) !void {
+fn validateText(tally: *Tally, label: []const u8, text: []const u8) !void {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const result = try wgsl.compile(arena.allocator(), .{ .path = label, .text = text });
-    var module = result.module orelse {
+    const module = result.module orelse {
         tally.no_ir += 1;
         return;
     };
-    if (unclamp) spirv.samples.unclamp(&module);
     const lone = module.entry_points.len == 0;
     const out = spirv.emit(arena.allocator(), &module, .{ .every_function = lone }) catch |e| switch (e) {
         error.NotYetEmitted => {
@@ -143,9 +142,9 @@ test "spirv-val accepts the SPIR-V of every accept case and corpus file the emit
         const h = try wgsl.case.parseHeader(case.text);
         if (!case.live or h.expect != .accept) continue;
         var buf: [256]u8 = undefined;
-        try validateText(&tally, try std.fmt.bufPrint(&buf, "{s}/{s}", .{ case.phase, case.name }), case.text, false);
+        try validateText(&tally, try std.fmt.bufPrint(&buf, "{s}/{s}", .{ case.phase, case.name }), case.text);
     }
-    for (cases.corpus) |case| try validateText(&tally, case.name, case.text, false);
+    for (cases.corpus) |case| try validateText(&tally, case.name, case.text);
     std.debug.print("spirv-val, cases: {d} valid (Vulkan 1.3), {d} without an entry point valid with Linkage (universal 1.3), {d} not emitted yet, {d} without IR\n", .{ tally.valid, tally.linkage, tally.not_yet, tally.no_ir });
     try std.testing.expectEqual(@as(usize, 0), tally.invalid);
     try std.testing.expect(tally.valid > 0);
@@ -154,7 +153,7 @@ test "spirv-val accepts the SPIR-V of every accept case and corpus file the emit
 
 test "spirv-val accepts the SPIR-V of every sample" {
     var tally: Tally = .{};
-    for (spirv.samples.all) |s| try validateText(&tally, s.name, s.text, s.unclamp);
+    for (spirv.samples.all) |s| try validateText(&tally, s.name, s.text);
     try std.testing.expectEqual(@as(usize, 0), tally.invalid);
     try std.testing.expectEqual(@as(usize, 0), tally.no_ir);
     try std.testing.expectEqual(spirv.samples.all.len, tally.valid);
@@ -162,7 +161,7 @@ test "spirv-val accepts the SPIR-V of every sample" {
 
 test "spirv-val accepts the SPIR-V of every shader of wgz's set the emitter can write" {
     var tally: Tally = .{};
-    for (texts.all) |t| try validateText(&tally, t.name, t.text, false);
+    for (texts.all) |t| try validateText(&tally, t.name, t.text);
     std.debug.print("spirv-val, wgz_shaders: {d} valid, {d} not emitted yet\n", .{ tally.valid, tally.not_yet });
     try std.testing.expectEqual(@as(usize, 0), tally.invalid);
     try std.testing.expectEqual(@as(usize, 0), tally.no_ir);
@@ -176,7 +175,7 @@ test "spirv-val accepts the modules naga refuses (sample_mask in both directions
         "var<workgroup> w: array<u32, 4>;\n@compute @workgroup_size(1) fn main() { w[1] = 5u; }",
     }) |text| {
         var tally: Tally = .{};
-        try validateText(&tally, "naga refuses", text, false);
+        try validateText(&tally, "naga refuses", text);
         try std.testing.expectEqual(@as(usize, 1), tally.valid);
     }
 }

@@ -7,7 +7,7 @@ pub const spec = @import("spec.zig");
 pub const builder = @import("builder.zig");
 /// An instruction iterator over a module's words.
 pub const reader = @import("reader.zig");
-/// A structural check of the memory instructions of a module.
+/// A structural check of the types of a module's instructions.
 pub const check = @import("check.zig");
 /// A disassembler for the subset the emitter writes.
 pub const dis = @import("dis.zig");

@@ -1,1 +1,104 @@
-; not yet emitted
+; SPIR-V 1.3, bound 72
+OpCapability Shader
+OpCapability Linkage
+%21 = OpExtInstImport "GLSL.std.450"
+OpMemoryModel Logical GLSL450
+OpName %9 "i"
+OpName %11 "a"
+OpName %1 "pick_array"
+OpName %28 "i"
+OpName %30 "v"
+OpName %2 "pick_vector"
+OpName %41 "i"
+OpName %3 "pick_vector_value"
+OpName %47 "i"
+OpName %49 "m"
+OpName %4 "pick_matrix"
+OpName %62 "i"
+OpName %64 "a"
+OpName %5 "store_array"
+%6 = OpTypeInt 32 0
+%7 = OpTypeInt 32 1
+%8 = OpTypeFunction %6 %7
+%12 = OpConstant %6 3
+%13 = OpTypeArray %6 %12
+%14 = OpTypePointer Function %13
+%15 = OpConstant %6 10
+%16 = OpConstant %6 20
+%17 = OpConstant %6 30
+%18 = OpConstantComposite %13 %15 %16 %17
+%20 = OpConstant %6 2
+%24 = OpTypePointer Function %6
+%26 = OpTypeFloat 32
+%27 = OpTypeFunction %26 %6
+%31 = OpTypeVector %26 3
+%32 = OpTypePointer Function %31
+%33 = OpConstant %26 1065353216
+%34 = OpConstant %26 1073741824
+%35 = OpConstant %26 1077936128
+%36 = OpConstantComposite %31 %33 %34 %35
+%39 = OpTypePointer Function %26
+%45 = OpTypeVector %26 2
+%46 = OpTypeFunction %45 %6
+%50 = OpTypeMatrix %45 2
+%51 = OpTypePointer Function %50
+%52 = OpConstantComposite %45 %33 %34
+%53 = OpConstant %26 1082130432
+%54 = OpConstantComposite %45 %35 %53
+%55 = OpConstantComposite %50 %52 %54
+%56 = OpConstant %6 1
+%59 = OpTypePointer Function %45
+%61 = OpTypeFunction %6 %6
+%65 = OpConstant %6 0
+%66 = OpConstantComposite %13 %65 %65 %65
+%69 = OpConstant %6 5
+%1 = OpFunction %6 0 %8
+%9 = OpFunctionParameter %7
+%10 = OpLabel
+%11 = OpVariable %14 Function
+OpStore %11 %18
+%19 = OpBitcast %6 %9
+%22 = OpExtInst %6 %21 UMin %19 %20
+%23 = OpAccessChain %24 %11 %22
+%25 = OpLoad %6 %23
+OpReturnValue %25
+OpFunctionEnd
+%2 = OpFunction %26 0 %27
+%28 = OpFunctionParameter %6
+%29 = OpLabel
+%30 = OpVariable %32 Function
+OpStore %30 %36
+%37 = OpExtInst %6 %21 UMin %28 %20
+%38 = OpAccessChain %39 %30 %37
+%40 = OpLoad %26 %38
+OpReturnValue %40
+OpFunctionEnd
+%3 = OpFunction %26 0 %27
+%41 = OpFunctionParameter %6
+%42 = OpLabel
+%43 = OpExtInst %6 %21 UMin %41 %20
+%44 = OpVectorExtractDynamic %26 %36 %43
+OpReturnValue %44
+OpFunctionEnd
+%4 = OpFunction %45 0 %46
+%47 = OpFunctionParameter %6
+%48 = OpLabel
+%49 = OpVariable %51 Function
+OpStore %49 %55
+%57 = OpExtInst %6 %21 UMin %47 %56
+%58 = OpAccessChain %59 %49 %57
+%60 = OpLoad %45 %58
+OpReturnValue %60
+OpFunctionEnd
+%5 = OpFunction %6 0 %61
+%62 = OpFunctionParameter %6
+%63 = OpLabel
+%64 = OpVariable %14 Function
+OpStore %64 %66
+%67 = OpExtInst %6 %21 UMin %62 %20
+%68 = OpAccessChain %24 %64 %67
+OpStore %68 %69
+%70 = OpAccessChain %24 %64 %20
+%71 = OpLoad %6 %70
+OpReturnValue %71
+OpFunctionEnd

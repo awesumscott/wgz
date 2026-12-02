@@ -1,0 +1,449 @@
+; SPIR-V 1.3, bound 234
+OpCapability Shader
+OpCapability Linkage
+%51 = OpExtInstImport "GLSL.std.450"
+OpMemoryModel Logical GLSL450
+OpName %49 "a"
+OpName %1 "abs_f"
+OpName %55 "a"
+OpName %2 "vabs"
+OpName %59 "y"
+OpName %60 "x"
+OpName %3 "atan2_f"
+OpName %64 "y"
+OpName %65 "x"
+OpName %4 "vatan2"
+OpName %68 "a"
+OpName %5 "cos_f"
+OpName %71 "a"
+OpName %6 "vcos"
+OpName %74 "a"
+OpName %7 "cosh_f"
+OpName %77 "a"
+OpName %8 "vcosh"
+OpName %80 "a"
+OpName %9 "sin_f"
+OpName %83 "a"
+OpName %10 "vsin"
+OpName %86 "a"
+OpName %11 "exp_f"
+OpName %89 "a"
+OpName %12 "vexp"
+OpName %92 "a"
+OpName %13 "log_f"
+OpName %95 "a"
+OpName %14 "vlog"
+OpName %98 "a"
+OpName %99 "b"
+OpName %15 "pow_f"
+OpName %102 "a"
+OpName %103 "b"
+OpName %16 "vpow"
+OpName %106 "a"
+OpName %17 "sqrt_f"
+OpName %111 "a"
+OpName %18 "vsqrt"
+OpName %114 "a"
+OpName %19 "isqrt_f"
+OpName %117 "a"
+OpName %20 "visqrt"
+OpName %120 "a"
+OpName %21 "floor_f"
+OpName %123 "a"
+OpName %22 "vfloor"
+OpName %126 "a"
+OpName %23 "fract_f"
+OpName %129 "a"
+OpName %24 "vfract"
+OpName %132 "a"
+OpName %25 "round_f"
+OpName %135 "a"
+OpName %26 "vround"
+OpName %138 "a"
+OpName %139 "b"
+OpName %27 "min_f"
+OpName %142 "a"
+OpName %143 "b"
+OpName %28 "max_f"
+OpName %146 "a"
+OpName %147 "b"
+OpName %29 "vmin"
+OpName %150 "a"
+OpName %151 "b"
+OpName %30 "vmax"
+OpName %155 "e"
+OpName %156 "lo"
+OpName %157 "hi"
+OpName %31 "clamp_f"
+OpName %162 "e"
+OpName %163 "lo"
+OpName %164 "hi"
+OpName %32 "vclamp"
+OpName %168 "a"
+OpName %169 "b"
+OpName %170 "t"
+OpName %33 "mix_f"
+OpName %174 "a"
+OpName %175 "b"
+OpName %176 "t"
+OpName %34 "vmix"
+OpName %180 "a"
+OpName %181 "b"
+OpName %182 "t"
+OpName %35 "vmix_s"
+OpName %186 "lo"
+OpName %187 "hi"
+OpName %188 "x"
+OpName %36 "smooth_f"
+OpName %191 "lo"
+OpName %192 "hi"
+OpName %193 "x"
+OpName %37 "vsmooth"
+OpName %196 "edge"
+OpName %197 "x"
+OpName %38 "step_f"
+OpName %200 "edge"
+OpName %201 "x"
+OpName %39 "vstep"
+OpName %205 "a"
+OpName %206 "b"
+OpName %40 "cross_f"
+OpName %209 "a"
+OpName %41 "length_s"
+OpName %213 "a"
+OpName %42 "length_v"
+OpName %216 "a"
+OpName %43 "normalize_f"
+OpName %219 "e"
+OpName %220 "n"
+OpName %44 "reflect_f"
+OpName %224 "a"
+OpName %225 "b"
+OpName %45 "dot_f"
+OpName %230 "a"
+OpName %231 "b"
+OpName %46 "dot4"
+%47 = OpTypeFloat 32
+%48 = OpTypeFunction %47 %47
+%53 = OpTypeVector %47 2
+%54 = OpTypeFunction %53 %53
+%58 = OpTypeFunction %47 %47 %47
+%63 = OpTypeFunction %53 %53 %53
+%109 = OpTypeVector %47 3
+%110 = OpTypeFunction %109 %109
+%154 = OpTypeFunction %47 %47 %47 %47
+%161 = OpTypeFunction %109 %109 %109 %109
+%173 = OpTypeFunction %53 %53 %53 %53
+%179 = OpTypeFunction %53 %53 %53 %47
+%204 = OpTypeFunction %109 %109 %109
+%212 = OpTypeFunction %47 %53
+%223 = OpTypeFunction %47 %109 %109
+%228 = OpTypeVector %47 4
+%229 = OpTypeFunction %47 %228 %228
+%1 = OpFunction %47 0 %48
+%49 = OpFunctionParameter %47
+%50 = OpLabel
+%52 = OpExtInst %47 %51 FAbs %49
+OpReturnValue %52
+OpFunctionEnd
+%2 = OpFunction %53 0 %54
+%55 = OpFunctionParameter %53
+%56 = OpLabel
+%57 = OpExtInst %53 %51 FAbs %55
+OpReturnValue %57
+OpFunctionEnd
+%3 = OpFunction %47 0 %58
+%59 = OpFunctionParameter %47
+%60 = OpFunctionParameter %47
+%61 = OpLabel
+%62 = OpExtInst %47 %51 Atan2 %59 %60
+OpReturnValue %62
+OpFunctionEnd
+%4 = OpFunction %53 0 %63
+%64 = OpFunctionParameter %53
+%65 = OpFunctionParameter %53
+%66 = OpLabel
+%67 = OpExtInst %53 %51 Atan2 %64 %65
+OpReturnValue %67
+OpFunctionEnd
+%5 = OpFunction %47 0 %48
+%68 = OpFunctionParameter %47
+%69 = OpLabel
+%70 = OpExtInst %47 %51 Cos %68
+OpReturnValue %70
+OpFunctionEnd
+%6 = OpFunction %53 0 %54
+%71 = OpFunctionParameter %53
+%72 = OpLabel
+%73 = OpExtInst %53 %51 Cos %71
+OpReturnValue %73
+OpFunctionEnd
+%7 = OpFunction %47 0 %48
+%74 = OpFunctionParameter %47
+%75 = OpLabel
+%76 = OpExtInst %47 %51 Cosh %74
+OpReturnValue %76
+OpFunctionEnd
+%8 = OpFunction %53 0 %54
+%77 = OpFunctionParameter %53
+%78 = OpLabel
+%79 = OpExtInst %53 %51 Cosh %77
+OpReturnValue %79
+OpFunctionEnd
+%9 = OpFunction %47 0 %48
+%80 = OpFunctionParameter %47
+%81 = OpLabel
+%82 = OpExtInst %47 %51 Sin %80
+OpReturnValue %82
+OpFunctionEnd
+%10 = OpFunction %53 0 %54
+%83 = OpFunctionParameter %53
+%84 = OpLabel
+%85 = OpExtInst %53 %51 Sin %83
+OpReturnValue %85
+OpFunctionEnd
+%11 = OpFunction %47 0 %48
+%86 = OpFunctionParameter %47
+%87 = OpLabel
+%88 = OpExtInst %47 %51 Exp %86
+OpReturnValue %88
+OpFunctionEnd
+%12 = OpFunction %53 0 %54
+%89 = OpFunctionParameter %53
+%90 = OpLabel
+%91 = OpExtInst %53 %51 Exp %89
+OpReturnValue %91
+OpFunctionEnd
+%13 = OpFunction %47 0 %48
+%92 = OpFunctionParameter %47
+%93 = OpLabel
+%94 = OpExtInst %47 %51 Log %92
+OpReturnValue %94
+OpFunctionEnd
+%14 = OpFunction %53 0 %54
+%95 = OpFunctionParameter %53
+%96 = OpLabel
+%97 = OpExtInst %53 %51 Log %95
+OpReturnValue %97
+OpFunctionEnd
+%15 = OpFunction %47 0 %58
+%98 = OpFunctionParameter %47
+%99 = OpFunctionParameter %47
+%100 = OpLabel
+%101 = OpExtInst %47 %51 Pow %98 %99
+OpReturnValue %101
+OpFunctionEnd
+%16 = OpFunction %53 0 %63
+%102 = OpFunctionParameter %53
+%103 = OpFunctionParameter %53
+%104 = OpLabel
+%105 = OpExtInst %53 %51 Pow %102 %103
+OpReturnValue %105
+OpFunctionEnd
+%17 = OpFunction %47 0 %48
+%106 = OpFunctionParameter %47
+%107 = OpLabel
+%108 = OpExtInst %47 %51 Sqrt %106
+OpReturnValue %108
+OpFunctionEnd
+%18 = OpFunction %109 0 %110
+%111 = OpFunctionParameter %109
+%112 = OpLabel
+%113 = OpExtInst %109 %51 Sqrt %111
+OpReturnValue %113
+OpFunctionEnd
+%19 = OpFunction %47 0 %48
+%114 = OpFunctionParameter %47
+%115 = OpLabel
+%116 = OpExtInst %47 %51 InverseSqrt %114
+OpReturnValue %116
+OpFunctionEnd
+%20 = OpFunction %53 0 %54
+%117 = OpFunctionParameter %53
+%118 = OpLabel
+%119 = OpExtInst %53 %51 InverseSqrt %117
+OpReturnValue %119
+OpFunctionEnd
+%21 = OpFunction %47 0 %48
+%120 = OpFunctionParameter %47
+%121 = OpLabel
+%122 = OpExtInst %47 %51 Floor %120
+OpReturnValue %122
+OpFunctionEnd
+%22 = OpFunction %53 0 %54
+%123 = OpFunctionParameter %53
+%124 = OpLabel
+%125 = OpExtInst %53 %51 Floor %123
+OpReturnValue %125
+OpFunctionEnd
+%23 = OpFunction %47 0 %48
+%126 = OpFunctionParameter %47
+%127 = OpLabel
+%128 = OpExtInst %47 %51 Fract %126
+OpReturnValue %128
+OpFunctionEnd
+%24 = OpFunction %53 0 %54
+%129 = OpFunctionParameter %53
+%130 = OpLabel
+%131 = OpExtInst %53 %51 Fract %129
+OpReturnValue %131
+OpFunctionEnd
+%25 = OpFunction %47 0 %48
+%132 = OpFunctionParameter %47
+%133 = OpLabel
+%134 = OpExtInst %47 %51 RoundEven %132
+OpReturnValue %134
+OpFunctionEnd
+%26 = OpFunction %109 0 %110
+%135 = OpFunctionParameter %109
+%136 = OpLabel
+%137 = OpExtInst %109 %51 RoundEven %135
+OpReturnValue %137
+OpFunctionEnd
+%27 = OpFunction %47 0 %58
+%138 = OpFunctionParameter %47
+%139 = OpFunctionParameter %47
+%140 = OpLabel
+%141 = OpExtInst %47 %51 FMin %138 %139
+OpReturnValue %141
+OpFunctionEnd
+%28 = OpFunction %47 0 %58
+%142 = OpFunctionParameter %47
+%143 = OpFunctionParameter %47
+%144 = OpLabel
+%145 = OpExtInst %47 %51 FMax %142 %143
+OpReturnValue %145
+OpFunctionEnd
+%29 = OpFunction %53 0 %63
+%146 = OpFunctionParameter %53
+%147 = OpFunctionParameter %53
+%148 = OpLabel
+%149 = OpExtInst %53 %51 FMin %146 %147
+OpReturnValue %149
+OpFunctionEnd
+%30 = OpFunction %53 0 %63
+%150 = OpFunctionParameter %53
+%151 = OpFunctionParameter %53
+%152 = OpLabel
+%153 = OpExtInst %53 %51 FMax %150 %151
+OpReturnValue %153
+OpFunctionEnd
+%31 = OpFunction %47 0 %154
+%155 = OpFunctionParameter %47
+%156 = OpFunctionParameter %47
+%157 = OpFunctionParameter %47
+%158 = OpLabel
+%159 = OpExtInst %47 %51 FMax %155 %156
+%160 = OpExtInst %47 %51 FMin %159 %157
+OpReturnValue %160
+OpFunctionEnd
+%32 = OpFunction %109 0 %161
+%162 = OpFunctionParameter %109
+%163 = OpFunctionParameter %109
+%164 = OpFunctionParameter %109
+%165 = OpLabel
+%166 = OpExtInst %109 %51 FMax %162 %163
+%167 = OpExtInst %109 %51 FMin %166 %164
+OpReturnValue %167
+OpFunctionEnd
+%33 = OpFunction %47 0 %154
+%168 = OpFunctionParameter %47
+%169 = OpFunctionParameter %47
+%170 = OpFunctionParameter %47
+%171 = OpLabel
+%172 = OpExtInst %47 %51 FMix %168 %169 %170
+OpReturnValue %172
+OpFunctionEnd
+%34 = OpFunction %53 0 %173
+%174 = OpFunctionParameter %53
+%175 = OpFunctionParameter %53
+%176 = OpFunctionParameter %53
+%177 = OpLabel
+%178 = OpExtInst %53 %51 FMix %174 %175 %176
+OpReturnValue %178
+OpFunctionEnd
+%35 = OpFunction %53 0 %179
+%180 = OpFunctionParameter %53
+%181 = OpFunctionParameter %53
+%182 = OpFunctionParameter %47
+%183 = OpLabel
+%184 = OpCompositeConstruct %53 %182 %182
+%185 = OpExtInst %53 %51 FMix %180 %181 %184
+OpReturnValue %185
+OpFunctionEnd
+%36 = OpFunction %47 0 %154
+%186 = OpFunctionParameter %47
+%187 = OpFunctionParameter %47
+%188 = OpFunctionParameter %47
+%189 = OpLabel
+%190 = OpExtInst %47 %51 SmoothStep %186 %187 %188
+OpReturnValue %190
+OpFunctionEnd
+%37 = OpFunction %53 0 %173
+%191 = OpFunctionParameter %53
+%192 = OpFunctionParameter %53
+%193 = OpFunctionParameter %53
+%194 = OpLabel
+%195 = OpExtInst %53 %51 SmoothStep %191 %192 %193
+OpReturnValue %195
+OpFunctionEnd
+%38 = OpFunction %47 0 %58
+%196 = OpFunctionParameter %47
+%197 = OpFunctionParameter %47
+%198 = OpLabel
+%199 = OpExtInst %47 %51 Step %196 %197
+OpReturnValue %199
+OpFunctionEnd
+%39 = OpFunction %53 0 %63
+%200 = OpFunctionParameter %53
+%201 = OpFunctionParameter %53
+%202 = OpLabel
+%203 = OpExtInst %53 %51 Step %200 %201
+OpReturnValue %203
+OpFunctionEnd
+%40 = OpFunction %109 0 %204
+%205 = OpFunctionParameter %109
+%206 = OpFunctionParameter %109
+%207 = OpLabel
+%208 = OpExtInst %109 %51 Cross %205 %206
+OpReturnValue %208
+OpFunctionEnd
+%41 = OpFunction %47 0 %48
+%209 = OpFunctionParameter %47
+%210 = OpLabel
+%211 = OpExtInst %47 %51 Length %209
+OpReturnValue %211
+OpFunctionEnd
+%42 = OpFunction %47 0 %212
+%213 = OpFunctionParameter %53
+%214 = OpLabel
+%215 = OpExtInst %47 %51 Length %213
+OpReturnValue %215
+OpFunctionEnd
+%43 = OpFunction %109 0 %110
+%216 = OpFunctionParameter %109
+%217 = OpLabel
+%218 = OpExtInst %109 %51 Normalize %216
+OpReturnValue %218
+OpFunctionEnd
+%44 = OpFunction %53 0 %63
+%219 = OpFunctionParameter %53
+%220 = OpFunctionParameter %53
+%221 = OpLabel
+%222 = OpExtInst %53 %51 Reflect %219 %220
+OpReturnValue %222
+OpFunctionEnd
+%45 = OpFunction %47 0 %223
+%224 = OpFunctionParameter %109
+%225 = OpFunctionParameter %109
+%226 = OpLabel
+%227 = OpDot %47 %224 %225
+OpReturnValue %227
+OpFunctionEnd
+%46 = OpFunction %47 0 %229
+%230 = OpFunctionParameter %228
+%231 = OpFunctionParameter %228
+%232 = OpLabel
+%233 = OpDot %47 %230 %231
+OpReturnValue %233
+OpFunctionEnd

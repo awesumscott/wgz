@@ -145,7 +145,7 @@ The IR is shaped so that emitting SPIR-V is a linear walk: every type is concret
   - A dynamic index into a fixed-size array, vector or matrix is `min(u32(index), count - 1)`, unless the base is a pointer into `uniform` or `storage` memory, where `robustBufferAccess` applies (as it does to runtime-sized arrays and to `textureLoad`, with `robustImageAccess`). A value indexed this way is spilled after the clamp.
   - An integer `/` or `%` divides by `select(divisor == 0 || (lhs == INT_MIN && divisor == -1), 1, divisor)`, so `x / 0` is `x` and `x % 0` is 0; a constant divisor that cannot be 0 or -1 skips the guard.
   - A runtime shift amount is `amount & 31`.
-  - A float to integer conversion is `select(x >= limit, MAX, convert(clamp(select(x == x, x, 0), lo, hi)))` with `hi` the largest float below the limit, so NaN is 0 and out-of-range values saturate.
+  - A float to integer conversion is `select(x >= limit, MAX, convert(clamp(select(x == x, x, 0), lo, hi)))` with `hi` the largest float below the limit, so out-of-range values saturate. NaN's result is indeterminate in WGSL; the `x == x` test makes it 0 where the driver keeps NaNs, but without `SignedZeroInfNanPreserve` it may fold the test away (DXC does).
 - Emitter notes:
   - `mat + mat` and `mat - mat` are not one SPIR-V instruction (OpFAdd/OpFSub need vectors): the emitter does them column by column.
   - `sample_mask` is a `u32` in WGSL and an array of one `u32` in SPIR-V.
