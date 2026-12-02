@@ -18,12 +18,12 @@ The back half of the port's build-time shader path (`zig-webgpu-port.md`, "Shade
 
 `src/port/wgsl/spirv/`, exported as `wgsl.spirv`. It lives under the `wgsl` module's root because Zig modules cannot import above their root directory, and the host tool, the wgz tests and the validation tests all reach it through `wgsl.zig`.
 
-- `spec.zig`: the subset of the SPIR-V grammar the emitter uses, written by hand: `Op`, `Capability`, `AddressingModel`, `MemoryModel`, `StorageClass`, `Decoration`, `BuiltIn`, `ExecutionModel`, `ExecutionMode`, `Dim`, `ImageFormat`, `ImageOperands` and the `GLSL.std.450` instruction numbers. Field names are the grammar's own spelling (an `Op` without its `Op` prefix; `Dim.@"2D"`; a name with aliases takes the primary one, `DemoteToHelperInvocation`). A test checks every name and value against SPIRV-Headers' `spirv.core.grammar.json` and `extinst.glsl.std.450.grammar.json`, read as data from the `spirv_grammar` module that wgz's own build generates from the lazy `spirv_headers` dependency (`vulkan-sdk-1.4.335.0`; slice 1 reuses the entry). Consumer builds never fetch SPIRV-Headers.
+- `spec.zig`: the subset of the SPIR-V grammar the emitter uses, written by hand: `Op`, `Capability`, `AddressingModel`, `MemoryModel`, `StorageClass`, `Decoration`, `BuiltIn`, `ExecutionModel`, `ExecutionMode`, `Dim`, `ImageFormat`, `ImageOperands` and the `GLSL.std.450` instruction numbers. Field names are the grammar's own spelling (an `Op` without its `Op` prefix; `Dim.@"2D"`; a name with aliases takes the primary one, `DemoteToHelperInvocation`). A test checks every name and value against SPIRV-Headers' `spirv.core.grammar.json` and `extinst.glsl.std.450.grammar.json`, read as data from the `spirv_grammar` module that wgz's own build generates from the lazy `spirv_headers` dependency (the commit SPIRV-Tools' pinned tag names, see slice 1's notes). Consumer builds never fetch SPIRV-Headers.
 - `builder.zig`: sections, ids and instruction encoding.
 - `emit.zig`: the IR walk.
 - `reflect.zig`: reflection from the IR (below), slice 7.
 - `reader.zig`: an instruction iterator over words, used by the unit tests to assert facts about the output.
-- `dis.zig`, `golden.zig`: a disassembler for the subset (opcode and enumerant names, `%N` ids) and the golden dumps built on it, `spirv/golden/*.spvasm` (one per lowering case, `lower_<name>`, `shaders.spvasm` with a named section per shader of wgz's set, one per wasm-only shader file, and `samples.spvasm`; a shader the emitter cannot write yet dumps as `; not yet emitted`). `zig build spirv-golden` is their only writer. They are the fallback of "Validating the output"; slice 1 may replace the disassembler with spirv-dis.
+- `dis.zig`, `golden.zig`: a disassembler for the subset (opcode and enumerant names, `%N` ids) and the golden dumps built on it, `spirv/golden/*.spvasm` (one per lowering case, `lower_<name>`, `shaders.spvasm` with a named section per shader of wgz's set, one per wasm-only shader file, and `samples.spvasm`; a shader the emitter cannot write yet dumps as `; not yet emitted`). `zig build spirv-golden` is their only writer. They stayed on `dis.zig` when spirv-dis arrived (slice 1's notes).
 
 ```zig
 pub const Options = struct { debug_names: bool = true };
@@ -88,7 +88,7 @@ One wrapper per entry point: `void()`, named in `OpEntryPoint` by the WGSL name 
 - The wrapper loads every Input variable, builds each struct parameter with `OpCompositeConstruct` from its members in member order (`Io.member`), calls the WGSL function, takes the result apart with `OpCompositeExtract`, and stores each Output variable.
 - A location variable gets `Location n`. Vertex outputs and fragment inputs also get their interpolation decorations: `linear` is `NoPerspective`, `flat` is `Flat`, `centroid` sampling is `Centroid` and `sample` sampling is `Sample`, while `perspective` and `center` add nothing. Vertex inputs and fragment outputs get none, as Vulkan requires (VUID 06201/06202).
 - `@invariant` is `Invariant` on a vertex output, and is dropped on a fragment input.
-- Integer fragment inputs get `Flat`. The front end guarantees `flat` for locations; the emitter adds it to the integer builtins `sample_index` and `sample_mask`, as Tint does, unless spirv-val refuses it (open until spirv-val runs, see slice 2's notes).
+- Integer fragment inputs get `Flat`. The front end guarantees `flat` for locations; the emitter adds it to the integer builtins `sample_index` and `sample_mask`, as Tint does; spirv-val requires it there too (VUID-StandaloneSpirv-Flat-04744).
 
 | WGSL builtin | Stage, direction | SPIR-V | Notes |
 |---|---|---|---|
@@ -388,7 +388,7 @@ wgz's default build can consume emitted SPIR-V today (see the measured facts), w
   - Modules containing `discard` are expected to fail with naga's unsupported-extension error. That assertion turns red when a wgpu-native bump adds the extension.
   - Any other naga rejection of a module spirv-val accepts is listed in the test with the reason, never worked around in the emitter. The test also asserts that naga still refuses it. Slice 2 found one: `SampleMask`, in either direction (naga's validator wants its own `u32` built-in type for an input; its SPIR-V front end keeps the array's zero initializer on an output it retyped), so `interface/accept_all_builtins` is listed and a shader that uses `sample_mask` cannot take the naga route.
   - A second finding: naga refuses the `OpConstantNull` initializer of a `Workgroup` variable ("Initializer can't be used with address space WorkGroup"), which Vulkan needs for WGSL's zero-initialized workgroup memory. The emitter keeps it, since the port is the product, so a module that reaches a workgroup variable cannot take the naga route either; the accept cases that declare one never reach it from an entry point today, and a test pins the refusal. The differential suite (slice 6/7) and the execution harness therefore cannot run `sample_mask` or workgroup-memory shaders through our SPIR-V on wgpu-native; wgz's own shaders use neither, and slice 7 decides whether a `Options` switch that omits the initializer (naga leaves such memory uninitialized) is worth having for A2's.
-  - Until spirv-val is built (slice 1), the hook for its verdict is `Rig.check`, which today returns naga's alone.
+  - `Rig.check` returns naga's verdict alone: spirv-val's runs over the same cases and samples in `spirv_val_tests.zig`, since the wgz module never links C++.
   - It skips itself when `gpu.impl == .port`.
 - The execution harness, `src/port/wgsl/spirv/exec_tests.zig` (slice 3):
   - The IR interpreter moves from `ir_interp_tests.zig` to `ir_interp.zig`, so the harness can call it.
@@ -423,7 +423,7 @@ Each slice lands with its tests written first, and with `zig build test`, `test 
    - As built: the handle globals and their image types (slice 5 has only the instructions left), `dis.zig` and the goldens (the fallback above), and `NotYetEmitted` for every operation outside the list. Of the accept cases, 131 modules emit and pass naga, 41 stop at `NotYetEmitted`, 5 are excluded for `discard` and 1 is a listed naga refusal (the numbers are printed by the test).
      - Spills are emitted, but every verified spill takes a `min` clamp (slice 3), so no case reaches them yet. Their unit test and the spill sample (`spirv/samples.zig`, which also feeds the naga runner and `golden/samples.spvasm`) drop the clamp with `samples.unclamp` before emitting.
      - `check.zig` checks every `OpAccessChain`, `OpLoad` and `OpStore` type against its operands, over every module the unit tests, the goldens and the naga runner emit: naga rebuilds types from the operands and accepted pointers to the wrong layout of a type.
-     - Whether `Flat` belongs on the `SampleId` and `SampleMask` inputs stays open until spirv-val runs over the output (slice 1). Meanwhile the emitter adds it, as Tint does, and naga accepts it on `SampleId` (its `SampleMask` refusal is the listed one).
+     - `Flat` on the `SampleId` and `SampleMask` inputs, as Tint writes it: slice 1 found spirv-val requires it (a test strips it and gets VUID-StandaloneSpirv-Flat-04744). naga accepts it on `SampleId` (its `SampleMask` refusal is the listed one).
    - Unit tests (via `reader.zig`):
      - a struct used both as a uniform root and as a function value yields a `block` and a `plain` struct;
      - `Offset` and `MatrixStride 8` on a `mat2x2` member;
@@ -468,6 +468,24 @@ Each slice lands with its tests written first, and with `zig build test`, `test 
    - Removes c4's dependency on a runtime-text route; c4's storage-texture and acid entries also need slice 5.
 
 `vulkan-backend.md` needs two edits when slice b starts: the device features under "What the port's device must enable", and `WgzIo`'s two interpolation fields.
+
+## Slice 1 as built
+
+- Pins: `spirv_tools` is release v2026.4; `spirv_headers` moved from `vulkan-sdk-1.4.335.0` to `496543121ce6`, the commit v2026.4's `DEPS` names, and the grammar test of `spec.zig` passes on it unchanged.
+- `build.zig` `spirvTools`. The library builds with Zig 0.17's clang unpatched:
+  - the 80 `.cpp` files of `SPIRV_SOURCES`, without `util/timer.cpp`, which CMake adds only for the optimizer's timers;
+  - flags `-std=c++17 -fno-exceptions -fno-rtti -ftemplate-depth=1024`;
+  - no platform define, since at this tag Linux sets none (there is no `SPIRV_LINUX`).
+- `python3` is found by `findProgramLazy`, so a host without it fails the step `find program python3`, and only the steps that need the tables. The scripts run with `-B -E -s`, which keeps `__pycache__` out of the package. `update_build_version.py` gets `FORCED_BUILD_VERSION_DESCRIPTION`: the package sits inside wgz's git tree, so its `git describe` would describe wgz.
+- `spirv_tools.zig`:
+  - `validate(gpa, words, opts)` takes `uniform_buffer_standard_layout` (default on), so the acceptance test can turn it off.
+  - `assemble` and `disassemble` fail with `error.Invalid` and fill an optional `*Diagnostic`.
+  - `assemble` targets SPIR-V 1.3, the emitter's version, and keeps numeric ids.
+- `spirv_val_tests.zig` imports the front end as the module `wgsl`: importing `wgsl.zig` by path would pull the front end's own tests into it. The grammar check of `spec.zig` stays in the wgz test module, where slice 2 put it; it needs no C++.
+- Modules without an entry point are valid WGSL, but SPIR-V without `Linkage` (which Vulkan forbids) must have one, so spirv-val refuses them for that alone. The runner counts them and checks that this is the only message; since only reachable functions are emitted, they hold nothing else. The port must not hand one to `vkCreateShaderModule` (Vulkan slice b).
+- Of the accept cases and the corpus file, 20 modules validate, 112 have no entry point, 46 stop at `NotYetEmitted` and 2 have no IR. Every sample validates, and so does the one `wgz_shaders` entry the emitter writes (18 stop at `NotYetEmitted`). spirv-val also accepts the modules naga refuses (`SampleMask` both ways, the workgroup initializer). It found no emitter bug.
+- The goldens stay on `dis.zig`. They are a review aid, and the authority on validity is spirv-val, so spirv-dis would add nothing a reviewer reads. `dis.zig`'s names come from `spec.zig`, which the grammar test pins to SPIRV-Headers, and it keeps the goldens, `zig build spirv-golden` and `check.zig` in the C++-free wgz module and in the fast loop.
+- `zig build spirv` takes `.wgsl` (compiled and emitted) and `.spvasm` (assembled) files. Its tests join `test`, and the coverage run includes `spirv_val_tests`.
 
 ## Slice 6 as built
 
