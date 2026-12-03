@@ -802,15 +802,14 @@ pub const Conn = struct {
 
     // Replies, events, errors -------------------------------------------
 
-    /// Waits for `events` on the socket for at most the timeout.
+    /// Waits for `events` on the socket for at most the timeout. A signal ends the wait early, without an error: every caller
+    /// goes back to its `recv` or `send`, which says whether there is anything to do.
     fn waitFd(self: *Conn, events: i16) Error!void {
         var pfd = [_]linux.pollfd{.{ .fd = self.fd, .events = events }};
-        while (true) {
-            const rc = linux.poll(&pfd, 1, @intCast(@min(self.timeout_ms, std.math.maxInt(i32))));
-            const e = linux.errno(rc);
-            if (e != .SUCCESS and e != .INTR) return error.ConnectionClosed;
-            if (e == .SUCCESS) return if (rc == 0) error.Timeout else {};
-        }
+        const rc = linux.poll(&pfd, 1, @intCast(@min(self.timeout_ms, std.math.maxInt(i32))));
+        const e = linux.errno(rc);
+        if (e != .SUCCESS and e != .INTR) return error.ConnectionClosed;
+        if (e == .SUCCESS and rc == 0) return error.Timeout;
     }
 
     /// One `recv` into the input buffer; returns whether it read anything. With `block` it waits for data (up to the
