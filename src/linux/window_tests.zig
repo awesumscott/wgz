@@ -139,7 +139,7 @@ test "the child sits at its options' place and size, clamped to what X can say" 
     try T.expectEqual(@as(u32, 30), child.metrics().width);
 
     child.setBounds(-100000, 100000, 0, 0);
-    try rig.poke.sync();
+    try host.conn.sync();
     const h = try rig.poke.geometry(child.window);
     try T.expectEqual(@as(u16, 1), h.width);
     try T.expectEqual(@as(u16, 1), h.height);
@@ -274,6 +274,7 @@ test "a ping from the window manager is sent back to the root window" {
     try rig.poke.sync();
     host.wait(5000);
     try T.expect(host.pump());
+    try host.conn.sync(); // the server has the reply before the other connection asks
     try rig.poke.sync();
     var got = false;
     while (rig.poke.nextEvent()) |e| if (e == .client_message and e.client_message.type == protocols) {
