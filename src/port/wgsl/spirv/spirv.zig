@@ -13,6 +13,8 @@ pub const check = @import("check.zig");
 pub const dis = @import("dis.zig");
 /// Programs the accept cases do not reach, for the naga runner and the goldens.
 pub const samples = @import("samples.zig");
+/// Reflection of the entry points.
+pub const reflect = @import("reflect.zig");
 /// Golden disassemblies.
 pub const golden = @import("golden.zig");
 /// Emission options.
@@ -31,6 +33,8 @@ test {
     _ = dis;
     _ = check;
     _ = samples;
+    _ = reflect;
+    _ = @import("reflect_tests.zig");
     _ = emit_mod;
     _ = @import("emit_tests.zig");
     _ = @import("golden_tests.zig");

@@ -1,0 +1,156 @@
+//! Unit tests of the reflection (docs/design/spirv-emitter.md, "Reflection and ABI"): hand-written expectations for each kind of
+//! resource and for the entry point interface.
+const std = @import("std");
+const wgsl = @import("../wgsl.zig");
+const spirv = @import("spirv.zig");
+const reflect = spirv.reflect;
+const resolve = @import("../resolve.zig");
+
+fn reflectText(arena: std.mem.Allocator, text: []const u8) !reflect.Reflection {
+    const result = try wgsl.compile(arena, .{ .path = "t.wgsl", .text = text });
+    const module = result.module orelse return error.TestUnexpectedResult;
+    return (try spirv.emit(arena, &module, .{})).reflection;
+}
+
+test "every kind of resource is reflected with its group, binding and type" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const r = try reflectText(arena.allocator(),
+        \\struct U { a: vec4f, b: f32 }
+        \\@group(0) @binding(0) var<uniform> u: U;
+        \\@group(0) @binding(1) var<storage, read> ro: array<u32>;
+        \\@group(0) @binding(2) var<storage, read_write> rw: array<vec4f, 3>;
+        \\@group(1) @binding(0) var tf: texture_2d<f32>;
+        \\@group(1) @binding(1) var ti: texture_2d<i32>;
+        \\@group(1) @binding(2) var tu: texture_2d<u32>;
+        \\@group(1) @binding(3) var s: sampler;
+        \\@group(2) @binding(0) var sw: texture_storage_2d<rgba8unorm, write>;
+        \\@group(2) @binding(1) var sr: texture_storage_2d<r32uint, read>;
+        \\@group(2) @binding(2) var srw: texture_storage_2d<r32float, read_write>;
+        \\@compute @workgroup_size(4, 2) fn main() {
+        \\  let a = u.b + f32(ro[0]) + rw[0].x;
+        \\  let c = textureLoad(tf, vec2i(0), 0) + vec4f(textureLoad(ti, vec2i(0), 0)) + vec4f(textureLoad(tu, vec2i(0), 0));
+        \\  let d = textureSampleLevel(tf, s, vec2f(0.0), 0.0);
+        \\  textureStore(sw, vec2i(0), vec4f(a) + c + d);
+        \\  let e = textureLoad(sr, vec2i(0));
+        \\  textureStore(srw, vec2i(0), vec4f(textureLoad(srw, vec2i(0)).x + f32(e.x)));
+        \\}
+    );
+    try std.testing.expectEqual(@as(usize, 1), r.entry_points.len);
+    const ep = r.entry_points[0];
+    try std.testing.expectEqualStrings("main", ep.name);
+    try std.testing.expectEqual(wgsl.interface.Stage.compute, ep.stage);
+    try std.testing.expectEqual([3]u32{ 4, 2, 1 }, ep.workgroup_size);
+    try std.testing.expectEqual(@as(usize, 0), ep.inputs.len);
+    try std.testing.expectEqual(@as(usize, 0), ep.outputs.len);
+    const want = [_]reflect.Resource{
+        .{ .group = 0, .binding = 0, .kind = .uniform_buffer, .min_binding_size = 32 },
+        .{ .group = 0, .binding = 1, .kind = .read_only_storage_buffer, .min_binding_size = 4 },
+        .{ .group = 0, .binding = 2, .kind = .storage_buffer, .min_binding_size = 48 },
+        .{ .group = 1, .binding = 0, .kind = .sampled_texture, .sample_type = .float, .view_dimension = .@"2d" },
+        .{ .group = 1, .binding = 1, .kind = .sampled_texture, .sample_type = .sint, .view_dimension = .@"2d" },
+        .{ .group = 1, .binding = 2, .kind = .sampled_texture, .sample_type = .uint, .view_dimension = .@"2d" },
+        .{ .group = 1, .binding = 3, .kind = .filtering_sampler },
+        .{ .group = 2, .binding = 0, .kind = .storage_texture, .view_dimension = .@"2d", .storage_format = "rgba8unorm", .storage_access = .write_only },
+        .{ .group = 2, .binding = 1, .kind = .storage_texture, .view_dimension = .@"2d", .storage_format = "r32uint", .storage_access = .read_only },
+        .{ .group = 2, .binding = 2, .kind = .storage_texture, .view_dimension = .@"2d", .storage_format = "r32float", .storage_access = .read_write },
+    };
+    try std.testing.expectEqual(want.len, ep.resources.len);
+    for (want, ep.resources) |w, got| {
+        try std.testing.expectEqual(w.group, got.group);
+        try std.testing.expectEqual(w.binding, got.binding);
+        try std.testing.expectEqual(w.kind, got.kind);
+        try std.testing.expectEqual(w.min_binding_size, got.min_binding_size);
+        try std.testing.expectEqual(w.sample_type, got.sample_type);
+        try std.testing.expectEqual(w.view_dimension, got.view_dimension);
+        try std.testing.expectEqual(w.multisampled, got.multisampled);
+        try std.testing.expectEqual(w.storage_access, got.storage_access);
+        if (w.storage_format) |f| try std.testing.expectEqualStrings(f, got.storage_format.?) else try std.testing.expectEqual(@as(?[]const u8, null), got.storage_format);
+    }
+}
+
+test "an entry point lists the resources it statically uses, through calls, and not others" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const r = try reflectText(arena.allocator(),
+        \\@group(0) @binding(0) var<storage, read_write> a: array<u32>;
+        \\@group(0) @binding(1) var<storage, read_write> b: array<u32>;
+        \\@group(0) @binding(2) var<storage, read_write> c: array<u32>;
+        \\fn touch_b() { b[0] = 1u; }
+        \\@compute @workgroup_size(1) fn first() { a[0] = 1u; touch_b(); }
+        \\@compute @workgroup_size(1) fn second() { c[0] = 1u; }
+    );
+    try std.testing.expectEqual(@as(usize, 2), r.entry_points.len);
+    try std.testing.expectEqualStrings("first", r.entry_points[0].name);
+    try std.testing.expectEqual(@as(usize, 2), r.entry_points[0].resources.len);
+    try std.testing.expectEqual(@as(u32, 0), r.entry_points[0].resources[0].binding);
+    try std.testing.expectEqual(@as(u32, 1), r.entry_points[0].resources[1].binding);
+    try std.testing.expectEqualStrings("second", r.entry_points[1].name);
+    try std.testing.expectEqual(@as(usize, 1), r.entry_points[1].resources.len);
+    try std.testing.expectEqual(@as(u32, 2), r.entry_points[1].resources[0].binding);
+}
+
+test "a struct with a runtime-sized array counts one element toward the minimum binding size" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const r = try reflectText(arena.allocator(),
+        \\struct S { n: u32, items: array<vec2f> }
+        \\@group(0) @binding(0) var<storage, read> s: S;
+        \\@compute @workgroup_size(1) fn main() { let x = s.items[0].x + f32(s.n); }
+    );
+    try std.testing.expectEqual(reflect.ResourceKind.read_only_storage_buffer, r.entry_points[0].resources[0].kind);
+    try std.testing.expectEqual(@as(u64, 16), r.entry_points[0].resources[0].min_binding_size);
+}
+
+test "locations are reflected with their type and interpolation, built-ins and workgroup sizes are not" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const r = try reflectText(arena.allocator(),
+        \\struct VO {
+        \\  @builtin(position) pos: vec4f,
+        \\  @location(0) color: vec4f,
+        \\  @location(1) @interpolate(flat) id: u32,
+        \\  @location(2) @interpolate(linear, centroid) t: f32,
+        \\  @location(3) @interpolate(perspective, sample) uv: vec2f,
+        \\}
+        \\@vertex fn vs(@builtin(vertex_index) i: u32, @location(0) p: vec3i) -> VO {
+        \\  var o: VO;
+        \\  o.pos = vec4f(f32(i + u32(p.x)));
+        \\  return o;
+        \\}
+        \\@fragment fn fs(v: VO, @builtin(front_facing) f: bool) -> @location(0) vec4f { return v.color * v.t + vec4f(v.uv, 0.0, f32(v.id)); }
+    );
+    const vs = r.entry_points[0];
+    try std.testing.expectEqual(wgsl.interface.Stage.vertex, vs.stage);
+    try std.testing.expectEqual([3]u32{ 0, 0, 0 }, vs.workgroup_size);
+    try std.testing.expectEqual(@as(usize, 1), vs.inputs.len);
+    try std.testing.expectEqual(reflect.Io{ .location = 0, .scalar = .i32, .components = 3, .interpolation = .flat, .sampling = .first }, vs.inputs[0]);
+    try std.testing.expectEqual(@as(usize, 4), vs.outputs.len);
+    try std.testing.expectEqual(reflect.Io{ .location = 0, .scalar = .f32, .components = 4, .interpolation = .perspective, .sampling = .center }, vs.outputs[0]);
+    try std.testing.expectEqual(reflect.Io{ .location = 1, .scalar = .u32, .components = 1, .interpolation = .flat, .sampling = .first }, vs.outputs[1]);
+    try std.testing.expectEqual(reflect.Io{ .location = 2, .scalar = .f32, .components = 1, .interpolation = .linear, .sampling = .centroid }, vs.outputs[2]);
+    try std.testing.expectEqual(reflect.Io{ .location = 3, .scalar = .f32, .components = 2, .interpolation = .perspective, .sampling = .sample }, vs.outputs[3]);
+    const fs = r.entry_points[1];
+    try std.testing.expectEqual(@as(usize, 4), fs.inputs.len);
+    try std.testing.expectEqual(vs.outputs[3], fs.inputs[3]);
+    try std.testing.expectEqual(@as(usize, 1), fs.outputs.len);
+    try std.testing.expectEqual(@as(u32, 0), fs.outputs[0].location);
+}
+
+test "a module without entry points reflects nothing" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const r = try reflectText(arena.allocator(), "fn f() {}");
+    try std.testing.expectEqual(@as(usize, 0), r.entry_points.len);
+}
+
+test "every WGSL texel format has its WGPUTextureFormat name and no other name is listed" {
+    var n: usize = 0;
+    for (resolve.table) |e| {
+        if (e.kind != .texel_format) continue;
+        n += 1;
+        try std.testing.expect(reflect.webgpuTextureFormat(e.name) != null);
+    }
+    try std.testing.expectEqual(n, reflect.textureFormatNames().len);
+    try std.testing.expectEqual(@as(?[]const u8, null), reflect.webgpuTextureFormat("not_a_format"));
+}

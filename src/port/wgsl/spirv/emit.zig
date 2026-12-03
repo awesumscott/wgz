@@ -9,6 +9,7 @@ const resolve = @import("../resolve.zig");
 const value_mod = @import("../value.zig");
 const spec = @import("spec.zig");
 const builder_mod = @import("builder.zig");
+const reflect = @import("reflect.zig");
 
 const Allocator = std.mem.Allocator;
 const Builder = builder_mod.Builder;
@@ -30,6 +31,8 @@ pub const Options = struct {
 pub const Output = struct {
     /// The SPIR-V words, header first.
     words: []const u32,
+    /// What a pipeline needs to know about the entry points.
+    reflection: reflect.Reflection,
 };
 
 /// What `emit` can fail with: only running out of memory, since it emits every IR operation.
@@ -48,7 +51,7 @@ pub fn emit(arena: Allocator, module: *const ir.Module, opts: Options) Error!Out
     };
     @memset(e.global_infos, null);
     try e.run();
-    return .{ .words = try e.b.finish() };
+    return .{ .words = try e.b.finish(), .reflection = try reflect.reflect(arena, module) };
 }
 
 /// How a type is laid out. Arrays and structs carry their layout in decorations, and Vulkan forbids explicit layout on the types

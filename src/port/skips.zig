@@ -118,14 +118,15 @@ pub const entries: []const Entry = &.{
     .{ .name = "spirv_exec_tests.test.an r32float storage texture written by the emitted SPIR-V matches the one its WGSL writes", .reason = slice_c4 },
 };
 
-/// The slice of `docs/design/vulkan-backend.md` that clears each entry. A test that makes a shader module also waits for the WGSL
-/// emitter (01M6SAAWM), whichever slice its other needs belong to; the `_shader` ones are tests of earlier slices that do.
-const slice_b = "slice b: shader modules, bind groups and compute (and the WGSL emitter, 01M6SAAWM)";
-const slice_c2 = "slice c2: render pipelines and draws (and the WGSL emitter, 01M6SAAWM)";
-const slice_c3 = "slice c3: depth, stencil and MSAA (and the WGSL emitter, 01M6SAAWM)";
-const slice_c4 = "slice c4: sampling, storage textures, formats and acid (and the WGSL emitter, 01M6SAAWM)";
+/// The slice of `docs/design/vulkan-backend.md` that clears each entry. A test that makes a shader module also waits for slice b's
+/// `CreateShaderModule`, whichever slice its other needs belong to (the emitter's SPIR-V and reflection exist since 01M6VW9K9); the
+/// `_shader` ones are tests of earlier slices that do.
+const slice_b = "slice b: shader modules, bind groups and compute";
+const slice_c2 = "slice c2: render pipelines and draws (and slice b's shader modules)";
+const slice_c3 = "slice c3: depth, stencil and MSAA (and slice b's shader modules)";
+const slice_c4 = "slice c4: sampling, storage textures, formats and acid (and slice b's shader modules)";
 const slice_c5 = "slice c5: query sets and timestamps";
-const slice_c5_shader = "slice c5: query sets and timestamps (and the WGSL emitter, 01M6SAAWM)";
+const slice_c5_shader = "slice c5: query sets and timestamps (and slice b's shader modules)";
 
 test "find returns the entry of a listed name only" {
     const list = [_]Entry{ .{ .name = "a", .reason = "r1" }, .{ .name = "b", .reason = "r2" } };

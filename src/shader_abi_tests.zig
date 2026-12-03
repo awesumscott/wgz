@@ -1,0 +1,198 @@
+//! Tests of the shader ABI (`src/port/shader_abi.zig`, docs/design/spirv-emitter.md, "Reflection and ABI"): the extern layouts, the
+//! webgpu.h names the reflection maps to, hand-written reflection expectations for wgz's own shaders and, in a `spirv` build, that
+//! what the build step generated for every one of them is that reflection.
+const std = @import("std");
+const c = @import("c");
+const abi = @import("shader_abi");
+const wgz_shaders = @import("wgz_shaders");
+const texts = @import("wgz_shader_texts");
+const wgsl = @import("port/wgsl/wgsl.zig");
+
+const reflect = wgsl.spirv.reflect;
+
+test "the extern structs have the layout the port reads (64-bit)" {
+    if (@sizeOf(usize) != 8) return error.SkipZigTest;
+    // chain {next 8, sType 4 + 4 padding}, then version 16, count 20, pointer 24.
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(c.WGPUChainedStruct));
+    try std.testing.expectEqual(@as(usize, 32), @sizeOf(abi.WgzShaderReflection));
+    try std.testing.expectEqual(@as(usize, 16), @offsetOf(abi.WgzShaderReflection, "version"));
+    try std.testing.expectEqual(@as(usize, 20), @offsetOf(abi.WgzShaderReflection, "entry_point_count"));
+    try std.testing.expectEqual(@as(usize, 24), @offsetOf(abi.WgzShaderReflection, "entry_points"));
+
+    // name {ptr, len} 0..16, stage u64 16, workgroup_size 24..36, then four counts and pointers.
+    try std.testing.expectEqual(@as(usize, 80), @sizeOf(abi.WgzEntryPoint));
+    try std.testing.expectEqual(@as(usize, 16), @offsetOf(abi.WgzEntryPoint, "stage"));
+    try std.testing.expectEqual(@as(usize, 24), @offsetOf(abi.WgzEntryPoint, "workgroup_size"));
+    try std.testing.expectEqual(@as(usize, 36), @offsetOf(abi.WgzEntryPoint, "resource_count"));
+    try std.testing.expectEqual(@as(usize, 40), @offsetOf(abi.WgzEntryPoint, "resources"));
+    try std.testing.expectEqual(@as(usize, 48), @offsetOf(abi.WgzEntryPoint, "input_count"));
+    try std.testing.expectEqual(@as(usize, 56), @offsetOf(abi.WgzEntryPoint, "inputs"));
+    try std.testing.expectEqual(@as(usize, 64), @offsetOf(abi.WgzEntryPoint, "output_count"));
+    try std.testing.expectEqual(@as(usize, 72), @offsetOf(abi.WgzEntryPoint, "outputs"));
+
+    // group 0, binding 4, kind 8, min_binding_size u64 16, then six u32 fields.
+    try std.testing.expectEqual(@as(usize, 48), @sizeOf(abi.WgzResource));
+    try std.testing.expectEqual(@as(usize, 8), @offsetOf(abi.WgzResource, "kind"));
+    try std.testing.expectEqual(@as(usize, 16), @offsetOf(abi.WgzResource, "min_binding_size"));
+    try std.testing.expectEqual(@as(usize, 24), @offsetOf(abi.WgzResource, "sample_type"));
+    try std.testing.expectEqual(@as(usize, 28), @offsetOf(abi.WgzResource, "view_dimension"));
+    try std.testing.expectEqual(@as(usize, 32), @offsetOf(abi.WgzResource, "multisampled"));
+    try std.testing.expectEqual(@as(usize, 36), @offsetOf(abi.WgzResource, "storage_format"));
+    try std.testing.expectEqual(@as(usize, 40), @offsetOf(abi.WgzResource, "storage_access"));
+
+    try std.testing.expectEqual(@as(usize, 20), @sizeOf(abi.WgzIo));
+    try std.testing.expectEqual(@as(usize, 4), @alignOf(abi.WgzIo));
+    try std.testing.expectEqual(@as(usize, 16), @offsetOf(abi.WgzIo, "sampling"));
+}
+
+test "the enums of the ABI have the values the port switches on" {
+    try std.testing.expectEqual(@as(u32, 0), @backingInt(abi.ResourceKind.uniform_buffer));
+    try std.testing.expectEqual(@as(u32, 2), @backingInt(abi.ResourceKind.read_only_storage_buffer));
+    try std.testing.expectEqual(@as(u32, 6), @backingInt(abi.ResourceKind.storage_texture));
+    try std.testing.expectEqual(@as(u32, 2), @backingInt(abi.Scalar.u32));
+    try std.testing.expectEqual(@as(u32, 2), @backingInt(abi.Interpolation.flat));
+    try std.testing.expectEqual(@as(u32, 4), @backingInt(abi.Sampling.either));
+    try std.testing.expectEqual(@as(c.WGPUSType, 0x7A47_0001), abi.s_type_reflection);
+}
+
+test "every texel format of the front end has a WGPUTextureFormat constant" {
+    inline for (comptime reflect.textureFormatNames()) |name| {
+        _ = @field(c, "WGPUTextureFormat_" ++ reflect.webgpuTextureFormat(name).?);
+    }
+}
+
+/// The `WGPUTextureFormat` of the WGSL texel format `name`.
+fn textureFormat(name: []const u8) c.WGPUTextureFormat {
+    inline for (comptime reflect.textureFormatNames()) |n| {
+        if (std.mem.eql(u8, n, name)) return @field(c, "WGPUTextureFormat_" ++ reflect.webgpuTextureFormat(n).?);
+    }
+    unreachable;
+}
+
+fn reflectionOf(arena: std.mem.Allocator, name: []const u8) !reflect.Reflection {
+    const text = for (texts.all) |t| {
+        if (std.mem.eql(u8, t.name, name)) break t.text;
+    } else return error.TestUnexpectedResult;
+    const result = try wgsl.compile(arena, .{ .path = name, .text = text });
+    return (try wgsl.spirv.emit(arena, &result.module.?, .{})).reflection;
+}
+
+/// Whether the generated `got` says what the host reflection `want` says.
+fn expectAbiMatches(want: reflect.Reflection, got: *const abi.WgzShaderReflection) !void {
+    try std.testing.expectEqual(abi.s_type_reflection, got.chain.sType);
+    try std.testing.expectEqual(@as(?*c.WGPUChainedStruct, null), got.chain.next);
+    try std.testing.expectEqual(abi.abi_version, got.version);
+    try std.testing.expectEqual(want.entry_points.len, got.entry_point_count);
+    for (want.entry_points, got.entry_points[0..got.entry_point_count]) |w, g| {
+        try std.testing.expectEqualStrings(w.name, g.name.data[0..g.name.length]);
+        try std.testing.expectEqual(@as(c.WGPUShaderStage, switch (w.stage) {
+            .vertex => c.WGPUShaderStage_Vertex,
+            .fragment => c.WGPUShaderStage_Fragment,
+            .compute => c.WGPUShaderStage_Compute,
+        }), g.stage);
+        try std.testing.expectEqual(w.workgroup_size, g.workgroup_size);
+        try std.testing.expectEqual(w.resources.len, g.resource_count);
+        for (w.resources, g.resources[0..g.resource_count]) |wr, gr| {
+            try std.testing.expectEqual(wr.group, gr.group);
+            try std.testing.expectEqual(wr.binding, gr.binding);
+            try std.testing.expectEqualStrings(@tagName(wr.kind), @tagName(gr.kind));
+            try std.testing.expectEqual(wr.min_binding_size, gr.min_binding_size);
+            try std.testing.expectEqual(@as(c.WGPUTextureSampleType, switch (wr.sample_type) {
+                .none => 0,
+                .float => c.WGPUTextureSampleType_Float,
+                .sint => c.WGPUTextureSampleType_Sint,
+                .uint => c.WGPUTextureSampleType_Uint,
+            }), gr.sample_type);
+            try std.testing.expectEqual(@as(c.WGPUTextureViewDimension, switch (wr.view_dimension) {
+                .none => 0,
+                .@"2d" => c.WGPUTextureViewDimension_2D,
+            }), gr.view_dimension);
+            try std.testing.expectEqual(@as(u32, @intFromBool(wr.multisampled)), gr.multisampled);
+            try std.testing.expectEqual(if (wr.storage_format) |f| textureFormat(f) else 0, gr.storage_format);
+            try std.testing.expectEqual(@as(c.WGPUStorageTextureAccess, switch (wr.storage_access) {
+                .none => 0,
+                .write_only => c.WGPUStorageTextureAccess_WriteOnly,
+                .read_only => c.WGPUStorageTextureAccess_ReadOnly,
+                .read_write => c.WGPUStorageTextureAccess_ReadWrite,
+            }), gr.storage_access);
+        }
+        try expectIo(w.inputs, g.input_count, g.inputs);
+        try expectIo(w.outputs, g.output_count, g.outputs);
+    }
+}
+
+fn expectIo(want: []const reflect.Io, count: u32, got: [*]const abi.WgzIo) !void {
+    try std.testing.expectEqual(want.len, count);
+    for (want, got[0..count]) |w, g| {
+        try std.testing.expectEqual(w.location, g.location);
+        try std.testing.expectEqualStrings(@tagName(w.scalar), @tagName(g.scalar));
+        try std.testing.expectEqual(w.components, g.components);
+        try std.testing.expectEqualStrings(@tagName(w.interpolation), @tagName(g.interpolation));
+        try std.testing.expectEqualStrings(@tagName(w.sampling), @tagName(g.sampling));
+    }
+}
+
+test "the reflection of wgz's own shaders is what the shaders say" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // A read_write storage buffer: acid_compute doubles every word of one.
+    const compute = (try reflectionOf(a, "acid_compute")).entry_points[0];
+    try std.testing.expectEqualStrings("main", compute.name);
+    try std.testing.expectEqual([3]u32{ 64, 1, 1 }, compute.workgroup_size);
+    try std.testing.expectEqual(@as(usize, 1), compute.resources.len);
+    try std.testing.expectEqual(reflect.ResourceKind.storage_buffer, compute.resources[0].kind);
+    try std.testing.expectEqual(@as(u64, 4), compute.resources[0].min_binding_size);
+
+    // A uniform buffer.
+    const uniform = try reflectionOf(a, "uniform_color");
+    const uniform_res = for (uniform.entry_points) |ep| {
+        if (ep.resources.len != 0) break ep.resources;
+    } else return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 1), uniform_res.len);
+    try std.testing.expectEqual(reflect.ResourceKind.uniform_buffer, uniform_res[0].kind);
+    try std.testing.expectEqual(@as(u32, 0), uniform_res[0].group);
+    try std.testing.expectEqual(@as(u32, 0), uniform_res[0].binding);
+
+    // A sampled texture and a sampler, in binding order.
+    const sample = try reflectionOf(a, "acid_sample");
+    const fs = for (sample.entry_points) |ep| {
+        if (ep.stage == .fragment) break ep;
+    } else return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 2), fs.resources.len);
+    try std.testing.expectEqual(reflect.ResourceKind.sampled_texture, fs.resources[0].kind);
+    try std.testing.expectEqual(reflect.SampleType.float, fs.resources[0].sample_type);
+    try std.testing.expectEqual(reflect.ViewDimension.@"2d", fs.resources[0].view_dimension);
+    try std.testing.expectEqual(@as(u32, 0), fs.resources[0].binding);
+    try std.testing.expectEqual(reflect.ResourceKind.filtering_sampler, fs.resources[1].kind);
+    try std.testing.expectEqual(@as(u32, 1), fs.resources[1].binding);
+
+    // A storage texture, whose format is in the shader's text.
+    const storage = (try reflectionOf(a, "storage_r32float")).entry_points[0];
+    try std.testing.expectEqual(@as(usize, 1), storage.resources.len);
+    try std.testing.expectEqual(reflect.ResourceKind.storage_texture, storage.resources[0].kind);
+    try std.testing.expectEqualStrings("r32float", storage.resources[0].storage_format.?);
+    try std.testing.expectEqual(reflect.StorageAccess.write_only, storage.resources[0].storage_access);
+}
+
+test "in a spirv build the generated module of every wgz shader holds its words and its reflection" {
+    if (abi.format != .spirv) return error.SkipZigTest;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var seen: usize = 0;
+    inline for (comptime shaderNames()) |name| {
+        const code: abi.ShaderCode = @field(wgz_shaders, name);
+        try std.testing.expectEqual(@as(u32, 0x07230203), code.spirv[0]);
+        try std.testing.expectEqual(@as(u32, 0x00010300), code.spirv[1]);
+        try expectAbiMatches(try reflectionOf(arena.allocator(), name), code.reflection);
+        seen += 1;
+    }
+    try std.testing.expectEqual(texts.all.len, seen);
+}
+
+fn shaderNames() [texts.all.len][]const u8 {
+    var out: [texts.all.len][]const u8 = undefined;
+    for (texts.all, &out) |t, *o| o.* = t.name;
+    return out;
+}

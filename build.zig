@@ -42,6 +42,15 @@ pub fn build(b: *std.Build) !void {
     test_step.dependOn(&run_tests.step);
     const check_enums = try addTools(b, test_step);
     addShaderStepTests(b, test_step, optimize, impl, shader_choice);
+    // The whole suite with every shader as our SPIR-V, on wgpu-native (docs/design/spirv-emitter.md, "Execution testing"): the build
+    // that is already that one runs it as `test` does.
+    const spirv_native = b.step("spirv-native-test", "Run the unit and headless GPU tests with every shader as the emitter's SPIR-V, on wgpu-native");
+    if (impl == .wgpu_native and resolveShaderFormat(shader_choice, impl, false) == .spirv) {
+        spirv_native.dependOn(&run_tests.step);
+    } else {
+        spirv_native.dependOn(&b.addRunArtifact(testExe(b, try createWgz(b, target, optimize, ndk, .wgpu_native, validation, .spirv), .wgpu_native)).step);
+    }
+    test_step.dependOn(spirv_native);
     // naga is wgpu-native's compiler, so its oracle tool links wgpu-native whatever `-Dgpu-impl` says.
     try addWgsl(b, test_step, target, if (impl == .wgpu_native) m else try createWgz(b, target, optimize, ndk, .wgpu_native, validation, shader_choice));
     // spirv-val over the emitter's output, in a module of its own so the wgz module never links C++.
@@ -58,8 +67,9 @@ pub fn build(b: *std.Build) !void {
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = hostTool(b, "src/port/skips.zig", &.{}) })).step);
 
     addCoverageStep(b, .{
-        .wgz = try createWgz(b, target, .debug, ndk, .wgpu_native, validation, shader_choice),
-        .port_wgz = try createWgz(b, target, .debug, ndk, .port, validation, shader_choice),
+        .wgz = try createWgz(b, target, .debug, ndk, .wgpu_native, validation, .wgsl),
+        .wgz_spirv = try createWgz(b, target, .debug, ndk, .wgpu_native, validation, .spirv),
+        .port_wgz = try createWgz(b, target, .debug, ndk, .port, validation, .auto),
         .port_unit = try createStandalonePort(b, target, .debug, ndk, validation),
         .skips = hostTool(b, "src/port/skips.zig", &.{}),
         .spirv_val = spirv_val,
@@ -112,14 +122,14 @@ pub fn build(b: *std.Build) !void {
     if (impl == .port) {
         port_test.dependOn(&run_tests.step); // already the port
     } else {
-        port_test.dependOn(&b.addRunArtifact(testExe(b, try createWgz(b, target, optimize, ndk, .port, validation, shader_choice), .port)).step);
+        port_test.dependOn(&b.addRunArtifact(testExe(b, try createWgz(b, target, optimize, ndk, .port, validation, .auto), .port)).step);
     }
     port_link.dependOn(port_test);
     // Runs the skipped tests too, to find entries that can come off the list (it reports the ones that pass).
-    const try_skipped = b.addRunArtifact(testExe(b, try createWgz(b, target, optimize, ndk, .port, validation, shader_choice), .port));
+    const try_skipped = b.addRunArtifact(testExe(b, try createWgz(b, target, optimize, ndk, .port, validation, .auto), .port));
     try_skipped.addArg("--try-skipped");
     b.step("port-try-skipped", "Run the port tests including the skipped ones; those that pass are reported as removable from src/port/skips.zig").dependOn(&try_skipped.step);
-    port_link.dependOn(&testExe(b, try createWgz(b, win_target, optimize, ndk, .port, validation, shader_choice), .port).step);
+    port_link.dependOn(&testExe(b, try createWgz(b, win_target, optimize, ndk, .port, validation, .auto), .port).step);
     // Compile-only port builds for targets the host cannot run, so a cast that is fine on x86_64 but not on aarch64 (alignment) or
     // a missing platform branch fails here: Android arm64 (the NDK is a build option) and Linux and Windows arm64, which have no
     // wgpu-native package at all.
@@ -128,7 +138,7 @@ pub fn build(b: *std.Build) !void {
         .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu },
         .{ .cpu_arch = .aarch64, .os_tag = .windows, .abi = .gnu },
     }) |q| {
-        port_link.dependOn(&testExe(b, try createWgz(b, b.resolveTargetQuery(q), optimize, ndk, .port, validation, shader_choice), .port).step);
+        port_link.dependOn(&testExe(b, try createWgz(b, b.resolveTargetQuery(q), optimize, ndk, .port, validation, .auto), .port).step);
     }
     test_step.dependOn(port_link);
 
@@ -441,7 +451,7 @@ pub const ShaderFormat = enum {
 
 /// The values of `-Dshader-format`.
 pub const ShaderFormatChoice = enum {
-    /// `spirv` for a port build and `wgsl` otherwise (until the SPIR-V emitter lands, always `wgsl`).
+    /// `spirv` for a port build and `wgsl` otherwise.
     auto,
     wgsl,
     spirv,
@@ -453,13 +463,14 @@ pub fn shaderFormatOption(b: *std.Build) ShaderFormatChoice {
     return b.option(ShaderFormatChoice, "shader-format", "What shader modules are made from: auto (default), wgsl or spirv") orelse .auto;
 }
 
-/// The format a build with `choice` and `impl` produces; wasm builds are always `wgsl`.
+/// The format a build with `choice` and `impl` produces: `auto` is `spirv` for a port build and `wgsl` otherwise, a port build
+/// cannot be `wgsl` (the port takes no shader text), and wasm builds are always `wgsl`.
 fn resolveShaderFormat(choice: ShaderFormatChoice, impl: GpuImpl, is_wasm: bool) ShaderFormat {
-    _ = impl;
     if (is_wasm) return .wgsl;
     return switch (choice) {
-        .auto, .wgsl => .wgsl,
-        .spirv => std.process.fatal("-Dshader-format=spirv needs the SPIR-V emitter (docs/design/spirv-emitter.md, slice 7), which has not landed", .{}),
+        .auto => if (impl == .port) .spirv else .wgsl,
+        .wgsl => if (impl == .port) std.process.fatal("-Dshader-format=wgsl with -Dgpu-impl=port: the port takes SPIR-V built from the shader sets, not WGSL text", .{}) else .wgsl,
+        .spirv => .spirv,
     };
 }
 
@@ -490,6 +501,10 @@ pub const ShaderSet = struct {
 /// it, one per `shader_abi` module (a compilation holding two modules with the same root file fails).
 const ShaderDump = struct {
     out: std.Build.LazyPath,
+    /// The directories `wgsl_compile` wrote from `out`, with and without debug names (`spirv` format only).
+    compiled: [2]?std.Build.LazyPath = .{ null, null },
+    /// The display name of the set's file, which the compiler's diagnostics name.
+    set_name: []const u8,
     modules: std.AutoArrayHashMapUnmanaged(*std.Build.Module, *std.Build.Module) = .empty,
 };
 
@@ -529,9 +544,43 @@ fn shaderDump(owner: *std.Build, wgz_b: *std.Build, format: ShaderFormat, set: S
     const run = owner.addRunArtifact(exe);
     run.addArg(@tagName(format));
     const dump = owner.allocator.create(ShaderDump) catch @panic("OOM");
-    dump.* = .{ .out = run.addOutputDirectoryArg("shaders") };
+    dump.* = .{ .out = run.addOutputDirectoryArg("shaders"), .set_name = set.root.getDisplayName() };
     entry.value_ptr.* = dump;
     return dump;
+}
+
+/// The `wgsl_compile` executables (ReleaseSafe, host), one per builder that has shader sets.
+var compile_exes: std.AutoArrayHashMapUnmanaged(*std.Build, *std.Build.Step.Compile) = .empty;
+
+/// The directory `wgsl_compile` writes `shaders.zig` into from `dump`'s output: SPIR-V and reflection of every shader of the set.
+/// A set with a WGSL error fails this step with the rendered diagnostics.
+fn shaderCompile(owner: *std.Build, wgz_b: *std.Build, dump: *ShaderDump, debug_names: bool) std.Build.LazyPath {
+    const slot = &dump.compiled[@intFromBool(debug_names)];
+    if (slot.*) |done| return done;
+    const exe = compile_exes.get(owner) orelse blk: {
+        const host = owner.graph.host;
+        const wgsl_mod = owner.createModule(.{ .root_source_file = wgz_b.path("src/port/wgsl/wgsl.zig"), .target = host, .optimize = .ReleaseSafe });
+        const e = owner.addExecutable(.{
+            .name = "wgsl_compile",
+            .root_module = owner.createModule(.{
+                .root_source_file = wgz_b.path("tools/wgsl_compile.zig"),
+                .target = host,
+                .optimize = .ReleaseSafe,
+                .imports = &.{.{ .name = "wgsl", .module = wgsl_mod }},
+            }),
+        });
+        compile_exes.put(owner.allocator, owner, e) catch @panic("OOM");
+        break :blk e;
+    };
+    const run = owner.addRunArtifact(exe);
+    run.addArg("--dump");
+    run.addDirectoryArg(dump.out);
+    run.addArg("--set");
+    run.addArg(dump.set_name);
+    if (!debug_names) run.addArg("--no-debug-names");
+    run.addArg("--out");
+    slot.* = run.addOutputDirectoryArg("compiled");
+    return slot.*.?;
 }
 
 /// The module of `set`'s shaders in `cfg`'s format: one `pub const <name>: shader_abi.ShaderCode` per shader. Equal requests get
@@ -539,8 +588,12 @@ fn shaderDump(owner: *std.Build, wgz_b: *std.Build, format: ShaderFormat, set: S
 fn shaderSetModule(owner: *std.Build, wgz_b: *std.Build, cfg: ShaderConfig, set: ShaderSet) *std.Build.Module {
     const dump = shaderDump(owner, wgz_b, cfg.format, set);
     const entry = dump.modules.getOrPut(owner.allocator, cfg.abi) catch @panic("OOM");
+    const generated = switch (cfg.format) {
+        .wgsl => dump.out,
+        .spirv => shaderCompile(owner, wgz_b, dump, cfg.debug_names),
+    };
     if (!entry.found_existing) entry.value_ptr.* = owner.createModule(.{
-        .root_source_file = dump.out.path(owner, "shaders.zig"),
+        .root_source_file = generated.path(owner, "shaders.zig"),
         .target = cfg.abi.resolved_target,
         .optimize = cfg.abi.optimize,
         .imports = &.{.{ .name = "shader_abi", .module = cfg.abi }},
@@ -595,7 +648,7 @@ pub fn createWgz(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.
         .root_source_file = b.path("src/port/shader_abi.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{.{ .name = "wgz_options", .module = options_mod }},
+        .imports = &.{ .{ .name = "wgz_options", .module = options_mod }, .{ .name = "c", .module = tc.mod } },
     });
     const m = b.createModule(.{
         .root_source_file = b.path("src/wgz.zig"),
@@ -794,6 +847,8 @@ fn addWebSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.la
 const CoverageModules = struct {
     /// wgz on wgpu-native: the default test run.
     wgz: *std.Build.Module,
+    /// wgz on wgpu-native with every shader as the emitter's SPIR-V (the `spirv` branch of `createShaderModule`).
+    wgz_spirv: *std.Build.Module,
     /// wgz on the Zig port: the same suite on lavapipe under `src/port/test_runner.zig`, one child process per test.
     port_wgz: *std.Build.Module,
     /// The port's own unit tests (fake Vulkan driver, Vulkan-free cores).
@@ -811,7 +866,7 @@ const CoverageModules = struct {
 /// required `-Dcoverage-out=<dir>`, never into the repo (without it the step fails with a message). Driven by
 /// `tools/coverage.sh`, which passes it.
 fn addCoverageStep(b: *std.Build, mods: CoverageModules) void {
-    const step = b.step("coverage", "Run the Debug tests (wgpu-native, port, port unit, skips, spirv-val) under kcov and merge (line coverage of src)");
+    const step = b.step("coverage", "Run the Debug tests (wgpu-native with WGSL and with SPIR-V, port, port unit, skips, spirv-val) under kcov and merge (line coverage of src)");
     const out = b.option([]const u8, "coverage-out", "Directory kcov writes the `coverage` step output to (required by the step)") orelse {
         step.dependOn(&b.addFail("coverage needs -Dcoverage-out=<dir> (tools/coverage.sh passes it)").step);
         return;
@@ -821,6 +876,7 @@ fn addCoverageStep(b: *std.Build, mods: CoverageModules) void {
     merge.addArg(b.fmt("{s}/merged", .{out}));
     const runs = [_]struct { name: []const u8, mod: *std.Build.Module, wrapped: bool }{
         .{ .name = "wgz", .mod = mods.wgz, .wrapped = false },
+        .{ .name = "wgz-spirv", .mod = mods.wgz_spirv, .wrapped = false },
         .{ .name = "port", .mod = mods.port_wgz, .wrapped = true },
         .{ .name = "port-unit", .mod = mods.port_unit, .wrapped = true },
         .{ .name = "skips", .mod = mods.skips, .wrapped = false },
@@ -985,6 +1041,7 @@ fn addWgsl(b: *std.Build, test_step: *std.Build.Step, target: std.Build.Resolved
         .imports = &.{.{ .name = "wgz", .module = wgz_mod }},
     });
     const check_mod = hostTool(b, "tools/wgsl_check.zig", &.{wgsl_import});
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = hostTool(b, "tools/wgsl_compile.zig", &.{wgsl_import}) })).step);
     const check_exe = b.addExecutable(.{ .name = "wgsl_check", .root_module = check_mod });
     const naga_exe = b.addExecutable(.{ .name = "wgsl_naga", .root_module = naga_mod });
     const oracle_mod = hostTool(b, "tools/wgsl_oracle.zig", &.{wgsl_import});
@@ -1077,6 +1134,17 @@ fn addShaderStepTests(b: *std.Build, test_step: *std.Build.Step, optimize: std.l
     nested.setCwd(b.path("tests/shader_consumer"));
     nested.has_side_effects = true;
     test_step.dependOn(&nested.step);
+
+    // A set with a WGSL error must fail a SPIR-V build with the rendered diagnostic, named after the shader and the set.
+    const bad = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "bad-set", "-Dgpu-impl=port", "-Dshader-format=spirv" });
+    bad.addArg("--cache-dir");
+    bad.addDirectoryArg(std.Build.LazyPath.cache_root.path(b, "shader_consumer_bad"));
+    bad.setCwd(b.path("tests/shader_consumer"));
+    bad.has_side_effects = true;
+    bad.expectExitCode(1);
+    bad.expectStdErrMatch("shader 'broken' of src/bad.zig:\n");
+    bad.expectStdErrMatch("broken.wgsl:1:21: error: unable to parse right side of + expression");
+    test_step.dependOn(&bad.step);
 }
 
 /// A tool under `tools/` built for the host, with `imports`.

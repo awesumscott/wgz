@@ -1,0 +1,218 @@
+//! Reflection of a module's entry points (docs/design/spirv-emitter.md, "Reflection and ABI"): what a pipeline needs to know that
+//! the SPIR-V words do not say outright, built from the IR as host data. The build tool (`tools/wgsl_compile.zig`) writes it out as
+//! Zig source in the shape of `src/port/shader_abi.zig`'s extern structs, whose enumerants this file's names map to one to one.
+const std = @import("std");
+const ir = @import("../ir.zig");
+const types = @import("../types.zig");
+const interface = @import("../interface.zig");
+
+/// What a bound resource is.
+pub const ResourceKind = enum { uniform_buffer, storage_buffer, read_only_storage_buffer, filtering_sampler, comparison_sampler, sampled_texture, storage_texture };
+
+/// The sample type of a sampled texture; `none` for everything else.
+pub const SampleType = enum { none, float, sint, uint };
+
+/// The view dimension of a texture; `none` for everything else. The front end has 2D textures only.
+pub const ViewDimension = enum { none, @"2d" };
+
+/// The access of a storage texture; `none` for everything else.
+pub const StorageAccess = enum { none, write_only, read_only, read_write };
+
+/// The scalar type of a location.
+pub const Scalar = enum { f32, i32, u32 };
+
+/// How a location is interpolated.
+pub const Interpolation = enum { perspective, linear, flat };
+
+/// Where within the pixel a location is sampled.
+pub const Sampling = enum { center, centroid, sample, first, either };
+
+/// One resource an entry point statically uses. Fields that do not apply to its kind keep their defaults (zero in the ABI).
+pub const Resource = struct {
+    group: u32,
+    binding: u32,
+    kind: ResourceKind,
+    /// The store type's size; for a runtime-sized array, with one element. Buffers only.
+    min_binding_size: u64 = 0,
+    sample_type: SampleType = .none,
+    view_dimension: ViewDimension = .none,
+    multisampled: bool = false,
+    /// A storage texture's WGSL texel format name (`rgba8unorm`); `webgpuTextureFormat` names its `WGPUTextureFormat`.
+    storage_format: ?[]const u8 = null,
+    storage_access: StorageAccess = .none,
+};
+
+/// One user location of an entry point's inputs or outputs (built-ins are not listed).
+pub const Io = struct {
+    location: u32,
+    scalar: Scalar,
+    /// 1 for a scalar, else the vector's width.
+    components: u32,
+    interpolation: Interpolation,
+    sampling: Sampling,
+};
+
+/// One entry point.
+pub const EntryPoint = struct {
+    name: []const u8,
+    stage: interface.Stage,
+    /// All zeros except for compute.
+    workgroup_size: [3]u32,
+    resources: []const Resource,
+    inputs: []const Io,
+    outputs: []const Io,
+};
+
+/// The reflection of a module: its entry points in source order.
+pub const Reflection = struct {
+    entry_points: []const EntryPoint = &.{},
+};
+
+/// The `WGPUTextureFormat` suffix (`R32Float` for `WGPUTextureFormat_R32Float`) of each WGSL texel format name.
+const texture_formats = std.StaticStringMap([]const u8).initComptime(.{
+    .{ "rgba8unorm", "RGBA8Unorm" },
+    .{ "rgba8snorm", "RGBA8Snorm" },
+    .{ "rgba8uint", "RGBA8Uint" },
+    .{ "rgba8sint", "RGBA8Sint" },
+    .{ "bgra8unorm", "BGRA8Unorm" },
+    .{ "rgba16unorm", "RGBA16Unorm" },
+    .{ "rgba16snorm", "RGBA16Snorm" },
+    .{ "rgba16uint", "RGBA16Uint" },
+    .{ "rgba16sint", "RGBA16Sint" },
+    .{ "rgba16float", "RGBA16Float" },
+    .{ "rgba32uint", "RGBA32Uint" },
+    .{ "rgba32sint", "RGBA32Sint" },
+    .{ "rgba32float", "RGBA32Float" },
+    .{ "rgb10a2uint", "RGB10A2Uint" },
+    .{ "rgb10a2unorm", "RGB10A2Unorm" },
+    .{ "rg11b10ufloat", "RG11B10Ufloat" },
+    .{ "r8unorm", "R8Unorm" },
+    .{ "r8snorm", "R8Snorm" },
+    .{ "r8uint", "R8Uint" },
+    .{ "r8sint", "R8Sint" },
+    .{ "r16unorm", "R16Unorm" },
+    .{ "r16snorm", "R16Snorm" },
+    .{ "r16uint", "R16Uint" },
+    .{ "r16sint", "R16Sint" },
+    .{ "r16float", "R16Float" },
+    .{ "r32uint", "R32Uint" },
+    .{ "r32sint", "R32Sint" },
+    .{ "r32float", "R32Float" },
+    .{ "rg8unorm", "RG8Unorm" },
+    .{ "rg8snorm", "RG8Snorm" },
+    .{ "rg8uint", "RG8Uint" },
+    .{ "rg8sint", "RG8Sint" },
+    .{ "rg16unorm", "RG16Unorm" },
+    .{ "rg16snorm", "RG16Snorm" },
+    .{ "rg16uint", "RG16Uint" },
+    .{ "rg16sint", "RG16Sint" },
+    .{ "rg16float", "RG16Float" },
+    .{ "rg32uint", "RG32Uint" },
+    .{ "rg32sint", "RG32Sint" },
+    .{ "rg32float", "RG32Float" },
+});
+
+/// The `WGPUTextureFormat` suffix of the WGSL texel format `wgsl_name`; null for a name that is no texel format.
+pub fn webgpuTextureFormat(wgsl_name: []const u8) ?[]const u8 {
+    return texture_formats.get(wgsl_name);
+}
+
+/// The WGSL texel format names `webgpuTextureFormat` knows.
+pub fn textureFormatNames() []const []const u8 {
+    return texture_formats.keys();
+}
+
+fn scalarOf(pool: *const types.Pool, t: types.TypeId) Scalar {
+    return switch (pool.scalarOf(t).?) {
+        .i32 => .i32,
+        .u32 => .u32,
+        else => .f32,
+    };
+}
+
+fn componentsOf(pool: *const types.Pool, t: types.TypeId) u32 {
+    return switch (pool.get(t)) {
+        .vec => |v| v.n,
+        else => 1,
+    };
+}
+
+fn ioOf(pool: *const types.Pool, io: ir.Io) ?Io {
+    const loc = switch (io.kind) {
+        .location => |l| l,
+        .builtin => return null,
+    };
+    return .{
+        .location = loc.n,
+        .scalar = scalarOf(pool, io.type),
+        .components = componentsOf(pool, io.type),
+        .interpolation = switch (loc.interpolation.type) {
+            .perspective => .perspective,
+            .linear => .linear,
+            .flat => .flat,
+        },
+        .sampling = switch (loc.interpolation.sampling) {
+            .center => .center,
+            .centroid => .centroid,
+            .sample => .sample,
+            .first => .first,
+            .either => .either,
+        },
+    };
+}
+
+fn ioList(arena: std.mem.Allocator, pool: *const types.Pool, list: []const ir.Io) std.mem.Allocator.Error![]const Io {
+    var out: std.ArrayList(Io) = .empty;
+    for (list) |io| if (ioOf(pool, io)) |r| try out.append(arena, r);
+    return out.items;
+}
+
+fn resourceOf(pool: *const types.Pool, g: ir.Global) Resource {
+    const b = g.binding.?;
+    var r: Resource = .{ .group = b.group, .binding = b.binding, .kind = .filtering_sampler };
+    switch (pool.get(g.type)) {
+        .texture_sampled => |elem| {
+            r.kind = .sampled_texture;
+            r.sample_type = switch (scalarOf(pool, elem)) {
+                .f32 => .float,
+                .i32 => .sint,
+                .u32 => .uint,
+            };
+            r.view_dimension = .@"2d";
+        },
+        .texture_storage => |s| {
+            r.kind = .storage_texture;
+            r.view_dimension = .@"2d";
+            r.storage_format = s.format.entry().name;
+            r.storage_access = switch (s.access) {
+                .write => .write_only,
+                .read => .read_only,
+                .read_write => .read_write,
+            };
+        },
+        .sampler => {},
+        else => {
+            r.kind = if (g.space == .uniform) .uniform_buffer else if (g.access == .read) .read_only_storage_buffer else .storage_buffer;
+            r.min_binding_size = pool.sizeOf(g.type);
+        },
+    }
+    return r;
+}
+
+/// The reflection of `module`'s entry points. Everything is allocated in `arena`.
+pub fn reflect(arena: std.mem.Allocator, module: *const ir.Module) std.mem.Allocator.Error!Reflection {
+    const eps = try arena.alloc(EntryPoint, module.entry_points.len);
+    for (module.entry_points, eps) |ep, *out| {
+        const resources = try arena.alloc(Resource, ep.resources.len);
+        for (ep.resources, resources) |id, *r| r.* = resourceOf(&module.types, module.globals[id]);
+        out.* = .{
+            .name = ep.name,
+            .stage = ep.stage,
+            .workgroup_size = ep.workgroup_size orelse .{ 0, 0, 0 },
+            .resources = resources,
+            .inputs = try ioList(arena, &module.types, ep.inputs),
+            .outputs = try ioList(arena, &module.types, ep.outputs),
+        };
+    }
+    return .{ .entry_points = eps };
+}

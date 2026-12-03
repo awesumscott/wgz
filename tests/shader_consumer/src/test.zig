@@ -2,12 +2,16 @@ const std = @import("std");
 const wgz = @import("wgz");
 const shaders = @import("shaders");
 
+/// Whether the build made SPIR-V (a port build, or `-Dshader-format=spirv`) rather than WGSL text.
+const spirv = @hasField(wgz.gpu.ShaderCode, "spirv");
+
 // The generated module's shaders are the very type wgz's `createShaderModule` takes.
 comptime {
     std.debug.assert(@TypeOf(shaders.hello) == wgz.gpu.ShaderCode);
 }
 
 test "a shader composes an embedded file and a spliced constant" {
+    if (spirv) return error.SkipZigTest;
     try std.testing.expectEqualStrings(
         "const tile = 64u;\n// from body.wgsl\n" ++
             "@group(0) @binding(0) var<storage, read_write> data: array<u32>;\n" ++
@@ -16,8 +20,28 @@ test "a shader composes an embedded file and a spliced constant" {
     );
 }
 
+test "in a SPIR-V build a shader holds its words and its reflection" {
+    if (!spirv) return error.SkipZigTest;
+    const code = shaders.hello;
+    try std.testing.expectEqual(@as(u32, 0x07230203), code.spirv[0]);
+    const r = code.reflection;
+    try std.testing.expectEqual(@as(u32, 1), r.version);
+    try std.testing.expectEqual(@as(u32, 1), r.entry_point_count);
+    const ep = r.entry_points[0];
+    try std.testing.expectEqualStrings("main", ep.name.data[0..ep.name.length]);
+    try std.testing.expectEqual([3]u32{ 64, 1, 1 }, ep.workgroup_size);
+    try std.testing.expectEqual(@as(u32, 1), ep.resource_count);
+    try std.testing.expect(ep.resources[0].kind == .storage_buffer);
+    try std.testing.expectEqual(@as(u32, 0), ep.resources[0].group);
+    try std.testing.expectEqual(@as(u64, 4), ep.resources[0].min_binding_size);
+}
+
 test "a shader may come from an imported module" {
-    try std.testing.expectEqualStrings("@compute @workgroup_size(1) fn main() {}", shaders.imported.wgsl);
+    if (spirv) {
+        try std.testing.expectEqual(@as(u32, 1), shaders.imported.reflection.entry_points[0].workgroup_size[0]);
+    } else {
+        try std.testing.expectEqualStrings("@compute @workgroup_size(1) fn main() {}", shaders.imported.wgsl);
+    }
 }
 
 test "only the byte strings are shaders" {
@@ -25,13 +49,21 @@ test "only the byte strings are shaders" {
     try std.testing.expect(!@hasDecl(shaders, "notAShader"));
 }
 
+/// The workgroup size of `code`'s entry point, which tells the sets' shaders apart in either format.
+fn workgroupX(code: wgz.gpu.ShaderCode) !u32 {
+    if (spirv) return code.reflection.entry_points[0].workgroup_size[0];
+    const key = "@workgroup_size(";
+    const at = std.mem.find(u8, code.wgsl, key) orelse return error.TestUnexpectedResult;
+    return std.fmt.parseInt(u32, code.wgsl[at + key.len ..][0..1], 10);
+}
+
 test "each distinct set file gets its own module, however its path is named" {
     const sets_shaders = @import("sets_shaders");
     const sets_shaders_dep = @import("sets_shaders_dep");
     const sets_other = @import("sets_other");
     try std.testing.expect(!@hasDecl(sets_shaders, "hello"));
-    try std.testing.expectEqualStrings("@compute @workgroup_size(2) fn main() {}", sets_shaders.from_sets.wgsl);
-    try std.testing.expectEqualStrings("@compute @workgroup_size(2) fn main() {}", sets_shaders_dep.from_sets.wgsl);
+    try std.testing.expectEqual(@as(u32, 2), try workgroupX(sets_shaders.from_sets));
+    try std.testing.expectEqual(@as(u32, 2), try workgroupX(sets_shaders_dep.from_sets));
     try std.testing.expect(!@hasDecl(sets_other, "from_sets"));
-    try std.testing.expectEqualStrings("@compute @workgroup_size(3) fn main() {}", sets_other.other.wgsl);
+    try std.testing.expectEqual(@as(u32, 3), try workgroupX(sets_other.other));
 }

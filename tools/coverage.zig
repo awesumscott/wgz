@@ -1,5 +1,5 @@
 //! Line coverage (kcov over the Debug LLVM-backend test exes) for `src/`, and the `coverage-baseline.json` ratchet.
-//! `zig build coverage` runs the wgpu-native suite, the Zig port's suite (per-test child processes), the port's unit tests,
+//! `zig build coverage` runs the wgpu-native suite (WGSL and SPIR-V shaders), the Zig port's suite (per-test child processes), the port's unit tests,
 //! the skip-list tests and spirv-val over the emitter's output, and merges them; the numbers here are the merge's.
 //! Run through `tools/coverage.sh [--check|--update [--force]]`, which sets the environment below and runs this file.
 //!
@@ -18,7 +18,7 @@ pub const tolerance = 0.1;
 /// Printed after every report and stored in the baseline.
 pub const notes = [_][]const u8{
     "Unmeasured by construction: Windows-only code (test-windows, D3D12/win32 surfaces), Android-only and web/wasm-only code.",
-    "kcov sees only code compiled into the Linux Debug test exes (wgpu-native suite, port suite on lavapipe, port unit tests, skip list, spirv-val), so files absent from the per-file list are not measured at all.",
+    "kcov sees only code compiled into the Linux Debug test exes (wgpu-native suite in both shader formats, port suite on lavapipe, port unit tests, skip list, spirv-val), so files absent from the per-file list are not measured at all.",
     "*_tests.zig files and the port test runner are excluded, inline `test` blocks still count; line coverage only (Zig 0.17 has no branch instrumentation).",
     "Tests passed is the sum over the runs, so a test the wgpu-native and the port suites both run counts twice.",
 };
