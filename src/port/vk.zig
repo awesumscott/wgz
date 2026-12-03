@@ -46,11 +46,23 @@ pub const AndroidSurfaceCreateInfo = extern struct {
     window: ?*anyopaque = null,
 };
 
+/// `VkXcbSurfaceCreateInfoKHR`, declared here so translate-c needs no xcb headers. `connection` is an `xcb_connection_t *`.
+pub const XcbSurfaceCreateInfo = extern struct {
+    sType: c.VkStructureType = 1000005000,
+    pNext: ?*const anyopaque = null,
+    flags: u32 = 0,
+    connection: ?*anyopaque = null,
+    window: u32 = 0,
+};
+
 /// `PFN_vkCreateWin32SurfaceKHR`.
 pub const PFN_vkCreateWin32SurfaceKHR = ?*const fn (c.VkInstance, *const Win32SurfaceCreateInfo, ?*const c.VkAllocationCallbacks, *c.VkSurfaceKHR) callconv(.c) c.VkResult;
 
 /// `PFN_vkCreateAndroidSurfaceKHR`.
 pub const PFN_vkCreateAndroidSurfaceKHR = ?*const fn (c.VkInstance, *const AndroidSurfaceCreateInfo, ?*const c.VkAllocationCallbacks, *c.VkSurfaceKHR) callconv(.c) c.VkResult;
+
+/// `PFN_vkCreateXcbSurfaceKHR`.
+pub const PFN_vkCreateXcbSurfaceKHR = ?*const fn (c.VkInstance, *const XcbSurfaceCreateInfo, ?*const c.VkAllocationCallbacks, *c.VkSurfaceKHR) callconv(.c) c.VkResult;
 
 // ---------------------------------------------------------------- results
 
@@ -234,6 +246,7 @@ pub const InstanceDispatch = Dispatch(&.{
     "vkGetPhysicalDeviceSurfacePresentModesKHR",
     "vkCreateWin32SurfaceKHR",
     "vkCreateAndroidSurfaceKHR",
+    "vkCreateXcbSurfaceKHR",
 });
 
 /// Entry points loaded for one `VkDevice`.
@@ -530,6 +543,9 @@ test "platform structs match the Vulkan layouts on 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 40), @sizeOf(Win32SurfaceCreateInfo));
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(Win32SurfaceCreateInfo, "hinstance"));
     try std.testing.expectEqual(@as(usize, 32), @offsetOf(Win32SurfaceCreateInfo, "hwnd"));
+    try std.testing.expectEqual(@as(usize, 40), @sizeOf(XcbSurfaceCreateInfo));
+    try std.testing.expectEqual(@as(usize, 24), @offsetOf(XcbSurfaceCreateInfo, "connection"));
+    try std.testing.expectEqual(@as(usize, 32), @offsetOf(XcbSurfaceCreateInfo, "window"));
     try std.testing.expectEqual(@as(usize, 32), @sizeOf(AndroidSurfaceCreateInfo));
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(AndroidSurfaceCreateInfo, "window"));
 }

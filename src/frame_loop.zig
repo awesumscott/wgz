@@ -59,7 +59,7 @@ pub const Event = union(enum) {
     /// The message of a `gpu_error` event.
     pub fn gpuMessage(self: *const Event) []const u8 {
         return switch (self.*) {
-            .gpu_error => |g| g.msg[0..g.len],
+            .gpu_error => |*g| g.msg[0..g.len],
             else => "",
         };
     }
@@ -75,12 +75,23 @@ pub const Mailbox = struct {
     slot: ?input.Metrics = null,
     /// Wakes the idle render thread (see `Options.on_tick`).
     waker: sync.Waker = .{},
+    /// A frame was asked for (`invalidate`) and not yet taken by the render thread.
+    invalid: std.atomic.Value(bool) = .init(false),
 
     /// Host side: enqueue a command. False when the queue is full (nothing was queued).
     pub fn post(self: *Mailbox, cmd: Command) bool {
         if (!self.commands.push(cmd)) return false;
         self.waker.wake();
         return true;
+    }
+    /// Host side: owe a frame, whatever the tick says, and wake the render thread. Repeated calls before it runs coalesce.
+    pub fn invalidate(self: *Mailbox) void {
+        self.invalid.store(true, .release);
+        self.waker.wake();
+    }
+    /// Render side: whether a frame was asked for since the last call, consuming it.
+    pub fn takeInvalid(self: *Mailbox) bool {
+        return self.invalid.swap(false, .acq_rel);
     }
     /// Host side: publish the latest size/DPI; earlier unconsumed values are superseded.
     pub fn resize(self: *Mailbox, m: input.Metrics) void {
@@ -150,8 +161,8 @@ pub const Tick = struct {
     dt_s: f64,
     /// The window's input queue when `Options.input` was given; drain it here.
     input: ?*input.InputQueue,
-    /// A frame is owed whatever the answer (the surface was just (re)configured, or the last frame did not complete: its acquire or
-    /// view failed and it is being retried).
+    /// A frame is owed whatever the answer (the surface was just (re)configured, `FrameLoop.invalidate` was called, or the last frame
+    /// did not complete: its acquire or view failed and it is being retried).
     forced: bool,
 };
 
@@ -223,6 +234,13 @@ pub const FrameLoop = struct {
     /// Wakes an idle render thread so its next tick runs now. Safe from any thread; hosts call it when state the tick reads changed.
     pub fn wake(self: *FrameLoop) void {
         self.mailbox.waker.wake();
+    }
+
+    /// Owes a frame: the next tick runs at once with `Tick.forced` set and a frame is rendered whatever it answers, then the loop
+    /// idles again. For a window whose contents the system discarded (an X server without a compositor sends `Expose`). Safe from
+    /// any thread; calls that arrive before the render thread runs make one frame.
+    pub fn invalidate(self: *FrameLoop) void {
+        self.mailbox.invalidate();
     }
 
     /// Ticks that declined to draw since `start` (always 0 without `Options.on_tick`).
@@ -316,6 +334,7 @@ pub const FrameLoop = struct {
                 .user => |u| if (o.on_command) |f| f(o.userdata, self, u.tag, u.a, u.b),
             };
             if (!mb.running.load(.acquire)) break;
+            if (mb.takeInvalid()) owe_frame = true;
             if (mb.takeMetrics()) |m| {
                 if (m.width != cur.width or m.height != cur.height) {
                     need_cfg = true;
@@ -408,10 +427,8 @@ pub const FrameLoop = struct {
                     continue;
                 },
             }
-            const tex = fr.texture orelse {
-                retryPause(mb, &failures);
-                continue;
-            };
+            // A successful acquire (`ok` or `suboptimal`) always carries a texture.
+            const tex = fr.texture.?;
             defer fr.deinit();
             const view = tex.createView(.{}) catch {
                 _ = mb.emit(.{ .frame_error = "CreateFailed" });
@@ -465,6 +482,16 @@ test "mailbox: commands are FIFO and bounded" {
     for (0..256) |_| try std.testing.expect(mb.post(.{ .user = .{ .tag = 0 } }));
     try std.testing.expect(!mb.post(.{ .user = .{ .tag = 0 } }));
     try std.testing.expectEqual(@as(u64, 1), mb.commands.dropped());
+}
+
+test "mailbox: invalidate coalesces into one owed frame and wakes the render thread" {
+    var mb: Mailbox = .{};
+    try std.testing.expect(!mb.takeInvalid());
+    mb.invalidate();
+    mb.invalidate();
+    try std.testing.expect(mb.waker.waitMs(0)); // woken
+    try std.testing.expect(mb.takeInvalid());
+    try std.testing.expect(!mb.takeInvalid());
 }
 
 test "mailbox: resize slot is latest-wins and consumed once" {

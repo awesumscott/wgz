@@ -114,6 +114,22 @@ pub fn build(b: *std.Build) !void {
         b.step("demo-win32", "Run the Win32 window demo (x86_64-windows via WSL interop)").dependOn(&run_demo.step);
     }
 
+    // Interactive Linux demo: `zig build demo-linux -- [seconds] [--inject]` (needs `DISPLAY`; Linux hosts only).
+    if (target.result.os.tag == .linux and !target.result.abi.isAndroid()) {
+        const demo = b.addExecutable(.{
+            .name = "wgz_demo_linux",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/demo_linux.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "wgz", .module = m }},
+            }),
+        });
+        const run_demo = b.addRunArtifact(demo);
+        run_demo.addPassthruArgs();
+        b.step("demo-linux", "Run the X11 window demo on DISPLAY (Xvfb, a desktop or WSLg)").dependOn(&run_demo.step);
+    }
+
     // The test exe built against the Zig port. Host: run (`port-test`, and part of `test`, so the skip list stays true and a
     // missing or mistyped export fails the fast loop; the exe is the one `port-link` linked before, so the run is all it adds).
     // Windows: only linked here; running it is `test-windows -Dgpu-impl=port`.

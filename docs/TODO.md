@@ -173,7 +173,7 @@ Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled in prism 
 
   </details>
 
-- [ ] `01M8XF4TD` Linux window X2: the Vulkan surface on X11 (libxcb dlopened only as the driver's second connection), both gpu impls, FrameLoop.invalidate, frame-loop window tests on Linux, demo-linux #linux #x11 (docs/design/linux-window.md)
+- [s] `01M8XF4TD` Linux window X2: the Vulkan surface on X11 (libxcb dlopened only as the driver's second connection), both gpu impls, FrameLoop.invalidate, frame-loop window tests on Linux, demo-linux #linux #x11 (docs/design/linux-window.md)
 
   <details><summary>Design: docs/design/linux-window.md, slice X2. Surface.fromXcbWindow;…</summary>
 

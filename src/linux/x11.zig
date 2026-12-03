@@ -361,6 +361,17 @@ pub const req = struct {
         try w.writeAll(event);
     }
 
+    /// `GetImage` of a rectangle of `drawable` in `ZPixmap` format, every plane.
+    pub fn getImage(w: *Writer, drawable: u32, x: i16, y: i16, width: u16, height: u16) EncodeError!void {
+        try header(w, 73, 2, 5);
+        try w.writeInt(u32, drawable, .little);
+        try w.writeInt(i16, x, .little);
+        try w.writeInt(i16, y, .little);
+        try w.writeInt(u16, width, .little);
+        try w.writeInt(u16, height, .little);
+        try w.writeInt(u32, 0xFFFF_FFFF, .little);
+    }
+
     /// `QueryExtension`.
     pub fn queryExtension(w: *Writer, name: []const u8) EncodeError!void {
         if (name.len > 0xFFFF) return error.RequestTooLong;
@@ -799,6 +810,16 @@ pub const Conn = struct {
         const r = try self.awaitReply(try self.request(req.getGeometry, .{drawable}));
         defer r.deinit();
         return .{ .x = @bitCast(r.u16At(12)), .y = @bitCast(r.u16At(14)), .width = r.u16At(16), .height = r.u16At(18), .depth = r.data() };
+    }
+
+    /// `GetImage`: the pixels of a rectangle of `drawable` as the server stores them (`ZPixmap`; on a 24-bit screen four bytes a
+    /// pixel, blue first). Owned by the caller, freed with the connection's allocator. Reads what the screen holds, so a window
+    /// must be mapped and unobscured (`BadMatch`, `RequestFailed`, otherwise).
+    pub fn getImage(self: *Conn, drawable: u32, x: i16, y: i16, width: u16, height: u16) Error![]u8 {
+        const r = try self.awaitReply(try self.request(req.getImage, .{ drawable, x, y, width, height }));
+        defer r.deinit();
+        const n = @min(@as(usize, r.u32At(4)) * 4, r.bytes.len - 32);
+        return self.alloc.dupe(u8, r.bytes[32..][0..n]);
     }
 
     /// `GetProperty` of up to 1 MiB of `prop`. A property that does not exist has type 0 and an empty value.

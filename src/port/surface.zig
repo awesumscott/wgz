@@ -1,4 +1,4 @@
-//! Window surfaces and presentation: `VkSurfaceKHR` for a Win32 or Android window, its capabilities as `webgpu.h` reports them,
+//! Window surfaces and presentation: `VkSurfaceKHR` for a Win32, Android or X11 (xcb) window, its capabilities as `webgpu.h` reports them,
 //! `configure` (a swapchain), `getCurrentTexture` (acquire) and `present` (docs/design/vulkan-backend.md, "Surfaces and present").
 //!
 //! Objects. A `Surface` is the public handle. It owns a `Native` (the `VkSurfaceKHR`, which holds the instance) and, while
@@ -536,7 +536,7 @@ pub const Surface = struct {
     pub const kind: object.Kind = .surface;
 
     /// A surface for the window named by the chain of `desc` (`WGPUSurfaceSourceWindowsHWND` or
-    /// `WGPUSurfaceSourceAndroidNativeWindow`). Null when there is no such source, the platform's surface extension is missing or
+    /// `WGPUSurfaceSourceAndroidNativeWindow`, `WGPUSurfaceSourceXCBWindow`). Null when there is no such source, the platform's surface extension is missing or
     /// Vulkan refuses: creation has no device to report to.
     pub fn create(inst: *Instance, desc: ?*const c.WGPUSurfaceDescriptor) ?*Surface {
         const live = switch (inst.state) {
@@ -559,6 +559,12 @@ pub const Surface = struct {
                     const src: *const c.WGPUSurfaceSourceAndroidNativeWindow = @ptrCast(@alignCast(node));
                     const info: vk.AndroidSurfaceCreateInfo = .{ .window = src.window };
                     break vk.call(live.fns.vkCreateAndroidSurfaceKHR, .{ live.handle, &info, null, &handle });
+                },
+                c.WGPUSType_SurfaceSourceXCBWindow => {
+                    if (!live.surfaces.xcb) return null;
+                    const src: *const c.WGPUSurfaceSourceXCBWindow = @ptrCast(@alignCast(node));
+                    const info: vk.XcbSurfaceCreateInfo = .{ .connection = src.connection, .window = src.window };
+                    break vk.call(live.fns.vkCreateXcbSurfaceKHR, .{ live.handle, &info, null, &handle });
                 },
                 else => {},
             }

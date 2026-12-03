@@ -46,11 +46,11 @@ pub const Config = struct {
     /// Fail the call after this many (of the memory, buffer, command and submit calls that return a result), with `fail_result`.
     fail_at: ?u32 = null,
     fail_result: vc.VkResult = vc.VK_ERROR_OUT_OF_DEVICE_MEMORY,
-    /// Whether the loader offers `VK_KHR_win32_surface` and `VK_KHR_android_surface` (besides `VK_KHR_surface`, which it always does).
+    /// Whether the loader offers `VK_KHR_win32_surface`, `VK_KHR_android_surface` and `VK_KHR_xcb_surface` (besides `VK_KHR_surface`, which it always does).
     platform_surfaces: bool = false,
     /// The window surface and what presenting to it does.
     surface: SurfaceConfig = .{},
-    /// What `vkCreateWin32SurfaceKHR`, `vkCreateAndroidSurfaceKHR` and `vkCreateSwapchainKHR` answer.
+    /// What `vkCreateWin32SurfaceKHR`, `vkCreateAndroidSurfaceKHR`, `vkCreateXcbSurfaceKHR` and `vkCreateSwapchainKHR` answer.
     create_surface: vc.VkResult = vc.VK_SUCCESS,
     create_swapchain: vc.VkResult = vc.VK_SUCCESS,
     /// What `vkAcquireNextImageKHR` and `vkQueuePresentKHR` answer, for as long as it is not `SUCCESS`: an error code fails the call;
@@ -213,6 +213,9 @@ pub const Seen = struct {
     binary_semaphores: u32 = 0,
     win32_surfaces: u32 = 0,
     android_surfaces: u32 = 0,
+    xcb_surfaces: u32 = 0,
+    /// The `xcb_connection_t *` of the last xcb surface (its window is `last_window`).
+    last_xcb_connection: usize = 0,
     /// The window handle of the last surface made (the HWND or the ANativeWindow), and the Win32 module handle.
     last_window: usize = 0,
     last_hinstance: usize = 0,
@@ -398,8 +401,8 @@ const impl = struct {
     }
 
     pub fn vkEnumerateInstanceExtensionProperties(_: [*c]const u8, count: [*c]u32, out: [*c]vc.VkExtensionProperties) callconv(.c) vc.VkResult {
-        const list = [_]vc.VkExtensionProperties{ extension("VK_KHR_surface"), extension("VK_EXT_debug_utils"), extension("VK_KHR_win32_surface"), extension("VK_KHR_android_surface") };
-        return twoCall(vc.VkExtensionProperties, list[0..if (config.platform_surfaces) 4 else 2], count, out);
+        const list = [_]vc.VkExtensionProperties{ extension("VK_KHR_surface"), extension("VK_EXT_debug_utils"), extension("VK_KHR_win32_surface"), extension("VK_KHR_android_surface"), extension("VK_KHR_xcb_surface") };
+        return twoCall(vc.VkExtensionProperties, list[0..if (config.platform_surfaces) 5 else 2], count, out);
     }
 
     pub fn vkEnumerateInstanceLayerProperties(count: [*c]u32, out: [*c]vc.VkLayerProperties) callconv(.c) vc.VkResult {
@@ -1267,6 +1270,15 @@ const impl = struct {
         if (failNow()) return config.fail_result;
         out.* = makeSurface(@intFromPtr(info.window)) orelse return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
         seen.android_surfaces += 1;
+        return vc.VK_SUCCESS;
+    }
+
+    pub fn vkCreateXcbSurfaceKHR(_: vc.VkInstance, info: *const vk.XcbSurfaceCreateInfo, _: ?*const vc.VkAllocationCallbacks, out: *vc.VkSurfaceKHR) callconv(.c) vc.VkResult {
+        if (config.create_surface != vc.VK_SUCCESS) return config.create_surface;
+        if (failNow()) return config.fail_result;
+        out.* = makeSurface(info.window) orelse return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
+        seen.xcb_surfaces += 1;
+        seen.last_xcb_connection = @intFromPtr(info.connection);
         return vc.VK_SUCCESS;
     }
 

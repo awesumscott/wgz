@@ -409,7 +409,7 @@ pub export fn wgpuDeviceRelease(device: ?*c.struct_WGPUDeviceImpl) callconv(.c) 
     object.cast(Device, device, "wgpuDeviceRelease").releasePublic();
 }
 
-/// Makes a surface for the Win32 or Android window the descriptor's chain names; null when it cannot (no such source, or Vulkan
+/// Makes a surface for the Win32, Android or xcb window the descriptor's chain names; null when it cannot (no such source, or Vulkan
 /// refuses).
 pub export fn wgpuInstanceCreateSurface(instance: ?*c.struct_WGPUInstanceImpl, descriptor: [*c]const c.struct_WGPUSurfaceDescriptor) callconv(.c) ?*c.struct_WGPUSurfaceImpl {
     const i = object.cast(Instance, instance, "wgpuInstanceCreateSurface");
