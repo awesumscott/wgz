@@ -18,7 +18,7 @@ Standing category: build-side scripts, checks and dev steps that serve wgz's own
 </details>
 
 
-- [ ] `01M8XE203` Bump translate_c to the zig-0.17.x head (2.0.2, cfac21f3; wgz pins 02ff0c52) #tooling
+- [s] `01M8XE203` Bump translate_c to the zig-0.17.x head (2.0.2, cfac21f3; wgz pins 02ff0c52) #tooling
 
   <details><summary>wgz pins translate_c's zig-0.17.x branch at 02ff0c52; the branch head…</summary>
 

@@ -87,3 +87,5 @@
 {"op":"in","task":"01M8XMC4WG3FWXSDBY9X74WV77","arc":"01M8R44HJXAW0VG0QHF9DH6WVX","seq":0,"ts":1796290778003}
 {"op":"add","id":"01M8XMC4WX0006EBAY3PMSNPGA","title":"Report the display's refresh interval, the wheel's unit, and the system's lines per wheel notch","body":"Wanted, not required: prism assumes 60 Hz and three lines per notch until these exist. Raised by prism's desktop-host design (prism docs/desktop-host.md, commit 34b4854; prism task 01M8QSBE9).","tags":["prism"],"short":"01M8XMC4WX","ts":1796290778013}
 {"op":"in","task":"01M8XMC4WX0006EBAY3PMSNPGA","arc":"01M8R44HJXAW0VG0QHF9DH6WVX","seq":0,"ts":1796290778016}
+{"op":"setState","id":"01M8XE203ZVSG533SWW683K46F","state":"leased","holder":"sonnet-agent","ts":1796284555881}
+{"op":"setState","id":"01M8XE203ZVSG533SWW683K46F","state":"submitted","ts":1796285998067}
