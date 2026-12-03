@@ -111,11 +111,11 @@ fn writeShader(w: *std.Io.Writer, name: []const u8, words: []const u32, r: refle
                 ".input_count = {d}, .inputs = &@\"{s}.ep{d}.inputs\", " ++
                 ".output_count = {d}, .outputs = &@\"{s}.ep{d}.outputs\" }},\n",
             .{
-                ep.name,                 ep.name.len,             stageName(ep.stage),
-                ep.workgroup_size[0],    ep.workgroup_size[1],    ep.workgroup_size[2],
-                ep.resources.len,        name,                    i,
-                ep.inputs.len,           name,                    i,
-                ep.outputs.len,          name,                    i,
+                ep.name,              ep.name.len,          stageName(ep.stage),
+                ep.workgroup_size[0], ep.workgroup_size[1], ep.workgroup_size[2],
+                ep.resources.len,     name,                 i,
+                ep.inputs.len,        name,                 i,
+                ep.outputs.len,       name,                 i,
             },
         );
     }
