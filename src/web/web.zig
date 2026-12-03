@@ -167,8 +167,8 @@ export fn wgz_web_pointer(phase: u32, pointer_id: i32, pointer_type: u32, x: f64
     push(.{ .pointer = input.pointerEventFromWeb(phase, pointer_id, pointer_type, x, y, button, buttons, pressure, time_ms) });
 }
 
-export fn wgz_web_wheel(x: f64, y: f64, dx: f64, dy: f64, buttons: u32, time_ms: f64) void {
-    push(.{ .pointer = input.wheelEventFromWeb(x, y, dx, dy, buttons, time_ms) });
+export fn wgz_web_wheel(x: f64, y: f64, dx: f64, dy: f64, unit: u32, buttons: u32, time_ms: f64) void {
+    push(.{ .pointer = input.wheelEventFromWeb(x, y, dx, dy, unit, buttons, time_ms) });
 }
 
 export fn wgz_web_resize(width: u32, height: u32, dpr: f64) void {

@@ -31,7 +31,7 @@
 //    leaving the canvas+textarea pair becomes `wgz_web_focus(0|1)`. With `preedit: true` the composition in progress is also
 //    delivered, whole, as `wgz_web_preedit(ptr, len, cursorStart, cursorEnd)` (UTF-8; an empty one clears).
 
-import { names, ids, pointerPhase } from './wgz_enums.js';
+import { names, ids, pointerPhase, wheelUnit } from './wgz_enums.js';
 
 const U32_MAX = 0xffffffff;
 const U64_MAX = 0xffffffffffffffffn;
@@ -968,6 +968,19 @@ export function textCodepoints(str) {
 	return out;
 }
 
+/**
+ * A DOM wheel event as notches with the Win32 sign (positive dy = away from the user, so `deltaY` negated) and the wgz
+ * `wheelUnit` of how the browser reported it: `deltaMode` pixel (100 per notch) is smooth; line (3 per notch) and page (1)
+ * are notches. An unknown `deltaMode` is read as pixels.
+ * @param {{deltaMode:number, deltaX:number, deltaY:number}} e
+ * @returns {{dx:number, dy:number, unit:number}}
+ */
+export function wheelFromDom(e) {
+	const mode = e.deltaMode;
+	const [k, unit] = mode === 1 ? [3, wheelUnit.notch] : mode === 2 ? [1, wheelUnit.notch] : [100, wheelUnit.smooth];
+	return { dx: e.deltaX / k, dy: -e.deltaY / k, unit };
+}
+
 const PREVENT_KEYS = new Set(['Space', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Tab', 'Backspace', 'PageUp', 'PageDown', 'Home', 'End']);
 
 /**
@@ -1315,17 +1328,15 @@ export async function start(o) {
 		if (canvas.ownerDocument.activeElement === canvas) { focused = true; x.wgz_web_focus(1); sched.wake(); }
 	}
 
-	// Wheel: DOM deltas (pixel 100 = 1 notch, line 3 = 1 notch, page = 1) become notches with the Win32
-	// sign (positive dy = away from the user = deltaY negated). preventDefault needs a non-passive
-	// listener, so the page does not scroll while the cursor is over the canvas.
-	const NOTCH = [100, 3, 1];
+	// Wheel: see `wheelFromDom` (notches, Win32 sign, and the unit the browser reported). preventDefault needs a
+	// non-passive listener, so the page does not scroll while the cursor is over the canvas.
 	const onWheel = (e) => {
 		e.preventDefault();
 		const r = canvas.getBoundingClientRect();
 		const px = (e.clientX - r.left) * (canvas.width / r.width);
 		const py = (e.clientY - r.top) * (canvas.height / r.height);
-		const k = NOTCH[e.deltaMode] ?? 100;
-		x.wgz_web_wheel(px, py, e.deltaX / k, -e.deltaY / k, e.buttons, e.timeStamp);
+		const w = wheelFromDom(e);
+		x.wgz_web_wheel(px, py, w.dx, w.dy, w.unit, e.buttons, e.timeStamp);
 		sched.wake();
 	};
 	canvas.addEventListener('wheel', onWheel, { passive: false });

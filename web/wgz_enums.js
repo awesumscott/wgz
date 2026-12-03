@@ -89,3 +89,5 @@ export const ids = {
 };
 /** pointerPhase.<member> -> the value of the wgz Zig enum of that name. */
 export const pointerPhase = { down: 0, move: 1, up: 2, cancel: 3, enter: 4, leave: 5, wheel: 6 };
+/** wheelUnit.<member> -> the value of the wgz Zig enum of that name. */
+export const wheelUnit = { notch: 0, smooth: 1 };

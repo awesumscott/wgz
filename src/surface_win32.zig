@@ -38,6 +38,36 @@ const WNDPROC = *const fn (HWND, u32, WPARAM, LPARAM) callconv(.winapi) LRESULT;
 
 const POINT = extern struct { x: i32, y: i32 };
 const RECT = extern struct { left: i32, top: i32, right: i32, bottom: i32 };
+const HMONITOR = *anyopaque;
+const MONITORINFOEXW = extern struct { cbSize: u32 = @sizeOf(MONITORINFOEXW), rcMonitor: RECT = undefined, rcWork: RECT = undefined, dwFlags: u32 = 0, szDevice: [32]u16 = undefined };
+/// `DISPLAYCONFIG_PATH_INFO` (72 bytes): source adapter LUID, id and mode index and flags (20 bytes), target adapter
+/// LUID, id, mode index, output technology, rotation and scaling (28), the target's refresh rate as numerator and
+/// denominator (8), scan-line ordering, availability and flags (12), then the path flags (4).
+const DISPLAYCONFIG_PATH_INFO = extern struct {
+    source_adapter: [8]u8,
+    source_id: u32,
+    source_mode: u32,
+    source_flags: u32,
+    target_head: [28]u8,
+    rate_num: u32,
+    rate_den: u32,
+    target_tail: [12]u8,
+    flags: u32,
+};
+/// `DISPLAYCONFIG_MODE_INFO`, opaque (64 bytes).
+const DISPLAYCONFIG_MODE_INFO = extern struct { raw: [64]u8 align(8) };
+/// `DISPLAYCONFIG_SOURCE_DEVICE_NAME`: the request header (type 1, size, adapter LUID, source id) and the GDI name.
+const DISPLAYCONFIG_SOURCE_DEVICE_NAME = extern struct {
+    type: u32 = 1,
+    size: u32 = @sizeOf(DISPLAYCONFIG_SOURCE_DEVICE_NAME),
+    adapter: [8]u8,
+    id: u32,
+    gdi_name: [32]u16 = undefined,
+};
+comptime {
+    std.debug.assert(@sizeOf(MONITORINFOEXW) == 104 and @sizeOf(DISPLAYCONFIG_PATH_INFO) == 72);
+    std.debug.assert(@sizeOf(DISPLAYCONFIG_MODE_INFO) == 64 and @sizeOf(DISPLAYCONFIG_SOURCE_DEVICE_NAME) == 84);
+}
 const HIMC = *anyopaque;
 const GCS_COMPSTR = input.gcs.compstr;
 const GCS_CURSORPOS = input.gcs.cursorpos;
@@ -121,6 +151,12 @@ extern "user32" fn DispatchMessageW(*const MSG) callconv(.winapi) LRESULT;
 extern "user32" fn PostQuitMessage(i32) callconv(.winapi) void;
 extern "user32" fn LoadCursorW(?HINSTANCE, usize) callconv(.winapi) ?*anyopaque;
 extern "user32" fn GetDpiForWindow(HWND) callconv(.winapi) u32;
+extern "user32" fn SystemParametersInfoW(u32, u32, ?*anyopaque, u32) callconv(.winapi) i32;
+extern "user32" fn MonitorFromWindow(HWND, u32) callconv(.winapi) ?HMONITOR;
+extern "user32" fn GetMonitorInfoW(HMONITOR, *MONITORINFOEXW) callconv(.winapi) i32;
+extern "user32" fn GetDisplayConfigBufferSizes(u32, *u32, *u32) callconv(.winapi) i32;
+extern "user32" fn QueryDisplayConfig(u32, *u32, [*]DISPLAYCONFIG_PATH_INFO, *u32, [*]DISPLAYCONFIG_MODE_INFO, ?*anyopaque) callconv(.winapi) i32;
+extern "user32" fn DisplayConfigGetDeviceInfo(*DISPLAYCONFIG_SOURCE_DEVICE_NAME) callconv(.winapi) i32;
 extern "user32" fn GetPointerInfo(u32, *POINTER_INFO) callconv(.winapi) i32;
 extern "user32" fn GetPointerPenInfo(u32, *POINTER_PEN_INFO) callconv(.winapi) i32;
 extern "user32" fn ScreenToClient(HWND, *POINT) callconv(.winapi) i32;
@@ -167,6 +203,13 @@ const QS_ALLINPUT = 0x04FF;
 const MWMO_INPUTAVAILABLE = 0x0004;
 const WM_DPICHANGED_AFTERPARENT = 0x02E3;
 const WM_DPICHANGED = 0x02E0;
+const WM_SETTINGCHANGE = 0x001A;
+const WM_DISPLAYCHANGE = 0x007E;
+const WS_POPUP = 0x80000000;
+const MONITOR_DEFAULTTONEAREST = 2;
+const QDC_ONLY_ACTIVE_PATHS = 2;
+const SPI_GETWHEELSCROLLLINES = 0x0068;
+const SPI_GETWHEELSCROLLCHARS = 0x006C;
 const ERROR_CLASS_ALREADY_EXISTS = 1410;
 /// Private message (window class wgz-owned): apply the text-input state on the window thread.
 const WM_WGZ_TEXT_INPUT = 0x8000 + 1; // WM_APP + 1
@@ -204,6 +247,56 @@ fn registerClass(name: [*:0]const u16, proc: WNDPROC) bool {
 
 const child_class = std.unicode.utf8ToUtf16LeStringLiteral("WgzSurfaceWindow");
 const host_class = std.unicode.utf8ToUtf16LeStringLiteral("WgzHostWindow");
+const settings_class = std.unicode.utf8ToUtf16LeStringLiteral("WgzSettingsWindow");
+
+/// The system settings a `ChildWindow` reports in `input.Metrics`.
+pub const System = struct {
+    /// Refresh interval of the monitor the window is on, ns; 0 when unknown.
+    refresh_ns: u32,
+    /// `SPI_GETWHEELSCROLLLINES`.
+    lines: u32,
+    /// `SPI_GETWHEELSCROLLCHARS`.
+    chars: u32,
+};
+
+/// Reads the settings for the window: the wheel settings (3 where the call fails) and the rate of the monitor the window
+/// is on. The rate is the exact rational `refreshRate` of the active `QueryDisplayConfig` path whose source's GDI name is
+/// the monitor's `szDevice` (`input.refreshNsForDevice`); any failure or no match is 0 (unknown).
+/// `DwmGetCompositionTimingInfo` describes the compositor, not a chosen monitor, and `EnumDisplaySettingsW` rounds to
+/// whole hertz (it agrees with this on the machine it was measured on).
+pub fn readSystem(hwnd: HWND) System {
+    var s: System = .{ .refresh_ns = 0, .lines = 3, .chars = 3 };
+    var v: u32 = 0;
+    if (SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &v, 0) != 0) s.lines = v;
+    if (SystemParametersInfoW(SPI_GETWHEELSCROLLCHARS, 0, &v, 0) != 0) s.chars = v;
+    const mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) orelse return s;
+    var mi: MONITORINFOEXW = .{};
+    if (GetMonitorInfoW(mon, &mi) == 0) return s;
+    var buf: [max_display_paths]input.DisplayPath = undefined;
+    s.refresh_ns = input.refreshNsForDevice(activePaths(&buf), mi.szDevice);
+    return s;
+}
+
+/// Most active display paths read; a machine with more reports unknown for all (never a partial list).
+pub const max_display_paths = 32;
+
+/// The active display paths (`QDC_ONLY_ACTIVE_PATHS`) into `out`; empty when the query fails or does not fit.
+pub fn activePaths(out: *[max_display_paths]input.DisplayPath) []const input.DisplayPath {
+    var np: u32 = 0;
+    var nm: u32 = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &np, &nm) != 0 or np == 0 or np > max_display_paths or nm > 2 * max_display_paths) return out[0..0];
+    var paths: [max_display_paths]DISPLAYCONFIG_PATH_INFO = undefined;
+    var modes: [2 * max_display_paths]DISPLAYCONFIG_MODE_INFO = undefined;
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, &paths, &nm, &modes, null) != 0) return out[0..0];
+    var n: usize = 0;
+    for (paths[0..np]) |p| {
+        var req: DISPLAYCONFIG_SOURCE_DEVICE_NAME = .{ .adapter = p.source_adapter, .id = p.source_id };
+        if (DisplayConfigGetDeviceInfo(&req) != 0) continue;
+        out[n] = .{ .source_name = req.gdi_name, .rate_num = p.rate_num, .rate_den = p.rate_den };
+        n += 1;
+    }
+    return out[0..n];
+}
 
 /// Errors from window creation.
 pub const Error = error{ RegisterClassFailed, CreateWindowFailed };
@@ -257,6 +350,17 @@ pub const ChildWindow = struct {
     width_: std.atomic.Value(u32),
     height_: std.atomic.Value(u32),
     scale_bits: std.atomic.Value(u32),
+    refresh_ns_: std.atomic.Value(u32) = .init(0),
+    lines_: std.atomic.Value(u32) = .init(3),
+    chars_: std.atomic.Value(u32) = .init(3),
+    /// Where the refresh interval and wheel settings come from; `readSystem`. A seam for tests, which cannot change the
+    /// machine's settings or move a window between monitors.
+    system_source: *const fn (HWND) System = readSystem,
+    /// Window thread only: the monitor the window was last read on.
+    monitor: ?HMONITOR = null,
+    /// A hidden top-level window of the same thread: `WM_SETTINGCHANGE` and `WM_DISPLAYCHANGE` are sent to top-level windows
+    /// only, and this child is not one.
+    settings_hwnd: HWND = undefined,
     hook: ?MetricsHook = null,
     hook_ctx: ?*anyopaque = null,
     /// `ChildOptions.keyboard`.
@@ -305,12 +409,22 @@ pub const ChildWindow = struct {
         };
         self.hwnd = CreateWindowExW(0, child_class, null, WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN, opts.x, opts.y, @intCast(opts.width), @intCast(opts.height), parent, null, hinst, self) orelse return error.CreateWindowFailed;
         self.scale_bits.store(@bitCast(input.scaleFromDpi(GetDpiForWindow(self.hwnd))), .release);
+        _ = self.rereadSystem();
+        if (!registerClass(settings_class, settingsProc)) {
+            _ = DestroyWindow(self.hwnd);
+            return error.RegisterClassFailed;
+        }
+        self.settings_hwnd = CreateWindowExW(0, settings_class, null, WS_POPUP, 0, 0, 0, 0, null, null, hinst, self) orelse {
+            _ = DestroyWindow(self.hwnd);
+            return error.CreateWindowFailed;
+        };
         if (self.keyboard) self.applyTextInput(); // text input starts off, so the IME stays out of the way
         return self;
     }
 
     /// Destroys the window and frees this object. Window thread only.
     pub fn destroy(self: *ChildWindow) void {
+        _ = DestroyWindow(self.settings_hwnd);
         _ = DestroyWindow(self.hwnd);
         self.alloc.destroy(self);
     }
@@ -346,7 +460,38 @@ pub const ChildWindow = struct {
 
     /// Latest client size and DPI (safe from any thread).
     pub fn metrics(self: *const ChildWindow) input.Metrics {
-        return .{ .width = self.width_.load(.acquire), .height = self.height_.load(.acquire), .scale = @bitCast(self.scale_bits.load(.acquire)) };
+        return .{
+            .width = self.width_.load(.acquire),
+            .height = self.height_.load(.acquire),
+            .scale = @bitCast(self.scale_bits.load(.acquire)),
+            .refresh_ns = self.refresh_ns_.load(.acquire),
+            .lines_per_notch = self.lines_.load(.acquire),
+            .chars_per_notch = self.chars_.load(.acquire),
+        };
+    }
+
+    /// Reads the refresh interval and wheel settings again (from the monitor the window is on now) and, when any differs,
+    /// publishes `metrics`. The window re-reads on its own when the system announces a change, when its size or DPI
+    /// changes and when a pointer event finds it on another monitor; a host that moves it between monitors with no such
+    /// sign can call this. Window thread.
+    pub fn refreshSystem(self: *ChildWindow) void {
+        if (self.rereadSystem()) self.publish(self.metrics());
+    }
+
+    /// Stores a fresh `System` reading and the monitor it was taken on; true when it differs from the last one.
+    fn rereadSystem(self: *ChildWindow) bool {
+        self.monitor = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+        const s = self.system_source(self.hwnd);
+        const changed = s.refresh_ns != self.refresh_ns_.load(.acquire) or s.lines != self.lines_.load(.acquire) or s.chars != self.chars_.load(.acquire);
+        self.refresh_ns_.store(s.refresh_ns, .release);
+        self.lines_.store(s.lines, .release);
+        self.chars_.store(s.chars, .release);
+        return changed;
+    }
+
+    /// Re-reads when the window is on a different monitor than at the last reading.
+    fn checkMonitor(self: *ChildWindow) void {
+        if (MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST) != self.monitor) self.refreshSystem();
     }
 
     /// Creates a WebGPU surface for this window.
@@ -358,6 +503,9 @@ pub const ChildWindow = struct {
         self.width_.store(m.width, .release);
         self.height_.store(m.height, .release);
         self.scale_bits.store(@bitCast(m.scale), .release);
+        self.refresh_ns_.store(m.refresh_ns, .release);
+        self.lines_.store(m.lines_per_notch, .release);
+        self.chars_.store(m.chars_per_notch, .release);
         _ = self.input.push(.{ .metrics = m });
         if (self.hook) |h| h(self.hook_ctx, m);
     }
@@ -511,6 +659,8 @@ pub const ChildWindow = struct {
     }
 
     fn pushPointer(self: *ChildWindow, ev: input.PointerEvent) void {
+        // A window dragged to another monitor sends the child nothing; the first contact, hover or wheel notice it.
+        if (ev.phase == .down or ev.phase == .enter or ev.phase == .wheel) self.checkMonitor();
         _ = self.input.push(.{ .pointer = ev });
     }
 
@@ -528,8 +678,9 @@ pub const ChildWindow = struct {
         if (phase == .wheel) {
             // Wheel messages carry their own (screen) position and delta.
             pos = .{ .x = lo(lparam), .y = hi(lparam) };
-            const delta = @as(f32, @floatFromInt(@as(i16, @truncate(@as(isize, @bitCast(wparam)) >> 16)))) / 120.0;
-            if (msg == input.wm.pointerhwheel) ev.wheel_x = delta else ev.wheel_y = delta;
+            const wheel = input.wheelFromWin(wparam);
+            if (msg == input.wm.pointerhwheel) ev.wheel_x = wheel.notches else ev.wheel_y = wheel.notches;
+            ev.wheel_unit = wheel.unit;
         } else {
             ev.button = input.buttonFromChange(pi.ButtonChangeType);
         }
@@ -582,8 +733,9 @@ pub const ChildWindow = struct {
             },
             w.mousewheel, w.mousehwheel => {
                 ev.phase = .wheel;
-                const delta = @as(f32, @floatFromInt(@as(i16, @truncate(@as(isize, @bitCast(wparam)) >> 16)))) / 120.0;
-                if (msg == w.mousehwheel) ev.wheel_x = delta else ev.wheel_y = delta;
+                const wheel = input.wheelFromWin(wparam);
+                if (msg == w.mousehwheel) ev.wheel_x = wheel.notches else ev.wheel_y = wheel.notches;
+                ev.wheel_unit = wheel.unit;
                 // Wheel messages report screen coordinates.
                 const cp = self.clientPoint(.{ .x = lo(lparam), .y = hi(lparam) });
                 ev.x = @floatFromInt(cp.x);
@@ -614,12 +766,19 @@ fn childProc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) callconv(.win
     };
     switch (msg) {
         WM_SIZE => {
-            self.publish(.{ .width = @as(u16, @truncate(@as(usize, @bitCast(lparam)))), .height = @as(u16, @truncate(@as(usize, @bitCast(lparam)) >> 16)), .scale = input.scaleFromDpi(GetDpiForWindow(hwnd)) });
+            _ = self.rereadSystem();
+            var m = self.metrics();
+            m.width = @as(u16, @truncate(@as(usize, @bitCast(lparam))));
+            m.height = @as(u16, @truncate(@as(usize, @bitCast(lparam)) >> 16));
+            m.scale = input.scaleFromDpi(GetDpiForWindow(hwnd));
+            self.publish(m);
             return 0;
         },
         WM_DPICHANGED_AFTERPARENT => {
-            const m = self.metrics();
-            self.publish(.{ .width = m.width, .height = m.height, .scale = input.scaleFromDpi(GetDpiForWindow(hwnd)) });
+            _ = self.rereadSystem();
+            var m = self.metrics();
+            m.scale = input.scaleFromDpi(GetDpiForWindow(hwnd));
+            self.publish(m);
             return 0;
         },
         WM_ERASEBKGND => return 1,
@@ -685,6 +844,29 @@ fn childProc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) callconv(.win
         },
         input.wm.mousemove, input.wm.lbuttonup, input.wm.rbuttonup, input.wm.mbuttonup, input.wm.xbuttonup, input.wm.mousewheel, input.wm.mousehwheel => {
             self.onLegacyMouse(msg, wparam, lparam);
+            return 0;
+        },
+        WM_DESTROY => {
+            _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            return 0;
+        },
+        else => return DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+/// The hidden top-level window that hears the system's setting and display changes for its `ChildWindow`.
+fn settingsProc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) callconv(.winapi) LRESULT {
+    if (msg == WM_NCCREATE) {
+        const cs: *const extern struct { param: ?*anyopaque } = @ptrCast(@alignCast(@as(*const anyopaque, @ptrFromInt(@as(usize, @bitCast(lparam))))));
+        _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, @bitCast(@intFromPtr(cs.param)));
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    const raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    if (raw == 0) return DefWindowProcW(hwnd, msg, wparam, lparam);
+    const self: *ChildWindow = @ptrFromInt(@as(usize, @bitCast(raw)));
+    switch (msg) {
+        WM_SETTINGCHANGE, WM_DISPLAYCHANGE => {
+            self.refreshSystem();
             return 0;
         },
         WM_DESTROY => {

@@ -425,6 +425,7 @@ test "buttons 4 to 7 of a device without scroll axes are one notch a press, with
         try T.expectEqual(input.legacy_mouse_id, e.id);
         try T.expectEqual(n.x, e.wheel_x);
         try T.expectEqual(n.y, e.wheel_y);
+        try T.expectEqual(input.WheelUnit.notch, e.wheel_unit);
         try T.expectEqual(@as(f32, 30), e.x);
         try T.expectEqual(@as(f32, 40), e.y);
         try b.expectEmpty();
