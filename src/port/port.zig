@@ -75,6 +75,7 @@ test {
     _ = @import("pass_tests.zig");
     _ = @import("review_tests.zig");
     _ = @import("texture_fault_tests.zig");
+    _ = @import("driver_fault_tests.zig");
     _ = @import("surface.zig");
     _ = @import("surface_tests.zig");
 }
