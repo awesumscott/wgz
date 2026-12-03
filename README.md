@@ -13,7 +13,7 @@ Out of scope, by ruling (2026-10-15, guitar-tutor proposal): font atlases and te
 
 ## Pins
 
-- **Zig** 0.17.0 (`minimum_zig_version`).
+- **Zig** 0.17.1 (`minimum_zig_version`).
 - **wgpu-native** v29.0.1.1, fetched through lazy `build.zig.zon` dependencies (release zips, url + hash, one per target) and the C headers are translated by the `translate_c` package (git dependency, pinned by hash); no binaries are committed.
 - **Windows:** the static GNU build (`wgpu-windows-x86_64-gnu-release`, `libwgpu_native.a`), not the MSVC DLL. It links cleanly under Zig's default windows-gnu target (plus Zig's bundled libunwind and a handful of system import libs), yields a single self-contained exe with no `wgpu_native.dll` to ship, and avoids needing an MSVC import lib.
 - **Linux:** `libwgpu_native.a` plus bundled libunwind and libc.

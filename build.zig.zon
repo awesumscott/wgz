@@ -53,6 +53,6 @@
         },
     },
     .fingerprint = 0x3493c2852520fa47,
-    .minimum_zig_version = "0.17.0",
+    .minimum_zig_version = "0.17.1",
     .paths = .{ "build.zig", "build.zig.zon", "src", "README.md" },
 }
