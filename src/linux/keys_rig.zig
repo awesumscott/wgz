@@ -27,10 +27,7 @@ pub const Rig = struct {
         xvfb.useDisplay(&self.srv);
         self.poke = try x11.Conn.connect(T.allocator, .{ .display = self.srv.display(), .authority_file = no_auth });
         errdefer self.poke.deinit();
-        const q = try self.poke.awaitReply(try self.poke.request(@import("x11_xkb.zig").encodeQueryExtension, .{"XTEST"}));
-        defer q.deinit();
-        try T.expect(q.bytes[8] != 0);
-        self.xtest = q.bytes[9];
+        self.xtest = (try self.poke.queryExtension("XTEST")).?.major_opcode;
         return self;
     }
 
@@ -44,14 +41,25 @@ pub const Rig = struct {
         T.allocator.destroy(self);
     }
 
-    fn fakeInput(w: *std.Io.Writer, opcode: u8, kind: u8, detail: u8) x11.EncodeError!void {
+    fn fakeInput(w: *std.Io.Writer, opcode: u8, kind: u8, detail: u8, x: i16, y: i16) x11.EncodeError!void {
         try w.writeAll(&.{ opcode, 2, 9, 0, kind, detail });
-        try w.splatByteAll(0, 30); // pad, time 0, root 0 (current), pad, position, pad, device 0
+        try w.splatByteAll(0, 18); // pad, time 0, root 0 (current), pad
+        try w.writeInt(i16, x, .little);
+        try w.writeInt(i16, y, .little);
+        try w.splatByteAll(0, 8); // pad, device 0
+    }
+
+    /// Moves the pointer to (`x`, `y`) of the root and presses button 1.
+    pub fn clickAt(self: *Rig, x: i16, y: i16) !void {
+        _ = try self.poke.request(fakeInput, .{ self.xtest, @as(u8, 6), @as(u8, 0), x, y });
+        _ = try self.poke.request(fakeInput, .{ self.xtest, @as(u8, 4), @as(u8, 1), @as(i16, 0), @as(i16, 0) });
+        _ = try self.poke.request(fakeInput, .{ self.xtest, @as(u8, 5), @as(u8, 1), @as(i16, 0), @as(i16, 0) });
+        try self.poke.sync();
     }
 
     /// Presses or releases the key with X11 `keycode`, as the server's keyboard would.
     pub fn fakeKey(self: *Rig, keycode: u8, press: bool) !void {
-        _ = try self.poke.request(fakeInput, .{ self.xtest, @as(u8, if (press) 2 else 3), keycode });
+        _ = try self.poke.request(fakeInput, .{ self.xtest, @as(u8, if (press) 2 else 3), keycode, @as(i16, 0), @as(i16, 0) });
         try self.poke.sync();
     }
 

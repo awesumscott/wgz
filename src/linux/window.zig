@@ -3,6 +3,10 @@
 //! and damage hooks and the destructors belong to the one thread that created the windows (the window thread); `metrics`,
 //! `wake` and the input queue are safe from any thread.
 //!
+//! Pointer input (mouse, wheel, touch, pen) comes from XInput 2.2, which the server must have (`MissingExtension`
+//! otherwise); `x11_xi2.zig` turns its events into `input.PointerEvent`s in the child's queue, under the contract Win32's
+//! windows meet.
+//!
 //! Metrics: `width` and `height` are the child's size in physical pixels, `scale` is `Xft.dpi` / 96 from the root window's
 //! `RESOURCE_MANAGER` (1 when it sets none), followed as that property changes.
 const std = @import("std");
@@ -10,6 +14,7 @@ const linux = std.os.linux;
 const input = @import("../input.zig");
 const x11 = @import("x11.zig");
 const x11_xkb = @import("x11_xkb.zig");
+const xi2 = @import("x11_xi2.zig");
 
 /// Which windowing system a `HostWindow` uses.
 pub const Backend = enum {
@@ -28,9 +33,9 @@ pub const Error = error{
     ConnectFailed,
     /// The server refused the connection's authorisation cookie.
     AuthFailed,
-    CreateWindowFailed,
-    /// An X extension the window needs is missing (XKEYBOARD, for `ChildOptions.keyboard`).
+    /// The server lacks XInput 2.2, which pointer input needs, or XKEYBOARD, which `ChildOptions.keyboard` needs.
     MissingExtension,
+    CreateWindowFailed,
 };
 
 /// Called on the window thread whenever the client size or scale changes.
@@ -76,9 +81,13 @@ fn mapConnectError(e: x11.Error) CreateError {
     };
 }
 
-/// What a failed request during window creation means: memory, or the window could not be made.
-fn creationFailed(e: x11.Error) CreateError {
-    return if (e == error.OutOfMemory) error.OutOfMemory else error.CreateWindowFailed;
+/// What a failed request during window creation means: memory, a server without XInput 2.2, or the window could not be made.
+fn creationFailed(e: xi2.Error) CreateError {
+    return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.MissingExtension => error.MissingExtension,
+        else => error.CreateWindowFailed,
+    };
 }
 
 /// The scale `Xft.dpi` gives: dpi / 96, or 1 when the root window's `RESOURCE_MANAGER` sets none.
@@ -114,6 +123,8 @@ pub const ChildWindow = struct {
     held: input.HeldKeys = .{},
     /// Server time of the last key event, which the releases made up on focus loss carry.
     key_time: u32 = 0,
+    /// XInput 2: turns the server's pointer events into `input`'s.
+    xi: xi2.Pointer = undefined,
 
     /// Creates the child inside `parent` and shows it.
     pub fn create(alloc: std.mem.Allocator, parent: Parent, opts: ChildOptions) (Error || std.mem.Allocator.Error)!*ChildWindow {
@@ -157,10 +168,7 @@ pub const ChildWindow = struct {
             conn.flush() catch {};
         };
         if (opts.keyboard) {
-            self.xkb = x11_xkb.Xkb.init(conn) catch |e| switch (e) {
-                error.MissingExtension => return error.MissingExtension,
-                else => |other| return creationFailed(other),
-            };
+            self.xkb = x11_xkb.Xkb.init(conn) catch |e| return creationFailed(e);
         }
         if (host) |h| {
             h.child = self;
@@ -169,8 +177,9 @@ pub const ChildWindow = struct {
         return self;
     }
 
-    /// Makes and maps the window, selects the root's property changes, waits for the server and reads the scale.
-    fn open(self: *ChildWindow, parent_id: u32, opts: ChildOptions) x11.Error!void {
+    /// Makes and maps the window, selects the root's property changes and the pointer events, waits for the server and
+    /// reads the scale. A server without XInput 2.2 is `MissingExtension`.
+    fn open(self: *ChildWindow, parent_id: u32, opts: ChildOptions) xi2.Error!void {
         const conn = self.conn;
         try conn.createWindow(.{
             .id = self.window,
@@ -189,6 +198,7 @@ pub const ChildWindow = struct {
         try conn.mapWindow(self.window);
         try conn.changeWindowAttributes(conn.setup.root, .{ .event_mask = x11.mask.property_change });
         try conn.sync();
+        self.xi = try xi2.Pointer.init(conn, self.window);
         self.scale_bits.store(@bitCast(try readScale(conn)), .release);
     }
 
@@ -323,6 +333,12 @@ pub const ChildWindow = struct {
             .key => |k| if (k.window == self.window) self.onKey(k),
             .focus => |f| if (f.window == self.window) self.onFocus(f),
             .extension => |e| if (self.xkb) |*x| if (x.isKeyboardChange(e.code, e.kind)) x.refresh(self.conn) catch {},
+            .generic => |g| if (g.extension == self.xi.opcode) {
+                const presses = (g.evtype == xi2.evtype.button_press or g.evtype == xi2.evtype.touch_begin) and
+                    g.bytes.len >= 28 and std.mem.readInt(u32, g.bytes[24..28], .little) == self.window;
+                if (presses) self.takeFocus(); // as Win32's child does on a pointer going down
+                if (self.xi.feed(g.bytes, &self.input) == .devices_changed) self.xi.refreshDevices(self.conn) catch {};
+            },
             else => {},
         }
     }

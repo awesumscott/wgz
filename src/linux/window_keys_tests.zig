@@ -308,6 +308,27 @@ test "focus: takeFocus, for a pointer going down on the window, moves the input 
     try T.expectEqual(f.child.window, try f.rig.focus());
 }
 
+test "focus: a pointer going down on a keyboard child takes the focus, and on one without keyboard does not" {
+    var f = try Fixture.start(true);
+    defer f.stop();
+    try T.expect(try f.rig.focus() != f.child.window);
+    try f.rig.clickAt(20, 20);
+    f.settle();
+    try T.expectEqual(f.child.window, try f.rig.focus());
+    var saw = false;
+    while (f.child.input.pop()) |ev| switch (ev) {
+        .focus => |g| saw = g,
+        else => {},
+    };
+    try T.expect(saw);
+
+    var off = try Fixture.start(false);
+    defer off.stop();
+    try off.rig.clickAt(20, 20);
+    off.settle();
+    try T.expect(try off.rig.focus() != off.child.window);
+}
+
 test "focus: keys still down when focus is lost are released before the focus event" {
     var f = try Fixture.start(true);
     defer f.stop();

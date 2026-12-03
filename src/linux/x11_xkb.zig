@@ -34,22 +34,6 @@ const use_core_kbd: u16 = 0x100;
 const first_keycode: u8 = 8;
 const last_keycode: u8 = 255;
 
-fn pad4(n: usize) usize {
-    return (4 - n % 4) % 4;
-}
-
-/// Encodes `QueryExtension` (core opcode 98).
-pub fn encodeQueryExtension(w: *Writer, name: []const u8) x11.EncodeError!void {
-    const words = 2 + (name.len + pad4(name.len)) / 4;
-    if (words > 0xFFFF) return error.RequestTooLong;
-    try w.writeAll(&.{ 98, 0 });
-    try w.writeInt(u16, @intCast(words), .little);
-    try w.writeInt(u16, @intCast(name.len), .little);
-    try w.writeInt(u16, 0, .little);
-    try w.writeAll(name);
-    try w.splatByteAll(0, pad4(name.len));
-}
-
 /// Encodes `XkbUseExtension`: the client speaks version 1.0.
 pub fn encodeUseExtension(w: *Writer, opcode: u8) x11.EncodeError!void {
     try w.writeAll(&.{ opcode, 0, 2, 0 });
@@ -156,17 +140,15 @@ pub const Xkb = struct {
 
     /// `init` with the extension's name given: a name no server has is how the missing-extension path is tested.
     pub fn initNamed(conn: *x11.Conn, name: []const u8) InitError!Xkb {
-        const q = try conn.awaitReply(try conn.request(encodeQueryExtension, .{name}));
-        defer q.deinit();
-        if (q.bytes[8] == 0) return error.MissingExtension;
-        const opcode = q.bytes[9];
+        const ext = (try conn.queryExtension(name)) orelse return error.MissingExtension;
+        const opcode = ext.major_opcode;
         const u = try conn.awaitReply(try conn.request(encodeUseExtension, .{opcode}));
         defer u.deinit();
         if (u.data() == 0) return error.MissingExtension;
         const f = try conn.awaitReply(try conn.request(encodePerClientFlags, .{opcode}));
         defer f.deinit();
         _ = try conn.request(encodeSelectEvents, .{opcode});
-        var self: Xkb = .{ .opcode = opcode, .first_event = q.bytes[10], .detectable = f.u32At(12) & pcf_detectable_auto_repeat != 0 };
+        var self: Xkb = .{ .opcode = opcode, .first_event = ext.first_event, .detectable = f.u32At(12) & pcf_detectable_auto_repeat != 0 };
         try self.refresh(conn);
         return self;
     }

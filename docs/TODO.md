@@ -181,7 +181,7 @@ Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled in prism 
 
   </details>
 
-- [ ] `01M8XF4V7` Linux window X3: pointer on X11 through XInput 2.2 (mouse, buttons, wheel notches, enter/leave, touch ids, pen pressure) #linux #x11 (docs/design/linux-window.md)
+- [s] `01M8XF4V7` Linux window X3: pointer on X11 through XInput 2.2 (mouse, buttons, wheel notches, enter/leave, touch ids, pen pressure) #linux #x11 (docs/design/linux-window.md)
 
   <details><summary>Design: docs/design/linux-window.md, slice X3. One pointer path: XI 2.2…</summary>
 

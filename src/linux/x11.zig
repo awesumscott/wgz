@@ -371,6 +371,16 @@ pub const req = struct {
         try w.writeInt(u32, 0, .little);
     }
 
+    /// `QueryExtension`.
+    pub fn queryExtension(w: *Writer, name: []const u8) EncodeError!void {
+        if (name.len > 0xFFFF) return error.RequestTooLong;
+        try header(w, 98, 0, 2 + (name.len + pad4(name.len)) / 4);
+        try w.writeInt(u16, @intCast(name.len), .little);
+        try w.writeInt(u16, 0, .little);
+        try w.writeAll(name);
+        try writePad(w, name.len);
+    }
+
     /// `GetInputFocus`, the cheapest request with a reply, which `Conn.sync` uses as a round trip.
     pub fn getInputFocus(w: *Writer) EncodeError!void {
         try header(w, 43, 0, 1);
@@ -428,6 +438,9 @@ pub const Event = union(enum) {
     unmap: struct { window: u32 },
     property: struct { window: u32, atom: u32, deleted: bool },
     client_message: struct { window: u32, type: u32, format: u8, data: [20]u8 },
+    /// A `GenericEvent` (code 35), which extensions such as XInput 2 use: the whole packet, header included. From
+    /// `Conn.nextEvent` the bytes are valid until the next call of it.
+    generic: struct { extension: u8, evtype: u16, bytes: []const u8 },
     other: u8,
 };
 
@@ -481,6 +494,7 @@ pub fn parsePacket(b: []const u8) ?struct { packet: Packet, len: usize } {
     const p: Packet = switch (b[0]) {
         0 => .{ .err = .{ .code = b[1], .seq = rd16(b, 2), .resource = rd32(b, 4), .minor = rd16(b, 8), .major = b[10] } },
         1 => .{ .reply = .{ .seq = rd16(b, 2), .bytes = b[0..n] } },
+        35 => .{ .event = .{ .generic = .{ .extension = b[1], .evtype = rd16(b, 8), .bytes = b[0..n] } } },
         else => .{ .event = decodeEvent(b[0..32]) },
     };
     return .{ .packet = p, .len = n };
@@ -631,6 +645,9 @@ pub const Reply = struct {
     }
 };
 
+/// Where a server keeps an extension (`QueryExtension`).
+pub const Extension = struct { major_opcode: u8, first_event: u8, first_error: u8 };
+
 /// A window's size and place (`GetGeometry`).
 pub const Geometry = struct { x: i16, y: i16, width: u16, height: u16, depth: u8 };
 
@@ -660,6 +677,8 @@ pub const Conn = struct {
     next_id: u32 = 0,
     /// The server closed the socket.
     eof: bool = false,
+    /// The bytes of the last `generic` event `nextEvent` returned, which it frees at its next call.
+    held: []const u8 = &.{},
     /// The first error packet since `sync` or an `awaitReply` took it.
     pending_error: ?XError = null,
     /// The error `RequestFailed` was last returned for.
@@ -712,6 +731,8 @@ pub const Conn = struct {
     fn freeBuffers(self: *Conn) void {
         self.out.deinit();
         self.inbuf.deinit(self.alloc);
+        self.alloc.free(self.held);
+        for (self.events.items[self.ev_head..]) |e| if (e == .generic) self.alloc.free(e.generic.bytes);
         self.events.deinit(self.alloc);
         for (self.replies.items) |r| r.deinit();
         self.replies.deinit(self.alloc);
@@ -726,8 +747,8 @@ pub const Conn = struct {
 
     // Requests ---------------------------------------------------------
 
-    /// Appends the request `enc(&writer, args...)` writes, counting it as queued and returning its sequence number (for
-    /// `awaitReply`); a failure leaves the buffer as it was. Extension code outside this file encodes its own requests.
+    /// Appends the request `enc(&writer, args...)` writes, counting it as queued, and returns its sequence number (for
+    /// `awaitReply`); a failure leaves the buffer as it was. This is how extensions' requests are sent.
     pub fn request(self: *Conn, comptime enc: anytype, args: anytype) Error!u32 {
         const mark = self.out.writer.end;
         errdefer self.out.writer.end = mark;
@@ -737,6 +758,14 @@ pub const Conn = struct {
         };
         self.seq +%= 1;
         return self.seq;
+    }
+
+    /// `QueryExtension`: where the extension `name` is, or null when the server does not have it.
+    pub fn queryExtension(self: *Conn, name: []const u8) Error!?Extension {
+        const r = try self.awaitReply(try self.request(req.queryExtension, .{name}));
+        defer r.deinit();
+        if (r.bytes[8] == 0) return null;
+        return .{ .major_opcode = r.bytes[9], .first_event = r.bytes[10], .first_error = r.bytes[11] };
     }
 
     /// Queues `CreateWindow`.
@@ -886,7 +915,15 @@ pub const Conn = struct {
                 .err => |e| if (self.pending_error == null) {
                     self.pending_error = e;
                 },
-                .event => |e| try self.events.append(self.alloc, e),
+                .event => |e| switch (e) {
+                    .generic => |g| {
+                        // The packet lives in the input buffer, which is reused: keep a copy with the event.
+                        const owned = try self.alloc.dupe(u8, g.bytes);
+                        errdefer self.alloc.free(owned);
+                        try self.events.append(self.alloc, .{ .generic = .{ .extension = g.extension, .evtype = g.evtype, .bytes = owned } });
+                    },
+                    else => try self.events.append(self.alloc, e),
+                },
             }
             self.in_start += r.len;
         }
@@ -916,8 +953,11 @@ pub const Conn = struct {
 
     /// The next queued event.
     pub fn nextEvent(self: *Conn) ?Event {
+        self.alloc.free(self.held);
+        self.held = &.{};
         if (self.ev_head == self.events.items.len) return null;
         const e = self.events.items[self.ev_head];
+        if (e == .generic) self.held = e.generic.bytes;
         self.ev_head += 1;
         if (self.ev_head == self.events.items.len) {
             self.events.clearRetainingCapacity();

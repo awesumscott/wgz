@@ -14,11 +14,6 @@ fn encoded(comptime enc: anytype, args: anytype) ![]u8 {
 }
 
 test "the requests encode to their wire form" {
-    const q = try encoded(xkb.encodeQueryExtension, .{"XKEYBOARD"});
-    defer T.allocator.free(q);
-    try T.expectEqualSlices(u8, &.{ 98, 0, 5, 0, 9, 0, 0, 0 }, q[0..8]);
-    try T.expectEqualStrings("XKEYBOARD\x00\x00\x00", q[8..]);
-
     const u = try encoded(xkb.encodeUseExtension, .{@as(u8, 135)});
     defer T.allocator.free(u);
     try T.expectEqualSlices(u8, &.{ 135, 0, 2, 0, 1, 0, 0, 0 }, u);
@@ -38,11 +33,6 @@ test "the requests encode to their wire form" {
     const s = try encoded(xkb.encodeSelectEvents, .{@as(u8, 135)});
     defer T.allocator.free(s);
     try T.expectEqualSlices(u8, &.{ 135, 1, 4, 0, 0, 1, 3, 0, 0, 0, 3, 0, 0, 0, 0, 0 }, s);
-
-    var small: [16]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&small);
-    const long: [300000]u8 = @splat('x');
-    try T.expectError(error.RequestTooLong, xkb.encodeQueryExtension(&w, &long));
 }
 
 test "a modifier-map reply is parsed, and a wrong or cut one is refused" {
