@@ -1,0 +1,175 @@
+//! Compute pipelines (`docs/design/vulkan-backend.md`, "Shaders"): the entry point is found in the module's reflection, a pipeline
+//! with `layout: auto` gets the layout derived from the entry point's resources, and an explicit layout is checked against them.
+const std = @import("std");
+const c = @import("c");
+const abi = @import("shader_abi");
+const vk = @import("vk.zig");
+const object = @import("object.zig");
+const events = @import("events.zig");
+const errors = @import("errors.zig");
+const layout_mod = @import("layout.zig");
+const shader_mod = @import("shader.zig");
+const device_mod = @import("device.zig");
+
+const Allocator = std.mem.Allocator;
+const vc = vk.c;
+const Device = device_mod.Device;
+const ShaderModule = shader_mod.ShaderModule;
+const PipelineLayout = layout_mod.PipelineLayout;
+const BindGroupLayout = layout_mod.BindGroupLayout;
+
+/// Why a compute entry point's workgroup size is more than `limits` allow, or null.
+pub fn workgroupProblem(size: [3]u32, limits: *const c.WGPULimits) ?events.Message {
+    const max = [3]u32{ limits.maxComputeWorkgroupSizeX, limits.maxComputeWorkgroupSizeY, limits.maxComputeWorkgroupSizeZ };
+    const axes = "XYZ";
+    for (size, max, axes) |n, m, axis| {
+        if (n > m) return .print("the workgroup size {d} on {c} is above maxComputeWorkgroupSize{c} {d}", .{ n, axis, axis, m });
+    }
+    const invocations = @as(u64, size[0]) * size[1] * size[2];
+    if (invocations > limits.maxComputeInvocationsPerWorkgroup) return .print("the workgroup has {d} invocations, above maxComputeInvocationsPerWorkgroup {d}", .{ invocations, limits.maxComputeInvocationsPerWorkgroup });
+    return null;
+}
+
+/// A compute pipeline.
+pub const ComputePipeline = struct {
+    object: object.Object,
+    device: *Device,
+    /// A reference is held on each (null for an invalid pipeline).
+    layout: ?*PipelineLayout = null,
+    module: ?*ShaderModule = null,
+    handle: vc.VkPipeline = null,
+
+    pub const kind: object.Kind = .compute_pipeline;
+
+    /// A pipeline for `desc`: valid, or invalid after reporting why. Only failing to allocate the struct itself fails.
+    pub fn create(dev: *Device, desc: *const c.WGPUComputePipelineDescriptor) Allocator.Error!*ComputePipeline {
+        const self = try dev.gpa().create(ComputePipeline);
+        self.* = .{ .object = .init(.compute_pipeline), .device = dev };
+        object.retain(dev);
+        self.build(desc) catch |e| {
+            self.object.setState(.invalid);
+            if (e == error.OutOfMemory) dev.fail(.out_of_memory, "wgpuDeviceCreateComputePipeline", "out of memory", .{});
+        };
+        return self;
+    }
+
+    fn fail(self: *ComputePipeline, comptime fmt: []const u8, args: anytype) error{Invalid} {
+        self.device.fail(.validation, "wgpuDeviceCreateComputePipeline", fmt, args);
+        return error.Invalid;
+    }
+
+    fn build(self: *ComputePipeline, desc: *const c.WGPUComputePipelineDescriptor) !void {
+        const dev = self.device;
+        if (dev.isLost()) return error.Lost;
+        const module = object.cast(ShaderModule, desc.compute.module, "wgpuDeviceCreateComputePipeline");
+        if (module.device != dev) return self.fail("the shader module belongs to another device", .{});
+        if (module.stateProblem()) |m| return self.fail("{s}", .{m});
+        if (desc.compute.constantCount != 0) return self.fail("pipeline constants are not supported by the port", .{});
+        const entry = switch (module.lookup(shader_mod.viewText(desc.compute.entryPoint), c.WGPUShaderStage_Compute)) {
+            .ok => |e| e,
+            .bad => |m| return self.fail("{s}", .{m.text()}),
+        };
+        if (module.needs.missing(dev.adapter.desc.features)) |feature| return self.fail("the module needs the device feature {s}, which this device lacks", .{feature});
+        if (errors.validation) if (workgroupProblem(entry.workgroup_size, &dev.limits)) |m| return self.fail("{s}", .{m.text()});
+
+        const pipeline_layout = if (desc.layout != null) try self.explicitLayout(desc.layout, entry) else try self.autoLayout(entry);
+        errdefer object.release(pipeline_layout);
+
+        const info: vc.VkComputePipelineCreateInfo = .{
+            .sType = vc.VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+            .stage = .{
+                .sType = vc.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                .stage = vc.VK_SHADER_STAGE_COMPUTE_BIT,
+                .module = module.handle,
+                .pName = entry.name.ptr,
+            },
+            .layout = pipeline_layout.handle,
+            .basePipelineIndex = -1,
+        };
+        var handle: vc.VkPipeline = null;
+        vk.call(dev.fns.vkCreateComputePipelines, .{ dev.handle, null, 1, &info, null, &handle }) catch |e| {
+            dev.failCreation("wgpuDeviceCreateComputePipeline", "compute pipeline", e);
+            return e;
+        };
+        object.retain(module);
+        self.module = module;
+        self.layout = pipeline_layout;
+        self.handle = handle;
+    }
+
+    /// The layout the descriptor names, checked against what the entry point uses. One new reference.
+    fn explicitLayout(self: *ComputePipeline, handle: c.WGPUPipelineLayout, entry: *const shader_mod.EntryPoint) error{Invalid}!*PipelineLayout {
+        const dev = self.device;
+        const l = object.cast(PipelineLayout, handle, "wgpuDeviceCreateComputePipeline");
+        if (l.device != dev) return self.fail("the pipeline layout belongs to another device", .{});
+        if (l.stateProblem()) |m| return self.fail("{s}", .{m});
+        if (errors.validation) {
+            var all: [layout_mod.max_groups][]const layout_mod.Entry = undefined;
+            const groups = l.entriesInto(&all);
+            for (entry.resources) |*r| if (layout_mod.resourceProblem(groups, c.WGPUShaderStage_Compute, r)) |m| return self.fail("{s}", .{m.text()});
+        }
+        object.retain(l);
+        return l;
+    }
+
+    /// The layout derived from the entry point's resources, with new bind group layouts and pipeline layout. One reference.
+    fn autoLayout(self: *ComputePipeline, entry: *const shader_mod.EntryPoint) !*PipelineLayout {
+        const dev = self.device;
+        const gpa = dev.gpa();
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const groups = switch (try layout_mod.deriveAuto(arena.allocator(), &.{.{ .stage = c.WGPUShaderStage_Compute, .resources = entry.resources }}, @min(dev.limits.maxBindGroups, layout_mod.max_groups))) {
+            .groups => |g| g,
+            .bad => |m| return self.fail("{s}", .{m.text()}),
+        };
+        if (layout_mod.pipelineLayoutProblem(groups, &dev.limits)) |m| return self.fail("{s}", .{m.text()});
+        const op = "wgpuDeviceCreateComputePipeline";
+        var made: [layout_mod.max_groups]*BindGroupLayout = undefined;
+        var count: usize = 0;
+        defer for (made[0..count]) |l| object.release(l);
+        for (groups) |g| {
+            const l = try BindGroupLayout.createFrom(dev, try gpa.dupe(layout_mod.Entry, g), op);
+            made[count] = l;
+            count += 1;
+            if (l.object.state() != .valid) return error.Failed; // reported by its creation
+        }
+        const result = try PipelineLayout.createFrom(dev, made[0..count], op);
+        if (result.object.state() != .valid) {
+            object.release(result);
+            return error.Failed;
+        }
+        return result;
+    }
+
+    /// Frees the pipeline and drops its references.
+    pub fn destroy(self: *ComputePipeline) void {
+        const dev = self.device;
+        if (self.handle != null) dev.fns.vkDestroyPipeline.?(dev.handle, self.handle, null);
+        if (self.module) |m| object.release(m);
+        if (self.layout) |l| object.release(l);
+        self.object.poison();
+        dev.gpa().destroy(self);
+        object.release(dev);
+    }
+
+    /// Why a call cannot use this pipeline because of its state, or null.
+    pub fn stateProblem(self: *const ComputePipeline) ?[]const u8 {
+        return if (self.object.state() == .valid) null else "the compute pipeline is invalid";
+    }
+
+    /// `wgpuComputePipelineGetBindGroupLayout`: a new reference to the layout of group `index`; an index out of range (or an invalid
+    /// pipeline) is a validation error that gives an invalid layout.
+    pub fn bindGroupLayout(self: *ComputePipeline, index: u32) Allocator.Error!*BindGroupLayout {
+        const dev = self.device;
+        const op = "wgpuComputePipelineGetBindGroupLayout";
+        if (self.layout) |l| {
+            if (index < l.groups.len) {
+                const g = l.groups[index];
+                object.retain(g);
+                return g;
+            }
+            dev.fail(.validation, op, "the group index {d} is not below the pipeline layout's {d} groups", .{ index, l.groups.len });
+        } else dev.fail(.validation, op, "the compute pipeline is invalid", .{});
+        return BindGroupLayout.createInvalid(dev);
+    }
+};

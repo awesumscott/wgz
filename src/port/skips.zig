@@ -94,15 +94,13 @@ pub fn diedWith(stderr: []const u8, msg: []const u8) bool {
 
 /// Every test the port cannot run yet.
 pub const entries: []const Entry = &.{
-    .{ .name = "gpu_tests.test.shader module: a descriptor takes the generated ShaderCode, with or without a label", .reason = slice_b },
     .{ .name = "gpu_tests.test.render a triangle to a texture and read pixels back", .reason = slice_c2 },
     .{ .name = "gpu_tests.test.render with a vertex buffer, uniform buffer and explicit layouts", .reason = slice_c2 },
-    .{ .name = "gpu_tests.test.compute: storage buffer round trip", .reason = slice_b },
     .{ .name = "gpu_tests.test.compute: write an r32float storage texture", .reason = slice_c4 },
     .{ .name = "gpu_tests.test.compute: write an r8unorm storage texture (needs texture-formats-tier1)", .reason = slice_c4 },
-    .{ .name = "gpu_tests.test.gpu timer: per-pass intervals arrive nonzero and plausible a frame or two late", .reason = slice_c5_shader },
-    .{ .name = "gpu_tests.test.gpu timer: a busy ring skips timing instead of stalling, and slots recycle", .reason = slice_c5_shader },
-    .{ .name = "gpu_tests.test.gpu timer: a frame that records no interval frees its slot and stays untimed", .reason = slice_c5_shader },
+    .{ .name = "gpu_tests.test.gpu timer: per-pass intervals arrive nonzero and plausible a frame or two late", .reason = slice_c5 },
+    .{ .name = "gpu_tests.test.gpu timer: a busy ring skips timing instead of stalling, and slots recycle", .reason = slice_c5 },
+    .{ .name = "gpu_tests.test.gpu timer: a frame that records no interval frees its slot and stays untimed", .reason = slice_c5 },
     .{ .name = "gpu_tests.test.msaa: 4x color and depth resolve into a 1x texture with the depth test applied and blended edges", .reason = slice_c3 },
     .{ .name = "gpu_tests.test.msaa: a 1x pipeline against 4x attachments is a captured validation error at finish", .reason = slice_c3 },
     .{ .name = "gpu_tests.test.depth: reversed Z (clear 0, compare greater) keeps the nearer triangle drawn first", .reason = slice_c3 },
@@ -112,21 +110,16 @@ pub const entries: []const Entry = &.{
     .{ .name = "acid_tests.test.acid scenes match the references on this target", .reason = slice_c4 },
     .{ .name = "fault_tests.test.fault: every wrapper reports CreateFailed when its creation is the one that fails, and the next run succeeds", .reason = slice_c2 },
     .{ .name = "fault_tests.test.fault: GpuTimer.init fails at every creation without keeping anything, and then succeeds", .reason = slice_c5 },
-    .{ .name = "gpu_tests.test.compute: storage buffer round trip on Vulkan (Windows only; the default there is D3D12)", .reason = slice_b },
     .{ .name = "acid_tests.test.acid scenes match the references on Vulkan (Windows only; the default there is D3D12)", .reason = slice_c4 },
-    .{ .name = "spirv_exec_tests.test.every run line agrees across naga's WGSL, naga's reading of the emitted SPIR-V and the IR interpreter", .reason = slice_b },
     .{ .name = "spirv_exec_tests.test.an r32float storage texture written by the emitted SPIR-V matches the one its WGSL writes", .reason = slice_c4 },
 };
 
-/// The slice of `docs/design/vulkan-backend.md` that clears each entry. A test that makes a shader module also waits for slice b's
-/// `CreateShaderModule`, whichever slice its other needs belong to (the emitter's SPIR-V and reflection exist since 01M6VW9K9); the
-/// `_shader` ones are tests of earlier slices that do.
-const slice_b = "slice b: shader modules, bind groups and compute";
-const slice_c2 = "slice c2: render pipelines and draws (and slice b's shader modules)";
-const slice_c3 = "slice c3: depth, stencil and MSAA (and slice b's shader modules)";
-const slice_c4 = "slice c4: sampling, storage textures, formats and acid (and slice b's shader modules)";
+/// The slice of `docs/design/vulkan-backend.md` that clears each entry. Shader modules, bind groups and compute exist since slice b,
+/// so what a test waits for is its own slice (render pipelines, c2, are the next missing piece of most of them).
+const slice_c2 = "slice c2: render pipelines and draws";
+const slice_c3 = "slice c3: depth, stencil and MSAA";
+const slice_c4 = "slice c4: sampling, storage textures, formats and acid";
 const slice_c5 = "slice c5: query sets and timestamps";
-const slice_c5_shader = "slice c5: query sets and timestamps (and slice b's shader modules)";
 
 test "find returns the entry of a listed name only" {
     const list = [_]Entry{ .{ .name = "a", .reason = "r1" }, .{ .name = "b", .reason = "r2" } };

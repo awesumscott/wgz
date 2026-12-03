@@ -162,7 +162,8 @@ pub fn submitProblem(dev: *const Device, cbs: []const *CommandBuffer) ?events.Me
             .begin_render_pass => |pass| for (pass.colors) |att| {
                 if (att.view.stateProblem()) |m| return .print("a render pass uses a texture view, but {s}", .{m});
             },
-            .end_render_pass => {},
+            .end_render_pass, .begin_compute_pass, .set_compute_pipeline, .dispatch => {},
+            .set_bind_group => |g| if (g.group.useProblem()) |m| return m,
         };
     }
     return null;

@@ -1,0 +1,313 @@
+//! Shader modules from SPIR-V words and the reflection chained after them (`docs/design/vulkan-backend.md`, "Shaders"; the ABI is
+//! `shader_abi.zig`). The port never sees WGSL: shaders are compiled at build time. A module copies the reflection, so the
+//! descriptor's memory is the caller's again when the call returns, and reads the capabilities the words declare so that a
+//! pipeline can refuse a device that lacks the feature one needs.
+//!
+//! A module with no entry point is valid, but SPIR-V without an entry point is not valid Vulkan (`Linkage` is forbidden), so
+//! such a module has no `VkShaderModule`; any pipeline naming an entry point of it fails because it has none.
+const std = @import("std");
+const c = @import("c");
+const abi = @import("shader_abi");
+const vk = @import("vk.zig");
+const object = @import("object.zig");
+const events = @import("events.zig");
+const adapter_mod = @import("adapter.zig");
+const device_mod = @import("device.zig");
+
+const Allocator = std.mem.Allocator;
+const vc = vk.c;
+const Device = device_mod.Device;
+
+/// The first word of every SPIR-V module.
+const spirv_magic: u32 = 0x07230203;
+/// Words before the first instruction.
+const header_words = 5;
+const op_capability: u32 = 17;
+const capability_sample_rate_shading: u32 = 35;
+const capability_storage_image_extended_formats: u32 = 49;
+const capability_storage_image_write_without_format: u32 = 56;
+
+/// What a module's capabilities ask of the device beyond what every device has.
+pub const Needs = struct {
+    extended_formats: bool = false,
+    write_without_format: bool = false,
+    sample_rate_shading: bool = false,
+
+    /// The name of the first needed feature `have` lacks, or null.
+    pub fn missing(self: Needs, have: adapter_mod.Features) ?[]const u8 {
+        if (self.extended_formats and !have.shader_storage_image_extended_formats) return "shaderStorageImageExtendedFormats";
+        if (self.write_without_format and !have.shader_storage_image_write_without_format) return "shaderStorageImageWriteWithoutFormat";
+        if (self.sample_rate_shading and !have.sample_rate_shading) return "sampleRateShading";
+        return null;
+    }
+};
+
+/// The capabilities `words` (a module that passed `sourceFrom`) declare: its `OpCapability` instructions, which come first.
+pub fn needsOf(words: []const u32) Needs {
+    var n: Needs = .{};
+    var at: usize = header_words;
+    while (at < words.len) {
+        const op = words[at] & 0xFFFF;
+        const len = words[at] >> 16;
+        if (op != op_capability or len < 2 or at + len > words.len) break;
+        switch (words[at + 1]) {
+            capability_sample_rate_shading => n.sample_rate_shading = true,
+            capability_storage_image_extended_formats => n.extended_formats = true,
+            capability_storage_image_write_without_format => n.write_without_format = true,
+            else => {},
+        }
+        at += len;
+    }
+    return n;
+}
+
+/// What a descriptor's chain holds.
+pub const Source = union(enum) {
+    ok: struct { words: []const u32, reflection: *const abi.WgzShaderReflection },
+    bad: events.Message,
+};
+
+/// The SPIR-V and reflection of a descriptor, or why it has none. WGSL is not accepted: the port reports it as such.
+pub fn sourceFrom(desc: *const c.WGPUShaderModuleDescriptor) Source {
+    var spirv: ?*const c.WGPUShaderSourceSPIRV = null;
+    var reflection: ?*const abi.WgzShaderReflection = null;
+    var node: ?*const c.WGPUChainedStruct = desc.nextInChain;
+    while (node) |n| : (node = n.next) {
+        switch (n.sType) {
+            c.WGPUSType_ShaderSourceWGSL => return .{ .bad = .init("WGSL is not accepted by the port; shaders are compiled at build time") },
+            c.WGPUSType_ShaderSourceSPIRV => spirv = @ptrCast(@alignCast(n)),
+            abi.s_type_reflection => reflection = @ptrCast(@alignCast(n)),
+            else => {},
+        }
+    }
+    const src = spirv orelse return .{ .bad = .init("the descriptor has no SPIR-V source") };
+    const refl = reflection orelse return .{ .bad = .init("the SPIR-V source has no reflection chained after it (shaders come from the build's shader step)") };
+    if (refl.version != abi.abi_version) return .{ .bad = .print("the reflection has version {d}; the port reads version {d}", .{ refl.version, abi.abi_version }) };
+    if (src.codeSize < header_words or src.code == null) return .{ .bad = .init("the SPIR-V source is shorter than a SPIR-V header") };
+    const words = src.code[0..src.codeSize];
+    if (words[0] != spirv_magic) return .{ .bad = .init("the source is not SPIR-V (wrong magic number)") };
+    return .{ .ok = .{ .words = words, .reflection = refl } };
+}
+
+/// `WGPU_STRLEN`: a string view of this length is null-terminated.
+const string_length = std.math.maxInt(usize);
+
+/// The text of a string view: null data is the empty name, and `WGPU_STRLEN` means null-terminated.
+pub fn viewText(v: c.WGPUStringView) []const u8 {
+    const data = v.data orelse return "";
+    return if (v.length == string_length) std.mem.span(data) else data[0..v.length];
+}
+
+/// One entry point of a module, with its reflection copied.
+pub const EntryPoint = struct {
+    name: [:0]const u8,
+    /// One `WGPUShaderStage` bit.
+    stage: u64,
+    workgroup_size: [3]u32,
+    resources: []const abi.WgzResource,
+    inputs: []const abi.WgzIo,
+    outputs: []const abi.WgzIo,
+};
+
+/// What looking up an entry point gave.
+pub const Lookup = union(enum) { ok: *const EntryPoint, bad: events.Message };
+
+/// A shader module.
+pub const ShaderModule = struct {
+    object: object.Object,
+    device: *Device,
+    /// Holds the entry points and everything they point to.
+    arena: std.heap.ArenaAllocator,
+    entries: []const EntryPoint = &.{},
+    needs: Needs = .{},
+    /// Null for a module without entry points.
+    handle: vc.VkShaderModule = null,
+
+    pub const kind: object.Kind = .shader_module;
+
+    /// A module for `desc`: valid, or invalid after reporting why. Only failing to allocate the struct itself fails.
+    pub fn create(dev: *Device, desc: *const c.WGPUShaderModuleDescriptor) Allocator.Error!*ShaderModule {
+        const self = try dev.gpa().create(ShaderModule);
+        self.* = .{ .object = .init(.shader_module), .device = dev, .arena = .init(dev.gpa()) };
+        object.retain(dev);
+        self.build(desc) catch |e| {
+            self.object.setState(.invalid);
+            if (e == error.OutOfMemory) dev.fail(.out_of_memory, "wgpuDeviceCreateShaderModule", "out of memory", .{});
+        };
+        return self;
+    }
+
+    fn build(self: *ShaderModule, desc: *const c.WGPUShaderModuleDescriptor) !void {
+        const dev = self.device;
+        if (dev.isLost()) return error.Lost;
+        const src = switch (sourceFrom(desc)) {
+            .ok => |s| s,
+            .bad => |m| {
+                dev.fail(.validation, "wgpuDeviceCreateShaderModule", "{s}", .{m.text()});
+                return error.Invalid;
+            },
+        };
+        const a = self.arena.allocator();
+        const refl = src.reflection;
+        const list = try a.alloc(EntryPoint, refl.entry_point_count);
+        for (refl.entry_points[0..refl.entry_point_count], list) |*e, *out| {
+            out.* = .{
+                .name = try a.dupeSentinel(u8, viewText(e.name), 0),
+                .stage = e.stage,
+                .workgroup_size = e.workgroup_size,
+                .resources = try a.dupe(abi.WgzResource, e.resources[0..e.resource_count]),
+                .inputs = try a.dupe(abi.WgzIo, e.inputs[0..e.input_count]),
+                .outputs = try a.dupe(abi.WgzIo, e.outputs[0..e.output_count]),
+            };
+        }
+        self.entries = list;
+        self.needs = needsOf(src.words);
+        if (list.len == 0) return;
+        const info: vc.VkShaderModuleCreateInfo = .{
+            .sType = vc.VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+            .codeSize = src.words.len * 4,
+            .pCode = src.words.ptr,
+        };
+        vk.call(dev.fns.vkCreateShaderModule, .{ dev.handle, &info, null, &self.handle }) catch |e| {
+            dev.failCreation("wgpuDeviceCreateShaderModule", "shader module", e);
+            return e;
+        };
+    }
+
+    /// Frees the module.
+    pub fn destroy(self: *ShaderModule) void {
+        const dev = self.device;
+        if (self.handle != null) dev.fns.vkDestroyShaderModule.?(dev.handle, self.handle, null);
+        self.arena.deinit();
+        self.object.poison();
+        dev.gpa().destroy(self);
+        object.release(dev);
+    }
+
+    /// Why a call cannot use this module because of its state, or null.
+    pub fn stateProblem(self: *const ShaderModule) ?[]const u8 {
+        return if (self.object.state() == .valid) null else "the shader module is invalid";
+    }
+
+    /// The entry point `name` of stage `stage`. An empty name picks the only entry point of that stage.
+    pub fn lookup(self: *const ShaderModule, name: []const u8, stage: u64) Lookup {
+        if (name.len == 0) {
+            var found: ?*const EntryPoint = null;
+            for (self.entries) |*e| {
+                if (e.stage != stage) continue;
+                if (found != null) return .{ .bad = .init("no entry point name was given and the module has several of this stage") };
+                found = e;
+            }
+            return if (found) |e| .{ .ok = e } else .{ .bad = .init("the module has no entry point of this stage") };
+        }
+        for (self.entries) |*e| {
+            if (!std.mem.eql(u8, e.name, name)) continue;
+            if (e.stage != stage) return .{ .bad = .print("the entry point {s} is not of the stage the pipeline needs", .{name}) };
+            return .{ .ok = e };
+        }
+        return .{ .bad = .print("the module has no entry point {s}", .{name}) };
+    }
+};
+
+// ---------------------------------------------------------------- tests
+
+const testing = std.testing;
+
+fn instr(op: u32, len: u32) u32 {
+    return (len << 16) | op;
+}
+
+test "needsOf reads the capabilities and stops at the first other instruction" {
+    const words = [_]u32{ spirv_magic, 0x10300, 0, 10, 0, instr(17, 2), 1, instr(17, 2), 35, instr(17, 2), 49, instr(17, 2), 56, instr(14, 3), 0, 1, instr(17, 2), 5379 };
+    const n = needsOf(&words);
+    try testing.expect(n.extended_formats and n.write_without_format and n.sample_rate_shading);
+    // capabilities after the memory model do not count
+    const late = [_]u32{ spirv_magic, 0x10300, 0, 10, 0, instr(17, 2), 1, instr(14, 3), 0, 1, instr(17, 2), 35 };
+    try testing.expect(!needsOf(&late).sample_rate_shading);
+    // a truncated or empty list is none
+    try testing.expectEqual(Needs{}, needsOf(words[0..5]));
+    try testing.expectEqual(Needs{}, needsOf(&[_]u32{ spirv_magic, 0, 0, 0, 0, instr(17, 2) }));
+    try testing.expectEqual(Needs{}, needsOf(&[_]u32{ spirv_magic, 0, 0, 0, 0, instr(17, 1), 35 }));
+}
+
+test "needs name the first feature a device lacks" {
+    const all: Needs = .{ .extended_formats = true, .write_without_format = true, .sample_rate_shading = true };
+    var have: adapter_mod.Features = .{ .shader_storage_image_extended_formats = true, .shader_storage_image_write_without_format = true, .sample_rate_shading = true };
+    try testing.expect(all.missing(have) == null);
+    have.sample_rate_shading = false;
+    try testing.expectEqualStrings("sampleRateShading", all.missing(have).?);
+    try testing.expect((Needs{}).missing(.{}) == null);
+    have.shader_storage_image_write_without_format = false;
+    try testing.expectEqualStrings("shaderStorageImageWriteWithoutFormat", all.missing(have).?);
+    have.shader_storage_image_extended_formats = false;
+    try testing.expectEqualStrings("shaderStorageImageExtendedFormats", all.missing(have).?);
+}
+
+test "a string view is its length, or null-terminated when it says so, or empty without data" {
+    try testing.expectEqualStrings("abc", viewText(.{ .data = "abcdef", .length = 3 }));
+    try testing.expectEqualStrings("abc", viewText(.{ .data = "abc", .length = string_length }));
+    try testing.expectEqualStrings("", viewText(.{ .data = null, .length = 0 }));
+    try testing.expectEqualStrings("", viewText(.{ .data = null, .length = string_length }));
+}
+
+const no_entries: [0]abi.WgzEntryPoint = .{};
+
+fn reflectionWith(version: u32) abi.WgzShaderReflection {
+    return .{ .chain = .{ .next = null, .sType = abi.s_type_reflection }, .version = version, .entry_point_count = 0, .entry_points = &no_entries };
+}
+
+test "a descriptor needs SPIR-V and reflection of this version, and says so when it has WGSL" {
+    const words = [_]u32{ spirv_magic, 0, 0, 0, 0 };
+    var refl = reflectionWith(abi.abi_version);
+    var spirv: c.WGPUShaderSourceSPIRV = .{ .chain = .{ .next = &refl.chain, .sType = c.WGPUSType_ShaderSourceSPIRV }, .codeSize = words.len, .code = &words };
+    var desc: c.WGPUShaderModuleDescriptor = .{ .nextInChain = &spirv.chain };
+    try testing.expectEqual(@as(usize, 5), sourceFrom(&desc).ok.words.len);
+    refl.version = 2;
+    try testing.expectEqualStrings("the reflection has version 2; the port reads version 1", sourceFrom(&desc).bad.text());
+    refl.version = abi.abi_version;
+    spirv.chain.next = null;
+    try testing.expect(std.mem.indexOf(u8, sourceFrom(&desc).bad.text(), "no reflection") != null);
+    desc.nextInChain = null;
+    try testing.expectEqualStrings("the descriptor has no SPIR-V source", sourceFrom(&desc).bad.text());
+    var wgsl: c.WGPUShaderSourceWGSL = .{ .chain = .{ .next = null, .sType = c.WGPUSType_ShaderSourceWGSL }, .code = .{ .data = "fn f() {}", .length = 9 } };
+    desc.nextInChain = &wgsl.chain;
+    try testing.expectEqualStrings("WGSL is not accepted by the port; shaders are compiled at build time", sourceFrom(&desc).bad.text());
+    // a chain with an unknown struct first still finds the SPIR-V
+    var other: c.WGPUChainedStruct = .{ .next = &spirv.chain, .sType = 0x7777 };
+    spirv.chain.next = &refl.chain;
+    desc.nextInChain = &other;
+    try testing.expect(sourceFrom(&desc) == .ok);
+}
+
+test "SPIR-V that is too short or has the wrong magic is refused" {
+    var words = [_]u32{ spirv_magic, 0, 0, 0, 0 };
+    const refl = reflectionWith(abi.abi_version);
+    var spirv: c.WGPUShaderSourceSPIRV = .{ .chain = .{ .next = @constCast(&refl.chain), .sType = c.WGPUSType_ShaderSourceSPIRV }, .codeSize = 4, .code = &words };
+    const desc: c.WGPUShaderModuleDescriptor = .{ .nextInChain = &spirv.chain };
+    try testing.expect(std.mem.indexOf(u8, sourceFrom(&desc).bad.text(), "shorter than") != null);
+    spirv.codeSize = 5;
+    spirv.code = null;
+    try testing.expect(std.mem.indexOf(u8, sourceFrom(&desc).bad.text(), "shorter than") != null);
+    spirv.code = &words;
+    words[0] = 0x12345678;
+    try testing.expect(std.mem.indexOf(u8, sourceFrom(&desc).bad.text(), "wrong magic") != null);
+}
+
+fn entryOf(name: [:0]const u8, stage: u64) EntryPoint {
+    return .{ .name = name, .stage = stage, .workgroup_size = .{ 0, 0, 0 }, .resources = &.{}, .inputs = &.{}, .outputs = &.{} };
+}
+
+test "an entry point is found by name and stage, or as the only one of its stage when unnamed" {
+    var list = [_]EntryPoint{ entryOf("vs", c.WGPUShaderStage_Vertex), entryOf("fs", c.WGPUShaderStage_Fragment), entryOf("main", c.WGPUShaderStage_Compute) };
+    var m: ShaderModule = .{ .object = .init(.shader_module), .device = undefined, .arena = undefined, .entries = &list };
+    try testing.expectEqualStrings("fs", m.lookup("fs", c.WGPUShaderStage_Fragment).ok.name);
+    try testing.expectEqualStrings("main", m.lookup("", c.WGPUShaderStage_Compute).ok.name);
+    try testing.expectEqualStrings("the module has no entry point nope", m.lookup("nope", c.WGPUShaderStage_Compute).bad.text());
+    try testing.expectEqualStrings("the entry point vs is not of the stage the pipeline needs", m.lookup("vs", c.WGPUShaderStage_Compute).bad.text());
+    var two = [_]EntryPoint{ entryOf("a", c.WGPUShaderStage_Compute), entryOf("b", c.WGPUShaderStage_Compute) };
+    m.entries = &two;
+    try testing.expect(std.mem.indexOf(u8, m.lookup("", c.WGPUShaderStage_Compute).bad.text(), "several") != null);
+    try testing.expectEqualStrings("the module has no entry point of this stage", m.lookup("", c.WGPUShaderStage_Vertex).bad.text());
+    m.entries = &.{};
+    try testing.expect(m.lookup("main", c.WGPUShaderStage_Compute) == .bad);
+}

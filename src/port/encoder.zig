@@ -13,6 +13,9 @@ const format = @import("format.zig");
 const device_mod = @import("device.zig");
 const buffer_mod = @import("buffer.zig");
 const texture_mod = @import("texture.zig");
+const layout_mod = @import("layout.zig");
+const bind_group_mod = @import("bind_group.zig");
+const pipeline_mod = @import("pipeline.zig");
 
 const Allocator = std.mem.Allocator;
 const Device = device_mod.Device;
@@ -22,6 +25,8 @@ const TextureView = texture_mod.TextureView;
 const Ref = device_mod.Ref;
 const Triple = texture_mod.Triple;
 const TexelRegion = texture_mod.TexelRegion;
+const BindGroup = bind_group_mod.BindGroup;
+const ComputePipeline = pipeline_mod.ComputePipeline;
 
 /// A color attachment of a render pass, as recorded.
 pub const ColorAttachment = struct {
@@ -59,6 +64,11 @@ pub const Command = union(enum) {
     copy_texture_to_texture: struct { src: *Texture, src_region: TexelRegion, dst: *Texture, dst_region: TexelRegion, extent: Triple },
     begin_render_pass: RenderPass,
     end_render_pass,
+    /// Starts a compute pass: nothing is bound yet.
+    begin_compute_pass,
+    set_compute_pipeline: *ComputePipeline,
+    set_bind_group: struct { index: u32, group: *BindGroup },
+    dispatch: struct { x: u32, y: u32, z: u32 },
 };
 
 /// What stopped an encoder.
@@ -203,6 +213,8 @@ pub const CommandEncoder = struct {
     finished: bool = false,
     /// Whether a render pass is open (it holds the encoder's lock).
     pass_open: bool = false,
+    /// What the open pass is (for messages): `render` or `compute`.
+    pass_name: []const u8 = "render",
 
     pub const kind: object.Kind = .command_encoder;
 
@@ -237,7 +249,7 @@ pub const CommandEncoder = struct {
             return false;
         }
         if (self.pass_open and self.failure == null) {
-            self.stop(.validation, .print(op ++ ": the encoder is locked by a render pass that has not ended", .{}));
+            self.stop(.validation, .print(op ++ ": the encoder is locked by a {s} pass that has not ended", .{self.pass_name}));
             return false;
         }
         return self.failure == null;
@@ -354,6 +366,24 @@ pub const CommandEncoder = struct {
         }
         self.commands.appendAssumeCapacity(.{ .begin_render_pass = .{ .colors = colors, .width = width, .height = height } });
         self.pass_open = true;
+        self.pass_name = "render";
+        pass.recording = true;
+        return pass;
+    }
+
+    /// `wgpuCommandEncoderBeginComputePass`: a pass encoder that records into this encoder until it ends, with the same rules as
+    /// `beginRenderPass` for a pass that cannot start.
+    pub fn beginComputePass(self: *CommandEncoder, desc: ?*const c.WGPUComputePassDescriptor) Allocator.Error!*ComputePassEncoder {
+        const pass = try ComputePassEncoder.create(self);
+        if (!self.accepts("wgpuCommandEncoderBeginComputePass")) return pass;
+        if (desc) |d| if (d.timestampWrites != null) {
+            self.stop(.validation, .init("timestamp writes arrive with slice c5 of the port"));
+            return pass;
+        };
+        if (!self.reserve(0)) return pass;
+        self.commands.appendAssumeCapacity(.begin_compute_pass);
+        self.pass_open = true;
+        self.pass_name = "compute";
         pass.recording = true;
         return pass;
     }
@@ -367,7 +397,7 @@ pub const CommandEncoder = struct {
             return CommandBuffer.createInvalid(dev);
         }
         self.finished = true;
-        if (self.pass_open) self.stop(.validation, .init("a render pass has not ended"));
+        if (self.pass_open) self.stop(.validation, .print("a {s} pass has not ended", .{self.pass_name}));
         if (self.failure) |f| {
             dev.fail(f.kind, "wgpuCommandEncoderFinish", "{s}", .{f.message.text()});
             return CommandBuffer.createInvalid(dev);
@@ -422,6 +452,122 @@ pub const RenderPassEncoder = struct {
         const enc = self.encoder;
         if (self.recording and !self.ended) {
             enc.stop(.validation, .init("a render pass was released without ending"));
+            enc.pass_open = false;
+        }
+        self.object.poison();
+        enc.device.gpa().destroy(self);
+        object.release(enc);
+    }
+};
+
+/// Why the dispatch of `x` by `y` by `z` workgroups cannot be made with `pipeline` and the groups set so far, or null. A group the
+/// pipeline layout needs that is not set is always a problem (the set must exist to be bound); the rest is checked in validating builds.
+pub fn dispatchProblem(pipeline: *const ComputePipeline, groups: *const [layout_mod.max_groups]?*BindGroup, limits: *const c.WGPULimits, x: u32, y: u32, z: u32) ?events.Message {
+    const l = pipeline.layout.?;
+    var set: [layout_mod.max_groups]*const BindGroup = undefined;
+    for (l.groups, 0..) |g, i| {
+        const bg = groups[i] orelse return .print("bind group {d} is not set", .{i});
+        set[i] = bg;
+        if (errors.validation and !layout_mod.equivalent(bg.layout.?.entries, g.entries)) return .print("the layout of bind group {d} is not the one the pipeline layout has at that index", .{i});
+    }
+    if (!errors.validation) return null;
+    if (x > limits.maxComputeWorkgroupsPerDimension or y > limits.maxComputeWorkgroupsPerDimension or z > limits.maxComputeWorkgroupsPerDimension) {
+        return .print("{d}x{d}x{d} workgroups are above maxComputeWorkgroupsPerDimension {d} on an axis", .{ x, y, z, limits.maxComputeWorkgroupsPerDimension });
+    }
+    return bind_group_mod.scopeConflict(set[0..l.groups.len]);
+}
+
+/// A compute pass encoder. It records into its command encoder until `end`.
+pub const ComputePassEncoder = struct {
+    object: object.Object,
+    encoder: *CommandEncoder,
+    /// Whether the pass is the one holding the encoder's lock; a dead pass swallows everything.
+    recording: bool = false,
+    ended: bool = false,
+    /// What the pass has set so far (the encoder's references keep them alive).
+    pipeline: ?*ComputePipeline = null,
+    groups: [layout_mod.max_groups]?*BindGroup = @splat(null),
+
+    pub const kind: object.Kind = .compute_pass_encoder;
+
+    /// A pass encoder (one reference) holding a reference to `enc`.
+    pub fn create(enc: *CommandEncoder) Allocator.Error!*ComputePassEncoder {
+        const self = try enc.device.gpa().create(ComputePassEncoder);
+        self.* = .{ .object = .init(.compute_pass_encoder), .encoder = enc };
+        object.retain(enc);
+        return self;
+    }
+
+    /// Whether the pass takes the command `op`: a live one does, one that ended reports the misuse to the encoder, a dead one or
+    /// one whose encoder failed swallows it.
+    fn live(self: *ComputePassEncoder, comptime op: []const u8) bool {
+        const enc = self.encoder;
+        if (self.ended) {
+            enc.stop(.validation, .print(op ++ ": the pass has already ended", .{}));
+            return false;
+        }
+        return self.recording and enc.failure == null;
+    }
+
+    /// `wgpuComputePassEncoderSetPipeline`.
+    pub fn setPipeline(self: *ComputePassEncoder, p: *ComputePipeline) void {
+        const op = "wgpuComputePassEncoderSetPipeline";
+        if (!self.live(op)) return;
+        const enc = self.encoder;
+        if (p.stateProblem()) |m| return enc.stop(.validation, .print(op ++ ": {s}", .{m}));
+        if (p.device != enc.device) return enc.stop(.validation, .init(op ++ ": the pipeline belongs to another device than the encoder"));
+        if (!enc.reserve(1)) return;
+        enc.commands.appendAssumeCapacity(.{ .set_compute_pipeline = p });
+        object.retain(p);
+        enc.refs.appendAssumeCapacity(.{ .compute_pipeline = p });
+        self.pipeline = p;
+    }
+
+    /// `wgpuComputePassEncoderSetBindGroup`. Dynamic offsets are not supported yet.
+    pub fn setBindGroup(self: *ComputePassEncoder, index: u32, group: *BindGroup, offset_count: usize) void {
+        const op = "wgpuComputePassEncoderSetBindGroup";
+        if (!self.live(op)) return;
+        const enc = self.encoder;
+        if (index >= enc.device.limits.maxBindGroups) return enc.stop(.validation, .print(op ++ ": the group index {d} is not below maxBindGroups {d}", .{ index, enc.device.limits.maxBindGroups }));
+        if (group.stateProblem()) |m| return enc.stop(.validation, .print(op ++ ": {s}", .{m}));
+        if (group.device != enc.device) return enc.stop(.validation, .init(op ++ ": the bind group belongs to another device than the encoder"));
+        if (offset_count != 0) return enc.stop(.validation, .init(op ++ ": dynamic offsets are not supported by the port yet"));
+        if (!enc.reserve(1)) return;
+        enc.commands.appendAssumeCapacity(.{ .set_bind_group = .{ .index = index, .group = group } });
+        object.retain(group);
+        enc.refs.appendAssumeCapacity(.{ .bind_group = group });
+        self.groups[index] = group;
+    }
+
+    /// `wgpuComputePassEncoderDispatchWorkgroups`. A dispatch of no workgroups is valid and records nothing.
+    pub fn dispatch(self: *ComputePassEncoder, x: u32, y: u32, z: u32) void {
+        const op = "wgpuComputePassEncoderDispatchWorkgroups";
+        if (!self.live(op)) return;
+        const enc = self.encoder;
+        const p = self.pipeline orelse return enc.stop(.validation, .init(op ++ ": no pipeline is set"));
+        if (dispatchProblem(p, &self.groups, &enc.device.limits, x, y, z)) |m| return enc.stop(.validation, .print(op ++ ": {s}", .{m.text()}));
+        if (x == 0 or y == 0 or z == 0) return;
+        if (!enc.reserve(0)) return;
+        enc.commands.appendAssumeCapacity(.{ .dispatch = .{ .x = x, .y = y, .z = z } });
+    }
+
+    /// `wgpuComputePassEncoderEnd`: closes the pass and unlocks the encoder.
+    pub fn end(self: *ComputePassEncoder) void {
+        const enc = self.encoder;
+        if (self.ended) {
+            enc.stop(.validation, .init("wgpuComputePassEncoderEnd: the pass has already ended"));
+            return;
+        }
+        self.ended = true;
+        if (!self.recording) return;
+        enc.pass_open = false;
+    }
+
+    /// Frees the pass; one that never ended leaves its encoder failed.
+    pub fn destroy(self: *ComputePassEncoder) void {
+        const enc = self.encoder;
+        if (self.recording and !self.ended) {
+            enc.stop(.validation, .init("a compute pass was released without ending"));
             enc.pass_open = false;
         }
         self.object.poison();

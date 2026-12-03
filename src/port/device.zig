@@ -23,6 +23,8 @@ const adapter_mod = @import("adapter.zig");
 const buffer_mod = @import("buffer.zig");
 const texture_mod = @import("texture.zig");
 const translate = @import("translate.zig");
+const bind_group_mod = @import("bind_group.zig");
+const pipeline_mod = @import("pipeline.zig");
 const surface_mod = @import("surface.zig");
 const Instance = @import("instance.zig").Instance;
 
@@ -32,6 +34,8 @@ const Adapter = adapter_mod.Adapter;
 const Buffer = buffer_mod.Buffer;
 const Texture = texture_mod.Texture;
 const TextureView = texture_mod.TextureView;
+const BindGroup = bind_group_mod.BindGroup;
+const ComputePipeline = pipeline_mod.ComputePipeline;
 
 /// How long `poll(true)` waits for a submission before it calls the device hung and lost, in milliseconds.
 pub const default_hang_timeout_ms: u32 = 10_000;
@@ -47,6 +51,8 @@ pub const Ref = union(enum) {
     buffer: *Buffer,
     texture: *Texture,
     view: *TextureView,
+    bind_group: *BindGroup,
+    compute_pipeline: *ComputePipeline,
 
     /// Drops the reference. Never call with the device mutex held.
     pub fn release(self: Ref) void {
@@ -54,6 +60,8 @@ pub const Ref = union(enum) {
             .buffer => |b| object.release(b),
             .texture => |t| object.release(t),
             .view => |v| object.release(v),
+            .bind_group => |g| object.release(g),
+            .compute_pipeline => |p| object.release(p),
         }
     }
 };
@@ -165,6 +173,8 @@ pub const Device = struct {
     wait_infos: std.ArrayList(vc.VkSemaphoreSubmitInfo) = .empty,
     /// A wait could not be noted (out of memory while recording, where nothing can unwind): the next submission fails.
     waits_failed: bool = false,
+    /// The descriptor pools bind groups take their sets from.
+    pools: bind_group_mod.Pools = .{},
 
     pub const kind: object.Kind = .device;
 
@@ -257,6 +267,7 @@ pub const Device = struct {
         self.wait_infos.deinit(allocator);
         self.free_cmds.deinit(allocator);
         self.memory.deinit();
+        self.pools.deinit(self);
         self.fns.vkDestroyCommandPool.?(self.handle, self.cmd_pool, null);
         self.fns.vkDestroySemaphore.?(self.handle, self.timeline, null);
         self.fns.vkDestroyDevice.?(self.handle, null);
@@ -319,6 +330,20 @@ pub const Device = struct {
     /// Reports an uncaptured error from the call `op`, synchronously (nothing once the device is lost).
     pub fn fail(self: *Device, kind_: errors.Kind, comptime op: []const u8, comptime fmt: []const u8, args: anytype) void {
         self.sink.fail(object.handleOf(c.WGPUDevice, self), kind_, op, fmt, args);
+    }
+
+    /// Reports that creating the Vulkan object `what` for the call `op` failed with `e`: a lost GPU loses the device, anything else is
+    /// an out-of-memory error of the call. Caller holds no lock; the object it was making is then invalid.
+    pub fn failCreation(self: *Device, comptime op: []const u8, comptime what: []const u8, e: anyerror) void {
+        if (e == error.DeviceLost) {
+            var lost: ?events.Entry = null;
+            self.mutex.lock();
+            self.loseOnError("creating a " ++ what, e, &lost);
+            self.mutex.unlock();
+            if (lost) |entry| self.instance().deliver(entry, self.lostMode());
+            return;
+        }
+        self.fail(.out_of_memory, op, "cannot create the " ++ what ++ ": {t}", .{e});
     }
 
     // ------------------------------------------------------------ loss
@@ -852,11 +877,16 @@ fn createVkDevice(live: *const @import("instance.zig").Live, adapter: *const Ada
         .synchronization2 = vc.VK_TRUE,
         .dynamicRendering = vc.VK_TRUE,
         .maintenance4 = vc.VK_TRUE,
+        // Vulkan 1.3 requires all three; the SPIR-V from the WGSL front end relies on them (`spirv-emitter.md`).
+        .robustImageAccess = vc.VK_TRUE,
+        .shaderDemoteToHelperInvocation = vc.VK_TRUE,
+        .shaderZeroInitializeWorkgroupMemory = vc.VK_TRUE,
     };
     var v12: vc.VkPhysicalDeviceVulkan12Features = .{
         .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
         .pNext = &v13,
         .timelineSemaphore = vc.VK_TRUE,
+        .uniformBufferStandardLayout = vc.VK_TRUE,
     };
     var features: vc.VkPhysicalDeviceFeatures2 = .{
         .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
@@ -866,7 +896,11 @@ fn createVkDevice(live: *const @import("instance.zig").Live, adapter: *const Ada
             .fragmentStoresAndAtomics = vc.VK_TRUE,
             .fullDrawIndexUint32 = vc.VK_TRUE,
             .depthBiasClamp = vc.VK_TRUE,
+            .robustBufferAccess = vc.VK_TRUE,
             .samplerAnisotropy = @intFromBool(f.sampler_anisotropy),
+            .shaderStorageImageExtendedFormats = @intFromBool(f.shader_storage_image_extended_formats),
+            .shaderStorageImageWriteWithoutFormat = @intFromBool(f.shader_storage_image_write_without_format),
+            .sampleRateShading = @intFromBool(f.sample_rate_shading),
         },
     };
     const priority: f32 = 1.0;

@@ -8,6 +8,9 @@ const encoder = @import("encoder.zig");
 const device_mod = @import("device.zig");
 const buffer_mod = @import("buffer.zig");
 const texture_mod = @import("texture.zig");
+const layout_mod = @import("layout.zig");
+const bind_group_mod = @import("bind_group.zig");
+const pipeline_mod = @import("pipeline.zig");
 
 const vc = vk.c;
 const Device = device_mod.Device;
@@ -223,11 +226,63 @@ fn imageOffset(region: texture_mod.TexelRegion, tex: *const Texture) vc.VkOffset
     return .{ .x = @intCast(region.origin.x), .y = @intCast(region.origin.y), .z = if (is_3d) @intCast(region.origin.z) else 0 };
 }
 
+/// What the compute pass being recorded has set, and what Vulkan has bound for it so far.
+const ComputeState = struct {
+    pipeline: ?*pipeline_mod.ComputePipeline = null,
+    groups: [layout_mod.max_groups]?*bind_group_mod.BindGroup = @splat(null),
+    bound_pipeline: vc.VkPipeline = null,
+    bound_layout: vc.VkPipelineLayout = null,
+    bound_sets: [layout_mod.max_groups]vc.VkDescriptorSet = @splat(null),
+};
+
+/// The barrier that does what both `a` and `b` do.
+fn mergeBarrier(a: ?state.Barrier, b: state.Barrier) state.Barrier {
+    const x = a orelse return b;
+    return .{
+        .src_stage = x.src_stage | b.src_stage,
+        .src_access = x.src_access | b.src_access,
+        .dst_stage = x.dst_stage | b.dst_stage,
+        .dst_access = x.dst_access | b.dst_access,
+    };
+}
+
+/// Records one dispatch: the barriers of every buffer the groups bind (one scope, folded into one barrier), the pipeline and the
+/// descriptor sets that changed since the last dispatch, then the dispatch itself.
+fn dispatchCompute(dev: *Device, cmd: vc.VkCommandBuffer, st: *ComputeState, count: [3]u32, serial: u64) void {
+    const p = st.pipeline.?;
+    const l = p.layout.?;
+    var merged: ?state.Barrier = null;
+    for (l.groups, 0..) |_, i| for (st.groups[i].?.bound) |b| {
+        const usage = b.compute orelse continue;
+        if (b.buffer.tracker.use(usage)) |barrier| merged = mergeBarrier(merged, barrier);
+        b.buffer.last_use_serial = serial;
+    };
+    var batch: state.Batch(1) = .{};
+    batch.add(merged);
+    emit(dev, cmd, &batch);
+    if (st.bound_pipeline != p.handle) {
+        dev.fns.vkCmdBindPipeline.?(cmd, vc.VK_PIPELINE_BIND_POINT_COMPUTE, p.handle);
+        st.bound_pipeline = p.handle;
+    }
+    if (st.bound_layout != l.handle) {
+        st.bound_layout = l.handle;
+        st.bound_sets = @splat(null);
+    }
+    for (l.groups, 0..) |_, i| {
+        const set = st.groups[i].?.set;
+        if (st.bound_sets[i] == set) continue;
+        dev.fns.vkCmdBindDescriptorSets.?(cmd, vc.VK_PIPELINE_BIND_POINT_COMPUTE, l.handle, @intCast(i), 1, &set, 0, null);
+        st.bound_sets[i] = set;
+    }
+    dev.fns.vkCmdDispatch.?(cmd, count[0], count[1], count[2]);
+}
+
 /// Records every command of `cbs` into `cmd`, tracking the state of the buffers and textures they use and stamping them with
 /// `serial`. Returns whether a buffer the CPU may map to read was written (the caller then ends the buffer with a `hostBarrier`).
 pub fn record(dev: *Device, cmd: vc.VkCommandBuffer, cbs: []const *encoder.CommandBuffer, serial: u64) bool {
     var host_visible_write = false;
     for (cbs) |cb| {
+        var compute: ComputeState = .{};
         for (cb.commands) |*command| switch (command.*) {
             .copy_buffer => |copy| {
                 var batch: state.Batch(2) = .{};
@@ -290,6 +345,10 @@ pub fn record(dev: *Device, cmd: vc.VkCommandBuffer, cbs: []const *encoder.Comma
             },
             .begin_render_pass => |*pass| beginPass(dev, cmd, pass, serial),
             .end_render_pass => endPass(dev, cmd),
+            .begin_compute_pass => compute = .{},
+            .set_compute_pipeline => |p| compute.pipeline = p,
+            .set_bind_group => |g| compute.groups[g.index] = g.group,
+            .dispatch => |d| dispatchCompute(dev, cmd, &compute, .{ d.x, d.y, d.z }, serial),
         };
     }
     return host_visible_write;
