@@ -26,7 +26,7 @@ Standing category: build-side scripts, checks and dev steps that serve wgz's own
 
   </details>
 
-- [ ] `01M8XV9CY` Flaky under load: gpu timer test 'per-pass intervals arrive nonzero and plausible a frame or two late' fails TestUnexpectedResult under kcov #tooling
+- [s] `01M8XV9CY` Flaky under load: gpu timer test 'per-pass intervals arrive nonzero and plausible a frame or two late' fails TestUnexpectedResult under kcov #tooling
 
   <details><summary>Seen 2026-12-03, three coverage --update runs on main (after the…</summary>
 
