@@ -109,3 +109,4 @@
 {"op":"setState","id":"01M6VW9K9B6PPNQ09081BH6GRQ","state":"submitted","ts":1796301836711}
 {"op":"setState","id":"01M8XF4G5HFZYXSX83JHRCJ3EP","state":"leased","holder":"x1-sonnet","ts":1796293643753}
 {"op":"setState","id":"01M8XF4G5HFZYXSX83JHRCJ3EP","state":"submitted","ts":1796302919786}
+{"op":"setState","id":"01M8XF4TDAWA313FWXMEBPZ2E8","state":"leased","holder":"x2","ts":1796303072825}
