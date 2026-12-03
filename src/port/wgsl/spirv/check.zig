@@ -565,14 +565,8 @@ test "blocks end in one terminator, branches name labels of their function, cond
         .{ .body = &.{&.{op(.Return)}}, .says = "OpReturn outside a block" },
     };
     for (cases) |c| {
-        const why = (try bare(a, try std.mem.concat(a, []const u32, &.{ &decls, c.body }))) orelse {
-            std.debug.print("no complaint, expected: {s}\n", .{c.says});
-            return error.TestUnexpectedResult;
-        };
-        testing.expect(std.mem.indexOf(u8, why, c.says) != null) catch |e| {
-            std.debug.print("said: {s}\nexpected: {s}\n", .{ why, c.says });
-            return e;
-        };
+        const why = (try bare(a, try std.mem.concat(a, []const u32, &.{ &decls, c.body }))) orelse return error.TestUnexpectedResult;
+        try testing.expect(std.mem.indexOf(u8, why, c.says) != null);
     }
 }
 
