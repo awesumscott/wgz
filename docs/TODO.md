@@ -18,7 +18,18 @@ Standing category: build-side scripts, checks and dev steps that serve wgz's own
 </details>
 
 
-*(no open members under this arc)*
+- [ ] `01M8WWA6N` Bump the Zig pin 0.17.0 -> 0.17.1 (0.17.0 carries the soft-float compiler-rt bug #37006; prism, workbench and Enix target 0.17.1) #tooling
+
+  <details><summary>Zig 0.17.1 shipped 2026-11-02. Never stay on 0.17.0: it is the release…</summary>
+
+  Zig 0.17.1 shipped 2026-11-02. Never stay on 0.17.0: it is the release with #37006. The `~/.local/bin/zig` wrapper treats `minimum_zig_version` as an exact version, so the whole ecosystem should share one 0.17.1 toolchain. prism (01M8R43NS) is moving 0.16 → 0.17.1 so it can depend on wgz. A wgz dependency already builds under prism's 0.17.1, so this does not block prism, but wgz's own builds stay on 0.17.0 until this lands.
+
+  Procedure: the zig-upgrade-0.16-to-0.17 skill's "Point-release bump" section (side-by-side install, std diff, fixed-issue list, pin sites, retire fixed workarounds, full gate). Linux toolchain installed: `~/opt/zig-x86_64-linux-0.17.1/zig`. Windows needs `C:\tools\zig-x86_64-windows-0.17.1`.
+
+  Pin sites: build.zig.zon `minimum_zig_version`, CLAUDE.md:14 (Linux and Windows paths), README.md:16. Also recheck the translate-c dependency (`ref=zig-0.17.x` hash) against 0.17.1. Done when every gate leg is green on 0.17.1 on Linux and Windows.
+
+  </details>
+
 
 ## A2 support  (01M647Q7Y)
 
