@@ -269,7 +269,7 @@ Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled in prism 
 
   </details>
 
-- [ ] `01M8XMC4W` HostWindow: a close request event, with destruction left to the host (today WM_CLOSE destroys the window and pump() returns false) #prism
+- [s] `01M8XMC4W` HostWindow: a close request event, with destruction left to the host (today WM_CLOSE destroys the window and pump() returns false) #prism
 
   <details><summary>src/surface_win32.zig WM_CLOSE handling destroys the window and pump()…</summary>
 
@@ -277,7 +277,7 @@ Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled in prism 
 
   </details>
 
-- [ ] `01M8XMC4WG` HostWindow: a blocking pump (wait for the next message; pump only peeks today) #prism
+- [s] `01M8XMC4WG` HostWindow: a blocking pump (wait for the next message; pump only peeks today) #prism
 
   <details><summary>Wanted, not required. Raised by prism's desktop-host design (prism…</summary>
 
