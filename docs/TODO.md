@@ -135,7 +135,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   Slice 4 of docs/design/spirv-emitter.md.
 
-- [ ] `01M6VW9FT` (seq 45) Emitter slice 5: textures (image types, format table, texture ops, capabilities) (docs/design/spirv-emitter.md#Slices)
+- [s] `01M6VW9FT` (seq 45) Emitter slice 5: textures (image types, format table, texture ops, capabilities) (docs/design/spirv-emitter.md#Slices)
 
   Slice 5 of docs/design/spirv-emitter.md.
 
