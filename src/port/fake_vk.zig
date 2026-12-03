@@ -511,6 +511,11 @@ const impl = struct {
         seen.wait_calls += 1;
         seen.wait_timeout_ns = timeout;
         seen.wait_value = info.*.pValues[0];
+        // No submission signals the largest value, so waiting for it can only time out.
+        if (info.*.pValues[0] == std.math.maxInt(u64)) {
+            syncExecute();
+            return vc.VK_TIMEOUT;
+        }
         // A wait that succeeds means the GPU got there.
         if (config.wait_result == vc.VK_SUCCESS) config.counter_value = @max(config.counter_value, info.*.pValues[0]);
         if (config.wait_result == vc.VK_ERROR_DEVICE_LOST) dead = true;

@@ -5,7 +5,9 @@
 //! A missing loader, a loader older than Vulkan 1.3 or a failed `vkCreateInstance` does not fail `wgpuCreateInstance`: the instance
 //! answers every `requestAdapter` with `Unavailable` and a message, so an exe on a machine without Vulkan still starts.
 const std = @import("std");
+const builtin = @import("builtin");
 const c = @import("c");
+const fault = @import("fault");
 const vk = @import("vk.zig");
 const object = @import("object.zig");
 const events = @import("events.zig");
@@ -266,10 +268,44 @@ pub const Instance = struct {
         return self;
     }
 
-    /// The allocator for this instance and everything under it.
+    /// The allocator for this instance and everything under it. Test builds route it through `fault.failHostAlloc`.
     pub fn allocator(self: *Instance) Allocator {
+        if (builtin.is_test) return .{ .ptr = self, .vtable = &faulty_vtable };
+        return self.backing();
+    }
+
+    /// The allocator under `allocator`'s fault seam.
+    fn backing(self: *Instance) Allocator {
         if (object.checked and self.use_debug_allocator) return self.debug_allocator.allocator();
         return self.parent;
+    }
+
+    const faulty_vtable: Allocator.VTable = .{ .alloc = faultyAlloc, .resize = faultyResize, .remap = faultyRemap, .free = faultyFree };
+
+    fn faultyAlloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        if (fault.hostAllocHit()) return null;
+        const inner = backingOf(ctx);
+        return inner.vtable.alloc(inner.ptr, len, alignment, ret_addr);
+    }
+
+    fn faultyResize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const inner = backingOf(ctx);
+        return inner.vtable.resize(inner.ptr, memory, alignment, new_len, ret_addr);
+    }
+
+    fn faultyRemap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const inner = backingOf(ctx);
+        return inner.vtable.remap(inner.ptr, memory, alignment, new_len, ret_addr);
+    }
+
+    fn faultyFree(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const inner = backingOf(ctx);
+        inner.vtable.free(inner.ptr, memory, alignment, ret_addr);
+    }
+
+    fn backingOf(ctx: *anyopaque) Allocator {
+        const self: *Instance = @ptrCast(@alignCast(ctx));
+        return self.backing();
     }
 
     /// The running Vulkan instance. Only adapters and devices call this, and they exist only for a live instance.

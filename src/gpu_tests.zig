@@ -22,6 +22,34 @@ test "headless: device without a surface and adapter info" {
     defer h.deinit();
     try std.testing.expect(h.info.name().len > 0);
     try std.testing.expectEqual(@as(usize, 0), h.error_count);
+    try std.testing.expectEqual(@as(usize, 0), h.lost_count);
+}
+
+const LostRecord = struct {
+    calls: usize = 0,
+    reason: gpu.LostReason = .unknown,
+    fn on(reason: gpu.LostReason, _: []const u8, ctx: ?*anyopaque) void {
+        const self: *LostRecord = @ptrCast(@alignCast(ctx.?));
+        self.calls += 1;
+        self.reason = reason;
+    }
+};
+
+test "on_lost: releasing a device reports it destroyed once on the port, and not at all on wgpu-native" {
+    var rec: LostRecord = .{};
+    const inst = try gpu.Instance.init();
+    defer inst.deinit();
+    const adapter = try inst.requestAdapter(.{ .force_fallback_adapter = @import("builtin").target.os.tag == .linux, .backend_type = gpu.default_backend });
+    defer adapter.deinit();
+    const device = try adapter.requestDevice(inst, .{ .on_lost = LostRecord.on, .on_lost_ctx = &rec });
+    _ = device.poll(true);
+    inst.processEvents();
+    try std.testing.expectEqual(@as(usize, 0), rec.calls);
+    device.deinit();
+    inst.processEvents();
+    // wgpu-native v29 never reports a released device (measured: not by processEvents, nor by releasing the instance).
+    try std.testing.expectEqual(@as(usize, @intFromBool(gpu.impl == .port)), rec.calls);
+    if (rec.calls != 0) try std.testing.expectEqual(gpu.LostReason.destroyed, rec.reason);
 }
 
 test "shader module: a descriptor takes the generated ShaderCode, with or without a label" {

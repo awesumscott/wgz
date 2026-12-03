@@ -4,6 +4,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const object = @import("object.zig");
+const fault = @import("fault");
 
 /// The translated `vulkan_core.h` (no prototypes).
 pub const c = @import("vk_c");
@@ -70,19 +71,70 @@ pub fn check(r: c.VkResult) Error!void {
     };
 }
 
-/// Calls the Vulkan function `f` (a dispatch table field, or the function pointer inside one) and maps its `VkResult`.
-/// Slice e hooks fault injection in here.
+/// Calls the Vulkan function `f` (a dispatch table field, or the function pointer inside one) and maps its `VkResult`. In test
+/// builds the call is where `fault.failVk` strikes (see `faultOp`).
 pub fn call(f: anytype, args: anytype) Error!void {
-    const fp = if (@typeInfo(@TypeOf(f)) == .optional) f.? else f;
-    return check(@call(.auto, fp, args));
+    _ = try callCode(f, args);
 }
 
 /// As `call`, but returns the success code too, for the calls whose success has shades (`SUBOPTIMAL_KHR` of acquire and present).
 pub fn callCode(f: anytype, args: anytype) Error!c.VkResult {
     const fp = if (@typeInfo(@TypeOf(f)) == .optional) f.? else f;
+    if (comptime faultOp(@TypeOf(f))) |op| if (fault.vkHit(op)) |hit| {
+        const r = injected(hit, fp, args);
+        try check(r);
+        return r;
+    };
     const r = @call(.auto, fp, args);
     try check(r);
     return r;
+}
+
+/// The Vulkan functions `fault.failVk` can fail, by name, and the op each belongs to.
+const fault_ops = .{
+    .{ "vkAllocateMemory", fault.VkOp.allocate_memory },
+    .{ "vkCreateBuffer", fault.VkOp.create_object },
+    .{ "vkCreateImage", fault.VkOp.create_object },
+    .{ "vkCreateImageView", fault.VkOp.create_object },
+    .{ "vkCreateSampler", fault.VkOp.create_object },
+    .{ "vkCreateShaderModule", fault.VkOp.create_object },
+    .{ "vkCreateGraphicsPipelines", fault.VkOp.create_object },
+    .{ "vkCreateComputePipelines", fault.VkOp.create_object },
+    .{ "vkCreateDescriptorPool", fault.VkOp.create_object },
+    .{ "vkAllocateDescriptorSets", fault.VkOp.create_object },
+    .{ "vkCreateQueryPool", fault.VkOp.create_object },
+    .{ "vkCreateSwapchainKHR", fault.VkOp.create_object },
+    .{ "vkQueueSubmit2", fault.VkOp.queue_submit },
+    .{ "vkAcquireNextImageKHR", fault.VkOp.acquire },
+    .{ "vkQueuePresentKHR", fault.VkOp.present },
+};
+
+/// The `fault.VkOp` a Vulkan function of type `F` (a `PFN_vk*`, or the pointer inside one) belongs to, or null. Each function in
+/// `fault_ops` has a signature of its own (its create-info or handle types differ), so the type names the function.
+fn faultOp(comptime F: type) ?fault.VkOp {
+    const Fn = if (@typeInfo(F) == .optional) @typeInfo(F).optional.child else F;
+    inline for (fault_ops) |entry| {
+        if (@typeInfo(@field(c, "PFN_" ++ entry[0])).optional.child == Fn) return entry[1];
+    }
+    return null;
+}
+
+/// The result an injected fault gives in place of the call `fp(args)`. A present is still made (a present the engine rejects as
+/// out of date still consumes its wait semaphore), so only its answer changes.
+fn injected(hit: fault.VkFault, fp: anytype, args: anytype) c.VkResult {
+    return switch (hit) {
+        .allocate_memory => c.VK_ERROR_OUT_OF_DEVICE_MEMORY,
+        .create_object => c.VK_ERROR_OUT_OF_HOST_MEMORY,
+        .queue_submit => c.VK_ERROR_DEVICE_LOST,
+        .acquire => |a| switch (a) {
+            .out_of_date => c.VK_ERROR_OUT_OF_DATE_KHR,
+            .surface_lost => c.VK_ERROR_SURFACE_LOST_KHR,
+        },
+        .present => {
+            const r = @call(.auto, fp, args);
+            return if (r < 0) r else c.VK_ERROR_OUT_OF_DATE_KHR;
+        },
+    };
 }
 
 /// The bits of a Vulkan handle (a pointer on 64-bit targets, an integer on 32-bit ones), 0 for null. Lets code that does not care
@@ -377,6 +429,71 @@ test "call unwraps the entry point and maps its result" {
     };
     try call(@as(?*const fn (u32) callconv(.c) c.VkResult, &S.ok), .{1});
     try std.testing.expectError(error.DeviceLost, call(@as(?*const fn (u32) callconv(.c) c.VkResult, &S.lost), .{1}));
+}
+
+const FaultFns = struct {
+    var calls: u32 = 0;
+    fn createBuffer(_: c.VkDevice, _: [*c]const c.VkBufferCreateInfo, _: [*c]const c.VkAllocationCallbacks, _: [*c]c.VkBuffer) callconv(.c) c.VkResult {
+        calls += 1;
+        return c.VK_SUCCESS;
+    }
+    fn present(_: c.VkQueue, _: [*c]const c.VkPresentInfoKHR) callconv(.c) c.VkResult {
+        calls += 1;
+        return c.VK_SUBOPTIMAL_KHR;
+    }
+    fn acquire(_: c.VkDevice, _: c.VkSwapchainKHR, _: u64, _: c.VkSemaphore, _: c.VkFence, _: [*c]u32) callconv(.c) c.VkResult {
+        calls += 1;
+        return c.VK_SUCCESS;
+    }
+};
+
+test "the Vulkan functions fault injection knows are told apart by type" {
+    try std.testing.expectEqual(fault.VkOp.allocate_memory, faultOp(c.PFN_vkAllocateMemory).?);
+    try std.testing.expectEqual(fault.VkOp.create_object, faultOp(c.PFN_vkCreateBuffer).?);
+    try std.testing.expectEqual(fault.VkOp.create_object, faultOp(@typeInfo(c.PFN_vkCreateImageView).optional.child).?);
+    try std.testing.expectEqual(fault.VkOp.queue_submit, faultOp(c.PFN_vkQueueSubmit2).?);
+    try std.testing.expectEqual(fault.VkOp.acquire, faultOp(c.PFN_vkAcquireNextImageKHR).?);
+    try std.testing.expectEqual(fault.VkOp.present, faultOp(c.PFN_vkQueuePresentKHR).?);
+    try std.testing.expect(faultOp(c.PFN_vkCreateSemaphore) == null);
+    try std.testing.expect(faultOp(c.PFN_vkFlushMappedMemoryRanges) == null);
+    try std.testing.expect(faultOp(*const fn (u32) callconv(.c) c.VkResult) == null);
+}
+
+test "an armed failVk fails the matching call once without making it, and other calls do not count" {
+    fault.reset();
+    defer fault.reset();
+    FaultFns.calls = 0;
+    const create: c.PFN_vkCreateBuffer = &FaultFns.createBuffer;
+    const acquire: c.PFN_vkAcquireNextImageKHR = &FaultFns.acquire;
+    fault.failVk(.create_object, 1);
+    try call(create, .{ null, null, null, null });
+    try call(acquire, .{ null, null, 0, null, null, null });
+    try std.testing.expect(!fault.vkInjected());
+    try std.testing.expectError(error.OutOfHostMemory, call(create, .{ null, null, null, null }));
+    try std.testing.expect(fault.vkInjected());
+    try std.testing.expectEqual(@as(u32, 2), FaultFns.calls);
+    try call(create, .{ null, null, null, null });
+    try std.testing.expectEqual(@as(u32, 3), FaultFns.calls);
+    try std.testing.expectEqual(@as(u64, 3), fault.vkCalls());
+
+    fault.failVk(.{ .acquire = .surface_lost }, 0);
+    try std.testing.expectError(error.SurfaceLost, callCode(acquire, .{ null, null, 0, null, null, null }));
+    fault.failVk(.{ .acquire = .out_of_date }, 0);
+    try std.testing.expectError(error.OutOfDate, callCode(acquire, .{ null, null, 0, null, null, null }));
+    try std.testing.expectEqual(@as(u32, 3), FaultFns.calls);
+    fault.reset();
+    try std.testing.expectEqual(@as(c.VkResult, c.VK_SUCCESS), try callCode(acquire, .{ null, null, 0, null, null, null }));
+}
+
+test "an armed present fault presents, then answers out of date" {
+    fault.reset();
+    defer fault.reset();
+    FaultFns.calls = 0;
+    const present: c.PFN_vkQueuePresentKHR = &FaultFns.present;
+    fault.failVk(.present, 0);
+    try std.testing.expectError(error.OutOfDate, callCode(present, .{ null, null }));
+    try std.testing.expectEqual(@as(u32, 1), FaultFns.calls);
+    try std.testing.expectEqual(@as(c.VkResult, c.VK_SUBOPTIMAL_KHR), try callCode(present, .{ null, null }));
 }
 
 test "handle bits round trip through the handle types" {

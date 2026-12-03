@@ -9,9 +9,11 @@
 //! guards the `VkQueue`: whatever submits takes it before the device mutex (`lockForFlush`, or both at once as `Queue.submit` and
 //! the present do) and holds it across `vkQueueSubmit2`; a present or the idle wait of a swapchain's destruction takes it alone.
 //! The device mutex is never held while waiting for the queue, so a present that blocks in the driver stalls only the threads that
-//! want the queue.
+//! want the queue. The exception is a submit that fails with `DEVICE_LOST`, which waits for the queue to idle before the loss frees
+//! what earlier submissions use.
 const std = @import("std");
 const c = @import("c");
+const fault = @import("fault");
 const vk = @import("vk.zig");
 const object = @import("object.zig");
 const events = @import("events.zig");
@@ -125,6 +127,8 @@ pub const Device = struct {
     submitted: u64 = 0,
     completed: u64 = 0,
     hang_timeout_ms: u32 = default_hang_timeout_ms,
+    /// The serial of the submission `fault.hangAfterSubmit` hangs (tests only): until the device is lost, its timeline reads below it.
+    hung_at: std.atomic.Value(u64) = .init(std.math.maxInt(u64)),
     features: adapter_mod.FeatureSet,
     limits: adapter_mod.Limits,
     sink: errors.Sink,
@@ -619,7 +623,13 @@ pub const Device = struct {
             .pSignalSemaphoreInfos = &signals,
         };
         std.debug.assert(!self.queue_mutex.tryLock()); // the caller holds the queue, taken before the device mutex
-        try vk.call(self.fns.vkQueueSubmit2, .{ self.vk_queue, 1, &info, null });
+        vk.call(self.fns.vkQueueSubmit2, .{ self.vk_queue, 1, &info, null }) catch |e| {
+            // Whatever the queue still runs must finish before a loss frees what it uses. A lost GPU is idle at once; an injected
+            // loss (`fault.failVk`) leaves the real one running earlier work. The only wait for the queue under the device mutex.
+            if (e == error.DeviceLost) _ = self.fns.vkQueueWaitIdle.?(self.vk_queue);
+            return e;
+        };
+        if (fault.submitHangs()) _ = self.hung_at.fetchMin(node.serial, .monotonic);
         for (self.waits.items) |slot| slot.consume(node.serial);
         self.clearWaitsLocked();
         self.submitted = node.serial;
@@ -668,6 +678,7 @@ pub const Device = struct {
             if (e == error.DeviceLost) self.gpu_dead.store(true, .release);
             return self.loseLocked(c.WGPUDeviceLostReason_Unknown, .print("the device was lost: vkGetSemaphoreCounterValue failed with {t}", .{e}));
         };
+        if (!self.lost.load(.acquire)) value = @min(value, self.hung_at.load(.monotonic) - 1);
         self.completed = @max(self.completed, value);
         return null;
     }
@@ -746,20 +757,23 @@ pub const Device = struct {
     /// Waits until the GPU reaches serial `target`, for at most the hang timeout; a device that does not is lost. Takes no lock for
     /// the wait (other threads keep using the device meanwhile), only to record a loss; the report is returned for the caller to deliver.
     fn waitFor(self: *Device, target: u64) ?events.Entry {
-        var value = target;
+        // A submission `fault.hangAfterSubmit` hangs is waited for as a value no submission signals, so the wait times out as a hung
+        // GPU's would.
+        var value = if (target >= self.hung_at.load(.monotonic) and !self.lost.load(.acquire)) std.math.maxInt(u64) else target;
         const info: vc.VkSemaphoreWaitInfo = .{
             .sType = vc.VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
             .semaphoreCount = 1,
             .pSemaphores = &self.timeline,
             .pValues = &value,
         };
-        const timeout_ns = @as(u64, self.hang_timeout_ms) * std.time.ns_per_ms;
+        const timeout_ms = fault.hangTimeout(self.hang_timeout_ms);
+        const timeout_ns = @as(u64, timeout_ms) * std.time.ns_per_ms;
         vk.call(self.fns.vkWaitSemaphores, .{ self.handle, &info, timeout_ns }) catch |e| {
             self.mutex.lock();
             defer self.mutex.unlock();
             if (e != error.Timeout) self.gpu_dead.store(true, .release);
             return self.loseLocked(c.WGPUDeviceLostReason_Unknown, switch (e) {
-                error.Timeout => .print("the device hung: submission {d} did not complete within {d} ms", .{ target, self.hang_timeout_ms }),
+                error.Timeout => .print("the device hung: submission {d} did not complete within {d} ms", .{ target, timeout_ms }),
                 else => .print("the device was lost: vkWaitSemaphores failed with {t}", .{e}),
             });
         };

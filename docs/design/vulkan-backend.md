@@ -22,6 +22,7 @@ Probes: a raw Vulkan program (translate-c'd `vulkan_core.h`, loader opened at ru
   - `GetQueue` returns a distinct handle per call, each released.
   - `poll(false)` with nothing pending returns true.
   - `GetTimestampPeriod` returns Vulkan's `timestampPeriod`.
+  - Releasing a device never fires its device-lost callback: not from `processEvents`, nor when the instance is released (measured 2026-12-03 on lavapipe). The port reports `Destroyed`, as `webgpu.h` says.
 - Headers: the release zip's `webgpu.h` and `wgpu.h` are byte-identical to webgpu-headers at `673658bc2bd70ec39fc55ebe6bb0173cf6d0a603` (the submodule commit at wgpu-native `v29.0.1.1`) and to wgpu-native `v29.0.1.1:ffi/wgpu.h`.
 - translate-c of Vulkan-Headers `v1.4.335` `vulkan_core.h` (`VK_NO_PROTOTYPES`) works with the pinned `translate_c` package on 0.17. The output is 1.27 MB, compiled lazily, and the probe exe is 138 KB at ReleaseSmall on Linux.
 - Import libraries: Zig bundles none for `vulkan-1`. The NDK has `libvulkan.so` stubs.
@@ -109,7 +110,7 @@ Probes: a raw Vulkan program (translate-c'd `vulkan_core.h`, loader opened at ru
   - `wgpuInstanceProcessEvents` retires every device of the instance, then fires every ready callback.
   - `wgpuDevicePoll(wait, null)` flushes pending writes, waits if `wait` with `vkWaitSemaphores(submitted, hang_timeout)`, retires, and fires the ready callbacks tagged with this device. It returns `submitted == completed`. wgz always passes a null submission index; a non-null one is a Debug assertion.
 - Hang timeout: 10 s by default. On expiry the device is lost with reason `Unknown` and the message names the stuck serial. The fault API lowers it.
-- Device lost: the callback fires once through the ready list, on loss or with `Destroyed` when the device is torn down, and only when one was given (wgz passes none until slice e).
+- Device lost: the callback fires once through the ready list, on loss or with `Destroyed` when the device is torn down, and only when one was given (wgz's `DeviceOptions.on_lost`).
 
 ### Memory
 
@@ -198,7 +199,7 @@ Probes: a raw Vulkan program (translate-c'd `vulkan_core.h`, loader opened at ru
   - A swapchain holds the device and the `Native`; it owns the images, the acquire-semaphore ring and one render-finished semaphore per image.
   - Each surface texture holds its swapchain, so the swapchain and the window live until the last texture, view and submission using them is gone. Its destruction first waits for the queue to idle (presentation included).
   - `Surface.mutex` serialises configure, unconfigure, acquire and present, which a swapchain's calls need. It is the outermost lock: acquire and present take the queue and device mutexes while holding it, and nothing the device does takes it. References, errors and loss callbacks wait until it is released (`Pending.settle`).
-  - The device has a `queue_mutex` for `vk_queue`. The lock order is surface, queue, device: whatever submits (`Queue.submit`, the present, and `poll`, `mapAsync` and the last release when they have pending writes to send, through `Device.lockForFlush`) takes the queue mutex before the device mutex and keeps it across `vkQueueSubmit2`; the present keeps it from its submit to `vkQueuePresentKHR`; a swapchain's idle wait takes it alone. The device mutex is never held while waiting for the queue, so a present that blocks in the driver stalls only the threads that want the queue.
+  - The device has a `queue_mutex` for `vk_queue`. The lock order is surface, queue, device: whatever submits (`Queue.submit`, the present, and `poll`, `mapAsync` and the last release when they have pending writes to send, through `Device.lockForFlush`) takes the queue mutex before the device mutex and keeps it across `vkQueueSubmit2`; the present keeps it from its submit to `vkQueuePresentKHR`; a swapchain's idle wait takes it alone. The device mutex is never held while waiting for the queue, so a present that blocks in the driver stalls only the threads that want the queue. The one exception is a `vkQueueSubmit2` that fails with `DEVICE_LOST`: it waits for the queue to idle before the loss frees what earlier submissions use (at once on a lost GPU; an injected loss leaves the real GPU running).
 - Creation and capabilities:
   - `wgpuInstanceCreateSurface` reads the HWND or ANativeWindow chain and creates the matching `VkSurfaceKHR`. It returns null, which wgz turns into `CreateFailed`, when there is no such source, the platform extension is missing or Vulkan refuses: creation has no device to report to.
   - `GetCapabilities` maps surface formats to WebGPU formats in driver order: BGRA8 and RGBA8 (UNORM and SRGB), RGBA16F, RGB10A2, with the `SRGB_NONLINEAR` colour space.
@@ -235,13 +236,13 @@ Probes: a raw Vulkan program (translate-c'd `vulkan_core.h`, loader opened at ru
 ### Fault injection
 
 - Shared state: `src/fault.zig` becomes the `fault` module, imported by both wgz and the port. The port is imported into the wgz module (slice a1 makes this build change) rather than linked as a separate object. Only then do `builtin.is_test` and the fault globals belong to the same compilation as the tests.
-- Additions to `fault.zig` (inert outside tests, counted like `failAfter`):
-  - `failVk(op: VkOp, after: u64)`: the matching Vulkan call returns its failure. `allocate_memory` → `OUT_OF_DEVICE_MEMORY`; `create_object` (buffer, image, view, sampler, pipeline, descriptor pool or set, swapchain) → `OUT_OF_HOST_MEMORY`; `queue_submit` → `DEVICE_LOST`, without submitting; `acquire` → `OUT_OF_DATE` or `SURFACE_LOST` (an argument); `present` → `OUT_OF_DATE`.
-  - `hangAfterSubmit(n)`: the port's reading of the timeline stays below the serial of the (n+1)th submit. The GPU work really completes but the port is told it did not, so `poll(true)` reaches the hang timeout and the device is lost.
+- Additions to `fault.zig` (inert outside tests; each has its own counter and flag, counted from when it is armed, and `reset` disarms them all):
+  - `failVk(fault: VkFault, after: u64)`: the matching Vulkan call fails once. `allocate_memory` → `OUT_OF_DEVICE_MEMORY`; `create_object` (buffer, image, view, sampler, shader module, pipeline, descriptor pool or set, query pool, swapchain) → `OUT_OF_HOST_MEMORY`; `queue_submit` → `DEVICE_LOST`, without submitting; `acquire` → `OUT_OF_DATE` or `SURFACE_LOST` (the `VkFault.acquire` payload), acquiring nothing; `present` → the present is made, then answers `OUT_OF_DATE` (a rejected present still consumes its wait semaphore, so skipping it would leave the render-finished semaphore signalled). `vkInjected` and `vkCalls` report.
+  - `hangAfterSubmit(n)`: the port's reading of the timeline stays below the serial of the (n+1)th submit, and a wait for it waits for a value no submission signals, so `poll(true)` really waits out the hang timeout and the device is lost. The GPU work completes; once the device is lost the timeline is read as it is, so what the work used retires as after a real hang the GPU recovers from.
   - `hangTimeoutMs(ms)` lowers the 10 s hang timeout.
-  - `failHostAlloc(after)` fails the instance allocator's (after+1)th allocation.
-- These run inside `vk.call` and the allocator wrapper, so they exercise the same code paths as real failures.
-- wgz gets `DeviceOptions.on_lost` (callback and context, passed as `deviceLostCallbackInfo` with `AllowProcessEvents`), and Headless records the lost reason.
+  - `failHostAlloc(after)` fails the instance allocator's (after+1)th allocation (`hostAllocInjected`).
+- Where they strike: `vk.callCode` (which `vk.call` uses) recognises the functions by their `PFN_vk*` type, since each has a signature of its own, so no call site names an op. The hang lives in `Device` (submit, `retireLocked`, `waitFor`), and in test builds `Instance.allocator` is a wrapper that asks `fault.hostAllocHit` before each allocation. The faults therefore take the same paths as real failures.
+- wgz gets `DeviceOptions.on_lost` (callback and context, passed as `deviceLostCallbackInfo` with `AllowProcessEvents`), and Headless records the count, reason and message of a loss, and the type of the last uncaptured error.
 
 ### Shaders
 
@@ -362,6 +363,8 @@ Tests are written first: a slice's port-unit tests and its newly unskipped wgz t
      - a host-allocation sweep over `Headless.init` plus `readBuffer` leaks nothing at any failure point;
      - on Windows, acquire and present faults make `frame_loop` retry and present the owed frame.
    - Clears no entries.
+   - Built: every fault above, with its port-unit tests against the fake driver (`driver_fault_tests.zig`, `vk.zig`) and the `fault_tests.zig` tests on lavapipe and the Arc. The Windows acquire/present test is in `frame_loop_win32_tests.zig`, beside the other frame-loop tests. Measured: a host-allocation sweep over `Headless.init` plus `readBuffer` found no leak or crash at any point.
+   - Left for later slices: `create_object` already names `vkCreateSampler`, `vkCreateShaderModule`, the pipeline calls, the descriptor pool and set calls and `vkCreateQueryPool`, so they fail as soon as b, c2, c4 and c5 call them through `vk.call`; each slice adds a `fault_tests.zig` case for its objects. The wrapper-level sweep test (`every wrapper reports CreateFailed…`) stays listed until c2.
 6. **b, shader modules, bind groups, compute** (01M6SAB01). Depends on a2 and on the emitter (01M6SAAWM), which must also emit the reflection above.
    - Covered: `shader_abi.zig`; `CreateShaderModule` from SPIR-V plus reflection; bind group layouts; bind groups with buffers (views and samplers come in c4); pipeline layouts; compute pipelines with explicit and auto layout; `GetBindGroupLayout`; compute pass (`setPipeline`, `setBindGroup` without dynamic offsets, `dispatchWorkgroups`, `end`); storage-buffer barriers between dispatches.
    - Validation: binding uniqueness and types, bind group entries against layout (resource kind, usage, ranges, `minBindingSize`), pipeline against reflection, the dispatch limit.
