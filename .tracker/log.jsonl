@@ -107,3 +107,5 @@
 {"op":"setState","id":"01M8XMYCEH6X90YHETAEP3KMN7","state":"submitted","ts":1796297183152}
 {"op":"setState","id":"01M6VW9K9B6PPNQ09081BH6GRQ","state":"leased","holder":"slice7","ts":1796293643561}
 {"op":"setState","id":"01M6VW9K9B6PPNQ09081BH6GRQ","state":"submitted","ts":1796301836711}
+{"op":"setState","id":"01M6SAB018FZXRMQV3V9TWA6NP","state":"leased","holder":"agent-b","ts":1796302051698}
+{"op":"setState","id":"01M6SAB018FZXRMQV3V9TWA6NP","state":"submitted","ts":1796327642289}
