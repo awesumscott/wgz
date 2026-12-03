@@ -9,7 +9,8 @@
 //! guards the `VkQueue`: whatever submits takes it before the device mutex (`lockForFlush`, or both at once as `Queue.submit` and
 //! the present do) and holds it across `vkQueueSubmit2`; a present or the idle wait of a swapchain's destruction takes it alone.
 //! The device mutex is never held while waiting for the queue, so a present that blocks in the driver stalls only the threads that
-//! want the queue.
+//! want the queue. The exception is a submit that fails with `DEVICE_LOST`, which waits for the queue to idle before the loss frees
+//! what earlier submissions use.
 const std = @import("std");
 const c = @import("c");
 const fault = @import("fault");
