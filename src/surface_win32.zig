@@ -129,6 +129,9 @@ extern "user32" fn GetFocus() callconv(.winapi) ?HWND;
 extern "user32" fn GetKeyState(i32) callconv(.winapi) i16;
 extern "user32" fn GetMessageTime() callconv(.winapi) i32;
 extern "user32" fn MapVirtualKeyW(u32, u32) callconv(.winapi) u32;
+extern "user32" fn GetKeyboardState(*[256]u8) callconv(.winapi) i32;
+extern "user32" fn GetKeyboardLayout(u32) callconv(.winapi) ?*anyopaque;
+extern "user32" fn ToUnicodeEx(vk: u32, scan: u32, state: *const [256]u8, buf: [*]u16, n: i32, flags: u32, hkl: ?*anyopaque) callconv(.winapi) i32;
 extern "user32" fn PostMessageW(HWND, u32, WPARAM, LPARAM) callconv(.winapi) i32;
 extern "imm32" fn ImmGetContext(HWND) callconv(.winapi) ?HIMC;
 extern "imm32" fn ImmReleaseContext(HWND, HIMC) callconv(.winapi) i32;
@@ -271,6 +274,9 @@ pub const ChildWindow = struct {
     utf16: input.Utf16Assembler = .{},
     /// Window thread only: keys currently down, released with `up` events when focus is lost.
     held: input.HeldKeys = .{},
+    /// The keyboard layout `KeyEvent.char` is read through (an `HKL`); null, the default, is the window thread's current layout.
+    /// Set it only on the window thread, between messages; the tests use it to type under a layout the machine is not set to.
+    char_layout: ?*anyopaque = null,
 
     /// Creates the child inside `parent` (and shows it).
     pub fn create(alloc: std.mem.Allocator, parent: HWND, opts: ChildOptions) (Error || std.mem.Allocator.Error)!*ChildWindow {
@@ -443,6 +449,29 @@ pub const ChildWindow = struct {
         };
     }
 
+    /// `KeyEvent.char`: what `ToUnicodeEx` makes of this key under the layout and a copy of the thread's key state, adjusted
+    /// by `input.prepareCharState` (Ctrl alone dropped so Ctrl+C is `c`; AltGr kept). Flag 4 (Windows 10 1607 and later) keeps
+    /// the call from touching the keyboard state: without it a dead key, or the character it composes with, would be
+    /// consumed here and lost to the `WM_CHAR` that `TranslateMessage` makes next. A dead key (negative result) is 0.
+    fn typedChar(self: *ChildWindow, vk: u32, scan: u8) u21 {
+        const no_state_change = 4;
+        var base: [256]u8 = undefined;
+        if (GetKeyboardState(&base) == 0) return 0;
+        const hkl = self.char_layout orelse GetKeyboardLayout(0);
+        var attempt: u8 = 0;
+        while (attempt < 2) : (attempt += 1) {
+            var st = base;
+            input.prepareCharState(&st, attempt == 1);
+            var buf: [8]u16 = undefined;
+            const n = ToUnicodeEx(vk, scan, &st, &buf, buf.len, no_state_change, hkl);
+            if (n < 0) return 0;
+            const c = input.charFromToUnicode(&buf, n);
+            // Ctrl+Alt on a layout with no AltGr level types a control code or nothing: ask again without them.
+            if (c != 0 or !input.hasCtrlAlt(&base)) return c;
+        }
+        return 0;
+    }
+
     fn onKey(self: *ChildWindow, msg: u32, wparam: WPARAM, lparam: LPARAM) void {
         const phase = input.phaseFromKeyMessage(msg) orelse return;
         if (wparam == VK_PACKET) return;
@@ -461,6 +490,7 @@ pub const ChildWindow = struct {
             .repeat = input.isRepeat(phase, lparam),
             .mods = currentMods(),
             .time_ms = @bitCast(GetMessageTime()),
+            .char = self.typedChar(@truncate(wparam), scan),
         };
         self.held.track(ev);
         _ = self.input.push(.{ .key = ev });
