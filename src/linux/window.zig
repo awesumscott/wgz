@@ -3,12 +3,17 @@
 //! and damage hooks and the destructors belong to the one thread that created the windows (the window thread); `metrics`,
 //! `wake` and the input queue are safe from any thread.
 //!
+//! Pointer input (mouse, wheel, touch, pen) comes from XInput 2.2, which the server must have (`MissingExtension`
+//! otherwise); `x11_xi2.zig` turns its events into `input.PointerEvent`s in the child's queue, under the contract Win32's
+//! windows meet.
+//!
 //! Metrics: `width` and `height` are the child's size in physical pixels, `scale` is `Xft.dpi` / 96 from the root window's
 //! `RESOURCE_MANAGER` (1 when it sets none), followed as that property changes.
 const std = @import("std");
 const linux = std.os.linux;
 const input = @import("../input.zig");
 const x11 = @import("x11.zig");
+const xi2 = @import("x11_xi2.zig");
 
 /// Which windowing system a `HostWindow` uses.
 pub const Backend = enum {
@@ -27,6 +32,8 @@ pub const Error = error{
     ConnectFailed,
     /// The server refused the connection's authorisation cookie.
     AuthFailed,
+    /// The server lacks XInput 2.2, which pointer input needs.
+    MissingExtension,
     CreateWindowFailed,
 };
 
@@ -66,9 +73,13 @@ fn mapConnectError(e: x11.Error) CreateError {
     };
 }
 
-/// What a failed request during window creation means: memory, or the window could not be made.
-fn creationFailed(e: x11.Error) CreateError {
-    return if (e == error.OutOfMemory) error.OutOfMemory else error.CreateWindowFailed;
+/// What a failed request during window creation means: memory, a server without XInput 2.2, or the window could not be made.
+fn creationFailed(e: xi2.Error) CreateError {
+    return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.MissingExtension => error.MissingExtension,
+        else => error.CreateWindowFailed,
+    };
 }
 
 /// The scale `Xft.dpi` gives: dpi / 96, or 1 when the root window's `RESOURCE_MANAGER` sets none.
@@ -98,6 +109,8 @@ pub const ChildWindow = struct {
     damage_ctx: ?*anyopaque = null,
     /// The connection was lost or the window destroyed.
     closed: bool = false,
+    /// XInput 2: turns the server's pointer events into `input`'s.
+    xi: xi2.Pointer = undefined,
 
     /// Creates the child inside `parent` and shows it.
     pub fn create(alloc: std.mem.Allocator, parent: Parent, opts: ChildOptions) (Error || std.mem.Allocator.Error)!*ChildWindow {
@@ -140,8 +153,9 @@ pub const ChildWindow = struct {
         return self;
     }
 
-    /// Makes and maps the window, selects the root's property changes, waits for the server and reads the scale.
-    fn open(self: *ChildWindow, parent_id: u32, opts: ChildOptions) x11.Error!void {
+    /// Makes and maps the window, selects the root's property changes and the pointer events, waits for the server and
+    /// reads the scale. A server without XInput 2.2 is `MissingExtension`.
+    fn open(self: *ChildWindow, parent_id: u32, opts: ChildOptions) xi2.Error!void {
         const conn = self.conn;
         try conn.createWindow(.{
             .id = self.window,
@@ -160,6 +174,7 @@ pub const ChildWindow = struct {
         try conn.mapWindow(self.window);
         try conn.changeWindowAttributes(conn.setup.root, .{ .event_mask = x11.mask.property_change });
         try conn.sync();
+        self.xi = try xi2.Pointer.init(conn, self.window);
         self.scale_bits.store(@bitCast(try readScale(conn)), .release);
     }
 
@@ -246,6 +261,9 @@ pub const ChildWindow = struct {
             },
             .destroy => |d| if (d.window == self.window) {
                 self.closed = true;
+            },
+            .generic => |g| if (g.extension == self.xi.opcode and self.xi.feed(g.bytes, &self.input) == .devices_changed) {
+                self.xi.refreshDevices(self.conn) catch {};
             },
             else => {},
         }

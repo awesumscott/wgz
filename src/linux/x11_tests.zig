@@ -356,13 +356,13 @@ test "packets are cut from the stream by their own length" {
     try T.expectEqual(@as(u16, 77), pr.packet.reply.seq);
     try T.expectEqual(@as(usize, 40), pr.packet.reply.bytes.len);
 
-    // A generic event (35) has its extra words too, and is an event.
+    // A generic event (35) has its extra words too, and is an event that keeps the whole packet.
     var gen: [36]u8 = @splat(0);
     gen[0] = 35;
     std.mem.writeInt(u32, gen[4..8], 1, .little);
     const pg = x11.parsePacket(&gen).?;
     try T.expectEqual(@as(usize, 36), pg.len);
-    try T.expectEqual(@as(u8, 35), pg.packet.event.other);
+    try T.expectEqual(@as(usize, 36), pg.packet.event.generic.bytes.len);
 
     // Two packets back to back.
     var two: [64]u8 = undefined;
@@ -373,10 +373,10 @@ test "packets are cut from the stream by their own length" {
     try T.expectEqual(@as(u32, 0), second.packet.event.expose.window);
 }
 
-const ScreenSpec = struct { root: u32, root_visual: u32, depth: u8, width: u16, height: u16, depths: []const u16 };
+pub const ScreenSpec = struct { root: u32, root_visual: u32, depth: u8, width: u16, height: u16, depths: []const u16 };
 
 /// A setup reply with the given screens; `depths` is the visual count of each depth of a screen.
-fn setupReply(a: std.mem.Allocator, screens: []const ScreenSpec) ![]u8 {
+pub fn setupReply(a: std.mem.Allocator, screens: []const ScreenSpec) ![]u8 {
     var w: std.Io.Writer.Allocating = .init(a);
     errdefer w.deinit();
     const wr = &w.writer;
@@ -867,14 +867,14 @@ test "XAUTHORITY and HOME name the authority file when none is given" {
 // ---------------------------------------------------------------- fake servers
 
 /// A listening abstract socket the test controls: a stand-in for a server that misbehaves.
-const Fake = struct {
+pub const Fake = struct {
     fd: i32,
     name: [40]u8,
     name_len: usize,
 
     var counter = std.atomic.Value(u32).init(0);
 
-    fn start() !Fake {
+    pub fn start() !Fake {
         var f: Fake = .{ .fd = -1, .name = undefined, .name_len = 0 };
         f.name_len = (try std.fmt.bufPrint(&f.name, "wgz-fake-x11-{d}-{d}", .{ linux.getpid(), counter.fetchAdd(1, .monotonic) })).len;
         const rc = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
@@ -887,11 +887,11 @@ const Fake = struct {
         return f;
     }
 
-    fn stop(self: *Fake) void {
+    pub fn stop(self: *Fake) void {
         _ = linux.close(self.fd);
     }
 
-    fn address(self: *const Fake) x11.Address {
+    pub fn address(self: *const Fake) x11.Address {
         return .{ .abstract = self.name[0..self.name_len] };
     }
 
@@ -921,7 +921,7 @@ fn serveHold(f: *Fake, reply: []const u8, done: *std.atomic.Value(bool)) void {
     while (!done.load(.acquire)) std.Io.sleep(T.io, .fromMilliseconds(5), .awake) catch {};
 }
 
-fn fakeOptions(f: *const Fake) x11.Options {
+pub fn fakeOptions(f: *const Fake) x11.Options {
     return .{ .display = ":0", .authority_file = "/nonexistent/Xauthority", .address = f.address(), .timeout_ms = 300 };
 }
 
