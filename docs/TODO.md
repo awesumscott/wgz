@@ -285,7 +285,7 @@ Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled in prism 
 
   </details>
 
-- [ ] `01M8XMC4WX` Report the display's refresh interval, the wheel's unit, and the system's lines per wheel notch #prism
+- [s] `01M8XMC4WX` Report the display's refresh interval, the wheel's unit, and the system's lines per wheel notch #prism
 
   <details><summary>Wanted, not required: prism assumes 60 Hz and three lines per notch…</summary>
 
@@ -303,6 +303,14 @@ Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled in prism 
   - Linux X11 (X6): keeps the daemon-drawn composition unless the consumer opts in, then declares the preedit capability.
   - Docs: input contract, README.
   Accepts: each backend's tests deliver preedit then the commit, and a cancelled composition ends with an empty preedit; with the opt-in off, nothing changes.
+
+  </details>
+
+- [ ] `01M8YVCS4` Linux: report the display's refresh interval (RANDR mode of the output under the window) in Metrics.refresh_ns #prism
+
+  <details><summary>Metrics.refresh_ns is 0 (unknown) on Linux. Needs a RANDR client on the…</summary>
+
+  Metrics.refresh_ns is 0 (unknown) on Linux. Needs a RANDR client on the wire: QueryExtension, GetScreenResourcesCurrent, GetCrtcInfo for the CRTC under the window, refresh = dot_clock / (htotal * vtotal) with the interlace and doublescan flag adjustments, refreshed on RRScreenChangeNotify and when the window moves between outputs. Test on Xvfb (its mode reports a rate) and a fake server. Not done under 01M8XMC4WX: it adds an extension, event selection and a geometry-to-output mapping to src/linux/window.zig, which the key lane was editing.
 
   </details>
 
