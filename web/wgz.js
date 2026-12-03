@@ -25,8 +25,8 @@
 //    (0 render, 1 idle, 2 poll; a void app frame returns 0). After an idle answer rAF is not re-armed until input, a resize or
 //    `wgz_web_wake()` (the import behind `web.wake()`) restarts it, see `createFrameScheduler`;
 //    pointer events, wheel and canvas resizes go to `wgz_web_pointer` / `wgz_web_wheel` / `wgz_web_resize` (a wasm queue).
-//  - Keyboard: the canvas gets a tabindex and keydown/keyup become `wgz_web_key(ordinal, down, repeat, mods, ms)` (physical
-//    `e.code` through KEY_CODES). Committed text comes from a hidden <textarea> next to the canvas, focused only while the
+//  - Keyboard: the canvas gets a tabindex and keydown/keyup become `wgz_web_key(ordinal, down, repeat, mods, ms, char)` (physical
+//    `e.code` through KEY_CODES; `char` is `keyChar(e.key)`, the codepoint `e.key` types, 0 for a name like Enter or Dead). Committed text comes from a hidden <textarea> next to the canvas, focused only while the
 //    wasm has text input on (`wgz_web_set_text_input` import) and delivered as `wgz_web_text(codepoint)`; focus entering or
 //    leaving the canvas+textarea pair becomes `wgz_web_focus(0|1)`. With `preedit: true` the composition in progress is also
 //    delivered, whole, as `wgz_web_preedit(ptr, len, cursorStart, cursorEnd)` (UTF-8; an empty one clears).
@@ -929,6 +929,21 @@ export function packMods(e) {
 }
 
 /**
+ * The codepoint a `KeyboardEvent.key` value types: the one scalar of a single-character key (`'a'`, `'A'`, `'!'`, `' '`,
+ * `'\u00e9'`, an astral character), 0 for a name (`'Enter'`, `'ArrowLeft'`, `'Shift'`, `'Dead'`, `'Process'`,
+ * `'Unidentified'`), for several characters, for a control character and for anything missing. The DOM reports the base
+ * character while Ctrl is held, which is what `KeyEvent.char` documents.
+ * @param {string|undefined} key
+ * @returns {number}
+ */
+export function keyChar(key) {
+	if (typeof key !== 'string') return 0;
+	const cp = key.codePointAt(0);
+	if (cp === undefined || key.length !== (cp > 0xffff ? 2 : 1)) return 0;
+	return isTextCodepoint(cp) ? cp : 0;
+}
+
+/**
  * True for the codepoints text input may deliver: Unicode scalar values that are not control characters
  * (below 0x20, 0x7F, 0x80-0x9F). Mirrors `input.isTextCodepoint`.
  * @param {number} cp
@@ -1281,7 +1296,7 @@ export async function start(o) {
 		onKey = (e) => {
 			const down = e.type === 'keydown';
 			if (down && shouldPreventDefault(e, e.currentTarget === ta)) e.preventDefault();
-			x.wgz_web_key(keyOrdinal(e.code), down ? 1 : 0, e.repeat ? 1 : 0, packMods(e), e.timeStamp);
+			x.wgz_web_key(keyOrdinal(e.code), down ? 1 : 0, e.repeat ? 1 : 0, packMods(e), e.timeStamp, keyChar(e.key));
 			sched.wake();
 		};
 		for (const el of [canvas, ta]) for (const t of ['keydown', 'keyup']) el.addEventListener(t, onKey);
