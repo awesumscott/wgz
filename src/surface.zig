@@ -80,6 +80,18 @@ pub const Surface = struct {
         return .{ .handle = c.wgpuInstanceCreateSurface(instance.handle, &desc) orelse return error.CreateFailed };
     }
 
+    /// Wraps an X11 window through an xcb connection (Vulkan on Linux). `connection` is an `xcb_connection_t*` the caller opened for
+    /// the driver's use and keeps open until after `deinit`; `window` must already exist on the server.
+    pub fn fromXcbWindow(instance: gpu.Instance, connection: *anyopaque, window: u32) gpu.Error!Surface {
+        var src: c.WGPUSurfaceSourceXCBWindow = .{
+            .chain = .{ .next = null, .sType = c.WGPUSType_SurfaceSourceXCBWindow },
+            .connection = connection,
+            .window = window,
+        };
+        const desc: c.WGPUSurfaceDescriptor = .{ .nextInChain = &src.chain, .label = .{ .data = null, .length = std.math.maxInt(usize) } };
+        return .{ .handle = c.wgpuInstanceCreateSurface(instance.handle, &desc) orelse return error.CreateFailed };
+    }
+
     /// Drops this reference.
     pub fn deinit(self: Surface) void {
         c.wgpuSurfaceRelease(self.handle);
@@ -91,7 +103,12 @@ pub const Surface = struct {
         if (c.wgpuSurfaceGetCapabilities(self.handle, adapter.handle, &caps) != c.WGPUStatus_Success) return null;
         defer c.wgpuSurfaceCapabilitiesFreeMembers(caps);
         if (caps.formatCount == 0) return null;
-        const fmts = caps.formats[0..caps.formatCount];
+        return pickFormat(caps.formats[0..caps.formatCount]);
+    }
+
+    /// bgra8_unorm or rgba8_unorm if `fmts` has one (in that order), else the first; null for none.
+    fn pickFormat(fmts: []const c.WGPUTextureFormat) ?gpu.TextureFormat {
+        if (fmts.len == 0) return null;
         for ([_]gpu.TextureFormat{ .bgra8_unorm, .rgba8_unorm }) |want| {
             for (fmts) |f| if (f == @backingInt(want)) return want;
         }
@@ -149,3 +166,14 @@ pub const Surface = struct {
         _ = c.wgpuSurfacePresent(self.handle);
     }
 };
+
+test "the preferred format is bgra8 or rgba8 when offered, else the first, else none" {
+    const t = std.testing;
+    const bgra: c.WGPUTextureFormat = @backingInt(gpu.TextureFormat.bgra8_unorm);
+    const rgba: c.WGPUTextureFormat = @backingInt(gpu.TextureFormat.rgba8_unorm);
+    const rgba16: c.WGPUTextureFormat = @backingInt(gpu.TextureFormat.rgba16_float);
+    try t.expectEqual(gpu.TextureFormat.bgra8_unorm, Surface.pickFormat(&.{ rgba16, rgba, bgra }).?);
+    try t.expectEqual(gpu.TextureFormat.rgba8_unorm, Surface.pickFormat(&.{ rgba16, rgba }).?);
+    try t.expectEqual(gpu.TextureFormat.rgba16_float, Surface.pickFormat(&.{rgba16}).?);
+    try t.expect(Surface.pickFormat(&.{}) == null);
+}
