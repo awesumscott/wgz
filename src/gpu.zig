@@ -266,6 +266,8 @@ pub const BackendType = enum(u32) {
 /// and the demo ran before the port), else whatever the adapter offers. `Headless` and the Win32 tests and demo all use this one rule.
 pub const default_backend: BackendType = if (impl == .port) .vulkan else if (builtin.target.os.tag == .windows) .d3d12 else .default;
 pub const ErrorType = enum(u32) { none = c.WGPUErrorType_NoError, validation = c.WGPUErrorType_Validation, out_of_memory = c.WGPUErrorType_OutOfMemory, internal = c.WGPUErrorType_Internal, unknown = c.WGPUErrorType_Unknown, _ };
+/// Why a device was lost (`DeviceOptions.on_lost`).
+pub const LostReason = enum(u32) { unknown = c.WGPUDeviceLostReason_Unknown, destroyed = c.WGPUDeviceLostReason_Destroyed, callback_cancelled = c.WGPUDeviceLostReason_CallbackCancelled, failed_creation = c.WGPUDeviceLostReason_FailedCreation, _ };
 pub const MapStatus = enum(u32) { success = c.WGPUMapAsyncStatus_Success, cancelled = c.WGPUMapAsyncStatus_CallbackCancelled, @"error" = c.WGPUMapAsyncStatus_Error, aborted = c.WGPUMapAsyncStatus_Aborted, _ };
 
 // ---------------------------------------------------------------- flags
@@ -811,6 +813,16 @@ fn uncapturedThunk(_: [*c]const c.WGPUDevice, kind: c.WGPUErrorType, message: c.
     cb(@fromBackingInt(kind), svSlice(message), ud2);
 }
 
+/// Receives a device's loss, once: `unknown` when the GPU or driver failed (hung, removed, out of memory), `destroyed` (the port
+/// only: wgpu-native v29 never reports it) when the device was released first. It fires from `Instance.processEvents` or
+/// `Device.poll`, or, still queued, when the instance is released, so `ctx` must outlive the instance.
+pub const LostCallback = *const fn (reason: LostReason, message: []const u8, ctx: ?*anyopaque) void;
+
+fn lostThunk(_: [*c]const c.WGPUDevice, reason: c.WGPUDeviceLostReason, message: c.WGPUStringView, ud1: ?*anyopaque, ud2: ?*anyopaque) callconv(.c) void {
+    const cb: LostCallback = @ptrCast(@alignCast(ud1.?));
+    cb(@fromBackingInt(reason), svSlice(message), ud2);
+}
+
 /// Receives the result of an asynchronous buffer map.
 pub const MapCallback = *const fn (status: MapStatus, ctx: ?*anyopaque) void;
 
@@ -882,6 +894,9 @@ pub const DeviceOptions = struct {
     required_limits: ?c.WGPULimits = null,
     on_error: ErrorCallback = defaultOnError,
     on_error_ctx: ?*anyopaque = null,
+    /// Called once when the device is lost (see `LostCallback`); none by default.
+    on_lost: ?LostCallback = null,
+    on_lost_ctx: ?*anyopaque = null,
 };
 
 /// Entry point: creates adapters and surfaces.
@@ -988,6 +1003,7 @@ pub const Adapter = struct {
             .requiredFeatures = &feats,
             .requiredLimits = if (opts.required_limits) |*l| l else null,
             .uncapturedErrorCallbackInfo = .{ .callback = uncapturedThunk, .userdata1 = @ptrCast(@constCast(opts.on_error)), .userdata2 = opts.on_error_ctx },
+            .deviceLostCallbackInfo = if (opts.on_lost) |cb| .{ .mode = c.WGPUCallbackMode_AllowProcessEvents, .callback = lostThunk, .userdata1 = @ptrCast(@constCast(cb)), .userdata2 = opts.on_lost_ctx } else .{},
         };
         const thunk = struct {
             fn f(status: c.WGPURequestDeviceStatus, device: c.WGPUDevice, _: c.WGPUStringView, ud1: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {

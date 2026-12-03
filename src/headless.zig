@@ -35,6 +35,14 @@ error_count: usize = 0,
 /// Message of the most recent uncaptured error, truncated (naga's validation reports run past 256 bytes before naming the cause).
 last_error: [2048]u8 = undefined,
 last_error_len: usize = 0,
+/// Kind of the most recent uncaptured error (`none` if none).
+last_error_type: gpu.ErrorType = .none,
+/// Times the device was reported lost (at most once), and why.
+lost_count: usize = 0,
+lost_reason: ?gpu.LostReason = null,
+/// Message of the loss, truncated.
+lost_message: [256]u8 = undefined,
+lost_message_len: usize = 0,
 enabled: [16]gpu.Feature = undefined,
 enabled_len: usize = 0,
 
@@ -46,6 +54,10 @@ pub fn init(self: *Headless, opts: Options) InitError!void {
     const backend = opts.backend orelse gpu.default_backend;
     self.error_count = 0;
     self.last_error_len = 0;
+    self.last_error_type = .none;
+    self.lost_count = 0;
+    self.lost_reason = null;
+    self.lost_message_len = 0;
     self.enabled_len = 0;
     self.instance = try gpu.Instance.init();
     errdefer self.instance.deinit();
@@ -64,6 +76,8 @@ pub fn init(self: *Headless, opts: Options) InitError!void {
         .required_features = self.enabled[0..self.enabled_len],
         .on_error = onError,
         .on_error_ctx = self,
+        .on_lost = onLost,
+        .on_lost_ctx = self,
     });
     self.queue = self.device.queue();
 }
@@ -92,10 +106,23 @@ pub fn lastError(self: *const Headless) []const u8 {
     return self.last_error[0..self.last_error_len];
 }
 
+/// The device's loss message ("" if it was not lost).
+pub fn lostMessage(self: *const Headless) []const u8 {
+    return self.lost_message[0..self.lost_message_len];
+}
+
+fn onLost(reason: gpu.LostReason, message: []const u8, ctx: ?*anyopaque) void {
+    const self: *Headless = @ptrCast(@alignCast(ctx.?));
+    self.lost_count += 1;
+    self.lost_reason = reason;
+    self.lost_message_len = @min(message.len, self.lost_message.len);
+    @memcpy(self.lost_message[0..self.lost_message_len], message[0..self.lost_message_len]);
+}
+
 fn onError(kind: gpu.ErrorType, message: []const u8, ctx: ?*anyopaque) void {
-    _ = kind;
     const self: *Headless = @ptrCast(@alignCast(ctx.?));
     self.error_count += 1;
+    self.last_error_type = kind;
     self.last_error_len = @min(message.len, self.last_error.len);
     @memcpy(self.last_error[0..self.last_error_len], message[0..self.last_error_len]);
 }
