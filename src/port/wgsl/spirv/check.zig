@@ -6,7 +6,9 @@
 //! operators, `OpSelect`'s objects, the `GLSL.std.450` functions but `Length`) have the result type. Comparisons take operands
 //! of one type and give bools of their width; conversions keep the component count; a shuffle's result has its vectors'
 //! component type and one component per index; a dot product gives their component type; and the matrix products' operands and
-//! results have the shapes the products call for. Types are compared by id, as SPIR-V requires.
+//! results have the shapes the products call for. Types are compared by id, as SPIR-V requires. Function bodies are made of
+//! blocks: each ends in one terminator, a merge instruction comes right before its branch, branches and merges name labels of
+//! their function, a conditional branch tests a bool, and returns fit the function's result type.
 //!
 //! naga's SPIR-V front end rebuilds types from the operands and so accepts a result type that disagrees with them; this check
 //! runs over every module the emitter's unit tests, the goldens and the naga runner emit. spirv-val checks the same rules in
@@ -272,6 +274,81 @@ pub fn types(gpa: Allocator, insts: []const Inst) Allocator.Error!?[]const u8 {
             else => {},
         }
     }
+    return blocks(&m, gpa, insts);
+}
+
+/// Whether `op` ends a block.
+fn isTerminator(o: spec.Op) bool {
+    return switch (o) {
+        .Branch, .BranchConditional, .Return, .ReturnValue, .Unreachable => true,
+        else => false,
+    };
+}
+
+/// The first block-structure fault of `insts`, described; null when none. Every block ends in exactly one terminator, the
+/// instruction before the next `OpLabel` or `OpFunctionEnd`; a merge instruction comes right before its block's branch (an
+/// `OpBranchConditional` for a selection, either branch for a loop); branch and merge targets are labels of the same function;
+/// a conditional branch tests a bool; and a function returns a value of its result type, or nothing when that is void.
+fn blocks(m: *const Module, gpa: Allocator, insts: []const Inst) Allocator.Error!?[]const u8 {
+    var labels: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    var func: u32 = 0;
+    var result: u32 = 0;
+    var open = false;
+    for (insts, 0..) |i, at| {
+        switch (i.op) {
+            .Function => {
+                func = i.operands[1];
+                result = i.operands[0];
+                labels.clearRetainingCapacity();
+                for (insts[at..]) |j| {
+                    if (j.op == .FunctionEnd) break;
+                    if (j.op == .Label) try labels.put(gpa, j.operands[0], {});
+                }
+                continue;
+            },
+            .Label => {
+                if (open) return try std.fmt.allocPrint(gpa, "OpLabel %{d}: the block before it has no terminator", .{i.operands[0]});
+                open = true;
+                continue;
+            },
+            .FunctionEnd => {
+                if (open) return try std.fmt.allocPrint(gpa, "the last block of %{d} has no terminator", .{func});
+                continue;
+            },
+            else => {},
+        }
+        if (!isTerminator(i.op)) {
+            if (!open and func != 0 and i.op != .FunctionParameter) return try std.fmt.allocPrint(gpa, "Op{s} follows its block's terminator", .{@tagName(i.op)});
+        } else if (!open) return try std.fmt.allocPrint(gpa, "Op{s} outside a block", .{@tagName(i.op)}) else open = false;
+        const targets: []const u32 = switch (i.op) {
+            .Branch => i.operands[0..1],
+            .BranchConditional => i.operands[1..3],
+            .SelectionMerge => i.operands[0..1],
+            .LoopMerge => i.operands[0..2],
+            else => &.{},
+        };
+        for (targets) |t| {
+            if (!labels.contains(t)) return try std.fmt.allocPrint(gpa, "Op{s}: %{d} is not a label of %{d}", .{ @tagName(i.op), t, func });
+        }
+        const next: ?spec.Op = if (at + 1 < insts.len) insts[at + 1].op else null;
+        switch (i.op) {
+            .SelectionMerge => if (next != .BranchConditional) return try gpa.dupe(u8, "OpSelectionMerge: not followed by OpBranchConditional"),
+            .LoopMerge => if (next != .Branch and next != .BranchConditional) return try gpa.dupe(u8, "OpLoopMerge: not followed by a branch"),
+            .BranchConditional => {
+                const t = m.typeOf(i.operands[0]);
+                if (!m.isBool(t)) return try std.fmt.allocPrint(gpa, "OpBranchConditional: the condition %{d} has type %{d}, not a bool", .{ i.operands[0], t });
+            },
+            .ReturnValue => {
+                const t = m.typeOf(i.operands[0]);
+                if (t != result) return try std.fmt.allocPrint(gpa, "OpReturnValue: %{d} has type %{d}, not %{d}'s result type %{d}", .{ i.operands[0], t, func, result });
+            },
+            .Return => {
+                const d = m.defs.get(result);
+                if (d == null or d.?.op != .TypeVoid) return try std.fmt.allocPrint(gpa, "OpReturn in %{d}, whose result type is %{d}", .{ func, result });
+            },
+            else => {},
+        }
+    }
     return null;
 }
 
@@ -420,6 +497,77 @@ test "composites, arithmetic and extended instructions agree with their operands
     }
     // Length's result is the scalar of its vector operand, so its operands are not compared with it.
     try testing.expectEqual(@as(?[]const u8, null), try verdict(a, &(good ++ .{&.{ op(.ExtInst), 1, 30, 99, @backingInt(spec.Glsl.Length), 23 }})));
+}
+
+/// The verdict on a module of just `body`, written as given.
+fn bare(arena: Allocator, body: []const []const u32) !?[]const u8 {
+    const builder = @import("builder.zig");
+    var b = builder.Builder.init(arena);
+    b.next_id = 100;
+    for (body) |words| try b.put(&b.functions, @fromBackingInt(@intCast(words[0])), words[1..]);
+    return typesOf(arena, try b.finish());
+}
+
+test "blocks end in one terminator, branches name labels of their function, conditions are bools, returns fit the function" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // %1 void, %2 bool, %3 u32, %4 void(), %5 u32(), %6 true, %7 1u.
+    const decls = [_][]const u32{
+        &.{ op(.TypeVoid), 1 },
+        &.{ op(.TypeBool), 2 },
+        &.{ op(.TypeInt), 3, 32, 0 },
+        &.{ op(.TypeFunction), 4, 1 },
+        &.{ op(.TypeFunction), 5, 3 },
+        &.{ op(.ConstantTrue), 2, 6 },
+        &.{ op(.Constant), 3, 7, 1 },
+    };
+    // A selection in a void function, a loop in a value function.
+    const selection = [_][]const u32{
+        &.{ op(.Function), 1, 10, 0, 4 },
+        &.{ op(.Label), 11 },
+        &.{ op(.SelectionMerge), 13, 0 },
+        &.{ op(.BranchConditional), 6, 12, 13 },
+        &.{ op(.Label), 12 },
+        &.{ op(.Branch), 13 },
+        &.{ op(.Label), 13 },
+        &.{op(.Return)},
+        &.{op(.FunctionEnd)},
+    };
+    const loop = [_][]const u32{
+        &.{ op(.Function), 3, 20, 0, 5 },
+        &.{ op(.Label), 21 },
+        &.{ op(.Branch), 25 },
+        &.{ op(.Label), 25 },
+        &.{ op(.LoopMerge), 23, 24, 0 },
+        &.{ op(.Branch), 22 },
+        &.{ op(.Label), 22 },
+        &.{ op(.Branch), 24 },
+        &.{ op(.Label), 24 },
+        &.{ op(.Branch), 25 },
+        &.{ op(.Label), 23 },
+        &.{ op(.ReturnValue), 7 },
+        &.{op(.FunctionEnd)},
+    };
+    const good = try std.mem.concat(a, []const u32, &.{ &decls, &selection, &loop });
+    try testing.expectEqual(@as(?[]const u8, null), try bare(a, good));
+    const cases = [_]struct { body: []const []const u32, says: []const u8 }{
+        .{ .body = &.{ &.{ op(.Function), 1, 10, 0, 4 }, &.{ op(.Label), 11 }, &.{ op(.Label), 12 }, &.{op(.Return)}, &.{op(.FunctionEnd)} }, .says = "OpLabel %12: the block before it has no terminator" },
+        .{ .body = &.{ &.{ op(.Function), 1, 10, 0, 4 }, &.{ op(.Label), 11 }, &.{op(.FunctionEnd)} }, .says = "the last block of %10 has no terminator" },
+        .{ .body = &.{ &.{ op(.Function), 1, 10, 0, 4 }, &.{ op(.Label), 11 }, &.{op(.Return)}, &.{ op(.IAdd), 3, 12, 7, 7 }, &.{op(.Return)}, &.{op(.FunctionEnd)} }, .says = "OpIAdd follows its block's terminator" },
+        .{ .body = &.{ &.{ op(.Function), 1, 10, 0, 4 }, &.{ op(.Label), 11 }, &.{ op(.Branch), 7 }, &.{op(.FunctionEnd)} }, .says = "OpBranch: %7 is not a label of %10" },
+        .{ .body = &.{ &.{ op(.Function), 1, 10, 0, 4 }, &.{ op(.Label), 11 }, &.{ op(.SelectionMerge), 11, 0 }, &.{ op(.BranchConditional), 7, 11, 11 }, &.{op(.FunctionEnd)} }, .says = "OpBranchConditional: the condition %7 has type %3, not a bool" },
+        .{ .body = &.{ &.{ op(.Function), 1, 10, 0, 4 }, &.{ op(.Label), 11 }, &.{ op(.SelectionMerge), 11, 0 }, &.{op(.Return)}, &.{op(.FunctionEnd)} }, .says = "OpSelectionMerge: not followed by OpBranchConditional" },
+        .{ .body = &.{ &.{ op(.Function), 1, 10, 0, 4 }, &.{ op(.Label), 11 }, &.{ op(.LoopMerge), 11, 11, 0 }, &.{op(.Return)}, &.{op(.FunctionEnd)} }, .says = "OpLoopMerge: not followed by a branch" },
+        .{ .body = &.{ &.{ op(.Function), 1, 10, 0, 4 }, &.{ op(.Label), 11 }, &.{ op(.LoopMerge), 12, 11, 0 }, &.{ op(.Branch), 11 }, &.{op(.FunctionEnd)} }, .says = "OpLoopMerge: %12 is not a label of %10" },
+        .{ .body = &.{ &.{ op(.Function), 3, 20, 0, 5 }, &.{ op(.Label), 21 }, &.{ op(.ReturnValue), 6 }, &.{op(.FunctionEnd)} }, .says = "OpReturnValue: %6 has type %2, not %20's result type %3" },
+        .{ .body = &.{ &.{ op(.Function), 3, 20, 0, 5 }, &.{ op(.Label), 21 }, &.{op(.Return)}, &.{op(.FunctionEnd)} }, .says = "OpReturn in %20, whose result type is %3" },
+        .{ .body = &.{&.{op(.Return)}}, .says = "OpReturn outside a block" },
+    };
+    for (cases) |c| {
+        const why = (try bare(a, try std.mem.concat(a, []const u32, &.{ &decls, c.body }))) orelse return error.TestUnexpectedResult;
+        try testing.expect(std.mem.indexOf(u8, why, c.says) != null);
+    }
 }
 
 test "comparisons, conversions, shuffles, dot products and matrix products have the shapes of their operands" {

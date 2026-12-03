@@ -116,8 +116,8 @@ test "WGSL is compiled and emitted; front-end errors, unwritten modules and bad 
     try std.testing.expect(!try report(gpa, &out.writer, "b.wgsl", "fn f() { let x = 1 +; }"));
     try std.testing.expect(std.mem.startsWith(u8, out.written(), "b.wgsl:1:21: error: "));
     out.clearRetainingCapacity();
-    // A `discard` is outside what the landed slices emit (slice 4).
-    try std.testing.expect(!try report(gpa, &out.writer, "c.wgsl", "@fragment fn fs() { discard; }"));
+    // A texture load is outside what the landed slices emit (slice 5).
+    try std.testing.expect(!try report(gpa, &out.writer, "c.wgsl", "@group(0) @binding(0) var t: texture_2d<f32>;\n@fragment fn fs() -> @location(0) vec4f { return textureLoad(t, vec2i(0), 0); }"));
     try std.testing.expectEqualStrings("c.wgsl: not yet emitted\n", out.written());
     out.clearRetainingCapacity();
     try std.testing.expect(!try report(gpa, &out.writer, "d.spvasm", "OpCapability Shader\n%1 = OpNoSuchThing\n"));

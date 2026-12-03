@@ -1,1 +1,153 @@
-; not yet emitted
+; SPIR-V 1.3, bound 91
+OpCapability Shader
+OpCapability Linkage
+%39 = OpExtInstImport "GLSL.std.450"
+OpMemoryModel Logical GLSL450
+OpName %12 "t"
+OpName %1 "f"
+OpName %2 "g"
+OpName %3 "h"
+OpName %36 "a"
+OpName %4 "assign"
+OpName %44 "x"
+OpName %5 "compound"
+OpName %55 "and"
+OpName %57 "or"
+OpName %6 "cond"
+OpName %74 "and"
+OpName %75 "or"
+OpName %7 "cond2"
+%8 = OpTypeInt 32 0
+%9 = OpTypeFunction %8
+%11 = OpTypePointer Private %8
+%13 = OpConstant %8 0
+%12 = OpVariable %11 Private %13
+%15 = OpConstant %8 10
+%17 = OpConstant %8 1
+%19 = OpConstant %8 2
+%24 = OpConstant %8 9
+%28 = OpConstant %8 3
+%30 = OpTypeVoid
+%31 = OpTypeFunction %30
+%33 = OpConstant %8 4
+%34 = OpTypeArray %8 %33
+%35 = OpTypePointer Private %34
+%37 = OpConstantComposite %34 %13 %13 %13 %13
+%36 = OpVariable %35 Private %37
+%45 = OpTypePointer Function %8
+%46 = OpConstant %8 5
+%52 = OpTypeBool
+%53 = OpTypeFunction %52
+%56 = OpTypePointer Function %52
+%1 = OpFunction %8 0 %9
+%10 = OpLabel
+%14 = OpLoad %8 %12
+%16 = OpIMul %8 %14 %15
+%18 = OpIAdd %8 %16 %17
+OpStore %12 %18
+OpReturnValue %19
+OpFunctionEnd
+%2 = OpFunction %8 0 %9
+%20 = OpLabel
+%21 = OpLoad %8 %12
+%22 = OpIMul %8 %21 %15
+%23 = OpIAdd %8 %22 %19
+OpStore %12 %23
+OpReturnValue %24
+OpFunctionEnd
+%3 = OpFunction %8 0 %9
+%25 = OpLabel
+%26 = OpLoad %8 %12
+%27 = OpIMul %8 %26 %15
+%29 = OpIAdd %8 %27 %28
+OpStore %12 %29
+OpReturnValue %17
+OpFunctionEnd
+%4 = OpFunction %30 0 %31
+%32 = OpLabel
+%38 = OpFunctionCall %8 %1
+%40 = OpExtInst %8 %39 UMin %38 %28
+%41 = OpAccessChain %11 %36 %40
+%42 = OpFunctionCall %8 %2
+OpStore %41 %42
+OpReturn
+OpFunctionEnd
+%5 = OpFunction %30 0 %31
+%43 = OpLabel
+%44 = OpVariable %45 Function
+OpStore %44 %46
+%47 = OpLoad %8 %44
+%48 = OpFunctionCall %8 %1
+%49 = OpIAdd %8 %47 %48
+OpStore %44 %49
+%50 = OpAccessChain %11 %36 %13
+%51 = OpLoad %8 %44
+OpStore %50 %51
+OpReturn
+OpFunctionEnd
+%6 = OpFunction %52 0 %53
+%54 = OpLabel
+%55 = OpVariable %56 Function
+%57 = OpVariable %56 Function
+%58 = OpFunctionCall %8 %3
+%59 = OpUGreaterThan %52 %58 %13
+OpStore %55 %59
+OpSelectionMerge %62 0
+OpBranchConditional %59 %60 %61
+%60 = OpLabel
+%63 = OpFunctionCall %8 %1
+%64 = OpUGreaterThan %52 %63 %13
+OpStore %55 %64
+OpBranch %62
+%61 = OpLabel
+OpBranch %62
+%62 = OpLabel
+%65 = OpLoad %52 %55
+OpStore %57 %65
+%66 = OpLogicalNot %52 %65
+OpSelectionMerge %69 0
+OpBranchConditional %66 %67 %68
+%67 = OpLabel
+%70 = OpFunctionCall %8 %2
+%71 = OpUGreaterThan %52 %70 %13
+OpStore %57 %71
+OpBranch %69
+%68 = OpLabel
+OpBranch %69
+%69 = OpLabel
+%72 = OpLoad %52 %57
+OpReturnValue %72
+OpFunctionEnd
+%7 = OpFunction %52 0 %53
+%73 = OpLabel
+%74 = OpVariable %56 Function
+%75 = OpVariable %56 Function
+%76 = OpFunctionCall %8 %3
+%77 = OpUGreaterThan %52 %76 %46
+OpStore %74 %77
+OpSelectionMerge %80 0
+OpBranchConditional %77 %78 %79
+%78 = OpLabel
+%81 = OpFunctionCall %8 %1
+%82 = OpUGreaterThan %52 %81 %13
+OpStore %74 %82
+OpBranch %80
+%79 = OpLabel
+OpBranch %80
+%80 = OpLabel
+%83 = OpLoad %52 %74
+OpStore %75 %83
+%84 = OpLogicalNot %52 %83
+OpSelectionMerge %87 0
+OpBranchConditional %84 %85 %86
+%85 = OpLabel
+%88 = OpFunctionCall %8 %2
+%89 = OpUGreaterThan %52 %88 %13
+OpStore %75 %89
+OpBranch %87
+%86 = OpLabel
+OpBranch %87
+%87 = OpLabel
+%90 = OpLoad %52 %75
+OpReturnValue %90
+OpFunctionEnd

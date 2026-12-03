@@ -89,3 +89,5 @@
 {"op":"in","task":"01M8XMC4WX0006EBAY3PMSNPGA","arc":"01M8R44HJXAW0VG0QHF9DH6WVX","seq":0,"ts":1796290778016}
 {"op":"setState","id":"01M8XE203ZVSG533SWW683K46F","state":"leased","holder":"sonnet-agent","ts":1796284555881}
 {"op":"setState","id":"01M8XE203ZVSG533SWW683K46F","state":"submitted","ts":1796285998067}
+{"op":"setState","id":"01M6VW9FS1P2TFAP88PQBZ16RR","state":"leased","holder":"agent-slice4","ts":1796284548226}
+{"op":"setState","id":"01M6VW9FS1P2TFAP88PQBZ16RR","state":"submitted","ts":1796287281806}
