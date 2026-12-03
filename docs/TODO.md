@@ -157,7 +157,7 @@ Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled in prism 
 </details>
 
 
-- [ ] `01M8XF4G5` Linux window X1: the X11 wire client in Zig and HostWindow/ChildWindow on it (create, bounds, title, close, pump/wait/wake, metrics and damage hooks, Xft.dpi scale) #linux #x11 (docs/design/linux-window.md)
+- [s] `01M8XF4G5` Linux window X1: the X11 wire client in Zig and HostWindow/ChildWindow on it (create, bounds, title, close, pump/wait/wake, metrics and damage hooks, Xft.dpi scale) #linux #x11 (docs/design/linux-window.md)
 
   <details><summary>Design: docs/design/linux-window.md, slice X1. wgz speaks X11 on its…</summary>
 
