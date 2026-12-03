@@ -10,6 +10,7 @@ const T = std.testing;
 const no_auth = "/nonexistent/Xauthority";
 
 /// A server and a connection to it.
+// A failure while starting leaves the server running: it fails the test, and the process ends with it.
 pub const Rig = struct {
     srv: xvfb.Server,
     poke: x11.Conn,
@@ -19,14 +20,11 @@ pub const Rig = struct {
     /// Starts the server with `opts`, points `DISPLAY` at it and finds XTEST. `stop` undoes it.
     pub fn start(opts: xvfb.Options) !*Rig {
         const self = try T.allocator.create(Rig);
-        errdefer T.allocator.destroy(self);
         self.srv = try xvfb.Server.start(opts);
-        errdefer self.srv.stop();
         self.saved_xauth = if (std.c.getenv("XAUTHORITY")) |p| try T.allocator.dupeSentinel(u8, std.mem.span(p), 0) else null;
         xvfb.setEnv("XAUTHORITY", no_auth);
         xvfb.useDisplay(&self.srv);
         self.poke = try x11.Conn.connect(T.allocator, .{ .display = self.srv.display(), .authority_file = no_auth });
-        errdefer self.poke.deinit();
         self.xtest = (try self.poke.queryExtension("XTEST")).?.major_opcode;
         return self;
     }
