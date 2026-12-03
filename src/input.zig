@@ -602,6 +602,57 @@ pub fn keyFromScan(scan: u8, extended: bool) Key {
     return if (extended) scan_extended[scan] else scan_base[scan];
 }
 
+/// Keys by Linux evdev code (`linux/input-event-codes.h`), 0 up to `KEY_COMPOSE` (127). The X11 keycode is the evdev code plus 8 and
+/// Wayland's `wl_keyboard.key` is the evdev code itself.
+const evdev_base = blk: {
+    var pairs: []const Pair = &.{
+        .{ 1, .escape },         .{ 12, .minus },          .{ 13, .equal },           .{ 14, .backspace },       .{ 15, .tab },
+        .{ 26, .bracket_left },  .{ 27, .bracket_right },  .{ 28, .enter },           .{ 29, .control_left },    .{ 39, .semicolon },
+        .{ 40, .quote },         .{ 41, .backquote },      .{ 42, .shift_left },      .{ 43, .backslash },       .{ 51, .comma },
+        .{ 52, .period },        .{ 53, .slash },          .{ 54, .shift_right },     .{ 55, .numpad_multiply }, .{ 56, .alt_left },
+        .{ 57, .space },         .{ 58, .caps_lock },      .{ 69, .num_lock },        .{ 70, .scroll_lock },     .{ 71, .numpad7 },
+        .{ 72, .numpad8 },       .{ 73, .numpad9 },        .{ 74, .numpad_subtract }, .{ 75, .numpad4 },         .{ 76, .numpad5 },
+        .{ 77, .numpad6 },       .{ 78, .numpad_add },     .{ 79, .numpad1 },         .{ 80, .numpad2 },         .{ 81, .numpad3 },
+        .{ 82, .numpad0 },       .{ 83, .numpad_decimal }, .{ 86, .intl_backslash },  .{ 87, .f11 },             .{ 88, .f12 },
+        .{ 96, .numpad_enter },  .{ 97, .control_right },  .{ 98, .numpad_divide },   .{ 99, .print_screen },    .{ 100, .alt_right },
+        .{ 102, .home },         .{ 103, .arrow_up },      .{ 104, .page_up },        .{ 105, .arrow_left },     .{ 106, .arrow_right },
+        .{ 107, .end },          .{ 108, .arrow_down },    .{ 109, .page_down },      .{ 110, .insert },         .{ 111, .delete },
+        .{ 117, .numpad_equal }, .{ 119, .pause },         .{ 125, .meta_left },      .{ 126, .meta_right },     .{ 127, .context_menu },
+    };
+    const runs = [_]struct { u8, []const Key }{
+        .{ 2, &.{ .digit1, .digit2, .digit3, .digit4, .digit5, .digit6, .digit7, .digit8, .digit9, .digit0 } },
+        .{ 16, &.{ .q, .w, .e, .r, .t, .y, .u, .i, .o, .p } },
+        .{ 30, &.{ .a, .s, .d, .f, .g, .h, .j, .k, .l } },
+        .{ 44, &.{ .z, .x, .c, .v, .b, .n, .m } },
+        .{ 59, &.{ .f1, .f2, .f3, .f4, .f5, .f6, .f7, .f8, .f9, .f10 } },
+    };
+    for (runs) |run| for (run[1], 0..) |k, i| {
+        pairs = pairs ++ &[_]Pair{.{ run[0] + i, k }};
+    };
+    break :blk scanTable(pairs);
+};
+
+/// Key for a Linux evdev key code (X11 keycode minus 8; Wayland's `wl_keyboard.key`). Physical position, like `keyFromScan`, and the
+/// assignment Chromium uses for `KeyboardEvent.code` on Linux. Unknown codes give `.unidentified`.
+pub fn keyFromEvdev(code: u16) Key {
+    return if (code < evdev_base.len) evdev_base[code] else .unidentified;
+}
+
+/// The evdev key code of `key`, or null for `.unidentified`: the inverse of `keyFromEvdev`.
+pub fn evdevFromKey(key: Key) ?u16 {
+    const code = evdev_of_key[@backingInt(key)];
+    return if (code == 0) null else code;
+}
+
+/// `evdev_base` inverted; 0 (no key has it) for `.unidentified`.
+const evdev_of_key = blk: {
+    var t: [std.enums.values(Key).len]u16 = @splat(0);
+    for (evdev_base, 0..) |k, code| if (k != .unidentified) {
+        t[@backingInt(k)] = code;
+    };
+    break :blk t;
+};
+
 /// The scan code (bits 16-23) of a key message's lParam.
 pub fn scanFromLParam(lparam: isize) u8 {
     return @truncate(@as(usize, @bitCast(lparam)) >> 16);
@@ -881,6 +932,37 @@ test "keyFromScan: every scan code decodes and unknown ones are unidentified" {
         seen[@backingInt(keyFromScan(@intCast(i), ext))] = true;
     };
     for (std.enums.values(Key)) |k| try T.expect(k == .unidentified or seen[@backingInt(k)]);
+}
+
+test "keyFromEvdev: the table round-trips and unknown codes are unidentified" {
+    const T = std.testing;
+    try T.expectEqual(Key.escape, keyFromEvdev(1));
+    try T.expectEqual(Key.a, keyFromEvdev(30)); // X11 keycode 38
+    try T.expectEqual(Key.q, keyFromEvdev(16));
+    try T.expectEqual(Key.digit0, keyFromEvdev(11));
+    try T.expectEqual(Key.f10, keyFromEvdev(68));
+    try T.expectEqual(Key.f11, keyFromEvdev(87));
+    try T.expectEqual(Key.intl_backslash, keyFromEvdev(86));
+    try T.expectEqual(Key.numpad_enter, keyFromEvdev(96));
+    try T.expectEqual(Key.alt_right, keyFromEvdev(100));
+    try T.expectEqual(Key.print_screen, keyFromEvdev(99));
+    try T.expectEqual(Key.context_menu, keyFromEvdev(127));
+    try T.expectEqual(Key.unidentified, keyFromEvdev(0));
+    try T.expectEqual(Key.unidentified, keyFromEvdev(128));
+    try T.expectEqual(Key.unidentified, keyFromEvdev(0xFFFF));
+    try T.expectEqual(@as(?u16, null), evdevFromKey(.unidentified));
+    // Every named key has a code that maps back to it, and no two keys share one.
+    var named: usize = 0;
+    for (std.enums.values(Key)) |k| {
+        if (k == .unidentified) continue;
+        try T.expectEqual(k, keyFromEvdev(evdevFromKey(k).?));
+        named += 1;
+    }
+    var coded: usize = 0;
+    for (0..256) |c| {
+        if (keyFromEvdev(@intCast(c)) != .unidentified) coded += 1;
+    }
+    try T.expectEqual(named, coded);
 }
 
 test "fake shift, lParam fields, message phases and repeat" {

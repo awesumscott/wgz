@@ -47,10 +47,13 @@ pub const atom = struct {
 
 /// Event mask bits (`CreateWindow` and `ChangeWindowAttributes` `event_mask`, `SendEvent`).
 pub const mask = struct {
+    pub const key_press: u32 = 0x1;
+    pub const key_release: u32 = 0x2;
     pub const exposure: u32 = 0x8000;
     pub const structure_notify: u32 = 0x20000;
     pub const substructure_notify: u32 = 0x80000;
     pub const substructure_redirect: u32 = 0x100000;
+    pub const focus_change: u32 = 0x200000;
     pub const property_change: u32 = 0x400000;
 };
 
@@ -361,6 +364,13 @@ pub const req = struct {
         try w.writeAll(event);
     }
 
+    /// `SetInputFocus` with `CurrentTime`; `revert_to` is 0 `None`, 1 `PointerRoot` or 2 `Parent`.
+    pub fn setInputFocus(w: *Writer, focus: u32, revert_to: u8) EncodeError!void {
+        try header(w, 42, revert_to, 3);
+        try w.writeInt(u32, focus, .little);
+        try w.writeInt(u32, 0, .little);
+    }
+
     /// `GetImage` of a rectangle of `drawable` in `ZPixmap` format, every plane.
     pub fn getImage(w: *Writer, drawable: u32, x: i16, y: i16, width: u16, height: u16) EncodeError!void {
         try header(w, 73, 2, 5);
@@ -424,6 +434,14 @@ pub const XError = struct {
 
 /// A decoded event; kinds the client does not use are `other` with their code.
 pub const Event = union(enum) {
+    /// A key went down or up: the keycode is the evdev code plus 8; `state` is the modifier and button state from before it.
+    key: struct { window: u32, keycode: u8, press: bool, time: u32, state: u16 },
+    /// `FocusIn` or `FocusOut`; `detail` is 0 Ancestor, 1 Virtual, 2 Inferior, 3 Nonlinear, 4 NonlinearVirtual, 5 Pointer, 6 PointerRoot,
+    /// 7 None; `mode` is 0 Normal, 1 Grab, 2 Ungrab, 3 WhileGrabbed.
+    focus: struct { window: u32, focus_in: bool, detail: u8, mode: u8 },
+    /// An extension's event (codes 64 and up), which only the extension's own code can tell apart: `kind` is the byte after the code, where
+    /// XKB keeps its event type.
+    extension: struct { code: u8, kind: u8 },
     expose: struct { window: u32, x: u16, y: u16, width: u16, height: u16, count: u16 },
     configure: struct { window: u32, x: i16, y: i16, width: u16, height: u16 },
     destroy: struct { window: u32 },
@@ -448,6 +466,8 @@ fn rd32(b: []const u8, off: usize) u32 {
 pub fn decodeEvent(p: *const [32]u8) Event {
     const code = p[0] & 0x7f;
     return switch (code) {
+        2, 3 => .{ .key = .{ .window = rd32(p, 12), .keycode = p[1], .press = code == 2, .time = rd32(p, 4), .state = rd16(p, 28) } },
+        9, 10 => .{ .focus = .{ .window = rd32(p, 4), .focus_in = code == 9, .detail = p[1], .mode = p[8] } },
         12 => .{ .expose = .{ .window = rd32(p, 4), .x = rd16(p, 8), .y = rd16(p, 10), .width = rd16(p, 12), .height = rd16(p, 14), .count = rd16(p, 16) } },
         17 => .{ .destroy = .{ .window = rd32(p, 8) } },
         18 => .{ .unmap = .{ .window = rd32(p, 8) } },
@@ -455,6 +475,7 @@ pub fn decodeEvent(p: *const [32]u8) Event {
         22 => .{ .configure = .{ .window = rd32(p, 8), .x = @bitCast(rd16(p, 16)), .y = @bitCast(rd16(p, 18)), .width = rd16(p, 20), .height = rd16(p, 22) } },
         28 => .{ .property = .{ .window = rd32(p, 4), .atom = rd32(p, 8), .deleted = p[16] == 1 } },
         33 => .{ .client_message = .{ .window = rd32(p, 4), .type = rd32(p, 8), .format = p[1], .data = p[12..32].* } },
+        64...127 => .{ .extension = .{ .code = code, .kind = p[1] } },
         else => .{ .other = code },
     };
 }
@@ -771,6 +792,11 @@ pub const Conn = struct {
     /// Queues `DestroyWindow`.
     pub fn destroyWindow(self: *Conn, window: u32) Error!void {
         _ = try self.request(req.destroyWindow, .{window});
+    }
+
+    /// Queues `SetInputFocus` (`CurrentTime`).
+    pub fn setInputFocus(self: *Conn, focus: u32, revert_to: u8) Error!void {
+        _ = try self.request(req.setInputFocus, .{ focus, revert_to });
     }
 
     /// Queues `MapWindow`.

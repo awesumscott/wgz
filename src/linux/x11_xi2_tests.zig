@@ -5,14 +5,13 @@ const std = @import("std");
 const input = @import("../input.zig");
 const x11 = @import("x11.zig");
 const xi2 = @import("x11_xi2.zig");
-const xvfb = @import("xvfb.zig");
+const xtest_rig = @import("xtest_rig.zig");
 const win = @import("window.zig");
 const x11_tests = @import("x11_tests.zig");
 const T = std.testing;
 
 const opcode: u8 = 131;
 const window: u32 = 0x400001;
-const no_auth = "/nonexistent/Xauthority";
 
 // ---------------------------------------------------------------- encoders and versions
 
@@ -762,60 +761,7 @@ test "multi-touch: 80 contacts drained after every report" {
 
 // ---------------------------------------------------------------- against a server
 
-/// A server, the `DISPLAY` pointing at it, and a second connection that injects input with XTEST.
-const Rig = struct {
-    srv: xvfb.Server,
-    poke: x11.Conn,
-    xtest: u8,
-    saved_xauth: ?[:0]u8,
-
-    fn start(opts: xvfb.Options) !*Rig {
-        const self = try T.allocator.create(Rig);
-        errdefer T.allocator.destroy(self);
-        self.srv = try xvfb.Server.start(opts);
-        errdefer self.srv.stop();
-        self.saved_xauth = if (std.c.getenv("XAUTHORITY")) |p| try T.allocator.dupeSentinel(u8, std.mem.span(p), 0) else null;
-        xvfb.setEnv("XAUTHORITY", no_auth);
-        xvfb.useDisplay(&self.srv);
-        self.poke = try x11.Conn.connect(T.allocator, .{ .display = self.srv.display(), .authority_file = no_auth });
-        errdefer self.poke.deinit();
-        self.xtest = if (try self.poke.queryExtension("XTEST")) |e| e.major_opcode else 0;
-        return self;
-    }
-
-    fn stop(self: *Rig) void {
-        self.poke.deinit();
-        xvfb.clearDisplay();
-        xvfb.restoreEnv("XAUTHORITY", self.saved_xauth);
-        if (self.saved_xauth) |p| T.allocator.free(p);
-        self.srv.stop();
-        T.allocator.destroy(self);
-    }
-
-    /// `XTestFakeInput`: a core event type (4 button press, 5 release, 6 motion), its detail, and the position for motion.
-    fn fake(self: *Rig, ty: u8, detail: u8, x: i16, y: i16) !void {
-        _ = try self.poke.request(fakeInput, .{ self.xtest, ty, detail, self.poke.setup.root, x, y });
-        try self.poke.sync();
-    }
-
-    fn move(self: *Rig, x: i16, y: i16) !void {
-        try self.fake(6, 0, x, y);
-    }
-
-    fn button(self: *Rig, n: u8, press: bool) !void {
-        try self.fake(if (press) 4 else 5, n, 0, 0);
-    }
-};
-
-fn fakeInput(w: *std.Io.Writer, xtest: u8, ty: u8, detail: u8, root: u32, x: i16, y: i16) x11.EncodeError!void {
-    try w.writeAll(&.{ xtest, 2, 9, 0, ty, detail, 0, 0 });
-    try w.writeInt(u32, 0, .little); // now
-    try w.writeInt(u32, root, .little);
-    try w.splatByteAll(0, 8);
-    try w.writeInt(i16, x, .little);
-    try w.writeInt(i16, y, .little);
-    try w.splatByteAll(0, 8);
-}
+const Rig = xtest_rig.Rig;
 
 /// A visible host with its child, the server's events pumped in.
 const Windows = struct {
