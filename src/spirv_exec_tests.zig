@@ -16,11 +16,15 @@
 //! emitted SPIR-V and through its WGSL, and the texels must be identical. The other texture instructions rest on spirv-val,
 //! naga's SPIR-V front end, `check.types` and the unit tests.
 //!
-//! It lives beside `spirv_naga_tests.zig`, not under `src/port/wgsl/`, for the same reason. A port build has no WGSL leg and the
-//! test sits in `src/port/skips.zig` until the port creates shader modules (Vulkan slice b).
+//! It lives beside `spirv_naga_tests.zig`, not under `src/port/wgsl/`, for the same reason. A port build has no WGSL leg: its SPIR-V
+//! leg runs on the port's Vulkan device (lavapipe, or the Arc on Windows), with the reflection the emitter wrote converted to the
+//! shader ABI, and the lines are held to the interpreter alone. `naga_refuses` is about naga and does not apply to it, and the
+//! entries of `naga_results` marked `port` are the departures of the port's Vulkan drivers, which the others are not.
 const std = @import("std");
+const builtin = @import("builtin");
 const cases = @import("wgsl_cases");
 const wgsl = @import("port/wgsl/wgsl.zig");
+const abi = @import("shader_abi");
 const gpu = @import("gpu.zig");
 const Headless = @import("headless.zig");
 const texts = @import("wgz_shader_texts");
@@ -47,14 +51,18 @@ const Skip = enum {
 /// A leg of the harness that runs on the GPU.
 const Leg = enum { wgsl, spirv };
 
+/// Whether naga's refusals apply: they describe naga, wgpu-native's compiler, and not the port's Vulkan driver.
+const naga_lists_apply = gpu.impl != .port;
+
 const saturation = "naga's float-to-integer conversion clamps to the largest float below the limit (2147483520, 4294967040) where WGSL saturates to the limit (as Tint does), and takes NaN to the low end (WGSL leaves NaN's result indeterminate; the lowering's 0 is not guaranteed either)";
 const unordered = "naga's SPIR-V back end writes a float != as OpFOrdNotEqual, which is false for NaN; WGSL's != is true";
 const nan_folded = "DXC folds the lowering's NaN test x == x to true (HLSL assumes no NaN, as a Vulkan driver may without SignedZeroInfNanPreserve), so the NaN reaches naga's clamp of the conversion; WGSL leaves the result indeterminate, so this is no defect";
 
 /// Run lines whose result on a leg differs from WGSL's (or from the port's choice where WGSL leaves it open) because of naga or
-/// the platform compiler behind it, on `backend` (every backend when null), with why. Never worked around in the emitter or the
-/// cases: the leg is left out of that line's comparison, and the check that it still differs goes red when that changes.
-const naga_results = [_]struct { case: []const u8, line: []const u8, leg: Leg, backend: ?gpu.BackendType = null, reason: []const u8 }{
+/// the platform compiler behind it, on `backend` (every backend when null) and `os` (every one when null), with why. The entries
+/// marked `port` are for a port build, the others for wgpu-native's. Never worked around in the emitter or the cases: the leg is
+/// left out of that line's comparison, and the check that it still differs goes red when that changes.
+const naga_results = [_]struct { case: []const u8, line: []const u8, leg: Leg, backend: ?gpu.BackendType = null, os: ?std.Target.Os.Tag = null, port: bool = false, reason: []const u8 }{
     .{ .case = "lower/float_to_integer", .line = "run toi(3000000000.0) = 2147483647", .leg = .wgsl, .reason = saturation },
     .{ .case = "lower/float_to_integer", .line = "run toi(nan) = 0", .leg = .wgsl, .reason = saturation },
     .{ .case = "lower/float_to_integer", .line = "run tou(5000000000.0) = 4294967295u", .leg = .wgsl, .reason = saturation },
@@ -65,6 +73,9 @@ const naga_results = [_]struct { case: []const u8, line: []const u8, leg: Leg, b
     .{ .case = "exec/conversions", .line = "run u_from_f(inf) = 4294967295u", .leg = .wgsl, .reason = saturation },
     .{ .case = "exec/conversions", .line = "run vi_from_f((1.5, -1.5, 3000000000.0)) = (1, -1, 2147483647)", .leg = .wgsl, .reason = saturation },
     .{ .case = "exec/conversions", .line = "run vu_from_f((1.5, -1.5, 5000000000.0, nan)) = (1u, 0u, 4294967295u, 0u)", .leg = .wgsl, .reason = saturation },
+    // Measured on the Intel Arc 140T (driver 101.8974): its Vulkan compiler folds the test too. lavapipe keeps it.
+    .{ .case = "lower/float_to_integer", .line = "run toi(nan) = 0", .leg = .spirv, .os = .windows, .port = true, .reason = nan_folded },
+    .{ .case = "exec/conversions", .line = "run i_from_f(nan) = 0", .leg = .spirv, .os = .windows, .port = true, .reason = nan_folded },
     .{ .case = "lower/float_to_integer", .line = "run toi(nan) = 0", .leg = .spirv, .backend = .d3d12, .reason = nan_folded },
     .{ .case = "exec/conversions", .line = "run i_from_f(nan) = 0", .leg = .spirv, .backend = .d3d12, .reason = nan_folded },
     .{ .case = "exec/comparisons", .line = "run eq_f(nan, nan) = (false, true)", .leg = .wgsl, .backend = .vulkan, .reason = unordered },
@@ -86,6 +97,11 @@ const naga_refuses = [_]struct { case: []const u8, func: []const u8, message: []
     .{ .case = "exec/integer_arithmetic", .func = "vrem", .message = "Incompatible operands: LogicalAnd(vec3<bool>, _)", .reason = logical_vector },
     .{ .case = "lower/integer_guards", .func = "vdiv", .message = "Incompatible operands: LogicalAnd(vec2<bool>, _)", .reason = logical_vector },
 };
+
+/// Whether the `naga_results` entry `d` is one of this build and device.
+fn resultApplies(d: anytype, h: *const Headless) bool {
+    return d.port == (gpu.impl == .port) and (d.backend == null or d.backend.? == h.info.backend) and (d.os == null or d.os.? == builtin.os.tag);
+}
 
 /// What the run lines came to.
 const Tally = struct {
@@ -115,10 +131,10 @@ test "every run line agrees across naga's WGSL, naga's reading of the emitted SP
     for (std.enums.values(Skip)) |s| std.debug.print(" {d} {s}", .{ tally.skipped.get(s), @tagName(s) });
     std.debug.print("\n", .{});
     try std.testing.expectEqual(@as(usize, 0), tally.failed);
-    try std.testing.expectEqual(naga_refuses.len, tally.refused);
+    try std.testing.expectEqual(if (naga_lists_apply) naga_refuses.len else 0, tally.refused);
     var deviations: usize = 0;
     for (naga_results) |d| {
-        if (d.backend == null or d.backend.? == h.info.backend) deviations += 1;
+        if (resultApplies(d, &h)) deviations += 1;
     }
     try std.testing.expectEqual(deviations, tally.deviations);
     try std.testing.expect(tally.three_way >= 300);
@@ -165,9 +181,10 @@ test "an r32float storage texture written by the emitted SPIR-V matches the one 
         if (std.mem.eql(u8, t.name, "storage_r32float")) break t.text;
     } else return error.TestUnexpectedResult;
     const compiled = try wgsl.compile(a, .{ .path = "storage_r32float", .text = text });
-    const words = (try wgsl.spirv.emit(a, &compiled.module.?, .{})).words;
+    const emitted = try wgsl.spirv.emit(a, &compiled.module.?, .{});
+    const words = emitted.words;
     try std.testing.expectEqual(@as(?[]const u8, null), try wgsl.spirv.check.typesOf(a, words));
-    const via_spirv = (try storageTextureRun(a, &h, .{ .spirv = words })) orelse {
+    const via_spirv = (try storageTextureRun(a, &h, .{ .spirv = .{ .words = words, .reflection = try abiReflection(a, emitted.reflection) } })) orelse {
         std.debug.print("the SPIR-V does not run: {s}\n", .{h.lastError()});
         return error.TestUnexpectedResult;
     };
@@ -329,7 +346,85 @@ fn partOf(pool: *types.Pool, t: TypeId, k: usize) Allocator.Error!struct { TypeI
 }
 
 /// Shader code for one leg.
-const Code = union(enum) { wgsl: []const u8, spirv: []const u32 };
+const Code = union(enum) { wgsl: []const u8, spirv: struct { words: []const u32, reflection: *const abi.WgzShaderReflection } };
+
+/// The texel format `name` (a WGSL name such as `r32float`) as a `WGPUTextureFormat`.
+fn textureFormat(name: []const u8) c.WGPUTextureFormat {
+    inline for (comptime wgsl.spirv.reflect.textureFormatNames()) |n| {
+        if (std.mem.eql(u8, n, name)) return @field(c, "WGPUTextureFormat_" ++ wgsl.spirv.reflect.webgpuTextureFormat(n).?);
+    }
+    unreachable;
+}
+
+/// The reflection the emitter wrote as the shader ABI the port reads, allocated in `a`: what the build step writes as constants.
+fn abiReflection(a: Allocator, r: wgsl.spirv.reflect.Reflection) Allocator.Error!*const abi.WgzShaderReflection {
+    const eps = try a.alloc(abi.WgzEntryPoint, r.entry_points.len);
+    for (r.entry_points, eps) |ep, *out| {
+        const resources = try a.alloc(abi.WgzResource, ep.resources.len);
+        for (ep.resources, resources) |res, *o| o.* = .{
+            .group = res.group,
+            .binding = res.binding,
+            .kind = switch (res.kind) {
+                .uniform_buffer => .uniform_buffer,
+                .storage_buffer => .storage_buffer,
+                .read_only_storage_buffer => .read_only_storage_buffer,
+                .filtering_sampler => .filtering_sampler,
+                .comparison_sampler => .comparison_sampler,
+                .sampled_texture => .sampled_texture,
+                .storage_texture => .storage_texture,
+            },
+            .min_binding_size = res.min_binding_size,
+            .sample_type = switch (res.sample_type) {
+                .none => c.WGPUTextureSampleType_BindingNotUsed,
+                .float => c.WGPUTextureSampleType_Float,
+                .sint => c.WGPUTextureSampleType_Sint,
+                .uint => c.WGPUTextureSampleType_Uint,
+            },
+            .view_dimension = switch (res.view_dimension) {
+                .none => c.WGPUTextureViewDimension_Undefined,
+                .@"2d" => c.WGPUTextureViewDimension_2D,
+            },
+            .multisampled = @intFromBool(res.multisampled),
+            .storage_format = if (res.storage_format) |f| textureFormat(f) else c.WGPUTextureFormat_Undefined,
+            .storage_access = switch (res.storage_access) {
+                .none => c.WGPUStorageTextureAccess_BindingNotUsed,
+                .write_only => c.WGPUStorageTextureAccess_WriteOnly,
+                .read_only => c.WGPUStorageTextureAccess_ReadOnly,
+                .read_write => c.WGPUStorageTextureAccess_ReadWrite,
+            },
+        };
+        out.* = .{
+            .name = .{ .data = ep.name.ptr, .length = ep.name.len },
+            .stage = switch (ep.stage) {
+                .vertex => c.WGPUShaderStage_Vertex,
+                .fragment => c.WGPUShaderStage_Fragment,
+                .compute => c.WGPUShaderStage_Compute,
+            },
+            .workgroup_size = ep.workgroup_size,
+            .resource_count = @intCast(resources.len),
+            .resources = resources.ptr,
+            .input_count = @intCast(ep.inputs.len),
+            .inputs = (try abiIo(a, ep.inputs)).ptr,
+            .output_count = @intCast(ep.outputs.len),
+            .outputs = (try abiIo(a, ep.outputs)).ptr,
+        };
+    }
+    const result = try a.create(abi.WgzShaderReflection);
+    result.* = .{ .chain = .{ .next = null, .sType = abi.s_type_reflection }, .version = abi.abi_version, .entry_point_count = @intCast(eps.len), .entry_points = eps.ptr };
+    return result;
+}
+
+fn abiIo(a: Allocator, list: []const wgsl.spirv.reflect.Io) Allocator.Error![]abi.WgzIo {
+    const out = try a.alloc(abi.WgzIo, list.len);
+    for (list, out) |io, *o| o.* = .{
+        .location = io.location,
+        .scalar = @fromBackingInt(@intCast(@backingInt(io.scalar))),
+        .components = io.components,
+        .interpolation = @fromBackingInt(@intCast(@backingInt(io.interpolation))),
+        .sampling = @fromBackingInt(@intCast(@backingInt(io.sampling))),
+    };
+    return out;
+}
 
 /// What a dispatch came to: the output bytes, or the device's error.
 const Outcome = union(enum) { bytes: []u8, refused: []const u8 };
@@ -344,8 +439,9 @@ fn createModule(h: *Headless, code: Code) @FieldType(gpu.ShaderModule, "handle")
             wgsl_source = .{ .chain = .{ .next = null, .sType = c.WGPUSType_ShaderSourceWGSL }, .code = .{ .data = text.ptr, .length = text.len } };
             break :blk &wgsl_source.chain;
         },
-        .spirv => |words| blk: {
-            spirv_source = .{ .chain = .{ .next = null, .sType = c.WGPUSType_ShaderSourceSPIRV }, .codeSize = @intCast(words.len), .code = words.ptr };
+        .spirv => |s| blk: {
+            // wgpu-native skips the reflection, which the port reads.
+            spirv_source = .{ .chain = .{ .next = &@constCast(s.reflection).chain, .sType = c.WGPUSType_ShaderSourceSPIRV }, .codeSize = @intCast(s.words.len), .code = s.words.ptr };
             break :blk &spirv_source.chain;
         },
     };
@@ -477,10 +573,10 @@ fn runFunction(a: Allocator, h: *Headless, tally: *Tally, case: Case, fi: ir.Fun
         tally.failed += runs.len;
         return;
     }
-    switch (try dispatch(a, h, .{ .spirv = out.words }, group, input, out_stride * n, n)) {
+    switch (try dispatch(a, h, .{ .spirv = .{ .words = out.words, .reflection = try abiReflection(a, out.reflection) } }, group, input, out_stride * n, n)) {
         .bytes => |bytes| via_spirv = bytes,
         .refused => |why| {
-            const known = for (naga_refuses) |r| {
+            const known = if (!naga_lists_apply) null else for (naga_refuses) |r| {
                 if (std.mem.eql(u8, r.case, label) and std.mem.eql(u8, r.func, f.name)) break r;
             } else null;
             if (known == null or std.mem.indexOf(u8, why, known.?.message) == null) {
@@ -506,7 +602,7 @@ fn runFunction(a: Allocator, h: *Headless, tally: *Tally, case: Case, fi: ir.Fun
             const x = g orelse continue;
             const agrees = interp.approxEqual(mine, x, run.tolerance) and interp.approxEqual(run.result.?, x, run.tolerance);
             l.* = for (naga_results) |d| {
-                if (d.leg == leg and std.mem.eql(u8, d.case, label) and std.mem.eql(u8, d.line, run.line) and (d.backend == null or d.backend.? == h.info.backend)) break true;
+                if (d.leg == leg and std.mem.eql(u8, d.case, label) and std.mem.eql(u8, d.line, run.line) and resultApplies(d, h)) break true;
             } else false;
             if (!l.*) {
                 ok = ok and agrees;
