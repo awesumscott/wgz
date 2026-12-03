@@ -99,6 +99,7 @@ fn draw(time_ms: f64) void {
         },
         .key => |k| {
             std.log.info("key {s} {s}{s} mods={d}", .{ @tagName(k.key), @tagName(k.phase), if (k.repeat) " (repeat)" else "", @as(u8, @bitCast(k.mods)) });
+            if (k.char != 0) std.log.info("char {s} {s} U+{X:0>4}", .{ @tagName(k.key), @tagName(k.phase), k.char });
             if (k.key == .enter and k.phase == .down and !k.repeat) {
                 state.text_input = !state.text_input;
                 // Caret box in physical pixels; here a 2x18 px bar near the lower left, where an IME popup would show.

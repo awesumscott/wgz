@@ -66,6 +66,29 @@ pub const Config = struct {
     queue_idle_result: vc.VkResult = vc.VK_SUCCESS,
     /// Fails the creation of the binary semaphore with this index (counted from the last `reset`; the timeline is not binary).
     fail_binary_semaphore_at: ?u32 = null,
+    /// Called when a dispatch executes, to stand in for the shader: it may read and write what the bound descriptors name
+    /// (`descriptorBytes`).
+    on_dispatch: ?*const fn (info: *const Dispatch) void = null,
+};
+
+/// A dispatch as the fake GPU runs it.
+pub const Dispatch = struct {
+    /// The workgroup counts.
+    count: [3]u32,
+    /// The pipeline (slot) and the sets bound to each group of its layout (slots).
+    pipeline: usize,
+    sets: [8]?usize,
+};
+
+/// What a dispatch did and what came before it: the memory barrier (the first of the last barrier command) recorded since the
+/// previous dispatch, if any.
+pub const DispatchRecord = struct {
+    count: [3]u32 = .{ 0, 0, 0 },
+    barrier: bool = false,
+    src_stage: u64 = 0,
+    src_access: u64 = 0,
+    dst_stage: u64 = 0,
+    dst_access: u64 = 0,
 };
 
 /// A window surface. The defaults are a Win32 window: its client area is the only extent a swapchain may have, and a swapchain of
@@ -116,6 +139,12 @@ pub const Seen = struct {
     dynamic_rendering_enabled: bool = false,
     synchronization2_enabled: bool = false,
     maintenance4_enabled: bool = false,
+    uniform_standard_layout_enabled: bool = false,
+    robust_image_access_enabled: bool = false,
+    demote_enabled: bool = false,
+    zero_init_workgroup_enabled: bool = false,
+    /// The core features the device was created with (`VkPhysicalDeviceFeatures` of the chain's features2).
+    core_features: vc.VkPhysicalDeviceFeatures = .{},
     timeline_semaphore_created: bool = false,
     wait_calls: u32 = 0,
     wait_timeout_ns: u64 = 0,
@@ -216,6 +245,29 @@ pub const Seen = struct {
     submit_waits: u32 = 0,
     last_submit_waits: u32 = 0,
     binary_signals: u32 = 0,
+    live_shaders: i32 = 0,
+    live_set_layouts: i32 = 0,
+    live_pipeline_layouts: i32 = 0,
+    live_descriptor_pools: i32 = 0,
+    live_sets: i32 = 0,
+    live_pipelines: i32 = 0,
+    shader_creates: u32 = 0,
+    pipeline_creates: u32 = 0,
+    descriptor_pool_creates: u32 = 0,
+    set_allocs: u32 = 0,
+    set_frees: u32 = 0,
+    descriptor_writes: u32 = 0,
+    /// The size in words of the last shader module, and the entry point name of the last compute pipeline.
+    last_shader_words: u32 = 0,
+    last_entry_name: [32]u8 = @splat(0),
+    /// The sizes the last descriptor pool was made with, by descriptor type (`VK_DESCRIPTOR_TYPE_*`), and its set count.
+    last_pool_sizes: [16]u32 = @splat(0),
+    last_pool_sets: u32 = 0,
+    /// The descriptor sets and pipelines bound, and the dispatches executed, with a record of the first sixteen.
+    pipeline_binds: u32 = 0,
+    set_binds: u32 = 0,
+    dispatches: u32 = 0,
+    dispatch_log: [16]DispatchRecord = @splat(.{}),
     /// Things the port did that Vulkan forbids (copies out of range, missing usage, an unended command buffer submitted).
     violations: u32 = 0,
     /// Calls that count for `Config.fail_at`, and whether one was failed.
@@ -279,6 +331,12 @@ pub fn reset(c: Config) void {
     surfs = @splat(.{});
     swaps = @splat(.{});
     pending_presents = @splat(null);
+    shaders = @splat(.{});
+    set_layouts = @splat(.{});
+    pipe_layouts = @splat(.{});
+    desc_pools = @splat(.{});
+    sets = @splat(.{});
+    pipelines = @splat(.{});
 }
 
 /// The fake loader.
@@ -419,7 +477,17 @@ const impl = struct {
         feats.*.features.fragmentStoresAndAtomics = @intFromBool(f.fragment_stores_and_atomics);
         feats.*.features.fullDrawIndexUint32 = @intFromBool(f.full_draw_index_uint32);
         feats.*.features.depthBiasClamp = @intFromBool(f.depth_bias_clamp);
+        feats.*.features.robustBufferAccess = @intFromBool(f.robust_buffer_access);
         feats.*.features.samplerAnisotropy = @intFromBool(f.sampler_anisotropy);
+        feats.*.features.shaderStorageImageExtendedFormats = @intFromBool(f.shader_storage_image_extended_formats);
+        feats.*.features.shaderStorageImageWriteWithoutFormat = @intFromBool(f.shader_storage_image_write_without_format);
+        feats.*.features.sampleRateShading = @intFromBool(f.sample_rate_shading);
+        var node: [*c]const vc.VkBaseInStructure = @ptrCast(@alignCast(feats.*.pNext));
+        while (node != null) : (node = node.*.pNext) {
+            if (node.*.sType != vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES) continue;
+            const v12: [*c]vc.VkPhysicalDeviceVulkan12Features = @ptrCast(@alignCast(@constCast(node)));
+            v12.*.uniformBufferStandardLayout = @intFromBool(f.uniform_buffer_standard_layout);
+        }
     }
 
     pub fn vkGetPhysicalDeviceQueueFamilyProperties(physical: vc.VkPhysicalDevice, count: [*c]u32, out: [*c]vc.VkQueueFamilyProperties) callconv(.c) void {
@@ -447,15 +515,23 @@ const impl = struct {
         var node: [*c]const vc.VkBaseInStructure = @ptrCast(@alignCast(info.*.pNext));
         while (node != null) : (node = node.*.pNext) {
             switch (node.*.sType) {
+                vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 => {
+                    const f: [*c]const vc.VkPhysicalDeviceFeatures2 = @ptrCast(@alignCast(node));
+                    seen.core_features = f.*.features;
+                },
                 vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES => {
                     const f: [*c]const vc.VkPhysicalDeviceVulkan12Features = @ptrCast(@alignCast(node));
                     seen.timeline_semaphore_enabled = f.*.timelineSemaphore != 0;
+                    seen.uniform_standard_layout_enabled = f.*.uniformBufferStandardLayout != 0;
                 },
                 vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES => {
                     const f: [*c]const vc.VkPhysicalDeviceVulkan13Features = @ptrCast(@alignCast(node));
                     seen.dynamic_rendering_enabled = f.*.dynamicRendering != 0;
                     seen.synchronization2_enabled = f.*.synchronization2 != 0;
                     seen.maintenance4_enabled = f.*.maintenance4 != 0;
+                    seen.robust_image_access_enabled = f.*.robustImageAccess != 0;
+                    seen.demote_enabled = f.*.shaderDemoteToHelperInvocation != 0;
+                    seen.zero_init_workgroup_enabled = f.*.shaderZeroInitializeWorkgroupMemory != 0;
                 },
                 else => {},
             }
@@ -948,7 +1024,14 @@ const impl = struct {
                         views[a.view].inflight = signal;
                         imgs[views[a.view].image].inflight = signal;
                     },
-                    .end_rendering => {},
+                    .end_rendering, .dispatch => {},
+                    .bind_pipeline => |pl| pipelines[pl].inflight = signal,
+                    .bind_sets => |bs| for (bs.sets[0..bs.count]) |si| {
+                        sets[si].inflight = signal;
+                        for (sets[si].written) |w| {
+                            if (w) |d| bufs[d.buffer].inflight = signal;
+                        }
+                    },
                 };
             }
             queued[queued_len] = entry;
@@ -957,6 +1040,218 @@ const impl = struct {
         }
         syncExecute();
         return vc.VK_SUCCESS;
+    }
+
+    // ------------------------------------------------------------ shaders, descriptors, compute pipelines
+
+    pub fn vkCreateShaderModule(_: vc.VkDevice, info: [*c]const vc.VkShaderModuleCreateInfo, _: [*c]const vc.VkAllocationCallbacks, out: [*c]vc.VkShaderModule) callconv(.c) vc.VkResult {
+        if (failNow()) return config.fail_result;
+        const i = freeSlot(&shaders) orelse return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
+        // SPIR-V is whole words that start with the magic number.
+        _ = bad(info.*.codeSize == 0 or info.*.codeSize % 4 != 0 or info.*.pCode[0] != 0x07230203, @src());
+        shaders[i] = .{ .used = true };
+        out.* = handle(vc.VkShaderModule, shader_tag + i * 8);
+        seen.live_shaders += 1;
+        seen.shader_creates += 1;
+        seen.last_shader_words = @intCast(info.*.codeSize / 4);
+        return vc.VK_SUCCESS;
+    }
+
+    pub fn vkDestroyShaderModule(_: vc.VkDevice, module: vc.VkShaderModule, _: [*c]const vc.VkAllocationCallbacks) callconv(.c) void {
+        const i = (@intFromPtr(module) - shader_tag) / 8;
+        std.debug.assert(shaders[i].used);
+        shaders[i] = .{};
+        seen.live_shaders -= 1;
+    }
+
+    pub fn vkCreateDescriptorSetLayout(_: vc.VkDevice, info: [*c]const vc.VkDescriptorSetLayoutCreateInfo, _: [*c]const vc.VkAllocationCallbacks, out: [*c]vc.VkDescriptorSetLayout) callconv(.c) vc.VkResult {
+        if (failNow()) return config.fail_result;
+        const i = freeSlot(&set_layouts) orelse return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
+        var l: SetLayout = .{ .used = true };
+        if (bad(info.*.bindingCount > l.bindings.len, @src())) return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
+        l.count = @intCast(info.*.bindingCount);
+        for (info.*.pBindings[0..info.*.bindingCount], l.bindings[0..l.count], 0..) |b, *out_b, n| {
+            // Bindings are unique, and a binding has one descriptor of a type the port makes.
+            for (l.bindings[0..n]) |earlier| _ = bad(earlier.binding == b.binding, @src());
+            _ = bad(b.descriptorCount != 1 or b.stageFlags == 0, @src());
+            out_b.* = .{ .binding = b.binding, .descriptor_type = b.descriptorType, .stages = b.stageFlags };
+        }
+        set_layouts[i] = l;
+        out.* = handle(vc.VkDescriptorSetLayout, set_layout_tag + i * 8);
+        seen.live_set_layouts += 1;
+        return vc.VK_SUCCESS;
+    }
+
+    pub fn vkDestroyDescriptorSetLayout(_: vc.VkDevice, layout: vc.VkDescriptorSetLayout, _: [*c]const vc.VkAllocationCallbacks) callconv(.c) void {
+        const i = (@intFromPtr(layout) - set_layout_tag) / 8;
+        std.debug.assert(set_layouts[i].used);
+        set_layouts[i] = .{};
+        seen.live_set_layouts -= 1;
+    }
+
+    pub fn vkCreatePipelineLayout(_: vc.VkDevice, info: [*c]const vc.VkPipelineLayoutCreateInfo, _: [*c]const vc.VkAllocationCallbacks, out: [*c]vc.VkPipelineLayout) callconv(.c) vc.VkResult {
+        if (failNow()) return config.fail_result;
+        const i = freeSlot(&pipe_layouts) orelse return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
+        var l: PipeLayout = .{ .used = true };
+        if (bad(info.*.setLayoutCount > l.sets.len or info.*.pushConstantRangeCount != 0, @src())) return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
+        l.count = @intCast(info.*.setLayoutCount);
+        for (info.*.pSetLayouts[0..info.*.setLayoutCount], l.sets[0..l.count]) |sl, *o| {
+            o.* = (@intFromPtr(sl) - set_layout_tag) / 8;
+            _ = bad(!set_layouts[o.*].used, @src());
+        }
+        pipe_layouts[i] = l;
+        out.* = handle(vc.VkPipelineLayout, pipe_layout_tag + i * 8);
+        seen.live_pipeline_layouts += 1;
+        return vc.VK_SUCCESS;
+    }
+
+    pub fn vkDestroyPipelineLayout(_: vc.VkDevice, layout: vc.VkPipelineLayout, _: [*c]const vc.VkAllocationCallbacks) callconv(.c) void {
+        const i = (@intFromPtr(layout) - pipe_layout_tag) / 8;
+        std.debug.assert(pipe_layouts[i].used);
+        pipe_layouts[i] = .{};
+        seen.live_pipeline_layouts -= 1;
+    }
+
+    pub fn vkCreateDescriptorPool(_: vc.VkDevice, info: [*c]const vc.VkDescriptorPoolCreateInfo, _: [*c]const vc.VkAllocationCallbacks, out: [*c]vc.VkDescriptorPool) callconv(.c) vc.VkResult {
+        if (failNow()) return config.fail_result;
+        const i = freeSlot(&desc_pools) orelse return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
+        var p: DescPool = .{ .used = true, .max_sets = info.*.maxSets, .frees = info.*.flags & vc.VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT != 0 };
+        _ = bad(info.*.maxSets == 0 or info.*.poolSizeCount == 0, @src());
+        seen.last_pool_sizes = @splat(0);
+        for (info.*.pPoolSizes[0..info.*.poolSizeCount]) |ps| {
+            _ = bad(ps.descriptorCount == 0 or ps.type >= p.sizes.len, @src());
+            if (ps.type < p.sizes.len) {
+                p.sizes[ps.type] += ps.descriptorCount;
+                seen.last_pool_sizes[ps.type] += ps.descriptorCount;
+            }
+        }
+        desc_pools[i] = p;
+        out.* = handle(vc.VkDescriptorPool, desc_pool_tag + i * 8);
+        seen.live_descriptor_pools += 1;
+        seen.descriptor_pool_creates += 1;
+        seen.last_pool_sets = info.*.maxSets;
+        return vc.VK_SUCCESS;
+    }
+
+    pub fn vkDestroyDescriptorPool(_: vc.VkDevice, pool: vc.VkDescriptorPool, _: [*c]const vc.VkAllocationCallbacks) callconv(.c) void {
+        const i = (@intFromPtr(pool) - desc_pool_tag) / 8;
+        std.debug.assert(desc_pools[i].used);
+        // The port frees every set before its pool goes.
+        for (&sets) |*set| _ = bad(set.used and set.pool == i, @src());
+        desc_pools[i] = .{};
+        seen.live_descriptor_pools -= 1;
+    }
+
+    pub fn vkAllocateDescriptorSets(_: vc.VkDevice, info: [*c]const vc.VkDescriptorSetAllocateInfo, out: [*c]vc.VkDescriptorSet) callconv(.c) vc.VkResult {
+        if (failNow()) return config.fail_result;
+        if (bad(info.*.descriptorSetCount != 1, @src())) return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
+        const pi = (@intFromPtr(info.*.descriptorPool) - desc_pool_tag) / 8;
+        const pool = &desc_pools[pi];
+        const li = (@intFromPtr(info.*.pSetLayouts[0]) - set_layout_tag) / 8;
+        _ = bad(!pool.used or !set_layouts[li].used, @src());
+        const i = freeSlot(&sets) orelse return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
+        // The port counts its pools' room itself, so asking for more than a pool has is its bug.
+        var need: [16]u32 = @splat(0);
+        for (set_layouts[li].bindings[0..set_layouts[li].count]) |b| need[b.descriptor_type] += 1;
+        var over = pool.live_sets >= pool.max_sets;
+        for (need, pool.used_sizes, pool.sizes) |n, have, cap| over = over or have + n > cap;
+        if (bad(over, @src())) return vc.VK_ERROR_OUT_OF_POOL_MEMORY;
+        pool.live_sets += 1;
+        for (&pool.used_sizes, need) |*u, n| u.* += n;
+        sets[i] = .{ .used = true, .pool = pi, .layout = li };
+        out[0] = handle(vc.VkDescriptorSet, set_tag + i * 8);
+        seen.live_sets += 1;
+        seen.set_allocs += 1;
+        return vc.VK_SUCCESS;
+    }
+
+    pub fn vkFreeDescriptorSets(_: vc.VkDevice, pool: vc.VkDescriptorPool, count: u32, list: [*c]const vc.VkDescriptorSet) callconv(.c) vc.VkResult {
+        const pi = (@intFromPtr(pool) - desc_pool_tag) / 8;
+        _ = bad(!desc_pools[pi].frees, @src());
+        for (list[0..count]) |h| {
+            const i = (@intFromPtr(h) - set_tag) / 8;
+            const set = &sets[i];
+            if (bad(!set.used or set.pool != pi or (set.inflight > executed_through and !dead), @src())) continue;
+            const p = &desc_pools[pi];
+            p.live_sets -= 1;
+            var need: [16]u32 = @splat(0);
+            for (set_layouts[set.layout].bindings[0..set_layouts[set.layout].count]) |b| need[b.descriptor_type] += 1;
+            for (&p.used_sizes, need) |*u, n| u.* -= n;
+            set.* = .{};
+            seen.live_sets -= 1;
+            seen.set_frees += 1;
+        }
+        return vc.VK_SUCCESS;
+    }
+
+    pub fn vkUpdateDescriptorSets(_: vc.VkDevice, write_count: u32, writes: [*c]const vc.VkWriteDescriptorSet, copy_count: u32, _: [*c]const vc.VkCopyDescriptorSet) callconv(.c) void {
+        _ = bad(copy_count != 0, @src());
+        for (writes[0..write_count]) |w| {
+            const i = (@intFromPtr(w.dstSet) - set_tag) / 8;
+            if (bad(!sets[i].used or w.descriptorCount != 1 or w.pBufferInfo == null, @src())) continue;
+            const l = set_layouts[sets[i].layout];
+            const slot = for (l.bindings[0..l.count], 0..) |b, n| {
+                if (b.binding == w.dstBinding) break n;
+            } else l.count;
+            if (bad(slot == l.count, @src())) continue; // a binding the layout does not have
+            _ = bad(l.bindings[slot].descriptor_type != w.descriptorType, @src());
+            const bi = w.pBufferInfo[0];
+            const bx = bufferIndex(bi.buffer);
+            const buf = bufs[bx];
+            const want: u32 = if (w.descriptorType == vc.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) vc.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT else vc.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+            // The range lies inside the buffer and the buffer has the usage the descriptor type needs.
+            _ = bad(!buf.used or bi.offset + bi.range > buf.size or bi.range == 0 or buf.usage & want == 0, @src());
+            sets[i].written[slot] = .{ .buffer = bx, .offset = bi.offset, .range = bi.range };
+            seen.descriptor_writes += 1;
+        }
+    }
+
+    pub fn vkCreateComputePipelines(_: vc.VkDevice, _: vc.VkPipelineCache, count: u32, infos: [*c]const vc.VkComputePipelineCreateInfo, _: [*c]const vc.VkAllocationCallbacks, out: [*c]vc.VkPipeline) callconv(.c) vc.VkResult {
+        if (failNow()) return config.fail_result;
+        if (bad(count != 1, @src())) return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
+        const info = infos[0];
+        const i = freeSlot(&pipelines) orelse return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
+        const li = (@intFromPtr(info.layout) - pipe_layout_tag) / 8;
+        const mi = (@intFromPtr(info.stage.module) - shader_tag) / 8;
+        _ = bad(!pipe_layouts[li].used or !shaders[mi].used or info.stage.stage != vc.VK_SHADER_STAGE_COMPUTE_BIT or info.stage.pName == null, @src());
+        pipelines[i] = .{ .used = true, .layout = li };
+        seen.last_entry_name = @splat(0);
+        const name = std.mem.span(info.stage.pName);
+        @memcpy(seen.last_entry_name[0..@min(name.len, 31)], name[0..@min(name.len, 31)]);
+        out[0] = handle(vc.VkPipeline, pipeline_tag + i * 8);
+        seen.live_pipelines += 1;
+        seen.pipeline_creates += 1;
+        return vc.VK_SUCCESS;
+    }
+
+    pub fn vkDestroyPipeline(_: vc.VkDevice, pipeline: vc.VkPipeline, _: [*c]const vc.VkAllocationCallbacks) callconv(.c) void {
+        const i = (@intFromPtr(pipeline) - pipeline_tag) / 8;
+        std.debug.assert(pipelines[i].used);
+        if (pipelines[i].inflight > executed_through and !dead) violate(@src());
+        pipelines[i] = .{};
+        seen.live_pipelines -= 1;
+    }
+
+    pub fn vkCmdBindPipeline(cmd: vc.VkCommandBuffer, point: vc.VkPipelineBindPoint, pipeline: vc.VkPipeline) callconv(.c) void {
+        const slot = &cmds[cmdIndex(cmd)];
+        if (slot.state != .recording or point != vc.VK_PIPELINE_BIND_POINT_COMPUTE) violate(@src());
+        slot.ops.append(std.heap.page_allocator, .{ .bind_pipeline = (@intFromPtr(pipeline) - pipeline_tag) / 8 }) catch @panic("fake: out of memory");
+    }
+
+    pub fn vkCmdBindDescriptorSets(cmd: vc.VkCommandBuffer, point: vc.VkPipelineBindPoint, layout: vc.VkPipelineLayout, first: u32, count: u32, list: [*c]const vc.VkDescriptorSet, dynamic_count: u32, _: [*c]const u32) callconv(.c) void {
+        const slot = &cmds[cmdIndex(cmd)];
+        if (bad(slot.state != .recording or point != vc.VK_PIPELINE_BIND_POINT_COMPUTE or dynamic_count != 0 or count > 8, @src())) return;
+        const li = (@intFromPtr(layout) - pipe_layout_tag) / 8;
+        _ = bad(!pipe_layouts[li].used or first + count > pipe_layouts[li].count, @src());
+        var op: @FieldType(Op, "bind_sets") = .{ .first = first, .count = @intCast(count), .sets = undefined };
+        for (list[0..count], op.sets[0..count]) |h, *o| o.* = (@intFromPtr(h) - set_tag) / 8;
+        slot.ops.append(std.heap.page_allocator, .{ .bind_sets = op }) catch @panic("fake: out of memory");
+    }
+
+    pub fn vkCmdDispatch(cmd: vc.VkCommandBuffer, x: u32, y: u32, z: u32) callconv(.c) void {
+        const slot = &cmds[cmdIndex(cmd)];
+        if (slot.state != .recording) violate(@src());
+        slot.ops.append(std.heap.page_allocator, .{ .dispatch = .{ x, y, z } }) catch @panic("fake: out of memory");
     }
 
     // ------------------------------------------------------------ surfaces and swapchains
@@ -1427,9 +1722,60 @@ const Op = union(enum) {
     clear_image: struct { img: usize, layout: vc.VkImageLayout, range: vc.VkImageSubresourceRange, color: vc.VkClearColorValue, depth_stencil: bool, ds: vc.VkClearDepthStencilValue },
     begin_rendering: struct { att: [8]Attachment = undefined, count: u8 = 0, width: u32, height: u32 },
     end_rendering,
+    bind_pipeline: usize,
+    bind_sets: struct { first: u32, count: u8, sets: [8]usize },
+    dispatch: [3]u32,
 };
 
 const image_tag = 0x40_0000;
+const shader_tag = 0x90_0000;
+const set_layout_tag = 0xA0_0000;
+const pipe_layout_tag = 0xB0_0000;
+const desc_pool_tag = 0xC0_0000;
+const set_tag = 0xD0_0000;
+const pipeline_tag = 0xE0_0000;
+
+const Shader = struct { used: bool = false };
+const SetBinding = struct { binding: u32 = 0, descriptor_type: vc.VkDescriptorType = 0, stages: u32 = 0 };
+const SetLayout = struct { used: bool = false, count: u8 = 0, bindings: [16]SetBinding = @splat(.{}) };
+const PipeLayout = struct { used: bool = false, count: u8 = 0, sets: [8]usize = @splat(0) };
+const DescPool = struct {
+    used: bool = false,
+    frees: bool = false,
+    max_sets: u32 = 0,
+    live_sets: u32 = 0,
+    sizes: [16]u32 = @splat(0),
+    used_sizes: [16]u32 = @splat(0),
+};
+const Written = struct { buffer: usize, offset: u64, range: u64 };
+const DescSet = struct { used: bool = false, pool: usize = 0, layout: usize = 0, inflight: u64 = 0, written: [16]?Written = @splat(null) };
+const FakePipeline = struct { used: bool = false, layout: usize = 0, inflight: u64 = 0 };
+
+var shaders: [64]Shader = @splat(.{});
+var set_layouts: [64]SetLayout = @splat(.{});
+var pipe_layouts: [64]PipeLayout = @splat(.{});
+var desc_pools: [16]DescPool = @splat(.{});
+var sets: [256]DescSet = @splat(.{});
+var pipelines: [64]FakePipeline = @splat(.{});
+
+/// The first unused slot of `list`.
+fn freeSlot(list: anytype) ?usize {
+    for (list, 0..) |*item, i| {
+        if (!item.used) return i;
+    }
+    return null;
+}
+
+/// The bytes the buffer bound at `binding` of descriptor set slot `set` covers, or null.
+pub fn descriptorBytes(set: usize, binding: u32) ?[]u8 {
+    const l = set_layouts[sets[set].layout];
+    for (l.bindings[0..l.count], 0..) |b, n| {
+        if (b.binding != binding) continue;
+        const w = sets[set].written[n] orelse return null;
+        return bufferBytes(w.buffer, w.offset, w.range);
+    }
+    return null;
+}
 const view_tag = 0x50_0000;
 
 const Img = struct {
@@ -1719,8 +2065,50 @@ fn bufferBytes(i: usize, offset: u64, size: u64) ?[]u8 {
     return mems[b.mem].data[@intCast(b.offset + offset)..][0..@intCast(size)];
 }
 
+/// What a command buffer has bound so far as it executes.
+const Run = struct {
+    pipeline: ?usize = null,
+    sets: [8]?usize = @splat(null),
+    /// The first memory barrier recorded since the last dispatch.
+    barrier: ?vc.VkMemoryBarrier2 = null,
+};
+
+fn execDispatch(run: *Run, count: [3]u32) void {
+    defer run.barrier = null;
+    const pl = run.pipeline orelse return violate(@src());
+    const layout = pipe_layouts[pipelines[pl].layout];
+    // Every group the pipeline's layout has is bound to a set of an identical layout (what the shader's bindings need).
+    for (layout.sets[0..layout.count], 0..) |want, i| {
+        const si = run.sets[i] orelse return violate(@src());
+        const have = set_layouts[sets[si].layout];
+        const need = set_layouts[want];
+        if (bad(have.count != need.count, @src())) return;
+        for (have.bindings[0..have.count], need.bindings[0..need.count]) |a, b| {
+            if (bad(a.binding != b.binding or a.descriptor_type != b.descriptor_type or a.stages != b.stages, @src())) return;
+        }
+        for (sets[si].written[0..have.count]) |w| {
+            const d = w orelse return violate(@src()); // a binding the shader may read was never written
+            if (bad(!bufs[d.buffer].used or !bufs[d.buffer].bound, @src())) return;
+        }
+    }
+    if (seen.dispatches < seen.dispatch_log.len) {
+        const b = run.barrier;
+        seen.dispatch_log[seen.dispatches] = .{
+            .count = count,
+            .barrier = b != null,
+            .src_stage = if (b) |x| x.srcStageMask else 0,
+            .src_access = if (b) |x| x.srcAccessMask else 0,
+            .dst_stage = if (b) |x| x.dstStageMask else 0,
+            .dst_access = if (b) |x| x.dstAccessMask else 0,
+        };
+    }
+    seen.dispatches += 1;
+    if (config.on_dispatch) |hook| hook(&.{ .count = count, .pipeline = pl, .sets = run.sets });
+}
+
 fn execute(cmd: *Cmd) void {
     if (cmd.state != .executable) violate(@src());
+    var run: Run = .{};
     for (cmd.ops.items) |op| switch (op) {
         .copy => |cp| {
             const src = bufferBytes(cp.src, cp.src_offset, cp.size);
@@ -1738,6 +2126,7 @@ fn execute(cmd: *Cmd) void {
             seen.fills += 1;
         },
         .barrier => |b| {
+            if (b.count != 0 and run.barrier == null) run.barrier = b.first;
             seen.barrier_calls += 1;
             seen.memory_barriers += b.count;
             seen.last_barrier_src_stage = b.first.srcStageMask;
@@ -1767,6 +2156,19 @@ fn execute(cmd: *Cmd) void {
                 im.layout = ib.new;
             }
         },
+        .bind_pipeline => |pl| {
+            if (bad(!pipelines[pl].used, @src())) continue;
+            run.pipeline = pl;
+            seen.pipeline_binds += 1;
+        },
+        .bind_sets => |bs| {
+            for (bs.sets[0..bs.count], bs.first..) |si, at| {
+                if (bad(!sets[si].used, @src())) continue;
+                run.sets[at] = si;
+                seen.set_binds += 1;
+            }
+        },
+        .dispatch => |count| execDispatch(&run, count),
         .buffer_image => |bi| execBufferImage(bi),
         .image_image => |ii| execImageImage(ii),
         .clear_image => |ci| execClear(ci),
@@ -1999,6 +2401,25 @@ fn execEnd() void {
 /// free or unbound.
 pub fn bufferContents(index: usize) ?[]u8 {
     return bufferBytes(index, 0, bufs[index].size);
+}
+
+test "the fake answers out of host memory when it has no free slot for another descriptor pool" {
+    reset(.{});
+    defer reset(.{});
+    const dev: vc.VkDevice = null;
+    var sizes = [_]vc.VkDescriptorPoolSize{.{ .type = vc.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1 }};
+    const info: vc.VkDescriptorPoolCreateInfo = .{
+        .sType = vc.VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+        .maxSets = 1,
+        .poolSizeCount = 1,
+        .pPoolSizes = &sizes,
+    };
+    var made: [desc_pools.len]vc.VkDescriptorPool = undefined;
+    for (&made) |*p| try vk.check(impl.vkCreateDescriptorPool(dev, &info, null, p));
+    var extra: vc.VkDescriptorPool = null;
+    try std.testing.expectEqual(vc.VK_ERROR_OUT_OF_HOST_MEMORY, impl.vkCreateDescriptorPool(dev, &info, null, &extra));
+    for (made) |p| impl.vkDestroyDescriptorPool(dev, p, null);
+    try std.testing.expectEqual(@as(u32, 0), seen.violations);
 }
 
 test "the fake counts a format or a clear value it does not model as a violation instead of guessing" {

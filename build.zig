@@ -217,6 +217,8 @@ pub const PortImports = struct {
     fault: *std.Build.Module,
     /// `wgz_options`.
     options: *std.Build.Module,
+    /// `src/port/shader_abi.zig`, the module wgz and the generated shader modules share, whose reflection structs the port reads.
+    abi: *std.Build.Module,
 };
 
 /// The Zig webgpu.h port for `target`. Its exports replace libwgpu_native; wgz imports it as `wgz_port` (see `createWgz`).
@@ -231,17 +233,26 @@ pub fn createPort(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std
             .{ .name = "vk_c", .module = imports.vk_c },
             .{ .name = "fault", .module = imports.fault },
             .{ .name = "wgz_options", .module = imports.options },
+            .{ .name = "shader_abi", .module = imports.abi },
         },
     });
 }
 
 /// The port with freshly built inputs, for its own test step (which runs whatever `-Dgpu-impl` is).
 fn createStandalonePort(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, ndk: []const u8, validation: ?bool) !*std.Build.Module {
+    const c_mod = try translateWebgpu(b, target, optimize, ndk);
+    const options = optionsModule(b, .port, resolveShaderFormat(.auto, .port, false), validation, optimize);
     return createPort(b, target, optimize, .{
-        .c = try translateWebgpu(b, target, optimize, ndk),
+        .c = c_mod,
         .vk_c = try translateVulkan(b, target, optimize),
         .fault = faultModule(b, target, optimize),
-        .options = optionsModule(b, .port, resolveShaderFormat(.auto, .port, false), validation, optimize),
+        .options = options,
+        .abi = b.createModule(.{
+            .root_source_file = b.path("src/port/shader_abi.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{ .{ .name = "wgz_options", .module = options }, .{ .name = "c", .module = c_mod } },
+        }),
     });
 }
 
@@ -696,6 +707,7 @@ pub fn createWgz(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.
             .vk_c = try translateVulkan(b, target, optimize),
             .fault = fault_mod,
             .options = options_mod,
+            .abi = abi_mod,
         }));
         if (t.abi.isAndroid()) {
             // dlopen for libvulkan, logcat; the NDK's per-API stubs by path (Zig's library search ignores the `--libc` crt_dir).

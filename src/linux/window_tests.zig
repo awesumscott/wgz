@@ -235,15 +235,16 @@ test "Xft.dpi in RESOURCE_MANAGER sets the scale, at creation and when it change
     try T.expectEqual(@as(usize, 2), seen.metrics_calls);
 }
 
-test "a WM_DELETE_WINDOW message makes pump false" {
+test "a WM_DELETE_WINDOW message is a close request: pump stays true and the window survives until the host closes it" {
     const rig = try Rig.start();
     defer rig.stop();
     const host = try HostWindow.create(T.allocator, "t", 100, 100, false, .auto);
     defer host.destroy();
     try T.expect(host.pump());
+    try T.expect(!host.takeCloseRequest());
     const protocols = try rig.atom("WM_PROTOCOLS");
     const delete = try rig.atom("WM_DELETE_WINDOW");
-    // Another protocol, the delete atom as a message type, and a message for another window do not close it.
+    // Another protocol, the delete atom as a message type, and a message for another window are not a close request.
     const other = x11.clientMessageEvent(host.window, protocols, .{ 99999, 0, 0, 0, 0 });
     try rig.poke.sendEvent(host.window, false, 0, &other);
     const unrelated = x11.clientMessageEvent(host.window, delete, .{ delete, 0, 0, 0, 0 });
@@ -251,12 +252,79 @@ test "a WM_DELETE_WINDOW message makes pump false" {
     try rig.poke.sync();
     host.wait(200);
     try T.expect(host.pump());
+    try T.expect(!host.takeCloseRequest());
     const ev = x11.clientMessageEvent(host.window, protocols, .{ delete, 0, 0, 0, 0 });
     try rig.poke.sendEvent(host.window, false, 0, &ev);
     try rig.poke.sync();
     host.wait(5000);
+    // Delivered, and ignored: the host keeps pumping and the server still has the window.
+    try T.expect(host.pump());
+    try T.expect(host.takeCloseRequest());
+    try T.expect(!host.takeCloseRequest());
+    try T.expect(host.pump());
+    _ = try rig.poke.geometry(host.window);
+    // Two requests before one take are one request.
+    try rig.poke.sendEvent(host.window, false, 0, &ev);
+    try rig.poke.sendEvent(host.window, false, 0, &ev);
+    try rig.poke.sync();
+    host.wait(5000);
+    try T.expect(host.pump());
+    try T.expect(host.takeCloseRequest());
+    try T.expect(!host.takeCloseRequest());
+}
+
+test "accepting a close request: close destroys the window, pump is false, and the child and host go on to destroy cleanly" {
+    const rig = try Rig.start();
+    defer rig.stop();
+    const host = try HostWindow.create(T.allocator, "t", 100, 100, false, .auto);
+    defer host.destroy();
+    const child = try ChildWindow.create(T.allocator, .{ .host = host }, .{});
+    defer child.destroy();
+    host.attach(child);
+    const protocols = try rig.atom("WM_PROTOCOLS");
+    const delete = try rig.atom("WM_DELETE_WINDOW");
+    const ev = x11.clientMessageEvent(host.window, protocols, .{ delete, 0, 0, 0, 0 });
+    try rig.poke.sendEvent(host.window, false, 0, &ev);
+    try rig.poke.sync();
+    host.wait(5000);
+    try T.expect(host.pump());
+    try T.expect(host.takeCloseRequest());
+    host.close();
     try T.expect(!host.pump());
     try T.expect(!host.pump());
+    try host.conn.sync(); // the server has handled the destroy before the other connection asks
+    try T.expectError(error.RequestFailed, rig.poke.geometry(host.window));
+    host.close(); // closing twice is harmless
+}
+
+const Closer = struct {
+    poke: *x11.Conn,
+    window: u32,
+    protocols: u32,
+    delete: u32,
+
+    fn run(self: *Closer) void {
+        std.Io.sleep(T.io, .fromMilliseconds(50), .awake) catch {};
+        const ev = x11.clientMessageEvent(self.window, self.protocols, .{ self.delete, 0, 0, 0, 0 });
+        self.poke.sendEvent(self.window, false, 0, &ev) catch {};
+        self.poke.sync() catch {};
+    }
+};
+
+test "wait returns when a close request arrives from the server" {
+    const rig = try Rig.start();
+    defer rig.stop();
+    const host = try HostWindow.create(T.allocator, "t", 100, 100, false, .auto);
+    defer host.destroy();
+    var c: Closer = .{ .poke = &rig.poke, .window = host.window, .protocols = try rig.atom("WM_PROTOCOLS"), .delete = try rig.atom("WM_DELETE_WINDOW") };
+    const t = try std.Thread.spawn(.{}, Closer.run, .{&c});
+    const start = nowNs();
+    host.wait(10_000);
+    const took = nowNs() - start;
+    t.join();
+    try T.expect(took < 2000 * std.time.ns_per_ms);
+    try T.expect(host.pump());
+    try T.expect(host.takeCloseRequest());
 }
 
 test "a ping from the window manager is sent back to the root window" {

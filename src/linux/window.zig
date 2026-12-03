@@ -13,6 +13,7 @@ const std = @import("std");
 const linux = std.os.linux;
 const input = @import("../input.zig");
 const x11 = @import("x11.zig");
+const x11_xkb = @import("x11_xkb.zig");
 const xcb = @import("xcb.zig");
 const gpu = @import("../gpu.zig");
 const surface = @import("../surface.zig");
@@ -35,7 +36,7 @@ pub const Error = error{
     ConnectFailed,
     /// The server refused the connection's authorisation cookie.
     AuthFailed,
-    /// The server lacks XInput 2.2, which pointer input needs.
+    /// The server lacks XInput 2.2, which pointer input needs, or XKEYBOARD, which `ChildOptions.keyboard` needs.
     MissingExtension,
     CreateWindowFailed,
 };
@@ -53,7 +54,14 @@ pub const ChildOptions = struct {
     y: i32 = 0,
     width: u32 = 1,
     height: u32 = 1,
+    /// Report keys and focus, and take keyboard focus when a pointer goes down (`ChildWindow.takeFocus`). Off by default so a host
+    /// UI framework that owns the keyboard keeps it: with `false` the window selects no key or focus events, never touches the
+    /// input focus, and `setTextInput` does nothing.
+    keyboard: bool = false,
 };
+
+/// What a keyboard child selects beyond the window's own events.
+const key_mask = x11.mask.key_press | x11.mask.key_release | x11.mask.focus_change;
 
 /// What creating a window can fail with.
 const CreateError = Error || std.mem.Allocator.Error;
@@ -112,6 +120,12 @@ pub const ChildWindow = struct {
     damage_ctx: ?*anyopaque = null,
     /// The connection was lost or the window destroyed.
     closed: bool = false,
+    /// Key and focus handling (`ChildOptions.keyboard`); null when off.
+    xkb: ?x11_xkb.Xkb = null,
+    /// Window thread only: keys currently down, released with `up` events when focus is lost.
+    held: input.HeldKeys = .{},
+    /// Server time of the last key event, which the releases made up on focus loss carry.
+    key_time: u32 = 0,
     /// The display name the surface's own connection opens (a copy; null reads `DISPLAY`).
     display: ?[:0]u8 = null,
     /// The connection made for Vulkan by `createSurface`.
@@ -161,12 +175,16 @@ pub const ChildWindow = struct {
             .scale_bits = .init(@bitCast(@as(f32, 1.0))),
         };
         self.open(parent_id, opts) catch |e| return creationFailed(e);
-        if (host) |h| h.child = self;
+        if (host) |h| {
+            h.child = self;
+            if (opts.keyboard and h.focused) self.takeFocus();
+        }
         return self;
     }
 
-    /// Makes and maps the window, selects the root's property changes and the pointer events, waits for the server and
-    /// reads the scale. A server without XInput 2.2 is `MissingExtension`.
+    /// Makes and maps the window, selects the root's property changes, the pointer events and (with `keyboard`) the key
+    /// setup, waits for the server and reads the scale. A server without XInput 2.2, or without XKEYBOARD for `keyboard`, is
+    /// `MissingExtension`.
     fn open(self: *ChildWindow, parent_id: u32, opts: ChildOptions) xi2.Error!void {
         const conn = self.conn;
         try conn.createWindow(.{
@@ -176,7 +194,7 @@ pub const ChildWindow = struct {
             .y = clampI16(opts.y),
             .width = clampU16(opts.width),
             .height = clampU16(opts.height),
-            .attrs = .{ .background_pixmap = 0, .event_mask = x11.mask.exposure | x11.mask.structure_notify },
+            .attrs = .{ .background_pixmap = 0, .event_mask = x11.mask.exposure | x11.mask.structure_notify | if (opts.keyboard) key_mask else 0 },
         });
         // A window the server was told to make must not outlive a failed `create` on a connection that goes on.
         errdefer if (!self.owns_conn) {
@@ -187,6 +205,7 @@ pub const ChildWindow = struct {
         try conn.changeWindowAttributes(conn.setup.root, .{ .event_mask = x11.mask.property_change });
         try conn.sync();
         self.xi = try xi2.Pointer.init(conn, self.window);
+        if (opts.keyboard) self.xkb = try x11_xkb.Xkb.init(conn);
         self.scale_bits.store(@bitCast(try readScale(conn)), .release);
     }
 
@@ -263,6 +282,50 @@ pub const ChildWindow = struct {
         return self.conn.fd;
     }
 
+    /// Gives the window the keyboard focus; does nothing without `ChildOptions.keyboard`. For a pointer going down on the window.
+    /// Window thread only.
+    pub fn takeFocus(self: *ChildWindow) void {
+        if (self.xkb == null) return;
+        self.conn.setInputFocus(self.window, 2) catch {};
+        self.conn.flush() catch {};
+    }
+
+    fn onKey(self: *ChildWindow, k: anytype) void {
+        const xkb = &(self.xkb orelse return);
+        const r = xkb.keyEvent(k.keycode, k.press, k.state);
+        const ev: input.KeyEvent = .{
+            .key = input.keyFromEvdev(k.keycode -| 8),
+            .phase = if (k.press) .down else .up,
+            .repeat = r.repeat,
+            .mods = r.mods,
+            .time_ms = k.time,
+        };
+        self.key_time = k.time;
+        self.held.track(ev);
+        _ = self.input.push(.{ .key = ev });
+    }
+
+    /// Keys held while focus leaves would never see their release: report it now, with the modifiers as each release leaves them.
+    fn releaseHeld(self: *ChildWindow) void {
+        const xkb = &(self.xkb orelse return);
+        while (self.held.drain()) |k| {
+            const keycode: u8 = @intCast(input.evdevFromKey(k).? + 8);
+            const r = xkb.keyEvent(keycode, false, xkb.bits);
+            _ = self.input.push(.{ .key = .{ .key = k, .phase = .up, .mods = r.mods, .time_ms = self.key_time } });
+        }
+        xkb.releaseAll();
+    }
+
+    /// Focus left the window (`FocusOut`) or arrived (`FocusIn`). A change a grab causes (a window manager's key grab: `mode` 1 and
+    /// 2) releases the keys but is no `focus` event, so dragging the window does not flicker focus. `detail` 0 and 3 are the ones
+    /// for this window itself; the others say focus is on a related window.
+    fn onFocus(self: *ChildWindow, f: anytype) void {
+        if (self.xkb == null or (f.detail != 0 and f.detail != 3)) return;
+        if (!f.focus_in) self.releaseHeld();
+        if (f.mode == 1 or f.mode == 2) return;
+        _ = self.input.push(.{ .focus = f.focus_in });
+    }
+
     fn publish(self: *ChildWindow, m: input.Metrics) void {
         self.width_.store(m.width, .release);
         self.height_.store(m.height, .release);
@@ -288,8 +351,14 @@ pub const ChildWindow = struct {
             .destroy => |d| if (d.window == self.window) {
                 self.closed = true;
             },
-            .generic => |g| if (g.extension == self.xi.opcode and self.xi.feed(g.bytes, &self.input) == .devices_changed) {
-                self.xi.refreshDevices(self.conn) catch {};
+            .key => |k| if (k.window == self.window) self.onKey(k),
+            .focus => |f| if (f.window == self.window) self.onFocus(f),
+            .extension => |e| if (self.xkb) |*x| if (x.isKeyboardChange(e.code, e.kind)) x.refresh(self.conn) catch {},
+            .generic => |g| if (g.extension == self.xi.opcode) {
+                const presses = (g.evtype == xi2.evtype.button_press or g.evtype == xi2.evtype.touch_begin) and
+                    g.bytes.len >= 28 and std.mem.readInt(u32, g.bytes[24..28], .little) == self.window;
+                if (presses) self.takeFocus(); // as Win32's child does on a pointer going down
+                if (self.xi.feed(g.bytes, &self.input) == .devices_changed) self.xi.refreshDevices(self.conn) catch {};
             },
             else => {},
         }
@@ -329,11 +398,15 @@ pub const HostWindow = struct {
     window: u32,
     atoms: Atoms,
     child: ?*ChildWindow = null,
-    /// The window manager asked it to close, or it was destroyed, or the connection was lost.
+    /// The window was destroyed (`close`, or by someone else) or the connection was lost.
     closed: bool = false,
+    /// The window manager asked it to close and `takeCloseRequest` has not yet reported that.
+    close_requested: bool = false,
     /// The client size in physical pixels.
     width: u32,
     height: u32,
+    /// The input focus is on this window or inside it.
+    focused: bool = false,
     /// Written by `wake`, polled by `wait`.
     wake_fd: i32,
     /// `DISPLAY` as it was when the window was made (a copy), for the children's own connections.
@@ -359,6 +432,7 @@ pub const HostWindow = struct {
         errdefer if (self.display) |d| alloc.free(d);
         self.child = null;
         self.closed = false;
+        self.close_requested = false;
         self.width = width;
         self.height = height;
         self.wake_fd = @intCast(efd);
@@ -376,7 +450,7 @@ pub const HostWindow = struct {
             .parent = conn.setup.root,
             .width = clampU16(self.width),
             .height = clampU16(self.height),
-            .attrs = .{ .background_pixel = 0, .event_mask = x11.mask.structure_notify },
+            .attrs = .{ .background_pixel = 0, .event_mask = x11.mask.structure_notify | x11.mask.focus_change },
         });
         try self.setProtocolProperties();
         try self.writeTitle(title);
@@ -463,7 +537,7 @@ pub const HostWindow = struct {
             .client_message => |m| if (m.window == self.window and m.type == self.atoms.wm_protocols) {
                 const protocol = std.mem.readInt(u32, m.data[0..4], .little);
                 if (protocol == self.atoms.wm_delete_window) {
-                    self.closed = true;
+                    self.close_requested = true;
                 } else if (protocol == self.atoms.net_wm_ping) {
                     // The window manager's liveness check: send the message back to the root window.
                     var words: [5]u32 = undefined;
@@ -472,6 +546,7 @@ pub const HostWindow = struct {
                     self.conn.sendEvent(self.conn.setup.root, false, x11.mask.substructure_notify | x11.mask.substructure_redirect, &reply) catch {};
                 }
             },
+            .focus => |f| if (f.window == self.window) self.onFocus(f) else self.forward(ev),
             .destroy => |d| if (d.window == self.window) {
                 self.closed = true;
             } else self.forward(ev),
@@ -484,12 +559,43 @@ pub const HostWindow = struct {
         }
     }
 
+    /// Keeps `focused`, and hands the keyboard focus to a keyboard child when it lands on the host itself (as Win32's host forwards
+    /// `WM_SETFOCUS`). `detail` 0, 2 and 3 of a `FocusIn` are focus arriving at this window, 1 and 4 inside it; of a `FocusOut`, 2 is
+    /// focus moving to a window inside (still `focused`) and the others focus leaving. 5 to 7 are the pointer's and ignored.
+    fn onFocus(self: *HostWindow, f: anytype) void {
+        if (f.detail > 4) return;
+        if (f.focus_in) {
+            self.focused = true;
+            if (f.detail == 0 or f.detail == 2 or f.detail == 3) if (self.child) |ch| ch.takeFocus();
+        } else if (f.detail != 2) {
+            self.focused = false;
+        }
+    }
+
     fn forward(self: *HostWindow, ev: x11.Event) void {
         if (self.child) |ch| ch.dispatch(ev);
     }
 
-    /// Handles pending events without blocking; returns false once the window has been closed (by the window manager, or
-    /// because the connection to the server was lost).
+    /// Reports, once, that the window manager asked the window to close (`WM_DELETE_WINDOW`: the close button, Alt+F4), and
+    /// clears it; requests that arrive before it is called are one. The window is untouched: the host ignores the request
+    /// (and goes on) or accepts it with `close`. Window thread, after `pump`.
+    pub fn takeCloseRequest(self: *HostWindow) bool {
+        const r = self.close_requested;
+        self.close_requested = false;
+        return r;
+    }
+
+    /// Destroys the window on the server, so `pump` returns false from now on; the object lives until `destroy` (destroy the
+    /// child first, as always). How a host accepts a close request. Does nothing once closed. Window thread.
+    pub fn close(self: *HostWindow) void {
+        if (self.closed) return;
+        self.closed = true;
+        self.conn.destroyWindow(self.window) catch {};
+        self.conn.flush() catch {};
+    }
+
+    /// Handles pending events without blocking; returns false once the window has been destroyed (`close`, someone else, or
+    /// because the connection to the server was lost). A close request does not make it false: see `takeCloseRequest`.
     pub fn pump(self: *HostWindow) bool {
         self.conn.poll() catch {
             self.closed = true;
@@ -503,7 +609,7 @@ pub const HostWindow = struct {
     }
 
     /// Blocks until there is something for `pump` to handle, `wake` is called, or `timeout_ms` has passed, whichever is
-    /// first. It may also return early, so loop on the condition being waited for.
+    /// first (`std.math.maxInt(u32)` has no timeout). It may also return early, so loop on the condition being waited for.
     pub fn wait(self: *HostWindow, timeout_ms: u32) void {
         if (self.conn.hasEvents()) return;
         self.conn.flush() catch {};
@@ -511,7 +617,7 @@ pub const HostWindow = struct {
             .{ .fd = self.conn.fd, .events = linux.POLL.IN },
             .{ .fd = self.wake_fd, .events = linux.POLL.IN },
         };
-        _ = linux.poll(&pfds, pfds.len, @intCast(@min(timeout_ms, std.math.maxInt(i32))));
+        _ = linux.poll(&pfds, pfds.len, if (timeout_ms == std.math.maxInt(u32)) -1 else @intCast(@min(timeout_ms, std.math.maxInt(i32))));
         if (pfds[1].revents & linux.POLL.IN != 0) {
             var count: u64 = undefined;
             _ = linux.read(self.wake_fd, std.mem.asBytes(&count), @sizeOf(u64));

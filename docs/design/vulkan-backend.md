@@ -158,7 +158,9 @@ Probes: a raw Vulkan program (translate-c'd `vulkan_core.h`, loader opened at ru
 
 ### Adapter reporting
 
-- Accepted physical devices: `apiVersion` ≥ 1.3, a queue family with `GRAPHICS|COMPUTE`, and the features `independentBlend`, `fragmentStoresAndAtomics`, `fullDrawIndexUint32` and `depthBiasClamp`. The device enables the features the SPIR-V from the WGSL front end relies on (`wgsl-front-end.md`, "IR"), and the adapter is refused without them: `robustBufferAccess` and `robustImageAccess` (buffer and texel accesses are the only ones lowering leaves unclamped), `uniformBufferStandardLayout` (a `mat2x2` in a uniform buffer has a column stride of 8, which std140 cannot express), `shaderDemoteToHelperInvocation` (`discard` continues as a helper invocation) and `shaderZeroInitializeWorkgroupMemory` (workgroup variables start as zero). The device also enables `samplerAnisotropy` and `VK_KHR_swapchain` when present.
+- Accepted physical devices: `apiVersion` ≥ 1.3, a queue family with `GRAPHICS|COMPUTE`, and the features `independentBlend`, `fragmentStoresAndAtomics`, `fullDrawIndexUint32`, `depthBiasClamp`, `robustBufferAccess` (buffer and texel accesses are the only ones lowering leaves unclamped) and `uniformBufferStandardLayout` (a `mat2x2` in a uniform buffer has a column stride of 8, which std140 cannot express). The device enables, beyond those (`spirv-emitter.md`, "What the port's device must enable"):
+  - always, since Vulkan 1.3 requires them: `robustImageAccess`, `shaderDemoteToHelperInvocation` (`discard` continues as a helper invocation), `shaderZeroInitializeWorkgroupMemory` (workgroup variables start as zero);
+  - when the device has them: `samplerAnisotropy`, `VK_KHR_swapchain`, and the three that only some modules need, `shaderStorageImageExtendedFormats`, `shaderStorageImageWriteWithoutFormat` and `sampleRateShading`. A pipeline whose module needs a missing one is a validation error at pipeline creation.
 - `requestAdapter`:
   - Backend: `backendType` must be `Undefined` or `Vulkan`; anything else gets `Unavailable`.
   - Fallback: `forceFallbackAdapter` takes only `PHYSICAL_DEVICE_TYPE_CPU` (lavapipe). With none, the status is `Unavailable`. Windows has no CPU Vulkan device, while wgpu-native picks WARP there, which affects one test (slice a1).
@@ -237,7 +239,7 @@ Probes: a raw Vulkan program (translate-c'd `vulkan_core.h`, loader opened at ru
 
 - Shared state: `src/fault.zig` becomes the `fault` module, imported by both wgz and the port. The port is imported into the wgz module (slice a1 makes this build change) rather than linked as a separate object. Only then do `builtin.is_test` and the fault globals belong to the same compilation as the tests.
 - Additions to `fault.zig` (inert outside tests; each has its own counter and flag, counted from when it is armed, and `reset` disarms them all):
-  - `failVk(fault: VkFault, after: u64)`: the matching Vulkan call fails once. `allocate_memory` → `OUT_OF_DEVICE_MEMORY`; `create_object` (buffer, image, view, sampler, shader module, pipeline, descriptor pool or set, query pool, swapchain) → `OUT_OF_HOST_MEMORY`; `queue_submit` → `DEVICE_LOST`, without submitting; `acquire` → `OUT_OF_DATE` or `SURFACE_LOST` (the `VkFault.acquire` payload), acquiring nothing; `present` → the present is made, then answers `OUT_OF_DATE` (a rejected present still consumes its wait semaphore, so skipping it would leave the render-finished semaphore signalled). `vkInjected` and `vkCalls` report.
+  - `failVk(fault: VkFault, after: u64)`: the matching Vulkan call fails once. `allocate_memory` → `OUT_OF_DEVICE_MEMORY`; `create_object` (buffer, image, view, sampler, shader module, descriptor set layout, pipeline layout, pipeline, descriptor pool or set, query pool, swapchain) → `OUT_OF_HOST_MEMORY`; `queue_submit` → `DEVICE_LOST`, without submitting; `acquire` → `OUT_OF_DATE` or `SURFACE_LOST` (the `VkFault.acquire` payload), acquiring nothing; `present` → the present is made, then answers `OUT_OF_DATE` (a rejected present still consumes its wait semaphore, so skipping it would leave the render-finished semaphore signalled). `vkInjected` and `vkCalls` report.
   - `hangAfterSubmit(n)`: the port's reading of the timeline stays below the serial of the (n+1)th submit, and a wait for it waits for a value no submission signals, so `poll(true)` really waits out the hang timeout and the device is lost. The GPU work completes; once the device is lost the timeline is read as it is, so what the work used retires as after a real hang the GPU recovers from.
   - `hangTimeoutMs(ms)` lowers the 10 s hang timeout.
   - `failHostAlloc(after)` fails the instance allocator's (after+1)th allocation (`hostAllocInjected`).
@@ -252,7 +254,7 @@ Probes: a raw Vulkan program (translate-c'd `vulkan_core.h`, loader opened at ru
   - `WgzShaderReflection { chain, version: u32 = 1, entry_point_count: u32, entry_points: [*]const WgzEntryPoint }`
   - `WgzEntryPoint { name: WGPUStringView, stage: WGPUShaderStage, workgroup_size: [3]u32, resource_count, resources: [*]const WgzResource, input_count, inputs: [*]const WgzIo, output_count, outputs: [*]const WgzIo }`
   - `WgzResource { group, binding: u32, kind: enum(u32) { uniform_buffer, storage_buffer, read_only_storage_buffer, filtering_sampler, comparison_sampler, sampled_texture, storage_texture }, min_binding_size: u64, sample_type: WGPUTextureSampleType, view_dimension: WGPUTextureViewDimension, multisampled: u32, storage_format: WGPUTextureFormat, storage_access: WGPUStorageTextureAccess }`
-  - `WgzIo { location: u32, scalar: enum(u32) { f32, i32, u32 }, components: u32, interpolation: u32 }`, for user locations only, builtins excluded.
+  - `WgzIo { location: u32, scalar: enum(u32) { f32, i32, u32 }, components: u32, interpolation: enum(u32) { perspective, linear, flat }, sampling: enum(u32) { center, centroid, sample, first, either } }`, for user locations only, builtins excluded.
   - `resources` is the IR's `EntryPoint.resources` (statically used, transitively through calls). `min_binding_size` is the store type's size, or for a runtime-sized array the size with one element.
 - SPIR-V contract for the emitter:
   - SPIR-V 1.3. Descriptor set = `@group`, binding = `@binding`. One `OpEntryPoint` per WGSL entry point, under the WGSL name.
@@ -300,7 +302,7 @@ Each slice is done when these pass:
 - `zig build test-windows` and `zig build test-windows -Dgpu-impl=port` (the latter is Vulkan on the Arc);
 - `zig build check-style` and `tools/coverage.sh --check`.
 
-Tests are written first: a slice's port-unit tests and its newly unskipped wgz tests fail before it lands. An entry leaves `src/port/skips.zig` only when its test passes on both hosts, or skips itself for its stated reason. Each slice rewrites the reasons of the entries it leaves to name the slice that will clear them. `--try-skipped` finds candidates. Every test that creates a shader module stays listed until slice b implements `CreateShaderModule` (the emitter exists, 01M6VW9K9).
+Tests are written first: a slice's port-unit tests and its newly unskipped wgz tests fail before it lands. An entry leaves `src/port/skips.zig` only when its test passes on both hosts, or skips itself for its stated reason. Each slice rewrites the reasons of the entries it leaves to name the slice that will clear them. `--try-skipped` finds candidates. The tests that create a shader module have waited for slice b's `CreateShaderModule` (done); they now wait for their own slice.
 
 1. **a1, instance to queue, event and error model** (01M6SC34M, part 1). Depends on nothing.
    - Build changes above: options module, the port imported by wgz, the `fault` module, source headers, Vulkan-Headers.
@@ -372,6 +374,16 @@ Tests are written first: a slice's port-unit tests and its newly unskipped wgz t
    - Clears:
      - `compute: storage buffer round trip`
      - `compute: storage buffer round trip on Vulkan (Windows only; the default there is D3D12)`
+     - `shader module: a descriptor takes the generated ShaderCode, with or without a label`
+     - `every run line agrees across naga's WGSL, naga's reading of the emitted SPIR-V and the IR interpreter` (`spirv_exec_tests.zig`; in a port build its SPIR-V leg runs on the port and is held to the interpreter, since the lists of naga's departures do not describe a Vulkan driver)
+   - Built (what later slices start from):
+     - Files: `layout.zig` (entries, their rules, auto-layout derivation, resource-against-layout checks, both layout objects), `shader.zig`, `bind_group.zig` (descriptor pools and groups), `pipeline.zig`. The port imports the `shader_abi` module, which `createPort` takes as a new input.
+     - A shader module copies its reflection and reads the capabilities its words declare (`OpCapability` comes first), so `createComputePipeline` refuses a device that lacks `shaderStorageImageExtendedFormats`, `shaderStorageImageWriteWithoutFormat` or `sampleRateShading` whatever the build's validation. A module with no entry point has no `VkShaderModule`.
+     - Layout entries: `Undefined` types take WebGPU's defaults. Dynamic offsets (in a layout or `setBindGroup`), binding arrays, pipeline constants, samplers and texture bindings in a bind group are refused with a message that names what is missing (the last two arrive in c4).
+     - Descriptor pools: the port counts a pool's sets and descriptors by type itself and takes a set only from a pool with room, so Vulkan's `OUT_OF_POOL_MEMORY` never comes. Pools double from 32 to 1024 sets with four descriptors a type per set, and are freed only with the device.
+     - A compute pass records `begin_compute_pass`, `set_compute_pipeline`, `set_bind_group` and `dispatch`, and no end. Translation binds the pipeline and the sets that changed since the last dispatch, and gives each dispatch one global barrier: the union of what each buffer it binds needs (the buffer state is whole-resource, so a union only over-synchronises). The usage-scope rule (a buffer a dispatch writes is bound once in it) and bind group layouts against the pipeline layout's are checked at the dispatch, in validating builds; a missing group always is.
+     - A bind group holds a reference on its layout and buffers, a command buffer on the groups and pipelines it records, and a submission on both until it retires. `submit` refuses a group whose buffer was destroyed or is mapped.
+     - Fault injection: `create_object` also covers `vkCreateDescriptorSetLayout` and `vkCreatePipelineLayout`. `Device.failCreation` reports a failed creation (a lost GPU loses the device, anything else is an out-of-memory error) and the object is invalid.
 7. **c2, render pipelines and draws** (01M6SAB3E, part 2). Depends on b and c1.
    - Covered:
      - render pipelines: dynamic rendering formats, vertex input, primitive state, color targets, blend, write mask, dynamic viewport/scissor/stencil reference;

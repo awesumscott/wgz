@@ -1,5 +1,5 @@
 //! Zig implementation of webgpu.h, imported by wgz in place of libwgpu_native.a by `-Dgpu-impl=port`. Instance, adapter, device
-//! and queue, buffers, copies and submission run on Vulkan (`docs/design/vulkan-backend.md`); every other function is still a stub that panics naming itself,
+//! and queue, buffers, copies, submission, shader modules, bind groups and compute run on Vulkan (`docs/design/vulkan-backend.md`); every other function is still a stub that panics naming itself,
 //! and a slice of the backend replaces them one by one.
 //!
 //! The set of functions is every `wgpu*` symbol wgz calls on native targets (webgpu.h, plus the two wgpu-native extensions
@@ -19,6 +19,10 @@ const encoder_mod = @import("encoder.zig");
 const queue_mod = @import("queue.zig");
 const texture_mod = @import("texture.zig");
 const surface_mod = @import("surface.zig");
+const layout_mod = @import("layout.zig");
+const shader_mod = @import("shader.zig");
+const bind_group_mod = @import("bind_group.zig");
+const pipeline_mod = @import("pipeline.zig");
 
 const Buffer = buffer_mod.Buffer;
 const Texture = texture_mod.Texture;
@@ -26,6 +30,12 @@ const TextureView = texture_mod.TextureView;
 const CommandEncoder = encoder_mod.CommandEncoder;
 const CommandBuffer = encoder_mod.CommandBuffer;
 const RenderPassEncoder = encoder_mod.RenderPassEncoder;
+const ComputePassEncoder = encoder_mod.ComputePassEncoder;
+const BindGroupLayout = layout_mod.BindGroupLayout;
+const PipelineLayout = layout_mod.PipelineLayout;
+const ShaderModule = shader_mod.ShaderModule;
+const BindGroup = bind_group_mod.BindGroup;
+const ComputePipeline = pipeline_mod.ComputePipeline;
 const Instance = instance_mod.Instance;
 const Adapter = adapter_mod.Adapter;
 const Device = device_mod.Device;
@@ -78,6 +88,11 @@ test {
     _ = @import("driver_fault_tests.zig");
     _ = @import("surface.zig");
     _ = @import("surface_tests.zig");
+    _ = @import("layout.zig");
+    _ = @import("shader.zig");
+    _ = @import("bind_group.zig");
+    _ = @import("pipeline.zig");
+    _ = @import("compute_tests.zig");
 }
 
 test "stub message names the function" {
@@ -130,14 +145,14 @@ pub export fn wgpuAdapterRequestDevice(adapter: ?*c.struct_WGPUAdapterImpl, desc
     return a.requestDevice(d, callback);
 }
 
-/// Stub: panics.
-pub export fn wgpuBindGroupLayoutRelease(_: ?*c.struct_WGPUBindGroupLayoutImpl) callconv(.c) void {
-    notImplemented("wgpuBindGroupLayoutRelease");
+/// Drops a reference to the bind group layout.
+pub export fn wgpuBindGroupLayoutRelease(layout: ?*c.struct_WGPUBindGroupLayoutImpl) callconv(.c) void {
+    object.release(object.cast(BindGroupLayout, layout, "wgpuBindGroupLayoutRelease"));
 }
 
-/// Stub: panics.
-pub export fn wgpuBindGroupRelease(_: ?*c.struct_WGPUBindGroupImpl) callconv(.c) void {
-    notImplemented("wgpuBindGroupRelease");
+/// Drops a reference to the bind group.
+pub export fn wgpuBindGroupRelease(group: ?*c.struct_WGPUBindGroupImpl) callconv(.c) void {
+    object.release(object.cast(BindGroup, group, "wgpuBindGroupRelease"));
 }
 
 /// Marks the buffer destroyed: a pending map aborts and the memory is freed once the GPU is done with it.
@@ -181,9 +196,13 @@ pub export fn wgpuCommandBufferRelease(command_buffer: ?*c.struct_WGPUCommandBuf
     object.release(object.cast(CommandBuffer, command_buffer, "wgpuCommandBufferRelease"));
 }
 
-/// Stub: panics.
-pub export fn wgpuCommandEncoderBeginComputePass(_: ?*c.struct_WGPUCommandEncoderImpl, _: [*c]const c.struct_WGPUComputePassDescriptor) callconv(.c) ?*c.struct_WGPUComputePassEncoderImpl {
-    notImplemented("wgpuCommandEncoderBeginComputePass");
+/// Starts a compute pass. The encoder is locked until the pass ends; a pass that cannot start ignores its commands, and the encoder
+/// reports the error at finish.
+pub export fn wgpuCommandEncoderBeginComputePass(encoder: ?*c.struct_WGPUCommandEncoderImpl, descriptor: [*c]const c.struct_WGPUComputePassDescriptor) callconv(.c) ?*c.struct_WGPUComputePassEncoderImpl {
+    const e = object.cast(CommandEncoder, encoder, "wgpuCommandEncoderBeginComputePass");
+    const d: ?*const c.struct_WGPUComputePassDescriptor = descriptor;
+    const pass = e.beginComputePass(d) catch return null;
+    return object.handleOf(?*c.struct_WGPUComputePassEncoderImpl, pass);
 }
 
 /// Starts a render pass with color attachments. The encoder is locked until the pass ends; an invalid descriptor gives a pass that
@@ -253,39 +272,40 @@ pub export fn wgpuCommandEncoderResolveQuerySet(_: ?*c.struct_WGPUCommandEncoder
     notImplemented("wgpuCommandEncoderResolveQuerySet");
 }
 
-/// Stub: panics.
-pub export fn wgpuComputePassEncoderDispatchWorkgroups(_: ?*c.struct_WGPUComputePassEncoderImpl, _: u32, _: u32, _: u32) callconv(.c) void {
-    notImplemented("wgpuComputePassEncoderDispatchWorkgroups");
+/// Records a dispatch of `x` by `y` by `z` workgroups with the pipeline and bind groups set so far.
+pub export fn wgpuComputePassEncoderDispatchWorkgroups(pass: ?*c.struct_WGPUComputePassEncoderImpl, x: u32, y: u32, z: u32) callconv(.c) void {
+    object.cast(ComputePassEncoder, pass, "wgpuComputePassEncoderDispatchWorkgroups").dispatch(x, y, z);
 }
 
-/// Stub: panics.
-pub export fn wgpuComputePassEncoderEnd(_: ?*c.struct_WGPUComputePassEncoderImpl) callconv(.c) void {
-    notImplemented("wgpuComputePassEncoderEnd");
+/// Ends the pass, which unlocks its encoder.
+pub export fn wgpuComputePassEncoderEnd(pass: ?*c.struct_WGPUComputePassEncoderImpl) callconv(.c) void {
+    object.cast(ComputePassEncoder, pass, "wgpuComputePassEncoderEnd").end();
 }
 
-/// Stub: panics.
-pub export fn wgpuComputePassEncoderRelease(_: ?*c.struct_WGPUComputePassEncoderImpl) callconv(.c) void {
-    notImplemented("wgpuComputePassEncoderRelease");
+/// Drops a reference to the pass; one released without ending leaves its encoder failed.
+pub export fn wgpuComputePassEncoderRelease(pass: ?*c.struct_WGPUComputePassEncoderImpl) callconv(.c) void {
+    object.release(object.cast(ComputePassEncoder, pass, "wgpuComputePassEncoderRelease"));
 }
 
-/// Stub: panics.
-pub export fn wgpuComputePassEncoderSetBindGroup(_: ?*c.struct_WGPUComputePassEncoderImpl, _: u32, _: ?*c.struct_WGPUBindGroupImpl, _: usize, _: [*c]const u32) callconv(.c) void {
-    notImplemented("wgpuComputePassEncoderSetBindGroup");
+/// Binds a group at `index` for the dispatches that follow. Dynamic offsets are not supported yet.
+pub export fn wgpuComputePassEncoderSetBindGroup(pass: ?*c.struct_WGPUComputePassEncoderImpl, index: u32, group: ?*c.struct_WGPUBindGroupImpl, offset_count: usize, _: [*c]const u32) callconv(.c) void {
+    object.cast(ComputePassEncoder, pass, "wgpuComputePassEncoderSetBindGroup").setBindGroup(index, object.cast(BindGroup, group, "wgpuComputePassEncoderSetBindGroup"), offset_count);
 }
 
-/// Stub: panics.
-pub export fn wgpuComputePassEncoderSetPipeline(_: ?*c.struct_WGPUComputePassEncoderImpl, _: ?*c.struct_WGPUComputePipelineImpl) callconv(.c) void {
-    notImplemented("wgpuComputePassEncoderSetPipeline");
+/// Selects the pipeline for the dispatches that follow.
+pub export fn wgpuComputePassEncoderSetPipeline(pass: ?*c.struct_WGPUComputePassEncoderImpl, pipeline: ?*c.struct_WGPUComputePipelineImpl) callconv(.c) void {
+    object.cast(ComputePassEncoder, pass, "wgpuComputePassEncoderSetPipeline").setPipeline(object.cast(ComputePipeline, pipeline, "wgpuComputePassEncoderSetPipeline"));
 }
 
-/// Stub: panics.
-pub export fn wgpuComputePipelineGetBindGroupLayout(_: ?*c.struct_WGPUComputePipelineImpl, _: u32) callconv(.c) ?*c.struct_WGPUBindGroupLayoutImpl {
-    notImplemented("wgpuComputePipelineGetBindGroupLayout");
+/// A new reference to the bind group layout of group `index`; an index out of range gives an invalid layout after an error.
+pub export fn wgpuComputePipelineGetBindGroupLayout(pipeline: ?*c.struct_WGPUComputePipelineImpl, index: u32) callconv(.c) ?*c.struct_WGPUBindGroupLayoutImpl {
+    const l = object.cast(ComputePipeline, pipeline, "wgpuComputePipelineGetBindGroupLayout").bindGroupLayout(index) catch return null;
+    return object.handleOf(?*c.struct_WGPUBindGroupLayoutImpl, l);
 }
 
-/// Stub: panics.
-pub export fn wgpuComputePipelineRelease(_: ?*c.struct_WGPUComputePipelineImpl) callconv(.c) void {
-    notImplemented("wgpuComputePipelineRelease");
+/// Drops a reference to the pipeline.
+pub export fn wgpuComputePipelineRelease(pipeline: ?*c.struct_WGPUComputePipelineImpl) callconv(.c) void {
+    object.release(object.cast(ComputePipeline, pipeline, "wgpuComputePipelineRelease"));
 }
 
 /// Creates an instance. A machine without Vulkan still gets one; its adapter requests answer `Unavailable`.
@@ -294,14 +314,17 @@ pub export fn wgpuCreateInstance(_: [*c]const c.struct_WGPUInstanceDescriptor) c
     return object.handleOf(?*c.struct_WGPUInstanceImpl, inst);
 }
 
-/// Stub: panics.
-pub export fn wgpuDeviceCreateBindGroup(_: ?*c.struct_WGPUDeviceImpl, _: [*c]const c.struct_WGPUBindGroupDescriptor) callconv(.c) ?*c.struct_WGPUBindGroupImpl {
-    notImplemented("wgpuDeviceCreateBindGroup");
+/// Creates a bind group over buffers. A descriptor that fails validation, or a pool that cannot give a set, gives an invalid group
+/// after an error.
+pub export fn wgpuDeviceCreateBindGroup(device: ?*c.struct_WGPUDeviceImpl, descriptor: [*c]const c.struct_WGPUBindGroupDescriptor) callconv(.c) ?*c.struct_WGPUBindGroupImpl {
+    const g = BindGroup.create(object.cast(Device, device, "wgpuDeviceCreateBindGroup"), descriptor) catch return null;
+    return object.handleOf(?*c.struct_WGPUBindGroupImpl, g);
 }
 
-/// Stub: panics.
-pub export fn wgpuDeviceCreateBindGroupLayout(_: ?*c.struct_WGPUDeviceImpl, _: [*c]const c.struct_WGPUBindGroupLayoutDescriptor) callconv(.c) ?*c.struct_WGPUBindGroupLayoutImpl {
-    notImplemented("wgpuDeviceCreateBindGroupLayout");
+/// Creates a bind group layout. A descriptor that fails validation gives an invalid layout after an error.
+pub export fn wgpuDeviceCreateBindGroupLayout(device: ?*c.struct_WGPUDeviceImpl, descriptor: [*c]const c.struct_WGPUBindGroupLayoutDescriptor) callconv(.c) ?*c.struct_WGPUBindGroupLayoutImpl {
+    const l = BindGroupLayout.create(object.cast(Device, device, "wgpuDeviceCreateBindGroupLayout"), descriptor) catch return null;
+    return object.handleOf(?*c.struct_WGPUBindGroupLayoutImpl, l);
 }
 
 /// Creates a buffer. A descriptor that fails validation, or memory that cannot be had, gives an invalid buffer after an error.
@@ -317,14 +340,17 @@ pub export fn wgpuDeviceCreateCommandEncoder(device: ?*c.struct_WGPUDeviceImpl, 
     return object.handleOf(?*c.struct_WGPUCommandEncoderImpl, e);
 }
 
-/// Stub: panics.
-pub export fn wgpuDeviceCreateComputePipeline(_: ?*c.struct_WGPUDeviceImpl, _: [*c]const c.struct_WGPUComputePipelineDescriptor) callconv(.c) ?*c.struct_WGPUComputePipelineImpl {
-    notImplemented("wgpuDeviceCreateComputePipeline");
+/// Creates a compute pipeline, with the layout derived from its shader when the descriptor gives none. A descriptor that fails
+/// validation gives an invalid pipeline after an error.
+pub export fn wgpuDeviceCreateComputePipeline(device: ?*c.struct_WGPUDeviceImpl, descriptor: [*c]const c.struct_WGPUComputePipelineDescriptor) callconv(.c) ?*c.struct_WGPUComputePipelineImpl {
+    const p = ComputePipeline.create(object.cast(Device, device, "wgpuDeviceCreateComputePipeline"), descriptor) catch return null;
+    return object.handleOf(?*c.struct_WGPUComputePipelineImpl, p);
 }
 
-/// Stub: panics.
-pub export fn wgpuDeviceCreatePipelineLayout(_: ?*c.struct_WGPUDeviceImpl, _: [*c]const c.struct_WGPUPipelineLayoutDescriptor) callconv(.c) ?*c.struct_WGPUPipelineLayoutImpl {
-    notImplemented("wgpuDeviceCreatePipelineLayout");
+/// Creates a pipeline layout. A descriptor that fails validation gives an invalid layout after an error.
+pub export fn wgpuDeviceCreatePipelineLayout(device: ?*c.struct_WGPUDeviceImpl, descriptor: [*c]const c.struct_WGPUPipelineLayoutDescriptor) callconv(.c) ?*c.struct_WGPUPipelineLayoutImpl {
+    const l = PipelineLayout.create(object.cast(Device, device, "wgpuDeviceCreatePipelineLayout"), descriptor) catch return null;
+    return object.handleOf(?*c.struct_WGPUPipelineLayoutImpl, l);
 }
 
 /// Stub: panics.
@@ -342,9 +368,11 @@ pub export fn wgpuDeviceCreateSampler(_: ?*c.struct_WGPUDeviceImpl, _: [*c]const
     notImplemented("wgpuDeviceCreateSampler");
 }
 
-/// Stub: panics.
-pub export fn wgpuDeviceCreateShaderModule(_: ?*c.struct_WGPUDeviceImpl, _: [*c]const c.struct_WGPUShaderModuleDescriptor) callconv(.c) ?*c.struct_WGPUShaderModuleImpl {
-    notImplemented("wgpuDeviceCreateShaderModule");
+/// Creates a shader module from SPIR-V and the reflection chained after it. WGSL, or a descriptor without reflection, gives an
+/// invalid module after an error.
+pub export fn wgpuDeviceCreateShaderModule(device: ?*c.struct_WGPUDeviceImpl, descriptor: [*c]const c.struct_WGPUShaderModuleDescriptor) callconv(.c) ?*c.struct_WGPUShaderModuleImpl {
+    const m = ShaderModule.create(object.cast(Device, device, "wgpuDeviceCreateShaderModule"), descriptor) catch return null;
+    return object.handleOf(?*c.struct_WGPUShaderModuleImpl, m);
 }
 
 /// Creates a texture, zero-initialised. A descriptor that fails validation, or memory that cannot be had, gives an invalid texture
@@ -406,9 +434,9 @@ pub export fn wgpuInstanceRequestAdapter(instance: ?*c.struct_WGPUInstanceImpl, 
     return i.requestAdapter(o, callback);
 }
 
-/// Stub: panics.
-pub export fn wgpuPipelineLayoutRelease(_: ?*c.struct_WGPUPipelineLayoutImpl) callconv(.c) void {
-    notImplemented("wgpuPipelineLayoutRelease");
+/// Drops a reference to the pipeline layout.
+pub export fn wgpuPipelineLayoutRelease(layout: ?*c.struct_WGPUPipelineLayoutImpl) callconv(.c) void {
+    object.release(object.cast(PipelineLayout, layout, "wgpuPipelineLayoutRelease"));
 }
 
 /// Stub: panics.
@@ -542,9 +570,9 @@ pub export fn wgpuSamplerRelease(_: ?*c.struct_WGPUSamplerImpl) callconv(.c) voi
     notImplemented("wgpuSamplerRelease");
 }
 
-/// Stub: panics.
-pub export fn wgpuShaderModuleRelease(_: ?*c.struct_WGPUShaderModuleImpl) callconv(.c) void {
-    notImplemented("wgpuShaderModuleRelease");
+/// Drops a reference to the shader module.
+pub export fn wgpuShaderModuleRelease(module: ?*c.struct_WGPUShaderModuleImpl) callconv(.c) void {
+    object.release(object.cast(ShaderModule, module, "wgpuShaderModuleRelease"));
 }
 
 /// Frees the arrays `wgpuSurfaceGetCapabilities` allocated.

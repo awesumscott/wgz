@@ -48,20 +48,81 @@ pub const PointerEvent = struct {
     /// Wheel travel in notches for `wheel` (positive = away from the user / right).
     wheel_x: f32 = 0,
     wheel_y: f32 = 0,
+    /// What the source reported for a `wheel` event; `wheel_x`/`wheel_y` are in notches either way.
+    wheel_unit: WheelUnit = .notch,
     /// Platform timestamp in milliseconds.
     time_ms: u32 = 0,
 };
 
-/// Surface geometry. `scale` is the UI scale factor: 1.0 at 96 dpi on Windows (dpi / 96), the exact
-/// `devicePixelRatio` on the web (browser zoom makes it fractional, e.g. 1.1 or 0.9).
+/// How a wheel device reported its travel (`PointerEvent.wheel_unit`). The deltas are notches in both cases; the unit says
+/// how the source measured them.
+pub const WheelUnit = enum(u8) {
+    /// Detents: Win32 deltas that are whole multiples of `WHEEL_DELTA` (120), DOM `deltaMode` line or page, X11 scroll
+    /// buttons and valuators. Scroll by the system's lines per notch (`Metrics.lines_per_notch`).
+    notch,
+    /// Precise, fractional travel: Win32 deltas that are not a whole notch (a precision touchpad, a free-spinning
+    /// wheel), DOM `deltaMode` pixel (one notch is `web_pixels_per_notch`). It does not mean a touchpad: Chromium reports
+    /// a mouse notch in pixel mode too. Scroll proportionally, not by whole lines.
+    smooth,
+};
+
+/// DOM pixel-mode wheel delta that counts as one notch (what Chromium reports for one mouse detent at 100% zoom).
+pub const web_pixels_per_notch: f64 = 100;
+/// DOM line-mode wheel delta that counts as one notch (what Firefox reports for one mouse detent).
+pub const web_lines_per_notch: f64 = 3;
+
+/// `Metrics.lines_per_notch` / `chars_per_notch` value for "scroll a page (or a screen's width) per notch"
+/// (`WHEEL_PAGESCROLL`).
+pub const wheel_page: u32 = std.math.maxInt(u32);
+
+/// Surface geometry and the system settings that scale input. `scale` is the UI scale factor: 1.0 at 96 dpi on Windows
+/// (dpi / 96), the exact `devicePixelRatio` on the web (browser zoom makes it fractional, e.g. 1.1 or 0.9).
 pub const Metrics = struct {
     width: u32,
     height: u32,
     scale: f32 = 1.0,
+    /// The display's refresh interval in nanoseconds, from the monitor the window is on; 0 when unknown (the web and
+    /// Linux, which have no source yet, and a driver that reports no rate).
+    refresh_ns: u32 = 0,
+    /// Lines to scroll per vertical wheel notch (Windows `SPI_GETWHEELSCROLLLINES`): 3 where the system has no setting,
+    /// `wheel_page` for a page, 0 when the user turned wheel scrolling off.
+    lines_per_notch: u32 = 3,
+    /// Characters to scroll per horizontal wheel notch (Windows `SPI_GETWHEELSCROLLCHARS`), with the same special values.
+    chars_per_notch: u32 = 3,
 };
 
+/// The refresh interval in nanoseconds for a rational rate `num / den` hertz (a `DISPLAYCONFIG_RATIONAL`), rounded to the
+/// nearest nanosecond; 0 (unknown) for a zero numerator or denominator or an interval over a second.
+pub fn refreshNsFromRational(num: u32, den: u32) u32 {
+    if (num == 0 or den == 0) return 0;
+    const ns = (@as(u64, den) * 1_000_000_000 + num / 2) / num;
+    return if (ns > 1_000_000_000) 0 else @intCast(ns);
+}
+
+/// An active display path as `QueryDisplayConfig` reports it: the GDI name of its source (`\\.\DISPLAY2`, nul-padded
+/// UTF-16) and its target's refresh rate.
+pub const DisplayPath = struct { source_name: [32]u16, rate_num: u32, rate_den: u32 };
+
+/// The refresh interval of the path whose source name is `device` (a monitor's `szDevice`), or 0 when none matches or its
+/// rate is unusable. A mismatch is unknown, never another display's rate.
+pub fn refreshNsForDevice(paths: []const DisplayPath, device: [32]u16) u32 {
+    for (paths) |p| {
+        if (std.mem.eql(u16, std.mem.sliceTo(&p.source_name, 0), std.mem.sliceTo(&device, 0))) return refreshNsFromRational(p.rate_num, p.rate_den);
+    }
+    return 0;
+}
+
+/// A Win32 wheel delta (the high word of `wParam` of `WM_MOUSEWHEEL`/`WM_POINTERWHEEL`) as notches and unit.
+pub const WinWheel = struct { notches: f32, unit: WheelUnit };
+
+/// Reads the wheel delta from a wheel message's `wParam`: a multiple of 120 is `notch`, anything else `smooth`.
+pub fn wheelFromWin(wparam: usize) WinWheel {
+    const delta: i16 = @truncate(@as(isize, @bitCast(wparam)) >> 16);
+    return .{ .notches = @as(f32, @floatFromInt(delta)) / 120.0, .unit = if (@rem(delta, 120) == 0) .notch else .smooth };
+}
+
 /// Physical key, named after the DOM `KeyboardEvent.code` values (layout-independent: `.a` is the key at
-/// the QWERTY "A" position whatever it types). Typed characters come only from `InputEvent.text`.
+/// the QWERTY "A" position whatever it types). The character a press types is `KeyEvent.char`; committed text comes from `InputEvent.text`.
 /// The declaration order is the ordinal the web shim's table (`web/wgz.js`) uses; a test keeps the two in sync.
 pub const Key = enum(u8) {
     unidentified,
@@ -198,6 +259,15 @@ pub const KeyEvent = struct {
     mods: Mods = .{},
     /// Platform timestamp in milliseconds.
     time_ms: u32 = 0,
+    /// The character this key types under the current layout and the modifiers held, as the DOM's `KeyboardEvent.key` gives
+    /// for a printable key: one Unicode scalar, shifted or not (`A` with Shift or Caps Lock, `!`, an AltGr character,
+    /// Space as U+0020), and the base character while Ctrl is held (Ctrl+C is `c`; Ctrl+Shift+C is `C`), never a control
+    /// code. 0 for a key that types nothing (Enter, Tab, Backspace, arrows, F-keys and modifiers; the DOM names those, and
+    /// `key` already does), for a dead key (the DOM's `Dead`; it types once the next key completes it), for a key whose
+    /// output is not exactly one scalar, and wherever the backend cannot say (Linux until X5). Set on `down`, `repeat` and
+    /// `up` alike. It is `key`'s layout-aware companion, not the text stream: committed text, IME input and the result
+    /// of a dead-key sequence still arrive only as `InputEvent.text`.
+    char: u21 = 0,
 };
 
 /// The keys currently down, built from the key events a backend emits so focus loss can release them.
@@ -555,6 +625,57 @@ pub fn keyFromScan(scan: u8, extended: bool) Key {
     return if (extended) scan_extended[scan] else scan_base[scan];
 }
 
+/// Keys by Linux evdev code (`linux/input-event-codes.h`), 0 up to `KEY_COMPOSE` (127). The X11 keycode is the evdev code plus 8 and
+/// Wayland's `wl_keyboard.key` is the evdev code itself.
+const evdev_base = blk: {
+    var pairs: []const Pair = &.{
+        .{ 1, .escape },         .{ 12, .minus },          .{ 13, .equal },           .{ 14, .backspace },       .{ 15, .tab },
+        .{ 26, .bracket_left },  .{ 27, .bracket_right },  .{ 28, .enter },           .{ 29, .control_left },    .{ 39, .semicolon },
+        .{ 40, .quote },         .{ 41, .backquote },      .{ 42, .shift_left },      .{ 43, .backslash },       .{ 51, .comma },
+        .{ 52, .period },        .{ 53, .slash },          .{ 54, .shift_right },     .{ 55, .numpad_multiply }, .{ 56, .alt_left },
+        .{ 57, .space },         .{ 58, .caps_lock },      .{ 69, .num_lock },        .{ 70, .scroll_lock },     .{ 71, .numpad7 },
+        .{ 72, .numpad8 },       .{ 73, .numpad9 },        .{ 74, .numpad_subtract }, .{ 75, .numpad4 },         .{ 76, .numpad5 },
+        .{ 77, .numpad6 },       .{ 78, .numpad_add },     .{ 79, .numpad1 },         .{ 80, .numpad2 },         .{ 81, .numpad3 },
+        .{ 82, .numpad0 },       .{ 83, .numpad_decimal }, .{ 86, .intl_backslash },  .{ 87, .f11 },             .{ 88, .f12 },
+        .{ 96, .numpad_enter },  .{ 97, .control_right },  .{ 98, .numpad_divide },   .{ 99, .print_screen },    .{ 100, .alt_right },
+        .{ 102, .home },         .{ 103, .arrow_up },      .{ 104, .page_up },        .{ 105, .arrow_left },     .{ 106, .arrow_right },
+        .{ 107, .end },          .{ 108, .arrow_down },    .{ 109, .page_down },      .{ 110, .insert },         .{ 111, .delete },
+        .{ 117, .numpad_equal }, .{ 119, .pause },         .{ 125, .meta_left },      .{ 126, .meta_right },     .{ 127, .context_menu },
+    };
+    const runs = [_]struct { u8, []const Key }{
+        .{ 2, &.{ .digit1, .digit2, .digit3, .digit4, .digit5, .digit6, .digit7, .digit8, .digit9, .digit0 } },
+        .{ 16, &.{ .q, .w, .e, .r, .t, .y, .u, .i, .o, .p } },
+        .{ 30, &.{ .a, .s, .d, .f, .g, .h, .j, .k, .l } },
+        .{ 44, &.{ .z, .x, .c, .v, .b, .n, .m } },
+        .{ 59, &.{ .f1, .f2, .f3, .f4, .f5, .f6, .f7, .f8, .f9, .f10 } },
+    };
+    for (runs) |run| for (run[1], 0..) |k, i| {
+        pairs = pairs ++ &[_]Pair{.{ run[0] + i, k }};
+    };
+    break :blk scanTable(pairs);
+};
+
+/// Key for a Linux evdev key code (X11 keycode minus 8; Wayland's `wl_keyboard.key`). Physical position, like `keyFromScan`, and the
+/// assignment Chromium uses for `KeyboardEvent.code` on Linux. Unknown codes give `.unidentified`.
+pub fn keyFromEvdev(code: u16) Key {
+    return if (code < evdev_base.len) evdev_base[code] else .unidentified;
+}
+
+/// The evdev key code of `key`, or null for `.unidentified`: the inverse of `keyFromEvdev`.
+pub fn evdevFromKey(key: Key) ?u16 {
+    const code = evdev_of_key[@backingInt(key)];
+    return if (code == 0) null else code;
+}
+
+/// `evdev_base` inverted; 0 (no key has it) for `.unidentified`.
+const evdev_of_key = blk: {
+    var t: [std.enums.values(Key).len]u16 = @splat(0);
+    for (evdev_base, 0..) |k, code| if (k != .unidentified) {
+        t[@backingInt(k)] = code;
+    };
+    break :blk t;
+};
+
 /// The scan code (bits 16-23) of a key message's lParam.
 pub fn scanFromLParam(lparam: isize) u8 {
     return @truncate(@as(usize, @bitCast(lparam)) >> 16);
@@ -618,9 +739,12 @@ pub fn preeditFromWeb(bytes: []const u8, cursor_start: u32, cursor_end: u32) Pre
     return Preedit.fromUtf8(bytes, .{ .start = @intCast(@min(cursor_start, hi)), .end = @intCast(@min(cursor_end, hi)) });
 }
 
-/// A `KeyEvent` from the raw values the web shim passes: the `Key` ordinal, the `Mods` bit pattern and a `timeStamp`.
-pub fn keyEventFromWeb(ordinal: u32, down: bool, repeat: bool, mods: u32, time_ms: f64) KeyEvent {
+/// A `KeyEvent` from the raw values the web shim passes: the `Key` ordinal, the `Mods` bit pattern, a `timeStamp` and the
+/// codepoint of `KeyboardEvent.key` (0 when that is a name such as `Enter` or `Dead`; anything that is not a text
+/// codepoint also becomes 0).
+pub fn keyEventFromWeb(ordinal: u32, down: bool, repeat: bool, mods: u32, time_ms: f64, char: u32) KeyEvent {
     return .{
+        .char = if (isTextCodepoint(char)) @intCast(char) else 0,
         .key = keyFromOrdinal(ordinal),
         .phase = if (down) .down else .up,
         .repeat = down and repeat,
@@ -689,8 +813,9 @@ pub fn pointerEventFromWeb(phase: u32, id: i32, kind: u32, x: f64, y: f64, butto
 }
 
 /// A wheel `PointerEvent` from the shim's raw arguments (`wgz_web_wheel`): canvas position, deltas already in notches with the
-/// Win32 sign, DOM `buttons` and `timeStamp`. The wheel is the mouse (`legacy_mouse_id`).
-pub fn wheelEventFromWeb(x: f64, y: f64, dx: f64, dy: f64, buttons: u32, time_ms: f64) PointerEvent {
+/// Win32 sign, the `WheelUnit` ordinal (DOM `deltaMode` pixel is `smooth`; anything else, an unknown ordinal too, is `notch`),
+/// DOM `buttons` and `timeStamp`. The wheel is the mouse (`legacy_mouse_id`).
+pub fn wheelEventFromWeb(x: f64, y: f64, dx: f64, dy: f64, unit: u32, buttons: u32, time_ms: f64) PointerEvent {
     const b = buttonsFromDom(buttons);
     return .{
         .id = legacy_mouse_id,
@@ -703,6 +828,7 @@ pub fn wheelEventFromWeb(x: f64, y: f64, dx: f64, dy: f64, buttons: u32, time_ms
         .pressure = if (b.any()) 1.0 else 0.0,
         .wheel_x = @floatCast(dx),
         .wheel_y = @floatCast(dy),
+        .wheel_unit = if (unit == @backingInt(WheelUnit.smooth)) .smooth else .notch,
         .time_ms = timeFromWeb(time_ms),
     };
 }
@@ -725,6 +851,58 @@ pub fn metricsFromWeb(width: u32, height: u32, dpr: f64) Metrics {
 pub fn isTextCodepoint(cp: u32) bool {
     if (cp < 0x20 or (cp >= 0x7F and cp <= 0x9F)) return false;
     return cp <= 0x10FFFF and !(cp >= 0xD800 and cp <= 0xDFFF);
+}
+
+/// `KeyEvent.char` from the UTF-16 output of `ToUnicodeEx`: the one scalar when the output is exactly one text codepoint (a
+/// BMP unit or a surrogate pair), else 0 (nothing, several characters, a control code, a lone surrogate).
+pub fn charFromUtf16(units: []const u16) u21 {
+    const cp: u21 = switch (units.len) {
+        1 => units[0],
+        2 => if (units[0] >= 0xD800 and units[0] <= 0xDBFF and units[1] >= 0xDC00 and units[1] <= 0xDFFF)
+            0x10000 + ((@as(u21, units[0]) - 0xD800) << 10) + (units[1] - 0xDC00)
+        else
+            return 0,
+        else => return 0,
+    };
+    return if (isTextCodepoint(cp)) cp else 0;
+}
+
+/// `KeyEvent.char` from `ToUnicodeEx`'s result `n` and buffer: a negative `n` is a dead key (0); otherwise `buf[0..n]`
+/// through `charFromUtf16`. An `n` beyond the buffer is clamped.
+pub fn charFromToUnicode(buf: []const u16, n: i32) u21 {
+    if (n <= 0) return 0;
+    return charFromUtf16(buf[0..@min(buf.len, @as(usize, @intCast(n)))]);
+}
+
+const vk_control = 0x11;
+const vk_lcontrol = 0xA2;
+const vk_rcontrol = 0xA3;
+const vk_menu = 0x12;
+const vk_lmenu = 0xA4;
+const vk_rmenu = 0xA5;
+
+fn anyDown(state: *const [256]u8, comptime idx: []const u8) bool {
+    for (idx) |i| if (state[i] & 0x80 != 0) return true;
+    return false;
+}
+
+/// True when a Win32 keyboard state has both Ctrl and Alt down (AltGr, or Ctrl+Alt on a layout without AltGr).
+pub fn hasCtrlAlt(state: *const [256]u8) bool {
+    return anyDown(state, &.{ vk_control, vk_lcontrol, vk_rcontrol }) and anyDown(state, &.{ vk_menu, vk_lmenu, vk_rmenu });
+}
+
+/// Edits a copy of the 256-byte Win32 keyboard state so `ToUnicodeEx` yields what the DOM's `key` would. Ctrl alone is
+/// cleared (otherwise Ctrl+C gives U+0003, not `c`). Ctrl with Alt is AltGr and is kept, so the layout's AltGr
+/// characters come out; `drop_altgr` clears both, for the retry on a layout with no AltGr level. Shift and the Caps Lock
+/// toggle bit are left as they are.
+pub fn prepareCharState(state: *[256]u8, drop_altgr: bool) void {
+    const ctrl = anyDown(state, &.{ vk_control, vk_lcontrol, vk_rcontrol });
+    const alt = anyDown(state, &.{ vk_menu, vk_lmenu, vk_rmenu });
+    if (!ctrl or (alt and !drop_altgr)) return;
+    for ([_]u8{ vk_control, vk_lcontrol, vk_rcontrol }) |i| state[i] = 0;
+    if (alt) for ([_]u8{ vk_menu, vk_lmenu, vk_rmenu }) |i| {
+        state[i] = 0;
+    };
 }
 
 /// Assembles UTF-16 code units (WM_CHAR delivers one at a time) into codepoints. Unpaired surrogates are dropped.
@@ -832,6 +1010,37 @@ test "keyFromScan: every scan code decodes and unknown ones are unidentified" {
         seen[@backingInt(keyFromScan(@intCast(i), ext))] = true;
     };
     for (std.enums.values(Key)) |k| try T.expect(k == .unidentified or seen[@backingInt(k)]);
+}
+
+test "keyFromEvdev: the table round-trips and unknown codes are unidentified" {
+    const T = std.testing;
+    try T.expectEqual(Key.escape, keyFromEvdev(1));
+    try T.expectEqual(Key.a, keyFromEvdev(30)); // X11 keycode 38
+    try T.expectEqual(Key.q, keyFromEvdev(16));
+    try T.expectEqual(Key.digit0, keyFromEvdev(11));
+    try T.expectEqual(Key.f10, keyFromEvdev(68));
+    try T.expectEqual(Key.f11, keyFromEvdev(87));
+    try T.expectEqual(Key.intl_backslash, keyFromEvdev(86));
+    try T.expectEqual(Key.numpad_enter, keyFromEvdev(96));
+    try T.expectEqual(Key.alt_right, keyFromEvdev(100));
+    try T.expectEqual(Key.print_screen, keyFromEvdev(99));
+    try T.expectEqual(Key.context_menu, keyFromEvdev(127));
+    try T.expectEqual(Key.unidentified, keyFromEvdev(0));
+    try T.expectEqual(Key.unidentified, keyFromEvdev(128));
+    try T.expectEqual(Key.unidentified, keyFromEvdev(0xFFFF));
+    try T.expectEqual(@as(?u16, null), evdevFromKey(.unidentified));
+    // Every named key has a code that maps back to it, and no two keys share one.
+    var named: usize = 0;
+    for (std.enums.values(Key)) |k| {
+        if (k == .unidentified) continue;
+        try T.expectEqual(k, keyFromEvdev(evdevFromKey(k).?));
+        named += 1;
+    }
+    var coded: usize = 0;
+    for (0..256) |c| {
+        if (keyFromEvdev(@intCast(c)) != .unidentified) coded += 1;
+    }
+    try T.expectEqual(named, coded);
 }
 
 test "fake shift, lParam fields, message phases and repeat" {
@@ -942,18 +1151,80 @@ test "Utf16Assembler pairs surrogates and drops lone ones" {
 
 test "keyEventFromWeb decodes the shim's raw arguments" {
     const T = std.testing;
-    const down = keyEventFromWeb(@backingInt(Key.arrow_up), true, true, 0b10011, 1234.7);
+    const down = keyEventFromWeb(@backingInt(Key.arrow_up), true, true, 0b10011, 1234.7, 0);
     try T.expectEqual(Key.arrow_up, down.key);
     try T.expectEqual(KeyPhase.down, down.phase);
     try T.expect(down.repeat);
     try T.expect(down.mods.shift and down.mods.ctrl and down.mods.caps and !down.mods.alt and !down.mods.super);
     try T.expectEqual(@as(u32, 1234), down.time_ms);
     // Key-up never repeats; reserved mod bits and out-of-range keys are discarded.
-    const up = keyEventFromWeb(9999, false, true, 0xFF, 5);
+    const up = keyEventFromWeb(9999, false, true, 0xFF, 5, 0);
     try T.expectEqual(Key.unidentified, up.key);
     try T.expectEqual(KeyPhase.up, up.phase);
     try T.expect(!up.repeat);
     try T.expectEqual(@as(u8, 0x1F), @as(u8, @bitCast(up.mods)));
+}
+
+test "keyEventFromWeb carries the DOM key's codepoint, and only a text codepoint" {
+    const T = std.testing;
+    try T.expectEqual(@as(u21, 'a'), keyEventFromWeb(1, true, false, 0, 0, 'a').char);
+    try T.expectEqual(@as(u21, 0xE9), keyEventFromWeb(1, false, false, 0, 0, 0xE9).char);
+    try T.expectEqual(@as(u21, 0x1F600), keyEventFromWeb(1, true, false, 0, 0, 0x1F600).char);
+    try T.expectEqual(@as(u21, ' '), keyEventFromWeb(1, true, false, 0, 0, ' ').char);
+    for ([_]u32{ 0, 0x03, 0x0D, 0x7F, 0x85, 0xD800, 0x110000, 0xFFFFFFFF }) |bad| try T.expectEqual(@as(u21, 0), keyEventFromWeb(1, true, false, 0, 0, bad).char);
+    // Source compatible: a KeyEvent built without it has none.
+    const plain: KeyEvent = .{ .key = .a, .phase = .down };
+    try T.expectEqual(@as(u21, 0), plain.char);
+}
+
+test "charFromUtf16 and charFromToUnicode read ToUnicodeEx output: one text scalar or nothing" {
+    const T = std.testing;
+    try T.expectEqual(@as(u21, 'a'), charFromUtf16(&.{'a'}));
+    try T.expectEqual(@as(u21, 0x20AC), charFromUtf16(&.{0x20AC}));
+    try T.expectEqual(@as(u21, 0x1F600), charFromUtf16(&.{ 0xD83D, 0xDE00 }));
+    try T.expectEqual(@as(u21, 0), charFromUtf16(&.{}));
+    try T.expectEqual(@as(u21, 0), charFromUtf16(&.{0x03})); // Ctrl+C as a control code
+    try T.expectEqual(@as(u21, 0), charFromUtf16(&.{0xD83D})); // lone surrogate
+    try T.expectEqual(@as(u21, 0), charFromUtf16(&.{ 'a', 'b' })); // not one scalar
+    try T.expectEqual(@as(u21, 0), charFromUtf16(&.{ 0xDE00, 0xD83D }));
+    try T.expectEqual(@as(u21, 0), charFromUtf16(&.{ 'a', 'b', 'c' }));
+    const buf = [_]u16{ '^', ' ', 0, 0 };
+    try T.expectEqual(@as(u21, 0), charFromToUnicode(&buf, -1)); // dead key
+    try T.expectEqual(@as(u21, 0), charFromToUnicode(&buf, 0));
+    try T.expectEqual(@as(u21, '^'), charFromToUnicode(&buf, 1));
+    try T.expectEqual(@as(u21, 0), charFromToUnicode(&buf, 2)); // two characters
+    try T.expectEqual(@as(u21, 0), charFromToUnicode(&buf, 99)); // clamped to the buffer, still more than one
+}
+
+test "prepareCharState: Ctrl alone is dropped, AltGr kept unless asked, Shift and Caps untouched" {
+    const T = std.testing;
+    var st: [256]u8 = @splat(0);
+    st[0x10] = 0x80;
+    st[0x14] = 0x01;
+    st[0x11] = 0x80;
+    st[0xA2] = 0x80;
+    prepareCharState(&st, false);
+    try T.expectEqual(@as(u8, 0), st[0x11] | st[0xA2] | st[0xA3]);
+    try T.expect(st[0x10] == 0x80 and st[0x14] == 0x01);
+    try T.expect(!hasCtrlAlt(&st));
+
+    // Ctrl + Alt (AltGr) stays whole; dropping it clears both.
+    st = @splat(0);
+    st[0x11] = 0x80;
+    st[0xA2] = 0x80;
+    st[0x12] = 0x80;
+    st[0xA5] = 0x80;
+    prepareCharState(&st, false);
+    try T.expect(hasCtrlAlt(&st));
+    prepareCharState(&st, true);
+    try T.expect(!hasCtrlAlt(&st));
+    try T.expectEqual(@as(u8, 0), st[0x11] | st[0x12] | st[0xA2] | st[0xA5]);
+
+    // Alt alone is left as it is.
+    st = @splat(0);
+    st[0x12] = 0x80;
+    prepareCharState(&st, true);
+    try T.expectEqual(@as(u8, 0x80), st[0x12]);
 }
 
 test "DOM button codes map to Button, with -1 and unknown as none" {
@@ -1070,7 +1341,7 @@ test "pointerEventFromWeb: a pen is in contact only while its tip (primary) is d
 
 test "wheelEventFromWeb keeps position and notches on a wheel-phase mouse event" {
     const T = std.testing;
-    const w = wheelEventFromWeb(30, 40, -0.5, 2, 4, 99.5);
+    const w = wheelEventFromWeb(30, 40, -0.5, 2, 0, 4, 99.5);
     try T.expectEqual(PointerPhase.wheel, w.phase);
     try T.expectEqual(PointerKind.mouse, w.kind);
     try T.expectEqual(legacy_mouse_id, w.id);
@@ -1081,7 +1352,68 @@ test "wheelEventFromWeb keeps position and notches on a wheel-phase mouse event"
     try T.expectEqual(Buttons{ .middle = true }, w.buttons);
     try T.expect(w.in_contact);
     try T.expectEqual(@as(u32, 99), w.time_ms);
-    try T.expect(!wheelEventFromWeb(0, 0, 0, 1, 0, 0).in_contact);
+    try T.expect(!wheelEventFromWeb(0, 0, 0, 1, 0, 0, 0).in_contact);
+    try T.expectEqual(WheelUnit.notch, w.wheel_unit);
+}
+
+test "wheelEventFromWeb carries the unit; an unknown ordinal is notch" {
+    const T = std.testing;
+    try T.expectEqual(WheelUnit.smooth, wheelEventFromWeb(0, 0, 0, 0.2, @backingInt(WheelUnit.smooth), 0, 0).wheel_unit);
+    try T.expectEqual(WheelUnit.notch, wheelEventFromWeb(0, 0, 0, 1, @backingInt(WheelUnit.notch), 0, 0).wheel_unit);
+    try T.expectEqual(WheelUnit.notch, wheelEventFromWeb(0, 0, 0, 1, 99, 0, 0).wheel_unit);
+}
+
+fn winWheel(delta: i16) WinWheel {
+    return wheelFromWin(@as(usize, @as(u16, @bitCast(delta))) << 16 | 0x4);
+}
+
+test "wheelFromWin: whole multiples of 120 are notches, anything else smooth, with the sign" {
+    const T = std.testing;
+    try T.expectEqual(WinWheel{ .notches = 1, .unit = .notch }, winWheel(120));
+    try T.expectEqual(WinWheel{ .notches = -2, .unit = .notch }, winWheel(-240));
+    try T.expectEqual(WinWheel{ .notches = 0.5, .unit = .smooth }, winWheel(60));
+    try T.expectEqual(WinWheel{ .notches = -0.25, .unit = .smooth }, winWheel(-30));
+    try T.expectEqual(WheelUnit.smooth, winWheel(150).unit);
+}
+
+test "Metrics defaults keep earlier consumers source compatible" {
+    const m: Metrics = .{ .width = 1, .height = 2 };
+    try std.testing.expectEqual(@as(u32, 0), m.refresh_ns);
+    try std.testing.expectEqual(@as(u32, 3), m.lines_per_notch);
+    try std.testing.expectEqual(@as(u32, 3), m.chars_per_notch);
+    try std.testing.expectEqual(WheelUnit.notch, (PointerEvent{ .id = 0, .kind = .mouse, .phase = .wheel, .x = 0, .y = 0 }).wheel_unit);
+}
+
+test "refreshNsFromRational is exact for fractional rates and unknown for unusable ones" {
+    const T = std.testing;
+    try T.expectEqual(@as(u32, 16_666_667), refreshNsFromRational(60, 1));
+    try T.expectEqual(@as(u32, 16_683_333), refreshNsFromRational(60000, 1001)); // 59.94 Hz
+    try T.expectEqual(@as(u32, 33_333_333), refreshNsFromRational(29_700_000, 990_000)); // what this machine's display reports
+    try T.expectEqual(@as(u32, 6_944_444), refreshNsFromRational(144, 1));
+    try T.expectEqual(@as(u32, 0), refreshNsFromRational(0, 1));
+    try T.expectEqual(@as(u32, 0), refreshNsFromRational(60, 0));
+    try T.expectEqual(@as(u32, 0), refreshNsFromRational(1, 2)); // 2 s
+}
+
+fn gdiName(comptime s: []const u8) [32]u16 {
+    var d: [32]u16 = @splat(0);
+    for (s, 0..) |c, i| d[i] = c;
+    return d;
+}
+
+test "refreshNsForDevice picks the path of the named display and is unknown otherwise" {
+    const T = std.testing;
+    const paths = [_]DisplayPath{
+        .{ .source_name = gdiName("\\\\.\\DISPLAY1"), .rate_num = 60000, .rate_den = 1001 },
+        .{ .source_name = gdiName("\\\\.\\DISPLAY2"), .rate_num = 144, .rate_den = 1 },
+        .{ .source_name = gdiName("\\\\.\\DISPLAY3"), .rate_num = 0, .rate_den = 0 },
+    };
+    try T.expectEqual(@as(u32, 16_683_333), refreshNsForDevice(&paths, gdiName("\\\\.\\DISPLAY1")));
+    try T.expectEqual(@as(u32, 6_944_444), refreshNsForDevice(&paths, gdiName("\\\\.\\DISPLAY2")));
+    try T.expectEqual(@as(u32, 0), refreshNsForDevice(&paths, gdiName("\\\\.\\DISPLAY3"))); // matched, rate unusable
+    try T.expectEqual(@as(u32, 0), refreshNsForDevice(&paths, gdiName("\\\\.\\DISPLAY4"))); // no such path
+    try T.expectEqual(@as(u32, 0), refreshNsForDevice(&paths, gdiName("\\\\.\\DISPLAY"))); // a prefix is not a match
+    try T.expectEqual(@as(u32, 0), refreshNsForDevice(&.{}, gdiName("\\\\.\\DISPLAY1")));
 }
 
 test "scaleFromDpi is dpi / 96" {

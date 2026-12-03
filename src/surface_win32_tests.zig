@@ -7,6 +7,8 @@ const sync = @import("sync.zig");
 const touch_inject = @import("touch_inject_win32.zig");
 
 extern "user32" fn SendMessageW(win32.HWND, u32, usize, isize) callconv(.winapi) isize;
+extern "user32" fn PostMessageW(?win32.HWND, u32, usize, isize) callconv(.winapi) i32;
+extern "user32" fn IsWindow(?win32.HWND) callconv(.winapi) i32;
 extern "user32" fn SetFocus(?win32.HWND) callconv(.winapi) ?win32.HWND;
 extern "user32" fn GetFocus() callconv(.winapi) ?win32.HWND;
 extern "user32" fn GetActiveWindow() callconv(.winapi) ?win32.HWND;
@@ -268,6 +270,186 @@ test "keys: modifier state is read from the thread's key state" {
     rig.send(WM_KEYDOWN, 'A', keyLParam(0x1E, false, false, false));
     const plain = try rig.popKey();
     try std.testing.expect(!plain.mods.shift and !plain.mods.ctrl);
+}
+
+extern "user32" fn LoadKeyboardLayoutW([*:0]const u16, u32) callconv(.winapi) ?*anyopaque;
+extern "user32" fn MapVirtualKeyExW(u32, u32, ?*anyopaque) callconv(.winapi) u32;
+extern "user32" fn ToUnicodeEx(vk: u32, scan: u32, state: *const [256]u8, buf: [*]u16, n: i32, flags: u32, hkl: ?*anyopaque) callconv(.winapi) i32;
+
+const MAPVK_VSC_TO_VK = 1;
+const KLF_NOTELLSHELL = 0x80;
+
+/// The keyboard layout `klid` ("0000040C" is French), loaded into the process without activating it. Null when this machine
+/// does not have it.
+fn loadLayout(comptime klid: []const u8) ?*anyopaque {
+    const hkl = LoadKeyboardLayoutW(std.unicode.utf8ToUtf16LeStringLiteral(klid), KLF_NOTELLSHELL);
+    if (hkl == null) std.debug.print("skipping: keyboard layout {s} is not installed\n", .{klid});
+    return hkl;
+}
+
+/// Clears a dead key left pending in the session's keyboard state (by an earlier failed run, say) by typing a space through
+/// `layout` the consuming way; a no-op when none is. The dead-key state is shared by the whole input session, so key char
+/// tests start and end with this.
+fn flushDead(layout: ?*anyopaque) void {
+    const st: [256]u8 = @splat(0);
+    var buf: [8]u16 = undefined;
+    _ = ToUnicodeEx(0x20, 0x39, &st, &buf, buf.len, 0, layout);
+}
+
+const Held = struct {
+    shift: bool = false,
+    ctrl: bool = false,
+    alt: bool = false,
+    caps: bool = false,
+};
+
+/// Presses the key at `scan` (extended `ext`) under `layout`, with `held` modifiers in the thread's key state, and returns
+/// the event; the virtual key is what that layout makes of the scan code, as Windows would in the message.
+fn press(rig: *Rig, layout: ?*anyopaque, scan: u8, ext: bool, held: Held, up: bool) !input.KeyEvent {
+    var saved: [256]u8 = undefined;
+    _ = GetKeyboardState(&saved);
+    defer _ = SetKeyboardState(&saved);
+    var st: [256]u8 = @splat(0);
+    if (held.shift) st[0x10] = 0x80;
+    if (held.shift) st[0xA0] = 0x80;
+    if (held.ctrl) st[0x11] = 0x80;
+    if (held.ctrl) st[0xA2] = 0x80;
+    if (held.alt) st[0x12] = 0x80;
+    if (held.alt) st[0xA4] = 0x80;
+    if (held.caps) st[0x14] = 0x01;
+    _ = SetKeyboardState(&st);
+    rig.child.char_layout = layout;
+    const vk = MapVirtualKeyExW(scan, MAPVK_VSC_TO_VK, layout);
+    rig.send(if (up) WM_KEYUP else WM_KEYDOWN, vk, keyLParam(scan, ext, up, up));
+    return rig.popKey();
+}
+
+fn expectChar(want: u21, k: input.KeyEvent) !void {
+    try std.testing.expectEqual(want, k.char);
+}
+
+test "key char: US layout gives the shifted or unshifted character, the base character under Ctrl, and none for non-printing keys" {
+    const us = loadLayout("00000409") orelse return error.SkipZigTest;
+    flushDead(us);
+    defer flushDead(us);
+    var rig = try Rig.init();
+    defer rig.deinit();
+
+    try expectChar('a', try press(&rig, us, 0x1E, false, .{}, false));
+    try expectChar('A', try press(&rig, us, 0x1E, false, .{ .shift = true }, false));
+    try expectChar('A', try press(&rig, us, 0x1E, false, .{ .caps = true }, false));
+    try expectChar('a', try press(&rig, us, 0x1E, false, .{ .caps = true, .shift = true }, false));
+    try expectChar('1', try press(&rig, us, 0x02, false, .{}, false));
+    try expectChar('!', try press(&rig, us, 0x02, false, .{ .shift = true }, false));
+    try expectChar(' ', try press(&rig, us, 0x39, false, .{}, false));
+    try expectChar('[', try press(&rig, us, 0x1A, false, .{}, false));
+    try expectChar('{', try press(&rig, us, 0x1A, false, .{ .shift = true }, false));
+    // Numpad digit with NumLock off (the thread's state here) is the Insert/arrow key; the operator keys always type.
+    try expectChar('+', try press(&rig, us, 0x4E, false, .{}, false));
+    // Ctrl does not turn the key into a control code: the DOM's `key` is the base character.
+    var k = try press(&rig, us, 0x2E, false, .{ .ctrl = true }, false);
+    try expectChar('c', k);
+    try std.testing.expect(k.key == .c);
+    try expectChar('C', try press(&rig, us, 0x2E, false, .{ .ctrl = true, .shift = true }, false));
+    // Alt alone keeps the character; Ctrl+Alt on a layout with no AltGr level falls back to the plain character.
+    try expectChar('a', try press(&rig, us, 0x1E, false, .{ .alt = true }, false));
+    try expectChar('a', try press(&rig, us, 0x1E, false, .{ .ctrl = true, .alt = true }, false));
+    // Up carries it too, from the state at that time.
+    try expectChar('a', try press(&rig, us, 0x1E, false, .{}, true));
+    // Keys that type nothing.
+    for ([_]struct { u8, bool }{ .{ 0x1C, false }, .{ 0x0F, false }, .{ 0x0E, false }, .{ 0x01, false }, .{ 0x4B, true }, .{ 0x3B, false }, .{ 0x2A, false }, .{ 0x1D, false }, .{ 0x38, false } }) |s| {
+        k = try press(&rig, us, s[0], s[1], .{}, false);
+        try std.testing.expectEqual(@as(u21, 0), k.char);
+    }
+}
+
+test "key char: French layout puts its characters on other keys, shifted digits and AltGr levels included" {
+    const fr = loadLayout("0000040C") orelse return error.SkipZigTest;
+    flushDead(fr);
+    defer flushDead(fr);
+    var rig = try Rig.init();
+    defer rig.deinit();
+
+    const k = try press(&rig, fr, 0x10, false, .{}, false); // the physical Q key
+    try std.testing.expect(k.key == .q);
+    try expectChar('a', k);
+    try expectChar('A', try press(&rig, fr, 0x10, false, .{ .shift = true }, false));
+    try expectChar('&', try press(&rig, fr, 0x02, false, .{}, false));
+    try expectChar('1', try press(&rig, fr, 0x02, false, .{ .shift = true }, false));
+    try expectChar('a', try press(&rig, fr, 0x10, false, .{ .ctrl = true }, false));
+    // AltGr arrives as Ctrl+Alt.
+    const altgr: Held = .{ .ctrl = true, .alt = true };
+    try expectChar('{', try press(&rig, fr, 0x05, false, altgr, false));
+    try expectChar(0, try press(&rig, fr, 0x03, false, altgr, false)); // AltGr+2 is the dead tilde
+    try expectChar('@', try press(&rig, fr, 0x0B, false, altgr, false));
+    try expectChar(0x20AC, try press(&rig, fr, 0x12, false, altgr, false)); // the euro sign on AltGr+E
+    try expectChar('A', try press(&rig, fr, 0x10, false, .{ .caps = true }, false));
+}
+
+test "key char: German layout swaps Y and Z and has sharp s" {
+    const de = loadLayout("00000407") orelse return error.SkipZigTest;
+    flushDead(de);
+    defer flushDead(de);
+    var rig = try Rig.init();
+    defer rig.deinit();
+
+    const z = try press(&rig, de, 0x15, false, .{}, false); // the physical Y key
+    try std.testing.expect(z.key == .y);
+    try expectChar('z', z);
+    try expectChar('y', try press(&rig, de, 0x2C, false, .{}, false));
+    try expectChar('Z', try press(&rig, de, 0x15, false, .{ .shift = true }, false));
+    try expectChar(0xDF, try press(&rig, de, 0x0C, false, .{}, false));
+    try expectChar('?', try press(&rig, de, 0x0C, false, .{ .shift = true }, false));
+    try expectChar('@', try press(&rig, de, 0x10, false, .{ .ctrl = true, .alt = true }, false)); // AltGr+Q
+    try expectChar('\\', try press(&rig, de, 0x0C, false, .{ .ctrl = true, .alt = true }, false)); // AltGr+sharp s
+}
+
+test "key char: a dead key reports none and leaves the dead-key state alone for the text path" {
+    const fr = loadLayout("0000040C") orelse return error.SkipZigTest;
+    flushDead(fr);
+    defer flushDead(fr);
+    var rig = try Rig.init();
+    defer rig.deinit();
+
+    const dead_scan = 0x1A; // the key right of P: dead circumflex on the French layout
+    const e_scan = 0x12;
+    var st: [256]u8 = @splat(0);
+    var buf: [8]u16 = undefined;
+    const e_vk = MapVirtualKeyExW(e_scan, MAPVK_VSC_TO_VK, fr);
+    const dead_vk = MapVirtualKeyExW(dead_scan, MAPVK_VSC_TO_VK, fr);
+
+    // Dead key: none, and `ToUnicodeEx` says "dead" (negative) when asked the way the pump's translation would, so the
+    // layout does have one there.
+    var k = try press(&rig, fr, dead_scan, false, .{}, false);
+    try std.testing.expect(k.key == .bracket_left);
+    try std.testing.expectEqual(@as(u21, 0), k.char);
+    try std.testing.expect(ToUnicodeEx(dead_vk, dead_scan, &st, &buf, buf.len, 4, fr) < 0);
+
+    // Arm the dead state exactly as TranslateMessage would, then press E through the surface: whatever it reports, it
+    // must not have consumed the pending circumflex, so the system's own translation of E still composes.
+    try std.testing.expect(ToUnicodeEx(dead_vk, dead_scan, &st, &buf, buf.len, 0, fr) < 0);
+    k = try press(&rig, fr, e_scan, false, .{}, false);
+    try std.testing.expect(k.char == 'e' or k.char == 0xEA);
+    const n = ToUnicodeEx(e_vk, e_scan, &st, &buf, buf.len, 0, fr);
+    try std.testing.expectEqual(@as(i32, 1), n);
+    try std.testing.expectEqual(@as(u16, 0xEA), buf[0]); // e with circumflex: the pending dead key was still there
+
+    // And pressing the dead key through the surface does not arm one: the next E is a plain e.
+    _ = try press(&rig, fr, dead_scan, false, .{}, false);
+    try std.testing.expectEqual(@as(i32, 1), ToUnicodeEx(e_vk, e_scan, &st, &buf, buf.len, 0, fr));
+    try std.testing.expectEqual(@as(u16, 'e'), buf[0]);
+}
+
+test "key char: the layout defaults to the thread's own, and VK_PACKET stays text, not a key" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    rig.child.char_layout = null;
+    rig.send(WM_KEYDOWN, 0x0D, keyLParam(0x1C, false, false, false));
+    const k = try rig.popKey();
+    try std.testing.expect(k.key == .enter);
+    try std.testing.expectEqual(@as(u21, 0), k.char);
+    rig.send(WM_KEYDOWN, 0xE7, keyLParam(0, false, false, false));
+    try rig.expectEmpty();
 }
 
 test "text: WM_CHAR is gated by setTextInput, filtered and assembled from surrogate pairs" {
@@ -841,4 +1023,291 @@ test "preedit: the option needs keyboard" {
     const child = try win32.ChildWindow.create(alloc, host.hwnd, .{ .width = 200, .height = 120, .preedit = true });
     defer child.destroy();
     try std.testing.expect(!child.preedit);
+}
+
+const WM_CLOSE = 0x0010;
+const WM_APP = 0x8000;
+
+test "close: a close request is delivered and ignored, and the window survives" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    try std.testing.expect(!rig.host.takeCloseRequest());
+    _ = SendMessageW(rig.host.hwnd, WM_CLOSE, 0, 0);
+    try std.testing.expect(rig.host.pump());
+    try std.testing.expect(IsWindow(rig.host.hwnd) != 0);
+    try std.testing.expect(rig.host.takeCloseRequest());
+    try std.testing.expect(!rig.host.takeCloseRequest());
+    // Still a working window: a posted close is the same, and two before one take are one request.
+    _ = PostMessageW(rig.host.hwnd, WM_CLOSE, 0, 0);
+    _ = PostMessageW(rig.host.hwnd, WM_CLOSE, 0, 0);
+    try std.testing.expect(rig.host.pump());
+    try std.testing.expect(IsWindow(rig.host.hwnd) != 0);
+    try std.testing.expect(rig.host.takeCloseRequest());
+    try std.testing.expect(!rig.host.takeCloseRequest());
+    try std.testing.expect(rig.host.pump());
+    try std.testing.expect(IsWindow(rig.child.hwnd) != 0);
+}
+
+test "close: accepting a close request destroys the window and pump goes false" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    _ = SendMessageW(rig.host.hwnd, WM_CLOSE, 0, 0);
+    try std.testing.expect(rig.host.pump());
+    try std.testing.expect(rig.host.takeCloseRequest());
+    const hwnd = rig.host.hwnd;
+    rig.host.close();
+    try std.testing.expect(IsWindow(hwnd) == 0);
+    try std.testing.expect(!rig.host.pump());
+    try std.testing.expect(!rig.host.pump());
+    rig.host.close(); // closing twice is harmless
+}
+
+const Waker = struct {
+    host: *win32.HostWindow,
+    kind: enum { wake, post },
+    woke_at: std.atomic.Value(i64) = .init(0),
+
+    fn run(self: *Waker) void {
+        sync.sleepMs(40);
+        self.woke_at.store(@intCast(sync.nowNs()), .release);
+        switch (self.kind) {
+            .wake => self.host.wake(),
+            .post => _ = PostMessageW(self.host.hwnd, WM_APP + 7, 0, 0),
+        }
+    }
+};
+
+test "wait: wake from another thread ends a long wait promptly" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    rig.drain();
+    var w: Waker = .{ .host = rig.host, .kind = .wake };
+    const t = try std.Thread.spawn(.{}, Waker.run, .{&w});
+    rig.host.wait(10_000);
+    const end: i64 = @intCast(sync.nowNs());
+    t.join();
+    const woke = w.woke_at.load(.acquire);
+    try std.testing.expect(woke != 0);
+    try std.testing.expect(end - woke < 100 * std.time.ns_per_ms);
+}
+
+test "wait: a message ends it, a wake before it is not lost, a timeout returns" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    rig.drain();
+    // A message posted from another thread ends the wait.
+    var w: Waker = .{ .host = rig.host, .kind = .post };
+    const t = try std.Thread.spawn(.{}, Waker.run, .{&w});
+    rig.host.wait(10_000);
+    const end: i64 = @intCast(sync.nowNs());
+    t.join();
+    try std.testing.expect(end - w.woke_at.load(.acquire) < 100 * std.time.ns_per_ms);
+    // A message already queued (waited on, not pumped) ends a wait at once.
+    var start = sync.nowNs();
+    rig.host.wait(10_000);
+    try std.testing.expect(sync.nowNs() - start < 100 * std.time.ns_per_ms);
+    try std.testing.expect(rig.host.pump());
+    // Two wakes with nobody waiting are one wake: the first wait returns, the next really waits.
+    rig.host.wake();
+    rig.host.wake();
+    start = sync.nowNs();
+    rig.host.wait(10_000);
+    try std.testing.expect(sync.nowNs() - start < 1000 * std.time.ns_per_ms);
+    start = sync.nowNs();
+    rig.host.wait(60);
+    try std.testing.expect(sync.nowNs() - start >= 50 * std.time.ns_per_ms);
+}
+
+test "wait: a close request ends it" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    rig.drain();
+    _ = PostMessageW(rig.host.hwnd, WM_CLOSE, 0, 0);
+    const start = sync.nowNs();
+    rig.host.wait(10_000);
+    try std.testing.expect(sync.nowNs() - start < 1000 * std.time.ns_per_ms);
+    try std.testing.expect(rig.host.pump());
+    try std.testing.expect(rig.host.takeCloseRequest());
+}
+
+extern "user32" fn SystemParametersInfoW(u32, u32, ?*anyopaque, u32) callconv(.winapi) i32;
+
+const WM_SETTINGCHANGE = 0x001A;
+const WM_DISPLAYCHANGE = 0x007E;
+const SPI_GETWHEELSCROLLLINES = 0x0068;
+const SPI_GETWHEELSCROLLCHARS = 0x006C;
+
+var fake_system: win32.System = .{ .refresh_ns = 16_666_667, .lines = 3, .chars = 3 };
+var fake_reads: u32 = 0;
+
+fn fakeSystem(_: win32.HWND) win32.System {
+    fake_reads += 1;
+    return fake_system;
+}
+
+/// The wheel delta in the high word of wParam; the low word (key state) is 0.
+fn wheelW(delta: i16) usize {
+    return @as(usize, @as(u16, @bitCast(delta))) << 16;
+}
+
+fn popMetrics(rig: *Rig) !input.Metrics {
+    while (rig.child.input.pop()) |ev| switch (ev) {
+        .metrics => |m| return m,
+        else => {},
+    };
+    return error.NoMetrics;
+}
+
+test "wheel: a whole notch is unit notch, a fractional delta (precision touchpad) is smooth, both in notches" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    const Case = struct { msg: u32, delta: i16, x: f32, y: f32, unit: input.WheelUnit };
+    const cases = [_]Case{
+        .{ .msg = input.wm.mousewheel, .delta = 120, .x = 0, .y = 1, .unit = .notch },
+        .{ .msg = input.wm.mousewheel, .delta = -240, .x = 0, .y = -2, .unit = .notch },
+        .{ .msg = input.wm.mousewheel, .delta = 30, .x = 0, .y = 0.25, .unit = .smooth },
+        .{ .msg = input.wm.mousehwheel, .delta = 120, .x = 1, .y = 0, .unit = .notch },
+        .{ .msg = input.wm.mousehwheel, .delta = -60, .x = -0.5, .y = 0, .unit = .smooth },
+    };
+    for (cases) |c| {
+        rig.send(c.msg, wheelW(c.delta), 0);
+        const ev = rig.child.input.pop() orelse return error.NoEvent;
+        const p = ev.pointer;
+        try std.testing.expectEqual(input.PointerPhase.wheel, p.phase);
+        try std.testing.expectEqual(c.x, p.wheel_x);
+        try std.testing.expectEqual(c.y, p.wheel_y);
+        try std.testing.expectEqual(c.unit, p.wheel_unit);
+    }
+}
+
+test "metrics: the system's wheel lines and chars and the monitor's refresh interval are read at create" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var lines: u32 = 0;
+    var chars: u32 = 0;
+    _ = SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0);
+    _ = SystemParametersInfoW(SPI_GETWHEELSCROLLCHARS, 0, &chars, 0);
+    const m = rig.child.metrics();
+    try std.testing.expectEqual(lines, m.lines_per_notch);
+    try std.testing.expectEqual(chars, m.chars_per_notch);
+    std.debug.print("refresh interval {d} ns ({d:.2} Hz)\n", .{ m.refresh_ns, 1e9 / @as(f64, @floatFromInt(@max(m.refresh_ns, 1))) });
+    // A real monitor reports a rate between 24 Hz and 1 kHz.
+    try std.testing.expect(m.refresh_ns > 1_000_000 and m.refresh_ns < 41_700_000);
+}
+
+const DEVMODEW = extern struct {
+    dmDeviceName: [32]u16 = undefined,
+    dmSpecVersion: u16 = 0,
+    dmDriverVersion: u16 = 0,
+    dmSize: u16 = @sizeOf(DEVMODEW),
+    dmDriverExtra: u16 = 0,
+    dmFields: u32 = 0,
+    dmPosition: [2]i32 = undefined,
+    dmDisplayOrientation: u32 = 0,
+    dmDisplayFixedOutput: u32 = 0,
+    dmMisc: [5]i16 = undefined,
+    dmFormName: [32]u16 = undefined,
+    dmLogPixels: u16 = 0,
+    dmBitsPerPel: u32 = 0,
+    dmPelsWidth: u32 = 0,
+    dmPelsHeight: u32 = 0,
+    dmDisplayFlags: u32 = 0,
+    dmDisplayFrequency: u32 = 0,
+    dmTail: [8]u32 = undefined,
+};
+extern "user32" fn EnumDisplaySettingsW([*:0]const u16, u32, *DEVMODEW) callconv(.winapi) i32;
+
+test "refresh: every active display's QueryDisplayConfig rate matches EnumDisplaySettings to the hertz, and the window's monitor is one of them" {
+    comptime std.debug.assert(@sizeOf(DEVMODEW) == 220);
+    var buf: [win32.max_display_paths]input.DisplayPath = undefined;
+    const paths = win32.activePaths(&buf);
+    try std.testing.expect(paths.len > 0);
+    for (paths) |p| {
+        var dm: DEVMODEW = .{};
+        const ok = EnumDisplaySettingsW(@ptrCast(&p.source_name), 0xFFFFFFFF, &dm) != 0;
+        const exact = 1e9 / @as(f64, @floatFromInt(input.refreshNsFromRational(p.rate_num, p.rate_den)));
+        std.debug.print("display {f}: QueryDisplayConfig {d}/{d} = {d:.3} Hz, EnumDisplaySettings {d} Hz\n", .{ std.unicode.fmtUtf16Le(std.mem.sliceTo(&p.source_name, 0)), p.rate_num, p.rate_den, exact, if (ok) dm.dmDisplayFrequency else 0 });
+        try std.testing.expect(ok);
+        try std.testing.expect(@abs(exact - @as(f64, @floatFromInt(dm.dmDisplayFrequency))) < 1.0);
+    }
+    var rig = try Rig.init();
+    defer rig.deinit();
+    const s = win32.readSystem(rig.child.hwnd);
+    var hit = false;
+    for (paths) |p| hit = hit or s.refresh_ns == input.refreshNsFromRational(p.rate_num, p.rate_den);
+    try std.testing.expect(hit);
+}
+
+test "metrics: WM_SETTINGCHANGE and WM_DISPLAYCHANGE re-read the system and publish only a change" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    fake_system = .{ .refresh_ns = 16_666_667, .lines = 3, .chars = 3 };
+    rig.child.system_source = fakeSystem;
+    const w0 = rig.child.metrics().width;
+    rig.child.refreshSystem();
+    rig.drain();
+
+    // Nothing changed: no event.
+    _ = SendMessageW(rig.child.settings_hwnd, WM_SETTINGCHANGE, SPI_GETWHEELSCROLLLINES, 0);
+    try rig.expectEmpty();
+
+    fake_system.lines = 7;
+    _ = SendMessageW(rig.child.settings_hwnd, WM_SETTINGCHANGE, SPI_GETWHEELSCROLLLINES, 0);
+    var m = try popMetrics(&rig);
+    try std.testing.expectEqual(@as(u32, 7), m.lines_per_notch);
+    try std.testing.expectEqual(w0, m.width);
+    try std.testing.expectEqual(@as(u32, 7), rig.child.metrics().lines_per_notch);
+
+    fake_system.refresh_ns = 6_944_444;
+    fake_system.chars = input.wheel_page;
+    _ = SendMessageW(rig.child.settings_hwnd, WM_DISPLAYCHANGE, 32, 0);
+    m = try popMetrics(&rig);
+    try std.testing.expectEqual(@as(u32, 6_944_444), m.refresh_ns);
+    try std.testing.expectEqual(input.wheel_page, m.chars_per_notch);
+    try std.testing.expectEqual(@as(u32, 7), m.lines_per_notch);
+}
+
+test "metrics: moving to another monitor re-reads the system before the next pointer event" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    fake_system = .{ .refresh_ns = 16_666_667, .lines = 3, .chars = 3 };
+    rig.child.system_source = fakeSystem;
+    rig.child.refreshSystem();
+    rig.drain();
+
+    // The window is on the monitor it was on: a wheel notch costs no re-read.
+    fake_reads = 0;
+    rig.send(input.wm.mousewheel, wheelW(120), 0);
+    try std.testing.expectEqual(@as(u32, 0), fake_reads);
+    rig.drain();
+
+    // A different monitor handle: the new monitor's rate arrives ahead of the event that noticed it.
+    rig.child.monitor = null;
+    fake_system.refresh_ns = 8_333_333;
+    rig.send(input.wm.mousewheel, wheelW(120), 0);
+    const m = try popMetrics(&rig);
+    try std.testing.expectEqual(@as(u32, 8_333_333), m.refresh_ns);
+    try std.testing.expect(rig.child.input.pop().?.pointer.phase == .wheel);
+}
+
+test "metrics: a size change keeps the system values" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    fake_system = .{ .refresh_ns = 11_111_111, .lines = 5, .chars = 2 };
+    rig.child.system_source = fakeSystem;
+    rig.child.refreshSystem();
+    rig.drain();
+    rig.host.resizeClient(260, 150);
+    _ = rig.host.pump();
+    var saw = false;
+    while (rig.child.input.pop()) |ev| switch (ev) {
+        .metrics => |m| {
+            saw = true;
+            try std.testing.expectEqual(@as(u32, 11_111_111), m.refresh_ns);
+            try std.testing.expectEqual(@as(u32, 5), m.lines_per_notch);
+            try std.testing.expectEqual(@as(u32, 2), m.chars_per_notch);
+        },
+        else => {},
+    };
+    try std.testing.expect(saw);
 }

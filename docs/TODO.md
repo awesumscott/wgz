@@ -63,7 +63,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M6SAB01` (seq 6) Vulkan slice b: shader modules from SPIR-V, bind groups and layouts, compute (docs/design/zig-webgpu-port.md#Backends) (docs/design/vulkan-backend.md)
+- [s] `01M6SAB01` (seq 6) Vulkan slice b: shader modules from SPIR-V, bind groups and layouts, compute (docs/design/zig-webgpu-port.md#Backends) (docs/design/vulkan-backend.md)
 
   Slice b of docs/design/vulkan-backend.md.
 
@@ -189,7 +189,7 @@ Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled in prism 
 
   </details>
 
-- [ ] `01M8XF4VQ` Linux window X4: keys and focus on X11 (input.keyFromEvdev, XKB detectable repeat, mods after the event, held keys released on focus loss, ChildOptions.keyboard) #linux #x11 (docs/design/linux-window.md)
+- [s] `01M8XF4VQ` Linux window X4: keys and focus on X11 (input.keyFromEvdev, XKB detectable repeat, mods after the event, held keys released on focus loss, ChildOptions.keyboard) #linux #x11 (docs/design/linux-window.md)
 
   <details><summary>Design: docs/design/linux-window.md, slice X4. Mirrors the Win32 key…</summary>
 
@@ -261,7 +261,7 @@ Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled in prism 
 
   </details>
 
-- [ ] `01M8XMC4VQ` KeyEvent carries the character the press types (the DOM key), on Windows and web #prism
+- [s] `01M8XMC4VQ` KeyEvent carries the character the press types (the DOM key), on Windows and web #prism
 
   <details><summary>prism's command keys need the typed character (layout-aware), not only…</summary>
 
@@ -269,7 +269,7 @@ Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled in prism 
 
   </details>
 
-- [ ] `01M8XMC4W` HostWindow: a close request event, with destruction left to the host (today WM_CLOSE destroys the window and pump() returns false) #prism
+- [s] `01M8XMC4W` HostWindow: a close request event, with destruction left to the host (today WM_CLOSE destroys the window and pump() returns false) #prism
 
   <details><summary>src/surface_win32.zig WM_CLOSE handling destroys the window and pump()…</summary>
 
@@ -277,7 +277,7 @@ Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled in prism 
 
   </details>
 
-- [ ] `01M8XMC4WG` HostWindow: a blocking pump (wait for the next message; pump only peeks today) #prism
+- [s] `01M8XMC4WG` HostWindow: a blocking pump (wait for the next message; pump only peeks today) #prism
 
   <details><summary>Wanted, not required. Raised by prism's desktop-host design (prism…</summary>
 
@@ -285,7 +285,7 @@ Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled in prism 
 
   </details>
 
-- [ ] `01M8XMC4WX` Report the display's refresh interval, the wheel's unit, and the system's lines per wheel notch #prism
+- [s] `01M8XMC4WX` Report the display's refresh interval, the wheel's unit, and the system's lines per wheel notch #prism
 
   <details><summary>Wanted, not required: prism assumes 60 Hz and three lines per notch…</summary>
 
@@ -303,6 +303,14 @@ Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled in prism 
   - Linux X11 (X6): keeps the daemon-drawn composition unless the consumer opts in, then declares the preedit capability.
   - Docs: input contract, README.
   Accepts: each backend's tests deliver preedit then the commit, and a cancelled composition ends with an empty preedit; with the opt-in off, nothing changes.
+
+  </details>
+
+- [ ] `01M8YVCS4` Linux: report the display's refresh interval (RANDR mode of the output under the window) in Metrics.refresh_ns #prism
+
+  <details><summary>Metrics.refresh_ns is 0 (unknown) on Linux. Needs a RANDR client on the…</summary>
+
+  Metrics.refresh_ns is 0 (unknown) on Linux. Needs a RANDR client on the wire: QueryExtension, GetScreenResourcesCurrent, GetCrtcInfo for the CRTC under the window, refresh = dot_clock / (htotal * vtotal) with the interlace and doublescan flag adjustments, refreshed on RRScreenChangeNotify and when the window moves between outputs. Test on Xvfb (its mode reports a rate) and a fake server. Not done under 01M8XMC4WX: it adds an extension, event selection and a geometry-to-output mapping to src/linux/window.zig, which the key lane was editing.
 
   </details>
 

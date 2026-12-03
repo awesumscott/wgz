@@ -348,11 +348,37 @@ test "requestDevice makes a device with a timeline semaphore, the 1.3 features a
     try t.expect(fake.seen.dynamic_rendering_enabled);
     try t.expect(fake.seen.synchronization2_enabled);
     try t.expect(fake.seen.maintenance4_enabled);
+    // what the SPIR-V from the WGSL front end relies on (`spirv-emitter.md`, "What the port's device must enable")
+    try t.expect(fake.seen.uniform_standard_layout_enabled);
+    try t.expect(fake.seen.robust_image_access_enabled);
+    try t.expect(fake.seen.demote_enabled);
+    try t.expect(fake.seen.zero_init_workgroup_enabled);
+    const core = fake.seen.core_features;
+    try t.expect(core.robustBufferAccess != 0 and core.shaderStorageImageExtendedFormats != 0 and core.shaderStorageImageWriteWithoutFormat != 0 and core.sampleRateShading != 0);
     try t.expectEqual(@as(u32, 2), fake.seen.device_queue_family);
     try t.expectEqual(@as(u32, 1), fake.seen.device_extension_count); // VK_KHR_swapchain
     try t.expectEqual(@as(i32, 1), fake.seen.live_devices);
     try t.expectEqual(adapter_mod.defaultLimits(), s.device.limits);
     try t.expect(!s.device.adapter.hasFeature(c.WGPUFeatureName_TimestampQuery));
+}
+
+test "a device leaves the optional features off where the adapter lacks them" {
+    var d = fakeDevice("gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
+    d.desc.features.shader_storage_image_extended_formats = false;
+    d.desc.features.shader_storage_image_write_without_format = false;
+    d.desc.features.sample_rate_shading = false;
+    d.desc.features.sampler_anisotropy = false;
+    fake.reset(.{ .devices = &.{d} });
+    var s: Stack = undefined;
+    try s.init(null);
+    defer {
+        object.release(s.device);
+        object.release(s.adapter);
+        s.inst.releasePublic();
+    }
+    const core = fake.seen.core_features;
+    try t.expect(core.robustBufferAccess != 0); // required, so always on
+    try t.expect(core.shaderStorageImageExtendedFormats == 0 and core.shaderStorageImageWriteWithoutFormat == 0 and core.sampleRateShading == 0 and core.samplerAnisotropy == 0);
 }
 
 test "a device on an adapter without a swapchain extension enables none" {

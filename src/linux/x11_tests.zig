@@ -238,6 +238,10 @@ test "GetProperty, SendEvent and GetInputFocus" {
     const f = try encoded(x11.req.getInputFocus, .{});
     defer T.allocator.free(f);
     try T.expectEqualSlices(u8, &.{ 43, 0, 1, 0 }, f);
+
+    const sf = try encoded(x11.req.setInputFocus, .{ @as(u32, 0x0400007), @as(u8, 2) });
+    defer T.allocator.free(sf);
+    try T.expectEqualSlices(u8, &.{ 42, 2, 3, 0, 7, 0, 0x40, 0, 0, 0, 0, 0 }, sf);
 }
 
 test "a request longer than the protocol allows is RequestTooLong, a full writer is WriteFailed" {
@@ -327,7 +331,31 @@ test "events decode from their wire offsets" {
     try T.expectEqual(@as(u32, 23), prop.atom);
     try T.expect(prop.deleted);
 
-    try T.expectEqual(@as(u8, 2), x11.decodeEvent(&event32(2)).other);
+    try T.expectEqual(@as(u8, 21), x11.decodeEvent(&event32(21)).other);
+
+    var k = event32(2);
+    k[1] = 38;
+    std.mem.writeInt(u32, k[4..8], 1234, .little);
+    std.mem.writeInt(u32, k[12..16], 77, .little);
+    std.mem.writeInt(u16, k[28..30], 0x0011, .little);
+    const kd = x11.decodeEvent(&k).key;
+    try T.expect(kd.press and kd.keycode == 38 and kd.time == 1234 and kd.window == 77 and kd.state == 0x11);
+    k[0] = 3 | 0x80;
+    try T.expect(!x11.decodeEvent(&k).key.press);
+
+    var fo = event32(10);
+    fo[1] = 3;
+    fo[8] = 1;
+    std.mem.writeInt(u32, fo[4..8], 9, .little);
+    const fd = x11.decodeEvent(&fo).focus;
+    try T.expect(!fd.focus_in and fd.window == 9 and fd.detail == 3 and fd.mode == 1);
+    fo[0] = 9;
+    try T.expect(x11.decodeEvent(&fo).focus.focus_in);
+
+    var ext = event32(0x80 | 87);
+    ext[1] = 1;
+    const ed = x11.decodeEvent(&ext).extension;
+    try T.expect(ed.code == 87 and ed.kind == 1);
     // SendEvent sets the high bit of the code; it does not change the kind.
     var sent = event32(12 | 0x80);
     std.mem.writeInt(u32, sent[4..8], 5, .little);
