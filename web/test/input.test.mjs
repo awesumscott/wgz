@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { KEY_CODES, keyOrdinal, packMods, isTextCodepoint, textCodepoints, shouldPreventDefault, caretCssRect, focusStep, tagToCode, preeditCursor, makeTextInput } from '../wgz.js';
+import { KEY_CODES, keyOrdinal, packMods, isTextCodepoint, textCodepoints, shouldPreventDefault, wheelFromDom, caretCssRect, focusStep, tagToCode, preeditCursor, makeTextInput } from '../wgz.js';
 
 const mods = (o = {}, caps = false) => ({ shiftKey: false, ctrlKey: false, altKey: false, metaKey: false, getModifierState: (n) => n === 'CapsLock' && caps, ...o });
 
@@ -191,4 +191,16 @@ test('makeTextInput without the opt-in: composition delivers nothing but the com
 	compose('に', 1, 1);
 	end('日');
 	assert.deepEqual(log, [0x65e5]);
+});
+
+test('wheelFromDom: line and page modes are whole notches, pixel mode is smooth; the Win32 sign (dy negated)', () => {
+	assert.deepEqual(wheelFromDom({ deltaMode: 1, deltaX: 0, deltaY: -3 }), { dx: 0, dy: 1, unit: 0 });
+	assert.deepEqual(wheelFromDom({ deltaMode: 1, deltaX: 6, deltaY: 3 }), { dx: 2, dy: -1, unit: 0 });
+	assert.deepEqual(wheelFromDom({ deltaMode: 2, deltaX: 0, deltaY: 1 }), { dx: 0, dy: -1, unit: 0 });
+	assert.deepEqual(wheelFromDom({ deltaMode: 0, deltaX: 0, deltaY: 100 }), { dx: 0, dy: -1, unit: 1 });
+	assert.deepEqual(wheelFromDom({ deltaMode: 0, deltaX: 25, deltaY: -5 }), { dx: 0.25, dy: 0.05, unit: 1 });
+});
+
+test('wheelFromDom: an unknown deltaMode is read as pixels', () => {
+	assert.deepEqual(wheelFromDom({ deltaMode: 7, deltaX: 0, deltaY: 100 }), { dx: 0, dy: -1, unit: 1 });
 });

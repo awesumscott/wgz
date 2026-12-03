@@ -221,6 +221,7 @@ pub fn main(init: std.process.Init) !void {
     var out: std.Io.Writer.Allocating = .init(arena);
     try generate(arena, &out.writer, comptime collect(c));
     try writeZigEnum(&out.writer, "pointerPhase", input.PointerPhase);
+    try writeZigEnum(&out.writer, "wheelUnit", input.WheelUnit);
     if (argv.len == 3 and std.mem.eql(u8, argv[1], "--check")) {
         const have = std.Io.Dir.cwd().readFileAlloc(io, argv[2], arena, .unlimited) catch "";
         if (std.mem.eql(u8, have, out.written())) return;

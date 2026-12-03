@@ -842,3 +842,142 @@ test "preedit: the option needs keyboard" {
     defer child.destroy();
     try std.testing.expect(!child.preedit);
 }
+
+extern "user32" fn SystemParametersInfoW(u32, u32, ?*anyopaque, u32) callconv(.winapi) i32;
+
+const WM_SETTINGCHANGE = 0x001A;
+const WM_DISPLAYCHANGE = 0x007E;
+const SPI_GETWHEELSCROLLLINES = 0x0068;
+const SPI_GETWHEELSCROLLCHARS = 0x006C;
+
+var fake_system: win32.System = .{ .refresh_ns = 16_666_667, .lines = 3, .chars = 3 };
+var fake_reads: u32 = 0;
+
+fn fakeSystem(_: win32.HWND) win32.System {
+    fake_reads += 1;
+    return fake_system;
+}
+
+/// The wheel delta in the high word of wParam; the low word (key state) is 0.
+fn wheelW(delta: i16) usize {
+    return @as(usize, @as(u16, @bitCast(delta))) << 16;
+}
+
+fn popMetrics(rig: *Rig) !input.Metrics {
+    while (rig.child.input.pop()) |ev| switch (ev) {
+        .metrics => |m| return m,
+        else => {},
+    };
+    return error.NoMetrics;
+}
+
+test "wheel: a whole notch is unit notch, a fractional delta (precision touchpad) is smooth, both in notches" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    const Case = struct { msg: u32, delta: i16, x: f32, y: f32, unit: input.WheelUnit };
+    const cases = [_]Case{
+        .{ .msg = input.wm.mousewheel, .delta = 120, .x = 0, .y = 1, .unit = .notch },
+        .{ .msg = input.wm.mousewheel, .delta = -240, .x = 0, .y = -2, .unit = .notch },
+        .{ .msg = input.wm.mousewheel, .delta = 30, .x = 0, .y = 0.25, .unit = .smooth },
+        .{ .msg = input.wm.mousehwheel, .delta = 120, .x = 1, .y = 0, .unit = .notch },
+        .{ .msg = input.wm.mousehwheel, .delta = -60, .x = -0.5, .y = 0, .unit = .smooth },
+    };
+    for (cases) |c| {
+        rig.send(c.msg, wheelW(c.delta), 0);
+        const ev = rig.child.input.pop() orelse return error.NoEvent;
+        const p = ev.pointer;
+        try std.testing.expectEqual(input.PointerPhase.wheel, p.phase);
+        try std.testing.expectEqual(c.x, p.wheel_x);
+        try std.testing.expectEqual(c.y, p.wheel_y);
+        try std.testing.expectEqual(c.unit, p.wheel_unit);
+    }
+}
+
+test "metrics: the system's wheel lines and chars and the monitor's refresh interval are read at create" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var lines: u32 = 0;
+    var chars: u32 = 0;
+    _ = SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0);
+    _ = SystemParametersInfoW(SPI_GETWHEELSCROLLCHARS, 0, &chars, 0);
+    const m = rig.child.metrics();
+    try std.testing.expectEqual(lines, m.lines_per_notch);
+    try std.testing.expectEqual(chars, m.chars_per_notch);
+    std.debug.print("refresh interval {d} ns ({d:.2} Hz)\n", .{ m.refresh_ns, 1e9 / @as(f64, @floatFromInt(@max(m.refresh_ns, 1))) });
+    // A real monitor reports a rate between 24 Hz and 1 kHz.
+    try std.testing.expect(m.refresh_ns > 1_000_000 and m.refresh_ns < 41_700_000);
+}
+
+test "metrics: WM_SETTINGCHANGE and WM_DISPLAYCHANGE re-read the system and publish only a change" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    fake_system = .{ .refresh_ns = 16_666_667, .lines = 3, .chars = 3 };
+    rig.child.system_source = fakeSystem;
+    const w0 = rig.child.metrics().width;
+    rig.child.refreshSystem();
+    rig.drain();
+
+    // Nothing changed: no event.
+    _ = SendMessageW(rig.child.settings_hwnd, WM_SETTINGCHANGE, SPI_GETWHEELSCROLLLINES, 0);
+    try rig.expectEmpty();
+
+    fake_system.lines = 7;
+    _ = SendMessageW(rig.child.settings_hwnd, WM_SETTINGCHANGE, SPI_GETWHEELSCROLLLINES, 0);
+    var m = try popMetrics(&rig);
+    try std.testing.expectEqual(@as(u32, 7), m.lines_per_notch);
+    try std.testing.expectEqual(w0, m.width);
+    try std.testing.expectEqual(@as(u32, 7), rig.child.metrics().lines_per_notch);
+
+    fake_system.refresh_ns = 6_944_444;
+    fake_system.chars = input.wheel_page;
+    _ = SendMessageW(rig.child.settings_hwnd, WM_DISPLAYCHANGE, 32, 0);
+    m = try popMetrics(&rig);
+    try std.testing.expectEqual(@as(u32, 6_944_444), m.refresh_ns);
+    try std.testing.expectEqual(input.wheel_page, m.chars_per_notch);
+    try std.testing.expectEqual(@as(u32, 7), m.lines_per_notch);
+}
+
+test "metrics: moving to another monitor re-reads the system before the next pointer event" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    fake_system = .{ .refresh_ns = 16_666_667, .lines = 3, .chars = 3 };
+    rig.child.system_source = fakeSystem;
+    rig.child.refreshSystem();
+    rig.drain();
+
+    // The window is on the monitor it was on: a wheel notch costs no re-read.
+    fake_reads = 0;
+    rig.send(input.wm.mousewheel, wheelW(120), 0);
+    try std.testing.expectEqual(@as(u32, 0), fake_reads);
+    rig.drain();
+
+    // A different monitor handle: the new monitor's rate arrives ahead of the event that noticed it.
+    rig.child.monitor = null;
+    fake_system.refresh_ns = 8_333_333;
+    rig.send(input.wm.mousewheel, wheelW(120), 0);
+    const m = try popMetrics(&rig);
+    try std.testing.expectEqual(@as(u32, 8_333_333), m.refresh_ns);
+    try std.testing.expect(rig.child.input.pop().?.pointer.phase == .wheel);
+}
+
+test "metrics: a size change keeps the system values" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    fake_system = .{ .refresh_ns = 11_111_111, .lines = 5, .chars = 2 };
+    rig.child.system_source = fakeSystem;
+    rig.child.refreshSystem();
+    rig.drain();
+    rig.host.resizeClient(260, 150);
+    _ = rig.host.pump();
+    var saw = false;
+    while (rig.child.input.pop()) |ev| switch (ev) {
+        .metrics => |m| {
+            saw = true;
+            try std.testing.expectEqual(@as(u32, 11_111_111), m.refresh_ns);
+            try std.testing.expectEqual(@as(u32, 5), m.lines_per_notch);
+            try std.testing.expectEqual(@as(u32, 2), m.chars_per_notch);
+        },
+        else => {},
+    };
+    try std.testing.expect(saw);
+}

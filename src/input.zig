@@ -48,17 +48,64 @@ pub const PointerEvent = struct {
     /// Wheel travel in notches for `wheel` (positive = away from the user / right).
     wheel_x: f32 = 0,
     wheel_y: f32 = 0,
+    /// What the source reported for a `wheel` event; `wheel_x`/`wheel_y` are in notches either way.
+    wheel_unit: WheelUnit = .notch,
     /// Platform timestamp in milliseconds.
     time_ms: u32 = 0,
 };
 
-/// Surface geometry. `scale` is the UI scale factor: 1.0 at 96 dpi on Windows (dpi / 96), the exact
-/// `devicePixelRatio` on the web (browser zoom makes it fractional, e.g. 1.1 or 0.9).
+/// How a wheel device reported its travel (`PointerEvent.wheel_unit`). The deltas are notches in both cases; the unit says
+/// how the source measured them.
+pub const WheelUnit = enum(u8) {
+    /// Detents: Win32 deltas that are whole multiples of `WHEEL_DELTA` (120), DOM `deltaMode` line or page, X11 scroll
+    /// buttons and valuators. Scroll by the system's lines per notch (`Metrics.lines_per_notch`).
+    notch,
+    /// Precise, fractional travel: Win32 deltas that are not a whole notch (a precision touchpad, a free-spinning
+    /// wheel), DOM `deltaMode` pixel (one notch is `web_pixels_per_notch`). It does not mean a touchpad: Chromium reports
+    /// a mouse notch in pixel mode too. Scroll proportionally, not by whole lines.
+    smooth,
+};
+
+/// DOM pixel-mode wheel delta that counts as one notch (what Chromium reports for one mouse detent at 100% zoom).
+pub const web_pixels_per_notch: f64 = 100;
+/// DOM line-mode wheel delta that counts as one notch (what Firefox reports for one mouse detent).
+pub const web_lines_per_notch: f64 = 3;
+
+/// `Metrics.lines_per_notch` / `chars_per_notch` value for "scroll a page (or a screen's width) per notch"
+/// (`WHEEL_PAGESCROLL`).
+pub const wheel_page: u32 = std.math.maxInt(u32);
+
+/// Surface geometry and the system settings that scale input. `scale` is the UI scale factor: 1.0 at 96 dpi on Windows
+/// (dpi / 96), the exact `devicePixelRatio` on the web (browser zoom makes it fractional, e.g. 1.1 or 0.9).
 pub const Metrics = struct {
     width: u32,
     height: u32,
     scale: f32 = 1.0,
+    /// The display's refresh interval in nanoseconds, from the monitor the window is on; 0 when unknown (the web and
+    /// Linux, which have no source yet, and a driver that reports no rate).
+    refresh_ns: u32 = 0,
+    /// Lines to scroll per vertical wheel notch (Windows `SPI_GETWHEELSCROLLLINES`): 3 where the system has no setting,
+    /// `wheel_page` for a page, 0 when the user turned wheel scrolling off.
+    lines_per_notch: u32 = 3,
+    /// Characters to scroll per horizontal wheel notch (Windows `SPI_GETWHEELSCROLLCHARS`), with the same special values.
+    chars_per_notch: u32 = 3,
 };
+
+/// The refresh interval in nanoseconds for a rate in whole hertz; 0 (unknown) for the 0 and 1 that
+/// `EnumDisplaySettings` returns for "hardware default".
+pub fn refreshNsFromHz(hz: u32) u32 {
+    if (hz <= 1) return 0;
+    return @intCast((1_000_000_000 + hz / 2) / hz);
+}
+
+/// A Win32 wheel delta (the high word of `wParam` of `WM_MOUSEWHEEL`/`WM_POINTERWHEEL`) as notches and unit.
+pub const WinWheel = struct { notches: f32, unit: WheelUnit };
+
+/// Reads the wheel delta from a wheel message's `wParam`: a multiple of 120 is `notch`, anything else `smooth`.
+pub fn wheelFromWin(wparam: usize) WinWheel {
+    const delta: i16 = @truncate(@as(isize, @bitCast(wparam)) >> 16);
+    return .{ .notches = @as(f32, @floatFromInt(delta)) / 120.0, .unit = if (@rem(delta, 120) == 0) .notch else .smooth };
+}
 
 /// Physical key, named after the DOM `KeyboardEvent.code` values (layout-independent: `.a` is the key at
 /// the QWERTY "A" position whatever it types). Typed characters come only from `InputEvent.text`.
@@ -689,8 +736,9 @@ pub fn pointerEventFromWeb(phase: u32, id: i32, kind: u32, x: f64, y: f64, butto
 }
 
 /// A wheel `PointerEvent` from the shim's raw arguments (`wgz_web_wheel`): canvas position, deltas already in notches with the
-/// Win32 sign, DOM `buttons` and `timeStamp`. The wheel is the mouse (`legacy_mouse_id`).
-pub fn wheelEventFromWeb(x: f64, y: f64, dx: f64, dy: f64, buttons: u32, time_ms: f64) PointerEvent {
+/// Win32 sign, the `WheelUnit` ordinal (DOM `deltaMode` pixel is `smooth`; anything else, an unknown ordinal too, is `notch`),
+/// DOM `buttons` and `timeStamp`. The wheel is the mouse (`legacy_mouse_id`).
+pub fn wheelEventFromWeb(x: f64, y: f64, dx: f64, dy: f64, unit: u32, buttons: u32, time_ms: f64) PointerEvent {
     const b = buttonsFromDom(buttons);
     return .{
         .id = legacy_mouse_id,
@@ -703,6 +751,7 @@ pub fn wheelEventFromWeb(x: f64, y: f64, dx: f64, dy: f64, buttons: u32, time_ms
         .pressure = if (b.any()) 1.0 else 0.0,
         .wheel_x = @floatCast(dx),
         .wheel_y = @floatCast(dy),
+        .wheel_unit = if (unit == @backingInt(WheelUnit.smooth)) .smooth else .notch,
         .time_ms = timeFromWeb(time_ms),
     };
 }
@@ -1070,7 +1119,7 @@ test "pointerEventFromWeb: a pen is in contact only while its tip (primary) is d
 
 test "wheelEventFromWeb keeps position and notches on a wheel-phase mouse event" {
     const T = std.testing;
-    const w = wheelEventFromWeb(30, 40, -0.5, 2, 4, 99.5);
+    const w = wheelEventFromWeb(30, 40, -0.5, 2, 0, 4, 99.5);
     try T.expectEqual(PointerPhase.wheel, w.phase);
     try T.expectEqual(PointerKind.mouse, w.kind);
     try T.expectEqual(legacy_mouse_id, w.id);
@@ -1081,7 +1130,45 @@ test "wheelEventFromWeb keeps position and notches on a wheel-phase mouse event"
     try T.expectEqual(Buttons{ .middle = true }, w.buttons);
     try T.expect(w.in_contact);
     try T.expectEqual(@as(u32, 99), w.time_ms);
-    try T.expect(!wheelEventFromWeb(0, 0, 0, 1, 0, 0).in_contact);
+    try T.expect(!wheelEventFromWeb(0, 0, 0, 1, 0, 0, 0).in_contact);
+    try T.expectEqual(WheelUnit.notch, w.wheel_unit);
+}
+
+test "wheelEventFromWeb carries the unit; an unknown ordinal is notch" {
+    const T = std.testing;
+    try T.expectEqual(WheelUnit.smooth, wheelEventFromWeb(0, 0, 0, 0.2, @backingInt(WheelUnit.smooth), 0, 0).wheel_unit);
+    try T.expectEqual(WheelUnit.notch, wheelEventFromWeb(0, 0, 0, 1, @backingInt(WheelUnit.notch), 0, 0).wheel_unit);
+    try T.expectEqual(WheelUnit.notch, wheelEventFromWeb(0, 0, 0, 1, 99, 0, 0).wheel_unit);
+}
+
+fn winWheel(delta: i16) WinWheel {
+    return wheelFromWin(@as(usize, @as(u16, @bitCast(delta))) << 16 | 0x4);
+}
+
+test "wheelFromWin: whole multiples of 120 are notches, anything else smooth, with the sign" {
+    const T = std.testing;
+    try T.expectEqual(WinWheel{ .notches = 1, .unit = .notch }, winWheel(120));
+    try T.expectEqual(WinWheel{ .notches = -2, .unit = .notch }, winWheel(-240));
+    try T.expectEqual(WinWheel{ .notches = 0.5, .unit = .smooth }, winWheel(60));
+    try T.expectEqual(WinWheel{ .notches = -0.25, .unit = .smooth }, winWheel(-30));
+    try T.expectEqual(WheelUnit.smooth, winWheel(150).unit);
+}
+
+test "Metrics defaults keep earlier consumers source compatible" {
+    const m: Metrics = .{ .width = 1, .height = 2 };
+    try std.testing.expectEqual(@as(u32, 0), m.refresh_ns);
+    try std.testing.expectEqual(@as(u32, 3), m.lines_per_notch);
+    try std.testing.expectEqual(@as(u32, 3), m.chars_per_notch);
+    try std.testing.expectEqual(WheelUnit.notch, (PointerEvent{ .id = 0, .kind = .mouse, .phase = .wheel, .x = 0, .y = 0 }).wheel_unit);
+}
+
+test "refreshNsFromHz rounds to the nearest nanosecond and treats the hardware default as unknown" {
+    const T = std.testing;
+    try T.expectEqual(@as(u32, 16_666_667), refreshNsFromHz(60));
+    try T.expectEqual(@as(u32, 6_944_444), refreshNsFromHz(144));
+    try T.expectEqual(@as(u32, 0), refreshNsFromHz(0));
+    try T.expectEqual(@as(u32, 0), refreshNsFromHz(1));
+    try T.expectEqual(@as(u32, 500_000_000), refreshNsFromHz(2));
 }
 
 test "scaleFromDpi is dpi / 96" {
