@@ -80,6 +80,18 @@ pub const Surface = struct {
         return .{ .handle = c.wgpuInstanceCreateSurface(instance.handle, &desc) orelse return error.CreateFailed };
     }
 
+    /// Wraps an X11 window through an xcb connection (Vulkan on Linux). `connection` is an `xcb_connection_t*` the caller opened for
+    /// the driver's use and keeps open until after `deinit`; `window` must already exist on the server.
+    pub fn fromXcbWindow(instance: gpu.Instance, connection: *anyopaque, window: u32) gpu.Error!Surface {
+        var src: c.WGPUSurfaceSourceXCBWindow = .{
+            .chain = .{ .next = null, .sType = c.WGPUSType_SurfaceSourceXCBWindow },
+            .connection = connection,
+            .window = window,
+        };
+        const desc: c.WGPUSurfaceDescriptor = .{ .nextInChain = &src.chain, .label = .{ .data = null, .length = std.math.maxInt(usize) } };
+        return .{ .handle = c.wgpuInstanceCreateSurface(instance.handle, &desc) orelse return error.CreateFailed };
+    }
+
     /// Drops this reference.
     pub fn deinit(self: Surface) void {
         c.wgpuSurfaceRelease(self.handle);

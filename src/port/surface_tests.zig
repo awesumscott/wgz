@@ -408,6 +408,60 @@ test "a Win32 surface is made from the HWND chain, and an Android one from the A
     try s.deinit();
 }
 
+const xcb_connection_value: usize = 0x5000;
+const xcb_window_value: u32 = 0x0060_0007;
+
+/// A surface made from an `WGPUSurfaceSourceXCBWindow` on `inst`.
+fn makeXcb(inst: c.WGPUInstance) c.WGPUSurface {
+    var src: c.WGPUSurfaceSourceXCBWindow = .{ .chain = .{ .sType = c.WGPUSType_SurfaceSourceXCBWindow }, .connection = @ptrFromInt(xcb_connection_value), .window = xcb_window_value };
+    return port.wgpuInstanceCreateSurface(inst, &.{ .nextInChain = &src.chain });
+}
+
+test "an xcb surface is made from the XCB chain: the connection and the window id reach vkCreateXcbSurfaceKHR" {
+    var s: SRig = undefined;
+    try s.init(.{});
+    const x = makeXcb(object.handleOf(c.WGPUInstance, s.rig.inst)) orelse return error.NoSurface;
+    try t.expectEqual(@as(u32, 1), fake.seen.xcb_surfaces);
+    try t.expectEqual(xcb_connection_value, fake.seen.last_xcb_connection);
+    try t.expectEqual(@as(usize, xcb_window_value), fake.seen.last_window);
+    try t.expect(fake.seen.hasInstanceExtension("VK_KHR_xcb_surface"));
+    try t.expectEqual(@as(i32, 2), fake.seen.live_surfaces);
+    port.wgpuSurfaceRelease(x);
+    try s.deinit();
+}
+
+test "an xcb surface needs the loader to offer VK_KHR_xcb_surface, and the driver to accept the window" {
+    var plain: Rig = undefined;
+    try plain.init(.{ .devices = &.{swapDevice()} });
+    try t.expect(makeXcb(object.handleOf(c.WGPUInstance, plain.inst)) == null);
+    try plain.deinit();
+    var s: SRig = undefined;
+    try s.init(.{});
+    fake.config.create_surface = vc.VK_ERROR_NATIVE_WINDOW_IN_USE_KHR;
+    try t.expect(makeXcb(object.handleOf(c.WGPUInstance, s.rig.inst)) == null);
+    fake.config.create_surface = vc.VK_SUCCESS;
+    try s.deinit();
+}
+
+test "an X window that is resized keeps its swapchain presenting: the extent follows the window, the old swapchain is suboptimal, a reconfigure fits" {
+    // Measured on lavapipe over xcb: `currentExtent` is the window's size, and a swapchain of the old size still acquires and presents.
+    var s: SRig = undefined;
+    try s.init(.{ .surface = .{ .resize_out_of_date = false, .min_images = 3 } });
+    port.wgpuSurfaceRelease(s.surface);
+    s.surface = makeXcb(object.handleOf(c.WGPUInstance, s.rig.inst)) orelse return error.NoSurface;
+    s.configure(640, 480);
+    try s.frame(load_clear);
+    fake.config.surface.extent = .{ 800, 600 };
+    const st = s.acquire();
+    try expectStatus(suboptimal, st);
+    try t.expectEqual(@as(u32, 640), port.wgpuTextureGetWidth(st.texture));
+    port.wgpuTextureRelease(st.texture);
+    s.configure(800, 600);
+    try t.expectEqual([2]u32{ 800, 600 }, fake.seen.last_swapchain_extent);
+    try s.frame(load_clear);
+    try s.deinit();
+}
+
 test "a surface descriptor with no usable source, a missing platform extension or a refusing driver makes no surface" {
     var s: SRig = undefined;
     try s.init(.{});
