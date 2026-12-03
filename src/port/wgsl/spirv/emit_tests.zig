@@ -868,3 +868,195 @@ test "a value is indexed in place: a vector dynamically, any composite by a cons
     try std.testing.expectEqual(@as(usize, 3), reader.count(s.insts, .CompositeExtract));
     try std.testing.expectEqual(@as(usize, 1), reader.count(s.insts, .CompositeConstruct));
 }
+
+/// The instructions of the function named `name`, from its `OpFunction` to its `OpFunctionEnd`.
+fn bodyOf(e: Emitted, name: []const u8) []const Inst {
+    const id = reader.idNamed(e.insts, name).?;
+    const start = for (e.insts, 0..) |i, k| {
+        if (i.op == .Function and i.operands[1] == id) break k;
+    } else unreachable;
+    const end = for (e.insts[start..], start..) |i, k| {
+        if (i.op == .FunctionEnd) break k;
+    } else unreachable;
+    return e.insts[start .. end + 1];
+}
+
+/// The position in `insts` of the `OpLabel` of `label`.
+fn labelAt(insts: []const Inst, label: u32) usize {
+    for (insts, 0..) |i, k| {
+        if (i.op == .Label and i.operands[0] == label) return k;
+    }
+    unreachable;
+}
+
+/// The position in `insts` of the first `op`.
+fn firstAt(insts: []const Inst, op: spec.Op) usize {
+    for (insts, 0..) |i, k| {
+        if (i.op == op) return k;
+    }
+    unreachable;
+}
+
+/// How many instructions of `insts` are `op` with operand `at` equal to `operand`.
+fn countWith(insts: []const Inst, op: spec.Op, at: usize, operand: u32) usize {
+    var n: usize = 0;
+    for (insts) |i| {
+        if (i.op == op and i.operands.len > at and i.operands[at] == operand) n += 1;
+    }
+    return n;
+}
+
+test "an if is a selection: a merge, a block for each arm, each arm branching to the merge, code after it in the merge" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const e = try emitFns(arena.allocator(),
+        \\fn f(a: i32) -> i32 {
+        \\    var r = 0;
+        \\    if (a > 0) { r = 1; }
+        \\    return r;
+        \\}
+    );
+    const f = bodyOf(e, "f");
+    try std.testing.expectEqual(@as(usize, 1), reader.count(f, .SelectionMerge));
+    const sel = firstAt(f, .SelectionMerge);
+    const merge = f[sel].operands[0];
+    try std.testing.expectEqual(@as(u32, 0), f[sel].operands[1]); // None
+    const branch = f[sel + 1];
+    try std.testing.expectEqual(spec.Op.BranchConditional, branch.op);
+    // The empty else arm still gets a block of its own: both arms branch to the merge.
+    const then = branch.operands[1];
+    const otherwise = branch.operands[2];
+    try std.testing.expect(then != merge and otherwise != merge and then != otherwise);
+    try std.testing.expectEqual(spec.Op.Branch, f[labelAt(f, otherwise) + 1].op);
+    try std.testing.expectEqual(@as(usize, 2), countWith(f, .Branch, 0, merge));
+    // The return follows the merge label.
+    const after = labelAt(f, merge);
+    try std.testing.expect(labelAt(f, then) < after and labelAt(f, otherwise) < after);
+    try std.testing.expectEqual(@as(usize, 1), reader.count(f[after..], .ReturnValue));
+    try std.testing.expectEqual(@as(usize, 0), reader.count(f, .Unreachable));
+}
+
+test "a loop: a header holding only its merge, a body falling through to the continue target, which branches back" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const e = try emitFns(arena.allocator(),
+        \\fn f(n: u32) -> u32 {
+        \\    var t = 0u;
+        \\    for (var i = 0u; i < n; i++) {
+        \\        if (i == 2u) { continue; }
+        \\        if (i == 5u) { break; }
+        \\        t += i;
+        \\    }
+        \\    return t;
+        \\}
+    );
+    const f = bodyOf(e, "f");
+    try std.testing.expectEqual(@as(usize, 1), reader.count(f, .LoopMerge));
+    // The for's exit test and the two ifs.
+    try std.testing.expectEqual(@as(usize, 3), reader.count(f, .SelectionMerge));
+    const lm = firstAt(f, .LoopMerge);
+    const merge = f[lm].operands[0];
+    const cont = f[lm].operands[1];
+    try std.testing.expectEqual(@as(u32, 0), f[lm].operands[2]); // None
+    const header = lm - 1;
+    try std.testing.expectEqual(spec.Op.Label, f[header].op);
+    const into_body = f[lm + 1];
+    try std.testing.expectEqual(spec.Op.Branch, into_body.op);
+    try std.testing.expectEqual(spec.Op.Label, f[lm + 2].op);
+    try std.testing.expectEqual(into_body.operands[0], f[lm + 2].operands[0]);
+    // The entry block branches to the header, and so does the continue target, the block before the merge.
+    try std.testing.expectEqual(@as(usize, 2), countWith(f, .Branch, 0, f[header].operands[0]));
+    const back = labelAt(f, cont);
+    try std.testing.expect(back > header);
+    try std.testing.expectEqual(spec.Op.Branch, f[labelAt(f, merge) - 1].op);
+    try std.testing.expectEqual(f[header].operands[0], f[labelAt(f, merge) - 1].operands[0]);
+    // break: the exit test and the second if; continue: the first if and the body's end.
+    try std.testing.expectEqual(@as(usize, 2), countWith(f, .Branch, 0, merge));
+    try std.testing.expectEqual(@as(usize, 2), countWith(f, .Branch, 0, cont));
+    // The continue target holds the update (i++) before branching back.
+    try std.testing.expectEqual(@as(usize, 1), reader.count(f[back..labelAt(f, merge)], .IAdd));
+}
+
+test "nested loops: break and continue target the innermost loop" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const e = try emitFns(arena.allocator(),
+        \\fn f(n: u32) -> u32 {
+        \\    var t = 0u;
+        \\    for (var i = 0u; i < n; i++) {
+        \\        for (var j = 0u; j < n; j++) {
+        \\            if (j == i) { break; }
+        \\            if (j == 1u) { continue; }
+        \\            t += 1u;
+        \\        }
+        \\    }
+        \\    return t;
+        \\}
+    );
+    const f = bodyOf(e, "f");
+    try std.testing.expectEqual(@as(usize, 2), reader.count(f, .LoopMerge));
+    const outer = f[firstAt(f, .LoopMerge)];
+    const inner = f[firstAt(f, .LoopMerge) + 1 ..][firstAt(f[firstAt(f, .LoopMerge) + 1 ..], .LoopMerge)];
+    // The inner loop lies in the outer body, before the outer continue target.
+    try std.testing.expect(labelAt(f, inner.operands[0]) < labelAt(f, outer.operands[1]));
+    // Outer: its exit test breaks, its body (ending in the inner loop's merge) falls through.
+    try std.testing.expectEqual(@as(usize, 1), countWith(f, .Branch, 0, outer.operands[0]));
+    try std.testing.expectEqual(@as(usize, 1), countWith(f, .Branch, 0, outer.operands[1]));
+    // Inner: its exit test and `j == i` break, `j == 1u` and the body's end continue.
+    try std.testing.expectEqual(@as(usize, 2), countWith(f, .Branch, 0, inner.operands[0]));
+    try std.testing.expectEqual(@as(usize, 2), countWith(f, .Branch, 0, inner.operands[1]));
+}
+
+test "a value function whose last if returns from both arms ends with OpUnreachable in the dead merge" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const e = try emitFns(arena.allocator(), "fn f(a: i32) -> i32 { if (a > 0) { return 1; } else { return 2; } }");
+    const f = bodyOf(e, "f");
+    const merge = f[firstAt(f, .SelectionMerge)].operands[0];
+    try std.testing.expectEqual(@as(usize, 2), reader.count(f, .ReturnValue));
+    try std.testing.expectEqual(@as(usize, 0), countWith(f, .Branch, 0, merge));
+    const at = labelAt(f, merge);
+    try std.testing.expectEqual(spec.Op.Unreachable, f[at + 1].op);
+    try std.testing.expectEqual(spec.Op.FunctionEnd, f[at + 2].op);
+}
+
+test "a loop left only by returning has a dead merge, which holds the code after it" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    // The front end wants the final return (as naga does, statements/missing_return_after_loop_that_only_returns), so a loop
+    // never ends a value function: OpUnreachable closes only an if's dead merge.
+    const e = try emitFns(arena.allocator(), "fn f(n: u32) -> u32 { for (var i = 0u; ; i++) { if (i >= n) { return i; } } return 0u; }");
+    const f = bodyOf(e, "f");
+    const merge = f[firstAt(f, .LoopMerge)].operands[0];
+    try std.testing.expectEqual(@as(usize, 0), countWith(f, .Branch, 0, merge));
+    const at = labelAt(f, merge);
+    try std.testing.expectEqual(spec.Op.ReturnValue, f[at + 1].op);
+    try std.testing.expectEqual(spec.Op.FunctionEnd, f[at + 2].op);
+    try std.testing.expectEqual(@as(usize, 0), reader.count(f, .Unreachable));
+    // A void function's body already ends with a return.
+    const v = try emitFns(arena.allocator(), "fn g(a: i32) { if (a > 3) { return; } }");
+    try std.testing.expectEqual(@as(usize, 0), reader.count(v.insts, .Unreachable));
+    try std.testing.expectEqual(@as(usize, 2), reader.count(v.insts, .Return));
+}
+
+test "discard demotes to a helper invocation and execution continues, with its capability and extension" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const e = try emitText(arena.allocator(),
+        \\@fragment fn fs(@location(0) v: f32) -> @location(0) vec4f {
+        \\    if (v < 0.0) { discard; }
+        \\    return vec4f(v);
+        \\}
+    );
+    try std.testing.expect(e.capability(.DemoteToHelperInvocation));
+    try std.testing.expectEqual(@as(usize, 1), reader.count(e.insts, .Extension));
+    try std.testing.expectEqualStrings("SPV_EXT_demote_to_helper_invocation", e.insts[firstAt(e.insts, .Extension)].string(0).text);
+    const f = bodyOf(e, "fs");
+    try std.testing.expectEqual(@as(usize, 1), reader.count(f, .DemoteToHelperInvocation));
+    // Not a terminator: the arm still branches to the merge.
+    try std.testing.expectEqual(spec.Op.Branch, f[firstAt(f, .DemoteToHelperInvocation) + 1].op);
+    // Without a discard, neither is declared.
+    const plain = try emitText(arena.allocator(), "@fragment fn fs() -> @location(0) vec4f { return vec4f(1.0); }");
+    try std.testing.expect(!plain.capability(.DemoteToHelperInvocation));
+    try std.testing.expectEqual(@as(usize, 0), reader.count(plain.insts, .Extension));
+}

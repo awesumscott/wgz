@@ -1,1 +1,112 @@
-; not yet emitted
+; SPIR-V 1.3, bound 65
+OpCapability Shader
+OpCapability Linkage
+OpMemoryModel Logical GLSL450
+OpName %4 "n"
+OpName %6 "total"
+OpName %8 "i"
+OpName %9 "j"
+OpName %1 "f"
+%2 = OpTypeInt 32 0
+%3 = OpTypeFunction %2 %2
+%7 = OpTypePointer Function %2
+%10 = OpConstant %2 0
+%16 = OpTypeBool
+%33 = OpConstant %2 2
+%39 = OpConstant %2 1
+%45 = OpConstant %2 10
+%60 = OpConstant %2 1000
+%1 = OpFunction %2 0 %3
+%4 = OpFunctionParameter %2
+%5 = OpLabel
+%6 = OpVariable %7 Function
+%8 = OpVariable %7 Function
+%9 = OpVariable %7 Function
+OpStore %6 %10
+OpStore %8 %10
+OpBranch %11
+%11 = OpLabel
+OpLoopMerge %13 %14 0
+OpBranch %12
+%12 = OpLabel
+%15 = OpLoad %2 %8
+%17 = OpULessThan %16 %15 %4
+%18 = OpLogicalNot %16 %17
+OpSelectionMerge %21 0
+OpBranchConditional %18 %19 %20
+%19 = OpLabel
+OpBranch %13
+%20 = OpLabel
+OpBranch %21
+%21 = OpLabel
+OpStore %9 %10
+OpBranch %22
+%22 = OpLabel
+OpLoopMerge %24 %25 0
+OpBranch %23
+%23 = OpLabel
+%26 = OpLoad %2 %9
+%27 = OpULessThan %16 %26 %4
+%28 = OpLogicalNot %16 %27
+OpSelectionMerge %31 0
+OpBranchConditional %28 %29 %30
+%29 = OpLabel
+OpBranch %24
+%30 = OpLabel
+OpBranch %31
+%31 = OpLabel
+%32 = OpLoad %2 %9
+%34 = OpIEqual %16 %32 %33
+OpSelectionMerge %37 0
+OpBranchConditional %34 %35 %36
+%35 = OpLabel
+OpBranch %24
+%36 = OpLabel
+OpBranch %37
+%37 = OpLabel
+%38 = OpLoad %2 %8
+%40 = OpIEqual %16 %38 %39
+OpSelectionMerge %43 0
+OpBranchConditional %40 %41 %42
+%41 = OpLabel
+OpBranch %25
+%42 = OpLabel
+OpBranch %43
+%43 = OpLabel
+%44 = OpLoad %2 %6
+%46 = OpLoad %2 %8
+%47 = OpIMul %2 %45 %46
+%48 = OpLoad %2 %9
+%49 = OpIAdd %2 %47 %48
+%50 = OpIAdd %2 %49 %39
+%51 = OpIAdd %2 %44 %50
+OpStore %6 %51
+OpBranch %25
+%25 = OpLabel
+%52 = OpLoad %2 %9
+%53 = OpIAdd %2 %52 %39
+OpStore %9 %53
+OpBranch %22
+%24 = OpLabel
+%54 = OpLoad %2 %8
+%55 = OpIEqual %16 %54 %33
+OpSelectionMerge %58 0
+OpBranchConditional %55 %56 %57
+%56 = OpLabel
+OpBranch %14
+%57 = OpLabel
+OpBranch %58
+%58 = OpLabel
+%59 = OpLoad %2 %6
+%61 = OpIAdd %2 %59 %60
+OpStore %6 %61
+OpBranch %14
+%14 = OpLabel
+%62 = OpLoad %2 %8
+%63 = OpIAdd %2 %62 %39
+OpStore %8 %63
+OpBranch %11
+%13 = OpLabel
+%64 = OpLoad %2 %6
+OpReturnValue %64
+OpFunctionEnd

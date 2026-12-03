@@ -7,9 +7,9 @@
 //! modules naga refuses below.
 //!
 //! Every accept case (and corpus file) is compiled and emitted, then:
-//! - a module with a `discard` is excluded, by name, because naga's SPIR-V front end lacks `SPV_EXT_demote_to_helper_invocation`
-//!   (the string is absent from `libwgpu_native.a`); once the emitter writes `discard` (slice 4) the assertion that naga refuses
-//!   the extension replaces the exclusion, and goes red when a wgpu-native bump adds it;
+//! - a module with a `discard` must be refused for the `DemoteToHelperInvocation` capability of
+//!   `SPV_EXT_demote_to_helper_invocation`, which naga's SPIR-V front end lacks (the string is absent from `libwgpu_native.a`); the
+//!   check goes red when a wgpu-native bump adds it;
 //! - a module the emitter cannot write yet (`error.NotYetEmitted`), and one without an entry point (nothing in it is reachable), is
 //!   counted in the summary;
 //! - any other module must be accepted.
@@ -122,15 +122,17 @@ const Tally = struct {
     no_ir: usize = 0,
     no_entry_point: usize = 0,
     failed: usize = 0,
-    excluded: std.ArrayList([]const u8) = .empty,
+    /// Modules with a `discard`, refused for the demote extension.
+    demote: usize = 0,
     known_refused: std.ArrayList([]const u8) = .empty,
 
     fn deinit(t: *Tally) void {
-        for (t.excluded.items) |name| std.testing.allocator.free(name);
-        t.excluded.deinit(std.testing.allocator);
         t.known_refused.deinit(std.testing.allocator);
     }
 };
+
+/// What naga says of a module that uses `OpDemoteToHelperInvocation`: its front end checks the capability before the extension.
+const demote_refusal = "unsupported capability DemoteToHelperInvocation";
 
 test "naga accepts the SPIR-V of every accept case the emitter can write" {
     if (gpu.impl == .port) return error.SkipZigTest;
@@ -145,12 +147,11 @@ test "naga accepts the SPIR-V of every accept case the emitter can write" {
         try one(&rig, &tally, case.phase, case.name, case.text);
     }
     for (cases.corpus) |case| try one(&rig, &tally, "corpus", case.name, case.text);
-    std.debug.print("spirv/naga: {d} accepted, {d} not emitted yet, {d} without IR, {d} with no entry point, {d} refused by naga as listed, {d} excluded (discard: naga lacks SPV_EXT_demote_to_helper_invocation):", .{ tally.accepted, tally.not_yet, tally.no_ir, tally.no_entry_point, tally.known_refused.items.len, tally.excluded.items.len });
-    for (tally.excluded.items) |name| std.debug.print(" {s}", .{name});
-    std.debug.print("\n", .{});
+    std.debug.print("spirv/naga: {d} accepted, {d} not emitted yet, {d} without IR, {d} with no entry point, {d} refused by naga as listed, {d} with discard refused as expected (naga lacks SPV_EXT_demote_to_helper_invocation)\n", .{ tally.accepted, tally.not_yet, tally.no_ir, tally.no_entry_point, tally.known_refused.items.len, tally.demote });
     try std.testing.expectEqual(@as(usize, 0), tally.failed);
     try std.testing.expectEqual(naga_refuses.len, tally.known_refused.items.len);
     try std.testing.expect(tally.accepted > 0);
+    try std.testing.expect(tally.demote > 0);
 }
 
 /// Compiles, emits and checks one case, counting it in `tally`.
@@ -168,7 +169,6 @@ fn one(rig: *Rig, tally: *Tally, phase: []const u8, name: []const u8, text: []co
         return;
     }
     const label = try std.fmt.allocPrint(std.testing.allocator, "{s}/{s}", .{ phase, name });
-    if (hasDiscard(&module)) return tally.excluded.append(std.testing.allocator, label);
     defer std.testing.allocator.free(label);
     const out = spirv.emit(arena.allocator(), &module, .{}) catch |e| switch (e) {
         error.NotYetEmitted => {
@@ -178,6 +178,15 @@ fn one(rig: *Rig, tally: *Tally, phase: []const u8, name: []const u8, text: []co
         error.OutOfMemory => return error.OutOfMemory,
     };
     const refusal = rig.check(out.words);
+    if (hasDiscard(&module)) {
+        if (refusal != null and std.mem.indexOf(u8, refusal.?, demote_refusal) != null) {
+            tally.demote += 1;
+        } else {
+            std.debug.print("{s}: naga was expected to refuse the demote extension and said: {?s}\n", .{ label, refusal });
+            tally.failed += 1;
+        }
+        return;
+    }
     for (naga_refuses) |known| {
         if (!std.mem.eql(u8, known.case, label)) continue;
         if (refusal != null and std.mem.indexOf(u8, refusal.?, known.message) != null) {

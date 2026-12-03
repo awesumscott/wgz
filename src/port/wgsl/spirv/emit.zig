@@ -2,8 +2,7 @@
 //! invariants and has no error path for bad IR; its switches over IR operations are exhaustive, so a new construct is a compile
 //! error here.
 //!
-//! Until the slices that cover them have landed, an IR operation outside the supported subset (control flow and textures)
-//! makes `emit` fail with `error.NotYetEmitted`.
+//! Until the slice that covers them has landed, a texture operation makes `emit` fail with `error.NotYetEmitted`.
 const std = @import("std");
 const ir = @import("../ir.zig");
 const types = @import("../types.zig");
@@ -94,7 +93,11 @@ const FnCtx = struct {
     spills: []Id,
     params: []Id,
     body: Words = .empty,
+    /// The enclosing loops, innermost last: where `break` and `continue` branch.
+    loops: std.ArrayList(LoopTargets) = .empty,
 };
+
+const LoopTargets = struct { merge: Id, continue_target: Id };
 
 /// The texel formats of `texture_storage_2d`: SPIR-V's format, and whether it needs `StorageImageExtendedFormats`. `bgra8unorm`
 /// is `Unknown` and needs `StorageImageWriteWithoutFormat` instead.
@@ -540,6 +543,10 @@ const Emitter = struct {
             try e.b.put(&e.b.functions, .Variable, &.{ ptr, id.*, @backingInt(spec.StorageClass.Function) });
         }
         try e.block(&c, f.body);
+        // Lowering ends a void function with a return, so a block still open here ends a function with a result whose behavior
+        // the front end proved is {Return}: it is the dead merge of an `if` whose arms both leave (a loop left only by returning
+        // needs a return after it, as in naga).
+        if (!leaves(f, f.body)) try e.b.put(&c.body, .Unreachable, &.{});
         try e.b.functions.appendSlice(e.arena, c.body.items);
         try e.b.put(&e.b.functions, .FunctionEnd, &.{});
         if (e.opts.debug_names) try e.b.name(fid, f.name);
@@ -547,6 +554,56 @@ const Emitter = struct {
 
     fn block(e: *Emitter, c: *FnCtx, insts: ir.Block) Error!void {
         for (insts) |i| try e.inst(c, i);
+    }
+
+    /// Whether IR block `insts` of `f` ends its SPIR-V block: its last instruction is a terminator.
+    fn leaves(f: *const ir.Function, insts: ir.Block) bool {
+        return insts.len > 0 and f.insts[insts[insts.len - 1]].op.isTerminator();
+    }
+
+    /// Starts the block labelled `id`.
+    fn startBlock(e: *Emitter, c: *FnCtx, id: Id) Allocator.Error!void {
+        try e.b.put(&c.body, .Label, &.{id});
+    }
+
+    /// Writes `insts` as the rest of the current block, and branches to `to` unless they end it.
+    fn blockThen(e: *Emitter, c: *FnCtx, insts: ir.Block, to: Id) Error!void {
+        try e.block(c, insts);
+        if (!leaves(c.f, insts)) try e.b.put(&c.body, .Branch, &.{to});
+    }
+
+    /// `if`: a selection whose arms get a block each; what follows goes in the merge block.
+    fn ifElse(e: *Emitter, c: *FnCtx, cond: ir.InstId, then: ir.Block, otherwise: ir.Block) Error!void {
+        const then_id = e.b.newId();
+        const else_id = e.b.newId();
+        const merge = e.b.newId();
+        try e.b.put(&c.body, .SelectionMerge, &.{ merge, 0 });
+        try e.b.put(&c.body, .BranchConditional, &.{ c.vals[cond].id, then_id, else_id });
+        try e.startBlock(c, then_id);
+        try e.blockThen(c, then, merge);
+        try e.startBlock(c, else_id);
+        try e.blockThen(c, otherwise, merge);
+        try e.startBlock(c, merge);
+    }
+
+    /// `loop`: a header holding only the merge instruction, the body falling through to the continue target, which holds
+    /// `continuing` and branches back; what follows goes in the merge block.
+    fn loop(e: *Emitter, c: *FnCtx, body: ir.Block, continuing: ir.Block) Error!void {
+        const header = e.b.newId();
+        const body_id = e.b.newId();
+        const targets: LoopTargets = .{ .merge = e.b.newId(), .continue_target = e.b.newId() };
+        try e.b.put(&c.body, .Branch, &.{header});
+        try e.startBlock(c, header);
+        try e.b.put(&c.body, .LoopMerge, &.{ targets.merge, targets.continue_target, 0 });
+        try e.b.put(&c.body, .Branch, &.{body_id});
+        try e.startBlock(c, body_id);
+        try c.loops.append(e.arena, targets);
+        try e.blockThen(c, body, targets.continue_target);
+        _ = c.loops.pop();
+        // `continuing` never leaves: it holds no break, continue or return of this loop.
+        try e.startBlock(c, targets.continue_target);
+        try e.blockThen(c, continuing, header);
+        try e.startBlock(c, targets.merge);
     }
 
     /// The id of instruction `i`'s value in layout `to`: a constant is interned in it, any other aggregate converted.
@@ -651,15 +708,19 @@ const Emitter = struct {
             .return_ => |r| {
                 if (r) |v| try e.b.put(&c.body, .ReturnValue, &.{try e.valueAs(c, v, .plain)}) else try e.b.put(&c.body, .Return, &.{});
             },
+            .if_ => |s| try e.ifElse(c, s.cond, s.then, s.else_),
+            .loop => |l| try e.loop(c, l.body, l.continuing),
+            .break_ => try e.b.put(&c.body, .Branch, &.{c.loops.getLast().merge}),
+            .continue_ => try e.b.put(&c.body, .Branch, &.{c.loops.getLast().continue_target}),
+            .discard => {
+                try e.b.capability(.DemoteToHelperInvocation);
+                try e.b.extension("SPV_EXT_demote_to_helper_invocation");
+                try e.b.put(&c.body, .DemoteToHelperInvocation, &.{});
+            },
             .sample,
             .load_texel,
             .store_texel,
             .dimensions,
-            .if_,
-            .loop,
-            .break_,
-            .continue_,
-            .discard,
             => return error.NotYetEmitted,
         }
     }

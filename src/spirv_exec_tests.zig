@@ -6,9 +6,7 @@
 //! - the IR interpreter (`wgsl.ir_interp`).
 //! One dispatch per function runs all its lines, one invocation each, reading the arguments from `wgz_in` and writing results to
 //! `wgz_out`, both packed with the layouts of the port's type pool. Integers and bools must agree exactly; floats within 2 ULP
-//! between the two GPU paths and within the run line's tolerance against the interpreter and the expected value. Until the
-//! emitter writes control flow (slice 4), a function it cannot emit yet runs the WGSL and interpreter legs only, and is counted.
-//! Where naga, or the platform compiler behind it, departs from WGSL, the line or function is listed with why (`naga_results`,
+//! between the two GPU paths and within the run line's tolerance against the interpreter and the expected value. Where naga, or the platform compiler behind it, departs from WGSL, the line or function is listed with why (`naga_results`,
 //! `naga_refuses`), and the check that it still does goes red when it stops.
 //!
 //! Lines the GPU cannot run are counted by reason: the case sets module-scope variables (`// global`), the function is an entry
@@ -87,8 +85,6 @@ const naga_refuses = [_]struct { case: []const u8, func: []const u8, message: []
 /// What the run lines came to.
 const Tally = struct {
     three_way: usize = 0,
-    /// Run through WGSL and the interpreter only: the emitter cannot write the function yet.
-    not_emitted: usize = 0,
     /// Run through WGSL and the interpreter only: naga refuses the function's SPIR-V as listed in `naga_refuses`.
     refused_lines: usize = 0,
     /// The entries of `naga_refuses` seen.
@@ -110,7 +106,7 @@ test "every run line agrees across naga's WGSL, naga's reading of the emitted SP
         defer arena.deinit();
         try runCase(arena.allocator(), &h, &tally, case.phase, case.name, case.text);
     }
-    std.debug.print("spirv/exec on {s}: {d} run lines agree three ways, {d} through WGSL and the interpreter only (not emitted yet), {d} so because naga refuses their SPIR-V as listed, {d} listed naga deviations; not on the GPU:", .{ @tagName(h.info.backend), tally.three_way, tally.not_emitted, tally.refused_lines, tally.deviations });
+    std.debug.print("spirv/exec on {s}: {d} run lines agree three ways, {d} through WGSL and the interpreter only because naga refuses their SPIR-V as listed, {d} listed naga deviations; not on the GPU:", .{ @tagName(h.info.backend), tally.three_way, tally.refused_lines, tally.deviations });
     for (std.enums.values(Skip)) |s| std.debug.print(" {d} {s}", .{ tally.skipped.get(s), @tagName(s) });
     std.debug.print("\n", .{});
     try std.testing.expectEqual(@as(usize, 0), tally.failed);
@@ -120,7 +116,7 @@ test "every run line agrees across naga's WGSL, naga's reading of the emitted SP
         if (d.backend == null or d.backend.? == h.info.backend) deviations += 1;
     }
     try std.testing.expectEqual(deviations, tally.deviations);
-    try std.testing.expect(tally.three_way >= 200);
+    try std.testing.expect(tally.three_way >= 300);
 }
 
 /// The type a value of type `t` travels as in a buffer: a bool (or vector of them) as `u32`; null when it cannot travel.
@@ -408,31 +404,27 @@ fn runFunction(a: Allocator, h: *Headless, tally: *Tally, case: Case, fi: ir.Fun
         only.entry_points = @as(*const [1]ir.EntryPoint, ep);
     };
     var via_spirv: ?[]u8 = null;
-    var emitted = true;
-    if (wgsl.spirv.emit(a, &only, .{})) |out| {
-        // naga rebuilds types from the operands, so a wrong result type would pass its leg unseen.
-        if (try wgsl.spirv.check.typesOf(a, out.words)) |why| {
-            std.debug.print("{s}: {s}: the SPIR-V fails check.types: {s}\n", .{ label, f.name, why });
-            tally.failed += runs.len;
-            return;
-        }
-        switch (try dispatch(a, h, .{ .spirv = out.words }, group, input, out_stride * n, n)) {
-            .bytes => |bytes| via_spirv = bytes,
-            .refused => |why| {
-                const known = for (naga_refuses) |r| {
-                    if (std.mem.eql(u8, r.case, label) and std.mem.eql(u8, r.func, f.name)) break r;
-                } else null;
-                if (known == null or std.mem.indexOf(u8, why, known.?.message) == null) {
-                    std.debug.print("{s}: {s}: the SPIR-V does not run: {s}\n", .{ label, f.name, why });
-                    tally.failed += runs.len;
-                    return;
-                }
-                tally.refused += 1;
-            },
-        }
-    } else |e| switch (e) {
-        error.NotYetEmitted => emitted = false,
-        error.OutOfMemory => return error.OutOfMemory,
+    // A function the GPU runs reaches no texture, so the emitter writes all of it.
+    const out = try wgsl.spirv.emit(a, &only, .{});
+    // naga rebuilds types from the operands, so a wrong result type would pass its leg unseen.
+    if (try wgsl.spirv.check.typesOf(a, out.words)) |why| {
+        std.debug.print("{s}: {s}: the SPIR-V fails check.types: {s}\n", .{ label, f.name, why });
+        tally.failed += runs.len;
+        return;
+    }
+    switch (try dispatch(a, h, .{ .spirv = out.words }, group, input, out_stride * n, n)) {
+        .bytes => |bytes| via_spirv = bytes,
+        .refused => |why| {
+            const known = for (naga_refuses) |r| {
+                if (std.mem.eql(u8, r.case, label) and std.mem.eql(u8, r.func, f.name)) break r;
+            } else null;
+            if (known == null or std.mem.indexOf(u8, why, known.?.message) == null) {
+                std.debug.print("{s}: {s}: the SPIR-V does not run: {s}\n", .{ label, f.name, why });
+                tally.failed += runs.len;
+                return;
+            }
+            tally.refused += 1;
+        },
     }
 
     const own = f.result.?;
@@ -464,6 +456,6 @@ fn runFunction(a: Allocator, h: *Headless, tally: *Tally, case: Case, fi: ir.Fun
             tally.failed += 1;
         } else if (via_spirv != null) {
             tally.three_way += 1;
-        } else if (emitted) tally.refused_lines += 1 else tally.not_emitted += 1;
+        } else tally.refused_lines += 1;
     }
 }
