@@ -3,7 +3,7 @@ const std = @import("std");
 const input = @import("../input.zig");
 const x11 = @import("x11.zig");
 const xkb = @import("x11_xkb.zig");
-const rig_ = @import("keys_rig.zig");
+const rig_ = @import("xtest_rig.zig");
 const T = std.testing;
 
 fn encoded(comptime enc: anytype, args: anytype) ![]u8 {
@@ -111,7 +111,7 @@ test "keyEvent tracks held keys: repeats, two keys with one modifier, release of
 }
 
 test "against a server: detectable repeat is on and the modifier map is the keyboard's" {
-    const rig = try rig_.Rig.start();
+    const rig = try rig_.Rig.start(.{});
     defer rig.stop();
     var conn = try x11.Conn.connect(T.allocator, .{ .display = rig.srv.display(), .authority_file = "/nonexistent/Xauthority" });
     defer conn.deinit();
@@ -133,7 +133,7 @@ test "against a server: detectable repeat is on and the modifier map is the keyb
 }
 
 test "a server without the extension is MissingExtension" {
-    const rig = try rig_.Rig.start();
+    const rig = try rig_.Rig.start(.{});
     defer rig.stop();
     var conn = try x11.Conn.connect(T.allocator, .{ .display = rig.srv.display(), .authority_file = "/nonexistent/Xauthority" });
     defer conn.deinit();

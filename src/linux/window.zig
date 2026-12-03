@@ -163,13 +163,6 @@ pub const ChildWindow = struct {
             .scale_bits = .init(@bitCast(@as(f32, 1.0))),
         };
         self.open(parent_id, opts) catch |e| return creationFailed(e);
-        errdefer if (!self.owns_conn) {
-            conn.destroyWindow(self.window) catch {};
-            conn.flush() catch {};
-        };
-        if (opts.keyboard) {
-            self.xkb = x11_xkb.Xkb.init(conn) catch |e| return creationFailed(e);
-        }
         if (host) |h| {
             h.child = self;
             if (opts.keyboard and h.focused) self.takeFocus();
@@ -177,8 +170,9 @@ pub const ChildWindow = struct {
         return self;
     }
 
-    /// Makes and maps the window, selects the root's property changes and the pointer events, waits for the server and
-    /// reads the scale. A server without XInput 2.2 is `MissingExtension`.
+    /// Makes and maps the window, selects the root's property changes, the pointer events and (with `keyboard`) the key
+    /// setup, waits for the server and reads the scale. A server without XInput 2.2, or without XKEYBOARD for `keyboard`, is
+    /// `MissingExtension`.
     fn open(self: *ChildWindow, parent_id: u32, opts: ChildOptions) xi2.Error!void {
         const conn = self.conn;
         try conn.createWindow(.{
@@ -199,6 +193,7 @@ pub const ChildWindow = struct {
         try conn.changeWindowAttributes(conn.setup.root, .{ .event_mask = x11.mask.property_change });
         try conn.sync();
         self.xi = try xi2.Pointer.init(conn, self.window);
+        if (opts.keyboard) self.xkb = try x11_xkb.Xkb.init(conn);
         self.scale_bits.store(@bitCast(try readScale(conn)), .release);
     }
 

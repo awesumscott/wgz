@@ -1,6 +1,6 @@
-//! Test support for the key and focus tests: an Xvfb of the test's own with `DISPLAY` pointing at it, a second connection to poke it
-//! with, key presses injected through XTEST, the keyboard layout set with `setxkbmap`, and input focus set with `SetInputFocus`
-//! (Xvfb has no window manager).
+//! Test support for the tests that drive a server with input: an Xvfb of the test's own with `DISPLAY` pointing at it, a second
+//! connection to poke it with, pointer and key events injected through XTEST, the keyboard layout set with `setxkbmap`, and input
+//! focus set with `SetInputFocus` (Xvfb has no window manager).
 const std = @import("std");
 const input = @import("../input.zig");
 const x11 = @import("x11.zig");
@@ -16,11 +16,11 @@ pub const Rig = struct {
     xtest: u8,
     saved_xauth: ?[:0]u8,
 
-    /// Starts the server, points `DISPLAY` at it and finds XTEST. `stop` undoes it.
-    pub fn start() !*Rig {
+    /// Starts the server with `opts`, points `DISPLAY` at it and finds XTEST. `stop` undoes it.
+    pub fn start(opts: xvfb.Options) !*Rig {
         const self = try T.allocator.create(Rig);
         errdefer T.allocator.destroy(self);
-        self.srv = try xvfb.Server.start(.{});
+        self.srv = try xvfb.Server.start(opts);
         errdefer self.srv.stop();
         self.saved_xauth = if (std.c.getenv("XAUTHORITY")) |p| try T.allocator.dupeSentinel(u8, std.mem.span(p), 0) else null;
         xvfb.setEnv("XAUTHORITY", no_auth);
@@ -41,26 +41,36 @@ pub const Rig = struct {
         T.allocator.destroy(self);
     }
 
-    fn fakeInput(w: *std.Io.Writer, opcode: u8, kind: u8, detail: u8, x: i16, y: i16) x11.EncodeError!void {
-        try w.writeAll(&.{ opcode, 2, 9, 0, kind, detail });
-        try w.splatByteAll(0, 18); // pad, time 0, root 0 (current), pad
+    fn fakeInput(w: *std.Io.Writer, xtest: u8, ty: u8, detail: u8, root: u32, x: i16, y: i16) x11.EncodeError!void {
+        try w.writeAll(&.{ xtest, 2, 9, 0, ty, detail, 0, 0 });
+        try w.writeInt(u32, 0, .little); // now
+        try w.writeInt(u32, root, .little);
+        try w.splatByteAll(0, 8);
         try w.writeInt(i16, x, .little);
         try w.writeInt(i16, y, .little);
-        try w.splatByteAll(0, 8); // pad, device 0
+        try w.splatByteAll(0, 8);
     }
 
-    /// Moves the pointer to (`x`, `y`) of the root and presses button 1.
-    pub fn clickAt(self: *Rig, x: i16, y: i16) !void {
-        _ = try self.poke.request(fakeInput, .{ self.xtest, @as(u8, 6), @as(u8, 0), x, y });
-        _ = try self.poke.request(fakeInput, .{ self.xtest, @as(u8, 4), @as(u8, 1), @as(i16, 0), @as(i16, 0) });
-        _ = try self.poke.request(fakeInput, .{ self.xtest, @as(u8, 5), @as(u8, 1), @as(i16, 0), @as(i16, 0) });
+    /// `XTestFakeInput`: a core event type (2 key press, 3 release, 4 button press, 5 release, 6 motion), its detail (keycode or
+    /// button), and the position for motion. Returns once the server has handled it.
+    pub fn fake(self: *Rig, ty: u8, detail: u8, x: i16, y: i16) !void {
+        _ = try self.poke.request(fakeInput, .{ self.xtest, ty, detail, self.poke.setup.root, x, y });
         try self.poke.sync();
+    }
+
+    /// Moves the pointer to (`x`, `y`) of the root.
+    pub fn move(self: *Rig, x: i16, y: i16) !void {
+        try self.fake(6, 0, x, y);
+    }
+
+    /// Presses or releases pointer button `n`.
+    pub fn button(self: *Rig, n: u8, press: bool) !void {
+        try self.fake(if (press) 4 else 5, n, 0, 0);
     }
 
     /// Presses or releases the key with X11 `keycode`, as the server's keyboard would.
     pub fn fakeKey(self: *Rig, keycode: u8, press: bool) !void {
-        _ = try self.poke.request(fakeInput, .{ self.xtest, @as(u8, if (press) 2 else 3), keycode, @as(i16, 0), @as(i16, 0) });
-        try self.poke.sync();
+        try self.fake(if (press) 2 else 3, keycode, 0, 0);
     }
 
     /// Presses or releases `key` (its evdev code plus 8 is the keycode).
@@ -113,10 +123,7 @@ pub const Rig = struct {
         argv[2] = self.srv.display();
         for (args, 3..) |a, i| argv[i] = a;
         const io = T.io;
-        var child = std.process.spawn(io, .{ .argv = argv[0 .. 3 + args.len], .stdin = .ignore, .stdout = .ignore, .stderr = .ignore }) catch |e| {
-            std.debug.print("the key tests need setxkbmap on PATH: {s}\n", .{@errorName(e)});
-            return error.SetxkbmapUnavailable;
-        };
+        var child = try std.process.spawn(io, .{ .argv = argv[0 .. 3 + args.len], .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
         const term = try child.wait(io);
         try T.expectEqual(std.process.Child.Term{ .exited = 0 }, term);
     }
