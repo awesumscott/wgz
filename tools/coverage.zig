@@ -294,6 +294,27 @@ fn strayKcov(arena: std.mem.Allocator, io: std.Io, out: []const u8) !?[]const u8
 
 const Mode = enum { report, check, update };
 
+/// The failed tests in a build's output, each with the lines that follow it up to the next test or 12 lines: Zig's runner
+/// writes `N/M name...FAIL (Error)` and the port runner `FAIL "name"`.
+fn failures(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    var after: usize = 0;
+    while (it.next()) |line| {
+        const failed = std.mem.indexOf(u8, line, "...FAIL") != null or std.mem.startsWith(u8, line, "FAIL ");
+        const next_test = std.mem.indexOf(u8, line, "...") != null and std.mem.indexOfScalar(u8, line, '/') != null;
+        if (failed) {
+            after = 12;
+        } else if (next_test or after == 0) {
+            after = 0;
+            continue;
+        } else after -= 1;
+        try out.appendSlice(arena, line);
+        try out.append(arena, '\n');
+    }
+    return out.items;
+}
+
 /// Runs the build under kcov and measures; returns the result and, when the run is unusable, why.
 fn measure(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, root: []const u8, out: []const u8) !struct { ?Result, ?[]const u8 } {
     const cwd = std.Io.Dir.cwd();
@@ -313,7 +334,9 @@ fn measure(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Environ
 
     const path = try std.fmt.allocPrint(arena, "{s}/merged/kcov-merged/coverage.json", .{out});
     const best = cwd.readFileAlloc(io, path, arena, .unlimited) catch {
-        // The merge runs only after every run passed, so the build's output says which one failed.
+        // The merge runs only after every run passed, so the build's output says which one failed. Its tail may come from a
+        // later suite, so the failed tests are printed first.
+        try std.Io.File.stderr().writeStreamingAll(io, try failures(arena, text));
         try std.Io.File.stderr().writeStreamingAll(io, text[text.len -| 3000..]);
         return .{ null, "kcov wrote no merged coverage.json" };
     };
@@ -405,6 +428,16 @@ pub fn main(init: std.process.Init) !void {
         },
     }
     try stdout.writeStreamingAll(io, buf.written());
+}
+
+test "failures: failed tests of both runners with what follows, and nothing of the passing ones" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const text = "1/3 a.test.x...OK\n2/3 a.test.y...FAIL (TestUnexpectedResult)\nexpected 1, found 2\n3/3 a.test.z...OK\n" ++
+        "noise\nFAIL \"p\"\nwhy\nport: 1 passed, 1 failed, 0 tests skipped\n";
+    try std.testing.expectEqualStrings("2/3 a.test.y...FAIL (TestUnexpectedResult)\nexpected 1, found 2\nFAIL \"p\"\nwhy\n" ++
+        "port: 1 passed, 1 failed, 0 tests skipped\n\n", try failures(arena.allocator(), text));
+    try std.testing.expectEqualStrings("", try failures(arena.allocator(), "1/1 a.test.x...OK\nAll 1 tests passed.\n"));
 }
 
 test "summary lines of every run are summed, in all three runner forms" {
