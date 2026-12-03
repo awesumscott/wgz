@@ -768,9 +768,10 @@ pub const SamplerDescriptor = struct {
     max_anisotropy: u16 = 1,
 };
 
-/// What a shader module is made from: the WGSL text in a `wgsl` build. Shaders come from a shader set compiled by the build
-/// (`wgz_build.shaderModule`, docs/design/spirv-emitter.md), each entry of which is a `ShaderCode`; only code that has no build
-/// step (the web demo, wasm checks) writes `.{ .wgsl = text }` itself, and in a SPIR-V build that field does not exist.
+/// What a shader module is made from: the WGSL text in a `wgsl` build, SPIR-V words with their reflection in a `spirv` build.
+/// Shaders come from a shader set compiled by the build (`wgz_build.shaderModule`, docs/design/spirv-emitter.md), each entry of
+/// which is a `ShaderCode`; only code that has no build step (the web demo, wasm checks) writes `.{ .wgsl = text }` itself, and in
+/// a SPIR-V build that field does not exist, so shader text can never reach `createShaderModule` there.
 pub const ShaderCode = shader_abi.ShaderCode;
 
 /// Shader module description.
@@ -1088,7 +1089,7 @@ pub const Device = struct {
         };
         return .{ .handle = try made(c.wgpuDeviceCreateSampler(self.handle, &cd)) };
     }
-    /// Creates a shader module from `d.code` (WGSL source in a `wgsl` build).
+    /// Creates a shader module from `d.code`: WGSL source in a `wgsl` build, SPIR-V with its reflection in a `spirv` build.
     pub fn createShaderModule(self: Device, d: ShaderModuleDescriptor) Error!ShaderModule {
         if (fault.hit(.shader_module)) return error.CreateFailed;
         switch (shader_abi.format) {
@@ -1097,7 +1098,16 @@ pub const Device = struct {
                 const cd: c.WGPUShaderModuleDescriptor = .{ .nextInChain = &src.chain, .label = sv(d.label) };
                 return .{ .handle = try made(c.wgpuDeviceCreateShaderModule(self.handle, &cd)) };
             },
-            .spirv => comptime unreachable,
+            .spirv => {
+                // The reflection follows the SPIR-V source in the chain: the port reads it, wgpu-native skips a struct it does not know.
+                var src: c.WGPUShaderSourceSPIRV = .{
+                    .chain = .{ .next = @ptrCast(@constCast(&d.code.reflection.chain)), .sType = c.WGPUSType_ShaderSourceSPIRV },
+                    .codeSize = @intCast(d.code.spirv.len),
+                    .code = d.code.spirv.ptr,
+                };
+                const cd: c.WGPUShaderModuleDescriptor = .{ .nextInChain = &src.chain, .label = sv(d.label) };
+                return .{ .handle = try made(c.wgpuDeviceCreateShaderModule(self.handle, &cd)) };
+            },
         }
     }
     /// Creates a bind group layout.

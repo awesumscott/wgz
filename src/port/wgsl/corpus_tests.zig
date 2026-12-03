@@ -5,6 +5,7 @@
 const std = @import("std");
 const texts = @import("wgz_shader_texts");
 const wgz_shaders = @import("wgz_shaders");
+const abi = @import("shader_abi");
 const tests = @import("parser_tests.zig");
 const golden = @import("golden.zig");
 
@@ -21,9 +22,13 @@ test "the shader set's names are unique, and wgz_shaders holds each text" {
     for (texts.all, 0..) |s, i| {
         try std.testing.expect(s.text.len > 0);
         for (texts.all[i + 1 ..]) |other| try std.testing.expect(!std.mem.eql(u8, s.name, other.name));
-        // `wgz_shaders` is built from the same dump, so what the tests create modules from is the text checked here.
+        // `wgz_shaders` is built from the same dump, so what the tests create modules from is the text checked here (in a `spirv` build,
+        // the compiled module, whose words `shader_abi_tests.zig` checks).
         inline for (decls) |n| {
-            if (std.mem.eql(u8, n, s.name)) try std.testing.expectEqualStrings(s.text, @field(wgz_shaders, n).wgsl);
+            if (std.mem.eql(u8, n, s.name)) switch (abi.format) {
+                .wgsl => try std.testing.expectEqualStrings(s.text, @field(wgz_shaders, n).wgsl),
+                .spirv => try std.testing.expect(@field(wgz_shaders, n).spirv.len > 5),
+            };
         }
     }
     try std.testing.expectEqual(texts.all.len, decls.len);

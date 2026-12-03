@@ -40,4 +40,15 @@ pub fn build(b: *std.Build) !void {
         },
     }) });
     b.step("test", "Check the generated shader module").dependOn(&b.addRunArtifact(tests).step);
+
+    // A set with a WGSL error. Built only by this step, which a SPIR-V build is expected to fail with the diagnostic (wgz's own
+    // `zig build test` runs it and checks that).
+    const bad = try wgz_build.shaderModule(b, "wgz", dep_args, .{ .root = b.path("src/bad.zig") });
+    const bad_test = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/bad_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "bad", .module = bad }},
+    }) });
+    b.step("bad-set", "Build a set with a WGSL error (fails in a SPIR-V build)").dependOn(&bad_test.step);
 }

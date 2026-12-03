@@ -300,7 +300,7 @@ Each slice is done when these pass:
 - `zig build test-windows` and `zig build test-windows -Dgpu-impl=port` (the latter is Vulkan on the Arc);
 - `zig build check-style` and `tools/coverage.sh --check`.
 
-Tests are written first: a slice's port-unit tests and its newly unskipped wgz tests fail before it lands. An entry leaves `src/port/skips.zig` only when its test passes on both hosts, or skips itself for its stated reason. Each slice rewrites the reasons of the entries it leaves to name the slice that will clear them. `--try-skipped` finds candidates. Until the emitter exists, every test that creates a shader module stays listed.
+Tests are written first: a slice's port-unit tests and its newly unskipped wgz tests fail before it lands. An entry leaves `src/port/skips.zig` only when its test passes on both hosts, or skips itself for its stated reason. Each slice rewrites the reasons of the entries it leaves to name the slice that will clear them. `--try-skipped` finds candidates. Every test that creates a shader module stays listed until slice b implements `CreateShaderModule` (the emitter exists, 01M6VW9K9).
 
 1. **a1, instance to queue, event and error model** (01M6SC34M, part 1). Depends on nothing.
    - Build changes above: options module, the port imported by wgz, the `fault` module, source headers, Vulkan-Headers.

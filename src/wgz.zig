@@ -66,6 +66,7 @@ test {
     _ = sync;
     _ = @import("input_queue.zig");
     _ = @import("port/wgsl/wgsl.zig");
+    _ = @import("shader_abi_tests.zig");
     _ = @import("spirv_naga_tests.zig");
     if (!gpu.is_wasm) _ = @import("spirv_exec_tests.zig");
     _ = tick;
