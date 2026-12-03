@@ -292,6 +292,7 @@ test "accepting a close request: close destroys the window, pump is false, and t
     host.close();
     try T.expect(!host.pump());
     try T.expect(!host.pump());
+    try host.conn.sync(); // the server has handled the destroy before the other connection asks
     try T.expectError(error.RequestFailed, rig.poke.geometry(host.window));
     host.close(); // closing twice is harmless
 }
