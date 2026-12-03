@@ -26,6 +26,14 @@ Standing category: build-side scripts, checks and dev steps that serve wgz's own
 
   </details>
 
+- [ ] `01M8XV9CY` Flaky under load: gpu timer test 'per-pass intervals arrive nonzero and plausible a frame or two late' fails TestUnexpectedResult under kcov #tooling
+
+  <details><summary>Seen 2026-12-03, three coverage --update runs on main (after the…</summary>
+
+  Seen 2026-12-03, three coverage --update runs on main (after the emitter 4/5 + Vulkan e merges) while two agent lanes ran their own gates; the same test exe passed directly and under kcov alone. src/gpu_tests.zig:358 on wgpu-native/lavapipe. Suspects: timedFrame returns false when the timer ring is still busy (the GPU is the CPU and is starved), or a pass exceeds the 1 s plausibility bound. Make each expect say which (and with what values), find the load-dependent assumption, and fix the test or GpuTimer so the result does not depend on machine load. Repro idea: run the test under kcov with stress-ng or a parallel zig build.
+
+  </details>
+
 
 ## A2 support  (01M647Q7Y)
 
