@@ -189,7 +189,7 @@ Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled in prism 
 
   </details>
 
-- [ ] `01M8XF4VQ` Linux window X4: keys and focus on X11 (input.keyFromEvdev, XKB detectable repeat, mods after the event, held keys released on focus loss, ChildOptions.keyboard) #linux #x11 (docs/design/linux-window.md)
+- [s] `01M8XF4VQ` Linux window X4: keys and focus on X11 (input.keyFromEvdev, XKB detectable repeat, mods after the event, held keys released on focus loss, ChildOptions.keyboard) #linux #x11 (docs/design/linux-window.md)
 
   <details><summary>Design: docs/design/linux-window.md, slice X4. Mirrors the Win32 key…</summary>
 
