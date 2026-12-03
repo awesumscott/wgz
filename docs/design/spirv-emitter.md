@@ -169,7 +169,7 @@ Structured as Tint and naga emit it. No liveness analysis is needed.
   - `%continue` holds the `continuing` block and `OpBranch %header`.
   - `break` is `OpBranch` to the innermost loop's merge, `continue` to its continue target.
   - A `for`'s exit test is an `if` holding a `break`, which is a valid break from a selection nested in a loop.
-- A block left open at the end of a function ends with `OpReturn` for a void function. For a function with a result it ends with `OpUnreachable`: the front end proved its behavior is {Return}, so the open block is the dead merge after an `if` whose arms both leave, or after a loop that exits only by returning.
+- A block left open at the end of a function ends with `OpUnreachable`. Lowering ends every void function with a return, so only a function with a result gets there: the front end proved its behavior is {Return}, so the open block is the dead merge after an `if` whose arms both leave. (A loop left only by returning cannot end one: the front end, like naga, wants a return after it.)
 - Values never cross into blocks they do not dominate: an IR value is used only later in its own block or in nested ones, and locals are variables. So no `OpPhi` is ever needed.
 
 ### Textures
@@ -385,7 +385,7 @@ wgz's default build can consume emitted SPIR-V today (see the measured facts), w
 
 - `src/spirv_naga_tests.zig` (not under `src/port/wgsl/`: a file there that imports `gpu.zig` breaks the host `wgsl` module, whose root is `wgsl.zig`, because the compiler resolves a file import's module path before analysis), in the wgz test module from slice 2 on, checks naga's acceptance:
   - Every accept case is compiled, emitted and passed through `c.wgpuDeviceCreateShaderModule` with a `WGPUShaderSourceSPIRV` on the headless device. A captured error fails the test.
-  - Modules containing `discard` are expected to fail with naga's unsupported-extension error. That assertion turns red when a wgpu-native bump adds the extension.
+  - Modules containing `discard` are expected to fail with naga's `unsupported capability DemoteToHelperInvocation` (it checks the capability before the extension). That assertion turns red when a wgpu-native bump adds it.
   - Any other naga rejection of a module spirv-val accepts is listed in the test with the reason, never worked around in the emitter. The test also asserts that naga still refuses it. Slice 2 found one: `SampleMask`, in either direction (naga's validator wants its own `u32` built-in type for an input; its SPIR-V front end keeps the array's zero initializer on an output it retyped), so `interface/accept_all_builtins` is listed and a shader that uses `sample_mask` cannot take the naga route.
   - A second finding: naga refuses the `OpConstantNull` initializer of a `Workgroup` variable ("Initializer can't be used with address space WorkGroup"), which Vulkan needs for WGSL's zero-initialized workgroup memory. The emitter keeps it, since the port is the product, so a module that reaches a workgroup variable cannot take the naga route either; `interface/accept_workgroup_memory_in_compute` and `lower/workgroup_variables` reach one since slice 3 and are listed, and a test pins the refusal. The differential suite (slice 6/7) and the execution harness therefore cannot run `sample_mask` or workgroup-memory shaders through our SPIR-V on wgpu-native; wgz's own shaders use neither, and slice 7 decides whether a `Options` switch that omits the initializer (naga leaves such memory uninitialized) is worth having for A2's.
   - `Rig.check` returns `check.types`' verdict and naga's: spirv-val's runs over the same cases and samples in `spirv_val_tests.zig`, since the wgz module never links C++.
@@ -452,6 +452,15 @@ Each slice lands with its tests written first, and with `zig build test`, `test 
    - `cases/exec` gains loops with `break`/`continue`, early returns from loops, and a `discard` case that only the interpreter and validation check.
    - Unit tests: the merge and continue blocks of nested `if`/`loop`, `OpUnreachable` after an `if` whose arms both return, a value function ending in a loop that only returns.
    - Depends on 2 (3 for the harness).
+   - As built:
+     - `NotYetEmitted` remains for the texture instructions only (slice 5 deletes it).
+     - Every arm of an `if` gets a block, as above; a terminator in an arm or body leaves its block without the branch to the merge or continue target. `continuing` never leaves (no `break`, `continue` or `return` of its loop reaches it), so its block always branches back.
+     - A value function cannot end in a loop: `statements/missing_return_after_loop_that_only_returns` is a reject case, as in naga. Its unit test is instead a loop left only by returning, whose dead merge holds the final return.
+     - `check.zig` also checks blocks: one terminator each, as the last instruction before the next label; a merge instruction right before its branch; branch and merge targets that are labels of their function; bool conditions; `OpReturnValue` of the function's result type and `OpReturn` only in a void function.
+     - The naga runner's discard exclusion became the assertion that naga refuses the capability. 3 modules are refused so (the other discard modules use textures).
+     - `cases/exec/control_flow.wgsl` (25 lines: selections, `&&`/`||` in conditions, `break`, `continue`, a selection in `continuing`, returns from nested loops, a loop with a dead merge) and `cases/exec/discard.wgsl` (entry-point lines, so interpreter and spirv-val only). Both pass `wgsl-oracle` with naga and Tint.
+     - The harness has no not-emitted leg any more: a function it runs on the GPU reaches no texture. It runs 329 lines three ways on lavapipe; its floor is 300.
+     - spirv-val: 33 case modules valid in Vulkan 1.3, 120 with `Linkage`, 39 not emitted (textures), 2 without IR; 13 `wgz_shaders` entries valid, 6 not emitted (textures). It found no emitter bug.
 5. **Textures.** Image and sampler types, the format table, `sample`, `load_texel`, `store_texel`, `dimensions`, and their capabilities.
    - Acceptance:
      - once 3–5 are all in: validation clean on every accept case and corpus file, guitar-tutor's and A2's included;
