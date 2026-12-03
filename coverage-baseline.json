@@ -1,11 +1,11 @@
 {
 	"coverage": {
-		"percent": 99.54,
-		"covered": 17711,
-		"total": 17792,
+		"percent": 99.55,
+		"covered": 18030,
+		"total": 18111,
 		"tests": {
-			"passed": 1080,
-			"skipped": 35,
+			"passed": 1493,
+			"skipped": 45,
 			"failed": 0
 		},
 		"files": {
@@ -13,7 +13,7 @@
 			"acid_native.zig": 100.0,
 			"fault.zig": 100.0,
 			"frame_loop.zig": 100.0,
-			"gpu.zig": 99.55,
+			"gpu.zig": 99.56,
 			"gpu_timer.zig": 100.0,
 			"headless.zig": 100.0,
 			"input.zig": 100.0,
@@ -63,6 +63,7 @@
 			"port/wgsl/spirv/emit.zig": 100.0,
 			"port/wgsl/spirv/golden.zig": 100.0,
 			"port/wgsl/spirv/reader.zig": 100.0,
+			"port/wgsl/spirv/reflect.zig": 100.0,
 			"port/wgsl/spirv/spec.zig": 100.0,
 			"port/wgsl/spirv/spirv.zig": 100.0,
 			"port/wgsl/spirv_tools.zig": 100.0,
@@ -93,7 +94,7 @@
 	},
 	"notes": [
 		"Unmeasured by construction: Windows-only code (test-windows, D3D12/win32 surfaces), Android-only and web/wasm-only code.",
-		"kcov sees only code compiled into the Linux Debug test exes (wgpu-native suite, port suite on lavapipe, port unit tests, skip list, spirv-val), so files absent from the per-file list are not measured at all.",
+		"kcov sees only code compiled into the Linux Debug test exes (wgpu-native suite in both shader formats, port suite on lavapipe, port unit tests, skip list, spirv-val), so files absent from the per-file list are not measured at all.",
 		"*_tests.zig files and the port test runner are excluded, inline `test` blocks still count; line coverage only (Zig 0.17 has no branch instrumentation).",
 		"Tests passed is the sum over the runs, so a test the wgpu-native and the port suites both run counts twice."
 	],

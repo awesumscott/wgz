@@ -139,7 +139,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   Slice 5 of docs/design/spirv-emitter.md.
 
-- [ ] `01M6VW9K9` (seq 47) Emitter slice 7: SPIR-V format — reflection, shader_abi.zig, wgsl_compile step, createShaderModule SPIR-V branch, -Dshader-format=spirv, spirv-native-test (docs/design/spirv-emitter.md#Slices)
+- [s] `01M6VW9K9` (seq 47) Emitter slice 7: SPIR-V format — reflection, shader_abi.zig, wgsl_compile step, createShaderModule SPIR-V branch, -Dshader-format=spirv, spirv-native-test (docs/design/spirv-emitter.md#Slices)
 
   <details><summary>Slice 7 of docs/design/spirv-emitter.md. Unblocks Vulkan slice b and…</summary>
 
