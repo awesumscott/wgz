@@ -13,6 +13,7 @@ const dt = @import("driver_tests.zig");
 const bt = @import("buffer_tests.zig");
 const tt = @import("texture_tests.zig");
 const layout_mod = @import("layout.zig");
+const bind_group_mod = @import("bind_group.zig");
 const port = @import("port.zig");
 
 const t = std.testing;
@@ -171,6 +172,7 @@ fn dispatchOnce(rig: *Rig, r: Round, x: u32) void {
 }
 
 fn doubleHook(info: *const fake.Dispatch) void {
+    std.debug.assert(fake.descriptorBytes(info.sets[0].?, 9) == null); // the set has no binding 9
     const bytes = fake.descriptorBytes(info.sets[0].?, 0).?;
     for (std.mem.bytesAsSlice(u32, bytes)) |*v| v.* = v.* *% 2 +% 1;
 }
@@ -817,6 +819,7 @@ test "a uniform and a storage buffer are used by their own stage and access, and
     const g0 = groupOf(&rig, bgl0, &.{bufEntry(0, ub, 0, 16)});
     const g1 = groupOf(&rig, bgl1, &.{bufEntry(0, sb, 0, whole)});
     rig.write(ub, 0, &@as([16]u8, @splat(1)));
+    rig.write(sb, 0, &@as([16]u8, @splat(2)));
     tt.poll(&rig);
     const enc = rig.encoder();
     const pass = port.wgpuCommandEncoderBeginComputePass(enc, null);
@@ -832,6 +835,8 @@ test "a uniform and a storage buffer are used by their own stage and access, and
     try t.expectEqual(@as(u32, 2), fake.seen.set_binds);
     try t.expect(fake.seen.dispatch_log[0].barrier);
     try t.expect(fake.seen.dispatch_log[0].dst_access & vc.VK_ACCESS_2_UNIFORM_READ_BIT != 0);
+    // both buffers were written by the host's copies: one barrier does for both
+    try t.expect(fake.seen.dispatch_log[0].dst_access & vc.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT != 0);
 
     // a second pass starts with nothing bound: the same pipeline and groups are bound again
     const enc2 = rig.encoder();
@@ -1094,6 +1099,9 @@ test "a submit with a bind group whose buffer was destroyed or is mapped is an e
     var cb = port.wgpuCommandEncoderFinish(enc, null);
     port.wgpuCommandEncoderRelease(enc);
     port.wgpuBufferDestroy(r.buf);
+    // a buffer destroyed after the group's checks but before its set is written (another thread's destroy) fails the group
+    const g = object.cast(bind_group_mod.BindGroup, r.group, "test");
+    try t.expectError(error.Invalid, g.write(g.layout.?, g.bound));
     var submits = fake.seen.submits;
     port.wgpuQueueSubmit(rig.queue, 1, &[_]c.WGPUCommandBuffer{cb});
     try t.expectEqualStrings("In wgpuQueueSubmit: a bind group binds a buffer, but the buffer was destroyed", rig.lastError());

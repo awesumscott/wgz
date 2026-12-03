@@ -1133,13 +1133,8 @@ const impl = struct {
     pub fn vkDestroyDescriptorPool(_: vc.VkDevice, pool: vc.VkDescriptorPool, _: [*c]const vc.VkAllocationCallbacks) callconv(.c) void {
         const i = (@intFromPtr(pool) - desc_pool_tag) / 8;
         std.debug.assert(desc_pools[i].used);
-        // Destroying a pool frees its sets.
-        for (&sets) |*set| {
-            if (!set.used or set.pool != i) continue;
-            if (set.inflight > executed_through and !dead) violate(@src());
-            set.* = .{};
-            seen.live_sets -= 1;
-        }
+        // The port frees every set before its pool goes.
+        for (&sets) |*set| _ = bad(set.used and set.pool == i, @src());
         desc_pools[i] = .{};
         seen.live_descriptor_pools -= 1;
     }
@@ -1194,10 +1189,8 @@ const impl = struct {
             const l = set_layouts[sets[i].layout];
             const slot = for (l.bindings[0..l.count], 0..) |b, n| {
                 if (b.binding == w.dstBinding) break n;
-            } else {
-                violate(@src());
-                continue;
-            };
+            } else l.count;
+            if (bad(slot == l.count, @src())) continue; // a binding the layout does not have
             _ = bad(l.bindings[slot].descriptor_type != w.descriptorType, @src());
             const bi = w.pBufferInfo[0];
             const bx = bufferIndex(bi.buffer);
@@ -2396,6 +2389,25 @@ fn execEnd() void {
 /// free or unbound.
 pub fn bufferContents(index: usize) ?[]u8 {
     return bufferBytes(index, 0, bufs[index].size);
+}
+
+test "the fake answers out of host memory when it has no free slot for another descriptor pool" {
+    reset(.{});
+    defer reset(.{});
+    const dev: vc.VkDevice = null;
+    var sizes = [_]vc.VkDescriptorPoolSize{.{ .type = vc.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1 }};
+    const info: vc.VkDescriptorPoolCreateInfo = .{
+        .sType = vc.VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+        .maxSets = 1,
+        .poolSizeCount = 1,
+        .pPoolSizes = &sizes,
+    };
+    var made: [desc_pools.len]vc.VkDescriptorPool = undefined;
+    for (&made) |*p| try vk.check(impl.vkCreateDescriptorPool(dev, &info, null, p));
+    var extra: vc.VkDescriptorPool = null;
+    try std.testing.expectEqual(vc.VK_ERROR_OUT_OF_HOST_MEMORY, impl.vkCreateDescriptorPool(dev, &info, null, &extra));
+    for (made) |p| impl.vkDestroyDescriptorPool(dev, p, null);
+    try std.testing.expectEqual(@as(u32, 0), seen.violations);
 }
 
 test "the fake counts a format or a clear value it does not model as a violation instead of guessing" {

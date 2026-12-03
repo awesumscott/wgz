@@ -248,7 +248,7 @@ pub const BindGroup = struct {
     }
 
     /// Allocates the set, writes the descriptors and takes the references. `list` is copied.
-    fn write(self: *BindGroup, l: *BindGroupLayout, list: []const Bound) !void {
+    pub fn write(self: *BindGroup, l: *BindGroupLayout, list: []const Bound) !void {
         const dev = self.device;
         const gpa = dev.gpa();
         const own = try gpa.dupe(Bound, list);
