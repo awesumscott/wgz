@@ -2,3 +2,4 @@
 zig-out/
 zig-pkg/
 node_modules/
+.claude/worktrees/
