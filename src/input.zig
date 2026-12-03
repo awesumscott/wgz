@@ -91,11 +91,25 @@ pub const Metrics = struct {
     chars_per_notch: u32 = 3,
 };
 
-/// The refresh interval in nanoseconds for a rate in whole hertz; 0 (unknown) for the 0 and 1 that
-/// `EnumDisplaySettings` returns for "hardware default".
-pub fn refreshNsFromHz(hz: u32) u32 {
-    if (hz <= 1) return 0;
-    return @intCast((1_000_000_000 + hz / 2) / hz);
+/// The refresh interval in nanoseconds for a rational rate `num / den` hertz (a `DISPLAYCONFIG_RATIONAL`), rounded to the
+/// nearest nanosecond; 0 (unknown) for a zero numerator or denominator or an interval over a second.
+pub fn refreshNsFromRational(num: u32, den: u32) u32 {
+    if (num == 0 or den == 0) return 0;
+    const ns = (@as(u64, den) * 1_000_000_000 + num / 2) / num;
+    return if (ns > 1_000_000_000) 0 else @intCast(ns);
+}
+
+/// An active display path as `QueryDisplayConfig` reports it: the GDI name of its source (`\\.\DISPLAY2`, nul-padded
+/// UTF-16) and its target's refresh rate.
+pub const DisplayPath = struct { source_name: [32]u16, rate_num: u32, rate_den: u32 };
+
+/// The refresh interval of the path whose source name is `device` (a monitor's `szDevice`), or 0 when none matches or its
+/// rate is unusable. A mismatch is unknown, never another display's rate.
+pub fn refreshNsForDevice(paths: []const DisplayPath, device: [32]u16) u32 {
+    for (paths) |p| {
+        if (std.mem.eql(u16, std.mem.sliceTo(&p.source_name, 0), std.mem.sliceTo(&device, 0))) return refreshNsFromRational(p.rate_num, p.rate_den);
+    }
+    return 0;
 }
 
 /// A Win32 wheel delta (the high word of `wParam` of `WM_MOUSEWHEEL`/`WM_POINTERWHEEL`) as notches and unit.
@@ -1244,13 +1258,36 @@ test "Metrics defaults keep earlier consumers source compatible" {
     try std.testing.expectEqual(WheelUnit.notch, (PointerEvent{ .id = 0, .kind = .mouse, .phase = .wheel, .x = 0, .y = 0 }).wheel_unit);
 }
 
-test "refreshNsFromHz rounds to the nearest nanosecond and treats the hardware default as unknown" {
+test "refreshNsFromRational is exact for fractional rates and unknown for unusable ones" {
     const T = std.testing;
-    try T.expectEqual(@as(u32, 16_666_667), refreshNsFromHz(60));
-    try T.expectEqual(@as(u32, 6_944_444), refreshNsFromHz(144));
-    try T.expectEqual(@as(u32, 0), refreshNsFromHz(0));
-    try T.expectEqual(@as(u32, 0), refreshNsFromHz(1));
-    try T.expectEqual(@as(u32, 500_000_000), refreshNsFromHz(2));
+    try T.expectEqual(@as(u32, 16_666_667), refreshNsFromRational(60, 1));
+    try T.expectEqual(@as(u32, 16_683_333), refreshNsFromRational(60000, 1001)); // 59.94 Hz
+    try T.expectEqual(@as(u32, 33_333_333), refreshNsFromRational(29_700_000, 990_000)); // what this machine's display reports
+    try T.expectEqual(@as(u32, 6_944_444), refreshNsFromRational(144, 1));
+    try T.expectEqual(@as(u32, 0), refreshNsFromRational(0, 1));
+    try T.expectEqual(@as(u32, 0), refreshNsFromRational(60, 0));
+    try T.expectEqual(@as(u32, 0), refreshNsFromRational(1, 2)); // 2 s
+}
+
+fn gdiName(comptime s: []const u8) [32]u16 {
+    var d: [32]u16 = @splat(0);
+    for (s, 0..) |c, i| d[i] = c;
+    return d;
+}
+
+test "refreshNsForDevice picks the path of the named display and is unknown otherwise" {
+    const T = std.testing;
+    const paths = [_]DisplayPath{
+        .{ .source_name = gdiName("\\\\.\\DISPLAY1"), .rate_num = 60000, .rate_den = 1001 },
+        .{ .source_name = gdiName("\\\\.\\DISPLAY2"), .rate_num = 144, .rate_den = 1 },
+        .{ .source_name = gdiName("\\\\.\\DISPLAY3"), .rate_num = 0, .rate_den = 0 },
+    };
+    try T.expectEqual(@as(u32, 16_683_333), refreshNsForDevice(&paths, gdiName("\\\\.\\DISPLAY1")));
+    try T.expectEqual(@as(u32, 6_944_444), refreshNsForDevice(&paths, gdiName("\\\\.\\DISPLAY2")));
+    try T.expectEqual(@as(u32, 0), refreshNsForDevice(&paths, gdiName("\\\\.\\DISPLAY3"))); // matched, rate unusable
+    try T.expectEqual(@as(u32, 0), refreshNsForDevice(&paths, gdiName("\\\\.\\DISPLAY4"))); // no such path
+    try T.expectEqual(@as(u32, 0), refreshNsForDevice(&paths, gdiName("\\\\.\\DISPLAY"))); // a prefix is not a match
+    try T.expectEqual(@as(u32, 0), refreshNsForDevice(&.{}, gdiName("\\\\.\\DISPLAY1")));
 }
 
 test "scaleFromDpi is dpi / 96" {

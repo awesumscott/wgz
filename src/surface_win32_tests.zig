@@ -908,6 +908,49 @@ test "metrics: the system's wheel lines and chars and the monitor's refresh inte
     try std.testing.expect(m.refresh_ns > 1_000_000 and m.refresh_ns < 41_700_000);
 }
 
+const DEVMODEW = extern struct {
+    dmDeviceName: [32]u16 = undefined,
+    dmSpecVersion: u16 = 0,
+    dmDriverVersion: u16 = 0,
+    dmSize: u16 = @sizeOf(DEVMODEW),
+    dmDriverExtra: u16 = 0,
+    dmFields: u32 = 0,
+    dmPosition: [2]i32 = undefined,
+    dmDisplayOrientation: u32 = 0,
+    dmDisplayFixedOutput: u32 = 0,
+    dmMisc: [5]i16 = undefined,
+    dmFormName: [32]u16 = undefined,
+    dmLogPixels: u16 = 0,
+    dmBitsPerPel: u32 = 0,
+    dmPelsWidth: u32 = 0,
+    dmPelsHeight: u32 = 0,
+    dmDisplayFlags: u32 = 0,
+    dmDisplayFrequency: u32 = 0,
+    dmTail: [8]u32 = undefined,
+};
+extern "user32" fn EnumDisplaySettingsW([*:0]const u16, u32, *DEVMODEW) callconv(.winapi) i32;
+
+test "refresh: every active display's QueryDisplayConfig rate matches EnumDisplaySettings to the hertz, and the window's monitor is one of them" {
+    comptime std.debug.assert(@sizeOf(DEVMODEW) == 220);
+    var buf: [win32.max_display_paths]input.DisplayPath = undefined;
+    const paths = win32.activePaths(&buf);
+    try std.testing.expect(paths.len > 0);
+    for (paths) |p| {
+        var dm: DEVMODEW = .{};
+        const ok = EnumDisplaySettingsW(@ptrCast(&p.source_name), 0xFFFFFFFF, &dm) != 0;
+        const exact = 1e9 / @as(f64, @floatFromInt(input.refreshNsFromRational(p.rate_num, p.rate_den)));
+        std.debug.print("display {f}: QueryDisplayConfig {d}/{d} = {d:.3} Hz, EnumDisplaySettings {d} Hz\n", .{ std.unicode.fmtUtf16Le(std.mem.sliceTo(&p.source_name, 0)), p.rate_num, p.rate_den, exact, if (ok) dm.dmDisplayFrequency else 0 });
+        try std.testing.expect(ok);
+        try std.testing.expect(@abs(exact - @as(f64, @floatFromInt(dm.dmDisplayFrequency))) < 1.0);
+    }
+    var rig = try Rig.init();
+    defer rig.deinit();
+    const s = win32.readSystem(rig.child.hwnd);
+    var hit = false;
+    for (paths) |p| hit = hit or s.refresh_ns == input.refreshNsFromRational(p.rate_num, p.rate_den);
+    try std.testing.expect(hit);
+}
+
 test "metrics: WM_SETTINGCHANGE and WM_DISPLAYCHANGE re-read the system and publish only a change" {
     var rig = try Rig.init();
     defer rig.deinit();

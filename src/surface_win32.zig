@@ -39,40 +39,33 @@ const POINT = extern struct { x: i32, y: i32 };
 const RECT = extern struct { left: i32, top: i32, right: i32, bottom: i32 };
 const HMONITOR = *anyopaque;
 const MONITORINFOEXW = extern struct { cbSize: u32 = @sizeOf(MONITORINFOEXW), rcMonitor: RECT = undefined, rcWork: RECT = undefined, dwFlags: u32 = 0, szDevice: [32]u16 = undefined };
-/// `DEVMODEW` with the display half of its position union; only the size and `dmDisplayFrequency` are used.
-const DEVMODEW = extern struct {
-    dmDeviceName: [32]u16 = undefined,
-    dmSpecVersion: u16 = 0,
-    dmDriverVersion: u16 = 0,
-    dmSize: u16 = @sizeOf(DEVMODEW),
-    dmDriverExtra: u16 = 0,
-    dmFields: u32 = 0,
-    dmPosition: POINT = undefined,
-    dmDisplayOrientation: u32 = 0,
-    dmDisplayFixedOutput: u32 = 0,
-    dmColor: i16 = 0,
-    dmDuplex: i16 = 0,
-    dmYResolution: i16 = 0,
-    dmTTOption: i16 = 0,
-    dmCollate: i16 = 0,
-    dmFormName: [32]u16 = undefined,
-    dmLogPixels: u16 = 0,
-    dmBitsPerPel: u32 = 0,
-    dmPelsWidth: u32 = 0,
-    dmPelsHeight: u32 = 0,
-    dmDisplayFlags: u32 = 0,
-    dmDisplayFrequency: u32 = 0,
-    dmICMMethod: u32 = 0,
-    dmICMIntent: u32 = 0,
-    dmMediaType: u32 = 0,
-    dmDitherType: u32 = 0,
-    dmReserved1: u32 = 0,
-    dmReserved2: u32 = 0,
-    dmPanningWidth: u32 = 0,
-    dmPanningHeight: u32 = 0,
+/// `DISPLAYCONFIG_PATH_INFO` (72 bytes): source adapter LUID, id and mode index and flags (20 bytes), target adapter
+/// LUID, id, mode index, output technology, rotation and scaling (28), the target's refresh rate as numerator and
+/// denominator (8), scan-line ordering, availability and flags (12), then the path flags (4).
+const DISPLAYCONFIG_PATH_INFO = extern struct {
+    source_adapter: [8]u8,
+    source_id: u32,
+    source_mode: u32,
+    source_flags: u32,
+    target_head: [28]u8,
+    rate_num: u32,
+    rate_den: u32,
+    target_tail: [12]u8,
+    flags: u32,
+};
+/// `DISPLAYCONFIG_MODE_INFO`, opaque (64 bytes).
+const DISPLAYCONFIG_MODE_INFO = extern struct { raw: [64]u8 align(8) };
+/// `DISPLAYCONFIG_SOURCE_DEVICE_NAME`: the request header (type 1, size, adapter LUID, source id) and the GDI name.
+const DISPLAYCONFIG_SOURCE_DEVICE_NAME = extern struct {
+    type: u32 = 1,
+    size: u32 = @sizeOf(DISPLAYCONFIG_SOURCE_DEVICE_NAME),
+    adapter: [8]u8,
+    id: u32,
+    gdi_name: [32]u16 = undefined,
 };
 comptime {
-    std.debug.assert(@sizeOf(DEVMODEW) == 220 and @sizeOf(MONITORINFOEXW) == 104);
+    std.debug.assert(@sizeOf(MONITORINFOEXW) == 104 and @sizeOf(DISPLAYCONFIG_PATH_INFO) == 72);
+    std.debug.assert(@sizeOf(DISPLAYCONFIG_MODE_INFO) == 64 and @sizeOf(DISPLAYCONFIG_SOURCE_DEVICE_NAME) == 84);
 }
 const HIMC = *anyopaque;
 const GCS_COMPSTR = input.gcs.compstr;
@@ -156,7 +149,9 @@ extern "user32" fn GetDpiForWindow(HWND) callconv(.winapi) u32;
 extern "user32" fn SystemParametersInfoW(u32, u32, ?*anyopaque, u32) callconv(.winapi) i32;
 extern "user32" fn MonitorFromWindow(HWND, u32) callconv(.winapi) ?HMONITOR;
 extern "user32" fn GetMonitorInfoW(HMONITOR, *MONITORINFOEXW) callconv(.winapi) i32;
-extern "user32" fn EnumDisplaySettingsW(?[*:0]const u16, u32, *DEVMODEW) callconv(.winapi) i32;
+extern "user32" fn GetDisplayConfigBufferSizes(u32, *u32, *u32) callconv(.winapi) i32;
+extern "user32" fn QueryDisplayConfig(u32, *u32, [*]DISPLAYCONFIG_PATH_INFO, *u32, [*]DISPLAYCONFIG_MODE_INFO, ?*anyopaque) callconv(.winapi) i32;
+extern "user32" fn DisplayConfigGetDeviceInfo(*DISPLAYCONFIG_SOURCE_DEVICE_NAME) callconv(.winapi) i32;
 extern "user32" fn GetPointerInfo(u32, *POINTER_INFO) callconv(.winapi) i32;
 extern "user32" fn GetPointerPenInfo(u32, *POINTER_PEN_INFO) callconv(.winapi) i32;
 extern "user32" fn ScreenToClient(HWND, *POINT) callconv(.winapi) i32;
@@ -201,7 +196,7 @@ const WM_SETTINGCHANGE = 0x001A;
 const WM_DISPLAYCHANGE = 0x007E;
 const WS_POPUP = 0x80000000;
 const MONITOR_DEFAULTTONEAREST = 2;
-const ENUM_CURRENT_SETTINGS = 0xFFFFFFFF;
+const QDC_ONLY_ACTIVE_PATHS = 2;
 const SPI_GETWHEELSCROLLLINES = 0x0068;
 const SPI_GETWHEELSCROLLCHARS = 0x006C;
 const ERROR_CLASS_ALREADY_EXISTS = 1410;
@@ -254,9 +249,10 @@ pub const System = struct {
 };
 
 /// Reads the settings for the window: the wheel settings (3 where the call fails) and the rate of the monitor the window
-/// is on. The rate is `dmDisplayFrequency` of that monitor's current mode (`EnumDisplaySettingsW` on its device name):
-/// `DwmGetCompositionTimingInfo` describes the compositor, not a chosen monitor, and `QueryDisplayConfig` needs a
-/// path-to-GDI-name match for a fraction of a hertz.
+/// is on. The rate is the exact rational `refreshRate` of the active `QueryDisplayConfig` path whose source's GDI name is
+/// the monitor's `szDevice` (`input.refreshNsForDevice`); any failure or no match is 0 (unknown).
+/// `DwmGetCompositionTimingInfo` describes the compositor, not a chosen monitor, and `EnumDisplaySettingsW` rounds to
+/// whole hertz (it agrees with this on the machine it was measured on).
 pub fn readSystem(hwnd: HWND) System {
     var s: System = .{ .refresh_ns = 0, .lines = 3, .chars = 3 };
     var v: u32 = 0;
@@ -265,10 +261,30 @@ pub fn readSystem(hwnd: HWND) System {
     const mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) orelse return s;
     var mi: MONITORINFOEXW = .{};
     if (GetMonitorInfoW(mon, &mi) == 0) return s;
-    var dm: DEVMODEW = .{};
-    if (EnumDisplaySettingsW(@ptrCast(&mi.szDevice), ENUM_CURRENT_SETTINGS, &dm) == 0) return s;
-    s.refresh_ns = input.refreshNsFromHz(dm.dmDisplayFrequency);
+    var buf: [max_display_paths]input.DisplayPath = undefined;
+    s.refresh_ns = input.refreshNsForDevice(activePaths(&buf), mi.szDevice);
     return s;
+}
+
+/// Most active display paths read; a machine with more reports unknown for all (never a partial list).
+pub const max_display_paths = 32;
+
+/// The active display paths (`QDC_ONLY_ACTIVE_PATHS`) into `out`; empty when the query fails or does not fit.
+pub fn activePaths(out: *[max_display_paths]input.DisplayPath) []const input.DisplayPath {
+    var np: u32 = 0;
+    var nm: u32 = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &np, &nm) != 0 or np == 0 or np > max_display_paths or nm > 2 * max_display_paths) return out[0..0];
+    var paths: [max_display_paths]DISPLAYCONFIG_PATH_INFO = undefined;
+    var modes: [2 * max_display_paths]DISPLAYCONFIG_MODE_INFO = undefined;
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, &paths, &nm, &modes, null) != 0) return out[0..0];
+    var n: usize = 0;
+    for (paths[0..np]) |p| {
+        var req: DISPLAYCONFIG_SOURCE_DEVICE_NAME = .{ .adapter = p.source_adapter, .id = p.source_id };
+        if (DisplayConfigGetDeviceInfo(&req) != 0) continue;
+        out[n] = .{ .source_name = req.gdi_name, .rate_num = p.rate_num, .rate_den = p.rate_den };
+        n += 1;
+    }
+    return out[0..n];
 }
 
 /// Errors from window creation.
