@@ -5,13 +5,13 @@
 //!
 //! Policy when a push finds the queue full, in order:
 //!  1. Drop every pending plain move (`phase == .move`, `button == .none`) that a later plain move of the same pointer
-//!     supersedes, with no other event of that pointer and no non-pointer event (key, text, focus, metrics) between them. The
+//!     supersedes, with no other event of that pointer and no non-pointer event (key, text, focus, metrics, preedit) between them. The
 //!     later move keeps its place, so each pointer's order is preserved and nothing moves across a key/text/focus/metrics
 //!     event; a superseded move simply vanishes. Nothing is coalesced while there is room, so a drain that keeps up sees
 //!     every point.
 //!  2. Still full: drop the oldest remaining plain move (its pointer loses a position, never a state change).
 //!  3. Still full (the queue holds only transitions): the new event is rejected and counted in `dropped`. When it is a
-//!     transition (`down`, `up`, `cancel`, `enter`, `leave`, key, text, focus or metrics) it is also counted in
+//!     transition (`down`, `up`, `cancel`, `enter`, `leave`, key, text, focus, preedit or metrics) it is also counted in
 //!     `lostTransitions`, so a host can tell that a contact may be stuck. That needs more undrained transitions than
 //!     `capacity`, which `input.max_contacts` contacts' transitions cannot reach: wgz's own queues hold
 //!     `input.transitions_per_contact` per contact.
