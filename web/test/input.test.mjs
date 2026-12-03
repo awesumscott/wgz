@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { KEY_CODES, keyOrdinal, packMods, isTextCodepoint, textCodepoints, shouldPreventDefault, caretCssRect, focusStep, tagToCode } from '../wgz.js';
+import { KEY_CODES, keyOrdinal, packMods, isTextCodepoint, textCodepoints, shouldPreventDefault, caretCssRect, focusStep, tagToCode, preeditCursor, makeTextInput } from '../wgz.js';
 
 const mods = (o = {}, caps = false) => ({ shiftKey: false, ctrlKey: false, altKey: false, metaKey: false, getModifierState: (n) => n === 'CapsLock' && caps, ...o });
 
@@ -109,4 +109,86 @@ test('focusStep reports canvas+textarea focus without a blur/focus pair when foc
 	assert.deepEqual(focusStep(true, 'focusout', false), { focused: false, emit: true });
 	// stray focusout while unfocused
 	assert.deepEqual(focusStep(false, 'focusout', false), { focused: false, emit: false });
+});
+
+test('preeditCursor maps the selection to UTF-8 byte offsets, or none when unavailable', () => {
+	const NONE = 0xffffffff;
+	assert.deepEqual(preeditCursor('にほ', 1, 1), [3, 3]);
+	assert.deepEqual(preeditCursor('a\u{1F600}b', 1, 3), [1, 5]);
+	assert.deepEqual(preeditCursor('abc', 0, 99), [0, 3]);
+	assert.deepEqual(preeditCursor('abc', -4, 1), [0, 1]);
+	assert.deepEqual(preeditCursor('abc', null, 1), [NONE, NONE]);
+	assert.deepEqual(preeditCursor('abc', undefined, undefined), [NONE, NONE]);
+	assert.deepEqual(preeditCursor('abc', NaN, 1), [NONE, NONE]);
+});
+
+/** A just-enough DOM for makeTextInput: a canvas, a document that creates one textarea, and manual event dispatch. */
+function fakeDom() {
+	const handlers = {};
+	const ta = {
+		value: '', selectionStart: 0, selectionEnd: 0, style: {}, attrs: {},
+		setAttribute() {}, focus() { doc.activeElement = ta; }, remove() {},
+		addEventListener(t, f) { handlers[t] = f; },
+		removeEventListener(t) { delete handlers[t]; },
+	};
+	const doc = { activeElement: null, createElement: () => ta };
+	const canvas = {
+		ownerDocument: doc, width: 100, height: 100,
+		insertAdjacentElement() {}, getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 100 }),
+		focus() { doc.activeElement = canvas; },
+	};
+	// Browsers fire `input` (isComposing) after the textarea changed, then `compositionend`.
+	const compose = (value, selStart, selEnd) => {
+		ta.value = value; ta.selectionStart = selStart; ta.selectionEnd = selEnd;
+		handlers.input({ isComposing: true });
+	};
+	const end = (finalValue) => { ta.value = finalValue; handlers.compositionend({}); };
+	return { canvas, ta, compose, end };
+}
+
+test('makeTextInput with the preedit opt-in: updates, then an empty preedit before the commit', () => {
+	const { canvas, compose, end } = fakeDom();
+	const log = [];
+	const t = makeTextInput(canvas, (cp) => log.push(['text', cp]), (s, a, b) => log.push(['preedit', s, a, b]));
+	t.set(true, { x: 0, y: 0, width: 2, height: 10 });
+	compose('に', 1, 1);
+	compose('にほ', 2, 2);
+	end('日本');
+	assert.deepEqual(log, [
+		['preedit', 'に', 3, 3], ['preedit', 'にほ', 6, 6],
+		['preedit', '', 0xffffffff, 0xffffffff],
+		['text', 0x65e5], ['text', 0x672c],
+	]);
+});
+
+test('makeTextInput: a cancelled composition ends with one empty preedit and no text', () => {
+	const { canvas, ta, compose, end } = fakeDom();
+	const log = [];
+	const t = makeTextInput(canvas, (cp) => log.push(['text', cp]), (s) => log.push(['preedit', s]));
+	t.set(true, { x: 0, y: 0, width: 2, height: 10 });
+	compose('に', 1, 1);
+	ta.value = '';
+	compose('', 0, 0); // Escape: the browser empties the composition, then ends it
+	end('');
+	assert.deepEqual(log, [['preedit', 'に'], ['preedit', '']]);
+});
+
+test('makeTextInput: turning text input off mid-composition clears the preedit', () => {
+	const { canvas, compose } = fakeDom();
+	const log = [];
+	const t = makeTextInput(canvas, () => {}, (s) => log.push(s));
+	t.set(true, { x: 0, y: 0, width: 2, height: 10 });
+	compose('に', 1, 1);
+	t.set(false, { x: 0, y: 0, width: 0, height: 0 });
+	assert.deepEqual(log, ['に', '']);
+});
+
+test('makeTextInput without the opt-in: composition delivers nothing but the commit', () => {
+	const { canvas, compose, end } = fakeDom();
+	const log = [];
+	const t = makeTextInput(canvas, (cp) => log.push(cp));
+	t.set(true, { x: 0, y: 0, width: 2, height: 10 });
+	compose('に', 1, 1);
+	end('日');
+	assert.deepEqual(log, [0x65e5]);
 });

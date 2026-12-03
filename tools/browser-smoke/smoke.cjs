@@ -175,10 +175,25 @@ async function run(browser, base) {
 		await cdp.send('Input.imeSetComposition', { text: 'にほ', selectionStart: 2, selectionEnd: 2 });
 		await sleep(100);
 		check('composition in progress delivers no text', !since(m).some((l) => l.startsWith('text')), since(m));
+		let pre = logs.slice(m).filter((l) => l.startsWith('preedit'));
+		check('preedit opt-in: each composition update arrives whole, with a cursor', pre.length >= 2 && pre[pre.length - 1].startsWith('preedit "にほ" ') && /^preedit "に" \d+-\d+$/.test(pre[0]), pre);
+		const mc = mark();
 		await cdp.send('Input.insertText', { text: '日本' });
 		await sleep(150);
 		texts = since(m).filter((l) => l.startsWith('text'));
 		check('IME commit: each codepoint once', JSON.stringify(texts) === JSON.stringify(['text U+65E5', 'text U+672C']), texts);
+		const afterCommit = logs.slice(mc).filter((l) => /^(preedit|text)/.test(l));
+		const firstText = afterCommit.findIndex((l) => l.startsWith('text'));
+		check('preedit is cleared (empty) before the commit text', firstText > 0 && afterCommit[firstText - 1] === 'preedit ""', afterCommit);
+
+		// A cancelled composition ends with an empty preedit and no text.
+		m = mark();
+		await cdp.send('Input.imeSetComposition', { text: 'ね', selectionStart: 1, selectionEnd: 1 });
+		await sleep(100);
+		await cdp.send('Input.imeSetComposition', { text: '', selectionStart: 0, selectionEnd: 0 });
+		await sleep(150);
+		pre = logs.slice(m).filter((l) => /^(preedit|text)/.test(l));
+		check('cancelled composition: preedit then an empty preedit, no text', pre.length >= 2 && pre[0].startsWith('preedit "ね"') && pre[pre.length - 1] === 'preedit ""' && !pre.some((l) => l.startsWith('text')), pre);
 
 		// Held key released on focus loss, before the focus event; stop() restores tabindex/outline.
 		await page.evaluate(() => document.activeElement.blur());
@@ -290,6 +305,25 @@ async function run(browser, base) {
 		const st = await p2.evaluate(() => { const c = document.getElementById('c'); return { active: document.activeElement.tagName, tabindex: c.getAttribute('tabindex'), textareas: document.querySelectorAll('textarea').length }; });
 		check('keyboard off: click does not focus the canvas, no tabindex, no textarea', st.active === 'BODY' && st.tabindex === null && st.textareas === 0, st);
 		check('keyboard off: no key/text/focus events', !logs2.some((l) => /^(key|text|focus) /.test(l)), logs2.filter((l) => /key|focus/.test(l)));
+	}
+	// Preedit off: ?preedit=0 is the keyboard-on page without the opt-in. Composition produces no preedit, the commit still arrives.
+	{
+		const p6 = await browser.newPage({ viewport: { width: 800, height: 500 } });
+		const logs6 = [];
+		watch(p6, logs6, 'preedit-off page');
+		await p6.goto(base + '/?preedit=0');
+		for (let i = 0; i < 600 && !reported(logs6) && !problems.length; i++) await sleep(100);
+		await p6.mouse.click(400, 250);
+		await p6.keyboard.press('Enter');
+		for (let i = 0; i < 50 && !logs6.some((l) => l.startsWith('toggle: text input on')); i++) await sleep(100);
+		const cdp6 = await p6.context().newCDPSession(p6);
+		await cdp6.send('Input.imeSetComposition', { text: 'に', selectionStart: 1, selectionEnd: 1 });
+		await cdp6.send('Input.imeSetComposition', { text: 'にほ', selectionStart: 2, selectionEnd: 2 });
+		await sleep(100);
+		await cdp6.send('Input.insertText', { text: '日本' });
+		await sleep(200);
+		check('preedit off: no preedit event, the commit still arrives', !logs6.some((l) => l.startsWith('preedit')) && logs6.filter((l) => l.startsWith('text U+')).join() === 'text U+65E5,text U+672C', logs6.filter((l) => /^(preedit|text)/.test(l)));
+		await p6.close();
 	}
 	// Idle gating: ?idle=1 makes the demo answer .idle once settled; frames then run only after a wake.
 	{
