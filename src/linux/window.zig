@@ -329,8 +329,10 @@ pub const HostWindow = struct {
     window: u32,
     atoms: Atoms,
     child: ?*ChildWindow = null,
-    /// The window manager asked it to close, or it was destroyed, or the connection was lost.
+    /// The window was destroyed (`close`, or by someone else) or the connection was lost.
     closed: bool = false,
+    /// The window manager asked it to close and `takeCloseRequest` has not yet reported that.
+    close_requested: bool = false,
     /// The client size in physical pixels.
     width: u32,
     height: u32,
@@ -359,6 +361,7 @@ pub const HostWindow = struct {
         errdefer if (self.display) |d| alloc.free(d);
         self.child = null;
         self.closed = false;
+        self.close_requested = false;
         self.width = width;
         self.height = height;
         self.wake_fd = @intCast(efd);
@@ -463,7 +466,7 @@ pub const HostWindow = struct {
             .client_message => |m| if (m.window == self.window and m.type == self.atoms.wm_protocols) {
                 const protocol = std.mem.readInt(u32, m.data[0..4], .little);
                 if (protocol == self.atoms.wm_delete_window) {
-                    self.closed = true;
+                    self.close_requested = true;
                 } else if (protocol == self.atoms.net_wm_ping) {
                     // The window manager's liveness check: send the message back to the root window.
                     var words: [5]u32 = undefined;
@@ -488,8 +491,26 @@ pub const HostWindow = struct {
         if (self.child) |ch| ch.dispatch(ev);
     }
 
-    /// Handles pending events without blocking; returns false once the window has been closed (by the window manager, or
-    /// because the connection to the server was lost).
+    /// Reports, once, that the window manager asked the window to close (`WM_DELETE_WINDOW`: the close button, Alt+F4), and
+    /// clears it; requests that arrive before it is called are one. The window is untouched: the host ignores the request
+    /// (and goes on) or accepts it with `close`. Window thread, after `pump`.
+    pub fn takeCloseRequest(self: *HostWindow) bool {
+        const r = self.close_requested;
+        self.close_requested = false;
+        return r;
+    }
+
+    /// Destroys the window on the server, so `pump` returns false from now on; the object lives until `destroy` (destroy the
+    /// child first, as always). How a host accepts a close request. Does nothing once closed. Window thread.
+    pub fn close(self: *HostWindow) void {
+        if (self.closed) return;
+        self.closed = true;
+        self.conn.destroyWindow(self.window) catch {};
+        self.conn.flush() catch {};
+    }
+
+    /// Handles pending events without blocking; returns false once the window has been destroyed (`close`, someone else, or
+    /// because the connection to the server was lost). A close request does not make it false: see `takeCloseRequest`.
     pub fn pump(self: *HostWindow) bool {
         self.conn.poll() catch {
             self.closed = true;
@@ -503,7 +524,7 @@ pub const HostWindow = struct {
     }
 
     /// Blocks until there is something for `pump` to handle, `wake` is called, or `timeout_ms` has passed, whichever is
-    /// first. It may also return early, so loop on the condition being waited for.
+    /// first (`std.math.maxInt(u32)` has no timeout). It may also return early, so loop on the condition being waited for.
     pub fn wait(self: *HostWindow, timeout_ms: u32) void {
         if (self.conn.hasEvents()) return;
         self.conn.flush() catch {};
@@ -511,7 +532,7 @@ pub const HostWindow = struct {
             .{ .fd = self.conn.fd, .events = linux.POLL.IN },
             .{ .fd = self.wake_fd, .events = linux.POLL.IN },
         };
-        _ = linux.poll(&pfds, pfds.len, @intCast(@min(timeout_ms, std.math.maxInt(i32))));
+        _ = linux.poll(&pfds, pfds.len, if (timeout_ms == std.math.maxInt(u32)) -1 else @intCast(@min(timeout_ms, std.math.maxInt(i32))));
         if (pfds[1].revents & linux.POLL.IN != 0) {
             var count: u64 = undefined;
             _ = linux.read(self.wake_fd, std.mem.asBytes(&count), @sizeOf(u64));

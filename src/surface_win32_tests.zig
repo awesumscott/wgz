@@ -7,6 +7,8 @@ const sync = @import("sync.zig");
 const touch_inject = @import("touch_inject_win32.zig");
 
 extern "user32" fn SendMessageW(win32.HWND, u32, usize, isize) callconv(.winapi) isize;
+extern "user32" fn PostMessageW(?win32.HWND, u32, usize, isize) callconv(.winapi) i32;
+extern "user32" fn IsWindow(?win32.HWND) callconv(.winapi) i32;
 extern "user32" fn SetFocus(?win32.HWND) callconv(.winapi) ?win32.HWND;
 extern "user32" fn GetFocus() callconv(.winapi) ?win32.HWND;
 extern "user32" fn GetActiveWindow() callconv(.winapi) ?win32.HWND;
@@ -841,4 +843,109 @@ test "preedit: the option needs keyboard" {
     const child = try win32.ChildWindow.create(alloc, host.hwnd, .{ .width = 200, .height = 120, .preedit = true });
     defer child.destroy();
     try std.testing.expect(!child.preedit);
+}
+
+const WM_CLOSE = 0x0010;
+const WM_APP = 0x8000;
+
+test "close: a close request is delivered and ignored, and the window survives" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    try std.testing.expect(!rig.host.takeCloseRequest());
+    _ = SendMessageW(rig.host.hwnd, WM_CLOSE, 0, 0);
+    try std.testing.expect(rig.host.pump());
+    try std.testing.expect(IsWindow(rig.host.hwnd) != 0);
+    try std.testing.expect(rig.host.takeCloseRequest());
+    try std.testing.expect(!rig.host.takeCloseRequest());
+    // Still a working window: a posted close is the same, and two before one take are one request.
+    _ = PostMessageW(rig.host.hwnd, WM_CLOSE, 0, 0);
+    _ = PostMessageW(rig.host.hwnd, WM_CLOSE, 0, 0);
+    try std.testing.expect(rig.host.pump());
+    try std.testing.expect(IsWindow(rig.host.hwnd) != 0);
+    try std.testing.expect(rig.host.takeCloseRequest());
+    try std.testing.expect(!rig.host.takeCloseRequest());
+    try std.testing.expect(rig.host.pump());
+    try std.testing.expect(IsWindow(rig.child.hwnd) != 0);
+}
+
+test "close: accepting a close request destroys the window and pump goes false" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    _ = SendMessageW(rig.host.hwnd, WM_CLOSE, 0, 0);
+    try std.testing.expect(rig.host.pump());
+    try std.testing.expect(rig.host.takeCloseRequest());
+    const hwnd = rig.host.hwnd;
+    rig.host.close();
+    try std.testing.expect(IsWindow(hwnd) == 0);
+    try std.testing.expect(!rig.host.pump());
+    try std.testing.expect(!rig.host.pump());
+    rig.host.close(); // closing twice is harmless
+}
+
+const Waker = struct {
+    host: *win32.HostWindow,
+    kind: enum { wake, post },
+    woke_at: std.atomic.Value(i64) = .init(0),
+
+    fn run(self: *Waker) void {
+        sync.sleepMs(40);
+        self.woke_at.store(@intCast(sync.nowNs()), .release);
+        switch (self.kind) {
+            .wake => self.host.wake(),
+            .post => _ = PostMessageW(self.host.hwnd, WM_APP + 7, 0, 0),
+        }
+    }
+};
+
+test "wait: wake from another thread ends a long wait promptly" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    rig.drain();
+    var w: Waker = .{ .host = rig.host, .kind = .wake };
+    const t = try std.Thread.spawn(.{}, Waker.run, .{&w});
+    rig.host.wait(10_000);
+    const end: i64 = @intCast(sync.nowNs());
+    t.join();
+    const woke = w.woke_at.load(.acquire);
+    try std.testing.expect(woke != 0);
+    try std.testing.expect(end - woke < 100 * std.time.ns_per_ms);
+}
+
+test "wait: a message ends it, a wake before it is not lost, a timeout returns" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    rig.drain();
+    // A message posted from another thread ends the wait.
+    var w: Waker = .{ .host = rig.host, .kind = .post };
+    const t = try std.Thread.spawn(.{}, Waker.run, .{&w});
+    rig.host.wait(10_000);
+    const end: i64 = @intCast(sync.nowNs());
+    t.join();
+    try std.testing.expect(end - w.woke_at.load(.acquire) < 100 * std.time.ns_per_ms);
+    // A message already queued (waited on, not pumped) ends a wait at once.
+    var start = sync.nowNs();
+    rig.host.wait(10_000);
+    try std.testing.expect(sync.nowNs() - start < 100 * std.time.ns_per_ms);
+    try std.testing.expect(rig.host.pump());
+    // Two wakes with nobody waiting are one wake: the first wait returns, the next really waits.
+    rig.host.wake();
+    rig.host.wake();
+    start = sync.nowNs();
+    rig.host.wait(10_000);
+    try std.testing.expect(sync.nowNs() - start < 1000 * std.time.ns_per_ms);
+    start = sync.nowNs();
+    rig.host.wait(60);
+    try std.testing.expect(sync.nowNs() - start >= 50 * std.time.ns_per_ms);
+}
+
+test "wait: a close request ends it" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    rig.drain();
+    _ = PostMessageW(rig.host.hwnd, WM_CLOSE, 0, 0);
+    const start = sync.nowNs();
+    rig.host.wait(10_000);
+    try std.testing.expect(sync.nowNs() - start < 1000 * std.time.ns_per_ms);
+    try std.testing.expect(rig.host.pump());
+    try std.testing.expect(rig.host.takeCloseRequest());
 }

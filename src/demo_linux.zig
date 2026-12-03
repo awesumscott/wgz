@@ -104,6 +104,7 @@ pub fn main(init: std.process.Init) !void {
     var ok = true;
     const resizes = [_][2]u32{ .{ 640, 400 }, .{ 1000, 640 }, .{ 480, 320 } };
     while (host.pump()) {
+        if (host.takeCloseRequest()) break; // accept it: the cleanup below destroys the window
         const t: f64 = @as(f64, @floatFromInt(sync.nowNs() - start)) / 1e9;
         if (t > seconds) break;
         if (resize_step < resizes.len and t > 0.8 + @as(f64, @floatFromInt(resize_step)) * 0.9) {

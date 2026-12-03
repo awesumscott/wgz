@@ -30,6 +30,7 @@ comptime {
 /// Opaque window handle.
 pub const HWND = *anyopaque;
 const HINSTANCE = *anyopaque;
+const HANDLE = *anyopaque;
 const WPARAM = usize;
 const LPARAM = isize;
 const LRESULT = isize;
@@ -111,6 +112,10 @@ extern "user32" fn SetWindowPos(HWND, ?HWND, i32, i32, i32, i32, u32) callconv(.
 extern "user32" fn GetClientRect(HWND, *RECT) callconv(.winapi) i32;
 extern "user32" fn ShowWindow(HWND, i32) callconv(.winapi) i32;
 extern "user32" fn PeekMessageW(*MSG, ?HWND, u32, u32, u32) callconv(.winapi) i32;
+extern "user32" fn MsgWaitForMultipleObjectsEx(count: u32, handles: ?*const HANDLE, ms: u32, mask: u32, flags: u32) callconv(.winapi) u32;
+extern "kernel32" fn CreateEventW(attrs: ?*anyopaque, manual_reset: i32, initial: i32, name: ?[*:0]const u16) callconv(.winapi) ?HANDLE;
+extern "kernel32" fn SetEvent(HANDLE) callconv(.winapi) i32;
+extern "kernel32" fn CloseHandle(HANDLE) callconv(.winapi) i32;
 extern "user32" fn TranslateMessage(*const MSG) callconv(.winapi) i32;
 extern "user32" fn DispatchMessageW(*const MSG) callconv(.winapi) LRESULT;
 extern "user32" fn PostQuitMessage(i32) callconv(.winapi) void;
@@ -154,6 +159,9 @@ const WM_DESTROY = 0x0002;
 const WM_SIZE = 0x0005;
 const WM_ERASEBKGND = 0x0014;
 const WM_QUIT = 0x0012;
+const WM_CLOSE = 0x0010;
+const QS_ALLINPUT = 0x04FF;
+const MWMO_INPUTAVAILABLE = 0x0004;
 const WM_DPICHANGED_AFTERPARENT = 0x02E3;
 const WM_DPICHANGED = 0x02E0;
 const ERROR_CLASS_ALREADY_EXISTS = 1410;
@@ -663,14 +671,21 @@ pub const HostWindow = struct {
     alloc: std.mem.Allocator,
     hwnd: HWND,
     child: ?*ChildWindow = null,
+    /// The window has been destroyed (`close`, or by someone else).
     closed: bool = false,
+    /// The user asked it to close (`WM_CLOSE`) and `takeCloseRequest` has not yet reported that.
+    close_requested: bool = false,
+    /// Auto-reset event that `wake` sets and `wait` consumes.
+    wake_event: HANDLE,
 
     /// Creates a top-level window with a client area of `width` x `height` physical pixels.
     pub fn create(alloc: std.mem.Allocator, title: [*:0]const u16, width: u32, height: u32, visible: bool) (Error || std.mem.Allocator.Error)!*HostWindow {
         if (!registerClass(host_class, hostProc)) return error.RegisterClassFailed;
         const self = try alloc.create(HostWindow);
         errdefer alloc.destroy(self);
-        self.* = .{ .alloc = alloc, .hwnd = undefined };
+        const event = CreateEventW(null, 0, 0, null) orelse return error.CreateWindowFailed;
+        errdefer _ = CloseHandle(event);
+        self.* = .{ .alloc = alloc, .hwnd = undefined, .wake_event = event };
         var r: RECT = .{ .left = 0, .top = 0, .right = @intCast(width), .bottom = @intCast(height) };
         _ = AdjustWindowRectExForDpi(&r, WS_OVERLAPPEDWINDOW, 0, 0, 96);
         self.hwnd = CreateWindowExW(0, host_class, title, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, null, null, GetModuleHandleW(null), self) orelse return error.CreateWindowFailed;
@@ -680,9 +695,10 @@ pub const HostWindow = struct {
         return self;
     }
 
-    /// Destroys the window (and its child) and frees this object.
+    /// Destroys the window (and its child) if it still exists, and frees this object.
     pub fn destroy(self: *HostWindow) void {
-        if (!self.closed) _ = DestroyWindow(self.hwnd);
+        self.close();
+        _ = CloseHandle(self.wake_event);
         self.alloc.destroy(self);
     }
 
@@ -701,7 +717,23 @@ pub const HostWindow = struct {
         _ = SetWindowPos(self.hwnd, null, 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
     }
 
-    /// Dispatches pending messages; returns false once the window has been closed.
+    /// Reports, once, that the user asked the window to close (`WM_CLOSE`: the close button, Alt+F4, the system menu), and
+    /// clears it; requests that arrive before it is called are one. The window is untouched: the host ignores the request
+    /// (and goes on) or accepts it with `close`. Window thread, after `pump`.
+    pub fn takeCloseRequest(self: *HostWindow) bool {
+        const r = self.close_requested;
+        self.close_requested = false;
+        return r;
+    }
+
+    /// Destroys the window (and its child's window), so `pump` returns false from now on; the object lives until
+    /// `destroy`. How a host accepts a close request. Does nothing once closed. Window thread.
+    pub fn close(self: *HostWindow) void {
+        if (!self.closed) _ = DestroyWindow(self.hwnd);
+    }
+
+    /// Dispatches pending messages without blocking; returns false once the window has been destroyed (`close`, or someone
+    /// else). A close request does not make it false: see `takeCloseRequest`.
     pub fn pump(self: *HostWindow) bool {
         var msg: MSG = undefined;
         while (PeekMessageW(&msg, null, 0, 0, PM_REMOVE) != 0) {
@@ -710,6 +742,18 @@ pub const HostWindow = struct {
             _ = DispatchMessageW(&msg);
         }
         return !self.closed;
+    }
+
+    /// Blocks until there is something for `pump` to handle (a message in this thread's queue), `wake` is called, or
+    /// `timeout_ms` has passed, whichever is first (`std.math.maxInt(u32)`, `INFINITE`, has no timeout). It may also return early, so
+    /// loop on the condition being waited for. Window thread.
+    pub fn wait(self: *HostWindow, timeout_ms: u32) void {
+        _ = MsgWaitForMultipleObjectsEx(1, &self.wake_event, timeout_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+    }
+
+    /// Ends a `wait` (a later one if none is in progress; wakes before it count as one). Safe from any thread.
+    pub fn wake(self: *HostWindow) void {
+        _ = SetEvent(self.wake_event);
     }
 };
 
@@ -734,6 +778,11 @@ fn hostProc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) callconv(.wina
                 return 0;
             };
             return DefWindowProcW(hwnd, msg, wparam, lparam);
+        },
+        WM_CLOSE => {
+            // The host decides: `HostWindow.close` (or `destroy`) is what destroys the window.
+            self.close_requested = true;
+            return 0;
         },
         WM_DESTROY => {
             self.closed = true;
