@@ -411,6 +411,98 @@ test "storage texture formats add exactly their capabilities" {
     }
 }
 
+/// The image operands mask of image instruction `i` (0 when it has none), at operand `at`.
+fn imageOperands(i: Inst, at: usize) u32 {
+    return if (i.operands.len > at) i.operands[at] else 0;
+}
+
+test "textureSample is an OpSampledImage and an implicit-lod sample; a level is Lod, an offset ConstOffset of a vec2<i32> constant" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const e = try emitText(arena.allocator(),
+        \\@group(0) @binding(0) var t: texture_2d<f32>;
+        \\@group(0) @binding(1) var s: sampler;
+        \\@fragment fn fs(@location(0) uv: vec2f) -> @location(0) vec4f {
+        \\    return textureSample(t, s, uv) + textureSample(t, s, uv, vec2i(1, -2)) + textureSampleLevel(t, s, uv, 2.0)
+        \\        + textureSampleLevel(t, s, uv, 0.0, vec2i(3, 4));
+        \\}
+    );
+    try std.testing.expectEqual(@as(usize, 4), reader.count(e.insts, .SampledImage));
+    try std.testing.expectEqual(@as(usize, 2), reader.count(e.insts, .ImageSampleImplicitLod));
+    try std.testing.expectEqual(@as(usize, 2), reader.count(e.insts, .ImageSampleExplicitLod));
+    try std.testing.expectEqual(@as(usize, 1), reader.count(e.insts, .TypeSampledImage));
+    const lod = @backingInt(spec.ImageOperands.Lod);
+    const offset = @backingInt(spec.ImageOperands.ConstOffset);
+    var masks: std.ArrayList(u32) = .empty;
+    for (e.insts) |i| {
+        if (i.op != .ImageSampleImplicitLod and i.op != .ImageSampleExplicitLod) continue;
+        const mask = imageOperands(i, 4);
+        try masks.append(arena.allocator(), mask);
+        if (mask & offset == 0) continue;
+        // The offset is the last operand: an interned constant of a vec2 of signed 32-bit integers.
+        const k = e.instOf(.ConstantComposite, 1, i.operands[i.operands.len - 1]);
+        const vec = e.instOf(.TypeVector, 0, k.operands[0]);
+        try std.testing.expectEqual(@as(u32, 2), vec.operands[2]);
+        try std.testing.expectEqualSlices(u32, &.{ 32, 1 }, e.instOf(.TypeInt, 0, vec.operands[1]).operands[1..]);
+    }
+    try std.testing.expectEqualSlices(u32, &.{ 0, offset, lod, lod | offset }, masks.items);
+    // Each sampled image is made right where it is used, as SPIR-V requires (same block).
+    for (e.insts, 0..) |i, n| {
+        if (i.op == .SampledImage) try std.testing.expectEqual(i.operands[1], e.insts[n + 1].operands[2]);
+    }
+    try std.testing.expect(!e.capability(.ImageQuery));
+}
+
+test "textureLoad is OpImageFetch with Lod on a sampled texture and OpImageRead on a storage one; textureStore is OpImageWrite" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const e = try emitText(arena.allocator(),
+        \\@group(0) @binding(0) var t: texture_2d<i32>;
+        \\@group(0) @binding(1) var r: texture_storage_2d<rgba32uint, read>;
+        \\@group(0) @binding(2) var w: texture_storage_2d<r32float, write>;
+        \\@compute @workgroup_size(1) fn main(@builtin(global_invocation_id) id: vec3u) {
+        \\    let a = textureLoad(t, vec2i(id.xy), 1);
+        \\    let b = textureLoad(r, id.xy);
+        \\    textureStore(w, id.xy, vec4f(f32(a.x) + f32(b.y)));
+        \\}
+    );
+    try std.testing.expectEqual(@as(usize, 1), reader.count(e.insts, .ImageFetch));
+    for (e.insts) |i| {
+        if (i.op != .ImageFetch) continue;
+        try std.testing.expectEqual(@as(usize, 6), i.operands.len);
+        try std.testing.expectEqual(@backingInt(spec.ImageOperands.Lod), i.operands[4]);
+    }
+    try std.testing.expectEqual(@as(usize, 1), reader.count(e.insts, .ImageRead));
+    try std.testing.expectEqual(@as(usize, 1), reader.count(e.insts, .ImageWrite));
+    try std.testing.expectEqual(@as(usize, 0), reader.count(e.insts, .SampledImage));
+    try std.testing.expect(!e.capability(.ImageQuery));
+}
+
+test "textureDimensions queries the size at a level (0 when none is given) on a sampled texture, and needs ImageQuery" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const e = try emitText(arena.allocator(),
+        \\@group(0) @binding(0) var t: texture_2d<f32>;
+        \\@group(0) @binding(1) var w: texture_storage_2d<bgra8unorm, write>;
+        \\@group(0) @binding(2) var<storage, read_write> out: array<vec2u, 3>;
+        \\@compute @workgroup_size(1) fn main() {
+        \\    out[0] = textureDimensions(t);
+        \\    out[1] = textureDimensions(t, 2u);
+        \\    out[2] = textureDimensions(w);
+        \\}
+    );
+    try std.testing.expectEqual(@as(usize, 2), reader.count(e.insts, .ImageQuerySizeLod));
+    try std.testing.expectEqual(@as(usize, 1), reader.count(e.insts, .ImageQuerySize));
+    try std.testing.expect(e.capability(.ImageQuery));
+    // Without a level, the level operand is the constant 0.
+    var zero_level = false;
+    for (e.insts) |i| {
+        if (i.op != .ImageQuerySizeLod) continue;
+        if (reader.findWith(e.insts, .Constant, 1, i.operands[3])) |k| zero_level = zero_level or k.operands[2] == 0;
+    }
+    try std.testing.expect(zero_level);
+}
+
 test "constants are interned in the layout of their use, so a store to a buffer converts nothing" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();

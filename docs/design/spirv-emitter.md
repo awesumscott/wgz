@@ -507,3 +507,14 @@ Each slice lands with its tests written first, and with `zig build test`, `test 
 - Goldens: `golden/shaders.ir` has one section per entry of wgz's set, named. `acid.ir`, `gpu_tests.ir` and `fault_tests.ir` and the `\\`-block extractor (`golden.blocks`) are gone. `wasm_check.ir` and `demo.ir` stay, since both shaders are wasm-only and sit outside the set. The SPIR-V goldens follow the same split (`shaders.spvasm`, `wasm_check.spvasm`, `demo.spvasm`). The corpus round trips read the same texts.
 - `tools/wgsl_naga.zig` calls `wgpuDeviceCreateShaderModule` with a chained `WGPUShaderSourceWGSL` instead of `gpu.createShaderModule`: it judges runtime WGSL text, which a `spirv` build of wgz has no field for.
 - The fixture `tests/shader_consumer` is built by a nested `zig build test` (step in `zig build test`, always run, with this build's `-Dgpu-impl` and `-Dshader-format`). Its cache is under wgz's local cache, and its first run fetches wgz's lazy packages into the fixture's own `zig-pkg/` (gitignored).
+
+## Slice 5 as built
+
+- The image and sampler types, the format table and its capabilities were slice 2's (its test "storage texture formats add exactly their capabilities" covers `bgra8unorm` and the extended formats). Slice 5 added the four instructions; `ImageQuery` comes only with `dimensions`.
+- `OpSampledImage` is written right before each sample, which must consume it in the same block. The IR's texture and sampler operands are loads of the globals (or parameters), so nothing is hoisted or cached.
+- A plain implicit-level sample, `OpImageRead` and `OpImageWrite` carry no image operands at all.
+- `dis.zig` printed the ids after the image operands mask of `OpImageSampleImplicitLod`, `OpImageRead` and `OpImageWrite` as literals; their shapes now take ids.
+- `check.zig` also checks `OpSampledImage` (an image and a sampler, the result that image's sampled image type) and every image instruction against its image type: `Sampled`, coordinate, result or texel, size, `Lod` and `ConstOffset`.
+- Execution: `spirv_exec_tests.zig` runs `wgz_shaders.storage_r32float` from its emitted SPIR-V and from its WGSL and requires identical texels (on lavapipe and D3D12). In a port build it sits in `skips.zig` under c4.
+- Counts: spirv-val 37 modules valid in Vulkan 1.3, 111 with `Linkage`, 42 at `NotYetEmitted`, 2 without IR; 13 `wgz_shaders` entries valid, 6 not emitted; naga 34 accepted, 24 not emitted. Every remaining `NotYetEmitted` is control flow, so `NotYetEmitted` stays for slice 4.
+- "Validation clean … guitar-tutor's and A2's included" waits for slice 4: guitar-tutor's `renderer.wgsl` and `scene.wgsl` stop at `NotYetEmitted` (control flow, `discard`), and A2's shaders live in Zig sources until its shader set exists.
