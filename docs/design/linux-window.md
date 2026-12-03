@@ -100,6 +100,7 @@ No xkbcommon: X11 does not need it, and Wayland needs only a reader for one regu
 - X11 scale: `Xft.dpi` / 96 from the root's `RESOURCE_MANAGER`, 1.0 when absent, updated on its `PropertyNotify`. GNOME's and KDE's settings daemons both write it (to confirm hands-on). X11 has no per-monitor scale.
 - Wayland scale: `wp_fractional_scale_v1` (n / 120) with `wp_viewporter`; else `wl_surface.preferred_buffer_scale` or the outputs' integer scale. Size is the configured logical size × scale, rounded; pointer positions are scaled the same way.
 - Wayland resize: the window thread acks the `xdg_surface.configure` and publishes metrics; the swapchain the render thread makes next sets the new size at its first present. The viewport and the buffer can disagree for one frame.
+- X1 as built: `HostWindow` and its child are synchronous in `attach` and `resizeClient` (round trips until the server's answers and the requests they cause are handled, so the `metrics` event and hook call have happened when they return); a window manager that sizes the window differently is followed by `pump`. A `ChildWindow` created with `.host` registers with the host at once, and the host pumps it; its own `pump` does nothing. Requests the server rejects are errors in the connection (`Conn.last_error`, surfaced by `sync`), not events. Every wait has a timeout (10 s for the handshake and replies), so a hung server is `Timeout` and a closed socket `ConnectionClosed`; `pump` then returns false.
 - Top-level: `WM_DELETE_WINDOW` and `_NET_WM_PING`, `_NET_WM_NAME`, `WM_CLASS`, `_NET_WM_PID`; `xdg_toplevel.close` on Wayland. A close makes `pump` return false.
 
 ### API
@@ -108,10 +109,10 @@ No xkbcommon: X11 does not need it, and Wayland needs only a reader for one regu
 
 ```zig
 pub const Backend = enum { auto, x11, wayland };
-pub const Error = error{ NoDisplay, ConnectFailed, AuthFailed, MissingExtension, CreateWindowFailed };
+pub const Error = error{ NoDisplay, ConnectFailed, AuthFailed, MissingExtension, CreateWindowFailed }; // MissingExtension arrives with X3
 pub const MetricsHook = *const fn (ctx: ?*anyopaque, m: input.Metrics) void;
 pub const DamageHook = *const fn (ctx: ?*anyopaque) void;
-pub const ChildOptions = struct { keyboard: bool = false, preedit: bool = false };
+pub const ChildOptions = struct { x: i32 = 0, y: i32 = 0, width: u32 = 1, height: u32 = 1, keyboard: bool = false, preedit: bool = false }; // as Win32's, less mouse_in_pointer; keyboard arrives with X4, preedit with X6
 pub const Parent = union(enum) { host: *HostWindow, x11: struct { display: ?[]const u8 = null, window: u32 } };
 
 pub const ChildWindow = struct {
@@ -154,7 +155,9 @@ Source: `src/linux/` (`window.zig` the API above; `x11.zig` wire, auth, requests
 Everything below runs in `zig build test`, on wgpu-native and on the port, and under kcov.
 
 - Pure functions (request encoders, event and reply decoders, auth-file and Compose parsers, keymap tables, D-Bus marshalling, XI2 valuator and touch decoding) are tested on bytes, with no server. Touch and smooth scroll have no injector on a headless server, so their byte tests carry recorded events.
-- X11 against a real server: each test starts its own `Xvfb -displayfd` (the server picks a free display, so parallel worktrees never collide), found on `PATH` or by `WGZ_XVFB`. Xvfb is a gate prerequisite like `python3` (ruling 4): without it the X11 tests fail with a message naming it, never skip; X1 adds it to the README. Input is injected with XTEST from the test's own Zig connection, focus set with `SetInputFocus` (Xvfb has no window manager), pixels read with `GetImage`, the scale set by writing `RESOURCE_MANAGER`, layouts by `setxkbmap`. Without Xvfb the tests skip, saying so; `tools/coverage.sh --check` then fails on the test count, so a gate box needs Xvfb as it needs `python3`.
+- X11 against a real server: each test starts its own `Xvfb -displayfd` (the server picks a free display, so parallel worktrees never collide), found on `PATH` or by `WGZ_XVFB`. Xvfb is a gate prerequisite like `python3` (ruling 4): without it the X11 tests fail with a message naming it, never skip; X1 adds it to the README. Input is injected with XTEST from the test's own Zig connection, focus set with `SetInputFocus` (Xvfb has no window manager), pixels read with `GetImage`, the scale set by writing `RESOURCE_MANAGER`, layouts by `setxkbmap`. Without Xvfb they fail, naming it (ruling 4).
+  - The server runs with `-nolisten unix`: `/tmp/.X11-unix` is read-only under WSLg, where Xvfb otherwise cannot start. It listens on its abstract socket (and TCP with `-listen tcp`), so `x11.zig` tries the abstract socket before the path, as libxcb and Xlib do; the path socket is tested against a fake server.
+  - The tests point `DISPLAY` at their server with `setenv`. They never `unsetenv`: `std.process.spawn` reads the process's original environment block, which libc edits in place for a variable that was set at start, and an unset corrupts it. An empty `DISPLAY`, `XAUTHORITY` or `HOME` counts as unset in wgz.
 - Wayland against a fake compositor in Zig, in the test binary, on a socket in a private `XDG_RUNTIME_DIR`: no real compositor can be driven, since input injection is a privileged protocol everywhere and this box has no headless compositor. The fake serves `wl_compositor`, `wl_shm`, `xdg_wm_base`, `wl_seat`, fractional-scale, viewporter and text-input-v3, scripts key, pointer, touch and IME events, and reads presented pixels out of the `wl_shm` pool. libwayland-client is the real client library in these tests.
 - IME against a fake daemon in Zig: a D-Bus peer on a private socket named by `IBUS_ADDRESS` or `DBUS_SESSION_BUS_ADDRESS`, scripting handled and unhandled keys, commits and a hang.
 - `frame_loop`: the three `frame_loop_win32_tests` move to a file both window backends run, so the render thread is covered on Linux too.
