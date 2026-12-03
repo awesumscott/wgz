@@ -178,8 +178,8 @@ export fn wgz_web_resize(width: u32, height: u32, dpr: f64) void {
 var held: input.HeldKeys = .{};
 var last_key: input.KeyEvent = .{ .key = .unidentified, .phase = .up };
 
-export fn wgz_web_key(ordinal: u32, down: u32, repeat: u32, mods: u32, time_ms: f64) void {
-    const ev = input.keyEventFromWeb(ordinal, down != 0, repeat != 0, mods, time_ms);
+export fn wgz_web_key(ordinal: u32, down: u32, repeat: u32, mods: u32, time_ms: f64, char: u32) void {
+    const ev = input.keyEventFromWeb(ordinal, down != 0, repeat != 0, mods, time_ms, char);
     held.track(ev);
     last_key = ev;
     push(.{ .key = ev });

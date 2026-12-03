@@ -272,6 +272,186 @@ test "keys: modifier state is read from the thread's key state" {
     try std.testing.expect(!plain.mods.shift and !plain.mods.ctrl);
 }
 
+extern "user32" fn LoadKeyboardLayoutW([*:0]const u16, u32) callconv(.winapi) ?*anyopaque;
+extern "user32" fn MapVirtualKeyExW(u32, u32, ?*anyopaque) callconv(.winapi) u32;
+extern "user32" fn ToUnicodeEx(vk: u32, scan: u32, state: *const [256]u8, buf: [*]u16, n: i32, flags: u32, hkl: ?*anyopaque) callconv(.winapi) i32;
+
+const MAPVK_VSC_TO_VK = 1;
+const KLF_NOTELLSHELL = 0x80;
+
+/// The keyboard layout `klid` ("0000040C" is French), loaded into the process without activating it. Null when this machine
+/// does not have it.
+fn loadLayout(comptime klid: []const u8) ?*anyopaque {
+    const hkl = LoadKeyboardLayoutW(std.unicode.utf8ToUtf16LeStringLiteral(klid), KLF_NOTELLSHELL);
+    if (hkl == null) std.debug.print("skipping: keyboard layout {s} is not installed\n", .{klid});
+    return hkl;
+}
+
+/// Clears a dead key left pending in the session's keyboard state (by an earlier failed run, say) by typing a space through
+/// `layout` the consuming way; a no-op when none is. The dead-key state is shared by the whole input session, so key char
+/// tests start and end with this.
+fn flushDead(layout: ?*anyopaque) void {
+    const st: [256]u8 = @splat(0);
+    var buf: [8]u16 = undefined;
+    _ = ToUnicodeEx(0x20, 0x39, &st, &buf, buf.len, 0, layout);
+}
+
+const Held = struct {
+    shift: bool = false,
+    ctrl: bool = false,
+    alt: bool = false,
+    caps: bool = false,
+};
+
+/// Presses the key at `scan` (extended `ext`) under `layout`, with `held` modifiers in the thread's key state, and returns
+/// the event; the virtual key is what that layout makes of the scan code, as Windows would in the message.
+fn press(rig: *Rig, layout: ?*anyopaque, scan: u8, ext: bool, held: Held, up: bool) !input.KeyEvent {
+    var saved: [256]u8 = undefined;
+    _ = GetKeyboardState(&saved);
+    defer _ = SetKeyboardState(&saved);
+    var st: [256]u8 = @splat(0);
+    if (held.shift) st[0x10] = 0x80;
+    if (held.shift) st[0xA0] = 0x80;
+    if (held.ctrl) st[0x11] = 0x80;
+    if (held.ctrl) st[0xA2] = 0x80;
+    if (held.alt) st[0x12] = 0x80;
+    if (held.alt) st[0xA4] = 0x80;
+    if (held.caps) st[0x14] = 0x01;
+    _ = SetKeyboardState(&st);
+    rig.child.char_layout = layout;
+    const vk = MapVirtualKeyExW(scan, MAPVK_VSC_TO_VK, layout);
+    rig.send(if (up) WM_KEYUP else WM_KEYDOWN, vk, keyLParam(scan, ext, up, up));
+    return rig.popKey();
+}
+
+fn expectChar(want: u21, k: input.KeyEvent) !void {
+    try std.testing.expectEqual(want, k.char);
+}
+
+test "key char: US layout gives the shifted or unshifted character, the base character under Ctrl, and none for non-printing keys" {
+    const us = loadLayout("00000409") orelse return error.SkipZigTest;
+    flushDead(us);
+    defer flushDead(us);
+    var rig = try Rig.init();
+    defer rig.deinit();
+
+    try expectChar('a', try press(&rig, us, 0x1E, false, .{}, false));
+    try expectChar('A', try press(&rig, us, 0x1E, false, .{ .shift = true }, false));
+    try expectChar('A', try press(&rig, us, 0x1E, false, .{ .caps = true }, false));
+    try expectChar('a', try press(&rig, us, 0x1E, false, .{ .caps = true, .shift = true }, false));
+    try expectChar('1', try press(&rig, us, 0x02, false, .{}, false));
+    try expectChar('!', try press(&rig, us, 0x02, false, .{ .shift = true }, false));
+    try expectChar(' ', try press(&rig, us, 0x39, false, .{}, false));
+    try expectChar('[', try press(&rig, us, 0x1A, false, .{}, false));
+    try expectChar('{', try press(&rig, us, 0x1A, false, .{ .shift = true }, false));
+    // Numpad digit with NumLock off (the thread's state here) is the Insert/arrow key; the operator keys always type.
+    try expectChar('+', try press(&rig, us, 0x4E, false, .{}, false));
+    // Ctrl does not turn the key into a control code: the DOM's `key` is the base character.
+    var k = try press(&rig, us, 0x2E, false, .{ .ctrl = true }, false);
+    try expectChar('c', k);
+    try std.testing.expect(k.key == .c);
+    try expectChar('C', try press(&rig, us, 0x2E, false, .{ .ctrl = true, .shift = true }, false));
+    // Alt alone keeps the character; Ctrl+Alt on a layout with no AltGr level falls back to the plain character.
+    try expectChar('a', try press(&rig, us, 0x1E, false, .{ .alt = true }, false));
+    try expectChar('a', try press(&rig, us, 0x1E, false, .{ .ctrl = true, .alt = true }, false));
+    // Up carries it too, from the state at that time.
+    try expectChar('a', try press(&rig, us, 0x1E, false, .{}, true));
+    // Keys that type nothing.
+    for ([_]struct { u8, bool }{ .{ 0x1C, false }, .{ 0x0F, false }, .{ 0x0E, false }, .{ 0x01, false }, .{ 0x4B, true }, .{ 0x3B, false }, .{ 0x2A, false }, .{ 0x1D, false }, .{ 0x38, false } }) |s| {
+        k = try press(&rig, us, s[0], s[1], .{}, false);
+        try std.testing.expectEqual(@as(u21, 0), k.char);
+    }
+}
+
+test "key char: French layout puts its characters on other keys, shifted digits and AltGr levels included" {
+    const fr = loadLayout("0000040C") orelse return error.SkipZigTest;
+    flushDead(fr);
+    defer flushDead(fr);
+    var rig = try Rig.init();
+    defer rig.deinit();
+
+    const k = try press(&rig, fr, 0x10, false, .{}, false); // the physical Q key
+    try std.testing.expect(k.key == .q);
+    try expectChar('a', k);
+    try expectChar('A', try press(&rig, fr, 0x10, false, .{ .shift = true }, false));
+    try expectChar('&', try press(&rig, fr, 0x02, false, .{}, false));
+    try expectChar('1', try press(&rig, fr, 0x02, false, .{ .shift = true }, false));
+    try expectChar('a', try press(&rig, fr, 0x10, false, .{ .ctrl = true }, false));
+    // AltGr arrives as Ctrl+Alt.
+    const altgr: Held = .{ .ctrl = true, .alt = true };
+    try expectChar('{', try press(&rig, fr, 0x05, false, altgr, false));
+    try expectChar(0, try press(&rig, fr, 0x03, false, altgr, false)); // AltGr+2 is the dead tilde
+    try expectChar('@', try press(&rig, fr, 0x0B, false, altgr, false));
+    try expectChar(0x20AC, try press(&rig, fr, 0x12, false, altgr, false)); // the euro sign on AltGr+E
+    try expectChar('A', try press(&rig, fr, 0x10, false, .{ .caps = true }, false));
+}
+
+test "key char: German layout swaps Y and Z and has sharp s" {
+    const de = loadLayout("00000407") orelse return error.SkipZigTest;
+    flushDead(de);
+    defer flushDead(de);
+    var rig = try Rig.init();
+    defer rig.deinit();
+
+    const z = try press(&rig, de, 0x15, false, .{}, false); // the physical Y key
+    try std.testing.expect(z.key == .y);
+    try expectChar('z', z);
+    try expectChar('y', try press(&rig, de, 0x2C, false, .{}, false));
+    try expectChar('Z', try press(&rig, de, 0x15, false, .{ .shift = true }, false));
+    try expectChar(0xDF, try press(&rig, de, 0x0C, false, .{}, false));
+    try expectChar('?', try press(&rig, de, 0x0C, false, .{ .shift = true }, false));
+    try expectChar('@', try press(&rig, de, 0x10, false, .{ .ctrl = true, .alt = true }, false)); // AltGr+Q
+    try expectChar('\\', try press(&rig, de, 0x0C, false, .{ .ctrl = true, .alt = true }, false)); // AltGr+sharp s
+}
+
+test "key char: a dead key reports none and leaves the dead-key state alone for the text path" {
+    const fr = loadLayout("0000040C") orelse return error.SkipZigTest;
+    flushDead(fr);
+    defer flushDead(fr);
+    var rig = try Rig.init();
+    defer rig.deinit();
+
+    const dead_scan = 0x1A; // the key right of P: dead circumflex on the French layout
+    const e_scan = 0x12;
+    var st: [256]u8 = @splat(0);
+    var buf: [8]u16 = undefined;
+    const e_vk = MapVirtualKeyExW(e_scan, MAPVK_VSC_TO_VK, fr);
+    const dead_vk = MapVirtualKeyExW(dead_scan, MAPVK_VSC_TO_VK, fr);
+
+    // Dead key: none, and `ToUnicodeEx` says "dead" (negative) when asked the way the pump's translation would, so the
+    // layout does have one there.
+    var k = try press(&rig, fr, dead_scan, false, .{}, false);
+    try std.testing.expect(k.key == .bracket_left);
+    try std.testing.expectEqual(@as(u21, 0), k.char);
+    try std.testing.expect(ToUnicodeEx(dead_vk, dead_scan, &st, &buf, buf.len, 4, fr) < 0);
+
+    // Arm the dead state exactly as TranslateMessage would, then press E through the surface: whatever it reports, it
+    // must not have consumed the pending circumflex, so the system's own translation of E still composes.
+    try std.testing.expect(ToUnicodeEx(dead_vk, dead_scan, &st, &buf, buf.len, 0, fr) < 0);
+    k = try press(&rig, fr, e_scan, false, .{}, false);
+    try std.testing.expect(k.char == 'e' or k.char == 0xEA);
+    const n = ToUnicodeEx(e_vk, e_scan, &st, &buf, buf.len, 0, fr);
+    try std.testing.expectEqual(@as(i32, 1), n);
+    try std.testing.expectEqual(@as(u16, 0xEA), buf[0]); // e with circumflex: the pending dead key was still there
+
+    // And pressing the dead key through the surface does not arm one: the next E is a plain e.
+    _ = try press(&rig, fr, dead_scan, false, .{}, false);
+    try std.testing.expectEqual(@as(i32, 1), ToUnicodeEx(e_vk, e_scan, &st, &buf, buf.len, 0, fr));
+    try std.testing.expectEqual(@as(u16, 'e'), buf[0]);
+}
+
+test "key char: the layout defaults to the thread's own, and VK_PACKET stays text, not a key" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    rig.child.char_layout = null;
+    rig.send(WM_KEYDOWN, 0x0D, keyLParam(0x1C, false, false, false));
+    const k = try rig.popKey();
+    try std.testing.expect(k.key == .enter);
+    try std.testing.expectEqual(@as(u21, 0), k.char);
+    rig.send(WM_KEYDOWN, 0xE7, keyLParam(0, false, false, false));
+    try rig.expectEmpty();
+}
+
 test "text: WM_CHAR is gated by setTextInput, filtered and assembled from surrogate pairs" {
     var rig = try Rig.init();
     defer rig.deinit();

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { KEY_CODES, keyOrdinal, packMods, isTextCodepoint, textCodepoints, shouldPreventDefault, caretCssRect, focusStep, tagToCode, preeditCursor, makeTextInput } from '../wgz.js';
+import { KEY_CODES, keyChar, keyOrdinal, packMods, isTextCodepoint, textCodepoints, shouldPreventDefault, caretCssRect, focusStep, tagToCode, preeditCursor, makeTextInput } from '../wgz.js';
 
 const mods = (o = {}, caps = false) => ({ shiftKey: false, ctrlKey: false, altKey: false, metaKey: false, getModifierState: (n) => n === 'CapsLock' && caps, ...o });
 
@@ -50,6 +50,18 @@ test('packMods uses the Mods bit layout (shift 1, ctrl 2, alt 4, super 8, caps 1
 	assert.equal(packMods(mods({ metaKey: true })), 8);
 	assert.equal(packMods(mods({}, true)), 16);
 	assert.equal(packMods(mods({ shiftKey: true, ctrlKey: true, altKey: true, metaKey: true }, true)), 31);
+});
+
+test('keyChar: one scalar for a printable key, 0 for names, dead keys, controls and several characters', () => {
+	assert.equal(keyChar('a'), 0x61);
+	assert.equal(keyChar('A'), 0x41);
+	assert.equal(keyChar('!'), 0x21);
+	assert.equal(keyChar(' '), 0x20);
+	assert.equal(keyChar('\u00e9'), 0xe9);
+	assert.equal(keyChar('\u20ac'), 0x20ac);
+	assert.equal(keyChar('\u{1F600}'), 0x1f600);
+	for (const name of ['Enter', 'Tab', 'Backspace', 'ArrowLeft', 'F1', 'Shift', 'Control', 'Dead', 'Process', 'Unidentified', 'Escape', 'ab', '\u{1F600}a', 'e\u0301']) assert.equal(keyChar(name), 0, name);
+	for (const bad of ['', '\x03', '\r', '\x7f', '\ud83d', undefined, null, 65]) assert.equal(keyChar(bad), 0, String(bad));
 });
 
 test('isTextCodepoint rejects controls, C1, surrogates and out-of-range values', () => {

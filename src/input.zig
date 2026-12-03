@@ -61,7 +61,7 @@ pub const Metrics = struct {
 };
 
 /// Physical key, named after the DOM `KeyboardEvent.code` values (layout-independent: `.a` is the key at
-/// the QWERTY "A" position whatever it types). Typed characters come only from `InputEvent.text`.
+/// the QWERTY "A" position whatever it types). The character a press types is `KeyEvent.char`; committed text comes from `InputEvent.text`.
 /// The declaration order is the ordinal the web shim's table (`web/wgz.js`) uses; a test keeps the two in sync.
 pub const Key = enum(u8) {
     unidentified,
@@ -198,6 +198,15 @@ pub const KeyEvent = struct {
     mods: Mods = .{},
     /// Platform timestamp in milliseconds.
     time_ms: u32 = 0,
+    /// The character this key types under the current layout and the modifiers held, as the DOM's `KeyboardEvent.key` gives
+    /// for a printable key: one Unicode scalar, shifted or not (`A` with Shift or Caps Lock, `!`, an AltGr character,
+    /// Space as U+0020), and the base character while Ctrl is held (Ctrl+C is `c`; Ctrl+Shift+C is `C`), never a control
+    /// code. 0 for a key that types nothing (Enter, Tab, Backspace, arrows, F-keys and modifiers; the DOM names those, and
+    /// `key` already does), for a dead key (the DOM's `Dead`; it types once the next key completes it), for a key whose
+    /// output is not exactly one scalar, and wherever the backend cannot say (Linux until X5). Set on `down`, `repeat` and
+    /// `up` alike. It is `key`'s layout-aware companion, not the text stream: committed text, IME input and the result
+    /// of a dead-key sequence still arrive only as `InputEvent.text`.
+    char: u21 = 0,
 };
 
 /// The keys currently down, built from the key events a backend emits so focus loss can release them.
@@ -669,9 +678,12 @@ pub fn preeditFromWeb(bytes: []const u8, cursor_start: u32, cursor_end: u32) Pre
     return Preedit.fromUtf8(bytes, .{ .start = @intCast(@min(cursor_start, hi)), .end = @intCast(@min(cursor_end, hi)) });
 }
 
-/// A `KeyEvent` from the raw values the web shim passes: the `Key` ordinal, the `Mods` bit pattern and a `timeStamp`.
-pub fn keyEventFromWeb(ordinal: u32, down: bool, repeat: bool, mods: u32, time_ms: f64) KeyEvent {
+/// A `KeyEvent` from the raw values the web shim passes: the `Key` ordinal, the `Mods` bit pattern, a `timeStamp` and the
+/// codepoint of `KeyboardEvent.key` (0 when that is a name such as `Enter` or `Dead`; anything that is not a text
+/// codepoint also becomes 0).
+pub fn keyEventFromWeb(ordinal: u32, down: bool, repeat: bool, mods: u32, time_ms: f64, char: u32) KeyEvent {
     return .{
+        .char = if (isTextCodepoint(char)) @intCast(char) else 0,
         .key = keyFromOrdinal(ordinal),
         .phase = if (down) .down else .up,
         .repeat = down and repeat,
@@ -776,6 +788,58 @@ pub fn metricsFromWeb(width: u32, height: u32, dpr: f64) Metrics {
 pub fn isTextCodepoint(cp: u32) bool {
     if (cp < 0x20 or (cp >= 0x7F and cp <= 0x9F)) return false;
     return cp <= 0x10FFFF and !(cp >= 0xD800 and cp <= 0xDFFF);
+}
+
+/// `KeyEvent.char` from the UTF-16 output of `ToUnicodeEx`: the one scalar when the output is exactly one text codepoint (a
+/// BMP unit or a surrogate pair), else 0 (nothing, several characters, a control code, a lone surrogate).
+pub fn charFromUtf16(units: []const u16) u21 {
+    const cp: u21 = switch (units.len) {
+        1 => units[0],
+        2 => if (units[0] >= 0xD800 and units[0] <= 0xDBFF and units[1] >= 0xDC00 and units[1] <= 0xDFFF)
+            0x10000 + ((@as(u21, units[0]) - 0xD800) << 10) + (units[1] - 0xDC00)
+        else
+            return 0,
+        else => return 0,
+    };
+    return if (isTextCodepoint(cp)) cp else 0;
+}
+
+/// `KeyEvent.char` from `ToUnicodeEx`'s result `n` and buffer: a negative `n` is a dead key (0); otherwise `buf[0..n]`
+/// through `charFromUtf16`. An `n` beyond the buffer is clamped.
+pub fn charFromToUnicode(buf: []const u16, n: i32) u21 {
+    if (n <= 0) return 0;
+    return charFromUtf16(buf[0..@min(buf.len, @as(usize, @intCast(n)))]);
+}
+
+const vk_control = 0x11;
+const vk_lcontrol = 0xA2;
+const vk_rcontrol = 0xA3;
+const vk_menu = 0x12;
+const vk_lmenu = 0xA4;
+const vk_rmenu = 0xA5;
+
+fn anyDown(state: *const [256]u8, comptime idx: []const u8) bool {
+    for (idx) |i| if (state[i] & 0x80 != 0) return true;
+    return false;
+}
+
+/// True when a Win32 keyboard state has both Ctrl and Alt down (AltGr, or Ctrl+Alt on a layout without AltGr).
+pub fn hasCtrlAlt(state: *const [256]u8) bool {
+    return anyDown(state, &.{ vk_control, vk_lcontrol, vk_rcontrol }) and anyDown(state, &.{ vk_menu, vk_lmenu, vk_rmenu });
+}
+
+/// Edits a copy of the 256-byte Win32 keyboard state so `ToUnicodeEx` yields what the DOM's `key` would. Ctrl alone is
+/// cleared (otherwise Ctrl+C gives U+0003, not `c`). Ctrl with Alt is AltGr and is kept, so the layout's AltGr
+/// characters come out; `drop_altgr` clears both, for the retry on a layout with no AltGr level. Shift and the Caps Lock
+/// toggle bit are left as they are.
+pub fn prepareCharState(state: *[256]u8, drop_altgr: bool) void {
+    const ctrl = anyDown(state, &.{ vk_control, vk_lcontrol, vk_rcontrol });
+    const alt = anyDown(state, &.{ vk_menu, vk_lmenu, vk_rmenu });
+    if (!ctrl or (alt and !drop_altgr)) return;
+    for ([_]u8{ vk_control, vk_lcontrol, vk_rcontrol }) |i| state[i] = 0;
+    if (alt) for ([_]u8{ vk_menu, vk_lmenu, vk_rmenu }) |i| {
+        state[i] = 0;
+    };
 }
 
 /// Assembles UTF-16 code units (WM_CHAR delivers one at a time) into codepoints. Unpaired surrogates are dropped.
@@ -1024,18 +1088,80 @@ test "Utf16Assembler pairs surrogates and drops lone ones" {
 
 test "keyEventFromWeb decodes the shim's raw arguments" {
     const T = std.testing;
-    const down = keyEventFromWeb(@backingInt(Key.arrow_up), true, true, 0b10011, 1234.7);
+    const down = keyEventFromWeb(@backingInt(Key.arrow_up), true, true, 0b10011, 1234.7, 0);
     try T.expectEqual(Key.arrow_up, down.key);
     try T.expectEqual(KeyPhase.down, down.phase);
     try T.expect(down.repeat);
     try T.expect(down.mods.shift and down.mods.ctrl and down.mods.caps and !down.mods.alt and !down.mods.super);
     try T.expectEqual(@as(u32, 1234), down.time_ms);
     // Key-up never repeats; reserved mod bits and out-of-range keys are discarded.
-    const up = keyEventFromWeb(9999, false, true, 0xFF, 5);
+    const up = keyEventFromWeb(9999, false, true, 0xFF, 5, 0);
     try T.expectEqual(Key.unidentified, up.key);
     try T.expectEqual(KeyPhase.up, up.phase);
     try T.expect(!up.repeat);
     try T.expectEqual(@as(u8, 0x1F), @as(u8, @bitCast(up.mods)));
+}
+
+test "keyEventFromWeb carries the DOM key's codepoint, and only a text codepoint" {
+    const T = std.testing;
+    try T.expectEqual(@as(u21, 'a'), keyEventFromWeb(1, true, false, 0, 0, 'a').char);
+    try T.expectEqual(@as(u21, 0xE9), keyEventFromWeb(1, false, false, 0, 0, 0xE9).char);
+    try T.expectEqual(@as(u21, 0x1F600), keyEventFromWeb(1, true, false, 0, 0, 0x1F600).char);
+    try T.expectEqual(@as(u21, ' '), keyEventFromWeb(1, true, false, 0, 0, ' ').char);
+    for ([_]u32{ 0, 0x03, 0x0D, 0x7F, 0x85, 0xD800, 0x110000, 0xFFFFFFFF }) |bad| try T.expectEqual(@as(u21, 0), keyEventFromWeb(1, true, false, 0, 0, bad).char);
+    // Source compatible: a KeyEvent built without it has none.
+    const plain: KeyEvent = .{ .key = .a, .phase = .down };
+    try T.expectEqual(@as(u21, 0), plain.char);
+}
+
+test "charFromUtf16 and charFromToUnicode read ToUnicodeEx output: one text scalar or nothing" {
+    const T = std.testing;
+    try T.expectEqual(@as(u21, 'a'), charFromUtf16(&.{'a'}));
+    try T.expectEqual(@as(u21, 0x20AC), charFromUtf16(&.{0x20AC}));
+    try T.expectEqual(@as(u21, 0x1F600), charFromUtf16(&.{ 0xD83D, 0xDE00 }));
+    try T.expectEqual(@as(u21, 0), charFromUtf16(&.{}));
+    try T.expectEqual(@as(u21, 0), charFromUtf16(&.{0x03})); // Ctrl+C as a control code
+    try T.expectEqual(@as(u21, 0), charFromUtf16(&.{0xD83D})); // lone surrogate
+    try T.expectEqual(@as(u21, 0), charFromUtf16(&.{ 'a', 'b' })); // not one scalar
+    try T.expectEqual(@as(u21, 0), charFromUtf16(&.{ 0xDE00, 0xD83D }));
+    try T.expectEqual(@as(u21, 0), charFromUtf16(&.{ 'a', 'b', 'c' }));
+    const buf = [_]u16{ '^', ' ', 0, 0 };
+    try T.expectEqual(@as(u21, 0), charFromToUnicode(&buf, -1)); // dead key
+    try T.expectEqual(@as(u21, 0), charFromToUnicode(&buf, 0));
+    try T.expectEqual(@as(u21, '^'), charFromToUnicode(&buf, 1));
+    try T.expectEqual(@as(u21, 0), charFromToUnicode(&buf, 2)); // two characters
+    try T.expectEqual(@as(u21, 0), charFromToUnicode(&buf, 99)); // clamped to the buffer, still more than one
+}
+
+test "prepareCharState: Ctrl alone is dropped, AltGr kept unless asked, Shift and Caps untouched" {
+    const T = std.testing;
+    var st: [256]u8 = @splat(0);
+    st[0x10] = 0x80;
+    st[0x14] = 0x01;
+    st[0x11] = 0x80;
+    st[0xA2] = 0x80;
+    prepareCharState(&st, false);
+    try T.expectEqual(@as(u8, 0), st[0x11] | st[0xA2] | st[0xA3]);
+    try T.expect(st[0x10] == 0x80 and st[0x14] == 0x01);
+    try T.expect(!hasCtrlAlt(&st));
+
+    // Ctrl + Alt (AltGr) stays whole; dropping it clears both.
+    st = @splat(0);
+    st[0x11] = 0x80;
+    st[0xA2] = 0x80;
+    st[0x12] = 0x80;
+    st[0xA5] = 0x80;
+    prepareCharState(&st, false);
+    try T.expect(hasCtrlAlt(&st));
+    prepareCharState(&st, true);
+    try T.expect(!hasCtrlAlt(&st));
+    try T.expectEqual(@as(u8, 0), st[0x11] | st[0x12] | st[0xA2] | st[0xA5]);
+
+    // Alt alone is left as it is.
+    st = @splat(0);
+    st[0x12] = 0x80;
+    prepareCharState(&st, true);
+    try T.expectEqual(@as(u8, 0x80), st[0x12]);
 }
 
 test "DOM button codes map to Button, with -1 and unknown as none" {

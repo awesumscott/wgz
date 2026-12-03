@@ -71,7 +71,7 @@ async function run(browser, base) {
 
 	const mark = () => logs.length;
 	const waitLog = async (m, re) => { for (let i = 0; i < 100; i++) { if (logs.slice(m).some((l) => re.test(l))) return; await sleep(100); } };
-	const since = (i) => logs.slice(i).filter((l) => /^(key|text|focus)/.test(l));
+	const since = (i) => logs.slice(i).filter((l) => /^(key|char|text|focus)/.test(l));
 
 	// Record whether keydown was cancelled (final state seen at document level).
 	await page.evaluate(() => { window.__prevented = []; document.addEventListener('keydown', (e) => window.__prevented.push([e.code, e.defaultPrevented, e.target.tagName, e.isComposing, e.keyCode])); });
@@ -88,6 +88,17 @@ async function run(browser, base) {
 		await sleep(100);
 		ev = since(m);
 		check('text off: key events, no text', ev.some((l) => l.startsWith('key a down')) && ev.some((l) => l.startsWith('key a up')) && !ev.some((l) => l.startsWith('text')), ev);
+
+		m = mark();
+		await page.keyboard.press('KeyA');
+		await page.keyboard.down('Shift'); await page.keyboard.press('KeyA'); await page.keyboard.press('Digit1'); await page.keyboard.up('Shift');
+		await page.keyboard.down('Control'); await page.keyboard.press('KeyC'); await page.keyboard.up('Control');
+		await page.keyboard.press('Space'); await page.keyboard.press('Backspace'); await page.keyboard.press('Tab'); await page.keyboard.press('ArrowLeft');
+		await sleep(100);
+		ev = since(m);
+		check('KeyEvent.char is the DOM key: a, A, !, c under Ctrl, space; none for Backspace, Tab, arrows, modifiers',
+			ev.includes('char a down U+0061') && ev.includes('char a down U+0041') && ev.includes('char digit1 down U+0021') && ev.includes('char c down U+0063') && ev.includes('char space down U+0020') && ev.includes('char a up U+0061')
+			&& !ev.some((l) => /^char (backspace|tab|arrow_left|shift_left|control_left) /.test(l)), ev);
 
 		m = mark();
 		await page.keyboard.down('Shift'); await page.keyboard.press('ArrowLeft'); await page.keyboard.up('Shift');

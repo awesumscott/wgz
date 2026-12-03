@@ -261,7 +261,7 @@ Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled in prism 
 
   </details>
 
-- [ ] `01M8XMC4VQ` KeyEvent carries the character the press types (the DOM key), on Windows and web #prism
+- [s] `01M8XMC4VQ` KeyEvent carries the character the press types (the DOM key), on Windows and web #prism
 
   <details><summary>prism's command keys need the typed character (layout-aware), not only…</summary>
 
