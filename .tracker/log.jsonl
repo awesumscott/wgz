@@ -16,3 +16,64 @@
 {"op":"in","task":"01M8XE203ZVSG533SWW683K46F","arc":"01M646JE8H092E8H0CR0B06EG0","seq":0,"ts":1796284153987}
 {"op":"dep","from":"01M6SABMCPCFHJ6QFPJR7W8SFH","to":"01M6SAB3EHK5N49V44DYHXWH24","ts":1796284493194}
 {"op":"dep","from":"01M6SABMCPCFHJ6QFPJR7W8SFH","to":"01M6SAAWM9KNSWED9X09RM7H36","ts":1796284493203}
+{"op":"setState","id":"01M8R44HMSK6NWPFG4Y9TQM8YR","state":"leased","holder":"fable-linux-window-design","ts":1796285149848}
+{"op":"setDocPath","doc_id":"linux-window","path":"docs/design/linux-window.md","ts":1796285280321}
+{"op":"docref","id":"01M8R44HMSK6NWPFG4Y9TQM8YR","doc_id":"linux-window","ts":1796285284490}
+{"op":"add","id":"01M8XF4G5HFZYXSX83JHRCJ3EP","title":"Linux window X1: the X11 wire client in Zig and HostWindow/ChildWindow on it (create, bounds, title, close, pump/wait/wake, metrics and damage hooks, Xft.dpi scale)","body":"Design: docs/design/linux-window.md, slice X1. wgz speaks X11 on its own socket (unix, abstract, TCP; MIT-MAGIC-COOKIE-1), no libxcb or zigx. Tests start their own Xvfb -displayfd. Acceptance is the slice's list in the doc.","tags":["linux","x11"],"short":"01M8XF4G5","ts":1796285284529}
+{"op":"in","task":"01M8XF4G5HFZYXSX83JHRCJ3EP","arc":"01M8R44HJXAW0VG0QHF9DH6WVX","seq":0,"ts":1796285284538}
+{"op":"dep","from":"01M8XF4G5HFZYXSX83JHRCJ3EP","to":"01M8R44HMSK6NWPFG4Y9TQM8YR","ts":1796285284548}
+{"op":"docref","id":"01M8XF4G5HFZYXSX83JHRCJ3EP","doc_id":"linux-window","ts":1796285284558}
+{"op":"add","id":"01M8XF4TDAWA313FWXMEBPZ2E8","title":"Linux window X2: the Vulkan surface on X11 (libxcb dlopened only as the driver's second connection), both gpu impls, FrameLoop.invalidate, frame-loop window tests on Linux, demo-linux","body":"Design: docs/design/linux-window.md, slice X2. Surface.fromXcbWindow; the port enables VK_KHR_xcb_surface and reads WGPUSurfaceSourceXCBWindow, with a fake-driver model; the three frame_loop_win32 tests move to a file both window backends run. Pixels are checked with GetImage on Xvfb + lavapipe.","tags":["linux","x11"],"short":"01M8XF4TD","ts":1796285295018}
+{"op":"in","task":"01M8XF4TDAWA313FWXMEBPZ2E8","arc":"01M8R44HJXAW0VG0QHF9DH6WVX","seq":0,"ts":1796285295038}
+{"op":"dep","from":"01M8XF4TDAWA313FWXMEBPZ2E8","to":"01M8R44HMSK6NWPFG4Y9TQM8YR","ts":1796285295046}
+{"op":"dep","from":"01M8XF4TDAWA313FWXMEBPZ2E8","to":"01M8XF4G5HFZYXSX83JHRCJ3EP","ts":1796285295057}
+{"op":"docref","id":"01M8XF4TDAWA313FWXMEBPZ2E8","doc_id":"linux-window","ts":1796285295062}
+{"op":"add","id":"01M8XF4V7AMQDFJ30HFT1BBAEK","title":"Linux window X3: pointer on X11 through XInput 2.2 (mouse, buttons, wheel notches, enter/leave, touch ids, pen pressure)","body":"Design: docs/design/linux-window.md, slice X3. One pointer path: XI 2.2 is required. XTEST drives mouse and wheel on Xvfb; touch and scroll valuators are tested on recorded event bytes.","tags":["linux","x11"],"short":"01M8XF4V7","ts":1796285295850}
+{"op":"in","task":"01M8XF4V7AMQDFJ30HFT1BBAEK","arc":"01M8R44HJXAW0VG0QHF9DH6WVX","seq":0,"ts":1796285295867}
+{"op":"dep","from":"01M8XF4V7AMQDFJ30HFT1BBAEK","to":"01M8R44HMSK6NWPFG4Y9TQM8YR","ts":1796285295873}
+{"op":"dep","from":"01M8XF4V7AMQDFJ30HFT1BBAEK","to":"01M8XF4G5HFZYXSX83JHRCJ3EP","ts":1796285295886}
+{"op":"docref","id":"01M8XF4V7AMQDFJ30HFT1BBAEK","doc_id":"linux-window","ts":1796285295892}
+{"op":"add","id":"01M8XF4VQ18P3N9276R7SA105T","title":"Linux window X4: keys and focus on X11 (input.keyFromEvdev, XKB detectable repeat, mods after the event, held keys released on focus loss, ChildOptions.keyboard)","body":"Design: docs/design/linux-window.md, slice X4. Mirrors the Win32 key and focus tests one for one, driven by XTEST on Xvfb.","tags":["linux","x11"],"short":"01M8XF4VQ","ts":1796285296353}
+{"op":"in","task":"01M8XF4VQ18P3N9276R7SA105T","arc":"01M8R44HJXAW0VG0QHF9DH6WVX","seq":0,"ts":1796285296360}
+{"op":"dep","from":"01M8XF4VQ18P3N9276R7SA105T","to":"01M8R44HMSK6NWPFG4Y9TQM8YR","ts":1796285296367}
+{"op":"dep","from":"01M8XF4VQ18P3N9276R7SA105T","to":"01M8XF4G5HFZYXSX83JHRCJ3EP","ts":1796285296376}
+{"op":"docref","id":"01M8XF4VQ18P3N9276R7SA105T","doc_id":"linux-window","ts":1796285296409}
+{"op":"add","id":"01M8XF4ZH33Y518N64YB1B8VF9","title":"Linux window X5: text from the keymap on X11 (XkbGetMap tables, keysym to codepoint, Compose file and dead keys, setTextInput gating from any thread)","body":"Design: docs/design/linux-window.md, slice X5. No xkbcommon: the server resolves the keymap. keysym.zig and compose.zig are shared with the Wayland backend.","tags":["linux","x11"],"short":"01M8XF4ZH","ts":1796285300259}
+{"op":"in","task":"01M8XF4ZH33Y518N64YB1B8VF9","arc":"01M8R44HJXAW0VG0QHF9DH6WVX","seq":0,"ts":1796285300305}
+{"op":"dep","from":"01M8XF4ZH33Y518N64YB1B8VF9","to":"01M8R44HMSK6NWPFG4Y9TQM8YR","ts":1796285300336}
+{"op":"dep","from":"01M8XF4ZH33Y518N64YB1B8VF9","to":"01M8XF4VQ18P3N9276R7SA105T","ts":1796285300343}
+{"op":"docref","id":"01M8XF4ZH33Y518N64YB1B8VF9","doc_id":"linux-window","ts":1796285300366}
+{"op":"add","id":"01M8XF566YE4VTB277A3H8VZ00","title":"Linux window X6: IME over D-Bus in Zig (fcitx5 InputContext1 and ibus), keys offered to the daemon first, commits as text, caret rect, timeout fallback","body":"Design: docs/design/linux-window.md, slice X6. Not XIM: ibus's XIM server commits COMPOUND_TEXT in legacy CJK charsets. Tested against a fake daemon in Zig on a private socket; real fcitx5 and ibus are hands-on.","tags":["linux","x11","ime"],"short":"01M8XF566","ts":1796285307102}
+{"op":"in","task":"01M8XF566YE4VTB277A3H8VZ00","arc":"01M8R44HJXAW0VG0QHF9DH6WVX","seq":0,"ts":1796285307120}
+{"op":"dep","from":"01M8XF566YE4VTB277A3H8VZ00","to":"01M8R44HMSK6NWPFG4Y9TQM8YR","ts":1796285307127}
+{"op":"dep","from":"01M8XF566YE4VTB277A3H8VZ00","to":"01M8XF4ZH33Y518N64YB1B8VF9","ts":1796285307131}
+{"op":"docref","id":"01M8XF566YE4VTB277A3H8VZ00","doc_id":"linux-window","ts":1796285307158}
+{"op":"add","id":"01M8XF56QAP8XBDAKDSBWKVR6M","title":"Linux window W1: Wayland transport (libwayland-client dlopened, interfaces in Zig), a fake compositor for tests, xdg top-level, Vulkan surface, fractional scale, Backend.auto","body":"Design: docs/design/linux-window.md, slice W1. First step: confirm on WSLg's wayland-0 that lavapipe's Wayland WSI presents through wl_shm alone and record what Mesa binds. When this runs is owner ruling 1 in the doc; decorations on GNOME are ruling 2.","tags":["linux","wayland"],"short":"01M8XF56Q","ts":1796285307626}
+{"op":"in","task":"01M8XF56QAP8XBDAKDSBWKVR6M","arc":"01M8R44HJXAW0VG0QHF9DH6WVX","seq":0,"ts":1796285307643}
+{"op":"dep","from":"01M8XF56QAP8XBDAKDSBWKVR6M","to":"01M8R44HMSK6NWPFG4Y9TQM8YR","ts":1796285307649}
+{"op":"dep","from":"01M8XF56QAP8XBDAKDSBWKVR6M","to":"01M8XF4TDAWA313FWXMEBPZ2E8","ts":1796285307654}
+{"op":"docref","id":"01M8XF56QAP8XBDAKDSBWKVR6M","doc_id":"linux-window","ts":1796285307663}
+{"op":"add","id":"01M8XF5D6VAZ6WJTCCTQ0H6QPN","title":"Linux window W2: Wayland keys and text (XKB text keymap reader in Zig, client-side repeat, wl_keyboard focus), checked against XkbGetMap as oracle","body":"Design: docs/design/linux-window.md, slice W2. Reuses X5's keysym and compose code and the X4/X5 test bodies over the fake compositor.","tags":["linux","wayland"],"short":"01M8XF5D6","ts":1796285314267}
+{"op":"in","task":"01M8XF5D6VAZ6WJTCCTQ0H6QPN","arc":"01M8R44HJXAW0VG0QHF9DH6WVX","seq":0,"ts":1796285314281}
+{"op":"dep","from":"01M8XF5D6VAZ6WJTCCTQ0H6QPN","to":"01M8R44HMSK6NWPFG4Y9TQM8YR","ts":1796285314287}
+{"op":"dep","from":"01M8XF5D6VAZ6WJTCCTQ0H6QPN","to":"01M8XF56QAP8XBDAKDSBWKVR6M","ts":1796285314299}
+{"op":"dep","from":"01M8XF5D6VAZ6WJTCCTQ0H6QPN","to":"01M8XF4ZH33Y518N64YB1B8VF9","ts":1796285314310}
+{"op":"docref","id":"01M8XF5D6VAZ6WJTCCTQ0H6QPN","doc_id":"linux-window","ts":1796285314314}
+{"op":"add","id":"01M8XF5DPQGBFFFHFPZ6QHHWVQ","title":"Linux window W3: Wayland pointer, touch and cursor (wl_pointer frames and axis_value120, wl_touch ids, cursor-shape-v1 or an Xcursor file read in Zig)","body":"Design: docs/design/linux-window.md, slice W3. The X3 acceptance list over the fake compositor, positions scaled.","tags":["linux","wayland"],"short":"01M8XF5DP","ts":1796285314775}
+{"op":"in","task":"01M8XF5DPQGBFFFHFPZ6QHHWVQ","arc":"01M8R44HJXAW0VG0QHF9DH6WVX","seq":0,"ts":1796285314796}
+{"op":"dep","from":"01M8XF5DPQGBFFFHFPZ6QHHWVQ","to":"01M8R44HMSK6NWPFG4Y9TQM8YR","ts":1796285314800}
+{"op":"dep","from":"01M8XF5DPQGBFFFHFPZ6QHHWVQ","to":"01M8XF56QAP8XBDAKDSBWKVR6M","ts":1796285314817}
+{"op":"docref","id":"01M8XF5DPQGBFFFHFPZ6QHHWVQ","doc_id":"linux-window","ts":1796285314819}
+{"op":"add","id":"01M8XF5MP2A08SJZWY52MB604Z","title":"Linux window W4: Wayland IME through text-input-v3 (enable, cursor rectangle, commit_string as text; keymap path when the compositor lacks it)","body":"Design: docs/design/linux-window.md, slice W4. Preedit is the client's to draw under this protocol and InputEvent has none: owner ruling 3 in the doc comes first.","tags":["linux","wayland","ime"],"short":"01M8XF5MP","ts":1796285321922}
+{"op":"in","task":"01M8XF5MP2A08SJZWY52MB604Z","arc":"01M8R44HJXAW0VG0QHF9DH6WVX","seq":0,"ts":1796285321935}
+{"op":"dep","from":"01M8XF5MP2A08SJZWY52MB604Z","to":"01M8R44HMSK6NWPFG4Y9TQM8YR","ts":1796285321938}
+{"op":"dep","from":"01M8XF5MP2A08SJZWY52MB604Z","to":"01M8XF5D6VAZ6WJTCCTQ0H6QPN","ts":1796285321968}
+{"op":"docref","id":"01M8XF5MP2A08SJZWY52MB604Z","doc_id":"linux-window","ts":1796285321971}
+{"op":"add","id":"01M8XF5N22MPF0SCPVHNHA5E3Y","title":"Linux window: hands-on pass on a real Linux desktop (real GPU driver, fcitx5 and ibus, HiDPI and fractional scale, touch, a WM without a compositor, GNOME and KDE)","body":"Design: docs/design/linux-window.md, slice 11 and the hands-on list under Testing. Each item recorded seen or not seen with desktop, driver and IME versions. Run after X2 to X6; repeat for the Wayland slices when they land. Not gateable on the WSL2 box.","tags":["linux","hands-on"],"short":"01M8XF5N2","ts":1796285322306}
+{"op":"in","task":"01M8XF5N22MPF0SCPVHNHA5E3Y","arc":"01M8R44HJXAW0VG0QHF9DH6WVX","seq":0,"ts":1796285322345}
+{"op":"dep","from":"01M8XF5N22MPF0SCPVHNHA5E3Y","to":"01M8R44HMSK6NWPFG4Y9TQM8YR","ts":1796285322360}
+{"op":"dep","from":"01M8XF5N22MPF0SCPVHNHA5E3Y","to":"01M8XF4TDAWA313FWXMEBPZ2E8","ts":1796285322374}
+{"op":"dep","from":"01M8XF5N22MPF0SCPVHNHA5E3Y","to":"01M8XF4V7AMQDFJ30HFT1BBAEK","ts":1796285322385}
+{"op":"dep","from":"01M8XF5N22MPF0SCPVHNHA5E3Y","to":"01M8XF566YE4VTB277A3H8VZ00","ts":1796285322394}
+{"op":"docref","id":"01M8XF5N22MPF0SCPVHNHA5E3Y","doc_id":"linux-window","ts":1796285322405}
+{"op":"release","id":"01M8R44HMSK6NWPFG4Y9TQM8YR","holder":"fable-linux-window-design","ts":1796285343777}

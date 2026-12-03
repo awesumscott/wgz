@@ -1,0 +1,205 @@
+# Linux desktop window and input
+
+The Linux counterpart of `surface_win32.zig`: a window wgz owns, its Vulkan surface, and pointer, key, text, focus and metrics into `input.InputQueue` under the contract the Win32 and web backends already meet (README, "Keyboard and text input"). Design for task 01M8R44HM; nothing is built.
+
+## Measured facts (2026-12-03)
+
+This box: WSL2, WSLg 1.0.73 (XWayland on `:0`, a Weston socket `wayland-0`), Mesa lavapipe (llvmpipe, LLVM 19.1.7), Xvfb and X.Org 24.1.6, no real GPU visible to Linux.
+
+- lavapipe offers `VK_KHR_xcb_surface`, `VK_KHR_xlib_surface`, `VK_KHR_wayland_surface` and `VK_EXT_headless_surface`. `libvulkan_lvp.so` and `libvulkan_intel.so` both link `libxcb.so.1` (with its dri3, present, shm, sync, xfixes and randr parts), `libX11-xcb.so.1` and `libwayland-client.so.0`, so those libraries are in the process whenever a Mesa driver is.
+- A window made on one X connection takes a Vulkan surface on another. A C probe made a parent and a child window on connection A, gave `vkCreateXcbSurfaceKHR` a second connection B, presented a clear colour and read it back with `GetImage` on A: red, then green after a resize done through A. Identical on Xvfb and on WSLg's XWayland. The window must exist on the server before B names it (one round trip on A).
+  - Surface there: 3 images minimum, `B8G8R8A8_SRGB` and `B8G8R8A8_UNORM`, all four present modes, queue family 0 presents.
+  - After a resize the old swapchain still acquires and presents with `SUCCESS` (no `OUT_OF_DATE`, no `SUBOPTIMAL`), and `currentExtent` follows the window. So the resize must come from the window thread; the port's `currentExtent` check before an acquire also catches it.
+  - Nothing ever read B's events, and none were queued after six presents and a resize.
+- Xvfb and XWayland both have XKEYBOARD, XInputExtension, XTEST, RANDR, MIT-SHM and Present, use the `evdev` XKB rules (keycode 38 is `a`, so keycode = evdev code + 8), and set no `Xft.dpi`.
+- WSLg's compositor, listed over the raw wire protocol: `wl_compositor` 4, `wl_shm`, `xdg_wm_base` 1, `wl_seat` 7, `wp_viewporter`, text-input **v1** only. No `text-input-v3`, fractional-scale, xdg-decoration, cursor-shape or linux-dmabuf.
+- Installed: `libxkbcommon.so.0`, `libdecor-0.so.0`, `xkbcomp`, `setxkbmap`, `xauth`, `dbus-daemon`. Not installed: any Wayland compositor that runs headless, `xdotool`, ibus, fcitx5, the libwayland and xkbcommon headers.
+- Read from source, not measured here:
+  - ibus's XIM server commits `COMPOUND_TEXT` made by `Xutf8TextListToTextProperty(XCompoundTextStyle)` and offers no other encoding ([ibus `client/x11/main.c`](https://github.com/ibus/ibus/blob/main/client/x11/main.c)), so CJK commits arrive in JIS X 0208, GB 2312 or KS C 5601 segments.
+  - fcitx5 serves `org.fcitx.Fcitx.InputContext1` on the session bus (`ProcessKeyEvent` `uuubu` → `b`, `SetCursorRect` `iiii`, signals `CommitString` `s` and `ForwardKey` `uub`) ([fcitx5 `dbusfrontend.cpp`](https://github.com/fcitx/fcitx5/blob/master/src/frontend/dbusfrontend/dbusfrontend.cpp)).
+
+## Decisions
+
+### X11 first, then Wayland
+
+- X11 reaches every Linux desktop (XWayland on the Wayland ones, WSLg included), and all of it gates here against a real server: Xvfb with XTEST for input and `GetImage` for pixels.
+- Wayland is second, for what X11 cannot give: an unblurred window under a fractional scale, touch on compositors that do not pass it to XWayland, and a future without XWayland. Its gate needs a compositor wgz writes itself (below).
+- `Backend.auto` picks X11 until the Wayland slices land. After that it picks Wayland when `WAYLAND_DISPLAY` is set and the compositor decorates windows (xdg-decoration, server side), else X11 when `DISPLAY` is set, else Wayland. `WGZ_BACKEND=x11|wayland` overrides. The middle clause follows ruling 2.
+
+### Client libraries
+
+The Vulkan WSI fixes the floor. `VK_KHR_xcb_surface` takes an `xcb_connection_t*` and `VK_KHR_wayland_surface` a `wl_display*` and `wl_surface*`; the driver calls libxcb and libwayland on them, and wgpu-native's `WGPUSurfaceSourceXCBWindow` and `WGPUSurfaceSourceWaylandSurface` carry the same pointers. Neither implementation can present without the driver's own client library, and the driver has already loaded it. So "one language to the driver" stops at these handles, as it stops at `libvulkan.so.1`.
+
+- **X11: the wire protocol in Zig, and libxcb only as the driver's handle.** wgz speaks X11 on its own socket (connection A) for windows, input and everything else. For the surface it `dlopen`s `libxcb.so.1` and opens a second connection B, which it passes to Vulkan and otherwise only drains and closes: `xcb_connect`, `xcb_connection_has_error`, `xcb_poll_for_event`, `xcb_disconnect`.
+  - Evidence: the probe above. Chromium's GPU process presents the same way, to windows another process created (its architecture, not measured here).
+  - The window thread owns A and the driver owns B, so no socket is shared between the window and render threads.
+  - Without `libxcb.so.1` the window and its input still work and `createSurface` returns `CreateFailed`.
+  - No headers, no link-time dependency, no `zigx` package: the subset is about 25 requests, and wgz carries no Zig dependency beyond `translate_c`.
+  - Xlib is not used. `VK_KHR_xlib_surface` adds nothing over xcb.
+- **Wayland: libwayland-client as the transport, protocol logic in Zig.** Object ids belong to a connection, so the `wl_surface` Vulkan gets must be a proxy on the display wgz itself uses; a second connection cannot work. wgz `dlopen`s `libwayland-client.so.0` and uses its generic, non-variadic entry points: `wl_display_connect`, `wl_proxy_marshal_array_flags` (1.20, 2021), `wl_proxy_add_dispatcher`, `wl_display_prepare_read`/`read_events`/`dispatch_pending`/`flush`. Interfaces are `wl_interface` tables written in Zig; no wayland-scanner, no headers, no generated C.
+- **xkbcommon, libdecor, Xlib's XIM, libwayland-cursor: not used.** The driver needs none of them, so each would be C that wgz chose. Their jobs are done in Zig (keymaps, compose, cursors, below) or ruled on (decorations, ruling 2).
+
+### Vulkan surface
+
+- `surface.Surface.fromXcbWindow(instance, connection, window)` and `fromWaylandSurface(instance, display, wl_surface)`, beside `fromHwnd`.
+- Port: the instance enables `VK_KHR_xcb_surface` and `VK_KHR_wayland_surface` when offered; `surface.zig` reads the two source chains; `vk.zig` hand-declares the two create-info structs as it does Win32's; `fake_vk.zig` models both.
+- A `ChildWindow` owns connection B (X11) or the display (Wayland). The surface must be released before the window is destroyed, as on Win32.
+- Order on X11: create and map on A, one round trip, then the surface on B.
+
+### Event loop and threads
+
+`frame_loop` is already platform-neutral and unchanged in shape: create and pump the window on one thread, render on the loop's thread.
+
+- The window thread owns A (or the Wayland default queue), the keymap, the IME connection and every decode. `pump()` reads without blocking, as Win32's does.
+- New, because Linux has no `MsgWaitForMultipleObjects` behind a sleep: `HostWindow.wait(timeout_ms)` blocks in `poll` on the display socket, the IME socket, a repeat timer and an `eventfd`; `HostWindow.wake()` writes the `eventfd`.
+- `setTextInput` from any thread stores the state atomically and writes the `eventfd`, the counterpart of the posted `WM_WGZ_TEXT_INPUT`: gating is immediate, the IME part applies when the window thread next pumps.
+- The metrics hook runs on the window thread and calls `loop.resize`, as in `demo_win32`.
+- Wayland: Mesa's WSI puts its objects on its own event queue on the render thread; the window thread uses `prepare_read`, `poll`, `read_events`, `dispatch_pending` on the default queue, the pattern libwayland documents for two threads.
+- One addition to `frame_loop`: `FrameLoop.invalidate()` owes a frame (`Tick.forced`) and wakes. An X server without a compositor (i3, Xvfb) discards window contents, so `Expose` calls it through a `DamageHook` set like the metrics hook. Wayland and composited X never need it.
+
+### Keys
+
+- `Key` comes from the keycode alone: X11 keycode − 8 and Wayland's `wl_keyboard.key` are both the evdev code, mapped by one table `input.keyFromEvdev` (pure, tested on every host). This is how Chromium derives `KeyboardEvent.code` on Linux, so native and web agree on one machine. An X server with other keycodes (measured: none of Xvfb, XWayland) yields wrong keys outside the alphanumeric block; not handled.
+- Repeat. X11: XKB detectable auto-repeat (`PerClientFlags`), so a repeat is a press with no release and `repeat` is "already in `HeldKeys`". Wayland: the client repeats, from `repeat_info`, on the `wait` timer.
+- `mods` is the state after the event, but both protocols report it before (X `state`) or afterwards (`wl_keyboard.modifiers`). So it is computed: the reported state, plus or minus the bits the key itself carries in the keymap's modifier map (a lock modifier toggles on press; a release clears a bit only if no other held key carries it). Shift, Control, Mod1 and Mod4 map to `shift`, `ctrl`, `alt` and `super`, Lock to `caps`. AltGr is Mod5 and sets none of them; Windows' `ctrl` + `alt` for AltGr stays a Windows fact.
+- Focus. X11: `FocusIn`/`FocusOut` on the top-level window. Every `FocusOut` releases held keys, including the `NotifyGrab` ones a window manager's key grab causes (releases during a grab never arrive); `focus` events are sent only for the other modes, so dragging the window does not flicker focus. Wayland: `wl_keyboard.enter`/`leave`.
+- A `ChildWindow` with `keyboard` on takes focus on pointer down (`SetInputFocus`), and `HostWindow` routes its key and focus events to that child, as Win32's forwards `WM_SETFOCUS`. With `keyboard` off nothing is selected or grabbed and `setTextInput` does nothing.
+
+### Keymaps and text
+
+No xkbcommon: X11 does not need it, and Wayland needs only a reader for one regular format.
+
+- X11: the server resolves the keymap. `XkbGetMap` (key types, symbols, modifier map) gives, per key, the keysym for a group and a modifier state, with virtual modifiers already bound; `XkbMapNotify` and `NewKeyboardNotify` refetch. The group is in the event's state.
+- Wayland: the compositor sends the keymap as XKB text. wgz parses the canonical form libxkbcommon serialises (no includes): `xkb_keycodes`, `xkb_types`, the `interpret` lines of `xkb_compat` that bind virtual modifiers, and `xkb_symbols` with its `modifier_map`. Actions are not interpreted; the compositor tracks state and reports it.
+  - Oracle: for each of a set of layouts (`us`, `us(intl)`, `de`, `fr`, `ru`, `jp`, `gr`) set on Xvfb with `setxkbmap`, the table parsed from `xkbcomp :N -` must equal the table from `XkbGetMap` on the same server. `libxkbcommon.so.0`, where present, is a second oracle loaded by the test only.
+- Keysym to codepoint: the table from `keysymdef.h` (X11 licence), generated once and checked in.
+- Dead keys and Compose: the locale's Compose file (`/usr/share/X11/locale/<locale>/Compose`, `~/.XCompose`, `XCOMPOSEFILE`), parsed in Zig into a sequence trie, as xkbcommon-compose does. Without the file a dead key types nothing and the next key types itself.
+- `text` is produced on a press (repeats included) only while text input is on, never with `ctrl`, `alt` or `super` down, and through `input`'s existing control-character filter.
+
+### IME
+
+- **X11: the IME daemons' D-Bus interfaces, spoken in Zig; not XIM.** XIM in Zig would need the JIS X 0208, GB 2312 and KS C 5601 tables to decode ibus's commits (above), and Xlib's XIM is a C library on a third connection. ibus and fcitx5 are what GNOME, KDE and the CJK distributions ship, and both take keys and return UTF-8 over D-Bus, which is how GTK, Qt and SDL reach them.
+  - A small D-Bus client (`EXTERNAL` auth, marshalling for the signatures used). fcitx5: `org.fcitx.Fcitx.InputMethod1`/`InputContext1` on the session bus. ibus: its private bus (`IBUS_ADDRESS`, or the address file under `~/.config/ibus/bus/`), `CreateInputContext`, `ProcessKeyEvent`, `SetCursorLocation`, `FocusIn`/`FocusOut`, signal `CommitText`. fcitx5 is tried first, then ibus.
+  - wgz declares no preedit capability, so the daemon draws the composition and the candidates in its own window at the caret rect; this matches Win32, where the IME's composition window sits at `rect`.
+  - While text input is on, each key goes to the daemon first. `key` events are queued at once; the text for a key waits for its answer, in order, so text never reorders. Unhandled keys take the keymap path; a daemon that does not answer within 1 s is dropped and the keymap path takes over.
+  - No daemon: the keymap path alone.
+- **Wayland: `text-input-v3`** (GNOME, KDE, wlroots): `enable`, `set_cursor_rectangle`, `commit_string`. The protocol leaves preedit to the client and `InputEvent` has none, so composition is invisible there until ruling 3. A compositor without it (Weston, WSLg) gets the keymap path alone.
+
+### Pointer
+
+- X11: XInput 2.2 or later is required (`error.MissingExtension` otherwise; X.Org has had it since 2012, and both measured servers do), so there is one pointer path.
+  - Mouse: id `input.legacy_mouse_id`. Touch: one id per XI2 touch id, kind `touch`, with `enter` before `down` and `leave` after `up` as on Win32 and the web. Pen: the device with a pressure valuator, `pressure` from it.
+  - Wheel: scroll valuators, delta / increment in notches (fractional for touchpads), Win32 sign; the emulated button 4 to 7 events are dropped for such a device and are one notch each for a device without scroll classes (XTEST's).
+  - Buttons 8 and 9 are `x1` and `x2`. The implicit grab of a button press keeps a drag delivered outside the window; `enter`/`leave` come from `XI_Enter`/`XI_Leave`, grab modes ignored.
+- Wayland: `wl_pointer` (frames, `axis_value120` for notches, `axis` for touchpads), `wl_touch` ids, and tablet-v2 for pens when a consumer needs one. The client must set the cursor: `cursor-shape-v1` when offered, else the theme's Xcursor file read in Zig into a `wl_shm` buffer.
+
+### Metrics, DPI, resize
+
+- `Metrics.width`/`height` are physical pixels on both. X11 window sizes already are; `ConfigureNotify` on the child updates them.
+- X11 scale: `Xft.dpi` / 96 from the root's `RESOURCE_MANAGER`, 1.0 when absent, updated on its `PropertyNotify`. GNOME's and KDE's settings daemons both write it (to confirm hands-on). X11 has no per-monitor scale.
+- Wayland scale: `wp_fractional_scale_v1` (n / 120) with `wp_viewporter`; else `wl_surface.preferred_buffer_scale` or the outputs' integer scale. Size is the configured logical size × scale, rounded; pointer positions are scaled the same way.
+- Wayland resize: the window thread acks the `xdg_surface.configure` and publishes metrics; the swapchain the render thread makes next sets the new size at its first present. The viewport and the buffer can disagree for one frame.
+- Top-level: `WM_DELETE_WINDOW` and `_NET_WM_PING`, `_NET_WM_NAME`, `WM_CLASS`, `_NET_WM_PID`; `xdg_toplevel.close` on Wayland. A close makes `pump` return false.
+
+### API
+
+`wgz.linux` (Linux, not Android), mirroring `wgz.win32` name for name; the backend is a runtime choice behind it.
+
+```zig
+pub const Backend = enum { auto, x11, wayland };
+pub const Error = error{ NoDisplay, ConnectFailed, AuthFailed, MissingExtension, CreateWindowFailed };
+pub const MetricsHook = *const fn (ctx: ?*anyopaque, m: input.Metrics) void;
+pub const DamageHook = *const fn (ctx: ?*anyopaque) void;
+pub const ChildOptions = struct { keyboard: bool = false };
+pub const Parent = union(enum) { host: *HostWindow, x11: struct { display: ?[]const u8 = null, window: u32 } };
+
+pub const ChildWindow = struct {
+    input: input.InputQueue,
+    pub fn create(alloc, parent: Parent, opts: ChildOptions) !*ChildWindow;
+    pub fn destroy(self) void;
+    pub fn setMetricsHook(self, hook: ?MetricsHook, ctx: ?*anyopaque) void;
+    pub fn setDamageHook(self, hook: ?DamageHook, ctx: ?*anyopaque) void;
+    pub fn setBounds(self, x: i32, y: i32, w: u32, h: u32) void;
+    pub fn setTextInput(self, enabled: bool, caret: input.Rect) void; // any thread
+    pub fn metrics(self) input.Metrics; // any thread
+    pub fn createSurface(self, instance: gpu.Instance) gpu.Error!surface.Surface;
+    pub fn pump(self) bool; // foreign parent only
+    pub fn fd(self) std.posix.fd_t; // foreign parent only
+};
+
+pub const HostWindow = struct {
+    pub fn create(alloc, title: []const u8, width: u32, height: u32, visible: bool, backend: Backend) !*HostWindow;
+    pub fn destroy(self) void;
+    pub fn attach(self, child: *ChildWindow) void;
+    pub fn resizeClient(self, width: u32, height: u32) void;
+    pub fn setTitle(self, title: []const u8) void;
+    pub fn pump(self) bool;
+    pub fn wait(self, timeout_ms: u32) void;
+    pub fn wake(self) void; // any thread
+};
+```
+
+Differences from Win32, each forced:
+
+- The title is UTF-8. There is no `mouse_in_pointer` (process-wide Win32 state) and no `setProcessPerMonitorDpiAware`.
+- `Parent.x11` is the Uno-style host: a foreign X window id. The child then opens its own connection, and the host pumps it or polls its `fd`.
+- On X11 the child is a real child window of the host's. On Wayland a `HostWindow`'s child is the top-level's own surface and `attach` only records it; embedding in a foreign Wayland surface is not designed until a consumer needs it.
+- `wait`, `wake`, `setTitle` and the damage hook have no Win32 twin yet. prism's `Shell` needs the first three on Windows too; that is Win32 work outside this arc.
+
+Source: `src/linux/` (`window.zig` the API above; `x11.zig` wire, auth, requests, events; `x11_xkb.zig`, `x11_xi2.zig`; `keysym.zig`, `compose.zig`, `xkb_text.zig`; `dbus.zig`, `ime.zig`; `wayland.zig`, `wayland_protocols.zig`), tests beside each, `demo_linux.zig` at the top level.
+
+### Testing
+
+Everything below runs in `zig build test`, on wgpu-native and on the port, and under kcov.
+
+- Pure functions (request encoders, event and reply decoders, auth-file and Compose parsers, keymap tables, D-Bus marshalling, XI2 valuator and touch decoding) are tested on bytes, with no server. Touch and smooth scroll have no injector on a headless server, so their byte tests carry recorded events.
+- X11 against a real server: each test starts its own `Xvfb -displayfd` (the server picks a free display, so parallel worktrees never collide), found on `PATH` or by `WGZ_XVFB`. Input is injected with XTEST from the test's own Zig connection, focus set with `SetInputFocus` (Xvfb has no window manager), pixels read with `GetImage`, the scale set by writing `RESOURCE_MANAGER`, layouts by `setxkbmap`. Without Xvfb the tests skip, saying so; `tools/coverage.sh --check` then fails on the test count, so a gate box needs Xvfb as it needs `python3`.
+- Wayland against a fake compositor in Zig, in the test binary, on a socket in a private `XDG_RUNTIME_DIR`: no real compositor can be driven, since input injection is a privileged protocol everywhere and this box has no headless compositor. The fake serves `wl_compositor`, `wl_shm`, `xdg_wm_base`, `wl_seat`, fractional-scale, viewporter and text-input-v3, scripts key, pointer, touch and IME events, and reads presented pixels out of the `wl_shm` pool. libwayland-client is the real client library in these tests.
+- IME against a fake daemon in Zig: a D-Bus peer on a private socket named by `IBUS_ADDRESS` or `DBUS_SESSION_BUS_ADDRESS`, scripting handled and unhandled keys, commits and a hang.
+- `frame_loop`: the three `frame_loop_win32_tests` move to a file both window backends run, so the render thread is covered on Linux too.
+- WSLg can show the demos on the Windows desktop (`:0`, `wayland-0`) for a look, with a real keyboard and mouse; it cannot stand in for a Linux desktop.
+- Hands-on only: a real GPU driver (Mesa radv or anv, NVIDIA), fcitx5 and ibus with a CJK engine (the candidate window at the caret, one commit per composition), a HiDPI and a fractional-scale display, a touchscreen and a touchpad, a window manager without a compositor, GNOME and KDE Wayland sessions.
+
+## Slices
+
+Each depends on 01M8R44HM. Each is done when `zig build test`, `zig build test -Dgpu-impl=port`, both `test-windows` legs, `check-style` and `tools/coverage.sh --check` pass; tests are written first.
+
+1. **X1, wire client and windows** (01M8XF4G5).
+   - `x11.zig`: display-name parsing, unix, abstract and TCP sockets, `MIT-MAGIC-COOKIE-1` from the authority file, setup, id allocation, request and reply sequencing, errors as values.
+   - `HostWindow` and `ChildWindow` on X11: create, map, `attach`, `setBounds`, `resizeClient`, `setTitle`, close, `pump`, `wait`, `wake`, the metrics and damage hooks, `Xft.dpi` scale.
+   - Accepts: on Xvfb, a hidden host and child report their size; `resizeClient` produces one `metrics` event and one hook call with the new size; writing `Xft.dpi: 144` produces scale 1.5; a `WM_DELETE_WINDOW` message makes `pump` false; `wake` from a second thread ends a `wait` of 10 s within 100 ms; an `Expose` calls the damage hook; a cookie-protected server (`xauth`) accepts the connection and a wrong cookie is `AuthFailed`; a closed socket is an error, never a hang.
+2. **X2, Vulkan surface, frame loop, demo** (01M8XF4TD). Needs X1.
+   - `Surface.fromXcbWindow`, connection B, `createSurface`; the port's xcb surface with its fake-driver model; `FrameLoop.invalidate`; the shared frame-loop window tests; `zig build demo-linux -- [seconds] [--inject]`.
+   - Accepts: on Xvfb with lavapipe, on both implementations, configure, acquire and present succeed and `GetImage` returns the cleared colour before and after a resize; the three frame-loop tests pass on Linux; `invalidate` yields exactly one forced frame from an idle loop; `createSurface` without `libxcb.so.1` (the name overridden in the test) is `CreateFailed`; the demo runs 5 s on Xvfb and on `:0`.
+3. **X3, pointer** (01M8XF4V7). Needs X1.
+   - `x11_xi2.zig` and the pointer rules above.
+   - Accepts: XTEST motion, the five buttons and wheel buttons arrive as `enter`, `move`, `down`/`up` with `button` and `buttons`, and `wheel` of ±1 with the Win32 sign; a drag released outside the window still gets its `up`, then `leave`; recorded touch bytes give two contacts distinct stable ids with `enter`, `down`, `up`, `leave` each; recorded scroll-valuator bytes give fractional notches and drop the emulated buttons; the Win32 multi-touch queue tests (80 contacts, undrained) pass over synthesised XI2 touch events; a server without XI 2.2 is `MissingExtension`.
+4. **X4, keys and focus** (01M8XF4VQ). Needs X1.
+   - `input.keyFromEvdev`, `x11_xkb.zig` (detectable repeat, modifier map), `mods`, focus, `ChildOptions.keyboard`.
+   - Accepts: every `Key` has an evdev code and the table round-trips; XTEST presses give `down`/`up` with the physical key under `us` and under `fr` (the same `Key` for keycode 38); a held key gives `repeat` downs and one `up`; pressing Shift reports `shift` on its own event and releasing it clears it; Caps Lock toggles `caps`; focus loss with keys down delivers their `up`s before `focus == false`; a `NotifyGrab` focus-out releases keys and sends no `focus`; with `keyboard` off there are no key or focus events and no focus grab. These mirror the Win32 key and focus tests one for one.
+5. **X5, text from the keymap** (01M8XF4ZH). Needs X4.
+   - `XkbGetMap` tables, `keysym.zig`, `compose.zig`, `setTextInput` gating and its cross-thread path.
+   - Accepts: with text input off no `text`; on, `a` and Shift+`a` type `a` and `A` under `us`, keycode 38 types `q` under `fr`, AltGr+`e` types `€` under `de`; `us(intl)` dead acute then `e` types `é`, and a Compose-key sequence from the system file types its result; Ctrl+`a` and Alt+`a` type nothing; control characters never arrive; a layout change mid-test is followed; `setTextInput` from another thread is safe and gates at once.
+6. **X6, IME over D-Bus** (01M8XF566). Needs X5.
+   - `dbus.zig`, `ime.zig` (fcitx5 and ibus), the per-key ordering rule, the caret rect.
+   - Accepts, against the fake daemon speaking each of the two interfaces: a handled key produces no keymap text and the daemon's commit arrives as `text` codepoints (a CJK string, a surrogate-range codepoint); an unhandled key types through the keymap; text order equals key order when answers are delayed; the caret rect reaches the daemon in root coordinates and again when it moves; `setTextInput(false)` and focus loss send focus-out; a daemon that hangs is dropped after the timeout and typing continues; with no daemon the X5 tests pass unchanged.
+7. **W1, Wayland transport, top-level, surface** (01M8XF56Q). Needs X2.
+   - First step, before any design is fixed: confirm on `wayland-0` that lavapipe's Wayland WSI presents through `wl_shm` alone, and record what Mesa binds; the fake compositor must serve exactly that.
+   - `wayland.zig` (the `dlopen`ed entry points, the dispatcher), `wayland_protocols.zig`, the fake compositor, `Backend`, `fromWaylandSurface`, the port's Wayland surface, xdg-shell top-level, scale and viewport, `wait`/`wake`.
+   - Accepts, against the fake: configure, acquire and present succeed on both implementations and the fake reads the cleared colour from the buffer; a configure with a new size produces one `metrics` event and is acked; a fractional scale of 1.5 gives a buffer 1.5× the logical size and scale 1.5; an integer-scale-only compositor gives scale 2; `close` makes `pump` false; a compositor that hangs up is an error; `Backend.auto` follows the rule above for each combination of the two variables and the decoration global; without `libwayland-client.so.0` the Wayland backend is `NoDisplay` and `auto` falls back to X11. The demo runs on `wayland-0`.
+8. **W2, Wayland keys and text** (01M8XF5D6). Needs W1 and X5.
+   - `xkb_text.zig`, client-side repeat, `wl_keyboard` focus.
+   - Accepts: the layout oracle above passes for the listed layouts; the fake's key events pass the X4 and X5 acceptance lists unchanged (same test bodies, other backend); repeat follows `repeat_info`, and rate 0 repeats nothing; a keymap replaced mid-session is followed; a malformed keymap leaves keys working and text off, with one logged warning.
+9. **W3, Wayland pointer, touch, cursor** (01M8XF5DP). Needs W1.
+   - Accepts: the X3 list over `wl_pointer` and `wl_touch` events from the fake, with positions scaled at 1.5; `axis_value120` of 120 is one notch and touchpad `axis` is fractional; a `wl_touch.cancel` cancels every contact; on enter the cursor is set through cursor-shape when offered and through a `wl_shm` buffer from an Xcursor file otherwise (a fixture theme directory in the test).
+10. **W4, Wayland IME** (01M8XF5MP). Needs W2.
+    - Accepts, against the fake's text-input-v3: `setTextInput(true, rect)` sends `enable`, the rectangle in surface coordinates and `commit`; a `commit_string` arrives as `text`; preedit produces nothing; `setTextInput(false)` and focus loss send `disable`; a compositor without the global types through the keymap.
+11. **Hands-on on a Linux desktop** (01M8XF5N2). Needs X2 to X6; repeated for W1 to W4.
+    - The hands-on list under Testing, each item recorded seen or not seen with the desktop, driver and IME versions, as the README's "Not yet tested" list does for Windows.
+
+## Owner rulings needed
+
+1. **When the Wayland slices run.** Recommended: after X1 to X6 and the hands-on pass, and before macOS only if a prism user is on a fractionally scaled Wayland desktop. Deciding variable: which prism needs first, a sharp window at 125% or 150% on GNOME or KDE, or a Mac.
+2. **Decorations on GNOME Wayland**, the one large compositor that draws none for a client. Recommended: wgz draws none and prefers X11 there (the `auto` rule above), so a GNOME window is decorated by mutter through XWayland. The others: wgz `dlopen`s libdecor, or wgz draws a title bar itself in `wl_shm` subsurfaces (it has no text renderer, by the README's scope ruling). Deciding variable: whether a native Wayland window on GNOME is worth a fourth C library or drawing code in wgz.
+3. **A preedit event.** Under text-input-v3 only the client can draw the composition string, and `InputEvent` carries commits only, so on Wayland a CJK user would type blind until the commit (the web backend has the same shape). Recommended: add `InputEvent.preedit` (text, cursor range) to all backends as its own task before W4, since it changes the contract Win32 and web meet. Deciding variable: whether consumers will draw preedit text; prism's host doc currently says composition events are not forwarded.
+4. **Xvfb as a gate requirement.** Recommended: yes, the X11 tests skip without it and the coverage check then fails. Deciding variable: whether every box that runs the gate may be required to install Xvfb, as it already must have `python3`.

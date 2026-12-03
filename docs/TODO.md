@@ -157,13 +157,101 @@ Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled in prism 
 </details>
 
 
-- [ ] `01M8R44HM` Linux desktop window + input: an X11 (and/or Wayland) window that wgz owns, its Vulkan surface, and key/text/IME/pointer/focus/metrics into input.InputQueue — the Linux counterpart of win32 HostWindow/ChildWindow (design first) #design #linux
+- [ ] `01M8R44HM` Linux desktop window + input: an X11 (and/or Wayland) window that wgz owns, its Vulkan surface, and key/text/IME/pointer/focus/metrics into input.InputQueue — the Linux counterpart of win32 HostWindow/ChildWindow (design first) #design #linux (docs/design/linux-window.md)
 
   <details><summary>Why: prism ruled (its decision 01M8QSBZJ, 2026-12-01) to build its…</summary>
 
   Why: prism ruled (its decision 01M8QSBZJ, 2026-12-01) to build its desktop window host on wgz rather than SDL3 or its own X11 code, and to wait for Linux/macOS until wgz has them. Today wgz's surfaces are a Win32 child HWND, Android ANativeWindow and the web canvas; README lists X11 and CAMetalLayer as later. Not urgent: prism ships Windows first.
 
   Design first (a Fable agent): X11 vs Wayland vs both, and how each gets a Vulkan surface (VK_KHR_xcb/xlib_surface need a real libxcb/Xlib connection, VK_KHR_wayland_surface a libwayland wl_display: decide what C client library wgz accepts, and how that fits the Zig port's goal of one language to the driver); the input path to the same input.InputEvent contract the Win32 and web backends already meet (Key = DOM code from the physical keycode, text only while setTextInput is on with the caret rect placing the platform IME, focus loss releases held keys, pointer ids/wheel/enter-leave, Metrics.scale fractional); frame_loop on Linux; what this WSL2 box can gate (lavapipe, WSLg X11/Wayland sockets, Xvfb) vs hands-on. Inputs: prism's docs/desktop-host.md (its Shell interface and the per-OS research), wgz's surface_win32.zig and input.zig contracts.
+
+  </details>
+
+- [ ] `01M8XF4G5` Linux window X1: the X11 wire client in Zig and HostWindow/ChildWindow on it (create, bounds, title, close, pump/wait/wake, metrics and damage hooks, Xft.dpi scale) #linux #x11 (docs/design/linux-window.md)
+
+  <details><summary>Design: docs/design/linux-window.md, slice X1. wgz speaks X11 on its…</summary>
+
+  Design: docs/design/linux-window.md, slice X1. wgz speaks X11 on its own socket (unix, abstract, TCP; MIT-MAGIC-COOKIE-1), no libxcb or zigx. Tests start their own Xvfb -displayfd. Acceptance is the slice's list in the doc.
+
+  </details>
+
+- [ ] `01M8XF4TD` Linux window X2: the Vulkan surface on X11 (libxcb dlopened only as the driver's second connection), both gpu impls, FrameLoop.invalidate, frame-loop window tests on Linux, demo-linux #linux #x11 (docs/design/linux-window.md)
+
+  <details><summary>Design: docs/design/linux-window.md, slice X2. Surface.fromXcbWindow;…</summary>
+
+  Design: docs/design/linux-window.md, slice X2. Surface.fromXcbWindow; the port enables VK_KHR_xcb_surface and reads WGPUSurfaceSourceXCBWindow, with a fake-driver model; the three frame_loop_win32 tests move to a file both window backends run. Pixels are checked with GetImage on Xvfb + lavapipe.
+
+  </details>
+
+- [ ] `01M8XF4V7` Linux window X3: pointer on X11 through XInput 2.2 (mouse, buttons, wheel notches, enter/leave, touch ids, pen pressure) #linux #x11 (docs/design/linux-window.md)
+
+  <details><summary>Design: docs/design/linux-window.md, slice X3. One pointer path: XI 2.2…</summary>
+
+  Design: docs/design/linux-window.md, slice X3. One pointer path: XI 2.2 is required. XTEST drives mouse and wheel on Xvfb; touch and scroll valuators are tested on recorded event bytes.
+
+  </details>
+
+- [ ] `01M8XF4VQ` Linux window X4: keys and focus on X11 (input.keyFromEvdev, XKB detectable repeat, mods after the event, held keys released on focus loss, ChildOptions.keyboard) #linux #x11 (docs/design/linux-window.md)
+
+  <details><summary>Design: docs/design/linux-window.md, slice X4. Mirrors the Win32 key…</summary>
+
+  Design: docs/design/linux-window.md, slice X4. Mirrors the Win32 key and focus tests one for one, driven by XTEST on Xvfb.
+
+  </details>
+
+- [ ] `01M8XF4ZH` Linux window X5: text from the keymap on X11 (XkbGetMap tables, keysym to codepoint, Compose file and dead keys, setTextInput gating from any thread) #linux #x11 (docs/design/linux-window.md)
+
+  <details><summary>Design: docs/design/linux-window.md, slice X5. No xkbcommon: the server…</summary>
+
+  Design: docs/design/linux-window.md, slice X5. No xkbcommon: the server resolves the keymap. keysym.zig and compose.zig are shared with the Wayland backend.
+
+  </details>
+
+- [ ] `01M8XF566` Linux window X6: IME over D-Bus in Zig (fcitx5 InputContext1 and ibus), keys offered to the daemon first, commits as text, caret rect, timeout fallback #linux #x11 #ime (docs/design/linux-window.md)
+
+  <details><summary>Design: docs/design/linux-window.md, slice X6. Not XIM: ibus's XIM…</summary>
+
+  Design: docs/design/linux-window.md, slice X6. Not XIM: ibus's XIM server commits COMPOUND_TEXT in legacy CJK charsets. Tested against a fake daemon in Zig on a private socket; real fcitx5 and ibus are hands-on.
+
+  </details>
+
+- [ ] `01M8XF56Q` Linux window W1: Wayland transport (libwayland-client dlopened, interfaces in Zig), a fake compositor for tests, xdg top-level, Vulkan surface, fractional scale, Backend.auto #linux #wayland (docs/design/linux-window.md)
+
+  <details><summary>Design: docs/design/linux-window.md, slice W1. First step: confirm on…</summary>
+
+  Design: docs/design/linux-window.md, slice W1. First step: confirm on WSLg's wayland-0 that lavapipe's Wayland WSI presents through wl_shm alone and record what Mesa binds. When this runs is owner ruling 1 in the doc; decorations on GNOME are ruling 2.
+
+  </details>
+
+- [ ] `01M8XF5D6` Linux window W2: Wayland keys and text (XKB text keymap reader in Zig, client-side repeat, wl_keyboard focus), checked against XkbGetMap as oracle #linux #wayland (docs/design/linux-window.md)
+
+  <details><summary>Design: docs/design/linux-window.md, slice W2. Reuses X5's keysym and…</summary>
+
+  Design: docs/design/linux-window.md, slice W2. Reuses X5's keysym and compose code and the X4/X5 test bodies over the fake compositor.
+
+  </details>
+
+- [ ] `01M8XF5DP` Linux window W3: Wayland pointer, touch and cursor (wl_pointer frames and axis_value120, wl_touch ids, cursor-shape-v1 or an Xcursor file read in Zig) #linux #wayland (docs/design/linux-window.md)
+
+  <details><summary>Design: docs/design/linux-window.md, slice W3. The X3 acceptance list…</summary>
+
+  Design: docs/design/linux-window.md, slice W3. The X3 acceptance list over the fake compositor, positions scaled.
+
+  </details>
+
+- [ ] `01M8XF5MP` Linux window W4: Wayland IME through text-input-v3 (enable, cursor rectangle, commit_string as text; keymap path when the compositor lacks it) #linux #wayland #ime (docs/design/linux-window.md)
+
+  <details><summary>Design: docs/design/linux-window.md, slice W4. Preedit is the client's…</summary>
+
+  Design: docs/design/linux-window.md, slice W4. Preedit is the client's to draw under this protocol and InputEvent has none: owner ruling 3 in the doc comes first.
+
+  </details>
+
+- [ ] `01M8XF5N2` Linux window: hands-on pass on a real Linux desktop (real GPU driver, fcitx5 and ibus, HiDPI and fractional scale, touch, a WM without a compositor, GNOME and KDE) #linux #hands-on (docs/design/linux-window.md)
+
+  <details><summary>Design: docs/design/linux-window.md, slice 11 and the hands-on list…</summary>
+
+  Design: docs/design/linux-window.md, slice 11 and the hands-on list under Testing. Each item recorded seen or not seen with desktop, driver and IME versions. Run after X2 to X6; repeat for the Wayland slices when they land. Not gateable on the WSL2 box.
 
   </details>
 
