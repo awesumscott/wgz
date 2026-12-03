@@ -2,6 +2,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
+const is_linux_desktop = builtin.target.os.tag == .linux and !builtin.target.abi.isAndroid();
+
 /// Thin idiomatic API (devices, buffers, textures, pipelines, command encoding).
 pub const gpu = @import("gpu.zig");
 
@@ -37,6 +39,8 @@ pub const frame_loop = if (gpu.is_wasm) struct {} else @import("frame_loop.zig")
 
 /// Win32 child-window surface with WM_POINTER input (Windows only).
 pub const win32 = if (builtin.target.os.tag == .windows) @import("surface_win32.zig") else struct {};
+/// Linux windows on X11, the counterpart of `win32` (Linux only, not Android).
+pub const linux = if (is_linux_desktop) @import("linux/window.zig") else struct {};
 /// Synthetic multi-touch injection for tests and demos (Windows only).
 pub const touch_inject = if (builtin.target.os.tag == .windows) @import("touch_inject_win32.zig") else struct {};
 /// Android helpers: logcat sink for `std.log` (Android only).
@@ -71,6 +75,11 @@ test {
     if (!gpu.is_wasm) _ = @import("spirv_exec_tests.zig");
     _ = tick;
     if (!gpu.is_wasm) _ = @import("frame_loop.zig");
+    if (is_linux_desktop) {
+        _ = @import("linux/x11_tests.zig");
+        _ = @import("linux/window_tests.zig");
+        _ = @import("linux/x11_xi2_tests.zig");
+    }
     if (builtin.target.os.tag == .windows) {
         _ = @import("surface_win32_tests.zig");
         _ = @import("frame_loop_win32_tests.zig");

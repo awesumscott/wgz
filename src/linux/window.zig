@@ -1,0 +1,491 @@
+//! Linux windows: the counterpart of `surface_win32.zig` (`wgz.win32`), with the same `HostWindow` and `ChildWindow`, built
+//! on the X11 wire client of `x11.zig` (see `docs/design/linux-window.md`). Every window call, `pump`, `wait`, the metrics
+//! and damage hooks and the destructors belong to the one thread that created the windows (the window thread); `metrics`,
+//! `wake` and the input queue are safe from any thread.
+//!
+//! Pointer input (mouse, wheel, touch, pen) comes from XInput 2.2, which the server must have (`MissingExtension`
+//! otherwise); `x11_xi2.zig` turns its events into `input.PointerEvent`s in the child's queue, under the contract Win32's
+//! windows meet.
+//!
+//! Metrics: `width` and `height` are the child's size in physical pixels, `scale` is `Xft.dpi` / 96 from the root window's
+//! `RESOURCE_MANAGER` (1 when it sets none), followed as that property changes.
+const std = @import("std");
+const linux = std.os.linux;
+const input = @import("../input.zig");
+const x11 = @import("x11.zig");
+const xi2 = @import("x11_xi2.zig");
+
+/// Which windowing system a `HostWindow` uses.
+pub const Backend = enum {
+    /// X11 (until the Wayland backend exists, and after it where Wayland is not available).
+    auto,
+    x11,
+    /// Not built yet: `HostWindow.create` fails with `NoDisplay`.
+    wayland,
+};
+
+/// Errors from window creation.
+pub const Error = error{
+    /// No usable display: `DISPLAY` is unset or malformed, or the backend does not exist.
+    NoDisplay,
+    /// The display's server could not be reached or stopped answering during setup.
+    ConnectFailed,
+    /// The server refused the connection's authorisation cookie.
+    AuthFailed,
+    /// The server lacks XInput 2.2, which pointer input needs.
+    MissingExtension,
+    CreateWindowFailed,
+};
+
+/// Called on the window thread whenever the client size or scale changes.
+pub const MetricsHook = *const fn (ctx: ?*anyopaque, m: input.Metrics) void;
+
+/// Called on the window thread when the window's contents were damaged and must be drawn again: an X server without a
+/// compositor discards a window's contents when it is covered, moved or unmapped, and says so with `Expose`.
+pub const DamageHook = *const fn (ctx: ?*anyopaque) void;
+
+/// Options for `ChildWindow.create`.
+pub const ChildOptions = struct {
+    x: i32 = 0,
+    y: i32 = 0,
+    width: u32 = 1,
+    height: u32 = 1,
+};
+
+/// What creating a window can fail with.
+const CreateError = Error || std.mem.Allocator.Error;
+
+/// What a `ChildWindow` lives in.
+pub const Parent = union(enum) {
+    /// A `HostWindow` of this process: the child is a child window on the host's connection.
+    host: *HostWindow,
+    /// A window some other client made, such as a UI framework's: the child opens a connection of its own to `display`
+    /// (null reads `DISPLAY`), which the host pumps (`ChildWindow.pump`) or polls (`ChildWindow.fd`).
+    x11: struct { display: ?[]const u8 = null, window: u32 },
+};
+
+fn mapConnectError(e: x11.Error) CreateError {
+    return switch (e) {
+        error.BadDisplay => error.NoDisplay,
+        error.AuthFailed => error.AuthFailed,
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.ConnectFailed,
+    };
+}
+
+/// What a failed request during window creation means: memory, a server without XInput 2.2, or the window could not be made.
+fn creationFailed(e: xi2.Error) CreateError {
+    return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.MissingExtension => error.MissingExtension,
+        else => error.CreateWindowFailed,
+    };
+}
+
+/// The scale `Xft.dpi` gives: dpi / 96, or 1 when the root window's `RESOURCE_MANAGER` sets none.
+fn readScale(conn: *x11.Conn) x11.Error!f32 {
+    const p = try conn.property(conn.setup.root, x11.atom.RESOURCE_MANAGER);
+    defer conn.alloc.free(p.value);
+    return if (x11.xftDpi(p.value)) |dpi| dpi / 96.0 else 1.0;
+}
+
+/// A wgz-owned child window of a host-provided parent. Heap-allocated: the host keeps a pointer to it.
+pub const ChildWindow = struct {
+    alloc: std.mem.Allocator,
+    /// The host's connection, or this child's own (`owns_conn`).
+    conn: *x11.Conn,
+    owns_conn: bool,
+    /// The X window id.
+    window: u32,
+    host: ?*HostWindow,
+    /// Size and scale events, drained by the host or engine from any thread.
+    input: input.InputQueue = .{},
+    width_: std.atomic.Value(u32),
+    height_: std.atomic.Value(u32),
+    scale_bits: std.atomic.Value(u32),
+    hook: ?MetricsHook = null,
+    hook_ctx: ?*anyopaque = null,
+    damage_hook: ?DamageHook = null,
+    damage_ctx: ?*anyopaque = null,
+    /// The connection was lost or the window destroyed.
+    closed: bool = false,
+    /// XInput 2: turns the server's pointer events into `input`'s.
+    xi: xi2.Pointer = undefined,
+
+    /// Creates the child inside `parent` and shows it.
+    pub fn create(alloc: std.mem.Allocator, parent: Parent, opts: ChildOptions) (Error || std.mem.Allocator.Error)!*ChildWindow {
+        const self = try alloc.create(ChildWindow);
+        errdefer alloc.destroy(self);
+        var host: ?*HostWindow = null;
+        var parent_id: u32 = undefined;
+        var conn: *x11.Conn = undefined;
+        var owns = false;
+        switch (parent) {
+            .host => |h| {
+                host = h;
+                conn = &h.conn;
+                parent_id = h.window;
+            },
+            .x11 => |p| {
+                conn = try alloc.create(x11.Conn);
+                errdefer alloc.destroy(conn);
+                conn.* = x11.Conn.connect(alloc, .{ .display = p.display }) catch |e| return mapConnectError(e);
+                owns = true;
+                parent_id = p.window;
+            },
+        }
+        errdefer if (owns) {
+            conn.deinit();
+            alloc.destroy(conn);
+        };
+        self.* = .{
+            .alloc = alloc,
+            .conn = conn,
+            .owns_conn = owns,
+            .window = conn.allocId() catch |e| return creationFailed(e),
+            .host = host,
+            .width_ = .init(opts.width),
+            .height_ = .init(opts.height),
+            .scale_bits = .init(@bitCast(@as(f32, 1.0))),
+        };
+        self.open(parent_id, opts) catch |e| return creationFailed(e);
+        if (host) |h| h.child = self;
+        return self;
+    }
+
+    /// Makes and maps the window, selects the root's property changes and the pointer events, waits for the server and
+    /// reads the scale. A server without XInput 2.2 is `MissingExtension`.
+    fn open(self: *ChildWindow, parent_id: u32, opts: ChildOptions) xi2.Error!void {
+        const conn = self.conn;
+        try conn.createWindow(.{
+            .id = self.window,
+            .parent = parent_id,
+            .x = clampI16(opts.x),
+            .y = clampI16(opts.y),
+            .width = clampU16(opts.width),
+            .height = clampU16(opts.height),
+            .attrs = .{ .background_pixmap = 0, .event_mask = x11.mask.exposure | x11.mask.structure_notify },
+        });
+        // A window the server was told to make must not outlive a failed `create` on a connection that goes on.
+        errdefer if (!self.owns_conn) {
+            conn.destroyWindow(self.window) catch {};
+            conn.flush() catch {};
+        };
+        try conn.mapWindow(self.window);
+        try conn.changeWindowAttributes(conn.setup.root, .{ .event_mask = x11.mask.property_change });
+        try conn.sync();
+        self.xi = try xi2.Pointer.init(conn, self.window);
+        self.scale_bits.store(@bitCast(try readScale(conn)), .release);
+    }
+
+    /// Destroys the window and frees this object. Window thread only, before the host it lives in.
+    pub fn destroy(self: *ChildWindow) void {
+        self.conn.destroyWindow(self.window) catch {};
+        self.conn.flush() catch {};
+        if (self.host) |h| if (h.child == self) {
+            h.child = null;
+        };
+        if (self.owns_conn) {
+            self.conn.deinit();
+            self.alloc.destroy(self.conn);
+        }
+        self.alloc.destroy(self);
+    }
+
+    /// Sets the hook called (on the window thread) on size and scale changes. Set it right after `create`, on the window thread.
+    pub fn setMetricsHook(self: *ChildWindow, hook: ?MetricsHook, ctx: ?*anyopaque) void {
+        self.hook = hook;
+        self.hook_ctx = ctx;
+    }
+
+    /// Sets the hook called (on the window thread) when the window needs drawing again (`DamageHook`). Set it right after
+    /// `create`, on the window thread.
+    pub fn setDamageHook(self: *ChildWindow, hook: ?DamageHook, ctx: ?*anyopaque) void {
+        self.damage_hook = hook;
+        self.damage_ctx = ctx;
+    }
+
+    /// Positions and sizes the child within its parent (physical pixels). Window thread. The new size arrives as a `metrics`
+    /// event once the server has applied it (the next `pump`).
+    pub fn setBounds(self: *ChildWindow, x: i32, y: i32, w: u32, h: u32) void {
+        self.conn.configureWindow(self.window, .{ .x = x, .y = y, .width = @max(w, 1), .height = @max(h, 1) }) catch {};
+        self.conn.flush() catch {};
+    }
+
+    /// Latest client size and scale (safe from any thread).
+    pub fn metrics(self: *const ChildWindow) input.Metrics {
+        return .{ .width = self.width_.load(.acquire), .height = self.height_.load(.acquire), .scale = @bitCast(self.scale_bits.load(.acquire)) };
+    }
+
+    /// For a child of a foreign window: reads and handles what the server sent, without blocking. Returns false once the
+    /// connection is lost or the window destroyed. A child of a `HostWindow` is pumped by the host: this does nothing and
+    /// returns true.
+    pub fn pump(self: *ChildWindow) bool {
+        if (!self.owns_conn) return true;
+        self.conn.poll() catch {
+            self.closed = true;
+        };
+        while (self.conn.nextEvent()) |ev| self.dispatch(ev);
+        self.conn.flush() catch {
+            self.closed = true;
+        };
+        return !self.closed;
+    }
+
+    /// For a child of a foreign window: the socket to `poll` for readability before calling `pump`.
+    pub fn fd(self: *const ChildWindow) std.posix.fd_t {
+        return self.conn.fd;
+    }
+
+    fn publish(self: *ChildWindow, m: input.Metrics) void {
+        self.width_.store(m.width, .release);
+        self.height_.store(m.height, .release);
+        self.scale_bits.store(@bitCast(m.scale), .release);
+        _ = self.input.push(.{ .metrics = m });
+        if (self.hook) |h| h(self.hook_ctx, m);
+    }
+
+    /// Handles an event of the connection that is this child's: its size, its damage, the root's `Xft.dpi`.
+    fn dispatch(self: *ChildWindow, ev: x11.Event) void {
+        const cur = self.metrics();
+        switch (ev) {
+            .configure => |c| if (c.window == self.window and (c.width != cur.width or c.height != cur.height)) {
+                self.publish(.{ .width = c.width, .height = c.height, .scale = cur.scale });
+            },
+            .expose => |e| if (e.window == self.window and e.count == 0) {
+                if (self.damage_hook) |h| h(self.damage_ctx);
+            },
+            .property => |p| if (p.window == self.conn.setup.root and p.atom == x11.atom.RESOURCE_MANAGER) {
+                const scale = readScale(self.conn) catch return;
+                if (scale != cur.scale) self.publish(.{ .width = cur.width, .height = cur.height, .scale = scale });
+            },
+            .destroy => |d| if (d.window == self.window) {
+                self.closed = true;
+            },
+            .generic => |g| if (g.extension == self.xi.opcode and self.xi.feed(g.bytes, &self.input) == .devices_changed) {
+                self.xi.refreshDevices(self.conn) catch {};
+            },
+            else => {},
+        }
+    }
+};
+
+fn clampI16(v: i32) i16 {
+    return @intCast(std.math.clamp(v, std.math.minInt(i16), std.math.maxInt(i16)));
+}
+
+fn clampU16(v: u32) u16 {
+    return @intCast(@min(@max(v, 1), std.math.maxInt(u16)));
+}
+
+/// The atoms a top-level window's protocol uses.
+const Atoms = struct {
+    wm_protocols: u32,
+    wm_delete_window: u32,
+    net_wm_ping: u32,
+    net_wm_name: u32,
+    utf8_string: u32,
+    net_wm_pid: u32,
+
+    fn intern(conn: *x11.Conn) x11.Error!Atoms {
+        var a: [6]u32 = undefined;
+        try conn.internAtoms(&.{ "WM_PROTOCOLS", "WM_DELETE_WINDOW", "_NET_WM_PING", "_NET_WM_NAME", "UTF8_STRING", "_NET_WM_PID" }, &a);
+        return .{ .wm_protocols = a[0], .wm_delete_window = a[1], .net_wm_ping = a[2], .net_wm_name = a[3], .utf8_string = a[4], .net_wm_pid = a[5] };
+    }
+};
+
+/// A minimal top-level window that hosts one `ChildWindow` filling its client area. Useful for demos, tests and standalone
+/// use; real hosts (Uno) provide their own parent (`Parent.x11`).
+pub const HostWindow = struct {
+    alloc: std.mem.Allocator,
+    conn: x11.Conn,
+    /// The X window id.
+    window: u32,
+    atoms: Atoms,
+    child: ?*ChildWindow = null,
+    /// The window manager asked it to close, or it was destroyed, or the connection was lost.
+    closed: bool = false,
+    /// The client size in physical pixels.
+    width: u32,
+    height: u32,
+    /// Written by `wake`, polled by `wait`.
+    wake_fd: i32,
+
+    /// Creates a top-level window with a client area of `width` x `height` physical pixels, on `DISPLAY`. `backend` `.auto`
+    /// and `.x11` use X11.
+    pub fn create(alloc: std.mem.Allocator, title: []const u8, width: u32, height: u32, visible: bool, backend: Backend) (Error || std.mem.Allocator.Error)!*HostWindow {
+        if (backend == .wayland) return error.NoDisplay;
+        const self = try alloc.create(HostWindow);
+        errdefer alloc.destroy(self);
+        self.conn = x11.Conn.connect(alloc, .{}) catch |e| return mapConnectError(e);
+        errdefer self.conn.deinit();
+        const efd = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
+        if (linux.errno(efd) != .SUCCESS) return error.CreateWindowFailed;
+        errdefer _ = linux.close(@intCast(efd));
+        const conn = &self.conn;
+        self.alloc = alloc;
+        self.child = null;
+        self.closed = false;
+        self.width = width;
+        self.height = height;
+        self.wake_fd = @intCast(efd);
+        self.atoms = Atoms.intern(conn) catch |e| return creationFailed(e);
+        self.window = conn.allocId() catch |e| return creationFailed(e);
+        self.open(title, visible) catch |e| return creationFailed(e);
+        return self;
+    }
+
+    /// Makes the window, sets what a window manager reads, maps it if `visible` and waits for the server.
+    fn open(self: *HostWindow, title: []const u8, visible: bool) x11.Error!void {
+        const conn = &self.conn;
+        try conn.createWindow(.{
+            .id = self.window,
+            .parent = conn.setup.root,
+            .width = clampU16(self.width),
+            .height = clampU16(self.height),
+            .attrs = .{ .background_pixel = 0, .event_mask = x11.mask.structure_notify },
+        });
+        try self.setProtocolProperties();
+        try self.writeTitle(title);
+        if (visible) try conn.mapWindow(self.window);
+        try conn.sync();
+    }
+
+    /// The window manager hints: class, process, machine, and the protocols it may use to close or ping the window.
+    fn setProtocolProperties(self: *HostWindow) x11.Error!void {
+        const conn = &self.conn;
+        const a = self.atoms;
+        try conn.changeProperty(self.window, x11.atom.WM_CLASS, x11.atom.STRING, 8, .replace, "wgz\x00Wgz\x00");
+        const protocols = [_]u32{ a.wm_delete_window, a.net_wm_ping };
+        try conn.changeProperty(self.window, a.wm_protocols, x11.atom.ATOM, 32, .replace, std.mem.sliceAsBytes(&protocols));
+        const pid: u32 = @intCast(linux.getpid());
+        try conn.changeProperty(self.window, a.net_wm_pid, x11.atom.CARDINAL, 32, .replace, std.mem.asBytes(&pid));
+        var host_buf: [64]u8 = undefined;
+        try conn.changeProperty(self.window, x11.atom.WM_CLIENT_MACHINE, x11.atom.STRING, 8, .replace, x11.hostName(&host_buf));
+    }
+
+    /// Destroys the window and frees this object. Destroy the child first.
+    pub fn destroy(self: *HostWindow) void {
+        if (!self.closed) {
+            self.conn.destroyWindow(self.window) catch {};
+            self.conn.flush() catch {};
+        }
+        self.conn.deinit();
+        _ = linux.close(self.wake_fd);
+        self.alloc.destroy(self);
+    }
+
+    /// Sets the window's title (UTF-8; as much as fits in one request).
+    pub fn setTitle(self: *HostWindow, title: []const u8) void {
+        self.writeTitle(title) catch {};
+        self.conn.flush() catch {};
+    }
+
+    fn writeTitle(self: *HostWindow, title: []const u8) x11.Error!void {
+        var n = @min(title.len, 4096);
+        while (n > 0 and n < title.len and title[n] & 0xC0 == 0x80) n -= 1; // not in the middle of a codepoint
+        const t = title[0..n];
+        try self.conn.changeProperty(self.window, self.atoms.net_wm_name, self.atoms.utf8_string, 8, .replace, t);
+        try self.conn.changeProperty(self.window, x11.atom.WM_NAME, self.atoms.utf8_string, 8, .replace, t);
+    }
+
+    /// Keeps `child` sized to this window's client area from now on.
+    pub fn attach(self: *HostWindow, child: *ChildWindow) void {
+        self.child = child;
+        child.setBounds(0, 0, self.width, self.height);
+        self.settle();
+    }
+
+    /// Resizes the window so its client area is `width` x `height` physical pixels. The child follows, and has published its
+    /// new size, when this returns (unless a window manager disagrees; its answer arrives with `pump`).
+    pub fn resizeClient(self: *HostWindow, width: u32, height: u32) void {
+        self.conn.configureWindow(self.window, .{ .width = @max(width, 1), .height = @max(height, 1) }) catch {};
+        self.settle();
+    }
+
+    /// Runs round trips until the server's answers to what was just sent, and the requests they cause, have been handled.
+    fn settle(self: *HostWindow) void {
+        for (0..4) |_| {
+            self.conn.sync() catch |e| switch (e) {
+                error.RequestFailed => {},
+                else => {
+                    self.closed = true;
+                    return;
+                },
+            };
+            if (self.dispatchAll() == 0) return;
+        }
+    }
+
+    /// Handles the queued events; returns how many there were.
+    fn dispatchAll(self: *HostWindow) usize {
+        var n: usize = 0;
+        while (self.conn.nextEvent()) |ev| : (n += 1) self.handle(ev);
+        return n;
+    }
+
+    fn handle(self: *HostWindow, ev: x11.Event) void {
+        switch (ev) {
+            .client_message => |m| if (m.window == self.window and m.type == self.atoms.wm_protocols) {
+                const protocol = std.mem.readInt(u32, m.data[0..4], .little);
+                if (protocol == self.atoms.wm_delete_window) {
+                    self.closed = true;
+                } else if (protocol == self.atoms.net_wm_ping) {
+                    // The window manager's liveness check: send the message back to the root window.
+                    var words: [5]u32 = undefined;
+                    for (&words, 0..) |*w, i| w.* = std.mem.readInt(u32, m.data[i * 4 ..][0..4], .little);
+                    const reply = x11.clientMessageEvent(self.conn.setup.root, m.type, words);
+                    self.conn.sendEvent(self.conn.setup.root, false, x11.mask.substructure_notify | x11.mask.substructure_redirect, &reply) catch {};
+                }
+            },
+            .destroy => |d| if (d.window == self.window) {
+                self.closed = true;
+            } else self.forward(ev),
+            .configure => |c| if (c.window == self.window) {
+                self.width = c.width;
+                self.height = c.height;
+                if (self.child) |ch| ch.setBounds(0, 0, c.width, c.height);
+            } else self.forward(ev),
+            else => self.forward(ev),
+        }
+    }
+
+    fn forward(self: *HostWindow, ev: x11.Event) void {
+        if (self.child) |ch| ch.dispatch(ev);
+    }
+
+    /// Handles pending events without blocking; returns false once the window has been closed (by the window manager, or
+    /// because the connection to the server was lost).
+    pub fn pump(self: *HostWindow) bool {
+        self.conn.poll() catch {
+            self.closed = true;
+        };
+        _ = self.dispatchAll();
+        self.conn.flush() catch {
+            self.closed = true;
+        };
+        return !self.closed;
+    }
+
+    /// Blocks until there is something for `pump` to handle, `wake` is called, or `timeout_ms` has passed, whichever is
+    /// first. It may also return early, so loop on the condition being waited for.
+    pub fn wait(self: *HostWindow, timeout_ms: u32) void {
+        if (self.conn.hasEvents()) return;
+        self.conn.flush() catch {};
+        var pfds = [_]linux.pollfd{
+            .{ .fd = self.conn.fd, .events = linux.POLL.IN },
+            .{ .fd = self.wake_fd, .events = linux.POLL.IN },
+        };
+        _ = linux.poll(&pfds, pfds.len, @intCast(@min(timeout_ms, std.math.maxInt(i32))));
+        if (pfds[1].revents & linux.POLL.IN != 0) {
+            var count: u64 = undefined;
+            _ = linux.read(self.wake_fd, std.mem.asBytes(&count), @sizeOf(u64));
+        }
+    }
+
+    /// Ends a `wait` (a later one if none is in progress). Safe from any thread.
+    pub fn wake(self: *HostWindow) void {
+        const one: u64 = 1;
+        _ = linux.write(self.wake_fd, std.mem.asBytes(&one), @sizeOf(u64));
+    }
+};

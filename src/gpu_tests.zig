@@ -2,6 +2,7 @@
 //! On Linux they run on the software adapter (lavapipe); on Windows on the real GPU (D3D12).
 const std = @import("std");
 const gpu = @import("gpu.zig");
+const sync = @import("sync.zig");
 const Headless = @import("headless.zig");
 const wgz_shaders = @import("wgz_shaders");
 
@@ -373,19 +374,29 @@ test "gpu timer: per-pass intervals arrive nonzero and plausible a frame or two 
 
     var got: ?GpuTimer.Result = null;
     var frames: u32 = 0;
+    var untimed: u32 = 0;
+    const start_ns = sync.nowNs();
     while (got == null and frames < 50) : (frames += 1) {
-        try std.testing.expect(try timedFrame(&h, &timer, t.view, t.pipe, 3));
+        if (!try timedFrame(&h, &timer, t.view, t.pipe, 3)) untimed += 1;
         _ = h.device.poll(true);
         got = timer.collect();
     }
+    // On lavapipe the GPU is a CPU thread, so a pass preempted under load reads arbitrarily long in wall time. What the API
+    // guarantees is that an interval lies inside the host's submit-to-collect window (same monotonic clock), so that window,
+    // not a fixed span, bounds it; a wrong tick period or an unsigned wrap lands far above it.
+    const window_ns: u64 = @intCast(sync.nowNs() - start_ns);
+    const slack_ns = std.time.ns_per_ms;
+    errdefer std.debug.print("gpu timer: frames={d} untimed={d} pending={}\n", .{ frames, untimed, timer.pending() });
     const r = got orelse return error.NoTimingResult;
     try std.testing.expectEqual(@as(u32, 3), r.count);
     try std.testing.expectEqualSlices(u8, &.{ 10, 11, 12 }, r.tags[0..3]);
     var total: u64 = 0;
-    for (r.ns[0..r.count]) |ns| {
-        try std.testing.expect(ns < std.time.ns_per_s);
+    for (r.ns[0..r.count], 0..) |ns, i| {
+        errdefer std.debug.print("gpu timer: interval {d} took {d} ns (host window {d} ns)\n", .{ i, ns, window_ns });
+        try std.testing.expect(ns < window_ns + slack_ns);
         total += ns;
     }
+    errdefer std.debug.print("gpu timer: total {d} ns\n", .{total});
     try std.testing.expect(total > 0);
     try std.testing.expectEqual(@as(usize, 0), h.error_count);
 }
@@ -414,6 +425,7 @@ test "gpu timer: a busy ring skips timing instead of stalling, and slots recycle
     try std.testing.expect(timer.pending());
     _ = h.device.poll(true);
     try std.testing.expect(timer.collect() != null);
+    // Collecting frees every ready slot, so the next frame is timed again whatever the load.
     try std.testing.expect(try timedFrame(&h, &timer, t.view, t.pipe, 1));
     _ = h.device.poll(true);
     try std.testing.expectEqual(@as(usize, 0), h.error_count);

@@ -109,3 +109,9 @@
 {"op":"setState","id":"01M6VW9K9B6PPNQ09081BH6GRQ","state":"submitted","ts":1796301836711}
 {"op":"setState","id":"01M6SAB018FZXRMQV3V9TWA6NP","state":"leased","holder":"agent-b","ts":1796302051698}
 {"op":"setState","id":"01M6SAB018FZXRMQV3V9TWA6NP","state":"submitted","ts":1796327642289}
+{"op":"setState","id":"01M8XF4G5HFZYXSX83JHRCJ3EP","state":"leased","holder":"x1-sonnet","ts":1796293643753}
+{"op":"setState","id":"01M8XF4G5HFZYXSX83JHRCJ3EP","state":"submitted","ts":1796302919786}
+{"op":"setState","id":"01M8XF4V7AMQDFJ30HFT1BBAEK","state":"leased","holder":"x3-sonnet","ts":1796303074637}
+{"op":"setState","id":"01M8XF4V7AMQDFJ30HFT1BBAEK","state":"submitted","ts":1796311718960}
+{"op":"setState","id":"01M8XV9CYYABZE3HKYPKFGXVB8","state":"leased","holder":"wgz-flaky-timer","ts":1796311778419}
+{"op":"setState","id":"01M8XV9CYYABZE3HKYPKFGXVB8","state":"submitted","ts":1796327400726}
