@@ -19,7 +19,7 @@ const vc = vk.c;
 const log = std.log.scoped(.vulkan);
 
 /// Instance extensions the port enables when the loader offers them: the surfaces of each platform and debug groups.
-const wanted_extensions = [_][:0]const u8{ "VK_KHR_surface", "VK_KHR_win32_surface", "VK_KHR_android_surface", "VK_EXT_debug_utils" };
+const wanted_extensions = [_][:0]const u8{ "VK_KHR_surface", "VK_KHR_win32_surface", "VK_KHR_android_surface", "VK_KHR_xcb_surface", "VK_EXT_debug_utils" };
 const validation_layer: [:0]const u8 = "VK_LAYER_KHRONOS_validation";
 const debug_utils: []const u8 = "VK_EXT_debug_utils";
 
@@ -51,6 +51,8 @@ pub const SurfaceExtensions = struct {
     win32: bool = false,
     /// `VK_KHR_android_surface`.
     android: bool = false,
+    /// `VK_KHR_xcb_surface`.
+    xcb: bool = false,
 };
 
 fn surfaceExtensions(enabled: []const [*:0]const u8) SurfaceExtensions {
@@ -60,6 +62,7 @@ fn surfaceExtensions(enabled: []const [*:0]const u8) SurfaceExtensions {
         if (std.mem.eql(u8, name, "VK_KHR_surface")) out.base = true;
         if (std.mem.eql(u8, name, "VK_KHR_win32_surface")) out.win32 = true;
         if (std.mem.eql(u8, name, "VK_KHR_android_surface")) out.android = true;
+        if (std.mem.eql(u8, name, "VK_KHR_xcb_surface")) out.xcb = true;
     }
     return out;
 }
