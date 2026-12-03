@@ -85,7 +85,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   Slice c3 of docs/design/vulkan-backend.md.
 
-- [ ] `01M6SABC1` (seq 10) Vulkan slice e: driver-level fault injection (docs/design/zig-webgpu-port.md#Why) (docs/design/vulkan-backend.md)
+- [s] `01M6SABC1` (seq 10) Vulkan slice e: driver-level fault injection (docs/design/zig-webgpu-port.md#Why) (docs/design/vulkan-backend.md)
 
   <details><summary>Driven through the same gpu.fault points as the wrapper-level seam, so…</summary>
 
