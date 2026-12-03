@@ -204,6 +204,7 @@ fn logEvent(ev: wgz.input.InputEvent) void {
         .metrics => |m| std.debug.print("metrics {d}x{d} scale={d:.2}\n", .{ m.width, m.height, m.scale }),
         .key => |k| std.debug.print("key {s} {s}{s} mods={d} t={d}\n", .{ @tagName(k.key), @tagName(k.phase), if (k.repeat) " (repeat)" else "", @as(u8, @bitCast(k.mods)), k.time_ms }),
         .text => |cp| std.debug.print("text U+{X:0>4}\n", .{cp}),
+        .preedit => |p| std.debug.print("preedit \"{s}\" cursor={any}\n", .{ p.text(), p.cursor }),
         .focus => |f| std.debug.print("focus {s}\n", .{if (f) "gained" else "lost"}),
     }
 }
@@ -260,7 +261,7 @@ pub fn main(init: std.process.Init) !void {
     win32.setProcessPerMonitorDpiAware();
     const host = try win32.HostWindow.create(alloc, std.unicode.utf8ToUtf16LeStringLiteral("wgz demo-win32"), 800, 500, true);
     defer host.destroy();
-    const child = try win32.ChildWindow.create(alloc, host.hwnd, .{ .width = 800, .height = 500, .keyboard = true });
+    const child = try win32.ChildWindow.create(alloc, host.hwnd, .{ .width = 800, .height = 500, .keyboard = true, .preedit = true });
     defer child.destroy();
     host.attach(child);
     _ = SetForegroundWindow(host.hwnd);

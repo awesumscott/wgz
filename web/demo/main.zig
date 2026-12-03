@@ -107,6 +107,7 @@ fn draw(time_ms: f64) void {
             }
         },
         .text => |cp| std.log.info("text U+{X:0>4}", .{cp}),
+        .preedit => |p| if (p.cursor) |c| std.log.info("preedit \"{s}\" {d}-{d}", .{ p.text(), c.start, c.end }) else std.log.info("preedit \"{s}\"", .{p.text()}),
         .focus => |f| std.log.info("focus {s}", .{if (f) "gained" else "lost"}),
         .pointer => |p| {
             if (p.phase == .wheel) {

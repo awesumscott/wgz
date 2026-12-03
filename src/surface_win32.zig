@@ -38,6 +38,10 @@ const WNDPROC = *const fn (HWND, u32, WPARAM, LPARAM) callconv(.winapi) LRESULT;
 const POINT = extern struct { x: i32, y: i32 };
 const RECT = extern struct { left: i32, top: i32, right: i32, bottom: i32 };
 const HIMC = *anyopaque;
+const GCS_COMPSTR = input.gcs.compstr;
+const GCS_CURSORPOS = input.gcs.cursorpos;
+const GCS_COMPATTR = input.gcs.compattr;
+const GCS_RESULTSTR = input.gcs.resultstr;
 const COMPOSITIONFORM = extern struct { dwStyle: u32, ptCurrentPos: POINT, rcArea: RECT };
 const CANDIDATEFORM = extern struct { dwIndex: u32, dwStyle: u32, ptCurrentPos: POINT, rcArea: RECT };
 
@@ -132,6 +136,7 @@ extern "imm32" fn ImmSetCompositionWindow(HIMC, *const COMPOSITIONFORM) callconv
 extern "imm32" fn ImmSetCandidateWindow(HIMC, *const CANDIDATEFORM) callconv(.winapi) i32;
 extern "imm32" fn ImmAssociateContext(HWND, ?HIMC) callconv(.winapi) ?HIMC;
 extern "imm32" fn ImmAssociateContextEx(HWND, ?HIMC, u32) callconv(.winapi) i32;
+extern "imm32" fn ImmGetCompositionStringW(HIMC, u32, ?*anyopaque, u32) callconv(.winapi) i32;
 
 const WS_CHILD = 0x40000000;
 const WS_VISIBLE = 0x10000000;
@@ -210,6 +215,25 @@ pub const ChildOptions = struct {
     /// keeps it: with `false` the window never takes focus or touches the IME and key, char and focus messages get plain
     /// `DefWindowProc` handling, as before keyboard support existed. `setTextInput` is then a no-op.
     keyboard: bool = false,
+    /// Deliver the IME composition in progress as `InputEvent.preedit`, for a consumer that draws it, and suppress the
+    /// IME's own composition window (the candidate window stays the IME's, placed by `setTextInput`). Off by default: the
+    /// IME draws the composition and no `preedit` event is produced. Needs `keyboard`; ignored without it. It is chosen at
+    /// creation, like `keyboard`, because it decides who draws for the window's life.
+    preedit: bool = false,
+};
+
+/// The composition string the IME holds, as `ChildWindow` reads it on `WM_IME_COMPOSITION`.
+pub const Composition = struct {
+    /// UTF-16 units of the composition (`GCS_COMPSTR`), at most `max_units`.
+    units: [max_units]u16 = undefined,
+    len: usize = 0,
+    /// `GCS_CURSORPOS`: the caret, in units.
+    cursor: u16 = 0,
+    /// `GCS_COMPATTR`: one attribute byte per unit; `len` of them.
+    attrs: [max_units]u8 = undefined,
+
+    /// Longest composition read, in UTF-16 units (a `Preedit` holds fewer bytes than this in any case).
+    pub const max_units = input.max_preedit_bytes;
 };
 
 /// A wgz-owned child window of a host-provided parent. Heap-allocated: the WndProc keeps a pointer to it.
@@ -226,6 +250,13 @@ pub const ChildWindow = struct {
     hook_ctx: ?*anyopaque = null,
     /// `ChildOptions.keyboard`.
     keyboard: bool,
+    /// `ChildOptions.preedit`, with `keyboard`.
+    preedit: bool,
+    /// Window thread only: a non-empty `preedit` was delivered and no empty one has followed yet.
+    preedit_active: bool = false,
+    /// Where `WM_IME_COMPOSITION` reads the composition from; null (the default) asks the IME. A seam for tests, which
+    /// have no IME to compose with.
+    composition_source: ?*const fn (*ChildWindow, *Composition) void = null,
     legacy_buttons: input.Buttons = .{},
     /// Text input is on (any thread sets it; the window thread reads it for `WM_CHAR`).
     text_input_: std.atomic.Value(bool) = .init(false),
@@ -253,6 +284,7 @@ pub const ChildWindow = struct {
             .hwnd = undefined,
             .hinstance = hinst,
             .keyboard = opts.keyboard,
+            .preedit = opts.keyboard and opts.preedit,
             .width_ = .init(opts.width),
             .height_ = .init(opts.height),
             .scale_bits = .init(@bitCast(@as(f32, 1.0))),
@@ -329,7 +361,10 @@ pub const ChildWindow = struct {
             if (on) _ = ImmAssociateContextEx(self.hwnd, null, IACE_DEFAULT) else _ = ImmAssociateContext(self.hwnd, null);
             self.ime_on = on;
         }
-        if (!on) return;
+        if (!on) {
+            self.clearPreedit();
+            return;
+        }
         self.caret_lock.lock();
         const r = self.caret;
         self.caret_lock.unlock();
@@ -344,6 +379,54 @@ pub const ChildWindow = struct {
         // Candidate list below the caret line, kept off the caret box itself.
         const cand: CANDIDATEFORM = .{ .dwIndex = 0, .dwStyle = CFS_EXCLUDE, .ptCurrentPos = .{ .x = x, .y = y + h }, .rcArea = .{ .left = x, .top = y, .right = x + w, .bottom = y + h } };
         _ = ImmSetCandidateWindow(himc, &cand);
+    }
+
+    /// Window thread: ends the composition the consumer sees, if it sees one.
+    fn clearPreedit(self: *ChildWindow) void {
+        if (!self.preedit_active) return;
+        self.preedit_active = false;
+        _ = self.input.push(.{ .preedit = .{} });
+    }
+
+    fn readComposition(self: *ChildWindow, out: *Composition) void {
+        out.len = 0;
+        out.cursor = 0;
+        if (self.composition_source) |f| return f(self, out);
+        const himc = ImmGetContext(self.hwnd) orelse return;
+        defer _ = ImmReleaseContext(self.hwnd, himc);
+        const bytes = ImmGetCompositionStringW(himc, GCS_COMPSTR, &out.units, @sizeOf(@TypeOf(out.units)));
+        if (bytes <= 0) return;
+        out.len = @min(@as(usize, @intCast(bytes)) / 2, Composition.max_units);
+        const pos = ImmGetCompositionStringW(himc, GCS_CURSORPOS, null, 0);
+        out.cursor = @intCast(std.math.clamp(pos, 0, @as(i32, @intCast(out.len))));
+        const attr_bytes = ImmGetCompositionStringW(himc, GCS_COMPATTR, &out.attrs, @sizeOf(@TypeOf(out.attrs)));
+        if (attr_bytes < @as(i32, @intCast(out.len))) @memset(out.attrs[0..out.len], 0);
+    }
+
+    /// Window thread: delivers the composition now in the IME as a `preedit` (an empty one clears it).
+    fn pushComposition(self: *ChildWindow) void {
+        if (!self.text_input_.load(.acquire)) return;
+        var comp: Composition = .{};
+        self.readComposition(&comp);
+        if (comp.len == 0) return self.clearPreedit();
+        const range = input.imeTargetRange(comp.attrs[0..comp.len]) orelse input.PreeditRange{ .start = comp.cursor, .end = comp.cursor };
+        const p = input.Preedit.fromUtf16(comp.units[0..comp.len], range);
+        self.preedit_active = !p.isEmpty();
+        _ = self.input.push(.{ .preedit = p });
+    }
+
+    /// `WM_IME_COMPOSITION` with `ChildOptions.preedit`: the composition string becomes a `preedit`; a result string is
+    /// left to `DefWindowProc`, which turns it into `WM_CHAR`, after an empty `preedit` so nothing is composing when the
+    /// text arrives. Without a result the message is not passed on, so the IME draws no composition of its own.
+    fn onImeComposition(self: *ChildWindow, msg: u32, wparam: WPARAM, lparam: LPARAM) LRESULT {
+        const flags: u32 = @truncate(@as(usize, @bitCast(lparam)));
+        var r: LRESULT = 0;
+        if (flags & GCS_RESULTSTR != 0) {
+            self.clearPreedit();
+            r = DefWindowProcW(self.hwnd, msg, wparam, lparam);
+        }
+        if (flags & GCS_COMPSTR != 0) self.pushComposition();
+        return r;
     }
 
     fn takeFocus(self: *ChildWindow) void {
@@ -528,10 +611,25 @@ fn childProc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) callconv(.win
         },
         input.wm.killfocus => {
             self.utf16 = .{};
+            self.clearPreedit();
             // Keys held while focus leaves would never see their release: report it now, before the focus event.
             while (self.held.drain()) |k| _ = self.input.push(.{ .key = .{ .key = k, .phase = .up, .mods = ChildWindow.currentMods(), .time_ms = @bitCast(GetMessageTime()) } });
             _ = self.input.push(.{ .focus = false });
             return 0;
+        },
+        input.wm.ime_composition => {
+            if (!self.preedit) return DefWindowProcW(hwnd, msg, wparam, lparam);
+            return self.onImeComposition(msg, wparam, lparam);
+        },
+        input.wm.ime_endcomposition => {
+            self.clearPreedit();
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        },
+        input.wm.ime_setcontext => {
+            // Hide the IME's composition window when the consumer draws the composition; the candidate window stays.
+            const flags: usize = @bitCast(lparam);
+            const shown: LPARAM = if (self.preedit) @bitCast(flags & ~@as(usize, input.gcs.isc_showuicompositionwindow)) else lparam;
+            return DefWindowProcW(hwnd, msg, wparam, shown);
         },
         WM_WGZ_TEXT_INPUT => {
             self.apply_posted.store(false, .release);

@@ -143,7 +143,7 @@ fn push(e: input.InputEvent) void {
 
 /// Pops the oldest pending event, or null when the queue is empty. Call until null each frame. The same `input.InputEvent`
 /// the native backend delivers: pointer and wheel (phase `.wheel`) in physical canvas pixels, `metrics` for a canvas resize
-/// (CSS size or devicePixelRatio changed), `key`, `text` and `focus`. Pointers also report `.enter`/`.leave` for every kind (DOM
+/// (CSS size or devicePixelRatio changed), `key`, `text`, `focus` and, with `start({ preedit: true })`, `preedit`. Pointers also report `.enter`/`.leave` for every kind (DOM
 /// pointerenter/pointerleave, as WM_POINTERENTER/LEAVE); the pointer is captured on down, so a drag released off the canvas gets
 /// its `.leave` after the `.up`, as do touch and pen. When the app does not drain, the queue (1024) coalesces
 /// superseded pointer moves before it loses anything; see `input_queue.zig`.
@@ -195,7 +195,13 @@ export fn wgz_web_focus(focused: u32) void {
     push(.{ .focus = focused != 0 });
 }
 
-/// Turns text input on or off. While on, committed text (typing, paste, IME results) arrives as `InputEvent.text`,
+/// The composition in progress, whole, as UTF-8 at `ptr[0..len]` with a byte cursor range (both `0xFFFFFFFF` for none). The
+/// shim calls it only when the page started with `preedit: true`; an empty text clears.
+export fn wgz_web_preedit(ptr: [*]const u8, len: usize, cursor_start: u32, cursor_end: u32) void {
+    push(.{ .preedit = input.preeditFromWeb(ptr[0..len], cursor_start, cursor_end) });
+}
+
+/// Turns text input on or off. While on, committed text (typing, paste, IME results) arrives as `InputEvent.text` (the composition before it as `InputEvent.preedit` when the page opted in),
 /// through a hidden `<textarea>` the shim places at `caret` (physical canvas pixels) so the browser's IME popup
 /// appears there; call it again when the caret moves. Turning it on moves keyboard focus to that textarea (key
 /// events keep flowing), turning it off hands focus back to the canvas. A no-op unless the page started the shim with

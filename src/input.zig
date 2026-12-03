@@ -248,6 +248,102 @@ pub const Rect = struct {
     height: f32 = 0,
 };
 
+/// Largest composition text one `Preedit` carries, in UTF-8 bytes. Longer text is cut at a codepoint boundary (the commit
+/// still carries all of it).
+pub const max_preedit_bytes = 256;
+
+/// A byte range into a `Preedit`'s text (`start <= end`); `start == end` is a caret.
+pub const PreeditRange = struct { start: u16, end: u16 };
+
+/// The in-progress IME composition, for a consumer that draws it (`InputEvent.preedit`). The whole composition, not a delta;
+/// an empty one clears it. Held inline so the event stays a plain value in the queue.
+pub const Preedit = struct {
+    /// Bytes of `bytes` in use.
+    len: u16 = 0,
+    bytes: [max_preedit_bytes]u8 = undefined,
+    /// The caret, or the selected clause being converted, as byte offsets into `text()` on codepoint boundaries; null when
+    /// the IME shows none.
+    cursor: ?PreeditRange = null,
+
+    /// The composition as UTF-8. Valid only while this value is alive.
+    pub fn text(self: *const Preedit) []const u8 {
+        return self.bytes[0..self.len];
+    }
+
+    /// True for the event that clears the composition.
+    pub fn isEmpty(self: *const Preedit) bool {
+        return self.len == 0;
+    }
+
+    /// Builds a preedit from UTF-8 text and a byte range. Text is cut at the first invalid sequence or at
+    /// `max_preedit_bytes` on a codepoint boundary; the range is ordered and clamped to what was kept.
+    pub fn fromUtf8(s: []const u8, cursor: ?PreeditRange) Preedit {
+        var p: Preedit = .{};
+        var n: usize = 0;
+        while (n < s.len) {
+            const w = std.unicode.utf8ByteSequenceLength(s[n]) catch break;
+            if (n + w > s.len or n + w > max_preedit_bytes) break;
+            _ = std.unicode.utf8Decode(s[n..][0..w]) catch break;
+            n += w;
+        }
+        @memcpy(p.bytes[0..n], s[0..n]);
+        p.len = @intCast(n);
+        if (cursor) |c| p.cursor = orderedRange(@min(c.start, n), @min(c.end, n));
+        return p;
+    }
+
+    /// Builds a preedit from UTF-16 units (Win32's composition string) and a range of unit indices, converted to byte
+    /// offsets. Lone surrogates become U+FFFD; truncation as in `fromUtf8`.
+    pub fn fromUtf16(units: []const u16, cursor: ?PreeditRange) Preedit {
+        var p: Preedit = .{};
+        var i: usize = 0;
+        var n: usize = 0;
+        var cs: ?usize = null;
+        var ce: ?usize = null;
+        while (true) {
+            if (cursor) |c| {
+                if (i == c.start) cs = n;
+                if (i == c.end) ce = n;
+            }
+            if (i >= units.len) break;
+            const u = units[i];
+            var cp: u21 = u;
+            var step: usize = 1;
+            if (u >= 0xD800 and u <= 0xDBFF and i + 1 < units.len and units[i + 1] >= 0xDC00 and units[i + 1] <= 0xDFFF) {
+                cp = 0x10000 + ((@as(u21, u) - 0xD800) << 10) + (units[i + 1] - 0xDC00);
+                step = 2;
+            } else if (u >= 0xD800 and u <= 0xDFFF) {
+                cp = 0xFFFD;
+            }
+            const w = std.unicode.utf8CodepointSequenceLength(cp) catch unreachable;
+            if (n + w > max_preedit_bytes) break;
+            _ = std.unicode.utf8Encode(cp, p.bytes[n..]) catch unreachable;
+            n += w;
+            i += step;
+        }
+        p.len = @intCast(n);
+        if (cursor != null) p.cursor = orderedRange(cs orelse n, ce orelse n);
+        return p;
+    }
+};
+
+fn orderedRange(a: usize, b: usize) PreeditRange {
+    return .{ .start = @intCast(@min(a, b)), .end = @intCast(@max(a, b)) };
+}
+
+/// The span of the IME clause being converted, from `GCS_COMPATTR` bytes (one per UTF-16 unit of the composition): the first
+/// run of `ATTR_TARGET_CONVERTED` (1) or `ATTR_TARGET_NOTCONVERTED` (5), as unit indices; null when no clause is targeted.
+pub fn imeTargetRange(attrs: []const u8) ?PreeditRange {
+    var start: ?usize = null;
+    for (attrs, 0..) |a, i| {
+        const target = a == 1 or a == 5;
+        if (target and start == null) start = i;
+        if (!target and start != null) return .{ .start = @intCast(start.?), .end = @intCast(i) };
+    }
+    if (start) |s| return .{ .start = @intCast(s), .end = @intCast(attrs.len) };
+    return null;
+}
+
 /// Everything a window backend forwards.
 pub const InputEvent = union(enum) {
     pointer: PointerEvent,
@@ -261,6 +357,12 @@ pub const InputEvent = union(enum) {
     /// The surface gained (true) or lost (false) keyboard focus. Before a `false`, an `up` key event is delivered for every
     /// key still down, so after `focus == false` no key is down.
     focus: bool,
+    /// The in-progress IME composition, delivered only when the consumer opted in (Win32 `ChildOptions.preedit`, web
+    /// `start({ preedit: true })`; with it off the IME draws its own composition and none of these arrive) and only while text
+    /// input is on. Each event is the whole composition; an empty one clears it, and always follows a cancelled composition.
+    /// A commit is preceded by an empty preedit, so by the time its `text` events arrive nothing is composing. The commit
+    /// itself is still `text`.
+    preedit: Preedit,
 };
 
 /// Simultaneous pointer contacts whose transitions (`enter`, `down`, `up`, `cancel`, `leave`) wgz's own queues (`InputQueue`,
@@ -321,6 +423,19 @@ pub const wm = struct {
     pub const killfocus = 0x0008;
     pub const syschar = 0x0106;
     pub const sysdeadchar = 0x0107;
+    pub const ime_startcomposition = 0x010D;
+    pub const ime_endcomposition = 0x010E;
+    pub const ime_composition = 0x010F;
+    pub const ime_setcontext = 0x0281;
+};
+
+/// `WM_IME_COMPOSITION` lParam bits (`GCS_*`) and the `WM_IME_SETCONTEXT` flag that shows the IME's own composition window.
+pub const gcs = struct {
+    pub const compstr = 0x0008;
+    pub const cursorpos = 0x0080;
+    pub const compattr = 0x0010;
+    pub const resultstr = 0x0800;
+    pub const isc_showuicompositionwindow = 0x8000_0000;
 };
 
 /// POINTER_INPUT_TYPE to `PointerKind`.
@@ -494,6 +609,13 @@ pub fn keyFromOrdinal(n: u32) Key {
 pub fn timeFromWeb(t: f64) u32 {
     if (!(t >= 0 and t < 1e15)) return 0;
     return @intFromFloat(@mod(t, 4294967296.0));
+}
+
+/// A `Preedit` from the web shim's UTF-8 composition and byte cursor range; `0xFFFFFFFF` as the start means no cursor.
+pub fn preeditFromWeb(bytes: []const u8, cursor_start: u32, cursor_end: u32) Preedit {
+    if (cursor_start == std.math.maxInt(u32)) return Preedit.fromUtf8(bytes, null);
+    const hi = std.math.maxInt(u16);
+    return Preedit.fromUtf8(bytes, .{ .start = @intCast(@min(cursor_start, hi)), .end = @intCast(@min(cursor_end, hi)) });
 }
 
 /// A `KeyEvent` from the raw values the web shim passes: the `Key` ordinal, the `Mods` bit pattern and a `timeStamp`.
@@ -1007,4 +1129,92 @@ test "HeldKeys tracks presses and releases and drains what is left" {
     try T.expectEqual(@as(?Key, null), h.drain());
     h.press(.a);
     try T.expectEqual(@as(?Key, .a), h.drain());
+}
+
+test "Preedit.fromUtf8 keeps text and cursor, empty clears" {
+    const T = std.testing;
+    const p = Preedit.fromUtf8("にほ", .{ .start = 3, .end = 6 });
+    try T.expectEqualStrings("にほ", p.text());
+    try T.expectEqual(PreeditRange{ .start = 3, .end = 6 }, p.cursor.?);
+    try T.expect(!p.isEmpty());
+    const none = Preedit.fromUtf8("abc", null);
+    try T.expectEqual(@as(?PreeditRange, null), none.cursor);
+    const e = Preedit.fromUtf8("", .{ .start = 4, .end = 9 });
+    try T.expect(e.isEmpty());
+    try T.expectEqual(PreeditRange{ .start = 0, .end = 0 }, e.cursor.?);
+    try T.expect((Preedit{}).isEmpty());
+}
+
+test "Preedit.fromUtf8 clamps and orders the cursor, truncates on a codepoint boundary, stops at invalid UTF-8" {
+    const T = std.testing;
+    const swapped = Preedit.fromUtf8("abcd", .{ .start = 3, .end = 1 });
+    try T.expectEqual(PreeditRange{ .start = 1, .end = 3 }, swapped.cursor.?);
+    const past = Preedit.fromUtf8("abcd", .{ .start = 2, .end = 99 });
+    try T.expectEqual(PreeditRange{ .start = 2, .end = 4 }, past.cursor.?);
+
+    var long: [300]u8 = undefined;
+    for (0..100) |i| @memcpy(long[i * 3 ..][0..3], "\u{3042}");
+    const t = Preedit.fromUtf8(&long, .{ .start = 297, .end = 300 });
+    try T.expectEqual(@as(usize, 255), t.text().len); // 85 whole codepoints, never a split one
+    try T.expect(std.unicode.utf8ValidateSlice(t.text()));
+    try T.expectEqual(PreeditRange{ .start = 255, .end = 255 }, t.cursor.?);
+
+    const bad = Preedit.fromUtf8("ab\xffcd", null);
+    try T.expectEqualStrings("ab", bad.text());
+    const cut = Preedit.fromUtf8("ab\xe3\x81", null); // a truncated sequence
+    try T.expectEqualStrings("ab", cut.text());
+    const overlong = Preedit.fromUtf8("ab\xc0\x80", null); // a well-formed length, an invalid codepoint
+    try T.expectEqualStrings("ab", overlong.text());
+}
+
+test "Preedit.fromUtf16 converts text and maps cursor units to byte offsets" {
+    const T = std.testing;
+    // "a" U+1F600 (a surrogate pair) "に": UTF-16 units 0..4, UTF-8 bytes 1, 4, 3.
+    const units = [_]u16{ 'a', 0xD83D, 0xDE00, 0x306B };
+    const p = Preedit.fromUtf16(&units, .{ .start = 1, .end = 3 });
+    try T.expectEqualStrings("a\u{1F600}に", p.text());
+    try T.expectEqual(PreeditRange{ .start = 1, .end = 5 }, p.cursor.?);
+    const end = Preedit.fromUtf16(&units, .{ .start = 4, .end = 4 });
+    try T.expectEqual(PreeditRange{ .start = 8, .end = 8 }, end.cursor.?);
+    try T.expectEqual(@as(?PreeditRange, null), Preedit.fromUtf16(&units, null).cursor);
+    try T.expect(Preedit.fromUtf16(&.{}, .{ .start = 0, .end = 0 }).isEmpty());
+}
+
+test "Preedit.fromUtf16 replaces lone surrogates and truncates" {
+    const T = std.testing;
+    const lone = [_]u16{ 0xD83D, 'x', 0xDE00 };
+    try T.expectEqualStrings("\u{FFFD}x\u{FFFD}", Preedit.fromUtf16(&lone, null).text());
+    const long: [200]u16 = @splat(0x306B); // 600 bytes
+    const p = Preedit.fromUtf16(&long, .{ .start = 190, .end = 200 });
+    try T.expectEqual(@as(usize, 255), p.text().len);
+    try T.expectEqual(PreeditRange{ .start = 255, .end = 255 }, p.cursor.?);
+}
+
+test "imeTargetRange finds the clause being converted" {
+    const T = std.testing;
+    // ATTR_INPUT 0, ATTR_TARGET_CONVERTED 1, ATTR_CONVERTED 2, ATTR_TARGET_NOTCONVERTED 5.
+    try T.expectEqual(PreeditRange{ .start = 1, .end = 3 }, imeTargetRange(&.{ 2, 1, 1, 2 }).?);
+    try T.expectEqual(PreeditRange{ .start = 0, .end = 2 }, imeTargetRange(&.{ 5, 5, 0 }).?);
+    try T.expectEqual(PreeditRange{ .start = 1, .end = 2 }, imeTargetRange(&.{ 0, 1 }).?);
+    try T.expectEqual(@as(?PreeditRange, null), imeTargetRange(&.{ 0, 0, 0 }));
+    try T.expectEqual(@as(?PreeditRange, null), imeTargetRange(&.{}));
+}
+
+test "preeditFromWeb: a byte cursor, none, and clamping" {
+    const T = std.testing;
+    const p = preeditFromWeb("にほ", 3, 6);
+    try T.expectEqualStrings("にほ", p.text());
+    try T.expectEqual(PreeditRange{ .start = 3, .end = 6 }, p.cursor.?);
+    try T.expectEqual(@as(?PreeditRange, null), preeditFromWeb("a", 0xFFFFFFFF, 0xFFFFFFFF).cursor);
+    try T.expectEqual(PreeditRange{ .start = 1, .end = 1 }, preeditFromWeb("a", 0xFFFF_FFF0, 7).cursor.?);
+    try T.expect(preeditFromWeb("", 0xFFFFFFFF, 0xFFFFFFFF).isEmpty());
+}
+
+test "preedit events travel through the queue in order" {
+    var q: EventQueue(8) = .{};
+    try std.testing.expect(q.push(.{ .preedit = Preedit.fromUtf8("a", null) }));
+    try std.testing.expect(q.push(.{ .preedit = .{} }));
+    const first = q.pop().?;
+    try std.testing.expectEqualStrings("a", first.preedit.text());
+    try std.testing.expect(q.pop().?.preedit.isEmpty());
 }

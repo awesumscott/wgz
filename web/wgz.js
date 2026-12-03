@@ -28,7 +28,8 @@
 //  - Keyboard: the canvas gets a tabindex and keydown/keyup become `wgz_web_key(ordinal, down, repeat, mods, ms)` (physical
 //    `e.code` through KEY_CODES). Committed text comes from a hidden <textarea> next to the canvas, focused only while the
 //    wasm has text input on (`wgz_web_set_text_input` import) and delivered as `wgz_web_text(codepoint)`; focus entering or
-//    leaving the canvas+textarea pair becomes `wgz_web_focus(0|1)`.
+//    leaving the canvas+textarea pair becomes `wgz_web_focus(0|1)`. With `preedit: true` the composition in progress is also
+//    delivered, whole, as `wgz_web_preedit(ptr, len, cursorStart, cursorEnd)` (UTF-8; an empty one clears).
 
 import { names, ids, pointerPhase } from './wgz_enums.js';
 
@@ -986,6 +987,20 @@ export function caretCssRect(rect, client, canvasW, canvasH) {
 }
 
 /**
+ * The cursor range of a composition for `wgz_web_preedit`: the textarea's selection as UTF-8 byte offsets into its value,
+ * which holds only the composition. `U32_MAX` for both means no cursor (the selection is unavailable).
+ * @param {string} value  The textarea's value (UTF-16).
+ * @param {number} selStart  `selectionStart`, in UTF-16 units.
+ * @param {number} selEnd  `selectionEnd`, in UTF-16 units.
+ * @returns {[number, number]}
+ */
+export function preeditCursor(value, selStart, selEnd) {
+	if (typeof selStart !== 'number' || typeof selEnd !== 'number' || Number.isNaN(selStart) || Number.isNaN(selEnd)) return [U32_MAX, U32_MAX];
+	const at = (i) => enc.encode(value.slice(0, Math.min(value.length, Math.max(0, i)))).length;
+	return [at(selStart), at(selEnd)];
+}
+
+/**
  * One step of the focus tracker for the canvas + textarea pair: `focusin` on either gains focus, `focusout` loses it
  * unless focus is moving to the other half of the pair, so `focus` events fire once per real change.
  * @param {boolean} focused  Current state.
@@ -1007,9 +1022,12 @@ const TEXTAREA_STYLE = 'position:fixed;left:-9999px;top:0;width:1px;height:1px;m
  * input is on, then at the caret box so the browser's IME popup appears there. Created next to the canvas.
  * @param {HTMLCanvasElement} canvas
  * @param {(cp:number)=>void} sendText  Called once per committed codepoint.
+ * @param {((text:string, cursorStart:number, cursorEnd:number)=>void)|null} [sendPreedit]  The consumer's opt-in to the
+ *   composition in progress: called with its whole text and cursor range on every update, and with `''` (cursor `U32_MAX`)
+ *   when it ends or is cancelled, always before the commit's text. Null: composition delivers nothing.
  * @returns {{el:HTMLTextAreaElement, set(enabled:boolean, rect:{x:number,y:number,width:number,height:number}):void, isOn():boolean, destroy():void}}
  */
-function makeTextInput(canvas, sendText) {
+export function makeTextInput(canvas, sendText, sendPreedit = null) {
 	const doc = canvas.ownerDocument;
 	const ta = doc.createElement('textarea');
 	ta.setAttribute('style', TEXTAREA_STYLE);
@@ -1029,8 +1047,27 @@ function makeTextInput(canvas, sendText) {
 	// Plain typing, paste and dead keys land in `input`; IME results arrive with compositionend (and, in Chromium, an
 	// `input` with isComposing true just before it, which is ignored here). Each commit clears the textarea, so a browser
 	// that fires both after the composition ends cannot deliver the text twice.
-	const onInput = (e) => { if (!e.isComposing) commit(); };
-	const onCompEnd = () => commit();
+	// With the preedit opt-in, each `input` of a composition (the textarea then holds only the composition) is reported
+	// whole; the end clears it before the commit.
+	let composing = false;
+	const reportPreedit = () => {
+		const v = ta.value;
+		composing = v !== '';
+		sendPreedit(v, ...(composing ? preeditCursor(v, ta.selectionStart, ta.selectionEnd) : [U32_MAX, U32_MAX]));
+	};
+	const clearPreedit = () => {
+		if (!composing) return;
+		composing = false;
+		sendPreedit('', U32_MAX, U32_MAX);
+	};
+	const onInput = (e) => {
+		if (!e.isComposing) commit();
+		else if (sendPreedit && on) reportPreedit();
+	};
+	const onCompEnd = () => {
+		if (sendPreedit) clearPreedit();
+		commit();
+	};
 	ta.addEventListener('input', onInput);
 	ta.addEventListener('compositionend', onCompEnd);
 	return {
@@ -1046,6 +1083,7 @@ function makeTextInput(canvas, sendText) {
 				ta.style.height = css.height + 'px';
 				if (doc.activeElement !== ta) ta.focus({ preventScroll: true });
 			} else {
+				if (sendPreedit) clearPreedit();
 				ta.value = '';
 				ta.style.left = '-9999px';
 				if (doc.activeElement === ta) canvas.focus({ preventScroll: true });
@@ -1145,6 +1183,7 @@ export function createFrameScheduler(o) {
  * @param {(ms:number)=>void} [o.onFrame]  Called right after each `wgz_web_frame` on the same requestAnimationFrame (one loop for the app's JS-side pumps).
  * @param {object} [o.requiredLimits]
  * @param {(ctx:{memory():WebAssembly.Memory, instance():WebAssembly.Instance})=>Object<string,Function>} [o.imports]  The app's own wasm imports, merged into the "env" module and called once before instantiation. `ctx.memory()` / `ctx.instance()` work inside the returned functions (including during the app's `init`) but throw before instantiation. A name that collides with a wgz import, or a non-function value, makes `start` throw before instantiating.
+ * @param {boolean} [o.preedit]  Opt in (needs `keyboard`) to the IME composition in progress as `InputEvent.preedit`, for an app that draws it: the whole composition text and cursor range on every update, an empty one when it ends or is cancelled, before the commit's `text`. Default false: no `preedit` events. The browser's own candidate popup still shows; the textarea is invisible either way.
  * @param {boolean} [o.keyboard]  Opt in to keyboard handling (default false, so a page or UI framework that owns the keyboard keeps it): gives the canvas a tabindex, forwards keys, text (through a hidden textarea) and focus to the wasm, and cancels default actions of keys the page would act on. Without it none of that exists and `web.setTextInput` does nothing.
  * @param {boolean} [o.manualFrames]  No requestAnimationFrame loop: the host calls the wasm's own step export instead (tests, tooling); size changes are not applied, and `wake()` does nothing.
  * The loop is idle-gated when the app's frame returns a `TickResult` (see `web.exportApp`): after an idle answer rAF is re-armed by queued input, a canvas resize or devicePixelRatio change, the wasm's `web.wake()`, or the returned `wake()` (for app-side imports, e.g. a fetch that finished). Any number of wakes before the next frame schedule one.
@@ -1188,7 +1227,13 @@ export async function start(o) {
 	let ta = null;
 	if (keyboard) {
 		if (ownTabindex) { canvas.tabIndex = 0; canvas.style.outline = 'none'; }
-		h.textInput = makeTextInput(canvas, (cp) => { wx.wgz_web_text(cp); h.wake(); });
+		const sendPreedit = !o.preedit ? null : (text, cs, ce) => {
+			const [p, n] = h.alloc(text);
+			wx.wgz_web_preedit(p, n, cs, ce);
+			h.free(p);
+			h.wake();
+		};
+		h.textInput = makeTextInput(canvas, (cp) => { wx.wgz_web_text(cp); h.wake(); }, sendPreedit);
 		ta = h.textInput.el;
 	}
 
