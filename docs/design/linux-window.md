@@ -92,6 +92,13 @@ No xkbcommon: X11 does not need it, and Wayland needs only a reader for one regu
   - Mouse: id `input.legacy_mouse_id`. Touch: one id per XI2 touch id, kind `touch`, with `enter` before `down` and `leave` after `up` as on Win32 and the web. Pen: the device with a pressure valuator, `pressure` from it.
   - Wheel: scroll valuators, delta / increment in notches (fractional for touchpads), Win32 sign; the emulated button 4 to 7 events are dropped for such a device and are one notch each for a device without scroll classes (XTEST's).
   - Buttons 8 and 9 are `x1` and `x2`. The implicit grab of a button press keeps a drag delivered outside the window; `enter`/`leave` come from `XI_Enter`/`XI_Leave`, grab modes ignored.
+- X3 as built (`x11_xi2.zig`):
+  - `ChildWindow.create` fails with `MissingExtension` when the server has no XInput extension or one older than 2.2. It selects, for the master devices, motion, buttons, enter, leave, touch and `DeviceChanged` on its window, and `HierarchyChanged` on the root, then reads `XIQueryDevice` (again on either change event) for each source device's class: touch (direct), dependent touch (a touchpad's contacts, not pointer input), pen (a valuator labelled `Abs Pressure`) or mouse, and its scroll axes.
+  - Scroll valuators are absolute counters: the delta from the axis's last value (its class's value at the start), over the increment, is the notch count. A scroll-only motion is a `wheel` and no `move`. Button events flagged `XIPointerEmulated` and the pointer events of touch devices are dropped; buttons 4 to 7 without the flag are one notch a press.
+  - Button 1 to 3, 8 and 9 are `primary`, `middle`, `secondary`, `x1`, `x2`; `down` on the first and `up` on the last. A `Leave` that arrives while a button is down is held until the `up`, and a `Leave` the server sends again at the ungrab is dropped, so a drag released outside is `up` then one `leave`. Crossings with detail Virtual or NonlinearVirtual are ignored.
+  - Touch ids are the XI2 touch ids; `enter` and `down` come from `TouchBegin`, `up` and `leave` from `TouchEnd`. XI2 has no cancel for a selecting client, so none is produced. Pen ids are `0x4000_0000 | source device`.
+  - A `GenericEvent` reaches `Conn.nextEvent` as `Event.generic` with a copy of the whole packet, valid until the next `nextEvent`.
+  - Tests: the touch and scroll events are assembled to the protocol's layout by the test (this box has no touch device and `/dev/uinput` is root-only, so nothing could be recorded); the mouse and wheel run against Xvfb through XTEST, the old-server cases against a fake server.
 - Wayland: `wl_pointer` (frames, `axis_value120` for notches, `axis` for touchpads), `wl_touch` ids, and tablet-v2 for pens when a consumer needs one. The client must set the cursor: `cursor-shape-v1` when offered, else the theme's Xcursor file read in Zig into a `wl_shm` buffer.
 
 ### Metrics, DPI, resize
@@ -110,7 +117,7 @@ No xkbcommon: X11 does not need it, and Wayland needs only a reader for one regu
 
 ```zig
 pub const Backend = enum { auto, x11, wayland };
-pub const Error = error{ NoDisplay, ConnectFailed, AuthFailed, MissingExtension, CreateWindowFailed }; // MissingExtension arrives with X3
+pub const Error = error{ NoDisplay, ConnectFailed, AuthFailed, MissingExtension, CreateWindowFailed };
 pub const MetricsHook = *const fn (ctx: ?*anyopaque, m: input.Metrics) void;
 pub const DamageHook = *const fn (ctx: ?*anyopaque) void;
 pub const ChildOptions = struct { x: i32 = 0, y: i32 = 0, width: u32 = 1, height: u32 = 1, keyboard: bool = false, preedit: bool = false }; // as Win32's, less mouse_in_pointer; keyboard arrives with X4, preedit with X6

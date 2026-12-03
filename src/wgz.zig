@@ -79,6 +79,7 @@ test {
         _ = @import("linux/x11_tests.zig");
         _ = @import("linux/window_tests.zig");
         _ = @import("linux/frame_loop_tests.zig");
+        _ = @import("linux/x11_xi2_tests.zig");
     }
     if (builtin.target.os.tag == .windows) {
         _ = @import("surface_win32_tests.zig");

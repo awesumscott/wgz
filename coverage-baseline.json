@@ -1,10 +1,10 @@
 {
 	"coverage": {
-		"percent": 99.55,
-		"covered": 18030,
-		"total": 18111,
+		"percent": 99.58,
+		"covered": 19241,
+		"total": 19323,
 		"tests": {
-			"passed": 1493,
+			"passed": 1808,
 			"skipped": 45,
 			"failed": 0
 		},
@@ -18,6 +18,10 @@
 			"headless.zig": 100.0,
 			"input.zig": 100.0,
 			"input_queue.zig": 100.0,
+			"linux/window.zig": 100.0,
+			"linux/x11.zig": 99.82,
+			"linux/x11_xi2.zig": 100.0,
+			"linux/xvfb.zig": 100.0,
 			"origin.zig": 100.0,
 			"png.zig": 100.0,
 			"port/adapter.zig": 100.0,
