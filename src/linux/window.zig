@@ -9,6 +9,9 @@ const std = @import("std");
 const linux = std.os.linux;
 const input = @import("../input.zig");
 const x11 = @import("x11.zig");
+const xcb = @import("xcb.zig");
+const gpu = @import("../gpu.zig");
+const surface = @import("../surface.zig");
 
 /// Which windowing system a `HostWindow` uses.
 pub const Backend = enum {
@@ -98,6 +101,10 @@ pub const ChildWindow = struct {
     damage_ctx: ?*anyopaque = null,
     /// The connection was lost or the window destroyed.
     closed: bool = false,
+    /// The display name the surface's own connection opens (a copy; null reads `DISPLAY`).
+    display: ?[:0]u8 = null,
+    /// The connection made for Vulkan by `createSurface`.
+    surface_conn: ?xcb.Connection = null,
 
     /// Creates the child inside `parent` and shows it.
     pub fn create(alloc: std.mem.Allocator, parent: Parent, opts: ChildOptions) (Error || std.mem.Allocator.Error)!*ChildWindow {
@@ -107,13 +114,17 @@ pub const ChildWindow = struct {
         var parent_id: u32 = undefined;
         var conn: *x11.Conn = undefined;
         var owns = false;
+        var display: ?[:0]u8 = null;
+        errdefer if (display) |d| alloc.free(d);
         switch (parent) {
             .host => |h| {
                 host = h;
                 conn = &h.conn;
                 parent_id = h.window;
+                if (h.display) |d| display = try alloc.dupeSentinel(u8, d, 0);
             },
             .x11 => |p| {
+                if (p.display) |d| display = try alloc.dupeSentinel(u8, d, 0);
                 conn = try alloc.create(x11.Conn);
                 errdefer alloc.destroy(conn);
                 conn.* = x11.Conn.connect(alloc, .{ .display = p.display }) catch |e| return mapConnectError(e);
@@ -131,6 +142,7 @@ pub const ChildWindow = struct {
             .owns_conn = owns,
             .window = conn.allocId() catch |e| return creationFailed(e),
             .host = host,
+            .display = display,
             .width_ = .init(opts.width),
             .height_ = .init(opts.height),
             .scale_bits = .init(@bitCast(@as(f32, 1.0))),
@@ -170,11 +182,24 @@ pub const ChildWindow = struct {
         if (self.host) |h| if (h.child == self) {
             h.child = null;
         };
+        if (self.surface_conn) |*b| b.close();
+        if (self.display) |d| self.alloc.free(d);
         if (self.owns_conn) {
             self.conn.deinit();
             self.alloc.destroy(self.conn);
         }
         self.alloc.destroy(self);
+    }
+
+    /// Makes the Vulkan surface of this window. The driver presents through a second connection to the server that this child
+    /// opens with `libxcb.so.1`, `dlopen`ed (`CreateFailed` without it, or when the server cannot be reached); the window
+    /// already exists on the server, `create` having waited for it. Window thread. Release the surface before `destroy`; the
+    /// connection lives as long as the child, and a second call reuses it.
+    pub fn createSurface(self: *ChildWindow, instance: gpu.Instance) gpu.Error!surface.Surface {
+        if (self.surface_conn == null) {
+            self.surface_conn = xcb.Connection.open(if (self.display) |d| d.ptr else null) catch return error.CreateFailed;
+        }
+        return surface.Surface.fromXcbWindow(instance, self.surface_conn.?.conn, self.window);
     }
 
     /// Sets the hook called (on the window thread) on size and scale changes. Set it right after `create`, on the window thread.
@@ -214,6 +239,7 @@ pub const ChildWindow = struct {
         self.conn.flush() catch {
             self.closed = true;
         };
+        if (self.surface_conn) |*b| b.drain();
         return !self.closed;
     }
 
@@ -292,6 +318,8 @@ pub const HostWindow = struct {
     height: u32,
     /// Written by `wake`, polled by `wait`.
     wake_fd: i32,
+    /// `DISPLAY` as it was when the window was made (a copy), for the children's own connections.
+    display: ?[:0]u8 = null,
 
     /// Creates a top-level window with a client area of `width` x `height` physical pixels, on `DISPLAY`. `backend` `.auto`
     /// and `.x11` use X11.
@@ -306,6 +334,11 @@ pub const HostWindow = struct {
         errdefer _ = linux.close(@intCast(efd));
         const conn = &self.conn;
         self.alloc = alloc;
+        self.display = null;
+        if (std.c.getenv("DISPLAY")) |d| if (d[0] != 0) {
+            self.display = try alloc.dupeSentinel(u8, std.mem.span(d), 0);
+        };
+        errdefer if (self.display) |d| alloc.free(d);
         self.child = null;
         self.closed = false;
         self.width = width;
@@ -354,6 +387,7 @@ pub const HostWindow = struct {
         }
         self.conn.deinit();
         _ = linux.close(self.wake_fd);
+        if (self.display) |d| self.alloc.free(d);
         self.alloc.destroy(self);
     }
 
@@ -446,6 +480,7 @@ pub const HostWindow = struct {
         self.conn.flush() catch {
             self.closed = true;
         };
+        if (self.child) |ch| if (ch.surface_conn) |*b| b.drain();
         return !self.closed;
     }
 

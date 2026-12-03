@@ -170,6 +170,12 @@ test "single-window requests are two words" {
     }
 }
 
+test "GetImage asks for every plane of a rectangle in ZPixmap format" {
+    const bytes = try encoded(x11.req.getImage, .{ @as(u32, 0x01020304), @as(i16, -2), @as(i16, 3), @as(u16, 40), @as(u16, 30) });
+    defer T.allocator.free(bytes);
+    try T.expectEqualSlices(u8, &.{ 73, 2, 5, 0, 4, 3, 2, 1, 0xfe, 0xff, 3, 0, 40, 0, 30, 0, 0xff, 0xff, 0xff, 0xff }, bytes);
+}
+
 test "ConfigureWindow lists the chosen fields in bit order" {
     const bytes = try encoded(x11.req.configureWindow, .{ @as(u32, 9), x11.Configure{ .x = -1, .width = 10, .height = 20 } });
     defer T.allocator.free(bytes);
