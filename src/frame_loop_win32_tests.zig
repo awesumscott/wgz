@@ -278,3 +278,79 @@ test "frame loop: a frame the tick asked for is retried until presented after a 
     sync.sleepMs(200);
     try std.testing.expectEqual(@as(u64, 3), loop.frameCount());
 }
+
+const Problems = struct { outdated: usize = 0, lost: usize = 0 };
+
+/// The surface problems the loop has reported since the last call, counted per status.
+fn surfaceProblems(loop: *frame_loop.FrameLoop) Problems {
+    var out: Problems = .{};
+    while (loop.pollEvent()) |ev| switch (ev) {
+        .surface_problem => |s| switch (s) {
+            .outdated => out.outdated += 1,
+            .lost => out.lost += 1,
+            else => {},
+        },
+        else => {},
+    };
+    return out;
+}
+
+test "frame loop: driver acquire and present faults reconfigure the surface and the owed frame is still presented (port only)" {
+    if (gpu.impl != .port) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const host = try win32.HostWindow.create(alloc, std.unicode.utf8ToUtf16LeStringLiteral("wgz driver fault test"), 320, 200, false);
+    defer host.destroy();
+    const child = try win32.ChildWindow.create(alloc, host.hwnd, .{ .width = 320, .height = 200 });
+    defer child.destroy();
+    host.attach(child);
+
+    var loop: frame_loop.FrameLoop = .{};
+    var hook: Hook = .{ .loop = &loop };
+    child.setMetricsHook(Hook.onMetrics, &hook);
+    const instance = try gpu.Instance.init();
+    defer instance.deinit();
+    const surf = try child.createSurface(instance);
+    defer surf.deinit();
+    const adapter = try instance.requestAdapter(.{ .backend_type = gpu.default_backend });
+    defer adapter.deinit();
+    const device = try adapter.requestDevice(instance, .{ .on_error = frame_loop.FrameLoop.gpuErrorCallback, .on_error_ctx = &loop });
+    defer device.deinit();
+    const fmt = surf.preferredFormat(adapter) orelse return error.NoFormat;
+
+    var gate: DirtyGate = .{};
+    loop.init(.{ .surface = surf, .device = device, .format = fmt, .metrics = child.metrics(), .on_frame = DirtyGate.frame, .on_tick = DirtyGate.tick, .userdata = &gate, .input = &child.input, .idle_ms = 60_000 });
+    try loop.start();
+    defer loop.stop();
+    defer gpu.fault.reset();
+    try std.testing.expect(waitFrames(&loop, 1, 10_000));
+    sync.sleepMs(100);
+    _ = surfaceProblems(&loop);
+
+    // The driver says the swapchain is out of date, then that the surface is lost: each time the loop reconfigures and retries.
+    for ([_]gpu.fault.AcquireFailure{ .out_of_date, .surface_lost }, 2..) |how, n| {
+        gpu.fault.reset();
+        gpu.fault.failVk(.{ .acquire = how }, 0);
+        gate.dirty.store(true, .release);
+        loop.wake();
+        try std.testing.expect(waitFrames(&loop, n, 10_000));
+        try std.testing.expect(gpu.fault.vkInjected());
+        const seen = surfaceProblems(&loop);
+        try std.testing.expectEqual(@as(usize, @intFromBool(how == .out_of_date)), seen.outdated);
+        try std.testing.expectEqual(@as(usize, @intFromBool(how == .surface_lost)), seen.lost);
+    }
+
+    // The present is rejected as out of date: that frame is gone, and the next one is acquired after a reconfigure.
+    gpu.fault.reset();
+    gpu.fault.failVk(.present, 0);
+    gate.dirty.store(true, .release);
+    loop.wake();
+    try std.testing.expect(waitFrames(&loop, 4, 10_000));
+    try std.testing.expect(gpu.fault.vkInjected());
+    gate.dirty.store(true, .release);
+    loop.wake();
+    try std.testing.expect(waitFrames(&loop, 5, 10_000));
+    try std.testing.expectEqual(@as(usize, 1), surfaceProblems(&loop).outdated);
+
+    sync.sleepMs(200);
+    try std.testing.expectEqual(@as(u64, 5), loop.frameCount());
+}

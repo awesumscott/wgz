@@ -1,9 +1,11 @@
-//! Tests of the GPU creation fault seam and of the wgz cleanup it reaches.
+//! Tests of the GPU creation fault seam and of the wgz cleanup it reaches, and (port builds only) of the faults the Zig port raises
+//! inside itself: failed Vulkan calls, a hung submission, failed host allocations.
 const std = @import("std");
 const builtin = @import("builtin");
 const gpu = @import("gpu.zig");
 const GpuTimer = @import("gpu_timer.zig").GpuTimer;
 const Headless = @import("headless.zig");
+const sync = @import("sync.zig");
 const wgz_shaders = @import("wgz_shaders");
 const fault = gpu.fault;
 const t = std.testing;
@@ -352,4 +354,164 @@ test "fault: releasing the instance while a timed-out request is still queued co
     defer j.deinit();
     const a = try j.requestAdapter(.{ .force_fallback_adapter = builtin.target.os.tag == .linux });
     a.deinit();
+}
+
+// ---------------------------------------------------------------- faults raised inside the Zig port
+
+fn portOnly() !void {
+    if (gpu.impl != .port) return error.SkipZigTest;
+}
+
+const Made = enum { buffer, texture, view };
+
+/// Creates one `what` with the fault armed (a view's texture is made before). A memory fault needs a creation that allocates
+/// memory of its own, which a dedicated allocation (8 MiB and up) always does.
+fn makeOne(h: *Headless, what: Made, vk_fault: fault.VkFault, armed: bool) !void {
+    const d = h.device;
+    const big = vk_fault == .allocate_memory;
+    if (what == .view) {
+        const tex = try d.createTexture(.{ .size = .{ .width = 4, .height = 4 }, .format = .rgba8_unorm, .usage = .{ .texture_binding = true } });
+        defer tex.deinit();
+        if (armed) fault.failVk(vk_fault, 0);
+        const view = try tex.createView(.{});
+        view.deinit();
+        return;
+    }
+    if (armed) fault.failVk(vk_fault, 0);
+    if (what == .buffer) {
+        const b = try d.createBuffer(.{ .size = if (big) 8 << 20 else 256, .usage = .{ .copy_dst = true } });
+        b.deinit();
+    } else {
+        const tex = try d.createTexture(.{ .size = if (big) .{ .width = 2048, .height = 1024 } else .{ .width = 4, .height = 4 }, .format = .rgba8_unorm, .usage = .{ .copy_dst = true } });
+        tex.deinit();
+    }
+}
+
+test "fault: each failVk creation fault makes an invalid object with an out_of_memory error, and the next creation succeeds" {
+    try portOnly();
+    fault.reset();
+    defer fault.reset();
+    var h: Headless = undefined;
+    try h.init(.{});
+    defer h.deinit();
+    const Case = struct { fault: fault.VkFault, what: Made };
+    const cases = [_]Case{
+        .{ .fault = .create_object, .what = .buffer },
+        .{ .fault = .create_object, .what = .texture },
+        .{ .fault = .create_object, .what = .view },
+        .{ .fault = .allocate_memory, .what = .buffer },
+        .{ .fault = .allocate_memory, .what = .texture },
+    };
+    for (cases) |case| {
+        for ([_]bool{ true, false }) |armed| {
+            fault.reset();
+            const before = h.error_count;
+            try makeOne(&h, case.what, case.fault, armed);
+            try t.expectEqual(armed, fault.vkInjected());
+            try t.expectEqual(before + @intFromBool(armed), h.error_count);
+            if (armed) try t.expectEqual(gpu.ErrorType.out_of_memory, h.last_error_type);
+        }
+    }
+    try t.expectEqual(@as(usize, 0), h.lost_count);
+}
+
+const MapRecord = struct {
+    calls: usize = 0,
+    status: gpu.MapStatus = .success,
+    fn on(status: gpu.MapStatus, ctx: ?*anyopaque) void {
+        const self: *MapRecord = @ptrCast(@alignCast(ctx.?));
+        self.calls += 1;
+        self.status = status;
+    }
+};
+
+test "fault: a device lost at submit aborts the pending map, reports the loss once and silences later calls" {
+    try portOnly();
+    fault.reset();
+    defer fault.reset();
+    var h: Headless = undefined;
+    try h.init(.{});
+    defer h.deinit();
+    const b = try h.device.createBuffer(.{ .size = 16, .usage = .{ .map_read = true, .copy_dst = true } });
+    defer b.deinit();
+    const other = try h.device.createBuffer(.{ .size = 16, .usage = .{ .copy_src = true, .copy_dst = true } });
+    defer other.deinit();
+    var rec: MapRecord = .{};
+    fault.failVk(.queue_submit, 0);
+    h.queue.writeBuffer(b, 0, &@as([16]u8, @splat(3)));
+    b.mapAsync(.{ .read = true }, 0, 16, MapRecord.on, &rec); // waits for the write, so it submits it first, which fails
+    try t.expect(fault.vkInjected());
+    _ = h.device.poll(true);
+    try t.expectEqual(@as(usize, 1), rec.calls);
+    try t.expectEqual(gpu.MapStatus.aborted, rec.status);
+    try t.expectEqual(@as(usize, 1), h.lost_count);
+    try t.expectEqual(gpu.LostReason.unknown, h.lost_reason.?);
+    try t.expect(std.mem.indexOf(u8, h.lostMessage(), "DeviceLost") != null);
+
+    // A lost device takes calls silently and does nothing.
+    fault.reset();
+    const errors = h.error_count;
+    const later = try h.device.createBuffer(.{ .size = 16, .usage = .{ .copy_dst = true } });
+    later.deinit();
+    h.queue.writeBuffer(other, 0, &@as([16]u8, @splat(4)));
+    const enc = try h.device.createCommandEncoder(null);
+    defer enc.deinit();
+    enc.copyBufferToBuffer(other, 0, b, 0, 16);
+    const cb = try enc.finish();
+    defer cb.deinit();
+    h.queue.submit(&.{cb});
+    try t.expect(h.device.poll(true));
+    try t.expectError(error.MapFailed, b.mapBlocking(h.device, .{ .read = true }, 0, 16));
+    try t.expectEqual(errors, h.error_count);
+    try t.expectEqual(@as(usize, 1), h.lost_count);
+}
+
+test "fault: a hung submission makes poll(true) return within the lowered timeout with the device lost" {
+    try portOnly();
+    fault.reset();
+    defer fault.reset();
+    var h: Headless = undefined;
+    try h.init(.{});
+    defer h.deinit();
+    const b = try h.device.createBuffer(.{ .size = 16, .usage = .{ .copy_dst = true } });
+    defer b.deinit();
+    fault.hangTimeoutMs(100);
+    fault.hangAfterSubmit(0);
+    h.queue.writeBuffer(b, 0, &@as([16]u8, @splat(5)));
+    const t0 = sync.nowNs();
+    try t.expect(h.device.poll(true)); // lost: nothing left that can finish
+    const ms = @divTrunc(sync.nowNs() - t0, std.time.ns_per_ms);
+    try t.expect(ms >= 90 and ms < 5_000);
+    try t.expectEqual(@as(usize, 1), h.lost_count);
+    try t.expectEqual(gpu.LostReason.unknown, h.lost_reason.?);
+    try t.expect(std.mem.indexOf(u8, h.lostMessage(), "hung") != null);
+}
+
+/// `Headless.init` and a `readBuffer`, released again; any step may fail.
+fn initAndRead() !void {
+    var h: Headless = undefined;
+    try h.init(.{});
+    defer h.deinit();
+    const src = try h.device.createBuffer(.{ .size = 16, .usage = .{ .copy_src = true, .copy_dst = true } });
+    defer src.deinit();
+    h.queue.writeBuffer(src, 0, &[_]u8{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 });
+    const got = try h.readBuffer(t.allocator, src, 16);
+    defer t.allocator.free(got);
+    if (!fault.hostAllocInjected()) try t.expectEqual(@as(u8, 16), got[15]);
+}
+
+test "fault: a host-allocation failure anywhere in Headless.init and readBuffer leaks nothing" {
+    try portOnly();
+    fault.reset();
+    defer fault.reset();
+    const live = fault.live();
+    var k: u64 = 0;
+    while (true) : (k += 1) {
+        fault.reset();
+        fault.failHostAlloc(k);
+        initAndRead() catch {}; // a leak panics in the port's leak check when the instance goes
+        try t.expectEqual(live, fault.live());
+        if (!fault.hostAllocInjected()) break;
+    }
+    try t.expect(k > 20);
 }
