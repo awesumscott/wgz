@@ -285,7 +285,7 @@ Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled in prism 
 
   </details>
 
-- [ ] `01M8XMYCE` InputEvent.preedit: the in-progress composition (text, cursor range) on every backend, for consumers that draw it #design (docs/design/linux-window.md)
+- [s] `01M8XMYCE` InputEvent.preedit: the in-progress composition (text, cursor range) on every backend, for consumers that draw it #design (docs/design/linux-window.md)
 
   <details><summary>Owner ruling 2026-12-03 (linux-window.md ruling 3): Wayland's…</summary>
 
