@@ -12,3 +12,5 @@
 {"op":"in","task":"01M8WWA6NB1ZJ7JRDF1ZCWKSVW","arc":"01M646JE8H092E8H0CR0B06EG0","seq":0,"ts":1796265548469}
 {"op":"setState","id":"01M8WWA6NB1ZJ7JRDF1ZCWKSVW","state":"submitted","ts":1796279595641}
 {"op":"setState","id":"01M8WWA6NB1ZJ7JRDF1ZCWKSVW","state":"done","ts":1796279687506}
+{"op":"add","id":"01M8XE203ZVSG533SWW683K46F","title":"Bump translate_c to the zig-0.17.x head (2.0.2, cfac21f3; wgz pins 02ff0c52)","body":"wgz pins translate_c's zig-0.17.x branch at 02ff0c52; the branch head is now cfac21f3 (2.0.2, 2026-10-15). It builds and passes on Zig 0.17.1 as is. Review the upstream changes between the two commits, update the url/hash in build.zig.zon, and run the full gate (test, check-style, test-windows, port mode, coverage).","tags":["tooling"],"short":"01M8XE203","ts":1796284153983}
+{"op":"in","task":"01M8XE203ZVSG533SWW683K46F","arc":"01M646JE8H092E8H0CR0B06EG0","seq":0,"ts":1796284153987}

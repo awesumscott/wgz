@@ -18,7 +18,14 @@ Standing category: build-side scripts, checks and dev steps that serve wgz's own
 </details>
 
 
-*(no open members under this arc)*
+- [ ] `01M8XE203` Bump translate_c to the zig-0.17.x head (2.0.2, cfac21f3; wgz pins 02ff0c52) #tooling
+
+  <details><summary>wgz pins translate_c's zig-0.17.x branch at 02ff0c52; the branch head…</summary>
+
+  wgz pins translate_c's zig-0.17.x branch at 02ff0c52; the branch head is now cfac21f3 (2.0.2, 2026-10-15). It builds and passes on Zig 0.17.1 as is. Review the upstream changes between the two commits, update the url/hash in build.zig.zon, and run the full gate (test, check-style, test-windows, port mode, coverage).
+
+  </details>
+
 
 ## A2 support  (01M647Q7Y)
 
