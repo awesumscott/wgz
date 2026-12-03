@@ -13,13 +13,24 @@ const Device = @import("device.zig").Device;
 const Allocator = std.mem.Allocator;
 const vc = vk.c;
 
-/// The `VkPhysicalDeviceFeatures` the port requires, plus the optional one it enables when present.
+/// The features the port requires, plus the optional ones it enables when present. `robustImageAccess`,
+/// `shaderDemoteToHelperInvocation` and `shaderZeroInitializeWorkgroupMemory` are not here: Vulkan 1.3 requires them, so the device
+/// enables them without asking.
 pub const Features = struct {
     independent_blend: bool = false,
     fragment_stores_and_atomics: bool = false,
     full_draw_index_uint32: bool = false,
     depth_bias_clamp: bool = false,
+    robust_buffer_access: bool = false,
+    /// `VkPhysicalDeviceVulkan12Features.uniformBufferStandardLayout`.
+    uniform_buffer_standard_layout: bool = false,
     sampler_anisotropy: bool = false,
+    /// Needed by a module with a storage texture of a format outside the base set (`spirv-emitter.md`, "Capabilities").
+    shader_storage_image_extended_formats: bool = false,
+    /// Needed by a module that writes a `bgra8unorm` storage texture.
+    shader_storage_image_write_without_format: bool = false,
+    /// Needed by a module with `sample_index` or `sample` interpolation.
+    sample_rate_shading: bool = false,
 };
 
 /// Everything the port reads from a physical device. Real devices fill it with `describe`; tests build it by hand.
@@ -38,7 +49,12 @@ pub const Description = struct {
         .fragment_stores_and_atomics = true,
         .full_draw_index_uint32 = true,
         .depth_bias_clamp = true,
+        .robust_buffer_access = true,
+        .uniform_buffer_standard_layout = true,
         .sampler_anisotropy = true,
+        .shader_storage_image_extended_formats = true,
+        .shader_storage_image_write_without_format = true,
+        .sample_rate_shading = true,
     },
     limits: vc.VkPhysicalDeviceLimits = typicalLimits(),
     /// The memory types and heaps.
@@ -87,14 +103,20 @@ pub fn describe(gpa: Allocator, fns: *const vk.InstanceFns, physical: vc.VkPhysi
     fns.vkGetPhysicalDeviceMemoryProperties.?(physical, &d.memory);
     d.format_props = format.Props.query(fns, physical);
 
-    var feats: vc.VkPhysicalDeviceFeatures2 = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+    var v12: vc.VkPhysicalDeviceVulkan12Features = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
+    var feats: vc.VkPhysicalDeviceFeatures2 = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &v12 };
     fns.vkGetPhysicalDeviceFeatures2.?(physical, &feats);
     d.features = .{
         .independent_blend = feats.features.independentBlend != 0,
         .fragment_stores_and_atomics = feats.features.fragmentStoresAndAtomics != 0,
         .full_draw_index_uint32 = feats.features.fullDrawIndexUint32 != 0,
         .depth_bias_clamp = feats.features.depthBiasClamp != 0,
+        .robust_buffer_access = feats.features.robustBufferAccess != 0,
+        .uniform_buffer_standard_layout = v12.uniformBufferStandardLayout != 0,
         .sampler_anisotropy = feats.features.samplerAnisotropy != 0,
+        .shader_storage_image_extended_formats = feats.features.shaderStorageImageExtendedFormats != 0,
+        .shader_storage_image_write_without_format = feats.features.shaderStorageImageWriteWithoutFormat != 0,
+        .sample_rate_shading = feats.features.sampleRateShading != 0,
     };
 
     var family_count: u32 = 0;
@@ -134,7 +156,8 @@ pub fn accepts(d: *const Description) bool {
 pub fn meetsRequirements(d: *const Description) bool {
     return d.api_version >= vk.required_version and d.queue_family != null and
         d.features.independent_blend and d.features.fragment_stores_and_atomics and
-        d.features.full_draw_index_uint32 and d.features.depth_bias_clamp;
+        d.features.full_draw_index_uint32 and d.features.depth_bias_clamp and
+        d.features.robust_buffer_access and d.features.uniform_buffer_standard_layout;
 }
 
 /// The first device in `descs` that is acceptable but for its limits, with the limit it falls short on; the reason to give when
@@ -505,7 +528,7 @@ fn testDesc(name: []const u8, device_type: vc.VkPhysicalDeviceType) Description 
     return d;
 }
 
-test "a device is accepted with Vulkan 1.3, a graphics and compute queue and the four features" {
+test "a device is accepted with Vulkan 1.3, a graphics and compute queue and the six features" {
     var d = testDesc("a", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
     try testing.expect(accepts(&d));
     d.api_version = vk.makeVersion(1, 4, 305);
@@ -515,13 +538,16 @@ test "a device is accepted with Vulkan 1.3, a graphics and compute queue and the
     d = testDesc("a", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
     d.queue_family = null;
     try testing.expect(!accepts(&d));
-    inline for (.{ "independent_blend", "fragment_stores_and_atomics", "full_draw_index_uint32", "depth_bias_clamp" }) |f| {
+    inline for (.{ "independent_blend", "fragment_stores_and_atomics", "full_draw_index_uint32", "depth_bias_clamp", "robust_buffer_access", "uniform_buffer_standard_layout" }) |f| {
         d = testDesc("a", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
         @field(d.features, f) = false;
         try testing.expect(!accepts(&d));
     }
     d = testDesc("a", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
     d.features.sampler_anisotropy = false; // optional
+    d.features.shader_storage_image_extended_formats = false;
+    d.features.shader_storage_image_write_without_format = false;
+    d.features.sample_rate_shading = false;
     try testing.expect(accepts(&d));
 }
 

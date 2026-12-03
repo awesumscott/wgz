@@ -484,7 +484,7 @@ Each slice lands with its tests written first, and with `zig build test`, `test 
    - Is the emitter half of every other `skips.zig` entry that creates a shader: c2's two render tests and the fault test, c3's five, c5's GPU-timer three.
    - Removes c4's dependency on a runtime-text route; c4's storage-texture and acid entries also need slice 5.
 
-`vulkan-backend.md` needs two edits when slice b starts: the device features under "What the port's device must enable", and `WgzIo`'s two interpolation fields.
+Vulkan slice b made the two edits `vulkan-backend.md` needed: the device features under "What the port's device must enable" ("Adapter reporting"), and `WgzIo`'s two interpolation fields ("Shaders").
 
 ## Slice 1 as built
 
@@ -535,4 +535,4 @@ Each slice lands with its tests written first, and with `zig build test`, `test 
 - `spirv-native-test` builds wgz for wgpu-native with `spirv` and runs the whole suite; it is part of `test`, and when the build is already that configuration it is the same run.
 - `gpu.createShaderModule` chains `WGPUShaderSourceSPIRV` and then the reflection, as the design says. wgpu-native accepts the chain (the reflection's `sType` is skipped).
 - The fixture consumer asserts words and reflection when its build is `spirv` (port builds, `-Dshader-format=spirv`) and the text otherwise.
-- Port builds: shader-creating tests stay in `skips.zig`, whose reasons now name slice b's `CreateShaderModule` instead of the emitter.
+- Port builds: shader-creating tests stayed in `skips.zig` with reasons naming slice b's `CreateShaderModule`; slice b cleared those it owned.
