@@ -614,9 +614,6 @@ test "image instructions agree with their image types" {
     };
     for (cases) |c| {
         const why = (try verdict(a, &(good ++ .{c.last}))) orelse return error.TestUnexpectedResult;
-        if (std.mem.indexOf(u8, why, c.says) == null) {
-            std.debug.print("expected `{s}`, got `{s}`\n", .{ c.says, why });
-            return error.TestUnexpectedResult;
-        }
+        try testing.expect(std.mem.indexOf(u8, why, c.says) != null);
     }
 }
