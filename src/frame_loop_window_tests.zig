@@ -203,7 +203,7 @@ pub fn idles(comptime W: type, comptime mode: Mode) !void {
     const ticks0 = gate.ticks.load(.acquire);
     const idle_start = sync.nowNs();
     sync.sleepMs(600);
-    const idle_ns = sync.nowNs() - idle_start;
+    const idle_ns: u64 = @intCast(sync.nowNs() - idle_start);
     try std.testing.expectEqual(frames0, loop.frameCount());
     // idle_ms is 1 s: one safety tick per second of the window the host measured, plus one for a wait already running. Counted
     // from the measured length, a slow sleep under load cannot fail it.
@@ -235,7 +235,7 @@ pub fn idles(comptime W: type, comptime mode: Mode) !void {
     while (gate.ticks.load(.acquire) - t2 < 5 and sync.nowNs() - poll_start < 5_000_000_000) sync.sleepMs(2);
     const poll_ticks = gate.ticks.load(.acquire) - t2;
     if (poll_ticks < 5) {
-        std.debug.print("polling loop made {d} ticks in {d} ms, at least 5 wanted\n", .{ poll_ticks, (sync.nowNs() - poll_start) / 1_000_000 });
+        std.debug.print("polling loop made {d} ticks in {d} ms, at least 5 wanted\n", .{ poll_ticks, @divTrunc(sync.nowNs() - poll_start, 1_000_000) });
         return error.TestUnexpectedResult;
     }
     try std.testing.expectEqual(frames0, loop.frameCount());
@@ -273,7 +273,7 @@ pub fn idles(comptime W: type, comptime mode: Mode) !void {
     sync.sleepMs(20);
     const s0 = sync.nowNs();
     runner.end(&loop);
-    const stop_ns = sync.nowNs() - s0;
+    const stop_ns: u64 = @intCast(sync.nowNs() - s0);
     if (stop_ns >= 700_000_000) {
         std.debug.print("stop took {d} ms from an idle wait of idle_ms 1000\n", .{stop_ns / 1_000_000});
         return error.TestUnexpectedResult;
