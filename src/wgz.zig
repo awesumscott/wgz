@@ -78,6 +78,8 @@ test {
     if (is_linux_desktop) {
         _ = @import("linux/x11_tests.zig");
         _ = @import("linux/window_tests.zig");
+        _ = @import("linux/x11_xkb_tests.zig");
+        _ = @import("linux/window_keys_tests.zig");
     }
     if (builtin.target.os.tag == .windows) {
         _ = @import("surface_win32_tests.zig");

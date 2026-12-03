@@ -62,7 +62,7 @@ The Vulkan WSI fixes the floor. `VK_KHR_xcb_surface` takes an `xcb_connection_t*
 
 - `Key` comes from the keycode alone: X11 keycode − 8 and Wayland's `wl_keyboard.key` are both the evdev code, mapped by one table `input.keyFromEvdev` (pure, tested on every host). This is how Chromium derives `KeyboardEvent.code` on Linux, so native and web agree on one machine. An X server with other keycodes (measured: none of Xvfb, XWayland) yields wrong keys outside the alphanumeric block; not handled.
 - Repeat. X11: XKB detectable auto-repeat (`PerClientFlags`), so a repeat is a press with no release and `repeat` is "already in `HeldKeys`". Wayland: the client repeats, from `repeat_info`, on the `wait` timer.
-- `mods` is the state after the event, but both protocols report it before (X `state`) or afterwards (`wl_keyboard.modifiers`). So it is computed: the reported state, plus or minus the bits the key itself carries in the keymap's modifier map (a lock modifier toggles on press; a release clears a bit only if no other held key carries it). Shift, Control, Mod1 and Mod4 map to `shift`, `ctrl`, `alt` and `super`, Lock to `caps`. AltGr is Mod5 and sets none of them; Windows' `ctrl` + `alt` for AltGr stays a Windows fact.
+- `mods` is the state after the event, but both protocols report it before (X `state`) or afterwards (`wl_keyboard.modifiers`). So it is computed: the reported state, plus or minus the bits the key itself carries in the keymap's modifier map (a lock modifier locks at its press and, as the server does, unlocks at the release of a press that found it locked; a release clears a bit only if no other held key carries it). Shift, Control, Mod1 and Mod4 map to `shift`, `ctrl`, `alt` and `super`, Lock to `caps`. AltGr is Mod5 and sets none of them; Windows' `ctrl` + `alt` for AltGr stays a Windows fact.
 - Focus. X11: `FocusIn`/`FocusOut` on the top-level window. Every `FocusOut` releases held keys, including the `NotifyGrab` ones a window manager's key grab causes (releases during a grab never arrive); `focus` events are sent only for the other modes, so dragging the window does not flicker focus. Wayland: `wl_keyboard.enter`/`leave`.
 - A `ChildWindow` with `keyboard` on takes focus on pointer down (`SetInputFocus`), and `HostWindow` routes its key and focus events to that child, as Win32's forwards `WM_SETFOCUS`. With `keyboard` off nothing is selected or grabbed and `setTextInput` does nothing.
 
@@ -101,6 +101,10 @@ No xkbcommon: X11 does not need it, and Wayland needs only a reader for one regu
 - Wayland scale: `wp_fractional_scale_v1` (n / 120) with `wp_viewporter`; else `wl_surface.preferred_buffer_scale` or the outputs' integer scale. Size is the configured logical size × scale, rounded; pointer positions are scaled the same way.
 - Wayland resize: the window thread acks the `xdg_surface.configure` and publishes metrics; the swapchain the render thread makes next sets the new size at its first present. The viewport and the buffer can disagree for one frame.
 - X1 as built: `HostWindow` and its child are synchronous in `attach` and `resizeClient` (round trips until the server's answers and the requests they cause are handled, so the `metrics` event and hook call have happened when they return); a window manager that sizes the window differently is followed by `pump`. A `ChildWindow` created with `.host` registers with the host at once, and the host pumps it; its own `pump` does nothing. Requests the server rejects are errors in the connection (`Conn.last_error`, surfaced by `sync`), not events. Every wait has a timeout (10 s for the handshake and replies), so a hung server is `Timeout` and a closed socket `ConnectionClosed`; `pump` then returns false.
+- X4 as built (`x11_xkb.zig`, `window.zig`, `input.keyFromEvdev` and its inverse `evdevFromKey`):
+  - A keyboard child selects key and focus events on its own window and runs `XkbUseExtension`, `PerClientFlags` (detectable repeat), `SelectEvents` (`NewKeyboardNotify`, `MapNotify`) and a `GetMap` for the modifier map alone. An XKB-aware client gets no core `MappingNotify`, so the map is read again on those two events.
+  - The server unlocks Caps Lock at the release of the press that found it locked (`LockMods`), not at that press, so `mods.caps` goes on at the first press and off at the second release. The client follows that; the event's own `state` corrects any other keymap on the next key.
+  - `HostWindow` selects focus changes. It tracks `focused` (focus on it or inside it) and gives a keyboard child the focus when it lands on the host (`FocusIn` detail Ancestor, Inferior or Nonlinear), and a child made while the host is focused takes it at once. The child reports `focus` only for details Ancestor and Nonlinear (the window itself); `ChildWindow.takeFocus` is for X3's pointer-down. Releases made up on focus loss carry the time of the last key event.
 - Top-level: `WM_DELETE_WINDOW` and `_NET_WM_PING`, `_NET_WM_NAME`, `WM_CLASS`, `_NET_WM_PID`; `xdg_toplevel.close` on Wayland. A close makes `pump` return false.
 
 ### API
@@ -109,10 +113,10 @@ No xkbcommon: X11 does not need it, and Wayland needs only a reader for one regu
 
 ```zig
 pub const Backend = enum { auto, x11, wayland };
-pub const Error = error{ NoDisplay, ConnectFailed, AuthFailed, MissingExtension, CreateWindowFailed }; // MissingExtension arrives with X3
+pub const Error = error{ NoDisplay, ConnectFailed, AuthFailed, MissingExtension, CreateWindowFailed }; // MissingExtension: no XKEYBOARD for `keyboard` (X4), no XI 2.2 (X3)
 pub const MetricsHook = *const fn (ctx: ?*anyopaque, m: input.Metrics) void;
 pub const DamageHook = *const fn (ctx: ?*anyopaque) void;
-pub const ChildOptions = struct { x: i32 = 0, y: i32 = 0, width: u32 = 1, height: u32 = 1, keyboard: bool = false, preedit: bool = false }; // as Win32's, less mouse_in_pointer; keyboard arrives with X4, preedit with X6
+pub const ChildOptions = struct { x: i32 = 0, y: i32 = 0, width: u32 = 1, height: u32 = 1, keyboard: bool = false, preedit: bool = false }; // as Win32's, less mouse_in_pointer; preedit arrives with X6
 pub const Parent = union(enum) { host: *HostWindow, x11: struct { display: ?[]const u8 = null, window: u32 } };
 
 pub const ChildWindow = struct {

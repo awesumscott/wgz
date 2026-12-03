@@ -9,6 +9,7 @@ const std = @import("std");
 const linux = std.os.linux;
 const input = @import("../input.zig");
 const x11 = @import("x11.zig");
+const x11_xkb = @import("x11_xkb.zig");
 
 /// Which windowing system a `HostWindow` uses.
 pub const Backend = enum {
@@ -28,6 +29,8 @@ pub const Error = error{
     /// The server refused the connection's authorisation cookie.
     AuthFailed,
     CreateWindowFailed,
+    /// An X extension the window needs is missing (XKEYBOARD, for `ChildOptions.keyboard`).
+    MissingExtension,
 };
 
 /// Called on the window thread whenever the client size or scale changes.
@@ -43,7 +46,14 @@ pub const ChildOptions = struct {
     y: i32 = 0,
     width: u32 = 1,
     height: u32 = 1,
+    /// Report keys and focus, and take keyboard focus when a pointer goes down (`ChildWindow.takeFocus`). Off by default so a host
+    /// UI framework that owns the keyboard keeps it: with `false` the window selects no key or focus events, never touches the
+    /// input focus, and `setTextInput` does nothing.
+    keyboard: bool = false,
 };
+
+/// What a keyboard child selects beyond the window's own events.
+const key_mask = x11.mask.key_press | x11.mask.key_release | x11.mask.focus_change;
 
 /// What creating a window can fail with.
 const CreateError = Error || std.mem.Allocator.Error;
@@ -98,6 +108,12 @@ pub const ChildWindow = struct {
     damage_ctx: ?*anyopaque = null,
     /// The connection was lost or the window destroyed.
     closed: bool = false,
+    /// Key and focus handling (`ChildOptions.keyboard`); null when off.
+    xkb: ?x11_xkb.Xkb = null,
+    /// Window thread only: keys currently down, released with `up` events when focus is lost.
+    held: input.HeldKeys = .{},
+    /// Server time of the last key event, which the releases made up on focus loss carry.
+    key_time: u32 = 0,
 
     /// Creates the child inside `parent` and shows it.
     pub fn create(alloc: std.mem.Allocator, parent: Parent, opts: ChildOptions) (Error || std.mem.Allocator.Error)!*ChildWindow {
@@ -136,7 +152,20 @@ pub const ChildWindow = struct {
             .scale_bits = .init(@bitCast(@as(f32, 1.0))),
         };
         self.open(parent_id, opts) catch |e| return creationFailed(e);
-        if (host) |h| h.child = self;
+        errdefer if (!self.owns_conn) {
+            conn.destroyWindow(self.window) catch {};
+            conn.flush() catch {};
+        };
+        if (opts.keyboard) {
+            self.xkb = x11_xkb.Xkb.init(conn) catch |e| switch (e) {
+                error.MissingExtension => return error.MissingExtension,
+                else => |other| return creationFailed(other),
+            };
+        }
+        if (host) |h| {
+            h.child = self;
+            if (opts.keyboard and h.focused) self.takeFocus();
+        }
         return self;
     }
 
@@ -150,7 +179,7 @@ pub const ChildWindow = struct {
             .y = clampI16(opts.y),
             .width = clampU16(opts.width),
             .height = clampU16(opts.height),
-            .attrs = .{ .background_pixmap = 0, .event_mask = x11.mask.exposure | x11.mask.structure_notify },
+            .attrs = .{ .background_pixmap = 0, .event_mask = x11.mask.exposure | x11.mask.structure_notify | if (opts.keyboard) key_mask else 0 },
         });
         // A window the server was told to make must not outlive a failed `create` on a connection that goes on.
         errdefer if (!self.owns_conn) {
@@ -222,6 +251,50 @@ pub const ChildWindow = struct {
         return self.conn.fd;
     }
 
+    /// Gives the window the keyboard focus; does nothing without `ChildOptions.keyboard`. For a pointer going down on the window.
+    /// Window thread only.
+    pub fn takeFocus(self: *ChildWindow) void {
+        if (self.xkb == null) return;
+        self.conn.setInputFocus(self.window, 2) catch {};
+        self.conn.flush() catch {};
+    }
+
+    fn onKey(self: *ChildWindow, k: anytype) void {
+        const xkb = &(self.xkb orelse return);
+        const r = xkb.keyEvent(k.keycode, k.press, k.state);
+        const ev: input.KeyEvent = .{
+            .key = input.keyFromEvdev(k.keycode -| 8),
+            .phase = if (k.press) .down else .up,
+            .repeat = r.repeat,
+            .mods = r.mods,
+            .time_ms = k.time,
+        };
+        self.key_time = k.time;
+        self.held.track(ev);
+        _ = self.input.push(.{ .key = ev });
+    }
+
+    /// Keys held while focus leaves would never see their release: report it now, with the modifiers as each release leaves them.
+    fn releaseHeld(self: *ChildWindow) void {
+        const xkb = &(self.xkb orelse return);
+        while (self.held.drain()) |k| {
+            const keycode: u8 = @intCast(input.evdevFromKey(k).? + 8);
+            const r = xkb.keyEvent(keycode, false, xkb.bits);
+            _ = self.input.push(.{ .key = .{ .key = k, .phase = .up, .mods = r.mods, .time_ms = self.key_time } });
+        }
+        xkb.releaseAll();
+    }
+
+    /// Focus left the window (`FocusOut`) or arrived (`FocusIn`). A change a grab causes (a window manager's key grab: `mode` 1 and
+    /// 2) releases the keys but is no `focus` event, so dragging the window does not flicker focus. `detail` 0 and 3 are the ones
+    /// for this window itself; the others say focus is on a related window.
+    fn onFocus(self: *ChildWindow, f: anytype) void {
+        if (self.xkb == null or (f.detail != 0 and f.detail != 3)) return;
+        if (!f.focus_in) self.releaseHeld();
+        if (f.mode == 1 or f.mode == 2) return;
+        _ = self.input.push(.{ .focus = f.focus_in });
+    }
+
     fn publish(self: *ChildWindow, m: input.Metrics) void {
         self.width_.store(m.width, .release);
         self.height_.store(m.height, .release);
@@ -247,6 +320,9 @@ pub const ChildWindow = struct {
             .destroy => |d| if (d.window == self.window) {
                 self.closed = true;
             },
+            .key => |k| if (k.window == self.window) self.onKey(k),
+            .focus => |f| if (f.window == self.window) self.onFocus(f),
+            .extension => |e| if (self.xkb) |*x| if (x.isKeyboardChange(e.code, e.kind)) x.refresh(self.conn) catch {},
             else => {},
         }
     }
@@ -290,6 +366,8 @@ pub const HostWindow = struct {
     /// The client size in physical pixels.
     width: u32,
     height: u32,
+    /// The input focus is on this window or inside it.
+    focused: bool = false,
     /// Written by `wake`, polled by `wait`.
     wake_fd: i32,
 
@@ -325,7 +403,7 @@ pub const HostWindow = struct {
             .parent = conn.setup.root,
             .width = clampU16(self.width),
             .height = clampU16(self.height),
-            .attrs = .{ .background_pixel = 0, .event_mask = x11.mask.structure_notify },
+            .attrs = .{ .background_pixel = 0, .event_mask = x11.mask.structure_notify | x11.mask.focus_change },
         });
         try self.setProtocolProperties();
         try self.writeTitle(title);
@@ -420,6 +498,7 @@ pub const HostWindow = struct {
                     self.conn.sendEvent(self.conn.setup.root, false, x11.mask.substructure_notify | x11.mask.substructure_redirect, &reply) catch {};
                 }
             },
+            .focus => |f| if (f.window == self.window) self.onFocus(f) else self.forward(ev),
             .destroy => |d| if (d.window == self.window) {
                 self.closed = true;
             } else self.forward(ev),
@@ -429,6 +508,19 @@ pub const HostWindow = struct {
                 if (self.child) |ch| ch.setBounds(0, 0, c.width, c.height);
             } else self.forward(ev),
             else => self.forward(ev),
+        }
+    }
+
+    /// Keeps `focused`, and hands the keyboard focus to a keyboard child when it lands on the host itself (as Win32's host forwards
+    /// `WM_SETFOCUS`). `detail` 0, 2 and 3 of a `FocusIn` are focus arriving at this window, 1 and 4 inside it; of a `FocusOut`, 2 is
+    /// focus moving to a window inside (still `focused`) and the others focus leaving. 5 to 7 are the pointer's and ignored.
+    fn onFocus(self: *HostWindow, f: anytype) void {
+        if (f.detail > 4) return;
+        if (f.focus_in) {
+            self.focused = true;
+            if (f.detail == 0 or f.detail == 2 or f.detail == 3) if (self.child) |ch| ch.takeFocus();
+        } else if (f.detail != 2) {
+            self.focused = false;
         }
     }
 
