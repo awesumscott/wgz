@@ -44,29 +44,61 @@ const Window = struct {
 };
 
 test "frame loop: renders on its own thread, follows resizes, runs posted closures, stops cleanly" {
-    try shared.renders(Window);
+    try shared.renders(Window, .spawned);
+}
+
+test "frame loop: renders on its own thread, follows resizes, runs posted closures, stops cleanly (FrameLoop.run on the caller thread)" {
+    try shared.renders(Window, .caller);
 }
 
 test "frame loop with on_tick: idle renders nothing, a wake or post ticks at once, render resumes frames, stop wakes the sleeper" {
-    try shared.idles(Window);
+    try shared.idles(Window, .spawned);
+}
+
+test "frame loop with on_tick: idle renders nothing, a wake or post ticks at once, render resumes frames, stop wakes the sleeper (FrameLoop.run on the caller thread)" {
+    try shared.idles(Window, .caller);
 }
 
 test "frame loop: a frame the tick asked for is retried until presented after a failed acquire or view, without a second wake" {
-    try shared.retriesOwed(Window);
+    try shared.retriesOwed(Window, .spawned);
+}
+
+test "frame loop: a frame the tick asked for is retried until presented after a failed acquire or view, without a second wake (FrameLoop.run on the caller thread)" {
+    try shared.retriesOwed(Window, .caller);
 }
 
 test "frame loop: driver acquire and present faults reconfigure the surface and the owed frame is still presented (port only)" {
-    try shared.driverFaults(Window);
+    try shared.driverFaults(Window, .spawned);
+}
+
+test "frame loop: driver acquire and present faults reconfigure the surface and the owed frame is still presented (port only) (FrameLoop.run on the caller thread)" {
+    try shared.driverFaults(Window, .caller);
 }
 
 test "frame loop: invalidate yields one forced frame from an idle loop" {
-    try shared.invalidates(Window);
+    try shared.invalidates(Window, .spawned);
+}
+
+test "frame loop: invalidate yields one forced frame from an idle loop (FrameLoop.run on the caller thread)" {
+    try shared.invalidates(Window, .caller);
 }
 
 test "frame loop: commands, a failing tick or frame, device errors and a window sized to nothing and back" {
-    try shared.commandsAndErrors(Window);
+    try shared.commandsAndErrors(Window, .spawned);
+}
+
+test "frame loop: commands, a failing tick or frame, device errors and a window sized to nothing and back (FrameLoop.run on the caller thread)" {
+    try shared.commandsAndErrors(Window, .caller);
 }
 
 test "frame loop: a surface that cannot be configured reports failed acquires and retries without a frame (port only)" {
-    try shared.unconfigurable(Window);
+    try shared.unconfigurable(Window, .spawned);
+}
+
+test "frame loop: a surface that cannot be configured reports failed acquires and retries without a frame (port only) (FrameLoop.run on the caller thread)" {
+    try shared.unconfigurable(Window, .caller);
+}
+
+test "frame loop: run on the calling thread runs every callback there, takes work from other threads and stops from another" {
+    try shared.callerThread(Window);
 }

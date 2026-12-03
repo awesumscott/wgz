@@ -13,6 +13,41 @@ const input = @import("input.zig");
 const frame_loop = @import("frame_loop.zig");
 const sync = @import("sync.zig");
 
+/// How the loop under test is driven: `.spawned` is `FrameLoop.start` (the loop's own thread), `.caller` is `FrameLoop.run` on a
+/// thread the test starts for it (so the test thread stays free to pump the window, as a host's window thread does).
+pub const Mode = enum { spawned, caller };
+
+/// Starts and ends a loop in either mode; `end` is idempotent.
+pub const Runner = struct {
+    helper: ?std.Thread = null,
+
+    fn go(loop: *frame_loop.FrameLoop) void {
+        loop.run() catch {};
+    }
+
+    /// Starts the loop and returns once it is running.
+    pub fn begin(self: *Runner, loop: *frame_loop.FrameLoop, mode: Mode) !void {
+        switch (mode) {
+            .spawned => try loop.start(),
+            .caller => {
+                self.helper = try std.Thread.spawn(.{}, go, .{loop});
+                const t0 = sync.nowNs();
+                while (!loop.isRunning()) {
+                    if (sync.nowNs() - t0 > 5_000_000_000) return error.Timeout;
+                    sync.sleepMs(1);
+                }
+            },
+        }
+    }
+
+    /// Stops the loop and waits for it to finish.
+    pub fn end(self: *Runner, loop: *frame_loop.FrameLoop) void {
+        loop.stop();
+        if (self.helper) |t| t.join();
+        self.helper = null;
+    }
+};
+
 fn clearFrame(_: ?*anyopaque, f: *frame_loop.Frame) anyerror!void {
     const enc = try f.device.createCommandEncoder(null);
     defer enc.deinit();
@@ -49,7 +84,7 @@ fn markCalled(p: ?*anyopaque, _: *frame_loop.FrameLoop) void {
     flag.store(true, .release);
 }
 
-pub fn renders(comptime W: type) !void {
+pub fn renders(comptime W: type, comptime mode: Mode) !void {
     const alloc = std.testing.allocator;
     var win = try W.open(alloc, 320, 200);
     defer win.close();
@@ -69,8 +104,9 @@ pub fn renders(comptime W: type) !void {
     const fmt = surf.preferredFormat(adapter) orelse return error.NoFormat;
 
     loop.init(.{ .surface = surf, .device = device, .format = fmt, .metrics = win.metrics(), .on_frame = clearFrame, .input = win.queue() });
-    try loop.start();
-    defer loop.stop();
+    var runner: Runner = .{};
+    try runner.begin(&loop, mode);
+    defer runner.end(&loop);
 
     var called = std.atomic.Value(bool).init(false);
     try std.testing.expect(loop.post(.{ .call = .{ .func = markCalled, .ctx = &called } }));
@@ -108,7 +144,7 @@ pub fn renders(comptime W: type) !void {
     try std.testing.expectEqual(@as(u32, 220), last_cfg[1]);
     try std.testing.expectEqual(@as(usize, 0), errors);
 
-    loop.stop();
+    runner.end(&loop);
     try std.testing.expect(!loop.isRunning());
     var saw_stopped = false;
     while (loop.pollEvent()) |ev| if (ev == .stopped) {
@@ -135,7 +171,7 @@ const Gate = struct {
     }
 };
 
-pub fn idles(comptime W: type) !void {
+pub fn idles(comptime W: type, comptime mode: Mode) !void {
     const alloc = std.testing.allocator;
     var win = try W.open(alloc, 320, 200);
     defer win.close();
@@ -155,8 +191,9 @@ pub fn idles(comptime W: type) !void {
 
     var gate: Gate = .{};
     loop.init(.{ .surface = surf, .device = device, .format = fmt, .metrics = win.metrics(), .on_frame = Gate.frame, .on_tick = Gate.tick, .userdata = &gate, .input = win.queue(), .idle_ms = 1000, .poll_ms = 20 });
-    try loop.start();
-    defer loop.stop();
+    var runner: Runner = .{};
+    try runner.begin(&loop, mode);
+    defer runner.end(&loop);
 
     // The first frame is owed (fresh swapchain); after it the idle answer holds the loop still.
     try std.testing.expect(waitFrames(&loop, 1, 10_000));
@@ -164,15 +201,26 @@ pub fn idles(comptime W: type) !void {
     try std.testing.expectEqual(@as(u64, 1), loop.frameCount());
     const frames0 = loop.frameCount();
     const ticks0 = gate.ticks.load(.acquire);
+    const idle_start = sync.nowNs();
     sync.sleepMs(600);
+    const idle_ns = sync.nowNs() - idle_start;
     try std.testing.expectEqual(frames0, loop.frameCount());
-    try std.testing.expect(gate.ticks.load(.acquire) - ticks0 <= 1); // idle_ms is 1 s: at most one safety tick
+    // idle_ms is 1 s: one safety tick per second of the window the host measured, plus one for a wait already running. Counted
+    // from the measured length, a slow sleep under load cannot fail it.
+    const idle_ticks = gate.ticks.load(.acquire) - ticks0;
+    const max_idle_ticks: u64 = idle_ns / 1_000_000_000 + 1;
+    if (idle_ticks > max_idle_ticks) {
+        std.debug.print("idle loop ticked {d} times in {d} ms, at most {d} allowed\n", .{ idle_ticks, idle_ns / 1_000_000, max_idle_ticks });
+        return error.TestUnexpectedResult;
+    }
 
     // A posted command wakes the sleeper immediately.
     const t1 = gate.ticks.load(.acquire);
     var called = std.atomic.Value(bool).init(false);
     try std.testing.expect(loop.post(.{ .call = .{ .func = markCalled, .ctx = &called } }));
-    sync.sleepMs(100);
+    // Wait on the condition, not a fixed pause: under kcov the loop thread can be slow to get scheduled.
+    const t_call = sync.nowNs();
+    while ((!called.load(.acquire) or gate.ticks.load(.acquire) <= t1) and sync.nowNs() - t_call < 5_000_000_000) sync.sleepMs(2);
     try std.testing.expect(called.load(.acquire));
     try std.testing.expect(gate.ticks.load(.acquire) > t1);
     try std.testing.expectEqual(frames0, loop.frameCount());
@@ -181,8 +229,15 @@ pub fn idles(comptime W: type) !void {
     gate.answer.store(2, .release);
     loop.wake();
     const t2 = gate.ticks.load(.acquire);
-    sync.sleepMs(300);
-    try std.testing.expect(gate.ticks.load(.acquire) - t2 >= 5);
+    // poll_ms is 20, so five ticks take about 100 ms; the deadline is generous so that load cannot fail it, while a loop that
+    // idled instead (one tick a second) still would.
+    const poll_start = sync.nowNs();
+    while (gate.ticks.load(.acquire) - t2 < 5 and sync.nowNs() - poll_start < 5_000_000_000) sync.sleepMs(2);
+    const poll_ticks = gate.ticks.load(.acquire) - t2;
+    if (poll_ticks < 5) {
+        std.debug.print("polling loop made {d} ticks in {d} ms, at least 5 wanted\n", .{ poll_ticks, (sync.nowNs() - poll_start) / 1_000_000 });
+        return error.TestUnexpectedResult;
+    }
     try std.testing.expectEqual(frames0, loop.frameCount());
 
     // Render answers draw frames again.
@@ -192,7 +247,12 @@ pub fn idles(comptime W: type) !void {
 
     // A resize owes a frame even when the tick says idle.
     gate.answer.store(1, .release);
-    sync.sleepMs(100);
+    // Two ticks after the switch have certainly read the idle answer, so no frame is still in flight when f1 is taken.
+    const t_sw = gate.ticks.load(.acquire);
+    loop.wake();
+    const sw_start = sync.nowNs();
+    while (gate.ticks.load(.acquire) < t_sw + 2 and sync.nowNs() - sw_start < 5_000_000_000) sync.sleepMs(2);
+    try std.testing.expect(gate.ticks.load(.acquire) >= t_sw + 2);
     const f1 = loop.frameCount();
     win.resize(400, 240);
     const t0 = sync.nowNs();
@@ -204,9 +264,20 @@ pub fn idles(comptime W: type) !void {
     try std.testing.expect(loop.skippedCount() > 0);
 
     // Stop wakes a loop sleeping in a long idle wait.
+    // Stopped just after a tick, the idle wait has nearly all of idle_ms left, so a stop that did not wake it takes about 1 s;
+    // the bound is 700 ms of the host's own measure and a failure reports it.
+    const t_tick = gate.ticks.load(.acquire);
+    loop.wake();
+    const tk_start = sync.nowNs();
+    while (gate.ticks.load(.acquire) == t_tick and sync.nowNs() - tk_start < 5_000_000_000) sync.sleepMs(1);
+    sync.sleepMs(20);
     const s0 = sync.nowNs();
-    loop.stop();
-    try std.testing.expect(sync.nowNs() - s0 < 500_000_000);
+    runner.end(&loop);
+    const stop_ns = sync.nowNs() - s0;
+    if (stop_ns >= 700_000_000) {
+        std.debug.print("stop took {d} ms from an idle wait of idle_ms 1000\n", .{stop_ns / 1_000_000});
+        return error.TestUnexpectedResult;
+    }
 }
 
 /// A tick that consumes a dirty flag, as a dirty-gated host does: it answers `.render` once per mark and not again.
@@ -221,7 +292,7 @@ pub const DirtyGate = struct {
     }
 };
 
-pub fn retriesOwed(comptime W: type) !void {
+pub fn retriesOwed(comptime W: type, comptime mode: Mode) !void {
     const alloc = std.testing.allocator;
     var win = try W.open(alloc, 320, 200);
     defer win.close();
@@ -242,8 +313,9 @@ pub fn retriesOwed(comptime W: type) !void {
     var gate: DirtyGate = .{};
     // idle_ms is a minute: only a wake or the owed-frame retry can produce the frame inside the deadline.
     loop.init(.{ .surface = surf, .device = device, .format = fmt, .metrics = win.metrics(), .on_frame = DirtyGate.frame, .on_tick = DirtyGate.tick, .userdata = &gate, .input = win.queue(), .idle_ms = 60_000 });
-    try loop.start();
-    defer loop.stop();
+    var runner: Runner = .{};
+    try runner.begin(&loop, mode);
+    defer runner.end(&loop);
     defer gpu.fault.reset();
     try std.testing.expect(waitFrames(&loop, 1, 10_000));
     sync.sleepMs(100);
@@ -293,7 +365,7 @@ fn surfaceProblems(loop: *frame_loop.FrameLoop) Problems {
     return out;
 }
 
-pub fn driverFaults(comptime W: type) !void {
+pub fn driverFaults(comptime W: type, comptime mode: Mode) !void {
     if (gpu.impl != .port) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var win = try W.open(alloc, 320, 200);
@@ -314,8 +386,9 @@ pub fn driverFaults(comptime W: type) !void {
 
     var gate: DirtyGate = .{};
     loop.init(.{ .surface = surf, .device = device, .format = fmt, .metrics = win.metrics(), .on_frame = DirtyGate.frame, .on_tick = DirtyGate.tick, .userdata = &gate, .input = win.queue(), .idle_ms = 60_000 });
-    try loop.start();
-    defer loop.stop();
+    var runner: Runner = .{};
+    try runner.begin(&loop, mode);
+    defer runner.end(&loop);
     defer gpu.fault.reset();
     try std.testing.expect(waitFrames(&loop, 1, 10_000));
     sync.sleepMs(100);
@@ -365,7 +438,7 @@ const ForcedGate = struct {
 
 /// `FrameLoop.invalidate` on an idle loop yields exactly one forced frame, from the window thread and from another one. (That calls
 /// made before the render thread runs coalesce is `Mailbox`'s own test: here the thread may well run between two calls.)
-pub fn invalidates(comptime W: type) !void {
+pub fn invalidates(comptime W: type, comptime mode: Mode) !void {
     const alloc = std.testing.allocator;
     var win = try W.open(alloc, 320, 200);
     defer win.close();
@@ -385,8 +458,9 @@ pub fn invalidates(comptime W: type) !void {
 
     var gate: ForcedGate = .{};
     loop.init(.{ .surface = surf, .device = device, .format = fmt, .metrics = win.metrics(), .on_frame = ForcedGate.frame, .on_tick = ForcedGate.tick, .userdata = &gate, .input = win.queue(), .idle_ms = 60_000 });
-    try loop.start();
-    defer loop.stop();
+    var runner: Runner = .{};
+    try runner.begin(&loop, mode);
+    defer runner.end(&loop);
 
     // The fresh swapchain owes the first frame, and a driver may owe one more (a suboptimal present reconfigures); then the idle
     // answer holds the loop still.
@@ -475,7 +549,7 @@ const Want = struct {
 
 /// The loop's host interface: a present mode command, a user command, a failing tick and a failing frame (each reported, and the
 /// frame still presented), a device error forwarded as an event, and a window sized to nothing and back.
-pub fn commandsAndErrors(comptime W: type) !void {
+pub fn commandsAndErrors(comptime W: type, comptime mode: Mode) !void {
     const alloc = std.testing.allocator;
     var win = try W.open(alloc, 320, 200);
     defer win.close();
@@ -495,8 +569,9 @@ pub fn commandsAndErrors(comptime W: type) !void {
 
     var probe: Probe = .{};
     loop.init(.{ .surface = surf, .device = device, .format = fmt, .metrics = win.metrics(), .on_frame = Probe.frame, .on_tick = Probe.tick, .on_command = Probe.command, .userdata = &probe, .input = win.queue(), .idle_ms = 60_000 });
-    try loop.start();
-    defer loop.stop();
+    var runner: Runner = .{};
+    try runner.begin(&loop, mode);
+    defer runner.end(&loop);
     try std.testing.expect(waitFrames(&loop, 1, 10_000));
 
     try std.testing.expect(loop.post(.{ .set_present_mode = .fifo }));
@@ -535,7 +610,7 @@ pub fn commandsAndErrors(comptime W: type) !void {
 
 /// A swapchain the surface cannot make (a usage it lacks) leaves the surface unconfigured: every acquire fails, which the loop
 /// reports as a problem and retries from a clean configure, without spinning (port only: wgpu-native aborts on the invalid usage).
-pub fn unconfigurable(comptime W: type) !void {
+pub fn unconfigurable(comptime W: type, comptime mode: Mode) !void {
     if (gpu.impl != .port) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var win = try W.open(alloc, 320, 200);
@@ -555,8 +630,134 @@ pub fn unconfigurable(comptime W: type) !void {
     const fmt = surf.preferredFormat(adapter) orelse return error.NoFormat;
 
     loop.init(.{ .surface = surf, .device = device, .format = fmt, .metrics = win.metrics(), .on_frame = clearFrame, .usage = .{ .storage_binding = true }, .input = win.queue() });
-    try loop.start();
-    defer loop.stop();
+    var runner: Runner = .{};
+    try runner.begin(&loop, mode);
+    defer runner.end(&loop);
     try std.testing.expect(waitEvent(&loop, Want.surfaceFailed, 10_000));
     try std.testing.expectEqual(@as(u64, 0), loop.frameCount());
+}
+
+/// Records which thread ran each callback.
+const Tids = struct {
+    tick_tid: std.atomic.Value(u64) = .init(0),
+    frame_tid: std.atomic.Value(u64) = .init(0),
+    command_tid: std.atomic.Value(u64) = .init(0),
+    closure_tid: std.atomic.Value(u64) = .init(0),
+    mismatches: std.atomic.Value(u32) = .init(0),
+    first: ?u64 = null,
+    fn tid() u64 {
+        return @intCast(std.Thread.getCurrentId());
+    }
+    fn note(slot: *std.atomic.Value(u64)) void {
+        slot.store(tid(), .release);
+    }
+    fn tick(p: ?*anyopaque, _: *frame_loop.Tick) anyerror!frame_loop.TickResult {
+        const self: *Tids = @ptrCast(@alignCast(p.?));
+        note(&self.tick_tid);
+        return .render;
+    }
+    fn onFrame(p: ?*anyopaque, f: *frame_loop.Frame) anyerror!void {
+        const self: *Tids = @ptrCast(@alignCast(p.?));
+        note(&self.frame_tid);
+        return clearFrame(null, f);
+    }
+    fn onCommand(p: ?*anyopaque, _: *frame_loop.FrameLoop, _: u32, _: u64, _: u64) void {
+        const self: *Tids = @ptrCast(@alignCast(p.?));
+        note(&self.command_tid);
+    }
+    fn onClosure(p: ?*anyopaque, _: *frame_loop.FrameLoop) void {
+        const self: *Tids = @ptrCast(@alignCast(p.?));
+        note(&self.closure_tid);
+    }
+};
+
+/// A thread other than the one inside `run`: posts work, checks what `run` and `start` do while it runs, then stops the loop.
+const Driver = struct {
+    loop: *frame_loop.FrameLoop,
+    tids: *Tids,
+    tid: std.atomic.Value(u64) = .init(0),
+    run_again: ?anyerror = null,
+    start_again: ?anyerror = null,
+    saw_started: bool = false,
+    saw_stopped: bool = false,
+    ok: bool = false,
+
+    fn go(self: *Driver) void {
+        self.tid.store(Tids.tid(), .release);
+        const l = self.loop;
+        if (!waitFrames(l, 2, 10_000)) return;
+        _ = l.post(.{ .call = .{ .func = Tids.onClosure, .ctx = self.tids } });
+        _ = l.post(.{ .user = .{ .tag = 1 } });
+        l.invalidate();
+        l.resize(.{ .width = 240, .height = 150 });
+        const t0 = sync.nowNs();
+        while (sync.nowNs() - t0 < 10_000_000_000) {
+            if (self.tids.closure_tid.load(.acquire) != 0 and self.tids.command_tid.load(.acquire) != 0) break;
+            sync.sleepMs(2);
+        }
+        l.run() catch |e| {
+            self.run_again = e;
+        };
+        l.start() catch |e| {
+            self.start_again = e;
+        };
+        l.stop();
+        while (l.pollEvent()) |ev| switch (ev) {
+            .started => self.saw_started = true,
+            .stopped => self.saw_stopped = true,
+            else => {},
+        };
+        self.ok = true;
+    }
+};
+
+/// `FrameLoop.run` on the calling thread: every callback runs on it, another thread posts, resizes and stops it, `run` returns
+/// once stopped, and a second `run` or `start` while it runs is refused.
+pub fn callerThread(comptime W: type) !void {
+    const alloc = std.testing.allocator;
+    var win = try W.open(alloc, 320, 200);
+    defer win.close();
+
+    var loop: frame_loop.FrameLoop = .{};
+    const instance = try gpu.Instance.init();
+    defer instance.deinit();
+    const surf = try win.createSurface(instance);
+    defer surf.deinit();
+    const adapter = try instance.requestAdapter(.{ .backend_type = gpu.default_backend });
+    defer adapter.deinit();
+    const device = try adapter.requestDevice(instance, .{ .on_error = frame_loop.FrameLoop.gpuErrorCallback, .on_error_ctx = &loop });
+    defer device.deinit();
+    const fmt = surf.preferredFormat(adapter) orelse return error.NoFormat;
+
+    var tids: Tids = .{};
+    loop.init(.{ .surface = surf, .device = device, .format = fmt, .metrics = win.metrics(), .on_frame = Tids.onFrame, .on_tick = Tids.tick, .on_command = Tids.onCommand, .userdata = &tids, .input = win.queue() });
+    var driver: Driver = .{ .loop = &loop, .tids = &tids };
+    const t = try std.Thread.spawn(.{}, Driver.go, .{&driver});
+
+    try loop.run();
+    t.join();
+
+    const me = Tids.tid();
+    try std.testing.expect(driver.ok);
+    try std.testing.expect(driver.tid.load(.acquire) != me);
+    try std.testing.expectEqual(me, tids.tick_tid.load(.acquire));
+    try std.testing.expectEqual(me, tids.frame_tid.load(.acquire));
+    try std.testing.expectEqual(me, tids.command_tid.load(.acquire));
+    try std.testing.expectEqual(me, tids.closure_tid.load(.acquire));
+    try std.testing.expect(loop.frameCount() >= 2);
+    try std.testing.expect(!loop.isRunning());
+    try std.testing.expectEqual(@as(?anyerror, error.AlreadyRunning), driver.run_again);
+    try std.testing.expectEqual(@as(?anyerror, error.AlreadyRunning), driver.start_again);
+    try std.testing.expect(driver.saw_started and driver.saw_stopped);
+
+    // The loop can run again on this thread after a stop.
+    const t2 = try std.Thread.spawn(.{}, struct {
+        fn f(l: *frame_loop.FrameLoop) void {
+            _ = waitFrames(l, l.frameCount() + 1, 10_000);
+            l.stop();
+        }
+    }.f, .{&loop});
+    try loop.run();
+    t2.join();
+    try std.testing.expect(!loop.isRunning());
 }

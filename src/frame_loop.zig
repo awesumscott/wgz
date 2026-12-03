@@ -1,6 +1,6 @@
 //! Desktop render-thread frame loop (native only).
 //!
-//! Zig owns the loop: a dedicated render thread acquires the surface texture, calls the per-frame
+//! Zig owns the loop: a render thread (spawned by `FrameLoop.start`, or the caller's own thread inside `FrameLoop.run`) acquires the surface texture, calls the per-frame
 //! callback (update + encode + submit) and presents. With `Options.on_tick` the loop is idle-gated: the tick runs the
 //! host's update and says whether a frame is due; when it is not, the thread sleeps on the mailbox's `Waker` (woken by
 //! `post`, `resize`, `requestStop`, input pushes and `FrameLoop.wake`) instead of acquiring and presenting every vsync. Hosts never touch the GPU surface; they only
@@ -17,7 +17,8 @@
 //!
 //! Threading summary:
 //! - host/window threads: `start`, `stop`, `post`, `resize`, `pollEvent` (all thread-safe)
-//! - render thread: owns the surface, device submission, `on_frame` and posted closures
+//! - render thread: owns the surface, device submission, `on_tick`, `on_frame` and posted closures. It is the thread `start`
+//!   spawns, or, with `run`, the thread that called `run`; the two share one loop body, so everything else is identical.
 //! - `Mailbox` is the only shared state: bounded command queue, bounded event queue, and a
 //!   latest-wins slot for size/DPI so a drag-resize can never overflow or lose its final size.
 const std = @import("std");
@@ -207,6 +208,10 @@ pub const FrameLoop = struct {
     mailbox: Mailbox = .{},
     opts: Options = undefined,
     thread: ?std.Thread = null,
+    /// A run (spawned or on the caller's thread) owns the loop, from its claim until the body has finished.
+    active: std.atomic.Value(bool) = .init(false),
+    /// The thread inside the loop body while `active` (0 otherwise), so `stop` called from it does not wait for itself.
+    run_tid: std.atomic.Value(u64) = .init(0),
     frames: std.atomic.Value(u64) = .init(0),
     /// Iterations whose tick declined to draw.
     skipped: std.atomic.Value(u64) = .init(0),
@@ -218,11 +223,42 @@ pub const FrameLoop = struct {
         if (opts.input) |q| q.waker = &self.mailbox.waker;
     }
 
-    /// Spawns the render thread. Fails if already running.
+    fn claim(self: *FrameLoop) !void {
+        if (self.active.cmpxchgStrong(false, true, .acq_rel, .acquire) != null) return error.AlreadyRunning;
+        self.mailbox.running.store(true, .release);
+    }
+
+    /// Spawns the render thread. Fails with `error.AlreadyRunning` if the loop is running (spawned or in `run`) or a finished
+    /// spawned thread has not been joined by `stop`.
     pub fn start(self: *FrameLoop) !void {
         if (self.thread != null) return error.AlreadyRunning;
-        self.mailbox.running.store(true, .release);
-        self.thread = try std.Thread.spawn(.{}, run, .{self});
+        try self.claim();
+        errdefer self.release();
+        self.thread = try gpu.fault.spawn(.{}, body, .{self});
+    }
+
+    /// Runs the loop on the calling thread and blocks until it is stopped; `on_tick`, `on_frame`, posted closures and
+    /// `on_command` then all run on this thread. Everything else is as for `start`: other threads `post`, `resize`, `invalidate`,
+    /// `wake` and `pollEvent`, and `requestStop` or `stop` ends it (so does `requestStop` from a callback, which is how a host's
+    /// tick quits). Fails with `error.AlreadyRunning`, without running, if the loop is already running. On return the surface is
+    /// unconfigured and `stopped` is queued; the loop can be run again. A stop requested before `run` has claimed the loop is
+    /// not remembered; a host that may be stopped that early should wait for `isRunning` first.
+    pub fn run(self: *FrameLoop) error{AlreadyRunning}!void {
+        if (self.thread != null) return error.AlreadyRunning;
+        try self.claim();
+        body(self);
+    }
+
+    fn body(self: *FrameLoop) void {
+        self.run_tid.store(@intCast(std.Thread.getCurrentId()), .release);
+        self.loopBody();
+        self.run_tid.store(0, .release);
+        self.release();
+    }
+
+    fn release(self: *FrameLoop) void {
+        self.mailbox.running.store(false, .release);
+        self.active.store(false, .release);
     }
 
     /// Asks the loop to exit after the current frame; does not wait. Safe from the render thread.
@@ -248,11 +284,15 @@ pub const FrameLoop = struct {
         return self.skipped.load(.monotonic);
     }
 
-    /// Stops and joins the render thread. Idempotent. Never call from the render thread.
+    /// Stops the loop and waits until it has finished: joins the spawned thread, or waits for a `run` on another thread to
+    /// return. Idempotent. From the render thread (a callback of a `run` or spawned loop) it only requests the stop, as a join
+    /// there could never finish.
     pub fn stop(self: *FrameLoop) void {
         self.requestStop();
+        if (self.run_tid.load(.acquire) == @as(u64, @intCast(std.Thread.getCurrentId()))) return;
         if (self.thread) |t| t.join();
         self.thread = null;
+        while (self.active.load(.acquire)) sync.sleepMs(1);
     }
 
     /// Stops the loop. The surface and device stay owned by the caller.
@@ -276,7 +316,7 @@ pub const FrameLoop = struct {
     pub fn frameCount(self: *const FrameLoop) u64 {
         return self.frames.load(.monotonic);
     }
-    /// True between `start` and the render thread's exit.
+    /// True from `start` or `run` until the loop has stopped (stop requested or `stopped` emitted).
     pub fn isRunning(self: *const FrameLoop) bool {
         return self.mailbox.running.load(.acquire);
     }
@@ -301,7 +341,7 @@ pub const FrameLoop = struct {
         _ = mb.waker.waitMs(ms);
     }
 
-    fn run(self: *FrameLoop) void {
+    fn loopBody(self: *FrameLoop) void {
         const o = &self.opts;
         const mb = &self.mailbox;
         self.queue = o.device.queue();
@@ -549,4 +589,17 @@ test "mailbox: events cross threads and closures run on the consumer thread" {
         if (n < 10) try std.testing.expectEqual(@as(u64, n + 1), ev.user.a);
     }
     try std.testing.expectEqual(@as(u32, 11), n);
+}
+
+test "frame loop: a thread that cannot be spawned fails start and leaves the loop free" {
+    const fault = gpu.fault;
+    fault.reset();
+    defer fault.reset();
+    var loop: FrameLoop = .{};
+    fault.failAfter(0);
+    try std.testing.expectError(error.SystemResources, loop.start());
+    try std.testing.expect(!loop.isRunning());
+    try std.testing.expect(loop.thread == null);
+    try loop.claim(); // not left claimed: a later start or run is not refused
+    loop.release();
 }
