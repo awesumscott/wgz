@@ -12,6 +12,10 @@
 //! Lines the GPU cannot run are counted by reason: the case sets module-scope variables (`// global`), the function is an entry
 //! point, has no result, takes or returns a value that is not host-shareable, or reaches a bound or workgroup variable.
 //!
+//! Textures are checked by execution once (slice 5): wgz's `storage_r32float` shader writes a storage texture through the
+//! emitted SPIR-V and through its WGSL, and the texels must be identical. The other texture instructions rest on spirv-val,
+//! naga's SPIR-V front end, `check.types` and the unit tests.
+//!
 //! It lives beside `spirv_naga_tests.zig`, not under `src/port/wgsl/`, for the same reason. A port build has no WGSL leg and the
 //! test sits in `src/port/skips.zig` until the port creates shader modules (Vulkan slice b).
 const std = @import("std");
@@ -19,6 +23,7 @@ const cases = @import("wgsl_cases");
 const wgsl = @import("port/wgsl/wgsl.zig");
 const gpu = @import("gpu.zig");
 const Headless = @import("headless.zig");
+const texts = @import("wgz_shader_texts");
 
 const c = gpu.c;
 const ir = wgsl.ir;
@@ -117,6 +122,60 @@ test "every run line agrees across naga's WGSL, naga's reading of the emitted SP
     }
     try std.testing.expectEqual(deviations, tally.deviations);
     try std.testing.expect(tally.three_way >= 300);
+}
+
+/// Runs entry point `main` of `code`, which writes the `r32float` storage texture at group 0, binding 0, over 2x2 workgroups,
+/// and returns the texture's 8x8 texels. Null when the device refused the module or the pipeline.
+fn storageTextureRun(a: Allocator, h: *Headless, code: Code) !?[]u8 {
+    const errors = h.error_count;
+    const handle = createModule(h, code);
+    defer c.wgpuShaderModuleRelease(handle);
+    const pipe = try h.device.createComputePipeline(.{ .module = .{ .handle = handle }, .entry_point = "main" });
+    defer pipe.deinit();
+    if (h.error_count != errors) return null;
+    const tex = try h.device.createTexture(.{ .size = .{ .width = 8, .height = 8 }, .format = .r32_float, .usage = .{ .storage_binding = true, .copy_src = true } });
+    defer tex.deinit();
+    const view = try tex.createView(.{});
+    defer view.deinit();
+    const bgl = pipe.bindGroupLayout(0);
+    defer bgl.deinit();
+    const group = try h.device.createBindGroup(.{ .layout = bgl, .entries = &.{.view(0, view)} });
+    defer group.deinit();
+    const enc = try h.device.createCommandEncoder(null);
+    defer enc.deinit();
+    const pass = try enc.beginComputePass(null);
+    pass.setPipeline(pipe);
+    pass.setBindGroup(0, group);
+    pass.dispatchWorkgroups(2, 2, 1);
+    pass.end();
+    pass.deinit();
+    try h.submitAndWait(enc);
+    const bytes = try h.readTexture(a, tex);
+    return if (h.error_count != errors) null else bytes;
+}
+
+test "an r32float storage texture written by the emitted SPIR-V matches the one its WGSL writes" {
+    var h: Headless = undefined;
+    try h.init(.{});
+    defer h.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const text = for (texts.all) |t| {
+        if (std.mem.eql(u8, t.name, "storage_r32float")) break t.text;
+    } else return error.TestUnexpectedResult;
+    const compiled = try wgsl.compile(a, .{ .path = "storage_r32float", .text = text });
+    const words = (try wgsl.spirv.emit(a, &compiled.module.?, .{})).words;
+    try std.testing.expectEqual(@as(?[]const u8, null), try wgsl.spirv.check.typesOf(a, words));
+    const via_spirv = (try storageTextureRun(a, &h, .{ .spirv = words })) orelse {
+        std.debug.print("the SPIR-V does not run: {s}\n", .{h.lastError()});
+        return error.TestUnexpectedResult;
+    };
+    const via_wgsl = (try storageTextureRun(a, &h, .{ .wgsl = text })).?;
+    try std.testing.expectEqualSlices(u8, via_wgsl, via_spirv);
+    // Both are what the shader means: x + 100 y at texel (x, y).
+    const vals = std.mem.bytesAsSlice(f32, via_spirv);
+    for (0..8) |y| for (0..8) |x| try std.testing.expectEqual(@as(f32, @floatFromInt(x + y * 100)), vals[y * 8 + x]);
 }
 
 /// The type a value of type `t` travels as in a buffer: a bool (or vector of them) as `u32`; null when it cannot travel.
@@ -275,10 +334,9 @@ const Code = union(enum) { wgsl: []const u8, spirv: []const u32 };
 /// What a dispatch came to: the output bytes, or the device's error.
 const Outcome = union(enum) { bytes: []u8, refused: []const u8 };
 
-/// Runs `wgz_exec` of `code` over `n` invocations: `input` (null without parameters) is bound at binding 0 of `group`, the
-/// `out_size` bytes of output at binding 1.
-fn dispatch(a: Allocator, h: *Headless, code: Code, group: u32, input: ?[]const u8, out_size: u64, n: u32) !Outcome {
-    const errors = h.error_count;
+/// The shader module of `code`, created through wgpu-native's raw entry point: `gpu.createShaderModule` takes no SPIR-V in a
+/// `wgsl` build. A refusal is a device error, not a null handle.
+fn createModule(h: *Headless, code: Code) @FieldType(gpu.ShaderModule, "handle") {
     var wgsl_source: c.WGPUShaderSourceWGSL = undefined;
     var spirv_source: c.WGPUShaderSourceSPIRV = undefined;
     const chain: *c.WGPUChainedStruct = switch (code) {
@@ -292,7 +350,14 @@ fn dispatch(a: Allocator, h: *Headless, code: Code, group: u32, input: ?[]const 
         },
     };
     const desc: c.WGPUShaderModuleDescriptor = .{ .nextInChain = chain };
-    const handle = c.wgpuDeviceCreateShaderModule(h.device.handle, &desc).?;
+    return c.wgpuDeviceCreateShaderModule(h.device.handle, &desc).?;
+}
+
+/// Runs `wgz_exec` of `code` over `n` invocations: `input` (null without parameters) is bound at binding 0 of `group`, the
+/// `out_size` bytes of output at binding 1.
+fn dispatch(a: Allocator, h: *Headless, code: Code, group: u32, input: ?[]const u8, out_size: u64, n: u32) !Outcome {
+    const errors = h.error_count;
+    const handle = createModule(h, code);
     defer c.wgpuShaderModuleRelease(handle);
     _ = h.device.poll(true);
     if (h.error_count != errors) return .{ .refused = try a.dupe(u8, h.lastError()) };

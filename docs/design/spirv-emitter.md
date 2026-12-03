@@ -23,14 +23,14 @@ The back half of the port's build-time shader path (`zig-webgpu-port.md`, "Shade
 - `emit.zig`: the IR walk.
 - `reflect.zig`: reflection from the IR (below), slice 7.
 - `reader.zig`: an instruction iterator over words, used by the unit tests to assert facts about the output.
-- `dis.zig`, `golden.zig`: a disassembler for the subset (opcode and enumerant names, `%N` ids) and the golden dumps built on it, `spirv/golden/*.spvasm` (one per lowering case, `lower_<name>`, `shaders.spvasm` with a named section per shader of wgz's set, one per wasm-only shader file, and `samples.spvasm`; a shader the emitter cannot write yet dumps as `; not yet emitted`). `zig build spirv-golden` is their only writer. They stayed on `dis.zig` when spirv-dis arrived (slice 1's notes).
+- `dis.zig`, `golden.zig`: a disassembler for the subset (opcode and enumerant names, `%N` ids) and the golden dumps built on it, `spirv/golden/*.spvasm` (one per lowering case, `lower_<name>`, `shaders.spvasm` with a named section per shader of wgz's set, one per wasm-only shader file, and `samples.spvasm`). `zig build spirv-golden` is their only writer. They stayed on `dis.zig` when spirv-dis arrived (slice 1's notes).
 
 ```zig
 pub const Options = struct { debug_names: bool = true };
 pub const Output = struct { words: []const u32, reflection: reflect.Reflection };
 /// `module` must pass `ir_verify`. Everything is allocated in `arena`.
 pub fn emit(arena: std.mem.Allocator, module: *const ir.Module, opts: Options) error{OutOfMemory}!Output;
-// As built by slice 2: `Output` has `words` only (reflection is slice 7) and `emit` also fails with `error.NotYetEmitted`, see "Slices".
+// As built by slice 2: `Output` has `words` only (reflection is slice 7) and `emit` fails only with `error.OutOfMemory` since slices 4 and 5 merged.
 ```
 
 The emitter trusts the verifier's invariants and has no error path for bad IR. Its switches over IR and pool types are exhaustive, so a new IR construct is a compile error here.
@@ -404,7 +404,7 @@ wgz's default build can consume emitted SPIR-V today (see the measured facts), w
 
 ## Slices
 
-Each slice lands with its tests written first, and with `zig build test`, `test -Dgpu-impl=port`, `check-style` and `tools/coverage.sh --check` passing. Until slices 3–5 have all landed, `emit` returns `error.NotYetEmitted` for IR operations no landed slice covers. The validation and naga runners count those modules and print the count, and whichever of 3–5 lands last deletes the error and its counting.
+Each slice lands with its tests written first, and with `zig build test`, `test -Dgpu-impl=port`, `check-style` and `tools/coverage.sh --check` passing. `error.NotYetEmitted` covered IR operations no landed slice emitted until slices 4 and 5 merged, which deleted it and its counting.
 
 1. **SPIRV-Tools from source.** Everything under "Validating the output" except the emitter-dependent tests.
    - Acceptance:
@@ -453,7 +453,6 @@ Each slice lands with its tests written first, and with `zig build test`, `test 
    - Unit tests: the merge and continue blocks of nested `if`/`loop`, `OpUnreachable` after an `if` whose arms both return, a value function ending in a loop that only returns.
    - Depends on 2 (3 for the harness).
    - As built:
-     - `NotYetEmitted` remains for the texture instructions only (slice 5 deletes it).
      - Every arm of an `if` gets a block, as above; a terminator in an arm or body leaves its block without the branch to the merge or continue target. `continuing` never leaves (no `break`, `continue` or `return` of its loop reaches it), so its block always branches back.
      - A value function cannot end in a loop: `statements/missing_return_after_loop_that_only_returns` is a reject case, as in naga. Its unit test is instead a loop left only by returning, whose dead merge holds the final return.
      - `check.zig` also checks blocks: one terminator each, as the last instruction before the next label; a merge instruction right before its branch; branch and merge targets that are labels of their function; bool conditions; `OpReturnValue` of the function's result type and `OpReturn` only in a void function.
@@ -516,3 +515,13 @@ Each slice lands with its tests written first, and with `zig build test`, `test 
 - Goldens: `golden/shaders.ir` has one section per entry of wgz's set, named. `acid.ir`, `gpu_tests.ir` and `fault_tests.ir` and the `\\`-block extractor (`golden.blocks`) are gone. `wasm_check.ir` and `demo.ir` stay, since both shaders are wasm-only and sit outside the set. The SPIR-V goldens follow the same split (`shaders.spvasm`, `wasm_check.spvasm`, `demo.spvasm`). The corpus round trips read the same texts.
 - `tools/wgsl_naga.zig` calls `wgpuDeviceCreateShaderModule` with a chained `WGPUShaderSourceWGSL` instead of `gpu.createShaderModule`: it judges runtime WGSL text, which a `spirv` build of wgz has no field for.
 - The fixture `tests/shader_consumer` is built by a nested `zig build test` (step in `zig build test`, always run, with this build's `-Dgpu-impl` and `-Dshader-format`). Its cache is under wgz's local cache, and its first run fetches wgz's lazy packages into the fixture's own `zig-pkg/` (gitignored).
+
+## Slice 5 as built
+
+- The image and sampler types, the format table and its capabilities were slice 2's (its test "storage texture formats add exactly their capabilities" covers `bgra8unorm` and the extended formats). Slice 5 added the four instructions; `ImageQuery` comes only with `dimensions`.
+- `OpSampledImage` is written right before each sample, which must consume it in the same block. The IR's texture and sampler operands are loads of the globals (or parameters), so nothing is hoisted or cached.
+- A plain implicit-level sample, `OpImageRead` and `OpImageWrite` carry no image operands at all.
+- `dis.zig` printed the ids after the image operands mask of `OpImageSampleImplicitLod`, `OpImageRead` and `OpImageWrite` as literals; their shapes now take ids.
+- `check.zig` also checks `OpSampledImage` (an image and a sampler, the result that image's sampled image type) and every image instruction against its image type: `Sampled`, coordinate, result or texel, size, `Lod` and `ConstOffset`.
+- Execution: `spirv_exec_tests.zig` runs `wgz_shaders.storage_r32float` from its emitted SPIR-V and from its WGSL and requires identical texels (on lavapipe and D3D12). In a port build it sits in `skips.zig` under c4.
+- With slice 4 merged, `NotYetEmitted` and its counting are gone (`emit.Error` is `OutOfMemory`; the goldens, `zig build spirv`, and the validation and naga runners emit everything). spirv-val: 67 case modules valid in Vulkan 1.3, 125 with `Linkage`, 2 without IR, and every `wgz_shaders` entry valid (asserted). naga accepts 58, refuses 3 as listed and 6 with `discard` as expected. guitar-tutor's `renderer.wgsl` and `scene.wgsl` validate (`zig build spirv`); A2's shaders live in Zig sources, so they are checked once A2 has a shader set.

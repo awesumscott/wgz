@@ -1,9 +1,9 @@
 //! spirv-val over the emitter's output, and the SPIRV-Tools wrapper's own tests (docs/design/spirv-emitter.md, "Validating the
 //! output"). The root of its own host test module, linked with SPIRV-Tools (C++), so the wgz module never links C++.
 //!
-//! Every accept case, corpus file, sample and entry of wgz's shader set the emitter can write is validated in the Vulkan 1.3
+//! Every accept case, corpus file, sample and entry of wgz's shader set is emitted and validated in the Vulkan 1.3
 //! environment with `uniformBufferStandardLayout`. A module spirv-val rejects is an emitter bug: it is fixed in the emitter, never
-//! listed here. Modules the emitter cannot write yet (`error.NotYetEmitted`) are counted and printed.
+//! listed here.
 const std = @import("std");
 const cases = @import("wgsl_cases");
 const texts = @import("wgz_shader_texts");
@@ -106,7 +106,6 @@ const Tally = struct {
     /// Modules without one, emitted with every function and `Linkage` and valid in the universal SPIR-V 1.3 environment. Vulkan
     /// forbids `Linkage` and SPIR-V without it needs an entry point, so this is how their function bodies reach spirv-val.
     linkage: usize = 0,
-    not_yet: usize = 0,
     no_ir: usize = 0,
     invalid: usize = 0,
 };
@@ -121,13 +120,7 @@ fn validateText(tally: *Tally, label: []const u8, text: []const u8) !void {
         return;
     };
     const lone = module.entry_points.len == 0;
-    const out = spirv.emit(arena.allocator(), &module, .{ .every_function = lone }) catch |e| switch (e) {
-        error.NotYetEmitted => {
-            tally.not_yet += 1;
-            return;
-        },
-        error.OutOfMemory => return error.OutOfMemory,
-    };
+    const out = try spirv.emit(arena.allocator(), &module, .{ .every_function = lone });
     if (try spirv_tools.validate(arena.allocator(), out.words, .{ .env = if (lone) .universal_1_3 else .vulkan_1_3 })) |diag| {
         std.debug.print("{s}: spirv-val rejects the SPIR-V: {s}\n", .{ label, diag.text });
         tally.invalid += 1;
@@ -136,7 +129,7 @@ fn validateText(tally: *Tally, label: []const u8, text: []const u8) !void {
     if (lone) tally.linkage += 1 else tally.valid += 1;
 }
 
-test "spirv-val accepts the SPIR-V of every accept case and corpus file the emitter can write" {
+test "spirv-val accepts the SPIR-V of every accept case and corpus file" {
     var tally: Tally = .{};
     for (cases.all) |case| {
         const h = try wgsl.case.parseHeader(case.text);
@@ -145,7 +138,7 @@ test "spirv-val accepts the SPIR-V of every accept case and corpus file the emit
         try validateText(&tally, try std.fmt.bufPrint(&buf, "{s}/{s}", .{ case.phase, case.name }), case.text);
     }
     for (cases.corpus) |case| try validateText(&tally, case.name, case.text);
-    std.debug.print("spirv-val, cases: {d} valid (Vulkan 1.3), {d} without an entry point valid with Linkage (universal 1.3), {d} not emitted yet, {d} without IR\n", .{ tally.valid, tally.linkage, tally.not_yet, tally.no_ir });
+    std.debug.print("spirv-val, cases: {d} valid (Vulkan 1.3), {d} without an entry point valid with Linkage (universal 1.3), {d} without IR\n", .{ tally.valid, tally.linkage, tally.no_ir });
     try std.testing.expectEqual(@as(usize, 0), tally.invalid);
     try std.testing.expect(tally.valid > 0);
     try std.testing.expect(tally.linkage > 0);
@@ -159,13 +152,12 @@ test "spirv-val accepts the SPIR-V of every sample" {
     try std.testing.expectEqual(spirv.samples.all.len, tally.valid);
 }
 
-test "spirv-val accepts the SPIR-V of every shader of wgz's set the emitter can write" {
+test "spirv-val accepts the SPIR-V of every shader of wgz's set" {
     var tally: Tally = .{};
     for (texts.all) |t| try validateText(&tally, t.name, t.text);
-    std.debug.print("spirv-val, wgz_shaders: {d} valid, {d} not emitted yet\n", .{ tally.valid, tally.not_yet });
     try std.testing.expectEqual(@as(usize, 0), tally.invalid);
     try std.testing.expectEqual(@as(usize, 0), tally.no_ir);
-    try std.testing.expect(tally.valid > 0);
+    try std.testing.expectEqual(texts.all.len, tally.valid);
 }
 
 test "spirv-val accepts the modules naga refuses (sample_mask in both directions, a workgroup variable's zero initializer)" {

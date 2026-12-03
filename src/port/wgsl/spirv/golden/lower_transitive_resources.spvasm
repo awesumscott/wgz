@@ -1,1 +1,157 @@
-; not yet emitted
+; SPIR-V 1.3, bound 94
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %82 "cs" %79
+OpEntryPoint Fragment %90 "fs" %86 %88
+OpExecutionMode %82 LocalSize 4 2 1
+OpExecutionMode %90 OriginUpperLeft
+OpName %10 "p"
+OpName %14 "t"
+OpName %18 "s"
+OpName %1 "leaf"
+OpName %27 "i"
+OpName %32 "out"
+OpName %40 "u"
+OpName %2 "mid"
+OpName %55 "id"
+OpName %60 "scratch"
+OpName %3 "cs"
+OpName %63 "p"
+OpName %4 "fs"
+OpName %75 "unused"
+OpName %5 "dead"
+OpName %79 "id"
+OpName %86 "p"
+OpName %88 "result"
+OpDecorate %14 DescriptorSet 1
+OpDecorate %14 Binding 0
+OpDecorate %18 DescriptorSet 1
+OpDecorate %18 Binding 1
+OpDecorate %29 ArrayStride 4
+OpMemberDecorate %30 0 Offset 0
+OpDecorate %30 Block
+OpDecorate %32 DescriptorSet 0
+OpDecorate %32 Binding 1
+OpMemberDecorate %38 0 Offset 0
+OpDecorate %38 Block
+OpDecorate %40 DescriptorSet 0
+OpDecorate %40 Binding 0
+OpDecorate %72 ArrayStride 4
+OpMemberDecorate %73 0 Offset 0
+OpDecorate %73 Block
+OpDecorate %75 DescriptorSet 2
+OpDecorate %75 Binding 0
+OpDecorate %75 NonWritable
+OpDecorate %79 BuiltIn GlobalInvocationId
+OpDecorate %86 BuiltIn FragCoord
+OpDecorate %88 Location 0
+%6 = OpTypeFloat 32
+%7 = OpTypeVector %6 4
+%8 = OpTypeVector %6 2
+%9 = OpTypeFunction %7 %8
+%12 = OpTypeImage %6 1 0 0 0 1 Unknown
+%13 = OpTypePointer UniformConstant %12
+%14 = OpVariable %13 UniformConstant
+%16 = OpTypeSampler
+%17 = OpTypePointer UniformConstant %16
+%18 = OpVariable %17 UniformConstant
+%20 = OpConstant %6 0
+%21 = OpTypeSampledImage %12
+%24 = OpTypeVoid
+%25 = OpTypeInt 32 0
+%26 = OpTypeFunction %24 %25
+%29 = OpTypeRuntimeArray %6
+%30 = OpTypeStruct %29
+%31 = OpTypePointer StorageBuffer %30
+%32 = OpVariable %31 StorageBuffer
+%34 = OpTypePointer StorageBuffer %29
+%35 = OpConstant %25 0
+%37 = OpTypePointer StorageBuffer %6
+%38 = OpTypeStruct %7
+%39 = OpTypePointer Uniform %38
+%40 = OpVariable %39 Uniform
+%42 = OpTypePointer Uniform %7
+%48 = OpConstant %25 3
+%50 = OpTypePointer Uniform %6
+%53 = OpTypeVector %25 3
+%54 = OpTypeFunction %24 %53
+%59 = OpTypePointer Private %6
+%60 = OpVariable %59 Private %20
+%61 = OpConstant %6 1065353216
+%62 = OpTypeFunction %7 %7
+%70 = OpTypeFunction %25
+%72 = OpTypeRuntimeArray %25
+%73 = OpTypeStruct %72
+%74 = OpTypePointer StorageBuffer %73
+%75 = OpVariable %74 StorageBuffer
+%77 = OpTypePointer StorageBuffer %72
+%80 = OpTypePointer Input %53
+%79 = OpVariable %80 Input
+%81 = OpTypeFunction %24
+%87 = OpTypePointer Input %7
+%86 = OpVariable %87 Input
+%89 = OpTypePointer Output %7
+%88 = OpVariable %89 Output
+%1 = OpFunction %7 0 %9
+%10 = OpFunctionParameter %8
+%11 = OpLabel
+%15 = OpLoad %12 %14
+%19 = OpLoad %16 %18
+%22 = OpSampledImage %21 %15 %19
+%23 = OpImageSampleExplicitLod %7 %22 %10 Lod %20
+OpReturnValue %23
+OpFunctionEnd
+%2 = OpFunction %24 0 %26
+%27 = OpFunctionParameter %25
+%28 = OpLabel
+%33 = OpAccessChain %34 %32 %35
+%36 = OpAccessChain %37 %33 %27
+%41 = OpAccessChain %42 %40 %35
+%43 = OpLoad %7 %41
+%44 = OpVectorShuffle %8 %43 %43 0 1
+%45 = OpFunctionCall %7 %1 %44
+%46 = OpCompositeExtract %6 %45 0
+%47 = OpAccessChain %42 %40 %35
+%49 = OpAccessChain %50 %47 %48
+%51 = OpLoad %6 %49
+%52 = OpFAdd %6 %46 %51
+OpStore %36 %52
+OpReturn
+OpFunctionEnd
+%3 = OpFunction %24 0 %54
+%55 = OpFunctionParameter %53
+%56 = OpLabel
+%57 = OpCompositeExtract %25 %55 0
+%58 = OpFunctionCall %24 %2 %57
+OpStore %60 %61
+OpReturn
+OpFunctionEnd
+%4 = OpFunction %7 0 %62
+%63 = OpFunctionParameter %7
+%64 = OpLabel
+%65 = OpVectorShuffle %8 %63 %63 0 1
+%66 = OpFunctionCall %7 %1 %65
+%67 = OpAccessChain %42 %40 %35
+%68 = OpLoad %7 %67
+%69 = OpFAdd %7 %66 %68
+OpReturnValue %69
+OpFunctionEnd
+%5 = OpFunction %25 0 %70
+%71 = OpLabel
+%76 = OpAccessChain %77 %75 %35
+%78 = OpArrayLength %25 %75 %0
+OpReturnValue %78
+OpFunctionEnd
+%82 = OpFunction %24 0 %81
+%83 = OpLabel
+%84 = OpLoad %53 %79
+%85 = OpFunctionCall %24 %3 %84
+OpReturn
+OpFunctionEnd
+%90 = OpFunction %24 0 %81
+%91 = OpLabel
+%92 = OpLoad %7 %86
+%93 = OpFunctionCall %7 %4 %92
+OpStore %88 %93
+OpReturn
+OpFunctionEnd

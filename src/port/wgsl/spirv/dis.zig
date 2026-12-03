@@ -60,11 +60,11 @@ const shapes = [_]Shape{
     .{ .CompositeConstruct, "tri*" },
     .{ .CompositeExtract, "tril*" },
     .{ .SampledImage, "trii" },
-    .{ .ImageSampleImplicitLod, "triio" },
+    .{ .ImageSampleImplicitLod, "triioi*" },
     .{ .ImageSampleExplicitLod, "triioi*" },
     .{ .ImageFetch, "triioi*" },
-    .{ .ImageRead, "triio" },
-    .{ .ImageWrite, "iiio" },
+    .{ .ImageRead, "triioi*" },
+    .{ .ImageWrite, "iiioi*" },
     .{ .ImageQuerySizeLod, "trii" },
     .{ .ImageQuerySize, "tri" },
     .{ .ConvertFToU, "tri" },
@@ -278,6 +278,7 @@ test "a module disassembles with names for the opcodes and enumerants" {
     try b.put(&b.globals, .TypeImage, &.{ 7, void_id, 1, 0, 0, 0, 2, @backingInt(spec.ImageFormat.R32f) });
     try b.put(&b.functions, .ImageSampleExplicitLod, &.{ void_id, 8, 9, 10, @backingInt(spec.ImageOperands.Lod) | @backingInt(spec.ImageOperands.ConstOffset), 11, 12 });
     try b.put(&b.functions, .ImageRead, &.{ void_id, 8, 9, 10, 0 });
+    try b.put(&b.functions, .ImageSampleImplicitLod, &.{ void_id, 8, 9, 10, @backingInt(spec.ImageOperands.ConstOffset), 11 });
     try b.put(&b.functions, .ExtInst, &.{ void_id, 8, 1, @backingInt(spec.Glsl.FAbs), 9 });
     try b.put(&b.functions, .ConstantComposite, &.{ void_id, 5, 6, 7 });
     try b.put(&b.functions, .Return, &.{});
@@ -297,6 +298,7 @@ test "a module disassembles with names for the opcodes and enumerants" {
         \\%7 = OpTypeImage %1 1 0 0 0 2 R32f
         \\%8 = OpImageSampleExplicitLod %1 %9 %10 Lod|ConstOffset %11 %12
         \\%8 = OpImageRead %1 %9 %10 None
+        \\%8 = OpImageSampleImplicitLod %1 %9 %10 ConstOffset %11
         \\%8 = OpExtInst %1 %1 FAbs %9
         \\%5 = OpConstantComposite %1 %6 %7
         \\OpReturn

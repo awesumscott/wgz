@@ -1,8 +1,6 @@
 //! The IR walk: turns a lowered `ir.Module` into SPIR-V 1.3 (docs/design/spirv-emitter.md). The emitter trusts `ir_verify`'s
 //! invariants and has no error path for bad IR; its switches over IR operations are exhaustive, so a new construct is a compile
 //! error here.
-//!
-//! Until the slice that covers them has landed, a texture operation makes `emit` fail with `error.NotYetEmitted`.
 const std = @import("std");
 const ir = @import("../ir.zig");
 const types = @import("../types.zig");
@@ -34,8 +32,8 @@ pub const Output = struct {
     words: []const u32,
 };
 
-/// What `emit` can fail with. `NotYetEmitted`: the module uses an IR operation that no landed slice emits yet.
-pub const Error = error{ OutOfMemory, NotYetEmitted };
+/// What `emit` can fail with: only running out of memory, since it emits every IR operation.
+pub const Error = Allocator.Error;
 
 /// Emits `module`, which must pass `ir_verify`. Everything is allocated in `arena`.
 pub fn emit(arena: Allocator, module: *const ir.Module, opts: Options) Error!Output {
@@ -717,11 +715,23 @@ const Emitter = struct {
                 try e.b.extension("SPV_EXT_demote_to_helper_invocation");
                 try e.b.put(&c.body, .DemoteToHelperInvocation, &.{});
             },
-            .sample,
-            .load_texel,
-            .store_texel,
-            .dimensions,
-            => return error.NotYetEmitted,
+            .sample => |s| try e.texSample(c, i, s),
+            .load_texel => |l| {
+                // A sampled texture is fetched at a level; a storage texture is read.
+                const operands: []const u32 = if (l.level) |level|
+                    &.{ c.vals[l.texture].id, c.vals[l.coords].id, @backingInt(spec.ImageOperands.Lod), c.vals[level].id }
+                else
+                    &.{ c.vals[l.texture].id, c.vals[l.coords].id };
+                try e.value(c, i, if (l.level != null) .ImageFetch else .ImageRead, operands);
+            },
+            .store_texel => |s| try e.b.put(&c.body, .ImageWrite, &.{ c.vals[s.texture].id, c.vals[s.coords].id, c.vals[s.value].id }),
+            .dimensions => |d| {
+                try e.b.capability(.ImageQuery);
+                const texture = c.vals[d.texture].id;
+                if (e.pool.get(c.f.insts[d.texture].type.?) == .texture_storage) return e.value(c, i, .ImageQuerySize, &.{texture});
+                const level = if (d.level) |l| c.vals[l].id else try e.constU32(0);
+                try e.value(c, i, .ImageQuerySizeLod, &.{ texture, level });
+            },
         }
     }
 
@@ -852,6 +862,27 @@ const Emitter = struct {
             .abs => c.vals[i] = if (k == @backingInt(Kind.u)) c.vals[args[0]] else .{ .id = try e.glsl(c, glsl_ops.get(.abs)[k].?, ty, ids) },
             else => c.vals[i] = .{ .id = try e.glsl(c, glsl_ops.get(f)[k].?, ty, ids) },
         }
+    }
+
+    /// `sample` (instruction `i`): the texture and sampler combined by `OpSampledImage` right before the sample, which must use
+    /// it in the same block; an explicit level is the `Lod` image operand, an offset `ConstOffset`.
+    fn texSample(e: *Emitter, c: *FnCtx, i: ir.InstId, s: ir.Sample) Allocator.Error!void {
+        const image_ty = try e.tyId(c.f.insts[s.texture].type.?, .plain);
+        const combined = try e.bodyInst(c, .SampledImage, try e.typeInst(.TypeSampledImage, &.{image_ty}), &.{ c.vals[s.texture].id, c.vals[s.sampler].id });
+        var operands: [5]u32 = .{ combined, c.vals[s.coords].id, @backingInt(spec.ImageOperands.None), 0, 0 };
+        var n: usize = 3;
+        if (s.level == .lod) {
+            operands[2] |= @backingInt(spec.ImageOperands.Lod);
+            operands[n] = c.vals[s.level.lod].id;
+            n += 1;
+        }
+        if (s.offset) |k| {
+            operands[2] |= @backingInt(spec.ImageOperands.ConstOffset);
+            operands[n] = try e.constId(e.m.constants[k].type, e.m.constants[k].value, .plain);
+            n += 1;
+        }
+        // Image operands are optional: none at all for a plain implicit-level sample.
+        try e.value(c, i, if (s.level == .lod) .ImageSampleExplicitLod else .ImageSampleImplicitLod, operands[0..if (n == 3) 2 else n]);
     }
 
     /// A spilled `access` (instruction `i`): the base, as a plain value, is stored to its spill variable, and the element is

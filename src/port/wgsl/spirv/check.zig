@@ -6,9 +6,11 @@
 //! operators, `OpSelect`'s objects, the `GLSL.std.450` functions but `Length`) have the result type. Comparisons take operands
 //! of one type and give bools of their width; conversions keep the component count; a shuffle's result has its vectors'
 //! component type and one component per index; a dot product gives their component type; and the matrix products' operands and
-//! results have the shapes the products call for. Types are compared by id, as SPIR-V requires. Function bodies are made of
-//! blocks: each ends in one terminator, a merge instruction comes right before its branch, branches and merges name labels of
-//! their function, a conditional branch tests a bool, and returns fit the function's result type.
+//! results have the shapes the products call for. `OpSampledImage` combines an image and a sampler into that image's sampled
+//! image type, and the sample, fetch, read, write and size query instructions agree with their image type (`Module.image`).
+//! Types are compared by id, as SPIR-V requires. Function bodies are made of blocks: each ends in one terminator, a merge
+//! instruction comes right before its branch, branches and merges name labels of their function, a conditional branch tests a
+//! bool, and returns fit the function's result type.
 //!
 //! naga's SPIR-V front end rebuilds types from the operands and so accepts a result type that disagrees with them; this check
 //! runs over every module the emitter's unit tests, the goldens and the naga runner emit. spirv-val checks the same rules in
@@ -127,9 +129,75 @@ const Module = struct {
     }
 
     /// `Op<name> %<result>: ` and the formatted rest.
+    /// For an instruction without a result (`OpImageWrite`), its first operand stands in for the result.
     fn say(gpa: Allocator, i: Inst, comptime fmt: []const u8, args: anytype) Allocator.Error![]const u8 {
-        const head = try std.fmt.allocPrint(gpa, "Op{s} %{d}: ", .{ @tagName(i.op), i.operands[1] });
+        const at: usize = if (dis.resultType(i) == null) 0 else 1;
+        const head = try std.fmt.allocPrint(gpa, "Op{s} %{d}: ", .{ @tagName(i.op), i.operands[at] });
         return std.mem.concat(gpa, u8, &.{ head, try std.fmt.allocPrint(gpa, fmt, args) });
+    }
+
+    /// Whether `ty` is a type defined by `def`.
+    fn isA(m: *const Module, ty: u32, def: spec.Op) bool {
+        const d = m.defs.get(ty) orelse return false;
+        return d.op == def;
+    }
+
+    /// Checks `OpSampledImage` `i`: an image and a sampler, combined into the sampled image type of that image.
+    fn sampledImage(m: *const Module, gpa: Allocator, i: Inst) Allocator.Error!?[]const u8 {
+        const img = m.typeOf(i.operands[2]);
+        if (!m.isA(img, .TypeImage)) return try say(gpa, i, "operand %{d} is not an image", .{i.operands[2]});
+        if (!m.isA(m.typeOf(i.operands[3]), .TypeSampler)) return try say(gpa, i, "operand %{d} is not a sampler", .{i.operands[3]});
+        const r = m.defs.get(i.operands[0]);
+        if (r == null or r.?.op != .TypeSampledImage or r.?.operands[1] != img) return try say(gpa, i, "the result type %{d} is not the sampled image of %{d}", .{ i.operands[0], img });
+        return null;
+    }
+
+    /// Checks image instruction `i` (a sample, fetch, read, write or size query) against its image type: the image's `Sampled`
+    /// (1 for a sample, fetch or `OpImageQuerySizeLod`, 2 for a read, write or `OpImageQuerySize`), a coordinate of two floats
+    /// (sample) or integers, a result or texel of four components of the image's sampled type, a size of two integers, and the
+    /// image operands: `Lod` a float (sample) or integer scalar, `ConstOffset` two integers.
+    fn image(m: *const Module, gpa: Allocator, i: Inst) Allocator.Error!?[]const u8 {
+        const write = i.op == .ImageWrite;
+        const ops = if (write) i.operands else i.operands[2..];
+        const sample = i.op == .ImageSampleImplicitLod or i.op == .ImageSampleExplicitLod;
+        var ty = m.typeOf(ops[0]);
+        if (sample) {
+            if (!m.isA(ty, .TypeSampledImage)) return try say(gpa, i, "operand %{d} is not a sampled image", .{ops[0]});
+            ty = m.defs.get(ty).?.operands[1];
+        }
+        if (!m.isA(ty, .TypeImage)) return try say(gpa, i, "operand %{d} is not an image", .{ops[0]});
+        const img = m.defs.get(ty).?;
+        const want: u32 = switch (i.op) {
+            .ImageRead, .ImageWrite, .ImageQuerySize => 2,
+            else => 1,
+        };
+        if (img.operands[6] != want) return try say(gpa, i, "the image %{d} has Sampled {d}, not {d}", .{ ty, img.operands[6], want });
+        if (i.op == .ImageQuerySizeLod or i.op == .ImageQuerySize) {
+            const r = m.vecOf(i.operands[0]);
+            if (!m.isA(r.comp, .TypeInt) or r.n != 2) return try say(gpa, i, "the result type %{d} is not 2 integers", .{i.operands[0]});
+            if (i.op == .ImageQuerySizeLod and !m.isA(m.typeOf(ops[1]), .TypeInt)) return try say(gpa, i, "the level %{d} is not an integer", .{ops[1]});
+            return null;
+        }
+        const coord_comp: spec.Op = if (sample) .TypeFloat else .TypeInt;
+        const coord = m.vecOf(m.typeOf(ops[1]));
+        if (!m.isA(coord.comp, coord_comp) or coord.n != 2) return try say(gpa, i, "the coordinate %{d} is not 2 components of Op{s}", .{ ops[1], @tagName(coord_comp) });
+        const texel = if (write) m.typeOf(ops[2]) else i.operands[0];
+        const t = m.vecOf(texel);
+        if (t.comp != img.operands[1] or t.n != 4) return try say(gpa, i, "the {s} %{d} is not 4 components of %{d}", .{ if (write) "texel type" else "result type", texel, img.operands[1] });
+        const at: usize = if (write) 3 else 2;
+        if (ops.len <= at) return null;
+        const mask = ops[at];
+        var next = at + 1;
+        if (mask & @backingInt(spec.ImageOperands.Lod) != 0) {
+            const lod_comp: spec.Op = if (sample) .TypeFloat else .TypeInt;
+            if (!m.isA(m.typeOf(ops[next]), lod_comp)) return try say(gpa, i, "the Lod %{d} is not an Op{s} scalar", .{ ops[next], @tagName(lod_comp) });
+            next += 1;
+        }
+        if (mask & @backingInt(spec.ImageOperands.ConstOffset) != 0) {
+            const o = m.vecOf(m.typeOf(ops[next]));
+            if (!m.isA(o.comp, .TypeInt) or o.n != 2) return try say(gpa, i, "the ConstOffset %{d} is not 2 integers", .{ops[next]});
+        }
+        return null;
     }
 
     const MatOrWhy = union(enum) { mat: Mat, why: []const u8 };
@@ -260,6 +328,10 @@ pub fn types(gpa: Allocator, insts: []const Inst) Allocator.Error!?[]const u8 {
                 if (ty != i.operands[0]) return try std.fmt.allocPrint(gpa, "OpCompositeExtract %{d}: the result type %{d} is not %{d}", .{ r, i.operands[0], ty });
             },
             .CompositeConstruct => if (try m.construct(gpa, i)) |why| return why,
+            .SampledImage => if (try m.sampledImage(gpa, i)) |why| return why,
+            .ImageSampleImplicitLod, .ImageSampleExplicitLod, .ImageFetch, .ImageRead, .ImageWrite, .ImageQuerySizeLod, .ImageQuerySize => {
+                if (try m.image(gpa, i)) |why| return why;
+            },
             .SNegate, .FNegate, .IAdd, .FAdd, .ISub, .FSub, .IMul, .FMul, .UDiv, .SDiv, .FDiv, .UMod, .SRem, .FRem, .LogicalOr, .LogicalAnd, .LogicalNot, .BitwiseOr, .BitwiseXor, .BitwiseAnd, .Not => {
                 if (try m.same(gpa, i, i.operands[2..], i.operands[0])) |why| return why;
             },
@@ -627,6 +699,66 @@ test "comparisons, conversions, shuffles, dot products and matrix products have 
         .{ .last = &.{ op(.VectorTimesMatrix), 43, 80, 51, 51 }, .says = "OpVectorTimesMatrix %80: operand %51 is not a matrix" },
         .{ .last = &.{ op(.MatrixTimesMatrix), 48, 80, 51, 54 }, .says = "OpMatrixTimesMatrix %80: operand %51 is not a matrix" },
         .{ .last = &.{ op(.MatrixTimesMatrix), 48, 80, 54, 51 }, .says = "OpMatrixTimesMatrix %80: operand %51 is not a matrix" },
+    };
+    for (cases) |c| {
+        const why = (try verdict(a, &(good ++ .{c.last}))) orelse return error.TestUnexpectedResult;
+        try testing.expect(std.mem.indexOf(u8, why, c.says) != null);
+    }
+}
+
+test "image instructions agree with their image types" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const lod = @backingInt(spec.ImageOperands.Lod);
+    const offset = @backingInt(spec.ImageOperands.ConstOffset);
+    // %40 f32, %41 vec2, %42 vec4, %43 a sampled f32 image, %44 its sampled image, %45 sampler, %46 a storage f32 image, %47 i32,
+    // %48 ivec2, and a value of each: %50 image, %51 sampler, %52 vec2, %53 f32, %54 ivec2, %55 i32, %56 storage image, %57 vec4.
+    const good = [_][]const u32{
+        &.{ op(.TypeFloat), 40, 32 },
+        &.{ op(.TypeVector), 41, 40, 2 },
+        &.{ op(.TypeVector), 42, 40, 4 },
+        &.{ op(.TypeImage), 43, 40, 1, 0, 0, 0, 1, 0 },
+        &.{ op(.TypeSampledImage), 44, 43 },
+        &.{ op(.TypeSampler), 45 },
+        &.{ op(.TypeImage), 46, 40, 1, 0, 0, 0, 2, @backingInt(spec.ImageFormat.R32f) },
+        &.{ op(.TypeInt), 47, 32, 1 },
+        &.{ op(.TypeVector), 48, 47, 2 },
+        &.{ op(.FunctionParameter), 43, 50 },
+        &.{ op(.FunctionParameter), 45, 51 },
+        &.{ op(.FunctionParameter), 41, 52 },
+        &.{ op(.FunctionParameter), 40, 53 },
+        &.{ op(.FunctionParameter), 48, 54 },
+        &.{ op(.FunctionParameter), 47, 55 },
+        &.{ op(.FunctionParameter), 46, 56 },
+        &.{ op(.FunctionParameter), 42, 57 },
+        &.{ op(.SampledImage), 44, 60, 50, 51 },
+        &.{ op(.ImageSampleImplicitLod), 42, 61, 60, 52 },
+        &.{ op(.ImageSampleExplicitLod), 42, 62, 60, 52, lod | offset, 53, 54 },
+        &.{ op(.ImageSampleImplicitLod), 42, 63, 60, 52, offset, 54 },
+        &.{ op(.ImageFetch), 42, 64, 50, 54, lod, 55 },
+        &.{ op(.ImageRead), 42, 65, 56, 54 },
+        &.{ op(.ImageWrite), 56, 54, 57 },
+        &.{ op(.ImageQuerySizeLod), 4, 66, 50, 55 },
+        &.{ op(.ImageQuerySize), 4, 67, 56 },
+    };
+    try testing.expectEqual(@as(?[]const u8, null), try verdict(a, &good));
+    const cases = [_]struct { last: []const u32, says: []const u8 }{
+        .{ .last = &.{ op(.SampledImage), 44, 80, 51, 51 }, .says = "OpSampledImage %80: operand %51 is not an image" },
+        .{ .last = &.{ op(.SampledImage), 44, 80, 50, 50 }, .says = "OpSampledImage %80: operand %50 is not a sampler" },
+        .{ .last = &.{ op(.SampledImage), 42, 80, 50, 51 }, .says = "OpSampledImage %80: the result type %42 is not the sampled image of %43" },
+        .{ .last = &.{ op(.ImageSampleImplicitLod), 42, 80, 50, 52 }, .says = "OpImageSampleImplicitLod %80: operand %50 is not a sampled image" },
+        .{ .last = &.{ op(.ImageFetch), 42, 80, 51, 54, lod, 55 }, .says = "OpImageFetch %80: operand %51 is not an image" },
+        .{ .last = &.{ op(.ImageFetch), 42, 80, 56, 54, lod, 55 }, .says = "OpImageFetch %80: the image %46 has Sampled 2, not 1" },
+        .{ .last = &.{ op(.ImageQuerySize), 42, 80, 56 }, .says = "OpImageQuerySize %80: the result type %42 is not 2 integers" },
+        .{ .last = &.{ op(.ImageQuerySizeLod), 4, 80, 50, 53 }, .says = "OpImageQuerySizeLod %80: the level %53 is not an integer" },
+        .{ .last = &.{ op(.ImageFetch), 42, 80, 50, 52, lod, 55 }, .says = "OpImageFetch %80: the coordinate %52 is not 2 components of OpTypeInt" },
+        .{ .last = &.{ op(.ImageSampleImplicitLod), 42, 80, 60, 54 }, .says = "OpImageSampleImplicitLod %80: the coordinate %54 is not 2 components of OpTypeFloat" },
+        .{ .last = &.{ op(.ImageRead), 41, 80, 56, 54 }, .says = "OpImageRead %80: the result type %41 is not 4 components of %40" },
+        .{ .last = &.{ op(.ImageWrite), 56, 54, 52 }, .says = "OpImageWrite %56: the texel type %41 is not 4 components of %40" },
+        .{ .last = &.{ op(.ImageSampleExplicitLod), 42, 80, 60, 52, lod, 55 }, .says = "OpImageSampleExplicitLod %80: the Lod %55 is not an OpTypeFloat scalar" },
+        .{ .last = &.{ op(.ImageFetch), 42, 80, 50, 54, lod, 53 }, .says = "OpImageFetch %80: the Lod %53 is not an OpTypeInt scalar" },
+        .{ .last = &.{ op(.ImageSampleImplicitLod), 42, 80, 60, 52, offset, 52 }, .says = "OpImageSampleImplicitLod %80: the ConstOffset %52 is not 2 integers" },
     };
     for (cases) |c| {
         const why = (try verdict(a, &(good ++ .{c.last}))) orelse return error.TestUnexpectedResult;

@@ -34,12 +34,7 @@ fn wordsOf(arena: std.mem.Allocator, w: *std.Io.Writer, path: []const u8, text: 
         try result.render(w, src);
         return null;
     };
-    const out = wgsl.spirv.emit(arena, &module, .{}) catch |e| {
-        if (e != error.NotYetEmitted) return e;
-        try w.print("{s}: not yet emitted\n", .{path});
-        return null;
-    };
-    return out.words;
+    return (try wgsl.spirv.emit(arena, &module, .{})).words;
 }
 
 /// Writes the disassembly of `path` and spirv-val's verdict to `w`. Returns whether the file gave a valid module.
@@ -105,7 +100,7 @@ test "an invalid fixture prints spirv-val's message" {
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "Block") != null);
 }
 
-test "WGSL is compiled and emitted; front-end errors, unwritten modules and bad assembly are reported" {
+test "WGSL is compiled and emitted; front-end errors and bad assembly are reported" {
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
     const gpa = std.testing.allocator;
@@ -115,10 +110,6 @@ test "WGSL is compiled and emitted; front-end errors, unwritten modules and bad 
     out.clearRetainingCapacity();
     try std.testing.expect(!try report(gpa, &out.writer, "b.wgsl", "fn f() { let x = 1 +; }"));
     try std.testing.expect(std.mem.startsWith(u8, out.written(), "b.wgsl:1:21: error: "));
-    out.clearRetainingCapacity();
-    // A texture load is outside what the landed slices emit (slice 5).
-    try std.testing.expect(!try report(gpa, &out.writer, "c.wgsl", "@group(0) @binding(0) var t: texture_2d<f32>;\n@fragment fn fs() -> @location(0) vec4f { return textureLoad(t, vec2i(0), 0); }"));
-    try std.testing.expectEqualStrings("c.wgsl: not yet emitted\n", out.written());
     out.clearRetainingCapacity();
     try std.testing.expect(!try report(gpa, &out.writer, "d.spvasm", "OpCapability Shader\n%1 = OpNoSuchThing\n"));
     try std.testing.expect(std.mem.startsWith(u8, out.written(), "d.spvasm:2:"));
