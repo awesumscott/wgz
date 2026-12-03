@@ -99,6 +99,30 @@ test "frame loop: a surface that cannot be configured reports failed acquires an
     try shared.unconfigurable(Window, .caller);
 }
 
+test "frame loop: a stop wakes a loop sleeping in a long idle wait" {
+    try shared.stopWakesIdle(Window, .spawned);
+}
+
+test "frame loop: a stop wakes a loop sleeping in a long idle wait (FrameLoop.run on the caller thread)" {
+    try shared.stopWakesIdle(Window, .caller);
+}
+
+test "frame loop: a callback on the loop thread can stop it (tick, frame, closure), and the run ends with stopped queued" {
+    try shared.quitsFromCallbacks(Window, .spawned);
+}
+
+test "frame loop: a callback on the loop thread can stop it (tick, frame, closure), and the run ends with stopped queued (FrameLoop.run on the caller thread)" {
+    try shared.quitsFromCallbacks(Window, .caller);
+}
+
+test "frame loop: a tick sets the poll interval in nanoseconds and the polling ticks follow it" {
+    try shared.pollPacing(Window, .spawned);
+}
+
+test "frame loop: a tick sets the poll interval in nanoseconds and the polling ticks follow it (FrameLoop.run on the caller thread)" {
+    try shared.pollPacing(Window, .caller);
+}
+
 test "frame loop: run on the calling thread runs every callback there, takes work from other threads and stops from another" {
     try shared.callerThread(Window);
 }
