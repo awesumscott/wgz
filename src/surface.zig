@@ -103,7 +103,12 @@ pub const Surface = struct {
         if (c.wgpuSurfaceGetCapabilities(self.handle, adapter.handle, &caps) != c.WGPUStatus_Success) return null;
         defer c.wgpuSurfaceCapabilitiesFreeMembers(caps);
         if (caps.formatCount == 0) return null;
-        const fmts = caps.formats[0..caps.formatCount];
+        return pickFormat(caps.formats[0..caps.formatCount]);
+    }
+
+    /// bgra8_unorm or rgba8_unorm if `fmts` has one (in that order), else the first; null for none.
+    fn pickFormat(fmts: []const c.WGPUTextureFormat) ?gpu.TextureFormat {
+        if (fmts.len == 0) return null;
         for ([_]gpu.TextureFormat{ .bgra8_unorm, .rgba8_unorm }) |want| {
             for (fmts) |f| if (f == @backingInt(want)) return want;
         }
@@ -161,3 +166,14 @@ pub const Surface = struct {
         _ = c.wgpuSurfacePresent(self.handle);
     }
 };
+
+test "the preferred format is bgra8 or rgba8 when offered, else the first, else none" {
+    const t = std.testing;
+    const bgra: c.WGPUTextureFormat = @backingInt(gpu.TextureFormat.bgra8_unorm);
+    const rgba: c.WGPUTextureFormat = @backingInt(gpu.TextureFormat.rgba8_unorm);
+    const rgba16: c.WGPUTextureFormat = @backingInt(gpu.TextureFormat.rgba16_float);
+    try t.expectEqual(gpu.TextureFormat.bgra8_unorm, Surface.pickFormat(&.{ rgba16, rgba, bgra }).?);
+    try t.expectEqual(gpu.TextureFormat.rgba8_unorm, Surface.pickFormat(&.{ rgba16, rgba }).?);
+    try t.expectEqual(gpu.TextureFormat.rgba16_float, Surface.pickFormat(&.{rgba16}).?);
+    try t.expect(Surface.pickFormat(&.{}) == null);
+}

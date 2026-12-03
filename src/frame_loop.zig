@@ -59,7 +59,7 @@ pub const Event = union(enum) {
     /// The message of a `gpu_error` event.
     pub fn gpuMessage(self: *const Event) []const u8 {
         return switch (self.*) {
-            .gpu_error => |g| g.msg[0..g.len],
+            .gpu_error => |*g| g.msg[0..g.len],
             else => "",
         };
     }
@@ -427,10 +427,8 @@ pub const FrameLoop = struct {
                     continue;
                 },
             }
-            const tex = fr.texture orelse {
-                retryPause(mb, &failures);
-                continue;
-            };
+            // A successful acquire (`ok` or `suboptimal`) always carries a texture.
+            const tex = fr.texture.?;
             defer fr.deinit();
             const view = tex.createView(.{}) catch {
                 _ = mb.emit(.{ .frame_error = "CreateFailed" });

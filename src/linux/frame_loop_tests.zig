@@ -113,6 +113,18 @@ test "frame loop: invalidate yields one forced frame from an idle loop" {
     try shared.invalidates(Window);
 }
 
+test "frame loop: commands, a failing tick or frame, device errors and a window sized to nothing and back" {
+    const rig = try Rig.start();
+    defer rig.stop();
+    try shared.commandsAndErrors(Window);
+}
+
+test "frame loop: a surface that cannot be configured reports failed acquires and retries without a frame (port only)" {
+    const rig = try Rig.start();
+    defer rig.stop();
+    try shared.unconfigurable(Window);
+}
+
 /// What the frame callback clears to, as 0xRRGGBB; the test changes it between frames.
 const Colour = struct {
     rgb: std.atomic.Value(u32),

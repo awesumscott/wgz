@@ -414,3 +414,149 @@ pub fn invalidates(comptime W: type) !void {
     try std.testing.expectEqual(frames + 2, loop.frameCount());
     try std.testing.expectEqual(forced + 2, gate.forced.load(.acquire));
 }
+
+/// A tick and a frame that fail when told to, and a command handler that counts.
+const Probe = struct {
+    tick_fails: std.atomic.Value(bool) = .init(false),
+    frame_fails: std.atomic.Value(bool) = .init(false),
+    dirty: std.atomic.Value(bool) = .init(false),
+    commands: std.atomic.Value(u32) = .init(0),
+    last_command: std.atomic.Value(u64) = .init(0),
+
+    fn tick(p: ?*anyopaque, _: *frame_loop.Tick) anyerror!frame_loop.TickResult {
+        const self: *Probe = @ptrCast(@alignCast(p.?));
+        if (self.tick_fails.swap(false, .acq_rel)) return error.TickFailed;
+        return if (self.dirty.swap(false, .acq_rel)) .render else .idle;
+    }
+    fn frame(p: ?*anyopaque, f: *frame_loop.Frame) anyerror!void {
+        const self: *Probe = @ptrCast(@alignCast(p.?));
+        if (self.frame_fails.swap(false, .acq_rel)) return error.FrameFailed;
+        return clearFrame(null, f);
+    }
+    fn command(p: ?*anyopaque, _: *frame_loop.FrameLoop, tag: u32, a: u64, b: u64) void {
+        const self: *Probe = @ptrCast(@alignCast(p.?));
+        self.last_command.store(@as(u64, tag) << 32 | a + b, .release);
+        _ = self.commands.fetchAdd(1, .acq_rel);
+    }
+};
+
+/// Polls the loop's events until `want` accepts one (the others are dropped) or `deadline_ms` has passed.
+fn waitEvent(loop: *frame_loop.FrameLoop, comptime want: fn (frame_loop.Event) bool, deadline_ms: u64) bool {
+    const t0 = sync.nowNs();
+    while (sync.nowNs() - t0 < deadline_ms * 1_000_000) {
+        while (loop.pollEvent()) |ev| if (want(ev)) return true;
+        sync.sleepMs(5);
+    }
+    return false;
+}
+
+const Want = struct {
+    fn presentMode(ev: frame_loop.Event) bool {
+        return ev == .reconfigured and ev.reconfigured.reason == .present_mode;
+    }
+    fn tickError(ev: frame_loop.Event) bool {
+        return ev == .frame_error and std.mem.eql(u8, ev.frame_error, "TickFailed");
+    }
+    fn frameError(ev: frame_loop.Event) bool {
+        return ev == .frame_error and std.mem.eql(u8, ev.frame_error, "FrameFailed");
+    }
+    fn gpuError(ev: frame_loop.Event) bool {
+        // `gpuMessage` borrows from the event it is called on, so call it on one that outlives the comparison.
+        const e = ev;
+        return e == .gpu_error and e.gpu_error.kind == .validation and std.mem.eql(u8, e.gpuMessage(), "bad thing");
+    }
+    fn restored(ev: frame_loop.Event) bool {
+        return ev == .reconfigured and ev.reconfigured.width == 320 and ev.reconfigured.height == 200 and ev.reconfigured.reason == .resize;
+    }
+    fn surfaceFailed(ev: frame_loop.Event) bool {
+        return ev == .surface_problem and ev.surface_problem == .failed;
+    }
+};
+
+/// The loop's host interface: a present mode command, a user command, a failing tick and a failing frame (each reported, and the
+/// frame still presented), a device error forwarded as an event, and a window sized to nothing and back.
+pub fn commandsAndErrors(comptime W: type) !void {
+    const alloc = std.testing.allocator;
+    var win = try W.open(alloc, 320, 200);
+    defer win.close();
+
+    var loop: frame_loop.FrameLoop = .{};
+    var hook: Hook = .{ .loop = &loop };
+    win.setMetricsHook(Hook.onMetrics, &hook);
+    const instance = try gpu.Instance.init();
+    defer instance.deinit();
+    const surf = try win.createSurface(instance);
+    defer surf.deinit();
+    const adapter = try instance.requestAdapter(.{ .backend_type = gpu.default_backend });
+    defer adapter.deinit();
+    const device = try adapter.requestDevice(instance, .{ .on_error = frame_loop.FrameLoop.gpuErrorCallback, .on_error_ctx = &loop });
+    defer device.deinit();
+    const fmt = surf.preferredFormat(adapter) orelse return error.NoFormat;
+
+    var probe: Probe = .{};
+    loop.init(.{ .surface = surf, .device = device, .format = fmt, .metrics = win.metrics(), .on_frame = Probe.frame, .on_tick = Probe.tick, .on_command = Probe.command, .userdata = &probe, .input = win.queue(), .idle_ms = 60_000 });
+    try loop.start();
+    defer loop.stop();
+    try std.testing.expect(waitFrames(&loop, 1, 10_000));
+
+    try std.testing.expect(loop.post(.{ .set_present_mode = .fifo }));
+    try std.testing.expect(waitEvent(&loop, Want.presentMode, 10_000));
+
+    try std.testing.expect(loop.post(.{ .user = .{ .tag = 7, .a = 1, .b = 2 } }));
+    const t0 = sync.nowNs();
+    while (probe.commands.load(.acquire) == 0 and sync.nowNs() - t0 < 10_000_000_000) sync.sleepMs(5);
+    try std.testing.expectEqual(@as(u32, 1), probe.commands.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 7) << 32 | 3, probe.last_command.load(.acquire));
+
+    // A tick that fails is reported and the frame is drawn anyway; so is one whose frame callback fails.
+    var frames = loop.frameCount();
+    probe.tick_fails.store(true, .release);
+    loop.wake();
+    try std.testing.expect(waitEvent(&loop, Want.tickError, 10_000));
+    try std.testing.expect(waitFrames(&loop, frames + 1, 10_000));
+    frames = loop.frameCount();
+    probe.frame_fails.store(true, .release);
+    probe.dirty.store(true, .release);
+    loop.wake();
+    try std.testing.expect(waitEvent(&loop, Want.frameError, 10_000));
+    try std.testing.expect(waitFrames(&loop, frames + 1, 10_000));
+
+    frame_loop.FrameLoop.gpuErrorCallback(.validation, "bad thing", &loop);
+    try std.testing.expect(waitEvent(&loop, Want.gpuError, 10_000));
+
+    // A minimised window has no swapchain; restoring it makes one at the old size and a frame is owed again.
+    loop.resize(.{ .width = 0, .height = 0 });
+    sync.sleepMs(100);
+    frames = loop.frameCount();
+    loop.resize(.{ .width = 320, .height = 200 });
+    try std.testing.expect(waitEvent(&loop, Want.restored, 10_000));
+    try std.testing.expect(waitFrames(&loop, frames + 1, 10_000));
+}
+
+/// A swapchain the surface cannot make (a usage it lacks) leaves the surface unconfigured: every acquire fails, which the loop
+/// reports as a problem and retries from a clean configure, without spinning (port only: wgpu-native aborts on the invalid usage).
+pub fn unconfigurable(comptime W: type) !void {
+    if (gpu.impl != .port) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var win = try W.open(alloc, 320, 200);
+    defer win.close();
+
+    var loop: frame_loop.FrameLoop = .{};
+    var hook: Hook = .{ .loop = &loop };
+    win.setMetricsHook(Hook.onMetrics, &hook);
+    const instance = try gpu.Instance.init();
+    defer instance.deinit();
+    const surf = try win.createSurface(instance);
+    defer surf.deinit();
+    const adapter = try instance.requestAdapter(.{ .backend_type = gpu.default_backend });
+    defer adapter.deinit();
+    const device = try adapter.requestDevice(instance, .{ .on_error = frame_loop.FrameLoop.gpuErrorCallback, .on_error_ctx = &loop });
+    defer device.deinit();
+    const fmt = surf.preferredFormat(adapter) orelse return error.NoFormat;
+
+    loop.init(.{ .surface = surf, .device = device, .format = fmt, .metrics = win.metrics(), .on_frame = clearFrame, .usage = .{ .storage_binding = true }, .input = win.queue() });
+    try loop.start();
+    defer loop.stop();
+    try std.testing.expect(waitEvent(&loop, Want.surfaceFailed, 10_000));
+    try std.testing.expectEqual(@as(u64, 0), loop.frameCount());
+}

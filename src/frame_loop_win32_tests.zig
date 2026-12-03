@@ -62,3 +62,11 @@ test "frame loop: driver acquire and present faults reconfigure the surface and 
 test "frame loop: invalidate yields one forced frame from an idle loop" {
     try shared.invalidates(Window);
 }
+
+test "frame loop: commands, a failing tick or frame, device errors and a window sized to nothing and back" {
+    try shared.commandsAndErrors(Window);
+}
+
+test "frame loop: a surface that cannot be configured reports failed acquires and retries without a frame (port only)" {
+    try shared.unconfigurable(Window);
+}
