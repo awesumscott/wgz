@@ -157,16 +157,6 @@ Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled in prism 
 </details>
 
 
-- [ ] `01M8R44HM` Linux desktop window + input: an X11 (and/or Wayland) window that wgz owns, its Vulkan surface, and key/text/IME/pointer/focus/metrics into input.InputQueue — the Linux counterpart of win32 HostWindow/ChildWindow (design first) #design #linux (docs/design/linux-window.md)
-
-  <details><summary>Why: prism ruled (its decision 01M8QSBZJ, 2026-12-01) to build its…</summary>
-
-  Why: prism ruled (its decision 01M8QSBZJ, 2026-12-01) to build its desktop window host on wgz rather than SDL3 or its own X11 code, and to wait for Linux/macOS until wgz has them. Today wgz's surfaces are a Win32 child HWND, Android ANativeWindow and the web canvas; README lists X11 and CAMetalLayer as later. Not urgent: prism ships Windows first.
-
-  Design first (a Fable agent): X11 vs Wayland vs both, and how each gets a Vulkan surface (VK_KHR_xcb/xlib_surface need a real libxcb/Xlib connection, VK_KHR_wayland_surface a libwayland wl_display: decide what C client library wgz accepts, and how that fits the Zig port's goal of one language to the driver); the input path to the same input.InputEvent contract the Win32 and web backends already meet (Key = DOM code from the physical keycode, text only while setTextInput is on with the caret rect placing the platform IME, focus loss releases held keys, pointer ids/wheel/enter-leave, Metrics.scale fractional); frame_loop on Linux; what this WSL2 box can gate (lavapipe, WSLg X11/Wayland sockets, Xvfb) vs hands-on. Inputs: prism's docs/desktop-host.md (its Shell interface and the per-OS research), wgz's surface_win32.zig and input.zig contracts.
-
-  </details>
-
 - [ ] `01M8XF4G5` Linux window X1: the X11 wire client in Zig and HostWindow/ChildWindow on it (create, bounds, title, close, pump/wait/wake, metrics and damage hooks, Xft.dpi scale) #linux #x11 (docs/design/linux-window.md)
 
   <details><summary>Design: docs/design/linux-window.md, slice X1. wgz speaks X11 on its…</summary>
@@ -292,6 +282,19 @@ Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled in prism 
   <details><summary>Wanted, not required: prism assumes 60 Hz and three lines per notch…</summary>
 
   Wanted, not required: prism assumes 60 Hz and three lines per notch until these exist. Raised by prism's desktop-host design (prism docs/desktop-host.md, commit 34b4854; prism task 01M8QSBE9).
+
+  </details>
+
+- [ ] `01M8XMYCE` InputEvent.preedit: the in-progress composition (text, cursor range) on every backend, for consumers that draw it #design (docs/design/linux-window.md)
+
+  <details><summary>Owner ruling 2026-12-03 (linux-window.md ruling 3): Wayland's…</summary>
+
+  Owner ruling 2026-12-03 (linux-window.md ruling 3): Wayland's text-input-v3 leaves preedit to the client, so InputEvent gains a preedit event (UTF-8 text and cursor range; empty clears). Before W4 (01M8XF5MP), since it changes the contract Win32 and web meet.
+  - Win32: WM_IME_COMPOSITION GCS_COMPSTR/GCS_CURSORPOS, only when the consumer opts in (otherwise the IME's own composition window stays, as today).
+  - Web: compositionstart/update/end.
+  - Linux X11 (X6): keeps the daemon-drawn composition unless the consumer opts in, then declares the preedit capability.
+  - Docs: input contract, README.
+  Accepts: each backend's tests deliver preedit then the commit, and a cancelled composition ends with an empty preedit; with the opt-in off, nothing changes.
 
   </details>
 

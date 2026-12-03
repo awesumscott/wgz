@@ -95,3 +95,9 @@
 {"op":"setState","id":"01M6VW9FT5FVPR8W45W5Z2NM13","state":"submitted","ts":1796287178369}
 {"op":"setState","id":"01M6SABC1Z75G57KFF5JC38FSA","state":"leased","holder":"agent-a222ff2d","ts":1796284547327}
 {"op":"setState","id":"01M6SABC1Z75G57KFF5JC38FSA","state":"submitted","ts":1796287655504}
+{"op":"add","id":"01M8XMYCEH6X90YHETAEP3KMN7","title":"InputEvent.preedit: the in-progress composition (text, cursor range) on every backend, for consumers that draw it","body":"Owner ruling 2026-12-03 (linux-window.md ruling 3): Wayland's text-input-v3 leaves preedit to the client, so InputEvent gains a preedit event (UTF-8 text and cursor range; empty clears). Before W4 (01M8XF5MP), since it changes the contract Win32 and web meet.\n- Win32: WM_IME_COMPOSITION GCS_COMPSTR/GCS_CURSORPOS, only when the consumer opts in (otherwise the IME's own composition window stays, as today).\n- Web: compositionstart/update/end.\n- Linux X11 (X6): keeps the daemon-drawn composition unless the consumer opts in, then declares the preedit capability.\n- Docs: input contract, README.\nAccepts: each backend's tests deliver preedit then the commit, and a cancelled composition ends with an empty preedit; with the opt-in off, nothing changes.","tags":["design"],"short":"01M8XMYCE","ts":1796291375570}
+{"op":"in","task":"01M8XMYCEH6X90YHETAEP3KMN7","arc":"01M8R44HJXAW0VG0QHF9DH6WVX","seq":0,"ts":1796291375577}
+{"op":"docref","id":"01M8XMYCEH6X90YHETAEP3KMN7","doc_id":"linux-window","ts":1796291375595}
+{"op":"dep","from":"01M8XF5MP2A08SJZWY52MB604Z","to":"01M8XMYCEH6X90YHETAEP3KMN7","ts":1796291375627}
+{"op":"dep","from":"01M8XF56QAP8XBDAKDSBWKVR6M","to":"01M8XF5N22MPF0SCPVHNHA5E3Y","ts":1796291375666}
+{"op":"setState","id":"01M8R44HMSK6NWPFG4Y9TQM8YR","state":"done","ts":1796291375696}
