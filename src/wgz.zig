@@ -76,11 +76,16 @@ test {
     _ = tick;
     if (!gpu.is_wasm) _ = @import("frame_loop.zig");
     if (!gpu.is_wasm) _ = @import("surface.zig");
+    if (!gpu.is_wasm) {
+        _ = @import("linux/keysym.zig");
+        _ = @import("linux/compose.zig");
+    }
     if (is_linux_desktop) {
         _ = @import("linux/x11_tests.zig");
         _ = @import("linux/window_tests.zig");
         _ = @import("linux/x11_xkb_tests.zig");
         _ = @import("linux/window_keys_tests.zig");
+        _ = @import("linux/window_text_tests.zig");
         _ = @import("linux/frame_loop_tests.zig");
         _ = @import("linux/x11_xi2_tests.zig");
     }

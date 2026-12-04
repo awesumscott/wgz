@@ -1182,7 +1182,7 @@ fn hostTool(b: *std.Build, file: []const u8, imports: []const std.Build.Module.I
 
 /// Zig tools that replace scripting: each tool's tests join `test_step`.
 /// `check-style`: zig fmt and JS indentation over the tracked files. `gen-enums`: rewrites `web/wgz_enums.js` from the
-/// translated `webgpu.h`. `check-enums`: fails when the checked-in `web/wgz_enums.js` differs from that output; returned so
+/// translated `webgpu.h`. `gen-keysym`: rewrites `src/linux/keysym_table.zig` from X11's `keysymdef.h`. `check-enums`: fails when the checked-in `web/wgz_enums.js` differs from that output; returned so
 /// the steps that ship or load the file can depend on it. `tools/coverage.zig` is run by `tools/coverage.sh`.
 fn addTools(b: *std.Build, test_step: *std.Build.Step) !*std.Build.Step {
     // webgpu.h alone (no WGZ_NATIVE, so no wgpu.h), exactly what the wasm build sees; enum values are target independent.
@@ -1197,7 +1197,7 @@ fn addTools(b: *std.Build, test_step: *std.Build.Step) !*std.Build.Step {
     const input_mod = hostTool(b, "src/input.zig", &.{});
     const enums_mod = hostTool(b, "tools/gen_enums.zig", &.{ .{ .name = "c", .module = tc.mod }, .{ .name = "input", .module = input_mod } });
 
-    for ([_][]const u8{ "tools/check_style.zig", "tools/check_imports.zig", "tools/coverage.zig" }) |f| {
+    for ([_][]const u8{ "tools/check_style.zig", "tools/check_imports.zig", "tools/coverage.zig", "tools/gen_keysym.zig" }) |f| {
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = hostTool(b, f, &.{}) })).step);
     }
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = enums_mod })).step);
@@ -1212,6 +1212,12 @@ fn addTools(b: *std.Build, test_step: *std.Build.Step) !*std.Build.Step {
     const update = b.addUpdateSourceFiles();
     update.addCopyFileToSource(b.addRunArtifact(gen).captureStdOut(.{}), "web/wgz_enums.js");
     b.step("gen-enums", "Regenerate web/wgz_enums.js from the translated webgpu.h").dependOn(&update.step);
+
+    const keysym_gen = b.addRunArtifact(b.addExecutable(.{ .name = "gen_keysym", .root_module = hostTool(b, "tools/gen_keysym.zig", &.{}) }));
+    if (b.option([]const u8, "keysymdef", "keysymdef.h for gen-keysym (default /usr/include/X11/keysymdef.h)")) |p| keysym_gen.addArg(p);
+    const keysym_update = b.addUpdateSourceFiles();
+    keysym_update.addCopyFileToSource(keysym_gen.captureStdOut(.{}), "src/linux/keysym_table.zig");
+    b.step("gen-keysym", "Regenerate src/linux/keysym_table.zig from X11's keysymdef.h").dependOn(&keysym_update.step);
 
     const check = b.addRunArtifact(gen);
     check.addArg("--check");
