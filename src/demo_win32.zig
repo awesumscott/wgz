@@ -206,6 +206,7 @@ fn logEvent(ev: wgz.input.InputEvent) void {
         .text => |cp| std.debug.print("text U+{X:0>4}\n", .{cp}),
         .preedit => |p| std.debug.print("preedit \"{s}\" cursor={any}\n", .{ p.text(), p.cursor }),
         .focus => |f| std.debug.print("focus {s}\n", .{if (f) "gained" else "lost"}),
+        .close_request => std.debug.print("close request\n", .{}),
     }
 }
 

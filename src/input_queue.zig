@@ -303,6 +303,20 @@ test "a queue of only transitions rejects the newest and counts it" {
     try T.expect(q.pop() == null);
 }
 
+test "a close request is a transition: ordered after earlier events, counted when lost, and it wakes the waker" {
+    const T = std.testing;
+    var w: sync.Waker = .{};
+    var q: EventQueue(2) = .{ .waker = &w };
+    try T.expect(q.push(.{ .text = 'a' }));
+    _ = w.waitMs(0);
+    try T.expect(q.push(.close_request));
+    try T.expect(w.waitMs(0));
+    try T.expect(!q.push(.close_request));
+    try T.expectEqual(@as(u64, 1), q.lostTransitions());
+    try T.expect(q.pop().? == .text);
+    try T.expect(q.pop().? == .close_request);
+}
+
 test "a transition evicts an unrelated move rather than being rejected" {
     const T = std.testing;
     var q: EventQueue(3) = .{};

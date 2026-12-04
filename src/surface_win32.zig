@@ -43,7 +43,7 @@ const MONITORINFOEXW = extern struct { cbSize: u32 = @sizeOf(MONITORINFOEXW), rc
 /// `DISPLAYCONFIG_PATH_INFO` (72 bytes): source adapter LUID, id and mode index and flags (20 bytes), target adapter
 /// LUID, id, mode index, output technology, rotation and scaling (28), the target's refresh rate as numerator and
 /// denominator (8), scan-line ordering, availability and flags (12), then the path flags (4).
-const DISPLAYCONFIG_PATH_INFO = extern struct {
+pub const DISPLAYCONFIG_PATH_INFO = extern struct {
     source_adapter: [8]u8,
     source_id: u32,
     source_mode: u32,
@@ -55,9 +55,9 @@ const DISPLAYCONFIG_PATH_INFO = extern struct {
     flags: u32,
 };
 /// `DISPLAYCONFIG_MODE_INFO`, opaque (64 bytes).
-const DISPLAYCONFIG_MODE_INFO = extern struct { raw: [64]u8 align(8) };
+pub const DISPLAYCONFIG_MODE_INFO = extern struct { raw: [64]u8 align(8) };
 /// `DISPLAYCONFIG_SOURCE_DEVICE_NAME`: the request header (type 1, size, adapter LUID, source id) and the GDI name.
-const DISPLAYCONFIG_SOURCE_DEVICE_NAME = extern struct {
+pub const DISPLAYCONFIG_SOURCE_DEVICE_NAME = extern struct {
     type: u32 = 1,
     size: u32 = @sizeOf(DISPLAYCONFIG_SOURCE_DEVICE_NAME),
     adapter: [8]u8,
@@ -199,7 +199,20 @@ const WM_SIZE = 0x0005;
 const WM_ERASEBKGND = 0x0014;
 const WM_QUIT = 0x0012;
 const WM_CLOSE = 0x0010;
-const QS_ALLINPUT = 0x04FF;
+const QS_KEY = 0x0001;
+const QS_MOUSEMOVE = 0x0002;
+const QS_MOUSEBUTTON = 0x0004;
+const QS_POSTMESSAGE = 0x0008;
+const QS_TIMER = 0x0010;
+const QS_PAINT = 0x0020;
+const QS_SENDMESSAGE = 0x0040;
+const QS_HOTKEY = 0x0080;
+const QS_RAWINPUT = 0x0400;
+const QS_TOUCH = 0x0800;
+const QS_POINTER = 0x1000;
+/// `QS_ALLINPUT` for Windows 8 and later (`_WIN32_WINNT >= 0x0602`): the older 0x04FF lacks `QS_TOUCH` and `QS_POINTER`, so
+/// a `WM_POINTER` message (touch, pen, a mouse in pointer mode) would not end `HostWindow.wait`.
+pub const wait_input_mask: u32 = QS_KEY | QS_MOUSEMOVE | QS_MOUSEBUTTON | QS_POSTMESSAGE | QS_TIMER | QS_PAINT | QS_SENDMESSAGE | QS_HOTKEY | QS_RAWINPUT | QS_TOUCH | QS_POINTER;
 const MWMO_INPUTAVAILABLE = 0x0004;
 const WM_DPICHANGED_AFTERPARENT = 0x02E3;
 const WM_DPICHANGED = 0x02E0;
@@ -280,18 +293,59 @@ pub fn readSystem(hwnd: HWND) System {
 /// Most active display paths read; a machine with more reports unknown for all (never a partial list).
 pub const max_display_paths = 32;
 
+/// `ERROR_INSUFFICIENT_BUFFER`: `QueryDisplayConfig` found more paths or modes than the buffers hold (the display topology
+/// changed after `GetDisplayConfigBufferSizes`).
+pub const ERROR_INSUFFICIENT_BUFFER = 122;
+
+/// Times `activePathsVia` asks for the sizes and queries again after `ERROR_INSUFFICIENT_BUFFER`, then gives up (unknown).
+pub const display_query_attempts = 4;
+
+/// The display-config calls `activePathsVia` makes; the tests stand in for them to change the topology between calls.
+pub const DisplayConfigApi = struct {
+    /// `GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, ...)`: path and mode counts; 0 is success.
+    sizes: *const fn (np: *u32, nm: *u32) i32,
+    /// `QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, ...)`: capacities in, counts out; 0 is success.
+    query: *const fn (np: *u32, paths: [*]DISPLAYCONFIG_PATH_INFO, nm: *u32, modes: [*]DISPLAYCONFIG_MODE_INFO) i32,
+    /// `DisplayConfigGetDeviceInfo` for a source's GDI name; 0 is success.
+    name: *const fn (*DISPLAYCONFIG_SOURCE_DEVICE_NAME) i32,
+};
+
+fn sysSizes(np: *u32, nm: *u32) i32 {
+    return GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, np, nm);
+}
+fn sysQuery(np: *u32, paths: [*]DISPLAYCONFIG_PATH_INFO, nm: *u32, modes: [*]DISPLAYCONFIG_MODE_INFO) i32 {
+    return QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, np, paths, nm, modes, null);
+}
+fn sysName(req: *DISPLAYCONFIG_SOURCE_DEVICE_NAME) i32 {
+    return DisplayConfigGetDeviceInfo(req);
+}
+
 /// The active display paths (`QDC_ONLY_ACTIVE_PATHS`) into `out`; empty when the query fails or does not fit.
 pub fn activePaths(out: *[max_display_paths]input.DisplayPath) []const input.DisplayPath {
-    var np: u32 = 0;
-    var nm: u32 = 0;
-    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &np, &nm) != 0 or np == 0 or np > max_display_paths or nm > 2 * max_display_paths) return out[0..0];
+    return activePathsVia(.{ .sizes = sysSizes, .query = sysQuery, .name = sysName }, out);
+}
+
+/// `activePaths` over `api`. The sizes only tell whether the topology fits: the query is given the buffers' capacities
+/// (the topology may have grown since), and on `ERROR_INSUFFICIENT_BUFFER` the sizes are asked again, up to
+/// `display_query_attempts` times.
+pub fn activePathsVia(api: DisplayConfigApi, out: *[max_display_paths]input.DisplayPath) []const input.DisplayPath {
     var paths: [max_display_paths]DISPLAYCONFIG_PATH_INFO = undefined;
     var modes: [2 * max_display_paths]DISPLAYCONFIG_MODE_INFO = undefined;
-    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, &paths, &nm, &modes, null) != 0) return out[0..0];
+    var np: u32 = 0;
+    for (0..display_query_attempts) |_| {
+        var sp: u32 = 0;
+        var sm: u32 = 0;
+        if (api.sizes(&sp, &sm) != 0 or sp == 0 or sp > max_display_paths or sm > 2 * max_display_paths) return out[0..0];
+        np = max_display_paths;
+        var nm: u32 = 2 * max_display_paths;
+        const rc = api.query(&np, &paths, &nm, &modes);
+        if (rc == 0) break;
+        if (rc != ERROR_INSUFFICIENT_BUFFER) return out[0..0];
+    } else return out[0..0];
     var n: usize = 0;
-    for (paths[0..np]) |p| {
+    for (paths[0..@min(np, max_display_paths)]) |p| {
         var req: DISPLAYCONFIG_SOURCE_DEVICE_NAME = .{ .adapter = p.source_adapter, .id = p.source_id };
-        if (DisplayConfigGetDeviceInfo(&req) != 0) continue;
+        if (api.name(&req) != 0) continue;
         out[n] = .{ .source_name = req.gdi_name, .rate_num = p.rate_num, .rate_den = p.rate_den };
         n += 1;
     }
@@ -960,7 +1014,7 @@ pub const HostWindow = struct {
     /// `timeout_ms` has passed, whichever is first (`std.math.maxInt(u32)`, `INFINITE`, has no timeout). It may also return early, so
     /// loop on the condition being waited for. Window thread.
     pub fn wait(self: *HostWindow, timeout_ms: u32) void {
-        _ = MsgWaitForMultipleObjectsEx(1, &self.wake_event, timeout_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        _ = MsgWaitForMultipleObjectsEx(1, &self.wake_event, timeout_ms, wait_input_mask, MWMO_INPUTAVAILABLE);
     }
 
     /// Ends a `wait` (a later one if none is in progress; wakes before it count as one). Safe from any thread.
@@ -994,6 +1048,7 @@ fn hostProc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) callconv(.wina
         WM_CLOSE => {
             // The host decides: `HostWindow.close` (or `destroy`) is what destroys the window.
             self.close_requested = true;
+            if (self.child) |ch| _ = ch.input.push(.close_request);
             return 0;
         },
         WM_DESTROY => {
