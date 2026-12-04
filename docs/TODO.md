@@ -197,7 +197,7 @@ Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled in prism 
 
   </details>
 
-- [ ] `01M8XF4ZH` Linux window X5: text from the keymap on X11 (XkbGetMap tables, keysym to codepoint, Compose file and dead keys, setTextInput gating from any thread) #linux #x11 (docs/design/linux-window.md)
+- [s] `01M8XF4ZH` Linux window X5: text from the keymap on X11 (XkbGetMap tables, keysym to codepoint, Compose file and dead keys, setTextInput gating from any thread) #linux #x11 (docs/design/linux-window.md)
 
   <details><summary>Design: docs/design/linux-window.md, slice X5. No xkbcommon: the server…</summary>
 

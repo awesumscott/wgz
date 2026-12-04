@@ -143,3 +143,5 @@
 {"op":"in","task":"01M8ZM7GFDKJXS7VHDRN5P9HGE","arc":"01M8R44HJXAW0VG0QHF9DH6WVX","seq":0,"ts":1796357738261}
 {"op":"setState","id":"01M8ZM7GFDKJXS7VHDRN5P9HGE","state":"submitted","ts":1796361677800}
 {"op":"setState","id":"01M8ZM7GFDKJXS7VHDRN5P9HGE","state":"done","ts":1796361677814}
+{"op":"setState","id":"01M8XF4ZH33Y518N64YB1B8VF9","state":"leased","holder":"x5-lane","ts":1796368403833}
+{"op":"setState","id":"01M8XF4ZH33Y518N64YB1B8VF9","state":"submitted","ts":1796373494709}
