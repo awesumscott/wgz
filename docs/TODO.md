@@ -253,46 +253,6 @@ Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled in prism 
 
   </details>
 
-- [s] `01M8XMC4V` FrameLoop: run the frame loop on the caller's thread (today FrameLoop.start spawns and run is private) #prism
-
-  <details><summary>src/frame_loop.zig: FrameLoop.start spawns a thread; run is private.…</summary>
-
-  src/frame_loop.zig: FrameLoop.start spawns a thread; run is private. prism's c-abi.md §8 requires app callbacks on the thread that called run (the C# wrapper throws otherwise), so prism's shell runs the session on the caller's thread and the window on a shell-owned thread. Expose a way to drive the loop on the calling thread. REQUIRED before prism's wgz shell can be built. Raised by prism's desktop-host design (prism docs/desktop-host.md, commit 34b4854; prism task 01M8QSBE9).
-
-  </details>
-
-- [s] `01M8XMC4VQ` KeyEvent carries the character the press types (the DOM key), on Windows and web #prism
-
-  <details><summary>prism's command keys need the typed character (layout-aware), not only…</summary>
-
-  prism's command keys need the typed character (layout-aware), not only the physical code. Until then prism falls back to the key's US legend. REQUIRED for prism's desktop host to reach [built]. Raised by prism's desktop-host design (prism docs/desktop-host.md, commit 34b4854; prism task 01M8QSBE9).
-
-  </details>
-
-- [s] `01M8XMC4W` HostWindow: a close request event, with destruction left to the host (today WM_CLOSE destroys the window and pump() returns false) #prism
-
-  <details><summary>src/surface_win32.zig WM_CLOSE handling destroys the window and pump()…</summary>
-
-  src/surface_win32.zig WM_CLOSE handling destroys the window and pump() returns false. Deliver a close request the host can accept or ignore, and let the host destroy. REQUIRED for a clean exit from prism's desktop host. Raised by prism's desktop-host design (prism docs/desktop-host.md, commit 34b4854; prism task 01M8QSBE9).
-
-  </details>
-
-- [s] `01M8XMC4WG` HostWindow: a blocking pump (wait for the next message; pump only peeks today) #prism
-
-  <details><summary>Wanted, not required. Raised by prism's desktop-host design (prism…</summary>
-
-  Wanted, not required. Raised by prism's desktop-host design (prism docs/desktop-host.md, commit 34b4854; prism task 01M8QSBE9).
-
-  </details>
-
-- [s] `01M8XMC4WX` Report the display's refresh interval, the wheel's unit, and the system's lines per wheel notch #prism
-
-  <details><summary>Wanted, not required: prism assumes 60 Hz and three lines per notch…</summary>
-
-  Wanted, not required: prism assumes 60 Hz and three lines per notch until these exist. Raised by prism's desktop-host design (prism docs/desktop-host.md, commit 34b4854; prism task 01M8QSBE9).
-
-  </details>
-
 - [s] `01M8XMYCE` InputEvent.preedit: the in-progress composition (text, cursor range) on every backend, for consumers that draw it #design (docs/design/linux-window.md)
 
   <details><summary>Owner ruling 2026-12-03 (linux-window.md ruling 3): Wayland's…</summary>
