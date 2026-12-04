@@ -1146,7 +1146,7 @@ pub fn hostName(buf: *[64]u8) []const u8 {
 }
 
 /// Reads a file whole (at most about 1 MiB), or null when it cannot be opened.
-fn readFile(alloc: Allocator, path: []const u8) Error!?[]u8 {
+pub fn readFile(alloc: Allocator, path: []const u8) Error!?[]u8 {
     var z: [std.fs.max_path_bytes]u8 = undefined;
     if (path.len >= z.len) return null;
     @memcpy(z[0..path.len], path);

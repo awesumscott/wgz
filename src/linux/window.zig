@@ -3,6 +3,10 @@
 //! and damage hooks and the destructors belong to the one thread that created the windows (the window thread); `metrics`,
 //! `wake` and the input queue are safe from any thread.
 //!
+//! Keys come from the keycode alone (`Key`), the character a press types from the server's keymap (`KeyEvent.char`; `text` events
+//! from it too, through Compose and dead keys, while `setTextInput` is on): `x11_xkb.zig` reads the keymap, `keysym.zig` and
+//! `compose.zig` turn keysyms into text.
+//!
 //! Pointer input (mouse, wheel, touch, pen) comes from XInput 2.2, which the server must have (`MissingExtension`
 //! otherwise); `x11_xi2.zig` turns its events into `input.PointerEvent`s in the child's queue, under the contract Win32's
 //! windows meet.
@@ -14,6 +18,8 @@ const linux = std.os.linux;
 const input = @import("../input.zig");
 const x11 = @import("x11.zig");
 const x11_xkb = @import("x11_xkb.zig");
+const keysym = @import("keysym.zig");
+const compose = @import("compose.zig");
 const xcb = @import("xcb.zig");
 const gpu = @import("../gpu.zig");
 const surface = @import("../surface.zig");
@@ -120,8 +126,19 @@ pub const ChildWindow = struct {
     damage_ctx: ?*anyopaque = null,
     /// The connection was lost or the window destroyed.
     closed: bool = false,
+    /// `ChildOptions.keyboard`: fixed at creation, so any thread may read it.
+    keyboard: bool,
     /// Key and focus handling (`ChildOptions.keyboard`); null when off.
     xkb: ?x11_xkb.Xkb = null,
+    /// `setTextInput`: whether key presses type `text` events. Any thread.
+    text_on: std.atomic.Value(bool) = .init(false),
+    /// Compose sequences from the locale's file, read when the first key is typed (`compose_tried`); null without one.
+    compose: ?compose.Table = null,
+    compose_tried: bool = false,
+    /// Where the Compose sequence in progress stands (window thread).
+    compose_state: compose.State = .{},
+    /// The `state` of the last key event, which the releases made up on focus loss take their group from.
+    last_state: u16 = 0,
     /// Window thread only: keys currently down, released with `up` events when focus is lost.
     held: input.HeldKeys = .{},
     /// Server time of the last key event, which the releases made up on focus loss carry.
@@ -169,6 +186,7 @@ pub const ChildWindow = struct {
             .owns_conn = owns,
             .window = conn.allocId() catch |e| return creationFailed(e),
             .host = host,
+            .keyboard = opts.keyboard,
             .display = display,
             .width_ = .init(opts.width),
             .height_ = .init(opts.height),
@@ -205,8 +223,8 @@ pub const ChildWindow = struct {
         try conn.changeWindowAttributes(conn.setup.root, .{ .event_mask = x11.mask.property_change });
         try conn.sync();
         self.xi = try xi2.Pointer.init(conn, self.window);
-        if (opts.keyboard) self.xkb = try x11_xkb.Xkb.init(conn);
         self.scale_bits.store(@bitCast(try readScale(conn)), .release);
+        if (opts.keyboard) self.xkb = try x11_xkb.Xkb.init(conn); // last, so nothing after it can fail and leak its keymap
     }
 
     /// Destroys the window and frees this object. Window thread only, before the host it lives in.
@@ -217,6 +235,8 @@ pub const ChildWindow = struct {
             h.child = null;
         };
         if (self.surface_conn) |*b| b.close();
+        if (self.xkb) |*x| x.deinit(self.conn.alloc);
+        if (self.compose) |*t| t.deinit(self.alloc);
         if (self.display) |d| self.alloc.free(d);
         if (self.owns_conn) {
             self.conn.deinit();
@@ -282,12 +302,30 @@ pub const ChildWindow = struct {
         return self.conn.fd;
     }
 
+    /// Turns the typing of `text` events on or off, and says where the caret is (the IME's candidate window goes there; the IME
+    /// path is a later slice, so for now `caret` is unused). Safe from any thread and effective at once: the next key press on the
+    /// window thread sees it. Does nothing without `ChildOptions.keyboard`.
+    pub fn setTextInput(self: *ChildWindow, enabled: bool, caret: input.Rect) void {
+        _ = caret;
+        if (!self.keyboard) return;
+        self.text_on.store(enabled, .release);
+    }
+
     /// Gives the window the keyboard focus; does nothing without `ChildOptions.keyboard`. For a pointer going down on the window.
     /// Window thread only.
     pub fn takeFocus(self: *ChildWindow) void {
         if (self.xkb == null) return;
         self.conn.setInputFocus(self.window, 2) catch {};
         self.conn.flush() catch {};
+    }
+
+    /// `KeyEvent.char`: the character the key types under `state` with Control and Alt cleared (as Win32 and the DOM do, so Ctrl+C
+    /// is `c`), one scalar; 0 for a key that types nothing, a dead key, or a control character.
+    fn charOf(xkb: *const x11_xkb.Xkb, keycode: u8, state: u16) u21 {
+        const sym = xkb.symbol(keycode, state & ~@as(u16, x11_xkb.mod.control | x11_xkb.mod.mod1));
+        if (keysym.isDead(sym)) return 0;
+        const cp = keysym.toCodepoint(sym);
+        return if (input.isTextCodepoint(cp)) cp else 0;
     }
 
     fn onKey(self: *ChildWindow, k: anytype) void {
@@ -299,10 +337,43 @@ pub const ChildWindow = struct {
             .repeat = r.repeat,
             .mods = r.mods,
             .time_ms = k.time,
+            .char = charOf(xkb, k.keycode, k.state),
         };
         self.key_time = k.time;
+        self.last_state = k.state;
         self.held.track(ev);
         _ = self.input.push(.{ .key = ev });
+        if (!k.press) return;
+        if (self.text_on.load(.acquire)) self.typeText(xkb, k.keycode, k.state) else self.compose_state = .{};
+    }
+
+    /// The `text` a key press types: the Compose result when it completes a sequence, nothing while one is in progress, else the
+    /// keysym's own character (a dead key types nothing). Control, Alt and Super down type nothing.
+    fn typeText(self: *ChildWindow, xkb: *const x11_xkb.Xkb, keycode: u8, state: u16) void {
+        if (state & (x11_xkb.mod.control | x11_xkb.mod.mod1 | x11_xkb.mod.mod4) != 0) return;
+        const sym = xkb.symbol(keycode, state);
+        if (self.composeTable()) |t| switch (t.feed(&self.compose_state, sym)) {
+            .composing, .cancelled => return,
+            .composed => {
+                for (t.result(self.compose_state)) |cp| self.pushText(cp);
+                return;
+            },
+            .nothing => {},
+        };
+        if (!keysym.isDead(sym)) self.pushText(keysym.toCodepoint(sym));
+    }
+
+    fn pushText(self: *ChildWindow, cp: u21) void {
+        if (input.isTextCodepoint(cp)) _ = self.input.push(.{ .text = cp });
+    }
+
+    /// The Compose table, read on first use; null when no Compose file exists.
+    fn composeTable(self: *ChildWindow) ?*const compose.Table {
+        if (!self.compose_tried) {
+            self.compose_tried = true;
+            self.compose = loadCompose(self.alloc) catch null;
+        }
+        return if (self.compose) |*t| t else null;
     }
 
     /// Keys held while focus leaves would never see their release: report it now, with the modifiers as each release leaves them.
@@ -311,9 +382,11 @@ pub const ChildWindow = struct {
         while (self.held.drain()) |k| {
             const keycode: u8 = @intCast(input.evdevFromKey(k).? + 8);
             const r = xkb.keyEvent(keycode, false, xkb.bits);
-            _ = self.input.push(.{ .key = .{ .key = k, .phase = .up, .mods = r.mods, .time_ms = self.key_time } });
+            const state = (self.last_state & 0xff00) | xkb.bits;
+            _ = self.input.push(.{ .key = .{ .key = k, .phase = .up, .mods = r.mods, .time_ms = self.key_time, .char = charOf(xkb, keycode, state) } });
         }
         xkb.releaseAll();
+        self.compose_state = .{};
     }
 
     /// Focus left the window (`FocusOut`) or arrived (`FocusIn`). A change a grab causes (a window manager's key grab: `mode` 1 and
@@ -353,7 +426,10 @@ pub const ChildWindow = struct {
             },
             .key => |k| if (k.window == self.window) self.onKey(k),
             .focus => |f| if (f.window == self.window) self.onFocus(f),
-            .extension => |e| if (self.xkb) |*x| if (x.isKeyboardChange(e.code, e.kind)) x.refresh(self.conn) catch {},
+            .extension => |e| if (self.xkb) |*x| if (x.isKeyboardChange(e.code, e.kind)) {
+                x.refresh(self.conn) catch {};
+                self.compose_state = .{}; // the keysyms of a sequence in progress may not be the keyboard's now
+            },
             .generic => |g| if (g.extension == self.xi.opcode) {
                 const presses = (g.evtype == xi2.evtype.button_press or g.evtype == xi2.evtype.touch_begin) and
                     g.bytes.len >= 28 and std.mem.readInt(u32, g.bytes[24..28], .little) == self.window;
@@ -364,6 +440,29 @@ pub const ChildWindow = struct {
         }
     }
 };
+
+/// Reads a file for `compose.zig`: null when it cannot be read.
+fn readComposeFile(_: ?*anyopaque, alloc: std.mem.Allocator, path: []const u8) ?[]u8 {
+    return (x11.readFile(alloc, path) catch return null) orelse return null;
+}
+
+/// An environment variable's value, null when unset or empty.
+fn getenv(name: [*:0]const u8) ?[]const u8 {
+    const v = std.mem.span(std.c.getenv(name) orelse return null);
+    return if (v.len == 0) null else v;
+}
+
+/// The Compose table for the process's locale: `XCOMPOSEFILE`, `~/.XCompose`, then the locale's system file.
+fn loadCompose(alloc: std.mem.Allocator) std.mem.Allocator.Error!?compose.Table {
+    const env: compose.Env = .{
+        .xcomposefile = getenv("XCOMPOSEFILE"),
+        .home = getenv("HOME"),
+        .lc_all = getenv("LC_ALL"),
+        .lc_ctype = getenv("LC_CTYPE"),
+        .lang = getenv("LANG"),
+    };
+    return compose.load(alloc, env, .{ .read = readComposeFile });
+}
 
 fn clampI16(v: i32) i16 {
     return @intCast(std.math.clamp(v, std.math.minInt(i16), std.math.maxInt(i16)));

@@ -268,7 +268,7 @@ pub const KeyEvent = struct {
     /// Space as U+0020), and the base character while Ctrl is held (Ctrl+C is `c`; Ctrl+Shift+C is `C`), never a control
     /// code. 0 for a key that types nothing (Enter, Tab, Backspace, arrows, F-keys and modifiers; the DOM names those, and
     /// `key` already does), for a dead key (the DOM's `Dead`; it types once the next key completes it), for a key whose
-    /// output is not exactly one scalar, and wherever the backend cannot say (Linux until X5). Set on `down`, `repeat` and
+    /// output is not exactly one scalar. Set on `down`, `repeat` and
     /// `up` alike. It is `key`'s layout-aware companion, not the text stream: committed text, IME input and the result
     /// of a dead-key sequence still arrive only as `InputEvent.text`.
     char: u21 = 0,

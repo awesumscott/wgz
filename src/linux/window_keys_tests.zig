@@ -11,12 +11,12 @@ const HostWindow = win.HostWindow;
 const ChildWindow = win.ChildWindow;
 
 /// A server, a visible host and a child of it that reads the keyboard (or not), with what it said while being made already drained.
-const Fixture = struct {
+pub const Fixture = struct {
     rig: *xtest_rig.Rig,
     host: *HostWindow,
     child: *ChildWindow,
 
-    fn start(keyboard: bool) !Fixture {
+    pub fn start(keyboard: bool) !Fixture {
         const rig = try xtest_rig.Rig.start(.{});
         errdefer rig.stop();
         const host = try HostWindow.create(T.allocator, "keys", 200, 100, true, .x11);
@@ -30,31 +30,31 @@ const Fixture = struct {
         return f;
     }
 
-    fn stop(self: *Fixture) void {
+    pub fn stop(self: *Fixture) void {
         self.child.destroy();
         self.host.destroy();
         self.rig.stop();
     }
 
     /// Everything the server has sent so far is handled.
-    fn settle(self: *Fixture) void {
+    pub fn settle(self: *Fixture) void {
         for (0..3) |_| { // the second and third catch what handling the first caused
             self.host.conn.sync() catch {};
             _ = self.host.pump();
         }
     }
 
-    fn drain(self: *Fixture) void {
+    pub fn drain(self: *Fixture) void {
         while (self.child.input.pop()) |_| {}
     }
 
     /// Injects the key and waits for the server's events to arrive.
-    fn press(self: *Fixture, key: input.Key, down: bool) !void {
+    pub fn press(self: *Fixture, key: input.Key, down: bool) !void {
         try self.rig.fakeKeyOf(key, down);
         self.settle();
     }
 
-    fn popKey(self: *Fixture) !input.KeyEvent {
+    pub fn popKey(self: *Fixture) !input.KeyEvent {
         const ev = self.child.input.pop() orelse return error.NoEvent;
         return switch (ev) {
             .key => |k| k,
@@ -62,7 +62,7 @@ const Fixture = struct {
         };
     }
 
-    fn popFocus(self: *Fixture) !bool {
+    pub fn popFocus(self: *Fixture) !bool {
         const ev = self.child.input.pop() orelse return error.NoEvent;
         return switch (ev) {
             .focus => |f| f,
@@ -70,12 +70,12 @@ const Fixture = struct {
         };
     }
 
-    fn expectEmpty(self: *Fixture) !void {
+    pub fn expectEmpty(self: *Fixture) !void {
         try T.expect(self.child.input.pop() == null);
     }
 
     /// Gives the child the focus the way a window manager gives it to the host, and drains the focus event.
-    fn focusChild(self: *Fixture) !void {
+    pub fn focusChild(self: *Fixture) !void {
         try self.rig.setFocus(self.child.window);
         self.settle();
         try T.expect(try self.popFocus());
