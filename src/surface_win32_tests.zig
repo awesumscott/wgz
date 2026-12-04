@@ -1066,7 +1066,7 @@ test "close: the request is also an event in the child's queue, after the input 
     var rig = try Rig.init();
     defer rig.deinit();
     var waker: sync.Waker = .{};
-    rig.child.input.waker = &waker;
+    rig.child.input.setWaker(&waker);
     rig.send(WM_KEYDOWN, 0x41, keyLParam(0x1E, false, false, false));
     _ = waker.waitMs(0); // consume the key's wake
     _ = SendMessageW(rig.host.hwnd, WM_CLOSE, 0, 0);

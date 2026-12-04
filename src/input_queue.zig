@@ -311,7 +311,7 @@ test "a queue of only transitions rejects the newest and counts it" {
 test "a close request is a transition: ordered after earlier events, counted when lost, and it wakes the waker" {
     const T = std.testing;
     var w: sync.Waker = .{};
-    var q: EventQueue(2) = .{ .waker = &w };
+    var q: EventQueue(2) = .{ .waker = .init(&w) };
     try T.expect(q.push(.{ .text = 'a' }));
     _ = w.waitMs(0);
     try T.expect(q.push(.close_request));

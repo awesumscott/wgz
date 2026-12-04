@@ -320,7 +320,7 @@ test "a close request is also an event in the child's queue, after the input bef
     defer child.destroy();
     host.attach(child);
     var waker: sync.Waker = .{};
-    child.input.waker = &waker;
+    child.input.setWaker(&waker);
     while (child.input.pop()) |_| {}
     while (first.input.pop()) |_| {}
     _ = waker.waitMs(0);
