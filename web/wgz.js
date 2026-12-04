@@ -1336,7 +1336,7 @@ export async function start(o) {
 		const px = (e.clientX - r.left) * (canvas.width / r.width);
 		const py = (e.clientY - r.top) * (canvas.height / r.height);
 		const w = wheelFromDom(e);
-		x.wgz_web_wheel(px, py, w.dx, w.dy, w.unit, e.buttons, e.timeStamp);
+		x.wgz_web_wheel(px, py, w.dx, w.dy, e.buttons, e.timeStamp, w.unit);
 		sched.wake();
 	};
 	canvas.addEventListener('wheel', onWheel, { passive: false });

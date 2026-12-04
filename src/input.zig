@@ -103,13 +103,17 @@ pub fn refreshNsFromRational(num: u32, den: u32) u32 {
 /// UTF-16) and its target's refresh rate.
 pub const DisplayPath = struct { source_name: [32]u16, rate_num: u32, rate_den: u32 };
 
-/// The refresh interval of the path whose source name is `device` (a monitor's `szDevice`), or 0 when none matches or its
-/// rate is unusable. A mismatch is unknown, never another display's rate.
+/// The refresh interval of the path whose source name is `device` (a monitor's `szDevice`), or 0 when none matches or no
+/// matching rate is usable. A mismatch is unknown, never another display's rate. In clone mode one source has several
+/// paths (one per cloned display); the source then presents at the slowest of them, so the longest interval wins and a path
+/// with an unusable rate is skipped.
 pub fn refreshNsForDevice(paths: []const DisplayPath, device: [32]u16) u32 {
+    var best: u32 = 0;
     for (paths) |p| {
-        if (std.mem.eql(u16, std.mem.sliceTo(&p.source_name, 0), std.mem.sliceTo(&device, 0))) return refreshNsFromRational(p.rate_num, p.rate_den);
+        if (!std.mem.eql(u16, std.mem.sliceTo(&p.source_name, 0), std.mem.sliceTo(&device, 0))) continue;
+        best = @max(best, refreshNsFromRational(p.rate_num, p.rate_den));
     }
-    return 0;
+    return best;
 }
 
 /// A Win32 wheel delta (the high word of `wParam` of `WM_MOUSEWHEEL`/`WM_POINTERWHEEL`) as notches and unit.
@@ -433,6 +437,11 @@ pub const InputEvent = union(enum) {
     /// A commit is preceded by an empty preedit, so by the time its `text` events arrive nothing is composing. The commit
     /// itself is still `text`.
     preedit: Preedit,
+    /// The user asked the window to close (Win32 `WM_CLOSE`, X11 `WM_DELETE_WINDOW`), in order with the input around it, so a
+    /// frame loop sees it on its own tick and can stop before the surface goes. Delivered by a host window to the child
+    /// attached to it (none attached: not delivered); nothing is destroyed, which stays with the host (`takeCloseRequest`,
+    /// `close`). The web has none (the browser tab owns closing).
+    close_request,
 };
 
 /// Simultaneous pointer contacts whose transitions (`enter`, `down`, `up`, `cancel`, `leave`) wgz's own queues (`InputQueue`,
@@ -813,9 +822,10 @@ pub fn pointerEventFromWeb(phase: u32, id: i32, kind: u32, x: f64, y: f64, butto
 }
 
 /// A wheel `PointerEvent` from the shim's raw arguments (`wgz_web_wheel`): canvas position, deltas already in notches with the
-/// Win32 sign, the `WheelUnit` ordinal (DOM `deltaMode` pixel is `smooth`; anything else, an unknown ordinal too, is `notch`),
-/// DOM `buttons` and `timeStamp`. The wheel is the mouse (`legacy_mouse_id`).
-pub fn wheelEventFromWeb(x: f64, y: f64, dx: f64, dy: f64, unit: u32, buttons: u32, time_ms: f64) PointerEvent {
+/// Win32 sign, DOM `buttons` and `timeStamp`, and last the `WheelUnit` ordinal (DOM `deltaMode` pixel is `smooth`; anything
+/// else, an unknown ordinal too, is `notch`). The unit comes last so a stale shim paired with a newer wasm shifts no
+/// earlier argument (the unit reads as absent, a `notch`). The wheel is the mouse (`legacy_mouse_id`).
+pub fn wheelEventFromWeb(x: f64, y: f64, dx: f64, dy: f64, buttons: u32, time_ms: f64, unit: u32) PointerEvent {
     const b = buttonsFromDom(buttons);
     return .{
         .id = legacy_mouse_id,
@@ -1341,7 +1351,7 @@ test "pointerEventFromWeb: a pen is in contact only while its tip (primary) is d
 
 test "wheelEventFromWeb keeps position and notches on a wheel-phase mouse event" {
     const T = std.testing;
-    const w = wheelEventFromWeb(30, 40, -0.5, 2, 0, 4, 99.5);
+    const w = wheelEventFromWeb(30, 40, -0.5, 2, 4, 99.5, 0);
     try T.expectEqual(PointerPhase.wheel, w.phase);
     try T.expectEqual(PointerKind.mouse, w.kind);
     try T.expectEqual(legacy_mouse_id, w.id);
@@ -1358,9 +1368,9 @@ test "wheelEventFromWeb keeps position and notches on a wheel-phase mouse event"
 
 test "wheelEventFromWeb carries the unit; an unknown ordinal is notch" {
     const T = std.testing;
-    try T.expectEqual(WheelUnit.smooth, wheelEventFromWeb(0, 0, 0, 0.2, @backingInt(WheelUnit.smooth), 0, 0).wheel_unit);
-    try T.expectEqual(WheelUnit.notch, wheelEventFromWeb(0, 0, 0, 1, @backingInt(WheelUnit.notch), 0, 0).wheel_unit);
-    try T.expectEqual(WheelUnit.notch, wheelEventFromWeb(0, 0, 0, 1, 99, 0, 0).wheel_unit);
+    try T.expectEqual(WheelUnit.smooth, wheelEventFromWeb(0, 0, 0, 0.2, 0, 0, @backingInt(WheelUnit.smooth)).wheel_unit);
+    try T.expectEqual(WheelUnit.notch, wheelEventFromWeb(0, 0, 0, 1, 0, 0, @backingInt(WheelUnit.notch)).wheel_unit);
+    try T.expectEqual(WheelUnit.notch, wheelEventFromWeb(0, 0, 0, 1, 0, 0, 99).wheel_unit);
 }
 
 fn winWheel(delta: i16) WinWheel {
@@ -1414,6 +1424,19 @@ test "refreshNsForDevice picks the path of the named display and is unknown othe
     try T.expectEqual(@as(u32, 0), refreshNsForDevice(&paths, gdiName("\\\\.\\DISPLAY4"))); // no such path
     try T.expectEqual(@as(u32, 0), refreshNsForDevice(&paths, gdiName("\\\\.\\DISPLAY"))); // a prefix is not a match
     try T.expectEqual(@as(u32, 0), refreshNsForDevice(&.{}, gdiName("\\\\.\\DISPLAY1")));
+}
+
+test "refreshNsForDevice: clone mode (one source, several paths) takes the lowest refresh, ignoring unusable rates" {
+    const T = std.testing;
+    const paths = [_]DisplayPath{
+        .{ .source_name = gdiName("\\\\.\\DISPLAY1"), .rate_num = 144, .rate_den = 1 },
+        .{ .source_name = gdiName("\\\\.\\DISPLAY1"), .rate_num = 0, .rate_den = 0 },
+        .{ .source_name = gdiName("\\\\.\\DISPLAY1"), .rate_num = 60, .rate_den = 1 },
+        .{ .source_name = gdiName("\\\\.\\DISPLAY1"), .rate_num = 75, .rate_den = 1 },
+    };
+    try T.expectEqual(@as(u32, 16_666_667), refreshNsForDevice(&paths, gdiName("\\\\.\\DISPLAY1")));
+    // Only unusable rates: unknown.
+    try T.expectEqual(@as(u32, 0), refreshNsForDevice(paths[1..2], gdiName("\\\\.\\DISPLAY1")));
 }
 
 test "scaleFromDpi is dpi / 96" {

@@ -538,6 +538,7 @@ pub const HostWindow = struct {
                 const protocol = std.mem.readInt(u32, m.data[0..4], .little);
                 if (protocol == self.atoms.wm_delete_window) {
                     self.close_requested = true;
+                    if (self.child) |ch| _ = ch.input.push(.close_request);
                 } else if (protocol == self.atoms.net_wm_ping) {
                     // The window manager's liveness check: send the message back to the root window.
                     var words: [5]u32 = undefined;

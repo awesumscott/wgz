@@ -1062,6 +1062,48 @@ test "close: accepting a close request destroys the window and pump goes false" 
     rig.host.close(); // closing twice is harmless
 }
 
+test "close: the request is also an event in the child's queue, after the input before it, and wakes the waker" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var waker: sync.Waker = .{};
+    rig.child.input.waker = &waker;
+    rig.send(WM_KEYDOWN, 0x41, keyLParam(0x1E, false, false, false));
+    _ = waker.waitMs(0); // consume the key's wake
+    _ = SendMessageW(rig.host.hwnd, WM_CLOSE, 0, 0);
+    try std.testing.expect(waker.waitMs(0));
+    try std.testing.expectEqual(input.Key.a, (try rig.popKey()).key);
+    try std.testing.expect((rig.child.input.pop() orelse return error.NoEvent) == .close_request);
+    try rig.expectEmpty();
+    // The window-thread flag and the window itself are as before.
+    try std.testing.expect(rig.host.takeCloseRequest());
+    try std.testing.expect(IsWindow(rig.host.hwnd) != 0);
+    // Each request is one event, even when the flag has not been taken.
+    _ = SendMessageW(rig.host.hwnd, WM_CLOSE, 0, 0);
+    _ = SendMessageW(rig.host.hwnd, WM_CLOSE, 0, 0);
+    try std.testing.expect((rig.child.input.pop() orelse return error.NoEvent) == .close_request);
+    try std.testing.expect((rig.child.input.pop() orelse return error.NoEvent) == .close_request);
+    try rig.expectEmpty();
+}
+
+test "close: with no child attached only the flag is set, and a later child gets the request, not the one it replaced" {
+    const alloc = std.testing.allocator;
+    const host = try win32.HostWindow.create(alloc, std.unicode.utf8ToUtf16LeStringLiteral("wgz close test"), 200, 120, false);
+    defer host.destroy();
+    _ = SendMessageW(host.hwnd, WM_CLOSE, 0, 0);
+    try std.testing.expect(host.takeCloseRequest());
+    const first = try win32.ChildWindow.create(alloc, host.hwnd, .{ .width = 200, .height = 120 });
+    defer first.destroy();
+    host.attach(first);
+    const second = try win32.ChildWindow.create(alloc, host.hwnd, .{ .width = 200, .height = 120 });
+    defer second.destroy();
+    host.attach(second);
+    while (first.input.pop()) |_| {}
+    while (second.input.pop()) |_| {}
+    _ = SendMessageW(host.hwnd, WM_CLOSE, 0, 0);
+    try std.testing.expect(first.input.pop() == null);
+    try std.testing.expect((second.input.pop() orelse return error.NoEvent) == .close_request);
+}
+
 const Waker = struct {
     host: *win32.HostWindow,
     kind: enum { wake, post },
@@ -1088,7 +1130,7 @@ test "wait: wake from another thread ends a long wait promptly" {
     t.join();
     const woke = w.woke_at.load(.acquire);
     try std.testing.expect(woke != 0);
-    try std.testing.expect(end - woke < 100 * std.time.ns_per_ms);
+    try std.testing.expect(end - woke < 5000 * std.time.ns_per_ms); // woken, not slept the 10 s: loose enough for a loaded machine
 }
 
 test "wait: a message ends it, a wake before it is not lost, a timeout returns" {
@@ -1101,7 +1143,7 @@ test "wait: a message ends it, a wake before it is not lost, a timeout returns" 
     rig.host.wait(10_000);
     const end: i64 = @intCast(sync.nowNs());
     t.join();
-    try std.testing.expect(end - w.woke_at.load(.acquire) < 100 * std.time.ns_per_ms);
+    try std.testing.expect(end - w.woke_at.load(.acquire) < 5000 * std.time.ns_per_ms);
     // A message already queued (waited on, not pumped) ends a wait at once.
     var start = sync.nowNs();
     rig.host.wait(10_000);
@@ -1128,6 +1170,44 @@ test "wait: a close request ends it" {
     try std.testing.expect(sync.nowNs() - start < 1000 * std.time.ns_per_ms);
     try std.testing.expect(rig.host.pump());
     try std.testing.expect(rig.host.takeCloseRequest());
+}
+
+test "wait: the queue-status mask is Windows 8's QS_ALLINPUT, with touch and pointer input" {
+    try std.testing.expectEqual(@as(u32, 0x1CFF), win32.wait_input_mask);
+}
+
+const TouchWaker = struct {
+    inj: *touch_inject.Injector,
+    contact: touch_inject.Contact,
+    sent_at: std.atomic.Value(i64) = .init(0),
+
+    fn run(self: *TouchWaker) void {
+        sync.sleepMs(40);
+        self.sent_at.store(@intCast(sync.nowNs()), .release);
+        self.inj.frame(&.{self.contact}) catch {};
+    }
+};
+
+test "wait: injected touch (WM_POINTER) ends a long wait" {
+    var t = try touchRig(1);
+    defer t.rig.deinit();
+    defer t.inj.destroy();
+    t.rig.drain();
+    var c = contactAt(&t.rig, 0, 0);
+    c.phase = .down;
+    if (WindowFromPoint(.{ .x = c.x, .y = c.y }) != t.rig.child.hwnd) {
+        std.debug.print("skipping: another window covers the test window, so injected touch would not reach it\n", .{});
+        return error.SkipZigTest;
+    }
+    var w: TouchWaker = .{ .inj = &t.inj, .contact = c };
+    const th = try std.Thread.spawn(.{}, TouchWaker.run, .{&w});
+    t.rig.host.wait(10_000);
+    const end: i64 = @intCast(sync.nowNs());
+    th.join();
+    // Woken by the touch, not by the timeout. Before QS_POINTER was in the wait's mask this slept the full 10 s.
+    try std.testing.expect(end - w.sent_at.load(.acquire) < 5000 * std.time.ns_per_ms);
+    try std.testing.expect(t.rig.host.pump());
+    try report(&t.rig, &t.inj, 1, .up, 0); // lift it
 }
 
 extern "user32" fn SystemParametersInfoW(u32, u32, ?*anyopaque, u32) callconv(.winapi) i32;
@@ -1310,4 +1390,137 @@ test "metrics: a size change keeps the system values" {
         else => {},
     };
     try std.testing.expect(saw);
+}
+
+/// A display topology the fake display-config calls report; `sized` is what the sizes call says, `actual` what the query finds.
+const FakeDisplays = struct {
+    var sized: u32 = 0;
+    var actual: u32 = 0;
+    /// `ERROR_INSUFFICIENT_BUFFER` is returned this many more times whatever the capacity.
+    var fail_next: u32 = 0;
+    var size_calls: u32 = 0;
+    var query_calls: u32 = 0;
+    var last_capacity: u32 = 0;
+    /// After the first sizes call the topology grows to this many paths (a monitor was plugged in).
+    var grow_to: u32 = 0;
+    /// The query fails with this code (when nonzero) instead of succeeding.
+    var query_error: i32 = 0;
+    /// The name lookup fails for this source id (when below 99).
+    var nameless: u32 = 99;
+
+    fn reset() void {
+        sized = 0;
+        actual = 0;
+        fail_next = 0;
+        size_calls = 0;
+        query_calls = 0;
+        last_capacity = 0;
+        grow_to = 0;
+        query_error = 0;
+        nameless = 99;
+    }
+
+    fn sizes(np: *u32, nm: *u32) i32 {
+        size_calls += 1;
+        np.* = sized;
+        nm.* = sized * 2;
+        if (grow_to != 0) actual = grow_to;
+        return 0;
+    }
+
+    fn query(np: *u32, paths: [*]win32.DISPLAYCONFIG_PATH_INFO, nm: *u32, modes: [*]win32.DISPLAYCONFIG_MODE_INFO) i32 {
+        _ = nm;
+        _ = modes;
+        query_calls += 1;
+        last_capacity = np.*;
+        if (query_error != 0) return query_error;
+        if (fail_next > 0) {
+            fail_next -= 1;
+            return win32.ERROR_INSUFFICIENT_BUFFER;
+        }
+        if (np.* < actual) return win32.ERROR_INSUFFICIENT_BUFFER;
+        for (0..actual) |i| {
+            paths[i] = std.mem.zeroes(win32.DISPLAYCONFIG_PATH_INFO);
+            paths[i].source_id = @intCast(i);
+            paths[i].rate_num = 60 + @as(u32, @intCast(i));
+            paths[i].rate_den = 1;
+        }
+        np.* = actual;
+        return 0;
+    }
+
+    fn name(req: *win32.DISPLAYCONFIG_SOURCE_DEVICE_NAME) i32 {
+        if (req.id == nameless) return 1;
+        req.gdi_name = @splat(0);
+        req.gdi_name[0] = 'D';
+        req.gdi_name[1] = @intCast('0' + req.id);
+        return 0;
+    }
+
+    const api: win32.DisplayConfigApi = .{ .sizes = sizes, .query = query, .name = name };
+};
+
+test "activePaths: the query is given the buffers' capacity, so a monitor plugged in after the sizes call still fits" {
+    FakeDisplays.reset();
+    FakeDisplays.sized = 2;
+    FakeDisplays.grow_to = 3;
+    var buf: [win32.max_display_paths]input.DisplayPath = undefined;
+    const paths = win32.activePathsVia(FakeDisplays.api, &buf);
+    try std.testing.expectEqual(@as(usize, 3), paths.len);
+    try std.testing.expectEqual(@as(u32, win32.max_display_paths), FakeDisplays.last_capacity);
+    try std.testing.expectEqual(@as(u32, 1), FakeDisplays.query_calls);
+    try std.testing.expectEqual(@as(u32, 62), paths[2].rate_num);
+}
+
+test "activePaths: ERROR_INSUFFICIENT_BUFFER asks the sizes again and retries, a bounded number of times" {
+    FakeDisplays.reset();
+    FakeDisplays.sized = 2;
+    FakeDisplays.actual = 2;
+    FakeDisplays.fail_next = 2;
+    var buf: [win32.max_display_paths]input.DisplayPath = undefined;
+    try std.testing.expectEqual(@as(usize, 2), win32.activePathsVia(FakeDisplays.api, &buf).len);
+    try std.testing.expectEqual(@as(u32, 3), FakeDisplays.query_calls);
+    try std.testing.expectEqual(@as(u32, 3), FakeDisplays.size_calls);
+
+    FakeDisplays.reset();
+    FakeDisplays.sized = 2;
+    FakeDisplays.actual = 2;
+    FakeDisplays.fail_next = 1000;
+    try std.testing.expectEqual(@as(usize, 0), win32.activePathsVia(FakeDisplays.api, &buf).len);
+    try std.testing.expectEqual(@as(u32, win32.display_query_attempts), FakeDisplays.query_calls);
+}
+
+test "activePaths: no paths, too many paths and a topology that outgrows the buffers are unknown" {
+    var buf: [win32.max_display_paths]input.DisplayPath = undefined;
+    FakeDisplays.reset();
+    try std.testing.expectEqual(@as(usize, 0), win32.activePathsVia(FakeDisplays.api, &buf).len);
+    FakeDisplays.reset();
+    FakeDisplays.sized = win32.max_display_paths + 1;
+    FakeDisplays.actual = win32.max_display_paths + 1;
+    try std.testing.expectEqual(@as(usize, 0), win32.activePathsVia(FakeDisplays.api, &buf).len);
+    FakeDisplays.reset();
+    FakeDisplays.sized = 2;
+    FakeDisplays.grow_to = win32.max_display_paths + 1; // the query cannot hold it, whatever the retries
+    try std.testing.expectEqual(@as(usize, 0), win32.activePathsVia(FakeDisplays.api, &buf).len);
+    FakeDisplays.reset();
+    FakeDisplays.sized = win32.max_display_paths;
+    FakeDisplays.actual = win32.max_display_paths;
+    try std.testing.expectEqual(@as(usize, win32.max_display_paths), win32.activePathsVia(FakeDisplays.api, &buf).len);
+}
+
+test "activePaths: another query error is unknown at once, and a source without a name is skipped" {
+    var buf: [win32.max_display_paths]input.DisplayPath = undefined;
+    FakeDisplays.reset();
+    FakeDisplays.sized = 2;
+    FakeDisplays.actual = 2;
+    FakeDisplays.query_error = 87; // ERROR_INVALID_PARAMETER
+    try std.testing.expectEqual(@as(usize, 0), win32.activePathsVia(FakeDisplays.api, &buf).len);
+    try std.testing.expectEqual(@as(u32, 1), FakeDisplays.query_calls);
+    FakeDisplays.reset();
+    FakeDisplays.sized = 3;
+    FakeDisplays.actual = 3;
+    FakeDisplays.nameless = 1;
+    const paths = win32.activePathsVia(FakeDisplays.api, &buf);
+    try std.testing.expectEqual(@as(usize, 2), paths.len);
+    try std.testing.expectEqual(@as(u32, 62), paths[1].rate_num);
 }

@@ -253,7 +253,7 @@ Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled in prism 
 
   </details>
 
-- [ ] `01M8XMC4V` FrameLoop: run the frame loop on the caller's thread (today FrameLoop.start spawns and run is private) #prism
+- [s] `01M8XMC4V` FrameLoop: run the frame loop on the caller's thread (today FrameLoop.start spawns and run is private) #prism
 
   <details><summary>src/frame_loop.zig: FrameLoop.start spawns a thread; run is private.…</summary>
 
