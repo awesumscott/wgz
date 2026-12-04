@@ -422,7 +422,6 @@ const Files = struct {
 
 fn parseText(text: []const u8, files: *Files) !Table {
     var t = try Table.init(T.allocator);
-    errdefer t.deinit(T.allocator);
     try t.parse(T.allocator, text, .{ .home = "/home/u", .locale_file = "/sys/en/Compose" }, files.source());
     return t;
 }
@@ -718,4 +717,19 @@ test "load: XCOMPOSEFILE first, then ~/.XCompose, then the locale's file; the fi
 fn xs(comptime n: usize) []const u8 {
     const a: [n]u8 = @splat(0x78);
     return &a;
+}
+
+fn loadOnce(alloc: Allocator, files: *Files) !void {
+    const env: Env = .{ .lang = "en_US.UTF-8", .home = "/h", .system_dir = "/x" };
+    var t = (try load(alloc, env, files.source())) orelse return error.OutOfMemory; // a read that failed to allocate finds no file
+    defer t.deinit(alloc);
+}
+
+test "loading survives an allocation failing at any point" {
+    var files: Files = .{};
+    defer files.deinit();
+    try files.put("/x/compose.dir", compose_dir);
+    try files.put("/x/en_US.UTF-8/Compose", "<Multi_key> <q> : \"q\"\n");
+    try files.put("/h/.XCompose", "include \"%L\"\n<Multi_key> <l> : \"h\"\n");
+    try T.checkAllAllocationFailures(T.allocator, loadOnce, .{&files});
 }
