@@ -1,10 +1,10 @@
 {
 	"coverage": {
 		"percent": 99.78,
-		"covered": 21472,
-		"total": 21520,
+		"covered": 22102,
+		"total": 22150,
 		"tests": {
-			"passed": 2073,
+			"passed": 2190,
 			"skipped": 50,
 			"failed": 0
 		},
@@ -18,6 +18,8 @@
 			"headless.zig": 100.0,
 			"input.zig": 100.0,
 			"input_queue.zig": 100.0,
+			"linux/compose.zig": 100.0,
+			"linux/keysym.zig": 100.0,
 			"linux/window.zig": 100.0,
 			"linux/x11.zig": 99.83,
 			"linux/x11_xi2.zig": 100.0,
@@ -94,6 +96,7 @@
 			"build/shader_dump.zig",
 			"demo_linux.zig",
 			"demo_win32.zig",
+			"linux/keysym_table.zig",
 			"port/shader_abi.zig",
 			"port/wgsl/spirv/samples.zig",
 			"shaders.zig",
