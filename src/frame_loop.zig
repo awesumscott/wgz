@@ -167,6 +167,8 @@ pub const Frame = struct {
 /// What `Options.on_tick` receives before each frame decision.
 pub const Tick = struct {
     loop: *FrameLoop,
+    /// The surface size. 0 while the window is minimised (zero-sized): the tick still runs, at its `.poll` pacing or on wakes, but
+    /// nothing is rendered whatever it answers, and `forced` is false; restoring the size reconfigures and owes a frame.
     width: u32,
     height: u32,
     /// UI scale (dpi / 96 on Windows, devicePixelRatio on the web).
@@ -214,7 +216,7 @@ pub const Options = struct {
     /// Idle gate. When set, the loop calls it every iteration and only acquires, renders and presents when it answers
     /// `.render` (or a frame is owed after a reconfigure). When null the loop renders every iteration (every vsync).
     on_tick: ?TickFn = null,
-    /// Longest sleep after an `.idle` answer: a safety net for wakes that never came.
+    /// Longest sleep after an `.idle` answer, and while the window is zero-sized: a safety net for wakes that never came.
     idle_ms: u32 = 250,
     /// Sleep after a `.poll` answer, in whole milliseconds. Ignored when `poll_ns` is not 0.
     poll_ms: u32 = 33,
@@ -371,6 +373,29 @@ pub const FrameLoop = struct {
         _ = mb.waker.waitMs(ms);
     }
 
+    /// Runs `on_tick` once and takes the poll interval it leaves. A failing tick is reported and answers `.render`.
+    fn tick(self: *FrameLoop, cur: input.Metrics, forced: bool, last_tick_ns: *i96, poll_ns: *u64) TickResult {
+        const o = &self.opts;
+        const tick_ns = sync.nowNs();
+        var t: Tick = .{
+            .loop = self,
+            .width = cur.width,
+            .height = cur.height,
+            .scale = cur.scale,
+            .dt_s = @as(f64, @floatFromInt(tick_ns - last_tick_ns.*)) / 1e9,
+            .input = o.input,
+            .forced = forced,
+            .poll_ns = poll_ns.*,
+        };
+        last_tick_ns.* = tick_ns;
+        const res = o.on_tick.?(o.userdata, &t) catch |e| blk: {
+            _ = self.mailbox.emit(.{ .frame_error = @errorName(e) });
+            break :blk TickResult.render;
+        };
+        poll_ns.* = std.math.clamp(t.poll_ns, min_poll_ns, max_poll_ns);
+        return res;
+    }
+
     fn loopBody(self: *FrameLoop) void {
         const o = &self.opts;
         const mb = &self.mailbox;
@@ -415,14 +440,17 @@ pub const FrameLoop = struct {
                 cur = m;
             }
 
-            // A zero-sized window (minimised) has no swapchain.
+            // A zero-sized window (minimised) has no swapchain. The tick still runs, so the host sees its input (a close from the
+            // taskbar) and does its per-iteration work, but nothing is acquired or presented: a `.poll` answer waits `poll_ns`,
+            // anything else waits for a wake (a resize back, an input push) or `idle_ms`.
             if (cur.width == 0 or cur.height == 0) {
                 if (configured) {
                     o.surface.unconfigure();
                     configured = false;
                     need_cfg = true;
                 }
-                sync.sleepMs(16);
+                const res = if (o.on_tick != null) self.tick(cur, false, &last_tick_ns, &poll_ns) else TickResult.idle;
+                if (res == .poll) _ = mb.waker.waitNs(poll_ns) else _ = mb.waker.waitMs(o.idle_ms);
                 continue;
             }
             if (need_cfg or !configured) {
@@ -433,24 +461,8 @@ pub const FrameLoop = struct {
                 owe_frame = true;
             }
 
-            if (o.on_tick) |tick| {
-                const tick_ns = sync.nowNs();
-                var t: Tick = .{
-                    .loop = self,
-                    .width = cur.width,
-                    .height = cur.height,
-                    .scale = cur.scale,
-                    .dt_s = @as(f64, @floatFromInt(tick_ns - last_tick_ns)) / 1e9,
-                    .input = o.input,
-                    .forced = owe_frame,
-                    .poll_ns = poll_ns,
-                };
-                last_tick_ns = tick_ns;
-                const res = tick(o.userdata, &t) catch |e| blk: {
-                    _ = mb.emit(.{ .frame_error = @errorName(e) });
-                    break :blk TickResult.render;
-                };
-                poll_ns = std.math.clamp(t.poll_ns, min_poll_ns, max_poll_ns);
+            if (o.on_tick != null) {
+                const res = self.tick(cur, owe_frame, &last_tick_ns, &poll_ns);
                 if (res != .render and !owe_frame) {
                     _ = self.skipped.fetchAdd(1, .monotonic);
                     if (res == .poll) {

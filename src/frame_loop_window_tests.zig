@@ -969,3 +969,68 @@ pub fn pollPacing(comptime W: type, comptime mode: Mode) !void {
         return error.TestUnexpectedResult;
     }
 }
+
+/// A tick for a minimised window: polls every `poll` while zero-sized and counts those ticks and the close requests it drains.
+const Minimised = struct {
+    zero_ticks: std.atomic.Value(u32) = .init(0),
+    closes: std.atomic.Value(u32) = .init(0),
+    forced_while_zero: std.atomic.Value(u32) = .init(0),
+    answer: std.atomic.Value(frame_loop.TickResult) = .init(.poll),
+    const poll: u64 = 5_000_000;
+
+    fn tick(p: ?*anyopaque, t: *frame_loop.Tick) anyerror!frame_loop.TickResult {
+        const self: *Minimised = @ptrCast(@alignCast(p.?));
+        if (t.width != 0) return .idle;
+        _ = self.zero_ticks.fetchAdd(1, .acq_rel);
+        if (t.forced) _ = self.forced_while_zero.fetchAdd(1, .acq_rel);
+        if (t.input) |q| while (q.pop()) |ev| if (ev == .close_request) {
+            _ = self.closes.fetchAdd(1, .acq_rel);
+        };
+        t.poll_ns = poll;
+        return self.answer.load(.acquire);
+    }
+};
+
+/// A minimised (zero-sized) window keeps ticking without rendering, so a host still sees a close from the taskbar and its
+/// per-iteration work goes on. `idle_ms` is a minute, so ticks that keep coming at a `.poll` answer come from the tick's pacing,
+/// and a close request ending a `.render` wait comes from the push's wake. A `.render` answer has no surface to draw on: it renders
+/// nothing and does not spin (fewer than 50 ticks in 300 ms against thousands for a loop that did not wait). Restoring the
+/// size reconfigures and presents.
+pub fn minimisedTicks(comptime W: type, comptime mode: Mode) !void {
+    var env: Env(W) = .{};
+    try env.open();
+    defer env.close();
+    var m: Minimised = .{};
+    var o = env.options();
+    o.on_tick = Minimised.tick;
+    o.userdata = &m;
+    o.idle_ms = 60_000;
+    env.loop.init(o);
+    var runner: Runner = .{};
+    try runner.begin(&env.loop, mode);
+    defer runner.end(&env.loop);
+    try std.testing.expect(waitFrames(&env.loop, 1, 10_000));
+
+    env.loop.resize(.{ .width = 0, .height = 0 });
+    const t0 = sync.nowNs();
+    while (m.zero_ticks.load(.acquire) < 10 and sync.nowNs() - t0 < 10_000_000_000) sync.sleepMs(2);
+    try std.testing.expect(m.zero_ticks.load(.acquire) >= 10);
+    const frames = env.loop.frameCount();
+
+    m.answer.store(.render, .release);
+    env.loop.wake();
+    sync.sleepMs(50);
+    const before = m.zero_ticks.load(.acquire);
+    sync.sleepMs(300);
+    try std.testing.expect(m.zero_ticks.load(.acquire) - before < 50);
+
+    try std.testing.expect(env.win.queue().push(.close_request));
+    const t1 = sync.nowNs();
+    while (m.closes.load(.acquire) == 0 and sync.nowNs() - t1 < 5_000_000_000) sync.sleepMs(2);
+    try std.testing.expectEqual(@as(u32, 1), m.closes.load(.acquire));
+    try std.testing.expectEqual(frames, env.loop.frameCount());
+    try std.testing.expectEqual(@as(u32, 0), m.forced_while_zero.load(.acquire));
+
+    env.loop.resize(.{ .width = 320, .height = 200 });
+    try std.testing.expect(waitFrames(&env.loop, frames + 1, 10_000));
+}

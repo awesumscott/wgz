@@ -204,6 +204,18 @@ test "frame loop: a tick sets the poll interval in nanoseconds and the polling t
     try shared.pollPacing(Window, .caller);
 }
 
+test "frame loop: a minimised (zero-sized) window keeps ticking without rendering and its tick sees a close request" {
+    const rig = try Rig.start();
+    defer rig.stop();
+    try shared.minimisedTicks(Window, .spawned);
+}
+
+test "frame loop: a minimised (zero-sized) window keeps ticking without rendering and its tick sees a close request (FrameLoop.run on the caller thread)" {
+    const rig = try Rig.start();
+    defer rig.stop();
+    try shared.minimisedTicks(Window, .caller);
+}
+
 test "frame loop: run on the calling thread runs every callback there, takes work from other threads and stops from another" {
     const rig = try Rig.start();
     defer rig.stop();
