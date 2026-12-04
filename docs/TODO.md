@@ -274,4 +274,12 @@ Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled in prism 
 
   </details>
 
+- [ ] `01M8ZE82Q` macOS window + input: a wgz-owned NSWindow/NSView with a CAMetalLayer surface, and key/text/IME/pointer/focus/metrics into input.InputQueue — the macOS counterpart of win32 and linux HostWindow/ChildWindow (design first) #design #macos
+
+  <details><summary>Raised by prism's desktop-host design (prism docs/desktop-host.md,…</summary>
+
+  Raised by prism's desktop-host design (prism docs/desktop-host.md, 'What wgz lacks': a macOS window with a CAMetalLayer surface, not filed until now); prism ruled (01M8QSBZJ) to build its desktop host on wgz and wait for each platform until wgz has it. Design first, as linux-window.md was: Objective-C runtime calls from Zig (objc_msgSend) vs a thin ObjC file, the CAMetalLayer surface for wgpu-native (WGPUSurfaceSourceMetalLayer) and for the port (MoltenVK/KosmicKrisp via VK_EXT_metal_surface), the main-thread rule for AppKit against frame_loop's threading and FrameLoop.run, NSTextInputClient for text, IME and preedit, close request, wait/wake, refresh (CVDisplayLink/CADisplayLink), and how it is tested (needs a Mac; no CI here).
+
+  </details>
+
 
