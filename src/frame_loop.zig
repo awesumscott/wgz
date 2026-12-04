@@ -15,6 +15,9 @@
 //! whose tick consumes its dirty state to answer `.render` therefore needs no second wake to get that frame on screen.
 //! Wakes are never lost either: `Waker` latches a wake that arrives while the loop is between deciding to idle and sleeping.
 //!
+//! Pacing: a `.poll` answer sleeps `Tick.poll_ns` (initially `Options.poll_ns`, or `Options.poll_ms` converted), which the tick may change for
+//! the following waits, so a host can follow the display's refresh interval.
+//!
 //! Threading summary:
 //! - host/window threads: `start`, `stop`, `post`, `resize`, `pollEvent` (all thread-safe)
 //! - render thread: owns the surface, device submission, `on_tick`, `on_frame` and posted closures. It is the thread `start`
@@ -66,12 +69,16 @@ pub const Event = union(enum) {
     }
 };
 
+/// Where a loop is in its life. One atomic word, changed only by compare-exchange, so a stop and a claim can never overwrite each
+/// other: `idle` to `running` is the claim, `running` to `stopping` is a stop request, and the run ends by storing `idle`.
+pub const RunState = enum(u8) { idle, running, stopping };
+
 /// Cross-thread state: command queue, event queue, latest-wins metrics slot and the run flag.
 /// Usable without a GPU, so it is unit-tested on every host.
 pub const Mailbox = struct {
     commands: sync.BoundedQueue(Command, 256) = .{},
     events: sync.BoundedQueue(Event, 256) = .{},
-    running: std.atomic.Value(bool) = .init(false),
+    state: std.atomic.Value(RunState) = .init(.idle),
     slot_lock: sync.SpinLock = .{},
     slot: ?input.Metrics = null,
     /// Wakes the idle render thread (see `Options.on_tick`).
@@ -110,6 +117,12 @@ pub const Mailbox = struct {
     /// Render side: next command.
     pub fn nextCommand(self: *Mailbox) ?Command {
         return self.commands.pop();
+    }
+    /// Whether a published size/DPI has not been taken by the render side yet.
+    pub fn metricsPending(self: *Mailbox) bool {
+        self.slot_lock.lock();
+        defer self.slot_lock.unlock();
+        return self.slot != null;
     }
     /// Render side: takes the pending size/DPI, if one was published since the last call.
     pub fn takeMetrics(self: *Mailbox) ?input.Metrics {
@@ -165,7 +178,16 @@ pub const Tick = struct {
     /// A frame is owed whatever the answer (the surface was just (re)configured, `FrameLoop.invalidate` was called, or the last frame
     /// did not complete: its acquire or view failed and it is being retried).
     forced: bool,
+    /// The sleep after a `.poll` answer, in nanoseconds: `Options.poll_ns`, or `Options.poll_ms` converted. A tick may set it, and the
+    /// loop uses the new value for this wait and the ones after it (until a tick sets another), so a host can pace the loop by the
+    /// display's refresh interval (`Metrics.refresh_ns`) and follow it to another monitor. Clamped to `min_poll_ns` .. `max_poll_ns`.
+    poll_ns: u64,
 };
+
+/// The shortest `Tick.poll_ns` the loop honours; below it a tick would turn the poll sleep into a spin.
+pub const min_poll_ns: u64 = 100_000;
+/// The longest `Tick.poll_ns` the loop honours.
+pub const max_poll_ns: u64 = 1_000_000_000;
 
 /// What a tick decided (shared with the web host).
 pub const TickResult = @import("tick.zig").TickResult;
@@ -194,8 +216,11 @@ pub const Options = struct {
     on_tick: ?TickFn = null,
     /// Longest sleep after an `.idle` answer: a safety net for wakes that never came.
     idle_ms: u32 = 250,
-    /// Sleep after a `.poll` answer.
+    /// Sleep after a `.poll` answer, in whole milliseconds. Ignored when `poll_ns` is not 0.
     poll_ms: u32 = 33,
+    /// Sleep after a `.poll` answer, in nanoseconds, when not 0 (it overrides `poll_ms`): the initial value of `Tick.poll_ns`, which
+    /// a tick can change for the waits that follow. A host pacing by the display sets it from `Metrics.refresh_ns`.
+    poll_ns: u64 = 0,
     on_command: ?CommandFn = null,
     userdata: ?*anyopaque = null,
     /// Window input queue exposed to `on_frame` (does not change who may drain it).
@@ -208,9 +233,7 @@ pub const FrameLoop = struct {
     mailbox: Mailbox = .{},
     opts: Options = undefined,
     thread: ?std.Thread = null,
-    /// A run (spawned or on the caller's thread) owns the loop, from its claim until the body has finished.
-    active: std.atomic.Value(bool) = .init(false),
-    /// The thread inside the loop body while `active` (0 otherwise), so `stop` called from it does not wait for itself.
+    /// The thread inside the loop body while a run owns the loop (0 otherwise), so `stop` called from it does not wait for itself.
     run_tid: std.atomic.Value(u64) = .init(0),
     frames: std.atomic.Value(u64) = .init(0),
     /// Iterations whose tick declined to draw.
@@ -220,12 +243,11 @@ pub const FrameLoop = struct {
     /// Stores the options. No GPU work happens until `start`.
     pub fn init(self: *FrameLoop, opts: Options) void {
         self.opts = opts;
-        if (opts.input) |q| q.waker = &self.mailbox.waker;
+        if (opts.input) |q| q.setWaker(&self.mailbox.waker);
     }
 
     fn claim(self: *FrameLoop) !void {
-        if (self.active.cmpxchgStrong(false, true, .acq_rel, .acquire) != null) return error.AlreadyRunning;
-        self.mailbox.running.store(true, .release);
+        if (self.mailbox.state.cmpxchgStrong(.idle, .running, .acq_rel, .acquire) != null) return error.AlreadyRunning;
     }
 
     /// Spawns the render thread. Fails with `error.AlreadyRunning` if the loop is running (spawned or in `run`) or a finished
@@ -256,14 +278,22 @@ pub const FrameLoop = struct {
         self.release();
     }
 
-    fn release(self: *FrameLoop) void {
-        self.mailbox.running.store(false, .release);
-        self.active.store(false, .release);
+    fn keepRunning(self: *const FrameLoop) bool {
+        return self.mailbox.state.load(.acquire) == .running;
     }
 
-    /// Asks the loop to exit after the current frame; does not wait. Safe from the render thread.
+    fn claimed(self: *const FrameLoop) bool {
+        return self.mailbox.state.load(.acquire) != .idle;
+    }
+
+    fn release(self: *FrameLoop) void {
+        self.mailbox.state.store(.idle, .release);
+    }
+
+    /// Asks the loop to exit after the current frame; does not wait. Safe from the render thread. Only a run that has claimed the
+    /// loop is asked: with none running it does nothing (a stop is not remembered for a later `start` or `run`).
     pub fn requestStop(self: *FrameLoop) void {
-        self.mailbox.running.store(false, .release);
+        _ = self.mailbox.state.cmpxchgStrong(.running, .stopping, .acq_rel, .acquire);
         self.mailbox.waker.wake();
     }
 
@@ -292,7 +322,7 @@ pub const FrameLoop = struct {
         if (self.run_tid.load(.acquire) == @as(u64, @intCast(std.Thread.getCurrentId()))) return;
         if (self.thread) |t| t.join();
         self.thread = null;
-        while (self.active.load(.acquire)) sync.sleepMs(1);
+        while (self.mailbox.state.load(.acquire) == .stopping) sync.sleepMs(1);
     }
 
     /// Stops the loop. The surface and device stay owned by the caller.
@@ -318,7 +348,7 @@ pub const FrameLoop = struct {
     }
     /// True from `start` or `run` until the loop has stopped (stop requested or `stopped` emitted).
     pub fn isRunning(self: *const FrameLoop) bool {
-        return self.mailbox.running.load(.acquire);
+        return self.keepRunning();
     }
 
     /// `gpu.ErrorCallback` that forwards uncaptured device errors as `gpu_error` events.
@@ -362,7 +392,9 @@ pub const FrameLoop = struct {
         // Consecutive frames that failed before presenting; paces the retries (1, 2, 4 ... 16 ms) so a window that cannot present does not spin.
         var failures: u5 = 0;
 
-        while (mb.running.load(.acquire)) {
+        // The pause after a `.poll` answer: a tick may change it (`Tick.poll_ns`).
+        var poll_ns: u64 = std.math.clamp(if (o.poll_ns != 0) o.poll_ns else @as(u64, o.poll_ms) * 1_000_000, min_poll_ns, max_poll_ns);
+        while (self.keepRunning()) {
             // Commands first, in order.
             while (mb.nextCommand()) |cmd| switch (cmd) {
                 .set_present_mode => |pm| {
@@ -373,7 +405,7 @@ pub const FrameLoop = struct {
                 .call => |cl| cl.func(cl.ctx, self),
                 .user => |u| if (o.on_command) |f| f(o.userdata, self, u.tag, u.a, u.b),
             };
-            if (!mb.running.load(.acquire)) break;
+            if (!self.keepRunning()) break;
             if (mb.takeInvalid()) owe_frame = true;
             if (mb.takeMetrics()) |m| {
                 if (m.width != cur.width or m.height != cur.height) {
@@ -411,17 +443,19 @@ pub const FrameLoop = struct {
                     .dt_s = @as(f64, @floatFromInt(tick_ns - last_tick_ns)) / 1e9,
                     .input = o.input,
                     .forced = owe_frame,
+                    .poll_ns = poll_ns,
                 };
                 last_tick_ns = tick_ns;
                 const res = tick(o.userdata, &t) catch |e| blk: {
                     _ = mb.emit(.{ .frame_error = @errorName(e) });
                     break :blk TickResult.render;
                 };
+                poll_ns = std.math.clamp(t.poll_ns, min_poll_ns, max_poll_ns);
                 if (res != .render and !owe_frame) {
                     _ = self.skipped.fetchAdd(1, .monotonic);
                     if (res == .poll) {
                         _ = o.device.poll(false);
-                        _ = mb.waker.waitMs(o.poll_ms);
+                        _ = mb.waker.waitNs(poll_ns);
                     } else _ = mb.waker.waitMs(o.idle_ms);
                     continue;
                 }
@@ -602,4 +636,33 @@ test "frame loop: a thread that cannot be spawned fails start and leaves the loo
     try std.testing.expect(loop.thread == null);
     try loop.claim(); // not left claimed: a later start or run is not refused
     loop.release();
+}
+
+test "frame loop: a stop that arrives right after a claim always ends the run (no lost stop)" {
+    const Runner = struct {
+        loop: *FrameLoop,
+        abort: std.atomic.Value(bool) = .init(false),
+        // Stand-in for `body` without a GPU: the claim, a loop that watches the run state, the release.
+        fn run(self: *@This()) void {
+            self.loop.claim() catch return;
+            while (self.loop.keepRunning() and !self.abort.load(.acquire)) std.Thread.yield() catch {};
+            self.loop.release();
+        }
+    };
+    var loop: FrameLoop = .{};
+    var r: Runner = .{ .loop = &loop };
+    for (0..20_000) |i| {
+        const t = try std.Thread.spawn(.{}, Runner.run, .{&r});
+        // A stop is only owed once the run has claimed the loop (an earlier one is not remembered).
+        while (!loop.claimed()) std.Thread.yield() catch {};
+        for (0..i % 64) |_| std.atomic.spinLoopHint();
+        loop.requestStop();
+        const t0 = sync.nowNs();
+        while (loop.claimed() and sync.nowNs() - t0 < 5_000_000_000) std.Thread.yield() catch {};
+        const stuck = loop.claimed();
+        r.abort.store(true, .release);
+        t.join();
+        r.abort.store(false, .release);
+        try std.testing.expect(!stuck);
+    }
 }

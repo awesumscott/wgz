@@ -12,6 +12,7 @@ const gpu = @import("gpu.zig");
 const input = @import("input.zig");
 const frame_loop = @import("frame_loop.zig");
 const sync = @import("sync.zig");
+const surface = @import("surface.zig");
 
 /// How the loop under test is driven: `.spawned` is `FrameLoop.start` (the loop's own thread), `.caller` is `FrameLoop.run` on a
 /// thread the test starts for it (so the test thread stays free to pump the window, as a host's window thread does).
@@ -69,6 +70,22 @@ pub fn waitFrames(loop: *const frame_loop.FrameLoop, n: u64, deadline_ms: u64) b
         sync.sleepMs(5);
     }
     return loop.frameCount() >= n;
+}
+
+/// Waits until an idle-gated loop has nothing in flight and nothing owed, and returns the frames presented by then. A tick that declined
+/// to draw while no frame was owed (`skippedCount` rose) proves that every frame before it has been presented; a frame count that
+/// has not moved across such a tick therefore cannot move again without a new cause. It counts events rather than elapsed time, so a
+/// slow machine only makes it take longer. The loop needs an `on_tick` that answers `.idle` or `.poll` when nothing is dirty.
+pub fn settle(loop: *frame_loop.FrameLoop, deadline_ms: u64) !u64 {
+    const t0 = sync.nowNs();
+    while (sync.nowNs() - t0 < deadline_ms * 1_000_000) {
+        const f = loop.frameCount();
+        const s = loop.skippedCount();
+        loop.wake();
+        while (loop.skippedCount() == s and sync.nowNs() - t0 < deadline_ms * 1_000_000) sync.sleepMs(1);
+        if (loop.skippedCount() != s and loop.frameCount() == f) return f;
+    }
+    return error.Timeout;
 }
 
 const Hook = struct {
@@ -197,9 +214,7 @@ pub fn idles(comptime W: type, comptime mode: Mode) !void {
 
     // The first frame is owed (fresh swapchain); after it the idle answer holds the loop still.
     try std.testing.expect(waitFrames(&loop, 1, 10_000));
-    sync.sleepMs(400);
-    try std.testing.expectEqual(@as(u64, 1), loop.frameCount());
-    const frames0 = loop.frameCount();
+    const frames0 = try settle(&loop, 10_000);
     const ticks0 = gate.ticks.load(.acquire);
     const idle_start = sync.nowNs();
     sync.sleepMs(600);
@@ -262,22 +277,6 @@ pub fn idles(comptime W: type, comptime mode: Mode) !void {
     }
     try std.testing.expect(loop.frameCount() > f1);
     try std.testing.expect(loop.skippedCount() > 0);
-
-    // Stop wakes a loop sleeping in a long idle wait.
-    // Stopped just after a tick, the idle wait has nearly all of idle_ms left, so a stop that did not wake it takes about 1 s;
-    // the bound is 700 ms of the host's own measure and a failure reports it.
-    const t_tick = gate.ticks.load(.acquire);
-    loop.wake();
-    const tk_start = sync.nowNs();
-    while (gate.ticks.load(.acquire) == t_tick and sync.nowNs() - tk_start < 5_000_000_000) sync.sleepMs(1);
-    sync.sleepMs(20);
-    const s0 = sync.nowNs();
-    runner.end(&loop);
-    const stop_ns: u64 = @intCast(sync.nowNs() - s0);
-    if (stop_ns >= 700_000_000) {
-        std.debug.print("stop took {d} ms from an idle wait of idle_ms 1000\n", .{stop_ns / 1_000_000});
-        return error.TestUnexpectedResult;
-    }
 }
 
 /// A tick that consumes a dirty flag, as a dirty-gated host does: it answers `.render` once per mark and not again.
@@ -318,7 +317,7 @@ pub fn retriesOwed(comptime W: type, comptime mode: Mode) !void {
     defer runner.end(&loop);
     defer gpu.fault.reset();
     try std.testing.expect(waitFrames(&loop, 1, 10_000));
-    sync.sleepMs(100);
+    _ = try settle(&loop, 10_000);
 
     // The acquire after the next tick answer times out (as it does for an occluded window or a busy GPU).
     gpu.fault.reset();
@@ -330,6 +329,7 @@ pub fn retriesOwed(comptime W: type, comptime mode: Mode) !void {
     try std.testing.expectEqual(gpu.fault.Kind.surface_acquire, gpu.fault.injectedKind());
 
     // The acquire succeeds but the view of the texture cannot be created: the frame is still owed.
+    _ = try settle(&loop, 10_000);
     gpu.fault.reset();
     gpu.fault.failAfter(1);
     gate.dirty.store(true, .release);
@@ -345,8 +345,7 @@ pub fn retriesOwed(comptime W: type, comptime mode: Mode) !void {
     try std.testing.expectEqual(@as(usize, 1), errors);
 
     // Once presented nothing is owed any more: an idle answer holds the loop still.
-    sync.sleepMs(200);
-    try std.testing.expectEqual(@as(u64, 3), loop.frameCount());
+    try std.testing.expectEqual(@as(u64, 3), try settle(&loop, 10_000));
 }
 
 const Problems = struct { outdated: usize = 0, lost: usize = 0 };
@@ -391,11 +390,12 @@ pub fn driverFaults(comptime W: type, comptime mode: Mode) !void {
     defer runner.end(&loop);
     defer gpu.fault.reset();
     try std.testing.expect(waitFrames(&loop, 1, 10_000));
-    sync.sleepMs(100);
+    _ = try settle(&loop, 10_000);
     _ = surfaceProblems(&loop);
 
     // The driver says the swapchain is out of date, then that the surface is lost: each time the loop reconfigures and retries.
     for ([_]gpu.fault.AcquireFailure{ .out_of_date, .surface_lost }, 2..) |how, n| {
+        _ = try settle(&loop, 10_000);
         gpu.fault.reset();
         gpu.fault.failVk(.{ .acquire = how }, 0);
         gate.dirty.store(true, .release);
@@ -408,6 +408,7 @@ pub fn driverFaults(comptime W: type, comptime mode: Mode) !void {
     }
 
     // The present is rejected as out of date: that frame is gone, and the next one is acquired after a reconfigure.
+    _ = try settle(&loop, 10_000);
     gpu.fault.reset();
     gpu.fault.failVk(.present, 0);
     gate.dirty.store(true, .release);
@@ -419,8 +420,7 @@ pub fn driverFaults(comptime W: type, comptime mode: Mode) !void {
     try std.testing.expect(waitFrames(&loop, 5, 10_000));
     try std.testing.expectEqual(@as(usize, 1), surfaceProblems(&loop).outdated);
 
-    sync.sleepMs(200);
-    try std.testing.expectEqual(@as(u64, 5), loop.frameCount());
+    try std.testing.expectEqual(@as(u64, 5), try settle(&loop, 10_000));
 }
 
 /// An idle tick that counts the ticks that came with a frame owed.
@@ -465,27 +465,19 @@ pub fn invalidates(comptime W: type, comptime mode: Mode) !void {
     // The fresh swapchain owes the first frame, and a driver may owe one more (a suboptimal present reconfigures); then the idle
     // answer holds the loop still.
     try std.testing.expect(waitFrames(&loop, 1, 10_000));
-    var frames = loop.frameCount();
-    for (0..20) |_| {
-        sync.sleepMs(300);
-        if (loop.frameCount() == frames) break;
-        frames = loop.frameCount();
-    }
-    try std.testing.expectEqual(frames, loop.frameCount());
+    const frames = try settle(&loop, 10_000);
     const forced = gate.forced.load(.acquire);
 
     loop.invalidate();
     try std.testing.expect(waitFrames(&loop, frames + 1, 10_000));
-    sync.sleepMs(300);
-    try std.testing.expectEqual(frames + 1, loop.frameCount());
+    try std.testing.expectEqual(frames + 1, try settle(&loop, 10_000));
     try std.testing.expectEqual(forced + 1, gate.forced.load(.acquire));
 
     // And again from another thread: the loop sleeps in a 60 s idle wait, so only the invalidate can have woken it.
     const t = try std.Thread.spawn(.{}, frame_loop.FrameLoop.invalidate, .{&loop});
     t.join();
     try std.testing.expect(waitFrames(&loop, frames + 2, 10_000));
-    sync.sleepMs(300);
-    try std.testing.expectEqual(frames + 2, loop.frameCount());
+    try std.testing.expectEqual(frames + 2, try settle(&loop, 10_000));
     try std.testing.expectEqual(forced + 2, gate.forced.load(.acquire));
 }
 
@@ -600,8 +592,11 @@ pub fn commandsAndErrors(comptime W: type, comptime mode: Mode) !void {
     try std.testing.expect(waitEvent(&loop, Want.gpuError, 10_000));
 
     // A minimised window has no swapchain; restoring it makes one at the old size and a frame is owed again.
+    // The size slot is latest-wins, so the restore must wait until the loop has taken the 0 x 0 out of it.
     loop.resize(.{ .width = 0, .height = 0 });
-    sync.sleepMs(100);
+    const t_slot = sync.nowNs();
+    while (loop.mailbox.metricsPending() and sync.nowNs() - t_slot < 10_000_000_000) sync.sleepMs(1);
+    try std.testing.expect(!loop.mailbox.metricsPending());
     frames = loop.frameCount();
     loop.resize(.{ .width = 320, .height = 200 });
     try std.testing.expect(waitEvent(&loop, Want.restored, 10_000));
@@ -643,31 +638,35 @@ const Tids = struct {
     frame_tid: std.atomic.Value(u64) = .init(0),
     command_tid: std.atomic.Value(u64) = .init(0),
     closure_tid: std.atomic.Value(u64) = .init(0),
-    mismatches: std.atomic.Value(u32) = .init(0),
-    first: ?u64 = null,
+    /// The thread every callback must run on (0: not checked).
+    expected: std.atomic.Value(u64) = .init(0),
+    /// Calls on another thread than `expected`, over every call of every kind.
+    wrong: std.atomic.Value(u32) = .init(0),
     fn tid() u64 {
         return @intCast(std.Thread.getCurrentId());
     }
-    fn note(slot: *std.atomic.Value(u64)) void {
+    fn note(self: *Tids, slot: *std.atomic.Value(u64)) void {
         slot.store(tid(), .release);
+        const want = self.expected.load(.acquire);
+        if (want != 0 and want != tid()) _ = self.wrong.fetchAdd(1, .monotonic);
     }
     fn tick(p: ?*anyopaque, _: *frame_loop.Tick) anyerror!frame_loop.TickResult {
         const self: *Tids = @ptrCast(@alignCast(p.?));
-        note(&self.tick_tid);
+        self.note(&self.tick_tid);
         return .render;
     }
     fn onFrame(p: ?*anyopaque, f: *frame_loop.Frame) anyerror!void {
         const self: *Tids = @ptrCast(@alignCast(p.?));
-        note(&self.frame_tid);
+        self.note(&self.frame_tid);
         return clearFrame(null, f);
     }
     fn onCommand(p: ?*anyopaque, _: *frame_loop.FrameLoop, _: u32, _: u64, _: u64) void {
         const self: *Tids = @ptrCast(@alignCast(p.?));
-        note(&self.command_tid);
+        self.note(&self.command_tid);
     }
     fn onClosure(p: ?*anyopaque, _: *frame_loop.FrameLoop) void {
         const self: *Tids = @ptrCast(@alignCast(p.?));
-        note(&self.closure_tid);
+        self.note(&self.closure_tid);
     }
 };
 
@@ -685,6 +684,8 @@ const Driver = struct {
     fn go(self: *Driver) void {
         self.tid.store(Tids.tid(), .release);
         const l = self.loop;
+        // Whatever path leaves this function, the loop is stopped: a test that fails must not leave `run` blocking the test thread.
+        defer l.stop();
         if (!waitFrames(l, 2, 10_000)) return;
         _ = l.post(.{ .call = .{ .func = Tids.onClosure, .ctx = self.tids } });
         _ = l.post(.{ .user = .{ .tag = 1 } });
@@ -732,6 +733,7 @@ pub fn callerThread(comptime W: type) !void {
     var tids: Tids = .{};
     loop.init(.{ .surface = surf, .device = device, .format = fmt, .metrics = win.metrics(), .on_frame = Tids.onFrame, .on_tick = Tids.tick, .on_command = Tids.onCommand, .userdata = &tids, .input = win.queue() });
     var driver: Driver = .{ .loop = &loop, .tids = &tids };
+    tids.expected.store(Tids.tid(), .release);
     const t = try std.Thread.spawn(.{}, Driver.go, .{&driver});
 
     try loop.run();
@@ -744,6 +746,7 @@ pub fn callerThread(comptime W: type) !void {
     try std.testing.expectEqual(me, tids.frame_tid.load(.acquire));
     try std.testing.expectEqual(me, tids.command_tid.load(.acquire));
     try std.testing.expectEqual(me, tids.closure_tid.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 0), tids.wrong.load(.acquire));
     try std.testing.expect(loop.frameCount() >= 2);
     try std.testing.expect(!loop.isRunning());
     try std.testing.expectEqual(@as(?anyerror, error.AlreadyRunning), driver.run_again);
@@ -760,4 +763,209 @@ pub fn callerThread(comptime W: type) !void {
     try loop.run();
     t2.join();
     try std.testing.expect(!loop.isRunning());
+}
+
+/// A window, its surface and a device, open for the duration of a test (`open` in place: the metrics hook points at `loop`).
+fn Env(comptime W: type) type {
+    return struct {
+        win: W = undefined,
+        loop: frame_loop.FrameLoop = .{},
+        hook: Hook = undefined,
+        instance: gpu.Instance = undefined,
+        surf: surface.Surface = undefined,
+        adapter: gpu.Adapter = undefined,
+        device: gpu.Device = undefined,
+        fmt: gpu.TextureFormat = undefined,
+
+        const Self = @This();
+
+        fn open(self: *Self) !void {
+            self.win = try W.open(std.testing.allocator, 320, 200);
+            errdefer self.win.close();
+            self.hook = .{ .loop = &self.loop };
+            self.win.setMetricsHook(Hook.onMetrics, &self.hook);
+            self.instance = try gpu.Instance.init();
+            errdefer self.instance.deinit();
+            self.surf = try self.win.createSurface(self.instance);
+            errdefer self.surf.deinit();
+            self.adapter = try self.instance.requestAdapter(.{ .backend_type = gpu.default_backend });
+            errdefer self.adapter.deinit();
+            self.device = try self.adapter.requestDevice(self.instance, .{ .on_error = frame_loop.FrameLoop.gpuErrorCallback, .on_error_ctx = &self.loop });
+            errdefer self.device.deinit();
+            self.fmt = self.surf.preferredFormat(self.adapter) orelse return error.NoFormat;
+        }
+
+        fn close(self: *Self) void {
+            self.device.deinit();
+            self.adapter.deinit();
+            self.surf.deinit();
+            self.instance.deinit();
+            self.win.close();
+        }
+
+        fn options(self: *Self) frame_loop.Options {
+            return .{ .surface = self.surf, .device = self.device, .format = self.fmt, .metrics = self.win.metrics(), .on_frame = clearFrame, .input = self.win.queue() };
+        }
+    };
+}
+
+/// Stop requested while the loop sleeps in a long idle wait: it must wake at once. The tick answers `.idle` and `idle_ms` is a minute,
+/// so a stop that did not wake the sleeper takes about a minute; the bound is 5 s, far above any scheduling delay under load.
+pub fn stopWakesIdle(comptime W: type, comptime mode: Mode) !void {
+    var env: Env(W) = .{};
+    try env.open();
+    defer env.close();
+    var gate: DirtyGate = .{};
+    var o = env.options();
+    o.on_frame = DirtyGate.frame;
+    o.on_tick = DirtyGate.tick;
+    o.userdata = &gate;
+    o.idle_ms = 60_000;
+    env.loop.init(o);
+    var runner: Runner = .{};
+    try runner.begin(&env.loop, mode);
+    defer runner.end(&env.loop);
+    try std.testing.expect(waitFrames(&env.loop, 1, 10_000));
+    // Settled means a tick has declined to draw, so the loop is now in (or entering) its 60 s sleep.
+    _ = try settle(&env.loop, 10_000);
+    const s0 = sync.nowNs();
+    runner.end(&env.loop);
+    const stop_ns: u64 = @intCast(sync.nowNs() - s0);
+    if (stop_ns >= 5_000_000_000) {
+        std.debug.print("stop took {d} ms from an idle wait of idle_ms 60000\n", .{stop_ns / 1_000_000});
+        return error.TestUnexpectedResult;
+    }
+}
+
+/// Where a host quits the loop from, and how.
+const Quit = enum { tick_stop, tick_request_stop, frame_request_stop, closure_stop };
+
+/// A loop that quits itself: `after` ticks (or frames) in, the callback named by `how` stops it.
+const Quitter = struct {
+    how: Quit,
+    after: u32 = 5,
+    ticks: std.atomic.Value(u32) = .init(0),
+    frames: std.atomic.Value(u32) = .init(0),
+
+    fn tick(p: ?*anyopaque, t: *frame_loop.Tick) anyerror!frame_loop.TickResult {
+        const self: *Quitter = @ptrCast(@alignCast(p.?));
+        const n = self.ticks.fetchAdd(1, .monotonic) + 1;
+        if (n == self.after) switch (self.how) {
+            .tick_stop => t.loop.stop(),
+            .tick_request_stop => t.loop.requestStop(),
+            else => {},
+        };
+        return if (self.how == .frame_request_stop) .render else .poll;
+    }
+    fn frame(p: ?*anyopaque, f: *frame_loop.Frame) anyerror!void {
+        const self: *Quitter = @ptrCast(@alignCast(p.?));
+        const n = self.frames.fetchAdd(1, .monotonic) + 1;
+        if (self.how == .frame_request_stop and n == self.after) f.loop.requestStop();
+        return clearFrame(null, f);
+    }
+    fn closure(_: ?*anyopaque, l: *frame_loop.FrameLoop) void {
+        l.stop();
+    }
+};
+
+/// The quit path of a host (prism): a callback running on the loop's own thread stops the loop, from `on_tick` with `stop` and with
+/// `requestStop`, from `on_frame`, and from a posted closure. The loop must finish (`run` returns, the spawned thread exits), queue
+/// `stopped` and no longer be running, in either mode.
+pub fn quitsFromCallbacks(comptime W: type, comptime mode: Mode) !void {
+    inline for (comptime std.enums.values(Quit)) |how| {
+        var env: Env(W) = .{};
+        try env.open();
+        defer env.close();
+        var q: Quitter = .{ .how = how };
+        var o = env.options();
+        o.on_frame = Quitter.frame;
+        o.on_tick = Quitter.tick;
+        o.userdata = &q;
+        o.poll_ms = 5;
+        env.loop.init(o);
+        var runner: Runner = .{};
+        try runner.begin(&env.loop, mode);
+        defer runner.end(&env.loop);
+        if (how == .closure_stop) {
+            try std.testing.expect(waitFrames(&env.loop, 1, 10_000));
+            try std.testing.expect(env.loop.post(.{ .call = .{ .func = Quitter.closure, .ctx = &q } }));
+        }
+        // The loop ends by itself; wait for the end of the run (the state is idle again), not for a stop of the test's own.
+        const t0 = sync.nowNs();
+        while (env.loop.mailbox.state.load(.acquire) != .idle and sync.nowNs() - t0 < 20_000_000_000) sync.sleepMs(2);
+        try std.testing.expectEqual(frame_loop.RunState.idle, env.loop.mailbox.state.load(.acquire));
+        try std.testing.expect(!env.loop.isRunning());
+        switch (how) {
+            .tick_stop, .tick_request_stop => try std.testing.expectEqual(q.after, q.ticks.load(.acquire)),
+            .frame_request_stop => try std.testing.expectEqual(@as(u64, q.after), env.loop.frameCount()),
+            .closure_stop => {},
+        }
+        runner.end(&env.loop); // joins the thread: `run` has returned
+        var saw_stopped = false;
+        while (env.loop.pollEvent()) |ev| if (ev == .stopped) {
+            saw_stopped = true;
+        };
+        try std.testing.expect(saw_stopped);
+    }
+}
+
+/// A tick that sets the poll interval and records when it ran and what interval it found.
+const Pacer = struct {
+    stamps: [32]i96 = undefined,
+    seen: [32]u64 = undefined,
+    n: std.atomic.Value(u32) = .init(0),
+    const first_ns: u64 = 7_000_000;
+    const second_ns: u64 = 40_000_000;
+    const switch_at = 20;
+
+    fn tick(p: ?*anyopaque, t: *frame_loop.Tick) anyerror!frame_loop.TickResult {
+        const self: *Pacer = @ptrCast(@alignCast(p.?));
+        const i = self.n.load(.monotonic);
+        if (i < self.stamps.len) {
+            self.stamps[i] = sync.nowNs();
+            self.seen[i] = t.poll_ns;
+            t.poll_ns = if (i < switch_at) first_ns else second_ns;
+            self.n.store(i + 1, .release);
+        }
+        return .poll;
+    }
+    fn median(self: *const Pacer, from: usize, to: usize) i96 {
+        var d: [32]i96 = undefined;
+        for (from..to) |i| d[i - from] = self.stamps[i] - self.stamps[i - 1];
+        std.mem.sort(i96, d[0 .. to - from], {}, std.sort.asc(i96));
+        return d[(to - from) / 2];
+    }
+};
+
+/// `Tick.poll_ns`: the tick finds `Options.poll_ms` converted, sets 7 ms, and the polling ticks that follow come at about that pace;
+/// it then sets 40 ms and they slow down. Medians with wide bounds: a loaded machine delays ticks but cannot make them early, and
+/// `poll_ms` is 500 so an interval that was ignored would fail the upper bound by a wide margin.
+pub fn pollPacing(comptime W: type, comptime mode: Mode) !void {
+    var env: Env(W) = .{};
+    try env.open();
+    defer env.close();
+    var pacer: Pacer = .{};
+    var o = env.options();
+    o.on_tick = Pacer.tick;
+    o.userdata = &pacer;
+    o.poll_ms = 500;
+    env.loop.init(o);
+    var runner: Runner = .{};
+    try runner.begin(&env.loop, mode);
+    defer runner.end(&env.loop);
+    const t0 = sync.nowNs();
+    while (pacer.n.load(.acquire) < pacer.stamps.len and sync.nowNs() - t0 < 30_000_000_000) sync.sleepMs(5);
+    try std.testing.expectEqual(@as(u32, pacer.stamps.len), pacer.n.load(.acquire));
+    runner.end(&env.loop);
+
+    try std.testing.expectEqual(@as(u64, 500_000_000), pacer.seen[0]);
+    try std.testing.expectEqual(Pacer.first_ns, pacer.seen[1]);
+    try std.testing.expectEqual(Pacer.second_ns, pacer.seen[Pacer.switch_at + 1]);
+    // The first ticks are around the first frame (a fresh swapchain): leave them out.
+    const fast = pacer.median(3, Pacer.switch_at);
+    const slow = pacer.median(Pacer.switch_at + 2, pacer.stamps.len);
+    if (fast < 4_000_000 or fast > 150_000_000 or slow < 30_000_000 or slow > 400_000_000) {
+        std.debug.print("poll medians: {d} us at 7 ms, {d} us at 40 ms\n", .{ @divTrunc(fast, 1000), @divTrunc(slow, 1000) });
+        return error.TestUnexpectedResult;
+    }
 }

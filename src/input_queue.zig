@@ -54,9 +54,14 @@ pub fn EventQueue(comptime capacity: usize) type {
         coalesced_: u64 = 0,
         pushed_: u64 = 0,
         /// Woken after every accepted `push` when set, so a consumer that sleeps while idle sees new events at once.
-        waker: ?*sync.Waker = null,
+        waker: std.atomic.Value(?*sync.Waker) = .init(null),
 
         const Self = @This();
+
+        /// Attaches (or, with null, detaches) the waker `push` wakes. Safe while another thread is pushing: a push sees either value.
+        pub fn setWaker(self: *Self, w: ?*sync.Waker) void {
+            self.waker.store(w, .release);
+        }
 
         fn at(self: *Self, i: usize) *input.InputEvent {
             return &self.buf[(self.head + i) % capacity];
@@ -80,7 +85,7 @@ pub fn EventQueue(comptime capacity: usize) type {
                 self.buf[(self.head + self.len_) % capacity] = ev;
                 self.len_ += 1;
             }
-            if (self.waker) |w| w.wake();
+            if (self.waker.load(.acquire)) |w| w.wake();
             return true;
         }
 
@@ -334,7 +339,8 @@ test "a transition evicts an unrelated move rather than being rejected" {
 test "drain and wake behave like the plain queue" {
     const T = std.testing;
     var w: sync.Waker = .{};
-    var q: EventQueue(4) = .{ .waker = &w };
+    var q: EventQueue(4) = .{};
+    q.setWaker(&w);
     try T.expect(!w.waitMs(1));
     try T.expect(q.push(.{ .focus = true }));
     try T.expect(w.waitMs(1));
@@ -343,6 +349,30 @@ test "drain and wake behave like the plain queue" {
     try T.expectEqual(@as(usize, 2), q.drain(&out));
     try T.expect(out[0] == .focus and out[1] == .text);
     try T.expectEqual(@as(usize, 0), q.len());
+}
+
+test "setWaker attaches and detaches the waker while pushes come from another thread" {
+    const T = std.testing;
+    var w: sync.Waker = .{};
+    var q: EventQueue(8) = .{};
+    const Pusher = struct {
+        fn run(qq: *EventQueue(8)) void {
+            for (0..2000) |_| {
+                _ = qq.push(.{ .focus = true });
+                _ = qq.pop();
+            }
+        }
+    };
+    const th = try std.Thread.spawn(.{}, Pusher.run, .{&q});
+    for (0..200) |i| q.setWaker(if (i % 2 == 0) &w else null);
+    th.join();
+    q.setWaker(&w);
+    _ = w.waitMs(0);
+    try T.expect(q.push(.{ .text = 'x' }));
+    try T.expect(w.waitMs(0));
+    q.setWaker(null);
+    try T.expect(q.push(.{ .text = 'y' }));
+    try T.expect(!w.waitMs(0));
 }
 
 test "more than max_contacts contacts are still delivered, without the undrained guarantee" {

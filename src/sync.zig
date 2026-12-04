@@ -67,6 +67,10 @@ pub const Waker = if (single) struct {
         self.pending = false;
         return p;
     }
+    /// As `waitMs`, for a timeout in nanoseconds.
+    pub fn waitNs(self: *@This(), _: u64) bool {
+        return self.waitMs(0);
+    }
 } else struct {
     word: std.atomic.Value(u32) = .init(0),
 
@@ -78,9 +82,14 @@ pub const Waker = if (single) struct {
 
     /// Blocks for at most `ms` milliseconds until woken; returns whether a wake was consumed. Single sleeper only.
     pub fn waitMs(self: *@This(), ms: u32) bool {
+        return self.waitNs(@as(u64, ms) * 1_000_000);
+    }
+
+    /// As `waitMs`, for a timeout in nanoseconds.
+    pub fn waitNs(self: *@This(), ns: u64) bool {
         if (self.word.swap(0, .acquire) == 1) return true;
         const io = std.Io.Threaded.global_single_threaded.io();
-        io.futexWaitTimeout(u32, &self.word.raw, 0, .{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } }) catch {};
+        io.futexWaitTimeout(u32, &self.word.raw, 0, .{ .duration = .{ .raw = .fromNanoseconds(@intCast(ns)), .clock = .awake } }) catch {};
         return self.word.swap(0, .acquire) == 1;
     }
 };
@@ -161,6 +170,15 @@ pub fn nowNs() i96 {
     if (comptime builtin.target.cpu.arch == .wasm32) return @intFromFloat(wgz_web_now_ms() * 1.0e6);
     const io = std.Io.Threaded.global_single_threaded.io();
     return std.Io.Clock.awake.now(io).nanoseconds;
+}
+
+test "waker: waitNs honours a timeout below a millisecond and a wake before it" {
+    var w: Waker = .{};
+    const t0 = nowNs();
+    try std.testing.expect(!w.waitNs(2_500_000));
+    if (!single) try std.testing.expect(nowNs() - t0 >= 2_000_000);
+    w.wake();
+    try std.testing.expect(w.waitNs(1_000_000_000));
 }
 
 test "waker: a wake before the wait is kept, a wait without one times out, another thread wakes a sleeper" {

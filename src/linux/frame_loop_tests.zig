@@ -168,6 +168,42 @@ test "frame loop: a surface that cannot be configured reports failed acquires an
     try shared.unconfigurable(Window, .caller);
 }
 
+test "frame loop: a stop wakes a loop sleeping in a long idle wait" {
+    const rig = try Rig.start();
+    defer rig.stop();
+    try shared.stopWakesIdle(Window, .spawned);
+}
+
+test "frame loop: a stop wakes a loop sleeping in a long idle wait (FrameLoop.run on the caller thread)" {
+    const rig = try Rig.start();
+    defer rig.stop();
+    try shared.stopWakesIdle(Window, .caller);
+}
+
+test "frame loop: a callback on the loop thread can stop it (tick, frame, closure), and the run ends with stopped queued" {
+    const rig = try Rig.start();
+    defer rig.stop();
+    try shared.quitsFromCallbacks(Window, .spawned);
+}
+
+test "frame loop: a callback on the loop thread can stop it (tick, frame, closure), and the run ends with stopped queued (FrameLoop.run on the caller thread)" {
+    const rig = try Rig.start();
+    defer rig.stop();
+    try shared.quitsFromCallbacks(Window, .caller);
+}
+
+test "frame loop: a tick sets the poll interval in nanoseconds and the polling ticks follow it" {
+    const rig = try Rig.start();
+    defer rig.stop();
+    try shared.pollPacing(Window, .spawned);
+}
+
+test "frame loop: a tick sets the poll interval in nanoseconds and the polling ticks follow it (FrameLoop.run on the caller thread)" {
+    const rig = try Rig.start();
+    defer rig.stop();
+    try shared.pollPacing(Window, .caller);
+}
+
 test "frame loop: run on the calling thread runs every callback there, takes work from other threads and stops from another" {
     const rig = try Rig.start();
     defer rig.stop();
@@ -303,8 +339,7 @@ test "an Expose that the damage hook turns into invalidate repaints an idle loop
     defer loop.stop();
     try T.expect(shared.waitFrames(&loop, 1, 10_000));
     _ = w.pump(); // the Expose the mapping caused, and whatever frames that owed
-    sync.sleepMs(300);
-    const before = loop.frameCount();
+    const before = try shared.settle(&loop, 10_000);
 
     // A damaged window with an idle tick: only the Expose can make the loop draw.
     const expose = x11.exposeEvent(w.child.window, 0, 0, 160, 120, 0);
@@ -315,8 +350,7 @@ test "an Expose that the damage hook turns into invalidate repaints an idle loop
         w.host.wait(20);
         _ = w.pump();
     }
-    sync.sleepMs(200);
-    try T.expectEqual(before + 1, loop.frameCount());
+    try T.expectEqual(before + 1, try shared.settle(&loop, 10_000));
 }
 
 test "createSurface without libxcb is CreateFailed, and the window works on" {
