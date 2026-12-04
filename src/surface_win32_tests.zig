@@ -1204,7 +1204,9 @@ test "wait: injected touch (WM_POINTER) ends a long wait" {
     t.rig.host.wait(10_000);
     const end: i64 = @intCast(sync.nowNs());
     th.join();
-    // Woken by the touch, not by the timeout. Before QS_POINTER was in the wait's mask this slept the full 10 s.
+    // Woken by the touch, not by the timeout. Measured 2026-12-03: injected touch ends the wait even with the pre-Windows 8 mask
+    // (0x04FF) or a keys-only mask, so this proves touch wakes a wait but not that QS_TOUCH and QS_POINTER are needed; the mask
+    // test above pins those bits to winuser.h's Windows 8 QS_ALLINPUT.
     try std.testing.expect(end - w.sent_at.load(.acquire) < 5000 * std.time.ns_per_ms);
     try std.testing.expect(t.rig.host.pump());
     try report(&t.rig, &t.inj, 1, .up, 0); // lift it

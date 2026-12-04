@@ -80,17 +80,24 @@ pub const Waker = if (single) struct {
         std.Io.Threaded.global_single_threaded.io().futexWake(u32, &self.word.raw, 1);
     }
 
-    /// Blocks for at most `ms` milliseconds until woken; returns whether a wake was consumed. Single sleeper only.
+    /// Blocks until woken or until `ms` milliseconds have passed; returns whether a wake was consumed. Single sleeper only.
     pub fn waitMs(self: *@This(), ms: u32) bool {
         return self.waitNs(@as(u64, ms) * 1_000_000);
     }
 
-    /// As `waitMs`, for a timeout in nanoseconds.
+    /// As `waitMs`, for a timeout in nanoseconds. A futex wait may return early without a wake (Windows waits in whole
+    /// milliseconds and may end a timer tick early), so it waits again for what remains: a `false` return means the whole
+    /// timeout has passed, which a poll interval paced by it relies on.
     pub fn waitNs(self: *@This(), ns: u64) bool {
         if (self.word.swap(0, .acquire) == 1) return true;
         const io = std.Io.Threaded.global_single_threaded.io();
-        io.futexWaitTimeout(u32, &self.word.raw, 0, .{ .duration = .{ .raw = .fromNanoseconds(@intCast(ns)), .clock = .awake } }) catch {};
-        return self.word.swap(0, .acquire) == 1;
+        const deadline = nowNs() + ns;
+        while (true) {
+            const left = deadline - nowNs();
+            if (left <= 0) return false;
+            io.futexWaitTimeout(u32, &self.word.raw, 0, .{ .duration = .{ .raw = .fromNanoseconds(@intCast(left)), .clock = .awake } }) catch {};
+            if (self.word.swap(0, .acquire) == 1) return true;
+        }
     }
 };
 
