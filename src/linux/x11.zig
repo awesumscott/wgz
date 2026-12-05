@@ -306,6 +306,15 @@ pub const req = struct {
         return windowRequest(w, 10, window);
     }
 
+    /// `TranslateCoordinates` of the point (`x`, `y`) of `src` into `dst`.
+    pub fn translateCoordinates(w: *Writer, src: u32, dst: u32, x: i16, y: i16) EncodeError!void {
+        try header(w, 40, 0, 4);
+        try w.writeInt(u32, src, .little);
+        try w.writeInt(u32, dst, .little);
+        try w.writeInt(i16, x, .little);
+        try w.writeInt(i16, y, .little);
+    }
+
     /// `GetGeometry`.
     pub fn getGeometry(w: *Writer, drawable: u32) EncodeError!void {
         return windowRequest(w, 14, drawable);
@@ -846,6 +855,13 @@ pub const Conn = struct {
         const r = try self.awaitReply(try self.request(req.getGeometry, .{drawable}));
         defer r.deinit();
         return .{ .x = @bitCast(r.u16At(12)), .y = @bitCast(r.u16At(14)), .width = r.u16At(16), .height = r.u16At(18), .depth = r.data() };
+    }
+
+    /// Where the top-left corner of `window`'s client area is in root coordinates (`TranslateCoordinates`).
+    pub fn rootPosition(self: *Conn, window: u32) Error!struct { x: i16, y: i16 } {
+        const r = try self.awaitReply(try self.request(req.translateCoordinates, .{ window, self.setup.root, @as(i16, 0), @as(i16, 0) }));
+        defer r.deinit();
+        return .{ .x = @bitCast(r.u16At(12)), .y = @bitCast(r.u16At(14)) };
     }
 
     /// `GetImage`: the pixels of a rectangle of `drawable` as the server stores them (`ZPixmap`; on a 24-bit screen four bytes a

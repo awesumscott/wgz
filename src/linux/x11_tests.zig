@@ -170,6 +170,12 @@ test "single-window requests are two words" {
     }
 }
 
+test "TranslateCoordinates takes a window's origin to the root" {
+    const bytes = try encoded(x11.req.translateCoordinates, .{ @as(u32, 0x01020304), @as(u32, 0x0a0b0c0d), @as(i16, -2), @as(i16, 3) });
+    defer T.allocator.free(bytes);
+    try T.expectEqualSlices(u8, &.{ 40, 0, 4, 0, 4, 3, 2, 1, 0x0d, 0x0c, 0x0b, 0x0a, 0xfe, 0xff, 3, 0 }, bytes);
+}
+
 test "GetImage asks for every plane of a rectangle in ZPixmap format" {
     const bytes = try encoded(x11.req.getImage, .{ @as(u32, 0x01020304), @as(i16, -2), @as(i16, 3), @as(u16, 40), @as(u16, 30) });
     defer T.allocator.free(bytes);
