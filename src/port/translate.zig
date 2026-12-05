@@ -12,6 +12,7 @@ const layout_mod = @import("layout.zig");
 const bind_group_mod = @import("bind_group.zig");
 const pipeline_mod = @import("pipeline.zig");
 const render_pipeline_mod = @import("render_pipeline.zig");
+const query_mod = @import("query.zig");
 
 const vc = vk.c;
 const Device = device_mod.Device;
@@ -275,12 +276,60 @@ fn beginPass(dev: *Device, cmd: vc.VkCommandBuffer, pass: *const encoder.RenderP
         .colorAttachmentCount = @intCast(pass.colors.len),
         .pColorAttachments = &infos,
     };
+    if (pass.timestamps) |ts| beginTimestamps(dev, cmd, ts, serial);
     dev.fns.vkCmdBeginRendering.?(cmd, &rendering);
     const viewport = vkViewport(0, 0, @floatFromInt(pass.width), @floatFromInt(pass.height), 0, 1);
     dev.fns.vkCmdSetViewport.?(cmd, 0, 1, &viewport);
     const scissor: vc.VkRect2D = .{ .offset = .{ .x = 0, .y = 0 }, .extent = .{ .width = pass.width, .height = pass.height } };
     dev.fns.vkCmdSetScissor.?(cmd, 0, 1, &scissor);
     dev.fns.vkCmdSetStencilReference.?(cmd, vc.VK_STENCIL_FACE_FRONT_AND_BACK, 0);
+}
+
+/// Writes the timestamp of query `index` of `set` at the point the pass's commands reach: `ALL_COMMANDS` waits for everything
+/// recorded before it, which is where WebGPU puts the start of a pass and, written after the pass, its end.
+fn writeTimestamp(dev: *Device, cmd: vc.VkCommandBuffer, set: *query_mod.QuerySet, index: u32) void {
+    dev.fns.vkCmdWriteTimestamp2.?(cmd, vc.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, set.pool, index);
+}
+
+/// Resets the queries a pass writes (Vulkan wants a query reset before every write, and a reset is not allowed inside a render
+/// pass) and writes its beginning timestamp. The set is stamped with the submission's serial.
+fn beginTimestamps(dev: *Device, cmd: vc.VkCommandBuffer, ts: encoder.TimestampWrites, serial: u64) void {
+    ts.set.last_use_serial = serial;
+    if (ts.begin) |b| {
+        if (ts.end) |e| {
+            if (e == b + 1) {
+                dev.fns.vkCmdResetQueryPool.?(cmd, ts.set.pool, b, 2);
+            } else {
+                dev.fns.vkCmdResetQueryPool.?(cmd, ts.set.pool, b, 1);
+                dev.fns.vkCmdResetQueryPool.?(cmd, ts.set.pool, e, 1);
+            }
+        } else dev.fns.vkCmdResetQueryPool.?(cmd, ts.set.pool, b, 1);
+        writeTimestamp(dev, cmd, ts.set, b);
+    } else if (ts.end) |e| dev.fns.vkCmdResetQueryPool.?(cmd, ts.set.pool, e, 1);
+}
+
+/// Records a `resolveQuerySet`: the queries the command buffer wrote are copied as 64-bit values, each run in one call, with the
+/// copy waiting for them; the ones it did not write are zero-filled, since a copy that waits for a query nobody writes never ends.
+fn resolveQueries(dev: *Device, cmd: vc.VkCommandBuffer, r: encoder.QueryResolve, serial: u64) void {
+    var batch: state.Batch(1) = .{};
+    batch.add(r.dst.tracker.use(.copy_dst));
+    emit(dev, cmd, &batch);
+    const bytes = query_mod.result_bytes;
+    var at: usize = 0;
+    while (at < r.written.len) {
+        var end = at + 1;
+        while (end < r.written.len and r.written[end] == r.written[at]) end += 1;
+        const offset = r.dst_offset + at * bytes;
+        const run: u32 = @intCast(end - at);
+        if (r.written[at]) {
+            dev.fns.vkCmdCopyQueryPoolResults.?(cmd, r.set.pool, r.first + @as(u32, @intCast(at)), run, r.dst.vk_buffer, offset, bytes, vc.VK_QUERY_RESULT_64_BIT | vc.VK_QUERY_RESULT_WAIT_BIT);
+        } else {
+            dev.fns.vkCmdFillBuffer.?(cmd, r.dst.vk_buffer, offset, run * bytes, 0);
+        }
+        at = end;
+    }
+    r.set.last_use_serial = serial;
+    r.dst.last_use_serial = serial;
 }
 
 /// The one subresource a color attachment view is.
@@ -421,6 +470,7 @@ pub fn record(dev: *Device, cmd: vc.VkCommandBuffer, cbs: []const *encoder.Comma
         var compute: ComputeState = .{};
         var render: RenderState = .{};
         var in_render = false;
+        var pass_timestamps: ?encoder.TimestampWrites = null;
         for (cb.commands, 0..) |*command, at| switch (command.*) {
             .copy_buffer => |copy| {
                 var batch: state.Batch(2) = .{};
@@ -484,12 +534,16 @@ pub fn record(dev: *Device, cmd: vc.VkCommandBuffer, cbs: []const *encoder.Comma
             .begin_render_pass => |*pass| {
                 render = .{};
                 in_render = true;
+                pass_timestamps = pass.timestamps;
                 beginPass(dev, cmd, pass, cb.commands[at + 1 ..], serial);
             },
             .end_render_pass => {
                 in_render = false;
                 endPass(dev, cmd);
+                if (pass_timestamps) |ts| if (ts.end) |e| writeTimestamp(dev, cmd, ts.set, e);
+                pass_timestamps = null;
             },
+            .resolve_query_set => |r| resolveQueries(dev, cmd, r, serial),
             .begin_compute_pass => compute = .{},
             .set_compute_pipeline => |p| compute.pipeline = p,
             .set_bind_group => |g| if (in_render) {

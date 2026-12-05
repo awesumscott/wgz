@@ -66,6 +66,11 @@ pub const Rig = struct {
 
     /// As `init`, with `parent` as the instance's allocator (`leak_check`: the instance wraps it in the leak-checking allocator).
     pub fn initOn(self: *Rig, cfg: fake.Config, parent: std.mem.Allocator, leak_check: bool) !void {
+        try self.initWith(cfg, parent, leak_check, &.{});
+    }
+
+    /// As `initOn`, with the device requested with `features`.
+    pub fn initWith(self: *Rig, cfg: fake.Config, parent: std.mem.Allocator, leak_check: bool, features: []const c.WGPUFeatureName) !void {
         var config = cfg;
         if (config.devices.len == 0) config.devices = &.{dt.fakeDevice("gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)};
         fake.reset(config);
@@ -78,7 +83,9 @@ pub const Rig = struct {
         try dt.eq(c.WGPURequestAdapterStatus_Success, ar.status);
         self.adapter = ar.adapter;
         errdefer port.wgpuAdapterRelease(self.adapter);
-        const desc = self.dev_result.descriptor(process);
+        var desc = self.dev_result.descriptor(process);
+        desc.requiredFeatureCount = features.len;
+        desc.requiredFeatures = features.ptr;
         _ = port.wgpuAdapterRequestDevice(self.adapter, &desc, self.dev_result.info(process));
         self.pump();
         try dt.eq(c.WGPURequestDeviceStatus_Success, self.dev_result.status);
@@ -166,6 +173,7 @@ pub fn expectNothingLive() !void {
     try t.expectEqual(@as(i32, 0), fake.seen.live_sets);
     try t.expectEqual(@as(i32, 0), fake.seen.live_pipelines);
     try t.expectEqual(@as(i32, 0), fake.seen.live_samplers);
+    try t.expectEqual(@as(i32, 0), fake.seen.live_query_pools);
     try t.expectEqual(@as(u32, 0), fake.seen.violations);
 }
 

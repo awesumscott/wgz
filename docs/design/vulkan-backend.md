@@ -317,7 +317,7 @@ Tests are written first: a slice's port-unit tests and its newly unskipped wgz t
    - Clears:
      - `wgpu-native links and creates an instance`
      - `headless: device without a surface and adapter info`
-     - `requestDevice: an optional feature the adapter has is enabled, one it lacks is dropped` (skips itself until c5 reports `timestamp_query`)
+     - `requestDevice: an optional feature the adapter has is enabled, one it lacks is dropped` (runs once c5 reports `timestamp_query`)
      - `gpu timer: absent timestamp-query feature reports unsupported and times nothing`
      - `fault: disarmed it only counts creations and fails nothing`
      - `fault: a Headless.init that loses its instance, adapter or device returns the error and releases what it made`
@@ -446,5 +446,13 @@ Tests are written first: a slice's port-unit tests and its newly unskipped wgz t
       - `gpu timer: a frame that records no interval frees its slot and stays untimed`
       - `fault: GpuTimer.init fails at every creation without keeping anything, and then succeeds`
     - The optional-feature test now runs instead of skipping.
+    - Built:
+      - Files: `query.zig` (`QuerySet`, the descriptor rules), the query half of `encoder.zig` and `translate.zig`, `Device.createQueryPoolLocked` and `freeQueryPoolLocked`, and `query_tests.zig` (against the fake driver).
+      - A set is a `VkQueryPool` of `TIMESTAMP` queries, 1 to 4096 of them. Occlusion sets, and a timestamp set on a device made without `timestamp_query`, are refused with an error that says so. A command buffer holds a reference to every set it writes or resolves, so the last release never frees a pool the GPU uses; `Destroy` hands the pool to the deferred frees keyed by the set's `last_use_serial`, and a submit that uses a destroyed set is refused.
+      - `timestamp_query` needs `timestampComputeAndGraphics`, `timestampPeriod` > 0 and a graphics-and-compute queue family with `timestampValidBits` > 0 (`Description.timestamp_valid_bits`, read from that family). Both measured devices have it: lavapipe 64 valid bits and period 1 ns, the Arc 36 bits and 52.083 ns. The period is the device's, as is the number of meaningful low bits: a 36-bit counter wraps after about an hour, and `GpuTimer` saturates a difference that wrapped to 0.
+      - Render-pass `timestampWrites`: translation resets the pass's queries (one call when the indices are adjacent, else one each) and writes the begin timestamp before `vkCmdBeginRendering`, then writes the end after `vkCmdEndRendering`. Both are `vkCmdWriteTimestamp2` at `ALL_COMMANDS`, outside the render pass, where a reset must be. Either index may be undefined; both undefined, equal or out of range is an error. Timestamp writes on a compute pass stay refused (wgz's pass descriptors have none).
+      - `resolveQuerySet` knows at encode time which queries the command buffer's passes wrote (a flag array per set in the encoder, copied into the command), so translation makes one `vkCmdCopyQueryPoolResults` (`64_BIT|WAIT`, stride 8) for each run of written queries and one `vkCmdFillBuffer` of zero for each run of the rest. The destination is barriered as a transfer write. A query written in an earlier command buffer reads as zero here, as the spec above says.
+      - The fake driver models query pools (a state per query: undefined, reset, available), a clock that ticks `Config.timestamp_step` per write and truncates to the family's valid bits, and counts as violations: a pool of another type, with no queries or too many, or on a device that cannot write timestamps; a write to a query that was not reset or was already written; a write with more than one stage bit or past the pool; a reset or copy inside a render pass; a copy without `64_BIT|WAIT`, with a misaligned offset or stride, to a buffer that is not a transfer destination, or of a query nothing wrote (a waiting copy would hang); a pool destroyed while a submission uses it.
+      - `fault_tests.zig` has a case for the pool creation (`create_object` makes an invalid set and an `out_of_memory` error).
 
 The first milestone (01M6SABBV) is reached when a1–c5 are done: the host skip list is then empty (d's entries are Windows-only). The size measurement (01M6SABMC) follows d.

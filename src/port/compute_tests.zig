@@ -920,7 +920,7 @@ test "a compute pass locks its encoder, and ending twice, releasing without endi
     pass = port.wgpuCommandEncoderBeginComputePass(enc, &with_ts);
     port.wgpuComputePassEncoderEnd(pass);
     port.wgpuComputePassEncoderRelease(pass);
-    try t.expectEqualStrings("In wgpuCommandEncoderFinish: timestamp writes arrive with slice c5 of the port", finishError(&rig, enc));
+    try t.expectEqualStrings("In wgpuCommandEncoderFinish: timestamp writes on compute passes are not supported by the port", finishError(&rig, enc));
 
     // a pass begun on an encoder that already failed, or finished, is dead and swallows its commands
     enc = rig.encoder();

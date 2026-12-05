@@ -92,7 +92,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M6SD3FM` (seq 11) Vulkan slice c5: query sets and timestamps (docs/design/vulkan-backend.md)
+- [s] `01M6SD3FM` (seq 11) Vulkan slice c5: query sets and timestamps (docs/design/vulkan-backend.md)
 
   Slice c5 of docs/design/vulkan-backend.md.
 
