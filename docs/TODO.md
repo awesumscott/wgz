@@ -304,4 +304,12 @@ Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled in prism 
 
   </details>
 
+- [ ] `01M93N4VD` src/linux/xvfb.zig: choose the display number itself (skip any n with /tmp/.X&lt;n>-lock or /tmp/.X11-unix/X&lt;n>), not -displayfd #linux
+
+  <details><summary>From prism (e6ae826 fixed the same in its desktop_verify.zig). Under…</summary>
+
+  From prism (e6ae826 fixed the same in its desktop_verify.zig). Under WSLg, display :0 has the socket /tmp/.X11-unix/X0 but no /tmp/.X0-lock, so Xvfb -displayfd takes 0 on the abstract socket; clients try the abstract socket first, so while a test runs every X app the user starts with DISPLAY=:0 lands in the test's Xvfb (seen: a user's window vanished into it). xvfb.zig line ~40 uses -displayfd with -noreset.
+
+  </details>
+
 
