@@ -1,0 +1,379 @@
+//! Tests of the IME on the Linux windows: a window on an Xvfb of the test's own, keys injected with XTEST, and a fake fcitx5 or ibus
+//! (`ime_fake.zig`) on a private socket, which the environment names (nothing here reaches a real session bus or daemon).
+const std = @import("std");
+const input = @import("../input.zig");
+const win = @import("window.zig");
+const ime = @import("ime.zig");
+const fake = @import("ime_fake.zig");
+const ime_tests = @import("ime_tests.zig");
+const xtest_rig = @import("xtest_rig.zig");
+const dbus = @import("dbus.zig");
+const T = std.testing;
+
+const caret: input.Rect = .{ .x = 10, .y = 20, .width = 2, .height = 18 };
+
+/// A server, a host and a keyboard child focused on it, and a fake daemon (or none) that the environment names.
+const F = struct {
+    env: ime_tests.EnvGuard,
+    fake: ?*fake.Fake,
+    rig: *xtest_rig.Rig,
+    host: *win.HostWindow,
+    child: *win.ChildWindow,
+    child_gone: bool = false,
+    /// Everything the child has delivered.
+    evs: std.ArrayList(input.InputEvent) = .empty,
+
+    const Options = struct { flavor: ?ime.Flavor = null, keyboard: bool = true, preedit: bool = false };
+
+    fn start(o: Options) !F {
+        var env = try ime_tests.EnvGuard.isolate();
+        errdefer env.restore();
+        const daemon: ?*fake.Fake = if (o.flavor) |fl| try fake.Fake.start(T.allocator, .{ .flavor = fl }) else null;
+        errdefer if (daemon) |d| d.stop();
+        if (daemon) |d| env.use(d);
+        const rig = try xtest_rig.Rig.start(.{});
+        errdefer rig.stop();
+        const host = try win.HostWindow.create(T.allocator, "ime", 200, 100, true, .x11);
+        errdefer host.destroy();
+        const child = try win.ChildWindow.create(T.allocator, .{ .host = host }, .{ .width = 200, .height = 100, .keyboard = o.keyboard, .preedit = o.preedit });
+        errdefer child.destroy();
+        host.attach(child);
+        var f: F = .{ .env = env, .fake = daemon, .rig = rig, .host = host, .child = child };
+        f.settle();
+        f.drain();
+        if (o.keyboard) {
+            try rig.setFocus(child.window);
+            f.settle();
+            try T.expect(f.child.has_focus);
+            f.drain();
+        }
+        return f;
+    }
+
+    fn stop(self: *F) void {
+        if (!self.child_gone) self.child.destroy();
+        self.host.destroy();
+        self.rig.stop();
+        if (self.fake) |d| d.stop();
+        self.evs.deinit(T.allocator);
+        self.env.restore();
+    }
+
+    fn settle(self: *F) void {
+        for (0..3) |_| {
+            self.host.conn.sync() catch {};
+            _ = self.host.pump();
+        }
+    }
+
+    fn drain(self: *F) void {
+        while (self.child.input.pop()) |_| {}
+        self.evs.clearRetainingCapacity();
+    }
+
+    /// Pumps the window and collects what it delivered.
+    fn poll(self: *F) void {
+        _ = self.host.pump();
+        while (self.child.input.pop()) |ev| self.evs.append(T.allocator, ev) catch {};
+    }
+
+    /// Pumps until `cond` holds of the collected events (3 s at most).
+    fn until(self: *F, comptime cond: fn (*F) bool) !void {
+        const end = dbus.nowMs() + 3000;
+        while (true) {
+            self.poll();
+            if (cond(self)) return;
+            if (dbus.nowMs() > end) return error.Timeout;
+            self.host.wait(5);
+        }
+    }
+
+    fn count(self: *const F, comptime tag: std.meta.Tag(input.InputEvent)) usize {
+        var n: usize = 0;
+        for (self.evs.items) |e| n += @intFromBool(e == tag);
+        return n;
+    }
+
+    /// The `text` codepoints collected so far.
+    fn texts(self: *const F, buf: []u21) []const u21 {
+        var n: usize = 0;
+        for (self.evs.items) |e| if (e == .text) {
+            buf[n] = e.text;
+            n += 1;
+        };
+        return buf[0..n];
+    }
+
+    fn press(self: *F, key: input.Key, down: bool) !void {
+        try self.rig.fakeKeyOf(key, down);
+        self.host.conn.sync() catch {};
+    }
+
+    /// A press and release of `key`, handled by the window as far as the daemon allows.
+    fn tap(self: *F, key: input.Key) !void {
+        try self.press(key, true);
+        try self.press(key, false);
+        self.poll();
+    }
+
+    /// Waits (3 s at most) until the fake has `n` records of kind `tag`, pumping the window.
+    fn waitRecords(self: *F, comptime tag: std.meta.Tag(fake.Record), n: usize) !void {
+        const end = dbus.nowMs() + 3000;
+        while (self.fake.?.count(tag) < n) {
+            if (dbus.nowMs() > end) return error.Timeout;
+            self.poll();
+            self.host.wait(5);
+        }
+    }
+
+    fn waitText(self: *F, n: usize) !void {
+        const end = dbus.nowMs() + 3000;
+        while (self.count(.text) < n) {
+            if (dbus.nowMs() > end) return error.Timeout;
+            self.poll();
+            self.host.wait(5);
+        }
+    }
+};
+
+const flavors = [_]ime.Flavor{ .fcitx, .ibus };
+
+test "window ime: a handled key types nothing itself and the daemon's commit arrives as text, CJK and beyond the BMP" {
+    for (flavors) |flavor| {
+        var f = try F.start(.{ .flavor = flavor });
+        defer f.stop();
+        try f.fake.?.answer(&.{.{ .handled = true, .commit = "日本語\u{20BB7}" }});
+        f.child.setTextInput(true, caret);
+        try f.tap(.a);
+        try f.waitText(4);
+        var buf: [16]u21 = undefined;
+        try T.expectEqualSlices(u21, &.{ 0x65E5, 0x672C, 0x8A9E, 0x20BB7 }, f.texts(&buf));
+        // The key events came first, in order, and no 'a'.
+        try T.expect(f.evs.items[0] == .key and f.evs.items[0].key.phase == .down and f.evs.items[0].key.key == .a);
+        try T.expect(f.evs.items[1] == .key and f.evs.items[1].key.phase == .up);
+        try T.expectEqual(@as(usize, 2), f.count(.key));
+    }
+}
+
+test "window ime: an unhandled key types through the keymap, Shift and all" {
+    for (flavors) |flavor| {
+        var f = try F.start(.{ .flavor = flavor });
+        defer f.stop();
+        f.child.setTextInput(true, caret);
+        try f.tap(.a);
+        try f.press(.shift_left, true);
+        try f.tap(.a);
+        try f.press(.shift_left, false);
+        try f.waitText(2);
+        var buf: [16]u21 = undefined;
+        try T.expectEqualSlices(u21, &.{ 'a', 'A' }, f.texts(&buf));
+        // What the daemon was offered: the key as the keymap names it, the X state, and the releases too.
+        try f.waitRecords(.key, 6);
+        const keys = try f.fake.?.keys(T.allocator);
+        defer T.allocator.free(keys);
+        try T.expectEqual(@as(usize, 6), keys.len); // a down, a up, shift down, a down, a up, shift up
+        try T.expectEqual(@as(u32, 'a'), keys[0].keyval);
+        try T.expectEqual(@as(u32, 'A'), keys[3].keyval);
+        try T.expectEqual(@as(u32, 1), keys[3].state & 1); // Shift
+        try T.expect(keys[1].release and !keys[0].release);
+        const evdev_a: u32 = 30;
+        try T.expectEqual(if (flavor == .fcitx) evdev_a + 8 else evdev_a, keys[0].keycode);
+    }
+}
+
+test "window ime: text order equals key order when the daemon's answers are delayed" {
+    for (flavors) |flavor| {
+        var f = try F.start(.{ .flavor = flavor });
+        defer f.stop();
+        try f.fake.?.answer(&.{ .{ .delay_ms = 150 }, .{ .handled = true, .commit = "漢" }, .{} });
+        f.child.setTextInput(true, caret);
+        try f.press(.a, true);
+        try f.press(.a, false);
+        try f.press(.b, true);
+        try f.press(.b, false);
+        try f.press(.c, true);
+        try f.press(.c, false);
+        f.poll();
+        var buf: [16]u21 = undefined;
+        try T.expectEqual(@as(usize, 0), f.texts(&buf).len); // the first answer is still on its way
+        try f.waitText(3);
+        try T.expectEqualSlices(u21, &.{ 'a', 0x6F22, 'c' }, f.texts(&buf));
+        try T.expectEqual(@as(usize, 6), f.count(.key)); // the keys themselves were never held back
+    }
+}
+
+test "window ime: the caret reaches the daemon in root coordinates, and again when it or the window moves" {
+    for (flavors) |flavor| {
+        var f = try F.start(.{ .flavor = flavor });
+        defer f.stop();
+        try f.host.conn.configureWindow(f.host.window, .{ .x = 100, .y = 50 });
+        f.settle();
+        f.child.setTextInput(true, caret);
+        try f.waitRecords(.cursor, 1);
+        try T.expectEqual([4]i32{ 110, 70, 2, 18 }, f.fake.?.last(.cursor).?);
+        f.child.setTextInput(true, .{ .x = 40, .y = 5, .width = 3, .height = 20 });
+        try f.waitRecords(.cursor, 2);
+        try T.expectEqual([4]i32{ 140, 55, 3, 20 }, f.fake.?.last(.cursor).?);
+        try f.host.conn.configureWindow(f.host.window, .{ .x = 300, .y = 200 });
+        try f.waitRecords(.cursor, 3);
+        try T.expectEqual([4]i32{ 340, 205, 3, 20 }, f.fake.?.last(.cursor).?);
+    }
+}
+
+test "window ime: setTextInput(false) and focus loss send focus-out, and the focus back sends focus-in again" {
+    for (flavors) |flavor| {
+        var f = try F.start(.{ .flavor = flavor });
+        defer f.stop();
+        f.child.setTextInput(true, caret);
+        try f.waitRecords(.focus_in, 1);
+        f.child.setTextInput(false, caret);
+        try f.waitRecords(.focus_out, 1);
+        f.child.setTextInput(true, caret);
+        try f.waitRecords(.focus_in, 2);
+        try f.rig.setFocus(f.rig.poke.setup.root);
+        try f.waitRecords(.focus_out, 2);
+        try f.rig.setFocus(f.child.window);
+        try f.waitRecords(.focus_in, 3);
+        try T.expectEqual(@as(usize, 1), f.fake.?.count(.create));
+    }
+}
+
+test "window ime: with text input off, or without keyboard, the daemon is never involved" {
+    {
+        var f = try F.start(.{ .flavor = .fcitx });
+        defer f.stop();
+        try f.tap(.a);
+        f.poll();
+        try T.expectEqual(@as(usize, 0), f.fake.?.count(.create));
+        try T.expectEqual(@as(usize, 0), f.fake.?.count(.key));
+        try T.expectEqual(@as(usize, 0), f.count(.text));
+    }
+    {
+        var f = try F.start(.{ .flavor = .ibus, .keyboard = false });
+        defer f.stop();
+        f.child.setTextInput(true, caret);
+        f.settle();
+        try T.expectEqual(@as(usize, 0), f.fake.?.count(.create));
+    }
+}
+
+test "window ime: a daemon that hangs is dropped after the timeout, and typing continues through the keymap" {
+    var f = try F.start(.{ .flavor = .fcitx });
+    defer f.stop();
+    f.fake.?.setDefault(.{ .hang = true });
+    f.child.setTextInput(true, caret);
+    const t0 = dbus.nowMs();
+    try f.tap(.a);
+    try f.tap(.b);
+    try f.waitText(2);
+    try T.expect(dbus.nowMs() - t0 >= ime.timeout_ms - 100);
+    var buf: [16]u21 = undefined;
+    try T.expectEqualSlices(u21, &.{ 'a', 'b' }, f.texts(&buf));
+    // From now on a key types at once.
+    f.evs.clearRetainingCapacity();
+    try f.tap(.c);
+    f.poll();
+    try T.expectEqualSlices(u21, &.{'c'}, f.texts(&buf));
+}
+
+test "window ime: with no daemon the keymap path types, as without IME support" {
+    var f = try F.start(.{});
+    defer f.stop();
+    f.child.setTextInput(true, caret);
+    try f.tap(.a);
+    f.settle();
+    f.poll();
+    var buf: [16]u21 = undefined;
+    try T.expectEqualSlices(u21, &.{'a'}, f.texts(&buf));
+}
+
+test "window ime: with ChildOptions.preedit the composition arrives as preedit events, cleared before a commit and on focus loss" {
+    for (flavors) |flavor| {
+        var f = try F.start(.{ .flavor = flavor, .preedit = true });
+        defer f.stop();
+        try f.fake.?.answer(&.{.{ .handled = true, .preedit = "にほん" }});
+        f.child.setTextInput(true, caret);
+        try f.tap(.a);
+        try f.until(struct {
+            fn c(x: *F) bool {
+                return x.count(.preedit) >= 1;
+            }
+        }.c);
+        var p: input.Preedit = undefined;
+        for (f.evs.items) |e| if (e == .preedit) {
+            p = e.preedit;
+        };
+        try T.expectEqualStrings("にほん", p.text());
+        try T.expectEqual(input.PreeditRange{ .start = 9, .end = 9 }, p.cursor.?);
+
+        f.evs.clearRetainingCapacity();
+        try f.fake.?.emitCommit("日本");
+        try f.waitText(2);
+        try T.expect(f.evs.items[0] == .preedit and f.evs.items[0].preedit.isEmpty());
+        try T.expect(f.evs.items[1] == .text and f.evs.items[2] == .text);
+
+        // Another composition, and the focus goes: it is cleared.
+        try f.fake.?.emitPreedit("x", 1);
+        try f.until(struct {
+            fn c(x: *F) bool {
+                return x.count(.preedit) >= 2;
+            }
+        }.c);
+        f.evs.clearRetainingCapacity();
+        try f.rig.setFocus(f.rig.poke.setup.root);
+        try f.until(struct {
+            fn c(x: *F) bool {
+                return x.count(.focus) >= 1;
+            }
+        }.c);
+        var cleared = false;
+        for (f.evs.items) |e| if (e == .preedit and e.preedit.isEmpty()) {
+            cleared = true;
+        };
+        try T.expect(cleared);
+    }
+}
+
+test "window ime: without the preedit option the daemon draws the composition and none is reported" {
+    var f = try F.start(.{ .flavor = .fcitx });
+    defer f.stop();
+    try f.fake.?.answer(&.{.{ .handled = true, .preedit = "にほん" }});
+    f.child.setTextInput(true, caret);
+    try f.tap(.a);
+    try f.fake.?.emitCommit("日");
+    try f.waitText(1);
+    try T.expectEqual(@as(usize, 0), f.count(.preedit));
+    try T.expectEqual(@as(u64, 0), f.fake.?.last(.caps).?); // no preedit capability declared
+}
+
+test "window ime: setTextInput from another thread wakes the window thread, which tells the daemon at once" {
+    var f = try F.start(.{ .flavor = .ibus });
+    defer f.stop();
+    const Setter = struct {
+        fn run(c: *win.ChildWindow) void {
+            ime_tests.sleepMs(50);
+            c.setTextInput(true, caret);
+        }
+    };
+    const t = try std.Thread.spawn(.{}, Setter.run, .{f.child});
+    const t0 = dbus.nowMs();
+    f.host.wait(10_000); // ended by the wake, not by the timeout
+    const waited = dbus.nowMs() - t0;
+    t.join();
+    f.poll();
+    try T.expect(waited < 5000);
+    try f.waitRecords(.focus_in, 1);
+}
+
+test "window ime: destroying the window tells the daemon the context is done" {
+    var f = try F.start(.{ .flavor = .fcitx });
+    defer f.stop();
+    f.child.setTextInput(true, caret);
+    try f.waitRecords(.focus_in, 1);
+    f.child.destroy();
+    f.child_gone = true;
+    const end = dbus.nowMs() + 3000;
+    while (f.fake.?.count(.destroy) == 0 and dbus.nowMs() < end) ime_tests.sleepMs(2);
+    try T.expectEqual(@as(usize, 1), f.fake.?.count(.destroy));
+    try T.expectEqual(@as(usize, 1), f.fake.?.count(.focus_out));
+}

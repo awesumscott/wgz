@@ -24,6 +24,8 @@ const xcb = @import("xcb.zig");
 const gpu = @import("../gpu.zig");
 const surface = @import("../surface.zig");
 const xi2 = @import("x11_xi2.zig");
+const ime_mod = @import("ime.zig");
+const sync = @import("../sync.zig");
 
 /// Which windowing system a `HostWindow` uses.
 pub const Backend = enum {
@@ -64,6 +66,10 @@ pub const ChildOptions = struct {
     /// UI framework that owns the keyboard keeps it: with `false` the window selects no key or focus events, never touches the
     /// input focus, and `setTextInput` does nothing.
     keyboard: bool = false,
+    /// Report the IME's composition as `preedit` events (needs `keyboard`) and declare the preedit capability to the daemon, so
+    /// the application draws the composition; off, the daemon draws it itself at the `setTextInput` rectangle. Fixed for the
+    /// window's life.
+    preedit: bool = false,
 };
 
 /// What a keyboard child selects beyond the window's own events.
@@ -132,6 +138,14 @@ pub const ChildWindow = struct {
     xkb: ?x11_xkb.Xkb = null,
     /// `setTextInput`: whether key presses type `text` events. Any thread.
     text_on: std.atomic.Value(bool) = .init(false),
+    /// `setTextInput`'s caret rectangle and a counter that says it was set (any thread, under `caret_lock`).
+    caret: input.Rect = .{},
+    caret_gen: u32 = 0,
+    caret_lock: sync.SpinLock = .{},
+    /// The window has the keyboard focus (window thread).
+    has_focus: bool = false,
+    /// The input method daemon connection and the keys offered to it (window thread).
+    ime: ime_mod.Ime,
     /// Compose sequences from the locale's file, read when the first key is typed (`compose_tried`); null without one.
     compose: ?compose.Table = null,
     compose_tried: bool = false,
@@ -187,6 +201,7 @@ pub const ChildWindow = struct {
             .window = conn.allocId() catch |e| return creationFailed(e),
             .host = host,
             .keyboard = opts.keyboard,
+            .ime = .{ .alloc = alloc, .want_preedit = opts.keyboard and opts.preedit },
             .display = display,
             .width_ = .init(opts.width),
             .height_ = .init(opts.height),
@@ -235,6 +250,7 @@ pub const ChildWindow = struct {
             h.child = null;
         };
         if (self.surface_conn) |*b| b.close();
+        self.ime.deinit();
         if (self.xkb) |*x| x.deinit(self.conn.alloc);
         if (self.compose) |*t| t.deinit(self.alloc);
         if (self.display) |d| self.alloc.free(d);
@@ -290,6 +306,7 @@ pub const ChildWindow = struct {
             self.closed = true;
         };
         while (self.conn.nextEvent()) |ev| self.dispatch(ev);
+        self.imeTick();
         self.conn.flush() catch {
             self.closed = true;
         };
@@ -302,13 +319,72 @@ pub const ChildWindow = struct {
         return self.conn.fd;
     }
 
-    /// Turns the typing of `text` events on or off, and says where the caret is (the IME's candidate window goes there; the IME
-    /// path is a later slice, so for now `caret` is unused). Safe from any thread and effective at once: the next key press on the
-    /// window thread sees it. Does nothing without `ChildOptions.keyboard`.
+    /// For a child of a foreign window: the socket of the input method daemon, to `poll` besides `fd` and to call `pump` on
+    /// when readable; -1 while there is none. It changes as a daemon connects or is dropped, so ask again after each `pump`.
+    pub fn imeFd(self: *const ChildWindow) std.posix.fd_t {
+        return self.ime.fd();
+    }
+
+    /// Turns the typing of `text` events on or off, and says where the caret is, in physical pixels from the window's origin
+    /// (the IME's candidate window goes there). Safe from any thread. The gate is effective at once: the next key press on the
+    /// window thread sees it. The IME part (connecting to the daemon, its focus and the caret rectangle in root coordinates) is
+    /// applied by the window thread, which a `HostWindow` child wakes, when it next pumps. Does nothing without
+    /// `ChildOptions.keyboard`.
     pub fn setTextInput(self: *ChildWindow, enabled: bool, caret: input.Rect) void {
-        _ = caret;
         if (!self.keyboard) return;
+        self.caret_lock.lock();
+        self.caret = caret;
+        self.caret_gen +%= 1;
+        self.caret_lock.unlock();
         self.text_on.store(enabled, .release);
+        if (self.host) |h| h.wake();
+    }
+
+    /// What the window wants of the IME now.
+    fn imeWant(self: *ChildWindow) ime_mod.Want {
+        self.caret_lock.lock();
+        defer self.caret_lock.unlock();
+        return .{ .focus = self.text_on.load(.acquire) and self.has_focus, .caret_gen = self.caret_gen, .caret = self.caret };
+    }
+
+    /// What the IME hands back: the window thread's side of `ime.Ime`.
+    const ImeCtx = struct {
+        w: *ChildWindow,
+
+        /// A committed codepoint.
+        pub fn imeText(self: ImeCtx, cp: u21) void {
+            if (self.w.text_on.load(.acquire)) self.w.pushText(cp);
+        }
+
+        /// The composition changed; a clearing one is delivered whatever the gate says.
+        pub fn imePreedit(self: ImeCtx, p: input.Preedit) void {
+            if (p.isEmpty() or self.w.text_on.load(.acquire)) _ = self.w.input.push(.{ .preedit = p });
+        }
+
+        /// A key the daemon left alone: type it through the keymap.
+        pub fn imeKeyText(self: ImeCtx, keycode: u8, state: u16) void {
+            if (!self.w.text_on.load(.acquire)) return;
+            const xkb = &(self.w.xkb orelse return);
+            self.w.typeText(xkb, keycode, state);
+        }
+
+        /// The window's origin in root coordinates.
+        pub fn imeOrigin(self: ImeCtx) ?[2]i32 {
+            const t = (self.w.conn.translate(self.w.window, self.w.conn.setup.root, 0, 0) catch return null) orelse return null;
+            return .{ t.x, t.y };
+        }
+    };
+
+    fn syncIme(self: *ChildWindow) void {
+        if (self.xkb == null) return;
+        self.ime.sync(ImeCtx{ .w = self }, self.imeWant());
+    }
+
+    /// Brings the IME up to date with the window's state and reads what the daemon said. Window thread.
+    fn imeTick(self: *ChildWindow) void {
+        if (self.xkb == null) return;
+        self.syncIme();
+        self.ime.service(ImeCtx{ .w = self });
     }
 
     /// Gives the window the keyboard focus; does nothing without `ChildOptions.keyboard`. For a pointer going down on the window.
@@ -343,8 +419,14 @@ pub const ChildWindow = struct {
         self.last_state = k.state;
         self.held.track(ev);
         _ = self.input.push(.{ .key = ev });
+        const text_on = self.text_on.load(.acquire);
+        if (text_on) {
+            // The daemon sees the key first; what it leaves alone types through the keymap, in key order, when it has answered.
+            self.syncIme();
+            if (self.ime.offerKey(ImeCtx{ .w = self }, xkb.symbol(k.keycode, k.state), k.keycode, k.state, k.press, k.time)) return;
+        }
         if (!k.press) return;
-        if (self.text_on.load(.acquire)) self.typeText(xkb, k.keycode, k.state) else self.compose_state = .{};
+        if (text_on) self.typeText(xkb, k.keycode, k.state) else self.compose_state = .{};
     }
 
     /// The `text` a key press types: the Compose result when it completes a sequence, nothing while one is in progress, else the
@@ -396,7 +478,9 @@ pub const ChildWindow = struct {
         if (self.xkb == null or (f.detail != 0 and f.detail != 3)) return;
         if (!f.focus_in) self.releaseHeld();
         if (f.mode == 1 or f.mode == 2) return;
+        self.has_focus = f.focus_in;
         _ = self.input.push(.{ .focus = f.focus_in });
+        self.syncIme();
     }
 
     fn publish(self: *ChildWindow, m: input.Metrics) void {
@@ -409,6 +493,7 @@ pub const ChildWindow = struct {
 
     /// Handles an event of the connection that is this child's: its size, its damage, the root's `Xft.dpi`.
     fn dispatch(self: *ChildWindow, ev: x11.Event) void {
+        if (ev == .configure) self.ime.moved();
         const cur = self.metrics();
         switch (ev) {
             .configure => |c| if (c.window == self.window and (c.width != cur.width or c.height != cur.height)) {
@@ -653,7 +738,10 @@ pub const HostWindow = struct {
             .configure => |c| if (c.window == self.window) {
                 self.width = c.width;
                 self.height = c.height;
-                if (self.child) |ch| ch.setBounds(0, 0, c.width, c.height);
+                if (self.child) |ch| {
+                    ch.setBounds(0, 0, c.width, c.height);
+                    ch.ime.moved();
+                }
             } else self.forward(ev),
             else => self.forward(ev),
         }
@@ -701,6 +789,7 @@ pub const HostWindow = struct {
             self.closed = true;
         };
         _ = self.dispatchAll();
+        if (self.child) |ch| ch.imeTick();
         self.conn.flush() catch {
             self.closed = true;
         };
@@ -716,8 +805,13 @@ pub const HostWindow = struct {
         var pfds = [_]linux.pollfd{
             .{ .fd = self.conn.fd, .events = linux.POLL.IN },
             .{ .fd = self.wake_fd, .events = linux.POLL.IN },
+            .{ .fd = if (self.child) |ch| ch.ime.fd() else -1, .events = linux.POLL.IN }, // a negative fd is ignored
         };
-        _ = linux.poll(&pfds, pfds.len, if (timeout_ms == std.math.maxInt(u32)) -1 else @intCast(@min(timeout_ms, std.math.maxInt(i32))));
+        var limit = timeout_ms; // a key the daemon owes an answer for is dropped when its time is up
+        if (self.child) |ch| if (ch.ime.timeoutMs()) |t| {
+            limit = @min(limit, t);
+        };
+        _ = linux.poll(&pfds, pfds.len, if (limit == std.math.maxInt(u32)) -1 else @intCast(@min(limit, std.math.maxInt(i32))));
         if (pfds[1].revents & linux.POLL.IN != 0) {
             var count: u64 = undefined;
             _ = linux.read(self.wake_fd, std.mem.asBytes(&count), @sizeOf(u64));
