@@ -113,6 +113,17 @@ test "a hidden host and child report their size" {
     while (rig.poke.nextEvent()) |e| try T.expect(e != .map);
 }
 
+test "a new host's state starts from its defaults: not focused, not unmapped, at the origin" {
+    const rig = try Rig.start();
+    defer rig.stop();
+    const host = try HostWindow.create(T.allocator, "fresh", 64, 48, false, .auto);
+    defer host.destroy();
+    try T.expect(!host.focused);
+    try T.expect(!host.unmapped);
+    try T.expectEqual(@as(i16, 0), host.x);
+    try T.expectEqual(@as(i16, 0), host.y);
+}
+
 test "a visible host is mapped" {
     const rig = try Rig.start();
     defer rig.stop();

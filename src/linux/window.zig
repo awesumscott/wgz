@@ -709,24 +709,27 @@ pub const HostWindow = struct {
         if (backend == .wayland) return error.NoDisplay;
         const self = try alloc.create(HostWindow);
         errdefer alloc.destroy(self);
-        self.conn = x11.Conn.connect(alloc, .{}) catch |e| return mapConnectError(e);
-        errdefer self.conn.deinit();
+        var display: ?[:0]u8 = null;
+        if (std.c.getenv("DISPLAY")) |d| if (d[0] != 0) {
+            display = try alloc.dupeSentinel(u8, std.mem.span(d), 0);
+        };
+        errdefer if (display) |d| alloc.free(d);
         const efd = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
         if (linux.errno(efd) != .SUCCESS) return error.CreateWindowFailed;
         errdefer _ = linux.close(@intCast(efd));
-        const conn = &self.conn;
-        self.alloc = alloc;
-        self.display = null;
-        if (std.c.getenv("DISPLAY")) |d| if (d[0] != 0) {
-            self.display = try alloc.dupeSentinel(u8, std.mem.span(d), 0);
+        // Whole, so every field without a value here takes its default; the connection lives in it from the start.
+        self.* = .{
+            .alloc = alloc,
+            .conn = x11.Conn.connect(alloc, .{}) catch |e| return mapConnectError(e),
+            .window = undefined,
+            .atoms = undefined,
+            .width = width,
+            .height = height,
+            .wake_fd = @intCast(efd),
+            .display = display,
         };
-        errdefer if (self.display) |d| alloc.free(d);
-        self.child = null;
-        self.closed = false;
-        self.close_requested = false;
-        self.width = width;
-        self.height = height;
-        self.wake_fd = @intCast(efd);
+        errdefer self.conn.deinit();
+        const conn = &self.conn;
         self.atoms = Atoms.intern(conn) catch |e| return creationFailed(e);
         self.window = conn.allocId() catch |e| return creationFailed(e);
         self.open(title, visible) catch |e| return creationFailed(e);
