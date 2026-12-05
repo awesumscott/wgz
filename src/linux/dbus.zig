@@ -477,7 +477,9 @@ pub const Conn = struct {
 
     /// One non-blocking read into the buffer; false when there was nothing.
     fn recvOnce(self: *Conn) Error!bool {
-        if (self.rx_len == self.rx.len) return error.TooLarge;
+        // Every caller leaves room: `readAvailable` stops at a full buffer, and `next` has taken or refused (`TooLarge`) what
+        // would fill it before `fill` reads.
+        std.debug.assert(self.rx_len < self.rx.len);
         while (true) {
             const rc = linux.recvfrom(self.fd, self.rx[self.rx_len..].ptr, self.rx.len - self.rx_len, linux.MSG.DONTWAIT, null, null);
             switch (linux.errno(rc)) {
@@ -493,11 +495,12 @@ pub const Conn = struct {
         }
     }
 
-    /// Reads whatever is waiting, without blocking.
+    /// Reads whatever is waiting, without blocking, as far as the buffer has room: what does not fit stays in the socket, which
+    /// stays readable, for a later call once `next` has taken messages out.
     pub fn readAvailable(self: *Conn) Error!void {
         // Make room first: the message handed out last is done with.
         self.dropTaken();
-        while (try self.recvOnce()) {}
+        while (self.rx_len < self.rx.len and try self.recvOnce()) {}
     }
 
     fn dropTaken(self: *Conn) void {
@@ -507,10 +510,12 @@ pub const Conn = struct {
         self.rx_taken = 0;
     }
 
-    /// The next whole message that has been read, or null. Valid until the next call.
+    /// The next whole message that has been read, or null. Valid until the next call. A message longer than the buffer is
+    /// `TooLarge`.
     pub fn next(self: *Conn) Error!?Message {
         self.dropTaken();
         const n = (try frameLen(self.rx[0..self.rx_len])) orelse return null;
+        if (n > self.rx.len) return error.TooLarge;
         if (n > self.rx_len) return null;
         const m = try parse(self.rx[0..n]);
         self.rx_taken = n;

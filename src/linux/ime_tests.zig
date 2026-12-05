@@ -313,8 +313,42 @@ test "dbus: a socket that fills up is a timeout, and one whose peer is gone is a
     _ = linux.close(sv[0]);
     // A descriptor that is not a socket.
     try T.expectError(error.ConnectionClosed, c.readAvailable());
+    // A buffer that holds part of a message it has no room to finish: that message is too large.
     var full: dbus.Conn = .{ .alloc = T.allocator, .fd = -1, .rx = &rx, .rx_len = rx.len };
-    try T.expectError(error.TooLarge, full.readAvailable());
+    @memcpy(rx[0..16], &[_]u8{ 'l', 4, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 64, 0, 0, 0 });
+    try full.readAvailable();
+    try T.expectError(error.TooLarge, full.next());
+}
+
+test "dbus: more messages waiting than the buffer holds are read as it empties, none lost and none too large" {
+    var sv: [2]i32 = undefined;
+    try T.expectEqual(linux.E.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &sv)));
+    defer _ = linux.close(sv[1]);
+    var rx: [100]u8 = undefined;
+    var c: dbus.Conn = .{ .alloc = T.allocator, .fd = sv[0], .rx = &rx };
+    defer _ = linux.close(sv[0]);
+    // Ten signals of more than half the buffer each.
+    var wire: [1024]u8 = undefined;
+    var len: usize = 0;
+    for (0..10) |i| {
+        var buf: [64]u8 = undefined;
+        var b: dbus.Builder = .{ .buf = &buf };
+        try dbus.encode(&b, .{ .kind = .signal, .serial = @intCast(i + 1), .path = "/p", .interface = "a.b", .member = "S" }, "");
+        try T.expect(b.len > rx.len / 2 and b.len <= rx.len);
+        @memcpy(wire[len..][0..b.len], b.buf[0..b.len]);
+        len += b.len;
+    }
+    try T.expectEqual(@as(isize, @intCast(len)), @as(isize, @bitCast(linux.write(sv[1], &wire, len))));
+    var got: u32 = 0;
+    var rounds: usize = 0;
+    while (got < 10 and rounds < 50) : (rounds += 1) {
+        try c.readAvailable();
+        while (try c.next()) |m| {
+            got += 1;
+            try T.expectEqual(got, m.header.serial);
+        }
+    }
+    try T.expectEqual(@as(u32, 10), got);
 }
 
 test "dbus: a peer that hangs up ends the connection" {
