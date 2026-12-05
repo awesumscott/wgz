@@ -503,6 +503,27 @@ test "a scroll valuator seen the first time has no delta, and an axis with incre
     try b.expectEmpty();
 }
 
+test "scrolling done over another window is no wheel when the pointer comes back: an enter forgets the scroll axes' values" {
+    const b = try Bench.create();
+    defer b.destroy();
+    b.crossing(true, touchpad_dev, 0, 5, 6);
+    try T.expectEqual(input.PointerPhase.enter, (try b.next()).phase);
+    b.motion(touchpad_dev, 5, 6, &.{.{ .number = 2, .value = 1000 }});
+    try b.expectEmpty();
+    b.motion(touchpad_dev, 5, 6, &.{.{ .number = 2, .value = 1000 + 15 }});
+    try T.expectEqual(@as(f32, -1), (try b.next()).wheel_y);
+    b.crossing(false, touchpad_dev, 0, 5, 6);
+    try T.expectEqual(input.PointerPhase.leave, (try b.next()).phase);
+    // Ten notches scrolled elsewhere move the axis; back inside, the first value only sets where it stands.
+    b.crossing(true, touchpad_dev, 0, 5, 6);
+    try T.expectEqual(input.PointerPhase.enter, (try b.next()).phase);
+    b.motion(touchpad_dev, 5, 6, &.{.{ .number = 2, .value = 1000 + 15 + 150 }});
+    try b.expectEmpty();
+    b.motion(touchpad_dev, 5, 6, &.{.{ .number = 2, .value = 1000 + 15 + 150 + 15 }});
+    try T.expectEqual(@as(f32, -1), (try b.next()).wheel_y);
+    try b.expectEmpty();
+}
+
 test "a pen reports its pressure from the valuator, as a pen id, and enters and leaves as one" {
     const b = try Bench.create();
     defer b.destroy();

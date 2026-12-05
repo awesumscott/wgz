@@ -435,6 +435,10 @@ pub const Pointer = struct {
 
     fn crossing(self: *Pointer, ty: u16, b: []const u8, q: *input.InputQueue) void {
         const source = rd16(b, 16);
+        // Outside, the scroll axes go on counting for other windows: their next value here is a new start, not a delta.
+        if (ty == evtype.enter) for (self.table.items[0..self.table.len]) |*d| for (d.scrollAxes()) |*s| {
+            s.last = null;
+        };
         if (self.table.find(source)) |d| if (d.class == .touch or d.class == .dependent_touch) return;
         const detail = b[19];
         if (detail == 1 or detail == 4) return; // NotifyVirtual, NotifyNonlinearVirtual: passing through, not entering
