@@ -502,14 +502,20 @@ pub const ChildWindow = struct {
 
     /// Focus left the window (`FocusOut`) or arrived (`FocusIn`). A change a grab causes (a window manager's key grab: `mode` 1 and
     /// 2) releases the keys but is no `focus` event, so dragging the window does not flicker focus. `detail` 0 and 3 are the ones
-    /// for this window itself; the others say focus is on a related window.
+    /// for this window itself; the others say focus is on a related window. Losing focus tells the IME first, so a composition
+    /// showing is cleared before the key releases and the `focus` event, as on Win32.
     fn onFocus(self: *ChildWindow, f: anytype) void {
         if (self.xkb == null or (f.detail != 0 and f.detail != 3)) return;
+        const grab = f.mode == 1 or f.mode == 2;
+        if (!f.focus_in and !grab) {
+            self.has_focus = false;
+            self.syncIme();
+        }
         if (!f.focus_in) self.releaseHeld();
-        if (f.mode == 1 or f.mode == 2) return;
+        if (grab) return;
         self.has_focus = f.focus_in;
         _ = self.input.push(.{ .focus = f.focus_in });
-        self.syncIme();
+        if (f.focus_in) self.syncIme();
     }
 
     fn publish(self: *ChildWindow, m: input.Metrics) void {

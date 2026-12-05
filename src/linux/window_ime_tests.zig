@@ -326,10 +326,12 @@ test "window ime: with ChildOptions.preedit the composition arrives as preedit e
                 return x.count(.focus) >= 1;
             }
         }.c);
+        // Cleared before the focus event, as on Win32: nothing is composing once focus is gone.
         var cleared = false;
-        for (f.evs.items) |e| if (e == .preedit and e.preedit.isEmpty()) {
-            cleared = true;
-        };
+        for (f.evs.items) |e| {
+            if (e == .preedit and e.preedit.isEmpty()) cleared = true;
+            if (e == .focus) try T.expect(cleared);
+        }
         try T.expect(cleared);
     }
 }
