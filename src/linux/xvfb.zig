@@ -64,13 +64,12 @@ fn abstractBound(net_unix: []const u8, name: []const u8) bool {
     return false;
 }
 
-/// The text of `/proc/net/unix` (up to 1 MiB; empty when unreadable).
-fn readNetUnix(alloc: std.mem.Allocator) []const u8 {
+/// The text of `/proc/net/unix`, read into `buf` (as much as fits; empty when unreadable).
+fn readNetUnix(buf: []u8) []const u8 {
     const rc = linux.open("/proc/net/unix", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
     if (linux.errno(rc) != .SUCCESS) return "";
     const fd: i32 = @intCast(rc);
     defer _ = linux.close(fd);
-    const buf = alloc.alloc(u8, 1 << 20) catch return "";
     var len: usize = 0;
     while (len < buf.len) {
         const got = linux.read(fd, buf[len..].ptr, buf.len - len);
@@ -179,12 +178,12 @@ pub const Server = struct {
         const cookie = if (opts.auth_file) |f| firstCookie(f, &cookie_buf) else null;
         var self: Server = .{ .child = undefined, .number = 0 };
         var from: u16 = first_display + @as(u16, @intCast(@mod(linux.getpid(), 100)));
+        const net_buf = try std.heap.page_allocator.alloc(u8, 1 << 20);
+        defer std.heap.page_allocator.free(net_buf);
         var attempt: u32 = 0;
         while (true) : (attempt += 1) {
             if (attempt == 8) return error.XvfbNoDisplay;
-            const net = readNetUnix(std.heap.page_allocator);
-            const number = pickDisplay("/tmp", net, from);
-            if (net.len > 0) std.heap.page_allocator.free(net);
+            const number = pickDisplay("/tmp", readNetUnix(net_buf), from);
             self.number = number orelse return error.XvfbNoDisplay;
             from = self.number +| 1;
             self.name_len = (try std.fmt.bufPrint(&self.name_buf, ":{d}", .{self.number})).len;

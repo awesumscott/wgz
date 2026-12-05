@@ -176,9 +176,11 @@ pub const Rig = struct {
         try self.poke.sync();
     }
 
-    /// Runs `setxkbmap` against the server with `args` (`-layout fr`, `-option ctrl:nocaps`).
+    /// Runs `setxkbmap` against the server with `args` (`-layout fr`, `-option ctrl:nocaps`), at most 5
+    /// (`error.TooManyArguments`).
     pub fn setxkbmap(self: *Rig, args: []const []const u8) !void {
         var argv: [8][]const u8 = undefined;
+        if (args.len > argv.len - 3) return error.TooManyArguments;
         argv[0] = "setxkbmap";
         argv[1] = "-display";
         argv[2] = self.srv.display();

@@ -160,3 +160,10 @@ test "rig: pixels of a window, its geometry and its atoms read back" {
     try T.expectEqualSlices(u8, &.{ 0x99, 0x66, 0x33 }, px[0..3]);
     try T.expectEqual(try rig.atom("WM_PROTOCOLS"), try rig.atom("WM_PROTOCOLS"));
 }
+
+test "rig: setxkbmap refuses more arguments than it has room for" {
+    const rig = try xt.Rig.start(.{});
+    defer rig.stop();
+    const many: [6][]const u8 = @splat("-v");
+    try T.expectError(error.TooManyArguments, rig.setxkbmap(&many));
+}
