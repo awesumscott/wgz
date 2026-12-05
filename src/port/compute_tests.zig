@@ -282,7 +282,7 @@ test "bind group layout rules: one member per entry, unique bindings, vertex wri
     try rig.init(.{});
     var two = bglEntry(0, compute, c.WGPUBufferBindingType_Uniform);
     two.sampler.type = c.WGPUSamplerBindingType_Filtering;
-    const Case = struct { entries: []const c.WGPUBindGroupLayoutEntry, text: []const u8 };
+    const Case = struct { entries: []const c.WGPUBindGroupLayoutEntry, text: []const u8, validation_only: bool = false };
     var dynamic = bglEntry(0, compute, c.WGPUBufferBindingType_Uniform);
     dynamic.buffer.hasDynamicOffset = 1;
     var many: [13]c.WGPUBindGroupLayoutEntry = undefined;
@@ -291,9 +291,12 @@ test "bind group layout rules: one member per entry, unique bindings, vertex wri
         .{ .entries = &.{two}, .text = "must have exactly one of" },
         .{ .entries = &.{ bglEntry(2, compute, c.WGPUBufferBindingType_Uniform), bglEntry(2, compute, c.WGPUBufferBindingType_Storage) }, .text = "binding 2 appears twice" },
         .{ .entries = &.{dynamic}, .text = "dynamic offset" },
-        .{ .entries = &many, .text = "13 uniform buffers" },
+        .{ .entries = &many, .text = "13 uniform buffers", .validation_only = true }, // the per-stage limits are WebGPU rules, not Vulkan's
     };
-    for (cases, 1..) |case, n| {
+    var n: usize = 0;
+    for (cases) |case| {
+        if (case.validation_only and !@import("errors.zig").validation) continue;
+        n += 1;
         const l = bglOf(&rig, case.entries);
         try t.expectEqual(n, rig.errorCount());
         try t.expect(std.mem.indexOf(u8, rig.lastError(), case.text) != null);
@@ -924,12 +927,12 @@ test "a compute pass locks its encoder, and ending twice, releasing without endi
 
     // a pass begun on an encoder that already failed, or finished, is dead and swallows its commands
     enc = rig.encoder();
-    port.wgpuCommandEncoderCopyBufferToBuffer(enc, a, 0, a, 0, 16); // same buffer: the encoder's first error
+    port.wgpuCommandEncoderCopyBufferToBuffer(enc, a, 0, b, 8, 16); // runs past the destination: the encoder's first error, whatever the validation
     pass = port.wgpuCommandEncoderBeginComputePass(enc, null);
     port.wgpuComputePassEncoderDispatchWorkgroups(pass, 1, 1, 1);
     port.wgpuComputePassEncoderEnd(pass);
     port.wgpuComputePassEncoderRelease(pass);
-    try t.expect(std.mem.indexOf(u8, finishError(&rig, enc), "the source and destination are the same buffer") != null);
+    try t.expect(std.mem.indexOf(u8, finishError(&rig, enc), "runs past the destination buffer") != null);
 
     port.wgpuBufferRelease(a);
     port.wgpuBufferRelease(b);
