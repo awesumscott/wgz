@@ -18,22 +18,7 @@ Standing category: build-side scripts, checks and dev steps that serve wgz's own
 </details>
 
 
-- [s] `01M8XE203` Bump translate_c to the zig-0.17.x head (2.0.2, cfac21f3; wgz pins 02ff0c52) #tooling
-
-  <details><summary>wgz pins translate_c's zig-0.17.x branch at 02ff0c52; the branch head…</summary>
-
-  wgz pins translate_c's zig-0.17.x branch at 02ff0c52; the branch head is now cfac21f3 (2.0.2, 2026-10-15). It builds and passes on Zig 0.17.1 as is. Review the upstream changes between the two commits, update the url/hash in build.zig.zon, and run the full gate (test, check-style, test-windows, port mode, coverage).
-
-  </details>
-
-- [s] `01M8XV9CY` Flaky under load: gpu timer test 'per-pass intervals arrive nonzero and plausible a frame or two late' fails TestUnexpectedResult under kcov #tooling
-
-  <details><summary>Seen 2026-12-03, three coverage --update runs on main (after the…</summary>
-
-  Seen 2026-12-03, three coverage --update runs on main (after the emitter 4/5 + Vulkan e merges) while two agent lanes ran their own gates; the same test exe passed directly and under kcov alone. src/gpu_tests.zig:358 on wgpu-native/lavapipe. Suspects: timedFrame returns false when the timer ring is still busy (the GPU is the CPU and is starved), or a pass exceeds the 1 s plausibility bound. Make each expect say which (and with what values), find the load-dependent assumption, and fix the test or GpuTimer so the result does not depend on machine load. Repro idea: run the test under kcov with stress-ng or a parallel zig build.
-
-  </details>
-
+*(no open members under this arc)*
 
 ## A2 support  (01M647Q7Y)
 
@@ -139,22 +124,6 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [s] `01M6VW9FS` (seq 44) Emitter slice 4: structured control flow (selection and loop merges, OpUnreachable, discard as demote) (docs/design/spirv-emitter.md#Slices)
-
-  Slice 4 of docs/design/spirv-emitter.md.
-
-- [s] `01M6VW9FT` (seq 45) Emitter slice 5: textures (image types, format table, texture ops, capabilities) (docs/design/spirv-emitter.md#Slices)
-
-  Slice 5 of docs/design/spirv-emitter.md.
-
-- [s] `01M6VW9K9` (seq 47) Emitter slice 7: SPIR-V format — reflection, shader_abi.zig, wgsl_compile step, createShaderModule SPIR-V branch, -Dshader-format=spirv, spirv-native-test (docs/design/spirv-emitter.md#Slices)
-
-  <details><summary>Slice 7 of docs/design/spirv-emitter.md. Unblocks Vulkan slice b and…</summary>
-
-  Slice 7 of docs/design/spirv-emitter.md. Unblocks Vulkan slice b and removes c4's need for a runtime-WGSL route.
-
-  </details>
-
 
 ## prism support  (01M8R44HJ)
 
@@ -220,30 +189,6 @@ Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled in prism 
   2026-12-05: design written, docs/design/macos-window.md (Objective-C runtime from Zig with no .m and no SDK, AppKit main-thread rule, one-thread frame loop for FrameLoop.run on the main thread, the CAMetalLayer passed as the layer to both implementations, NSTextInputClient, testing split off-Mac / on-Mac / hands-on). Slices M1-M7 (01M93Y6BV, 01M93Y6BX, 01M93Y6BY, 01M93Y6BZ, 01M93Y6C0, 01M93Y6C2, 01M93Y6C3) each need this task, as the Linux X/W slices need 01M8R44HM. Three owner questions are at the end of the design.
 
   2026-12-05 owner rulings: macOS always delivers preedit (as Wayland); which Macs and the port's suites on a Mac are held until the owner has a Mac.
-
-  </details>
-
-- [s] `01M91FTK2` Linux: a public X11 test rig export (XTEST input, GetImage capture, SetInputFocus, WM_DELETE_WINDOW) for dependents' window tests #prism
-
-  <details><summary>prism's desktop-verify-x11 (prism 07a4ed0, src/backends/desktop_verify.z…</summary>
-
-  prism's desktop-verify-x11 (prism 07a4ed0, src/backends/desktop_verify.zig) reaches wgz's X connection type through @TypeOf(ChildWindow.conn) to send XTEST events and GetImage, since wgz exports no test rig. A wgz.linux.testing (or x11) export of what wgz's own Linux window tests use would let prism drop that. Low priority: prism works today.
-
-  </details>
-
-- [s] `01M91GBCK` src/linux/xvfb.zig: start Xvfb with -terminate and hold a connection, so a panicked test leaves no server behind #linux
-
-  <details><summary>From prism's review (prism fdb7688 fixed the same in its…</summary>
-
-  From prism's review (prism fdb7688 fixed the same in its desktop_verify.zig). wgz's xvfb.zig uses -noreset and kills the server only in a defer, so a test that panics leaves Xvfb running. -terminate makes the server exit when its last client goes; it needs one connection held from start to stop.
-
-  </details>
-
-- [s] `01M93N4VD` src/linux/xvfb.zig: choose the display number itself (skip any n with /tmp/.X&lt;n>-lock or /tmp/.X11-unix/X&lt;n>), not -displayfd #linux
-
-  <details><summary>From prism (e6ae826 fixed the same in its desktop_verify.zig). Under…</summary>
-
-  From prism (e6ae826 fixed the same in its desktop_verify.zig). Under WSLg, display :0 has the socket /tmp/.X11-unix/X0 but no /tmp/.X0-lock, so Xvfb -displayfd takes 0 on the abstract socket; clients try the abstract socket first, so while a test runs every X app the user starts with DISPLAY=:0 lands in the test's Xvfb (seen: a user's window vanished into it). xvfb.zig line ~40 uses -displayfd with -noreset.
 
   </details>
 
