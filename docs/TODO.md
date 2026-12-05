@@ -165,38 +165,6 @@ Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled in prism 
 </details>
 
 
-- [s] `01M8XF4G5` Linux window X1: the X11 wire client in Zig and HostWindow/ChildWindow on it (create, bounds, title, close, pump/wait/wake, metrics and damage hooks, Xft.dpi scale) #linux #x11 (docs/design/linux-window.md)
-
-  <details><summary>Design: docs/design/linux-window.md, slice X1. wgz speaks X11 on its…</summary>
-
-  Design: docs/design/linux-window.md, slice X1. wgz speaks X11 on its own socket (unix, abstract, TCP; MIT-MAGIC-COOKIE-1), no libxcb or zigx. Tests start their own Xvfb -displayfd. Acceptance is the slice's list in the doc.
-
-  </details>
-
-- [s] `01M8XF4TD` Linux window X2: the Vulkan surface on X11 (libxcb dlopened only as the driver's second connection), both gpu impls, FrameLoop.invalidate, frame-loop window tests on Linux, demo-linux #linux #x11 (docs/design/linux-window.md)
-
-  <details><summary>Design: docs/design/linux-window.md, slice X2. Surface.fromXcbWindow;…</summary>
-
-  Design: docs/design/linux-window.md, slice X2. Surface.fromXcbWindow; the port enables VK_KHR_xcb_surface and reads WGPUSurfaceSourceXCBWindow, with a fake-driver model; the three frame_loop_win32 tests move to a file both window backends run. Pixels are checked with GetImage on Xvfb + lavapipe.
-
-  </details>
-
-- [s] `01M8XF4V7` Linux window X3: pointer on X11 through XInput 2.2 (mouse, buttons, wheel notches, enter/leave, touch ids, pen pressure) #linux #x11 (docs/design/linux-window.md)
-
-  <details><summary>Design: docs/design/linux-window.md, slice X3. One pointer path: XI 2.2…</summary>
-
-  Design: docs/design/linux-window.md, slice X3. One pointer path: XI 2.2 is required. XTEST drives mouse and wheel on Xvfb; touch and scroll valuators are tested on recorded event bytes.
-
-  </details>
-
-- [s] `01M8XF4VQ` Linux window X4: keys and focus on X11 (input.keyFromEvdev, XKB detectable repeat, mods after the event, held keys released on focus loss, ChildOptions.keyboard) #linux #x11 (docs/design/linux-window.md)
-
-  <details><summary>Design: docs/design/linux-window.md, slice X4. Mirrors the Win32 key…</summary>
-
-  Design: docs/design/linux-window.md, slice X4. Mirrors the Win32 key and focus tests one for one, driven by XTEST on Xvfb.
-
-  </details>
-
 - [s] `01M8XF566` Linux window X6: IME over D-Bus in Zig (fcitx5 InputContext1 and ibus), keys offered to the daemon first, commits as text, caret rect, timeout fallback #linux #x11 #ime (docs/design/linux-window.md)
 
   <details><summary>Design: docs/design/linux-window.md, slice X6. Not XIM: ibus's XIM…</summary>
@@ -264,14 +232,6 @@ Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled in prism 
 
   </details>
 
-- [s] `01M8YVCS4` Linux: report the display's refresh interval (RANDR mode of the output under the window) in Metrics.refresh_ns #prism
-
-  <details><summary>Metrics.refresh_ns is 0 (unknown) on Linux. Needs a RANDR client on the…</summary>
-
-  Metrics.refresh_ns is 0 (unknown) on Linux. Needs a RANDR client on the wire: QueryExtension, GetScreenResourcesCurrent, GetCrtcInfo for the CRTC under the window, refresh = dot_clock / (htotal * vtotal) with the interlace and doublescan flag adjustments, refreshed on RRScreenChangeNotify and when the window moves between outputs. Test on Xvfb (its mode reports a rate) and a fake server. Not done under 01M8XMC4WX: it adds an extension, event selection and a geometry-to-output mapping to src/linux/window.zig, which the key lane was editing.
-
-  </details>
-
 - [ ] `01M8ZE82Q` macOS window + input: a wgz-owned NSWindow/NSView with a CAMetalLayer surface, and key/text/IME/pointer/focus/metrics into input.InputQueue — the macOS counterpart of win32 and linux HostWindow/ChildWindow (design first) #design #macos
 
   <details><summary>Raised by prism's desktop-host design (prism docs/desktop-host.md,…</summary>
@@ -285,14 +245,6 @@ Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled in prism 
   <details><summary>prism's desktop-verify-x11 (prism 07a4ed0, src/backends/desktop_verify.z…</summary>
 
   prism's desktop-verify-x11 (prism 07a4ed0, src/backends/desktop_verify.zig) reaches wgz's X connection type through @TypeOf(ChildWindow.conn) to send XTEST events and GetImage, since wgz exports no test rig. A wgz.linux.testing (or x11) export of what wgz's own Linux window tests use would let prism drop that. Low priority: prism works today.
-
-  </details>
-
-- [s] `01M91GBCJ` Linux: report an unmapped (iconified) X11 window as hidden, so a frame loop stops presenting to it #prism
-
-  <details><summary>From prism's review of its Linux desktop host (prism 07a4ed0).…</summary>
-
-  From prism's review of its Linux desktop host (prism 07a4ed0). wgz.linux receives UnmapNotify/MapNotify but never acts on them, so an iconified X11 window keeps its size and is never reported hidden: prism's zero-size path (minimized = tick without painting, wgz f189c1b) never runs on Linux, and the app keeps painting, uploading and presenting while minimized; presents to an unmapped window may also be throttled by the server's fake vblank. Wanted: a hidden signal for unmap (e.g. metrics with zero size, or a visibility event), matching Win32's minimize. Check on a real X desktop with a window manager.
 
   </details>
 
