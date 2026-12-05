@@ -81,8 +81,8 @@ pub const Metrics = struct {
     width: u32,
     height: u32,
     scale: f32 = 1.0,
-    /// The display's refresh interval in nanoseconds, from the monitor the window is on; 0 when unknown (the web and
-    /// Linux, which have no source yet, and a driver that reports no rate).
+    /// The display's refresh interval in nanoseconds, from the monitor the window is on; 0 when unknown (the web, which has no
+    /// source, a Linux display whose mode reports no rate, and a driver that reports none).
     refresh_ns: u32 = 0,
     /// Lines to scroll per vertical wheel notch (Windows `SPI_GETWHEELSCROLLLINES`): 3 where the system has no setting,
     /// `wheel_page` for a page, 0 when the user turned wheel scrolling off.

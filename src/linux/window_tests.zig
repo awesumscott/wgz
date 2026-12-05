@@ -128,6 +128,148 @@ test "a visible host is mapped" {
     try T.expect(mapped);
 }
 
+/// Pumps `host` until `seen` has had `calls` metrics hook calls.
+fn pumpForMetrics(host: *HostWindow, seen: *const Seen, calls: usize) !void {
+    var tries: usize = 0;
+    while (seen.metrics_calls < calls) : (tries += 1) {
+        if (tries > 200) return error.TimedOut;
+        host.wait(20);
+        _ = host.pump();
+    }
+}
+
+test "a window being created and mapped for the first time is not reported hidden" {
+    const rig = try Rig.start();
+    defer rig.stop();
+    const host = try HostWindow.create(T.allocator, "t", 320, 240, true, .auto);
+    defer host.destroy();
+    const child = try ChildWindow.create(T.allocator, .{ .host = host }, .{});
+    defer child.destroy();
+    var seen: Seen = .{};
+    child.setMetricsHook(Seen.onMetrics, &seen);
+    host.attach(child);
+    try rig.poke.sync();
+    for (0..3) |_| {
+        host.wait(10);
+        _ = host.pump();
+    }
+    // Whatever the creation published, none of it was a hidden window.
+    var evs: [8]input.InputEvent = undefined;
+    for (evs[0..drain(child, &evs)]) |e| try T.expect(e.metrics.width != 0);
+    try T.expect(seen.metrics_calls >= 1);
+    try T.expectEqual(@as(u32, 320), seen.last.width);
+    try T.expectEqual(@as(u32, 320), child.metrics().width);
+    try T.expectEqual(@as(u32, 240), child.metrics().height);
+}
+
+test "an unmapped host is a zero-size metrics event and hook call, and mapping it restores the size, including one changed meanwhile" {
+    const rig = try Rig.start();
+    defer rig.stop();
+    try rig.setResources("Xft.dpi: 144\n");
+    const host = try HostWindow.create(T.allocator, "t", 320, 240, true, .auto);
+    defer host.destroy();
+    const child = try ChildWindow.create(T.allocator, .{ .host = host }, .{});
+    defer child.destroy();
+    var seen: Seen = .{};
+    child.setMetricsHook(Seen.onMetrics, &seen);
+    host.attach(child);
+    var evs: [8]input.InputEvent = undefined;
+    _ = drain(child, &evs);
+    seen = .{};
+
+    try rig.poke.unmapWindow(host.window);
+    try rig.poke.sync();
+    try pumpForMetrics(host, &seen, 1);
+    try T.expectEqual(@as(usize, 1), seen.metrics_calls);
+    try T.expectEqual(input.Metrics{ .width = 0, .height = 0, .scale = 1.5 }, seen.last);
+    try T.expectEqual(input.Metrics{ .width = 0, .height = 0, .scale = 1.5 }, child.metrics());
+    try T.expectEqual(@as(usize, 1), drain(child, &evs));
+    try T.expectEqual(@as(u32, 0), evs[0].metrics.width);
+
+    // A resize while hidden is remembered, not reported; a second unmap changes nothing.
+    host.resizeClient(400, 300);
+    try T.expectEqual(@as(usize, 1), seen.metrics_calls);
+    try T.expectEqual(@as(u32, 0), child.metrics().width);
+    try rig.poke.unmapWindow(host.window);
+    try rig.poke.sync();
+    for (0..2) |_| {
+        host.wait(10);
+        _ = host.pump();
+    }
+    try T.expectEqual(@as(usize, 1), seen.metrics_calls);
+
+    try rig.poke.mapWindow(host.window);
+    try rig.poke.sync();
+    try pumpForMetrics(host, &seen, 2);
+    try T.expectEqual(input.Metrics{ .width = 400, .height = 300, .scale = 1.5 }, seen.last);
+    try T.expectEqual(input.Metrics{ .width = 400, .height = 300, .scale = 1.5 }, child.metrics());
+    try T.expectEqual(@as(usize, 1), drain(child, &evs));
+    try T.expectEqual(@as(u32, 400), evs[0].metrics.width);
+}
+
+test "a child unmapped on its own is hidden too, and stays hidden until both it and its host are mapped" {
+    const rig = try Rig.start();
+    defer rig.stop();
+    const host = try HostWindow.create(T.allocator, "t", 320, 240, true, .auto);
+    defer host.destroy();
+    const child = try ChildWindow.create(T.allocator, .{ .host = host }, .{});
+    defer child.destroy();
+    var seen: Seen = .{};
+    child.setMetricsHook(Seen.onMetrics, &seen);
+    host.attach(child);
+    seen = .{};
+
+    try rig.poke.unmapWindow(child.window);
+    try rig.poke.sync();
+    try pumpForMetrics(host, &seen, 1);
+    try T.expectEqual(@as(u32, 0), child.metrics().width);
+
+    try rig.poke.unmapWindow(host.window);
+    try rig.poke.mapWindow(child.window);
+    try rig.poke.sync();
+    for (0..3) |_| {
+        host.wait(10);
+        _ = host.pump();
+    }
+    try T.expectEqual(@as(usize, 1), seen.metrics_calls); // the host is still unmapped
+
+    try rig.poke.mapWindow(host.window);
+    try rig.poke.sync();
+    try pumpForMetrics(host, &seen, 2);
+    try T.expectEqual(@as(u32, 320), child.metrics().width);
+    try T.expectEqual(@as(u32, 240), child.metrics().height);
+}
+
+test "a foreign child follows its own unmap and map, and a resize while unmapped waits" {
+    const rig = try Rig.start();
+    defer rig.stop();
+    const parent = try rig.poke.allocId();
+    try rig.poke.createWindow(.{ .id = parent, .parent = rig.poke.setup.root, .width = 200, .height = 100 });
+    try rig.poke.sync();
+    const child = try ChildWindow.create(T.allocator, .{ .x11 = .{ .display = rig.srv.display(), .window = parent } }, .{ .width = 200, .height = 100 });
+    defer child.destroy();
+    var seen: Seen = .{};
+    child.setMetricsHook(Seen.onMetrics, &seen);
+    var pfd = [_]linux.pollfd{.{ .fd = child.fd(), .events = linux.POLL.IN }};
+
+    try rig.poke.unmapWindow(child.window);
+    try rig.poke.sync();
+    try T.expect(linux.poll(&pfd, 1, 5000) == 1);
+    try T.expect(child.pump());
+    try T.expectEqual(@as(usize, 1), seen.metrics_calls);
+    try T.expectEqual(@as(u32, 0), child.metrics().height);
+
+    child.setBounds(0, 0, 150, 80);
+    try rig.poke.mapWindow(child.window);
+    try rig.poke.sync();
+    while (seen.metrics_calls < 2) {
+        try T.expect(linux.poll(&pfd, 1, 5000) == 1);
+        try T.expect(child.pump());
+    }
+    try T.expectEqual(@as(u32, 150), child.metrics().width);
+    try T.expectEqual(@as(u32, 80), child.metrics().height);
+}
+
 test "the child sits at its options' place and size, clamped to what X can say" {
     const rig = try Rig.start();
     defer rig.stop();

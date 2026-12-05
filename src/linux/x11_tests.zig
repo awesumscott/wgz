@@ -163,11 +163,17 @@ test "ChangeWindowAttributes encodes the mask and values" {
 }
 
 test "single-window requests are two words" {
-    inline for (.{ .{ x11.req.destroyWindow, 4 }, .{ x11.req.mapWindow, 8 }, .{ x11.req.getGeometry, 14 } }) |c| {
+    inline for (.{ .{ x11.req.destroyWindow, 4 }, .{ x11.req.mapWindow, 8 }, .{ x11.req.unmapWindow, 10 }, .{ x11.req.getGeometry, 14 } }) |c| {
         const bytes = try encoded(c[0], .{@as(u32, 0x01020304)});
         defer T.allocator.free(bytes);
         try T.expectEqualSlices(u8, &.{ c[1], 0, 2, 0, 4, 3, 2, 1 }, bytes);
     }
+}
+
+test "TranslateCoordinates takes a window's origin to the root" {
+    const bytes = try encoded(x11.req.translateCoordinates, .{ @as(u32, 0x01020304), @as(u32, 0x0a0b0c0d), @as(i16, -2), @as(i16, 3) });
+    defer T.allocator.free(bytes);
+    try T.expectEqualSlices(u8, &.{ 40, 0, 4, 0, 4, 3, 2, 1, 0x0d, 0x0c, 0x0b, 0x0a, 0xfe, 0xff, 3, 0 }, bytes);
 }
 
 test "GetImage asks for every plane of a rectangle in ZPixmap format" {
