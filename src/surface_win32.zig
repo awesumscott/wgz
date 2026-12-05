@@ -226,6 +226,8 @@ const SPI_GETWHEELSCROLLCHARS = 0x006C;
 const ERROR_CLASS_ALREADY_EXISTS = 1410;
 /// Private message (window class wgz-owned): apply the text-input state on the window thread.
 const WM_WGZ_TEXT_INPUT = 0x8000 + 1; // WM_APP + 1
+/// Private message: deliver the composition now in the IME, after the commit that came with it (see `onImeComposition`).
+const WM_WGZ_COMPOSITION = 0x8000 + 2; // WM_APP + 2
 const MAPVK_VK_TO_VSC_EX = 4;
 const VK_SHIFT = 0x10;
 const VK_CONTROL = 0x11;
@@ -633,13 +635,17 @@ pub const ChildWindow = struct {
 
     /// `WM_IME_COMPOSITION` with `ChildOptions.preedit`: the composition string becomes a `preedit`; a result string is
     /// left to `DefWindowProc`, which turns it into `WM_CHAR`, after an empty `preedit` so nothing is composing when the
-    /// text arrives. Without a result the message is not passed on, so the IME draws no composition of its own.
+    /// text arrives. Without a result the message is not passed on, so the IME draws no composition of its own. When a
+    /// message carries both, the new composition is pushed from a posted `WM_WGZ_COMPOSITION`: a `WM_CHAR` that
+    /// `DefWindowProc` sends is handled before it returns, one it posts is ahead of ours in the queue, so either way the
+    /// commit's text comes first.
     fn onImeComposition(self: *ChildWindow, msg: u32, wparam: WPARAM, lparam: LPARAM) LRESULT {
         const flags: u32 = @truncate(@as(usize, @bitCast(lparam)));
         var r: LRESULT = 0;
         if (flags & GCS_RESULTSTR != 0) {
             self.clearPreedit();
             r = DefWindowProcW(self.hwnd, msg, wparam, lparam);
+            if (flags & GCS_COMPSTR != 0 and PostMessageW(self.hwnd, WM_WGZ_COMPOSITION, 0, 0) != 0) return r;
         }
         if (flags & GCS_COMPSTR != 0) self.pushComposition();
         return r;
@@ -885,6 +891,10 @@ fn childProc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) callconv(.win
         WM_WGZ_TEXT_INPUT => {
             self.apply_posted.store(false, .release);
             self.applyTextInput();
+            return 0;
+        },
+        WM_WGZ_COMPOSITION => {
+            self.pushComposition();
             return 0;
         },
         input.wm.pointerdown, input.wm.lbuttondown, input.wm.rbuttondown, input.wm.mbuttondown, input.wm.xbuttondown => {

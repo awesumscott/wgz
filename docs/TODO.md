@@ -211,19 +211,6 @@ Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled in prism 
 
   </details>
 
-- [s] `01M8XMYCE` InputEvent.preedit: the in-progress composition (text, cursor range) on every backend, for consumers that draw it #design (docs/design/linux-window.md)
-
-  <details><summary>Owner ruling 2026-12-03 (linux-window.md ruling 3): Wayland's…</summary>
-
-  Owner ruling 2026-12-03 (linux-window.md ruling 3): Wayland's text-input-v3 leaves preedit to the client, so InputEvent gains a preedit event (UTF-8 text and cursor range; empty clears). Before W4 (01M8XF5MP), since it changes the contract Win32 and web meet.
-  - Win32: WM_IME_COMPOSITION GCS_COMPSTR/GCS_CURSORPOS, only when the consumer opts in (otherwise the IME's own composition window stays, as today).
-  - Web: compositionstart/update/end.
-  - Linux X11 (X6): keeps the daemon-drawn composition unless the consumer opts in, then declares the preedit capability.
-  - Docs: input contract, README.
-  Accepts: each backend's tests deliver preedit then the commit, and a cancelled composition ends with an empty preedit; with the opt-in off, nothing changes.
-
-  </details>
-
 - [ ] `01M8ZE82Q` macOS window + input: a wgz-owned NSWindow/NSView with a CAMetalLayer surface, and key/text/IME/pointer/focus/metrics into input.InputQueue — the macOS counterpart of win32 and linux HostWindow/ChildWindow (design first) #design #macos
 
   <details><summary>Raised by prism's desktop-host design (prism docs/desktop-host.md,…</summary>

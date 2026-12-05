@@ -964,6 +964,31 @@ test "preedit: the clause being converted is the cursor range, a commit that con
     fake_ime = .{ .units = &.{0x306B}, .cursor = 1 };
     rig.send(WM_IME_COMPOSITION, 0, result_flags | comp_flags);
     try std.testing.expect((try popPreedit(&rig)).isEmpty());
+    _ = rig.host.pump(); // the new composition follows from a posted message
+    const rest = try popPreedit(&rig);
+    try std.testing.expectEqualStrings("に", rest.text());
+    try rig.expectEmpty();
+}
+
+test "preedit: a commit that continues delivers the new composition after the commit's posted text, not before" {
+    var rig = try initPreedit();
+    defer rig.deinit();
+    rig.child.setTextInput(true, .{});
+    rig.drain();
+
+    fake_ime = .{ .units = &.{ 0x65E5, 0x306B }, .cursor = 2 };
+    rig.send(WM_IME_COMPOSITION, 0, comp_flags);
+    _ = try popPreedit(&rig);
+
+    // One message with a result and the rest of the composition. DefWindowProc turns the result into WM_CHAR, sent or
+    // posted: a posted one is in the queue (here, before the message returns) ahead of anything posted after it.
+    fake_ime = .{ .units = &.{0x306B}, .cursor = 1 };
+    _ = PostMessageW(rig.child.hwnd, WM_CHAR, 0x65E5, 1);
+    rig.send(WM_IME_COMPOSITION, 0, result_flags | comp_flags);
+    try std.testing.expect((try popPreedit(&rig)).isEmpty());
+    try rig.expectEmpty(); // the new composition waits behind the posted text
+    _ = rig.host.pump();
+    try std.testing.expectEqual(@as(u21, 0x65E5), try rig.popText());
     const rest = try popPreedit(&rig);
     try std.testing.expectEqualStrings("に", rest.text());
     try rig.expectEmpty();
