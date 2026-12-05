@@ -21,21 +21,21 @@ const vc = vk.c;
 const Rig = bt.Rig;
 const process = c.WGPUCallbackMode_AllowProcessEvents;
 
-const storage_usage = c.WGPUBufferUsage_Storage | c.WGPUBufferUsage_CopyDst | c.WGPUBufferUsage_CopySrc;
-const uniform_usage = c.WGPUBufferUsage_Uniform | c.WGPUBufferUsage_CopyDst;
+pub const storage_usage = c.WGPUBufferUsage_Storage | c.WGPUBufferUsage_CopyDst | c.WGPUBufferUsage_CopySrc;
+pub const uniform_usage = c.WGPUBufferUsage_Uniform | c.WGPUBufferUsage_CopyDst;
 const compute: u64 = c.WGPUShaderStage_Compute;
-const whole: u64 = std.math.maxInt(u64);
+pub const whole: u64 = std.math.maxInt(u64);
 
 // ---------------------------------------------------------------- fixtures
 
 /// SPIR-V words that pass for a module: the header and `OpCapability Shader`.
-const plain_words = [_]u32{ 0x07230203, 0x00010300, 0, 8, 0, (2 << 16) | 17, 1 };
+pub const plain_words = [_]u32{ 0x07230203, 0x00010300, 0, 8, 0, (2 << 16) | 17, 1 };
 /// The same with `OpCapability StorageImageExtendedFormats`.
 const extended_words = [_]u32{ 0x07230203, 0x00010300, 0, 8, 0, (2 << 16) | 17, 1, (2 << 16) | 17, 49 };
 
-const no_io = [_]abi.WgzIo{};
+pub const no_io = [_]abi.WgzIo{};
 
-fn res(group: u32, binding: u32, kind: abi.ResourceKind, min_size: u64) abi.WgzResource {
+pub fn res(group: u32, binding: u32, kind: abi.ResourceKind, min_size: u64) abi.WgzResource {
     return .{ .group = group, .binding = binding, .kind = kind, .min_binding_size = min_size, .sample_type = 0, .view_dimension = 0, .multisampled = 0, .storage_format = 0, .storage_access = 0 };
 }
 
@@ -54,19 +54,19 @@ fn entry(name: []const u8, stage: u64, size: [3]u32, resources: []const abi.WgzR
 }
 
 /// A shader module descriptor with its chain, kept in one place so that it can be changed between creations.
-const Source = struct {
+pub const Source = struct {
     reflection: abi.WgzShaderReflection,
     spirv: c.WGPUShaderSourceSPIRV,
     desc: c.WGPUShaderModuleDescriptor,
 
-    fn init(self: *Source, words: []const u32, entries: []const abi.WgzEntryPoint) void {
+    pub fn init(self: *Source, words: []const u32, entries: []const abi.WgzEntryPoint) void {
         self.reflection = .{ .chain = .{ .next = null, .sType = abi.s_type_reflection }, .version = abi.abi_version, .entry_point_count = @intCast(entries.len), .entry_points = entries.ptr };
         self.spirv = .{ .chain = .{ .next = &self.reflection.chain, .sType = c.WGPUSType_ShaderSourceSPIRV }, .codeSize = @intCast(words.len), .code = words.ptr };
         self.desc = .{ .nextInChain = &self.spirv.chain };
     }
 };
 
-fn module(rig: *Rig, src: *const Source) c.WGPUShaderModule {
+pub fn module(rig: *Rig, src: *const Source) c.WGPUShaderModule {
     return port.wgpuDeviceCreateShaderModule(rig.dev, &src.desc);
 }
 
@@ -85,25 +85,25 @@ fn pipelineOf(rig: *Rig, mod: c.WGPUShaderModule, layout: c.WGPUPipelineLayout, 
     return port.wgpuDeviceCreateComputePipeline(rig.dev, &d);
 }
 
-fn bglEntry(binding: u32, vis: u64, buffer_type: c.WGPUBufferBindingType) c.WGPUBindGroupLayoutEntry {
+pub fn bglEntry(binding: u32, vis: u64, buffer_type: c.WGPUBufferBindingType) c.WGPUBindGroupLayoutEntry {
     return .{ .binding = binding, .visibility = vis, .buffer = .{ .type = buffer_type } };
 }
 
-fn bglOf(rig: *Rig, entries: []const c.WGPUBindGroupLayoutEntry) c.WGPUBindGroupLayout {
+pub fn bglOf(rig: *Rig, entries: []const c.WGPUBindGroupLayoutEntry) c.WGPUBindGroupLayout {
     const d: c.WGPUBindGroupLayoutDescriptor = .{ .entryCount = entries.len, .entries = entries.ptr };
     return port.wgpuDeviceCreateBindGroupLayout(rig.dev, &d);
 }
 
-fn plOf(rig: *Rig, layouts: []const c.WGPUBindGroupLayout) c.WGPUPipelineLayout {
+pub fn plOf(rig: *Rig, layouts: []const c.WGPUBindGroupLayout) c.WGPUPipelineLayout {
     const d: c.WGPUPipelineLayoutDescriptor = .{ .bindGroupLayoutCount = layouts.len, .bindGroupLayouts = layouts.ptr };
     return port.wgpuDeviceCreatePipelineLayout(rig.dev, &d);
 }
 
-fn bufEntry(binding: u32, buf: c.WGPUBuffer, offset: u64, size: u64) c.WGPUBindGroupEntry {
+pub fn bufEntry(binding: u32, buf: c.WGPUBuffer, offset: u64, size: u64) c.WGPUBindGroupEntry {
     return .{ .binding = binding, .buffer = buf, .offset = offset, .size = size };
 }
 
-fn groupOf(rig: *Rig, layout: c.WGPUBindGroupLayout, entries: []const c.WGPUBindGroupEntry) c.WGPUBindGroup {
+pub fn groupOf(rig: *Rig, layout: c.WGPUBindGroupLayout, entries: []const c.WGPUBindGroupEntry) c.WGPUBindGroup {
     const d: c.WGPUBindGroupDescriptor = .{ .layout = layout, .entryCount = entries.len, .entries = entries.ptr };
     return port.wgpuDeviceCreateBindGroup(rig.dev, &d);
 }
@@ -135,11 +135,11 @@ const Round = struct {
 };
 
 /// A second device on the rig's adapter, and a rig-shaped view of it for the helpers that make objects (its errors go to `result`).
-const Second = struct {
+pub const Second = struct {
     result: dt.DeviceResult = .{},
     view: Rig = undefined,
 
-    fn init(self: *Second, rig: *Rig) *Rig {
+    pub fn init(self: *Second, rig: *Rig) *Rig {
         const desc = self.result.descriptor(null);
         _ = port.wgpuAdapterRequestDevice(rig.adapter, &desc, self.result.info(process));
         rig.pump();
@@ -149,7 +149,7 @@ const Second = struct {
         return &self.view;
     }
 
-    fn deinit(self: *Second) void {
+    pub fn deinit(self: *Second) void {
         self.result.devicePtr().releasePublic();
     }
 };

@@ -25,6 +25,7 @@ const texture_mod = @import("texture.zig");
 const translate = @import("translate.zig");
 const bind_group_mod = @import("bind_group.zig");
 const pipeline_mod = @import("pipeline.zig");
+const render_pipeline_mod = @import("render_pipeline.zig");
 const surface_mod = @import("surface.zig");
 const Instance = @import("instance.zig").Instance;
 
@@ -36,6 +37,7 @@ const Texture = texture_mod.Texture;
 const TextureView = texture_mod.TextureView;
 const BindGroup = bind_group_mod.BindGroup;
 const ComputePipeline = pipeline_mod.ComputePipeline;
+const RenderPipeline = render_pipeline_mod.RenderPipeline;
 
 /// How long `poll(true)` waits for a submission before it calls the device hung and lost, in milliseconds.
 pub const default_hang_timeout_ms: u32 = 10_000;
@@ -53,6 +55,7 @@ pub const Ref = union(enum) {
     view: *TextureView,
     bind_group: *BindGroup,
     compute_pipeline: *ComputePipeline,
+    render_pipeline: *RenderPipeline,
 
     /// Drops the reference. Never call with the device mutex held.
     pub fn release(self: Ref) void {
@@ -62,6 +65,7 @@ pub const Ref = union(enum) {
             .view => |v| object.release(v),
             .bind_group => |g| object.release(g),
             .compute_pipeline => |p| object.release(p),
+            .render_pipeline => |p| object.release(p),
         }
     }
 };

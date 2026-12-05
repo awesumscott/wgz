@@ -94,29 +94,23 @@ pub fn diedWith(stderr: []const u8, msg: []const u8) bool {
 
 /// Every test the port cannot run yet.
 pub const entries: []const Entry = &.{
-    .{ .name = "gpu_tests.test.render a triangle to a texture and read pixels back", .reason = slice_c2 },
-    .{ .name = "gpu_tests.test.render with a vertex buffer, uniform buffer and explicit layouts", .reason = slice_c2 },
     .{ .name = "gpu_tests.test.compute: write an r32float storage texture", .reason = slice_c4 },
     .{ .name = "gpu_tests.test.compute: write an r8unorm storage texture (needs texture-formats-tier1)", .reason = slice_c4 },
     .{ .name = "gpu_tests.test.gpu timer: per-pass intervals arrive nonzero and plausible a frame or two late", .reason = slice_c5 },
     .{ .name = "gpu_tests.test.gpu timer: a busy ring skips timing instead of stalling, and slots recycle", .reason = slice_c5 },
     .{ .name = "gpu_tests.test.gpu timer: a frame that records no interval frees its slot and stays untimed", .reason = slice_c5 },
     .{ .name = "gpu_tests.test.msaa: 4x color and depth resolve into a 1x texture with the depth test applied and blended edges", .reason = slice_c3 },
-    .{ .name = "gpu_tests.test.msaa: a 1x pipeline against 4x attachments is a captured validation error at finish", .reason = slice_c3 },
     .{ .name = "gpu_tests.test.depth: reversed Z (clear 0, compare greater) keeps the nearer triangle drawn first", .reason = slice_c3 },
     .{ .name = "gpu_tests.test.stencil: a replace draw with reference 1 marks a region and an equal-1 draw colours only inside it", .reason = slice_c3 },
     .{ .name = "gpu_tests.test.depth-only attachment with stencil ops left at their defaults validates cleanly", .reason = slice_c3 },
-    .{ .name = "acid_tests.test.acid: a creation failure at any point fails render cleanly and leaks nothing", .reason = slice_c4 },
     .{ .name = "acid_tests.test.acid scenes match the references on this target", .reason = slice_c4 },
-    .{ .name = "fault_tests.test.fault: every wrapper reports CreateFailed when its creation is the one that fails, and the next run succeeds", .reason = slice_c2 },
     .{ .name = "fault_tests.test.fault: GpuTimer.init fails at every creation without keeping anything, and then succeeds", .reason = slice_c5 },
     .{ .name = "acid_tests.test.acid scenes match the references on Vulkan (Windows only; the default there is D3D12)", .reason = slice_c4 },
     .{ .name = "spirv_exec_tests.test.an r32float storage texture written by the emitted SPIR-V matches the one its WGSL writes", .reason = slice_c4 },
 };
 
-/// The slice of `docs/design/vulkan-backend.md` that clears each entry. Shader modules, bind groups and compute exist since slice b,
-/// so what a test waits for is its own slice (render pipelines, c2, are the next missing piece of most of them).
-const slice_c2 = "slice c2: render pipelines and draws";
+/// The slice of `docs/design/vulkan-backend.md` that clears each entry. Shader modules, bind groups, compute, render pipelines and
+/// draws exist, so what a test waits for is its own slice (depth, stencil and MSAA are c3's, textures in shaders c4's).
 const slice_c3 = "slice c3: depth, stencil and MSAA";
 const slice_c4 = "slice c4: sampling, storage textures, formats and acid";
 const slice_c5 = "slice c5: query sets and timestamps";

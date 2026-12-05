@@ -165,6 +165,7 @@ pub fn expectNothingLive() !void {
     try t.expectEqual(@as(i32, 0), fake.seen.live_descriptor_pools);
     try t.expectEqual(@as(i32, 0), fake.seen.live_sets);
     try t.expectEqual(@as(i32, 0), fake.seen.live_pipelines);
+    try t.expectEqual(@as(i32, 0), fake.seen.live_samplers);
     try t.expectEqual(@as(u32, 0), fake.seen.violations);
 }
 

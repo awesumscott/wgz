@@ -69,6 +69,49 @@ pub const Config = struct {
     /// Called when a dispatch executes, to stand in for the shader: it may read and write what the bound descriptors name
     /// (`descriptorBytes`).
     on_dispatch: ?*const fn (info: *const Dispatch) void = null,
+    /// Called when a draw executes, to stand in for the rasteriser (the fake draws nothing): it sees the state the draw ran with.
+    on_draw: ?*const fn (info: *const Draw) void = null,
+};
+
+/// A draw as the fake GPU runs it, with everything that is bound when it does.
+pub const Draw = struct {
+    indexed: bool,
+    /// The vertex count, or the index count of an indexed draw.
+    count: u32,
+    instances: u32,
+    /// The first vertex, or the first index of an indexed draw.
+    first: u32,
+    base_vertex: i32,
+    first_instance: u32,
+    /// The pipeline (slot) and the sets bound to each group of its layout (slots).
+    pipeline: usize,
+    sets: [8]?usize,
+    viewport: vc.VkViewport,
+    scissor: vc.VkRect2D,
+    stencil_reference: u32,
+    /// The vertex buffer (slot) and offset bound to each binding, and the index buffer.
+    vertex: [16]?struct { buffer: usize, offset: u64 },
+    index: ?struct { buffer: usize, offset: u64, index_type: vc.VkIndexType },
+};
+
+/// The create info of a graphics pipeline, as the fake keeps it for tests to read.
+pub const GraphicsRecord = struct {
+    stage_count: u32 = 0,
+    fragment: bool = false,
+    topology: vc.VkPrimitiveTopology = 0,
+    restart: bool = false,
+    cull_mode: vc.VkCullModeFlags = 0,
+    front_face: vc.VkFrontFace = 0,
+    sample_mask: u32 = 0,
+    color_count: u32 = 0,
+    color_formats: [8]vc.VkFormat = @splat(0),
+    blend: [8]vc.VkPipelineColorBlendAttachmentState = @splat(.{}),
+    binding_count: u32 = 0,
+    bindings: [8]vc.VkVertexInputBindingDescription = @splat(.{}),
+    attribute_count: u32 = 0,
+    attributes: [16]vc.VkVertexInputAttributeDescription = @splat(.{}),
+    /// The dynamic states, as a bit per `VkDynamicState` below 32.
+    dynamic: u32 = 0,
 };
 
 /// A dispatch as the fake GPU runs it.
@@ -251,6 +294,10 @@ pub const Seen = struct {
     live_descriptor_pools: i32 = 0,
     live_sets: i32 = 0,
     live_pipelines: i32 = 0,
+    live_samplers: i32 = 0,
+    sampler_creates: u32 = 0,
+    /// The create info of the last sampler.
+    last_sampler: vc.VkSamplerCreateInfo = .{},
     shader_creates: u32 = 0,
     pipeline_creates: u32 = 0,
     descriptor_pool_creates: u32 = 0,
@@ -268,6 +315,16 @@ pub const Seen = struct {
     set_binds: u32 = 0,
     dispatches: u32 = 0,
     dispatch_log: [16]DispatchRecord = @splat(.{}),
+    /// Graphics pipelines made, the last one's create info, draws executed (the first sixteen with what was bound), and debug
+    /// labels opened and closed.
+    graphics_pipeline_creates: u32 = 0,
+    last_graphics: GraphicsRecord = .{},
+    draws: u32 = 0,
+    draw_log: [16]?Draw = @splat(null),
+    labels_begun: u32 = 0,
+    labels_ended: u32 = 0,
+    /// The last label's text.
+    last_label: [32]u8 = @splat(0),
     /// Things the port did that Vulkan forbids (copies out of range, missing usage, an unended command buffer submitted).
     violations: u32 = 0,
     /// Calls that count for `Config.fail_at`, and whether one was failed.
@@ -337,6 +394,7 @@ pub fn reset(c: Config) void {
     desc_pools = @splat(.{});
     sets = @splat(.{});
     pipelines = @splat(.{});
+    samplers = @splat(.{});
 }
 
 /// The fake loader.
@@ -1024,8 +1082,10 @@ const impl = struct {
                         views[a.view].inflight = signal;
                         imgs[views[a.view].image].inflight = signal;
                     },
-                    .end_rendering, .dispatch => {},
-                    .bind_pipeline => |pl| pipelines[pl].inflight = signal,
+                    .end_rendering, .dispatch, .set_viewport, .set_scissor, .set_stencil_reference, .draw, .label_begin, .label_end => {},
+                    .bind_vertex => |bv| bufs[bv.buffer].inflight = signal,
+                    .bind_index => |bi| bufs[bi.buffer].inflight = signal,
+                    .bind_pipeline => |bp| pipelines[bp.pipeline].inflight = signal,
                     .bind_sets => |bs| for (bs.sets[0..bs.count]) |si| {
                         sets[si].inflight = signal;
                         for (sets[si].written) |w| {
@@ -1234,13 +1294,13 @@ const impl = struct {
 
     pub fn vkCmdBindPipeline(cmd: vc.VkCommandBuffer, point: vc.VkPipelineBindPoint, pipeline: vc.VkPipeline) callconv(.c) void {
         const slot = &cmds[cmdIndex(cmd)];
-        if (slot.state != .recording or point != vc.VK_PIPELINE_BIND_POINT_COMPUTE) violate(@src());
-        slot.ops.append(std.heap.page_allocator, .{ .bind_pipeline = (@intFromPtr(pipeline) - pipeline_tag) / 8 }) catch @panic("fake: out of memory");
+        if (slot.state != .recording or (point != vc.VK_PIPELINE_BIND_POINT_COMPUTE and point != vc.VK_PIPELINE_BIND_POINT_GRAPHICS)) violate(@src());
+        slot.ops.append(std.heap.page_allocator, .{ .bind_pipeline = .{ .pipeline = (@intFromPtr(pipeline) - pipeline_tag) / 8, .point = point } }) catch @panic("fake: out of memory");
     }
 
     pub fn vkCmdBindDescriptorSets(cmd: vc.VkCommandBuffer, point: vc.VkPipelineBindPoint, layout: vc.VkPipelineLayout, first: u32, count: u32, list: [*c]const vc.VkDescriptorSet, dynamic_count: u32, _: [*c]const u32) callconv(.c) void {
         const slot = &cmds[cmdIndex(cmd)];
-        if (bad(slot.state != .recording or point != vc.VK_PIPELINE_BIND_POINT_COMPUTE or dynamic_count != 0 or count > 8, @src())) return;
+        if (bad(slot.state != .recording or (point != vc.VK_PIPELINE_BIND_POINT_COMPUTE and point != vc.VK_PIPELINE_BIND_POINT_GRAPHICS) or dynamic_count != 0 or count > 8, @src())) return;
         const li = (@intFromPtr(layout) - pipe_layout_tag) / 8;
         _ = bad(!pipe_layouts[li].used or first + count > pipe_layouts[li].count, @src());
         var op: @FieldType(Op, "bind_sets") = .{ .first = first, .count = @intCast(count), .sets = undefined };
@@ -1252,6 +1312,183 @@ const impl = struct {
         const slot = &cmds[cmdIndex(cmd)];
         if (slot.state != .recording) violate(@src());
         slot.ops.append(std.heap.page_allocator, .{ .dispatch = .{ x, y, z } }) catch @panic("fake: out of memory");
+    }
+
+    // ------------------------------------------------------------ graphics pipelines and draws
+
+    pub fn vkCreateGraphicsPipelines(_: vc.VkDevice, _: vc.VkPipelineCache, count: u32, infos: [*c]const vc.VkGraphicsPipelineCreateInfo, _: [*c]const vc.VkAllocationCallbacks, out: [*c]vc.VkPipeline) callconv(.c) vc.VkResult {
+        if (failNow()) return config.fail_result;
+        if (bad(count != 1, @src())) return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
+        const info = infos[0];
+        const i = freeSlot(&pipelines) orelse return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
+        const li = (@intFromPtr(info.layout) - pipe_layout_tag) / 8;
+        _ = bad(!pipe_layouts[li].used or info.renderPass != null, @src());
+        var g: GraphicsRecord = .{ .stage_count = info.stageCount };
+
+        // Stages: a vertex shader, then maybe a fragment shader, each from a live module with an entry point.
+        if (bad(info.stageCount < 1 or info.stageCount > 2, @src())) return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
+        for (info.pStages[0..info.stageCount], 0..) |st, n| {
+            const want: u32 = if (n == 0) vc.VK_SHADER_STAGE_VERTEX_BIT else vc.VK_SHADER_STAGE_FRAGMENT_BIT;
+            const mi = (@intFromPtr(st.module) - shader_tag) / 8;
+            _ = bad(st.stage != want or !shaders[mi].used or st.pName == null, @src());
+            if (n == 0 and st.pName != null) {
+                seen.last_entry_name = @splat(0);
+                const name = std.mem.span(st.pName);
+                @memcpy(seen.last_entry_name[0..@min(name.len, 31)], name[0..@min(name.len, 31)]);
+            }
+        }
+        g.fragment = info.stageCount == 2;
+
+        // The formats the pass will have, from the dynamic rendering info.
+        var rendering: ?*const vc.VkPipelineRenderingCreateInfo = null;
+        var node: ?*const vc.VkBaseInStructure = @ptrCast(@alignCast(info.pNext));
+        while (node) |n| : (node = n.pNext) {
+            if (n.sType == vc.VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO) rendering = @ptrCast(@alignCast(n));
+        }
+        if (bad(rendering == null, @src())) return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
+        const r = rendering.?;
+        if (bad(r.colorAttachmentCount > 8 or r.depthAttachmentFormat != 0 or r.stencilAttachmentFormat != 0, @src())) return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
+        g.color_count = r.colorAttachmentCount;
+        for (r.pColorAttachmentFormats[0..r.colorAttachmentCount], g.color_formats[0..r.colorAttachmentCount]) |f, *o| o.* = f;
+
+        // Fixed-function state: what the port always gives.
+        if (bad(info.pVertexInputState == null or info.pInputAssemblyState == null or info.pViewportState == null or info.pRasterizationState == null or info.pMultisampleState == null or info.pDynamicState == null, @src())) return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
+        const vi = info.pVertexInputState.*;
+        _ = bad(vi.vertexBindingDescriptionCount > g.bindings.len or vi.vertexAttributeDescriptionCount > g.attributes.len, @src());
+        g.binding_count = @min(vi.vertexBindingDescriptionCount, g.bindings.len);
+        g.attribute_count = @min(vi.vertexAttributeDescriptionCount, g.attributes.len);
+        var fake_pipeline: FakePipeline = .{ .used = true, .layout = li, .graphics = true, .color_count = @intCast(r.colorAttachmentCount), .color_formats = g.color_formats };
+        for (vi.pVertexBindingDescriptions[0..g.binding_count], g.bindings[0..g.binding_count]) |b, *o| {
+            _ = bad(b.binding >= 16 or fake_pipeline.bindings[b.binding & 15].described or b.stride > 2048, @src());
+            fake_pipeline.bindings[b.binding & 15].described = true;
+            o.* = b;
+        }
+        for (vi.pVertexAttributeDescriptions[0..g.attribute_count], g.attributes[0..g.attribute_count], 0..) |a, *o, n| {
+            _ = bad(a.binding >= 16 or !fake_pipeline.bindings[a.binding & 15].described or a.format == 0, @src());
+            for (g.attributes[0..n]) |earlier| _ = bad(earlier.location == a.location, @src());
+            fake_pipeline.bindings[a.binding & 15].attributes += 1;
+            o.* = a;
+        }
+        const ia = info.pInputAssemblyState.*;
+        g.topology = ia.topology;
+        g.restart = ia.primitiveRestartEnable != 0;
+        const vp = info.pViewportState.*;
+        _ = bad(vp.viewportCount != 1 or vp.scissorCount != 1, @src());
+        const rs = info.pRasterizationState.*;
+        _ = bad(rs.polygonMode != vc.VK_POLYGON_MODE_FILL or rs.lineWidth != 1 or rs.depthClampEnable != 0 or rs.depthBiasEnable != 0 or rs.rasterizerDiscardEnable != 0, @src());
+        g.cull_mode = rs.cullMode;
+        g.front_face = rs.frontFace;
+        const ms = info.pMultisampleState.*;
+        _ = bad(ms.rasterizationSamples != vc.VK_SAMPLE_COUNT_1_BIT or ms.sampleShadingEnable != 0 or ms.alphaToCoverageEnable != 0, @src());
+        g.sample_mask = if (ms.pSampleMask) |m| m[0] else 0xFFFF_FFFF;
+        const dyn = info.pDynamicState.*;
+        for (dyn.pDynamicStates[0..dyn.dynamicStateCount]) |d| {
+            if (bad(d >= 32, @src())) continue;
+            g.dynamic |= @as(u32, 1) << @intCast(d);
+        }
+        _ = bad(g.dynamic & (1 << vc.VK_DYNAMIC_STATE_VIEWPORT) == 0 or g.dynamic & (1 << vc.VK_DYNAMIC_STATE_SCISSOR) == 0, @src());
+        if (g.fragment) {
+            if (bad(info.pColorBlendState == null, @src())) return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
+            const cb = info.pColorBlendState.*;
+            _ = bad(cb.attachmentCount != r.colorAttachmentCount, @src());
+            const n = @min(cb.attachmentCount, g.blend.len);
+            for (cb.pAttachments[0..n], g.blend[0..n]) |a, *o| o.* = a;
+        }
+
+        pipelines[i] = fake_pipeline;
+        seen.last_graphics = g;
+        out[0] = handle(vc.VkPipeline, pipeline_tag + i * 8);
+        seen.live_pipelines += 1;
+        seen.pipeline_creates += 1;
+        seen.graphics_pipeline_creates += 1;
+        return vc.VK_SUCCESS;
+    }
+
+    pub fn vkCreateSampler(_: vc.VkDevice, info: [*c]const vc.VkSamplerCreateInfo, _: [*c]const vc.VkAllocationCallbacks, out: [*c]vc.VkSampler) callconv(.c) vc.VkResult {
+        if (failNow()) return config.fail_result;
+        const i = freeSlot(&samplers) orelse return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
+        const s = info.*;
+        // Anisotropy only with the feature, a range of lods that is not empty, and a compare op only when comparing.
+        _ = bad((s.anisotropyEnable != 0 and seen.core_features.samplerAnisotropy == 0) or s.minLod > s.maxLod or (s.anisotropyEnable != 0 and s.maxAnisotropy < 1), @src());
+        samplers[i] = .{ .used = true };
+        seen.last_sampler = s;
+        seen.sampler_creates += 1;
+        seen.live_samplers += 1;
+        out.* = handle(vc.VkSampler, sampler_tag + i * 8);
+        return vc.VK_SUCCESS;
+    }
+
+    pub fn vkDestroySampler(_: vc.VkDevice, sampler: vc.VkSampler, _: [*c]const vc.VkAllocationCallbacks) callconv(.c) void {
+        const i = (@intFromPtr(sampler) - sampler_tag) / 8;
+        std.debug.assert(samplers[i].used);
+        samplers[i] = .{};
+        seen.live_samplers -= 1;
+    }
+
+    pub fn vkCmdBindVertexBuffers(cmd: vc.VkCommandBuffer, first: u32, count: u32, buffers: [*c]const vc.VkBuffer, offsets: [*c]const vc.VkDeviceSize) callconv(.c) void {
+        const slot = &cmds[cmdIndex(cmd)];
+        if (bad(slot.state != .recording or first + count > 16, @src())) return;
+        for (buffers[0..count], offsets[0..count], first..) |b, off, binding| {
+            _ = bad(!bufs[bufferIndex(b)].used, @src());
+            slot.ops.append(std.heap.page_allocator, .{ .bind_vertex = .{ .binding = @intCast(binding), .buffer = bufferIndex(b), .offset = off } }) catch @panic("fake: out of memory");
+        }
+    }
+
+    pub fn vkCmdBindIndexBuffer(cmd: vc.VkCommandBuffer, buffer: vc.VkBuffer, offset: vc.VkDeviceSize, index_type: vc.VkIndexType) callconv(.c) void {
+        const slot = &cmds[cmdIndex(cmd)];
+        if (slot.state != .recording) violate(@src());
+        const size: u64 = if (index_type == vc.VK_INDEX_TYPE_UINT16) 2 else 4;
+        _ = bad(offset % size != 0 or (index_type != vc.VK_INDEX_TYPE_UINT16 and index_type != vc.VK_INDEX_TYPE_UINT32), @src());
+        slot.ops.append(std.heap.page_allocator, .{ .bind_index = .{ .buffer = bufferIndex(buffer), .offset = offset, .index_type = index_type } }) catch @panic("fake: out of memory");
+    }
+
+    pub fn vkCmdSetViewport(cmd: vc.VkCommandBuffer, first: u32, count: u32, viewports: [*c]const vc.VkViewport) callconv(.c) void {
+        const slot = &cmds[cmdIndex(cmd)];
+        if (bad(slot.state != .recording or first != 0 or count != 1, @src())) return;
+        slot.ops.append(std.heap.page_allocator, .{ .set_viewport = viewports[0] }) catch @panic("fake: out of memory");
+    }
+
+    pub fn vkCmdSetScissor(cmd: vc.VkCommandBuffer, first: u32, count: u32, rects: [*c]const vc.VkRect2D) callconv(.c) void {
+        const slot = &cmds[cmdIndex(cmd)];
+        if (bad(slot.state != .recording or first != 0 or count != 1, @src())) return;
+        // Scissor offsets may not be negative here (the port checks the rectangle against the attachments).
+        _ = bad(rects[0].offset.x < 0 or rects[0].offset.y < 0, @src());
+        slot.ops.append(std.heap.page_allocator, .{ .set_scissor = rects[0] }) catch @panic("fake: out of memory");
+    }
+
+    pub fn vkCmdSetStencilReference(cmd: vc.VkCommandBuffer, faces: vc.VkStencilFaceFlags, reference: u32) callconv(.c) void {
+        const slot = &cmds[cmdIndex(cmd)];
+        if (bad(slot.state != .recording or faces != vc.VK_STENCIL_FACE_FRONT_AND_BACK, @src())) return;
+        slot.ops.append(std.heap.page_allocator, .{ .set_stencil_reference = reference }) catch @panic("fake: out of memory");
+    }
+
+    pub fn vkCmdDraw(cmd: vc.VkCommandBuffer, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32) callconv(.c) void {
+        const slot = &cmds[cmdIndex(cmd)];
+        if (slot.state != .recording) violate(@src());
+        slot.ops.append(std.heap.page_allocator, .{ .draw = .{ .indexed = false, .count = vertices, .instances = instances, .first = first_vertex, .base_vertex = 0, .first_instance = first_instance } }) catch @panic("fake: out of memory");
+    }
+
+    pub fn vkCmdDrawIndexed(cmd: vc.VkCommandBuffer, indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32) callconv(.c) void {
+        const slot = &cmds[cmdIndex(cmd)];
+        if (slot.state != .recording) violate(@src());
+        slot.ops.append(std.heap.page_allocator, .{ .draw = .{ .indexed = true, .count = indices, .instances = instances, .first = first_index, .base_vertex = base_vertex, .first_instance = first_instance } }) catch @panic("fake: out of memory");
+    }
+
+    pub fn vkCmdBeginDebugUtilsLabelEXT(cmd: vc.VkCommandBuffer, label: [*c]const vc.VkDebugUtilsLabelEXT) callconv(.c) void {
+        const slot = &cmds[cmdIndex(cmd)];
+        if (bad(slot.state != .recording or label.*.pLabelName == null, @src())) return;
+        seen.last_label = @splat(0);
+        const name = std.mem.span(label.*.pLabelName);
+        @memcpy(seen.last_label[0..@min(name.len, 31)], name[0..@min(name.len, 31)]);
+        seen.labels_begun += 1;
+        slot.ops.append(std.heap.page_allocator, .label_begin) catch @panic("fake: out of memory");
+    }
+
+    pub fn vkCmdEndDebugUtilsLabelEXT(cmd: vc.VkCommandBuffer) callconv(.c) void {
+        const slot = &cmds[cmdIndex(cmd)];
+        if (slot.state != .recording) violate(@src());
+        seen.labels_ended += 1;
+        slot.ops.append(std.heap.page_allocator, .label_end) catch @panic("fake: out of memory");
     }
 
     // ------------------------------------------------------------ surfaces and swapchains
@@ -1722,7 +1959,15 @@ const Op = union(enum) {
     clear_image: struct { img: usize, layout: vc.VkImageLayout, range: vc.VkImageSubresourceRange, color: vc.VkClearColorValue, depth_stencil: bool, ds: vc.VkClearDepthStencilValue },
     begin_rendering: struct { att: [8]Attachment = undefined, count: u8 = 0, width: u32, height: u32 },
     end_rendering,
-    bind_pipeline: usize,
+    bind_pipeline: struct { pipeline: usize, point: vc.VkPipelineBindPoint },
+    set_viewport: vc.VkViewport,
+    set_scissor: vc.VkRect2D,
+    set_stencil_reference: u32,
+    bind_vertex: struct { binding: u32, buffer: usize, offset: u64 },
+    bind_index: struct { buffer: usize, offset: u64, index_type: vc.VkIndexType },
+    draw: struct { indexed: bool, count: u32, instances: u32, first: u32, base_vertex: i32, first_instance: u32 },
+    label_begin,
+    label_end,
     bind_sets: struct { first: u32, count: u8, sets: [8]usize },
     dispatch: [3]u32,
 };
@@ -1734,6 +1979,7 @@ const pipe_layout_tag = 0xB0_0000;
 const desc_pool_tag = 0xC0_0000;
 const set_tag = 0xD0_0000;
 const pipeline_tag = 0xE0_0000;
+const sampler_tag = 0xF0_0000;
 
 const Shader = struct { used: bool = false };
 const SetBinding = struct { binding: u32 = 0, descriptor_type: vc.VkDescriptorType = 0, stages: u32 = 0 };
@@ -1749,7 +1995,16 @@ const DescPool = struct {
 };
 const Written = struct { buffer: usize, offset: u64, range: u64 };
 const DescSet = struct { used: bool = false, pool: usize = 0, layout: usize = 0, inflight: u64 = 0, written: [16]?Written = @splat(null) };
-const FakePipeline = struct { used: bool = false, layout: usize = 0, inflight: u64 = 0 };
+const VertexBinding = struct { described: bool = false, attributes: u32 = 0 };
+const FakePipeline = struct {
+    used: bool = false,
+    layout: usize = 0,
+    inflight: u64 = 0,
+    graphics: bool = false,
+    color_count: u8 = 0,
+    color_formats: [8]vc.VkFormat = @splat(0),
+    bindings: [16]VertexBinding = @splat(.{}),
+};
 
 var shaders: [64]Shader = @splat(.{});
 var set_layouts: [64]SetLayout = @splat(.{});
@@ -1757,6 +2012,7 @@ var pipe_layouts: [64]PipeLayout = @splat(.{});
 var desc_pools: [16]DescPool = @splat(.{});
 var sets: [256]DescSet = @splat(.{});
 var pipelines: [64]FakePipeline = @splat(.{});
+var samplers: [64]Shader = @splat(.{});
 
 /// The first unused slot of `list`.
 fn freeSlot(list: anytype) ?usize {
@@ -2068,29 +2324,46 @@ fn bufferBytes(i: usize, offset: u64, size: u64) ?[]u8 {
 /// What a command buffer has bound so far as it executes.
 const Run = struct {
     pipeline: ?usize = null,
+    /// The bind point the pipeline was bound at.
+    point: vc.VkPipelineBindPoint = 0,
     sets: [8]?usize = @splat(null),
+    viewport: ?vc.VkViewport = null,
+    scissor: ?vc.VkRect2D = null,
+    stencil_reference: u32 = 0,
+    vertex: [16]?struct { buffer: usize, offset: u64 } = @splat(null),
+    index: ?struct { buffer: usize, offset: u64, index_type: vc.VkIndexType } = null,
+    /// Debug labels open.
+    labels: u32 = 0,
     /// The first memory barrier recorded since the last dispatch.
     barrier: ?vc.VkMemoryBarrier2 = null,
 };
 
+/// Whether every group of `layout` has a bound set of an identical layout, all of whose bindings were written. Counts a violation
+/// and says no otherwise.
+fn setsBound(run: *const Run, layout: PipeLayout) bool {
+    for (layout.sets[0..layout.count], 0..) |want, i| {
+        if (bad(run.sets[i] == null, @src())) return false;
+        const si = run.sets[i].?;
+        const have = set_layouts[sets[si].layout];
+        const need = set_layouts[want];
+        if (bad(have.count != need.count, @src())) return false;
+        for (have.bindings[0..have.count], need.bindings[0..need.count]) |a, b| {
+            if (bad(a.binding != b.binding or a.descriptor_type != b.descriptor_type or a.stages != b.stages, @src())) return false;
+        }
+        for (sets[si].written[0..have.count]) |w| {
+            if (bad(w == null, @src())) return false; // a binding the shader may read was never written
+            const d = w.?;
+            if (bad(!bufs[d.buffer].used or !bufs[d.buffer].bound, @src())) return false;
+        }
+    }
+    return true;
+}
+
 fn execDispatch(run: *Run, count: [3]u32) void {
     defer run.barrier = null;
     const pl = run.pipeline orelse return violate(@src());
-    const layout = pipe_layouts[pipelines[pl].layout];
-    // Every group the pipeline's layout has is bound to a set of an identical layout (what the shader's bindings need).
-    for (layout.sets[0..layout.count], 0..) |want, i| {
-        const si = run.sets[i] orelse return violate(@src());
-        const have = set_layouts[sets[si].layout];
-        const need = set_layouts[want];
-        if (bad(have.count != need.count, @src())) return;
-        for (have.bindings[0..have.count], need.bindings[0..need.count]) |a, b| {
-            if (bad(a.binding != b.binding or a.descriptor_type != b.descriptor_type or a.stages != b.stages, @src())) return;
-        }
-        for (sets[si].written[0..have.count]) |w| {
-            const d = w orelse return violate(@src()); // a binding the shader may read was never written
-            if (bad(!bufs[d.buffer].used or !bufs[d.buffer].bound, @src())) return;
-        }
-    }
+    if (bad(pipelines[pl].graphics, @src())) return;
+    if (!setsBound(run, pipe_layouts[pipelines[pl].layout])) return;
     if (seen.dispatches < seen.dispatch_log.len) {
         const b = run.barrier;
         seen.dispatch_log[seen.dispatches] = .{
@@ -2104,6 +2377,50 @@ fn execDispatch(run: *Run, count: [3]u32) void {
     }
     seen.dispatches += 1;
     if (config.on_dispatch) |hook| hook(&.{ .count = count, .pipeline = pl, .sets = run.sets });
+}
+
+/// Runs a draw: it needs an open pass whose attachments are the formats the pipeline was made for, the pipeline's sets, a buffer
+/// at every vertex binding it reads, the dynamic state set, and for an indexed draw an index buffer.
+fn execDraw(run: *Run, d: @FieldType(Op, "draw")) void {
+    if (bad(pass_count == 0, @src())) return; // outside a render pass
+    const pl = run.pipeline orelse return violate(@src());
+    const p = pipelines[pl];
+    if (bad(!p.graphics or run.point != vc.VK_PIPELINE_BIND_POINT_GRAPHICS, @src())) return;
+    if (bad(p.color_count != pass_count, @src())) return;
+    for (pass_open[0..pass_count], p.color_formats[0..pass_count]) |a, f| {
+        if (bad(imgs[views[a.view].image].format != f, @src())) return;
+    }
+    if (!setsBound(run, pipe_layouts[p.layout])) return;
+    const viewport = run.viewport orelse return violate(@src());
+    const scissor = run.scissor orelse return violate(@src());
+    for (p.bindings, 0..) |binding, i| {
+        if (!binding.described or binding.attributes == 0) continue;
+        const v = run.vertex[i] orelse return violate(@src());
+        if (bad(!bufs[v.buffer].used or !bufs[v.buffer].bound or bufs[v.buffer].usage & vc.VK_BUFFER_USAGE_VERTEX_BUFFER_BIT == 0, @src())) return;
+    }
+    if (d.indexed) {
+        const ix = run.index orelse return violate(@src());
+        if (bad(!bufs[ix.buffer].used or !bufs[ix.buffer].bound or bufs[ix.buffer].usage & vc.VK_BUFFER_USAGE_INDEX_BUFFER_BIT == 0, @src())) return;
+    }
+    var info: Draw = .{
+        .indexed = d.indexed,
+        .count = d.count,
+        .instances = d.instances,
+        .first = d.first,
+        .base_vertex = d.base_vertex,
+        .first_instance = d.first_instance,
+        .pipeline = pl,
+        .sets = run.sets,
+        .viewport = viewport,
+        .scissor = scissor,
+        .stencil_reference = run.stencil_reference,
+        .vertex = @splat(null),
+        .index = if (run.index) |ix| .{ .buffer = ix.buffer, .offset = ix.offset, .index_type = ix.index_type } else null,
+    };
+    for (run.vertex, &info.vertex) |v, *out| out.* = if (v) |x| .{ .buffer = x.buffer, .offset = x.offset } else null;
+    if (seen.draws < seen.draw_log.len) seen.draw_log[seen.draws] = info;
+    seen.draws += 1;
+    if (config.on_draw) |hook| hook(&info);
 }
 
 fn execute(cmd: *Cmd) void {
@@ -2156,10 +2473,22 @@ fn execute(cmd: *Cmd) void {
                 im.layout = ib.new;
             }
         },
-        .bind_pipeline => |pl| {
-            if (bad(!pipelines[pl].used, @src())) continue;
-            run.pipeline = pl;
+        .bind_pipeline => |bp| {
+            if (bad(!pipelines[bp.pipeline].used or pipelines[bp.pipeline].graphics != (bp.point == vc.VK_PIPELINE_BIND_POINT_GRAPHICS), @src())) continue;
+            run.pipeline = bp.pipeline;
+            run.point = bp.point;
             seen.pipeline_binds += 1;
+        },
+        .set_viewport => |v| run.viewport = v,
+        .set_scissor => |r| run.scissor = r,
+        .set_stencil_reference => |ref| run.stencil_reference = ref,
+        .bind_vertex => |bv| run.vertex[bv.binding] = .{ .buffer = bv.buffer, .offset = bv.offset },
+        .bind_index => |bi| run.index = .{ .buffer = bi.buffer, .offset = bi.offset, .index_type = bi.index_type },
+        .draw => |d| execDraw(&run, d),
+        .label_begin => run.labels += 1,
+        .label_end => {
+            if (bad(run.labels == 0, @src())) continue;
+            run.labels -= 1;
         },
         .bind_sets => |bs| {
             for (bs.sets[0..bs.count], bs.first..) |si, at| {
@@ -2175,6 +2504,7 @@ fn execute(cmd: *Cmd) void {
         .begin_rendering => |br| execBegin(br),
         .end_rendering => execEnd(),
     };
+    if (run.labels != 0) violate(@src()); // a label left open at the end of the command buffer
 }
 
 fn layoutIs(actual: vc.VkImageLayout, wanted: vc.VkImageLayout) bool {

@@ -220,3 +220,5 @@
 {"op":"setState","id":"01M91FTK25F67S4MZEZ22D1T8J","state":"submitted","ts":1796503507750}
 {"op":"setState","id":"01M93N4VDEM0M0849EG7P52197","state":"submitted","ts":1796503507762}
 {"op":"appendBody","id":"01M8ZE82QNYXD0PC3W3G7TXGYC","text":"2026-12-05 owner rulings: macOS always delivers preedit (as Wayland); which Macs and the port's suites on a Mac are held until the owner has a Mac.","ts":1796505545865}
+{"op":"setState","id":"01M6SD3B00JFKKY5CSK6RG6H12","state":"leased","holder":"lane-c2","ts":1796497617472}
+{"op":"setState","id":"01M6SD3B00JFKKY5CSK6RG6H12","state":"submitted","ts":1796505616419}

@@ -16,6 +16,7 @@ const texture_mod = @import("texture.zig");
 const layout_mod = @import("layout.zig");
 const bind_group_mod = @import("bind_group.zig");
 const pipeline_mod = @import("pipeline.zig");
+const render_pipeline_mod = @import("render_pipeline.zig");
 
 const Allocator = std.mem.Allocator;
 const Device = device_mod.Device;
@@ -27,6 +28,11 @@ const Triple = texture_mod.Triple;
 const TexelRegion = texture_mod.TexelRegion;
 const BindGroup = bind_group_mod.BindGroup;
 const ComputePipeline = pipeline_mod.ComputePipeline;
+const RenderPipeline = render_pipeline_mod.RenderPipeline;
+const IndexFormat = render_pipeline_mod.IndexFormat;
+
+/// `WGPU_WHOLE_SIZE`: a range of this size runs to the end of its buffer.
+const whole_size = std.math.maxInt(u64);
 
 /// A color attachment of a render pass, as recorded.
 pub const ColorAttachment = struct {
@@ -69,6 +75,19 @@ pub const Command = union(enum) {
     set_compute_pipeline: *ComputePipeline,
     set_bind_group: struct { index: u32, group: *BindGroup },
     dispatch: struct { x: u32, y: u32, z: u32 },
+    set_render_pipeline: *RenderPipeline,
+    /// A vertex buffer range (the size is resolved).
+    set_vertex_buffer: struct { slot: u32, buffer: *Buffer, offset: u64, size: u64 },
+    /// An index buffer range (the size is resolved).
+    set_index_buffer: struct { buffer: *Buffer, format: IndexFormat, offset: u64, size: u64 },
+    set_viewport: struct { x: f32, y: f32, width: f32, height: f32, min_depth: f32, max_depth: f32 },
+    set_scissor: struct { x: u32, y: u32, width: u32, height: u32 },
+    set_stencil_reference: u32,
+    draw: struct { vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32 },
+    draw_indexed: struct { index_count: u32, instance_count: u32, first_index: u32, base_vertex: i32, first_instance: u32 },
+    /// A debug group label, owned by the command stream.
+    push_debug_group: [:0]const u8,
+    pop_debug_group,
 };
 
 /// What stopped an encoder.
@@ -368,6 +387,9 @@ pub const CommandEncoder = struct {
         self.pass_open = true;
         self.pass_name = "render";
         pass.recording = true;
+        pass.colors = colors;
+        pass.width = width;
+        pass.height = height;
         return pass;
     }
 
@@ -414,6 +436,47 @@ pub const CommandEncoder = struct {
     }
 };
 
+/// The size of the range at `offset` of a buffer of `buffer_size` bytes when `size` is asked for (`WGPU_WHOLE_SIZE` runs to the end),
+/// or null when the range runs past the buffer.
+pub fn rangeSize(buffer_size: u64, offset: u64, size: u64) ?u64 {
+    if (offset > buffer_size) return null;
+    const n = if (size == whole_size) buffer_size - offset else size;
+    return if (n > buffer_size - offset) null else n;
+}
+
+/// Why a pipeline whose color targets are `formats` cannot be used in a pass with attachments `colors`, or null.
+pub fn passFitProblem(formats: []const c.WGPUTextureFormat, colors: []const ColorAttachment) ?events.Message {
+    if (formats.len != colors.len) return .print("the pipeline has {d} color targets and the pass {d} color attachments", .{ formats.len, colors.len });
+    for (formats, colors, 0..) |f, att, i| {
+        if (att.view.info.format != f) return .print("color target {d} of the pipeline is format {d} and the pass's attachment is format {d}", .{ i, f, att.view.info.format });
+    }
+    return null;
+}
+
+/// A run of vertices a plain draw reads.
+pub const VertexRange = struct { first: u32, count: u32 };
+
+/// A vertex buffer range bound in a pass.
+pub const BoundVertex = struct { buffer: *Buffer, offset: u64, size: u64 };
+
+/// An index buffer range bound in a pass.
+pub const BoundIndex = struct { buffer: *Buffer, format: IndexFormat, offset: u64, size: u64 };
+
+/// The vertex buffers `pipeline` reads that a draw of `count` vertices from `first_vertex` (none for an indexed draw, whose
+/// vertices come from the index buffer) and `instances` instances from `first_instance` does not cover with what is bound, or null
+/// when it is all covered. A slot without attributes needs no buffer.
+pub fn vertexCoverageProblem(pipeline: *const RenderPipeline, bound: *const [render_pipeline_mod.max_vertex_buffers]?BoundVertex, vertices: ?VertexRange, first_instance: u32, instances: u32) ?events.Message {
+    for (pipeline.vertex, 0..) |layout, slot| {
+        if (layout.attributes == 0) continue;
+        const vb = bound[slot] orelse return .print("vertex buffer {d} is not set", .{slot});
+        const strides: u64 = if (layout.instance) @as(u64, first_instance) + instances else if (vertices) |v| @as(u64, v.first) + v.count else 0;
+        if (strides == 0) continue;
+        const need = (strides - 1) * layout.stride + layout.last_extent;
+        if (need > vb.size) return .print("the draw reads {d} bytes of vertex buffer {d}, but the bound range has {d}", .{ need, slot, vb.size });
+    }
+    return null;
+}
+
 /// A render pass encoder. It records into its command encoder until `end`.
 pub const RenderPassEncoder = struct {
     object: object.Object,
@@ -421,6 +484,17 @@ pub const RenderPassEncoder = struct {
     /// Whether the pass is the one holding the encoder's lock; a dead pass swallows everything.
     recording: bool = false,
     ended: bool = false,
+    /// The attachments the pass was begun with (kept in the encoder's command stream) and the extent they share.
+    colors: []const ColorAttachment = &.{},
+    width: u32 = 0,
+    height: u32 = 0,
+    /// What the pass has set so far (the encoder's references keep them alive).
+    pipeline: ?*RenderPipeline = null,
+    groups: [layout_mod.max_groups]?*BindGroup = @splat(null),
+    vertex_buffers: [render_pipeline_mod.max_vertex_buffers]?BoundVertex = @splat(null),
+    index_buffer: ?BoundIndex = null,
+    /// How many debug groups are open.
+    debug_depth: u32 = 0,
 
     pub const kind: object.Kind = .render_pass_encoder;
 
@@ -432,7 +506,192 @@ pub const RenderPassEncoder = struct {
         return self;
     }
 
-    /// `wgpuRenderPassEncoderEnd`: closes the pass and unlocks the encoder.
+    /// Whether the pass takes the command `op`: a live one does, one that ended reports the misuse to the encoder, a dead one or
+    /// one whose encoder failed swallows it.
+    fn live(self: *RenderPassEncoder, comptime op: []const u8) bool {
+        const enc = self.encoder;
+        if (self.ended) {
+            enc.stop(.validation, .print(op ++ ": the pass has already ended", .{}));
+            return false;
+        }
+        return self.recording and enc.failure == null;
+    }
+
+    /// `wgpuRenderPassEncoderSetPipeline`.
+    pub fn setPipeline(self: *RenderPassEncoder, p: *RenderPipeline) void {
+        const op = "wgpuRenderPassEncoderSetPipeline";
+        if (!self.live(op)) return;
+        const enc = self.encoder;
+        if (p.stateProblem()) |m| return enc.stop(.validation, .print(op ++ ": {s}", .{m}));
+        if (p.device != enc.device) return enc.stop(.validation, .init(op ++ ": the pipeline belongs to another device than the encoder"));
+        if (errors.validation) if (passFitProblem(p.color_formats, self.colors)) |m| return enc.stop(.validation, .print(op ++ ": {s}", .{m.text()}));
+        if (!enc.reserve(1)) return;
+        enc.commands.appendAssumeCapacity(.{ .set_render_pipeline = p });
+        object.retain(p);
+        enc.refs.appendAssumeCapacity(.{ .render_pipeline = p });
+        self.pipeline = p;
+    }
+
+    /// `wgpuRenderPassEncoderSetBindGroup`. Dynamic offsets are not supported yet.
+    pub fn setBindGroup(self: *RenderPassEncoder, index: u32, group: *BindGroup, offset_count: usize) void {
+        const op = "wgpuRenderPassEncoderSetBindGroup";
+        if (!self.live(op)) return;
+        const enc = self.encoder;
+        if (index >= enc.device.limits.maxBindGroups) return enc.stop(.validation, .print(op ++ ": the group index {d} is not below maxBindGroups {d}", .{ index, enc.device.limits.maxBindGroups }));
+        if (group.stateProblem()) |m| return enc.stop(.validation, .print(op ++ ": {s}", .{m}));
+        if (group.device != enc.device) return enc.stop(.validation, .init(op ++ ": the bind group belongs to another device than the encoder"));
+        if (offset_count != 0) return enc.stop(.validation, .init(op ++ ": dynamic offsets are not supported by the port yet"));
+        if (!enc.reserve(1)) return;
+        enc.commands.appendAssumeCapacity(.{ .set_bind_group = .{ .index = index, .group = group } });
+        object.retain(group);
+        enc.refs.appendAssumeCapacity(.{ .bind_group = group });
+        self.groups[index] = group;
+    }
+
+    /// `wgpuRenderPassEncoderSetVertexBuffer`. A null buffer unbinds the slot.
+    pub fn setVertexBuffer(self: *RenderPassEncoder, slot: u32, buf: ?*Buffer, offset: u64, size: u64) void {
+        const op = "wgpuRenderPassEncoderSetVertexBuffer";
+        if (!self.live(op)) return;
+        const enc = self.encoder;
+        const max_slots = @min(enc.device.limits.maxVertexBuffers, render_pipeline_mod.max_vertex_buffers);
+        if (slot >= max_slots) return enc.stop(.validation, .print(op ++ ": the slot {d} is not below maxVertexBuffers {d}", .{ slot, max_slots }));
+        const b = buf orelse {
+            self.vertex_buffers[slot] = null;
+            return;
+        };
+        if (b.stateProblem()) |m| return enc.stop(.validation, .print(op ++ ": {s}", .{m}));
+        const range = rangeSize(b.size, offset, size) orelse return enc.stop(.validation, .print(op ++ ": the range of {d} bytes at offset {d} runs past the buffer's {d} bytes", .{ size, offset, b.size }));
+        if (errors.validation) {
+            if (b.device != enc.device) return enc.stop(.validation, .init(op ++ ": the buffer belongs to another device than the encoder"));
+            if (b.usage & c.WGPUBufferUsage_Vertex == 0) return enc.stop(.validation, .init(op ++ ": the buffer lacks the VERTEX usage"));
+            if (offset % 4 != 0) return enc.stop(.validation, .print(op ++ ": the offset {d} is not a multiple of 4", .{offset}));
+        }
+        if (!enc.reserve(1)) return;
+        enc.commands.appendAssumeCapacity(.{ .set_vertex_buffer = .{ .slot = slot, .buffer = b, .offset = offset, .size = range } });
+        object.retain(b);
+        enc.refs.appendAssumeCapacity(.{ .buffer = b });
+        self.vertex_buffers[slot] = .{ .buffer = b, .offset = offset, .size = range };
+    }
+
+    /// `wgpuRenderPassEncoderSetIndexBuffer`.
+    pub fn setIndexBuffer(self: *RenderPassEncoder, b: *Buffer, fmt: c.WGPUIndexFormat, offset: u64, size: u64) void {
+        const op = "wgpuRenderPassEncoderSetIndexBuffer";
+        if (!self.live(op)) return;
+        const enc = self.encoder;
+        if (b.stateProblem()) |m| return enc.stop(.validation, .print(op ++ ": {s}", .{m}));
+        const format_ = IndexFormat.from(fmt) orelse return enc.stop(.validation, .print(op ++ ": the index format {d} is not uint16 or uint32", .{fmt}));
+        const range = rangeSize(b.size, offset, size) orelse return enc.stop(.validation, .print(op ++ ": the range of {d} bytes at offset {d} runs past the buffer's {d} bytes", .{ size, offset, b.size }));
+        if (errors.validation) {
+            if (b.device != enc.device) return enc.stop(.validation, .init(op ++ ": the buffer belongs to another device than the encoder"));
+            if (b.usage & c.WGPUBufferUsage_Index == 0) return enc.stop(.validation, .init(op ++ ": the buffer lacks the INDEX usage"));
+            if (offset % format_.size() != 0) return enc.stop(.validation, .print(op ++ ": the offset {d} is not a multiple of the index size {d}", .{ offset, format_.size() }));
+        }
+        if (!enc.reserve(1)) return;
+        enc.commands.appendAssumeCapacity(.{ .set_index_buffer = .{ .buffer = b, .format = format_, .offset = offset, .size = range } });
+        object.retain(b);
+        enc.refs.appendAssumeCapacity(.{ .buffer = b });
+        self.index_buffer = .{ .buffer = b, .format = format_, .offset = offset, .size = range };
+    }
+
+    /// `wgpuRenderPassEncoderSetViewport`. A negative height is Vulkan's flipped y; WebGPU has none, so translation applies it.
+    pub fn setViewport(self: *RenderPassEncoder, x: f32, y: f32, w: f32, h: f32, min_depth: f32, max_depth: f32) void {
+        const op = "wgpuRenderPassEncoderSetViewport";
+        if (!self.live(op)) return;
+        const enc = self.encoder;
+        if (errors.validation) {
+            // Written so that a NaN fails every comparison.
+            const inside = x >= 0 and y >= 0 and w >= 0 and h >= 0 and x + w <= @as(f32, @floatFromInt(self.width)) and y + h <= @as(f32, @floatFromInt(self.height));
+            if (!inside) return enc.stop(.validation, .print(op ++ ": the viewport {d},{d} {d}x{d} is not inside the {d}x{d} attachments", .{ x, y, w, h, self.width, self.height }));
+            if (!(min_depth >= 0 and min_depth <= max_depth and max_depth <= 1)) return enc.stop(.validation, .print(op ++ ": the depth range {d} to {d} is not within 0 to 1", .{ min_depth, max_depth }));
+        }
+        if (!enc.reserve(0)) return;
+        enc.commands.appendAssumeCapacity(.{ .set_viewport = .{ .x = x, .y = y, .width = w, .height = h, .min_depth = min_depth, .max_depth = max_depth } });
+    }
+
+    /// `wgpuRenderPassEncoderSetScissorRect`. It has to lie inside the attachments, whatever the build: Vulkan takes signed offsets.
+    pub fn setScissorRect(self: *RenderPassEncoder, x: u32, y: u32, w: u32, h: u32) void {
+        const op = "wgpuRenderPassEncoderSetScissorRect";
+        if (!self.live(op)) return;
+        const enc = self.encoder;
+        if (@as(u64, x) + w > self.width or @as(u64, y) + h > self.height) {
+            return enc.stop(.validation, .print(op ++ ": the scissor rectangle {d},{d} {d}x{d} is not inside the {d}x{d} attachments", .{ x, y, w, h, self.width, self.height }));
+        }
+        if (!enc.reserve(0)) return;
+        enc.commands.appendAssumeCapacity(.{ .set_scissor = .{ .x = x, .y = y, .width = w, .height = h } });
+    }
+
+    /// `wgpuRenderPassEncoderSetStencilReference`.
+    pub fn setStencilReference(self: *RenderPassEncoder, reference: u32) void {
+        if (!self.live("wgpuRenderPassEncoderSetStencilReference")) return;
+        const enc = self.encoder;
+        if (!enc.reserve(0)) return;
+        enc.commands.appendAssumeCapacity(.{ .set_stencil_reference = reference });
+    }
+
+    /// Why a draw cannot be made with the pipeline, groups and buffers set so far, or null. `count` is the vertices of a plain draw
+    /// from `first` or the indices of an indexed one. A draw of nothing is checked only for what is set.
+    fn drawProblem(self: *RenderPassEncoder, indexed: bool, count: u32, first: u32, first_instance: u32, instances: u32) ?events.Message {
+        const p = self.pipeline orelse return .init("no pipeline is set");
+        if (groupsProblem(p.layout.?, &self.groups, .render)) |m| return m;
+        const something = count != 0 and instances != 0;
+        if (something) {
+            const vertices: ?VertexRange = if (indexed) null else .{ .first = first, .count = count };
+            if (vertexCoverageProblem(p, &self.vertex_buffers, vertices, first_instance, instances)) |m| return m;
+        }
+        if (indexed) {
+            const ib = self.index_buffer orelse return .init("no index buffer is set");
+            if (errors.validation) if (p.strip_index) |strip| if (strip != ib.format) return .init("the pipeline's strip index format is not the index buffer's format");
+            const bytes = (@as(u64, first) + count) * ib.format.size();
+            if (something and bytes > ib.size) return .print("the draw reads {d} bytes of the index buffer, but the bound range has {d}", .{ bytes, ib.size });
+        }
+        return null;
+    }
+
+    /// `wgpuRenderPassEncoderDraw`. A draw of nothing is valid and records nothing.
+    pub fn draw(self: *RenderPassEncoder, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32) void {
+        const op = "wgpuRenderPassEncoderDraw";
+        if (!self.live(op)) return;
+        const enc = self.encoder;
+        if (self.drawProblem(false, vertex_count, first_vertex, first_instance, instance_count)) |m| return enc.stop(.validation, .print(op ++ ": {s}", .{m.text()}));
+        if (vertex_count == 0 or instance_count == 0) return;
+        if (!enc.reserve(0)) return;
+        enc.commands.appendAssumeCapacity(.{ .draw = .{ .vertex_count = vertex_count, .instance_count = instance_count, .first_vertex = first_vertex, .first_instance = first_instance } });
+    }
+
+    /// `wgpuRenderPassEncoderDrawIndexed`. A draw of nothing is valid and records nothing.
+    pub fn drawIndexed(self: *RenderPassEncoder, index_count: u32, instance_count: u32, first_index: u32, base_vertex: i32, first_instance: u32) void {
+        const op = "wgpuRenderPassEncoderDrawIndexed";
+        if (!self.live(op)) return;
+        const enc = self.encoder;
+        if (self.drawProblem(true, index_count, first_index, first_instance, instance_count)) |m| return enc.stop(.validation, .print(op ++ ": {s}", .{m.text()}));
+        if (index_count == 0 or instance_count == 0) return;
+        if (!enc.reserve(0)) return;
+        enc.commands.appendAssumeCapacity(.{ .draw_indexed = .{ .index_count = index_count, .instance_count = instance_count, .first_index = first_index, .base_vertex = base_vertex, .first_instance = first_instance } });
+    }
+
+    /// `wgpuRenderPassEncoderPushDebugGroup`: the label is copied into the command stream.
+    pub fn pushDebugGroup(self: *RenderPassEncoder, label: []const u8) void {
+        const op = "wgpuRenderPassEncoderPushDebugGroup";
+        if (!self.live(op)) return;
+        const enc = self.encoder;
+        if (!enc.reserve(0)) return;
+        const copy = enc.arena.allocator().dupeSentinel(u8, label, 0) catch return enc.stop(.out_of_memory, .init("out of memory"));
+        enc.commands.appendAssumeCapacity(.{ .push_debug_group = copy });
+        self.debug_depth += 1;
+    }
+
+    /// `wgpuRenderPassEncoderPopDebugGroup`.
+    pub fn popDebugGroup(self: *RenderPassEncoder) void {
+        const op = "wgpuRenderPassEncoderPopDebugGroup";
+        if (!self.live(op)) return;
+        const enc = self.encoder;
+        if (self.debug_depth == 0) return enc.stop(.validation, .init(op ++ ": no debug group is open"));
+        if (!enc.reserve(0)) return;
+        enc.commands.appendAssumeCapacity(.pop_debug_group);
+        self.debug_depth -= 1;
+    }
+
+    /// `wgpuRenderPassEncoderEnd`: closes the pass and unlocks the encoder. A pass that ends inside a debug group is an error.
     pub fn end(self: *RenderPassEncoder) void {
         const enc = self.encoder;
         if (self.ended) {
@@ -443,6 +702,7 @@ pub const RenderPassEncoder = struct {
         if (!self.recording) return;
         enc.pass_open = false;
         if (enc.failure != null) return;
+        if (self.debug_depth != 0) return enc.stop(.validation, .print("wgpuRenderPassEncoderEnd: {d} debug groups are still open", .{self.debug_depth}));
         // `beginRenderPass` reserved the room for the begin command only; the end command may need more.
         enc.commands.append(enc.arena.allocator(), .end_render_pass) catch enc.stop(.out_of_memory, .init("out of memory"));
     }
@@ -460,10 +720,9 @@ pub const RenderPassEncoder = struct {
     }
 };
 
-/// Why the dispatch of `x` by `y` by `z` workgroups cannot be made with `pipeline` and the groups set so far, or null. A group the
-/// pipeline layout needs that is not set is always a problem (the set must exist to be bound); the rest is checked in validating builds.
-pub fn dispatchProblem(pipeline: *const ComputePipeline, groups: *const [layout_mod.max_groups]?*BindGroup, limits: *const c.WGPULimits, x: u32, y: u32, z: u32) ?events.Message {
-    const l = pipeline.layout.?;
+/// Why the groups set so far cannot serve `l`, or null: a group the pipeline layout needs that is not set is always a problem (the
+/// set must exist to be bound); the rest is checked in validating builds.
+pub fn groupsProblem(l: *const layout_mod.PipelineLayout, groups: *const [layout_mod.max_groups]?*BindGroup, mode: bind_group_mod.ScopeMode) ?events.Message {
     var set: [layout_mod.max_groups]*const BindGroup = undefined;
     for (l.groups, 0..) |g, i| {
         const bg = groups[i] orelse return .print("bind group {d} is not set", .{i});
@@ -471,10 +730,17 @@ pub fn dispatchProblem(pipeline: *const ComputePipeline, groups: *const [layout_
         if (errors.validation and !layout_mod.equivalent(bg.layout.?.entries, g.entries)) return .print("the layout of bind group {d} is not the one the pipeline layout has at that index", .{i});
     }
     if (!errors.validation) return null;
+    return bind_group_mod.scopeConflict(set[0..l.groups.len], mode);
+}
+
+/// Why the dispatch of `x` by `y` by `z` workgroups cannot be made with `pipeline` and the groups set so far, or null.
+pub fn dispatchProblem(pipeline: *const ComputePipeline, groups: *const [layout_mod.max_groups]?*BindGroup, limits: *const c.WGPULimits, x: u32, y: u32, z: u32) ?events.Message {
+    if (groupsProblem(pipeline.layout.?, groups, .compute)) |m| return m;
+    if (!errors.validation) return null;
     if (x > limits.maxComputeWorkgroupsPerDimension or y > limits.maxComputeWorkgroupsPerDimension or z > limits.maxComputeWorkgroupsPerDimension) {
         return .print("{d}x{d}x{d} workgroups are above maxComputeWorkgroupsPerDimension {d} on an axis", .{ x, y, z, limits.maxComputeWorkgroupsPerDimension });
     }
-    return bind_group_mod.scopeConflict(set[0..l.groups.len]);
+    return null;
 }
 
 /// A compute pass encoder. It records into its command encoder until `end`.

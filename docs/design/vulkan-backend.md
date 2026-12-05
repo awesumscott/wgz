@@ -281,7 +281,7 @@ Everything is under `src/port/`. Each file keeps a Vulkan-free core with its uni
 - `instance.zig`, `adapter.zig` (selection, info, features, limits), `device.zig` (creation, lock, serials, retire, poll, pending writes, deferred frees, loss), `queue.zig` (submit, writeBuffer, writeTexture).
 - `alloc.zig` (sub-allocator), `buffer.zig`, `texture.zig` (textures, views), `sampler.zig`, `format.zig`.
 - `encoder.zig` (CPU command stream, pass encoders, `finish` validation), `translate.zig` (stream to Vulkan at submit), `state.zig` (usage table and barrier computation).
-- `shader_abi.zig`, `shader.zig`, `layout.zig` (bind group layouts, pipeline layouts, auto layout), `bind_group.zig` (descriptor pools with `FREE_DESCRIPTOR_SET`, sets), `pipeline.zig`, `query.zig`, `surface.zig`.
+- `shader_abi.zig`, `shader.zig`, `layout.zig` (bind group layouts, pipeline layouts, auto layout), `bind_group.zig` (descriptor pools with `FREE_DESCRIPTOR_SET`, sets), `pipeline.zig` (compute pipelines, layout derivation for both kinds), `render_pipeline.zig`, `query.zig`, `surface.zig`.
 
 ## Build changes
 
@@ -396,6 +396,19 @@ Tests are written first: a slice's port-unit tests and its newly unskipped wgz t
      - `render with a vertex buffer, uniform buffer and explicit layouts`
      - `fault: every wrapper reports CreateFailed when its creation is the one that fails, and the next run succeeds`
    - Acceptance also: the blend scene's tiles (the temporary acid test from c1 grows to cover them).
+   - Built (what later slices start from):
+     - Files: `render_pipeline.zig` (the pure parts with their tests, then `RenderPipeline`), the render half of `encoder.zig` (`RenderPassEncoder` keeps what the pass set and validates each draw against it), `translate.zig`, and `sampler.zig`. `pipeline.zig` now holds `explicitLayout` and `autoLayout`, which compute and render pipelines share (a pipeline's stages are `StageEntry`s).
+     - Samplers are here, not in c4, because the creation sweep of `fault_tests.zig` makes one: `sampler.zig` makes the `VkSampler` (address modes, filters, lod clamps, compare, anisotropy clamped to the device's, 1 without `samplerAnisotropy`). Binding one in a bind group is still c4's.
+     - Pipeline state: formats come from `VkPipelineRenderingCreateInfo`; viewport, scissor and stencil reference are dynamic; blend constants are fixed at zero (wgz has no `SetBlendConstant`, so the port exports none); a strip topology turns primitive restart on. Refused with a message that names why or the slice: depth-stencil state and a sample count above 1 (c3), a null color target, unclipped depth, dual-source blend factors, pipeline constants.
+     - Pipeline checks, in validating builds unless noted: vertex stride, offsets, location and count limits (counts always); every vertex input has an attribute of the same scalar kind (components may differ, Vulkan fills or drops them); a fragment input is a vertex output of the same location, type and interpolation; a fragment output has a target of the same scalar kind with at least the channels the write mask enables, and a target the shader never writes has a zero write mask; blend needs a blendable format and, for min and max, factors of one.
+     - Pass state starts at WebGPU's defaults: translation sets the viewport and scissor to the attachments and the stencil reference to 0 right after `vkCmdBeginRendering`, and forgets the bound pipeline, sets and buffers. The viewport is Vulkan's flipped one (`y + h`, `-h`).
+     - Draws bind lazily: the pipeline, the sets that changed, each vertex slot and the index buffer only when they differ. A draw of no vertices or no instances records nothing. A vertex buffer slot with no attributes needs no buffer; a draw reads at most `(count - 1) * stride + last attribute end` of a slot, and a step per instance counts instances. These range checks and the scissor's bounds are always on.
+     - Barriers: a pass's buffers are gathered when it begins, by following its commands (the state each draw sees), and join the attachments' barriers in the one `vkCmdPipelineBarrier2` before `vkCmdBeginRendering`. A buffer binding has a usage per stage its layout entry is visible to (`Bound.vertex`, `.fragment`, `.compute`).
+     - Debug groups record a label command; translation calls the instance's `vkCmdBegin/EndDebugUtilsLabelEXT` when `Live.debug_utils` says the extension is on.
+     - Not done: the WebGPU usage scope of a render pass is the whole pass, and the port checks a buffer written by a fragment shader against the other bindings of one draw only (`scopeConflict(.., .render)`), not across draws; the buffer is still barriered once for the pass. Dynamic offsets, `SetBlendConstant`, indirect draws and occlusion queries are not here.
+     - The fake driver models graphics pipelines (stages, formats, vertex input, dynamic state), viewport, scissor, vertex and index binds, draws and debug labels, and counts as violations a draw outside a pass, with attachments of other formats than the pipeline's, with a set, vertex buffer or index buffer missing, or before the viewport and scissor are set, a compute pipeline bound as graphics or the reverse, and a label left open. `Config.on_draw` sees each draw with everything bound.
+     - Two entries of later slices came off the skip list, because their tests now pass: `msaa: a 1x pipeline against 4x attachments is a captured validation error at finish` (c3's) and `acid: a creation failure at any point fails render cleanly and leaks nothing` (c4's). Both pass partly for want of the feature: the first only expects some error, and a multisampled texture is refused at creation until c3, so it does not yet prove the sample-count check at `finish`; the second runs every scene to its end with the objects of c3 and c4 invalid, which only the error callback sees. c3 must make the first fail for the right reason (a 4x pass and a 1x pipeline that are both valid on their own).
+     - The temporary acid test now renders the `core` tiles `clear`, `buffer_to_texture`, `write_texture`, `compute` and `scissor`, and the whole `blend` scene.
 8. **c3, depth, stencil, MSAA** (01M6SAB3E, part 3). Depends on c2.
    - Covered:
      - depth-stencil formats, attachments (load and store ops, read-only aspects, clear values) and pipeline state;
@@ -410,7 +423,7 @@ Tests are written first: a slice's port-unit tests and its newly unskipped wgz t
      - `depth-only attachment with stencil ops left at their defaults validates cleanly`
 9. **c4, sampling, storage textures, formats; acid** (01M6SAB3E, part 4). Depends on c3, and on the emitter giving runtime-formatted WGSL a port-build route (`gpu_tests.zig`'s `storageTextureRun`; noted on 01M6SAAWM).
    - Covered:
-     - samplers (address modes, filters, lod clamps, anisotropy clamped to 1 without `samplerAnisotropy`, compare);
+     - sampler bindings (the sampler objects exist since c2);
      - sampled and storage texture bindings; mip levels;
      - the c4 features in the feature table.
    - The temporary acid test is deleted in favour of the real ones.

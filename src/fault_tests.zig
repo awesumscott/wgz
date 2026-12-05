@@ -362,13 +362,13 @@ fn portOnly() !void {
     if (gpu.impl != .port) return error.SkipZigTest;
 }
 
-const Made = enum { buffer, texture, view, shader_module, bind_group_layout, pipeline_layout, bind_group, compute_pipeline };
+const Made = enum { buffer, texture, view, shader_module, bind_group_layout, pipeline_layout, bind_group, compute_pipeline, render_pipeline, sampler };
 
 /// The one binding of the compute shaders these tests use: a storage buffer for the compute stage.
 const storage_entry: gpu.BindGroupLayoutEntry = .storageBuffer(0, .{ .compute = true }, false);
 
-/// Creates one object of slice b (the Vulkan shader module, descriptor set layout, pipeline layout, descriptor set or compute
-/// pipeline behind it) with the fault armed; what it needs is made before.
+/// Creates one object of slice b or c2 (the Vulkan shader module, descriptor set layout, pipeline layout, descriptor set, compute
+/// or render pipeline or sampler behind it) with the fault armed; what it needs is made before.
 fn makeOneOfSliceB(h: *Headless, what: Made, vk_fault: fault.VkFault, armed: bool) !void {
     const d = h.device;
     switch (what) {
@@ -408,6 +408,20 @@ fn makeOneOfSliceB(h: *Headless, what: Made, vk_fault: fault.VkFault, armed: boo
             if (armed) fault.failVk(vk_fault, 0);
             const p = try d.createComputePipeline(.{ .layout = l, .module = m, .entry_point = "main" });
             p.deinit();
+        },
+        .render_pipeline => {
+            const m = try d.createShaderModule(.{ .code = wgz_shaders.tri });
+            defer m.deinit();
+            const l = try d.createPipelineLayout(.{ .bind_group_layouts = &.{} });
+            defer l.deinit();
+            if (armed) fault.failVk(vk_fault, 0);
+            const p = try d.createRenderPipeline(.{ .layout = l, .vertex = .{ .module = m, .entry_point = "vs" }, .fragment = .{ .module = m, .entry_point = "fs", .targets = &.{.{ .format = .rgba8_unorm }} } });
+            p.deinit();
+        },
+        .sampler => {
+            if (armed) fault.failVk(vk_fault, 0);
+            const smp = try d.createSampler(.{});
+            smp.deinit();
         },
         .buffer, .texture, .view => unreachable,
     }
@@ -459,6 +473,8 @@ test "fault: each failVk creation fault makes an invalid object with an out_of_m
         .{ .fault = .create_object, .what = .pipeline_layout },
         .{ .fault = .create_object, .what = .bind_group },
         .{ .fault = .create_object, .what = .compute_pipeline },
+        .{ .fault = .create_object, .what = .render_pipeline },
+        .{ .fault = .create_object, .what = .sampler },
     };
     for (cases) |case| {
         for ([_]bool{ true, false }) |armed| {
