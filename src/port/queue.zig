@@ -159,8 +159,15 @@ pub fn submitProblem(dev: *const Device, cbs: []const *CommandBuffer) ?events.Me
                 if (textureProblem(copy.src)) |m| return m;
                 if (textureProblem(copy.dst)) |m| return m;
             },
-            .begin_render_pass => |pass| for (pass.colors) |att| {
-                if (att.view.stateProblem()) |m| return .print("a render pass uses a texture view, but {s}", .{m});
+            .begin_render_pass => |pass| {
+                for (pass.colors) |att| {
+                    if (att.view.stateProblem()) |m| return .print("a render pass uses a texture view, but {s}", .{m});
+                }
+                if (pass.timestamps) |ts| if (ts.set.stateProblem()) |m| return .print("a render pass writes timestamps, but {s}", .{m});
+            },
+            .resolve_query_set => |r| {
+                if (r.set.stateProblem()) |m| return .print("a command resolves a query set, but {s}", .{m});
+                if (bufferProblem(r.dst)) |m| return m;
             },
             .set_vertex_buffer => |v| if (bufferProblem(v.buffer)) |m| return m,
             .set_index_buffer => |v| if (bufferProblem(v.buffer)) |m| return m,
