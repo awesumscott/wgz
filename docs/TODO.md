@@ -211,7 +211,7 @@ Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled in prism 
 
   </details>
 
-- [ ] `01M8ZE82Q` macOS window + input: a wgz-owned NSWindow/NSView with a CAMetalLayer surface, and key/text/IME/pointer/focus/metrics into input.InputQueue — the macOS counterpart of win32 and linux HostWindow/ChildWindow (design first) #design #macos (docs/design/macos-window.md)
+- [s] `01M8ZE82Q` macOS window + input: a wgz-owned NSWindow/NSView with a CAMetalLayer surface, and key/text/IME/pointer/focus/metrics into input.InputQueue — the macOS counterpart of win32 and linux HostWindow/ChildWindow (design first) #design #macos (docs/design/macos-window.md)
 
   <details><summary>Raised by prism's desktop-host design (prism docs/desktop-host.md,…</summary>
 

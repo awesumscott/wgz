@@ -211,3 +211,5 @@
 {"op":"docref","id":"01M93Y6C3HKFW68446JJ8W2KMT","doc_id":"macos-window","ts":1796502401187}
 {"op":"appendBody","id":"01M8ZE82QNYXD0PC3W3G7TXGYC","text":"2026-12-05: design written, docs/design/macos-window.md (Objective-C runtime from Zig with no .m and no SDK, AppKit main-thread rule, one-thread frame loop for FrameLoop.run on the main thread, the CAMetalLayer passed as the layer to both implementations, NSTextInputClient, testing split off-Mac / on-Mac / hands-on). Slices M1-M7 (01M93Y6BV, 01M93Y6BX, 01M93Y6BY, 01M93Y6BZ, 01M93Y6C0, 01M93Y6C2, 01M93Y6C3) each need this task, as the Linux X/W slices need 01M8R44HM. Three owner questions are at the end of the design.","ts":1796502411273}
 {"op":"docref","id":"01M8ZE82QNYXD0PC3W3G7TXGYC","doc_id":"macos-window","ts":1796502411280}
+{"op":"setState","id":"01M8ZE82QNYXD0PC3W3G7TXGYC","state":"leased","holder":"main","ts":1796502459624}
+{"op":"setState","id":"01M8ZE82QNYXD0PC3W3G7TXGYC","state":"submitted","ts":1796502459647}
