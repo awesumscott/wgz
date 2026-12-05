@@ -3,6 +3,7 @@
 //! the tests that need it fail, naming it; they never skip.
 const std = @import("std");
 const linux = std.os.linux;
+const x11 = @import("x11.zig");
 
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 
@@ -17,12 +18,37 @@ pub const Options = struct {
     tcp: bool = false,
 };
 
+/// The cookie of the first `MIT-MAGIC-COOKIE-1` record of authority file `path`, copied into `buf`.
+fn firstCookie(path: []const u8, buf: *[64]u8) ?[]const u8 {
+    var file: [512]u8 = undefined;
+    var z: [std.fs.max_path_bytes:0]u8 = undefined;
+    if (path.len >= z.len) return null;
+    @memcpy(z[0..path.len], path);
+    z[path.len] = 0;
+    const rc = linux.open(&z, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return null;
+    const fd: i32 = @intCast(rc);
+    defer _ = linux.close(fd);
+    const n = linux.read(fd, &file, file.len);
+    if (linux.errno(n) != .SUCCESS) return null;
+    var it: x11.AuthIterator = .{ .bytes = file[0..n] };
+    while (it.next()) |e| {
+        if (!std.mem.eql(u8, e.name, "MIT-MAGIC-COOKIE-1") or e.data.len > buf.len) continue;
+        @memcpy(buf[0..e.data.len], e.data);
+        return buf[0..e.data.len];
+    }
+    return null;
+}
+
 /// A running Xvfb.
 pub const Server = struct {
     child: std.process.Child,
     number: u16,
     name_buf: [16]u8 = undefined,
     name_len: usize = 0,
+    /// A connection held from `start` to `stop`: the server runs with `-terminate`, so it exits when its last client goes, and
+    /// this one goes with the process however it dies (a panic, a kill), so no server outlives its test. Null once closed.
+    holder: ?x11.Conn = null,
 
     /// The display name (`:N`) clients connect to.
     pub fn display(self: *const Server) []const u8 {
@@ -37,7 +63,7 @@ pub const Server = struct {
         };
         var argv: [16][]const u8 = undefined;
         var n: usize = 0;
-        for ([_][]const u8{ exe, "-displayfd", "1", "-screen", "0", "1024x768x24", "-noreset", "-nolisten", "unix" }) |a| {
+        for ([_][]const u8{ exe, "-displayfd", "1", "-screen", "0", "1024x768x24", "-terminate", "-nolisten", "unix" }) |a| {
             argv[n] = a;
             n += 1;
         }
@@ -69,14 +95,26 @@ pub const Server = struct {
             len += got;
         }
         const number = try std.fmt.parseInt(u16, line[0..std.mem.indexOfScalar(u8, line[0..len], '\n').?], 10);
+        var cookie_buf: [64]u8 = undefined;
         var self: Server = .{ .child = child, .number = number };
         self.name_len = (try std.fmt.bufPrint(&self.name_buf, ":{d}", .{number})).len;
+        // The server prints the display once it listens, so this connects at once. With the connection held, `-terminate` cannot
+        // fire before the caller's own clients have come and gone. It must finish the setup: the server counts no client before.
+        const cookie = if (opts.auth_file) |f| firstCookie(f, &cookie_buf) else null;
+        self.holder = x11.Conn.connect(std.heap.page_allocator, .{ .display = self.display(), .cookie = cookie orelse "", .authority_file = "/nonexistent/Xauthority" }) catch return error.XvfbNoDisplay;
         return self;
+    }
+
+    /// Closes the held connection, which lets `-terminate` end the server.
+    pub fn release(self: *Server) void {
+        if (self.holder) |*h| h.deinit();
+        self.holder = null;
     }
 
     /// Stops the server (SIGTERM, so it removes its socket and lock file) and reaps it.
     pub fn stop(self: *Server) void {
         const io = std.testing.io;
+        self.release();
         if (self.child.id) |pid| {
             _ = linux.kill(pid, .TERM);
             self.child.stdout.?.close(io);
@@ -87,6 +125,7 @@ pub const Server = struct {
 
     /// Kills the server at once, as a crash would; the sockets of its clients are closed.
     pub fn crash(self: *Server) void {
+        self.release();
         self.child.kill(std.testing.io);
     }
 };
