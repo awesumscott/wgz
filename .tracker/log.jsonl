@@ -152,3 +152,5 @@
 {"op":"in","task":"01M91GBCJT3JRAQ86PN99V9ERZ","arc":"01M8R44HJXAW0VG0QHF9DH6WVX","seq":0,"ts":1796420776542}
 {"op":"add","id":"01M91GBCK57YZ3CZD9WCM0HW0Y","title":"src/linux/xvfb.zig: start Xvfb with -terminate and hold a connection, so a panicked test leaves no server behind","body":"From prism's review (prism fdb7688 fixed the same in its desktop_verify.zig). wgz's xvfb.zig uses -noreset and kills the server only in a defer, so a test that panics leaves Xvfb running. -terminate makes the server exit when its last client goes; it needs one connection held from start to stop.","tags":["linux"],"short":"01M91GBCK","ts":1796420776549}
 {"op":"in","task":"01M91GBCK57YZ3CZD9WCM0HW0Y","arc":"01M8R44HJXAW0VG0QHF9DH6WVX","seq":0,"ts":1796420776552}
+{"op":"setState","id":"01M8XF566YE4VTB277A3H8VZ00","state":"leased","holder":"lane-c","ts":1796491955483}
+{"op":"setState","id":"01M8XF566YE4VTB277A3H8VZ00","state":"submitted","ts":1796498897767}

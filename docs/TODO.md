@@ -197,7 +197,7 @@ Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled in prism 
 
   </details>
 
-- [ ] `01M8XF566` Linux window X6: IME over D-Bus in Zig (fcitx5 InputContext1 and ibus), keys offered to the daemon first, commits as text, caret rect, timeout fallback #linux #x11 #ime (docs/design/linux-window.md)
+- [s] `01M8XF566` Linux window X6: IME over D-Bus in Zig (fcitx5 InputContext1 and ibus), keys offered to the daemon first, commits as text, caret rect, timeout fallback #linux #x11 #ime (docs/design/linux-window.md)
 
   <details><summary>Design: docs/design/linux-window.md, slice X6. Not XIM: ibus's XIM…</summary>
 
@@ -271,6 +271,30 @@ Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled in prism 
   <details><summary>Raised by prism's desktop-host design (prism docs/desktop-host.md,…</summary>
 
   Raised by prism's desktop-host design (prism docs/desktop-host.md, 'What wgz lacks': a macOS window with a CAMetalLayer surface, not filed until now); prism ruled (01M8QSBZJ) to build its desktop host on wgz and wait for each platform until wgz has it. Design first, as linux-window.md was: Objective-C runtime calls from Zig (objc_msgSend) vs a thin ObjC file, the CAMetalLayer surface for wgpu-native (WGPUSurfaceSourceMetalLayer) and for the port (MoltenVK/KosmicKrisp via VK_EXT_metal_surface), the main-thread rule for AppKit against frame_loop's threading and FrameLoop.run, NSTextInputClient for text, IME and preedit, close request, wait/wake, refresh (CVDisplayLink/CADisplayLink), and how it is tested (needs a Mac; no CI here).
+
+  </details>
+
+- [ ] `01M91FTK2` Linux: a public X11 test rig export (XTEST input, GetImage capture, SetInputFocus, WM_DELETE_WINDOW) for dependents' window tests #prism
+
+  <details><summary>prism's desktop-verify-x11 (prism 07a4ed0, src/backends/desktop_verify.z…</summary>
+
+  prism's desktop-verify-x11 (prism 07a4ed0, src/backends/desktop_verify.zig) reaches wgz's X connection type through @TypeOf(ChildWindow.conn) to send XTEST events and GetImage, since wgz exports no test rig. A wgz.linux.testing (or x11) export of what wgz's own Linux window tests use would let prism drop that. Low priority: prism works today.
+
+  </details>
+
+- [ ] `01M91GBCJ` Linux: report an unmapped (iconified) X11 window as hidden, so a frame loop stops presenting to it #prism
+
+  <details><summary>From prism's review of its Linux desktop host (prism 07a4ed0).…</summary>
+
+  From prism's review of its Linux desktop host (prism 07a4ed0). wgz.linux receives UnmapNotify/MapNotify but never acts on them, so an iconified X11 window keeps its size and is never reported hidden: prism's zero-size path (minimized = tick without painting, wgz f189c1b) never runs on Linux, and the app keeps painting, uploading and presenting while minimized; presents to an unmapped window may also be throttled by the server's fake vblank. Wanted: a hidden signal for unmap (e.g. metrics with zero size, or a visibility event), matching Win32's minimize. Check on a real X desktop with a window manager.
+
+  </details>
+
+- [ ] `01M91GBCK` src/linux/xvfb.zig: start Xvfb with -terminate and hold a connection, so a panicked test leaves no server behind #linux
+
+  <details><summary>From prism's review (prism fdb7688 fixed the same in its…</summary>
+
+  From prism's review (prism fdb7688 fixed the same in its desktop_verify.zig). wgz's xvfb.zig uses -noreset and kills the server only in a defer, so a test that panics leaves Xvfb running. -terminate makes the server exit when its last client goes; it needs one connection held from start to stop.
 
   </details>
 
