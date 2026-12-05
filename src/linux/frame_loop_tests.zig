@@ -441,6 +441,22 @@ test "createSurface with no server to reach is CreateFailed" {
     try T.expectError(error.CreateFailed, w.createSurface(instance));
 }
 
+test "a foreign parent's child given no display name opens the surface's connection where DISPLAY led when it was made" {
+    const rig = try Rig.start();
+    defer rig.stop();
+    const parent = try rig.poke.allocId();
+    try rig.poke.createWindow(.{ .id = parent, .parent = rig.poke.setup.root, .width = 60, .height = 40 });
+    try rig.poke.mapWindow(parent);
+    try rig.poke.sync();
+    const child = try win.ChildWindow.create(T.allocator, .{ .x11 = .{ .window = parent } }, .{ .width = 60, .height = 40 });
+    defer child.destroy();
+    xvfb.clearDisplay(); // DISPLAY changes after the window was made
+    const instance = try gpu.Instance.init();
+    defer instance.deinit();
+    const surf = try child.createSurface(instance);
+    surf.deinit();
+}
+
 test "a foreign parent's child opens the surface's connection on the display it was given, and drains it when pumped" {
     const rig = try Rig.start();
     defer rig.stop();

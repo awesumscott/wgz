@@ -198,7 +198,8 @@ pub const ChildWindow = struct {
                 if (h.display) |d| display = try alloc.dupeSentinel(u8, d, 0);
             },
             .x11 => |p| {
-                if (p.display) |d| display = try alloc.dupeSentinel(u8, d, 0);
+                // The name the window is made on, `DISPLAY` as it is now when none is given, for the surface's connection.
+                if (p.display orelse getenv("DISPLAY")) |d| display = try alloc.dupeSentinel(u8, d, 0);
                 conn = try alloc.create(x11.Conn);
                 errdefer alloc.destroy(conn);
                 conn.* = x11.Conn.connect(alloc, .{ .display = p.display }) catch |e| return mapConnectError(e);
