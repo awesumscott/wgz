@@ -197,7 +197,7 @@ Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled in prism 
 
   </details>
 
-- [ ] `01M8XF566` Linux window X6: IME over D-Bus in Zig (fcitx5 InputContext1 and ibus), keys offered to the daemon first, commits as text, caret rect, timeout fallback #linux #x11 #ime (docs/design/linux-window.md)
+- [s] `01M8XF566` Linux window X6: IME over D-Bus in Zig (fcitx5 InputContext1 and ibus), keys offered to the daemon first, commits as text, caret rect, timeout fallback #linux #x11 #ime (docs/design/linux-window.md)
 
   <details><summary>Design: docs/design/linux-window.md, slice X6. Not XIM: ibus's XIM…</summary>
 

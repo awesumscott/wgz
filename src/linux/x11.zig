@@ -857,6 +857,15 @@ pub const Conn = struct {
         return .{ .x = @bitCast(r.u16At(12)), .y = @bitCast(r.u16At(14)), .width = r.u16At(16), .height = r.u16At(18), .depth = r.data() };
     }
 
+    /// `TranslateCoordinates`: where the point (`x`, `y`) of `src` is in `dst`'s coordinates (null when the windows are on
+    /// different screens).
+    pub fn translate(self: *Conn, src: u32, dst: u32, x: i16, y: i16) Error!?struct { x: i16, y: i16 } {
+        const r = try self.awaitReply(try self.request(req.translateCoordinates, .{ src, dst, x, y }));
+        defer r.deinit();
+        if (r.data() == 0) return null;
+        return .{ .x = @bitCast(r.u16At(12)), .y = @bitCast(r.u16At(14)) };
+    }
+
     /// Where the top-left corner of `window`'s client area is in root coordinates (`TranslateCoordinates`).
     pub fn rootPosition(self: *Conn, window: u32) Error!struct { x: i16, y: i16 } {
         const r = try self.awaitReply(try self.request(req.translateCoordinates, .{ window, self.setup.root, @as(i16, 0), @as(i16, 0) }));

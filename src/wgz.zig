@@ -86,6 +86,8 @@ test {
         _ = @import("linux/x11_xkb_tests.zig");
         _ = @import("linux/window_keys_tests.zig");
         _ = @import("linux/window_text_tests.zig");
+        _ = @import("linux/ime_tests.zig");
+        _ = @import("linux/window_ime_tests.zig");
         _ = @import("linux/frame_loop_tests.zig");
         _ = @import("linux/x11_xi2_tests.zig");
         _ = @import("linux/x11_randr_tests.zig");
