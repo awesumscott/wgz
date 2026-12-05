@@ -295,7 +295,7 @@ test "the loop presents to the X window: GetImage returns the cleared colour bef
 }
 
 test "an iconified (unmapped) window stops the loop presenting, and mapping it presents again" {
-    const rig = try Rig.start();
+    const rig = try Rig.start(.{});
     defer rig.stop();
     var w = try Window.open(T.allocator, 320, 200);
     defer w.close();
@@ -316,7 +316,7 @@ test "an iconified (unmapped) window stops the loop presenting, and mapping it p
     loop.init(.{ .surface = surf, .device = device, .format = fmt, .metrics = w.metrics(), .on_frame = Colour.frame, .userdata = &colour, .input = w.queue() });
     try loop.start();
     defer loop.stop();
-    try pumpUntilShows(&w, &rig.poke, 320, 200, 0x336699);
+    try pumpUntilShows(&w, rig, 320, 200, 0x336699);
 
     try rig.poke.unmapWindow(w.host.window);
     try rig.poke.sync();
@@ -335,7 +335,7 @@ test "an iconified (unmapped) window stops the loop presenting, and mapping it p
 
     try rig.poke.mapWindow(w.host.window);
     try rig.poke.sync();
-    try pumpUntilShows(&w, &rig.poke, 320, 200, 0xCC6633);
+    try pumpUntilShows(&w, rig, 320, 200, 0xCC6633);
     try T.expect(loop.frameCount() > frames);
 }
 

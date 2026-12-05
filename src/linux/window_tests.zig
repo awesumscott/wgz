@@ -102,7 +102,7 @@ fn pumpForMetrics(host: *HostWindow, seen: *const Seen, calls: usize) !void {
 }
 
 test "a window being created and mapped for the first time is not reported hidden" {
-    const rig = try Rig.start();
+    const rig = try Rig.start(.{});
     defer rig.stop();
     const host = try HostWindow.create(T.allocator, "t", 320, 240, true, .auto);
     defer host.destroy();
@@ -126,7 +126,7 @@ test "a window being created and mapped for the first time is not reported hidde
 }
 
 test "an unmapped host is a zero-size metrics event and hook call, and mapping it restores the size, including one changed meanwhile" {
-    const rig = try Rig.start();
+    const rig = try Rig.start(.{});
     defer rig.stop();
     try rig.setResources("Xft.dpi: 144\n");
     const host = try HostWindow.create(T.allocator, "t", 320, 240, true, .auto);
@@ -171,7 +171,7 @@ test "an unmapped host is a zero-size metrics event and hook call, and mapping i
 }
 
 test "a child unmapped on its own is hidden too, and stays hidden until both it and its host are mapped" {
-    const rig = try Rig.start();
+    const rig = try Rig.start(.{});
     defer rig.stop();
     const host = try HostWindow.create(T.allocator, "t", 320, 240, true, .auto);
     defer host.destroy();
@@ -204,7 +204,7 @@ test "a child unmapped on its own is hidden too, and stays hidden until both it 
 }
 
 test "a foreign child follows its own unmap and map, and a resize while unmapped waits" {
-    const rig = try Rig.start();
+    const rig = try Rig.start(.{});
     defer rig.stop();
     const parent = try rig.poke.allocId();
     try rig.poke.createWindow(.{ .id = parent, .parent = rig.poke.setup.root, .width = 200, .height = 100 });
