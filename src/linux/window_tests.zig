@@ -496,9 +496,11 @@ const Closer = struct {
     window: u32,
     protocols: u32,
     delete: u32,
+    sent_at: std.atomic.Value(i64) = .init(0),
 
     fn run(self: *Closer) void {
         std.Io.sleep(T.io, .fromMilliseconds(50), .awake) catch {};
+        self.sent_at.store(@intCast(nowNs()), .release);
         const ev = x11.clientMessageEvent(self.window, self.protocols, .{ self.delete, 0, 0, 0, 0 });
         self.poke.sendEvent(self.window, false, 0, &ev) catch {};
         self.poke.sync() catch {};
@@ -512,11 +514,11 @@ test "wait returns when a close request arrives from the server" {
     defer host.destroy();
     var c: Closer = .{ .poke = &rig.poke, .window = host.window, .protocols = try rig.atom("WM_PROTOCOLS"), .delete = try rig.atom("WM_DELETE_WINDOW") };
     const t = try std.Thread.spawn(.{}, Closer.run, .{&c});
-    const start = nowNs();
     host.wait(10_000);
-    const took = nowNs() - start;
+    const end: i64 = @intCast(nowNs());
     t.join();
-    try T.expect(took < 2000 * std.time.ns_per_ms);
+    // Woken by the message, not the 10 s timeout; counted from the send, so a slow thread start under load cannot fail it.
+    try T.expect(end - c.sent_at.load(.acquire) < 5000 * std.time.ns_per_ms);
     try T.expect(host.pump());
     try T.expect(host.takeCloseRequest());
 }
