@@ -319,6 +319,11 @@ pub const DeviceDispatch = Dispatch(&.{
     "vkCmdSetStencilReference",
     "vkCmdDraw",
     "vkCmdDrawIndexed",
+    "vkCreateQueryPool",
+    "vkDestroyQueryPool",
+    "vkCmdResetQueryPool",
+    "vkCmdWriteTimestamp2",
+    "vkCmdCopyQueryPoolResults",
 }, &.{
     // Present only when the device was created with `VK_KHR_swapchain`.
     "vkCreateSwapchainKHR",

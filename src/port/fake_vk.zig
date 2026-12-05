@@ -71,6 +71,8 @@ pub const Config = struct {
     on_dispatch: ?*const fn (info: *const Dispatch) void = null,
     /// Called when a draw executes, to stand in for the rasteriser (the fake draws nothing): it sees the state the draw ran with.
     on_draw: ?*const fn (info: *const Draw) void = null,
+    /// How many ticks the fake's clock advances for each timestamp written (the first one reads this value).
+    timestamp_step: u64 = 1000,
 };
 
 /// A draw as the fake GPU runs it, with everything that is bound when it does.
@@ -93,6 +95,9 @@ pub const Draw = struct {
     vertex: [16]?struct { buffer: usize, offset: u64 },
     index: ?struct { buffer: usize, offset: u64, index_type: vc.VkIndexType },
 };
+
+/// A timestamp the fake GPU wrote: the pool (slot), the query and the stage.
+pub const TimestampRecord = struct { pool: usize, query: u32, stage: u64 };
 
 /// The create info of a graphics pipeline, as the fake keeps it for tests to read.
 pub const GraphicsRecord = struct {
@@ -366,6 +371,21 @@ pub const Seen = struct {
     draw_log: [16]?Draw = @splat(null),
     labels_begun: u32 = 0,
     labels_ended: u32 = 0,
+    /// Query pools: live now, made, the create info of the last (type and count), and what executed: queries reset, timestamps
+    /// written (the first sixteen with pool slot, query and stage) and result copies.
+    live_query_pools: i32 = 0,
+    query_pool_creates: u32 = 0,
+    last_query_pool_type: vc.VkQueryType = 0,
+    last_query_pool_count: u32 = 0,
+    query_resets: u32 = 0,
+    timestamp_writes: u32 = 0,
+    timestamp_log: [16]?TimestampRecord = @splat(null),
+    query_copies: u32 = 0,
+    /// The last result copy: the stride and flags it was made with, the destination offset and how many queries it covered.
+    last_copy_stride: u64 = 0,
+    last_copy_flags: u32 = 0,
+    last_copy_dst_offset: u64 = 0,
+    last_copy_queries: u32 = 0,
     /// The last label's text.
     last_label: [32]u8 = @splat(0),
     /// Things the port did that Vulkan forbids (copies out of range, missing usage, an unended command buffer submitted).
@@ -442,6 +462,8 @@ pub fn reset(c: Config) void {
     sets = @splat(.{});
     pipelines = @splat(.{});
     samplers = @splat(.{});
+    query_pools = @splat(.{});
+    ts_clock = 0;
 }
 
 /// The fake loader.
@@ -602,7 +624,7 @@ const impl = struct {
         var families: [8]vc.VkQueueFamilyProperties = undefined;
         const n: usize = if (dev.graphics) graphics_at + 1 else 1;
         for (families[0..n], 0..) |*f, i| {
-            f.* = .{ .queueFlags = if (dev.graphics and i == graphics_at) vc.VK_QUEUE_GRAPHICS_BIT | vc.VK_QUEUE_COMPUTE_BIT | vc.VK_QUEUE_TRANSFER_BIT else vc.VK_QUEUE_TRANSFER_BIT, .queueCount = 1 };
+            f.* = .{ .queueFlags = if (dev.graphics and i == graphics_at) vc.VK_QUEUE_GRAPHICS_BIT | vc.VK_QUEUE_COMPUTE_BIT | vc.VK_QUEUE_TRANSFER_BIT else vc.VK_QUEUE_TRANSFER_BIT, .queueCount = 1, .timestampValidBits = if (dev.graphics and i == graphics_at) dev.desc.timestamp_valid_bits else 0 };
         }
         _ = twoCall(vc.VkQueueFamilyProperties, families[0..n], count, out);
     }
@@ -1167,6 +1189,12 @@ const impl = struct {
                         views[a.view].inflight = signal;
                         imgs[views[a.view].image].inflight = signal;
                     },
+                    .reset_queries => |q| query_pools[q.pool].inflight = signal,
+                    .write_timestamp => |q| query_pools[q.pool].inflight = signal,
+                    .copy_queries => |q| {
+                        query_pools[q.pool].inflight = signal;
+                        bufs[q.dst].inflight = signal;
+                    },
                     .end_rendering, .dispatch, .set_viewport, .set_scissor, .set_stencil_reference, .draw, .label_begin, .label_end => {},
                     .bind_vertex => |bv| bufs[bv.buffer].inflight = signal,
                     .bind_index => |bi| bufs[bi.buffer].inflight = signal,
@@ -1591,6 +1619,52 @@ const impl = struct {
         const slot = &cmds[cmdIndex(cmd)];
         if (slot.state != .recording) violate(@src());
         slot.ops.append(std.heap.page_allocator, .{ .draw = .{ .indexed = true, .count = indices, .instances = instances, .first = first_index, .base_vertex = base_vertex, .first_instance = first_instance } }) catch @panic("fake: out of memory");
+    }
+
+    // ------------------------------------------------------------ query pools
+
+    pub fn vkCreateQueryPool(_: vc.VkDevice, info: [*c]const vc.VkQueryPoolCreateInfo, _: [*c]const vc.VkAllocationCallbacks, out: [*c]vc.VkQueryPool) callconv(.c) vc.VkResult {
+        if (failNow()) return config.fail_result;
+        const i = freeSlot(&query_pools) orelse return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
+        const q = info.*;
+        // Only timestamp pools exist, they have queries, and the device must be able to write timestamps.
+        _ = bad(q.queryType != vc.VK_QUERY_TYPE_TIMESTAMP or q.queryCount == 0 or q.queryCount > max_queries or q.pipelineStatistics != 0 or !timestampsSupported(), @src());
+        query_pools[i] = .{ .used = true, .count = @min(q.queryCount, max_queries) };
+        seen.query_pool_creates += 1;
+        seen.live_query_pools += 1;
+        seen.last_query_pool_type = q.queryType;
+        seen.last_query_pool_count = q.queryCount;
+        out.* = handle(vc.VkQueryPool, query_pool_tag + i * 8);
+        return vc.VK_SUCCESS;
+    }
+
+    pub fn vkDestroyQueryPool(_: vc.VkDevice, pool: vc.VkQueryPool, _: [*c]const vc.VkAllocationCallbacks) callconv(.c) void {
+        const i = queryPoolIndex(pool);
+        std.debug.assert(query_pools[i].used);
+        _ = bad(query_pools[i].inflight > executed_through and !dead, @src()); // destroyed while a submission still uses it
+        query_pools[i] = .{};
+        seen.live_query_pools -= 1;
+    }
+
+    pub fn vkCmdResetQueryPool(cmd: vc.VkCommandBuffer, pool: vc.VkQueryPool, first: u32, count: u32) callconv(.c) void {
+        const slot = &cmds[cmdIndex(cmd)];
+        const i = queryPoolIndex(pool);
+        if (bad(slot.state != .recording or !query_pools[i].used or count == 0 or first + count > query_pools[i].count, @src())) return;
+        slot.ops.append(std.heap.page_allocator, .{ .reset_queries = .{ .pool = i, .first = first, .count = count } }) catch @panic("fake: out of memory");
+    }
+
+    pub fn vkCmdWriteTimestamp2(cmd: vc.VkCommandBuffer, stage: vc.VkPipelineStageFlags2, pool: vc.VkQueryPool, query: u32) callconv(.c) void {
+        const slot = &cmds[cmdIndex(cmd)];
+        const i = queryPoolIndex(pool);
+        if (bad(slot.state != .recording or !query_pools[i].used or query >= query_pools[i].count or @popCount(stage) != 1 or !timestampsSupported(), @src())) return;
+        slot.ops.append(std.heap.page_allocator, .{ .write_timestamp = .{ .pool = i, .query = query, .stage = stage } }) catch @panic("fake: out of memory");
+    }
+
+    pub fn vkCmdCopyQueryPoolResults(cmd: vc.VkCommandBuffer, pool: vc.VkQueryPool, first: u32, count: u32, dst: vc.VkBuffer, dst_offset: vc.VkDeviceSize, stride: vc.VkDeviceSize, flags: vc.VkQueryResultFlags) callconv(.c) void {
+        const slot = &cmds[cmdIndex(cmd)];
+        const i = queryPoolIndex(pool);
+        if (bad(slot.state != .recording or !query_pools[i].used or count == 0 or first + count > query_pools[i].count, @src())) return;
+        slot.ops.append(std.heap.page_allocator, .{ .copy_queries = .{ .pool = i, .first = first, .count = count, .dst = bufferIndex(dst), .dst_offset = dst_offset, .stride = stride, .flags = flags } }) catch @panic("fake: out of memory");
     }
 
     pub fn vkCmdBeginDebugUtilsLabelEXT(cmd: vc.VkCommandBuffer, label: [*c]const vc.VkDebugUtilsLabelEXT) callconv(.c) void {
@@ -2101,6 +2175,9 @@ const Op = union(enum) {
     label_end,
     bind_sets: struct { first: u32, count: u8, sets: [8]usize },
     dispatch: [3]u32,
+    reset_queries: struct { pool: usize, first: u32, count: u32 },
+    write_timestamp: struct { pool: usize, query: u32, stage: u64 },
+    copy_queries: struct { pool: usize, first: u32, count: u32, dst: usize, dst_offset: u64, stride: u64, flags: u32 },
 };
 
 const image_tag = 0x40_0000;
@@ -2169,6 +2246,79 @@ pub fn descriptorBytes(set: usize, binding: u32) ?[]u8 {
     }
     return null;
 }
+
+const max_queries = 4096;
+const query_pool_tag = 0x60_0000;
+
+const QueryState = enum(u8) { undefined, reset, available };
+const QueryPool = struct {
+    used: bool = false,
+    count: u32 = 0,
+    /// The serial of the last submission that uses it.
+    inflight: u64 = 0,
+    state: [max_queries]QueryState = @splat(.undefined),
+    value: [max_queries]u64 = @splat(0),
+};
+
+var query_pools: [8]QueryPool = @splat(.{});
+/// The fake GPU's clock: advances by `Config.timestamp_step` for each timestamp written.
+var ts_clock: u64 = 0;
+
+fn queryPoolIndex(p: vc.VkQueryPool) usize {
+    return (@intFromPtr(p) - query_pool_tag) / 8;
+}
+
+/// Whether the device the fake plays can write timestamps: the limit says so and its queue family has valid bits.
+fn timestampsSupported() bool {
+    const d = config.devices[0].desc;
+    return d.limits.timestampComputeAndGraphics != 0 and d.timestamp_valid_bits != 0;
+}
+
+fn execResetQueries(q: anytype) void {
+    if (bad(pass_count != 0, @src())) return; // a reset is outside a render pass
+    const pool = &query_pools[q.pool];
+    for (pool.state[q.first..][0..q.count]) |*st| st.* = .reset;
+    seen.query_resets += 1;
+}
+
+fn execWriteTimestamp(q: anytype) void {
+    const pool = &query_pools[q.pool];
+    // A query is written once after a reset: an unreset or already written one is undefined in Vulkan.
+    if (bad(pool.state[q.query] != .reset, @src())) return;
+    ts_clock += config.timestamp_step;
+    const bits = config.devices[0].desc.timestamp_valid_bits;
+    pool.value[q.query] = if (bits >= 64) ts_clock else ts_clock & ((@as(u64, 1) << @intCast(bits)) - 1);
+    pool.state[q.query] = .available;
+    if (seen.timestamp_writes < seen.timestamp_log.len) seen.timestamp_log[seen.timestamp_writes] = .{ .pool = q.pool, .query = q.query, .stage = q.stage };
+    seen.timestamp_writes += 1;
+}
+
+fn execCopyQueries(q: anytype) void {
+    const want = vc.VK_QUERY_RESULT_64_BIT | vc.VK_QUERY_RESULT_WAIT_BIT;
+    const pool = &query_pools[q.pool];
+    // Results are 64-bit and the copy waits (the port never reads availability); everything is 8-byte aligned; the buffer takes
+    // transfer writes; a query that was never written would make a waiting copy hang, so it is a violation here.
+    const broken = pass_count != 0 or q.flags != want or q.stride % 8 != 0 or q.stride < 8 or q.dst_offset % 8 != 0 or
+        bufs[q.dst].usage & vc.VK_BUFFER_USAGE_TRANSFER_DST_BIT == 0;
+    if (bad(broken, @src())) return;
+    const dst = bufferBytes(q.dst, q.dst_offset, (@as(u64, q.count) - 1) * q.stride + 8) orelse return violate(@src());
+    for (0..q.count) |n| {
+        if (bad(pool.state[q.first + n] != .available, @src())) return;
+        std.mem.writeInt(u64, dst[n * @as(usize, @intCast(q.stride)) ..][0..8], pool.value[q.first + n], .little);
+    }
+    seen.query_copies += 1;
+    seen.last_copy_stride = q.stride;
+    seen.last_copy_flags = q.flags;
+    seen.last_copy_dst_offset = q.dst_offset;
+    seen.last_copy_queries = q.count;
+}
+
+/// The value the fake's pool in `slot` holds for `query`, or null while that query has not been written.
+pub fn queryValue(slot: usize, query: u32) ?u64 {
+    const pool = query_pools[slot];
+    return if (pool.used and query < pool.count and pool.state[query] == .available) pool.value[query] else null;
+}
+
 const view_tag = 0x50_0000;
 
 const Img = struct {
@@ -2651,6 +2801,9 @@ fn execute(cmd: *Cmd) void {
         .clear_image => |ci| execClear(ci),
         .begin_rendering => |br| execBegin(br),
         .end_rendering => execEnd(),
+        .reset_queries => |q| execResetQueries(q),
+        .write_timestamp => |q| execWriteTimestamp(q),
+        .copy_queries => |q| execCopyQueries(q),
     };
     if (run.labels != 0) violate(@src()); // a label left open at the end of the command buffer
 }
@@ -3596,4 +3749,185 @@ test "the fake counts a pipeline state the port never builds: formats, depth-ste
     }
     // and alpha to coverage of four samples is fine
     try std.testing.expectEqual(@as(u32, 0), try drawViolations(.{ .pipe_depth_format = both, .pipe_stencil_format = both, .alpha_to_coverage = true }));
+}
+
+/// A device that writes timestamps, and a command buffer recording, a pool of `queries` queries and a buffer of 64 bytes bound to memory.
+const QueryHarness = struct {
+    pool: vc.VkQueryPool = null,
+    cmd_pool: vc.VkCommandPool = null,
+    cmd: vc.VkCommandBuffer = null,
+    buffer: vc.VkBuffer = null,
+    memory: vc.VkDeviceMemory = null,
+
+    fn init(queries: u32) !QueryHarness {
+        var h: QueryHarness = .{};
+        try vk.check(impl.vkCreateQueryPool(null, &.{ .sType = vc.VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = vc.VK_QUERY_TYPE_TIMESTAMP, .queryCount = queries }, null, &h.pool));
+        try vk.check(impl.vkCreateBuffer(null, &.{ .sType = vc.VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 64, .usage = vc.VK_BUFFER_USAGE_TRANSFER_DST_BIT }, null, &h.buffer));
+        try vk.check(impl.vkAllocateMemory(null, &.{ .sType = vc.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = 64 }, null, &h.memory));
+        try vk.check(impl.vkBindBufferMemory2(null, 1, &[_]vc.VkBindBufferMemoryInfo{.{ .sType = vc.VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO, .buffer = h.buffer, .memory = h.memory }}));
+        try vk.check(impl.vkCreateCommandPool(null, &.{ .sType = vc.VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO }, null, &h.cmd_pool));
+        try vk.check(impl.vkAllocateCommandBuffers(null, &.{ .sType = vc.VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = h.cmd_pool, .commandBufferCount = 1 }, &h.cmd));
+        try vk.check(impl.vkBeginCommandBuffer(h.cmd, &.{ .sType = vc.VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO }));
+        return h;
+    }
+
+    fn write(h: QueryHarness, query: u32) void {
+        impl.vkCmdWriteTimestamp2(h.cmd, vc.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, h.pool, query);
+    }
+
+    fn copy(h: QueryHarness, first: u32, count: u32, flags: u32) void {
+        impl.vkCmdCopyQueryPoolResults(h.cmd, h.pool, first, count, h.buffer, 0, 8, flags);
+    }
+
+    /// Ends the buffer and submits it as serial 1 (it executes at once unless `auto_complete` is off).
+    fn submit(h: QueryHarness) !void {
+        try vk.check(impl.vkEndCommandBuffer(h.cmd));
+        const submit_cmd: vc.VkCommandBufferSubmitInfo = .{ .sType = vc.VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = h.cmd };
+        const signal: vc.VkSemaphoreSubmitInfo = .{ .sType = vc.VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .value = 1 };
+        const info: vc.VkSubmitInfo2 = .{ .sType = vc.VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .commandBufferInfoCount = 1, .pCommandBufferInfos = &submit_cmd, .signalSemaphoreInfoCount = 1, .pSignalSemaphoreInfos = &signal };
+        try vk.check(impl.vkQueueSubmit2(null, 1, &info, null));
+    }
+
+    fn deinit(h: QueryHarness) void {
+        impl.vkDestroyCommandPool(null, h.cmd_pool, null);
+        impl.vkDestroyBuffer(null, h.buffer, null);
+        impl.vkFreeMemory(null, h.memory, null);
+        impl.vkDestroyQueryPool(null, h.pool, null);
+    }
+};
+
+const copy_flags = vc.VK_QUERY_RESULT_64_BIT | vc.VK_QUERY_RESULT_WAIT_BIT;
+
+fn timestampDevice() Config {
+    const S = struct {
+        var devices: [1]Device = undefined;
+    };
+    var d: adapter.Description = .{};
+    d.limits.timestampComputeAndGraphics = 1;
+    d.limits.timestampPeriod = 1;
+    S.devices[0] = .{ .desc = d };
+    return .{ .devices = &S.devices };
+}
+
+test "the fake runs reset, write and a waiting copy of timestamps, and a clean run has no violation" {
+    reset(timestampDevice());
+    defer reset(.{});
+    const h = try QueryHarness.init(4);
+    impl.vkCmdResetQueryPool(h.cmd, h.pool, 0, 2);
+    h.write(0);
+    h.write(1);
+    h.copy(0, 2, copy_flags);
+    try h.submit();
+    try std.testing.expectEqual(@as(u32, 0), seen.violations);
+    try std.testing.expectEqual(@as(u32, 1), seen.query_resets);
+    try std.testing.expectEqual(@as(u32, 2), seen.timestamp_writes);
+    try std.testing.expectEqual(@as(?u64, 1000), queryValue(0, 0));
+    try std.testing.expectEqual(@as(?u64, 2000), queryValue(0, 1));
+    try std.testing.expectEqual(@as(?u64, null), queryValue(0, 2));
+    try std.testing.expectEqual(vc.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, seen.timestamp_log[1].?.stage);
+    try std.testing.expectEqual(@as(u64, 2000), std.mem.readInt(u64, bufferContents(0).?[8..16], .little));
+    try std.testing.expectEqual(@as(u32, 1), seen.query_copies);
+    try std.testing.expectEqual(@as(u64, 8), seen.last_copy_stride);
+    h.deinit();
+    try std.testing.expectEqual(@as(i32, 0), seen.live_query_pools);
+    try std.testing.expectEqual(@as(u32, 0), seen.violations);
+}
+
+test "the fake counts timestamp misuse as violations" {
+    // Each case is a fresh run that does one thing wrong.
+    const Case = enum { write_without_reset, write_twice, two_stages, copy_unwritten, copy_without_wait, copy_unaligned, query_out_of_range, destroy_in_flight };
+    for (std.enums.values(Case)) |case| {
+        reset(if (case == .destroy_in_flight) blk: {
+            var cfg = timestampDevice();
+            cfg.auto_complete = false;
+            break :blk cfg;
+        } else timestampDevice());
+        defer reset(.{});
+        const h = try QueryHarness.init(2);
+        switch (case) {
+            .write_without_reset => h.write(0),
+            .write_twice => {
+                impl.vkCmdResetQueryPool(h.cmd, h.pool, 0, 1);
+                h.write(0);
+                h.write(0);
+            },
+            .two_stages => {
+                impl.vkCmdResetQueryPool(h.cmd, h.pool, 0, 1);
+                impl.vkCmdWriteTimestamp2(h.cmd, vc.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | vc.VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, h.pool, 0);
+            },
+            .copy_unwritten => {
+                impl.vkCmdResetQueryPool(h.cmd, h.pool, 0, 1);
+                h.copy(0, 1, copy_flags);
+            },
+            .copy_without_wait => {
+                impl.vkCmdResetQueryPool(h.cmd, h.pool, 0, 1);
+                h.write(0);
+                h.copy(0, 1, vc.VK_QUERY_RESULT_64_BIT);
+            },
+            .copy_unaligned => {
+                impl.vkCmdResetQueryPool(h.cmd, h.pool, 0, 1);
+                h.write(0);
+                impl.vkCmdCopyQueryPoolResults(h.cmd, h.pool, 0, 1, h.buffer, 4, 8, copy_flags);
+            },
+            .query_out_of_range => {
+                impl.vkCmdResetQueryPool(h.cmd, h.pool, 0, 3);
+                h.write(2);
+            },
+            .destroy_in_flight => {
+                impl.vkCmdResetQueryPool(h.cmd, h.pool, 0, 1);
+                h.write(0);
+            },
+        }
+        try h.submit();
+        if (case == .destroy_in_flight) {
+            impl.vkDestroyQueryPool(null, h.pool, null);
+            try std.testing.expectEqual(@as(u32, 1), seen.violations);
+            config.counter_value = 1;
+            syncExecute();
+            impl.vkDestroyCommandPool(null, h.cmd_pool, null);
+            impl.vkDestroyBuffer(null, h.buffer, null);
+            impl.vkFreeMemory(null, h.memory, null);
+            continue;
+        }
+        try std.testing.expect(seen.violations >= 1);
+        h.deinit();
+    }
+}
+
+test "the fake counts a pool the device cannot write timestamps to, or of another type, as a violation, and truncates valid bits" {
+    var cfg = timestampDevice();
+    reset(cfg);
+    defer reset(.{});
+    var pool: vc.VkQueryPool = null;
+    try vk.check(impl.vkCreateQueryPool(null, &.{ .sType = vc.VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = vc.VK_QUERY_TYPE_OCCLUSION, .queryCount = 1 }, null, &pool));
+    try std.testing.expectEqual(@as(u32, 1), seen.violations);
+    impl.vkDestroyQueryPool(null, pool, null);
+    try vk.check(impl.vkCreateQueryPool(null, &.{ .sType = vc.VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = vc.VK_QUERY_TYPE_TIMESTAMP, .queryCount = max_queries + 1 }, null, &pool));
+    try std.testing.expectEqual(@as(u32, 2), seen.violations);
+    impl.vkDestroyQueryPool(null, pool, null);
+
+    var no_ts = timestampDevice();
+    const S = struct {
+        var devices: [1]Device = undefined;
+    };
+    S.devices[0] = no_ts.devices[0];
+    S.devices[0].desc.limits.timestampComputeAndGraphics = 0;
+    no_ts.devices = &S.devices;
+    reset(no_ts);
+    try vk.check(impl.vkCreateQueryPool(null, &.{ .sType = vc.VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = vc.VK_QUERY_TYPE_TIMESTAMP, .queryCount = 1 }, null, &pool));
+    try std.testing.expectEqual(@as(u32, 1), seen.violations);
+    impl.vkDestroyQueryPool(null, pool, null);
+
+    S.devices[0] = timestampDevice().devices[0];
+    S.devices[0].desc.timestamp_valid_bits = 36;
+    cfg.devices = &S.devices;
+    cfg.timestamp_step = (@as(u64, 1) << 36) + 5;
+    reset(cfg);
+    const h = try QueryHarness.init(1);
+    impl.vkCmdResetQueryPool(h.cmd, h.pool, 0, 1);
+    h.write(0);
+    try h.submit();
+    try std.testing.expectEqual(@as(?u64, 5), queryValue(0, 0)); // only the low 36 bits are valid
+    try std.testing.expectEqual(@as(u32, 0), seen.violations);
+    h.deinit();
 }

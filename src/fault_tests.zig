@@ -489,6 +489,27 @@ test "fault: each failVk creation fault makes an invalid object with an out_of_m
     try t.expectEqual(@as(usize, 0), h.lost_count);
 }
 
+test "fault: a query set whose pool creation fails is an invalid object with an out_of_memory error, and the next one succeeds" {
+    try portOnly();
+    fault.reset();
+    defer fault.reset();
+    var h: Headless = undefined;
+    try h.init(.{ .optional_features = &.{.timestamp_query} });
+    defer h.deinit();
+    if (!h.has(.timestamp_query)) return error.SkipZigTest;
+    for ([_]bool{ true, false }) |armed| {
+        fault.reset();
+        const before = h.error_count;
+        if (armed) fault.failVk(.create_object, 0);
+        const qs = try h.device.createQuerySet(.{ .type = .timestamp, .count = 4 });
+        qs.deinit();
+        try t.expectEqual(armed, fault.vkInjected());
+        try t.expectEqual(before + @intFromBool(armed), h.error_count);
+        if (armed) try t.expectEqual(gpu.ErrorType.out_of_memory, h.last_error_type);
+    }
+    try t.expectEqual(@as(usize, 0), h.lost_count);
+}
+
 const MapRecord = struct {
     calls: usize = 0,
     status: gpu.MapStatus = .success,

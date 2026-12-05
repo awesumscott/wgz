@@ -264,7 +264,7 @@ pub const WgzIo = extern struct { location: u32, scalar: Scalar, components: u32
 - `reflect.zig` builds these values from the IR as host Zig data, and the build tool writes them out as Zig source:
   - `resources` is `EntryPoint.resources` in global order.
   - Kinds: `uniform` is `uniform_buffer`. `storage` is `read_only_storage_buffer` when `read` and `storage_buffer` when `read_write`. A `sampler` is `filtering_sampler`; the front end has no comparison samplers.
-  - A `texture_2d<f32|i32|u32>` is `sampled_texture` with sample type `Float`, `Sint` or `Uint`, view dimension `2D` and `multisampled` 0.
+  - A `texture_2d<f32|i32|u32>` is `sampled_texture` with sample type `Float`, `Sint` or `Uint`, view dimension `2D` and `multisampled` 0. An `f32` texture the entry point never passes to a sampling builtin (directly or through calls and parameters) is `UnfilterableFloat`, as WebGPU's default layout and wgpu derive it.
   - A storage texture gets its format and access, and view dimension `2D`.
   - `min_binding_size` is `pool.sizeOf(store type)`; a runtime array counts one element.
   - `inputs` and `outputs` are the location IO only, in IO order.

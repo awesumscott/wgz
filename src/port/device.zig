@@ -27,6 +27,7 @@ const bind_group_mod = @import("bind_group.zig");
 const pipeline_mod = @import("pipeline.zig");
 const render_pipeline_mod = @import("render_pipeline.zig");
 const surface_mod = @import("surface.zig");
+const query_mod = @import("query.zig");
 const Instance = @import("instance.zig").Instance;
 
 const Allocator = std.mem.Allocator;
@@ -38,6 +39,7 @@ const TextureView = texture_mod.TextureView;
 const BindGroup = bind_group_mod.BindGroup;
 const ComputePipeline = pipeline_mod.ComputePipeline;
 const RenderPipeline = render_pipeline_mod.RenderPipeline;
+const QuerySet = query_mod.QuerySet;
 
 /// How long `poll(true)` waits for a submission before it calls the device hung and lost, in milliseconds.
 pub const default_hang_timeout_ms: u32 = 10_000;
@@ -56,6 +58,7 @@ pub const Ref = union(enum) {
     bind_group: *BindGroup,
     compute_pipeline: *ComputePipeline,
     render_pipeline: *RenderPipeline,
+    query_set: *QuerySet,
 
     /// Drops the reference. Never call with the device mutex held.
     pub fn release(self: Ref) void {
@@ -66,6 +69,7 @@ pub const Ref = union(enum) {
             .bind_group => |g| object.release(g),
             .compute_pipeline => |p| object.release(p),
             .render_pipeline => |p| object.release(p),
+            .query_set => |q| object.release(q),
         }
     }
 };
@@ -73,7 +77,7 @@ pub const Ref = union(enum) {
 /// A buffer, image or staging copy that is not free to destroy until `serial` has completed.
 const Deferred = struct {
     serial: u64,
-    resource: union(enum) { buffer: vc.VkBuffer, image: vc.VkImage },
+    resource: union(enum) { buffer: vc.VkBuffer, image: vc.VkImage, query_pool: vc.VkQueryPool },
     allocation: ?alloc.Allocation,
 };
 
@@ -503,6 +507,7 @@ pub const Device = struct {
         switch (d.resource) {
             .buffer => |b| self.fns.vkDestroyBuffer.?(self.handle, b, null),
             .image => |i| self.fns.vkDestroyImage.?(self.handle, i, null),
+            .query_pool => |p| self.fns.vkDestroyQueryPool.?(self.handle, p, null),
         }
         if (d.allocation) |a| self.memory.free(a);
         self.resources -= 1;
@@ -517,6 +522,26 @@ pub const Device = struct {
     /// The same for an image made by `createImageLocked`. Caller holds the mutex.
     pub fn freeImageLocked(self: *Device, mem: texture_mod.ImageMemory, serial: u64) void {
         self.deferFree(.{ .serial = serial, .resource = .{ .image = mem.image }, .allocation = mem.allocation });
+    }
+
+    /// A pool of `count` timestamp queries. Caller holds the mutex.
+    pub fn createQueryPoolLocked(self: *Device, count: u32) vk.Error!vc.VkQueryPool {
+        // Like buffers: make room now so that freeing the pool can never fail.
+        self.deferred.ensureTotalCapacity(self.gpa(), self.resources + 1) catch return error.OutOfHostMemory;
+        const info: vc.VkQueryPoolCreateInfo = .{
+            .sType = vc.VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+            .queryType = vc.VK_QUERY_TYPE_TIMESTAMP,
+            .queryCount = count,
+        };
+        var pool: vc.VkQueryPool = null;
+        try vk.call(self.fns.vkCreateQueryPool, .{ self.handle, &info, null, &pool });
+        self.resources += 1;
+        return pool;
+    }
+
+    /// Destroys a pool made by `createQueryPoolLocked` once `serial` has completed (at once if it has). Caller holds the mutex.
+    pub fn freeQueryPoolLocked(self: *Device, pool: vc.VkQueryPool, serial: u64) void {
+        self.deferFree(.{ .serial = serial, .resource = .{ .query_pool = pool }, .allocation = null });
     }
 
     fn deferFree(self: *Device, d: Deferred) void {

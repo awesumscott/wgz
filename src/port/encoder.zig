@@ -17,6 +17,7 @@ const layout_mod = @import("layout.zig");
 const bind_group_mod = @import("bind_group.zig");
 const pipeline_mod = @import("pipeline.zig");
 const render_pipeline_mod = @import("render_pipeline.zig");
+const query_mod = @import("query.zig");
 
 const Allocator = std.mem.Allocator;
 const Device = device_mod.Device;
@@ -30,6 +31,7 @@ const BindGroup = bind_group_mod.BindGroup;
 const ComputePipeline = pipeline_mod.ComputePipeline;
 const RenderPipeline = render_pipeline_mod.RenderPipeline;
 const IndexFormat = render_pipeline_mod.IndexFormat;
+const QuerySet = query_mod.QuerySet;
 
 /// `WGPU_WHOLE_SIZE`: a range of this size runs to the end of its buffer.
 const whole_size = std.math.maxInt(u64);
@@ -67,13 +69,31 @@ pub const DepthAttachment = struct {
     }
 };
 
-/// A render pass, as recorded: its attachments, the extent they share and their sample count.
+/// Where a render pass writes timestamps, as recorded: a null index writes nothing at that end.
+pub const TimestampWrites = struct {
+    set: *QuerySet,
+    begin: ?u32,
+    end: ?u32,
+};
+
+/// A render pass, as recorded: its attachments and the extent they share.
 pub const RenderPass = struct {
     colors: []const ColorAttachment,
     depth: ?DepthAttachment = null,
     width: u32,
     height: u32,
     samples: u32 = 1,
+    timestamps: ?TimestampWrites = null,
+};
+
+/// A `resolveQuerySet`, as recorded. `written` has one entry per resolved query: whether something wrote it earlier in the command
+/// buffer (the rest reads as zero, since a copy that waits for a query nobody wrote never finishes).
+pub const QueryResolve = struct {
+    set: *QuerySet,
+    first: u32,
+    written: []const bool,
+    dst: *Buffer,
+    dst_offset: u64,
 };
 
 /// A copy between a buffer and a texture, as recorded. `row_texels` and `image_rows` are zero for tightly packed data.
@@ -95,6 +115,7 @@ pub const Command = union(enum) {
     copy_texture_to_texture: struct { src: *Texture, src_region: TexelRegion, dst: *Texture, dst_region: TexelRegion, extent: Triple },
     begin_render_pass: RenderPass,
     end_render_pass,
+    resolve_query_set: QueryResolve,
     /// Starts a compute pass: nothing is bound yet.
     begin_compute_pass,
     set_compute_pipeline: *ComputePipeline,
@@ -113,6 +134,12 @@ pub const Command = union(enum) {
     /// A debug group label, owned by the command stream.
     push_debug_group: [:0]const u8,
     pop_debug_group,
+};
+
+/// The queries of `set` that passes recorded so far write.
+const WrittenQueries = struct {
+    set: *QuerySet,
+    bits: []bool,
 };
 
 /// What stopped an encoder.
@@ -206,9 +233,25 @@ pub fn textureTextureProblem(dev: *const Device, src: TextureSide, dst: TextureS
     return null;
 }
 
+/// Why `tw` cannot be a pass's timestamp writes on `dev`, or null: the set is a usable timestamp set of the device, at least one
+/// index is given, each is in range, and the two differ.
+pub fn timestampWritesProblem(dev: *const Device, tw: *const c.WGPUPassTimestampWrites) ?events.Message {
+    const handle = tw.querySet orelse return .init("the timestamp writes name no query set");
+    const set: *const QuerySet = object.cast(QuerySet, handle, "wgpuCommandEncoderBeginRenderPass");
+    if (set.stateProblem()) |m| return .print("the timestamp writes' query set: {s}", .{m});
+    if (set.device != dev) return .init("the timestamp writes' query set belongs to another device than the encoder");
+    const begin = tw.beginningOfPassWriteIndex;
+    const end = tw.endOfPassWriteIndex;
+    if (begin == query_mod.undefined_index and end == query_mod.undefined_index) return .init("the timestamp writes give neither a beginning nor an end index");
+    if (begin != query_mod.undefined_index and begin >= set.count) return .print("the beginning index {d} is not below the query set's {d} queries", .{ begin, set.count });
+    if (end != query_mod.undefined_index and end >= set.count) return .print("the end index {d} is not below the query set's {d} queries", .{ end, set.count });
+    if (begin == end) return .print("the beginning and the end index are both {d}", .{begin});
+    return null;
+}
+
 /// Why a render pass descriptor is not allowed, or null. A descriptor with something the port does not do yet is reported as such.
 pub fn renderPassProblem(dev: *const Device, desc: *const c.WGPURenderPassDescriptor) ?events.Message {
-    if (desc.timestampWrites != null) return .init("timestamp writes arrive with slice c5 of the port");
+    if (desc.timestampWrites) |tw| if (timestampWritesProblem(dev, tw)) |m| return m;
     if (desc.colorAttachmentCount == 0 and desc.depthStencilAttachment == null) return .init("a render pass has at least one attachment");
     if (desc.colorAttachmentCount > dev.limits.maxColorAttachments) return .print("{d} color attachments are above maxColorAttachments {d}", .{ desc.colorAttachmentCount, dev.limits.maxColorAttachments });
     var width: u32 = 0;
@@ -332,6 +375,8 @@ pub const CommandEncoder = struct {
     pass_open: bool = false,
     /// What the open pass is (for messages): `render` or `compute`.
     pass_name: []const u8 = "render",
+    /// Which queries of each query set the passes recorded so far write (in the arena), for `resolveQuerySet`.
+    written: std.ArrayList(WrittenQueries) = .empty,
 
     pub const kind: object.Kind = .command_encoder;
 
@@ -465,7 +510,8 @@ pub const CommandEncoder = struct {
         };
         var resolves: usize = 0;
         for (desc.colorAttachments[0..n]) |att| resolves += @intFromBool(att.resolveTarget != null);
-        if (!self.reserve(n + resolves + @intFromBool(desc.depthStencilAttachment != null))) return pass;
+        if (!self.reserve(n + resolves + @intFromBool(desc.depthStencilAttachment != null) + 1)) return pass;
+        const timestamps = self.noteTimestamps(desc.timestampWrites) orelse if (desc.timestampWrites != null) return pass else null;
         var width: u32 = 0;
         var height: u32 = 0;
         var samples: u32 = 1;
@@ -516,7 +562,7 @@ pub const CommandEncoder = struct {
             object.retain(view);
             self.refs.appendAssumeCapacity(.{ .view = view });
         }
-        self.commands.appendAssumeCapacity(.{ .begin_render_pass = .{ .colors = colors, .depth = depth, .width = width, .height = height, .samples = samples } });
+        self.commands.appendAssumeCapacity(.{ .begin_render_pass = .{ .colors = colors, .depth = depth, .width = width, .height = height, .samples = samples, .timestamps = timestamps } });
         self.pass_open = true;
         self.pass_name = "render";
         pass.recording = true;
@@ -528,13 +574,74 @@ pub const CommandEncoder = struct {
         return pass;
     }
 
+    /// Notes that a pass with `tw` writes its queries, keeping the set alive for the command buffer. Null (with the encoder failed)
+    /// when the room is not there; callers pass null writes as null results too, which the caller tells apart by `tw`.
+    fn noteTimestamps(self: *CommandEncoder, tw: ?*const c.WGPUPassTimestampWrites) ?TimestampWrites {
+        const w = tw orelse return null;
+        const set: *QuerySet = object.cast(QuerySet, w.querySet, "wgpuCommandEncoderBeginRenderPass");
+        const bits = self.writtenBits(set) orelse return null;
+        const begin: ?u32 = if (w.beginningOfPassWriteIndex == query_mod.undefined_index) null else w.beginningOfPassWriteIndex;
+        const end: ?u32 = if (w.endOfPassWriteIndex == query_mod.undefined_index) null else w.endOfPassWriteIndex;
+        if (begin) |i| bits[i] = true;
+        if (end) |i| bits[i] = true;
+        object.retain(set);
+        self.refs.appendAssumeCapacity(.{ .query_set = set });
+        return .{ .set = set, .begin = begin, .end = end };
+    }
+
+    /// The written flags of `set` in this encoder (made all false at the first use). Null, with the encoder failed, when out of memory.
+    fn writtenBits(self: *CommandEncoder, set: *QuerySet) ?[]bool {
+        for (self.written.items) |w| if (w.set == set) return w.bits;
+        const a = self.arena.allocator();
+        const bits = a.alloc(bool, set.count) catch {
+            self.stop(.out_of_memory, .init("out of memory"));
+            return null;
+        };
+        @memset(bits, false);
+        self.written.append(a, .{ .set = set, .bits = bits }) catch {
+            self.stop(.out_of_memory, .init("out of memory"));
+            return null;
+        };
+        return bits;
+    }
+
+    /// Why `resolveQuerySet` cannot take these arguments, or null.
+    pub fn resolveProblem(self: *const CommandEncoder, set: *const QuerySet, first: u32, count: u32, dst: *const Buffer, dst_offset: u64) ?events.Message {
+        if (set.stateProblem()) |m| return .init(m);
+        if (dst.stateProblem()) |m| return .print("the destination: {s}", .{m});
+        if (set.device != self.device or dst.device != self.device) return .init("the query set or the buffer belongs to another device than the encoder");
+        if (first > set.count or count > set.count - first) return .print("the queries {d} to {d} are not inside the query set's {d} queries", .{ first, @as(u64, first) + count, set.count });
+        if (!errors.validation) return null;
+        if (dst.usage & c.WGPUBufferUsage_QueryResolve == 0) return .init("the destination buffer lacks the QUERY_RESOLVE usage");
+        if (dst_offset % 256 != 0) return .print("the destination offset {d} is not a multiple of 256", .{dst_offset});
+        const bytes = @as(u64, count) * query_mod.result_bytes;
+        if (dst_offset > dst.size or bytes > dst.size - dst_offset) return .print("the {d} bytes of results at offset {d} run past the destination buffer's {d} bytes", .{ bytes, dst_offset, dst.size });
+        return null;
+    }
+
+    /// `wgpuCommandEncoderResolveQuerySet`: copies the timestamps of the queries `first` to `first + count` into `dst` at `dst_offset`,
+    /// eight bytes each. A query no pass wrote earlier in this encoder reads as zero.
+    pub fn resolveQuerySet(self: *CommandEncoder, set: *QuerySet, first: u32, count: u32, dst: *Buffer, dst_offset: u64) void {
+        if (!self.accepts("wgpuCommandEncoderResolveQuerySet")) return;
+        if (self.resolveProblem(set, first, count, dst, dst_offset)) |m| return self.stop(.validation, m);
+        if (count == 0) return; // valid, and there is nothing to copy
+        if (!self.reserve(2)) return;
+        const bits = self.writtenBits(set) orelse return;
+        const written = self.arena.allocator().dupe(bool, bits[first..][0..count]) catch return self.stop(.out_of_memory, .init("out of memory"));
+        self.commands.appendAssumeCapacity(.{ .resolve_query_set = .{ .set = set, .first = first, .written = written, .dst = dst, .dst_offset = dst_offset } });
+        object.retain(set);
+        object.retain(dst);
+        self.refs.appendAssumeCapacity(.{ .query_set = set });
+        self.refs.appendAssumeCapacity(.{ .buffer = dst });
+    }
+
     /// `wgpuCommandEncoderBeginComputePass`: a pass encoder that records into this encoder until it ends, with the same rules as
     /// `beginRenderPass` for a pass that cannot start.
     pub fn beginComputePass(self: *CommandEncoder, desc: ?*const c.WGPUComputePassDescriptor) Allocator.Error!*ComputePassEncoder {
         const pass = try ComputePassEncoder.create(self);
         if (!self.accepts("wgpuCommandEncoderBeginComputePass")) return pass;
         if (desc) |d| if (d.timestampWrites != null) {
-            self.stop(.validation, .init("timestamp writes arrive with slice c5 of the port"));
+            self.stop(.validation, .init("timestamp writes on compute passes are not supported by the port"));
             return pass;
         };
         if (!self.reserve(0)) return pass;
@@ -565,6 +672,7 @@ pub const CommandEncoder = struct {
         cb.commands = self.commands.items;
         cb.refs = self.refs;
         self.arena = .init(dev.gpa());
+        self.written = .empty;
         self.commands = .empty;
         self.refs = .empty;
         return cb;

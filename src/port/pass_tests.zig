@@ -478,7 +478,7 @@ test "render pass descriptor rules are reported at finish" {
     d.depthStencilAttachment = null;
     const writes: c.WGPUPassTimestampWrites = .{};
     d.timestampWrites = &writes;
-    try t.expectEqualStrings("In wgpuCommandEncoderFinish: timestamp writes arrive with slice c5 of the port", passError(&rig, d));
+    try t.expectEqualStrings("In wgpuCommandEncoderFinish: the timestamp writes name no query set", passError(&rig, d));
     if (errors.validation) {
         try t.expectEqualStrings("In wgpuCommandEncoderFinish: color attachment 1 is the same texture subresource as an earlier attachment", passError(&rig, passDesc(&.{ ok, ok })));
         const not_attachment = simple(&rig, 4, 4, rgba8, copy_src);

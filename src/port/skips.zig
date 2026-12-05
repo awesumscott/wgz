@@ -96,11 +96,7 @@ pub fn diedWith(stderr: []const u8, msg: []const u8) bool {
 pub const entries: []const Entry = &.{
     .{ .name = "gpu_tests.test.compute: write an r32float storage texture", .reason = slice_c4 },
     .{ .name = "gpu_tests.test.compute: write an r8unorm storage texture (needs texture-formats-tier1)", .reason = slice_c4 },
-    .{ .name = "gpu_tests.test.gpu timer: per-pass intervals arrive nonzero and plausible a frame or two late", .reason = slice_c5 },
-    .{ .name = "gpu_tests.test.gpu timer: a busy ring skips timing instead of stalling, and slots recycle", .reason = slice_c5 },
-    .{ .name = "gpu_tests.test.gpu timer: a frame that records no interval frees its slot and stays untimed", .reason = slice_c5 },
     .{ .name = "acid_tests.test.acid scenes match the references on this target", .reason = slice_c4 },
-    .{ .name = "fault_tests.test.fault: GpuTimer.init fails at every creation without keeping anything, and then succeeds", .reason = slice_c5 },
     .{ .name = "acid_tests.test.acid scenes match the references on Vulkan (Windows only; the default there is D3D12)", .reason = slice_c4 },
     .{ .name = "spirv_exec_tests.test.an r32float storage texture written by the emitted SPIR-V matches the one its WGSL writes", .reason = slice_c4 },
 };
@@ -108,7 +104,6 @@ pub const entries: []const Entry = &.{
 /// The slice of `docs/design/vulkan-backend.md` that clears each entry. Shader modules, bind groups, compute, render pipelines and
 /// draws, depth, stencil and MSAA exist, so what a test waits for is its own slice (textures in shaders are c4's, queries c5's).
 const slice_c4 = "slice c4: sampling, storage textures, formats and acid";
-const slice_c5 = "slice c5: query sets and timestamps";
 
 test "find returns the entry of a listed name only" {
     const list = [_]Entry{ .{ .name = "a", .reason = "r1" }, .{ .name = "b", .reason = "r2" } };

@@ -18,22 +18,7 @@ Standing category: build-side scripts, checks and dev steps that serve wgz's own
 </details>
 
 
-- [s] `01M8XE203` Bump translate_c to the zig-0.17.x head (2.0.2, cfac21f3; wgz pins 02ff0c52) #tooling
-
-  <details><summary>wgz pins translate_c's zig-0.17.x branch at 02ff0c52; the branch head…</summary>
-
-  wgz pins translate_c's zig-0.17.x branch at 02ff0c52; the branch head is now cfac21f3 (2.0.2, 2026-10-15). It builds and passes on Zig 0.17.1 as is. Review the upstream changes between the two commits, update the url/hash in build.zig.zon, and run the full gate (test, check-style, test-windows, port mode, coverage).
-
-  </details>
-
-- [s] `01M8XV9CY` Flaky under load: gpu timer test 'per-pass intervals arrive nonzero and plausible a frame or two late' fails TestUnexpectedResult under kcov #tooling
-
-  <details><summary>Seen 2026-12-03, three coverage --update runs on main (after the…</summary>
-
-  Seen 2026-12-03, three coverage --update runs on main (after the emitter 4/5 + Vulkan e merges) while two agent lanes ran their own gates; the same test exe passed directly and under kcov alone. src/gpu_tests.zig:358 on wgpu-native/lavapipe. Suspects: timedFrame returns false when the timer ring is still busy (the GPU is the CPU and is starved), or a pass exceeds the 1 s plausibility bound. Make each expect say which (and with what values), find the load-dependent assumption, and fix the test or GpuTimer so the result does not depend on machine load. Repro idea: run the test under kcov with stress-ng or a parallel zig build.
-
-  </details>
-
+*(no open members under this arc)*
 
 ## A2 support  (01M647Q7Y)
 
@@ -50,18 +35,6 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
 </details>
 
-
-- [ ] `01M6SAAWM` (seq 4) SPIR-V emitter and build step: consumers' embedded WGSL becomes SPIR-V blobs at build time; runtime WGSL is a build error in a port build (docs/design/zig-webgpu-port.md#Shaders: compiled at build time) (docs/design/spirv-emitter.md)
-
-  <details><summary>wgz exposes a build helper a consumer calls on its .wgsl files; in a…</summary>
-
-  wgz exposes a build helper a consumer calls on its .wgsl files; in a port build it yields SPIR-V modules to embed, on web it passes the WGSL through unchanged, so the consumer writes one shader and one call. createShaderModule with WGSL text fails to compile in a port build (no silent compiler fallback). The output is checked with spirv-val in tests.
-
-  2026-11-06, from the WGSL inventory: A2 composes its shaders at comptime with ++ and comptimePrint (a shared prelude, spliced fragments, constants such as TEAR_K), and acid.zig substitutes NEAR_Z the same way, so a helper that only takes .wgsl files does not cover them; gpu_tests.zig's storage-texture test formats WGSL at runtime and needs another route in a port build. spirv-val is not installed; the tests need it fetched or built. Builds on slice 10's IR (01M6SBJER), not the whole front end.
-
-  2026-11-07: designed in docs/design/spirv-emitter.md, split into emitter slices 1-7; done when they are.
-
-  </details>
 
 - [s] `01M6SAB01` (seq 6) Vulkan slice b: shader modules from SPIR-V, bind groups and layouts, compute (docs/design/zig-webgpu-port.md#Backends) (docs/design/vulkan-backend.md)
 
@@ -119,7 +92,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M6SD3FM` (seq 11) Vulkan slice c5: query sets and timestamps (docs/design/vulkan-backend.md)
+- [s] `01M6SD3FM` (seq 11) Vulkan slice c5: query sets and timestamps (docs/design/vulkan-backend.md)
 
   Slice c5 of docs/design/vulkan-backend.md.
 
@@ -136,22 +109,6 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
   <details><summary>MSL on the device puts a compiler back in the runtime path; a metallib…</summary>
 
   MSL on the device puts a compiler back in the runtime path; a metallib needs a Mac in the build. No consumer targets Apple today, so this waits for one.
-
-  </details>
-
-- [s] `01M6VW9FS` (seq 44) Emitter slice 4: structured control flow (selection and loop merges, OpUnreachable, discard as demote) (docs/design/spirv-emitter.md#Slices)
-
-  Slice 4 of docs/design/spirv-emitter.md.
-
-- [s] `01M6VW9FT` (seq 45) Emitter slice 5: textures (image types, format table, texture ops, capabilities) (docs/design/spirv-emitter.md#Slices)
-
-  Slice 5 of docs/design/spirv-emitter.md.
-
-- [s] `01M6VW9K9` (seq 47) Emitter slice 7: SPIR-V format — reflection, shader_abi.zig, wgsl_compile step, createShaderModule SPIR-V branch, -Dshader-format=spirv, spirv-native-test (docs/design/spirv-emitter.md#Slices)
-
-  <details><summary>Slice 7 of docs/design/spirv-emitter.md. Unblocks Vulkan slice b and…</summary>
-
-  Slice 7 of docs/design/spirv-emitter.md. Unblocks Vulkan slice b and removes c4's need for a runtime-WGSL route.
 
   </details>
 
@@ -220,30 +177,6 @@ Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled in prism 
   2026-12-05: design written, docs/design/macos-window.md (Objective-C runtime from Zig with no .m and no SDK, AppKit main-thread rule, one-thread frame loop for FrameLoop.run on the main thread, the CAMetalLayer passed as the layer to both implementations, NSTextInputClient, testing split off-Mac / on-Mac / hands-on). Slices M1-M7 (01M93Y6BV, 01M93Y6BX, 01M93Y6BY, 01M93Y6BZ, 01M93Y6C0, 01M93Y6C2, 01M93Y6C3) each need this task, as the Linux X/W slices need 01M8R44HM. Three owner questions are at the end of the design.
 
   2026-12-05 owner rulings: macOS always delivers preedit (as Wayland); which Macs and the port's suites on a Mac are held until the owner has a Mac.
-
-  </details>
-
-- [s] `01M91FTK2` Linux: a public X11 test rig export (XTEST input, GetImage capture, SetInputFocus, WM_DELETE_WINDOW) for dependents' window tests #prism
-
-  <details><summary>prism's desktop-verify-x11 (prism 07a4ed0, src/backends/desktop_verify.z…</summary>
-
-  prism's desktop-verify-x11 (prism 07a4ed0, src/backends/desktop_verify.zig) reaches wgz's X connection type through @TypeOf(ChildWindow.conn) to send XTEST events and GetImage, since wgz exports no test rig. A wgz.linux.testing (or x11) export of what wgz's own Linux window tests use would let prism drop that. Low priority: prism works today.
-
-  </details>
-
-- [s] `01M91GBCK` src/linux/xvfb.zig: start Xvfb with -terminate and hold a connection, so a panicked test leaves no server behind #linux
-
-  <details><summary>From prism's review (prism fdb7688 fixed the same in its…</summary>
-
-  From prism's review (prism fdb7688 fixed the same in its desktop_verify.zig). wgz's xvfb.zig uses -noreset and kills the server only in a defer, so a test that panics leaves Xvfb running. -terminate makes the server exit when its last client goes; it needs one connection held from start to stop.
-
-  </details>
-
-- [s] `01M93N4VD` src/linux/xvfb.zig: choose the display number itself (skip any n with /tmp/.X&lt;n>-lock or /tmp/.X11-unix/X&lt;n>), not -displayfd #linux
-
-  <details><summary>From prism (e6ae826 fixed the same in its desktop_verify.zig). Under…</summary>
-
-  From prism (e6ae826 fixed the same in its desktop_verify.zig). Under WSLg, display :0 has the socket /tmp/.X11-unix/X0 but no /tmp/.X0-lock, so Xvfb -displayfd takes 0 on the abstract socket; clients try the abstract socket first, so while a test runs every X app the user starts with DISPLAY=:0 lands in the test's Xvfb (seen: a user's window vanished into it). xvfb.zig line ~40 uses -displayfd with -noreset.
 
   </details>
 

@@ -44,6 +44,8 @@ pub const Description = struct {
     driver_info: [256]u8 = @splat(0),
     /// The first queue family with graphics and compute, if any.
     queue_family: ?u32 = 0,
+    /// `timestampValidBits` of that family: how many low bits of a timestamp mean something (0: it writes none).
+    timestamp_valid_bits: u32 = 64,
     features: Features = .{
         .independent_blend = true,
         .fragment_stores_and_atomics = true,
@@ -128,6 +130,7 @@ pub fn describe(gpa: Allocator, fns: *const vk.InstanceFns, physical: vc.VkPhysi
     d.queue_family = for (families[0..family_count], 0..) |f, i| {
         if (f.queueFlags & wanted == wanted) break @as(u32, @intCast(i));
     } else null;
+    d.timestamp_valid_bits = if (d.queue_family) |q| families[q].timestampValidBits else 0;
 
     var ext_count: u32 = 0;
     try vk.call(fns.vkEnumerateDeviceExtensionProperties, .{ physical, null, &ext_count, null });
@@ -274,11 +277,13 @@ pub fn featureFromName(n: c.WGPUFeatureName) ?Feature {
     return std.enums.fromInt(Feature, n);
 }
 
-/// What `d` reports: a feature when the Vulkan device supports it and the slice that implements it has landed. Slice c3 added
-/// `depth32float_stencil8`; c4 adds the float32 and bgra8 ones and c5 `timestamp_query`. `texture_formats_tier1` and `tier2` are
-/// never reported (wgpu-native reports neither on Vulkan), and neither are the features the front end lacks.
+/// What `d` reports: a feature when the Vulkan device supports it and the slice that implements it has landed: `timestamp_query`
+/// (c5: the device writes timestamps from graphics and compute, its queue family has valid bits, and `timestampPeriod` is above 0)
+/// and `depth32float_stencil8` (c3); c4 adds the float32 and bgra8 ones. `texture_formats_tier1` and `tier2` are never reported
+/// (wgpu-native reports neither on Vulkan), and neither are the features the front end lacks.
 pub fn featuresFor(d: *const Description) FeatureSet {
     var set: FeatureSet = .empty;
+    if (d.limits.timestampComputeAndGraphics != 0 and d.timestamp_valid_bits != 0 and d.limits.timestampPeriod > 0) set.insert(.timestamp_query);
     if (format.depth32Stencil8Supported(&d.format_props)) set.insert(.depth32float_stencil8);
     return set;
 }

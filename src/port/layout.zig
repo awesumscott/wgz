@@ -273,9 +273,8 @@ pub fn deriveAuto(arena: Allocator, uses: []const StageUse, max_bind_groups: u32
             if (have.binding == r.binding) break have;
         } else null;
         if (existing) |have| {
-            if (!sameResource(have.kind, want.kind)) return .{ .bad = .print("binding {d} of group {d} is used as different kinds of resource by the stages", .{ r.binding, r.group }) };
+            have.kind = merged(have.kind, want.kind) orelse return .{ .bad = .print("binding {d} of group {d} is used as different kinds of resource by the stages", .{ r.binding, r.group }) };
             have.visibility |= u.stage;
-            if (have.kind == .buffer) have.kind.buffer.min_size = @max(have.kind.buffer.min_size, want.kind.buffer.min_size);
         } else try list.append(arena, want);
     };
     const groups = try arena.alloc([]const Entry, count);
@@ -286,10 +285,41 @@ pub fn deriveAuto(arena: Allocator, uses: []const StageUse, max_bind_groups: u32
     return .{ .groups = groups };
 }
 
-/// Whether two stages' uses of one binding are the same kind of resource (buffers may differ in minimum size).
-fn sameResource(a: Binding, b: Binding) bool {
-    if (a == .buffer and b == .buffer) return a.buffer.kind == b.buffer.kind;
-    return std.meta.eql(a, b);
+/// One binding as two stages use it, merged as WebGPU's default pipeline layout does, or null when they conflict: buffers take
+/// the larger minimum size, `float` and `unfilterable-float` textures become `float`, and a write-only storage texture meeting a
+/// read-write one becomes read-write (read-only meets only read-only).
+fn merged(a: Binding, b: Binding) ?Binding {
+    const float = c.WGPUTextureSampleType_Float;
+    const unfilterable = c.WGPUTextureSampleType_UnfilterableFloat;
+    if (a == .buffer and b == .buffer) {
+        if (a.buffer.kind != b.buffer.kind) return null;
+        var out = a;
+        out.buffer.min_size = @max(a.buffer.min_size, b.buffer.min_size);
+        return out;
+    }
+    if (a == .texture and b == .texture) {
+        const ta = a.texture;
+        const tb = b.texture;
+        if (ta.dimension != tb.dimension or ta.multisampled != tb.multisampled) return null;
+        if (ta.sample_type == tb.sample_type) return a;
+        const floats = (ta.sample_type == float or ta.sample_type == unfilterable) and (tb.sample_type == float or tb.sample_type == unfilterable);
+        if (!floats) return null;
+        var out = a;
+        out.texture.sample_type = float;
+        return out;
+    }
+    if (a == .storage_texture and b == .storage_texture) {
+        const sa = a.storage_texture;
+        const sb = b.storage_texture;
+        if (sa.format != sb.format or sa.dimension != sb.dimension) return null;
+        if (sa.access == sb.access) return a;
+        const read_only = c.WGPUStorageTextureAccess_ReadOnly;
+        if (sa.access == read_only or sb.access == read_only) return null;
+        var out = a;
+        out.storage_texture.access = c.WGPUStorageTextureAccess_ReadWrite;
+        return out;
+    }
+    return if (std.meta.eql(a, b)) a else null;
 }
 
 /// Why the layout `groups` cannot serve resource `r` of an entry point of stage `stage`, or null: the binding must be there, visible
@@ -309,9 +339,12 @@ pub fn resourceProblem(groups: []const []const Entry, stage: u64, r: *const abi.
     return null;
 }
 
-/// Whether a texture layout entry of sample type `have` serves a shader texture of `want` (`f32` sampling takes both float types).
+/// Whether a texture layout entry of sample type `have` serves a shader texture of `want`: an `f32` texture (reflected `float` when
+/// sampled, `unfilterable-float` when only loaded) takes both float types.
 fn textureFits(have: c.WGPUTextureSampleType, want: c.WGPUTextureSampleType) bool {
-    if (want == c.WGPUTextureSampleType_Float) return have == c.WGPUTextureSampleType_Float or have == c.WGPUTextureSampleType_UnfilterableFloat;
+    const float = c.WGPUTextureSampleType_Float;
+    const unfilterable = c.WGPUTextureSampleType_UnfilterableFloat;
+    if (want == float or want == unfilterable) return have == float or have == unfilterable;
     return have == want;
 }
 
@@ -807,4 +840,64 @@ test "samplers, textures and storage textures are matched by their shader declar
     try testing.expect(resourceProblem(&.{&st}, compute_stage, &sr) == null);
     st[0].kind.storage_texture.format = c.WGPUTextureFormat_R32Uint;
     try testing.expect(resourceProblem(&.{&st}, compute_stage, &sr) != null);
+}
+
+test "an f32 texture the shader only loads fits either float layout, and an auto layout merges the stages' float types" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var loaded = resource(0, 0, .sampled_texture);
+    loaded.sample_type = c.WGPUTextureSampleType_UnfilterableFloat;
+    loaded.view_dimension = c.WGPUTextureViewDimension_2D;
+    var tex = [_]Entry{entryOfResource(&loaded, fragment_stage)};
+    for ([_]c.WGPUTextureSampleType{ c.WGPUTextureSampleType_Float, c.WGPUTextureSampleType_UnfilterableFloat }) |have| {
+        tex[0].kind.texture.sample_type = have;
+        try testing.expect(resourceProblem(&.{&tex}, fragment_stage, &loaded) == null);
+    }
+    var sampled = loaded;
+    sampled.sample_type = c.WGPUTextureSampleType_Float;
+    // WebGPU's default layout: differing float types of one binding become `float`.
+    const d = (try deriveAuto(arena.allocator(), &.{
+        .{ .stage = vertex_stage, .resources = &.{loaded} },
+        .{ .stage = fragment_stage, .resources = &.{sampled} },
+    }, 4)).groups;
+    try testing.expect(d[0][0].kind.texture.sample_type == c.WGPUTextureSampleType_Float);
+    try testing.expectEqual(vertex_stage | fragment_stage, d[0][0].visibility);
+    const alone = (try deriveAuto(arena.allocator(), &.{.{ .stage = compute_stage, .resources = &.{loaded} }}, 4)).groups;
+    try testing.expect(alone[0][0].kind.texture.sample_type == c.WGPUTextureSampleType_UnfilterableFloat);
+    var sint = loaded;
+    sint.sample_type = c.WGPUTextureSampleType_Sint;
+    try testing.expect(try deriveAuto(arena.allocator(), &.{
+        .{ .stage = vertex_stage, .resources = &.{loaded} },
+        .{ .stage = fragment_stage, .resources = &.{sint} },
+    }, 4) == .bad);
+}
+
+test "an auto layout makes a storage texture written by one stage and read-written by another read-write, and refuses read-only with another access" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var w = resource(0, 0, .storage_texture);
+    w.storage_format = c.WGPUTextureFormat_R32Float;
+    w.storage_access = c.WGPUStorageTextureAccess_WriteOnly;
+    w.view_dimension = c.WGPUTextureViewDimension_2D;
+    var rw = w;
+    rw.storage_access = c.WGPUStorageTextureAccess_ReadWrite;
+    var ro = w;
+    ro.storage_access = c.WGPUStorageTextureAccess_ReadOnly;
+    for ([2][2]abi.WgzResource{ .{ w, rw }, .{ rw, w } }) |pair| {
+        const d = (try deriveAuto(arena.allocator(), &.{
+            .{ .stage = vertex_stage, .resources = &.{pair[0]} },
+            .{ .stage = fragment_stage, .resources = &.{pair[1]} },
+        }, 4)).groups;
+        try testing.expect(d[0][0].kind.storage_texture.access == c.WGPUStorageTextureAccess_ReadWrite);
+    }
+    for ([_]abi.WgzResource{ w, rw }) |other| try testing.expect(try deriveAuto(arena.allocator(), &.{
+        .{ .stage = vertex_stage, .resources = &.{ro} },
+        .{ .stage = fragment_stage, .resources = &.{other} },
+    }, 4) == .bad);
+    var other_format = w;
+    other_format.storage_format = c.WGPUTextureFormat_R32Uint;
+    try testing.expect(try deriveAuto(arena.allocator(), &.{
+        .{ .stage = vertex_stage, .resources = &.{w} },
+        .{ .stage = fragment_stage, .resources = &.{other_format} },
+    }, 4) == .bad);
 }

@@ -40,6 +40,7 @@ const BindGroup = bind_group_mod.BindGroup;
 const ComputePipeline = pipeline_mod.ComputePipeline;
 const RenderPipeline = render_pipeline_mod.RenderPipeline;
 const Sampler = sampler_mod.Sampler;
+const QuerySet = @import("query.zig").QuerySet;
 const Instance = instance_mod.Instance;
 const Adapter = adapter_mod.Adapter;
 const Device = device_mod.Device;
@@ -98,6 +99,8 @@ test {
     _ = @import("pipeline.zig");
     _ = @import("render_pipeline.zig");
     _ = @import("sampler.zig");
+    _ = @import("query.zig");
+    _ = @import("query_tests.zig");
     _ = @import("compute_tests.zig");
     _ = @import("render_tests.zig");
     _ = @import("depth_tests.zig");
@@ -275,9 +278,11 @@ pub export fn wgpuCommandEncoderRelease(encoder: ?*c.struct_WGPUCommandEncoderIm
     object.release(object.cast(CommandEncoder, encoder, "wgpuCommandEncoderRelease"));
 }
 
-/// Stub: panics.
-pub export fn wgpuCommandEncoderResolveQuerySet(_: ?*c.struct_WGPUCommandEncoderImpl, _: ?*c.struct_WGPUQuerySetImpl, _: u32, _: u32, _: ?*c.struct_WGPUBufferImpl, _: u64) callconv(.c) void {
-    notImplemented("wgpuCommandEncoderResolveQuerySet");
+/// Records the copy of `query_count` timestamps from `first_query` of the set into the buffer at `destination_offset`, eight bytes
+/// each; the queries nothing wrote earlier in the command buffer read as zero.
+pub export fn wgpuCommandEncoderResolveQuerySet(encoder: ?*c.struct_WGPUCommandEncoderImpl, query_set: ?*c.struct_WGPUQuerySetImpl, first_query: u32, query_count: u32, destination: ?*c.struct_WGPUBufferImpl, destination_offset: u64) callconv(.c) void {
+    const e = object.cast(CommandEncoder, encoder, "wgpuCommandEncoderResolveQuerySet");
+    e.resolveQuerySet(object.cast(QuerySet, query_set, "wgpuCommandEncoderResolveQuerySet"), first_query, query_count, object.cast(Buffer, destination, "wgpuCommandEncoderResolveQuerySet"), destination_offset);
 }
 
 /// Records a dispatch of `x` by `y` by `z` workgroups with the pipeline and bind groups set so far.
@@ -361,9 +366,10 @@ pub export fn wgpuDeviceCreatePipelineLayout(device: ?*c.struct_WGPUDeviceImpl, 
     return object.handleOf(?*c.struct_WGPUPipelineLayoutImpl, l);
 }
 
-/// Stub: panics.
-pub export fn wgpuDeviceCreateQuerySet(_: ?*c.struct_WGPUDeviceImpl, _: [*c]const c.struct_WGPUQuerySetDescriptor) callconv(.c) ?*c.struct_WGPUQuerySetImpl {
-    notImplemented("wgpuDeviceCreateQuerySet");
+/// Creates a timestamp query set: valid, or invalid after an error that says why.
+pub export fn wgpuDeviceCreateQuerySet(device: ?*c.struct_WGPUDeviceImpl, descriptor: [*c]const c.struct_WGPUQuerySetDescriptor) callconv(.c) ?*c.struct_WGPUQuerySetImpl {
+    const q = QuerySet.create(object.cast(Device, device, "wgpuDeviceCreateQuerySet"), descriptor) catch return null;
+    return object.handleOf(?*c.struct_WGPUQuerySetImpl, q);
 }
 
 /// Creates a render pipeline: valid, or invalid after an error that says why.
@@ -449,19 +455,19 @@ pub export fn wgpuPipelineLayoutRelease(layout: ?*c.struct_WGPUPipelineLayoutImp
     object.release(object.cast(PipelineLayout, layout, "wgpuPipelineLayoutRelease"));
 }
 
-/// Stub: panics.
-pub export fn wgpuQuerySetDestroy(_: ?*c.struct_WGPUQuerySetImpl) callconv(.c) void {
-    notImplemented("wgpuQuerySetDestroy");
+/// Marks the set destroyed; its pool is freed once the GPU is done with it.
+pub export fn wgpuQuerySetDestroy(query_set: ?*c.struct_WGPUQuerySetImpl) callconv(.c) void {
+    object.cast(QuerySet, query_set, "wgpuQuerySetDestroy").destroyNow();
 }
 
-/// Stub: panics.
-pub export fn wgpuQuerySetGetCount(_: ?*c.struct_WGPUQuerySetImpl) callconv(.c) u32 {
-    notImplemented("wgpuQuerySetGetCount");
+/// The number of queries the set was made with.
+pub export fn wgpuQuerySetGetCount(query_set: ?*c.struct_WGPUQuerySetImpl) callconv(.c) u32 {
+    return object.cast(QuerySet, query_set, "wgpuQuerySetGetCount").count;
 }
 
-/// Stub: panics.
-pub export fn wgpuQuerySetRelease(_: ?*c.struct_WGPUQuerySetImpl) callconv(.c) void {
-    notImplemented("wgpuQuerySetRelease");
+/// Drops a reference to the set.
+pub export fn wgpuQuerySetRelease(query_set: ?*c.struct_WGPUQuerySetImpl) callconv(.c) void {
+    object.release(object.cast(QuerySet, query_set, "wgpuQuerySetRelease"));
 }
 
 /// Nanoseconds per timestamp tick.

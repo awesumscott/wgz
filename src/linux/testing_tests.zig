@@ -21,13 +21,19 @@ fn alive(pid: i32) bool {
     return close + 2 < n and buf[close + 2] != 'Z';
 }
 
-/// Waits up to 10 s for `pid` to end.
+/// Waits for `pid` to end, woken by its exit (a pidfd), at most 60 s.
 fn endsSoon(pid: i32) bool {
-    for (0..200) |_| {
-        if (!alive(pid)) return true;
-        _ = linux.nanosleep(&.{ .sec = 0, .nsec = 50_000_000 }, null);
+    const rc = linux.pidfd_open(pid, 0);
+    if (linux.errno(rc) == .SRCH) return true; // already gone and reaped
+    if (linux.errno(rc) != .SUCCESS) return false;
+    const fd: i32 = @intCast(rc);
+    defer _ = linux.close(fd);
+    var pfd = [_]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
+    while (true) {
+        const n = linux.poll(&pfd, 1, 60_000);
+        if (linux.errno(n) == .INTR) continue;
+        return linux.errno(n) == .SUCCESS and n == 1 and !alive(pid);
     }
-    return false;
 }
 
 test "xvfb: the server ends when its held connection closes, with no other client" {
@@ -92,6 +98,20 @@ test "xvfb: the display number skips a lock file, a socket file and a bound abst
     try T.expect(xvfb.first_display >= 90);
 }
 
+test "xvfb: a lock file naming a process that is gone does not hold its number, as Xvfb itself takes it over" {
+    const io = T.io;
+    var tmp = T.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+    try tmp.dir.createDir(io, ".X11-unix", .default_dir);
+    var live: [16]u8 = undefined;
+    try tmp.dir.writeFile(io, .{ .sub_path = ".X0-lock", .data = try std.fmt.bufPrint(&live, "{d:>10}\n", .{linux.getpid()}) });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".X1-lock", .data = "garbage\n" }); // unreadable: still taken
+    try tmp.dir.writeFile(io, .{ .sub_path = ".X2-lock", .data = "2147483646\n" }); // above any pid_max: gone
+    try T.expectEqual(@as(?u16, 2), xvfb.pickDisplay(dir, "", 0));
+}
+
 test "xvfb: the held connection's cookie is the first MIT-MAGIC-COOKIE-1 record, and none when there is none" {
     const io = T.io;
     var tmp = T.tmpDir(.{});
@@ -139,4 +159,11 @@ test "rig: pixels of a window, its geometry and its atoms read back" {
     try T.expectEqual(@as(usize, 8 * 4 * 4), px.len);
     try T.expectEqualSlices(u8, &.{ 0x99, 0x66, 0x33 }, px[0..3]);
     try T.expectEqual(try rig.atom("WM_PROTOCOLS"), try rig.atom("WM_PROTOCOLS"));
+}
+
+test "rig: setxkbmap refuses more arguments than it has room for" {
+    const rig = try xt.Rig.start(.{});
+    defer rig.stop();
+    const many: [6][]const u8 = @splat("-v");
+    try T.expectError(error.TooManyArguments, rig.setxkbmap(&many));
 }

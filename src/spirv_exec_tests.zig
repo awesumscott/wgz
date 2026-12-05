@@ -396,6 +396,7 @@ fn abiReflection(a: Allocator, r: wgsl.spirv.reflect.Reflection) Allocator.Error
             .sample_type = switch (res.sample_type) {
                 .none => c.WGPUTextureSampleType_BindingNotUsed,
                 .float => c.WGPUTextureSampleType_Float,
+                .unfilterable_float => c.WGPUTextureSampleType_UnfilterableFloat,
                 .sint => c.WGPUTextureSampleType_Sint,
                 .uint => c.WGPUTextureSampleType_Uint,
             },

@@ -35,15 +35,15 @@ fn exists(path: []const u8) bool {
     return linux.errno(linux.access(&z, linux.F_OK)) == .SUCCESS;
 }
 
-/// The first display number from `start` that no X server of anyone else's is (or was) on: neither `<tmp>/.X<n>-lock` nor
-/// `<tmp>/.X11-unix/X<n>` exists, and the abstract socket `@/tmp/.X11-unix/X<n>` is not in `net_unix` (the text of
-/// `/proc/net/unix`). Null when none of 200 numbers is free.
+/// The first display number from `start` that no X server of anyone else's is on: `<tmp>/.X<n>-lock` is absent or names a
+/// process that is gone (Xvfb takes such a lock over), `<tmp>/.X11-unix/X<n>` does not exist, and the abstract socket
+/// `@/tmp/.X11-unix/X<n>` is not in `net_unix` (the text of `/proc/net/unix`). Null when none of 200 numbers is free.
 pub fn pickDisplay(tmp: []const u8, net_unix: []const u8, start: u16) ?u16 {
     var n: u32 = start;
     while (n < @as(u32, start) + 200 and n <= std.math.maxInt(u16)) : (n += 1) {
         var buf: [std.fs.max_path_bytes]u8 = undefined;
         const lock = std.fmt.bufPrint(&buf, "{s}/.X{d}-lock", .{ tmp, n }) catch return null;
-        if (exists(lock)) continue;
+        if (lockHeld(lock)) continue;
         const sock = std.fmt.bufPrint(&buf, "{s}/.X11-unix/X{d}", .{ tmp, n }) catch return null;
         if (exists(sock)) continue;
         const abstract = std.fmt.bufPrint(&buf, "@/tmp/.X11-unix/X{d}", .{n}) catch return null;
@@ -64,13 +64,12 @@ fn abstractBound(net_unix: []const u8, name: []const u8) bool {
     return false;
 }
 
-/// The text of `/proc/net/unix` (up to 1 MiB; empty when unreadable).
-fn readNetUnix(alloc: std.mem.Allocator) []const u8 {
+/// The text of `/proc/net/unix`, read into `buf` (as much as fits; empty when unreadable).
+fn readNetUnix(buf: []u8) []const u8 {
     const rc = linux.open("/proc/net/unix", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
     if (linux.errno(rc) != .SUCCESS) return "";
     const fd: i32 = @intCast(rc);
     defer _ = linux.close(fd);
-    const buf = alloc.alloc(u8, 1 << 20) catch return "";
     var len: usize = 0;
     while (len < buf.len) {
         const got = linux.read(fd, buf[len..].ptr, buf.len - len);
@@ -80,11 +79,27 @@ fn readNetUnix(alloc: std.mem.Allocator) []const u8 {
     return buf[0..len];
 }
 
+/// Whether the lock file at `path` holds its display: it exists and does not name a process that is gone (an unreadable or
+/// half-written one holds it).
+fn lockHeld(path: []const u8) bool {
+    if (!exists(path)) return false;
+    const pid = readPid(path) orelse return true;
+    return linux.errno(linux.kill(pid, @fromBackingInt(@intCast(0)))) != .SRCH;
+}
+
 /// The process id in the lock file of display `n`, or null.
 fn lockPid(n: u16) ?i32 {
-    var path: [40:0]u8 = undefined;
-    _ = std.fmt.bufPrintSentinel(&path, "/tmp/.X{d}-lock", .{n}, 0) catch return null;
-    const rc = linux.open(&path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    var path: [40]u8 = undefined;
+    return readPid(std.fmt.bufPrint(&path, "/tmp/.X{d}-lock", .{n}) catch return null);
+}
+
+/// The process id written in the lock file at `path`, or null.
+fn readPid(path: []const u8) ?i32 {
+    var z: [std.fs.max_path_bytes:0]u8 = undefined;
+    if (path.len >= z.len) return null;
+    @memcpy(z[0..path.len], path);
+    z[path.len] = 0;
+    const rc = linux.open(&z, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
     if (linux.errno(rc) != .SUCCESS) return null;
     const fd: i32 = @intCast(rc);
     defer _ = linux.close(fd);
@@ -163,12 +178,12 @@ pub const Server = struct {
         const cookie = if (opts.auth_file) |f| firstCookie(f, &cookie_buf) else null;
         var self: Server = .{ .child = undefined, .number = 0 };
         var from: u16 = first_display + @as(u16, @intCast(@mod(linux.getpid(), 100)));
+        const net_buf = try std.heap.page_allocator.alloc(u8, 1 << 20);
+        defer std.heap.page_allocator.free(net_buf);
         var attempt: u32 = 0;
         while (true) : (attempt += 1) {
             if (attempt == 8) return error.XvfbNoDisplay;
-            const net = readNetUnix(std.heap.page_allocator);
-            const number = pickDisplay("/tmp", net, from);
-            if (net.len > 0) std.heap.page_allocator.free(net);
+            const number = pickDisplay("/tmp", readNetUnix(net_buf), from);
             self.number = number orelse return error.XvfbNoDisplay;
             from = self.number +| 1;
             self.name_len = (try std.fmt.bufPrint(&self.name_buf, ":{d}", .{self.number})).len;
