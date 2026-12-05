@@ -2,8 +2,7 @@
 //! stencil reference are set while recording. The pure parts (the vertex format table, blend mapping, and the checks of vertex
 //! inputs, color targets and the stage interface against the shaders' reflection) come first, with their tests; the object follows.
 //!
-//! Depth-stencil state and multisampling are slice c3's, and a null color target needs a pass that has holes in it: all three are
-//! refused with a message that says so.
+//! A null color target needs a pass that has holes in it, and is refused with a message that says so.
 const std = @import("std");
 const c = @import("c");
 const abi = @import("shader_abi");
@@ -312,6 +311,138 @@ pub fn targetsProblem(targets: []const c.WGPUColorTargetState, limits: *const c.
     return null;
 }
 
+// ---------------------------------------------------------------- depth and stencil, multisampling
+
+/// The Vulkan compare operation of `f` (`Undefined` is `Always`), or null for a value that names none.
+pub fn compareOp(f: c.WGPUCompareFunction) ?vc.VkCompareOp {
+    return switch (f) {
+        c.WGPUCompareFunction_Never => vc.VK_COMPARE_OP_NEVER,
+        c.WGPUCompareFunction_Less => vc.VK_COMPARE_OP_LESS,
+        c.WGPUCompareFunction_Equal => vc.VK_COMPARE_OP_EQUAL,
+        c.WGPUCompareFunction_LessEqual => vc.VK_COMPARE_OP_LESS_OR_EQUAL,
+        c.WGPUCompareFunction_Greater => vc.VK_COMPARE_OP_GREATER,
+        c.WGPUCompareFunction_NotEqual => vc.VK_COMPARE_OP_NOT_EQUAL,
+        c.WGPUCompareFunction_GreaterEqual => vc.VK_COMPARE_OP_GREATER_OR_EQUAL,
+        c.WGPUCompareFunction_Always, c.WGPUCompareFunction_Undefined => vc.VK_COMPARE_OP_ALWAYS,
+        else => null,
+    };
+}
+
+/// The Vulkan stencil operation of `op` (`Undefined` is `Keep`), or null for a value that names none.
+pub fn stencilOp(op: c.WGPUStencilOperation) ?vc.VkStencilOp {
+    return switch (op) {
+        c.WGPUStencilOperation_Keep, c.WGPUStencilOperation_Undefined => vc.VK_STENCIL_OP_KEEP,
+        c.WGPUStencilOperation_Zero => vc.VK_STENCIL_OP_ZERO,
+        c.WGPUStencilOperation_Replace => vc.VK_STENCIL_OP_REPLACE,
+        c.WGPUStencilOperation_Invert => vc.VK_STENCIL_OP_INVERT,
+        c.WGPUStencilOperation_IncrementClamp => vc.VK_STENCIL_OP_INCREMENT_AND_CLAMP,
+        c.WGPUStencilOperation_DecrementClamp => vc.VK_STENCIL_OP_DECREMENT_AND_CLAMP,
+        c.WGPUStencilOperation_IncrementWrap => vc.VK_STENCIL_OP_INCREMENT_AND_WRAP,
+        c.WGPUStencilOperation_DecrementWrap => vc.VK_STENCIL_OP_DECREMENT_AND_WRAP,
+        else => null,
+    };
+}
+
+fn isKeep(op: c.WGPUStencilOperation) bool {
+    return op == c.WGPUStencilOperation_Keep or op == c.WGPUStencilOperation_Undefined;
+}
+
+/// Whether the face does nothing to the stencil value (every operation `Keep`).
+fn keepsStencil(f: c.WGPUStencilFaceState) bool {
+    return isKeep(f.failOp) and isKeep(f.depthFailOp) and isKeep(f.passOp);
+}
+
+/// Whether the face is WebGPU's default (compare always, every operation keep), which is all a format without stencil takes.
+fn defaultFace(f: c.WGPUStencilFaceState) bool {
+    return (f.compare == c.WGPUCompareFunction_Always or f.compare == c.WGPUCompareFunction_Undefined) and keepsStencil(f);
+}
+
+/// Which aspects of the depth-stencil attachment a pipeline writes.
+pub const DepthStencilWrites = struct {
+    depth: bool,
+    stencil: bool,
+};
+
+/// What a pipeline with `ds` writes of its attachment: depth when `depthWriteEnabled`, stencil when the write mask is not zero and a
+/// face changes the value. A pass that holds an aspect read-only refuses a pipeline that writes it.
+pub fn depthStencilWrites(ds: *const c.WGPUDepthStencilState, spec: *const format.Spec) DepthStencilWrites {
+    return .{
+        .depth = spec.aspects.depth and ds.depthWriteEnabled == c.WGPUOptionalBool_True,
+        .stencil = spec.aspects.stencil and ds.stencilWriteMask != 0 and !(keepsStencil(ds.stencilFront) and keepsStencil(ds.stencilBack)),
+    };
+}
+
+/// Why `ds` is not a valid depth-stencil state, or null. Values that name nothing are always refused; the rules of WebGPU about
+/// which aspect a format has are validating builds'. `resolved` is the device's version of the format and `topo` the pipeline's
+/// primitive topology.
+pub fn depthStencilProblem(ds: *const c.WGPUDepthStencilState, resolved: format.Resolved, features: adapter_mod.FeatureSet, topo: c.WGPUPrimitiveTopology) ?events.Message {
+    const spec = resolved.spec;
+    if (!spec.isDepthStencil()) return .print("the depth-stencil format {s} has no depth or stencil", .{spec.name});
+    if (spec.feature) |name| {
+        if (adapter_mod.featureFromName(name)) |feature| {
+            if (!features.contains(feature)) return .print("the format {s} needs a feature the device was not created with", .{spec.name});
+        }
+    }
+    if (ds.depthWriteEnabled != c.WGPUOptionalBool_False and ds.depthWriteEnabled != c.WGPUOptionalBool_True and ds.depthWriteEnabled != c.WGPUOptionalBool_Undefined) return .print("depthWriteEnabled {d} names no value", .{ds.depthWriteEnabled});
+    if (compareOp(ds.depthCompare) == null) return .print("the depth compare function {d} is unknown", .{ds.depthCompare});
+    inline for (.{ .{ "front", ds.stencilFront }, .{ "back", ds.stencilBack } }) |named| {
+        const f: c.WGPUStencilFaceState = named[1];
+        if (compareOp(f.compare) == null) return .print("the {s} stencil compare function {d} is unknown", .{ named[0], f.compare });
+        if (stencilOp(f.failOp) == null or stencilOp(f.depthFailOp) == null or stencilOp(f.passOp) == null) return .print("a {s} stencil operation names nothing", .{named[0]});
+    }
+    if (!errors.validation) return null;
+    const writes_depth = ds.depthWriteEnabled == c.WGPUOptionalBool_True;
+    if (spec.aspects.depth) {
+        if (ds.depthWriteEnabled == c.WGPUOptionalBool_Undefined) return .print("the format {s} has depth, so depthWriteEnabled is needed", .{spec.name});
+        const depth_fail_changes = !isKeep(ds.stencilFront.depthFailOp) or !isKeep(ds.stencilBack.depthFailOp);
+        if (ds.depthCompare == c.WGPUCompareFunction_Undefined and (writes_depth or depth_fail_changes)) return .init("the depth compare function is needed when depth is written or a stencil operation follows a depth fail");
+    } else if (writes_depth or (ds.depthCompare != c.WGPUCompareFunction_Undefined and ds.depthCompare != c.WGPUCompareFunction_Always)) {
+        return .print("the format {s} has no depth, so it cannot be written or compared", .{spec.name});
+    }
+    if (!spec.aspects.stencil and !(defaultFace(ds.stencilFront) and defaultFace(ds.stencilBack))) return .print("the format {s} has no stencil, so the stencil faces stay at their defaults", .{spec.name});
+    const not_triangles = topo == c.WGPUPrimitiveTopology_PointList or topo == c.WGPUPrimitiveTopology_LineList or topo == c.WGPUPrimitiveTopology_LineStrip;
+    if (not_triangles and (ds.depthBias != 0 or ds.depthBiasSlopeScale != 0 or ds.depthBiasClamp != 0)) return .init("a depth bias needs a triangle topology");
+    return null;
+}
+
+/// The Vulkan stencil state of a face (the reference is dynamic, so 0 here).
+fn stencilFace(f: c.WGPUStencilFaceState, read_mask: u32, write_mask: u32) vc.VkStencilOpState {
+    return .{
+        .failOp = stencilOp(f.failOp).?,
+        .passOp = stencilOp(f.passOp).?,
+        .depthFailOp = stencilOp(f.depthFailOp).?,
+        .compareOp = compareOp(f.compare).?,
+        .compareMask = read_mask,
+        .writeMask = write_mask,
+        .reference = 0,
+    };
+}
+
+/// The Vulkan depth-stencil state of `ds` (valid): an aspect is tested when the format has it.
+pub fn depthStencilInfo(ds: *const c.WGPUDepthStencilState, spec: *const format.Spec) vc.VkPipelineDepthStencilStateCreateInfo {
+    return .{
+        .sType = vc.VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+        .depthTestEnable = @intFromBool(spec.aspects.depth),
+        .depthWriteEnable = @intFromBool(spec.aspects.depth and ds.depthWriteEnabled == c.WGPUOptionalBool_True),
+        .depthCompareOp = if (spec.aspects.depth) compareOp(ds.depthCompare).? else vc.VK_COMPARE_OP_ALWAYS,
+        .stencilTestEnable = @intFromBool(spec.aspects.stencil),
+        .front = stencilFace(ds.stencilFront, ds.stencilReadMask, ds.stencilWriteMask),
+        .back = stencilFace(ds.stencilBack, ds.stencilReadMask, ds.stencilWriteMask),
+    };
+}
+
+/// Why a pipeline of `count` samples cannot have these color targets and depth-stencil format (`depth`), or null.
+pub fn sampleProblem(count: u32, targets: []const c.WGPUColorTargetState, depth: ?*const format.Spec) ?events.Message {
+    if (count != 1 and count != 4) return .print("the sample count {d} is not 1 or 4", .{count});
+    if (count == 1 or !errors.validation) return null;
+    for (targets, 0..) |t, i| {
+        const spec = format.spec(t.format) orelse continue; // reported by the target check
+        if (!spec.multisample) return .print("color target {d} has the format {s}, which cannot be multisampled", .{ i, spec.name });
+    }
+    if (depth) |spec| if (!spec.multisample) return .print("the depth-stencil format {s} cannot be multisampled", .{spec.name});
+    return null;
+}
+
 /// The Vulkan topology of `t` (`Undefined` is a triangle list), or null for a value that names none.
 pub fn topology(t: c.WGPUPrimitiveTopology) ?vc.VkPrimitiveTopology {
     return switch (t) {
@@ -370,6 +501,10 @@ pub const RenderPipeline = struct {
     color_formats: []const c.WGPUTextureFormat = &.{},
     /// The format indexed draws with a strip topology need, or null.
     strip_index: ?IndexFormat = null,
+    /// The depth-stencil format (null for none), what the pipeline writes of it, and its sample count.
+    depth_format: ?c.WGPUTextureFormat = null,
+    writes: DepthStencilWrites = .{ .depth = false, .stencil = false },
+    samples: u32 = 1,
 
     pub const kind: object.Kind = .render_pipeline;
 
@@ -423,11 +558,9 @@ pub const RenderPipeline = struct {
             if (f.targetCount != 0) targets = f.targets[0..f.targetCount];
         }
 
-        // State the port does not do yet, by slice.
-        if (desc.depthStencil != null) return self.fail("depth-stencil state arrives with slice c3 of the port", .{});
+        // State the port does not do.
         const samples = if (desc.multisample.count == 0) 1 else desc.multisample.count;
-        if (samples != 1) return self.fail("multisampled pipelines arrive with slice c3 of the port", .{});
-        if (desc.multisample.alphaToCoverageEnabled != 0) return self.fail("alpha to coverage needs a multisampled pipeline", .{});
+        if (samples == 1 and desc.multisample.alphaToCoverageEnabled != 0) return self.fail("alpha to coverage needs a multisampled pipeline", .{});
         if (desc.primitive.unclippedDepth != 0) return self.fail("unclipped depth needs the depth-clip-control feature, which the port does not report", .{});
 
         // Primitive state.
@@ -453,8 +586,17 @@ pub const RenderPipeline = struct {
         // Vertex state, color targets and the interface between the stages.
         const buffers: []const c.WGPUVertexBufferLayout = if (desc.vertex.bufferCount != 0) desc.vertex.buffers[0..desc.vertex.bufferCount] else &.{};
         if (vertexLayoutProblem(buffers, &dev.limits)) |m| return self.fail("{s}", .{m.text()});
-        if (desc.fragment == null) return self.fail("a pipeline needs a fragment stage or a depth-stencil state", .{});
+        if (desc.fragment == null and desc.depthStencil == null) return self.fail("a pipeline needs a fragment stage or a depth-stencil state", .{});
         if (targetsProblem(targets, &dev.limits, dev.features, &dev.adapter.desc.format_props)) |m| return self.fail("{s}", .{m.text()});
+        var depth_stencil: ?*const c.WGPUDepthStencilState = null;
+        var depth_resolved: ?format.Resolved = null;
+        if (desc.depthStencil) |ds| {
+            depth_stencil = ds;
+            const resolved = format.resolve(ds.*.format, &dev.adapter.desc.format_props) orelse return self.fail("the depth-stencil format {d} is not supported by this device", .{ds.*.format});
+            if (depthStencilProblem(ds, resolved, dev.features, topo)) |m| return self.fail("{s}", .{m.text()});
+            depth_resolved = resolved;
+        }
+        if (sampleProblem(samples, targets, if (depth_resolved) |r| r.spec else null)) |m| return self.fail("{s}", .{m.text()});
         if (errors.validation) {
             if (vertexInputProblem(vs.inputs, buffers)) |m| return self.fail("{s}", .{m.text()});
             if (fs) |f| {
@@ -495,6 +637,10 @@ pub const RenderPipeline = struct {
             .front_cw = front_cw,
             .cull = cull,
             .sample_mask = desc.multisample.mask,
+            .samples = samples,
+            .alpha_to_coverage = desc.multisample.alphaToCoverageEnabled != 0,
+            .depth_stencil = depth_stencil,
+            .depth_resolved = depth_resolved,
         });
 
         object.retain(vs_module);
@@ -508,6 +654,11 @@ pub const RenderPipeline = struct {
         self.vertex = vertex_layouts;
         self.color_formats = color_formats;
         self.strip_index = strip_index;
+        self.samples = samples;
+        if (depth_stencil) |ds| {
+            self.depth_format = ds.*.format;
+            self.writes = depthStencilWrites(ds, depth_resolved.?.spec);
+        }
     }
 
     /// What `makeVulkan` builds the pipeline from.
@@ -524,6 +675,10 @@ pub const RenderPipeline = struct {
         front_cw: bool,
         cull: vc.VkCullModeFlags,
         sample_mask: u32,
+        samples: u32,
+        alpha_to_coverage: bool,
+        depth_stencil: ?*const c.WGPUDepthStencilState,
+        depth_resolved: ?format.Resolved,
     };
 
     /// Calls `vkCreateGraphicsPipelines` for `src` (valid by now), reporting a failure as the creation's own.
@@ -566,18 +721,25 @@ pub const RenderPipeline = struct {
             .primitiveRestartEnable = @intFromBool(src.restart),
         };
         const viewport: vc.VkPipelineViewportStateCreateInfo = .{ .sType = vc.VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .scissorCount = 1 };
-        const raster: vc.VkPipelineRasterizationStateCreateInfo = .{
+        var raster: vc.VkPipelineRasterizationStateCreateInfo = .{
             .sType = vc.VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
             .polygonMode = vc.VK_POLYGON_MODE_FILL,
             .cullMode = src.cull,
             .frontFace = if (src.front_cw) vc.VK_FRONT_FACE_CLOCKWISE else vc.VK_FRONT_FACE_COUNTER_CLOCKWISE,
             .lineWidth = 1,
         };
+        if (src.depth_stencil) |ds| {
+            raster.depthBiasEnable = @intFromBool(ds.*.depthBias != 0 or ds.*.depthBiasSlopeScale != 0 or ds.*.depthBiasClamp != 0);
+            raster.depthBiasConstantFactor = @floatFromInt(ds.*.depthBias);
+            raster.depthBiasClamp = ds.*.depthBiasClamp;
+            raster.depthBiasSlopeFactor = ds.*.depthBiasSlopeScale;
+        }
         const sample_mask: vc.VkSampleMask = src.sample_mask;
         const multisample: vc.VkPipelineMultisampleStateCreateInfo = .{
             .sType = vc.VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
-            .rasterizationSamples = vc.VK_SAMPLE_COUNT_1_BIT,
+            .rasterizationSamples = if (src.samples == 4) vc.VK_SAMPLE_COUNT_4_BIT else vc.VK_SAMPLE_COUNT_1_BIT,
             .pSampleMask = &sample_mask,
+            .alphaToCoverageEnable = @intFromBool(src.alpha_to_coverage),
         };
 
         const color_formats = try a.alloc(vc.VkFormat, src.targets.len);
@@ -608,11 +770,18 @@ pub const RenderPipeline = struct {
             .dynamicStateCount = dynamic.len,
             .pDynamicStates = &dynamic,
         };
-        const rendering: vc.VkPipelineRenderingCreateInfo = .{
+        var rendering: vc.VkPipelineRenderingCreateInfo = .{
             .sType = vc.VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
             .colorAttachmentCount = @intCast(color_formats.len),
             .pColorAttachmentFormats = color_formats.ptr,
         };
+        var depth_info: vc.VkPipelineDepthStencilStateCreateInfo = undefined;
+        if (src.depth_stencil) |ds| {
+            const r = src.depth_resolved.?;
+            depth_info = depthStencilInfo(ds, r.spec);
+            if (r.spec.aspects.depth) rendering.depthAttachmentFormat = r.vk_format;
+            if (r.spec.aspects.stencil) rendering.stencilAttachmentFormat = r.vk_format;
+        }
         const info: vc.VkGraphicsPipelineCreateInfo = .{
             .sType = vc.VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
             .pNext = &rendering,
@@ -623,6 +792,7 @@ pub const RenderPipeline = struct {
             .pViewportState = &viewport,
             .pRasterizationState = &raster,
             .pMultisampleState = &multisample,
+            .pDepthStencilState = if (src.depth_stencil != null) &depth_info else null,
             .pColorBlendState = &blend_state,
             .pDynamicState = &dynamic_state,
             .layout = src.layout,

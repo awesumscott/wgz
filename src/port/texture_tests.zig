@@ -346,7 +346,7 @@ test "each descriptor rule reports its own message and creates nothing" {
             fn f(d: *c.WGPUTextureDescriptor) void {
                 d.sampleCount = 4;
             }
-        }.f, .message = "multisampled textures arrive with slice c3 of the port" },
+        }.f, .message = "a multisampled texture is a render attachment" },
         .{ .mutate = struct {
             fn f(d: *c.WGPUTextureDescriptor) void {
                 d.size.width = 9000;

@@ -112,6 +112,46 @@ pub const GraphicsRecord = struct {
     attributes: [16]vc.VkVertexInputAttributeDescription = @splat(.{}),
     /// The dynamic states, as a bit per `VkDynamicState` below 32.
     dynamic: u32 = 0,
+    /// The rasterisation samples and alpha to coverage.
+    samples: u32 = 1,
+    alpha_to_coverage: bool = false,
+    /// The dynamic rendering formats of the depth and stencil attachments (`VK_FORMAT_UNDEFINED`, 0, for none).
+    depth_format: vc.VkFormat = 0,
+    stencil_format: vc.VkFormat = 0,
+    /// Whether the pipeline has a depth-stencil state, and what it says.
+    has_depth_state: bool = false,
+    depth_test: bool = false,
+    depth_write: bool = false,
+    depth_compare: vc.VkCompareOp = 0,
+    stencil_test: bool = false,
+    front: vc.VkStencilOpState = .{},
+    back: vc.VkStencilOpState = .{},
+    /// The depth bias: whether it is on, and its constant factor, clamp and slope factor.
+    bias_enable: bool = false,
+    bias_constant: f32 = 0,
+    bias_clamp: f32 = 0,
+    bias_slope: f32 = 0,
+};
+
+/// What the first render passes that executed were begun with, for tests to read (`Seen.pass_log`).
+pub const PassRecord = struct {
+    colors: u32 = 0,
+    /// The sample count the attachments share.
+    samples: u32 = 1,
+    /// How many color attachments resolve, and the mode of the first.
+    resolves: u32 = 0,
+    resolve_mode: vc.VkResolveModeFlagBits = 0,
+    /// Whether the pass has a depth and a stencil attachment, and what each was begun with.
+    depth: bool = false,
+    depth_layout: vc.VkImageLayout = 0,
+    depth_load: vc.VkAttachmentLoadOp = 0,
+    depth_store: vc.VkAttachmentStoreOp = 0,
+    depth_clear: f32 = 0,
+    stencil: bool = false,
+    stencil_layout: vc.VkImageLayout = 0,
+    stencil_load: vc.VkAttachmentLoadOp = 0,
+    stencil_store: vc.VkAttachmentStoreOp = 0,
+    stencil_clear: u32 = 0,
 };
 
 /// A dispatch as the fake GPU runs it.
@@ -246,6 +286,9 @@ pub const Seen = struct {
     passes: u32 = 0,
     pass_clears: u32 = 0,
     discards: u32 = 0,
+    /// The render passes executed (the first sixteen with what they were begun with), and the multisampled attachments resolved.
+    pass_log: [16]PassRecord = @splat(.{}),
+    resolves: u32 = 0,
     /// The last buffer-image copy region recorded: row length, image height, aspect mask and buffer offset.
     last_copy_row_length: u32 = 0,
     last_copy_image_height: u32 = 0,
@@ -383,6 +426,10 @@ pub fn reset(c: Config) void {
     imgs = @splat(.{});
     views = @splat(.{});
     pass_count = 0;
+    pass_active = false;
+    pass_depth = null;
+    pass_stencil = null;
+    pass_samples = 0;
     pool_count = 0;
     sems = @splat(.{});
     surfs = @splat(.{});
@@ -903,6 +950,12 @@ const impl = struct {
             .three_d = three_d,
         };
         if (ci.extent.width == 0 or ci.extent.height == 0 or ci.extent.depth == 0 or ci.mipLevels == 0 or ci.arrayLayers == 0) violate(@src());
+        // The fake models one multisampled count, and Vulkan allows a multisampled image one 2D level and layer, no storage and no cube.
+        if (ci.samples != vc.VK_SAMPLE_COUNT_1_BIT) {
+            _ = bad(ci.samples != vc.VK_SAMPLE_COUNT_4_BIT or three_d or ci.mipLevels != 1 or ci.arrayLayers != 1, @src());
+            _ = bad(ci.usage & vc.VK_IMAGE_USAGE_STORAGE_BIT != 0 or ci.flags & vc.VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT != 0 or ci.imageType != vc.VK_IMAGE_TYPE_2D, @src());
+            _ = bad(ci.usage & (vc.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vc.VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) == 0, @src()); // it is only ever an attachment
+        }
         if (ci.initialLayout != vc.VK_IMAGE_LAYOUT_UNDEFINED or ci.tiling != vc.VK_IMAGE_TILING_OPTIMAL) violate(@src());
         if (three_d and ci.arrayLayers != 1) violate(@src());
         im.bytes = imageBytesTotal(im);
@@ -973,6 +1026,9 @@ const impl = struct {
         const layers = if (r.layerCount == vc.VK_REMAINING_ARRAY_LAYERS) im.layers - r.baseArrayLayer else r.layerCount;
         if (!im.used or r.baseMipLevel + mips > im.mips or r.baseArrayLayer + layers > im.layers or mips == 0 or layers == 0) violate(@src());
         if (ci.format != im.format) violate(@src());
+        // A view shows aspects the image has, and a multisampled image only has 2D views.
+        _ = bad(r.aspectMask == 0 or r.aspectMask & ~formatAspects(im.format) != 0, @src());
+        _ = bad(im.samples != 1 and ci.viewType != vc.VK_IMAGE_VIEW_TYPE_2D, @src());
         views[i] = .{ .used = true, .image = image, .format = ci.format, .base_mip = r.baseMipLevel, .mips = mips, .base_layer = r.baseArrayLayer, .layers = layers, .aspect = r.aspectMask };
         out.* = handle(vc.VkImageView, view_tag + i * 8);
         seen.live_views += 1;
@@ -1026,11 +1082,40 @@ const impl = struct {
         const slot = &cmds[cmdIndex(cmd)];
         if (slot.state != .recording) violate(@src());
         var op: Op = .{ .begin_rendering = .{ .count = @intCast(info.*.colorAttachmentCount), .width = info.*.renderArea.extent.width, .height = info.*.renderArea.extent.height } };
-        if (info.*.layerCount != 1 or info.*.colorAttachmentCount > op.begin_rendering.att.len or info.*.pDepthAttachment != null or info.*.pStencilAttachment != null) violate(@src());
+        if (info.*.layerCount != 1 or info.*.colorAttachmentCount > op.begin_rendering.att.len) violate(@src());
         const n = @min(info.*.colorAttachmentCount, op.begin_rendering.att.len);
         op.begin_rendering.count = @intCast(n);
-        for (info.*.pColorAttachments[0..n], op.begin_rendering.att[0..n]) |a, *out| {
+        for (0..n) |k| {
+            const a = info.*.pColorAttachments[k];
+            const out = &op.begin_rendering.att[k];
             out.* = .{ .view = viewIndex(a.imageView), .layout = a.imageLayout, .load = a.loadOp, .store = a.storeOp, .color = a.clearValue.color };
+            // A resolve names a view and a mode together; the port only averages.
+            _ = bad((a.resolveImageView == null) != (a.resolveMode == vc.VK_RESOLVE_MODE_NONE), @src());
+            if (a.resolveImageView != null) {
+                out.resolve = viewIndex(a.resolveImageView);
+                out.resolve_mode = a.resolveMode;
+                out.resolve_layout = a.resolveImageLayout;
+                _ = bad(a.resolveMode != vc.VK_RESOLVE_MODE_AVERAGE_BIT, @src());
+            }
+        }
+        // Depth and stencil: WebGPU never resolves them or leaves a load undefined, a read-only layout is never cleared or stored into,
+        // and a combined format is one view for both.
+        const ds_infos = [_]struct { info: [*c]const vc.VkRenderingAttachmentInfo, out: *?Attachment }{
+            .{ .info = info.*.pDepthAttachment, .out = &op.begin_rendering.depth },
+            .{ .info = info.*.pStencilAttachment, .out = &op.begin_rendering.stencil },
+        };
+        for (ds_infos) |d| {
+            const a = (d.info orelse continue).*;
+            d.out.* = .{ .view = viewIndex(a.imageView), .layout = a.imageLayout, .load = a.loadOp, .store = a.storeOp, .color = .{ .uint32 = .{ 0, 0, 0, 0 } }, .ds = a.clearValue.depthStencil };
+            const read_only = a.imageLayout == vc.VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+            _ = bad(a.resolveMode != vc.VK_RESOLVE_MODE_NONE or a.resolveImageView != null or a.loadOp == vc.VK_ATTACHMENT_LOAD_OP_DONT_CARE, @src());
+            _ = bad(a.imageLayout != vc.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL and !read_only, @src());
+            _ = bad(read_only and (a.loadOp == vc.VK_ATTACHMENT_LOAD_OP_CLEAR or a.storeOp != vc.VK_ATTACHMENT_STORE_OP_NONE), @src());
+        }
+        if (info.*.pDepthAttachment != null and info.*.pStencilAttachment != null) {
+            const dp = info.*.pDepthAttachment.*;
+            const sp = info.*.pStencilAttachment.*;
+            _ = bad(dp.imageView != sp.imageView or dp.imageLayout != sp.imageLayout, @src());
         }
         slot.ops.append(std.heap.page_allocator, op) catch @panic("fake: out of memory");
     }
@@ -1155,8 +1240,9 @@ const impl = struct {
         var l: PipeLayout = .{ .used = true };
         if (bad(info.*.setLayoutCount > l.sets.len or info.*.pushConstantRangeCount != 0, @src())) return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
         l.count = @intCast(info.*.setLayoutCount);
-        for (info.*.pSetLayouts[0..info.*.setLayoutCount], l.sets[0..l.count]) |sl, *o| {
-            o.* = (@intFromPtr(sl) - set_layout_tag) / 8;
+        for (0..l.count) |k| {
+            const o = &l.sets[k];
+            o.* = (@intFromPtr(info.*.pSetLayouts[k]) - set_layout_tag) / 8;
             _ = bad(!set_layouts[o.*].used, @src());
         }
         pipe_layouts[i] = l;
@@ -1347,7 +1433,12 @@ const impl = struct {
         }
         if (bad(rendering == null, @src())) return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
         const r = rendering.?;
-        if (bad(r.colorAttachmentCount > 8 or r.depthAttachmentFormat != 0 or r.stencilAttachmentFormat != 0, @src())) return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
+        if (bad(r.colorAttachmentCount > 8, @src())) return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
+        // A depth or stencil format is one the fake has that plane of, and a combined format is named for both aspects.
+        g.depth_format = r.depthAttachmentFormat;
+        g.stencil_format = r.stencilAttachmentFormat;
+        if (bad((r.depthAttachmentFormat != 0 and plane(r.depthAttachmentFormat, vc.VK_IMAGE_ASPECT_DEPTH_BIT) == null) or (r.stencilAttachmentFormat != 0 and plane(r.stencilAttachmentFormat, vc.VK_IMAGE_ASPECT_STENCIL_BIT) == null), @src())) return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
+        _ = bad(r.depthAttachmentFormat != 0 and r.stencilAttachmentFormat != 0 and r.depthAttachmentFormat != r.stencilAttachmentFormat, @src());
         g.color_count = r.colorAttachmentCount;
         for (r.pColorAttachmentFormats[0..r.colorAttachmentCount], g.color_formats[0..r.colorAttachmentCount]) |f, *o| o.* = f;
 
@@ -1357,7 +1448,7 @@ const impl = struct {
         _ = bad(vi.vertexBindingDescriptionCount > g.bindings.len or vi.vertexAttributeDescriptionCount > g.attributes.len, @src());
         g.binding_count = @min(vi.vertexBindingDescriptionCount, g.bindings.len);
         g.attribute_count = @min(vi.vertexAttributeDescriptionCount, g.attributes.len);
-        var fake_pipeline: FakePipeline = .{ .used = true, .layout = li, .graphics = true, .color_count = @intCast(r.colorAttachmentCount), .color_formats = g.color_formats };
+        var fake_pipeline: FakePipeline = .{ .used = true, .layout = li, .graphics = true, .color_count = @intCast(r.colorAttachmentCount), .color_formats = g.color_formats, .depth_format = r.depthAttachmentFormat, .stencil_format = r.stencilAttachmentFormat };
         for (vi.pVertexBindingDescriptions[0..g.binding_count], g.bindings[0..g.binding_count]) |b, *o| {
             _ = bad(b.binding >= 16 or fake_pipeline.bindings[b.binding & 15].described or b.stride > 2048, @src());
             fake_pipeline.bindings[b.binding & 15].described = true;
@@ -1375,18 +1466,46 @@ const impl = struct {
         const vp = info.pViewportState.*;
         _ = bad(vp.viewportCount != 1 or vp.scissorCount != 1, @src());
         const rs = info.pRasterizationState.*;
-        _ = bad(rs.polygonMode != vc.VK_POLYGON_MODE_FILL or rs.lineWidth != 1 or rs.depthClampEnable != 0 or rs.depthBiasEnable != 0 or rs.rasterizerDiscardEnable != 0, @src());
+        _ = bad(rs.polygonMode != vc.VK_POLYGON_MODE_FILL or rs.lineWidth != 1 or rs.depthClampEnable != 0 or rs.rasterizerDiscardEnable != 0, @src());
         g.cull_mode = rs.cullMode;
         g.front_face = rs.frontFace;
+        g.bias_enable = rs.depthBiasEnable != 0;
+        g.bias_constant = rs.depthBiasConstantFactor;
+        g.bias_clamp = rs.depthBiasClamp;
+        g.bias_slope = rs.depthBiasSlopeFactor;
+        _ = bad(rs.depthBiasClamp != 0 and seen.core_features.depthBiasClamp == 0, @src()); // a clamp needs the feature
         const ms = info.pMultisampleState.*;
-        _ = bad(ms.rasterizationSamples != vc.VK_SAMPLE_COUNT_1_BIT or ms.sampleShadingEnable != 0 or ms.alphaToCoverageEnable != 0, @src());
+        _ = bad((ms.rasterizationSamples != vc.VK_SAMPLE_COUNT_1_BIT and ms.rasterizationSamples != vc.VK_SAMPLE_COUNT_4_BIT) or ms.sampleShadingEnable != 0 or (ms.alphaToCoverageEnable != 0 and ms.rasterizationSamples == vc.VK_SAMPLE_COUNT_1_BIT), @src());
+        g.samples = ms.rasterizationSamples;
+        g.alpha_to_coverage = ms.alphaToCoverageEnable != 0;
+        fake_pipeline.samples = @intCast(ms.rasterizationSamples);
         g.sample_mask = if (ms.pSampleMask) |m| m[0] else 0xFFFF_FFFF;
+        // The depth-stencil state is given when the pass has a depth or stencil attachment, and then only tests aspects it has.
+        const has_ds_format = r.depthAttachmentFormat != 0 or r.stencilAttachmentFormat != 0;
+        _ = bad(has_ds_format != (info.pDepthStencilState != null), @src());
+        if (info.pDepthStencilState) |dsp| {
+            const d = dsp.*;
+            g.has_depth_state = true;
+            g.depth_test = d.depthTestEnable != 0;
+            g.depth_write = d.depthWriteEnable != 0;
+            g.depth_compare = d.depthCompareOp;
+            g.stencil_test = d.stencilTestEnable != 0;
+            g.front = d.front;
+            g.back = d.back;
+            _ = bad((g.depth_test and r.depthAttachmentFormat == 0) or (g.depth_write and !g.depth_test) or (g.stencil_test and r.stencilAttachmentFormat == 0) or d.depthBoundsTestEnable != 0, @src());
+            fake_pipeline.depth_write = g.depth_write;
+            // Stencil is written when a test is on and a face has a mask and an operation that changes the value.
+            for ([_]vc.VkStencilOpState{ d.front, d.back }) |f| {
+                if (g.stencil_test and f.writeMask != 0 and (f.failOp != vc.VK_STENCIL_OP_KEEP or f.passOp != vc.VK_STENCIL_OP_KEEP or f.depthFailOp != vc.VK_STENCIL_OP_KEEP)) fake_pipeline.stencil_write = true;
+            }
+        }
         const dyn = info.pDynamicState.*;
         for (dyn.pDynamicStates[0..dyn.dynamicStateCount]) |d| {
             if (bad(d >= 32, @src())) continue;
             g.dynamic |= @as(u32, 1) << @intCast(d);
         }
         _ = bad(g.dynamic & (1 << vc.VK_DYNAMIC_STATE_VIEWPORT) == 0 or g.dynamic & (1 << vc.VK_DYNAMIC_STATE_SCISSOR) == 0, @src());
+        _ = bad(g.stencil_test and g.dynamic & (1 << vc.VK_DYNAMIC_STATE_STENCIL_REFERENCE) == 0, @src()); // the port sets the reference while recording
         if (g.fragment) {
             if (bad(info.pColorBlendState == null, @src())) return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
             const cb = info.pColorBlendState.*;
@@ -1948,7 +2067,19 @@ const Buf = struct {
 
 const ImgBar = struct { img: usize, old: vc.VkImageLayout, new: vc.VkImageLayout, aspect: u32, src_stage: u64, dst_stage: u64, src_access: u64, dst_access: u64, whole: bool };
 
-const Attachment = struct { view: usize, layout: vc.VkImageLayout, load: vc.VkAttachmentLoadOp, store: vc.VkAttachmentStoreOp, color: vc.VkClearColorValue };
+const Attachment = struct {
+    view: usize,
+    layout: vc.VkImageLayout,
+    load: vc.VkAttachmentLoadOp,
+    store: vc.VkAttachmentStoreOp,
+    color: vc.VkClearColorValue,
+    /// A depth or stencil attachment's clear value.
+    ds: vc.VkClearDepthStencilValue = .{},
+    /// Where a color attachment resolves to, how, and in which layout.
+    resolve: ?usize = null,
+    resolve_mode: vc.VkResolveModeFlagBits = 0,
+    resolve_layout: vc.VkImageLayout = 0,
+};
 
 const Op = union(enum) {
     copy: struct { src: usize, dst: usize, src_offset: u64, dst_offset: u64, size: u64 },
@@ -1957,7 +2088,7 @@ const Op = union(enum) {
     buffer_image: struct { to_image: bool, buf: usize, img: usize, layout: vc.VkImageLayout, region: vc.VkBufferImageCopy },
     image_image: struct { src: usize, dst: usize, src_layout: vc.VkImageLayout, dst_layout: vc.VkImageLayout, region: vc.VkImageCopy },
     clear_image: struct { img: usize, layout: vc.VkImageLayout, range: vc.VkImageSubresourceRange, color: vc.VkClearColorValue, depth_stencil: bool, ds: vc.VkClearDepthStencilValue },
-    begin_rendering: struct { att: [8]Attachment = undefined, count: u8 = 0, width: u32, height: u32 },
+    begin_rendering: struct { att: [8]Attachment = undefined, count: u8 = 0, width: u32, height: u32, depth: ?Attachment = null, stencil: ?Attachment = null },
     end_rendering,
     bind_pipeline: struct { pipeline: usize, point: vc.VkPipelineBindPoint },
     set_viewport: vc.VkViewport,
@@ -2004,6 +2135,12 @@ const FakePipeline = struct {
     color_count: u8 = 0,
     color_formats: [8]vc.VkFormat = @splat(0),
     bindings: [16]VertexBinding = @splat(.{}),
+    /// The depth and stencil formats of its rendering info, its sample count, and whether it writes either aspect.
+    depth_format: vc.VkFormat = 0,
+    stencil_format: vc.VkFormat = 0,
+    samples: u8 = 1,
+    depth_write: bool = false,
+    stencil_write: bool = false,
 };
 
 var shaders: [64]Shader = @splat(.{});
@@ -2201,7 +2338,7 @@ fn mipDim(v: u32, mip: u32) u32 {
 }
 
 fn subresourceBytes(im: Img, mip: u32) u64 {
-    return @as(u64, mipDim(im.width, mip)) * mipDim(im.height, mip) * (if (im.three_d) mipDim(im.depth, mip) else 1) * texelBytes(im.format);
+    return @as(u64, mipDim(im.width, mip)) * mipDim(im.height, mip) * (if (im.three_d) mipDim(im.depth, mip) else 1) * im.samples * texelBytes(im.format);
 }
 
 fn imageBytesTotal(im: Img) u64 {
@@ -2267,6 +2404,11 @@ pub fn imageSize(index: usize) [3]u32 {
 /// The attachments of the render pass being executed.
 var pass_open: [8]Attachment = undefined;
 var pass_count: u8 = 0;
+/// Whether a pass is open (a depth-only pass has no color attachments), its depth and stencil attachments and its sample count.
+var pass_active = false;
+var pass_depth: ?Attachment = null;
+var pass_stencil: ?Attachment = null;
+var pass_samples: u32 = 0;
 
 /// Command pools created so far (the pool handle is its index), reset with the fake.
 var pool_count: usize = 0;
@@ -2382,7 +2524,7 @@ fn execDispatch(run: *Run, count: [3]u32) void {
 /// Runs a draw: it needs an open pass whose attachments are the formats the pipeline was made for, the pipeline's sets, a buffer
 /// at every vertex binding it reads, the dynamic state set, and for an indexed draw an index buffer.
 fn execDraw(run: *Run, d: @FieldType(Op, "draw")) void {
-    if (bad(pass_count == 0, @src())) return; // outside a render pass
+    if (bad(!pass_active, @src())) return; // outside a render pass
     const pl = run.pipeline orelse return violate(@src());
     const p = pipelines[pl];
     if (bad(!p.graphics or run.point != vc.VK_PIPELINE_BIND_POINT_GRAPHICS, @src())) return;
@@ -2390,6 +2532,12 @@ fn execDraw(run: *Run, d: @FieldType(Op, "draw")) void {
     for (pass_open[0..pass_count], p.color_formats[0..pass_count]) |a, f| {
         if (bad(imgs[views[a.view].image].format != f, @src())) return;
     }
+    // The depth and stencil formats and the sample count are the pass's, and a pass that holds an aspect read-only (its store op
+    // is NONE) is not written to.
+    const pass_depth_format = if (pass_depth) |a| imgs[views[a.view].image].format else 0;
+    const pass_stencil_format = if (pass_stencil) |a| imgs[views[a.view].image].format else 0;
+    if (bad(p.depth_format != pass_depth_format or p.stencil_format != pass_stencil_format or p.samples != pass_samples, @src())) return;
+    if (bad((pass_depth != null and pass_depth.?.store == vc.VK_ATTACHMENT_STORE_OP_NONE and p.depth_write) or (pass_stencil != null and pass_stencil.?.store == vc.VK_ATTACHMENT_STORE_OP_NONE and p.stencil_write), @src())) return;
     if (!setsBound(run, pipe_layouts[p.layout])) return;
     const viewport = run.viewport orelse return violate(@src());
     const scissor = run.scissor orelse return violate(@src());
@@ -2692,9 +2840,87 @@ fn execClear(ci: anytype) void {
     }
 }
 
+/// The bytes `depth` makes in the depth plane of format `f` (as many as the plane has).
+fn depthTexel(f: vc.VkFormat, depth: f32, out: *[4]u8) void {
+    const d = std.math.clamp(depth, 0, 1);
+    out.* = .{ 0, 0, 0, 0 };
+    switch (f) {
+        vc.VK_FORMAT_D16_UNORM => out[0..2].* = @bitCast(@as(u16, @intFromFloat(@round(d * 65535)))),
+        vc.VK_FORMAT_X8_D24_UNORM_PACK32, vc.VK_FORMAT_D24_UNORM_S8_UINT => {
+            const v: u32 = @intFromFloat(@round(@as(f64, d) * 16777215));
+            out[0..3].* = .{ @truncate(v), @truncate(v >> 8), @truncate(v >> 16) };
+        },
+        vc.VK_FORMAT_D32_SFLOAT, vc.VK_FORMAT_D32_SFLOAT_S8_UINT => out.* = @bitCast(d),
+        else => violate(@src()),
+    }
+}
+
+/// Begins one aspect (`aspect`, a Vulkan aspect bit) of the depth-stencil attachment `a`: the view shows it, the image can be a
+/// depth-stencil attachment in the layout it is in, and the load op clears it or keeps it.
+fn beginDepthAspect(a: Attachment, aspect: u32, br: anytype) void {
+    const v = views[a.view];
+    const im = imgs[v.image];
+    const broken = !v.used or !im.used or im.usage & vc.VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT == 0 or v.aspect & aspect == 0 or plane(im.format, aspect) == null or
+        !layoutIs(im.layout, a.layout) or a.layout != im.layout or v.mips != 1 or v.layers != 1 or mipDim(im.width, v.base_mip) < br.width or mipDim(im.height, v.base_mip) < br.height;
+    if (bad(broken, @src())) return;
+    notePassSamples(im.samples);
+    const read_only = a.store == vc.VK_ATTACHMENT_STORE_OP_NONE;
+    touch(v.image, v.base_mip, 1, v.base_layer, 1, aspect, !read_only);
+    if (a.load != vc.VK_ATTACHMENT_LOAD_OP_CLEAR) return;
+    seen.pass_clears += 1;
+    var texel: [4]u8 = undefined;
+    if (aspect == vc.VK_IMAGE_ASPECT_DEPTH_BIT) {
+        if (bad(!(a.ds.depth >= 0 and a.ds.depth <= 1), @src())) return;
+        depthTexel(im.format, a.ds.depth, &texel);
+    } else texel = .{ @truncate(a.ds.stencil), 0, 0, 0 };
+    fillSubresource(v.image, v.base_mip, v.base_layer, aspect, &texel, true);
+}
+
+/// The attachments of a pass all have the same sample count.
+fn notePassSamples(samples: u32) void {
+    if (pass_samples == 0) pass_samples = samples else _ = bad(pass_samples != samples, @src());
+}
+
+/// What an end-of-pass resolve of a multisampled subresource gives one texel: the average of its samples for 8-bit unorm channels,
+/// else the first sample when all agree (the fake models no other averaging, and counts a differing set as a violation).
+fn resolveTexel(f: vc.VkFormat, samples: []const u8, out: []u8) void {
+    const tb = out.len;
+    const count = samples.len / tb;
+    const averages = switch (f) {
+        vc.VK_FORMAT_R8_UNORM, vc.VK_FORMAT_R8G8_UNORM, vc.VK_FORMAT_R8G8B8A8_UNORM, vc.VK_FORMAT_B8G8R8A8_UNORM => true,
+        else => false,
+    };
+    if (averages) {
+        for (out, 0..) |*byte, k| {
+            var sum: u32 = 0;
+            for (0..count) |s| sum += samples[s * tb + k];
+            byte.* = @intCast((sum + count / 2) / count);
+        }
+        return;
+    }
+    for (1..count) |s| _ = bad(!std.mem.eql(u8, samples[0..tb], samples[s * tb ..][0..tb]), @src());
+    @memcpy(out, samples[0..tb]);
+}
+
 fn execBegin(br: anytype) void {
-    seen.passes += 1;
-    if (pass_count != 0) violate(@src()); // no nesting
+    var rec: PassRecord = .{ .colors = br.count, .depth = br.depth != null, .stencil = br.stencil != null };
+    if (br.depth) |a| {
+        rec.depth_layout = a.layout;
+        rec.depth_load = a.load;
+        rec.depth_store = a.store;
+        rec.depth_clear = a.ds.depth;
+    }
+    if (br.stencil) |a| {
+        rec.stencil_layout = a.layout;
+        rec.stencil_load = a.load;
+        rec.stencil_store = a.store;
+        rec.stencil_clear = a.ds.stencil;
+    }
+    if (bad(pass_active, @src())) return; // no nesting
+    pass_active = true;
+    pass_samples = 0;
+    pass_depth = br.depth;
+    pass_stencil = br.stencil;
     pass_count = br.count;
     for (br.att[0..br.count], 0..) |a, i| {
         pass_open[i] = a;
@@ -2703,7 +2929,20 @@ fn execBegin(br: anytype) void {
         const broken = !v.used or !im.used or im.usage & vc.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT == 0 or !layoutIs(im.layout, vc.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) or a.layout != im.layout or
             v.mips != 1 or v.layers != 1 or mipDim(im.width, v.base_mip) < br.width or mipDim(im.height, v.base_mip) < br.height;
         if (bad(broken, @src())) continue;
+        notePassSamples(im.samples);
         touch(v.image, v.base_mip, 1, v.base_layer, 1, vc.VK_IMAGE_ASPECT_COLOR_BIT, true);
+        if (a.resolve) |rv| {
+            // A resolve target is a single-sampled attachment of the same format and size, and the source is multisampled.
+            const rview = views[rv];
+            const rim = imgs[rview.image];
+            const rbroken = !rview.used or !rim.used or im.samples == 1 or rim.samples != 1 or rim.format != im.format or rim.usage & vc.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT == 0 or
+                !layoutIs(rim.layout, vc.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) or a.resolve_layout != rim.layout or rview.mips != 1 or rview.layers != 1 or
+                mipDim(rim.width, rview.base_mip) < br.width or mipDim(rim.height, rview.base_mip) < br.height;
+            if (bad(rbroken, @src())) continue;
+            touch(rview.image, rview.base_mip, 1, rview.base_layer, 1, vc.VK_IMAGE_ASPECT_COLOR_BIT, true);
+            rec.resolves += 1;
+            if (rec.resolve_mode == 0) rec.resolve_mode = a.resolve_mode;
+        }
         if (a.load == vc.VK_ATTACHMENT_LOAD_OP_CLEAR) {
             seen.pass_clears += 1;
             var texel: [16]u8 = undefined;
@@ -2713,9 +2952,41 @@ fn execBegin(br: anytype) void {
             violate(@src()); // WebGPU has no such load op
         }
     }
+    if (br.depth) |a| beginDepthAspect(a, vc.VK_IMAGE_ASPECT_DEPTH_BIT, br);
+    if (br.stencil) |a| beginDepthAspect(a, vc.VK_IMAGE_ASPECT_STENCIL_BIT, br);
+    rec.samples = pass_samples;
+    if (seen.passes < seen.pass_log.len) seen.pass_log[seen.passes] = rec;
+    seen.passes += 1;
+}
+
+/// Resolves the multisampled color attachment `a` into its target, subresource by subresource.
+fn execResolve(a: Attachment) void {
+    const v = views[a.view];
+    const rv = views[a.resolve.?];
+    if (bad(!v.used or !rv.used, @src())) return;
+    const src = subresourceBytesOf(v.image, v.base_mip, v.base_layer) orelse return violate(@src());
+    const dst = subresourceBytesOf(rv.image, rv.base_mip, rv.base_layer) orelse return violate(@src());
+    const im = imgs[v.image];
+    const tb = texelBytes(im.format);
+    const n = im.samples;
+    if (bad(src.len != dst.len * n, @src())) return;
+    var texel: usize = 0;
+    while (texel * tb < dst.len) : (texel += 1) resolveTexel(im.format, src[texel * n * tb ..][0 .. n * tb], dst[texel * tb ..][0..tb]);
+    seen.resolves += 1;
+}
+
+/// Poisons the aspect of a depth-stencil attachment a pass discarded.
+fn poisonAspect(a: Attachment, aspect: u32) void {
+    if (a.store != vc.VK_ATTACHMENT_STORE_OP_DONT_CARE) return;
+    seen.discards += 1;
+    const v = views[a.view];
+    if (!v.used) return;
+    const poison: [16]u8 = @splat(0xDD);
+    fillSubresource(v.image, v.base_mip, v.base_layer, aspect, &poison, true);
 }
 
 fn execEnd() void {
+    for (pass_open[0..pass_count]) |a| if (a.resolve != null) execResolve(a);
     for (pass_open[0..pass_count]) |a| {
         if (a.store != vc.VK_ATTACHMENT_STORE_OP_DONT_CARE) continue;
         seen.discards += 1;
@@ -2724,7 +2995,12 @@ fn execEnd() void {
         const poison: [16]u8 = @splat(0xDD);
         fillSubresource(v.image, v.base_mip, v.base_layer, vc.VK_IMAGE_ASPECT_COLOR_BIT, &poison, false);
     }
+    if (pass_depth) |a| poisonAspect(a, vc.VK_IMAGE_ASPECT_DEPTH_BIT);
+    if (pass_stencil) |a| poisonAspect(a, vc.VK_IMAGE_ASPECT_STENCIL_BIT);
+    pass_active = false;
     pass_count = 0;
+    pass_depth = null;
+    pass_stencil = null;
 }
 
 /// The bytes the GPU would see in the Vulkan buffer in slot `index` (slots are handed out lowest first), or null if the slot is
@@ -2933,4 +3209,391 @@ test "the fake counts a copy between two regions of one 3D mip as overlapping, h
     impl.vkCmdCopyImage(h.cmd, h.image, vc.VK_IMAGE_LAYOUT_GENERAL, h.image, vc.VK_IMAGE_LAYOUT_GENERAL, 1, &region);
     try h.finish();
     try std.testing.expect(seen.violations >= 1);
+}
+
+// ---------------------------------------------------------------- depth, stencil and multisampling (slice c3)
+
+/// Raw Vulkan calls for the render-pass tests below: memory for a few small images, one command buffer, and helpers that make an
+/// image, a view and a layout transition.
+const Gfx = struct {
+    memory: vc.VkDeviceMemory = null,
+    pool: vc.VkCommandPool = null,
+    cmd: vc.VkCommandBuffer = null,
+    next_offset: u64 = 0,
+
+    fn init() !Gfx {
+        var g: Gfx = .{};
+        try vk.check(impl.vkAllocateMemory(null, &.{ .sType = vc.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = 1 << 16 }, null, &g.memory));
+        try vk.check(impl.vkCreateCommandPool(null, &.{ .sType = vc.VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO }, null, &g.pool));
+        try vk.check(impl.vkAllocateCommandBuffers(null, &.{ .sType = vc.VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = g.pool, .commandBufferCount = 1 }, &g.cmd));
+        try vk.check(impl.vkBeginCommandBuffer(g.cmd, &.{ .sType = vc.VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO }));
+        return g;
+    }
+
+    /// A 4x4 image with `samples` samples, bound to the next kilobyte of the memory.
+    fn image(g: *Gfx, format: vc.VkFormat, samples: u32, usage: u32) !vc.VkImage {
+        var im: vc.VkImage = null;
+        const info: vc.VkImageCreateInfo = .{
+            .sType = vc.VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .imageType = vc.VK_IMAGE_TYPE_2D,
+            .format = format,
+            .extent = .{ .width = 4, .height = 4, .depth = 1 },
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = samples,
+            .tiling = vc.VK_IMAGE_TILING_OPTIMAL,
+            .usage = usage,
+        };
+        try vk.check(impl.vkCreateImage(null, &info, null, &im));
+        try vk.check(impl.vkBindImageMemory2(null, 1, &[_]vc.VkBindImageMemoryInfo{.{ .sType = vc.VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO, .image = im, .memory = g.memory, .memoryOffset = g.next_offset }}));
+        g.next_offset += 1024;
+        return im;
+    }
+
+    fn view(_: *Gfx, im: vc.VkImage, format: vc.VkFormat, aspect: u32) !vc.VkImageView {
+        var v: vc.VkImageView = null;
+        const info: vc.VkImageViewCreateInfo = .{
+            .sType = vc.VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            .image = im,
+            .viewType = vc.VK_IMAGE_VIEW_TYPE_2D,
+            .format = format,
+            .subresourceRange = .{ .aspectMask = aspect, .levelCount = 1, .layerCount = 1 },
+        };
+        try vk.check(impl.vkCreateImageView(null, &info, null, &v));
+        return v;
+    }
+
+    /// Moves the whole image (`aspect` is every aspect it has) from UNDEFINED to `layout`.
+    fn transition(g: *Gfx, im: vc.VkImage, aspect: u32, layout: vc.VkImageLayout) void {
+        const move: vc.VkImageMemoryBarrier2 = .{
+            .sType = vc.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .oldLayout = vc.VK_IMAGE_LAYOUT_UNDEFINED,
+            .newLayout = layout,
+            .image = im,
+            .subresourceRange = .{ .aspectMask = aspect, .levelCount = vc.VK_REMAINING_MIP_LEVELS, .layerCount = vc.VK_REMAINING_ARRAY_LAYERS },
+        };
+        impl.vkCmdPipelineBarrier2(g.cmd, &.{ .sType = vc.VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &move });
+    }
+
+    fn finish(g: Gfx) !void {
+        try vk.check(impl.vkEndCommandBuffer(g.cmd));
+        const submit_cmd: vc.VkCommandBufferSubmitInfo = .{ .sType = vc.VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = g.cmd };
+        const signal: vc.VkSemaphoreSubmitInfo = .{ .sType = vc.VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .value = 1 };
+        const submit: vc.VkSubmitInfo2 = .{ .sType = vc.VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .commandBufferInfoCount = 1, .pCommandBufferInfos = &submit_cmd, .signalSemaphoreInfoCount = 1, .pSignalSemaphoreInfos = &signal };
+        try vk.check(impl.vkQueueSubmit2(null, 1, &submit, null));
+    }
+};
+
+fn attachmentInfo(v: vc.VkImageView, layout: vc.VkImageLayout, load: vc.VkAttachmentLoadOp, store: vc.VkAttachmentStoreOp) vc.VkRenderingAttachmentInfo {
+    return .{ .sType = vc.VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = v, .imageLayout = layout, .loadOp = load, .storeOp = store, .clearValue = .{ .depthStencil = .{ .depth = 1, .stencil = 0 } } };
+}
+
+/// What a render pass of the tests below is made of; the defaults are a valid one (four-sample color resolving into a
+/// single-sampled image, and four-sample depth), and each field breaks one thing.
+const PassOpts = struct {
+    color_samples: u32 = 4,
+    resolve_mode: vc.VkResolveModeFlagBits = vc.VK_RESOLVE_MODE_AVERAGE_BIT,
+    resolve_view: bool = true,
+    resolve_samples: u32 = 1,
+    depth_samples: u32 = 4,
+    depth_usage: u32 = vc.VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+    depth_aspect: u32 = vc.VK_IMAGE_ASPECT_DEPTH_BIT,
+    /// The layout the depth image is in, and the one the attachment info names.
+    depth_image_layout: vc.VkImageLayout = vc.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+    depth_layout: vc.VkImageLayout = vc.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+    depth_load: vc.VkAttachmentLoadOp = vc.VK_ATTACHMENT_LOAD_OP_CLEAR,
+    depth_store: vc.VkAttachmentStoreOp = vc.VK_ATTACHMENT_STORE_OP_STORE,
+    depth_clear: f32 = 1,
+    depth_resolve_mode: vc.VkResolveModeFlagBits = vc.VK_RESOLVE_MODE_NONE,
+    /// A stencil attachment of another view than the depth one.
+    stencil_apart: bool = false,
+};
+
+/// Runs a render pass of `o` through raw calls and returns the violations.
+fn passViolations(o: PassOpts) !u32 {
+    reset(.{});
+    defer reset(.{});
+    var g = try Gfx.init();
+    const color_usage = vc.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    const color = try g.image(vc.VK_FORMAT_R8G8B8A8_UNORM, o.color_samples, color_usage);
+    const resolved = try g.image(vc.VK_FORMAT_R8G8B8A8_UNORM, o.resolve_samples, color_usage);
+    const depth = try g.image(vc.VK_FORMAT_D32_SFLOAT, o.depth_samples, o.depth_usage);
+    const color_view = try g.view(color, vc.VK_FORMAT_R8G8B8A8_UNORM, vc.VK_IMAGE_ASPECT_COLOR_BIT);
+    const resolved_view = try g.view(resolved, vc.VK_FORMAT_R8G8B8A8_UNORM, vc.VK_IMAGE_ASPECT_COLOR_BIT);
+    const depth_view = try g.view(depth, vc.VK_FORMAT_D32_SFLOAT, o.depth_aspect);
+    g.transition(color, vc.VK_IMAGE_ASPECT_COLOR_BIT, vc.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    g.transition(resolved, vc.VK_IMAGE_ASPECT_COLOR_BIT, vc.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    g.transition(depth, vc.VK_IMAGE_ASPECT_DEPTH_BIT, o.depth_image_layout);
+
+    var color_att = attachmentInfo(color_view, vc.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, vc.VK_ATTACHMENT_LOAD_OP_CLEAR, vc.VK_ATTACHMENT_STORE_OP_DONT_CARE);
+    color_att.clearValue = .{ .color = .{ .float32 = .{ 0, 0, 0, 1 } } };
+    if (o.resolve_view) {
+        color_att.resolveImageView = resolved_view;
+        color_att.resolveImageLayout = vc.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    }
+    color_att.resolveMode = o.resolve_mode;
+    var depth_att = attachmentInfo(depth_view, o.depth_layout, o.depth_load, o.depth_store);
+    depth_att.clearValue = .{ .depthStencil = .{ .depth = o.depth_clear, .stencil = 0 } };
+    depth_att.resolveMode = o.depth_resolve_mode;
+    var stencil_att = depth_att;
+    if (o.stencil_apart) stencil_att.imageView = color_view;
+    const info: vc.VkRenderingInfo = .{
+        .sType = vc.VK_STRUCTURE_TYPE_RENDERING_INFO,
+        .renderArea = .{ .offset = .{ .x = 0, .y = 0 }, .extent = .{ .width = 4, .height = 4 } },
+        .layerCount = 1,
+        .colorAttachmentCount = 1,
+        .pColorAttachments = &color_att,
+        .pDepthAttachment = &depth_att,
+        .pStencilAttachment = if (o.stencil_apart) &stencil_att else null,
+    };
+    impl.vkCmdBeginRendering(g.cmd, &info);
+    impl.vkCmdEndRendering(g.cmd);
+    try g.finish();
+    return seen.violations;
+}
+
+test "the fake accepts a multisampled color attachment that resolves, with a depth attachment, and records what it began with" {
+    try std.testing.expectEqual(@as(u32, 0), try passViolations(.{}));
+    reset(.{});
+    defer reset(.{});
+    var g = try Gfx.init();
+    const depth = try g.image(vc.VK_FORMAT_D32_SFLOAT, 1, vc.VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+    const v = try g.view(depth, vc.VK_FORMAT_D32_SFLOAT, vc.VK_IMAGE_ASPECT_DEPTH_BIT);
+    g.transition(depth, vc.VK_IMAGE_ASPECT_DEPTH_BIT, vc.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    var att = attachmentInfo(v, vc.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, vc.VK_ATTACHMENT_LOAD_OP_CLEAR, vc.VK_ATTACHMENT_STORE_OP_STORE);
+    att.clearValue = .{ .depthStencil = .{ .depth = 0.5, .stencil = 0 } };
+    impl.vkCmdBeginRendering(g.cmd, &.{ .sType = vc.VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = .{ .offset = .{ .x = 0, .y = 0 }, .extent = .{ .width = 4, .height = 4 } }, .layerCount = 1, .pDepthAttachment = &att });
+    impl.vkCmdEndRendering(g.cmd);
+    try g.finish();
+    try std.testing.expectEqual(@as(u32, 0), seen.violations);
+    const rec = seen.pass_log[0];
+    try std.testing.expect(rec.depth and !rec.stencil and rec.colors == 0);
+    try std.testing.expectEqual(@as(f32, 0.5), rec.depth_clear);
+    // the depth plane holds the clear value
+    try std.testing.expectEqual(@as(f32, 0.5), @as(f32, @bitCast(imageSubresource(0, 0, 0).?[0..4].*)));
+}
+
+test "the fake counts a render pass the port could never make: attachments, layouts, aspects, resolves and samples" {
+    const read_only = vc.VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+    const Case = struct { name: []const u8, opts: PassOpts };
+    const cases = [_]Case{
+        .{ .name = "a depth attachment of an image without the depth-stencil usage", .opts = .{ .depth_usage = vc.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT } },
+        .{ .name = "a depth attachment layout that is not the image's", .opts = .{ .depth_layout = read_only, .depth_store = vc.VK_ATTACHMENT_STORE_OP_NONE, .depth_load = vc.VK_ATTACHMENT_LOAD_OP_LOAD } },
+        .{ .name = "a layout that is neither depth-stencil layout", .opts = .{ .depth_layout = vc.VK_IMAGE_LAYOUT_GENERAL, .depth_image_layout = vc.VK_IMAGE_LAYOUT_GENERAL } },
+        .{ .name = "a depth attachment through a stencil-only view", .opts = .{ .depth_aspect = vc.VK_IMAGE_ASPECT_STENCIL_BIT } },
+        .{ .name = "clearing a read-only layout", .opts = .{ .depth_layout = read_only, .depth_image_layout = read_only, .depth_store = vc.VK_ATTACHMENT_STORE_OP_NONE } },
+        .{ .name = "storing into a read-only layout", .opts = .{ .depth_layout = read_only, .depth_image_layout = read_only, .depth_load = vc.VK_ATTACHMENT_LOAD_OP_LOAD } },
+        .{ .name = "a depth load of DONT_CARE", .opts = .{ .depth_load = vc.VK_ATTACHMENT_LOAD_OP_DONT_CARE } },
+        .{ .name = "a depth clear value above one", .opts = .{ .depth_clear = 2 } },
+        .{ .name = "a depth clear value that is NaN", .opts = .{ .depth_clear = std.math.nan(f32) } },
+        .{ .name = "resolving the depth attachment", .opts = .{ .depth_resolve_mode = vc.VK_RESOLVE_MODE_AVERAGE_BIT } },
+        .{ .name = "a resolve view with no resolve mode", .opts = .{ .resolve_mode = vc.VK_RESOLVE_MODE_NONE } },
+        .{ .name = "a resolve mode with no resolve view", .opts = .{ .resolve_view = false } },
+        .{ .name = "a resolve by anything but averaging", .opts = .{ .resolve_mode = vc.VK_RESOLVE_MODE_SAMPLE_ZERO_BIT } },
+        .{ .name = "resolving a single-sampled attachment", .opts = .{ .color_samples = 1, .depth_samples = 1 } },
+        .{ .name = "resolving into a multisampled image", .opts = .{ .resolve_samples = 4 } },
+        .{ .name = "attachments of different sample counts", .opts = .{ .depth_samples = 1 } },
+        .{ .name = "a stencil attachment of another view than the depth one", .opts = .{ .stencil_apart = true } },
+    };
+    for (cases) |case| {
+        const violations = try passViolations(case.opts);
+        if (violations == 0) {
+            std.debug.print("the fake did not count: {s}\n", .{case.name});
+            return error.TestExpectedViolation;
+        }
+    }
+}
+
+/// What a pipeline and the pass it draws in are made of; the defaults are a valid pair.
+const DrawOpts = struct {
+    pipe_samples: u32 = 4,
+    pipe_depth_format: vc.VkFormat = vc.VK_FORMAT_D32_SFLOAT,
+    pipe_stencil_format: vc.VkFormat = 0,
+    depth_write: bool = true,
+    stencil_write: bool = false,
+    pass_samples: u32 = 4,
+    /// A pass that holds depth read-only (and stencil, when it has any).
+    read_only: bool = false,
+    /// What a pipeline breaks: a depth bias clamp on a device without the feature, alpha to coverage, no depth-stencil state for a
+    /// depth format, a depth test of a format the pipeline does not name, no dynamic stencil reference.
+    bias_clamp_without_feature: bool = false,
+    alpha_to_coverage: bool = false,
+    omit_depth_state: bool = false,
+    test_without_format: bool = false,
+    static_stencil_reference: bool = false,
+};
+
+/// Makes a graphics pipeline of `o`, runs a pass of `o` that draws once with it, and returns the violations.
+fn drawViolations(o: DrawOpts) !u32 {
+    reset(.{});
+    defer reset(.{});
+    seen.core_features.depthBiasClamp = @intFromBool(!o.bias_clamp_without_feature);
+    var g = try Gfx.init();
+    const words = [_]u32{ 0x07230203, 0x00010300, 0, 8, 0 };
+    var module: vc.VkShaderModule = null;
+    try vk.check(impl.vkCreateShaderModule(null, &.{ .sType = vc.VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = words.len * 4, .pCode = &words }, null, &module));
+    var layout: vc.VkPipelineLayout = null;
+    try vk.check(impl.vkCreatePipelineLayout(null, &.{ .sType = vc.VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO }, null, &layout));
+    const stage: vc.VkPipelineShaderStageCreateInfo = .{ .sType = vc.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = vc.VK_SHADER_STAGE_VERTEX_BIT, .module = module, .pName = "vs" };
+    const color_format = [_]vc.VkFormat{vc.VK_FORMAT_R8G8B8A8_UNORM};
+    const rendering: vc.VkPipelineRenderingCreateInfo = .{
+        .sType = vc.VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+        .colorAttachmentCount = 1,
+        .pColorAttachmentFormats = &color_format,
+        .depthAttachmentFormat = o.pipe_depth_format,
+        .stencilAttachmentFormat = o.pipe_stencil_format,
+    };
+    const face: vc.VkStencilOpState = .{ .failOp = vc.VK_STENCIL_OP_KEEP, .passOp = if (o.stencil_write) vc.VK_STENCIL_OP_REPLACE else vc.VK_STENCIL_OP_KEEP, .depthFailOp = vc.VK_STENCIL_OP_KEEP, .compareOp = vc.VK_COMPARE_OP_ALWAYS, .compareMask = 0xFF, .writeMask = 0xFF };
+    const depth_state: vc.VkPipelineDepthStencilStateCreateInfo = .{
+        .sType = vc.VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+        .depthTestEnable = @intFromBool(o.pipe_depth_format != 0 or o.test_without_format),
+        .depthWriteEnable = @intFromBool(o.pipe_depth_format != 0 and o.depth_write),
+        .depthCompareOp = vc.VK_COMPARE_OP_LESS,
+        .stencilTestEnable = @intFromBool(o.pipe_stencil_format != 0),
+        .front = face,
+        .back = face,
+    };
+    const no_binding = [_]vc.VkVertexInputBindingDescription{.{}};
+    const no_attribute = [_]vc.VkVertexInputAttributeDescription{.{}};
+    const vertex_input: vc.VkPipelineVertexInputStateCreateInfo = .{ .sType = vc.VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, .pVertexBindingDescriptions = &no_binding, .pVertexAttributeDescriptions = &no_attribute };
+    const assembly: vc.VkPipelineInputAssemblyStateCreateInfo = .{ .sType = vc.VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, .topology = vc.VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST };
+    const viewport: vc.VkPipelineViewportStateCreateInfo = .{ .sType = vc.VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .scissorCount = 1 };
+    const raster: vc.VkPipelineRasterizationStateCreateInfo = .{ .sType = vc.VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .polygonMode = vc.VK_POLYGON_MODE_FILL, .lineWidth = 1, .depthBiasEnable = @intFromBool(o.bias_clamp_without_feature), .depthBiasClamp = if (o.bias_clamp_without_feature) 0.5 else 0 };
+    const multisample: vc.VkPipelineMultisampleStateCreateInfo = .{ .sType = vc.VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = o.pipe_samples, .alphaToCoverageEnable = @intFromBool(o.alpha_to_coverage) };
+    const blend_attachment: vc.VkPipelineColorBlendAttachmentState = .{ .colorWriteMask = 0xF };
+    const blend: vc.VkPipelineColorBlendStateCreateInfo = .{ .sType = vc.VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1, .pAttachments = &blend_attachment };
+    const dynamic = [_]vc.VkDynamicState{ vc.VK_DYNAMIC_STATE_VIEWPORT, vc.VK_DYNAMIC_STATE_SCISSOR, vc.VK_DYNAMIC_STATE_STENCIL_REFERENCE };
+    const dynamic_state: vc.VkPipelineDynamicStateCreateInfo = .{ .sType = vc.VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = if (o.static_stencil_reference) 2 else dynamic.len, .pDynamicStates = &dynamic };
+    const has_depth_state = (o.pipe_depth_format != 0 or o.pipe_stencil_format != 0 or o.test_without_format) and !o.omit_depth_state;
+    const create: vc.VkGraphicsPipelineCreateInfo = .{
+        .sType = vc.VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+        .pNext = &rendering,
+        .stageCount = 1,
+        .pStages = &stage,
+        .pVertexInputState = &vertex_input,
+        .pInputAssemblyState = &assembly,
+        .pViewportState = &viewport,
+        .pRasterizationState = &raster,
+        .pMultisampleState = &multisample,
+        .pDepthStencilState = if (has_depth_state) &depth_state else null,
+        .pColorBlendState = &blend,
+        .pDynamicState = &dynamic_state,
+        .layout = layout,
+        .basePipelineIndex = -1,
+    };
+    var pipeline: vc.VkPipeline = null;
+    if (impl.vkCreateGraphicsPipelines(null, null, 1, &create, null, &pipeline) != vc.VK_SUCCESS) return seen.violations;
+    if (seen.violations != 0) return seen.violations;
+
+    const color = try g.image(vc.VK_FORMAT_R8G8B8A8_UNORM, o.pass_samples, vc.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+    const depth = try g.image(vc.VK_FORMAT_D32_SFLOAT_S8_UINT, o.pass_samples, vc.VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+    const color_view = try g.view(color, vc.VK_FORMAT_R8G8B8A8_UNORM, vc.VK_IMAGE_ASPECT_COLOR_BIT);
+    const depth_view = try g.view(depth, vc.VK_FORMAT_D32_SFLOAT_S8_UINT, vc.VK_IMAGE_ASPECT_DEPTH_BIT | vc.VK_IMAGE_ASPECT_STENCIL_BIT);
+    const ds_layout: vc.VkImageLayout = if (o.read_only) vc.VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL else vc.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    g.transition(color, vc.VK_IMAGE_ASPECT_COLOR_BIT, vc.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    g.transition(depth, vc.VK_IMAGE_ASPECT_DEPTH_BIT | vc.VK_IMAGE_ASPECT_STENCIL_BIT, ds_layout);
+    var color_att = attachmentInfo(color_view, vc.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, vc.VK_ATTACHMENT_LOAD_OP_CLEAR, vc.VK_ATTACHMENT_STORE_OP_STORE);
+    color_att.clearValue = .{ .color = .{ .float32 = .{ 0, 0, 0, 1 } } };
+    const load: vc.VkAttachmentLoadOp = if (o.read_only) vc.VK_ATTACHMENT_LOAD_OP_LOAD else vc.VK_ATTACHMENT_LOAD_OP_CLEAR;
+    const store: vc.VkAttachmentStoreOp = if (o.read_only) vc.VK_ATTACHMENT_STORE_OP_NONE else vc.VK_ATTACHMENT_STORE_OP_STORE;
+    const depth_att = attachmentInfo(depth_view, ds_layout, load, store);
+    const info: vc.VkRenderingInfo = .{
+        .sType = vc.VK_STRUCTURE_TYPE_RENDERING_INFO,
+        .renderArea = .{ .offset = .{ .x = 0, .y = 0 }, .extent = .{ .width = 4, .height = 4 } },
+        .layerCount = 1,
+        .colorAttachmentCount = 1,
+        .pColorAttachments = &color_att,
+        .pDepthAttachment = &depth_att,
+        .pStencilAttachment = &depth_att,
+    };
+    impl.vkCmdBeginRendering(g.cmd, &info);
+    impl.vkCmdBindPipeline(g.cmd, vc.VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    impl.vkCmdSetViewport(g.cmd, 0, 1, &[_]vc.VkViewport{.{ .x = 0, .y = 0, .width = 4, .height = 4, .minDepth = 0, .maxDepth = 1 }});
+    impl.vkCmdSetScissor(g.cmd, 0, 1, &[_]vc.VkRect2D{.{ .offset = .{ .x = 0, .y = 0 }, .extent = .{ .width = 4, .height = 4 } }});
+    impl.vkCmdDraw(g.cmd, 3, 1, 0, 0);
+    impl.vkCmdEndRendering(g.cmd);
+    try g.finish();
+    return seen.violations;
+}
+
+test "the fake checks a draw's pipeline against the samples, depth and stencil formats of the pass and what the pass holds read-only" {
+    // the pipelines below are made for the combined D32_SFLOAT_S8_UINT format of the pass: both aspects, one format
+    const both = vc.VK_FORMAT_D32_SFLOAT_S8_UINT;
+    try std.testing.expectEqual(@as(u32, 0), try drawViolations(.{ .pipe_depth_format = both, .pipe_stencil_format = both }));
+    try std.testing.expectEqual(@as(u32, 0), try drawViolations(.{ .pipe_depth_format = both, .pipe_stencil_format = both, .depth_write = false, .read_only = true }));
+    const misuses = [_]struct { name: []const u8, opts: DrawOpts }{
+        .{ .name = "a pipeline of one sample in a pass of four", .opts = .{ .pipe_depth_format = both, .pipe_stencil_format = both, .pipe_samples = 1 } },
+        .{ .name = "a pipeline of four samples in a pass of one", .opts = .{ .pipe_depth_format = both, .pipe_stencil_format = both, .pass_samples = 1 } },
+        .{ .name = "a pipeline with no depth format in a pass with depth", .opts = .{ .pipe_depth_format = 0 } },
+        .{ .name = "a pipeline with no stencil format in a pass with stencil", .opts = .{ .pipe_depth_format = both } },
+        .{ .name = "a pipeline of another depth format", .opts = .{ .pipe_depth_format = vc.VK_FORMAT_D32_SFLOAT, .pipe_stencil_format = both } },
+        .{ .name = "a pipeline that writes depth in a pass that holds it read-only", .opts = .{ .pipe_depth_format = both, .pipe_stencil_format = both, .read_only = true } },
+        .{ .name = "a pipeline that writes stencil in a pass that holds it read-only", .opts = .{ .pipe_depth_format = both, .pipe_stencil_format = both, .depth_write = false, .stencil_write = true, .read_only = true } },
+    };
+    for (misuses) |case| {
+        if (try drawViolations(case.opts) == 0) {
+            std.debug.print("the fake did not count: {s}\n", .{case.name});
+            return error.TestExpectedViolation;
+        }
+    }
+}
+
+test "the fake counts the image and view creations the port never makes" {
+    reset(.{});
+    defer reset(.{});
+    var g = try Gfx.init();
+    const usage = vc.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    // multisampled images: four samples, one 2D level and layer, no storage, no cube, always an attachment
+    const Make = struct { samples: u32 = 4, mips: u32 = 1, layers: u32 = 1, usage: u32 = usage, flags: u32 = 0 };
+    const cases = [_]Make{
+        .{ .samples = 2 },
+        .{ .mips = 2 },
+        .{ .layers = 2 },
+        .{ .usage = usage | vc.VK_IMAGE_USAGE_STORAGE_BIT },
+        .{ .flags = vc.VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT },
+        .{ .usage = vc.VK_IMAGE_USAGE_TRANSFER_DST_BIT },
+    };
+    for (cases) |m| {
+        seen.violations = 0;
+        var im: vc.VkImage = null;
+        const info: vc.VkImageCreateInfo = .{ .sType = vc.VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .flags = m.flags, .imageType = vc.VK_IMAGE_TYPE_2D, .format = vc.VK_FORMAT_R8G8B8A8_UNORM, .extent = .{ .width = 4, .height = 4, .depth = 1 }, .mipLevels = m.mips, .arrayLayers = m.layers, .samples = m.samples, .tiling = vc.VK_IMAGE_TILING_OPTIMAL, .usage = m.usage };
+        _ = impl.vkCreateImage(null, &info, null, &im);
+        try std.testing.expect(seen.violations > 0);
+    }
+    // a view of aspects the image lacks, and of a multisampled image as an array
+    seen.violations = 0;
+    const depth = try g.image(vc.VK_FORMAT_D32_SFLOAT, 4, vc.VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+    _ = try g.view(depth, vc.VK_FORMAT_D32_SFLOAT, vc.VK_IMAGE_ASPECT_DEPTH_BIT);
+    try std.testing.expectEqual(@as(u32, 0), seen.violations);
+    var stencil_view: vc.VkImageView = null;
+    _ = impl.vkCreateImageView(null, &.{ .sType = vc.VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = depth, .viewType = vc.VK_IMAGE_VIEW_TYPE_2D, .format = vc.VK_FORMAT_D32_SFLOAT, .subresourceRange = .{ .aspectMask = vc.VK_IMAGE_ASPECT_STENCIL_BIT, .levelCount = 1, .layerCount = 1 } }, null, &stencil_view);
+    try std.testing.expect(seen.violations > 0);
+    seen.violations = 0;
+    var array_view: vc.VkImageView = null;
+    _ = impl.vkCreateImageView(null, &.{ .sType = vc.VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = depth, .viewType = vc.VK_IMAGE_VIEW_TYPE_2D_ARRAY, .format = vc.VK_FORMAT_D32_SFLOAT, .subresourceRange = .{ .aspectMask = vc.VK_IMAGE_ASPECT_DEPTH_BIT, .levelCount = 1, .layerCount = 1 } }, null, &array_view);
+    try std.testing.expect(seen.violations > 0);
+}
+
+test "the fake counts a pipeline state the port never builds: formats, depth-stencil state, bias clamp, samples, alpha to coverage" {
+    const both = vc.VK_FORMAT_D32_SFLOAT_S8_UINT;
+    // the pipeline is refused at creation, so these runs end before the pass
+    const misuses = [_]struct { name: []const u8, opts: DrawOpts }{
+        .{ .name = "two samples", .opts = .{ .pipe_depth_format = both, .pipe_stencil_format = both, .pipe_samples = 2 } },
+        .{ .name = "a color format as the depth format", .opts = .{ .pipe_depth_format = vc.VK_FORMAT_R8G8B8A8_UNORM } },
+        .{ .name = "a stencil format that is not the depth format", .opts = .{ .pipe_depth_format = vc.VK_FORMAT_D32_SFLOAT, .pipe_stencil_format = both } },
+        .{ .name = "a stencil format with no stencil plane", .opts = .{ .pipe_depth_format = both, .pipe_stencil_format = vc.VK_FORMAT_D32_SFLOAT } },
+        .{ .name = "a depth format and no depth-stencil state", .opts = .{ .pipe_depth_format = both, .pipe_stencil_format = both, .omit_depth_state = true } },
+        .{ .name = "a depth test with no depth format", .opts = .{ .test_without_format = true } },
+        .{ .name = "a bias clamp on a device without the feature", .opts = .{ .pipe_depth_format = both, .pipe_stencil_format = both, .bias_clamp_without_feature = true } },
+        .{ .name = "alpha to coverage of one sample", .opts = .{ .pipe_depth_format = both, .pipe_stencil_format = both, .pipe_samples = 1, .alpha_to_coverage = true, .pass_samples = 1 } },
+        .{ .name = "a stencil test with a static reference", .opts = .{ .pipe_depth_format = both, .pipe_stencil_format = both, .static_stencil_reference = true } },
+    };
+    for (misuses) |case| {
+        if (try drawViolations(case.opts) == 0) {
+            std.debug.print("the fake did not count: {s}\n", .{case.name});
+            return error.TestExpectedViolation;
+        }
+    }
+    // and alpha to coverage of four samples is fine
+    try std.testing.expectEqual(@as(u32, 0), try drawViolations(.{ .pipe_depth_format = both, .pipe_stencil_format = both, .alpha_to_coverage = true }));
 }

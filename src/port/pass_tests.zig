@@ -467,14 +467,14 @@ test "render pass descriptor rules are reported at finish" {
     try t.expectEqualStrings("In wgpuCommandEncoderFinish: color attachment 0 has no store op (Store or Discard)", passError(&rig, passDesc(&.{attachmentOf(v, clear, c.WGPUStoreOp_Undefined)})));
     var with_resolve = ok;
     with_resolve.resolveTarget = big;
-    try t.expectEqualStrings("In wgpuCommandEncoderFinish: resolve targets arrive with slice c3 of the port", passError(&rig, passDesc(&.{with_resolve})));
+    try t.expectEqualStrings("In wgpuCommandEncoderFinish: color attachment 0: has a resolve target but is not multisampled", passError(&rig, passDesc(&.{with_resolve})));
     var with_slice = ok;
     with_slice.depthSlice = 0;
     try t.expectEqualStrings("In wgpuCommandEncoderFinish: color attachment 0 has a depth slice but is not a 3D texture", passError(&rig, passDesc(&.{with_slice})));
     var d = passDesc(&.{ok});
     const ds: c.WGPURenderPassDepthStencilAttachment = .{ .view = v };
     d.depthStencilAttachment = &ds;
-    try t.expectEqualStrings("In wgpuCommandEncoderFinish: depth-stencil attachments arrive with slice c3 of the port", passError(&rig, d));
+    try t.expectEqualStrings("In wgpuCommandEncoderFinish: the depth-stencil attachment has the format rgba8unorm, which has no depth or stencil", passError(&rig, d));
     d.depthStencilAttachment = null;
     const writes: c.WGPUPassTimestampWrites = .{};
     d.timestampWrites = &writes;

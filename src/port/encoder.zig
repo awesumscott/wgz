@@ -42,13 +42,38 @@ pub const ColorAttachment = struct {
     clear_value: [4]f64,
     /// Discard at the end (else store).
     discard: bool,
+    /// The single-sampled view this multisampled attachment resolves into at the end of the pass.
+    resolve: ?*TextureView = null,
 };
 
-/// A render pass, as recorded: its attachments and the extent they share.
+/// The depth-stencil attachment of a render pass, as recorded. An aspect the format lacks has its flags false; a read-only one
+/// is loaded and never stored.
+pub const DepthAttachment = struct {
+    view: *TextureView,
+    has_depth: bool,
+    has_stencil: bool,
+    depth_clear: bool,
+    depth_clear_value: f32,
+    depth_discard: bool,
+    depth_read_only: bool,
+    stencil_clear: bool,
+    stencil_clear_value: u32,
+    stencil_discard: bool,
+    stencil_read_only: bool,
+
+    /// Whether every aspect the format has is read-only (the attachment stays in a read-only layout).
+    pub fn readOnly(self: DepthAttachment) bool {
+        return (!self.has_depth or self.depth_read_only) and (!self.has_stencil or self.stencil_read_only);
+    }
+};
+
+/// A render pass, as recorded: its attachments, the extent they share and their sample count.
 pub const RenderPass = struct {
     colors: []const ColorAttachment,
+    depth: ?DepthAttachment = null,
     width: u32,
     height: u32,
+    samples: u32 = 1,
 };
 
 /// A copy between a buffer and a texture, as recorded. `row_texels` and `image_rows` are zero for tightly packed data.
@@ -131,6 +156,7 @@ pub fn bufferTextureProblem(dev: *const Device, b: BufferSide, t: TextureSide, e
     if (t.texture.object.state() == .invalid) return .init("the texture is invalid");
     if (b.buffer.device != dev or t.texture.device != dev) return .init("the buffer or the texture belongs to another device than the encoder");
     const spec = t.texture.resolved.?.spec;
+    if (t.texture.info.sample_count != 1) return .init("a multisampled texture is not copied to or from a buffer");
     if (errors.validation) {
         const want_buffer: u64 = if (dir == .to_buffer) c.WGPUBufferUsage_CopyDst else c.WGPUBufferUsage_CopySrc;
         const want_texture: u64 = if (dir == .to_buffer) c.WGPUTextureUsage_CopySrc else c.WGPUTextureUsage_CopyDst;
@@ -158,6 +184,8 @@ pub fn textureTextureProblem(dev: *const Device, src: TextureSide, dst: TextureS
     const d = dst.texture.info;
     if (!format.copyCompatible(s.format, d.format)) return .init("the textures have different formats");
     if (s.dimension != d.dimension) return .init("the textures have different dimensions");
+    if (s.sample_count != d.sample_count) return .init("the textures have different sample counts");
+    if (s.sample_count != 1) return .init("the port does not copy multisampled textures");
     const spec = src.texture.resolved.?.spec;
     const src_aspect = format.aspectOf(spec, src.aspect) orelse return .init("the format has no such source aspect");
     const dst_aspect = format.aspectOf(spec, dst.aspect) orelse return .init("the format has no such destination aspect");
@@ -180,18 +208,17 @@ pub fn textureTextureProblem(dev: *const Device, src: TextureSide, dst: TextureS
 
 /// Why a render pass descriptor is not allowed, or null. A descriptor with something the port does not do yet is reported as such.
 pub fn renderPassProblem(dev: *const Device, desc: *const c.WGPURenderPassDescriptor) ?events.Message {
-    if (desc.depthStencilAttachment != null) return .init("depth-stencil attachments arrive with slice c3 of the port");
     if (desc.timestampWrites != null) return .init("timestamp writes arrive with slice c5 of the port");
-    if (desc.colorAttachmentCount == 0) return .init("a render pass has at least one attachment");
+    if (desc.colorAttachmentCount == 0 and desc.depthStencilAttachment == null) return .init("a render pass has at least one attachment");
     if (desc.colorAttachmentCount > dev.limits.maxColorAttachments) return .print("{d} color attachments are above maxColorAttachments {d}", .{ desc.colorAttachmentCount, dev.limits.maxColorAttachments });
     var width: u32 = 0;
     var height: u32 = 0;
+    var samples: u32 = 0;
     var bytes: u32 = 0;
     for (desc.colorAttachments[0..desc.colorAttachmentCount], 0..) |att, i| {
         const view: *const TextureView = object.cast(TextureView, att.view, "wgpuCommandEncoderBeginRenderPass");
         if (view.object.state() == .invalid) return .print("color attachment {d} is an invalid texture view", .{i});
         if (view.texture.device != dev) return .print("color attachment {d} belongs to another device than the encoder", .{i});
-        if (att.resolveTarget != null) return .init("resolve targets arrive with slice c3 of the port");
         if (att.loadOp != c.WGPULoadOp_Load and att.loadOp != c.WGPULoadOp_Clear) return .print("color attachment {d} has no load op (Load or Clear)", .{i});
         if (att.storeOp != c.WGPUStoreOp_Store and att.storeOp != c.WGPUStoreOp_Discard) return .print("color attachment {d} has no store op (Store or Discard)", .{i});
         const spec = view.texture.resolved.?.spec;
@@ -203,9 +230,13 @@ pub fn renderPassProblem(dev: *const Device, desc: *const c.WGPURenderPassDescri
         if (i == 0) {
             width = view.width();
             height = view.height();
+            samples = view.texture.info.sample_count;
         } else if (view.width() != width or view.height() != height) {
             return .print("color attachment {d} is {d}x{d}, the first is {d}x{d}", .{ i, view.width(), view.height(), width, height });
+        } else if (view.texture.info.sample_count != samples) {
+            return .print("color attachment {d} has {d} samples, the first has {d}", .{ i, view.texture.info.sample_count, samples });
         }
+        if (att.resolveTarget) |target| if (resolveProblem(dev, view, object.cast(TextureView, target, "wgpuCommandEncoderBeginRenderPass"), desc.colorAttachments[0..i])) |m| return .print("color attachment {d}: {s}", .{ i, m.text() });
         if (!errors.validation) continue;
         if (view.info.usage & c.WGPUTextureUsage_RenderAttachment == 0) return .print("color attachment {d} lacks the RENDER_ATTACHMENT usage", .{i});
         if (!spec.render or spec.isDepthStencil()) return .print("color attachment {d} has the format {s}, which is not a color render target", .{ i, spec.name });
@@ -216,6 +247,73 @@ pub fn renderPassProblem(dev: *const Device, desc: *const c.WGPURenderPassDescri
         }
     }
     if (errors.validation and bytes > dev.limits.maxColorAttachmentBytesPerSample) return .print("the attachments take {d} bytes per sample, above maxColorAttachmentBytesPerSample {d}", .{ bytes, dev.limits.maxColorAttachmentBytesPerSample });
+    if (desc.depthStencilAttachment) |ds| {
+        const shared: ?Shared = if (desc.colorAttachmentCount == 0) null else .{ .width = width, .height = height, .samples = samples };
+        if (depthStencilProblem(dev, ds, shared)) |m| return .print("the depth-stencil attachment {s}", .{m.text()});
+    }
+    return null;
+}
+
+/// Why `target` cannot be where the multisampled color attachment `view` resolves to, or null. `earlier` are the color attachments
+/// before it, which the target must not be a subresource of (a target is a single-sampled attachment of its own).
+fn resolveProblem(dev: *const Device, view: *const TextureView, target: *const TextureView, earlier: []const c.WGPURenderPassColorAttachment) ?events.Message {
+    if (target.object.state() == .invalid) return .init("has an invalid resolve target");
+    if (target.texture.device != dev) return .init("has a resolve target of another device than the encoder");
+    if (view.texture.info.sample_count == 1) return .init("has a resolve target but is not multisampled");
+    if (target.texture.info.sample_count != 1) return .init("has a multisampled resolve target");
+    if (target.info.dimension != c.WGPUTextureViewDimension_2D or target.info.mip_count != 1 or target.info.layer_count != 1) return .init("has a resolve target that is not a single-level, single-layer 2D view");
+    if (target.width() != view.width() or target.height() != view.height()) return .print("is {d}x{d}, and its resolve target {d}x{d}", .{ view.width(), view.height(), target.width(), target.height() });
+    if (target.texture.info.format != view.texture.info.format) return .init("has a resolve target of another format");
+    if (!errors.validation) return null;
+    if (target.info.usage & c.WGPUTextureUsage_RenderAttachment == 0) return .init("has a resolve target that lacks the RENDER_ATTACHMENT usage");
+    if (!format.resolvable(view.texture.resolved.?.spec)) return .print("has the format {s}, which does not resolve", .{view.texture.resolved.?.spec.name});
+    for (earlier) |att| {
+        const other: *const TextureView = object.cast(TextureView, att.view, "wgpuCommandEncoderBeginRenderPass");
+        const same_target = other.texture == target.texture and other.info.base_mip == target.info.base_mip and other.info.base_layer == target.info.base_layer;
+        const same_resolve = if (att.resolveTarget) |r| blk: {
+            const ot: *const TextureView = object.cast(TextureView, r, "wgpuCommandEncoderBeginRenderPass");
+            break :blk ot.texture == target.texture and ot.info.base_mip == target.info.base_mip and ot.info.base_layer == target.info.base_layer;
+        } else false;
+        if (same_target or same_resolve) return .init("has a resolve target that is the same texture subresource as an earlier attachment");
+    }
+    return null;
+}
+
+/// What the color attachments of a pass settle for the depth-stencil attachment: the extent and sample count they share.
+const Shared = struct { width: u32, height: u32, samples: u32 };
+
+/// Why a depth-stencil attachment is not allowed (the message continues "the depth-stencil attachment ..."), or null. `shared` is
+/// the extent and sample count of the color attachments, or null when there are none.
+fn depthStencilProblem(dev: *const Device, ds: *const c.WGPURenderPassDepthStencilAttachment, shared: ?Shared) ?events.Message {
+    const view: *const TextureView = object.cast(TextureView, ds.view, "wgpuCommandEncoderBeginRenderPass");
+    if (view.object.state() == .invalid) return .init("is an invalid texture view");
+    if (view.texture.device != dev) return .init("belongs to another device than the encoder");
+    const spec = view.texture.resolved.?.spec;
+    if (!spec.isDepthStencil()) return .print("has the format {s}, which has no depth or stencil", .{spec.name});
+    if (view.info.dimension != c.WGPUTextureViewDimension_2D or view.info.mip_count != 1 or view.info.layer_count != 1) return .init("is not a single-level, single-layer 2D view");
+    if (view.info.aspect != format.wholeAspect(spec)) return .init("is a view of one aspect of its format, and a depth-stencil attachment shows them all");
+    if (shared) |s| {
+        if (view.width() != s.width or view.height() != s.height) return .print("is {d}x{d}, the color attachments {d}x{d}", .{ view.width(), view.height(), s.width, s.height });
+        if (view.texture.info.sample_count != s.samples) return .print("has {d} samples, the color attachments {d}", .{ view.texture.info.sample_count, s.samples });
+    }
+    inline for (.{ .{ "depth", spec.aspects.depth, ds.depthReadOnly != 0, ds.depthLoadOp, ds.depthStoreOp }, .{ "stencil", spec.aspects.stencil, ds.stencilReadOnly != 0, ds.stencilLoadOp, ds.stencilStoreOp } }) |a| {
+        const name = a[0];
+        const present: bool = a[1];
+        const read_only: bool = a[2];
+        const load_op: c.WGPULoadOp = a[3];
+        const store_op: c.WGPUStoreOp = a[4];
+        if (!present) {
+            if (errors.validation and (load_op != c.WGPULoadOp_Undefined or store_op != c.WGPUStoreOp_Undefined)) return .print("has " ++ name ++ " operations, and the format {s} has no " ++ name, .{spec.name});
+        } else if (read_only) {
+            if (errors.validation and (load_op != c.WGPULoadOp_Undefined or store_op != c.WGPUStoreOp_Undefined)) return .init("has " ++ name ++ " operations on a read-only aspect");
+        } else {
+            if (load_op != c.WGPULoadOp_Load and load_op != c.WGPULoadOp_Clear) return .init("has no " ++ name ++ " load op (Load or Clear)");
+            if (store_op != c.WGPUStoreOp_Store and store_op != c.WGPUStoreOp_Discard) return .init("has no " ++ name ++ " store op (Store or Discard)");
+        }
+    }
+    if (!errors.validation) return null;
+    if (view.info.usage & c.WGPUTextureUsage_RenderAttachment == 0) return .init("lacks the RENDER_ATTACHMENT usage");
+    if (spec.aspects.depth and ds.depthReadOnly == 0 and ds.depthLoadOp == c.WGPULoadOp_Clear and !(ds.depthClearValue >= 0 and ds.depthClearValue <= 1)) return .print("has the depth clear value {d}, which is not within 0 to 1", .{ds.depthClearValue});
     return null;
 }
 
@@ -365,9 +463,12 @@ pub const CommandEncoder = struct {
             self.stop(.out_of_memory, .init("out of memory"));
             return pass;
         };
-        if (!self.reserve(n)) return pass;
+        var resolves: usize = 0;
+        for (desc.colorAttachments[0..n]) |att| resolves += @intFromBool(att.resolveTarget != null);
+        if (!self.reserve(n + resolves + @intFromBool(desc.depthStencilAttachment != null))) return pass;
         var width: u32 = 0;
         var height: u32 = 0;
+        var samples: u32 = 1;
         for (desc.colorAttachments[0..n], colors, 0..) |att, *out, i| {
             const view = object.cast(TextureView, att.view, "wgpuCommandEncoderBeginRenderPass");
             out.* = .{
@@ -379,15 +480,49 @@ pub const CommandEncoder = struct {
             if (i == 0) {
                 width = view.width();
                 height = view.height();
+                samples = view.texture.info.sample_count;
+            }
+            object.retain(view);
+            self.refs.appendAssumeCapacity(.{ .view = view });
+            if (att.resolveTarget) |target| {
+                const rv = object.cast(TextureView, target, "wgpuCommandEncoderBeginRenderPass");
+                out.resolve = rv;
+                object.retain(rv);
+                self.refs.appendAssumeCapacity(.{ .view = rv });
+            }
+        }
+        var depth: ?DepthAttachment = null;
+        if (desc.depthStencilAttachment) |ds| {
+            const view = object.cast(TextureView, ds.*.view, "wgpuCommandEncoderBeginRenderPass");
+            const spec = view.texture.resolved.?.spec;
+            depth = .{
+                .view = view,
+                .has_depth = spec.aspects.depth,
+                .has_stencil = spec.aspects.stencil,
+                .depth_clear = ds.*.depthLoadOp == c.WGPULoadOp_Clear,
+                .depth_clear_value = if (ds.*.depthClearValue == ds.*.depthClearValue) ds.*.depthClearValue else 0, // NaN is the undefined value
+                .depth_discard = ds.*.depthStoreOp == c.WGPUStoreOp_Discard,
+                .depth_read_only = ds.*.depthReadOnly != 0,
+                .stencil_clear = ds.*.stencilLoadOp == c.WGPULoadOp_Clear,
+                .stencil_clear_value = ds.*.stencilClearValue,
+                .stencil_discard = ds.*.stencilStoreOp == c.WGPUStoreOp_Discard,
+                .stencil_read_only = ds.*.stencilReadOnly != 0,
+            };
+            if (n == 0) {
+                width = view.width();
+                height = view.height();
+                samples = view.texture.info.sample_count;
             }
             object.retain(view);
             self.refs.appendAssumeCapacity(.{ .view = view });
         }
-        self.commands.appendAssumeCapacity(.{ .begin_render_pass = .{ .colors = colors, .width = width, .height = height } });
+        self.commands.appendAssumeCapacity(.{ .begin_render_pass = .{ .colors = colors, .depth = depth, .width = width, .height = height, .samples = samples } });
         self.pass_open = true;
         self.pass_name = "render";
         pass.recording = true;
         pass.colors = colors;
+        pass.depth = depth;
+        pass.samples = samples;
         pass.width = width;
         pass.height = height;
         return pass;
@@ -444,11 +579,23 @@ pub fn rangeSize(buffer_size: u64, offset: u64, size: u64) ?u64 {
     return if (n > buffer_size - offset) null else n;
 }
 
-/// Why a pipeline whose color targets are `formats` cannot be used in a pass with attachments `colors`, or null.
-pub fn passFitProblem(formats: []const c.WGPUTextureFormat, colors: []const ColorAttachment) ?events.Message {
+/// Why `pipeline` cannot be used in a pass with attachments `colors` and `depth` of `samples` samples, or null: the color formats, the
+/// depth-stencil format (or having none) and the sample count all match, and the pipeline writes no aspect the pass holds read-only
+/// (checked after the formats, so that it only ever sees a depth-stencil attachment of the pipeline's own format).
+pub fn passFitProblem(pipeline: *const RenderPipeline, colors: []const ColorAttachment, depth: ?DepthAttachment, samples: u32) ?events.Message {
+    const formats = pipeline.color_formats;
     if (formats.len != colors.len) return .print("the pipeline has {d} color targets and the pass {d} color attachments", .{ formats.len, colors.len });
     for (formats, colors, 0..) |f, att, i| {
         if (att.view.info.format != f) return .print("color target {d} of the pipeline is format {d} and the pass's attachment is format {d}", .{ i, f, att.view.info.format });
+    }
+    if (pipeline.depth_format) |f| {
+        const d = depth orelse return .print("the pipeline has the depth-stencil format {d} and the pass has no depth-stencil attachment", .{f});
+        if (d.view.texture.info.format != f) return .print("the pipeline's depth-stencil format is {d} and the pass's attachment is format {d}", .{ f, d.view.texture.info.format });
+    } else if (depth != null) return .init("the pipeline has no depth-stencil state and the pass has a depth-stencil attachment");
+    if (pipeline.samples != samples) return .print("the pipeline has {d} samples and the pass's attachments {d}", .{ pipeline.samples, samples });
+    if (depth) |d| {
+        if (pipeline.writes.depth and d.has_depth and d.depth_read_only) return .init("the pipeline writes depth and the pass holds it read-only");
+        if (pipeline.writes.stencil and d.has_stencil and d.stencil_read_only) return .init("the pipeline writes stencil and the pass holds it read-only");
     }
     return null;
 }
@@ -486,6 +633,8 @@ pub const RenderPassEncoder = struct {
     ended: bool = false,
     /// The attachments the pass was begun with (kept in the encoder's command stream) and the extent they share.
     colors: []const ColorAttachment = &.{},
+    depth: ?DepthAttachment = null,
+    samples: u32 = 1,
     width: u32 = 0,
     height: u32 = 0,
     /// What the pass has set so far (the encoder's references keep them alive).
@@ -524,7 +673,7 @@ pub const RenderPassEncoder = struct {
         const enc = self.encoder;
         if (p.stateProblem()) |m| return enc.stop(.validation, .print(op ++ ": {s}", .{m}));
         if (p.device != enc.device) return enc.stop(.validation, .init(op ++ ": the pipeline belongs to another device than the encoder"));
-        if (errors.validation) if (passFitProblem(p.color_formats, self.colors)) |m| return enc.stop(.validation, .print(op ++ ": {s}", .{m.text()}));
+        if (errors.validation) if (passFitProblem(p, self.colors, self.depth, self.samples)) |m| return enc.stop(.validation, .print(op ++ ": {s}", .{m.text()}));
         if (!enc.reserve(1)) return;
         enc.commands.appendAssumeCapacity(.{ .set_render_pipeline = p });
         object.retain(p);

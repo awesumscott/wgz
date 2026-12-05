@@ -81,6 +81,7 @@ pub fn writeTextureProblem(dev: *const Device, side: encoder.TextureSide, data_l
     if (tex.device != dev) return .init("the texture belongs to another device");
     if (errors.validation and tex.info.usage & c.WGPUTextureUsage_CopyDst == 0) return .init("the texture lacks the COPY_DST usage");
     const spec = tex.resolved.?.spec;
+    if (tex.info.sample_count != 1) return .init("a multisampled texture is not written");
     const aspect = format.aspectOf(spec, side.aspect) orelse return .init("the texture's format has no such aspect");
     const texel = format.copyTexel(spec, aspect, .from_buffer) orelse return .print("the format {s} cannot be written this way (a depth-stencil format is written one aspect at a time, and not every aspect can be)", .{spec.name});
     var text: [256]u8 = undefined;

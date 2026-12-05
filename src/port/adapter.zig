@@ -274,12 +274,13 @@ pub fn featureFromName(n: c.WGPUFeatureName) ?Feature {
     return std.enums.fromInt(Feature, n);
 }
 
-/// What `d` reports: a feature when the Vulkan device supports it and the slice that implements it has landed. Slice a1 has
-/// landed none; c3 adds `depth32float_stencil8`, c4 the float32 and bgra8 ones and c5 `timestamp_query`. `texture_formats_tier1`
-/// and `tier2` are never reported (wgpu-native reports neither on Vulkan), and neither are the features the front end lacks.
+/// What `d` reports: a feature when the Vulkan device supports it and the slice that implements it has landed. Slice c3 added
+/// `depth32float_stencil8`; c4 adds the float32 and bgra8 ones and c5 `timestamp_query`. `texture_formats_tier1` and `tier2` are
+/// never reported (wgpu-native reports neither on Vulkan), and neither are the features the front end lacks.
 pub fn featuresFor(d: *const Description) FeatureSet {
-    _ = d;
-    return .empty;
+    var set: FeatureSet = .empty;
+    if (format.depth32Stencil8Supported(&d.format_props)) set.insert(.depth32float_stencil8);
+    return set;
 }
 
 // ---------------------------------------------------------------- limits
@@ -640,9 +641,21 @@ test "info frees what it allocated when a later allocation fails" {
     }
 }
 
-test "no feature is reported yet, and unknown feature names map to none" {
-    const d = testDesc("a", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
-    try testing.expectEqual(@as(usize, 0), featuresFor(&d).count());
+test "depth32float-stencil8 is reported when D32_SFLOAT_S8_UINT is a sampled depth-stencil attachment, and unknown feature names map to none" {
+    var d = testDesc("a", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
+    try testing.expectEqual(@as(usize, 1), featuresFor(&d).count());
+    try testing.expect(featuresFor(&d).contains(.depth32float_stencil8));
+    const all = d.format_props.get(vc.VK_FORMAT_D32_SFLOAT_S8_UINT);
+    const lacks = [_]vc.VkFormatFeatureFlags{
+        all & ~@as(vc.VkFormatFeatureFlags, vc.VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT),
+        all & ~@as(vc.VkFormatFeatureFlags, vc.VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT),
+        all & ~@as(vc.VkFormatFeatureFlags, vc.VK_FORMAT_FEATURE_TRANSFER_DST_BIT),
+        0,
+    };
+    for (lacks) |features| {
+        d.format_props.set(vc.VK_FORMAT_D32_SFLOAT_S8_UINT, features);
+        try testing.expectEqual(@as(usize, 0), featuresFor(&d).count());
+    }
     try testing.expect(featureFromName(c.WGPUFeatureName_TimestampQuery) == Feature.timestamp_query);
     try testing.expect(featureFromName(c.WGPUFeatureName_TextureFormatsTier1) == null);
     try testing.expect(featureFromName(0xdead) == null);

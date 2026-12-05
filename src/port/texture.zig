@@ -116,7 +116,11 @@ pub fn descriptorProblem(buf: []u8, info: Info, view_format_count: usize, caps: 
     const resolved = format.resolve(info.format, caps.props) orelse return std.fmt.bufPrint(buf, "the format {d} is not supported by this device", .{info.format}) catch "the format is not supported";
     if (info.mip_levels == 0 or info.mip_levels > maxMips(info.width, info.height, info.depth())) return std.fmt.bufPrint(buf, "the mip level count {d} is not between 1 and {d}", .{ info.mip_levels, maxMips(info.width, info.height, info.depth()) }) catch "the mip level count is out of range";
     if (info.sample_count != 1 and info.sample_count != 4) return std.fmt.bufPrint(buf, "the sample count {d} is not 1 or 4", .{info.sample_count}) catch "the sample count is not 1 or 4";
-    if (info.sample_count != 1) return "multisampled textures arrive with slice c3 of the port";
+    if (info.sample_count != 1) {
+        // What Vulkan takes of a multisampled image: one 2D level and layer, and no storage binding.
+        if (info.dimension != c.WGPUTextureDimension_2D or info.depth_or_layers != 1 or info.mip_levels != 1) return "a multisampled texture is 2D with one mip level and one layer";
+        if (info.usage & usage_storage != 0) return "a multisampled texture cannot be a storage binding";
+    }
     if (view_format_count != 0) return "view formats are not supported by the port";
     if (!errors.validation) return null;
 
@@ -145,6 +149,10 @@ pub fn descriptorProblem(buf: []u8, info: Info, view_format_count: usize, caps: 
             if (info.width > l.maxTextureDimension3D or info.height > l.maxTextureDimension3D or info.depth_or_layers > l.maxTextureDimension3D) return std.fmt.bufPrint(buf, "the size {d}x{d}x{d} is above maxTextureDimension3D {d}", .{ info.width, info.height, info.depth_or_layers, l.maxTextureDimension3D }) catch "the size is too large";
             if (spec.isDepthStencil()) return "a 3D texture cannot have a depth or stencil format";
         },
+    }
+    if (info.sample_count != 1) {
+        if (!spec.multisample) return std.fmt.bufPrint(buf, "the format {s} cannot be multisampled", .{spec.name}) catch "the format cannot be multisampled";
+        if (info.usage & usage_attachment == 0) return "a multisampled texture is a render attachment";
     }
     if (info.usage & usage_attachment != 0 and !spec.render) return std.fmt.bufPrint(buf, "the format {s} cannot be a render attachment", .{spec.name}) catch "the format cannot be a render attachment";
     if (info.usage & usage_storage != 0) {
@@ -261,7 +269,7 @@ pub fn imageInfo(info: Info, r: format.Resolved) vc.VkImageCreateInfo {
     const is_3d = info.dimension == c.WGPUTextureDimension_3D;
     return .{
         .sType = vc.VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-        .flags = if (info.dimension == c.WGPUTextureDimension_2D and info.depth_or_layers >= 6 and info.width == info.height) vc.VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT else 0,
+        .flags = if (info.dimension == c.WGPUTextureDimension_2D and info.depth_or_layers >= 6 and info.width == info.height) vc.VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT else 0, // a multisampled texture has one layer
         .imageType = switch (info.dimension) {
             c.WGPUTextureDimension_1D => vc.VK_IMAGE_TYPE_1D,
             c.WGPUTextureDimension_3D => vc.VK_IMAGE_TYPE_3D,
@@ -271,7 +279,7 @@ pub fn imageInfo(info: Info, r: format.Resolved) vc.VkImageCreateInfo {
         .extent = .{ .width = info.width, .height = info.height, .depth = if (is_3d) info.depth_or_layers else 1 },
         .mipLevels = info.mip_levels,
         .arrayLayers = info.layers(),
-        .samples = vc.VK_SAMPLE_COUNT_1_BIT,
+        .samples = if (info.sample_count == 4) vc.VK_SAMPLE_COUNT_4_BIT else vc.VK_SAMPLE_COUNT_1_BIT,
         .tiling = vc.VK_IMAGE_TILING_OPTIMAL,
         .usage = vkUsage(info.usage, r),
         .sharingMode = vc.VK_SHARING_MODE_EXCLUSIVE,
@@ -807,8 +815,21 @@ test "texture descriptors: structural problems are always reported, WebGPU's rul
     bad = ok;
     bad.sample_count = 3;
     try t.expectEqualStrings("the sample count 3 is not 1 or 4", descriptorProblem(&buf, bad, 0, cp).?);
+    // Vulkan takes a multisampled image of one 2D level and layer, and never as a storage image.
     bad.sample_count = 4;
-    try t.expectEqualStrings("multisampled textures arrive with slice c3 of the port", descriptorProblem(&buf, bad, 0, cp).?);
+    try t.expectEqualStrings("a multisampled texture is 2D with one mip level and one layer", descriptorProblem(&buf, bad, 0, cp).?);
+    bad.mip_levels = 1;
+    bad.depth_or_layers = 2;
+    try t.expectEqualStrings("a multisampled texture is 2D with one mip level and one layer", descriptorProblem(&buf, bad, 0, cp).?);
+    bad.depth_or_layers = 1;
+    try t.expect(descriptorProblem(&buf, bad, 0, cp) == null);
+    bad.usage |= usage_storage;
+    try t.expectEqualStrings("a multisampled texture cannot be a storage binding", descriptorProblem(&buf, bad, 0, cp).?);
+    bad = ok;
+    bad.sample_count = 4;
+    bad.mip_levels = 1;
+    bad.dimension = c.WGPUTextureDimension_3D;
+    try t.expectEqualStrings("a multisampled texture is 2D with one mip level and one layer", descriptorProblem(&buf, bad, 0, cp).?);
     bad = ok;
     bad.dimension = 99;
     try t.expectEqualStrings("the dimension is not 1D, 2D or 3D", descriptorProblem(&buf, bad, 0, cp).?);
@@ -913,6 +934,18 @@ test "texture descriptors: the WebGPU usage, format and dimension rules" {
                 i.format = c.WGPUTextureFormat_Depth32FloatStencil8;
             }
         }.f, .message = "the format depth32float-stencil8 needs a feature the device was not created with" },
+        .{ .mutate = struct {
+            fn f(i: *Info) void {
+                i.sample_count = 4;
+            }
+        }.f, .message = "a multisampled texture is a render attachment" },
+        .{ .mutate = struct {
+            fn f(i: *Info) void {
+                i.sample_count = 4;
+                i.usage = usage_attachment;
+                i.format = c.WGPUTextureFormat_R8Snorm;
+            }
+        }.f, .message = "the format r8snorm cannot be multisampled" },
     };
     for (cases) |cs| {
         var i = base;

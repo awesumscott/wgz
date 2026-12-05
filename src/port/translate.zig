@@ -59,6 +59,8 @@ fn textureScope(batch: anytype, tex: *Texture, usages: state.TextureUsages) vc.V
 const copy_dst_only = state.TextureUsages.initMany(&.{.copy_dst});
 const copy_src_only = state.TextureUsages.initMany(&.{.copy_src});
 const attachment_only = state.TextureUsages.initMany(&.{.color_attachment});
+const depth_write_only = state.TextureUsages.initMany(&.{.depth_stencil_write});
+const depth_read_only = state.TextureUsages.initMany(&.{.depth_stencil_read});
 const present_only = state.TextureUsages.initMany(&.{.present});
 
 /// Zero-fills the uninitialised subresources of `r` (marking them initialised) with clears in `cmd`, just before the barrier of
@@ -232,31 +234,64 @@ fn vkViewport(x: f32, y: f32, w: f32, h: f32, min_depth: f32, max_depth: f32) vc
     return .{ .x = x, .y = y + h, .width = w, .height = -h, .minDepth = min_depth, .maxDepth = max_depth };
 }
 
+/// The most textures a pass touches: every color attachment, every resolve target and the depth-stencil attachment.
+const max_pass_textures = 17;
+
+/// Notes the use of `tex` as `usages` in the pass's one barrier unless an attachment already did (`seen` holds those).
+fn scopeOnce(batch: anytype, seen: *[max_pass_textures]*Texture, seen_count: *usize, tex: *Texture, usages: state.TextureUsages, serial: u64) void {
+    const known = for (seen[0..seen_count.*]) |s| {
+        if (s == tex) break true;
+    } else false;
+    if (known) return;
+    seen[seen_count.*] = tex;
+    seen_count.* += 1;
+    _ = textureScope(batch, tex, usages);
+    tex.last_use_serial = serial;
+}
+
+/// The depth-stencil attachment of a pass, as Vulkan's rendering attachment infos: one per aspect the format has. A read-only aspect
+/// is loaded and not stored. An aspect that is writable and holds nothing defined is cleared to zero in place of a load.
+fn depthInfos(d: encoder.DepthAttachment, depth: *vc.VkRenderingAttachmentInfo, stencil: *vc.VkRenderingAttachmentInfo) void {
+    const tex = d.view.texture;
+    const layout: vc.VkImageLayout = if (d.readOnly()) vc.VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL else vc.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    const base: vc.VkRenderingAttachmentInfo = .{ .sType = vc.VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = d.view.handle, .imageLayout = layout };
+    depth.* = base;
+    stencil.* = base;
+    const unwritten_depth = d.has_depth and !d.depth_read_only and !d.depth_clear and tex.isUninitLocked(attachmentRange(d.view, .depth));
+    const unwritten_stencil = d.has_stencil and !d.stencil_read_only and !d.stencil_clear and tex.isUninitLocked(attachmentRange(d.view, .stencil));
+    depth.loadOp = if (d.depth_read_only) vc.VK_ATTACHMENT_LOAD_OP_LOAD else loadOp(d.depth_clear or unwritten_depth);
+    depth.storeOp = if (d.depth_read_only) vc.VK_ATTACHMENT_STORE_OP_NONE else if (d.depth_discard) vc.VK_ATTACHMENT_STORE_OP_DONT_CARE else vc.VK_ATTACHMENT_STORE_OP_STORE;
+    depth.clearValue = .{ .depthStencil = .{ .depth = if (unwritten_depth) 0 else d.depth_clear_value, .stencil = 0 } };
+    stencil.loadOp = if (d.stencil_read_only) vc.VK_ATTACHMENT_LOAD_OP_LOAD else loadOp(d.stencil_clear or unwritten_stencil);
+    stencil.storeOp = if (d.stencil_read_only) vc.VK_ATTACHMENT_STORE_OP_NONE else if (d.stencil_discard) vc.VK_ATTACHMENT_STORE_OP_DONT_CARE else vc.VK_ATTACHMENT_STORE_OP_STORE;
+    stencil.clearValue = .{ .depthStencil = .{ .depth = 0, .stencil = if (unwritten_stencil) 0 else d.stencil_clear_value } };
+}
+
 /// Records one render pass's start: the barriers of its attachments (one scope each texture) and of the buffers its draws bind (one
 /// scope for the whole pass, `rest` being what the pass records), then `vkCmdBeginRendering`, then the state WebGPU starts a pass
 /// with: the viewport and scissor of the whole attachments and a stencil reference of 0.
 fn beginPass(dev: *Device, cmd: vc.VkCommandBuffer, pass: *const encoder.RenderPass, rest: []const encoder.Command, serial: u64) void {
-    var batch: state.Batch(9) = .{};
-    var seen: [8]*Texture = undefined;
+    // A read-only aspect is only loaded, and a read-only layout cannot be cleared into: whatever it holds that nobody defined is
+    // zero-filled before the pass.
+    if (pass.depth) |d| {
+        if (d.has_depth and d.depth_read_only) ensureInit(dev, cmd, d.view.texture, attachmentRange(d.view, .depth));
+        if (d.has_stencil and d.stencil_read_only) ensureInit(dev, cmd, d.view.texture, attachmentRange(d.view, .stencil));
+    }
+    var batch: state.Batch(max_pass_textures + 1) = .{};
+    var seen: [max_pass_textures]*Texture = undefined;
     var seen_count: usize = 0;
     for (pass.colors) |att| {
-        const tex = att.view.texture;
-        const known = for (seen[0..seen_count]) |s| {
-            if (s == tex) break true;
-        } else false;
-        if (known) continue;
-        seen[seen_count] = tex;
-        seen_count += 1;
-        _ = textureScope(&batch, tex, attachment_only);
-        tex.last_use_serial = serial;
+        scopeOnce(&batch, &seen, &seen_count, att.view.texture, attachment_only, serial);
+        if (att.resolve) |target| scopeOnce(&batch, &seen, &seen_count, target.texture, attachment_only, serial);
     }
+    if (pass.depth) |d| scopeOnce(&batch, &seen, &seen_count, d.view.texture, if (d.readOnly()) depth_read_only else depth_write_only, serial);
     batch.add(gatherPassBuffers(rest, serial));
     emit(dev, cmd, &batch);
     var infos: [8]vc.VkRenderingAttachmentInfo = undefined;
     for (pass.colors, infos[0..pass.colors.len]) |att, *info| {
         const tex = att.view.texture;
         // Loading a subresource nobody has written (or that a pass discarded) reads zeros: a load becomes a clear to zero.
-        const unwritten = !att.clear and tex.isUninitLocked(attachmentRange(att.view));
+        const unwritten = !att.clear and tex.isUninitLocked(attachmentRange(att.view, .all));
         info.* = .{
             .sType = vc.VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
             .imageView = att.view.handle,
@@ -265,15 +300,33 @@ fn beginPass(dev: *Device, cmd: vc.VkCommandBuffer, pass: *const encoder.RenderP
             .storeOp = if (att.discard) vc.VK_ATTACHMENT_STORE_OP_DONT_CARE else vc.VK_ATTACHMENT_STORE_OP_STORE,
             .clearValue = .{ .color = clearColor(tex.resolved.?, if (unwritten) .{ 0, 0, 0, 0 } else att.clear_value) },
         };
+        if (att.resolve) |target| {
+            info.resolveMode = vc.VK_RESOLVE_MODE_AVERAGE_BIT;
+            info.resolveImageView = target.handle;
+            info.resolveImageLayout = vc.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        }
     }
-    // What the pass leaves behind: defined contents if stored, undefined (so uninitialised again) if discarded.
-    for (pass.colors) |att| att.view.texture.setInitLocked(attachmentRange(att.view), !att.discard);
+    var depth_info: vc.VkRenderingAttachmentInfo = undefined;
+    var stencil_info: vc.VkRenderingAttachmentInfo = undefined;
+    if (pass.depth) |d| depthInfos(d, &depth_info, &stencil_info);
+    // What the pass leaves behind: defined contents if stored, undefined (so uninitialised again) if discarded. A resolve target is
+    // written whole, whatever happens to the multisampled attachment.
+    for (pass.colors) |att| {
+        att.view.texture.setInitLocked(attachmentRange(att.view, .all), !att.discard);
+        if (att.resolve) |target| target.texture.setInitLocked(attachmentRange(target, .all), true);
+    }
+    if (pass.depth) |d| {
+        if (d.has_depth and !d.depth_read_only) d.view.texture.setInitLocked(attachmentRange(d.view, .depth), !d.depth_discard);
+        if (d.has_stencil and !d.stencil_read_only) d.view.texture.setInitLocked(attachmentRange(d.view, .stencil), !d.stencil_discard);
+    }
     const rendering: vc.VkRenderingInfo = .{
         .sType = vc.VK_STRUCTURE_TYPE_RENDERING_INFO,
         .renderArea = .{ .offset = .{ .x = 0, .y = 0 }, .extent = .{ .width = pass.width, .height = pass.height } },
         .layerCount = 1,
         .colorAttachmentCount = @intCast(pass.colors.len),
         .pColorAttachments = &infos,
+        .pDepthAttachment = if (pass.depth) |d| (if (d.has_depth) &depth_info else null) else null,
+        .pStencilAttachment = if (pass.depth) |d| (if (d.has_stencil) &stencil_info else null) else null,
     };
     dev.fns.vkCmdBeginRendering.?(cmd, &rendering);
     const viewport = vkViewport(0, 0, @floatFromInt(pass.width), @floatFromInt(pass.height), 0, 1);
@@ -283,9 +336,9 @@ fn beginPass(dev: *Device, cmd: vc.VkCommandBuffer, pass: *const encoder.RenderP
     dev.fns.vkCmdSetStencilReference.?(cmd, vc.VK_STENCIL_FACE_FRONT_AND_BACK, 0);
 }
 
-/// The one subresource a color attachment view is.
-fn attachmentRange(view: *const texture_mod.TextureView) Texture.SubRange {
-    return .{ .mip = view.info.base_mip, .layer = view.info.base_layer, .layers = 1, .aspect = .all };
+/// The one subresource an attachment view is, in `aspect` (a texture of a single aspect ignores it).
+fn attachmentRange(view: *const texture_mod.TextureView, aspect: @import("format.zig").Aspect) Texture.SubRange {
+    return .{ .mip = view.info.base_mip, .layer = view.info.base_layer, .layers = 1, .aspect = aspect };
 }
 
 /// Ends a render pass. A discarded attachment was stored with `DONT_CARE` and is already marked uninitialised; the next use that

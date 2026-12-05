@@ -55,26 +55,26 @@ const position_in = [_]abi.WgzIo{io(0, .f32, 2, .perspective)};
 const varying = [_]abi.WgzIo{io(0, .f32, 4, .perspective)};
 const color_out = [_]abi.WgzIo{io(0, .f32, 4, .perspective)};
 const color_uniform = [_]abi.WgzResource{ct.res(0, 0, .uniform_buffer, 16)};
-const tri_entries = [_]abi.WgzEntryPoint{
+pub const tri_entries = [_]abi.WgzEntryPoint{
     stage("vs", vertex_stage, &.{}, &position_in, &varying),
     stage("fs", fragment_stage, &color_uniform, &varying, &color_out),
 };
 
-fn moduleOf(rig: *Rig, entries: []const abi.WgzEntryPoint) c.WGPUShaderModule {
+pub fn moduleOf(rig: *Rig, entries: []const abi.WgzEntryPoint) c.WGPUShaderModule {
     var src: ct.Source = undefined;
     src.init(&ct.plain_words, entries);
     return ct.module(rig, &src);
 }
 
 /// A render pipeline descriptor with everything it points to, kept in one place so that a test can change a field.
-const Desc = struct {
+pub const Desc = struct {
     attributes: [2]c.WGPUVertexAttribute,
     buffers: [1]c.WGPUVertexBufferLayout,
     targets: [2]c.WGPUColorTargetState,
     fragment: c.WGPUFragmentState,
     desc: c.WGPURenderPipelineDescriptor,
 
-    fn init(self: *Desc, mod: c.WGPUShaderModule, layout: c.WGPUPipelineLayout) void {
+    pub fn init(self: *Desc, mod: c.WGPUShaderModule, layout: c.WGPUPipelineLayout) void {
         self.attributes = .{
             .{ .format = c.WGPUVertexFormat_Float32x2, .offset = 0, .shaderLocation = 0 },
             .{ .format = c.WGPUVertexFormat_Float32, .offset = 8, .shaderLocation = 1 },
@@ -92,7 +92,7 @@ const Desc = struct {
     }
 };
 
-fn pipelineOf(rig: *Rig, d: *const Desc) c.WGPURenderPipeline {
+pub fn pipelineOf(rig: *Rig, d: *const Desc) c.WGPURenderPipeline {
     return port.wgpuDeviceCreateRenderPipeline(rig.dev, &d.desc);
 }
 
@@ -165,7 +165,7 @@ fn endPass(pass: c.WGPURenderPassEncoder) void {
 }
 
 /// The error `finish` of `enc` reports, or "" for none; consumes the encoder.
-fn finishError(rig: *Rig, enc: c.WGPUCommandEncoder) []const u8 {
+pub fn finishError(rig: *Rig, enc: c.WGPUCommandEncoder) []const u8 {
     const before = rig.errorCount();
     const cb = port.wgpuCommandEncoderFinish(enc, null);
     port.wgpuCommandBufferRelease(cb);
@@ -300,7 +300,7 @@ test "a vertex-only pipeline is refused and a strip index format needs a strip" 
     try rig.deinit();
 }
 
-fn expectPipelineError(rig: *Rig, d: *const Desc, text: []const u8) !void {
+pub fn expectPipelineError(rig: *Rig, d: *const Desc, text: []const u8) !void {
     const before = rig.errorCount();
     const p = pipelineOf(rig, d);
     defer port.wgpuRenderPipelineRelease(p);
@@ -330,13 +330,9 @@ test "pipeline descriptor rules: stages, state the port lacks yet, vertex layout
     d.fragment.constantCount = 1;
     try expectPipelineError(&rig, &d, "pipeline constants are not supported");
 
-    const depth: c.WGPUDepthStencilState = .{ .format = c.WGPUTextureFormat_Depth32Float };
     d.init(mod, null);
-    d.desc.depthStencil = &depth;
-    try expectPipelineError(&rig, &d, "depth-stencil state arrives with slice c3");
-    d.init(mod, null);
-    d.desc.multisample.count = 4;
-    try expectPipelineError(&rig, &d, "multisampled pipelines arrive with slice c3");
+    d.desc.multisample.count = 3;
+    try expectPipelineError(&rig, &d, "the sample count 3 is not 1 or 4");
     d.init(mod, null);
     d.desc.multisample.alphaToCoverageEnabled = 1;
     try expectPipelineError(&rig, &d, "alpha to coverage needs a multisampled pipeline");

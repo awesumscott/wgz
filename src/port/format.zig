@@ -241,6 +241,12 @@ pub fn resolve(f: c.WGPUTextureFormat, props: *const Props) ?Resolved {
     return null;
 }
 
+/// Whether the device offers `depth32float-stencil8`: `D32_SFLOAT_S8_UINT` as a depth-stencil attachment that is sampled and copied.
+pub fn depth32Stencil8Supported(props: *const Props) bool {
+    const r = resolve(c.WGPUTextureFormat_Depth32FloatStencil8, props) orelse return false;
+    return r.vk_format == vc.VK_FORMAT_D32_SFLOAT_S8_UINT and r.features & feature_sampled != 0;
+}
+
 /// What a texture usage needs from the device's features for `r`, as the first missing capability's name, or null when all is there.
 /// `usage` is a `WGPUTextureUsage` mask.
 pub fn missingForUsage(r: Resolved, usage: u64) ?[]const u8 {
@@ -252,6 +258,12 @@ pub fn missingForUsage(r: Resolved, usage: u64) ?[]const u8 {
         if (r.features & need == 0) return "use as a render attachment";
     }
     return null;
+}
+
+/// Whether a multisampled attachment of the format resolves (averages) into a single-sampled one: the float and normalised
+/// color formats, which are the blendable ones. Integer formats and `r32float` do not.
+pub fn resolvable(s: *const Spec) bool {
+    return s.render and s.multisample and s.blend == .yes;
 }
 
 /// Whether blending the format works on this device (the feature `float32-blendable` is the caller's to check for `.float32`).

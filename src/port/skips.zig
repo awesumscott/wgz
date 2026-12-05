@@ -99,10 +99,6 @@ pub const entries: []const Entry = &.{
     .{ .name = "gpu_tests.test.gpu timer: per-pass intervals arrive nonzero and plausible a frame or two late", .reason = slice_c5 },
     .{ .name = "gpu_tests.test.gpu timer: a busy ring skips timing instead of stalling, and slots recycle", .reason = slice_c5 },
     .{ .name = "gpu_tests.test.gpu timer: a frame that records no interval frees its slot and stays untimed", .reason = slice_c5 },
-    .{ .name = "gpu_tests.test.msaa: 4x color and depth resolve into a 1x texture with the depth test applied and blended edges", .reason = slice_c3 },
-    .{ .name = "gpu_tests.test.depth: reversed Z (clear 0, compare greater) keeps the nearer triangle drawn first", .reason = slice_c3 },
-    .{ .name = "gpu_tests.test.stencil: a replace draw with reference 1 marks a region and an equal-1 draw colours only inside it", .reason = slice_c3 },
-    .{ .name = "gpu_tests.test.depth-only attachment with stencil ops left at their defaults validates cleanly", .reason = slice_c3 },
     .{ .name = "acid_tests.test.acid scenes match the references on this target", .reason = slice_c4 },
     .{ .name = "fault_tests.test.fault: GpuTimer.init fails at every creation without keeping anything, and then succeeds", .reason = slice_c5 },
     .{ .name = "acid_tests.test.acid scenes match the references on Vulkan (Windows only; the default there is D3D12)", .reason = slice_c4 },
@@ -110,8 +106,7 @@ pub const entries: []const Entry = &.{
 };
 
 /// The slice of `docs/design/vulkan-backend.md` that clears each entry. Shader modules, bind groups, compute, render pipelines and
-/// draws exist, so what a test waits for is its own slice (depth, stencil and MSAA are c3's, textures in shaders c4's).
-const slice_c3 = "slice c3: depth, stencil and MSAA";
+/// draws, depth, stencil and MSAA exist, so what a test waits for is its own slice (textures in shaders are c4's, queries c5's).
 const slice_c4 = "slice c4: sampling, storage textures, formats and acid";
 const slice_c5 = "slice c5: query sets and timestamps";
 
