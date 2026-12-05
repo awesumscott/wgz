@@ -84,7 +84,7 @@ No xkbcommon: X11 does not need it, and Wayland needs only a reader for one regu
   - Without `ChildOptions.preedit` wgz declares no preedit capability, so the daemon draws the composition and the candidates in its own window at the caret rect; this matches Win32, where the IME's composition window sits at `rect`. With it, wgz declares the preedit capability, the daemon's update-preedit signals become `InputEvent.preedit` (whole composition, UTF-8, cursor as byte range; an empty one on commit or cancel, before the commit's `text`) and the candidates stay the daemon's. Shape and ordering are in the README (Keyboard and text input).
   - While text input is on, each key goes to the daemon first. `key` events are queued at once; the text for a key waits for its answer, in order, so text never reorders. Unhandled keys take the keymap path; a daemon that does not answer within 1 s is dropped and the keymap path takes over.
   - No daemon: the keymap path alone.
-- **Wayland: `text-input-v3`** (GNOME, KDE, wlroots): `enable`, `set_cursor_rectangle`, `commit_string`. The protocol leaves preedit to the client, so `preedit_string` arrives as `InputEvent.preedit` (ruling 3; `Preedit`, `ChildOptions.preedit`, done on Win32 and the web) for the consumer to draw. text-input-v3 has no compositor-drawn fallback, so without the option a Wayland composition is invisible; W4 decides whether that is acceptable or `Backend` Wayland implies the preedit events regardless (owner question). A compositor without it (Weston, WSLg) gets the keymap path alone.
+- **Wayland: `text-input-v3`** (GNOME, KDE, wlroots): `enable`, `set_cursor_rectangle`, `commit_string`. The protocol leaves preedit to the client, so `preedit_string` arrives as `InputEvent.preedit` (ruling 3; `Preedit`, `ChildOptions.preedit`, done on Win32 and the web) for the consumer to draw. text-input-v3 has no compositor-drawn fallback, so a Wayland window always delivers `preedit`, whatever the option says (ruling 5). A compositor without it (Weston, WSLg) gets the keymap path alone.
 
 ### Pointer
 
@@ -242,3 +242,4 @@ Each depends on 01M8R44HM. Each is done when `zig build test`, `zig build test -
 2. **Decorations on GNOME Wayland**: libdecor, `dlopen`ed (Client libraries, W1).
 3. **Preedit**: `InputEvent.preedit` on every backend, its own task before W4 (01M8XMYCE; Win32 and web landed, X11 in X6, Wayland in W4).
 4. **Xvfb** is a gate prerequisite (Testing, X1).
+5. **Preedit where nothing else draws it** (2026-12-05): Wayland and macOS always deliver `InputEvent.preedit`; `ChildOptions.preedit` only matters where the system draws the composition (Win32, X11 daemons).

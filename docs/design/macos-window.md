@@ -163,7 +163,7 @@ Read from documentation and source:
 - `WgzView` conforms to `NSTextInputClient`. Its `inputContext` is nil while text input is off, so the input method is detached, as Win32 detaches the IME.
 - While text input is on, `keyDown:` queues the `key` event, then gives the event to `[[self inputContext] handleEvent:]` unless Command is held. Text input (input methods, dead keys, the press-and-hold accent menu) is then the system's. Results arrive synchronously inside that call, after their key event:
   - `insertText:replacementRange:` (`NSString` or `NSAttributedString`) is `text`: one event per codepoint (UTF-16 pairs joined), control characters dropped. With a composition showing, an empty `preedit` comes first.
-  - `setMarkedText:selectedRange:replacementRange:` is the composition, including a pending dead key, which macOS shows as marked text. With `ChildOptions.preedit` it is `InputEvent.preedit`: whole, UTF-8, clipped to 256 bytes, with `cursor` as the selected range converted from UTF-16 units to byte offsets. Without the option, see Owner questions.
+  - `setMarkedText:selectedRange:replacementRange:` is the composition, including a pending dead key, which macOS shows as marked text. It is always `InputEvent.preedit` (owner ruling 1), whatever `ChildOptions.preedit` says: whole, UTF-8, clipped to 256 bytes, with `cursor` as the selected range converted from UTF-16 units to byte offsets.
   - `unmarkText` gives an empty `preedit`.
   - `doCommandBySelector:` does nothing: the key event already went out.
   - `firstRectForCharacterRange:actualRange:` returns the caret rectangle given to `setTextInput` (physical pixels, so divided by the scale, then view to window to screen). The candidate window sits there.
@@ -285,11 +285,7 @@ Each needs 01M8ZE82Q. Each is done when the Linux gate passes (`zig build test`,
 7. **M7, hands-on pass on a Mac** (01M93Y6C3). Needs M2 to M6.
    - The slices' hands-on items in one pass, plus a second display (another scale and rate), a mirrored pair, an app made fullscreen by the green button, and a child in a foreign `NSView`. Each is recorded seen or not seen, with the Mac model, the macOS version and the Vulkan driver.
 
-## Owner questions
+## Owner rulings (2026-12-05)
 
-1. **Composition without `preedit`.** AppKit hands an `NSTextInputClient` the marked text to draw; I found no mode in which the input method draws an inline composition for a custom view. So without `ChildOptions.preedit` a macOS composition, and a pending dead key, is invisible until committed, and only the candidate window shows. The choice:
-   - the option stays opt-in, and the composition stays invisible without it;
-   - or a macOS window delivers `preedit` regardless.
-   Linux W4 (text-input-v3) has the same choice open, so one ruling can settle both.
-2. **Which Macs.** Zig 0.17 sets the floor at macOS 15. Intel Macs run 15 and 26 but not KosmicKrisp. The design compiles and links both architectures off-Mac. The hands-on pass needs at least one Mac; which one(s) (Apple silicon or Intel, macOS version, a Retina or ProMotion display, an ISO keyboard), and is Intel to be supported, i.e. hands-on tested?
-3. **The port's suites on a Mac.** M2 makes the port present on a Mac when its device rules accept the driver. Making the port's whole test suite pass on MoltenVK or KosmicKrisp (portability-subset gaps, skips per OS) is not designed. Is it wanted, as its own task under the Vulkan backend?
+1. **Composition without `preedit`**: nothing but the app can draw it on macOS, so a macOS window always delivers `preedit`; the option only matters where the system draws a composition (Win32). Same for Wayland (linux-window.md, W4).
+2. **Which Macs** and **3. the port's suites on a Mac**: held until the owner has a Mac.

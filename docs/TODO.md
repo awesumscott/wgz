@@ -219,6 +219,8 @@ Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled in prism 
 
   2026-12-05: design written, docs/design/macos-window.md (Objective-C runtime from Zig with no .m and no SDK, AppKit main-thread rule, one-thread frame loop for FrameLoop.run on the main thread, the CAMetalLayer passed as the layer to both implementations, NSTextInputClient, testing split off-Mac / on-Mac / hands-on). Slices M1-M7 (01M93Y6BV, 01M93Y6BX, 01M93Y6BY, 01M93Y6BZ, 01M93Y6C0, 01M93Y6C2, 01M93Y6C3) each need this task, as the Linux X/W slices need 01M8R44HM. Three owner questions are at the end of the design.
 
+  2026-12-05 owner rulings: macOS always delivers preedit (as Wayland); which Macs and the port's suites on a Mac are held until the owner has a Mac.
+
   </details>
 
 - [s] `01M91FTK2` Linux: a public X11 test rig export (XTEST input, GetImage capture, SetInputFocus, WM_DELETE_WINDOW) for dependents' window tests #prism
