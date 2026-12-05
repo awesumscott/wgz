@@ -1,10 +1,10 @@
 {
 	"coverage": {
 		"percent": 99.79,
-		"covered": 22333,
-		"total": 22381,
+		"covered": 22444,
+		"total": 22492,
 		"tests": {
-			"passed": 2250,
+			"passed": 2274,
 			"skipped": 50,
 			"failed": 0
 		},
@@ -20,13 +20,13 @@
 			"input_queue.zig": 100.0,
 			"linux/compose.zig": 100.0,
 			"linux/keysym.zig": 100.0,
+			"linux/testing.zig": 100.0,
 			"linux/window.zig": 100.0,
 			"linux/x11.zig": 99.83,
 			"linux/x11_randr.zig": 100.0,
 			"linux/x11_xi2.zig": 100.0,
 			"linux/x11_xkb.zig": 100.0,
 			"linux/xcb.zig": 100.0,
-			"linux/xtest_rig.zig": 100.0,
 			"linux/xvfb.zig": 100.0,
 			"origin.zig": 100.0,
 			"png.zig": 100.0,

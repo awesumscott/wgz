@@ -162,3 +162,7 @@
 {"op":"appendBody","id":"01M8XF5N22MPF0SCPVHNHA5E3Y","text":"\nRefresh check (01M8YVCS4): on real hardware with two monitors of different rates, drag the window between them and confirm `Metrics.refresh_ns` follows (host moves under a reparenting window manager send a synthetic `ConfigureNotify` in root coordinates); also a hot-plug or `xrandr --rate` change arrives as a metrics event.","ts":1796493274707}
 {"op":"setState","id":"01M91GBCJT3JRAQ86PN99V9ERZ","state":"submitted","ts":1796497564173}
 {"op":"setState","id":"01M8YVCS4YYP8PCWH7TR2S48EG","state":"submitted","ts":1796497564199}
+{"op":"setState","id":"01M93N4VDEM0M0849EG7P52197","state":"leased","holder":"lane-b","ts":1796497817815}
+{"op":"setState","id":"01M91GBCK57YZ3CZD9WCM0HW0Y","state":"submitted","ts":1796503507721}
+{"op":"setState","id":"01M91FTK25F67S4MZEZ22D1T8J","state":"submitted","ts":1796503507750}
+{"op":"setState","id":"01M93N4VDEM0M0849EG7P52197","state":"submitted","ts":1796503507762}

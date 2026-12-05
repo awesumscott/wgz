@@ -280,7 +280,7 @@ Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled in prism 
 
   </details>
 
-- [ ] `01M91FTK2` Linux: a public X11 test rig export (XTEST input, GetImage capture, SetInputFocus, WM_DELETE_WINDOW) for dependents' window tests #prism
+- [s] `01M91FTK2` Linux: a public X11 test rig export (XTEST input, GetImage capture, SetInputFocus, WM_DELETE_WINDOW) for dependents' window tests #prism
 
   <details><summary>prism's desktop-verify-x11 (prism 07a4ed0, src/backends/desktop_verify.z…</summary>
 
@@ -296,7 +296,7 @@ Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled in prism 
 
   </details>
 
-- [ ] `01M91GBCK` src/linux/xvfb.zig: start Xvfb with -terminate and hold a connection, so a panicked test leaves no server behind #linux
+- [s] `01M91GBCK` src/linux/xvfb.zig: start Xvfb with -terminate and hold a connection, so a panicked test leaves no server behind #linux
 
   <details><summary>From prism's review (prism fdb7688 fixed the same in its…</summary>
 
@@ -304,7 +304,7 @@ Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled in prism 
 
   </details>
 
-- [ ] `01M93N4VD` src/linux/xvfb.zig: choose the display number itself (skip any n with /tmp/.X&lt;n>-lock or /tmp/.X11-unix/X&lt;n>), not -displayfd #linux
+- [s] `01M93N4VD` src/linux/xvfb.zig: choose the display number itself (skip any n with /tmp/.X&lt;n>-lock or /tmp/.X11-unix/X&lt;n>), not -displayfd #linux
 
   <details><summary>From prism (e6ae826 fixed the same in its desktop_verify.zig). Under…</summary>
 
