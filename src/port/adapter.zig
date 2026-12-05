@@ -673,6 +673,7 @@ pub fn typicalLimits() vc.VkPhysicalDeviceLimits {
         .maxVertexOutputComponents = 128,
         .maxFragmentInputComponents = 128,
         .maxColorAttachments = 8,
+        .maxSamplerAnisotropy = 16,
         .maxComputeSharedMemorySize = 32768,
         .maxComputeWorkGroupInvocations = 1024,
         .maxComputeWorkGroupSize = .{ 1024, 1024, 1024 },

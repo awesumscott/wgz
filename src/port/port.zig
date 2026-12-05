@@ -1,5 +1,5 @@
 //! Zig implementation of webgpu.h, imported by wgz in place of libwgpu_native.a by `-Dgpu-impl=port`. Instance, adapter, device
-//! and queue, buffers, copies, submission, shader modules, bind groups and compute run on Vulkan (`docs/design/vulkan-backend.md`); every other function is still a stub that panics naming itself,
+//! and queue, buffers, copies, submission, shader modules, bind groups, compute and render pipelines with draws run on Vulkan (`docs/design/vulkan-backend.md`); every other function is still a stub that panics naming itself,
 //! and a slice of the backend replaces them one by one.
 //!
 //! The set of functions is every `wgpu*` symbol wgz calls on native targets (webgpu.h, plus the two wgpu-native extensions
@@ -23,6 +23,8 @@ const layout_mod = @import("layout.zig");
 const shader_mod = @import("shader.zig");
 const bind_group_mod = @import("bind_group.zig");
 const pipeline_mod = @import("pipeline.zig");
+const render_pipeline_mod = @import("render_pipeline.zig");
+const sampler_mod = @import("sampler.zig");
 
 const Buffer = buffer_mod.Buffer;
 const Texture = texture_mod.Texture;
@@ -36,6 +38,8 @@ const PipelineLayout = layout_mod.PipelineLayout;
 const ShaderModule = shader_mod.ShaderModule;
 const BindGroup = bind_group_mod.BindGroup;
 const ComputePipeline = pipeline_mod.ComputePipeline;
+const RenderPipeline = render_pipeline_mod.RenderPipeline;
+const Sampler = sampler_mod.Sampler;
 const Instance = instance_mod.Instance;
 const Adapter = adapter_mod.Adapter;
 const Device = device_mod.Device;
@@ -92,7 +96,10 @@ test {
     _ = @import("shader.zig");
     _ = @import("bind_group.zig");
     _ = @import("pipeline.zig");
+    _ = @import("render_pipeline.zig");
+    _ = @import("sampler.zig");
     _ = @import("compute_tests.zig");
+    _ = @import("render_tests.zig");
 }
 
 test "stub message names the function" {
@@ -358,14 +365,16 @@ pub export fn wgpuDeviceCreateQuerySet(_: ?*c.struct_WGPUDeviceImpl, _: [*c]cons
     notImplemented("wgpuDeviceCreateQuerySet");
 }
 
-/// Stub: panics.
-pub export fn wgpuDeviceCreateRenderPipeline(_: ?*c.struct_WGPUDeviceImpl, _: [*c]const c.struct_WGPURenderPipelineDescriptor) callconv(.c) ?*c.struct_WGPURenderPipelineImpl {
-    notImplemented("wgpuDeviceCreateRenderPipeline");
+/// Creates a render pipeline: valid, or invalid after an error that says why.
+pub export fn wgpuDeviceCreateRenderPipeline(device: ?*c.struct_WGPUDeviceImpl, descriptor: [*c]const c.struct_WGPURenderPipelineDescriptor) callconv(.c) ?*c.struct_WGPURenderPipelineImpl {
+    const p = RenderPipeline.create(object.cast(Device, device, "wgpuDeviceCreateRenderPipeline"), descriptor) catch return null;
+    return object.handleOf(?*c.struct_WGPURenderPipelineImpl, p);
 }
 
-/// Stub: panics.
-pub export fn wgpuDeviceCreateSampler(_: ?*c.struct_WGPUDeviceImpl, _: [*c]const c.struct_WGPUSamplerDescriptor) callconv(.c) ?*c.struct_WGPUSamplerImpl {
-    notImplemented("wgpuDeviceCreateSampler");
+/// Creates a sampler: valid, or invalid after an error that says why.
+pub export fn wgpuDeviceCreateSampler(device: ?*c.struct_WGPUDeviceImpl, descriptor: [*c]const c.struct_WGPUSamplerDescriptor) callconv(.c) ?*c.struct_WGPUSamplerImpl {
+    const sampler = Sampler.create(object.cast(Device, device, "wgpuDeviceCreateSampler"), descriptor) catch return null;
+    return object.handleOf(?*c.struct_WGPUSamplerImpl, sampler);
 }
 
 /// Creates a shader module from SPIR-V and the reflection chained after it. WGSL, or a descriptor without reflection, gives an
@@ -490,14 +499,14 @@ pub export fn wgpuQueueWriteTexture(queue: ?*c.struct_WGPUQueueImpl, destination
     queue_mod.writeTexture(object.cast(Queue, queue, "wgpuQueueWriteTexture").device(), textureSide(destination, "wgpuQueueWriteTexture"), bytes, layoutOf(data_layout.*), extentOf(write_size));
 }
 
-/// Stub: panics.
-pub export fn wgpuRenderPassEncoderDraw(_: ?*c.struct_WGPURenderPassEncoderImpl, _: u32, _: u32, _: u32, _: u32) callconv(.c) void {
-    notImplemented("wgpuRenderPassEncoderDraw");
+/// Draws `vertex_count` vertices of `instance_count` instances with the pipeline set.
+pub export fn wgpuRenderPassEncoderDraw(pass: ?*c.struct_WGPURenderPassEncoderImpl, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32) callconv(.c) void {
+    object.cast(RenderPassEncoder, pass, "wgpuRenderPassEncoderDraw").draw(vertex_count, instance_count, first_vertex, first_instance);
 }
 
-/// Stub: panics.
-pub export fn wgpuRenderPassEncoderDrawIndexed(_: ?*c.struct_WGPURenderPassEncoderImpl, _: u32, _: u32, _: u32, _: i32, _: u32) callconv(.c) void {
-    notImplemented("wgpuRenderPassEncoderDrawIndexed");
+/// Draws `index_count` indices of `instance_count` instances with the pipeline and index buffer set.
+pub export fn wgpuRenderPassEncoderDrawIndexed(pass: ?*c.struct_WGPURenderPassEncoderImpl, index_count: u32, instance_count: u32, first_index: u32, base_vertex: i32, first_instance: u32) callconv(.c) void {
+    object.cast(RenderPassEncoder, pass, "wgpuRenderPassEncoderDrawIndexed").drawIndexed(index_count, instance_count, first_index, base_vertex, first_instance);
 }
 
 /// Ends the pass, which unlocks its encoder.
@@ -505,14 +514,14 @@ pub export fn wgpuRenderPassEncoderEnd(pass: ?*c.struct_WGPURenderPassEncoderImp
     object.cast(RenderPassEncoder, pass, "wgpuRenderPassEncoderEnd").end();
 }
 
-/// Stub: panics.
-pub export fn wgpuRenderPassEncoderPopDebugGroup(_: ?*c.struct_WGPURenderPassEncoderImpl) callconv(.c) void {
-    notImplemented("wgpuRenderPassEncoderPopDebugGroup");
+/// Closes the innermost debug group of the pass.
+pub export fn wgpuRenderPassEncoderPopDebugGroup(pass: ?*c.struct_WGPURenderPassEncoderImpl) callconv(.c) void {
+    object.cast(RenderPassEncoder, pass, "wgpuRenderPassEncoderPopDebugGroup").popDebugGroup();
 }
 
-/// Stub: panics.
-pub export fn wgpuRenderPassEncoderPushDebugGroup(_: ?*c.struct_WGPURenderPassEncoderImpl, _: c.struct_WGPUStringView) callconv(.c) void {
-    notImplemented("wgpuRenderPassEncoderPushDebugGroup");
+/// Opens a debug group in the pass (capture tools show it; without `VK_EXT_debug_utils` it only has to balance).
+pub export fn wgpuRenderPassEncoderPushDebugGroup(pass: ?*c.struct_WGPURenderPassEncoderImpl, label: c.struct_WGPUStringView) callconv(.c) void {
+    object.cast(RenderPassEncoder, pass, "wgpuRenderPassEncoderPushDebugGroup").pushDebugGroup(shader_mod.viewText(label));
 }
 
 /// Drops a reference to the pass; one released without ending leaves its encoder failed.
@@ -520,54 +529,56 @@ pub export fn wgpuRenderPassEncoderRelease(pass: ?*c.struct_WGPURenderPassEncode
     object.release(object.cast(RenderPassEncoder, pass, "wgpuRenderPassEncoderRelease"));
 }
 
-/// Stub: panics.
-pub export fn wgpuRenderPassEncoderSetBindGroup(_: ?*c.struct_WGPURenderPassEncoderImpl, _: u32, _: ?*c.struct_WGPUBindGroupImpl, _: usize, _: [*c]const u32) callconv(.c) void {
-    notImplemented("wgpuRenderPassEncoderSetBindGroup");
+/// Binds a group at `index` for the draws that follow. Dynamic offsets are not supported yet.
+pub export fn wgpuRenderPassEncoderSetBindGroup(pass: ?*c.struct_WGPURenderPassEncoderImpl, index: u32, group: ?*c.struct_WGPUBindGroupImpl, offset_count: usize, _: [*c]const u32) callconv(.c) void {
+    object.cast(RenderPassEncoder, pass, "wgpuRenderPassEncoderSetBindGroup").setBindGroup(index, object.cast(BindGroup, group, "wgpuRenderPassEncoderSetBindGroup"), offset_count);
 }
 
-/// Stub: panics.
-pub export fn wgpuRenderPassEncoderSetIndexBuffer(_: ?*c.struct_WGPURenderPassEncoderImpl, _: ?*c.struct_WGPUBufferImpl, _: c_uint, _: u64, _: u64) callconv(.c) void {
-    notImplemented("wgpuRenderPassEncoderSetIndexBuffer");
+/// Binds an index buffer range for the indexed draws that follow.
+pub export fn wgpuRenderPassEncoderSetIndexBuffer(pass: ?*c.struct_WGPURenderPassEncoderImpl, buffer: ?*c.struct_WGPUBufferImpl, index_format: c_uint, offset: u64, size: u64) callconv(.c) void {
+    object.cast(RenderPassEncoder, pass, "wgpuRenderPassEncoderSetIndexBuffer").setIndexBuffer(object.cast(Buffer, buffer, "wgpuRenderPassEncoderSetIndexBuffer"), index_format, offset, size);
 }
 
-/// Stub: panics.
-pub export fn wgpuRenderPassEncoderSetPipeline(_: ?*c.struct_WGPURenderPassEncoderImpl, _: ?*c.struct_WGPURenderPipelineImpl) callconv(.c) void {
-    notImplemented("wgpuRenderPassEncoderSetPipeline");
+/// Selects the pipeline for the draws that follow.
+pub export fn wgpuRenderPassEncoderSetPipeline(pass: ?*c.struct_WGPURenderPassEncoderImpl, pipeline: ?*c.struct_WGPURenderPipelineImpl) callconv(.c) void {
+    object.cast(RenderPassEncoder, pass, "wgpuRenderPassEncoderSetPipeline").setPipeline(object.cast(RenderPipeline, pipeline, "wgpuRenderPassEncoderSetPipeline"));
 }
 
-/// Stub: panics.
-pub export fn wgpuRenderPassEncoderSetScissorRect(_: ?*c.struct_WGPURenderPassEncoderImpl, _: u32, _: u32, _: u32, _: u32) callconv(.c) void {
-    notImplemented("wgpuRenderPassEncoderSetScissorRect");
+/// Sets the scissor rectangle.
+pub export fn wgpuRenderPassEncoderSetScissorRect(pass: ?*c.struct_WGPURenderPassEncoderImpl, x: u32, y: u32, width: u32, height: u32) callconv(.c) void {
+    object.cast(RenderPassEncoder, pass, "wgpuRenderPassEncoderSetScissorRect").setScissorRect(x, y, width, height);
 }
 
-/// Stub: panics.
-pub export fn wgpuRenderPassEncoderSetStencilReference(_: ?*c.struct_WGPURenderPassEncoderImpl, _: u32) callconv(.c) void {
-    notImplemented("wgpuRenderPassEncoderSetStencilReference");
+/// Sets the stencil reference value of the draws that follow.
+pub export fn wgpuRenderPassEncoderSetStencilReference(pass: ?*c.struct_WGPURenderPassEncoderImpl, reference: u32) callconv(.c) void {
+    object.cast(RenderPassEncoder, pass, "wgpuRenderPassEncoderSetStencilReference").setStencilReference(reference);
 }
 
-/// Stub: panics.
-pub export fn wgpuRenderPassEncoderSetVertexBuffer(_: ?*c.struct_WGPURenderPassEncoderImpl, _: u32, _: ?*c.struct_WGPUBufferImpl, _: u64, _: u64) callconv(.c) void {
-    notImplemented("wgpuRenderPassEncoderSetVertexBuffer");
+/// Binds a vertex buffer range to `slot`; a null buffer unbinds it.
+pub export fn wgpuRenderPassEncoderSetVertexBuffer(pass: ?*c.struct_WGPURenderPassEncoderImpl, slot: u32, buffer: ?*c.struct_WGPUBufferImpl, offset: u64, size: u64) callconv(.c) void {
+    const b: ?*Buffer = if (buffer == null) null else object.cast(Buffer, buffer, "wgpuRenderPassEncoderSetVertexBuffer");
+    object.cast(RenderPassEncoder, pass, "wgpuRenderPassEncoderSetVertexBuffer").setVertexBuffer(slot, b, offset, size);
 }
 
-/// Stub: panics.
-pub export fn wgpuRenderPassEncoderSetViewport(_: ?*c.struct_WGPURenderPassEncoderImpl, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32) callconv(.c) void {
-    notImplemented("wgpuRenderPassEncoderSetViewport");
+/// Sets the viewport.
+pub export fn wgpuRenderPassEncoderSetViewport(pass: ?*c.struct_WGPURenderPassEncoderImpl, x: f32, y: f32, width: f32, height: f32, min_depth: f32, max_depth: f32) callconv(.c) void {
+    object.cast(RenderPassEncoder, pass, "wgpuRenderPassEncoderSetViewport").setViewport(x, y, width, height, min_depth, max_depth);
 }
 
-/// Stub: panics.
-pub export fn wgpuRenderPipelineGetBindGroupLayout(_: ?*c.struct_WGPURenderPipelineImpl, _: u32) callconv(.c) ?*c.struct_WGPUBindGroupLayoutImpl {
-    notImplemented("wgpuRenderPipelineGetBindGroupLayout");
+/// A new reference to the bind group layout of group `index`; an index out of range gives an invalid layout after an error.
+pub export fn wgpuRenderPipelineGetBindGroupLayout(pipeline: ?*c.struct_WGPURenderPipelineImpl, index: u32) callconv(.c) ?*c.struct_WGPUBindGroupLayoutImpl {
+    const l = object.cast(RenderPipeline, pipeline, "wgpuRenderPipelineGetBindGroupLayout").bindGroupLayout(index) catch return null;
+    return object.handleOf(?*c.struct_WGPUBindGroupLayoutImpl, l);
 }
 
-/// Stub: panics.
-pub export fn wgpuRenderPipelineRelease(_: ?*c.struct_WGPURenderPipelineImpl) callconv(.c) void {
-    notImplemented("wgpuRenderPipelineRelease");
+/// Drops a reference to the pipeline.
+pub export fn wgpuRenderPipelineRelease(pipeline: ?*c.struct_WGPURenderPipelineImpl) callconv(.c) void {
+    object.release(object.cast(RenderPipeline, pipeline, "wgpuRenderPipelineRelease"));
 }
 
-/// Stub: panics.
-pub export fn wgpuSamplerRelease(_: ?*c.struct_WGPUSamplerImpl) callconv(.c) void {
-    notImplemented("wgpuSamplerRelease");
+/// Drops a reference to the sampler.
+pub export fn wgpuSamplerRelease(sampler: ?*c.struct_WGPUSamplerImpl) callconv(.c) void {
+    object.release(object.cast(Sampler, sampler, "wgpuSamplerRelease"));
 }
 
 /// Drops a reference to the shader module.

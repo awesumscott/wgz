@@ -37,6 +37,8 @@ pub const Live = struct {
     handle: vc.VkInstance,
     fns: vk.InstanceFns,
     messenger: vc.VkDebugUtilsMessengerEXT = null,
+    /// Whether `VK_EXT_debug_utils` was enabled, so that the label commands of `fns` may be called.
+    debug_utils: bool = false,
     /// Whether `Source.system` took a reference on the loader.
     holds_loader: bool,
     /// The surface extensions that were enabled.
@@ -203,19 +205,21 @@ fn start(gpa: Allocator, getter: vk.InstanceGetter, holds_loader: bool, want_val
         }
         return unavailable("the Vulkan instance lacks {s}", .{missing.*});
     };
-    var live: Live = .{ .getter = getter, .handle = handle, .fns = fns, .holds_loader = holds_loader, .surfaces = surfaceExtensions(extensions) };
+    var live: Live = .{ .getter = getter, .handle = handle, .fns = fns, .holds_loader = holds_loader, .surfaces = surfaceExtensions(extensions), .debug_utils = hasExtension(extensions, debug_utils) };
     if (layer_count != 0) createMessenger(&live, extensions);
     return .{ .live = live };
 }
 
+/// Whether `name` is among the enabled `extensions`.
+fn hasExtension(extensions: []const [*:0]const u8, name: []const u8) bool {
+    for (extensions) |e| if (std.mem.eql(u8, std.mem.span(e), name)) return true;
+    return false;
+}
+
 /// Routes the validation layer's messages to `std.log` (needs `VK_EXT_debug_utils`).
 fn createMessenger(live: *Live, extensions: []const [*:0]const u8) void {
-    var have_utils = false;
-    for (extensions) |e| if (std.mem.eql(u8, std.mem.span(e), debug_utils)) {
-        have_utils = true;
-    };
     const create = live.fns.vkCreateDebugUtilsMessengerEXT orelse return;
-    if (!have_utils) return;
+    if (!hasExtension(extensions, debug_utils)) return;
     const info: vc.VkDebugUtilsMessengerCreateInfoEXT = .{
         .sType = vc.VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT,
         .messageSeverity = vc.VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT | vc.VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT,

@@ -11,6 +11,7 @@ const texture_mod = @import("texture.zig");
 const layout_mod = @import("layout.zig");
 const bind_group_mod = @import("bind_group.zig");
 const pipeline_mod = @import("pipeline.zig");
+const render_pipeline_mod = @import("render_pipeline.zig");
 
 const vc = vk.c;
 const Device = device_mod.Device;
@@ -157,9 +158,85 @@ fn toI32(v: f64) i32 {
     return @intFromFloat(v);
 }
 
-/// Records one render pass's start: the barriers of its attachments (one scope each texture), then `vkCmdBeginRendering`.
-fn beginPass(dev: *Device, cmd: vc.VkCommandBuffer, pass: *const encoder.RenderPass, serial: u64) void {
-    var batch: state.Batch(8) = .{};
+/// The buffers a pass's draws bind, each with the use it makes, noted once.
+const PassBuffers = struct {
+    barrier: ?state.Barrier = null,
+    seen: [64]struct { buffer: *Buffer, usage: state.Usage } = undefined,
+    count: usize = 0,
+    serial: u64,
+
+    /// Notes that the pass uses `buffer` as `usage`: the barrier that use needs joins the pass's one, and the buffer is stamped
+    /// with the submission's serial. A pair noted before changes nothing (a repeated write would only wait for itself).
+    fn note(self: *PassBuffers, buffer: *Buffer, usage: state.Usage) void {
+        for (self.seen[0..self.count]) |s| if (s.buffer == buffer and s.usage == usage) return;
+        if (self.count < self.seen.len) {
+            self.seen[self.count] = .{ .buffer = buffer, .usage = usage };
+            self.count += 1;
+        }
+        if (buffer.tracker.use(usage)) |b| self.barrier = mergeBarrier(self.barrier, b);
+        buffer.last_use_serial = self.serial;
+    }
+
+    /// Notes what one draw binds: the buffers of its groups (as the stages of their layout entries use them), its vertex buffers
+    /// and, for an indexed draw, the index buffer.
+    fn draw(self: *PassBuffers, st: *const RenderState, indexed: bool) void {
+        const p = st.pipeline orelse return;
+        for (p.layout.?.groups, 0..) |_, i| {
+            const group = st.groups[i] orelse continue;
+            for (group.bound) |b| {
+                if (b.vertex) |u| self.note(b.buffer, u);
+                if (b.fragment) |u| self.note(b.buffer, u);
+            }
+        }
+        for (p.vertex, 0..) |layout, slot| {
+            if (layout.attributes == 0) continue;
+            if (st.vertex[slot]) |v| self.note(v.buffer, .vertex);
+        }
+        if (indexed) if (st.index) |ix| self.note(ix.buffer, .index);
+    }
+};
+
+/// What the render pass being recorded has set, and what Vulkan has bound for it so far.
+const RenderState = struct {
+    pipeline: ?*render_pipeline_mod.RenderPipeline = null,
+    groups: [layout_mod.max_groups]?*bind_group_mod.BindGroup = @splat(null),
+    vertex: [render_pipeline_mod.max_vertex_buffers]?struct { buffer: *Buffer, offset: u64 } = @splat(null),
+    index: ?struct { buffer: *Buffer, format: render_pipeline_mod.IndexFormat, offset: u64 } = null,
+    bound_pipeline: vc.VkPipeline = null,
+    bound_layout: vc.VkPipelineLayout = null,
+    bound_sets: [layout_mod.max_groups]vc.VkDescriptorSet = @splat(null),
+    bound_vertex: [render_pipeline_mod.max_vertex_buffers]struct { buffer: vc.VkBuffer, offset: u64 } = @splat(.{ .buffer = null, .offset = 0 }),
+    bound_index: struct { buffer: vc.VkBuffer, type: vc.VkIndexType, offset: u64 } = .{ .buffer = null, .type = 0, .offset = 0 },
+};
+
+/// Gathers what the draws in `rest` (the commands after a pass's begin, up to its end) bind, by following the state they set.
+fn gatherPassBuffers(rest: []const encoder.Command, serial: u64) ?state.Barrier {
+    var gathered: PassBuffers = .{ .serial = serial };
+    var st: RenderState = .{};
+    for (rest) |command| switch (command) {
+        .end_render_pass => break,
+        .set_render_pipeline => |p| st.pipeline = p,
+        .set_bind_group => |g| st.groups[g.index] = g.group,
+        .set_vertex_buffer => |v| st.vertex[v.slot] = .{ .buffer = v.buffer, .offset = v.offset },
+        .set_index_buffer => |v| st.index = .{ .buffer = v.buffer, .format = v.format, .offset = v.offset },
+        .draw => gathered.draw(&st, false),
+        .draw_indexed => gathered.draw(&st, true),
+        else => {},
+    };
+    return gathered.barrier;
+}
+
+/// The Vulkan viewport of a WebGPU one: y flips through a negative height (core since Vulkan 1.1), so clip space needs no flip in
+/// the shaders.
+fn vkViewport(x: f32, y: f32, w: f32, h: f32, min_depth: f32, max_depth: f32) vc.VkViewport {
+    return .{ .x = x, .y = y + h, .width = w, .height = -h, .minDepth = min_depth, .maxDepth = max_depth };
+}
+
+/// Records one render pass's start: the barriers of its attachments (one scope each texture) and of the buffers its draws bind (one
+/// scope for the whole pass, `rest` being what the pass records), then `vkCmdBeginRendering`, then the state WebGPU starts a pass
+/// with: the viewport and scissor of the whole attachments and a stencil reference of 0.
+fn beginPass(dev: *Device, cmd: vc.VkCommandBuffer, pass: *const encoder.RenderPass, rest: []const encoder.Command, serial: u64) void {
+    var batch: state.Batch(9) = .{};
     var seen: [8]*Texture = undefined;
     var seen_count: usize = 0;
     for (pass.colors) |att| {
@@ -173,6 +250,7 @@ fn beginPass(dev: *Device, cmd: vc.VkCommandBuffer, pass: *const encoder.RenderP
         _ = textureScope(&batch, tex, attachment_only);
         tex.last_use_serial = serial;
     }
+    batch.add(gatherPassBuffers(rest, serial));
     emit(dev, cmd, &batch);
     var infos: [8]vc.VkRenderingAttachmentInfo = undefined;
     for (pass.colors, infos[0..pass.colors.len]) |att, *info| {
@@ -198,6 +276,11 @@ fn beginPass(dev: *Device, cmd: vc.VkCommandBuffer, pass: *const encoder.RenderP
         .pColorAttachments = &infos,
     };
     dev.fns.vkCmdBeginRendering.?(cmd, &rendering);
+    const viewport = vkViewport(0, 0, @floatFromInt(pass.width), @floatFromInt(pass.height), 0, 1);
+    dev.fns.vkCmdSetViewport.?(cmd, 0, 1, &viewport);
+    const scissor: vc.VkRect2D = .{ .offset = .{ .x = 0, .y = 0 }, .extent = .{ .width = pass.width, .height = pass.height } };
+    dev.fns.vkCmdSetScissor.?(cmd, 0, 1, &scissor);
+    dev.fns.vkCmdSetStencilReference.?(cmd, vc.VK_STENCIL_FACE_FRONT_AND_BACK, 0);
 }
 
 /// The one subresource a color attachment view is.
@@ -264,17 +347,70 @@ fn dispatchCompute(dev: *Device, cmd: vc.VkCommandBuffer, st: *ComputeState, cou
         dev.fns.vkCmdBindPipeline.?(cmd, vc.VK_PIPELINE_BIND_POINT_COMPUTE, p.handle);
         st.bound_pipeline = p.handle;
     }
-    if (st.bound_layout != l.handle) {
-        st.bound_layout = l.handle;
-        st.bound_sets = @splat(null);
-    }
-    for (l.groups, 0..) |_, i| {
-        const set = st.groups[i].?.set;
-        if (st.bound_sets[i] == set) continue;
-        dev.fns.vkCmdBindDescriptorSets.?(cmd, vc.VK_PIPELINE_BIND_POINT_COMPUTE, l.handle, @intCast(i), 1, &set, 0, null);
-        st.bound_sets[i] = set;
-    }
+    bindSets(dev, cmd, vc.VK_PIPELINE_BIND_POINT_COMPUTE, l, &st.groups, &st.bound_layout, &st.bound_sets);
     dev.fns.vkCmdDispatch.?(cmd, count[0], count[1], count[2]);
+}
+
+/// Binds the descriptor sets of `groups` that differ from what `bound_sets` says is bound for `layout`; a different layout than
+/// last time forgets them all.
+fn bindSets(dev: *Device, cmd: vc.VkCommandBuffer, point: vc.VkPipelineBindPoint, layout: *const layout_mod.PipelineLayout, groups: *const [layout_mod.max_groups]?*bind_group_mod.BindGroup, bound_layout: *vc.VkPipelineLayout, bound_sets: *[layout_mod.max_groups]vc.VkDescriptorSet) void {
+    if (bound_layout.* != layout.handle) {
+        bound_layout.* = layout.handle;
+        bound_sets.* = @splat(null);
+    }
+    for (layout.groups, 0..) |_, i| {
+        const set = groups[i].?.set;
+        if (bound_sets[i] == set) continue;
+        dev.fns.vkCmdBindDescriptorSets.?(cmd, point, layout.handle, @intCast(i), 1, &set, 0, null);
+        bound_sets[i] = set;
+    }
+}
+
+/// Records one draw: the pipeline, descriptor sets, vertex buffers and index buffer that changed since the last draw, then the draw.
+fn draw(dev: *Device, cmd: vc.VkCommandBuffer, st: *RenderState, comptime indexed: bool, args: anytype) void {
+    const p = st.pipeline.?;
+    if (st.bound_pipeline != p.handle) {
+        dev.fns.vkCmdBindPipeline.?(cmd, vc.VK_PIPELINE_BIND_POINT_GRAPHICS, p.handle);
+        st.bound_pipeline = p.handle;
+    }
+    bindSets(dev, cmd, vc.VK_PIPELINE_BIND_POINT_GRAPHICS, p.layout.?, &st.groups, &st.bound_layout, &st.bound_sets);
+    for (p.vertex, 0..) |layout, slot| {
+        if (layout.attributes == 0) continue;
+        const v = st.vertex[slot].?;
+        const buffer = v.buffer.vk_buffer;
+        if (st.bound_vertex[slot].buffer == buffer and st.bound_vertex[slot].offset == v.offset) continue;
+        dev.fns.vkCmdBindVertexBuffers.?(cmd, @intCast(slot), 1, &buffer, &v.offset);
+        st.bound_vertex[slot] = .{ .buffer = buffer, .offset = v.offset };
+    }
+    if (indexed) {
+        const ix = st.index.?;
+        const buffer = ix.buffer.vk_buffer;
+        const vk_type = ix.format.vkType();
+        if (st.bound_index.buffer != buffer or st.bound_index.offset != ix.offset or st.bound_index.type != vk_type) {
+            dev.fns.vkCmdBindIndexBuffer.?(cmd, buffer, ix.offset, vk_type);
+            st.bound_index = .{ .buffer = buffer, .type = vk_type, .offset = ix.offset };
+        }
+        dev.fns.vkCmdDrawIndexed.?(cmd, args.index_count, args.instance_count, args.first_index, args.base_vertex, args.first_instance);
+    } else {
+        dev.fns.vkCmdDraw.?(cmd, args.vertex_count, args.instance_count, args.first_vertex, args.first_instance);
+    }
+}
+
+/// Opens a debug label in `cmd` when the instance has `VK_EXT_debug_utils` (a no-op without it).
+fn beginLabel(dev: *Device, cmd: vc.VkCommandBuffer, name: [:0]const u8) void {
+    const live = dev.instance().live();
+    if (!live.debug_utils) return;
+    const begin = live.fns.vkCmdBeginDebugUtilsLabelEXT orelse return;
+    const label: vc.VkDebugUtilsLabelEXT = .{ .sType = vc.VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT, .pLabelName = name.ptr };
+    begin(cmd, &label);
+}
+
+/// Closes the innermost debug label (a no-op without `VK_EXT_debug_utils`).
+fn endLabel(dev: *Device, cmd: vc.VkCommandBuffer) void {
+    const live = dev.instance().live();
+    if (!live.debug_utils) return;
+    const end = live.fns.vkCmdEndDebugUtilsLabelEXT orelse return;
+    end(cmd);
 }
 
 /// Records every command of `cbs` into `cmd`, tracking the state of the buffers and textures they use and stamping them with
@@ -283,7 +419,9 @@ pub fn record(dev: *Device, cmd: vc.VkCommandBuffer, cbs: []const *encoder.Comma
     var host_visible_write = false;
     for (cbs) |cb| {
         var compute: ComputeState = .{};
-        for (cb.commands) |*command| switch (command.*) {
+        var render: RenderState = .{};
+        var in_render = false;
+        for (cb.commands, 0..) |*command, at| switch (command.*) {
             .copy_buffer => |copy| {
                 var batch: state.Batch(2) = .{};
                 batch.add(copy.src.tracker.use(.copy_src));
@@ -343,12 +481,39 @@ pub fn record(dev: *Device, cmd: vc.VkCommandBuffer, cbs: []const *encoder.Comma
                 copy.src.last_use_serial = serial;
                 copy.dst.last_use_serial = serial;
             },
-            .begin_render_pass => |*pass| beginPass(dev, cmd, pass, serial),
-            .end_render_pass => endPass(dev, cmd),
+            .begin_render_pass => |*pass| {
+                render = .{};
+                in_render = true;
+                beginPass(dev, cmd, pass, cb.commands[at + 1 ..], serial);
+            },
+            .end_render_pass => {
+                in_render = false;
+                endPass(dev, cmd);
+            },
             .begin_compute_pass => compute = .{},
             .set_compute_pipeline => |p| compute.pipeline = p,
-            .set_bind_group => |g| compute.groups[g.index] = g.group,
+            .set_bind_group => |g| if (in_render) {
+                render.groups[g.index] = g.group;
+            } else {
+                compute.groups[g.index] = g.group;
+            },
             .dispatch => |d| dispatchCompute(dev, cmd, &compute, .{ d.x, d.y, d.z }, serial),
+            .set_render_pipeline => |p| render.pipeline = p,
+            .set_vertex_buffer => |v| render.vertex[v.slot] = .{ .buffer = v.buffer, .offset = v.offset },
+            .set_index_buffer => |v| render.index = .{ .buffer = v.buffer, .format = v.format, .offset = v.offset },
+            .set_viewport => |v| {
+                const viewport = vkViewport(v.x, v.y, v.width, v.height, v.min_depth, v.max_depth);
+                dev.fns.vkCmdSetViewport.?(cmd, 0, 1, &viewport);
+            },
+            .set_scissor => |r| {
+                const scissor: vc.VkRect2D = .{ .offset = .{ .x = @intCast(r.x), .y = @intCast(r.y) }, .extent = .{ .width = r.width, .height = r.height } };
+                dev.fns.vkCmdSetScissor.?(cmd, 0, 1, &scissor);
+            },
+            .set_stencil_reference => |ref| dev.fns.vkCmdSetStencilReference.?(cmd, vc.VK_STENCIL_FACE_FRONT_AND_BACK, ref),
+            .draw => |d| draw(dev, cmd, &render, false, d),
+            .draw_indexed => |d| draw(dev, cmd, &render, true, d),
+            .push_debug_group => |name| beginLabel(dev, cmd, name),
+            .pop_debug_group => endLabel(dev, cmd),
         };
     }
     return host_visible_write;

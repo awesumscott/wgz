@@ -10,7 +10,7 @@ const builtin = @import("builtin");
 pub const checked = builtin.mode == .debug;
 
 /// What a handle points to.
-pub const Kind = enum(u8) { instance, adapter, device, queue, buffer, texture, texture_view, command_encoder, command_buffer, render_pass_encoder, compute_pass_encoder, shader_module, bind_group_layout, pipeline_layout, bind_group, compute_pipeline, surface, window_surface, swapchain };
+pub const Kind = enum(u8) { instance, adapter, device, queue, buffer, texture, texture_view, command_encoder, command_buffer, render_pass_encoder, compute_pass_encoder, shader_module, bind_group_layout, pipeline_layout, bind_group, compute_pipeline, render_pipeline, sampler, surface, window_surface, swapchain };
 
 /// How usable an object is. Calls given anything but `valid` report a validation error naming the argument and do nothing.
 pub const State = enum(u8) {

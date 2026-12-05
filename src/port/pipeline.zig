@@ -30,6 +30,64 @@ pub fn workgroupProblem(size: [3]u32, limits: *const c.WGPULimits) ?events.Messa
     return null;
 }
 
+/// A stage of a pipeline and its entry point.
+pub const StageEntry = struct {
+    /// One `WGPUShaderStage` bit.
+    stage: u64,
+    entry: *const shader_mod.EntryPoint,
+};
+
+/// The layout `handle` names, checked against what the entry points of `stages` use, for the creation `op`. One new reference.
+pub fn explicitLayout(dev: *Device, comptime op: []const u8, handle: c.WGPUPipelineLayout, stages: []const StageEntry) error{Invalid}!*PipelineLayout {
+    const l = object.cast(PipelineLayout, handle, op);
+    if (l.device != dev) return invalid(dev, op, "the pipeline layout belongs to another device", .{});
+    if (l.stateProblem()) |m| return invalid(dev, op, "{s}", .{m});
+    if (errors.validation) {
+        var all: [layout_mod.max_groups][]const layout_mod.Entry = undefined;
+        const groups = l.entriesInto(&all);
+        for (stages) |s| for (s.entry.resources) |*r| {
+            if (layout_mod.resourceProblem(groups, s.stage, r)) |m| return invalid(dev, op, "{s}", .{m.text()});
+        };
+    }
+    object.retain(l);
+    return l;
+}
+
+/// The layout derived from the resources of `stages`, with new bind group layouts and pipeline layout, for the creation `op`. One
+/// reference. `error.Failed` means a creation under it failed and has reported itself.
+pub fn autoLayout(dev: *Device, comptime op: []const u8, stages: []const StageEntry) !*PipelineLayout {
+    const gpa = dev.gpa();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const uses = try arena.allocator().alloc(layout_mod.StageUse, stages.len);
+    for (stages, uses) |s, *u| u.* = .{ .stage = s.stage, .resources = s.entry.resources };
+    const groups = switch (try layout_mod.deriveAuto(arena.allocator(), uses, @min(dev.limits.maxBindGroups, layout_mod.max_groups))) {
+        .groups => |g| g,
+        .bad => |m| return invalid(dev, op, "{s}", .{m.text()}),
+    };
+    if (layout_mod.pipelineLayoutProblem(groups, &dev.limits)) |m| return invalid(dev, op, "{s}", .{m.text()});
+    var made: [layout_mod.max_groups]*BindGroupLayout = undefined;
+    var count: usize = 0;
+    defer for (made[0..count]) |l| object.release(l);
+    for (groups) |g| {
+        const l = try BindGroupLayout.createFrom(dev, try gpa.dupe(layout_mod.Entry, g), op);
+        made[count] = l;
+        count += 1;
+        if (l.object.state() != .valid) return error.Failed; // reported by its creation
+    }
+    const result = try PipelineLayout.createFrom(dev, made[0..count], op);
+    if (result.object.state() != .valid) {
+        object.release(result);
+        return error.Failed;
+    }
+    return result;
+}
+
+fn invalid(dev: *Device, comptime op: []const u8, comptime fmt: []const u8, args: anytype) error{Invalid} {
+    dev.fail(.validation, op, fmt, args);
+    return error.Invalid;
+}
+
 /// A compute pipeline.
 pub const ComputePipeline = struct {
     object: object.Object,
@@ -72,7 +130,9 @@ pub const ComputePipeline = struct {
         if (module.needs.missing(dev.adapter.desc.features)) |feature| return self.fail("the module needs the device feature {s}, which this device lacks", .{feature});
         if (errors.validation) if (workgroupProblem(entry.workgroup_size, &dev.limits)) |m| return self.fail("{s}", .{m.text()});
 
-        const pipeline_layout = if (desc.layout != null) try self.explicitLayout(desc.layout, entry) else try self.autoLayout(entry);
+        const op = "wgpuDeviceCreateComputePipeline";
+        const stages = [1]StageEntry{.{ .stage = c.WGPUShaderStage_Compute, .entry = entry }};
+        const pipeline_layout = if (desc.layout != null) try explicitLayout(dev, op, desc.layout, &stages) else try autoLayout(dev, op, &stages);
         errdefer object.release(pipeline_layout);
 
         const info: vc.VkComputePipelineCreateInfo = .{
@@ -95,50 +155,6 @@ pub const ComputePipeline = struct {
         self.module = module;
         self.layout = pipeline_layout;
         self.handle = handle;
-    }
-
-    /// The layout the descriptor names, checked against what the entry point uses. One new reference.
-    fn explicitLayout(self: *ComputePipeline, handle: c.WGPUPipelineLayout, entry: *const shader_mod.EntryPoint) error{Invalid}!*PipelineLayout {
-        const dev = self.device;
-        const l = object.cast(PipelineLayout, handle, "wgpuDeviceCreateComputePipeline");
-        if (l.device != dev) return self.fail("the pipeline layout belongs to another device", .{});
-        if (l.stateProblem()) |m| return self.fail("{s}", .{m});
-        if (errors.validation) {
-            var all: [layout_mod.max_groups][]const layout_mod.Entry = undefined;
-            const groups = l.entriesInto(&all);
-            for (entry.resources) |*r| if (layout_mod.resourceProblem(groups, c.WGPUShaderStage_Compute, r)) |m| return self.fail("{s}", .{m.text()});
-        }
-        object.retain(l);
-        return l;
-    }
-
-    /// The layout derived from the entry point's resources, with new bind group layouts and pipeline layout. One reference.
-    fn autoLayout(self: *ComputePipeline, entry: *const shader_mod.EntryPoint) !*PipelineLayout {
-        const dev = self.device;
-        const gpa = dev.gpa();
-        var arena: std.heap.ArenaAllocator = .init(gpa);
-        defer arena.deinit();
-        const groups = switch (try layout_mod.deriveAuto(arena.allocator(), &.{.{ .stage = c.WGPUShaderStage_Compute, .resources = entry.resources }}, @min(dev.limits.maxBindGroups, layout_mod.max_groups))) {
-            .groups => |g| g,
-            .bad => |m| return self.fail("{s}", .{m.text()}),
-        };
-        if (layout_mod.pipelineLayoutProblem(groups, &dev.limits)) |m| return self.fail("{s}", .{m.text()});
-        const op = "wgpuDeviceCreateComputePipeline";
-        var made: [layout_mod.max_groups]*BindGroupLayout = undefined;
-        var count: usize = 0;
-        defer for (made[0..count]) |l| object.release(l);
-        for (groups) |g| {
-            const l = try BindGroupLayout.createFrom(dev, try gpa.dupe(layout_mod.Entry, g), op);
-            made[count] = l;
-            count += 1;
-            if (l.object.state() != .valid) return error.Failed; // reported by its creation
-        }
-        const result = try PipelineLayout.createFrom(dev, made[0..count], op);
-        if (result.object.state() != .valid) {
-            object.release(result);
-            return error.Failed;
-        }
-        return result;
     }
 
     /// Frees the pipeline and drops its references.

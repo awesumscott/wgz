@@ -144,9 +144,31 @@ pub const Bound = struct {
     offset: u64,
     /// The size the descriptor covers (a whole-size binding is resolved).
     size: u64,
-    /// How a compute dispatch uses it; null when the layout entry is not visible to compute.
+    /// How a draw's vertex stage, its fragment stage and a compute dispatch use it; null when the layout entry is not visible to
+    /// that stage.
+    vertex: ?state.Usage,
+    fragment: ?state.Usage,
     compute: ?state.Usage,
+
+    /// Whether a draw (`.render`) or a dispatch (`.compute`) uses the binding at all.
+    pub fn usedIn(self: Bound, mode: ScopeMode) bool {
+        return switch (mode) {
+            .render => self.vertex != null or self.fragment != null,
+            .compute => self.compute != null,
+        };
+    }
+
+    /// Whether a draw or a dispatch writes the buffer through the binding.
+    pub fn writesIn(self: Bound, mode: ScopeMode) bool {
+        return switch (mode) {
+            .render => if (self.fragment) |u| u.writes() else false,
+            .compute => if (self.compute) |u| u.writes() else false,
+        };
+    }
 };
+
+/// What one usage scope covers: the groups a draw binds or the groups a dispatch binds.
+pub const ScopeMode = enum { render, compute };
 
 /// A bind group.
 pub const BindGroup = struct {
@@ -233,7 +255,15 @@ pub const BindGroup = struct {
             if (size > max) return self.fail("binding {d}: the range of {d} bytes is above the binding size limit {d}", .{ e.binding, size, max });
             if (size < le.kind.buffer.min_size) return self.fail("binding {d}: the range of {d} bytes is below the layout's minimum binding size {d}", .{ e.binding, size, le.kind.buffer.min_size });
         }
-        const usage: state.Usage = switch (buffer_kind) {
+        const vis = le.visibility;
+        // A storage buffer the vertex stage sees is read only (the layout rule that forbids otherwise is a validation one).
+        const vertex_usage: state.Usage = if (buffer_kind == .uniform) .uniform_vertex else .storage_read_vertex;
+        const fragment_usage: state.Usage = switch (buffer_kind) {
+            .uniform => .uniform_fragment,
+            .storage => .storage_write_fragment,
+            .read_only_storage => .storage_read_fragment,
+        };
+        const compute_usage: state.Usage = switch (buffer_kind) {
             .uniform => .uniform_compute,
             .storage => .storage_write_compute,
             .read_only_storage => .storage_read_compute,
@@ -243,7 +273,9 @@ pub const BindGroup = struct {
             .buffer = buf,
             .offset = e.offset,
             .size = size,
-            .compute = if (le.visibility & c.WGPUShaderStage_Compute != 0) usage else null,
+            .vertex = if (vis & c.WGPUShaderStage_Vertex != 0) vertex_usage else null,
+            .fragment = if (vis & c.WGPUShaderStage_Fragment != 0) fragment_usage else null,
+            .compute = if (vis & c.WGPUShaderStage_Compute != 0) compute_usage else null,
         };
     }
 
@@ -334,14 +366,14 @@ fn indexOfBinding(entries: []const layout_mod.Entry, binding: u32) ?usize {
     return (@intFromPtr(e) - @intFromPtr(entries.ptr)) / @sizeOf(layout_mod.Entry);
 }
 
-/// Why the groups bound for one compute dispatch cannot all be used at once, or null: a buffer a dispatch writes may be bound
-/// only once in it (WebGPU's usage scope, which is per resource, not per range).
-pub fn scopeConflict(groups: []const *const BindGroup) ?events.Message {
+/// Why the groups bound for one compute dispatch or one draw cannot all be used at once, or null: a buffer it writes may be bound
+/// only once in it (WebGPU's usage scope, which is per resource, not per range). A render pass's scope is the whole pass in the
+/// WebGPU spec; this checks each draw's groups only.
+pub fn scopeConflict(groups: []const *const BindGroup, mode: ScopeMode) ?events.Message {
     for (groups, 0..) |g, gi| for (g.bound) |w| {
-        const writer = w.compute orelse continue;
-        if (!writer.writes()) continue;
+        if (!w.writesIn(mode)) continue;
         for (groups, 0..) |other, oi| for (other.bound) |b| {
-            if (b.compute == null or b.buffer != w.buffer) continue;
+            if (!b.usedIn(mode) or b.buffer != w.buffer) continue;
             if (gi == oi and b.binding == w.binding) continue;
             return .print("binding {d} of group {d} writes a buffer that binding {d} of group {d} also binds in the same dispatch", .{ w.binding, gi, b.binding, oi });
         };

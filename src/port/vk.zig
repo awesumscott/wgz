@@ -238,6 +238,8 @@ pub const InstanceDispatch = Dispatch(&.{
     // Present only when `VK_EXT_debug_utils` was enabled.
     "vkCreateDebugUtilsMessengerEXT",
     "vkDestroyDebugUtilsMessengerEXT",
+    "vkCmdBeginDebugUtilsLabelEXT",
+    "vkCmdEndDebugUtilsLabelEXT",
     // Present only when the loader offered `VK_KHR_surface`, and (the two creators) the platform's own surface extension.
     "vkDestroySurfaceKHR",
     "vkGetPhysicalDeviceSurfaceSupportKHR",
@@ -307,6 +309,16 @@ pub const DeviceDispatch = Dispatch(&.{
     "vkCmdBindPipeline",
     "vkCmdBindDescriptorSets",
     "vkCmdDispatch",
+    "vkCreateGraphicsPipelines",
+    "vkCreateSampler",
+    "vkDestroySampler",
+    "vkCmdBindVertexBuffers",
+    "vkCmdBindIndexBuffer",
+    "vkCmdSetViewport",
+    "vkCmdSetScissor",
+    "vkCmdSetStencilReference",
+    "vkCmdDraw",
+    "vkCmdDrawIndexed",
 }, &.{
     // Present only when the device was created with `VK_KHR_swapchain`.
     "vkCreateSwapchainKHR",
