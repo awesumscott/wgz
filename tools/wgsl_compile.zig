@@ -59,6 +59,7 @@ fn writeResources(w: *std.Io.Writer, name: []const u8, ep: usize, list: []const 
         switch (r.sample_type) {
             .none => try w.writeAll("0"),
             .float => try w.writeAll("c.WGPUTextureSampleType_Float"),
+            .unfilterable_float => try w.writeAll("c.WGPUTextureSampleType_UnfilterableFloat"),
             .sint => try w.writeAll("c.WGPUTextureSampleType_Sint"),
             .uint => try w.writeAll("c.WGPUTextureSampleType_Uint"),
         }

@@ -90,6 +90,31 @@ test "an entry point lists the resources it statically uses, through calls, and 
     try std.testing.expectEqual(@as(u32, 2), r.entry_points[1].resources[0].binding);
 }
 
+test "an f32 texture is unfilterable-float unless the entry point samples it, through calls and parameters" {
+    // WebGPU's default pipeline layout: `float` only with a static use in a texture builtin that also takes a sampler.
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const r = try reflectText(arena.allocator(),
+        \\@group(0) @binding(0) var loaded: texture_2d<f32>;
+        \\@group(0) @binding(1) var direct: texture_2d<f32>;
+        \\@group(0) @binding(2) var via_param: texture_2d<f32>;
+        \\@group(0) @binding(3) var via_global: texture_2d<f32>;
+        \\@group(0) @binding(4) var s: sampler;
+        \\fn take(t: texture_2d<f32>, sm: sampler) -> vec4f { return textureSampleLevel(t, sm, vec2f(0.0), 0.0); }
+        \\fn hand_on(t: texture_2d<f32>) -> vec4f { return take(t, s); }
+        \\fn global_only() -> vec4f { return textureSampleLevel(via_global, s, vec2f(0.0), 0.0); }
+        \\fn load_only(t: texture_2d<f32>) -> vec4f { return textureLoad(t, vec2i(0), 0); }
+        \\@compute @workgroup_size(1) fn main() {
+        \\  let a = load_only(loaded) + textureSampleLevel(direct, s, vec2f(0.0), 0.0) + hand_on(via_param) + global_only();
+        \\}
+        \\@compute @workgroup_size(1) fn other() { let a = textureLoad(direct, vec2i(0), 0) + load_only(via_param); }
+    );
+    const want_main = [_]reflect.SampleType{ .unfilterable_float, .float, .float, .float };
+    for (want_main, r.entry_points[0].resources[0..4]) |w, got| try std.testing.expectEqual(w, got.sample_type);
+    try std.testing.expectEqual(@as(usize, 2), r.entry_points[1].resources.len);
+    for (r.entry_points[1].resources) |got| try std.testing.expectEqual(reflect.SampleType.unfilterable_float, got.sample_type);
+}
+
 test "a struct with a runtime-sized array counts one element toward the minimum binding size" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();

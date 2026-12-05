@@ -263,8 +263,9 @@ Probes: a raw Vulkan program (translate-c'd `vulkan_core.h`, loader opened at ru
   - `frag_depth` needs `DepthReplacing`.
 - Auto layout (`layout: auto`): the union of the pipeline's stages' resources, per group. Visibility is the stages that use a binding.
   - Buffers get their type and `min_binding_size`.
-  - `f32` textures get the filterable `float` sample type, as in wgpu; textures also get their view dimension and multisampled flag.
+  - `f32` textures get `float` when the stage samples them, else `unfilterable-float` (the WebGPU spec's default layout, and wgpu's); textures also get their view dimension and multisampled flag.
   - Storage textures get format, access and dimension; samplers get `filtering` or `comparison`.
+  - Stages that share a binding merge as the spec's default layout does: the larger minimum size, `float` from the two float types, `read-write` from write-only and read-write storage access; any other difference is a validation error.
   - Groups below the highest one used get empty layouts.
   - `GetBindGroupLayout(i)` returns a new reference to group `i`'s layout. An out-of-range `i` is a validation error and returns an invalid layout.
 - Pipeline validation from reflection: every resource is in the layout with a compatible type and visibility; vertex inputs are covered by buffer attributes with compatible formats; fragment outputs match the targets; fragment inputs are a subset of the vertex outputs by location and type; the workgroup size is within limits.

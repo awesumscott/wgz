@@ -9,8 +9,9 @@ const interface = @import("../interface.zig");
 /// What a bound resource is.
 pub const ResourceKind = enum { uniform_buffer, storage_buffer, read_only_storage_buffer, filtering_sampler, comparison_sampler, sampled_texture, storage_texture };
 
-/// The sample type of a sampled texture; `none` for everything else.
-pub const SampleType = enum { none, float, sint, uint };
+/// The sample type of a sampled texture; `none` for everything else. An f32 texture is `float` when its entry point passes it to a
+/// texture builtin that also takes a sampler, and `unfilterable_float` otherwise, as WebGPU's default pipeline layout derives it.
+pub const SampleType = enum { none, float, unfilterable_float, sint, uint };
 
 /// The view dimension of a texture; `none` for everything else. The front end has 2D textures only.
 pub const ViewDimension = enum { none, @"2d" };
@@ -167,14 +168,14 @@ fn ioList(arena: std.mem.Allocator, pool: *const types.Pool, list: []const ir.Io
     return out.items;
 }
 
-fn resourceOf(pool: *const types.Pool, g: ir.Global) Resource {
+fn resourceOf(pool: *const types.Pool, g: ir.Global, sampled: bool) Resource {
     const b = g.binding.?;
     var r: Resource = .{ .group = b.group, .binding = b.binding, .kind = .filtering_sampler };
     switch (pool.get(g.type)) {
         .texture_sampled => |elem| {
             r.kind = .sampled_texture;
             r.sample_type = switch (scalarOf(pool, elem)) {
-                .f32 => .float,
+                .f32 => if (sampled) .float else .unfilterable_float,
                 .i32 => .sint,
                 .u32 => .uint,
             };
@@ -199,12 +200,59 @@ fn resourceOf(pool: *const types.Pool, g: ir.Global) Resource {
     return r;
 }
 
+/// Where a texture value of function `f` comes from: a global (loaded) or a parameter.
+const Origin = union(enum) { global: ir.GlobalId, param: u32, other };
+
+fn originOf(f: *const ir.Function, i: ir.InstId) Origin {
+    return switch (f.insts[i].op) {
+        .param => |n| .{ .param = n },
+        .load => |p| switch (f.insts[p].op) {
+            .global_ptr => |g| .{ .global = g },
+            else => .other,
+        },
+        else => .other,
+    };
+}
+
+/// What function `f` and its callees sample: the globals, and the parameters whose argument is sampled.
+const Sampled = struct { globals: []bool, params: []bool };
+
+fn markSampled(f: *const ir.Function, out: Sampled, i: ir.InstId) void {
+    switch (originOf(f, i)) {
+        .global => |g| out.globals[g] = true,
+        .param => |n| out.params[n] = true,
+        .other => {},
+    }
+}
+
+/// For every function, the textures it passes to a sample with a sampler, directly or through the functions it calls.
+fn sampledTextures(arena: std.mem.Allocator, module: *const ir.Module) std.mem.Allocator.Error![]const Sampled {
+    const all = try arena.alloc(Sampled, module.functions.len);
+    // Callees have smaller ids than their callers, so in increasing order every callee is done before its callers.
+    for (module.functions, all) |*f, *out| {
+        out.* = .{ .globals = try arena.alloc(bool, module.globals.len), .params = try arena.alloc(bool, f.params.len) };
+        @memset(out.globals, false);
+        @memset(out.params, false);
+        for (f.insts) |in| switch (in.op) {
+            .sample => |smp| markSampled(f, out.*, smp.texture),
+            .call => |c| {
+                const callee = all[c.func];
+                for (out.globals, callee.globals) |*g, used| g.* = g.* or used;
+                for (c.args, callee.params) |arg, used| if (used) markSampled(f, out.*, arg);
+            },
+            else => {},
+        };
+    }
+    return all;
+}
+
 /// The reflection of `module`'s entry points. Everything is allocated in `arena`.
 pub fn reflect(arena: std.mem.Allocator, module: *const ir.Module) std.mem.Allocator.Error!Reflection {
     const eps = try arena.alloc(EntryPoint, module.entry_points.len);
+    const sampled = try sampledTextures(arena, module);
     for (module.entry_points, eps) |ep, *out| {
         const resources = try arena.alloc(Resource, ep.resources.len);
-        for (ep.resources, resources) |id, *r| r.* = resourceOf(&module.types, module.globals[id]);
+        for (ep.resources, resources) |id, *r| r.* = resourceOf(&module.types, module.globals[id], sampled[ep.function].globals[id]);
         out.* = .{
             .name = ep.name,
             .stage = ep.stage,

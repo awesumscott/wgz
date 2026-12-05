@@ -100,6 +100,7 @@ fn expectAbiMatches(want: reflect.Reflection, got: *const abi.WgzShaderReflectio
             try std.testing.expectEqual(@as(c.WGPUTextureSampleType, switch (wr.sample_type) {
                 .none => 0,
                 .float => c.WGPUTextureSampleType_Float,
+                .unfilterable_float => c.WGPUTextureSampleType_UnfilterableFloat,
                 .sint => c.WGPUTextureSampleType_Sint,
                 .uint => c.WGPUTextureSampleType_Uint,
             }), gr.sample_type);
