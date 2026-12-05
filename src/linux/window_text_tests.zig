@@ -3,7 +3,7 @@
 const std = @import("std");
 const input = @import("../input.zig");
 const win = @import("window.zig");
-const xvfb = @import("xvfb.zig");
+const xt = @import("testing.zig");
 const keys = @import("window_keys_tests.zig");
 const T = std.testing;
 
@@ -213,24 +213,24 @@ const Env = struct {
 
     fn restore(self: *Env) void {
         for (names, 0..) |n, i| {
-            xvfb.restoreEnv(n, self.saved[i]);
+            xt.restoreEnv(n, self.saved[i]);
             if (self.saved[i]) |v| T.allocator.free(v);
         }
     }
 
     /// No Compose file anywhere: `XCOMPOSEFILE` and `LC_CTYPE` empty, `HOME` the (empty) directory `home`, and a locale with no entry.
     fn none(home: [:0]const u8) void {
-        xvfb.setEnv("XCOMPOSEFILE", "");
-        xvfb.setEnv("HOME", home);
-        xvfb.setEnv("LC_ALL", "xx_XX.UTF-8");
-        xvfb.setEnv("LC_CTYPE", "");
-        xvfb.setEnv("LANG", "");
+        xt.setEnv("XCOMPOSEFILE", "");
+        xt.setEnv("HOME", home);
+        xt.setEnv("LC_ALL", "xx_XX.UTF-8");
+        xt.setEnv("LC_CTYPE", "");
+        xt.setEnv("LANG", "");
     }
 
     /// The system Compose file of the US locale only.
     fn system(home: [:0]const u8) void {
         none(home);
-        xvfb.setEnv("LC_ALL", "en_US.UTF-8");
+        xt.setEnv("LC_ALL", "en_US.UTF-8");
     }
 };
 
@@ -461,7 +461,7 @@ test "text: XCOMPOSEFILE, then ~/.XCompose, then the locale's file" {
         try expectTyped(&.{0xE1}, &f, .a, &.{}); // and the system file, through %L, gives the rest
     }
 
-    xvfb.setEnv("XCOMPOSEFILE", mine);
+    xt.setEnv("XCOMPOSEFILE", mine);
     var f = try start(&.{ "-layout", "us", "-variant", "intl" });
     defer f.stop();
     f.child.setTextInput(true, .{});

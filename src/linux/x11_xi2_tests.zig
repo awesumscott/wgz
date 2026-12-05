@@ -5,7 +5,7 @@ const std = @import("std");
 const input = @import("../input.zig");
 const x11 = @import("x11.zig");
 const xi2 = @import("x11_xi2.zig");
-const xtest_rig = @import("xtest_rig.zig");
+const xt = @import("testing.zig");
 const win = @import("window.zig");
 const x11_tests = @import("x11_tests.zig");
 const T = std.testing;
@@ -782,7 +782,7 @@ test "multi-touch: 80 contacts drained after every report" {
 
 // ---------------------------------------------------------------- against a server
 
-const Rig = xtest_rig.Rig;
+const Rig = xt.Rig;
 
 /// A visible host with its child, the server's events pumped in.
 const Windows = struct {

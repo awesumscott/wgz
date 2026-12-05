@@ -6,7 +6,7 @@ const win = @import("window.zig");
 const ime = @import("ime.zig");
 const fake = @import("ime_fake.zig");
 const ime_tests = @import("ime_tests.zig");
-const xtest_rig = @import("xtest_rig.zig");
+const testing = @import("testing.zig");
 const dbus = @import("dbus.zig");
 const T = std.testing;
 
@@ -16,7 +16,7 @@ const caret: input.Rect = .{ .x = 10, .y = 20, .width = 2, .height = 18 };
 const F = struct {
     env: ime_tests.EnvGuard,
     fake: ?*fake.Fake,
-    rig: *xtest_rig.Rig,
+    rig: *testing.Rig,
     host: *win.HostWindow,
     child: *win.ChildWindow,
     child_gone: bool = false,
@@ -31,7 +31,7 @@ const F = struct {
         const daemon: ?*fake.Fake = if (o.flavor) |fl| try fake.Fake.start(T.allocator, .{ .flavor = fl }) else null;
         errdefer if (daemon) |d| d.stop();
         if (daemon) |d| env.use(d);
-        const rig = try xtest_rig.Rig.start(.{});
+        const rig = try testing.Rig.start(.{});
         errdefer rig.stop();
         const host = try win.HostWindow.create(T.allocator, "ime", 200, 100, true, .x11);
         errdefer host.destroy();
@@ -282,7 +282,7 @@ test "window ime: a child of a foreign window learns the deadline of a hung daem
     const daemon = try fake.Fake.start(T.allocator, .{ .flavor = .fcitx });
     defer daemon.stop();
     env.use(daemon);
-    const rig = try xtest_rig.Rig.start(.{});
+    const rig = try testing.Rig.start(.{});
     defer rig.stop();
     const parent = try rig.poke.allocId();
     try rig.poke.createWindow(.{ .id = parent, .parent = rig.poke.setup.root, .width = 200, .height = 100 });

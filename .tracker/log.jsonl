@@ -152,6 +152,8 @@
 {"op":"in","task":"01M91GBCJT3JRAQ86PN99V9ERZ","arc":"01M8R44HJXAW0VG0QHF9DH6WVX","seq":0,"ts":1796420776542}
 {"op":"add","id":"01M91GBCK57YZ3CZD9WCM0HW0Y","title":"src/linux/xvfb.zig: start Xvfb with -terminate and hold a connection, so a panicked test leaves no server behind","body":"From prism's review (prism fdb7688 fixed the same in its desktop_verify.zig). wgz's xvfb.zig uses -noreset and kills the server only in a defer, so a test that panics leaves Xvfb running. -terminate makes the server exit when its last client goes; it needs one connection held from start to stop.","tags":["linux"],"short":"01M91GBCK","ts":1796420776549}
 {"op":"in","task":"01M91GBCK57YZ3CZD9WCM0HW0Y","arc":"01M8R44HJXAW0VG0QHF9DH6WVX","seq":0,"ts":1796420776552}
+{"op":"setState","id":"01M91GBCK57YZ3CZD9WCM0HW0Y","state":"leased","holder":"lane-b","ts":1796491957189}
+{"op":"setState","id":"01M91FTK25F67S4MZEZ22D1T8J","state":"leased","holder":"lane-b","ts":1796491957197}
 {"op":"add","id":"01M93N4VDEM0M0849EG7P52197","title":"src/linux/xvfb.zig: choose the display number itself (skip any n with /tmp/.X<n>-lock or /tmp/.X11-unix/X<n>), not -displayfd","body":"From prism (e6ae826 fixed the same in its desktop_verify.zig). Under WSLg, display :0 has the socket /tmp/.X11-unix/X0 but no /tmp/.X0-lock, so Xvfb -displayfd takes 0 on the abstract socket; clients try the abstract socket first, so while a test runs every X app the user starts with DISPLAY=:0 lands in the test's Xvfb (seen: a user's window vanished into it). xvfb.zig line ~40 uses -displayfd with -noreset.","tags":["linux"],"short":"01M93N4VD","ts":1796492914094}
 {"op":"in","task":"01M93N4VDEM0M0849EG7P52197","arc":"01M8R44HJXAW0VG0QHF9DH6WVX","seq":0,"ts":1796492914099}
 {"op":"setState","id":"01M91GBCJT3JRAQ86PN99V9ERZ","state":"leased","holder":"lane-a","ts":1796491955140}
@@ -213,3 +215,7 @@
 {"op":"docref","id":"01M8ZE82QNYXD0PC3W3G7TXGYC","doc_id":"macos-window","ts":1796502411280}
 {"op":"setState","id":"01M8ZE82QNYXD0PC3W3G7TXGYC","state":"leased","holder":"main","ts":1796502459624}
 {"op":"setState","id":"01M8ZE82QNYXD0PC3W3G7TXGYC","state":"submitted","ts":1796502459647}
+{"op":"setState","id":"01M93N4VDEM0M0849EG7P52197","state":"leased","holder":"lane-b","ts":1796497817815}
+{"op":"setState","id":"01M91GBCK57YZ3CZD9WCM0HW0Y","state":"submitted","ts":1796503507721}
+{"op":"setState","id":"01M91FTK25F67S4MZEZ22D1T8J","state":"submitted","ts":1796503507750}
+{"op":"setState","id":"01M93N4VDEM0M0849EG7P52197","state":"submitted","ts":1796503507762}

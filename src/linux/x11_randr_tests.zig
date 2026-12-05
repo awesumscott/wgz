@@ -7,7 +7,7 @@ const linux = std.os.linux;
 const input = @import("../input.zig");
 const x11 = @import("x11.zig");
 const randr = @import("x11_randr.zig");
-const xtest_rig = @import("xtest_rig.zig");
+const xt = @import("testing.zig");
 const win = @import("window.zig");
 const x11_tests = @import("x11_tests.zig");
 const T = std.testing;
@@ -417,7 +417,7 @@ fn pumpUntilRefresh(host: *win.HostWindow, child: *win.ChildWindow, want: u32) !
 }
 
 test "Xvfb's one display has a mode with no rate: the layout has it, and the refresh interval is unknown" {
-    const rig = try xtest_rig.Rig.start(.{});
+    const rig = try xt.Rig.start(.{});
     defer rig.stop();
     const r = (try randr.Randr.init(&rig.poke)).?;
     try T.expectEqual(@as(usize, 1), r.layout.len);
@@ -433,7 +433,7 @@ test "Xvfb's one display has a mode with no rate: the layout has it, and the ref
 }
 
 test "a window follows the display's mode, its change, and its own move off the display and back" {
-    const rig = try xtest_rig.Rig.start(.{});
+    const rig = try xt.Rig.start(.{});
     defer rig.stop();
     const opc = (try rig.poke.queryExtension("RANDR")).?.major_opcode;
     var fast = mode_1024;
@@ -495,7 +495,7 @@ test "a window follows the display's mode, its change, and its own move off the 
 }
 
 test "a child of a foreign window follows the display under it" {
-    const rig = try xtest_rig.Rig.start(.{});
+    const rig = try xt.Rig.start(.{});
     defer rig.stop();
     const opc = (try rig.poke.queryExtension("RANDR")).?.major_opcode;
     try useMode(&rig.poke, opc, mode_1024, "wgz60");
