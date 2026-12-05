@@ -152,3 +152,9 @@
 {"op":"in","task":"01M91GBCJT3JRAQ86PN99V9ERZ","arc":"01M8R44HJXAW0VG0QHF9DH6WVX","seq":0,"ts":1796420776542}
 {"op":"add","id":"01M91GBCK57YZ3CZD9WCM0HW0Y","title":"src/linux/xvfb.zig: start Xvfb with -terminate and hold a connection, so a panicked test leaves no server behind","body":"From prism's review (prism fdb7688 fixed the same in its desktop_verify.zig). wgz's xvfb.zig uses -noreset and kills the server only in a defer, so a test that panics leaves Xvfb running. -terminate makes the server exit when its last client goes; it needs one connection held from start to stop.","tags":["linux"],"short":"01M91GBCK","ts":1796420776549}
 {"op":"in","task":"01M91GBCK57YZ3CZD9WCM0HW0Y","arc":"01M8R44HJXAW0VG0QHF9DH6WVX","seq":0,"ts":1796420776552}
+{"op":"setState","id":"01M91GBCJT3JRAQ86PN99V9ERZ","state":"leased","holder":"lane-a","ts":1796491955140}
+{"op":"setState","id":"01M8YVCS4YYP8PCWH7TR2S48EG","state":"leased","holder":"lane-a","ts":1796491955154}
+{"op":"appendBody","id":"01M8XF5N22MPF0SCPVHNHA5E3Y","text":"\nIconify check (01M91GBCJ): under a real window manager, minimise and restore the window: metrics go 0 x 0 and back, a FrameLoop stops presenting while iconified, and the first map of a new window is not reported hidden. Seen or not seen per WM.","ts":1796492545834}
+{"op":"appendBody","id":"01M8XF5N22MPF0SCPVHNHA5E3Y","text":"\nRefresh check (01M8YVCS4): on real hardware with two monitors of different rates, drag the window between them and confirm `Metrics.refresh_ns` follows (host moves under a reparenting window manager send a synthetic `ConfigureNotify` in root coordinates); also a hot-plug or `xrandr --rate` change arrives as a metrics event.","ts":1796493274707}
+{"op":"setState","id":"01M91GBCJT3JRAQ86PN99V9ERZ","state":"submitted","ts":1796497564173}
+{"op":"setState","id":"01M8YVCS4YYP8PCWH7TR2S48EG","state":"submitted","ts":1796497564199}
