@@ -36,18 +36,6 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 </details>
 
 
-- [ ] `01M6SAAWM` (seq 4) SPIR-V emitter and build step: consumers' embedded WGSL becomes SPIR-V blobs at build time; runtime WGSL is a build error in a port build (docs/design/zig-webgpu-port.md#Shaders: compiled at build time) (docs/design/spirv-emitter.md)
-
-  <details><summary>wgz exposes a build helper a consumer calls on its .wgsl files; in a…</summary>
-
-  wgz exposes a build helper a consumer calls on its .wgsl files; in a port build it yields SPIR-V modules to embed, on web it passes the WGSL through unchanged, so the consumer writes one shader and one call. createShaderModule with WGSL text fails to compile in a port build (no silent compiler fallback). The output is checked with spirv-val in tests.
-
-  2026-11-06, from the WGSL inventory: A2 composes its shaders at comptime with ++ and comptimePrint (a shared prelude, spliced fragments, constants such as TEAR_K), and acid.zig substitutes NEAR_Z the same way, so a helper that only takes .wgsl files does not cover them; gpu_tests.zig's storage-texture test formats WGSL at runtime and needs another route in a port build. spirv-val is not installed; the tests need it fetched or built. Builds on slice 10's IR (01M6SBJER), not the whole front end.
-
-  2026-11-07: designed in docs/design/spirv-emitter.md, split into emitter slices 1-7; done when they are.
-
-  </details>
-
 - [s] `01M6SAB01` (seq 6) Vulkan slice b: shader modules from SPIR-V, bind groups and layouts, compute (docs/design/zig-webgpu-port.md#Backends) (docs/design/vulkan-backend.md)
 
   Slice b of docs/design/vulkan-backend.md.
