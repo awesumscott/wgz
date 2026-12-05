@@ -1,6 +1,9 @@
-//! Test support: each test starts an Xvfb of its own (`-displayfd`, so the server picks a free display and parallel worktrees
-//! never collide). The server listens on its abstract socket only (`-nolisten unix`): `/tmp/.X11-unix` is read-only under WSLg. Xvfb is a gate prerequisite like `python3`: it is found on `PATH` or named by `WGZ_XVFB`, and without it
-//! the tests that need it fail, naming it; they never skip.
+//! Test support: each test starts an Xvfb of its own, on a display number chosen here (`pickDisplay`, from `first_display` up, a
+//! retry on the next number when another server took it first). Never `-displayfd`: under WSLg `/tmp/.X11-unix/X0` is the
+//! desktop's server and has no `/tmp/.X0-lock`, so Xvfb would take 0 on its abstract socket, which clients try before the file
+//! one, and the user's own X clients would land in the test's server. The server listens on its abstract socket only
+//! (`-nolisten unix`): `/tmp/.X11-unix` is read-only under WSLg. Xvfb is a gate prerequisite like `python3`: it is found on `PATH`
+//! or named by `WGZ_XVFB`, and without it the tests that need it fail, naming it; they never skip.
 const std = @import("std");
 const linux = std.os.linux;
 const x11 = @import("x11.zig");
@@ -19,6 +22,77 @@ pub const Options = struct {
     /// More command-line arguments for Xvfb (`-extension`, `XTEST`), at most 8.
     args: []const []const u8 = &.{},
 };
+
+/// Test displays start here, well above what a desktop session or WSLg uses.
+pub const first_display: u16 = 90;
+
+/// Whether `path` exists.
+fn exists(path: []const u8) bool {
+    var z: [std.fs.max_path_bytes:0]u8 = undefined;
+    if (path.len >= z.len) return true; // unknowable: treat as taken
+    @memcpy(z[0..path.len], path);
+    z[path.len] = 0;
+    return linux.errno(linux.access(&z, linux.F_OK)) == .SUCCESS;
+}
+
+/// The first display number from `start` that no X server of anyone else's is (or was) on: neither `<tmp>/.X<n>-lock` nor
+/// `<tmp>/.X11-unix/X<n>` exists, and the abstract socket `@/tmp/.X11-unix/X<n>` is not in `net_unix` (the text of
+/// `/proc/net/unix`). Null when none of 200 numbers is free.
+pub fn pickDisplay(tmp: []const u8, net_unix: []const u8, start: u16) ?u16 {
+    var n: u32 = start;
+    while (n < @as(u32, start) + 200 and n <= std.math.maxInt(u16)) : (n += 1) {
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const lock = std.fmt.bufPrint(&buf, "{s}/.X{d}-lock", .{ tmp, n }) catch return null;
+        if (exists(lock)) continue;
+        const sock = std.fmt.bufPrint(&buf, "{s}/.X11-unix/X{d}", .{ tmp, n }) catch return null;
+        if (exists(sock)) continue;
+        const abstract = std.fmt.bufPrint(&buf, "@/tmp/.X11-unix/X{d}", .{n}) catch return null;
+        if (abstractBound(net_unix, abstract)) continue;
+        return @intCast(n);
+    }
+    return null;
+}
+
+/// Whether a line of `net_unix` ends with `name`, so X9 does not match X90.
+fn abstractBound(net_unix: []const u8, name: []const u8) bool {
+    var at: usize = 0;
+    while (std.mem.indexOfPos(u8, net_unix, at, name)) |i| {
+        const end = i + name.len;
+        if (end == net_unix.len or net_unix[end] == '\n') return true;
+        at = end;
+    }
+    return false;
+}
+
+/// The text of `/proc/net/unix` (up to 1 MiB; empty when unreadable).
+fn readNetUnix(alloc: std.mem.Allocator) []const u8 {
+    const rc = linux.open("/proc/net/unix", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return "";
+    const fd: i32 = @intCast(rc);
+    defer _ = linux.close(fd);
+    const buf = alloc.alloc(u8, 1 << 20) catch return "";
+    var len: usize = 0;
+    while (len < buf.len) {
+        const got = linux.read(fd, buf[len..].ptr, buf.len - len);
+        if (linux.errno(got) != .SUCCESS or got == 0) break;
+        len += got;
+    }
+    return buf[0..len];
+}
+
+/// The process id in the lock file of display `n`, or null.
+fn lockPid(n: u16) ?i32 {
+    var path: [40:0]u8 = undefined;
+    _ = std.fmt.bufPrintSentinel(&path, "/tmp/.X{d}-lock", .{n}, 0) catch return null;
+    const rc = linux.open(&path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return null;
+    const fd: i32 = @intCast(rc);
+    defer _ = linux.close(fd);
+    var buf: [24]u8 = undefined;
+    const got = linux.read(fd, &buf, buf.len);
+    if (linux.errno(got) != .SUCCESS) return null;
+    return std.fmt.parseInt(i32, std.mem.trim(u8, buf[0..got], " \n"), 10) catch null;
+}
 
 /// The cookie of the first `MIT-MAGIC-COOKIE-1` record of authority file `path`, copied into `buf`.
 fn firstCookie(path: []const u8, buf: *[64]u8) ?[]const u8 {
@@ -57,7 +131,7 @@ pub const Server = struct {
         return self.name_buf[0..self.name_len];
     }
 
-    /// Starts Xvfb and waits until it has printed the number of the display it took.
+    /// Starts Xvfb on a free display number and waits until it serves.
     pub fn start(opts: Options) !Server {
         var exe: []const u8 = "Xvfb";
         if (std.c.getenv("WGZ_XVFB")) |p| if (p[0] != 0) {
@@ -65,7 +139,7 @@ pub const Server = struct {
         };
         var argv: [24][]const u8 = undefined;
         var n: usize = 0;
-        for ([_][]const u8{ exe, "-displayfd", "1", "-screen", "0", "1024x768x24", "-terminate", "-nolisten", "unix" }) |a| {
+        for ([_][]const u8{ exe, "", "-screen", "0", "1024x768x24", "-terminate", "-nolisten", "unix" }) |a| {
             argv[n] = a;
             n += 1;
         }
@@ -85,30 +159,45 @@ pub const Server = struct {
             n += 1;
         }
         const io = std.testing.io;
-        var child = std.process.spawn(io, .{ .argv = argv[0..n], .stdin = .ignore, .stdout = .pipe, .stderr = .ignore }) catch |e| {
-            if (!quiet_failures) std.debug.print("the X11 tests need Xvfb (on PATH, or named by WGZ_XVFB), which could not be started: {s}\n", .{@errorName(e)});
-            return error.XvfbUnavailable;
-        };
-        errdefer child.kill(io);
-        var line: [16]u8 = undefined;
-        var len: usize = 0;
-        const fd = child.stdout.?.handle;
-        while (std.mem.indexOfScalar(u8, line[0..len], '\n') == null) {
-            var pfd = [_]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN }};
-            const ready = linux.poll(&pfd, 1, 20_000);
-            if (linux.errno(ready) != .SUCCESS or ready == 0) return error.XvfbNoDisplay;
-            const got = linux.read(fd, line[len..].ptr, line.len - len);
-            if (linux.errno(got) != .SUCCESS or got == 0 or len + got == line.len) return error.XvfbNoDisplay;
-            len += got;
-        }
-        const number = try std.fmt.parseInt(u16, line[0..std.mem.indexOfScalar(u8, line[0..len], '\n').?], 10);
         var cookie_buf: [64]u8 = undefined;
-        var self: Server = .{ .child = child, .number = number };
-        self.name_len = (try std.fmt.bufPrint(&self.name_buf, ":{d}", .{number})).len;
-        // The server prints the display once it listens, so this connects at once. With the connection held, `-terminate` cannot
-        // fire before the caller's own clients have come and gone. It must finish the setup: the server counts no client before.
         const cookie = if (opts.auth_file) |f| firstCookie(f, &cookie_buf) else null;
-        self.holder = x11.Conn.connect(std.heap.page_allocator, .{ .display = self.display(), .cookie = cookie orelse "", .authority_file = "/nonexistent/Xauthority" }) catch return error.XvfbNoDisplay;
+        var self: Server = .{ .child = undefined, .number = 0 };
+        var from: u16 = first_display + @as(u16, @intCast(@mod(linux.getpid(), 100)));
+        var attempt: u32 = 0;
+        while (true) : (attempt += 1) {
+            if (attempt == 8) return error.XvfbNoDisplay;
+            const net = readNetUnix(std.heap.page_allocator);
+            const number = pickDisplay("/tmp", net, from);
+            if (net.len > 0) std.heap.page_allocator.free(net);
+            self.number = number orelse return error.XvfbNoDisplay;
+            from = self.number +| 1;
+            self.name_len = (try std.fmt.bufPrint(&self.name_buf, ":{d}", .{self.number})).len;
+            argv[1] = self.display();
+            self.child = std.process.spawn(io, .{ .argv = argv[0..n], .stdin = .ignore, .stdout = .ignore, .stderr = .ignore }) catch |e| {
+                if (!quiet_failures) std.debug.print("the X11 tests need Xvfb (on PATH, or named by WGZ_XVFB), which could not be started: {s}\n", .{@errorName(e)});
+                return error.XvfbUnavailable;
+            };
+            // Up when the lock file of the number holds the child's pid (so the number is ours: a server that lost the race for
+            // it exits instead) and a client can connect and finish the setup. That client is kept: with it held, `-terminate`
+            // cannot fire before the caller's own clients have come and gone.
+            var waited: u32 = 0;
+            const up = while (waited < 1000) : (waited += 1) {
+                var status: i32 = 0;
+                if (linux.waitpid(self.child.id.?, &status, linux.W.NOHANG) != 0) {
+                    self.child.id = null; // gone: the number was taken meanwhile, or the program is no server
+                    break false;
+                }
+                if (lockPid(self.number) == self.child.id.?) {
+                    if (x11.Conn.connect(std.heap.page_allocator, .{ .display = self.display(), .cookie = cookie orelse "", .authority_file = "/nonexistent/Xauthority" })) |c| {
+                        self.holder = c;
+                        break true;
+                    } else |_| {}
+                }
+                io.sleep(.fromMilliseconds(20), .awake) catch {};
+            } else false;
+            if (up) break;
+            if (self.child.id != null) self.child.kill(io);
+        }
         return self;
     }
 
@@ -124,8 +213,6 @@ pub const Server = struct {
         self.release();
         if (self.child.id) |pid| {
             _ = linux.kill(pid, .TERM);
-            self.child.stdout.?.close(io);
-            self.child.stdout = null;
             _ = self.child.wait(io) catch {};
         }
     }

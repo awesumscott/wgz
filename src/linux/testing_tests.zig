@@ -2,6 +2,7 @@
 const std = @import("std");
 const linux = std.os.linux;
 const xt = @import("testing.zig");
+const xvfb = @import("xvfb.zig");
 const T = std.testing;
 
 /// Whether process `pid` is running (a zombie is not: it only waits to be reaped).
@@ -65,6 +66,38 @@ test "rig: a server without XTEST is an error, which leaves no DISPLAY pointing 
     try T.expectError(error.XvfbNoXtest, xt.Rig.start(.{ .args = &.{ "-extension", "XTEST" } }));
     try T.expectEqualStrings("", std.mem.span(std.c.getenv("DISPLAY") orelse ""));
     try T.expectEqualStrings(saved, std.mem.span(std.c.getenv("XAUTHORITY") orelse ""));
+}
+
+test "xvfb: the display number skips a lock file, a socket file and a bound abstract socket, and starts high" {
+    const io = T.io;
+    var tmp = T.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+    try tmp.dir.createDir(io, ".X11-unix", .default_dir);
+    try T.expectEqual(@as(?u16, 0), xvfb.pickDisplay(dir, "", 0)); // nothing there: the first is free
+    try tmp.dir.writeFile(io, .{ .sub_path = ".X11-unix/X0", .data = "" }); // WSLg: a socket and no lock
+    try tmp.dir.writeFile(io, .{ .sub_path = ".X1-lock", .data = "" }); // a server that left a lock and no socket
+    try tmp.dir.writeFile(io, .{ .sub_path = ".X11-unix/X2", .data = "" });
+    try T.expectEqual(@as(?u16, 3), xvfb.pickDisplay(dir, "", 0));
+    // An abstract socket in /proc/net/unix's text, mid-file and at its end; X30 is not X3.
+    const table = "Num RefCount Protocol\n0000: 2 0 00010000 0001 01 1 @/tmp/.X11-unix/X3\n0001: 2 0 00010000 0001 01 2 @/tmp/.X11-unix/X30\n";
+    try T.expectEqual(@as(?u16, 4), xvfb.pickDisplay(dir, table, 0));
+    try T.expectEqual(@as(?u16, 3), xvfb.pickDisplay(dir, "x @/tmp/.X11-unix/X30", 3));
+    try T.expectEqual(@as(?u16, 4), xvfb.pickDisplay(dir, "x @/tmp/.X11-unix/X3", 3));
+    try T.expectEqual(@as(?u16, 65535), xvfb.pickDisplay(dir, "", 65535));
+    try tmp.dir.writeFile(io, .{ .sub_path = ".X65535-lock", .data = "" });
+    try T.expectEqual(@as(?u16, null), xvfb.pickDisplay(dir, "", 65535)); // none free before the numbers end
+    try T.expect(xvfb.first_display >= 90);
+}
+
+test "xvfb: the server took a number above the desktop's, and a second one gets another" {
+    var a = try xt.Server.start(.{});
+    defer a.stop();
+    var b = try xt.Server.start(.{});
+    defer b.stop();
+    try T.expect(a.number >= xvfb.first_display);
+    try T.expect(a.number != b.number);
 }
 
 test "rig: too many extra arguments are refused" {
