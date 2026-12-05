@@ -109,6 +109,13 @@ fn logMessage(level: std.log.Level, msg: []const u8) void {
     }
 }
 
+test "an extension is found among the enabled ones by name" {
+    const enabled = [_][*:0]const u8{ "VK_KHR_surface", "VK_EXT_debug_utils" };
+    try std.testing.expect(hasExtension(&enabled, "VK_EXT_debug_utils"));
+    try std.testing.expect(!hasExtension(&enabled, "VK_KHR_win32_surface"));
+    try std.testing.expect(!hasExtension(&.{}, "VK_EXT_debug_utils"));
+}
+
 test "the default message sink logs at the layer's severity" {
     // Not .err (the test runner fails a test that logs one) nor .warn (it prints); the line is the same for every level.
     logMessage(.info, "layer says hi");
