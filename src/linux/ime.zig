@@ -10,6 +10,10 @@ const x11 = @import("x11.zig");
 /// How long a daemon may take to answer a key, and to be set up, before it is dropped and the keymap path takes over.
 pub const timeout_ms = 1000;
 
+/// The part of the one `timeout_ms` budget for finding and setting up a daemon that fcitx5 may use up before ibus is tried, so
+/// that a fcitx5 that hangs still leaves ibus a share (a daemon on this machine answers in milliseconds).
+pub const fcitx_budget_ms = 600;
+
 /// How long after a failure (no daemon, or one dropped) before `Ime` tries to connect again.
 pub const retry_ms = 5000;
 
@@ -128,6 +132,12 @@ pub const Event = union(enum) {
     reply: struct { serial: u32, handled: bool },
 };
 
+/// Milliseconds from now to `deadline`, 0 once it has passed.
+fn remaining(deadline: u64) u32 {
+    const now = dbus.nowMs();
+    return @intCast(@min(if (deadline > now) deadline - now else 0, std.math.maxInt(u32)));
+}
+
 /// A connection to one daemon with one input context.
 pub const Client = struct {
     alloc: std.mem.Allocator,
@@ -150,12 +160,11 @@ pub const Client = struct {
     }
 
     /// Connects to fcitx5 on the session bus at `address` and makes an input context; `preedit` declares the preedit
-    /// capability (the daemon draws no composition then).
-    pub fn connectFcitx(alloc: std.mem.Allocator, address: []const u8, display: []const u8, preedit: bool) dbus.Error!*Client {
-        const deadline = dbus.nowMs() + timeout_ms;
+    /// capability (the daemon draws no composition then). All of it ends by `deadline` (`dbus.nowMs()` time).
+    pub fn connectFcitx(alloc: std.mem.Allocator, address: []const u8, display: []const u8, preedit: bool, deadline: u64) dbus.Error!*Client {
         const self = try alloc.create(Client);
         errdefer alloc.destroy(self);
-        self.* = .{ .alloc = alloc, .conn = try dbus.Conn.open(alloc, address, timeout_ms), .flavor = .fcitx };
+        self.* = .{ .alloc = alloc, .conn = try dbus.Conn.open(alloc, address, remaining(deadline)), .flavor = .fcitx };
         errdefer self.conn.deinit();
         var buf: [512]u8 = undefined;
         var b: dbus.Builder = .{ .buf = &buf };
@@ -177,12 +186,11 @@ pub const Client = struct {
         return self;
     }
 
-    /// Connects to ibus's bus at `address` and makes an input context.
-    pub fn connectIbus(alloc: std.mem.Allocator, address: []const u8, preedit: bool) dbus.Error!*Client {
-        const deadline = dbus.nowMs() + timeout_ms;
+    /// Connects to ibus's bus at `address` and makes an input context, all by `deadline` (`dbus.nowMs()` time).
+    pub fn connectIbus(alloc: std.mem.Allocator, address: []const u8, preedit: bool, deadline: u64) dbus.Error!*Client {
         const self = try alloc.create(Client);
         errdefer alloc.destroy(self);
-        self.* = .{ .alloc = alloc, .conn = try dbus.Conn.open(alloc, address, timeout_ms), .flavor = .ibus };
+        self.* = .{ .alloc = alloc, .conn = try dbus.Conn.open(alloc, address, remaining(deadline)), .flavor = .ibus };
         errdefer self.conn.deinit();
         var buf: [64]u8 = undefined;
         var b: dbus.Builder = .{ .buf = &buf };
@@ -427,18 +435,20 @@ pub const Ime = struct {
     }
 
     fn connect(self: *Ime) void {
-        self.retry_at = dbus.nowMs() + retry_ms;
+        const start = dbus.nowMs();
+        self.retry_at = start + retry_ms;
+        const total = start + timeout_ms; // finding and setting up, fcitx5 and ibus together
         const env = Env.fromProcess();
         const display = env.display orelse "";
         if (env.session) |s| {
-            if (Client.connectFcitx(self.alloc, s, display, self.want_preedit)) |c| {
+            if (Client.connectFcitx(self.alloc, s, display, self.want_preedit, start + fcitx_budget_ms)) |c| {
                 self.client = c;
                 return;
             } else |_| {}
         }
         const addr = (findIbus(self.alloc, env) catch null) orelse return;
         defer self.alloc.free(addr);
-        self.client = Client.connectIbus(self.alloc, addr, self.want_preedit) catch null;
+        self.client = Client.connectIbus(self.alloc, addr, self.want_preedit, total) catch null;
     }
 
     /// Offers a key to the daemon. True when the daemon has it (or, for a release, there is nothing more to do): a press then

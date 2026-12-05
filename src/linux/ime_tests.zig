@@ -807,3 +807,43 @@ test "ime: fcitx5 is tried first and ibus second, and a dead address is skipped"
     im.sync(&ctx, want_focus);
     try T.expect(im.client.?.flavor == .ibus);
 }
+
+test "ime: discovery and setup share one budget, so a fcitx5 that hangs leaves ibus the rest of it" {
+    var env = try EnvGuard.isolate();
+    defer env.restore();
+    const fcitx = try fake.Fake.start(T.allocator, .{ .flavor = .fcitx, .silent = true });
+    defer fcitx.stop();
+    const ibus = try fake.Fake.start(T.allocator, .{ .flavor = .ibus });
+    defer ibus.stop();
+    env.use(fcitx);
+    env.use(ibus);
+    var im: ime.Ime = .{ .alloc = T.allocator };
+    defer im.deinit();
+    var ctx: Ctx = .{};
+    defer ctx.deinit();
+    const t0 = dbus.nowMs();
+    im.sync(&ctx, want_focus);
+    const took = dbus.nowMs() - t0;
+    try T.expect(im.client.?.flavor == .ibus);
+    try T.expect(took >= ime.fcitx_budget_ms - 50); // fcitx5 was given its share
+    try T.expect(took < ime.timeout_ms + 150); // not its own second on top
+}
+
+test "ime: when every daemon hangs, setup as a whole still ends within the one budget" {
+    var env = try EnvGuard.isolate();
+    defer env.restore();
+    const fcitx = try fake.Fake.start(T.allocator, .{ .flavor = .fcitx, .silent = true });
+    defer fcitx.stop();
+    const ibus = try fake.Fake.start(T.allocator, .{ .flavor = .ibus, .silent = true });
+    defer ibus.stop();
+    env.use(fcitx);
+    env.use(ibus);
+    var im: ime.Ime = .{ .alloc = T.allocator };
+    defer im.deinit();
+    var ctx: Ctx = .{};
+    defer ctx.deinit();
+    const t0 = dbus.nowMs();
+    im.sync(&ctx, want_focus);
+    try T.expect(im.client == null);
+    try T.expect(dbus.nowMs() - t0 < ime.timeout_ms + 150);
+}
