@@ -170,3 +170,44 @@
 {"op":"setState","id":"01M8YVCS4YYP8PCWH7TR2S48EG","state":"done","ts":1796500512490}
 {"op":"setState","id":"01M8XF566YE4VTB277A3H8VZ00","state":"done","ts":1796500931984}
 {"op":"setState","id":"01M8XMYCEH6X90YHETAEP3KMN7","state":"done","ts":1796501632638}
+{"op":"setDocPath","doc_id":"macos-window","path":"docs/design/macos-window.md","ts":1796502400873}
+{"op":"add","id":"01M93Y6BVW1X269BKA401DBTC9","title":"macOS window M1: Objective-C runtime from Zig (dlopened libobjc/AppKit, no .m, no SDK) and HostWindow/ChildWindow on it (main-thread rule, NSApp setup, bounds, title, close request, pump/wait/wake, metrics: backing scale, refresh_ns, hidden)","body":"Design: docs/design/macos-window.md, slice M1. objc.zig (msgSend per arch, runtime classes, comptime type encodings, global block), appkit.zig, window.zig; port-link gains aarch64-macos and x86_64-macos. First step on a Mac: Retina backing scale for an unbundled exe. Off-Mac part lands in the gate; the on-Mac list goes to the owner, and the slice is submitted, not done, until that run is recorded.","tags":["macos"],"short":"01M93Y6BV","ts":1796502400892}
+{"op":"in","task":"01M93Y6BVW1X269BKA401DBTC9","arc":"01M8R44HJXAW0VG0QHF9DH6WVX","seq":0,"ts":1796502400900}
+{"op":"dep","from":"01M93Y6BVW1X269BKA401DBTC9","to":"01M8ZE82QNYXD0PC3W3G7TXGYC","ts":1796502400906}
+{"op":"docref","id":"01M93Y6BVW1X269BKA401DBTC9","doc_id":"macos-window","ts":1796502400913}
+{"op":"add","id":"01M93Y6BX0N3R7YKQVY5GS9N4X","title":"macOS window M2: the CAMetalLayer surface (Surface.fromMetalLayer; wgpu-native macOS packages and frameworks; the port's VK_EXT_metal_surface, portability enumeration, libvulkan.1.dylib), frame-loop window tests on macOS, demo-macos","body":"Design: docs/design/macos-window.md, slice M2. The layer, never the view, goes to both implementations (no main-thread hop). Occluded or miniaturised windows are 0 x 0 and never acquired. First step on a Mac: which driver the loader finds and whether the port's adapter rules accept it.","tags":["macos"],"short":"01M93Y6BX","ts":1796502400928}
+{"op":"in","task":"01M93Y6BX0N3R7YKQVY5GS9N4X","arc":"01M8R44HJXAW0VG0QHF9DH6WVX","seq":0,"ts":1796502400934}
+{"op":"dep","from":"01M93Y6BX0N3R7YKQVY5GS9N4X","to":"01M8ZE82QNYXD0PC3W3G7TXGYC","ts":1796502400941}
+{"op":"dep","from":"01M93Y6BX0N3R7YKQVY5GS9N4X","to":"01M93Y6BVW1X269BKA401DBTC9","ts":1796502400947}
+{"op":"docref","id":"01M93Y6BX0N3R7YKQVY5GS9N4X","doc_id":"macos-window","ts":1796502400954}
+{"op":"add","id":"01M93Y6BY9HJY5TSAP3TKSE47N","title":"macOS window M3: pointer (mouse buttons, tracking-area enter/leave, drag capture, precise and line wheels, tablet pen pressure)","body":"Design: docs/design/macos-window.md, slice M3. Precise wheel deltas / 40 points per notch (.smooth), line deltas as notches (.notch); wheel_x = -deltaX, confirmed hands-on.","tags":["macos"],"short":"01M93Y6BY","ts":1796502400969}
+{"op":"in","task":"01M93Y6BY9HJY5TSAP3TKSE47N","arc":"01M8R44HJXAW0VG0QHF9DH6WVX","seq":0,"ts":1796502400976}
+{"op":"dep","from":"01M93Y6BY9HJY5TSAP3TKSE47N","to":"01M8ZE82QNYXD0PC3W3G7TXGYC","ts":1796502400982}
+{"op":"dep","from":"01M93Y6BY9HJY5TSAP3TKSE47N","to":"01M93Y6BVW1X269BKA401DBTC9","ts":1796502400989}
+{"op":"docref","id":"01M93Y6BY9HJY5TSAP3TKSE47N","doc_id":"macos-window","ts":1796502400995}
+{"op":"add","id":"01M93Y6BZJEN5MMSW93A0Z3V07","title":"macOS window M4: keys and focus (input.keyFromMac from Chromium's Mac column, ISO swap, flagsChanged modifiers, Caps Lock pair, Cmd keyUp monitor, KeyEvent.char, first responder, ChildOptions.keyboard)","body":"Design: docs/design/macos-window.md, slice M4. Mirrors the Win32 and X11 key and focus tests; the pure tables and rules are tested off-Mac.","tags":["macos"],"short":"01M93Y6BZ","ts":1796502401010}
+{"op":"in","task":"01M93Y6BZJEN5MMSW93A0Z3V07","arc":"01M8R44HJXAW0VG0QHF9DH6WVX","seq":0,"ts":1796502401017}
+{"op":"dep","from":"01M93Y6BZJEN5MMSW93A0Z3V07","to":"01M8ZE82QNYXD0PC3W3G7TXGYC","ts":1796502401023}
+{"op":"dep","from":"01M93Y6BZJEN5MMSW93A0Z3V07","to":"01M93Y6BVW1X269BKA401DBTC9","ts":1796502401030}
+{"op":"docref","id":"01M93Y6BZJEN5MMSW93A0Z3V07","doc_id":"macos-window","ts":1796502401037}
+{"op":"add","id":"01M93Y6C0W69AJMSM357C70VTD","title":"macOS window M5: text and IME through NSTextInputClient (setTextInput from any thread, insertText as text, marked text as preedit, caret rect, clearing on focus loss and off)","body":"Design: docs/design/macos-window.md, slice M5. Tests drive the NSTextInputClient methods as the input system does (a fake input method). Behaviour without ChildOptions.preedit waits on owner question 1 of the design.","tags":["macos"],"short":"01M93Y6C0","ts":1796502401052}
+{"op":"in","task":"01M93Y6C0W69AJMSM357C70VTD","arc":"01M8R44HJXAW0VG0QHF9DH6WVX","seq":0,"ts":1796502401059}
+{"op":"dep","from":"01M93Y6C0W69AJMSM357C70VTD","to":"01M8ZE82QNYXD0PC3W3G7TXGYC","ts":1796502401066}
+{"op":"dep","from":"01M93Y6C0W69AJMSM357C70VTD","to":"01M93Y6BZJEN5MMSW93A0Z3V07","ts":1796502401073}
+{"op":"docref","id":"01M93Y6C0W69AJMSM357C70VTD","doc_id":"macos-window","ts":1796502401080}
+{"op":"add","id":"01M93Y6C27E3DX6FZ870980WSG","title":"macOS window M6: one-thread frame loop (frame_loop.LoopHost, Options.host, HostWindow.loopHost on macOS, Win32 and X11) for consumers whose callbacks must run on the thread that called run, which on macOS is the main thread","body":"Design: docs/design/macos-window.md, slice M6 and 'One-thread frame loop'. Raised by prism's desktop host (its one-thread contract). Tested as a third mode of frame_loop_window_tests on Linux, Windows and a Mac.","tags":["macos"],"short":"01M93Y6C2","ts":1796502401095}
+{"op":"in","task":"01M93Y6C27E3DX6FZ870980WSG","arc":"01M8R44HJXAW0VG0QHF9DH6WVX","seq":0,"ts":1796502401102}
+{"op":"dep","from":"01M93Y6C27E3DX6FZ870980WSG","to":"01M8ZE82QNYXD0PC3W3G7TXGYC","ts":1796502401109}
+{"op":"dep","from":"01M93Y6C27E3DX6FZ870980WSG","to":"01M93Y6BX0N3R7YKQVY5GS9N4X","ts":1796502401116}
+{"op":"docref","id":"01M93Y6C27E3DX6FZ870980WSG","doc_id":"macos-window","ts":1796502401122}
+{"op":"add","id":"01M93Y6C3HKFW68446JJ8W2KMT","title":"macOS window M7: hands-on pass on a Mac (picture, live resize, ProMotion, second display, ISO keyboard, non-US layout, Kotoeri and Pinyin, dead keys, pen, foreign NSView parent)","body":"Design: docs/design/macos-window.md, slice M7 and Testing. Each item recorded seen or not seen with the Mac model, the macOS version and the Vulkan driver.","tags":["macos"],"short":"01M93Y6C3","ts":1796502401137}
+{"op":"in","task":"01M93Y6C3HKFW68446JJ8W2KMT","arc":"01M8R44HJXAW0VG0QHF9DH6WVX","seq":0,"ts":1796502401144}
+{"op":"dep","from":"01M93Y6C3HKFW68446JJ8W2KMT","to":"01M8ZE82QNYXD0PC3W3G7TXGYC","ts":1796502401150}
+{"op":"dep","from":"01M93Y6C3HKFW68446JJ8W2KMT","to":"01M93Y6BX0N3R7YKQVY5GS9N4X","ts":1796502401156}
+{"op":"dep","from":"01M93Y6C3HKFW68446JJ8W2KMT","to":"01M93Y6BY9HJY5TSAP3TKSE47N","ts":1796502401162}
+{"op":"dep","from":"01M93Y6C3HKFW68446JJ8W2KMT","to":"01M93Y6BZJEN5MMSW93A0Z3V07","ts":1796502401168}
+{"op":"dep","from":"01M93Y6C3HKFW68446JJ8W2KMT","to":"01M93Y6C0W69AJMSM357C70VTD","ts":1796502401175}
+{"op":"dep","from":"01M93Y6C3HKFW68446JJ8W2KMT","to":"01M93Y6C27E3DX6FZ870980WSG","ts":1796502401181}
+{"op":"docref","id":"01M93Y6C3HKFW68446JJ8W2KMT","doc_id":"macos-window","ts":1796502401187}
+{"op":"appendBody","id":"01M8ZE82QNYXD0PC3W3G7TXGYC","text":"2026-12-05: design written, docs/design/macos-window.md (Objective-C runtime from Zig with no .m and no SDK, AppKit main-thread rule, one-thread frame loop for FrameLoop.run on the main thread, the CAMetalLayer passed as the layer to both implementations, NSTextInputClient, testing split off-Mac / on-Mac / hands-on). Slices M1-M7 (01M93Y6BV, 01M93Y6BX, 01M93Y6BY, 01M93Y6BZ, 01M93Y6C0, 01M93Y6C2, 01M93Y6C3) each need this task, as the Linux X/W slices need 01M8R44HM. Three owner questions are at the end of the design.","ts":1796502411273}
+{"op":"docref","id":"01M8ZE82QNYXD0PC3W3G7TXGYC","doc_id":"macos-window","ts":1796502411280}

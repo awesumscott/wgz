@@ -211,11 +211,13 @@ Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled in prism 
 
   </details>
 
-- [ ] `01M8ZE82Q` macOS window + input: a wgz-owned NSWindow/NSView with a CAMetalLayer surface, and key/text/IME/pointer/focus/metrics into input.InputQueue — the macOS counterpart of win32 and linux HostWindow/ChildWindow (design first) #design #macos
+- [ ] `01M8ZE82Q` macOS window + input: a wgz-owned NSWindow/NSView with a CAMetalLayer surface, and key/text/IME/pointer/focus/metrics into input.InputQueue — the macOS counterpart of win32 and linux HostWindow/ChildWindow (design first) #design #macos (docs/design/macos-window.md)
 
   <details><summary>Raised by prism's desktop-host design (prism docs/desktop-host.md,…</summary>
 
   Raised by prism's desktop-host design (prism docs/desktop-host.md, 'What wgz lacks': a macOS window with a CAMetalLayer surface, not filed until now); prism ruled (01M8QSBZJ) to build its desktop host on wgz and wait for each platform until wgz has it. Design first, as linux-window.md was: Objective-C runtime calls from Zig (objc_msgSend) vs a thin ObjC file, the CAMetalLayer surface for wgpu-native (WGPUSurfaceSourceMetalLayer) and for the port (MoltenVK/KosmicKrisp via VK_EXT_metal_surface), the main-thread rule for AppKit against frame_loop's threading and FrameLoop.run, NSTextInputClient for text, IME and preedit, close request, wait/wake, refresh (CVDisplayLink/CADisplayLink), and how it is tested (needs a Mac; no CI here).
+
+  2026-12-05: design written, docs/design/macos-window.md (Objective-C runtime from Zig with no .m and no SDK, AppKit main-thread rule, one-thread frame loop for FrameLoop.run on the main thread, the CAMetalLayer passed as the layer to both implementations, NSTextInputClient, testing split off-Mac / on-Mac / hands-on). Slices M1-M7 (01M93Y6BV, 01M93Y6BX, 01M93Y6BY, 01M93Y6BZ, 01M93Y6C0, 01M93Y6C2, 01M93Y6C3) each need this task, as the Linux X/W slices need 01M8R44HM. Three owner questions are at the end of the design.
 
   </details>
 
@@ -240,6 +242,62 @@ Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled in prism 
   <details><summary>From prism (e6ae826 fixed the same in its desktop_verify.zig). Under…</summary>
 
   From prism (e6ae826 fixed the same in its desktop_verify.zig). Under WSLg, display :0 has the socket /tmp/.X11-unix/X0 but no /tmp/.X0-lock, so Xvfb -displayfd takes 0 on the abstract socket; clients try the abstract socket first, so while a test runs every X app the user starts with DISPLAY=:0 lands in the test's Xvfb (seen: a user's window vanished into it). xvfb.zig line ~40 uses -displayfd with -noreset.
+
+  </details>
+
+- [ ] `01M93Y6BV` macOS window M1: Objective-C runtime from Zig (dlopened libobjc/AppKit, no .m, no SDK) and HostWindow/ChildWindow on it (main-thread rule, NSApp setup, bounds, title, close request, pump/wait/wake, metrics: backing scale, refresh_ns, hidden) #macos (docs/design/macos-window.md)
+
+  <details><summary>Design: docs/design/macos-window.md, slice M1. objc.zig (msgSend per…</summary>
+
+  Design: docs/design/macos-window.md, slice M1. objc.zig (msgSend per arch, runtime classes, comptime type encodings, global block), appkit.zig, window.zig; port-link gains aarch64-macos and x86_64-macos. First step on a Mac: Retina backing scale for an unbundled exe. Off-Mac part lands in the gate; the on-Mac list goes to the owner, and the slice is submitted, not done, until that run is recorded.
+
+  </details>
+
+- [ ] `01M93Y6BX` macOS window M2: the CAMetalLayer surface (Surface.fromMetalLayer; wgpu-native macOS packages and frameworks; the port's VK_EXT_metal_surface, portability enumeration, libvulkan.1.dylib), frame-loop window tests on macOS, demo-macos #macos (docs/design/macos-window.md)
+
+  <details><summary>Design: docs/design/macos-window.md, slice M2. The layer, never the…</summary>
+
+  Design: docs/design/macos-window.md, slice M2. The layer, never the view, goes to both implementations (no main-thread hop). Occluded or miniaturised windows are 0 x 0 and never acquired. First step on a Mac: which driver the loader finds and whether the port's adapter rules accept it.
+
+  </details>
+
+- [ ] `01M93Y6BY` macOS window M3: pointer (mouse buttons, tracking-area enter/leave, drag capture, precise and line wheels, tablet pen pressure) #macos (docs/design/macos-window.md)
+
+  <details><summary>Design: docs/design/macos-window.md, slice M3. Precise wheel deltas /…</summary>
+
+  Design: docs/design/macos-window.md, slice M3. Precise wheel deltas / 40 points per notch (.smooth), line deltas as notches (.notch); wheel_x = -deltaX, confirmed hands-on.
+
+  </details>
+
+- [ ] `01M93Y6BZ` macOS window M4: keys and focus (input.keyFromMac from Chromium's Mac column, ISO swap, flagsChanged modifiers, Caps Lock pair, Cmd keyUp monitor, KeyEvent.char, first responder, ChildOptions.keyboard) #macos (docs/design/macos-window.md)
+
+  <details><summary>Design: docs/design/macos-window.md, slice M4. Mirrors the Win32 and…</summary>
+
+  Design: docs/design/macos-window.md, slice M4. Mirrors the Win32 and X11 key and focus tests; the pure tables and rules are tested off-Mac.
+
+  </details>
+
+- [ ] `01M93Y6C0` macOS window M5: text and IME through NSTextInputClient (setTextInput from any thread, insertText as text, marked text as preedit, caret rect, clearing on focus loss and off) #macos (docs/design/macos-window.md)
+
+  <details><summary>Design: docs/design/macos-window.md, slice M5. Tests drive the…</summary>
+
+  Design: docs/design/macos-window.md, slice M5. Tests drive the NSTextInputClient methods as the input system does (a fake input method). Behaviour without ChildOptions.preedit waits on owner question 1 of the design.
+
+  </details>
+
+- [ ] `01M93Y6C2` macOS window M6: one-thread frame loop (frame_loop.LoopHost, Options.host, HostWindow.loopHost on macOS, Win32 and X11) for consumers whose callbacks must run on the thread that called run, which on macOS is the main thread #macos (docs/design/macos-window.md)
+
+  <details><summary>Design: docs/design/macos-window.md, slice M6 and 'One-thread frame…</summary>
+
+  Design: docs/design/macos-window.md, slice M6 and 'One-thread frame loop'. Raised by prism's desktop host (its one-thread contract). Tested as a third mode of frame_loop_window_tests on Linux, Windows and a Mac.
+
+  </details>
+
+- [ ] `01M93Y6C3` macOS window M7: hands-on pass on a Mac (picture, live resize, ProMotion, second display, ISO keyboard, non-US layout, Kotoeri and Pinyin, dead keys, pen, foreign NSView parent) #macos (docs/design/macos-window.md)
+
+  <details><summary>Design: docs/design/macos-window.md, slice M7 and Testing. Each item…</summary>
+
+  Design: docs/design/macos-window.md, slice M7 and Testing. Each item recorded seen or not seen with the Mac model, the macOS version and the Vulkan driver.
 
   </details>
 
