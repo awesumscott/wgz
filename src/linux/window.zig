@@ -11,8 +11,11 @@
 //! otherwise); `x11_xi2.zig` turns its events into `input.PointerEvent`s in the child's queue, under the contract Win32's
 //! windows meet.
 //!
-//! Metrics: `width` and `height` are the child's size in physical pixels, `scale` is `Xft.dpi` / 96 from the root window's
-//! `RESOURCE_MANAGER` (1 when it sets none), followed as that property changes.
+//! Metrics: `refresh_ns` is the refresh interval of the RANDR CRTC under the window's centre (0 when unknown: no RANDR, an
+//! output without a rate, a window off every output), read again when the window moves or resizes and on RANDR's change events.
+//! `width` and `height` are the child's size in physical pixels, `scale` is `Xft.dpi` / 96 from the root window's
+//! `RESOURCE_MANAGER` (1 when it sets none), followed as that property changes. An unmapped (iconified) window, or one whose host
+//! is unmapped, has 0 x 0 metrics, as a minimised Win32 window does, until it is mapped again.
 const std = @import("std");
 const linux = std.os.linux;
 const input = @import("../input.zig");
@@ -24,6 +27,7 @@ const xcb = @import("xcb.zig");
 const gpu = @import("../gpu.zig");
 const surface = @import("../surface.zig");
 const xi2 = @import("x11_xi2.zig");
+const randr = @import("x11_randr.zig");
 
 /// X11 test support for tests of programs that use these windows: an Xvfb of the test's own, XTEST input, `GetImage` pixels and
 /// close requests (see `testing.zig`).
@@ -123,7 +127,19 @@ pub const ChildWindow = struct {
     input: input.InputQueue = .{},
     width_: std.atomic.Value(u32),
     height_: std.atomic.Value(u32),
+    /// The client size the server last gave, which `width_` and `height_` hold except while the window is hidden (0 then).
+    size_w: u32,
+    size_h: u32,
+    /// This window was unmapped (`UnmapNotify`), or its host was: either hides it (`hidden`).
+    self_unmapped: bool = false,
+    host_unmapped: bool = false,
     scale_bits: std.atomic.Value(u32),
+    refresh_ns_: std.atomic.Value(u32) = .init(0),
+    /// RANDR, for `refresh_ns_`; null when the server has none.
+    randr: ?randr.Randr = null,
+    /// Where the window was last seen, in its parent's coordinates, to tell a move.
+    pos_x: i16 = 0,
+    pos_y: i16 = 0,
     hook: ?MetricsHook = null,
     hook_ctx: ?*anyopaque = null,
     damage_hook: ?DamageHook = null,
@@ -192,8 +208,11 @@ pub const ChildWindow = struct {
             .host = host,
             .keyboard = opts.keyboard,
             .display = display,
-            .width_ = .init(opts.width),
-            .height_ = .init(opts.height),
+            .width_ = .init(if (host) |h| if (h.unmapped) 0 else opts.width else opts.width),
+            .height_ = .init(if (host) |h| if (h.unmapped) 0 else opts.height else opts.height),
+            .size_w = opts.width,
+            .size_h = opts.height,
+            .host_unmapped = if (host) |h| h.unmapped else false,
             .scale_bits = .init(@bitCast(@as(f32, 1.0))),
         };
         self.open(parent_id, opts) catch |e| return creationFailed(e);
@@ -228,6 +247,10 @@ pub const ChildWindow = struct {
         try conn.sync();
         self.xi = try xi2.Pointer.init(conn, self.window);
         self.scale_bits.store(@bitCast(try readScale(conn)), .release);
+        self.pos_x = clampI16(opts.x);
+        self.pos_y = clampI16(opts.y);
+        self.randr = try randr.Randr.init(conn);
+        self.refresh_ns_.store(self.displayRefresh(), .release);
         if (opts.keyboard) self.xkb = try x11_xkb.Xkb.init(conn); // last, so nothing after it can fail and leak its keymap
     }
 
@@ -280,9 +303,15 @@ pub const ChildWindow = struct {
         self.conn.flush() catch {};
     }
 
-    /// Latest client size and scale (safe from any thread).
+    /// Latest client size and scale (safe from any thread). The size is 0 x 0 while the window is hidden: unmapped, or its host
+    /// is (an iconified window, as a minimised one on Win32); it comes back when it is mapped again.
     pub fn metrics(self: *const ChildWindow) input.Metrics {
-        return .{ .width = self.width_.load(.acquire), .height = self.height_.load(.acquire), .scale = @bitCast(self.scale_bits.load(.acquire)) };
+        return .{
+            .width = self.width_.load(.acquire),
+            .height = self.height_.load(.acquire),
+            .scale = @bitCast(self.scale_bits.load(.acquire)),
+            .refresh_ns = self.refresh_ns_.load(.acquire),
+        };
     }
 
     /// For a child of a foreign window: reads and handles what the server sent, without blocking. Returns false once the
@@ -407,32 +436,105 @@ pub const ChildWindow = struct {
         self.width_.store(m.width, .release);
         self.height_.store(m.height, .release);
         self.scale_bits.store(@bitCast(m.scale), .release);
+        self.refresh_ns_.store(m.refresh_ns, .release);
         _ = self.input.push(.{ .metrics = m });
         if (self.hook) |h| h(self.hook_ctx, m);
+    }
+
+    /// Whether the window is out of sight: it or its host is unmapped. Window thread.
+    fn hidden(self: *const ChildWindow) bool {
+        return self.self_unmapped or self.host_unmapped;
+    }
+
+    /// Publishes the metrics for a change of `hidden` (the old value is `was`): 0 x 0 on hiding, the last size on showing.
+    fn visibilityChanged(self: *ChildWindow, was: bool) void {
+        const now = self.hidden();
+        if (now == was) return;
+        var m = self.metrics();
+        m.width = if (now) 0 else self.size_w;
+        m.height = if (now) 0 else self.size_h;
+        if (!now) m.refresh_ns = self.displayRefresh(); // it may have been moved while out of sight
+        self.publish(m);
+    }
+
+    /// The refresh interval of the display under the window's centre, 0 when unknown. Keeps the last value when the server cannot
+    /// be asked. Window thread.
+    fn displayRefresh(self: *ChildWindow) u32 {
+        const r = &(self.randr orelse return 0);
+        const pos = self.conn.rootPosition(self.window) catch return self.refresh_ns_.load(.acquire);
+        return r.refreshAt(@as(i32, pos.x) + @as(i32, @intCast(self.size_w / 2)), @as(i32, pos.y) + @as(i32, @intCast(self.size_h / 2)));
+    }
+
+    /// The window, or the host it is in, may be on another display now (or the displays changed): publishes the new refresh interval
+    /// if it differs.
+    fn followDisplay(self: *ChildWindow) void {
+        if (self.randr == null) return;
+        var m = self.metrics();
+        const now = self.displayRefresh();
+        if (now == m.refresh_ns) return;
+        m.refresh_ns = now;
+        self.publish(m);
+    }
+
+    /// This window was unmapped or mapped.
+    fn setSelfUnmapped(self: *ChildWindow, unmapped: bool) void {
+        const was = self.hidden();
+        self.self_unmapped = unmapped;
+        self.visibilityChanged(was);
+    }
+
+    /// The host was unmapped or mapped.
+    fn setHostUnmapped(self: *ChildWindow, unmapped: bool) void {
+        const was = self.hidden();
+        self.host_unmapped = unmapped;
+        self.visibilityChanged(was);
     }
 
     /// Handles an event of the connection that is this child's: its size, its damage, the root's `Xft.dpi`.
     fn dispatch(self: *ChildWindow, ev: x11.Event) void {
         const cur = self.metrics();
         switch (ev) {
-            .configure => |c| if (c.window == self.window and (c.width != cur.width or c.height != cur.height)) {
-                self.publish(.{ .width = c.width, .height = c.height, .scale = cur.scale });
+            .configure => |c| if (c.window == self.window) {
+                const moved = c.x != self.pos_x or c.y != self.pos_y or c.width != self.size_w or c.height != self.size_h;
+                self.pos_x = c.x;
+                self.pos_y = c.y;
+                self.size_w = c.width;
+                self.size_h = c.height;
+                var m = cur;
+                if (!self.hidden()) {
+                    m.width = c.width;
+                    m.height = c.height;
+                }
+                if (moved) m.refresh_ns = self.displayRefresh();
+                if (!std.meta.eql(m, cur)) self.publish(m);
             },
+            .unmap => |u| if (u.window == self.window) self.setSelfUnmapped(true),
+            .map => |u| if (u.window == self.window) self.setSelfUnmapped(false),
             .expose => |e| if (e.window == self.window and e.count == 0) {
                 if (self.damage_hook) |h| h(self.damage_ctx);
             },
             .property => |p| if (p.window == self.conn.setup.root and p.atom == x11.atom.RESOURCE_MANAGER) {
                 const scale = readScale(self.conn) catch return;
-                if (scale != cur.scale) self.publish(.{ .width = cur.width, .height = cur.height, .scale = scale });
+                if (scale != cur.scale) {
+                    var m = cur;
+                    m.scale = scale;
+                    self.publish(m);
+                }
             },
             .destroy => |d| if (d.window == self.window) {
                 self.closed = true;
             },
             .key => |k| if (k.window == self.window) self.onKey(k),
             .focus => |f| if (f.window == self.window) self.onFocus(f),
-            .extension => |e| if (self.xkb) |*x| if (x.isKeyboardChange(e.code, e.kind)) {
-                x.refresh(self.conn) catch {};
-                self.compose_state = .{}; // the keysyms of a sequence in progress may not be the keyboard's now
+            .extension => |e| {
+                if (self.xkb) |*x| if (x.isKeyboardChange(e.code, e.kind)) {
+                    x.refresh(self.conn) catch {};
+                    self.compose_state = .{}; // the keysyms of a sequence in progress may not be the keyboard's now
+                };
+                if (self.randr) |*r| if (r.isChange(e.code)) {
+                    r.refresh(self.conn) catch {};
+                    self.followDisplay();
+                };
             },
             .generic => |g| if (g.extension == self.xi.opcode) {
                 const presses = (g.evtype == xi2.evtype.button_press or g.evtype == xi2.evtype.touch_begin) and
@@ -510,6 +612,11 @@ pub const HostWindow = struct {
     height: u32,
     /// The input focus is on this window or inside it.
     focused: bool = false,
+    /// The window was unmapped (iconified) and not mapped since; a window never mapped is not.
+    unmapped: bool = false,
+    /// Where the window was last seen, in its parent's coordinates, to tell a move.
+    x: i16 = 0,
+    y: i16 = 0,
     /// Written by `wake`, polled by `wait`.
     wake_fd: i32,
     /// `DISPLAY` as it was when the window was made (a copy), for the children's own connections.
@@ -654,13 +761,25 @@ pub const HostWindow = struct {
             .destroy => |d| if (d.window == self.window) {
                 self.closed = true;
             } else self.forward(ev),
+            .unmap => |u| if (u.window == self.window) self.setUnmapped(true) else self.forward(ev),
+            .map => |u| if (u.window == self.window) self.setUnmapped(false) else self.forward(ev),
             .configure => |c| if (c.window == self.window) {
                 self.width = c.width;
                 self.height = c.height;
                 if (self.child) |ch| ch.setBounds(0, 0, c.width, c.height);
+                if (c.x != self.x or c.y != self.y) {
+                    self.x = c.x;
+                    self.y = c.y;
+                    if (self.child) |ch| ch.followDisplay(); // the child has not moved in the host: it does not hear of this
+                }
             } else self.forward(ev),
             else => self.forward(ev),
         }
+    }
+
+    fn setUnmapped(self: *HostWindow, unmapped: bool) void {
+        self.unmapped = unmapped;
+        if (self.child) |ch| ch.setHostUnmapped(unmapped);
     }
 
     /// Keeps `focused`, and hands the keyboard focus to a keyboard child when it lands on the host itself (as Win32's host forwards

@@ -154,3 +154,11 @@
 {"op":"in","task":"01M91GBCK57YZ3CZD9WCM0HW0Y","arc":"01M8R44HJXAW0VG0QHF9DH6WVX","seq":0,"ts":1796420776552}
 {"op":"setState","id":"01M91GBCK57YZ3CZD9WCM0HW0Y","state":"leased","holder":"lane-b","ts":1796491957189}
 {"op":"setState","id":"01M91FTK25F67S4MZEZ22D1T8J","state":"leased","holder":"lane-b","ts":1796491957197}
+{"op":"add","id":"01M93N4VDEM0M0849EG7P52197","title":"src/linux/xvfb.zig: choose the display number itself (skip any n with /tmp/.X<n>-lock or /tmp/.X11-unix/X<n>), not -displayfd","body":"From prism (e6ae826 fixed the same in its desktop_verify.zig). Under WSLg, display :0 has the socket /tmp/.X11-unix/X0 but no /tmp/.X0-lock, so Xvfb -displayfd takes 0 on the abstract socket; clients try the abstract socket first, so while a test runs every X app the user starts with DISPLAY=:0 lands in the test's Xvfb (seen: a user's window vanished into it). xvfb.zig line ~40 uses -displayfd with -noreset.","tags":["linux"],"short":"01M93N4VD","ts":1796492914094}
+{"op":"in","task":"01M93N4VDEM0M0849EG7P52197","arc":"01M8R44HJXAW0VG0QHF9DH6WVX","seq":0,"ts":1796492914099}
+{"op":"setState","id":"01M91GBCJT3JRAQ86PN99V9ERZ","state":"leased","holder":"lane-a","ts":1796491955140}
+{"op":"setState","id":"01M8YVCS4YYP8PCWH7TR2S48EG","state":"leased","holder":"lane-a","ts":1796491955154}
+{"op":"appendBody","id":"01M8XF5N22MPF0SCPVHNHA5E3Y","text":"\nIconify check (01M91GBCJ): under a real window manager, minimise and restore the window: metrics go 0 x 0 and back, a FrameLoop stops presenting while iconified, and the first map of a new window is not reported hidden. Seen or not seen per WM.","ts":1796492545834}
+{"op":"appendBody","id":"01M8XF5N22MPF0SCPVHNHA5E3Y","text":"\nRefresh check (01M8YVCS4): on real hardware with two monitors of different rates, drag the window between them and confirm `Metrics.refresh_ns` follows (host moves under a reparenting window manager send a synthetic `ConfigureNotify` in root coordinates); also a hot-plug or `xrandr --rate` change arrives as a metrics event.","ts":1796493274707}
+{"op":"setState","id":"01M91GBCJT3JRAQ86PN99V9ERZ","state":"submitted","ts":1796497564173}
+{"op":"setState","id":"01M8YVCS4YYP8PCWH7TR2S48EG","state":"submitted","ts":1796497564199}

@@ -243,6 +243,12 @@ Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled in prism 
 
   Design: docs/design/linux-window.md, slice 11 and the hands-on list under Testing. Each item recorded seen or not seen with desktop, driver and IME versions. Run after X2 to X6; repeat for the Wayland slices when they land. Not gateable on the WSL2 box.
 
+
+  Iconify check (01M91GBCJ): under a real window manager, minimise and restore the window: metrics go 0 x 0 and back, a FrameLoop stops presenting while iconified, and the first map of a new window is not reported hidden. Seen or not seen per WM.
+
+
+  Refresh check (01M8YVCS4): on real hardware with two monitors of different rates, drag the window between them and confirm `Metrics.refresh_ns` follows (host moves under a reparenting window manager send a synthetic `ConfigureNotify` in root coordinates); also a hot-plug or `xrandr --rate` change arrives as a metrics event.
+
   </details>
 
 - [s] `01M8XMYCE` InputEvent.preedit: the in-progress composition (text, cursor range) on every backend, for consumers that draw it #design (docs/design/linux-window.md)
@@ -258,7 +264,7 @@ Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled in prism 
 
   </details>
 
-- [ ] `01M8YVCS4` Linux: report the display's refresh interval (RANDR mode of the output under the window) in Metrics.refresh_ns #prism
+- [s] `01M8YVCS4` Linux: report the display's refresh interval (RANDR mode of the output under the window) in Metrics.refresh_ns #prism
 
   <details><summary>Metrics.refresh_ns is 0 (unknown) on Linux. Needs a RANDR client on the…</summary>
 
@@ -271,6 +277,38 @@ Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled in prism 
   <details><summary>Raised by prism's desktop-host design (prism docs/desktop-host.md,…</summary>
 
   Raised by prism's desktop-host design (prism docs/desktop-host.md, 'What wgz lacks': a macOS window with a CAMetalLayer surface, not filed until now); prism ruled (01M8QSBZJ) to build its desktop host on wgz and wait for each platform until wgz has it. Design first, as linux-window.md was: Objective-C runtime calls from Zig (objc_msgSend) vs a thin ObjC file, the CAMetalLayer surface for wgpu-native (WGPUSurfaceSourceMetalLayer) and for the port (MoltenVK/KosmicKrisp via VK_EXT_metal_surface), the main-thread rule for AppKit against frame_loop's threading and FrameLoop.run, NSTextInputClient for text, IME and preedit, close request, wait/wake, refresh (CVDisplayLink/CADisplayLink), and how it is tested (needs a Mac; no CI here).
+
+  </details>
+
+- [ ] `01M91FTK2` Linux: a public X11 test rig export (XTEST input, GetImage capture, SetInputFocus, WM_DELETE_WINDOW) for dependents' window tests #prism
+
+  <details><summary>prism's desktop-verify-x11 (prism 07a4ed0, src/backends/desktop_verify.z…</summary>
+
+  prism's desktop-verify-x11 (prism 07a4ed0, src/backends/desktop_verify.zig) reaches wgz's X connection type through @TypeOf(ChildWindow.conn) to send XTEST events and GetImage, since wgz exports no test rig. A wgz.linux.testing (or x11) export of what wgz's own Linux window tests use would let prism drop that. Low priority: prism works today.
+
+  </details>
+
+- [s] `01M91GBCJ` Linux: report an unmapped (iconified) X11 window as hidden, so a frame loop stops presenting to it #prism
+
+  <details><summary>From prism's review of its Linux desktop host (prism 07a4ed0).…</summary>
+
+  From prism's review of its Linux desktop host (prism 07a4ed0). wgz.linux receives UnmapNotify/MapNotify but never acts on them, so an iconified X11 window keeps its size and is never reported hidden: prism's zero-size path (minimized = tick without painting, wgz f189c1b) never runs on Linux, and the app keeps painting, uploading and presenting while minimized; presents to an unmapped window may also be throttled by the server's fake vblank. Wanted: a hidden signal for unmap (e.g. metrics with zero size, or a visibility event), matching Win32's minimize. Check on a real X desktop with a window manager.
+
+  </details>
+
+- [ ] `01M91GBCK` src/linux/xvfb.zig: start Xvfb with -terminate and hold a connection, so a panicked test leaves no server behind #linux
+
+  <details><summary>From prism's review (prism fdb7688 fixed the same in its…</summary>
+
+  From prism's review (prism fdb7688 fixed the same in its desktop_verify.zig). wgz's xvfb.zig uses -noreset and kills the server only in a defer, so a test that panics leaves Xvfb running. -terminate makes the server exit when its last client goes; it needs one connection held from start to stop.
+
+  </details>
+
+- [ ] `01M93N4VD` src/linux/xvfb.zig: choose the display number itself (skip any n with /tmp/.X&lt;n>-lock or /tmp/.X11-unix/X&lt;n>), not -displayfd #linux
+
+  <details><summary>From prism (e6ae826 fixed the same in its desktop_verify.zig). Under…</summary>
+
+  From prism (e6ae826 fixed the same in its desktop_verify.zig). Under WSLg, display :0 has the socket /tmp/.X11-unix/X0 but no /tmp/.X0-lock, so Xvfb -displayfd takes 0 on the abstract socket; clients try the abstract socket first, so while a test runs every X app the user starts with DISPLAY=:0 lands in the test's Xvfb (seen: a user's window vanished into it). xvfb.zig line ~40 uses -displayfd with -noreset.
 
   </details>
 
