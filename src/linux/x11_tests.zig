@@ -645,6 +645,66 @@ test "an error for a request with a reply is RequestFailed with the details; oth
     try c.sync(); // the error was taken
 }
 
+test "a request's error is its own even when another error came first: RequestFailed at once, not a timeout" {
+    var srv = try xvfb.Server.start(.{});
+    defer srv.stop();
+    var o = no_auth;
+    o.display = srv.display();
+    o.timeout_ms = 3000;
+    var c = try x11.Conn.connect(T.allocator, o);
+    defer c.deinit();
+    // An error nobody waits for, then two failing requests with replies pipelined: all three errors may arrive in one read.
+    try c.mapWindow(0x7777771);
+    const first = try c.request(x11.req.getGeometry, .{@as(u32, 0x7777772)});
+    const second = try c.request(x11.req.getGeometry, .{@as(u32, 0x7777773)});
+    try T.expectError(error.RequestFailed, c.awaitReply(first));
+    try T.expectEqual(@as(u32, 0x7777772), c.last_error.?.resource);
+    try T.expectError(error.RequestFailed, c.awaitReply(second));
+    try T.expectEqual(@as(u32, 0x7777773), c.last_error.?.resource);
+    // Many more that nobody waits for are not kept without bound, and do not crowd out an awaited request's own.
+    for (0..100) |i| try c.mapWindow(0x7700000 + @as(u32, @intCast(i)));
+    try T.expectError(error.RequestFailed, c.geometry(0x7777774));
+    try T.expectEqual(@as(u32, 0x7777774), c.last_error.?.resource);
+    try T.expect(c.errors.items.len <= 64);
+    // The first one nobody waited for still surfaces at sync.
+    try T.expectError(error.RequestFailed, c.sync());
+    try T.expectEqual(@as(u32, 0x7777771), c.last_error.?.resource);
+    try c.sync();
+}
+
+test "a reply nobody waits for is dropped once a later one is awaited" {
+    var srv = try xvfb.Server.start(.{});
+    defer srv.stop();
+    var c = try connectTo(&srv);
+    defer c.deinit();
+    _ = try c.request(x11.req.getInputFocus, .{});
+    _ = try c.geometry(c.setup.root);
+    try T.expectEqual(@as(usize, 0), c.replies.items.len);
+}
+
+test "a GetProperty reply that claims more value than it carries is ProtocolError, not a read past it" {
+    var f = try Fake.start();
+    defer f.stop();
+    const setup = try setupReply(T.allocator, &.{.{ .root = 0x100, .root_visual = 0x20, .depth = 24, .width = 100, .height = 50, .depths = &.{} }});
+    defer T.allocator.free(setup);
+    // Request 1's reply, sent with the setup: format 8, 100 bytes of value said, no additional data.
+    var reply: [32]u8 = @splat(0);
+    reply[0] = 1;
+    reply[1] = 8;
+    std.mem.writeInt(u16, reply[2..4], 1, .little);
+    std.mem.writeInt(u32, reply[8..12], x11.atom.STRING, .little);
+    std.mem.writeInt(u32, reply[16..20], 100, .little);
+    const bytes = try std.mem.concat(T.allocator, u8, &.{ setup, &reply });
+    defer T.allocator.free(bytes);
+    var done = std.atomic.Value(bool).init(false);
+    const t = try std.Thread.spawn(.{}, serveHold, .{ &f, bytes, &done });
+    defer t.join();
+    defer done.store(true, .release);
+    var c = try x11.Conn.connect(T.allocator, fakeOptions(&f));
+    defer c.deinit();
+    try T.expectError(error.ProtocolError, c.property(0x100, x11.atom.WM_NAME));
+}
+
 test "SendEvent to a window delivers to the client that made it, and the connection is a stream of events" {
     var srv = try xvfb.Server.start(.{});
     defer srv.stop();
@@ -1051,6 +1111,10 @@ test "a server that stops reading makes a full send buffer a Timeout, and a shut
     @memset(chunk, 'x');
     for (0..8) |_| try c.changeProperty(0x100, 39, 31, 8, .replace, chunk);
     try T.expectError(error.Timeout, c.flush());
+    // A request cut off mid-way leaves the stream out of step with the server: the connection is done.
+    try c.destroyWindow(1);
+    try T.expectError(error.ConnectionClosed, c.flush());
+    try T.expectError(error.ConnectionClosed, c.poll());
 
     // After our own half of the socket is shut down, sending fails at once.
     _ = linux.shutdown(c.fd, 1);

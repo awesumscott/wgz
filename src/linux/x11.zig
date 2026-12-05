@@ -704,8 +704,9 @@ pub const Conn = struct {
     eof: bool = false,
     /// The bytes of the last `generic` event `nextEvent` returned, which it frees at its next call.
     held: []const u8 = &.{},
-    /// The first error packet since `sync` or an `awaitReply` took it.
-    pending_error: ?XError = null,
+    /// Error packets not yet taken, oldest first: `awaitReply` takes its request's own, `sync` all of them. At most
+    /// `max_errors`; past that the oldest but the first are dropped.
+    errors: std.ArrayList(XError) = .empty,
     /// The error `RequestFailed` was last returned for.
     last_error: ?XError = null,
 
@@ -759,6 +760,7 @@ pub const Conn = struct {
         self.alloc.free(self.held);
         for (self.events.items[self.ev_head..]) |e| if (e == .generic) self.alloc.free(e.generic.bytes);
         self.events.deinit(self.alloc);
+        self.errors.deinit(self.alloc);
         for (self.replies.items) |r| r.deinit();
         self.replies.deinit(self.alloc);
     }
@@ -883,21 +885,26 @@ pub const Conn = struct {
         return self.alloc.dupe(u8, r.bytes[32..][0..n]);
     }
 
-    /// `GetProperty` of up to 1 MiB of `prop`. A property that does not exist has type 0 and an empty value.
+    /// `GetProperty` of up to 1 MiB of `prop`. A property that does not exist has type 0 and an empty value. A reply whose
+    /// value is longer than the reply is `ProtocolError`.
     pub fn property(self: *Conn, window: u32, prop: u32) Error!Property {
         const r = try self.awaitReply(try self.request(req.getProperty, .{ window, prop, 0, @as(u32, 1 << 18) }));
         defer r.deinit();
         const format = r.data();
         const n = @as(usize, r.u32At(16)) * (format / 8);
+        if (n > r.bytes.len - 32) return error.ProtocolError;
         const value = try self.alloc.dupe(u8, r.bytes[32..][0..n]);
         return .{ .type = r.u32At(8), .format = format, .value = value };
     }
 
-    /// Sends the queued requests.
+    /// Sends the queued requests. A failure (the server gone, or not reading within the timeout) may have cut a request off,
+    /// which leaves the stream out of step with the server, so the connection is closed from then on (`ConnectionClosed`).
     pub fn flush(self: *Conn) Error!void {
         const bytes = self.out.written();
         var sent: usize = 0;
         defer self.out.clearRetainingCapacity();
+        if (self.eof) return error.ConnectionClosed;
+        errdefer self.eof = true;
         while (sent < bytes.len) {
             const rc = linux.sendto(self.fd, bytes[sent..].ptr, bytes.len - sent, linux.MSG.NOSIGNAL, null, 0);
             switch (linux.errno(rc)) {
@@ -968,8 +975,9 @@ pub const Conn = struct {
                     errdefer self.alloc.free(bytes);
                     try self.replies.append(self.alloc, .{ .bytes = bytes, .alloc = self.alloc });
                 },
-                .err => |e| if (self.pending_error == null) {
-                    self.pending_error = e;
+                .err => |e| {
+                    if (self.errors.items.len == max_errors) _ = self.errors.orderedRemove(1);
+                    try self.errors.append(self.alloc, e);
                 },
                 .event => |e| switch (e) {
                     .generic => |g| {
@@ -1029,17 +1037,20 @@ pub const Conn = struct {
 
     /// Sends the queued requests and waits for the reply to request number `seq`. An error packet for that request is
     /// `RequestFailed` (its details are in `last_error`).
+    /// Replies to requests before `seq` that nobody took are dropped: requests are awaited in the order they were made.
     pub fn awaitReply(self: *Conn, seq: u32) Error!Reply {
         try self.flush();
         const want: u16 = @truncate(seq);
         while (true) {
             try self.parseInput();
-            for (self.replies.items, 0..) |r, i| {
-                if (r.u16At(2) == want) return self.replies.swapRemove(i);
+            var i: usize = 0;
+            while (i < self.replies.items.len) {
+                const got = self.replies.items[i].u16At(2);
+                if (got == want) return self.replies.swapRemove(i);
+                if (isBefore(got, want)) self.replies.swapRemove(i).deinit() else i += 1;
             }
-            if (self.pending_error) |e| if (e.seq == want) {
-                self.last_error = e;
-                self.pending_error = null;
+            for (self.errors.items, 0..) |e, j| if (e.seq == want) {
+                self.last_error = self.errors.orderedRemove(j);
                 return error.RequestFailed;
             };
             _ = try self.readSome(true);
@@ -1047,18 +1058,27 @@ pub const Conn = struct {
     }
 
     /// A round trip: everything queued is sent and the server has processed it, with the events it caused queued. The first
-    /// error packet since the last `sync` is `RequestFailed`.
+    /// error packet not yet taken (by `awaitReply` or an earlier `sync`) is `RequestFailed`, and the others are dropped.
     pub fn sync(self: *Conn) Error!void {
         const r = try self.awaitReply(try self.request(req.getInputFocus, .{}));
         r.deinit();
         try self.poll();
-        if (self.pending_error) |e| {
-            self.last_error = e;
-            self.pending_error = null;
+        if (self.errors.items.len > 0) {
+            self.last_error = self.errors.items[0];
+            self.errors.clearRetainingCapacity();
             return error.RequestFailed;
         }
     }
 };
+
+/// How many error packets a connection keeps untaken.
+const max_errors = 64;
+
+/// Whether sequence number `a` (low 16 bits) came before `b`, the counter wrapping.
+fn isBefore(a: u16, b: u16) bool {
+    const d = b -% a;
+    return d != 0 and d < 0x8000;
+}
 
 // ---------------------------------------------------------------- sockets
 

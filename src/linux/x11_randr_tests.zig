@@ -358,6 +358,17 @@ test "a server with two displays: init reads both, selects the events, and refre
     try T.expect(!r.isChange(91));
 }
 
+test "two CRTCs gone by the time they are asked about are two fewer, each error its own request's, not a timeout" {
+    var f = try x11_tests.Fake.start();
+    defer f.stop();
+    const setup = try scriptSetup();
+    defer T.allocator.free(setup);
+    var s: Script = .{ .fake = &f, .setup = setup, .modes = &.{mode_1024}, .crtcs = &.{ null, null, crtcReply(0, 0, 0, 1024, 768, 5) } };
+    const r = (try initAgainst(&s)).?;
+    try T.expectEqual(@as(usize, 1), r.layout.len);
+    try T.expectEqual(mode_1024.refreshNs(), r.refreshAt(100, 100));
+}
+
 test "a server without RANDR, or with one older than 1.3, has no refresh and is not an error" {
     var f = try x11_tests.Fake.start();
     defer f.stop();
