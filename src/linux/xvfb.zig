@@ -16,6 +16,8 @@ pub const Options = struct {
     auth_file: ?[]const u8 = null,
     /// `-listen tcp`: also accept TCP connections on port 6000 + the display number.
     tcp: bool = false,
+    /// More command-line arguments for Xvfb (`-extension`, `XTEST`), at most 8.
+    args: []const []const u8 = &.{},
 };
 
 /// The cookie of the first `MIT-MAGIC-COOKIE-1` record of authority file `path`, copied into `buf`.
@@ -61,7 +63,7 @@ pub const Server = struct {
         if (std.c.getenv("WGZ_XVFB")) |p| if (p[0] != 0) {
             exe = std.mem.span(p);
         };
-        var argv: [16][]const u8 = undefined;
+        var argv: [24][]const u8 = undefined;
         var n: usize = 0;
         for ([_][]const u8{ exe, "-displayfd", "1", "-screen", "0", "1024x768x24", "-terminate", "-nolisten", "unix" }) |a| {
             argv[n] = a;
@@ -76,6 +78,11 @@ pub const Server = struct {
             argv[n] = "-listen";
             argv[n + 1] = "tcp";
             n += 2;
+        }
+        if (opts.args.len > argv.len - n) return error.TooManyArguments;
+        for (opts.args) |a| {
+            argv[n] = a;
+            n += 1;
         }
         const io = std.testing.io;
         var child = std.process.spawn(io, .{ .argv = argv[0..n], .stdin = .ignore, .stdout = .pipe, .stderr = .ignore }) catch |e| {

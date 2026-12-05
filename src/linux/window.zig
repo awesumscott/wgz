@@ -25,6 +25,10 @@ const gpu = @import("../gpu.zig");
 const surface = @import("../surface.zig");
 const xi2 = @import("x11_xi2.zig");
 
+/// X11 test support for tests of programs that use these windows: an Xvfb of the test's own, XTEST input, `GetImage` pixels and
+/// close requests (see `testing.zig`).
+pub const testing = @import("testing.zig");
+
 /// Which windowing system a `HostWindow` uses.
 pub const Backend = enum {
     /// X11 (until the Wayland backend exists, and after it where Wayland is not available).

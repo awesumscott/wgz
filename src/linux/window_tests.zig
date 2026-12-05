@@ -4,7 +4,7 @@ const std = @import("std");
 const linux = std.os.linux;
 const input = @import("../input.zig");
 const x11 = @import("x11.zig");
-const xvfb = @import("xvfb.zig");
+const xt = @import("testing.zig");
 const win = @import("window.zig");
 const sync = @import("../sync.zig");
 const T = std.testing;
@@ -14,44 +14,7 @@ const ChildWindow = win.ChildWindow;
 
 const no_auth = "/nonexistent/Xauthority";
 
-/// A server, the `DISPLAY` pointing at it, and a second connection to poke it with.
-const Rig = struct {
-    srv: xvfb.Server,
-    poke: x11.Conn,
-    saved_xauth: ?[:0]u8,
-
-    fn start() !*Rig {
-        const self = try T.allocator.create(Rig);
-        errdefer T.allocator.destroy(self);
-        self.srv = try xvfb.Server.start(.{});
-        errdefer self.srv.stop();
-        self.saved_xauth = if (std.c.getenv("XAUTHORITY")) |p| try T.allocator.dupeSentinel(u8, std.mem.span(p), 0) else null;
-        xvfb.setEnv("XAUTHORITY", no_auth);
-        xvfb.useDisplay(&self.srv);
-        self.poke = try x11.Conn.connect(T.allocator, .{ .display = self.srv.display(), .authority_file = no_auth });
-        return self;
-    }
-
-    fn stop(self: *Rig) void {
-        self.poke.deinit();
-        xvfb.clearDisplay();
-        xvfb.restoreEnv("XAUTHORITY", self.saved_xauth);
-        if (self.saved_xauth) |p| T.allocator.free(p);
-        self.srv.stop();
-        T.allocator.destroy(self);
-    }
-
-    fn atom(self: *Rig, name: []const u8) !u32 {
-        var a: [1]u32 = undefined;
-        try self.poke.internAtoms(&.{name}, &a);
-        return a[0];
-    }
-
-    fn setResources(self: *Rig, text: []const u8) !void {
-        try self.poke.changeProperty(self.poke.setup.root, x11.atom.RESOURCE_MANAGER, x11.atom.STRING, 8, .replace, text);
-        try self.poke.sync();
-    }
-};
+const Rig = xt.Rig;
 
 fn pumpWhile(host: *HostWindow, comptime Ctx: type, ctx: Ctx, comptime pending: fn (Ctx) bool) !void {
     var tries: usize = 0;
@@ -83,7 +46,7 @@ fn drain(child: *ChildWindow, out: []input.InputEvent) usize {
 }
 
 test "a hidden host and child report their size" {
-    const rig = try Rig.start();
+    const rig = try Rig.start(.{});
     defer rig.stop();
     try rig.poke.changeWindowAttributes(rig.poke.setup.root, .{ .event_mask = x11.mask.substructure_notify });
     try rig.poke.sync();
@@ -114,7 +77,7 @@ test "a hidden host and child report their size" {
 }
 
 test "a visible host is mapped" {
-    const rig = try Rig.start();
+    const rig = try Rig.start(.{});
     defer rig.stop();
     try rig.poke.changeWindowAttributes(rig.poke.setup.root, .{ .event_mask = x11.mask.substructure_notify });
     try rig.poke.sync();
@@ -129,7 +92,7 @@ test "a visible host is mapped" {
 }
 
 test "the child sits at its options' place and size, clamped to what X can say" {
-    const rig = try Rig.start();
+    const rig = try Rig.start(.{});
     defer rig.stop();
     const host = try HostWindow.create(T.allocator, "t", 300, 200, false, .auto);
     defer host.destroy();
@@ -155,7 +118,7 @@ test "the child sits at its options' place and size, clamped to what X can say" 
 }
 
 test "resizeClient produces one metrics event and one hook call with the new size" {
-    const rig = try Rig.start();
+    const rig = try Rig.start(.{});
     defer rig.stop();
     const host = try HostWindow.create(T.allocator, "t", 320, 240, false, .auto);
     defer host.destroy();
@@ -194,7 +157,7 @@ test "resizeClient produces one metrics event and one hook call with the new siz
 }
 
 test "Xft.dpi in RESOURCE_MANAGER sets the scale, at creation and when it changes" {
-    const rig = try Rig.start();
+    const rig = try Rig.start(.{});
     defer rig.stop();
     try rig.setResources("Xft.antialias: 1\nXft.dpi:\t144\n");
     const host = try HostWindow.create(T.allocator, "t", 100, 100, false, .auto);
@@ -237,7 +200,7 @@ test "Xft.dpi in RESOURCE_MANAGER sets the scale, at creation and when it change
 }
 
 test "a WM_DELETE_WINDOW message is a close request: pump stays true and the window survives until the host closes it" {
-    const rig = try Rig.start();
+    const rig = try Rig.start(.{});
     defer rig.stop();
     const host = try HostWindow.create(T.allocator, "t", 100, 100, false, .auto);
     defer host.destroy();
@@ -254,9 +217,7 @@ test "a WM_DELETE_WINDOW message is a close request: pump stays true and the win
     host.wait(200);
     try T.expect(host.pump());
     try T.expect(!host.takeCloseRequest());
-    const ev = x11.clientMessageEvent(host.window, protocols, .{ delete, 0, 0, 0, 0 });
-    try rig.poke.sendEvent(host.window, false, 0, &ev);
-    try rig.poke.sync();
+    try rig.requestClose(host.window);
     host.wait(5000);
     // Delivered, and ignored: the host keeps pumping and the server still has the window.
     try T.expect(host.pump());
@@ -265,9 +226,8 @@ test "a WM_DELETE_WINDOW message is a close request: pump stays true and the win
     try T.expect(host.pump());
     _ = try rig.poke.geometry(host.window);
     // Two requests before one take are one request.
-    try rig.poke.sendEvent(host.window, false, 0, &ev);
-    try rig.poke.sendEvent(host.window, false, 0, &ev);
-    try rig.poke.sync();
+    try rig.requestClose(host.window);
+    try rig.requestClose(host.window);
     host.wait(5000);
     try T.expect(host.pump());
     try T.expect(host.takeCloseRequest());
@@ -275,18 +235,14 @@ test "a WM_DELETE_WINDOW message is a close request: pump stays true and the win
 }
 
 test "accepting a close request: close destroys the window, pump is false, and the child and host go on to destroy cleanly" {
-    const rig = try Rig.start();
+    const rig = try Rig.start(.{});
     defer rig.stop();
     const host = try HostWindow.create(T.allocator, "t", 100, 100, false, .auto);
     defer host.destroy();
     const child = try ChildWindow.create(T.allocator, .{ .host = host }, .{});
     defer child.destroy();
     host.attach(child);
-    const protocols = try rig.atom("WM_PROTOCOLS");
-    const delete = try rig.atom("WM_DELETE_WINDOW");
-    const ev = x11.clientMessageEvent(host.window, protocols, .{ delete, 0, 0, 0, 0 });
-    try rig.poke.sendEvent(host.window, false, 0, &ev);
-    try rig.poke.sync();
+    try rig.requestClose(host.window);
     host.wait(5000);
     try T.expect(host.pump());
     try T.expect(host.takeCloseRequest());
@@ -299,16 +255,12 @@ test "accepting a close request: close destroys the window, pump is false, and t
 }
 
 test "a close request is also an event in the child's queue, after the input before it, and wakes the waker" {
-    const rig = try Rig.start();
+    const rig = try Rig.start(.{});
     defer rig.stop();
     const host = try HostWindow.create(T.allocator, "t", 100, 100, false, .auto);
     defer host.destroy();
     // No child yet: only the flag.
-    const protocols = try rig.atom("WM_PROTOCOLS");
-    const delete = try rig.atom("WM_DELETE_WINDOW");
-    const ev = x11.clientMessageEvent(host.window, protocols, .{ delete, 0, 0, 0, 0 });
-    try rig.poke.sendEvent(host.window, false, 0, &ev);
-    try rig.poke.sync();
+    try rig.requestClose(host.window);
     host.wait(5000);
     try T.expect(host.pump());
     try T.expect(host.takeCloseRequest());
@@ -326,8 +278,7 @@ test "a close request is also an event in the child's queue, after the input bef
     _ = waker.waitMs(0);
     try T.expect(child.input.push(.{ .text = 'x' }));
     _ = waker.waitMs(0);
-    try rig.poke.sendEvent(host.window, false, 0, &ev);
-    try rig.poke.sync();
+    try rig.requestClose(host.window);
     host.wait(5000);
     try T.expect(host.pump());
     try T.expect(waker.waitMs(0));
@@ -339,25 +290,21 @@ test "a close request is also an event in the child's queue, after the input bef
 }
 
 const Closer = struct {
-    poke: *x11.Conn,
+    rig: *Rig,
     window: u32,
-    protocols: u32,
-    delete: u32,
 
     fn run(self: *Closer) void {
         std.Io.sleep(T.io, .fromMilliseconds(50), .awake) catch {};
-        const ev = x11.clientMessageEvent(self.window, self.protocols, .{ self.delete, 0, 0, 0, 0 });
-        self.poke.sendEvent(self.window, false, 0, &ev) catch {};
-        self.poke.sync() catch {};
+        self.rig.requestClose(self.window) catch {};
     }
 };
 
 test "wait returns when a close request arrives from the server" {
-    const rig = try Rig.start();
+    const rig = try Rig.start(.{});
     defer rig.stop();
     const host = try HostWindow.create(T.allocator, "t", 100, 100, false, .auto);
     defer host.destroy();
-    var c: Closer = .{ .poke = &rig.poke, .window = host.window, .protocols = try rig.atom("WM_PROTOCOLS"), .delete = try rig.atom("WM_DELETE_WINDOW") };
+    var c: Closer = .{ .rig = rig, .window = host.window };
     const t = try std.Thread.spawn(.{}, Closer.run, .{&c});
     const start = nowNs();
     host.wait(10_000);
@@ -369,7 +316,7 @@ test "wait returns when a close request arrives from the server" {
 }
 
 test "a ping from the window manager is sent back to the root window" {
-    const rig = try Rig.start();
+    const rig = try Rig.start(.{});
     defer rig.stop();
     // Be the window manager: redirect on the root.
     try rig.poke.changeWindowAttributes(rig.poke.setup.root, .{ .event_mask = x11.mask.substructure_redirect | x11.mask.substructure_notify });
@@ -412,7 +359,7 @@ const Waker = struct {
 };
 
 test "wake from a second thread ends a long wait promptly" {
-    const rig = try Rig.start();
+    const rig = try Rig.start(.{});
     defer rig.stop();
     const host = try HostWindow.create(T.allocator, "t", 100, 100, false, .auto);
     defer host.destroy();
@@ -427,7 +374,7 @@ test "wake from a second thread ends a long wait promptly" {
 }
 
 test "wait: a wake before it is not lost, a timeout returns, pending events end it at once" {
-    const rig = try Rig.start();
+    const rig = try Rig.start(.{});
     defer rig.stop();
     const host = try HostWindow.create(T.allocator, "t", 100, 100, false, .auto);
     defer host.destroy();
@@ -463,7 +410,7 @@ test "wait: a wake before it is not lost, a timeout returns, pending events end 
 }
 
 test "an Expose calls the damage hook once its series ends, only for the child" {
-    const rig = try Rig.start();
+    const rig = try Rig.start(.{});
     defer rig.stop();
     const host = try HostWindow.create(T.allocator, "t", 100, 100, false, .auto);
     defer host.destroy();
@@ -508,7 +455,7 @@ fn stringProperty(rig: *Rig, window: u32, name: []const u8) ![]u8 {
 }
 
 test "the window has its title, class, protocols and process set for a window manager" {
-    const rig = try Rig.start();
+    const rig = try Rig.start(.{});
     defer rig.stop();
     const host = try HostWindow.create(T.allocator, "Grüße, 世界", 100, 100, false, .auto);
     defer host.destroy();
@@ -546,7 +493,7 @@ test "the window has its title, class, protocols and process set for a window ma
 }
 
 test "a title too long for one property is cut at a codepoint boundary" {
-    const rig = try Rig.start();
+    const rig = try Rig.start(.{});
     defer rig.stop();
     const host = try HostWindow.create(T.allocator, "t", 100, 100, false, .auto);
     defer host.destroy();
@@ -568,7 +515,7 @@ test "a title too long for one property is cut at a codepoint boundary" {
 }
 
 test "a child of a foreign window has a connection of its own, which it pumps" {
-    const rig = try Rig.start();
+    const rig = try Rig.start(.{});
     defer rig.stop();
     const parent = try rig.poke.allocId();
     try rig.poke.createWindow(.{ .id = parent, .parent = rig.poke.setup.root, .width = 200, .height = 100 });
@@ -610,7 +557,7 @@ test "a child of a foreign window has a connection of its own, which it pumps" {
 }
 
 test "a foreign child's pump is false once its connection is lost" {
-    const rig = try Rig.start();
+    const rig = try Rig.start(.{});
     defer rig.stop();
     const parent = try rig.poke.allocId();
     try rig.poke.createWindow(.{ .id = parent, .parent = rig.poke.setup.root, .width = 20, .height = 20 });
@@ -625,7 +572,7 @@ test "a foreign child's pump is false once its connection is lost" {
 }
 
 test "a host's child is pumped by the host: its own pump does nothing" {
-    const rig = try Rig.start();
+    const rig = try Rig.start(.{});
     defer rig.stop();
     const host = try HostWindow.create(T.allocator, "t", 100, 100, false, .auto);
     defer host.destroy();
@@ -642,15 +589,15 @@ test "a host's child is pumped by the host: its own pump does nothing" {
 }
 
 test "creation failures: no display, a missing server, a bad parent, an unbuilt backend" {
-    xvfb.clearDisplay();
+    xt.clearDisplay();
     try T.expectError(error.NoDisplay, HostWindow.create(T.allocator, "t", 10, 10, false, .auto));
     try T.expectError(error.NoDisplay, HostWindow.create(T.allocator, "t", 10, 10, false, .wayland));
     try T.expectError(error.NoDisplay, ChildWindow.create(T.allocator, .{ .x11 = .{ .window = 1 } }, .{}));
-    xvfb.setEnv("DISPLAY", ":65001");
-    defer xvfb.clearDisplay();
+    xt.setEnv("DISPLAY", ":65001");
+    defer xt.clearDisplay();
     try T.expectError(error.ConnectFailed, HostWindow.create(T.allocator, "t", 10, 10, false, .auto));
 
-    const rig = try Rig.start();
+    const rig = try Rig.start(.{});
     defer rig.stop();
     try T.expectError(error.CreateWindowFailed, ChildWindow.create(T.allocator, .{ .x11 = .{ .display = rig.srv.display(), .window = 0x7777777 } }, .{}));
     const host = try HostWindow.create(T.allocator, "t", 10, 10, false, .auto);
@@ -665,20 +612,20 @@ test "a server that wants a cookie the host does not have is AuthFailed" {
     const res = try std.process.run(T.allocator, T.io, .{ .argv = &.{ "xauth", "-q", "-f", path, "add", ":0", ".", "00112233445566778899aabbccddeeff" } });
     defer T.allocator.free(res.stdout);
     defer T.allocator.free(res.stderr);
-    var srv = try xvfb.Server.start(.{ .auth_file = path });
+    var srv = try xt.Server.start(.{ .auth_file = path });
     defer srv.stop();
-    xvfb.useDisplay(&srv);
-    defer xvfb.clearDisplay();
+    xt.useDisplay(&srv);
+    defer xt.clearDisplay();
     const saved = if (std.c.getenv("XAUTHORITY")) |p| try T.allocator.dupeSentinel(u8, std.mem.span(p), 0) else null;
     defer if (saved) |p| T.allocator.free(p);
-    defer xvfb.restoreEnv("XAUTHORITY", saved);
-    xvfb.setEnv("XAUTHORITY", no_auth);
+    defer xt.restoreEnv("XAUTHORITY", saved);
+    xt.setEnv("XAUTHORITY", no_auth);
     try T.expectError(error.AuthFailed, HostWindow.create(T.allocator, "t", 10, 10, false, .auto));
     try T.expectError(error.AuthFailed, ChildWindow.create(T.allocator, .{ .x11 = .{ .window = 1 } }, .{}));
 }
 
 test "a host whose server dies reports closed from pump, and wait does not hang" {
-    const rig = try Rig.start();
+    const rig = try Rig.start(.{});
     defer rig.stop();
     const host = try HostWindow.create(T.allocator, "t", 100, 100, false, .auto);
     defer host.destroy();
@@ -696,7 +643,7 @@ test "a host whose server dies reports closed from pump, and wait does not hang"
 }
 
 test "a failed resize round trip closes the host" {
-    const rig = try Rig.start();
+    const rig = try Rig.start(.{});
     defer rig.stop();
     const host = try HostWindow.create(T.allocator, "t", 100, 100, false, .auto);
     defer host.destroy();
@@ -725,7 +672,7 @@ fn createAll(a: std.mem.Allocator) !void {
 }
 
 test "every allocation failure in creating a host and child is OutOfMemory and frees everything" {
-    const rig = try Rig.start();
+    const rig = try Rig.start(.{});
     defer rig.stop();
     try failEachAllocation(createAll, .{});
 }
@@ -736,7 +683,7 @@ fn createForeign(a: std.mem.Allocator, display: []const u8, parent: u32) !void {
 }
 
 test "every allocation failure in creating a foreign child is OutOfMemory and frees everything" {
-    const rig = try Rig.start();
+    const rig = try Rig.start(.{});
     defer rig.stop();
     const parent = try rig.poke.allocId();
     try rig.poke.createWindow(.{ .id = parent, .parent = rig.poke.setup.root, .width = 20, .height = 20 });
@@ -745,7 +692,7 @@ test "every allocation failure in creating a foreign child is OutOfMemory and fr
 }
 
 test "a window destroyed by someone else closes the host" {
-    const rig = try Rig.start();
+    const rig = try Rig.start(.{});
     defer rig.stop();
     const host = try HostWindow.create(T.allocator, "t", 100, 100, false, .auto);
     defer host.destroy();
@@ -756,7 +703,7 @@ test "a window destroyed by someone else closes the host" {
 }
 
 test "a connection that can no longer send closes the host and a foreign child at pump" {
-    const rig = try Rig.start();
+    const rig = try Rig.start(.{});
     defer rig.stop();
     const host = try HostWindow.create(T.allocator, "t", 100, 100, false, .auto);
     defer host.destroy();

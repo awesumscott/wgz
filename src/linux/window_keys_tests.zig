@@ -4,7 +4,7 @@ const std = @import("std");
 const input = @import("../input.zig");
 const x11 = @import("x11.zig");
 const win = @import("window.zig");
-const xtest_rig = @import("xtest_rig.zig");
+const xt = @import("testing.zig");
 const T = std.testing;
 
 const HostWindow = win.HostWindow;
@@ -12,12 +12,12 @@ const ChildWindow = win.ChildWindow;
 
 /// A server, a visible host and a child of it that reads the keyboard (or not), with what it said while being made already drained.
 pub const Fixture = struct {
-    rig: *xtest_rig.Rig,
+    rig: *xt.Rig,
     host: *HostWindow,
     child: *ChildWindow,
 
     pub fn start(keyboard: bool) !Fixture {
-        const rig = try xtest_rig.Rig.start(.{});
+        const rig = try xt.Rig.start(.{});
         errdefer rig.stop();
         const host = try HostWindow.create(T.allocator, "keys", 200, 100, true, .x11);
         errdefer host.destroy();
@@ -276,7 +276,7 @@ test "focus: the host getting it hands it to the child, which reports it" {
 }
 
 test "focus: a child made while the host has it takes it" {
-    const rig = try xtest_rig.Rig.start(.{});
+    const rig = try xt.Rig.start(.{});
     defer rig.stop();
     const host = try HostWindow.create(T.allocator, "keys", 200, 100, true, .x11);
     defer host.destroy();
@@ -412,7 +412,7 @@ test "keyboard off (the default): no key or focus events, no focus grab" {
 }
 
 test "a child of a foreign window reads keys and focus on its own connection" {
-    const rig = try xtest_rig.Rig.start(.{});
+    const rig = try xt.Rig.start(.{});
     defer rig.stop();
     const parent = try rig.poke.allocId();
     try rig.poke.createWindow(.{ .id = parent, .parent = rig.poke.setup.root, .width = 200, .height = 100 });

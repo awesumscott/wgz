@@ -1,31 +1,62 @@
-//! Test support for the tests that drive a server with input: an Xvfb of the test's own with `DISPLAY` pointing at it, a second
-//! connection to poke it with, pointer and key events injected through XTEST, the keyboard layout set with `setxkbmap`, and input
-//! focus set with `SetInputFocus` (Xvfb has no window manager).
+//! X11 test support, exported as `wgz.linux.testing` for the tests of wgz and of the programs that use its Linux windows.
+//!
+//! `Server` is an Xvfb of the test's own (no display number to collide on, none left behind when the test dies); `Rig` is a server
+//! with `DISPLAY` pointing at it and one connection to poke it with: pointer and key events through XTEST, `SetInputFocus`,
+//! `GetImage` pixels, the close request a window manager sends, and `setxkbmap`. Xvfb has no window manager, so a window's
+//! position and focus are the test's to set. Xvfb is found on `PATH` or named by `WGZ_XVFB`; without it `start` fails
+//! (`error.XvfbUnavailable`, naming it on stderr), it never skips. Everything here is for tests: it allocates from
+//! `std.testing.allocator`, and tests run one at a time because `DISPLAY` and `XAUTHORITY` are process state.
 const std = @import("std");
 const input = @import("../input.zig");
 const x11 = @import("x11.zig");
 const xvfb = @import("xvfb.zig");
 const T = std.testing;
 
+/// The X11 wire client, the type of `Rig.poke`.
+pub const Conn = x11.Conn;
+/// A running Xvfb, which ends with the process that started it (`-terminate` and a held connection).
+pub const Server = xvfb.Server;
+/// How `Server.start` starts a server.
+pub const Options = xvfb.Options;
+/// Set by tests of a failure they expect, so `Server.start` does not print its message.
+pub const quiet_failures = &xvfb.quiet_failures;
+/// Points `DISPLAY` at a server.
+pub const useDisplay = xvfb.useDisplay;
+/// Makes `DISPLAY` empty, which wgz treats as unset.
+pub const clearDisplay = xvfb.clearDisplay;
+/// Sets an environment variable.
+pub const setEnv = xvfb.setEnv;
+/// Puts an environment variable back to what it was (empty when it was unset).
+pub const restoreEnv = xvfb.restoreEnv;
+
 const no_auth = "/nonexistent/Xauthority";
 
 /// A server and a connection to it.
-// A failure while starting leaves the server running: it fails the test, and the process ends with it.
 pub const Rig = struct {
+    /// The server.
     srv: xvfb.Server,
+    /// A connection of the test's own, which sends the input and reads the screen. It selects no events unless the test asks.
     poke: x11.Conn,
+    /// The major opcode of XTEST.
     xtest: u8,
     saved_xauth: ?[:0]u8,
 
-    /// Starts the server with `opts`, points `DISPLAY` at it and finds XTEST. `stop` undoes it.
+    /// Starts the server with `opts`, points `DISPLAY` and `XAUTHORITY` at it (the server takes any client, and a cookie file of
+    /// the desktop's would be the wrong one) and finds XTEST (`error.XvfbNoXtest` when the server has none). `stop` undoes it.
     pub fn start(opts: xvfb.Options) !*Rig {
         const self = try T.allocator.create(Rig);
+        errdefer T.allocator.destroy(self);
         self.srv = try xvfb.Server.start(opts);
+        errdefer self.srv.stop();
         self.saved_xauth = if (std.c.getenv("XAUTHORITY")) |p| try T.allocator.dupeSentinel(u8, std.mem.span(p), 0) else null;
+        errdefer if (self.saved_xauth) |p| T.allocator.free(p);
         xvfb.setEnv("XAUTHORITY", no_auth);
+        errdefer xvfb.restoreEnv("XAUTHORITY", self.saved_xauth);
         xvfb.useDisplay(&self.srv);
+        errdefer xvfb.clearDisplay();
         self.poke = try x11.Conn.connect(T.allocator, .{ .display = self.srv.display(), .authority_file = no_auth });
-        self.xtest = (try self.poke.queryExtension("XTEST")).?.major_opcode;
+        errdefer self.poke.deinit();
+        self.xtest = (try self.poke.queryExtension("XTEST") orelse return error.XvfbNoXtest).major_opcode;
         return self;
     }
 
@@ -74,6 +105,38 @@ pub const Rig = struct {
     /// Presses or releases `key` (its evdev code plus 8 is the keycode).
     pub fn fakeKeyOf(self: *Rig, key: input.Key, press: bool) !void {
         try self.fakeKey(@intCast(input.evdevFromKey(key).? + 8), press);
+    }
+
+    /// The atom named `name`, interned on the server.
+    pub fn atom(self: *Rig, name: []const u8) !u32 {
+        var a: [1]u32 = undefined;
+        try self.poke.internAtoms(&.{name}, &a);
+        return a[0];
+    }
+
+    /// Writes `text` (`Xft.dpi: 144`) as the root's `RESOURCE_MANAGER` property, which is where a window finds its scale.
+    pub fn setResources(self: *Rig, text: []const u8) !void {
+        try self.poke.changeProperty(self.poke.setup.root, x11.atom.RESOURCE_MANAGER, x11.atom.STRING, 8, .replace, text);
+        try self.poke.sync();
+    }
+
+    /// The geometry of `drawable`, relative to its parent.
+    pub fn geometry(self: *Rig, drawable: u32) !x11.Geometry {
+        return self.poke.geometry(drawable);
+    }
+
+    /// The pixels of the `width` x `height` region of `drawable` at (`x`, `y`), four bytes each in the screen's order (blue first on
+    /// a 24-bit screen, the top byte unused), rows in order. The caller frees them with `std.testing.allocator`.
+    pub fn getImage(self: *Rig, drawable: u32, x: i16, y: i16, width: u16, height: u16) ![]u8 {
+        return self.poke.getImage(drawable, x, y, width, height);
+    }
+
+    /// What a window manager's close button sends `window`: a `WM_PROTOCOLS` client message carrying `WM_DELETE_WINDOW`. Returns
+    /// once the server has handled it.
+    pub fn requestClose(self: *Rig, window: u32) !void {
+        const ev = x11.clientMessageEvent(window, try self.atom("WM_PROTOCOLS"), .{ try self.atom("WM_DELETE_WINDOW"), 0, 0, 0, 0 });
+        try self.poke.sendEvent(window, false, 0, &ev);
+        try self.poke.sync();
     }
 
     /// Gives `window` the input focus.

@@ -1,9 +1,9 @@
 //! Tests of `x11.zig`: encoders, decoders and parsers over bytes (no server), then the connection against a real Xvfb of the
-//! test's own (`xvfb.zig`) and against fake servers that misbehave.
+//! test's own (`xt.zig`) and against fake servers that misbehave.
 const std = @import("std");
 const linux = std.os.linux;
 const x11 = @import("x11.zig");
-const xvfb = @import("xvfb.zig");
+const xt = @import("testing.zig");
 const T = std.testing;
 
 // ---------------------------------------------------------------- display names
@@ -503,14 +503,14 @@ test "xftDpi reads the setting from resource database text" {
 
 const no_auth: x11.Options = .{ .authority_file = "/nonexistent/Xauthority" };
 
-fn connectTo(srv: *const xvfb.Server) !x11.Conn {
+fn connectTo(srv: *const xt.Server) !x11.Conn {
     var o = no_auth;
     o.display = srv.display();
     return x11.Conn.connect(T.allocator, o);
 }
 
 test "connect to Xvfb: setup, ids, geometry of the root and the unused-file case" {
-    var srv = try xvfb.Server.start(.{});
+    var srv = try xt.Server.start(.{});
     defer srv.stop();
     var c = try connectTo(&srv);
     defer c.deinit();
@@ -528,7 +528,7 @@ test "connect to Xvfb: setup, ids, geometry of the root and the unused-file case
 }
 
 test "a window made through the client has the geometry asked for and reports its configure" {
-    var srv = try xvfb.Server.start(.{});
+    var srv = try xt.Server.start(.{});
     defer srv.stop();
     var c = try connectTo(&srv);
     defer c.deinit();
@@ -562,7 +562,7 @@ test "a window made through the client has the geometry asked for and reports it
 }
 
 test "atoms intern in one pipelined round trip and properties round trip" {
-    var srv = try xvfb.Server.start(.{});
+    var srv = try xt.Server.start(.{});
     defer srv.stop();
     var c = try connectTo(&srv);
     defer c.deinit();
@@ -598,7 +598,7 @@ test "atoms intern in one pipelined round trip and properties round trip" {
 }
 
 test "a property larger than the read buffer arrives whole, and one larger than a request is refused" {
-    var srv = try xvfb.Server.start(.{});
+    var srv = try xt.Server.start(.{});
     defer srv.stop();
     var c = try connectTo(&srv);
     defer c.deinit();
@@ -622,7 +622,7 @@ test "a property larger than the read buffer arrives whole, and one larger than 
 }
 
 test "an error for a request with a reply is RequestFailed with the details; others surface at sync" {
-    var srv = try xvfb.Server.start(.{});
+    var srv = try xt.Server.start(.{});
     defer srv.stop();
     var c = try connectTo(&srv);
     defer c.deinit();
@@ -640,7 +640,7 @@ test "an error for a request with a reply is RequestFailed with the details; oth
 }
 
 test "SendEvent to a window delivers to the client that made it, and the connection is a stream of events" {
-    var srv = try xvfb.Server.start(.{});
+    var srv = try xt.Server.start(.{});
     defer srv.stop();
     var owner = try connectTo(&srv);
     defer owner.deinit();
@@ -660,7 +660,7 @@ test "SendEvent to a window delivers to the client that made it, and the connect
 }
 
 test "the first of several events is delivered in order and the queue drains" {
-    var srv = try xvfb.Server.start(.{});
+    var srv = try xt.Server.start(.{});
     defer srv.stop();
     var owner = try connectTo(&srv);
     defer owner.deinit();
@@ -688,7 +688,7 @@ test "the first of several events is delivered in order and the queue drains" {
 }
 
 test "a server that is killed is ConnectionClosed, for a reply, for poll and for flush" {
-    var srv = try xvfb.Server.start(.{});
+    var srv = try xt.Server.start(.{});
     defer srv.stop();
     var c = try connectTo(&srv);
     defer c.deinit();
@@ -708,7 +708,7 @@ test "a server that is killed is ConnectionClosed, for a reply, for poll and for
 }
 
 test "a server killed while a reply is awaited is ConnectionClosed, not a hang" {
-    var srv = try xvfb.Server.start(.{});
+    var srv = try xt.Server.start(.{});
     defer srv.stop();
     var c = try connectTo(&srv);
     defer c.deinit();
@@ -736,19 +736,19 @@ test "connect to a display with nothing behind it is ConnectFailed" {
 }
 
 test "DISPLAY unset is BadDisplay, and DISPLAY is what an empty option reads" {
-    xvfb.clearDisplay();
+    xt.clearDisplay();
     try T.expectError(error.BadDisplay, x11.Conn.connect(T.allocator, no_auth));
-    var srv = try xvfb.Server.start(.{});
+    var srv = try xt.Server.start(.{});
     defer srv.stop();
-    xvfb.useDisplay(&srv);
-    defer xvfb.clearDisplay();
+    xt.useDisplay(&srv);
+    defer xt.clearDisplay();
     var c = try x11.Conn.connect(T.allocator, no_auth);
     defer c.deinit();
     try T.expectEqual(@as(u16, 1024), c.setup.width);
 }
 
 test "the screen of the display name is the one the setup describes" {
-    var srv = try xvfb.Server.start(.{});
+    var srv = try xt.Server.start(.{});
     defer srv.stop();
     var name_buf: [24]u8 = undefined;
     var o = no_auth;
@@ -760,7 +760,7 @@ test "the screen of the display name is the one the setup describes" {
 }
 
 test "TCP: Xvfb listening on a port is reached by loopback address and by name" {
-    var srv = try xvfb.Server.start(.{ .tcp = true });
+    var srv = try xt.Server.start(.{ .tcp = true });
     defer srv.stop();
     var name_buf: [32]u8 = undefined;
     var o = no_auth;
@@ -778,7 +778,7 @@ test "TCP: Xvfb listening on a port is reached by loopback address and by name" 
 }
 
 test "the abstract socket is reached directly, and a path socket that is not there is ConnectFailed" {
-    var srv = try xvfb.Server.start(.{});
+    var srv = try xt.Server.start(.{});
     defer srv.stop();
     var path_buf: [32]u8 = undefined;
     var o = no_auth;
@@ -831,7 +831,7 @@ test "a cookie-protected server takes the cookie from the authority file xauth w
     defer scratch.deinit();
     var srv_path: [128]u8 = undefined;
     try scratch.xauthAdd("server", 0, hex_a);
-    var srv = try xvfb.Server.start(.{ .auth_file = scratch.path(&srv_path, "server") });
+    var srv = try xt.Server.start(.{ .auth_file = scratch.path(&srv_path, "server") });
     defer srv.stop();
 
     // The right cookie, for this display number, in the file.
@@ -867,7 +867,7 @@ test "XAUTHORITY and HOME name the authority file when none is given" {
     defer scratch.deinit();
     var srv_path: [128]u8 = undefined;
     try scratch.xauthAdd("server", 0, hex_a);
-    var srv = try xvfb.Server.start(.{ .auth_file = scratch.path(&srv_path, "server") });
+    var srv = try xt.Server.start(.{ .auth_file = scratch.path(&srv_path, "server") });
     defer srv.stop();
     try scratch.xauthAdd("client", srv.number, hex_a);
     var client_z: [160]u8 = undefined;
@@ -877,24 +877,24 @@ test "XAUTHORITY and HOME name the authority file when none is given" {
     defer if (saved_xauth) |p| T.allocator.free(p);
     const saved_home = if (std.c.getenv("HOME")) |p| try T.allocator.dupeSentinel(u8, std.mem.span(p), 0) else null;
     defer if (saved_home) |p| T.allocator.free(p);
-    defer xvfb.restoreEnv("XAUTHORITY", saved_xauth);
-    defer xvfb.restoreEnv("HOME", saved_home);
+    defer xt.restoreEnv("XAUTHORITY", saved_xauth);
+    defer xt.restoreEnv("HOME", saved_home);
 
-    xvfb.setEnv("XAUTHORITY", z);
+    xt.setEnv("XAUTHORITY", z);
     var c = try x11.Conn.connect(T.allocator, .{ .display = srv.display() });
     c.deinit();
 
     // Without XAUTHORITY it is `$HOME/.Xauthority`; a HOME that has none, or none at all, means no cookie.
-    xvfb.setEnv("XAUTHORITY", "");
+    xt.setEnv("XAUTHORITY", "");
     var home_buf: [160]u8 = undefined;
     const home_dir = try std.fmt.bufPrintSentinel(&home_buf, ".zig-cache/tmp/{s}", .{scratch.tmp.sub_path}, 0);
     try scratch.xauthAdd(".Xauthority", srv.number, hex_a);
-    xvfb.setEnv("HOME", home_dir);
+    xt.setEnv("HOME", home_dir);
     var d = try x11.Conn.connect(T.allocator, .{ .display = srv.display() });
     d.deinit();
-    xvfb.setEnv("HOME", "/nonexistent");
+    xt.setEnv("HOME", "/nonexistent");
     try T.expectError(error.AuthFailed, x11.Conn.connect(T.allocator, .{ .display = srv.display() }));
-    xvfb.setEnv("HOME", "");
+    xt.setEnv("HOME", "");
     try T.expectError(error.AuthFailed, x11.Conn.connect(T.allocator, .{ .display = srv.display() }));
 }
 
@@ -1053,7 +1053,7 @@ test "a server that stops reading makes a full send buffer a Timeout, and a shut
 }
 
 test "TCP over IPv6 loopback" {
-    var srv = try xvfb.Server.start(.{ .tcp = true });
+    var srv = try xt.Server.start(.{ .tcp = true });
     defer srv.stop();
     var name_buf: [32]u8 = undefined;
     var o = no_auth;
@@ -1063,7 +1063,7 @@ test "TCP over IPv6 loopback" {
 }
 
 test "every allocation failure while connecting with an authority file is OutOfMemory, and nothing leaks" {
-    var srv = try xvfb.Server.start(.{});
+    var srv = try xt.Server.start(.{});
     defer srv.stop();
     var scratch = Scratch.init();
     defer scratch.deinit();
@@ -1089,23 +1089,23 @@ test "every allocation failure while connecting with an authority file is OutOfM
 fn withXvfbEnv(value: [*:0]const u8, comptime body: fn () anyerror!void) !void {
     const saved = if (std.c.getenv("WGZ_XVFB")) |p| try T.allocator.dupeSentinel(u8, std.mem.span(p), 0) else null;
     defer if (saved) |p| T.allocator.free(p);
-    defer xvfb.restoreEnv("WGZ_XVFB", saved);
-    xvfb.setEnv("WGZ_XVFB", value);
-    xvfb.quiet_failures = true;
-    defer xvfb.quiet_failures = false;
+    defer xt.restoreEnv("WGZ_XVFB", saved);
+    xt.setEnv("WGZ_XVFB", value);
+    xt.quiet_failures.* = true;
+    defer xt.quiet_failures.* = false;
     try body();
 }
 
 test "Xvfb that is not there, or exits without naming a display, fails the helper with an error" {
     const Missing = struct {
         fn run() !void {
-            try T.expectError(error.XvfbUnavailable, xvfb.Server.start(.{}));
+            try T.expectError(error.XvfbUnavailable, xt.Server.start(.{}));
         }
     };
     try withXvfbEnv("/nonexistent/Xvfb", Missing.run);
     const Silent = struct {
         fn run() !void {
-            try T.expectError(error.XvfbNoDisplay, xvfb.Server.start(.{}));
+            try T.expectError(error.XvfbNoDisplay, xt.Server.start(.{}));
         }
     };
     try withXvfbEnv("true", Silent.run);
