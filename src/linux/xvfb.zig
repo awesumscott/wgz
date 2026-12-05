@@ -95,7 +95,7 @@ fn lockPid(n: u16) ?i32 {
 }
 
 /// The cookie of the first `MIT-MAGIC-COOKIE-1` record of authority file `path`, copied into `buf`.
-fn firstCookie(path: []const u8, buf: *[64]u8) ?[]const u8 {
+pub fn firstCookie(path: []const u8, buf: *[64]u8) ?[]const u8 {
     var file: [512]u8 = undefined;
     var z: [std.fs.max_path_bytes:0]u8 = undefined;
     if (path.len >= z.len) return null;

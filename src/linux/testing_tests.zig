@@ -3,6 +3,7 @@ const std = @import("std");
 const linux = std.os.linux;
 const xt = @import("testing.zig");
 const xvfb = @import("xvfb.zig");
+const x11 = @import("x11.zig");
 const T = std.testing;
 
 /// Whether process `pid` is running (a zombie is not: it only waits to be reaped).
@@ -89,6 +90,25 @@ test "xvfb: the display number skips a lock file, a socket file and a bound abst
     try tmp.dir.writeFile(io, .{ .sub_path = ".X65535-lock", .data = "" });
     try T.expectEqual(@as(?u16, null), xvfb.pickDisplay(dir, "", 65535)); // none free before the numbers end
     try T.expect(xvfb.first_display >= 90);
+}
+
+test "xvfb: the held connection's cookie is the first MIT-MAGIC-COOKIE-1 record, and none when there is none" {
+    const io = T.io;
+    var tmp = T.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "{s}/auth", .{dir});
+    var cookie: [64]u8 = undefined;
+    try T.expectEqual(@as(?[]const u8, null), xvfb.firstCookie(path, &cookie)); // no file
+    try tmp.dir.writeFile(io, .{ .sub_path = "auth", .data = "" });
+    try T.expectEqual(@as(?[]const u8, null), xvfb.firstCookie(path, &cookie)); // no record
+    var rec: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&rec);
+    try x11.writeAuthEntry(&w, .{ .family = x11.family.wild, .address = "", .number = "", .name = "MIT-MAGIC-COOKIE-1", .data = "abcd" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "auth", .data = w.buffered() });
+    try T.expectEqualStrings("abcd", xvfb.firstCookie(path, &cookie).?);
 }
 
 test "xvfb: the server took a number above the desktop's, and a second one gets another" {
