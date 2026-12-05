@@ -1,11 +1,11 @@
 {
 	"coverage": {
-		"percent": 99.79,
-		"covered": 22333,
-		"total": 22381,
+		"percent": 99.93,
+		"covered": 23472,
+		"total": 23489,
 		"tests": {
-			"passed": 2250,
-			"skipped": 50,
+			"passed": 2298,
+			"skipped": 47,
 			"failed": 0
 		},
 		"files": {
@@ -40,12 +40,14 @@
 			"port/events.zig": 100.0,
 			"port/fake_vk.zig": 100.0,
 			"port/format.zig": 100.0,
-			"port/instance.zig": 100.0,
+			"port/instance.zig": 99.63,
 			"port/layout.zig": 100.0,
 			"port/object.zig": 98.88,
 			"port/pipeline.zig": 100.0,
-			"port/port.zig": 83.33,
+			"port/port.zig": 95.52,
 			"port/queue.zig": 100.0,
+			"port/render_pipeline.zig": 100.0,
+			"port/sampler.zig": 100.0,
 			"port/shader.zig": 100.0,
 			"port/skips.zig": 100.0,
 			"port/state.zig": 100.0,
