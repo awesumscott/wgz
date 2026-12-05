@@ -163,7 +163,7 @@ test "ChangeWindowAttributes encodes the mask and values" {
 }
 
 test "single-window requests are two words" {
-    inline for (.{ .{ x11.req.destroyWindow, 4 }, .{ x11.req.mapWindow, 8 }, .{ x11.req.getGeometry, 14 } }) |c| {
+    inline for (.{ .{ x11.req.destroyWindow, 4 }, .{ x11.req.mapWindow, 8 }, .{ x11.req.unmapWindow, 10 }, .{ x11.req.getGeometry, 14 } }) |c| {
         const bytes = try encoded(c[0], .{@as(u32, 0x01020304)});
         defer T.allocator.free(bytes);
         try T.expectEqualSlices(u8, &.{ c[1], 0, 2, 0, 4, 3, 2, 1 }, bytes);

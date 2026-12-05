@@ -320,6 +320,51 @@ test "the loop presents to the X window: GetImage returns the cleared colour bef
     try T.expectEqual(@as(usize, 0), errors);
 }
 
+test "an iconified (unmapped) window stops the loop presenting, and mapping it presents again" {
+    const rig = try Rig.start();
+    defer rig.stop();
+    var w = try Window.open(T.allocator, 320, 200);
+    defer w.close();
+    var loop: frame_loop.FrameLoop = .{};
+    var hook: Resizer = .{ .loop = &loop };
+    w.setMetricsHook(Resizer.onMetrics, &hook);
+    const instance = try gpu.Instance.init();
+    defer instance.deinit();
+    const surf = try w.createSurface(instance);
+    defer surf.deinit();
+    const adapter = try instance.requestAdapter(.{ .backend_type = gpu.default_backend });
+    defer adapter.deinit();
+    const device = try adapter.requestDevice(instance, .{ .on_error = frame_loop.FrameLoop.gpuErrorCallback, .on_error_ctx = &loop });
+    defer device.deinit();
+    const fmt = surf.preferredFormat(adapter) orelse return error.NoFormat;
+
+    var colour: Colour = .{ .rgb = .init(0x336699) };
+    loop.init(.{ .surface = surf, .device = device, .format = fmt, .metrics = w.metrics(), .on_frame = Colour.frame, .userdata = &colour, .input = w.queue() });
+    try loop.start();
+    defer loop.stop();
+    try pumpUntilShows(&w, &rig.poke, 320, 200, 0x336699);
+
+    try rig.poke.unmapWindow(w.host.window);
+    try rig.poke.sync();
+    const t0 = sync.nowNs();
+    while (w.metrics().width != 0 and sync.nowNs() - t0 < 10_000_000_000) {
+        _ = w.pump();
+        sync.sleepMs(5);
+    }
+    try T.expectEqual(@as(u32, 0), w.metrics().width);
+    sync.sleepMs(100); // a frame in flight finishes
+    const frames = loop.frameCount();
+    colour.rgb.store(0xCC6633, .release);
+    loop.invalidate(); // owes a frame, which a hidden window cannot take
+    sync.sleepMs(300);
+    try T.expectEqual(frames, loop.frameCount());
+
+    try rig.poke.mapWindow(w.host.window);
+    try rig.poke.sync();
+    try pumpUntilShows(&w, &rig.poke, 320, 200, 0xCC6633);
+    try T.expect(loop.frameCount() > frames);
+}
+
 test "an Expose that the damage hook turns into invalidate repaints an idle loop" {
     const rig = try Rig.start();
     defer rig.stop();

@@ -12,7 +12,8 @@
 //! windows meet.
 //!
 //! Metrics: `width` and `height` are the child's size in physical pixels, `scale` is `Xft.dpi` / 96 from the root window's
-//! `RESOURCE_MANAGER` (1 when it sets none), followed as that property changes.
+//! `RESOURCE_MANAGER` (1 when it sets none), followed as that property changes. An unmapped (iconified) window, or one whose host
+//! is unmapped, has 0 x 0 metrics, as a minimised Win32 window does, until it is mapped again.
 const std = @import("std");
 const linux = std.os.linux;
 const input = @import("../input.zig");
@@ -119,6 +120,12 @@ pub const ChildWindow = struct {
     input: input.InputQueue = .{},
     width_: std.atomic.Value(u32),
     height_: std.atomic.Value(u32),
+    /// The client size the server last gave, which `width_` and `height_` hold except while the window is hidden (0 then).
+    size_w: u32,
+    size_h: u32,
+    /// This window was unmapped (`UnmapNotify`), or its host was: either hides it (`hidden`).
+    self_unmapped: bool = false,
+    host_unmapped: bool = false,
     scale_bits: std.atomic.Value(u32),
     hook: ?MetricsHook = null,
     hook_ctx: ?*anyopaque = null,
@@ -188,8 +195,11 @@ pub const ChildWindow = struct {
             .host = host,
             .keyboard = opts.keyboard,
             .display = display,
-            .width_ = .init(opts.width),
-            .height_ = .init(opts.height),
+            .width_ = .init(if (host) |h| if (h.unmapped) 0 else opts.width else opts.width),
+            .height_ = .init(if (host) |h| if (h.unmapped) 0 else opts.height else opts.height),
+            .size_w = opts.width,
+            .size_h = opts.height,
+            .host_unmapped = if (host) |h| h.unmapped else false,
             .scale_bits = .init(@bitCast(@as(f32, 1.0))),
         };
         self.open(parent_id, opts) catch |e| return creationFailed(e);
@@ -276,7 +286,8 @@ pub const ChildWindow = struct {
         self.conn.flush() catch {};
     }
 
-    /// Latest client size and scale (safe from any thread).
+    /// Latest client size and scale (safe from any thread). The size is 0 x 0 while the window is hidden: unmapped, or its host
+    /// is (an iconified window, as a minimised one on Win32); it comes back when it is mapped again.
     pub fn metrics(self: *const ChildWindow) input.Metrics {
         return .{ .width = self.width_.load(.acquire), .height = self.height_.load(.acquire), .scale = @bitCast(self.scale_bits.load(.acquire)) };
     }
@@ -407,13 +418,46 @@ pub const ChildWindow = struct {
         if (self.hook) |h| h(self.hook_ctx, m);
     }
 
+    /// Whether the window is out of sight: it or its host is unmapped. Window thread.
+    fn hidden(self: *const ChildWindow) bool {
+        return self.self_unmapped or self.host_unmapped;
+    }
+
+    /// Publishes the metrics for a change of `hidden` (the old value is `was`): 0 x 0 on hiding, the last size on showing.
+    fn visibilityChanged(self: *ChildWindow, was: bool) void {
+        const now = self.hidden();
+        if (now == was) return;
+        const cur = self.metrics();
+        self.publish(.{ .width = if (now) 0 else self.size_w, .height = if (now) 0 else self.size_h, .scale = cur.scale });
+    }
+
+    /// This window was unmapped or mapped.
+    fn setSelfUnmapped(self: *ChildWindow, unmapped: bool) void {
+        const was = self.hidden();
+        self.self_unmapped = unmapped;
+        self.visibilityChanged(was);
+    }
+
+    /// The host was unmapped or mapped.
+    fn setHostUnmapped(self: *ChildWindow, unmapped: bool) void {
+        const was = self.hidden();
+        self.host_unmapped = unmapped;
+        self.visibilityChanged(was);
+    }
+
     /// Handles an event of the connection that is this child's: its size, its damage, the root's `Xft.dpi`.
     fn dispatch(self: *ChildWindow, ev: x11.Event) void {
         const cur = self.metrics();
         switch (ev) {
-            .configure => |c| if (c.window == self.window and (c.width != cur.width or c.height != cur.height)) {
-                self.publish(.{ .width = c.width, .height = c.height, .scale = cur.scale });
+            .configure => |c| if (c.window == self.window) {
+                self.size_w = c.width;
+                self.size_h = c.height;
+                if (!self.hidden() and (c.width != cur.width or c.height != cur.height)) {
+                    self.publish(.{ .width = c.width, .height = c.height, .scale = cur.scale });
+                }
             },
+            .unmap => |u| if (u.window == self.window) self.setSelfUnmapped(true),
+            .map => |u| if (u.window == self.window) self.setSelfUnmapped(false),
             .expose => |e| if (e.window == self.window and e.count == 0) {
                 if (self.damage_hook) |h| h(self.damage_ctx);
             },
@@ -506,6 +550,8 @@ pub const HostWindow = struct {
     height: u32,
     /// The input focus is on this window or inside it.
     focused: bool = false,
+    /// The window was unmapped (iconified) and not mapped since; a window never mapped is not.
+    unmapped: bool = false,
     /// Written by `wake`, polled by `wait`.
     wake_fd: i32,
     /// `DISPLAY` as it was when the window was made (a copy), for the children's own connections.
@@ -650,6 +696,8 @@ pub const HostWindow = struct {
             .destroy => |d| if (d.window == self.window) {
                 self.closed = true;
             } else self.forward(ev),
+            .unmap => |u| if (u.window == self.window) self.setUnmapped(true) else self.forward(ev),
+            .map => |u| if (u.window == self.window) self.setUnmapped(false) else self.forward(ev),
             .configure => |c| if (c.window == self.window) {
                 self.width = c.width;
                 self.height = c.height;
@@ -657,6 +705,11 @@ pub const HostWindow = struct {
             } else self.forward(ev),
             else => self.forward(ev),
         }
+    }
+
+    fn setUnmapped(self: *HostWindow, unmapped: bool) void {
+        self.unmapped = unmapped;
+        if (self.child) |ch| ch.setHostUnmapped(unmapped);
     }
 
     /// Keeps `focused`, and hands the keyboard focus to a keyboard child when it lands on the host itself (as Win32's host forwards

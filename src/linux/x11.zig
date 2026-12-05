@@ -301,6 +301,11 @@ pub const req = struct {
         return windowRequest(w, 8, window);
     }
 
+    /// `UnmapWindow`.
+    pub fn unmapWindow(w: *Writer, window: u32) EncodeError!void {
+        return windowRequest(w, 10, window);
+    }
+
     /// `GetGeometry`.
     pub fn getGeometry(w: *Writer, drawable: u32) EncodeError!void {
         return windowRequest(w, 14, drawable);
@@ -802,6 +807,11 @@ pub const Conn = struct {
     /// Queues `MapWindow`.
     pub fn mapWindow(self: *Conn, window: u32) Error!void {
         _ = try self.request(req.mapWindow, .{window});
+    }
+
+    /// Queues `UnmapWindow`.
+    pub fn unmapWindow(self: *Conn, window: u32) Error!void {
+        _ = try self.request(req.unmapWindow, .{window});
     }
 
     /// Queues `ConfigureWindow`.
