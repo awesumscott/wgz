@@ -546,6 +546,7 @@ test "msaa: a 1x pipeline against 4x attachments is a captured validation error 
     _ = h.device.poll(true);
     h.instance.processEvents();
     try std.testing.expect(h.error_count > 0);
+    try std.testing.expectEqual(gpu.ErrorType.validation, h.last_error_type);
 }
 
 // ---------------------------------------------------------------- depth / stencil
