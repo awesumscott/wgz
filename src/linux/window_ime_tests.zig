@@ -276,6 +276,63 @@ test "window ime: a daemon that hangs is dropped after the timeout, and typing c
     try T.expectEqualSlices(u21, &.{'c'}, f.texts(&buf));
 }
 
+test "window ime: a child of a foreign window learns the deadline of a hung daemon, and pump types the key once it has passed" {
+    var env = try ime_tests.EnvGuard.isolate();
+    defer env.restore();
+    const daemon = try fake.Fake.start(T.allocator, .{ .flavor = .fcitx });
+    defer daemon.stop();
+    env.use(daemon);
+    const rig = try xtest_rig.Rig.start(.{});
+    defer rig.stop();
+    const parent = try rig.poke.allocId();
+    try rig.poke.createWindow(.{ .id = parent, .parent = rig.poke.setup.root, .width = 200, .height = 100 });
+    try rig.poke.mapWindow(parent);
+    try rig.poke.sync();
+    const child = try win.ChildWindow.create(T.allocator, .{ .x11 = .{ .display = rig.srv.display(), .window = parent } }, .{ .width = 200, .height = 100, .keyboard = true });
+    defer child.destroy();
+    try rig.setFocus(child.window);
+    try T.expectEqual(@as(?u32, null), child.imeTimeoutMs());
+    child.setTextInput(true, caret);
+    var pfd = [_]std.os.linux.pollfd{.{ .fd = child.fd(), .events = std.os.linux.POLL.IN }};
+    var tries: usize = 0;
+    while (!child.has_focus or child.imeFd() < 0) : (tries += 1) {
+        if (tries > 200) return error.Timeout;
+        _ = std.os.linux.poll(&pfd, 1, 10);
+        try T.expect(child.pump());
+    }
+    while (child.input.pop()) |_| {}
+    daemon.setDefault(.{ .hang = true });
+    try rig.fakeKeyOf(.a, true);
+    try rig.fakeKeyOf(.a, false);
+    // The key waits for the daemon, and the host is told how long it may block.
+    var due: ?u32 = null;
+    tries = 0;
+    while (due == null) : (tries += 1) {
+        if (tries > 200) return error.Timeout;
+        _ = std.os.linux.poll(&pfd, 1, 10);
+        try T.expect(child.pump());
+        due = child.imeTimeoutMs();
+    }
+    try T.expect(due.? <= ime.timeout_ms);
+    // A host that polls both sockets for that long and pumps gets the text, with no X event to wake it.
+    const end = dbus.nowMs() + due.? + 3000;
+    var got = false;
+    while (!got and dbus.nowMs() < end) {
+        var fds = [_]std.os.linux.pollfd{
+            .{ .fd = child.fd(), .events = std.os.linux.POLL.IN },
+            .{ .fd = child.imeFd(), .events = std.os.linux.POLL.IN },
+        };
+        const wait: u32 = child.imeTimeoutMs() orelse 3000;
+        _ = std.os.linux.poll(&fds, 2, @intCast(wait));
+        try T.expect(child.pump());
+        while (child.input.pop()) |ev| if (ev == .text and ev.text == 'a') {
+            got = true;
+        };
+    }
+    try T.expect(got);
+    try T.expectEqual(@as(?u32, null), child.imeTimeoutMs());
+}
+
 test "window ime: with no daemon the keymap path types, as without IME support" {
     var f = try F.start(.{});
     defer f.stop();

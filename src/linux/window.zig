@@ -355,6 +355,13 @@ pub const ChildWindow = struct {
         return self.ime.fd();
     }
 
+    /// For a child of a foreign window: how many milliseconds the host may block in `poll` (on `fd` and `imeFd`) before it must
+    /// call `pump`: the time left until the input method daemon is due to have answered the oldest key, whose text `pump` then
+    /// types without it. Null when no key waits. Ask again after each `pump`.
+    pub fn imeTimeoutMs(self: *const ChildWindow) ?u32 {
+        return self.ime.timeoutMs();
+    }
+
     /// Turns the typing of `text` events on or off, and says where the caret is, in physical pixels from the window's origin
     /// (the IME's candidate window goes there). Safe from any thread. The gate is effective at once: the next key press on the
     /// window thread sees it. The IME part (connecting to the daemon, its focus and the caret rectangle in root coordinates) is

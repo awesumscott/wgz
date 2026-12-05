@@ -165,14 +165,6 @@ Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled in prism 
 </details>
 
 
-- [s] `01M8XF566` Linux window X6: IME over D-Bus in Zig (fcitx5 InputContext1 and ibus), keys offered to the daemon first, commits as text, caret rect, timeout fallback #linux #x11 #ime (docs/design/linux-window.md)
-
-  <details><summary>Design: docs/design/linux-window.md, slice X6. Not XIM: ibus's XIM…</summary>
-
-  Design: docs/design/linux-window.md, slice X6. Not XIM: ibus's XIM server commits COMPOUND_TEXT in legacy CJK charsets. Tested against a fake daemon in Zig on a private socket; real fcitx5 and ibus are hands-on.
-
-  </details>
-
 - [ ] `01M8XF56Q` Linux window W1: Wayland transport (libwayland-client dlopened, interfaces in Zig), a fake compositor for tests, xdg top-level, Vulkan surface, fractional scale, Backend.auto #linux #wayland (docs/design/linux-window.md)
 
   <details><summary>Design: docs/design/linux-window.md, slice W1. First step: confirm on…</summary>
