@@ -258,6 +258,26 @@ pub fn storageAllowed(s: *const Spec, bgra8_storage: bool) bool {
     };
 }
 
+/// The storage accesses a storage format allows (WebGPU's "Plain color formats" table, without `texture-formats-tier2`, which the
+/// port never reports; wgpu's `STORAGE_READ_WRITE` and `STORAGE_WRITE_ONLY` flags).
+pub const StorageAccess = enum {
+    /// Read-only, write-only and read-write: `r32float`, `r32uint` and `r32sint`.
+    all,
+    /// Read-only and write-only: the other core storage formats.
+    read_or_write,
+    /// Write-only: `bgra8unorm` with `bgra8unorm-storage`.
+    write_only,
+};
+
+/// The accesses a storage binding of `s` allows (only meaningful when `storageAllowed`).
+pub fn storageAccess(s: *const Spec) StorageAccess {
+    return switch (s.format) {
+        c.WGPUTextureFormat_R32Float, c.WGPUTextureFormat_R32Uint, c.WGPUTextureFormat_R32Sint => .all,
+        c.WGPUTextureFormat_BGRA8Unorm => .write_only,
+        else => .read_or_write,
+    };
+}
+
 /// The three 32-bit float color formats the `float32-filterable` and `float32-blendable` features are about.
 const float32_formats = [_]c.WGPUTextureFormat{ c.WGPUTextureFormat_R32Float, c.WGPUTextureFormat_RG32Float, c.WGPUTextureFormat_RGBA32Float };
 

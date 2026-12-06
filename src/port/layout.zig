@@ -198,6 +198,11 @@ pub fn storageFormatProblem(entries: []const Entry, features: adapter_mod.Featur
         if (e.kind != .storage_texture) continue;
         const spec = format.spec(e.kind.storage_texture.format) orelse return .print("binding {d} has the storage texture format {d}, which the port does not know", .{ e.binding, e.kind.storage_texture.format });
         if (!format.storageAllowed(spec, features.contains(.bgra8_unorm_storage))) return .print("binding {d} is a {s} storage texture, which this device cannot use as one", .{ e.binding, spec.name });
+        switch (format.storageAccess(spec)) {
+            .all => {},
+            .read_or_write => if (e.kind.storage_texture.access == c.WGPUStorageTextureAccess_ReadWrite) return .print("binding {d} is a {s} storage texture, which allows no read-write access", .{ e.binding, spec.name }),
+            .write_only => if (e.kind.storage_texture.access != c.WGPUStorageTextureAccess_WriteOnly) return .print("binding {d} is a {s} storage texture, which allows only write-only access", .{ e.binding, spec.name }),
+        }
     }
     return null;
 }
@@ -723,6 +728,32 @@ test "a storage texture layout entry needs a format that can be a storage bindin
     try testing.expect(storageFormatProblem(&.{entry(c.WGPUTextureFormat_BGRA8Unorm)}, none) != null);
     try testing.expect(storageFormatProblem(&.{entry(c.WGPUTextureFormat_BGRA8Unorm)}, adapter_mod.FeatureSet.initOne(.bgra8_unorm_storage)) == null);
     try testing.expect(std.mem.indexOf(u8, storageFormatProblem(&.{entry(c.WGPUTextureFormat_Undefined)}, none).?.text(), "does not know") != null);
+}
+
+test "a storage texture's access must be one its format allows: read-write only r32, bgra8unorm write-only" {
+    if (!errors.validation) return;
+    const entry = struct {
+        fn of(fmt: c.WGPUTextureFormat, access: c.WGPUStorageTextureAccess) Entry {
+            return .{ .binding = 2, .visibility = compute_stage, .kind = .{ .storage_texture = .{ .access = access, .format = fmt, .dimension = c.WGPUTextureViewDimension_2D } } };
+        }
+    }.of;
+    const none = adapter_mod.FeatureSet.empty;
+    const bgra = adapter_mod.FeatureSet.initOne(.bgra8_unorm_storage);
+    const ro = c.WGPUStorageTextureAccess_ReadOnly;
+    const wo = c.WGPUStorageTextureAccess_WriteOnly;
+    const rw = c.WGPUStorageTextureAccess_ReadWrite;
+    for ([_]c.WGPUTextureFormat{ c.WGPUTextureFormat_R32Float, c.WGPUTextureFormat_R32Uint, c.WGPUTextureFormat_R32Sint }) |f| {
+        for ([_]c.WGPUStorageTextureAccess{ ro, wo, rw }) |a| try testing.expect(storageFormatProblem(&.{entry(f, a)}, none) == null);
+    }
+    for ([_]c.WGPUTextureFormat{ c.WGPUTextureFormat_RGBA8Unorm, c.WGPUTextureFormat_RGBA8Uint, c.WGPUTextureFormat_RG32Float, c.WGPUTextureFormat_RGBA16Float, c.WGPUTextureFormat_RGBA32Float }) |f| {
+        try testing.expect(storageFormatProblem(&.{entry(f, ro)}, none) == null);
+        try testing.expect(storageFormatProblem(&.{entry(f, wo)}, none) == null);
+        try testing.expect(storageFormatProblem(&.{entry(f, rw)}, none) != null);
+    }
+    try testing.expectEqualStrings("binding 2 is a rgba8unorm storage texture, which allows no read-write access", storageFormatProblem(&.{entry(c.WGPUTextureFormat_RGBA8Unorm, rw)}, none).?.text());
+    try testing.expect(storageFormatProblem(&.{entry(c.WGPUTextureFormat_BGRA8Unorm, wo)}, bgra) == null);
+    try testing.expectEqualStrings("binding 2 is a bgra8unorm storage texture, which allows only write-only access", storageFormatProblem(&.{entry(c.WGPUTextureFormat_BGRA8Unorm, ro)}, bgra).?.text());
+    try testing.expect(storageFormatProblem(&.{entry(c.WGPUTextureFormat_BGRA8Unorm, rw)}, bgra) != null);
 }
 
 test "a pipeline layout sums the stage counts of its groups and has at most maxBindGroups groups" {
