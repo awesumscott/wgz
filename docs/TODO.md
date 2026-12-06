@@ -50,7 +50,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M6SABBV` (seq 8) First milestone: zig build test passes with the port selected, and the core acid scene matches wgpu-native on lavapipe (docs/design/zig-webgpu-port.md#First milestone)
+- [s] `01M6SABBV` (seq 8) First milestone: zig build test passes with the port selected, and the core acid scene matches wgpu-native on lavapipe (docs/design/zig-webgpu-port.md#First milestone)
 
   <details><summary>Done when the port's skip list for zig build test is empty apart from…</summary>
 
@@ -84,7 +84,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M6SABMC` (seq 11) Measure ReleaseSmall Win32 demo size on the port against wgpu-native, and record it in the design doc (docs/design/zig-webgpu-port.md#Why)
+- [s] `01M6SABMC` (seq 11) Measure ReleaseSmall Win32 demo size on the port against wgpu-native, and record it in the design doc (docs/design/zig-webgpu-port.md#Why)
 
   <details><summary>The size claim is the port's main shipping argument; measure it once…</summary>
 
