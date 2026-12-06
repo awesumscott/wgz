@@ -1154,6 +1154,46 @@ test "every allocation failure while connecting with an authority file is OutOfM
     try T.expect(index > 2);
 }
 
+/// Accepts one connection, answers the setup request with `reply` (when the client got as far as sending it) and holds until `done`.
+fn serveReplyOnce(f: *Fake, reply: []const u8, done: *std.atomic.Value(bool)) void {
+    const rc = linux.accept(f.fd, null, null);
+    if (linux.errno(rc) != .SUCCESS) return;
+    const conn: i32 = @intCast(rc);
+    defer _ = linux.close(conn);
+    var buf: [256]u8 = undefined;
+    const n = linux.read(conn, &buf, buf.len);
+    if (linux.errno(n) == .SUCCESS and n > 0) _ = linux.sendto(conn, reply.ptr, reply.len, linux.MSG.NOSIGNAL, null, 0);
+    while (!done.load(.acquire)) std.Io.sleep(T.io, .fromMilliseconds(5), .awake) catch {};
+}
+
+test "every allocation failure while a generic event is read is OutOfMemory, and nothing leaks" {
+    const setup = try setupReply(T.allocator, &.{.{ .root = 0x100, .root_visual = 0x20, .depth = 24, .width = 100, .height = 50, .depths = &.{} }});
+    defer T.allocator.free(setup);
+    var event: [32]u8 = @splat(0);
+    event[0] = 35; // a generic event with no extra words
+    event[1] = 130;
+    const reply = try std.mem.concat(T.allocator, u8, &.{ setup, &event });
+    defer T.allocator.free(reply);
+    var index: usize = 0;
+    while (true) : (index += 1) {
+        var f = try Fake.start();
+        defer f.stop();
+        var done = std.atomic.Value(bool).init(false);
+        const t = try std.Thread.spawn(.{}, serveReplyOnce, .{ &f, reply, &done });
+        var failing = T.FailingAllocator.init(T.allocator, .{ .fail_index = index });
+        if (x11.Conn.connect(failing.allocator(), fakeOptions(&f))) |conn| {
+            var c = conn;
+            c.poll() catch |e| try T.expectEqual(error.OutOfMemory, e);
+            c.deinit();
+        } else |e| try T.expectEqual(error.OutOfMemory, e);
+        done.store(true, .release);
+        _ = linux.shutdown(f.fd, 2); // frees the server if the client never came
+        t.join();
+        if (!failing.has_induced_failure) break;
+    }
+    try T.expect(index > 2);
+}
+
 // ---------------------------------------------------------------- the Xvfb helper's own failures
 
 fn withXvfbEnv(value: [*:0]const u8, comptime body: fn () anyerror!void) !void {

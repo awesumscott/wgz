@@ -480,18 +480,16 @@ pub const Conn = struct {
         // Every caller leaves room: `readAvailable` stops at a full buffer, and `next` has taken or refused (`TooLarge`) what
         // would fill it before `fill` reads.
         std.debug.assert(self.rx_len < self.rx.len);
-        while (true) {
-            const rc = linux.recvfrom(self.fd, self.rx[self.rx_len..].ptr, self.rx.len - self.rx_len, linux.MSG.DONTWAIT, null, null);
-            switch (linux.errno(rc)) {
-                .SUCCESS => {
-                    if (rc == 0) return error.ConnectionClosed;
-                    self.rx_len += rc;
-                    return true;
-                },
-                .INTR => {},
-                .AGAIN => return false,
-                else => return error.ConnectionClosed,
-            }
+        const rc = linux.recvfrom(self.fd, self.rx[self.rx_len..].ptr, self.rx.len - self.rx_len, linux.MSG.DONTWAIT, null, null);
+        switch (linux.errno(rc)) {
+            .SUCCESS => {
+                if (rc == 0) return error.ConnectionClosed;
+                self.rx_len += rc;
+                return true;
+            },
+            // A non-blocking read never sleeps, so a signal does not break it; were it to, the caller polls again.
+            .INTR, .AGAIN => return false,
+            else => return error.ConnectionClosed,
         }
     }
 

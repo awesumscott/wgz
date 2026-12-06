@@ -49,8 +49,9 @@ pub const Env = struct {
     home: ?[]const u8 = null,
     /// `DISPLAY`, which names ibus's address file.
     display: ?[]const u8 = null,
-    /// The machine id that names ibus's address file; null reads it from the system.
+    /// The machine id that names ibus's address file; null reads it from the first of `machine_id_files` that exists.
     machine_id: ?[]const u8 = null,
+    machine_id_files: []const []const u8 = &.{ "/var/lib/dbus/machine-id", "/etc/machine-id" },
 
     /// The process's environment.
     pub fn fromProcess() Env {
@@ -103,7 +104,7 @@ pub fn findIbus(alloc: std.mem.Allocator, env: Env) std.mem.Allocator.Error!?[]u
     var id_owned: ?[]u8 = null;
     defer if (id_owned) |b| alloc.free(b);
     const id = env.machine_id orelse blk: {
-        for ([_][]const u8{ "/var/lib/dbus/machine-id", "/etc/machine-id" }) |p| {
+        for (env.machine_id_files) |p| {
             if (x11.readFile(alloc, p) catch null) |b| {
                 id_owned = b;
                 break :blk std.mem.trim(u8, b, " \r\n\t");

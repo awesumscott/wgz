@@ -417,6 +417,23 @@ test "ime: ibus is found by IBUS_ADDRESS, else by the file under the config dire
     try T.expectEqual(@as(?[]u8, null), try ime.findIbus(T.allocator, .{ .xdg_config = &@as([600]u8, @splat('x')), .display = ":5", .machine_id = "mid" })); // path too long
 }
 
+test "ime: the machine id comes from the first file that can be read, and ibus is not found without one" {
+    var tmp = T.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(T.io, "ibus/bus");
+    try tmp.dir.writeFile(T.io, .{ .sub_path = "ibus/bus/fileid-unix-5", .data = "IBUS_ADDRESS=unix:path=/by/file\n" });
+    try tmp.dir.writeFile(T.io, .{ .sub_path = "machine-id", .data = "fileid\n" });
+    var cfg_buf: [128]u8 = undefined;
+    const cfg = try std.fmt.bufPrint(&cfg_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    var id_buf: [160]u8 = undefined;
+    const id_file = try std.fmt.bufPrint(&id_buf, "{s}/machine-id", .{cfg});
+
+    const found = (try ime.findIbus(T.allocator, .{ .xdg_config = cfg, .display = ":5", .machine_id_files = &.{ "no/such/machine-id", id_file } })).?;
+    defer T.allocator.free(found);
+    try T.expectEqualStrings("unix:path=/by/file", found);
+    try T.expectEqual(@as(?[]u8, null), try ime.findIbus(T.allocator, .{ .xdg_config = cfg, .display = ":5", .machine_id_files = &.{ "no/such/machine-id", "none/either" } }));
+}
+
 // ---------------------------------------------------------------- the IME state
 
 const Ev = union(enum) {
