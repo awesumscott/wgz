@@ -219,7 +219,7 @@ pub fn verdictOf(result: vk.Error!vc.VkResult) Verdict {
         error.SurfaceLost => .surface_lost,
         error.DeviceLost => .device_lost,
         error.OutOfHostMemory, error.OutOfDeviceMemory => .out_of_memory,
-        error.Unknown => .unknown,
+        error.PoolFull, error.Unknown => .unknown, // acquire and present answer no pool error
     };
     return if (code == vc.VK_SUBOPTIMAL_KHR) .suboptimal else .success;
 }

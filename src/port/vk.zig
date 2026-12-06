@@ -67,7 +67,7 @@ pub const PFN_vkCreateXcbSurfaceKHR = ?*const fn (c.VkInstance, *const XcbSurfac
 // ---------------------------------------------------------------- results
 
 /// Every way a Vulkan call the port makes can fail.
-pub const Error = error{ OutOfHostMemory, OutOfDeviceMemory, DeviceLost, SurfaceLost, OutOfDate, Timeout, NotReady, Unknown };
+pub const Error = error{ OutOfHostMemory, OutOfDeviceMemory, DeviceLost, SurfaceLost, OutOfDate, Timeout, NotReady, PoolFull, Unknown };
 
 /// Maps a `VkResult` to success (`SUCCESS` and the other non-error codes, such as `INCOMPLETE` and `SUBOPTIMAL_KHR`) or an `Error`.
 pub fn check(r: c.VkResult) Error!void {
@@ -79,6 +79,8 @@ pub fn check(r: c.VkResult) Error!void {
         c.VK_ERROR_DEVICE_LOST => error.DeviceLost,
         c.VK_ERROR_SURFACE_LOST_KHR => error.SurfaceLost,
         c.VK_ERROR_OUT_OF_DATE_KHR => error.OutOfDate,
+        // A descriptor pool that cannot give a set (it may say so whatever room it has left when it frees sets).
+        c.VK_ERROR_FRAGMENTED_POOL, c.VK_ERROR_OUT_OF_POOL_MEMORY => error.PoolFull,
         else => if (r < 0) error.Unknown else {},
     };
 }
@@ -462,6 +464,8 @@ test "check maps error codes and passes the non-error ones" {
     try std.testing.expectError(error.DeviceLost, check(c.VK_ERROR_DEVICE_LOST));
     try std.testing.expectError(error.SurfaceLost, check(c.VK_ERROR_SURFACE_LOST_KHR));
     try std.testing.expectError(error.OutOfDate, check(c.VK_ERROR_OUT_OF_DATE_KHR));
+    try std.testing.expectError(error.PoolFull, check(c.VK_ERROR_FRAGMENTED_POOL));
+    try std.testing.expectError(error.PoolFull, check(c.VK_ERROR_OUT_OF_POOL_MEMORY));
     try std.testing.expectError(error.Unknown, check(c.VK_ERROR_INITIALIZATION_FAILED));
     try std.testing.expectError(error.Unknown, check(c.VK_ERROR_UNKNOWN));
 }

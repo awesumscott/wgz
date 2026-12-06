@@ -73,6 +73,9 @@ pub const Config = struct {
     on_draw: ?*const fn (info: *const Draw) void = null,
     /// How many ticks the fake's clock advances for each timestamp written (the first one reads this value).
     timestamp_step: u64 = 1000,
+    /// Answers the `vkAllocateDescriptorSets` calls with these indices (counted from the last `reset`) with `FRAGMENTED_POOL`,
+    /// which a driver may give for a pool created with `FREE_DESCRIPTOR_SET` whatever room it has left.
+    fragment_set_allocs: []const u32 = &.{},
 };
 
 /// A draw as the fake GPU runs it, with everything that is bound when it does.
@@ -350,6 +353,8 @@ pub const Seen = struct {
     pipeline_creates: u32 = 0,
     descriptor_pool_creates: u32 = 0,
     set_allocs: u32 = 0,
+    /// Calls of `vkAllocateDescriptorSets`, failed ones included.
+    set_alloc_calls: u32 = 0,
     set_frees: u32 = 0,
     descriptor_writes: u32 = 0,
     /// Of those, the ones that wrote a sampled or storage image, and how many image descriptors draws and dispatches read.
@@ -1348,6 +1353,9 @@ const impl = struct {
     pub fn vkAllocateDescriptorSets(_: vc.VkDevice, info: [*c]const vc.VkDescriptorSetAllocateInfo, out: [*c]vc.VkDescriptorSet) callconv(.c) vc.VkResult {
         if (failNow()) return config.fail_result;
         if (bad(info.*.descriptorSetCount != 1, @src())) return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
+        const call_index = seen.set_alloc_calls;
+        seen.set_alloc_calls += 1;
+        if (std.mem.indexOfScalar(u32, config.fragment_set_allocs, call_index) != null) return vc.VK_ERROR_FRAGMENTED_POOL;
         const pi = (@intFromPtr(info.*.descriptorPool) - desc_pool_tag) / 8;
         const pool = &desc_pools[pi];
         const li = (@intFromPtr(info.*.pSetLayouts[0]) - set_layout_tag) / 8;

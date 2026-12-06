@@ -42,10 +42,12 @@ pub const Pool = struct {
     handle: vc.VkDescriptorPool,
     sets: u32,
     left: Counts,
+    /// Set when Vulkan refused a set the counts had room for (`FRAGMENTED_POOL`); cleared when a set comes back.
+    refused: bool = false,
 
     /// Whether one more set of `need` descriptors fits.
     pub fn fits(self: *const Pool, need: Counts) bool {
-        if (self.sets == 0) return false;
+        if (self.sets == 0 or self.refused) return false;
         for (self.left, need) |have, want| if (have < want) return false;
         return true;
     }
@@ -85,6 +87,7 @@ pub const Pools = struct {
     pub fn give(self: *Pools, index: usize, need: Counts) void {
         const p = &self.list.items[index];
         p.sets += 1;
+        p.refused = false;
         for (&p.left, need) |*have, n| have.* += n;
     }
 
@@ -119,20 +122,30 @@ fn addPoolLocked(dev: *Device, need: Counts) vk.Error!usize {
     return pools.list.items.len - 1;
 }
 
-/// A descriptor set of `l`, from a pool with room (a new one if need be). Caller holds the device mutex.
+/// A descriptor set of `l`, from a pool with room (a new one if need be). A pool with `FREE_DESCRIPTOR_SET` may refuse a set its
+/// counts have room for (`FRAGMENTED_POOL`); it is then passed over until a set comes back to it, and a new pool is asked. Caller
+/// holds the device mutex.
 pub fn allocateSetLocked(dev: *Device, l: *const BindGroupLayout) vk.Error!Allocated {
     const need = l.counts();
-    const index = dev.pools.find(need) orelse try addPoolLocked(dev, need);
-    const info: vc.VkDescriptorSetAllocateInfo = .{
-        .sType = vc.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-        .descriptorPool = dev.pools.list.items[index].handle,
-        .descriptorSetCount = 1,
-        .pSetLayouts = &l.handle,
-    };
-    var set: vc.VkDescriptorSet = null;
-    try vk.call(dev.fns.vkAllocateDescriptorSets, .{ dev.handle, &info, &set });
-    dev.pools.take(index, need);
-    return .{ .set = set, .pool = index };
+    while (true) {
+        const found = dev.pools.find(need);
+        const index = found orelse try addPoolLocked(dev, need);
+        const info: vc.VkDescriptorSetAllocateInfo = .{
+            .sType = vc.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            .descriptorPool = dev.pools.list.items[index].handle,
+            .descriptorSetCount = 1,
+            .pSetLayouts = &l.handle,
+        };
+        var set: vc.VkDescriptorSet = null;
+        vk.call(dev.fns.vkAllocateDescriptorSets, .{ dev.handle, &info, &set }) catch |e| {
+            // A new pool that refuses its first set will refuse it again: that is a failure, not a pool to pass over.
+            if (e != error.PoolFull or found == null) return e;
+            dev.pools.list.items[index].refused = true;
+            continue;
+        };
+        dev.pools.take(index, need);
+        return .{ .set = set, .pool = index };
+    }
 }
 
 /// Returns a set to its pool. Caller holds the device mutex, and nothing uses the set any more.

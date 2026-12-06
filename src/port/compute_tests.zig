@@ -690,6 +690,29 @@ test "descriptor pools grow when full, sets go back to the pool they came from, 
     try rig.deinit(); // expectNothingLive: no pool is left
 }
 
+test "a pool that answers FRAGMENTED_POOL despite its room is passed over for a new one, and the group is made" {
+    var rig: Rig = undefined;
+    try rig.init(.{ .fragment_set_allocs = &.{ 1, 3 } });
+    const bgl = bglOf(&rig, &.{bglEntry(0, compute, c.WGPUBufferBindingType_Storage)});
+    const buf = rig.buffer(storage_usage, 64);
+    var groups: [3]c.WGPUBindGroup = undefined;
+    for (&groups) |*g| g.* = groupOf(&rig, bgl, &.{bufEntry(0, buf, 0, whole)});
+    try t.expectEqual(@as(usize, 0), rig.errorCount());
+    try t.expectEqual(@as(u32, 3), fake.seen.set_allocs);
+    try t.expectEqual(@as(u32, 5), fake.seen.set_alloc_calls);
+    // each refusal adds a pool, and a pool that refused is not asked again while it holds what it holds
+    try t.expectEqual(@as(u32, 3), fake.seen.descriptor_pool_creates);
+    for (groups) |g| port.wgpuBindGroupRelease(g);
+    // once its sets are back it takes sets again
+    const again = groupOf(&rig, bgl, &.{bufEntry(0, buf, 0, whole)});
+    try t.expectEqual(@as(usize, 0), rig.errorCount());
+    try t.expectEqual(@as(u32, 3), fake.seen.descriptor_pool_creates);
+    port.wgpuBindGroupRelease(again);
+    port.wgpuBufferRelease(buf);
+    port.wgpuBindGroupLayoutRelease(bgl);
+    try rig.deinit();
+}
+
 test "a layout with many descriptors is one set written once per binding, and the empty layout takes a set too" {
     var rig: Rig = undefined;
     try rig.init(.{});
