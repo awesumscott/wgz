@@ -454,8 +454,12 @@ pub fn reset(c: Config) void {
     dead = false;
     for (&cmds) |*cmd| {
         cmd.ops.deinit(std.heap.page_allocator);
+        cmd.refs.deinit(std.heap.page_allocator);
         cmd.* = .{};
     }
+    for (&bufs) |*b| b.segs.deinit(std.heap.page_allocator);
+    for (&imgs) |*im| freeHazards(im);
+    gens = @splat(@splat(0));
     for (&mems) |*m| {
         if (m.used) std.heap.page_allocator.free(m.data);
         m.* = .{};
@@ -843,7 +847,7 @@ const impl = struct {
         } else return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
         if (info.*.size == 0) violate(@src());
         bufs[i] = .{ .used = true, .size = info.*.size, .usage = info.*.usage };
-        out.* = handle(vc.VkBuffer, buffer_tag + i * 8);
+        out.* = mkHandle(vc.VkBuffer, .buffer, buffer_tag, i);
         seen.live_buffers += 1;
         seen.buffer_creates += 1;
         seen.last_buffer_size = info.*.size;
@@ -855,7 +859,9 @@ const impl = struct {
         const b = &bufs[bufferIndex(buffer)];
         std.debug.assert(b.used);
         if (busy(b.*)) violate(@src());
+        b.segs.deinit(std.heap.page_allocator);
         b.* = .{};
+        retire(.buffer, bufferIndex(buffer));
         seen.live_buffers -= 1;
     }
 
@@ -905,6 +911,7 @@ const impl = struct {
         for (&cmds) |*cmd| {
             if (cmd.used and cmd.pool != index) continue;
             cmd.ops.deinit(std.heap.page_allocator);
+            cmd.refs.deinit(std.heap.page_allocator);
             cmd.* = .{};
         }
     }
@@ -927,6 +934,7 @@ const impl = struct {
         const slot = &cmds[cmdIndex(cmd)];
         if (slot.inflight and !dead) violate(@src());
         slot.ops.clearRetainingCapacity();
+        slot.refs.clearRetainingCapacity();
         slot.state = .initial;
         return vc.VK_SUCCESS;
     }
@@ -950,13 +958,13 @@ const impl = struct {
     pub fn vkCmdCopyBuffer(cmd: vc.VkCommandBuffer, src: vc.VkBuffer, dst: vc.VkBuffer, count: u32, regions: [*c]const vc.VkBufferCopy) callconv(.c) void {
         const slot = &cmds[cmdIndex(cmd)];
         if (slot.state != .recording) violate(@src());
-        for (regions[0..count]) |r| slot.ops.append(std.heap.page_allocator, .{ .copy = .{ .src = bufferIndex(src), .dst = bufferIndex(dst), .src_offset = r.srcOffset, .dst_offset = r.dstOffset, .size = r.size } }) catch @panic("fake: out of memory");
+        for (regions[0..count]) |r| slot.ops.append(std.heap.page_allocator, .{ .copy = .{ .src = slot.buf(src), .dst = slot.buf(dst), .src_offset = r.srcOffset, .dst_offset = r.dstOffset, .size = r.size } }) catch @panic("fake: out of memory");
     }
 
     pub fn vkCmdFillBuffer(cmd: vc.VkCommandBuffer, dst: vc.VkBuffer, offset: vc.VkDeviceSize, size: vc.VkDeviceSize, value: u32) callconv(.c) void {
         const slot = &cmds[cmdIndex(cmd)];
         if (slot.state != .recording) violate(@src());
-        slot.ops.append(std.heap.page_allocator, .{ .fill = .{ .dst = bufferIndex(dst), .offset = offset, .size = size, .value = value } }) catch @panic("fake: out of memory");
+        slot.ops.append(std.heap.page_allocator, .{ .fill = .{ .dst = slot.buf(dst), .offset = offset, .size = size, .value = value } }) catch @panic("fake: out of memory");
     }
 
     pub fn vkCmdPipelineBarrier2(cmd: vc.VkCommandBuffer, info: [*c]const vc.VkDependencyInfo) callconv(.c) void {
@@ -965,12 +973,20 @@ const impl = struct {
         var op: Op = .{ .barrier = .{ .count = info.*.memoryBarrierCount, .first = .{ .sType = vc.VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 } } };
         if (info.*.memoryBarrierCount != 0) {
             op.barrier.first = info.*.pMemoryBarriers[0];
-            for (info.*.pMemoryBarriers[0..info.*.memoryBarrierCount]) |mb| op.barrier.mem_src_access |= mb.srcAccessMask;
+            if (info.*.memoryBarrierCount > op.barrier.mems.len) @panic("fake: too many memory barriers in one call");
+            for (info.*.pMemoryBarriers[0..info.*.memoryBarrierCount], op.barrier.mems[0..info.*.memoryBarrierCount]) |mb, *out| out.* = .{ .src_stage = mb.srcStageMask, .src_access = mb.srcAccessMask, .dst_stage = mb.dstStageMask, .dst_access = mb.dstAccessMask };
+        }
+        if (info.*.bufferMemoryBarrierCount != 0) {
+            for (info.*.pBufferMemoryBarriers[0..info.*.bufferMemoryBarrierCount]) |bb| {
+                if (op.barrier.buf_count == op.barrier.bufs.len) @panic("fake: too many buffer barriers in one call");
+                op.barrier.bufs[op.barrier.buf_count] = .{ .buf = slot.buf(bb.buffer), .offset = bb.offset, .size = bb.size, .scope = .{ .src_stage = bb.srcStageMask, .src_access = bb.srcAccessMask, .dst_stage = bb.dstStageMask, .dst_access = bb.dstAccessMask } };
+                op.barrier.buf_count += 1;
+            }
         }
         if (info.*.imageMemoryBarrierCount != 0) {
             for (info.*.pImageMemoryBarriers[0..info.*.imageMemoryBarrierCount]) |ib| {
                 if (op.barrier.image_count == op.barrier.images.len) @panic("fake: too many image barriers in one call");
-                op.barrier.images[op.barrier.image_count] = .{ .img = imageIndex(ib.image), .old = ib.oldLayout, .new = ib.newLayout, .aspect = ib.subresourceRange.aspectMask, .src_stage = ib.srcStageMask, .dst_stage = ib.dstStageMask, .src_access = ib.srcAccessMask, .dst_access = ib.dstAccessMask, .whole = ib.subresourceRange.levelCount == vc.VK_REMAINING_MIP_LEVELS and ib.subresourceRange.layerCount == vc.VK_REMAINING_ARRAY_LAYERS and ib.subresourceRange.baseMipLevel == 0 and ib.subresourceRange.baseArrayLayer == 0 };
+                op.barrier.images[op.barrier.image_count] = .{ .img = slot.img(ib.image), .old = ib.oldLayout, .new = ib.newLayout, .aspect = ib.subresourceRange.aspectMask, .src_stage = ib.srcStageMask, .dst_stage = ib.dstStageMask, .src_access = ib.srcAccessMask, .dst_access = ib.dstAccessMask, .whole = ib.subresourceRange.levelCount == vc.VK_REMAINING_MIP_LEVELS and ib.subresourceRange.layerCount == vc.VK_REMAINING_ARRAY_LAYERS and ib.subresourceRange.baseMipLevel == 0 and ib.subresourceRange.baseArrayLayer == 0, .base_mip = ib.subresourceRange.baseMipLevel, .levels = ib.subresourceRange.levelCount, .base_layer = ib.subresourceRange.baseArrayLayer, .layers = ib.subresourceRange.layerCount };
                 op.barrier.image_count += 1;
             }
         }
@@ -1010,8 +1026,9 @@ const impl = struct {
         if (ci.initialLayout != vc.VK_IMAGE_LAYOUT_UNDEFINED or ci.tiling != vc.VK_IMAGE_TILING_OPTIMAL) violate(@src());
         if (three_d and ci.arrayLayers != 1) violate(@src());
         im.bytes = imageBytesTotal(im);
+        allocHazards(&im);
         imgs[i] = im;
-        out.* = handle(vc.VkImage, image_tag + i * 8);
+        out.* = mkHandle(vc.VkImage, .image, image_tag, i);
         seen.live_images += 1;
         seen.image_creates += 1;
         seen.last_image_format = ci.format;
@@ -1029,7 +1046,9 @@ const impl = struct {
         const im = &imgs[imageIndex(image)];
         std.debug.assert(im.used);
         if (imageBusy(im.*) or im.swap) violate(@src()); // a swapchain's images go with the swapchain
+        freeHazards(im);
         im.* = .{};
+        retire(.image, imageIndex(image));
         seen.live_images -= 1;
     }
 
@@ -1081,7 +1100,7 @@ const impl = struct {
         _ = bad(r.aspectMask == 0 or r.aspectMask & ~formatAspects(im.format) != 0, @src());
         _ = bad(im.samples != 1 and ci.viewType != vc.VK_IMAGE_VIEW_TYPE_2D, @src());
         views[i] = .{ .used = true, .image = image, .format = ci.format, .base_mip = r.baseMipLevel, .mips = mips, .base_layer = r.baseArrayLayer, .layers = layers, .aspect = r.aspectMask };
-        out.* = handle(vc.VkImageView, view_tag + i * 8);
+        out.* = mkHandle(vc.VkImageView, .view, view_tag, i);
         seen.live_views += 1;
         seen.view_creates += 1;
         seen.last_view_type = ci.viewType;
@@ -1094,6 +1113,7 @@ const impl = struct {
         std.debug.assert(v.used);
         if (v.inflight > executed_through and !dead) violate(@src());
         v.* = .{};
+        retire(.view, viewIndex(view));
         seen.live_views -= 1;
     }
 
@@ -1101,32 +1121,32 @@ const impl = struct {
         const slot = &cmds[cmdIndex(cmd)];
         if (slot.state != .recording) violate(@src());
         for (regions[0..count]) |r| noteCopy(r);
-        for (regions[0..count]) |r| slot.ops.append(std.heap.page_allocator, .{ .buffer_image = .{ .to_image = true, .buf = bufferIndex(src), .img = imageIndex(dst), .layout = layout, .region = r } }) catch @panic("fake: out of memory");
+        for (regions[0..count]) |r| slot.ops.append(std.heap.page_allocator, .{ .buffer_image = .{ .to_image = true, .buf = slot.buf(src), .img = slot.img(dst), .layout = layout, .region = r } }) catch @panic("fake: out of memory");
     }
 
     pub fn vkCmdCopyImageToBuffer(cmd: vc.VkCommandBuffer, src: vc.VkImage, layout: vc.VkImageLayout, dst: vc.VkBuffer, count: u32, regions: [*c]const vc.VkBufferImageCopy) callconv(.c) void {
         const slot = &cmds[cmdIndex(cmd)];
         if (slot.state != .recording) violate(@src());
         for (regions[0..count]) |r| noteCopy(r);
-        for (regions[0..count]) |r| slot.ops.append(std.heap.page_allocator, .{ .buffer_image = .{ .to_image = false, .buf = bufferIndex(dst), .img = imageIndex(src), .layout = layout, .region = r } }) catch @panic("fake: out of memory");
+        for (regions[0..count]) |r| slot.ops.append(std.heap.page_allocator, .{ .buffer_image = .{ .to_image = false, .buf = slot.buf(dst), .img = slot.img(src), .layout = layout, .region = r } }) catch @panic("fake: out of memory");
     }
 
     pub fn vkCmdCopyImage(cmd: vc.VkCommandBuffer, src: vc.VkImage, src_layout: vc.VkImageLayout, dst: vc.VkImage, dst_layout: vc.VkImageLayout, count: u32, regions: [*c]const vc.VkImageCopy) callconv(.c) void {
         const slot = &cmds[cmdIndex(cmd)];
         if (slot.state != .recording) violate(@src());
-        for (regions[0..count]) |r| slot.ops.append(std.heap.page_allocator, .{ .image_image = .{ .src = imageIndex(src), .dst = imageIndex(dst), .src_layout = src_layout, .dst_layout = dst_layout, .region = r } }) catch @panic("fake: out of memory");
+        for (regions[0..count]) |r| slot.ops.append(std.heap.page_allocator, .{ .image_image = .{ .src = slot.img(src), .dst = slot.img(dst), .src_layout = src_layout, .dst_layout = dst_layout, .region = r } }) catch @panic("fake: out of memory");
     }
 
     pub fn vkCmdClearColorImage(cmd: vc.VkCommandBuffer, image: vc.VkImage, layout: vc.VkImageLayout, color: [*c]const vc.VkClearColorValue, count: u32, ranges: [*c]const vc.VkImageSubresourceRange) callconv(.c) void {
         const slot = &cmds[cmdIndex(cmd)];
         if (slot.state != .recording) violate(@src());
-        for (ranges[0..count]) |r| slot.ops.append(std.heap.page_allocator, .{ .clear_image = .{ .img = imageIndex(image), .layout = layout, .range = r, .color = color.*, .depth_stencil = false, .ds = .{} } }) catch @panic("fake: out of memory");
+        for (ranges[0..count]) |r| slot.ops.append(std.heap.page_allocator, .{ .clear_image = .{ .img = slot.img(image), .layout = layout, .range = r, .color = color.*, .depth_stencil = false, .ds = .{} } }) catch @panic("fake: out of memory");
     }
 
     pub fn vkCmdClearDepthStencilImage(cmd: vc.VkCommandBuffer, image: vc.VkImage, layout: vc.VkImageLayout, value: [*c]const vc.VkClearDepthStencilValue, count: u32, ranges: [*c]const vc.VkImageSubresourceRange) callconv(.c) void {
         const slot = &cmds[cmdIndex(cmd)];
         if (slot.state != .recording) violate(@src());
-        for (ranges[0..count]) |r| slot.ops.append(std.heap.page_allocator, .{ .clear_image = .{ .img = imageIndex(image), .layout = layout, .range = r, .color = .{ .uint32 = .{ 0, 0, 0, 0 } }, .depth_stencil = true, .ds = value.* } }) catch @panic("fake: out of memory");
+        for (ranges[0..count]) |r| slot.ops.append(std.heap.page_allocator, .{ .clear_image = .{ .img = slot.img(image), .layout = layout, .range = r, .color = .{ .uint32 = .{ 0, 0, 0, 0 } }, .depth_stencil = true, .ds = value.* } }) catch @panic("fake: out of memory");
     }
 
     pub fn vkCmdBeginRendering(cmd: vc.VkCommandBuffer, info: [*c]const vc.VkRenderingInfo) callconv(.c) void {
@@ -1139,11 +1159,11 @@ const impl = struct {
         for (0..n) |k| {
             const a = info.*.pColorAttachments[k];
             const out = &op.begin_rendering.att[k];
-            out.* = .{ .view = viewIndex(a.imageView), .layout = a.imageLayout, .load = a.loadOp, .store = a.storeOp, .color = a.clearValue.color };
+            out.* = .{ .view = slot.view(a.imageView), .layout = a.imageLayout, .load = a.loadOp, .store = a.storeOp, .color = a.clearValue.color };
             // A resolve names a view and a mode together; the port only averages.
             _ = bad((a.resolveImageView == null) != (a.resolveMode == vc.VK_RESOLVE_MODE_NONE), @src());
             if (a.resolveImageView != null) {
-                out.resolve = viewIndex(a.resolveImageView);
+                out.resolve = slot.view(a.resolveImageView);
                 out.resolve_mode = a.resolveMode;
                 out.resolve_layout = a.resolveImageLayout;
                 _ = bad(a.resolveMode != vc.VK_RESOLVE_MODE_AVERAGE_BIT, @src());
@@ -1157,7 +1177,7 @@ const impl = struct {
         };
         for (ds_infos) |d| {
             const a = (d.info orelse continue).*;
-            d.out.* = .{ .view = viewIndex(a.imageView), .layout = a.imageLayout, .load = a.loadOp, .store = a.storeOp, .color = .{ .uint32 = .{ 0, 0, 0, 0 } }, .ds = a.clearValue.depthStencil };
+            d.out.* = .{ .view = slot.view(a.imageView), .layout = a.imageLayout, .load = a.loadOp, .store = a.storeOp, .color = .{ .uint32 = .{ 0, 0, 0, 0 } }, .ds = a.clearValue.depthStencil };
             const read_only = a.imageLayout == vc.VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
             _ = bad(a.resolveMode != vc.VK_RESOLVE_MODE_NONE or a.resolveImageView != null or a.loadOp == vc.VK_ATTACHMENT_LOAD_OP_DONT_CARE, @src());
             _ = bad(a.imageLayout != vc.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL and !read_only, @src());
@@ -1242,7 +1262,7 @@ const impl = struct {
                                     views[x.view].inflight = signal;
                                     imgs[views[x.view].image].inflight = signal;
                                 },
-                                .sampler => |x| samplers[x].inflight = signal,
+                                .sampler => |x| samplers[x.slot].inflight = signal,
                             }
                         }
                     },
@@ -1263,7 +1283,7 @@ const impl = struct {
         const i = freeSlot(&shaders) orelse return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
         // SPIR-V is whole words that start with the magic number.
         _ = bad(info.*.codeSize == 0 or info.*.codeSize % 4 != 0 or info.*.pCode[0] != 0x07230203, @src());
-        shaders[i] = .{ .used = true };
+        shaders[i] = .{ .used = true, .bindings = scanBindings(info.*.pCode[0 .. info.*.codeSize / 4]) };
         out.* = handle(vc.VkShaderModule, shader_tag + i * 8);
         seen.live_shaders += 1;
         seen.shader_creates += 1;
@@ -1377,7 +1397,7 @@ const impl = struct {
         pool.live_sets += 1;
         for (&pool.used_sizes, need) |*u, n| u.* += n;
         sets[i] = .{ .used = true, .pool = pi, .layout = li };
-        out[0] = handle(vc.VkDescriptorSet, set_tag + i * 8);
+        out[0] = mkHandle(vc.VkDescriptorSet, .set, set_tag, i);
         seen.live_sets += 1;
         seen.set_allocs += 1;
         return vc.VK_SUCCESS;
@@ -1387,7 +1407,7 @@ const impl = struct {
         const pi = (@intFromPtr(pool) - desc_pool_tag) / 8;
         _ = bad(!desc_pools[pi].frees, @src());
         for (list[0..count]) |h| {
-            const i = (@intFromPtr(h) - set_tag) / 8;
+            const i = slotOf(h, set_tag);
             const set = &sets[i];
             if (bad(!set.used or set.pool != pi or (set.inflight > executed_through and !dead), @src())) continue;
             const p = &desc_pools[pi];
@@ -1396,6 +1416,7 @@ const impl = struct {
             for (set_layouts[set.layout].bindings[0..set_layouts[set.layout].count]) |b| need[b.descriptor_type] += 1;
             for (&p.used_sizes, need) |*u, n| u.* -= n;
             set.* = .{};
+            retire(.set, i);
             seen.live_sets -= 1;
             seen.set_frees += 1;
         }
@@ -1405,7 +1426,7 @@ const impl = struct {
     pub fn vkUpdateDescriptorSets(_: vc.VkDevice, write_count: u32, writes: [*c]const vc.VkWriteDescriptorSet, copy_count: u32, _: [*c]const vc.VkCopyDescriptorSet) callconv(.c) void {
         _ = bad(copy_count != 0, @src());
         for (writes[0..write_count]) |w| {
-            const i = (@intFromPtr(w.dstSet) - set_tag) / 8;
+            const i = slotOf(w.dstSet, set_tag);
             if (bad(!sets[i].used or w.descriptorCount != 1, @src())) continue;
             const l = set_layouts[sets[i].layout];
             const slot = for (l.bindings[0..l.count], 0..) |b, n| {
@@ -1423,14 +1444,14 @@ const impl = struct {
                 const want: u32 = if (w.descriptorType == vc.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) vc.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT else vc.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
                 // The range lies inside the buffer and the buffer has the usage the descriptor type needs.
                 _ = bad(!buf.used or bi.offset + bi.range > buf.size or bi.range == 0 or buf.usage & want == 0, @src());
-                sets[i].written[slot] = .{ .buffer = .{ .buffer = bx, .offset = bi.offset, .range = bi.range } };
+                sets[i].written[slot] = .{ .buffer = .{ .buffer = bx, .gen = genOf(bi.buffer, buffer_tag), .offset = bi.offset, .range = bi.range } };
             } else if (w.descriptorType == vc.VK_DESCRIPTOR_TYPE_SAMPLER) {
                 const ii = w.pImageInfo[0];
                 // A sampler descriptor names a live sampler and no view.
                 if (bad(ii.sampler == null or ii.imageView != null, @src())) continue;
-                const si = (@intFromPtr(ii.sampler) - sampler_tag) / 8;
+                const si = slotOf(ii.sampler, sampler_tag);
                 if (bad(!samplers[si].used, @src())) continue;
-                sets[i].written[slot] = .{ .sampler = si };
+                sets[i].written[slot] = .{ .sampler = .{ .slot = si, .gen = genOf(ii.sampler, sampler_tag) } };
             } else {
                 writeImageDescriptor(&sets[i], slot, w);
             }
@@ -1459,7 +1480,7 @@ const impl = struct {
         // A view of a depth-stencil image shows one aspect when a descriptor reads it (VUID-VkDescriptorImageInfo-imageView-01976).
         const both = vc.VK_IMAGE_ASPECT_DEPTH_BIT | vc.VK_IMAGE_ASPECT_STENCIL_BIT;
         _ = bad(v.aspect & both == both, @src());
-        set.written[slot] = .{ .image = .{ .view = vi, .layout = ii.imageLayout, .descriptor_type = w.descriptorType } };
+        set.written[slot] = .{ .image = .{ .view = vi, .gen = genOf(ii.imageView, view_tag), .layout = ii.imageLayout, .descriptor_type = w.descriptorType } };
         seen.image_descriptor_writes += 1;
     }
 
@@ -1471,28 +1492,29 @@ const impl = struct {
         const li = (@intFromPtr(info.layout) - pipe_layout_tag) / 8;
         const mi = (@intFromPtr(info.stage.module) - shader_tag) / 8;
         _ = bad(!pipe_layouts[li].used or !shaders[mi].used or info.stage.stage != vc.VK_SHADER_STAGE_COMPUTE_BIT or info.stage.pName == null, @src());
-        pipelines[i] = .{ .used = true, .layout = li };
+        pipelines[i] = .{ .used = true, .layout = li, .shader_bindings = shaders[mi].bindings };
         seen.last_entry_name = @splat(0);
         const name = std.mem.span(info.stage.pName);
         @memcpy(seen.last_entry_name[0..@min(name.len, 31)], name[0..@min(name.len, 31)]);
-        out[0] = handle(vc.VkPipeline, pipeline_tag + i * 8);
+        out[0] = mkHandle(vc.VkPipeline, .pipeline, pipeline_tag, i);
         seen.live_pipelines += 1;
         seen.pipeline_creates += 1;
         return vc.VK_SUCCESS;
     }
 
     pub fn vkDestroyPipeline(_: vc.VkDevice, pipeline: vc.VkPipeline, _: [*c]const vc.VkAllocationCallbacks) callconv(.c) void {
-        const i = (@intFromPtr(pipeline) - pipeline_tag) / 8;
+        const i = slotOf(pipeline, pipeline_tag);
         std.debug.assert(pipelines[i].used);
         if (pipelines[i].inflight > executed_through and !dead) violate(@src());
         pipelines[i] = .{};
+        retire(.pipeline, i);
         seen.live_pipelines -= 1;
     }
 
     pub fn vkCmdBindPipeline(cmd: vc.VkCommandBuffer, point: vc.VkPipelineBindPoint, pipeline: vc.VkPipeline) callconv(.c) void {
         const slot = &cmds[cmdIndex(cmd)];
         if (slot.state != .recording or (point != vc.VK_PIPELINE_BIND_POINT_COMPUTE and point != vc.VK_PIPELINE_BIND_POINT_GRAPHICS)) violate(@src());
-        slot.ops.append(std.heap.page_allocator, .{ .bind_pipeline = .{ .pipeline = (@intFromPtr(pipeline) - pipeline_tag) / 8, .point = point } }) catch @panic("fake: out of memory");
+        slot.ops.append(std.heap.page_allocator, .{ .bind_pipeline = .{ .pipeline = slot.pipeline(pipeline), .point = point } }) catch @panic("fake: out of memory");
     }
 
     pub fn vkCmdBindDescriptorSets(cmd: vc.VkCommandBuffer, point: vc.VkPipelineBindPoint, layout: vc.VkPipelineLayout, first: u32, count: u32, list: [*c]const vc.VkDescriptorSet, dynamic_count: u32, _: [*c]const u32) callconv(.c) void {
@@ -1501,7 +1523,7 @@ const impl = struct {
         const li = (@intFromPtr(layout) - pipe_layout_tag) / 8;
         _ = bad(!pipe_layouts[li].used or first + count > pipe_layouts[li].count, @src());
         var op: @FieldType(Op, "bind_sets") = .{ .first = first, .count = @intCast(count), .sets = undefined };
-        for (list[0..count], op.sets[0..count]) |h, *o| o.* = (@intFromPtr(h) - set_tag) / 8;
+        for (list[0..count], op.sets[0..count]) |h, *o| o.* = slot.set(h);
         slot.ops.append(std.heap.page_allocator, .{ .bind_sets = op }) catch @panic("fake: out of memory");
     }
 
@@ -1524,9 +1546,12 @@ const impl = struct {
 
         // Stages: a vertex shader, then maybe a fragment shader, each from a live module with an entry point.
         if (bad(info.stageCount < 1 or info.stageCount > 2, @src())) return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
+        var stage_bindings: BindingBits = .{};
         for (info.pStages[0..info.stageCount], 0..) |st, n| {
             const want: u32 = if (n == 0) vc.VK_SHADER_STAGE_VERTEX_BIT else vc.VK_SHADER_STAGE_FRAGMENT_BIT;
             const mi = (@intFromPtr(st.module) - shader_tag) / 8;
+            stage_bindings.declared.setUnion(shaders[mi].bindings.declared);
+            stage_bindings.writable.setUnion(shaders[mi].bindings.writable);
             _ = bad(st.stage != want or !shaders[mi].used or st.pName == null, @src());
             if (n == 0 and st.pName != null) {
                 seen.last_entry_name = @splat(0);
@@ -1559,7 +1584,7 @@ const impl = struct {
         _ = bad(vi.vertexBindingDescriptionCount > g.bindings.len or vi.vertexAttributeDescriptionCount > g.attributes.len, @src());
         g.binding_count = @min(vi.vertexBindingDescriptionCount, g.bindings.len);
         g.attribute_count = @min(vi.vertexAttributeDescriptionCount, g.attributes.len);
-        var fake_pipeline: FakePipeline = .{ .used = true, .layout = li, .graphics = true, .color_count = @intCast(r.colorAttachmentCount), .color_formats = g.color_formats, .depth_format = r.depthAttachmentFormat, .stencil_format = r.stencilAttachmentFormat };
+        var fake_pipeline: FakePipeline = .{ .used = true, .layout = li, .graphics = true, .color_count = @intCast(r.colorAttachmentCount), .color_formats = g.color_formats, .depth_format = r.depthAttachmentFormat, .stencil_format = r.stencilAttachmentFormat, .shader_bindings = stage_bindings };
         for (vi.pVertexBindingDescriptions[0..g.binding_count], g.bindings[0..g.binding_count]) |b, *o| {
             _ = bad(b.binding >= 16 or fake_pipeline.bindings[b.binding & 15].described or b.stride > 2048, @src());
             fake_pipeline.bindings[b.binding & 15].described = true;
@@ -1627,7 +1652,7 @@ const impl = struct {
 
         pipelines[i] = fake_pipeline;
         seen.last_graphics = g;
-        out[0] = handle(vc.VkPipeline, pipeline_tag + i * 8);
+        out[0] = mkHandle(vc.VkPipeline, .pipeline, pipeline_tag, i);
         seen.live_pipelines += 1;
         seen.pipeline_creates += 1;
         seen.graphics_pipeline_creates += 1;
@@ -1644,15 +1669,16 @@ const impl = struct {
         seen.last_sampler = s;
         seen.sampler_creates += 1;
         seen.live_samplers += 1;
-        out.* = handle(vc.VkSampler, sampler_tag + i * 8);
+        out.* = mkHandle(vc.VkSampler, .sampler, sampler_tag, i);
         return vc.VK_SUCCESS;
     }
 
     pub fn vkDestroySampler(_: vc.VkDevice, sampler: vc.VkSampler, _: [*c]const vc.VkAllocationCallbacks) callconv(.c) void {
-        const i = (@intFromPtr(sampler) - sampler_tag) / 8;
+        const i = slotOf(sampler, sampler_tag);
         std.debug.assert(samplers[i].used);
         if (samplers[i].inflight > executed_through and !dead) violate(@src()); // destroyed while a submission still uses it
         samplers[i] = .{};
+        retire(.sampler, i);
         seen.live_samplers -= 1;
     }
 
@@ -1661,7 +1687,7 @@ const impl = struct {
         if (bad(slot.state != .recording or first + count > 16, @src())) return;
         for (buffers[0..count], offsets[0..count], first..) |b, off, binding| {
             _ = bad(!bufs[bufferIndex(b)].used, @src());
-            slot.ops.append(std.heap.page_allocator, .{ .bind_vertex = .{ .binding = @intCast(binding), .buffer = bufferIndex(b), .offset = off } }) catch @panic("fake: out of memory");
+            slot.ops.append(std.heap.page_allocator, .{ .bind_vertex = .{ .binding = @intCast(binding), .buffer = slot.buf(b), .offset = off } }) catch @panic("fake: out of memory");
         }
     }
 
@@ -1670,7 +1696,7 @@ const impl = struct {
         if (slot.state != .recording) violate(@src());
         const size: u64 = if (index_type == vc.VK_INDEX_TYPE_UINT16) 2 else 4;
         _ = bad(offset % size != 0 or (index_type != vc.VK_INDEX_TYPE_UINT16 and index_type != vc.VK_INDEX_TYPE_UINT32), @src());
-        slot.ops.append(std.heap.page_allocator, .{ .bind_index = .{ .buffer = bufferIndex(buffer), .offset = offset, .index_type = index_type } }) catch @panic("fake: out of memory");
+        slot.ops.append(std.heap.page_allocator, .{ .bind_index = .{ .buffer = slot.buf(buffer), .offset = offset, .index_type = index_type } }) catch @panic("fake: out of memory");
     }
 
     pub fn vkCmdSetViewport(cmd: vc.VkCommandBuffer, first: u32, count: u32, viewports: [*c]const vc.VkViewport) callconv(.c) void {
@@ -1718,7 +1744,7 @@ const impl = struct {
         seen.live_query_pools += 1;
         seen.last_query_pool_type = q.queryType;
         seen.last_query_pool_count = q.queryCount;
-        out.* = handle(vc.VkQueryPool, query_pool_tag + i * 8);
+        out.* = mkHandle(vc.VkQueryPool, .query_pool, query_pool_tag, i);
         return vc.VK_SUCCESS;
     }
 
@@ -1727,28 +1753,29 @@ const impl = struct {
         std.debug.assert(query_pools[i].used);
         _ = bad(query_pools[i].inflight > executed_through and !dead, @src()); // destroyed while a submission still uses it
         query_pools[i] = .{};
+        retire(.query_pool, i);
         seen.live_query_pools -= 1;
     }
 
     pub fn vkCmdResetQueryPool(cmd: vc.VkCommandBuffer, pool: vc.VkQueryPool, first: u32, count: u32) callconv(.c) void {
         const slot = &cmds[cmdIndex(cmd)];
-        const i = queryPoolIndex(pool);
+        const i = slot.queryPool(pool);
         if (bad(slot.state != .recording or !query_pools[i].used or count == 0 or first + count > query_pools[i].count, @src())) return;
         slot.ops.append(std.heap.page_allocator, .{ .reset_queries = .{ .pool = i, .first = first, .count = count } }) catch @panic("fake: out of memory");
     }
 
     pub fn vkCmdWriteTimestamp2(cmd: vc.VkCommandBuffer, stage: vc.VkPipelineStageFlags2, pool: vc.VkQueryPool, query: u32) callconv(.c) void {
         const slot = &cmds[cmdIndex(cmd)];
-        const i = queryPoolIndex(pool);
+        const i = slot.queryPool(pool);
         if (bad(slot.state != .recording or !query_pools[i].used or query >= query_pools[i].count or @popCount(stage) != 1 or !timestampsSupported(), @src())) return;
         slot.ops.append(std.heap.page_allocator, .{ .write_timestamp = .{ .pool = i, .query = query, .stage = stage } }) catch @panic("fake: out of memory");
     }
 
     pub fn vkCmdCopyQueryPoolResults(cmd: vc.VkCommandBuffer, pool: vc.VkQueryPool, first: u32, count: u32, dst: vc.VkBuffer, dst_offset: vc.VkDeviceSize, stride: vc.VkDeviceSize, flags: vc.VkQueryResultFlags) callconv(.c) void {
         const slot = &cmds[cmdIndex(cmd)];
-        const i = queryPoolIndex(pool);
+        const i = slot.queryPool(pool);
         if (bad(slot.state != .recording or !query_pools[i].used or count == 0 or first + count > query_pools[i].count, @src())) return;
-        slot.ops.append(std.heap.page_allocator, .{ .copy_queries = .{ .pool = i, .first = first, .count = count, .dst = bufferIndex(dst), .dst_offset = dst_offset, .stride = stride, .flags = flags } }) catch @panic("fake: out of memory");
+        slot.ops.append(std.heap.page_allocator, .{ .copy_queries = .{ .pool = i, .first = first, .count = count, .dst = slot.buf(dst), .dst_offset = dst_offset, .stride = stride, .flags = flags } }) catch @panic("fake: out of memory");
     }
 
     pub fn vkCmdBeginDebugUtilsLabelEXT(cmd: vc.VkCommandBuffer, label: [*c]const vc.VkDebugUtilsLabelEXT) callconv(.c) void {
@@ -1880,6 +1907,7 @@ const impl = struct {
                 .usage = ci.imageUsage,
             };
             im.bytes = imageBytesTotal(im);
+            allocHazards(&im);
             mems[mem_slot] = .{ .used = true, .data = std.heap.page_allocator.alloc(u8, @intCast(im.bytes)) catch @panic("fake: out of memory") };
             @memset(mems[mem_slot].data, 0xAA);
             im.mem = mem_slot;
@@ -1926,7 +1954,7 @@ const impl = struct {
     pub fn vkGetSwapchainImagesKHR(_: vc.VkDevice, swapchain: vc.VkSwapchainKHR, count: [*c]u32, out: [*c]vc.VkImage) callconv(.c) vc.VkResult {
         const sw = swaps[swapIndex(swapchain)];
         var list: [max_swap_images]vc.VkImage = undefined;
-        for (sw.img[0..sw.n], list[0..sw.n]) |slot, *h| h.* = handle(vc.VkImage, image_tag + slot * 8);
+        for (sw.img[0..sw.n], list[0..sw.n]) |slot, *h| h.* = mkHandle(vc.VkImage, .image, image_tag, slot);
         return twoCall(vc.VkImage, list[0..sw.n], count, out);
     }
 
@@ -1960,6 +1988,7 @@ const impl = struct {
         // An acquired image has undefined contents.
         const im = imgs[sw.img[chosen]];
         @memset(mems[im.mem].data, 0xAA);
+        @memset(im.hz, .{});
         index.* = @intCast(chosen);
         seen.last_acquired_image = @intCast(chosen);
         return config.acquire_result;
@@ -2115,7 +2144,9 @@ fn freeSwapImage(slot: usize) void {
     const im = &imgs[slot];
     std.heap.page_allocator.free(mems[im.mem].data);
     mems[im.mem] = .{};
+    freeHazards(im);
     im.* = .{};
+    retire(.image, slot);
     seen.live_images -= 1;
 }
 
@@ -2221,9 +2252,13 @@ const Buf = struct {
     usage: u32 = 0,
     mem: usize = 0,
     offset: u64 = 0,
+    /// The hazard records of the byte ranges used so far, see `touchBuffer`.
+    segs: std.ArrayList(Seg) = .empty,
 };
 
-const ImgBar = struct { img: usize, old: vc.VkImageLayout, new: vc.VkImageLayout, aspect: u32, src_stage: u64, dst_stage: u64, src_access: u64, dst_access: u64, whole: bool };
+const ImgBar = struct { img: usize, old: vc.VkImageLayout, new: vc.VkImageLayout, aspect: u32, src_stage: u64, dst_stage: u64, src_access: u64, dst_access: u64, whole: bool, base_mip: u32, levels: u32, base_layer: u32, layers: u32 };
+const MemBar = struct { src_stage: u64, src_access: u64, dst_stage: u64, dst_access: u64 };
+const BufBar = struct { buf: usize, offset: u64, size: u64, scope: MemBar };
 
 const Attachment = struct {
     view: usize,
@@ -2242,7 +2277,7 @@ const Attachment = struct {
 const Op = union(enum) {
     copy: struct { src: usize, dst: usize, src_offset: u64, dst_offset: u64, size: u64 },
     fill: struct { dst: usize, offset: u64, size: u64, value: u32 },
-    barrier: struct { count: u32, first: vc.VkMemoryBarrier2, images: [4]ImgBar = undefined, image_count: u8 = 0, mem_src_access: u64 = 0 },
+    barrier: struct { count: u32, first: vc.VkMemoryBarrier2, mems: [8]MemBar = undefined, images: [8]ImgBar = undefined, image_count: u8 = 0, bufs: [8]BufBar = undefined, buf_count: u8 = 0 },
     buffer_image: struct { to_image: bool, buf: usize, img: usize, layout: vc.VkImageLayout, region: vc.VkBufferImageCopy },
     image_image: struct { src: usize, dst: usize, src_layout: vc.VkImageLayout, dst_layout: vc.VkImageLayout, region: vc.VkImageCopy },
     clear_image: struct { img: usize, layout: vc.VkImageLayout, range: vc.VkImageSubresourceRange, color: vc.VkClearColorValue, depth_stencil: bool, ds: vc.VkClearDepthStencilValue },
@@ -2273,7 +2308,61 @@ const set_tag = 0xD0_0000;
 const pipeline_tag = 0xE0_0000;
 const sampler_tag = 0xF0_0000;
 
-const Shader = struct { used: bool = false };
+/// A shader's bindings, one bit per (set, binding) below 8 and 16: which the module declares, and which of those it may write
+/// (a storage binding without the `NonWritable` decoration).
+const BindingBits = struct {
+    declared: std.bit_set.IntegerBitSet(128) = .empty,
+    writable: std.bit_set.IntegerBitSet(128) = .empty,
+
+    /// Whether a shader with these bits may write the storage binding `binding` of group `set`: unless it says otherwise, it may.
+    fn mayWrite(self: BindingBits, set: usize, binding: u32) bool {
+        if (set >= 8 or binding >= 16) return true;
+        const bit = set * 16 + binding;
+        return !self.declared.isSet(bit) or self.writable.isSet(bit);
+    }
+};
+
+const Shader = struct { used: bool = false, bindings: BindingBits = .{} };
+
+/// Reads which bindings the SPIR-V in `words` declares and whether they are `NonWritable` (decorations only: ids that carry both a
+/// `DescriptorSet` and a `Binding`). Anything that does not parse as SPIR-V gives no bindings.
+fn scanBindings(words: []const u32) BindingBits {
+    const Dec = struct { id: u32, set: ?u32 = null, binding: ?u32 = null, read_only: bool = false };
+    var found: [128]Dec = undefined;
+    var n: usize = 0;
+    var out: BindingBits = .{};
+    if (words.len < 5 or words[0] != 0x07230203) return out;
+    var at: usize = 5;
+    while (at < words.len) {
+        const op = words[at] & 0xFFFF;
+        const len = words[at] >> 16;
+        if (len == 0 or at + len > words.len) break;
+        defer at += len;
+        if (op != 71 or len < 3) continue; // OpDecorate
+        const target = words[at + 1];
+        const d = for (found[0..n]) |*f| {
+            if (f.id == target) break f;
+        } else if (n < found.len) blk: {
+            found[n] = .{ .id = target };
+            n += 1;
+            break :blk &found[n - 1];
+        } else continue;
+        switch (words[at + 2]) {
+            33 => d.binding = if (len >= 4) words[at + 3] else null,
+            34 => d.set = if (len >= 4) words[at + 3] else null,
+            24 => d.read_only = true, // NonWritable
+            else => {},
+        }
+    }
+    for (found[0..n]) |d| {
+        const set = d.set orelse continue;
+        const binding = d.binding orelse continue;
+        if (set >= 8 or binding >= 16) continue;
+        out.declared.set(set * 16 + binding);
+        if (!d.read_only) out.writable.set(set * 16 + binding);
+    }
+    return out;
+}
 const SetBinding = struct { binding: u32 = 0, descriptor_type: vc.VkDescriptorType = 0, stages: u32 = 0 };
 const SetLayout = struct { used: bool = false, count: u8 = 0, bindings: [16]SetBinding = @splat(.{}) };
 const PipeLayout = struct { used: bool = false, count: u8 = 0, sets: [8]usize = @splat(0) };
@@ -2287,10 +2376,10 @@ const DescPool = struct {
 };
 /// What a descriptor of a set holds once written.
 const Written = union(enum) {
-    buffer: struct { buffer: usize, offset: u64, range: u64 },
+    buffer: struct { buffer: usize, gen: u32, offset: u64, range: u64 },
     /// A sampled or storage image: the view (a slot of `views`), the layout the descriptor says it is in, and the descriptor type.
-    image: struct { view: usize, layout: vc.VkImageLayout, descriptor_type: vc.VkDescriptorType },
-    sampler: usize,
+    image: struct { view: usize, gen: u32, layout: vc.VkImageLayout, descriptor_type: vc.VkDescriptorType },
+    sampler: struct { slot: usize, gen: u32 },
 };
 const DescSet = struct { used: bool = false, pool: usize = 0, layout: usize = 0, inflight: u64 = 0, written: [16]?Written = @splat(null) };
 const VertexBinding = struct { described: bool = false, attributes: u32 = 0 };
@@ -2308,6 +2397,8 @@ const FakePipeline = struct {
     samples: u8 = 1,
     depth_write: bool = false,
     stencil_write: bool = false,
+    /// The bindings of its shaders.
+    shader_bindings: BindingBits = .{},
 };
 
 var shaders: [64]Shader = @splat(.{});
@@ -2329,7 +2420,7 @@ fn freeSlot(list: anytype) ?usize {
 
 /// The slot of the descriptor set `h`, which the descriptor accessors take.
 pub fn setSlot(h: vc.VkDescriptorSet) usize {
-    return (@intFromPtr(h) - set_tag) / 8;
+    return slotOf(h, set_tag);
 }
 
 /// A sampled or storage image descriptor of a set: the slot of the view it names, the slot of the image behind it, the layout the
@@ -2354,7 +2445,7 @@ pub fn descriptorSampler(set: usize, binding: u32) ?usize {
     for (l.bindings[0..l.count], 0..) |b, n| {
         if (b.binding != binding) continue;
         const w = sets[set].written[n] orelse return null;
-        return if (w == .sampler) w.sampler else null;
+        return if (w == .sampler) w.sampler.slot else null;
     }
     return null;
 }
@@ -2389,7 +2480,7 @@ var query_pools: [8]QueryPool = @splat(.{});
 var ts_clock: u64 = 0;
 
 fn queryPoolIndex(p: vc.VkQueryPool) usize {
-    return (@intFromPtr(p) - query_pool_tag) / 8;
+    return slotOf(p, query_pool_tag);
 }
 
 /// Whether the device the fake plays can write timestamps: the limit says so and its queue family has valid bits.
@@ -2399,7 +2490,6 @@ fn timestampsSupported() bool {
 }
 
 fn execResetQueries(q: anytype) void {
-    if (bad(pass_count != 0, @src())) return; // a reset is outside a render pass
     const pool = &query_pools[q.pool];
     for (pool.state[q.first..][0..q.count]) |*st| st.* = .reset;
     seen.query_resets += 1;
@@ -2422,10 +2512,11 @@ fn execCopyQueries(q: anytype) void {
     const pool = &query_pools[q.pool];
     // Results are 64-bit and the copy waits (the port never reads availability); everything is 8-byte aligned; the buffer takes
     // transfer writes; a query that was never written would make a waiting copy hang, so it is a violation here.
-    const broken = pass_count != 0 or q.flags != want or q.stride % 8 != 0 or q.stride < 8 or q.dst_offset % 8 != 0 or
+    const broken = q.flags != want or q.stride % 8 != 0 or q.stride < 8 or q.dst_offset % 8 != 0 or
         bufs[q.dst].usage & vc.VK_BUFFER_USAGE_TRANSFER_DST_BIT == 0;
     if (bad(broken, @src())) return;
     const dst = bufferBytes(q.dst, q.dst_offset, (@as(u64, q.count) - 1) * q.stride + 8) orelse return violate(@src());
+    touchBuffer(q.dst, q.dst_offset, q.dst_offset + (@as(u64, q.count) - 1) * q.stride + 8, .{ .stage = stg.copy, .access = vc.VK_ACCESS_2_TRANSFER_WRITE_BIT });
     for (0..q.count) |n| {
         if (bad(pool.state[q.first + n] != .available, @src())) return;
         std.mem.writeInt(u64, dst[n * @as(usize, @intCast(q.stride)) ..][0..8], pool.value[q.first + n], .little);
@@ -2468,13 +2559,273 @@ const Img = struct {
     /// The layout after the work that has executed.
     layout: vc.VkImageLayout = vc.VK_IMAGE_LAYOUT_UNDEFINED,
     inflight: u64 = 0,
-    /// The last write has not been followed by a barrier that makes it visible: any further use is a hazard.
-    dirty: std.bit_set.StaticBitSet(dirty_bits) = .empty,
+    /// The hazard record of each subresource (mip, layer, depth-or-stencil plane), see `touch`.
+    hz: []Hz = &.{},
+    /// The generation of the slot, see `gens`.
+    gen: u32 = 0,
 };
 
-/// The accesses that write memory.
-const write_accesses: u64 = vc.VK_ACCESS_2_TRANSFER_WRITE_BIT | vc.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | vc.VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
-    vc.VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | vc.VK_ACCESS_2_MEMORY_WRITE_BIT;
+// ---------------------------------------------------------------- the hazard model
+//
+// Every image subresource and every byte range of a buffer has a `Hz`: its last write, the barriers' second scopes that made that
+// write available and visible, and the reads since, with the stages they are ordered before. A use is a (stage, access) pair:
+// - A read, or a write, after a write needs a barrier whose first scope covers the write's stage and access (or one chained to
+//   such a barrier through its stages) and whose second scope covers the use's stage and access (read-after-write, write-after-write).
+// - A write after reads needs an execution dependency only: a barrier whose first scope covers each read's stage and whose second
+//   scope covers the write's stage (write-after-read). An access mask does not matter for it.
+// - A layout transition is a write in the barrier's own second scope; it needs the same dependencies on what came before, and
+//   what follows it must be inside that scope.
+// A barrier names the resources it covers: a memory barrier all of them, an image barrier the subresources of its range, a buffer
+// barrier its byte range. Barriers of one call do not chain with each other. Queue submission order gives no dependency of its own.
+
+/// A synchronisation scope: pipeline stages (`VkPipelineStageFlags2`) and the accesses made in them (`VkAccessFlags2`).
+const Scope = struct { stage: u64 = 0, access: u64 = 0 };
+
+/// A barrier's two scopes, expanded: the first with the stages logically before it, the second with the stages logically after.
+const BarScope = struct { src_stage: u64, src_access: u64, dst_stage: u64, dst_access: u64 };
+
+/// A read since the last write, and the stages that a barrier has since ordered after it (directly or through a chain).
+const ReadRec = struct { stage: u64, ordered: u64 = 0 };
+
+/// How many scopes may make one write visible, and how many distinct stages may read it, before the fake merges them.
+const max_vis = 4;
+const max_reads = 12;
+
+/// The hazard record of one subresource or byte range.
+const Hz = struct {
+    /// The last write, `access == 0` when there is none.
+    w: Scope = .{},
+    /// The second scopes of the barriers that made `w` available. A use of the resource is visible when one covers it.
+    vis: [max_vis]Scope = @splat(.{}),
+    vis_n: u8 = 0,
+    /// The reads since `w`, one per stage.
+    reads: [max_reads]ReadRec = undefined,
+    read_n: u8 = 0,
+};
+
+const all_stages: u64 = ~@as(u64, 0);
+
+const stg = struct {
+    const draw_indirect = vc.VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+    const index_input = vc.VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT;
+    const vertex_input = vc.VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT;
+    const vertex_shader = vc.VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | vc.VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT;
+    const early_tests = vc.VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT;
+    const fragment_shader = vc.VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+    const late_tests = vc.VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+    const color_output = vc.VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+    const compute_shader = vc.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    const copy = vc.VK_PIPELINE_STAGE_2_COPY_BIT;
+    const clear = vc.VK_PIPELINE_STAGE_2_CLEAR_BIT;
+    const resolve = vc.VK_PIPELINE_STAGE_2_RESOLVE_BIT;
+    const blit = vc.VK_PIPELINE_STAGE_2_BLIT_BIT;
+    const all_transfer = vc.VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+};
+
+/// The graphics pipeline's stages in the order Vulkan runs them.
+const graphics_order = [_]u64{ stg.draw_indirect, stg.index_input, stg.vertex_input, stg.vertex_shader, stg.early_tests, stg.fragment_shader, stg.late_tests, stg.color_output };
+
+/// The stages a mask names, with the groups it stands for expanded (all commands, all graphics, all transfer).
+fn expandGroups(mask: u64) u64 {
+    var m = mask;
+    if (m & vc.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT != 0) return all_stages;
+    if (m & vc.VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT != 0) for (graphics_order) |g| {
+        m |= g;
+    };
+    if (m & stg.all_transfer != 0) m |= stg.copy | stg.clear | stg.resolve | stg.blit;
+    if (m & vc.VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT != 0) m |= stg.vertex_shader;
+    return m;
+}
+
+/// The stages of a first scope: the ones named and those logically earlier in their pipeline.
+fn stagesBefore(mask: u64) u64 {
+    const m = expandGroups(mask);
+    if (m == all_stages) return m;
+    var out = m;
+    for (graphics_order, 0..) |g, k| {
+        if (m & g == 0) continue;
+        for (graphics_order[0..k]) |earlier| out |= earlier;
+    }
+    if (m & stg.compute_shader != 0) out |= stg.draw_indirect;
+    return out;
+}
+
+/// The stages of a second scope: the ones named and those logically later in their pipeline.
+fn stagesAfter(mask: u64) u64 {
+    const m = expandGroups(mask);
+    if (m == all_stages) return m;
+    var out = m;
+    for (graphics_order, 0..) |g, k| {
+        if (m & g == 0) continue;
+        for (graphics_order[k + 1 ..]) |later| out |= later;
+    }
+    if (m & stg.draw_indirect != 0) out |= stg.compute_shader;
+    return out;
+}
+
+/// The accesses that write memory, and the ones that read it.
+const write_accesses: u64 = vc.VK_ACCESS_2_TRANSFER_WRITE_BIT | vc.VK_ACCESS_2_SHADER_WRITE_BIT | vc.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+    vc.VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | vc.VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | vc.VK_ACCESS_2_HOST_WRITE_BIT | vc.VK_ACCESS_2_MEMORY_WRITE_BIT;
+const read_accesses: u64 = vc.VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | vc.VK_ACCESS_2_INDEX_READ_BIT | vc.VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
+    vc.VK_ACCESS_2_UNIFORM_READ_BIT | vc.VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT | vc.VK_ACCESS_2_SHADER_READ_BIT | vc.VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+    vc.VK_ACCESS_2_SHADER_STORAGE_READ_BIT | vc.VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | vc.VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+    vc.VK_ACCESS_2_TRANSFER_READ_BIT | vc.VK_ACCESS_2_HOST_READ_BIT | vc.VK_ACCESS_2_MEMORY_READ_BIT;
+
+/// The accesses a mask names, with the groups it stands for expanded (memory read and write, shader read and write).
+fn expandAccess(mask: u64) u64 {
+    var m = mask;
+    if (m & vc.VK_ACCESS_2_MEMORY_WRITE_BIT != 0) m |= write_accesses;
+    if (m & vc.VK_ACCESS_2_MEMORY_READ_BIT != 0) m |= read_accesses;
+    if (m & vc.VK_ACCESS_2_SHADER_READ_BIT != 0) m |= vc.VK_ACCESS_2_UNIFORM_READ_BIT | vc.VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | vc.VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+    if (m & vc.VK_ACCESS_2_SHADER_WRITE_BIT != 0) m |= vc.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+    return m;
+}
+
+/// The two scopes of a barrier, expanded.
+fn barScope(src_stage: u64, src_access: u64, dst_stage: u64, dst_access: u64) BarScope {
+    return .{ .src_stage = stagesBefore(src_stage), .src_access = expandAccess(src_access), .dst_stage = stagesAfter(dst_stage), .dst_access = expandAccess(dst_access) };
+}
+
+/// Whether the barrier's first scope covers the last write of `hz`, directly or through the second scope of an earlier barrier that
+/// made it available (a chain: an execution dependency from that barrier's stages is all it takes).
+fn coversWrite(hz: *const Hz, b: BarScope) bool {
+    if (hz.w.access == 0) return true;
+    if (hz.w.stage & ~b.src_stage == 0 and hz.w.access & ~b.src_access == 0) return true;
+    for (hz.vis[0..hz.vis_n]) |v| if (v.stage & b.src_stage != 0) return true;
+    return false;
+}
+
+/// Adds a scope to what made the write visible, dropping the ones it covers; past `max_vis` it widens the last one.
+fn addVisible(hz: *Hz, s: Scope) void {
+    var k: usize = 0;
+    for (hz.vis[0..hz.vis_n]) |v| {
+        if (s.stage & ~v.stage == 0 and s.access & ~v.access == 0) return; // already there
+        if (v.stage & ~s.stage == 0 and v.access & ~s.access == 0) continue; // the new one covers it
+        hz.vis[k] = v;
+        k += 1;
+    }
+    hz.vis_n = @intCast(k);
+    if (hz.vis_n == max_vis) {
+        hz.vis[max_vis - 1].stage |= s.stage;
+        hz.vis[max_vis - 1].access |= s.access;
+        return;
+    }
+    hz.vis[hz.vis_n] = s;
+    hz.vis_n += 1;
+}
+
+/// Applies the barrier `b` to `hz`, judged against `before` (the state at the start of the barrier call).
+fn applyBarrier(hz: *Hz, before: *const Hz, b: BarScope) void {
+    if (before.w.access != 0 and coversWrite(before, b)) addVisible(hz, .{ .stage = b.dst_stage, .access = b.dst_access });
+    for (before.reads[0..before.read_n], hz.reads[0..before.read_n]) |r, *out| {
+        if (b.src_stage & (r.stage | r.ordered) != 0) out.ordered |= b.dst_stage;
+    }
+}
+
+/// Applies the barriers of one call that cover `hz`.
+fn applyBarriers(hz: *Hz, list: []const BarScope) void {
+    const before = hz.*;
+    for (list) |b| applyBarrier(hz, &before, b);
+}
+
+/// Records a use `u` of `hz` and says whether it is a hazard: a use that no barrier made the last write visible to, or a write that
+/// some earlier read is not ordered before.
+fn useHz(hz: *Hz, u: Scope) bool {
+    var hazard = false;
+    if (hz.w.access != 0) {
+        hazard = true;
+        for (hz.vis[0..hz.vis_n]) |v| {
+            if (u.stage & ~v.stage == 0 and u.access & ~v.access == 0) hazard = false;
+        }
+    }
+    if (u.access & write_accesses != 0) {
+        for (hz.reads[0..hz.read_n]) |r| {
+            if (u.stage & ~r.ordered != 0) hazard = true;
+        }
+        // Only the write accesses are made available by a barrier; a storage use that also reads does not ask for more.
+        hz.* = .{ .w = .{ .stage = u.stage, .access = u.access & write_accesses } };
+        return hazard;
+    }
+    // A read: one record a stage; a later read in the same stage starts unordered again.
+    var found = false;
+    for (hz.reads[0..hz.read_n]) |*r| {
+        if (r.stage == u.stage) {
+            r.ordered = 0;
+            found = true;
+        }
+    }
+    if (!found) {
+        if (hz.read_n == max_reads) @panic("fake: a resource read from more stages than the hazard model holds");
+        hz.reads[hz.read_n] = .{ .stage = u.stage };
+        hz.read_n += 1;
+    }
+    return hazard;
+}
+
+/// Applies a layout transition by the barrier `b` to `hz`. The transition is a write that has to wait for what came before (unless
+/// the old layout is UNDEFINED, which discards it): a hazard when `b` does not cover the last write or a read. What follows it has
+/// to be inside the second scope.
+fn transitionHz(hz: *Hz, b: BarScope, dst_stage: u64, from_undefined: bool) bool {
+    var hazard = false;
+    if (!from_undefined) {
+        hazard = !coversWrite(hz, b);
+        for (hz.reads[0..hz.read_n]) |r| {
+            if (b.src_stage & (r.stage | r.ordered) == 0) hazard = true;
+        }
+    }
+    hz.* = .{ .w = .{ .stage = dst_stage, .access = vc.VK_ACCESS_2_MEMORY_WRITE_BIT } };
+    addVisible(hz, .{ .stage = b.dst_stage, .access = b.dst_access });
+    return hazard;
+}
+
+/// A byte range of a buffer and its hazard record.
+const Seg = struct { lo: u64, hi: u64, hz: Hz = .{} };
+
+/// Splits the segments of `list` so that none crosses `at`.
+fn splitAt(list: *std.ArrayList(Seg), at: u64) void {
+    for (list.items) |*s| {
+        if (s.lo < at and at < s.hi) {
+            const tail: Seg = .{ .lo = at, .hi = s.hi, .hz = s.hz };
+            s.hi = at;
+            list.append(std.heap.page_allocator, tail) catch @panic("fake: out of memory");
+            return;
+        }
+    }
+}
+
+/// Makes `list` cover `[lo, hi)` with segments that stay inside it.
+fn coverRange(list: *std.ArrayList(Seg), lo: u64, hi: u64) void {
+    splitAt(list, lo);
+    splitAt(list, hi);
+    var pos = lo;
+    while (pos < hi) {
+        var next = hi;
+        var inside = false;
+        for (list.items) |s| {
+            if (s.lo <= pos and pos < s.hi) {
+                pos = s.hi;
+                inside = true;
+                break;
+            }
+            if (s.lo > pos) next = @min(next, s.lo);
+        }
+        if (inside) continue;
+        list.append(std.heap.page_allocator, .{ .lo = pos, .hi = next }) catch @panic("fake: out of memory");
+        pos = next;
+    }
+}
+
+/// A use of bytes `[lo, hi)` of buffer `i`: a hazard if the last write to any of them is not yet visible to it.
+fn touchBuffer(i: usize, lo: u64, hi: u64, u: Scope) void {
+    if (hi <= lo) return;
+    const list = &bufs[i].segs;
+    coverRange(list, lo, hi);
+    var hazard = false;
+    for (list.items) |*s| {
+        if (s.lo >= lo and s.hi <= hi) hazard = useHz(&s.hz, u) or hazard;
+    }
+    if (hazard) violate(@src());
+}
 
 /// What an image barrier of the last test did, for tests to read: `seen.image_barrier_log[i % log_len]` for the `i`th.
 pub const BarrierRecord = struct { image: usize, old: vc.VkImageLayout, new: vc.VkImageLayout, src_stage: u64, src_access: u64, dst_stage: u64, dst_access: u64 };
@@ -2500,13 +2851,10 @@ fn formatAspects(f: vc.VkFormat) u32 {
     return if (mask == 0) vc.VK_IMAGE_ASPECT_COLOR_BIT else mask;
 }
 
-/// How many subresources (mip, layer, and depth or stencil) an image can have for the hazard model.
-const dirty_bits = 512;
-
-/// Checks and records a use of the subresources `mips` levels from `mip` and `layers` layers from `layer`, in the aspects of
-/// `aspect_mask`, of image `i`: a hazard if the last write to one of them is not yet visible. `writes` marks them dirty after.
-/// Disjoint subresources never conflict (clearing two layers back to back needs no barrier between).
-fn touch(i: usize, mip: u32, mips: u32, layer: u32, layers: u32, aspect_mask: u32, writes: bool) void {
+/// Checks and records a use `u` of the subresources `mips` levels from `mip` and `layers` layers from `layer`, in the aspects of
+/// `aspect_mask`, of image `i`: a hazard if the last write to one of them is not yet visible to it, or `u` is a write that earlier
+/// reads are not ordered before. Disjoint subresources never conflict (clearing two layers back to back needs no barrier between).
+fn touch(i: usize, mip: u32, mips: u32, layer: u32, layers: u32, aspect_mask: u32, u: Scope) void {
     const im = &imgs[i];
     if (im.wait_mask != 0) violate(@src()); // used before a barrier chained to the acquire wait
     if (mip + mips > im.mips or layer + layers > im.layers) return; // out of range: the caller counts that
@@ -2517,15 +2865,28 @@ fn touch(i: usize, mip: u32, mips: u32, layer: u32, layers: u32, aspect_mask: u3
         var l = layer;
         while (l < layer + layers) : (l += 1) {
             for (planes_hit, 0..) |hit, p| {
-                if (!hit) continue;
-                const bit = (@as(usize, m) * im.layers + l) * 2 + p;
-                if (bit >= dirty_bits) @panic("fake: an image with more subresources than the hazard model holds");
-                hazard = hazard or im.dirty.isSet(bit);
-                if (writes) im.dirty.set(bit);
+                if (hit) hazard = useHz(&im.hz[subresourceBit(im.*, m, l, p)], u) or hazard;
             }
         }
     }
     if (hazard) violate(@src());
+}
+
+/// The index of plane `p` (0: color or depth, 1: stencil) of mip `m`, layer `l` in `Img.hz`.
+fn subresourceBit(im: Img, m: u32, l: u32, p: usize) usize {
+    return (@as(usize, m) * im.layers + l) * 2 + p;
+}
+
+/// Gives a new image its hazard records.
+fn allocHazards(im: *Img) void {
+    im.hz = std.heap.page_allocator.alloc(Hz, @as(usize, im.mips) * im.layers * 2) catch @panic("fake: out of memory");
+    @memset(im.hz, .{});
+}
+
+/// Frees the hazard records of an image.
+fn freeHazards(im: *Img) void {
+    std.heap.page_allocator.free(im.hz);
+    im.hz = &.{};
 }
 
 const View = struct {
@@ -2628,11 +2989,11 @@ fn subresourceOffset(im: Img, mip: u32, layer: u32) u64 {
 }
 
 fn imageIndex(i: vc.VkImage) usize {
-    return (@intFromPtr(i) - image_tag) / 8;
+    return slotOf(i, image_tag);
 }
 
 fn viewIndex(v: vc.VkImageView) usize {
-    return (@intFromPtr(v) - view_tag) / 8;
+    return slotOf(v, view_tag);
 }
 
 fn imageBusy(im: Img) bool {
@@ -2687,12 +3048,82 @@ var pass_samples: u32 = 0;
 /// Command pools created so far (the pool handle is its index), reset with the fake.
 var pool_count: usize = 0;
 
+/// The kinds of object a command names by handle. A handle carries the generation its slot had when the object was made, and
+/// destroying the object bumps the slot's generation (`gens`), so a recorded command that names an object that is gone, whose slot
+/// something else may have taken, is caught when it executes (`Cmd.refs`).
+const Kind = enum { buffer, image, view, set, pipeline, sampler, query_pool };
+
+/// The current generation of every slot of each kind, kept across a destroy and cleared by `reset`.
+var gens: [std.enums.values(Kind).len][256]u32 = @splat(@splat(0));
+
+/// The handle of slot `i` of `kind`: `tag` and the slot's index, and its generation above bit 32.
+fn mkHandle(comptime T: type, kind: Kind, tag: usize, i: usize) T {
+    return handle(T, tag + i * 8 + (@as(usize, gens[@backingInt(kind)][i]) << 32));
+}
+
+/// The slot a handle of `tag` names.
+fn slotOf(h: anytype, tag: usize) usize {
+    return ((@intFromPtr(h) - tag) & 0xFFFF_FFFF) / 8;
+}
+
+/// The generation a handle of `tag` carries.
+fn genOf(h: anytype, tag: usize) u32 {
+    return @intCast((@intFromPtr(h) - tag) >> 32);
+}
+
+/// Retires slot `i` of `kind`: handles made before this are stale.
+fn retire(kind: Kind, i: usize) void {
+    gens[@backingInt(kind)][i] +%= 1;
+}
+
+/// An object a recorded command names, and the generation of its handle.
+const Ref = struct { kind: Kind, slot: u32, gen: u32 };
+
 const Cmd = struct {
     inflight: bool = false,
     used: bool = false,
     pool: usize = 0,
     state: enum { initial, recording, executable } = .initial,
     ops: std.ArrayList(Op) = .empty,
+    /// Every object the recorded commands name by handle.
+    refs: std.ArrayList(Ref) = .empty,
+
+    /// Notes that this command buffer names the object `h` of `kind` and returns its slot.
+    fn ref(self: *Cmd, kind: Kind, tag: usize, h: anytype) usize {
+        const i = slotOf(h, tag);
+        self.refs.append(std.heap.page_allocator, .{ .kind = kind, .slot = @intCast(i), .gen = genOf(h, tag) }) catch @panic("fake: out of memory");
+        return i;
+    }
+
+    fn buf(self: *Cmd, h: vc.VkBuffer) usize {
+        return self.ref(.buffer, buffer_tag, h);
+    }
+
+    fn img(self: *Cmd, h: vc.VkImage) usize {
+        return self.ref(.image, image_tag, h);
+    }
+
+    fn view(self: *Cmd, h: vc.VkImageView) usize {
+        return self.ref(.view, view_tag, h);
+    }
+
+    fn set(self: *Cmd, h: vc.VkDescriptorSet) usize {
+        return self.ref(.set, set_tag, h);
+    }
+
+    fn pipeline(self: *Cmd, h: vc.VkPipeline) usize {
+        return self.ref(.pipeline, pipeline_tag, h);
+    }
+
+    fn queryPool(self: *Cmd, h: vc.VkQueryPool) usize {
+        return self.ref(.query_pool, query_pool_tag, h);
+    }
+
+    /// Whether an object this command names has been destroyed since it was recorded.
+    fn stale(self: *const Cmd) bool {
+        for (self.refs.items) |r| if (gens[@backingInt(r.kind)][r.slot] != r.gen) return true;
+        return false;
+    }
 };
 
 var mems: [64]Mem = @splat(.{});
@@ -2704,7 +3135,7 @@ fn memoryIndex(m: vc.VkDeviceMemory) usize {
 }
 
 fn bufferIndex(b: vc.VkBuffer) usize {
-    return (@intFromPtr(b) - buffer_tag) / 8;
+    return slotOf(b, buffer_tag);
 }
 
 fn cmdIndex(cmd: vc.VkCommandBuffer) usize {
@@ -2754,9 +3185,20 @@ const Run = struct {
     barrier: ?vc.VkMemoryBarrier2 = null,
 };
 
-/// Whether every group of `layout` has a bound set of an identical layout, all of whose bindings were written. Counts a violation
-/// and says no otherwise.
-fn setsBound(run: *const Run, layout: PipeLayout) bool {
+/// The pipeline stages (one mask) that shader stages `stages` (`VkShaderStageFlags`) run in.
+fn pipelineStages(stages: u32) u64 {
+    var m: u64 = 0;
+    if (stages & vc.VK_SHADER_STAGE_VERTEX_BIT != 0) m |= vc.VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
+    if (stages & vc.VK_SHADER_STAGE_FRAGMENT_BIT != 0) m |= vc.VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+    if (stages & vc.VK_SHADER_STAGE_COMPUTE_BIT != 0) m |= vc.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    return m;
+}
+
+/// Whether every group of `layout` has a bound set of an identical layout, all of whose bindings were written, and the objects they
+/// name are the ones that were written. Counts a violation and says no otherwise. The bindings visible to `shader_stages` are
+/// then used as the shader of pipeline `p` uses them: a uniform buffer is read, a storage buffer or image is read and, unless the
+/// shader says it is `NonWritable`, written, a sampled image is sampled.
+fn setsBound(run: *const Run, layout: PipeLayout, p: *const FakePipeline, shader_stages: u32) bool {
     for (layout.sets[0..layout.count], 0..) |want, i| {
         if (bad(run.sets[i] == null, @src())) return false;
         const si = run.sets[i].?;
@@ -2766,18 +3208,29 @@ fn setsBound(run: *const Run, layout: PipeLayout) bool {
         for (have.bindings[0..have.count], need.bindings[0..need.count]) |a, b| {
             if (bad(a.binding != b.binding or a.descriptor_type != b.descriptor_type or a.stages != b.stages, @src())) return false;
         }
-        for (sets[si].written[0..have.count]) |w| {
+        for (sets[si].written[0..have.count], have.bindings[0..have.count]) |w, bind| {
             if (bad(w == null, @src())) return false; // a binding the shader may read was never written
+            const stages = pipelineStages(bind.stages & shader_stages);
+            const writes = bind.descriptor_type != vc.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER and bind.descriptor_type != vc.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE and p.shader_bindings.mayWrite(i, bind.binding);
             switch (w.?) {
-                .buffer => |d| if (bad(!bufs[d.buffer].used or !bufs[d.buffer].bound, @src())) return false,
-                .sampler => |s| if (bad(!samplers[s].used, @src())) return false,
+                .buffer => |d| {
+                    if (bad(gens[@backingInt(Kind.buffer)][d.buffer] != d.gen or !bufs[d.buffer].used or !bufs[d.buffer].bound, @src())) return false;
+                    if (stages == 0) continue;
+                    const access: u64 = if (bind.descriptor_type == vc.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) vc.VK_ACCESS_2_UNIFORM_READ_BIT else vc.VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+                        (if (writes) vc.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT else 0);
+                    touchBuffer(d.buffer, d.offset, d.offset + d.range, .{ .stage = stages, .access = access });
+                },
+                .sampler => |sm| if (bad(gens[@backingInt(Kind.sampler)][sm.slot] != sm.gen or !samplers[sm.slot].used, @src())) return false,
                 .image => |d| {
                     const v = views[d.view];
-                    if (bad(!v.used or !imgs[v.image].used or !imgs[v.image].bound, @src())) return false;
+                    if (bad(gens[@backingInt(Kind.view)][d.view] != d.gen or !v.used or !imgs[v.image].used or !imgs[v.image].bound, @src())) return false;
                     // The descriptor was written with the layout the image is to be in when the shader reads it.
                     if (bad(imgs[v.image].layout != d.layout, @src())) return false;
                     seen.image_descriptor_reads += 1;
-                    touch(v.image, v.base_mip, v.mips, v.base_layer, v.layers, v.aspect, false);
+                    if (stages == 0) continue;
+                    const access: u64 = if (bind.descriptor_type == vc.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) vc.VK_ACCESS_2_SHADER_SAMPLED_READ_BIT else vc.VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+                        (if (writes) vc.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT else 0);
+                    touch(v.image, v.base_mip, v.mips, v.base_layer, v.layers, v.aspect, .{ .stage = stages, .access = access });
                 },
             }
         }
@@ -2787,9 +3240,10 @@ fn setsBound(run: *const Run, layout: PipeLayout) bool {
 
 fn execDispatch(run: *Run, count: [3]u32) void {
     defer run.barrier = null;
+    if (bad(pass_active, @src())) return; // a dispatch is outside a render pass
     const pl = run.pipeline orelse return violate(@src());
     if (bad(pipelines[pl].graphics, @src())) return;
-    if (!setsBound(run, pipe_layouts[pipelines[pl].layout])) return;
+    if (!setsBound(run, pipe_layouts[pipelines[pl].layout], &pipelines[pl], vc.VK_SHADER_STAGE_COMPUTE_BIT)) return;
     if (seen.dispatches < seen.dispatch_log.len) {
         const b = run.barrier;
         seen.dispatch_log[seen.dispatches] = .{
@@ -2822,17 +3276,19 @@ fn execDraw(run: *Run, d: @FieldType(Op, "draw")) void {
     const pass_stencil_format = if (pass_stencil) |a| imgs[views[a.view].image].format else 0;
     if (bad(p.depth_format != pass_depth_format or p.stencil_format != pass_stencil_format or p.samples != pass_samples, @src())) return;
     if (bad((pass_depth != null and pass_depth.?.store == vc.VK_ATTACHMENT_STORE_OP_NONE and p.depth_write) or (pass_stencil != null and pass_stencil.?.store == vc.VK_ATTACHMENT_STORE_OP_NONE and p.stencil_write), @src())) return;
-    if (!setsBound(run, pipe_layouts[p.layout])) return;
+    if (!setsBound(run, pipe_layouts[p.layout], &p, vc.VK_SHADER_STAGE_VERTEX_BIT | vc.VK_SHADER_STAGE_FRAGMENT_BIT)) return;
     const viewport = run.viewport orelse return violate(@src());
     const scissor = run.scissor orelse return violate(@src());
     for (p.bindings, 0..) |binding, i| {
         if (!binding.described or binding.attributes == 0) continue;
         const v = run.vertex[i] orelse return violate(@src());
         if (bad(!bufs[v.buffer].used or !bufs[v.buffer].bound or bufs[v.buffer].usage & vc.VK_BUFFER_USAGE_VERTEX_BUFFER_BIT == 0, @src())) return;
+        touchBuffer(v.buffer, v.offset, bufs[v.buffer].size, .{ .stage = stg.vertex_input, .access = vc.VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT });
     }
     if (d.indexed) {
         const ix = run.index orelse return violate(@src());
         if (bad(!bufs[ix.buffer].used or !bufs[ix.buffer].bound or bufs[ix.buffer].usage & vc.VK_BUFFER_USAGE_INDEX_BUFFER_BIT == 0, @src())) return;
+        touchBuffer(ix.buffer, ix.offset, bufs[ix.buffer].size, .{ .stage = stg.index_input, .access = vc.VK_ACCESS_2_INDEX_READ_BIT });
     }
     var info: Draw = .{
         .indexed = d.indexed,
@@ -2855,93 +3311,188 @@ fn execDraw(run: *Run, d: @FieldType(Op, "draw")) void {
     if (config.on_draw) |hook| hook(&info);
 }
 
+/// Executes one `vkCmdPipelineBarrier2`: every barrier is judged against the state before the call, covers the resources it names
+/// (a memory barrier all of them), and an image barrier also moves the image's layout.
+fn execBarrier(b: anytype) void {
+    var global: [8]BarScope = undefined;
+    for (b.mems[0..b.count], global[0..b.count]) |m, *out| out.* = barScope(m.src_stage, m.src_access, m.dst_stage, m.dst_access);
+    const globals = global[0..b.count];
+    // What the image barriers say about each image: its first scope has to cover a swapchain acquire's wait, its aspects are all
+    // the image has, and the layout it leaves is the one the image is in.
+    for (b.images[0..b.image_count]) |ib| {
+        logBarrier(ib);
+        seen.image_barriers += 1;
+        const im = &imgs[ib.img];
+        if (im.wait_mask != 0) {
+            if (!covers(ib.src_stage, im.wait_mask)) violate(@src());
+            im.wait_mask = 0;
+        }
+        // The barrier names every aspect the image has: a depth-stencil image needs both in one barrier.
+        if (bad(ib.aspect != formatAspects(im.format), @src())) continue;
+        // The old layout must be what the image is in (UNDEFINED discards the contents, which is allowed but the port
+        // never does it for an image that has any).
+        if (ib.old != im.layout and ib.old != vc.VK_IMAGE_LAYOUT_UNDEFINED) violate(@src());
+        if (ib.old == vc.VK_IMAGE_LAYOUT_UNDEFINED and im.layout != vc.VK_IMAGE_LAYOUT_UNDEFINED and !im.swap) violate(@src());
+        if (!ib.whole) violate(@src()); // the fake tracks one layout per image
+        im.layout = ib.new;
+    }
+    // Images: each subresource takes the memory barriers and the image barriers of its image whose range holds it. A layout
+    // transition replaces what the subresource held (see `transitionHz`).
+    for (&imgs, 0..) |*im, k| {
+        if (!im.used) continue;
+        const mips_n: u32 = im.mips;
+        const aspects = formatAspects(im.format);
+        var hazard = false; // one violation for an image, however many subresources of it are in the wrong
+        var m: u32 = 0;
+        while (m < mips_n) : (m += 1) {
+            var l: u32 = 0;
+            while (l < im.layers) : (l += 1) {
+                for (0..2) |p| {
+                    // Plane 0 is the color or depth aspect, plane 1 the stencil one.
+                    if (aspects & (if (p == 0) ~@as(u32, vc.VK_IMAGE_ASPECT_STENCIL_BIT) else vc.VK_IMAGE_ASPECT_STENCIL_BIT) == 0) continue;
+                    var scopes: [16]BarScope = undefined;
+                    var n: usize = 0;
+                    for (globals) |g| {
+                        scopes[n] = g;
+                        n += 1;
+                    }
+                    var transition: ?BarScope = null;
+                    var transition_stage: u64 = 0;
+                    var from_undefined = false;
+                    for (b.images[0..b.image_count]) |ib| {
+                        if (ib.img != k or ib.aspect != formatAspects(im.format)) continue;
+                        const lvl = if (ib.levels == vc.VK_REMAINING_MIP_LEVELS) im.mips - ib.base_mip else ib.levels;
+                        const lay = if (ib.layers == vc.VK_REMAINING_ARRAY_LAYERS) im.layers - ib.base_layer else ib.layers;
+                        if (m < ib.base_mip or m >= ib.base_mip + lvl or l < ib.base_layer or l >= ib.base_layer + lay) continue;
+                        const sc = barScope(ib.src_stage, ib.src_access, ib.dst_stage, ib.dst_access);
+                        if (ib.old != ib.new) {
+                            transition = sc;
+                            transition_stage = ib.dst_stage;
+                            from_undefined = ib.old == vc.VK_IMAGE_LAYOUT_UNDEFINED;
+                        } else {
+                            scopes[n] = sc;
+                            n += 1;
+                        }
+                    }
+                    const hz = &im.hz[subresourceBit(im.*, m, l, p)];
+                    if (transition) |t| {
+                        hazard = transitionHz(hz, t, transition_stage, from_undefined) or hazard;
+                    } else applyBarriers(hz, scopes[0..n]);
+                }
+            }
+        }
+        if (hazard) violate(@src());
+    }
+    // Buffers: the memory barriers, and the buffer barriers that name them.
+    for (&bufs, 0..) |*buf, k| {
+        if (!buf.used) continue;
+        for (b.bufs[0..b.buf_count]) |bb| {
+            if (bb.buf != k) continue;
+            const hi = if (bb.size == vc.VK_WHOLE_SIZE) buf.size else bb.offset + bb.size;
+            splitAt(&buf.segs, bb.offset);
+            splitAt(&buf.segs, hi);
+        }
+        for (buf.segs.items) |*seg| {
+            var scopes: [16]BarScope = undefined;
+            var n: usize = 0;
+            for (globals) |g| {
+                scopes[n] = g;
+                n += 1;
+            }
+            for (b.bufs[0..b.buf_count]) |bb| {
+                if (bb.buf != k) continue;
+                const hi = if (bb.size == vc.VK_WHOLE_SIZE) buf.size else bb.offset + bb.size;
+                if (seg.lo < bb.offset or seg.hi > hi) continue;
+                scopes[n] = barScope(bb.scope.src_stage, bb.scope.src_access, bb.scope.dst_stage, bb.scope.dst_access);
+                n += 1;
+            }
+            applyBarriers(&seg.hz, scopes[0..n]);
+        }
+    }
+}
+
+/// The ops that are not allowed inside a render pass: transfers, clears, barriers, dispatches and query copies and resets.
+fn outsideOnly(op: Op) bool {
+    return switch (op) {
+        .copy, .fill, .barrier, .buffer_image, .image_image, .clear_image, .dispatch, .reset_queries, .copy_queries => true,
+        else => false,
+    };
+}
+
 fn execute(cmd: *Cmd) void {
     if (cmd.state != .executable) violate(@src());
+    // A command that names something destroyed since it was recorded is invalid as a whole.
+    if (bad(cmd.stale(), @src())) return;
     var run: Run = .{};
-    for (cmd.ops.items) |op| switch (op) {
-        .copy => |cp| {
-            const src = bufferBytes(cp.src, cp.src_offset, cp.size);
-            const dst = bufferBytes(cp.dst, cp.dst_offset, cp.size);
-            const broken = src == null or dst == null or cp.size == 0 or cp.src == cp.dst or
-                bufs[cp.src].usage & vc.VK_BUFFER_USAGE_TRANSFER_SRC_BIT == 0 or bufs[cp.dst].usage & vc.VK_BUFFER_USAGE_TRANSFER_DST_BIT == 0;
-            if (bad(broken, @src())) continue;
-            @memcpy(dst.?, src.?);
-            seen.copies += 1;
-        },
-        .fill => |f| {
-            const dst = bufferBytes(f.dst, f.offset, f.size) orelse return violate(@src());
-            if (f.size % 4 != 0 or f.offset % 4 != 0) violate(@src());
-            for (dst) |*byte| byte.* = @truncate(f.value);
-            seen.fills += 1;
-        },
-        .barrier => |b| {
-            if (b.count != 0 and run.barrier == null) run.barrier = b.first;
-            seen.barrier_calls += 1;
-            seen.memory_barriers += b.count;
-            seen.last_barrier_src_stage = b.first.srcStageMask;
-            seen.last_barrier_dst_stage = b.first.dstStageMask;
-            seen.last_barrier_src_access = b.first.srcAccessMask;
-            seen.last_barrier_dst_access = b.first.dstAccessMask;
-            if (b.first.dstStageMask == vc.VK_PIPELINE_STAGE_2_HOST_BIT) seen.host_barriers += 1;
-            // A memory barrier whose first scope has write accesses makes every earlier write visible (the fake does not track
-            // stages, only whether a write was ever followed by such a barrier).
-            if (b.mem_src_access & write_accesses != 0) {
-                for (&imgs) |*im| im.dirty = .empty;
-            }
-            for (b.images[0..b.image_count]) |ib| {
-                logBarrier(ib);
-                seen.image_barriers += 1;
-                const im = &imgs[ib.img];
-                if (im.wait_mask != 0) {
-                    if (!covers(ib.src_stage, im.wait_mask)) violate(@src());
-                    im.wait_mask = 0;
+    for (cmd.ops.items) |op| {
+        if (outsideOnly(op) and bad(pass_active, @src())) continue;
+        switch (op) {
+            .copy => |cp| {
+                const src = bufferBytes(cp.src, cp.src_offset, cp.size);
+                const dst = bufferBytes(cp.dst, cp.dst_offset, cp.size);
+                const broken = src == null or dst == null or cp.size == 0 or cp.src == cp.dst or
+                    bufs[cp.src].usage & vc.VK_BUFFER_USAGE_TRANSFER_SRC_BIT == 0 or bufs[cp.dst].usage & vc.VK_BUFFER_USAGE_TRANSFER_DST_BIT == 0;
+                if (bad(broken, @src())) continue;
+                touchBuffer(cp.src, cp.src_offset, cp.src_offset + cp.size, .{ .stage = stg.copy, .access = vc.VK_ACCESS_2_TRANSFER_READ_BIT });
+                touchBuffer(cp.dst, cp.dst_offset, cp.dst_offset + cp.size, .{ .stage = stg.copy, .access = vc.VK_ACCESS_2_TRANSFER_WRITE_BIT });
+                @memcpy(dst.?, src.?);
+                seen.copies += 1;
+            },
+            .fill => |f| {
+                const dst = bufferBytes(f.dst, f.offset, f.size) orelse return violate(@src());
+                if (f.size % 4 != 0 or f.offset % 4 != 0) violate(@src());
+                touchBuffer(f.dst, f.offset, f.offset + f.size, .{ .stage = vc.VK_PIPELINE_STAGE_2_CLEAR_BIT, .access = vc.VK_ACCESS_2_TRANSFER_WRITE_BIT });
+                for (dst) |*byte| byte.* = @truncate(f.value);
+                seen.fills += 1;
+            },
+            .barrier => |b| {
+                if (b.count != 0 and run.barrier == null) run.barrier = b.first;
+                seen.barrier_calls += 1;
+                seen.memory_barriers += b.count;
+                seen.last_barrier_src_stage = b.first.srcStageMask;
+                seen.last_barrier_dst_stage = b.first.dstStageMask;
+                seen.last_barrier_src_access = b.first.srcAccessMask;
+                seen.last_barrier_dst_access = b.first.dstAccessMask;
+                if (b.first.dstStageMask == vc.VK_PIPELINE_STAGE_2_HOST_BIT) seen.host_barriers += 1;
+                execBarrier(b);
+            },
+            .bind_pipeline => |bp| {
+                if (bad(!pipelines[bp.pipeline].used or pipelines[bp.pipeline].graphics != (bp.point == vc.VK_PIPELINE_BIND_POINT_GRAPHICS), @src())) continue;
+                run.pipeline = bp.pipeline;
+                run.point = bp.point;
+                seen.pipeline_binds += 1;
+            },
+            .set_viewport => |v| run.viewport = v,
+            .set_scissor => |r| run.scissor = r,
+            .set_stencil_reference => |ref| run.stencil_reference = ref,
+            .bind_vertex => |bv| run.vertex[bv.binding] = .{ .buffer = bv.buffer, .offset = bv.offset },
+            .bind_index => |bi| run.index = .{ .buffer = bi.buffer, .offset = bi.offset, .index_type = bi.index_type },
+            .draw => |d| execDraw(&run, d),
+            .label_begin => run.labels += 1,
+            .label_end => {
+                if (bad(run.labels == 0, @src())) continue;
+                run.labels -= 1;
+            },
+            .bind_sets => |bs| {
+                for (bs.sets[0..bs.count], bs.first..) |si, at| {
+                    if (bad(!sets[si].used, @src())) continue;
+                    run.sets[at] = si;
+                    seen.set_binds += 1;
                 }
-                if (ib.src_access & write_accesses != 0) im.dirty = .empty;
-                // The barrier names every aspect the image has: a depth-stencil image needs both in one barrier.
-                if (bad(ib.aspect != formatAspects(im.format), @src())) continue;
-                // The old layout must be what the image is in (UNDEFINED discards the contents, which is allowed but the port
-                // never does it for an image that has any).
-                if (ib.old != im.layout and ib.old != vc.VK_IMAGE_LAYOUT_UNDEFINED) violate(@src());
-                if (ib.old == vc.VK_IMAGE_LAYOUT_UNDEFINED and im.layout != vc.VK_IMAGE_LAYOUT_UNDEFINED and !im.swap) violate(@src());
-                if (!ib.whole) violate(@src()); // the fake tracks one layout per image
-                im.layout = ib.new;
-            }
-        },
-        .bind_pipeline => |bp| {
-            if (bad(!pipelines[bp.pipeline].used or pipelines[bp.pipeline].graphics != (bp.point == vc.VK_PIPELINE_BIND_POINT_GRAPHICS), @src())) continue;
-            run.pipeline = bp.pipeline;
-            run.point = bp.point;
-            seen.pipeline_binds += 1;
-        },
-        .set_viewport => |v| run.viewport = v,
-        .set_scissor => |r| run.scissor = r,
-        .set_stencil_reference => |ref| run.stencil_reference = ref,
-        .bind_vertex => |bv| run.vertex[bv.binding] = .{ .buffer = bv.buffer, .offset = bv.offset },
-        .bind_index => |bi| run.index = .{ .buffer = bi.buffer, .offset = bi.offset, .index_type = bi.index_type },
-        .draw => |d| execDraw(&run, d),
-        .label_begin => run.labels += 1,
-        .label_end => {
-            if (bad(run.labels == 0, @src())) continue;
-            run.labels -= 1;
-        },
-        .bind_sets => |bs| {
-            for (bs.sets[0..bs.count], bs.first..) |si, at| {
-                if (bad(!sets[si].used, @src())) continue;
-                run.sets[at] = si;
-                seen.set_binds += 1;
-            }
-        },
-        .dispatch => |count| execDispatch(&run, count),
-        .buffer_image => |bi| execBufferImage(bi),
-        .image_image => |ii| execImageImage(ii),
-        .clear_image => |ci| execClear(ci),
-        .begin_rendering => |br| execBegin(br),
-        .end_rendering => execEnd(),
-        .reset_queries => |q| execResetQueries(q),
-        .write_timestamp => |q| execWriteTimestamp(q),
-        .copy_queries => |q| execCopyQueries(q),
-    };
+            },
+            .dispatch => |count| execDispatch(&run, count),
+            .buffer_image => |bi| execBufferImage(bi),
+            .image_image => |ii| execImageImage(ii),
+            .clear_image => |ci| execClear(ci),
+            .begin_rendering => |br| execBegin(br),
+            .end_rendering => execEnd(),
+            .reset_queries => |q| execResetQueries(q),
+            .write_timestamp => |q| execWriteTimestamp(q),
+            .copy_queries => |q| execCopyQueries(q),
+        }
+    }
     if (run.labels != 0) violate(@src()); // a label left open at the end of the command buffer
+    if (bad(pass_active, @src())) execEnd(); // a render pass left open at the end of the command buffer
 }
 
 /// Marks a view and its image as used by the submission that signals `signal`.
@@ -2961,7 +3512,7 @@ fn execBufferImage(bi: anytype) void {
     const im = imgs[bi.img];
     const buf = bufs[bi.buf];
     seen.image_copies += 1;
-    touch(bi.img, bi.region.imageSubresource.mipLevel, 1, bi.region.imageSubresource.baseArrayLayer, bi.region.imageSubresource.layerCount, bi.region.imageSubresource.aspectMask, bi.to_image);
+    touch(bi.img, bi.region.imageSubresource.mipLevel, 1, bi.region.imageSubresource.baseArrayLayer, bi.region.imageSubresource.layerCount, bi.region.imageSubresource.aspectMask, .{ .stage = stg.copy, .access = if (bi.to_image) vc.VK_ACCESS_2_TRANSFER_WRITE_BIT else vc.VK_ACCESS_2_TRANSFER_READ_BIT });
     const sub = r.imageSubresource;
     const want_usage: u32 = if (bi.to_image) vc.VK_IMAGE_USAGE_TRANSFER_DST_BIT else vc.VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     const buf_usage: u32 = if (bi.to_image) vc.VK_BUFFER_USAGE_TRANSFER_SRC_BIT else vc.VK_BUFFER_USAGE_TRANSFER_DST_BIT;
@@ -2982,6 +3533,13 @@ fn execBufferImage(bi: anytype) void {
     // Vulkan wants the offset to be a multiple of the texel size (and of 4 for a depth-stencil image).
     const align_to: u64 = if (sub.aspectMask == vc.VK_IMAGE_ASPECT_COLOR_BIT) texel else 4;
     if (r.bufferOffset % align_to != 0) violate(@src());
+    // The buffer bytes the region reaches: whole rows but the last, which stops with the image's width.
+    const slices = @as(u64, sub.layerCount) * e.depth;
+    if (slices != 0 and e.height != 0 and e.width != 0) {
+        const last_row = (slices - 1) * rows + (e.height - 1);
+        const end = r.bufferOffset + last_row * row_texels * texel + @as(u64, e.width) * texel;
+        touchBuffer(bi.buf, r.bufferOffset, end, .{ .stage = stg.copy, .access = if (bi.to_image) vc.VK_ACCESS_2_TRANSFER_READ_BIT else vc.VK_ACCESS_2_TRANSFER_WRITE_BIT });
+    }
     var layer: u32 = 0;
     while (layer < sub.layerCount) : (layer += 1) {
         const data = subresourceBytesOf(bi.img, sub.mipLevel, sub.baseArrayLayer + layer) orelse return violate(@src());
@@ -3026,8 +3584,8 @@ fn execImageImage(ii: anytype) void {
     const broken_range = sub_s.layerCount != sub_d.layerCount or sub_s.aspectMask != sub_d.aspectMask or sub_s.mipLevel >= src.mips or sub_d.mipLevel >= dst.mips or
         sub_s.baseArrayLayer + sub_s.layerCount > src.layers or sub_d.baseArrayLayer + sub_d.layerCount > dst.layers;
     if (bad(broken_range, @src())) return;
-    touch(ii.src, sub_s.mipLevel, 1, sub_s.baseArrayLayer, sub_s.layerCount, sub_s.aspectMask, false);
-    touch(ii.dst, sub_d.mipLevel, 1, sub_d.baseArrayLayer, sub_d.layerCount, sub_d.aspectMask, true);
+    touch(ii.src, sub_s.mipLevel, 1, sub_s.baseArrayLayer, sub_s.layerCount, sub_s.aspectMask, .{ .stage = stg.copy, .access = vc.VK_ACCESS_2_TRANSFER_READ_BIT });
+    touch(ii.dst, sub_d.mipLevel, 1, sub_d.baseArrayLayer, sub_d.layerCount, sub_d.aspectMask, .{ .stage = stg.copy, .access = vc.VK_ACCESS_2_TRANSFER_WRITE_BIT });
     const pl = plane(src.format, sub_s.aspectMask) orelse return violate(@src());
     const sw = mipDim(src.width, sub_s.mipLevel);
     const sh = mipDim(src.height, sub_s.mipLevel);
@@ -3115,7 +3673,7 @@ fn execClear(ci: anytype) void {
     const mips = if (r.levelCount == vc.VK_REMAINING_MIP_LEVELS) im.mips - r.baseMipLevel else r.levelCount;
     const layers = if (r.layerCount == vc.VK_REMAINING_ARRAY_LAYERS) im.layers - r.baseArrayLayer else r.layerCount;
     if (bad(r.baseMipLevel + mips > im.mips or r.baseArrayLayer + layers > im.layers, @src())) return;
-    touch(ci.img, r.baseMipLevel, mips, r.baseArrayLayer, layers, r.aspectMask, true);
+    touch(ci.img, r.baseMipLevel, mips, r.baseArrayLayer, layers, r.aspectMask, .{ .stage = stg.clear, .access = vc.VK_ACCESS_2_TRANSFER_WRITE_BIT });
     var texel: [16]u8 = undefined;
     const has = formatAspects(im.format);
     if (ci.depth_stencil) {
@@ -3160,7 +3718,9 @@ fn beginDepthAspect(a: Attachment, aspect: u32, br: anytype) void {
     if (bad(broken, @src())) return;
     notePassSamples(im.samples);
     const read_only = a.store == vc.VK_ATTACHMENT_STORE_OP_NONE;
-    touch(v.image, v.base_mip, 1, v.base_layer, 1, aspect, !read_only);
+    const tests = stg.early_tests | stg.late_tests;
+    touch(v.image, v.base_mip, 1, v.base_layer, 1, aspect, .{ .stage = tests, .access = if (read_only) vc.VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT else vc.VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+        (if (a.load == vc.VK_ATTACHMENT_LOAD_OP_LOAD) vc.VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT else 0) });
     if (a.load != vc.VK_ATTACHMENT_LOAD_OP_CLEAR) return;
     seen.pass_clears += 1;
     var texel: [4]u8 = undefined;
@@ -3197,6 +3757,11 @@ fn resolveTexel(f: vc.VkFormat, samples: []const u8, out: []u8) void {
     @memcpy(out, samples[0..tb]);
 }
 
+/// How a pass uses a color attachment it opens with load op `load`: it writes it, and reads it when it keeps what is there.
+fn colorUse(load: vc.VkAttachmentLoadOp) Scope {
+    return .{ .stage = stg.color_output, .access = vc.VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | (if (load == vc.VK_ATTACHMENT_LOAD_OP_LOAD) vc.VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT else 0) };
+}
+
 fn execBegin(br: anytype) void {
     var rec: PassRecord = .{ .colors = br.count, .depth = br.depth != null, .stencil = br.stencil != null };
     if (br.depth) |a| {
@@ -3225,7 +3790,7 @@ fn execBegin(br: anytype) void {
             v.mips != 1 or v.layers != 1 or mipDim(im.width, v.base_mip) < br.width or mipDim(im.height, v.base_mip) < br.height;
         if (bad(broken, @src())) continue;
         notePassSamples(im.samples);
-        touch(v.image, v.base_mip, 1, v.base_layer, 1, vc.VK_IMAGE_ASPECT_COLOR_BIT, true);
+        touch(v.image, v.base_mip, 1, v.base_layer, 1, vc.VK_IMAGE_ASPECT_COLOR_BIT, colorUse(a.load));
         if (a.resolve) |rv| {
             // A resolve target is a single-sampled attachment of the same format and size, and the source is multisampled.
             const rview = views[rv];
@@ -3234,7 +3799,7 @@ fn execBegin(br: anytype) void {
                 !layoutIs(rim.layout, vc.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) or a.resolve_layout != rim.layout or rview.mips != 1 or rview.layers != 1 or
                 mipDim(rim.width, rview.base_mip) < br.width or mipDim(rim.height, rview.base_mip) < br.height;
             if (bad(rbroken, @src())) continue;
-            touch(rview.image, rview.base_mip, 1, rview.base_layer, 1, vc.VK_IMAGE_ASPECT_COLOR_BIT, true);
+            touch(rview.image, rview.base_mip, 1, rview.base_layer, 1, vc.VK_IMAGE_ASPECT_COLOR_BIT, colorUse(vc.VK_ATTACHMENT_LOAD_OP_DONT_CARE));
             rec.resolves += 1;
             if (rec.resolve_mode == 0) rec.resolve_mode = a.resolve_mode;
         }
@@ -3358,6 +3923,8 @@ test "the fake counts a format or a clear value it does not model as a violation
     try vk.check(impl.vkBeginCommandBuffer(cmd, &.{ .sType = vc.VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO }));
     const move: vc.VkImageMemoryBarrier2 = .{
         .sType = vc.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+        .dstStageMask = vc.VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+        .dstAccessMask = vc.VK_ACCESS_2_TRANSFER_WRITE_BIT,
         .oldLayout = vc.VK_IMAGE_LAYOUT_UNDEFINED,
         .newLayout = vc.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
         .image = image,
@@ -3411,7 +3978,10 @@ const Harness = struct {
     fn transition(h: Harness, old: vc.VkImageLayout, new: vc.VkImageLayout, src_access: u64, aspect: u32) void {
         const move: vc.VkImageMemoryBarrier2 = .{
             .sType = vc.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = if (src_access != 0) vc.VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT else 0,
             .srcAccessMask = src_access,
+            .dstStageMask = layoutScope(new).stage,
+            .dstAccessMask = layoutScope(new).access,
             .oldLayout = old,
             .newLayout = new,
             .image = h.image,
@@ -3441,6 +4011,19 @@ const Harness = struct {
 
 const write_bit: u64 = vc.VK_ACCESS_2_TRANSFER_WRITE_BIT;
 
+/// The second scope a test's barrier into `layout` names: what a use in that layout does (a barrier that leaves it out is the
+/// bug the hazard tests make on purpose).
+fn layoutScope(layout: vc.VkImageLayout) Scope {
+    return switch (layout) {
+        vc.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL => .{ .stage = stg.color_output, .access = vc.VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | vc.VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT },
+        vc.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, vc.VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL => .{ .stage = stg.early_tests | stg.late_tests, .access = vc.VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | vc.VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT },
+        vc.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL => .{ .stage = stg.all_transfer, .access = vc.VK_ACCESS_2_TRANSFER_WRITE_BIT },
+        vc.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL => .{ .stage = stg.all_transfer, .access = vc.VK_ACCESS_2_TRANSFER_READ_BIT },
+        vc.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL => .{ .stage = stg.fragment_shader | stg.compute_shader, .access = vc.VK_ACCESS_2_SHADER_SAMPLED_READ_BIT },
+        else => .{ .stage = vc.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, .access = vc.VK_ACCESS_2_MEMORY_READ_BIT | vc.VK_ACCESS_2_MEMORY_WRITE_BIT },
+    };
+}
+
 test "the fake counts a use of an image whose last write no barrier made visible" {
     reset(.{});
     defer reset(.{});
@@ -3459,7 +4042,7 @@ test "the fake counts a use of an image whose last write no barrier made visible
     h.clearColor();
     h.transition(vc.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, vc.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, write_bit, vc.VK_IMAGE_ASPECT_COLOR_BIT);
     h.clearColor();
-    const barrier: vc.VkMemoryBarrier2 = .{ .sType = vc.VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, .srcAccessMask = write_bit };
+    const barrier: vc.VkMemoryBarrier2 = .{ .sType = vc.VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, .srcStageMask = vc.VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, .srcAccessMask = write_bit, .dstStageMask = vc.VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, .dstAccessMask = write_bit };
     impl.vkCmdPipelineBarrier2(h.cmd, &.{ .sType = vc.VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &barrier });
     h.clearColor();
     try h.finish();
@@ -3562,6 +4145,8 @@ const Gfx = struct {
     fn transition(g: *Gfx, im: vc.VkImage, aspect: u32, layout: vc.VkImageLayout) void {
         const move: vc.VkImageMemoryBarrier2 = .{
             .sType = vc.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .dstStageMask = layoutScope(layout).stage,
+            .dstAccessMask = layoutScope(layout).access,
             .oldLayout = vc.VK_IMAGE_LAYOUT_UNDEFINED,
             .newLayout = layout,
             .image = im,
@@ -4244,34 +4829,601 @@ test "the fake counts a read of an image descriptor in another layout than the d
     var layout: PipeLayout = .{ .used = true, .count = 1 };
     layout.sets[0] = li;
     var run: Run = .{};
+    // The shader only reads its storage image (binding 1): it declares it `NonWritable`.
+    var compute_pipeline: FakePipeline = .{};
+    compute_pipeline.shader_bindings.declared.set(1);
     imgs[imageIndex(h.sampled_image)].bound = true; // the descriptors name images that have memory
     imgs[imageIndex(h.storage_image)].bound = true;
     run.sets[0] = setSlot(h.set);
     const before = seen.violations;
-    try std.testing.expect(!setsBound(&run, layout));
+    try std.testing.expect(!setsBound(&run, layout, &compute_pipeline, vc.VK_SHADER_STAGE_COMPUTE_BIT));
     try std.testing.expect(seen.violations > before);
 
     // Once both images are where the descriptors say, the read is clean (the sampled one is read, so it is not dirty either).
     imgs[imageIndex(h.sampled_image)].layout = vc.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     imgs[imageIndex(h.storage_image)].layout = vc.VK_IMAGE_LAYOUT_GENERAL;
     seen.violations = 0;
-    try std.testing.expect(setsBound(&run, layout));
+    try std.testing.expect(setsBound(&run, layout, &compute_pipeline, vc.VK_SHADER_STAGE_COMPUTE_BIT));
     try std.testing.expectEqual(@as(u32, 0), seen.violations);
     try std.testing.expectEqual(@as(u32, 2), seen.image_descriptor_reads);
 
     // A sampled image written and not yet made visible is a hazard for a read.
-    imgs[imageIndex(h.sampled_image)].dirty.set(0);
+    imgs[imageIndex(h.sampled_image)].hz[0].w = .{ .stage = stg.copy, .access = vc.VK_ACCESS_2_TRANSFER_WRITE_BIT };
     seen.violations = 0;
-    _ = setsBound(&run, layout);
+    _ = setsBound(&run, layout, &compute_pipeline, vc.VK_SHADER_STAGE_COMPUTE_BIT);
     try std.testing.expectEqual(@as(u32, 1), seen.violations);
-    imgs[imageIndex(h.sampled_image)].dirty = .empty;
+    imgs[imageIndex(h.sampled_image)].hz[0] = .{};
 
     // A sampler destroyed while the set still names it, and a view too.
     seen.violations = 0;
     const sampler = h.sampler;
     impl.vkDestroySampler(null, sampler, null);
-    try std.testing.expect(!setsBound(&run, layout));
+    try std.testing.expect(!setsBound(&run, layout, &compute_pipeline, vc.VK_SHADER_STAGE_COMPUTE_BIT));
     try std.testing.expect(seen.violations > 0);
     seen.violations = 0;
     h.deinitRest();
+}
+
+// ---------------------------------------------------------------- the hazard model, driven by raw Vulkan calls
+
+const xfer_write = vc.VK_ACCESS_2_TRANSFER_WRITE_BIT;
+const xfer_read = vc.VK_ACCESS_2_TRANSFER_READ_BIT;
+const all_commands = vc.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+const memory_rw = vc.VK_ACCESS_2_MEMORY_READ_BIT | vc.VK_ACCESS_2_MEMORY_WRITE_BIT;
+
+/// A memory barrier from the scope `src` to the scope `dst`.
+fn memBarrier(src: Scope, dst: Scope) vc.VkMemoryBarrier2 {
+    return .{ .sType = vc.VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, .srcStageMask = src.stage, .srcAccessMask = src.access, .dstStageMask = dst.stage, .dstAccessMask = dst.access };
+}
+
+/// An image barrier from the scope `src` to the scope `dst`, over the whole image, from `old` to `new`.
+fn imageBarrier2(im: vc.VkImage, old: vc.VkImageLayout, new: vc.VkImageLayout, src: Scope, dst: Scope) vc.VkImageMemoryBarrier2 {
+    return .{
+        .sType = vc.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+        .srcStageMask = src.stage,
+        .srcAccessMask = src.access,
+        .dstStageMask = dst.stage,
+        .dstAccessMask = dst.access,
+        .oldLayout = old,
+        .newLayout = new,
+        .image = im,
+        .subresourceRange = .{ .aspectMask = vc.VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = vc.VK_REMAINING_MIP_LEVELS, .layerCount = vc.VK_REMAINING_ARRAY_LAYERS },
+    };
+}
+
+/// A buffer barrier from the scope `src` to the scope `dst` over `[offset, offset + size)` of `b`.
+fn bufferBarrier(b: vc.VkBuffer, offset: u64, size: u64, src: Scope, dst: Scope) vc.VkBufferMemoryBarrier2 {
+    return .{ .sType = vc.VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2, .srcStageMask = src.stage, .srcAccessMask = src.access, .dstStageMask = dst.stage, .dstAccessMask = dst.access, .buffer = b, .offset = offset, .size = size };
+}
+
+const xfer_w: Scope = .{ .stage = stg.all_transfer, .access = xfer_write };
+const xfer_r: Scope = .{ .stage = stg.all_transfer, .access = xfer_read };
+const storage_rw: Scope = .{ .stage = stg.compute_shader, .access = vc.VK_ACCESS_2_SHADER_STORAGE_READ_BIT | vc.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT };
+const storage_w: Scope = .{ .stage = stg.compute_shader, .access = vc.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT };
+
+/// Raw calls for the hazard tests: memory for a few buffers and images, one recording command buffer, and helpers for the commands
+/// a test strings together. Nothing is destroyed (`reset` clears the fake).
+const HazardRig = struct {
+    memory: vc.VkDeviceMemory = null,
+    pool: vc.VkCommandPool = null,
+    cmd: vc.VkCommandBuffer = null,
+    next: u64 = 0,
+    // The compute pipeline of `computeSetup`: one storage buffer at binding 0, one storage image at binding 1.
+    set_layout: vc.VkDescriptorSetLayout = null,
+    pipe_layout: vc.VkPipelineLayout = null,
+    pipeline: vc.VkPipeline = null,
+    set: vc.VkDescriptorSet = null,
+
+    fn init() !HazardRig {
+        var r: HazardRig = .{};
+        try vk.check(impl.vkAllocateMemory(null, &.{ .sType = vc.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = 1 << 16 }, null, &r.memory));
+        try vk.check(impl.vkCreateCommandPool(null, &.{ .sType = vc.VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO }, null, &r.pool));
+        try vk.check(impl.vkAllocateCommandBuffers(null, &.{ .sType = vc.VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = r.pool, .commandBufferCount = 1 }, &r.cmd));
+        try vk.check(impl.vkBeginCommandBuffer(r.cmd, &.{ .sType = vc.VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO }));
+        return r;
+    }
+
+    /// A 256-byte buffer for copies, fills and storage.
+    fn buffer(r: *HazardRig) !vc.VkBuffer {
+        var b: vc.VkBuffer = null;
+        const usage = vc.VK_BUFFER_USAGE_TRANSFER_SRC_BIT | vc.VK_BUFFER_USAGE_TRANSFER_DST_BIT | vc.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        try vk.check(impl.vkCreateBuffer(null, &.{ .sType = vc.VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 256, .usage = usage }, null, &b));
+        try vk.check(impl.vkBindBufferMemory2(null, 1, &[_]vc.VkBindBufferMemoryInfo{.{ .sType = vc.VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO, .buffer = b, .memory = r.memory, .memoryOffset = r.next }}));
+        r.next += 256;
+        return b;
+    }
+
+    /// A 4x4 RGBA8 image that copies, clears, storage and attachments can use, bound to the next kilobyte. Its layout is UNDEFINED.
+    fn rawImage(r: *HazardRig, format: vc.VkFormat, usage: u32) !vc.VkImage {
+        var im: vc.VkImage = null;
+        const info: vc.VkImageCreateInfo = .{
+            .sType = vc.VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .imageType = vc.VK_IMAGE_TYPE_2D,
+            .format = format,
+            .extent = .{ .width = 4, .height = 4, .depth = 1 },
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = vc.VK_SAMPLE_COUNT_1_BIT,
+            .tiling = vc.VK_IMAGE_TILING_OPTIMAL,
+            .usage = usage,
+        };
+        try vk.check(impl.vkCreateImage(null, &info, null, &im));
+        try vk.check(impl.vkBindImageMemory2(null, 1, &[_]vc.VkBindImageMemoryInfo{.{ .sType = vc.VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO, .image = im, .memory = r.memory, .memoryOffset = r.next }}));
+        r.next += 1024;
+        return im;
+    }
+
+    /// An image in GENERAL, where every later use is inside the transition's second scope.
+    fn image(r: *HazardRig) !vc.VkImage {
+        const usage = vc.VK_IMAGE_USAGE_TRANSFER_SRC_BIT | vc.VK_IMAGE_USAGE_TRANSFER_DST_BIT | vc.VK_IMAGE_USAGE_STORAGE_BIT;
+        const im = try r.rawImage(vc.VK_FORMAT_R8G8B8A8_UNORM, usage);
+        r.barrier(&.{}, &.{}, &.{imageBarrier2(im, vc.VK_IMAGE_LAYOUT_UNDEFINED, vc.VK_IMAGE_LAYOUT_GENERAL, .{}, .{ .stage = all_commands, .access = memory_rw })});
+        return im;
+    }
+
+    fn barrier(r: HazardRig, mem_barriers: []const vc.VkMemoryBarrier2, bufs_: []const vc.VkBufferMemoryBarrier2, images: []const vc.VkImageMemoryBarrier2) void {
+        impl.vkCmdPipelineBarrier2(r.cmd, &.{
+            .sType = vc.VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .memoryBarrierCount = @intCast(mem_barriers.len),
+            .pMemoryBarriers = if (mem_barriers.len != 0) mem_barriers.ptr else null,
+            .bufferMemoryBarrierCount = @intCast(bufs_.len),
+            .pBufferMemoryBarriers = if (bufs_.len != 0) bufs_.ptr else null,
+            .imageMemoryBarrierCount = @intCast(images.len),
+            .pImageMemoryBarriers = if (images.len != 0) images.ptr else null,
+        });
+    }
+
+    /// A barrier between two scopes (a memory barrier).
+    fn between(r: HazardRig, src: Scope, dst: Scope) void {
+        r.barrier(&.{memBarrier(src, dst)}, &.{}, &.{});
+    }
+
+    fn fill(r: HazardRig, b: vc.VkBuffer, offset: u64, size: u64) void {
+        impl.vkCmdFillBuffer(r.cmd, b, offset, size, 7);
+    }
+
+    fn copy(r: HazardRig, src: vc.VkBuffer, dst: vc.VkBuffer, src_offset: u64, dst_offset: u64, size: u64) void {
+        const region: vc.VkBufferCopy = .{ .srcOffset = src_offset, .dstOffset = dst_offset, .size = size };
+        impl.vkCmdCopyBuffer(r.cmd, src, dst, 1, &region);
+    }
+
+    fn clear(r: HazardRig, im: vc.VkImage, layout: vc.VkImageLayout) void {
+        const zero: vc.VkClearColorValue = .{ .uint32 = .{ 0, 0, 0, 0 } };
+        const range: vc.VkImageSubresourceRange = .{ .aspectMask = vc.VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1 };
+        impl.vkCmdClearColorImage(r.cmd, im, layout, &zero, 1, &range);
+    }
+
+    /// Reads the whole image into `b`.
+    fn readImage(r: HazardRig, im: vc.VkImage, layout: vc.VkImageLayout, b: vc.VkBuffer) void {
+        const region: vc.VkBufferImageCopy = .{ .imageSubresource = .{ .aspectMask = vc.VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1 }, .imageExtent = .{ .width = 4, .height = 4, .depth = 1 } };
+        impl.vkCmdCopyImageToBuffer(r.cmd, im, layout, b, 1, &region);
+    }
+
+    /// The compute pipeline over a storage buffer (binding 0) and a storage image (binding 1), whose descriptors name `b` and
+    /// `im`. `read_only` has the shader declare both `NonWritable`, as the WGSL emitter does for a `read` binding.
+    fn computeSetup(r: *HazardRig, b: vc.VkBuffer, im: vc.VkImage, read_only: bool) !void {
+        const decorate = [_]u32{ (4 << 16) | 71, 1, 34, 0, (4 << 16) | 71, 1, 33, 0, (4 << 16) | 71, 2, 34, 0, (4 << 16) | 71, 2, 33, 1 };
+        const non_writable = [_]u32{ (3 << 16) | 71, 1, 24, (3 << 16) | 71, 2, 24 };
+        var words: [5 + decorate.len + non_writable.len]u32 = undefined;
+        words[0..5].* = .{ 0x07230203, 0x00010300, 0, 3, 0 };
+        @memcpy(words[5..][0..decorate.len], &decorate);
+        const n = 5 + decorate.len + if (read_only) non_writable.len else 0;
+        if (read_only) @memcpy(words[5 + decorate.len ..][0..non_writable.len], &non_writable);
+        var module: vc.VkShaderModule = null;
+        try vk.check(impl.vkCreateShaderModule(null, &.{ .sType = vc.VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = n * 4, .pCode = &words }, null, &module));
+        const bindings = [_]vc.VkDescriptorSetLayoutBinding{
+            .{ .binding = 0, .descriptorType = vc.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = vc.VK_SHADER_STAGE_COMPUTE_BIT },
+            .{ .binding = 1, .descriptorType = vc.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .descriptorCount = 1, .stageFlags = vc.VK_SHADER_STAGE_COMPUTE_BIT },
+        };
+        try vk.check(impl.vkCreateDescriptorSetLayout(null, &.{ .sType = vc.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 2, .pBindings = &bindings }, null, &r.set_layout));
+        try vk.check(impl.vkCreatePipelineLayout(null, &.{ .sType = vc.VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &r.set_layout }, null, &r.pipe_layout));
+        const stage_info: vc.VkPipelineShaderStageCreateInfo = .{ .sType = vc.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = vc.VK_SHADER_STAGE_COMPUTE_BIT, .module = module, .pName = "main" };
+        try vk.check(impl.vkCreateComputePipelines(null, null, 1, &[_]vc.VkComputePipelineCreateInfo{.{ .sType = vc.VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .stage = stage_info, .layout = r.pipe_layout }}, null, &r.pipeline));
+        const sizes = [_]vc.VkDescriptorPoolSize{ .{ .type = vc.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1 }, .{ .type = vc.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .descriptorCount = 1 } };
+        var dpool: vc.VkDescriptorPool = null;
+        try vk.check(impl.vkCreateDescriptorPool(null, &.{ .sType = vc.VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1, .poolSizeCount = 2, .pPoolSizes = &sizes }, null, &dpool));
+        try vk.check(impl.vkAllocateDescriptorSets(null, &.{ .sType = vc.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = dpool, .descriptorSetCount = 1, .pSetLayouts = &r.set_layout }, &r.set));
+        var view: vc.VkImageView = null;
+        try vk.check(impl.vkCreateImageView(null, &.{ .sType = vc.VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = im, .viewType = vc.VK_IMAGE_VIEW_TYPE_2D, .format = vc.VK_FORMAT_R8G8B8A8_UNORM, .subresourceRange = .{ .aspectMask = vc.VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1 } }, null, &view));
+        const buffer_info: vc.VkDescriptorBufferInfo = .{ .buffer = b, .offset = 0, .range = 256 };
+        const image_info: vc.VkDescriptorImageInfo = .{ .imageView = view, .imageLayout = vc.VK_IMAGE_LAYOUT_GENERAL };
+        const writes = [_]vc.VkWriteDescriptorSet{
+            .{ .sType = vc.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = r.set, .dstBinding = 0, .descriptorCount = 1, .descriptorType = vc.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &buffer_info },
+            .{ .sType = vc.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = r.set, .dstBinding = 1, .descriptorCount = 1, .descriptorType = vc.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &image_info },
+        };
+        impl.vkUpdateDescriptorSets(null, 2, &writes, 0, null);
+    }
+
+    fn dispatch(r: HazardRig) void {
+        impl.vkCmdBindPipeline(r.cmd, vc.VK_PIPELINE_BIND_POINT_COMPUTE, r.pipeline);
+        impl.vkCmdBindDescriptorSets(r.cmd, vc.VK_PIPELINE_BIND_POINT_COMPUTE, r.pipe_layout, 0, 1, &r.set, 0, null);
+        impl.vkCmdDispatch(r.cmd, 1, 1, 1);
+    }
+
+    /// Ends the command buffer and submits it (it executes at once); returns the violations counted so far.
+    fn submit(r: HazardRig) !u32 {
+        try vk.check(impl.vkEndCommandBuffer(r.cmd));
+        const submit_cmd: vc.VkCommandBufferSubmitInfo = .{ .sType = vc.VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = r.cmd };
+        const signal: vc.VkSemaphoreSubmitInfo = .{ .sType = vc.VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .value = 1 };
+        const info: vc.VkSubmitInfo2 = .{ .sType = vc.VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .commandBufferInfoCount = 1, .pCommandBufferInfos = &submit_cmd, .signalSemaphoreInfoCount = 1, .pSignalSemaphoreInfos = &signal };
+        try vk.check(impl.vkQueueSubmit2(null, 1, &info, null));
+        return seen.violations;
+    }
+};
+
+/// Fills `a`, then reads it with a copy, with `between_barrier` (if any) in between; the violations counted.
+fn fillThenCopy(between_barrier: ?vc.VkMemoryBarrier2) !u32 {
+    reset(.{});
+    defer reset(.{});
+    var r = try HazardRig.init();
+    const a = try r.buffer();
+    const b = try r.buffer();
+    r.fill(a, 0, 256);
+    if (between_barrier) |mb| r.barrier(&.{mb}, &.{}, &.{});
+    r.copy(a, b, 0, 0, 64);
+    return r.submit();
+}
+
+test "the fake counts a use of a buffer whose last write no barrier made visible, and a barrier that does fixes it" {
+    // A fill, a copy, a resolve's query copy or a storage write is a write; the next use needs a barrier.
+    try std.testing.expectEqual(@as(u32, 1), try fillThenCopy(null));
+    try std.testing.expectEqual(@as(u32, 0), try fillThenCopy(memBarrier(xfer_w, xfer_r)));
+
+    // A write after a write (two copies into one buffer) is a hazard too.
+    reset(.{});
+    defer reset(.{});
+    var r = try HazardRig.init();
+    const a = try r.buffer();
+    const b = try r.buffer();
+    r.copy(a, b, 0, 0, 64);
+    r.copy(a, b, 64, 0, 64);
+    try std.testing.expectEqual(@as(u32, 1), try r.submit());
+}
+
+test "a barrier makes a write visible only to the stages and accesses of its scopes" {
+    const Case = struct { name: []const u8, barrier: vc.VkMemoryBarrier2, hazards: u32 };
+    const cases = [_]Case{
+        .{ .name = "every scope matches", .barrier = memBarrier(xfer_w, xfer_r), .hazards = 0 },
+        .{ .name = "all commands and all memory", .barrier = memBarrier(.{ .stage = all_commands, .access = vc.VK_ACCESS_2_MEMORY_WRITE_BIT }, .{ .stage = all_commands, .access = vc.VK_ACCESS_2_MEMORY_READ_BIT }), .hazards = 0 },
+        // vkCmdFillBuffer is a CLEAR stage write, a copy is COPY: the groups cover them, COPY alone does not cover the fill
+        .{ .name = "the first scope names COPY, the fill is CLEAR", .barrier = memBarrier(.{ .stage = stg.copy, .access = xfer_write }, xfer_r), .hazards = 1 },
+        .{ .name = "the first scope names another stage", .barrier = memBarrier(.{ .stage = stg.compute_shader, .access = xfer_write }, xfer_r), .hazards = 1 },
+        .{ .name = "the first scope names another access", .barrier = memBarrier(.{ .stage = stg.all_transfer, .access = xfer_read }, xfer_r), .hazards = 1 },
+        .{ .name = "an execution dependency alone (no availability)", .barrier = memBarrier(.{ .stage = stg.all_transfer }, xfer_r), .hazards = 1 },
+        .{ .name = "the second scope names another stage", .barrier = memBarrier(xfer_w, .{ .stage = stg.fragment_shader, .access = xfer_read }), .hazards = 1 },
+        .{ .name = "the second scope names another access", .barrier = memBarrier(xfer_w, .{ .stage = stg.all_transfer, .access = xfer_write }), .hazards = 1 },
+        .{ .name = "the second scope has no access (availability without visibility)", .barrier = memBarrier(xfer_w, .{ .stage = stg.all_transfer }), .hazards = 1 },
+    };
+    for (cases) |case| {
+        const got = try fillThenCopy(case.barrier);
+        if (got != case.hazards) {
+            std.debug.print("hazard model: {s}: expected {d} violations, found {d}\n", .{ case.name, case.hazards, got });
+            return error.TestExpectedEqual;
+        }
+    }
+
+    // Availability and visibility can come in two barriers, chained by their stages ...
+    reset(.{});
+    defer reset(.{});
+    var r = try HazardRig.init();
+    var a = try r.buffer();
+    var b = try r.buffer();
+    r.fill(a, 0, 256);
+    r.between(xfer_w, .{ .stage = stg.compute_shader });
+    r.between(.{ .stage = stg.compute_shader }, xfer_r);
+    r.copy(a, b, 0, 0, 64);
+    try std.testing.expectEqual(@as(u32, 0), try r.submit());
+
+    // ... but a second barrier whose first scope is not the first one's second scope does not continue the chain,
+    reset(.{});
+    r = try HazardRig.init();
+    a = try r.buffer();
+    b = try r.buffer();
+    r.fill(a, 0, 256);
+    r.between(xfer_w, .{ .stage = stg.compute_shader });
+    r.between(.{ .stage = stg.fragment_shader }, xfer_r);
+    r.copy(a, b, 0, 0, 64);
+    try std.testing.expectEqual(@as(u32, 1), try r.submit());
+
+    // and neither do two barriers of one call, which are simultaneous.
+    reset(.{});
+    r = try HazardRig.init();
+    a = try r.buffer();
+    b = try r.buffer();
+    r.fill(a, 0, 256);
+    r.barrier(&.{ memBarrier(xfer_w, .{ .stage = stg.compute_shader }), memBarrier(.{ .stage = stg.compute_shader }, xfer_r) }, &.{}, &.{});
+    r.copy(a, b, 0, 0, 64);
+    try std.testing.expectEqual(@as(u32, 1), try r.submit());
+}
+
+test "a barrier covers only the resources it names" {
+    // A buffer barrier names its buffer and byte range.
+    const Case = struct { name: []const u8, on_b: bool, offset: u64, size: u64, hazards: u32 };
+    const cases = [_]Case{
+        .{ .name = "the buffer and its range", .on_b = false, .offset = 0, .size = 128, .hazards = 0 },
+        .{ .name = "the whole buffer", .on_b = false, .offset = 0, .size = vc.VK_WHOLE_SIZE, .hazards = 0 },
+        .{ .name = "another buffer", .on_b = true, .offset = 0, .size = vc.VK_WHOLE_SIZE, .hazards = 1 },
+        .{ .name = "other bytes of the buffer", .on_b = false, .offset = 128, .size = 128, .hazards = 1 },
+    };
+    for (cases) |case| {
+        reset(.{});
+        var r = try HazardRig.init();
+        const a = try r.buffer();
+        const b = try r.buffer();
+        r.fill(a, 0, 64);
+        r.barrier(&.{}, &.{bufferBarrier(if (case.on_b) b else a, case.offset, case.size, xfer_w, xfer_r)}, &.{});
+        r.copy(a, b, 0, 128, 64);
+        const got = try r.submit();
+        if (got != case.hazards) {
+            std.debug.print("hazard model: a buffer barrier on {s}: expected {d} violations, found {d}\n", .{ case.name, case.hazards, got });
+            return error.TestExpectedEqual;
+        }
+    }
+
+    // Bytes that were not written need no barrier.
+    reset(.{});
+    var r = try HazardRig.init();
+    var a = try r.buffer();
+    var b = try r.buffer();
+    r.fill(a, 0, 64);
+    r.copy(a, b, 64, 0, 64);
+    try std.testing.expectEqual(@as(u32, 0), try r.submit());
+
+    // An unrelated buffer barrier in the same call as nothing does not hide a missing image dependency: the image is not named.
+    const Fix = enum { none, other_buffer, memory, image_barrier, other_image };
+    for (std.enums.values(Fix)) |fix| {
+        reset(.{});
+        r = try HazardRig.init();
+        a = try r.buffer();
+        b = try r.buffer();
+        const im = try r.image();
+        const other = try r.image();
+        r.clear(im, vc.VK_IMAGE_LAYOUT_GENERAL);
+        switch (fix) {
+            .none => {},
+            .other_buffer => r.barrier(&.{}, &.{bufferBarrier(a, 0, vc.VK_WHOLE_SIZE, xfer_w, xfer_r)}, &.{}),
+            .memory => r.between(xfer_w, xfer_r),
+            .image_barrier => r.barrier(&.{}, &.{}, &.{imageBarrier2(im, vc.VK_IMAGE_LAYOUT_GENERAL, vc.VK_IMAGE_LAYOUT_GENERAL, xfer_w, xfer_r)}),
+            .other_image => r.barrier(&.{}, &.{}, &.{imageBarrier2(other, vc.VK_IMAGE_LAYOUT_GENERAL, vc.VK_IMAGE_LAYOUT_GENERAL, xfer_w, xfer_r)}),
+        }
+        r.readImage(im, vc.VK_IMAGE_LAYOUT_GENERAL, b);
+        const expected: u32 = switch (fix) {
+            .memory, .image_barrier => 0,
+            else => 1,
+        };
+        try std.testing.expectEqual(expected, try r.submit());
+    }
+    reset(.{});
+}
+
+test "a write needs an execution dependency on the reads before it, and no memory dependency" {
+    const Case = struct { name: []const u8, barrier: ?vc.VkMemoryBarrier2, hazards: u32 };
+    const cases = [_]Case{
+        .{ .name = "no barrier", .barrier = null, .hazards = 1 },
+        .{ .name = "an execution dependency", .barrier = memBarrier(.{ .stage = stg.all_transfer }, .{ .stage = stg.all_transfer }), .hazards = 0 },
+        .{ .name = "an execution dependency from the reading stage to the writing stage", .barrier = memBarrier(.{ .stage = stg.copy }, .{ .stage = stg.clear }), .hazards = 0 },
+        .{ .name = "from a stage that did not read", .barrier = memBarrier(.{ .stage = stg.compute_shader }, .{ .stage = stg.all_transfer }), .hazards = 1 },
+        .{ .name = "to a stage that does not write", .barrier = memBarrier(.{ .stage = stg.all_transfer }, .{ .stage = stg.fragment_shader }), .hazards = 1 },
+    };
+    for (cases) |case| {
+        reset(.{});
+        var r = try HazardRig.init();
+        const a = try r.buffer();
+        const b = try r.buffer();
+        r.copy(a, b, 0, 0, 64); // reads a
+        if (case.barrier) |mb| r.barrier(&.{mb}, &.{}, &.{});
+        r.fill(a, 0, 64); // writes a
+        const got = try r.submit();
+        if (got != case.hazards) {
+            std.debug.print("hazard model: a write after a read, {s}: expected {d} violations, found {d}\n", .{ case.name, case.hazards, got });
+            return error.TestExpectedEqual;
+        }
+    }
+
+    // The same for an image: a copy out of it, then a clear.
+    for ([_]bool{ false, true }) |ordered| {
+        reset(.{});
+        var r = try HazardRig.init();
+        const b = try r.buffer();
+        const im = try r.image();
+        r.readImage(im, vc.VK_IMAGE_LAYOUT_GENERAL, b);
+        if (ordered) r.between(.{ .stage = stg.all_transfer }, .{ .stage = stg.all_transfer });
+        r.clear(im, vc.VK_IMAGE_LAYOUT_GENERAL);
+        try std.testing.expectEqual(@as(u32, if (ordered) 0 else 1), try r.submit());
+    }
+    reset(.{});
+}
+
+test "a layout transition is a write: it waits for what came before and what follows has to be in its second scope" {
+    // After a write: the first scope has to cover it.
+    const Wait = struct { name: []const u8, src: Scope, hazards: u32 };
+    const waits = [_]Wait{
+        .{ .name = "the write is in the first scope", .src = xfer_w, .hazards = 0 },
+        .{ .name = "no access in the first scope", .src = .{ .stage = stg.all_transfer }, .hazards = 1 },
+        .{ .name = "another stage in the first scope", .src = .{ .stage = stg.compute_shader, .access = xfer_write }, .hazards = 1 },
+    };
+    for (waits) |w| {
+        reset(.{});
+        var r = try HazardRig.init();
+        const b = try r.buffer();
+        const im = try r.image();
+        r.clear(im, vc.VK_IMAGE_LAYOUT_GENERAL);
+        r.barrier(&.{}, &.{}, &.{imageBarrier2(im, vc.VK_IMAGE_LAYOUT_GENERAL, vc.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, w.src, xfer_r)});
+        r.readImage(im, vc.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, b);
+        const got = try r.submit();
+        if (got != w.hazards) {
+            std.debug.print("hazard model: a transition after a write, {s}: expected {d} violations, found {d}\n", .{ w.name, w.hazards, got });
+            return error.TestExpectedEqual;
+        }
+    }
+
+    // After a read: the first scope has to cover the reading stage.
+    for ([_]Scope{ .{ .stage = stg.all_transfer }, .{} }, [_]u32{ 0, 1 }) |src, hazards| {
+        reset(.{});
+        var r = try HazardRig.init();
+        const b = try r.buffer();
+        const im = try r.image();
+        r.readImage(im, vc.VK_IMAGE_LAYOUT_GENERAL, b);
+        r.barrier(&.{}, &.{}, &.{imageBarrier2(im, vc.VK_IMAGE_LAYOUT_GENERAL, vc.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, src, xfer_w)});
+        const got = try r.submit();
+        if (got != hazards) std.debug.print("after a read, first scope stage {x}: expected {d} found {d} (line {d})\n", .{ src.stage, hazards, got, seen.last_violation_line });
+        try std.testing.expectEqual(hazards, got);
+    }
+
+    // What follows: inside the second scope, or a hazard.
+    for ([_]Scope{ xfer_w, .{ .stage = stg.fragment_shader, .access = vc.VK_ACCESS_2_SHADER_SAMPLED_READ_BIT } }, [_]u32{ 0, 1 }) |dst, hazards| {
+        reset(.{});
+        var r = try HazardRig.init();
+        const im = try r.image();
+        r.barrier(&.{}, &.{}, &.{imageBarrier2(im, vc.VK_IMAGE_LAYOUT_GENERAL, vc.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, .{ .stage = all_commands, .access = memory_rw }, dst)});
+        r.clear(im, vc.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        const got = try r.submit();
+        if (got != hazards) std.debug.print("what follows, second scope stage {x}: expected {d} found {d} (line {d})\n", .{ dst.stage, hazards, got, seen.last_violation_line });
+        try std.testing.expectEqual(hazards, got);
+    }
+    reset(.{});
+}
+
+test "a storage write marks what it wrote, unless the shader declares the binding NonWritable" {
+    const Case = struct { name: []const u8, read_only: bool, second: enum { none, dispatch, read_image }, barrier: ?vc.VkMemoryBarrier2, hazards: u32 };
+    const to_storage = memBarrier(storage_w, storage_rw);
+    const to_copy = memBarrier(storage_w, xfer_r);
+    const cases = [_]Case{
+        // a dispatch writes the buffer and the image bound to it; two resources, two violations
+        .{ .name = "a read after a storage write", .read_only = false, .second = .read_image, .barrier = null, .hazards = 1 },
+        .{ .name = "a read after a storage write, with a barrier", .read_only = false, .second = .read_image, .barrier = to_copy, .hazards = 0 },
+        .{ .name = "a dispatch after a storage write", .read_only = false, .second = .dispatch, .barrier = null, .hazards = 2 },
+        .{ .name = "a dispatch after a storage write, with a barrier", .read_only = false, .second = .dispatch, .barrier = to_storage, .hazards = 0 },
+        .{ .name = "a dispatch after a storage write, with a barrier for another access", .read_only = false, .second = .dispatch, .barrier = memBarrier(storage_w, xfer_r), .hazards = 2 },
+        .{ .name = "a read-only shader's reads", .read_only = true, .second = .read_image, .barrier = null, .hazards = 0 },
+        .{ .name = "a read-only shader, twice", .read_only = true, .second = .dispatch, .barrier = null, .hazards = 0 },
+    };
+    for (cases) |case| {
+        reset(.{});
+        var r = try HazardRig.init();
+        const a = try r.buffer();
+        const c = try r.buffer();
+        const im = try r.image();
+        try r.computeSetup(a, im, case.read_only);
+        r.dispatch();
+        if (case.barrier) |mb| r.barrier(&.{mb}, &.{}, &.{});
+        switch (case.second) {
+            .none => {},
+            .dispatch => r.dispatch(),
+            .read_image => r.readImage(im, vc.VK_IMAGE_LAYOUT_GENERAL, c),
+        }
+        const got = try r.submit();
+        if (got != case.hazards) {
+            std.debug.print("hazard model: {s}: expected {d} violations, found {d}\n", .{ case.name, case.hazards, got });
+            return error.TestExpectedEqual;
+        }
+    }
+    reset(.{});
+}
+
+/// A render pass with one color attachment, begun in `r` (the image is set up before it).
+fn beginColorPass(r: *HazardRig) !void {
+    const usage = vc.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vc.VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    const im = try r.rawImage(vc.VK_FORMAT_R8G8B8A8_UNORM, usage);
+    const into_color = layoutScope(vc.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    r.barrier(&.{}, &.{}, &.{imageBarrier2(im, vc.VK_IMAGE_LAYOUT_UNDEFINED, vc.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .{}, into_color)});
+    var v: vc.VkImageView = null;
+    try vk.check(impl.vkCreateImageView(null, &.{ .sType = vc.VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = im, .viewType = vc.VK_IMAGE_VIEW_TYPE_2D, .format = vc.VK_FORMAT_R8G8B8A8_UNORM, .subresourceRange = .{ .aspectMask = vc.VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1 } }, null, &v));
+    const att = attachmentInfo(v, vc.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, vc.VK_ATTACHMENT_LOAD_OP_CLEAR, vc.VK_ATTACHMENT_STORE_OP_STORE);
+    impl.vkCmdBeginRendering(r.cmd, &.{ .sType = vc.VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = .{ .offset = .{ .x = 0, .y = 0 }, .extent = .{ .width = 4, .height = 4 } }, .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &att });
+}
+
+/// A render pass with a depth attachment only (no color), begun in `r`.
+fn beginDepthPass(r: *HazardRig) !void {
+    const im = try r.rawImage(vc.VK_FORMAT_D32_SFLOAT, vc.VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+    const into_depth = layoutScope(vc.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    var barrier = imageBarrier2(im, vc.VK_IMAGE_LAYOUT_UNDEFINED, vc.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, .{}, into_depth);
+    barrier.subresourceRange.aspectMask = vc.VK_IMAGE_ASPECT_DEPTH_BIT;
+    r.barrier(&.{}, &.{}, &.{barrier});
+    var v: vc.VkImageView = null;
+    try vk.check(impl.vkCreateImageView(null, &.{ .sType = vc.VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = im, .viewType = vc.VK_IMAGE_VIEW_TYPE_2D, .format = vc.VK_FORMAT_D32_SFLOAT, .subresourceRange = .{ .aspectMask = vc.VK_IMAGE_ASPECT_DEPTH_BIT, .levelCount = 1, .layerCount = 1 } }, null, &v));
+    const att = attachmentInfo(v, vc.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, vc.VK_ATTACHMENT_LOAD_OP_CLEAR, vc.VK_ATTACHMENT_STORE_OP_STORE);
+    impl.vkCmdBeginRendering(r.cmd, &.{ .sType = vc.VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = .{ .offset = .{ .x = 0, .y = 0 }, .extent = .{ .width = 4, .height = 4 } }, .layerCount = 1, .pDepthAttachment = &att });
+}
+
+test "a copy, clear, fill, barrier, dispatch or query command inside a render pass is a violation, also in a pass with no color attachment" {
+    const Inside = enum { copy, fill, clear, barrier, dispatch, query_reset, query_copy };
+    for ([_]bool{ true, false }) |colored| {
+        for (std.enums.values(Inside)) |what| {
+            reset(timestampDevice());
+            var r = try HazardRig.init();
+            const a = try r.buffer();
+            const b = try r.buffer();
+            const im = try r.image();
+            try r.computeSetup(a, im, true);
+            var queries: vc.VkQueryPool = null;
+            try vk.check(impl.vkCreateQueryPool(null, &.{ .sType = vc.VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = vc.VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2 }, null, &queries));
+            impl.vkCmdResetQueryPool(r.cmd, queries, 0, 2);
+            impl.vkCmdWriteTimestamp2(r.cmd, vc.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, queries, 0);
+            try std.testing.expectEqual(@as(u32, 0), seen.violations);
+            if (colored) try beginColorPass(&r) else try beginDepthPass(&r);
+            switch (what) {
+                .copy => r.copy(a, b, 0, 0, 64),
+                .fill => r.fill(a, 0, 64),
+                .clear => r.clear(im, vc.VK_IMAGE_LAYOUT_GENERAL),
+                .barrier => r.between(xfer_w, xfer_r),
+                .dispatch => r.dispatch(),
+                .query_reset => impl.vkCmdResetQueryPool(r.cmd, queries, 0, 2),
+                .query_copy => impl.vkCmdCopyQueryPoolResults(r.cmd, queries, 0, 1, a, 0, 8, copy_flags),
+            }
+            impl.vkCmdEndRendering(r.cmd);
+            const got = try r.submit();
+            if (got != 1) {
+                std.debug.print("hazard model: {t} in a {s} pass: expected 1 violation, found {d}\n", .{ what, if (colored) "color" else "depth-only", got });
+                return error.TestExpectedEqual;
+            }
+        }
+    }
+    reset(.{});
+}
+
+test "a command that names an object destroyed since it was recorded is a violation, even when its slot was reused" {
+    // The handle carries a generation: a new object in the old slot is another handle.
+    reset(.{});
+    defer reset(.{});
+    var r = try HazardRig.init();
+    const a = try r.buffer();
+    const b = try r.buffer();
+    r.fill(a, 0, 64);
+    impl.vkDestroyBuffer(null, a, null);
+    const again = try r.buffer();
+    try std.testing.expectEqual(bufferIndex(a), bufferIndex(again)); // the slot is taken again, first free ...
+    try std.testing.expect(a != again); // ... under another handle
+    _ = b;
+    try std.testing.expectEqual(@as(u32, 1), try r.submit());
+
+    // An image too, through a copy, and a pipeline through a bind.
+    reset(.{});
+    r = try HazardRig.init();
+    const dst = try r.buffer();
+    var im = try r.image();
+    r.readImage(im, vc.VK_IMAGE_LAYOUT_GENERAL, dst);
+    impl.vkDestroyImage(null, im, null);
+    im = try r.image();
+    try std.testing.expectEqual(@as(u32, 1), try r.submit());
+
+    // A control: nothing destroyed, nothing wrong.
+    reset(.{});
+    r = try HazardRig.init();
+    const x = try r.buffer();
+    r.fill(x, 0, 64);
+    try std.testing.expectEqual(@as(u32, 0), try r.submit());
+}
+
+test "a descriptor that names a buffer destroyed since it was written is a violation when a dispatch uses it" {
+    reset(.{});
+    defer reset(.{});
+    var r = try HazardRig.init();
+    const a = try r.buffer();
+    const im = try r.image();
+    try r.computeSetup(a, im, true);
+    impl.vkDestroyBuffer(null, a, null);
+    _ = try r.buffer(); // takes the slot
+    r.dispatch();
+    try std.testing.expectEqual(@as(u32, 1), try r.submit());
 }

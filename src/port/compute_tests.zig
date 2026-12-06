@@ -61,10 +61,33 @@ pub const Source = struct {
     reflection: abi.WgzShaderReflection,
     spirv: c.WGPUShaderSourceSPIRV,
     desc: c.WGPUShaderModuleDescriptor,
+    /// `words` and then the decorations of the entries' resources, which the fake driver reads to know what a shader may write.
+    buf: [256]u32,
 
+    /// A module of `words` that declares the resources of `entries`: each gets `DescriptorSet` and `Binding` decorations, and a
+    /// read-only one `NonWritable` (what the WGSL emitter writes).
     pub fn init(self: *Source, words: []const u32, entries: []const abi.WgzEntryPoint) void {
+        var n = words.len;
+        @memcpy(self.buf[0..n], words);
+        var id: u32 = if (n > 3) words[3] else 0;
+        for (entries) |e| {
+            for (e.resources[0..e.resource_count]) |r| {
+                const read_only = r.kind == .read_only_storage_buffer or (r.kind == .storage_texture and r.storage_access == c.WGPUStorageTextureAccess_ReadOnly);
+                const decorations = [_][3]u32{ .{ (4 << 16) | 71, 34, r.group }, .{ (4 << 16) | 71, 33, r.binding } };
+                for (decorations) |d| {
+                    self.buf[n..][0..4].* = .{ d[0], id, d[1], d[2] };
+                    n += 4;
+                }
+                if (read_only) {
+                    self.buf[n..][0..3].* = .{ (3 << 16) | 71, id, 24 };
+                    n += 3;
+                }
+                id += 1;
+            }
+        }
+        if (n > 3) self.buf[3] = id;
         self.reflection = .{ .chain = .{ .next = null, .sType = abi.s_type_reflection }, .version = abi.abi_version, .entry_point_count = @intCast(entries.len), .entry_points = entries.ptr };
-        self.spirv = .{ .chain = .{ .next = &self.reflection.chain, .sType = c.WGPUSType_ShaderSourceSPIRV }, .codeSize = @intCast(words.len), .code = words.ptr };
+        self.spirv = .{ .chain = .{ .next = &self.reflection.chain, .sType = c.WGPUSType_ShaderSourceSPIRV }, .codeSize = @intCast(n), .code = &self.buf };
         self.desc = .{ .nextInChain = &self.spirv.chain };
     }
 };
@@ -191,7 +214,7 @@ test "a shader module is made from the SPIR-V words and keeps a copy of the refl
     src.init(&plain_words, &entries);
     const m = module(&rig, &src);
     try t.expectEqual(@as(u32, 1), fake.seen.shader_creates);
-    try t.expectEqual(@as(u32, plain_words.len), fake.seen.last_shader_words);
+    try t.expectEqual(@as(u32, @intCast(src.spirv.codeSize)), fake.seen.last_shader_words);
     try t.expectEqual(@as(usize, 0), rig.errorCount());
     // the descriptor's memory is the caller's again
     name_buf = "XXXX".*;
