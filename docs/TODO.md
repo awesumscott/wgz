@@ -36,6 +36,20 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 </details>
 
 
+- [ ] `01M94CEJW` fake_vk: a hazard model that checks barrier scopes, buffers and storage writes (docs/design/vulkan-backend.md)
+
+  <details><summary>Review 3 of slices b-e: the port's state tracker is right for every…</summary>
+
+  Review 3 of slices b-e: the port's state tracker is right for every path traced, but the fake would not catch a regression in it.
+  - Buffers have no hazard model: a missing barrier after a copy, fill, resolve or storage write is never flagged.
+  - A barrier clears dirty bits if its src access has any write bit: src stage, dst stage and access, and which resource it names are not checked; an unrelated buffer barrier in the same call hides a missing texture dependency.
+  - WAR (a write with no execution dependency on earlier reads) and layout transitions as writes are not modelled.
+  - Storage-image descriptors are touched as reads, so a storage write never marks the image dirty.
+  - Copies, clears, fills, barriers and dispatches inside a render pass are not flagged (query reset and copy use pass_count, 0 for a depth-only pass).
+  - Handle slots are reused first-free, so a destroyed handle whose slot is retaken passes the used checks at execute; give handles a generation.
+
+  </details>
+
 - [s] `01M6SAB01` (seq 6) Vulkan slice b: shader modules from SPIR-V, bind groups and layouts, compute (docs/design/zig-webgpu-port.md#Backends) (docs/design/vulkan-backend.md)
 
   Slice b of docs/design/vulkan-backend.md.
