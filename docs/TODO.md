@@ -76,16 +76,6 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   Slice c3 of docs/design/vulkan-backend.md.
 
-- [s] `01M6SABC1` (seq 10) Vulkan slice e: driver-level fault injection (docs/design/zig-webgpu-port.md#Why) (docs/design/vulkan-backend.md)
-
-  <details><summary>Driven through the same gpu.fault points as the wrapper-level seam, so…</summary>
-
-  Driven through the same gpu.fault points as the wrapper-level seam, so fault_tests run against faults raised inside the implementation, not only faked around it.
-
-  2026-11-06: slice e of docs/design/vulkan-backend.md; the acquire/present hooks need slice d (01M6SABBY).
-
-  </details>
-
 - [s] `01M6SD3J3` (seq 10) Vulkan slice c4: sampling, storage textures, formats, acid scenes (docs/design/vulkan-backend.md)
 
   <details><summary>Slice c4 of docs/design/vulkan-backend.md. The runtime-formatted WGSL…</summary>
