@@ -36,7 +36,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 </details>
 
 
-- [ ] `01M94CEJW` fake_vk: a hazard model that checks barrier scopes, buffers and storage writes (docs/design/vulkan-backend.md)
+- [s] `01M94CEJW` fake_vk: a hazard model that checks barrier scopes, buffers and storage writes (docs/design/vulkan-backend.md)
 
   <details><summary>Review 3 of slices b-e: the port's state tracker is right for every…</summary>
 
