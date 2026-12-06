@@ -195,6 +195,65 @@ test "a failed pool creation makes an invalid set with an out-of-memory error an
     try rig.deinit();
 }
 
+test "a query set made on a lost device is invalid and nothing is reported" {
+    var rig: Rig = undefined;
+    try initTs(&rig, 64);
+    fake.config.fail_at = fake.seen.counted_calls; // vkCreateQueryPool
+    fake.config.fail_result = vc.VK_ERROR_DEVICE_LOST;
+    const first = querySet(&rig, 2);
+    try t.expect(rig.device.isLost());
+    fake.config.fail_at = null;
+    const errors_before = rig.errorCount();
+    const later = querySet(&rig, 3);
+    try t.expectEqual(errors_before, rig.errorCount());
+    try t.expectEqual(@as(i32, 0), fake.seen.live_query_pools);
+    try t.expectEqual(@as(u32, 3), port.wgpuQuerySetGetCount(later));
+    port.wgpuQuerySetRelease(later);
+    port.wgpuQuerySetRelease(first);
+    try rig.deinit();
+}
+
+test "a host allocation that fails while the encoder notes the queries a pass writes fails the encoder and leaks nothing" {
+    var failing: bt.FailOnce = .{ .backing = t.allocator, .fail_at = std.math.maxInt(usize) };
+    devices[0] = tsDevice(64);
+    var rig: Rig = undefined;
+    try rig.initWith(.{ .devices = &devices }, failing.allocator(), true, &timestamp_feature);
+    const out = rig.buffer(resolve_usage, 512);
+    const tex = simple(&rig, 4, 4, rgba8, attachment);
+    const view = viewOf(tex);
+    var out_of_memory: usize = 0;
+    // A set of the most queries takes more room for its flags than the encoder's arena has left, so the arena asks the host.
+    for ([_]u32{4096}) |count| {
+        const set = querySet(&rig, count);
+        var j: usize = 0;
+        while (true) : (j += 1) {
+            failing.failed = false;
+            failing.fail_at = failing.index + j;
+            const enc = rig.encoder();
+            const att: c.WGPURenderPassColorAttachment = .{ .view = view, .depthSlice = tt.undefined_u32, .loadOp = c.WGPULoadOp_Clear, .storeOp = c.WGPUStoreOp_Store };
+            const tw = writes(set, 0, count - 1);
+            const d: c.WGPURenderPassDescriptor = .{ .colorAttachmentCount = 1, .colorAttachments = &att, .timestampWrites = &tw };
+            if (port.wgpuCommandEncoderBeginRenderPass(enc, &d)) |pass| {
+                port.wgpuRenderPassEncoderEnd(pass);
+                port.wgpuRenderPassEncoderRelease(pass);
+            }
+            port.wgpuCommandEncoderResolveQuerySet(enc, set, 0, 1, out, 0);
+            if (port.wgpuCommandEncoderFinish(enc, null)) |cb| port.wgpuCommandBufferRelease(cb);
+            port.wgpuCommandEncoderRelease(enc);
+            failing.fail_at = std.math.maxInt(usize);
+            if (!failing.failed) break;
+            out_of_memory += 1;
+            try t.expect(j < 200);
+        }
+        port.wgpuQuerySetRelease(set);
+    }
+    try t.expect(out_of_memory > 0);
+    port.wgpuTextureViewRelease(view);
+    port.wgpuTextureRelease(tex);
+    port.wgpuBufferRelease(out);
+    try rig.deinit();
+}
+
 // ---------------------------------------------------------------- timestamp writes and resolve
 
 test "a pass's timestamps are written around it in a reset pool, and resolve copies them in query order" {

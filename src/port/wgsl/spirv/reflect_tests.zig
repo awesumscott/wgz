@@ -138,6 +138,19 @@ test "an entry point lists each texture and sampler pair it samples together, th
     try std.testing.expectEqual(@as(usize, 0), r.entry_points[1].pairs.len);
 }
 
+test "a function that samples the same texture and sampler parameters twice lists their pair once" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const r = try reflectText(arena.allocator(),
+        \\@group(0) @binding(0) var a: texture_2d<f32>;
+        \\@group(0) @binding(1) var s: sampler;
+        \\fn twice(t: texture_2d<f32>, sm: sampler) -> vec4f { return textureSampleLevel(t, sm, vec2f(0.0), 0.0) + textureSampleLevel(t, sm, vec2f(1.0), 0.0); }
+        \\@compute @workgroup_size(1) fn main() { let x = twice(a, s); }
+    );
+    try std.testing.expectEqual(@as(usize, 1), r.entry_points[0].pairs.len);
+    try std.testing.expectEqual(reflect.SamplePair{ .texture_group = 0, .texture_binding = 0, .sampler_group = 0, .sampler_binding = 1 }, r.entry_points[0].pairs[0]);
+}
+
 test "a struct with a runtime-sized array counts one element toward the minimum binding size" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();

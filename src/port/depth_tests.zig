@@ -1028,3 +1028,33 @@ test "a pass's depth attachment and resolve target released while the GPU runs i
     try t.expectEqual(@as(i32, 0), fake.seen.live_images);
     try rig.deinit(); // and the fake saw no destroy of an in-flight image or view
 }
+
+test "every compare function and stencil operation maps to its Vulkan one, and a value that names none to null" {
+    const rp = @import("render_pipeline.zig");
+    const compares = [_]struct { c.WGPUCompareFunction, vc.VkCompareOp }{
+        .{ c.WGPUCompareFunction_Never, vc.VK_COMPARE_OP_NEVER },
+        .{ c.WGPUCompareFunction_Less, vc.VK_COMPARE_OP_LESS },
+        .{ c.WGPUCompareFunction_Equal, vc.VK_COMPARE_OP_EQUAL },
+        .{ c.WGPUCompareFunction_LessEqual, vc.VK_COMPARE_OP_LESS_OR_EQUAL },
+        .{ c.WGPUCompareFunction_Greater, vc.VK_COMPARE_OP_GREATER },
+        .{ c.WGPUCompareFunction_NotEqual, vc.VK_COMPARE_OP_NOT_EQUAL },
+        .{ c.WGPUCompareFunction_GreaterEqual, vc.VK_COMPARE_OP_GREATER_OR_EQUAL },
+        .{ c.WGPUCompareFunction_Always, vc.VK_COMPARE_OP_ALWAYS },
+        .{ c.WGPUCompareFunction_Undefined, vc.VK_COMPARE_OP_ALWAYS },
+    };
+    for (compares) |case| try t.expectEqual(@as(?vc.VkCompareOp, case[1]), rp.compareOp(case[0]));
+    try t.expectEqual(@as(?vc.VkCompareOp, null), rp.compareOp(0x7777));
+    const ops = [_]struct { c.WGPUStencilOperation, vc.VkStencilOp }{
+        .{ c.WGPUStencilOperation_Keep, vc.VK_STENCIL_OP_KEEP },
+        .{ c.WGPUStencilOperation_Undefined, vc.VK_STENCIL_OP_KEEP },
+        .{ c.WGPUStencilOperation_Zero, vc.VK_STENCIL_OP_ZERO },
+        .{ c.WGPUStencilOperation_Replace, vc.VK_STENCIL_OP_REPLACE },
+        .{ c.WGPUStencilOperation_Invert, vc.VK_STENCIL_OP_INVERT },
+        .{ c.WGPUStencilOperation_IncrementClamp, vc.VK_STENCIL_OP_INCREMENT_AND_CLAMP },
+        .{ c.WGPUStencilOperation_DecrementClamp, vc.VK_STENCIL_OP_DECREMENT_AND_CLAMP },
+        .{ c.WGPUStencilOperation_IncrementWrap, vc.VK_STENCIL_OP_INCREMENT_AND_WRAP },
+        .{ c.WGPUStencilOperation_DecrementWrap, vc.VK_STENCIL_OP_DECREMENT_AND_WRAP },
+    };
+    for (ops) |case| try t.expectEqual(@as(?vc.VkStencilOp, case[1]), rp.stencilOp(case[0]));
+    try t.expectEqual(@as(?vc.VkStencilOp, null), rp.stencilOp(0x7777));
+}

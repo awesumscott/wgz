@@ -592,16 +592,18 @@ pub const CommandEncoder = struct {
     /// The written flags of `set` in this encoder (made all false at the first use). Null, with the encoder failed, when out of memory.
     fn writtenBits(self: *CommandEncoder, set: *QuerySet) ?[]bool {
         for (self.written.items) |w| if (w.set == set) return w.bits;
+        return self.newWrittenBits(set) catch {
+            self.stop(.out_of_memory, .init("out of memory"));
+            return null;
+        };
+    }
+
+    /// Allocates the written flags of `set` in the arena and lists them.
+    fn newWrittenBits(self: *CommandEncoder, set: *QuerySet) Allocator.Error![]bool {
         const a = self.arena.allocator();
-        const bits = a.alloc(bool, set.count) catch {
-            self.stop(.out_of_memory, .init("out of memory"));
-            return null;
-        };
+        const bits = try a.alloc(bool, set.count);
         @memset(bits, false);
-        self.written.append(a, .{ .set = set, .bits = bits }) catch {
-            self.stop(.out_of_memory, .init("out of memory"));
-            return null;
-        };
+        try self.written.append(a, .{ .set = set, .bits = bits });
         return bits;
     }
 
@@ -997,7 +999,7 @@ pub const RenderPassEncoder = struct {
 
 /// Why the textures the groups bind cannot be used in a pass with these attachments, or null: a subresource a pass writes as an
 /// attachment may not be bound at all, and one it only reads (a read-only depth or stencil aspect) may be bound for reading.
-fn attachmentConflict(l: *const layout_mod.PipelineLayout, groups: *const [layout_mod.max_groups]?*BindGroup, colors: []const ColorAttachment, depth: ?DepthAttachment) ?events.Message {
+pub fn attachmentConflict(l: *const layout_mod.PipelineLayout, groups: *const [layout_mod.max_groups]?*BindGroup, colors: []const ColorAttachment, depth: ?DepthAttachment) ?events.Message {
     for (l.groups, 0..) |_, i| {
         const bg = groups[i] orelse continue;
         for (bg.bound) |b| {

@@ -152,6 +152,7 @@ test "a sampled view and a sampler are written into the set, in the layout the t
     try t.expectEqual(@as(usize, 1), d2.image);
     try t.expect(fake.descriptorSampler(fake.setSlot(groupInfo(g1).set), 1) != null);
     try t.expect(fake.descriptorSampler(fake.setSlot(groupInfo(g1).set), 0) == null);
+    try t.expect(fake.descriptorSampler(fake.setSlot(groupInfo(g1).set), 7) == null); // a binding the layout does not have
     try t.expect(fake.descriptorImage(fake.setSlot(groupInfo(g1).set), 1) == null);
     try t.expect(fake.descriptorImage(fake.setSlot(groupInfo(g1).set), 7) == null);
 
@@ -771,4 +772,69 @@ test "a draw that samples a multisampled texture and a depth aspect zero-fills t
     for ([_]c.WGPUTextureView{ ms_view, depth_view, target_view }) |v| port.wgpuTextureViewRelease(v);
     for ([_]c.WGPUTexture{ ms, depth, target }) |x| port.wgpuTextureRelease(x);
     try rig.deinit();
+}
+
+test "a texture bound in a pass conflicts with a depth-stencil attachment only through an aspect the pass writes or the binding writes" {
+    const encoder_mod = @import("encoder.zig");
+    const texture_mod = @import("texture.zig");
+    const layout_mod = @import("layout.zig");
+    var tex: texture_mod.Texture = undefined;
+    var other: texture_mod.Texture = undefined;
+    var view: texture_mod.TextureView = undefined;
+    view.texture = &tex;
+    view.info = .{ .format = c.WGPUTextureFormat_Depth24PlusStencil8, .dimension = c.WGPUTextureViewDimension_2D, .base_mip = 0, .mip_count = 1, .base_layer = 0, .layer_count = 1, .aspect = .all, .usage = 0 };
+    var apart: texture_mod.TextureView = view;
+    apart.texture = &other;
+    var depth: encoder_mod.DepthAttachment = .{
+        .view = &view,
+        .has_depth = true,
+        .has_stencil = true,
+        .depth_clear = false,
+        .depth_clear_value = 0,
+        .depth_discard = false,
+        .depth_read_only = true,
+        .stencil_clear = false,
+        .stencil_clear_value = 0,
+        .stencil_discard = false,
+        .stencil_read_only = true,
+    };
+
+    var bgl: layout_mod.BindGroupLayout = undefined;
+    var pl: layout_mod.PipelineLayout = undefined;
+    pl.groups = &[_]*layout_mod.BindGroupLayout{&bgl};
+    var bound = [_]bind_group_mod.Bound{.{ .binding = 3, .res = .{ .texture = .{ .view = &view, .storage = false, .vertex = null, .fragment = .sampled_fragment, .compute = null } } }};
+    var group: bind_group_mod.BindGroup = undefined;
+    group.bound = &bound;
+    var groups: [layout_mod.max_groups]?*bind_group_mod.BindGroup = @splat(null);
+    const no_colors: []const encoder_mod.ColorAttachment = &.{};
+    const conflict = "binding 3 of group 0 binds a texture subresource that the pass's depth-stencil attachment uses in a way that conflicts";
+
+    // nothing set in the group: nothing to conflict with
+    try t.expect(encoder_mod.attachmentConflict(&pl, &groups, no_colors, depth) == null);
+    groups[0] = &group;
+    // both aspects read-only and the binding reads: bound and attached at once, as the spec allows
+    try t.expect(encoder_mod.attachmentConflict(&pl, &groups, no_colors, depth) == null);
+    // a writable depth aspect
+    depth.depth_read_only = false;
+    try t.expectEqualStrings(conflict, encoder_mod.attachmentConflict(&pl, &groups, no_colors, depth).?.text());
+    // a writable stencil aspect, the depth one read-only
+    depth.depth_read_only = true;
+    depth.stencil_read_only = false;
+    try t.expectEqualStrings(conflict, encoder_mod.attachmentConflict(&pl, &groups, no_colors, depth).?.text());
+    // a writable aspect the format does not have is no conflict
+    depth.has_stencil = false;
+    try t.expect(encoder_mod.attachmentConflict(&pl, &groups, no_colors, depth) == null);
+    // read-only attachment, but the binding writes
+    depth.has_stencil = true;
+    depth.stencil_read_only = true;
+    bound[0].res.texture.fragment = .storage_write_fragment;
+    try t.expectEqualStrings(conflict, encoder_mod.attachmentConflict(&pl, &groups, no_colors, depth).?.text());
+    // a subresource apart from the attachment's
+    var mip1 = view;
+    mip1.info.base_mip = 1;
+    bound[0].res.texture.view = &mip1;
+    try t.expect(encoder_mod.attachmentConflict(&pl, &groups, no_colors, depth) == null);
+    // another texture
+    bound[0].res.texture.view = &apart;
+    try t.expect(encoder_mod.attachmentConflict(&pl, &groups, no_colors, depth) == null);
 }

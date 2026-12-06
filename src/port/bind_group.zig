@@ -269,11 +269,10 @@ pub const ViewFacts = struct {
 /// The sample type a view of `aspect` of format `s` has: the depth aspect is `depth`, the stencil aspect `uint`, a float32 format
 /// `float` with the float32-filterable feature and `unfilterable-float` without it.
 pub fn viewSampleType(s: *const format.Spec, aspect: format.Aspect, float32_filterable: bool) c.WGPUTextureSampleType {
-    if (s.isDepthStencil()) return if (aspect == .stencil) c.WGPUTextureSampleType_Uint else c.WGPUTextureSampleType_Depth;
     return switch (s.sample) {
         .float => c.WGPUTextureSampleType_Float,
         .unfilterable_float => if (float32_filterable) c.WGPUTextureSampleType_Float else c.WGPUTextureSampleType_UnfilterableFloat,
-        .depth => c.WGPUTextureSampleType_Depth,
+        .depth => if (aspect == .stencil) c.WGPUTextureSampleType_Uint else c.WGPUTextureSampleType_Depth, // every depth-stencil format
         .sint => c.WGPUTextureSampleType_Sint,
         .uint => c.WGPUTextureSampleType_Uint,
     };
@@ -345,22 +344,17 @@ fn textureUsagesOf(le: layout_mod.Entry) struct { vertex: ?state.TextureUsage, f
     const v = vis & c.WGPUShaderStage_Vertex != 0;
     const f = vis & c.WGPUShaderStage_Fragment != 0;
     const k = vis & c.WGPUShaderStage_Compute != 0;
-    switch (le.kind) {
-        .texture => return .{
-            .vertex = if (v) .sampled_vertex else null,
-            .fragment = if (f) .sampled_fragment else null,
-            .compute = if (k) .sampled_compute else null,
-        },
-        .storage_texture => |s| {
-            const writes = s.access != c.WGPUStorageTextureAccess_ReadOnly;
-            return .{
-                .vertex = if (v) .storage_read_vertex else null,
-                .fragment = if (f) (if (writes) state.TextureUsage.storage_write_fragment else .storage_read_fragment) else null,
-                .compute = if (k) (if (writes) state.TextureUsage.storage_write_compute else .storage_read_compute) else null,
-            };
-        },
-        else => unreachable,
-    }
+    if (le.kind == .texture) return .{
+        .vertex = if (v) .sampled_vertex else null,
+        .fragment = if (f) .sampled_fragment else null,
+        .compute = if (k) .sampled_compute else null,
+    };
+    const writes = le.kind.storage_texture.access != c.WGPUStorageTextureAccess_ReadOnly; // the caller passes a texture entry
+    return .{
+        .vertex = if (v) .storage_read_vertex else null,
+        .fragment = if (f) (if (writes) state.TextureUsage.storage_write_fragment else .storage_read_fragment) else null,
+        .compute = if (k) (if (writes) state.TextureUsage.storage_write_compute else .storage_read_compute) else null,
+    };
 }
 
 /// A bind group.
@@ -466,11 +460,7 @@ pub const BindGroup = struct {
                 .format = view.info.format,
                 .mip_count = view.info.mip_count,
             };
-            const problem = switch (le.kind) {
-                .texture => |t| textureProblem(t, facts),
-                .storage_texture => |s| storageProblem(s, facts),
-                else => unreachable,
-            };
+            const problem = if (is_storage) storageProblem(le.kind.storage_texture, facts) else textureProblem(le.kind.texture, facts);
             if (problem) |m| return self.fail("binding {d}: {s}", .{ e.binding, m.text() });
         }
         const u = textureUsagesOf(le);

@@ -188,8 +188,12 @@ const ScopeTextures = struct {
 
     /// The layout the scope has `tex` in.
     fn layoutOf(self: *const ScopeTextures, tex: *const Texture) vc.VkImageLayout {
-        for (self.items[0..self.count]) |i| if (i.tex == tex) return i.tex.tracker.layoutOf(i.usages);
-        unreachable;
+        var found: *const TextureUse = &self.items[0];
+        for (self.items[0..self.count]) |*i| if (i.tex == tex) {
+            found = i;
+        };
+        std.debug.assert(found.tex == tex); // every texture asked about was added
+        return found.tex.tracker.layoutOf(found.usages);
     }
 
     /// Whether `view` is seen for the first time (a view past the room for them is always new).
@@ -211,14 +215,11 @@ const ScopeTextures = struct {
         if (self.newView(t.view)) ensureInit(dev, cmd, tex, t.range());
     }
 
-    /// Emits the barrier of every texture into `batch` (flushing it into `cmd` when it fills) and stamps the textures with `serial`.
-    fn barriers(self: *ScopeTextures, dev: *Device, cmd: vc.VkCommandBuffer, batch: anytype, serial: u64) void {
+    /// Adds the barrier of every texture to `batch`, which has room for one entry per texture and one more, and stamps the textures
+    /// with `serial`.
+    fn barriers(self: *ScopeTextures, batch: anytype, serial: u64) void {
+        std.debug.assert(self.count < batch.items.len);
         for (self.items[0..self.count]) |i| {
-            if (batch.len + batch.image_len == batch.items.len) {
-                emit(dev, cmd, batch);
-                batch.len = 0;
-                batch.image_len = 0;
-            }
             _ = textureScope(batch, i.tex, i.usages);
             i.tex.last_use_serial = serial;
         }
@@ -343,7 +344,7 @@ fn beginPass(dev: *Device, cmd: vc.VkCommandBuffer, pass: *const encoder.RenderP
     const buffers = gatherPassUse(dev, cmd, rest, serial, &textures);
     var batch: state.Batch(max_pass_textures + 1) = .{};
     batch.add(buffers);
-    textures.barriers(dev, cmd, &batch, serial);
+    textures.barriers(&batch, serial);
     emit(dev, cmd, &batch);
     var infos: [8]vc.VkRenderingAttachmentInfo = undefined;
     for (pass.colors, infos[0..pass.colors.len]) |att, *info| {
@@ -505,9 +506,9 @@ fn dispatchCompute(dev: *Device, cmd: vc.VkCommandBuffer, st: *ComputeState, cou
         .texture => |x| textures.bind(dev, cmd, x, .compute),
         .sampler => {},
     };
-    var batch: state.Batch(32) = .{};
+    var batch: state.Batch(max_bound_textures + 1) = .{};
     batch.add(merged);
-    textures.barriers(dev, cmd, &batch, serial);
+    textures.barriers(&batch, serial);
     emit(dev, cmd, &batch);
     if (st.bound_pipeline != p.handle) {
         dev.fns.vkCmdBindPipeline.?(cmd, vc.VK_PIPELINE_BIND_POINT_COMPUTE, p.handle);
