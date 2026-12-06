@@ -193,10 +193,38 @@ pub const GpuTimer = struct {
         const ticks = s.read.mappedRange(u64, 0, s.used * 2) orelse return null;
         var r: Timing = .{ .frame = s.seq, .count = s.used };
         for (0..s.used) |i| {
-            const dt = ticks[2 * i + 1] -| ticks[2 * i];
+            const dt = elapsedTicks(ticks[2 * i], ticks[2 * i + 1]);
             r.ns[i] = @intFromFloat(@as(f64, @floatFromInt(dt)) * self.period);
             r.tags[i] = s.tags[i];
         }
         return r;
     }
 };
+
+/// The ticks from `begin` to `end`. A timestamp counter wraps to zero past its width (Vulkan's `timestampValidBits`, 36 to 64, with
+/// the bits above zero), which no WebGPU API reports. An `end` below `begin` is a wrap when the interval modulo 2^w is under half of
+/// 2^w, w being `begin`'s bit length: an interval that straddles the wrap and is shorter than half of it starts in the counter's
+/// top half, where `begin`'s bit length is the counter's width (about 30 minutes on a 36-bit, 52 ns counter). Anything else that
+/// runs backwards is a glitch and counts as 0.
+fn elapsedTicks(begin: u64, end: u64) u64 {
+    if (end >= begin) return end - begin;
+    const width: u7 = 64 - @as(u7, @clz(begin));
+    const mask: u64 = if (width == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(width)) - 1;
+    const dt = (end -% begin) & mask;
+    return if (dt <= mask >> 1) dt else 0;
+}
+
+test "an interval is end minus begin, across a wrap of the timestamp's valid bits, and 0 when it runs backwards" {
+    const t = std.testing;
+    try t.expectEqual(@as(u64, 150), elapsedTicks(1000, 1150));
+    try t.expectEqual(@as(u64, 0), elapsedTicks(7, 7));
+    // A 36-bit counter (the Arc's) wraps: the interval straddles 2^36.
+    const top36 = (@as(u64, 1) << 36) - 100;
+    try t.expectEqual(@as(u64, 150), elapsedTicks(top36, 50));
+    // A full 64-bit counter wraps as plain modular arithmetic.
+    try t.expectEqual(@as(u64, 10), elapsedTicks(std.math.maxInt(u64) - 4, 5));
+    // A backwards step that is no wrap (begin far below the top of its bit length) is a glitch: 0, as before.
+    try t.expectEqual(@as(u64, 0), elapsedTicks(1_000_000, 999_990));
+    try t.expectEqual(@as(u64, 0), elapsedTicks(@as(u64, 1) << 40, (@as(u64, 1) << 40) - 1));
+    try t.expectEqual(@as(u64, 0), elapsedTicks(1, 0));
+}
