@@ -4171,6 +4171,7 @@ fn attachmentInfo(v: vc.VkImageView, layout: vc.VkImageLayout, load: vc.VkAttach
 /// What a render pass of the tests below is made of; the defaults are a valid one (four-sample color resolving into a
 /// single-sampled image, and four-sample depth), and each field breaks one thing.
 const PassOpts = struct {
+    color_format: vc.VkFormat = vc.VK_FORMAT_R8G8B8A8_UNORM,
     color_samples: u32 = 4,
     resolve_mode: vc.VkResolveModeFlagBits = vc.VK_RESOLVE_MODE_AVERAGE_BIT,
     resolve_view: bool = true,
@@ -4195,11 +4196,11 @@ fn passViolations(o: PassOpts) !u32 {
     defer reset(.{});
     var g = try Gfx.init();
     const color_usage = vc.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-    const color = try g.image(vc.VK_FORMAT_R8G8B8A8_UNORM, o.color_samples, color_usage);
-    const resolved = try g.image(vc.VK_FORMAT_R8G8B8A8_UNORM, o.resolve_samples, color_usage);
+    const color = try g.image(o.color_format, o.color_samples, color_usage);
+    const resolved = try g.image(o.color_format, o.resolve_samples, color_usage);
     const depth = try g.image(vc.VK_FORMAT_D32_SFLOAT, o.depth_samples, o.depth_usage);
-    const color_view = try g.view(color, vc.VK_FORMAT_R8G8B8A8_UNORM, vc.VK_IMAGE_ASPECT_COLOR_BIT);
-    const resolved_view = try g.view(resolved, vc.VK_FORMAT_R8G8B8A8_UNORM, vc.VK_IMAGE_ASPECT_COLOR_BIT);
+    const color_view = try g.view(color, o.color_format, vc.VK_IMAGE_ASPECT_COLOR_BIT);
+    const resolved_view = try g.view(resolved, o.color_format, vc.VK_IMAGE_ASPECT_COLOR_BIT);
     const depth_view = try g.view(depth, vc.VK_FORMAT_D32_SFLOAT, o.depth_aspect);
     g.transition(color, vc.VK_IMAGE_ASPECT_COLOR_BIT, vc.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     g.transition(resolved, vc.VK_IMAGE_ASPECT_COLOR_BIT, vc.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
@@ -4277,10 +4278,7 @@ test "the fake counts a render pass the port could never make: attachments, layo
     };
     for (cases) |case| {
         const violations = try passViolations(case.opts);
-        if (violations == 0) {
-            std.debug.print("the fake did not count: {s}\n", .{case.name});
-            return error.TestExpectedViolation;
-        }
+        try expectViolated(std.debug.print, case.name, violations);
     }
 }
 
@@ -4411,10 +4409,7 @@ test "the fake checks a draw's pipeline against the samples, depth and stencil f
         .{ .name = "a pipeline that writes stencil in a pass that holds it read-only", .opts = .{ .pipe_depth_format = both, .pipe_stencil_format = both, .depth_write = false, .stencil_write = true, .read_only = true } },
     };
     for (misuses) |case| {
-        if (try drawViolations(case.opts) == 0) {
-            std.debug.print("the fake did not count: {s}\n", .{case.name});
-            return error.TestExpectedViolation;
-        }
+        try expectViolated(std.debug.print, case.name, try drawViolations(case.opts));
     }
 }
 
@@ -4469,10 +4464,7 @@ test "the fake counts a pipeline state the port never builds: formats, depth-ste
         .{ .name = "a stencil test with a static reference", .opts = .{ .pipe_depth_format = both, .pipe_stencil_format = both, .static_stencil_reference = true } },
     };
     for (misuses) |case| {
-        if (try drawViolations(case.opts) == 0) {
-            std.debug.print("the fake did not count: {s}\n", .{case.name});
-            return error.TestExpectedViolation;
-        }
+        try expectViolated(std.debug.print, case.name, try drawViolations(case.opts));
     }
     // and alpha to coverage of four samples is fine
     try std.testing.expectEqual(@as(u32, 0), try drawViolations(.{ .pipe_depth_format = both, .pipe_stencil_format = both, .alpha_to_coverage = true }));
@@ -5088,6 +5080,7 @@ test "a barrier makes a write visible only to the stages and accesses of its sco
         // vkCmdFillBuffer is a CLEAR stage write, a copy is COPY: the groups cover them, COPY alone does not cover the fill
         .{ .name = "the first scope names COPY, the fill is CLEAR", .barrier = memBarrier(.{ .stage = stg.copy, .access = xfer_write }, xfer_r), .hazards = 1 },
         .{ .name = "the first scope names another stage", .barrier = memBarrier(.{ .stage = stg.compute_shader, .access = xfer_write }, xfer_r), .hazards = 1 },
+        .{ .name = "the first scope names ALL_GRAPHICS, which holds no transfer stage", .barrier = memBarrier(.{ .stage = vc.VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT, .access = xfer_write }, xfer_r), .hazards = 1 },
         .{ .name = "the first scope names another access", .barrier = memBarrier(.{ .stage = stg.all_transfer, .access = xfer_read }, xfer_r), .hazards = 1 },
         .{ .name = "an execution dependency alone (no availability)", .barrier = memBarrier(.{ .stage = stg.all_transfer }, xfer_r), .hazards = 1 },
         .{ .name = "the second scope names another stage", .barrier = memBarrier(xfer_w, .{ .stage = stg.fragment_shader, .access = xfer_read }), .hazards = 1 },
@@ -5096,10 +5089,7 @@ test "a barrier makes a write visible only to the stages and accesses of its sco
     };
     for (cases) |case| {
         const got = try fillThenCopy(case.barrier);
-        if (got != case.hazards) {
-            std.debug.print("hazard model: {s}: expected {d} violations, found {d}\n", .{ case.name, case.hazards, got });
-            return error.TestExpectedEqual;
-        }
+        try expectViolations(std.debug.print, case.name, case.hazards, got);
     }
 
     // Availability and visibility can come in two barriers, chained by their stages ...
@@ -5136,6 +5126,26 @@ test "a barrier makes a write visible only to the stages and accesses of its sco
     try std.testing.expectEqual(@as(u32, 1), try r.submit());
 }
 
+test "a write made visible to more scopes than the model keeps is visible to the last ones' union" {
+    // Four scopes that none covers another, then the one a copy reads in: past the room, it widens the fourth instead of being lost.
+    reset(.{});
+    defer reset(.{});
+    var r = try HazardRig.init();
+    const a = try r.buffer();
+    const b = try r.buffer();
+    r.fill(a, 0, 256);
+    const others = [_]Scope{
+        .{ .stage = stg.fragment_shader, .access = vc.VK_ACCESS_2_SHADER_SAMPLED_READ_BIT },
+        .{ .stage = stg.compute_shader, .access = vc.VK_ACCESS_2_SHADER_STORAGE_READ_BIT },
+        .{ .stage = stg.vertex_shader, .access = vc.VK_ACCESS_2_UNIFORM_READ_BIT },
+        .{ .stage = stg.color_output, .access = vc.VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT },
+    };
+    for (others) |scope| r.between(xfer_w, scope);
+    r.between(xfer_w, xfer_r);
+    r.copy(a, b, 0, 0, 64);
+    try std.testing.expectEqual(@as(u32, 0), try r.submit());
+}
+
 test "a barrier covers only the resources it names" {
     // A buffer barrier names its buffer and byte range.
     const Case = struct { name: []const u8, on_b: bool, offset: u64, size: u64, hazards: u32 };
@@ -5154,10 +5164,7 @@ test "a barrier covers only the resources it names" {
         r.barrier(&.{}, &.{bufferBarrier(if (case.on_b) b else a, case.offset, case.size, xfer_w, xfer_r)}, &.{});
         r.copy(a, b, 0, 128, 64);
         const got = try r.submit();
-        if (got != case.hazards) {
-            std.debug.print("hazard model: a buffer barrier on {s}: expected {d} violations, found {d}\n", .{ case.name, case.hazards, got });
-            return error.TestExpectedEqual;
-        }
+        try expectViolations(std.debug.print, case.name, case.hazards, got);
     }
 
     // Bytes that were not written need no barrier.
@@ -5214,10 +5221,7 @@ test "a write needs an execution dependency on the reads before it, and no memor
         if (case.barrier) |mb| r.barrier(&.{mb}, &.{}, &.{});
         r.fill(a, 0, 64); // writes a
         const got = try r.submit();
-        if (got != case.hazards) {
-            std.debug.print("hazard model: a write after a read, {s}: expected {d} violations, found {d}\n", .{ case.name, case.hazards, got });
-            return error.TestExpectedEqual;
-        }
+        try expectViolations(std.debug.print, case.name, case.hazards, got);
     }
 
     // The same for an image: a copy out of it, then a clear.
@@ -5251,10 +5255,7 @@ test "a layout transition is a write: it waits for what came before and what fol
         r.barrier(&.{}, &.{}, &.{imageBarrier2(im, vc.VK_IMAGE_LAYOUT_GENERAL, vc.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, w.src, xfer_r)});
         r.readImage(im, vc.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, b);
         const got = try r.submit();
-        if (got != w.hazards) {
-            std.debug.print("hazard model: a transition after a write, {s}: expected {d} violations, found {d}\n", .{ w.name, w.hazards, got });
-            return error.TestExpectedEqual;
-        }
+        try expectViolations(std.debug.print, w.name, w.hazards, got);
     }
 
     // After a read: the first scope has to cover the reading stage.
@@ -5313,10 +5314,7 @@ test "a storage write marks what it wrote, unless the shader declares the bindin
             .read_image => r.readImage(im, vc.VK_IMAGE_LAYOUT_GENERAL, c),
         }
         const got = try r.submit();
-        if (got != case.hazards) {
-            std.debug.print("hazard model: {s}: expected {d} violations, found {d}\n", .{ case.name, case.hazards, got });
-            return error.TestExpectedEqual;
-        }
+        try expectViolations(std.debug.print, case.name, case.hazards, got);
     }
     reset(.{});
 }
@@ -5373,10 +5371,9 @@ test "a copy, clear, fill, barrier, dispatch or query command inside a render pa
             }
             impl.vkCmdEndRendering(r.cmd);
             const got = try r.submit();
-            if (got != 1) {
-                std.debug.print("hazard model: {t} in a {s} pass: expected 1 violation, found {d}\n", .{ what, if (colored) "color" else "depth-only", got });
-                return error.TestExpectedEqual;
-            }
+            var name_buf: [64]u8 = undefined;
+            const name = std.fmt.bufPrint(&name_buf, "{t} in a {s} pass", .{ what, if (colored) "color" else "depth-only" }) catch unreachable;
+            try expectViolations(std.debug.print, name, 1, got);
         }
     }
     reset(.{});
@@ -5426,4 +5423,67 @@ test "a descriptor that names a buffer destroyed since it was written is a viola
     _ = try r.buffer(); // takes the slot
     r.dispatch();
     try std.testing.expectEqual(@as(u32, 1), try r.submit());
+}
+
+/// The check of a hazard test that a run found `expected` violations: when it did not, says so through `print` (a `std.debug.print`-style
+/// function; the self-test below passes a recorder) and fails.
+fn expectViolations(comptime print: anytype, what: []const u8, expected: u32, got: u32) !void {
+    if (got == expected) return;
+    print("hazard model: {s}: expected {d} violations, found {d}\n", .{ what, expected, got });
+    return error.TestExpectedEqual;
+}
+
+/// The check of a test that a misuse was counted at least once.
+fn expectViolated(comptime print: anytype, what: []const u8, got: u32) !void {
+    if (got != 0) return;
+    print("the fake did not count: {s}\n", .{what});
+    return error.TestExpectedViolation;
+}
+
+test "a hazard test that finds another count than it expected fails and says what, one that finds none for a misuse says which" {
+    const Sink = struct {
+        var line: [128]u8 = undefined;
+        var len: usize = 0;
+        fn write(comptime fmt: []const u8, args: anytype) void {
+            len = (std.fmt.bufPrint(&line, fmt, args) catch unreachable).len;
+        }
+    };
+    try expectViolations(Sink.write, "agreeing", 2, 2);
+    try std.testing.expectEqual(@as(usize, 0), Sink.len);
+    try std.testing.expectError(error.TestExpectedEqual, expectViolations(Sink.write, "a copy", 1, 3));
+    try std.testing.expectEqualStrings("hazard model: a copy: expected 1 violations, found 3\n", Sink.line[0..Sink.len]);
+    Sink.len = 0;
+    try expectViolated(Sink.write, "counted", 4);
+    try std.testing.expectEqual(@as(usize, 0), Sink.len);
+    try std.testing.expectError(error.TestExpectedViolation, expectViolated(Sink.write, "a misuse", 0));
+    try std.testing.expectEqualStrings("the fake did not count: a misuse\n", Sink.line[0..Sink.len]);
+}
+
+test "each layout a test moves an image to has the stage and access it is used in" {
+    const transfer_src = layoutScope(vc.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    try std.testing.expectEqual(stg.all_transfer, transfer_src.stage);
+    try std.testing.expectEqual(@as(u64, vc.VK_ACCESS_2_TRANSFER_READ_BIT), transfer_src.access);
+    const sampled = layoutScope(vc.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    try std.testing.expectEqual(stg.fragment_shader | stg.compute_shader, sampled.stage);
+    try std.testing.expectEqual(@as(u64, vc.VK_ACCESS_2_SHADER_SAMPLED_READ_BIT), sampled.access);
+}
+
+test "the fake clears the depth plane of a 16-bit depth format" {
+    reset(.{});
+    defer reset(.{});
+    var g = try Gfx.init();
+    const depth = try g.image(vc.VK_FORMAT_D16_UNORM, 1, vc.VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+    const v = try g.view(depth, vc.VK_FORMAT_D16_UNORM, vc.VK_IMAGE_ASPECT_DEPTH_BIT);
+    g.transition(depth, vc.VK_IMAGE_ASPECT_DEPTH_BIT, vc.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    var att = attachmentInfo(v, vc.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, vc.VK_ATTACHMENT_LOAD_OP_CLEAR, vc.VK_ATTACHMENT_STORE_OP_STORE);
+    att.clearValue = .{ .depthStencil = .{ .depth = 0.5, .stencil = 0 } };
+    impl.vkCmdBeginRendering(g.cmd, &.{ .sType = vc.VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = .{ .offset = .{ .x = 0, .y = 0 }, .extent = .{ .width = 4, .height = 4 } }, .layerCount = 1, .pDepthAttachment = &att });
+    impl.vkCmdEndRendering(g.cmd);
+    try g.finish();
+    try std.testing.expectEqual(@as(u32, 0), seen.violations);
+    try std.testing.expectEqual(@as(u16, 32768), @as(u16, @bitCast(imageSubresource(0, 0, 0).?[0..2].*)));
+}
+
+test "the fake resolves a multisampled attachment of a format it does not average to the sample they all agree on" {
+    try std.testing.expectEqual(@as(u32, 0), try passViolations(.{ .color_format = vc.VK_FORMAT_R32_SFLOAT }));
 }
