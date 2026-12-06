@@ -245,7 +245,10 @@ pub const WgzEntryPoint = extern struct {
     resource_count: u32, resources: [*]const WgzResource,
     input_count: u32, inputs: [*]const WgzIo,
     output_count: u32, outputs: [*]const WgzIo,
+    pair_count: u32, pairs: [*]const WgzSamplePair,
 };
+/// A texture and a sampler the entry point passes to one sampling builtin, each by group and binding.
+pub const WgzSamplePair = extern struct { texture_group: u32, texture_binding: u32, sampler_group: u32, sampler_binding: u32 };
 pub const ResourceKind = enum(u32) { uniform_buffer, storage_buffer, read_only_storage_buffer, filtering_sampler, comparison_sampler, sampled_texture, storage_texture };
 pub const WgzResource = extern struct {
     group: u32, binding: u32, kind: ResourceKind, min_binding_size: u64,
@@ -258,7 +261,7 @@ pub const Sampling = enum(u32) { center, centroid, sample, first, either };
 pub const WgzIo = extern struct { location: u32, scalar: Scalar, components: u32, interpolation: Interpolation, sampling: Sampling };
 ```
 
-- `version` is 1, and the port rejects any other value with a validation error.
+- `version` is 2, and the port rejects any other value with a validation error. Version 2 (Vulkan slice c4) added `pairs`, which the pipeline-time check of a filtering sampler against an `unfilterable-float` texture needs.
 - Empty lists are non-null pointers to empty arrays, and unused fields are zero (`Undefined`).
 - `workgroup_size` is all zeros except for compute.
 - `reflect.zig` builds these values from the IR as host Zig data, and the build tool writes them out as Zig source:
@@ -266,9 +269,10 @@ pub const WgzIo = extern struct { location: u32, scalar: Scalar, components: u32
   - Kinds: `uniform` is `uniform_buffer`. `storage` is `read_only_storage_buffer` when `read` and `storage_buffer` when `read_write`. A `sampler` is `filtering_sampler`; the front end has no comparison samplers.
   - A `texture_2d<f32|i32|u32>` is `sampled_texture` with sample type `Float`, `Sint` or `Uint`, view dimension `2D` and `multisampled` 0. An `f32` texture the entry point never passes to a sampling builtin (directly or through calls and parameters) is `UnfilterableFloat`, as WebGPU's default layout and wgpu derive it.
   - A storage texture gets its format and access, and view dimension `2D`.
+  - `pairs` lists each texture and sampler the entry point passes to one sampling builtin (`textureSample*`), through calls and parameters, once each in order of first use. A pair whose texture or sampler is a function value that is no global's load is left out.
   - `min_binding_size` is `pool.sizeOf(store type)`; a runtime array counts one element.
   - `inputs` and `outputs` are the location IO only, in IO order.
-- A test pins the extern layouts (`@sizeOf`, `@offsetOf`) against hand-computed values.
+- A test pins the extern layouts (`@sizeOf`, `@offsetOf`) against hand-computed values (`WgzEntryPoint` is 96 bytes, `WgzSamplePair` 16).
 
 ### gpu.zig
 
