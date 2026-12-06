@@ -68,10 +68,6 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [s] `01M6SD3B0` (seq 8) Vulkan slice c2: render pipelines and draws (docs/design/vulkan-backend.md)
-
-  Slice c2 of docs/design/vulkan-backend.md.
-
 - [s] `01M6SD3FJ` (seq 9) Vulkan slice c3: depth, stencil, MSAA (docs/design/vulkan-backend.md)
 
   Slice c3 of docs/design/vulkan-backend.md.
