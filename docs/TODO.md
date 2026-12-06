@@ -76,10 +76,6 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [s] `01M6SD3FM` (seq 11) Vulkan slice c5: query sets and timestamps (docs/design/vulkan-backend.md)
-
-  Slice c5 of docs/design/vulkan-backend.md.
-
 - [?] `01M6SABMJ` (seq 12) D3D12 backend for the port: how do shaders reach DXIL (DXC at build time, an own emitter, or Vulkan-only on Windows)?
 
   <details><summary>DXIL is LLVM bitcode, in practice produced by Microsoft's DXC. Vulkan…</summary>
