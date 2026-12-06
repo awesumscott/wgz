@@ -113,14 +113,14 @@ fn hostScenario() !void {
     var ar: dt.AdapterResult = .{};
     _ = inst.requestAdapter(null, ar.info(process));
     inst.processEvents();
-    if (ar.status != c.WGPURequestAdapterStatus_Success) return;
+    if (ar.status != c.WGPURequestAdapterStatus_Success) return failedOnlyByFault();
     const adapter = ar.adapterPtr();
     defer object.release(adapter);
     var dr: dt.DeviceResult = .{};
     const desc = dr.descriptor(process);
     _ = adapter.requestDevice(&desc, dr.info(process));
     inst.processEvents();
-    if (dr.status != c.WGPURequestDeviceStatus_Success) return;
+    if (dr.status != c.WGPURequestDeviceStatus_Success) return failedOnlyByFault();
     const device = dr.devicePtr();
     defer device.releasePublic();
     const dev = object.handleOf(c.WGPUDevice, device);
@@ -128,23 +128,34 @@ fn hostScenario() !void {
     defer port.wgpuQueueRelease(queue);
 
     const a_desc: c.WGPUBufferDescriptor = .{ .usage = copy_src | copy_dst, .size = 256 };
-    const a = port.wgpuDeviceCreateBuffer(dev, &a_desc) orelse return; // only a failed allocation of the object itself gives null
+    const a = port.wgpuDeviceCreateBuffer(dev, &a_desc) orelse return failedOnlyByFault(); // only a failed allocation of the object itself gives null
     defer port.wgpuBufferRelease(a);
     const b_desc: c.WGPUBufferDescriptor = .{ .usage = copy_dst | map_read, .size = 256 };
-    const b = port.wgpuDeviceCreateBuffer(dev, &b_desc) orelse return;
+    const b = port.wgpuDeviceCreateBuffer(dev, &b_desc) orelse return failedOnlyByFault();
     defer port.wgpuBufferRelease(b);
     const data: [16]u8 = @splat(7);
     port.wgpuQueueWriteBuffer(queue, a, 0, &data, data.len);
-    const enc = port.wgpuDeviceCreateCommandEncoder(dev, null) orelse return;
+    const enc = port.wgpuDeviceCreateCommandEncoder(dev, null) orelse return failedOnlyByFault();
     defer port.wgpuCommandEncoderRelease(enc);
     port.wgpuCommandEncoderCopyBufferToBuffer(enc, a, 0, b, 0, 256);
-    const cb = port.wgpuCommandEncoderFinish(enc, null) orelse return;
+    const cb = port.wgpuCommandEncoderFinish(enc, null) orelse return failedOnlyByFault();
     port.wgpuQueueSubmit(queue, 1, &[_]c.WGPUCommandBuffer{cb});
     port.wgpuCommandBufferRelease(cb);
     var rec: bt.MapRecord = .{};
     _ = port.wgpuBufferMapAsync(b, c.WGPUMapMode_Read, 0, 256, rec.info(process));
     _ = port.wgpuDevicePoll(dev, 1, null);
+    // The run nothing failed in must have worked all the way: the map succeeds and reads what was written.
+    if (!fault.hostAllocInjected()) {
+        try t.expectEqual(@as(c.WGPUMapAsyncStatus, c.WGPUMapAsyncStatus_Success), rec.status);
+        const bytes: [*]const u8 = @ptrCast(port.wgpuBufferGetConstMappedRange(b, 0, 16).?);
+        try t.expectEqualSlices(u8, &data, bytes[0..16]);
+    }
     if (rec.status == c.WGPUMapAsyncStatus_Success) port.wgpuBufferUnmap(b);
+}
+
+/// Ends a scenario that could not go on: fine when an allocation was failed on purpose, a test failure otherwise.
+fn failedOnlyByFault() !void {
+    try t.expect(fault.hostAllocInjected());
 }
 
 test "failHostAlloc fails each instance allocation in turn and nothing leaks (the leak check panics otherwise)" {

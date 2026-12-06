@@ -999,3 +999,32 @@ test "a device whose integer formats do not take four samples refuses a 4x integ
     port.wgpuTextureRelease(bad);
     try rig.deinit();
 }
+
+test "a pass's depth attachment and resolve target released while the GPU runs it live until the work is done" {
+    var rig: Rig = undefined;
+    try rig.init(.{ .auto_complete = false });
+    const color = msaa(&rig, 4, 4, tt.rgba8, attachment);
+    const depth = msaa(&rig, 4, 4, depth24_stencil8, attachment);
+    const resolved = tt.simple(&rig, 4, 4, tt.rgba8, attachment);
+    const cv = tt.viewOf(color);
+    const dv = tt.viewOf(depth);
+    const rv = tt.viewOf(resolved);
+    var att = colorOf(cv, clear, discard);
+    att.resolveTarget = rv;
+    var ds = bothOf(dv, 1, 0);
+    try t.expect(tt.submit(&rig, emptyPass(&rig, passOf(&.{att}, &ds))));
+    const images = fake.seen.live_images;
+    port.wgpuTextureViewRelease(rv);
+    port.wgpuTextureViewRelease(dv);
+    port.wgpuTextureViewRelease(cv);
+    port.wgpuTextureDestroy(resolved);
+    port.wgpuTextureDestroy(depth);
+    port.wgpuTextureRelease(resolved);
+    port.wgpuTextureRelease(depth);
+    port.wgpuTextureRelease(color);
+    try t.expectEqual(images, fake.seen.live_images); // nothing the pass uses is gone while it runs
+    fake.config.counter_value = fake.seen.last_signal;
+    tt.poll(&rig);
+    try t.expectEqual(@as(i32, 0), fake.seen.live_images);
+    try rig.deinit(); // and the fake saw no destroy of an in-flight image or view
+}

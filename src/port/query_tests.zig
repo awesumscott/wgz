@@ -343,7 +343,7 @@ test "resolving a range starts at its first query and a zero count records nothi
     try rig.deinit();
 }
 
-test "only the valid bits of a timestamp mean something" {
+test "the port copies a timestamp as the driver wrote it, valid bits only" {
     var rig: Rig = undefined;
     try initTsWith(&rig, 36, .{ .timestamp_step = (@as(u64, 1) << 36) + 7 });
     const out = rig.buffer(resolve_usage, 64);
@@ -425,9 +425,19 @@ test "resolve is a transfer write: later reads and writes of the buffer are barr
     try t.expect(submit(&rig, enc));
     try t.expectEqual(@as(u64, 1000), std.mem.readInt(u64, fake.bufferContents(1).?[0..8], .little));
     try t.expectEqual(@as(usize, 0), rig.errorCount());
+    // the copy's barrier waits for the resolve's transfer write
+    const transfer: u64 = vc.VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+    try t.expectEqual(transfer, fake.seen.last_barrier_src_stage);
+    try t.expectEqual(@as(u64, vc.VK_ACCESS_2_TRANSFER_WRITE_BIT), fake.seen.last_barrier_src_access);
+    try t.expectEqual(transfer, fake.seen.last_barrier_dst_stage);
+    try t.expectEqual(@as(u64, vc.VK_ACCESS_2_TRANSFER_READ_BIT), fake.seen.last_barrier_dst_access);
     enc = rig.encoder();
     port.wgpuCommandEncoderResolveQuerySet(enc, set, 0, 2, out, 0); // writes again after the read
     try t.expect(submit(&rig, enc));
+    // the second resolve waits for the copy's read and the first resolve's write
+    try t.expectEqual(transfer, fake.seen.last_barrier_src_stage);
+    try t.expectEqual(@as(u64, vc.VK_ACCESS_2_TRANSFER_WRITE_BIT), fake.seen.last_barrier_src_access);
+    try t.expectEqual(@as(u64, vc.VK_ACCESS_2_TRANSFER_WRITE_BIT), fake.seen.last_barrier_dst_access);
     port.wgpuQuerySetRelease(set);
     port.wgpuTextureViewRelease(view);
     port.wgpuTextureRelease(tex);

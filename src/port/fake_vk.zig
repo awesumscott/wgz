@@ -261,8 +261,11 @@ pub const Seen = struct {
     barrier_calls: u32 = 0,
     memory_barriers: u32 = 0,
     host_barriers: u32 = 0,
+    /// The first memory barrier of the last `vkCmdPipelineBarrier2` that executed.
     last_barrier_src_stage: u64 = 0,
     last_barrier_dst_stage: u64 = 0,
+    last_barrier_src_access: u64 = 0,
+    last_barrier_dst_access: u64 = 0,
     copies: u32 = 0,
     fills: u32 = 0,
     flushes: u32 = 0,
@@ -1211,9 +1214,13 @@ const impl = struct {
                         imgs[ii.dst].inflight = signal;
                     },
                     .clear_image => |cl| imgs[cl.img].inflight = signal,
-                    .begin_rendering => |br| for (br.att[0..br.count]) |a| {
-                        views[a.view].inflight = signal;
-                        imgs[views[a.view].image].inflight = signal;
+                    .begin_rendering => |br| {
+                        for (br.att[0..br.count]) |a| {
+                            markViewInflight(a.view, signal);
+                            if (a.resolve) |r| markViewInflight(r, signal);
+                        }
+                        if (br.depth) |a| markViewInflight(a.view, signal);
+                        if (br.stencil) |a| markViewInflight(a.view, signal);
                     },
                     .reset_queries => |q| query_pools[q.pool].inflight = signal,
                     .write_timestamp => |q| query_pools[q.pool].inflight = signal,
@@ -2873,6 +2880,8 @@ fn execute(cmd: *Cmd) void {
             seen.memory_barriers += b.count;
             seen.last_barrier_src_stage = b.first.srcStageMask;
             seen.last_barrier_dst_stage = b.first.dstStageMask;
+            seen.last_barrier_src_access = b.first.srcAccessMask;
+            seen.last_barrier_dst_access = b.first.dstAccessMask;
             if (b.first.dstStageMask == vc.VK_PIPELINE_STAGE_2_HOST_BIT) seen.host_barriers += 1;
             // A memory barrier whose first scope has write accesses makes every earlier write visible (the fake does not track
             // stages, only whether a write was ever followed by such a barrier).
@@ -2933,6 +2942,12 @@ fn execute(cmd: *Cmd) void {
         .copy_queries => |q| execCopyQueries(q),
     };
     if (run.labels != 0) violate(@src()); // a label left open at the end of the command buffer
+}
+
+/// Marks a view and its image as used by the submission that signals `signal`.
+fn markViewInflight(view: usize, signal: u64) void {
+    views[view].inflight = signal;
+    imgs[views[view].image].inflight = signal;
 }
 
 fn layoutIs(actual: vc.VkImageLayout, wanted: vc.VkImageLayout) bool {
