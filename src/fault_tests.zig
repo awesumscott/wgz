@@ -576,10 +576,14 @@ test "fault: a hung submission makes poll(true) return within the lowered timeou
     const t0 = sync.nowNs();
     try t.expect(h.device.poll(true)); // lost: nothing left that can finish
     const ms = @divTrunc(sync.nowNs() - t0, std.time.ns_per_ms);
-    try t.expect(ms >= 90 and ms < 5_000);
+    // The event is the timeout itself: the loss message names the lowered timeout, which only a `vkWaitSemaphores` that answered
+    // VK_TIMEOUT produces. How long the driver took is no part of the proof (a driver may round a timeout down, and Vulkan only says
+    // it "may be substantially longer"), so the clock bounds the test from above, to show the port did not wait out its 10 s default.
+    try t.expect(ms < 5_000);
     try t.expectEqual(@as(usize, 1), h.lost_count);
     try t.expectEqual(gpu.LostReason.unknown, h.lost_reason.?);
     try t.expect(std.mem.indexOf(u8, h.lostMessage(), "hung") != null);
+    try t.expect(std.mem.indexOf(u8, h.lostMessage(), "within 100 ms") != null);
 }
 
 /// `Headless.init` and a `readBuffer`, released again; any step may fail.
