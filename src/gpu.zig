@@ -804,10 +804,18 @@ pub const PipelineLayoutDescriptor = struct {
 /// Receives uncaptured device errors (validation, out-of-memory, ...).
 pub const ErrorCallback = *const fn (kind: ErrorType, message: []const u8, ctx: ?*anyopaque) void;
 
-fn defaultOnError(kind: ErrorType, message: []const u8, ctx: ?*anyopaque) void {
-    _ = ctx;
-    std.log.err("wgpu {s}: {s}", .{ @tagName(kind), message });
+/// An `ErrorCallback` that writes each error through `sink`, a `std.log`-style function (`DeviceOptions.on_error` defaults to
+/// `std.log.err`; a test passes a recorder, since the test runners fail a test that logs an error).
+pub fn loggingOnError(comptime sink: anytype) ErrorCallback {
+    return struct {
+        fn report(kind: ErrorType, message: []const u8, ctx: ?*anyopaque) void {
+            _ = ctx;
+            sink("wgpu {s}: {s}", .{ @tagName(kind), message });
+        }
+    }.report;
 }
+
+const defaultOnError = loggingOnError(std.log.err);
 
 fn uncapturedThunk(_: [*c]const c.WGPUDevice, kind: c.WGPUErrorType, message: c.WGPUStringView, ud1: ?*anyopaque, ud2: ?*anyopaque) callconv(.c) void {
     const cb: ErrorCallback = @ptrCast(@alignCast(ud1.?));

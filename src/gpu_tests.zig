@@ -771,3 +771,16 @@ test "depth-only attachment with stencil ops left at their defaults validates cl
         try std.testing.expectEqual(@as(usize, 0), h.error_count);
     }
 }
+
+test "the default error callback writes the kind and the message through its log function" {
+    const Sink = struct {
+        var line: [64]u8 = undefined;
+        var len: usize = 0;
+        fn write(comptime fmt: []const u8, args: anytype) void {
+            len = (std.fmt.bufPrint(&line, fmt, args) catch unreachable).len;
+        }
+    };
+    const callback = gpu.loggingOnError(Sink.write);
+    callback(.validation, "bad bind group", null);
+    try std.testing.expectEqualStrings("wgpu validation: bad bind group", Sink.line[0..Sink.len]);
+}
