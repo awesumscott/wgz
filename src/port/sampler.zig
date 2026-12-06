@@ -1,7 +1,7 @@
 //! Samplers (`docs/design/vulkan-backend.md`, slice c4's list; made in c2 because the creation sweep of `fault_tests.zig` makes one).
 //! A sampler is a `VkSampler` of the descriptor's address modes, filters, lod clamps and comparison; anisotropy is clamped to what the
-//! device offers, which is 1 without the `samplerAnisotropy` feature. Binding one in a bind group, and the texture bindings it goes
-//! with, arrive with slice c4.
+//! device offers, which is 1 without the `samplerAnisotropy` feature. A bind group binds it (`bind_group.zig`); the sampler records
+//! whether it compares and whether it filters, which the layout entry it meets is checked against.
 const std = @import("std");
 const c = @import("c");
 const vk = @import("vk.zig");
@@ -89,6 +89,9 @@ pub const Sampler = struct {
     device: *Device,
     /// Null for an invalid sampler.
     handle: vc.VkSampler = null,
+    /// Whether it compares (`compare` was set), and whether any of its filters is linear (what a `non-filtering` binding forbids).
+    comparison: bool = false,
+    filtering: bool = false,
 
     pub const kind: object.Kind = .sampler;
 
@@ -132,6 +135,8 @@ pub const Sampler = struct {
             dev.failCreation(op_name, "sampler", e);
             return e;
         };
+        self.comparison = d.compare != c.WGPUCompareFunction_Undefined;
+        self.filtering = d.magFilter == c.WGPUFilterMode_Linear or d.minFilter == c.WGPUFilterMode_Linear or d.mipmapFilter == c.WGPUMipmapFilterMode_Linear;
     }
 
     /// Frees the sampler.

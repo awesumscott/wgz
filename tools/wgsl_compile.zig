@@ -82,6 +82,14 @@ fn writeResources(w: *std.Io.Writer, name: []const u8, ep: usize, list: []const 
     try w.writeAll("};\n");
 }
 
+fn writePairs(w: *std.Io.Writer, name: []const u8, ep: usize, list: []const reflect.SamplePair) std.Io.Writer.Error!void {
+    try w.print("const @\"{s}.ep{d}.pairs\" = [_]abi.WgzSamplePair{{\n", .{ name, ep });
+    for (list) |p| {
+        try w.print("    .{{ .texture_group = {d}, .texture_binding = {d}, .sampler_group = {d}, .sampler_binding = {d} }},\n", .{ p.texture_group, p.texture_binding, p.sampler_group, p.sampler_binding });
+    }
+    try w.writeAll("};\n");
+}
+
 fn writeIo(w: *std.Io.Writer, name: []const u8, ep: usize, dir: []const u8, list: []const reflect.Io) std.Io.Writer.Error!void {
     try w.print("const @\"{s}.ep{d}.{s}\" = [_]abi.WgzIo{{\n", .{ name, ep, dir });
     for (list) |io| {
@@ -103,6 +111,7 @@ fn writeShader(w: *std.Io.Writer, name: []const u8, words: []const u32, r: refle
         try writeResources(w, name, i, ep.resources);
         try writeIo(w, name, i, "inputs", ep.inputs);
         try writeIo(w, name, i, "outputs", ep.outputs);
+        try writePairs(w, name, i, ep.pairs);
     }
     try w.print("const @\"{s}.entry_points\" = [_]abi.WgzEntryPoint{{\n", .{name});
     for (r.entry_points, 0..) |ep, i| {
@@ -110,13 +119,15 @@ fn writeShader(w: *std.Io.Writer, name: []const u8, words: []const u32, r: refle
             "    .{{ .name = .{{ .data = \"{s}\", .length = {d} }}, .stage = {s}, .workgroup_size = .{{ {d}, {d}, {d} }}, " ++
                 ".resource_count = {d}, .resources = &@\"{s}.ep{d}.resources\", " ++
                 ".input_count = {d}, .inputs = &@\"{s}.ep{d}.inputs\", " ++
-                ".output_count = {d}, .outputs = &@\"{s}.ep{d}.outputs\" }},\n",
+                ".output_count = {d}, .outputs = &@\"{s}.ep{d}.outputs\", " ++
+                ".pair_count = {d}, .pairs = &@\"{s}.ep{d}.pairs\" }},\n",
             .{
                 ep.name,              ep.name.len,          stageName(ep.stage),
                 ep.workgroup_size[0], ep.workgroup_size[1], ep.workgroup_size[2],
                 ep.resources.len,     name,                 i,
                 ep.inputs.len,        name,                 i,
                 ep.outputs.len,       name,                 i,
+                ep.pairs.len,         name,                 i,
             },
         );
     }
@@ -261,6 +272,8 @@ test "a set compiles to a module of words and reflection that is valid Zig" {
         ".name = .{ .data = \"main\", .length = 4 }, .stage = c.WGPUShaderStage_Compute, .workgroup_size = .{ 8, 4, 1 },",
         ".stage = c.WGPUShaderStage_Vertex, .workgroup_size = .{ 0, 0, 0 }, .resource_count = 0,",
         ".location = 1, .scalar = .u32, .components = 1, .interpolation = .flat, .sampling = .first",
+        ".pair_count = 1, .pairs = &@\"blur.ep0.pairs\" }",
+        ".texture_group = 1, .texture_binding = 0, .sampler_group = 1, .sampler_binding = 1 }",
         ".version = abi.abi_version, .entry_point_count = 2,",
     }) |needle| {
         if (std.mem.find(u8, text, needle) == null) {

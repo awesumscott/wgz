@@ -64,7 +64,6 @@ test {
     _ = @import("png.zig");
     _ = acid;
     if (!gpu.is_wasm) _ = @import("acid_tests.zig");
-    if (!gpu.is_wasm) _ = @import("port_acid_tests.zig"); // temporary, deleted by slice c4
     _ = @import("fault_tests.zig");
     _ = input;
     _ = sync;

@@ -115,6 +115,7 @@ pub const TextureUsage = enum {
     sampled_vertex,
     sampled_fragment,
     sampled_compute,
+    storage_read_vertex,
     storage_read_fragment,
     storage_read_compute,
     storage_write_fragment,
@@ -138,6 +139,7 @@ pub const TextureUsage = enum {
             .sampled_vertex => .{ .stage = vc.VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT, .access = sampled },
             .sampled_fragment => .{ .stage = f, .access = sampled },
             .sampled_compute => .{ .stage = k, .access = sampled },
+            .storage_read_vertex => .{ .stage = vc.VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT, .access = read },
             .storage_read_fragment => .{ .stage = f, .access = read },
             .storage_read_compute => .{ .stage = k, .access = read },
             .storage_write_fragment => .{ .stage = f, .access = rw },
@@ -155,11 +157,19 @@ pub const TextureUsage = enum {
             .copy_src => vc.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
             .copy_dst => vc.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
             .sampled_vertex, .sampled_fragment, .sampled_compute => vc.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            .storage_read_fragment, .storage_read_compute, .storage_write_fragment, .storage_write_compute => vc.VK_IMAGE_LAYOUT_GENERAL,
+            .storage_read_vertex, .storage_read_fragment, .storage_read_compute, .storage_write_fragment, .storage_write_compute => vc.VK_IMAGE_LAYOUT_GENERAL,
             .color_attachment => vc.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
             .depth_stencil_write => vc.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
             .depth_stencil_read => vc.VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
             .present => vc.VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+        };
+    }
+
+    /// Whether the use is a sampled binding.
+    pub fn isSampled(self: TextureUsage) bool {
+        return switch (self) {
+            .sampled_vertex, .sampled_fragment, .sampled_compute => true,
+            else => false,
         };
     }
 
@@ -193,6 +203,10 @@ pub const TextureState = struct {
     visible: TextureUsages = .empty,
     /// The stages that read since the last write or layout change.
     read_stages: u64 = 0,
+    /// The layout sampled bindings of this texture are written with and its sampled uses want. `GENERAL` for a texture that can also
+    /// be an attachment or a storage binding: the texture is tracked whole, so a scope that samples one mip while rendering to
+    /// another is `GENERAL` for both, and a descriptor written with another layout would then be wrong.
+    sampled_layout: vc.VkImageLayout = vc.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
 
     /// Records a use of the texture in `layout` and returns the barrier it needs before it, if any.
     /// - A different layout (or the first use): wait for the last write and the reads since, and transition.
@@ -243,21 +257,32 @@ pub const TextureState = struct {
     /// The layout a scope using the texture in `usages` needs: the layout they share, or `GENERAL` when they want different ones
     /// (the scope touches different subresources in conflicting ways, and the texture is tracked whole).
     pub fn scopeLayout(usages: TextureUsages) vc.VkImageLayout {
+        return scopeLayoutWith(usages, vc.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    }
+
+    /// `scopeLayout` for a texture whose sampled uses want `sampled` (see `sampled_layout`).
+    pub fn scopeLayoutWith(usages: TextureUsages, sampled: vc.VkImageLayout) vc.VkImageLayout {
         var layout: ?vc.VkImageLayout = null;
         var it = usages.iterator();
         while (it.next()) |u| {
+            const want = if (u.isSampled()) sampled else u.layout();
             if (layout) |l| {
-                if (l != u.layout()) return vc.VK_IMAGE_LAYOUT_GENERAL;
-            } else layout = u.layout();
+                if (l != want) return vc.VK_IMAGE_LAYOUT_GENERAL;
+            } else layout = want;
         }
         return layout orelse vc.VK_IMAGE_LAYOUT_UNDEFINED;
+    }
+
+    /// The layout a scope using this texture as `usages` needs.
+    pub fn layoutOf(self: *const TextureState, usages: TextureUsages) vc.VkImageLayout {
+        return scopeLayoutWith(usages, self.sampled_layout);
     }
 
     /// Records a scope that uses the texture as `usages` at once and returns the one barrier that covers it. The barrier is
     /// computed against the state before the scope, so the usages of one scope do not wait for each other.
     pub fn useScope(self: *TextureState, usages: TextureUsages) ?ImageBarrier {
         if (usages.count() == 0) return null;
-        const layout = scopeLayout(usages);
+        const layout = self.layoutOf(usages);
         const before = self.*;
         var merged: ?ImageBarrier = null;
         var it = usages.iterator();
@@ -561,6 +586,23 @@ test "a scope that wants two layouts uses GENERAL, one that wants one keeps it" 
     try t.expectEqual(L.general, TextureState.scopeLayout(TextureUsages.initMany(&.{ .copy_src, .copy_dst })));
     try t.expectEqual(L.general, TextureState.scopeLayout(TextureUsages.initMany(&.{ .storage_read_compute, .storage_write_compute })));
     try t.expectEqual(L.undefined_, TextureState.scopeLayout(.empty));
+}
+
+test "a texture that is also an attachment or a storage binding samples in GENERAL, so a mixed scope agrees with its descriptors" {
+    const general: vc.VkImageLayout = vc.VK_IMAGE_LAYOUT_GENERAL;
+    const sampled = TextureUsages.initMany(&.{.sampled_fragment});
+    try t.expectEqual(L.sampled, (TextureState{}).layoutOf(sampled));
+    var s: TextureState = .{ .sampled_layout = general };
+    try t.expectEqual(general, s.layoutOf(sampled));
+    // Sampling one mip while rendering to another: one layout for both.
+    try t.expectEqual(general, s.layoutOf(TextureUsages.initMany(&.{ .sampled_fragment, .color_attachment })));
+    try t.expectEqual(L.color, s.layoutOf(TextureUsages.initMany(&.{.color_attachment})));
+    // The first sampled use transitions to GENERAL, and a later one in the same layout needs no transition.
+    const first = s.useScope(sampled).?;
+    try t.expectEqual(general, first.new_layout);
+    try t.expectEqual(general, s.layout);
+    try t.expectEqual(@as(?ImageBarrier, null), s.useScope(sampled));
+    try t.expect(TextureUsage.sampled_compute.isSampled() and !TextureUsage.storage_read_compute.isSampled());
 }
 
 test "a scope of source and destination on one texture transitions it once, to GENERAL, without waiting for itself" {

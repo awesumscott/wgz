@@ -104,6 +104,7 @@ test {
     _ = @import("compute_tests.zig");
     _ = @import("render_tests.zig");
     _ = @import("depth_tests.zig");
+    _ = @import("sampling_tests.zig");
 }
 
 test "stub message names the function" {

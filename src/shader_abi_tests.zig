@@ -19,8 +19,8 @@ test "the extern structs have the layout the port reads (64-bit)" {
     try std.testing.expectEqual(@as(usize, 20), @offsetOf(abi.WgzShaderReflection, "entry_point_count"));
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(abi.WgzShaderReflection, "entry_points"));
 
-    // name {ptr, len} 0..16, stage u64 16, workgroup_size 24..36, then four counts and pointers.
-    try std.testing.expectEqual(@as(usize, 80), @sizeOf(abi.WgzEntryPoint));
+    // name {ptr, len} 0..16, stage u64 16, workgroup_size 24..36, then five counts and pointers.
+    try std.testing.expectEqual(@as(usize, 96), @sizeOf(abi.WgzEntryPoint));
     try std.testing.expectEqual(@as(usize, 16), @offsetOf(abi.WgzEntryPoint, "stage"));
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(abi.WgzEntryPoint, "workgroup_size"));
     try std.testing.expectEqual(@as(usize, 36), @offsetOf(abi.WgzEntryPoint, "resource_count"));
@@ -29,6 +29,9 @@ test "the extern structs have the layout the port reads (64-bit)" {
     try std.testing.expectEqual(@as(usize, 56), @offsetOf(abi.WgzEntryPoint, "inputs"));
     try std.testing.expectEqual(@as(usize, 64), @offsetOf(abi.WgzEntryPoint, "output_count"));
     try std.testing.expectEqual(@as(usize, 72), @offsetOf(abi.WgzEntryPoint, "outputs"));
+    try std.testing.expectEqual(@as(usize, 80), @offsetOf(abi.WgzEntryPoint, "pair_count"));
+    try std.testing.expectEqual(@as(usize, 88), @offsetOf(abi.WgzEntryPoint, "pairs"));
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(abi.WgzSamplePair));
 
     // group 0, binding 4, kind 8, min_binding_size u64 16, then six u32 fields.
     try std.testing.expectEqual(@as(usize, 48), @sizeOf(abi.WgzResource));
@@ -119,6 +122,13 @@ fn expectAbiMatches(want: reflect.Reflection, got: *const abi.WgzShaderReflectio
         }
         try expectIo(w.inputs, g.input_count, g.inputs);
         try expectIo(w.outputs, g.output_count, g.outputs);
+        try std.testing.expectEqual(w.pairs.len, g.pair_count);
+        for (w.pairs, g.pairs[0..g.pair_count]) |wp, gp| {
+            try std.testing.expectEqual(wp.texture_group, gp.texture_group);
+            try std.testing.expectEqual(wp.texture_binding, gp.texture_binding);
+            try std.testing.expectEqual(wp.sampler_group, gp.sampler_group);
+            try std.testing.expectEqual(wp.sampler_binding, gp.sampler_binding);
+        }
     }
 }
 
@@ -168,6 +178,8 @@ test "the reflection of wgz's own shaders is what the shaders say" {
     try std.testing.expectEqual(@as(u32, 0), fs.resources[0].binding);
     try std.testing.expectEqual(reflect.ResourceKind.filtering_sampler, fs.resources[1].kind);
     try std.testing.expectEqual(@as(u32, 1), fs.resources[1].binding);
+    try std.testing.expectEqual(@as(usize, 1), fs.pairs.len);
+    try std.testing.expectEqual(reflect.SamplePair{ .texture_group = 0, .texture_binding = 0, .sampler_group = 0, .sampler_binding = 1 }, fs.pairs[0]);
 
     // A storage texture, whose format is in the shader's text.
     const storage = (try reflectionOf(a, "storage_r32float")).entry_points[0];

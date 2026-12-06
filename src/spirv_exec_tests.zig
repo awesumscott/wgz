@@ -13,7 +13,7 @@
 //! point, has no result, takes or returns a value that is not host-shareable, or reaches a bound or workgroup variable.
 //!
 //! Textures are checked by execution once (slice 5): wgz's `storage_r32float` shader writes a storage texture through the
-//! emitted SPIR-V and through its WGSL, and the texels must be identical. The other texture instructions rest on spirv-val,
+//! emitted SPIR-V and through its WGSL, and the texels must be identical (in a port build, only what the shader means). The other texture instructions rest on spirv-val,
 //! naga's SPIR-V front end, `check.types` and the unit tests.
 //!
 //! It lives beside `spirv_naga_tests.zig`, not under `src/port/wgsl/`, for the same reason. A port build has no WGSL leg: its SPIR-V
@@ -207,8 +207,11 @@ test "an r32float storage texture written by the emitted SPIR-V matches the one 
         std.debug.print("the SPIR-V does not run: {s}\n", .{h.lastError()});
         return error.TestUnexpectedResult;
     };
-    const via_wgsl = (try storageTextureRun(a, &h, .{ .wgsl = text })).?;
-    try std.testing.expectEqualSlices(u8, via_wgsl, via_spirv);
+    // A port build has no WGSL leg (see the header): there the texels are held to what the shader means.
+    if (gpu.impl != .port) {
+        const via_wgsl = (try storageTextureRun(a, &h, .{ .wgsl = text })).?;
+        try std.testing.expectEqualSlices(u8, via_wgsl, via_spirv);
+    }
     // Both are what the shader means: x + 100 y at texel (x, y).
     const vals = std.mem.bytesAsSlice(f32, via_spirv);
     for (0..8) |y| for (0..8) |x| try std.testing.expectEqual(@as(f32, @floatFromInt(x + y * 100)), vals[y * 8 + x]);
@@ -427,11 +430,19 @@ fn abiReflection(a: Allocator, r: wgsl.spirv.reflect.Reflection) Allocator.Error
             .inputs = (try abiIo(a, ep.inputs)).ptr,
             .output_count = @intCast(ep.outputs.len),
             .outputs = (try abiIo(a, ep.outputs)).ptr,
+            .pair_count = @intCast(ep.pairs.len),
+            .pairs = (try abiPairs(a, ep.pairs)).ptr,
         };
     }
     const result = try a.create(abi.WgzShaderReflection);
     result.* = .{ .chain = .{ .next = null, .sType = abi.s_type_reflection }, .version = abi.abi_version, .entry_point_count = @intCast(eps.len), .entry_points = eps.ptr };
     return result;
+}
+
+fn abiPairs(a: Allocator, list: []const wgsl.spirv.reflect.SamplePair) Allocator.Error![]abi.WgzSamplePair {
+    const out = try a.alloc(abi.WgzSamplePair, list.len);
+    for (list, out) |p, *o| o.* = .{ .texture_group = p.texture_group, .texture_binding = p.texture_binding, .sampler_group = p.sampler_group, .sampler_binding = p.sampler_binding };
+    return out;
 }
 
 fn abiIo(a: Allocator, list: []const wgsl.spirv.reflect.Io) Allocator.Error![]abi.WgzIo {

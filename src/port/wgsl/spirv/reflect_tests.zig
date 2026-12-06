@@ -115,6 +115,29 @@ test "an f32 texture is unfilterable-float unless the entry point samples it, th
     for (r.entry_points[1].resources) |got| try std.testing.expectEqual(reflect.SampleType.unfilterable_float, got.sample_type);
 }
 
+test "an entry point lists each texture and sampler pair it samples together, through calls and parameters" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const r = try reflectText(arena.allocator(),
+        \\@group(0) @binding(0) var a: texture_2d<f32>;
+        \\@group(0) @binding(1) var b: texture_2d<f32>;
+        \\@group(0) @binding(2) var s0: sampler;
+        \\@group(1) @binding(0) var s1: sampler;
+        \\fn take(t: texture_2d<f32>, sm: sampler) -> vec4f { return textureSampleLevel(t, sm, vec2f(0.0), 0.0); }
+        \\fn hand_on(t: texture_2d<f32>) -> vec4f { return take(t, s1); }
+        \\@compute @workgroup_size(1) fn main() {
+        \\  let x = take(a, s0) + take(a, s0) + hand_on(a) + textureSampleLevel(b, s0, vec2f(0.0), 0.0);
+        \\}
+        \\@compute @workgroup_size(1) fn none() { let x = textureLoad(a, vec2i(0), 0); }
+    );
+    const got = r.entry_points[0].pairs;
+    try std.testing.expectEqual(@as(usize, 3), got.len);
+    try std.testing.expectEqual(reflect.SamplePair{ .texture_group = 0, .texture_binding = 0, .sampler_group = 0, .sampler_binding = 2 }, got[0]);
+    try std.testing.expectEqual(reflect.SamplePair{ .texture_group = 0, .texture_binding = 0, .sampler_group = 1, .sampler_binding = 0 }, got[1]);
+    try std.testing.expectEqual(reflect.SamplePair{ .texture_group = 0, .texture_binding = 1, .sampler_group = 0, .sampler_binding = 2 }, got[2]);
+    try std.testing.expectEqual(@as(usize, 0), r.entry_points[1].pairs.len);
+}
+
 test "a struct with a runtime-sized array counts one element toward the minimum binding size" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();

@@ -23,7 +23,7 @@ const process = c.WGPUCallbackMode_AllowProcessEvents;
 
 pub const storage_usage = c.WGPUBufferUsage_Storage | c.WGPUBufferUsage_CopyDst | c.WGPUBufferUsage_CopySrc;
 pub const uniform_usage = c.WGPUBufferUsage_Uniform | c.WGPUBufferUsage_CopyDst;
-const compute: u64 = c.WGPUShaderStage_Compute;
+pub const compute: u64 = c.WGPUShaderStage_Compute;
 pub const whole: u64 = std.math.maxInt(u64);
 
 // ---------------------------------------------------------------- fixtures
@@ -34,12 +34,13 @@ pub const plain_words = [_]u32{ 0x07230203, 0x00010300, 0, 8, 0, (2 << 16) | 17,
 const extended_words = [_]u32{ 0x07230203, 0x00010300, 0, 8, 0, (2 << 16) | 17, 1, (2 << 16) | 17, 49 };
 
 pub const no_io = [_]abi.WgzIo{};
+pub const no_pairs = [_]abi.WgzSamplePair{};
 
 pub fn res(group: u32, binding: u32, kind: abi.ResourceKind, min_size: u64) abi.WgzResource {
     return .{ .group = group, .binding = binding, .kind = kind, .min_binding_size = min_size, .sample_type = 0, .view_dimension = 0, .multisampled = 0, .storage_format = 0, .storage_access = 0 };
 }
 
-fn entry(name: []const u8, stage: u64, size: [3]u32, resources: []const abi.WgzResource) abi.WgzEntryPoint {
+pub fn entry(name: []const u8, stage: u64, size: [3]u32, resources: []const abi.WgzResource) abi.WgzEntryPoint {
     return .{
         .name = .{ .data = name.ptr, .length = name.len },
         .stage = stage,
@@ -50,6 +51,8 @@ fn entry(name: []const u8, stage: u64, size: [3]u32, resources: []const abi.WgzR
         .inputs = &no_io,
         .output_count = 0,
         .outputs = &no_io,
+        .pair_count = 0,
+        .pairs = &no_pairs,
     };
 }
 
@@ -80,7 +83,7 @@ fn roundTripModule(rig: *Rig) c.WGPUShaderModule {
     return module(rig, &src);
 }
 
-fn pipelineOf(rig: *Rig, mod: c.WGPUShaderModule, layout: c.WGPUPipelineLayout, name: []const u8) c.WGPUComputePipeline {
+pub fn pipelineOf(rig: *Rig, mod: c.WGPUShaderModule, layout: c.WGPUPipelineLayout, name: []const u8) c.WGPUComputePipeline {
     const d: c.WGPUComputePipelineDescriptor = .{ .layout = layout, .compute = .{ .module = mod, .entryPoint = .{ .data = name.ptr, .length = name.len } } };
     return port.wgpuDeviceCreateComputePipeline(rig.dev, &d);
 }
@@ -237,9 +240,9 @@ test "a descriptor with WGSL, no SPIR-V, no reflection, another reflection versi
     port.wgpuShaderModuleRelease(m);
 
     src.init(&plain_words, &round_trip_entries);
-    src.reflection.version = 2;
+    src.reflection.version = 99;
     m = module(&rig, &src);
-    try t.expect(std.mem.indexOf(u8, rig.lastError(), "reflection has version 2") != null);
+    try t.expect(std.mem.indexOf(u8, rig.lastError(), "reflection has version 99") != null);
     port.wgpuShaderModuleRelease(m);
 
     var no_source: c.WGPUShaderModuleDescriptor = .{};
@@ -560,8 +563,8 @@ test "a bind group is a descriptor set written with its buffer ranges" {
     try t.expectEqual(@as(u32, 2), fake.seen.descriptor_writes);
     try t.expectEqual(@as(u32, 1), fake.seen.descriptor_pool_creates);
     const group = object.cast(@import("bind_group.zig").BindGroup, g, "test");
-    try t.expectEqual(@as(u64, 64), group.bound[0].size);
-    try t.expectEqual(@as(u64, 256), group.bound[1].size);
+    try t.expectEqual(@as(u64, 64), group.bound[0].res.buffer.size);
+    try t.expectEqual(@as(u64, 256), group.bound[1].res.buffer.size);
     port.wgpuBindGroupRelease(g);
     try t.expectEqual(@as(u32, 1), fake.seen.set_frees);
     try t.expectEqual(@as(i32, 0), fake.seen.live_sets);
@@ -608,16 +611,16 @@ test "bind group rules: entries against the layout and each buffer binding again
     }
     try t.expectEqual(@as(u32, 0), fake.seen.set_allocs);
 
-    // samplers and textures arrive with slice c4
+    // a buffer where the layout has a sampler or a texture
     const smp_bgl = bglOf(&rig, &.{.{ .binding = 0, .visibility = compute, .sampler = .{ .type = c.WGPUSamplerBindingType_Filtering } }});
-    var smp: c.WGPUBindGroupEntry = .{ .binding = 0, .sampler = @ptrFromInt(0x1000) };
+    var smp: c.WGPUBindGroupEntry = bufEntry(0, u, 0, whole);
     var g = groupOf(&rig, smp_bgl, &.{smp});
-    try t.expect(std.mem.indexOf(u8, rig.lastError(), "samplers arrive with slice c4") != null);
+    try t.expect(std.mem.indexOf(u8, rig.lastError(), "binding 0 is a sampler binding but no sampler was given") != null);
     port.wgpuBindGroupRelease(g);
     const tex_bgl = bglOf(&rig, &.{.{ .binding = 0, .visibility = compute, .texture = .{ .sampleType = c.WGPUTextureSampleType_Float, .viewDimension = c.WGPUTextureViewDimension_2D } }});
-    smp = .{ .binding = 0, .textureView = @ptrFromInt(0x1000) };
+    smp = bufEntry(0, u, 0, whole);
     g = groupOf(&rig, tex_bgl, &.{smp});
-    try t.expect(std.mem.indexOf(u8, rig.lastError(), "texture bindings arrive with slice c4") != null);
+    try t.expect(std.mem.indexOf(u8, rig.lastError(), "binding 0 is a texture binding but no texture view was given") != null);
     port.wgpuBindGroupRelease(g);
     port.wgpuBindGroupLayoutRelease(smp_bgl);
     port.wgpuBindGroupLayoutRelease(tex_bgl);

@@ -92,18 +92,8 @@ pub fn diedWith(stderr: []const u8, msg: []const u8) bool {
     return false;
 }
 
-/// Every test the port cannot run yet.
-pub const entries: []const Entry = &.{
-    .{ .name = "gpu_tests.test.compute: write an r32float storage texture", .reason = slice_c4 },
-    .{ .name = "gpu_tests.test.compute: write an r8unorm storage texture (needs texture-formats-tier1)", .reason = slice_c4 },
-    .{ .name = "acid_tests.test.acid scenes match the references on this target", .reason = slice_c4 },
-    .{ .name = "acid_tests.test.acid scenes match the references on Vulkan (Windows only; the default there is D3D12)", .reason = slice_c4 },
-    .{ .name = "spirv_exec_tests.test.an r32float storage texture written by the emitted SPIR-V matches the one its WGSL writes", .reason = slice_c4 },
-};
-
-/// The slice of `docs/design/vulkan-backend.md` that clears each entry. Shader modules, bind groups, compute, render pipelines and
-/// draws, depth, stencil and MSAA exist, so what a test waits for is its own slice (textures in shaders are c4's, queries c5's).
-const slice_c4 = "slice c4: sampling, storage textures, formats and acid";
+/// Every test the port cannot run yet. Empty: the last entries (slice c4) came off when their tests passed.
+pub const entries: []const Entry = &.{};
 
 test "find returns the entry of a listed name only" {
     const list = [_]Entry{ .{ .name = "a", .reason = "r1" }, .{ .name = "b", .reason = "r2" } };

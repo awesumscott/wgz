@@ -23,19 +23,19 @@ const Rig = bt.Rig;
 const process = c.WGPUCallbackMode_AllowProcessEvents;
 const whole = ct.whole;
 
-const vertex_stage: u64 = c.WGPUShaderStage_Vertex;
-const fragment_stage: u64 = c.WGPUShaderStage_Fragment;
+pub const vertex_stage: u64 = c.WGPUShaderStage_Vertex;
+pub const fragment_stage: u64 = c.WGPUShaderStage_Fragment;
 const vertex_usage = c.WGPUBufferUsage_Vertex | c.WGPUBufferUsage_CopyDst;
 const index_usage = c.WGPUBufferUsage_Index | c.WGPUBufferUsage_CopyDst;
 const attachment = tt.attachment | tt.copy_src;
 
 // ---------------------------------------------------------------- fixtures
 
-fn io(location: u32, scalar: abi.Scalar, components: u32, interpolation: abi.Interpolation) abi.WgzIo {
+pub fn io(location: u32, scalar: abi.Scalar, components: u32, interpolation: abi.Interpolation) abi.WgzIo {
     return .{ .location = location, .scalar = scalar, .components = components, .interpolation = interpolation, .sampling = .center };
 }
 
-fn stage(name: []const u8, which: u64, resources: []const abi.WgzResource, inputs: []const abi.WgzIo, outputs: []const abi.WgzIo) abi.WgzEntryPoint {
+pub fn stage(name: []const u8, which: u64, resources: []const abi.WgzResource, inputs: []const abi.WgzIo, outputs: []const abi.WgzIo) abi.WgzEntryPoint {
     return .{
         .name = .{ .data = name.ptr, .length = name.len },
         .stage = which,
@@ -46,6 +46,8 @@ fn stage(name: []const u8, which: u64, resources: []const abi.WgzResource, input
         .inputs = inputs.ptr,
         .output_count = @intCast(outputs.len),
         .outputs = outputs.ptr,
+        .pair_count = 0,
+        .pairs = &ct.no_pairs,
     };
 }
 

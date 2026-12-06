@@ -174,6 +174,7 @@ pub fn expectNothingLive() !void {
     try t.expectEqual(@as(i32, 0), fake.seen.live_pipelines);
     try t.expectEqual(@as(i32, 0), fake.seen.live_samplers);
     try t.expectEqual(@as(i32, 0), fake.seen.live_query_pools);
+    if (fake.seen.violations != 0) std.debug.print("the fake driver counted {d} violations, the last at fake_vk.zig:{d}\n", .{ fake.seen.violations, fake.seen.last_violation_line });
     try t.expectEqual(@as(u32, 0), fake.seen.violations);
 }
 

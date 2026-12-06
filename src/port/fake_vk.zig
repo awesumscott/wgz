@@ -352,6 +352,9 @@ pub const Seen = struct {
     set_allocs: u32 = 0,
     set_frees: u32 = 0,
     descriptor_writes: u32 = 0,
+    /// Of those, the ones that wrote a sampled or storage image, and how many image descriptors draws and dispatches read.
+    image_descriptor_writes: u32 = 0,
+    image_descriptor_reads: u32 = 0,
     /// The size in words of the last shader module, and the entry point name of the last compute pipeline.
     last_shader_words: u32 = 0,
     last_entry_name: [32]u8 = @splat(0),
@@ -390,6 +393,8 @@ pub const Seen = struct {
     last_label: [32]u8 = @splat(0),
     /// Things the port did that Vulkan forbids (copies out of range, missing usage, an unended command buffer submitted).
     violations: u32 = 0,
+    /// The line of `fake_vk.zig` whose check tripped last.
+    last_violation_line: u32 = 0,
     /// Calls that count for `Config.fail_at`, and whether one was failed.
     counted_calls: u32 = 0,
     failed_a_call: bool = false,
@@ -417,7 +422,7 @@ fn noteCopy(r: vc.VkBufferImageCopy) void {
 /// Counts something the port did that Vulkan forbids. `where` is the call site, kept so a debugger breakpoint here shows which
 /// check of the fake tripped.
 fn violate(where: std.builtin.SourceLocation) void {
-    _ = where;
+    seen.last_violation_line = where.line;
     seen.violations += 1;
 }
 
@@ -427,9 +432,14 @@ fn bad(broken: bool, where: std.builtin.SourceLocation) bool {
     return broken;
 }
 
+/// The format capabilities the first device reports, copied when a test starts (`Config.devices` is the test's own memory, which
+/// can be gone when a later command reads this).
+var format_props: @FieldType(adapter.Description, "format_props") = .{};
+
 /// Starts a test with `c` and clears what was seen.
 pub fn reset(c: Config) void {
     config = c;
+    format_props = if (c.devices.len != 0) c.devices[0].desc.format_props else .{};
     seen = .{};
     queued_len = 0;
     executed_through = 0;
@@ -1202,7 +1212,15 @@ const impl = struct {
                     .bind_sets => |bs| for (bs.sets[0..bs.count]) |si| {
                         sets[si].inflight = signal;
                         for (sets[si].written) |w| {
-                            if (w) |d| bufs[d.buffer].inflight = signal;
+                            const d = w orelse continue;
+                            switch (d) {
+                                .buffer => |x| bufs[x.buffer].inflight = signal,
+                                .image => |x| {
+                                    views[x.view].inflight = signal;
+                                    imgs[views[x.view].image].inflight = signal;
+                                },
+                                .sampler => |x| samplers[x].inflight = signal,
+                            }
                         }
                     },
                 };
@@ -1362,22 +1380,61 @@ const impl = struct {
         _ = bad(copy_count != 0, @src());
         for (writes[0..write_count]) |w| {
             const i = (@intFromPtr(w.dstSet) - set_tag) / 8;
-            if (bad(!sets[i].used or w.descriptorCount != 1 or w.pBufferInfo == null, @src())) continue;
+            if (bad(!sets[i].used or w.descriptorCount != 1, @src())) continue;
             const l = set_layouts[sets[i].layout];
             const slot = for (l.bindings[0..l.count], 0..) |b, n| {
                 if (b.binding == w.dstBinding) break n;
             } else l.count;
             if (bad(slot == l.count, @src())) continue; // a binding the layout does not have
             _ = bad(l.bindings[slot].descriptor_type != w.descriptorType, @src());
-            const bi = w.pBufferInfo[0];
-            const bx = bufferIndex(bi.buffer);
-            const buf = bufs[bx];
-            const want: u32 = if (w.descriptorType == vc.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) vc.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT else vc.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-            // The range lies inside the buffer and the buffer has the usage the descriptor type needs.
-            _ = bad(!buf.used or bi.offset + bi.range > buf.size or bi.range == 0 or buf.usage & want == 0, @src());
-            sets[i].written[slot] = .{ .buffer = bx, .offset = bi.offset, .range = bi.range };
+            const is_buffer = w.descriptorType == vc.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER or w.descriptorType == vc.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            // Exactly the info struct the descriptor type reads.
+            if (bad(is_buffer != (w.pBufferInfo != null) or is_buffer == (w.pImageInfo != null), @src())) continue;
+            if (is_buffer) {
+                const bi = w.pBufferInfo[0];
+                const bx = bufferIndex(bi.buffer);
+                const buf = bufs[bx];
+                const want: u32 = if (w.descriptorType == vc.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) vc.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT else vc.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+                // The range lies inside the buffer and the buffer has the usage the descriptor type needs.
+                _ = bad(!buf.used or bi.offset + bi.range > buf.size or bi.range == 0 or buf.usage & want == 0, @src());
+                sets[i].written[slot] = .{ .buffer = .{ .buffer = bx, .offset = bi.offset, .range = bi.range } };
+            } else if (w.descriptorType == vc.VK_DESCRIPTOR_TYPE_SAMPLER) {
+                const ii = w.pImageInfo[0];
+                // A sampler descriptor names a live sampler and no view.
+                if (bad(ii.sampler == null or ii.imageView != null, @src())) continue;
+                const si = (@intFromPtr(ii.sampler) - sampler_tag) / 8;
+                if (bad(!samplers[si].used, @src())) continue;
+                sets[i].written[slot] = .{ .sampler = si };
+            } else {
+                writeImageDescriptor(&sets[i], slot, w);
+            }
             seen.descriptor_writes += 1;
         }
+    }
+
+    fn writeImageDescriptor(set: *DescSet, slot: usize, w: vc.VkWriteDescriptorSet) void {
+        const ii = w.pImageInfo[0];
+        const storage = w.descriptorType == vc.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        if (bad(!storage and w.descriptorType != vc.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, @src())) return;
+        // An image descriptor names a live view and, with no combined sampler, no sampler.
+        if (bad(ii.imageView == null or ii.sampler != null, @src())) return;
+        const vi = viewIndex(ii.imageView);
+        const v = views[vi];
+        if (bad(!v.used or !imgs[v.image].used, @src())) return;
+        const im = imgs[v.image];
+        const props = format_props.get(im.format);
+        // The image has the usage and its format the feature the descriptor type needs.
+        const usage_bit: u32 = if (storage) vc.VK_IMAGE_USAGE_STORAGE_BIT else vc.VK_IMAGE_USAGE_SAMPLED_BIT;
+        const feature_bit: u32 = if (storage) vc.VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT else vc.VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+        _ = bad(im.usage & usage_bit == 0 or props & feature_bit == 0, @src());
+        // A storage image is read and written in GENERAL; a sampled one in a layout a shader reads from.
+        const layout_ok = if (storage) ii.imageLayout == vc.VK_IMAGE_LAYOUT_GENERAL else (ii.imageLayout == vc.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL or ii.imageLayout == vc.VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL or ii.imageLayout == vc.VK_IMAGE_LAYOUT_GENERAL);
+        _ = bad(!layout_ok, @src());
+        // A view of a depth-stencil image shows one aspect when a descriptor reads it (VUID-VkDescriptorImageInfo-imageView-01976).
+        const both = vc.VK_IMAGE_ASPECT_DEPTH_BIT | vc.VK_IMAGE_ASPECT_STENCIL_BIT;
+        _ = bad(v.aspect & both == both, @src());
+        set.written[slot] = .{ .image = .{ .view = vi, .layout = ii.imageLayout, .descriptor_type = w.descriptorType } };
+        seen.image_descriptor_writes += 1;
     }
 
     pub fn vkCreateComputePipelines(_: vc.VkDevice, _: vc.VkPipelineCache, count: u32, infos: [*c]const vc.VkComputePipelineCreateInfo, _: [*c]const vc.VkAllocationCallbacks, out: [*c]vc.VkPipeline) callconv(.c) vc.VkResult {
@@ -1568,6 +1625,7 @@ const impl = struct {
     pub fn vkDestroySampler(_: vc.VkDevice, sampler: vc.VkSampler, _: [*c]const vc.VkAllocationCallbacks) callconv(.c) void {
         const i = (@intFromPtr(sampler) - sampler_tag) / 8;
         std.debug.assert(samplers[i].used);
+        if (samplers[i].inflight > executed_through and !dead) violate(@src()); // destroyed while a submission still uses it
         samplers[i] = .{};
         seen.live_samplers -= 1;
     }
@@ -2201,7 +2259,13 @@ const DescPool = struct {
     sizes: [16]u32 = @splat(0),
     used_sizes: [16]u32 = @splat(0),
 };
-const Written = struct { buffer: usize, offset: u64, range: u64 };
+/// What a descriptor of a set holds once written.
+const Written = union(enum) {
+    buffer: struct { buffer: usize, offset: u64, range: u64 },
+    /// A sampled or storage image: the view (a slot of `views`), the layout the descriptor says it is in, and the descriptor type.
+    image: struct { view: usize, layout: vc.VkImageLayout, descriptor_type: vc.VkDescriptorType },
+    sampler: usize,
+};
 const DescSet = struct { used: bool = false, pool: usize = 0, layout: usize = 0, inflight: u64 = 0, written: [16]?Written = @splat(null) };
 const VertexBinding = struct { described: bool = false, attributes: u32 = 0 };
 const FakePipeline = struct {
@@ -2226,12 +2290,45 @@ var pipe_layouts: [64]PipeLayout = @splat(.{});
 var desc_pools: [16]DescPool = @splat(.{});
 var sets: [256]DescSet = @splat(.{});
 var pipelines: [64]FakePipeline = @splat(.{});
-var samplers: [64]Shader = @splat(.{});
+const FakeSampler = struct { used: bool = false, inflight: u64 = 0 };
+var samplers: [64]FakeSampler = @splat(.{});
 
 /// The first unused slot of `list`.
 fn freeSlot(list: anytype) ?usize {
     for (list, 0..) |*item, i| {
         if (!item.used) return i;
+    }
+    return null;
+}
+
+/// The slot of the descriptor set `h`, which the descriptor accessors take.
+pub fn setSlot(h: vc.VkDescriptorSet) usize {
+    return (@intFromPtr(h) - set_tag) / 8;
+}
+
+/// A sampled or storage image descriptor of a set: the slot of the view it names, the slot of the image behind it, the layout the
+/// descriptor says it is in and its descriptor type.
+pub const ImageDescriptor = struct { view: usize, image: usize, layout: vc.VkImageLayout, descriptor_type: vc.VkDescriptorType };
+
+/// The image descriptor at `binding` of descriptor set slot `set`, or null when it holds none.
+pub fn descriptorImage(set: usize, binding: u32) ?ImageDescriptor {
+    const l = set_layouts[sets[set].layout];
+    for (l.bindings[0..l.count], 0..) |b, n| {
+        if (b.binding != binding) continue;
+        const w = sets[set].written[n] orelse return null;
+        if (w != .image) return null;
+        return .{ .view = w.image.view, .image = views[w.image.view].image, .layout = w.image.layout, .descriptor_type = w.image.descriptor_type };
+    }
+    return null;
+}
+
+/// The slot of the sampler at `binding` of descriptor set slot `set`, or null when it holds none.
+pub fn descriptorSampler(set: usize, binding: u32) ?usize {
+    const l = set_layouts[sets[set].layout];
+    for (l.bindings[0..l.count], 0..) |b, n| {
+        if (b.binding != binding) continue;
+        const w = sets[set].written[n] orelse return null;
+        return if (w == .sampler) w.sampler else null;
     }
     return null;
 }
@@ -2242,7 +2339,8 @@ pub fn descriptorBytes(set: usize, binding: u32) ?[]u8 {
     for (l.bindings[0..l.count], 0..) |b, n| {
         if (b.binding != binding) continue;
         const w = sets[set].written[n] orelse return null;
-        return bufferBytes(w.buffer, w.offset, w.range);
+        if (w != .buffer) return null;
+        return bufferBytes(w.buffer.buffer, w.buffer.offset, w.buffer.range);
     }
     return null;
 }
@@ -2644,8 +2742,18 @@ fn setsBound(run: *const Run, layout: PipeLayout) bool {
         }
         for (sets[si].written[0..have.count]) |w| {
             if (bad(w == null, @src())) return false; // a binding the shader may read was never written
-            const d = w.?;
-            if (bad(!bufs[d.buffer].used or !bufs[d.buffer].bound, @src())) return false;
+            switch (w.?) {
+                .buffer => |d| if (bad(!bufs[d.buffer].used or !bufs[d.buffer].bound, @src())) return false,
+                .sampler => |s| if (bad(!samplers[s].used, @src())) return false,
+                .image => |d| {
+                    const v = views[d.view];
+                    if (bad(!v.used or !imgs[v.image].used or !imgs[v.image].bound, @src())) return false;
+                    // The descriptor was written with the layout the image is to be in when the shader reads it.
+                    if (bad(imgs[v.image].layout != d.layout, @src())) return false;
+                    seen.image_descriptor_reads += 1;
+                    touch(v.image, v.base_mip, v.mips, v.base_layer, v.layers, v.aspect, false);
+                },
+            }
         }
     }
     return true;
@@ -2968,7 +3076,7 @@ fn fillSubresource(im_index: usize, mip: u32, layer: u32, aspect: u32, texel: []
 fn execClear(ci: anytype) void {
     const im = imgs[ci.img];
     seen.clears += 1;
-    if (bad(!im.used or im.usage & vc.VK_IMAGE_USAGE_TRANSFER_DST_BIT == 0 or !layoutIs(im.layout, vc.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) or ci.layout != im.layout or im.samples != 1, @src())) return;
+    if (bad(!im.used or im.usage & vc.VK_IMAGE_USAGE_TRANSFER_DST_BIT == 0 or !layoutIs(im.layout, vc.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) or ci.layout != im.layout, @src())) return;
     const r = ci.range;
     const mips = if (r.levelCount == vc.VK_REMAINING_MIP_LEVELS) im.mips - r.baseMipLevel else r.levelCount;
     const layers = if (r.layerCount == vc.VK_REMAINING_ARRAY_LAYERS) im.layers - r.baseArrayLayer else r.layerCount;
@@ -3930,4 +4038,206 @@ test "the fake counts a pool the device cannot write timestamps to, or of anothe
     try std.testing.expectEqual(@as(?u64, 5), queryValue(0, 0)); // only the low 36 bits are valid
     try std.testing.expectEqual(@as(u32, 0), seen.violations);
     h.deinit();
+}
+
+/// What a test of descriptor writes needs: a pool, a set with one binding of each image-ish descriptor type, a sampled-only image
+/// and a storage-capable one with a view each, and a sampler.
+const DescriptorHarness = struct {
+    set: vc.VkDescriptorSet,
+    pool: vc.VkDescriptorPool,
+    layout: vc.VkDescriptorSetLayout,
+    sampled_image: vc.VkImage,
+    storage_image: vc.VkImage,
+    sampled_view: vc.VkImageView,
+    storage_view: vc.VkImageView,
+    sampler: vc.VkSampler,
+
+    fn image(usage: u32, format: vc.VkFormat) !vc.VkImage {
+        var im: vc.VkImage = null;
+        const info: vc.VkImageCreateInfo = .{
+            .sType = vc.VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .imageType = vc.VK_IMAGE_TYPE_2D,
+            .format = format,
+            .extent = .{ .width = 4, .height = 4, .depth = 1 },
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = vc.VK_SAMPLE_COUNT_1_BIT,
+            .tiling = vc.VK_IMAGE_TILING_OPTIMAL,
+            .usage = usage,
+        };
+        try vk.check(impl.vkCreateImage(null, &info, null, &im));
+        return im;
+    }
+
+    fn view(im: vc.VkImage, format: vc.VkFormat, aspect: u32) !vc.VkImageView {
+        var v: vc.VkImageView = null;
+        const info: vc.VkImageViewCreateInfo = .{
+            .sType = vc.VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            .image = im,
+            .viewType = vc.VK_IMAGE_VIEW_TYPE_2D,
+            .format = format,
+            .subresourceRange = .{ .aspectMask = aspect, .levelCount = 1, .layerCount = 1 },
+        };
+        try vk.check(impl.vkCreateImageView(null, &info, null, &v));
+        return v;
+    }
+
+    fn init() !DescriptorHarness {
+        var h: DescriptorHarness = undefined;
+        const bindings = [_]vc.VkDescriptorSetLayoutBinding{
+            .{ .binding = 0, .descriptorType = vc.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .descriptorCount = 1, .stageFlags = vc.VK_SHADER_STAGE_COMPUTE_BIT },
+            .{ .binding = 1, .descriptorType = vc.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .descriptorCount = 1, .stageFlags = vc.VK_SHADER_STAGE_COMPUTE_BIT },
+            .{ .binding = 2, .descriptorType = vc.VK_DESCRIPTOR_TYPE_SAMPLER, .descriptorCount = 1, .stageFlags = vc.VK_SHADER_STAGE_COMPUTE_BIT },
+        };
+        try vk.check(impl.vkCreateDescriptorSetLayout(null, &.{ .sType = vc.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 3, .pBindings = &bindings }, null, &h.layout));
+        const sizes = [_]vc.VkDescriptorPoolSize{
+            .{ .type = vc.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .descriptorCount = 1 },
+            .{ .type = vc.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .descriptorCount = 1 },
+            .{ .type = vc.VK_DESCRIPTOR_TYPE_SAMPLER, .descriptorCount = 1 },
+        };
+        try vk.check(impl.vkCreateDescriptorPool(null, &.{ .sType = vc.VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .flags = vc.VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT, .maxSets = 1, .poolSizeCount = 3, .pPoolSizes = &sizes }, null, &h.pool));
+        try vk.check(impl.vkAllocateDescriptorSets(null, &.{ .sType = vc.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = h.pool, .descriptorSetCount = 1, .pSetLayouts = &h.layout }, &h.set));
+        const rgba = vc.VK_FORMAT_R8G8B8A8_UNORM;
+        h.sampled_image = try image(vc.VK_IMAGE_USAGE_SAMPLED_BIT | vc.VK_IMAGE_USAGE_TRANSFER_DST_BIT, rgba);
+        h.storage_image = try image(vc.VK_IMAGE_USAGE_STORAGE_BIT | vc.VK_IMAGE_USAGE_TRANSFER_DST_BIT, rgba);
+        h.sampled_view = try view(h.sampled_image, rgba, vc.VK_IMAGE_ASPECT_COLOR_BIT);
+        h.storage_view = try view(h.storage_image, rgba, vc.VK_IMAGE_ASPECT_COLOR_BIT);
+        try vk.check(impl.vkCreateSampler(null, &.{ .sType = vc.VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .maxLod = 1 }, null, &h.sampler));
+        return h;
+    }
+
+    fn deinit(h: DescriptorHarness) void {
+        impl.vkDestroySampler(null, h.sampler, null);
+        h.deinitRest();
+    }
+
+    fn deinitRest(h: DescriptorHarness) void {
+        impl.vkDestroyImageView(null, h.sampled_view, null);
+        impl.vkDestroyImageView(null, h.storage_view, null);
+        impl.vkDestroyImage(null, h.sampled_image, null);
+        impl.vkDestroyImage(null, h.storage_image, null);
+        _ = impl.vkFreeDescriptorSets(null, h.pool, 1, &h.set);
+        impl.vkDestroyDescriptorPool(null, h.pool, null);
+        impl.vkDestroyDescriptorSetLayout(null, h.layout, null);
+    }
+
+    /// Writes one image or sampler descriptor and returns how many violations it counted.
+    fn write(h: DescriptorHarness, binding: u32, kind: vc.VkDescriptorType, info: vc.VkDescriptorImageInfo) u32 {
+        const before = seen.violations;
+        const w: vc.VkWriteDescriptorSet = .{ .sType = vc.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = h.set, .dstBinding = binding, .descriptorCount = 1, .descriptorType = kind, .pImageInfo = &info };
+        impl.vkUpdateDescriptorSets(null, 1, &w, 0, null);
+        return seen.violations - before;
+    }
+};
+
+test "the fake counts an image or sampler descriptor Vulkan forbids and records the good ones" {
+    reset(.{});
+    defer reset(.{});
+    const h = try DescriptorHarness.init();
+    defer h.deinit();
+    const sampled = vc.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    const storage = vc.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    const read_only: vc.VkImageLayout = vc.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    const general: vc.VkImageLayout = vc.VK_IMAGE_LAYOUT_GENERAL;
+
+    // Good ones.
+    try std.testing.expectEqual(@as(u32, 0), h.write(0, sampled, .{ .imageView = h.sampled_view, .imageLayout = read_only }));
+    try std.testing.expectEqual(@as(u32, 0), h.write(1, storage, .{ .imageView = h.storage_view, .imageLayout = general }));
+    try std.testing.expectEqual(@as(u32, 0), h.write(2, vc.VK_DESCRIPTOR_TYPE_SAMPLER, .{ .sampler = h.sampler }));
+    const slot = setSlot(h.set);
+    try std.testing.expectEqual(read_only, descriptorImage(slot, 0).?.layout);
+    try std.testing.expectEqual(@as(usize, 1), descriptorImage(slot, 1).?.image);
+    try std.testing.expect(descriptorSampler(slot, 2) != null);
+    try std.testing.expectEqual(@as(u32, 2), seen.image_descriptor_writes);
+
+    // A sampled image in a layout no shader reads from, a storage image outside GENERAL.
+    try std.testing.expectEqual(@as(u32, 1), h.write(0, sampled, .{ .imageView = h.sampled_view, .imageLayout = vc.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL }));
+    try std.testing.expectEqual(@as(u32, 1), h.write(1, storage, .{ .imageView = h.storage_view, .imageLayout = read_only }));
+    // An image without the usage the descriptor type needs.
+    try std.testing.expectEqual(@as(u32, 1), h.write(0, sampled, .{ .imageView = h.storage_view, .imageLayout = read_only }));
+    try std.testing.expectEqual(@as(u32, 1), h.write(1, storage, .{ .imageView = h.sampled_view, .imageLayout = general }));
+    // A sampler where an image goes, a view where a sampler goes, and a combined sampler on a sampled image.
+    try std.testing.expectEqual(@as(u32, 1), h.write(0, sampled, .{ .imageView = null, .imageLayout = read_only }));
+    try std.testing.expectEqual(@as(u32, 1), h.write(0, sampled, .{ .sampler = h.sampler, .imageView = h.sampled_view, .imageLayout = read_only }));
+    try std.testing.expectEqual(@as(u32, 1), h.write(2, vc.VK_DESCRIPTOR_TYPE_SAMPLER, .{ .sampler = h.sampler, .imageView = h.sampled_view }));
+    try std.testing.expectEqual(@as(u32, 1), h.write(2, vc.VK_DESCRIPTOR_TYPE_SAMPLER, .{ .sampler = null }));
+    // A descriptor type that is not the binding's.
+    try std.testing.expectEqual(@as(u32, 1), h.write(0, storage, .{ .imageView = h.storage_view, .imageLayout = general }));
+}
+
+test "the fake counts a view of both depth and stencil in a descriptor" {
+    reset(.{});
+    defer reset(.{});
+    const h = try DescriptorHarness.init();
+    defer h.deinit();
+    const both = vc.VK_IMAGE_ASPECT_DEPTH_BIT | vc.VK_IMAGE_ASPECT_STENCIL_BIT;
+    const ds = try DescriptorHarness.image(vc.VK_IMAGE_USAGE_SAMPLED_BIT | vc.VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, vc.VK_FORMAT_D24_UNORM_S8_UINT);
+    defer impl.vkDestroyImage(null, ds, null);
+    const all_view = try DescriptorHarness.view(ds, vc.VK_FORMAT_D24_UNORM_S8_UINT, both);
+    defer impl.vkDestroyImageView(null, all_view, null);
+    const depth_view = try DescriptorHarness.view(ds, vc.VK_FORMAT_D24_UNORM_S8_UINT, vc.VK_IMAGE_ASPECT_DEPTH_BIT);
+    defer impl.vkDestroyImageView(null, depth_view, null);
+    const read_only = vc.VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+    try std.testing.expectEqual(@as(u32, 1), h.write(0, vc.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .{ .imageView = all_view, .imageLayout = read_only })); // VUID-VkDescriptorImageInfo-imageView-01976
+    try std.testing.expectEqual(@as(u32, 0), h.write(0, vc.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .{ .imageView = depth_view, .imageLayout = read_only }));
+}
+
+test "the fake counts a sampled image descriptor of a format the device cannot sample" {
+    var props: @FieldType(adapter.Description, "format_props") = .{};
+    props.set(vc.VK_FORMAT_R8G8B8A8_UNORM, vc.VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT);
+    var d = Device{ .desc = .{} };
+    d.desc.format_props = props;
+    const S = struct {
+        var devices: [1]Device = undefined;
+    };
+    S.devices[0] = d;
+    reset(.{ .devices = &S.devices });
+    defer reset(.{});
+    const h2 = try DescriptorHarness.init();
+    defer h2.deinit();
+    try std.testing.expectEqual(@as(u32, 1), h2.write(0, vc.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .{ .imageView = h2.sampled_view, .imageLayout = vc.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL }));
+}
+
+test "the fake counts a read of an image descriptor in another layout than the descriptor says, and one whose view or sampler is gone" {
+    reset(.{});
+    defer reset(.{});
+    const h = try DescriptorHarness.init();
+    try std.testing.expectEqual(@as(u32, 0), h.write(0, vc.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .{ .imageView = h.sampled_view, .imageLayout = vc.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL }));
+    try std.testing.expectEqual(@as(u32, 0), h.write(1, vc.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .{ .imageView = h.storage_view, .imageLayout = vc.VK_IMAGE_LAYOUT_GENERAL }));
+    try std.testing.expectEqual(@as(u32, 0), h.write(2, vc.VK_DESCRIPTOR_TYPE_SAMPLER, .{ .sampler = h.sampler }));
+    // The images are still UNDEFINED: a read finds neither descriptor's layout.
+    const li = (@intFromPtr(h.layout) - set_layout_tag) / 8;
+    var layout: PipeLayout = .{ .used = true, .count = 1 };
+    layout.sets[0] = li;
+    var run: Run = .{};
+    imgs[imageIndex(h.sampled_image)].bound = true; // the descriptors name images that have memory
+    imgs[imageIndex(h.storage_image)].bound = true;
+    run.sets[0] = setSlot(h.set);
+    const before = seen.violations;
+    try std.testing.expect(!setsBound(&run, layout));
+    try std.testing.expect(seen.violations > before);
+
+    // Once both images are where the descriptors say, the read is clean (the sampled one is read, so it is not dirty either).
+    imgs[imageIndex(h.sampled_image)].layout = vc.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    imgs[imageIndex(h.storage_image)].layout = vc.VK_IMAGE_LAYOUT_GENERAL;
+    seen.violations = 0;
+    try std.testing.expect(setsBound(&run, layout));
+    try std.testing.expectEqual(@as(u32, 0), seen.violations);
+    try std.testing.expectEqual(@as(u32, 2), seen.image_descriptor_reads);
+
+    // A sampled image written and not yet made visible is a hazard for a read.
+    imgs[imageIndex(h.sampled_image)].dirty.set(0);
+    seen.violations = 0;
+    _ = setsBound(&run, layout);
+    try std.testing.expectEqual(@as(u32, 1), seen.violations);
+    imgs[imageIndex(h.sampled_image)].dirty = .empty;
+
+    // A sampler destroyed while the set still names it, and a view too.
+    seen.violations = 0;
+    const sampler = h.sampler;
+    impl.vkDestroySampler(null, sampler, null);
+    try std.testing.expect(!setsBound(&run, layout));
+    try std.testing.expect(seen.violations > 0);
+    seen.violations = 0;
+    h.deinitRest();
 }

@@ -197,6 +197,7 @@ pub const Props = struct {
 
 const feature_sampled: vc.VkFormatFeatureFlags = vc.VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
 const feature_storage: vc.VkFormatFeatureFlags = vc.VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
+const feature_filter_linear: vc.VkFormatFeatureFlags = vc.VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
 const feature_color: vc.VkFormatFeatureFlags = vc.VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
 const feature_blend: vc.VkFormatFeatureFlags = vc.VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT;
 const feature_depth_stencil: vc.VkFormatFeatureFlags = vc.VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT;
@@ -245,6 +246,43 @@ pub fn resolve(f: c.WGPUTextureFormat, props: *const Props) ?Resolved {
 pub fn depth32Stencil8Supported(props: *const Props) bool {
     const r = resolve(c.WGPUTextureFormat_Depth32FloatStencil8, props) orelse return false;
     return r.vk_format == vc.VK_FORMAT_D32_SFLOAT_S8_UINT and r.features & feature_sampled != 0;
+}
+
+/// Whether a texture of format `s` may be a storage binding on a device that has `bgra8unorm-storage` or not. `texture-formats-tier1`,
+/// which the other formats wait for, is never reported (wgpu-native reports it on neither measured adapter), so those never are.
+pub fn storageAllowed(s: *const Spec, bgra8_storage: bool) bool {
+    return switch (s.storage) {
+        .none, .tier1 => false,
+        .core => true,
+        .bgra8 => bgra8_storage,
+    };
+}
+
+/// The three 32-bit float color formats the `float32-filterable` and `float32-blendable` features are about.
+const float32_formats = [_]c.WGPUTextureFormat{ c.WGPUTextureFormat_R32Float, c.WGPUTextureFormat_RG32Float, c.WGPUTextureFormat_RGBA32Float };
+
+/// Whether every format of `list` is a usable texture on the device with all of `need` among its features.
+fn allHave(list: []const c.WGPUTextureFormat, props: *const Props, need: vc.VkFormatFeatureFlags) bool {
+    for (list) |f| {
+        const r = resolve(f, props) orelse return false;
+        if (r.features & need != need) return false;
+    }
+    return true;
+}
+
+/// Whether the device offers `float32-filterable`: `r32float`, `rg32float` and `rgba32float` are sampled with linear filtering.
+pub fn float32FilterableSupported(props: *const Props) bool {
+    return allHave(&float32_formats, props, feature_sampled | feature_filter_linear);
+}
+
+/// Whether the device offers `float32-blendable`: the same three formats are color attachments that blend.
+pub fn float32BlendableSupported(props: *const Props) bool {
+    return allHave(&float32_formats, props, feature_color | feature_blend);
+}
+
+/// Whether the device offers `bgra8unorm-storage`: `bgra8unorm` is a storage image.
+pub fn bgra8StorageSupported(props: *const Props) bool {
+    return allHave(&.{c.WGPUTextureFormat_BGRA8Unorm}, props, feature_storage);
 }
 
 /// What a texture usage needs from the device's features for `r`, as the first missing capability's name, or null when all is there.
@@ -471,6 +509,39 @@ test "a format the device cannot copy to and from is no format" {
     try t.expect(resolve(c.WGPUTextureFormat_RGBA8Unorm, &props) == null);
     props.set(vc.VK_FORMAT_R8G8B8A8_UNORM, feature_sampled | feature_color | feature_transfer_src | feature_transfer_dst);
     try t.expect(resolve(c.WGPUTextureFormat_RGBA8Unorm, &props) != null);
+}
+
+test "storage bindings: the core formats, bgra8unorm with its feature, never the tier1 ones" {
+    try t.expect(storageAllowed(spec(c.WGPUTextureFormat_R32Float).?, false));
+    try t.expect(storageAllowed(spec(c.WGPUTextureFormat_RGBA8Unorm).?, false));
+    try t.expect(!storageAllowed(spec(c.WGPUTextureFormat_BGRA8Unorm).?, false));
+    try t.expect(storageAllowed(spec(c.WGPUTextureFormat_BGRA8Unorm).?, true));
+    try t.expect(!storageAllowed(spec(c.WGPUTextureFormat_R8Unorm).?, true)); // needs texture-formats-tier1
+    try t.expect(!storageAllowed(spec(c.WGPUTextureFormat_RGBA8UnormSrgb).?, true));
+    try t.expect(!storageAllowed(spec(c.WGPUTextureFormat_Depth32Float).?, true));
+}
+
+test "the c4 features need every format they name to have the Vulkan capability, and a usable image" {
+    var props: Props = .{};
+    props.set(vc.VK_FORMAT_R32_SFLOAT, feature_sampled | feature_filter_linear | feature_color | feature_blend | feature_transfer_src | feature_transfer_dst);
+    props.set(vc.VK_FORMAT_R32G32_SFLOAT, feature_sampled | feature_filter_linear | feature_color | feature_blend | feature_transfer_src | feature_transfer_dst);
+    props.set(vc.VK_FORMAT_R32G32B32A32_SFLOAT, feature_sampled | feature_filter_linear | feature_color | feature_blend | feature_transfer_src | feature_transfer_dst);
+    try t.expect(float32FilterableSupported(&props));
+    try t.expect(float32BlendableSupported(&props));
+    // one format short of linear filtering, or of blending, is no feature (lavapipe and the Arc measure both ways)
+    props.set(vc.VK_FORMAT_R32G32_SFLOAT, feature_sampled | feature_color | feature_transfer_src | feature_transfer_dst);
+    try t.expect(!float32FilterableSupported(&props));
+    try t.expect(!float32BlendableSupported(&props));
+    props.set(vc.VK_FORMAT_R32G32_SFLOAT, feature_sampled | feature_filter_linear | feature_color | feature_blend);
+    try t.expect(!float32FilterableSupported(&props)); // not usable: no transfer bits
+    var none: Props = .{};
+    for ([_]vc.VkFormat{ vc.VK_FORMAT_R32_SFLOAT, vc.VK_FORMAT_R32G32_SFLOAT, vc.VK_FORMAT_R32G32B32A32_SFLOAT }) |f| none.set(f, 0);
+    try t.expect(!float32BlendableSupported(&none));
+    try t.expect(bgra8StorageSupported(&.{}));
+    none.set(vc.VK_FORMAT_B8G8R8A8_UNORM, feature_transfer_src | feature_transfer_dst | feature_storage);
+    try t.expect(bgra8StorageSupported(&none));
+    none.set(vc.VK_FORMAT_B8G8R8A8_UNORM, feature_transfer_src | feature_transfer_dst | feature_sampled);
+    try t.expect(!bgra8StorageSupported(&none));
 }
 
 test "a depth-stencil format that is no depth-stencil attachment is no format" {

@@ -40,7 +40,7 @@ pub const ShaderCode = switch (format) {
 pub const s_type_reflection: c.WGPUSType = 0x7A47_0001;
 
 /// The version of this ABI that `WgzShaderReflection.version` carries; the port rejects any other.
-pub const abi_version: u32 = 1;
+pub const abi_version: u32 = 2;
 
 /// The reflection of a shader module: its entry points. Chained after the module's `WGPUShaderSourceSPIRV`.
 pub const WgzShaderReflection = extern struct {
@@ -61,6 +61,17 @@ pub const WgzEntryPoint = extern struct {
     inputs: [*]const WgzIo,
     output_count: u32,
     outputs: [*]const WgzIo,
+    pair_count: u32,
+    pairs: [*]const WgzSamplePair,
+};
+
+/// A texture and a sampler the entry point passes to one sampling builtin (through calls and parameters), each named by its group
+/// and binding. A pipeline checks them against its layout: a filtering sampler may not meet an `unfilterable-float` texture.
+pub const WgzSamplePair = extern struct {
+    texture_group: u32,
+    texture_binding: u32,
+    sampler_group: u32,
+    sampler_binding: u32,
 };
 
 /// What a bound resource is.

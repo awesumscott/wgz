@@ -107,6 +107,8 @@ pub const EntryPoint = struct {
     resources: []const abi.WgzResource,
     inputs: []const abi.WgzIo,
     outputs: []const abi.WgzIo,
+    /// The textures and samplers the entry point samples together.
+    pairs: []const abi.WgzSamplePair,
 };
 
 /// What looking up an entry point gave.
@@ -158,6 +160,7 @@ pub const ShaderModule = struct {
                 .resources = try a.dupe(abi.WgzResource, e.resources[0..e.resource_count]),
                 .inputs = try a.dupe(abi.WgzIo, e.inputs[0..e.input_count]),
                 .outputs = try a.dupe(abi.WgzIo, e.outputs[0..e.output_count]),
+                .pairs = try a.dupe(abi.WgzSamplePair, e.pairs[0..e.pair_count]),
             };
         }
         self.entries = list;
@@ -262,8 +265,9 @@ test "a descriptor needs SPIR-V and reflection of this version, and says so when
     var spirv: c.WGPUShaderSourceSPIRV = .{ .chain = .{ .next = &refl.chain, .sType = c.WGPUSType_ShaderSourceSPIRV }, .codeSize = words.len, .code = &words };
     var desc: c.WGPUShaderModuleDescriptor = .{ .nextInChain = &spirv.chain };
     try testing.expectEqual(@as(usize, 5), sourceFrom(&desc).ok.words.len);
-    refl.version = 2;
-    try testing.expectEqualStrings("the reflection has version 2; the port reads version 1", sourceFrom(&desc).bad.text());
+    refl.version = abi.abi_version + 1;
+    var text: [64]u8 = undefined;
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&text, "the reflection has version {d}; the port reads version {d}", .{ abi.abi_version + 1, abi.abi_version }), sourceFrom(&desc).bad.text());
     refl.version = abi.abi_version;
     spirv.chain.next = null;
     try testing.expect(std.mem.indexOf(u8, sourceFrom(&desc).bad.text(), "no reflection") != null);
@@ -294,7 +298,7 @@ test "SPIR-V that is too short or has the wrong magic is refused" {
 }
 
 fn entryOf(name: [:0]const u8, stage: u64) EntryPoint {
-    return .{ .name = name, .stage = stage, .workgroup_size = .{ 0, 0, 0 }, .resources = &.{}, .inputs = &.{}, .outputs = &.{} };
+    return .{ .name = name, .stage = stage, .workgroup_size = .{ 0, 0, 0 }, .resources = &.{}, .inputs = &.{}, .outputs = &.{}, .pairs = &.{} };
 }
 
 test "an entry point is found by name and stage, or as the only one of its stage when unnamed" {

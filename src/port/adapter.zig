@@ -278,13 +278,17 @@ pub fn featureFromName(n: c.WGPUFeatureName) ?Feature {
 }
 
 /// What `d` reports: a feature when the Vulkan device supports it and the slice that implements it has landed: `timestamp_query`
-/// (c5: the device writes timestamps from graphics and compute, its queue family has valid bits, and `timestampPeriod` is above 0)
-/// and `depth32float_stencil8` (c3); c4 adds the float32 and bgra8 ones. `texture_formats_tier1` and `tier2` are never reported
+/// (c5: the device writes timestamps from graphics and compute, its queue family has valid bits, and `timestampPeriod` is above 0),
+/// `depth32float_stencil8` (c3), and from c4 `float32_filterable`, `float32_blendable` and `bgra8_unorm_storage` (each from the Vulkan
+/// format capabilities of the formats it names, `format.zig`). `texture_formats_tier1` and `tier2` are never reported
 /// (wgpu-native reports neither on Vulkan), and neither are the features the front end lacks.
 pub fn featuresFor(d: *const Description) FeatureSet {
     var set: FeatureSet = .empty;
     if (d.limits.timestampComputeAndGraphics != 0 and d.timestamp_valid_bits != 0 and d.limits.timestampPeriod > 0) set.insert(.timestamp_query);
     if (format.depth32Stencil8Supported(&d.format_props)) set.insert(.depth32float_stencil8);
+    if (format.float32FilterableSupported(&d.format_props)) set.insert(.float32_filterable);
+    if (format.float32BlendableSupported(&d.format_props)) set.insert(.float32_blendable);
+    if (format.bgra8StorageSupported(&d.format_props)) set.insert(.bgra8_unorm_storage);
     return set;
 }
 
@@ -648,7 +652,6 @@ test "info frees what it allocated when a later allocation fails" {
 
 test "depth32float-stencil8 is reported when D32_SFLOAT_S8_UINT is a sampled depth-stencil attachment, and unknown feature names map to none" {
     var d = testDesc("a", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
-    try testing.expectEqual(@as(usize, 1), featuresFor(&d).count());
     try testing.expect(featuresFor(&d).contains(.depth32float_stencil8));
     const all = d.format_props.get(vc.VK_FORMAT_D32_SFLOAT_S8_UINT);
     const lacks = [_]vc.VkFormatFeatureFlags{
@@ -659,11 +662,27 @@ test "depth32float-stencil8 is reported when D32_SFLOAT_S8_UINT is a sampled dep
     };
     for (lacks) |features| {
         d.format_props.set(vc.VK_FORMAT_D32_SFLOAT_S8_UINT, features);
-        try testing.expectEqual(@as(usize, 0), featuresFor(&d).count());
+        try testing.expect(!featuresFor(&d).contains(.depth32float_stencil8));
     }
     try testing.expect(featureFromName(c.WGPUFeatureName_TimestampQuery) == Feature.timestamp_query);
     try testing.expect(featureFromName(c.WGPUFeatureName_TextureFormatsTier1) == null);
     try testing.expect(featureFromName(0xdead) == null);
+}
+
+test "float32-filterable, float32-blendable and bgra8unorm-storage follow the format capabilities of the adapter" {
+    var d = testDesc("a", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
+    const all = featuresFor(&d);
+    try testing.expect(all.contains(.float32_filterable) and all.contains(.float32_blendable) and all.contains(.bgra8_unorm_storage));
+    const usable: vc.VkFormatFeatureFlags = vc.VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | vc.VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    // One format short of linear filtering loses only that feature, one short of blending only the other.
+    d.format_props.set(vc.VK_FORMAT_R32G32B32A32_SFLOAT, usable | vc.VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | vc.VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | vc.VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT);
+    var set = featuresFor(&d);
+    try testing.expect(!set.contains(.float32_filterable) and set.contains(.float32_blendable));
+    d.format_props.set(vc.VK_FORMAT_R32G32B32A32_SFLOAT, usable | vc.VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | vc.VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | vc.VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT);
+    set = featuresFor(&d);
+    try testing.expect(set.contains(.float32_filterable) and !set.contains(.float32_blendable));
+    d.format_props.set(vc.VK_FORMAT_B8G8R8A8_UNORM, usable | vc.VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT);
+    try testing.expect(!featuresFor(&d).contains(.bgra8_unorm_storage));
 }
 
 /// Vulkan limits like lavapipe's, which clear every WebGPU default: what hand-built descriptions start with.

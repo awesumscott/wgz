@@ -9,6 +9,8 @@ const vk = @import("vk.zig");
 const object = @import("object.zig");
 const events = @import("events.zig");
 const errors = @import("errors.zig");
+const format = @import("format.zig");
+const adapter_mod = @import("adapter.zig");
 const device_mod = @import("device.zig");
 
 const Allocator = std.mem.Allocator;
@@ -188,6 +190,18 @@ pub fn layoutProblem(entries: []const Entry, limits: *const c.WGPULimits) ?event
     return stageCountProblem(&.{entries}, limits);
 }
 
+/// Why a storage texture entry of `entries` names a format that cannot be a storage binding on a device with `features`, or null.
+/// Checked in validating builds, by a bind group layout and by the layout derived for a pipeline.
+pub fn storageFormatProblem(entries: []const Entry, features: adapter_mod.FeatureSet) ?events.Message {
+    if (!errors.validation) return null;
+    for (entries) |e| {
+        if (e.kind != .storage_texture) continue;
+        const spec = format.spec(e.kind.storage_texture.format) orelse return .print("binding {d} has the storage texture format {d}, which the port does not know", .{ e.binding, e.kind.storage_texture.format });
+        if (!format.storageAllowed(spec, features.contains(.bgra8_unorm_storage))) return .print("binding {d} is a {s} storage texture, which this device cannot use as one", .{ e.binding, spec.name });
+    }
+    return null;
+}
+
 /// Why the layouts `groups` make no pipeline layout on a device with `limits`, or null.
 pub fn pipelineLayoutProblem(groups: []const []const Entry, limits: *const c.WGPULimits) ?events.Message {
     if (groups.len > limits.maxBindGroups) return .print("{d} bind group layouts are above maxBindGroups {d}", .{ groups.len, limits.maxBindGroups });
@@ -339,6 +353,20 @@ pub fn resourceProblem(groups: []const []const Entry, stage: u64, r: *const abi.
     return null;
 }
 
+/// Why the layout `groups` cannot serve the texture and sampler pair `p` (which the shader samples together), or null: a filtering
+/// sampler may not sample an `unfilterable-float` texture (WebGPU, "validating shader binding"; wgpu's `FilteringError::Float`). The
+/// bindings themselves are `resourceProblem`'s to check, so a pair whose entries are missing or of other kinds is not this check's.
+pub fn pairProblem(groups: []const []const Entry, p: abi.WgzSamplePair) ?events.Message {
+    if (p.texture_group >= groups.len or p.sampler_group >= groups.len) return null;
+    const t = find(groups[p.texture_group], p.texture_binding) orelse return null;
+    const s = find(groups[p.sampler_group], p.sampler_binding) orelse return null;
+    if (t.kind != .texture or s.kind != .sampler) return null;
+    if (t.kind.texture.sample_type == c.WGPUTextureSampleType_UnfilterableFloat and s.kind.sampler == .filtering) {
+        return .print("the shader samples the unfilterable-float texture at binding {d} of group {d} with the filtering sampler at binding {d} of group {d}", .{ p.texture_binding, p.texture_group, p.sampler_binding, p.sampler_group });
+    }
+    return null;
+}
+
 /// Whether a texture layout entry of sample type `have` serves a shader texture of `want`: an `f32` texture (reflected `float` when
 /// sampled, `unfilterable-float` when only loaded) takes both float types.
 fn textureFits(have: c.WGPUTextureSampleType, want: c.WGPUTextureSampleType) bool {
@@ -386,7 +414,7 @@ pub const BindGroupLayout = struct {
             },
         };
         sortEntries(list);
-        if (layoutProblem(list, &dev.limits)) |m| {
+        if (layoutProblem(list, &dev.limits) orelse storageFormatProblem(list, dev.features)) |m| {
             dev.fail(.validation, "wgpuDeviceCreateBindGroupLayout", "{s}", .{m.text()});
             return error.Invalid;
         }
@@ -682,6 +710,21 @@ test "a layout is invalid with a repeated binding, a binding out of range, a ver
     try testing.expect(std.mem.indexOf(u8, layoutProblem(&.{ uniform(0, compute_stage), uniform(1, compute_stage), uniform(2, compute_stage) }, &tiny).?.text(), "3 bindings are above maxBindingsPerBindGroup 2") != null);
 }
 
+test "a storage texture layout entry needs a format that can be a storage binding" {
+    if (!errors.validation) return;
+    const entry = struct {
+        fn of(fmt: c.WGPUTextureFormat) Entry {
+            return .{ .binding = 3, .visibility = compute_stage, .kind = .{ .storage_texture = .{ .access = c.WGPUStorageTextureAccess_WriteOnly, .format = fmt, .dimension = c.WGPUTextureViewDimension_2D } } };
+        }
+    }.of;
+    const none = adapter_mod.FeatureSet.empty;
+    try testing.expect(storageFormatProblem(&.{ uniform(0, compute_stage), entry(c.WGPUTextureFormat_R32Float), entry(c.WGPUTextureFormat_RGBA8Unorm) }, none) == null);
+    try testing.expectEqualStrings("binding 3 is a r8unorm storage texture, which this device cannot use as one", storageFormatProblem(&.{entry(c.WGPUTextureFormat_R8Unorm)}, none).?.text());
+    try testing.expect(storageFormatProblem(&.{entry(c.WGPUTextureFormat_BGRA8Unorm)}, none) != null);
+    try testing.expect(storageFormatProblem(&.{entry(c.WGPUTextureFormat_BGRA8Unorm)}, adapter_mod.FeatureSet.initOne(.bgra8_unorm_storage)) == null);
+    try testing.expect(std.mem.indexOf(u8, storageFormatProblem(&.{entry(c.WGPUTextureFormat_Undefined)}, none).?.text(), "does not know") != null);
+}
+
 test "a pipeline layout sums the stage counts of its groups and has at most maxBindGroups groups" {
     const limits = limitsOf();
     var a: [7]Entry = undefined;
@@ -693,6 +736,33 @@ test "a pipeline layout sums the stage counts of its groups and has at most maxB
     if (errors.validation) try testing.expect(std.mem.indexOf(u8, pipelineLayoutProblem(&.{ &a, &six }, &limits).?.text(), "13 uniform buffers") != null);
     const groups: [5][]const Entry = @splat(&one);
     try testing.expect(std.mem.indexOf(u8, pipelineLayoutProblem(&groups, &limits).?.text(), "5 bind group layouts are above maxBindGroups 4") != null);
+}
+
+test "a filtering sampler may not sample an unfilterable-float texture, a non-filtering one may" {
+    const make = struct {
+        fn texture(binding: u32, sample_type: c.WGPUTextureSampleType) Entry {
+            return .{ .binding = binding, .visibility = compute_stage, .kind = .{ .texture = .{ .sample_type = sample_type, .dimension = c.WGPUTextureViewDimension_2D, .multisampled = false } } };
+        }
+        fn sampler(binding: u32, kind: SamplerKind) Entry {
+            return .{ .binding = binding, .visibility = compute_stage, .kind = .{ .sampler = kind } };
+        }
+    };
+    const pair: abi.WgzSamplePair = .{ .texture_group = 0, .texture_binding = 0, .sampler_group = 1, .sampler_binding = 3 };
+    const unfilterable = [_]Entry{make.texture(0, c.WGPUTextureSampleType_UnfilterableFloat)};
+    const float = [_]Entry{make.texture(0, c.WGPUTextureSampleType_Float)};
+    const filtering = [_]Entry{make.sampler(3, .filtering)};
+    const non_filtering = [_]Entry{make.sampler(3, .non_filtering)};
+    try testing.expectEqualStrings(
+        "the shader samples the unfilterable-float texture at binding 0 of group 0 with the filtering sampler at binding 3 of group 1",
+        pairProblem(&.{ &unfilterable, &filtering }, pair).?.text(),
+    );
+    try testing.expect(pairProblem(&.{ &unfilterable, &non_filtering }, pair) == null);
+    try testing.expect(pairProblem(&.{ &float, &filtering }, pair) == null);
+    // Entries that are missing or of other kinds are `resourceProblem`'s.
+    try testing.expect(pairProblem(&.{&unfilterable}, pair) == null);
+    try testing.expect(pairProblem(&.{ &unfilterable, &.{} }, pair) == null);
+    try testing.expect(pairProblem(&.{ &filtering, &filtering }, pair) == null);
+    try testing.expect(pairProblem(&.{ &unfilterable, &unfilterable }, .{ .texture_group = 0, .texture_binding = 0, .sampler_group = 1, .sampler_binding = 0 }) == null);
 }
 
 test "layouts with equal entries are equivalent and find locates a binding" {

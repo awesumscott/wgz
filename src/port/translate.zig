@@ -54,14 +54,11 @@ pub fn copyFromStaging(dev: *Device, cmd: vc.VkCommandBuffer, staging: vc.VkBuff
 fn textureScope(batch: anytype, tex: *Texture, usages: state.TextureUsages) vc.VkImageLayout {
     tex.useSurfaceLocked();
     batch.addImage(tex.tracker.useScope(usages), tex.image, tex.imageAspects());
-    return state.TextureState.scopeLayout(usages);
+    return tex.tracker.layoutOf(usages);
 }
 
 const copy_dst_only = state.TextureUsages.initMany(&.{.copy_dst});
 const copy_src_only = state.TextureUsages.initMany(&.{.copy_src});
-const attachment_only = state.TextureUsages.initMany(&.{.color_attachment});
-const depth_write_only = state.TextureUsages.initMany(&.{.depth_stencil_write});
-const depth_read_only = state.TextureUsages.initMany(&.{.depth_stencil_read});
 const present_only = state.TextureUsages.initMany(&.{.present});
 
 /// Zero-fills the uninitialised subresources of `r` (marking them initialised) with clears in `cmd`, just before the barrier of
@@ -161,8 +158,78 @@ fn toI32(v: f64) i32 {
     return @intFromFloat(v);
 }
 
-/// The buffers a pass's draws bind, each with the use it makes, noted once.
-const PassBuffers = struct {
+/// The most distinct textures the draws of one pass bind: `RenderPassEncoder.setBindGroup` refuses more.
+const max_bound_textures = bind_group_mod.max_bound_textures;
+
+/// The most textures a pass touches: every color attachment, every resolve target, the depth-stencil attachment, and what is bound.
+const max_pass_textures = 17 + max_bound_textures;
+
+/// A texture and how a scope uses it.
+const TextureUse = struct { tex: *Texture, usages: state.TextureUsages };
+
+/// The textures one scope (a pass, a dispatch) uses, each once with the union of its usages, and the views whose subresources were
+/// already initialised for it.
+const ScopeTextures = struct {
+    items: [max_pass_textures]TextureUse = undefined,
+    count: usize = 0,
+    viewed: [max_bound_textures]*const texture_mod.TextureView = undefined,
+    viewed_count: usize = 0,
+
+    /// Notes that the scope uses `tex` as `usage`.
+    fn add(self: *ScopeTextures, tex: *Texture, usage: state.TextureUsage) void {
+        for (self.items[0..self.count]) |*i| if (i.tex == tex) {
+            i.usages.insert(usage);
+            return;
+        };
+        if (self.count == self.items.len) return; // the encoder refuses a scope with more
+        self.items[self.count] = .{ .tex = tex, .usages = .initOne(usage) };
+        self.count += 1;
+    }
+
+    /// The layout the scope has `tex` in.
+    fn layoutOf(self: *const ScopeTextures, tex: *const Texture) vc.VkImageLayout {
+        for (self.items[0..self.count]) |i| if (i.tex == tex) return i.tex.tracker.layoutOf(i.usages);
+        unreachable;
+    }
+
+    /// Whether `view` is seen for the first time (a view past the room for them is always new).
+    fn newView(self: *ScopeTextures, view: *const texture_mod.TextureView) bool {
+        for (self.viewed[0..self.viewed_count]) |v| if (v == view) return false;
+        if (self.viewed_count < self.viewed.len) {
+            self.viewed[self.viewed_count] = view;
+            self.viewed_count += 1;
+        }
+        return true;
+    }
+
+    /// Notes what a texture binding does in `mode` and zero-fills the subresources of its view that nothing defined yet, which the
+    /// shader may read (`ensureInit` records into `cmd`, ahead of the scope's barrier).
+    fn bind(self: *ScopeTextures, dev: *Device, cmd: vc.VkCommandBuffer, t: bind_group_mod.TextureBinding, mode: bind_group_mod.ScopeMode) void {
+        const tex = t.view.texture;
+        var it = t.usages(mode).iterator();
+        while (it.next()) |u| self.add(tex, u);
+        if (self.newView(t.view)) ensureInit(dev, cmd, tex, t.range());
+    }
+
+    /// Emits the barrier of every texture into `batch` (flushing it into `cmd` when it fills) and stamps the textures with `serial`.
+    fn barriers(self: *ScopeTextures, dev: *Device, cmd: vc.VkCommandBuffer, batch: anytype, serial: u64) void {
+        for (self.items[0..self.count]) |i| {
+            if (batch.len + batch.image_len == batch.items.len) {
+                emit(dev, cmd, batch);
+                batch.len = 0;
+                batch.image_len = 0;
+            }
+            _ = textureScope(batch, i.tex, i.usages);
+            i.tex.last_use_serial = serial;
+        }
+    }
+};
+
+/// The buffers and textures a pass's draws bind, each with the use it makes, noted once.
+const PassUse = struct {
+    dev: *Device,
+    cmd: vc.VkCommandBuffer,
+    textures: *ScopeTextures,
     barrier: ?state.Barrier = null,
     seen: [64]struct { buffer: *Buffer, usage: state.Usage } = undefined,
     count: usize = 0,
@@ -170,7 +237,7 @@ const PassBuffers = struct {
 
     /// Notes that the pass uses `buffer` as `usage`: the barrier that use needs joins the pass's one, and the buffer is stamped
     /// with the submission's serial. A pair noted before changes nothing (a repeated write would only wait for itself).
-    fn note(self: *PassBuffers, buffer: *Buffer, usage: state.Usage) void {
+    fn note(self: *PassUse, buffer: *Buffer, usage: state.Usage) void {
         for (self.seen[0..self.count]) |s| if (s.buffer == buffer and s.usage == usage) return;
         if (self.count < self.seen.len) {
             self.seen[self.count] = .{ .buffer = buffer, .usage = usage };
@@ -180,16 +247,20 @@ const PassBuffers = struct {
         buffer.last_use_serial = self.serial;
     }
 
-    /// Notes what one draw binds: the buffers of its groups (as the stages of their layout entries use them), its vertex buffers
-    /// and, for an indexed draw, the index buffer.
-    fn draw(self: *PassBuffers, st: *const RenderState, indexed: bool) void {
+    /// Notes what one draw binds: the buffers and textures of its groups (as the stages of their layout entries use them), its
+    /// vertex buffers and, for an indexed draw, the index buffer.
+    fn draw(self: *PassUse, st: *const RenderState, indexed: bool) void {
         const p = st.pipeline orelse return;
         for (p.layout.?.groups, 0..) |_, i| {
             const group = st.groups[i] orelse continue;
-            for (group.bound) |b| {
-                if (b.vertex) |u| self.note(b.buffer, u);
-                if (b.fragment) |u| self.note(b.buffer, u);
-            }
+            for (group.bound) |b| switch (b.res) {
+                .buffer => |x| {
+                    if (x.vertex) |u| self.note(x.buffer, u);
+                    if (x.fragment) |u| self.note(x.buffer, u);
+                },
+                .texture => |x| self.textures.bind(self.dev, self.cmd, x, .render),
+                .sampler => {},
+            };
         }
         for (p.vertex, 0..) |layout, slot| {
             if (layout.attributes == 0) continue;
@@ -212,9 +283,10 @@ const RenderState = struct {
     bound_index: struct { buffer: vc.VkBuffer, type: vc.VkIndexType, offset: u64 } = .{ .buffer = null, .type = 0, .offset = 0 },
 };
 
-/// Gathers what the draws in `rest` (the commands after a pass's begin, up to its end) bind, by following the state they set.
-fn gatherPassBuffers(rest: []const encoder.Command, serial: u64) ?state.Barrier {
-    var gathered: PassBuffers = .{ .serial = serial };
+/// Gathers what the draws in `rest` (the commands after a pass's begin, up to its end) bind, by following the state they set: the
+/// buffers' barrier is returned and the textures are noted in `textures`.
+fn gatherPassUse(dev: *Device, cmd: vc.VkCommandBuffer, rest: []const encoder.Command, serial: u64, textures: *ScopeTextures) ?state.Barrier {
+    var gathered: PassUse = .{ .dev = dev, .cmd = cmd, .textures = textures, .serial = serial };
     var st: RenderState = .{};
     for (rest) |command| switch (command) {
         .end_render_pass => break,
@@ -235,26 +307,10 @@ fn vkViewport(x: f32, y: f32, w: f32, h: f32, min_depth: f32, max_depth: f32) vc
     return .{ .x = x, .y = y + h, .width = w, .height = -h, .minDepth = min_depth, .maxDepth = max_depth };
 }
 
-/// The most textures a pass touches: every color attachment, every resolve target and the depth-stencil attachment.
-const max_pass_textures = 17;
-
-/// Notes the use of `tex` as `usages` in the pass's one barrier unless an attachment already did (`seen` holds those).
-fn scopeOnce(batch: anytype, seen: *[max_pass_textures]*Texture, seen_count: *usize, tex: *Texture, usages: state.TextureUsages, serial: u64) void {
-    const known = for (seen[0..seen_count.*]) |s| {
-        if (s == tex) break true;
-    } else false;
-    if (known) return;
-    seen[seen_count.*] = tex;
-    seen_count.* += 1;
-    _ = textureScope(batch, tex, usages);
-    tex.last_use_serial = serial;
-}
-
 /// The depth-stencil attachment of a pass, as Vulkan's rendering attachment infos: one per aspect the format has. A read-only aspect
-/// is loaded and not stored. An aspect that is writable and holds nothing defined is cleared to zero in place of a load.
-fn depthInfos(d: encoder.DepthAttachment, depth: *vc.VkRenderingAttachmentInfo, stencil: *vc.VkRenderingAttachmentInfo) void {
+/// is loaded and not stored; `layout` is the one the pass has the texture in. An aspect that is writable and holds nothing defined is cleared to zero in place of a load.
+fn depthInfos(d: encoder.DepthAttachment, layout: vc.VkImageLayout, depth: *vc.VkRenderingAttachmentInfo, stencil: *vc.VkRenderingAttachmentInfo) void {
     const tex = d.view.texture;
-    const layout: vc.VkImageLayout = if (d.readOnly()) vc.VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL else vc.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
     const base: vc.VkRenderingAttachmentInfo = .{ .sType = vc.VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = d.view.handle, .imageLayout = layout };
     depth.* = base;
     stencil.* = base;
@@ -278,15 +334,16 @@ fn beginPass(dev: *Device, cmd: vc.VkCommandBuffer, pass: *const encoder.RenderP
         if (d.has_depth and d.depth_read_only) ensureInit(dev, cmd, d.view.texture, attachmentRange(d.view, .depth));
         if (d.has_stencil and d.stencil_read_only) ensureInit(dev, cmd, d.view.texture, attachmentRange(d.view, .stencil));
     }
-    var batch: state.Batch(max_pass_textures + 1) = .{};
-    var seen: [max_pass_textures]*Texture = undefined;
-    var seen_count: usize = 0;
+    var textures: ScopeTextures = .{};
     for (pass.colors) |att| {
-        scopeOnce(&batch, &seen, &seen_count, att.view.texture, attachment_only, serial);
-        if (att.resolve) |target| scopeOnce(&batch, &seen, &seen_count, target.texture, attachment_only, serial);
+        textures.add(att.view.texture, .color_attachment);
+        if (att.resolve) |target| textures.add(target.texture, .color_attachment);
     }
-    if (pass.depth) |d| scopeOnce(&batch, &seen, &seen_count, d.view.texture, if (d.readOnly()) depth_read_only else depth_write_only, serial);
-    batch.add(gatherPassBuffers(rest, serial));
+    if (pass.depth) |d| textures.add(d.view.texture, if (d.readOnly()) .depth_stencil_read else .depth_stencil_write);
+    const buffers = gatherPassUse(dev, cmd, rest, serial, &textures);
+    var batch: state.Batch(max_pass_textures + 1) = .{};
+    batch.add(buffers);
+    textures.barriers(dev, cmd, &batch, serial);
     emit(dev, cmd, &batch);
     var infos: [8]vc.VkRenderingAttachmentInfo = undefined;
     for (pass.colors, infos[0..pass.colors.len]) |att, *info| {
@@ -296,7 +353,7 @@ fn beginPass(dev: *Device, cmd: vc.VkCommandBuffer, pass: *const encoder.RenderP
         info.* = .{
             .sType = vc.VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
             .imageView = att.view.handle,
-            .imageLayout = vc.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .imageLayout = textures.layoutOf(tex),
             .loadOp = loadOp(att.clear or unwritten),
             .storeOp = if (att.discard) vc.VK_ATTACHMENT_STORE_OP_DONT_CARE else vc.VK_ATTACHMENT_STORE_OP_STORE,
             .clearValue = .{ .color = clearColor(tex.resolved.?, if (unwritten) .{ 0, 0, 0, 0 } else att.clear_value) },
@@ -304,12 +361,12 @@ fn beginPass(dev: *Device, cmd: vc.VkCommandBuffer, pass: *const encoder.RenderP
         if (att.resolve) |target| {
             info.resolveMode = vc.VK_RESOLVE_MODE_AVERAGE_BIT;
             info.resolveImageView = target.handle;
-            info.resolveImageLayout = vc.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            info.resolveImageLayout = textures.layoutOf(target.texture);
         }
     }
     var depth_info: vc.VkRenderingAttachmentInfo = undefined;
     var stencil_info: vc.VkRenderingAttachmentInfo = undefined;
-    if (pass.depth) |d| depthInfos(d, &depth_info, &stencil_info);
+    if (pass.depth) |d| depthInfos(d, textures.layoutOf(d.view.texture), &depth_info, &stencil_info);
     // What the pass leaves behind: defined contents if stored, undefined (so uninitialised again) if discarded. A resolve target is
     // written whole, whatever happens to the multisampled attachment.
     for (pass.colors) |att| {
@@ -431,19 +488,26 @@ fn mergeBarrier(a: ?state.Barrier, b: state.Barrier) state.Barrier {
     };
 }
 
-/// Records one dispatch: the barriers of every buffer the groups bind (one scope, folded into one barrier), the pipeline and the
-/// descriptor sets that changed since the last dispatch, then the dispatch itself.
+/// Records one dispatch: the barriers of every buffer the groups bind (one scope, folded into one barrier) and of every texture
+/// (zero-filled first if nothing defined it), the pipeline and the descriptor sets that changed since the last dispatch, then the
+/// dispatch itself.
 fn dispatchCompute(dev: *Device, cmd: vc.VkCommandBuffer, st: *ComputeState, count: [3]u32, serial: u64) void {
     const p = st.pipeline.?;
     const l = p.layout.?;
     var merged: ?state.Barrier = null;
-    for (l.groups, 0..) |_, i| for (st.groups[i].?.bound) |b| {
-        const usage = b.compute orelse continue;
-        if (b.buffer.tracker.use(usage)) |barrier| merged = mergeBarrier(merged, barrier);
-        b.buffer.last_use_serial = serial;
+    var textures: ScopeTextures = .{};
+    for (l.groups, 0..) |_, i| for (st.groups[i].?.bound) |b| switch (b.res) {
+        .buffer => |x| {
+            const usage = x.compute orelse continue;
+            if (x.buffer.tracker.use(usage)) |barrier| merged = mergeBarrier(merged, barrier);
+            x.buffer.last_use_serial = serial;
+        },
+        .texture => |x| textures.bind(dev, cmd, x, .compute),
+        .sampler => {},
     };
-    var batch: state.Batch(1) = .{};
+    var batch: state.Batch(32) = .{};
     batch.add(merged);
+    textures.barriers(dev, cmd, &batch, serial);
     emit(dev, cmd, &batch);
     if (st.bound_pipeline != p.handle) {
         dev.fns.vkCmdBindPipeline.?(cmd, vc.VK_PIPELINE_BIND_POINT_COMPUTE, p.handle);

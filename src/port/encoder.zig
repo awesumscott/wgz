@@ -750,6 +750,9 @@ pub const RenderPassEncoder = struct {
     groups: [layout_mod.max_groups]?*BindGroup = @splat(null),
     vertex_buffers: [render_pipeline_mod.max_vertex_buffers]?BoundVertex = @splat(null),
     index_buffer: ?BoundIndex = null,
+    /// The textures the bind groups set in this pass bind, each once (the pass's barriers are gathered in room for this many).
+    bound_textures: [bind_group_mod.max_bound_textures]*const Texture = undefined,
+    bound_texture_count: usize = 0,
     /// How many debug groups are open.
     debug_depth: u32 = 0,
 
@@ -798,11 +801,25 @@ pub const RenderPassEncoder = struct {
         if (group.stateProblem()) |m| return enc.stop(.validation, .print(op ++ ": {s}", .{m}));
         if (group.device != enc.device) return enc.stop(.validation, .init(op ++ ": the bind group belongs to another device than the encoder"));
         if (offset_count != 0) return enc.stop(.validation, .init(op ++ ": dynamic offsets are not supported by the port yet"));
+        if (self.noteTextures(group)) |m| return enc.stop(.validation, .print(op ++ ": {s}", .{m.text()}));
         if (!enc.reserve(1)) return;
         enc.commands.appendAssumeCapacity(.{ .set_bind_group = .{ .index = index, .group = group } });
         object.retain(group);
         enc.refs.appendAssumeCapacity(.{ .bind_group = group });
         self.groups[index] = group;
+    }
+
+    /// Adds the textures `group` binds to the pass's set; a reason when the pass would bind more than the port gathers.
+    pub fn noteTextures(self: *RenderPassEncoder, group: *const BindGroup) ?events.Message {
+        for (group.bound) |b| {
+            if (b.res != .texture) continue;
+            const tex = b.res.texture.view.texture;
+            if (std.mem.indexOfScalar(*const Texture, self.bound_textures[0..self.bound_texture_count], tex) != null) continue;
+            if (self.bound_texture_count == self.bound_textures.len) return .print("the pass binds more than {d} different textures, which is as many as the port tracks", .{self.bound_textures.len});
+            self.bound_textures[self.bound_texture_count] = tex;
+            self.bound_texture_count += 1;
+        }
+        return null;
     }
 
     /// `wgpuRenderPassEncoderSetVertexBuffer`. A null buffer unbinds the slot.
@@ -890,6 +907,7 @@ pub const RenderPassEncoder = struct {
     fn drawProblem(self: *RenderPassEncoder, indexed: bool, count: u32, first: u32, first_instance: u32, instances: u32) ?events.Message {
         const p = self.pipeline orelse return .init("no pipeline is set");
         if (groupsProblem(p.layout.?, &self.groups, .render)) |m| return m;
+        if (errors.validation) if (attachmentConflict(p.layout.?, &self.groups, self.colors, self.depth)) |m| return m;
         const something = count != 0 and instances != 0;
         if (something) {
             const vertices: ?VertexRange = if (indexed) null else .{ .first = first, .count = count };
@@ -977,6 +995,44 @@ pub const RenderPassEncoder = struct {
     }
 };
 
+/// Why the textures the groups bind cannot be used in a pass with these attachments, or null: a subresource a pass writes as an
+/// attachment may not be bound at all, and one it only reads (a read-only depth or stencil aspect) may be bound for reading.
+fn attachmentConflict(l: *const layout_mod.PipelineLayout, groups: *const [layout_mod.max_groups]?*BindGroup, colors: []const ColorAttachment, depth: ?DepthAttachment) ?events.Message {
+    for (l.groups, 0..) |_, i| {
+        const bg = groups[i] orelse continue;
+        for (bg.bound) |b| {
+            if (b.res != .texture) continue;
+            const t = b.res.texture;
+            const tex = t.view.texture;
+            const bound = t.range();
+            for (colors) |att| {
+                const views = [2]?*const TextureView{ att.view, att.resolve };
+                for (views) |maybe| {
+                    const v = maybe orelse continue;
+                    if (v.texture != tex) continue;
+                    if (bind_group_mod.rangesOverlap(bound, attachmentRange(v, .all))) return .print("binding {d} of group {d} binds a texture subresource that is also a color attachment of the pass", .{ b.binding, i });
+                }
+            }
+            if (depth) |d| if (d.view.texture == tex) {
+                const aspects = [2]struct { aspect: format.Aspect, present: bool, writable: bool }{
+                    .{ .aspect = .depth, .present = d.has_depth, .writable = d.has_depth and !d.depth_read_only },
+                    .{ .aspect = .stencil, .present = d.has_stencil, .writable = d.has_stencil and !d.stencil_read_only },
+                };
+                for (aspects) |a| {
+                    if (!a.present or !(a.writable or t.writesIn(.render))) continue;
+                    if (bind_group_mod.rangesOverlap(bound, attachmentRange(d.view, a.aspect))) return .print("binding {d} of group {d} binds a texture subresource that the pass's depth-stencil attachment uses in a way that conflicts", .{ b.binding, i });
+                }
+            };
+        }
+    }
+    return null;
+}
+
+/// The one subresource an attachment view is (a texture of a single aspect ignores `aspect`).
+fn attachmentRange(view: *const TextureView, aspect: format.Aspect) Texture.SubRange {
+    return .{ .mip = view.info.base_mip, .layer = view.info.base_layer, .layers = 1, .aspect = aspect };
+}
+
 /// Why the groups set so far cannot serve `l`, or null: a group the pipeline layout needs that is not set is always a problem (the
 /// set must exist to be bound); the rest is checked in validating builds.
 pub fn groupsProblem(l: *const layout_mod.PipelineLayout, groups: *const [layout_mod.max_groups]?*BindGroup, mode: bind_group_mod.ScopeMode) ?events.Message {
@@ -986,6 +1042,8 @@ pub fn groupsProblem(l: *const layout_mod.PipelineLayout, groups: *const [layout
         set[i] = bg;
         if (errors.validation and !layout_mod.equivalent(bg.layout.?.entries, g.entries)) return .print("the layout of bind group {d} is not the one the pipeline layout has at that index", .{i});
     }
+    // The barriers of what a dispatch or draw binds are gathered in fixed room.
+    if (bind_group_mod.textureCount(set[0..l.groups.len]) > bind_group_mod.max_bound_textures) return .print("more than {d} different textures are bound at once, which is as many as the port tracks", .{bind_group_mod.max_bound_textures});
     if (!errors.validation) return null;
     return bind_group_mod.scopeConflict(set[0..l.groups.len], mode);
 }

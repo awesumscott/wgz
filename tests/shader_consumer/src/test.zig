@@ -25,7 +25,8 @@ test "in a SPIR-V build a shader holds its words and its reflection" {
     const code = shaders.hello;
     try std.testing.expectEqual(@as(u32, 0x07230203), code.spirv[0]);
     const r = code.reflection;
-    try std.testing.expectEqual(@as(u32, 1), r.version);
+    try std.testing.expectEqual(@as(u32, 2), r.version); // the ABI of this wgz: `shader_abi.abi_version`
+    try std.testing.expectEqual(@as(u32, 0), r.entry_points[0].pair_count);
     try std.testing.expectEqual(@as(u32, 1), r.entry_point_count);
     const ep = r.entry_points[0];
     try std.testing.expectEqualStrings("main", ep.name.data[0..ep.name.length]);

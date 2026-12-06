@@ -48,6 +48,9 @@ pub fn explicitLayout(dev: *Device, comptime op: []const u8, handle: c.WGPUPipel
         for (stages) |s| for (s.entry.resources) |*r| {
             if (layout_mod.resourceProblem(groups, s.stage, r)) |m| return invalid(dev, op, "{s}", .{m.text()});
         };
+        for (stages) |s| for (s.entry.pairs) |p| {
+            if (layout_mod.pairProblem(groups, p)) |m| return invalid(dev, op, "{s}", .{m.text()});
+        };
     }
     object.retain(l);
     return l;
@@ -66,6 +69,7 @@ pub fn autoLayout(dev: *Device, comptime op: []const u8, stages: []const StageEn
         .bad => |m| return invalid(dev, op, "{s}", .{m.text()}),
     };
     if (layout_mod.pipelineLayoutProblem(groups, &dev.limits)) |m| return invalid(dev, op, "{s}", .{m.text()});
+    for (groups) |g| if (layout_mod.storageFormatProblem(g, dev.features)) |m| return invalid(dev, op, "{s}", .{m.text()});
     var made: [layout_mod.max_groups]*BindGroupLayout = undefined;
     var count: usize = 0;
     defer for (made[0..count]) |l| object.release(l);

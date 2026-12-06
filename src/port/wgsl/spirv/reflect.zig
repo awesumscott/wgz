@@ -53,6 +53,14 @@ pub const Io = struct {
     sampling: Sampling,
 };
 
+/// A texture and a sampler an entry point passes to one sampling builtin, as the (group, binding) of each.
+pub const SamplePair = struct {
+    texture_group: u32,
+    texture_binding: u32,
+    sampler_group: u32,
+    sampler_binding: u32,
+};
+
 /// One entry point.
 pub const EntryPoint = struct {
     name: []const u8,
@@ -62,6 +70,8 @@ pub const EntryPoint = struct {
     resources: []const Resource,
     inputs: []const Io,
     outputs: []const Io,
+    /// Every texture and sampler the entry point samples together, through calls and parameters, each pair once, in order of first use.
+    pairs: []const SamplePair = &.{},
 };
 
 /// The reflection of a module: its entry points in source order.
@@ -214,8 +224,29 @@ fn originOf(f: *const ir.Function, i: ir.InstId) Origin {
     };
 }
 
-/// What function `f` and its callees sample: the globals, and the parameters whose argument is sampled.
-const Sampled = struct { globals: []bool, params: []bool };
+/// What function `f` and its callees sample: the globals, the parameters whose argument is sampled, and the texture and sampler
+/// pairs, each side a global or a parameter of `f`.
+const Sampled = struct {
+    globals: []bool,
+    params: []bool,
+    pairs: *std.ArrayList(Pair),
+};
+
+const Pair = struct { texture: Origin, sampler: Origin };
+
+fn originEql(a: Origin, b: Origin) bool {
+    return switch (a) {
+        .global => |g| b == .global and b.global == g,
+        .param => |n| b == .param and b.param == n,
+        .other => false,
+    };
+}
+
+fn addPair(arena: std.mem.Allocator, out: Sampled, pair: Pair) std.mem.Allocator.Error!void {
+    if (pair.texture == .other or pair.sampler == .other) return;
+    for (out.pairs.items) |p| if (originEql(p.texture, pair.texture) and originEql(p.sampler, pair.sampler)) return;
+    try out.pairs.append(arena, pair);
+}
 
 fn markSampled(f: *const ir.Function, out: Sampled, i: ir.InstId) void {
     switch (originOf(f, i)) {
@@ -225,25 +256,53 @@ fn markSampled(f: *const ir.Function, out: Sampled, i: ir.InstId) void {
     }
 }
 
-/// For every function, the textures it passes to a sample with a sampler, directly or through the functions it calls.
+/// For every function, the textures it passes to a sample with a sampler, directly or through the functions it calls, and which
+/// sampler each one met.
 fn sampledTextures(arena: std.mem.Allocator, module: *const ir.Module) std.mem.Allocator.Error![]const Sampled {
     const all = try arena.alloc(Sampled, module.functions.len);
     // Callees have smaller ids than their callers, so in increasing order every callee is done before its callers.
     for (module.functions, all) |*f, *out| {
-        out.* = .{ .globals = try arena.alloc(bool, module.globals.len), .params = try arena.alloc(bool, f.params.len) };
+        const pairs = try arena.create(std.ArrayList(Pair));
+        pairs.* = .empty;
+        out.* = .{ .globals = try arena.alloc(bool, module.globals.len), .params = try arena.alloc(bool, f.params.len), .pairs = pairs };
         @memset(out.globals, false);
         @memset(out.params, false);
         for (f.insts) |in| switch (in.op) {
-            .sample => |smp| markSampled(f, out.*, smp.texture),
+            .sample => |smp| {
+                markSampled(f, out.*, smp.texture);
+                try addPair(arena, out.*, .{ .texture = originOf(f, smp.texture), .sampler = originOf(f, smp.sampler) });
+            },
             .call => |c| {
                 const callee = all[c.func];
                 for (out.globals, callee.globals) |*g, used| g.* = g.* or used;
                 for (c.args, callee.params) |arg, used| if (used) markSampled(f, out.*, arg);
+                for (callee.pairs.items) |p| {
+                    const texture = switch (p.texture) {
+                        .param => |n| originOf(f, c.args[n]),
+                        else => p.texture,
+                    };
+                    const sampler = switch (p.sampler) {
+                        .param => |n| originOf(f, c.args[n]),
+                        else => p.sampler,
+                    };
+                    try addPair(arena, out.*, .{ .texture = texture, .sampler = sampler });
+                }
             },
             else => {},
         };
     }
     return all;
+}
+
+fn pairsOf(arena: std.mem.Allocator, module: *const ir.Module, found: []const Pair) std.mem.Allocator.Error![]const SamplePair {
+    var out: std.ArrayList(SamplePair) = .empty;
+    for (found) |p| {
+        if (p.texture != .global or p.sampler != .global) continue;
+        const t = module.globals[p.texture.global].binding.?;
+        const s = module.globals[p.sampler.global].binding.?;
+        try out.append(arena, .{ .texture_group = t.group, .texture_binding = t.binding, .sampler_group = s.group, .sampler_binding = s.binding });
+    }
+    return out.items;
 }
 
 /// The reflection of `module`'s entry points. Everything is allocated in `arena`.
@@ -260,6 +319,7 @@ pub fn reflect(arena: std.mem.Allocator, module: *const ir.Module) std.mem.Alloc
             .resources = resources,
             .inputs = try ioList(arena, &module.types, ep.inputs),
             .outputs = try ioList(arena, &module.types, ep.outputs),
+            .pairs = try pairsOf(arena, module, sampled[ep.function].pairs.items),
         };
     }
     return .{ .entry_points = eps };

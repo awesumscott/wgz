@@ -156,13 +156,7 @@ pub fn descriptorProblem(buf: []u8, info: Info, view_format_count: usize, caps: 
     }
     if (info.usage & usage_attachment != 0 and !spec.render) return std.fmt.bufPrint(buf, "the format {s} cannot be a render attachment", .{spec.name}) catch "the format cannot be a render attachment";
     if (info.usage & usage_storage != 0) {
-        const allowed = switch (spec.storage) {
-            .none => false,
-            .core => true,
-            .tier1 => false, // texture-formats-tier1 is never reported (see "Adapter reporting")
-            .bgra8 => caps.features.contains(.bgra8_unorm_storage),
-        };
-        if (!allowed) return std.fmt.bufPrint(buf, "the format {s} cannot be a storage binding on this device", .{spec.name}) catch "the format cannot be a storage binding";
+        if (!format.storageAllowed(spec, caps.features.contains(.bgra8_unorm_storage))) return std.fmt.bufPrint(buf, "the format {s} cannot be a storage binding on this device", .{spec.name}) catch "the format cannot be a storage binding";
     }
     if (format.missingForUsage(resolved, info.usage)) |what| return std.fmt.bufPrint(buf, "this device cannot use {s} for {s}", .{ spec.name, what }) catch "the device cannot use the format that way";
     return null;
@@ -252,6 +246,12 @@ pub fn vkViewType(dimension: c.WGPUTextureViewDimension) vc.VkImageViewType {
         c.WGPUTextureViewDimension_3D => vc.VK_IMAGE_VIEW_TYPE_3D,
         else => vc.VK_IMAGE_VIEW_TYPE_2D,
     };
+}
+
+/// The layout sampled bindings of a texture of `usage` use (`state.TextureState.sampled_layout`): `GENERAL` when the texture can be
+/// an attachment or a storage binding as well, so that a scope mixing those uses and its descriptors agree on one layout.
+pub fn sampledLayout(usage: u64) vc.VkImageLayout {
+    return if (usage & (usage_attachment | usage_storage) != 0) vc.VK_IMAGE_LAYOUT_GENERAL else vc.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 }
 
 /// The Vulkan image usage for a WebGPU usage on `r`. Every image can be a transfer destination, for zero-init.
@@ -567,7 +567,7 @@ pub const Texture = struct {
         words[0] = 0;
         // The tracker starts as if ALL_COMMANDS had written the image: the first transition then waits for that stage, which is the
         // stage the acquire semaphore is waited on at, so the transition cannot overlap the presentation engine's use.
-        const after_acquire: state_mod.TextureState = .{ .used = true, .layout = vc.VK_IMAGE_LAYOUT_UNDEFINED, .write = .{ .stage = vc.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT } };
+        const after_acquire: state_mod.TextureState = .{ .sampled_layout = sampledLayout(info.usage), .used = true, .layout = vc.VK_IMAGE_LAYOUT_UNDEFINED, .write = .{ .stage = vc.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT } };
         self.* = .{ .object = .init(.texture), .device = dev, .id = dev.instance().nextId(), .info = info, .resolved = resolved, .init_bits = words, .tracker = after_acquire };
         object.retain(dev);
         return self;
@@ -597,6 +597,7 @@ pub const Texture = struct {
         self.aspect_count = aspects;
         self.image = mem.image;
         self.allocation = mem.allocation;
+        self.tracker.sampled_layout = sampledLayout(self.info.usage);
     }
 
     /// Frees the texture once its last reference is gone: nothing uses it any more, so its image goes at the next retire.
@@ -767,6 +768,12 @@ fn info2d(w: u32, h: u32, layers: u32, mips: u32, usage: u64) Info {
 
 fn capsOf(l: *const adapter_mod.Limits, p: *const format.Props, features: adapter_mod.FeatureSet) Capabilities {
     return .{ .limits = l, .features = features, .props = p };
+}
+
+test "sampled bindings use GENERAL on textures that can be attachments or storage, the read-only layout otherwise" {
+    try t.expectEqual(@as(vc.VkImageLayout, vc.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL), sampledLayout(usage_binding | usage_copy_dst | usage_copy_src));
+    try t.expectEqual(@as(vc.VkImageLayout, vc.VK_IMAGE_LAYOUT_GENERAL), sampledLayout(usage_binding | usage_attachment));
+    try t.expectEqual(@as(vc.VkImageLayout, vc.VK_IMAGE_LAYOUT_GENERAL), sampledLayout(usage_binding | usage_storage));
 }
 
 test "mip counts: dimensions halve down to one and the chain is as long as the largest side allows" {
