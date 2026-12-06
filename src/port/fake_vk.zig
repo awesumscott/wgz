@@ -591,6 +591,13 @@ const impl = struct {
         props.*.properties.deviceID = d.device_id;
         props.*.properties.deviceName = d.device_name;
         props.*.properties.limits = d.limits;
+        props.*.properties.limits.framebufferColorSampleCounts = d.sample_counts.color;
+        props.*.properties.limits.framebufferDepthSampleCounts = d.sample_counts.depth;
+        props.*.properties.limits.framebufferStencilSampleCounts = d.sample_counts.stencil;
+        props.*.properties.limits.sampledImageColorSampleCounts = d.sample_counts.sampled_color;
+        props.*.properties.limits.sampledImageIntegerSampleCounts = d.sample_counts.sampled_integer;
+        props.*.properties.limits.sampledImageDepthSampleCounts = d.sample_counts.sampled_depth;
+        props.*.properties.limits.sampledImageStencilSampleCounts = d.sample_counts.sampled_stencil;
         var node: [*c]vc.VkBaseOutStructure = @ptrCast(@alignCast(props.*.pNext));
         while (node != null) : (node = node.*.pNext) {
             switch (node.*.sType) {
@@ -598,6 +605,10 @@ const impl = struct {
                     const drv: [*c]vc.VkPhysicalDeviceDriverProperties = @ptrCast(@alignCast(node));
                     drv.*.driverName = d.driver_name;
                     drv.*.driverInfo = d.driver_info;
+                },
+                vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES => {
+                    const v12: [*c]vc.VkPhysicalDeviceVulkan12Properties = @ptrCast(@alignCast(node));
+                    v12.*.framebufferIntegerColorSampleCounts = d.sample_counts.integer_color;
                 },
                 vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES => {
                     const m4: [*c]vc.VkPhysicalDeviceMaintenance4Properties = @ptrCast(@alignCast(node));

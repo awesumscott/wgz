@@ -67,6 +67,8 @@ pub const Description = struct {
     has_swapchain: bool = false,
     /// What the device can do with each VkFormat the format table uses (`optimalTilingFeatures`); everything by default.
     format_props: format.Props = .{},
+    /// The sample counts per kind of image (`VkPhysicalDeviceLimits` and `framebufferIntegerColorSampleCounts`).
+    sample_counts: format.SampleCounts = .{},
 
     /// `deviceName` as a slice.
     pub fn name(self: *const Description) []const u8 {
@@ -89,7 +91,8 @@ pub fn setName(d: *Description, text: []const u8) void {
 pub fn describe(gpa: Allocator, fns: *const vk.InstanceFns, physical: vc.VkPhysicalDevice) (vk.Error || Allocator.Error)!Description {
     var d: Description = .{};
 
-    var m4: vc.VkPhysicalDeviceMaintenance4Properties = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES };
+    var v12p: vc.VkPhysicalDeviceVulkan12Properties = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES };
+    var m4: vc.VkPhysicalDeviceMaintenance4Properties = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES, .pNext = &v12p };
     var drv: vc.VkPhysicalDeviceDriverProperties = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES, .pNext = &m4 };
     var props: vc.VkPhysicalDeviceProperties2 = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &drv };
     fns.vkGetPhysicalDeviceProperties2.?(physical, &props);
@@ -102,6 +105,7 @@ pub fn describe(gpa: Allocator, fns: *const vk.InstanceFns, physical: vc.VkPhysi
     d.driver_info = drv.driverInfo;
     d.limits = props.properties.limits;
     d.max_buffer_size = m4.maxBufferSize;
+    d.sample_counts = .of(&props.properties.limits, v12p.framebufferIntegerColorSampleCounts);
     fns.vkGetPhysicalDeviceMemoryProperties.?(physical, &d.memory);
     d.format_props = format.Props.query(fns, physical);
 

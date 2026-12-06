@@ -106,6 +106,8 @@ pub const Capabilities = struct {
     limits: *const adapter_mod.Limits,
     features: adapter_mod.FeatureSet,
     props: *const format.Props,
+    /// The sample counts the device supports per kind of image.
+    samples: format.SampleCounts = .{},
 };
 
 /// Why `info` makes no texture on a device with `caps`, or null. The structural problems (nothing sensible to create) are always
@@ -153,6 +155,7 @@ pub fn descriptorProblem(buf: []u8, info: Info, view_format_count: usize, caps: 
     if (info.sample_count != 1) {
         if (!spec.multisample) return std.fmt.bufPrint(buf, "the format {s} cannot be multisampled", .{spec.name}) catch "the format cannot be multisampled";
         if (info.usage & usage_attachment == 0) return "a multisampled texture is a render attachment";
+        if (!format.fourSamples(resolved, info.usage, caps.samples)) return std.fmt.bufPrint(buf, "this device cannot multisample {s} with this usage", .{spec.name}) catch "the device cannot multisample the format";
     }
     if (info.usage & usage_attachment != 0 and !spec.render) return std.fmt.bufPrint(buf, "the format {s} cannot be a render attachment", .{spec.name}) catch "the format cannot be a render attachment";
     if (info.usage & usage_storage != 0) {
@@ -534,7 +537,7 @@ pub const Texture = struct {
         var text: [256]u8 = undefined;
         var lost: ?events.Entry = null;
         var problem: ?struct { kind: errors.Kind, message: []const u8 } = null;
-        const caps: Capabilities = .{ .limits = &dev.limits, .features = dev.features, .props = &dev.adapter.desc.format_props };
+        const caps: Capabilities = .{ .limits = &dev.limits, .features = dev.features, .props = &dev.adapter.desc.format_props, .samples = dev.adapter.desc.sample_counts };
         if (dev.isLost()) {
             self.object.setState(.invalid);
         } else if (descriptorProblem(&text, self.info, desc.viewFormatCount, caps)) |m| {
@@ -983,6 +986,24 @@ test "a device that cannot do what the usage asks for says so" {
     const cp = capsOf(&limits, &props, .empty);
     try t.expectEqualStrings("this device cannot use rgba8unorm for sampling", descriptorProblem(&buf, info2d(4, 4, 1, 1, usage_binding), 0, cp).?);
     try t.expect(descriptorProblem(&buf, info2d(4, 4, 1, 1, usage_attachment), 0, cp) == null);
+}
+
+test "four samples need the format to multisample in WebGPU and the device to support it for the usage" {
+    if (!errors.validation) return error.SkipZigTest;
+    var buf: [256]u8 = undefined;
+    const limits = adapter_mod.defaultLimits();
+    const props: format.Props = .{};
+    var i = info2d(4, 4, 1, 1, usage_attachment | usage_binding);
+    i.sample_count = 4;
+    i.format = c.WGPUTextureFormat_R32Uint;
+    try t.expectEqualStrings("the format r32uint cannot be multisampled", descriptorProblem(&buf, i, 0, capsOf(&limits, &props, .empty)).?);
+    i.format = c.WGPUTextureFormat_RGBA8Uint;
+    try t.expect(descriptorProblem(&buf, i, 0, capsOf(&limits, &props, .empty)) == null);
+    var cp = capsOf(&limits, &props, .empty);
+    cp.samples.integer_color = vc.VK_SAMPLE_COUNT_1_BIT;
+    try t.expectEqualStrings("this device cannot multisample rgba8uint with this usage", descriptorProblem(&buf, i, 0, cp).?);
+    i.format = c.WGPUTextureFormat_RGBA8Unorm;
+    try t.expect(descriptorProblem(&buf, i, 0, cp) == null);
 }
 
 test "a view resolves its undefined fields from the texture" {

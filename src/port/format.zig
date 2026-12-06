@@ -109,8 +109,8 @@ pub const table = [_]Spec{
     color(c.WGPUTextureFormat_R16Float, "r16float", 2, true, .yes, true, .tier1, .float, fmt.r16_sfloat),
     color(c.WGPUTextureFormat_RG8Unorm, "rg8unorm", 2, true, .yes, true, .tier1, .float, fmt.rg8_unorm),
     color(c.WGPUTextureFormat_R32Float, "r32float", 4, true, .float32, true, .core, .unfilterable_float, fmt.r32_sfloat),
-    color(c.WGPUTextureFormat_R32Uint, "r32uint", 4, true, .no, true, .core, .uint, fmt.r32_uint),
-    color(c.WGPUTextureFormat_R32Sint, "r32sint", 4, true, .no, true, .core, .sint, fmt.r32_sint),
+    color(c.WGPUTextureFormat_R32Uint, "r32uint", 4, true, .no, false, .core, .uint, fmt.r32_uint),
+    color(c.WGPUTextureFormat_R32Sint, "r32sint", 4, true, .no, false, .core, .sint, fmt.r32_sint),
     color(c.WGPUTextureFormat_RG16Float, "rg16float", 4, true, .yes, true, .tier1, .float, fmt.rg16_sfloat),
     color(c.WGPUTextureFormat_RGBA8Unorm, "rgba8unorm", 4, true, .yes, true, .core, .float, fmt.rgba8_unorm),
     color(c.WGPUTextureFormat_RGBA8UnormSrgb, "rgba8unorm-srgb", 4, true, .yes, true, .none, .float, fmt.rgba8_srgb),
@@ -298,6 +298,56 @@ pub fn missingForUsage(r: Resolved, usage: u64) ?[]const u8 {
     return null;
 }
 
+/// The sample counts Vulkan supports per kind of image, as `VkSampleCountFlags` (`VkPhysicalDeviceLimits` and
+/// `VkPhysicalDeviceVulkan12Properties.framebufferIntegerColorSampleCounts`). The defaults have four samples everywhere.
+pub const SampleCounts = struct {
+    const one_and_four = vc.VK_SAMPLE_COUNT_1_BIT | vc.VK_SAMPLE_COUNT_4_BIT;
+    color: vc.VkSampleCountFlags = one_and_four,
+    integer_color: vc.VkSampleCountFlags = one_and_four,
+    depth: vc.VkSampleCountFlags = one_and_four,
+    stencil: vc.VkSampleCountFlags = one_and_four,
+    sampled_color: vc.VkSampleCountFlags = one_and_four,
+    sampled_integer: vc.VkSampleCountFlags = one_and_four,
+    sampled_depth: vc.VkSampleCountFlags = one_and_four,
+    sampled_stencil: vc.VkSampleCountFlags = one_and_four,
+
+    /// The counts of a device with `limits` and `integer_color` (`framebufferIntegerColorSampleCounts`).
+    pub fn of(limits: *const vc.VkPhysicalDeviceLimits, integer_color: vc.VkSampleCountFlags) SampleCounts {
+        return .{
+            .color = limits.framebufferColorSampleCounts,
+            .integer_color = integer_color,
+            .depth = limits.framebufferDepthSampleCounts,
+            .stencil = limits.framebufferStencilSampleCounts,
+            .sampled_color = limits.sampledImageColorSampleCounts,
+            .sampled_integer = limits.sampledImageIntegerSampleCounts,
+            .sampled_depth = limits.sampledImageDepthSampleCounts,
+            .sampled_stencil = limits.sampledImageStencilSampleCounts,
+        };
+    }
+};
+
+/// Whether an image of `r` with `usage` can have four samples. Vulkan's "Supported Sample Counts" makes the image's counts the
+/// intersection of the counts of each usage: an attachment takes `framebuffer*SampleCounts` and a sampled image
+/// `sampledImage*SampleCounts`, of the color, integer, depth or stencil kind the format is. Vulkan guarantees four for every kind
+/// but integer color, whose required counts are one sample only.
+pub fn fourSamples(r: Resolved, usage: u64, counts: SampleCounts) bool {
+    const four = vc.VK_SAMPLE_COUNT_4_BIT;
+    const aspects = r.imageAspects();
+    const integer = r.spec.sample == .uint or r.spec.sample == .sint;
+    var need: vc.VkSampleCountFlags = four;
+    if (usage & c.WGPUTextureUsage_RenderAttachment != 0) {
+        if (aspects & vc.VK_IMAGE_ASPECT_COLOR_BIT != 0) need &= if (integer) counts.integer_color else counts.color;
+        if (aspects & vc.VK_IMAGE_ASPECT_DEPTH_BIT != 0) need &= counts.depth;
+        if (aspects & vc.VK_IMAGE_ASPECT_STENCIL_BIT != 0) need &= counts.stencil;
+    }
+    if (usage & c.WGPUTextureUsage_TextureBinding != 0) {
+        if (aspects & vc.VK_IMAGE_ASPECT_COLOR_BIT != 0) need &= if (integer) counts.sampled_integer else counts.sampled_color;
+        if (aspects & vc.VK_IMAGE_ASPECT_DEPTH_BIT != 0) need &= counts.sampled_depth;
+        if (aspects & vc.VK_IMAGE_ASPECT_STENCIL_BIT != 0) need &= counts.sampled_stencil;
+    }
+    return need & four != 0;
+}
+
 /// Whether a multisampled attachment of the format resolves (averages) into a single-sampled one: the float and normalised
 /// color formats, which are the blendable ones. Integer formats and `r32float` do not.
 pub fn resolvable(s: *const Spec) bool {
@@ -403,8 +453,8 @@ const spec_rows = [_][]const u8{
     "r16float 2 yes yes yes tier1 float",
     "rg8unorm 2 yes yes yes tier1 float",
     "r32float 4 yes float32 yes core unfilterable_float",
-    "r32uint 4 yes no yes core uint",
-    "r32sint 4 yes no yes core sint",
+    "r32uint 4 yes no no core uint",
+    "r32sint 4 yes no no core sint",
     "rg16float 4 yes yes yes tier1 float",
     "rgba8unorm 4 yes yes yes core float",
     "rgba8unorm-srgb 4 yes yes yes none float",
@@ -565,6 +615,40 @@ test "usage checks name the missing capability" {
     const rgba = resolve(c.WGPUTextureFormat_RGBA8Unorm, &props).?;
     try t.expectEqualStrings("use as a render attachment", missingForUsage(rgba, c.WGPUTextureUsage_RenderAttachment).?);
     try t.expect(deviceBlends(rgba));
+}
+
+test "four samples need every usage's Vulkan sample counts: float, integer, depth and stencil apart" {
+    const props: Props = .{};
+    const attach = c.WGPUTextureUsage_RenderAttachment;
+    const sampled = c.WGPUTextureUsage_TextureBinding;
+    const rgba8 = resolve(c.WGPUTextureFormat_RGBA8Unorm, &props).?;
+    const rgba8uint = resolve(c.WGPUTextureFormat_RGBA8Uint, &props).?;
+    const d32 = resolve(c.WGPUTextureFormat_Depth32Float, &props).?;
+    const all: SampleCounts = .{};
+    try t.expect(fourSamples(rgba8, attach | sampled, all) and fourSamples(rgba8uint, attach | sampled, all) and fourSamples(d32, attach | sampled, all));
+    // Vulkan guarantees 4x for float, depth and stencil, not for integer formats (framebufferIntegerColorSampleCounts is 1).
+    var no_int = all;
+    no_int.integer_color = vc.VK_SAMPLE_COUNT_1_BIT;
+    try t.expect(!fourSamples(rgba8uint, attach, no_int));
+    try t.expect(fourSamples(rgba8, attach, no_int));
+    var no_sampled_int = all;
+    no_sampled_int.sampled_integer = vc.VK_SAMPLE_COUNT_1_BIT;
+    try t.expect(fourSamples(rgba8uint, attach, no_sampled_int));
+    try t.expect(!fourSamples(rgba8uint, attach | sampled, no_sampled_int));
+    var no_depth = all;
+    no_depth.depth = vc.VK_SAMPLE_COUNT_1_BIT;
+    try t.expect(!fourSamples(d32, attach, no_depth));
+    try t.expect(fourSamples(rgba8, attach, no_depth));
+    // stencil8 on D24_UNORM_S8_UINT is a depth image too, so both counts apply
+    var no_s8: Props = .{};
+    no_s8.set(vc.VK_FORMAT_S8_UINT, 0);
+    const s8 = resolve(c.WGPUTextureFormat_Stencil8, &no_s8).?;
+    try t.expectEqual(@as(vc.VkFormat, vc.VK_FORMAT_D24_UNORM_S8_UINT), s8.vk_format);
+    try t.expect(!fourSamples(s8, attach, no_depth));
+    var no_stencil = all;
+    no_stencil.sampled_stencil = vc.VK_SAMPLE_COUNT_1_BIT;
+    try t.expect(fourSamples(s8, attach, no_stencil));
+    try t.expect(!fourSamples(s8, attach | sampled, no_stencil));
 }
 
 test "copy texel sizes follow the spec's footprints and directions" {

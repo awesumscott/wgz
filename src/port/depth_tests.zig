@@ -978,3 +978,24 @@ test "a submit refuses a pass whose depth-stencil attachment or resolve target w
     port.wgpuTextureRelease(color);
     try rig.deinit();
 }
+
+var int_devices: [1]fake.Device = undefined;
+
+test "a device whose integer formats do not take four samples refuses a 4x integer texture, and its float ones still multisample" {
+    if (!errors.validation) return error.SkipZigTest;
+    var d = dt.fakeDevice("no int msaa", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
+    d.desc.sample_counts.integer_color = vc.VK_SAMPLE_COUNT_1_BIT;
+    int_devices[0] = d;
+    var rig: Rig = undefined;
+    try rig.initWith(.{ .devices = &int_devices }, std.heap.page_allocator, true, &.{});
+    try t.expectEqual(@as(vc.VkSampleCountFlags, vc.VK_SAMPLE_COUNT_1_BIT), rig.device.adapter.desc.sample_counts.integer_color);
+    try t.expectEqual(@as(vc.VkSampleCountFlags, vc.VK_SAMPLE_COUNT_1_BIT | vc.VK_SAMPLE_COUNT_4_BIT), rig.device.adapter.desc.sample_counts.color);
+    const bad = msaa(&rig, 4, 4, c.WGPUTextureFormat_RGBA8Uint, attachment);
+    try t.expectEqualStrings("In wgpuDeviceCreateTexture: this device cannot multisample rgba8uint with this usage", rig.lastError());
+    const errs = rig.errorCount();
+    const good = msaa(&rig, 4, 4, tt.rgba8, attachment);
+    try t.expectEqual(errs, rig.errorCount());
+    port.wgpuTextureRelease(good);
+    port.wgpuTextureRelease(bad);
+    try rig.deinit();
+}
