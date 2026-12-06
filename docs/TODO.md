@@ -68,14 +68,6 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [s] `01M6SD3J3` (seq 10) Vulkan slice c4: sampling, storage textures, formats, acid scenes (docs/design/vulkan-backend.md)
-
-  <details><summary>Slice c4 of docs/design/vulkan-backend.md. The runtime-formatted WGSL…</summary>
-
-  Slice c4 of docs/design/vulkan-backend.md. The runtime-formatted WGSL in gpu_tests becomes comptime shader-set entries in emitter slice 6/7 (docs/design/spirv-emitter.md), so no runtime-WGSL route is needed.
-
-  </details>
-
 - [s] `01M6SABMC` (seq 11) Measure ReleaseSmall Win32 demo size on the port against wgpu-native, and record it in the design doc (docs/design/zig-webgpu-port.md#Why)
 
   <details><summary>The size claim is the port's main shipping argument; measure it once…</summary>
