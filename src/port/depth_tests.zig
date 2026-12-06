@@ -941,3 +941,40 @@ test "a multisampled attachment left unresolved and stored keeps its samples, an
     port.wgpuTextureRelease(color);
     try rig.deinit();
 }
+
+test "a submit refuses a pass whose depth-stencil attachment or resolve target was destroyed after encoding" {
+    var rig: Rig = undefined;
+    try rig.init(.{});
+    const color = msaa(&rig, 4, 4, tt.rgba8, attachment);
+    const cv = tt.viewOf(color);
+
+    const depth = tt.simple(&rig, 4, 4, depth32, attachment);
+    const dv = tt.viewOf(depth);
+    const plain = tt.simple(&rig, 4, 4, tt.rgba8, attachment);
+    const pv = tt.viewOf(plain);
+    var ds = depthOf(dv, 1);
+    const with_depth = emptyPass(&rig, passOf(&.{colorOf(pv, clear, store)}, &ds));
+    port.wgpuTextureDestroy(depth);
+    try t.expect(!tt.submit(&rig, with_depth));
+    try t.expectEqualStrings("In wgpuQueueSubmit: a render pass uses a texture view, but the texture was destroyed", rig.lastError());
+
+    const resolved = tt.simple(&rig, 4, 4, tt.rgba8, attachment);
+    const rv = tt.viewOf(resolved);
+    var att = colorOf(cv, clear, discard);
+    att.resolveTarget = rv;
+    const with_resolve = emptyPass(&rig, passOf(&.{att}, null));
+    port.wgpuTextureDestroy(resolved);
+    try t.expect(!tt.submit(&rig, with_resolve));
+    try t.expectEqualStrings("In wgpuQueueSubmit: a render pass uses a texture view, but the texture was destroyed", rig.lastError());
+    try t.expectEqual(@as(u32, 0), fake.seen.violations);
+
+    port.wgpuTextureViewRelease(rv);
+    port.wgpuTextureRelease(resolved);
+    port.wgpuTextureViewRelease(pv);
+    port.wgpuTextureRelease(plain);
+    port.wgpuTextureViewRelease(dv);
+    port.wgpuTextureRelease(depth);
+    port.wgpuTextureViewRelease(cv);
+    port.wgpuTextureRelease(color);
+    try rig.deinit();
+}

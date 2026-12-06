@@ -163,7 +163,9 @@ pub fn submitProblem(dev: *const Device, cbs: []const *CommandBuffer) ?events.Me
             .begin_render_pass => |pass| {
                 for (pass.colors) |att| {
                     if (att.view.stateProblem()) |m| return .print("a render pass uses a texture view, but {s}", .{m});
+                    if (att.resolve) |r| if (r.stateProblem()) |m| return .print("a render pass uses a texture view, but {s}", .{m});
                 }
+                if (pass.depth) |d| if (d.view.stateProblem()) |m| return .print("a render pass uses a texture view, but {s}", .{m});
                 if (pass.timestamps) |ts| if (ts.set.stateProblem()) |m| return .print("a render pass writes timestamps, but {s}", .{m});
             },
             .resolve_query_set => |r| {
