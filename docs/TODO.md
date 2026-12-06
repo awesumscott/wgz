@@ -50,16 +50,6 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M6SAB3E` (seq 7) Vulkan backend: textures, samplers, render pipelines and passes (blend, depth and stencil, MSAA resolve), texture copies (docs/design/zig-webgpu-port.md#Backends) (docs/design/vulkan-backend.md)
-
-  <details><summary>Whatever the acid scenes (core, blend, formats) and gpu_tests exercise,…</summary>
-
-  Whatever the acid scenes (core, blend, formats) and gpu_tests exercise, with texture format support reported per adapter the way wgpu-native reports it (e.g. no r8unorm storage without texture-formats-tier1).
-
-  2026-11-06: split into Vulkan slices c1-c5 (docs/design/vulkan-backend.md); done when they are.
-
-  </details>
-
 - [s] `01M6SABBV` (seq 8) First milestone: zig build test passes with the port selected, and the core acid scene matches wgpu-native on lavapipe (docs/design/zig-webgpu-port.md#First milestone)
 
   <details><summary>Done when the port's skip list for zig build test is empty apart from…</summary>
