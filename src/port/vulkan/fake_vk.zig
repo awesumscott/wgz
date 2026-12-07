@@ -164,6 +164,9 @@ pub const SurfaceConfig = struct {
     /// Whether a swapchain of another size than the window's is out of date (Win32). Off, the driver accepts it and calls it
     /// suboptimal (the compositor scales).
     resize_out_of_date: bool = true,
+    /// Android 10 and later: a swapchain whose pre-transform is not the surface's current transform is suboptimal at every
+    /// acquire and present (the compositor rotates its images).
+    transform_suboptimal: bool = false,
 };
 
 /// What the fake driver saw.
@@ -2368,7 +2371,7 @@ const impl = struct {
             if (!sw.used) break i;
         } else return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
         const n: u32 = @min(ci.minImageCount + config.extra_images, max_swap_images);
-        var sw: Swap = .{ .used = true, .surface = sf_index, .n = n, .extent = .{ ci.imageExtent.width, ci.imageExtent.height } };
+        var sw: Swap = .{ .used = true, .surface = sf_index, .n = n, .extent = .{ ci.imageExtent.width, ci.imageExtent.height }, .transform = ci.preTransform };
         for (sw.img[0..n]) |*img_slot| {
             const slot = firstFree(&gpu.imgs) orelse @panic("fake: out of image slots");
             const mem_slot = firstFree(&gpu.mems) orelse @panic("fake: out of memory slots");
@@ -2461,7 +2464,7 @@ const impl = struct {
         @memset(im.hz, .{});
         index.* = @intCast(chosen);
         seen.last_acquired_image = @intCast(chosen);
-        return config.acquire_result;
+        return if (transformSuboptimal(sw)) vc.VK_SUBOPTIMAL_KHR else config.acquire_result;
     }
 
     pub fn vkQueuePresentKHR(_: vc.VkQueue, info: [*c]const vc.VkPresentInfoKHR) callconv(.c) vc.VkResult {
@@ -2497,7 +2500,7 @@ const impl = struct {
             } else @panic("fake: too many presents waiting for the GPU");
             slot.* = pp;
         }
-        return config.present_result;
+        return if (transformSuboptimal(sw)) vc.VK_SUBOPTIMAL_KHR else config.present_result;
     }
 };
 
@@ -2586,6 +2589,8 @@ const Swap = struct {
     retired: bool = false,
     n: u32 = 0,
     extent: [2]u32 = .{ 0, 0 },
+    /// Its pre-transform.
+    transform: vc.VkSurfaceTransformFlagBitsKHR = vc.VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
     img: [max_swap_images]usize = @splat(0),
     state: [max_swap_images]SwapImage = @splat(.free),
     /// A present has happened since the queue was last waited on: destroying the swapchain now could pull the images from under it.
@@ -2593,6 +2598,11 @@ const Swap = struct {
 };
 
 var swaps: [4]Swap = @splat(.{});
+
+/// Whether `sw` is suboptimal for its pre-transform alone (`SurfaceConfig.transform_suboptimal`).
+fn transformSuboptimal(sw: *const Swap) bool {
+    return config.surface.transform_suboptimal and sw.transform != config.surface.current_transform;
+}
 
 fn swapIndex(h: vc.VkSwapchainKHR) usize {
     return (@intFromPtr(h) - swap_tag) / 8;

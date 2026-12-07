@@ -47,7 +47,8 @@ pub const win32 = if (builtin.target.os.tag == .windows) @import("surface_win32.
 pub const linux = if (is_linux_desktop) @import("linux/window.zig") else struct {};
 /// Synthetic multi-touch injection for tests and demos (Windows only).
 pub const touch_inject = if (builtin.target.os.tag == .windows) @import("touch_inject_win32.zig") else struct {};
-/// Android helpers: logcat sink for `std.log` (Android only).
+/// Android: the standalone activity (`exportActivity`, `HostWindow`), window references and a logcat sink for `std.log` (Android
+/// only).
 pub const android = if (builtin.target.abi.isAndroid()) @import("android.zig") else struct {};
 /// Browser host: canvas surface, input queue, app entry exports (wasm only).
 pub const web = if (gpu.is_wasm) @import("web/web.zig") else struct {};
@@ -76,6 +77,7 @@ test {
     _ = tick;
     if (!gpu.is_wasm) _ = @import("frame_loop.zig");
     if (!gpu.is_wasm) _ = @import("surface.zig");
+    _ = @import("android/lifecycle.zig");
     if (!gpu.is_wasm) {
         _ = @import("linux/keysym.zig");
         _ = @import("linux/compose.zig");

@@ -326,6 +326,13 @@ pub fn build(b: *std.Build) !void {
         run_apk.addArgs(&.{ "dev.wgz.demo", "wgz_demo", "native side up" });
         run_apk.has_side_effects = true;
         b.step("test-android-apk", "Install the Android demo APK on the attached device or emulator and wait for its log line").dependOn(&run_apk.step);
+        const run_window = b.addRunArtifact(b.addExecutable(.{ .name = "android_test", .root_module = hostTool(b, "tools/android_test.zig", &.{}) }));
+        if (platform_tools) |dir| run_window.addArgs(&.{ "--platform-tools", dir });
+        run_window.addArg("--window");
+        run_window.addFileArg(demo_apk);
+        run_window.addArgs(&.{ "dev.wgz.demo", "wgz_demo" });
+        run_window.has_side_effects = true;
+        b.step("test-android-window", "Drive the Android demo through HOME and back, wm size and a rotation, checking its log and screenshots").dependOn(&run_window.step);
     }
 
     // Zig side for wasm32-freestanding: compiles only, no wgpu-native.

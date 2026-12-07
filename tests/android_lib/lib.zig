@@ -18,3 +18,15 @@ export fn wgz_android_lib_instance() bool {
     inst.deinit();
     return true;
 }
+
+/// The standalone activity, so the library imports what `exportActivity` and `HostWindow` call (the activity, window,
+/// configuration, looper and input queue functions).
+const App = struct {
+    pub fn main(host: *wgz.android.HostWindow) !void {
+        while (host.pump()) host.wait(100);
+    }
+};
+
+comptime {
+    wgz.android.exportActivity(App);
+}

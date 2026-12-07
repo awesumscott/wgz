@@ -217,18 +217,53 @@ test "the swapchain extent is the configured size clamped to the surface's exten
     try t.expectEqual(surface_mod.Extent{ .width = 0, .height = 0 }, vk_surface.chooseExtent(&caps, 640, 480));
 }
 
-test "the pre-transform is the surface's own when allowed (a rotated device is not permanently suboptimal), else identity" {
+test "the pre-transform is identity when the surface allows it (the compositor rotates, so a rotated device shows an upright frame), else the surface's own" {
     var caps = std.mem.zeroes(vc.VkSurfaceCapabilitiesKHR);
     caps.supportedTransforms = vc.VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR | vc.VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR;
     caps.currentTransform = vc.VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR;
-    try t.expectEqual(@as(vc.VkSurfaceTransformFlagBitsKHR, vc.VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR), vk_surface.chooseTransform(&caps));
+    try t.expectEqual(@as(vc.VkSurfaceTransformFlagBitsKHR, vc.VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR), vk_surface.chooseTransform(&caps));
     caps.currentTransform = vc.VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
     try t.expectEqual(@as(vc.VkSurfaceTransformFlagBitsKHR, vc.VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR), vk_surface.chooseTransform(&caps));
-    // a current transform the surface does not list: identity if it can, else whatever it has
     caps.currentTransform = vc.VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR;
     try t.expectEqual(@as(vc.VkSurfaceTransformFlagBitsKHR, vc.VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR), vk_surface.chooseTransform(&caps));
+    // a surface without identity: its own transform
     caps.supportedTransforms = vc.VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR;
-    try t.expectEqual(@as(vc.VkSurfaceTransformFlagBitsKHR, vc.VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR), vk_surface.chooseTransform(&caps));
+    caps.currentTransform = vc.VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR;
+    try t.expectEqual(@as(vc.VkSurfaceTransformFlagBitsKHR, vc.VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR), vk_surface.chooseTransform(&caps));
+}
+
+test "a rotated surface takes an identity swapchain, and Android's suboptimal for its transform is not reported (a resize still is)" {
+    var s: SRig = undefined;
+    const rotated: fake.SurfaceConfig = .{ .transforms = vc.VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR | vc.VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR, .current_transform = vc.VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR, .transform_suboptimal = true, .resize_out_of_date = false };
+    try s.init(.{ .surface = rotated });
+    s.configure(64, 64);
+    try t.expectEqual(@as(u32, vc.VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR), fake.seen.last_swapchain_transform);
+    for (0..3) |_| {
+        const st = s.acquire();
+        try expectStatus(optimal, st);
+        try t.expect(s.draw(st.texture, load_clear));
+        try dt.eq(c.WGPUStatus_Success, s.present());
+        port.wgpuTextureRelease(st.texture);
+    }
+    try t.expectEqual(@as(u32, 3), fake.seen.presents_shown);
+    fake.config.surface.extent = .{ 32, 32 }; // the window changes size: that is still suboptimal
+    const resized = s.acquire();
+    try expectStatus(suboptimal, resized);
+    port.wgpuTextureRelease(resized.texture);
+    try s.deinit();
+
+    // A swapchain made in the surface's own orientation, which then rotates: suboptimal once, until configured again.
+    try s.init(.{ .surface = .{ .transforms = rotated.transforms, .transform_suboptimal = true } });
+    s.configure(64, 64);
+    fake.config.surface.current_transform = vc.VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR;
+    const st = s.acquire();
+    try expectStatus(suboptimal, st);
+    port.wgpuTextureRelease(st.texture);
+    s.configure(64, 64);
+    const after = s.acquire();
+    try expectStatus(optimal, after);
+    port.wgpuTextureRelease(after.texture);
+    try s.deinit();
 }
 
 test "the image usage keeps what the surface supports, TRANSFER_DST included only when it does" {

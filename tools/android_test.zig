@@ -4,6 +4,7 @@
 //!
 //! usage: android_test [--platform-tools <dir>] (--exe <abi> <path>)...
 //!        android_test [--platform-tools <dir>] --apk <path> <package> <log tag> <text>
+//!        android_test [--platform-tools <dir>] --window <path> <package> <log tag>
 //!
 //! `adb` is `<dir>/adb` (or `adb.exe`) when `--platform-tools` is given; otherwise the pinned default directory when it holds one,
 //! else the first on `PATH`. The device is `ANDROID_SERIAL` when set, else the only one attached. The exe run is the first of the
@@ -11,7 +12,8 @@
 //! test, then `<model> (<abi>, API <n>): <p> passed, <s> skipped, <f> failed`; `WGZ_VK_FORCE_1_1=1` on the host is passed on to
 //! the exe (the port's Vulkan 1.1 path on any device). Exits non-zero when anything failed, the exe
 //! died, or no `adb`, device or matching ABI was found, naming which. An APK is installed (`-r -t`), its `NativeActivity` started,
-//! and logcat read for up to `log_wait_ms` until a line under `<log tag>` holds `<text>`; then the app is stopped.
+//! and logcat read for up to `log_wait_ms` until a line under `<log tag>` holds `<text>`; then the app is stopped. `--window`
+//! drives the window demo (`src/demo_android.zig`) through HOME and back, `wm size` and a rotation (`runWindow`).
 const std = @import("std");
 const builtin = @import("builtin");
 
@@ -162,6 +164,8 @@ const Args = struct {
     platform_tools: ?[]const u8 = null,
     exes: []const Exe,
     apk: ?Apk = null,
+    /// `--window`: the window test of the demo APK (`expect` unused).
+    window: ?Apk = null,
 };
 
 /// An APK to install and start, and the log line that says its native side ran.
@@ -170,8 +174,8 @@ const Apk = struct { path: []const u8, package: []const u8, tag: []const u8, exp
 /// A test exe and the ABI it was built for.
 const Exe = struct { abi: Abi, path: []const u8 };
 
-/// The arguments after the program name; null unless they are an optional `--platform-tools <dir>` and either at least one
-/// `--exe <abi> <path>` or one `--apk <path> <package> <tag> <text>`.
+/// The arguments after the program name; null unless they are an optional `--platform-tools <dir>` and one of: at least one
+/// `--exe <abi> <path>`, one `--apk <path> <package> <tag> <text>`, or one `--window <path> <package> <tag>`.
 fn parseArgs(arena: Allocator, argv: []const []const u8) !?Args {
     var args: Args = .{ .exes = &.{} };
     var exes: std.ArrayList(Exe) = .empty;
@@ -187,9 +191,13 @@ fn parseArgs(arena: Allocator, argv: []const []const u8) !?Args {
         } else if (std.mem.eql(u8, argv[i], "--apk") and i + 4 < argv.len and args.apk == null) {
             args.apk = .{ .path = argv[i + 1], .package = argv[i + 2], .tag = argv[i + 3], .expect = argv[i + 4] };
             i += 5;
+        } else if (std.mem.eql(u8, argv[i], "--window") and i + 3 < argv.len and args.window == null) {
+            args.window = .{ .path = argv[i + 1], .package = argv[i + 2], .tag = argv[i + 3], .expect = "" };
+            i += 4;
         } else return null;
     }
-    if ((exes.items.len == 0) == (args.apk == null)) return null;
+    const modes = @as(u8, @intFromBool(exes.items.len != 0)) + @intFromBool(args.apk != null) + @intFromBool(args.window != null);
+    if (modes != 1) return null;
     args.exes = exes.items;
     return args;
 }
@@ -230,6 +238,201 @@ pub fn logHas(out: []const u8, tag: []const u8, text: []const u8) bool {
     return false;
 }
 
+/// What the window demo logs each time its surface is configured: `rendering <w>x<h> on device <hex id>, frame <n>`.
+pub const Rendering = struct { width: u32, height: u32, device: u64, frame: u64 };
+
+/// The `rendering` lines under `tag` in `logcat -d` output `out`, in order, as many as `buf` holds.
+pub fn parseRenderings(out: []const u8, tag: []const u8, buf: []Rendering) []Rendering {
+    var n: usize = 0;
+    var lines = std.mem.splitScalar(u8, out, '\n');
+    while (lines.next()) |raw| {
+        if (n == buf.len) break;
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        const marker = "rendering ";
+        if (!logHas(line, tag, marker)) continue;
+        const at = std.mem.indexOf(u8, line, marker).? + marker.len;
+        var it = std.mem.tokenizeAny(u8, line[at..], "x ,");
+        const w = std.fmt.parseInt(u32, it.next() orelse continue, 10) catch continue;
+        const h = std.fmt.parseInt(u32, it.next() orelse continue, 10) catch continue;
+        if (!std.mem.eql(u8, it.next() orelse "", "on") or !std.mem.eql(u8, it.next() orelse "", "device")) continue;
+        const dev = std.fmt.parseInt(u64, it.next() orelse continue, 16) catch continue;
+        if (!std.mem.eql(u8, it.next() orelse "", "frame")) continue;
+        const frame = std.fmt.parseInt(u64, it.next() orelse continue, 10) catch continue;
+        buf[n] = .{ .width = w, .height = h, .device = dev, .frame = frame };
+        n += 1;
+    }
+    return buf[0..n];
+}
+
+/// The physical size in `wm size` output (`Physical size: 1080x2400`, maybe followed by an override).
+pub fn physicalSize(out: []const u8) ?[2]u32 {
+    const key = "Physical size: ";
+    const at = (std.mem.indexOf(u8, out, key) orelse return null) + key.len;
+    var it = std.mem.tokenizeAny(u8, out[at..], "x\r\n ");
+    const w = std.fmt.parseInt(u32, it.next() orelse return null, 10) catch return null;
+    const h = std.fmt.parseInt(u32, it.next() orelse return null, 10) catch return null;
+    return .{ w, h };
+}
+
+/// A screenshot as `screencap` without `-p` writes it: RGBA texels, rows top to bottom in the display's current orientation.
+pub const Screencap = struct { width: u32, height: u32, pixels: []const u8 };
+
+/// The screenshot in `raw`: a header of width, height and format (and, from Android 10, the data space), each a little-endian
+/// `u32`, then the texels. Null unless the format is RGBA_8888 (1) and the sizes agree.
+pub fn parseScreencap(raw: []const u8) ?Screencap {
+    if (raw.len < 12) return null;
+    const w = std.mem.readInt(u32, raw[0..4], .little);
+    const h = std.mem.readInt(u32, raw[4..8], .little);
+    if (std.mem.readInt(u32, raw[8..12], .little) != 1) return null;
+    const bytes = @as(usize, w) * h * 4;
+    for ([_]usize{ 16, 12 }) |header| {
+        if (raw.len == header + bytes) return .{ .width = w, .height = h, .pixels = raw[header..] };
+    }
+    return null;
+}
+
+/// Whether `shot` shows the window demo's frame upright: its white square (256 pixels on a side, an eighth of the width and a
+/// quarter of the height in from the top-left corner) is there, and not in any of the three places a frame turned or mirrored
+/// would put it.
+pub fn upright(shot: Screencap) bool {
+    const w = shot.width;
+    const h = shot.height;
+    if (w < 768 or h < 768) return false; // smaller, the square and its mirrored places overlap
+    const near_x = w / 8 + 128;
+    const near_y = h / 4 + 128;
+    const far_x = w - 1 - near_x;
+    const far_y = h - 1 - near_y;
+    return white(shot, near_x, near_y) and !white(shot, far_x, near_y) and !white(shot, near_x, far_y) and !white(shot, far_x, far_y);
+}
+
+fn white(shot: Screencap, x: u32, y: u32) bool {
+    const p = shot.pixels[(@as(usize, y) * shot.width + x) * 4 ..][0..3];
+    return p[0] > 240 and p[1] > 240 and p[2] > 240;
+}
+
+/// The window test (`test-android-window`): installs and starts the demo APK and drives it through HOME and back, a `wm size`
+/// and a rotation, checking its log and screenshots (`docs/design/android.md`, "Tests").
+fn runWindow(arena: Allocator, io: std.Io, adb: []const u8, serial: []const u8, apk: Apk) !void {
+    const installed = try run(arena, io, &.{ adb, "-s", serial, "install", "-r", "-t", try adbPath(arena, io, adb, apk.path) });
+    if (installed.code != 0) fail("{s}: adb install {s} exited {d}: {s}{s}", .{ serial, apk.path, installed.code, installed.out, installed.err });
+    // The panel's own size and orientation, locked, before and after (failures included). It is set while the demo is in front:
+    // with a launcher that asks for no sensor in front, the window manager would put back the rotation it had saved.
+    const display = "wm size reset; cmd window user-rotation lock 0";
+    const restore = try std.fmt.allocPrint(arena, display ++ "; am force-stop {s}", .{apk.package});
+    var d: Driver = .{ .arena = arena, .io = io, .adb = adb, .serial = serial, .apk = apk, .restore = restore };
+    const listed = try run(arena, io, &.{ adb, "-s", serial, "shell", "-T", "wm size" });
+    const panel = physicalSize(listed.out) orelse fail("{s}: `wm size` said no physical size: {s}", .{ serial, listed.out });
+    _ = try run(arena, io, &.{ adb, "-s", serial, "logcat", "-c" });
+    try d.start();
+    defer d.shell(restore) catch {};
+    try d.shell(display);
+
+    const first = try d.waitRendering(panel);
+    try d.expectUpright("at start", panel);
+    std.debug.print("test-android-window: renders {d}x{d}, upright\n", .{ first.width, first.height });
+
+    try d.shell("input keyevent HOME");
+    try d.waitLine("window gone");
+    try d.start();
+    const back = try d.waitRendering(null);
+    if (back.device != first.device) d.die("{s}: after HOME and back the device is {x}, was {x}", .{ serial, back.device, first.device });
+    if (back.frame <= first.frame) d.die("{s}: after HOME and back the frame count is {d}, was {d}: the counter did not survive", .{ serial, back.frame, first.frame });
+    std.debug.print("test-android-window: HOME and back: device {x} kept, frame count {d} -> {d}\n", .{ back.device, first.frame, back.frame });
+
+    try d.shell("wm size 900x1600");
+    const sized = try d.waitRendering(.{ 900, 1600 });
+    try d.expectUpright("after wm size", .{ 900, 1600 });
+    try d.shell("wm size reset");
+    _ = try d.waitRendering(.{ first.width, first.height });
+    std.debug.print("test-android-window: wm size: {d}x{d}, upright, and back\n", .{ sized.width, sized.height });
+
+    try d.shell("cmd window user-rotation lock 1");
+    const turned = try d.waitRendering(.{ first.height, first.width });
+    try d.expectUpright("rotated", .{ first.height, first.width });
+    try d.shell("cmd window user-rotation lock 0");
+    _ = try d.waitRendering(.{ first.width, first.height });
+    std.debug.print("test-android-window: rotation: {d}x{d}, upright, and back\n", .{ turned.width, turned.height });
+}
+
+/// `runWindow`'s steps on one device.
+const Driver = struct {
+    arena: Allocator,
+    io: std.Io,
+    adb: []const u8,
+    serial: []const u8,
+    apk: Apk,
+    /// The shell command that puts the display back, run at the end and before any failure.
+    restore: []const u8,
+    /// The `rendering` lines `waitRendering` has taken.
+    seen: usize = 0,
+
+    /// Puts the display back and fails.
+    fn die(d: Driver, comptime fmt: []const u8, args: anytype) noreturn {
+        _ = run(d.arena, d.io, &.{ d.adb, "-s", d.serial, "shell", "-T", d.restore }) catch {};
+        fail(fmt, args);
+    }
+
+    fn shell(d: Driver, cmd: []const u8) !void {
+        const r = try run(d.arena, d.io, &.{ d.adb, "-s", d.serial, "shell", "-T", cmd });
+        if (r.code != 0) fail("{s}: `{s}` exited {d}: {s}{s}", .{ d.serial, cmd, r.code, r.out, r.err });
+    }
+
+    fn start(d: Driver) !void {
+        const component = try std.fmt.allocPrint(d.arena, "{s}/android.app.NativeActivity", .{d.apk.package});
+        const started = try run(d.arena, d.io, &.{ d.adb, "-s", d.serial, "shell", "-T", "am", "start", "-W", "-n", component });
+        if (started.code != 0 or std.mem.indexOf(u8, started.out, "Error") != null) d.die("{s}: am start {s}: {s}{s}", .{ d.serial, component, started.out, started.err });
+    }
+
+    fn log(d: Driver) ![]const u8 {
+        const filter = try std.fmt.allocPrint(d.arena, "{s}:V", .{d.apk.tag});
+        return (try run(d.arena, d.io, &.{ d.adb, "-s", d.serial, "logcat", "-d", "-s", filter })).out;
+    }
+
+    /// Waits for a `rendering` line after the `seen` the driver has taken (of `size`, when given; a change can configure the
+    /// surface more than once, as when a rotation's new transform follows its new size) and answers it, taking every line up to it.
+    fn waitRendering(d: *Driver, size: ?[2]u32) !Rendering {
+        var waited: u32 = 0;
+        while (true) : (waited += 250) {
+            const out = try d.log();
+            var buf: [64]Rendering = undefined;
+            const got = parseRenderings(out, d.apk.tag, &buf);
+            for (got[@min(d.seen, got.len)..], d.seen..) |r, i| {
+                if (size) |s| if (r.width != s[0] or r.height != s[1]) continue;
+                d.seen = i + 1;
+                return r;
+            }
+            if (waited >= log_wait_ms) {
+                if (size) |s| d.die("{s}: no rendering {d}x{d} under {s} in {d} ms; the log:\n{s}", .{ d.serial, s[0], s[1], d.apk.tag, log_wait_ms, out });
+                d.die("{s}: no new rendering line under {s} in {d} ms; the log:\n{s}", .{ d.serial, d.apk.tag, log_wait_ms, out });
+            }
+            try d.io.sleep(.fromMilliseconds(250), .awake);
+        }
+    }
+
+    fn waitLine(d: Driver, text: []const u8) !void {
+        var waited: u32 = 0;
+        while (true) : (waited += 250) {
+            const out = try d.log();
+            if (logHas(out, d.apk.tag, text)) return;
+            if (waited >= log_wait_ms) d.die("{s}: no \"{s}\" under {s} in {d} ms; the log:\n{s}", .{ d.serial, text, d.apk.tag, log_wait_ms, out });
+            try d.io.sleep(.fromMilliseconds(250), .awake);
+        }
+    }
+
+    /// Screenshots until one is upright (the compositor may show a frame or two of the change first), failing after a while.
+    fn expectUpright(d: Driver, when: []const u8, size: ?[2]u32) !void {
+        var waited: u32 = 0;
+        while (true) : (waited += 500) {
+            const raw = (try run(d.arena, d.io, &.{ d.adb, "-s", d.serial, "exec-out", "screencap" })).out;
+            const shot = parseScreencap(raw) orelse d.die("{s}: screencap gave {d} bytes that are not a raw RGBA screenshot", .{ d.serial, raw.len });
+            const sized = if (size) |s| shot.width == s[0] and shot.height == s[1] else true;
+            if (sized and upright(shot)) return;
+            if (waited >= 5000) d.die("{s}: {s}: the {d}x{d} screenshot does not show the frame upright", .{ d.serial, when, shot.width, shot.height });
+            try d.io.sleep(.fromMilliseconds(500), .awake);
+        }
+    }
+};
+
 /// A finished command's output and exit code (255 for a signal).
 const Ran = struct { out: []const u8, err: []const u8, code: u8 };
 
@@ -252,7 +455,7 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const env = init.environ_map;
     const argv = try init.minimal.args.toSlice(arena);
-    const args = (try parseArgs(arena, argv[1..])) orelse fail("usage: android_test [--platform-tools <dir>] ((--exe <abi> <path>)... | --apk <path> <package> <log tag> <text>)", .{});
+    const args = (try parseArgs(arena, argv[1..])) orelse fail("usage: android_test [--platform-tools <dir>] ((--exe <abi> <path>)... | --apk <path> <package> <log tag> <text> | --window <path> <package> <log tag>)", .{});
 
     const adb = (try findAdb(arena, io, env, args.platform_tools)) orelse if (args.platform_tools) |dir|
         fail("no adb in {s} (-Dandroid-platform-tools)", .{dir})
@@ -271,6 +474,7 @@ pub fn main(init: std.process.Init) !void {
     };
 
     if (args.apk) |apk| return runApk(arena, io, adb, serial, apk);
+    if (args.window) |apk| return runWindow(arena, io, adb, serial, apk);
 
     const props = try run(arena, io, &.{ adb, "-s", serial, "shell", "-T", "getprop ro.product.cpu.abilist; getprop ro.build.version.sdk; getprop ro.product.model" });
     if (props.code != 0) fail("{s}: getprop exited {d}: {s}", .{ serial, props.code, props.err });
@@ -341,6 +545,67 @@ fn runApk(arena: Allocator, io: std.Io, adb: []const u8, serial: []const u8, apk
         if (waited >= log_wait_ms) fail("{s}: {s} started but logged no \"{s}\" under {s} in {d} ms; its log:\n{s}", .{ serial, apk.package, apk.expect, apk.tag, log_wait_ms, log.out });
         try io.sleep(.fromMilliseconds(500), .awake);
     }
+}
+
+test "parseRenderings reads every `rendering` line of the demo, in order" {
+    const out =
+        \\12-07 15:04:27.185 15834 15879 I wgz_demo: native side up on port, instance ok
+        \\12-07 15:04:27.477 15834 15879 I wgz_demo: rendering 1080x2400 on device 7de93b2a0000, frame 0
+        \\12-07 15:04:39.078 15834 15879 I wgz_demo: window gone
+        \\12-07 15:04:43.376 15834 15879 I wgz_demo: rendering 2400x1080 on device 7de93b2a0000, frame 321
+        \\12-07 15:04:43.376 15834 15879 I other: rendering 1x1 on device 1, frame 1
+        \\12-07 15:04:44.000 15834 15879 I wgz_demo: rendering 2400x on device 7, frame 3
+        \\
+    ;
+    var buf: [4]Rendering = undefined;
+    const got = parseRenderings(out, "wgz_demo", &buf);
+    try std.testing.expectEqualSlices(Rendering, &.{
+        .{ .width = 1080, .height = 2400, .device = 0x7de93b2a0000, .frame = 0 },
+        .{ .width = 2400, .height = 1080, .device = 0x7de93b2a0000, .frame = 321 },
+    }, got);
+}
+
+test "parseScreencap takes the raw header of 12 or 16 bytes and RGBA pixels, and refuses anything else" {
+    var raw: [16 + 2 * 3 * 4]u8 = @splat(7);
+    std.mem.writeInt(u32, raw[0..4], 2, .little);
+    std.mem.writeInt(u32, raw[4..8], 3, .little);
+    std.mem.writeInt(u32, raw[8..12], 1, .little); // RGBA_8888
+    const shot = parseScreencap(&raw).?;
+    try std.testing.expectEqual(@as(u32, 2), shot.width);
+    try std.testing.expectEqual(@as(u32, 3), shot.height);
+    try std.testing.expectEqual(@as(usize, 24), shot.pixels.len);
+    var old: [12 + 2 * 3 * 4]u8 = @splat(7); // before Android 10, no data space in the header
+    @memcpy(old[0..12], raw[0..12]);
+    try std.testing.expectEqual(@as(usize, 24), parseScreencap(&old).?.pixels.len);
+    try std.testing.expect(parseScreencap(raw[0..20]) == null);
+    std.mem.writeInt(u32, raw[8..12], 4, .little); // RGB_565
+    try std.testing.expect(parseScreencap(&raw) == null);
+}
+
+test "upright finds the demo's white square near the top-left corner and nowhere mirrored" {
+    const w = 900;
+    const h = 1600;
+    const px = try std.testing.allocator.alloc(u8, w * h * 4);
+    defer std.testing.allocator.free(px);
+    // Blue, with the square where the demo draws it: an eighth of the width and a quarter of the height in, 256 on a side.
+    for (0..h) |y| for (0..w) |x| {
+        const in = x >= w / 8 and x < w / 8 + 256 and y >= h / 4 and y < h / 4 + 256;
+        px[(y * w + x) * 4 ..][0..4].* = if (in) .{ 255, 255, 255, 255 } else .{ 26, 51, 204, 255 };
+    };
+    try std.testing.expect(upright(.{ .width = w, .height = h, .pixels = px }));
+    // The same frame turned half round: the square sits near the bottom-right corner.
+    const turned = try std.testing.allocator.alloc(u8, w * h * 4);
+    defer std.testing.allocator.free(turned);
+    for (0..h) |y| for (0..w) |x| {
+        turned[(y * w + x) * 4 ..][0..4].* = px[((h - 1 - y) * w + (w - 1 - x)) * 4 ..][0..4].*;
+    };
+    try std.testing.expect(!upright(.{ .width = w, .height = h, .pixels = turned }));
+}
+
+test "physicalSize reads `wm size`, with or without an override" {
+    try std.testing.expectEqual(@as(?[2]u32, .{ 1080, 2400 }), physicalSize("Physical size: 1080x2400\r\n"));
+    try std.testing.expectEqual(@as(?[2]u32, .{ 1080, 2400 }), physicalSize("Physical size: 1080x2400\nOverride size: 900x1600\n"));
+    try std.testing.expectEqual(@as(?[2]u32, null), physicalSize("no size\n"));
 }
 
 test "runCommand passes WGZ_VK_FORCE_1_1=1 on to the device, and nothing else" {
@@ -425,6 +690,17 @@ test "parseArgs: an APK with its package and the log line, instead of exes" {
     try std.testing.expectEqualStrings("native side up", a.apk.?.expect);
     try std.testing.expectEqual(@as(?Args, null), try parseArgs(arena.allocator(), &.{ "--apk", "/d.apk", "dev.wgz.demo", "wgz_demo" }));
     try std.testing.expectEqual(@as(?Args, null), try parseArgs(arena.allocator(), &.{ "--apk", "/d.apk", "p", "t", "x", "--exe", "x86_64", "/a" }));
+}
+
+test "parseArgs: --window takes the APK, its package and log tag, alone" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = (try parseArgs(arena.allocator(), &.{ "--window", "/d.apk", "dev.wgz.demo", "wgz_demo" })).?;
+    try std.testing.expectEqualStrings("/d.apk", a.window.?.path);
+    try std.testing.expectEqualStrings("wgz_demo", a.window.?.tag);
+    try std.testing.expect(a.apk == null and a.exes.len == 0);
+    try std.testing.expectEqual(@as(?Args, null), try parseArgs(arena.allocator(), &.{ "--window", "/d.apk", "p", "t", "--apk", "/d.apk", "p", "t", "x" }));
+    try std.testing.expectEqual(@as(?Args, null), try parseArgs(arena.allocator(), &.{ "--window", "/d.apk", "p" }));
 }
 
 test "logHas finds the line under its tag in `logcat -d -s` output" {

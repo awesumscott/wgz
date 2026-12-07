@@ -91,7 +91,22 @@ pub const Metrics = struct {
     lines_per_notch: u32 = 3,
     /// Characters to scroll per horizontal wheel notch (Windows `SPI_GETWHEELSCROLLCHARS`), with the same special values.
     chars_per_notch: u32 = 3,
+    /// The content area inside cutouts and system bars, in the surface's physical pixels (Android); null where the whole surface
+    /// is content, as on every other platform. `safeArea` answers either way.
+    safe: ?Rect = null,
+
+    /// The content area: `safe`, or the whole surface.
+    pub fn safeArea(self: Metrics) Rect {
+        return self.safe orelse .{ .width = @floatFromInt(self.width), .height = @floatFromInt(self.height) };
+    }
 };
+
+test "safeArea is the whole surface unless a platform reports a content area" {
+    const whole: Metrics = .{ .width = 800, .height = 600 };
+    try std.testing.expectEqual(Rect{ .width = 800, .height = 600 }, whole.safeArea());
+    const inset: Metrics = .{ .width = 1080, .height = 2400, .safe = .{ .y = 63, .width = 1080, .height = 2274 } };
+    try std.testing.expectEqual(Rect{ .y = 63, .width = 1080, .height = 2274 }, inset.safeArea());
+}
 
 /// The refresh interval in nanoseconds for a rational rate `num / den` hertz (a `DISPLAYCONFIG_RATIONAL`), rounded to the
 /// nearest nanosecond; 0 (unknown) for a zero numerator or denominator or an interval over a second.

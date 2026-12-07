@@ -115,12 +115,11 @@ pub fn chooseExtent(caps: *const vc.VkSurfaceCapabilitiesKHR, width: u32, height
     };
 }
 
-/// The pre-transform of a swapchain: the surface's own current transform when it allows it (Android 10+ calls a swapchain with
-/// any other transform suboptimal, which a rotated device would be for good), else identity, else the current transform. The
-/// images are then in the surface's orientation; wgz does not expose the rotation yet, so a rotating Android host reads it from
-/// the window size it passes (the surface's `currentExtent` already has width and height swapped).
+/// The pre-transform of a swapchain: identity when the surface allows it, so the compositor rotates the images and a rotated
+/// device shows an upright frame drawn in the window's own orientation (`currentExtent` has width and height swapped already);
+/// else the surface's current transform. wgz exposes no rotation for an app to draw in the panel's orientation itself
+/// (`docs/design/android.md`, "Window, input and lifecycle").
 pub fn chooseTransform(caps: *const vc.VkSurfaceCapabilitiesKHR) vc.VkSurfaceTransformFlagBitsKHR {
-    if (caps.supportedTransforms & caps.currentTransform != 0) return caps.currentTransform;
     return if (caps.supportedTransforms & vc.VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR != 0) vc.VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR else caps.currentTransform;
 }
 
@@ -221,6 +220,10 @@ pub const Swapchain = struct {
     render_done: []vc.VkSemaphore,
     /// Whether the images can be cleared (`TRANSFER_DST`).
     can_clear: bool,
+    /// Made with another pre-transform than the surface's current one: Android 10 and later then call every acquire and present
+    /// suboptimal, which is what the swapchain was made for and is reported as success (a size change is still found by the
+    /// acquire's extent check).
+    rotated: bool = false,
 
     /// Whether the images can be cleared.
     pub fn canClear(self: *const Swapchain) bool {
@@ -235,6 +238,11 @@ pub const Swapchain = struct {
     /// The render-finished semaphore of image `index`.
     pub fn renderDone(self: *const Swapchain, index: u32) vc.VkSemaphore {
         return self.render_done[index];
+    }
+
+    /// `verdict`, with the suboptimal of a `rotated` swapchain as success.
+    fn unrotated(self: *const Swapchain, verdict: surface.Verdict) surface.Verdict {
+        return if (self.rotated and verdict == .suboptimal) .success else verdict;
     }
 };
 
@@ -291,7 +299,7 @@ pub fn createSwapchain(dev: *Device, target: Target, p: surface.Params, old: ?*c
     for (slots) |*s| s.semaphore = .{ .vulkan = try makeSemaphore(dev) };
     for (render_done) |*s| s.* = try makeSemaphore(dev);
     slots_out.* = slots;
-    return .{ .handle = handle, .images = images, .render_done = render_done, .can_clear = usage & vc.VK_IMAGE_USAGE_TRANSFER_DST_BIT != 0 };
+    return .{ .handle = handle, .images = images, .render_done = render_done, .can_clear = usage & vc.VK_IMAGE_USAGE_TRANSFER_DST_BIT != 0, .rotated = info.preTransform != caps.currentTransform };
 }
 
 /// Destroys the semaphores of `slots` and of `sc`, then the swapchain (and with it the images); the queue is idle. The caller frees
@@ -307,7 +315,7 @@ pub fn destroySwapchain(dev: *Device, sc: Swapchain, slots: []const surface.Slot
 pub fn acquire(dev: *Device, sc: *const Swapchain, timeout_ns: u64, semaphore: hal.Semaphore) surface.Acquire {
     var index: u32 = 0;
     const verdict = verdictOf(vk.callCode(dev.fns.vkAcquireNextImageKHR, .{ dev.handle, sc.handle, timeout_ns, semaphore.vulkan, null, &index }));
-    return .{ .verdict = verdict, .index = index };
+    return .{ .verdict = sc.unrotated(verdict), .index = index };
 }
 
 /// Presents image `index` of `sc` once its render-finished semaphore is signalled. The caller holds the queue.
@@ -320,5 +328,5 @@ pub fn present(dev: *Device, sc: *const Swapchain, index: u32) surface.Verdict {
         .pSwapchains = &sc.handle,
         .pImageIndices = &index,
     };
-    return verdictOf(vk.callCode(dev.fns.vkQueuePresentKHR, .{ dev.queue, &present_info }));
+    return sc.unrotated(verdictOf(vk.callCode(dev.fns.vkQueuePresentKHR, .{ dev.queue, &present_info })));
 }
