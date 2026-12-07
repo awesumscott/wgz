@@ -211,7 +211,7 @@ pub fn build(b: *std.Build) !void {
                 .root_source_file = b.path("src/acid_d3d12.zig"),
                 .target = win_target,
                 .optimize = optimize,
-                .imports = &.{.{ .name = "wgz", .module = try createWgzWith(b, win_target, optimize, ndk, .port, validation, shader_choice, true) }},
+                .imports = &.{.{ .name = "wgz", .module = try createWgz(b, win_target, optimize, ndk, .port, .@"vulkan,d3d12", validation, shader_choice) }},
             }),
         });
         const run_acid_d3d12 = b.addRunArtifact(acid_d3d12);
