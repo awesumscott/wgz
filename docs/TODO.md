@@ -98,13 +98,13 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 - [ ] [`01M976DDP`](#01M976DDP7VJKQD0PRM6ZZ0DK8) Port default D2: wasm takes webgpu.h from webgpu_headers; gpu.Impl gains browser
 - [ ] [`01M976DDQ`](#01M976DDQ07Z0JMXX9WR1VQTYP) Port default D3: dev steps ready for a port default (default unchanged)
 - [ ] [`01M976DDS`](#01M976DDSCT9GVRNKEV2BBQNCH) Port default D5: flip the default (port on Windows and Linux, wgpu_native on Android)
-- [ ] `01M976DDW` Port default D7: test-android runs the port suite on the emulator and the phone
+- [ ] <a id="01M976DDW1VWNEWQZKD52S6KXQ"></a>`01M976DDW` Android T1: test-android runs the headless suite on an emulator or device over adb
 
-  <details><summary>A step pushes the test exe with adb and runs it (x86_64 emulator, arm64…</summary>
+  <details><summary>A step pushes the x86_64 or arm64 test exe to /data/local/tmp and runs…</summary>
 
-  A step pushes the test exe with adb and runs it (x86_64 emulator, arm64 device). The port's floor is Vulkan 1.3; ~26% of handhelds report 1.3 (Android dashboard, 2025-11).
+  A step pushes the x86_64 or arm64 test exe to /data/local/tmp and runs it with adb shell (no APK). Design: docs/design/android.md.
 
-  Accepts: the Vulkan apiVersion of the a2-api35 emulator and of the phone is recorded in zig-webgpu-port.md; the suite passes on each device reporting 1.3+; Android's default becomes port only if both pass, otherwise the doc records why not.
+  Accepts: fails naming adb or the device when none is attached; the suite's pass/fail and counts come back through the step; the apiVersion and feature set of the a2-api35 emulator and the owner's phone are recorded in android.md.
 
   </details>
 
@@ -281,6 +281,76 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
   No consumer use yet (viewshed marches a height field) and WGSL has no syntax. Accepts: a design doc with slices and a named test device.
 
   Design: docs/design/native-features.md.
+
+  </details>
+
+- [ ] `01M976KNP` Port on Android G1: adapter accepts Vulkan 1.1; API-level and vendor floor
+
+  <details><summary>requestAdapter on Android answers Unavailable below API 31, and for…</summary>
+
+  requestAdapter on Android answers Unavailable below API 31, and for Imagination below API 36 (Chrome's blocklist line).
+
+  Accepts: unit tests over fake device descriptions (1.1 accepted with the required features; API 30 refused; Imagination below API 36 refused); the fake driver takes a version and counts any 1.2 or 1.3 call on a 1.1 device as a violation.
+
+  Design: docs/design/android.md.
+
+  </details>
+
+- [ ] `01M976KNQ` Port Vulkan 1.1 path G2: render pass and framebuffer objects
+
+  <details><summary>A cache keyed by attachment formats, sample count and load/store ops;…</summary>
+
+  A cache keyed by attachment formats, sample count and load/store ops; framebuffers keyed by views; pipelines created against a compatible pass.
+
+  Accepts: the fake's pass log is identical on both paths for every pass test; cache hit and eviction tests; a view destroyed in flight.
+
+  Design: docs/design/android.md.
+
+  </details>
+
+- [ ] `01M976KNS` Port Vulkan 1.1 path G3: fences per submission
+
+  <details><summary>A fence per submission; retire polls in order; the hang timeout is kept.</summary>
+
+  A fence per submission; retire polls in order; the hang timeout is kept.
+
+  Accepts: the event and fault suites (hangAfterSubmit, loss mid-submit) pass on both paths.
+
+  Design: docs/design/android.md.
+
+  </details>
+
+- [ ] `01M976KNV` Port Vulkan 1.1 path G4: first synchronization API
+
+  <details><summary>vkCmdPipelineBarrier and vkQueueSubmit, with masks mapped from…</summary>
+
+  vkCmdPipelineBarrier and vkQueueSubmit, with masks mapped from state.zig's output.
+
+  Accepts: the hazard model judges both encodings by one rule set and every barrier test passes on both.
+
+  Design: docs/design/android.md.
+
+  </details>
+
+- [ ] `01M976KNX` Port Vulkan 1.1 path G5: shaders and limits
+
+  <details><summary>OpKill for discard without demote-to-helper; emitted zeroing of…</summary>
+
+  OpKill for discard without demote-to-helper; emitted zeroing of workgroup variables; maxBufferSize without maintenance4; both module variants built only for Android targets.
+
+  Accepts: spirv-val on both variants; an acid tile showing the discard derivative difference with a stated tolerance; an exec test of workgroup zero-init.
+
+  Design: docs/design/android.md.
+
+  </details>
+
+- [ ] `01M976KNZ` Port Vulkan 1.1 path G6: whole suite on 1.1; Android's default becomes port
+
+  <details><summary>Accepts: zig build test runs the suite on lavapipe with…</summary>
+
+  Accepts: zig build test runs the suite on lavapipe with WGZ_VK_FORCE_1_1 (test builds only), and the coverage run includes the path; test-android passes on a 1.1 emulator image, the API 35 emulator and the phone; an unset -Dgpu-impl for Android then resolves to port.
+
+  Design: docs/design/android.md.
 
   </details>
 
@@ -540,6 +610,92 @@ Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled in prism 
 
   </details>
 
+
+## Android  (01M976KNK)
+
+<details><summary>Android as a wgz target (owner, 2026-12-06): Android 12+ on Vulkan…</summary>
+
+Android as a wgz target (owner, 2026-12-06): Android 12+ on Vulkan 1.1+, NativeActivity standalone shape plus the embedded shape A2 uses. Design: docs/design/android.md.
+
+</details>
+
+
+- [ ] [`01M976DDW`](#01M976DDW1VWNEWQZKD52S6KXQ) Android T1: test-android runs the headless suite on an emulator or device over adb
+- [ ] `01M976KP2` Android W1: packaging (-Dandroid-sdk, wgz_build.androidApk, no Gradle)
+
+  <details><summary>SDK build-tools (aapt2, zipalign -p 16, apksigner). The SDK at…</summary>
+
+  SDK build-tools (aapt2, zipalign -p 16, apksigner). The SDK at C:\tools\android-sdk has no build-tools or platform yet; an OpenJDK is under C:\Program Files\Android.
+
+  Accepts: a demo APK whose native side logs one line installs on the emulator and the line appears in logcat; a host test of the generated manifest; the step fails naming the missing build-tools, platform or JDK.
+
+  Design: docs/design/android.md.
+
+  </details>
+
+- [ ] `01M976KP3` Android W2: activity, window and lifecycle (NativeActivity, exportActivity, lifecycle.zig)
+
+  <details><summary>exportActivity, android/lifecycle.zig, android.HostWindow, a surface on…</summary>
+
+  exportActivity, android/lifecycle.zig, android.HostWindow, a surface on the frame loop, Metrics.safe, identity pre-transform (today the port sets preTransform to the surface's, so a rotated device shows a rotated frame).
+
+  Accepts: host tests of the pure machine under every callback order (destroy while rendering, resume without a window, a second window before the first is gone); on the emulator the demo renders, survives HOME and return with its device and a counter intact, and handles wm size and rotation with an upright screencap.
+
+  Design: docs/design/android.md.
+
+  </details>
+
+- [ ] `01M976KP5` Android W3: pointer input
+
+  <details><summary>Accepts: translation tests over recorded AMotionEvent bytes (ids, tool…</summary>
+
+  Accepts: translation tests over recorded AMotionEvent bytes (ids, tool kinds, history, scroll axes); adb shell input tap, swipe and a two-finger gesture arrive as the expected downs, moves and ups.
+
+  Design: docs/design/android.md.
+
+  </details>
+
+- [ ] `01M976KP7` Android W4: keys and focus
+
+  <details><summary>The evdev table shared with X11; char via KeyCharacterMap over JNI;…</summary>
+
+  The evdev table shared with X11; char via KeyCharacterMap over JNI; Back as a key.
+
+  Accepts: table tests; input keyevent sequences and a hardware-keyboard text sequence on the emulator.
+
+  Design: docs/design/android.md.
+
+  </details>
+
+- [ ] `01M976KP9` Android W5: text and IME (Java View + InputConnection, only with text input)
+
+  <details><summary>One small Java class compiled with javac and d8, only for apps that…</summary>
+
+  One small Java class compiled with javac and d8, only for apps that turn text input on. setTextInput(enabled, rect); text and preedit under the Win32/X11 rules and docs/design/input.md (cancelComposition, focus loss commits).
+
+  Accepts: input text arrives as text; composing text through a test IME on the emulator produces preedits, and an empty preedit precedes the commit; an APK built without text_input contains no dex.
+
+  Design: docs/design/android.md.
+
+  </details>
+
+- [ ] `01M976KPB` Android W6: embedded shape (android.ChildSurface over a host ANativeWindow*)
+
+  <details><summary>On the same lifecycle machine as W2.</summary>
+
+  On the same lifecycle machine as W2.
+
+  Accepts: lifecycle tests through the embedded entry; A2 (its own repo) replaces host_android.zig's surface handling and SurfaceSlot, and its phone and emulator runs pass.
+
+  Design: docs/design/android.md.
+
+  </details>
+
+- [ ] [`01M976DDN`](#01M976DDNEBY7GMR5AG417NXPD) Port default D1: package is self-contained for a port build
+- [ ] [`01M976DDP`](#01M976DDP7VJKQD0PRM6ZZ0DK8) Port default D2: wasm takes webgpu.h from webgpu_headers; gpu.Impl gains browser
+- [ ] [`01M976DDQ`](#01M976DDQ07Z0JMXX9WR1VQTYP) Port default D3: dev steps ready for a port default (default unchanged)
+- [ ] [`01M976DDR`](#01M976DDR85P4TKHW7T73ZS8FP) guitar-tutor: build-time shader set, gpu.default_backend, forward gpu-impl (port default D4)
+- [ ] [`01M976DDS`](#01M976DDSCT9GVRNKEV2BBQNCH) Port default D5: flip the default (port on Windows and Linux, wgpu_native on Android)
 
 ## Arc-less
 
