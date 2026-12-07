@@ -4,6 +4,7 @@
 const std = @import("std");
 const c = @import("c");
 const vk = @import("vk.zig");
+const vk_pipeline = @import("vulkan/pipeline.zig");
 const object = @import("object.zig");
 const errors = @import("errors.zig");
 const fake = @import("fake_vk.zig");
@@ -988,8 +989,8 @@ test "a device whose integer formats do not take four samples refuses a 4x integ
     int_devices[0] = d;
     var rig: Rig = undefined;
     try rig.initWith(.{ .devices = &int_devices }, std.heap.page_allocator, true, &.{});
-    try t.expectEqual(@as(vc.VkSampleCountFlags, vc.VK_SAMPLE_COUNT_1_BIT), rig.device.adapter.desc.sample_counts.integer_color);
-    try t.expectEqual(@as(vc.VkSampleCountFlags, vc.VK_SAMPLE_COUNT_1_BIT | vc.VK_SAMPLE_COUNT_4_BIT), rig.device.adapter.desc.sample_counts.color);
+    try t.expectEqual(@as(vc.VkSampleCountFlags, vc.VK_SAMPLE_COUNT_1_BIT), rig.device.adapter.hal.vulkan.desc.sample_counts.integer_color);
+    try t.expectEqual(@as(vc.VkSampleCountFlags, vc.VK_SAMPLE_COUNT_1_BIT | vc.VK_SAMPLE_COUNT_4_BIT), rig.device.adapter.hal.vulkan.desc.sample_counts.color);
     const bad = msaa(&rig, 4, 4, c.WGPUTextureFormat_RGBA8Uint, attachment);
     try t.expectEqualStrings("In wgpuDeviceCreateTexture: this device cannot multisample rgba8uint with this usage", rig.lastError());
     const errs = rig.errorCount();
@@ -1030,7 +1031,6 @@ test "a pass's depth attachment and resolve target released while the GPU runs i
 }
 
 test "every compare function and stencil operation maps to its Vulkan one, and a value that names none to null" {
-    const rp = @import("render_pipeline.zig");
     const compares = [_]struct { c.WGPUCompareFunction, vc.VkCompareOp }{
         .{ c.WGPUCompareFunction_Never, vc.VK_COMPARE_OP_NEVER },
         .{ c.WGPUCompareFunction_Less, vc.VK_COMPARE_OP_LESS },
@@ -1042,8 +1042,8 @@ test "every compare function and stencil operation maps to its Vulkan one, and a
         .{ c.WGPUCompareFunction_Always, vc.VK_COMPARE_OP_ALWAYS },
         .{ c.WGPUCompareFunction_Undefined, vc.VK_COMPARE_OP_ALWAYS },
     };
-    for (compares) |case| try t.expectEqual(@as(?vc.VkCompareOp, case[1]), rp.compareOp(case[0]));
-    try t.expectEqual(@as(?vc.VkCompareOp, null), rp.compareOp(0x7777));
+    for (compares) |case| try t.expectEqual(@as(?vc.VkCompareOp, case[1]), vk_pipeline.compareOp(case[0]));
+    try t.expectEqual(@as(?vc.VkCompareOp, null), vk_pipeline.compareOp(0x7777));
     const ops = [_]struct { c.WGPUStencilOperation, vc.VkStencilOp }{
         .{ c.WGPUStencilOperation_Keep, vc.VK_STENCIL_OP_KEEP },
         .{ c.WGPUStencilOperation_Undefined, vc.VK_STENCIL_OP_KEEP },
@@ -1055,6 +1055,6 @@ test "every compare function and stencil operation maps to its Vulkan one, and a
         .{ c.WGPUStencilOperation_IncrementWrap, vc.VK_STENCIL_OP_INCREMENT_AND_WRAP },
         .{ c.WGPUStencilOperation_DecrementWrap, vc.VK_STENCIL_OP_DECREMENT_AND_WRAP },
     };
-    for (ops) |case| try t.expectEqual(@as(?vc.VkStencilOp, case[1]), rp.stencilOp(case[0]));
-    try t.expectEqual(@as(?vc.VkStencilOp, null), rp.stencilOp(0x7777));
+    for (ops) |case| try t.expectEqual(@as(?vc.VkStencilOp, case[1]), vk_pipeline.stencilOp(case[0]));
+    try t.expectEqual(@as(?vc.VkStencilOp, null), vk_pipeline.stencilOp(0x7777));
 }

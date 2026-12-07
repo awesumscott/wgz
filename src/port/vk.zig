@@ -86,7 +86,7 @@ pub fn check(r: c.VkResult) Error!void {
 }
 
 /// Calls the Vulkan function `f` (a dispatch table field, or the function pointer inside one) and maps its `VkResult`. In test
-/// builds the call is where `fault.failVk` strikes (see `faultOp`).
+/// builds the call is where `fault.failDriver` strikes (see `faultOp`).
 pub fn call(f: anytype, args: anytype) Error!void {
     _ = try callCode(f, args);
 }
@@ -94,7 +94,7 @@ pub fn call(f: anytype, args: anytype) Error!void {
 /// As `call`, but returns the success code too, for the calls whose success has shades (`SUBOPTIMAL_KHR` of acquire and present).
 pub fn callCode(f: anytype, args: anytype) Error!c.VkResult {
     const fp = if (@typeInfo(@TypeOf(f)) == .optional) f.? else f;
-    if (comptime faultOp(@TypeOf(f))) |op| if (fault.vkHit(op)) |hit| {
+    if (comptime faultOp(@TypeOf(f))) |op| if (fault.driverHit(op)) |hit| {
         const r = injected(hit, fp, args);
         try check(r);
         return r;
@@ -104,30 +104,30 @@ pub fn callCode(f: anytype, args: anytype) Error!c.VkResult {
     return r;
 }
 
-/// The Vulkan functions `fault.failVk` can fail, by name, and the op each belongs to.
+/// The Vulkan functions `fault.failDriver` can fail, by name, and the op each belongs to.
 const fault_ops = .{
-    .{ "vkAllocateMemory", fault.VkOp.allocate_memory },
-    .{ "vkCreateBuffer", fault.VkOp.create_object },
-    .{ "vkCreateImage", fault.VkOp.create_object },
-    .{ "vkCreateImageView", fault.VkOp.create_object },
-    .{ "vkCreateSampler", fault.VkOp.create_object },
-    .{ "vkCreateShaderModule", fault.VkOp.create_object },
-    .{ "vkCreateDescriptorSetLayout", fault.VkOp.create_object },
-    .{ "vkCreatePipelineLayout", fault.VkOp.create_object },
-    .{ "vkCreateGraphicsPipelines", fault.VkOp.create_object },
-    .{ "vkCreateComputePipelines", fault.VkOp.create_object },
-    .{ "vkCreateDescriptorPool", fault.VkOp.create_object },
-    .{ "vkAllocateDescriptorSets", fault.VkOp.create_object },
-    .{ "vkCreateQueryPool", fault.VkOp.create_object },
-    .{ "vkCreateSwapchainKHR", fault.VkOp.create_object },
-    .{ "vkQueueSubmit2", fault.VkOp.queue_submit },
-    .{ "vkAcquireNextImageKHR", fault.VkOp.acquire },
-    .{ "vkQueuePresentKHR", fault.VkOp.present },
+    .{ "vkAllocateMemory", fault.DriverOp.allocate_memory },
+    .{ "vkCreateBuffer", fault.DriverOp.create_object },
+    .{ "vkCreateImage", fault.DriverOp.create_object },
+    .{ "vkCreateImageView", fault.DriverOp.create_object },
+    .{ "vkCreateSampler", fault.DriverOp.create_object },
+    .{ "vkCreateShaderModule", fault.DriverOp.create_object },
+    .{ "vkCreateDescriptorSetLayout", fault.DriverOp.create_object },
+    .{ "vkCreatePipelineLayout", fault.DriverOp.create_object },
+    .{ "vkCreateGraphicsPipelines", fault.DriverOp.create_object },
+    .{ "vkCreateComputePipelines", fault.DriverOp.create_object },
+    .{ "vkCreateDescriptorPool", fault.DriverOp.create_object },
+    .{ "vkAllocateDescriptorSets", fault.DriverOp.create_object },
+    .{ "vkCreateQueryPool", fault.DriverOp.create_object },
+    .{ "vkCreateSwapchainKHR", fault.DriverOp.create_object },
+    .{ "vkQueueSubmit2", fault.DriverOp.queue_submit },
+    .{ "vkAcquireNextImageKHR", fault.DriverOp.acquire },
+    .{ "vkQueuePresentKHR", fault.DriverOp.present },
 };
 
-/// The `fault.VkOp` a Vulkan function of type `F` (a `PFN_vk*`, or the pointer inside one) belongs to, or null. Each function in
+/// The `fault.DriverOp` a Vulkan function of type `F` (a `PFN_vk*`, or the pointer inside one) belongs to, or null. Each function in
 /// `fault_ops` has a signature of its own (its create-info or handle types differ), so the type names the function.
-fn faultOp(comptime F: type) ?fault.VkOp {
+fn faultOp(comptime F: type) ?fault.DriverOp {
     const Fn = if (@typeInfo(F) == .optional) @typeInfo(F).optional.child else F;
     inline for (fault_ops) |entry| {
         if (@typeInfo(@field(c, "PFN_" ++ entry[0])).optional.child == Fn) return entry[1];
@@ -137,7 +137,7 @@ fn faultOp(comptime F: type) ?fault.VkOp {
 
 /// The result an injected fault gives in place of the call `fp(args)`. A present is still made (a present the engine rejects as
 /// out of date still consumes its wait semaphore), so only its answer changes.
-fn injected(hit: fault.VkFault, fp: anytype, args: anytype) c.VkResult {
+fn injected(hit: fault.DriverFault, fp: anytype, args: anytype) c.VkResult {
     return switch (hit) {
         .allocate_memory => c.VK_ERROR_OUT_OF_DEVICE_MEMORY,
         .create_object => c.VK_ERROR_OUT_OF_HOST_MEMORY,
@@ -500,37 +500,37 @@ const FaultFns = struct {
 };
 
 test "the Vulkan functions fault injection knows are told apart by type" {
-    try std.testing.expectEqual(fault.VkOp.allocate_memory, faultOp(c.PFN_vkAllocateMemory).?);
-    try std.testing.expectEqual(fault.VkOp.create_object, faultOp(c.PFN_vkCreateBuffer).?);
-    try std.testing.expectEqual(fault.VkOp.create_object, faultOp(@typeInfo(c.PFN_vkCreateImageView).optional.child).?);
-    try std.testing.expectEqual(fault.VkOp.queue_submit, faultOp(c.PFN_vkQueueSubmit2).?);
-    try std.testing.expectEqual(fault.VkOp.acquire, faultOp(c.PFN_vkAcquireNextImageKHR).?);
-    try std.testing.expectEqual(fault.VkOp.present, faultOp(c.PFN_vkQueuePresentKHR).?);
+    try std.testing.expectEqual(fault.DriverOp.allocate_memory, faultOp(c.PFN_vkAllocateMemory).?);
+    try std.testing.expectEqual(fault.DriverOp.create_object, faultOp(c.PFN_vkCreateBuffer).?);
+    try std.testing.expectEqual(fault.DriverOp.create_object, faultOp(@typeInfo(c.PFN_vkCreateImageView).optional.child).?);
+    try std.testing.expectEqual(fault.DriverOp.queue_submit, faultOp(c.PFN_vkQueueSubmit2).?);
+    try std.testing.expectEqual(fault.DriverOp.acquire, faultOp(c.PFN_vkAcquireNextImageKHR).?);
+    try std.testing.expectEqual(fault.DriverOp.present, faultOp(c.PFN_vkQueuePresentKHR).?);
     try std.testing.expect(faultOp(c.PFN_vkCreateSemaphore) == null);
     try std.testing.expect(faultOp(c.PFN_vkFlushMappedMemoryRanges) == null);
     try std.testing.expect(faultOp(*const fn (u32) callconv(.c) c.VkResult) == null);
 }
 
-test "an armed failVk fails the matching call once without making it, and other calls do not count" {
+test "an armed failDriver fails the matching call once without making it, and other calls do not count" {
     fault.reset();
     defer fault.reset();
     FaultFns.calls = 0;
     const create: c.PFN_vkCreateBuffer = &FaultFns.createBuffer;
     const acquire: c.PFN_vkAcquireNextImageKHR = &FaultFns.acquire;
-    fault.failVk(.create_object, 1);
+    fault.failDriver(.create_object, 1);
     try call(create, .{ null, null, null, null });
     try call(acquire, .{ null, null, 0, null, null, null });
-    try std.testing.expect(!fault.vkInjected());
+    try std.testing.expect(!fault.driverInjected());
     try std.testing.expectError(error.OutOfHostMemory, call(create, .{ null, null, null, null }));
-    try std.testing.expect(fault.vkInjected());
+    try std.testing.expect(fault.driverInjected());
     try std.testing.expectEqual(@as(u32, 2), FaultFns.calls);
     try call(create, .{ null, null, null, null });
     try std.testing.expectEqual(@as(u32, 3), FaultFns.calls);
-    try std.testing.expectEqual(@as(u64, 3), fault.vkCalls());
+    try std.testing.expectEqual(@as(u64, 3), fault.driverCalls());
 
-    fault.failVk(.{ .acquire = .surface_lost }, 0);
+    fault.failDriver(.{ .acquire = .surface_lost }, 0);
     try std.testing.expectError(error.SurfaceLost, callCode(acquire, .{ null, null, 0, null, null, null }));
-    fault.failVk(.{ .acquire = .out_of_date }, 0);
+    fault.failDriver(.{ .acquire = .out_of_date }, 0);
     try std.testing.expectError(error.OutOfDate, callCode(acquire, .{ null, null, 0, null, null, null }));
     try std.testing.expectEqual(@as(u32, 3), FaultFns.calls);
     fault.reset();
@@ -542,7 +542,7 @@ test "an armed present fault presents, then answers out of date" {
     defer fault.reset();
     FaultFns.calls = 0;
     const present: c.PFN_vkQueuePresentKHR = &FaultFns.present;
-    fault.failVk(.present, 0);
+    fault.failDriver(.present, 0);
     try std.testing.expectError(error.OutOfDate, callCode(present, .{ null, null }));
     try std.testing.expectEqual(@as(u32, 1), FaultFns.calls);
     try std.testing.expectEqual(@as(c.VkResult, c.VK_SUBOPTIMAL_KHR), try callCode(present, .{ null, null }));

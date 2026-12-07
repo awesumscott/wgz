@@ -1,20 +1,19 @@
-//! Query sets (`docs/design/vulkan-backend.md`, slice c5). The port has timestamp query sets only: one is a `VkQueryPool` of
-//! `VK_QUERY_TYPE_TIMESTAMP` queries, written by a render pass's `timestampWrites` and copied out by `resolveQuerySet`. Occlusion
-//! sets are refused with an error that says so (nothing wgz or its consumers use needs them).
+//! Query sets (`docs/design/vulkan-backend.md`, slice c5). The port has timestamp query sets only: one is the backend's set of
+//! timestamp queries (`hal.QuerySet`; a `VkQueryPool` on Vulkan), written by a render pass's `timestampWrites` and copied out by
+//! `resolveQuerySet`. Occlusion sets are refused with an error that says so (nothing wgz or its consumers use needs them).
 //!
 //! `Destroy` marks the set destroyed at once and hands its pool to the device's deferred frees, keyed by the serial of the last
 //! submission that wrote it. A command buffer holds a reference to every set it writes or resolves until its submission retires, so the
 //! last release of a set never frees a pool the GPU is still using.
 const std = @import("std");
 const c = @import("c");
-const vk = @import("vk.zig");
+const hal = @import("hal.zig");
 const object = @import("object.zig");
 const events = @import("events.zig");
 const errors = @import("errors.zig");
 const device_mod = @import("device.zig");
 
 const Allocator = std.mem.Allocator;
-const vc = vk.c;
 const Device = device_mod.Device;
 
 const op_name = "wgpuDeviceCreateQuerySet";
@@ -46,8 +45,8 @@ pub const QuerySet = struct {
     device: *Device,
     /// The number of queries; kept by an invalid set too, as the getter answers it.
     count: u32,
-    /// Null for an invalid or destroyed set.
-    pool: vc.VkQueryPool = null,
+    /// The backend's queries; null for an invalid or destroyed set.
+    hal: ?hal.QuerySet = null,
     /// The serial of the last submission that uses the pool (guarded by the device mutex).
     last_use_serial: u64 = 0,
 
@@ -67,20 +66,20 @@ pub const QuerySet = struct {
             dev.fail(.validation, op_name, "{s}", .{m.text()});
         } else {
             dev.mutex.lock();
-            if (dev.createQueryPoolLocked(desc.count)) |pool| {
-                self.pool = pool;
+            if (dev.createQuerySetLocked(desc.count)) |q| {
+                self.hal = q;
             } else |e| {
                 if (e == error.DeviceLost) dev.loseOnError("creating a query set", e, &lost) else problem = .print("cannot create the query set: {t}", .{e});
             }
             dev.mutex.unlock();
-            if (self.pool == null) self.object.setState(.invalid);
+            if (self.hal == null) self.object.setState(.invalid);
             if (lost) |e| dev.instance().deliver(e, dev.lostMode());
             if (problem) |m| dev.fail(.out_of_memory, op_name, "{s}", .{m.text()});
         }
         return self;
     }
 
-    /// Frees the set once its last reference is gone: nothing uses it any more, so its pool goes at the next retire.
+    /// Frees the set once its last reference is gone: nothing uses it any more, so its queries go at the next retire.
     pub fn destroy(self: *QuerySet) void {
         const dev = self.device;
         dev.mutex.lock();
@@ -91,14 +90,14 @@ pub const QuerySet = struct {
         object.release(dev);
     }
 
-    /// Gives the pool to the device's deferred frees. Caller holds the mutex.
+    /// Gives the queries to the device's deferred frees. Caller holds the mutex.
     fn releasePoolLocked(self: *QuerySet) void {
-        if (self.pool == null) return;
-        self.device.freeQueryPoolLocked(self.pool, self.last_use_serial);
-        self.pool = null;
+        const q = self.hal orelse return;
+        self.device.freeQuerySetLocked(q, self.last_use_serial);
+        self.hal = null;
     }
 
-    /// `wgpuQuerySetDestroy`: the set is unusable from now on and its pool is freed once the GPU is done with it.
+    /// `wgpuQuerySetDestroy`: the set is unusable from now on and its queries are freed once the GPU is done with them.
     pub fn destroyNow(self: *QuerySet) void {
         if (self.object.state() == .invalid) return;
         const dev = self.device;

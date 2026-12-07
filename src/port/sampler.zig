@@ -1,71 +1,58 @@
 //! Samplers (`docs/design/vulkan-backend.md`, slice c4's list; made in c2 because the creation sweep of `fault_tests.zig` makes one).
-//! A sampler is a `VkSampler` of the descriptor's address modes, filters, lod clamps and comparison; anisotropy is clamped to what the
-//! device offers, which is 1 without the `samplerAnisotropy` feature. A bind group binds it (`bind_group.zig`); the sampler records
+//! A sampler is the backend's (`hal.Sampler`) of the descriptor's address modes, filters, lod clamps and comparison; anisotropy is
+//! clamped to what the device offers, which for Vulkan is 1 without the `samplerAnisotropy` feature. A bind group binds it (`bind_group.zig`); the sampler records
 //! whether it compares and whether it filters, which the layout entry it meets is checked against.
 const std = @import("std");
 const c = @import("c");
-const vk = @import("vk.zig");
+const hal = @import("hal.zig");
 const object = @import("object.zig");
 const events = @import("events.zig");
 const errors = @import("errors.zig");
 const device_mod = @import("device.zig");
 
 const Allocator = std.mem.Allocator;
-const vc = vk.c;
 const Device = device_mod.Device;
 
 const op_name = "wgpuDeviceCreateSampler";
 
-/// The Vulkan address mode of `m` (`Undefined` is clamp to edge), or null for a value that names none.
-pub fn addressMode(m: c.WGPUAddressMode) ?vc.VkSamplerAddressMode {
+/// Whether `m` names an address mode (`Undefined` is clamp to edge).
+pub fn knownAddressMode(m: c.WGPUAddressMode) bool {
     return switch (m) {
-        c.WGPUAddressMode_Undefined, c.WGPUAddressMode_ClampToEdge => vc.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-        c.WGPUAddressMode_Repeat => vc.VK_SAMPLER_ADDRESS_MODE_REPEAT,
-        c.WGPUAddressMode_MirrorRepeat => vc.VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT,
-        else => null,
+        c.WGPUAddressMode_Undefined, c.WGPUAddressMode_ClampToEdge, c.WGPUAddressMode_Repeat, c.WGPUAddressMode_MirrorRepeat => true,
+        else => false,
     };
 }
 
-/// The Vulkan filter of `f` (`Undefined` is nearest), or null for a value that names none.
-pub fn filter(f: c.WGPUFilterMode) ?vc.VkFilter {
+/// Whether `f` names a filter (`Undefined` is nearest).
+pub fn knownFilter(f: c.WGPUFilterMode) bool {
     return switch (f) {
-        c.WGPUFilterMode_Undefined, c.WGPUFilterMode_Nearest => vc.VK_FILTER_NEAREST,
-        c.WGPUFilterMode_Linear => vc.VK_FILTER_LINEAR,
-        else => null,
+        c.WGPUFilterMode_Undefined, c.WGPUFilterMode_Nearest, c.WGPUFilterMode_Linear => true,
+        else => false,
     };
 }
 
-/// The Vulkan mipmap mode of `f` (`Undefined` is nearest), or null for a value that names none.
-pub fn mipmapMode(f: c.WGPUMipmapFilterMode) ?vc.VkSamplerMipmapMode {
+/// Whether `f` names a mipmap filter (`Undefined` is nearest).
+pub fn knownMipmapFilter(f: c.WGPUMipmapFilterMode) bool {
     return switch (f) {
-        c.WGPUMipmapFilterMode_Undefined, c.WGPUMipmapFilterMode_Nearest => vc.VK_SAMPLER_MIPMAP_MODE_NEAREST,
-        c.WGPUMipmapFilterMode_Linear => vc.VK_SAMPLER_MIPMAP_MODE_LINEAR,
-        else => null,
+        c.WGPUMipmapFilterMode_Undefined, c.WGPUMipmapFilterMode_Nearest, c.WGPUMipmapFilterMode_Linear => true,
+        else => false,
     };
 }
 
-/// The Vulkan compare operation of `f`, or null for a value that names none (`Undefined` means no comparison, which the caller
-/// tests first).
-pub fn compareOp(f: c.WGPUCompareFunction) ?vc.VkCompareOp {
+/// Whether `f` names a compare function (`Undefined` names none).
+pub fn knownCompare(f: c.WGPUCompareFunction) bool {
     return switch (f) {
-        c.WGPUCompareFunction_Never => vc.VK_COMPARE_OP_NEVER,
-        c.WGPUCompareFunction_Less => vc.VK_COMPARE_OP_LESS,
-        c.WGPUCompareFunction_Equal => vc.VK_COMPARE_OP_EQUAL,
-        c.WGPUCompareFunction_LessEqual => vc.VK_COMPARE_OP_LESS_OR_EQUAL,
-        c.WGPUCompareFunction_Greater => vc.VK_COMPARE_OP_GREATER,
-        c.WGPUCompareFunction_NotEqual => vc.VK_COMPARE_OP_NOT_EQUAL,
-        c.WGPUCompareFunction_GreaterEqual => vc.VK_COMPARE_OP_GREATER_OR_EQUAL,
-        c.WGPUCompareFunction_Always => vc.VK_COMPARE_OP_ALWAYS,
-        else => null,
+        c.WGPUCompareFunction_Never, c.WGPUCompareFunction_Less, c.WGPUCompareFunction_Equal, c.WGPUCompareFunction_LessEqual, c.WGPUCompareFunction_Greater, c.WGPUCompareFunction_NotEqual, c.WGPUCompareFunction_GreaterEqual, c.WGPUCompareFunction_Always => true,
+        else => false,
     };
 }
 
 /// Why `d` is no sampler, or null: values that name nothing always, the WebGPU rules in validating builds.
 pub fn descriptorProblem(d: *const c.WGPUSamplerDescriptor) ?events.Message {
-    if (addressMode(d.addressModeU) == null or addressMode(d.addressModeV) == null or addressMode(d.addressModeW) == null) return .init("an address mode names no mode");
-    if (filter(d.magFilter) == null or filter(d.minFilter) == null) return .init("a filter names no mode");
-    if (mipmapMode(d.mipmapFilter) == null) return .init("the mipmap filter names no mode");
-    if (d.compare != c.WGPUCompareFunction_Undefined and compareOp(d.compare) == null) return .print("the compare function {d} names no function", .{d.compare});
+    if (!knownAddressMode(d.addressModeU) or !knownAddressMode(d.addressModeV) or !knownAddressMode(d.addressModeW)) return .init("an address mode names no mode");
+    if (!knownFilter(d.magFilter) or !knownFilter(d.minFilter)) return .init("a filter names no mode");
+    if (!knownMipmapFilter(d.mipmapFilter)) return .init("the mipmap filter names no mode");
+    if (d.compare != c.WGPUCompareFunction_Undefined and !knownCompare(d.compare)) return .print("the compare function {d} names no function", .{d.compare});
     if (!errors.validation) return null;
     // Written so that a NaN fails.
     if (!(d.lodMinClamp >= 0)) return .print("the lod minimum {d} is not a number from 0 up", .{d.lodMinClamp});
@@ -77,18 +64,12 @@ pub fn descriptorProblem(d: *const c.WGPUSamplerDescriptor) ?events.Message {
     return null;
 }
 
-/// The anisotropy a device gives a sampler that asks for `asked`: 1 (off) without the feature, else at most what it supports.
-pub fn anisotropy(asked: u16, enabled: bool, device_max: f32) f32 {
-    if (!enabled) return 1;
-    return @min(@as(f32, @floatFromInt(asked)), @max(device_max, 1));
-}
-
 /// A sampler.
 pub const Sampler = struct {
     object: object.Object,
     device: *Device,
-    /// Null for an invalid sampler.
-    handle: vc.VkSampler = null,
+    /// The backend's sampler; null for an invalid one.
+    hal: ?hal.Sampler = null,
     /// Whether it compares (`compare` was set), and whether any of its filters is linear (what a `non-filtering` binding forbids).
     comparison: bool = false,
     filtering: bool = false,
@@ -114,24 +95,7 @@ pub const Sampler = struct {
             dev.fail(.validation, op_name, "{s}", .{m.text()});
             return error.Invalid;
         }
-        const wanted = anisotropy(d.maxAnisotropy, dev.adapter.desc.features.sampler_anisotropy, dev.adapter.desc.limits.maxSamplerAnisotropy);
-        const info: vc.VkSamplerCreateInfo = .{
-            .sType = vc.VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
-            .magFilter = filter(d.magFilter).?,
-            .minFilter = filter(d.minFilter).?,
-            .mipmapMode = mipmapMode(d.mipmapFilter).?,
-            .addressModeU = addressMode(d.addressModeU).?,
-            .addressModeV = addressMode(d.addressModeV).?,
-            .addressModeW = addressMode(d.addressModeW).?,
-            .anisotropyEnable = @intFromBool(wanted > 1),
-            .maxAnisotropy = wanted,
-            .compareEnable = @intFromBool(d.compare != c.WGPUCompareFunction_Undefined),
-            .compareOp = if (d.compare == c.WGPUCompareFunction_Undefined) vc.VK_COMPARE_OP_ALWAYS else compareOp(d.compare).?,
-            .minLod = d.lodMinClamp,
-            .maxLod = d.lodMaxClamp,
-            .borderColor = vc.VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK,
-        };
-        vk.call(dev.fns.vkCreateSampler, .{ dev.handle, &info, null, &self.handle }) catch |e| {
+        self.hal = dev.hal.createSampler(d) catch |e| {
             dev.failCreation(op_name, "sampler", e);
             return e;
         };
@@ -142,7 +106,7 @@ pub const Sampler = struct {
     /// Frees the sampler.
     pub fn destroy(self: *Sampler) void {
         const dev = self.device;
-        if (self.handle != null) dev.fns.vkDestroySampler.?(dev.handle, self.handle, null);
+        if (self.hal) |s| dev.hal.destroySampler(s);
         self.object.poison();
         dev.gpa().destroy(self);
         object.release(dev);
@@ -157,31 +121,6 @@ pub const Sampler = struct {
 // ---------------------------------------------------------------- tests
 
 const testing = std.testing;
-
-test "address modes, filters and compare functions map to Vulkan's, with the Undefined defaults" {
-    try testing.expectEqual(@as(?vc.VkSamplerAddressMode, vc.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE), addressMode(c.WGPUAddressMode_Undefined));
-    try testing.expectEqual(@as(?vc.VkSamplerAddressMode, vc.VK_SAMPLER_ADDRESS_MODE_REPEAT), addressMode(c.WGPUAddressMode_Repeat));
-    try testing.expectEqual(@as(?vc.VkSamplerAddressMode, vc.VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT), addressMode(c.WGPUAddressMode_MirrorRepeat));
-    try testing.expect(addressMode(0x77) == null);
-    try testing.expectEqual(@as(?vc.VkFilter, vc.VK_FILTER_NEAREST), filter(c.WGPUFilterMode_Undefined));
-    try testing.expectEqual(@as(?vc.VkFilter, vc.VK_FILTER_LINEAR), filter(c.WGPUFilterMode_Linear));
-    try testing.expect(filter(0x77) == null);
-    try testing.expectEqual(@as(?vc.VkSamplerMipmapMode, vc.VK_SAMPLER_MIPMAP_MODE_LINEAR), mipmapMode(c.WGPUMipmapFilterMode_Linear));
-    try testing.expectEqual(@as(?vc.VkSamplerMipmapMode, vc.VK_SAMPLER_MIPMAP_MODE_NEAREST), mipmapMode(c.WGPUMipmapFilterMode_Undefined));
-    try testing.expect(mipmapMode(0x77) == null);
-    try testing.expectEqual(@as(?vc.VkCompareOp, vc.VK_COMPARE_OP_GREATER_OR_EQUAL), compareOp(c.WGPUCompareFunction_GreaterEqual));
-    try testing.expectEqual(@as(?vc.VkCompareOp, vc.VK_COMPARE_OP_NEVER), compareOp(c.WGPUCompareFunction_Never));
-    const all = [_]struct { c.WGPUCompareFunction, vc.VkCompareOp }{
-        .{ c.WGPUCompareFunction_Less, vc.VK_COMPARE_OP_LESS },
-        .{ c.WGPUCompareFunction_Equal, vc.VK_COMPARE_OP_EQUAL },
-        .{ c.WGPUCompareFunction_LessEqual, vc.VK_COMPARE_OP_LESS_OR_EQUAL },
-        .{ c.WGPUCompareFunction_Greater, vc.VK_COMPARE_OP_GREATER },
-        .{ c.WGPUCompareFunction_NotEqual, vc.VK_COMPARE_OP_NOT_EQUAL },
-        .{ c.WGPUCompareFunction_Always, vc.VK_COMPARE_OP_ALWAYS },
-    };
-    for (all) |e| try testing.expectEqual(@as(?vc.VkCompareOp, e[1]), compareOp(e[0]));
-    try testing.expect(compareOp(c.WGPUCompareFunction_Undefined) == null);
-}
 
 fn plain() c.WGPUSamplerDescriptor {
     return .{ .lodMaxClamp = 32, .maxAnisotropy = 1 };
@@ -224,10 +163,9 @@ test "descriptor rules: names, lod range, anisotropy needs linear filters" {
     try testing.expect(descriptorProblem(&d) == null);
 }
 
-test "anisotropy is off without the feature and capped by the device" {
-    try testing.expectEqual(@as(f32, 1), anisotropy(16, false, 16));
-    try testing.expectEqual(@as(f32, 8), anisotropy(16, true, 8));
-    try testing.expectEqual(@as(f32, 4), anisotropy(4, true, 16));
-    try testing.expectEqual(@as(f32, 1), anisotropy(1, true, 16));
-    try testing.expectEqual(@as(f32, 1), anisotropy(16, true, 0));
+test "the names a descriptor may give are the modes, filters and functions webgpu.h has" {
+    try testing.expect(knownAddressMode(c.WGPUAddressMode_Undefined) and knownAddressMode(c.WGPUAddressMode_MirrorRepeat) and !knownAddressMode(0x77));
+    try testing.expect(knownFilter(c.WGPUFilterMode_Undefined) and knownFilter(c.WGPUFilterMode_Linear) and !knownFilter(0x77));
+    try testing.expect(knownMipmapFilter(c.WGPUMipmapFilterMode_Undefined) and knownMipmapFilter(c.WGPUMipmapFilterMode_Linear) and !knownMipmapFilter(0x77));
+    try testing.expect(knownCompare(c.WGPUCompareFunction_Never) and knownCompare(c.WGPUCompareFunction_Always) and !knownCompare(c.WGPUCompareFunction_Undefined) and !knownCompare(0x77));
 }

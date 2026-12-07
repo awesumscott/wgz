@@ -1245,7 +1245,7 @@ test "a pipeline, group and buffer released while their dispatch is still runnin
 // ---------------------------------------------------------------- failures
 
 /// Everything slice b does, once; every call may fail and nothing may leak or crash.
-fn scenario(parent: std.mem.Allocator, cfg: fake.Config) !void {
+pub fn scenario(parent: std.mem.Allocator, cfg: fake.Config) !void {
     var config = cfg;
     config.devices = &.{bt.discrete()};
     fake.reset(config);
@@ -1351,7 +1351,7 @@ test "once the host is out of memory for good, the compute paths still end clean
     try t.expect(k > 20);
 }
 
-test "a failVk creation fault makes each object of the slice invalid with an out-of-memory error, and the next one works" {
+test "a failDriver creation fault makes each object of the slice invalid with an out-of-memory error, and the next one works" {
     fault.reset();
     defer fault.reset();
     var rig: Rig = undefined;
@@ -1365,7 +1365,7 @@ test "a failVk creation fault makes each object of the slice invalid with an out
             const pl = if (what == .compute_pipeline) plOf(&rig, &.{bgl}) else null;
             fault.reset();
             const before = rig.errorCount();
-            if (armed) fault.failVk(.create_object, 0);
+            if (armed) fault.failDriver(.create_object, 0);
             switch (what) {
                 .shader_module => port.wgpuShaderModuleRelease(roundTripModule(&rig)),
                 .bind_group_layout => port.wgpuBindGroupLayoutRelease(bglOf(&rig, &.{bglEntry(0, compute, c.WGPUBufferBindingType_Uniform)})),
@@ -1373,7 +1373,7 @@ test "a failVk creation fault makes each object of the slice invalid with an out
                 .bind_group => port.wgpuBindGroupRelease(groupOf(&rig, bgl, &.{bufEntry(0, buf, 0, whole)})),
                 .compute_pipeline => port.wgpuComputePipelineRelease(pipelineOf(&rig, mod, pl, "main")),
             }
-            try t.expectEqual(armed, fault.vkInjected());
+            try t.expectEqual(armed, fault.driverInjected());
             try t.expectEqual(before + @intFromBool(armed), rig.errorCount());
             if (pl) |l| port.wgpuPipelineLayoutRelease(l);
         }
@@ -1382,9 +1382,9 @@ test "a failVk creation fault makes each object of the slice invalid with an out
     for (0..3) |n| {
         fault.reset();
         const before = rig.errorCount();
-        fault.failVk(.create_object, n);
+        fault.failDriver(.create_object, n);
         port.wgpuComputePipelineRelease(pipelineOf(&rig, mod, null, "main"));
-        try t.expect(fault.vkInjected());
+        try t.expect(fault.driverInjected());
         try t.expectEqual(before + 1, rig.errorCount());
     }
     port.wgpuBufferRelease(buf);
@@ -1399,7 +1399,7 @@ test "a lost device makes the compute objects invalid without a word, and its su
     const r = Round.init(&rig);
     fault.reset();
     defer fault.reset();
-    fault.failVk(.queue_submit, 0);
+    fault.failDriver(.queue_submit, 0);
     dispatchOnce(&rig, r, 1);
     try t.expect(rig.device.isLost());
     const errors = rig.errorCount();

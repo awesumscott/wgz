@@ -29,7 +29,7 @@ const undefined_u32 = tt.undefined_u32;
 // ---------------------------------------------------------------- sweeps
 
 /// Everything slice c1 does with textures, once; every call may fail and nothing may leak or crash.
-fn scenario(parent: std.mem.Allocator, cfg: fake.Config) !void {
+pub fn scenario(parent: std.mem.Allocator, cfg: fake.Config) !void {
     var config = cfg;
     config.devices = &.{bt.discrete()};
     fake.reset(config);

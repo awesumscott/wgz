@@ -1,36 +1,28 @@
 //! Textures and views: creation with zero-init, `Destroy`, the getters, view resolution, and the pure rules for texture copies (the
 //! layout of buffer data, copy ranges, which aspects can be copied).
 //!
-//! A texture is tracked whole (`state.TextureState`: the state of its last scope, the last write, the reads since). Its image comes from the device's
-//! sub-allocator in device-local memory and is zero-initialised at creation by a clear in the pending writes. `Destroy` marks it
-//! destroyed at once and hands the image to the device's deferred frees, which wait for its last use. A view holds its texture, so
-//! an image view never outlives the image object the user can still reach; command buffers hold the views they use.
+//! A texture is tracked whole (`state.TextureState`: the state of its last scope, the last write, the reads since). Its image is the
+//! backend's (`hal.Texture`), in device-local memory; its subresources start uninitialised and are zero-filled at their first use
+//! (`init_bits`). `Destroy` marks it destroyed at once and hands the image to the device's deferred frees, which wait for its last
+//! use. A view holds its texture, so a backend view never outlives the image the user can still reach; command buffers hold the
+//! views they use.
 const std = @import("std");
 const c = @import("c");
-const vk = @import("vk.zig");
 const object = @import("object.zig");
 const events = @import("events.zig");
 const errors = @import("errors.zig");
-const alloc = @import("alloc.zig");
+const hal = @import("hal.zig");
 const format = @import("format.zig");
-const vk_format = @import("vulkan/format.zig");
 const state_mod = @import("state.zig");
 const adapter_mod = @import("adapter.zig");
 const device_mod = @import("device.zig");
 const surface_mod = @import("surface.zig");
 
 const Allocator = std.mem.Allocator;
-const vc = vk.c;
 const Device = device_mod.Device;
 
 /// The undefined values of `webgpu.h`.
 pub const undefined_u32: u32 = std.math.maxInt(u32);
-
-/// A Vulkan image and the memory it is bound to.
-pub const ImageMemory = struct {
-    image: vc.VkImage,
-    allocation: alloc.Allocation,
-};
 
 // ---------------------------------------------------------------- descriptor rules
 
@@ -239,57 +231,6 @@ pub fn resolveView(buf: []u8, tex: Info, d: *const c.WGPUTextureViewDescriptor) 
     return .{ .ok = resolved };
 }
 
-/// The Vulkan view type of a resolved dimension.
-pub fn vkViewType(dimension: c.WGPUTextureViewDimension) vc.VkImageViewType {
-    return switch (dimension) {
-        c.WGPUTextureViewDimension_1D => vc.VK_IMAGE_VIEW_TYPE_1D,
-        c.WGPUTextureViewDimension_2DArray => vc.VK_IMAGE_VIEW_TYPE_2D_ARRAY,
-        c.WGPUTextureViewDimension_Cube => vc.VK_IMAGE_VIEW_TYPE_CUBE,
-        c.WGPUTextureViewDimension_CubeArray => vc.VK_IMAGE_VIEW_TYPE_CUBE_ARRAY,
-        c.WGPUTextureViewDimension_3D => vc.VK_IMAGE_VIEW_TYPE_3D,
-        else => vc.VK_IMAGE_VIEW_TYPE_2D,
-    };
-}
-
-/// The layout sampled bindings of a texture of `usage` use (`vulkan/sync.zig`, `scopeLayout`): `GENERAL` when the texture can be
-/// an attachment or a storage binding as well, so that a scope mixing those uses and its descriptors agree on one layout.
-pub fn sampledLayout(usage: u64) vc.VkImageLayout {
-    return if (usage & (usage_attachment | usage_storage) != 0) vc.VK_IMAGE_LAYOUT_GENERAL else vc.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-}
-
-/// The Vulkan image usage for a WebGPU usage on `r`. Every image can be a transfer destination, for zero-init.
-pub fn vkUsage(usage: u64, r: format.Resolved) vc.VkImageUsageFlags {
-    var f: vc.VkImageUsageFlags = vc.VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    if (usage & usage_copy_src != 0) f |= vc.VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-    if (usage & usage_binding != 0) f |= vc.VK_IMAGE_USAGE_SAMPLED_BIT;
-    if (usage & usage_storage != 0) f |= vc.VK_IMAGE_USAGE_STORAGE_BIT;
-    if (usage & usage_attachment != 0) f |= if (r.spec.isDepthStencil()) vc.VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT else vc.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-    return f;
-}
-
-/// The `VkImageCreateInfo` for a texture of `info` made of `r`.
-pub fn imageInfo(info: Info, r: format.Resolved) vc.VkImageCreateInfo {
-    const is_3d = info.dimension == c.WGPUTextureDimension_3D;
-    return .{
-        .sType = vc.VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-        .flags = if (info.dimension == c.WGPUTextureDimension_2D and info.depth_or_layers >= 6 and info.width == info.height) vc.VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT else 0, // a multisampled texture has one layer
-        .imageType = switch (info.dimension) {
-            c.WGPUTextureDimension_1D => vc.VK_IMAGE_TYPE_1D,
-            c.WGPUTextureDimension_3D => vc.VK_IMAGE_TYPE_3D,
-            else => vc.VK_IMAGE_TYPE_2D,
-        },
-        .format = vk_format.vkFormat(r),
-        .extent = .{ .width = info.width, .height = info.height, .depth = if (is_3d) info.depth_or_layers else 1 },
-        .mipLevels = info.mip_levels,
-        .arrayLayers = info.layers(),
-        .samples = if (info.sample_count == 4) vc.VK_SAMPLE_COUNT_4_BIT else vc.VK_SAMPLE_COUNT_1_BIT,
-        .tiling = vc.VK_IMAGE_TILING_OPTIMAL,
-        .usage = vkUsage(info.usage, r),
-        .sharingMode = vc.VK_SHARING_MODE_EXCLUSIVE,
-        .initialLayout = vc.VK_IMAGE_LAYOUT_UNDEFINED,
-    };
-}
-
 // ---------------------------------------------------------------- copy rules
 
 /// A `WGPUOrigin3D`/`WGPUExtent3D` triple.
@@ -342,7 +283,7 @@ pub fn requiredBytes(layout: DataLayout, texel: u32, extent: Triple) u64 {
 }
 
 /// Why a copy of `extent` at `region` does not fit mip `region.mip` of a texture of `info`, or null. Always checked: the numbers
-/// become Vulkan offsets and extents.
+/// become the backend's offsets and extents.
 pub fn rangeProblem(buf: []u8, info: Info, region: TexelRegion, extent: Triple) ?[]const u8 {
     if (region.mip >= info.mip_levels) return std.fmt.bufPrint(buf, "mip level {d} is not one of the texture's {d}", .{ region.mip, info.mip_levels }) catch "the mip level is out of range";
     const w = info.mipWidth(region.mip);
@@ -361,20 +302,6 @@ pub fn overlaps(three_d: bool, a: TexelRegion, a_extent: Triple, b: TexelRegion,
     if (a.mip != b.mip) return false;
     if (three_d) return true;
     return a.origin.z < b.origin.z + b_extent.z and b.origin.z < a.origin.z + a_extent.z;
-}
-
-/// The Vulkan region of a copy between a buffer and a texture. `row_texels` and `image_rows` are the buffer's `bytesPerRow`
-/// expressed in texels and its `rowsPerImage` (zero meaning tightly packed).
-pub fn bufferImageRegion(info: Info, r: format.Resolved, region: TexelRegion, extent: Triple, offset: u64, row_texels: u32, image_rows: u32) vc.VkBufferImageCopy {
-    const is_3d = info.dimension == c.WGPUTextureDimension_3D;
-    return .{
-        .bufferOffset = offset,
-        .bufferRowLength = row_texels,
-        .bufferImageHeight = image_rows,
-        .imageSubresource = .{ .aspectMask = vk_format.aspectMask(r, region.aspect), .mipLevel = region.mip, .baseArrayLayer = if (is_3d) 0 else region.origin.z, .layerCount = if (is_3d) 1 else extent.z },
-        .imageOffset = .{ .x = @intCast(region.origin.x), .y = @intCast(region.origin.y), .z = if (is_3d) @intCast(region.origin.z) else 0 },
-        .imageExtent = .{ .width = extent.x, .height = extent.y, .depth = if (is_3d) extent.z else 1 },
-    };
 }
 
 /// The subresources a copy of `extent` at `region` touches, in the form `Texture` tracks initialisation in: the layers it spans
@@ -404,8 +331,8 @@ pub const Texture = struct {
     resolved: ?format.Resolved = null,
 
     // Guarded by `device.mutex`.
-    image: vc.VkImage = null,
-    allocation: ?alloc.Allocation = null,
+    /// The backend's image: null on an invalid texture and once destroyed; a swapchain's image on a surface texture.
+    hal: ?hal.Texture = null,
     tracker: state_mod.TextureState = .{},
     /// The serial of the last submission (or pending write) that uses the texture.
     last_use_serial: u64 = 0,
@@ -416,7 +343,7 @@ pub const Texture = struct {
     init_bits: []u64 = &.{},
     /// Bits per (mip, layer): 2 for a format with both depth and stencil, else 1.
     aspect_count: u8 = 1,
-    /// Set on a surface texture, whose `image` belongs to a swapchain (the texture holds a reference to it).
+    /// Set on a surface texture, whose image belongs to a swapchain (the texture holds a reference to it).
     swap: ?Presentable = null,
 
     pub const kind: object.Kind = .texture;
@@ -522,12 +449,6 @@ pub const Texture = struct {
         return n;
     }
 
-    /// The Vulkan aspect mask of the aspect index of a run.
-    pub fn runAspectMask(self: *const Texture, aspect_index: u8) vc.VkImageAspectFlags {
-        if (self.aspect_count == 1) return self.imageAspects();
-        return if (aspect_index == 0) vc.VK_IMAGE_ASPECT_DEPTH_BIT else vc.VK_IMAGE_ASPECT_STENCIL_BIT;
-    }
-
     /// A texture for `desc`: valid, or invalid (with the descriptor's size and format) after reporting why. Only failing to allocate
     /// the struct itself fails.
     pub fn create(dev: *Device, desc: *const c.WGPUTextureDescriptor) Allocator.Error!*Texture {
@@ -561,7 +482,7 @@ pub const Texture = struct {
     }
 
     /// A texture for a swapchain image of `info`, made before the image is acquired so that acquiring cannot fail for want of
-    /// memory. It owns no image yet: `Surface.acquire` fills in `image` and `swap`. Its subresource starts uninitialised, like every
+    /// memory. It owns no image yet: `Surface.acquire` fills in `hal` and `swap`. Its subresource starts uninitialised, like every
     /// texture's: the contents of an acquired image are undefined, so a load becomes a clear to zero.
     pub fn createPresentable(dev: *Device, info: Info, resolved: format.Resolved) Allocator.Error!*Texture {
         const self = try dev.gpa().create(Texture);
@@ -584,9 +505,9 @@ pub const Texture = struct {
         self.device.noteSurfaceWaitLocked(s.slot);
     }
 
-    /// Creates the image and binds its memory. The contents are not cleared: every subresource starts uninitialised (see
-    /// `init_bits`). Caller holds the device mutex; on failure nothing is left behind.
-    fn allocateLocked(self: *Texture) (vk.Error || error{OutOfMemory})!void {
+    /// Creates the backend's image. The contents are not cleared: every subresource starts uninitialised (see `init_bits`).
+    /// Caller holds the device mutex; on failure nothing is left behind.
+    fn allocateLocked(self: *Texture) (hal.Error || error{OutOfMemory})!void {
         const dev = self.device;
         const r = self.resolved.?;
         const aspects: u8 = if (r.spec.aspects.depth and r.spec.aspects.stencil) 2 else 1;
@@ -594,11 +515,10 @@ pub const Texture = struct {
         const words = try dev.gpa().alloc(u64, (bits + 63) / 64);
         errdefer dev.gpa().free(words);
         @memset(words, 0);
-        const mem = try dev.createImageLocked(&imageInfo(self.info, r));
+        const image = try dev.createTextureLocked(self.info, r);
         self.init_bits = words;
         self.aspect_count = aspects;
-        self.image = mem.image;
-        self.allocation = mem.allocation;
+        self.hal = image;
     }
 
     /// Frees the texture once its last reference is gone: nothing uses it any more, so its image goes at the next retire.
@@ -615,13 +535,12 @@ pub const Texture = struct {
         object.release(dev);
     }
 
-    /// Gives the image and its memory to the device's deferred frees. Caller holds the mutex.
+    /// Gives the image the device made to its deferred frees (a swapchain's image stays its swapchain's). Caller holds the mutex.
     fn releaseResourcesLocked(self: *Texture) void {
-        if (self.allocation) |a| {
-            self.device.freeImageLocked(.{ .image = self.image, .allocation = a }, self.last_use_serial);
-            self.image = null;
-            self.allocation = null;
-        }
+        const image = self.hal orelse return;
+        if (!image.owned()) return;
+        self.device.freeTextureLocked(image, self.last_use_serial);
+        self.hal = null;
     }
 
     /// `wgpuTextureDestroy`: the texture is unusable from now on and its image is freed once the GPU is done with it.
@@ -644,11 +563,6 @@ pub const Texture = struct {
         };
     }
 
-    /// The Vulkan aspects of the image (valid textures only).
-    pub fn imageAspects(self: *const Texture) vc.VkImageAspectFlags {
-        return vk_format.imageAspects(self.resolved.?);
-    }
-
     /// `wgpuTextureCreateView`: a view for `desc` (null means the defaults), valid or invalid after reporting why.
     pub fn createView(self: *Texture, desc: ?*const c.WGPUTextureViewDescriptor) Allocator.Error!*TextureView {
         return TextureView.create(self, desc);
@@ -660,8 +574,8 @@ pub const TextureView = struct {
     object: object.Object,
     texture: *Texture,
     info: ViewInfo,
-    /// Set once at creation, null on an invalid view.
-    handle: vc.VkImageView = null,
+    /// The backend's view: set once at creation, null on an invalid view.
+    hal: ?hal.TextureView = null,
 
     pub const kind: object.Kind = .texture_view;
 
@@ -710,33 +624,20 @@ pub const TextureView = struct {
         return .{ .format = tex.info.format, .dimension = c.WGPUTextureViewDimension_2D, .base_mip = 0, .mip_count = 1, .base_layer = 0, .layer_count = 1, .aspect = .all, .usage = 0 };
     }
 
-    /// Makes the Vulkan view. Caller holds the device mutex, which is what `Destroy` takes to free the image: a texture destroyed
-    /// by now (before the call or while it was starting) gets a valid view with no Vulkan view, which `submit` refuses to use.
-    fn makeLocked(self: *TextureView) vk.Error!void {
+    /// Makes the backend's view. Caller holds the device mutex, which is what `Destroy` takes to free the image: a texture
+    /// destroyed by now (before the call or while it was starting) gets a valid view with no backend view, which `submit` refuses
+    /// to use.
+    fn makeLocked(self: *TextureView) hal.Error!void {
         const tex = self.texture;
         if (tex.object.state() == .destroyed) return;
-        const r = tex.resolved.?;
-        const info: vc.VkImageViewCreateInfo = .{
-            .sType = vc.VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-            .image = tex.image,
-            .viewType = vkViewType(self.info.dimension),
-            .format = vk_format.vkFormat(r),
-            .subresourceRange = .{
-                .aspectMask = vk_format.aspectMask(r, self.info.aspect),
-                .baseMipLevel = self.info.base_mip,
-                .levelCount = self.info.mip_count,
-                .baseArrayLayer = self.info.base_layer,
-                .layerCount = self.info.layer_count,
-            },
-        };
-        self.handle = try tex.device.createViewLocked(&info);
+        self.hal = try tex.device.createViewLocked(&tex.hal.?, self.info, tex.resolved.?);
     }
 
     /// Frees the view when its last reference is gone, which no submission holds any more.
     pub fn destroy(self: *TextureView) void {
         const tex = self.texture;
         const dev = tex.device;
-        if (self.handle != null) dev.fns.vkDestroyImageView.?(dev.handle, self.handle, null);
+        if (self.hal) |v| dev.hal.destroyView(v);
         self.object.poison();
         dev.gpa().destroy(self);
         object.release(tex);
@@ -769,12 +670,6 @@ fn info2d(w: u32, h: u32, layers: u32, mips: u32, usage: u64) Info {
 
 fn capsOf(l: *const adapter_mod.Limits, p: *const format.Formats, features: adapter_mod.FeatureSet) Capabilities {
     return .{ .limits = l, .features = features, .formats = p };
-}
-
-test "sampled bindings use GENERAL on textures that can be attachments or storage, the read-only layout otherwise" {
-    try t.expectEqual(@as(vc.VkImageLayout, vc.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL), sampledLayout(usage_binding | usage_copy_dst | usage_copy_src));
-    try t.expectEqual(@as(vc.VkImageLayout, vc.VK_IMAGE_LAYOUT_GENERAL), sampledLayout(usage_binding | usage_attachment));
-    try t.expectEqual(@as(vc.VkImageLayout, vc.VK_IMAGE_LAYOUT_GENERAL), sampledLayout(usage_binding | usage_storage));
 }
 
 test "mip counts: dimensions halve down to one and the chain is as long as the largest side allows" {
@@ -1136,39 +1031,6 @@ test "a view's ranges, aspect and dimension are checked against its texture" {
     try t.expectEqual(@as(u32, 6), resolveView(&buf, info2d(8, 8, 6, 1, usage), &cube_ok).ok.layer_count);
 }
 
-test "view types, image usage and image create info" {
-    try t.expectEqual(@as(vc.VkImageViewType, vc.VK_IMAGE_VIEW_TYPE_1D), vkViewType(c.WGPUTextureViewDimension_1D));
-    try t.expectEqual(@as(vc.VkImageViewType, vc.VK_IMAGE_VIEW_TYPE_2D), vkViewType(c.WGPUTextureViewDimension_2D));
-    try t.expectEqual(@as(vc.VkImageViewType, vc.VK_IMAGE_VIEW_TYPE_2D_ARRAY), vkViewType(c.WGPUTextureViewDimension_2DArray));
-    try t.expectEqual(@as(vc.VkImageViewType, vc.VK_IMAGE_VIEW_TYPE_CUBE), vkViewType(c.WGPUTextureViewDimension_Cube));
-    try t.expectEqual(@as(vc.VkImageViewType, vc.VK_IMAGE_VIEW_TYPE_CUBE_ARRAY), vkViewType(c.WGPUTextureViewDimension_CubeArray));
-    try t.expectEqual(@as(vc.VkImageViewType, vc.VK_IMAGE_VIEW_TYPE_3D), vkViewType(c.WGPUTextureViewDimension_3D));
-    const props = vk_format.formatsOf(&.{}, .{});
-    const color = format.resolve(c.WGPUTextureFormat_RGBA8Unorm, &props).?;
-    const depth = format.resolve(c.WGPUTextureFormat_Depth32Float, &props).?;
-    // Every image is a transfer destination, for zero-init.
-    try t.expectEqual(@as(vc.VkImageUsageFlags, vc.VK_IMAGE_USAGE_TRANSFER_DST_BIT), vkUsage(usage_copy_dst, color));
-    try t.expectEqual(@as(vc.VkImageUsageFlags, vc.VK_IMAGE_USAGE_TRANSFER_DST_BIT | vc.VK_IMAGE_USAGE_TRANSFER_SRC_BIT | vc.VK_IMAGE_USAGE_SAMPLED_BIT | vc.VK_IMAGE_USAGE_STORAGE_BIT | vc.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT), vkUsage(known_usage, color));
-    try t.expectEqual(@as(vc.VkImageUsageFlags, vc.VK_IMAGE_USAGE_TRANSFER_DST_BIT | vc.VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT), vkUsage(usage_attachment, depth));
-    var cube = info2d(8, 8, 6, 2, usage_binding);
-    const ci = imageInfo(cube, color);
-    try t.expectEqual(@as(vc.VkImageType, vc.VK_IMAGE_TYPE_2D), ci.imageType);
-    try t.expectEqual(@as(u32, 6), ci.arrayLayers);
-    try t.expectEqual(@as(u32, 1), ci.extent.depth);
-    try t.expectEqual(@as(vc.VkImageCreateFlags, vc.VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT), ci.flags);
-    try t.expectEqual(@as(u32, 2), ci.mipLevels);
-    cube.width = 9;
-    try t.expectEqual(@as(vc.VkImageCreateFlags, 0), imageInfo(cube, color).flags);
-    cube.dimension = c.WGPUTextureDimension_3D;
-    cube.depth_or_layers = 5;
-    const v3 = imageInfo(cube, color);
-    try t.expectEqual(@as(vc.VkImageType, vc.VK_IMAGE_TYPE_3D), v3.imageType);
-    try t.expectEqual(@as(u32, 5), v3.extent.depth);
-    try t.expectEqual(@as(u32, 1), v3.arrayLayers);
-    cube.dimension = c.WGPUTextureDimension_1D;
-    try t.expectEqual(@as(vc.VkImageType, vc.VK_IMAGE_TYPE_1D), imageInfo(cube, color).imageType);
-}
-
 test "the bytes a copy needs follow the spec's formula" {
     const l: DataLayout = .{ .offset = 0, .bytes_per_row = 256, .rows_per_image = 4 };
     try t.expectEqual(@as(u64, 256 * 3), requiredBytes(l, 4, .{ .x = 0, .y = 4, .z = 1 })); // an empty width still strides over its rows
@@ -1256,32 +1118,4 @@ test "regions of one texture overlap when the mip is shared and the layers or sl
     try t.expect(!overlaps(false, r(2, 3), e(2), r(2, 0), e(3)));
     try t.expect(overlaps(true, r(0, 0), e(1), r(0, 3), e(1))); // the subresource of a 3D texture is the whole mip
     try t.expect(!overlaps(true, r(0, 0), e(1), r(1, 0), e(1)));
-}
-
-test "buffer-image regions: layers for 2D, slices for 3D, a stencil aspect on a combined image" {
-    const props = vk_format.formatsOf(&.{}, .{});
-    const rgba = format.resolve(c.WGPUTextureFormat_RGBA8Unorm, &props).?;
-    const flat = bufferImageRegion(info2d(8, 8, 4, 2, 0), rgba, .{ .mip = 1, .origin = .{ .x = 1, .y = 2, .z = 1 }, .aspect = .all }, .{ .x = 3, .y = 2, .z = 2 }, 64, 64, 16);
-    try t.expectEqual(@as(u64, 64), flat.bufferOffset);
-    try t.expectEqual(@as(u32, 64), flat.bufferRowLength);
-    try t.expectEqual(@as(u32, 16), flat.bufferImageHeight);
-    try t.expectEqual(@as(u32, 1), flat.imageSubresource.mipLevel);
-    try t.expectEqual(@as(u32, 1), flat.imageSubresource.baseArrayLayer);
-    try t.expectEqual(@as(u32, 2), flat.imageSubresource.layerCount);
-    try t.expectEqual(@as(i32, 0), flat.imageOffset.z);
-    try t.expectEqual(@as(u32, 1), flat.imageExtent.depth);
-    try t.expectEqual(@as(vc.VkImageAspectFlags, vc.VK_IMAGE_ASPECT_COLOR_BIT), flat.imageSubresource.aspectMask);
-    var vol = info2d(8, 8, 4, 1, 0);
-    vol.dimension = c.WGPUTextureDimension_3D;
-    const deep = bufferImageRegion(vol, rgba, .{ .mip = 0, .origin = .{ .z = 1 }, .aspect = .all }, .{ .x = 1, .y = 1, .z = 3 }, 0, 0, 0);
-    try t.expectEqual(@as(i32, 1), deep.imageOffset.z);
-    try t.expectEqual(@as(u32, 3), deep.imageExtent.depth);
-    try t.expectEqual(@as(u32, 0), deep.imageSubresource.baseArrayLayer);
-    try t.expectEqual(@as(u32, 1), deep.imageSubresource.layerCount);
-    var no_s8_props: vk_format.Props = .{};
-    no_s8_props.set(vc.VK_FORMAT_S8_UINT, 0);
-    const no_s8 = vk_format.formatsOf(&no_s8_props, .{});
-    const stencil = format.resolve(c.WGPUTextureFormat_Stencil8, &no_s8).?;
-    const s = bufferImageRegion(info2d(4, 4, 1, 1, 0), stencil, .{ .mip = 0, .origin = .{}, .aspect = .stencil }, .{ .x = 4, .y = 4, .z = 1 }, 0, 4, 4);
-    try t.expectEqual(@as(vc.VkImageAspectFlags, vc.VK_IMAGE_ASPECT_STENCIL_BIT), s.imageSubresource.aspectMask);
 }

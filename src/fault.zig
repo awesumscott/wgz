@@ -10,8 +10,8 @@
 //! creations, so the sweep is done), then `reset()`s. Counters are atomic: creations from other threads count, in
 //! whatever order they arrive.
 //!
-//! The Zig port (`-Dgpu-impl=port`) is one compilation with the tests and raises faults inside itself too: `failVk` fails a
-//! Vulkan call where the port makes it, `hangAfterSubmit` and `hangTimeoutMs` make a submission hang, and `failHostAlloc` fails
+//! The Zig port (`-Dgpu-impl=port`) is one compilation with the tests and raises faults inside itself too: `failDriver` fails a
+//! driver call (Vulkan's, or D3D12's) where the port makes it, `hangAfterSubmit` and `hangTimeoutMs` make a submission hang, and `failHostAlloc` fails
 //! an allocation of the port's instance allocator. Each has a counter and flag of its own; wgpu-native ignores them.
 const std = @import("std");
 const builtin = @import("builtin");
@@ -27,11 +27,11 @@ var last: std.atomic.Value(u8) = .init(0);
 var stall_next: std.atomic.Value(bool) = .init(false);
 var live_count: std.atomic.Value(i64) = .init(0);
 var spin_cap: std.atomic.Value(u64) = .init(0);
-var vk_armed: std.atomic.Value(u8) = .init(0);
-var vk_acquire: std.atomic.Value(u8) = .init(0);
-var vk_seen: std.atomic.Value(u64) = .init(0);
-var vk_target: std.atomic.Value(u64) = .init(none);
-var vk_fired: std.atomic.Value(bool) = .init(false);
+var driver_armed: std.atomic.Value(u8) = .init(0);
+var driver_acquire: std.atomic.Value(u8) = .init(0);
+var driver_seen: std.atomic.Value(u64) = .init(0);
+var driver_target: std.atomic.Value(u64) = .init(none);
+var driver_fired: std.atomic.Value(bool) = .init(false);
 var hang_target: std.atomic.Value(u64) = .init(none);
 var submits_seen: std.atomic.Value(u64) = .init(0);
 var hang_ms: std.atomic.Value(u32) = .init(0);
@@ -83,10 +83,10 @@ pub fn reset() void {
     fired.store(false, .monotonic);
     stall_next.store(false, .monotonic);
     spin_cap.store(0, .monotonic);
-    vk_armed.store(0, .monotonic);
-    vk_seen.store(0, .monotonic);
-    vk_target.store(none, .monotonic);
-    vk_fired.store(false, .monotonic);
+    driver_armed.store(0, .monotonic);
+    driver_seen.store(0, .monotonic);
+    driver_target.store(none, .monotonic);
+    driver_fired.store(false, .monotonic);
     hang_target.store(none, .monotonic);
     submits_seen.store(0, .monotonic);
     hang_ms.store(0, .monotonic);
@@ -138,26 +138,26 @@ pub fn live() i64 {
 
 // ---------------------------------------------------------------- the port's faults
 
-/// A Vulkan call the port can be made to fail, by what it fails with.
-pub const VkOp = enum(u8) {
-    /// `vkAllocateMemory`: `OUT_OF_DEVICE_MEMORY`.
+/// A driver call the port can be made to fail, by what it fails with (as Vulkan names the calls and results).
+pub const DriverOp = enum(u8) {
+    /// Allocating device memory (`vkAllocateMemory`): out of device memory.
     allocate_memory = 1,
-    /// Creating a buffer, image, view, sampler, shader module, pipeline, descriptor pool or set, query pool or swapchain:
-    /// `OUT_OF_HOST_MEMORY`.
+    /// Creating a buffer, image, view, sampler, shader module, pipeline, descriptor pool or set, query pool or swapchain: out of
+    /// host memory.
     create_object,
-    /// `vkQueueSubmit2`: `DEVICE_LOST`, without submitting.
+    /// Submitting to the queue (`vkQueueSubmit2`): the device is lost, without submitting.
     queue_submit,
-    /// `vkAcquireNextImageKHR`: `OUT_OF_DATE_KHR` or `SURFACE_LOST_KHR` (`AcquireFailure`), acquiring nothing.
+    /// Acquiring a swapchain image (`vkAcquireNextImageKHR`): out of date or surface lost (`AcquireFailure`), acquiring nothing.
     acquire,
-    /// `vkQueuePresentKHR`: the present happens, then answers `OUT_OF_DATE_KHR` (a rejected present still consumes its wait).
+    /// Presenting (`vkQueuePresentKHR`): the present happens, then answers out of date (a rejected present still consumes its wait).
     present,
 };
 
 /// What a failed acquire answers.
 pub const AcquireFailure = enum(u8) { out_of_date, surface_lost };
 
-/// A `failVk` fault: the op, and for `acquire` what it answers.
-pub const VkFault = union(VkOp) {
+/// A `failDriver` fault: the op, and for `acquire` what it answers.
+pub const DriverFault = union(DriverOp) {
     allocate_memory,
     create_object,
     queue_submit,
@@ -167,40 +167,40 @@ pub const VkFault = union(VkOp) {
 
 /// Makes the port's call of `fault`'s op after `n` successful ones (counted from now; calls of other ops do not
 /// count) fail, once.
-pub fn failVk(fault: VkFault, n: u64) void {
-    vk_seen.store(0, .monotonic);
-    vk_fired.store(false, .monotonic);
-    vk_acquire.store(switch (fault) {
+pub fn failDriver(fault: DriverFault, n: u64) void {
+    driver_seen.store(0, .monotonic);
+    driver_fired.store(false, .monotonic);
+    driver_acquire.store(switch (fault) {
         .acquire => |a| @backingInt(a),
         else => 0,
     }, .monotonic);
-    vk_target.store(n, .monotonic);
-    vk_armed.store(@backingInt(std.meta.activeTag(fault)), .monotonic);
+    driver_target.store(n, .monotonic);
+    driver_armed.store(@backingInt(std.meta.activeTag(fault)), .monotonic);
 }
 
-/// Called by the port before a Vulkan call of `op`: the fault to raise instead of (or, for `present`, after) the call, or null.
-pub fn vkHit(op: VkOp) ?VkFault {
+/// Called by the port before a driver call of `op`: the fault to raise instead of (or, for `present`, after) the call, or null.
+pub fn driverHit(op: DriverOp) ?DriverFault {
     if (comptime !builtin.is_test) return null;
-    if (vk_armed.load(.monotonic) != @backingInt(op)) return null;
-    if (vk_seen.fetchAdd(1, .monotonic) != vk_target.load(.monotonic)) return null;
-    vk_fired.store(true, .release);
+    if (driver_armed.load(.monotonic) != @backingInt(op)) return null;
+    if (driver_seen.fetchAdd(1, .monotonic) != driver_target.load(.monotonic)) return null;
+    driver_fired.store(true, .release);
     return switch (op) {
         .allocate_memory => .allocate_memory,
         .create_object => .create_object,
         .queue_submit => .queue_submit,
-        .acquire => .{ .acquire = @fromBackingInt(vk_acquire.load(.monotonic)) },
+        .acquire => .{ .acquire = @fromBackingInt(driver_acquire.load(.monotonic)) },
         .present => .present,
     };
 }
 
-/// Whether the `failVk` fault has fired.
-pub fn vkInjected() bool {
-    return vk_fired.load(.acquire);
+/// Whether the `failDriver` fault has fired.
+pub fn driverInjected() bool {
+    return driver_fired.load(.acquire);
 }
 
-/// Calls of the armed `failVk` op seen since it was armed, failed or not.
-pub fn vkCalls() u64 {
-    return vk_seen.load(.monotonic);
+/// Calls of the armed `failDriver` op seen since it was armed, failed or not.
+pub fn driverCalls() u64 {
+    return driver_seen.load(.monotonic);
 }
 
 /// Makes the port take the submission after `n` successful ones (counted from now) as never completing: its

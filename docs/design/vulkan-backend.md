@@ -247,7 +247,7 @@ Probes: a raw Vulkan program (translate-c'd `vulkan_core.h`, loader opened at ru
 
 - Shared state: `src/fault.zig` becomes the `fault` module, imported by both wgz and the port. The port is imported into the wgz module (slice a1 makes this build change) rather than linked as a separate object. Only then do `builtin.is_test` and the fault globals belong to the same compilation as the tests.
 - Additions to `fault.zig` (inert outside tests; each has its own counter and flag, counted from when it is armed, and `reset` disarms them all):
-  - `failVk(fault: VkFault, after: u64)`: the matching Vulkan call fails once. `allocate_memory` → `OUT_OF_DEVICE_MEMORY`; `create_object` (buffer, image, view, sampler, shader module, descriptor set layout, pipeline layout, pipeline, descriptor pool or set, query pool, swapchain) → `OUT_OF_HOST_MEMORY`; `queue_submit` → `DEVICE_LOST`, without submitting; `acquire` → `OUT_OF_DATE` or `SURFACE_LOST` (the `VkFault.acquire` payload), acquiring nothing; `present` → the present is made, then answers `OUT_OF_DATE` (a rejected present still consumes its wait semaphore, so skipping it would leave the render-finished semaphore signalled). `vkInjected` and `vkCalls` report.
+  - `failDriver(fault: DriverFault, after: u64)`: the matching Vulkan call fails once. `allocate_memory` → `OUT_OF_DEVICE_MEMORY`; `create_object` (buffer, image, view, sampler, shader module, descriptor set layout, pipeline layout, pipeline, descriptor pool or set, query pool, swapchain) → `OUT_OF_HOST_MEMORY`; `queue_submit` → `DEVICE_LOST`, without submitting; `acquire` → `OUT_OF_DATE` or `SURFACE_LOST` (the `DriverFault.acquire` payload), acquiring nothing; `present` → the present is made, then answers `OUT_OF_DATE` (a rejected present still consumes its wait semaphore, so skipping it would leave the render-finished semaphore signalled). `driverInjected` and `driverCalls` report.
   - `hangAfterSubmit(n)`: the port's reading of the timeline stays below the serial of the (n+1)th submit, and a wait for it waits for a value no submission signals, so `poll(true)` really waits out the hang timeout and the device is lost. The GPU work completes; once the device is lost the timeline is read as it is, so what the work used retires as after a real hang the GPU recovers from.
   - `hangTimeoutMs(ms)` lowers the 10 s hang timeout.
   - `failHostAlloc(after)` fails the instance allocator's (after+1)th allocation (`hostAllocInjected`).
@@ -291,6 +291,7 @@ Everything is under `src/port/`. Each file keeps a Vulkan-free core with its uni
 - `alloc.zig` (sub-allocator), `buffer.zig`, `texture.zig` (textures, views), `sampler.zig`, `format.zig`.
 - `encoder.zig` (CPU command stream, pass encoders, `finish` validation), `translate.zig` (stream to Vulkan at submit), `state.zig` (usage tracking), `vulkan/sync.zig` (usage table and barrier computation).
 - `shader_abi.zig`, `shader.zig`, `layout.zig` (bind group layouts, pipeline layouts, auto layout), `bind_group.zig` (descriptor pools with `FREE_DESCRIPTOR_SET`, sets), `pipeline.zig` (compute pipelines, layout derivation for both kinds), `render_pipeline.zig`, `query.zig`, `surface.zig`.
+- Since the port split (`d3d12-backend.md`, "Core and backends"), `hal.zig` is the interface and the Vulkan halves live in `vulkan/`: `instance.zig` (loader, `VkInstance`, enumeration), `adapter.zig` (`Description`, requirements, features, limits), `device.zig` (`VkDevice`, queue, timeline, command buffers, memory, resource creation), `buffer.zig`, `texture.zig`, `sampler.zig`, `format.zig`, `sync.zig`, `layout.zig`, `bind_group.zig` (descriptor pools and sets), `pipeline.zig` (compute and graphics pipelines), `surface.zig` (`VkSurfaceKHR`, swapchains, acquire, present), `commands.zig` (barriers, copies, dynamic rendering, binds, draws, dispatches, queries, labels).
 
 ## Build changes
 
@@ -368,7 +369,7 @@ Tests are written first: a slice's port-unit tests and its newly unskipped wgz t
 5. **e, driver-level fault injection** (01M6SABC1). Depends on a2; its acquire and present parts depend on d.
    - Covered: everything under "Fault injection", including `on_lost`.
    - New tests in `fault_tests.zig`, which skip unless `gpu.impl == .port`:
-     - each `failVk` op makes the creation an invalid object with an `out_of_memory` error, and the next one succeeds;
+     - each `failDriver` op makes the creation an invalid object with an `out_of_memory` error, and the next one succeeds;
      - device lost at submit: the pending map gets `Aborted`, `on_lost` fires once, later calls are silent no-ops, and teardown frees everything (no DebugAllocator leak);
      - a hung submission makes `poll(true)` return within the lowered timeout with the device lost;
      - a host-allocation sweep over `Headless.init` plus `readBuffer` leaks nothing at any failure point;

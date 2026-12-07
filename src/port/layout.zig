@@ -5,7 +5,7 @@
 const std = @import("std");
 const c = @import("c");
 const abi = @import("shader_abi");
-const vk = @import("vk.zig");
+const hal = @import("hal.zig");
 const object = @import("object.zig");
 const events = @import("events.zig");
 const errors = @import("errors.zig");
@@ -14,7 +14,6 @@ const adapter_mod = @import("adapter.zig");
 const device_mod = @import("device.zig");
 
 const Allocator = std.mem.Allocator;
-const vc = vk.c;
 const Device = device_mod.Device;
 
 /// The most bind groups a layout has: `maxBindGroups` is capped at this.
@@ -42,16 +41,6 @@ pub const Binding = union(enum) {
             .storage_texture => 4,
         };
     }
-
-    /// The Vulkan descriptor type.
-    pub fn descriptorType(self: Binding) vc.VkDescriptorType {
-        return switch (self) {
-            .buffer => |b| if (b.kind == .uniform) vc.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER else vc.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-            .sampler => vc.VK_DESCRIPTOR_TYPE_SAMPLER,
-            .texture => vc.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-            .storage_texture => vc.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-        };
-    }
 };
 
 /// One binding of a layout.
@@ -68,15 +57,6 @@ pub const Counts = [5]u32;
 
 /// The stage bits a layout entry may be visible to.
 const stage_bits: u64 = c.WGPUShaderStage_Vertex | c.WGPUShaderStage_Fragment | c.WGPUShaderStage_Compute;
-
-/// The Vulkan stages of `WGPUShaderStage` bits.
-pub fn stageFlags(visibility: u64) vc.VkShaderStageFlags {
-    var f: vc.VkShaderStageFlags = 0;
-    if (visibility & c.WGPUShaderStage_Vertex != 0) f |= vc.VK_SHADER_STAGE_VERTEX_BIT;
-    if (visibility & c.WGPUShaderStage_Fragment != 0) f |= vc.VK_SHADER_STAGE_FRAGMENT_BIT;
-    if (visibility & c.WGPUShaderStage_Compute != 0) f |= vc.VK_SHADER_STAGE_COMPUTE_BIT;
-    return f;
-}
 
 /// The descriptors `entries` hold, by type.
 pub fn countsOf(entries: []const Entry) Counts {
@@ -389,7 +369,8 @@ pub const BindGroupLayout = struct {
     device: *Device,
     /// The entries, sorted by binding (empty for an invalid layout).
     entries: []const Entry = &.{},
-    handle: vc.VkDescriptorSetLayout = null,
+    /// The backend's layout; null for an invalid one.
+    hal: ?hal.BindGroupLayout = null,
 
     pub const kind: object.Kind = .bind_group_layout;
 
@@ -450,32 +431,22 @@ pub const BindGroupLayout = struct {
         return self;
     }
 
-    /// Makes the Vulkan layout for `list` and takes it over on success (on failure the caller still owns it); a creation failure is
-    /// reported as an error of the call `op`.
+    /// Makes the backend's layout for `list` and takes it over on success (on failure the caller still owns it); a creation failure
+    /// is reported as an error of the call `op`.
     fn make(self: *BindGroupLayout, list: []Entry, comptime op: []const u8) !void {
         const dev = self.device;
-        const gpa = dev.gpa();
-        const bindings = try gpa.alloc(vc.VkDescriptorSetLayoutBinding, list.len);
-        defer gpa.free(bindings);
-        for (list, bindings) |e, *b| b.* = .{ .binding = e.binding, .descriptorType = e.kind.descriptorType(), .descriptorCount = 1, .stageFlags = stageFlags(e.visibility) };
-        const info: vc.VkDescriptorSetLayoutCreateInfo = .{
-            .sType = vc.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-            .bindingCount = @intCast(bindings.len),
-            .pBindings = bindings.ptr,
-        };
-        var handle: vc.VkDescriptorSetLayout = null;
-        vk.call(dev.fns.vkCreateDescriptorSetLayout, .{ dev.handle, &info, null, &handle }) catch |e| {
-            dev.failCreation(op, "bind group layout", e);
+        const made = dev.hal.createBindGroupLayout(list) catch |e| {
+            if (e != error.OutOfMemory) dev.failCreation(op, "bind group layout", e);
             return e;
         };
         self.entries = list;
-        self.handle = handle;
+        self.hal = made;
     }
 
     /// Frees the layout.
     pub fn destroy(self: *BindGroupLayout) void {
         const dev = self.device;
-        if (self.handle != null) dev.fns.vkDestroyDescriptorSetLayout.?(dev.handle, self.handle, null);
+        if (self.hal) |l| dev.hal.destroyBindGroupLayout(l);
         dev.gpa().free(self.entries);
         self.object.poison();
         dev.gpa().destroy(self);
@@ -499,7 +470,8 @@ pub const PipelineLayout = struct {
     device: *Device,
     /// A reference on each (empty for an invalid layout).
     groups: []const *BindGroupLayout = &.{},
-    handle: vc.VkPipelineLayout = null,
+    /// The backend's layout; null for an invalid one.
+    hal: ?hal.PipelineLayout = null,
 
     pub const kind: object.Kind = .pipeline_layout;
 
@@ -562,31 +534,20 @@ pub const PipelineLayout = struct {
         const gpa = dev.gpa();
         const own = try gpa.alloc(*BindGroupLayout, list.len);
         errdefer gpa.free(own);
-        const sets = try gpa.alloc(vc.VkDescriptorSetLayout, list.len);
-        defer gpa.free(sets);
-        for (list, own, sets) |l, *o, *s| {
-            o.* = l;
-            s.* = l.handle;
-        }
-        const info: vc.VkPipelineLayoutCreateInfo = .{
-            .sType = vc.VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-            .setLayoutCount = @intCast(sets.len),
-            .pSetLayouts = sets.ptr,
-        };
-        var handle: vc.VkPipelineLayout = null;
-        vk.call(dev.fns.vkCreatePipelineLayout, .{ dev.handle, &info, null, &handle }) catch |e| {
-            dev.failCreation(op, "pipeline layout", e);
+        @memcpy(own, list);
+        const made = dev.hal.createPipelineLayout(list) catch |e| {
+            if (e != error.OutOfMemory) dev.failCreation(op, "pipeline layout", e);
             return e;
         };
         for (list) |l| object.retain(l);
         self.groups = own;
-        self.handle = handle;
+        self.hal = made;
     }
 
     /// Frees the layout and drops its references.
     pub fn destroy(self: *PipelineLayout) void {
         const dev = self.device;
-        if (self.handle != null) dev.fns.vkDestroyPipelineLayout.?(dev.handle, self.handle, null);
+        if (self.hal) |l| dev.hal.destroyPipelineLayout(l);
         for (self.groups) |g| object.release(g);
         dev.gpa().free(self.groups);
         self.object.poison();
@@ -821,7 +782,7 @@ test "layouts with equal entries are equivalent and find locates a binding" {
     try testing.expectEqual(@as(u32, 5), unsorted[2].binding);
 }
 
-test "counts and descriptor types follow the binding kinds" {
+test "counts follow the binding kinds" {
     const entries = [_]Entry{
         uniform(0, 1),
         storage(1, 1, .storage),
@@ -831,10 +792,6 @@ test "counts and descriptor types follow the binding kinds" {
         .{ .binding = 5, .visibility = 1, .kind = .{ .storage_texture = .{ .access = c.WGPUStorageTextureAccess_WriteOnly, .format = c.WGPUTextureFormat_R32Float, .dimension = c.WGPUTextureViewDimension_2D } } },
     };
     try testing.expectEqual(Counts{ 1, 2, 1, 1, 1 }, countsOf(&entries));
-    const types = [_]vc.VkDescriptorType{ vc.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, vc.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, vc.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, vc.VK_DESCRIPTOR_TYPE_SAMPLER, vc.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, vc.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE };
-    for (entries, types) |e, t| try testing.expectEqual(t, e.kind.descriptorType());
-    try testing.expectEqual(@as(vc.VkShaderStageFlags, vc.VK_SHADER_STAGE_VERTEX_BIT | vc.VK_SHADER_STAGE_FRAGMENT_BIT | vc.VK_SHADER_STAGE_COMPUTE_BIT), stageFlags(stage_bits));
-    try testing.expectEqual(@as(vc.VkShaderStageFlags, 0), stageFlags(0));
 }
 
 test "an auto layout is the union of the stages' resources, with empty groups below the highest" {

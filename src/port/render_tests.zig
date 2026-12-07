@@ -1160,7 +1160,7 @@ test "a destroyed vertex or index buffer, or one mapped, makes the submit an err
 // ---------------------------------------------------------------- failures
 
 /// Everything slice c2 does, once; every call may fail and nothing may leak or crash.
-fn scenario(parent: std.mem.Allocator, cfg: fake.Config) !void {
+pub fn scenario(parent: std.mem.Allocator, cfg: fake.Config) !void {
     var config = cfg;
     config.devices = &.{bt.discrete()};
     fake.reset(config);
@@ -1279,7 +1279,7 @@ test "once the host is out of memory for good, the render paths still end cleanl
     try t.expect(k > 20);
 }
 
-test "a failVk creation fault makes a render pipeline or a sampler invalid with an out-of-memory error, and the next one works" {
+test "a failDriver creation fault makes a render pipeline or a sampler invalid with an out-of-memory error, and the next one works" {
     fault.reset();
     defer fault.reset();
     var rig: Rig = undefined;
@@ -1294,7 +1294,7 @@ test "a failVk creation fault makes a render pipeline or a sampler invalid with 
         for ([_]bool{ true, false }) |sampler| {
             fault.reset();
             const before = rig.errorCount();
-            if (armed) fault.failVk(.create_object, 0);
+            if (armed) fault.failDriver(.create_object, 0);
             if (sampler) {
                 const smp = port.wgpuDeviceCreateSampler(rig.dev, &sampler_d);
                 try t.expectEqual(armed, object.cast(@import("sampler.zig").Sampler, smp, "test").object.state() == .invalid);
@@ -1304,7 +1304,7 @@ test "a failVk creation fault makes a render pipeline or a sampler invalid with 
                 try t.expectEqual(armed, object.cast(render_pipeline.RenderPipeline, p, "test").object.state() == .invalid);
                 port.wgpuRenderPipelineRelease(p);
             }
-            try t.expectEqual(armed, fault.vkInjected());
+            try t.expectEqual(armed, fault.driverInjected());
             try t.expectEqual(before + @intFromBool(armed), rig.errorCount());
         }
     }
@@ -1313,9 +1313,9 @@ test "a failVk creation fault makes a render pipeline or a sampler invalid with 
     for (0..3) |n| {
         fault.reset();
         const before = rig.errorCount();
-        fault.failVk(.create_object, n);
+        fault.failDriver(.create_object, n);
         port.wgpuRenderPipelineRelease(pipelineOf(&rig, &d));
-        try t.expect(fault.vkInjected());
+        try t.expect(fault.driverInjected());
         try t.expectEqual(before + 1, rig.errorCount());
     }
     port.wgpuPipelineLayoutRelease(pl);
@@ -1330,7 +1330,7 @@ test "a lost device makes the render objects invalid without a word" {
     const s = Scene.init(&rig);
     fault.reset();
     defer fault.reset();
-    fault.failVk(.queue_submit, 0);
+    fault.failDriver(.queue_submit, 0);
     const enc = rig.encoder();
     const pass = s.begin(enc);
     port.wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);

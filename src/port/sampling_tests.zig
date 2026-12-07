@@ -143,18 +143,18 @@ test "a sampled view and a sampler are written into the set, in the layout the t
     try t.expectEqual(@as(usize, 0), rig.errorCount());
     try t.expectEqual(@as(u32, 2), fake.seen.image_descriptor_writes);
 
-    const d1 = fake.descriptorImage(fake.setSlot(groupInfo(g1).set), 0).?;
+    const d1 = fake.descriptorImage(fake.setSlot(groupInfo(g1).hal.?.vulkan.set), 0).?;
     try t.expectEqual(@as(vc.VkImageLayout, vc.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL), d1.layout);
     try t.expectEqual(@as(vc.VkDescriptorType, vc.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE), d1.descriptor_type);
     try t.expectEqual(@as(usize, 0), d1.image);
-    const d2 = fake.descriptorImage(fake.setSlot(groupInfo(g2).set), 0).?;
+    const d2 = fake.descriptorImage(fake.setSlot(groupInfo(g2).hal.?.vulkan.set), 0).?;
     try t.expectEqual(@as(vc.VkImageLayout, vc.VK_IMAGE_LAYOUT_GENERAL), d2.layout);
     try t.expectEqual(@as(usize, 1), d2.image);
-    try t.expect(fake.descriptorSampler(fake.setSlot(groupInfo(g1).set), 1) != null);
-    try t.expect(fake.descriptorSampler(fake.setSlot(groupInfo(g1).set), 0) == null);
-    try t.expect(fake.descriptorSampler(fake.setSlot(groupInfo(g1).set), 7) == null); // a binding the layout does not have
-    try t.expect(fake.descriptorImage(fake.setSlot(groupInfo(g1).set), 1) == null);
-    try t.expect(fake.descriptorImage(fake.setSlot(groupInfo(g1).set), 7) == null);
+    try t.expect(fake.descriptorSampler(fake.setSlot(groupInfo(g1).hal.?.vulkan.set), 1) != null);
+    try t.expect(fake.descriptorSampler(fake.setSlot(groupInfo(g1).hal.?.vulkan.set), 0) == null);
+    try t.expect(fake.descriptorSampler(fake.setSlot(groupInfo(g1).hal.?.vulkan.set), 7) == null); // a binding the layout does not have
+    try t.expect(fake.descriptorImage(fake.setSlot(groupInfo(g1).hal.?.vulkan.set), 1) == null);
+    try t.expect(fake.descriptorImage(fake.setSlot(groupInfo(g1).hal.?.vulkan.set), 7) == null);
 
     // The group keeps the view and the sampler alive after the app lets go.
     port.wgpuTextureViewRelease(v1);
@@ -178,7 +178,7 @@ test "a storage view is a storage image descriptor in GENERAL" {
     const bgl = ct.bglOf(&rig, &.{stoLayout(0, compute, c.WGPUStorageTextureAccess_WriteOnly, r32f)});
     const g = ct.groupOf(&rig, bgl, &.{viewEntry(0, v)});
     try t.expectEqual(@as(usize, 0), rig.errorCount());
-    const d = fake.descriptorImage(fake.setSlot(groupInfo(g).set), 0).?;
+    const d = fake.descriptorImage(fake.setSlot(groupInfo(g).hal.?.vulkan.set), 0).?;
     try t.expectEqual(@as(vc.VkImageLayout, vc.VK_IMAGE_LAYOUT_GENERAL), d.layout);
     try t.expectEqual(@as(vc.VkDescriptorType, vc.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE), d.descriptor_type);
     port.wgpuBindGroupRelease(g);
@@ -761,7 +761,7 @@ test "a draw that samples a multisampled texture and a depth aspect zero-fills t
     try t.expectEqual(@as(vc.VkImageLayout, vc.VK_IMAGE_LAYOUT_GENERAL), fake.imageLayout(0));
     try t.expectEqual(@as(vc.VkImageLayout, vc.VK_IMAGE_LAYOUT_GENERAL), fake.imageLayout(1));
     try t.expectEqual(@as(u32, 2), fake.seen.image_descriptor_reads);
-    const depth_descriptor = fake.descriptorImage(fake.setSlot(groupInfo(g).set), 1).?;
+    const depth_descriptor = fake.descriptorImage(fake.setSlot(groupInfo(g).hal.?.vulkan.set), 1).?;
     try t.expectEqual(@as(vc.VkImageLayout, vc.VK_IMAGE_LAYOUT_GENERAL), depth_descriptor.layout);
 
     port.wgpuBufferRelease(vertices);

@@ -1,10 +1,11 @@
-//! Records into Vulkan: the command streams of finished command buffers at submit time (under the device lock, in submission
-//! order, so barriers are computed against the exact global state), and the copies and clears pending writes make.
+//! Records the command streams of finished command buffers into the backend's command buffers at submit time (under the device
+//! lock, in submission order, so barriers are computed against the exact global state), and the copies and clears pending writes
+//! make. It is the one walker of the command stream (`docs/design/d3d12-backend.md`, "Core and backends"): it keeps the trackers,
+//! the lazy zero-init and what is bound, and calls `hal.Device`'s commands, with a render pass as a neutral `hal.PassDesc`.
 const std = @import("std");
 const c = @import("c");
-const vk = @import("vk.zig");
+const hal = @import("hal.zig");
 const state = @import("state.zig");
-const sync = @import("vulkan/sync.zig");
 const encoder = @import("encoder.zig");
 const device_mod = @import("device.zig");
 const buffer_mod = @import("buffer.zig");
@@ -15,53 +16,34 @@ const pipeline_mod = @import("pipeline.zig");
 const render_pipeline_mod = @import("render_pipeline.zig");
 const query_mod = @import("query.zig");
 
-const vc = vk.c;
 const Device = device_mod.Device;
 const Buffer = buffer_mod.Buffer;
 const Texture = texture_mod.Texture;
 
 const map_read: u64 = c.WGPUBufferUsage_MapRead;
 
-/// Emits the barriers of `batch` (a `sync.Batch`) as one `vkCmdPipelineBarrier2`, if there are any.
-fn emit(dev: *Device, cmd: vc.VkCommandBuffer, batch: anytype) void {
-    if (batch.empty()) return;
-    const dependency: vc.VkDependencyInfo = .{
-        .sType = vc.VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-        .memoryBarrierCount = batch.len,
-        .pMemoryBarriers = &batch.items,
-        .imageMemoryBarrierCount = batch.image_len,
-        .pImageMemoryBarriers = &batch.images,
-    };
-    dev.fns.vkCmdPipelineBarrier2.?(cmd, &dependency);
-}
-
-fn copyRegion(dev: *Device, cmd: vc.VkCommandBuffer, src: vc.VkBuffer, src_offset: u64, dst: vc.VkBuffer, dst_offset: u64, size: u64) void {
-    const region: vc.VkBufferCopy = .{ .srcOffset = src_offset, .dstOffset = dst_offset, .size = size };
-    dev.fns.vkCmdCopyBuffer.?(cmd, src, dst, 1, &region);
-}
-
 /// Records a copy from a staging buffer (written by the host, so it needs no barrier) into `dst` in the pending-writes buffer.
 /// Caller has called `Device.notePendingUseLocked(dst)`.
-pub fn copyFromStaging(dev: *Device, cmd: vc.VkCommandBuffer, staging: vc.VkBuffer, dst: *Buffer, src_offset: u64, dst_offset: u64, size: u64) void {
-    var batch: sync.Batch(1) = .{};
-    batch.add(sync.bufferBarrier(dst.tracker.use(.copy_dst)));
-    emit(dev, cmd, &batch);
-    copyRegion(dev, cmd, staging, src_offset, dst.vk_buffer, dst_offset, size);
+pub fn copyFromStaging(dev: *Device, cmd: hal.Commands, staging: *const hal.Buffer, dst: *Buffer, src_offset: u64, dst_offset: u64, size: u64) void {
+    var batch: hal.Barriers(1) = .init(&dev.hal);
+    batch.addBuffer(dst.tracker.use(.copy_dst));
+    dev.hal.emitBarriers(cmd, &batch);
+    dev.hal.copyBuffer(cmd, staging, src_offset, &dst.hal.?, dst_offset, size);
     if (dst.usage & map_read != 0) dev.pending.host_barrier = true;
 }
 
-/// The barrier for using `tex` as `usages` in one scope, added to `batch`; returns the layout the scope's commands see. The first
+/// The barrier for using `tex` as `usages` in one scope, added to `batch`; returns the state the scope's commands see. The first
 /// use of a surface texture also takes its acquire semaphore in as a wait of the submission these commands go out in.
-fn textureScope(batch: anytype, tex: *Texture, usages: state.TextureUsages) vc.VkImageLayout {
+fn textureScope(dev: *const Device, batch: anytype, tex: *Texture, usages: state.TextureUsages) u32 {
     tex.useSurfaceLocked();
-    const layout = scopeLayout(tex, usages);
-    batch.addImage(sync.imageBarrier(tex.tracker.useScope(usages, layout)), tex.image, tex.imageAspects());
-    return layout;
+    const native = scopeState(dev, tex, usages);
+    batch.addTexture(tex.tracker.useScope(usages, native), tex);
+    return native;
 }
 
-/// The layout a scope that uses `tex` as `usages` has it in.
-fn scopeLayout(tex: *const Texture, usages: state.TextureUsages) vc.VkImageLayout {
-    return sync.scopeLayout(usages, texture_mod.sampledLayout(tex.info.usage));
+/// The state a scope that uses `tex` as `usages` has it in.
+fn scopeState(dev: *const Device, tex: *const Texture, usages: state.TextureUsages) u32 {
+    return dev.hal.scopeState(usages, tex.info.usage);
 }
 
 const copy_dst_only = state.TextureUsages.initMany(&.{.copy_dst});
@@ -71,98 +53,51 @@ const present_only = state.TextureUsages.initMany(&.{.present});
 /// Zero-fills the uninitialised subresources of `r` (marking them initialised) with clears in `cmd`, just before the barrier of
 /// the use that needs their contents. Does nothing for subresources already initialised. Caller holds the device mutex and `cmd`
 /// is the next thing the queue runs for `tex`: the lazy-initialisation state is only meaningful in queue order.
-pub fn ensureInit(dev: *Device, cmd: vc.VkCommandBuffer, tex: *Texture, r: Texture.SubRange) void {
+pub fn ensureInit(dev: *Device, cmd: hal.Commands, tex: *Texture, r: Texture.SubRange) void {
     var runs: [16]Texture.Run = undefined;
     while (true) {
         const n = tex.takeUninitLocked(r, &runs);
         if (n == 0) return;
-        var batch: sync.Batch(1) = .{};
-        const layout = textureScope(&batch, tex, copy_dst_only);
-        emit(dev, cmd, &batch);
-        for (runs[0..n]) |run| {
-            const range: vc.VkImageSubresourceRange = .{
-                .aspectMask = tex.runAspectMask(run.aspect_index),
-                .baseMipLevel = run.mip,
-                .levelCount = 1,
-                .baseArrayLayer = run.layer,
-                .layerCount = run.layers,
-            };
-            if (tex.resolved.?.spec.isDepthStencil()) {
-                const zero: vc.VkClearDepthStencilValue = .{ .depth = 0, .stencil = 0 };
-                dev.fns.vkCmdClearDepthStencilImage.?(cmd, tex.image, layout, &zero, 1, &range);
-            } else {
-                const zero: vc.VkClearColorValue = .{ .uint32 = .{ 0, 0, 0, 0 } };
-                dev.fns.vkCmdClearColorImage.?(cmd, tex.image, layout, &zero, 1, &range);
-            }
-        }
+        var batch: hal.Barriers(1) = .init(&dev.hal);
+        const native = textureScope(dev, &batch, tex, copy_dst_only);
+        dev.hal.emitBarriers(cmd, &batch);
+        for (runs[0..n]) |run| dev.hal.clearTexture(cmd, tex, native, run);
         if (n < runs.len) return;
     }
 }
 
 /// Prepares the subresources a copy of `extent` at `region` writes: a copy that overwrites them whole just initialises them, a
 /// partial one zero-fills the rest first.
-pub fn prepareWrite(dev: *Device, cmd: vc.VkCommandBuffer, tex: *Texture, region: texture_mod.TexelRegion, extent: texture_mod.Triple) void {
+pub fn prepareWrite(dev: *Device, cmd: hal.Commands, tex: *Texture, region: texture_mod.TexelRegion, extent: texture_mod.Triple) void {
     const range = texture_mod.copyRange(tex.info, region, extent);
     if (texture_mod.coversWhole(tex.info, region, extent)) return tex.setInitLocked(range, true);
     ensureInit(dev, cmd, tex, range);
 }
 
-/// Records a copy from a staging buffer into `tex` in the pending-writes buffer. Caller has called
-/// `Device.notePendingTextureLocked(tex)`.
-pub fn copyStagingToTexture(dev: *Device, cmd: vc.VkCommandBuffer, staging: vc.VkBuffer, tex: *Texture, copy: vc.VkBufferImageCopy, region: texture_mod.TexelRegion, extent: texture_mod.Triple) void {
+/// Records a copy from a staging buffer into `tex` in the pending-writes buffer: `extent` at `region`, from rows of `row_texels`
+/// texels and images of `image_rows` rows (zero meaning tightly packed). Caller has called `Device.notePendingTextureLocked(tex)`.
+pub fn copyStagingToTexture(dev: *Device, cmd: hal.Commands, staging: *const hal.Buffer, tex: *Texture, region: texture_mod.TexelRegion, extent: texture_mod.Triple, row_texels: u32, image_rows: u32) void {
     prepareWrite(dev, cmd, tex, region, extent);
-    var batch: sync.Batch(1) = .{};
-    const layout = textureScope(&batch, tex, copy_dst_only);
-    emit(dev, cmd, &batch);
-    dev.fns.vkCmdCopyBufferToImage.?(cmd, staging, tex.image, layout, 1, &copy);
+    var batch: hal.Barriers(1) = .init(&dev.hal);
+    const native = textureScope(dev, &batch, tex, copy_dst_only);
+    dev.hal.emitBarriers(cmd, &batch);
+    dev.hal.copyBufferToTexture(cmd, staging, tex, native, .{ .region = region, .extent = extent, .offset = 0, .row_texels = row_texels, .image_rows = image_rows });
 }
 
 /// Records the end of a surface texture's frame: a frame nothing drew into is zero-filled first (the presentation engine must not
-/// show whatever the image held), then the image goes to `PRESENT_SRC`. `can_clear` says whether the swapchain's images can be
-/// cleared (they were created with `TRANSFER_DST`). Caller holds the device mutex; `serial` is the submission's.
-pub fn present(dev: *Device, cmd: vc.VkCommandBuffer, tex: *Texture, can_clear: bool, serial: u64) void {
+/// show whatever the image held), then the image goes to its present state. `can_clear` says whether the swapchain's images can be
+/// cleared. Caller holds the device mutex; `serial` is the submission's.
+pub fn present(dev: *Device, cmd: hal.Commands, tex: *Texture, can_clear: bool, serial: u64) void {
     if (can_clear) ensureInit(dev, cmd, tex, .{ .mip = 0, .layer = 0, .layers = 1, .aspect = .all });
-    var batch: sync.Batch(1) = .{};
-    _ = textureScope(&batch, tex, present_only);
-    emit(dev, cmd, &batch);
+    var batch: hal.Barriers(1) = .init(&dev.hal);
+    _ = textureScope(dev, &batch, tex, present_only);
+    dev.hal.emitBarriers(cmd, &batch);
     tex.last_use_serial = serial;
 }
 
 /// Makes the writes recorded so far visible to the host (for buffers the CPU maps to read after the submission completes).
-pub fn hostBarrier(dev: *Device, cmd: vc.VkCommandBuffer) void {
-    var batch: sync.Batch(1) = .{};
-    batch.add(.{
-        .src_stage = vc.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-        .src_access = vc.VK_ACCESS_2_MEMORY_WRITE_BIT,
-        .dst_stage = vc.VK_PIPELINE_STAGE_2_HOST_BIT,
-        .dst_access = vc.VK_ACCESS_2_HOST_READ_BIT,
-    });
-    emit(dev, cmd, &batch);
-}
-
-fn loadOp(clear: bool) vc.VkAttachmentLoadOp {
-    return if (clear) vc.VK_ATTACHMENT_LOAD_OP_CLEAR else vc.VK_ATTACHMENT_LOAD_OP_LOAD;
-}
-
-/// The clear value of an attachment in the representation its format samples as: floats, or the integers of an integer format.
-fn clearColor(r: @import("format.zig").Resolved, v: [4]f64) vc.VkClearColorValue {
-    return switch (r.spec.sample) {
-        .uint => .{ .uint32 = .{ toU32(v[0]), toU32(v[1]), toU32(v[2]), toU32(v[3]) } },
-        .sint => .{ .int32 = .{ toI32(v[0]), toI32(v[1]), toI32(v[2]), toI32(v[3]) } },
-        else => .{ .float32 = .{ @floatCast(v[0]), @floatCast(v[1]), @floatCast(v[2]), @floatCast(v[3]) } },
-    };
-}
-
-fn toU32(v: f64) u32 {
-    if (!(v > 0)) return 0; // also NaN
-    return if (v >= 4294967295.0) std.math.maxInt(u32) else @intFromFloat(v);
-}
-
-fn toI32(v: f64) i32 {
-    if (!(v == v)) return 0;
-    if (v >= 2147483647.0) return std.math.maxInt(i32);
-    if (v <= -2147483648.0) return std.math.minInt(i32);
-    return @intFromFloat(v);
+pub fn hostBarrier(dev: *Device, cmd: hal.Commands) void {
+    dev.hal.hostVisible(cmd);
 }
 
 /// The most distinct textures the draws of one pass bind: `RenderPassEncoder.setBindGroup` refuses more.
@@ -193,14 +128,14 @@ const ScopeTextures = struct {
         self.count += 1;
     }
 
-    /// The layout the scope has `tex` in.
-    fn layoutOf(self: *const ScopeTextures, tex: *const Texture) vc.VkImageLayout {
+    /// The state the scope has `tex` in.
+    fn stateOf(self: *const ScopeTextures, dev: *const Device, tex: *const Texture) u32 {
         var found: *const TextureUse = &self.items[0];
         for (self.items[0..self.count]) |*i| if (i.tex == tex) {
             found = i;
         };
         std.debug.assert(found.tex == tex); // every texture asked about was added
-        return scopeLayout(found.tex, found.usages);
+        return scopeState(dev, found.tex, found.usages);
     }
 
     /// Whether `view` is seen for the first time (a view past the room for them is always new).
@@ -215,7 +150,7 @@ const ScopeTextures = struct {
 
     /// Notes what a texture binding does in `mode` and zero-fills the subresources of its view that nothing defined yet, which the
     /// shader may read (`ensureInit` records into `cmd`, ahead of the scope's barrier).
-    fn bind(self: *ScopeTextures, dev: *Device, cmd: vc.VkCommandBuffer, t: bind_group_mod.TextureBinding, mode: bind_group_mod.ScopeMode) void {
+    fn bind(self: *ScopeTextures, dev: *Device, cmd: hal.Commands, t: bind_group_mod.TextureBinding, mode: bind_group_mod.ScopeMode) void {
         const tex = t.view.texture;
         var it = t.usages(mode).iterator();
         while (it.next()) |u| self.add(tex, u);
@@ -224,10 +159,10 @@ const ScopeTextures = struct {
 
     /// Adds the barrier of every texture to `batch`, which has room for one entry per texture and one more, and stamps the textures
     /// with `serial`.
-    fn barriers(self: *ScopeTextures, batch: anytype, serial: u64) void {
-        std.debug.assert(self.count < batch.items.len);
+    fn barriers(self: *ScopeTextures, dev: *const Device, batch: anytype, comptime capacity: usize, serial: u64) void {
+        std.debug.assert(self.count < capacity);
         for (self.items[0..self.count]) |i| {
-            _ = textureScope(batch, i.tex, i.usages);
+            _ = textureScope(dev, batch, i.tex, i.usages);
             i.tex.last_use_serial = serial;
         }
     }
@@ -236,9 +171,9 @@ const ScopeTextures = struct {
 /// The buffers and textures a pass's draws bind, each with the use it makes, noted once.
 const PassUse = struct {
     dev: *Device,
-    cmd: vc.VkCommandBuffer,
+    cmd: hal.Commands,
     textures: *ScopeTextures,
-    barrier: ?sync.Barrier = null,
+    buffers: hal.BufferScope,
     seen: [64]struct { buffer: *Buffer, usage: state.Usage } = undefined,
     count: usize = 0,
     serial: u64,
@@ -251,7 +186,7 @@ const PassUse = struct {
             self.seen[self.count] = .{ .buffer = buffer, .usage = usage };
             self.count += 1;
         }
-        if (sync.bufferBarrier(buffer.tracker.use(usage))) |b| self.barrier = sync.mergeBarrier(self.barrier, b);
+        self.buffers.add(buffer.tracker.use(usage));
         buffer.last_use_serial = self.serial;
     }
 
@@ -278,23 +213,23 @@ const PassUse = struct {
     }
 };
 
-/// What the render pass being recorded has set, and what Vulkan has bound for it so far.
+/// What the render pass being recorded has set, and what the backend has bound for it so far.
 const RenderState = struct {
     pipeline: ?*render_pipeline_mod.RenderPipeline = null,
     groups: [layout_mod.max_groups]?*bind_group_mod.BindGroup = @splat(null),
     vertex: [render_pipeline_mod.max_vertex_buffers]?struct { buffer: *Buffer, offset: u64 } = @splat(null),
     index: ?struct { buffer: *Buffer, format: render_pipeline_mod.IndexFormat, offset: u64 } = null,
-    bound_pipeline: vc.VkPipeline = null,
-    bound_layout: vc.VkPipelineLayout = null,
-    bound_sets: [layout_mod.max_groups]vc.VkDescriptorSet = @splat(null),
-    bound_vertex: [render_pipeline_mod.max_vertex_buffers]struct { buffer: vc.VkBuffer, offset: u64 } = @splat(.{ .buffer = null, .offset = 0 }),
-    bound_index: struct { buffer: vc.VkBuffer, type: vc.VkIndexType, offset: u64 } = .{ .buffer = null, .type = 0, .offset = 0 },
+    bound_pipeline: ?*const render_pipeline_mod.RenderPipeline = null,
+    bound_layout: ?*const layout_mod.PipelineLayout = null,
+    bound_groups: [layout_mod.max_groups]?*const bind_group_mod.BindGroup = @splat(null),
+    bound_vertex: [render_pipeline_mod.max_vertex_buffers]struct { buffer: ?*const Buffer, offset: u64 } = @splat(.{ .buffer = null, .offset = 0 }),
+    bound_index: struct { buffer: ?*const Buffer, format: ?render_pipeline_mod.IndexFormat, offset: u64 } = .{ .buffer = null, .format = null, .offset = 0 },
 };
 
 /// Gathers what the draws in `rest` (the commands after a pass's begin, up to its end) bind, by following the state they set: the
-/// buffers' barrier is returned and the textures are noted in `textures`.
-fn gatherPassUse(dev: *Device, cmd: vc.VkCommandBuffer, rest: []const encoder.Command, serial: u64, textures: *ScopeTextures) ?sync.Barrier {
-    var gathered: PassUse = .{ .dev = dev, .cmd = cmd, .textures = textures, .serial = serial };
+/// buffers are joined in the returned scope and the textures are noted in `textures`.
+fn gatherPassUse(dev: *Device, cmd: hal.Commands, rest: []const encoder.Command, serial: u64, textures: *ScopeTextures) hal.BufferScope {
+    var gathered: PassUse = .{ .dev = dev, .cmd = cmd, .textures = textures, .buffers = .init(&dev.hal), .serial = serial };
     var st: RenderState = .{};
     for (rest) |command| switch (command) {
         .end_render_pass => break,
@@ -306,37 +241,39 @@ fn gatherPassUse(dev: *Device, cmd: vc.VkCommandBuffer, rest: []const encoder.Co
         .draw_indexed => gathered.draw(&st, true),
         else => {},
     };
-    return gathered.barrier;
+    return gathered.buffers;
 }
 
-/// The Vulkan viewport of a WebGPU one: y flips through a negative height (core since Vulkan 1.1), so clip space needs no flip in
-/// the shaders.
-fn vkViewport(x: f32, y: f32, w: f32, h: f32, min_depth: f32, max_depth: f32) vc.VkViewport {
-    return .{ .x = x, .y = y + h, .width = w, .height = -h, .minDepth = min_depth, .maxDepth = max_depth };
+fn loadOf(clear: bool) hal.PassDesc.Load {
+    return if (clear) .clear else .load;
 }
 
-/// The depth-stencil attachment of a pass, as Vulkan's rendering attachment infos: one per aspect the format has. A read-only aspect
-/// is loaded and not stored; `layout` is the one the pass has the texture in. An aspect that is writable and holds nothing defined is cleared to zero in place of a load.
-fn depthInfos(d: encoder.DepthAttachment, layout: vc.VkImageLayout, depth: *vc.VkRenderingAttachmentInfo, stencil: *vc.VkRenderingAttachmentInfo) void {
+/// The depth-stencil attachment of a pass: each aspect the format has. A read-only aspect is loaded and not stored; `native` is
+/// the state the pass has the texture in. An aspect that is writable and holds nothing defined is cleared to zero in place of a
+/// load.
+fn depthOf(d: encoder.DepthAttachment, native: u32) hal.PassDesc.Depth {
     const tex = d.view.texture;
-    const base: vc.VkRenderingAttachmentInfo = .{ .sType = vc.VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = d.view.handle, .imageLayout = layout };
-    depth.* = base;
-    stencil.* = base;
     const unwritten_depth = d.has_depth and !d.depth_read_only and !d.depth_clear and tex.isUninitLocked(attachmentRange(d.view, .depth));
     const unwritten_stencil = d.has_stencil and !d.stencil_read_only and !d.stencil_clear and tex.isUninitLocked(attachmentRange(d.view, .stencil));
-    depth.loadOp = if (d.depth_read_only) vc.VK_ATTACHMENT_LOAD_OP_LOAD else loadOp(d.depth_clear or unwritten_depth);
-    depth.storeOp = if (d.depth_read_only) vc.VK_ATTACHMENT_STORE_OP_NONE else if (d.depth_discard) vc.VK_ATTACHMENT_STORE_OP_DONT_CARE else vc.VK_ATTACHMENT_STORE_OP_STORE;
-    depth.clearValue = .{ .depthStencil = .{ .depth = if (unwritten_depth) 0 else d.depth_clear_value, .stencil = 0 } };
-    stencil.loadOp = if (d.stencil_read_only) vc.VK_ATTACHMENT_LOAD_OP_LOAD else loadOp(d.stencil_clear or unwritten_stencil);
-    stencil.storeOp = if (d.stencil_read_only) vc.VK_ATTACHMENT_STORE_OP_NONE else if (d.stencil_discard) vc.VK_ATTACHMENT_STORE_OP_DONT_CARE else vc.VK_ATTACHMENT_STORE_OP_STORE;
-    stencil.clearValue = .{ .depthStencil = .{ .depth = 0, .stencil = if (unwritten_stencil) 0 else d.stencil_clear_value } };
+    return .{
+        .view = &d.view.hal.?,
+        .state = native,
+        .has_depth = d.has_depth,
+        .has_stencil = d.has_stencil,
+        .depth_load = if (d.depth_read_only) .load else loadOf(d.depth_clear or unwritten_depth),
+        .depth_store = if (d.depth_read_only) .none else if (d.depth_discard) .discard else .store,
+        .depth_clear = if (unwritten_depth) 0 else d.depth_clear_value,
+        .stencil_load = if (d.stencil_read_only) .load else loadOf(d.stencil_clear or unwritten_stencil),
+        .stencil_store = if (d.stencil_read_only) .none else if (d.stencil_discard) .discard else .store,
+        .stencil_clear = if (unwritten_stencil) 0 else d.stencil_clear_value,
+    };
 }
 
 /// Records one render pass's start: the barriers of its attachments (one scope each texture) and of the buffers its draws bind (one
-/// scope for the whole pass, `rest` being what the pass records), then `vkCmdBeginRendering`, then the state WebGPU starts a pass
-/// with: the viewport and scissor of the whole attachments and a stencil reference of 0.
-fn beginPass(dev: *Device, cmd: vc.VkCommandBuffer, pass: *const encoder.RenderPass, rest: []const encoder.Command, serial: u64) void {
-    // A read-only aspect is only loaded, and a read-only layout cannot be cleared into: whatever it holds that nobody defined is
+/// scope for the whole pass, `rest` being what the pass records), then the pass itself, then the state WebGPU starts a pass with:
+/// the viewport and scissor of the whole attachments and a stencil reference of 0.
+fn beginPass(dev: *Device, cmd: hal.Commands, pass: *const encoder.RenderPass, rest: []const encoder.Command, serial: u64) void {
+    // A read-only aspect is only loaded, and a read-only state cannot be cleared into: whatever it holds that nobody defined is
     // zero-filled before the pass.
     if (pass.depth) |d| {
         if (d.has_depth and d.depth_read_only) ensureInit(dev, cmd, d.view.texture, attachmentRange(d.view, .depth));
@@ -349,32 +286,31 @@ fn beginPass(dev: *Device, cmd: vc.VkCommandBuffer, pass: *const encoder.RenderP
     }
     if (pass.depth) |d| textures.add(d.view.texture, if (d.readOnly()) .depth_stencil_read else .depth_stencil_write);
     const buffers = gatherPassUse(dev, cmd, rest, serial, &textures);
-    var batch: sync.Batch(max_pass_textures + 1) = .{};
-    batch.add(buffers);
-    textures.barriers(&batch, serial);
-    emit(dev, cmd, &batch);
-    var infos: [8]vc.VkRenderingAttachmentInfo = undefined;
-    for (pass.colors, infos[0..pass.colors.len]) |att, *info| {
+    var batch: hal.Barriers(max_pass_textures + 1) = .init(&dev.hal);
+    batch.addScope(buffers);
+    textures.barriers(dev, &batch, max_pass_textures + 1, serial);
+    dev.hal.emitBarriers(cmd, &batch);
+    var colors: [8]hal.PassDesc.Color = undefined;
+    for (pass.colors, colors[0..pass.colors.len]) |att, *color| {
         const tex = att.view.texture;
         // Loading a subresource nobody has written (or that a pass discarded) reads zeros: a load becomes a clear to zero.
         const unwritten = !att.clear and tex.isUninitLocked(attachmentRange(att.view, .all));
-        info.* = .{
-            .sType = vc.VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-            .imageView = att.view.handle,
-            .imageLayout = textures.layoutOf(tex),
-            .loadOp = loadOp(att.clear or unwritten),
-            .storeOp = if (att.discard) vc.VK_ATTACHMENT_STORE_OP_DONT_CARE else vc.VK_ATTACHMENT_STORE_OP_STORE,
-            .clearValue = .{ .color = clearColor(tex.resolved.?, if (unwritten) .{ 0, 0, 0, 0 } else att.clear_value) },
+        color.* = .{
+            .view = &att.view.hal.?,
+            .state = textures.stateOf(dev, tex),
+            .load = loadOf(att.clear or unwritten),
+            .store = if (att.discard) .discard else .store,
+            .clear = if (unwritten) .{ 0, 0, 0, 0 } else att.clear_value,
+            .resolved = tex.resolved.?,
         };
-        if (att.resolve) |target| {
-            info.resolveMode = vc.VK_RESOLVE_MODE_AVERAGE_BIT;
-            info.resolveImageView = target.handle;
-            info.resolveImageLayout = textures.layoutOf(target.texture);
-        }
+        if (att.resolve) |target| color.resolve = .{ .view = &target.hal.?, .state = textures.stateOf(dev, target.texture) };
     }
-    var depth_info: vc.VkRenderingAttachmentInfo = undefined;
-    var stencil_info: vc.VkRenderingAttachmentInfo = undefined;
-    if (pass.depth) |d| depthInfos(d, textures.layoutOf(d.view.texture), &depth_info, &stencil_info);
+    const desc: hal.PassDesc = .{
+        .width = pass.width,
+        .height = pass.height,
+        .colors = colors[0..pass.colors.len],
+        .depth = if (pass.depth) |d| depthOf(d, textures.stateOf(dev, d.view.texture)) else null,
+    };
     // What the pass leaves behind: defined contents if stored, undefined (so uninitialised again) if discarded. A resolve target is
     // written whole, whatever happens to the multisampled attachment.
     for (pass.colors) |att| {
@@ -385,34 +321,23 @@ fn beginPass(dev: *Device, cmd: vc.VkCommandBuffer, pass: *const encoder.RenderP
         if (d.has_depth and !d.depth_read_only) d.view.texture.setInitLocked(attachmentRange(d.view, .depth), !d.depth_discard);
         if (d.has_stencil and !d.stencil_read_only) d.view.texture.setInitLocked(attachmentRange(d.view, .stencil), !d.stencil_discard);
     }
-    const rendering: vc.VkRenderingInfo = .{
-        .sType = vc.VK_STRUCTURE_TYPE_RENDERING_INFO,
-        .renderArea = .{ .offset = .{ .x = 0, .y = 0 }, .extent = .{ .width = pass.width, .height = pass.height } },
-        .layerCount = 1,
-        .colorAttachmentCount = @intCast(pass.colors.len),
-        .pColorAttachments = &infos,
-        .pDepthAttachment = if (pass.depth) |d| (if (d.has_depth) &depth_info else null) else null,
-        .pStencilAttachment = if (pass.depth) |d| (if (d.has_stencil) &stencil_info else null) else null,
-    };
     beginTimestamps(dev, cmd, pass.timestamps, rest, serial);
-    dev.fns.vkCmdBeginRendering.?(cmd, &rendering);
-    const viewport = vkViewport(0, 0, @floatFromInt(pass.width), @floatFromInt(pass.height), 0, 1);
-    dev.fns.vkCmdSetViewport.?(cmd, 0, 1, &viewport);
-    const scissor: vc.VkRect2D = .{ .offset = .{ .x = 0, .y = 0 }, .extent = .{ .width = pass.width, .height = pass.height } };
-    dev.fns.vkCmdSetScissor.?(cmd, 0, 1, &scissor);
-    dev.fns.vkCmdSetStencilReference.?(cmd, vc.VK_STENCIL_FACE_FRONT_AND_BACK, 0);
+    dev.hal.beginPass(cmd, &desc);
+    dev.hal.setViewport(cmd, 0, 0, @floatFromInt(pass.width), @floatFromInt(pass.height), 0, 1);
+    dev.hal.setScissor(cmd, 0, 0, pass.width, pass.height);
+    dev.hal.setStencilReference(cmd, 0);
 }
 
-/// Writes the timestamp of query `index` of `set` at the point the pass's commands reach: `ALL_COMMANDS` waits for everything
-/// recorded before it, which is where WebGPU puts the start of a pass and, written after the pass, its end.
-fn writeTimestamp(dev: *Device, cmd: vc.VkCommandBuffer, set: *query_mod.QuerySet, index: u32) void {
-    dev.fns.vkCmdWriteTimestamp2.?(cmd, vc.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, set.pool, index);
+/// Writes the timestamp of query `index` of `set` at the point the pass's commands reach: once everything recorded before it is
+/// done, which is where WebGPU puts the start of a pass and, written after the pass, its end.
+fn writeTimestamp(dev: *Device, cmd: hal.Commands, set: *query_mod.QuerySet, index: u32) void {
+    dev.hal.writeTimestamp(cmd, &set.hal.?, index);
 }
 
 /// The query resets of one pass, merged into runs of adjacent queries of one set as they are added.
 const PassResets = struct {
     dev: *Device,
-    cmd: vc.VkCommandBuffer,
+    cmd: hal.Commands,
     serial: u64,
     run: ?struct { set: *query_mod.QuerySet, first: u32, count: u32 } = null,
 
@@ -430,15 +355,15 @@ const PassResets = struct {
     /// Records the run being gathered.
     fn flush(self: *PassResets) void {
         const r = self.run orelse return;
-        self.dev.fns.vkCmdResetQueryPool.?(self.cmd, r.set.pool, r.first, r.count);
+        self.dev.hal.resetQueries(self.cmd, &r.set.hal.?, r.first, r.count);
         self.run = null;
     }
 };
 
 /// Resets every query a pass writes, `ts` at its ends and the timestamps written inside it (`rest` being what the pass records),
-/// and writes its beginning timestamp. Vulkan wants a query reset before every write and allows no reset inside a render pass,
-/// so the resets all come before the pass; the encoder made sure the pass writes each query once.
-fn beginTimestamps(dev: *Device, cmd: vc.VkCommandBuffer, ts: ?encoder.TimestampWrites, rest: []const encoder.Command, serial: u64) void {
+/// and writes its beginning timestamp. A query is reset before every write and no reset may be inside a render pass, so the resets
+/// all come before the pass; the encoder made sure the pass writes each query once.
+fn beginTimestamps(dev: *Device, cmd: hal.Commands, ts: ?encoder.TimestampWrites, rest: []const encoder.Command, serial: u64) void {
     var resets: PassResets = .{ .dev = dev, .cmd = cmd, .serial = serial };
     if (ts) |w| {
         if (w.begin) |b| resets.add(w.set, b);
@@ -455,10 +380,10 @@ fn beginTimestamps(dev: *Device, cmd: vc.VkCommandBuffer, ts: ?encoder.Timestamp
 
 /// Records a `resolveQuerySet`: the queries the command buffer wrote are copied as 64-bit values, each run in one call, with the
 /// copy waiting for them; the ones it did not write are zero-filled, since a copy that waits for a query nobody writes never ends.
-fn resolveQueries(dev: *Device, cmd: vc.VkCommandBuffer, r: encoder.QueryResolve, serial: u64) void {
-    var batch: sync.Batch(1) = .{};
-    batch.add(sync.bufferBarrier(r.dst.tracker.use(.copy_dst)));
-    emit(dev, cmd, &batch);
+fn resolveQueries(dev: *Device, cmd: hal.Commands, r: encoder.QueryResolve, serial: u64) void {
+    var batch: hal.Barriers(1) = .init(&dev.hal);
+    batch.addBuffer(r.dst.tracker.use(.copy_dst));
+    dev.hal.emitBarriers(cmd, &batch);
     const bytes = query_mod.result_bytes;
     var at: usize = 0;
     while (at < r.written.len) {
@@ -467,9 +392,9 @@ fn resolveQueries(dev: *Device, cmd: vc.VkCommandBuffer, r: encoder.QueryResolve
         const offset = r.dst_offset + at * bytes;
         const run: u32 = @intCast(end - at);
         if (r.written[at]) {
-            dev.fns.vkCmdCopyQueryPoolResults.?(cmd, r.set.pool, r.first + @as(u32, @intCast(at)), run, r.dst.vk_buffer, offset, bytes, vc.VK_QUERY_RESULT_64_BIT | vc.VK_QUERY_RESULT_WAIT_BIT);
+            dev.hal.copyQueryResults(cmd, &r.set.hal.?, r.first + @as(u32, @intCast(at)), run, &r.dst.hal.?, offset);
         } else {
-            dev.fns.vkCmdFillBuffer.?(cmd, r.dst.vk_buffer, offset, run * bytes, 0);
+            dev.hal.clearBuffer(cmd, &r.dst.hal.?, offset, run * bytes);
         }
         at = end;
     }
@@ -482,130 +407,94 @@ fn attachmentRange(view: *const texture_mod.TextureView, aspect: @import("format
     return .{ .mip = view.info.base_mip, .layer = view.info.base_layer, .layers = 1, .aspect = aspect };
 }
 
-/// Ends a render pass. A discarded attachment was stored with `DONT_CARE` and is already marked uninitialised; the next use that
+/// Ends a render pass. A discarded attachment was stored as nothing defined and is already marked uninitialised; the next use that
 /// reads it zero-fills it (see `ensureInit`), or the next pass that loads it clears it.
-fn endPass(dev: *Device, cmd: vc.VkCommandBuffer) void {
-    dev.fns.vkCmdEndRendering.?(cmd);
+fn endPass(dev: *Device, cmd: hal.Commands) void {
+    dev.hal.endPass(cmd);
 }
 
-fn imageSubresource(region: texture_mod.TexelRegion, tex: *const Texture, extent: texture_mod.Triple) vc.VkImageSubresourceLayers {
-    const is_3d = tex.info.dimension == c.WGPUTextureDimension_3D;
-    return .{
-        .aspectMask = @import("vulkan/format.zig").aspectMask(tex.resolved.?, region.aspect),
-        .mipLevel = region.mip,
-        .baseArrayLayer = if (is_3d) 0 else region.origin.z,
-        .layerCount = if (is_3d) 1 else extent.z,
-    };
-}
-
-fn imageOffset(region: texture_mod.TexelRegion, tex: *const Texture) vc.VkOffset3D {
-    const is_3d = tex.info.dimension == c.WGPUTextureDimension_3D;
-    return .{ .x = @intCast(region.origin.x), .y = @intCast(region.origin.y), .z = if (is_3d) @intCast(region.origin.z) else 0 };
-}
-
-/// What the compute pass being recorded has set, and what Vulkan has bound for it so far.
+/// What the compute pass being recorded has set, and what the backend has bound for it so far.
 const ComputeState = struct {
     pipeline: ?*pipeline_mod.ComputePipeline = null,
     groups: [layout_mod.max_groups]?*bind_group_mod.BindGroup = @splat(null),
-    bound_pipeline: vc.VkPipeline = null,
-    bound_layout: vc.VkPipelineLayout = null,
-    bound_sets: [layout_mod.max_groups]vc.VkDescriptorSet = @splat(null),
+    bound_pipeline: ?*const pipeline_mod.ComputePipeline = null,
+    bound_layout: ?*const layout_mod.PipelineLayout = null,
+    bound_groups: [layout_mod.max_groups]?*const bind_group_mod.BindGroup = @splat(null),
 };
 
-/// Records one dispatch: the barriers of every buffer the groups bind (one scope, folded into one barrier) and of every texture
-/// (zero-filled first if nothing defined it), the pipeline and the descriptor sets that changed since the last dispatch, then the
-/// dispatch itself.
-fn dispatchCompute(dev: *Device, cmd: vc.VkCommandBuffer, st: *ComputeState, count: [3]u32, serial: u64) void {
+/// Records one dispatch: the barriers of every buffer the groups bind (one scope) and of every texture (zero-filled first if
+/// nothing defined it), the pipeline and the groups that changed since the last dispatch, then the dispatch itself.
+fn dispatchCompute(dev: *Device, cmd: hal.Commands, st: *ComputeState, count: [3]u32, serial: u64) void {
     const p = st.pipeline.?;
     const l = p.layout.?;
-    var merged: ?sync.Barrier = null;
+    var buffers: hal.BufferScope = .init(&dev.hal);
     var textures: ScopeTextures = .{};
     for (l.groups, 0..) |_, i| for (st.groups[i].?.bound) |b| switch (b.res) {
         .buffer => |x| {
             const usage = x.compute orelse continue;
-            if (sync.bufferBarrier(x.buffer.tracker.use(usage))) |barrier| merged = sync.mergeBarrier(merged, barrier);
+            buffers.add(x.buffer.tracker.use(usage));
             x.buffer.last_use_serial = serial;
         },
         .texture => |x| textures.bind(dev, cmd, x, .compute),
         .sampler => {},
     };
-    var batch: sync.Batch(max_bound_textures + 1) = .{};
-    batch.add(merged);
-    textures.barriers(&batch, serial);
-    emit(dev, cmd, &batch);
-    if (st.bound_pipeline != p.handle) {
-        dev.fns.vkCmdBindPipeline.?(cmd, vc.VK_PIPELINE_BIND_POINT_COMPUTE, p.handle);
-        st.bound_pipeline = p.handle;
+    var batch: hal.Barriers(max_bound_textures + 1) = .init(&dev.hal);
+    batch.addScope(buffers);
+    textures.barriers(dev, &batch, max_bound_textures + 1, serial);
+    dev.hal.emitBarriers(cmd, &batch);
+    if (st.bound_pipeline != p) {
+        dev.hal.bindComputePipeline(cmd, &p.hal.?);
+        st.bound_pipeline = p;
     }
-    bindSets(dev, cmd, vc.VK_PIPELINE_BIND_POINT_COMPUTE, l, &st.groups, &st.bound_layout, &st.bound_sets);
-    dev.fns.vkCmdDispatch.?(cmd, count[0], count[1], count[2]);
+    bindGroups(dev, cmd, true, l, &st.groups, &st.bound_layout, &st.bound_groups);
+    dev.hal.dispatch(cmd, count[0], count[1], count[2]);
 }
 
-/// Binds the descriptor sets of `groups` that differ from what `bound_sets` says is bound for `layout`; a different layout than
-/// last time forgets them all.
-fn bindSets(dev: *Device, cmd: vc.VkCommandBuffer, point: vc.VkPipelineBindPoint, layout: *const layout_mod.PipelineLayout, groups: *const [layout_mod.max_groups]?*bind_group_mod.BindGroup, bound_layout: *vc.VkPipelineLayout, bound_sets: *[layout_mod.max_groups]vc.VkDescriptorSet) void {
-    if (bound_layout.* != layout.handle) {
-        bound_layout.* = layout.handle;
-        bound_sets.* = @splat(null);
+/// Binds the groups of `groups` that differ from what `bound_groups` says is bound for `layout`; a different layout than last time
+/// forgets them all.
+fn bindGroups(dev: *Device, cmd: hal.Commands, compute: bool, layout: *const layout_mod.PipelineLayout, groups: *const [layout_mod.max_groups]?*bind_group_mod.BindGroup, bound_layout: *?*const layout_mod.PipelineLayout, bound_groups: *[layout_mod.max_groups]?*const bind_group_mod.BindGroup) void {
+    if (bound_layout.* != layout) {
+        bound_layout.* = layout;
+        bound_groups.* = @splat(null);
     }
     for (layout.groups, 0..) |_, i| {
-        const set = groups[i].?.set;
-        if (bound_sets[i] == set) continue;
-        dev.fns.vkCmdBindDescriptorSets.?(cmd, point, layout.handle, @intCast(i), 1, &set, 0, null);
-        bound_sets[i] = set;
+        const group = groups[i].?;
+        if (bound_groups[i] == group) continue;
+        dev.hal.bindGroup(cmd, compute, &layout.hal.?, @intCast(i), &group.hal.?);
+        bound_groups[i] = group;
     }
 }
 
-/// Records one draw: the pipeline, descriptor sets, vertex buffers and index buffer that changed since the last draw, then the draw.
-fn draw(dev: *Device, cmd: vc.VkCommandBuffer, st: *RenderState, comptime indexed: bool, args: anytype) void {
+/// Records one draw: the pipeline, groups, vertex buffers and index buffer that changed since the last draw, then the draw.
+fn draw(dev: *Device, cmd: hal.Commands, st: *RenderState, comptime indexed: bool, args: anytype) void {
     const p = st.pipeline.?;
-    if (st.bound_pipeline != p.handle) {
-        dev.fns.vkCmdBindPipeline.?(cmd, vc.VK_PIPELINE_BIND_POINT_GRAPHICS, p.handle);
-        st.bound_pipeline = p.handle;
+    if (st.bound_pipeline != p) {
+        dev.hal.bindRenderPipeline(cmd, &p.hal.?);
+        st.bound_pipeline = p;
     }
-    bindSets(dev, cmd, vc.VK_PIPELINE_BIND_POINT_GRAPHICS, p.layout.?, &st.groups, &st.bound_layout, &st.bound_sets);
+    bindGroups(dev, cmd, false, p.layout.?, &st.groups, &st.bound_layout, &st.bound_groups);
     for (p.vertex, 0..) |layout, slot| {
         if (layout.attributes == 0) continue;
         const v = st.vertex[slot].?;
-        const buffer = v.buffer.vk_buffer;
-        if (st.bound_vertex[slot].buffer == buffer and st.bound_vertex[slot].offset == v.offset) continue;
-        dev.fns.vkCmdBindVertexBuffers.?(cmd, @intCast(slot), 1, &buffer, &v.offset);
-        st.bound_vertex[slot] = .{ .buffer = buffer, .offset = v.offset };
+        if (st.bound_vertex[slot].buffer == v.buffer and st.bound_vertex[slot].offset == v.offset) continue;
+        dev.hal.bindVertexBuffer(cmd, @intCast(slot), &v.buffer.hal.?, v.offset);
+        st.bound_vertex[slot] = .{ .buffer = v.buffer, .offset = v.offset };
     }
     if (indexed) {
         const ix = st.index.?;
-        const buffer = ix.buffer.vk_buffer;
-        const vk_type = ix.format.vkType();
-        if (st.bound_index.buffer != buffer or st.bound_index.offset != ix.offset or st.bound_index.type != vk_type) {
-            dev.fns.vkCmdBindIndexBuffer.?(cmd, buffer, ix.offset, vk_type);
-            st.bound_index = .{ .buffer = buffer, .type = vk_type, .offset = ix.offset };
+        if (st.bound_index.buffer != ix.buffer or st.bound_index.offset != ix.offset or st.bound_index.format != ix.format) {
+            dev.hal.bindIndexBuffer(cmd, &ix.buffer.hal.?, ix.offset, ix.format);
+            st.bound_index = .{ .buffer = ix.buffer, .format = ix.format, .offset = ix.offset };
         }
-        dev.fns.vkCmdDrawIndexed.?(cmd, args.index_count, args.instance_count, args.first_index, args.base_vertex, args.first_instance);
+        dev.hal.drawIndexed(cmd, args.index_count, args.instance_count, args.first_index, args.base_vertex, args.first_instance);
     } else {
-        dev.fns.vkCmdDraw.?(cmd, args.vertex_count, args.instance_count, args.first_vertex, args.first_instance);
+        dev.hal.draw(cmd, args.vertex_count, args.instance_count, args.first_vertex, args.first_instance);
     }
-}
-
-/// Opens a debug label in `cmd` when the instance has `VK_EXT_debug_utils` (a no-op without it).
-fn beginLabel(dev: *Device, cmd: vc.VkCommandBuffer, name: [:0]const u8) void {
-    const live = dev.instance().live();
-    if (!live.debug_utils) return;
-    const begin = live.fns.vkCmdBeginDebugUtilsLabelEXT orelse return;
-    const label: vc.VkDebugUtilsLabelEXT = .{ .sType = vc.VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT, .pLabelName = name.ptr };
-    begin(cmd, &label);
-}
-
-/// Closes the innermost debug label (a no-op without `VK_EXT_debug_utils`).
-fn endLabel(dev: *Device, cmd: vc.VkCommandBuffer) void {
-    const live = dev.instance().live();
-    if (!live.debug_utils) return;
-    const end = live.fns.vkCmdEndDebugUtilsLabelEXT orelse return;
-    end(cmd);
 }
 
 /// Records every command of `cbs` into `cmd`, tracking the state of the buffers and textures they use and stamping them with
 /// `serial`. Returns whether a buffer the CPU may map to read was written (the caller then ends the buffer with a `hostBarrier`).
-pub fn record(dev: *Device, cmd: vc.VkCommandBuffer, cbs: []const *encoder.CommandBuffer, serial: u64) bool {
+pub fn record(dev: *Device, cmd: hal.Commands, cbs: []const *encoder.CommandBuffer, serial: u64) bool {
     var host_visible_write = false;
     for (cbs) |cb| {
         var compute: ComputeState = .{};
@@ -614,34 +503,32 @@ pub fn record(dev: *Device, cmd: vc.VkCommandBuffer, cbs: []const *encoder.Comma
         var pass_timestamps: ?encoder.TimestampWrites = null;
         for (cb.commands, 0..) |*command, at| switch (command.*) {
             .copy_buffer => |copy| {
-                var batch: sync.Batch(2) = .{};
-                batch.add(sync.bufferBarrier(copy.src.tracker.use(.copy_src)));
-                batch.add(sync.bufferBarrier(copy.dst.tracker.use(.copy_dst)));
-                emit(dev, cmd, &batch);
-                copyRegion(dev, cmd, copy.src.vk_buffer, copy.src_offset, copy.dst.vk_buffer, copy.dst_offset, copy.size);
+                var batch: hal.Barriers(2) = .init(&dev.hal);
+                batch.addBuffer(copy.src.tracker.use(.copy_src));
+                batch.addBuffer(copy.dst.tracker.use(.copy_dst));
+                dev.hal.emitBarriers(cmd, &batch);
+                dev.hal.copyBuffer(cmd, &copy.src.hal.?, copy.src_offset, &copy.dst.hal.?, copy.dst_offset, copy.size);
                 copy.src.last_use_serial = serial;
                 copy.dst.last_use_serial = serial;
                 if (copy.dst.usage & map_read != 0) host_visible_write = true;
             },
             .copy_buffer_to_texture => |copy| {
                 prepareWrite(dev, cmd, copy.texture, copy.region, copy.extent);
-                var batch: sync.Batch(2) = .{};
-                batch.add(sync.bufferBarrier(copy.buffer.tracker.use(.copy_src)));
-                const layout = textureScope(&batch, copy.texture, copy_dst_only);
-                emit(dev, cmd, &batch);
-                const region = texture_mod.bufferImageRegion(copy.texture.info, copy.texture.resolved.?, copy.region, copy.extent, copy.offset, copy.row_texels, copy.image_rows);
-                dev.fns.vkCmdCopyBufferToImage.?(cmd, copy.buffer.vk_buffer, copy.texture.image, layout, 1, &region);
+                var batch: hal.Barriers(2) = .init(&dev.hal);
+                batch.addBuffer(copy.buffer.tracker.use(.copy_src));
+                const native = textureScope(dev, &batch, copy.texture, copy_dst_only);
+                dev.hal.emitBarriers(cmd, &batch);
+                dev.hal.copyBufferToTexture(cmd, &copy.buffer.hal.?, copy.texture, native, .{ .region = copy.region, .extent = copy.extent, .offset = copy.offset, .row_texels = copy.row_texels, .image_rows = copy.image_rows });
                 copy.buffer.last_use_serial = serial;
                 copy.texture.last_use_serial = serial;
             },
             .copy_texture_to_buffer => |copy| {
                 ensureInit(dev, cmd, copy.texture, texture_mod.copyRange(copy.texture.info, copy.region, copy.extent));
-                var batch: sync.Batch(2) = .{};
-                batch.add(sync.bufferBarrier(copy.buffer.tracker.use(.copy_dst)));
-                const layout = textureScope(&batch, copy.texture, copy_src_only);
-                emit(dev, cmd, &batch);
-                const region = texture_mod.bufferImageRegion(copy.texture.info, copy.texture.resolved.?, copy.region, copy.extent, copy.offset, copy.row_texels, copy.image_rows);
-                dev.fns.vkCmdCopyImageToBuffer.?(cmd, copy.texture.image, layout, copy.buffer.vk_buffer, 1, &region);
+                var batch: hal.Barriers(2) = .init(&dev.hal);
+                batch.addBuffer(copy.buffer.tracker.use(.copy_dst));
+                const native = textureScope(dev, &batch, copy.texture, copy_src_only);
+                dev.hal.emitBarriers(cmd, &batch);
+                dev.hal.copyTextureToBuffer(cmd, copy.texture, native, &copy.buffer.hal.?, .{ .region = copy.region, .extent = copy.extent, .offset = copy.offset, .row_texels = copy.row_texels, .image_rows = copy.image_rows });
                 copy.buffer.last_use_serial = serial;
                 copy.texture.last_use_serial = serial;
                 if (copy.buffer.usage & map_read != 0) host_visible_write = true;
@@ -649,26 +536,19 @@ pub fn record(dev: *Device, cmd: vc.VkCommandBuffer, cbs: []const *encoder.Comma
             .copy_texture_to_texture => |copy| {
                 ensureInit(dev, cmd, copy.src, texture_mod.copyRange(copy.src.info, copy.src_region, copy.extent));
                 prepareWrite(dev, cmd, copy.dst, copy.dst_region, copy.extent);
-                var batch: sync.Batch(2) = .{};
-                var src_layout: vc.VkImageLayout = undefined;
-                var dst_layout: vc.VkImageLayout = undefined;
+                var batch: hal.Barriers(2) = .init(&dev.hal);
+                var src_state: u32 = undefined;
+                var dst_state: u32 = undefined;
                 if (copy.src == copy.dst) {
-                    // One texture on both sides: one scope that wants two layouts, so it is GENERAL for both.
-                    src_layout = textureScope(&batch, copy.src, state.TextureUsages.initMany(&.{ .copy_src, .copy_dst }));
-                    dst_layout = src_layout;
+                    // One texture on both sides: one scope that wants two states, so it is one that does both.
+                    src_state = textureScope(dev, &batch, copy.src, state.TextureUsages.initMany(&.{ .copy_src, .copy_dst }));
+                    dst_state = src_state;
                 } else {
-                    src_layout = textureScope(&batch, copy.src, copy_src_only);
-                    dst_layout = textureScope(&batch, copy.dst, copy_dst_only);
+                    src_state = textureScope(dev, &batch, copy.src, copy_src_only);
+                    dst_state = textureScope(dev, &batch, copy.dst, copy_dst_only);
                 }
-                emit(dev, cmd, &batch);
-                const region: vc.VkImageCopy = .{
-                    .srcSubresource = imageSubresource(copy.src_region, copy.src, copy.extent),
-                    .srcOffset = imageOffset(copy.src_region, copy.src),
-                    .dstSubresource = imageSubresource(copy.dst_region, copy.dst, copy.extent),
-                    .dstOffset = imageOffset(copy.dst_region, copy.dst),
-                    .extent = .{ .width = copy.extent.x, .height = copy.extent.y, .depth = if (copy.src.info.dimension == c.WGPUTextureDimension_3D) copy.extent.z else 1 },
-                };
-                dev.fns.vkCmdCopyImage.?(cmd, copy.src.image, src_layout, copy.dst.image, dst_layout, 1, &region);
+                dev.hal.emitBarriers(cmd, &batch);
+                dev.hal.copyTexture(cmd, copy.src, src_state, copy.src_region, copy.dst, dst_state, copy.dst_region, copy.extent);
                 copy.src.last_use_serial = serial;
                 copy.dst.last_use_serial = serial;
             },
@@ -705,19 +585,13 @@ pub fn record(dev: *Device, cmd: vc.VkCommandBuffer, cbs: []const *encoder.Comma
             .set_render_pipeline => |p| render.pipeline = p,
             .set_vertex_buffer => |v| render.vertex[v.slot] = .{ .buffer = v.buffer, .offset = v.offset },
             .set_index_buffer => |v| render.index = .{ .buffer = v.buffer, .format = v.format, .offset = v.offset },
-            .set_viewport => |v| {
-                const viewport = vkViewport(v.x, v.y, v.width, v.height, v.min_depth, v.max_depth);
-                dev.fns.vkCmdSetViewport.?(cmd, 0, 1, &viewport);
-            },
-            .set_scissor => |r| {
-                const scissor: vc.VkRect2D = .{ .offset = .{ .x = @intCast(r.x), .y = @intCast(r.y) }, .extent = .{ .width = r.width, .height = r.height } };
-                dev.fns.vkCmdSetScissor.?(cmd, 0, 1, &scissor);
-            },
-            .set_stencil_reference => |ref| dev.fns.vkCmdSetStencilReference.?(cmd, vc.VK_STENCIL_FACE_FRONT_AND_BACK, ref),
+            .set_viewport => |v| dev.hal.setViewport(cmd, v.x, v.y, v.width, v.height, v.min_depth, v.max_depth),
+            .set_scissor => |r| dev.hal.setScissor(cmd, r.x, r.y, r.width, r.height),
+            .set_stencil_reference => |ref| dev.hal.setStencilReference(cmd, ref),
             .draw => |d| draw(dev, cmd, &render, false, d),
             .draw_indexed => |d| draw(dev, cmd, &render, true, d),
-            .push_debug_group => |name| beginLabel(dev, cmd, name),
-            .pop_debug_group => endLabel(dev, cmd),
+            .push_debug_group => |name| dev.hal.beginLabel(cmd, name),
+            .pop_debug_group => dev.hal.endLabel(cmd),
         };
     }
     return host_visible_write;

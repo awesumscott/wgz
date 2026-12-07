@@ -397,11 +397,11 @@ pub fn driverFaults(comptime W: type, comptime mode: Mode) !void {
     for ([_]gpu.fault.AcquireFailure{ .out_of_date, .surface_lost }, 2..) |how, n| {
         _ = try settle(&loop, 10_000);
         gpu.fault.reset();
-        gpu.fault.failVk(.{ .acquire = how }, 0);
+        gpu.fault.failDriver(.{ .acquire = how }, 0);
         gate.dirty.store(true, .release);
         loop.wake();
         try std.testing.expect(waitFrames(&loop, n, 10_000));
-        try std.testing.expect(gpu.fault.vkInjected());
+        try std.testing.expect(gpu.fault.driverInjected());
         const seen = surfaceProblems(&loop);
         try std.testing.expectEqual(@as(usize, @intFromBool(how == .out_of_date)), seen.outdated);
         try std.testing.expectEqual(@as(usize, @intFromBool(how == .surface_lost)), seen.lost);
@@ -410,11 +410,11 @@ pub fn driverFaults(comptime W: type, comptime mode: Mode) !void {
     // The present is rejected as out of date: that frame is gone, and the next one is acquired after a reconfigure.
     _ = try settle(&loop, 10_000);
     gpu.fault.reset();
-    gpu.fault.failVk(.present, 0);
+    gpu.fault.failDriver(.present, 0);
     gate.dirty.store(true, .release);
     loop.wake();
     try std.testing.expect(waitFrames(&loop, 4, 10_000));
-    try std.testing.expect(gpu.fault.vkInjected());
+    try std.testing.expect(gpu.fault.driverInjected());
     gate.dirty.store(true, .release);
     loop.wake();
     try std.testing.expect(waitFrames(&loop, 5, 10_000));

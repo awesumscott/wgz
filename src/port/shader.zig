@@ -4,18 +4,17 @@
 //! pipeline can refuse a device that lacks the feature one needs.
 //!
 //! A module with no entry point is valid, but SPIR-V without an entry point is not valid Vulkan (`Linkage` is forbidden), so
-//! such a module has no `VkShaderModule`; any pipeline naming an entry point of it fails because it has none.
+//! such a module has no backend module (`hal.ShaderModule`); any pipeline naming an entry point of it fails because it has none.
 const std = @import("std");
 const c = @import("c");
 const abi = @import("shader_abi");
-const vk = @import("vk.zig");
+const hal = @import("hal.zig");
 const object = @import("object.zig");
 const events = @import("events.zig");
 const adapter_mod = @import("adapter.zig");
 const device_mod = @import("device.zig");
 
 const Allocator = std.mem.Allocator;
-const vc = vk.c;
 const Device = device_mod.Device;
 
 /// The first word of every SPIR-V module.
@@ -32,14 +31,6 @@ pub const Needs = struct {
     extended_formats: bool = false,
     write_without_format: bool = false,
     sample_rate_shading: bool = false,
-
-    /// The name of the first needed feature `have` lacks, or null.
-    pub fn missing(self: Needs, have: adapter_mod.Features) ?[]const u8 {
-        if (self.extended_formats and !have.shader_storage_image_extended_formats) return "shaderStorageImageExtendedFormats";
-        if (self.write_without_format and !have.shader_storage_image_write_without_format) return "shaderStorageImageWriteWithoutFormat";
-        if (self.sample_rate_shading and !have.sample_rate_shading) return "sampleRateShading";
-        return null;
-    }
 };
 
 /// The capabilities `words` (a module that passed `sourceFrom`) declare: its `OpCapability` instructions, which come first.
@@ -124,8 +115,8 @@ pub const ShaderModule = struct {
     needs: Needs = .{},
     /// The device features the module's directives need (the reflection's `requires`).
     requires: adapter_mod.FeatureSet = .empty,
-    /// Null for a module without entry points.
-    handle: vc.VkShaderModule = null,
+    /// The backend's module; null for a module without entry points.
+    hal: ?hal.ShaderModule = null,
 
     pub const kind: object.Kind = .shader_module;
 
@@ -175,12 +166,7 @@ pub const ShaderModule = struct {
         self.entries = list;
         self.needs = needsOf(src.words);
         if (list.len == 0) return;
-        const info: vc.VkShaderModuleCreateInfo = .{
-            .sType = vc.VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-            .codeSize = src.words.len * 4,
-            .pCode = src.words.ptr,
-        };
-        vk.call(dev.fns.vkCreateShaderModule, .{ dev.handle, &info, null, &self.handle }) catch |e| {
+        self.hal = dev.hal.createShaderModule(src.words) catch |e| {
             dev.failCreation("wgpuDeviceCreateShaderModule", "shader module", e);
             return e;
         };
@@ -189,7 +175,7 @@ pub const ShaderModule = struct {
     /// Frees the module.
     pub fn destroy(self: *ShaderModule) void {
         const dev = self.device;
-        if (self.handle != null) dev.fns.vkDestroyShaderModule.?(dev.handle, self.handle, null);
+        if (self.hal) |m| dev.hal.destroyShaderModule(m);
         self.arena.deinit();
         self.object.poison();
         dev.gpa().destroy(self);
@@ -247,19 +233,6 @@ test "needsOf reads the capabilities and stops at the first other instruction" {
     try testing.expectEqual(Needs{}, needsOf(words[0..5]));
     try testing.expectEqual(Needs{}, needsOf(&[_]u32{ spirv_magic, 0, 0, 0, 0, instr(17, 2) }));
     try testing.expectEqual(Needs{}, needsOf(&[_]u32{ spirv_magic, 0, 0, 0, 0, instr(17, 1), 35 }));
-}
-
-test "needs name the first feature a device lacks" {
-    const all: Needs = .{ .extended_formats = true, .write_without_format = true, .sample_rate_shading = true };
-    var have: adapter_mod.Features = .{ .shader_storage_image_extended_formats = true, .shader_storage_image_write_without_format = true, .sample_rate_shading = true };
-    try testing.expect(all.missing(have) == null);
-    have.sample_rate_shading = false;
-    try testing.expectEqualStrings("sampleRateShading", all.missing(have).?);
-    try testing.expect((Needs{}).missing(.{}) == null);
-    have.shader_storage_image_write_without_format = false;
-    try testing.expectEqualStrings("shaderStorageImageWriteWithoutFormat", all.missing(have).?);
-    have.shader_storage_image_extended_formats = false;
-    try testing.expectEqualStrings("shaderStorageImageExtendedFormats", all.missing(have).?);
 }
 
 test "a string view is its length, or null-terminated when it says so, or empty without data" {

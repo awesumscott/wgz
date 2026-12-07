@@ -3,7 +3,7 @@
 const std = @import("std");
 const c = @import("c");
 const abi = @import("shader_abi");
-const vk = @import("vk.zig");
+const hal = @import("hal.zig");
 const object = @import("object.zig");
 const events = @import("events.zig");
 const errors = @import("errors.zig");
@@ -12,7 +12,6 @@ const shader_mod = @import("shader.zig");
 const device_mod = @import("device.zig");
 
 const Allocator = std.mem.Allocator;
-const vc = vk.c;
 const Device = device_mod.Device;
 const ShaderModule = shader_mod.ShaderModule;
 const PipelineLayout = layout_mod.PipelineLayout;
@@ -99,7 +98,8 @@ pub const ComputePipeline = struct {
     /// A reference is held on each (null for an invalid pipeline).
     layout: ?*PipelineLayout = null,
     module: ?*ShaderModule = null,
-    handle: vc.VkPipeline = null,
+    /// The backend's pipeline (null for an invalid one).
+    hal: ?hal.ComputePipeline = null,
 
     pub const kind: object.Kind = .compute_pipeline;
 
@@ -131,7 +131,7 @@ pub const ComputePipeline = struct {
             .ok => |e| e,
             .bad => |m| return self.fail("{s}", .{m.text()}),
         };
-        if (module.needs.missing(dev.adapter.desc.features)) |feature| return self.fail("the module needs the device feature {s}, which this device lacks", .{feature});
+        if (dev.adapter.hal.shaderLacks(module.needs)) |feature| return self.fail("the module needs the device feature {s}, which this device lacks", .{feature});
         if (module.missingFeature(dev.features)) |lack| return self.fail("the module requires the feature {t}, which the device was not created with", .{lack});
         if (errors.validation) if (workgroupProblem(entry.workgroup_size, &dev.limits)) |m| return self.fail("{s}", .{m.text()});
 
@@ -140,32 +140,20 @@ pub const ComputePipeline = struct {
         const pipeline_layout = if (desc.layout != null) try explicitLayout(dev, op, desc.layout, &stages) else try autoLayout(dev, op, &stages);
         errdefer object.release(pipeline_layout);
 
-        const info: vc.VkComputePipelineCreateInfo = .{
-            .sType = vc.VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-            .stage = .{
-                .sType = vc.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                .stage = vc.VK_SHADER_STAGE_COMPUTE_BIT,
-                .module = module.handle,
-                .pName = entry.name.ptr,
-            },
-            .layout = pipeline_layout.handle,
-            .basePipelineIndex = -1,
-        };
-        var handle: vc.VkPipeline = null;
-        vk.call(dev.fns.vkCreateComputePipelines, .{ dev.handle, null, 1, &info, null, &handle }) catch |e| {
+        const made = dev.hal.createComputePipeline(&module.hal.?, entry.name, &pipeline_layout.hal.?) catch |e| {
             dev.failCreation("wgpuDeviceCreateComputePipeline", "compute pipeline", e);
             return e;
         };
         object.retain(module);
         self.module = module;
         self.layout = pipeline_layout;
-        self.handle = handle;
+        self.hal = made;
     }
 
     /// Frees the pipeline and drops its references.
     pub fn destroy(self: *ComputePipeline) void {
         const dev = self.device;
-        if (self.handle != null) dev.fns.vkDestroyPipeline.?(dev.handle, self.handle, null);
+        if (self.hal) |p| dev.hal.destroyComputePipeline(p);
         if (self.module) |m| object.release(m);
         if (self.layout) |l| object.release(l);
         self.object.poison();

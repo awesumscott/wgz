@@ -1,12 +1,12 @@
 //! Queue operations: `writeBuffer` through staging and pending writes, and `submit`.
 //!
 //! `submit` validates every command buffer of the call first (an invalid, already submitted or destroyed-resource one makes it
-//! an error that submits nothing from the call), then translates them under the device lock into one Vulkan command buffer and
-//! hands it to the queue, together with the pending writes, under the next serial. A Vulkan failure after that point loses the
+//! an error that submits nothing from the call), then translates them under the device lock into one backend command buffer and
+//! hands it to the queue, together with the pending writes, under the next serial. A backend failure after that point loses the
 //! device. Errors and loss reports are delivered after the lock is released.
 const std = @import("std");
 const c = @import("c");
-const vk = @import("vk.zig");
+const hal = @import("hal.zig");
 const object = @import("object.zig");
 const events = @import("events.zig");
 const errors = @import("errors.zig");
@@ -17,7 +17,6 @@ const buffer_mod = @import("buffer.zig");
 const texture_mod = @import("texture.zig");
 const format = @import("format.zig");
 
-const vc = vk.c;
 const Device = device_mod.Device;
 const Buffer = buffer_mod.Buffer;
 const Texture = texture_mod.Texture;
@@ -64,13 +63,13 @@ pub fn writeBuffer(dev: *Device, buf: *Buffer, offset: u64, data: []const u8) vo
     if (report) |r| dev.fail(r.kind, "wgpuQueueWriteBuffer", "{s}", .{r.message.text()});
 }
 
-fn writeLocked(dev: *Device, buf: *Buffer, offset: u64, data: []const u8) (vk.Error || error{OutOfMemory})!void {
-    const staging = try dev.createBufferLocked(buffer_mod.vkSize(data.len), vc.VK_BUFFER_USAGE_TRANSFER_SRC_BIT, .upload);
+fn writeLocked(dev: *Device, buf: *Buffer, offset: u64, data: []const u8) (hal.Error || error{OutOfMemory})!void {
+    const staging = try dev.createStagingLocked(buffer_mod.paddedSize(data.len));
     errdefer dev.freeBufferLocked(staging, 0);
-    @memcpy(staging.allocation.mapped.?[0..data.len], data);
+    @memcpy(staging.mapped().?[0..data.len], data);
     const cmd = try dev.pendingCommandsLocked();
     try dev.notePendingUseLocked(buf);
-    translate.copyFromStaging(dev, cmd, staging.buffer, buf, 0, offset, data.len);
+    translate.copyFromStaging(dev, cmd, &staging, buf, 0, offset, data.len);
     dev.freeBufferLocked(staging, dev.submitted + 1); // the serial of the submission that sends the copy
 }
 
@@ -112,7 +111,7 @@ pub fn writeTexture(dev: *Device, side: encoder.TextureSide, data: []const u8, l
     if (report) |r| dev.fail(r.kind, "wgpuQueueWriteTexture", "{s}", .{r.message.text()});
 }
 
-fn writeTextureLocked(dev: *Device, side: encoder.TextureSide, data: []const u8, layout: texture_mod.DataLayout, extent: texture_mod.Triple) (vk.Error || error{OutOfMemory})!void {
+fn writeTextureLocked(dev: *Device, side: encoder.TextureSide, data: []const u8, layout: texture_mod.DataLayout, extent: texture_mod.Triple) (hal.Error || error{OutOfMemory})!void {
     const tex: *Texture = @constCast(side.texture);
     const r = tex.resolved.?;
     const aspect = format.aspectOf(r.spec, side.aspect).?;
@@ -121,9 +120,9 @@ fn writeTextureLocked(dev: *Device, side: encoder.TextureSide, data: []const u8,
     const total = row_bytes * extent.y * extent.z;
     const src_row: u64 = if (layout.bytes_per_row == texture_mod.undefined_u32) row_bytes else layout.bytes_per_row;
     const src_rows: u64 = if (layout.rows_per_image == texture_mod.undefined_u32) extent.y else layout.rows_per_image;
-    const staging = try dev.createBufferLocked(buffer_mod.vkSize(total), vc.VK_BUFFER_USAGE_TRANSFER_SRC_BIT, .upload);
+    const staging = try dev.createStagingLocked(buffer_mod.paddedSize(total));
     errdefer dev.freeBufferLocked(staging, 0);
-    const out = staging.allocation.mapped.?;
+    const out = staging.mapped().?;
     var z: u64 = 0;
     while (z < extent.z) : (z += 1) {
         var y: u64 = 0;
@@ -135,9 +134,8 @@ fn writeTextureLocked(dev: *Device, side: encoder.TextureSide, data: []const u8,
     const cmd = try dev.pendingCommandsLocked();
     try dev.notePendingTextureLocked(tex);
     const texels: texture_mod.TexelRegion = .{ .mip = side.mip, .origin = side.origin, .aspect = aspect };
-    // The staging data is tightly packed: strides of zero say so, and Vulkan needs no more for one row or one image.
-    const copy = texture_mod.bufferImageRegion(tex.info, r, texels, extent, 0, if (extent.y == 1 and extent.z == 1) 0 else extent.x, if (extent.z == 1) 0 else extent.y);
-    translate.copyStagingToTexture(dev, cmd, staging.buffer, tex, copy, texels, extent);
+    // The staging data is tightly packed: strides of zero say so, and no more is needed for one row or one image.
+    translate.copyStagingToTexture(dev, cmd, &staging, tex, texels, extent, if (extent.y == 1 and extent.z == 1) 0 else extent.x, if (extent.z == 1) 0 else extent.y);
     dev.freeBufferLocked(staging, dev.submitted + 1); // the serial of the submission that sends the copy
 }
 
@@ -233,7 +231,7 @@ pub fn submit(dev: *Device, cbs: []const *CommandBuffer) void {
     if (report) |r| dev.fail(r.kind, "wgpuQueueSubmit", "{s}", .{r.message.text()});
 }
 
-/// Translates and submits. Returns null on success, else why not. Caller holds the mutex. On a Vulkan failure the command buffers
+/// Translates and submits. Returns null on success, else why not. Caller holds the mutex. On a backend failure the command buffers
 /// are consumed (the device is lost) and their references go to `leftover`.
 fn submitLocked(dev: *Device, cbs: []const *CommandBuffer, leftover: *std.ArrayList(device_mod.Ref)) (device_mod.SubmitError || error{OutOfMemory})!void {
     if (cbs.len == 0) return dev.flushLocked();

@@ -1,9 +1,10 @@
 //! Buffers: creation with zero-init and `mappedAtCreation`, mapping and the map state machine, `Destroy` and release.
 //!
-//! Memory: buffers without map usage go in `DEVICE_LOCAL` memory, `MAP_READ` in `HOST_VISIBLE` (cached preferred), `MAP_WRITE` in
-//! `HOST_VISIBLE|HOST_COHERENT`. Host-visible blocks stay mapped, so `GetMappedRange` is a slice of the persistent mapping;
-//! non-coherent ranges are invalidated when a read map completes and flushed on unmap. A `mappedAtCreation` buffer whose memory
-//! is not host-visible maps a staging allocation instead, and `unmap` records the copy into pending writes.
+//! Memory: buffers without map usage are device-local, `MAP_READ` ones in memory the CPU reads back, `MAP_WRITE` ones in memory it
+//! uploads from (`hal.MemoryClass`; the backend picks the memory). A host-visible buffer stays mapped, so `GetMappedRange` is a
+//! slice of the persistent mapping; non-coherent ranges are invalidated when a read map completes and flushed on unmap. A
+//! `mappedAtCreation` buffer whose memory is not host-visible maps a staging buffer instead, and `unmap` records the copy into
+//! pending writes.
 //!
 //! Map states: `unmapped`, `pending` (a `mapAsync` waiting for the GPU, or for its callback to fire) and `mapped`. The buffer owns
 //! the callback of a pending map, so whoever takes it (the callback's turn, `unmap`, `Destroy` or the last public release) fires
@@ -11,63 +12,16 @@
 //! mutex, and callbacks fire after it is released.
 const std = @import("std");
 const c = @import("c");
-const vk = @import("vk.zig");
 const object = @import("object.zig");
 const events = @import("events.zig");
 const errors = @import("errors.zig");
-const alloc = @import("alloc.zig");
+const hal = @import("hal.zig");
 const state_mod = @import("state.zig");
 const translate = @import("translate.zig");
 const device_mod = @import("device.zig");
 
 const Allocator = std.mem.Allocator;
-const vc = vk.c;
 const Device = device_mod.Device;
-
-// ---------------------------------------------------------------- memory
-
-/// Where a buffer's memory should live.
-pub const MemoryClass = enum {
-    device_local,
-    /// `MAP_READ`: the CPU reads what the GPU wrote.
-    readback,
-    /// `MAP_WRITE` and staging: the CPU writes, the GPU reads.
-    upload,
-
-    /// The property flags a memory type must have, and the ones it should have if it can.
-    pub fn flags(self: MemoryClass) struct { vc.VkMemoryPropertyFlags, vc.VkMemoryPropertyFlags } {
-        const visible = vc.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
-        return switch (self) {
-            .device_local => .{ 0, vc.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT },
-            .readback => .{ visible, vc.VK_MEMORY_PROPERTY_HOST_CACHED_BIT },
-            .upload => .{ visible | vc.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0 },
-        };
-    }
-};
-
-/// A Vulkan buffer and the memory it is bound to.
-pub const Memory = struct {
-    buffer: vc.VkBuffer,
-    allocation: alloc.Allocation,
-    coherent: bool,
-};
-
-/// The memory type among `type_bits` (`VkMemoryRequirements.memoryTypeBits`) that has every `required` flag and, among those, the
-/// most `preferred` ones (the lowest index on a tie); null when none has the required flags.
-pub fn chooseMemoryType(props: *const vc.VkPhysicalDeviceMemoryProperties, type_bits: u32, required: vc.VkMemoryPropertyFlags, preferred: vc.VkMemoryPropertyFlags) ?u32 {
-    var best: ?u32 = null;
-    var best_score: u32 = 0;
-    for (props.memoryTypes[0..props.memoryTypeCount], 0..) |ty, i| {
-        if (type_bits & (@as(u32, 1) << @intCast(i)) == 0) continue;
-        if (ty.propertyFlags & required != required) continue;
-        const score = @popCount(ty.propertyFlags & preferred);
-        if (best == null or score > best_score) {
-            best = @intCast(i);
-            best_score = score;
-        }
-    }
-    return best;
-}
 
 // ---------------------------------------------------------------- usage and validation
 
@@ -78,27 +32,15 @@ const usage_copy_dst: u64 = c.WGPUBufferUsage_CopyDst;
 const known_usage: u64 = usage_map_read | usage_map_write | usage_copy_src | usage_copy_dst | c.WGPUBufferUsage_Index |
     c.WGPUBufferUsage_Vertex | c.WGPUBufferUsage_Uniform | c.WGPUBufferUsage_Storage | c.WGPUBufferUsage_Indirect | c.WGPUBufferUsage_QueryResolve;
 
-/// The Vulkan usage of a WebGPU usage. Every buffer can be a transfer destination, for zero-init.
-pub fn vkUsage(usage: u64) vc.VkBufferUsageFlags {
-    var f: vc.VkBufferUsageFlags = vc.VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    if (usage & usage_copy_src != 0) f |= vc.VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-    if (usage & c.WGPUBufferUsage_Index != 0) f |= vc.VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
-    if (usage & c.WGPUBufferUsage_Vertex != 0) f |= vc.VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
-    if (usage & c.WGPUBufferUsage_Uniform != 0) f |= vc.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
-    if (usage & c.WGPUBufferUsage_Storage != 0) f |= vc.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-    if (usage & c.WGPUBufferUsage_Indirect != 0) f |= vc.VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
-    return f;
-}
-
 /// Where a buffer with `usage` lives.
-pub fn classOf(usage: u64) MemoryClass {
+pub fn classOf(usage: u64) hal.MemoryClass {
     if (usage & usage_map_read != 0) return .readback;
     if (usage & usage_map_write != 0) return .upload;
     return .device_local;
 }
 
-/// The size Vulkan is asked for: at least 4 and a multiple of 4, so zero-fill and the copies' alignment always work.
-pub fn vkSize(size: u64) u64 {
+/// The size the backend is asked for: at least 4 and a multiple of 4, so zero-fill and the copies' alignment always work.
+pub fn paddedSize(size: u64) u64 {
     return std.mem.alignForward(u64, @max(size, 4), 4);
 }
 
@@ -127,26 +69,6 @@ pub fn mapProblem(buf: []u8, usage: u64, buffer_size: u64, mode: u64, offset: u6
 
 // ---------------------------------------------------------------- the object
 
-const Sync = enum { flush, invalidate };
-
-/// Flushes or invalidates `[offset, offset + size)` of an allocation in non-coherent memory, rounded out to `nonCoherentAtomSize`
-/// (the allocation owns whole atoms, see `Device.createBufferLocked`, so the range never reaches a neighbour).
-fn syncAllocation(dev: *Device, a: alloc.Allocation, offset: u64, size: u64, how: Sync) vk.Error!void {
-    const atom: u64 = @max(dev.adapter.desc.limits.nonCoherentAtomSize, 1);
-    const begin = std.mem.alignBackward(u64, a.offset + offset, atom);
-    const end = @min(std.mem.alignForward(u64, a.offset + offset + size, atom), a.block_size);
-    const range: vc.VkMappedMemoryRange = .{
-        .sType = vc.VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
-        .memory = vk.handleFrom(vc.VkDeviceMemory, a.memory),
-        .offset = begin,
-        .size = end - begin,
-    };
-    switch (how) {
-        .flush => try vk.call(dev.fns.vkFlushMappedMemoryRanges, .{ dev.handle, 1, &range }),
-        .invalidate => try vk.call(dev.fns.vkInvalidateMappedMemoryRanges, .{ dev.handle, 1, &range }),
-    }
-}
-
 /// How a mapped buffer may be used.
 pub const MapMode = enum { read, write };
 
@@ -170,7 +92,7 @@ const Mapped = struct {
     offset: u64,
     size: u64,
     /// Mapped at creation; a staging copy stands in for memory the CPU cannot see.
-    staging: ?Memory,
+    staging: ?hal.Buffer,
 };
 
 const Map = union(enum) {
@@ -194,9 +116,8 @@ pub const Buffer = struct {
     usage: u64,
 
     // Guarded by `device.mutex`.
-    vk_buffer: vc.VkBuffer = null,
-    allocation: ?alloc.Allocation = null,
-    coherent: bool = true,
+    /// The backend's buffer; null on an invalid buffer and once destroyed.
+    hal: ?hal.Buffer = null,
     tracker: state_mod.BufferState = .{},
     /// The serial of the last submission (or pending write) that uses the buffer.
     last_use_serial: u64 = 0,
@@ -234,41 +155,39 @@ pub const Buffer = struct {
         return self;
     }
 
-    /// Creates the Vulkan buffer and memory, zero-initialises it and applies `mappedAtCreation`. Caller holds the device mutex;
-    /// on failure nothing is left behind.
-    fn allocateLocked(self: *Buffer, mapped_at_creation: bool) (vk.Error || error{OutOfMemory})!void {
+    /// Creates the backend's buffer, zero-initialises it and applies `mappedAtCreation`. Caller holds the device mutex; on failure
+    /// nothing is left behind.
+    fn allocateLocked(self: *Buffer, mapped_at_creation: bool) (hal.Error || error{OutOfMemory})!void {
         const dev = self.device;
-        const size = vkSize(self.size);
-        const mem = try dev.createBufferLocked(size, vkUsage(self.usage), classOf(self.usage));
+        const size = paddedSize(self.size);
+        const mem = try dev.createBufferLocked(size, self.usage, classOf(self.usage));
         errdefer dev.freeBufferLocked(mem, 0);
-        const host_visible = mem.allocation.mapped != null;
+        const host_view = mem.mapped();
 
-        var staging: ?Memory = null;
-        if (mapped_at_creation and !host_visible) {
-            const s = try dev.createBufferLocked(size, vc.VK_BUFFER_USAGE_TRANSFER_SRC_BIT, .upload);
-            @memset(s.allocation.mapped.?[0..size], 0);
+        var staging: ?hal.Buffer = null;
+        if (mapped_at_creation and host_view == null) {
+            const s = try dev.createStagingLocked(size);
+            @memset(s.mapped().?[0..size], 0);
             staging = s;
         }
         errdefer if (staging) |s| dev.freeBufferLocked(s, 0);
 
         // The fill is the last fallible step: once recorded, the buffer must live until the pending writes retire.
-        if (host_visible) {
-            @memset(mem.allocation.mapped.?[0..size], 0);
+        if (host_view) |bytes| {
+            @memset(bytes[0..size], 0);
             // Non-coherent memory keeps the zeros in the CPU's cache until flushed; the first read map invalidates it.
-            if (!mem.coherent) try syncAllocation(dev, mem.allocation, 0, size, .flush);
+            if (!mem.coherent()) try dev.hal.syncBuffer(&mem, 0, size, .flush);
         } else if (staging == null) {
             const cmd = try dev.pendingCommandsLocked();
             try dev.notePendingUseLocked(self);
-            dev.fns.vkCmdFillBuffer.?(cmd, mem.buffer, 0, size, 0);
+            dev.hal.clearBuffer(cmd, &mem, 0, size);
             _ = self.tracker.use(.copy_dst);
         }
-        self.vk_buffer = mem.buffer;
-        self.allocation = mem.allocation;
-        self.coherent = mem.coherent;
+        self.hal = mem;
         if (mapped_at_creation) self.map = .{ .mapped = .{ .mode = .write, .offset = 0, .size = self.size, .staging = staging } };
     }
 
-    /// Frees the buffer once its last reference is gone: nothing uses it any more, so its Vulkan objects go at the next retire.
+    /// Frees the buffer once its last reference is gone: nothing uses it any more, so the backend's buffer goes at the next retire.
     pub fn destroy(self: *Buffer) void {
         const dev = self.device;
         dev.mutex.lock();
@@ -279,17 +198,16 @@ pub const Buffer = struct {
         object.release(dev);
     }
 
-    /// Gives the Vulkan buffer and memory (and a staging copy) to the device's deferred frees. Caller holds the mutex.
+    /// Gives the backend's buffer (and a staging copy) to the device's deferred frees. Caller holds the mutex.
     fn releaseResourcesLocked(self: *Buffer) void {
         const dev = self.device;
         if (self.map == .mapped) {
             if (self.map.mapped.staging) |s| dev.freeBufferLocked(s, 0);
             self.map = .unmapped;
         }
-        if (self.allocation) |a| {
-            dev.freeBufferLocked(.{ .buffer = self.vk_buffer, .allocation = a, .coherent = self.coherent }, self.last_use_serial);
-            self.vk_buffer = null;
-            self.allocation = null;
+        if (self.hal) |b| {
+            dev.freeBufferLocked(b, self.last_use_serial);
+            self.hal = null;
         }
     }
 
@@ -449,14 +367,14 @@ pub const Buffer = struct {
     }
 
     /// The GPU is done with the buffer: it becomes mapped, its range invalidated if the memory is not coherent.
-    fn finishMapLocked(self: *Buffer, p: Pending) vk.Error!void {
-        if (p.mode == .read and !self.coherent) try self.syncRange(p.offset, p.size, .invalidate);
+    fn finishMapLocked(self: *Buffer, p: Pending) hal.Error!void {
+        if (p.mode == .read and !self.hal.?.coherent()) try self.syncRange(p.offset, p.size, .invalidate);
         self.map = .{ .mapped = .{ .mode = p.mode, .offset = p.offset, .size = p.size, .staging = null } };
     }
 
     /// Flushes or invalidates `[offset, offset + size)` of the buffer's non-coherent memory.
-    fn syncRange(self: *Buffer, offset: u64, size: u64, how: Sync) vk.Error!void {
-        return syncAllocation(self.device, self.allocation.?, offset, size, how);
+    fn syncRange(self: *Buffer, offset: u64, size: u64, how: hal.HostSync) hal.Error!void {
+        return self.device.hal.syncBuffer(&self.hal.?, offset, size, how);
     }
 
     /// A pending map taken out of its buffer, to be resolved with no lock held.
@@ -515,7 +433,7 @@ pub const Buffer = struct {
                 } else self.uploadStagingLocked(s, &lost) catch |e| {
                     problem = std.fmt.bufPrint(&text, "cannot upload the initial contents: {t}", .{e}) catch "cannot upload the initial contents";
                 };
-            } else if (m.mode == .write and !self.coherent) {
+            } else if (m.mode == .write and !self.hal.?.coherent()) {
                 self.syncRange(m.offset, m.size, .flush) catch |e| {
                     problem = std.fmt.bufPrint(&text, "cannot flush the mapped range: {t}", .{e}) catch "cannot flush the mapped range";
                 };
@@ -530,7 +448,7 @@ pub const Buffer = struct {
 
     /// Records the copy of the staging buffer of a buffer mapped at creation into pending writes, and frees the staging memory
     /// when that submission completes. Caller holds the mutex.
-    fn uploadStagingLocked(self: *Buffer, staging: Memory, lost: *?events.Entry) (vk.Error || error{OutOfMemory})!void {
+    fn uploadStagingLocked(self: *Buffer, staging: hal.Buffer, lost: *?events.Entry) (hal.Error || error{OutOfMemory})!void {
         const dev = self.device;
         errdefer dev.freeBufferLocked(staging, 0);
         const cmd = dev.pendingCommandsLocked() catch |e| {
@@ -538,7 +456,7 @@ pub const Buffer = struct {
             return e;
         };
         try dev.notePendingUseLocked(self);
-        translate.copyFromStaging(dev, cmd, staging.buffer, self, 0, 0, vkSize(self.size));
+        translate.copyFromStaging(dev, cmd, &staging, self, 0, 0, paddedSize(self.size));
         dev.freeBufferLocked(staging, dev.submitted + 1);
     }
 
@@ -558,7 +476,7 @@ pub const Buffer = struct {
         const len: u64 = if (size == std.math.maxInt(usize)) end - offset else size;
         if (len > end - offset) return null;
         if (errors.validation and (offset % 8 != 0 or len % 4 != 0)) return null;
-        const base = (if (m.staging) |s| s.allocation.mapped else self.allocation.?.mapped).?;
+        const base = (if (m.staging) |*s| s.mapped() else self.hal.?.mapped()).?;
         return base + offset;
     }
 };
