@@ -445,7 +445,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M978VH3` DXIL X3: resources and textures
+- [s] `01M978VH3` DXIL X3: resources and textures
 
   <details><summary>Buffers, textures, samplers, arrayLength, resource metadata, PSV0, draw…</summary>
 
@@ -454,6 +454,8 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
   Accepts: every shader of wgz's set validates; goldens; the register and space of each binding read back.
 
   Design: docs/design/d3d12-backend.md.
+
+  Landed 4ff0cb4. All 21 wgz shaders validate; 194/197 accept cases and corpus (the rest: one oversize workgroup, two without IR). Kept dx.valver 1.10 / 60-byte PSV0. System constants at b0 space8 (draw: first vertex/instance; dispatch: num_workgroups). clamp_buffer_indices built, off by default (B5 decides). Follow-ups: B7 confirm SV_VertexID excludes BaseVertexLocation; B6/B10 indirect dispatch supplies num_workgroups (ExecuteIndirect root constants); B10 TypedUAVLoadAdditionalFormats.
 
   </details>
 
