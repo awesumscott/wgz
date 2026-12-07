@@ -203,7 +203,7 @@ A feature is reported when the device has it and its slice has landed. Until D7 
 
 ## Selection
 
-- `-Dgpu-impl=port` is unchanged. `-Dgpu-backends=` (port builds) names the backends compiled in: `vulkan` on Linux and Android; on Windows `vulkan` until D8, then `vulkan,d3d12`. `d3d12` for a non-Windows target is a configure error.
+- `-Dgpu-impl=port` is unchanged. `-Dgpu-backends=` (port builds) names the backends compiled in: `vulkan` on Linux and Android; on Windows `vulkan` until D8, then `vulkan,d3d12` (owner ruling). Any of `vulkan`, `d3d12` or `vulkan,d3d12` may be named on Windows. `d3d12` for a non-Windows target is a configure error.
 - `gpu.backends` is the comptime set. `-Dshader-format=auto` gives a port build the payloads of its backends.
 - `backend_type`:
   - `.vulkan` or `.d3d12` asks for that backend only, and is `Unavailable` when it is not compiled in or has no accepted adapter;
@@ -236,6 +236,7 @@ Each is done under the gate of `vulkan-backend.md` ("Slices"), tests first.
 18. **D9, composition surface.** `forComposition`, `compositionSwapChain`, `setCompositionScale`. Depends on D2. Tests: on the fake; a present to an unattached composition swapchain on the Arc; a Vulkan adapter refused for it.
 19. **D10, native features.** The lowerings above for every N slice that landed before D7; later N slices carry their own. Depends on D8.
 
-## Owner question
+## Owner ruling (2026-12-06)
 
-Whether a default Windows build carries both backends. The deciding variable is whether a consumer's default binary must start on a machine with no Vulkan 1.3 driver, against the size D8 measures for the second backend and the second shader payload. This design says yes, from D8 on; `-Dgpu-backends=vulkan` keeps today's binary.
+A default Windows build carries both backends from D8 on. `-Dgpu-backends` picks the set at build time (`vulkan`, `d3d12` or `vulkan,d3d12`), and `backend_type` pins one at run time.
+

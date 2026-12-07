@@ -500,6 +500,8 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   Design: docs/design/d3d12-backend.md.
 
+  Owner ruling 2026-12-06: -Dgpu-backends accepts vulkan, d3d12 or vulkan,d3d12 on Windows. Accepts also: each of the three builds on Windows, and a build with one backend contains no code or shader payload for the other (checked by symbol or payload absence).
+
   </details>
 
 - [ ] `01M978VH5` D3D12 B1: bindings, adapters, device, queue
@@ -593,6 +595,8 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
   Accepts: empty skip lists on both D3D12 legs (Arc, WARP); an acid table per tile for WARP and the Arc; a differential leg (acid and exec through both backends on the Arc); backend_type .default chooses per machine on Windows (Vulkan 1.3 device, else D3D12 hardware, else WARP); the Windows default set becomes vulkan,d3d12; the two-backend demo size recorded in zig-webgpu-port.md.
 
   Design: docs/design/d3d12-backend.md.
+
+  Owner ruling 2026-12-06: the default Windows set becomes vulkan,d3d12 here; -Dgpu-backends=vulkan or =d3d12 still builds a single-backend binary, and backend_type pins one at run time. Record the size of all three builds.
 
   </details>
 
