@@ -174,7 +174,9 @@ pub fn submitProblem(dev: *const Device, cbs: []const *CommandBuffer) ?events.Me
             },
             .set_vertex_buffer => |v| if (bufferProblem(v.buffer)) |m| return m,
             .set_index_buffer => |v| if (bufferProblem(v.buffer)) |m| return m,
-            .end_render_pass, .begin_compute_pass, .set_compute_pipeline, .dispatch => {},
+            .begin_compute_pass => |timestamps| if (timestamps) |ts| if (ts.set.stateProblem()) |m| return .print("a compute pass writes timestamps, but {s}", .{m}),
+            .write_timestamp => |q| if (q.set.stateProblem()) |m| return .print("a pass writes a timestamp, but {s}", .{m}),
+            .end_render_pass, .end_compute_pass, .set_compute_pipeline, .dispatch => {},
             .set_render_pipeline, .set_viewport, .set_scissor, .set_stencil_reference, .draw, .draw_indexed, .push_debug_group, .pop_debug_group => {},
             .set_bind_group => |g| if (g.group.useProblem()) |m| return m,
         };

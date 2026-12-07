@@ -72,7 +72,7 @@ fn createEverything(h: *Headless) !void {
     defer cp.deinit();
     const enc = try d.createCommandEncoder(null);
     defer enc.deinit();
-    const cpass = try enc.beginComputePass(null);
+    const cpass = try enc.beginComputePass(.{});
     cpass.end();
     cpass.deinit();
     const rpass = try enc.beginRenderPass(.{ .color_attachments = &.{.{ .view = view.handle, .load_op = .clear, .store_op = .store }} });

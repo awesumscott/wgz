@@ -1,7 +1,8 @@
 //! wgz web demo: animated clear colour, a pointer-steerable triangle, pointer event logging, and a
 //! keyboard, text and focus event logging (Enter toggles text input; with it on, typed characters and IME text are
 //! logged as `text`, with it off only `key` events arrive), and the acid scenes (`wgz.acid`): rendered once at startup, read back with
-//! `mapAsync`, compared with the embedded references and logged per tile as `acid <scene>/<tile>: OK` or `FAILED (...)`.
+//! `mapAsync`, compared with the embedded references and logged per tile as `acid <scene>/<tile>: OK` or `FAILED (...)`; and the
+//! timing check (`wgz.timing_check`), logged as `timing compute: OK (...)` or `FAILED (...)`.
 const std = @import("std");
 const wgz = @import("wgz");
 const gpu = wgz.gpu;
@@ -77,6 +78,7 @@ pub fn init(host: web.Host) !void {
     const note = "hello from wasm";
     demo_note(note.ptr, note.len);
     try startAcid(host.device, state.queue);
+    try startTiming(host.device, state.queue);
 }
 
 /// Frames drawn before the idle-gated page (`?idle=1`) starts answering `.idle`; by then the acid readbacks have been submitted.
@@ -216,4 +218,29 @@ fn onAcidMapped(status: gpu.MapStatus, ctx: ?*anyopaque) void {
         const rep = acid.reportTile(&line, scene, t, got, &want);
         if (rep.ok) std.log.info("{s}", .{rep.text}) else std.log.err("{s}", .{rep.text});
     }
+}
+
+// ---------------------------------------------------------------- timing check
+
+/// The timing check (`wgz.timing_check`), run once at startup on a device with `timestamp-query`.
+var timing: wgz.timing_check.ComputeTiming = undefined;
+
+/// Starts the timing check, or logs `timing compute: SKIPPED` without `timestamp-query`; `onTiming` logs the result.
+fn startTiming(device: gpu.Device, queue: gpu.Queue) !void {
+    if (!device.hasFeature(.timestamp_query)) {
+        std.log.info("timing compute: SKIPPED (no timestamp-query)", .{});
+        return;
+    }
+    try timing.start(device, queue, onTiming);
+}
+
+/// Logs `timing compute: OK (...)`, which the smoke test waits for, or `timing compute: FAILED (...)` as an error.
+fn onTiming(run: *wgz.timing_check.ComputeTiming) void {
+    const v = run.result().?;
+    if (v.ok()) {
+        std.log.info("timing compute: OK (compute {d} ns, frame {d} ns)", .{ v.compute_ns, v.frame_ns });
+    } else {
+        std.log.err("timing compute: FAILED (compute {d} ns, frame {d} ns)", .{ v.compute_ns, v.frame_ns });
+    }
+    run.deinit();
 }

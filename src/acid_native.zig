@@ -7,7 +7,12 @@ const Headless = @import("headless.zig");
 
 /// Renders `scene` on `h` and copies its image (`scene.byteSize()` bytes, `acid.row_bytes` per row) into `out`.
 pub fn readScene(h: *Headless, scene: *const acid.Scene, out: []u8) !void {
-    const rendered = try acid.render(h.device, h.queue, scene);
+    return readSceneWith(h, scene, out, true);
+}
+
+/// As `readScene`, through `acid.renderWith`: with `use_features` false every tile takes its fallback.
+pub fn readSceneWith(h: *Headless, scene: *const acid.Scene, out: []u8, use_features: bool) !void {
+    const rendered = try acid.renderWith(h.device, h.queue, scene, use_features);
     defer rendered.deinit();
     const size = scene.byteSize();
     try rendered.readback.mapBlocking(h.device, .{ .read = true }, 0, size);

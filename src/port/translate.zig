@@ -387,7 +387,7 @@ fn beginPass(dev: *Device, cmd: vc.VkCommandBuffer, pass: *const encoder.RenderP
         .pDepthAttachment = if (pass.depth) |d| (if (d.has_depth) &depth_info else null) else null,
         .pStencilAttachment = if (pass.depth) |d| (if (d.has_stencil) &stencil_info else null) else null,
     };
-    if (pass.timestamps) |ts| beginTimestamps(dev, cmd, ts, serial);
+    beginTimestamps(dev, cmd, pass.timestamps, rest, serial);
     dev.fns.vkCmdBeginRendering.?(cmd, &rendering);
     const viewport = vkViewport(0, 0, @floatFromInt(pass.width), @floatFromInt(pass.height), 0, 1);
     dev.fns.vkCmdSetViewport.?(cmd, 0, 1, &viewport);
@@ -402,21 +402,48 @@ fn writeTimestamp(dev: *Device, cmd: vc.VkCommandBuffer, set: *query_mod.QuerySe
     dev.fns.vkCmdWriteTimestamp2.?(cmd, vc.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, set.pool, index);
 }
 
-/// Resets the queries a pass writes (Vulkan wants a query reset before every write, and a reset is not allowed inside a render
-/// pass) and writes its beginning timestamp. The set is stamped with the submission's serial.
-fn beginTimestamps(dev: *Device, cmd: vc.VkCommandBuffer, ts: encoder.TimestampWrites, serial: u64) void {
-    ts.set.last_use_serial = serial;
-    if (ts.begin) |b| {
-        if (ts.end) |e| {
-            if (e == b + 1) {
-                dev.fns.vkCmdResetQueryPool.?(cmd, ts.set.pool, b, 2);
-            } else {
-                dev.fns.vkCmdResetQueryPool.?(cmd, ts.set.pool, b, 1);
-                dev.fns.vkCmdResetQueryPool.?(cmd, ts.set.pool, e, 1);
-            }
-        } else dev.fns.vkCmdResetQueryPool.?(cmd, ts.set.pool, b, 1);
-        writeTimestamp(dev, cmd, ts.set, b);
-    } else if (ts.end) |e| dev.fns.vkCmdResetQueryPool.?(cmd, ts.set.pool, e, 1);
+/// The query resets of one pass, merged into runs of adjacent queries of one set as they are added.
+const PassResets = struct {
+    dev: *Device,
+    cmd: vc.VkCommandBuffer,
+    serial: u64,
+    run: ?struct { set: *query_mod.QuerySet, first: u32, count: u32 } = null,
+
+    /// Resets query `index` of `set`, with the run before it when it extends it. The set is stamped with the submission's serial.
+    fn add(self: *PassResets, set: *query_mod.QuerySet, index: u32) void {
+        set.last_use_serial = self.serial;
+        if (self.run) |*r| if (r.set == set and r.first + r.count == index) {
+            r.count += 1;
+            return;
+        };
+        self.flush();
+        self.run = .{ .set = set, .first = index, .count = 1 };
+    }
+
+    /// Records the run being gathered.
+    fn flush(self: *PassResets) void {
+        const r = self.run orelse return;
+        self.dev.fns.vkCmdResetQueryPool.?(self.cmd, r.set.pool, r.first, r.count);
+        self.run = null;
+    }
+};
+
+/// Resets every query a pass writes, `ts` at its ends and the timestamps written inside it (`rest` being what the pass records),
+/// and writes its beginning timestamp. Vulkan wants a query reset before every write and allows no reset inside a render pass,
+/// so the resets all come before the pass; the encoder made sure the pass writes each query once.
+fn beginTimestamps(dev: *Device, cmd: vc.VkCommandBuffer, ts: ?encoder.TimestampWrites, rest: []const encoder.Command, serial: u64) void {
+    var resets: PassResets = .{ .dev = dev, .cmd = cmd, .serial = serial };
+    if (ts) |w| {
+        if (w.begin) |b| resets.add(w.set, b);
+        if (w.end) |e| resets.add(w.set, e);
+    }
+    for (rest) |command| switch (command) {
+        .end_render_pass, .end_compute_pass => break,
+        .write_timestamp => |q| resets.add(q.set, q.index),
+        else => {},
+    };
+    resets.flush();
+    if (ts) |w| if (w.begin) |b| writeTimestamp(dev, cmd, w.set, b);
 }
 
 /// Records a `resolveQuerySet`: the queries the command buffer wrote are copied as 64-bit values, each run in one call, with the
@@ -662,7 +689,16 @@ pub fn record(dev: *Device, cmd: vc.VkCommandBuffer, cbs: []const *encoder.Comma
                 pass_timestamps = null;
             },
             .resolve_query_set => |r| resolveQueries(dev, cmd, r, serial),
-            .begin_compute_pass => compute = .{},
+            .begin_compute_pass => |ts| {
+                compute = .{};
+                pass_timestamps = ts;
+                beginTimestamps(dev, cmd, ts, cb.commands[at + 1 ..], serial);
+            },
+            .end_compute_pass => {
+                if (pass_timestamps) |ts| if (ts.end) |e| writeTimestamp(dev, cmd, ts.set, e);
+                pass_timestamps = null;
+            },
+            .write_timestamp => |q| writeTimestamp(dev, cmd, q.set, q.index),
             .set_compute_pipeline => |p| compute.pipeline = p,
             .set_bind_group => |g| if (in_render) {
                 render.groups[g.index] = g.group;

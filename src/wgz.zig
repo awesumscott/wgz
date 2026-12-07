@@ -19,6 +19,9 @@ pub const headless = if (gpu.is_wasm) struct {} else @import("headless.zig");
 /// Acid-style scenes (grids of one-feature tiles), their comparator and references; every target renders the same commands.
 pub const acid = @import("acid.zig");
 
+/// A self-check of GPU timestamps (a timed compute pass inside a timed frame) that the native tests and the web demo both run.
+pub const timing_check = @import("timing_check.zig");
+
 /// Native driver of the acid scenes: blocking readback and PNG output (native only).
 pub const acid_native = if (gpu.is_wasm) struct {} else @import("acid_native.zig");
 

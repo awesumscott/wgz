@@ -28,6 +28,9 @@ pub const Impl = @TypeOf(options.gpu_impl);
 /// What implements `webgpu.h` in this build.
 pub const impl: Impl = options.gpu_impl;
 
+/// The port, for its entry points beyond webgpu.h (`src/port/ext.zig`); only a port build has it.
+const wgz_port = if (impl == .port) @import("wgz_port") else struct {};
+
 /// Whether this build reports validation errors: true on wgpu-native and the web, the build's `-Dport-validation` on the port.
 /// Tests that assert a validation error skip when it is false.
 pub const validates: bool = impl != .port or options.port_validation;
@@ -93,21 +96,41 @@ pub const TextureFormat = enum(u32) {
     r8_snorm = c.WGPUTextureFormat_R8Snorm,
     r8_uint = c.WGPUTextureFormat_R8Uint,
     r8_sint = c.WGPUTextureFormat_R8Sint,
+    r16_unorm = c.WGPUTextureFormat_R16Unorm,
+    r16_snorm = c.WGPUTextureFormat_R16Snorm,
     r16_uint = c.WGPUTextureFormat_R16Uint,
+    r16_sint = c.WGPUTextureFormat_R16Sint,
     r16_float = c.WGPUTextureFormat_R16Float,
     rg8_unorm = c.WGPUTextureFormat_RG8Unorm,
+    rg8_snorm = c.WGPUTextureFormat_RG8Snorm,
+    rg8_uint = c.WGPUTextureFormat_RG8Uint,
+    rg8_sint = c.WGPUTextureFormat_RG8Sint,
     r32_float = c.WGPUTextureFormat_R32Float,
     r32_uint = c.WGPUTextureFormat_R32Uint,
     r32_sint = c.WGPUTextureFormat_R32Sint,
+    rg16_unorm = c.WGPUTextureFormat_RG16Unorm,
+    rg16_snorm = c.WGPUTextureFormat_RG16Snorm,
+    rg16_uint = c.WGPUTextureFormat_RG16Uint,
+    rg16_sint = c.WGPUTextureFormat_RG16Sint,
     rg16_float = c.WGPUTextureFormat_RG16Float,
     rgba8_unorm = c.WGPUTextureFormat_RGBA8Unorm,
     rgba8_unorm_srgb = c.WGPUTextureFormat_RGBA8UnormSrgb,
+    rgba8_snorm = c.WGPUTextureFormat_RGBA8Snorm,
     rgba8_uint = c.WGPUTextureFormat_RGBA8Uint,
+    rgba8_sint = c.WGPUTextureFormat_RGBA8Sint,
+    rgb10_a2_uint = c.WGPUTextureFormat_RGB10A2Uint,
     rgb10_a2_unorm = c.WGPUTextureFormat_RGB10A2Unorm,
+    rg11_b10_ufloat = c.WGPUTextureFormat_RG11B10Ufloat,
     bgra8_unorm = c.WGPUTextureFormat_BGRA8Unorm,
     bgra8_unorm_srgb = c.WGPUTextureFormat_BGRA8UnormSrgb,
     rg32_float = c.WGPUTextureFormat_RG32Float,
+    rgba16_unorm = c.WGPUTextureFormat_RGBA16Unorm,
+    rgba16_snorm = c.WGPUTextureFormat_RGBA16Snorm,
+    rgba16_uint = c.WGPUTextureFormat_RGBA16Uint,
+    rgba16_sint = c.WGPUTextureFormat_RGBA16Sint,
     rgba16_float = c.WGPUTextureFormat_RGBA16Float,
+    rgba32_uint = c.WGPUTextureFormat_RGBA32Uint,
+    rgba32_sint = c.WGPUTextureFormat_RGBA32Sint,
     rgba32_float = c.WGPUTextureFormat_RGBA32Float,
     depth16_unorm = c.WGPUTextureFormat_Depth16Unorm,
     stencil8 = c.WGPUTextureFormat_Stencil8,
@@ -121,10 +144,12 @@ pub const TextureFormat = enum(u32) {
     pub fn texelSize(self: TextureFormat) ?u32 {
         return switch (self) {
             .r8_unorm, .r8_snorm, .r8_uint, .r8_sint => 1,
-            .r16_uint, .r16_float, .rg8_unorm => 2,
-            .r32_float, .r32_uint, .r32_sint, .rg16_float, .rgb10_a2_unorm, .rgba8_unorm, .rgba8_unorm_srgb, .rgba8_uint, .bgra8_unorm, .bgra8_unorm_srgb, .depth32_float => 4,
-            .rg32_float, .rgba16_float => 8,
-            .rgba32_float => 16,
+            .r16_unorm, .r16_snorm, .r16_uint, .r16_sint, .r16_float, .rg8_unorm, .rg8_snorm, .rg8_uint, .rg8_sint => 2,
+            .r32_float, .r32_uint, .r32_sint, .rg16_unorm, .rg16_snorm, .rg16_uint, .rg16_sint, .rg16_float => 4,
+            .rgba8_unorm, .rgba8_unorm_srgb, .rgba8_snorm, .rgba8_uint, .rgba8_sint, .rgb10_a2_uint, .rgb10_a2_unorm, .rg11_b10_ufloat => 4,
+            .bgra8_unorm, .bgra8_unorm_srgb, .depth32_float => 4,
+            .rg32_float, .rgba16_unorm, .rgba16_snorm, .rgba16_uint, .rgba16_sint, .rgba16_float => 8,
+            .rgba32_uint, .rgba32_sint, .rgba32_float => 16,
             else => null,
         };
     }
@@ -641,6 +666,14 @@ pub const PassTimestampWrites = struct {
     query_set: QuerySet,
     beginning: ?u32 = null,
     end: ?u32 = null,
+
+    fn toC(self: PassTimestampWrites) c.WGPUPassTimestampWrites {
+        return .{
+            .querySet = self.query_set.handle,
+            .beginningOfPassWriteIndex = self.beginning orelse query_index_undefined,
+            .endOfPassWriteIndex = self.end orelse query_index_undefined,
+        };
+    }
 };
 
 /// The depth/stencil attachment of a render pass.
@@ -690,6 +723,13 @@ pub const RenderPassDescriptor = struct {
     label: ?[]const u8 = null,
     color_attachments: []const RenderPassColorAttachment,
     depth_stencil: ?RenderPassDepthStencilAttachment = null,
+    /// Timestamps at the pass boundaries; needs the `timestamp_query` feature.
+    timestamp_writes: ?PassTimestampWrites = null,
+};
+
+/// Compute pass description.
+pub const ComputePassDescriptor = struct {
+    label: ?[]const u8 = null,
     /// Timestamps at the pass boundaries; needs the `timestamp_query` feature.
     timestamp_writes: ?PassTimestampWrites = null,
 };
@@ -1499,11 +1539,7 @@ pub const CommandEncoder = struct {
     pub fn beginRenderPass(self: CommandEncoder, d: RenderPassDescriptor) Error!RenderPass {
         if (fault.hit(.render_pass)) return error.CreateFailed;
         var tw: c.WGPUPassTimestampWrites = undefined;
-        if (d.timestamp_writes) |w| tw = .{
-            .querySet = w.query_set.handle,
-            .beginningOfPassWriteIndex = w.beginning orelse query_index_undefined,
-            .endOfPassWriteIndex = w.end orelse query_index_undefined,
-        };
+        if (d.timestamp_writes) |w| tw = w.toC();
         var dsa: c.WGPURenderPassDepthStencilAttachment = undefined;
         if (d.depth_stencil) |x| dsa = x.toC();
         const cd: c.WGPURenderPassDescriptor = .{
@@ -1516,9 +1552,11 @@ pub const CommandEncoder = struct {
         return .{ .handle = try made(c.wgpuCommandEncoderBeginRenderPass(self.handle, &cd)) };
     }
     /// Begins a compute pass; end it with `ComputePass.end` then `deinit`.
-    pub fn beginComputePass(self: CommandEncoder, label: ?[]const u8) Error!ComputePass {
+    pub fn beginComputePass(self: CommandEncoder, d: ComputePassDescriptor) Error!ComputePass {
         if (fault.hit(.compute_pass)) return error.CreateFailed;
-        const cd: c.WGPUComputePassDescriptor = .{ .label = sv(label) };
+        var tw: c.WGPUPassTimestampWrites = undefined;
+        if (d.timestamp_writes) |w| tw = w.toC();
+        const cd: c.WGPUComputePassDescriptor = .{ .label = sv(d.label), .timestampWrites = if (d.timestamp_writes != null) &tw else null };
         return .{ .handle = try made(c.wgpuCommandEncoderBeginComputePass(self.handle, &cd)) };
     }
     /// Writes `count` resolved query results (8 bytes each) from `first` into `dst` (needs `query_resolve`) at `dst_offset` (a multiple of 256).
@@ -1580,6 +1618,13 @@ pub const RenderPass = struct {
     pub fn popDebugGroup(self: RenderPass) void {
         c.wgpuRenderPassEncoderPopDebugGroup(self.handle);
     }
+    /// Writes a timestamp into query `index` of `qs` when the GPU reaches this point of the pass; needs the
+    /// `timestamp_query_inside_passes` feature (native tier). The pass must write nothing else into that query. On a device without
+    /// the feature it is a validation error and records nothing; a build that can never have it (`Feature.possible`) records nothing.
+    pub fn writeTimestamp(self: RenderPass, qs: QuerySet, index: u32) void {
+        if (comptime !Feature.timestamp_query_inside_passes.possible()) return;
+        wgz_port.ext.renderPassWriteTimestamp(self.handle, qs.handle, index);
+    }
     /// Selects the pipeline.
     pub fn setPipeline(self: RenderPass, p: RenderPipeline) void {
         c.wgpuRenderPassEncoderSetPipeline(self.handle, p.handle);
@@ -1634,6 +1679,13 @@ pub const ComputePass = struct {
     /// Ends the pass.
     pub fn end(self: ComputePass) void {
         c.wgpuComputePassEncoderEnd(self.handle);
+    }
+    /// Writes a timestamp into query `index` of `qs` when the GPU reaches this point of the pass; needs the
+    /// `timestamp_query_inside_passes` feature (native tier). The pass must write nothing else into that query. On a device without
+    /// the feature it is a validation error and records nothing; a build that can never have it (`Feature.possible`) records nothing.
+    pub fn writeTimestamp(self: ComputePass, qs: QuerySet, index: u32) void {
+        if (comptime !Feature.timestamp_query_inside_passes.possible()) return;
+        wgz_port.ext.computePassWriteTimestamp(self.handle, qs.handle, index);
     }
     /// Selects the pipeline.
     pub fn setPipeline(self: ComputePass, p: ComputePipeline) void {

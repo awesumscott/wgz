@@ -157,9 +157,9 @@ pub fn descriptorProblem(buf: []u8, info: Info, view_format_count: usize, caps: 
         if (info.usage & usage_attachment == 0) return "a multisampled texture is a render attachment";
         if (!format.fourSamples(resolved, info.usage, caps.samples)) return std.fmt.bufPrint(buf, "this device cannot multisample {s} with this usage", .{spec.name}) catch "the device cannot multisample the format";
     }
-    if (info.usage & usage_attachment != 0 and !spec.render) return std.fmt.bufPrint(buf, "the format {s} cannot be a render attachment", .{spec.name}) catch "the format cannot be a render attachment";
+    if (info.usage & usage_attachment != 0 and !spec.renderable(caps.features)) return std.fmt.bufPrint(buf, "the format {s} cannot be a render attachment", .{spec.name}) catch "the format cannot be a render attachment";
     if (info.usage & usage_storage != 0) {
-        if (!format.storageAllowed(spec, caps.features.contains(.bgra8_unorm_storage))) return std.fmt.bufPrint(buf, "the format {s} cannot be a storage binding on this device", .{spec.name}) catch "the format cannot be a storage binding";
+        if (!format.storageAllowed(spec, caps.features)) return std.fmt.bufPrint(buf, "the format {s} cannot be a storage binding on this device", .{spec.name}) catch "the format cannot be a storage binding";
     }
     if (format.missingForUsage(resolved, info.usage)) |what| return std.fmt.bufPrint(buf, "this device cannot use {s} for {s}", .{ spec.name, what }) catch "the device cannot use the format that way";
     return null;
@@ -953,9 +953,9 @@ test "texture descriptors: the WebGPU usage, format and dimension rules" {
             fn f(i: *Info) void {
                 i.sample_count = 4;
                 i.usage = usage_attachment;
-                i.format = c.WGPUTextureFormat_R8Snorm;
+                i.format = c.WGPUTextureFormat_R32Uint;
             }
-        }.f, .message = "the format r8snorm cannot be multisampled" },
+        }.f, .message = "the format r32uint cannot be multisampled" },
     };
     for (cases) |cs| {
         var i = base;

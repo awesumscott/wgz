@@ -4,15 +4,18 @@
 const std = @import("std");
 const c = @import("c");
 const vk = @import("vk.zig");
+const shader_abi = @import("shader_abi");
 
 const vc = vk.c;
+const Feature = shader_abi.Feature;
+const FeatureSet = shader_abi.FeatureSet;
 
 /// What a format may do as a storage texture.
 pub const Storage = enum {
     none,
     /// Always (rgba8unorm, rgba16float, r32float, ...).
     core,
-    /// With `texture-formats-tier1`, which the port never reports.
+    /// With `texture-formats-tier1`.
     tier1,
     /// With `bgra8unorm-storage`.
     bgra8,
@@ -46,6 +49,8 @@ pub const Spec = struct {
     /// Bytes per texel of a color format; 0 for a depth-stencil one (see `copyTexel`).
     texel: u8,
     aspects: Aspects,
+    /// Whether the format can be a render attachment, with `render_feature` when it names one. `blend` and `multisample` are
+    /// what a renderable format can do.
     render: bool,
     blend: Blend,
     multisample: bool,
@@ -55,10 +60,19 @@ pub const Spec = struct {
     candidates: []const vc.VkFormat,
     /// The feature that must be enabled on the device to use the format, if any (a raw `adapter.Feature` name).
     feature: ?c.WGPUFeatureName = null,
+    /// The feature a render attachment of the format needs, if any (`r8snorm` needs `texture-formats-tier1`).
+    render_feature: ?Feature = null,
 
     /// Whether the format has depth or stencil.
     pub fn isDepthStencil(self: *const Spec) bool {
         return self.aspects.depth or self.aspects.stencil;
+    }
+
+    /// Whether the format can be a render attachment on a device with `features`.
+    pub fn renderable(self: *const Spec, features: FeatureSet) bool {
+        if (!self.render) return false;
+        const f = self.render_feature orelse return true;
+        return features.contains(f);
     }
 };
 
@@ -67,21 +81,41 @@ const fmt = struct {
     const r8_snorm = vc.VK_FORMAT_R8_SNORM;
     const r8_uint = vc.VK_FORMAT_R8_UINT;
     const r8_sint = vc.VK_FORMAT_R8_SINT;
+    const r16_unorm = vc.VK_FORMAT_R16_UNORM;
+    const r16_snorm = vc.VK_FORMAT_R16_SNORM;
     const r16_uint = vc.VK_FORMAT_R16_UINT;
+    const r16_sint = vc.VK_FORMAT_R16_SINT;
     const r16_sfloat = vc.VK_FORMAT_R16_SFLOAT;
     const rg8_unorm = vc.VK_FORMAT_R8G8_UNORM;
+    const rg8_snorm = vc.VK_FORMAT_R8G8_SNORM;
+    const rg8_uint = vc.VK_FORMAT_R8G8_UINT;
+    const rg8_sint = vc.VK_FORMAT_R8G8_SINT;
     const r32_sfloat = vc.VK_FORMAT_R32_SFLOAT;
     const r32_uint = vc.VK_FORMAT_R32_UINT;
     const r32_sint = vc.VK_FORMAT_R32_SINT;
+    const rg16_unorm = vc.VK_FORMAT_R16G16_UNORM;
+    const rg16_snorm = vc.VK_FORMAT_R16G16_SNORM;
+    const rg16_uint = vc.VK_FORMAT_R16G16_UINT;
+    const rg16_sint = vc.VK_FORMAT_R16G16_SINT;
     const rg16_sfloat = vc.VK_FORMAT_R16G16_SFLOAT;
     const rgba8_unorm = vc.VK_FORMAT_R8G8B8A8_UNORM;
     const rgba8_srgb = vc.VK_FORMAT_R8G8B8A8_SRGB;
+    const rgba8_snorm = vc.VK_FORMAT_R8G8B8A8_SNORM;
     const rgba8_uint = vc.VK_FORMAT_R8G8B8A8_UINT;
+    const rgba8_sint = vc.VK_FORMAT_R8G8B8A8_SINT;
     const a2b10g10r10_unorm = vc.VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+    const a2b10g10r10_uint = vc.VK_FORMAT_A2B10G10R10_UINT_PACK32;
+    const b10g11r11_ufloat = vc.VK_FORMAT_B10G11R11_UFLOAT_PACK32;
     const bgra8_unorm = vc.VK_FORMAT_B8G8R8A8_UNORM;
     const bgra8_srgb = vc.VK_FORMAT_B8G8R8A8_SRGB;
     const rg32_sfloat = vc.VK_FORMAT_R32G32_SFLOAT;
+    const rgba16_unorm = vc.VK_FORMAT_R16G16B16A16_UNORM;
+    const rgba16_snorm = vc.VK_FORMAT_R16G16B16A16_SNORM;
+    const rgba16_uint = vc.VK_FORMAT_R16G16B16A16_UINT;
+    const rgba16_sint = vc.VK_FORMAT_R16G16B16A16_SINT;
     const rgba16_sfloat = vc.VK_FORMAT_R16G16B16A16_SFLOAT;
+    const rgba32_uint = vc.VK_FORMAT_R32G32B32A32_UINT;
+    const rgba32_sint = vc.VK_FORMAT_R32G32B32A32_SINT;
     const rgba32_sfloat = vc.VK_FORMAT_R32G32B32A32_SFLOAT;
     const d16 = vc.VK_FORMAT_D16_UNORM;
     const x8_d24 = vc.VK_FORMAT_X8_D24_UNORM_PACK32;
@@ -99,27 +133,60 @@ fn depthStencil(f: c.WGPUTextureFormat, name: []const u8, aspects: Aspects, cand
     return .{ .format = f, .name = name, .texel = 0, .aspects = aspects, .render = true, .blend = .no, .multisample = true, .storage = .none, .sample = .depth, .candidates = cands };
 }
 
-/// The WebGPU formats wgz names, with the spec's capabilities.
+/// A 16-bit normalised format, which exists only with `texture-formats-tier1`: renderable, blendable, multisampled and a storage
+/// texture there.
+fn norm16(f: c.WGPUTextureFormat, name: []const u8, texel: u8, vkf: vc.VkFormat) Spec {
+    return withFeature(color(f, name, texel, true, .yes, true, .tier1, .float, vkf), c.WGPUFeatureName_TextureFormatsTier1);
+}
+
+/// `s` as a render attachment only with `feature`.
+fn renderWith(s: Spec, feature: Feature) Spec {
+    var out = s;
+    out.render_feature = feature;
+    return out;
+}
+
+/// The WebGPU formats wgz names, with the spec's capabilities (including what `texture-formats-tier1` adds).
 pub const table = [_]Spec{
     color(c.WGPUTextureFormat_R8Unorm, "r8unorm", 1, true, .yes, true, .tier1, .float, fmt.r8_unorm),
-    color(c.WGPUTextureFormat_R8Snorm, "r8snorm", 1, false, .no, false, .tier1, .float, fmt.r8_snorm),
+    renderWith(color(c.WGPUTextureFormat_R8Snorm, "r8snorm", 1, true, .yes, true, .tier1, .float, fmt.r8_snorm), .texture_formats_tier1),
     color(c.WGPUTextureFormat_R8Uint, "r8uint", 1, true, .no, true, .tier1, .uint, fmt.r8_uint),
     color(c.WGPUTextureFormat_R8Sint, "r8sint", 1, true, .no, true, .tier1, .sint, fmt.r8_sint),
+    norm16(c.WGPUTextureFormat_R16Unorm, "r16unorm", 2, fmt.r16_unorm),
+    norm16(c.WGPUTextureFormat_R16Snorm, "r16snorm", 2, fmt.r16_snorm),
     color(c.WGPUTextureFormat_R16Uint, "r16uint", 2, true, .no, true, .tier1, .uint, fmt.r16_uint),
+    color(c.WGPUTextureFormat_R16Sint, "r16sint", 2, true, .no, true, .tier1, .sint, fmt.r16_sint),
     color(c.WGPUTextureFormat_R16Float, "r16float", 2, true, .yes, true, .tier1, .float, fmt.r16_sfloat),
     color(c.WGPUTextureFormat_RG8Unorm, "rg8unorm", 2, true, .yes, true, .tier1, .float, fmt.rg8_unorm),
+    renderWith(color(c.WGPUTextureFormat_RG8Snorm, "rg8snorm", 2, true, .yes, true, .tier1, .float, fmt.rg8_snorm), .texture_formats_tier1),
+    color(c.WGPUTextureFormat_RG8Uint, "rg8uint", 2, true, .no, true, .tier1, .uint, fmt.rg8_uint),
+    color(c.WGPUTextureFormat_RG8Sint, "rg8sint", 2, true, .no, true, .tier1, .sint, fmt.rg8_sint),
     color(c.WGPUTextureFormat_R32Float, "r32float", 4, true, .float32, true, .core, .unfilterable_float, fmt.r32_sfloat),
     color(c.WGPUTextureFormat_R32Uint, "r32uint", 4, true, .no, false, .core, .uint, fmt.r32_uint),
     color(c.WGPUTextureFormat_R32Sint, "r32sint", 4, true, .no, false, .core, .sint, fmt.r32_sint),
+    norm16(c.WGPUTextureFormat_RG16Unorm, "rg16unorm", 4, fmt.rg16_unorm),
+    norm16(c.WGPUTextureFormat_RG16Snorm, "rg16snorm", 4, fmt.rg16_snorm),
+    color(c.WGPUTextureFormat_RG16Uint, "rg16uint", 4, true, .no, true, .tier1, .uint, fmt.rg16_uint),
+    color(c.WGPUTextureFormat_RG16Sint, "rg16sint", 4, true, .no, true, .tier1, .sint, fmt.rg16_sint),
     color(c.WGPUTextureFormat_RG16Float, "rg16float", 4, true, .yes, true, .tier1, .float, fmt.rg16_sfloat),
     color(c.WGPUTextureFormat_RGBA8Unorm, "rgba8unorm", 4, true, .yes, true, .core, .float, fmt.rgba8_unorm),
     color(c.WGPUTextureFormat_RGBA8UnormSrgb, "rgba8unorm-srgb", 4, true, .yes, true, .none, .float, fmt.rgba8_srgb),
+    renderWith(color(c.WGPUTextureFormat_RGBA8Snorm, "rgba8snorm", 4, true, .yes, true, .core, .float, fmt.rgba8_snorm), .texture_formats_tier1),
     color(c.WGPUTextureFormat_RGBA8Uint, "rgba8uint", 4, true, .no, true, .core, .uint, fmt.rgba8_uint),
-    color(c.WGPUTextureFormat_RGB10A2Unorm, "rgb10a2unorm", 4, true, .yes, true, .none, .float, fmt.a2b10g10r10_unorm),
+    color(c.WGPUTextureFormat_RGBA8Sint, "rgba8sint", 4, true, .no, true, .core, .sint, fmt.rgba8_sint),
     color(c.WGPUTextureFormat_BGRA8Unorm, "bgra8unorm", 4, true, .yes, true, .bgra8, .float, fmt.bgra8_unorm),
     color(c.WGPUTextureFormat_BGRA8UnormSrgb, "bgra8unorm-srgb", 4, true, .yes, true, .none, .float, fmt.bgra8_srgb),
+    color(c.WGPUTextureFormat_RGB10A2Uint, "rgb10a2uint", 4, true, .no, true, .tier1, .uint, fmt.a2b10g10r10_uint),
+    color(c.WGPUTextureFormat_RGB10A2Unorm, "rgb10a2unorm", 4, true, .yes, true, .tier1, .float, fmt.a2b10g10r10_unorm),
+    renderWith(color(c.WGPUTextureFormat_RG11B10Ufloat, "rg11b10ufloat", 4, true, .yes, true, .tier1, .float, fmt.b10g11r11_ufloat), .rg11b10_ufloat_renderable),
     color(c.WGPUTextureFormat_RG32Float, "rg32float", 8, true, .float32, false, .core, .unfilterable_float, fmt.rg32_sfloat),
+    norm16(c.WGPUTextureFormat_RGBA16Unorm, "rgba16unorm", 8, fmt.rgba16_unorm),
+    norm16(c.WGPUTextureFormat_RGBA16Snorm, "rgba16snorm", 8, fmt.rgba16_snorm),
+    color(c.WGPUTextureFormat_RGBA16Uint, "rgba16uint", 8, true, .no, true, .core, .uint, fmt.rgba16_uint),
+    color(c.WGPUTextureFormat_RGBA16Sint, "rgba16sint", 8, true, .no, true, .core, .sint, fmt.rgba16_sint),
     color(c.WGPUTextureFormat_RGBA16Float, "rgba16float", 8, true, .yes, true, .core, .float, fmt.rgba16_sfloat),
+    color(c.WGPUTextureFormat_RGBA32Uint, "rgba32uint", 16, true, .no, false, .core, .uint, fmt.rgba32_uint),
+    color(c.WGPUTextureFormat_RGBA32Sint, "rgba32sint", 16, true, .no, false, .core, .sint, fmt.rgba32_sint),
     color(c.WGPUTextureFormat_RGBA32Float, "rgba32float", 16, true, .float32, false, .core, .unfilterable_float, fmt.rgba32_sfloat),
     depthStencil(c.WGPUTextureFormat_Depth16Unorm, "depth16unorm", .{ .depth = true }, &.{fmt.d16}),
     depthStencil(c.WGPUTextureFormat_Stencil8, "stencil8", .{ .stencil = true }, &.{ fmt.s8, fmt.d24_s8, fmt.d32_s8 }),
@@ -147,7 +214,8 @@ pub fn spec(f: c.WGPUTextureFormat) ?*const Spec {
 
 /// Every VkFormat any row can use, each once.
 const candidates = blk: {
-    var list: [32]vc.VkFormat = undefined;
+    @setEvalBranchQuota(10_000);
+    var list: [64]vc.VkFormat = undefined;
     var n: usize = 0;
     for (table) |s| {
         for (s.candidates) |cand| {
@@ -248,34 +316,72 @@ pub fn depth32Stencil8Supported(props: *const Props) bool {
     return r.vk_format == vc.VK_FORMAT_D32_SFLOAT_S8_UINT and r.features & feature_sampled != 0;
 }
 
-/// Whether a texture of format `s` may be a storage binding on a device that has `bgra8unorm-storage` or not. `texture-formats-tier1`,
-/// which the other formats wait for, is never reported (wgpu-native reports it on neither measured adapter), so those never are.
-pub fn storageAllowed(s: *const Spec, bgra8_storage: bool) bool {
+/// Whether a texture of format `s` may be a storage binding on a device with `features`: the core formats always, the tier1
+/// ones with `texture-formats-tier1`, `bgra8unorm` with `bgra8unorm-storage`.
+pub fn storageAllowed(s: *const Spec, features: FeatureSet) bool {
     return switch (s.storage) {
-        .none, .tier1 => false,
+        .none => false,
         .core => true,
-        .bgra8 => bgra8_storage,
+        .tier1 => features.contains(.texture_formats_tier1),
+        .bgra8 => features.contains(.bgra8_unorm_storage),
     };
 }
 
-/// The storage accesses a storage format allows (WebGPU's "Plain color formats" table, without `texture-formats-tier2`, which the
-/// port never reports; wgpu's `STORAGE_READ_WRITE` and `STORAGE_WRITE_ONLY` flags).
+/// The storage accesses a storage format allows (WebGPU's "Plain color formats" table; wgpu's `STORAGE_READ_WRITE` and
+/// `STORAGE_WRITE_ONLY` flags).
 pub const StorageAccess = enum {
-    /// Read-only, write-only and read-write: `r32float`, `r32uint` and `r32sint`.
+    /// Read-only, write-only and read-write: `r32float`, `r32uint` and `r32sint`, and the `tier2_read_write` formats with
+    /// `texture-formats-tier2`.
     all,
-    /// Read-only and write-only: the other core storage formats.
+    /// Read-only and write-only: the other storage formats.
     read_or_write,
     /// Write-only: `bgra8unorm` with `bgra8unorm-storage`.
     write_only,
 };
 
-/// The accesses a storage binding of `s` allows (only meaningful when `storageAllowed`).
-pub fn storageAccess(s: *const Spec) StorageAccess {
+/// The formats `texture-formats-tier2` makes read-write storage textures.
+const tier2_read_write = [_]c.WGPUTextureFormat{
+    c.WGPUTextureFormat_R8Unorm,    c.WGPUTextureFormat_R8Uint,     c.WGPUTextureFormat_R8Sint,      c.WGPUTextureFormat_RGBA8Unorm,
+    c.WGPUTextureFormat_RGBA8Uint,  c.WGPUTextureFormat_RGBA8Sint,  c.WGPUTextureFormat_R16Uint,     c.WGPUTextureFormat_R16Sint,
+    c.WGPUTextureFormat_R16Float,   c.WGPUTextureFormat_RGBA16Uint, c.WGPUTextureFormat_RGBA16Sint,  c.WGPUTextureFormat_RGBA16Float,
+    c.WGPUTextureFormat_RGBA32Uint, c.WGPUTextureFormat_RGBA32Sint, c.WGPUTextureFormat_RGBA32Float,
+};
+
+/// The accesses a storage binding of `s` allows on a device with `features` (only meaningful when `storageAllowed`).
+pub fn storageAccess(s: *const Spec, features: FeatureSet) StorageAccess {
     return switch (s.format) {
         c.WGPUTextureFormat_R32Float, c.WGPUTextureFormat_R32Uint, c.WGPUTextureFormat_R32Sint => .all,
         c.WGPUTextureFormat_BGRA8Unorm => .write_only,
-        else => .read_or_write,
+        else => if (features.contains(.texture_formats_tier2) and std.mem.indexOfScalar(c.WGPUTextureFormat, &tier2_read_write, s.format) != null) .all else .read_or_write,
     };
+}
+
+/// Whether the device offers `rg11b10ufloat-renderable`: `rg11b10ufloat` is a color attachment that blends.
+pub fn rg11b10RenderableSupported(props: *const Props) bool {
+    return allHave(&.{c.WGPUTextureFormat_RG11B10Ufloat}, props, feature_color | feature_blend);
+}
+
+/// Whether the device offers `texture-formats-tier1`, given whether it has `shaderStorageImageExtendedFormats` (which shaders
+/// using most of the tier's storage formats need): `rg11b10ufloat-renderable`, every tier1 storage format a storage image, and
+/// every format the tier makes renderable (the 8-bit snorm ones, and the 16-bit normalised ones, which only exist with it and
+/// are then sampled with linear filtering too) a blendable color attachment. Dawn asks the same of the renderable formats, so
+/// lavapipe, which blends no snorm format, has neither tier in either.
+pub fn tier1Supported(props: *const Props, extended_formats: bool) bool {
+    if (!extended_formats or !rg11b10RenderableSupported(props)) return false;
+    for (&table) |*s| {
+        var need: vc.VkFormatFeatureFlags = 0;
+        if (s.storage == .tier1) need |= feature_storage;
+        if (s.render_feature == Feature.texture_formats_tier1) need |= feature_color | feature_blend;
+        if (s.feature == c.WGPUFeatureName_TextureFormatsTier1) need |= feature_color | feature_blend | feature_sampled | feature_filter_linear;
+        if (need != 0 and !allHave(&.{s.format}, props, need)) return false;
+    }
+    return true;
+}
+
+/// Whether the device offers `texture-formats-tier2` once it has tier1: every format of `tier2_read_write` a storage image. Vulkan
+/// reads and writes a storage image whose shader declares its format with nothing more.
+pub fn tier2Supported(props: *const Props) bool {
+    return allHave(&tier2_read_write, props, feature_storage);
 }
 
 /// The three 32-bit float color formats the `float32-filterable` and `float32-blendable` features are about.
@@ -463,34 +569,55 @@ pub fn vkAspectMask(r: Resolved, aspect: Aspect) vc.VkImageAspectFlags {
 const t = std.testing;
 
 /// One row of the WebGPU specification's tables, written out as text so the table is checked against the spec and not against
-/// itself: `name texel render blend multisample storage sample`.
+/// itself: `name texel render blend multisample storage sample [needs]`. `render` is `yes`, `no` or the feature a render
+/// attachment needs; `needs` is the feature the format itself needs.
 const spec_rows = [_][]const u8{
     "r8unorm 1 yes yes yes tier1 float",
-    "r8snorm 1 no no no tier1 float",
+    "r8snorm 1 texture_formats_tier1 yes yes tier1 float",
     "r8uint 1 yes no yes tier1 uint",
     "r8sint 1 yes no yes tier1 sint",
+    "r16unorm 2 yes yes yes tier1 float texture_formats_tier1",
+    "r16snorm 2 yes yes yes tier1 float texture_formats_tier1",
     "r16uint 2 yes no yes tier1 uint",
+    "r16sint 2 yes no yes tier1 sint",
     "r16float 2 yes yes yes tier1 float",
     "rg8unorm 2 yes yes yes tier1 float",
+    "rg8snorm 2 texture_formats_tier1 yes yes tier1 float",
+    "rg8uint 2 yes no yes tier1 uint",
+    "rg8sint 2 yes no yes tier1 sint",
     "r32float 4 yes float32 yes core unfilterable_float",
     "r32uint 4 yes no no core uint",
     "r32sint 4 yes no no core sint",
+    "rg16unorm 4 yes yes yes tier1 float texture_formats_tier1",
+    "rg16snorm 4 yes yes yes tier1 float texture_formats_tier1",
+    "rg16uint 4 yes no yes tier1 uint",
+    "rg16sint 4 yes no yes tier1 sint",
     "rg16float 4 yes yes yes tier1 float",
     "rgba8unorm 4 yes yes yes core float",
     "rgba8unorm-srgb 4 yes yes yes none float",
+    "rgba8snorm 4 texture_formats_tier1 yes yes core float",
     "rgba8uint 4 yes no yes core uint",
-    "rgb10a2unorm 4 yes yes yes none float",
+    "rgba8sint 4 yes no yes core sint",
     "bgra8unorm 4 yes yes yes bgra8 float",
     "bgra8unorm-srgb 4 yes yes yes none float",
+    "rgb10a2uint 4 yes no yes tier1 uint",
+    "rgb10a2unorm 4 yes yes yes tier1 float",
+    "rg11b10ufloat 4 rg11b10_ufloat_renderable yes yes tier1 float",
     "rg32float 8 yes float32 no core unfilterable_float",
+    "rgba16unorm 8 yes yes yes tier1 float texture_formats_tier1",
+    "rgba16snorm 8 yes yes yes tier1 float texture_formats_tier1",
+    "rgba16uint 8 yes no yes core uint",
+    "rgba16sint 8 yes no yes core sint",
     "rgba16float 8 yes yes yes core float",
+    "rgba32uint 16 yes no no core uint",
+    "rgba32sint 16 yes no no core sint",
     "rgba32float 16 yes float32 no core unfilterable_float",
     "depth16unorm 0 yes no yes none depth",
     "stencil8 0 yes no yes none depth",
     "depth24plus 0 yes no yes none depth",
     "depth24plus-stencil8 0 yes no yes none depth",
     "depth32float 0 yes no yes none depth",
-    "depth32float-stencil8 0 yes no yes none depth",
+    "depth32float-stencil8 0 yes no yes none depth depth32_float_stencil8",
 };
 
 fn yn(b: bool) []const u8 {
@@ -500,17 +627,18 @@ fn yn(b: bool) []const u8 {
 test "the table matches the spec's format tables row for row" {
     try t.expectEqual(spec_rows.len, table.len);
     for (table, spec_rows) |s, row| {
-        var buf: [96]u8 = undefined;
-        const got = try std.fmt.bufPrint(&buf, "{s} {d} {s} {s} {s} {t} {t}", .{ s.name, s.texel, yn(s.render), if (s.blend == .no) "no" else if (s.blend == .yes) "yes" else "float32", yn(s.multisample), s.storage, s.sample });
+        var buf: [128]u8 = undefined;
+        const render = if (s.render_feature) |f| @tagName(f) else yn(s.render);
+        const blend = if (s.blend == .no) "no" else if (s.blend == .yes) "yes" else "float32";
+        var got = try std.fmt.bufPrint(&buf, "{s} {d} {s} {s} {s} {t} {t}", .{ s.name, s.texel, render, blend, yn(s.multisample), s.storage, s.sample });
+        var with: [160]u8 = undefined;
+        if (s.feature) |f| got = try std.fmt.bufPrint(&with, "{s} {t}", .{ got, Feature.fromValue(f).? });
         try t.expectEqualStrings(row, got);
     }
 }
 
-test "every format has its aspects, and only depth32float-stencil8 needs a feature" {
-    for (table) |s| {
-        try t.expect(s.aspects.color != (s.aspects.depth or s.aspects.stencil));
-        try t.expectEqual(s.format == c.WGPUTextureFormat_Depth32FloatStencil8, s.feature != null);
-    }
+test "every format has its aspects" {
+    for (table) |s| try t.expect(s.aspects.color != (s.aspects.depth or s.aspects.stencil));
     try t.expect(spec(c.WGPUTextureFormat_Depth24PlusStencil8).?.aspects.stencil);
     try t.expect(!spec(c.WGPUTextureFormat_Depth32Float).?.aspects.stencil);
     try t.expect(spec(c.WGPUTextureFormat_Stencil8).?.aspects.stencil);
@@ -581,14 +709,65 @@ test "a format the device cannot copy to and from is no format" {
     try t.expect(resolve(c.WGPUTextureFormat_RGBA8Unorm, &props) != null);
 }
 
-test "storage bindings: the core formats, bgra8unorm with its feature, never the tier1 ones" {
-    try t.expect(storageAllowed(spec(c.WGPUTextureFormat_R32Float).?, false));
-    try t.expect(storageAllowed(spec(c.WGPUTextureFormat_RGBA8Unorm).?, false));
-    try t.expect(!storageAllowed(spec(c.WGPUTextureFormat_BGRA8Unorm).?, false));
-    try t.expect(storageAllowed(spec(c.WGPUTextureFormat_BGRA8Unorm).?, true));
-    try t.expect(!storageAllowed(spec(c.WGPUTextureFormat_R8Unorm).?, true)); // needs texture-formats-tier1
-    try t.expect(!storageAllowed(spec(c.WGPUTextureFormat_RGBA8UnormSrgb).?, true));
-    try t.expect(!storageAllowed(spec(c.WGPUTextureFormat_Depth32Float).?, true));
+test "storage bindings: the core formats, bgra8unorm and the tier1 ones with their features" {
+    const none: FeatureSet = .empty;
+    const bgra8: FeatureSet = .initOne(.bgra8_unorm_storage);
+    const tier1: FeatureSet = .initOne(.texture_formats_tier1);
+    try t.expect(storageAllowed(spec(c.WGPUTextureFormat_R32Float).?, none));
+    try t.expect(storageAllowed(spec(c.WGPUTextureFormat_RGBA8Unorm).?, none));
+    try t.expect(!storageAllowed(spec(c.WGPUTextureFormat_BGRA8Unorm).?, none));
+    try t.expect(storageAllowed(spec(c.WGPUTextureFormat_BGRA8Unorm).?, bgra8));
+    try t.expect(!storageAllowed(spec(c.WGPUTextureFormat_R8Unorm).?, bgra8));
+    try t.expect(storageAllowed(spec(c.WGPUTextureFormat_R8Unorm).?, tier1));
+    try t.expect(storageAllowed(spec(c.WGPUTextureFormat_RG11B10Ufloat).?, tier1));
+    try t.expect(!storageAllowed(spec(c.WGPUTextureFormat_RGBA8UnormSrgb).?, tier1));
+    try t.expect(!storageAllowed(spec(c.WGPUTextureFormat_Depth32Float).?, tier1));
+}
+
+test "storage access: read-write for r32 always, for the tier2 formats with texture-formats-tier2" {
+    const tier1: FeatureSet = .initOne(.texture_formats_tier1);
+    const tier2: FeatureSet = .initMany(&.{ .texture_formats_tier1, .texture_formats_tier2 });
+    try t.expectEqual(StorageAccess.all, storageAccess(spec(c.WGPUTextureFormat_R32Uint).?, .empty));
+    try t.expectEqual(StorageAccess.write_only, storageAccess(spec(c.WGPUTextureFormat_BGRA8Unorm).?, tier2));
+    for ([_]c.WGPUTextureFormat{ c.WGPUTextureFormat_RGBA8Unorm, c.WGPUTextureFormat_R8Unorm, c.WGPUTextureFormat_RGBA32Float }) |f| {
+        try t.expectEqual(StorageAccess.read_or_write, storageAccess(spec(f).?, tier1));
+        try t.expectEqual(StorageAccess.all, storageAccess(spec(f).?, tier2));
+    }
+    // tier2 is no read-write for the formats it does not list
+    try t.expectEqual(StorageAccess.read_or_write, storageAccess(spec(c.WGPUTextureFormat_RG8Unorm).?, tier2));
+}
+
+test "render attachments: r8snorm and rg11b10ufloat need their features" {
+    try t.expect(!spec(c.WGPUTextureFormat_R8Snorm).?.renderable(.empty));
+    try t.expect(spec(c.WGPUTextureFormat_R8Snorm).?.renderable(.initOne(.texture_formats_tier1)));
+    try t.expect(!spec(c.WGPUTextureFormat_RG11B10Ufloat).?.renderable(.initOne(.texture_formats_tier1)));
+    try t.expect(spec(c.WGPUTextureFormat_RG11B10Ufloat).?.renderable(.initOne(.rg11b10_ufloat_renderable)));
+    try t.expect(spec(c.WGPUTextureFormat_R16Unorm).?.renderable(.empty)); // the format itself needs tier1
+    try t.expect(spec(c.WGPUTextureFormat_R32Float).?.renderable(.empty));
+    try t.expect(!spec(c.WGPUTextureFormat_R8Snorm).?.renderable(.initOne(.rg11b10_ufloat_renderable)));
+}
+
+test "the tiers need every format they name to have the Vulkan capability, and tier1 needs extended storage formats" {
+    var props: Props = .{};
+    try t.expect(rg11b10RenderableSupported(&props));
+    try t.expect(tier1Supported(&props, true));
+    try t.expect(tier2Supported(&props));
+    try t.expect(!tier1Supported(&props, false));
+    // one storage format short
+    props.set(vc.VK_FORMAT_R8G8_SINT, feature_transfer_src | feature_transfer_dst | feature_sampled | feature_color);
+    try t.expect(!tier1Supported(&props, true));
+    props = .{};
+    // a format the tier makes renderable that does not blend
+    props.set(vc.VK_FORMAT_R16_UNORM, feature_transfer_src | feature_transfer_dst | feature_sampled | feature_filter_linear | feature_color | feature_storage);
+    try t.expect(!tier1Supported(&props, true));
+    props = .{};
+    // rg11b10ufloat that does not render, which the tier implies
+    props.set(vc.VK_FORMAT_B10G11R11_UFLOAT_PACK32, feature_transfer_src | feature_transfer_dst | feature_sampled | feature_storage);
+    try t.expect(!rg11b10RenderableSupported(&props));
+    try t.expect(!tier1Supported(&props, true));
+    props = .{};
+    props.set(vc.VK_FORMAT_R32G32B32A32_UINT, feature_transfer_src | feature_transfer_dst | feature_sampled | feature_color);
+    try t.expect(!tier2Supported(&props));
 }
 
 test "the c4 features need every format they name to have the Vulkan capability, and a usable image" {

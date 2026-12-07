@@ -28,7 +28,7 @@ export fn wgz_smoke_device(handle: ?*anyopaque) u32 {
     defer pipe.deinit();
     const enc = dev.createCommandEncoder(null) catch return 0;
     defer enc.deinit();
-    const pass = enc.beginComputePass(null) catch return 0;
+    const pass = enc.beginComputePass(.{}) catch return 0;
     pass.setPipeline(pipe);
     pass.dispatchWorkgroups(1, 1, 1);
     pass.end();

@@ -936,6 +936,7 @@ const impl = struct {
         slot.ops.clearRetainingCapacity();
         slot.refs.clearRetainingCapacity();
         slot.state = .initial;
+        slot.rendering = false;
         return vc.VK_SUCCESS;
     }
 
@@ -1151,7 +1152,8 @@ const impl = struct {
 
     pub fn vkCmdBeginRendering(cmd: vc.VkCommandBuffer, info: [*c]const vc.VkRenderingInfo) callconv(.c) void {
         const slot = &cmds[cmdIndex(cmd)];
-        if (slot.state != .recording) violate(@src());
+        if (slot.state != .recording or slot.rendering) violate(@src());
+        slot.rendering = true;
         var op: Op = .{ .begin_rendering = .{ .count = @intCast(info.*.colorAttachmentCount), .width = info.*.renderArea.extent.width, .height = info.*.renderArea.extent.height } };
         if (info.*.layerCount != 1 or info.*.colorAttachmentCount > op.begin_rendering.att.len) violate(@src());
         const n = @min(info.*.colorAttachmentCount, op.begin_rendering.att.len);
@@ -1193,7 +1195,8 @@ const impl = struct {
 
     pub fn vkCmdEndRendering(cmd: vc.VkCommandBuffer) callconv(.c) void {
         const slot = &cmds[cmdIndex(cmd)];
-        if (slot.state != .recording) violate(@src());
+        if (slot.state != .recording or !slot.rendering) violate(@src());
+        slot.rendering = false;
         slot.ops.append(std.heap.page_allocator, .end_rendering) catch @panic("fake: out of memory");
     }
 
@@ -1760,7 +1763,8 @@ const impl = struct {
     pub fn vkCmdResetQueryPool(cmd: vc.VkCommandBuffer, pool: vc.VkQueryPool, first: u32, count: u32) callconv(.c) void {
         const slot = &cmds[cmdIndex(cmd)];
         const i = slot.queryPool(pool);
-        if (bad(slot.state != .recording or !query_pools[i].used or count == 0 or first + count > query_pools[i].count, @src())) return;
+        // Vulkan allows no query reset inside a render pass instance.
+        if (bad(slot.state != .recording or slot.rendering or !query_pools[i].used or count == 0 or first + count > query_pools[i].count, @src())) return;
         slot.ops.append(std.heap.page_allocator, .{ .reset_queries = .{ .pool = i, .first = first, .count = count } }) catch @panic("fake: out of memory");
     }
 
@@ -2933,6 +2937,27 @@ const texel_sizes = [_]TexelSize{
     .{ .f = vc.VK_FORMAT_R16G16B16A16_SFLOAT, .bytes = 8 },
     .{ .f = vc.VK_FORMAT_D32_SFLOAT_S8_UINT, .bytes = 8 },
     .{ .f = vc.VK_FORMAT_R32G32B32A32_SFLOAT, .bytes = 16 },
+    // the formats texture-formats-tier1 and tier2 add
+    .{ .f = vc.VK_FORMAT_R16_UNORM, .bytes = 2 },
+    .{ .f = vc.VK_FORMAT_R16_SNORM, .bytes = 2 },
+    .{ .f = vc.VK_FORMAT_R16_SINT, .bytes = 2 },
+    .{ .f = vc.VK_FORMAT_R8G8_SNORM, .bytes = 2 },
+    .{ .f = vc.VK_FORMAT_R8G8_UINT, .bytes = 2 },
+    .{ .f = vc.VK_FORMAT_R8G8_SINT, .bytes = 2 },
+    .{ .f = vc.VK_FORMAT_R16G16_UNORM, .bytes = 4 },
+    .{ .f = vc.VK_FORMAT_R16G16_SNORM, .bytes = 4 },
+    .{ .f = vc.VK_FORMAT_R16G16_UINT, .bytes = 4 },
+    .{ .f = vc.VK_FORMAT_R16G16_SINT, .bytes = 4 },
+    .{ .f = vc.VK_FORMAT_R8G8B8A8_SNORM, .bytes = 4 },
+    .{ .f = vc.VK_FORMAT_R8G8B8A8_SINT, .bytes = 4 },
+    .{ .f = vc.VK_FORMAT_A2B10G10R10_UINT_PACK32, .bytes = 4 },
+    .{ .f = vc.VK_FORMAT_B10G11R11_UFLOAT_PACK32, .bytes = 4 },
+    .{ .f = vc.VK_FORMAT_R16G16B16A16_UNORM, .bytes = 8 },
+    .{ .f = vc.VK_FORMAT_R16G16B16A16_SNORM, .bytes = 8 },
+    .{ .f = vc.VK_FORMAT_R16G16B16A16_UINT, .bytes = 8 },
+    .{ .f = vc.VK_FORMAT_R16G16B16A16_SINT, .bytes = 8 },
+    .{ .f = vc.VK_FORMAT_R32G32B32A32_UINT, .bytes = 16 },
+    .{ .f = vc.VK_FORMAT_R32G32B32A32_SINT, .bytes = 16 },
 };
 
 /// Bytes per texel of the fake's image storage. A depth-stencil texel holds its planes side by side (see `plane`). A format the
@@ -3084,6 +3109,8 @@ const Cmd = struct {
     used: bool = false,
     pool: usize = 0,
     state: enum { initial, recording, executable } = .initial,
+    /// Whether recording is inside a render pass instance (between `vkCmdBeginRendering` and `vkCmdEndRendering`).
+    rendering: bool = false,
     ops: std.ArrayList(Op) = .empty,
     /// Every object the recorded commands name by handle.
     refs: std.ArrayList(Ref) = .empty,
@@ -4554,7 +4581,7 @@ test "the fake runs reset, write and a waiting copy of timestamps, and a clean r
 
 test "the fake counts timestamp misuse as violations" {
     // Each case is a fresh run that does one thing wrong.
-    const Case = enum { write_without_reset, write_twice, two_stages, copy_unwritten, copy_without_wait, copy_unaligned, query_out_of_range, destroy_in_flight };
+    const Case = enum { write_without_reset, write_twice, two_stages, copy_unwritten, copy_without_wait, copy_unaligned, query_out_of_range, destroy_in_flight, reset_inside_rendering };
     for (std.enums.values(Case)) |case| {
         reset(if (case == .destroy_in_flight) blk: {
             var cfg = timestampDevice();
@@ -4595,6 +4622,12 @@ test "the fake counts timestamp misuse as violations" {
             .destroy_in_flight => {
                 impl.vkCmdResetQueryPool(h.cmd, h.pool, 0, 1);
                 h.write(0);
+            },
+            .reset_inside_rendering => {
+                const info: vc.VkRenderingInfo = .{ .sType = vc.VK_STRUCTURE_TYPE_RENDERING_INFO, .layerCount = 1 };
+                impl.vkCmdBeginRendering(h.cmd, &info);
+                impl.vkCmdResetQueryPool(h.cmd, h.pool, 0, 1);
+                impl.vkCmdEndRendering(h.cmd);
             },
         }
         try h.submit();

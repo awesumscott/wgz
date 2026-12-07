@@ -17,6 +17,84 @@ fn#0 "main"(id: vec3<u32>) {
 entry compute "main" fn#0 workgroup_size(64, 1, 1)
   in param 0 builtin(global_invocation_id) : vec3<u32>
   resources @0
+=== shader acid_r8_storage ===
+global @0 "out" handle write group(0) binding(0) : texture_storage_2d<r8unorm, write>
+fn#0 "main"(id: vec3<u32>) {
+  %0 = param 0 : vec3<u32>
+  %1 = global_ptr @0 "out" : ptr<handle, texture_storage_2d<r8unorm, write>, write>
+  %2 = load %1 : texture_storage_2d<r8unorm, write>
+  %3 = swizzle %0 .xy : vec2<u32>
+  %4 = convert %3 : vec2<i32>
+  %5 = access_const %0 [0] : u32
+  %6 = const 31u : u32
+  %7 = mul %5 %6 : u32
+  %8 = access_const %0 [1] : u32
+  %9 = const 17u : u32
+  %10 = mul %8 %9 : u32
+  %11 = add %7 %10 : u32
+  %12 = const 256u : u32
+  %13 = rem %11 %12 : u32
+  %14 = convert %13 : f32
+  %15 = const 255.0f : f32
+  %16 = div %14 %15 : f32
+  %17 = const 0.0f : f32
+  %18 = const 0.0f : f32
+  %19 = const 0.0f : f32
+  %20 = compose %16 %17 %18 %19 : vec4<f32>
+  store_texel %2 %4 %20
+  return
+}
+entry compute "main" fn#0 workgroup_size(4, 4, 1)
+  in param 0 builtin(global_invocation_id) : vec3<u32>
+  resources @0
+=== shader timing_busy ===
+global @0 "data" storage read_write group(0) binding(0) : array<u32>
+fn#0 "main"(id: vec3<u32>) {
+  local $0 "x" : u32
+  local $1 "i" : u32
+  %0 = param 0 : vec3<u32>
+  %1 = access_const %0 [0] : u32
+  %2 = local_ptr $0 "x" : ptr<function, u32, read_write>
+  store %2 %1
+  %4 = const 0u : u32
+  %5 = local_ptr $1 "i" : ptr<function, u32, read_write>
+  store %5 %4
+  loop {
+    %8 = local_ptr $1 "i" : ptr<function, u32, read_write>
+    %9 = load %8 : u32
+    %10 = const 256u : u32
+    %11 = lt %9 %10 : bool
+    %12 = not %11 : bool
+    if %12 {
+      break
+    } else {
+    }
+    %15 = local_ptr $0 "x" : ptr<function, u32, read_write>
+    %16 = local_ptr $0 "x" : ptr<function, u32, read_write>
+    %17 = load %16 : u32
+    %18 = const 1664525u : u32
+    %19 = mul %17 %18 : u32
+    %20 = const 1013904223u : u32
+    %21 = add %19 %20 : u32
+    store %15 %21
+  } continuing {
+    %23 = local_ptr $1 "i" : ptr<function, u32, read_write>
+    %24 = load %23 : u32
+    %25 = const 1u : u32
+    %26 = add %24 %25 : u32
+    store %23 %26
+  }
+  %28 = global_ptr @0 "data" : ptr<storage, array<u32>, read_write>
+  %29 = access_const %0 [0] : u32
+  %30 = access %28 %29 : ptr<storage, u32, read_write>
+  %31 = local_ptr $0 "x" : ptr<function, u32, read_write>
+  %32 = load %31 : u32
+  store %30 %32
+  return
+}
+entry compute "main" fn#0 workgroup_size(64, 1, 1)
+  in param 0 builtin(global_invocation_id) : vec3<u32>
+  resources @0
 === shader acid_depth_near ===
 struct VO size 32 align 16 { pos: vec4<f32> @0, color: vec4<f32> @16, }
 fn#0 "vs"(i: u32) -> vec4<f32> {

@@ -47,7 +47,7 @@ test "acid: a creation failure at any point fails render cleanly and leaks nothi
     fault.reset();
     defer fault.reset();
     var h: Headless = undefined;
-    try h.init(.{});
+    try h.init(.{ .optional_features = &acid.optional_features });
     defer h.deinit();
     const live = fault.live();
     for (&acid.scenes) |*scene| {
@@ -70,10 +70,29 @@ test "acid: a creation failure at any point fails render cleanly and leaks nothi
 }
 
 test "acid scenes match the references on this target" {
-    try runTarget(.{});
+    try runTarget(.{ .optional_features = &acid.optional_features });
 }
 
 test "acid scenes match the references on Vulkan (Windows only; wgpu-native's default there is D3D12)" {
     if (builtin.target.os.tag != .windows) return error.SkipZigTest;
-    try runTarget(.{ .backend = .vulkan });
+    try runTarget(.{ .backend = .vulkan, .optional_features = &acid.optional_features });
+}
+
+test "acid: the native scene draws the same pixels with its features and without, on one device" {
+    var h: Headless = undefined;
+    try h.init(.{ .optional_features = &acid.optional_features });
+    defer h.deinit();
+    for (acid.optional_features) |f| if (!h.has(f)) return error.SkipZigTest;
+    const scene = &acid.scenes[acid.scenes.len - 1];
+    try std.testing.expectEqualStrings("native", scene.name);
+    var with: [acid.max_image_bytes]u8 = undefined;
+    var without: [acid.max_image_bytes]u8 = undefined;
+    try native.readSceneWith(&h, scene, &with, true);
+    try native.readSceneWith(&h, scene, &without, false);
+    for (scene.tiles, 0..) |tile, i| {
+        const r = acid.compareTile(with[0..scene.byteSize()], without[0..scene.byteSize()], i, .{});
+        errdefer std.debug.print("acid native/{s}: the feature's path differs from the fallback\n", .{tile.name});
+        try std.testing.expect(r.within(.{}));
+    }
+    try std.testing.expectEqual(@as(usize, 0), h.error_count);
 }

@@ -33,7 +33,7 @@
     // ?idle=1: the demo answers .idle once settled. window.__frames counts the wasm frame calls (the smoke test watches it).
     const idleMode = new URLSearchParams(location.search).get('idle') === '1' ? 1 : 0;
     window.__frames = 0;
-    window.wgz = await start({ onFrame: () => { window.__frames++; }, wasm: 'demo.wasm', canvas: document.getElementById('c'), log, keyboard: new URLSearchParams(location.search).get('keyboard') !== '0', preedit: new URLSearchParams(location.search).get('preedit') !== '0',
+    window.wgz = await start({ onFrame: () => { window.__frames++; }, wasm: 'demo.wasm', optionalFeatures: ['timestamp-query', 'texture-formats-tier1'], canvas: document.getElementById('c'), log, keyboard: new URLSearchParams(location.search).get('keyboard') !== '0', preedit: new URLSearchParams(location.search).get('preedit') !== '0',
       // An app-supplied import; the wasm calls it from init, so ctx.memory() must already work there.
       imports: (ctx) => ({
         demo_idle_mode: () => idleMode,

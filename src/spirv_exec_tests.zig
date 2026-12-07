@@ -178,7 +178,7 @@ fn storageTextureRun(a: Allocator, h: *Headless, code: Code) !?[]u8 {
     defer group.deinit();
     const enc = try h.device.createCommandEncoder(null);
     defer enc.deinit();
-    const pass = try enc.beginComputePass(null);
+    const pass = try enc.beginComputePass(.{});
     pass.setPipeline(pipe);
     pass.setBindGroup(0, group);
     pass.dispatchWorkgroups(2, 2, 1);
@@ -509,7 +509,7 @@ fn dispatch(a: Allocator, h: *Headless, code: Code, group: u32, input: ?[]const 
     defer bind.deinit();
     const enc = try h.device.createCommandEncoder(null);
     defer enc.deinit();
-    const pass = try enc.beginComputePass(null);
+    const pass = try enc.beginComputePass(.{});
     pass.setPipeline(pipe);
     pass.setBindGroup(group, bind);
     pass.dispatchWorkgroups(n, 1, 1);

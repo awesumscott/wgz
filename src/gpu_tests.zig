@@ -5,6 +5,7 @@ const gpu = @import("gpu.zig");
 const sync = @import("wgz_input").sync;
 const Headless = @import("headless.zig");
 const wgz_shaders = @import("wgz_shaders");
+const timing_check = @import("timing_check.zig");
 
 const alloc = std.testing.allocator;
 
@@ -225,7 +226,7 @@ fn computeRoundTrip(opts: Headless.Options) !void {
 
     const enc = try h.device.createCommandEncoder(null);
     defer enc.deinit();
-    const pass = try enc.beginComputePass(null);
+    const pass = try enc.beginComputePass(.{});
     pass.setPipeline(pipe);
     pass.setBindGroup(0, group);
     pass.dispatchWorkgroups(4, 1, 1);
@@ -259,7 +260,7 @@ fn storageTextureRun(h: *Headless, format: gpu.TextureFormat, code: gpu.ShaderCo
     defer group.deinit();
     const enc = try h.device.createCommandEncoder(null);
     defer enc.deinit();
-    const pass = try enc.beginComputePass(null);
+    const pass = try enc.beginComputePass(.{});
     pass.setPipeline(pipe);
     pass.setBindGroup(0, group);
     pass.dispatchWorkgroups(2, 2, 1);
@@ -293,6 +294,26 @@ test "compute: write an r8unorm storage texture (needs texture-formats-tier1)" {
     for (0..8) |y| for (0..8) |x|
         try std.testing.expectEqual(@as(u8, @intCast(x)), bytes[y * 8 + x]);
     try std.testing.expectEqual(@as(usize, 0), h.error_count);
+}
+
+/// Errors a bind group layout with one read-write `rgba8unorm` storage texture reports on a device made with `features`.
+fn readWriteRgba8Errors(features: []const gpu.Feature) !?usize {
+    var h: Headless = undefined;
+    try startHeadless(&h, .{ .optional_features = features });
+    defer h.deinit();
+    for (features) |f| if (!h.has(f)) return null;
+    const bgl = try h.device.createBindGroupLayout(.{ .entries = &.{.storageTexture(0, .{ .compute = true }, .read_write, .rgba8_unorm, .@"2d")} });
+    bgl.deinit();
+    _ = h.device.poll(true);
+    h.instance.processEvents();
+    return h.error_count;
+}
+
+test "storage textures: read-write rgba8unorm is refused without texture-formats-tier2 and accepted with it" {
+    if (!gpu.validates) return error.SkipZigTest;
+    try std.testing.expectEqual(@as(?usize, 1), try readWriteRgba8Errors(&.{}));
+    const with = try readWriteRgba8Errors(&.{.texture_formats_tier2}) orelse return error.SkipZigTest;
+    try std.testing.expectEqual(@as(usize, 0), with);
 }
 
 test "uncaptured validation errors reach the error callback" {
@@ -431,6 +452,114 @@ test "gpu timer: a busy ring skips timing instead of stalling, and slots recycle
     try std.testing.expectEqual(@as(usize, 0), h.error_count);
 }
 
+/// Polls until the timer has a result, at most 50 polls.
+fn collectTiming(h: *Headless, timer: *GpuTimer) !GpuTimer.Result {
+    for (0..50) |_| {
+        _ = h.device.poll(true);
+        if (timer.collect()) |r| return r;
+    }
+    return error.NoTimingResult;
+}
+
+test "gpu timer: two scopes inside one render pass give two intervals whose sum is at most the pass's" {
+    var h: Headless = undefined;
+    try startHeadless(&h, .{ .optional_features = &.{ .timestamp_query, .timestamp_query_inside_passes } });
+    defer h.deinit();
+    if (!h.has(.timestamp_query_inside_passes)) return error.SkipZigTest;
+    var timer: GpuTimer = undefined;
+    try std.testing.expect(try timer.init(h.device, h.queue));
+    defer timer.deinit();
+    try std.testing.expect(timer.insidePasses());
+    const t = try timerTarget(&h);
+    defer {
+        t.pipe.deinit();
+        t.module.deinit();
+        t.view.deinit();
+        t.tex.deinit();
+    }
+    try std.testing.expect(timer.beginFrame());
+    const enc = try h.device.createCommandEncoder(null);
+    defer enc.deinit();
+    const attachments = [_]gpu.RenderPassColorAttachment{.clear(t.view, .{ .a = 1 })};
+    const pass = try enc.beginRenderPass(.{ .color_attachments = &attachments, .timestamp_writes = timer.nextInterval(1) });
+    pass.setPipeline(t.pipe);
+    for ([_]u8{ 2, 3 }) |tag| {
+        const s = timer.scope(pass, tag) orelse return error.NoScope;
+        pass.draw(3, 1, 0, 0);
+        s.end(pass);
+    }
+    pass.end();
+    pass.deinit();
+    timer.endFrame(enc);
+    const cb = try enc.finish();
+    defer cb.deinit();
+    h.queue.submit(&.{cb});
+    timer.submitted();
+    const r = try collectTiming(&h, &timer);
+    try std.testing.expectEqual(@as(u32, 3), r.count);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3 }, r.tags[0..3]);
+    errdefer std.debug.print("gpu timer: pass {d} ns, scopes {d} and {d} ns\n", .{ r.ns[0], r.ns[1], r.ns[2] });
+    try std.testing.expect(r.ns[1] + r.ns[2] <= r.ns[0]);
+    try std.testing.expectEqual(@as(usize, 0), h.error_count);
+}
+
+test "gpu timer: without timestamp_query_inside_passes a scope is null and passes are timed as before" {
+    var h: Headless = undefined;
+    try startHeadless(&h, .{ .optional_features = &.{.timestamp_query} });
+    defer h.deinit();
+    if (!h.has(.timestamp_query)) return error.SkipZigTest;
+    var timer: GpuTimer = undefined;
+    try std.testing.expect(try timer.init(h.device, h.queue));
+    defer timer.deinit();
+    try std.testing.expect(!timer.insidePasses());
+    const t = try timerTarget(&h);
+    defer {
+        t.pipe.deinit();
+        t.module.deinit();
+        t.view.deinit();
+        t.tex.deinit();
+    }
+    try std.testing.expect(timer.beginFrame());
+    const enc = try h.device.createCommandEncoder(null);
+    defer enc.deinit();
+    for (0..2) |i| {
+        const attachments = [_]gpu.RenderPassColorAttachment{.clear(t.view, .{ .a = 1 })};
+        const pass = try enc.beginRenderPass(.{ .color_attachments = &attachments, .timestamp_writes = timer.nextInterval(@intCast(i)) });
+        try std.testing.expect(timer.scope(pass, 9) == null);
+        pass.setPipeline(t.pipe);
+        pass.draw(3, 1, 0, 0);
+        pass.end();
+        pass.deinit();
+    }
+    timer.endFrame(enc);
+    const cb = try enc.finish();
+    defer cb.deinit();
+    h.queue.submit(&.{cb});
+    timer.submitted();
+    const r = try collectTiming(&h, &timer);
+    try std.testing.expectEqual(@as(u32, 2), r.count);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 1 }, r.tags[0..2]);
+    try std.testing.expectEqual(@as(usize, 0), h.error_count);
+}
+
+test "timing check: a compute pass's interval is nonzero and at most its frame's" {
+    var h: Headless = undefined;
+    try startHeadless(&h, .{ .optional_features = &.{.timestamp_query} });
+    defer h.deinit();
+    if (!h.has(.timestamp_query)) return error.SkipZigTest;
+    var run: timing_check.ComputeTiming = undefined;
+    try run.start(h.device, h.queue, null);
+    defer run.deinit();
+    var polls: u32 = 0;
+    const v = while (polls < 100) : (polls += 1) {
+        _ = h.device.poll(true);
+        if (run.result()) |v| break v;
+    } else return error.NoTimingResult;
+    errdefer std.debug.print("timing check: compute {d} ns, frame {d} ns\n", .{ v.compute_ns, v.frame_ns });
+    try std.testing.expect(v.ok());
+    try std.testing.expectEqual(@as(usize, 0), h.error_count);
+}
+
 test "requestDevice: an optional feature the adapter has is enabled, one it lacks is dropped" {
     var h: Headless = undefined;
     try startHeadless(&h, .{});
@@ -484,8 +613,8 @@ test "requestDevice drops an optional native feature the adapter lacks and fails
     var h: Headless = undefined;
     try startHeadless(&h, .{});
     defer h.deinit();
-    // No native feature has landed on any implementation yet, so no adapter reports one.
-    for (std.enums.values(gpu.Feature)) |f| if (f.tier() == .native) try std.testing.expect(!h.adapter.hasFeature(f));
+    // The native features named here have not landed on any implementation yet, so no adapter reports them.
+    for ([_]gpu.Feature{ .binding_arrays, .multi_draw_indirect }) |f| try std.testing.expect(!h.adapter.hasFeature(f));
     const dev = try h.adapter.requestDevice(h.instance, .{ .optional_features = &.{ .binding_arrays, .multi_draw_indirect } });
     defer dev.deinit();
     try std.testing.expect(!dev.hasFeature(.binding_arrays));
@@ -522,8 +651,8 @@ test "createShaderModule refuses unavailable code and a requirement the device l
 /// lavapipe on Linux and the Intel Arc 140T on Windows, measured. A slice that lands a feature adds it to the rows of the
 /// devices that have it, so a test that skips itself for want of the feature fails there instead.
 const presence = [_]struct { name: []const u8, features: []const gpu.Feature }{
-    .{ .name = "llvmpipe", .features = &.{ .timestamp_query, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage } },
-    .{ .name = "Arc(TM) 140T", .features = &.{ .timestamp_query, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage } },
+    .{ .name = "llvmpipe", .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage } },
+    .{ .name = "Arc(TM) 140T", .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .texture_formats_tier1, .texture_formats_tier2, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage } },
 };
 
 test "the port reports the presence table's features on lavapipe and the Arc" {
