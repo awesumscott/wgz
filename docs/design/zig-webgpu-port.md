@@ -2,11 +2,11 @@
 
 A standalone Zig implementation of the `webgpu.h` subset wgz calls, selectable at build time beside the pinned wgpu-native. The first milestone is met and the size is measured (below).
 
-Ruled 2026-12-06: the port becomes the default ("Becoming the default"), wgz may expose features beyond WebGPU per target (`native-features.md`), and Vulkan stays the only backend off Apple: no D3D12, no GL ("Backends").
+Ruled 2026-12-06: the port becomes the default ("Becoming the default"; it is, on Windows and Linux, since D5), wgz may expose features beyond WebGPU per target (`native-features.md`), Vulkan is the first backend and D3D12 the second, on Windows (`d3d12-backend.md`), and there is no GL ("Backends").
 
 ## Why
 
-- Size: measured below, 11.05 MB on wgpu-native against 0.80 MB on the port for the ReleaseSmall Win32 demo. The port carries only what wgz calls, one backend per target, and no shader compiler at runtime.
+- Size: measured below, 11.05 MB on wgpu-native against 0.80 MB on the port for the ReleaseSmall Win32 demo. The port carries only what wgz calls, the backends its target uses (on Windows `-Dgpu-backends` will pick them, `d3d12-backend.md`), and no shader compiler at runtime.
 - Differential testing: the same wgz tests and selftests against two independent implementations; a disagreement is a bug in one, or wgz leaning on a wgpu quirk instead of the spec. Worth having even if the port never ships.
 - One language to the driver: one debugger, Zig safety checks in Debug, no Rust unwinding across the C boundary, no 37-54 MB static archives.
 - Built from source for any Zig target, with no binary downloads.
@@ -146,6 +146,8 @@ The exe is `wgz_demo_win32.exe` under the cache's `o/<hash>/` (`--cache-dir` pic
 
 Order: wgz prepares with the default unchanged; guitar-tutor, which depends on this checkout by path and so breaks at the flip commit, migrates and passes with `-Dgpu-impl=port`; the default flips; A2 follows at its next `sync-vendored.sh wgz`.
 
+Done through the flip (D1 to D5): `GpuImpl.default` is `port` on Windows and Linux and `wgpu_native` on Android, and guitar-tutor runs on both implementations. A2 (D6) and Android (below) remain.
+
 ### wgz
 
 - Default per target: an unset `-Dgpu-impl` is `port` on Windows and Linux (any arch; arm64 has no wgpu-native package at all) and `wgpu_native` on Android until the port has run on a device (below). `gpuImplOption` returns `?GpuImpl` and `createWgz` resolves it against its target. `-Dshader-format=auto` follows: `spirv` wherever the port is.
@@ -170,7 +172,7 @@ The port has only been compiled for Android (`port-link`). A2 builds for API 26,
 ### guitar-tutor
 
 - `renderer.zig:186` and `render.zig:251` pass `.code = .{ .wgsl = … }`, and `ShaderCode` has no `wgsl` field in a `spirv` build. It needs the shader set of `spirv-emitter.md` ("Consumer migrations") and one `wgz_build.shaderModule` per wgz module its build makes (host, Windows, ReleaseFast, wasm).
-- `host_win32.zig:97` requests `.backend_type = .d3d12`, which the port answers `Unavailable`: use `gpu.default_backend`.
+- `host_win32.zig:97` requests `.backend_type = .d3d12`, which the port answers `Unavailable` until its D3D12 backend lands (`d3d12-backend.md`; then `.d3d12` pins that backend): use `gpu.default_backend`, which follows the build (Vulkan on the port until then, a per-machine choice after).
 - `engine/build.zig` does not forward `gpu-impl`; forwarding it keeps `-Dgpu-impl=wgpu_native` as its differential run.
 - Done when its `test`, `test-windows`, `render` and `demo-win32 -- --shot` pass on both implementations. Its comments and step descriptions say D3D12.
 
@@ -179,7 +181,7 @@ The port has only been compiled for Android (`port-link`). A2 builds for API 26,
 A2 vendors `74c472e`, 330 commits back, from before `gpu.ShaderCode`, so its next sync needs the first item whatever the default is.
 
 - The 17 `createShaderModule(.{ .wgsl = … })` sites in mapper move to the shader set of `spirv-emitter.md` ("Consumer migrations").
-- `a2map/src/host_win32.zig:102` requests `.d3d12`: use `gpu.default_backend`.
+- `a2map/src/host_win32.zig:102` requests `.d3d12`, `Unavailable` on the port until its D3D12 backend lands: use `gpu.default_backend`.
 - Goldens are keyed by backend family (`testdata/golden/{d3d12,lavapipe}`). The port on Windows is family `vulkan`, which has no set and which Android would share; A2 names a family for Vulkan on Windows and renders its set. The lavapipe set is compared again, not re-rendered: a difference is investigated.
 - mapper and a2map both depend on wgz and must forward the same `gpu-impl` and `shader-format`, or the two get different wgz modules.
 - Android: a2map's `android` step gets wgpu-native by the per-target default, so nothing changes there yet.

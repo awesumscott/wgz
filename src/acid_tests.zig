@@ -73,7 +73,7 @@ test "acid scenes match the references on this target" {
     try runTarget(.{});
 }
 
-test "acid scenes match the references on Vulkan (Windows only; the default there is D3D12)" {
+test "acid scenes match the references on Vulkan (Windows only; wgpu-native's default there is D3D12)" {
     if (builtin.target.os.tag != .windows) return error.SkipZigTest;
     try runTarget(.{ .backend = .vulkan });
 }

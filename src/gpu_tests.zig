@@ -197,7 +197,7 @@ test "compute: storage buffer round trip" {
     try computeRoundTrip(.{});
 }
 
-test "compute: storage buffer round trip on Vulkan (Windows only; the default there is D3D12)" {
+test "compute: storage buffer round trip on Vulkan (Windows only; wgpu-native's default there is D3D12)" {
     if (@import("builtin").target.os.tag != .windows) return error.SkipZigTest;
     try computeRoundTrip(.{ .backend = .vulkan });
 }
