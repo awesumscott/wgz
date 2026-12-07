@@ -433,17 +433,17 @@ test "a debug layer that is not installed leaves the device without one" {
     try fake.expectNothingLive();
 }
 
-// ---------------------------------------------------------------- what B1 does not build
+// ---------------------------------------------------------------- what the later slices build
 
-test "a buffer on a D3D12 device is invalid with an error until buffers land" {
+test "a texture on a D3D12 device is invalid with an error until textures land" {
     fake.reset(.{ .adapters = &.{discrete} });
     var s: Stack = undefined;
     try s.init(d3d12_only, null);
-    const desc: c.WGPUBufferDescriptor = .{ .usage = c.WGPUBufferUsage_CopyDst, .size = 256 };
-    const buf = port.wgpuDeviceCreateBuffer(s.dev(), &desc);
+    const desc: c.WGPUTextureDescriptor = .{ .usage = c.WGPUTextureUsage_RenderAttachment, .dimension = c.WGPUTextureDimension_2D, .size = .{ .width = 4, .height = 4, .depthOrArrayLayers = 1 }, .format = c.WGPUTextureFormat_RGBA8Unorm, .mipLevelCount = 1, .sampleCount = 1 };
+    const tex = port.wgpuDeviceCreateTexture(s.dev(), &desc);
     try t.expectEqual(@as(usize, 1), s.dev_result.errors);
-    try t.expectEqualStrings("In wgpuDeviceCreateBuffer: cannot create a buffer of 256 bytes: Unknown", s.dev_result.error_text[0..s.dev_result.error_len]);
-    port.wgpuBufferRelease(buf);
+    try t.expectEqualStrings("In wgpuDeviceCreateTexture: cannot create a 4x4 texture: Unknown", s.dev_result.error_text[0..s.dev_result.error_len]);
+    port.wgpuTextureRelease(tex);
     s.deinit();
     try fake.expectNothingLive();
 }
@@ -453,8 +453,6 @@ test "the backend answers every creation of a later slice with an error, and rec
     var s: Stack = undefined;
     try s.init(d3d12_only, null);
     const d = &s.device.hal.d3d12;
-    try t.expectError(error.Unknown, d.createBuffer(4, 0, .device_local));
-    try t.expectError(error.Unknown, d.createStagingBuffer(4));
     try t.expectError(error.Unknown, d.createTexture(undefined, undefined));
     try t.expectError(error.Unknown, d.createSampler(&.{}));
     try t.expectError(error.Unknown, d.createShaderModule(&.{}));

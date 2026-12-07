@@ -156,6 +156,8 @@ pub const Device = struct {
     pub const createRenderPipeline = vk_pipeline.createRenderPipeline;
     /// `vk_pipeline.destroyPipeline`, as a method.
     pub const destroyPipeline = vk_pipeline.destroyPipeline;
+    /// A new swapchain retires the old one (`oldSwapchain`), which may still be in use: the queue need not idle first.
+    pub const swapchain_needs_idle = false;
     /// `vk_surface.createSwapchain`, as a method.
     pub const createSwapchain = vk_surface.createSwapchain;
     /// `vk_surface.destroySwapchain`, as a method.

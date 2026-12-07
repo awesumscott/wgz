@@ -28,8 +28,9 @@ pub fn Barriers(comptime capacity: usize) type {
         const Self = @This();
         batch: sync.Batch(capacity) = .{},
 
-        /// Adds the barrier a buffer change needs, if any: a memory barrier, which names no buffer.
-        pub fn addBuffer(self: *Self, change: ?state.BufferChange, _: *const vk_buffer.Buffer) void {
+        /// Adds the barrier a buffer change needs, if any: a memory barrier, which names no buffer (the use itself needs nothing
+        /// more than the change says).
+        pub fn addBuffer(self: *Self, _: state.Usage, change: ?state.BufferChange, _: *const vk_buffer.Buffer) void {
             self.batch.add(sync.bufferBarrier(change));
         }
 
@@ -50,7 +51,7 @@ pub const BufferScope = struct {
     barrier: ?sync.Barrier = null,
 
     /// Adds the barrier a buffer change needs, if any (a memory barrier, which names no buffer).
-    pub fn add(self: *BufferScope, change: ?state.BufferChange, _: *const vk_buffer.Buffer) void {
+    pub fn add(self: *BufferScope, _: state.Usage, change: ?state.BufferChange, _: *const vk_buffer.Buffer) void {
         if (sync.bufferBarrier(change)) |b| self.barrier = sync.mergeBarrier(self.barrier, b);
     }
 };

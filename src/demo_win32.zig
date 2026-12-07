@@ -248,11 +248,15 @@ pub fn main(init: std.process.Init) !void {
     var seconds: f64 = 5;
     var seconds_given = false;
     var do_inject = false;
+    var backend: gpu.BackendType = gpu.default_backend;
+    var fallback = false;
     var it = try init.minimal.args.iterateAllocator(alloc);
     defer it.deinit();
     _ = it.next();
     while (it.next()) |a| {
-        if (std.mem.eql(u8, a, "--inject")) do_inject = true else if (std.fmt.parseFloat(f64, a)) |v| {
+        if (std.mem.eql(u8, a, "--inject")) do_inject = true else if (std.mem.eql(u8, a, "--d3d12")) backend = .d3d12 else if (std.mem.eql(u8, a, "--warp")) {
+            fallback = true;
+        } else if (std.fmt.parseFloat(f64, a)) |v| {
             seconds = v;
             seconds_given = true;
         } else |_| {}
@@ -275,12 +279,12 @@ pub fn main(init: std.process.Init) !void {
     defer instance.deinit();
     const surf = try child.createSurface(instance);
     defer surf.deinit();
-    const adapter = try instance.requestAdapter(.{ .backend_type = gpu.default_backend });
+    const adapter = try instance.requestAdapter(.{ .backend_type = backend, .force_fallback_adapter = fallback });
     defer adapter.deinit();
     const device = try adapter.requestDevice(instance, .{ .on_error = wgz.frame_loop.FrameLoop.gpuErrorCallback, .on_error_ctx = &loop });
     defer device.deinit();
     const fmt = surf.preferredFormat(adapter) orelse return error.NoFormat;
-    std.debug.print("adapter: {s}, surface format {s}\n", .{ adapter.info().name(), @tagName(fmt) });
+    std.debug.print("adapter: {s} ({t}), surface format {s}\n", .{ adapter.info().name(), adapter.info().backend, @tagName(fmt) });
 
     loop.init(.{ .surface = surf, .device = device, .format = fmt, .metrics = child.metrics(), .on_frame = onFrame, .input = &child.input });
     try loop.start();
