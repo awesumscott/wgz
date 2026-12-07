@@ -222,7 +222,7 @@ test "keys: scan code and extended flag pick the physical key, phase and repeat 
     // The fake Shift Windows wraps around extended keys is dropped; an unknown scan code is unidentified.
     rig.send(WM_KEYDOWN, 0x10, keyLParam(0x2A, true, false, false));
     try rig.expectEmpty();
-    rig.send(WM_KEYDOWN, 0xFF, keyLParam(0x7E, false, false, false));
+    rig.send(WM_KEYDOWN, 0xFF, keyLParam(0x7F, false, false, false));
     try std.testing.expectEqual(input.Key.unidentified, (try rig.popKey()).key);
 
     // Injected without a scan code: the key is recovered from the virtual key (right arrow is extended).
