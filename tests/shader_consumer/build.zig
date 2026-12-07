@@ -1,7 +1,7 @@
 //! A package that consumes wgz the way an external dependent does: a path dependency, `shaderModule` calls (its own set and sets in
 //! the `sets` package), `wgz_input` from the same dependency as `wgz`, and a test that checks what the generated modules hold. wgz's
 //! own `zig build test` runs this build, so the helper cannot rot unseen.
-//! wgz's options (`-Dgpu-impl`, `-Dport-validation`, `-Dshader-format`, ...) reach wgz through `wgz_build.depArgs`, as any dependent
+//! wgz's options (`-Dgpu-impl`, `-Dgpu-backends`, `-Dport-validation`, `-Dshader-format`, ...) reach wgz through `wgz_build.depArgs`, as any dependent
 //! passes them: this file names none of them.
 const std = @import("std");
 const wgz_build = @import("wgz");
@@ -13,6 +13,8 @@ pub fn build(b: *std.Build) !void {
     // What the test expects of `gpu.validates`: `-Dport-validation`, when given, as wgz declared and read it.
     const expect = b.addOptions();
     expect.addOption(?bool, "port_validation", wgz_build.options(b).@"port-validation");
+    // What it expects of `gpu.backends`: `-Dgpu-backends`, when given.
+    expect.addOption(?[]const u8, "gpu_backends", if (wgz_build.options(b).@"gpu-backends") |g| @tagName(g) else null);
     const wgz = try wgz_build.dependencyModule(b, "wgz", "wgz", dep_args);
     // From the same wgz instance as `wgz`, as every dependent that takes both must (two instances would compile input.zig twice).
     const wgz_input = try wgz_build.dependencyModule(b, "wgz", "wgz_input", dep_args);
@@ -46,6 +48,14 @@ pub fn build(b: *std.Build) !void {
         },
     }) });
     b.step("test", "Check the generated shader module").dependOn(&b.addRunArtifact(tests).step);
+    // The payloads alone, without the `wgz` module, which does not build yet with D3D12 alone.
+    const payloads = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/payloads.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{ .{ .name = "shaders", .module = shaders }, .{ .name = "expect", .module = expect.createModule() } },
+    }) });
+    b.step("payloads", "Check the payloads of -Dgpu-backends without the wgz module").dependOn(&b.addRunArtifact(payloads).step);
 
     // The same tiers set built for the browser: `src/wasm_check.zig` asserts at comptime what a web build gets.
     const wasm_target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding });

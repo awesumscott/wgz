@@ -29,6 +29,18 @@ const sampler_mod = @import("sampler.zig");
 /// wgz's entry points beyond webgpu.h, which `gpu.zig` calls as Zig (docs/design/native-features.md, "Entry points").
 pub const ext = @import("ext.zig");
 
+/// The backends compiled in (`-Dgpu-backends`), as `WGPUBackendType`s, Vulkan first.
+pub const backends: []const c.WGPUBackendType = blk: {
+    const hal = @import("hal.zig");
+    var list: [hal.compiled.len]c.WGPUBackendType = undefined;
+    for (hal.compiled, &list) |b, *out| out.* = switch (b) {
+        .vulkan => c.WGPUBackendType_Vulkan,
+        .d3d12 => c.WGPUBackendType_D3D12,
+    };
+    const done = list;
+    break :blk &done;
+};
+
 /// Test builds only: what wgz's own suites use to run the port on its fake driver (`testing.zig`); empty in any other build.
 pub const testing = if (@import("builtin").is_test) @import("testing.zig") else struct {};
 

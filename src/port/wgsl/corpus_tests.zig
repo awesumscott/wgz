@@ -27,7 +27,8 @@ test "the shader set's names are unique, and wgz_shaders holds each text" {
         inline for (decls) |n| {
             if (std.mem.eql(u8, n, s.name)) switch (abi.format) {
                 .wgsl => try std.testing.expectEqualStrings(s.text, @field(wgz_shaders, n).wgsl),
-                .spirv => try std.testing.expect(@field(wgz_shaders, n).spirv.len > 5),
+                .spirv, .spirv_dxil => try std.testing.expect(@field(wgz_shaders, n).spirv.len > 5),
+                .dxil => try std.testing.expectEqual(@as(usize, @field(wgz_shaders, n).reflection.entry_point_count), @field(wgz_shaders, n).dxil.len),
             };
         }
     }

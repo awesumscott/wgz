@@ -17,8 +17,13 @@
 //! Option `-Dport-validation=true|false` (port builds; default: on in Debug and ReleaseSafe, off otherwise) keeps or drops the port's
 //! runtime validation that wgz's own suites already prove (see `docs/design/vulkan-backend.md`, "Validation and errors").
 //!
-//! Option `-Dshader-format=auto|wgsl|spirv` (default auto) picks what a shader module is made from (see `ShaderFormat`). Consumers
-//! build their shaders with `shaderModule`, which reads the format back from the `wgz` module they link.
+//! Option `-Dgpu-backends=vulkan|d3d12|vulkan,d3d12` (port builds; default `vulkan`) names the port's backends compiled in
+//! (`GpuBackends`); a build without one holds none of its code or shader payloads. `d3d12` needs a Windows target: on any other
+//! native target it is a configure error.
+//!
+//! Option `-Dshader-format=auto|wgsl|spirv` (default auto) picks what a shader module is made from (see `ShaderFormat`): `auto` is
+//! the payloads of the port's backends (SPIR-V for Vulkan, DXIL for D3D12), WGSL elsewhere. Consumers build their shaders with
+//! `shaderModule`, which reads the format back from the `wgz` module they link.
 //!
 //! Option `-Dinput_only=true` (default false) publishes only the `wgz_input` module and configures nothing else, so a dependent that
 //! wants wgz's input without the GPU (fetched by URL, where the `src/input` package is not reachable by path) fetches none of wgz's
@@ -27,7 +32,7 @@
 //! Option `-Dandroid-ndk=<NDK root>` (default: the pinned r27c under `C:\tools`) names the NDK for Android
 //! targets. It is a build option rather than an environment read so the configure cache keys on it.
 //!
-//! `-Dgpu-impl`, `-Dport-validation`, `-Dshader-format` and `-Dandroid-ndk` are declared in one place, `options` (`Options`). A
+//! `-Dgpu-impl`, `-Dgpu-backends`, `-Dport-validation`, `-Dshader-format` and `-Dandroid-ndk` are declared in one place, `options` (`Options`). A
 //! dependent passes `depArgs(b, target, optimize)` to every wgz dependency, which declares them on its own builder and forwards
 //! them all, so it names none of them and an option added here reaches it unedited.
 //!
@@ -54,11 +59,12 @@ pub fn build(b: *std.Build) !void {
     const impl = opts.@"gpu-impl";
     const validation = opts.@"port-validation";
     const shader_choice = opts.@"shader-format";
-    const m = try createWgz(b, target, optimize, ndk, impl, validation, shader_choice);
+    const backends = opts.@"gpu-backends";
+    const m = try createWgz(b, target, optimize, ndk, impl, backends, validation, shader_choice);
     b.modules.put(b.allocator, b.graph.dupeString("wgz"), m) catch @panic("OOM");
     const abi = m.import_table.get("shader_abi").?;
     const resolved: Impl = .resolve(impl, target.result);
-    const format = resolveShaderFormat(shader_choice, resolved);
+    const format = resolveShaderFormat(shader_choice, resolved, .resolve(backends, target.result, resolved));
     shader_configs.put(b.allocator, b, .{ .format = format, .abi = abi, .debug_names = optimize == .debug or optimize == .safe }) catch @panic("OOM");
 
     // Dev-only steps: skip when consumed as a dependency.
@@ -89,12 +95,12 @@ pub fn build(b: *std.Build) !void {
         if (resolved == .wgpu_native and format == leg_format) {
             leg.dependOn(&run_tests.step);
         } else {
-            leg.dependOn(&b.addRunArtifact(testExe(b, try createWgz(b, target, optimize, ndk, .wgpu_native, validation, leg_choice), .wgpu_native)).step);
+            leg.dependOn(&b.addRunArtifact(testExe(b, try createWgz(b, target, optimize, ndk, .wgpu_native, null, validation, leg_choice), .wgpu_native)).step);
         }
         test_step.dependOn(leg);
     }
     // naga is wgpu-native's compiler, so its oracle tool links wgpu-native whatever `-Dgpu-impl` says.
-    const naga_wgz = if (!oracle) null else if (resolved == .wgpu_native) m else try createWgz(b, target, optimize, ndk, .wgpu_native, validation, shader_choice);
+    const naga_wgz = if (!oracle) null else if (resolved == .wgpu_native) m else try createWgz(b, target, optimize, ndk, .wgpu_native, null, validation, shader_choice);
     try addWgsl(b, test_step, target, naga_wgz, no_oracle);
     // spirv-val over the emitter's output, in a module of its own so the wgz module never links C++.
     const spirv_val = try spirvValTests(b);
@@ -119,9 +125,9 @@ pub fn build(b: *std.Build) !void {
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = hostTool(b, "build.zig", &.{}) })).step);
 
     addCoverageStep(b, if (oracle) .{
-        .wgz = try createWgz(b, target, .debug, ndk, .wgpu_native, validation, .wgsl),
-        .wgz_spirv = try createWgz(b, target, .debug, ndk, .wgpu_native, validation, .spirv),
-        .port_wgz = try createWgz(b, target, .debug, ndk, .port, validation, .auto),
+        .wgz = try createWgz(b, target, .debug, ndk, .wgpu_native, null, validation, .wgsl),
+        .wgz_spirv = try createWgz(b, target, .debug, ndk, .wgpu_native, null, validation, .spirv),
+        .port_wgz = try createWgz(b, target, .debug, ndk, .port, null, validation, .auto),
         .port_unit = try createStandalonePort(b, target, .debug, ndk, validation),
         .skips = hostTool(b, "src/port/skips.zig", &.{}),
         .spirv_val = spirv_val,
@@ -139,7 +145,7 @@ pub fn build(b: *std.Build) !void {
                 .root_source_file = b.path("src/acid_baseline.zig"),
                 .target = target,
                 .optimize = optimize,
-                .imports = &.{.{ .name = "wgz", .module = try createWgz(b, target, optimize, ndk, .wgpu_native, validation, .wgsl) }},
+                .imports = &.{.{ .name = "wgz", .module = try createWgz(b, target, optimize, ndk, .wgpu_native, null, validation, .wgsl) }},
             }),
         });
         const run_baseline = b.addRunArtifact(baseline);
@@ -155,7 +161,7 @@ pub fn build(b: *std.Build) !void {
     // the port (the default), D3D12 with `-Dgpu-impl=wgpu_native`.
     const win_target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .windows, .abi = .gnu });
     {
-        const wm = try createWgz(b, win_target, optimize, ndk, impl, validation, shader_choice);
+        const wm = try createWgz(b, win_target, optimize, ndk, impl, backends, validation, shader_choice);
         const run_win = b.addRunArtifact(testExe(b, wm, .resolve(impl, win_target.result)));
         const test_windows = b.step("test-windows", "Cross-compile the tests for x86_64-windows and run them via WSL interop");
         test_windows.dependOn(&run_win.step);
@@ -168,6 +174,7 @@ pub fn build(b: *std.Build) !void {
         run_port_unit_win.setEnvironmentVariable("WGZ_D3D12_DEBUG", "1");
         const wslenv = b.graph.environ_map.get("WSLENV");
         run_port_unit_win.setEnvironmentVariable("WSLENV", if (wslenv) |w| b.fmt("{s}:WGZ_D3D12_DEBUG", .{w}) else "WGZ_D3D12_DEBUG");
+        addBackendConsumerTests(b, test_windows, optimize);
         const port_unit_windows = b.step("port-unit-windows", "Cross-compile the port's unit tests for x86_64-windows and run them via WSL interop (the D3D12 backend on WARP and the GPU, debug layer on); part of test-windows");
         port_unit_windows.dependOn(&run_port_unit_win.step);
         test_windows.dependOn(port_unit_windows);
@@ -211,14 +218,14 @@ pub fn build(b: *std.Build) !void {
     if (resolved == .port) {
         port_test.dependOn(&run_tests.step); // already the port
     } else {
-        port_test.dependOn(&b.addRunArtifact(testExe(b, try createWgz(b, target, optimize, ndk, .port, validation, .auto), .port)).step);
+        port_test.dependOn(&b.addRunArtifact(testExe(b, try createWgz(b, target, optimize, ndk, .port, null, validation, .auto), .port)).step);
     }
     port_link.dependOn(port_test);
     // Runs the skipped tests too, to find entries that can come off the list (it reports the ones that pass).
-    const try_skipped = b.addRunArtifact(testExe(b, try createWgz(b, target, optimize, ndk, .port, validation, .auto), .port));
+    const try_skipped = b.addRunArtifact(testExe(b, try createWgz(b, target, optimize, ndk, .port, null, validation, .auto), .port));
     try_skipped.addArg("--try-skipped");
     b.step("port-try-skipped", "Run the port tests including the skipped ones; those that pass are reported as removable from src/port/skips.zig").dependOn(&try_skipped.step);
-    port_link.dependOn(&testExe(b, try createWgz(b, win_target, optimize, ndk, .port, validation, .auto), .port).step);
+    port_link.dependOn(&testExe(b, try createWgz(b, win_target, optimize, ndk, .port, null, validation, .auto), .port).step);
     // Compile-only port builds for targets the host cannot run, so a cast that is fine on x86_64 but not on aarch64 (alignment) or
     // a missing platform branch fails here: Android arm64 (the NDK is a build option) and Linux and Windows arm64, which have no
     // wgpu-native package at all.
@@ -227,7 +234,7 @@ pub fn build(b: *std.Build) !void {
         .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu },
         .{ .cpu_arch = .aarch64, .os_tag = .windows, .abi = .gnu },
     }) |q| {
-        port_link.dependOn(&testExe(b, try createWgz(b, b.resolveTargetQuery(q), optimize, ndk, .port, validation, .auto), .port).step);
+        port_link.dependOn(&testExe(b, try createWgz(b, b.resolveTargetQuery(q), optimize, ndk, .port, null, validation, .auto), .port).step);
     }
     test_step.dependOn(port_link);
     test_step.dependOn(try androidImportsCheck(b, optimize, ndk, validation));
@@ -243,7 +250,7 @@ pub fn build(b: *std.Build) !void {
         for ([_]AndroidAbi{ .x86_64, .arm64 }) |android_abi| {
             if (only != null and only.? != android_abi) continue;
             const at = b.resolveTargetQuery(android_abi.query());
-            const exe = testExe(b, try createWgz(b, at, optimize, ndk, impl, validation, shader_choice), .resolve(impl, at.result));
+            const exe = testExe(b, try createWgz(b, at, optimize, ndk, impl, null, validation, shader_choice), .resolve(impl, at.result));
             exe.setLibCFile(androidLibcFile(b, ndk, at));
             run_android.addArgs(&.{ "--exe", @tagName(android_abi) });
             run_android.addFileArg(exe.getEmittedBin());
@@ -259,7 +266,7 @@ pub fn build(b: *std.Build) !void {
                 .root_source_file = b.path("src/demo_android.zig"),
                 .target = at,
                 .optimize = optimize,
-                .imports = &.{.{ .name = "wgz", .module = try createWgz(b, at, optimize, ndk, impl, validation, shader_choice) }},
+                .imports = &.{.{ .name = "wgz", .module = try createWgz(b, at, optimize, ndk, impl, null, validation, shader_choice) }},
             }) });
             lib.*.setLibCFile(androidLibcFile(b, ndk, at));
         }
@@ -277,7 +284,7 @@ pub fn build(b: *std.Build) !void {
     // Zig side for wasm32-freestanding: compiles only, no wgpu-native.
     const wasm_target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding });
     {
-        const wm = try createWgz(b, wasm_target, optimize, ndk, null, validation, shader_choice);
+        const wm = try createWgz(b, wasm_target, optimize, ndk, null, null, validation, shader_choice);
         const wasm = b.addExecutable(.{
             .name = "wgz_check",
             .root_module = b.createModule(.{
@@ -368,6 +375,66 @@ pub const GpuImpl = enum {
     }
 };
 
+/// The values of `-Dgpu-backends`: the port's backends compiled in (`docs/design/d3d12-backend.md`, "Selection").
+pub const GpuBackends = enum {
+    vulkan,
+    d3d12,
+    @"vulkan,d3d12",
+};
+
+/// Whether a port with D3D12 as its only backend builds: false until the D3D12 backend makes every object (its slices,
+/// `docs/design/d3d12-backend.md`), whose unions in `src/port/hal.zig` have no value in such a build before then. Meanwhile
+/// `-Dgpu-backends=d3d12` builds its shaders (DXIL alone) and a `wgz` module whose compilation fails saying so. A port-unit
+/// test fails when this disagrees with what D3D12 makes, so the slice that completes it flips this.
+const d3d12_alone_builds = false;
+
+/// The compile error of a `wgz` module with D3D12 alone while `d3d12_alone_builds` is false.
+const d3d12_alone_message = "-Dgpu-backends=d3d12: the D3D12 backend does not make every object yet, so it cannot be the port's only backend; use -Dgpu-backends=vulkan,d3d12";
+
+/// The port's backends a build compiles in: each one's code, its translated headers and its shader payload are in the build only
+/// when it is.
+pub const Backends = struct {
+    vulkan: bool,
+    d3d12: bool,
+
+    /// Both backends: the port's own test builds (`createStandalonePort`), which run the D3D12 backend on its fake on any OS.
+    pub const both: Backends = .{ .vulkan = true, .d3d12 = true };
+
+    /// The backends of `choice` (`-Dgpu-backends`, null when unset) for a build on `impl` for `target`: unset is `vulkan` (Windows
+    /// too, until D3D12 is the default there: `docs/design/d3d12-backend.md`, "Selection"); a build that is not the port has none.
+    /// D3D12 on a native target that is not Windows is a configure error naming it.
+    pub fn resolve(choice: ?GpuBackends, target: std.Target, impl: Impl) Backends {
+        return resolveChecked(choice, target, impl) catch std.process.fatal(
+            "wgz: -Dgpu-backends={t} for {t}-{t}: the D3D12 backend needs a Windows target",
+            .{ choice.?, target.cpu.arch, target.os.tag },
+        );
+    }
+
+    /// `resolve`, with the configure error as an error.
+    fn resolveChecked(choice: ?GpuBackends, target: std.Target, impl: Impl) error{D3d12NeedsWindows}!Backends {
+        const c = choice orelse .vulkan;
+        const set: Backends = .{ .vulkan = c != .d3d12, .d3d12 = c != .vulkan };
+        if (impl == .browser) return .{ .vulkan = false, .d3d12 = false };
+        if (set.d3d12 and target.os.tag != .windows) return error.D3d12NeedsWindows;
+        return if (impl == .port) set else .{ .vulkan = false, .d3d12 = false };
+    }
+};
+
+test "Backends.resolve: unset is Vulkan; D3D12 needs a Windows target; only the port has backends" {
+    const linux = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu });
+    const windows = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .x86_64, .os_tag = .windows, .abi = .gnu });
+    const wasm = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .wasm32, .os_tag = .freestanding });
+    const none: Backends = .{ .vulkan = false, .d3d12 = false };
+    try std.testing.expectEqual(Backends{ .vulkan = true, .d3d12 = false }, try Backends.resolveChecked(null, windows, .port));
+    try std.testing.expectEqual(Backends{ .vulkan = true, .d3d12 = false }, try Backends.resolveChecked(.vulkan, linux, .port));
+    try std.testing.expectEqual(Backends{ .vulkan = false, .d3d12 = true }, try Backends.resolveChecked(.d3d12, windows, .port));
+    try std.testing.expectEqual(Backends.both, try Backends.resolveChecked(.@"vulkan,d3d12", windows, .port));
+    try std.testing.expectError(error.D3d12NeedsWindows, Backends.resolveChecked(.d3d12, linux, .port));
+    try std.testing.expectError(error.D3d12NeedsWindows, Backends.resolveChecked(.@"vulkan,d3d12", linux, .wgpu_native));
+    try std.testing.expectEqual(none, try Backends.resolveChecked(.d3d12, windows, .wgpu_native));
+    try std.testing.expectEqual(none, try Backends.resolveChecked(.d3d12, wasm, .browser));
+}
+
 test "GpuImpl.default: the port on Windows and Linux (any arch), wgpu-native on Android, nothing elsewhere" {
     const cases = [_]struct { std.Target.Query, ?GpuImpl }{
         .{ .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu }, .port },
@@ -430,6 +497,8 @@ pub const Options = struct {
     /// `-Dgpu-impl`: what implements webgpu.h on native targets; null when unset, which `createWgz` resolves per target
     /// (`GpuImpl.default`).
     @"gpu-impl": ?GpuImpl,
+    /// `-Dgpu-backends`: the port's backends compiled in; null when unset, which is `vulkan` (`Backends.resolve`).
+    @"gpu-backends": ?GpuBackends,
     /// `-Dport-validation`: the port's runtime validation on or off; null means the build mode's default (on in Debug and
     /// ReleaseSafe).
     @"port-validation": ?bool,
@@ -450,6 +519,7 @@ pub fn options(b: *std.Build) Options {
     const default_ndk = if (b.graph.host.result.os.tag == .windows) "C:\\tools\\android-ndk-r27c" else "/mnt/c/tools/android-ndk-r27c";
     const o: Options = .{
         .@"gpu-impl" = b.option(GpuImpl, "gpu-impl", "webgpu.h implementation on native targets: the Zig port or wgpu_native (default per target: port on Windows and Linux, wgpu_native on Android)"),
+        .@"gpu-backends" = b.option(GpuBackends, "gpu-backends", "The port's backends: vulkan (default), d3d12 or vulkan,d3d12 (d3d12 on Windows targets only)"),
         .@"port-validation" = b.option(bool, "port-validation", "Port runtime validation on/off (default: on in Debug and ReleaseSafe, off in ReleaseFast and ReleaseSmall)"),
         .@"shader-format" = b.option(ShaderFormatChoice, "shader-format", "What shader modules are made from: auto (default), wgsl or spirv") orelse .auto,
         .@"android-ndk" = b.option([]const u8, "android-ndk", "Android NDK root (default: the pinned r27c under C:\\tools)") orelse default_ndk,
@@ -464,6 +534,7 @@ pub const DepArgs = struct {
     target: std.Build.ResolvedTarget,
     optimize: std.lang.Optimize,
     @"gpu-impl": ?GpuImpl,
+    @"gpu-backends": ?GpuBackends,
     @"port-validation": ?bool,
     @"shader-format": ShaderFormatChoice,
     @"android-ndk": []const u8,
@@ -492,23 +563,23 @@ test "DepArgs is the target, the build mode and every option" {
 pub const PortImports = struct {
     /// The translated webgpu.h (and wgpu.h), the same module wgz uses.
     c: *std.Build.Module,
-    /// The translated `vulkan_core.h`.
-    vk_c: *std.Build.Module,
     /// `src/fault.zig`, shared with wgz so the fault globals are one set.
     fault: *std.Build.Module,
     /// `wgz_options`.
     options: *std.Build.Module,
     /// `src/port/shader_abi.zig`, the module wgz and the generated shader modules share, whose reflection structs the port reads.
     abi: *std.Build.Module,
-    /// The translated D3D12 and DXGI headers (`translateD3d12`), or null for a port without its D3D12 backend. Until `-Dgpu-backends`
-    /// (`docs/design/d3d12-backend.md`, X4) only the port's own test legs compile the backend in.
-    d3d12_c: ?*std.Build.Module = null,
+    /// The backends compiled in; `createPort` translates the headers of each (`translateVulkan`, `translateD3d12`) and no other's.
+    backends: Backends,
 };
 
-/// The Zig webgpu.h port for `target`. Its exports replace libwgpu_native; wgz imports it as `wgz_port` (see `createWgz`).
-pub fn createPort(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, imports: PortImports) *std.Build.Module {
+/// The Zig webgpu.h port for `target`. Its exports replace libwgpu_native; wgz imports it as `wgz_port` (see `createWgz`). The
+/// generated `port_backends` tells `src/port/hal.zig` which backends `imports.backends` compiles in.
+pub fn createPort(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, imports: PortImports) !*std.Build.Module {
     const backends = b.addOptions();
-    backends.addOption(bool, "d3d12", imports.d3d12_c != null);
+    backends.addOption(bool, "vulkan", imports.backends.vulkan);
+    backends.addOption(bool, "d3d12", imports.backends.d3d12);
+    backends.addOption(bool, "d3d12_alone", d3d12_alone_builds);
     const m = b.createModule(.{
         .root_source_file = b.path("src/port/port.zig"),
         .target = target,
@@ -516,24 +587,24 @@ pub fn createPort(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std
         .link_libc = true,
         .imports = &.{
             .{ .name = "c", .module = imports.c },
-            .{ .name = "vk_c", .module = imports.vk_c },
             .{ .name = "fault", .module = imports.fault },
             .{ .name = "wgz_options", .module = imports.options },
             .{ .name = "shader_abi", .module = imports.abi },
             .{ .name = "port_backends", .module = backends.createModule() },
         },
     });
-    if (imports.d3d12_c) |d| m.addImport("d3d12_c", d);
+    if (imports.backends.vulkan) m.addImport("vk_c", try translateVulkan(b, target, optimize));
+    if (imports.backends.d3d12) m.addImport("d3d12_c", try translateD3d12(b, target, optimize));
     return m;
 }
 
-/// The port with freshly built inputs and both backends, for its own test steps (which run whatever `-Dgpu-impl` is).
+/// The port with freshly built inputs and both backends whatever the target, for its own test steps (which run whatever
+/// `-Dgpu-impl` is): off Windows the D3D12 backend runs on its fake.
 fn createStandalonePort(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, ndk: []const u8, validation: ?bool) !*std.Build.Module {
     const c_mod = try translateWebgpu(b, target, optimize, ndk);
-    const options_mod = optionsModule(b, .port, resolveShaderFormat(.auto, .port), validation, optimize);
+    const options_mod = optionsModule(b, .port, resolveShaderFormat(.auto, .port, .both), validation, optimize);
     return createPort(b, target, optimize, .{
         .c = c_mod,
-        .vk_c = try translateVulkan(b, target, optimize),
         .fault = faultModule(b, target, optimize),
         .options = options_mod,
         .abi = b.createModule(.{
@@ -542,7 +613,7 @@ fn createStandalonePort(b: *std.Build, target: std.Build.ResolvedTarget, optimiz
             .optimize = optimize,
             .imports = &.{ .{ .name = "wgz_options", .module = options_mod }, .{ .name = "c", .module = c_mod } },
         }),
-        .d3d12_c = try translateD3d12(b, target, optimize),
+        .backends = .both,
     });
 }
 
@@ -810,8 +881,18 @@ fn translateD3d12(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std
 pub const ShaderFormat = enum {
     /// WGSL text, handed to wgpu-native or the browser as is.
     wgsl,
-    /// SPIR-V compiled at build time (the Zig port).
+    /// SPIR-V compiled at build time (the port's Vulkan backend, or wgpu-native with `-Dshader-format=spirv`).
     spirv,
+    /// DXIL containers compiled at build time (the port's D3D12 backend alone).
+    dxil,
+    /// Both payloads (a port with both backends), with one reflection.
+    spirv_dxil,
+
+    /// The compiled payloads a port with `backends` takes: SPIR-V for Vulkan, DXIL for D3D12.
+    fn ofBackends(backends: Backends) ShaderFormat {
+        if (backends.vulkan and backends.d3d12) return .spirv_dxil;
+        return if (backends.d3d12) .dxil else .spirv;
+    }
 };
 
 /// The values of `-Dshader-format`.
@@ -822,15 +903,28 @@ pub const ShaderFormatChoice = enum {
     spirv,
 };
 
-/// The format a build with `choice` on `impl` produces: `auto` is `spirv` for a port build and `wgsl` otherwise, a port build
-/// cannot be `wgsl` (the port takes no shader text), and browser (wasm) builds are always `wgsl`.
-fn resolveShaderFormat(choice: ShaderFormatChoice, impl: Impl) ShaderFormat {
+/// The format a build with `choice` on `impl` with the port's `backends` produces: `auto` is the payloads of the port's backends
+/// (`ShaderFormat.ofBackends`) and `wgsl` otherwise; a port build cannot be `wgsl` (the port takes no shader text), and `spirv`
+/// names a port's Vulkan payload, so a port without Vulkan cannot be `spirv`. Browser (wasm) builds are always `wgsl`.
+fn resolveShaderFormat(choice: ShaderFormatChoice, impl: Impl, backends: Backends) ShaderFormat {
     if (impl == .browser) return .wgsl;
     return switch (choice) {
-        .auto => if (impl == .port) .spirv else .wgsl,
+        .auto => if (impl == .port) .ofBackends(backends) else .wgsl,
         .wgsl => if (impl == .port) std.process.fatal("-Dshader-format=wgsl in a port build: the port takes SPIR-V built from the shader sets, not WGSL text", .{}) else .wgsl,
-        .spirv => .spirv,
+        .spirv => if (impl != .port) .spirv else if (backends.vulkan) .ofBackends(backends) else std.process.fatal("-Dshader-format=spirv in a port build without Vulkan: the D3D12 backend takes DXIL", .{}),
     };
+}
+
+test "resolveShaderFormat: a port build gets the payloads of its backends" {
+    const vk: Backends = .{ .vulkan = true, .d3d12 = false };
+    const dx: Backends = .{ .vulkan = false, .d3d12 = true };
+    try std.testing.expectEqual(ShaderFormat.spirv, resolveShaderFormat(.auto, .port, vk));
+    try std.testing.expectEqual(ShaderFormat.dxil, resolveShaderFormat(.auto, .port, dx));
+    try std.testing.expectEqual(ShaderFormat.spirv_dxil, resolveShaderFormat(.auto, .port, .both));
+    try std.testing.expectEqual(ShaderFormat.spirv_dxil, resolveShaderFormat(.spirv, .port, .both));
+    try std.testing.expectEqual(ShaderFormat.wgsl, resolveShaderFormat(.auto, .wgpu_native, .both));
+    try std.testing.expectEqual(ShaderFormat.spirv, resolveShaderFormat(.spirv, .wgpu_native, dx));
+    try std.testing.expectEqual(ShaderFormat.wgsl, resolveShaderFormat(.spirv, .browser, vk));
 }
 
 /// What `build` records about the `wgz` module it exports, for `shaderModule`.
@@ -860,9 +954,8 @@ pub const ShaderSet = struct {
 /// `shader_abi` module (a compilation holding two modules with the same root file fails).
 const ShaderDump = struct {
     out: std.Build.LazyPath,
-    /// The directories `wgsl_compile` wrote from `out`: the `spirv` format with and without debug names, and the checked `wgsl`.
-    compiled: [2]?std.Build.LazyPath = .{ null, null },
-    checked: ?std.Build.LazyPath = null,
+    /// The directories `wgsl_compile` wrote from `out`, per format, with and without debug names (the checked `wgsl` has none).
+    compiled: std.EnumArray(ShaderFormat, [2]?std.Build.LazyPath) = .initFill(.{ null, null }),
     /// The display name of the set's file, which the compiler's diagnostics name.
     set_name: []const u8,
     modules: std.AutoArrayHashMapUnmanaged(*std.Build.Module, *std.Build.Module) = .empty,
@@ -911,11 +1004,12 @@ fn shaderDump(owner: *std.Build, wgz_b: *std.Build, set: ShaderSet) *ShaderDump 
 /// The `wgsl_compile` executables (ReleaseSafe, host), one per builder that has shader sets.
 var compile_exes: std.AutoArrayHashMapUnmanaged(*std.Build, *std.Build.Step.Compile) = .empty;
 
-/// The directory `wgsl_compile` writes `shaders.zig` into from `dump`'s output: in `spirv`, SPIR-V and reflection of every shader of
-/// the set; in `wgsl`, the checked text. Either way every shader goes through the WGSL front end, so a set with a WGSL error fails
-/// this step with the rendered diagnostics, and each shader carries what its directives require.
+/// The directory `wgsl_compile` writes `shaders.zig` into from `dump`'s output: in a compiled format, the reflection of every shader
+/// of the set with its SPIR-V words, its DXIL containers (files beside `shaders.zig`) or both; in `wgsl`, the checked text. Either
+/// way every shader goes through the WGSL front end, so a set with a WGSL error fails this step with the rendered diagnostics, and
+/// each shader carries what its directives require.
 fn shaderCompile(owner: *std.Build, wgz_b: *std.Build, dump: *ShaderDump, format: ShaderFormat, debug_names: bool) std.Build.LazyPath {
-    const slot = if (format == .wgsl) &dump.checked else &dump.compiled[@intFromBool(debug_names)];
+    const slot = &dump.compiled.getPtr(format)[@intFromBool(debug_names and format != .wgsl)];
     if (slot.*) |done| return done;
     const exe = compile_exes.get(owner) orelse blk: {
         const host = owner.graph.host;
@@ -938,7 +1032,7 @@ fn shaderCompile(owner: *std.Build, wgz_b: *std.Build, dump: *ShaderDump, format
     run.addDirectoryArg(dump.out);
     run.addArg("--set");
     run.addArg(dump.set_name);
-    if (format == .spirv and !debug_names) run.addArg("--no-debug-names");
+    if (format != .wgsl and !debug_names) run.addArg("--no-debug-names");
     run.addArg("--out");
     slot.* = run.addOutputDirectoryArg("compiled");
     return slot.*.?;
@@ -995,12 +1089,14 @@ fn noWgpuNative(b: *std.Build, t: std.Target) []const u8 {
 }
 
 /// Builds the `wgz` module for `target`. `ndk` is the NDK root (`Options`), used only for Android targets.
-/// `impl` picks the native webgpu.h implementation (null: the target's default, see `GpuImpl.default`; ignored for wasm); `validation` is `-Dport-validation` (`Options`).
+/// `impl` picks the native webgpu.h implementation (null: the target's default, see `GpuImpl.default`; ignored for wasm); `backends`
+/// is `-Dgpu-backends` (`Backends.resolve`); `validation` is `-Dport-validation` (`Options`).
 /// Fails with `error.LazyDependencyNeeded` until the build system has fetched the lazy packages (wgpu-native, or the header packages).
-pub fn createWgz(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, ndk: []const u8, impl: ?GpuImpl, validation: ?bool, shader_choice: ShaderFormatChoice) !*std.Build.Module {
+pub fn createWgz(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, ndk: []const u8, impl: ?GpuImpl, backends: ?GpuBackends, validation: ?bool, shader_choice: ShaderFormatChoice) !*std.Build.Module {
     const t = target.result;
     const is_wasm = t.cpu.arch == .wasm32;
     const resolved: Impl = .resolve(impl, t);
+    const port_backends: Backends = .resolve(backends, t, resolved);
     // Only a wgpu-native build downloads a wgpu-native package; the port and the browser take their headers from source packages.
     const dep = if (resolved == .wgpu_native)
         try b.dependencyLazy(wgpuNativeDepName(t) orelse std.process.fatal("{s}", .{noWgpuNative(b, t)}), .{})
@@ -1014,7 +1110,7 @@ pub fn createWgz(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.
     if (is_wasm) tc.addSystemIncludePath(b.path("src/c/wasm_include")) else tc.defineCMacro("WGZ_NATIVE", "1");
 
     const fault_mod = faultModule(b, target, optimize);
-    const shader_format = resolveShaderFormat(shader_choice, resolved);
+    const shader_format = resolveShaderFormat(shader_choice, resolved, port_backends);
     const options_mod = optionsModule(b, resolved, shader_format, validation, optimize);
     const abi_mod = b.createModule(.{
         .root_source_file = b.path("src/port/shader_abi.zig"),
@@ -1048,12 +1144,14 @@ pub fn createWgz(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.
     if (resolved == .port) {
         // The port exports every wgpu* symbol wgz calls (a missing one is a link error); wgz.zig imports it, so it is one
         // compilation with the tests and shares the fault module and `builtin.is_test`.
-        m.addImport("wgz_port", createPort(b, target, optimize, .{
+        m.addImport("wgz_port", if (!port_backends.vulkan and !d3d12_alone_builds) b.createModule(.{
+            .root_source_file = b.addWriteFiles().add("port_unavailable.zig", "comptime {\n    @compileError(\"" ++ d3d12_alone_message ++ "\");\n}\n"),
+        }) else try createPort(b, target, optimize, .{
             .c = tc.mod,
-            .vk_c = try translateVulkan(b, target, optimize),
             .fault = fault_mod,
             .options = options_mod,
             .abi = abi_mod,
+            .backends = port_backends,
         }));
         if (t.abi.isAndroid()) {
             // dlopen for libvulkan, logcat, ANativeWindow (`android.zig`); the NDK's per-API stubs by path (Zig's library search ignores
@@ -1605,6 +1703,32 @@ fn addWgsl(b: *std.Build, test_step: *std.Build.Step, target: std.Build.Resolved
     oracle_step.dependOn(&compare.step);
 }
 
+/// `tests/shader_consumer` built for x86_64-windows-gnu with each `-Dgpu-backends` and run through WSL interop (part of
+/// `test-windows`): `vulkan` and `vulkan,d3d12` run its `test`, which asserts each payload and that the binary holds the loader of
+/// each backend and no other's; `d3d12` runs `payloads` (the set alone: DXIL and no SPIR-V) and, while `d3d12_alone_builds` is
+/// false, a `test` that must fail compiling the `wgz` module with `d3d12_alone_message`. The nested builds read files the cache
+/// cannot see, so they always run.
+fn addBackendConsumerTests(b: *std.Build, step: *std.Build.Step, optimize: std.lang.Optimize) void {
+    for (std.enums.values(GpuBackends)) |backends| {
+        const alone = backends == .d3d12;
+        const steps: []const []const u8 = if (alone and !d3d12_alone_builds) &.{ "payloads", "test" } else &.{ "test", "payloads" };
+        for (steps, 0..) |name, i| {
+            const nested = b.addSystemCommand(&.{ b.graph.zig_exe, "build", name, "-Dtarget=x86_64-windows-gnu" });
+            nested.addArg(b.fmt("-Dgpu-backends={t}", .{backends}));
+            nested.addArg(b.fmt("-Doptimize={t}", .{optimize}));
+            nested.addArg("--cache-dir");
+            nested.addDirectoryArg(std.Build.LazyPath.cache_root.path(b, b.fmt("shader_consumer_{t}", .{backends})));
+            nested.setCwd(b.path("tests/shader_consumer"));
+            nested.has_side_effects = true;
+            if (alone and !d3d12_alone_builds and i == 1) {
+                nested.expectExitCode(1);
+                nested.expectStdErrMatch(d3d12_alone_message);
+            }
+            step.dependOn(&nested.step);
+        }
+    }
+}
+
 /// The shader build step's own tests: the dump tool's (on wgz's own set), and the fixture package `tests/shader_consumer`, which
 /// nested `zig build`s build exactly as an external dependent would (a path dependency on this checkout, `shaderModule` calls, wgz's
 /// options passed on with `depArgs`):
@@ -1721,6 +1845,15 @@ fn addConfigureChecks(b: *std.Build, test_step: *std.Build.Step) void {
         }
         test_step.dependOn(&cfg.step);
     }
+    // D3D12 on a target that is not Windows.
+    const d3d12_linux = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "-l", "-Dtarget=x86_64-linux-gnu", "-Dgpu-backends=d3d12" });
+    d3d12_linux.addArg("--cache-dir");
+    d3d12_linux.addDirectoryArg(std.Build.LazyPath.cache_root.path(b, "configure_checks"));
+    d3d12_linux.setCwd(b.path("."));
+    d3d12_linux.has_side_effects = true;
+    d3d12_linux.expectExitCode(1);
+    d3d12_linux.expectStdErrMatch("wgz: -Dgpu-backends=d3d12 for x86_64-linux: the D3D12 backend needs a Windows target");
+    test_step.dependOn(&d3d12_linux.step);
 }
 
 /// A tool under `tools/` built for the host, with `imports`.
@@ -1733,7 +1866,7 @@ fn hostTool(b: *std.Build, file: []const u8, imports: []const std.Build.Module.I
 /// which the link does not catch.
 fn androidImportsCheck(b: *std.Build, optimize: std.lang.Optimize, ndk: []const u8, validation: ?bool) !*std.Build.Step {
     const at = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .android, .android_api_level = 29 });
-    const wgz = try createWgz(b, at, optimize, ndk, .port, validation, .auto);
+    const wgz = try createWgz(b, at, optimize, ndk, .port, null, validation, .auto);
     const lib = b.addLibrary(.{ .name = "wgz_android_lib", .linkage = .dynamic, .root_module = b.createModule(.{
         .root_source_file = b.path("tests/android_lib/lib.zig"),
         .target = at,

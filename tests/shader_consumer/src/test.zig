@@ -4,8 +4,58 @@ const wgz_input = @import("wgz_input");
 const shaders = @import("shaders");
 const expect = @import("expect");
 
-/// Whether the build made SPIR-V (a port build, or `-Dshader-format=spirv`) rather than WGSL text.
+/// Whether the build made SPIR-V (a port build with Vulkan, or `-Dshader-format=spirv`).
 const spirv = @hasField(wgz.gpu.ShaderCode, "spirv");
+/// Whether the build made DXIL (a port build with D3D12).
+const dxil = @hasField(wgz.gpu.ShaderCode, "dxil");
+/// Whether the build compiled its shaders (into SPIR-V, DXIL or both) rather than keeping WGSL text.
+const compiled = spirv or dxil;
+
+fn hasBackend(b: wgz.gpu.BackendType) bool {
+    return std.mem.indexOfScalar(wgz.gpu.BackendType, wgz.gpu.backends, b) != null;
+}
+
+test "-Dgpu-backends given to this build reaches wgz, and a port build carries the payload of each of its backends and no other" {
+    if (expect.gpu_backends) |want| {
+        var names: [2][]const u8 = undefined;
+        for (wgz.gpu.backends, 0..) |b, i| names[i] = @tagName(b);
+        const got = try std.mem.join(std.testing.allocator, ",", names[0..wgz.gpu.backends.len]);
+        defer std.testing.allocator.free(got);
+        try std.testing.expectEqualStrings(want, got);
+    }
+    if (wgz.gpu.impl != .port) {
+        try std.testing.expectEqual(@as(usize, 0), wgz.gpu.backends.len);
+        return error.SkipZigTest;
+    }
+    try std.testing.expectEqual(hasBackend(.vulkan), spirv);
+    try std.testing.expectEqual(hasBackend(.d3d12), dxil);
+    try std.testing.expectEqual(wgz.gpu.backends[0], wgz.gpu.default_backend);
+    if (dxil) {
+        // `hello` has one entry point: one signed container, which reads no system constants
+        try std.testing.expectEqual(@as(usize, 1), shaders.hello.dxil.len);
+        try std.testing.expectEqualStrings("DXBC", shaders.hello.dxil[0].bytes()[0..4]);
+        try std.testing.expect(shaders.hello.dxil[0].system == .none);
+    }
+}
+
+/// Whether `bytes` holds `reversed` read backwards. The name is reversed at run time, so the test's own literal is not a match.
+fn holdsReversed(bytes: []const u8, comptime reversed: []const u8) bool {
+    var name: [reversed.len]u8 = reversed[0..reversed.len].*;
+    std.mem.reverse(u8, &name);
+    return std.mem.find(u8, bytes, &name) != null;
+}
+
+test "a port build's binary holds the loader of each of its backends and no other's" {
+    if (wgz.gpu.impl != .port) return error.SkipZigTest;
+    const io = std.testing.io;
+    const path = try std.process.executablePathAlloc(io, std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, std.testing.allocator, .unlimited);
+    defer std.testing.allocator.free(bytes);
+    // the entry points each backend's loader looks up by name: vkGetInstanceProcAddr and D3D12CreateDevice
+    try std.testing.expectEqual(hasBackend(.vulkan), holdsReversed(bytes, "rddAcorPecnatsnIteGkv"));
+    try std.testing.expectEqual(hasBackend(.d3d12), holdsReversed(bytes, "eciveDetaerC21D3D"));
+}
 
 // The generated module's shaders are the very type wgz's `createShaderModule` takes.
 comptime {
@@ -19,7 +69,7 @@ comptime {
 }
 
 test "a shader composes an embedded file and a spliced constant" {
-    if (spirv) return error.SkipZigTest;
+    if (compiled) return error.SkipZigTest;
     try std.testing.expectEqualStrings(
         "const tile = 64u;\n// from body.wgsl\n" ++
             "@group(0) @binding(0) var<storage, read_write> data: array<u32>;\n" ++
@@ -46,7 +96,7 @@ test "in a SPIR-V build a shader holds its words and its reflection" {
 }
 
 test "a shader may come from an imported module" {
-    if (spirv) {
+    if (compiled) {
         try std.testing.expectEqual(@as(u32, 1), shaders.imported.reflection.entry_points[0].workgroup_size[0]);
     } else {
         try std.testing.expectEqualStrings("@compute @workgroup_size(1) fn main() {}", shaders.imported.wgsl);
@@ -63,12 +113,12 @@ test "a web-tier variant reaches every build with its requirement, a native-tier
     const web = tiers.web_variant;
     try std.testing.expect(web.available and web.requires.contains(.shader_f16) and web.requires.count() == 1);
     try std.testing.expectEqual(@as(u32, 4), try workgroupX(web));
-    if (spirv) try std.testing.expectEqual(@as(u32, 1), web.reflection.requires_count);
+    if (compiled) try std.testing.expectEqual(@as(u32, 1), web.reflection.requires_count);
     const native = tiers.native_variant;
     if (wgz.gpu.impl == .port) {
         try std.testing.expect(native.available and native.requires.contains(.binding_arrays));
         try std.testing.expectEqual(@as(u32, 5), try workgroupX(native));
-        if (spirv) try std.testing.expectEqual(@as(u32, @backingInt(wgz.gpu.Feature.binding_arrays)), native.reflection.requires[0]);
+        if (compiled) try std.testing.expectEqual(@as(u32, @backingInt(wgz.gpu.Feature.binding_arrays)), native.reflection.requires[0]);
     } else {
         try std.testing.expect(!native.available);
         try std.testing.expectEqual(@as(usize, 0), if (spirv) native.spirv.len else native.wgsl.len);
@@ -77,7 +127,7 @@ test "a web-tier variant reaches every build with its requirement, a native-tier
 
 /// The workgroup size of `code`'s entry point, which tells the sets' shaders apart in either format.
 fn workgroupX(code: wgz.gpu.ShaderCode) !u32 {
-    if (spirv) return code.reflection.entry_points[0].workgroup_size[0];
+    if (compiled) return code.reflection.entry_points[0].workgroup_size[0];
     const key = "@workgroup_size(";
     const at = std.mem.find(u8, code.wgsl, key) orelse return error.TestUnexpectedResult;
     return std.fmt.parseInt(u32, code.wgsl[at + key.len ..][0..1], 10);

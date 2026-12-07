@@ -6,7 +6,8 @@
 //! here takes a lock or reports an error to the user.
 //!
 //! `Backend` names every backend; a backend that is not compiled in (`compiled`) has `noreturn` in each union, so no prong of
-//! it is analysed. D3D12 is built slice by slice (`docs/design/d3d12-backend.md`, "Slices"): an object it does not make yet is
+//! it is analysed. A Vulkan half is written `if (has_vulkan) T else noreturn`, so a build without Vulkan never evaluates `T`
+//! (several are aliases of `vk_c` types, which such a build does not have). D3D12 is built slice by slice (`docs/design/d3d12-backend.md`, "Slices"): an object it does not make yet is
 //! `noreturn` in its union too (`makes`). A call about an object therefore dispatches on that object, and a device call that only
 //! such an object can lead to is left out of that backend's prong.
 const std = @import("std");
@@ -46,11 +47,18 @@ pub const Error = error{ OutOfHostMemory, OutOfDeviceMemory, DeviceLost, Surface
 /// The port's backends, compiled in or not (`compiled`).
 pub const Backend = enum { vulkan, d3d12 };
 
-/// Whether the D3D12 backend is compiled in. Until `-Dgpu-backends` (X4) only the port's own test legs build it.
+/// Whether the Vulkan backend is compiled in (`-Dgpu-backends`; the port's own test legs always build it).
+pub const has_vulkan = build_backends.vulkan;
+
+/// Whether the D3D12 backend is compiled in (`-Dgpu-backends`; the port's own test legs always build it).
 pub const has_d3d12 = build_backends.d3d12;
 
+comptime {
+    if (!has_vulkan and !has_d3d12) @compileError("the port needs a backend");
+}
+
 /// The backends compiled in, in `Backend` order.
-pub const compiled: []const Backend = if (has_d3d12) &.{ .vulkan, .d3d12 } else &.{.vulkan};
+pub const compiled: []const Backend = if (has_vulkan and has_d3d12) &.{ .vulkan, .d3d12 } else if (has_d3d12) &.{.d3d12} else &.{.vulkan};
 
 /// Whether `backend` is compiled in.
 fn isCompiled(comptime backend: Backend) bool {
@@ -68,6 +76,18 @@ fn makes(comptime Kind: type, comptime backend: Backend) bool {
     return @FieldType(Kind, @tagName(backend)) != noreturn;
 }
 
+/// The objects D3D12 makes slice by slice (`docs/design/d3d12-backend.md`, "Slices"); `noreturn` in its half until its slice lands.
+const d3d12_objects = [_]type{ Buffer, Texture, TextureView, Sampler, ShaderModule, QuerySet, Semaphore, BindGroupLayout, PipelineLayout, BindGroup, BindGroupScratch, ComputePipeline, RenderPipeline, SurfaceCaps, Swapchain, BufferScope };
+
+test "build.zig lets D3D12 be the only backend exactly when it makes every object" {
+    // Before, those unions have no backend that makes them in such a build, so they hold no value and the core's code over them
+    // does not compile (Zig 0.17.1 crashes on `.?` of an optional of such a type); `build.zig` builds no port then.
+    if (!has_d3d12) return error.SkipZigTest;
+    var all = true;
+    inline for (d3d12_objects) |T| all = all and makes(T, .d3d12);
+    try std.testing.expectEqual(all, build_backends.d3d12_alone);
+}
+
 /// The `backend` half of `u`, one of the unions below, which holds it.
 fn half(u: anytype, comptime backend: Backend) @FieldType(@TypeOf(u), @tagName(backend)) {
     return switch (u) {
@@ -78,7 +98,7 @@ fn half(u: anytype, comptime backend: Backend) @FieldType(@TypeOf(u), @tagName(b
 
 /// The backend `requestAdapter`'s `backendType` names, or null when the port was not built with it.
 pub fn backendOf(backend: c.WGPUBackendType) ?Backend {
-    if (backend == c.WGPUBackendType_Vulkan) return .vulkan;
+    if (has_vulkan and backend == c.WGPUBackendType_Vulkan) return .vulkan;
     if (has_d3d12 and backend == c.WGPUBackendType_D3D12) return .d3d12;
     return null;
 }
@@ -106,12 +126,12 @@ pub const built_with: []const u8 = blk: {
 /// Where each backend's entry points come from; a backend whose source is null is not brought up.
 pub const Source = struct {
     /// The system's Vulkan loader (opened at runtime), or a test double (`vulkan/fake_vk.zig`).
-    vulkan: ?vk_instance.Source = null,
+    vulkan: ?(if (has_vulkan) vk_instance.Source else noreturn) = null,
     /// The system's `d3d12.dll` and `dxgi.dll` (loaded at runtime), or a test double (`d3d12/fake_d3d12.zig`).
     d3d12: ?D3d(d3d_instance.Source) = null,
 
     /// Every backend compiled in, from the system.
-    pub const system: Source = if (has_d3d12) .{ .vulkan = .system, .d3d12 = .system } else .{ .vulkan = .system };
+    pub const system: Source = .{ .vulkan = if (has_vulkan) .system else null, .d3d12 = if (has_d3d12) .system else null };
 
     /// Test builds only: the Vulkan fake started with one device that has every feature the backend reports
     /// (`fake_vk.startEveryFeature`), for the suites outside the port (`port.testing`).
@@ -161,7 +181,7 @@ pub fn Started(comptime Live: type) type {
 /// The instance of each backend compiled in: running, unavailable with the reason, or null when its source was null. Each
 /// adapter points at its backend's instance, so the value stays where `bringUp` put it until `destroy`.
 pub const Instances = struct {
-    vulkan: ?Started(vk_instance.Instance) = null,
+    vulkan: ?(if (has_vulkan) Started(vk_instance.Instance) else noreturn) = null,
     d3d12: ?D3d(Started(d3d_instance.Instance)) = null,
 
     fn LiveOf(comptime b: Backend) type {
@@ -253,13 +273,13 @@ pub const Instances = struct {
 
 /// A window's surface in each backend that could make one.
 pub const Surface = struct {
-    vulkan: ?vk_surface.Target = null,
+    vulkan: ?(if (has_vulkan) vk_surface.Target else noreturn) = null,
     d3d12: ?D3d(d3d_instance.Target) = null,
 };
 
 /// An enumerated adapter: a physical device and what the backend read from it.
 pub const Adapter = union(Backend) {
-    vulkan: vk_adapter.Adapter,
+    vulkan: (if (has_vulkan) vk_adapter.Adapter else noreturn),
     d3d12: D3d(d3d_adapter.Adapter),
 
     /// What adapter selection weighs.
@@ -341,7 +361,7 @@ pub const Adapter = union(Backend) {
 
 /// A buffer and its memory.
 pub const Buffer = union(Backend) {
-    vulkan: vk_buffer.Buffer,
+    vulkan: (if (has_vulkan) vk_buffer.Buffer else noreturn),
     d3d12: D3d(d3d_device.Buffer),
 
     /// The CPU's view of the buffer's bytes, or null when its memory is not host-visible.
@@ -361,7 +381,7 @@ pub const Buffer = union(Backend) {
 
 /// A texture's image and its memory, or a swapchain's image.
 pub const Texture = union(Backend) {
-    vulkan: vk_texture.Texture,
+    vulkan: (if (has_vulkan) vk_texture.Texture else noreturn),
     d3d12: D3d(d3d_device.Texture),
 
     /// Whether the device made it (and frees it), as opposed to a swapchain image it only names.
@@ -373,44 +393,44 @@ pub const Texture = union(Backend) {
 };
 
 /// A texture view.
-pub const TextureView = union(Backend) { vulkan: vk_texture.TextureView, d3d12: D3d(d3d_device.TextureView) };
+pub const TextureView = union(Backend) { vulkan: (if (has_vulkan) vk_texture.TextureView else noreturn), d3d12: D3d(d3d_device.TextureView) };
 
 /// A sampler.
-pub const Sampler = union(Backend) { vulkan: vk_sampler.Sampler, d3d12: D3d(d3d_device.Sampler) };
+pub const Sampler = union(Backend) { vulkan: (if (has_vulkan) vk_sampler.Sampler else noreturn), d3d12: D3d(d3d_device.Sampler) };
 
 /// A shader module.
-pub const ShaderModule = union(Backend) { vulkan: vk_device.ShaderModule, d3d12: D3d(d3d_device.ShaderModule) };
+pub const ShaderModule = union(Backend) { vulkan: (if (has_vulkan) vk_device.ShaderModule else noreturn), d3d12: D3d(d3d_device.ShaderModule) };
 
 /// A query set's queries.
-pub const QuerySet = union(Backend) { vulkan: vk_device.QuerySet, d3d12: D3d(d3d_device.QuerySet) };
+pub const QuerySet = union(Backend) { vulkan: (if (has_vulkan) vk_device.QuerySet else noreturn), d3d12: D3d(d3d_device.QuerySet) };
 
 /// A command buffer: recording, or handed to the queue.
-pub const Commands = union(Backend) { vulkan: vk_device.Commands, d3d12: D3d(d3d_device.Commands) };
+pub const Commands = union(Backend) { vulkan: (if (has_vulkan) vk_device.Commands else noreturn), d3d12: D3d(d3d_device.Commands) };
 
 /// Something a submission waits on or signals for the presentation engine (Vulkan: a binary semaphore).
-pub const Semaphore = union(Backend) { vulkan: vk_device.Semaphore, d3d12: D3d(d3d_device.Semaphore) };
+pub const Semaphore = union(Backend) { vulkan: (if (has_vulkan) vk_device.Semaphore else noreturn), d3d12: D3d(d3d_device.Semaphore) };
 
 /// A bind group layout.
-pub const BindGroupLayout = union(Backend) { vulkan: vk_layout.BindGroupLayout, d3d12: D3d(d3d_device.BindGroupLayout) };
+pub const BindGroupLayout = union(Backend) { vulkan: (if (has_vulkan) vk_layout.BindGroupLayout else noreturn), d3d12: D3d(d3d_device.BindGroupLayout) };
 
 /// A pipeline layout.
-pub const PipelineLayout = union(Backend) { vulkan: vk_layout.PipelineLayout, d3d12: D3d(d3d_device.PipelineLayout) };
+pub const PipelineLayout = union(Backend) { vulkan: (if (has_vulkan) vk_layout.PipelineLayout else noreturn), d3d12: D3d(d3d_device.PipelineLayout) };
 
 /// A bind group's descriptors.
-pub const BindGroup = union(Backend) { vulkan: vk_bind_group.BindGroup, d3d12: D3d(d3d_device.BindGroup) };
+pub const BindGroup = union(Backend) { vulkan: (if (has_vulkan) vk_bind_group.BindGroup else noreturn), d3d12: D3d(d3d_device.BindGroup) };
 
 /// What writing a bind group needs that is allocated before the device mutex is taken.
-pub const BindGroupScratch = union(Backend) { vulkan: vk_bind_group.Scratch, d3d12: D3d(d3d_device.BindGroupScratch) };
+pub const BindGroupScratch = union(Backend) { vulkan: (if (has_vulkan) vk_bind_group.Scratch else noreturn), d3d12: D3d(d3d_device.BindGroupScratch) };
 
 /// A compute pipeline.
-pub const ComputePipeline = union(Backend) { vulkan: vk_pipeline.Pipeline, d3d12: D3d(d3d_device.Pipeline) };
+pub const ComputePipeline = union(Backend) { vulkan: (if (has_vulkan) vk_pipeline.Pipeline else noreturn), d3d12: D3d(d3d_device.Pipeline) };
 
 /// A render pipeline.
-pub const RenderPipeline = union(Backend) { vulkan: vk_pipeline.Pipeline, d3d12: D3d(d3d_device.Pipeline) };
+pub const RenderPipeline = union(Backend) { vulkan: (if (has_vulkan) vk_pipeline.Pipeline else noreturn), d3d12: D3d(d3d_device.Pipeline) };
 
 /// What a surface reported that configuring it needs.
 pub const SurfaceCaps = union(Backend) {
-    vulkan: vk_surface.Caps,
+    vulkan: (if (has_vulkan) vk_surface.Caps else noreturn),
     d3d12: D3d(d3d_device.SurfaceCaps),
 
     /// The swapchain size for a surface configured `width` by `height` (none for a window with no area).
@@ -423,7 +443,7 @@ pub const SurfaceCaps = union(Backend) {
 
 /// A swapchain and its images.
 pub const Swapchain = union(Backend) {
-    vulkan: vk_surface.Swapchain,
+    vulkan: (if (has_vulkan) vk_surface.Swapchain else noreturn),
     d3d12: D3d(d3d_device.Swapchain),
 
     /// Whether its images can be cleared, so that a frame nothing drew into is zero-filled before it is shown.
@@ -451,7 +471,7 @@ pub const Swapchain = union(Backend) {
 /// Up to `capacity` barriers gathered for one command, emitted together (`Device.emitBarriers`).
 pub fn Barriers(comptime capacity: usize) type {
     return union(Backend) {
-        vulkan: vk_commands.Barriers(capacity),
+        vulkan: (if (has_vulkan) vk_commands.Barriers(capacity) else noreturn),
         d3d12: D3d(d3d_device.Barriers),
 
         const Self = @This();
@@ -488,7 +508,7 @@ pub fn Barriers(comptime capacity: usize) type {
 
 /// The buffers one scope (a pass, a dispatch) uses, whose barriers the backend may join.
 pub const BufferScope = union(Backend) {
-    vulkan: vk_commands.BufferScope,
+    vulkan: (if (has_vulkan) vk_commands.BufferScope else noreturn),
     d3d12: D3d(d3d_device.BufferScope),
 
     /// An empty scope for `dev`'s backend, whose device records commands on buffers.
@@ -577,11 +597,11 @@ pub const Call = enum {
 
 /// A logical device and its queue. A call about an object (a buffer, a texture, a pipeline…) dispatches on that object.
 pub const Device = union(Backend) {
-    vulkan: vk_device.Device,
+    vulkan: (if (has_vulkan) vk_device.Device else noreturn),
     d3d12: D3d(d3d_device.Device),
 
     /// What can fail while opening a device.
-    pub const OpenError = vk_device.OpenError || (if (has_d3d12) d3d_device.OpenError else error{});
+    pub const OpenError = (if (has_vulkan) vk_device.OpenError else error{}) || (if (has_d3d12) d3d_device.OpenError else error{});
 
     /// Opens a device on `adapter` (under the instance it was enumerated from). Its memory starts with `initMemory`, where the
     /// device stays. A failure leaves nothing behind.

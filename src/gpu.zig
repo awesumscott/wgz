@@ -283,10 +283,18 @@ pub const BackendType = enum(u32) {
     opengles = c.WGPUBackendType_OpenGLES,
     _,
 };
-/// The backend a request names by default: Vulkan on the port (its one backend until D3D12 lands, `docs/design/d3d12-backend.md`;
-/// then a Windows port build chooses per machine), D3D12 on Windows with wgpu-native (its D3D12 oracle runs), else whatever the
-/// adapter offers. `Headless`, the Win32 tests and demo, and consumers' hosts all use this one rule.
-pub const default_backend: BackendType = if (impl == .port) .vulkan else if (builtin.target.os.tag == .windows) .d3d12 else .default;
+/// The port's backends compiled in (`-Dgpu-backends`), in `BackendType` terms; empty on wgpu-native and in the browser.
+pub const backends: []const BackendType = if (impl == .port) blk: {
+    var list: [wgz_port.backends.len]BackendType = undefined;
+    for (wgz_port.backends, &list) |b, *out| out.* = @fromBackingInt(@intCast(b));
+    const done = list;
+    break :blk &done;
+} else &.{};
+/// The backend a request names by default: on the port its first backend compiled in, Vulkan unless the build has D3D12 alone
+/// (until a Windows port build chooses per machine, `docs/design/d3d12-backend.md`, "Selection"), D3D12 on Windows with
+/// wgpu-native (its D3D12 oracle runs), else whatever the adapter offers. `Headless`, the Win32 tests and demo, and consumers'
+/// hosts all use this one rule.
+pub const default_backend: BackendType = if (impl == .port) backends[0] else if (builtin.target.os.tag == .windows) .d3d12 else .default;
 pub const ErrorType = enum(u32) { none = c.WGPUErrorType_NoError, validation = c.WGPUErrorType_Validation, out_of_memory = c.WGPUErrorType_OutOfMemory, internal = c.WGPUErrorType_Internal, unknown = c.WGPUErrorType_Unknown, _ };
 /// Why a device was lost (`DeviceOptions.on_lost`).
 pub const LostReason = enum(u32) { unknown = c.WGPUDeviceLostReason_Unknown, destroyed = c.WGPUDeviceLostReason_Destroyed, callback_cancelled = c.WGPUDeviceLostReason_CallbackCancelled, failed_creation = c.WGPUDeviceLostReason_FailedCreation, _ };
@@ -1150,7 +1158,8 @@ pub const Device = struct {
         };
         return .{ .handle = try made(c.wgpuDeviceCreateSampler(self.handle, &cd)) };
     }
-    /// Creates a shader module from `d.code`: WGSL source in a `wgsl` build, SPIR-V with its reflection in a `spirv` build.
+    /// Creates a shader module from `d.code`: WGSL source in a `wgsl` build; in a compiled build its SPIR-V, its DXIL or both, with
+    /// its reflection.
     /// Fails with `MissingFeature`, before calling in, when `d.code` is `unavailable` or requires a feature the device lacks.
     pub fn createShaderModule(self: Device, d: ShaderModuleDescriptor) Error!ShaderModule {
         if (!d.code.available) return error.MissingFeature;
@@ -1163,14 +1172,20 @@ pub const Device = struct {
                 const cd: c.WGPUShaderModuleDescriptor = .{ .nextInChain = &src.chain, .label = sv(d.label) };
                 return .{ .handle = try made(c.wgpuDeviceCreateShaderModule(self.handle, &cd)) };
             },
-            .spirv => {
-                // The reflection follows the SPIR-V source in the chain: the port reads it, wgpu-native skips a struct it does not know.
-                var src: c.WGPUShaderSourceSPIRV = .{
-                    .chain = .{ .next = @ptrCast(@constCast(&d.code.reflection.chain)), .sType = c.WGPUSType_ShaderSourceSPIRV },
-                    .codeSize = @intCast(d.code.spirv.len),
-                    .code = d.code.spirv.ptr,
-                };
-                const cd: c.WGPUShaderModuleDescriptor = .{ .nextInChain = &src.chain, .label = sv(d.label) };
+            .spirv, .dxil, .spirv_dxil => {
+                // The payloads, then the reflection: the port reads them all, wgpu-native skips a struct it does not know.
+                var next: *c.WGPUChainedStruct = @ptrCast(@constCast(&d.code.reflection.chain));
+                var dxil: shader_abi.WgzShaderSourceDXIL = undefined;
+                if (comptime shader_abi.format.hasDxil()) {
+                    dxil = .{ .chain = .{ .next = next, .sType = shader_abi.s_type_dxil }, .entry_count = d.code.dxil.len, .entries = d.code.dxil.ptr };
+                    next = &dxil.chain;
+                }
+                var spirv: c.WGPUShaderSourceSPIRV = undefined;
+                if (comptime shader_abi.format.hasSpirv()) {
+                    spirv = .{ .chain = .{ .next = next, .sType = c.WGPUSType_ShaderSourceSPIRV }, .codeSize = @intCast(d.code.spirv.len), .code = d.code.spirv.ptr };
+                    next = &spirv.chain;
+                }
+                const cd: c.WGPUShaderModuleDescriptor = .{ .nextInChain = next, .label = sv(d.label) };
                 return .{ .handle = try made(c.wgpuDeviceCreateShaderModule(self.handle, &cd)) };
             },
         }
