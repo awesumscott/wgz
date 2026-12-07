@@ -243,9 +243,9 @@ fn computeRoundTrip(opts: Headless.Options) !void {
 
 test "compute: workgroup memory starts at zero in every workgroup (on the port's Vulkan 1.1 path, zeroed by the shader)" {
     // `WGZ_VK_FORCE_1_1=1 zig build test` runs this on the 1.1 path, whose words zero the memory themselves and whose device
-    // does not enable `shaderZeroInitializeWorkgroupMemory`. Port only: on lavapipe wgpu-native hands a workgroup the memory an
-    // earlier one left (measured 2026-12-07: invocation 0 reads 134), and naga refuses the emitter's initializer.
-    if (gpu.impl != .port) return error.SkipZigTest;
+    // does not enable `shaderZeroInitializeWorkgroupMemory`. wgpu-native with WGSL: on lavapipe it hands a workgroup the memory an
+    // earlier one left (measured 2026-12-07: invocation 0 reads 134). With SPIR-V naga takes the 1.1 words, which zero it.
+    if (gpu.impl == .wgpu_native and @import("shader_abi").format == .wgsl) return error.SkipZigTest;
     var h: Headless = undefined;
     try startHeadless(&h, .{});
     defer h.deinit();
