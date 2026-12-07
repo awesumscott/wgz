@@ -24,6 +24,10 @@ pub const Type = union(enum) {
     float,
     pointer: struct { pointee: TypeId, space: u8 },
     array: struct { len: u32, elem: TypeId },
+    /// `<len x elem>`: only in resource types' first member, as DXC writes them.
+    vector: struct { len: u32, elem: TypeId },
+    /// A named struct (not packed); two with one name are one type.
+    @"struct": struct { name: []const u8, elems: []const TypeId },
     function: struct { ret: TypeId, params: []const TypeId },
 
     fn eql(a: Type, b: Type) bool {
@@ -33,6 +37,8 @@ pub const Type = union(enum) {
             .int => |w| w == b.int,
             .pointer => |p| p.pointee == b.pointer.pointee and p.space == b.pointer.space,
             .array => |r| r.len == b.array.len and r.elem == b.array.elem,
+            .vector => |r| r.len == b.vector.len and r.elem == b.vector.elem,
+            .@"struct" => |s| std.mem.eql(u8, s.name, b.@"struct".name),
             .function => |f| f.ret == b.function.ret and std.mem.eql(TypeId, f.params, b.function.params),
         };
     }
@@ -135,6 +141,8 @@ pub const Op = union(enum) {
     store: struct { ptr: Value, value: Value },
     /// `getelementptr` of `ptr`, whose pointee is `base`.
     gep: struct { base: TypeId, ptr: Value, indices: []const Value },
+    /// Member `index` of the struct value `agg`.
+    extractvalue: struct { agg: Value, index: u32 },
     /// A call of function `callee`.
     call: struct { callee: u32, args: []const Value },
     br: u32,
@@ -163,7 +171,7 @@ pub const Function = struct {
 };
 
 /// The function attributes DXIL uses (`ATTR_KIND_*` codes).
-pub const Attr = enum(u8) { noduplicate = 12, nounwind = 18, readnone = 20 };
+pub const Attr = enum(u8) { noduplicate = 12, nounwind = 18, readnone = 20, readonly = 21 };
 
 /// A metadata node: a string, a constant or function (`VALUE`), or a tuple whose operands are metadata ids or null.
 pub const Metadata = union(enum) {
@@ -197,7 +205,11 @@ pub const Module = struct {
     pub fn intern(m: *Module, a: Allocator, t: Type) Allocator.Error!TypeId {
         for (m.types.items, 0..) |have, i| if (have.eql(t)) return @intCast(i);
         var copy = t;
-        if (t == .function) copy.function.params = try a.dupe(TypeId, t.function.params);
+        switch (t) {
+            .function => |f| copy.function.params = try a.dupe(TypeId, f.params),
+            .@"struct" => |st| copy.@"struct" = .{ .name = try a.dupe(u8, st.name), .elems = try a.dupe(TypeId, st.elems) },
+            else => {},
+        }
         try m.types.append(a, copy);
         return @intCast(m.types.items.len - 1);
     }
@@ -311,6 +323,9 @@ pub const ids = struct {
     pub const type_integer = 7;
     pub const type_pointer = 8;
     pub const type_array = 11;
+    pub const type_vector = 12;
+    pub const type_struct_name = 19;
+    pub const type_struct_named = 20;
     pub const type_metadata = 16;
     pub const type_function = 21;
 
@@ -338,6 +353,7 @@ pub const ids = struct {
     pub const inst_alloca = 19;
     pub const inst_load = 20;
     pub const inst_cmp2 = 28;
+    pub const inst_extractval = 26;
     pub const inst_vselect = 29;
     pub const inst_call = 34;
     pub const inst_gep = 43;
@@ -412,6 +428,14 @@ pub fn write(gpa: Allocator, m: *const Module) Allocator.Error![]u8 {
         .int => |bits| try rec(&w, ids.type_integer, &.{bits}),
         .pointer => |p| try rec(&w, ids.type_pointer, &.{ p.pointee, p.space }),
         .array => |r| try rec(&w, ids.type_array, &.{ r.len, r.elem }),
+        .vector => |r| try rec(&w, ids.type_vector, &.{ r.len, r.elem }),
+        .@"struct" => |st| {
+            try writeText(gpa, &w, &ops, ids.type_struct_name, &.{}, st.name);
+            ops.clearRetainingCapacity();
+            try ops.append(gpa, 0);
+            for (st.elems) |e| try ops.append(gpa, e);
+            try rec(&w, ids.type_struct_named, ops.items);
+        },
         .function => |f| {
             ops.clearRetainingCapacity();
             try ops.appendSlice(gpa, &.{ 0, f.ret });
@@ -616,6 +640,11 @@ fn writeBody(gpa: Allocator, w: *bitcode.Writer, ops: *std.ArrayList(u64), m: *c
                 try c.valueAndType(x.ptr);
                 for (x.indices) |idx| try c.valueAndType(idx);
                 break :blk ids.inst_gep;
+            },
+            .extractvalue => |x| blk: {
+                try c.valueAndType(x.agg);
+                try c.raw(x.index);
+                break :blk ids.inst_extractval;
             },
             .call => |x| blk: {
                 const f = m.functions.items[x.callee];

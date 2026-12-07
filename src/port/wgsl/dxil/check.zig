@@ -11,7 +11,7 @@
 //!   ones integers; a comparison's operands share a type (`fcmp` floats, `icmp` integers) and it gives `i1`; a select's condition
 //!   is `i1` and its arms have its type; casts go between the types their opcode names; a load gives its pointer's pointee, a
 //!   store writes it, a `getelementptr` indexes its pointer's pointee with `i32`s; a call's arguments have its parameters' types;
-//!   a conditional branch tests an `i1`.
+//!   an extractvalue takes a member of a struct and has its type; a conditional branch tests an `i1`.
 const std = @import("std");
 const llvm = @import("llvm.zig");
 const text = @import("text.zig");
@@ -245,6 +245,15 @@ const Checker = struct {
                 try operands.appendSlice(c.gpa, x.indices);
                 try c.same("getelementptr", c.pointee(c.typeOf(x.ptr)) orelse return c.fail("bb{d}: a getelementptr of a non-pointer", .{b}), x.base);
                 for (x.indices) |i| if (!c.m.isInt(c.typeOf(i), 32)) return c.fail("bb{d}: a getelementptr index that is not i32", .{b});
+            },
+            .extractvalue => |x| {
+                try operands.append(c.gpa, x.agg);
+                const elems = switch (c.ty(c.typeOf(x.agg))) {
+                    .@"struct" => |st| st.elems,
+                    else => return c.fail("bb{d}: an extractvalue of a non-struct", .{b}),
+                };
+                if (x.index >= elems.len) return c.fail("bb{d}: an extractvalue past the struct's end", .{b});
+                try c.same("extractvalue", elems[x.index], t);
             },
             .call => |x| {
                 try operands.appendSlice(c.gpa, x.args);

@@ -18,6 +18,8 @@ pub const decode = @import("decode.zig");
 pub const text = @import("text.zig");
 /// Entry-point signatures: the `ISG1`, `OSG1` and `PSV0` parts.
 pub const signature = @import("signature.zig");
+/// The binding model's registers and `PSV0`'s resource bindings.
+pub const resources = @import("resources.zig");
 /// The emitter's invariants, checked on a decoded module.
 pub const check = @import("check.zig");
 /// Golden listings.
@@ -27,6 +29,8 @@ const emit_mod = @import("emit.zig");
 pub const Options = emit_mod.Options;
 /// One entry point's container.
 pub const Entry = emit_mod.Entry;
+/// The system constants an entry point reads.
+pub const System = emit_mod.System;
 /// The containers of a module.
 pub const Output = emit_mod.Output;
 /// What `emit` can fail with.
@@ -44,6 +48,7 @@ test {
     _ = decode;
     _ = text;
     _ = signature;
+    _ = resources;
     _ = check;
     _ = emit_mod;
     _ = @import("emit_tests.zig");

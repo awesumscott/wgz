@@ -4,6 +4,7 @@
 //! and compares the bytes, so the layout is DXC's to the byte: names are not deduplicated in `PSV0`'s string table (they are in
 //! the signature parts), semantic index lists are.
 const std = @import("std");
+const resources = @import("resources.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -86,7 +87,8 @@ pub const Element = struct {
 /// The pipeline stage, numbered as DXIL's shader kinds.
 pub const Stage = enum(u8) { pixel = 0, vertex = 1, compute = 5 };
 
-/// The `ISG1` or `OSG1` part of `elems`, owned by the caller.
+/// The `ISG1` or `OSG1` part of `elems`, owned by the caller. The part lists them by register and column, those outside the
+/// register file last, as DXC does; its name table keeps the elements' own order, as do the module and `PSV0`.
 pub fn writeSignature(gpa: Allocator, elems: []const Element, output: bool) Allocator.Error![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
@@ -106,9 +108,21 @@ pub fn writeSignature(gpa: Allocator, elems: []const Element, output: bool) Allo
             break :blk at;
         };
     }
+    const order = try gpa.alloc(u32, elems.len);
+    defer gpa.free(order);
+    for (order, 0..) |*o, i| o.* = @intCast(i);
+    std.mem.sort(u32, order, elems, struct {
+        fn lessThan(es: []const Element, i: u32, j: u32) bool {
+            const ri = es[i].row orelse std.math.maxInt(u32);
+            const rj = es[j].row orelse std.math.maxInt(u32);
+            return ri < rj or (ri == rj and es[i].col < es[j].col);
+        }
+    }.lessThan);
     try put32(gpa, &out, @intCast(elems.len));
     try put32(gpa, &out, 8);
-    for (elems, offsets) |e, name| {
+    for (order) |i| {
+        const e = elems[i];
+        const name = offsets[i];
         const m = e.mask();
         const used = e.used << @intCast(e.col);
         try put32(gpa, &out, 0); // stream
@@ -149,6 +163,8 @@ pub const Psv = struct {
     /// For each input component (row * 4 + column), the output components it flows into, as a bitmask of
     /// `outputVectors() * 4` bits; empty when there are no input or no output vectors.
     dependencies: []const u32 = &.{},
+    /// The resource bindings, in `resources.psv_order`.
+    resources: []const resources.Binding = &.{},
 };
 
 /// The rows a list of elements occupies in the register file.
@@ -165,7 +181,10 @@ pub fn maskWords(outputs: u32) u32 {
     return (outputs + 7) / 8;
 }
 
-/// The `PSV0` part (runtime info for validator version 1.10, 60 bytes), owned by the caller.
+/// The size of `PSV0`'s runtime info for validator version 1.10 (`PSVRuntimeInfo3` and the group-shared bytes after it).
+pub const runtime_info_size = 60;
+
+/// The `PSV0` part, owned by the caller.
 pub fn writePsv(gpa: Allocator, p: Psv) Allocator.Error![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
@@ -201,7 +220,7 @@ pub fn writePsv(gpa: Allocator, p: Psv) Allocator.Error![]u8 {
 
     const in_vectors = vectors(p.inputs);
     const out_vectors = vectors(p.outputs);
-    var info: [60]u8 = @splat(0);
+    var info: [runtime_info_size]u8 = @splat(0);
     switch (p.stage) {
         .vertex => info[0] = @intFromBool(for (p.outputs) |e| {
             if (e.kind == .position) break true;
@@ -226,7 +245,7 @@ pub fn writePsv(gpa: Allocator, p: Psv) Allocator.Error![]u8 {
 
     try put32(gpa, &out, info.len);
     try out.appendSlice(gpa, &info);
-    try put32(gpa, &out, 0); // no resources
+    try resources.writePsv(gpa, &out, p.resources);
     try put32(gpa, &out, @intCast(strings.items.len));
     try out.appendSlice(gpa, strings.items);
     try put32(gpa, &out, @intCast(indices.items.len));
@@ -333,4 +352,28 @@ test "the PSV0 parts of DXC's fixtures are rebuilt byte for byte, dependency tab
     defer testing.allocator.free(cs.parts);
     try expectPart(cs, "PSV0", try writePsv(testing.allocator, .{ .stage = .compute, .entry = "main", .num_threads = .{ 4, 2, 1 }, .shared_bytes = 20 }));
     try testing.expectEqualSlices(u8, cs.part("ISG1").?, &.{ 0, 0, 0, 0, 8, 0, 0, 0 });
+}
+
+test "the PSV0 resource bindings of DXC's fixtures are rebuilt byte for byte" {
+    const cb = try fixture("compute_buffer");
+    defer testing.allocator.free(cb.parts);
+    try expectPart(cb, "PSV0", try writePsv(testing.allocator, .{ .stage = .compute, .entry = "main", .num_threads = .{ 64, 1, 1 }, .resources = &.{
+        .{ .class = .uav, .kind = .raw_buffer, .space = 1, .register = 0 },
+    } }));
+    // Every class and kind, CBVs first, then samplers, SRVs and UAVs: DXC's order.
+    const ps = try fixture("pixel_resources");
+    defer testing.allocator.free(ps.parts);
+    const inputs = [_]Element{.{ .name = "LOC", .comp = .f32, .interp = .linear, .cols = 2, .row = 0, .used = 3 }};
+    const outputs = [_]Element{.{ .name = "SV_Target", .kind = .target, .comp = .f32, .cols = 4, .row = 0, .used = 0xf }};
+    try expectPart(ps, "PSV0", try writePsv(testing.allocator, .{ .stage = .pixel, .entry = "main", .inputs = &inputs, .outputs = &outputs, .dependencies = &.{ 0xf, 0xf, 0, 0 }, .resources = &.{
+        .{ .class = .cbv, .kind = .cbuffer, .space = 0, .register = 0 },
+        .{ .class = .cbv, .kind = .cbuffer, .space = 8, .register = 0 },
+        .{ .class = .sampler, .kind = .sampler, .space = 1, .register = 1 },
+        .{ .class = .srv, .kind = .raw_buffer, .space = 0, .register = 1 },
+        .{ .class = .srv, .kind = .texture2d, .space = 1, .register = 0 },
+        .{ .class = .srv, .kind = .texture2d, .space = 1, .register = 3 },
+        .{ .class = .uav, .kind = .raw_buffer, .space = 0, .register = 2 },
+        .{ .class = .uav, .kind = .texture2d, .space = 0, .register = 3 },
+        .{ .class = .uav, .kind = .texture2d, .space = 0, .register = 4 },
+    } }));
 }

@@ -2,6 +2,7 @@
 //! `check.zig`. DXC's validator judges the same output in `dxil_val_tests.zig`; the goldens show it whole.
 const std = @import("std");
 const cases = @import("wgsl_cases");
+const texts = @import("wgz_shader_texts");
 const wgsl = @import("../wgsl.zig");
 const emit = @import("emit.zig");
 const container = @import("container.zig");
@@ -9,6 +10,7 @@ const decode = @import("decode.zig");
 const check = @import("check.zig");
 const text = @import("text.zig");
 const llvm = @import("llvm.zig");
+const resources = @import("resources.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -341,19 +343,321 @@ test "built-in functions are DXIL operations or their expansions" {
     });
 }
 
-test "resources, textures, arrayLength and num_workgroups are refused until DXIL X3" {
+/// `PSV0`'s resource bindings of `e`.
+fn bindings(a: Allocator, e: Emitted) ![]resources.Binding {
+    return resources.readPsv(a, e.parts.part("PSV0").?);
+}
+
+/// The shader flags of `e`'s entry point (0 when its properties name none) and its `SFI0` features.
+fn flags(e: Emitted) !struct { shader: u64, features: u64 } {
+    const features = std.mem.readInt(u64, e.parts.part("SFI0").?[0..8], .little);
+    const m = &e.module;
+    const named = m.named.items[m.named.items.len - 1];
+    const props = m.metadata.items[named.nodes[0]].node[4] orelse return .{ .shader = 0, .features = features };
+    const list = m.metadata.items[props].node;
+    const tag = m.constants.items[m.metadata.items[list[0].?].value.index].value.int;
+    if (tag != 0) return .{ .shader = 0, .features = features };
+    return .{ .shader = m.constants.items[m.metadata.items[list[1].?].value.index].value.int, .features = features };
+}
+
+test "a uniform buffer is a CBV read a row at a time, its scalars taken from the rows' columns" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const e = try emitOne(a,
+        \\struct U { scale: f32, n: u32, offset: vec2f, rows: array<vec4f, 3> }
+        \\@group(2) @binding(5) var<uniform> u: U;
+        \\@fragment fn fs(@location(0) @interpolate(flat) i: u32) -> @location(0) vec4f {
+        \\    return vec4f(u.offset * u.scale, f32(u.n), 0.0) + u.rows[i];
+        \\}
+    );
+    try expectLines(e.listing, &.{
+        "%cbuffer.u = type { [4 x <4 x i32>] }",
+        // Class CBV (2), range 0, register 5.
+        "@dx.op.createHandle(i32 57, i8 2, i32 0, i32 5, i1 false)",
+        // Row 0 as floats (scale, offset) and as integers (n).
+        "@dx.op.cbufferLoadLegacy.f32(i32 59, %dx.types.Handle %0, i32 0)",
+        "@dx.op.cbufferLoadLegacy.i32(i32 59, %dx.types.Handle %0, i32 0)",
+        // rows[i]: 16 bytes per element from byte 16, so whole rows: (i * 16) / 16 + 1.
+        "mul i32 %1, 16",
+        "lshr i32 %",
+        // 64 bytes.
+        "= i32 64\n",
+    });
+    try expectNoLines(e.listing, &.{"and i32"});
+    try std.testing.expectEqualSlices(resources.Binding, &.{.{ .class = .cbv, .kind = .cbuffer, .space = 2, .register = 5 }}, try bindings(a, e));
+    try std.testing.expectEqual(@as(u64, 0), (try flags(e)).shader);
+}
+
+test "a uniform offset that is not a multiple of a row picks the column at run time" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const e = try emitOne(arena.allocator(),
+        \\@group(0) @binding(0) var<uniform> m: mat4x2f;
+        \\@compute @workgroup_size(1) fn main(@builtin(local_invocation_index) i: u32) { let c = m[i]; }
+    );
+    // Column i of a mat4x2 is at byte 8 * i: its row is the byte >> 4, its column (byte >> 2) & 3.
+    try expectLines(e.listing, &.{ "mul i32 %", ", 8", "lshr i32 %", ", 4", ", 2", "and i32 %", ", 3", "select i1 %" });
+}
+
+test "a storage buffer is a raw view: a load or store per run of up to four scalars of one kind, at WGSL's byte offsets" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const e = try emitOne(a,
+        \\struct S { a: vec3f, n: u32, m: mat2x3f, tail: array<vec2i> }
+        \\@group(1) @binding(3) var<storage, read_write> s: S;
+        \\@group(0) @binding(1) var<storage, read> r: array<f32, 8>;
+        \\@compute @workgroup_size(1) fn main(@builtin(local_invocation_index) i: u32) {
+        \\    s.m = mat2x3f(s.a, vec3f(r[i]));
+        \\    s.tail[i] = vec2i(i32(s.n), i32(arrayLength(&s.tail)));
+        \\}
+    );
+    try expectLines(e.listing, &.{
+        // r is an SRV (class 0) at t1, s a UAV (class 1) at u3, space 1.
+        "@dx.op.createHandle(i32 57, i8 0, i32 0, i32 1, i1 false)",
+        "@dx.op.createHandle(i32 57, i8 1, i32 0, i32 3, i1 false)",
+        // a: three floats at byte 0 in one load; n: an integer at byte 12.
+        "@dx.op.bufferLoad.f32(i32 68, %dx.types.Handle %1, i32 0, i32 undef)",
+        "@dx.op.bufferLoad.i32(i32 68, %dx.types.Handle %1, i32 12, i32 undef)",
+        // m's columns at bytes 16 and 32, three floats each.
+        "i32 16, i32 undef, float %",
+        "i32 32, i32 undef, float %",
+        ", float undef, i8 7)",
+        // tail at byte 48, eight bytes an element: (size - 48) / 8 elements.
+        "sub i32 %",
+        "udiv i32 %",
+        ", i8 3)",
+    });
+    try std.testing.expectEqualSlices(resources.Binding, &.{
+        .{ .class = .srv, .kind = .raw_buffer, .space = 0, .register = 1 },
+        .{ .class = .uav, .kind = .raw_buffer, .space = 1, .register = 3 },
+    }, try bindings(a, e));
+    // EnableRawAndStructuredBuffers.
+    try std.testing.expectEqual(@as(u64, 0x10), (try flags(e)).shader);
+}
+
+test "textures and samplers are handles: sampled, loaded, stored and measured" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const e = try emitOne(a,
+        \\@group(0) @binding(0) var t: texture_2d<i32>;
+        \\@group(0) @binding(1) var f: texture_2d<f32>;
+        \\@group(0) @binding(2) var s: sampler;
+        \\@group(1) @binding(0) var w: texture_storage_2d<rg32float, write>;
+        \\fn pick(x: texture_2d<f32>, y: sampler, uv: vec2f) -> vec4f { return textureSampleLevel(x, y, uv, 1.5); }
+        \\@compute @workgroup_size(1) fn main(@builtin(local_invocation_id) id: vec3u) {
+        \\    let v = textureLoad(t, id.xy, 2);
+        \\    textureStore(w, id.xy, vec4f(f32(v.y)) + pick(f, s, vec2f(0.5)) + vec4f(vec2f(textureDimensions(w)), 0.0, 0.0));
+        \\}
+    );
+    try expectLines(e.listing, &.{
+        "%\"class.Texture2D<vector<int, 4> >\" = type { <4 x i32> }",
+        "%\"class.RWTexture2D<vector<float, 2> >\" = type { <2 x float> }",
+        "@dx.op.textureLoad.i32(i32 66, %dx.types.Handle %",
+        "@dx.op.sampleLevel.f32(i32 62, %dx.types.Handle %",
+        "float 0.5, float 0.5, float undef, float undef, i32 0, i32 0, i32 undef, float 1.5)",
+        "@dx.op.getDimensions(i32 72, %dx.types.Handle %",
+        "@dx.op.textureStore.f32(i32 67, %dx.types.Handle %",
+        ", i8 15)",
+        // The texture elements: f32 (9) for f and w, i32 (4) for t.
+        "= !{!1, !",
+    });
+    try std.testing.expectEqualSlices(resources.Binding, &.{
+        .{ .class = .sampler, .kind = .sampler, .space = 0, .register = 2 },
+        .{ .class = .srv, .kind = .texture2d, .space = 0, .register = 0 },
+        .{ .class = .srv, .kind = .texture2d, .space = 0, .register = 1 },
+        .{ .class = .uav, .kind = .texture2d, .space = 1, .register = 0 },
+    }, try bindings(a, e));
+    try std.testing.expectEqual(@as(u64, 0), (try flags(e)).shader);
+}
+
+test "a storage texture load reads the format's channels and fills in the rest; more than one needs a device feature" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const one = try emitOne(a,
+        \\@group(0) @binding(0) var r: texture_storage_2d<r32uint, read_write>;
+        \\@compute @workgroup_size(1) fn main() { let v = textureLoad(r, vec2i(0)); textureStore(r, vec2i(1), v + vec4u(v.w)); }
+    );
+    try expectLines(one.listing, &.{ "%\"class.RWTexture2D<unsigned int>\" = type { i32 }", "extractvalue %dx.types.ResRet.i32 %", "i32 1, i32 1, i32 undef, i32 %" });
+    try std.testing.expectEqual(@as(usize, 1), occurrences(one.listing, "extractvalue %dx.types.ResRet.i32"));
+    try std.testing.expectEqual(@as(u64, 0), (try flags(one)).shader);
+    const four = try emitOne(a,
+        \\@group(0) @binding(0) var r: texture_storage_2d<rgba8unorm, read>;
+        \\@group(0) @binding(1) var<storage, read_write> o: vec4f;
+        \\@compute @workgroup_size(1) fn main() { o = textureLoad(r, vec2i(0)); }
+    );
+    // TypedUAVLoadAdditionalFormats, in the flags (with raw buffers) and in `SFI0`.
+    const f = try flags(four);
+    try std.testing.expectEqual(@as(u64, 0x2010), f.shader);
+    try std.testing.expectEqual(@as(u64, 0x800), f.features);
+}
+
+test "a vertex shader with a storage texture needs UAVs at every stage" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const e = try emitOne(arena.allocator(),
+        \\@group(0) @binding(0) var r: texture_storage_2d<r32float, read>;
+        \\@vertex fn vs() -> @builtin(position) vec4f { return textureLoad(r, vec2i(0)); }
+    );
+    const f = try flags(e);
+    try std.testing.expectEqual(@as(u64, 0x10000), f.shader);
+    try std.testing.expectEqual(@as(u64, 0x4), f.features);
+}
+
+test "vertex_index and instance_index add the draw constants, num_workgroups reads the dispatch's, from b0, space8" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const system: resources.Binding = .{ .class = .cbv, .kind = .cbuffer, .space = resources.system_space, .register = resources.system_register };
+    const out = try emitAll(a,
+        \\@vertex fn vs(@builtin(vertex_index) v: u32, @builtin(instance_index) n: u32) -> @builtin(position) vec4f { return vec4f(f32(v), f32(n), 0.0, 1.0); }
+        \\@vertex fn plain(@location(0) p: vec4f) -> @builtin(position) vec4f { return p; }
+        \\@compute @workgroup_size(1) fn cs(@builtin(num_workgroups) n: vec3u) { let x = n.x + n.y + n.z; }
+    );
+    const draw = out[0];
+    try expectLines(draw.listing, &.{
+        "%wgz.system = type { [2 x i32] }",
+        // One row read, the first vertex added to SV_VertexID and the first instance to SV_InstanceID.
+        "@dx.op.cbufferLoadLegacy.i32(i32 59, %dx.types.Handle %0, i32 0)",
+        "extractvalue %dx.types.CBufRet.i32 %",
+        "add i32 %1, %",
+        // 8 bytes.
+        "= i32 8\n",
+    });
+    try std.testing.expectEqual(@as(usize, 1), occurrences(draw.listing, "cbufferLoadLegacy.i32(i32 59"));
+    try std.testing.expectEqualSlices(resources.Binding, &.{system}, try bindings(a, draw));
+    try std.testing.expectEqual(@as(usize, 0), (try bindings(a, out[1])).len);
+    try expectNoLines(out[1].listing, &.{"dx.resources"});
+    try expectLines(out[2].listing, &.{ "%wgz.system = type { [3 x i32] }", "extractvalue %dx.types.CBufRet.i32 %1, 2", "= i32 12\n" });
+    try std.testing.expectEqualSlices(resources.Binding, &.{system}, try bindings(a, out[2]));
+
+    const result = try wgsl.compile(a, .{ .path = "t.wgsl", .text =
+        \\@vertex fn vs(@builtin(instance_index) n: u32) -> @builtin(position) vec4f { return vec4f(f32(n)); }
+        \\@vertex fn plain() -> @builtin(position) vec4f { return vec4f(); }
+        \\@compute @workgroup_size(1) fn cs(@builtin(num_workgroups) n: vec3u) {}
+    });
+    const entries = (try emit.emit(a, &result.module.?, .{})).entries;
+    try std.testing.expectEqual(emit.System.draw, entries[0].system);
+    try std.testing.expectEqual(emit.System.none, entries[1].system);
+    try std.testing.expectEqual(emit.System.dispatch, entries[2].system);
+}
+
+test "clamping buffer indices bounds each dynamic index by its array, vector or matrix, a runtime array by arrayLength" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src =
+        \\struct S { m: mat3x4f, tail: array<vec4u> }
+        \\@group(0) @binding(0) var<storage, read_write> s: S;
+        \\@group(0) @binding(1) var<uniform> u: array<vec4f, 2>;
+        \\@compute @workgroup_size(1) fn main(@builtin(local_invocation_index) i: u32) { s.tail[i].x = u32(s.m[i][i] + u[i].y); }
+    ;
+    const result = try wgsl.compile(a, .{ .path = "t.wgsl", .text = src });
+    const plain = (try emitOne(a, src)).listing;
+    try expectNoLines(plain, &.{"@dx.op.binary.i32(i32 40"});
+    const out = try emit.emit(a, &result.module.?, .{ .clamp_buffer_indices = true });
+    const c = try container.parse(a, out.entries[0].bytes);
+    const m = try decode.decode(a, (try container.parseProgram(c.part("DXIL").?)).bitcode);
+    try check.expectValid(a, "clamped", &m);
+    const listing = try text.listing(a, &m);
+    // Columns and components below 3 and 4, uniform elements below 2, tail elements below its length less one.
+    try expectLines(listing, &.{
+        "%2 = call i32 @dx.op.flattenedThreadIdInGroup.i32(i32 96)",
+        "@dx.op.binary.i32(i32 40, i32 %2, i32 2)",
+        "@dx.op.binary.i32(i32 40, i32 %2, i32 3)",
+        "@dx.op.binary.i32(i32 40, i32 %2, i32 1)",
+        // tail: (size - 48) / 16 - 1.
+        "udiv i32 %25, 16",
+        "%27 = sub i32 %26, 1",
+        "@dx.op.binary.i32(i32 40, i32 %2, i32 %27)",
+    });
+}
+
+test "a module without entry points has no handle to give a texture or sampler parameter" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     for ([_][]const u8{
-        "@group(0) @binding(0) var<uniform> u: vec4f;\n@fragment fn fs() -> @location(0) vec4f { return u; }",
-        "@group(0) @binding(0) var t: texture_2d<f32>;\nfn f(x: texture_2d<f32>) -> vec4f { return textureLoad(x, vec2i(0), 0); }",
-        "@group(0) @binding(0) var<storage, read_write> b: array<u32>;\nfn f(p: u32) -> u32 { return arrayLength(&b); }",
-        "@compute @workgroup_size(1) fn main(@builtin(num_workgroups) n: vec3u) {}",
+        "fn f(x: texture_2d<f32>) -> vec4f { return textureLoad(x, vec2i(0), 0); }",
+        "fn f(s: sampler) {}",
     }) |src| {
         const result = try wgsl.compile(a, .{ .path = "t.wgsl", .text = src });
         try std.testing.expectError(error.Unsupported, emit.emit(a, &result.module.?, .{ .every_function = true }));
     }
+}
+
+/// The bindings an entry point of `m` must list: every bound variable its functions use (`ir.EntryPoint.resources`), or with no
+/// entry point every one any function uses, and the system constants when it reads them, in `PSV0`'s order.
+fn expectedBindings(a: Allocator, m: *const wgsl.ir.Module, ep: ?wgsl.ir.EntryPoint, system: emit.System) ![]resources.Binding {
+    var used: std.ArrayList(wgsl.ir.GlobalId) = .empty;
+    if (ep) |p| try used.appendSlice(a, p.resources) else for (m.functions) |f| for (f.insts) |in| switch (in.op) {
+        .global_ptr => |g| if (m.globals[g].binding != null and std.mem.indexOfScalar(wgsl.ir.GlobalId, used.items, g) == null) try used.append(a, g),
+        else => {},
+    };
+    var out: std.ArrayList(resources.Binding) = .empty;
+    if (system != .none) try out.append(a, .{ .class = .cbv, .kind = .cbuffer, .space = resources.system_space, .register = resources.system_register });
+    for (used.items) |g| {
+        const gl = m.globals[g];
+        const b = gl.binding.?;
+        const class: resources.Class, const kind: resources.Kind = switch (gl.space) {
+            .uniform => .{ .cbv, .cbuffer },
+            .storage => .{ if (gl.access == .read) .srv else .uav, .raw_buffer },
+            else => switch (m.types.get(gl.type)) {
+                .sampler => .{ .sampler, .sampler },
+                .texture_sampled => .{ .srv, .texture2d },
+                else => .{ .uav, .texture2d },
+            },
+        };
+        try out.append(a, .{ .class = class, .kind = kind, .space = b.group, .register = b.binding });
+    }
+    std.mem.sort(resources.Binding, out.items, {}, struct {
+        fn lessThan(_: void, x: resources.Binding, y: resources.Binding) bool {
+            const cx = std.mem.indexOfScalar(resources.Class, &resources.psv_order, x.class).?;
+            const cy = std.mem.indexOfScalar(resources.Class, &resources.psv_order, y.class).?;
+            if (cx != cy) return cx < cy;
+            return x.space < y.space or (x.space == y.space and x.register < y.register);
+        }
+    }.lessThan);
+    return out.items;
+}
+
+/// Emits `src` and checks that each container's `PSV0` lists its bindings at the register and space WGSL gave them; returns
+/// the number of bindings read back.
+fn readBack(name: []const u8, src: []const u8) !usize {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const result = try wgsl.compile(a, .{ .path = name, .text = src });
+    const module = result.module orelse return 0;
+    const out = emit.emit(a, &module, .{ .every_function = true }) catch |err| switch (err) {
+        error.WorkgroupTooLarge => return 0,
+        else => return err,
+    };
+    var n: usize = 0;
+    for (out.entries, 0..) |entry, i| {
+        const c = try container.parse(a, entry.bytes);
+        const got = try resources.readPsv(a, c.part("PSV0").?);
+        const want = try expectedBindings(a, &module, if (module.entry_points.len == 0) null else module.entry_points[i], entry.system);
+        std.testing.expectEqualSlices(resources.Binding, want, got) catch |err| {
+            std.debug.print("{s} ({s}): the bindings read back differ\n", .{ name, entry.name });
+            return err;
+        };
+        n += got.len;
+    }
+    return n;
+}
+
+test "every binding of wgz's shaders and the accept cases reads back from PSV0 at its register and space" {
+    var n: usize = 0;
+    for (texts.all) |t| n += try readBack(t.name, t.text);
+    for (cases.all) |c| {
+        const h = try wgsl.case.parseHeader(c.text);
+        if (c.live and h.expect == .accept) n += try readBack(c.name, c.text);
+    }
+    try std.testing.expect(n > 50);
 }
 
 test "a workgroup beyond D3D12's limits is refused, on any axis or in all" {
@@ -383,6 +687,8 @@ const breakable =
 const Mutation = struct {
     /// What `check` must say.
     message: []const u8,
+    /// The module to break.
+    src: []const u8 = breakable,
     apply: *const fn (a: Allocator, m: *llvm.Module) anyerror!void,
 };
 
@@ -412,7 +718,31 @@ fn firstFloat(m: *const llvm.Module) llvm.Value {
     @panic("no float constant");
 }
 
+/// A module with an `extractvalue`, to break.
+const with_resources =
+    \\@group(0) @binding(0) var<uniform> u: vec4f;
+    \\@fragment fn fs() -> @location(0) vec4f { return u; }
+;
+
 const mutations = [_]Mutation{
+    .{ .message = "an extractvalue of a non-struct", .src = with_resources, .apply = struct {
+        fn f(_: Allocator, m: *llvm.Module) !void {
+            const b = mainBody(m);
+            b.insts.items[find(b, .extractvalue)].op.extractvalue.agg = firstInt(m, 32);
+        }
+    }.f },
+    .{ .message = "an extractvalue past the struct's end", .src = with_resources, .apply = struct {
+        fn f(_: Allocator, m: *llvm.Module) !void {
+            const b = mainBody(m);
+            b.insts.items[find(b, .extractvalue)].op.extractvalue.index = 4;
+        }
+    }.f },
+    .{ .message = "extractvalue: types", .src = with_resources, .apply = struct {
+        fn f(_: Allocator, m: *llvm.Module) !void {
+            const b = mainBody(m);
+            b.insts.items[find(b, .extractvalue)].type = m.typeOf(null, firstInt(m, 32));
+        }
+    }.f },
     .{ .message = "is not a dx.op function", .apply = struct {
         fn f(_: Allocator, m: *llvm.Module) !void {
             m.functions.items[1].name = "helper";
@@ -742,7 +1072,7 @@ test "the check notices each kind of broken module" {
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         const a = arena.allocator();
-        var m = (try emitOne(a, breakable)).module;
+        var m = (try emitOne(a, mu.src)).module;
         try mu.apply(a, &m);
         const message = (try check.check(a, &m)) orelse {
             std.debug.print("no complaint, expected one with {s}\n", .{mu.message});
@@ -755,7 +1085,7 @@ test "the check notices each kind of broken module" {
     }
 }
 
-test "every accept case emits containers that decode, write back to the same bytes and pass the check, or is refused" {
+test "every accept case emits containers that decode, write back to the same bytes and pass the check, or its workgroup is refused" {
     var emitted: usize = 0;
     var refused: usize = 0;
     for (cases.all) |c| {
@@ -767,7 +1097,7 @@ test "every accept case emits containers that decode, write back to the same byt
         const result = try wgsl.compile(a, .{ .path = c.name, .text = c.text });
         const module = result.module orelse continue;
         const out = emit.emit(a, &module, .{ .every_function = true }) catch |err| switch (err) {
-            error.Unsupported, error.WorkgroupTooLarge => {
+            error.WorkgroupTooLarge => {
                 refused += 1;
                 continue;
             },
