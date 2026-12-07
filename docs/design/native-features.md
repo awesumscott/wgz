@@ -57,7 +57,7 @@ wgpu-native cannot render a native feature, so the second opinion comes from the
 
 Measured 2026-12-06 for N1: lavapipe (Mesa 25.0.7, LLVM 19.1.7) and the Arc 140T (driver 101.8974, Vulkan 1.4.356).
 
-The port reports `timestamp_query`, `depth32_float_stencil8`, `float32_filterable`, `float32_blendable` and `bgra8_unorm_storage` on both; that is the table today.
+The port reports `timestamp_query`, `depth32_float_stencil8`, `float32_filterable`, `float32_blendable` and `bgra8_unorm_storage` on both, and `timestamp_query_inside_passes` since N3; that is the table today.
 
 What each device's Vulkan offers for the features still to land:
 
@@ -124,6 +124,7 @@ Each slice is done under the gate of `vulkan-backend.md` ("Slices"), tests first
    - `ComputePassDescriptor.timestamp_writes` (port, shim, wgpu-native); `writeTimestamp(query_set, index)` on render and compute passes under `timestamp_query_inside_passes`; `GpuTimer.scope` times a span inside a pass with it and falls back to pass intervals without.
    - Tests: a compute pass's interval is nonzero and at most the frame's on lavapipe, the Arc and in `web-smoke`; two scopes inside one render pass give two intervals whose sum is at most the pass's; a pass with scopes submits one `vkCmdBeginRendering` (fake `pass_log`); the fake rejects a reset inside the pass; `GpuTimer` on a device without the feature returns the same intervals as today.
    - A2 then drops its per-slot pass split.
+   - As built: `beginComputePass` takes a `ComputePassDescriptor` (label, `timestamp_writes`). `writeTimestamp` on a pass calls `ext.zig` on the port and records nothing in a build that cannot have the feature. A pass writes each query once; the port resets every query a pass writes, its own and those inside it, in merged runs before the pass. `timestamp_query_inside_passes` comes with `timestamp_query`, except on Android (`android.md`). `GpuTimer.scope` is null without the feature, and `insidePasses()` tells a consumer to split passes instead. The compute check is `timing_check.zig`, run by the native tests and the web demo, whose `timing compute: OK` web-smoke requires.
 4. **N4, texture format tiers.** Depends on N1.
    - The port reports `texture_formats_tier1` and `tier2` from the format table; the table gains the tier formats.
    - Tests: wgz's `compute: write an r8unorm storage texture` runs on lavapipe and the Arc instead of skipping; a read-write `rgba8unorm` storage binding is refused without tier2 and accepted with it; an equivalence tile (r8 written by compute against r8 uploaded).

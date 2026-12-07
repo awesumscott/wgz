@@ -289,7 +289,7 @@ fn computeTile(r: *Recorder) Error!void {
     defer layout.deinit();
     const bg = try r.device.createBindGroup(.{ .layout = layout, .entries = &.{gpu.BindGroupEntry.bufferEntry(0, buf, 0, size)} });
     defer bg.deinit();
-    const pass = try r.enc.beginComputePass(null);
+    const pass = try r.enc.beginComputePass(.{});
     pass.setPipeline(pipe);
     pass.setBindGroup(0, bg);
     pass.dispatchWorkgroups(words / 64, 1, 1);

@@ -2,6 +2,7 @@
 //! `requestDevice` rules. Selection, ranking, info and the limits mapping are pure functions of a `Description`, so their tests
 //! need no Vulkan.
 const std = @import("std");
+const builtin = @import("builtin");
 const c = @import("c");
 const vk = @import("vk.zig");
 const object = @import("object.zig");
@@ -278,14 +279,19 @@ pub fn featureFromName(n: c.WGPUFeatureName) ?Feature {
 }
 
 /// What `d` reports: a feature when the Vulkan device supports it and the slice that implements it has landed: `timestamp_query`
-/// (c5: the device writes timestamps from graphics and compute, its queue family has valid bits, and `timestampPeriod` is above 0),
+/// (c5: the device writes timestamps from graphics and compute, its queue family has valid bits, and `timestampPeriod` is above 0)
+/// and with it `timestamp_query_inside_passes` (N3: Vulkan writes timestamps inside a render pass on any such device; not on
+/// Android, whose tile-based GPUs run a pass's draws per tile, so a timestamp between two draws measures nothing),
 /// `depth32float_stencil8` (c3), and from c4 `float32_filterable`, `float32_blendable` and `bgra8_unorm_storage` (each from the Vulkan
 /// format capabilities of the formats it names, `format.zig`). `texture_formats_tier1` and `tier2` are never reported
 /// (wgpu-native reports neither on Vulkan), and neither are the features the front end lacks. wgz's own features join as their
 /// slices land (native-features.md, "Slices").
 pub fn featuresFor(d: *const Description) FeatureSet {
     var set: FeatureSet = .empty;
-    if (d.limits.timestampComputeAndGraphics != 0 and d.timestamp_valid_bits != 0 and d.limits.timestampPeriod > 0) set.insert(.timestamp_query);
+    if (d.limits.timestampComputeAndGraphics != 0 and d.timestamp_valid_bits != 0 and d.limits.timestampPeriod > 0) {
+        set.insert(.timestamp_query);
+        if (comptime !builtin.target.abi.isAndroid()) set.insert(.timestamp_query_inside_passes);
+    }
     if (format.depth32Stencil8Supported(&d.format_props)) set.insert(.depth32_float_stencil8);
     if (format.float32FilterableSupported(&d.format_props)) set.insert(.float32_filterable);
     if (format.float32BlendableSupported(&d.format_props)) set.insert(.float32_blendable);

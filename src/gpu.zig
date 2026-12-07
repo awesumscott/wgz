@@ -28,6 +28,9 @@ pub const Impl = @TypeOf(options.gpu_impl);
 /// What implements `webgpu.h` in this build.
 pub const impl: Impl = options.gpu_impl;
 
+/// The port, for its entry points beyond webgpu.h (`src/port/ext.zig`); only a port build has it.
+const wgz_port = if (impl == .port) @import("wgz_port") else struct {};
+
 /// Whether this build reports validation errors: true on wgpu-native and the web, the build's `-Dport-validation` on the port.
 /// Tests that assert a validation error skip when it is false.
 pub const validates: bool = impl != .port or options.port_validation;
@@ -641,6 +644,14 @@ pub const PassTimestampWrites = struct {
     query_set: QuerySet,
     beginning: ?u32 = null,
     end: ?u32 = null,
+
+    fn toC(self: PassTimestampWrites) c.WGPUPassTimestampWrites {
+        return .{
+            .querySet = self.query_set.handle,
+            .beginningOfPassWriteIndex = self.beginning orelse query_index_undefined,
+            .endOfPassWriteIndex = self.end orelse query_index_undefined,
+        };
+    }
 };
 
 /// The depth/stencil attachment of a render pass.
@@ -690,6 +701,13 @@ pub const RenderPassDescriptor = struct {
     label: ?[]const u8 = null,
     color_attachments: []const RenderPassColorAttachment,
     depth_stencil: ?RenderPassDepthStencilAttachment = null,
+    /// Timestamps at the pass boundaries; needs the `timestamp_query` feature.
+    timestamp_writes: ?PassTimestampWrites = null,
+};
+
+/// Compute pass description.
+pub const ComputePassDescriptor = struct {
+    label: ?[]const u8 = null,
     /// Timestamps at the pass boundaries; needs the `timestamp_query` feature.
     timestamp_writes: ?PassTimestampWrites = null,
 };
@@ -1499,11 +1517,7 @@ pub const CommandEncoder = struct {
     pub fn beginRenderPass(self: CommandEncoder, d: RenderPassDescriptor) Error!RenderPass {
         if (fault.hit(.render_pass)) return error.CreateFailed;
         var tw: c.WGPUPassTimestampWrites = undefined;
-        if (d.timestamp_writes) |w| tw = .{
-            .querySet = w.query_set.handle,
-            .beginningOfPassWriteIndex = w.beginning orelse query_index_undefined,
-            .endOfPassWriteIndex = w.end orelse query_index_undefined,
-        };
+        if (d.timestamp_writes) |w| tw = w.toC();
         var dsa: c.WGPURenderPassDepthStencilAttachment = undefined;
         if (d.depth_stencil) |x| dsa = x.toC();
         const cd: c.WGPURenderPassDescriptor = .{
@@ -1516,9 +1530,11 @@ pub const CommandEncoder = struct {
         return .{ .handle = try made(c.wgpuCommandEncoderBeginRenderPass(self.handle, &cd)) };
     }
     /// Begins a compute pass; end it with `ComputePass.end` then `deinit`.
-    pub fn beginComputePass(self: CommandEncoder, label: ?[]const u8) Error!ComputePass {
+    pub fn beginComputePass(self: CommandEncoder, d: ComputePassDescriptor) Error!ComputePass {
         if (fault.hit(.compute_pass)) return error.CreateFailed;
-        const cd: c.WGPUComputePassDescriptor = .{ .label = sv(label) };
+        var tw: c.WGPUPassTimestampWrites = undefined;
+        if (d.timestamp_writes) |w| tw = w.toC();
+        const cd: c.WGPUComputePassDescriptor = .{ .label = sv(d.label), .timestampWrites = if (d.timestamp_writes != null) &tw else null };
         return .{ .handle = try made(c.wgpuCommandEncoderBeginComputePass(self.handle, &cd)) };
     }
     /// Writes `count` resolved query results (8 bytes each) from `first` into `dst` (needs `query_resolve`) at `dst_offset` (a multiple of 256).
@@ -1580,6 +1596,13 @@ pub const RenderPass = struct {
     pub fn popDebugGroup(self: RenderPass) void {
         c.wgpuRenderPassEncoderPopDebugGroup(self.handle);
     }
+    /// Writes a timestamp into query `index` of `qs` when the GPU reaches this point of the pass; needs the
+    /// `timestamp_query_inside_passes` feature (native tier). The pass must write nothing else into that query. On a device without
+    /// the feature it is a validation error and records nothing; a build that can never have it (`Feature.possible`) records nothing.
+    pub fn writeTimestamp(self: RenderPass, qs: QuerySet, index: u32) void {
+        if (comptime !Feature.timestamp_query_inside_passes.possible()) return;
+        wgz_port.ext.renderPassWriteTimestamp(self.handle, qs.handle, index);
+    }
     /// Selects the pipeline.
     pub fn setPipeline(self: RenderPass, p: RenderPipeline) void {
         c.wgpuRenderPassEncoderSetPipeline(self.handle, p.handle);
@@ -1634,6 +1657,13 @@ pub const ComputePass = struct {
     /// Ends the pass.
     pub fn end(self: ComputePass) void {
         c.wgpuComputePassEncoderEnd(self.handle);
+    }
+    /// Writes a timestamp into query `index` of `qs` when the GPU reaches this point of the pass; needs the
+    /// `timestamp_query_inside_passes` feature (native tier). The pass must write nothing else into that query. On a device without
+    /// the feature it is a validation error and records nothing; a build that can never have it (`Feature.possible`) records nothing.
+    pub fn writeTimestamp(self: ComputePass, qs: QuerySet, index: u32) void {
+        if (comptime !Feature.timestamp_query_inside_passes.possible()) return;
+        wgz_port.ext.computePassWriteTimestamp(self.handle, qs.handle, index);
     }
     /// Selects the pipeline.
     pub fn setPipeline(self: ComputePass, p: ComputePipeline) void {

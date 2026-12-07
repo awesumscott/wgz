@@ -1,6 +1,6 @@
 // Headless-Chromium smoke of the web demo (`zig build web-smoke`, which builds `web-demo` first).
 // Serves zig-out/web-demo itself (node:http, port 0), drives Chromium through Playwright and closes both on every exit path.
-// Fails on any acid tile that reports FAILED or never reports, any console error line (wgz ERROR-level logs included) and
+// Fails on any acid tile that reports FAILED or never reports, a timing check that does not report OK, any console error line (wgz ERROR-level logs included) and
 // any pageerror; then runs the keyboard, text and focus input checks, once with `?keyboard=0` for the keyboard-off page.
 // Exit 0 on pass or skip (no Playwright or Chromium: a message says so), 1 on a failed check, 2 on an exception.
 // WGZ_PLAYWRIGHT: path of a playwright package (default: playwright-core from tools/browser-smoke/node_modules, `npm ci` there);
@@ -68,6 +68,10 @@ async function run(browser, base) {
 	check('acid tile list announced', acidTiles(logs).length > 0, logs.filter((l) => l.startsWith('acid')));
 	for (const tile of acidTiles(logs)) check('acid ' + tile + ' reported OK', acidOk(logs, tile), logs.filter((l) => l.startsWith('acid ' + tile)));
 	check('no console errors or pageerrors while the demo started', problems.length === 0, problems);
+	// The timing check: a compute pass timed with timestampWrites, nonzero and inside its frame (the page asks for timestamp-query).
+	const timingLine = () => logs.find((l) => l.startsWith('timing compute:'));
+	for (let i = 0; i < 100 && !timingLine(); i++) await sleep(100);
+	check('timing compute reported OK', /^timing compute: OK/.test(timingLine() || ''), timingLine());
 
 	const mark = () => logs.length;
 	const waitLog = async (m, re) => { for (let i = 0; i < 100; i++) { if (logs.slice(m).some((l) => re.test(l))) return; await sleep(100); } };

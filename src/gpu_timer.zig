@@ -4,7 +4,9 @@
 //!
 //! Per frame, on the thread that owns the device:
 //! 1. `beginFrame` (false: this frame is untimed; `nextInterval` then returns null, so the same code runs either way);
-//! 2. a `nextInterval()` per timed render pass, passed as the pass descriptor's `timestamp_writes`;
+//! 2. a `nextInterval()` per timed render or compute pass, passed as the pass descriptor's `timestamp_writes`, and a `scope()`
+//!    per span timed inside a pass, ended with `Scope.end` before the pass ends. `scope` needs `timestamp_query_inside_passes`
+//!    (`insidePasses`; native tier) and returns null without it, where the spans are timed as passes of their own instead;
 //! 3. `endFrame(encoder)` before `finish`, which resolves the queries into the readback buffer;
 //! 4. `submitted()` right after `Queue.submit`, which starts the asynchronous map;
 //! 5. `collect()` any time later (native: after `Device.poll`/`Instance.processEvents` ran the map callbacks; web: the event loop does).
@@ -54,6 +56,8 @@ pub const GpuTimer = struct {
     device: gpu.Device,
     queue: gpu.Queue,
     period: f32,
+    /// Whether the device has `timestamp_query_inside_passes`, so `scope` times spans inside a pass.
+    inside: bool,
     slots: [frames_in_flight]Slot,
     cur: ?u8 = null,
     seq: u64 = 0,
@@ -63,7 +67,7 @@ pub const GpuTimer = struct {
     /// A true result must be matched by `deinit`.
     pub fn init(self: *GpuTimer, device: gpu.Device, queue: gpu.Queue) gpu.Error!bool {
         if (!device.hasFeature(.timestamp_query)) return false;
-        self.* = .{ .device = device, .queue = queue, .period = queue.timestampPeriod(), .slots = undefined };
+        self.* = .{ .device = device, .queue = queue, .period = queue.timestampPeriod(), .inside = device.hasFeature(.timestamp_query_inside_passes), .slots = undefined };
         var made: usize = 0;
         errdefer for (self.slots[0..made]) |s| freeSlot(s);
         while (made < frames_in_flight) : (made += 1) {
@@ -138,6 +142,32 @@ pub const GpuTimer = struct {
         s.tags[s.used] = tag;
         s.used += 1;
         return .{ .query_set = s.queries, .beginning = q, .end = q + 1 };
+    }
+
+    /// Whether `scope` can time spans inside a pass: the device has `timestamp_query_inside_passes`.
+    pub fn insidePasses(self: *const GpuTimer) bool {
+        return self.inside;
+    }
+
+    /// A span being timed inside a pass, from `scope`.
+    pub const Scope = struct {
+        query_set: gpu.QuerySet,
+        end_index: u32,
+
+        /// Writes the span's end. `pass` is the `gpu.RenderPass` or `gpu.ComputePass` the scope began in, still open.
+        pub fn end(self: Scope, pass: anytype) void {
+            pass.writeTimestamp(self.query_set, self.end_index);
+        }
+    };
+
+    /// Starts timing a span inside `pass` (a `gpu.RenderPass` or `gpu.ComputePass`) from this point; its duration comes back in
+    /// the `Result` with `tag`, in order with the intervals of `nextInterval`. Null when the frame is untimed or out of intervals,
+    /// or when the device lacks `timestamp_query_inside_passes` (`insidePasses`), which leaves timing whole passes.
+    pub fn scope(self: *GpuTimer, pass: anytype, tag: u8) ?Scope {
+        if (!self.inside) return null;
+        const w = self.nextInterval(tag) orelse return null;
+        pass.writeTimestamp(w.query_set, w.beginning.?);
+        return .{ .query_set = w.query_set, .end_index = w.end.? };
     }
 
     /// Resolves this frame's queries into the readback buffer. Call before `CommandEncoder.finish`.

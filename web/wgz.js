@@ -279,6 +279,16 @@ export class Host {
 		const L = this.L.TexelCopyBufferInfo;
 		return { buffer: this.get(this.u32(p + L.buffer)), ...this.texelCopyLayout(p + L.layout) };
 	}
+	/** A pass's `GPUPassTimestampWrites` from a `WGPUPassTimestampWrites` at `p` (0: none, undefined). */
+	passTimestampWrites(p) {
+		if (!p) return undefined;
+		const W = this.L.PassTimestampWrites;
+		const b = this.u32(p + W.beginningOfPassWriteIndex), e = this.u32(p + W.endOfPassWriteIndex);
+		const tw = { querySet: this.get(this.u32(p + W.querySet)) };
+		if (b !== U32_MAX) tw.beginningOfPassWriteIndex = b;
+		if (e !== U32_MAX) tw.endOfPassWriteIndex = e;
+		return tw;
+	}
 	blendComponent(p) {
 		const L = this.L.BlendComponent;
 		return {
@@ -760,18 +770,17 @@ function makeImports(h) {
 				else { ds.stencilLoadOp = en('LoadOp', h.u32(dp + D.stencilLoadOp)); ds.stencilStoreOp = en('StoreOp', h.u32(dp + D.stencilStoreOp)); ds.stencilClearValue = h.u32(dp + D.stencilClearValue); }
 				desc.depthStencilAttachment = ds;
 			}
-			const tp = h.u32(p + L.timestampWrites);
-			if (tp) {
-				const W = h.L.PassTimestampWrites;
-				const b = h.u32(tp + W.beginningOfPassWriteIndex), en_ = h.u32(tp + W.endOfPassWriteIndex);
-				desc.timestampWrites = { querySet: T(h.u32(tp + W.querySet)) };
-				if (b !== U32_MAX) desc.timestampWrites.beginningOfPassWriteIndex = b;
-				if (en_ !== U32_MAX) desc.timestampWrites.endOfPassWriteIndex = en_;
-			}
+			const tw = h.passTimestampWrites(h.u32(p + L.timestampWrites));
+			if (tw) desc.timestampWrites = tw;
 			return h.add(T(e).beginRenderPass(desc));
 		},
 		wgpuCommandEncoderBeginComputePass(e, p) {
-			return h.add(T(e).beginComputePass({ label: p ? h.str(p + h.L.ComputePassDescriptor.label) : undefined }));
+			if (!p) return h.add(T(e).beginComputePass({}));
+			const L = h.L.ComputePassDescriptor;
+			const desc = { label: h.str(p + L.label) };
+			const tw = h.passTimestampWrites(h.u32(p + L.timestampWrites));
+			if (tw) desc.timestampWrites = tw;
+			return h.add(T(e).beginComputePass(desc));
 		},
 		wgpuCommandEncoderResolveQuerySet(e, qs, first, count, dst, dstOff) {
 			T(e).resolveQuerySet(T(qs), first, count, T(dst), Number(dstOff));

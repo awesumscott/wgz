@@ -42,6 +42,8 @@ fn caseClash(comptime list: []const []const u8) ?[2][]const u8 {
 /// differ only in case.
 fn names(comptime set: type) []const []const u8 {
     comptime {
+        // Every character of every name is checked, and every pair of names: the default quota is outgrown at about 20 shaders.
+        @setEvalBranchQuota(1_000_000);
         var out: []const []const u8 = &.{};
         for (@typeInfo(set).@"struct".decl_names) |n| {
             if (!isText(@TypeOf(@field(set, n)))) continue;

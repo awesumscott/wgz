@@ -19,6 +19,16 @@ pub const acid_compute =
     \\@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3u) { data[id.x] = data[id.x] * 2u; }
 ;
 
+/// Iterates a linear congruential generator 256 times per word of a storage buffer: work long enough to time (`timing_check.zig`).
+pub const timing_busy =
+    \\@group(0) @binding(0) var<storage, read_write> data: array<u32>;
+    \\@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3u) {
+    \\  var x = id.x;
+    \\  for (var i = 0u; i < 256u; i++) { x = x * 1664525u + 1013904223u; }
+    \\  data[id.x] = x;
+    \\}
+;
+
 // A triangle over the lower-left half of the tile whose hypotenuse (x + y = -0.1) misses every pixel centre, so no
 // implementation has a tie to break, and one covering everything.
 const depth_shader = prelude ++

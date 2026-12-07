@@ -621,17 +621,275 @@ test "a resolve inside an open pass fails the encoder like any other command" {
     try rig.deinit();
 }
 
-test "timestamp writes on a compute pass are refused with a message that says so" {
-    var rig: Rig = undefined;
-    try initTs(&rig, 64);
-    const set = querySet(&rig, 2);
-    const enc = rig.encoder();
-    const tw = writes(set, 0, 1);
-    const d: c.WGPUComputePassDescriptor = .{ .timestampWrites = &tw };
-    const pass = port.wgpuCommandEncoderBeginComputePass(enc, &d);
+// ---------------------------------------------------------------- compute-pass timestamp writes
+
+/// Begins a compute pass that writes `tw` (null: none); the caller ends it.
+fn computePass(enc: c.WGPUCommandEncoder, tw: ?*const c.WGPUPassTimestampWrites) c.WGPUComputePassEncoder {
+    const d: c.WGPUComputePassDescriptor = .{ .timestampWrites = tw };
+    return port.wgpuCommandEncoderBeginComputePass(enc, &d);
+}
+
+fn endCompute(pass: c.WGPUComputePassEncoder) void {
     port.wgpuComputePassEncoderEnd(pass);
     port.wgpuComputePassEncoderRelease(pass);
-    try t.expectEqualStrings("In wgpuCommandEncoderFinish: timestamp writes on compute passes are not supported by the port", finishError(&rig, enc));
+}
+
+test "a compute pass's timestamps are written around it in a reset pool, and resolve copies them" {
+    var rig: Rig = undefined;
+    try initTs(&rig, 64);
+    const out = rig.buffer(resolve_usage, 256);
+    const set = querySet(&rig, 4);
+    const enc = rig.encoder();
+    endCompute(computePass(enc, &writes(set, 2, 3)));
+    port.wgpuCommandEncoderResolveQuerySet(enc, set, 2, 2, out, 0);
+    try t.expect(submit(&rig, enc));
+    try t.expectEqual(@as(usize, 0), rig.errorCount());
+    try t.expectEqual(@as(u32, 1), fake.seen.query_resets);
+    try t.expectEqual(@as(u32, 2), fake.seen.timestamp_writes);
+    try t.expectEqual(@as(u32, 2), fake.seen.timestamp_log[0].?.query);
+    try t.expectEqual(@as(u32, 3), fake.seen.timestamp_log[1].?.query);
+    try t.expectEqual(@as(u64, 1000), value(0, 0));
+    try t.expectEqual(@as(u64, 2000), value(0, 1));
+    try t.expectEqual(@as(u32, 0), fake.seen.violations);
+    port.wgpuQuerySetRelease(set);
+    port.wgpuBufferRelease(out);
+    try rig.deinit();
+}
+
+test "a compute pass's timestamp writes follow a render pass's rules, at finish and at submit" {
+    var rig: Rig = undefined;
+    try initTs(&rig, 64);
+    const set = querySet(&rig, 4);
+    const gone = querySet(&rig, 4);
+    port.wgpuQuerySetDestroy(gone);
+    const Rule = struct { tw: c.WGPUPassTimestampWrites, message: []const u8 };
+    const rules = [_]Rule{
+        .{ .tw = .{}, .message = "In wgpuCommandEncoderFinish: the timestamp writes name no query set" },
+        .{ .tw = writes(set, 1, 1), .message = "In wgpuCommandEncoderFinish: the beginning and the end index are both 1" },
+        .{ .tw = writes(set, 0, 4), .message = "In wgpuCommandEncoderFinish: the end index 4 is not below the query set's 4 queries" },
+        .{ .tw = writes(gone, 0, 1), .message = "In wgpuCommandEncoderFinish: the timestamp writes' query set: the query set was destroyed" },
+    };
+    for (rules) |rule| {
+        const enc = rig.encoder();
+        endCompute(computePass(enc, &rule.tw));
+        try t.expectEqualStrings(rule.message, finishError(&rig, enc));
+    }
+    const enc = rig.encoder();
+    endCompute(computePass(enc, &writes(set, 0, 1)));
+    port.wgpuQuerySetDestroy(set);
+    try t.expect(!submit(&rig, enc));
+    try t.expectEqualStrings("In wgpuQueueSubmit: a compute pass writes timestamps, but the query set was destroyed", rig.lastError());
+    port.wgpuQuerySetRelease(gone);
+    port.wgpuQuerySetRelease(set);
+    try rig.deinit();
+}
+
+// ---------------------------------------------------------------- timestamps inside passes
+
+const ext = port.ext;
+const inside_features = [_]c.WGPUFeatureName{ c.WGPUFeatureName_TimestampQuery, @backingInt(adapter_mod.Feature.timestamp_query_inside_passes) };
+/// The port does not report `timestamp_query_inside_passes` on Android (`adapter.featuresFor`).
+const android = @import("builtin").target.abi.isAndroid();
+
+/// A rig whose device was requested with `timestamp_query` and `timestamp_query_inside_passes`.
+fn initInside(rig: *Rig) !void {
+    if (android) return error.SkipZigTest; // the port does not report the feature there
+    devices[0] = tsDevice(64);
+    try rig.initWith(.{ .devices = &devices }, std.heap.page_allocator, true, &inside_features);
+}
+
+/// Begins a render pass over `view` that writes `tw` (null: none); the caller ends it.
+fn renderPass(enc: c.WGPUCommandEncoder, view: c.WGPUTextureView, tw: ?*const c.WGPUPassTimestampWrites) c.WGPURenderPassEncoder {
+    const att: c.WGPURenderPassColorAttachment = .{ .view = view, .depthSlice = tt.undefined_u32, .loadOp = c.WGPULoadOp_Clear, .storeOp = c.WGPUStoreOp_Store };
+    const d: c.WGPURenderPassDescriptor = .{ .colorAttachmentCount = 1, .colorAttachments = &att, .timestampWrites = tw };
+    return port.wgpuCommandEncoderBeginRenderPass(enc, &d);
+}
+
+fn endRender(pass: c.WGPURenderPassEncoder) void {
+    port.wgpuRenderPassEncoderEnd(pass);
+    port.wgpuRenderPassEncoderRelease(pass);
+}
+
+test "timestamp_query_inside_passes comes with timestamp_query, except on Android" {
+    var d: adapter_mod.Description = .{};
+    try t.expect(!adapter_mod.featuresFor(&d).contains(.timestamp_query_inside_passes));
+    d.limits.timestampComputeAndGraphics = 1;
+    d.limits.timestampPeriod = 1;
+    try t.expectEqual(!android, adapter_mod.featuresFor(&d).contains(.timestamp_query_inside_passes));
+    if (android) return;
+    var rig: Rig = undefined;
+    try initInside(&rig);
+    try t.expectEqual(@as(u32, 1), port.wgpuDeviceHasFeature(rig.dev, @backingInt(adapter_mod.Feature.timestamp_query_inside_passes)));
+    try rig.deinit();
+}
+
+test "timestamps written inside a render pass are reset before it begins, so it stays one vkCmdBeginRendering" {
+    var rig: Rig = undefined;
+    try initInside(&rig);
+    const out = rig.buffer(resolve_usage, 256);
+    const tex = simple(&rig, 4, 4, rgba8, attachment);
+    const view = viewOf(tex);
+    const set = querySet(&rig, 6);
+    const enc = rig.encoder();
+    const pass = renderPass(enc, view, &writes(set, 0, 1));
+    ext.renderPassWriteTimestamp(pass, set, 2);
+    ext.renderPassWriteTimestamp(pass, set, 3);
+    ext.renderPassWriteTimestamp(pass, set, 5);
+    endRender(pass);
+    port.wgpuCommandEncoderResolveQuerySet(enc, set, 0, 6, out, 0);
+    try t.expect(submit(&rig, enc));
+    try t.expectEqual(@as(usize, 0), rig.errorCount());
+    try t.expectEqual(@as(u32, 0), fake.seen.violations); // a reset inside the pass would be one
+    try t.expectEqual(@as(u32, 1), fake.seen.passes);
+    // 0 to 3 in one reset, 5 in another; then the writes in the order the GPU reaches them
+    try t.expectEqual(@as(u32, 2), fake.seen.query_resets);
+    const order = [_]u32{ 0, 2, 3, 5, 1 };
+    for (order, 0..) |q, i| try t.expectEqual(q, fake.seen.timestamp_log[i].?.query);
+    try t.expectEqual(@as(u64, 1000), value(0, 0));
+    try t.expectEqual(@as(u64, 5000), value(0, 1));
+    try t.expectEqual(@as(u64, 2000), value(0, 2));
+    try t.expectEqual(@as(u64, 3000), value(0, 3));
+    try t.expectEqual(@as(u64, 0), value(0, 4)); // nothing wrote it: zero-filled
+    try t.expectEqual(@as(u64, 4000), value(0, 5));
+    port.wgpuQuerySetRelease(set);
+    port.wgpuTextureViewRelease(view);
+    port.wgpuTextureRelease(tex);
+    port.wgpuBufferRelease(out);
+    try rig.deinit();
+}
+
+test "timestamps written inside a compute pass are reset at its start, and two passes may write the same query" {
+    var rig: Rig = undefined;
+    try initInside(&rig);
+    const out = rig.buffer(resolve_usage, 256);
+    const set = querySet(&rig, 2);
+    const enc = rig.encoder();
+    for (0..2) |_| {
+        const pass = computePass(enc, null);
+        ext.computePassWriteTimestamp(pass, set, 0);
+        ext.computePassWriteTimestamp(pass, set, 1);
+        endCompute(pass);
+    }
+    port.wgpuCommandEncoderResolveQuerySet(enc, set, 0, 2, out, 0);
+    try t.expect(submit(&rig, enc));
+    try t.expectEqual(@as(usize, 0), rig.errorCount());
+    try t.expectEqual(@as(u32, 0), fake.seen.violations);
+    try t.expectEqual(@as(u32, 2), fake.seen.query_resets);
+    try t.expectEqual(@as(u32, 4), fake.seen.timestamp_writes);
+    try t.expectEqual(@as(u64, 3000), value(0, 0)); // the second pass's
+    try t.expectEqual(@as(u64, 4000), value(0, 1));
+    port.wgpuQuerySetRelease(set);
+    port.wgpuBufferRelease(out);
+    try rig.deinit();
+}
+
+test "a timestamp inside a pass needs timestamp_query_inside_passes on the device and stops before the driver without it" {
+    var rig: Rig = undefined;
+    try initTs(&rig, 64);
+    const tex = simple(&rig, 4, 4, rgba8, attachment);
+    const view = viewOf(tex);
+    const set = querySet(&rig, 2);
+    const enc = rig.encoder();
+    const pass = renderPass(enc, view, null);
+    ext.renderPassWriteTimestamp(pass, set, 0);
+    if (errors.validation) {
+        try t.expectEqualStrings("In wgzRenderPassWriteTimestamp: the device was not created with the feature timestamp_query_inside_passes", rig.lastError());
+    } else try t.expectEqual(@as(usize, 0), rig.errorCount());
+    endRender(pass);
+    const cpass = computePass(enc, null);
+    ext.computePassWriteTimestamp(cpass, set, 1);
+    if (errors.validation) try t.expectEqualStrings("In wgzComputePassWriteTimestamp: the device was not created with the feature timestamp_query_inside_passes", rig.lastError());
+    endCompute(cpass);
+    const errs = rig.errorCount();
+    try t.expect(submit(&rig, enc));
+    try t.expectEqual(errs, rig.errorCount());
+    try t.expectEqual(@as(u32, 0), fake.seen.timestamp_writes);
+    try t.expectEqual(@as(u32, 0), fake.seen.query_resets);
+    try t.expectEqual(@as(u32, 0), fake.seen.violations);
+    port.wgpuQuerySetRelease(set);
+    port.wgpuTextureViewRelease(view);
+    port.wgpuTextureRelease(tex);
+    try rig.deinit();
+}
+
+test "timestamps inside a pass: each query once per pass, in range, of a live set, in a live pass" {
+    var rig: Rig = undefined;
+    try initInside(&rig);
+    const tex = simple(&rig, 4, 4, rgba8, attachment);
+    const view = viewOf(tex);
+    const set = querySet(&rig, 4);
+    const gone = querySet(&rig, 4);
+    port.wgpuQuerySetDestroy(gone);
+    const Case = struct { tw: ?c.WGPUPassTimestampWrites = null, first: u32, second: ?u32 = null, set: c.WGPUQuerySet, message: []const u8 };
+    const cases = [_]Case{
+        .{ .first = 4, .set = set, .message = "In wgpuCommandEncoderFinish: wgzRenderPassWriteTimestamp: the index 4 is not below the query set's 4 queries" },
+        .{ .tw = writes(set, 0, 1), .first = 1, .set = set, .message = "In wgpuCommandEncoderFinish: wgzRenderPassWriteTimestamp: the pass already writes a timestamp into query 1" },
+        .{ .first = 2, .second = 2, .set = set, .message = "In wgpuCommandEncoderFinish: wgzRenderPassWriteTimestamp: the pass already writes a timestamp into query 2" },
+        .{ .first = 0, .set = gone, .message = "In wgpuCommandEncoderFinish: wgzRenderPassWriteTimestamp: the query set was destroyed" },
+    };
+    for (cases) |case| {
+        const enc = rig.encoder();
+        const pass = renderPass(enc, view, if (case.tw) |*w| w else null);
+        ext.renderPassWriteTimestamp(pass, case.set, case.first);
+        if (case.second) |s| ext.renderPassWriteTimestamp(pass, case.set, s);
+        endRender(pass);
+        try t.expectEqualStrings(case.message, finishError(&rig, enc));
+    }
+    var enc = rig.encoder();
+    const pass = renderPass(enc, view, null);
+    port.wgpuRenderPassEncoderEnd(pass);
+    ext.renderPassWriteTimestamp(pass, set, 0);
+    port.wgpuRenderPassEncoderRelease(pass);
+    try t.expectEqualStrings("In wgpuCommandEncoderFinish: wgzRenderPassWriteTimestamp: the pass has already ended", finishError(&rig, enc));
+    enc = rig.encoder();
+    const cpass = computePass(enc, null);
+    ext.computePassWriteTimestamp(cpass, set, 3);
+    ext.computePassWriteTimestamp(cpass, set, 3);
+    endCompute(cpass);
+    try t.expectEqualStrings("In wgpuCommandEncoderFinish: wgzComputePassWriteTimestamp: the pass already writes a timestamp into query 3", finishError(&rig, enc));
+    // a set destroyed after the pass recorded it is refused at submit
+    const late = querySet(&rig, 1);
+    enc = rig.encoder();
+    const lpass = computePass(enc, null);
+    ext.computePassWriteTimestamp(lpass, late, 0);
+    endCompute(lpass);
+    port.wgpuQuerySetDestroy(late);
+    try t.expect(!submit(&rig, enc));
+    try t.expectEqualStrings("In wgpuQueueSubmit: a pass writes a timestamp, but the query set was destroyed", rig.lastError());
+    port.wgpuQuerySetRelease(late);
+    port.wgpuQuerySetRelease(gone);
+    port.wgpuQuerySetRelease(set);
+    port.wgpuTextureViewRelease(view);
+    port.wgpuTextureRelease(tex);
+    try rig.deinit();
+}
+
+test "a host allocation that fails while a pass notes a timestamp inside it fails the encoder and leaks nothing" {
+    var failing: bt.FailOnce = .{ .backing = t.allocator, .fail_at = std.math.maxInt(usize) };
+    devices[0] = tsDevice(64);
+    var rig: Rig = undefined;
+    try rig.initWith(.{ .devices = &devices }, failing.allocator(), true, &inside_features);
+    const set = querySet(&rig, @import("query.zig").max_count);
+    var out_of_memory: usize = 0;
+    var j: usize = 0;
+    while (true) : (j += 1) {
+        const enc = rig.encoder();
+        failing.failed = false;
+        failing.fail_at = failing.index + j;
+        if (port.wgpuCommandEncoderBeginComputePass(enc, null)) |pass| {
+            // the set's flags and then a growing list of the pass's queries ask the host for room
+            var q: u32 = 0;
+            while (q < 512) : (q += 1) ext.computePassWriteTimestamp(pass, set, q);
+            endCompute(pass);
+        }
+        if (port.wgpuCommandEncoderFinish(enc, null)) |cb| port.wgpuCommandBufferRelease(cb);
+        port.wgpuCommandEncoderRelease(enc);
+        failing.fail_at = std.math.maxInt(usize);
+        if (!failing.failed) break;
+        out_of_memory += 1;
+        try t.expect(j < 400);
+    }
+    try t.expect(out_of_memory > 1);
     port.wgpuQuerySetRelease(set);
     try rig.deinit();
 }

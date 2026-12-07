@@ -116,8 +116,13 @@ pub const Command = union(enum) {
     begin_render_pass: RenderPass,
     end_render_pass,
     resolve_query_set: QueryResolve,
-    /// Starts a compute pass: nothing is bound yet.
-    begin_compute_pass,
+    /// Starts a compute pass, with the timestamps it writes at its start and end: nothing is bound yet.
+    begin_compute_pass: ?TimestampWrites,
+    /// Ends a compute pass (its end timestamp is written here).
+    end_compute_pass,
+    /// A timestamp written inside a pass (`timestamp_query_inside_passes`). The pass's start resets the query, as Vulkan allows no
+    /// reset inside a render pass.
+    write_timestamp: PassQuery,
     set_compute_pipeline: *ComputePipeline,
     set_bind_group: struct { index: u32, group: *BindGroup },
     dispatch: struct { x: u32, y: u32, z: u32 },
@@ -140,6 +145,12 @@ pub const Command = union(enum) {
 const WrittenQueries = struct {
     set: *QuerySet,
     bits: []bool,
+};
+
+/// A query a pass writes: one of its own timestamp writes or a timestamp written inside it.
+pub const PassQuery = struct {
+    set: *QuerySet,
+    index: u32,
 };
 
 /// What stopped an encoder.
@@ -235,9 +246,9 @@ pub fn textureTextureProblem(dev: *const Device, src: TextureSide, dst: TextureS
 
 /// Why `tw` cannot be a pass's timestamp writes on `dev`, or null: the set is a usable timestamp set of the device, at least one
 /// index is given, each is in range, and the two differ.
-pub fn timestampWritesProblem(dev: *const Device, tw: *const c.WGPUPassTimestampWrites) ?events.Message {
+pub fn timestampWritesProblem(dev: *const Device, tw: *const c.WGPUPassTimestampWrites, comptime op: []const u8) ?events.Message {
     const handle = tw.querySet orelse return .init("the timestamp writes name no query set");
-    const set: *const QuerySet = object.cast(QuerySet, handle, "wgpuCommandEncoderBeginRenderPass");
+    const set: *const QuerySet = object.cast(QuerySet, handle, op);
     if (set.stateProblem()) |m| return .print("the timestamp writes' query set: {s}", .{m});
     if (set.device != dev) return .init("the timestamp writes' query set belongs to another device than the encoder");
     const begin = tw.beginningOfPassWriteIndex;
@@ -251,7 +262,7 @@ pub fn timestampWritesProblem(dev: *const Device, tw: *const c.WGPUPassTimestamp
 
 /// Why a render pass descriptor is not allowed, or null. A descriptor with something the port does not do yet is reported as such.
 pub fn renderPassProblem(dev: *const Device, desc: *const c.WGPURenderPassDescriptor) ?events.Message {
-    if (desc.timestampWrites) |tw| if (timestampWritesProblem(dev, tw)) |m| return m;
+    if (desc.timestampWrites) |tw| if (timestampWritesProblem(dev, tw, "wgpuCommandEncoderBeginRenderPass")) |m| return m;
     if (desc.colorAttachmentCount == 0 and desc.depthStencilAttachment == null) return .init("a render pass has at least one attachment");
     if (desc.colorAttachmentCount > dev.limits.maxColorAttachments) return .print("{d} color attachments are above maxColorAttachments {d}", .{ desc.colorAttachmentCount, dev.limits.maxColorAttachments });
     var width: u32 = 0;
@@ -377,6 +388,9 @@ pub const CommandEncoder = struct {
     pass_name: []const u8 = "render",
     /// Which queries of each query set the passes recorded so far write (in the arena), for `resolveQuerySet`.
     written: std.ArrayList(WrittenQueries) = .empty,
+    /// The queries the open pass writes so far (in the arena): Vulkan writes a query once between resets, and the port resets a
+    /// pass's queries once, before the pass.
+    pass_queries: std.ArrayList(PassQuery) = .empty,
 
     pub const kind: object.Kind = .command_encoder;
 
@@ -511,7 +525,8 @@ pub const CommandEncoder = struct {
         var resolves: usize = 0;
         for (desc.colorAttachments[0..n]) |att| resolves += @intFromBool(att.resolveTarget != null);
         if (!self.reserve(n + resolves + @intFromBool(desc.depthStencilAttachment != null) + 1)) return pass;
-        const timestamps = self.noteTimestamps(desc.timestampWrites) orelse if (desc.timestampWrites != null) return pass else null;
+        self.pass_queries.clearRetainingCapacity();
+        const timestamps = self.noteTimestamps(desc.timestampWrites, "wgpuCommandEncoderBeginRenderPass") orelse if (desc.timestampWrites != null) return pass else null;
         var width: u32 = 0;
         var height: u32 = 0;
         var samples: u32 = 1;
@@ -576,17 +591,48 @@ pub const CommandEncoder = struct {
 
     /// Notes that a pass with `tw` writes its queries, keeping the set alive for the command buffer. Null (with the encoder failed)
     /// when the room is not there; callers pass null writes as null results too, which the caller tells apart by `tw`.
-    fn noteTimestamps(self: *CommandEncoder, tw: ?*const c.WGPUPassTimestampWrites) ?TimestampWrites {
+    fn noteTimestamps(self: *CommandEncoder, tw: ?*const c.WGPUPassTimestampWrites, comptime op: []const u8) ?TimestampWrites {
         const w = tw orelse return null;
-        const set: *QuerySet = object.cast(QuerySet, w.querySet, "wgpuCommandEncoderBeginRenderPass");
-        const bits = self.writtenBits(set) orelse return null;
+        const set: *QuerySet = object.cast(QuerySet, w.querySet, op);
         const begin: ?u32 = if (w.beginningOfPassWriteIndex == query_mod.undefined_index) null else w.beginningOfPassWriteIndex;
         const end: ?u32 = if (w.endOfPassWriteIndex == query_mod.undefined_index) null else w.endOfPassWriteIndex;
-        if (begin) |i| bits[i] = true;
-        if (end) |i| bits[i] = true;
+        if (begin) |i| if (!self.notePassQuery(set, i)) return null;
+        if (end) |i| if (!self.notePassQuery(set, i)) return null;
         object.retain(set);
         self.refs.appendAssumeCapacity(.{ .query_set = set });
         return .{ .set = set, .begin = begin, .end = end };
+    }
+
+    /// Notes that the open pass writes query `index` of `set`, for `resolveQuerySet` and for the pass's resets. False, with the
+    /// encoder failed, when out of memory.
+    fn notePassQuery(self: *CommandEncoder, set: *QuerySet, index: u32) bool {
+        const bits = self.writtenBits(set) orelse return false;
+        bits[index] = true;
+        self.pass_queries.append(self.arena.allocator(), .{ .set = set, .index = index }) catch {
+            self.stop(.out_of_memory, .init("out of memory"));
+            return false;
+        };
+        return true;
+    }
+
+    /// Why the open pass cannot write a timestamp into query `index` of `set`, or null: the set is a usable set of the device, the
+    /// index is in it, and the pass writes no other timestamp into that query (Vulkan writes a query once between resets).
+    fn passTimestampProblem(self: *const CommandEncoder, set: *const QuerySet, index: u32) ?events.Message {
+        if (set.stateProblem()) |m| return .init(m);
+        if (set.device != self.device) return .init("the query set belongs to another device than the encoder");
+        if (index >= set.count) return .print("the index {d} is not below the query set's {d} queries", .{ index, set.count });
+        for (self.pass_queries.items) |q| if (q.set == set and q.index == index) return .print("the pass already writes a timestamp into query {d}", .{index});
+        return null;
+    }
+
+    /// Records a timestamp written inside the open pass: the work of both pass encoders' `writeTimestamp`.
+    fn writePassTimestamp(self: *CommandEncoder, comptime op: []const u8, set: *QuerySet, index: u32) void {
+        if (self.passTimestampProblem(set, index)) |m| return self.stop(.validation, .print(op ++ ": {s}", .{m.text()}));
+        if (!self.reserve(1)) return;
+        if (!self.notePassQuery(set, index)) return;
+        self.commands.appendAssumeCapacity(.{ .write_timestamp = .{ .set = set, .index = index } });
+        object.retain(set);
+        self.refs.appendAssumeCapacity(.{ .query_set = set });
     }
 
     /// The written flags of `set` in this encoder (made all false at the first use). Null, with the encoder failed, when out of memory.
@@ -638,16 +684,20 @@ pub const CommandEncoder = struct {
     }
 
     /// `wgpuCommandEncoderBeginComputePass`: a pass encoder that records into this encoder until it ends, with the same rules as
-    /// `beginRenderPass` for a pass that cannot start.
+    /// `beginRenderPass` for a pass that cannot start. Its timestamp writes follow a render pass's rules.
     pub fn beginComputePass(self: *CommandEncoder, desc: ?*const c.WGPUComputePassDescriptor) Allocator.Error!*ComputePassEncoder {
+        const op = "wgpuCommandEncoderBeginComputePass";
         const pass = try ComputePassEncoder.create(self);
-        if (!self.accepts("wgpuCommandEncoderBeginComputePass")) return pass;
-        if (desc) |d| if (d.timestampWrites != null) {
-            self.stop(.validation, .init("timestamp writes on compute passes are not supported by the port"));
+        if (!self.accepts(op)) return pass;
+        const tw: ?*const c.WGPUPassTimestampWrites = if (desc) |d| d.timestampWrites else null;
+        if (tw) |w| if (timestampWritesProblem(self.device, w, op)) |m| {
+            self.stop(.validation, m);
             return pass;
         };
-        if (!self.reserve(0)) return pass;
-        self.commands.appendAssumeCapacity(.begin_compute_pass);
+        if (!self.reserve(1)) return pass;
+        self.pass_queries.clearRetainingCapacity();
+        const timestamps = self.noteTimestamps(tw, op) orelse if (tw != null) return pass else null;
+        self.commands.appendAssumeCapacity(.{ .begin_compute_pass = timestamps });
         self.pass_open = true;
         self.pass_name = "compute";
         pass.recording = true;
@@ -675,6 +725,7 @@ pub const CommandEncoder = struct {
         cb.refs = self.refs;
         self.arena = .init(dev.gpa());
         self.written = .empty;
+        self.pass_queries = .empty;
         self.commands = .empty;
         self.refs = .empty;
         return cb;
@@ -968,6 +1019,14 @@ pub const RenderPassEncoder = struct {
         self.debug_depth -= 1;
     }
 
+    /// Writes a timestamp into query `index` of `set` when the GPU reaches this point of the pass (`ext.renderPassWriteTimestamp`,
+    /// under `timestamp_query_inside_passes`, which the caller has checked). The pass must write nothing else into that query.
+    pub fn writeTimestamp(self: *RenderPassEncoder, set: *QuerySet, index: u32) void {
+        const op = "wgzRenderPassWriteTimestamp";
+        if (!self.live(op)) return;
+        self.encoder.writePassTimestamp(op, set, index);
+    }
+
     /// `wgpuRenderPassEncoderEnd`: closes the pass and unlocks the encoder. A pass that ends inside a debug group is an error.
     pub fn end(self: *RenderPassEncoder) void {
         const enc = self.encoder;
@@ -1144,6 +1203,17 @@ pub const ComputePassEncoder = struct {
         self.ended = true;
         if (!self.recording) return;
         enc.pass_open = false;
+        if (enc.failure != null) return;
+        // `beginComputePass` reserved the room for the begin command only; the end command may need more.
+        enc.commands.append(enc.arena.allocator(), .end_compute_pass) catch enc.stop(.out_of_memory, .init("out of memory"));
+    }
+
+    /// Writes a timestamp into query `index` of `set` when the GPU reaches this point of the pass (`ext.computePassWriteTimestamp`,
+    /// under `timestamp_query_inside_passes`, which the caller has checked). The pass must write nothing else into that query.
+    pub fn writeTimestamp(self: *ComputePassEncoder, set: *QuerySet, index: u32) void {
+        const op = "wgzComputePassWriteTimestamp";
+        if (!self.live(op)) return;
+        self.encoder.writePassTimestamp(op, set, index);
     }
 
     /// Frees the pass; one that never ended leaves its encoder failed.

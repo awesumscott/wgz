@@ -4,9 +4,13 @@
 //! driver. Vulkan with a feature that is not enabled is undefined behaviour, so the check is kept in every build, like object
 //! state and bounds; only its report is validation's. The entry points arrive with the slices of their features.
 const std = @import("std");
+const c = @import("c");
 const errors = @import("errors.zig");
+const object = @import("object.zig");
 const adapter_mod = @import("adapter.zig");
+const encoder_mod = @import("encoder.zig");
 const Device = @import("device.zig").Device;
+const QuerySet = @import("query.zig").QuerySet;
 
 /// Whether `dev` was created with `feature`, which the call `op` needs. When it was not, the call must stop before the driver;
 /// a validating build also reports a validation error naming the call and the feature.
@@ -16,11 +20,28 @@ pub fn require(dev: *Device, feature: adapter_mod.Feature, comptime op: []const 
     return false;
 }
 
+/// Writes a timestamp into query `index` of `query_set` when the GPU reaches this point of the render pass
+/// (`timestamp_query_inside_passes`). The pass must write nothing else into that query; the errors go to the pass's encoder.
+pub fn renderPassWriteTimestamp(pass: c.WGPURenderPassEncoder, query_set: c.WGPUQuerySet, index: u32) void {
+    const op = "wgzRenderPassWriteTimestamp";
+    const p = object.cast(encoder_mod.RenderPassEncoder, pass, op);
+    if (!require(p.encoder.device, .timestamp_query_inside_passes, op)) return;
+    p.writeTimestamp(object.cast(QuerySet, query_set, op), index);
+}
+
+/// Writes a timestamp into query `index` of `query_set` when the GPU reaches this point of the compute pass
+/// (`timestamp_query_inside_passes`). The pass must write nothing else into that query; the errors go to the pass's encoder.
+pub fn computePassWriteTimestamp(pass: c.WGPUComputePassEncoder, query_set: c.WGPUQuerySet, index: u32) void {
+    const op = "wgzComputePassWriteTimestamp";
+    const p = object.cast(encoder_mod.ComputePassEncoder, pass, op);
+    if (!require(p.encoder.device, .timestamp_query_inside_passes, op)) return;
+    p.writeTimestamp(object.cast(QuerySet, query_set, op), index);
+}
+
 // ---------------------------------------------------------------- tests
 
 const t = std.testing;
 const fake = @import("fake_vk.zig");
-const object = @import("object.zig");
 const driver_tests = @import("driver_tests.zig");
 const vc = @import("vk.zig").c;
 
