@@ -740,3 +740,12 @@
 {"op":"setState","id":"01M976KP5V04Q8RNXRV50CEMND","state":"submitted","ts":1796679440253}
 {"op":"setState","id":"01M976KP7MRJS21MFVF6G178NC","state":"submitted","ts":1796679440253}
 {"op":"appendBody","id":"01M976KP5V04Q8RNXRV50CEMND","text":"Landed 4fc6cec. Two-finger injection uses the emulator console (adb emu event send); input and sendevent can't (SELinux). Finger pressure is 1 in contact (contract); only pen pressure passes through. Not yet seen: real stylus/mouse hover (synthetic tests only); hover-exit for a never-entered pointer is untested.","ts":1796679440271}
+{"op":"setState","id":"01M98T2FNR5C5M2DD1FXBNEM1Z","state":"submitted","ts":1796685787101}
+{"op":"setState","id":"01M978VHCBHPCMV1ZY29YPMT32","state":"submitted","ts":1796685787140}
+{"op":"appendBody","id":"01M98T2FNR5C5M2DD1FXBNEM1Z","text":"Lane result (merged e4b7efb): all 27 DXIL lines covered or removed, none excluded. Coverage 99.86% (38221/38273). What's left is in D3D12 and Vulkan 1.1 code (fake_d3d12 40, d3d12/device 4, fake_vk 4, d3d12/surface 1, hal 1, vulkan/device 1, the object.zig artifact). It is closed at the D3D12 and Android arc gates.","ts":1796685787167}
+{"op":"add","id":"01M99D2W1DKWQNM77PNZX3D9DZ","title":"D3D12: measure frame pacing in an unlocked Windows session","body":"B8 found that the ~250 ms frame waits came from a locked Windows session (30 Hz composition), not from D3D12. Measure frame pacing on the port's D3D12 and Vulkan in an unlocked, logged-in session (`zig build demo-win32 -- 3 --d3d12`, then `--vulkan`) and decide whether frame latency 1 holds. Record the result in docs/design/d3d12-backend.md.","tags":[],"short":"01M99D2W1","ts":1796685787181}
+{"op":"setPriority","id":"01M99D2W1DKWQNM77PNZX3D9DZ","priority":60,"ts":1796685787181}
+{"op":"in","task":"01M99D2W1DKWQNM77PNZX3D9DZ","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":0,"ts":1796685787181}
+{"op":"add","id":"01M99D2W1WQJZBKKF8ZZ0Z3Z6E","title":"Port split: empty check-style's not_yet_split list","body":"After B8, 15 files remain on check-style's not_yet_split list. They drive fake_vk.zig in Vulkan terms: image layouts, stage masks, the 1.1 queue paths. Give them a test setup that works for either backend, or move them under src/port/vulkan/, then empty the list.","tags":[],"short":"01M99D2W1W","ts":1796685787196}
+{"op":"setPriority","id":"01M99D2W1WQJZBKKF8ZZ0Z3Z6E","priority":70,"ts":1796685787196}
+{"op":"in","task":"01M99D2W1WQJZBKKF8ZZ0Z3Z6E","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":0,"ts":1796685787196}
