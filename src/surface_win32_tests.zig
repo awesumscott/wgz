@@ -863,35 +863,28 @@ test "multi-touch: 80 contacts never drained across more reports than the queue 
 
 const WM_IME_COMPOSITION = input.wm.ime_composition;
 const WM_IME_ENDCOMPOSITION = input.wm.ime_endcomposition;
-const comp_flags: isize = input.gcs.compstr | input.gcs.cursorpos | input.gcs.compattr;
-const result_flags: isize = input.gcs.resultstr;
+const WM_IME_SETCONTEXT = input.wm.ime_setcontext;
+const FakeIme = win32.testing.FakeIme;
+/// Every preedit test runs once per way `DefWindowProc` may deliver a result's `WM_CHAR`s.
+const result_modes = [_]FakeIme.ResultMode{ .sent, .posted };
 
-/// What the fake IME holds while a preedit test composes; the tests run one at a time on the test thread.
-var fake_ime: struct { units: []const u16 = &.{}, cursor: u16 = 0, attrs: []const u8 = &.{} } = .{};
-
-fn fakeComposition(_: *win32.ChildWindow, out: *win32.Composition) void {
-    out.len = fake_ime.units.len;
-    @memcpy(out.units[0..out.len], fake_ime.units);
-    out.cursor = fake_ime.cursor;
-    if (fake_ime.attrs.len == out.len) @memcpy(out.attrs[0..out.len], fake_ime.attrs) else @memset(out.attrs[0..out.len], 0);
-}
-
-fn initPreedit() !Rig {
+/// A host and a keyboard child with `preedit` (or without), with `ime` attached to it.
+fn initPreedit(ime: *FakeIme, mode: FakeIme.ResultMode, preedit: bool) !Rig {
     const alloc = std.testing.allocator;
     const host = try win32.HostWindow.create(alloc, std.unicode.utf8ToUtf16LeStringLiteral("wgz preedit test"), 200, 120, false);
     errdefer host.destroy();
-    const child = try win32.ChildWindow.create(alloc, host.hwnd, .{ .width = 200, .height = 120, .keyboard = true, .preedit = true });
+    const child = try win32.ChildWindow.create(alloc, host.hwnd, .{ .width = 200, .height = 120, .keyboard = true, .preedit = preedit });
     host.attach(child);
-    child.composition_source = fakeComposition;
+    ime.attach(child, .{ .result = mode });
     var r: Rig = .{ .host = host, .child = child };
     r.drain();
-    fake_ime = .{};
     return r;
 }
 
-fn composeStr(rig: *Rig, units: []const u16, cursor: u16) void {
-    fake_ime = .{ .units = units, .cursor = cursor };
-    rig.send(WM_IME_COMPOSITION, 0, comp_flags);
+/// Ends a preedit test: the fake comes off before the window goes.
+fn deinitPreedit(rig: *Rig, ime: *FakeIme) void {
+    ime.detach();
+    rig.deinit();
 }
 
 fn popPreedit(rig: *Rig) !input.Preedit {
@@ -902,143 +895,249 @@ fn popPreedit(rig: *Rig) !input.Preedit {
     };
 }
 
+/// Text input on, applied, and nothing queued.
+fn textOn(rig: *Rig, caret: input.Rect) void {
+    rig.child.setTextInput(true, caret);
+    rig.drain();
+}
+
 test "preedit: composition updates arrive as preedit, then an empty one and the commit" {
-    var rig = try initPreedit();
-    defer rig.deinit();
-    rig.child.setTextInput(true, .{ .x = 10, .y = 20, .width = 2, .height = 16 });
-    rig.drain();
+    for (result_modes) |mode| {
+        var ime: FakeIme = .{};
+        var rig = try initPreedit(&ime, mode, true);
+        defer deinitPreedit(&rig, &ime);
+        textOn(&rig, .{ .x = 10, .y = 20, .width = 2, .height = 16 });
 
-    composeStr(&rig, &.{0x306B}, 1); // に
-    const a = try popPreedit(&rig);
-    try std.testing.expectEqualStrings("に", a.text());
-    try std.testing.expectEqual(input.PreeditRange{ .start = 3, .end = 3 }, a.cursor.?);
-    composeStr(&rig, &.{ 0x306B, 0x307B }, 1); // にほ, caret between
-    const b = try popPreedit(&rig);
-    try std.testing.expectEqualStrings("にほ", b.text());
-    try std.testing.expectEqual(input.PreeditRange{ .start = 3, .end = 3 }, b.cursor.?);
+        try std.testing.expect(ime.compose("に", 3, null));
+        const a = try popPreedit(&rig);
+        try std.testing.expectEqualStrings("に", a.text());
+        try std.testing.expectEqual(input.PreeditRange{ .start = 3, .end = 3 }, a.cursor.?);
+        try std.testing.expect(ime.composing());
+        try std.testing.expect(ime.compose("にほ", 3, null)); // caret between
+        const b = try popPreedit(&rig);
+        try std.testing.expectEqualStrings("にほ", b.text());
+        try std.testing.expectEqual(input.PreeditRange{ .start = 3, .end = 3 }, b.cursor.?);
 
-    // The commit: a result string. The default procedure would turn it into WM_CHAR; here the test sends those.
-    fake_ime = .{};
-    rig.send(WM_IME_COMPOSITION, 0, result_flags);
-    rig.send(WM_CHAR, 0x65E5, 1);
-    rig.send(WM_CHAR, 0x672C, 1);
-    try std.testing.expect((try popPreedit(&rig)).isEmpty());
-    try std.testing.expectEqual(@as(u21, 0x65E5), try rig.popText());
-    try std.testing.expectEqual(@as(u21, 0x672C), try rig.popText());
-    try rig.expectEmpty();
+        try std.testing.expect(ime.commit("日本", null));
+        _ = rig.host.pump(); // posted WM_CHARs
+        try std.testing.expect((try popPreedit(&rig)).isEmpty());
+        try std.testing.expectEqual(@as(u21, 0x65E5), try rig.popText());
+        try std.testing.expectEqual(@as(u21, 0x672C), try rig.popText());
+        try rig.expectEmpty();
+        try std.testing.expect(!ime.composing());
+    }
 }
 
-test "preedit: a cancelled composition ends with an empty preedit and no text" {
-    var rig = try initPreedit();
-    defer rig.deinit();
-    rig.child.setTextInput(true, .{});
-    rig.drain();
+test "preedit: a cancelled composition ends with one empty preedit and no text" {
+    for (result_modes) |mode| {
+        var ime: FakeIme = .{};
+        var rig = try initPreedit(&ime, mode, true);
+        defer deinitPreedit(&rig, &ime);
+        textOn(&rig, .{});
 
-    composeStr(&rig, &.{0x306B}, 1);
-    _ = try popPreedit(&rig);
-    fake_ime = .{};
-    rig.send(WM_IME_COMPOSITION, 0, comp_flags); // the IME emptied the string (Escape)
-    try std.testing.expect((try popPreedit(&rig)).isEmpty());
-    rig.send(WM_IME_ENDCOMPOSITION, 0, 0);
-    try rig.expectEmpty(); // already cleared: not twice
+        try std.testing.expect(ime.compose("に", 3, null));
+        _ = try popPreedit(&rig);
+        ime.cancel(); // the user's Escape: an empty composition, then the end
+        _ = rig.host.pump();
+        try std.testing.expect((try popPreedit(&rig)).isEmpty());
+        try rig.expectEmpty(); // cleared once, and no text
+        try std.testing.expect(!ime.composing());
+        try std.testing.expectEqual(@as(u32, 0), ime.cancels()); // the user's cancel, not the window's
 
-    composeStr(&rig, &.{0x306B}, 1);
-    _ = try popPreedit(&rig);
-    rig.send(WM_IME_ENDCOMPOSITION, 0, 0); // ended without a composition message
-    try std.testing.expect((try popPreedit(&rig)).isEmpty());
-    try rig.expectEmpty();
+        try std.testing.expect(ime.compose("に", 3, null));
+        _ = try popPreedit(&rig);
+        rig.send(WM_IME_ENDCOMPOSITION, 0, 0); // ended without a composition message
+        try std.testing.expect((try popPreedit(&rig)).isEmpty());
+        try rig.expectEmpty();
+    }
 }
 
-test "preedit: the clause being converted is the cursor range, a commit that continues keeps composing" {
-    var rig = try initPreedit();
-    defer rig.deinit();
-    rig.child.setTextInput(true, .{});
-    rig.drain();
-
-    fake_ime = .{ .units = &.{ 0x65E5, 0x672C, 0x306B }, .cursor = 2, .attrs = &.{ 1, 1, 0 } };
-    rig.send(WM_IME_COMPOSITION, 0, comp_flags);
-    const p = try popPreedit(&rig);
-    try std.testing.expectEqual(input.PreeditRange{ .start = 0, .end = 6 }, p.cursor.?);
-
-    // A partial commit: result and the rest of the composition in one message.
-    fake_ime = .{ .units = &.{0x306B}, .cursor = 1 };
-    rig.send(WM_IME_COMPOSITION, 0, result_flags | comp_flags);
-    try std.testing.expect((try popPreedit(&rig)).isEmpty());
-    _ = rig.host.pump(); // the new composition follows from a posted message
-    const rest = try popPreedit(&rig);
-    try std.testing.expectEqualStrings("に", rest.text());
-    try rig.expectEmpty();
+test "preedit: the clause being converted is the cursor range" {
+    for (result_modes) |mode| {
+        var ime: FakeIme = .{};
+        var rig = try initPreedit(&ime, mode, true);
+        defer deinitPreedit(&rig, &ime);
+        textOn(&rig, .{});
+        try std.testing.expect(ime.compose("日本に", 6, .{ .start = 0, .end = 6 }));
+        const p = try popPreedit(&rig);
+        try std.testing.expectEqualStrings("日本に", p.text());
+        try std.testing.expectEqual(input.PreeditRange{ .start = 0, .end = 6 }, p.cursor.?);
+    }
 }
 
-test "preedit: a commit that continues delivers the new composition after the commit's posted text, not before" {
-    var rig = try initPreedit();
-    defer rig.deinit();
-    rig.child.setTextInput(true, .{});
-    rig.drain();
+test "preedit: a commit that continues gives the empty preedit, the commit's text, then the new composition" {
+    for (result_modes) |mode| {
+        var ime: FakeIme = .{};
+        var rig = try initPreedit(&ime, mode, true);
+        defer deinitPreedit(&rig, &ime);
+        textOn(&rig, .{});
+        try std.testing.expect(ime.compose("日に", 6, null));
+        _ = try popPreedit(&rig);
 
-    fake_ime = .{ .units = &.{ 0x65E5, 0x306B }, .cursor = 2 };
-    rig.send(WM_IME_COMPOSITION, 0, comp_flags);
-    _ = try popPreedit(&rig);
-
-    // One message with a result and the rest of the composition. DefWindowProc turns the result into WM_CHAR, sent or
-    // posted: a posted one is in the queue (here, before the message returns) ahead of anything posted after it.
-    fake_ime = .{ .units = &.{0x306B}, .cursor = 1 };
-    _ = PostMessageW(rig.child.hwnd, WM_CHAR, 0x65E5, 1);
-    rig.send(WM_IME_COMPOSITION, 0, result_flags | comp_flags);
-    try std.testing.expect((try popPreedit(&rig)).isEmpty());
-    try rig.expectEmpty(); // the new composition waits behind the posted text
-    _ = rig.host.pump();
-    try std.testing.expectEqual(@as(u21, 0x65E5), try rig.popText());
-    const rest = try popPreedit(&rig);
-    try std.testing.expectEqualStrings("に", rest.text());
-    try rig.expectEmpty();
+        // The Korean shape: a result and the rest of the composition in one message. Whether the WM_CHAR is sent from inside
+        // DefWindowProc or posted ahead of the message, the new composition comes after the text.
+        try std.testing.expect(ime.commit("日", "に"));
+        try std.testing.expect((try popPreedit(&rig)).isEmpty());
+        _ = rig.host.pump();
+        try std.testing.expectEqual(@as(u21, 0x65E5), try rig.popText());
+        const rest = try popPreedit(&rig);
+        try std.testing.expectEqualStrings("に", rest.text());
+        try rig.expectEmpty();
+        try std.testing.expect(ime.composing());
+    }
 }
 
-test "preedit: nothing while text input is off, and turning it off or losing focus clears the composition" {
-    var rig = try initPreedit();
-    defer rig.deinit();
-    composeStr(&rig, &.{0x306B}, 1);
-    try rig.expectEmpty(); // text input is off
+test "preedit: a commit beyond the BMP is two WM_CHAR units and one text" {
+    for (result_modes) |mode| {
+        var ime: FakeIme = .{};
+        var rig = try initPreedit(&ime, mode, true);
+        defer deinitPreedit(&rig, &ime);
+        textOn(&rig, .{});
+        try std.testing.expect(ime.commit("\u{1F600}", null));
+        _ = rig.host.pump();
+        try std.testing.expectEqual(@as(u21, 0x1F600), try rig.popText());
+        try rig.expectEmpty();
+        try std.testing.expectEqual(@as(u32, 2), ime.charsDelivered());
+    }
+}
 
-    rig.child.setTextInput(true, .{});
-    rig.drain();
-    composeStr(&rig, &.{0x306B}, 1);
-    _ = try popPreedit(&rig);
-    rig.child.setTextInput(false, .{});
-    rig.drain(); // applies on the window thread; drain discards, so look at the effect below
-    composeStr(&rig, &.{0x306B}, 1);
-    try rig.expectEmpty();
+test "preedit: nothing while text input is off, turning it off clears the composition, and losing focus commits it" {
+    for (result_modes) |mode| {
+        var ime: FakeIme = .{};
+        var rig = try initPreedit(&ime, mode, true);
+        defer deinitPreedit(&rig, &ime);
+        try std.testing.expect(!ime.attached()); // text input starts off, so the IME is detached
+        try std.testing.expect(!ime.compose("に", 3, null));
+        try rig.expectEmpty();
 
-    rig.child.setTextInput(true, .{});
-    _ = rig.host.pump();
-    composeStr(&rig, &.{0x306B}, 1);
-    _ = try popPreedit(&rig);
-    rig.send(WM_KILLFOCUS, 0, 0);
-    try std.testing.expect((try popPreedit(&rig)).isEmpty());
-    try std.testing.expect(!(try rig.popFocus()));
+        textOn(&rig, .{});
+        try std.testing.expect(ime.compose("に", 3, null));
+        _ = try popPreedit(&rig);
+        rig.child.setTextInput(false, .{});
+        rig.drain(); // applies on the window thread; drain discards, so look at the effect below
+        try std.testing.expect(!ime.compose("に", 3, null));
+        try rig.expectEmpty();
+
+        rig.child.setTextInput(true, .{});
+        _ = rig.host.pump();
+        try std.testing.expect(ime.compose("に", 3, null));
+        _ = try popPreedit(&rig);
+        rig.send(WM_KILLFOCUS, 0, 0);
+        try std.testing.expect((try popPreedit(&rig)).isEmpty());
+        try std.testing.expectEqual(@as(u21, 0x306B), try rig.popText()); // focus loss keeps the composition
+        try std.testing.expect(!(try rig.popFocus()));
+    }
 }
 
 test "preedit: setTextInput(false) mid-composition delivers the clearing preedit" {
-    var rig = try initPreedit();
-    defer rig.deinit();
-    rig.child.setTextInput(true, .{});
-    _ = rig.host.pump();
-    composeStr(&rig, &.{0x306B}, 1);
-    _ = rig.child.input.pop();
-    rig.child.setTextInput(false, .{});
-    _ = rig.host.pump();
-    try std.testing.expect((try popPreedit(&rig)).isEmpty());
+    for (result_modes) |mode| {
+        var ime: FakeIme = .{};
+        var rig = try initPreedit(&ime, mode, true);
+        defer deinitPreedit(&rig, &ime);
+        rig.child.setTextInput(true, .{});
+        _ = rig.host.pump();
+        try std.testing.expect(ime.compose("に", 3, null));
+        _ = rig.child.input.pop();
+        rig.child.setTextInput(false, .{});
+        _ = rig.host.pump();
+        try std.testing.expect((try popPreedit(&rig)).isEmpty());
+    }
 }
 
-test "preedit: with the option off (the default) composition messages produce nothing" {
-    var rig = try Rig.init(); // keyboard on, preedit off
-    defer rig.deinit();
-    rig.child.setTextInput(true, .{});
-    rig.drain();
-    rig.child.composition_source = fakeComposition;
-    composeStr(&rig, &.{0x306B}, 1);
-    rig.send(WM_IME_ENDCOMPOSITION, 0, 0);
-    try rig.expectEmpty();
+test "preedit: setTextInput attaches and detaches the IME and places both of its windows at the caret" {
+    for (result_modes) |mode| {
+        var ime: FakeIme = .{};
+        var rig = try initPreedit(&ime, mode, true);
+        defer deinitPreedit(&rig, &ime);
+        textOn(&rig, .{ .x = 10, .y = 20, .width = 2, .height = 16 });
+        try std.testing.expect(ime.attached());
+        const comp = ime.compositionForm().?;
+        try std.testing.expectEqual(@as(i32, 10), comp.ptCurrentPos.x);
+        try std.testing.expectEqual(@as(i32, 20), comp.ptCurrentPos.y);
+        const cand = ime.candidateForm().?;
+        try std.testing.expectEqual(win32.RECT{ .left = 10, .top = 20, .right = 12, .bottom = 36 }, cand.rcArea);
+        try std.testing.expectEqual(@as(i32, 36), cand.ptCurrentPos.y);
+        rig.child.setTextInput(false, .{});
+        rig.drain();
+        try std.testing.expect(!ime.attached());
+        try std.testing.expect(!ime.compose("に", 3, null));
+    }
+}
+
+test "preedit: the IME's composition window is suppressed with the option, and shown without it" {
+    for ([_]bool{ true, false }) |preedit| {
+        var ime: FakeIme = .{};
+        var rig = try initPreedit(&ime, .sent, preedit);
+        defer deinitPreedit(&rig, &ime);
+        rig.send(WM_IME_SETCONTEXT, 1, @bitCast(@as(usize, input.gcs.isc_showuicompositionwindow | 0xF)));
+        try std.testing.expectEqual(!preedit, ime.compositionWindowShown());
+    }
+}
+
+test "preedit: a composition longer than the window reads is clipped" {
+    for (result_modes) |mode| {
+        var ime: FakeIme = .{};
+        var rig = try initPreedit(&ime, mode, true);
+        defer deinitPreedit(&rig, &ime);
+        textOn(&rig, .{});
+        const n = win32.Composition.max_units + 44;
+        const long: [3 * n]u8 = comptime blk: {
+            var b: [3 * n]u8 = undefined;
+            for (0..n) |i| b[3 * i ..][0..3].* = "あ".*;
+            break :blk b;
+        };
+        try std.testing.expect(ime.compose(&long, long.len, null));
+        const p = try popPreedit(&rig);
+        try std.testing.expect(p.text().len <= input.max_preedit_bytes);
+        try std.testing.expect(p.text().len >= input.max_preedit_bytes - 3);
+        try std.testing.expect(std.mem.startsWith(u8, &long, p.text()));
+    }
+}
+
+test "preedit: with the option off (the default) composition messages produce nothing, and a commit is text" {
+    for (result_modes) |mode| {
+        var ime: FakeIme = .{};
+        var rig = try initPreedit(&ime, mode, false);
+        defer deinitPreedit(&rig, &ime);
+        textOn(&rig, .{});
+        try std.testing.expect(ime.compose("に", 3, null));
+        rig.send(WM_IME_ENDCOMPOSITION, 0, 0);
+        try rig.expectEmpty();
+        try std.testing.expect(ime.commit("日", null));
+        _ = rig.host.pump();
+        try std.testing.expectEqual(@as(u21, 0x65E5), try rig.popText());
+        try rig.expectEmpty();
+    }
+}
+
+test "preedit: driving the fake from another thread delivers the same events" {
+    for (result_modes) |mode| {
+        var ime: FakeIme = .{};
+        var rig = try initPreedit(&ime, mode, true);
+        defer deinitPreedit(&rig, &ime);
+        textOn(&rig, .{});
+        const Driver = struct {
+            fn run(f: *FakeIme, done: *std.atomic.Value(bool)) void {
+                _ = f.compose("に", 3, null);
+                _ = f.commit("日", "ほ");
+                done.store(true, .release);
+            }
+        };
+        var done: std.atomic.Value(bool) = .init(false);
+        const t = try std.Thread.spawn(.{}, Driver.run, .{ &ime, &done });
+        // Messages sent from another thread are handled while this one pumps.
+        while (!done.load(.acquire)) {
+            _ = rig.host.pump();
+            std.Thread.yield() catch {};
+        }
+        t.join();
+        _ = rig.host.pump();
+        try std.testing.expectEqualStrings("に", (try popPreedit(&rig)).text());
+        try std.testing.expect((try popPreedit(&rig)).isEmpty());
+        try std.testing.expectEqual(@as(u21, 0x65E5), try rig.popText());
+        try std.testing.expectEqualStrings("ほ", (try popPreedit(&rig)).text());
+        try rig.expectEmpty();
+    }
 }
 
 test "preedit: the option needs keyboard" {
@@ -1048,6 +1147,157 @@ test "preedit: the option needs keyboard" {
     const child = try win32.ChildWindow.create(alloc, host.hwnd, .{ .width = 200, .height = 120, .preedit = true });
     defer child.destroy();
     try std.testing.expect(!child.preedit);
+}
+
+// ---------------------------------------------------------------- cancelling the composition
+
+/// A preedit rig whose child believes it has the keyboard focus (the test windows are hidden, so Windows grants none).
+fn initFocused(ime: *FakeIme, mode: FakeIme.ResultMode, preedit: bool) !Rig {
+    var rig = try initPreedit(ime, mode, preedit);
+    rig.send(WM_SETFOCUS, 0, 0);
+    rig.drain();
+    return rig;
+}
+
+test "cancel: cancelComposition mid-composition cancels the IME once, keeps it attached, and gives one empty preedit and no text" {
+    for (result_modes) |mode| {
+        var ime: FakeIme = .{};
+        var rig = try initFocused(&ime, mode, true);
+        defer deinitPreedit(&rig, &ime);
+        textOn(&rig, .{});
+        try std.testing.expect(ime.compose("한", 3, null));
+        _ = try popPreedit(&rig);
+        rig.child.cancelComposition();
+        _ = rig.host.pump();
+        try std.testing.expectEqual(@as(u32, 1), ime.cancels());
+        try std.testing.expect(ime.attached());
+        try std.testing.expect(!ime.composing());
+        try std.testing.expect((try popPreedit(&rig)).isEmpty());
+        try rig.expectEmpty();
+        try std.testing.expectEqual(@as(u32, 0), ime.charsDelivered());
+        // Text input is still on: the next composition is delivered.
+        try std.testing.expect(ime.compose("に", 3, null));
+        try std.testing.expectEqualStrings("に", (try popPreedit(&rig)).text());
+    }
+}
+
+test "cancel: setTextInput(false) cancels the composition before it detaches the IME" {
+    for (result_modes) |mode| {
+        var ime: FakeIme = .{};
+        var rig = try initFocused(&ime, mode, true);
+        defer deinitPreedit(&rig, &ime);
+        textOn(&rig, .{});
+        try std.testing.expect(ime.compose("한", 3, null));
+        _ = try popPreedit(&rig);
+        rig.child.setTextInput(false, .{});
+        _ = rig.host.pump();
+        // A cancel after the detach would find no context to notify.
+        try std.testing.expectEqual(@as(u32, 1), ime.cancels());
+        try std.testing.expect(!ime.attached());
+        try std.testing.expect((try popPreedit(&rig)).isEmpty());
+        try rig.expectEmpty();
+    }
+}
+
+test "cancel: focus loss mid-composition on a preedit window commits the last preedit, cancels the IME, then releases keys" {
+    for (result_modes) |mode| {
+        var ime: FakeIme = .{};
+        var rig = try initFocused(&ime, mode, true);
+        defer deinitPreedit(&rig, &ime);
+        textOn(&rig, .{});
+        rig.send(WM_KEYDOWN, 0x10, keyLParam(0x2A, false, false, false)); // left Shift, held when the focus goes
+        _ = try rig.popKey();
+        try std.testing.expect(ime.compose("한", 3, null));
+        _ = try popPreedit(&rig);
+        rig.send(WM_KILLFOCUS, 0, 0);
+        _ = rig.host.pump();
+        try std.testing.expect((try popPreedit(&rig)).isEmpty());
+        try std.testing.expectEqual(@as(u21, 0xD55C), try rig.popText());
+        const up = try rig.popKey();
+        try std.testing.expect(up.phase == .up and up.key == .shift_left);
+        try std.testing.expect(!(try rig.popFocus()));
+        try rig.expectEmpty();
+        try std.testing.expectEqual(@as(u32, 1), ime.cancels());
+        try std.testing.expectEqual(@as(u32, 0), ime.charsDelivered()); // no WM_CHAR result: the IME did not commit it again
+    }
+}
+
+test "cancel: focus loss leaves the composition to the IME without the preedit option, and cancels nothing with none showing" {
+    for (result_modes) |mode| {
+        {
+            var ime: FakeIme = .{};
+            var rig = try initFocused(&ime, mode, false);
+            defer deinitPreedit(&rig, &ime);
+            textOn(&rig, .{});
+            try std.testing.expect(ime.compose("한", 3, null));
+            rig.send(WM_KILLFOCUS, 0, 0);
+            try std.testing.expect(!(try rig.popFocus()));
+            try rig.expectEmpty();
+            try std.testing.expectEqual(@as(u32, 0), ime.cancels());
+        }
+        {
+            var ime: FakeIme = .{};
+            var rig = try initFocused(&ime, mode, true);
+            defer deinitPreedit(&rig, &ime);
+            textOn(&rig, .{});
+            rig.send(WM_KILLFOCUS, 0, 0);
+            try std.testing.expect(!(try rig.popFocus()));
+            try rig.expectEmpty();
+            try std.testing.expectEqual(@as(u32, 0), ime.cancels());
+        }
+    }
+}
+
+test "cancel: from another thread it is applied through the posted message, and two calls before a pump cancel once" {
+    var ime: FakeIme = .{};
+    var rig = try initFocused(&ime, .sent, true);
+    defer deinitPreedit(&rig, &ime);
+    textOn(&rig, .{});
+    try std.testing.expect(ime.compose("한", 3, null));
+    _ = try popPreedit(&rig);
+    const Canceller = struct {
+        fn run(c: *win32.ChildWindow) void {
+            c.cancelComposition();
+            c.cancelComposition();
+        }
+    };
+    const t = try std.Thread.spawn(.{}, Canceller.run, .{rig.child});
+    t.join();
+    try std.testing.expectEqual(@as(u32, 0), ime.cancels()); // nothing until the window thread pumps
+    _ = rig.host.pump();
+    try std.testing.expectEqual(@as(u32, 1), ime.cancels());
+    try std.testing.expect((try popPreedit(&rig)).isEmpty());
+    try rig.expectEmpty();
+}
+
+test "cancel: nothing without keyboard, with text input off, or without the focus" {
+    {
+        var rig = try Rig.initOpts(false);
+        defer rig.deinit();
+        rig.child.cancelComposition();
+        _ = rig.host.pump();
+        try rig.expectEmpty();
+    }
+    {
+        var ime: FakeIme = .{};
+        var rig = try initFocused(&ime, .sent, true);
+        defer deinitPreedit(&rig, &ime);
+        rig.child.cancelComposition();
+        _ = rig.host.pump();
+        try std.testing.expectEqual(@as(u32, 0), ime.cancels());
+        // Turned on later, the cancel made while it was off is not applied.
+        textOn(&rig, .{});
+        try std.testing.expectEqual(@as(u32, 0), ime.cancels());
+    }
+    {
+        var ime: FakeIme = .{};
+        var rig = try initPreedit(&ime, .sent, true); // never focused
+        defer deinitPreedit(&rig, &ime);
+        textOn(&rig, .{});
+        rig.child.cancelComposition();
+        _ = rig.host.pump();
+        try std.testing.expectEqual(@as(u32, 0), ime.cancels());
+    }
 }
 
 const WM_CLOSE = 0x0010;

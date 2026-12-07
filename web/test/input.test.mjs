@@ -149,13 +149,20 @@ function fakeDom() {
 		insertAdjacentElement() {}, getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 100 }),
 		focus() { doc.activeElement = canvas; },
 	};
-	// Browsers fire `input` (isComposing) after the textarea changed, then `compositionend`.
+	// Browsers fire `compositionstart` once, then `input` (isComposing) after each change, then `compositionend`.
+	let open = false;
 	const compose = (value, selStart, selEnd) => {
+		if (!open) handlers.compositionstart({});
+		open = true;
 		ta.value = value; ta.selectionStart = selStart; ta.selectionEnd = selEnd;
 		handlers.input({ isComposing: true });
 	};
-	const end = (finalValue) => { ta.value = finalValue; handlers.compositionend({}); };
-	return { canvas, ta, compose, end };
+	const end = (finalValue) => { open = false; ta.value = finalValue; handlers.compositionend({}); };
+	// Plain typing: the textarea gains `text` and fires a non-composing `input`.
+	const type = (text) => { ta.value += text; handlers.input({ isComposing: false }); };
+	// Chromium ends a composition silently when the page sets the value: no `compositionend` follows.
+	const dropComposition = () => { open = false; };
+	return { canvas, doc, ta, compose, end, type, dropComposition };
 }
 
 test('makeTextInput with the preedit opt-in: updates, then an empty preedit before the commit', () => {
@@ -203,6 +210,64 @@ test('makeTextInput without the opt-in: composition delivers nothing but the com
 	compose('に', 1, 1);
 	end('日');
 	assert.deepEqual(log, [0x65e5]);
+});
+
+test('makeTextInput cancel: mid-composition one empty preedit and no text; text input, focus and typing go on', () => {
+	const { canvas, doc, ta, compose, end, type, dropComposition } = fakeDom();
+	const log = [];
+	const t = makeTextInput(canvas, (cp) => log.push(['text', cp]), (s) => log.push(['preedit', s]));
+	t.set(true, { x: 0, y: 0, width: 2, height: 10 });
+	compose('に', 1, 1);
+	t.cancel();
+	assert.deepEqual(log, [['preedit', 'に'], ['preedit', '']]);
+	assert.equal(ta.value, '');
+	assert.equal(t.isOn(), true);
+	assert.equal(doc.activeElement, ta);
+	dropComposition(); // as Chromium does: no compositionend for it
+	type('x');
+	compose('ね', 1, 1);
+	end('ね');
+	assert.deepEqual(log.slice(2), [['text', 0x78], ['preedit', 'ね'], ['preedit', ''], ['text', 0x306d]]);
+});
+
+test('makeTextInput cancel: a compositionend that still comes for the cancelled composition is swallowed', () => {
+	const { canvas, compose, end } = fakeDom();
+	const log = [];
+	const t = makeTextInput(canvas, (cp) => log.push(['text', cp]), (s) => log.push(['preedit', s]));
+	t.set(true, { x: 0, y: 0, width: 2, height: 10 });
+	compose('に', 1, 1);
+	t.cancel();
+	compose('に', 1, 1); // the browser's last word on it, before it ends
+	end('に');
+	assert.deepEqual(log, [['preedit', 'に'], ['preedit', '']]);
+	// The next composition is delivered.
+	compose('ね', 1, 1);
+	end('ね');
+	assert.deepEqual(log.slice(2), [['preedit', 'ね'], ['preedit', ''], ['text', 0x306d]]);
+});
+
+test('makeTextInput cancel: nothing with text input off or no composition, and no preedit without the opt-in', () => {
+	{
+		const { canvas, ta } = fakeDom();
+		const log = [];
+		const t = makeTextInput(canvas, (cp) => log.push(cp), (s) => log.push(s));
+		ta.value = 'z';
+		t.cancel(); // off
+		assert.deepEqual(log, []);
+		t.set(true, { x: 0, y: 0, width: 2, height: 10 });
+		t.cancel(); // on, nothing composing
+		assert.deepEqual(log, []);
+	}
+	{
+		const { canvas, compose, end } = fakeDom();
+		const log = [];
+		const t = makeTextInput(canvas, (cp) => log.push(cp));
+		t.set(true, { x: 0, y: 0, width: 2, height: 10 });
+		compose('に', 1, 1);
+		t.cancel();
+		end('に');
+		assert.deepEqual(log, []);
+	}
 });
 
 test('wheelFromDom: line and page modes are whole notches, pixel mode is smooth; the Win32 sign (dy negated)', () => {

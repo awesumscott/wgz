@@ -206,6 +206,23 @@ async function run(browser, base) {
 		pre = logs.slice(m).filter((l) => /^(preedit|text)/.test(l));
 		check('cancelled composition: preedit then an empty preedit, no text', pre.length >= 2 && pre[0].startsWith('preedit "ね"') && pre[pre.length - 1] === 'preedit ""' && !pre.some((l) => l.startsWith('text')), pre);
 
+		// web.cancelComposition() (F2 in the demo) mid-composition: one empty preedit and no text, and typing goes on.
+		m = mark();
+		await cdp.send('Input.imeSetComposition', { text: 'ぬ', selectionStart: 1, selectionEnd: 1 });
+		await sleep(100);
+		await page.keyboard.press('F2');
+		await waitLog(m, /^cancel composition/);
+		await sleep(150);
+		pre = logs.slice(m).filter((l) => /^(preedit|text)/.test(l));
+		check('cancelComposition: the preedit, then one empty preedit, no text', pre.length === 2 && pre[0].startsWith('preedit "ぬ"') && pre[1] === 'preedit ""', pre);
+		m = mark();
+		await cdp.send('Input.insertText', { text: 'x' });
+		await cdp.send('Input.imeSetComposition', { text: 'ぬ', selectionStart: 1, selectionEnd: 1 });
+		await cdp.send('Input.insertText', { text: 'ぬ' });
+		await sleep(150);
+		texts = since(m).filter((l) => l.startsWith('text'));
+		check('after cancelComposition typing and composing go on', JSON.stringify(texts) === JSON.stringify(['text U+0078', 'text U+306C']), logs.slice(m));
+
 		// Held key released on focus loss, before the focus event; stop() restores tabindex/outline.
 		await page.evaluate(() => document.activeElement.blur());
 		await page.mouse.click(300, 200);

@@ -89,6 +89,7 @@ No xkbcommon: X11 does not need it, and Wayland needs only a reader for one regu
     - The window opens only when a composition can exist: a `preedit` is showing, a key is unanswered, or the window has no preedit capability and cannot tell. Otherwise text the daemon commits unasked (an on-screen keyboard) right after a cancel would vanish.
     - Not used: ibus's `ClientCommitPreedit` property. It stops the daemon's own commit but not the engine's, and it changes the preedit signal to `UpdatePreeditTextWithMode`.
     - Unanswered keys keep their place: one the daemon then leaves alone still types through the keymap.
+    - As built: a key press offered while dropping first reads what the daemon already sent, still dropping it (it predates the key); and a preedit window drops the daemon's commits while it has no focus, since it committed the composition itself on focus loss.
 - **Wayland: `text-input-v3`** (GNOME, KDE, wlroots): `enable`, `set_cursor_rectangle`, `commit_string`. The protocol leaves preedit to the client, so `preedit_string` arrives as `InputEvent.preedit` (ruling 3; `Preedit`, `ChildOptions.preedit`, done on Win32 and the web) for the consumer to draw. text-input-v3 has no compositor-drawn fallback, so a Wayland window always delivers `preedit`, whatever the option says (ruling 5). A compositor without it (Weston, WSLg) gets the keymap path alone.
 
 ### Pointer

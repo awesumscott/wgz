@@ -29,6 +29,9 @@ pub const setEnv = xvfb.setEnv;
 /// Puts an environment variable back to what it was (empty when it was unset).
 pub const restoreEnv = xvfb.restoreEnv;
 
+/// A fake fcitx5 or ibus daemon for driving a window's IME (`ime_fake.zig`), and `Env`, which points a window at it.
+pub const ime = @import("ime_fake.zig");
+
 const no_auth = "/nonexistent/Xauthority";
 
 /// A server and a connection to it.

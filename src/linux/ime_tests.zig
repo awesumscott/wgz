@@ -1,47 +1,14 @@
-//! Tests of the D-Bus client and of the IME logic (`dbus.zig`, `ime.zig`) against the fake daemon (`ime_fake.zig`), without a window.
+//! Tests of the D-Bus client and of the IME logic (`dbus.zig`, `ime.zig`) against the fake daemon (`testing.ime`, which is `ime_fake.zig`), without a window.
 const std = @import("std");
 const input = @import("wgz_input");
 const dbus = @import("dbus.zig");
 const ime = @import("ime.zig");
-const fake = @import("ime_fake.zig");
+const fake = @import("testing.zig").ime;
 const xvfb = @import("xvfb.zig");
 const linux = std.os.linux;
 const T = std.testing;
 
-/// Points the IME environment at the test's own fake daemons, and puts it back: nothing here may reach a real session bus, a real
-/// ibus or the user's address file. Unset values are empty, which wgz reads as unset.
-pub const EnvGuard = struct {
-    const names = [_][*:0]const u8{ "DBUS_SESSION_BUS_ADDRESS", "IBUS_ADDRESS", "XDG_CONFIG_HOME" };
-    saved: [names.len]?[:0]u8,
-
-    /// Saves the environment and sets it to name no daemon at all.
-    pub fn isolate() !EnvGuard {
-        var g: EnvGuard = .{ .saved = @splat(null) };
-        for (names, 0..) |n, i| {
-            if (std.c.getenv(n)) |v| g.saved[i] = try T.allocator.dupeSentinel(u8, std.mem.span(v), 0);
-        }
-        xvfb.setEnv("DBUS_SESSION_BUS_ADDRESS", "");
-        xvfb.setEnv("IBUS_ADDRESS", "");
-        xvfb.setEnv("XDG_CONFIG_HOME", "/nonexistent/wgz-ime-test");
-        return g;
-    }
-
-    /// Makes `f` the session bus (fcitx5) or ibus's bus.
-    pub fn use(_: *EnvGuard, f: *fake.Fake) void {
-        var buf: [128:0]u8 = undefined;
-        const a = f.address(&buf);
-        buf[a.len] = 0;
-        xvfb.setEnv(if (f.opts.flavor == .fcitx) "DBUS_SESSION_BUS_ADDRESS" else "IBUS_ADDRESS", &buf);
-    }
-
-    /// Restores the environment.
-    pub fn restore(self: *EnvGuard) void {
-        for (names, 0..) |n, i| {
-            xvfb.restoreEnv(n, self.saved[i]);
-            if (self.saved[i]) |s| T.allocator.free(s);
-        }
-    }
-};
+const Env = fake.Env;
 
 /// Sleeps `ms` milliseconds.
 pub fn sleepMs(ms: u32) void {
@@ -489,7 +456,7 @@ pub fn waitCount(f: *fake.Fake, comptime tag: std.meta.Tag(fake.Record), n: usiz
 
 const want_focus: ime.Want = .{ .focus = true, .caret_gen = 1, .caret = .{ .x = 10, .y = 20, .width = 2, .height = 18 } };
 
-fn startFake(env: *EnvGuard, flavor: ime.Flavor) !*fake.Fake {
+fn startFake(env: *Env, flavor: ime.Flavor) !*fake.Fake {
     const f = try fake.Fake.start(T.allocator, .{ .flavor = flavor });
     env.use(f);
     return f;
@@ -497,7 +464,7 @@ fn startFake(env: *EnvGuard, flavor: ime.Flavor) !*fake.Fake {
 
 test "ime: a handled key commits its text, an unhandled key types through the keymap, in key order whatever the delays" {
     for ([_]ime.Flavor{ .fcitx, .ibus }) |flavor| {
-        var env = try EnvGuard.isolate();
+        var env = try Env.isolate(T.allocator);
         defer env.restore();
         const f = try startFake(&env, flavor);
         defer f.stop();
@@ -542,7 +509,7 @@ test "ime: a handled key commits its text, an unhandled key types through the ke
 
 test "ime: the caret goes again when it moves, or the window does, and focus out and in go with the focus" {
     for ([_]ime.Flavor{ .fcitx, .ibus }) |flavor| {
-        var env = try EnvGuard.isolate();
+        var env = try Env.isolate(T.allocator);
         defer env.restore();
         const f = try startFake(&env, flavor);
         defer f.stop();
@@ -593,7 +560,7 @@ test "ime: the caret goes again when it moves, or the window does, and focus out
 }
 
 test "ime: a daemon that does not answer is dropped after the timeout, its keys type through the keymap, and typing goes on" {
-    var env = try EnvGuard.isolate();
+    var env = try Env.isolate(T.allocator);
     defer env.restore();
     const f = try startFake(&env, .fcitx);
     defer f.stop();
@@ -620,7 +587,7 @@ test "ime: a daemon that does not answer is dropped after the timeout, its keys 
 }
 
 test "ime: more unanswered keys than the queue holds drop the daemon, and no key is lost or reordered" {
-    var env = try EnvGuard.isolate();
+    var env = try Env.isolate(T.allocator);
     defer env.restore();
     const f = try startFake(&env, .ibus);
     defer f.stop();
@@ -637,7 +604,7 @@ test "ime: more unanswered keys than the queue holds drop the daemon, and no key
 }
 
 test "ime: an error from the daemon is an unhandled key" {
-    var env = try EnvGuard.isolate();
+    var env = try Env.isolate(T.allocator);
     defer env.restore();
     const f = try startFake(&env, .fcitx);
     defer f.stop();
@@ -654,7 +621,7 @@ test "ime: an error from the daemon is an unhandled key" {
 
 test "ime: the composition is reported only when asked for, whole, and cleared before a commit; the capability says which" {
     for ([_]ime.Flavor{ .fcitx, .ibus }) |flavor| for ([_]bool{ true, false }) |preedit| {
-        var env = try EnvGuard.isolate();
+        var env = try Env.isolate(T.allocator);
         defer env.restore();
         const f = try startFake(&env, flavor);
         defer f.stop();
@@ -689,9 +656,9 @@ test "ime: the composition is reported only when asked for, whole, and cleared b
     };
 }
 
-test "ime: losing focus clears a composition in progress, and one the daemon clears is an empty one" {
+test "ime: losing focus commits the composition showing, and one the daemon clears is an empty one" {
     for ([_]ime.Flavor{ .fcitx, .ibus }) |flavor| {
-        var env = try EnvGuard.isolate();
+        var env = try Env.isolate(T.allocator);
         defer env.restore();
         const f = try startFake(&env, flavor);
         defer f.stop();
@@ -704,23 +671,72 @@ test "ime: losing focus clears a composition in progress, and one the daemon cle
         try f.emitPreedit("ab", 1);
         try pumpUntil(&im, &ctx, 1);
         try T.expectEqual(input.PreeditRange{ .start = 1, .end = 1 }, ctx.ev.items[0].preedit.cursor.?);
+        // The window lost the focus with text input on: the composition is cleared and kept as text.
         im.sync(&ctx, .{ .focus = false, .caret_gen = 1, .caret = .{} });
-        try T.expectEqual(@as(usize, 2), ctx.ev.items.len);
+        try T.expectEqual(@as(usize, 4), ctx.ev.items.len);
         try T.expect(ctx.ev.items[1].preedit.isEmpty());
+        try T.expectEqual(@as(u21, 'a'), ctx.ev.items[2].text);
+        try T.expectEqual(@as(u21, 'b'), ctx.ev.items[3].text);
         im.sync(&ctx, .{ .focus = false, .caret_gen = 1, .caret = .{} });
-        try T.expectEqual(@as(usize, 2), ctx.ev.items.len); // once
+        try T.expectEqual(@as(usize, 4), ctx.ev.items.len); // once
+        try waitCount(f, .focus_out, 1);
 
         im.sync(&ctx, want_focus);
+        sleepMs(ime.cancel_discard_ms + 10); // past the reset's discard window
         try f.emitPreedit("c", 0);
-        try pumpUntil(&im, &ctx, 3);
+        try pumpUntil(&im, &ctx, 5);
         try f.emitPreedit("", -1);
-        try pumpUntil(&im, &ctx, 4);
-        try T.expect(ctx.ev.items[3].preedit.isEmpty());
+        try pumpUntil(&im, &ctx, 6);
+        try T.expect(ctx.ev.items[5].preedit.isEmpty());
+    }
+}
+
+test "ime: the fake's preedit caret is a byte offset for both flavours, in emitPreedit and in an answer" {
+    for ([_]ime.Flavor{ .fcitx, .ibus }) |flavor| {
+        var env = try Env.isolate(T.allocator);
+        defer env.restore();
+        const f = try startFake(&env, flavor);
+        defer f.stop();
+        try f.answer(&.{.{ .handled = true, .preedit = "にほん", .cursor = 6 }});
+        var im: ime.Ime = .{ .alloc = T.allocator, .want_preedit = true };
+        defer im.deinit();
+        var ctx: Ctx = .{};
+        defer ctx.deinit();
+        im.sync(&ctx, want_focus);
+        try f.emitPreedit("にほん", 3);
+        try pumpUntil(&im, &ctx, 1);
+        try T.expectEqualStrings("にほん", ctx.ev.items[0].preedit.text());
+        try T.expectEqual(input.PreeditRange{ .start = 3, .end = 3 }, ctx.ev.items[0].preedit.cursor.?);
+        try T.expect(im.offerKey(&ctx, 'n', 38, 0, true, 0));
+        try pumpUntil(&im, &ctx, 2);
+        try T.expectEqual(input.PreeditRange{ .start = 6, .end = 6 }, ctx.ev.items[1].preedit.cursor.?);
+    }
+}
+
+test "ime: a child process started with the fake's address in its environment reaches the fake" {
+    for ([_]ime.Flavor{ .fcitx, .ibus }) |flavor| {
+        var env = try Env.isolate(T.allocator);
+        defer env.restore();
+        const f = try startFake(&env, flavor);
+        defer f.stop();
+        const child = linux.fork();
+        try T.expectEqual(.SUCCESS, linux.errno(child));
+        if (child == 0) {
+            // The child finds the daemon the way a window does, from the environment it inherited.
+            var im: ime.Ime = .{ .alloc = std.heap.page_allocator, .want_preedit = true };
+            var ctx: Ctx = .{};
+            im.sync(&ctx, want_focus);
+            linux.exit_group(if (im.client != null) 0 else 1);
+        }
+        var status: i32 = 0;
+        _ = linux.waitpid(@intCast(child), &status, 0);
+        try T.expectEqual(@as(i32, 0), status);
+        try waitCount(f, .create, 1);
     }
 }
 
 test "ime: a daemon that goes away is dropped at the next key, and what was waiting types through the keymap" {
-    var env = try EnvGuard.isolate();
+    var env = try Env.isolate(T.allocator);
     defer env.restore();
     const f = try startFake(&env, .ibus);
     var im: ime.Ime = .{ .alloc = T.allocator };
@@ -747,7 +763,7 @@ test "ime: a daemon that goes away is dropped at the next key, and what was wait
 }
 
 test "ime: a commit with bytes that are not UTF-8 types the rest" {
-    var env = try EnvGuard.isolate();
+    var env = try Env.isolate(T.allocator);
     defer env.restore();
     const f = try startFake(&env, .fcitx);
     defer f.stop();
@@ -766,7 +782,7 @@ test "ime: a commit with bytes that are not UTF-8 types the rest" {
 }
 
 test "ime: a daemon that cannot make a context is skipped like one that is not there" {
-    var env = try EnvGuard.isolate();
+    var env = try Env.isolate(T.allocator);
     defer env.restore();
     const fcitx = try fake.Fake.start(T.allocator, .{ .flavor = .fcitx, .fail_create = true });
     defer fcitx.stop();
@@ -785,7 +801,7 @@ test "ime: a daemon that cannot make a context is skipped like one that is not t
 }
 
 test "ime: no daemon means no connection and the keymap path alone" {
-    var env = try EnvGuard.isolate();
+    var env = try Env.isolate(T.allocator);
     defer env.restore();
     var im: ime.Ime = .{ .alloc = T.allocator };
     defer im.deinit();
@@ -799,7 +815,7 @@ test "ime: no daemon means no connection and the keymap path alone" {
 }
 
 test "ime: fcitx5 is tried first and ibus second, and a dead address is skipped" {
-    var env = try EnvGuard.isolate();
+    var env = try Env.isolate(T.allocator);
     defer env.restore();
     const fcitx = try fake.Fake.start(T.allocator, .{ .flavor = .fcitx });
     defer fcitx.stop();
@@ -826,7 +842,7 @@ test "ime: fcitx5 is tried first and ibus second, and a dead address is skipped"
 }
 
 test "ime: discovery and setup share one budget, so a fcitx5 that hangs leaves ibus the rest of it" {
-    var env = try EnvGuard.isolate();
+    var env = try Env.isolate(T.allocator);
     defer env.restore();
     const fcitx = try fake.Fake.start(T.allocator, .{ .flavor = .fcitx, .silent = true });
     defer fcitx.stop();
@@ -847,7 +863,7 @@ test "ime: discovery and setup share one budget, so a fcitx5 that hangs leaves i
 }
 
 test "ime: when every daemon hangs, setup as a whole still ends within the one budget" {
-    var env = try EnvGuard.isolate();
+    var env = try Env.isolate(T.allocator);
     defer env.restore();
     const fcitx = try fake.Fake.start(T.allocator, .{ .flavor = .fcitx, .silent = true });
     defer fcitx.stop();

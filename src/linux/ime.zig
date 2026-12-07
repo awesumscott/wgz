@@ -20,6 +20,10 @@ pub const retry_ms = 5000;
 /// Keys the daemon may hold unanswered; one more drops it.
 pub const max_pending = 32;
 
+/// How long after a `Reset` the daemon's commits and composition updates are dropped, unless a key is offered first: ibus may
+/// commit the composition it is resetting, and an engine may commit in its own reset (Chromium's figure for the same rule).
+pub const cancel_discard_ms = 100;
+
 /// Which daemon a client speaks to.
 pub const Flavor = enum { fcitx, ibus };
 
@@ -238,6 +242,11 @@ pub const Client = struct {
         _ = try self.callIc(if (in) "FocusIn" else "FocusOut", "", "", dbus.nowMs() + timeout_ms);
     }
 
+    /// Asks the daemon to drop the composition in progress (`Reset`).
+    pub fn reset(self: *Client) dbus.Error!void {
+        _ = try self.callIc("Reset", "", "", dbus.nowMs() + timeout_ms);
+    }
+
     /// Tells the daemon where the caret is, a rectangle in root coordinates.
     pub fn cursorRect(self: *Client, x: i32, y: i32, w: i32, h: i32) dbus.Error!void {
         var buf: [16]u8 = undefined;
@@ -344,6 +353,10 @@ fn ibusText(r: *dbus.Reader) dbus.Error![]const u8 {
 pub const Want = struct {
     /// Text input is on and the window has the focus.
     focus: bool,
+    /// Text input is on: when `focus` is false, it says whether the window lost the focus (on) or text input went off.
+    text_on: bool = true,
+    /// Changes with each `cancelComposition()` call; a change seen while `focus` holds cancels the composition.
+    cancel_gen: u32 = 0,
     /// Changes whenever `caret` was set, so the same rectangle set again is still noticed after the window moved.
     caret_gen: u32,
     /// The caret in physical pixels from the window's origin.
@@ -373,6 +386,13 @@ pub const Ime = struct {
     /// The window may have moved, so the caret's place on the root must be looked up again.
     origin_stale: bool = true,
     preedit_showing: bool = false,
+    /// The last composition delivered, which focus loss commits on a preedit window.
+    last_preedit: input.Preedit = .{},
+    /// The `Want.cancel_gen` last seen.
+    cancel_seen: u32 = 0,
+    /// After a `Reset`, the daemon's commits and composition updates are dropped until this time (`dbus.nowMs()`), or until a
+    /// key is offered; 0 when not dropping.
+    discard_until: u64 = 0,
     retry_at: u64 = 0,
     pending: [max_pending]Pending = undefined,
     head: usize = 0,
@@ -396,14 +416,24 @@ pub const Ime = struct {
         self.origin_stale = true;
     }
 
+    /// Whether the daemon's commits and composition updates are being dropped after a `Reset`.
+    pub fn discarding(self: *const Ime) bool {
+        return self.discard_until != 0 and dbus.nowMs() < self.discard_until;
+    }
+
     /// Brings the daemon in line with `want`: connects when focus is wanted, sends focus in and out, and the caret rectangle
-    /// when it changed.
+    /// when it changed, and cancels the composition when `want.cancel_gen` moved. Ending the focus resets the composition
+    /// first, discarding it, when text input went off; when the window lost the focus, a preedit window commits the
+    /// composition it showed (an empty `preedit`, then its text) and then resets the daemon's, and a window without preedit
+    /// leaves it to the daemon.
     pub fn sync(self: *Ime, ctx: anytype, want: Want) void {
+        const cancel = want.cancel_gen != self.cancel_seen;
+        self.cancel_seen = want.cancel_gen; // a cancel made while there is no focus is nothing, then or later
         if (!want.focus) {
             if (self.focused) {
                 self.focused = false;
                 self.caret_sent = null;
-                if (self.client) |c| c.focus(false) catch self.drop(ctx);
+                if (self.client) |c| self.endFocus(ctx, c, want.text_on);
             }
             self.clearPreedit(ctx);
             return;
@@ -433,6 +463,29 @@ pub const Ime = struct {
                 self.caret_sent = rect;
             }
         }
+        if (cancel) self.reset(ctx, c) catch return self.drop(ctx);
+    }
+
+    /// The focus the daemon knows of ends: text input went off (`text_on` false), or the window lost the focus.
+    fn endFocus(self: *Ime, ctx: anytype, c: *Client, text_on: bool) void {
+        if (!text_on) {
+            self.reset(ctx, c) catch return self.drop(ctx);
+        } else if (self.want_preedit and self.preedit_showing) {
+            const p = self.last_preedit;
+            self.clearPreedit(ctx);
+            self.typeUtf8(ctx, p.text());
+            self.reset(ctx, c) catch return self.drop(ctx);
+        }
+        c.focus(false) catch self.drop(ctx);
+    }
+
+    /// Resets the daemon's composition and clears the one showing, dropping what the daemon says about it for a while when a
+    /// composition can exist: one is showing, a key is unanswered, or the window has no preedit capability and cannot tell.
+    /// Otherwise nothing is dropped, so text committed unasked (an on-screen keyboard) is not lost.
+    fn reset(self: *Ime, ctx: anytype, c: *Client) dbus.Error!void {
+        try c.reset();
+        if (self.preedit_showing or self.len > 0 or !self.want_preedit) self.discard_until = dbus.nowMs() + cancel_discard_ms;
+        self.clearPreedit(ctx);
     }
 
     fn connect(self: *Ime) void {
@@ -456,6 +509,11 @@ pub const Ime = struct {
     /// waits for the answer, and `imeKeyText` types it if the daemon did not take it. False when there is no daemon, and the
     /// window types the key through the keymap at once.
     pub fn offerKey(self: *Ime, ctx: anytype, keyval: u32, keycode: u8, state: u16, press: bool, time: u32) bool {
+        if (press and self.discard_until != 0) {
+            // What the daemon sent before this key is about the composition that was reset: read it while still dropping.
+            self.service(ctx);
+            self.discard_until = 0;
+        }
         const c = self.client orelse return false;
         if (!self.focused) return false;
         if (press and self.len == max_pending) {
@@ -478,10 +536,13 @@ pub const Ime = struct {
         const c = self.client orelse return;
         c.conn.readAvailable() catch return self.drop(ctx);
         while (c.nextEvent() catch return self.drop(ctx)) |ev| switch (ev) {
-            .commit => |s| self.commit(ctx, s),
-            .preedit => |p| if (self.want_preedit and self.focused) {
-                ctx.imePreedit(input.Preedit.fromUtf8(p.text, if (p.cursor) |k| .{ .start = @intCast(@min(k, std.math.maxInt(u16))), .end = @intCast(@min(k, std.math.maxInt(u16))) } else null));
+            // A preedit window commits its own composition when it loses the focus, so the daemon's later commit is dropped.
+            .commit => |s| if (!self.discarding() and (self.focused or !self.want_preedit)) self.commit(ctx, s),
+            .preedit => |p| if (self.want_preedit and self.focused and !self.discarding()) {
+                const pre = input.Preedit.fromUtf8(p.text, if (p.cursor) |k| .{ .start = @intCast(@min(k, std.math.maxInt(u16))), .end = @intCast(@min(k, std.math.maxInt(u16))) } else null);
+                ctx.imePreedit(pre);
                 self.preedit_showing = p.text.len > 0;
+                if (self.preedit_showing) self.last_preedit = pre;
             },
             .reply => |r| {
                 for (0..self.len) |i| {
@@ -496,6 +557,11 @@ pub const Ime = struct {
 
     fn commit(self: *Ime, ctx: anytype, s: []const u8) void {
         self.clearPreedit(ctx);
+        self.typeUtf8(ctx, s);
+    }
+
+    /// `s` as `text` codepoints.
+    fn typeUtf8(_: *Ime, ctx: anytype, s: []const u8) void {
         var i: usize = 0;
         while (i < s.len) {
             // What is not UTF-8 is skipped a byte at a time.

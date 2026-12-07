@@ -18,6 +18,7 @@ const c = gpu.c;
 extern "env" fn wgz_web_log(level: u32, ptr: [*]const u8, len: usize) void;
 extern "env" fn wgz_web_wake() void;
 extern "env" fn wgz_web_set_text_input(enabled: u32, x: f32, y: f32, w: f32, h: f32) void;
+extern "env" fn wgz_web_cancel_composition() void;
 
 // ---------------------------------------------------------------- logging
 
@@ -208,6 +209,15 @@ export fn wgz_web_preedit(ptr: [*]const u8, len: usize, cursor_start: u32, curso
 /// `keyboard: true`.
 pub fn setTextInput(enabled: bool, caret: input.Rect) void {
     wgz_web_set_text_input(@intFromBool(enabled), caret.x, caret.y, caret.width, caret.height);
+}
+
+/// Ends the IME composition in progress without committing it, for a consumer whose own focus moves to another field, where
+/// the text would be wrong: the shim empties its textarea and swallows what the browser still delivers for that composition,
+/// and a `preedit` showing (with `start({ preedit: true })`) is cleared with one empty one. Text input stays on and the
+/// textarea keeps the focus, so typing goes on. Nothing with text input off, or unless the page started the shim with
+/// `keyboard: true`.
+pub fn cancelComposition() void {
+    wgz_web_cancel_composition();
 }
 
 // ---------------------------------------------------------------- canvas surface

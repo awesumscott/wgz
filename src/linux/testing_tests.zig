@@ -1,9 +1,12 @@
-//! Tests of the X11 test support: that a server never outlives its test.
+//! Tests of the X11 test support: that a server never outlives its test, and that a window can be driven through the fake IME
+//! daemon with `wgz.linux.testing` names alone.
 const std = @import("std");
 const linux = std.os.linux;
 const xt = @import("testing.zig");
 const xvfb = @import("xvfb.zig");
 const x11 = @import("x11.zig");
+const wl = @import("window.zig");
+const input = @import("wgz_input");
 const T = std.testing;
 
 /// Whether process `pid` is running (a zombie is not: it only waits to be reaped).
@@ -166,4 +169,61 @@ test "rig: setxkbmap refuses more arguments than it has room for" {
     defer rig.stop();
     const many: [6][]const u8 = @splat("-v");
     try T.expectError(error.TooManyArguments, rig.setxkbmap(&many));
+}
+
+fn nowMs() u64 {
+    var ts: linux.timespec = undefined;
+    _ = linux.clock_gettime(.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(ts.nsec)) / 1_000_000;
+}
+
+/// Pumps `host` until `done(ctx, events)` holds, collecting `child`'s preedit and text events into `evs` (3 s at most).
+fn pumpUntil(host: *wl.HostWindow, child: *wl.ChildWindow, evs: *std.ArrayList(input.InputEvent), ctx: anytype, comptime done: fn (@TypeOf(ctx), []const input.InputEvent) bool) !void {
+    const end = nowMs() + 3000;
+    while (!done(ctx, evs.items)) {
+        if (nowMs() > end) return error.Timeout;
+        _ = host.pump();
+        while (child.input.pop()) |ev| if (ev == .preedit or ev == .text) try evs.append(T.allocator, ev);
+        host.wait(5);
+    }
+}
+
+test "testing.ime: a Rig and a fake daemon of each flavour drive a preedit window to preedit, empty preedit and text" {
+    for ([_]xt.ime.Flavor{ .fcitx, .ibus }) |flavor| {
+        var env = try xt.ime.Env.isolate(T.allocator);
+        defer env.restore();
+        const daemon = try xt.ime.Fake.start(T.allocator, .{ .flavor = flavor });
+        defer daemon.stop();
+        env.use(daemon);
+        const rig = try xt.Rig.start(.{});
+        defer rig.stop();
+        const host = try wl.HostWindow.create(T.allocator, "ime", 200, 100, true, .x11);
+        defer host.destroy();
+        const child = try wl.ChildWindow.create(T.allocator, .{ .host = host }, .{ .width = 200, .height = 100, .keyboard = true, .preedit = true });
+        defer child.destroy();
+        host.attach(child);
+        try rig.setFocus(child.window);
+        child.setTextInput(true, .{ .x = 10, .y = 20, .width = 2, .height = 18 });
+        var evs: std.ArrayList(input.InputEvent) = .empty;
+        defer evs.deinit(T.allocator);
+        // The window tells the daemon it has the focus once it has pumped with text input on.
+        try pumpUntil(host, child, &evs, daemon, struct {
+            fn f(d: *xt.ime.Fake, _: []const input.InputEvent) bool {
+                return d.count(.focus_in) > 0;
+            }
+        }.f);
+        try daemon.emitPreedit("にほん", 3);
+        try daemon.emitCommit("日本");
+        try pumpUntil(host, child, &evs, {}, struct {
+            fn f(_: void, e: []const input.InputEvent) bool {
+                return e.len >= 4;
+            }
+        }.f);
+        try T.expectEqual(@as(usize, 4), evs.items.len);
+        try T.expectEqualStrings("にほん", evs.items[0].preedit.text());
+        try T.expectEqual(input.PreeditRange{ .start = 3, .end = 3 }, evs.items[0].preedit.cursor.?);
+        try T.expect(evs.items[1].preedit.isEmpty());
+        try T.expectEqual(@as(u21, 0x65E5), evs.items[2].text);
+        try T.expectEqual(@as(u21, 0x672C), evs.items[3].text);
+    }
 }

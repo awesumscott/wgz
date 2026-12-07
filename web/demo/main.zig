@@ -106,6 +106,10 @@ fn draw(time_ms: f64) void {
                 web.setTextInput(state.text_input, .{ .x = 40, .y = @as(f32, @floatFromInt(state.height)) - 80, .width = 2, .height = 18 });
                 std.log.info("toggle: text input {s}", .{if (state.text_input) "on, type to see text events" else "off, only key events"});
             }
+            if (k.key == .f2 and k.phase == .down and !k.repeat) {
+                web.cancelComposition();
+                std.log.info("cancel composition", .{});
+            }
         },
         .text => |cp| std.log.info("text U+{X:0>4}", .{cp}),
         .preedit => |p| if (p.cursor) |c| std.log.info("preedit \"{s}\" {d}-{d}", .{ p.text(), c.start, c.end }) else std.log.info("preedit \"{s}\"", .{p.text()}),

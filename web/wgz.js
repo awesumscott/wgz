@@ -324,6 +324,11 @@ function makeImports(h) {
 			if (h.textInput) h.textInput.set(!!enabled, { x, y, width: w, height: hgt });
 		},
 
+		// `web.cancelComposition()`: ends the textarea's composition without its text. Set up by `start`.
+		wgz_web_cancel_composition() {
+			if (h.textInput) h.textInput.cancel();
+		},
+
 		// ---------------------------------------------------------- instance / adapter / device
 		wgpuCreateInstance(desc) { return h.add({ kind: 'instance' }); },
 		wgpuInstanceRelease(i) { h.release(i); },
@@ -1054,7 +1059,7 @@ const TEXTAREA_STYLE = 'position:fixed;left:-9999px;top:0;width:1px;height:1px;m
  * @param {((text:string, cursorStart:number, cursorEnd:number)=>void)|null} [sendPreedit]  The consumer's opt-in to the
  *   composition in progress: called with its whole text and cursor range on every update, and with `''` (cursor `U32_MAX`)
  *   when it ends or is cancelled, always before the commit's text. Null: composition delivers nothing.
- * @returns {{el:HTMLTextAreaElement, set(enabled:boolean, rect:{x:number,y:number,width:number,height:number}):void, isOn():boolean, destroy():void}}
+ * @returns {{el:HTMLTextAreaElement, set(enabled:boolean, rect:{x:number,y:number,width:number,height:number}):void, cancel():void, isOn():boolean, destroy():void}}
  */
 export function makeTextInput(canvas, sendText, sendPreedit = null) {
 	const doc = canvas.ownerDocument;
@@ -1079,6 +1084,11 @@ export function makeTextInput(canvas, sendText, sendPreedit = null) {
 	// With the preedit opt-in, each `input` of a composition (the textarea then holds only the composition) is reported
 	// whole; the end clears it before the commit.
 	let composing = false;
+	// `cancel` ends a composition by emptying the textarea. Chromium then ends it silently; a browser that still fires
+	// `compositionend` for it (or an `input` of it first) has its data swallowed, until a new composition starts or plain
+	// typing arrives.
+	let inComposition = false;
+	let swallow = false;
 	const reportPreedit = () => {
 		const v = ta.value;
 		composing = v !== '';
@@ -1090,14 +1100,27 @@ export function makeTextInput(canvas, sendText, sendPreedit = null) {
 		sendPreedit('', U32_MAX, U32_MAX);
 	};
 	const onInput = (e) => {
-		if (!e.isComposing) commit();
-		else if (sendPreedit && on) reportPreedit();
+		if (!e.isComposing) {
+			swallow = false;
+			commit();
+		} else if (sendPreedit && on && !swallow) reportPreedit();
+	};
+	const onCompStart = () => {
+		inComposition = true;
+		swallow = false;
 	};
 	const onCompEnd = () => {
+		inComposition = false;
 		if (sendPreedit) clearPreedit();
+		if (swallow) {
+			swallow = false;
+			ta.value = '';
+			return;
+		}
 		commit();
 	};
 	ta.addEventListener('input', onInput);
+	ta.addEventListener('compositionstart', onCompStart);
 	ta.addEventListener('compositionend', onCompEnd);
 	return {
 		el: ta,
@@ -1118,8 +1141,18 @@ export function makeTextInput(canvas, sendText, sendPreedit = null) {
 				if (doc.activeElement === ta) canvas.focus({ preventScroll: true });
 			}
 		},
+		// Ends the composition in progress without its text: the textarea is emptied (focus and text input stay), what the
+		// browser still delivers for that composition is swallowed, and a preedit showing is cleared once. Nothing while off.
+		cancel() {
+			if (!on) return;
+			if (inComposition) swallow = true;
+			inComposition = false;
+			ta.value = '';
+			if (sendPreedit) clearPreedit();
+		},
 		destroy() {
 			ta.removeEventListener('input', onInput);
+			ta.removeEventListener('compositionstart', onCompStart);
 			ta.removeEventListener('compositionend', onCompEnd);
 			ta.remove();
 		},
