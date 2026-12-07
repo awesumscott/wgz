@@ -639,3 +639,5 @@
 {"op":"setState","id":"01M978VGZG11SHK0JJ5SC63QY9","state":"submitted","ts":1796637357441}
 {"op":"setState","id":"01M978VH0HPDVXWF4GTE4XP3NA","state":"submitted","ts":1796637357441}
 {"op":"appendBody","id":"01M978VGZG11SHK0JJ5SC63QY9","text":"Landed 11f6511. Size criterion re-baselined: 798,208 B predated N1-N4 and the IME work; the pre-split tree (05bd4b5) builds 809,472 B; S3 813,056 B (+0.44%), S4 810,496 B (+0.13%). Measure against the pre-split figure.","ts":1796637357461}
+{"op":"setState","id":"01M978VH1EGXB62E35VCTBK0XR","state":"leased","holder":"laneB","ts":1796638976416}
+{"op":"setState","id":"01M978VH1EGXB62E35VCTBK0XR","state":"submitted","ts":1796638976480}

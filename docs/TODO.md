@@ -473,7 +473,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M978VH1` Port split S5: shared fake GPU and hazard kernel
+- [s] `01M978VH1` Port split S5: shared fake GPU and hazard kernel
 
   <details><summary>fake/gpu.zig (software GPU and logs) and fake/hazard.zig (Hz, useHz,…</summary>
 
