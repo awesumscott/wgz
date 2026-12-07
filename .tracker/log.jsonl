@@ -555,3 +555,12 @@
 {"op":"appendBody","id":"01M976DDR85P4TKHW7T73ZS8FP","text":"gpu.default_backend is still the right request. After D3D12 B8 it means per-machine choice on Windows, and .d3d12 works again as a pin. A2 keeps its d3d12 golden set for the port's D3D12 beside a Vulkan-on-Windows set; golden tests pin the family.","ts":1796614259042}
 {"op":"appendBody","id":"01M976DDTZDGS4KTQEMEXRARKN","text":"gpu.default_backend is still the right request. After D3D12 B8 it means per-machine choice on Windows, and .d3d12 works again as a pin. A2 keeps its d3d12 golden set for the port's D3D12 beside a Vulkan-on-Windows set; golden tests pin the family.","ts":1796614259088}
 {"op":"appendBody","id":"01M976DDSCT9GVRNKEV2BBQNCH","text":"The test-windows D3D12 leg stays -Dgpu-impl=wgpu_native until D3D12 B2; the port D3D12 legs arrive with B1 to B8. Stale text to fix with this task: zig-webgpu-port.md line 5 ('Vulkan stays the only backend off Apple'), 'Becoming the default' (port answers .d3d12 Unavailable), README and vulkan-backend.md ('the port's only backend').","ts":1796614259116}
+{"op":"setState","id":"01M9746J70VGEG0JTGBT4G4SYX","state":"leased","holder":"laneB","ts":1796614577333}
+{"op":"setState","id":"01M970BY31BE94P3S3D0EKH1WC","state":"leased","holder":"laneB","ts":1796614577333}
+{"op":"setState","id":"01M970BY3T9M6KDYMBD545A0DT","state":"leased","holder":"laneB","ts":1796614577333}
+{"op":"setState","id":"01M976A5V2KMV8WC913SG3DPJ2","state":"leased","holder":"laneB","ts":1796614577333}
+{"op":"setState","id":"01M9746J70VGEG0JTGBT4G4SYX","state":"submitted","ts":1796614577363}
+{"op":"setState","id":"01M970BY31BE94P3S3D0EKH1WC","state":"submitted","ts":1796614577363}
+{"op":"setState","id":"01M970BY3T9M6KDYMBD545A0DT","state":"submitted","ts":1796614577363}
+{"op":"setState","id":"01M976A5V2KMV8WC913SG3DPJ2","state":"submitted","ts":1796614577363}
+{"op":"appendBody","id":"01M9746J70VGEG0JTGBT4G4SYX","text":"Landed (00b3a07 merge): src/input package; input_only root option (build() publishes wgz_input and returns before any dependency); translate_c lazy; tests/input_url_consumer builds with no fetch. Coverage: input tests now run once in their own exe instead of three wgz exes, so the passed count drops ~116 and per-file names move to input/; the arc's gate needs coverage --update --force for that reason.","ts":1796614577378}

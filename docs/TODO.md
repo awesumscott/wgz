@@ -763,7 +763,7 @@ Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled in prism 
 
   </details>
 
-- [ ] `01M976A5V` input.Key: the remaining JIS and ABNT keys (intl_yen, convert, non_convert, kana_mode, numpad_comma)
+- [s] `01M976A5V` input.Key: the remaining JIS and ABNT keys (intl_yen, convert, non_convert, kana_mode, numpad_comma)
 
   <details><summary>Append after intl_ro: intl_yen (scan 0x7D, evdev 124, DOM IntlYen),…</summary>
 
@@ -781,7 +781,7 @@ Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled in prism 
 
   </details>
 
-- [ ] `01M970BY3` input.keyFromScan: add intl_ro (scancode 0x73), which prism's Win32 table maps and wgz does not
+- [s] `01M970BY3` input.keyFromScan: add intl_ro (scancode 0x73), which prism's Win32 table maps and wgz does not
 
   <details><summary>From prism whole-tree review (2026-12-06, share 03 D2): prism…</summary>
 
@@ -965,7 +965,7 @@ Android as a wgz target (owner, 2026-12-06): Android 12+ on Vulkan 1.1+, NativeA
 
 ## Arc-less
 
-- [ ] `01M970BY3T` Consider hosting prism's Utf16Fold (UTF-16 surrogate pairing for WM_CHAR) in wgz input
+- [s] `01M970BY3T` Consider hosting prism's Utf16Fold (UTF-16 surrogate pairing for WM_CHAR) in wgz input
 
   <details><summary>From prism whole-tree review (share 02 D3): wgz input.zig already pairs…</summary>
 
@@ -979,7 +979,7 @@ Android as a wgz target (owner, 2026-12-06): Android 12+ on Vulkan 1.1+, NativeA
 
   </details>
 
-- [ ] `01M9746J7` Export input.zig as a standalone module (`wgz_input`: std only, no GPU, no wgpu-native link) for consumers that decode platform input without a wgz window
+- [s] `01M9746J7` Export input.zig as a standalone module (`wgz_input`: std only, no GPU, no wgpu-native link) for consumers that decode platform input without a wgz window
 
   <details><summary>prism's native Win32 backend (prism task 28-key-residue item 5, arc…</summary>
 
@@ -994,6 +994,8 @@ Android as a wgz target (owner, 2026-12-06): Android 12+ on Vulkan 1.1+, NativeA
   - tests/shader_consumer also imports wgz_input and asserts at comptime wgz.input.Key == wgz_input.Key and wgz.sync.Waker == wgz_input.sync.Waker.
   - test, test-windows and coverage each compile-test src/input/input.zig; coverage --check passes with no fewer tests; key_names and gen_enums build from the moved file.
   - README: one paragraph on taking wgz_input with and without wgz.
+
+  Landed (00b3a07 merge): src/input package; input_only root option (build() publishes wgz_input and returns before any dependency); translate_c lazy; tests/input_url_consumer builds with no fetch. Coverage: input tests now run once in their own exe instead of three wgz exes, so the passed count drops ~116 and per-file names move to input/; the arc's gate needs coverage --update --force for that reason.
 
   </details>
 
