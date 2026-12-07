@@ -31,13 +31,18 @@ comptime {
 pub const HWND = *anyopaque;
 const HINSTANCE = *anyopaque;
 const HANDLE = *anyopaque;
-const WPARAM = usize;
-const LPARAM = isize;
-const LRESULT = isize;
+/// A window message's `WPARAM`.
+pub const WPARAM = usize;
+/// A window message's `LPARAM`.
+pub const LPARAM = isize;
+/// A window procedure's result.
+pub const LRESULT = isize;
 const WNDPROC = *const fn (HWND, u32, WPARAM, LPARAM) callconv(.winapi) LRESULT;
 
-const POINT = extern struct { x: i32, y: i32 };
-const RECT = extern struct { left: i32, top: i32, right: i32, bottom: i32 };
+/// `POINT`.
+pub const POINT = extern struct { x: i32, y: i32 };
+/// `RECT`.
+pub const RECT = extern struct { left: i32, top: i32, right: i32, bottom: i32 };
 const HMONITOR = *anyopaque;
 const MONITORINFOEXW = extern struct { cbSize: u32 = @sizeOf(MONITORINFOEXW), rcMonitor: RECT = undefined, rcWork: RECT = undefined, dwFlags: u32 = 0, szDevice: [32]u16 = undefined };
 /// `DISPLAYCONFIG_PATH_INFO` (72 bytes): source adapter LUID, id and mode index and flags (20 bytes), target adapter
@@ -68,13 +73,22 @@ comptime {
     std.debug.assert(@sizeOf(MONITORINFOEXW) == 104 and @sizeOf(DISPLAYCONFIG_PATH_INFO) == 72);
     std.debug.assert(@sizeOf(DISPLAYCONFIG_MODE_INFO) == 64 and @sizeOf(DISPLAYCONFIG_SOURCE_DEVICE_NAME) == 84);
 }
-const HIMC = *anyopaque;
+/// An IME input context handle.
+pub const HIMC = *anyopaque;
 const GCS_COMPSTR = input.gcs.compstr;
 const GCS_CURSORPOS = input.gcs.cursorpos;
 const GCS_COMPATTR = input.gcs.compattr;
 const GCS_RESULTSTR = input.gcs.resultstr;
-const COMPOSITIONFORM = extern struct { dwStyle: u32, ptCurrentPos: POINT, rcArea: RECT };
-const CANDIDATEFORM = extern struct { dwIndex: u32, dwStyle: u32, ptCurrentPos: POINT, rcArea: RECT };
+/// `COMPOSITIONFORM`: where the IME's composition window goes.
+pub const COMPOSITIONFORM = extern struct { dwStyle: u32, ptCurrentPos: POINT, rcArea: RECT };
+/// `CANDIDATEFORM`: where the IME's candidate window goes.
+pub const CANDIDATEFORM = extern struct { dwIndex: u32, dwStyle: u32, ptCurrentPos: POINT, rcArea: RECT };
+/// `ImmNotifyIME` action that changes the composition string.
+pub const NI_COMPOSITIONSTR = 0x0015;
+/// `ImmNotifyIME` index, with `NI_COMPOSITIONSTR`, that cancels the composition: it ends with no result string.
+pub const CPS_CANCEL = 0x0004;
+/// `GCS_COMPATTR` value of the clause being converted.
+pub const ATTR_TARGET_CONVERTED = 0x01;
 
 const WNDCLASSEXW = extern struct {
     cbSize: u32 = @sizeOf(WNDCLASSEXW),
@@ -181,6 +195,7 @@ extern "imm32" fn ImmSetCandidateWindow(HIMC, *const CANDIDATEFORM) callconv(.wi
 extern "imm32" fn ImmAssociateContext(HWND, ?HIMC) callconv(.winapi) ?HIMC;
 extern "imm32" fn ImmAssociateContextEx(HWND, ?HIMC, u32) callconv(.winapi) i32;
 extern "imm32" fn ImmGetCompositionStringW(HIMC, u32, ?*anyopaque, u32) callconv(.winapi) i32;
+extern "imm32" fn ImmNotifyIME(HIMC, u32, u32, u32) callconv(.winapi) i32;
 
 const WS_CHILD = 0x40000000;
 const WS_VISIBLE = 0x10000000;
@@ -382,6 +397,79 @@ pub const ChildOptions = struct {
     preedit: bool = false,
 };
 
+/// The calls `ChildWindow` makes about the IME: the IMM functions it uses, and `DefWindowProcW` for the `WM_IME_*` messages.
+/// `system` (the default) is the system's; `wgz.win32.testing.FakeIme` installs its own, so the window's IME code runs against
+/// a scripted IME. Each call gets `ctx` first. Called on the window thread.
+pub const Imm = struct {
+    /// Passed to every call.
+    ctx: ?*anyopaque = null,
+    /// `ImmGetContext`.
+    getContext: *const fn (ctx: ?*anyopaque, hwnd: HWND) ?HIMC,
+    /// `ImmReleaseContext`.
+    releaseContext: *const fn (ctx: ?*anyopaque, hwnd: HWND, himc: HIMC) i32,
+    /// `ImmAssociateContext`: null detaches the window's context.
+    associateContext: *const fn (ctx: ?*anyopaque, hwnd: HWND, himc: ?HIMC) ?HIMC,
+    /// `ImmAssociateContextEx`: with `IACE_DEFAULT` attaches the default context again.
+    associateContextEx: *const fn (ctx: ?*anyopaque, hwnd: HWND, himc: ?HIMC, flags: u32) i32,
+    /// `ImmSetCompositionWindow`.
+    setCompositionWindow: *const fn (ctx: ?*anyopaque, himc: HIMC, form: *const COMPOSITIONFORM) i32,
+    /// `ImmSetCandidateWindow`.
+    setCandidateWindow: *const fn (ctx: ?*anyopaque, himc: HIMC, form: *const CANDIDATEFORM) i32,
+    /// `ImmGetCompositionStringW`: the bytes copied into `buf` (`len` bytes long), or the bytes held when `len` is 0, or the
+    /// caret for `GCS_CURSORPOS`.
+    getCompositionString: *const fn (ctx: ?*anyopaque, himc: HIMC, index: u32, buf: ?*anyopaque, len: u32) i32,
+    /// `ImmNotifyIME`.
+    notify: *const fn (ctx: ?*anyopaque, himc: HIMC, action: u32, index: u32, value: u32) i32,
+    /// `DefWindowProcW`, for the `WM_IME_*` messages.
+    defProc: *const fn (ctx: ?*anyopaque, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) LRESULT,
+
+    /// The system's IME.
+    pub const system: Imm = .{
+        .getContext = sys.getContext,
+        .releaseContext = sys.releaseContext,
+        .associateContext = sys.associateContext,
+        .associateContextEx = sys.associateContextEx,
+        .setCompositionWindow = sys.setCompositionWindow,
+        .setCandidateWindow = sys.setCandidateWindow,
+        .getCompositionString = sys.getCompositionString,
+        .notify = sys.notify,
+        .defProc = sys.defProc,
+    };
+
+    const sys = struct {
+        fn getContext(_: ?*anyopaque, hwnd: HWND) ?HIMC {
+            return ImmGetContext(hwnd);
+        }
+        fn releaseContext(_: ?*anyopaque, hwnd: HWND, himc: HIMC) i32 {
+            return ImmReleaseContext(hwnd, himc);
+        }
+        fn associateContext(_: ?*anyopaque, hwnd: HWND, himc: ?HIMC) ?HIMC {
+            return ImmAssociateContext(hwnd, himc);
+        }
+        fn associateContextEx(_: ?*anyopaque, hwnd: HWND, himc: ?HIMC, flags: u32) i32 {
+            return ImmAssociateContextEx(hwnd, himc, flags);
+        }
+        fn setCompositionWindow(_: ?*anyopaque, himc: HIMC, form: *const COMPOSITIONFORM) i32 {
+            return ImmSetCompositionWindow(himc, form);
+        }
+        fn setCandidateWindow(_: ?*anyopaque, himc: HIMC, form: *const CANDIDATEFORM) i32 {
+            return ImmSetCandidateWindow(himc, form);
+        }
+        fn getCompositionString(_: ?*anyopaque, himc: HIMC, index: u32, buf: ?*anyopaque, len: u32) i32 {
+            return ImmGetCompositionStringW(himc, index, buf, len);
+        }
+        fn notify(_: ?*anyopaque, himc: HIMC, action: u32, index: u32, value: u32) i32 {
+            return ImmNotifyIME(himc, action, index, value);
+        }
+        fn defProc(_: ?*anyopaque, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) LRESULT {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+    };
+};
+
+/// Test support for the Win32 windows (`win32_testing.zig`): `FakeIme`, the counterpart of `wgz.linux.testing.ime`.
+pub const testing = @import("win32_testing.zig");
+
 /// The composition string the IME holds, as `ChildWindow` reads it on `WM_IME_COMPOSITION`.
 pub const Composition = struct {
     /// UTF-16 units of the composition (`GCS_COMPSTR`), at most `max_units`.
@@ -425,9 +513,9 @@ pub const ChildWindow = struct {
     preedit: bool,
     /// Window thread only: a non-empty `preedit` was delivered and no empty one has followed yet.
     preedit_active: bool = false,
-    /// Where `WM_IME_COMPOSITION` reads the composition from; null (the default) asks the IME. A seam for tests, which
-    /// have no IME to compose with.
-    composition_source: ?*const fn (*ChildWindow, *Composition) void = null,
+    /// The IME the window talks to, `Imm.system` by default. A seam for tests (`testing.FakeIme`), which have no IME to
+    /// compose with. Window thread only.
+    imm: *const Imm = &Imm.system,
     legacy_buttons: input.Buttons = .{},
     /// Text input is on (any thread sets it; the window thread reads it for `WM_CHAR`).
     text_input_: std.atomic.Value(bool) = .init(false),
@@ -576,7 +664,7 @@ pub const ChildWindow = struct {
     fn applyTextInput(self: *ChildWindow) void {
         const on = self.text_input_.load(.acquire);
         if (on != self.ime_on) {
-            if (on) _ = ImmAssociateContextEx(self.hwnd, null, IACE_DEFAULT) else _ = ImmAssociateContext(self.hwnd, null);
+            if (on) _ = self.imm.associateContextEx(self.imm.ctx, self.hwnd, null, IACE_DEFAULT) else _ = self.imm.associateContext(self.imm.ctx, self.hwnd, null);
             self.ime_on = on;
         }
         if (!on) {
@@ -586,17 +674,17 @@ pub const ChildWindow = struct {
         self.caret_lock.lock();
         const r = self.caret;
         self.caret_lock.unlock();
-        const himc = ImmGetContext(self.hwnd) orelse return;
-        defer _ = ImmReleaseContext(self.hwnd, himc);
+        const himc = self.imm.getContext(self.imm.ctx, self.hwnd) orelse return;
+        defer _ = self.imm.releaseContext(self.imm.ctx, self.hwnd, himc);
         const x: i32 = @intFromFloat(@round(r.x));
         const y: i32 = @intFromFloat(@round(r.y));
         const w: i32 = @intFromFloat(@round(r.width));
         const h: i32 = @intFromFloat(@round(r.height));
         const comp: COMPOSITIONFORM = .{ .dwStyle = CFS_POINT, .ptCurrentPos = .{ .x = x, .y = y }, .rcArea = .{ .left = 0, .top = 0, .right = 0, .bottom = 0 } };
-        _ = ImmSetCompositionWindow(himc, &comp);
+        _ = self.imm.setCompositionWindow(self.imm.ctx, himc, &comp);
         // Candidate list below the caret line, kept off the caret box itself.
         const cand: CANDIDATEFORM = .{ .dwIndex = 0, .dwStyle = CFS_EXCLUDE, .ptCurrentPos = .{ .x = x, .y = y + h }, .rcArea = .{ .left = x, .top = y, .right = x + w, .bottom = y + h } };
-        _ = ImmSetCandidateWindow(himc, &cand);
+        _ = self.imm.setCandidateWindow(self.imm.ctx, himc, &cand);
     }
 
     /// Window thread: ends the composition the consumer sees, if it sees one.
@@ -609,15 +697,15 @@ pub const ChildWindow = struct {
     fn readComposition(self: *ChildWindow, out: *Composition) void {
         out.len = 0;
         out.cursor = 0;
-        if (self.composition_source) |f| return f(self, out);
-        const himc = ImmGetContext(self.hwnd) orelse return;
-        defer _ = ImmReleaseContext(self.hwnd, himc);
-        const bytes = ImmGetCompositionStringW(himc, GCS_COMPSTR, &out.units, @sizeOf(@TypeOf(out.units)));
+        const imm = self.imm;
+        const himc = imm.getContext(imm.ctx, self.hwnd) orelse return;
+        defer _ = imm.releaseContext(imm.ctx, self.hwnd, himc);
+        const bytes = imm.getCompositionString(imm.ctx, himc, GCS_COMPSTR, &out.units, @sizeOf(@TypeOf(out.units)));
         if (bytes <= 0) return;
         out.len = @min(@as(usize, @intCast(bytes)) / 2, Composition.max_units);
-        const pos = ImmGetCompositionStringW(himc, GCS_CURSORPOS, null, 0);
+        const pos = imm.getCompositionString(imm.ctx, himc, GCS_CURSORPOS, null, 0);
         out.cursor = @intCast(std.math.clamp(pos, 0, @as(i32, @intCast(out.len))));
-        const attr_bytes = ImmGetCompositionStringW(himc, GCS_COMPATTR, &out.attrs, @sizeOf(@TypeOf(out.attrs)));
+        const attr_bytes = imm.getCompositionString(imm.ctx, himc, GCS_COMPATTR, &out.attrs, @sizeOf(@TypeOf(out.attrs)));
         if (attr_bytes < @as(i32, @intCast(out.len))) @memset(out.attrs[0..out.len], 0);
     }
 
@@ -644,7 +732,7 @@ pub const ChildWindow = struct {
         var r: LRESULT = 0;
         if (flags & GCS_RESULTSTR != 0) {
             self.clearPreedit();
-            r = DefWindowProcW(self.hwnd, msg, wparam, lparam);
+            r = self.imm.defProc(self.imm.ctx, self.hwnd, msg, wparam, lparam);
             if (flags & GCS_COMPSTR != 0 and PostMessageW(self.hwnd, WM_WGZ_COMPOSITION, 0, 0) != 0) return r;
         }
         if (flags & GCS_COMPSTR != 0) self.pushComposition();
@@ -875,18 +963,19 @@ fn childProc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) callconv(.win
             return 0;
         },
         input.wm.ime_composition => {
-            if (!self.preedit) return DefWindowProcW(hwnd, msg, wparam, lparam);
+            if (!self.preedit) return self.imm.defProc(self.imm.ctx, hwnd, msg, wparam, lparam);
             return self.onImeComposition(msg, wparam, lparam);
         },
+        input.wm.ime_startcomposition => return self.imm.defProc(self.imm.ctx, hwnd, msg, wparam, lparam),
         input.wm.ime_endcomposition => {
             self.clearPreedit();
-            return DefWindowProcW(hwnd, msg, wparam, lparam);
+            return self.imm.defProc(self.imm.ctx, hwnd, msg, wparam, lparam);
         },
         input.wm.ime_setcontext => {
             // Hide the IME's composition window when the consumer draws the composition; the candidate window stays.
             const flags: usize = @bitCast(lparam);
             const shown: LPARAM = if (self.preedit) @bitCast(flags & ~@as(usize, input.gcs.isc_showuicompositionwindow)) else lparam;
-            return DefWindowProcW(hwnd, msg, wparam, shown);
+            return self.imm.defProc(self.imm.ctx, hwnd, msg, wparam, shown);
         },
         WM_WGZ_TEXT_INPUT => {
             self.apply_posted.store(false, .release);
