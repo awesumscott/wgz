@@ -7,7 +7,7 @@
 
 ## guitar-tutor support  (01M51PQWH)
 
-- [ ] <a id="01M976DDR85P4TKHW7T73ZS8FP"></a>`01M976DDR` guitar-tutor: build-time shader set, gpu.default_backend, forward gpu-impl (port default D4)
+- [s] <a id="01M976DDR85P4TKHW7T73ZS8FP"></a>`01M976DDR` guitar-tutor: build-time shader set, gpu.default_backend, forward gpu-impl (port default D4)
 
   <details><summary>In the guitar-tutor repo. Blocks the port default: engine/src/renderer.z…</summary>
 
@@ -16,6 +16,8 @@
   Accepts: test, test-windows, render, demo-win32 -- --shot and web pass with -Dgpu-impl=wgpu_native and with -Dgpu-impl=port; render output on lavapipe compared between the two, any difference investigated.
 
   gpu.default_backend is still the right request. After D3D12 B8 it means per-machine choice on Windows, and .d3d12 works again as a pin. A2 keeps its d3d12 golden set for the port's D3D12 beside a Vulkan-on-Windows set; golden tests pin the family.
+
+  Landed in guitar-tutor 7c3d3ea (local, not pushed; guitar-tutor's 01M8ZP2JQ marked done there). test 281/281, test-windows 1/1, demo shot, web 17/17 Playwright on both gpu-impls; 60 render PNGs bitwise identical port vs wgpu-native on lavapipe; render exe 9.9 MB on the port vs 18.5 MB.
 
   </details>
 
@@ -39,7 +41,14 @@ Standing category: build-side scripts, checks and dev steps that serve wgz's own
 </details>
 
 
-*(no open members under this arc)*
+- [ ] `01M97EE7G` Flaky Win32 test: multi-touch 2 contacts never drained across many reports (expected 2, found 6 under load)
+
+  <details><summary>Failed once on test-windows (port default, Arc) at 49ccdca while two…</summary>
+
+  Failed once on test-windows (port default, Arc) at 49ccdca while two lanes were building: surface_win32_tests 'multi-touch: 2 contacts never drained across many reports still lose no down or up', expected 2, found 6. Two fresh reruns passed (444 and 445 passed; the self-skip count also varied 6 vs 7). Find the timing dependence in the injected-touch path and make the test deterministic; never skip it.
+
+  </details>
+
 
 ## A2 support  (01M647Q7Y)
 
@@ -79,8 +88,8 @@ Work A2 (map renderer: mapper, a2map) needs from wgz.
 
   </details>
 
-- [ ] [`01M976DDR`](#01M976DDR85P4TKHW7T73ZS8FP) guitar-tutor: build-time shader set, gpu.default_backend, forward gpu-impl (port default D4)
-- [ ] <a id="01M976DDSCT9GVRNKEV2BBQNCH"></a>`01M976DDS` Port default D5: flip the default (port on Windows and Linux, wgpu_native on Android)
+- [s] [`01M976DDR`](#01M976DDR85P4TKHW7T73ZS8FP) guitar-tutor: build-time shader set, gpu.default_backend, forward gpu-impl (port default D4)
+- [s] <a id="01M976DDSCT9GVRNKEV2BBQNCH"></a>`01M976DDS` Port default D5: flip the default (port on Windows and Linux, wgpu_native on Android)
 
   <details><summary>Update README, CLAUDE.md, build.zig header and help, gpu.zig comments.…</summary>
 
@@ -105,7 +114,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 - [s] [`01M976DDN`](#01M976DDNEBY7GMR5AG417NXPD) Port default D1: package is self-contained for a port build
 - [s] [`01M976DDP`](#01M976DDP7VJKQD0PRM6ZZ0DK8) Port default D2: wasm takes webgpu.h from webgpu_headers; gpu.Impl gains browser
 - [s] [`01M976DDQ`](#01M976DDQ07Z0JMXX9WR1VQTYP) Port default D3: dev steps ready for a port default (default unchanged)
-- [ ] [`01M976DDS`](#01M976DDSCT9GVRNKEV2BBQNCH) Port default D5: flip the default (port on Windows and Linux, wgpu_native on Android)
+- [s] [`01M976DDS`](#01M976DDSCT9GVRNKEV2BBQNCH) Port default D5: flip the default (port on Windows and Linux, wgpu_native on Android)
 - [ ] <a id="01M976DDW1VWNEWQZKD52S6KXQ"></a>`01M976DDW` Android T1: test-android runs the headless suite on an emulator or device over adb
 
   <details><summary>A step pushes the x86_64 or arm64 test exe to /data/local/tmp and runs…</summary>
@@ -632,7 +641,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] [`01M976DDR`](#01M976DDR85P4TKHW7T73ZS8FP) guitar-tutor: build-time shader set, gpu.default_backend, forward gpu-impl (port default D4)
+- [s] [`01M976DDR`](#01M976DDR85P4TKHW7T73ZS8FP) guitar-tutor: build-time shader set, gpu.default_backend, forward gpu-impl (port default D4)
 
 ## prism support  (01M8R44HJ)
 
@@ -966,8 +975,8 @@ Android as a wgz target (owner, 2026-12-06): Android 12+ on Vulkan 1.1+, NativeA
 - [s] [`01M976DDN`](#01M976DDNEBY7GMR5AG417NXPD) Port default D1: package is self-contained for a port build
 - [s] [`01M976DDP`](#01M976DDP7VJKQD0PRM6ZZ0DK8) Port default D2: wasm takes webgpu.h from webgpu_headers; gpu.Impl gains browser
 - [s] [`01M976DDQ`](#01M976DDQ07Z0JMXX9WR1VQTYP) Port default D3: dev steps ready for a port default (default unchanged)
-- [ ] [`01M976DDR`](#01M976DDR85P4TKHW7T73ZS8FP) guitar-tutor: build-time shader set, gpu.default_backend, forward gpu-impl (port default D4)
-- [ ] [`01M976DDS`](#01M976DDSCT9GVRNKEV2BBQNCH) Port default D5: flip the default (port on Windows and Linux, wgpu_native on Android)
+- [s] [`01M976DDR`](#01M976DDR85P4TKHW7T73ZS8FP) guitar-tutor: build-time shader set, gpu.default_backend, forward gpu-impl (port default D4)
+- [s] [`01M976DDS`](#01M976DDSCT9GVRNKEV2BBQNCH) Port default D5: flip the default (port on Windows and Linux, wgpu_native on Android)
 
 ## Arc-less
 

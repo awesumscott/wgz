@@ -586,3 +586,11 @@
 {"op":"setState","id":"01M972PRBA5Y1FWJM1KRJFVAEQ","state":"submitted","ts":1796617639840}
 {"op":"setState","id":"01M976A5WP2E4YTZENAX7FM8G8","state":"submitted","ts":1796617639840}
 {"op":"setState","id":"01M976A5SESZ73W6969BKJB2D6","state":"submitted","ts":1796617639840}
+{"op":"add","id":"01M97EE7GAFXANECQSZ3NTFATZ","title":"Flaky Win32 test: multi-touch 2 contacts never drained across many reports (expected 2, found 6 under load)","body":"Failed once on test-windows (port default, Arc) at 49ccdca while two lanes were building: surface_win32_tests 'multi-touch: 2 contacts never drained across many reports still lose no down or up', expected 2, found 6. Two fresh reruns passed (444 and 445 passed; the self-skip count also varied 6 vs 7). Find the timing dependence in the injected-touch path and make the test deterministic; never skip it.","tags":[],"short":"01M97EE7G","ts":1796620099082}
+{"op":"setPriority","id":"01M97EE7GAFXANECQSZ3NTFATZ","priority":60,"ts":1796620099102}
+{"op":"in","task":"01M97EE7GAFXANECQSZ3NTFATZ","arc":"01M646JE8H092E8H0CR0B06EG0","seq":0,"ts":1796620099119}
+{"op":"setState","id":"01M976DDR85P4TKHW7T73ZS8FP","state":"leased","holder":"laneA","ts":1796620099186}
+{"op":"setState","id":"01M976DDSCT9GVRNKEV2BBQNCH","state":"leased","holder":"laneA","ts":1796620099186}
+{"op":"setState","id":"01M976DDR85P4TKHW7T73ZS8FP","state":"submitted","ts":1796620099222}
+{"op":"setState","id":"01M976DDSCT9GVRNKEV2BBQNCH","state":"submitted","ts":1796620099222}
+{"op":"appendBody","id":"01M976DDR85P4TKHW7T73ZS8FP","text":"Landed in guitar-tutor 7c3d3ea (local, not pushed; guitar-tutor's 01M8ZP2JQ marked done there). test 281/281, test-windows 1/1, demo shot, web 17/17 Playwright on both gpu-impls; 60 render PNGs bitwise identical port vs wgpu-native on lavapipe; render exe 9.9 MB on the port vs 18.5 MB.","ts":1796620099259}
