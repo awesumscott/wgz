@@ -229,10 +229,12 @@ pub const Adapter = struct {
     }
 
     /// The features whose slice has landed and the device has (`docs/design/d3d12-backend.md`, "Native features on D3D12"): with
-    /// textures, `depth32float-stencil8` where the format is offered.
+    /// textures, `depth32float-stencil8` where the format is offered; with queries, `timestamp-query` where the direct queue has
+    /// timestamps.
     pub fn features(self: *const Adapter) FeatureSet {
         var out: FeatureSet = .empty;
         if (format.depth32Stencil8Supported(&self.desc.formats)) out.insert(.depth32_float_stencil8);
+        if (self.desc.timestamp_frequency != 0) out.insert(.timestamp_query);
         return out;
     }
 
@@ -343,11 +345,14 @@ test "a candidate and an identity carry the name, the type, the ids and the driv
     try t.expectEqual(@as(u32, 0x1414), id.vendor_id);
     try t.expectEqual(@as(u32, 0x8c), id.device_id);
     try t.expectEqual(@as(c.WGPUBackendType, c.WGPUBackendType_D3D12), id.backend);
-    // The formats are the described ones; with depth32float-stencil8 among them, so is its feature.
-    try t.expect(a.features().eql(.empty));
+    // The formats are the described ones; with depth32float-stencil8 among them, so is its feature. Timestamps come with a queue
+    // that has a timestamp frequency.
+    try t.expect(a.features().eql(.initOne(.timestamp_query)));
     try t.expect(format.resolve(c.WGPUTextureFormat_R32Float, &a.formats()) == null);
     a.desc.formats.set(c.WGPUTextureFormat_Depth32FloatStencil8, .{ .native = dc.DXGI_FORMAT_D32_FLOAT_S8X24_UINT, .caps = .initMany(&.{ .sampled, .depth_stencil_attachment }) });
+    a.desc.timestamp_frequency = 0;
     try t.expect(a.features().eql(.initOne(.depth32_float_stencil8)));
+    try t.expectEqual(@as(f32, 0), a.timestampPeriod());
     try t.expect(format.resolve(c.WGPUTextureFormat_Depth32FloatStencil8, &a.formats()) != null);
     try t.expect(a.shaderLacks(.{}) == null);
     try t.expect(a.presentLack() == null);

@@ -177,12 +177,13 @@ bb0:
   %1 = call float @dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 1, i32 undef)
   %2 = call float @dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 2, i32 undef)
   %3 = call float @dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 3, i32 undef)
-  %4 = call float @dx.op.loadInput.f32(i32 4, i32 1, i32 0, i8 0, i32 undef)
-  %5 = call float @dx.op.loadInput.f32(i32 4, i32 1, i32 0, i8 1, i32 undef)
-  %6 = call float @dx.op.loadInput.f32(i32 4, i32 1, i32 0, i8 2, i32 undef)
-  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 0, float %4)
-  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 1, float %5)
-  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 2, float %6)
+  %4 = fdiv float 1, %3
+  %5 = call float @dx.op.loadInput.f32(i32 4, i32 1, i32 0, i8 0, i32 undef)
+  %6 = call float @dx.op.loadInput.f32(i32 4, i32 1, i32 0, i8 1, i32 undef)
+  %7 = call float @dx.op.loadInput.f32(i32 4, i32 1, i32 0, i8 2, i32 undef)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 0, float %5)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 1, float %6)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 2, float %7)
   call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 3, float 1)
   ret void
 }

@@ -105,6 +105,8 @@ const fault_ops = [_]FaultOp{
     .{ .name = "CreateSwapChainForHwnd", .op = .create_object, .result = E_OUTOFMEMORY },
     .{ .name = "CreateRootSignature", .op = .create_object, .result = E_OUTOFMEMORY },
     .{ .name = "CreateComputePipelineState", .op = .create_object, .result = E_OUTOFMEMORY },
+    .{ .name = "CreateGraphicsPipelineState", .op = .create_object, .result = E_OUTOFMEMORY },
+    .{ .name = "CreateQueryHeap", .op = .create_object, .result = E_OUTOFMEMORY },
 };
 
 /// The fault entry of method `name`, or null.
@@ -133,6 +135,7 @@ pub const iid = struct {
     pub const ID3D12Heap = guid(0x6b3b2502, 0x6e51, 0x45b3, .{ 0x90, 0xee, 0x98, 0x84, 0x26, 0x5e, 0x8d, 0xf3 });
     pub const ID3D12RootSignature = guid(0xc54a6b66, 0x72df, 0x4ee8, .{ 0x8b, 0xe5, 0xa9, 0x46, 0xa1, 0x42, 0x92, 0x14 });
     pub const ID3D12PipelineState = guid(0x765a30f3, 0xf624, 0x4c6f, .{ 0xa8, 0x28, 0xac, 0xe9, 0x48, 0x62, 0x24, 0x45 });
+    pub const ID3D12QueryHeap = guid(0x0d9658ae, 0xed45, 0x469e, .{ 0xa6, 0x1d, 0x97, 0x0e, 0xc5, 0x83, 0xca, 0xb4 });
 };
 
 fn guid(d1: u32, d2: u16, d3: u16, d4: [8]u8) c.GUID {

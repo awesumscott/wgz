@@ -203,7 +203,7 @@ pub fn build(b: *std.Build) !void {
         run_demo.addPassthruArgs();
         b.step("demo-win32", "Run the Win32 window demo (x86_64-windows via WSL interop)").dependOn(&run_demo.step);
 
-        // Dev only, until the whole acid run on D3D12 (D8): the acid tiles whose D3D12 slices have landed, on the GPU and on WARP
+        // Dev only, until the acid run on D3D12 joins the test legs (D8): every acid scene, on the GPU and on WARP
         // with the debug layer on (`src/acid_d3d12.zig`).
         const wgz_d3d12 = try createWgz(b, win_target, optimize, ndk, .port, .@"vulkan,d3d12", validation, shader_choice);
         const acid_d3d12 = b.addExecutable(.{
@@ -218,7 +218,7 @@ pub fn build(b: *std.Build) !void {
         const run_acid_d3d12 = b.addRunArtifact(acid_d3d12);
         run_acid_d3d12.setEnvironmentVariable("WGZ_D3D12_DEBUG", "1");
         run_acid_d3d12.setEnvironmentVariable("WSLENV", if (b.graph.environ_map.get("WSLENV")) |w| b.fmt("{s}:WGZ_D3D12_DEBUG", .{w}) else "WGZ_D3D12_DEBUG");
-        b.step("acid-d3d12", "Render the acid tiles the port's D3D12 backend draws so far, on the GPU and on WARP (x86_64-windows via WSL interop)").dependOn(&run_acid_d3d12.step);
+        b.step("acid-d3d12", "Render every acid scene on the port's D3D12 backend, on the GPU and on WARP (x86_64-windows via WSL interop)").dependOn(&run_acid_d3d12.step);
 
         // Dev only, until D8 puts D3D12 in the Windows default set (then `test-windows` runs them): the exec cases and the storage
         // texture check through the emitted DXIL on the GPU and on WARP, with the debug layer on (`src/spirv_exec_tests.zig`).
@@ -417,11 +417,11 @@ pub const GpuBackends = enum {
     @"vulkan,d3d12",
 };
 
-/// Whether a port with D3D12 as its only backend builds: false until the D3D12 backend makes every object (its slices,
-/// `docs/design/d3d12-backend.md`), whose unions in `src/port/hal.zig` have no value in such a build before then. Meanwhile
-/// `-Dgpu-backends=d3d12` builds its shaders (DXIL alone) and a `wgz` module whose compilation fails saying so. A port-unit
-/// test fails when this disagrees with what D3D12 makes, so the slice that completes it flips this.
-const d3d12_alone_builds = false;
+/// Whether a port with D3D12 as its only backend builds: true since the D3D12 backend makes every object (B7,
+/// `docs/design/d3d12-backend.md`); before, its unions in `src/port/hal.zig` had no value in such a build, and `-Dgpu-backends=d3d12`
+/// built its shaders and a `wgz` module whose compilation failed saying so. A port-unit test fails when this disagrees with what
+/// D3D12 makes.
+const d3d12_alone_builds = true;
 
 /// The compile error of a `wgz` module with D3D12 alone while `d3d12_alone_builds` is false.
 const d3d12_alone_message = "-Dgpu-backends=d3d12: the D3D12 backend does not make every object yet, so it cannot be the port's only backend; use -Dgpu-backends=vulkan,d3d12";

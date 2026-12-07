@@ -47,8 +47,11 @@ pub const TextureView = struct {
     heap: Heap = .rtv,
     slot: u32 = 0,
     handle: dc.D3D12_CPU_DESCRIPTOR_HANDLE = .{},
-    /// The subresource an attachment view shows (its first plane's).
+    /// The subresource an attachment view shows (its first plane's), and how far its second plane's is from it.
     sub: u32 = 0,
+    plane_stride: u32 = 0,
+    /// A depth-stencil view's description, from which a pass that holds an aspect read-only writes the read-only view it sets.
+    dsv: dc.D3D12_DEPTH_STENCIL_VIEW_DESC = .{},
 };
 
 /// How many render-target views, and how many depth-stencil views, a device holds at once: one per back buffer of every swapchain
@@ -208,7 +211,7 @@ pub fn createView(rtvs: *CpuHeap, dsvs: *CpuHeap, device: *dc.ID3D12Device, tex:
         const h = dsvs.handle(slot);
         const desc = dsvDesc(tex, info.base_mip, info.base_layer, 1);
         d3d.invoke(device, "CreateDepthStencilView", .{ tex.resource, &desc, h });
-        return .{ .resource = tex.resource, .heap = .dsv, .slot = slot, .handle = h, .sub = tex.shape.index(info.base_mip, info.base_layer, 0) };
+        return .{ .resource = tex.resource, .heap = .dsv, .slot = slot, .handle = h, .sub = tex.shape.index(info.base_mip, info.base_layer, 0), .plane_stride = tex.shape.mips * tex.shape.layers, .dsv = desc };
     }
     const slot = try rtvs.take();
     const h = rtvs.handle(slot);

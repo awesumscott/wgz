@@ -211,10 +211,10 @@ pub fn createRenderPipeline(dev: *Device, src: *const render_pipeline.Source) (h
     const a = arena.allocator();
 
     var shader_stages: [2]vc.VkPipelineShaderStageCreateInfo = undefined;
-    shader_stages[0] = .{ .sType = vc.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = vc.VK_SHADER_STAGE_VERTEX_BIT, .module = src.vs_module.vulkan.handle, .pName = src.vs_name.ptr };
+    shader_stages[0] = .{ .sType = vc.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = vc.VK_SHADER_STAGE_VERTEX_BIT, .module = src.vs_module.vulkan.handle, .pName = src.vs.name.ptr };
     var stage_count: u32 = 1;
     if (src.fs_module) |m| {
-        shader_stages[1] = .{ .sType = vc.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = vc.VK_SHADER_STAGE_FRAGMENT_BIT, .module = m.vulkan.handle, .pName = src.fs_name.ptr };
+        shader_stages[1] = .{ .sType = vc.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = vc.VK_SHADER_STAGE_FRAGMENT_BIT, .module = m.vulkan.handle, .pName = src.fs.name.ptr };
         stage_count = 2;
     }
 

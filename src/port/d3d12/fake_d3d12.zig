@@ -213,6 +213,23 @@ pub const Seen = struct {
     last_dispatch: struct { count: [3]u32 = .{ 0, 0, 0 }, constants: ?[3]u32 = null, pipeline: usize = 0, descriptors: u32 = 0 } = .{},
     /// Dispatches that read a buffer an earlier dispatch wrote through a UAV with no barrier between.
     uav_hazards: u32 = 0,
+    /// Storage filters pushed on an info queue.
+    storage_filters: u32 = 0,
+    /// Draws executed, with what the last ran with: its system constants (null when none were set), its pipeline state, the
+    /// strides of the vertex buffers it read, and how many descriptors its tables named.
+    draws: u32 = 0,
+    last_draw: struct { constants: ?[2]u32 = null, pipeline: usize = 0, strides: [16]u32 = @splat(0), descriptors: u32 = 0, topology: u32 = 0 } = .{},
+    /// Graphics root signatures set, and the last blend factor set.
+    graphics_roots_set: u32 = 0,
+    blend_factor: [4]f32 = @splat(-1),
+    /// Resolves executed; depth-stencil views set read-only by a pass, with the flags of the last.
+    resolves: u32 = 0,
+    read_only_depth: u32 = 0,
+    read_only_flags: u32 = 0,
+    /// Query heaps alive, timestamps written and copied out.
+    live_query_heaps: i32 = 0,
+    timestamps: u32 = 0,
+    query_copies: u32 = 0,
 };
 
 pub var config: Config = .{};
@@ -373,6 +390,9 @@ const InfoQueue = struct {
     used: bool = false,
     messages: [8]Message = undefined,
     count: usize = 0,
+    /// The message ids a storage filter denies (`PushStorageFilter`).
+    denied: [8]dc.D3D12_MESSAGE_ID = undefined,
+    denied_count: usize = 0,
 };
 var info_queues: [8]InfoQueue = @splat(.{});
 
@@ -518,7 +538,18 @@ fn clearMessages(this: [*c]dc.ID3D12InfoQueue) callconv(.c) void {
     of(InfoQueue, this).count = 0;
 }
 
-const info_vtbl: dc.ID3D12InfoQueueVtbl = .{ .Release = infoRelease, .GetNumStoredMessages = storedMessages, .GetMessageA = getMessage, .ClearStoredMessages = clearMessages };
+/// Keeps the ids a filter denies out of the queue's storage; the fake takes a deny list of ids alone.
+fn pushStorageFilter(this: [*c]dc.ID3D12InfoQueue, filter: [*c]dc.D3D12_INFO_QUEUE_FILTER) callconv(.c) HRESULT {
+    const q = of(InfoQueue, this);
+    const deny = filter.*.DenyList;
+    if (gpu.bad(filter.*.AllowList.NumIDs != 0 or deny.NumCategories != 0 or deny.NumSeverities != 0 or deny.NumIDs > q.denied.len, @src())) return d3d.E_INVALIDARG;
+    for (deny.pIDList[0..deny.NumIDs], q.denied[0..deny.NumIDs]) |id, *out| out.* = id;
+    q.denied_count = deny.NumIDs;
+    seen.storage_filters += 1;
+    return d3d.S_OK;
+}
+
+const info_vtbl: dc.ID3D12InfoQueueVtbl = .{ .Release = infoRelease, .GetNumStoredMessages = storedMessages, .GetMessageA = getMessage, .ClearStoredMessages = clearMessages, .PushStorageFilter = pushStorageFilter };
 
 // ---------------------------------------------------------------- queues, fences and command lists
 
@@ -570,8 +601,36 @@ const ListObj = struct {
     pso: ?usize = null,
     compute_args: [64]?Table = @splat(null),
     constants: ?[3]u32 = null,
+    /// Draws' state: the tables set by root parameter, the system constants, the topology, the vertex buffers and the index buffer.
+    graphics_args: [64]?Table = @splat(null),
+    draw_constants: ?[2]u32 = null,
+    topology: u32 = 0,
+    vertex: [16]?VertexView = @splat(null),
+    index: ?IndexView = null,
     /// What it recorded since its last reset, executed in order by `ExecuteCommandLists`.
     cmds: std.ArrayList(Cmd) = .empty,
+};
+
+/// A vertex buffer view as set: the buffer, where it starts in it, how much of it, and the stride.
+const VertexView = struct { res: usize, offset: u64, size: u32, stride: u32 };
+
+/// An index buffer view as set.
+const IndexView = struct { res: usize, offset: u64, size: u32, format: dc.DXGI_FORMAT };
+
+/// A draw as recorded: its counts, its pipeline state, its system constants and view tables, and what the input assembler had.
+const Draw = struct {
+    indexed: bool,
+    count: u32,
+    instances: u32,
+    first: u32,
+    base_vertex: i32,
+    first_instance: u32,
+    pso: usize,
+    constants: ?[2]u32,
+    tables: [8]?Table,
+    topology: u32,
+    vertex: [16]?VertexView,
+    index: ?IndexView,
 };
 
 /// A command as a list records it, with the descriptors it names already read (D3D12 reads a CPU descriptor when the command is
@@ -584,7 +643,12 @@ const Cmd = union(enum) {
     copy_region: struct { dst: Loc, src: Loc, at: [3]u32, box: ?dc.D3D12_BOX },
     table: Table,
     dispatch: Dispatch,
-    targets: struct { count: u32, res: [8]usize },
+    targets: struct { count: u32, colors: [8]Descriptor, depth: ?Descriptor },
+    blend_factor: [4]f32,
+    draw: Draw,
+    resolve: struct { dst: usize, dst_sub: u32, src: usize, src_sub: u32, format: dc.DXGI_FORMAT },
+    timestamp: struct { heap: usize, index: u32 },
+    resolve_queries: struct { heap: usize, first: u32, count: u32, dst: usize, offset: u64 },
     discard: struct { res: usize, sub: u32 },
     viewport: gpu.Viewport,
     scissor: gpu.Rect,
@@ -698,6 +762,8 @@ const device_vtbl: dc.ID3D12DeviceVtbl = .{
     .CreateUnorderedAccessView = createUnorderedAccessView,
     .CreateSampler = createSampler,
     .CreateComputePipelineState = createComputePipelineState,
+    .CreateGraphicsPipelineState = createGraphicsPipelineState,
+    .CreateQueryHeap = createQueryHeap,
 };
 
 fn queueRelease(this: [*c]dc.ID3D12CommandQueue) callconv(.c) c_ulong {
@@ -714,6 +780,9 @@ fn execute(this: [*c]dc.ID3D12CommandQueue, count: dc.UINT, submitted: [*c]const
         q.unsignalled[q.unsignalled_count] = l.allocator;
         q.unsignalled_count += 1;
         for (l.cmds.items) |cmd| run(cmd);
+        // A list's targets end with it.
+        flushClears();
+        open_pass = null;
     }
     decay();
 }
@@ -737,6 +806,11 @@ fn queueSignal(this: [*c]dc.ID3D12CommandQueue, fence: [*c]dc.ID3D12Fence, value
         p.touched = false;
         p.fence = f;
         p.inflight = value;
+    };
+    for (&query_heaps) |*h| if (h.used and h.touched) {
+        h.touched = false;
+        h.fence = f;
+        h.inflight = value;
     };
     q.signals[q.pending] = .{ .fence = f, .value = value };
     q.pending += 1;
@@ -876,6 +950,16 @@ const list_vtbl: dc.ID3D12GraphicsCommandListVtbl = .{
     .SetPipelineState = setPipelineState,
     .SetComputeRoot32BitConstants = setComputeConstants,
     .Dispatch = dispatch,
+    .IASetPrimitiveTopology = setTopology,
+    .IASetVertexBuffers = setVertexBuffers,
+    .IASetIndexBuffer = setIndexBuffer,
+    .SetGraphicsRoot32BitConstants = setGraphicsConstants,
+    .DrawInstanced = drawInstanced,
+    .DrawIndexedInstanced = drawIndexedInstanced,
+    .OMSetBlendFactor = setBlendFactor,
+    .ResolveSubresource = resolveSubresource,
+    .EndQuery = endQuery,
+    .ResolveQueryData = resolveQueryData,
 };
 
 // ---------------------------------------------------------------- windows
@@ -945,7 +1029,7 @@ const ResourceObj = struct {
     /// A buffer a dispatch wrote through a UAV, with no barrier on it since.
     uav_written: bool = false,
 };
-var resources: [64]ResourceObj = @splat(.{});
+var resources: [256]ResourceObj = @splat(.{});
 
 fn resourceIndex(r: [*c]dc.ID3D12Resource) usize {
     return (@intFromPtr(of(ResourceObj, r)) - @intFromPtr(&resources)) / @sizeOf(ResourceObj);
@@ -1069,7 +1153,8 @@ const descriptor_increment = 32;
 
 /// A view as a CPU descriptor holds it: the resource, the format it reads, and its subresources (`count` layers from `first` of mip
 /// `mip`; every depth slice of a 3D texture's mip).
-const Descriptor = struct { res: ?usize = null, format: dc.DXGI_FORMAT = 0, mip: u32 = 0, first: u32 = 0, count: u32 = 1 };
+/// A depth-stencil view also keeps its read-only flags.
+const Descriptor = struct { res: ?usize = null, format: dc.DXGI_FORMAT = 0, mip: u32 = 0, first: u32 = 0, count: u32 = 1, flags: u32 = 0 };
 
 /// A view or sampler as a shader-visible heap holds it. All zeros is an empty slot, so a heap of a million of them costs only the
 /// pages it uses (fresh pages are zero).
@@ -1371,6 +1456,7 @@ fn createDepthStencilView(_: [*c]dc.ID3D12Device, res: [*c]dc.ID3D12Resource, de
     }
     _ = gpu.bad((desc.*.ViewDimension == dc.D3D12_DSV_DIMENSION_TEXTURE2D) != (r.layers == 1 and r.samples == 1), @src());
     if (gpu.bad(v.mip >= r.mips or v.first + v.count > r.layers, @src())) return;
+    v.flags = desc.*.Flags;
     d.* = v;
 }
 
@@ -1533,9 +1619,17 @@ fn setComputeRoot(this: [*c]dc.ID3D12GraphicsCommandList, rs: [*c]dc.ID3D12RootS
     seen.compute_roots_set += 1;
 }
 
+/// Sets the root signature of draws, forgetting the tables and constants set under another, as `setComputeRoot`.
 fn setGraphicsRoot(this: [*c]dc.ID3D12GraphicsCommandList, rs: [*c]dc.ID3D12RootSignature) callconv(.c) void {
     const l = recording(this) orelse return;
-    l.roots[1] = rootIndex(rs);
+    const r = rootIndex(rs);
+    if (gpu.bad(!roots[r].used, @src())) return;
+    if (l.roots[1] != r) {
+        l.graphics_args = @splat(null);
+        l.draw_constants = null;
+    }
+    l.roots[1] = r;
+    seen.graphics_roots_set += 1;
 }
 
 /// Records a descriptor table set for dispatches (`which` 0) or draws (1): the root signature set has the parameter as a table,
@@ -1556,7 +1650,7 @@ fn setTable(this: [*c]dc.ID3D12GraphicsCommandList, which: usize, index: dc.UINT
     if (gpu.bad(at.slot + p.count > h.shader.len, @src())) return;
     const tab: Table = .{ .heap = at.heap, .slot = at.slot, .count = p.count, .gens = gensOf(h, at.slot, p.count) };
     record(l, .{ .table = tab });
-    if (which == 0) l.compute_args[index] = tab;
+    if (which == 0) l.compute_args[index] = tab else l.graphics_args[index] = tab;
     seen.tables_set += 1;
 }
 
@@ -1599,6 +1693,18 @@ const PipelineObj = struct {
     touched: bool = false,
     fence: ?usize = null,
     inflight: u64 = 0,
+    /// A render pipeline's: what its attachments must be (formats, sample count), whether it writes depth or stencil, its topology
+    /// type and strip cut value, and the vertex buffer slots its input layout reads.
+    graphics: bool = false,
+    rtv_count: u32 = 0,
+    rtv_formats: [8]dc.DXGI_FORMAT = @splat(0),
+    dsv_format: dc.DXGI_FORMAT = 0,
+    samples: u32 = 1,
+    depth_write: bool = false,
+    stencil_write: bool = false,
+    topology_type: u32 = 0,
+    cut: u32 = 0,
+    slots: u32 = 0,
 };
 var pipelines: [16]PipelineObj = @splat(.{});
 
@@ -1631,28 +1737,119 @@ fn createComputePipelineState(_: [*c]dc.ID3D12Device, desc: [*c]const dc.D3D12_C
     if (gpu.bad(!d3d.sameGuid(riid, &d3d.iid.ID3D12PipelineState) or d.pRootSignature == null or d.NodeMask != 0 or d.Flags != 0 or d.CachedPSO.CachedBlobSizeInBytes != 0, @src())) return d3d.E_INVALIDARG;
     const r = rootIndex(d.pRootSignature);
     if (gpu.bad(!roots[r].used, @src())) return d3d.E_INVALIDARG;
-    if (d.CS.pShaderBytecode == null or d.CS.BytecodeLength < dxil_container.header_size) return badShader();
-    const bytes = @as([*]const u8, @ptrCast(d.CS.pShaderBytecode.?))[0..d.CS.BytecodeLength];
-    if (!std.mem.eql(u8, bytes[0..4], &dxil_container.magic) or std.mem.readInt(u32, bytes[24..28], .little) != bytes.len) return badShader();
-    if (!std.mem.eql(u8, bytes[dxil_container.digest_offset..][0..16], &dxil_container.digest(bytes))) return badShader();
     var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
     defer arena.deinit();
-    const parsed = dxil_container.parse(arena.allocator(), bytes) catch return badShader();
-    const program = dxil_container.parseProgram(parsed.part("DXIL") orelse return badShader()) catch return badShader();
-    if (program.kind != .compute) return badShader();
-    const bindings = dxil_resources.readPsv(arena.allocator(), parsed.part("PSV0") orelse return badShader()) catch return badShader();
-    const root = &roots[r];
-    for (bindings) |b| {
-        const want: Register = .{ .class = rangeType(b.class), .space = b.space, .register = b.register };
-        for (root.regs[0..root.reg_count]) |have| {
-            if (std.meta.eql(have, want)) break;
-        } else return badShader();
-    }
+    _ = shaderParts(arena.allocator(), d.CS, .compute, r) orelse return badShader();
     const i = take(&pipelines);
     pipelines[i].root = r;
     seen.live_pipelines += 1;
     seen.pipelines_made += 1;
     out.* = &pipelines[i].com;
+    return d3d.S_OK;
+}
+
+/// A container's parts.
+const Parts = @typeInfo(@typeInfo(@TypeOf(dxil_container.parse)).@"fn".return_type.?).error_union.payload;
+
+/// The parts of the container `code`, checked as the runtime checks a shader: its size, its digest against its hash, a program of
+/// `kind`, and every binding of its `PSV0` among root signature `r`'s registers. Null when it is refused.
+fn shaderParts(a: std.mem.Allocator, code: dc.D3D12_SHADER_BYTECODE, kind: dxil_container.ShaderKind, r: usize) ?Parts {
+    if (code.pShaderBytecode == null or code.BytecodeLength < dxil_container.header_size) return null;
+    const bytes = @as([*]const u8, @ptrCast(code.pShaderBytecode.?))[0..code.BytecodeLength];
+    if (!std.mem.eql(u8, bytes[0..4], &dxil_container.magic) or std.mem.readInt(u32, bytes[24..28], .little) != bytes.len) return null;
+    if (!std.mem.eql(u8, bytes[dxil_container.digest_offset..][0..16], &dxil_container.digest(bytes))) return null;
+    const parsed = dxil_container.parse(a, bytes) catch return null;
+    const program = dxil_container.parseProgram(parsed.part("DXIL") orelse return null) catch return null;
+    if (program.kind != kind) return null;
+    const bindings = dxil_resources.readPsv(a, parsed.part("PSV0") orelse return null) catch return null;
+    const root = &roots[r];
+    for (bindings) |b| {
+        const want: Register = .{ .class = rangeType(b.class), .space = b.space, .register = b.register };
+        for (root.regs[0..root.reg_count]) |have| {
+            if (std.meta.eql(have, want)) break;
+        } else return null;
+    }
+    return parsed;
+}
+
+/// Bytes of a vertex attribute of input-layout format `f`, or null for one the fake does not take.
+fn vertexBytes(f: dc.DXGI_FORMAT) ?u32 {
+    return switch (f) {
+        dc.DXGI_FORMAT_R32G32B32_FLOAT, dc.DXGI_FORMAT_R32G32B32_UINT, dc.DXGI_FORMAT_R32G32B32_SINT => 12,
+        dc.DXGI_FORMAT_UNKNOWN => null,
+        else => bytesOf(f),
+    };
+}
+
+/// The locations a vertex shader's input signature (`ISG1`) reads as `LOC`, as a mask, or null for a part that does not parse.
+fn vertexInputs(isg1: []const u8) ?u32 {
+    if (isg1.len < 8) return null;
+    const count = std.mem.readInt(u32, isg1[0..4], .little);
+    const at = std.mem.readInt(u32, isg1[4..8], .little);
+    if (at + @as(u64, count) * 32 > isg1.len) return null;
+    var mask: u32 = 0;
+    for (0..count) |k| {
+        const e = isg1[at + k * 32 ..][0..32];
+        const name_at = std.mem.readInt(u32, e[4..8], .little);
+        if (name_at >= isg1.len) return null;
+        const name = std.mem.sliceTo(isg1[name_at..], 0);
+        // System values (SV_VertexID, SV_InstanceID) come from no buffer.
+        if (std.mem.readInt(u32, e[12..16], .little) != 0) continue;
+        if (!std.mem.eql(u8, name, "LOC")) return null;
+        mask |= @as(u32, 1) << @intCast(std.mem.readInt(u32, e[8..12], .little));
+    }
+    return mask;
+}
+
+/// `CreateGraphicsPipelineState`, checked as the runtime checks it: a live root signature; a vertex shader and, if any, a pixel
+/// shader, each checked as `shaderParts` checks one; an input layout of `LOC` elements of known formats with one for every location
+/// the vertex shader reads; up to 8 render target formats and none past their count; a sample count of 1 or 4; a topology type.
+fn createGraphicsPipelineState(_: [*c]dc.ID3D12Device, desc: [*c]const dc.D3D12_GRAPHICS_PIPELINE_STATE_DESC, riid: [*c]const dc.IID, out: [*c]?*anyopaque) callconv(.c) HRESULT {
+    const d = desc.*;
+    if (gpu.bad(!d3d.sameGuid(riid, &d3d.iid.ID3D12PipelineState) or d.pRootSignature == null or d.NodeMask != 0 or d.Flags != 0 or d.CachedPSO.CachedBlobSizeInBytes != 0, @src())) return d3d.E_INVALIDARG;
+    if (gpu.bad(d.DS.pShaderBytecode != null or d.HS.pShaderBytecode != null or d.GS.pShaderBytecode != null or d.StreamOutput.NumEntries != 0, @src())) return d3d.E_INVALIDARG;
+    const r = rootIndex(d.pRootSignature);
+    if (gpu.bad(!roots[r].used, @src())) return d3d.E_INVALIDARG;
+    var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    defer arena.deinit();
+    const vs = shaderParts(arena.allocator(), d.VS, .vertex, r) orelse return badShader();
+    if (d.PS.pShaderBytecode != null) _ = shaderParts(arena.allocator(), d.PS, .pixel, r) orelse return badShader();
+    const reads = vertexInputs(vs.part("ISG1") orelse return badShader()) orelse return badShader();
+    var given: u32 = 0;
+    var slots: u32 = 0;
+    const elements = if (d.InputLayout.NumElements == 0) &[0]dc.D3D12_INPUT_ELEMENT_DESC{} else d.InputLayout.pInputElementDescs[0..d.InputLayout.NumElements];
+    for (elements) |e| {
+        const per_instance = e.InputSlotClass == dc.D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA;
+        if (gpu.bad(!std.mem.eql(u8, std.mem.span(e.SemanticName), "LOC") or e.SemanticIndex >= 32 or vertexBytes(e.Format) == null or e.InputSlot >= 16 or e.InstanceDataStepRate != @intFromBool(per_instance), @src())) return d3d.E_INVALIDARG;
+        given |= @as(u32, 1) << @intCast(e.SemanticIndex);
+        slots |= @as(u32, 1) << @intCast(e.InputSlot);
+    }
+    if (gpu.bad(reads & ~given != 0, @src())) return d3d.E_INVALIDARG;
+    const n = d.NumRenderTargets;
+    if (gpu.bad(n > 8 or (d.SampleDesc.Count != 1 and d.SampleDesc.Count != 4) or d.PrimitiveTopologyType == dc.D3D12_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED or d.SampleMask == 0, @src())) return d3d.E_INVALIDARG;
+    for (d.RTVFormats[n..]) |f| if (gpu.bad(f != dc.DXGI_FORMAT_UNKNOWN, @src())) return d3d.E_INVALIDARG;
+    for (d.BlendState.RenderTarget[0..n]) |b| {
+        // D3D12 takes no colour factor for alpha.
+        const colour = [_]dc.D3D12_BLEND{ dc.D3D12_BLEND_SRC_COLOR, dc.D3D12_BLEND_INV_SRC_COLOR, dc.D3D12_BLEND_DEST_COLOR, dc.D3D12_BLEND_INV_DEST_COLOR };
+        if (gpu.bad(b.BlendEnable != 0 and (std.mem.indexOfScalar(dc.D3D12_BLEND, &colour, b.SrcBlendAlpha) != null or std.mem.indexOfScalar(dc.D3D12_BLEND, &colour, b.DestBlendAlpha) != null), @src())) return d3d.E_INVALIDARG;
+    }
+    const i = take(&pipelines);
+    const p = &pipelines[i];
+    p.root = r;
+    p.graphics = true;
+    p.rtv_count = n;
+    p.rtv_formats = d.RTVFormats;
+    p.dsv_format = d.DSVFormat;
+    p.samples = d.SampleDesc.Count;
+    const ds = d.DepthStencilState;
+    p.depth_write = ds.DepthEnable != 0 and ds.DepthWriteMask == dc.D3D12_DEPTH_WRITE_MASK_ALL;
+    p.stencil_write = ds.StencilEnable != 0 and ds.StencilWriteMask != 0;
+    p.topology_type = @intCast(d.PrimitiveTopologyType);
+    p.cut = @intCast(d.IBStripCutValue);
+    p.slots = slots;
+    seen.live_pipelines += 1;
+    seen.pipelines_made += 1;
+    out.* = &p.com;
     return d3d.S_OK;
 }
 
@@ -1691,7 +1888,7 @@ fn dispatch(this: [*c]dc.ID3D12GraphicsCommandList, x: dc.UINT, y: dc.UINT, z: d
     const l = recording(this) orelse return;
     const pso = l.pso orelse return gpu.violate(@src());
     const r = l.roots[0] orelse return gpu.violate(@src());
-    if (gpu.bad(pipelines[pso].root != r, @src())) return;
+    if (gpu.bad(pipelines[pso].root != r or pipelines[pso].graphics, @src())) return;
     var cmd: Dispatch = .{ .count = .{ x, y, z }, .pso = pso, .constants = l.constants, .tables = @splat(null) };
     var views: usize = 0;
     for (roots[r].params[0..roots[r].count], 0..) |p, k| if (p.table) {
@@ -1747,6 +1944,387 @@ fn runDispatch(dis: Dispatch) void {
     seen.last_dispatch = .{ .count = dis.count, .constants = dis.constants, .pipeline = dis.pso, .descriptors = descriptors };
     if (gpu.log.dispatches < gpu.log.dispatch_log.len) gpu.log.dispatch_log[gpu.log.dispatches] = .{ .count = dis.count };
     gpu.log.dispatches += 1;
+}
+
+// ---------------------------------------------------------------- draws
+
+/// The buffer and offset a GPU virtual address names (`addressOf`), or null (a violation) when it names no live buffer.
+fn bufferAt(va: u64) ?struct { res: usize, offset: u64 } {
+    const i = (va >> 40) -% 1;
+    if (gpu.bad(i >= resources.len or !resources[i].used or !resources[i].buffer, @src())) return null;
+    return .{ .res = i, .offset = va & ((1 << 40) - 1) };
+}
+
+fn setTopology(this: [*c]dc.ID3D12GraphicsCommandList, t: dc.D3D12_PRIMITIVE_TOPOLOGY) callconv(.c) void {
+    const l = recording(this) orelse return;
+    l.topology = @intCast(t);
+}
+
+/// Sets vertex buffer views, each inside its buffer.
+fn setVertexBuffers(this: [*c]dc.ID3D12GraphicsCommandList, start: dc.UINT, count: dc.UINT, views: [*c]const dc.D3D12_VERTEX_BUFFER_VIEW) callconv(.c) void {
+    const l = recording(this) orelse return;
+    if (gpu.bad(start + count > l.vertex.len or views == null, @src())) return;
+    for (views[0..count], start..) |v, slot| {
+        const at = bufferAt(v.BufferLocation) orelse return;
+        if (gpu.bad(v.SizeInBytes == 0 or at.offset + v.SizeInBytes > gpu.bufs[resources[at.res].slot].size, @src())) return;
+        l.vertex[slot] = .{ .res = at.res, .offset = at.offset, .size = v.SizeInBytes, .stride = v.StrideInBytes };
+    }
+}
+
+/// Sets the index buffer view: 16- or 32-bit indices inside the buffer.
+fn setIndexBuffer(this: [*c]dc.ID3D12GraphicsCommandList, view: [*c]const dc.D3D12_INDEX_BUFFER_VIEW) callconv(.c) void {
+    const l = recording(this) orelse return;
+    if (gpu.bad(view == null, @src())) return;
+    const v = view.*;
+    const at = bufferAt(v.BufferLocation) orelse return;
+    if (gpu.bad((v.Format != dc.DXGI_FORMAT_R16_UINT and v.Format != dc.DXGI_FORMAT_R32_UINT) or at.offset + v.SizeInBytes > gpu.bufs[resources[at.res].slot].size, @src())) return;
+    l.index = .{ .res = at.res, .offset = at.offset, .size = v.SizeInBytes, .format = v.Format };
+}
+
+/// Sets the system constants for draws: the first two words of the root signature's three (the first vertex and instance).
+fn setGraphicsConstants(this: [*c]dc.ID3D12GraphicsCommandList, index: dc.UINT, count: dc.UINT, data: ?*const anyopaque, offset: dc.UINT) callconv(.c) void {
+    const l = recording(this) orelse return;
+    const r = l.roots[1] orelse return gpu.violate(@src());
+    if (gpu.bad(index >= roots[r].count or roots[r].params[index].constants != 3 or count != 2 or offset != 0, @src())) return;
+    l.draw_constants = @as(*const [2]u32, @ptrCast(@alignCast(data.?))).*;
+}
+
+fn drawInstanced(this: [*c]dc.ID3D12GraphicsCommandList, vertices: dc.UINT, instances: dc.UINT, first: dc.UINT, first_instance: dc.UINT) callconv(.c) void {
+    recordDraw(this, false, vertices, instances, first, 0, first_instance);
+}
+
+fn drawIndexedInstanced(this: [*c]dc.ID3D12GraphicsCommandList, indices: dc.UINT, instances: dc.UINT, first: dc.UINT, base_vertex: dc.INT, first_instance: dc.UINT) callconv(.c) void {
+    recordDraw(this, true, indices, instances, first, base_vertex, first_instance);
+}
+
+/// Records a draw, which needs a render pipeline made over the root signature set for draws, every table that root signature has
+/// set, and a topology.
+fn recordDraw(this: [*c]dc.ID3D12GraphicsCommandList, indexed: bool, count: u32, instances: u32, first: u32, base_vertex: i32, first_instance: u32) void {
+    const l = recording(this) orelse return;
+    const pso = l.pso orelse return gpu.violate(@src());
+    const r = l.roots[1] orelse return gpu.violate(@src());
+    if (gpu.bad(pipelines[pso].root != r or !pipelines[pso].graphics or l.topology == 0, @src())) return;
+    var cmd: Draw = .{ .indexed = indexed, .count = count, .instances = instances, .first = first, .base_vertex = base_vertex, .first_instance = first_instance, .pso = pso, .constants = l.draw_constants, .tables = @splat(null), .topology = l.topology, .vertex = l.vertex, .index = l.index };
+    var views: usize = 0;
+    for (roots[r].params[0..roots[r].count], 0..) |p, k| if (p.table) {
+        const tab = l.graphics_args[k] orelse return gpu.violate(@src());
+        if (p.samplers) continue;
+        cmd.tables[views] = tab;
+        views += 1;
+    };
+    record(l, .{ .draw = cmd });
+}
+
+fn setBlendFactor(this: [*c]dc.ID3D12GraphicsCommandList, factor: [*c]const dc.FLOAT) callconv(.c) void {
+    const l = recording(this) orelse return;
+    record(l, .{ .blend_factor = if (factor == null) @splat(1) else factor[0..4].* });
+}
+
+/// The render targets the executing list set last, and the slot of `gpu.log.pass_log` its pass's record is in (null past them).
+const OpenPass = struct { count: u32, colors: [8]Descriptor, depth: ?Descriptor, record: ?usize };
+var open_pass: ?OpenPass = null;
+
+/// A clear executed since the last command that was not one: counted as its pass's when the targets set next are its view's,
+/// else as a zero-fill. `aspects` is a render target's 0, or a depth-stencil clear's flags.
+const PendingClear = struct { view: Descriptor, aspects: dc.D3D12_CLEAR_FLAGS, depth: f32 = 0, stencil: u8 = 0 };
+var pending_clears: [16]PendingClear = undefined;
+var pending_count: usize = 0;
+
+fn pendClear(p: PendingClear) void {
+    if (pending_count == pending_clears.len) flushClears();
+    pending_clears[pending_count] = p;
+    pending_count += 1;
+}
+
+/// Counts the clears waiting as zero-fills.
+fn flushClears() void {
+    gpu.log.clears += @intCast(pending_count);
+    pending_count = 0;
+}
+
+/// Whether two views show the same subresources.
+fn sameView(a: Descriptor, b: Descriptor) bool {
+    return a.res == b.res and a.mip == b.mip and a.first == b.first;
+}
+
+/// Whether a stencil plane's states let a depth-stencil view of `flags` be set on subresource `sub` of `r`: a read-only aspect in
+/// `DEPTH_READ` (or `DEPTH_WRITE`), a written one in `DEPTH_WRITE` alone.
+fn holdsDepth(r: *ResourceObj, sub: u32, read_only: bool) bool {
+    r.touched = true;
+    const st = r.subs[sub];
+    if (st == dc.D3D12_RESOURCE_STATE_DEPTH_WRITE or (read_only and st & dc.D3D12_RESOURCE_STATE_DEPTH_READ != 0 and st & write_states == 0)) return true;
+    gpu.violate(@src());
+    return false;
+}
+
+/// Executes `OMSetRenderTargets`: each target in `RENDER_TARGET`, the depth-stencil view's planes in their depth state, and a pass
+/// begins, whose record says what each depth aspect started with (the clears just before, which it counts as its own) and
+/// keeps.
+fn runTargets(tg: @FieldType(Cmd, "targets")) void {
+    seen.target_sets += 1;
+    seen.render_targets = tg.count;
+    var rec: gpu.PassRecord = .{ .colors = tg.count };
+    for (tg.colors[0..tg.count]) |v| {
+        const r = &resources[v.res.?];
+        rec.samples = r.samples;
+        var layer = v.first;
+        while (layer < v.first + v.count) : (layer += 1) _ = holdsSub(r, indexOf(r, v.mip, layer, 0), dc.D3D12_RESOURCE_STATE_RENDER_TARGET);
+    }
+    if (tg.depth) |v| {
+        const r = &resources[v.res.?];
+        rec.samples = r.samples;
+        rec.depth = true;
+        rec.stencil = r.planes == 2;
+        const ro_depth = v.flags & dc.D3D12_DSV_FLAG_READ_ONLY_DEPTH != 0;
+        const ro_stencil = v.flags & dc.D3D12_DSV_FLAG_READ_ONLY_STENCIL != 0;
+        if (ro_depth or ro_stencil) seen.read_only_depth += 1;
+        seen.read_only_flags = v.flags;
+        _ = holdsDepth(r, indexOf(r, v.mip, v.first, 0), ro_depth);
+        if (r.planes == 2) _ = holdsDepth(r, indexOf(r, v.mip, v.first, 1), ro_stencil);
+        rec.depth_ops.store = if (ro_depth) .none else .store;
+        rec.stencil_ops.store = if (ro_stencil) .none else .store;
+    }
+    // The clears just before on the pass's views are its own.
+    for (pending_clears[0..pending_count]) |p| {
+        const color = for (tg.colors[0..tg.count]) |v| {
+            if (p.aspects == 0 and sameView(v, p.view)) break true;
+        } else false;
+        const depth = p.aspects != 0 and tg.depth != null and sameView(tg.depth.?, p.view);
+        if (color) {
+            gpu.log.pass_clears += 1;
+        } else if (depth) {
+            if (p.aspects & dc.D3D12_CLEAR_FLAG_DEPTH != 0) {
+                gpu.log.pass_clears += 1;
+                rec.depth_ops.load = .clear;
+                rec.depth_clear = p.depth;
+            }
+            if (p.aspects & dc.D3D12_CLEAR_FLAG_STENCIL != 0) {
+                gpu.log.pass_clears += 1;
+                rec.stencil_ops.load = .clear;
+                rec.stencil_clear = p.stencil;
+            }
+        } else gpu.log.clears += 1;
+    }
+    pending_count = 0;
+    for (tg.colors[0..tg.count]) |v| resources[v.res.?].touched = true;
+    var at: ?usize = null;
+    if (gpu.log.passes < gpu.log.pass_log.len) {
+        gpu.log.pass_log[gpu.log.passes] = rec;
+        at = gpu.log.passes;
+    }
+    gpu.log.passes += 1;
+    open_pass = .{ .count = tg.count, .colors = tg.colors, .depth = tg.depth, .record = at };
+}
+
+/// The topology type a draw's topology belongs to.
+fn topologyType(t: u32) u32 {
+    return switch (t) {
+        dc.D3D_PRIMITIVE_TOPOLOGY_POINTLIST => dc.D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT,
+        dc.D3D_PRIMITIVE_TOPOLOGY_LINELIST, dc.D3D_PRIMITIVE_TOPOLOGY_LINESTRIP => dc.D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE,
+        dc.D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, dc.D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP => dc.D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+        else => 0,
+    };
+}
+
+/// Executes a draw: in a pass whose targets are the formats and sample count its pipeline was made for, the depth-stencil view's
+/// format too, and not written through a read-only aspect; a topology of its pipeline's type; every descriptor of its view tables
+/// (each as set) naming a resource in the state its kind needs (a shader resource in a shader-resource state); a buffer in
+/// `VERTEX_AND_CONSTANT_BUFFER` at every slot its input layout reads; for an indexed draw an index buffer in `INDEX_BUFFER` whose
+/// format is the one the pipeline cuts strips at.
+fn runDraw(d: Draw) void {
+    const p = &pipelines[d.pso];
+    p.touched = true;
+    const pass = open_pass orelse return gpu.violate(@src());
+    if (gpu.bad(p.rtv_count != pass.count, @src())) return;
+    for (pass.colors[0..pass.count], p.rtv_formats[0..pass.count]) |v, f| {
+        if (gpu.bad(v.format != f or resources[v.res.?].samples != p.samples, @src())) return;
+    }
+    const dsv = pass.depth orelse Descriptor{};
+    if (gpu.bad(dsv.format != p.dsv_format, @src())) return;
+    if (pass.depth) |v| {
+        if (gpu.bad(resources[v.res.?].samples != p.samples, @src())) return;
+        if (gpu.bad((v.flags & dc.D3D12_DSV_FLAG_READ_ONLY_DEPTH != 0 and p.depth_write) or (v.flags & dc.D3D12_DSV_FLAG_READ_ONLY_STENCIL != 0 and p.stencil_write), @src())) return;
+    }
+    if (gpu.bad(topologyType(d.topology) != p.topology_type, @src())) return;
+    var descriptors: u32 = 0;
+    for (d.tables) |maybe| if (maybe) |tab| {
+        runTable(tab);
+        for (descriptor_heaps[tab.heap].shader[tab.slot..][0..tab.count]) |desc| {
+            descriptors += 1;
+            const r = &resources[desc.res - 1];
+            const shader_read = dc.D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | dc.D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            if (r.buffer) {
+                if (desc.kind == .srv) {
+                    _ = gpu.bad(r.state & shader_read == 0 and !(r.state == dc.D3D12_RESOURCE_STATE_COMMON and r.heap_type == dc.D3D12_HEAP_TYPE_DEFAULT), @src());
+                } else _ = holds(r, computeState(desc.kind));
+                continue;
+            }
+            const g = desc.range;
+            for (@as(usize, g.layer)..@as(usize, g.layer) + g.layers) |layer| for (@as(usize, g.mip)..@as(usize, g.mip) + g.mips) |mip| {
+                const sub = indexOf(r, @intCast(mip), @intCast(layer), g.plane);
+                r.touched = true;
+                if (desc.kind == .srv) {
+                    _ = gpu.bad(r.subs[sub] & shader_read == 0, @src());
+                } else _ = holdsSub(r, sub, dc.D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            };
+        }
+    };
+    var strides: [16]u32 = @splat(0);
+    for (0..16) |slot| if (p.slots & (@as(u32, 1) << @intCast(slot)) != 0) {
+        const v = d.vertex[slot] orelse return gpu.violate(@src());
+        if (!holds(&resources[v.res], dc.D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER)) return;
+        strides[slot] = v.stride;
+    };
+    if (d.indexed) {
+        const ix = d.index orelse return gpu.violate(@src());
+        if (!holds(&resources[ix.res], dc.D3D12_RESOURCE_STATE_INDEX_BUFFER)) return;
+        const cut: u32 = if (ix.format == dc.DXGI_FORMAT_R16_UINT) dc.D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFF else dc.D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFFFFFF;
+        if (gpu.bad(p.cut != dc.D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED and p.cut != cut, @src())) return;
+    }
+    seen.draws += 1;
+    seen.last_draw = .{ .constants = d.constants, .pipeline = d.pso, .strides = strides, .descriptors = descriptors, .topology = d.topology };
+    var info: gpu.Draw = .{
+        .indexed = d.indexed,
+        .count = d.count,
+        .instances = d.instances,
+        .first = d.first,
+        .base_vertex = d.base_vertex,
+        .first_instance = d.first_instance,
+        .pipeline = d.pso,
+        .sets = @splat(null),
+        .viewport = seen.viewport,
+        .scissor = seen.scissor,
+        .stencil_reference = seen.stencil_ref,
+        .vertex = @splat(null),
+        .index = if (d.index) |ix| .{ .buffer = ix.res, .offset = ix.offset, .index_type = @intCast(ix.format) } else null,
+    };
+    for (d.vertex, &info.vertex) |v, *out| out.* = if (v) |x| .{ .buffer = x.res, .offset = x.offset } else null;
+    if (gpu.log.draws < gpu.log.draw_log.len) gpu.log.draw_log[gpu.log.draws] = info;
+    gpu.log.draws += 1;
+}
+
+// ---------------------------------------------------------------- resolves
+
+fn resolveSubresource(this: [*c]dc.ID3D12GraphicsCommandList, dst: [*c]dc.ID3D12Resource, dst_sub: dc.UINT, src: [*c]dc.ID3D12Resource, src_sub: dc.UINT, f: dc.DXGI_FORMAT) callconv(.c) void {
+    const l = recording(this) orelse return;
+    const d = liveResource(dst) orelse return;
+    const s = liveResource(src) orelse return;
+    const dr = &resources[d];
+    const sr = &resources[s];
+    // A multisampled colour texture into a single-sampled one of its format, named in it.
+    if (gpu.bad(dr.buffer or sr.buffer or sr.samples == 1 or dr.samples != 1 or linearOf(dr.format) != linearOf(sr.format) or linearOf(f) != linearOf(sr.format) or dst_sub >= dr.subs.len or src_sub >= sr.subs.len, @src())) return;
+    record(l, .{ .resolve = .{ .dst = d, .dst_sub = dst_sub, .src = s, .src_sub = src_sub, .format = f } });
+}
+
+/// Executes a resolve, its source in `RESOLVE_SOURCE` and its destination in `RESOLVE_DEST`; the open pass's record counts it.
+fn runResolve(rs: @FieldType(Cmd, "resolve")) void {
+    const dr = &resources[rs.dst];
+    const sr = &resources[rs.src];
+    if (!holdsSub(sr, rs.src_sub, dc.D3D12_RESOURCE_STATE_RESOLVE_SOURCE) or !holdsSub(dr, rs.dst_sub, dc.D3D12_RESOURCE_STATE_RESOLVE_DEST)) return;
+    // The fake averages 8-bit unorm channels only.
+    const averages = switch (linearOf(sr.format)) {
+        dc.DXGI_FORMAT_R8_UNORM, dc.DXGI_FORMAT_R8G8_UNORM, dc.DXGI_FORMAT_R8G8B8A8_UNORM, dc.DXGI_FORMAT_B8G8R8A8_UNORM => true,
+        else => false,
+    };
+    const s = subOf(sr, rs.src_sub);
+    const d = subOf(dr, rs.dst_sub);
+    gpu.resolve(sr.slot, s[0], s[1], dr.slot, d[0], d[1], averages);
+    seen.resolves += 1;
+    if (open_pass) |p| if (p.record) |at| {
+        gpu.log.pass_log[at].resolves += 1;
+    };
+}
+
+// ---------------------------------------------------------------- queries
+
+const QueryHeapObj = struct {
+    com: dc.ID3D12QueryHeap = .{ .lpVtbl = @constCast(&query_heap_vtbl) },
+    used: bool = false,
+    count: u32 = 0,
+    /// Each query's value, and whether a list executed so far wrote it.
+    values: []u64 = &.{},
+    written: []bool = &.{},
+    /// Named by a list executed since the queue's last signal; then the fence and value of the signal after it.
+    touched: bool = false,
+    fence: ?usize = null,
+    inflight: u64 = 0,
+};
+var query_heaps: [8]QueryHeapObj = @splat(.{});
+
+/// The value the next timestamp takes: ticks, one apart.
+var clock: u64 = 1000;
+
+fn createQueryHeap(_: [*c]dc.ID3D12Device, desc: [*c]const dc.D3D12_QUERY_HEAP_DESC, riid: [*c]const dc.IID, out: [*c]?*anyopaque) callconv(.c) HRESULT {
+    if (gpu.bad(!d3d.sameGuid(riid, &d3d.iid.ID3D12QueryHeap) or desc.*.Type != dc.D3D12_QUERY_HEAP_TYPE_TIMESTAMP or desc.*.Count == 0 or desc.*.NodeMask != 0, @src())) return d3d.E_INVALIDARG;
+    if (fails("CreateQueryHeap")) return d3d.E_OUTOFMEMORY;
+    const i = take(&query_heaps);
+    const h = &query_heaps[i];
+    h.count = desc.*.Count;
+    h.values = std.heap.page_allocator.alloc(u64, h.count) catch @panic("fake_d3d12: out of memory");
+    h.written = std.heap.page_allocator.alloc(bool, h.count) catch @panic("fake_d3d12: out of memory");
+    @memset(h.written, false);
+    seen.live_query_heaps += 1;
+    out.* = &h.com;
+    return d3d.S_OK;
+}
+
+fn queryHeapIndex(this: [*c]dc.ID3D12QueryHeap) usize {
+    return (@intFromPtr(of(QueryHeapObj, this)) - @intFromPtr(&query_heaps)) / @sizeOf(QueryHeapObj);
+}
+
+/// Releases a query heap; one a submitted list still uses is a violation.
+fn queryHeapRelease(this: [*c]dc.ID3D12QueryHeap) callconv(.c) c_ulong {
+    const h = of(QueryHeapObj, this);
+    if (h.fence) |f| _ = gpu.bad(h.used and fences[f].completed < h.inflight and !gpu.dead, @src());
+    std.heap.page_allocator.free(h.values);
+    std.heap.page_allocator.free(h.written);
+    const out = drop(h, &seen.live_query_heaps);
+    h.* = .{};
+    return out;
+}
+
+const query_heap_vtbl: dc.ID3D12QueryHeapVtbl = .{ .Release = queryHeapRelease };
+
+/// Records a timestamp write: a live timestamp heap, a query it has.
+fn endQuery(this: [*c]dc.ID3D12GraphicsCommandList, heap: [*c]dc.ID3D12QueryHeap, kind: dc.D3D12_QUERY_TYPE, index: dc.UINT) callconv(.c) void {
+    const l = recording(this) orelse return;
+    const i = queryHeapIndex(heap);
+    if (gpu.bad(!query_heaps[i].used or kind != dc.D3D12_QUERY_TYPE_TIMESTAMP or index >= query_heaps[i].count, @src())) return;
+    record(l, .{ .timestamp = .{ .heap = i, .index = index } });
+}
+
+/// Records a copy of written timestamps into a buffer, at an offset on 8 bytes, inside it.
+fn resolveQueryData(this: [*c]dc.ID3D12GraphicsCommandList, heap: [*c]dc.ID3D12QueryHeap, kind: dc.D3D12_QUERY_TYPE, first: dc.UINT, count: dc.UINT, dst: [*c]dc.ID3D12Resource, offset: u64) callconv(.c) void {
+    const l = recording(this) orelse return;
+    const i = queryHeapIndex(heap);
+    const d = liveResource(dst) orelse return;
+    if (gpu.bad(!query_heaps[i].used or kind != dc.D3D12_QUERY_TYPE_TIMESTAMP or count == 0 or first + count > query_heaps[i].count or !resources[d].buffer or offset % 8 != 0 or offset + count * 8 > gpu.bufs[resources[d].slot].size, @src())) return;
+    record(l, .{ .resolve_queries = .{ .heap = i, .first = first, .count = count, .dst = d, .offset = offset } });
+}
+
+fn runTimestamp(ts: @FieldType(Cmd, "timestamp")) void {
+    const h = &query_heaps[ts.heap];
+    h.touched = true;
+    clock += 1;
+    h.values[ts.index] = clock;
+    h.written[ts.index] = true;
+    seen.timestamps += 1;
+    if (gpu.log.timestamp_writes < gpu.log.timestamp_log.len) gpu.log.timestamp_log[gpu.log.timestamp_writes] = .{ .pool = ts.heap, .query = ts.index, .stage = 0 };
+    gpu.log.timestamp_writes += 1;
+}
+
+/// Executes a copy of timestamps: each written, the buffer in `COPY_DEST`.
+fn runResolveQueries(rq: @FieldType(Cmd, "resolve_queries")) void {
+    const h = &query_heaps[rq.heap];
+    h.touched = true;
+    if (!holds(&resources[rq.dst], dc.D3D12_RESOURCE_STATE_COPY_DEST)) return;
+    const bytes = gpu.bufferBytes(resources[rq.dst].slot, rq.offset, @as(u64, rq.count) * 8) orelse return gpu.violate(@src());
+    for (0..rq.count) |k| {
+        const q = rq.first + k;
+        if (gpu.bad(!h.written[q], @src())) return;
+        std.mem.writeInt(u64, bytes[k * 8 ..][0..8], h.values[q], .little);
+    }
+    seen.query_copies += 1;
 }
 
 // ---------------------------------------------------------------- swapchains
@@ -2002,6 +2580,8 @@ fn clearDepthStencilView(this: [*c]dc.ID3D12GraphicsCommandList, dsv: dc.D3D12_C
     // A stencil clear needs a stencil plane, and a clear clears something.
     const known: dc.D3D12_CLEAR_FLAGS = dc.D3D12_CLEAR_FLAG_DEPTH | dc.D3D12_CLEAR_FLAG_STENCIL;
     if (gpu.bad(flags == 0 or flags & ~known != 0 or (flags & dc.D3D12_CLEAR_FLAG_STENCIL != 0 and resources[i].planes != 2), @src())) return;
+    // A read-only view's aspect is not cleared through it.
+    if (gpu.bad((flags & dc.D3D12_CLEAR_FLAG_DEPTH != 0 and d.flags & dc.D3D12_DSV_FLAG_READ_ONLY_DEPTH != 0) or (flags & dc.D3D12_CLEAR_FLAG_STENCIL != 0 and d.flags & dc.D3D12_DSV_FLAG_READ_ONLY_STENCIL != 0), @src())) return;
     record(l, .{ .clear_ds = .{ .view = d.*, .flags = flags, .depth = depth, .stencil = stencil } });
 }
 
@@ -2054,11 +2634,18 @@ fn copyTextureRegion(this: [*c]dc.ID3D12GraphicsCommandList, dst: [*c]const dc.D
 
 fn setRenderTargets(this: [*c]dc.ID3D12GraphicsCommandList, count: dc.UINT, handles: [*c]const dc.D3D12_CPU_DESCRIPTOR_HANDLE, single: dc.WINBOOL, depth: [*c]const dc.D3D12_CPU_DESCRIPTOR_HANDLE) callconv(.c) void {
     const l = recording(this) orelse return;
-    _ = gpu.bad(count > 8 or single != 0 or depth != null, @src());
-    var cmd: Cmd = .{ .targets = .{ .count = count, .res = undefined } };
-    for (handles[0..count], cmd.targets.res[0..count]) |h, *r| {
+    // The views are read now, as D3D12 reads them; a pass has an attachment.
+    if (gpu.bad(count > 8 or single != 0 or (count == 0 and depth == null), @src())) return;
+    var cmd: Cmd = .{ .targets = .{ .count = count, .colors = undefined, .depth = null } };
+    for (handles[0..count], cmd.targets.colors[0..count]) |h, *v| {
         const d = descriptorAt(h, dc.D3D12_DESCRIPTOR_HEAP_TYPE_RTV) orelse return;
-        r.* = d.res orelse return gpu.violate(@src());
+        if (d.res == null) return gpu.violate(@src());
+        v.* = d.*;
+    }
+    if (depth != null) {
+        const d = descriptorAt(depth.*, dc.D3D12_DESCRIPTOR_HEAP_TYPE_DSV) orelse return;
+        if (d.res == null) return gpu.violate(@src());
+        cmd.targets.depth = d.*;
     }
     record(l, cmd);
 }
@@ -2093,6 +2680,10 @@ const write_states: u32 = dc.D3D12_RESOURCE_STATE_RENDER_TARGET | dc.D3D12_RESOU
 
 /// Executes one recorded command on the software GPU, checking the states it needs.
 fn run(cmd: Cmd) void {
+    switch (cmd) {
+        .clear, .clear_ds, .targets => {},
+        else => flushClears(),
+    }
     switch (cmd) {
         .transition => |tr| {
             const r = &resources[tr.res];
@@ -2137,7 +2728,7 @@ fn run(cmd: Cmd) void {
             }
             seen.clears += 1;
             seen.last_clear = cl.color;
-            gpu.log.clears += 1;
+            pendClear(.{ .view = cl.view, .aspects = 0 });
         },
         .clear_ds => |cl| {
             const r = &resources[cl.view.res.?];
@@ -2160,25 +2751,42 @@ fn run(cmd: Cmd) void {
                 }
             }
             seen.depth_clears += 1;
-            gpu.log.clears += 1;
+            pendClear(.{ .view = cl.view, .aspects = cl.flags, .depth = cl.depth, .stencil = cl.stencil });
         },
         .copy_region => |cp| runCopy(cp.dst, cp.src, cp.at, cp.box),
         .table => |tab| runTable(tab),
         .dispatch => |dis| runDispatch(dis),
-        .targets => |tg| {
-            seen.target_sets += 1;
-            seen.render_targets = tg.count;
-            for (tg.res[0..tg.count]) |i| resources[i].touched = true;
-        },
+        .targets => |tg| runTargets(tg),
+        .blend_factor => |f| seen.blend_factor = f,
+        .draw => |d| runDraw(d),
+        .resolve => |rs| runResolve(rs),
+        .timestamp => |ts| runTimestamp(ts),
+        .resolve_queries => |rq| runResolveQueries(rq),
         .discard => |dis| {
             const r = &resources[dis.res];
             r.touched = true;
             const want: u32 = if (r.flags & dc.D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL != 0) dc.D3D12_RESOURCE_STATE_DEPTH_WRITE else dc.D3D12_RESOURCE_STATE_RENDER_TARGET;
             if (gpu.bad(r.subs[dis.sub] != want, @src())) return;
             const s = subOf(r, dis.sub);
-            @memset(gpu.subresourceBytesOf(r.slot, s[0], s[1]).?, gpu.discard_byte);
+            const plane = if (r.planes == 2) layoutOf(r.format).?.planes[s[2]] else null;
+            const bytes = gpu.subresourceBytesOf(r.slot, s[0], s[1]).?;
+            if (plane) |pl| {
+                const texel = layoutOf(r.format).?.texel;
+                var at: usize = 0;
+                while (at < bytes.len) : (at += texel) @memset(bytes[at + pl.off ..][0..pl.size], gpu.discard_byte);
+            } else @memset(bytes, gpu.discard_byte);
             seen.discards += 1;
-            gpu.log.discards += 1;
+            // A pass's discards are of its attachments (as Vulkan's store ops are); a resolve target's is its initialization.
+            if (open_pass) |p| {
+                const attached = for (p.colors[0..p.count]) |v| {
+                    if (v.res == dis.res) break true;
+                } else if (p.depth) |v| v.res == dis.res else false;
+                if (attached) gpu.log.discards += 1;
+            } else gpu.log.discards += 1;
+            // The open pass's depth-stencil view: the aspect of this plane is not kept.
+            if (open_pass) |p| if (p.record) |at| if (p.depth) |v| if (v.res == dis.res and indexOf(r, v.mip, v.first, s[2]) == dis.sub) {
+                if (s[2] == 0) gpu.log.pass_log[at].depth_ops.store = .discard else gpu.log.pass_log[at].stencil_ops.store = .discard;
+            };
         },
         .viewport => |v| seen.viewport = v,
         .scissor => |s| seen.scissor = s,
@@ -2714,6 +3322,14 @@ pub fn reset(c: Config) void {
     for (&descriptor_heaps) |*h| freeDescriptors(h);
     for (&resources) |*r| std.heap.page_allocator.free(r.subs);
     for (&swapchains) |*sc| std.heap.page_allocator.free(sc.screen);
+    for (&query_heaps) |*h| {
+        std.heap.page_allocator.free(h.values);
+        std.heap.page_allocator.free(h.written);
+    }
+    query_heaps = @splat(.{});
+    open_pass = null;
+    pending_count = 0;
+    clock = 1000;
     config = c;
     seen = .{};
     gpu.reset();
@@ -2759,7 +3375,13 @@ pub fn remove(reason: HRESULT) void {
 
 /// Stores a debug-layer message in every live info queue.
 pub fn addMessage(severity: dc.D3D12_MESSAGE_SEVERITY, text: []const u8) void {
+    addMessageId(severity, 0, text);
+}
+
+/// Stores a debug-layer message of id `id` in every live info queue whose storage filter lets it in.
+pub fn addMessageId(severity: dc.D3D12_MESSAGE_SEVERITY, id: dc.D3D12_MESSAGE_ID, text: []const u8) void {
     for (&info_queues) |*q| if (q.used) {
+        if (std.mem.indexOfScalar(dc.D3D12_MESSAGE_ID, q.denied[0..q.denied_count], id) != null) continue;
         q.messages[q.count] = .{ .severity = severity, .text = text };
         q.count += 1;
     };
@@ -2768,7 +3390,7 @@ pub fn addMessage(severity: dc.D3D12_MESSAGE_SEVERITY, text: []const u8) void {
 /// Whether nothing the fake made is alive and nothing broke a rule.
 pub fn expectNothingLive() !void {
     const t = std.testing;
-    inline for (.{ "live_factories", "live_adapters", "live_devices", "live_queues", "live_fences", "live_allocators", "live_lists", "live_info_queues", "live_events", "live_swapchains", "live_resources", "live_descriptor_heaps", "live_heaps", "live_blobs", "live_root_signatures", "live_pipelines" }) |f| {
+    inline for (.{ "live_factories", "live_adapters", "live_devices", "live_queues", "live_fences", "live_allocators", "live_lists", "live_info_queues", "live_events", "live_swapchains", "live_resources", "live_descriptor_heaps", "live_heaps", "live_blobs", "live_root_signatures", "live_pipelines", "live_query_heaps" }) |f| {
         t.expectEqual(@as(i32, 0), @field(seen, f)) catch |e| {
             std.debug.print("fake_d3d12: {s} = {d}\n", .{ f, @field(seen, f) });
             return e;

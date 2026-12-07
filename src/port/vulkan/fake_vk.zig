@@ -3618,6 +3618,18 @@ fn colorUse(load: vc.VkAttachmentLoadOp) Scope {
     return .{ .stage = stg.color_output, .access = vc.VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | (if (load == vc.VK_ATTACHMENT_LOAD_OP_LOAD) vc.VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT else 0) };
 }
 
+/// What a depth or stencil attachment begins and ends with, in the terms every fake shares.
+fn opsOf(a: Attachment) gpu.PassRecord.Ops {
+    return .{
+        .load = if (a.load == vc.VK_ATTACHMENT_LOAD_OP_CLEAR) .clear else .load,
+        .store = switch (a.store) {
+            vc.VK_ATTACHMENT_STORE_OP_DONT_CARE => .discard,
+            vc.VK_ATTACHMENT_STORE_OP_NONE => .none,
+            else => .store,
+        },
+    };
+}
+
 fn execBegin(br: anytype) void {
     var rec: gpu.PassRecord = .{ .colors = br.count, .depth = br.depth != null, .stencil = br.stencil != null };
     if (br.depth) |a| {
@@ -3625,12 +3637,14 @@ fn execBegin(br: anytype) void {
         rec.depth_load = a.load;
         rec.depth_store = a.store;
         rec.depth_clear = a.ds.depth;
+        rec.depth_ops = opsOf(a);
     }
     if (br.stencil) |a| {
         rec.stencil_layout = a.layout;
         rec.stencil_load = a.load;
         rec.stencil_store = a.store;
         rec.stencil_clear = a.ds.stencil;
+        rec.stencil_ops = opsOf(a);
     }
     if (gpu.bad(pass_active, @src())) return; // no nesting
     pass_active = true;

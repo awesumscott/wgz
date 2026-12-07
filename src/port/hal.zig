@@ -532,10 +532,14 @@ pub const BufferScope = union(Backend) {
     vulkan: (if (has_vulkan) vk_commands.BufferScope else noreturn),
     d3d12: D3d(d3d_device.BufferScope),
 
-    /// An empty scope for `dev`'s backend, whose device records commands on buffers.
-    pub fn init(dev: *const Device) BufferScope {
+    /// An empty scope for `dev`'s backend, whose device records commands on buffers, gathered for `cmd`: a backend that names each
+    /// buffer in its barriers keeps them in a scope of bounded room, and records what it holds into `cmd` when it is full.
+    pub fn init(dev: *const Device, cmd: Commands) BufferScope {
         return switch (dev.*) {
-            inline else => |_, tag| if (comptime makes(BufferScope, tag)) @unionInit(BufferScope, @tagName(tag), .{}) else unreachable,
+            inline else => |_, tag| if (comptime makes(BufferScope, tag)) blk: {
+                const T = @FieldType(BufferScope, @tagName(tag));
+                break :blk @unionInit(BufferScope, @tagName(tag), if (@hasDecl(T, "init")) T.init(@field(cmd, @tagName(tag))) else .{});
+            } else unreachable,
         };
     }
 

@@ -112,8 +112,16 @@ const max_bound_textures = bind_group_mod.max_bound_textures;
 /// The most textures a pass touches: every color attachment, every resolve target, the depth-stencil attachment, and what is bound.
 const max_pass_textures = 17 + max_bound_textures;
 
-/// A texture and how a scope uses it.
-const TextureUse = struct { tex: *Texture, usages: state.TextureUsages };
+/// A texture and how a scope uses it, and the subresources its bound reads cover (the smallest range holding every view read).
+const TextureUse = struct { tex: *Texture, usages: state.TextureUsages, reads: ?state.Range = null };
+
+/// The smallest range holding `a` (if any) and `b`.
+fn spanOf(a: ?state.Range, b: Texture.SubRange) state.Range {
+    const r = a orelse return .{ .mip = b.mip, .mips = b.mips, .layer = b.layer, .layers = b.layers };
+    const mip = @min(r.mip, b.mip);
+    const layer = @min(r.layer, b.layer);
+    return .{ .mip = mip, .mips = @max(r.mip + r.mips, b.mip + b.mips) - mip, .layer = layer, .layers = @max(r.layer + r.layers, b.layer + b.layers) - layer };
+}
 
 /// The textures one scope (a pass, a dispatch) uses, each once with the union of its usages, and the views whose subresources were
 /// already initialised for it.
@@ -123,15 +131,16 @@ const ScopeTextures = struct {
     viewed: [max_bound_textures]*const texture_mod.TextureView = undefined,
     viewed_count: usize = 0,
 
-    /// Notes that the scope uses `tex` as `usage`.
-    fn add(self: *ScopeTextures, tex: *Texture, usage: state.TextureUsage) void {
+    /// Notes that the scope uses `tex` as `usage`; returns its entry (null past the room for them).
+    fn add(self: *ScopeTextures, tex: *Texture, usage: state.TextureUsage) ?*TextureUse {
         for (self.items[0..self.count]) |*i| if (i.tex == tex) {
             i.usages.insert(usage);
-            return;
+            return i;
         };
-        if (self.count == self.items.len) return; // the encoder refuses a scope with more
+        if (self.count == self.items.len) return null; // the encoder refuses a scope with more
         self.items[self.count] = .{ .tex = tex, .usages = .initOne(usage) };
         self.count += 1;
+        return &self.items[self.count - 1];
     }
 
     /// The state the scope has `tex` in.
@@ -159,16 +168,20 @@ const ScopeTextures = struct {
     fn bind(self: *ScopeTextures, dev: *Device, cmd: hal.Commands, t: bind_group_mod.TextureBinding, mode: bind_group_mod.ScopeMode) void {
         const tex = t.view.texture;
         var it = t.usages(mode).iterator();
-        while (it.next()) |u| self.add(tex, u);
+        while (it.next()) |u| {
+            const entry = self.add(tex, u) orelse continue;
+            if (!u.writes()) entry.reads = spanOf(entry.reads, t.range());
+        }
         if (self.newView(t.view)) ensureInit(dev, cmd, tex, t.range());
     }
 
     /// Adds the barrier of every texture to `batch`, which has room for one entry per texture and one more, and stamps the textures
-    /// with `serial`.
+    /// with `serial`. A texture the scope writes and reads (render to one mip, sample another) has its reads on the subresources
+    /// its bound views cover.
     fn barriers(self: *ScopeTextures, dev: *const Device, batch: anytype, comptime capacity: usize, serial: u64) void {
         std.debug.assert(self.count < capacity);
         for (self.items[0..self.count]) |i| {
-            _ = textureScope(dev, batch, i.tex, i.usages);
+            _ = textureScopeOn(dev, batch, i.tex, i.usages, i.reads);
             i.tex.last_use_serial = serial;
         }
     }
@@ -235,7 +248,7 @@ const RenderState = struct {
 /// Gathers what the draws in `rest` (the commands after a pass's begin, up to its end) bind, by following the state they set: the
 /// buffers are joined in the returned scope and the textures are noted in `textures`.
 fn gatherPassUse(dev: *Device, cmd: hal.Commands, rest: []const encoder.Command, serial: u64, textures: *ScopeTextures) hal.BufferScope {
-    var gathered: PassUse = .{ .dev = dev, .cmd = cmd, .textures = textures, .buffers = .init(&dev.hal), .serial = serial };
+    var gathered: PassUse = .{ .dev = dev, .cmd = cmd, .textures = textures, .buffers = .init(&dev.hal, cmd), .serial = serial };
     var st: RenderState = .{};
     for (rest) |command| switch (command) {
         .end_render_pass => break,
@@ -302,10 +315,10 @@ fn beginPass(dev: *Device, cmd: hal.Commands, pass: *const encoder.RenderPass, r
     }
     var textures: ScopeTextures = .{};
     for (pass.colors) |att| {
-        textures.add(att.view.texture, .color_attachment);
-        if (att.resolve) |target| textures.add(target.texture, .color_attachment);
+        _ = textures.add(att.view.texture, .color_attachment);
+        if (att.resolve) |target| _ = textures.add(target.texture, .color_attachment);
     }
-    if (pass.depth) |d| textures.add(d.view.texture, if (d.readOnly()) .depth_stencil_read else .depth_stencil_write);
+    if (pass.depth) |d| _ = textures.add(d.view.texture, if (d.readOnly()) .depth_stencil_read else .depth_stencil_write);
     const buffers = gatherPassUse(dev, cmd, rest, serial, &textures);
     var batch: hal.Barriers(max_pass_textures + 1) = .init(&dev.hal);
     batch.addScope(&buffers);
@@ -450,7 +463,7 @@ const ComputeState = struct {
 fn dispatchCompute(dev: *Device, cmd: hal.Commands, st: *ComputeState, count: [3]u32, serial: u64) void {
     const p = st.pipeline.?;
     const l = p.layout.?;
-    var buffers: hal.BufferScope = .init(&dev.hal);
+    var buffers: hal.BufferScope = .init(&dev.hal, cmd);
     var textures: ScopeTextures = .{};
     for (l.groups, 0..) |_, i| for (st.groups[i].?.bound) |b| switch (b.res) {
         .buffer => |x| {

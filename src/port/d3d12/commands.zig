@@ -1,8 +1,10 @@
 //! D3D12's half of recording (`docs/design/d3d12-backend.md`, "Core and backends"): the commands `translate.zig` records, in
 //! D3D12 terms. Barriers are legacy `ResourceBarrier`s (`d3d12/sync.zig` encodes each change, per subresource where a scope left
-//! parts of a texture in other states), a render pass is `OMSetRenderTargets` with its clears before and its discards after, and the
-//! texture states the core passes are `D3D12_RESOURCE_STATES`. Copies between buffers and textures name the buffer's side as
-//! re-based footprints (`d3d12/copy.zig`). WebGPU's viewport and framebuffer coordinates are D3D's, so nothing flips.
+//! parts of a texture in other states), a render pass is `OMSetRenderTargets` with its clears before and its resolves and discards
+//! after, and the texture states the core passes are `D3D12_RESOURCE_STATES`. Copies between buffers and textures name the buffer's
+//! side as re-based footprints (`d3d12/copy.zig`). WebGPU's viewport and framebuffer coordinates are D3D's, so nothing flips. A
+//! draw sets what D3D12 keeps on the list rather than in a pipeline state (topology, vertex buffer strides, the system constants),
+//! and timestamps are `EndQuery` on a timestamp heap, copied out with `ResolveQueryData`.
 const std = @import("std");
 const c = @import("c");
 const d3d = @import("../d3d12.zig");
@@ -16,6 +18,7 @@ const d3d_buffer = @import("buffer.zig");
 const d3d_texture = @import("texture.zig");
 const d3d_format = @import("format.zig");
 const d3d_copy = @import("copy.zig");
+const render_pipeline = @import("../render_pipeline.zig");
 
 const dc = d3d.c;
 const Device = d3d_device.Device;
@@ -77,23 +80,45 @@ pub const BufferUse = struct { buffer: *const d3d_buffer.Buffer, usage: state.Us
 /// A texture and the tracker's change of it.
 pub const TextureChange = struct { change: state.TextureChange, texture: *const d3d_texture.Texture };
 
-/// The most buffer uses one scope holds: a dispatch binds at most `maxUniformBuffersPerShaderStage` plus
-/// `maxStorageBuffersPerShaderStage` buffers (20 at the limits D3D12 reports).
+/// The most buffer uses one scope holds before it records them: a dispatch binds at most `maxUniformBuffersPerShaderStage` plus
+/// `maxStorageBuffersPerShaderStage` buffers (20 at the limits D3D12 reports), a render pass's draws as many as they like.
 pub const max_scope_buffers = 64;
 
-/// The buffers of one scope (a dispatch's, which binds them), each use once: D3D12 names each buffer in its barrier, so they are
-/// kept until the batch is emitted, as `Barriers.addBuffer` keeps one.
+/// The buffers of one scope (a dispatch's or a render pass's, whose commands bind them), each use once: D3D12 names each buffer in
+/// its barrier, so they are kept until the batch is emitted, as `Barriers.addBuffer` keeps one. A scope with no room left records
+/// the barriers of what it holds into its command list then: they belong before the scope's commands, as the batch's do, and a
+/// buffer's state is the list's (`d3d12/buffer.zig`), so a later use of the same buffer in the scope joins the state they left.
 pub const BufferScope = struct {
+    cmd: Commands,
     uses: [max_scope_buffers]BufferUse = undefined,
     len: u32 = 0,
+
+    /// An empty scope gathered for `cmd`.
+    pub fn init(cmd: Commands) BufferScope {
+        return .{ .cmd = cmd };
+    }
 
     /// Keeps the use `usage` of `buf` unless the scope has it (the tracker's change is Vulkan's, as in `Barriers.addBuffer`).
     pub fn add(self: *BufferScope, usage: state.Usage, _: ?state.BufferChange, buf: *const d3d_buffer.Buffer) void {
         for (self.uses[0..self.len]) |u| if (u.buffer == buf and u.usage == usage) return;
+        if (self.len == self.uses.len) {
+            var out: Batch = .{ .list = self.cmd.list };
+            pushBuffers(&out, self.cmd, self.uses[0..self.len]);
+            out.flush();
+            self.len = 0;
+        }
         self.uses[self.len] = .{ .buffer = buf, .usage = usage };
         self.len += 1;
     }
 };
+
+/// Adds to `out` the barriers the buffer uses `uses` need in `cmd`.
+fn pushBuffers(out: *Batch, cmd: Commands, uses: []const BufferUse) void {
+    for (uses) |u| {
+        const step = u.buffer.step(cmd.epoch, u.usage) orelse continue;
+        out.push(resourceBarrier(step, u.buffer.resource, sync.all_subresources));
+    }
+}
 
 /// Barriers gathered into `ResourceBarrier` calls of up to 64.
 const Batch = struct {
@@ -124,10 +149,7 @@ const Batch = struct {
 /// Emits the barriers of `b` (a `Barriers`), if there are any: its buffers' in `cmd`, then its textures'.
 pub fn emitBarriers(_: *Device, cmd: Commands, b: anytype) void {
     var out: Batch = .{ .list = cmd.list };
-    for (b.buffers[0..b.buffer_len]) |u| {
-        const step = u.buffer.step(cmd.epoch, u.usage) orelse continue;
-        out.push(resourceBarrier(step, u.buffer.resource, sync.all_subresources));
-    }
+    pushBuffers(&out, cmd, b.buffers[0..b.buffer_len]);
     for (b.textures[0..b.texture_len]) |tc| {
         out.resource = tc.texture.resource;
         sync.textureBarriers(tc.change, tc.texture.shape, &out);
@@ -316,9 +338,12 @@ pub fn copyTexture(_: *Device, cmd: Commands, src: *const texture.Texture, _: u3
 
 // ---------------------------------------------------------------- passes
 
-/// Begins `pass`: its colour attachments are cleared if they start so, then set as the render targets. The core moved them to
-/// `RENDER_TARGET` before. A depth-stencil attachment arrives with render pipelines (B7).
-pub fn beginPass(_: *Device, cmd: Commands, pass: *const hal.PassDesc) void {
+/// Begins `pass`: its attachments are cleared where they start so, then set as the render targets and the depth-stencil view, and
+/// the blend constant is WebGPU's start value, zero. The core moved them to their states before (a depth-stencil attachment to
+/// `DEPTH_WRITE`, or to `DEPTH_READ` when the pass writes neither aspect). An aspect the pass only reads, or that the WebGPU format
+/// lacks, is set read-only, through a view with the read-only flag that the device's `pass_dsv` slot holds while
+/// `OMSetRenderTargets` is recorded.
+pub fn beginPass(dev: *Device, cmd: Commands, pass: *const hal.PassDesc) void {
     var targets: [8]dc.D3D12_CPU_DESCRIPTOR_HANDLE = undefined;
     for (pass.colors, targets[0..pass.colors.len]) |att, *h| {
         h.* = att.view.d3d12.handle;
@@ -327,17 +352,66 @@ pub fn beginPass(_: *Device, cmd: Commands, pass: *const hal.PassDesc) void {
             d3d.invoke(cmd.list, "ClearRenderTargetView", .{ h.*, &color, @as(dc.UINT, 0), null });
         }
     }
-    d3d.invoke(cmd.list, "OMSetRenderTargets", .{ @as(dc.UINT, @intCast(pass.colors.len)), &targets, @as(dc.WINBOOL, 0), null });
+    var dsv: dc.D3D12_CPU_DESCRIPTOR_HANDLE = undefined;
+    const depth = if (pass.depth) |d| blk: {
+        const v = &d.view.d3d12;
+        dsv = v.handle;
+        var clear: dc.D3D12_CLEAR_FLAGS = 0;
+        if (d.has_depth and d.depth_load == .clear) clear |= dc.D3D12_CLEAR_FLAG_DEPTH;
+        if (d.has_stencil and d.stencil_load == .clear) clear |= dc.D3D12_CLEAR_FLAG_STENCIL;
+        if (clear != 0) d3d.invoke(cmd.list, "ClearDepthStencilView", .{ dsv, clear, d.depth_clear, @as(u8, @truncate(d.stencil_clear)), @as(dc.UINT, 0), null });
+        // A depth plane a stencil format has but WebGPU does not (`stencil8`'s) is never written either.
+        var read_only: dc.D3D12_DSV_FLAGS = 0;
+        if (!d.has_depth or d.depth_store == .none) read_only |= dc.D3D12_DSV_FLAG_READ_ONLY_DEPTH;
+        if (d.has_stencil and d.stencil_store == .none) read_only |= dc.D3D12_DSV_FLAG_READ_ONLY_STENCIL;
+        if (read_only != 0) {
+            var desc = v.dsv;
+            desc.Flags = read_only;
+            dsv = dev.dsvs.handle(dev.pass_dsv);
+            d3d.invoke(dev.device, "CreateDepthStencilView", .{ v.resource, &desc, dsv });
+        }
+        break :blk true;
+    } else false;
+    d3d.invoke(cmd.list, "OMSetRenderTargets", .{ @as(dc.UINT, @intCast(pass.colors.len)), &targets, @as(dc.WINBOOL, 0), if (depth) &dsv else null });
+    const zeros: [4]f32 = @splat(0);
+    d3d.invoke(cmd.list, "OMSetBlendFactor", .{&zeros});
 }
 
-/// Ends `pass`: an attachment it does not store is discarded, the one subresource its view shows.
+/// A transition of subresource `sub` of `resource` from `before` to `after`.
+fn transition(resource: *dc.ID3D12Resource, sub: u32, before: sync.States, after: sync.States) dc.D3D12_RESOURCE_BARRIER {
+    return resourceBarrier(.{ .transition = .{ .before = before, .after = after } }, resource, sub);
+}
+
+/// Ends `pass`: each multisampled attachment is resolved into its target (the target discarded first, which initializes a placed
+/// one, and both taken to the resolve states and back to `RENDER_TARGET` around it, so the tracker's states stay theirs), then an
+/// attachment or aspect it does not store is discarded, the subresource its view shows of that plane.
 pub fn endPass(_: *Device, cmd: Commands, pass: *const hal.PassDesc) void {
     for (pass.colors) |att| {
-        if (att.store != .discard) continue;
-        const v = &att.view.d3d12;
-        const region: dc.D3D12_DISCARD_REGION = .{ .NumRects = 0, .pRects = null, .FirstSubresource = v.sub, .NumSubresources = 1 };
-        d3d.invoke(cmd.list, "DiscardResource", .{ v.resource, &region });
+        const target = att.resolve orelse continue;
+        const src = &att.view.d3d12;
+        const dst = &target.view.d3d12;
+        const rt = sync.render_target;
+        // A placed render target must be initialized by a discard, clear or copy before a resolve writes it (the debug layer
+        // says so of one nothing wrote yet); the resolve writes all of it, so a discard is that.
+        discard(cmd, dst, 0);
+        const to = [2]dc.D3D12_RESOURCE_BARRIER{ transition(src.resource, src.sub, rt, sync.resolve_source), transition(dst.resource, dst.sub, rt, sync.resolve_dest) };
+        d3d.invoke(cmd.list, "ResourceBarrier", .{ @as(dc.UINT, 2), &to });
+        d3d.invoke(cmd.list, "ResolveSubresource", .{ dst.resource, dst.sub, src.resource, src.sub, @as(dc.DXGI_FORMAT, @intCast(att.resolved.native)) });
+        const back = [2]dc.D3D12_RESOURCE_BARRIER{ transition(src.resource, src.sub, sync.resolve_source, rt), transition(dst.resource, dst.sub, sync.resolve_dest, rt) };
+        d3d.invoke(cmd.list, "ResourceBarrier", .{ @as(dc.UINT, 2), &back });
     }
+    for (pass.colors) |att| if (att.store == .discard) discard(cmd, &att.view.d3d12, 0);
+    if (pass.depth) |d| {
+        if (d.has_depth and d.depth_store == .discard) discard(cmd, &d.view.d3d12, 0);
+        // A stencil format's stencil is its last plane (`stencil8` is D24S8's).
+        if (d.has_stencil and d.stencil_store == .discard) discard(cmd, &d.view.d3d12, d3d_format.planes(@intCast(d.resolved.native)) - 1);
+    }
+}
+
+/// Discards plane `plane` of the subresource view `v` shows.
+fn discard(cmd: Commands, v: *const d3d_texture.TextureView, plane: u32) void {
+    const region: dc.D3D12_DISCARD_REGION = .{ .NumRects = 0, .pRects = null, .FirstSubresource = v.sub + plane * v.plane_stride, .NumSubresources = 1 };
+    d3d.invoke(cmd.list, "DiscardResource", .{ v.resource, &region });
 }
 
 /// Sets the viewport, which is WebGPU's as it is.
@@ -364,7 +438,7 @@ pub fn setStencilReference(_: *Device, cmd: Commands, reference: u32) void {
 /// is not set again, so the tables set under it stay.
 pub fn bindComputePipeline(_: *Device, cmd: Commands, p: *const hal.ComputePipeline) void {
     const cp = &p.d3d12;
-    d3d.invoke(cmd.list, "SetPipelineState", .{cp.state});
+    setState(cmd, cp.state);
     if (cmd.compute_root != cp.root) {
         d3d.invoke(cmd.list, "SetComputeRootSignature", .{cp.root});
         cmd.compute_root = cp.root;
@@ -380,4 +454,99 @@ pub fn dispatch(_: *Device, cmd: Commands, x: u32, y: u32, z: u32) void {
         d3d.invoke(cmd.list, "SetComputeRoot32BitConstants", .{ @as(dc.UINT, param), @as(dc.UINT, 3), @as(?*const anyopaque, &count), @as(dc.UINT, 0) });
     }
     d3d.invoke(cmd.list, "Dispatch", .{ x, y, z });
+}
+
+/// Sets the pipeline state `pso` unless it is the one set (a list has one, for dispatches and draws alike).
+fn setState(cmd: Commands, pso: *dc.ID3D12PipelineState) void {
+    if (cmd.pso == pso) return;
+    d3d.invoke(cmd.list, "SetPipelineState", .{pso});
+    cmd.pso = pso;
+}
+
+// ---------------------------------------------------------------- draws
+
+/// Binds a render pipeline: its state (a strip pipeline's variant is chosen at the indexed draw), its root signature when the list
+/// has another (as `bindComputePipeline`), and its topology. The vertex buffers bound are set again at the next draw, with its
+/// strides.
+pub fn bindRenderPipeline(_: *Device, cmd: Commands, p: *const hal.RenderPipeline) void {
+    const rp = &p.d3d12;
+    setState(cmd, rp.state);
+    if (cmd.graphics_root != rp.root) {
+        d3d.invoke(cmd.list, "SetGraphicsRootSignature", .{rp.root});
+        cmd.graphics_root = rp.root;
+    }
+    d3d.invoke(cmd.list, "IASetPrimitiveTopology", .{rp.topology});
+    cmd.pipeline = rp;
+    for (cmd.vertex, 0..) |v, slot| {
+        if (v.address != 0) cmd.vertex_dirty |= @as(u32, 1) << @intCast(slot);
+    }
+}
+
+/// Binds `buf` from `offset` as vertex buffer `slot`, set at the next draw with the bound pipeline's stride.
+pub fn bindVertexBuffer(_: *Device, cmd: Commands, slot: u32, buf: *const hal.Buffer, offset: u64) void {
+    const b = &buf.d3d12;
+    cmd.vertex[slot] = .{ .address = d3d.invoke(b.resource, "GetGPUVirtualAddress", .{}) + offset, .size = @intCast(b.size - offset) };
+    cmd.vertex_dirty |= @as(u32, 1) << @intCast(slot);
+}
+
+/// Binds `buf` from `offset` as the index buffer, of format `f`.
+pub fn bindIndexBuffer(_: *Device, cmd: Commands, buf: *const hal.Buffer, offset: u64, f: render_pipeline.IndexFormat) void {
+    const b = &buf.d3d12;
+    const view: dc.D3D12_INDEX_BUFFER_VIEW = .{
+        .BufferLocation = d3d.invoke(b.resource, "GetGPUVirtualAddress", .{}) + offset,
+        .SizeInBytes = @intCast(b.size - offset),
+        .Format = if (f == .uint16) dc.DXGI_FORMAT_R16_UINT else dc.DXGI_FORMAT_R32_UINT,
+    };
+    d3d.invoke(cmd.list, "IASetIndexBuffer", .{&view});
+    cmd.index_format = f;
+}
+
+/// Sets the vertex buffers bound since the last draw, or whose stride the pipeline changed.
+fn setVertexBuffers(cmd: Commands) void {
+    const p = cmd.pipeline.?;
+    while (cmd.vertex_dirty != 0) {
+        const slot = @ctz(cmd.vertex_dirty);
+        cmd.vertex_dirty &= cmd.vertex_dirty - 1;
+        const v = cmd.vertex[slot];
+        const view: dc.D3D12_VERTEX_BUFFER_VIEW = .{ .BufferLocation = v.address, .SizeInBytes = v.size, .StrideInBytes = p.strides[slot] };
+        d3d.invoke(cmd.list, "IASetVertexBuffers", .{ @as(dc.UINT, slot), @as(dc.UINT, 1), &view });
+    }
+}
+
+/// Sets the system constants of a vertex shader that reads `vertex_index` or `instance_index`: what D3D's `SV_VertexID` and
+/// `SV_InstanceID` leave out of WGSL's, the first vertex (an indexed draw's base vertex) and the first instance.
+fn setDrawConstants(cmd: Commands, first_vertex: u32, first_instance: u32) void {
+    const param = cmd.pipeline.?.draw_constants orelse return;
+    const words = [2]u32{ first_vertex, first_instance };
+    d3d.invoke(cmd.list, "SetGraphicsRoot32BitConstants", .{ @as(dc.UINT, param), @as(dc.UINT, 2), @as(?*const anyopaque, &words), @as(dc.UINT, 0) });
+}
+
+/// Records a draw.
+pub fn draw(_: *Device, cmd: Commands, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32) void {
+    setVertexBuffers(cmd);
+    setDrawConstants(cmd, first_vertex, first_instance);
+    d3d.invoke(cmd.list, "DrawInstanced", .{ vertex_count, instance_count, first_vertex, first_instance });
+}
+
+/// Records an indexed draw, with the pipeline's state that cuts strips at the bound index format's largest index.
+pub fn drawIndexed(_: *Device, cmd: Commands, index_count: u32, instance_count: u32, first_index: u32, base_vertex: i32, first_instance: u32) void {
+    setState(cmd, cmd.pipeline.?.stateFor(cmd.index_format));
+    setVertexBuffers(cmd);
+    setDrawConstants(cmd, @bitCast(base_vertex), first_instance);
+    d3d.invoke(cmd.list, "DrawIndexedInstanced", .{ index_count, instance_count, first_index, base_vertex, first_instance });
+}
+
+// ---------------------------------------------------------------- queries
+
+/// Writes timestamp `index` of `set` once everything recorded before it is done.
+pub fn writeTimestamp(_: *Device, cmd: Commands, set: *const hal.QuerySet, index: u32) void {
+    d3d.invoke(cmd.list, "EndQuery", .{ set.d3d12.heap, dc.D3D12_QUERY_TYPE_TIMESTAMP, index });
+}
+
+/// Nothing: a D3D12 query needs no reset before it is written again.
+pub fn resetQueries(_: *Device, _: Commands, _: *const hal.QuerySet, _: u32, _: u32) void {}
+
+/// Copies `count` written timestamps of `set` from `first` into `dst` at `offset` (in `COPY_DEST`), 64 bits each.
+pub fn copyQueryResults(_: *Device, cmd: Commands, set: *const hal.QuerySet, first: u32, count: u32, dst: *const hal.Buffer, offset: u64) void {
+    d3d.invoke(cmd.list, "ResolveQueryData", .{ set.d3d12.heap, dc.D3D12_QUERY_TYPE_TIMESTAMP, first, count, dst.d3d12.resource, offset });
 }

@@ -1,4 +1,4 @@
-//! The compute shaders of `d3d12/compute_tests.zig`, a shader set the build compiles as a consumer's (`shaderSetModule`) into the
+//! The shaders of `d3d12/compute_tests.zig` and `d3d12/render_tests.zig`, a shader set the build compiles as a consumer's (`shaderSetModule`) into the
 //! port's unit tests as `d3d12_test_shaders`, SPIR-V and DXIL. Each `pub` byte string is one shader.
 
 /// Every invocation writes the dispatch's size (`num_workgroups`, a root constant on D3D12) to words 0 to 2, and its flat global
@@ -60,4 +60,55 @@ pub const workgroup =
 /// A vertex shader, which a compute pipeline refuses.
 pub const vertex =
     \\@vertex fn main() -> @builtin(position) vec4f { return vec4f(0.0, 0.0, 0.0, 1.0); }
+;
+
+// ---------------------------------------------------------------- render (`d3d12/render_tests.zig`)
+
+/// Positions (`float32x2`, slot 0) and colours (`unorm8x4`, slot 1) from two vertex buffers, each vertex its colour.
+pub const vertex_color =
+    \\struct Out { @builtin(position) pos: vec4f, @location(0) color: vec4f }
+    \\@vertex fn vs(@location(0) p: vec2f, @location(1) color: vec4f) -> Out { return Out(vec4f(p, 0.5, 1.0), color); }
+    \\@fragment fn fs(@location(0) color: vec4f) -> @location(0) vec4f { return color; }
+;
+
+/// Each vertex is a point on pixel (`vertex_index`, `instance_index`) of a 16 by 4 target, coloured `(vertex_index,
+/// instance_index, 0, 255) / 255`: what WGSL's built-ins are, read back.
+pub const index_points =
+    \\struct Out { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) id: vec2u }
+    \\@vertex fn vs(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> Out {
+    \\  return Out(vec4f((f32(v) + 0.5) / 8.0 - 1.0, 1.0 - (f32(i) + 0.5) / 2.0, 0.0, 1.0), vec2u(v, i));
+    \\}
+    \\@fragment fn fs(@location(0) @interpolate(flat) id: vec2u) -> @location(0) vec4f {
+    \\  return vec4f(f32(id.x), f32(id.y), 0.0, 255.0) / 255.0;
+    \\}
+;
+
+/// A triangle over the whole target at clip-space w 2 (so z 0.25 after the divide); the fragment writes `position.w` and
+/// `position.z`.
+pub const frag_w =
+    \\@vertex fn vs(@builtin(vertex_index) v: u32) -> @builtin(position) vec4f {
+    \\  let p = vec2f(f32((v << 1u) & 2u), f32(v & 2u)) * 2.0 - 1.0;
+    \\  return vec4f(p * 2.0, 0.5, 2.0);
+    \\}
+    \\@fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f { return vec4f(pos.w, pos.z, 0.0, 1.0); }
+;
+
+/// A triangle over the whole target that copies the texel of `src` at twice its pixel: rendering mip 1 of a texture from a view
+/// of its mip 0.
+pub const half_mip =
+    \\@group(0) @binding(0) var src: texture_2d<f32>;
+    \\@vertex fn vs(@builtin(vertex_index) v: u32) -> @builtin(position) vec4f {
+    \\  return vec4f(vec2f(f32((v << 1u) & 2u), f32(v & 2u)) * 2.0 - 1.0, 0.0, 1.0);
+    \\}
+    \\@fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f { return textureLoad(src, vec2i(pos.xy) * 2, 0); }
+;
+
+/// A triangle over the whole target at the depth and in the colour a uniform gives.
+pub const flat_depth =
+    \\struct Params { color: vec4f, z: f32 }
+    \\@group(0) @binding(0) var<uniform> params: Params;
+    \\@vertex fn vs(@builtin(vertex_index) v: u32) -> @builtin(position) vec4f {
+    \\  return vec4f(vec2f(f32((v << 1u) & 2u), f32(v & 2u)) * 2.0 - 1.0, params.z, 1.0);
+    \\}
+    \\@fragment fn fs() -> @location(0) vec4f { return params.color; }
 ;

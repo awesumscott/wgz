@@ -39,8 +39,43 @@ pub const Draw = struct {
 pub const TimestampRecord = struct { pool: usize, query: u32, stage: u64 };
 
 /// What the first render passes that executed were begun with, for tests to read (`Log.pass_log`). Layouts, load and store ops
-/// and the resolve mode are the driver's values.
+/// and the resolve mode are the driver's values; `depth_ops` and `stencil_ops` say the same in terms every fake shares, which with
+/// the counts, the aspects and a cleared aspect's value are what `neutral` compares across drivers.
 pub const PassRecord = struct {
+    /// How an aspect starts and what it keeps.
+    pub const Ops = struct { load: Load = .load, store: Store = .store };
+    pub const Load = enum { load, clear };
+    pub const Store = enum { store, discard, none };
+
+    /// What one fake's record of a pass says that any other's of the same pass must say too.
+    pub const Neutral = struct {
+        colors: u32,
+        samples: u32,
+        resolves: u32,
+        depth: bool,
+        stencil: bool,
+        depth_ops: Ops,
+        stencil_ops: Ops,
+        /// A cleared aspect's clear value, else 0.
+        depth_clear: f32,
+        stencil_clear: u32,
+    };
+
+    /// The record in the terms every fake shares.
+    pub fn neutral(self: PassRecord) Neutral {
+        return .{
+            .colors = self.colors,
+            .samples = self.samples,
+            .resolves = self.resolves,
+            .depth = self.depth,
+            .stencil = self.stencil,
+            .depth_ops = self.depth_ops,
+            .stencil_ops = self.stencil_ops,
+            .depth_clear = if (self.depth and self.depth_ops.load == .clear) self.depth_clear else 0,
+            .stencil_clear = if (self.stencil and self.stencil_ops.load == .clear) self.stencil_clear else 0,
+        };
+    }
+
     colors: u32 = 0,
     /// The sample count the attachments share.
     samples: u32 = 1,
@@ -58,6 +93,8 @@ pub const PassRecord = struct {
     stencil_load: u32 = 0,
     stencil_store: u32 = 0,
     stencil_clear: u32 = 0,
+    depth_ops: Ops = .{},
+    stencil_ops: Ops = .{},
 };
 
 /// A dispatch as the fake GPU runs it.
