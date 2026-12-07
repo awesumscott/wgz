@@ -609,3 +609,13 @@
 {"op":"setState","id":"01M972PRBA5Y1FWJM1KRJFVAEQ","state":"done","ts":1796627439340}
 {"op":"setState","id":"01M976A5WP2E4YTZENAX7FM8G8","state":"done","ts":1796627439340}
 {"op":"setState","id":"01M976A5SESZ73W6969BKJB2D6","state":"done","ts":1796627439340}
+{"op":"setState","id":"01M976DZVKG26QG7WQW48080Y6","state":"leased","holder":"laneB","ts":1796627703503}
+{"op":"setState","id":"01M976DZW8Q9ZK7PKR2BP04M25","state":"leased","holder":"laneB","ts":1796627703503}
+{"op":"setState","id":"01M976DZVKG26QG7WQW48080Y6","state":"submitted","ts":1796627703520}
+{"op":"setState","id":"01M976DZW8Q9ZK7PKR2BP04M25","state":"submitted","ts":1796627703520}
+{"op":"appendBody","id":"01M976DZW8Q9ZK7PKR2BP04M25","text":"Landed with a deviation: lavapipe reports neither tier. It cannot blend any snorm render format and lacks linear filtering on rg/rgba snorm, which tier1 requires (spec; Dawn's Vulkan rule agrees), so the r8unorm and same-pixels tests run on the Arc and skip on lavapipe. Follow-up: the WGSL front end refuses r16unorm and the other 16-bit normalised storage formats even under requires texture_formats_tier1.","ts":1796627703535}
+{"op":"add","id":"01M97NP9R0F0814JKCY5M6FBD4","title":"WGSL front end: accept the 16-bit normalised storage formats (r16unorm etc.) under requires texture_formats_tier1","body":"From N4: the port reports texture_formats_tier1 and accepts those formats at the API, but the front end refuses r16unorm and the other 16-bit normalised storage texel formats outright. Accept them when the module requires texture_formats_tier1 (error otherwise, Tint's message), emit them in SPIR-V, and add an exec test on the Arc. Design: docs/design/native-features.md.","tags":[],"short":"01M97NP9R","ts":1796627703552}
+{"op":"setPriority","id":"01M97NP9R0F0814JKCY5M6FBD4","priority":40,"ts":1796627703552}
+{"op":"in","task":"01M97NP9R0F0814JKCY5M6FBD4","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":0,"ts":1796627703552}
+{"op":"dep","from":"01M97NP9R0F0814JKCY5M6FBD4","to":"01M976DZW8Q9ZK7PKR2BP04M25","ts":1796627703552}
+{"op":"appendBody","id":"01M976DDTZDGS4KTQEMEXRARKN","text":"N3 changed beginComputePass to take a ComputePassDescriptor: mapper/src/analysis/viewshed_gpu.zig (beginComputePass(\"viewshed\")) and proj/proj_gpu_tests.zig ((null)) need .{ .label = \"viewshed\" } / .{} at the sync; A2 can then drop its per-slot pass split by using GpuTimer.scope.","ts":1796627703567}

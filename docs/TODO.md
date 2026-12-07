@@ -65,6 +65,8 @@ Work A2 (map renderer: mapper, a2map) needs from wgz.
 
   gpu.default_backend is still the right request. After D3D12 B8 it means per-machine choice on Windows, and .d3d12 works again as a pin. A2 keeps its d3d12 golden set for the port's D3D12 beside a Vulkan-on-Windows set; golden tests pin the family.
 
+  N3 changed beginComputePass to take a ComputePassDescriptor: mapper/src/analysis/viewshed_gpu.zig (beginComputePass("viewshed")) and proj/proj_gpu_tests.zig ((null)) need .{ .label = "viewshed" } / .{} at the sync; A2 can then drop its per-slot pass split by using GpuTimer.scope.
+
   </details>
 
 - [s] [`01M976DDN`](#01M976DDNEBY7GMR5AG417NXPD) Port default D1: package is self-contained for a port build
@@ -151,7 +153,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M976DZV` Native tier N3: timestamps where the work is (compute-pass timestamp_writes, writeTimestamp inside passes, GpuTimer.scope)
+- [s] `01M976DZV` Native tier N3: timestamps where the work is (compute-pass timestamp_writes, writeTimestamp inside passes, GpuTimer.scope)
 
   <details><summary>ComputePassDescriptor.timestamp_writes (port, shim, wgpu-native);…</summary>
 
@@ -165,7 +167,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M976DZW` Native tier N4: texture format tiers (texture_formats_tier1/tier2)
+- [s] `01M976DZW` Native tier N4: texture format tiers (texture_formats_tier1/tier2)
 
   <details><summary>The port reports texture_formats_tier1 and tier2 from the format table.</summary>
 
@@ -176,6 +178,8 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
   Design: docs/design/native-features.md.
 
   Once D3D12 B7 has landed, this slice includes the D3D12 lowering of d3d12-backend.md (Native features on D3D12) and its equivalence tile runs on the D3D12 legs; before that D3D12 reports the feature absent and B10 catches up.
+
+  Landed with a deviation: lavapipe reports neither tier. It cannot blend any snorm render format and lacks linear filtering on rg/rgba snorm, which tier1 requires (spec; Dawn's Vulkan rule agrees), so the r8unorm and same-pixels tests run on the Arc and skip on lavapipe. Follow-up: the WGSL front end refuses r16unorm and the other 16-bit normalised storage formats even under requires texture_formats_tier1.
 
   </details>
 
@@ -634,6 +638,14 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
   Accepts: each feature's equivalence tile on the D3D12 legs; the presence table gains WARP and the Arc on D3D12.
 
   Design: docs/design/d3d12-backend.md.
+
+  </details>
+
+- [ ] `01M97NP9R` WGSL front end: accept the 16-bit normalised storage formats (r16unorm etc.) under requires texture_formats_tier1
+
+  <details><summary>From N4: the port reports texture_formats_tier1 and accepts those…</summary>
+
+  From N4: the port reports texture_formats_tier1 and accepts those formats at the API, but the front end refuses r16unorm and the other 16-bit normalised storage texel formats outright. Accept them when the module requires texture_formats_tier1 (error otherwise, Tint's message), emit them in SPIR-V, and add an exec test on the Arc. Design: docs/design/native-features.md.
 
   </details>
 
