@@ -1323,3 +1323,35 @@ test "for Vulkan 1.1, textureLoad clamps its coordinates and level into the text
     try std.testing.expectEqual(spec.Op.Label, e.insts[write - 1].op);
     try std.testing.expectEqual(spec.Op.Branch, e.insts[write + 1].op);
 }
+
+test "the synchronization built-ins are workgroup-scope control barriers over their memory, and workgroupUniformLoad a load between two" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const e = try emitText(arena.allocator(),
+        \\var<workgroup> w: u32;
+        \\@group(0) @binding(0) var<storage, read_write> out: u32;
+        \\@compute @workgroup_size(4) fn main() {
+        \\  workgroupBarrier();
+        \\  storageBarrier();
+        \\  textureBarrier();
+        \\  out = workgroupUniformLoad(&w);
+        \\}
+    );
+    // Execution scope, memory scope and semantics: Workgroup (2), and AcquireRelease (0x8) with WorkgroupMemory (0x100),
+    // UniformMemory (0x40) or ImageMemory (0x800).
+    const want = [_][3]u32{ .{ 2, 2, 0x108 }, .{ 2, 2, 0x48 }, .{ 2, 2, 0x808 }, .{ 2, 2, 0x108 }, .{ 2, 2, 0x108 } };
+    var got: std.ArrayList([3]u32) = .empty;
+    var between: usize = 0;
+    var after: usize = 0;
+    for (e.insts) |i| {
+        if (i.op == .Load and got.items.len == 4) between += 1;
+        if (i.op == .Load and got.items.len == 5) after += 1;
+        if (i.op != .ControlBarrier) continue;
+        var row: [3]u32 = undefined;
+        for (&row, i.operands) |*r, id| r.* = e.instOf(.Constant, 1, id).operands[2];
+        try got.append(arena.allocator(), row);
+    }
+    try std.testing.expectEqualSlices([3]u32, &want, got.items);
+    try std.testing.expectEqual(@as(usize, 1), between);
+    try std.testing.expectEqual(@as(usize, 0), after);
+}

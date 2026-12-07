@@ -279,6 +279,50 @@ test "compute: workgroup memory starts at zero in every workgroup (on the port's
     try std.testing.expectEqual(@as(usize, 0), h.error_count);
 }
 
+test "compute: a workgroup sums its words in shared memory behind barriers, and reads a neighbour's storage write after a storage barrier" {
+    var h: Headless = undefined;
+    try startHeadless(&h, .{});
+    defer h.deinit();
+    const module = try h.device.createShaderModule(.{ .code = wgz_shaders.workgroup_reduce });
+    defer module.deinit();
+    const pipe = try h.device.createComputePipeline(.{ .module = module, .entry_point = "main" });
+    defer pipe.deinit();
+    const groups = 4;
+    var input: [groups * 64]u32 = undefined;
+    for (&input, 0..) |*w, k| w.* = @intCast(k);
+    const src = try h.device.createBuffer(.{ .size = @sizeOf(@TypeOf(input)), .usage = .{ .storage = true, .copy_dst = true } });
+    defer src.deinit();
+    h.queue.writeBuffer(src, 0, std.mem.sliceAsBytes(&input));
+    const size = groups * 128 * @sizeOf(u32);
+    const out = try h.device.createBuffer(.{ .size = size, .usage = .{ .storage = true, .copy_src = true } });
+    defer out.deinit();
+    const bgl = pipe.bindGroupLayout(0);
+    defer bgl.deinit();
+    const group = try h.device.createBindGroup(.{ .layout = bgl, .entries = &.{ .bufferEntry(0, src, 0, gpu.whole_size), .bufferEntry(1, out, 0, gpu.whole_size) } });
+    defer group.deinit();
+    const enc = try h.device.createCommandEncoder(null);
+    defer enc.deinit();
+    const pass = try enc.beginComputePass(.{});
+    pass.setPipeline(pipe);
+    pass.setBindGroup(0, group);
+    pass.dispatchWorkgroups(groups, 1, 1);
+    pass.end();
+    pass.deinit();
+    try h.submitAndWait(enc);
+    const bytes = try h.readBuffer(alloc, out, size);
+    defer alloc.free(bytes);
+    const words = std.mem.bytesAsSlice(u32, bytes);
+    for (0..groups) |g| {
+        // The sum of 64 g + i over the workgroup's 64 invocations.
+        const sum: u32 = @intCast(4096 * g + 2016);
+        for (0..64) |i| {
+            try std.testing.expectEqual(sum + @as(u32, @intCast(i)), words[g * 128 + i]);
+            try std.testing.expectEqual(sum + 64 - @as(u32, @intCast(i)), words[g * 128 + 64 + i]);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), h.error_count);
+}
+
 test "compute: two-row matrices in a uniform buffer, read whole, by column and through an array (on the port's Vulkan 1.1 path, in the extended layout)" {
     // `WGZ_VK_FORCE_1_1=1 zig build test` runs this on the 1.1 path, whose device does not enable `uniformBufferStandardLayout`.
     // wgpu-native with WGSL: naga 29.0.3's SPIR-V back end panics on the shader (measured 2026-12-07: writer.rs:837, "no entry

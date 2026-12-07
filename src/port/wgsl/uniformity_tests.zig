@@ -365,6 +365,99 @@ test "uniform programs pass, and the analysis follows variables, pointers, loops
     }
 }
 
+test "the synchronization built-ins need uniform control flow, and a workgroup variable's value may be non-uniform" {
+    try expectChain(
+        \\@compute @workgroup_size(64) fn main(@builtin(local_invocation_index) li: u32) {
+        \\  if (li > 3u) {
+        \\    workgroupBarrier();
+        \\  }
+        \\}
+    , "'workgroupBarrier' must only be called from uniform control flow", .{ first_line + 2, 5 }, &.{
+        .{ .line = first_line + 1, .col = 3, .message = control },
+        .{ .line = first_line + 1, .col = 7, .message = "builtin 'li' of 'main' may be non-uniform" },
+    });
+    try expectChain(
+        \\var<workgroup> x: u32;
+        \\fn g(c: u32) { if (c > 0u) { storageBarrier(); } }
+        \\@compute @workgroup_size(1) fn main() {
+        \\  g(x);
+        \\}
+    , "'storageBarrier' must only be called from uniform control flow", .{ first_line + 1, 30 }, &.{
+        .{ .line = first_line + 1, .col = 16, .message = control },
+        .{ .line = first_line + 1, .col = 6, .message = "parameter 'c' of 'g' may be non-uniform" },
+        .{ .line = first_line + 3, .col = 5, .message = "possibly non-uniform value passed here" },
+        .{ .line = first_line + 3, .col = 5, .message = "reading from workgroup storage variable 'x' may result in a non-uniform value" },
+    });
+    try expectChain(
+        \\fn g() { textureBarrier(); }
+        \\fn h() { g(); }
+        \\@compute @workgroup_size(64) fn main(@builtin(local_invocation_index) li: u32) {
+        \\  if (li == 0u) { h(); }
+        \\}
+    , "'textureBarrier' must only be called from uniform control flow", .{ first_line, 10 }, &.{
+        .{ .line = first_line + 3, .col = 19, .message = "called indirectly by 'h' from 'main'" },
+        .{ .line = first_line + 3, .col = 3, .message = control },
+        .{ .line = first_line + 3, .col = 7, .message = "builtin 'li' of 'main' may be non-uniform" },
+    });
+}
+
+test "workgroupUniformLoad needs uniform control flow and a uniform pointer, explained up to the source of the index" {
+    const wul = "'workgroupUniformLoad' requires argument 0 to be uniform";
+    const builtin_li = "builtin 'li' of 'main' may be non-uniform";
+    try expectChain(
+        \\var<workgroup> wg: array<u32, 64>;
+        \\@compute @workgroup_size(64) fn main(@builtin(local_invocation_index) li: u32) {
+        \\  let x = workgroupUniformLoad(&wg[li]);
+        \\}
+    , wul, .{ first_line + 2, 32 }, &.{
+        .{ .line = first_line + 2, .col = 36, .message = builtin_li },
+    });
+    try expectChain(
+        \\var<workgroup> wg: array<u32, 4>;
+        \\@compute @workgroup_size(4) fn main(@builtin(local_invocation_index) li: u32) {
+        \\  let p = &wg[li];
+        \\  let a = workgroupUniformLoad(p);
+        \\}
+    , wul, .{ first_line + 3, 32 }, &.{
+        .{ .line = first_line + 2, .col = 15, .message = builtin_li },
+    });
+    try expectChain(
+        \\var<workgroup> wg: array<u32, 64>;
+        \\fn g(i: u32) -> u32 { return workgroupUniformLoad(&wg[i]); }
+        \\fn h(j: u32) -> u32 { return g(j); }
+        \\@compute @workgroup_size(64) fn main(@builtin(local_invocation_index) li: u32) {
+        \\  let a = h(li);
+        \\}
+    , wul, .{ first_line + 1, 51 }, &.{
+        .{ .line = first_line + 1, .col = 55, .message = "parameter 'i' of 'g' may be non-uniform" },
+        .{ .line = first_line + 2, .col = 32, .message = "possibly non-uniform value passed here" },
+        .{ .line = first_line + 2, .col = 32, .message = "parameter 'j' of 'h' may be non-uniform" },
+        .{ .line = first_line + 4, .col = 13, .message = "possibly non-uniform value passed here" },
+        .{ .line = first_line + 4, .col = 13, .message = builtin_li },
+    });
+    try expectChain(
+        \\var<workgroup> wg: array<u32, 64>;
+        \\var<workgroup> k: u32;
+        \\@compute @workgroup_size(64) fn main() {
+        \\  let a = workgroupUniformLoad(&wg[k]);
+        \\}
+    , wul, .{ first_line + 3, 32 }, &.{
+        .{ .line = first_line + 3, .col = 36, .message = "reading from workgroup storage variable 'k' may result in a non-uniform value" },
+    });
+    // Both requirements fail: the control flow's is reported.
+    try expectChain(
+        \\var<workgroup> wg: array<u32, 64>;
+        \\@compute @workgroup_size(64) fn main(@builtin(local_invocation_index) li: u32) {
+        \\  if (li > 0u) {
+        \\    let x = workgroupUniformLoad(&wg[li]);
+        \\  }
+        \\}
+    , "'workgroupUniformLoad' must only be called from uniform control flow", .{ first_line + 3, 13 }, &.{
+        .{ .line = first_line + 2, .col = 3, .message = control },
+        .{ .line = first_line + 2, .col = 7, .message = builtin_li },
+    });
+}
+
 test "a long chain of operators does not use stack" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();

@@ -197,6 +197,32 @@ test "a large workgroup array is zeroed by a loop each invocation runs, not a st
     try expectLines(e.listing, &.{ "call void @dx.op.barrier(i32 80, i32 9)", "add i32 %", ", 64" });
 }
 
+test "the synchronization built-ins sync the group with a group-shared or a global UAV fence, and workgroupUniformLoad loads between two" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const e = try emitOne(arena.allocator(),
+        \\var<workgroup> w: u32;
+        \\@group(0) @binding(0) var<storage, read_write> out: u32;
+        \\@compute @workgroup_size(4) fn main() {
+        \\  workgroupBarrier();
+        \\  storageBarrier();
+        \\  textureBarrier();
+        \\  out = workgroupUniformLoad(&w);
+        \\}
+    );
+    // SyncThreadGroup (1) with the group-shared fence (8), GroupMemoryBarrierWithGroupSync, or the global UAV fence (2),
+    // DeviceMemoryBarrierWithGroupSync. The first barrier ends the workgroup zeroing.
+    const sync_group = "call void @dx.op.barrier(i32 80, i32 9)";
+    const sync_device = "call void @dx.op.barrier(i32 80, i32 3)";
+    try std.testing.expectEqual(@as(usize, 4), occurrences(e.listing, sync_group));
+    try std.testing.expectEqual(@as(usize, 2), occurrences(e.listing, sync_device));
+    const last_device = std.mem.lastIndexOf(u8, e.listing, sync_device).?;
+    const load = std.mem.indexOfPos(u8, e.listing, last_device, "load i32, i32 addrspace(3)* @w").?;
+    const before = std.mem.lastIndexOf(u8, e.listing[0..load], sync_group).?;
+    const after = std.mem.indexOfPos(u8, e.listing, load, sync_group).?;
+    try std.testing.expect(last_device < before and after > load);
+}
+
 test "compute built-ins are dx.op calls and the shader has no signature" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();

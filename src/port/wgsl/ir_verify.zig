@@ -10,7 +10,7 @@
 //! - Functions are in dependency order (a call goes to a smaller id). An entry point's function is not called, `workgroup_size`
 //!   is set exactly for compute with no zero component, `inputs` and `outputs` name existing parameters or members with their
 //!   types, and `resources` are exactly the bound globals the instructions of its call tree refer to, in increasing order. Only a
-//!   fragment entry point reaches a `discard`, an implicit-level `sample` or `fwidth`, and only a compute one a `workgroup_barrier`.
+//!   fragment entry point reaches a `discard`, an implicit-level `sample` or `fwidth`, and only a compute one a `barrier`.
 //!
 //! Functions:
 //! - Every instruction is listed in exactly one block, and uses only instructions defined earlier in its own block or an
@@ -261,7 +261,7 @@ const Verifier = struct {
                     else => false,
                 };
                 try v.require(!fragment_only or ep.stage == .fragment, "entry point {s}: only a fragment shader may discard, sample with an implicit level or take derivatives", .{ep.name});
-                try v.require(inst.op != .workgroup_barrier or ep.stage == .compute, "entry point {s}: only a compute shader may wait at a workgroup barrier", .{ep.name});
+                try v.require(inst.op != .barrier or ep.stage == .compute, "entry point {s}: only a compute shader may wait at a barrier", .{ep.name});
             }
         }
         var expected: std.ArrayList(ir.GlobalId) = .empty;
@@ -469,7 +469,7 @@ const Verifier = struct {
                 try v.require((r == null) == (want == null), "return: a value exactly for a function with a result", .{});
                 if (r) |value| try v.require(try v.use(value) == want.?, "return: value type differs from the result", .{});
             },
-            .discard, .workgroup_barrier => {},
+            .discard, .barrier => {},
         }
     }
 

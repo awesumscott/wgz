@@ -255,7 +255,37 @@ fn workgroupMemory(rig: *Rig) !void {
     if (try words(rig, out, n, &buf)) |w| for (0..4) |wg| for (0..64) |i| try t.expectEqual(@as(u32, @intCast(i + wg)), w[wg * 64 + i]);
 }
 
-const scenarios = .{ dispatchSize, twoGroups, chained, textures, workgroupMemory };
+/// The synchronization built-ins: a workgroup sums its words in group-shared memory behind group barriers, hands the sum to
+/// every invocation with `workgroupUniformLoad`, and reads a neighbour's storage write after `storageBarrier` (a global UAV fence).
+fn reduction(rig: *Rig) !void {
+    const groups = 4;
+    var input: [groups * 64]u32 = undefined;
+    for (&input, 0..) |*w, k| w.* = @intCast(k);
+    const src = wordsBuffer(rig, storage, &input);
+    defer port.wgpuBufferRelease(src);
+    const n = groups * 128;
+    const out = rig.buffer(storage, n * 4);
+    defer port.wgpuBufferRelease(out);
+    const p = pipeline(rig, shaders.reduce, null);
+    defer port.wgpuComputePipelineRelease(p);
+    const g = group(rig, p, 0, &.{ whole(0, src, input.len * 4), whole(1, out, n * 4) });
+    defer port.wgpuBindGroupRelease(g);
+    const enc = port.wgpuDeviceCreateCommandEncoder(rig.dev, null);
+    pass(enc, &.{.{ .pipeline = p, .groups = &.{g}, .count = .{ groups, 1, 1 } }});
+    submit(rig, enc);
+    try noErrors(rig);
+    var buf: [n]u32 = undefined;
+    if (try words(rig, out, n, &buf)) |w| for (0..groups) |wg| {
+        // The sum of 64 wg + i over the workgroup's 64 invocations.
+        const sum: u32 = @intCast(4096 * wg + 2016);
+        for (0..64) |i| {
+            try t.expectEqual(sum + @as(u32, @intCast(i)), w[wg * 128 + i]);
+            try t.expectEqual(sum + 64 - @as(u32, @intCast(i)), w[wg * 128 + 64 + i]);
+        }
+    };
+}
+
+const scenarios = .{ dispatchSize, twoGroups, chained, textures, workgroupMemory, reduction };
 
 test "compute on the fake: pipelines over root signatures, dispatches with their tables, constants and barriers" {
     inline for (scenarios) |s| {

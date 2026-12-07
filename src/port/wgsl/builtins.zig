@@ -267,6 +267,10 @@ pub const Fn = enum {
     textureLoad,
     textureStore,
     textureDimensions,
+    storageBarrier,
+    textureBarrier,
+    workgroupBarrier,
+    workgroupUniformLoad,
 
     /// The function called `name`, if it is one of the supported ones.
     pub fn byName(name: []const u8) ?Fn {
@@ -278,15 +282,27 @@ pub const Fn = enum {
         return @tagName(f);
     }
 
-    /// Whether the call's value must be used (`@must_use`): every function but `textureStore`.
+    /// Whether the call's value must be used (`@must_use`): every function with a result.
     pub fn mustUse(f: Fn) bool {
-        return f != .textureStore;
+        return f != .textureStore and !f.isBarrier();
+    }
+
+    /// Whether the function is one of the barriers `workgroupBarrier`, `storageBarrier` and `textureBarrier`.
+    pub fn isBarrier(f: Fn) bool {
+        return f == .workgroupBarrier or f == .storageBarrier or f == .textureBarrier;
+    }
+
+    /// Whether only a compute shader may call the function (the synchronization functions), which it must do in uniform control
+    /// flow.
+    pub fn computeOnly(f: Fn) bool {
+        return f.isBarrier() or f == .workgroupUniformLoad;
     }
 
     /// Whether a call with constant arguments is itself a constant (the functions marked `@const`).
     pub fn isConst(f: Fn) bool {
         return switch (f) {
             .fwidth, .arrayLength, .textureSample, .textureSampleLevel, .textureLoad, .textureStore, .textureDimensions => false,
+            .storageBarrier, .textureBarrier, .workgroupBarrier, .workgroupUniformLoad => false,
             else => true,
         };
     }
@@ -449,6 +465,8 @@ pub fn resolveCall(pool: *Pool, f: Fn, args: []const TypeId) Allocator.Error!?Ca
         },
         .select => return resolveSelect(pool, args),
         .arrayLength => return resolveArrayLength(pool, args),
+        .storageBarrier, .textureBarrier, .workgroupBarrier => return if (args.len == 0) .{ .result = null, .len = 0 } else null,
+        .workgroupUniformLoad => return resolveWorkgroupUniformLoad(pool, args),
         else => return resolveTexture(pool, f, args),
     }
 }
@@ -498,6 +516,18 @@ fn resolveArrayLength(pool: *const Pool, args: []const TypeId) ?Call {
         else => return null,
     }
     return uniform(1, args[0], .u32);
+}
+
+/// `workgroupUniformLoad(p: ptr<workgroup, T>) -> T`, `T` concrete and constructible. A `workgroup` variable's type is always
+/// concrete and never runtime-sized, and atomics are outside the front end's inventory, so every pointer into `workgroup` matches.
+fn resolveWorkgroupUniformLoad(pool: *const Pool, args: []const TypeId) ?Call {
+    if (args.len != 1) return null;
+    const p = switch (pool.get(args[0])) {
+        .ptr => |p| p,
+        else => return null,
+    };
+    if (p.space != .workgroup) return null;
+    return uniform(1, args[0], p.store);
 }
 
 /// The type a texel coordinate, array index or mip level of type `t` converts to: `i32` or `u32` (an abstract integer

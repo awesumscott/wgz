@@ -1632,6 +1632,176 @@ OpFunctionEnd
 %32 = OpFunctionCall %2 %1 %31
 OpReturn
 OpFunctionEnd
+=== shader workgroup_reduce ===
+; SPIR-V 1.3, bound 108
+OpCapability Shader
+%17 = OpExtInstImport "GLSL.std.450"
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %103 "main" %98 %100
+OpExecutionMode %103 LocalSize 64 1 1
+OpName %6 "i"
+OpName %7 "g"
+OpName %9 "stride"
+OpName %14 "partial"
+OpName %24 "src"
+OpName %68 "total"
+OpName %76 "out"
+OpName %1 "main"
+OpName %98 "i"
+OpName %100 "g"
+OpDecorate %21 ArrayStride 4
+OpMemberDecorate %22 0 Offset 0
+OpDecorate %22 Block
+OpDecorate %24 DescriptorSet 0
+OpDecorate %24 Binding 0
+OpDecorate %24 NonWritable
+OpDecorate %76 DescriptorSet 0
+OpDecorate %76 Binding 1
+OpDecorate %98 BuiltIn LocalInvocationIndex
+OpDecorate %100 BuiltIn WorkgroupId
+%2 = OpTypeVoid
+%3 = OpTypeInt 32 0
+%4 = OpTypeVector %3 3
+%5 = OpTypeFunction %2 %3 %4
+%10 = OpTypePointer Function %3
+%11 = OpConstant %3 64
+%12 = OpTypeArray %3 %11
+%13 = OpTypePointer Workgroup %12
+%15 = OpConstantNull %12
+%14 = OpVariable %13 Workgroup %15
+%16 = OpConstant %3 63
+%20 = OpTypePointer Workgroup %3
+%21 = OpTypeRuntimeArray %3
+%22 = OpTypeStruct %21
+%23 = OpTypePointer StorageBuffer %22
+%24 = OpVariable %23 StorageBuffer
+%26 = OpTypePointer StorageBuffer %21
+%27 = OpConstant %3 0
+%32 = OpTypePointer StorageBuffer %3
+%34 = OpConstant %3 32
+%40 = OpTypeBool
+%46 = OpConstant %3 2
+%47 = OpConstant %3 264
+%69 = OpConstantNull %3
+%68 = OpVariable %20 Workgroup %69
+%74 = OpConstant %3 128
+%76 = OpVariable %23 StorageBuffer
+%81 = OpConstant %3 72
+%82 = OpConstant %3 2056
+%96 = OpConstant %3 1
+%99 = OpTypePointer Input %3
+%98 = OpVariable %99 Input
+%101 = OpTypePointer Input %4
+%100 = OpVariable %101 Input
+%102 = OpTypeFunction %2
+%1 = OpFunction %2 0 %5
+%6 = OpFunctionParameter %3
+%7 = OpFunctionParameter %4
+%8 = OpLabel
+%9 = OpVariable %10 Function
+%18 = OpExtInst %3 %17 UMin %6 %16
+%19 = OpAccessChain %20 %14 %18
+%25 = OpAccessChain %26 %24 %27
+%28 = OpCompositeExtract %3 %7 0
+%29 = OpIMul %3 %28 %11
+%30 = OpIAdd %3 %29 %6
+%31 = OpAccessChain %32 %25 %30
+%33 = OpLoad %3 %31
+OpStore %19 %33
+OpStore %9 %34
+OpBranch %35
+%35 = OpLabel
+OpLoopMerge %37 %38 0
+OpBranch %36
+%36 = OpLabel
+%39 = OpLoad %3 %9
+%41 = OpUGreaterThan %40 %39 %27
+%42 = OpLogicalNot %40 %41
+OpSelectionMerge %45 0
+OpBranchConditional %42 %43 %44
+%43 = OpLabel
+OpBranch %37
+%44 = OpLabel
+OpBranch %45
+%45 = OpLabel
+OpControlBarrier %46 %46 %47
+%48 = OpLoad %3 %9
+%49 = OpULessThan %40 %6 %48
+OpSelectionMerge %52 0
+OpBranchConditional %49 %50 %51
+%50 = OpLabel
+%53 = OpExtInst %3 %17 UMin %6 %16
+%54 = OpAccessChain %20 %14 %53
+%55 = OpLoad %3 %54
+%56 = OpLoad %3 %9
+%57 = OpIAdd %3 %6 %56
+%58 = OpExtInst %3 %17 UMin %57 %16
+%59 = OpAccessChain %20 %14 %58
+%60 = OpLoad %3 %59
+%61 = OpIAdd %3 %55 %60
+OpStore %54 %61
+OpBranch %52
+%51 = OpLabel
+OpBranch %52
+%52 = OpLabel
+OpBranch %38
+%38 = OpLabel
+%62 = OpLoad %3 %9
+%63 = OpUDiv %3 %62 %46
+OpStore %9 %63
+OpBranch %35
+%37 = OpLabel
+%64 = OpIEqual %40 %6 %27
+OpSelectionMerge %67 0
+OpBranchConditional %64 %65 %66
+%65 = OpLabel
+%70 = OpAccessChain %20 %14 %27
+%71 = OpLoad %3 %70
+OpStore %68 %71
+OpBranch %67
+%66 = OpLabel
+OpBranch %67
+%67 = OpLabel
+OpControlBarrier %46 %46 %47
+%72 = OpLoad %3 %68
+OpControlBarrier %46 %46 %47
+%73 = OpCompositeExtract %3 %7 0
+%75 = OpIMul %3 %73 %74
+%77 = OpAccessChain %26 %76 %27
+%78 = OpIAdd %3 %75 %6
+%79 = OpAccessChain %32 %77 %78
+%80 = OpIAdd %3 %72 %6
+OpStore %79 %80
+OpControlBarrier %46 %46 %81
+OpControlBarrier %46 %46 %82
+%83 = OpUGreaterThan %40 %72 %27
+OpSelectionMerge %86 0
+OpBranchConditional %83 %84 %85
+%84 = OpLabel
+%87 = OpAccessChain %26 %76 %27
+%88 = OpIAdd %3 %75 %11
+%89 = OpIAdd %3 %88 %6
+%90 = OpAccessChain %32 %87 %89
+%91 = OpAccessChain %26 %76 %27
+%92 = OpIAdd %3 %75 %16
+%93 = OpISub %3 %92 %6
+%94 = OpAccessChain %32 %91 %93
+%95 = OpLoad %3 %94
+%97 = OpIAdd %3 %95 %96
+OpStore %90 %97
+OpBranch %86
+%85 = OpLabel
+OpBranch %86
+%86 = OpLabel
+OpReturn
+OpFunctionEnd
+%103 = OpFunction %2 0 %102
+%104 = OpLabel
+%105 = OpLoad %3 %98
+%106 = OpLoad %4 %100
+%107 = OpFunctionCall %2 %1 %105 %106
+OpReturn
+OpFunctionEnd
 === shader workgroup_zero ===
 ; SPIR-V 1.3, bound 136
 OpCapability Shader

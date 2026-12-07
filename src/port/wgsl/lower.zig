@@ -701,6 +701,16 @@ const Lowerer = struct {
             .textureLoad => return l.emit(result, span, .{ .load_texel = .{ .texture = vals[0], .coords = vals[1], .level = if (vals.len > 2) vals[2] else null } }),
             .textureStore => return l.emit(null, span, .{ .store_texel = .{ .texture = vals[0], .coords = vals[1], .value = vals[2] } }),
             .textureDimensions => return l.emit(result, span, .{ .dimensions = .{ .texture = vals[0], .level = if (vals.len > 1) vals[1] else null } }),
+            .workgroupBarrier => return l.emit(null, span, .{ .barrier = .workgroup }),
+            .storageBarrier => return l.emit(null, span, .{ .barrier = .storage }),
+            .textureBarrier => return l.emit(null, span, .{ .barrier = .texture }),
+            .workgroupUniformLoad => {
+                // Every invocation loads the value the others wrote before, and none writes it again before all have loaded.
+                _ = try l.emit(null, span, .{ .barrier = .workgroup });
+                const loaded = try l.emit(result, span, .{ .load = vals[0] });
+                _ = try l.emit(null, span, .{ .barrier = .workgroup });
+                return loaded;
+            },
             else => {
                 // `mix(vecN, vecN, T)` has one scalar argument: widen it so that all arguments share a type.
                 if (f == .mix and l.typeOf(vals[2]) != l.typeOf(vals[0])) vals[2] = try l.splat(vals[2], l.typeOf(vals[0]), span);
