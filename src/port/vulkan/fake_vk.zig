@@ -348,6 +348,9 @@ pub const Seen = struct {
     rendering_begins: u32 = 0,
     /// Draws recorded (the draws executed are `gpu.log`'s).
     draw_calls: u32 = 0,
+    /// Calls of `vkCmdPipelineBarrier2`, `vkCmdWriteTimestamp2` and `vkQueueSubmit2`, and of `vkCmdPipelineBarrier`.
+    sync2_calls: u32 = 0,
+    sync1_barriers: u32 = 0,
     /// Calls that count for `Config.fail_at`, and whether one was failed.
     counted_calls: u32 = 0,
     failed_a_call: bool = false,
@@ -1204,29 +1207,38 @@ const impl = struct {
 
     pub fn vkCmdPipelineBarrier2(cmd: vc.VkCommandBuffer, info: [*c]const vc.VkDependencyInfo) callconv(.c) void {
         needs(device_version, 3, @src());
-        const slot = &cmds[cmdIndex(cmd)];
-        if (slot.state != .recording) gpu.violate(@src());
-        var op: Op = .{ .barrier = .{ .count = info.*.memoryBarrierCount, .first = .{ .sType = vc.VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 } } };
-        if (info.*.memoryBarrierCount != 0) {
-            op.barrier.first = info.*.pMemoryBarriers[0];
-            if (info.*.memoryBarrierCount > op.barrier.mems.len) @panic("fake: too many memory barriers in one call");
-            for (info.*.pMemoryBarriers[0..info.*.memoryBarrierCount], op.barrier.mems[0..info.*.memoryBarrierCount]) |mb, *out| out.* = .{ .src_stage = mb.srcStageMask, .src_access = mb.srcAccessMask, .dst_stage = mb.dstStageMask, .dst_access = mb.dstAccessMask };
+        seen.sync2_calls += 1;
+        recordBarrier(cmd, info);
+    }
+
+    /// The 1.1 path's barrier: recorded as the `vkCmdPipelineBarrier2` of the same barriers, each with the call's stage masks,
+    /// widened to the kernel's (`widenStages`), so one rule set judges both.
+    pub fn vkCmdPipelineBarrier(cmd: vc.VkCommandBuffer, src_stage: vc.VkPipelineStageFlags, dst_stage: vc.VkPipelineStageFlags, _: vc.VkDependencyFlags, memory_count: u32, memory: [*c]const vc.VkMemoryBarrier, buffer_count: u32, buffers: [*c]const vc.VkBufferMemoryBarrier, image_count: u32, images: [*c]const vc.VkImageMemoryBarrier) callconv(.c) void {
+        // Without synchronization2 neither scope may be empty.
+        _ = gpu.bad(src_stage == 0 or dst_stage == 0, @src());
+        seen.sync1_barriers += 1;
+        const src = widenStages(src_stage, true);
+        const dst = widenStages(dst_stage, false);
+        var mems: [8]vc.VkMemoryBarrier2 = undefined;
+        if (memory_count > mems.len) @panic("fake: too many memory barriers in one call");
+        for (mems[0..memory_count], 0..) |*o, i| o.* = .{ .sType = vc.VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, .srcStageMask = src, .srcAccessMask = widenAccesses(memory[i].srcAccessMask), .dstStageMask = dst, .dstAccessMask = widenAccesses(memory[i].dstAccessMask) };
+        var bufs: [8]vc.VkBufferMemoryBarrier2 = undefined;
+        if (buffer_count > bufs.len) @panic("fake: too many buffer barriers in one call");
+        for (bufs[0..buffer_count], 0..) |*o, i| {
+            const b = buffers[i];
+            o.* = .{ .sType = vc.VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2, .srcStageMask = src, .srcAccessMask = widenAccesses(b.srcAccessMask), .dstStageMask = dst, .dstAccessMask = widenAccesses(b.dstAccessMask), .buffer = b.buffer, .offset = b.offset, .size = b.size };
         }
-        if (info.*.bufferMemoryBarrierCount != 0) {
-            for (info.*.pBufferMemoryBarriers[0..info.*.bufferMemoryBarrierCount]) |bb| {
-                if (op.barrier.buf_count == op.barrier.bufs.len) @panic("fake: too many buffer barriers in one call");
-                op.barrier.bufs[op.barrier.buf_count] = .{ .buf = slot.buf(bb.buffer), .offset = bb.offset, .size = bb.size, .scope = .{ .src_stage = bb.srcStageMask, .src_access = bb.srcAccessMask, .dst_stage = bb.dstStageMask, .dst_access = bb.dstAccessMask } };
-                op.barrier.buf_count += 1;
-            }
+        var ims: [8]vc.VkImageMemoryBarrier2 = undefined;
+        if (image_count > ims.len) @panic("fake: too many image barriers in one call");
+        for (ims[0..image_count], 0..) |*o, i| {
+            const b = images[i];
+            o.* = .{ .sType = vc.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, .srcStageMask = src, .srcAccessMask = widenAccesses(b.srcAccessMask), .dstStageMask = dst, .dstAccessMask = widenAccesses(b.dstAccessMask), .oldLayout = b.oldLayout, .newLayout = b.newLayout, .image = b.image, .subresourceRange = b.subresourceRange };
         }
-        if (info.*.imageMemoryBarrierCount != 0) {
-            for (info.*.pImageMemoryBarriers[0..info.*.imageMemoryBarrierCount]) |ib| {
-                if (op.barrier.image_count == op.barrier.images.len) @panic("fake: too many image barriers in one call");
-                op.barrier.images[op.barrier.image_count] = .{ .img = slot.img(ib.image), .old = ib.oldLayout, .new = ib.newLayout, .aspect = ib.subresourceRange.aspectMask, .src_stage = ib.srcStageMask, .dst_stage = ib.dstStageMask, .src_access = ib.srcAccessMask, .dst_access = ib.dstAccessMask, .whole = ib.subresourceRange.levelCount == vc.VK_REMAINING_MIP_LEVELS and ib.subresourceRange.layerCount == vc.VK_REMAINING_ARRAY_LAYERS and ib.subresourceRange.baseMipLevel == 0 and ib.subresourceRange.baseArrayLayer == 0, .base_mip = ib.subresourceRange.baseMipLevel, .levels = ib.subresourceRange.levelCount, .base_layer = ib.subresourceRange.baseArrayLayer, .layers = ib.subresourceRange.layerCount };
-                op.barrier.image_count += 1;
-            }
-        }
-        slot.ops.append(std.heap.page_allocator, op) catch @panic("fake: out of memory");
+        recordBarrier(cmd, &.{ .sType = vc.VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = memory_count, .pMemoryBarriers = &mems, .bufferMemoryBarrierCount = buffer_count, .pBufferMemoryBarriers = &bufs, .imageMemoryBarrierCount = image_count, .pImageMemoryBarriers = &ims });
+    }
+
+    pub fn vkCmdWriteTimestamp(cmd: vc.VkCommandBuffer, stage: vc.VkPipelineStageFlagBits, pool: vc.VkQueryPool, query: u32) callconv(.c) void {
+        writeTimestamp(cmd, widenStages(stage, false), pool, query);
     }
 
     pub fn vkGetPhysicalDeviceFormatProperties(physical: vc.VkPhysicalDevice, f: vc.VkFormat, out: [*c]vc.VkFormatProperties) callconv(.c) void {
@@ -1578,6 +1590,7 @@ const impl = struct {
 
     pub fn vkQueueSubmit2(_: vc.VkQueue, count: u32, submits: [*c]const vc.VkSubmitInfo2, _: vc.VkFence) callconv(.c) vc.VkResult {
         needs(device_version, 3, @src());
+        seen.sync2_calls += 1;
         if (failNow()) return config.fail_result;
         for (submits[0..count]) |sub| {
             const signal = sub.pSignalSemaphoreInfos[0].value;
@@ -2175,10 +2188,8 @@ const impl = struct {
 
     pub fn vkCmdWriteTimestamp2(cmd: vc.VkCommandBuffer, stage: vc.VkPipelineStageFlags2, pool: vc.VkQueryPool, query: u32) callconv(.c) void {
         needs(device_version, 3, @src());
-        const slot = &cmds[cmdIndex(cmd)];
-        const i = slot.queryPool(pool);
-        if (gpu.bad(slot.state != .recording or !query_pools[i].used or query >= query_pools[i].count or @popCount(stage) != 1 or !timestampsSupported(), @src())) return;
-        slot.ops.append(std.heap.page_allocator, .{ .write_timestamp = .{ .pool = i, .query = query, .stage = stage } }) catch @panic("fake: out of memory");
+        seen.sync2_calls += 1;
+        writeTimestamp(cmd, stage, pool, query);
     }
 
     pub fn vkCmdCopyQueryPoolResults(cmd: vc.VkCommandBuffer, pool: vc.VkQueryPool, first: u32, count: u32, dst: vc.VkBuffer, dst_offset: vc.VkDeviceSize, stride: vc.VkDeviceSize, flags: vc.VkQueryResultFlags) callconv(.c) void {
@@ -2816,6 +2827,65 @@ const FakeFramebuffer = struct {
 
 var render_passes: [64]FakeRenderPass = @splat(.{});
 var framebuffers: [64]FakeFramebuffer = @splat(.{});
+
+/// Records the barriers of `info` (`vkCmdPipelineBarrier2`'s, or `vkCmdPipelineBarrier`'s widened) as one barrier op.
+fn recordBarrier(cmd: vc.VkCommandBuffer, info: [*c]const vc.VkDependencyInfo) void {
+    const slot = &cmds[cmdIndex(cmd)];
+    if (slot.state != .recording) gpu.violate(@src());
+    var op: Op = .{ .barrier = .{ .count = info.*.memoryBarrierCount, .first = .{ .sType = vc.VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 } } };
+    if (info.*.memoryBarrierCount != 0) {
+        op.barrier.first = info.*.pMemoryBarriers[0];
+        if (info.*.memoryBarrierCount > op.barrier.mems.len) @panic("fake: too many memory barriers in one call");
+        for (info.*.pMemoryBarriers[0..info.*.memoryBarrierCount], op.barrier.mems[0..info.*.memoryBarrierCount]) |mb, *out| out.* = .{ .src_stage = mb.srcStageMask, .src_access = mb.srcAccessMask, .dst_stage = mb.dstStageMask, .dst_access = mb.dstAccessMask };
+    }
+    if (info.*.bufferMemoryBarrierCount != 0) {
+        for (info.*.pBufferMemoryBarriers[0..info.*.bufferMemoryBarrierCount]) |bb| {
+            if (op.barrier.buf_count == op.barrier.bufs.len) @panic("fake: too many buffer barriers in one call");
+            op.barrier.bufs[op.barrier.buf_count] = .{ .buf = slot.buf(bb.buffer), .offset = bb.offset, .size = bb.size, .scope = .{ .src_stage = bb.srcStageMask, .src_access = bb.srcAccessMask, .dst_stage = bb.dstStageMask, .dst_access = bb.dstAccessMask } };
+            op.barrier.buf_count += 1;
+        }
+    }
+    if (info.*.imageMemoryBarrierCount != 0) {
+        for (info.*.pImageMemoryBarriers[0..info.*.imageMemoryBarrierCount]) |ib| {
+            if (op.barrier.image_count == op.barrier.images.len) @panic("fake: too many image barriers in one call");
+            op.barrier.images[op.barrier.image_count] = .{ .img = slot.img(ib.image), .old = ib.oldLayout, .new = ib.newLayout, .aspect = ib.subresourceRange.aspectMask, .src_stage = ib.srcStageMask, .dst_stage = ib.dstStageMask, .src_access = ib.srcAccessMask, .dst_access = ib.dstAccessMask, .whole = ib.subresourceRange.levelCount == vc.VK_REMAINING_MIP_LEVELS and ib.subresourceRange.layerCount == vc.VK_REMAINING_ARRAY_LAYERS and ib.subresourceRange.baseMipLevel == 0 and ib.subresourceRange.baseArrayLayer == 0, .base_mip = ib.subresourceRange.baseMipLevel, .levels = ib.subresourceRange.levelCount, .base_layer = ib.subresourceRange.baseArrayLayer, .layers = ib.subresourceRange.layerCount };
+            op.barrier.image_count += 1;
+        }
+    }
+    slot.ops.append(std.heap.page_allocator, op) catch @panic("fake: out of memory");
+}
+
+/// The `synchronization2` stages a Vulkan 1.0 stage mask stands for in a first (`first`) or second scope: the vertex input stage is
+/// the index and vertex attribute inputs, `TOP_OF_PIPE` is no stage in a first scope and every stage in a second, `BOTTOM_OF_PIPE`
+/// the reverse; every other bit means the same in both APIs.
+fn widenStages(mask: vc.VkPipelineStageFlags, first: bool) u64 {
+    const top = vc.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+    const bottom = vc.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+    const vertex_input = vc.VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
+    var m: u64 = mask & ~@as(u32, top | bottom | vertex_input);
+    if (mask & vertex_input != 0) m |= vc.VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT | vc.VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT;
+    if (mask & @as(u32, if (first) bottom else top) != 0) m |= vc.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    return m;
+}
+
+/// The `synchronization2` accesses a Vulkan 1.0 access mask stands for: a shader read is a sampled or storage read, a shader write
+/// a storage write; every other bit means the same in both APIs.
+fn widenAccesses(mask: vc.VkAccessFlags) u64 {
+    const read = vc.VK_ACCESS_SHADER_READ_BIT;
+    const write = vc.VK_ACCESS_SHADER_WRITE_BIT;
+    var m: u64 = mask & ~@as(u32, read | write);
+    if (mask & read != 0) m |= vc.VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | vc.VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+    if (mask & write != 0) m |= vc.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+    return m;
+}
+
+/// Records a timestamp write of `stage` (one `synchronization2` stage) into query `query` of `pool`.
+fn writeTimestamp(cmd: vc.VkCommandBuffer, stage: u64, pool: vc.VkQueryPool, query: u32) void {
+    const slot = &cmds[cmdIndex(cmd)];
+    const i = slot.queryPool(pool);
+    if (gpu.bad(slot.state != .recording or !query_pools[i].used or query >= query_pools[i].count or @popCount(stage) != 1 or !timestampsSupported(), @src())) return;
+    slot.ops.append(std.heap.page_allocator, .{ .write_timestamp = .{ .pool = i, .query = query, .stage = stage } }) catch @panic("fake: out of memory");
+}
 
 /// Whether `ref` names an attachment of `rp` in the layout that attachment has throughout.
 fn rpRef(rp: *const FakeRenderPass, ref: vc.VkAttachmentReference) bool {
@@ -5400,6 +5470,63 @@ test "a barrier makes a write visible only to the stages and accesses of its sco
     r.barrier(&.{ memBarrier(xfer_w, .{ .stage = stg.compute_shader }), memBarrier(.{ .stage = stg.compute_shader }, xfer_r) }, &.{}, &.{});
     r.copy(a, b, 0, 0, 64);
     try std.testing.expectEqual(@as(u32, 1), try r.submit());
+}
+
+/// `fillThenCopy` with a `vkCmdPipelineBarrier` of `barriers` (the first synchronization API) between the fill and the copy.
+fn fillThenCopy1(src_stage: vc.VkPipelineStageFlags, dst_stage: vc.VkPipelineStageFlags, barriers: []const vc.VkMemoryBarrier) !u32 {
+    reset(.{});
+    defer reset(.{});
+    var r = try HazardRig.init();
+    const a = try r.buffer();
+    const b = try r.buffer();
+    r.fill(a, 0, 256);
+    impl.vkCmdPipelineBarrier(r.cmd, src_stage, dst_stage, 0, @intCast(barriers.len), barriers.ptr, 0, null, 0, null);
+    r.copy(a, b, 0, 0, 64);
+    return r.submit();
+}
+
+test "the hazard model judges a barrier of the first synchronization API as the synchronization2 one it widens to" {
+    const transfer = vc.VK_PIPELINE_STAGE_TRANSFER_BIT;
+    const write: vc.VkMemoryBarrier = .{ .sType = vc.VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = vc.VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = vc.VK_ACCESS_TRANSFER_READ_BIT };
+    const all_memory: vc.VkMemoryBarrier = .{ .sType = vc.VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = vc.VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = vc.VK_ACCESS_MEMORY_READ_BIT };
+    const available: vc.VkMemoryBarrier = .{ .sType = vc.VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = vc.VK_ACCESS_TRANSFER_WRITE_BIT };
+    const visible: vc.VkMemoryBarrier = .{ .sType = vc.VK_STRUCTURE_TYPE_MEMORY_BARRIER, .dstAccessMask = vc.VK_ACCESS_TRANSFER_READ_BIT };
+    const Case = struct { name: []const u8, src: vc.VkPipelineStageFlags, dst: vc.VkPipelineStageFlags, barriers: []const vc.VkMemoryBarrier, sync2: []const vc.VkMemoryBarrier2, hazards: u32 };
+    const cases = [_]Case{
+        .{ .name = "transfer to transfer", .src = transfer, .dst = transfer, .barriers = &.{write}, .sync2 = &.{memBarrier(xfer_w, xfer_r)}, .hazards = 0 },
+        .{ .name = "all commands and all memory", .src = vc.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, .dst = vc.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, .barriers = &.{all_memory}, .sync2 = &.{memBarrier(.{ .stage = all_commands, .access = vc.VK_ACCESS_2_MEMORY_WRITE_BIT }, .{ .stage = all_commands, .access = vc.VK_ACCESS_2_MEMORY_READ_BIT })}, .hazards = 0 },
+        .{ .name = "a first scope of TOP_OF_PIPE, which is no stage", .src = vc.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, .dst = transfer, .barriers = &.{visible}, .sync2 = &.{memBarrier(.{}, xfer_r)}, .hazards = 1 },
+        .{ .name = "a first scope of another stage", .src = vc.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, .dst = transfer, .barriers = &.{write}, .sync2 = &.{memBarrier(.{ .stage = stg.compute_shader, .access = xfer_write }, xfer_r)}, .hazards = 1 },
+        .{ .name = "a second scope of another stage", .src = transfer, .dst = vc.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, .barriers = &.{write}, .sync2 = &.{memBarrier(xfer_w, .{ .stage = stg.fragment_shader, .access = xfer_read })}, .hazards = 1 },
+        .{ .name = "availability and visibility in two barriers of one call, which do not chain", .src = transfer, .dst = transfer, .barriers = &.{ available, visible }, .sync2 = &.{ memBarrier(xfer_w, .{ .stage = stg.all_transfer }), memBarrier(.{ .stage = stg.all_transfer }, xfer_r) }, .hazards = 1 },
+    };
+    for (cases) |case| {
+        try expectViolations(std.debug.print, case.name, case.hazards, try fillThenCopy1(case.src, case.dst, case.barriers));
+        reset(.{});
+        var r = try HazardRig.init();
+        const a = try r.buffer();
+        const b = try r.buffer();
+        r.fill(a, 0, 256);
+        r.barrier(case.sync2, &.{}, &.{});
+        r.copy(a, b, 0, 0, 64);
+        try expectViolations(std.debug.print, case.name, case.hazards, try r.submit());
+        reset(.{});
+    }
+    // Without synchronization2 neither scope may be empty.
+    try std.testing.expect(try fillThenCopy1(0, transfer, &.{}) > 1);
+}
+
+test "the first synchronization API's stages and accesses widen to the ones they stand for" {
+    const top = vc.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+    const bottom = vc.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+    try std.testing.expectEqual(@as(u64, 0), widenStages(top, true));
+    try std.testing.expectEqual(@as(u64, all_commands), widenStages(top, false));
+    try std.testing.expectEqual(@as(u64, all_commands), widenStages(bottom, true));
+    try std.testing.expectEqual(@as(u64, 0), widenStages(bottom, false));
+    try std.testing.expectEqual(@as(u64, stg.index_input | stg.vertex_input | stg.fragment_shader), widenStages(vc.VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | vc.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, false));
+    try std.testing.expectEqual(@as(u64, stg.all_transfer), widenStages(vc.VK_PIPELINE_STAGE_TRANSFER_BIT, true));
+    const shader_rw = vc.VK_ACCESS_SHADER_READ_BIT | vc.VK_ACCESS_SHADER_WRITE_BIT;
+    try std.testing.expectEqual(@as(u64, vc.VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | vc.VK_ACCESS_2_SHADER_STORAGE_READ_BIT | vc.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | vc.VK_ACCESS_2_UNIFORM_READ_BIT), widenAccesses(shader_rw | vc.VK_ACCESS_UNIFORM_READ_BIT));
 }
 
 test "a write made visible to more scopes than the model keeps is visible to the last ones' union" {

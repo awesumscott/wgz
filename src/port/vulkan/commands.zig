@@ -1,5 +1,6 @@
 //! Vulkan's half of recording (`docs/design/d3d12-backend.md`, "Core and backends"): the commands `translate.zig` records, in
-//! Vulkan 1.3 terms. Barriers are `synchronization2` (`vulkan/sync.zig` encodes each tracker change), a render pass is dynamic
+//! Vulkan 1.3 terms. Barriers are `synchronization2` (`vulkan/sync.zig` encodes each tracker change; the Vulkan 1.1 path emits
+//! them with `vkCmdPipelineBarrier`), a render pass is dynamic
 //! rendering (on the Vulkan 1.1 path a cached render pass object, `vulkan/render_pass.zig`), the viewport's y flips through a
 //! negative height, and the texture states the core passes are image layouts.
 const std = @import("std");
@@ -58,10 +59,17 @@ pub const BufferScope = struct {
     }
 };
 
-/// Emits the barriers of `b` (a `Barriers`) as one `vkCmdPipelineBarrier2`, if there are any.
+/// Emits the barriers of `b` (a `Barriers`) as one `vkCmdPipelineBarrier2`, or on the Vulkan 1.1 path one `vkCmdPipelineBarrier`
+/// (`sync.toSync1`), if there are any.
 pub fn emitBarriers(dev: *Device, cmd: Commands, b: anytype) void {
     const batch = &b.batch;
     if (batch.empty()) return;
+    if (dev.takes(.sync1)) {
+        const capacity = batch.items.len;
+        const s = sync.toSync1(capacity, batch);
+        dev.fns.vkCmdPipelineBarrier.?(cmd, s.src_stage, s.dst_stage, 0, batch.len, &s.memory, 0, null, batch.image_len, &s.images);
+        return;
+    }
     const dependency: vc.VkDependencyInfo = .{
         .sType = vc.VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
         .memoryBarrierCount = batch.len,
@@ -342,8 +350,10 @@ pub fn dispatch(dev: *Device, cmd: Commands, x: u32, y: u32, z: u32) void {
 // ---------------------------------------------------------------- queries and labels
 
 /// Writes the timestamp of query `index` of `set` at the point the commands reach: `ALL_COMMANDS` waits for everything recorded
-/// before it, which is where WebGPU puts the start of a pass and, written after the pass, its end.
+/// before it, which is where WebGPU puts the start of a pass and, written after the pass, its end. The Vulkan 1.1 path writes it
+/// with `vkCmdWriteTimestamp`, at the same stage.
 pub fn writeTimestamp(dev: *Device, cmd: Commands, set: *const hal.QuerySet, index: u32) void {
+    if (dev.takes(.sync1)) return dev.fns.vkCmdWriteTimestamp.?(cmd, vc.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, set.vulkan.pool, index);
     dev.fns.vkCmdWriteTimestamp2.?(cmd, vc.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, set.vulkan.pool, index);
 }
 

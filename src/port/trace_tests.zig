@@ -218,25 +218,42 @@ test "the fake's pass, draw, dispatch and barrier trace of the sweep scenarios e
     }
 }
 
-/// `trace` as the Vulkan 1.1 path records it: a read-only aspect is stored, since its render passes have no `NONE`.
+/// `trace` as the Vulkan 1.1 path records it, less what the paths encode apart: a read-only aspect is stored, since its render
+/// passes have no `NONE`, and a barrier's masks are left out (the 1.1 path's are the first synchronization API's, one stage pair a
+/// call, which the fake widens; the hazard model judges them by the same rules). Each barrier call and its counts stay.
 fn asVulkan11(trace: []const u8) ![]u8 {
-    return std.mem.replaceOwned(u8, std.heap.page_allocator, trace, "store=1000301000", "store=0");
+    const stored = try std.mem.replaceOwned(u8, std.heap.page_allocator, trace, "store=1000301000", "store=0");
+    defer std.heap.page_allocator.free(stored);
+    var out: std.ArrayList(u8) = .empty;
+    var it = std.mem.splitScalar(u8, stored, '\n');
+    while (it.next()) |line| {
+        const masks = for ([_][]const u8{ "  memory ", "  buffer ", "  image " }) |p| {
+            if (std.mem.startsWith(u8, line, p)) break true;
+        } else false;
+        if (masks) continue;
+        try out.appendSlice(std.heap.page_allocator, line);
+        if (it.index != null) try out.append(std.heap.page_allocator, '\n');
+    }
+    return out.toOwnedSlice(std.heap.page_allocator);
 }
 
-test "on the Vulkan 1.1 path's render pass objects the trace is the recording, with each read-only aspect stored" {
+test "on the Vulkan 1.1 path's render pass objects and barriers the trace is the recording, with each read-only aspect stored" {
     dt.usePath(true);
     defer dt.usePath(null);
     var got: std.ArrayList(u8) = .empty;
     defer got.deinit(std.heap.page_allocator);
     try traceAll(&got);
-    // The last scenario ran on render pass objects, never dynamic rendering.
-    try std.testing.expect(fake.seen.render_pass_begins != 0);
+    // The last scenario ran on render pass objects and the first synchronization API, never dynamic rendering or the second.
+    try std.testing.expect(fake.seen.render_pass_begins != 0 and fake.seen.sync1_barriers != 0);
     try std.testing.expectEqual(@as(u32, 0), fake.seen.rendering_begins);
+    try std.testing.expectEqual(@as(u32, 0), fake.seen.sync2_calls);
     const want = try asVulkan11(recording);
     defer std.heap.page_allocator.free(want);
-    try std.testing.expect(!std.mem.eql(u8, want, recording)); // the recording has read-only aspects
-    if (firstDifference(want, got.items)) |n| {
-        std.debug.print("the 1.1 path's trace differs from testdata/fake_trace.txt at line {d}:\n  recorded: {s}\n  now:      {s}\n", .{ n, lineAt(want, n), lineAt(got.items, n) });
+    try std.testing.expect(std.mem.indexOf(u8, recording, "store=1000301000") != null); // the recording has read-only aspects
+    const now = try asVulkan11(got.items);
+    defer std.heap.page_allocator.free(now);
+    if (firstDifference(want, now)) |n| {
+        std.debug.print("the 1.1 path's trace differs from testdata/fake_trace.txt at line {d} (masks left out):\n  recorded: {s}\n  now:      {s}\n", .{ n, lineAt(want, n), lineAt(now, n) });
         return error.TestUnexpectedResult;
     }
 }
