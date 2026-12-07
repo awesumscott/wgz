@@ -727,3 +727,11 @@
 {"op":"setState","id":"01M976KNXAADHC5W3438R16JRP","state":"submitted","ts":1796671035203}
 {"op":"setState","id":"01M98M5FPMZW3XT3KJ3YB84X53","state":"submitted","ts":1796671035203}
 {"op":"appendBody","id":"01M976KNXAADHC5W3438R16JRP","text":"Landed 41c4eff. discard uses a flag plus OpKill at the end (Tint's approach) so derivatives hold: the acid tile is tolerance 0, not a stated difference. wgpu-native SPIR-V builds now use the 1.1 words where they differ (naga has no demote). Measured on lavapipe: wgpu-native WGSL leaves stale workgroup memory (zero-init test is port-only); naga 29.0.3 panics on the uniform-matrix shader (skips the wgpu-native WGSL leg).","ts":1796671035214}
+{"op":"setState","id":"01M976KNZ0QW06Q1PTNRK5ZKY8","state":"leased","holder":"laneB","ts":1796675572213}
+{"op":"setState","id":"01M976KP3DZN6DYDKXR5NEDJ02","state":"leased","holder":"laneB","ts":1796675572213}
+{"op":"setState","id":"01M976KNZ0QW06Q1PTNRK5ZKY8","state":"submitted","ts":1796675572229}
+{"op":"setState","id":"01M976KP3DZN6DYDKXR5NEDJ02","state":"submitted","ts":1796675572229}
+{"op":"appendBody","id":"01M976KNZ0QW06Q1PTNRK5ZKY8","text":"Landed 249d940. No Vulkan 1.1 system image exists; the forced run on the API 35 emulator stands in (474 pass, 0 fail, both paths). Android's default is now port. Hands-on still open: the owner's phone with and without WGZ_VK_FORCE_1_1, and test-android-window on it; a real 1.1 device is unmeasured.","ts":1796675572243}
+{"op":"add","id":"01M993B4H0E9RRHB6YH4KVS6DD","title":"A2: Android builds pass -Dgpu-impl=wgpu_native (the port's floor is API 31; A2 targets API 26)","body":"From G6: wgz's Android default is now the port, which refuses devices below Android 12 (API 31). A2 builds liba2map.so for API 26 and relies on the default, so its next wgz sync breaks on Android 8-11 devices. In A2 (local commits only, never push): the android step passes -Dgpu-impl=wgpu_native through wgz_build.depArgs (or raise A2's floor to API 31 if the owner prefers; that is the owner's call — ask). Accept: a2map android builds against the synced wgz; the emulator run passes.","tags":[],"short":"01M993B4H","ts":1796675572256}
+{"op":"setPriority","id":"01M993B4H0E9RRHB6YH4KVS6DD","priority":20,"ts":1796675572256}
+{"op":"in","task":"01M993B4H0E9RRHB6YH4KVS6DD","arc":"01M647Q7YHWC60BABSDRMREFV6","seq":0,"ts":1796675572256}

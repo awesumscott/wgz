@@ -48,7 +48,14 @@ Standing category: build-side scripts, checks and dev steps that serve wgz's own
 Work A2 (map renderer: mapper, a2map) needs from wgz.
 
 
-*(no open members under this arc)*
+- [ ] `01M993B4H` A2: Android builds pass -Dgpu-impl=wgpu_native (the port's floor is API 31; A2 targets API 26)
+
+  <details><summary>From G6: wgz's Android default is now the port, which refuses devices…</summary>
+
+  From G6: wgz's Android default is now the port, which refuses devices below Android 12 (API 31). A2 builds liba2map.so for API 26 and relies on the default, so its next wgz sync breaks on Android 8-11 devices. In A2 (local commits only, never push): the android step passes -Dgpu-impl=wgpu_native through wgz_build.depArgs (or raise A2's floor to API 31 if the owner prefers; that is the owner's call — ask). Accept: a2map android builds against the synced wgz; the emulator run passes.
+
+  </details>
+
 
 ## Zig WebGPU port  (01M6SAA71)
 
@@ -353,7 +360,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M976KNZ` Port Vulkan 1.1 path G6: whole suite on 1.1; Android's default becomes port
+- [s] `01M976KNZ` Port Vulkan 1.1 path G6: whole suite on 1.1; Android's default becomes port
 
   <details><summary>Accepts: zig build test runs the suite on lavapipe with…</summary>
 
@@ -362,6 +369,8 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
   Design: docs/design/android.md.
 
   From G3: WGZ_VK_FORCE_1_1 exists (test builds only); add a full-suite leg under it and revisit the five fake tests pinned to the 1.3 path (timeline counts, 1.3 features, three surface semaphore counts, the processEvents loss test). Also fake_vk.zig tags semaphores and query pools both 0x60_0000.
+
+  Landed 249d940. No Vulkan 1.1 system image exists; the forced run on the API 35 emulator stands in (474 pass, 0 fail, both paths). Android's default is now port. Hands-on still open: the owner's phone with and without WGZ_VK_FORCE_1_1, and test-android-window on it; a real 1.1 device is unmeasured.
 
   </details>
 
@@ -770,7 +779,7 @@ Android as a wgz target (owner, 2026-12-06): Android 12+ on Vulkan 1.1+, NativeA
 
   </details>
 
-- [ ] `01M976KP3` Android W2: activity, window and lifecycle (NativeActivity, exportActivity, lifecycle.zig)
+- [s] `01M976KP3` Android W2: activity, window and lifecycle (NativeActivity, exportActivity, lifecycle.zig)
 
   <details><summary>exportActivity, android/lifecycle.zig, android.HostWindow, a surface on…</summary>
 
