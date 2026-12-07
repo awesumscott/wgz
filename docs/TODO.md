@@ -277,7 +277,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M976KNP` Port on Android G1: adapter accepts Vulkan 1.1; API-level and vendor floor
+- [s] `01M976KNP` Port on Android G1: adapter accepts Vulkan 1.1; API-level and vendor floor
 
   <details><summary>requestAdapter on Android answers Unavailable below API 31, and for…</summary>
 
@@ -301,9 +301,11 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   Prerequisite: S4 and S5 (d3d12-backend.md, Core and backends). The pass is the neutral PassDesc; this slice is src/port/vulkan/ only (the render pass and framebuffer cache behind beginRenderPass). The pass log compared is fake/gpu.zig's PassRecord, which the D3D12 fake fills too.
 
+  From G3: move vkCmdBeginRendering/EndRendering to the optional list in vk.zig's DeviceDispatch, and drop the 1.2/1.3 feature structs from createVkDevice on the fallback path (a real 1.1 device fails to load or open otherwise; the fake flags them).
+
   </details>
 
-- [ ] `01M976KNS` Port Vulkan 1.1 path G3: fences per submission
+- [s] `01M976KNS` Port Vulkan 1.1 path G3: fences per submission
 
   <details><summary>A fence per submission; retire polls in order; the hang timeout is kept.</summary>
 
@@ -329,6 +331,8 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   Prerequisite: S1 and S5. The masks come from a sync1 table in vulkan/sync.zig over state.zig's Change, not from sync2 masks. 'One rule set' is fake/hazard.zig: fake_vk widens sync1 barriers to the kernel's masks.
 
+  From G3: G3 already submits with vkQueueSubmit, so G4 is the barrier encoding only; move vkCmdPipelineBarrier2, vkQueueSubmit2 and vkCmdWriteTimestamp2 to the optional list in vk.zig's DeviceDispatch.
+
   </details>
 
 - [ ] `01M976KNX` Port Vulkan 1.1 path G5: shaders and limits
@@ -352,6 +356,8 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
   Accepts: zig build test runs the suite on lavapipe with WGZ_VK_FORCE_1_1 (test builds only), and the coverage run includes the path; test-android passes on a 1.1 emulator image, the API 35 emulator and the phone; an unset -Dgpu-impl for Android then resolves to port.
 
   Design: docs/design/android.md.
+
+  From G3: WGZ_VK_FORCE_1_1 exists (test builds only); add a full-suite leg under it and revisit the five fake tests pinned to the 1.3 path (timeline counts, 1.3 features, three surface semaphore counts, the processEvents loss test). Also fake_vk.zig tags semaphores and query pools both 0x60_0000.
 
   </details>
 
@@ -620,6 +626,14 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
   <details><summary>Coverage at c4671ae: 99.77% (29187/29254) against the 100% baseline.…</summary>
 
   Coverage at c4671ae: 99.77% (29187/29254) against the 100% baseline. Uncovered: port/vulkan/format.zig 45 (texture-format tier checks reached only on a device with tier1/tier2, e.g. the Arc; lavapipe has neither), acid.zig 14 (the native r8_storage tile's tier path), timing_check.zig 4, port/encoder.zig 2, gpu.zig 1. kcov sees only Linux. Reach them in port-unit with a fake device that reports the tiers and timestamp_query_inside_passes (never exclude). Part of the native-tier arc's gate.
+
+  </details>
+
+- [ ] `01M98M5FP` Port Vulkan 1.1 path G5b: uniform buffer layout without uniformBufferStandardLayout
+
+  <details><summary>From G1/G3: Vulkan 1.1 has no uniformBufferStandardLayout, and WGSL's…</summary>
+
+  From G1/G3: Vulkan 1.1 has no uniformBufferStandardLayout, and WGSL's mat2x2 (and matCx2) in a uniform buffer has an 8-byte column stride where Vulkan 1.1's default uniform layout needs 16. The SPIR-V emitter must lay such uniforms out the way Vulkan 1.1 accepts on the fallback path (tracked as Fallback.uniform_layout in vulkan/adapter.zig). Accept: spirv-val with the 1.1 layout rules (no --uniform-buffer-standard-layout) over every case with such uniforms; an exec test of a mat2x2 uniform on the forced 1.1 path; fallback_built marks it. Design: docs/design/android.md.
 
   </details>
 
