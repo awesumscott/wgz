@@ -476,6 +476,7 @@ Each is done under the gate of `vulkan-backend.md` ("Slices"), tests first.
 | native: r8_storage | 0/0 | 0 | 0 | 0 |
 
 - Retired dev steps: `acid-d3d12` (`src/acid_d3d12.zig`) and `exec-d3d12`, which the D3D12 and WARP legs now run in full, and `-Ddemo-d3d12`: `demo-win32` builds with both backends by default and takes `--vulkan`, `--d3d12` and `--warp`, and the run step passes `WGZ_D3D12_DEBUG` and `WGZ_VK_VALIDATION` through when they are set.
+- A pass that renders mip 2 while two draws sample mips 0 and 1 through two groups (`render_tests.zig`'s `sampleTwoMips`) runs on the fake, the Arc and WARP: the scope's reads span both views, each subresource in its own state.
 - `not_yet_split`: `panic_tests.zig` came off: its one instance needs no backend (the callback mode is refused before any backend answers). The other fifteen drive `fake_vk.zig` in Vulkan's values (layouts, stage masks, the 1.1 queue paths); each needs its rig made backend-neutral before it can run on `fake_d3d12.zig`, and their D3D12 counterparts are the `d3d12/*_tests.zig` scenarios.
 
 ## Owner ruling (2026-12-06)
