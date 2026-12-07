@@ -77,7 +77,7 @@ SPIR-V arrays and structs carry their layout in decorations, and Vulkan forbids 
 - An IR `constant` instruction emits nothing; its value id is the interned constant.
 - Global variables, in their storage class:
   - `private`: the plain type, initialized with the interned `init` constant.
-  - `workgroup`: the plain type, initialized with `OpConstantNull`, which needs `shaderZeroInitializeWorkgroupMemory`.
+  - `workgroup`: the plain type, initialized with `OpConstantNull`, which needs `shaderZeroInitializeWorkgroupMemory` (none in the Vulkan 1.1 module, below).
   - `uniform` and `storage`: the `block` root, with `DescriptorSet` = `@group` and `Binding` = `@binding`. Storage `read` adds `NonWritable` on the variable.
   - Handles: the image or sampler type, with set and binding. A storage texture adds `NonReadable` for `write` and `NonWritable` for `read`; `read_write` gets neither.
 
@@ -125,7 +125,7 @@ Execution modes: `OriginUpperLeft` on every fragment entry point (plus `DepthRep
 | `select` | `OpSelect cond if_true if_false` |
 | `call` | `OpFunctionCall` (aggregate arguments converted to plain) |
 | `return` | `OpReturn`/`OpReturnValue` (value converted to plain) |
-| `discard` | `OpDemoteToHelperInvocationEXT`; execution continues |
+| `discard` | `OpDemoteToHelperInvocationEXT`; execution continues (the Vulkan 1.1 module, below, sets a flag instead) |
 | `workgroup_barrier` | `OpControlBarrier` with execution and memory scope `Workgroup` and semantics `AcquireRelease \| WorkgroupMemory`; only `workgroup_init.zeroWorkgroup` adds one (`d3d12-backend.md`, "X2 as built") |
 
 `binary`, by operand type (`S` signed, `U` unsigned, `F` float):
@@ -141,7 +141,7 @@ Execution modes: `OriginUpperLeft` on every fragment entry point (plus `DepthRep
 | `eq` `ne` | `OpIEqual` `OpINotEqual` | `OpFOrdEqual` `OpFUnordNotEqual` | `OpLogicalEqual` `OpLogicalNotEqual` |
 | `lt` `le` `gt` `ge` | `OpSLessThan`… / `OpULessThan`… | `OpFOrdLessThan`… | |
 
-Lowering has already made division, remainder, shifts, float-to-int conversions and non-buffer dynamic indexes defined (`ir.zig`), so every row is the plain instruction. Buffer and texture bounds rely on `robustBufferAccess` and `robustImageAccess`.
+Lowering has already made division, remainder, shifts, float-to-int conversions and non-buffer dynamic indexes defined (`ir.zig`), so every row is the plain instruction. Buffer and texture bounds rely on `robustBufferAccess` and `robustImageAccess` (the Vulkan 1.1 module bounds texel access itself).
 
 `builtin` (`G.` is `OpExtInst` on `GLSL.std.450`; `F`/`S`/`U` by component type):
 
@@ -222,9 +222,20 @@ The image and `sampler` types and the handle globals are slice 2's (they are glo
 
 The SPIR-V above is only valid with these device features:
 
-- Required for adapter acceptance and enabled: `robustBufferAccess` and `uniformBufferStandardLayout` (the latter lets `mat2x2` in a uniform use column stride 8).
+- Required for adapter acceptance and enabled: `robustBufferAccess` and `uniformBufferStandardLayout` (the latter lets `mat2x2` in a uniform use column stride 8; the Vulkan 1.1 module, below, does without it).
 - Enabled; all three are mandatory in Vulkan 1.3: `robustImageAccess`, `shaderDemoteToHelperInvocation`, `shaderZeroInitializeWorkgroupMemory`.
 - Enabled when the device has them; a pipeline whose module needs a missing one is a validation error at pipeline creation: `shaderStorageImageExtendedFormats`, `shaderStorageImageWriteWithoutFormat`, `sampleRateShading`.
+
+### The Vulkan 1.1 module
+
+The port's Vulkan 1.1 path (`android.md`, G5) has none of the three Vulkan 1.3 features above and enables no extension, so `Options.vulkan_1_1` writes a module that needs none of them. A module it changes nothing in is the other one word for word.
+
+- `discard` sets a `Private` bool, `wgz_discarded`, as Tint does without demote. A store to a `storage` buffer and a texel write run in a selection on its negation; the fragment entry point's wrapper, after the call, ends with `OpKill` when it is set, before writing the outputs. The invocation computes on as a helper would, so derivatives after a `discard` are WGSL's: the acid tile `core/discard_derivatives` matches the reference bitwise on both paths. `OpKill` at the `discard`, which the plan named, leaves the rest of the quad's derivatives undefined on hardware that ends the lane, so it is not used.
+- Workgroup memory: `workgroup_init.zeroWorkgroup` runs before the walk, and workgroup variables have no initializer.
+- Texel bounds. `VK_EXT_image_robustness` is an extension, and refusing devices without it would refuse the path, so the module bounds texel access itself, as Tint's robustness transform does: `textureLoad` clamps the level below `OpImageQueryLevels` and the coordinates below the size at that level (`UMin`; a negative `i32` coordinate, bit-cast to `u32`, clamps to the last texel, which WGSL allows), and `textureStore` writes only when every coordinate is below the size (`OpULessThan`, `OpAll`).
+- Uniform layout. Vulkan 1.1 has no `uniformBufferStandardLayout`, and its extended uniform layout puts a matrix's columns 16 bytes apart, where WGSL puts a two-row matrix's (`matCx2`) 8 apart. A uniform buffer holding one is laid out in `Layout.uniform` (and `uniform_block`): such a matrix is its column vectors, members of the struct that holds it at WGSL's offsets, or of a struct of their own (`columnsType`) as an array element; any other type there is `explicit` as before, so the buffer's bytes are WGSL's. A pointer that reaches such a matrix has no SPIR-V pointer, so it is read there, column by column (`Val.loaded`; a uniform buffer does not change while the shader runs), and accesses through it take parts of the value, a column at a dynamic index chosen with `OpSelect` among the columns. A load of a larger value is read in the extended layout and rebuilt plain (`fromUniform`).
+- The reflection is the source module's, shared by both.
+- The shader build step writes it where it differs: as `ShaderCode.spirv_1_1` behind `abi.spirv_1_1` (a port build on Android, or a test build), and as `ShaderCode.spirv` itself behind `abi.spirv_is_1_1` (wgpu-native, whose naga has no demote and refuses the workgroup initializer, as the Measured facts and "Execution testing" record). So wgz's own set may hold `discard` and workgroup memory, and a wgpu-native SPIR-V build runs them.
 
 ## Reflection and ABI
 

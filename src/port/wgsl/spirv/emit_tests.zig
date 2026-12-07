@@ -1152,3 +1152,174 @@ test "discard demotes to a helper invocation and execution continues, with its c
     try std.testing.expect(!plain.capability(.DemoteToHelperInvocation));
     try std.testing.expectEqual(@as(usize, 0), reader.count(plain.insts, .Extension));
 }
+
+/// What a Vulkan 1.1 device gets (the port's 1.1 path, `docs/design/android.md`, G5).
+const v11: spirv.Options = .{ .vulkan_1_1 = true };
+
+/// The instructions of the function `id`, from its `OpFunction` to its `OpFunctionEnd`.
+fn bodyOfId(e: Emitted, id: u32) []const Inst {
+    const start = for (e.insts, 0..) |i, k| {
+        if (i.op == .Function and i.operands[1] == id) break k;
+    } else unreachable;
+    const end = for (e.insts[start..], start..) |i, k| {
+        if (i.op == .FunctionEnd) break k;
+    } else unreachable;
+    return e.insts[start .. end + 1];
+}
+
+test "for Vulkan 1.1, discard sets a private flag, memory writes wait on it, and the fragment wrapper kills an invocation that set it" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const e = try emitWith(arena.allocator(),
+        \\@group(0) @binding(0) var<storage, read_write> b: array<u32>;
+        \\@group(0) @binding(1) var t: texture_storage_2d<r32uint, write>;
+        \\var<private> p: u32;
+        \\fn note(x: f32) { if (x < 0.0) { discard; } }
+        \\@fragment fn fs(@location(0) v: f32) -> @location(0) vec4f {
+        \\    note(v);
+        \\    b[0] = 1u;
+        \\    p = 2u;
+        \\    textureStore(t, vec2u(0u), vec4u(1u));
+        \\    return vec4f(fwidth(v));
+        \\}
+    , v11);
+    try std.testing.expect(!e.capability(.DemoteToHelperInvocation));
+    try std.testing.expectEqual(@as(usize, 0), reader.count(e.insts, .Extension));
+    try std.testing.expectEqual(@as(usize, 0), reader.count(e.insts, .DemoteToHelperInvocation));
+    // The flag: a private bool that starts false, and `discard` sets it.
+    const flag = reader.idNamed(e.insts, "wgz_discarded").?;
+    const v = e.instOf(.Variable, 1, flag);
+    try std.testing.expectEqual(@as(u32, @backingInt(spec.StorageClass.Private)), v.operands[2]);
+    try std.testing.expect(reader.findWith(e.insts, .ConstantFalse, 1, v.operands[3]) != null);
+    const note = bodyOf(e, "note");
+    const set = reader.findWith(note, .Store, 0, flag).?;
+    try std.testing.expect(reader.findWith(e.insts, .ConstantTrue, 1, set.operands[1]) != null);
+    // The buffer store and the image write each wait on the flag in a selection of their own; the private store does not.
+    const fs = bodyOf(e, "fs");
+    try std.testing.expectEqual(@as(usize, 2), reader.count(fs, .SelectionMerge));
+    try std.testing.expectEqual(@as(usize, 2), countWith(fs, .Load, 2, flag));
+    try std.testing.expectEqual(spec.Op.Label, fs[firstAt(fs, .ImageWrite) - 1].op);
+    // The wrapper calls `fs`, then kills the invocation if it discarded, before writing the outputs.
+    const wrapper = bodyOfId(e, e.insts[firstAt(e.insts, .EntryPoint)].operands[1]);
+    try std.testing.expectEqual(@as(usize, 1), reader.count(e.insts, .Kill));
+    try std.testing.expectEqual(@as(usize, 1), reader.count(wrapper, .Kill));
+    const kill = firstAt(wrapper, .Kill);
+    try std.testing.expectEqual(spec.Op.Label, wrapper[kill - 1].op);
+    try std.testing.expect(firstAt(wrapper, .FunctionCall) < kill);
+    try std.testing.expect(kill < firstAt(wrapper, .Return));
+    try std.testing.expectEqual(@as(usize, 1), countWith(wrapper, .Load, 2, flag));
+}
+
+test "for Vulkan 1.1, a module without discard, workgroup memory or texel access is the 1.3 module" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const text =
+        \\@group(0) @binding(0) var<storage, read_write> b: array<u32>;
+        \\@compute @workgroup_size(8) fn main(@builtin(global_invocation_id) id: vec3u) { b[id.x] = id.x; }
+        \\@fragment fn fs(@location(0) v: f32) -> @location(0) vec4f { return vec4f(fwidth(v)); }
+    ;
+    const a = try emitWith(arena.allocator(), text, .{});
+    const b = try emitWith(arena.allocator(), text, v11);
+    try std.testing.expectEqualSlices(u32, a.words, b.words);
+    try std.testing.expect(reader.idNamed(b.insts, "wgz_discarded") == null);
+}
+
+test "for Vulkan 1.1, workgroup variables have no initializer and the entry point zeroes them before a barrier" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const e = try emitWith(arena.allocator(), "var<workgroup> w: array<u32, 4>;\n@compute @workgroup_size(4) fn main() { w[1] = 5u; }", v11);
+    const w = e.instOf(.Variable, 1, reader.idNamed(e.insts, "w").?);
+    try std.testing.expectEqual(@as(u32, @backingInt(spec.StorageClass.Workgroup)), w.operands[2]);
+    try std.testing.expectEqual(@as(usize, 3), w.operands.len);
+    try std.testing.expectEqual(@as(usize, 0), reader.count(e.insts, .ConstantNull));
+    try std.testing.expectEqual(@as(usize, 1), reader.count(e.insts, .ControlBarrier));
+    // The zeroing reads the local invocation index, which `main` does not take.
+    try std.testing.expect(e.builtinVar(.LocalInvocationIndex) != null);
+}
+
+test "for Vulkan 1.1, a two-row matrix in a uniform buffer is its columns, 8 bytes apart, and is read back as a matrix" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const text =
+        \\struct U { v: vec2f, m: mat2x2f, n: mat3x3f, a: array<mat4x2f, 2>, k: mat3x2f, f: f32 }
+        \\@group(0) @binding(0) var<uniform> u: U;
+        \\@group(0) @binding(1) var<uniform> lone: mat2x2f;
+        \\@group(0) @binding(2) var<uniform> plain: vec4f;
+        \\@group(0) @binding(3) var<storage, read_write> out: array<vec4f, 4>;
+        \\@compute @workgroup_size(1) fn main(@builtin(local_invocation_index) i: u32) {
+        \\    let whole = u;
+        \\    out[0] = vec4f(whole.m[1], u.k[i]);
+        \\    out[1] = vec4f(u.a[i][i], lone[1]);
+        \\    out[2] = vec4f(u.n[0], u.f) + plain;
+        \\}
+    ;
+    const e = try emitWith(arena.allocator(), text, v11);
+    var block: u32 = 0;
+    var wrapper: u32 = 0;
+    for (e.insts) |in| {
+        if (in.op != .TypeStruct or !e.decorated(in.operands[0], .Block, null)) continue;
+        if (in.operands.len == 10) block = in.operands[0];
+        if (in.operands.len == 3 and e.memberDecorated(in.operands[0], 1, .Offset, 8)) wrapper = in.operands[0];
+    }
+    // `U`: v, m's two columns, n, a, k's three columns, f, at WGSL's offsets.
+    try std.testing.expect(block != 0);
+    for ([_]u32{ 0, 8, 16, 32, 80, 144, 152, 160, 168 }, 0..) |offset, k| try std.testing.expect(e.memberDecorated(block, @intCast(k), .Offset, offset));
+    try std.testing.expect(e.memberDecorated(block, 3, .MatrixStride, 16));
+    try std.testing.expect(!e.memberDecorated(block, 4, .MatrixStride, null));
+    // No matrix stride of 8 anywhere; `a`'s elements are structs of four columns, 32 bytes apart.
+    try std.testing.expectEqual(@as(usize, 0), matrixStrides8(e.insts));
+    var stride_32 = false;
+    for (e.insts) |in| {
+        if (in.op == .Decorate and in.operands[1] == @backingInt(spec.Decoration.ArrayStride) and in.operands[2] == 32) stride_32 = true;
+    }
+    try std.testing.expect(stride_32);
+    // `lone`: a block of its two columns. `plain` holds no such matrix and is a wrapped vector as before.
+    try std.testing.expect(wrapper != 0);
+    // Matrices are rebuilt from their columns, and the dynamic column chosen among them.
+    try std.testing.expect(e.has(.Select));
+    // Without the option the layout is the standard one, with matrix stride 8.
+    const standard = try emitWith(arena.allocator(), text, .{});
+    try std.testing.expect(matrixStrides8(standard.insts) > 0);
+}
+
+/// How many struct members of `insts` have `MatrixStride 8`.
+fn matrixStrides8(insts: []const Inst) usize {
+    var n: usize = 0;
+    for (insts) |in| {
+        if (in.op == .MemberDecorate and in.operands[2] == @backingInt(spec.Decoration.MatrixStride) and in.operands[3] == 8) n += 1;
+    }
+    return n;
+}
+
+test "for Vulkan 1.1, textureLoad clamps its coordinates and level into the texture, and textureStore skips coordinates outside it" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const e = try emitWith(arena.allocator(),
+        \\@group(0) @binding(0) var t: texture_2d<i32>;
+        \\@group(0) @binding(1) var r: texture_storage_2d<rgba32uint, read>;
+        \\@group(0) @binding(2) var w: texture_storage_2d<r32float, write>;
+        \\@compute @workgroup_size(1) fn main(@builtin(global_invocation_id) id: vec3u) {
+        \\    let a = textureLoad(t, vec2i(id.xy), 1);
+        \\    let b = textureLoad(r, id.xy);
+        \\    textureStore(w, id.xy, vec4f(f32(a.x) + f32(b.y)));
+        \\}
+    , v11);
+    try std.testing.expect(e.capability(.ImageQuery));
+    // The level is clamped below the level count, then the coordinates below the size at that level.
+    try std.testing.expectEqual(@as(usize, 1), reader.count(e.insts, .ImageQueryLevels));
+    try std.testing.expectEqual(@as(usize, 1), reader.count(e.insts, .ImageQuerySizeLod));
+    try std.testing.expectEqual(@as(usize, 2), reader.count(e.insts, .ImageQuerySize));
+    const umin: u32 = @backingInt(spec.Glsl.UMin);
+    try std.testing.expectEqual(@as(usize, 3), countWith(e.insts, .ExtInst, 3, umin));
+    const fetch = e.insts[firstAt(e.insts, .ImageFetch)];
+    try std.testing.expectEqual(umin, e.instOf(.ExtInst, 1, fetch.operands[3]).operands[3]);
+    try std.testing.expectEqual(umin, e.instOf(.ExtInst, 1, fetch.operands[5]).operands[3]);
+    const read = e.insts[firstAt(e.insts, .ImageRead)];
+    try std.testing.expectEqual(umin, e.instOf(.ExtInst, 1, read.operands[3]).operands[3]);
+    // The write is the only instruction of a selection's arm, taken when every coordinate is below the size.
+    try std.testing.expectEqual(@as(usize, 1), reader.count(e.insts, .SelectionMerge));
+    try std.testing.expectEqual(@as(usize, 1), reader.count(e.insts, .All));
+    const write = firstAt(e.insts, .ImageWrite);
+    try std.testing.expectEqual(spec.Op.Label, e.insts[write - 1].op);
+    try std.testing.expectEqual(spec.Op.Branch, e.insts[write + 1].op);
+}

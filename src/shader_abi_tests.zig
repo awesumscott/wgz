@@ -284,6 +284,37 @@ test "in a spirv build the generated module of every wgz shader holds its words 
     try std.testing.expectEqual(texts.all.len, seen);
 }
 
+test "a test build with SPIR-V carries each wgz shader's Vulkan 1.1 words where they differ: beside its words on the port, as them on wgpu-native" {
+    // Test builds force the port's 1.1 path, so a port build carries the words whatever the target; naga takes only those.
+    try std.testing.expectEqual(abi.format.hasSpirv(), abi.spirv_1_1 or abi.spirv_is_1_1);
+    try std.testing.expect(!(abi.spirv_1_1 and abi.spirv_is_1_1));
+    if (comptime !abi.format.hasSpirv()) return error.SkipZigTest;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var carried: usize = 0;
+    inline for (comptime shaderNames()) |name| {
+        const code: abi.ShaderCode = @field(wgz_shaders, name);
+        const text = for (texts.all) |t| {
+            if (std.mem.eql(u8, t.name, name)) break t.text;
+        } else unreachable;
+        const module = (try wgsl.compile(a, .{ .path = name, .text = text })).module.?;
+        // A test build generates its words with debug names.
+        const v11 = try wgsl.spirv.emit(a, &module, .{ .vulkan_1_1 = true });
+        const v13 = try wgsl.spirv.emit(a, &module, .{});
+        if (std.mem.eql(u32, v11.words, v13.words)) {
+            try std.testing.expectEqualSlices(u32, v13.words, code.spirv);
+            try std.testing.expectEqual(@as(usize, 0), code.spirv_1_1.len);
+        } else {
+            try std.testing.expectEqualSlices(u32, if (abi.spirv_is_1_1) v11.words else v13.words, code.spirv);
+            try std.testing.expectEqualSlices(u32, if (abi.spirv_1_1) v11.words else &.{}, code.spirv_1_1);
+            carried += 1;
+        }
+    }
+    // `acid_load` loads texels, which the 1.1 words clamp.
+    try std.testing.expect(carried > 0);
+}
+
 fn shaderNames() [texts.all.len][]const u8 {
     var out: [texts.all.len][]const u8 = undefined;
     for (texts.all, &out) |t, *o| o.* = t.name;

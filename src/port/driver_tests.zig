@@ -348,7 +348,7 @@ test "an instance whose sources name no backend answers every request with Unava
 
 test "requestAdapter says Unavailable when no device is accepted or a fallback is forced and none is a CPU" {
     var old = fakeDevice("old", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
-    old.desc.api_version = vk.makeVersion(1, 2, 0);
+    old.desc.features.depth_bias_clamp = false;
     fake.reset(.{ .devices = &.{ old, fakeDevice("dgpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) } });
     var inst = try newInstance();
     var r: AdapterResult = .{};
@@ -372,7 +372,7 @@ test "requestAdapter says Unavailable when no device is accepted or a fallback i
     try t.expectEqualStrings("compute-only cannot run the port: it has no queue family with graphics and compute", r.message());
 }
 
-test "a Vulkan 1.1 device is read without a 1.2 or 1.3 call and refused, naming what the port's 1.1 path lacks" {
+test "a Vulkan 1.1 device is read without a 1.2 or 1.3 call and accepted, and its device enables no 1.2 or 1.3 structure" {
     var v11 = discreteDevice("v11");
     v11.desc.api_version = vk.makeVersion(1, 1, 128);
     v11.desc.features.uniform_buffer_standard_layout = false;
@@ -383,11 +383,21 @@ test "a Vulkan 1.1 device is read without a 1.2 or 1.3 call and refused, naming 
     defer inst.releasePublic();
     var r: AdapterResult = .{};
     _ = inst.requestAdapter(null, r.info(spontaneous));
-    try eq(c.WGPURequestAdapterStatus_Unavailable, r.status);
-    const why = vk_adapter.refusal(&v11.desc).?;
-    try t.expect(std.mem.indexOf(u8, why, "the port's 1.1 path lacks") != null);
-    var want: [256]u8 = undefined;
-    try t.expectEqualStrings(try std.fmt.bufPrint(&want, "v11 cannot run the port: {s}", .{why}), r.message());
+    try eq(c.WGPURequestAdapterStatus_Success, r.status);
+    const a = r.adapterPtr();
+    defer object.release(a);
+    var dr: DeviceResult = .{};
+    const desc = dr.descriptor(null);
+    _ = a.requestDevice(&desc, dr.info(process));
+    inst.processEvents();
+    try eq(c.WGPURequestDeviceStatus_Success, dr.status);
+    const dev = dr.devicePtr();
+    defer object.release(dev);
+    try t.expect(dev.hal.vulkan.fallback);
+    // A structure of Vulkan 1.2 or 1.3 on a 1.1 device is a violation of the fake's; none is chained, so nothing is enabled.
+    inline for (.{ "timeline_semaphore_enabled", "uniform_standard_layout_enabled", "dynamic_rendering_enabled", "synchronization2_enabled", "maintenance4_enabled", "robust_image_access_enabled", "demote_enabled", "zero_init_workgroup_enabled" }) |name| {
+        try t.expect(!@field(fake.seen, name));
+    }
     try t.expectEqual(@as(u32, 0), gpu.log.violations);
     // What it read: the version, no driver name (a 1.2 structure), the largest heap for the buffer size, one-sample integer targets.
     const read = &inst.adapters[0].vulkan.desc;
@@ -396,6 +406,43 @@ test "a Vulkan 1.1 device is read without a 1.2 or 1.3 call and refused, naming 
     try t.expectEqual(@as(u64, 3 << 30), read.max_buffer_size);
     try t.expectEqual(@as(vc.VkSampleCountFlags, vc.VK_SAMPLE_COUNT_1_BIT), read.sample_counts.integer_color);
     try t.expect(!read.features.uniform_buffer_standard_layout);
+}
+
+test "a module's 1.1 words are what a device on the 1.1 path makes, which enables no demote; its words are what a 1.3 device makes" {
+    const abi = @import("shader_abi");
+    const ct = @import("compute_tests.zig");
+    // `words` declare DemoteToHelperInvocation (5379), as the 1.3 path's words of a shader with `discard` do; the 1.1 words do not.
+    const words = [_]u32{ 0x07230203, 0x00010300, 0, 8, 0, (2 << 16) | 17, 1, (2 << 16) | 17, 5379 };
+    const words_1_1 = [_]u32{ 0x07230203, 0x00010300, 0, 8, 0, (2 << 16) | 17, 1 };
+    const entries = [_]abi.WgzEntryPoint{ct.entry("main", c.WGPUShaderStage_Compute, .{ 1, 1, 1 }, &.{})};
+    const refl: abi.WgzShaderReflection = .{ .chain = .{ .next = null, .sType = abi.s_type_reflection }, .version = abi.abi_version, .entry_point_count = 1, .entry_points = &entries };
+    var v11: abi.WgzShaderSourceSPIRV11 = .{ .chain = .{ .next = @constCast(&refl.chain), .sType = abi.s_type_spirv_1_1 }, .code_size = words_1_1.len, .code = &words_1_1 };
+    var spirv: c.WGPUShaderSourceSPIRV = .{ .chain = .{ .next = &v11.chain, .sType = c.WGPUSType_ShaderSourceSPIRV }, .codeSize = words.len, .code = &words };
+    const desc: c.WGPUShaderModuleDescriptor = .{ .nextInChain = &spirv.chain };
+    for ([_]bool{ true, false }) |fallback| {
+        usePath(fallback);
+        defer usePath(null);
+        fake.reset(.{ .devices = &.{discreteDevice("gpu")} });
+        var s: Stack = undefined;
+        try s.init(null);
+        defer {
+            object.release(s.device);
+            object.release(s.adapter);
+            s.inst.releasePublic();
+        }
+        try t.expectEqual(!fallback, fake.seen.demote_enabled);
+        const m = port.wgpuDeviceCreateShaderModule(object.handleOf(c.WGPUDevice, s.device), &desc);
+        defer port.wgpuShaderModuleRelease(m);
+        try t.expectEqual(if (fallback) words_1_1.len else words.len, fake.seen.last_shader_words);
+        try t.expectEqual(@as(u32, 0), gpu.log.violations);
+        if (!fallback) continue;
+        // Words that demote, on a device that enabled no demote, are what the fake refuses.
+        spirv.chain.next = @constCast(&refl.chain);
+        defer spirv.chain.next = &v11.chain;
+        port.wgpuShaderModuleRelease(port.wgpuDeviceCreateShaderModule(object.handleOf(c.WGPUDevice, s.device), &desc));
+        try t.expectEqual(@as(u32, 1), gpu.log.violations);
+        gpu.log.violations = 0;
+    }
 }
 
 test "the adapter reports its description, info, only the features it has and the Vulkan timestamp period" {

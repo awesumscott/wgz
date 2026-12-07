@@ -352,7 +352,7 @@ pub fn types(gpa: Allocator, insts: []const Inst) Allocator.Error!?[]const u8 {
 /// Whether `op` ends a block.
 fn isTerminator(o: spec.Op) bool {
     return switch (o) {
-        .Branch, .BranchConditional, .Return, .ReturnValue, .Unreachable => true,
+        .Branch, .BranchConditional, .Return, .ReturnValue, .Unreachable, .Kill => true,
         else => false,
     };
 }
