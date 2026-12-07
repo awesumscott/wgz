@@ -260,3 +260,7 @@
 {"op":"setState","id":"01M94CEJWGSVCBXE9T5J63G67E","state":"leased","holder":"lane-hazard","ts":1796521070491}
 {"op":"setState","id":"01M94CEJWGSVCBXE9T5J63G67E","state":"submitted","ts":1796521635422}
 {"op":"setState","id":"01M94CEJWGSVCBXE9T5J63G67E","state":"done","ts":1796521660212}
+{"op":"add","id":"01M970BY31BE94P3S3D0EKH1WC","title":"input.keyFromScan: add intl_ro (scancode 0x73) so prism's win32 scancode table can be deleted","body":"From prism whole-tree review (2026-12-06, share 03 D2): prism src/backends/win32_keys.zig duplicates wgz input.keyFromScan and the two have drifted (intl_ro, 0x73). Once wgz maps 0x73, prism task 28-key-residue (arc 01M970B7X) deletes its copy and calls wgz.","tags":[],"short":"01M970BY3","ts":1796605343841}
+{"op":"setPriority","id":"01M970BY31BE94P3S3D0EKH1WC","priority":50,"ts":1796605343850}
+{"op":"add","id":"01M970BY3T9M6KDYMBD545A0DT","title":"Consider hosting prism's Utf16Fold (UTF-16 surrogate pairing for WM_CHAR) in wgz input","body":"From prism whole-tree review (share 02 D3): wgz input.zig already pairs UTF-16 (charFromUtf16/fromUtf16). prism task 12d-win32-keys adds a Utf16Fold; if wgz's API covers the WM_CHAR stream case, prism should call it instead.","tags":[],"short":"01M970BY3T","ts":1796605343866}
+{"op":"setPriority","id":"01M970BY3T9M6KDYMBD545A0DT","priority":80,"ts":1796605343869}
