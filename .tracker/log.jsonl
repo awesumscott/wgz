@@ -711,3 +711,8 @@
 {"op":"add","id":"01M98RZ507AB66FR1A403NA99K","title":"WGSL front end: workgroupBarrier, storageBarrier, textureBarrier and workgroupUniformLoad","body":"Found in B6: the front end refuses workgroupBarrier() (the IR has a workgroup_barrier instruction since X2, used only by the zeroing pass). Accept the synchronization built-ins with the uniformity rules (WGSL requires uniform control flow), lower to IR, emit SPIR-V (OpControlBarrier with the right scopes/semantics) and DXIL (dx.op.barrier flags), with cases checked against Tint and naga, spirv-val and DXC's validator, and an exec test of a shared-memory reduction on the port (Vulkan and D3D12).","tags":[],"short":"01M98RZ50","ts":1796664693767}
 {"op":"setPriority","id":"01M98RZ507AB66FR1A403NA99K","priority":30,"ts":1796664693767}
 {"op":"in","task":"01M98RZ507AB66FR1A403NA99K","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":0,"ts":1796664693767}
+{"op":"setState","id":"01M976KNQVXT9VSPYXSD6695N9","state":"leased","holder":"laneB","ts":1796665462695}
+{"op":"setState","id":"01M976KNVHWYZ00S3BT0PDE3PN","state":"leased","holder":"laneB","ts":1796665462695}
+{"op":"setState","id":"01M976KNQVXT9VSPYXSD6695N9","state":"submitted","ts":1796665462714}
+{"op":"setState","id":"01M976KNVHWYZ00S3BT0PDE3PN","state":"submitted","ts":1796665462714}
+{"op":"appendBody","id":"01M976KNXAADHC5W3438R16JRP","text":"From G4: robustImageAccess is 1.3-only with no 1.1 equivalent without an extension; G5 handles it (grouped with the shaders piece). From G2: a failed render pass/framebuffer creation loses the device naming vkQueueSubmit; a dedicated hal.Call for recording would name it.","ts":1796665462734}

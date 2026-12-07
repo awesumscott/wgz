@@ -289,7 +289,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M976KNQ` Port Vulkan 1.1 path G2: render pass and framebuffer objects
+- [s] `01M976KNQ` Port Vulkan 1.1 path G2: render pass and framebuffer objects
 
   <details><summary>A cache keyed by attachment formats, sample count and load/store ops;…</summary>
 
@@ -319,7 +319,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M976KNV` Port Vulkan 1.1 path G4: first synchronization API
+- [s] `01M976KNV` Port Vulkan 1.1 path G4: first synchronization API
 
   <details><summary>vkCmdPipelineBarrier and vkQueueSubmit, with masks mapped from…</summary>
 
@@ -346,6 +346,8 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
   Design: docs/design/android.md.
 
   Workgroup zeroing is the IR pass that DXIL X2 also uses; whichever lands first adds it. The per-device module variants use DXIL X4's per-payload mechanism (ShaderCode holds one payload per format and variant the target needs). No prerequisite on the split.
+
+  From G4: robustImageAccess is 1.3-only with no 1.1 equivalent without an extension; G5 handles it (grouped with the shaders piece). From G2: a failed render pass/framebuffer creation loses the device naming vkQueueSubmit; a dedicated hal.Call for recording would name it.
 
   </details>
 
