@@ -644,3 +644,6 @@
 {"op":"setState","id":"01M978VH25NGX6290Y1TCZMAP2","state":"leased","holder":"laneB","ts":1796641328985}
 {"op":"setState","id":"01M978VH25NGX6290Y1TCZMAP2","state":"submitted","ts":1796641329003}
 {"op":"appendBody","id":"01M978VH25NGX6290Y1TCZMAP2","text":"Landed 25d8295. Follow-up for X2/X3 or the gate: dxil_val_tests is not in the coverage step, so dxc.zig is unmeasured (spirv_val is in coverage); add it.","ts":1796641329019}
+{"op":"setState","id":"01M978VH2ZHTBREM4MPZA9J4PT","state":"leased","holder":"laneB","ts":1796645880353}
+{"op":"setState","id":"01M978VH2ZHTBREM4MPZA9J4PT","state":"submitted","ts":1796645880385}
+{"op":"appendBody","id":"01M978VH2ZHTBREM4MPZA9J4PT","text":"Landed 78c4655. 31 of 39 golden cases emit and validate; the 8 resource cases (and num_workgroups, vertex/instance base) are X3's scope per the design. 140 accept-case/corpus modules validate under DXC, 0 invalid; 10 of wgz's 21 shaders (the rest use resources). workgroup_init.zig (zeroWorkgroup) in the IR layer; G5 decides when the SPIR-V path runs it. dxil-val is in the coverage step.","ts":1796645880405}

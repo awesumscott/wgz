@@ -499,7 +499,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M978VH2Z` DXIL X2: functions, control flow, entry signatures
+- [s] `01M978VH2Z` DXIL X2: functions, control flow, entry signatures
 
   <details><summary>Types, constants, structured control flow to blocks, SSA construction,…</summary>
 
@@ -508,6 +508,8 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
   Accepts: every lowering case validates and has a golden; dxil/check.zig tests.
 
   Design: docs/design/d3d12-backend.md.
+
+  Landed 78c4655. 31 of 39 golden cases emit and validate; the 8 resource cases (and num_workgroups, vertex/instance base) are X3's scope per the design. 140 accept-case/corpus modules validate under DXC, 0 invalid; 10 of wgz's 21 shaders (the rest use resources). workgroup_init.zig (zeroWorkgroup) in the IR layer; G5 decides when the SPIR-V path runs it. dxil-val is in the coverage step.
 
   </details>
 
