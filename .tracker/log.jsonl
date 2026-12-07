@@ -619,3 +619,7 @@
 {"op":"in","task":"01M97NP9R0F0814JKCY5M6FBD4","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":0,"ts":1796627703552}
 {"op":"dep","from":"01M97NP9R0F0814JKCY5M6FBD4","to":"01M976DZW8Q9ZK7PKR2BP04M25","ts":1796627703552}
 {"op":"appendBody","id":"01M976DDTZDGS4KTQEMEXRARKN","text":"N3 changed beginComputePass to take a ComputePassDescriptor: mapper/src/analysis/viewshed_gpu.zig (beginComputePass(\"viewshed\")) and proj/proj_gpu_tests.zig ((null)) need .{ .label = \"viewshed\" } / .{} at the sync; A2 can then drop its per-slot pass split by using GpuTimer.scope.","ts":1796627703567}
+{"op":"setState","id":"01M978VGXZ4V0NT4X1QTHCCY55","state":"leased","holder":"laneB","ts":1796632294274}
+{"op":"setState","id":"01M978VGYQ3HPG94WNQ48S1BRB","state":"leased","holder":"laneB","ts":1796632294274}
+{"op":"setState","id":"01M978VGXZ4V0NT4X1QTHCCY55","state":"submitted","ts":1796632294295}
+{"op":"setState","id":"01M978VGYQ3HPG94WNQ48S1BRB","state":"submitted","ts":1796632294295}

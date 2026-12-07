@@ -411,7 +411,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M978VGX` Port split S1: backend-neutral state tracker
+- [s] `01M978VGX` Port split S1: backend-neutral state tracker
 
   <details><summary>state.zig names no Vulkan type; use and useScope return Change…</summary>
 
@@ -423,7 +423,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M978VGY` Port split S2: neutral format capabilities and allocator
+- [s] `01M978VGY` Port split S2: neutral format capabilities and allocator
 
   <details><summary>Spec without VkFormat; Resolved { native, caps }; vulkan/format.zig;…</summary>
 
