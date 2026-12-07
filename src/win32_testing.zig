@@ -31,6 +31,10 @@ pub const FakeIme = struct {
     /// How `attach` sets the fake up.
     pub const Options = struct {
         result: ResultMode = .sent,
+        /// The window's `CPS_CANCEL` commits the composition (a result string, then `WM_IME_ENDCOMPOSITION`) instead of
+        /// dropping it: `ImmNotifyIME` documents no result for it, but an IME may make one, as an ibus engine commits on
+        /// `Reset` (`wgz.linux.testing.ime`'s `reset_commits`).
+        cancel_commits: bool = false,
     };
 
     /// UTF-16 units the fake holds for a composition or a result: more than the window reads, so a long one is clipped by
@@ -40,9 +44,11 @@ pub const FakeIme = struct {
     child: ?*win32.ChildWindow = null,
     table: win32.Imm = undefined,
     mode: ResultMode = .sent,
+    cancel_commits: bool = false,
     attached_: std.atomic.Value(bool) = .init(false),
     open: std.atomic.Value(bool) = .init(false),
     cancels_: std.atomic.Value(u32) = .init(0),
+    results_: std.atomic.Value(u32) = .init(0),
     chars_: std.atomic.Value(u32) = .init(0),
     shown: bool = false,
     comp_form: ?win32.COMPOSITIONFORM = null,
@@ -56,7 +62,7 @@ pub const FakeIme = struct {
 
     /// Installs the fake as `child`'s IME. It starts attached when the window's IME is (text input on). Window thread.
     pub fn attach(self: *FakeIme, child: *win32.ChildWindow, opts: Options) void {
-        self.* = .{ .child = child, .mode = opts.result };
+        self.* = .{ .child = child, .mode = opts.result, .cancel_commits = opts.cancel_commits };
         self.attached_.store(child.ime_on, .release);
         self.table = .{
             .ctx = self,
@@ -101,8 +107,7 @@ pub const FakeIme = struct {
         if (next) |n| self.setComposition(n, n.len, null) else self.comp_len = 0;
         var flags: win32.LPARAM = input.gcs.resultstr;
         if (next != null) flags |= comp_flags;
-        self.send(input.wm.ime_composition, 0, flags);
-        self.result_len = 0;
+        self.sendResult(flags);
         if (next == null) self.end();
         return true;
     }
@@ -129,6 +134,12 @@ pub const FakeIme = struct {
     /// How many times the window cancelled the composition (`ImmNotifyIME` with `NI_COMPOSITIONSTR`, `CPS_CANCEL`).
     pub fn cancels(self: *const FakeIme) u32 {
         return self.cancels_.load(.acquire);
+    }
+
+    /// How many result strings the fake has sent (`WM_IME_COMPOSITION` with `GCS_RESULTSTR`), whether or not the window typed
+    /// them.
+    pub fn results(self: *const FakeIme) u32 {
+        return self.results_.load(.acquire);
     }
 
     /// How many `WM_CHAR` units the fake has delivered for results.
@@ -165,6 +176,13 @@ pub const FakeIme = struct {
     fn start(self: *FakeIme) void {
         if (self.open.swap(true, .acq_rel)) return;
         self.send(input.wm.ime_startcomposition, 0, 0);
+    }
+
+    /// Sends the result in `result` with `flags`, then forgets it.
+    fn sendResult(self: *FakeIme, flags: win32.LPARAM) void {
+        _ = self.results_.fetchAdd(1, .acq_rel);
+        self.send(input.wm.ime_composition, 0, flags);
+        self.result_len = 0;
     }
 
     fn end(self: *FakeIme) void {
@@ -272,7 +290,15 @@ pub const FakeIme = struct {
         const self = of(ctx);
         if (action != win32.NI_COMPOSITIONSTR or index != win32.CPS_CANCEL) return 0;
         _ = self.cancels_.fetchAdd(1, .acq_rel);
-        self.cancel();
+        if (!self.cancel_commits or !self.open.load(.acquire)) {
+            self.cancel();
+            return 1;
+        }
+        @memcpy(self.result[0..self.comp_len], self.comp[0..self.comp_len]);
+        self.result_len = self.comp_len;
+        self.comp_len = 0;
+        self.sendResult(input.gcs.resultstr);
+        self.end();
         return 1;
     }
 

@@ -868,15 +868,22 @@ const FakeIme = win32.testing.FakeIme;
 /// Every preedit test runs once per way `DefWindowProc` may deliver a result's `WM_CHAR`s.
 const result_modes = [_]FakeIme.ResultMode{ .sent, .posted };
 
-/// A host and a keyboard child with `preedit` (or without), with `ime` attached to it.
+/// A host and a keyboard child with `preedit` (or without), with `ime` attached to it, the child believing it has the keyboard
+/// focus (the test windows are hidden, so Windows grants none).
 fn initPreedit(ime: *FakeIme, mode: FakeIme.ResultMode, preedit: bool) !Rig {
+    return initIme(ime, .{ .result = mode }, preedit, true);
+}
+
+/// `initPreedit` with the fake's options, and the focus only when `focused`.
+fn initIme(ime: *FakeIme, opts: FakeIme.Options, preedit: bool, focused: bool) !Rig {
     const alloc = std.testing.allocator;
     const host = try win32.HostWindow.create(alloc, std.unicode.utf8ToUtf16LeStringLiteral("wgz preedit test"), 200, 120, false);
     errdefer host.destroy();
     const child = try win32.ChildWindow.create(alloc, host.hwnd, .{ .width = 200, .height = 120, .keyboard = true, .preedit = preedit });
     host.attach(child);
-    ime.attach(child, .{ .result = mode });
+    ime.attach(child, opts);
     var r: Rig = .{ .host = host, .child = child };
+    if (focused) r.send(WM_SETFOCUS, 0, 0);
     r.drain();
     return r;
 }
@@ -1074,23 +1081,23 @@ test "preedit: the IME's composition window is suppressed with the option, and s
     }
 }
 
-test "preedit: a composition longer than the window reads is clipped" {
+test "preedit: a composition longer than the window reads is clipped, the preedit to its bytes and the focus-loss commit to max_units" {
     for (result_modes) |mode| {
         var ime: FakeIme = .{};
         var rig = try initPreedit(&ime, mode, true);
         defer deinitPreedit(&rig, &ime);
         textOn(&rig, .{});
         const n = win32.Composition.max_units + 44;
-        const long: [3 * n]u8 = comptime blk: {
-            var b: [3 * n]u8 = undefined;
-            for (0..n) |i| b[3 * i ..][0..3].* = "あ".*;
-            break :blk b;
-        };
+        const long: [3 * n]u8 = @bitCast(@as([n][3]u8, @splat("あ".*)));
         try std.testing.expect(ime.compose(&long, long.len, null));
         const p = try popPreedit(&rig);
         try std.testing.expect(p.text().len <= input.max_preedit_bytes);
         try std.testing.expect(p.text().len >= input.max_preedit_bytes - 3);
         try std.testing.expect(std.mem.startsWith(u8, &long, p.text()));
+        rig.send(WM_KILLFOCUS, 0, 0);
+        try std.testing.expect((try popPreedit(&rig)).isEmpty());
+        for (0..win32.Composition.max_units) |_| try std.testing.expectEqual(@as(u21, 0x3042), try rig.popText());
+        try std.testing.expect(!(try rig.popFocus()));
     }
 }
 
@@ -1151,18 +1158,10 @@ test "preedit: the option needs keyboard" {
 
 // ---------------------------------------------------------------- cancelling the composition
 
-/// A preedit rig whose child believes it has the keyboard focus (the test windows are hidden, so Windows grants none).
-fn initFocused(ime: *FakeIme, mode: FakeIme.ResultMode, preedit: bool) !Rig {
-    var rig = try initPreedit(ime, mode, preedit);
-    rig.send(WM_SETFOCUS, 0, 0);
-    rig.drain();
-    return rig;
-}
-
 test "cancel: cancelComposition mid-composition cancels the IME once, keeps it attached, and gives one empty preedit and no text" {
-    for (result_modes) |mode| {
+    for (result_modes) |mode| for ([_]bool{ false, true }) |cancel_commits| {
         var ime: FakeIme = .{};
-        var rig = try initFocused(&ime, mode, true);
+        var rig = try initIme(&ime, .{ .result = mode, .cancel_commits = cancel_commits }, true, true);
         defer deinitPreedit(&rig, &ime);
         textOn(&rig, .{});
         try std.testing.expect(ime.compose("한", 3, null));
@@ -1174,17 +1173,19 @@ test "cancel: cancelComposition mid-composition cancels the IME once, keeps it a
         try std.testing.expect(!ime.composing());
         try std.testing.expect((try popPreedit(&rig)).isEmpty());
         try rig.expectEmpty();
+        // An IME that commits what it is told to cancel has its result dropped: no WM_CHAR reaches the window.
+        try std.testing.expectEqual(@as(u32, @intFromBool(cancel_commits)), ime.results());
         try std.testing.expectEqual(@as(u32, 0), ime.charsDelivered());
         // Text input is still on: the next composition is delivered.
         try std.testing.expect(ime.compose("に", 3, null));
         try std.testing.expectEqualStrings("に", (try popPreedit(&rig)).text());
-    }
+    };
 }
 
 test "cancel: setTextInput(false) cancels the composition before it detaches the IME" {
     for (result_modes) |mode| {
         var ime: FakeIme = .{};
-        var rig = try initFocused(&ime, mode, true);
+        var rig = try initPreedit(&ime, mode, true);
         defer deinitPreedit(&rig, &ime);
         textOn(&rig, .{});
         try std.testing.expect(ime.compose("한", 3, null));
@@ -1200,9 +1201,9 @@ test "cancel: setTextInput(false) cancels the composition before it detaches the
 }
 
 test "cancel: focus loss mid-composition on a preedit window commits the last preedit, cancels the IME, then releases keys" {
-    for (result_modes) |mode| {
+    for (result_modes) |mode| for ([_]bool{ false, true }) |cancel_commits| {
         var ime: FakeIme = .{};
-        var rig = try initFocused(&ime, mode, true);
+        var rig = try initIme(&ime, .{ .result = mode, .cancel_commits = cancel_commits }, true, true);
         defer deinitPreedit(&rig, &ime);
         textOn(&rig, .{});
         rig.send(WM_KEYDOWN, 0x10, keyLParam(0x2A, false, false, false)); // left Shift, held when the focus goes
@@ -1218,7 +1219,55 @@ test "cancel: focus loss mid-composition on a preedit window commits the last pr
         try std.testing.expect(!(try rig.popFocus()));
         try rig.expectEmpty();
         try std.testing.expectEqual(@as(u32, 1), ime.cancels());
-        try std.testing.expectEqual(@as(u32, 0), ime.charsDelivered()); // no WM_CHAR result: the IME did not commit it again
+        // An IME that commits on the cancel has its result dropped, so the composition is not typed a second time.
+        try std.testing.expectEqual(@as(u32, @intFromBool(cancel_commits)), ime.results());
+        try std.testing.expectEqual(@as(u32, 0), ime.charsDelivered());
+    };
+}
+
+test "cancel: focus loss commits the IME's whole composition, not the preedit's clipped copy" {
+    for (result_modes) |mode| {
+        var ime: FakeIme = .{};
+        var rig = try initPreedit(&ime, mode, true);
+        defer deinitPreedit(&rig, &ime);
+        textOn(&rig, .{});
+        const n = 300; // past the preedit's bytes and the 256 units the window once read
+        const long: [3 * n]u8 = @bitCast(@as([n][3]u8, @splat("あ".*)));
+        try std.testing.expect(ime.compose(&long, long.len, null));
+        try std.testing.expect((try popPreedit(&rig)).text().len < long.len);
+        rig.send(WM_KILLFOCUS, 0, 0);
+        try std.testing.expect((try popPreedit(&rig)).isEmpty());
+        for (0..n) |_| try std.testing.expectEqual(@as(u21, 0x3042), try rig.popText());
+        try std.testing.expect(!(try rig.popFocus()));
+        try rig.expectEmpty();
+    }
+}
+
+test "cancel: a composition that arrives after the focus left is cancelled, not shown" {
+    for (result_modes) |mode| {
+        var ime: FakeIme = .{};
+        var rig = try initPreedit(&ime, mode, true);
+        defer deinitPreedit(&rig, &ime);
+        textOn(&rig, .{});
+        // A commit that goes on composing posts the new composition; the focus leaves before it is handled.
+        try std.testing.expect(ime.commit("日", "に"));
+        rig.send(WM_KILLFOCUS, 0, 0);
+        _ = rig.host.pump();
+        var focus_lost = false;
+        while (rig.child.input.pop()) |ev| switch (ev) {
+            .focus => |f| focus_lost = focus_lost or !f,
+            .preedit => |p| try std.testing.expect(!focus_lost or p.isEmpty()),
+            else => {},
+        };
+        try std.testing.expect(focus_lost);
+        try std.testing.expectEqual(@as(u32, 1), ime.cancels());
+        try std.testing.expect(!ime.composing());
+        // And one sent while the window has no focus.
+        try std.testing.expect(ime.compose("ほ", 3, null));
+        _ = rig.host.pump();
+        try rig.expectEmpty();
+        try std.testing.expectEqual(@as(u32, 2), ime.cancels());
+        try std.testing.expect(!ime.composing());
     }
 }
 
@@ -1226,7 +1275,7 @@ test "cancel: focus loss leaves the composition to the IME without the preedit o
     for (result_modes) |mode| {
         {
             var ime: FakeIme = .{};
-            var rig = try initFocused(&ime, mode, false);
+            var rig = try initPreedit(&ime, mode, false);
             defer deinitPreedit(&rig, &ime);
             textOn(&rig, .{});
             try std.testing.expect(ime.compose("한", 3, null));
@@ -1237,7 +1286,7 @@ test "cancel: focus loss leaves the composition to the IME without the preedit o
         }
         {
             var ime: FakeIme = .{};
-            var rig = try initFocused(&ime, mode, true);
+            var rig = try initPreedit(&ime, mode, true);
             defer deinitPreedit(&rig, &ime);
             textOn(&rig, .{});
             rig.send(WM_KILLFOCUS, 0, 0);
@@ -1250,7 +1299,7 @@ test "cancel: focus loss leaves the composition to the IME without the preedit o
 
 test "cancel: from another thread it is applied through the posted message, and two calls before a pump cancel once" {
     var ime: FakeIme = .{};
-    var rig = try initFocused(&ime, .sent, true);
+    var rig = try initPreedit(&ime, .sent, true);
     defer deinitPreedit(&rig, &ime);
     textOn(&rig, .{});
     try std.testing.expect(ime.compose("한", 3, null));
@@ -1280,7 +1329,7 @@ test "cancel: nothing without keyboard, with text input off, or without the focu
     }
     {
         var ime: FakeIme = .{};
-        var rig = try initFocused(&ime, .sent, true);
+        var rig = try initPreedit(&ime, .sent, true);
         defer deinitPreedit(&rig, &ime);
         rig.child.cancelComposition();
         _ = rig.host.pump();
@@ -1291,7 +1340,7 @@ test "cancel: nothing without keyboard, with text input off, or without the focu
     }
     {
         var ime: FakeIme = .{};
-        var rig = try initPreedit(&ime, .sent, true); // never focused
+        var rig = try initIme(&ime, .{}, true, false); // never focused
         defer deinitPreedit(&rig, &ime);
         textOn(&rig, .{});
         rig.child.cancelComposition();
