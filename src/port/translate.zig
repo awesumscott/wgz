@@ -4,6 +4,7 @@ const std = @import("std");
 const c = @import("c");
 const vk = @import("vk.zig");
 const state = @import("state.zig");
+const sync = @import("vulkan/sync.zig");
 const encoder = @import("encoder.zig");
 const device_mod = @import("device.zig");
 const buffer_mod = @import("buffer.zig");
@@ -21,7 +22,7 @@ const Texture = texture_mod.Texture;
 
 const map_read: u64 = c.WGPUBufferUsage_MapRead;
 
-/// Emits the barriers of `batch` (a `state.Batch`) as one `vkCmdPipelineBarrier2`, if there are any.
+/// Emits the barriers of `batch` (a `sync.Batch`) as one `vkCmdPipelineBarrier2`, if there are any.
 fn emit(dev: *Device, cmd: vc.VkCommandBuffer, batch: anytype) void {
     if (batch.empty()) return;
     const dependency: vc.VkDependencyInfo = .{
@@ -42,8 +43,8 @@ fn copyRegion(dev: *Device, cmd: vc.VkCommandBuffer, src: vc.VkBuffer, src_offse
 /// Records a copy from a staging buffer (written by the host, so it needs no barrier) into `dst` in the pending-writes buffer.
 /// Caller has called `Device.notePendingUseLocked(dst)`.
 pub fn copyFromStaging(dev: *Device, cmd: vc.VkCommandBuffer, staging: vc.VkBuffer, dst: *Buffer, src_offset: u64, dst_offset: u64, size: u64) void {
-    var batch: state.Batch(1) = .{};
-    batch.add(dst.tracker.use(.copy_dst));
+    var batch: sync.Batch(1) = .{};
+    batch.add(sync.bufferBarrier(dst.tracker.use(.copy_dst)));
     emit(dev, cmd, &batch);
     copyRegion(dev, cmd, staging, src_offset, dst.vk_buffer, dst_offset, size);
     if (dst.usage & map_read != 0) dev.pending.host_barrier = true;
@@ -53,8 +54,14 @@ pub fn copyFromStaging(dev: *Device, cmd: vc.VkCommandBuffer, staging: vc.VkBuff
 /// use of a surface texture also takes its acquire semaphore in as a wait of the submission these commands go out in.
 fn textureScope(batch: anytype, tex: *Texture, usages: state.TextureUsages) vc.VkImageLayout {
     tex.useSurfaceLocked();
-    batch.addImage(tex.tracker.useScope(usages), tex.image, tex.imageAspects());
-    return tex.tracker.layoutOf(usages);
+    const layout = scopeLayout(tex, usages);
+    batch.addImage(sync.imageBarrier(tex.tracker.useScope(usages, layout)), tex.image, tex.imageAspects());
+    return layout;
+}
+
+/// The layout a scope that uses `tex` as `usages` has it in.
+fn scopeLayout(tex: *const Texture, usages: state.TextureUsages) vc.VkImageLayout {
+    return sync.scopeLayout(usages, texture_mod.sampledLayout(tex.info.usage));
 }
 
 const copy_dst_only = state.TextureUsages.initMany(&.{.copy_dst});
@@ -69,7 +76,7 @@ pub fn ensureInit(dev: *Device, cmd: vc.VkCommandBuffer, tex: *Texture, r: Textu
     while (true) {
         const n = tex.takeUninitLocked(r, &runs);
         if (n == 0) return;
-        var batch: state.Batch(1) = .{};
+        var batch: sync.Batch(1) = .{};
         const layout = textureScope(&batch, tex, copy_dst_only);
         emit(dev, cmd, &batch);
         for (runs[0..n]) |run| {
@@ -104,7 +111,7 @@ pub fn prepareWrite(dev: *Device, cmd: vc.VkCommandBuffer, tex: *Texture, region
 /// `Device.notePendingTextureLocked(tex)`.
 pub fn copyStagingToTexture(dev: *Device, cmd: vc.VkCommandBuffer, staging: vc.VkBuffer, tex: *Texture, copy: vc.VkBufferImageCopy, region: texture_mod.TexelRegion, extent: texture_mod.Triple) void {
     prepareWrite(dev, cmd, tex, region, extent);
-    var batch: state.Batch(1) = .{};
+    var batch: sync.Batch(1) = .{};
     const layout = textureScope(&batch, tex, copy_dst_only);
     emit(dev, cmd, &batch);
     dev.fns.vkCmdCopyBufferToImage.?(cmd, staging, tex.image, layout, 1, &copy);
@@ -115,7 +122,7 @@ pub fn copyStagingToTexture(dev: *Device, cmd: vc.VkCommandBuffer, staging: vc.V
 /// cleared (they were created with `TRANSFER_DST`). Caller holds the device mutex; `serial` is the submission's.
 pub fn present(dev: *Device, cmd: vc.VkCommandBuffer, tex: *Texture, can_clear: bool, serial: u64) void {
     if (can_clear) ensureInit(dev, cmd, tex, .{ .mip = 0, .layer = 0, .layers = 1, .aspect = .all });
-    var batch: state.Batch(1) = .{};
+    var batch: sync.Batch(1) = .{};
     _ = textureScope(&batch, tex, present_only);
     emit(dev, cmd, &batch);
     tex.last_use_serial = serial;
@@ -123,7 +130,7 @@ pub fn present(dev: *Device, cmd: vc.VkCommandBuffer, tex: *Texture, can_clear: 
 
 /// Makes the writes recorded so far visible to the host (for buffers the CPU maps to read after the submission completes).
 pub fn hostBarrier(dev: *Device, cmd: vc.VkCommandBuffer) void {
-    var batch: state.Batch(1) = .{};
+    var batch: sync.Batch(1) = .{};
     batch.add(.{
         .src_stage = vc.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
         .src_access = vc.VK_ACCESS_2_MEMORY_WRITE_BIT,
@@ -193,7 +200,7 @@ const ScopeTextures = struct {
             found = i;
         };
         std.debug.assert(found.tex == tex); // every texture asked about was added
-        return found.tex.tracker.layoutOf(found.usages);
+        return scopeLayout(found.tex, found.usages);
     }
 
     /// Whether `view` is seen for the first time (a view past the room for them is always new).
@@ -231,7 +238,7 @@ const PassUse = struct {
     dev: *Device,
     cmd: vc.VkCommandBuffer,
     textures: *ScopeTextures,
-    barrier: ?state.Barrier = null,
+    barrier: ?sync.Barrier = null,
     seen: [64]struct { buffer: *Buffer, usage: state.Usage } = undefined,
     count: usize = 0,
     serial: u64,
@@ -244,7 +251,7 @@ const PassUse = struct {
             self.seen[self.count] = .{ .buffer = buffer, .usage = usage };
             self.count += 1;
         }
-        if (buffer.tracker.use(usage)) |b| self.barrier = mergeBarrier(self.barrier, b);
+        if (sync.bufferBarrier(buffer.tracker.use(usage))) |b| self.barrier = sync.mergeBarrier(self.barrier, b);
         buffer.last_use_serial = self.serial;
     }
 
@@ -286,7 +293,7 @@ const RenderState = struct {
 
 /// Gathers what the draws in `rest` (the commands after a pass's begin, up to its end) bind, by following the state they set: the
 /// buffers' barrier is returned and the textures are noted in `textures`.
-fn gatherPassUse(dev: *Device, cmd: vc.VkCommandBuffer, rest: []const encoder.Command, serial: u64, textures: *ScopeTextures) ?state.Barrier {
+fn gatherPassUse(dev: *Device, cmd: vc.VkCommandBuffer, rest: []const encoder.Command, serial: u64, textures: *ScopeTextures) ?sync.Barrier {
     var gathered: PassUse = .{ .dev = dev, .cmd = cmd, .textures = textures, .serial = serial };
     var st: RenderState = .{};
     for (rest) |command| switch (command) {
@@ -342,7 +349,7 @@ fn beginPass(dev: *Device, cmd: vc.VkCommandBuffer, pass: *const encoder.RenderP
     }
     if (pass.depth) |d| textures.add(d.view.texture, if (d.readOnly()) .depth_stencil_read else .depth_stencil_write);
     const buffers = gatherPassUse(dev, cmd, rest, serial, &textures);
-    var batch: state.Batch(max_pass_textures + 1) = .{};
+    var batch: sync.Batch(max_pass_textures + 1) = .{};
     batch.add(buffers);
     textures.barriers(&batch, serial);
     emit(dev, cmd, &batch);
@@ -449,8 +456,8 @@ fn beginTimestamps(dev: *Device, cmd: vc.VkCommandBuffer, ts: ?encoder.Timestamp
 /// Records a `resolveQuerySet`: the queries the command buffer wrote are copied as 64-bit values, each run in one call, with the
 /// copy waiting for them; the ones it did not write are zero-filled, since a copy that waits for a query nobody writes never ends.
 fn resolveQueries(dev: *Device, cmd: vc.VkCommandBuffer, r: encoder.QueryResolve, serial: u64) void {
-    var batch: state.Batch(1) = .{};
-    batch.add(r.dst.tracker.use(.copy_dst));
+    var batch: sync.Batch(1) = .{};
+    batch.add(sync.bufferBarrier(r.dst.tracker.use(.copy_dst)));
     emit(dev, cmd, &batch);
     const bytes = query_mod.result_bytes;
     var at: usize = 0;
@@ -505,35 +512,24 @@ const ComputeState = struct {
     bound_sets: [layout_mod.max_groups]vc.VkDescriptorSet = @splat(null),
 };
 
-/// The barrier that does what both `a` and `b` do.
-fn mergeBarrier(a: ?state.Barrier, b: state.Barrier) state.Barrier {
-    const x = a orelse return b;
-    return .{
-        .src_stage = x.src_stage | b.src_stage,
-        .src_access = x.src_access | b.src_access,
-        .dst_stage = x.dst_stage | b.dst_stage,
-        .dst_access = x.dst_access | b.dst_access,
-    };
-}
-
 /// Records one dispatch: the barriers of every buffer the groups bind (one scope, folded into one barrier) and of every texture
 /// (zero-filled first if nothing defined it), the pipeline and the descriptor sets that changed since the last dispatch, then the
 /// dispatch itself.
 fn dispatchCompute(dev: *Device, cmd: vc.VkCommandBuffer, st: *ComputeState, count: [3]u32, serial: u64) void {
     const p = st.pipeline.?;
     const l = p.layout.?;
-    var merged: ?state.Barrier = null;
+    var merged: ?sync.Barrier = null;
     var textures: ScopeTextures = .{};
     for (l.groups, 0..) |_, i| for (st.groups[i].?.bound) |b| switch (b.res) {
         .buffer => |x| {
             const usage = x.compute orelse continue;
-            if (x.buffer.tracker.use(usage)) |barrier| merged = mergeBarrier(merged, barrier);
+            if (sync.bufferBarrier(x.buffer.tracker.use(usage))) |barrier| merged = sync.mergeBarrier(merged, barrier);
             x.buffer.last_use_serial = serial;
         },
         .texture => |x| textures.bind(dev, cmd, x, .compute),
         .sampler => {},
     };
-    var batch: state.Batch(max_bound_textures + 1) = .{};
+    var batch: sync.Batch(max_bound_textures + 1) = .{};
     batch.add(merged);
     textures.barriers(&batch, serial);
     emit(dev, cmd, &batch);
@@ -618,9 +614,9 @@ pub fn record(dev: *Device, cmd: vc.VkCommandBuffer, cbs: []const *encoder.Comma
         var pass_timestamps: ?encoder.TimestampWrites = null;
         for (cb.commands, 0..) |*command, at| switch (command.*) {
             .copy_buffer => |copy| {
-                var batch: state.Batch(2) = .{};
-                batch.add(copy.src.tracker.use(.copy_src));
-                batch.add(copy.dst.tracker.use(.copy_dst));
+                var batch: sync.Batch(2) = .{};
+                batch.add(sync.bufferBarrier(copy.src.tracker.use(.copy_src)));
+                batch.add(sync.bufferBarrier(copy.dst.tracker.use(.copy_dst)));
                 emit(dev, cmd, &batch);
                 copyRegion(dev, cmd, copy.src.vk_buffer, copy.src_offset, copy.dst.vk_buffer, copy.dst_offset, copy.size);
                 copy.src.last_use_serial = serial;
@@ -629,8 +625,8 @@ pub fn record(dev: *Device, cmd: vc.VkCommandBuffer, cbs: []const *encoder.Comma
             },
             .copy_buffer_to_texture => |copy| {
                 prepareWrite(dev, cmd, copy.texture, copy.region, copy.extent);
-                var batch: state.Batch(2) = .{};
-                batch.add(copy.buffer.tracker.use(.copy_src));
+                var batch: sync.Batch(2) = .{};
+                batch.add(sync.bufferBarrier(copy.buffer.tracker.use(.copy_src)));
                 const layout = textureScope(&batch, copy.texture, copy_dst_only);
                 emit(dev, cmd, &batch);
                 const region = texture_mod.bufferImageRegion(copy.texture.info, copy.texture.resolved.?, copy.region, copy.extent, copy.offset, copy.row_texels, copy.image_rows);
@@ -640,8 +636,8 @@ pub fn record(dev: *Device, cmd: vc.VkCommandBuffer, cbs: []const *encoder.Comma
             },
             .copy_texture_to_buffer => |copy| {
                 ensureInit(dev, cmd, copy.texture, texture_mod.copyRange(copy.texture.info, copy.region, copy.extent));
-                var batch: state.Batch(2) = .{};
-                batch.add(copy.buffer.tracker.use(.copy_dst));
+                var batch: sync.Batch(2) = .{};
+                batch.add(sync.bufferBarrier(copy.buffer.tracker.use(.copy_dst)));
                 const layout = textureScope(&batch, copy.texture, copy_src_only);
                 emit(dev, cmd, &batch);
                 const region = texture_mod.bufferImageRegion(copy.texture.info, copy.texture.resolved.?, copy.region, copy.extent, copy.offset, copy.row_texels, copy.image_rows);
@@ -653,7 +649,7 @@ pub fn record(dev: *Device, cmd: vc.VkCommandBuffer, cbs: []const *encoder.Comma
             .copy_texture_to_texture => |copy| {
                 ensureInit(dev, cmd, copy.src, texture_mod.copyRange(copy.src.info, copy.src_region, copy.extent));
                 prepareWrite(dev, cmd, copy.dst, copy.dst_region, copy.extent);
-                var batch: state.Batch(2) = .{};
+                var batch: sync.Batch(2) = .{};
                 var src_layout: vc.VkImageLayout = undefined;
                 var dst_layout: vc.VkImageLayout = undefined;
                 if (copy.src == copy.dst) {

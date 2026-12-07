@@ -1,7 +1,7 @@
 //! Textures and views: creation with zero-init, `Destroy`, the getters, view resolution, and the pure rules for texture copies (the
 //! layout of buffer data, copy ranges, which aspects can be copied).
 //!
-//! A texture is tracked whole (`state.TextureState`: one layout, the last write, the reads since). Its image comes from the device's
+//! A texture is tracked whole (`state.TextureState`: the state of its last scope, the last write, the reads since). Its image comes from the device's
 //! sub-allocator in device-local memory and is zero-initialised at creation by a clear in the pending writes. `Destroy` marks it
 //! destroyed at once and hands the image to the device's deferred frees, which wait for its last use. A view holds its texture, so
 //! an image view never outlives the image object the user can still reach; command buffers hold the views they use.
@@ -251,7 +251,7 @@ pub fn vkViewType(dimension: c.WGPUTextureViewDimension) vc.VkImageViewType {
     };
 }
 
-/// The layout sampled bindings of a texture of `usage` use (`state.TextureState.sampled_layout`): `GENERAL` when the texture can be
+/// The layout sampled bindings of a texture of `usage` use (`vulkan/sync.zig`, `scopeLayout`): `GENERAL` when the texture can be
 /// an attachment or a storage binding as well, so that a scope mixing those uses and its descriptors agree on one layout.
 pub fn sampledLayout(usage: u64) vc.VkImageLayout {
     return if (usage & (usage_attachment | usage_storage) != 0) vc.VK_IMAGE_LAYOUT_GENERAL else vc.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -568,10 +568,9 @@ pub const Texture = struct {
         errdefer dev.gpa().destroy(self);
         const words = try dev.gpa().alloc(u64, 1);
         words[0] = 0;
-        // The tracker starts as if ALL_COMMANDS had written the image: the first transition then waits for that stage, which is the
-        // stage the acquire semaphore is waited on at, so the transition cannot overlap the presentation engine's use.
-        const after_acquire: state_mod.TextureState = .{ .sampled_layout = sampledLayout(info.usage), .used = true, .layout = vc.VK_IMAGE_LAYOUT_UNDEFINED, .write = .{ .stage = vc.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT } };
-        self.* = .{ .object = .init(.texture), .device = dev, .id = dev.instance().nextId(), .info = info, .resolved = resolved, .init_bits = words, .tracker = after_acquire };
+        // The tracker starts as acquired from the presentation engine: the first transition then waits for ALL_COMMANDS, the stage
+        // the acquire semaphore is waited on at, so the transition cannot overlap the presentation engine's use (`vulkan/sync.zig`).
+        self.* = .{ .object = .init(.texture), .device = dev, .id = dev.instance().nextId(), .info = info, .resolved = resolved, .init_bits = words, .tracker = state_mod.TextureState.acquired_from_present };
         object.retain(dev);
         return self;
     }
@@ -600,7 +599,6 @@ pub const Texture = struct {
         self.aspect_count = aspects;
         self.image = mem.image;
         self.allocation = mem.allocation;
-        self.tracker.sampled_layout = sampledLayout(self.info.usage);
     }
 
     /// Frees the texture once its last reference is gone: nothing uses it any more, so its image goes at the next retire.

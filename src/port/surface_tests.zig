@@ -1744,7 +1744,7 @@ test "a first transition that does not chain to the acquire wait is a violation 
     s.configure(64, 64);
     const st = s.acquire();
     // break the seed of the tracker: the transition now has no source stage, so nothing orders it after the wait
-    object.cast(texture_mod.Texture, st.texture, "test").tracker.write = .{};
+    object.cast(texture_mod.Texture, st.texture, "test").tracker.acquired = false;
     try t.expect(s.draw(st.texture, load_clear));
     try t.expectEqual(@as(u32, 1), fake.seen.violations);
     fake.seen.violations = 0;

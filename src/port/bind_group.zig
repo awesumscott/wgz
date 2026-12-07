@@ -7,7 +7,7 @@
 //! the groups they record. Empty pools stay until the device is destroyed.
 //!
 //! A group binds buffers, samplers and texture views (sampled and storage). Its descriptors are written when it is made, so a
-//! sampled view's layout is the one its texture samples in (`TextureState.sampled_layout`) and a storage view's is `GENERAL`.
+//! sampled view's layout is the one its texture samples in (`texture.sampledLayout`) and a storage view's is `GENERAL`.
 const std = @import("std");
 const c = @import("c");
 const vk = @import("vk.zig");
@@ -560,7 +560,7 @@ pub const BindGroup = struct {
                         },
                         .texture => |x| {
                             // A storage image is always in `GENERAL`; a sampled one in the layout its texture samples in.
-                            const layout: vc.VkImageLayout = if (x.storage) vc.VK_IMAGE_LAYOUT_GENERAL else x.view.texture.tracker.sampled_layout;
+                            const layout: vc.VkImageLayout = if (x.storage) vc.VK_IMAGE_LAYOUT_GENERAL else texture_mod.sampledLayout(x.view.texture.info.usage);
                             image_info.* = .{ .sampler = null, .imageView = x.view.handle, .imageLayout = layout };
                             w.pImageInfo = image_info;
                         },

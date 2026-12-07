@@ -131,7 +131,7 @@ const load_entries = [_]abi.WgzEntryPoint{ct.entry("main", compute, .{ 1, 1, 1 }
 test "a sampled view and a sampler are written into the set, in the layout the texture samples in" {
     var rig: Rig = undefined;
     try rig.init(.{});
-    // An upload target samples in the read-only layout, a render target in GENERAL (see `TextureState.sampled_layout`).
+    // An upload target samples in the read-only layout, a render target in GENERAL (see `texture.sampledLayout`).
     const uploaded = tt.simple(&rig, 4, 4, rgba8, binding_usage | tt.copy_dst);
     const target = tt.simple(&rig, 4, 4, rgba8, binding_usage | tt.attachment);
     const v1 = tt.viewOf(uploaded);

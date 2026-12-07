@@ -144,7 +144,7 @@ Probes: a raw Vulkan program (translate-c'd `vulkan_core.h`, loader opened at ru
   - Encoders record into a CPU command stream. `finish` validates it.
   - `submit` translates every command buffer of the call into Vulkan, under the device lock and in submission order, so barriers are computed against the exact global resource state. No submit-time prologue is needed, and render-pass barriers can come before `vkCmdBeginRendering` because the pass's whole usage set is known.
   - Translation uses one primary command buffer per submit call, recycled by serial.
-- State tracker (`state.zig`, pure):
+- State tracker (`state.zig`, pure and backend-neutral since S1 of `d3d12-backend.md`; the stages, accesses, layouts and barriers below are `vulkan/sync.zig`'s):
   - Buffers are tracked whole: last write (stage, access) and the read stages since it.
   - Textures are tracked whole: one layout plus last write and reads since, with the reads made visible per usage inside the current layout (a layout change makes none visible).
   - A usage scope that needs two layouts on different subresources of one texture uses `GENERAL` for that scope. A copy inside one texture is such a scope (`useScope` over copy source and destination), and `TextureState.useScope` returns one barrier computed against the state before the scope, so its usages do not wait for each other. This is built in c1.
@@ -289,7 +289,7 @@ Everything is under `src/port/`. Each file keeps a Vulkan-free core with its uni
 - `errors.zig`: `fail`, message formatting, `validation` constant.
 - `instance.zig`, `adapter.zig` (selection, info, features, limits), `device.zig` (creation, lock, serials, retire, poll, pending writes, deferred frees, loss), `queue.zig` (submit, writeBuffer, writeTexture).
 - `alloc.zig` (sub-allocator), `buffer.zig`, `texture.zig` (textures, views), `sampler.zig`, `format.zig`.
-- `encoder.zig` (CPU command stream, pass encoders, `finish` validation), `translate.zig` (stream to Vulkan at submit), `state.zig` (usage table and barrier computation).
+- `encoder.zig` (CPU command stream, pass encoders, `finish` validation), `translate.zig` (stream to Vulkan at submit), `state.zig` (usage tracking), `vulkan/sync.zig` (usage table and barrier computation).
 - `shader_abi.zig`, `shader.zig`, `layout.zig` (bind group layouts, pipeline layouts, auto layout), `bind_group.zig` (descriptor pools with `FREE_DESCRIPTOR_SET`, sets), `pipeline.zig` (compute pipelines, layout derivation for both kinds), `render_pipeline.zig`, `query.zig`, `surface.zig`.
 
 ## Build changes

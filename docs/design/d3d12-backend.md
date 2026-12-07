@@ -55,9 +55,9 @@ Unverified, each measured by the slice named:
 
 The tracker ends at a `Change`; encoding begins at `hal.sync`.
 
-- `state.zig` keeps, per buffer and per texture, in `Usage` terms only: the last write, the reads since, which reads are already synchronised with that write, and for a texture the usage set of its last scope. It names no stage, access, layout or resource state.
-- `use` and `useScope` return a `Change { resource, before, after }` for every use that adds a usage the resource did not hold since its last write, a first use included. Today's "no barrier needed" answers become the Vulkan encoder's to give.
-- Textures stay tracked whole. A scope that gives disjoint subresource ranges different usages (render to one mip while sampling another) reports the ranges as `parts`, and the next `Change` carries them as its `before`.
+- `state.zig` keeps, per buffer and per texture, in `Usage` terms only: the last write, the reads since, and for a texture the reads that moved it to another state since that write, whether it came from the presentation engine, and its last scope's backend state and parts. The backend state is an opaque `u32` the backend computes from the scope's usages (Vulkan: the layout); the tracker only compares it, because when a read needs a transition differs per backend (Vulkan moves between read layouts, D3D12 unions read states). It names no stage, access, layout or resource state.
+- `use` and `useScope` return a `Change { before, after }` (the caller has the resource) for every write, every move to another state, a first use included, and every read the resource did not hold since its last write or move. Today's "no barrier needed" answers become the Vulkan encoder's to give.
+- Textures stay tracked whole. A scope with a write and another usage (render to one mip while sampling another) reports its usages as `parts`, and the next `Change` carries them as its `before`. The parts name usages, not subresource ranges: D2 adds the ranges, sized to what `d3d12/sync.zig` needs.
 - Encoders are pure tables over `Usage`:
   - `vulkan/sync.zig`, sync2: stage, access and layout per usage (today's table, moved); the layout is a function of the usage set, `GENERAL` when `parts` is set; a first use or a read after reads in one layout emits nothing. Output is bit-identical to today's.
   - `vulkan/sync.zig`, sync1 (G4): the same table narrowed to `VkPipelineStageFlags` and `VkAccessFlags`, emitted with `vkCmdPipelineBarrier`.

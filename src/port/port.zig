@@ -80,6 +80,7 @@ test {
     _ = @import("adapter.zig");
     _ = @import("alloc.zig");
     _ = @import("state.zig");
+    _ = @import("vulkan/sync.zig");
     _ = @import("format.zig");
     _ = @import("buffer.zig");
     _ = @import("texture.zig");
