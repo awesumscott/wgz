@@ -13,8 +13,11 @@
 //!   branch reaches is not written.
 //! - Inputs and outputs are loaded and stored through `dx.op.loadInput` and `dx.op.storeOutput` with one signature element per
 //!   IO, a row each; compute built-ins and `sample_index` and `sample_mask` inputs are `dx.op` calls of their own.
-//! - Resources, textures, `arrayLength` and `num_workgroups` (which needs a root constant) are DXIL X3's; reaching one fails
-//!   with `error.Unsupported`.
+//! - Resources (`resources.zig` maps the bindings) get their handles at the start of the entry point. Uniform buffers are
+//!   CBVs read a 16-byte row at a time (`cbufferLoadLegacy`), storage buffers raw SRVs or UAVs read and written at byte offsets
+//!   the WGSL layout gives (`bufferLoad`, `bufferStore`), and `arrayLength` divides the view's byte size (`getDimensions`).
+//!   Textures and samplers are handles, passed around like values.
+//! - `vertex_index`, `instance_index` and `num_workgroups` add or read the system constants (`resources.system_register`).
 const std = @import("std");
 const ir = @import("../ir.zig");
 const interface = @import("../interface.zig");
@@ -24,6 +27,8 @@ const workgroup_init = @import("../workgroup_init.zig");
 const llvm = @import("llvm.zig");
 const container = @import("container.zig");
 const signature = @import("signature.zig");
+const resources = @import("resources.zig");
+const front = @import("../resolve.zig");
 
 const Allocator = std.mem.Allocator;
 const TypeId = types.TypeId;
@@ -37,6 +42,21 @@ pub const Options = struct {
     /// function calls, with zero arguments: a pixel shader when one of them discards or takes derivatives, else a 1x1x1 compute
     /// shader. That is how the lowering cases without an entry point reach the validator.
     every_function: bool = false,
+    /// Clamps every dynamic index into a uniform or storage buffer into its array, vector or matrix (a runtime-sized array:
+    /// below `arrayLength`), as the IR does every other index. Off, the views' bounds are relied on: D3D12 reads zero and drops
+    /// writes outside a view, which D5 tests on WARP and the Arc; a device where that fails turns this on.
+    clamp_buffer_indices: bool = false,
+};
+
+/// The system constants an entry point reads at `b0, space8` (`resources.system_register`), which the backend sets as root
+/// constants.
+pub const System = enum {
+    none,
+    /// A vertex shader reading `vertex_index` or `instance_index`: the first vertex (the base vertex of an indexed draw) and
+    /// the first instance, two words.
+    draw,
+    /// A compute shader reading `num_workgroups`: the dispatch's x, y and z, three words.
+    dispatch,
 };
 
 /// One entry point's container.
@@ -45,6 +65,8 @@ pub const Entry = struct {
     stage: ir.Stage,
     /// The signed DXBC container.
     bytes: []const u8,
+    /// The system constants it reads.
+    system: System,
 };
 
 /// The containers of a module, one per entry point in the module's order.
@@ -53,7 +75,8 @@ pub const Output = struct { entries: []const Entry };
 /// What `emit` can fail with.
 pub const Error = error{
     OutOfMemory,
-    /// The module reaches a resource, a texture, `arrayLength` or `num_workgroups` (DXIL X3).
+    /// `Options.every_function` met what has no entry point to give it meaning: a texture or sampler parameter, or workgroup
+    /// variables in a pixel shader.
     Unsupported,
     /// A compute entry point's workgroup size is beyond D3D12's limits (`max_workgroup`), which no D3D12 device lifts. WebGPU's
     /// own limits are lower, so such a pipeline fails its creation on every device anyway.
@@ -81,22 +104,25 @@ pub fn emit(arena: Allocator, module: *const ir.Module, opts: Options) Error!Out
             for (size, max_workgroup.size) |n, max| if (n > max) return error.WorkgroupTooLarge;
             if (@as(u64, size[0]) * size[1] * size[2] > max_workgroup.invocations) return error.WorkgroupTooLarge;
         }
-        var e: Emitter = try .init(arena, &m);
-        try entries.append(arena, .{ .name = ep.name, .stage = ep.stage, .bytes = try e.entryPoint(.{ .real = ep }) });
+        var e: Emitter = try .init(arena, &m, opts);
+        const bytes = try e.entryPoint(.{ .real = ep });
+        try entries.append(arena, .{ .name = ep.name, .stage = ep.stage, .bytes = bytes, .system = e.system });
     }
     if (m.entry_points.len == 0 and opts.every_function and m.functions.len != 0) {
-        var e: Emitter = try .init(arena, &m);
+        var e: Emitter = try .init(arena, &m, opts);
         const stage: ir.Stage = if (fragmentOnly(&m)) .fragment else .compute;
-        try entries.append(arena, .{ .name = "main", .stage = stage, .bytes = try e.entryPoint(.{ .every = stage }) });
+        const bytes = try e.entryPoint(.{ .every = stage });
+        try entries.append(arena, .{ .name = "main", .stage = stage, .bytes = bytes, .system = e.system });
     }
     return .{ .entries = entries.items };
 }
 
-/// Whether a function of `m` discards or takes a derivative.
+/// Whether a function of `m` discards or takes a derivative (`fwidth`, or a sample at an implicit level).
 fn fragmentOnly(m: *const ir.Module) bool {
     for (m.functions) |f| for (f.insts) |in| switch (in.op) {
         .discard => return true,
         .builtin => |b| if (b.fn_ == .fwidth) return true,
+        .sample => |x| if (x.level == .auto) return true,
         else => {},
     };
     return false;
@@ -123,14 +149,39 @@ const Step = struct {
     type: TypeId,
 };
 
-/// A variable: SSA values (one variable per scalar, from `first`), or memory (a pointer per leaf).
+/// A variable: SSA values (one variable per scalar, from `first`), memory (a pointer per leaf), a buffer, or a texture or
+/// sampler.
 const Root = struct {
     type: TypeId,
     kind: union(enum) {
         ssa: u32,
         memory: []const Value,
+        /// A uniform or storage buffer: its handle, and whether it is a CBV or a raw SRV or UAV.
+        buffer: struct { handle: Value, class: resources.Class },
+        /// A texture or sampler: its handle is its value.
+        handle: Value,
     },
 };
+
+/// A resource an entry point binds: a bound variable, or the system constants.
+const Res = struct {
+    binding: resources.Binding,
+    name: []const u8,
+    /// The type of `dx.resources`'s symbol for it: the named struct DXC would declare.
+    symbol: llvm.TypeId,
+    /// A texture's element: its component type and count.
+    elem: ?Texel = null,
+    /// A CBV's size in bytes.
+    size: u32 = 0,
+    /// Where `createHandles` puts the handle: in the variable's root, or `Emitter.system_handle`.
+    slot: *Value,
+};
+
+/// The elements of a texture: a sampled one's four of its sample type, a storage one's channels of its format.
+const Texel = struct { comp: signature.CompType, n: u8 };
+
+/// A byte offset into a buffer: a constant part, and a dynamic one known to be a multiple of `dyn_align`.
+const Offset = struct { konst: u32 = 0, dyn: ?Value = null, dyn_align: u32 = 1 << 16 };
 
 /// Where a type's scalars are: for each flat position its scalar type, its leaf and its element in the leaf; for each leaf its
 /// element count and scalar type. A leaf is one scalar position of the struct tree, with every array, vector and matrix level
@@ -189,7 +240,7 @@ const Emitter = struct {
     /// `dx.op` functions by name.
     ops: std.StringHashMapUnmanaged(u32) = .empty,
     /// Attribute set ids (index plus one) by kind.
-    attrs: [3]u32 = .{ 0, 0, 0 },
+    attrs: [4]u32 = .{ 0, 0, 0, 0 },
     blocks: std.ArrayList(Blk) = .empty,
     cur: ?u32 = null,
     /// The value of each SSA variable in each block it was defined or read in, by `var << 32 | block`.
@@ -206,9 +257,19 @@ const Emitter = struct {
     sample_frequency: bool = false,
     inputs: std.ArrayList(Element) = .empty,
     outputs: std.ArrayList(Element) = .empty,
+    opts: Options,
+    /// The resources the entry point binds; in `resources.psv_order` once `createHandles` sorted them.
+    res: std.ArrayList(Res) = .empty,
+    system: System = .none,
+    system_handle: Value = undefined,
+    /// Row 0 of the system constants, loaded on first use.
+    system_row: ?Value = null,
+    /// Shader flags the validator expects: a raw buffer is bound; a UAV texture of more than one channel is loaded.
+    raw_buffers: bool = false,
+    uav_multi_load: bool = false,
 
-    fn init(a: Allocator, m: *const ir.Module) Error!Emitter {
-        var e: Emitter = .{ .a = a, .m = m, .pool = &m.types, .body = undefined, .t_void = 0, .t_bool = 0, .t_i8 = 0, .t_i32 = 0, .t_f32 = 0, .globals = try a.alloc(?*const Root, m.globals.len) };
+    fn init(a: Allocator, m: *const ir.Module, opts: Options) Error!Emitter {
+        var e: Emitter = .{ .a = a, .m = m, .pool = &m.types, .opts = opts, .body = undefined, .t_void = 0, .t_bool = 0, .t_i8 = 0, .t_i32 = 0, .t_f32 = 0, .globals = try a.alloc(?*const Root, m.globals.len) };
         @memset(e.globals, null);
         e.body = try a.create(llvm.Body);
         e.body.* = .{};
@@ -382,7 +443,7 @@ const Emitter = struct {
     }
 
     /// The `dx.op` function `name` of type `ret (params)`, declared on first use with the attributes of its class.
-    fn dxop(e: *Emitter, name: []const u8, ret: llvm.TypeId, params: []const llvm.TypeId, class: enum { readnone, write, barrier }) Error!u32 {
+    fn dxop(e: *Emitter, name: []const u8, ret: llvm.TypeId, params: []const llvm.TypeId, class: enum { readnone, write, barrier, readonly }) Error!u32 {
         if (e.ops.get(name)) |f| return f;
         const ft = try e.out.intern(e.a, .{ .function = .{ .ret = ret, .params = params } });
         const k = @backingInt(class);
@@ -391,6 +452,7 @@ const Emitter = struct {
                 .readnone => &.{ .nounwind, .readnone },
                 .write => &.{.nounwind},
                 .barrier => &.{ .noduplicate, .nounwind },
+                .readonly => &.{ .nounwind, .readonly },
             });
             e.attrs[k] = @intCast(e.out.attr_sets.items.len);
         }
@@ -625,6 +687,8 @@ const Emitter = struct {
                 const raw = try e.add(.{ .load = at }, e.mem(s));
                 o.* = if (s == .bool) try e.cmp(.icmp_ne, raw, try e.i32c(0)) else raw;
             },
+            .buffer => |b| if (b.class == .cbv) try e.cbufferLoad(p, b.handle, out) else try e.rawAccess(p, b.handle, out, null),
+            .handle => |h| out[0] = h,
         }
         return out;
     }
@@ -639,6 +703,8 @@ const Emitter = struct {
                 const stored = if (s != .bool) v else if (v.kind == .constant) try e.i32c(@intCast(e.out.constants.items[v.index].value.int)) else try e.cast(.zext, v, e.t_i32);
                 _ = try e.add(.{ .store = .{ .ptr = at, .value = stored } }, e.t_void);
             },
+            // A storage buffer: WGSL writes through no other pointer to a resource.
+            else => try e.rawAccess(p, p.root.kind.buffer.handle, @constCast(vals), vals),
         }
     }
 
@@ -731,6 +797,361 @@ const Emitter = struct {
         return e.add(.{ .gep = .{ .base = lt.pointee, .ptr = leaves[leaf], .indices = try e.a.dupe(Value, &.{ try e.i32c(0), index }) } }, try e.ptrTo(elem, lt.space));
     }
 
+    // ---- resources ----
+
+    /// The named struct `name` of `elems`.
+    fn structType(e: *Emitter, name: []const u8, elems: []const llvm.TypeId) Error!llvm.TypeId {
+        return e.out.intern(e.a, .{ .@"struct" = .{ .name = name, .elems = elems } });
+    }
+
+    /// `%dx.types.Handle`.
+    fn handleType(e: *Emitter) Error!llvm.TypeId {
+        return e.structType("dx.types.Handle", &.{try e.ptrTo(e.t_i8, 0)});
+    }
+
+    /// The register type of `comp`'s scalars: `float`, or `i32` for both integer types.
+    fn compReg(e: *Emitter, comp: signature.CompType) llvm.TypeId {
+        return if (comp == .f32) e.t_f32 else e.t_i32;
+    }
+
+    /// `%dx.types.ResRet.f32` or `.i32`: four values and a status.
+    fn resRet(e: *Emitter, float: bool) Error!llvm.TypeId {
+        const t = if (float) e.t_f32 else e.t_i32;
+        return e.structType(if (float) "dx.types.ResRet.f32" else "dx.types.ResRet.i32", &.{ t, t, t, t, e.t_i32 });
+    }
+
+    /// The HLSL name of an element: `float`, `vector<int, 4>`.
+    fn hlslElem(e: *Emitter, t: Texel) Error![]const u8 {
+        const scalar = switch (t.comp) {
+            .f32 => "float",
+            .i32 => "int",
+            .u32 => "unsigned int",
+        };
+        if (t.n == 1) return scalar;
+        return std.fmt.allocPrint(e.a, "vector<{s}, {d}>", .{ scalar, t.n });
+    }
+
+    /// Records bound variable `g` as a resource of the entry point; `createHandles` gives it its handle.
+    fn addResource(e: *Emitter, g: ir.GlobalId) Error!void {
+        const a = e.a;
+        const gl = e.m.globals[g];
+        const at = gl.binding.?;
+        const r = try a.create(Root);
+        var res: Res = .{ .binding = undefined, .name = gl.name, .symbol = undefined, .slot = undefined };
+        switch (gl.space) {
+            .uniform => {
+                // A CBV is read in rows of 16 bytes, so its size is the variable's rounded up to a row.
+                res.size = @intCast(types.roundUp(16, e.pool.sizeOf(gl.type)));
+                res.binding = .{ .class = .cbv, .kind = .cbuffer, .space = at.group, .register = at.binding };
+                const rows = try e.out.intern(a, .{ .array = .{ .len = res.size / 16, .elem = try e.out.intern(a, .{ .vector = .{ .len = 4, .elem = e.t_i32 } }) } });
+                res.symbol = try e.structType(try std.fmt.allocPrint(a, "cbuffer.{s}", .{gl.name}), &.{rows});
+                r.* = .{ .type = gl.type, .kind = .{ .buffer = .{ .handle = undefined, .class = .cbv } } };
+                res.slot = &r.kind.buffer.handle;
+            },
+            .storage => {
+                const class: resources.Class = if (gl.access == .read) .srv else .uav;
+                res.binding = .{ .class = class, .kind = .raw_buffer, .space = at.group, .register = at.binding };
+                res.symbol = try e.structType(if (class == .srv) "struct.ByteAddressBuffer" else "struct.RWByteAddressBuffer", &.{e.t_i32});
+                r.* = .{ .type = gl.type, .kind = .{ .buffer = .{ .handle = undefined, .class = class } } };
+                res.slot = &r.kind.buffer.handle;
+                e.raw_buffers = true;
+            },
+            // The handle space: a sampler or a texture.
+            else => {
+                r.* = .{ .type = gl.type, .kind = .{ .handle = undefined } };
+                res.slot = &r.kind.handle;
+                switch (e.pool.get(gl.type)) {
+                    .sampler => {
+                        res.binding = .{ .class = .sampler, .kind = .sampler, .space = at.group, .register = at.binding };
+                        res.symbol = try e.structType("struct.SamplerState", &.{e.t_i32});
+                    },
+                    .texture_sampled => |sampled| {
+                        const t: Texel = .{ .comp = compOf(sampled), .n = 4 };
+                        res.binding = .{ .class = .srv, .kind = .texture2d, .space = at.group, .register = at.binding };
+                        res.elem = t;
+                        const name = try std.fmt.allocPrint(a, "class.Texture2D<{s} >", .{try e.hlslElem(t)});
+                        res.symbol = try e.structType(name, &.{try e.out.intern(a, .{ .vector = .{ .len = 4, .elem = e.compReg(t.comp) } })});
+                    },
+                    // A storage texture.
+                    else => |st| {
+                        const t = texelOf(st.texture_storage.format);
+                        res.binding = .{ .class = .uav, .kind = .texture2d, .space = at.group, .register = at.binding };
+                        res.elem = t;
+                        const elem = try e.hlslElem(t);
+                        const name = try std.fmt.allocPrint(a, "class.RWTexture2D<{s}{s}>", .{ elem, if (t.n == 1) "" else " " });
+                        const member = if (t.n == 1) e.compReg(t.comp) else try e.out.intern(a, .{ .vector = .{ .len = t.n, .elem = e.compReg(t.comp) } });
+                        res.symbol = try e.structType(name, &.{member});
+                    },
+                }
+            },
+        }
+        e.globals[g] = r;
+        try e.res.append(a, res);
+    }
+
+    /// Sorts the resources into `PSV0`'s order (by class, then space and register) and creates each one's handle in the entry
+    /// block, where it dominates every use.
+    fn createHandles(e: *Emitter) Error!void {
+        const rank = struct {
+            fn lessThan(_: void, x: Res, y: Res) bool {
+                const cx = std.mem.indexOfScalar(resources.Class, &resources.psv_order, x.binding.class).?;
+                const cy = std.mem.indexOfScalar(resources.Class, &resources.psv_order, y.binding.class).?;
+                if (cx != cy) return cx < cy;
+                if (x.binding.space != y.binding.space) return x.binding.space < y.binding.space;
+                return x.binding.register < y.binding.register;
+            }
+        };
+        if (e.res.items.len == 0) return;
+        std.mem.sort(Res, e.res.items, {}, rank.lessThan);
+        const handle = try e.handleType();
+        const f = try e.dxop("dx.op.createHandle", handle, &.{ e.t_i32, e.t_i8, e.t_i32, e.t_i32, e.t_bool }, .readonly);
+        for (e.res.items, 0..) |r, i| {
+            const class = r.binding.class;
+            r.slot.* = try e.call(f, 57, &.{ try e.out.constInt(e.a, e.t_i8, @backingInt(class)), try e.i32c(e.rangeId(i)), try e.i32c(r.binding.register), try e.boolc(false) });
+        }
+    }
+
+    /// The range id of sorted resource `i`: its position among its class's.
+    fn rangeId(e: *const Emitter, i: usize) u32 {
+        var n: u32 = 0;
+        for (e.res.items[0..i]) |r| n += @intFromBool(r.binding.class == e.res.items[i].binding.class);
+        return n;
+    }
+
+    /// System constant `c` (`System`), from row 0 of `b0, space8`.
+    fn systemConstant(e: *Emitter, c: u32) Error!Value {
+        if (e.system_row == null) e.system_row = try e.cbufferRow(e.system_handle, try e.i32c(0), false);
+        return e.extract(e.system_row.?, c);
+    }
+
+    /// Member `index` of struct value `agg`.
+    fn extract(e: *Emitter, agg: Value, index: u32) Error!Value {
+        const t = e.out.types.items[e.out.typeOf(e.body, agg)].@"struct".elems[index];
+        return e.add(.{ .extractvalue = .{ .agg = agg, .index = index } }, t);
+    }
+
+    /// The first `n` members of struct value `agg`.
+    fn extractN(e: *Emitter, agg: Value, n: u32) Error![]Value {
+        const out = try e.a.alloc(Value, n);
+        for (out, 0..) |*o, k| o.* = try e.extract(agg, @intCast(k));
+        return out;
+    }
+
+    /// `cbufferLoadLegacy`: row `row` of CBV `handle` as `%dx.types.CBufRet.f32` or `.i32`.
+    fn cbufferRow(e: *Emitter, handle: Value, row: Value, float: bool) Error!Value {
+        const t = if (float) e.t_f32 else e.t_i32;
+        const ret = try e.structType(if (float) "dx.types.CBufRet.f32" else "dx.types.CBufRet.i32", &.{ t, t, t, t });
+        const f = try e.dxop(if (float) "dx.op.cbufferLoadLegacy.f32" else "dx.op.cbufferLoadLegacy.i32", ret, &.{ e.t_i32, try e.handleType(), e.t_i32 }, .readonly);
+        return e.call(f, 59, &.{ handle, row });
+    }
+
+    /// The byte offset `p` reaches in its buffer, from the WGSL layout. With `Options.clamp_buffer_indices`, each dynamic index
+    /// is first clamped into what it indexes.
+    fn bufferOffset(e: *Emitter, p: Ptr) Error!Offset {
+        var o: Offset = .{};
+        var t = p.root.type;
+        for (p.steps, 0..) |s, i| {
+            const stride: u32 = switch (e.pool.get(t)) {
+                .@"struct" => {
+                    o.konst += e.pool.structInfo(t).members[s.index.konst].offset;
+                    t = s.type;
+                    continue;
+                },
+                .array => |r| @intCast(e.pool.stride(r.elem)),
+                .mat => |m| if (m.rows == 2) 8 else 16,
+                // A vector.
+                else => 4,
+            };
+            switch (s.index) {
+                .konst => |k| o.konst += k * stride,
+                .dyn => |d| {
+                    const index = if (e.opts.clamp_buffer_indices) try e.clampIndex(p, i, t, d) else d;
+                    const term = try e.binop(.mul, index, try e.i32c(stride));
+                    o.dyn = if (o.dyn) |prev| try e.binop(.add, prev, term) else term;
+                    o.dyn_align = @min(o.dyn_align, stride & (~stride +% 1));
+                },
+            }
+            t = s.type;
+        }
+        return o;
+    }
+
+    /// Dynamic index `d` of step `i` of `p`, into `t`, clamped to its last element (a runtime-sized array's from `arrayLength`).
+    fn clampIndex(e: *Emitter, p: Ptr, i: usize, t: TypeId, d: Value) Error!Value {
+        const last = switch (e.pool.get(t)) {
+            .array => |r| if (r.count) |n| try e.i32c(n - 1) else try e.binop(.sub, try e.arrayLength(.{ .root = p.root, .type = t, .steps = p.steps[0..i] }), try e.i32c(1)),
+            else => try e.i32c(e.elemCount(t) - 1),
+        };
+        return e.binaryOp(40, d, last);
+    }
+
+    /// The byte offset of each of `t`'s scalars (in `layout`'s order) from `base`.
+    fn scalarOffsets(e: *Emitter, t: TypeId, base: u32, out: *std.ArrayList(u32)) Error!void {
+        switch (e.pool.get(t)) {
+            .vec => |v| for (0..v.n) |k| try out.append(e.a, base + 4 * @as(u32, @intCast(k))),
+            .mat => |m| for (0..m.cols) |c| for (0..m.rows) |r| {
+                try out.append(e.a, base + @as(u32, @intCast(c)) * (if (m.rows == 2) @as(u32, 8) else 16) + 4 * @as(u32, @intCast(r)));
+            },
+            .array => |r| for (0..r.count.?) |k| try e.scalarOffsets(r.elem, base + @as(u32, @intCast(k)) * @as(u32, @intCast(e.pool.stride(r.elem))), out),
+            .@"struct" => for (e.pool.structInfo(t).members) |mb| try e.scalarOffsets(mb.type, base + mb.offset, out),
+            // A scalar.
+            else => try out.append(e.a, base),
+        }
+    }
+
+    /// `o` plus `c` bytes, as an `i32`.
+    fn address(e: *Emitter, o: Offset, c: u32) Error!Value {
+        const d = o.dyn orelse return e.i32c(o.konst + c);
+        if (o.konst + c == 0) return d;
+        return e.binop(.add, d, try e.i32c(o.konst + c));
+    }
+
+    /// Loads `p`'s pointee from CBV `handle` into `out`: a `cbufferLoadLegacy` per row (and per float or integer reading), each
+    /// scalar taken from its column. A dynamic offset that is not a multiple of a row selects the column at run time.
+    fn cbufferLoad(e: *Emitter, p: Ptr, handle: Value, out: []Value) Error!void {
+        const o = try e.bufferOffset(p);
+        var offs: std.ArrayList(u32) = .empty;
+        try e.scalarOffsets(p.type, 0, &offs);
+        const l = try e.layout(p.type);
+        const Row = struct { row: u32, float: bool, ret: Value };
+        var rows: std.ArrayList(Row) = .empty;
+        // The dynamic offset's rows, when it moves by whole rows.
+        const dyn_rows: ?Value = if (o.dyn) |d| (if (o.dyn_align % 16 == 0) try e.binop(.lshr, d, try e.i32c(4)) else null) else null;
+        for (out, offs.items, l.scalars) |*v, off, s| {
+            const float = s == .f32;
+            if (o.dyn == null or dyn_rows != null) {
+                const at = o.konst + off;
+                const ret = for (rows.items) |r| {
+                    if (r.row == at / 16 and r.float == float) break r.ret;
+                } else blk: {
+                    const row = if (dyn_rows) |dr| (if (at / 16 == 0) dr else try e.binop(.add, dr, try e.i32c(at / 16))) else try e.i32c(at / 16);
+                    const ret = try e.cbufferRow(handle, row, float);
+                    try rows.append(e.a, .{ .row = at / 16, .float = float, .ret = ret });
+                    break :blk ret;
+                };
+                v.* = try e.extract(ret, at % 16 / 4);
+                continue;
+            }
+            const byte = try e.address(o, off);
+            const cols = try e.extractN(try e.cbufferRow(handle, try e.binop(.lshr, byte, try e.i32c(4)), float), 4);
+            const col = try e.binop(.@"and", try e.binop(.lshr, byte, try e.i32c(2)), try e.i32c(3));
+            v.* = cols[3];
+            var c: u32 = 3;
+            while (c > 0) {
+                c -= 1;
+                v.* = try e.select(try e.cmp(.icmp_eq, col, try e.i32c(c)), cols[c], v.*);
+            }
+        }
+    }
+
+    /// Reads (`write` null, into `out`) or writes `p`'s pointee in raw buffer `handle`: a `bufferLoad` or `bufferStore` per run
+    /// of up to four adjacent scalars that are all floats or all integers.
+    fn rawAccess(e: *Emitter, p: Ptr, handle: Value, out: []Value, write: ?[]const Value) Error!void {
+        const o = try e.bufferOffset(p);
+        var offs: std.ArrayList(u32) = .empty;
+        try e.scalarOffsets(p.type, 0, &offs);
+        const l = try e.layout(p.type);
+        const t_handle = try e.handleType();
+        var k: usize = 0;
+        while (k < out.len) {
+            const float = l.scalars[k] == .f32;
+            var n: usize = 1;
+            while (k + n < out.len and n < 4 and (l.scalars[k + n] == .f32) == float and offs.items[k + n] == offs.items[k] + 4 * n) n += 1;
+            const t = if (float) e.t_f32 else e.t_i32;
+            const at = try e.address(o, offs.items[k]);
+            const undef = try e.out.undef(e.a, e.t_i32);
+            if (write) |vals| {
+                const f = try e.dxop(if (float) "dx.op.bufferStore.f32" else "dx.op.bufferStore.i32", e.t_void, &.{ e.t_i32, t_handle, e.t_i32, e.t_i32, t, t, t, t, e.t_i8 }, .write);
+                var args: [8]Value = .{ handle, at, undef, undefined, undefined, undefined, undefined, try e.out.constInt(e.a, e.t_i8, (@as(u8, 1) << @intCast(n)) - 1) };
+                for (args[3..7], 0..) |*v, j| v.* = if (j < n) vals[k + j] else try e.out.undef(e.a, t);
+                _ = try e.call(f, 69, &args);
+            } else {
+                const f = try e.dxop(if (float) "dx.op.bufferLoad.f32" else "dx.op.bufferLoad.i32", try e.resRet(float), &.{ e.t_i32, t_handle, e.t_i32, e.t_i32 }, .readonly);
+                const ret = try e.call(f, 68, &.{ handle, at, undef });
+                for (out[k..][0..n], 0..) |*v, j| v.* = try e.extract(ret, @intCast(j));
+            }
+            k += n;
+        }
+    }
+
+    /// `getDimensions` of `handle` at mip level `level` (undef for a buffer).
+    fn getDimensions(e: *Emitter, handle: Value, level: Value) Error!Value {
+        const dims = try e.structType("dx.types.Dimensions", &.{ e.t_i32, e.t_i32, e.t_i32, e.t_i32 });
+        return e.call(try e.dxop("dx.op.getDimensions", dims, &.{ e.t_i32, try e.handleType(), e.t_i32 }, .readonly), 72, &.{ handle, level });
+    }
+
+    /// `arrayLength(p)`: the elements of the runtime-sized array `p` that fit in the view, its byte size less the array's offset
+    /// divided by the stride.
+    fn arrayLength(e: *Emitter, p: Ptr) Error!Value {
+        const o = try e.bufferOffset(p);
+        const size = try e.extract(try e.getDimensions(p.root.kind.buffer.handle, try e.out.undef(e.a, e.t_i32)), 0);
+        const bytes = if (o.konst == 0) size else try e.binop(.sub, size, try e.i32c(o.konst));
+        return e.binop(.udiv, bytes, try e.i32c(@intCast(e.pool.stride(e.pool.get(p.type).array.elem))));
+    }
+
+    /// A texture sample: `sample` at the implicit level, `sampleLevel` at an explicit one, with the constant offset if any.
+    fn sample(e: *Emitter, frame: *const Frame, s: ir.Sample) Error![]const Value {
+        const uv = valsOf(frame, s.coords);
+        var offset: [2]Value = .{ try e.i32c(0), try e.i32c(0) };
+        if (s.offset) |k| {
+            var parts: std.ArrayList(Value) = .empty;
+            try e.constant(e.m.constants[k].type, e.m.constants[k].value, &parts);
+            offset = parts.items[0..2].*;
+        }
+        const fu = try e.out.undef(e.a, e.t_f32);
+        const last = switch (s.level) {
+            .auto => fu,
+            .lod => |x| valsOf(frame, x)[0],
+        };
+        const params = [_]llvm.TypeId{ e.t_i32, try e.handleType(), try e.handleType(), e.t_f32, e.t_f32, e.t_f32, e.t_f32, e.t_i32, e.t_i32, e.t_i32, e.t_f32 };
+        const auto = s.level == .auto;
+        const f = try e.dxop(if (auto) "dx.op.sample.f32" else "dx.op.sampleLevel.f32", try e.resRet(true), &params, .readonly);
+        const ret = try e.call(f, if (auto) 60 else 62, &.{ valsOf(frame, s.texture)[0], valsOf(frame, s.sampler)[0], uv[0], uv[1], fu, fu, offset[0], offset[1], try e.out.undef(e.a, e.t_i32), last });
+        return e.extractN(ret, 4);
+    }
+
+    /// The texel format of a storage texture, or the sample type of a sampled one.
+    fn texelOfType(e: *Emitter, t: TypeId) Texel {
+        return switch (e.pool.get(t)) {
+            .texture_sampled => |sample_t| .{ .comp = compOf(sample_t), .n = 4 },
+            else => |st| texelOf(st.texture_storage.format),
+        };
+    }
+
+    /// `textureLoad`: a sampled texture's texel at a level, or a storage texture's, whose missing channels read as WGSL says
+    /// (0, 0, 1).
+    fn loadTexel(e: *Emitter, frame: *const Frame, texture: InstId, coords: InstId, level: ?InstId) Error![]const Value {
+        const t = e.texelOfType(frame.func.insts[texture].type.?);
+        const float = t.comp == .f32;
+        const xy = valsOf(frame, coords);
+        const iu = try e.out.undef(e.a, e.t_i32);
+        const mip = if (level) |x| valsOf(frame, x)[0] else iu;
+        const f = try e.dxop(if (float) "dx.op.textureLoad.f32" else "dx.op.textureLoad.i32", try e.resRet(float), &.{ e.t_i32, try e.handleType(), e.t_i32, e.t_i32, e.t_i32, e.t_i32, e.t_i32, e.t_i32, e.t_i32 }, .readonly);
+        const ret = try e.call(f, 66, &.{ valsOf(frame, texture)[0], mip, xy[0], xy[1], iu, iu, iu, iu });
+        const out = try e.a.alloc(Value, 4);
+        @memcpy(out[0..t.n], try e.extractN(ret, t.n));
+        for (out[t.n..], t.n..) |*o, k| o.* = if (float) try e.f32c(if (k == 3) 1 else 0) else try e.i32c(if (k == 3) 1 else 0);
+        // A typed UAV load of more than one channel needs the device's `TypedUAVLoadAdditionalFormats`.
+        if (level == null and t.n > 1) e.uav_multi_load = true;
+        return out;
+    }
+
+    /// `textureStore`: all four components, of which the format keeps its channels.
+    fn storeTexel(e: *Emitter, frame: *const Frame, texture: InstId, coords: InstId, value_id: InstId) Error!void {
+        const float = e.texelOfType(frame.func.insts[texture].type.?).comp == .f32;
+        const t = if (float) e.t_f32 else e.t_i32;
+        const xy = valsOf(frame, coords);
+        const v = valsOf(frame, value_id);
+        const f = try e.dxop(if (float) "dx.op.textureStore.f32" else "dx.op.textureStore.i32", e.t_void, &.{ e.t_i32, try e.handleType(), e.t_i32, e.t_i32, e.t_i32, t, t, t, t, e.t_i8 }, .write);
+        _ = try e.call(f, 67, &.{ valsOf(frame, texture)[0], xy[0], xy[1], try e.out.undef(e.a, e.t_i32), v[0], v[1], v[2], v[3], try e.out.constInt(e.a, e.t_i8, 0xf) });
+    }
+
+    /// `textureDimensions`: width and height at a level (level 0 without one).
+    fn dimensions(e: *Emitter, frame: *const Frame, texture: InstId, level: ?InstId) Error![]const Value {
+        const mip = if (level) |x| valsOf(frame, x)[0] else try e.i32c(0);
+        return e.extractN(try e.getDimensions(valsOf(frame, texture)[0], mip), 2);
+    }
+
     // ---- the entry point ----
 
     fn entryPoint(e: *Emitter, target: Target) Error![]const u8 {
@@ -775,13 +1196,32 @@ const Emitter = struct {
                             try e.store(.{ .root = r, .type = gl.type, .steps = &.{} }, initial.items);
                         },
                         .workgroup => e.globals[g] = try e.root(gl.type, gl.name),
-                        else => return error.Unsupported,
+                        else => try e.addResource(g),
                     }
                 },
                 else => {},
             };
         }
         if (e.stage != .compute and e.shared_bytes != 0) return error.Unsupported;
+        switch (target) {
+            .real => |ep| for (ep.inputs) |io| switch (io.kind) {
+                .builtin => |b| switch (b) {
+                    .vertex_index, .instance_index => e.system = .draw,
+                    .num_workgroups => e.system = .dispatch,
+                    else => {},
+                },
+                .location => {},
+            },
+            .every => {},
+        }
+        if (e.system != .none) try e.res.append(a, .{
+            .binding = .{ .class = .cbv, .kind = .cbuffer, .space = resources.system_space, .register = resources.system_register },
+            .name = "wgz.system",
+            .symbol = try e.structType("wgz.system", &.{try e.out.intern(a, .{ .array = .{ .len = if (e.system == .draw) 2 else 3, .elem = e.t_i32 } })}),
+            .size = if (e.system == .draw) 8 else 12,
+            .slot = &e.system_handle,
+        });
+        try e.createHandles();
 
         switch (target) {
             .real => |ep| {
@@ -811,7 +1251,13 @@ const Emitter = struct {
                 };
                 for (e.m.functions, 0..) |f, i| if (!reach[i] and e.cur != null) {
                     const args = try a.alloc(Rep, f.params.len);
-                    for (f.params, args) |p, *arg| arg.* = .{ .vals = try e.zeros(p.type) };
+                    for (f.params, args) |p, *arg| {
+                        switch (e.pool.get(p.type)) {
+                            .sampler, .texture_sampled, .texture_storage => return error.Unsupported,
+                            else => {},
+                        }
+                        arg.* = .{ .vals = try e.zeros(p.type) };
+                    }
                     _ = try e.inline_(@intCast(i), args);
                 };
             },
@@ -835,7 +1281,13 @@ const Emitter = struct {
                     for (out, 0..) |*o, c| o.* = try e.call(f, code, &.{try e.i32c(@intCast(c))});
                 },
                 .local_invocation_index => out[0] = try e.call(try e.dxop("dx.op.flattenedThreadIdInGroup.i32", e.t_i32, &.{e.t_i32}, .readnone), 96, &.{}),
-                .num_workgroups => return error.Unsupported,
+                .num_workgroups => for (out, 0..) |*o, c| {
+                    o.* = try e.systemConstant(@intCast(c));
+                },
+                .vertex_index, .instance_index => {
+                    try e.loadInput(builtinElement(b), out);
+                    out[0] = try e.binop(.add, out[0], try e.systemConstant(if (b == .vertex_index) 0 else 1));
+                },
                 .sample_index => {
                     e.sample_frequency = true;
                     try e.inputs.append(e.a, builtinElement(b));
@@ -846,7 +1298,7 @@ const Emitter = struct {
                     try e.loadInput(builtinElement(b), out);
                     out[0] = try e.cmp(.icmp_ne, out[0], try e.i32c(0));
                 },
-                // position, vertex_index, instance_index.
+                // position.
                 else => try e.loadInput(builtinElement(b), out),
             },
             .location => |loc| {
@@ -983,8 +1435,10 @@ const Emitter = struct {
                 for (out, t, valsOf(frame, s.if_false), 0..) |*o, x, y, k| o.* = try e.select(c[if (c.len == 1) 0 else k], x, y);
                 break :blk .{ .vals = out };
             },
-            // `arrayLength` takes a storage buffer, refused before the walk.
-            .builtin => |b| .{ .vals = try e.builtin(b.fn_, frame.func.insts[b.args[0]].type.?, frame, b.args) },
+            .builtin => |b| if (b.fn_ == .arrayLength)
+                .{ .vals = try e.a.dupe(Value, &.{try e.arrayLength(frame.vals[b.args[0]].ptr)}) }
+            else
+                .{ .vals = try e.builtin(b.fn_, frame.func.insts[b.args[0]].type.?, frame, b.args) },
             .call => |c| blk: {
                 const args = try e.a.alloc(Rep, c.args.len);
                 for (c.args, args) |x, *o| o.* = frame.vals[x];
@@ -1022,7 +1476,13 @@ const Emitter = struct {
                 _ = try e.call(try e.dxop("dx.op.barrier", e.t_void, &.{ e.t_i32, e.t_i32 }, .barrier), 80, &.{try e.i32c(9)});
                 break :blk .none;
             },
-            .sample, .load_texel, .store_texel, .dimensions => return error.Unsupported,
+            .sample => |x| .{ .vals = try e.sample(frame, x) },
+            .load_texel => |x| .{ .vals = try e.loadTexel(frame, x.texture, x.coords, x.level) },
+            .store_texel => |x| blk: {
+                try e.storeTexel(frame, x.texture, x.coords, x.value);
+                break :blk .none;
+            },
+            .dimensions => |x| .{ .vals = try e.dimensions(frame, x.texture, x.level) },
         };
         frame.vals[id] = r;
     }
@@ -1306,7 +1766,7 @@ const Emitter = struct {
                     break :blk try e.binop(.add, keep, try e.binop(.mul, arg(frame, args, 1, k), w));
                 },
                 .step => try e.select(try e.cmp(.fcmp_ole, x, arg(frame, args, 1, k)), try e.f32c(1), try e.f32c(0)),
-                // smoothstep; `arrayLength` never gets here.
+                // smoothstep; `arrayLength` is `inst`'s.
                 else => blk: {
                     // t = saturate((x - low) / (high - low)); t * t * (3 - 2 * t), with x the third argument.
                     const low = x;
@@ -1393,6 +1853,39 @@ const Emitter = struct {
         return try e.mdNode(ids);
     }
 
+    /// `dx.resources`: the four lists of resource records (SRVs, UAVs, CBVs, samplers), null when there are none. A record
+    /// is its range id, an `undef` of the symbol's pointer type, the name, the space, the register, a range of one, then the
+    /// class's fields: a kind and a sample count (SRV); a kind, globally coherent, has a counter and rasterizer ordered (UAV);
+    /// the size in bytes (CBV); the sampler kind, 0 for a plain sampler. A texture's last field names its component type.
+    fn mdResources(e: *Emitter) Error!?u32 {
+        if (e.res.items.len == 0) return null;
+        const a = e.a;
+        var lists: [4]std.ArrayList(?u32) = @splat(.empty);
+        const no = try e.out.md(a, .{ .value = try e.boolc(false) });
+        for (e.res.items, 0..) |r, i| {
+            var fields: std.ArrayList(?u32) = .empty;
+            try fields.appendSlice(a, &.{
+                try e.mdInt(e.t_i32, e.rangeId(i)),
+                try e.out.md(a, .{ .value = try e.out.undef(a, try e.ptrTo(r.symbol, 0)) }),
+                try e.out.md(a, .{ .string = r.name }),
+                try e.mdInt(e.t_i32, r.binding.space),
+                try e.mdInt(e.t_i32, r.binding.register),
+                try e.mdInt(e.t_i32, 1),
+            });
+            const extra: ?u32 = if (r.elem) |t| try e.mdNode(&.{ try e.mdInt(e.t_i32, 0), try e.mdInt(e.t_i32, @backingInt(t.comp)) }) else null;
+            switch (r.binding.class) {
+                .srv => try fields.appendSlice(a, &.{ try e.mdInt(e.t_i32, @backingInt(r.binding.kind)), try e.mdInt(e.t_i32, 0), extra }),
+                .uav => try fields.appendSlice(a, &.{ try e.mdInt(e.t_i32, @backingInt(r.binding.kind)), no, no, no, extra }),
+                .cbv => try fields.appendSlice(a, &.{ try e.mdInt(e.t_i32, r.size), null }),
+                .sampler => try fields.appendSlice(a, &.{ try e.mdInt(e.t_i32, 0), null }),
+            }
+            try lists[@backingInt(r.binding.class)].append(a, try e.mdNode(fields.items));
+        }
+        var nodes: [4]?u32 = undefined;
+        for (&nodes, lists) |*n, l| n.* = if (l.items.len == 0) null else try e.mdNode(l.items);
+        return try e.mdNode(&nodes);
+    }
+
     fn assemble(e: *Emitter, target: Target, name: []const u8) Error![]const u8 {
         const a = e.a;
         const kind: signature.Stage = switch (e.stage) {
@@ -1412,16 +1905,33 @@ const Emitter = struct {
             .compute => "cs",
         };
         try e.out.namedNode(a, "dx.shaderModel", &.{try e.mdNode(&.{ try e.out.md(a, .{ .string = model }), try e.mdInt(e.t_i32, shader_model.major), try e.mdInt(e.t_i32, shader_model.minor) })});
+        const res = try e.mdResources();
+        if (res) |r| try e.out.namedNode(a, "dx.resources", &.{r});
         const ins = try e.mdSignature(e.inputs.items);
         const outs = try e.mdSignature(e.outputs.items);
         const sigs: ?u32 = if (ins == null and outs == null) null else try e.mdNode(&.{ ins, outs, null });
-        const props: ?u32 = if (kind == .compute)
-            try e.mdNode(&.{ try e.mdInt(e.t_i32, 4), try e.mdNode(&.{ try e.mdInt(e.t_i32, size[0]), try e.mdInt(e.t_i32, size[1]), try e.mdInt(e.t_i32, size[2]) }) })
-        else
-            null;
+        // The shader flags (`DXIL::ShaderFlags`) and the `SFI0` features (`ShaderFeatureInfo`) they imply: raw buffers (no
+        // feature), typed UAV loads of more than one channel, UAVs in a vertex shader.
+        var flags: u64 = 0;
+        var features: u64 = 0;
+        if (e.raw_buffers) flags |= 0x10;
+        if (e.uav_multi_load) {
+            flags |= 0x2000;
+            features |= 0x800;
+        }
+        if (kind == .vertex and for (e.res.items) |r| {
+            if (r.binding.class == .uav) break true;
+        } else false) {
+            flags |= 0x10000;
+            features |= 0x4;
+        }
+        var props: std.ArrayList(?u32) = .empty;
+        if (flags != 0) try props.appendSlice(a, &.{ try e.mdInt(e.t_i32, 0), try e.mdInt(try e.out.int(a, 64), flags) });
+        if (kind == .compute) try props.appendSlice(a, &.{ try e.mdInt(e.t_i32, 4), try e.mdNode(&.{ try e.mdInt(e.t_i32, size[0]), try e.mdInt(e.t_i32, size[1]), try e.mdInt(e.t_i32, size[2]) }) });
+        const props_md: ?u32 = if (props.items.len == 0) null else try e.mdNode(props.items);
         _ = try e.out.intern(a, .metadata);
         const main_md = try e.out.md(a, .{ .value = .{ .kind = .function, .index = 0 } });
-        try e.out.namedNode(a, "dx.entryPoints", &.{try e.mdNode(&.{ main_md, try e.out.md(a, .{ .string = name }), sigs, null, props })});
+        try e.out.namedNode(a, "dx.entryPoints", &.{try e.mdNode(&.{ main_md, try e.out.md(a, .{ .string = name }), sigs, res, props_md })});
 
         const code = try llvm.write(a, &e.out);
         const program = try container.writeProgram(a, .{
@@ -1437,6 +1947,8 @@ const Emitter = struct {
         const in_v = signature.vectors(e.inputs.items);
         const out_v = signature.vectors(e.outputs.items);
         const deps = try a.alloc(u32, if (in_v != 0 and out_v != 0) in_v * 4 * signature.maskWords(out_v) else 0);
+        const bindings = try a.alloc(resources.Binding, e.res.items.len);
+        for (bindings, e.res.items) |*b, r| b.* = r.binding;
         @memset(deps, 0);
         const psv = try signature.writePsv(a, .{
             .stage = kind,
@@ -1447,9 +1959,12 @@ const Emitter = struct {
             .shared_bytes = e.shared_bytes,
             .sample_frequency = e.sample_frequency,
             .dependencies = deps,
+            .resources = bindings,
         });
+        var sfi0: [8]u8 = undefined;
+        std.mem.writeInt(u64, &sfi0, features, .little);
         return container.write(a, &.{
-            .{ .code = "SFI0".*, .data = &@as([8]u8, @splat(0)) },
+            .{ .code = "SFI0".*, .data = &sfi0 },
             .{ .code = "ISG1".*, .data = try signature.writeSignature(a, e.inputs.items, false) },
             .{ .code = "OSG1".*, .data = try signature.writeSignature(a, e.outputs.items, true) },
             .{ .code = "PSV0".*, .data = psv },
@@ -1488,6 +2003,16 @@ fn interpOf(i: interface.Interpolation) signature.Interp {
             else => .linear_noperspective,
         },
     };
+}
+
+/// A storage texture format's channels and their scalar type: `r32float` one `f32`, `rg11b10ufloat` three, `rgba8uint` four
+/// `u32`s.
+fn texelOf(format: front.Predeclared) Texel {
+    const name = format.entry().name;
+    const has = std.mem.startsWith;
+    const n: u8 = if (has(u8, name, "rgba") or has(u8, name, "bgra") or has(u8, name, "rgb10a2")) 4 else if (has(u8, name, "rg11b10")) 3 else if (has(u8, name, "rg")) 2 else 1;
+    const comp: signature.CompType = if (std.mem.endsWith(u8, name, "uint")) .u32 else if (std.mem.endsWith(u8, name, "sint")) .i32 else .f32;
+    return .{ .comp = comp, .n = n };
 }
 
 fn compOf(s: TypeId) signature.CompType {
@@ -1536,6 +2061,7 @@ fn mapOperands(op: *llvm.Op, replace: *const std.AutoHashMapUnmanaged(u32, Value
             for (@constCast(x.indices)) |*v| r(replace, v);
         },
         .call => |*x| for (@constCast(x.args)) |*v| r(replace, v),
+        .extractvalue => |*x| r(replace, &x.agg),
         .br => |*t| t.* = blocks[t.*].placed.?,
         .cond_br => |*x| {
             r(replace, &x.cond);

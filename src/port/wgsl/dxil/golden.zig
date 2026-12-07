@@ -4,7 +4,7 @@
 //!
 //! A dump emits with `Options.every_function`, so a case without an entry point shows its code. Each container's `DXIL` part is
 //! decoded (`decode.zig`), must pass `check.zig`, and is listed (`text.zig`) after a line naming its entry point and stage. A
-//! module DXIL X3 has yet to emit says so. DXC's validator judges the same containers in `dxil_val_tests.zig`.
+//! module whose workgroup D3D12 refuses says so. DXC's validator judges the same containers in `dxil_val_tests.zig`.
 const std = @import("std");
 const wgsl = @import("../wgsl.zig");
 const emit = @import("emit.zig");
@@ -25,9 +25,8 @@ pub fn dump(gpa: Allocator, w: *std.Io.Writer, name: []const u8, src: []const u8
     const result = try wgsl.compile(a, .{ .path = name, .text = src });
     const module = result.module orelse return result.render(w, .{ .path = name, .text = src });
     const out = emit.emit(a, &module, .{ .every_function = true }) catch |e| switch (e) {
-        error.Unsupported => return w.writeAll("; not emitted: it reaches a resource, a texture, arrayLength or num_workgroups (DXIL X3)\n"),
         error.WorkgroupTooLarge => return w.writeAll("; not emitted: its workgroup is larger than D3D12 allows\n"),
-        error.OutOfMemory => return error.OutOfMemory,
+        else => |x| return x,
     };
     for (out.entries) |entry| {
         try w.print("; entry {s} ({s})\n", .{ entry.name, @tagName(entry.stage) });

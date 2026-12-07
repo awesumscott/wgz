@@ -132,11 +132,25 @@ const Decoder = struct {
     }
 
     fn types(d: *Decoder, items: []const bitcode.Item) Error!void {
+        // The name a `STRUCT_NAME` record gives the struct after it.
+        var name: ?[]const u8 = null;
         for (items) |item| {
             if (item != .record) return error.Unsupported;
             const r = item.record;
             const t: llvm.Type = switch (r.code) {
                 ids.type_numentry => continue,
+                ids.type_struct_name => {
+                    name = try d.text(r.ops);
+                    continue;
+                },
+                ids.type_struct_named => blk: {
+                    if (r.ops.len < 1 or r.ops[0] != 0) return error.Unsupported;
+                    const elems = try d.a.alloc(TypeId, r.ops.len - 1);
+                    for (elems, r.ops[1..]) |*e, v| e.* = try d.typeId(v);
+                    defer name = null;
+                    break :blk .{ .@"struct" = .{ .name = name orelse return error.Unsupported, .elems = elems } };
+                },
+                ids.type_vector => .{ .vector = .{ .len = @intCast(r.ops[0]), .elem = try d.typeId(r.ops[1]) } },
                 ids.type_void => .void,
                 ids.type_metadata => .metadata,
                 ids.type_float => .float,
@@ -301,6 +315,7 @@ fn remap(a: Allocator, op: *llvm.Op, first: u32, insts: []const u32) Error!void 
             for (copy) |*v| try remapValue(v, first, insts);
             x.args = copy;
         },
+        .extractvalue => |*x| try remapValue(&x.agg, first, insts),
         .cond_br => |*x| try remapValue(&x.cond, first, insts),
         .ret => |*r| if (r.*) |*v| try remapValue(v, first, insts),
         .br, .@"unreachable" => {},
@@ -441,6 +456,16 @@ const FnDecoder = struct {
                 }
                 break :blk .{ .op = .{ .gep = .{ .base = base, .ptr = p.value, .indices = indices.items } }, .type = try f.d.pointerTo(t, m.types.items[p.type].pointer.space) };
             },
+            ids.inst_extractval => blk: {
+                const agg = try f.valueAndType();
+                const index = try f.raw();
+                const elems = switch (m.types.items[agg.type]) {
+                    .@"struct" => |st| st.elems,
+                    else => return error.Unsupported,
+                };
+                if (index >= elems.len) return error.Unsupported;
+                break :blk .{ .op = .{ .extractvalue = .{ .agg = agg.value, .index = @intCast(index) } }, .type = elems[index] };
+            },
             ids.inst_call => blk: {
                 _ = try f.raw();
                 if (try f.raw() != ids.call_explicit_type) return error.Unsupported;
@@ -489,8 +514,16 @@ fn everything(a: Allocator) !llvm.Module {
     const main_ptr = try m.intern(a, .{ .pointer = .{ .pointee = main_t, .space = 0 } });
     const op_t = try m.intern(a, .{ .function = .{ .ret = f32_t, .params = &.{ i32_t, i32_t, i32_t, i8_t, i32_t } } });
     const op_ptr = try m.intern(a, .{ .pointer = .{ .pointee = op_t, .space = 0 } });
+    const i8_ptr = try m.intern(a, .{ .pointer = .{ .pointee = i8_t, .space = 0 } });
+    const handle = try m.intern(a, .{ .@"struct" = .{ .name = "dx.types.Handle", .elems = &.{i8_ptr} } });
+    const vec4 = try m.intern(a, .{ .vector = .{ .len = 4, .elem = f32_t } });
+    const tex = try m.intern(a, .{ .@"struct" = .{ .name = "class.Texture2D<vector<float, 4> >", .elems = &.{vec4} } });
+    const tex_ptr = try m.intern(a, .{ .pointer = .{ .pointee = tex, .space = 0 } });
+    const ch_t = try m.intern(a, .{ .function = .{ .ret = handle, .params = &.{ i32_t, i8_t, i32_t, i32_t, bool_t } } });
+    const ch_ptr = try m.intern(a, .{ .pointer = .{ .pointee = ch_t, .space = 0 } });
     _ = try m.intern(a, .metadata);
     try m.attr_sets.append(a, &.{ .nounwind, .readnone });
+    try m.attr_sets.append(a, &.{ .nounwind, .readonly });
     const c4 = try m.constInt(a, i32_t, 4);
     const c0 = try m.constInt(a, i32_t, 0);
     const c1 = try m.constInt(a, i32_t, 1);
@@ -504,6 +537,9 @@ fn everything(a: Allocator) !llvm.Module {
     try m.globals.append(a, .{ .name = "k", .type = arr, .ptr_type = arr_ptr, .space = 3, .init = agg.index });
     try m.functions.append(a, .{ .name = "main", .type = main_t, .ptr_type = main_ptr });
     try m.functions.append(a, .{ .name = "dx.op.loadInput.f32", .type = op_t, .ptr_type = op_ptr, .attrs = 1 });
+    try m.functions.append(a, .{ .name = "dx.op.createHandle", .type = ch_t, .ptr_type = ch_ptr, .attrs = 2 });
+    const no = try m.constInt(a, bool_t, 0);
+    const tex_undef = try m.undef(a, tex_ptr);
     const body = try a.create(llvm.Body);
     body.* = .{};
     const I = struct {
@@ -516,6 +552,8 @@ fn everything(a: Allocator) !llvm.Module {
     };
     for (0..3) |_| try body.blocks.append(a, .{});
     const x = try I.add(body, a, 0, .{ .op = .{ .call = .{ .callee = 1, .args = try a.dupe(Value, &.{ c4, c0, c0, b0, u }) } }, .type = f32_t });
+    const h = try I.add(body, a, 0, .{ .op = .{ .call = .{ .callee = 2, .args = try a.dupe(Value, &.{ c4, b0, c0, c1, no }) } }, .type = handle });
+    _ = try I.add(body, a, 0, .{ .op = .{ .extractvalue = .{ .agg = h, .index = 0 } }, .type = i8_ptr });
     const y = try I.add(body, a, 0, .{ .op = .{ .binop = .{ .code = .add, .lhs = x, .rhs = half } }, .type = f32_t });
     const k = try I.add(body, a, 0, .{ .op = .{ .cast = .{ .code = .fptosi, .value = y } }, .type = i32_t });
     const lt = try I.add(body, a, 0, .{ .op = .{ .cmp = .{ .pred = .icmp_slt, .lhs = k, .rhs = neg } }, .type = bool_t });
@@ -537,7 +575,7 @@ fn everything(a: Allocator) !llvm.Module {
     const s0 = try m.md(a, .{ .string = "cs" });
     const v0 = try m.md(a, .{ .value = c1 });
     const fv = try m.md(a, .{ .value = .{ .kind = .function, .index = 0 } });
-    const n0 = try m.md(a, .{ .node = &.{ fv, s0, null, v0 } });
+    const n0 = try m.md(a, .{ .node = &.{ fv, s0, try m.md(a, .{ .value = tex_undef }), v0 } });
     try m.namedNode(a, "dx.entryPoints", &.{n0});
     return m;
 }
@@ -555,14 +593,21 @@ test "a written module decodes to the same module, forward phi operands and ever
     for ([_][]const u8{
         "@w = external addrspace(3) global [4 x i32], align 4",
         "@k = addrspace(3) global [4 x i32] [i32 0, i32 1, i32 4, i32 -7], align 4",
+        "%dx.types.Handle = type { i8* }",
+        "%\"class.Texture2D<vector<float, 4> >\" = type { <4 x float> }",
         "%0 = call float @dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 0, i32 undef)",
-        "fptosi float %1 to i32",
-        "icmp slt i32 %2, -7",
-        "phi i32 [ 0, bb0 ], [ %9, bb1 ]",
+        "%1 = call %dx.types.Handle @dx.op.createHandle(i32 4, i8 0, i32 0, i32 1, i1 false)",
+        "%2 = extractvalue %dx.types.Handle %1, 0",
+        "fptosi float %3 to i32",
+        "icmp slt i32 %4, -7",
+        "phi i32 [ 0, bb0 ], [ %11, bb1 ]",
+        "declare %dx.types.Handle @dx.op.createHandle(i32, i8, i32, i32, i1) #1",
+        "attributes #1 = { nounwind readonly }",
+        "%\"class.Texture2D<vector<float, 4> >\"* undef",
         "declare float @dx.op.loadInput.f32(i32, i32, i32, i8, i32) #0",
         "attributes #0 = { nounwind readnone }",
-        "!3 = !{!2, !0, null, !1}",
-        "!dx.entryPoints = !{!3}",
+        "!4 = !{!2, !0, !3, !1}",
+        "!dx.entryPoints = !{!4}",
     }) |line| {
         if (std.mem.indexOf(u8, want, line) == null) {
             std.debug.print("{s}\nhas no {s}\n", .{ want, line });
@@ -599,6 +644,12 @@ test "records and blocks the writer never writes are refused" {
         &.{ types, blk(ids.constants_block, &.{ rec(ids.cst_settype, &.{2}), rec(ids.cst_integer, &.{2}) }), blk(ids.value_symtab_block, &.{rec(ids.vst_entry, &.{ 0, 'x' })}) },
         &.{blk(ids.value_symtab_block, &.{rec(ids.vst_entry, &.{ 5, 'x' })})},
         &.{ types, main_fn, blk(ids.function_block, &.{ rec(ids.inst_declareblocks, &.{1}), rec(99, &.{}) }) },
+        // A struct without a name, and a packed one.
+        &.{blk(ids.type_block, &.{ rec(ids.type_numentry, &.{2}), rec(ids.type_integer, &.{32}), rec(ids.type_struct_named, &.{ 0, 0 }) })},
+        &.{blk(ids.type_block, &.{ rec(ids.type_numentry, &.{2}), rec(ids.type_integer, &.{32}), rec(ids.type_struct_name, &.{'s'}), rec(ids.type_struct_named, &.{ 1, 0 }) })},
+        // An extractvalue of an integer, and one past the end of a struct of one member.
+        &.{ types, blk(ids.constants_block, &.{ rec(ids.cst_settype, &.{2}), rec(ids.cst_integer, &.{2}) }), main_fn, blk(ids.function_block, &.{ rec(ids.inst_declareblocks, &.{1}), rec(ids.inst_extractval, &.{ 1, 0 }) }) },
+        &.{ blk(ids.type_block, &.{ rec(ids.type_numentry, &.{4}), rec(ids.type_void, &.{}), rec(ids.type_function, &.{ 0, 0 }), rec(ids.type_integer, &.{32}), rec(ids.type_struct_name, &.{'s'}), rec(ids.type_struct_named, &.{ 0, 2 }) }), blk(ids.constants_block, &.{ rec(ids.cst_settype, &.{3}), rec(ids.cst_undef, &.{}) }), main_fn, blk(ids.function_block, &.{ rec(ids.inst_declareblocks, &.{1}), rec(ids.inst_extractval, &.{ 1, 1 }) }) },
     }) |items| {
         const bytes = try bitcode.write(a, &.{blk(ids.module_block, items)});
         try testing.expectError(error.Unsupported, decode(a, bytes));

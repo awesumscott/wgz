@@ -1,43 +1,55 @@
 ; entry vs (vertex)
+%wgz.system = type { [2 x i32] }
+%dx.types.Handle = type { i8* }
+%dx.types.CBufRet.i32 = type { i32, i32, i32, i32 }
+
 define void @vs() {
 bb0:
-  %0 = call float @dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 0, i32 undef)
-  %1 = call float @dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 1, i32 undef)
-  %2 = call float @dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 2, i32 undef)
-  %3 = call float @dx.op.loadInput.f32(i32 4, i32 1, i32 0, i8 0, i32 undef)
-  %4 = call float @dx.op.loadInput.f32(i32 4, i32 1, i32 0, i8 1, i32 undef)
-  %5 = call i32 @dx.op.loadInput.i32(i32 4, i32 2, i32 0, i8 0, i32 undef)
-  %6 = call float @dx.op.loadInput.f32(i32 4, i32 3, i32 0, i8 0, i32 undef)
-  %7 = call float @dx.op.loadInput.f32(i32 4, i32 3, i32 0, i8 1, i32 undef)
-  %8 = call float @dx.op.loadInput.f32(i32 4, i32 3, i32 0, i8 2, i32 undef)
-  %9 = call float @dx.op.loadInput.f32(i32 4, i32 3, i32 0, i8 3, i32 undef)
-  %10 = fadd float %0, %6
-  %11 = fadd float %1, %7
-  %12 = fadd float %2, %8
-  %13 = fadd float 1, %9
-  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 0, float %10)
-  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 1, float %11)
-  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 2, float %12)
-  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 3, float %13)
-  call void @dx.op.storeOutput.f32(i32 5, i32 1, i32 0, i8 0, float %3)
-  call void @dx.op.storeOutput.f32(i32 5, i32 1, i32 0, i8 1, float %4)
-  call void @dx.op.storeOutput.i32(i32 5, i32 2, i32 0, i8 0, i32 %5)
+  %0 = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 2, i32 0, i32 0, i1 false)
+  %1 = call float @dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 0, i32 undef)
+  %2 = call float @dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 1, i32 undef)
+  %3 = call float @dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 2, i32 undef)
+  %4 = call float @dx.op.loadInput.f32(i32 4, i32 1, i32 0, i8 0, i32 undef)
+  %5 = call float @dx.op.loadInput.f32(i32 4, i32 1, i32 0, i8 1, i32 undef)
+  %6 = call i32 @dx.op.loadInput.i32(i32 4, i32 2, i32 0, i8 0, i32 undef)
+  %7 = call %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32 59, %dx.types.Handle %0, i32 0)
+  %8 = extractvalue %dx.types.CBufRet.i32 %7, 0
+  %9 = add i32 %6, %8
+  %10 = call float @dx.op.loadInput.f32(i32 4, i32 3, i32 0, i8 0, i32 undef)
+  %11 = call float @dx.op.loadInput.f32(i32 4, i32 3, i32 0, i8 1, i32 undef)
+  %12 = call float @dx.op.loadInput.f32(i32 4, i32 3, i32 0, i8 2, i32 undef)
+  %13 = call float @dx.op.loadInput.f32(i32 4, i32 3, i32 0, i8 3, i32 undef)
+  %14 = fadd float %1, %10
+  %15 = fadd float %2, %11
+  %16 = fadd float %3, %12
+  %17 = fadd float 1, %13
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 0, float %14)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 1, float %15)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 2, float %16)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 3, float %17)
+  call void @dx.op.storeOutput.f32(i32 5, i32 1, i32 0, i8 0, float %4)
+  call void @dx.op.storeOutput.f32(i32 5, i32 1, i32 0, i8 1, float %5)
+  call void @dx.op.storeOutput.i32(i32 5, i32 2, i32 0, i8 0, i32 %9)
   call void @dx.op.storeOutput.f32(i32 5, i32 3, i32 0, i8 0, float 1)
   ret void
 }
 
-declare float @dx.op.loadInput.f32(i32, i32, i32, i8, i32) #0
-declare i32 @dx.op.loadInput.i32(i32, i32, i32, i8, i32) #0
-declare void @dx.op.storeOutput.f32(i32, i32, i32, i8, float) #1
-declare void @dx.op.storeOutput.i32(i32, i32, i32, i8, i32) #1
+declare %dx.types.Handle @dx.op.createHandle(i32, i8, i32, i32, i1) #0
+declare float @dx.op.loadInput.f32(i32, i32, i32, i8, i32) #1
+declare i32 @dx.op.loadInput.i32(i32, i32, i32, i8, i32) #1
+declare %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32, %dx.types.Handle, i32) #0
+declare void @dx.op.storeOutput.f32(i32, i32, i32, i8, float) #2
+declare void @dx.op.storeOutput.i32(i32, i32, i32, i8, i32) #2
 
-attributes #0 = { nounwind readnone }
-attributes #1 = { nounwind }
+attributes #0 = { nounwind readonly }
+attributes #1 = { nounwind readnone }
+attributes #2 = { nounwind }
 
 !dx.version = !{!2}
 !dx.valver = !{!4}
 !dx.shaderModel = !{!7}
-!dx.entryPoints = !{!41}
+!dx.resources = !{!14}
+!dx.entryPoints = !{!48}
 !0 = i32 1
 !1 = i32 0
 !2 = !{!0, !1}
@@ -46,40 +58,47 @@ attributes #1 = { nounwind }
 !5 = !"vs"
 !6 = i32 6
 !7 = !{!5, !6, !1}
-!8 = i32 3
-!9 = i32 7
-!10 = !{!8, !9}
-!11 = !"LOC"
-!12 = i8 9
-!13 = i8 0
-!14 = !{!1}
-!15 = i8 3
-!16 = !{!1, !11, !12, !13, !14, !13, !0, !15, !1, !13, !10}
-!17 = !{!8, !8}
-!18 = !{!0}
-!19 = i8 2
-!20 = !{!0, !11, !12, !13, !18, !13, !0, !19, !0, !13, !17}
-!21 = !{!8, !0}
-!22 = i32 2
-!23 = !"SV_VertexID"
-!24 = i8 5
-!25 = i8 1
-!26 = !{!22, !23, !24, !25, !14, !13, !0, !25, !22, !13, !21}
-!27 = i32 15
-!28 = !{!8, !27}
-!29 = !{!22}
-!30 = i8 4
-!31 = !{!8, !11, !12, !13, !29, !13, !0, !30, !8, !13, !28}
-!32 = !{!16, !20, !26, !31}
-!33 = !"SV_Position"
-!34 = !{!1, !33, !12, !15, !14, !30, !0, !30, !1, !13, !28}
-!35 = !{!0, !11, !12, !13, !14, !19, !0, !19, !0, !13, !17}
-!36 = !{!22, !11, !24, !13, !18, !25, !0, !25, !22, !13, !21}
-!37 = !{!8, !11, !12, !13, !29, !24, !0, !25, !8, !13, !21}
-!38 = !{!34, !35, !36, !37}
-!39 = !{!32, !38, null}
-!40 = void ()* @vs
-!41 = !{!40, !5, !39, null, null}
+!8 = i1 false
+!9 = %wgz.system* undef
+!10 = !"wgz.system"
+!11 = i32 8
+!12 = !{!1, !9, !10, !11, !1, !0, !11, null}
+!13 = !{!12}
+!14 = !{null, null, !13, null}
+!15 = i32 3
+!16 = i32 7
+!17 = !{!15, !16}
+!18 = !"LOC"
+!19 = i8 9
+!20 = i8 0
+!21 = !{!1}
+!22 = i8 3
+!23 = !{!1, !18, !19, !20, !21, !20, !0, !22, !1, !20, !17}
+!24 = !{!15, !15}
+!25 = !{!0}
+!26 = i8 2
+!27 = !{!0, !18, !19, !20, !25, !20, !0, !26, !0, !20, !24}
+!28 = !{!15, !0}
+!29 = i32 2
+!30 = !"SV_VertexID"
+!31 = i8 5
+!32 = i8 1
+!33 = !{!29, !30, !31, !32, !21, !20, !0, !32, !29, !20, !28}
+!34 = i32 15
+!35 = !{!15, !34}
+!36 = !{!29}
+!37 = i8 4
+!38 = !{!15, !18, !19, !20, !36, !20, !0, !37, !15, !20, !35}
+!39 = !{!23, !27, !33, !38}
+!40 = !"SV_Position"
+!41 = !{!1, !40, !19, !22, !21, !37, !0, !37, !1, !20, !35}
+!42 = !{!0, !18, !19, !20, !21, !26, !0, !26, !0, !20, !24}
+!43 = !{!29, !18, !31, !20, !25, !32, !0, !32, !29, !20, !28}
+!44 = !{!15, !18, !19, !20, !36, !31, !0, !32, !15, !20, !28}
+!45 = !{!41, !42, !43, !44}
+!46 = !{!39, !45, null}
+!47 = void ()* @vs
+!48 = !{!47, !5, !46, !14, null}
 ; entry fs (fragment)
 define void @fs() {
 bb0:

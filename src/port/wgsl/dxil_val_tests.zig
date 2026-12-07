@@ -91,7 +91,7 @@ var listed: usize = 0;
 
 /// Compiles and emits `text` and validates every container, printing the validator's message and the module's listing for an
 /// invalid one. Returns the number of containers.
-fn validateWgsl(label: []const u8, text: []const u8) !usize {
+fn validateWgsl(label: []const u8, text: []const u8, opts: dxil.Options) !usize {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -100,7 +100,7 @@ fn validateWgsl(label: []const u8, text: []const u8) !usize {
         std.debug.print("{s}: {s}\n", .{ label, result.diagnostics[0].message });
         return error.TestUnexpectedResult;
     };
-    const out = try dxil.emit(a, &module, .{ .every_function = true });
+    const out = try dxil.emit(a, &module, opts);
     for (out.entries) |entry| {
         const v = try dxc.validate(a, entry.bytes, 0);
         if (!v.ok()) {
@@ -119,16 +119,15 @@ fn validateWgsl(label: []const u8, text: []const u8) !usize {
 const Tally = struct {
     /// Modules whose every container the validator accepts.
     valid: usize = 0,
-    /// Modules that reach a resource, a texture, `arrayLength` or `num_workgroups`: DXIL X3's.
-    unsupported: usize = 0,
     /// Compute shaders with a workgroup larger than D3D12 allows.
     too_large: usize = 0,
     no_ir: usize = 0,
     invalid: usize = 0,
 };
 
-/// Compiles, emits and validates `text` like `validateWgsl`, counting the outcome in `tally`.
-fn tallyText(tally: *Tally, label: []const u8, text: []const u8) !void {
+/// Compiles, emits and validates `text` like `validateWgsl` (every function of a module without entry points), counting the
+/// outcome in `tally`.
+fn tallyText(tally: *Tally, label: []const u8, text: []const u8, clamp: bool) !void {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const result = try wgsl.compile(arena.allocator(), .{ .path = label, .text = text });
@@ -136,11 +135,7 @@ fn tallyText(tally: *Tally, label: []const u8, text: []const u8) !void {
         tally.no_ir += 1;
         return;
     }
-    _ = validateWgsl(label, text) catch |e| switch (e) {
-        error.Unsupported => {
-            tally.unsupported += 1;
-            return;
-        },
+    _ = validateWgsl(label, text, .{ .every_function = true, .clamp_buffer_indices = clamp }) catch |e| switch (e) {
         error.WorkgroupTooLarge => {
             tally.too_large += 1;
             return;
@@ -154,28 +149,75 @@ fn tallyText(tally: *Tally, label: []const u8, text: []const u8) !void {
     tally.valid += 1;
 }
 
-test "DXC's validator accepts the DXIL of every accept case and corpus file without resources" {
+/// Validates every accept case and corpus file, buffer indices clamped or not.
+fn validateCases(clamp: bool) !void {
     try ready();
     var tally: Tally = .{};
     for (cases.all) |case| {
         const h = try wgsl.case.parseHeader(case.text);
         if (!case.live or h.expect != .accept) continue;
         var buf: [256]u8 = undefined;
-        try tallyText(&tally, try std.fmt.bufPrint(&buf, "{s}/{s}", .{ case.phase, case.name }), case.text);
+        try tallyText(&tally, try std.fmt.bufPrint(&buf, "{s}/{s}", .{ case.phase, case.name }), case.text, clamp);
     }
-    for (cases.corpus) |case| try tallyText(&tally, case.name, case.text);
-    std.debug.print("dxil-val, cases: {d} valid, {d} with resources (X3), {d} with a workgroup beyond D3D12's limits, {d} without IR, {d} invalid\n", .{ tally.valid, tally.unsupported, tally.too_large, tally.no_ir, tally.invalid });
+    for (cases.corpus) |case| try tallyText(&tally, case.name, case.text, clamp);
+    std.debug.print("dxil-val, cases{s}: {d} valid, {d} with a workgroup beyond D3D12's limits, {d} without IR, {d} invalid\n", .{ if (clamp) " (clamped)" else "", tally.valid, tally.too_large, tally.no_ir, tally.invalid });
     try std.testing.expectEqual(@as(usize, 0), tally.invalid);
-    try std.testing.expect(tally.valid > 0);
+    try std.testing.expect(tally.valid > 150);
 }
 
-test "DXC's validator accepts the DXIL of every shader of wgz's set without resources" {
+test "DXC's validator accepts the DXIL of every accept case and corpus file" {
+    try validateCases(false);
+}
+
+test "DXC's validator accepts the DXIL of every accept case and corpus file with buffer indices clamped" {
+    try validateCases(true);
+}
+
+test "DXC's validator accepts the DXIL of every shader of wgz's set" {
     try ready();
     var tally: Tally = .{};
-    for (texts.all) |t| try tallyText(&tally, t.name, t.text);
-    std.debug.print("dxil-val, wgz's shaders: {d} valid, {d} with resources (X3)\n", .{ tally.valid, tally.unsupported });
-    try std.testing.expectEqual(@as(usize, 0), tally.invalid);
-    try std.testing.expectEqual(texts.all.len, tally.valid + tally.unsupported);
+    for (texts.all) |t| try tallyText(&tally, t.name, t.text, false);
+    std.debug.print("dxil-val, wgz's shaders: {d} valid\n", .{tally.valid});
+    try std.testing.expectEqual(texts.all.len, tally.valid);
+}
+
+test "DXC's validator accepts the resource shapes and shader flags the cases do not reach" {
+    try ready();
+    for ([_][]const u8{
+        // A typed UAV load of four channels, beside a raw buffer.
+        \\@group(0) @binding(0) var r: texture_storage_2d<rgba8unorm, read>;
+        \\@group(0) @binding(1) var<storage, read_write> o: vec4f;
+        \\@compute @workgroup_size(1) fn main() { o = textureLoad(r, vec2i(0)); }
+        ,
+        // A UAV in a vertex shader.
+        \\@group(0) @binding(0) var r: texture_storage_2d<r32float, read>;
+        \\@vertex fn vs() -> @builtin(position) vec4f { return textureLoad(r, vec2i(0)); }
+        ,
+        // A two-channel storage texture, an integer sampled texture, a texture through a parameter.
+        \\@group(0) @binding(0) var t: texture_2d<i32>;
+        \\@group(0) @binding(1) var f: texture_2d<f32>;
+        \\@group(0) @binding(2) var s: sampler;
+        \\@group(1) @binding(0) var w: texture_storage_2d<rg32float, write>;
+        \\fn pick(x: texture_2d<f32>, y: sampler, uv: vec2f) -> vec4f { return textureSampleLevel(x, y, uv, 1.5); }
+        \\@compute @workgroup_size(1) fn main(@builtin(local_invocation_id) id: vec3u) {
+        \\    let v = textureLoad(t, id.xy, 2);
+        \\    textureStore(w, id.xy, vec4f(f32(v.y)) + pick(f, s, vec2f(0.5)) + vec4f(vec2f(textureDimensions(w)), 0.0, 0.0));
+        \\}
+        ,
+        // Uniform rows read as floats and integers, a column picked at run time, storage runs of each kind.
+        \\struct U { scale: f32, n: u32, offset: vec2f, rows: array<vec4f, 3>, m: mat4x2f }
+        \\@group(2) @binding(5) var<uniform> u: U;
+        \\struct S { a: vec3f, n: u32, m: mat2x3f, tail: array<vec2i> }
+        \\@group(1) @binding(3) var<storage, read_write> s: S;
+        \\@fragment fn fs(@location(0) @interpolate(flat) i: u32) -> @location(0) vec4f {
+        \\    s.m = mat2x3f(s.a, vec3f(u.m[i].y));
+        \\    s.tail[i] = vec2i(i32(s.n), i32(arrayLength(&s.tail)));
+        \\    return vec4f(u.offset * u.scale, f32(u.n), 0.0) + u.rows[i];
+        \\}
+    }) |src| {
+        _ = try validateWgsl("resources", src, .{});
+        _ = try validateWgsl("resources, clamped", src, .{ .clamp_buffer_indices = true });
+    }
 }
 
 test "open fails on a missing library and on one without DxcCreateInstance; a bad flag fails the call" {

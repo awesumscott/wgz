@@ -23,6 +23,12 @@ fn typeName(w: *Writer, m: *const llvm.Module, t: llvm.TypeId) Writer.Error!void
             try typeName(w, m, r.elem);
             try w.writeAll("]");
         },
+        .vector => |r| {
+            try w.print("<{d} x ", .{r.len});
+            try typeName(w, m, r.elem);
+            try w.writeAll(">");
+        },
+        .@"struct" => |st| try structName(w, st.name),
         .function => |f| {
             try typeName(w, m, f.ret);
             try w.writeAll(" (");
@@ -33,6 +39,14 @@ fn typeName(w: *Writer, m: *const llvm.Module, t: llvm.TypeId) Writer.Error!void
             try w.writeAll(")");
         },
     }
+}
+
+/// `%name`, quoted when it has characters LLVM's assembly would not leave bare.
+fn structName(w: *Writer, name: []const u8) Writer.Error!void {
+    const bare = for (name) |c| {
+        if (!std.ascii.isAlphanumeric(c) and c != '.' and c != '_') break false;
+    } else true;
+    if (bare) try w.print("%{s}", .{name}) else try w.print("%\"{s}\"", .{name});
 }
 
 const Fn = struct {
@@ -157,6 +171,11 @@ const Fn = struct {
                     try f.typed(w, idx);
                 }
             },
+            .extractvalue => |x| {
+                try w.writeAll("extractvalue ");
+                try f.typed(w, x.agg);
+                try w.print(", {d}", .{x.index});
+            },
             .call => |x| {
                 const callee = f.m.functions.items[x.callee];
                 try w.writeAll("call ");
@@ -207,6 +226,18 @@ fn header(w: *Writer, m: *const llvm.Module, f: llvm.Function, word: []const u8)
 /// Writes the listing of `m`.
 pub fn print(gpa: std.mem.Allocator, w: *Writer, m: *const llvm.Module) (Writer.Error || std.mem.Allocator.Error)!void {
     const none: Fn = .{ .m = m, .body = null, .numbers = &.{} };
+    var structs = false;
+    for (m.types.items) |t| if (t == .@"struct") {
+        try structName(w, t.@"struct".name);
+        try w.writeAll(" = type { ");
+        for (t.@"struct".elems, 0..) |e, i| {
+            if (i != 0) try w.writeAll(", ");
+            try typeName(w, m, e);
+        }
+        try w.writeAll(" }\n");
+        structs = true;
+    };
+    if (structs) try w.writeByte('\n');
     for (m.globals.items) |g| {
         try w.print("@{s} = ", .{g.name});
         if (g.init == null) try w.writeAll("external ");

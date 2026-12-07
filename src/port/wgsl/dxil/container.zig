@@ -317,6 +317,7 @@ pub const dxc_fixtures = [_]struct { name: []const u8, bytes: []const u8 }{
     .{ .name = "vertex_io", .bytes = @embedFile("fixtures/vertex_io.dxil") },
     .{ .name = "pixel_io", .bytes = @embedFile("fixtures/pixel_io.dxil") },
     .{ .name = "compute_shared", .bytes = @embedFile("fixtures/compute_shared.dxil") },
+    .{ .name = "pixel_resources", .bytes = @embedFile("fixtures/pixel_resources.dxil") },
 };
 
 test "the hash of every DXC-built container from offset 20 is the digest DXC wrote" {
