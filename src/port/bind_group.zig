@@ -7,10 +7,11 @@
 //! the groups they record. Empty pools stay until the device is destroyed.
 //!
 //! A group binds buffers, samplers and texture views (sampled and storage). Its descriptors are written when it is made, so a
-//! sampled view's layout is the one its texture samples in (`texture.sampledLayout`) and a storage view's is `GENERAL`.
+//! sampled view's layout is the one its texture samples in (`vulkan/texture.zig`, `sampledLayout`) and a storage view's is `GENERAL`.
 const std = @import("std");
 const c = @import("c");
 const vk = @import("vk.zig");
+const vk_texture = @import("vulkan/texture.zig");
 const object = @import("object.zig");
 const events = @import("events.zig");
 const errors = @import("errors.zig");
@@ -93,7 +94,7 @@ pub const Pools = struct {
 
     /// Destroys every pool, and with them the sets still in them.
     pub fn deinit(self: *Pools, dev: *Device) void {
-        for (self.list.items) |p| dev.fns.vkDestroyDescriptorPool.?(dev.handle, p.handle, null);
+        for (self.list.items) |p| dev.hal.vulkan.fns.vkDestroyDescriptorPool.?(dev.hal.vulkan.handle, p.handle, null);
         self.list.deinit(dev.gpa());
     }
 };
@@ -117,7 +118,7 @@ fn addPoolLocked(dev: *Device, need: Counts) vk.Error!usize {
         .pPoolSizes = &sizes,
     };
     var handle: vc.VkDescriptorPool = null;
-    try vk.call(dev.fns.vkCreateDescriptorPool, .{ dev.handle, &info, null, &handle });
+    try vk.call(dev.hal.vulkan.fns.vkCreateDescriptorPool, .{ dev.hal.vulkan.handle, &info, null, &handle });
     pools.list.appendAssumeCapacity(.{ .handle = handle, .sets = g.sets, .left = g.counts });
     return pools.list.items.len - 1;
 }
@@ -137,7 +138,7 @@ pub fn allocateSetLocked(dev: *Device, l: *const BindGroupLayout) vk.Error!Alloc
             .pSetLayouts = &l.handle,
         };
         var set: vc.VkDescriptorSet = null;
-        vk.call(dev.fns.vkAllocateDescriptorSets, .{ dev.handle, &info, &set }) catch |e| {
+        vk.call(dev.hal.vulkan.fns.vkAllocateDescriptorSets, .{ dev.hal.vulkan.handle, &info, &set }) catch |e| {
             // A new pool that refuses its first set will refuse it again: that is a failure, not a pool to pass over.
             if (e != error.PoolFull or found == null) return e;
             dev.pools.list.items[index].refused = true;
@@ -150,7 +151,7 @@ pub fn allocateSetLocked(dev: *Device, l: *const BindGroupLayout) vk.Error!Alloc
 
 /// Returns a set to its pool. Caller holds the device mutex, and nothing uses the set any more.
 pub fn freeSetLocked(dev: *Device, a: Allocated, need: Counts) void {
-    _ = dev.fns.vkFreeDescriptorSets.?(dev.handle, dev.pools.list.items[a.pool].handle, 1, &a.set);
+    _ = dev.hal.vulkan.fns.vkFreeDescriptorSets.?(dev.hal.vulkan.handle, dev.pools.list.items[a.pool].handle, 1, &a.set);
     dev.pools.give(a.pool, need);
 }
 
@@ -555,22 +556,22 @@ pub const BindGroup = struct {
                     };
                     switch (b.res) {
                         .buffer => |x| {
-                            buffer_info.* = .{ .buffer = x.buffer.vk_buffer, .offset = x.offset, .range = x.size };
+                            buffer_info.* = .{ .buffer = if (x.buffer.hal) |h| h.vulkan.buffer else null, .offset = x.offset, .range = x.size };
                             w.pBufferInfo = buffer_info;
                         },
                         .texture => |x| {
                             // A storage image is always in `GENERAL`; a sampled one in the layout its texture samples in.
-                            const layout: vc.VkImageLayout = if (x.storage) vc.VK_IMAGE_LAYOUT_GENERAL else texture_mod.sampledLayout(x.view.texture.info.usage);
-                            image_info.* = .{ .sampler = null, .imageView = x.view.handle, .imageLayout = layout };
+                            const layout: vc.VkImageLayout = if (x.storage) vc.VK_IMAGE_LAYOUT_GENERAL else vk_texture.sampledLayout(x.view.texture.info.usage);
+                            image_info.* = .{ .sampler = null, .imageView = if (x.view.hal) |h| h.vulkan.handle else null, .imageLayout = layout };
                             w.pImageInfo = image_info;
                         },
                         .sampler => |x| {
-                            image_info.* = .{ .sampler = x.handle, .imageView = null, .imageLayout = vc.VK_IMAGE_LAYOUT_UNDEFINED };
+                            image_info.* = .{ .sampler = if (x.hal) |h| h.vulkan.handle else null, .imageView = null, .imageLayout = vc.VK_IMAGE_LAYOUT_UNDEFINED };
                             w.pImageInfo = image_info;
                         },
                     }
                 }
-                dev.fns.vkUpdateDescriptorSets.?(dev.handle, @intCast(writes.len), writes.ptr, 0, null);
+                dev.hal.vulkan.fns.vkUpdateDescriptorSets.?(dev.hal.vulkan.handle, @intCast(writes.len), writes.ptr, 0, null);
             } else |_| {}
         }
         dev.mutex.unlock();

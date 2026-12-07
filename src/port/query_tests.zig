@@ -6,6 +6,7 @@ const c = @import("c");
 const vk = @import("vk.zig");
 const errors = @import("errors.zig");
 const adapter_mod = @import("adapter.zig");
+const vk_adapter = @import("vulkan/adapter.zig");
 const fake = @import("fake_vk.zig");
 const dt = @import("driver_tests.zig");
 const bt = @import("buffer_tests.zig");
@@ -82,19 +83,19 @@ fn value(index: usize, n: usize) u64 {
 // ---------------------------------------------------------------- features
 
 test "timestamp_query is reported when the device writes timestamps from every queue, its family has valid bits and the period is above 0" {
-    var d: adapter_mod.Description = .{};
-    try t.expect(!adapter_mod.featuresFor(&d).contains(.timestamp_query)); // typical limits write none
+    var d: vk_adapter.Description = .{};
+    try t.expect(!vk_adapter.featuresFor(&d).contains(.timestamp_query)); // typical limits write none
     d.limits.timestampComputeAndGraphics = 1;
     d.limits.timestampPeriod = 52.083;
-    try t.expect(adapter_mod.featuresFor(&d).contains(.timestamp_query));
+    try t.expect(vk_adapter.featuresFor(&d).contains(.timestamp_query));
     d.timestamp_valid_bits = 0;
-    try t.expect(!adapter_mod.featuresFor(&d).contains(.timestamp_query));
+    try t.expect(!vk_adapter.featuresFor(&d).contains(.timestamp_query));
     d.timestamp_valid_bits = 36;
     d.limits.timestampPeriod = 0;
-    try t.expect(!adapter_mod.featuresFor(&d).contains(.timestamp_query));
+    try t.expect(!vk_adapter.featuresFor(&d).contains(.timestamp_query));
     d.limits.timestampPeriod = 1;
     d.limits.timestampComputeAndGraphics = 0;
-    try t.expect(!adapter_mod.featuresFor(&d).contains(.timestamp_query));
+    try t.expect(!vk_adapter.featuresFor(&d).contains(.timestamp_query));
 }
 
 test "the adapter and the device report timestamp_query, and the valid bits come from the queue family" {
@@ -102,7 +103,7 @@ test "the adapter and the device report timestamp_query, and the valid bits come
     try initTs(&rig, 36);
     try t.expectEqual(@as(u32, 1), port.wgpuAdapterHasFeature(rig.adapter, c.WGPUFeatureName_TimestampQuery));
     try t.expectEqual(@as(u32, 1), port.wgpuDeviceHasFeature(rig.dev, c.WGPUFeatureName_TimestampQuery));
-    try t.expectEqual(@as(u32, 36), rig.device.adapter.desc.timestamp_valid_bits);
+    try t.expectEqual(@as(u32, 36), rig.device.adapter.hal.vulkan.desc.timestamp_valid_bits);
     try t.expectEqual(@as(f32, 52.083), port.wgpuQueueGetTimestampPeriod(rig.queue));
     try rig.deinit();
 }
@@ -711,11 +712,11 @@ fn endRender(pass: c.WGPURenderPassEncoder) void {
 }
 
 test "timestamp_query_inside_passes comes with timestamp_query, except on Android" {
-    var d: adapter_mod.Description = .{};
-    try t.expect(!adapter_mod.featuresFor(&d).contains(.timestamp_query_inside_passes));
+    var d: vk_adapter.Description = .{};
+    try t.expect(!vk_adapter.featuresFor(&d).contains(.timestamp_query_inside_passes));
     d.limits.timestampComputeAndGraphics = 1;
     d.limits.timestampPeriod = 1;
-    try t.expectEqual(!android, adapter_mod.featuresFor(&d).contains(.timestamp_query_inside_passes));
+    try t.expectEqual(!android, vk_adapter.featuresFor(&d).contains(.timestamp_query_inside_passes));
     if (android) return;
     var rig: Rig = undefined;
     try initInside(&rig);

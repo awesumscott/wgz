@@ -1,4 +1,4 @@
-//! The `fault` module's port faults against `fake_vk.zig`: `failVk` raised inside the port's Vulkan calls, `hangAfterSubmit` with
+//! The `fault` module's port faults against `fake_vk.zig`: `failDriver` raised inside the port's Vulkan calls, `hangAfterSubmit` with
 //! `hangTimeoutMs`, and `failHostAlloc` on the instance allocator. The same faults reach wgz's `fault_tests.zig` on a real driver.
 const std = @import("std");
 const c = @import("c");
@@ -19,15 +19,15 @@ const copy_src = c.WGPUBufferUsage_CopySrc;
 const copy_dst = c.WGPUBufferUsage_CopyDst;
 const map_read = c.WGPUBufferUsage_MapRead;
 
-test "a failVk creation fault makes an invalid buffer with an out-of-memory error, and the next creation works" {
+test "a failDriver creation fault makes an invalid buffer with an out-of-memory error, and the next creation works" {
     fault.reset();
     defer fault.reset();
-    for ([_]fault.VkFault{ .create_object, .allocate_memory }) |which| {
+    for ([_]fault.DriverFault{ .create_object, .allocate_memory }) |which| {
         var rig: Rig = undefined;
         try rig.init(.{});
-        fault.failVk(which, 0);
+        fault.failDriver(which, 0);
         const bad = rig.buffer(copy_dst, 256);
-        try t.expect(fault.vkInjected());
+        try t.expect(fault.driverInjected());
         try t.expectEqual(object.State.invalid, object.cast(@import("buffer.zig").Buffer, bad, "test").object.state());
         try t.expectEqual(@as(usize, 1), rig.errorCount());
         try t.expect(std.mem.indexOf(u8, rig.lastError(), "cannot create a buffer of 256 bytes") != null);
@@ -47,9 +47,9 @@ test "a submit that fails with DEVICE_LOST waits for the queue, loses the device
     const a = rig.buffer(copy_src | copy_dst, 256);
     const b = rig.buffer(copy_src | copy_dst, 256);
     rig.copy(a, 0, b, 0, 256); // still running on the fake GPU when the next submit fails
-    fault.failVk(.queue_submit, 0);
+    fault.failDriver(.queue_submit, 0);
     rig.copy(b, 0, a, 0, 256);
-    try t.expect(fault.vkInjected());
+    try t.expect(fault.driverInjected());
     try t.expectEqual(@as(u32, 1), fake.seen.queue_idle_waits);
     try t.expect(rig.device.isLost());
     rig.pump();

@@ -543,7 +543,7 @@ pub const RenderPipeline = struct {
             .ok => |e| e,
             .bad => |m| return self.fail("vertex stage: {s}", .{m.text()}),
         };
-        if (vs_module.needs.missing(dev.adapter.desc.features)) |feature| return self.fail("the vertex module needs the device feature {s}, which this device lacks", .{feature});
+        if (dev.adapter.hal.shaderLacks(vs_module.needs)) |feature| return self.fail("the vertex module needs the device feature {s}, which this device lacks", .{feature});
         if (vs_module.missingFeature(dev.features)) |lack| return self.fail("the vertex module requires the feature {t}, which the device was not created with", .{lack});
         var fs_module: ?*ShaderModule = null;
         var fs: ?*const shader_mod.EntryPoint = null;
@@ -558,7 +558,7 @@ pub const RenderPipeline = struct {
                 .ok => |e| e,
                 .bad => |p| return self.fail("fragment stage: {s}", .{p.text()}),
             };
-            if (m.needs.missing(dev.adapter.desc.features)) |feature| return self.fail("the fragment module needs the device feature {s}, which this device lacks", .{feature});
+            if (dev.adapter.hal.shaderLacks(m.needs)) |feature| return self.fail("the fragment module needs the device feature {s}, which this device lacks", .{feature});
             if (m.missingFeature(dev.features)) |lack| return self.fail("the fragment module requires the feature {t}, which the device was not created with", .{lack});
             fs_module = m;
             if (f.targetCount != 0) targets = f.targets[0..f.targetCount];
@@ -695,10 +695,10 @@ pub const RenderPipeline = struct {
         const a = arena.allocator();
 
         var shader_stages: [2]vc.VkPipelineShaderStageCreateInfo = undefined;
-        shader_stages[0] = .{ .sType = vc.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = vc.VK_SHADER_STAGE_VERTEX_BIT, .module = src.vs_module.handle, .pName = src.vs.name.ptr };
+        shader_stages[0] = .{ .sType = vc.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = vc.VK_SHADER_STAGE_VERTEX_BIT, .module = src.vs_module.hal.?.vulkan.handle, .pName = src.vs.name.ptr };
         var stage_count: u32 = 1;
         if (src.fs_module) |m| {
-            shader_stages[1] = .{ .sType = vc.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = vc.VK_SHADER_STAGE_FRAGMENT_BIT, .module = m.handle, .pName = src.fs.?.name.ptr };
+            shader_stages[1] = .{ .sType = vc.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = vc.VK_SHADER_STAGE_FRAGMENT_BIT, .module = m.hal.?.vulkan.handle, .pName = src.fs.?.name.ptr };
             stage_count = 2;
         }
 
@@ -805,7 +805,7 @@ pub const RenderPipeline = struct {
             .basePipelineIndex = -1,
         };
         var handle: vc.VkPipeline = null;
-        vk.call(dev.fns.vkCreateGraphicsPipelines, .{ dev.handle, null, 1, &info, null, &handle }) catch |e| {
+        vk.call(dev.hal.vulkan.fns.vkCreateGraphicsPipelines, .{ dev.hal.vulkan.handle, null, 1, &info, null, &handle }) catch |e| {
             dev.failCreation(op_name, "render pipeline", e);
             return e;
         };
@@ -815,7 +815,7 @@ pub const RenderPipeline = struct {
     /// Frees the pipeline and drops its references.
     pub fn destroy(self: *RenderPipeline) void {
         const dev = self.device;
-        if (self.handle != null) dev.fns.vkDestroyPipeline.?(dev.handle, self.handle, null);
+        if (self.handle != null) dev.hal.vulkan.fns.vkDestroyPipeline.?(dev.hal.vulkan.handle, self.handle, null);
         if (self.fragment_module) |m| object.release(m);
         if (self.vertex_module) |m| object.release(m);
         if (self.layout) |l| object.release(l);

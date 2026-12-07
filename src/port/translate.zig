@@ -3,6 +3,8 @@
 const std = @import("std");
 const c = @import("c");
 const vk = @import("vk.zig");
+const hal = @import("hal.zig");
+const vk_texture = @import("vulkan/texture.zig");
 const state = @import("state.zig");
 const sync = @import("vulkan/sync.zig");
 const encoder = @import("encoder.zig");
@@ -22,6 +24,22 @@ const Texture = texture_mod.Texture;
 
 const map_read: u64 = c.WGPUBufferUsage_MapRead;
 
+fn vkBuffer(b: *const Buffer) vc.VkBuffer {
+    return if (b.hal) |h| h.vulkan.buffer else null;
+}
+
+fn vkImage(t: *const Texture) vc.VkImage {
+    return if (t.hal) |h| h.vulkan.image else null;
+}
+
+fn vkView(v: *const texture_mod.TextureView) vc.VkImageView {
+    return if (v.hal) |h| h.vulkan.handle else null;
+}
+
+fn vkQueries(q: *const query_mod.QuerySet) vc.VkQueryPool {
+    return if (q.hal) |h| h.vulkan.pool else null;
+}
+
 /// Emits the barriers of `batch` (a `sync.Batch`) as one `vkCmdPipelineBarrier2`, if there are any.
 fn emit(dev: *Device, cmd: vc.VkCommandBuffer, batch: anytype) void {
     if (batch.empty()) return;
@@ -32,21 +50,22 @@ fn emit(dev: *Device, cmd: vc.VkCommandBuffer, batch: anytype) void {
         .imageMemoryBarrierCount = batch.image_len,
         .pImageMemoryBarriers = &batch.images,
     };
-    dev.fns.vkCmdPipelineBarrier2.?(cmd, &dependency);
+    dev.hal.vulkan.fns.vkCmdPipelineBarrier2.?(cmd, &dependency);
 }
 
 fn copyRegion(dev: *Device, cmd: vc.VkCommandBuffer, src: vc.VkBuffer, src_offset: u64, dst: vc.VkBuffer, dst_offset: u64, size: u64) void {
     const region: vc.VkBufferCopy = .{ .srcOffset = src_offset, .dstOffset = dst_offset, .size = size };
-    dev.fns.vkCmdCopyBuffer.?(cmd, src, dst, 1, &region);
+    dev.hal.vulkan.fns.vkCmdCopyBuffer.?(cmd, src, dst, 1, &region);
 }
 
 /// Records a copy from a staging buffer (written by the host, so it needs no barrier) into `dst` in the pending-writes buffer.
 /// Caller has called `Device.notePendingUseLocked(dst)`.
-pub fn copyFromStaging(dev: *Device, cmd: vc.VkCommandBuffer, staging: vc.VkBuffer, dst: *Buffer, src_offset: u64, dst_offset: u64, size: u64) void {
+pub fn copyFromStaging(dev: *Device, commands: hal.Commands, staging: *const hal.Buffer, dst: *Buffer, src_offset: u64, dst_offset: u64, size: u64) void {
+    const cmd = commands.vulkan;
     var batch: sync.Batch(1) = .{};
     batch.add(sync.bufferBarrier(dst.tracker.use(.copy_dst)));
     emit(dev, cmd, &batch);
-    copyRegion(dev, cmd, staging, src_offset, dst.vk_buffer, dst_offset, size);
+    copyRegion(dev, cmd, staging.vulkan.buffer, src_offset, vkBuffer(dst), dst_offset, size);
     if (dst.usage & map_read != 0) dev.pending.host_barrier = true;
 }
 
@@ -55,13 +74,13 @@ pub fn copyFromStaging(dev: *Device, cmd: vc.VkCommandBuffer, staging: vc.VkBuff
 fn textureScope(batch: anytype, tex: *Texture, usages: state.TextureUsages) vc.VkImageLayout {
     tex.useSurfaceLocked();
     const layout = scopeLayout(tex, usages);
-    batch.addImage(sync.imageBarrier(tex.tracker.useScope(usages, layout)), tex.image, tex.imageAspects());
+    batch.addImage(sync.imageBarrier(tex.tracker.useScope(usages, layout)), vkImage(tex), vk_texture.imageAspects(tex.resolved.?));
     return layout;
 }
 
 /// The layout a scope that uses `tex` as `usages` has it in.
 fn scopeLayout(tex: *const Texture, usages: state.TextureUsages) vc.VkImageLayout {
-    return sync.scopeLayout(usages, texture_mod.sampledLayout(tex.info.usage));
+    return sync.scopeLayout(usages, vk_texture.sampledLayout(tex.info.usage));
 }
 
 const copy_dst_only = state.TextureUsages.initMany(&.{.copy_dst});
@@ -81,7 +100,7 @@ pub fn ensureInit(dev: *Device, cmd: vc.VkCommandBuffer, tex: *Texture, r: Textu
         emit(dev, cmd, &batch);
         for (runs[0..n]) |run| {
             const range: vc.VkImageSubresourceRange = .{
-                .aspectMask = tex.runAspectMask(run.aspect_index),
+                .aspectMask = vk_texture.runAspectMask(tex.resolved.?, tex.aspect_count, run.aspect_index),
                 .baseMipLevel = run.mip,
                 .levelCount = 1,
                 .baseArrayLayer = run.layer,
@@ -89,10 +108,10 @@ pub fn ensureInit(dev: *Device, cmd: vc.VkCommandBuffer, tex: *Texture, r: Textu
             };
             if (tex.resolved.?.spec.isDepthStencil()) {
                 const zero: vc.VkClearDepthStencilValue = .{ .depth = 0, .stencil = 0 };
-                dev.fns.vkCmdClearDepthStencilImage.?(cmd, tex.image, layout, &zero, 1, &range);
+                dev.hal.vulkan.fns.vkCmdClearDepthStencilImage.?(cmd, vkImage(tex), layout, &zero, 1, &range);
             } else {
                 const zero: vc.VkClearColorValue = .{ .uint32 = .{ 0, 0, 0, 0 } };
-                dev.fns.vkCmdClearColorImage.?(cmd, tex.image, layout, &zero, 1, &range);
+                dev.hal.vulkan.fns.vkCmdClearColorImage.?(cmd, vkImage(tex), layout, &zero, 1, &range);
             }
         }
         if (n < runs.len) return;
@@ -107,20 +126,23 @@ pub fn prepareWrite(dev: *Device, cmd: vc.VkCommandBuffer, tex: *Texture, region
     ensureInit(dev, cmd, tex, range);
 }
 
-/// Records a copy from a staging buffer into `tex` in the pending-writes buffer. Caller has called
-/// `Device.notePendingTextureLocked(tex)`.
-pub fn copyStagingToTexture(dev: *Device, cmd: vc.VkCommandBuffer, staging: vc.VkBuffer, tex: *Texture, copy: vc.VkBufferImageCopy, region: texture_mod.TexelRegion, extent: texture_mod.Triple) void {
+/// Records a copy from a staging buffer into `tex` in the pending-writes buffer: `extent` at `region`, from rows of `row_texels`
+/// texels and images of `image_rows` rows (zero meaning tightly packed). Caller has called `Device.notePendingTextureLocked(tex)`.
+pub fn copyStagingToTexture(dev: *Device, commands: hal.Commands, staging: *const hal.Buffer, tex: *Texture, region: texture_mod.TexelRegion, extent: texture_mod.Triple, row_texels: u32, image_rows: u32) void {
+    const cmd = commands.vulkan;
+    const copy = vk_texture.bufferImageRegion(tex.info, tex.resolved.?, region, extent, 0, row_texels, image_rows);
     prepareWrite(dev, cmd, tex, region, extent);
     var batch: sync.Batch(1) = .{};
     const layout = textureScope(&batch, tex, copy_dst_only);
     emit(dev, cmd, &batch);
-    dev.fns.vkCmdCopyBufferToImage.?(cmd, staging, tex.image, layout, 1, &copy);
+    dev.hal.vulkan.fns.vkCmdCopyBufferToImage.?(cmd, staging.vulkan.buffer, vkImage(tex), layout, 1, &copy);
 }
 
 /// Records the end of a surface texture's frame: a frame nothing drew into is zero-filled first (the presentation engine must not
 /// show whatever the image held), then the image goes to `PRESENT_SRC`. `can_clear` says whether the swapchain's images can be
 /// cleared (they were created with `TRANSFER_DST`). Caller holds the device mutex; `serial` is the submission's.
-pub fn present(dev: *Device, cmd: vc.VkCommandBuffer, tex: *Texture, can_clear: bool, serial: u64) void {
+pub fn present(dev: *Device, commands: hal.Commands, tex: *Texture, can_clear: bool, serial: u64) void {
+    const cmd = commands.vulkan;
     if (can_clear) ensureInit(dev, cmd, tex, .{ .mip = 0, .layer = 0, .layers = 1, .aspect = .all });
     var batch: sync.Batch(1) = .{};
     _ = textureScope(&batch, tex, present_only);
@@ -129,7 +151,8 @@ pub fn present(dev: *Device, cmd: vc.VkCommandBuffer, tex: *Texture, can_clear: 
 }
 
 /// Makes the writes recorded so far visible to the host (for buffers the CPU maps to read after the submission completes).
-pub fn hostBarrier(dev: *Device, cmd: vc.VkCommandBuffer) void {
+pub fn hostBarrier(dev: *Device, commands: hal.Commands) void {
+    const cmd = commands.vulkan;
     var batch: sync.Batch(1) = .{};
     batch.add(.{
         .src_stage = vc.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
@@ -319,7 +342,7 @@ fn vkViewport(x: f32, y: f32, w: f32, h: f32, min_depth: f32, max_depth: f32) vc
 /// is loaded and not stored; `layout` is the one the pass has the texture in. An aspect that is writable and holds nothing defined is cleared to zero in place of a load.
 fn depthInfos(d: encoder.DepthAttachment, layout: vc.VkImageLayout, depth: *vc.VkRenderingAttachmentInfo, stencil: *vc.VkRenderingAttachmentInfo) void {
     const tex = d.view.texture;
-    const base: vc.VkRenderingAttachmentInfo = .{ .sType = vc.VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = d.view.handle, .imageLayout = layout };
+    const base: vc.VkRenderingAttachmentInfo = .{ .sType = vc.VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = vkView(d.view), .imageLayout = layout };
     depth.* = base;
     stencil.* = base;
     const unwritten_depth = d.has_depth and !d.depth_read_only and !d.depth_clear and tex.isUninitLocked(attachmentRange(d.view, .depth));
@@ -360,7 +383,7 @@ fn beginPass(dev: *Device, cmd: vc.VkCommandBuffer, pass: *const encoder.RenderP
         const unwritten = !att.clear and tex.isUninitLocked(attachmentRange(att.view, .all));
         info.* = .{
             .sType = vc.VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-            .imageView = att.view.handle,
+            .imageView = vkView(att.view),
             .imageLayout = textures.layoutOf(tex),
             .loadOp = loadOp(att.clear or unwritten),
             .storeOp = if (att.discard) vc.VK_ATTACHMENT_STORE_OP_DONT_CARE else vc.VK_ATTACHMENT_STORE_OP_STORE,
@@ -368,7 +391,7 @@ fn beginPass(dev: *Device, cmd: vc.VkCommandBuffer, pass: *const encoder.RenderP
         };
         if (att.resolve) |target| {
             info.resolveMode = vc.VK_RESOLVE_MODE_AVERAGE_BIT;
-            info.resolveImageView = target.handle;
+            info.resolveImageView = vkView(target);
             info.resolveImageLayout = textures.layoutOf(target.texture);
         }
     }
@@ -395,18 +418,18 @@ fn beginPass(dev: *Device, cmd: vc.VkCommandBuffer, pass: *const encoder.RenderP
         .pStencilAttachment = if (pass.depth) |d| (if (d.has_stencil) &stencil_info else null) else null,
     };
     beginTimestamps(dev, cmd, pass.timestamps, rest, serial);
-    dev.fns.vkCmdBeginRendering.?(cmd, &rendering);
+    dev.hal.vulkan.fns.vkCmdBeginRendering.?(cmd, &rendering);
     const viewport = vkViewport(0, 0, @floatFromInt(pass.width), @floatFromInt(pass.height), 0, 1);
-    dev.fns.vkCmdSetViewport.?(cmd, 0, 1, &viewport);
+    dev.hal.vulkan.fns.vkCmdSetViewport.?(cmd, 0, 1, &viewport);
     const scissor: vc.VkRect2D = .{ .offset = .{ .x = 0, .y = 0 }, .extent = .{ .width = pass.width, .height = pass.height } };
-    dev.fns.vkCmdSetScissor.?(cmd, 0, 1, &scissor);
-    dev.fns.vkCmdSetStencilReference.?(cmd, vc.VK_STENCIL_FACE_FRONT_AND_BACK, 0);
+    dev.hal.vulkan.fns.vkCmdSetScissor.?(cmd, 0, 1, &scissor);
+    dev.hal.vulkan.fns.vkCmdSetStencilReference.?(cmd, vc.VK_STENCIL_FACE_FRONT_AND_BACK, 0);
 }
 
 /// Writes the timestamp of query `index` of `set` at the point the pass's commands reach: `ALL_COMMANDS` waits for everything
 /// recorded before it, which is where WebGPU puts the start of a pass and, written after the pass, its end.
 fn writeTimestamp(dev: *Device, cmd: vc.VkCommandBuffer, set: *query_mod.QuerySet, index: u32) void {
-    dev.fns.vkCmdWriteTimestamp2.?(cmd, vc.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, set.pool, index);
+    dev.hal.vulkan.fns.vkCmdWriteTimestamp2.?(cmd, vc.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, vkQueries(set), index);
 }
 
 /// The query resets of one pass, merged into runs of adjacent queries of one set as they are added.
@@ -430,7 +453,7 @@ const PassResets = struct {
     /// Records the run being gathered.
     fn flush(self: *PassResets) void {
         const r = self.run orelse return;
-        self.dev.fns.vkCmdResetQueryPool.?(self.cmd, r.set.pool, r.first, r.count);
+        self.dev.hal.vulkan.fns.vkCmdResetQueryPool.?(self.cmd, vkQueries(r.set), r.first, r.count);
         self.run = null;
     }
 };
@@ -467,9 +490,9 @@ fn resolveQueries(dev: *Device, cmd: vc.VkCommandBuffer, r: encoder.QueryResolve
         const offset = r.dst_offset + at * bytes;
         const run: u32 = @intCast(end - at);
         if (r.written[at]) {
-            dev.fns.vkCmdCopyQueryPoolResults.?(cmd, r.set.pool, r.first + @as(u32, @intCast(at)), run, r.dst.vk_buffer, offset, bytes, vc.VK_QUERY_RESULT_64_BIT | vc.VK_QUERY_RESULT_WAIT_BIT);
+            dev.hal.vulkan.fns.vkCmdCopyQueryPoolResults.?(cmd, vkQueries(r.set), r.first + @as(u32, @intCast(at)), run, vkBuffer(r.dst), offset, bytes, vc.VK_QUERY_RESULT_64_BIT | vc.VK_QUERY_RESULT_WAIT_BIT);
         } else {
-            dev.fns.vkCmdFillBuffer.?(cmd, r.dst.vk_buffer, offset, run * bytes, 0);
+            dev.hal.vulkan.fns.vkCmdFillBuffer.?(cmd, vkBuffer(r.dst), offset, run * bytes, 0);
         }
         at = end;
     }
@@ -485,7 +508,7 @@ fn attachmentRange(view: *const texture_mod.TextureView, aspect: @import("format
 /// Ends a render pass. A discarded attachment was stored with `DONT_CARE` and is already marked uninitialised; the next use that
 /// reads it zero-fills it (see `ensureInit`), or the next pass that loads it clears it.
 fn endPass(dev: *Device, cmd: vc.VkCommandBuffer) void {
-    dev.fns.vkCmdEndRendering.?(cmd);
+    dev.hal.vulkan.fns.vkCmdEndRendering.?(cmd);
 }
 
 fn imageSubresource(region: texture_mod.TexelRegion, tex: *const Texture, extent: texture_mod.Triple) vc.VkImageSubresourceLayers {
@@ -534,11 +557,11 @@ fn dispatchCompute(dev: *Device, cmd: vc.VkCommandBuffer, st: *ComputeState, cou
     textures.barriers(&batch, serial);
     emit(dev, cmd, &batch);
     if (st.bound_pipeline != p.handle) {
-        dev.fns.vkCmdBindPipeline.?(cmd, vc.VK_PIPELINE_BIND_POINT_COMPUTE, p.handle);
+        dev.hal.vulkan.fns.vkCmdBindPipeline.?(cmd, vc.VK_PIPELINE_BIND_POINT_COMPUTE, p.handle);
         st.bound_pipeline = p.handle;
     }
     bindSets(dev, cmd, vc.VK_PIPELINE_BIND_POINT_COMPUTE, l, &st.groups, &st.bound_layout, &st.bound_sets);
-    dev.fns.vkCmdDispatch.?(cmd, count[0], count[1], count[2]);
+    dev.hal.vulkan.fns.vkCmdDispatch.?(cmd, count[0], count[1], count[2]);
 }
 
 /// Binds the descriptor sets of `groups` that differ from what `bound_sets` says is bound for `layout`; a different layout than
@@ -551,7 +574,7 @@ fn bindSets(dev: *Device, cmd: vc.VkCommandBuffer, point: vc.VkPipelineBindPoint
     for (layout.groups, 0..) |_, i| {
         const set = groups[i].?.set;
         if (bound_sets[i] == set) continue;
-        dev.fns.vkCmdBindDescriptorSets.?(cmd, point, layout.handle, @intCast(i), 1, &set, 0, null);
+        dev.hal.vulkan.fns.vkCmdBindDescriptorSets.?(cmd, point, layout.handle, @intCast(i), 1, &set, 0, null);
         bound_sets[i] = set;
     }
 }
@@ -560,35 +583,35 @@ fn bindSets(dev: *Device, cmd: vc.VkCommandBuffer, point: vc.VkPipelineBindPoint
 fn draw(dev: *Device, cmd: vc.VkCommandBuffer, st: *RenderState, comptime indexed: bool, args: anytype) void {
     const p = st.pipeline.?;
     if (st.bound_pipeline != p.handle) {
-        dev.fns.vkCmdBindPipeline.?(cmd, vc.VK_PIPELINE_BIND_POINT_GRAPHICS, p.handle);
+        dev.hal.vulkan.fns.vkCmdBindPipeline.?(cmd, vc.VK_PIPELINE_BIND_POINT_GRAPHICS, p.handle);
         st.bound_pipeline = p.handle;
     }
     bindSets(dev, cmd, vc.VK_PIPELINE_BIND_POINT_GRAPHICS, p.layout.?, &st.groups, &st.bound_layout, &st.bound_sets);
     for (p.vertex, 0..) |layout, slot| {
         if (layout.attributes == 0) continue;
         const v = st.vertex[slot].?;
-        const buffer = v.buffer.vk_buffer;
+        const buffer = vkBuffer(v.buffer);
         if (st.bound_vertex[slot].buffer == buffer and st.bound_vertex[slot].offset == v.offset) continue;
-        dev.fns.vkCmdBindVertexBuffers.?(cmd, @intCast(slot), 1, &buffer, &v.offset);
+        dev.hal.vulkan.fns.vkCmdBindVertexBuffers.?(cmd, @intCast(slot), 1, &buffer, &v.offset);
         st.bound_vertex[slot] = .{ .buffer = buffer, .offset = v.offset };
     }
     if (indexed) {
         const ix = st.index.?;
-        const buffer = ix.buffer.vk_buffer;
+        const buffer = vkBuffer(ix.buffer);
         const vk_type = ix.format.vkType();
         if (st.bound_index.buffer != buffer or st.bound_index.offset != ix.offset or st.bound_index.type != vk_type) {
-            dev.fns.vkCmdBindIndexBuffer.?(cmd, buffer, ix.offset, vk_type);
+            dev.hal.vulkan.fns.vkCmdBindIndexBuffer.?(cmd, buffer, ix.offset, vk_type);
             st.bound_index = .{ .buffer = buffer, .type = vk_type, .offset = ix.offset };
         }
-        dev.fns.vkCmdDrawIndexed.?(cmd, args.index_count, args.instance_count, args.first_index, args.base_vertex, args.first_instance);
+        dev.hal.vulkan.fns.vkCmdDrawIndexed.?(cmd, args.index_count, args.instance_count, args.first_index, args.base_vertex, args.first_instance);
     } else {
-        dev.fns.vkCmdDraw.?(cmd, args.vertex_count, args.instance_count, args.first_vertex, args.first_instance);
+        dev.hal.vulkan.fns.vkCmdDraw.?(cmd, args.vertex_count, args.instance_count, args.first_vertex, args.first_instance);
     }
 }
 
 /// Opens a debug label in `cmd` when the instance has `VK_EXT_debug_utils` (a no-op without it).
 fn beginLabel(dev: *Device, cmd: vc.VkCommandBuffer, name: [:0]const u8) void {
-    const live = dev.instance().live();
+    const live = &dev.instance().live().vulkan;
     if (!live.debug_utils) return;
     const begin = live.fns.vkCmdBeginDebugUtilsLabelEXT orelse return;
     const label: vc.VkDebugUtilsLabelEXT = .{ .sType = vc.VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT, .pLabelName = name.ptr };
@@ -597,7 +620,7 @@ fn beginLabel(dev: *Device, cmd: vc.VkCommandBuffer, name: [:0]const u8) void {
 
 /// Closes the innermost debug label (a no-op without `VK_EXT_debug_utils`).
 fn endLabel(dev: *Device, cmd: vc.VkCommandBuffer) void {
-    const live = dev.instance().live();
+    const live = &dev.instance().live().vulkan;
     if (!live.debug_utils) return;
     const end = live.fns.vkCmdEndDebugUtilsLabelEXT orelse return;
     end(cmd);
@@ -605,7 +628,8 @@ fn endLabel(dev: *Device, cmd: vc.VkCommandBuffer) void {
 
 /// Records every command of `cbs` into `cmd`, tracking the state of the buffers and textures they use and stamping them with
 /// `serial`. Returns whether a buffer the CPU may map to read was written (the caller then ends the buffer with a `hostBarrier`).
-pub fn record(dev: *Device, cmd: vc.VkCommandBuffer, cbs: []const *encoder.CommandBuffer, serial: u64) bool {
+pub fn record(dev: *Device, commands: hal.Commands, cbs: []const *encoder.CommandBuffer, serial: u64) bool {
+    const cmd = commands.vulkan;
     var host_visible_write = false;
     for (cbs) |cb| {
         var compute: ComputeState = .{};
@@ -618,7 +642,7 @@ pub fn record(dev: *Device, cmd: vc.VkCommandBuffer, cbs: []const *encoder.Comma
                 batch.add(sync.bufferBarrier(copy.src.tracker.use(.copy_src)));
                 batch.add(sync.bufferBarrier(copy.dst.tracker.use(.copy_dst)));
                 emit(dev, cmd, &batch);
-                copyRegion(dev, cmd, copy.src.vk_buffer, copy.src_offset, copy.dst.vk_buffer, copy.dst_offset, copy.size);
+                copyRegion(dev, cmd, vkBuffer(copy.src), copy.src_offset, vkBuffer(copy.dst), copy.dst_offset, copy.size);
                 copy.src.last_use_serial = serial;
                 copy.dst.last_use_serial = serial;
                 if (copy.dst.usage & map_read != 0) host_visible_write = true;
@@ -629,8 +653,8 @@ pub fn record(dev: *Device, cmd: vc.VkCommandBuffer, cbs: []const *encoder.Comma
                 batch.add(sync.bufferBarrier(copy.buffer.tracker.use(.copy_src)));
                 const layout = textureScope(&batch, copy.texture, copy_dst_only);
                 emit(dev, cmd, &batch);
-                const region = texture_mod.bufferImageRegion(copy.texture.info, copy.texture.resolved.?, copy.region, copy.extent, copy.offset, copy.row_texels, copy.image_rows);
-                dev.fns.vkCmdCopyBufferToImage.?(cmd, copy.buffer.vk_buffer, copy.texture.image, layout, 1, &region);
+                const region = vk_texture.bufferImageRegion(copy.texture.info, copy.texture.resolved.?, copy.region, copy.extent, copy.offset, copy.row_texels, copy.image_rows);
+                dev.hal.vulkan.fns.vkCmdCopyBufferToImage.?(cmd, vkBuffer(copy.buffer), vkImage(copy.texture), layout, 1, &region);
                 copy.buffer.last_use_serial = serial;
                 copy.texture.last_use_serial = serial;
             },
@@ -640,8 +664,8 @@ pub fn record(dev: *Device, cmd: vc.VkCommandBuffer, cbs: []const *encoder.Comma
                 batch.add(sync.bufferBarrier(copy.buffer.tracker.use(.copy_dst)));
                 const layout = textureScope(&batch, copy.texture, copy_src_only);
                 emit(dev, cmd, &batch);
-                const region = texture_mod.bufferImageRegion(copy.texture.info, copy.texture.resolved.?, copy.region, copy.extent, copy.offset, copy.row_texels, copy.image_rows);
-                dev.fns.vkCmdCopyImageToBuffer.?(cmd, copy.texture.image, layout, copy.buffer.vk_buffer, 1, &region);
+                const region = vk_texture.bufferImageRegion(copy.texture.info, copy.texture.resolved.?, copy.region, copy.extent, copy.offset, copy.row_texels, copy.image_rows);
+                dev.hal.vulkan.fns.vkCmdCopyImageToBuffer.?(cmd, vkImage(copy.texture), layout, vkBuffer(copy.buffer), 1, &region);
                 copy.buffer.last_use_serial = serial;
                 copy.texture.last_use_serial = serial;
                 if (copy.buffer.usage & map_read != 0) host_visible_write = true;
@@ -668,7 +692,7 @@ pub fn record(dev: *Device, cmd: vc.VkCommandBuffer, cbs: []const *encoder.Comma
                     .dstOffset = imageOffset(copy.dst_region, copy.dst),
                     .extent = .{ .width = copy.extent.x, .height = copy.extent.y, .depth = if (copy.src.info.dimension == c.WGPUTextureDimension_3D) copy.extent.z else 1 },
                 };
-                dev.fns.vkCmdCopyImage.?(cmd, copy.src.image, src_layout, copy.dst.image, dst_layout, 1, &region);
+                dev.hal.vulkan.fns.vkCmdCopyImage.?(cmd, vkImage(copy.src), src_layout, vkImage(copy.dst), dst_layout, 1, &region);
                 copy.src.last_use_serial = serial;
                 copy.dst.last_use_serial = serial;
             },
@@ -707,13 +731,13 @@ pub fn record(dev: *Device, cmd: vc.VkCommandBuffer, cbs: []const *encoder.Comma
             .set_index_buffer => |v| render.index = .{ .buffer = v.buffer, .format = v.format, .offset = v.offset },
             .set_viewport => |v| {
                 const viewport = vkViewport(v.x, v.y, v.width, v.height, v.min_depth, v.max_depth);
-                dev.fns.vkCmdSetViewport.?(cmd, 0, 1, &viewport);
+                dev.hal.vulkan.fns.vkCmdSetViewport.?(cmd, 0, 1, &viewport);
             },
             .set_scissor => |r| {
                 const scissor: vc.VkRect2D = .{ .offset = .{ .x = @intCast(r.x), .y = @intCast(r.y) }, .extent = .{ .width = r.width, .height = r.height } };
-                dev.fns.vkCmdSetScissor.?(cmd, 0, 1, &scissor);
+                dev.hal.vulkan.fns.vkCmdSetScissor.?(cmd, 0, 1, &scissor);
             },
-            .set_stencil_reference => |ref| dev.fns.vkCmdSetStencilReference.?(cmd, vc.VK_STENCIL_FACE_FRONT_AND_BACK, ref),
+            .set_stencil_reference => |ref| dev.hal.vulkan.fns.vkCmdSetStencilReference.?(cmd, vc.VK_STENCIL_FACE_FRONT_AND_BACK, ref),
             .draw => |d| draw(dev, cmd, &render, false, d),
             .draw_indexed => |d| draw(dev, cmd, &render, true, d),
             .push_debug_group => |name| beginLabel(dev, cmd, name),

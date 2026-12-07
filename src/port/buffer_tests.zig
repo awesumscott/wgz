@@ -7,6 +7,8 @@ const vk = @import("vk.zig");
 const object = @import("object.zig");
 const errors = @import("errors.zig");
 const buffer_mod = @import("buffer.zig");
+const hal = @import("hal.zig");
+const vk_buffer = @import("vulkan/buffer.zig");
 const device_mod = @import("device.zig");
 const instance_mod = @import("instance.zig");
 const fake = @import("fake_vk.zig");
@@ -210,29 +212,29 @@ test "memory type choice honours the required flags, then the preferred ones, th
     const visible = vc.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
     const coherent = vc.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     const cached = vc.VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
-    try t.expectEqual(@as(?u32, 0), buffer_mod.chooseMemoryType(&props, 0xFF, 0, local));
-    try t.expectEqual(@as(?u32, 2), buffer_mod.chooseMemoryType(&props, 0xFF, visible, cached));
-    try t.expectEqual(@as(?u32, 1), buffer_mod.chooseMemoryType(&props, 0xFF, visible | coherent, 0));
-    try t.expectEqual(@as(?u32, 1), buffer_mod.chooseMemoryType(&props, 0b010, visible, cached)); // the cached type is not allowed
-    try t.expectEqual(@as(?u32, 1), buffer_mod.chooseMemoryType(&props, 0b110, visible, 0)); // lowest index on a tie
-    try t.expectEqual(@as(?u32, null), buffer_mod.chooseMemoryType(&props, 0b001, visible, 0));
-    try t.expectEqual(@as(?u32, 1), buffer_mod.chooseMemoryType(&props, 0b110, 0, local)); // preferences never exclude
-    try t.expectEqual(@as(?u32, null), buffer_mod.chooseMemoryType(&props, 0, 0, 0));
-    try t.expectEqual(@as(?u32, null), buffer_mod.chooseMemoryType(&props, 0xFF, vc.VK_MEMORY_PROPERTY_PROTECTED_BIT, 0));
+    try t.expectEqual(@as(?u32, 0), vk_buffer.chooseMemoryType(&props, 0xFF, 0, local));
+    try t.expectEqual(@as(?u32, 2), vk_buffer.chooseMemoryType(&props, 0xFF, visible, cached));
+    try t.expectEqual(@as(?u32, 1), vk_buffer.chooseMemoryType(&props, 0xFF, visible | coherent, 0));
+    try t.expectEqual(@as(?u32, 1), vk_buffer.chooseMemoryType(&props, 0b010, visible, cached)); // the cached type is not allowed
+    try t.expectEqual(@as(?u32, 1), vk_buffer.chooseMemoryType(&props, 0b110, visible, 0)); // lowest index on a tie
+    try t.expectEqual(@as(?u32, null), vk_buffer.chooseMemoryType(&props, 0b001, visible, 0));
+    try t.expectEqual(@as(?u32, 1), vk_buffer.chooseMemoryType(&props, 0b110, 0, local)); // preferences never exclude
+    try t.expectEqual(@as(?u32, null), vk_buffer.chooseMemoryType(&props, 0, 0, 0));
+    try t.expectEqual(@as(?u32, null), vk_buffer.chooseMemoryType(&props, 0xFF, vc.VK_MEMORY_PROPERTY_PROTECTED_BIT, 0));
 }
 
 test "usage maps to Vulkan usage, memory class and size" {
-    try t.expectEqual(@as(vc.VkBufferUsageFlags, vc.VK_BUFFER_USAGE_TRANSFER_DST_BIT), buffer_mod.vkUsage(map_read | copy_dst));
-    const all = buffer_mod.vkUsage(copy_src | c.WGPUBufferUsage_Index | c.WGPUBufferUsage_Vertex | c.WGPUBufferUsage_Uniform | c.WGPUBufferUsage_Storage | c.WGPUBufferUsage_Indirect);
+    try t.expectEqual(@as(vc.VkBufferUsageFlags, vc.VK_BUFFER_USAGE_TRANSFER_DST_BIT), vk_buffer.vkUsage(map_read | copy_dst));
+    const all = vk_buffer.vkUsage(copy_src | c.WGPUBufferUsage_Index | c.WGPUBufferUsage_Vertex | c.WGPUBufferUsage_Uniform | c.WGPUBufferUsage_Storage | c.WGPUBufferUsage_Indirect);
     const expected = vc.VK_BUFFER_USAGE_TRANSFER_DST_BIT | vc.VK_BUFFER_USAGE_TRANSFER_SRC_BIT | vc.VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
         vc.VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | vc.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | vc.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | vc.VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
     try t.expectEqual(@as(vc.VkBufferUsageFlags, expected), all);
-    try t.expectEqual(buffer_mod.MemoryClass.readback, buffer_mod.classOf(map_read | copy_dst));
-    try t.expectEqual(buffer_mod.MemoryClass.upload, buffer_mod.classOf(map_write | copy_src));
-    try t.expectEqual(buffer_mod.MemoryClass.device_local, buffer_mod.classOf(c.WGPUBufferUsage_Storage));
-    try t.expectEqual(@as(u64, 4), buffer_mod.vkSize(0));
-    try t.expectEqual(@as(u64, 8), buffer_mod.vkSize(5));
-    try t.expectEqual(@as(u64, 16), buffer_mod.vkSize(16));
+    try t.expectEqual(hal.MemoryClass.readback, buffer_mod.classOf(map_read | copy_dst));
+    try t.expectEqual(hal.MemoryClass.upload, buffer_mod.classOf(map_write | copy_src));
+    try t.expectEqual(hal.MemoryClass.device_local, buffer_mod.classOf(c.WGPUBufferUsage_Storage));
+    try t.expectEqual(@as(u64, 4), buffer_mod.paddedSize(0));
+    try t.expectEqual(@as(u64, 8), buffer_mod.paddedSize(5));
+    try t.expectEqual(@as(u64, 16), buffer_mod.paddedSize(16));
 }
 
 test "descriptor rules name what is wrong" {

@@ -7,6 +7,8 @@ const vk = @import("vk.zig");
 const object = @import("object.zig");
 const adapter_mod = @import("adapter.zig");
 const instance_mod = @import("instance.zig");
+const vk_instance = @import("vulkan/instance.zig");
+const vk_adapter = @import("vulkan/adapter.zig");
 const device_mod = @import("device.zig");
 const fake = @import("fake_vk.zig");
 const port = @import("port.zig");
@@ -21,9 +23,9 @@ const process = c.WGPUCallbackMode_AllowProcessEvents;
 const spontaneous = c.WGPUCallbackMode_AllowSpontaneous;
 
 pub fn fakeDevice(name: []const u8, device_type: vc.VkPhysicalDeviceType) fake.Device {
-    var d: adapter_mod.Description = .{ .device_type = device_type };
+    var d: vk_adapter.Description = .{ .device_type = device_type };
     d.limits.timestampPeriod = 52.083;
-    adapter_mod.setName(&d, name);
+    vk_adapter.setName(&d, name);
     return .{ .desc = d };
 }
 
@@ -261,17 +263,17 @@ test "requestAdapter takes the best device, honours low power and fallback, and 
 
     var r: AdapterResult = .{};
     _ = inst.requestAdapter(null, r.info(spontaneous));
-    try t.expectEqualStrings("dgpu", r.adapterPtr().desc.name());
+    try t.expectEqualStrings("dgpu", r.adapterPtr().hal.vulkan.desc.name());
     object.release(r.adapterPtr());
 
     r = .{};
     _ = inst.requestAdapter(&.{ .powerPreference = c.WGPUPowerPreference_LowPower }, r.info(spontaneous));
-    try t.expectEqualStrings("igpu", r.adapterPtr().desc.name());
+    try t.expectEqualStrings("igpu", r.adapterPtr().hal.vulkan.desc.name());
     object.release(r.adapterPtr());
 
     r = .{};
     _ = inst.requestAdapter(&.{ .forceFallbackAdapter = 1, .backendType = c.WGPUBackendType_Vulkan }, r.info(spontaneous));
-    try t.expectEqualStrings("cpu", r.adapterPtr().desc.name());
+    try t.expectEqualStrings("cpu", r.adapterPtr().hal.vulkan.desc.name());
     object.release(r.adapterPtr());
 
     r = .{};
@@ -292,7 +294,7 @@ test "requestAdapter says Unavailable when no device is accepted or a fallback i
     try t.expectEqualStrings("no software Vulkan device (a CPU device type)", r.message());
     r = .{};
     _ = inst.requestAdapter(null, r.info(spontaneous));
-    try t.expectEqualStrings("dgpu", r.adapterPtr().desc.name());
+    try t.expectEqualStrings("dgpu", r.adapterPtr().hal.vulkan.desc.name());
     object.release(r.adapterPtr());
     inst.releasePublic();
 
@@ -319,11 +321,11 @@ test "the adapter reports its description, info, only the features it has and th
     _ = inst.requestAdapter(null, r.info(spontaneous));
     const a = r.adapterPtr();
     defer object.release(a);
-    try t.expectEqualStrings("Intel(R) Arc(TM) 140T", a.desc.name());
+    try t.expectEqualStrings("Intel(R) Arc(TM) 140T", a.hal.vulkan.desc.name());
     try t.expectEqual(@as(u32, 32768), a.limits.maxTextureDimension2D);
     try t.expect(!a.hasFeature(c.WGPUFeatureName_TimestampQuery));
     try t.expect(!a.hasFeature(c.WGPUFeatureName_TextureCompressionBC));
-    const info = try adapter_mod.fillInfo(t.allocator, &a.desc);
+    const info = try adapter_mod.fillInfo(t.allocator, a.hal.identity());
     defer adapter_mod.freeInfo(t.allocator, info);
     try t.expectEqual(@as(u32, 0x8086), info.vendorID);
     try t.expectEqual(@as(c.WGPUAdapterType, c.WGPUAdapterType_IntegratedGPU), info.adapterType);
@@ -853,9 +855,9 @@ const Sunk = struct {
 };
 
 test "the validation layer's messages reach the sink at their severity and never abort the call" {
-    const saved = instance_mod.message_sink;
-    defer instance_mod.message_sink = saved;
-    instance_mod.message_sink = Sunk.sink;
+    const saved = vk_instance.message_sink;
+    defer vk_instance.message_sink = saved;
+    vk_instance.message_sink = Sunk.sink;
     Sunk.calls = 0;
     const data: vc.VkDebugUtilsMessengerCallbackDataEXT = .{ .pMessage = "layer says hi" };
     const cases = [_]struct { vc.VkDebugUtilsMessageSeverityFlagBitsEXT, std.log.Level }{
@@ -865,12 +867,12 @@ test "the validation layer's messages reach the sink at their severity and never
         .{ vc.VK_DEBUG_UTILS_MESSAGE_SEVERITY_VERBOSE_BIT_EXT, .debug },
     };
     for (cases) |cs| {
-        try t.expectEqual(@as(vc.VkBool32, 0), instance_mod.debugMessage(cs[0], 0, &data, null));
+        try t.expectEqual(@as(vc.VkBool32, 0), vk_instance.debugMessage(cs[0], 0, &data, null));
         try t.expectEqual(cs[1], Sunk.level.?);
         try t.expectEqualStrings("layer says hi", Sunk.text[0..Sunk.len]);
     }
     try t.expectEqual(@as(usize, 4), Sunk.calls);
-    _ = instance_mod.debugMessage(vc.VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT, 0, null, null);
+    _ = vk_instance.debugMessage(vc.VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT, 0, null, null);
     try t.expectEqual(@as(usize, 0), Sunk.len); // no data: an empty message
 }
 
@@ -890,7 +892,7 @@ test "extension picking keeps the wanted extensions the loader offers, in order"
     @memcpy(offered[1].extensionName[0.."VK_KHR_surface".len], "VK_KHR_surface");
     @memcpy(offered[2].extensionName[0.."VK_KHR_xcb_surface".len], "VK_KHR_xcb_surface");
     var out: [wanted.len][*:0]const u8 = undefined;
-    const got = instance_mod.pickExtensions(&offered, &wanted, &out);
+    const got = vk_instance.pickExtensions(&offered, &wanted, &out);
     try t.expectEqual(@as(usize, 2), got.len);
     try t.expectEqualStrings("VK_KHR_surface", std.mem.span(got[0]));
     try t.expectEqualStrings("VK_EXT_debug_utils", std.mem.span(got[1]));
@@ -907,8 +909,8 @@ test "the system loader finds a device, makes a device, polls and tears down (sk
         return error.SkipZigTest;
     }
     const a = ar.adapterPtr();
-    try t.expect(a.desc.name().len > 0);
-    try t.expect(a.desc.api_version >= vk.required_version);
+    try t.expect(a.hal.vulkan.desc.name().len > 0);
+    try t.expect(a.hal.vulkan.desc.api_version >= vk.required_version);
     var dr: DeviceResult = .{};
     _ = a.requestDevice(null, dr.info(spontaneous));
     try eq(c.WGPURequestDeviceStatus_Success, dr.status);

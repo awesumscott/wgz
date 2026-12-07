@@ -1,0 +1,521 @@
+//! Vulkan's half of the device and its queue (`docs/design/d3d12-backend.md`, "Core and backends"): `VkDevice` with the features
+//! the port enables, its one queue, the timeline semaphore whose value is the last serial the GPU finished, the command pool and
+//! its recycled command buffers, the memory sub-allocator's Vulkan side, and the creation and destruction of buffers, images,
+//! views, samplers, shader modules and query pools. The core keeps the serials, the submissions, retirement, the deferred frees,
+//! the hang timeout and every lock: each call here is made under the locks the core documents, and none takes one.
+const std = @import("std");
+const vk = @import("../vk.zig");
+const alloc = @import("../alloc.zig");
+const hal = @import("../hal.zig");
+const format = @import("../format.zig");
+const texture = @import("../texture.zig");
+const vk_instance = @import("instance.zig");
+const vk_adapter = @import("adapter.zig");
+const vk_buffer = @import("buffer.zig");
+const vk_texture = @import("texture.zig");
+const vk_sampler = @import("sampler.zig");
+const c = @import("c");
+
+const Allocator = std.mem.Allocator;
+const vc = vk.c;
+
+/// A command buffer: recording, or handed to the queue.
+pub const Commands = vc.VkCommandBuffer;
+
+/// A binary semaphore a submission waits on or signals (a swapchain image's acquire and render-finished semaphores).
+pub const Semaphore = vc.VkSemaphore;
+
+/// A Vulkan shader module.
+pub const ShaderModule = struct {
+    handle: vc.VkShaderModule,
+};
+
+/// A pool of timestamp queries.
+pub const QuerySet = struct {
+    pool: vc.VkQueryPool,
+};
+
+/// Vulkan's memory categories (`alloc.Category`): buffers, and optimal-tiling images, kept apart so that
+/// `bufferImageGranularity` never applies.
+pub const memory_linear: alloc.Category = 0;
+pub const memory_optimal: alloc.Category = 1;
+
+/// What can fail while opening a device.
+pub const OpenError = vk.Error || error{MissingFunction};
+
+/// A logical device and its queue.
+pub const Device = struct {
+    /// The physical device it was made on; the core's adapter outlives the device.
+    adapter: *const vk_adapter.Adapter,
+    /// Allocates the lists below.
+    gpa: Allocator,
+    handle: vc.VkDevice,
+    fns: vk.DeviceFns,
+    queue: vc.VkQueue,
+    /// Counts submissions: each signals its serial.
+    timeline: vc.VkSemaphore,
+    cmd_pool: vc.VkCommandPool,
+    /// Command buffers made from the pool, and the ones free for reuse (its capacity is kept at `cmd_total`).
+    cmd_total: usize = 0,
+    free_cmds: std.ArrayList(vc.VkCommandBuffer) = .empty,
+    memory: alloc.Allocator = undefined,
+    /// The wait infos of the semaphores the next submission waits on (`noteWait`).
+    wait_infos: std.ArrayList(vc.VkSemaphoreSubmitInfo) = .empty,
+
+    /// Creates the device on `adapter` with its queue, timeline and command pool. The memory sub-allocator is started by
+    /// `initMemory` once the device is where it stays. A failure leaves nothing behind.
+    pub fn open(gpa: Allocator, instance: *const vk_instance.Instance, adapter: *const vk_adapter.Adapter) OpenError!Device {
+        const handle = try createVkDevice(instance, adapter);
+        const getter: vk.DeviceGetter = .{ .gdpa = instance.fns.vkGetDeviceProcAddr.? };
+        var missing: []const u8 = "";
+        const fns = vk.DeviceDispatch.load(handle, getter, &missing) catch |e| {
+            if (getter.get(handle, "vkDestroyDevice")) |f| {
+                const destroy_device: vc.PFN_vkDestroyDevice = @ptrCast(f);
+                destroy_device.?(handle, null);
+            }
+            return e;
+        };
+        errdefer fns.vkDestroyDevice.?(handle, null);
+
+        var queue: vc.VkQueue = null;
+        fns.vkGetDeviceQueue.?(handle, adapter.desc.queue_family.?, 0, &queue);
+        const timeline = try createTimeline(&fns, handle);
+        errdefer fns.vkDestroySemaphore.?(handle, timeline, null);
+        const pool_info: vc.VkCommandPoolCreateInfo = .{
+            .sType = vc.VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+            .flags = vc.VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+            .queueFamilyIndex = adapter.desc.queue_family.?,
+        };
+        var cmd_pool: vc.VkCommandPool = null;
+        try vk.call(fns.vkCreateCommandPool, .{ handle, &pool_info, null, &cmd_pool });
+        return .{ .adapter = adapter, .gpa = gpa, .handle = handle, .fns = fns, .queue = queue, .timeline = timeline, .cmd_pool = cmd_pool };
+    }
+
+    /// Starts the memory sub-allocator, whose callbacks point at this device: call it where the device stays.
+    pub fn initMemory(self: *Device) Allocator.Error!void {
+        const mem = &self.adapter.desc.memory;
+        var heap_sizes: [vc.VK_MAX_MEMORY_TYPES]u64 = undefined;
+        for (mem.memoryTypes[0..mem.memoryTypeCount], heap_sizes[0..mem.memoryTypeCount]) |ty, *size| size.* = mem.memoryHeaps[ty.heapIndex].size;
+        self.memory = try alloc.Allocator.init(self.gpa, .{ .ctx = self, .allocate = backendAllocate, .free = backendFree }, heap_sizes[0..mem.memoryTypeCount]);
+    }
+
+    /// Destroys what `open` made, without the memory sub-allocator: a device whose `initMemory` failed.
+    pub fn closeUnstarted(self: *Device) void {
+        self.fns.vkDestroyCommandPool.?(self.handle, self.cmd_pool, null);
+        self.fns.vkDestroySemaphore.?(self.handle, self.timeline, null);
+        self.fns.vkDestroyDevice.?(self.handle, null);
+    }
+
+    /// Frees the memory and destroys the command pool, the timeline and the device. Everything made from it is gone already.
+    pub fn close(self: *Device) void {
+        self.wait_infos.deinit(self.gpa);
+        self.free_cmds.deinit(self.gpa);
+        self.memory.deinit();
+        self.closeUnstarted();
+    }
+
+    /// Waits for the device to finish everything (at once on a lost device). A failure is ignored: the device is going.
+    pub fn waitIdle(self: *Device) void {
+        vk.call(self.fns.vkDeviceWaitIdle, .{self.handle}) catch {};
+    }
+
+    // ------------------------------------------------------------ memory
+
+    fn backendAllocate(ctx: *anyopaque, memory_type: u32, size: u64, dedicated_for: u64, category: alloc.Category) hal.Error!alloc.Memory {
+        const self: *Device = @ptrCast(@alignCast(ctx));
+        const dedicated: vc.VkMemoryDedicatedAllocateInfo = .{
+            .sType = vc.VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+            .buffer = if (category == memory_linear) vk.handleFrom(vc.VkBuffer, dedicated_for) else null,
+            .image = if (category == memory_optimal) vk.handleFrom(vc.VkImage, dedicated_for) else null,
+        };
+        const info: vc.VkMemoryAllocateInfo = .{
+            .sType = vc.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .pNext = if (dedicated_for != 0) &dedicated else null,
+            .allocationSize = size,
+            .memoryTypeIndex = memory_type,
+        };
+        var memory: vc.VkDeviceMemory = null;
+        try vk.call(self.fns.vkAllocateMemory, .{ self.handle, &info, null, &memory });
+        const flags = self.adapter.desc.memory.memoryTypes[memory_type].propertyFlags;
+        if (flags & vc.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT == 0) return .{ .handle = vk.handleBits(memory) };
+        var mapped: ?*anyopaque = null;
+        vk.call(self.fns.vkMapMemory, .{ self.handle, memory, 0, vc.VK_WHOLE_SIZE, 0, &mapped }) catch |e| {
+            self.fns.vkFreeMemory.?(self.handle, memory, null);
+            return e;
+        };
+        return .{ .handle = vk.handleBits(memory), .mapped = @ptrCast(mapped) };
+    }
+
+    fn backendFree(ctx: *anyopaque, memory: alloc.Memory) void {
+        const self: *Device = @ptrCast(@alignCast(ctx));
+        self.fns.vkFreeMemory.?(self.handle, vk.handleFrom(vc.VkDeviceMemory, memory.handle), null);
+    }
+
+    // ------------------------------------------------------------ buffers
+
+    /// A buffer of `size` bytes for the WebGPU `usage`, in memory of `class`.
+    pub fn createBuffer(self: *Device, size: u64, usage: u64, class: hal.MemoryClass) hal.Error!vk_buffer.Buffer {
+        return self.makeBuffer(size, vk_buffer.vkUsage(usage), class);
+    }
+
+    /// A staging buffer of `size` bytes the CPU writes and copies read from.
+    pub fn createStagingBuffer(self: *Device, size: u64) hal.Error!vk_buffer.Buffer {
+        return self.makeBuffer(size, vc.VK_BUFFER_USAGE_TRANSFER_SRC_BIT, .upload);
+    }
+
+    fn makeBuffer(self: *Device, size: u64, usage: vc.VkBufferUsageFlags, class: hal.MemoryClass) hal.Error!vk_buffer.Buffer {
+        const info: vc.VkBufferCreateInfo = .{
+            .sType = vc.VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            .size = size,
+            .usage = usage,
+            .sharingMode = vc.VK_SHARING_MODE_EXCLUSIVE,
+        };
+        var buf: vc.VkBuffer = null;
+        try vk.call(self.fns.vkCreateBuffer, .{ self.handle, &info, null, &buf });
+        errdefer self.fns.vkDestroyBuffer.?(self.handle, buf, null);
+
+        var dedicated: vc.VkMemoryDedicatedRequirements = .{ .sType = vc.VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS };
+        var req: vc.VkMemoryRequirements2 = .{ .sType = vc.VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, .pNext = &dedicated };
+        const req_info: vc.VkBufferMemoryRequirementsInfo2 = .{ .sType = vc.VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2, .buffer = buf };
+        self.fns.vkGetBufferMemoryRequirements2.?(self.handle, &req_info, &req);
+        const props = &self.adapter.desc.memory;
+        const required, const preferred = vk_buffer.classFlags(class);
+        const memory_type = vk_buffer.chooseMemoryType(props, req.memoryRequirements.memoryTypeBits, required, preferred) orelse return error.OutOfDeviceMemory;
+        const flags = props.memoryTypes[memory_type].propertyFlags;
+        var need = req.memoryRequirements.size;
+        var alignment = req.memoryRequirements.alignment;
+        if (flags & vc.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT != 0 and flags & vc.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT == 0) {
+            // Flushes and invalidates cover whole atoms; this buffer's atoms must be its own.
+            const atom = self.atomSize();
+            alignment = @max(alignment, atom);
+            need = std.mem.alignForward(u64, need, atom);
+        }
+        const allocation = try self.memory.alloc(.{
+            .size = need,
+            .alignment = alignment,
+            .memory_type = memory_type,
+            .category = memory_linear,
+            .prefers_dedicated = dedicated.prefersDedicatedAllocation != 0 or dedicated.requiresDedicatedAllocation != 0,
+            .resource = vk.handleBits(buf),
+        });
+        errdefer self.memory.free(allocation);
+        const bind: vc.VkBindBufferMemoryInfo = .{
+            .sType = vc.VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO,
+            .buffer = buf,
+            .memory = vk.handleFrom(vc.VkDeviceMemory, allocation.memory),
+            .memoryOffset = allocation.offset,
+        };
+        try vk.call(self.fns.vkBindBufferMemory2, .{ self.handle, 1, &bind });
+        return .{ .buffer = buf, .allocation = allocation, .coherent = flags & vc.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT != 0 };
+    }
+
+    fn atomSize(self: *const Device) u64 {
+        return @max(self.adapter.desc.limits.nonCoherentAtomSize, 1);
+    }
+
+    /// Destroys a buffer and frees its memory; the GPU no longer uses it.
+    pub fn destroyBuffer(self: *Device, b: vk_buffer.Buffer) void {
+        self.fns.vkDestroyBuffer.?(self.handle, b.buffer, null);
+        self.memory.free(b.allocation);
+    }
+
+    /// Flushes or invalidates `[offset, offset + size)` of a buffer in non-coherent memory, rounded out to `nonCoherentAtomSize` (the
+    /// allocation owns whole atoms, see `makeBuffer`, so the range never reaches a neighbour).
+    pub fn syncBuffer(self: *Device, b: *const vk_buffer.Buffer, offset: u64, size: u64, how: hal.HostSync) hal.Error!void {
+        const a = b.allocation;
+        const atom = self.atomSize();
+        const begin = std.mem.alignBackward(u64, a.offset + offset, atom);
+        const end = @min(std.mem.alignForward(u64, a.offset + offset + size, atom), a.block_size);
+        const range: vc.VkMappedMemoryRange = .{
+            .sType = vc.VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+            .memory = vk.handleFrom(vc.VkDeviceMemory, a.memory),
+            .offset = begin,
+            .size = end - begin,
+        };
+        switch (how) {
+            .flush => try vk.call(self.fns.vkFlushMappedMemoryRanges, .{ self.handle, 1, &range }),
+            .invalidate => try vk.call(self.fns.vkInvalidateMappedMemoryRanges, .{ self.handle, 1, &range }),
+        }
+    }
+
+    // ------------------------------------------------------------ textures
+
+    /// An image for a texture of `info` made of `r`, bound to device-local memory.
+    pub fn createTexture(self: *Device, info: texture.Info, r: format.Resolved) hal.Error!vk_texture.Texture {
+        const image_info = vk_texture.imageInfo(info, r);
+        var image: vc.VkImage = null;
+        try vk.call(self.fns.vkCreateImage, .{ self.handle, &image_info, null, &image });
+        errdefer self.fns.vkDestroyImage.?(self.handle, image, null);
+
+        var dedicated: vc.VkMemoryDedicatedRequirements = .{ .sType = vc.VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS };
+        var req: vc.VkMemoryRequirements2 = .{ .sType = vc.VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, .pNext = &dedicated };
+        const req_info: vc.VkImageMemoryRequirementsInfo2 = .{ .sType = vc.VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2, .image = image };
+        self.fns.vkGetImageMemoryRequirements2.?(self.handle, &req_info, &req);
+        const required, const preferred = vk_buffer.classFlags(.device_local);
+        const memory_type = vk_buffer.chooseMemoryType(&self.adapter.desc.memory, req.memoryRequirements.memoryTypeBits, required, preferred) orelse return error.OutOfDeviceMemory;
+        const allocation = try self.memory.alloc(.{
+            .size = req.memoryRequirements.size,
+            .alignment = req.memoryRequirements.alignment,
+            .memory_type = memory_type,
+            .category = memory_optimal,
+            .prefers_dedicated = dedicated.prefersDedicatedAllocation != 0 or dedicated.requiresDedicatedAllocation != 0,
+            .resource = vk.handleBits(image),
+        });
+        errdefer self.memory.free(allocation);
+        const bind: vc.VkBindImageMemoryInfo = .{
+            .sType = vc.VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO,
+            .image = image,
+            .memory = vk.handleFrom(vc.VkDeviceMemory, allocation.memory),
+            .memoryOffset = allocation.offset,
+        };
+        try vk.call(self.fns.vkBindImageMemory2, .{ self.handle, 1, &bind });
+        return .{ .image = image, .allocation = allocation };
+    }
+
+    /// Destroys an image the device made and frees its memory; the GPU no longer uses it.
+    pub fn destroyTexture(self: *Device, tex: vk_texture.Texture) void {
+        self.fns.vkDestroyImage.?(self.handle, tex.image, null);
+        if (tex.allocation) |a| self.memory.free(a);
+    }
+
+    /// A view of `info` on `tex`, an image of `r`.
+    pub fn createView(self: *Device, tex: *const vk_texture.Texture, info: texture.ViewInfo, r: format.Resolved) hal.Error!vk_texture.TextureView {
+        const view_info = vk_texture.viewInfo(tex.image, info, r);
+        var view: vc.VkImageView = null;
+        try vk.call(self.fns.vkCreateImageView, .{ self.handle, &view_info, null, &view });
+        return .{ .handle = view };
+    }
+
+    /// Destroys a view; nothing uses it any more.
+    pub fn destroyView(self: *Device, view: vk_texture.TextureView) void {
+        self.fns.vkDestroyImageView.?(self.handle, view.handle, null);
+    }
+
+    // ------------------------------------------------------------ samplers, shader modules, query sets
+
+    /// The sampler of `d`, a descriptor the core validated.
+    pub fn createSampler(self: *Device, d: *const c.WGPUSamplerDescriptor) hal.Error!vk_sampler.Sampler {
+        const desc = &self.adapter.desc;
+        const info = vk_sampler.createInfo(d, desc.features.sampler_anisotropy, desc.limits.maxSamplerAnisotropy);
+        var handle: vc.VkSampler = null;
+        try vk.call(self.fns.vkCreateSampler, .{ self.handle, &info, null, &handle });
+        return .{ .handle = handle };
+    }
+
+    /// Destroys a sampler; nothing uses it any more.
+    pub fn destroySampler(self: *Device, s: vk_sampler.Sampler) void {
+        self.fns.vkDestroySampler.?(self.handle, s.handle, null);
+    }
+
+    /// The shader module of the SPIR-V `words`.
+    pub fn createShaderModule(self: *Device, words: []const u32) hal.Error!ShaderModule {
+        const info: vc.VkShaderModuleCreateInfo = .{
+            .sType = vc.VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+            .codeSize = words.len * 4,
+            .pCode = words.ptr,
+        };
+        var handle: vc.VkShaderModule = null;
+        try vk.call(self.fns.vkCreateShaderModule, .{ self.handle, &info, null, &handle });
+        return .{ .handle = handle };
+    }
+
+    /// Destroys a shader module.
+    pub fn destroyShaderModule(self: *Device, m: ShaderModule) void {
+        self.fns.vkDestroyShaderModule.?(self.handle, m.handle, null);
+    }
+
+    /// A pool of `count` timestamp queries.
+    pub fn createQuerySet(self: *Device, count: u32) hal.Error!QuerySet {
+        const info: vc.VkQueryPoolCreateInfo = .{
+            .sType = vc.VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+            .queryType = vc.VK_QUERY_TYPE_TIMESTAMP,
+            .queryCount = count,
+        };
+        var pool: vc.VkQueryPool = null;
+        try vk.call(self.fns.vkCreateQueryPool, .{ self.handle, &info, null, &pool });
+        return .{ .pool = pool };
+    }
+
+    /// Destroys a query pool; the GPU no longer uses it.
+    pub fn destroyQuerySet(self: *Device, q: QuerySet) void {
+        self.fns.vkDestroyQueryPool.?(self.handle, q.pool, null);
+    }
+
+    // ------------------------------------------------------------ commands and the queue
+
+    /// A command buffer in the recording state: a recycled one or a new one.
+    pub fn beginCommands(self: *Device) hal.Error!Commands {
+        var cmd: vc.VkCommandBuffer = null;
+        const recycled = self.free_cmds.pop();
+        if (recycled) |old| {
+            cmd = old;
+        } else {
+            self.free_cmds.ensureTotalCapacity(self.gpa, self.cmd_total + 1) catch return error.OutOfHostMemory;
+            const info: vc.VkCommandBufferAllocateInfo = .{
+                .sType = vc.VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                .commandPool = self.cmd_pool,
+                .level = vc.VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                .commandBufferCount = 1,
+            };
+            try vk.call(self.fns.vkAllocateCommandBuffers, .{ self.handle, &info, &cmd });
+            self.cmd_total += 1;
+        }
+        errdefer self.free_cmds.appendAssumeCapacity(cmd);
+        if (recycled != null) try vk.call(self.fns.vkResetCommandBuffer, .{ cmd, 0 });
+        const begin: vc.VkCommandBufferBeginInfo = .{
+            .sType = vc.VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            .flags = vc.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+        };
+        try vk.call(self.fns.vkBeginCommandBuffer, .{ cmd, &begin });
+        return cmd;
+    }
+
+    /// Takes back a command buffer whose submission completed, or that was never submitted. Cannot fail: `beginCommands` kept room.
+    pub fn recycleCommands(self: *Device, cmd: Commands) void {
+        self.free_cmds.appendAssumeCapacity(cmd);
+    }
+
+    /// Makes `semaphore` a wait of the next submission, at every stage.
+    pub fn noteWait(self: *Device, semaphore: Semaphore) error{OutOfMemory}!void {
+        try self.wait_infos.append(self.gpa, .{
+            .sType = vc.VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+            .semaphore = semaphore,
+            .stageMask = vc.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+        });
+    }
+
+    /// Forgets the waits noted since the last submission.
+    pub fn clearWaits(self: *Device) void {
+        self.wait_infos.clearRetainingCapacity();
+    }
+
+    /// Ends `cmds` and hands them to the queue as one submission that waits on the noted semaphores and signals `serial` on the
+    /// timeline, and `signal` if given. The caller holds the queue. On `DeviceLost` the queue is drained first: whatever it still
+    /// runs must finish before the loss frees what it uses (a lost GPU is idle at once; an injected loss, `fault.failDriver`,
+    /// leaves the real one running earlier work).
+    pub fn submit(self: *Device, cmds: []const Commands, serial: u64, signal: ?Semaphore) hal.Error!void {
+        var infos: [2]vc.VkCommandBufferSubmitInfo = undefined;
+        for (cmds, infos[0..cmds.len]) |cmd, *info| {
+            try vk.call(self.fns.vkEndCommandBuffer, .{cmd});
+            info.* = .{ .sType = vc.VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cmd };
+        }
+        var signals: [2]vc.VkSemaphoreSubmitInfo = .{ .{
+            .sType = vc.VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+            .semaphore = self.timeline,
+            .value = serial,
+            .stageMask = vc.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+        }, .{
+            .sType = vc.VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+            .semaphore = signal orelse null,
+            .stageMask = vc.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+        } };
+        const info: vc.VkSubmitInfo2 = .{
+            .sType = vc.VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+            .waitSemaphoreInfoCount = @intCast(self.wait_infos.items.len),
+            .pWaitSemaphoreInfos = self.wait_infos.items.ptr,
+            .commandBufferInfoCount = @intCast(cmds.len),
+            .pCommandBufferInfos = &infos,
+            .signalSemaphoreInfoCount = if (signal != null) 2 else 1,
+            .pSignalSemaphoreInfos = &signals,
+        };
+        vk.call(self.fns.vkQueueSubmit2, .{ self.queue, 1, &info, null }) catch |e| {
+            if (e == error.DeviceLost) _ = self.fns.vkQueueWaitIdle.?(self.queue);
+            return e;
+        };
+    }
+
+    /// The last serial the GPU finished (the timeline's value).
+    pub fn completed(self: *Device) hal.Error!u64 {
+        var value: u64 = 0;
+        try vk.call(self.fns.vkGetSemaphoreCounterValue, .{ self.handle, self.timeline, &value });
+        return value;
+    }
+
+    /// Waits until the GPU finishes serial `serial`, for at most `timeout_ns`: `error.Timeout` if it does not.
+    pub fn wait(self: *Device, serial: u64, timeout_ns: u64) hal.Error!void {
+        var value = serial;
+        const info: vc.VkSemaphoreWaitInfo = .{
+            .sType = vc.VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+            .semaphoreCount = 1,
+            .pSemaphores = &self.timeline,
+            .pValues = &value,
+        };
+        try vk.call(self.fns.vkWaitSemaphores, .{ self.handle, &info, timeout_ns });
+    }
+
+    /// Waits until the queue has finished everything it was given, presentation included. The caller holds the queue.
+    pub fn waitQueue(self: *Device) hal.Error!void {
+        try vk.call(self.fns.vkQueueWaitIdle, .{self.queue});
+    }
+
+    /// Records a zero fill of `[offset, offset + size)` of `b` (both multiples of 4).
+    pub fn clearBuffer(self: *Device, cmd: Commands, b: *const vk_buffer.Buffer, offset: u64, size: u64) void {
+        self.fns.vkCmdFillBuffer.?(cmd, b.buffer, offset, size, 0);
+    }
+};
+
+fn createVkDevice(instance: *const vk_instance.Instance, adapter: *const vk_adapter.Adapter) vk.Error!vc.VkDevice {
+    const f = adapter.desc.features;
+    var v13: vc.VkPhysicalDeviceVulkan13Features = .{
+        .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+        .synchronization2 = vc.VK_TRUE,
+        .dynamicRendering = vc.VK_TRUE,
+        .maintenance4 = vc.VK_TRUE,
+        // Vulkan 1.3 requires all three; the SPIR-V from the WGSL front end relies on them (`spirv-emitter.md`).
+        .robustImageAccess = vc.VK_TRUE,
+        .shaderDemoteToHelperInvocation = vc.VK_TRUE,
+        .shaderZeroInitializeWorkgroupMemory = vc.VK_TRUE,
+    };
+    var v12: vc.VkPhysicalDeviceVulkan12Features = .{
+        .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+        .pNext = &v13,
+        .timelineSemaphore = vc.VK_TRUE,
+        .uniformBufferStandardLayout = vc.VK_TRUE,
+    };
+    var features: vc.VkPhysicalDeviceFeatures2 = .{
+        .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+        .pNext = &v12,
+        .features = .{
+            .independentBlend = vc.VK_TRUE,
+            .fragmentStoresAndAtomics = vc.VK_TRUE,
+            .fullDrawIndexUint32 = vc.VK_TRUE,
+            .depthBiasClamp = vc.VK_TRUE,
+            .robustBufferAccess = vc.VK_TRUE,
+            .samplerAnisotropy = @intFromBool(f.sampler_anisotropy),
+            .shaderStorageImageExtendedFormats = @intFromBool(f.shader_storage_image_extended_formats),
+            .shaderStorageImageWriteWithoutFormat = @intFromBool(f.shader_storage_image_write_without_format),
+            .sampleRateShading = @intFromBool(f.sample_rate_shading),
+        },
+    };
+    const priority: f32 = 1.0;
+    const queue_info: vc.VkDeviceQueueCreateInfo = .{
+        .sType = vc.VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+        .queueFamilyIndex = adapter.desc.queue_family.?,
+        .queueCount = 1,
+        .pQueuePriorities = &priority,
+    };
+    const swapchain = [_][*:0]const u8{"VK_KHR_swapchain"};
+    const info: vc.VkDeviceCreateInfo = .{
+        .sType = vc.VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+        .pNext = &features,
+        .queueCreateInfoCount = 1,
+        .pQueueCreateInfos = &queue_info,
+        .enabledExtensionCount = @intFromBool(adapter.desc.has_swapchain),
+        .ppEnabledExtensionNames = @ptrCast(&swapchain),
+    };
+    var handle: vc.VkDevice = null;
+    try vk.call(instance.fns.vkCreateDevice, .{ adapter.physical, &info, null, &handle });
+    return handle;
+}
+
+fn createTimeline(fns: *const vk.DeviceFns, device: vc.VkDevice) vk.Error!vc.VkSemaphore {
+    var type_info: vc.VkSemaphoreTypeCreateInfo = .{
+        .sType = vc.VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+        .semaphoreType = vc.VK_SEMAPHORE_TYPE_TIMELINE,
+        .initialValue = 0,
+    };
+    const info: vc.VkSemaphoreCreateInfo = .{ .sType = vc.VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &type_info };
+    var semaphore: vc.VkSemaphore = null;
+    try vk.call(fns.vkCreateSemaphore, .{ device, &info, null, &semaphore });
+    return semaphore;
+}

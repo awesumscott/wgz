@@ -464,7 +464,7 @@ pub const BindGroupLayout = struct {
             .pBindings = bindings.ptr,
         };
         var handle: vc.VkDescriptorSetLayout = null;
-        vk.call(dev.fns.vkCreateDescriptorSetLayout, .{ dev.handle, &info, null, &handle }) catch |e| {
+        vk.call(dev.hal.vulkan.fns.vkCreateDescriptorSetLayout, .{ dev.hal.vulkan.handle, &info, null, &handle }) catch |e| {
             dev.failCreation(op, "bind group layout", e);
             return e;
         };
@@ -475,7 +475,7 @@ pub const BindGroupLayout = struct {
     /// Frees the layout.
     pub fn destroy(self: *BindGroupLayout) void {
         const dev = self.device;
-        if (self.handle != null) dev.fns.vkDestroyDescriptorSetLayout.?(dev.handle, self.handle, null);
+        if (self.handle != null) dev.hal.vulkan.fns.vkDestroyDescriptorSetLayout.?(dev.hal.vulkan.handle, self.handle, null);
         dev.gpa().free(self.entries);
         self.object.poison();
         dev.gpa().destroy(self);
@@ -574,7 +574,7 @@ pub const PipelineLayout = struct {
             .pSetLayouts = sets.ptr,
         };
         var handle: vc.VkPipelineLayout = null;
-        vk.call(dev.fns.vkCreatePipelineLayout, .{ dev.handle, &info, null, &handle }) catch |e| {
+        vk.call(dev.hal.vulkan.fns.vkCreatePipelineLayout, .{ dev.hal.vulkan.handle, &info, null, &handle }) catch |e| {
             dev.failCreation(op, "pipeline layout", e);
             return e;
         };
@@ -586,7 +586,7 @@ pub const PipelineLayout = struct {
     /// Frees the layout and drops its references.
     pub fn destroy(self: *PipelineLayout) void {
         const dev = self.device;
-        if (self.handle != null) dev.fns.vkDestroyPipelineLayout.?(dev.handle, self.handle, null);
+        if (self.handle != null) dev.hal.vulkan.fns.vkDestroyPipelineLayout.?(dev.hal.vulkan.handle, self.handle, null);
         for (self.groups) |g| object.release(g);
         dev.gpa().free(self.groups);
         self.object.poison();

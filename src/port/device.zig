@@ -1,24 +1,24 @@
-//! The device: `VkDevice`, its one queue, the timeline semaphore that numbers submissions, the memory sub-allocator, pending
-//! writes, loss, `retire` and `poll`. The queue is a field of the device (`GetQueue` adds a public reference and `QueueRelease`
+//! The device: the backend's device and queue (`hal.Device`), the serials that number submissions, pending writes, the deferred
+//! frees, loss, `retire` and `poll`. The queue is a field of the device (`GetQueue` adds a public reference and `QueueRelease`
 //! drops one).
 //!
 //! Locking: the device mutex guards the serials, the submissions, pending writes, the deferred frees, the allocator and the
 //! state of every buffer. Callbacks fire with no lock held, GPU waits happen with no lock held (`poll` reads its target under the
 //! lock, waits, then retires under the lock again), and references to objects are dropped with no lock held, because the last
 //! one destroys the object, which takes the lock. The device mutex is never held while taking the instance mutex. The queue mutex
-//! guards the `VkQueue`: whatever submits takes it before the device mutex (`lockForFlush`, or both at once as `Queue.submit` and
-//! the present do) and holds it across `vkQueueSubmit2`; a present or the idle wait of a swapchain's destruction takes it alone.
+//! guards the backend's queue: whatever submits takes it before the device mutex (`lockForFlush`, or both at once as `Queue.submit`
+//! and the present do) and holds it across the submit; a present or the idle wait of a swapchain's destruction takes it alone.
 //! The device mutex is never held while waiting for the queue, so a present that blocks in the driver stalls only the threads that
 //! want the queue. The exception is a submit that fails with `DEVICE_LOST`, which waits for the queue to idle before the loss frees
 //! what earlier submissions use.
 const std = @import("std");
 const c = @import("c");
 const fault = @import("fault");
-const vk = @import("vk.zig");
 const object = @import("object.zig");
 const events = @import("events.zig");
 const errors = @import("errors.zig");
-const alloc = @import("alloc.zig");
+const hal = @import("hal.zig");
+const format = @import("format.zig");
 const adapter_mod = @import("adapter.zig");
 const buffer_mod = @import("buffer.zig");
 const texture_mod = @import("texture.zig");
@@ -31,7 +31,6 @@ const query_mod = @import("query.zig");
 const Instance = @import("instance.zig").Instance;
 
 const Allocator = std.mem.Allocator;
-const vc = vk.c;
 const Adapter = adapter_mod.Adapter;
 const Buffer = buffer_mod.Buffer;
 const Texture = texture_mod.Texture;
@@ -45,10 +44,10 @@ const QuerySet = query_mod.QuerySet;
 pub const default_hang_timeout_ms: u32 = 10_000;
 
 /// What can fail while making a device.
-pub const CreateError = vk.Error || Allocator.Error || error{MissingFunction};
+pub const CreateError = hal.Device.OpenError || Allocator.Error;
 
-/// What can go wrong submitting work: Vulkan failing. (The host memory it needs is reserved by the caller beforehand.)
-pub const SubmitError = vk.Error;
+/// What can go wrong submitting work: the backend failing. (The host memory it needs is reserved by the caller beforehand.)
+pub const SubmitError = hal.Error;
 
 /// An object a submission or pending write keeps alive until the GPU is done with it.
 pub const Ref = union(enum) {
@@ -74,11 +73,10 @@ pub const Ref = union(enum) {
     }
 };
 
-/// A buffer, image or staging copy that is not free to destroy until `serial` has completed.
+/// A buffer, texture, staging copy or query set that is not free to destroy until `serial` has completed.
 const Deferred = struct {
     serial: u64,
-    resource: union(enum) { buffer: vc.VkBuffer, image: vc.VkImage, query_pool: vc.VkQueryPool },
-    allocation: ?alloc.Allocation,
+    resource: union(enum) { buffer: hal.Buffer, texture: hal.Texture, query_set: hal.QuerySet },
 };
 
 /// Work handed to the queue under one serial.
@@ -86,7 +84,7 @@ const Submission = struct {
     next: ?*Submission = null,
     serial: u64,
     /// The command buffers to recycle once it completes.
-    cmds: [2]vc.VkCommandBuffer = .{ null, null },
+    cmds: [2]hal.Commands = undefined,
     cmd_count: u8 = 0,
     /// Released (outside the lock) once it completes.
     refs: std.ArrayList(Ref) = .empty,
@@ -95,7 +93,7 @@ const Submission = struct {
 /// The `writeBuffer`/zero-init/mapped-at-creation copies not yet submitted. Their command buffer goes out first in the next
 /// submission.
 const PendingWrites = struct {
-    cmd: vc.VkCommandBuffer = null,
+    cmd: ?hal.Commands = null,
     refs: std.ArrayList(Ref) = .empty,
     /// Whether a buffer the CPU may map to read is written, so the buffer ends with a host barrier.
     host_barrier: bool = false,
@@ -114,7 +112,7 @@ pub const Queue = struct {
 
     /// Nanoseconds per timestamp tick.
     pub fn timestampPeriod(self: *Queue) f32 {
-        return self.device().adapter.desc.limits.timestampPeriod;
+        return self.device().adapter.hal.timestampPeriod();
     }
 };
 
@@ -128,18 +126,16 @@ pub const Device = struct {
     /// Tags this device's callbacks; unlike the address it is never reused.
     id: u64,
     adapter: *Adapter,
-    handle: vc.VkDevice,
-    fns: vk.DeviceFns,
-    vk_queue: vc.VkQueue,
+    /// The backend's device and queue, guarded by `mutex` except for the queue, which `queue_mutex` guards.
+    hal: hal.Device,
     queue: Queue,
-    /// Guards `vk_queue`. Whoever submits takes it before `mutex` and keeps it across the submit; presenting and the idle wait before
-    /// a swapchain is destroyed take it alone. Nothing waits for it while holding `mutex`, so a present that blocks in the driver
-    /// does not hold up threads that only need the device.
+    /// Guards the backend's queue. Whoever submits takes it before `mutex` and keeps it across the submit; presenting and the idle
+    /// wait before a swapchain is destroyed take it alone. Nothing waits for it while holding `mutex`, so a present that blocks in
+    /// the driver does not hold up threads that only need the device.
     queue_mutex: object.Mutex = .{},
     /// Guards everything below that is not set once at creation.
     mutex: object.Mutex = .{},
     /// Counts submissions: `submitted` is the last serial handed to the queue, `completed` the last the GPU reached.
-    timeline: vc.VkSemaphore,
     submitted: u64 = 0,
     completed: u64 = 0,
     hang_timeout_ms: u32 = default_hang_timeout_ms,
@@ -154,31 +150,25 @@ pub const Device = struct {
     /// Set when the last public reference is gone. Nothing may start GPU work after that (nobody could retire it, and its
     /// references would keep the device alive for ever): `mapAsync` is aborted and a mapped-at-creation upload is dropped.
     closed: std.atomic.Value(bool) = .init(false),
-    /// Set when the GPU itself is gone (`VK_ERROR_DEVICE_LOST`), so nothing it was using needs to outlive the loss. A device that
+    /// Set when the GPU itself is gone (`hal.Error.DeviceLost`), so nothing it was using needs to outlive the loss. A device that
     /// is only declared lost because a submission did not complete in time is not dead: the GPU may still be running, and
     /// what it uses is freed when it says it is done (or when the device is destroyed, after it has drained).
     gpu_dead: std.atomic.Value(bool) = .init(false),
 
-    cmd_pool: vc.VkCommandPool = null,
-    /// Command buffers made from the pool, and the ones free for reuse (its capacity is kept at `cmd_total`).
-    cmd_total: usize = 0,
-    free_cmds: std.ArrayList(vc.VkCommandBuffer) = .empty,
-    memory: alloc.Allocator = undefined,
     pending: PendingWrites = .{},
     /// Submissions in serial order, oldest first.
     sub_head: ?*Submission = null,
     sub_tail: ?*Submission = null,
     deferred: std.ArrayList(Deferred) = .empty,
-    /// Vulkan buffers made by `createBufferLocked` and not yet destroyed; `deferred` has room for all of them.
+    /// Buffers, textures and query sets made by the `create*Locked` calls and not yet destroyed; `deferred` has room for all of them.
     resources: usize = 0,
     /// Buffers whose `mapAsync` waits for a serial that has not completed yet.
     waiting_maps: std.ArrayList(*Buffer) = .empty,
     /// A loss found where nothing could deliver it, for the next `retire` to return.
     lost_report: ?events.Entry = null,
-    /// The acquire semaphores the commands recorded since the last submission wait for: the slots, and the wait infos made from them
-    /// (same length).
+    /// The acquire semaphores the commands recorded since the last submission wait for (the backend notes the same waits,
+    /// `hal.Device.noteWait`).
     waits: std.ArrayList(*surface_mod.Slot) = .empty,
-    wait_infos: std.ArrayList(vc.VkSemaphoreSubmitInfo) = .empty,
     /// A wait could not be noted (out of memory while recording, where nothing can unwind): the next submission fails.
     waits_failed: bool = false,
     /// The descriptor pools bind groups take their sets from.
@@ -199,57 +189,27 @@ pub const Device = struct {
     /// Creates a device on `adapter` with the already validated `features` and `limits`. Takes a reference to the adapter.
     pub fn create(adapter: *Adapter, desc: *const c.WGPUDeviceDescriptor, features: adapter_mod.FeatureSet, limits: adapter_mod.Limits) CreateError!*Device {
         const inst = adapter.instance;
-        const live = inst.live();
         const allocator = inst.allocator();
         const self = try allocator.create(Device);
         errdefer allocator.destroy(self);
 
-        const handle = try createVkDevice(live, adapter);
-        const getter: vk.DeviceGetter = .{ .gdpa = live.fns.vkGetDeviceProcAddr.? };
-        var missing: []const u8 = "";
-        const fns = vk.DeviceDispatch.load(handle, getter, &missing) catch |e| {
-            if (getter.get(handle, "vkDestroyDevice")) |f| {
-                const destroy_device: vc.PFN_vkDestroyDevice = @ptrCast(f);
-                destroy_device.?(handle, null);
-            }
-            return e;
-        };
-        errdefer fns.vkDestroyDevice.?(handle, null);
-
-        var queue: vc.VkQueue = null;
-        fns.vkGetDeviceQueue.?(handle, adapter.desc.queue_family.?, 0, &queue);
-        const timeline = try createTimeline(&fns, handle);
-        errdefer fns.vkDestroySemaphore.?(handle, timeline, null);
-        const pool_info: vc.VkCommandPoolCreateInfo = .{
-            .sType = vc.VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
-            .flags = vc.VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
-            .queueFamilyIndex = adapter.desc.queue_family.?,
-        };
-        var cmd_pool: vc.VkCommandPool = null;
-        try vk.call(fns.vkCreateCommandPool, .{ handle, &pool_info, null, &cmd_pool });
-        errdefer fns.vkDestroyCommandPool.?(handle, cmd_pool, null);
-
-        const mem = &adapter.desc.memory;
-        var heap_sizes: [vc.VK_MAX_MEMORY_TYPES]u64 = undefined;
-        for (mem.memoryTypes[0..mem.memoryTypeCount], heap_sizes[0..mem.memoryTypeCount]) |ty, *size| size.* = mem.memoryHeaps[ty.heapIndex].size;
-
+        const backend = try hal.Device.open(allocator, inst.live(), &adapter.hal);
         self.* = .{
             .object = .init(.device),
             .id = inst.nextId(),
             .adapter = adapter,
-            .handle = handle,
-            .fns = fns,
-            .vk_queue = queue,
+            .hal = backend,
             .queue = .{ .object = .init(.queue) },
-            .timeline = timeline,
             .features = features,
             .limits = limits,
             .sink = .{ .info = desc.uncapturedErrorCallbackInfo },
             .lost_info = desc.deviceLostCallbackInfo,
-            .cmd_pool = cmd_pool,
         };
-        self.memory = try alloc.Allocator.init(allocator, self.memoryBackend(), heap_sizes[0..mem.memoryTypeCount]);
-        errdefer self.memory.deinit();
+        self.hal.initMemory() catch |e| {
+            self.hal.closeUnstarted();
+            return e;
+        };
+        errdefer self.hal.close();
         try inst.registerDevice(self);
         object.retain(adapter);
         return self;
@@ -263,7 +223,7 @@ pub const Device = struct {
         inst.unregisterDevice(self);
         inst.forgetDevice(self.id);
         const was_lost = self.lost.load(.acquire);
-        vk.call(self.fns.vkDeviceWaitIdle, .{self.handle}) catch {}; // returns at once on a device that is really lost
+        self.hal.waitIdle(); // returns at once on a device that is really lost
         const allocator = self.gpa();
         std.debug.assert(self.pending.refs.items.len == 0 and self.waiting_maps.items.len == 0);
         self.pending.refs.deinit(allocator);
@@ -272,13 +232,8 @@ pub const Device = struct {
         self.deferred.deinit(allocator);
         self.waiting_maps.deinit(allocator);
         self.waits.deinit(allocator);
-        self.wait_infos.deinit(allocator);
-        self.free_cmds.deinit(allocator);
-        self.memory.deinit();
         self.pools.deinit(self);
-        self.fns.vkDestroyCommandPool.?(self.handle, self.cmd_pool, null);
-        self.fns.vkDestroySemaphore.?(self.handle, self.timeline, null);
-        self.fns.vkDestroyDevice.?(self.handle, null);
+        self.hal.close();
         if (!was_lost and self.lost_info.callback != null) {
             inst.deliver(.{
                 .tag = self.id,
@@ -340,7 +295,7 @@ pub const Device = struct {
         self.sink.fail(object.handleOf(c.WGPUDevice, self), kind_, op, fmt, args);
     }
 
-    /// Reports that creating the Vulkan object `what` for the call `op` failed with `e`: a lost GPU loses the device, anything else is
+    /// Reports that creating the backend object `what` for the call `op` failed with `e`: a lost GPU loses the device, anything else is
     /// an out-of-memory error of the call. Caller holds no lock; the object it was making is then invalid.
     pub fn failCreation(self: *Device, comptime op: []const u8, comptime what: []const u8, e: anyerror) void {
         if (e == error.DeviceLost) {
@@ -365,7 +320,7 @@ pub const Device = struct {
         return .{ .tag = self.id, .message = message, .payload = .{ .lost = .{ .info = self.lost_info, .reason = reason, .device = object.handleOf(c.WGPUDevice, self) } } };
     }
 
-    /// Loses the device because the Vulkan call `what` failed with `e`. Caller holds the mutex; the report (if any) goes in `out`.
+    /// Loses the device because the backend call `what` failed with `e`. Caller holds the mutex; the report (if any) goes in `out`.
     pub fn loseOnError(self: *Device, comptime what: []const u8, e: anyerror, out: *?events.Entry) void {
         if (e == error.DeviceLost) self.gpu_dead.store(true, .release);
         if (self.loseLocked(c.WGPUDeviceLostReason_Unknown, .print("the device was lost: " ++ what ++ " failed with {t}", .{e}))) |entry| {
@@ -373,180 +328,74 @@ pub const Device = struct {
         }
     }
 
-    // ------------------------------------------------------------ memory
+    // ------------------------------------------------------------ resources
 
-    /// Vulkan's memory categories (`alloc.Category`): buffers, and optimal-tiling images, kept apart so that
-    /// `bufferImageGranularity` never applies.
-    const memory_linear: alloc.Category = 0;
-    const memory_optimal: alloc.Category = 1;
-
-    fn memoryBackend(self: *Device) alloc.Backend {
-        return .{ .ctx = self, .allocate = backendAllocate, .free = backendFree };
-    }
-
-    fn backendAllocate(ctx: *anyopaque, memory_type: u32, size: u64, dedicated_for: u64, category: alloc.Category) vk.Error!alloc.Memory {
-        const self: *Device = @ptrCast(@alignCast(ctx));
-        const dedicated: vc.VkMemoryDedicatedAllocateInfo = .{
-            .sType = vc.VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
-            .buffer = if (category == memory_linear) vk.handleFrom(vc.VkBuffer, dedicated_for) else null,
-            .image = if (category == memory_optimal) vk.handleFrom(vc.VkImage, dedicated_for) else null,
-        };
-        const info: vc.VkMemoryAllocateInfo = .{
-            .sType = vc.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-            .pNext = if (dedicated_for != 0) &dedicated else null,
-            .allocationSize = size,
-            .memoryTypeIndex = memory_type,
-        };
-        var memory: vc.VkDeviceMemory = null;
-        try vk.call(self.fns.vkAllocateMemory, .{ self.handle, &info, null, &memory });
-        const flags = self.adapter.desc.memory.memoryTypes[memory_type].propertyFlags;
-        if (flags & vc.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT == 0) return .{ .handle = vk.handleBits(memory) };
-        var mapped: ?*anyopaque = null;
-        vk.call(self.fns.vkMapMemory, .{ self.handle, memory, 0, vc.VK_WHOLE_SIZE, 0, &mapped }) catch |e| {
-            self.fns.vkFreeMemory.?(self.handle, memory, null);
-            return e;
-        };
-        return .{ .handle = vk.handleBits(memory), .mapped = @ptrCast(mapped) };
-    }
-
-    fn backendFree(ctx: *anyopaque, memory: alloc.Memory) void {
-        const self: *Device = @ptrCast(@alignCast(ctx));
-        self.fns.vkFreeMemory.?(self.handle, vk.handleFrom(vc.VkDeviceMemory, memory.handle), null);
-    }
-
-    /// A buffer of `size` bytes with `usage`, bound to memory of the given class. Caller holds the mutex.
-    pub fn createBufferLocked(self: *Device, size: u64, usage: vc.VkBufferUsageFlags, class: buffer_mod.MemoryClass) vk.Error!buffer_mod.Memory {
-        // Every buffer made may end up in the deferred list; make room now so that freeing one can never fail.
+    /// Makes room in the deferred list for one more resource, so that freeing it can never fail. Caller holds the mutex.
+    fn reserveResourceLocked(self: *Device) hal.Error!void {
         self.deferred.ensureTotalCapacity(self.gpa(), self.resources + 1) catch return error.OutOfHostMemory;
-        const info: vc.VkBufferCreateInfo = .{
-            .sType = vc.VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-            .size = size,
-            .usage = usage,
-            .sharingMode = vc.VK_SHARING_MODE_EXCLUSIVE,
-        };
-        var buf: vc.VkBuffer = null;
-        try vk.call(self.fns.vkCreateBuffer, .{ self.handle, &info, null, &buf });
-        errdefer self.fns.vkDestroyBuffer.?(self.handle, buf, null);
-
-        var dedicated: vc.VkMemoryDedicatedRequirements = .{ .sType = vc.VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS };
-        var req: vc.VkMemoryRequirements2 = .{ .sType = vc.VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, .pNext = &dedicated };
-        const req_info: vc.VkBufferMemoryRequirementsInfo2 = .{ .sType = vc.VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2, .buffer = buf };
-        self.fns.vkGetBufferMemoryRequirements2.?(self.handle, &req_info, &req);
-        const required, const preferred = class.flags();
-        const memory_type = buffer_mod.chooseMemoryType(&self.adapter.desc.memory, req.memoryRequirements.memoryTypeBits, required, preferred) orelse return error.OutOfDeviceMemory;
-        const flags = self.adapter.desc.memory.memoryTypes[memory_type].propertyFlags;
-        var need = req.memoryRequirements.size;
-        var alignment = req.memoryRequirements.alignment;
-        if (flags & vc.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT != 0 and flags & vc.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT == 0) {
-            // Flushes and invalidates cover whole atoms; this buffer's atoms must be its own.
-            const atom: u64 = @max(self.adapter.desc.limits.nonCoherentAtomSize, 1);
-            alignment = @max(alignment, atom);
-            need = std.mem.alignForward(u64, need, atom);
-        }
-        const allocation = try self.memory.alloc(.{
-            .size = need,
-            .alignment = alignment,
-            .memory_type = memory_type,
-            .category = memory_linear,
-            .prefers_dedicated = dedicated.prefersDedicatedAllocation != 0 or dedicated.requiresDedicatedAllocation != 0,
-            .resource = vk.handleBits(buf),
-        });
-        errdefer self.memory.free(allocation);
-        const bind: vc.VkBindBufferMemoryInfo = .{
-            .sType = vc.VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO,
-            .buffer = buf,
-            .memory = vk.handleFrom(vc.VkDeviceMemory, allocation.memory),
-            .memoryOffset = allocation.offset,
-        };
-        try vk.call(self.fns.vkBindBufferMemory2, .{ self.handle, 1, &bind });
-        self.resources += 1;
-        return .{
-            .buffer = buf,
-            .allocation = allocation,
-            .coherent = flags & vc.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT != 0,
-        };
     }
 
-    /// An image for `info` bound to device-local memory. Caller holds the mutex.
-    pub fn createImageLocked(self: *Device, info: *const vc.VkImageCreateInfo) vk.Error!texture_mod.ImageMemory {
-        // Like buffers: make room now so that freeing the image can never fail.
-        self.deferred.ensureTotalCapacity(self.gpa(), self.resources + 1) catch return error.OutOfHostMemory;
-        var image: vc.VkImage = null;
-        try vk.call(self.fns.vkCreateImage, .{ self.handle, info, null, &image });
-        errdefer self.fns.vkDestroyImage.?(self.handle, image, null);
-
-        var dedicated: vc.VkMemoryDedicatedRequirements = .{ .sType = vc.VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS };
-        var req: vc.VkMemoryRequirements2 = .{ .sType = vc.VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, .pNext = &dedicated };
-        const req_info: vc.VkImageMemoryRequirementsInfo2 = .{ .sType = vc.VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2, .image = image };
-        self.fns.vkGetImageMemoryRequirements2.?(self.handle, &req_info, &req);
-        const required, const preferred = buffer_mod.MemoryClass.device_local.flags();
-        const memory_type = buffer_mod.chooseMemoryType(&self.adapter.desc.memory, req.memoryRequirements.memoryTypeBits, required, preferred) orelse return error.OutOfDeviceMemory;
-        const allocation = try self.memory.alloc(.{
-            .size = req.memoryRequirements.size,
-            .alignment = req.memoryRequirements.alignment,
-            .memory_type = memory_type,
-            .category = memory_optimal,
-            .prefers_dedicated = dedicated.prefersDedicatedAllocation != 0 or dedicated.requiresDedicatedAllocation != 0,
-            .resource = vk.handleBits(image),
-        });
-        errdefer self.memory.free(allocation);
-        const bind: vc.VkBindImageMemoryInfo = .{
-            .sType = vc.VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO,
-            .image = image,
-            .memory = vk.handleFrom(vc.VkDeviceMemory, allocation.memory),
-            .memoryOffset = allocation.offset,
-        };
-        try vk.call(self.fns.vkBindImageMemory2, .{ self.handle, 1, &bind });
+    /// A buffer of `size` bytes for the WebGPU `usage`, in memory of `class`. Caller holds the mutex.
+    pub fn createBufferLocked(self: *Device, size: u64, usage: u64, class: hal.MemoryClass) hal.Error!hal.Buffer {
+        try self.reserveResourceLocked();
+        const b = try self.hal.createBuffer(size, usage, class);
         self.resources += 1;
-        return .{ .image = image, .allocation = allocation };
+        return b;
     }
 
-    /// An image view for `info`. Views are destroyed with the last reference to them, which no submission holds any more.
-    pub fn createViewLocked(self: *Device, info: *const vc.VkImageViewCreateInfo) vk.Error!vc.VkImageView {
-        var view: vc.VkImageView = null;
-        try vk.call(self.fns.vkCreateImageView, .{ self.handle, info, null, &view });
-        return view;
+    /// A staging buffer of `size` bytes the CPU writes and copies read from. Caller holds the mutex.
+    pub fn createStagingLocked(self: *Device, size: u64) hal.Error!hal.Buffer {
+        try self.reserveResourceLocked();
+        const b = try self.hal.createStagingBuffer(size);
+        self.resources += 1;
+        return b;
+    }
+
+    /// The image of a texture of `info` made of `r`, in device-local memory. Caller holds the mutex.
+    pub fn createTextureLocked(self: *Device, info: texture_mod.Info, r: format.Resolved) hal.Error!hal.Texture {
+        try self.reserveResourceLocked();
+        const t = try self.hal.createTexture(info, r);
+        self.resources += 1;
+        return t;
+    }
+
+    /// A view of `info` on `tex`, an image of `r`. Views are destroyed with the last reference to them, which no submission holds
+    /// any more.
+    pub fn createViewLocked(self: *Device, tex: *const hal.Texture, info: texture_mod.ViewInfo, r: format.Resolved) hal.Error!hal.TextureView {
+        return self.hal.createView(tex, info, r);
     }
 
     fn freeNow(self: *Device, d: Deferred) void {
         switch (d.resource) {
-            .buffer => |b| self.fns.vkDestroyBuffer.?(self.handle, b, null),
-            .image => |i| self.fns.vkDestroyImage.?(self.handle, i, null),
-            .query_pool => |p| self.fns.vkDestroyQueryPool.?(self.handle, p, null),
+            .buffer => |b| self.hal.destroyBuffer(b),
+            .texture => |t| self.hal.destroyTexture(t),
+            .query_set => |q| self.hal.destroyQuerySet(q),
         }
-        if (d.allocation) |a| self.memory.free(a);
         self.resources -= 1;
     }
 
-    /// Destroys the Vulkan buffer and memory once `serial` has completed (at once if it has, or if the device is lost). Cannot
-    /// fail: `createBufferLocked` kept room in the deferred list for every buffer it made. Caller holds the mutex.
-    pub fn freeBufferLocked(self: *Device, mem: buffer_mod.Memory, serial: u64) void {
-        self.deferFree(.{ .serial = serial, .resource = .{ .buffer = mem.buffer }, .allocation = mem.allocation });
+    /// Destroys a buffer and its memory once `serial` has completed (at once if it has, or if the device is lost). Cannot fail:
+    /// `createBufferLocked` kept room in the deferred list for every buffer it made. Caller holds the mutex.
+    pub fn freeBufferLocked(self: *Device, b: hal.Buffer, serial: u64) void {
+        self.deferFree(.{ .serial = serial, .resource = .{ .buffer = b } });
     }
 
-    /// The same for an image made by `createImageLocked`. Caller holds the mutex.
-    pub fn freeImageLocked(self: *Device, mem: texture_mod.ImageMemory, serial: u64) void {
-        self.deferFree(.{ .serial = serial, .resource = .{ .image = mem.image }, .allocation = mem.allocation });
+    /// The same for a texture's image made by `createTextureLocked`. Caller holds the mutex.
+    pub fn freeTextureLocked(self: *Device, t: hal.Texture, serial: u64) void {
+        self.deferFree(.{ .serial = serial, .resource = .{ .texture = t } });
     }
 
-    /// A pool of `count` timestamp queries. Caller holds the mutex.
-    pub fn createQueryPoolLocked(self: *Device, count: u32) vk.Error!vc.VkQueryPool {
-        // Like buffers: make room now so that freeing the pool can never fail.
-        self.deferred.ensureTotalCapacity(self.gpa(), self.resources + 1) catch return error.OutOfHostMemory;
-        const info: vc.VkQueryPoolCreateInfo = .{
-            .sType = vc.VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
-            .queryType = vc.VK_QUERY_TYPE_TIMESTAMP,
-            .queryCount = count,
-        };
-        var pool: vc.VkQueryPool = null;
-        try vk.call(self.fns.vkCreateQueryPool, .{ self.handle, &info, null, &pool });
+    /// A set of `count` timestamp queries. Caller holds the mutex.
+    pub fn createQuerySetLocked(self: *Device, count: u32) hal.Error!hal.QuerySet {
+        try self.reserveResourceLocked();
+        const q = try self.hal.createQuerySet(count);
         self.resources += 1;
-        return pool;
+        return q;
     }
 
-    /// Destroys a pool made by `createQueryPoolLocked` once `serial` has completed (at once if it has). Caller holds the mutex.
-    pub fn freeQueryPoolLocked(self: *Device, pool: vc.VkQueryPool, serial: u64) void {
-        self.deferFree(.{ .serial = serial, .resource = .{ .query_pool = pool }, .allocation = null });
+    /// Destroys a set made by `createQuerySetLocked` once `serial` has completed (at once if it has). Caller holds the mutex.
+    pub fn freeQuerySetLocked(self: *Device, q: hal.QuerySet, serial: u64) void {
+        self.deferFree(.{ .serial = serial, .resource = .{ .query_set = q } });
     }
 
     fn deferFree(self: *Device, d: Deferred) void {
@@ -557,37 +406,15 @@ pub const Device = struct {
     // ------------------------------------------------------------ command buffers and submission
 
     /// A command buffer in the recording state: a recycled one or a new one. Caller holds the mutex.
-    pub fn beginCommandsLocked(self: *Device) vk.Error!vc.VkCommandBuffer {
-        var cmd: vc.VkCommandBuffer = null;
-        const recycled = self.free_cmds.pop();
-        if (recycled) |old| {
-            cmd = old;
-        } else {
-            self.free_cmds.ensureTotalCapacity(self.gpa(), self.cmd_total + 1) catch return error.OutOfHostMemory;
-            const info: vc.VkCommandBufferAllocateInfo = .{
-                .sType = vc.VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-                .commandPool = self.cmd_pool,
-                .level = vc.VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-                .commandBufferCount = 1,
-            };
-            try vk.call(self.fns.vkAllocateCommandBuffers, .{ self.handle, &info, &cmd });
-            self.cmd_total += 1;
-        }
-        errdefer self.free_cmds.appendAssumeCapacity(cmd);
-        if (recycled != null) try vk.call(self.fns.vkResetCommandBuffer, .{ cmd, 0 });
-        const begin: vc.VkCommandBufferBeginInfo = .{
-            .sType = vc.VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-            .flags = vc.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-        };
-        try vk.call(self.fns.vkBeginCommandBuffer, .{ cmd, &begin });
-        return cmd;
+    pub fn beginCommandsLocked(self: *Device) hal.Error!hal.Commands {
+        return self.hal.beginCommands();
     }
 
     /// The command buffer pending writes record into, started if need be. Caller holds the mutex. Whatever records into it must
     /// give the buffers it touches `last_use_serial = submitted + 1` and add them to `pending.refs` (see `notePendingUse`).
-    pub fn pendingCommandsLocked(self: *Device) vk.Error!vc.VkCommandBuffer {
+    pub fn pendingCommandsLocked(self: *Device) hal.Error!hal.Commands {
         if (self.pending.cmd == null) self.pending.cmd = try self.beginCommandsLocked();
-        return self.pending.cmd;
+        return self.pending.cmd.?;
     }
 
     /// Records that pending writes use `buf`: it is retained until they retire and its last use is the next submission. Caller
@@ -621,7 +448,7 @@ pub const Device = struct {
     /// Ends the pending-writes buffer and `main` (recording, or null) and hands them to the queue as one submission under the
     /// next serial; `main_refs` and the pending writes' refs go with it (the caller reserved room for them in `pending.refs`).
     /// Caller holds the mutex, and on failure (nothing was submitted) loses the device. `node` is consumed either way.
-    pub fn submitLocked(self: *Device, node: *Submission, main: vc.VkCommandBuffer, main_refs: *std.ArrayList(Ref)) SubmitError!void {
+    pub fn submitLocked(self: *Device, node: *Submission, main: ?hal.Commands, main_refs: *std.ArrayList(Ref)) SubmitError!void {
         return self.submitSignallingLocked(node, main, main_refs, null);
     }
 
@@ -629,65 +456,33 @@ pub const Device = struct {
     /// This runs where commands are recorded and trackers already changed, so it cannot fail: running out of memory is remembered
     /// and fails the submission (which loses the device, as any failure past that point does).
     pub fn noteSurfaceWaitLocked(self: *Device, slot: *surface_mod.Slot) void {
-        const info: vc.VkSemaphoreSubmitInfo = .{
-            .sType = vc.VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-            .semaphore = slot.semaphore,
-            .stageMask = vc.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-        };
         self.waits.append(self.gpa(), slot) catch {
             self.waits_failed = true;
             return;
         };
-        self.wait_infos.append(self.gpa(), info) catch {
+        self.hal.noteWait(slot.waitSemaphore()) catch {
             self.waits_failed = true;
         };
     }
 
-    /// As `submitLocked`, and the submission also signals the binary semaphore `signal` (a swapchain image's render-finished
-    /// semaphore, which the present waits on). It waits for the acquire semaphores the recorded commands noted, which it then
-    /// owns: their slots are free again once this submission's serial retires.
-    pub fn submitSignallingLocked(self: *Device, node: *Submission, main: vc.VkCommandBuffer, main_refs: *std.ArrayList(Ref), signal: vc.VkSemaphore) SubmitError!void {
+    /// As `submitLocked`, and the submission also signals `signal` (a swapchain image's render-finished semaphore, which the present
+    /// waits on). It waits for the acquire semaphores the recorded commands noted, which it then owns: their slots are free again
+    /// once this submission's serial retires.
+    pub fn submitSignallingLocked(self: *Device, node: *Submission, main: ?hal.Commands, main_refs: *std.ArrayList(Ref), signal: ?hal.Semaphore) SubmitError!void {
         errdefer self.dropSubmission(node);
         errdefer self.clearWaitsLocked();
         if (self.waits_failed) return error.OutOfHostMemory;
-        var infos: [2]vc.VkCommandBufferSubmitInfo = undefined;
+        if (self.pending.cmd) |cmd| if (self.pending.host_barrier) translate.hostBarrier(self, cmd);
         var n: u8 = 0;
-        for ([2]vc.VkCommandBuffer{ self.pending.cmd, main }) |cmd| {
-            if (cmd == null) continue;
-            if (cmd == self.pending.cmd and self.pending.host_barrier) translate.hostBarrier(self, cmd);
-            try vk.call(self.fns.vkEndCommandBuffer, .{cmd});
-            node.cmds[n] = cmd;
-            infos[n] = .{ .sType = vc.VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cmd };
+        for ([2]?hal.Commands{ self.pending.cmd, main }) |cmd| {
+            node.cmds[n] = cmd orelse continue;
             n += 1;
         }
         node.cmd_count = n;
         node.serial = self.submitted + 1;
-        var signals: [2]vc.VkSemaphoreSubmitInfo = .{ .{
-            .sType = vc.VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-            .semaphore = self.timeline,
-            .value = node.serial,
-            .stageMask = vc.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-        }, .{
-            .sType = vc.VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-            .semaphore = signal,
-            .stageMask = vc.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-        } };
-        const info: vc.VkSubmitInfo2 = .{
-            .sType = vc.VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
-            .waitSemaphoreInfoCount = @intCast(self.wait_infos.items.len),
-            .pWaitSemaphoreInfos = self.wait_infos.items.ptr,
-            .commandBufferInfoCount = n,
-            .pCommandBufferInfos = &infos,
-            .signalSemaphoreInfoCount = if (signal != null) 2 else 1,
-            .pSignalSemaphoreInfos = &signals,
-        };
         std.debug.assert(!self.queue_mutex.tryLock()); // the caller holds the queue, taken before the device mutex
-        vk.call(self.fns.vkQueueSubmit2, .{ self.vk_queue, 1, &info, null }) catch |e| {
-            // Whatever the queue still runs must finish before a loss frees what it uses. A lost GPU is idle at once; an injected
-            // loss (`fault.failVk`) leaves the real one running earlier work. The only wait for the queue under the device mutex.
-            if (e == error.DeviceLost) _ = self.fns.vkQueueWaitIdle.?(self.vk_queue);
-            return e;
-        };
+        // On a loss the backend first waits for the queue to finish earlier work: the only wait for the queue under the device mutex.
+        try self.hal.submit(node.cmds[0..n], node.serial, signal);
         if (fault.submitHangs()) _ = self.hung_at.fetchMin(node.serial, .monotonic);
         for (self.waits.items) |slot| slot.consume(node.serial);
         self.clearWaitsLocked();
@@ -700,7 +495,7 @@ pub const Device = struct {
         self.sub_tail = node;
     }
 
-    /// Submits the pending writes alone, if there are any. Caller holds the mutex. A Vulkan failure loses the device (nothing
+    /// Submits the pending writes alone, if there are any. Caller holds the mutex. A backend failure loses the device (nothing
     /// reports it here: the report is kept for the next `retire`, so callers that cannot deliver need not care). Only the
     /// submission record can fail to allocate.
     pub fn flushLocked(self: *Device) error{OutOfMemory}!void {
@@ -718,7 +513,7 @@ pub const Device = struct {
     fn dropPendingLocked(self: *Device) std.ArrayList(Ref) {
         const refs = self.pending.refs;
         self.clearWaitsLocked();
-        if (self.pending.cmd != null) self.free_cmds.appendAssumeCapacity(self.pending.cmd);
+        if (self.pending.cmd) |cmd| self.hal.recycleCommands(cmd);
         self.pending = .{};
         var i: usize = 0;
         while (i < self.deferred.items.len) {
@@ -732,8 +527,7 @@ pub const Device = struct {
     /// Reads the timeline and records how far the GPU got. Returns a loss report if reading failed. Caller holds the mutex.
     fn retireLocked(self: *Device) ?events.Entry {
         if (self.gpu_dead.load(.acquire)) return null;
-        var value: u64 = 0;
-        vk.call(self.fns.vkGetSemaphoreCounterValue, .{ self.handle, self.timeline, &value }) catch |e| {
+        var value = self.hal.completed() catch |e| {
             if (e == error.DeviceLost) self.gpu_dead.store(true, .release);
             return self.loseLocked(c.WGPUDeviceLostReason_Unknown, .print("the device was lost: vkGetSemaphoreCounterValue failed with {t}", .{e}));
         };
@@ -766,7 +560,7 @@ pub const Device = struct {
             self.sub_head = s.next;
             if (self.sub_head == null) self.sub_tail = null;
             s.next = null;
-            for (s.cmds[0..s.cmd_count]) |cmd| self.free_cmds.appendAssumeCapacity(cmd);
+            for (s.cmds[0..s.cmd_count]) |cmd| self.hal.recycleCommands(cmd);
             if (done_tail) |t| t.next = s else done = s;
             done_tail = s;
         }
@@ -818,16 +612,11 @@ pub const Device = struct {
     fn waitFor(self: *Device, target: u64) ?events.Entry {
         // A submission `fault.hangAfterSubmit` hangs is waited for as a value no submission signals, so the wait times out as a hung
         // GPU's would.
-        var value = if (target >= self.hung_at.load(.monotonic) and !self.lost.load(.acquire)) std.math.maxInt(u64) else target;
-        const info: vc.VkSemaphoreWaitInfo = .{
-            .sType = vc.VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
-            .semaphoreCount = 1,
-            .pSemaphores = &self.timeline,
-            .pValues = &value,
-        };
+        const value = if (target >= self.hung_at.load(.monotonic) and !self.lost.load(.acquire)) std.math.maxInt(u64) else target;
         const timeout_ms = fault.hangTimeout(self.hang_timeout_ms);
         const timeout_ns = @as(u64, timeout_ms) * std.time.ns_per_ms;
-        vk.call(self.fns.vkWaitSemaphores, .{ self.handle, &info, timeout_ns }) catch |e| {
+        // The backend's device and queue handles are set once at creation, so the wait reads them with no lock.
+        self.hal.wait(value, timeout_ns) catch |e| {
             self.mutex.lock();
             defer self.mutex.unlock();
             if (e != error.Timeout) self.gpu_dead.store(true, .release);
@@ -841,7 +630,7 @@ pub const Device = struct {
 
     fn clearWaitsLocked(self: *Device) void {
         self.waits.clearRetainingCapacity();
-        self.wait_infos.clearRetainingCapacity();
+        self.hal.clearWaits();
         self.waits_failed = false;
     }
 
@@ -873,7 +662,7 @@ pub const Device = struct {
     pub fn waitQueueIdle(self: *Device) void {
         if (self.gpu_dead.load(.acquire)) return;
         self.queue_mutex.lock();
-        const idle = vk.call(self.fns.vkQueueWaitIdle, .{self.vk_queue});
+        const idle = self.hal.waitQueue();
         self.queue_mutex.unlock();
         idle catch |e| {
             var lost: ?events.Entry = null;
@@ -903,69 +692,3 @@ pub const Device = struct {
         return idle;
     }
 };
-
-fn createVkDevice(live: *const @import("instance.zig").Live, adapter: *const Adapter) vk.Error!vc.VkDevice {
-    const f = adapter.desc.features;
-    var v13: vc.VkPhysicalDeviceVulkan13Features = .{
-        .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
-        .synchronization2 = vc.VK_TRUE,
-        .dynamicRendering = vc.VK_TRUE,
-        .maintenance4 = vc.VK_TRUE,
-        // Vulkan 1.3 requires all three; the SPIR-V from the WGSL front end relies on them (`spirv-emitter.md`).
-        .robustImageAccess = vc.VK_TRUE,
-        .shaderDemoteToHelperInvocation = vc.VK_TRUE,
-        .shaderZeroInitializeWorkgroupMemory = vc.VK_TRUE,
-    };
-    var v12: vc.VkPhysicalDeviceVulkan12Features = .{
-        .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
-        .pNext = &v13,
-        .timelineSemaphore = vc.VK_TRUE,
-        .uniformBufferStandardLayout = vc.VK_TRUE,
-    };
-    var features: vc.VkPhysicalDeviceFeatures2 = .{
-        .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
-        .pNext = &v12,
-        .features = .{
-            .independentBlend = vc.VK_TRUE,
-            .fragmentStoresAndAtomics = vc.VK_TRUE,
-            .fullDrawIndexUint32 = vc.VK_TRUE,
-            .depthBiasClamp = vc.VK_TRUE,
-            .robustBufferAccess = vc.VK_TRUE,
-            .samplerAnisotropy = @intFromBool(f.sampler_anisotropy),
-            .shaderStorageImageExtendedFormats = @intFromBool(f.shader_storage_image_extended_formats),
-            .shaderStorageImageWriteWithoutFormat = @intFromBool(f.shader_storage_image_write_without_format),
-            .sampleRateShading = @intFromBool(f.sample_rate_shading),
-        },
-    };
-    const priority: f32 = 1.0;
-    const queue_info: vc.VkDeviceQueueCreateInfo = .{
-        .sType = vc.VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-        .queueFamilyIndex = adapter.desc.queue_family.?,
-        .queueCount = 1,
-        .pQueuePriorities = &priority,
-    };
-    const swapchain = [_][*:0]const u8{"VK_KHR_swapchain"};
-    const info: vc.VkDeviceCreateInfo = .{
-        .sType = vc.VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-        .pNext = &features,
-        .queueCreateInfoCount = 1,
-        .pQueueCreateInfos = &queue_info,
-        .enabledExtensionCount = @intFromBool(adapter.desc.has_swapchain),
-        .ppEnabledExtensionNames = @ptrCast(&swapchain),
-    };
-    var handle: vc.VkDevice = null;
-    try vk.call(live.fns.vkCreateDevice, .{ adapter.physical, &info, null, &handle });
-    return handle;
-}
-
-fn createTimeline(fns: *const vk.DeviceFns, device: vc.VkDevice) vk.Error!vc.VkSemaphore {
-    var type_info: vc.VkSemaphoreTypeCreateInfo = .{
-        .sType = vc.VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
-        .semaphoreType = vc.VK_SEMAPHORE_TYPE_TIMELINE,
-        .initialValue = 0,
-    };
-    const info: vc.VkSemaphoreCreateInfo = .{ .sType = vc.VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &type_info };
-    var semaphore: vc.VkSemaphore = null;
-    try vk.call(fns.vkCreateSemaphore, .{ device, &info, null, &semaphore });
-    return semaphore;
-}

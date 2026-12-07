@@ -6,7 +6,7 @@
 //! unfinished submission uses is counted as a violation. Global state, reset by every test; tests run one at a time.
 const std = @import("std");
 const vk = @import("vk.zig");
-const adapter = @import("adapter.zig");
+const adapter = @import("vulkan/adapter.zig");
 
 const vc = vk.c;
 

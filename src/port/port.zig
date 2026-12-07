@@ -73,7 +73,12 @@ comptime {
 
 // Their tests run on every `zig build test`.
 test {
-    _ = @import("vk.zig");
+    _ = @import("vulkan/instance.zig");
+    _ = @import("vulkan/adapter.zig");
+    _ = @import("vulkan/device.zig");
+    _ = @import("vulkan/buffer.zig");
+    _ = @import("vulkan/texture.zig");
+    _ = @import("vulkan/sampler.zig");
     _ = @import("object.zig");
     _ = @import("errors.zig");
     _ = @import("events.zig");
@@ -127,7 +132,7 @@ test "every export is a stub the header declares" {
 pub export fn wgpuAdapterGetInfo(adapter: ?*c.struct_WGPUAdapterImpl, info: [*c]c.struct_WGPUAdapterInfo) callconv(.c) c_uint {
     const a = object.cast(Adapter, adapter, "wgpuAdapterGetInfo");
     const next = info.*.nextInChain; // the caller's chain is not ours to overwrite
-    info.* = adapter_mod.fillInfo(info_allocator, &a.desc) catch return c.WGPUStatus_Error;
+    info.* = adapter_mod.fillInfo(info_allocator, a.hal.identity()) catch return c.WGPUStatus_Error;
     info.*.nextInChain = next;
     return c.WGPUStatus_Success;
 }

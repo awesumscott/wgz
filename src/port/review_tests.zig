@@ -281,7 +281,7 @@ test "a texture destroyed while its view is being made gives a valid view that s
 test "aspect All names the one aspect of a single-aspect format" {
     var rig: Rig = undefined;
     try rig.init(.{});
-    var d = rig.device.adapter.desc.format_props;
+    var d = rig.device.adapter.hal.vulkan.desc.format_props;
     _ = &d;
     const all = c.WGPUTextureAspect_All;
     const s8 = simple(&rig, 2, 2, c.WGPUTextureFormat_Stencil8, copy_dst | copy_src);

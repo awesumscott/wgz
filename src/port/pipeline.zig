@@ -131,7 +131,7 @@ pub const ComputePipeline = struct {
             .ok => |e| e,
             .bad => |m| return self.fail("{s}", .{m.text()}),
         };
-        if (module.needs.missing(dev.adapter.desc.features)) |feature| return self.fail("the module needs the device feature {s}, which this device lacks", .{feature});
+        if (dev.adapter.hal.shaderLacks(module.needs)) |feature| return self.fail("the module needs the device feature {s}, which this device lacks", .{feature});
         if (module.missingFeature(dev.features)) |lack| return self.fail("the module requires the feature {t}, which the device was not created with", .{lack});
         if (errors.validation) if (workgroupProblem(entry.workgroup_size, &dev.limits)) |m| return self.fail("{s}", .{m.text()});
 
@@ -145,14 +145,14 @@ pub const ComputePipeline = struct {
             .stage = .{
                 .sType = vc.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                 .stage = vc.VK_SHADER_STAGE_COMPUTE_BIT,
-                .module = module.handle,
+                .module = module.hal.?.vulkan.handle,
                 .pName = entry.name.ptr,
             },
             .layout = pipeline_layout.handle,
             .basePipelineIndex = -1,
         };
         var handle: vc.VkPipeline = null;
-        vk.call(dev.fns.vkCreateComputePipelines, .{ dev.handle, null, 1, &info, null, &handle }) catch |e| {
+        vk.call(dev.hal.vulkan.fns.vkCreateComputePipelines, .{ dev.hal.vulkan.handle, null, 1, &info, null, &handle }) catch |e| {
             dev.failCreation("wgpuDeviceCreateComputePipeline", "compute pipeline", e);
             return e;
         };
@@ -165,7 +165,7 @@ pub const ComputePipeline = struct {
     /// Frees the pipeline and drops its references.
     pub fn destroy(self: *ComputePipeline) void {
         const dev = self.device;
-        if (self.handle != null) dev.fns.vkDestroyPipeline.?(dev.handle, self.handle, null);
+        if (self.handle != null) dev.hal.vulkan.fns.vkDestroyPipeline.?(dev.hal.vulkan.handle, self.handle, null);
         if (self.module) |m| object.release(m);
         if (self.layout) |l| object.release(l);
         self.object.poison();

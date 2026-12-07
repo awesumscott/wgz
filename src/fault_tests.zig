@@ -369,23 +369,23 @@ const storage_entry: gpu.BindGroupLayoutEntry = .storageBuffer(0, .{ .compute = 
 
 /// Creates one object of slice b or c2 (the Vulkan shader module, descriptor set layout, pipeline layout, descriptor set, compute
 /// or render pipeline or sampler behind it) with the fault armed; what it needs is made before.
-fn makeOneOfSliceB(h: *Headless, what: Made, vk_fault: fault.VkFault, armed: bool) !void {
+fn makeOneOfSliceB(h: *Headless, what: Made, driver_fault: fault.DriverFault, armed: bool) !void {
     const d = h.device;
     switch (what) {
         .shader_module => {
-            if (armed) fault.failVk(vk_fault, 0);
+            if (armed) fault.failDriver(driver_fault, 0);
             const m = try d.createShaderModule(.{ .code = wgz_shaders.compute_round_trip });
             m.deinit();
         },
         .bind_group_layout => {
-            if (armed) fault.failVk(vk_fault, 0);
+            if (armed) fault.failDriver(driver_fault, 0);
             const l = try d.createBindGroupLayout(.{ .entries = &.{storage_entry} });
             l.deinit();
         },
         .pipeline_layout => {
             const bgl = try d.createBindGroupLayout(.{ .entries = &.{storage_entry} });
             defer bgl.deinit();
-            if (armed) fault.failVk(vk_fault, 0);
+            if (armed) fault.failDriver(driver_fault, 0);
             const l = try d.createPipelineLayout(.{ .bind_group_layouts = &.{bgl} });
             l.deinit();
         },
@@ -394,7 +394,7 @@ fn makeOneOfSliceB(h: *Headless, what: Made, vk_fault: fault.VkFault, armed: boo
             defer bgl.deinit();
             const buf = try d.createBuffer(.{ .size = 64, .usage = .{ .storage = true } });
             defer buf.deinit();
-            if (armed) fault.failVk(vk_fault, 0);
+            if (armed) fault.failDriver(driver_fault, 0);
             const g = try d.createBindGroup(.{ .layout = bgl, .entries = &.{.bufferEntry(0, buf, 0, gpu.whole_size)} });
             g.deinit();
         },
@@ -405,7 +405,7 @@ fn makeOneOfSliceB(h: *Headless, what: Made, vk_fault: fault.VkFault, armed: boo
             defer bgl.deinit();
             const l = try d.createPipelineLayout(.{ .bind_group_layouts = &.{bgl} });
             defer l.deinit();
-            if (armed) fault.failVk(vk_fault, 0);
+            if (armed) fault.failDriver(driver_fault, 0);
             const p = try d.createComputePipeline(.{ .layout = l, .module = m, .entry_point = "main" });
             p.deinit();
         },
@@ -414,12 +414,12 @@ fn makeOneOfSliceB(h: *Headless, what: Made, vk_fault: fault.VkFault, armed: boo
             defer m.deinit();
             const l = try d.createPipelineLayout(.{ .bind_group_layouts = &.{} });
             defer l.deinit();
-            if (armed) fault.failVk(vk_fault, 0);
+            if (armed) fault.failDriver(driver_fault, 0);
             const p = try d.createRenderPipeline(.{ .layout = l, .vertex = .{ .module = m, .entry_point = "vs" }, .fragment = .{ .module = m, .entry_point = "fs", .targets = &.{.{ .format = .rgba8_unorm }} } });
             p.deinit();
         },
         .sampler => {
-            if (armed) fault.failVk(vk_fault, 0);
+            if (armed) fault.failDriver(driver_fault, 0);
             const smp = try d.createSampler(.{});
             smp.deinit();
         },
@@ -429,22 +429,22 @@ fn makeOneOfSliceB(h: *Headless, what: Made, vk_fault: fault.VkFault, armed: boo
 
 /// Creates one `what` with the fault armed (a view's texture is made before). A memory fault needs a creation that allocates
 /// memory of its own, which a dedicated allocation (8 MiB and up) always does.
-fn makeOne(h: *Headless, what: Made, vk_fault: fault.VkFault, armed: bool) !void {
+fn makeOne(h: *Headless, what: Made, driver_fault: fault.DriverFault, armed: bool) !void {
     const d = h.device;
     switch (what) {
         .buffer, .texture, .view => {},
-        else => return makeOneOfSliceB(h, what, vk_fault, armed),
+        else => return makeOneOfSliceB(h, what, driver_fault, armed),
     }
-    const big = vk_fault == .allocate_memory;
+    const big = driver_fault == .allocate_memory;
     if (what == .view) {
         const tex = try d.createTexture(.{ .size = .{ .width = 4, .height = 4 }, .format = .rgba8_unorm, .usage = .{ .texture_binding = true } });
         defer tex.deinit();
-        if (armed) fault.failVk(vk_fault, 0);
+        if (armed) fault.failDriver(driver_fault, 0);
         const view = try tex.createView(.{});
         view.deinit();
         return;
     }
-    if (armed) fault.failVk(vk_fault, 0);
+    if (armed) fault.failDriver(driver_fault, 0);
     if (what == .buffer) {
         const b = try d.createBuffer(.{ .size = if (big) 8 << 20 else 256, .usage = .{ .copy_dst = true } });
         b.deinit();
@@ -454,14 +454,14 @@ fn makeOne(h: *Headless, what: Made, vk_fault: fault.VkFault, armed: bool) !void
     }
 }
 
-test "fault: each failVk creation fault makes an invalid object with an out_of_memory error, and the next creation succeeds" {
+test "fault: each failDriver creation fault makes an invalid object with an out_of_memory error, and the next creation succeeds" {
     try portOnly();
     fault.reset();
     defer fault.reset();
     var h: Headless = undefined;
     try h.init(.{});
     defer h.deinit();
-    const Case = struct { fault: fault.VkFault, what: Made };
+    const Case = struct { fault: fault.DriverFault, what: Made };
     const cases = [_]Case{
         .{ .fault = .create_object, .what = .buffer },
         .{ .fault = .create_object, .what = .texture },
@@ -481,7 +481,7 @@ test "fault: each failVk creation fault makes an invalid object with an out_of_m
             fault.reset();
             const before = h.error_count;
             try makeOne(&h, case.what, case.fault, armed);
-            try t.expectEqual(armed, fault.vkInjected());
+            try t.expectEqual(armed, fault.driverInjected());
             try t.expectEqual(before + @intFromBool(armed), h.error_count);
             if (armed) try t.expectEqual(gpu.ErrorType.out_of_memory, h.last_error_type);
         }
@@ -500,10 +500,10 @@ test "fault: a query set whose pool creation fails is an invalid object with an 
     for ([_]bool{ true, false }) |armed| {
         fault.reset();
         const before = h.error_count;
-        if (armed) fault.failVk(.create_object, 0);
+        if (armed) fault.failDriver(.create_object, 0);
         const qs = try h.device.createQuerySet(.{ .type = .timestamp, .count = 4 });
         qs.deinit();
-        try t.expectEqual(armed, fault.vkInjected());
+        try t.expectEqual(armed, fault.driverInjected());
         try t.expectEqual(before + @intFromBool(armed), h.error_count);
         if (armed) try t.expectEqual(gpu.ErrorType.out_of_memory, h.last_error_type);
     }
@@ -532,10 +532,10 @@ test "fault: a device lost at submit aborts the pending map, reports the loss on
     const other = try h.device.createBuffer(.{ .size = 16, .usage = .{ .copy_src = true, .copy_dst = true } });
     defer other.deinit();
     var rec: MapRecord = .{};
-    fault.failVk(.queue_submit, 0);
+    fault.failDriver(.queue_submit, 0);
     h.queue.writeBuffer(b, 0, &@as([16]u8, @splat(3)));
     b.mapAsync(.{ .read = true }, 0, 16, MapRecord.on, &rec); // waits for the write, so it submits it first, which fails
-    try t.expect(fault.vkInjected());
+    try t.expect(fault.driverInjected());
     _ = h.device.poll(true);
     try t.expectEqual(@as(usize, 1), rec.calls);
     try t.expectEqual(gpu.MapStatus.aborted, rec.status);
