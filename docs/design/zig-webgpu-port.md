@@ -180,7 +180,7 @@ The port has only been compiled for Android (`port-link`). A2 builds for API 26,
 
 A2 vendors `74c472e`, 330 commits back, from before `gpu.ShaderCode`, so its next sync needs the first item whatever the default is.
 
-- The 17 `createShaderModule(.{ .wgsl = … })` sites in mapper move to the shader set of `spirv-emitter.md` ("Consumer migrations").
+- The 13 `createShaderModule(.{ .wgsl = … })` sites in mapper move to the shader set of `spirv-emitter.md` ("Consumer migrations").
 - `a2map/src/host_win32.zig:102` requests `.d3d12`, `Unavailable` on the port until its D3D12 backend lands: use `gpu.default_backend`.
 - Goldens are keyed by backend family (`testdata/golden/{d3d12,lavapipe}`). The port on Windows is family `vulkan`, which has no set and which Android would share; A2 names a family for Vulkan on Windows and renders its set. The lavapipe set is compared again, not re-rendered: a difference is investigated.
 - mapper and a2map both depend on wgz and must forward the same `gpu-impl` and `shader-format`, or the two get different wgz modules.

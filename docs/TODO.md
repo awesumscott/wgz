@@ -55,7 +55,7 @@ Standing category: build-side scripts, checks and dev steps that serve wgz's own
 Work A2 (map renderer: mapper, a2map) needs from wgz.
 
 
-- [ ] `01M976DDT` A2: sync to the port default (port default D6)
+- [s] `01M976DDT` A2: sync to the port default (port default D6)
 
   <details><summary>In A2. It vendors 74c472e (330 commits back, before gpu.ShaderCode).…</summary>
 
@@ -66,6 +66,8 @@ Work A2 (map renderer: mapper, a2map) needs from wgz.
   gpu.default_backend is still the right request. After D3D12 B8 it means per-machine choice on Windows, and .d3d12 works again as a pin. A2 keeps its d3d12 golden set for the port's D3D12 beside a Vulkan-on-Windows set; golden tests pin the family.
 
   N3 changed beginComputePass to take a ComputePassDescriptor: mapper/src/analysis/viewshed_gpu.zig (beginComputePass("viewshed")) and proj/proj_gpu_tests.zig ((null)) need .{ .label = "viewshed" } / .{} at the sync; A2 can then drop its per-slot pass split by using GpuTimer.scope.
+
+  Landed in A2 (local, not pushed): 8a43ffb (Zig pin 0.17.1) and b6143d8 (sync to wgz 193dab1 + D6). All legs pass except mapper test-windows on the port: one black pixel from a tile-seam crack (shared corners rounded per tile; wgpu-native on Vulkan shows it too, so not the port), filed as A2 01M97HG2H. a2map.dll ReleaseSafe 3,002,368 B on the port vs 13,786,112 B on wgpu-native. vulkan-windows golden family added; d3d12 kept. The design said 17 .wgsl sites; there were 13. Windows-side .NET build blocked by NETSDK1147 (SDK 10.0.201 pin lacks the android workload after a VS update); desktop screenshot taken via a WSL-built net10.0-desktop.
 
   </details>
 
