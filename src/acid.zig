@@ -73,6 +73,13 @@ pub const Recorder = struct {
     dst: gpu.Buffer,
     cell_x: u32,
     cell_y: u32,
+    /// Whether a tile may take its feature's path (see `renderWith`).
+    use_features: bool = true,
+
+    /// Whether the tile draws with `f`: the device has it and the run allows features.
+    fn has(self: *const Recorder, comptime f: gpu.Feature) bool {
+        return self.use_features and self.device.hasFeature(f);
+    }
 
     /// A fresh tile-sized RGBA8 texture to render or copy into.
     fn target(self: *Recorder) Error!gpu.Texture {
@@ -131,14 +138,24 @@ pub const Rendered = struct {
     }
 };
 
+/// The features the `native` scene's tiles use when the device has them; a target asks for them as optional features. Each
+/// tile renders the same pixels without its feature (docs/design/native-features.md, "Testing").
+pub const optional_features = [_]gpu.Feature{.texture_formats_tier1};
+
 /// Records every tile of `scene` into one command buffer, submits it and returns the readback buffer (not yet mapped).
 pub fn render(device: gpu.Device, queue: gpu.Queue, scene: *const Scene) Error!Rendered {
+    return renderWith(device, queue, scene, true);
+}
+
+/// As `render`; with `use_features` false a tile draws through its fallback even when the device has its feature, which is how
+/// a test shows the two paths equal on one device.
+pub fn renderWith(device: gpu.Device, queue: gpu.Queue, scene: *const Scene, use_features: bool) Error!Rendered {
     const readback = try device.createBuffer(.{ .size = scene.byteSize(), .usage = .{ .map_read = true, .copy_dst = true } });
     errdefer readback.deinit();
     const enc = try device.createCommandEncoder(null);
     defer enc.deinit();
     for (scene.tiles, 0..) |tile, i| {
-        var rec: Recorder = .{ .device = device, .queue = queue, .enc = enc, .dst = readback, .cell_x = @intCast(i % cols), .cell_y = @intCast(i / cols) };
+        var rec: Recorder = .{ .device = device, .queue = queue, .enc = enc, .dst = readback, .cell_x = @intCast(i % cols), .cell_y = @intCast(i / cols), .use_features = use_features };
         try tile.record(&rec);
     }
     const cb = try enc.finish();
@@ -549,6 +566,42 @@ fn r8Tile(r: *Recorder) Error!void {
     try drawSampled(r, wgz_shaders.acid_sample, s.view, &.{nearest}, false);
 }
 
+/// 8x8 r8unorm, `(x * 31 + y * 17) mod 256` / 255: written by a compute shader as a storage texture with `texture-formats-tier1`,
+/// uploaded without it; either way sampled like `r8Tile`, so the two paths draw the same pixels.
+fn r8StorageTile(r: *Recorder) Error!void {
+    const size = 8;
+    const tier1 = r.has(.texture_formats_tier1);
+    const tex = try r.device.createTexture(.{
+        .size = .{ .width = size, .height = size },
+        .format = .r8_unorm,
+        .usage = .{ .copy_dst = true, .texture_binding = true, .storage_binding = tier1 },
+    });
+    defer tex.deinit();
+    const view = try tex.createView(.{});
+    defer view.deinit();
+    if (tier1) {
+        const module = try r.shader(wgz_shaders.acid_r8_storage);
+        defer module.deinit();
+        const pipe = try r.device.createComputePipeline(.{ .module = module, .entry_point = "main" });
+        defer pipe.deinit();
+        const layout = pipe.bindGroupLayout(0);
+        defer layout.deinit();
+        const bg = try r.device.createBindGroup(.{ .layout = layout, .entries = &.{gpu.BindGroupEntry.view(0, view)} });
+        defer bg.deinit();
+        const pass = try r.enc.beginComputePass(.{});
+        pass.setPipeline(pipe);
+        pass.setBindGroup(0, bg);
+        pass.dispatchWorkgroups(size / 4, size / 4, 1);
+        pass.end();
+        pass.deinit();
+    } else {
+        var px: [size * size]u8 = undefined;
+        for (&px, 0..) |*b, i| b.* = @truncate((i % size) * 31 + (i / size) * 17);
+        r.queue.writeTexture(.{ .texture = tex }, &px, .{ .bytes_per_row = size, .rows_per_image = size }, .{ .width = size, .height = size });
+    }
+    try drawSampled(r, wgz_shaders.acid_sample, view, &.{nearest}, false);
+}
+
 /// 4x4 rgba8unorm-srgb: sampling decodes to linear.
 fn srgbTile(r: *Recorder) Error!void {
     var px: [64]u8 = undefined;
@@ -675,6 +728,10 @@ pub const scenes = [_]Scene{
         .{ .name = "linear", .record = linearTile, .tol = .{ .max_diff = 1, .reason = "bilinear weights are fixed point of implementation-specific precision" } },
         .{ .name = "address_modes", .record = addressTile },
         .{ .name = "mip_levels", .record = mipTile },
+    } },
+    // One tile per feature, each drawing the same pixels with its feature and without (`optional_features`).
+    .{ .name = "native", .tiles = &.{
+        .{ .name = "r8_storage", .record = r8StorageTile },
     } },
 };
 

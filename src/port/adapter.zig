@@ -283,9 +283,9 @@ pub fn featureFromName(n: c.WGPUFeatureName) ?Feature {
 /// and with it `timestamp_query_inside_passes` (N3: Vulkan writes timestamps inside a render pass on any such device; not on
 /// Android, whose tile-based GPUs run a pass's draws per tile, so a timestamp between two draws measures nothing),
 /// `depth32float_stencil8` (c3), and from c4 `float32_filterable`, `float32_blendable` and `bgra8_unorm_storage` (each from the Vulkan
-/// format capabilities of the formats it names, `format.zig`). `texture_formats_tier1` and `tier2` are never reported
-/// (wgpu-native reports neither on Vulkan), and neither are the features the front end lacks. wgz's own features join as their
-/// slices land (native-features.md, "Slices").
+/// format capabilities of the formats it names, `format.zig`); from N4 `rg11b10ufloat_renderable`, `texture_formats_tier1` and
+/// `texture_formats_tier2` (the format table's tiers, `format.tier1Supported`). The features the front end lacks are not
+/// reported; wgz's own features join as their slices land (native-features.md, "Slices").
 pub fn featuresFor(d: *const Description) FeatureSet {
     var set: FeatureSet = .empty;
     if (d.limits.timestampComputeAndGraphics != 0 and d.timestamp_valid_bits != 0 and d.limits.timestampPeriod > 0) {
@@ -296,7 +296,20 @@ pub fn featuresFor(d: *const Description) FeatureSet {
     if (format.float32FilterableSupported(&d.format_props)) set.insert(.float32_filterable);
     if (format.float32BlendableSupported(&d.format_props)) set.insert(.float32_blendable);
     if (format.bgra8StorageSupported(&d.format_props)) set.insert(.bgra8_unorm_storage);
+    if (format.rg11b10RenderableSupported(&d.format_props)) set.insert(.rg11b10_ufloat_renderable);
+    if (format.tier1Supported(&d.format_props, d.features.shader_storage_image_extended_formats)) {
+        set.insert(.texture_formats_tier1);
+        if (format.tier2Supported(&d.format_props)) set.insert(.texture_formats_tier2);
+    }
     return set;
+}
+
+/// Adds to `set` the features its features imply (WebGPU's "Feature Dependencies": a device created with one has the other):
+/// `texture_formats_tier2` implies `texture_formats_tier1`, which implies `rg11b10_ufloat_renderable`. `featuresFor` reports
+/// none without what it implies, so the adapter has them all.
+pub fn withImplied(set: *FeatureSet) void {
+    if (set.contains(.texture_formats_tier2)) set.insert(.texture_formats_tier1);
+    if (set.contains(.texture_formats_tier1)) set.insert(.rg11b10_ufloat_renderable);
 }
 
 // ---------------------------------------------------------------- limits
@@ -523,6 +536,7 @@ pub const Adapter = struct {
             }
             set.insert(f.?);
         }
+        withImplied(&set);
         var failed: []const u8 = "";
         const limits = resolveLimits(&self.limits, d.requiredLimits, &failed) catch {
             entry.message = .print("required limit {s} is better than the adapter supports", .{failed});
@@ -690,6 +704,32 @@ test "float32-filterable, float32-blendable and bgra8unorm-storage follow the fo
     try testing.expect(set.contains(.float32_filterable) and !set.contains(.float32_blendable));
     d.format_props.set(vc.VK_FORMAT_B8G8R8A8_UNORM, usable | vc.VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT);
     try testing.expect(!featuresFor(&d).contains(.bgra8_unorm_storage));
+}
+
+test "the texture format tiers follow the format table and shaderStorageImageExtendedFormats, and imply what they need" {
+    var d = testDesc("a", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
+    d.features.shader_storage_image_extended_formats = true;
+    var set = featuresFor(&d);
+    try testing.expect(set.contains(.rg11b10_ufloat_renderable) and set.contains(.texture_formats_tier1) and set.contains(.texture_formats_tier2));
+    const usable: vc.VkFormatFeatureFlags = vc.VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | vc.VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    // rgba32uint that is no storage image: tier1 stays, tier2 goes
+    d.format_props.set(vc.VK_FORMAT_R32G32B32A32_UINT, usable | vc.VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | vc.VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT);
+    set = featuresFor(&d);
+    try testing.expect(set.contains(.texture_formats_tier1) and !set.contains(.texture_formats_tier2));
+    // without extended storage formats in shaders, neither tier
+    d.features.shader_storage_image_extended_formats = false;
+    set = featuresFor(&d);
+    try testing.expect(!set.contains(.texture_formats_tier1) and !set.contains(.texture_formats_tier2) and set.contains(.rg11b10_ufloat_renderable));
+
+    var asked: FeatureSet = .initOne(.texture_formats_tier2);
+    withImplied(&asked);
+    try testing.expect(asked.eql(.initMany(&.{ .texture_formats_tier2, .texture_formats_tier1, .rg11b10_ufloat_renderable })));
+    asked = .initOne(.texture_formats_tier1);
+    withImplied(&asked);
+    try testing.expect(asked.eql(.initMany(&.{ .texture_formats_tier1, .rg11b10_ufloat_renderable })));
+    asked = .initOne(.timestamp_query);
+    withImplied(&asked);
+    try testing.expect(asked.eql(.initOne(.timestamp_query)));
 }
 
 /// Vulkan limits like lavapipe's, which clear every WebGPU default: what hand-built descriptions start with.

@@ -307,7 +307,7 @@ test "requestAdapter says Unavailable when no device is accepted or a fallback i
     try t.expectEqualStrings("no Vulkan device with the features the port needs", r.message());
 }
 
-test "the adapter reports its description, info, no features and the Vulkan timestamp period" {
+test "the adapter reports its description, info, only the features it has and the Vulkan timestamp period" {
     var d = fakeDevice("Intel(R) Arc(TM) 140T", vc.VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
     d.desc.vendor_id = 0x8086;
     d.desc.device_id = 0x7D51;
@@ -322,7 +322,7 @@ test "the adapter reports its description, info, no features and the Vulkan time
     try t.expectEqualStrings("Intel(R) Arc(TM) 140T", a.desc.name());
     try t.expectEqual(@as(u32, 32768), a.limits.maxTextureDimension2D);
     try t.expect(!a.hasFeature(c.WGPUFeatureName_TimestampQuery));
-    try t.expect(!a.hasFeature(c.WGPUFeatureName_TextureFormatsTier1));
+    try t.expect(!a.hasFeature(c.WGPUFeatureName_TextureCompressionBC));
     const info = try adapter_mod.fillInfo(t.allocator, &a.desc);
     defer adapter_mod.freeInfo(t.allocator, info);
     try t.expectEqual(@as(u32, 0x8086), info.vendorID);
@@ -480,7 +480,7 @@ test "requestDevice rejects a feature the adapter lacks, with a message" {
     defer object.release(a);
     const wgz_native = @backingInt(adapter_mod.Feature.binding_arrays);
     const wgz_web = @backingInt(adapter_mod.Feature.immediates);
-    for ([_]c.WGPUFeatureName{ c.WGPUFeatureName_TimestampQuery, c.WGPUFeatureName_TextureFormatsTier1, 0xbeef, wgz_native, wgz_web }) |f| {
+    for ([_]c.WGPUFeatureName{ c.WGPUFeatureName_TimestampQuery, c.WGPUFeatureName_TextureCompressionBC, 0xbeef, wgz_native, wgz_web }) |f| {
         try t.expect(!a.hasFeature(f));
         var dr: DeviceResult = .{};
         var desc = dr.descriptor(null);

@@ -57,7 +57,7 @@ wgpu-native cannot render a native feature, so the second opinion comes from the
 
 Measured 2026-12-06 for N1: lavapipe (Mesa 25.0.7, LLVM 19.1.7) and the Arc 140T (driver 101.8974, Vulkan 1.4.356).
 
-The port reports `timestamp_query`, `depth32_float_stencil8`, `float32_filterable`, `float32_blendable` and `bgra8_unorm_storage` on both, and `timestamp_query_inside_passes` since N3; that is the table today.
+The port reports `timestamp_query`, `depth32_float_stencil8`, `float32_filterable`, `float32_blendable` and `bgra8_unorm_storage` on both, `timestamp_query_inside_passes` since N3 and `rg11b10_ufloat_renderable` since N4; the Arc also `texture_formats_tier1` and `tier2`. That is the table today.
 
 What each device's Vulkan offers for the features still to land:
 
@@ -69,7 +69,7 @@ What each device's Vulkan offers for the features still to land:
 | `multi_draw_indirect` | `multiDrawIndirect`, `maxDrawIndirectCount` | yes, 2³²−1 | yes, 2³²−1 |
 | `multi_draw_indirect_count` | `drawIndirectCount` | yes | yes |
 | `binding_arrays` | `shaderSampledImageArrayNonUniformIndexing`, `descriptorBindingPartiallyBound`, `runtimeDescriptorArray` | yes | yes |
-| `texture_formats_tier1`, `tier2` | `shaderStorageImageExtendedFormats` (and the format table) | yes | yes |
+| `texture_formats_tier1`, `tier2` | `shaderStorageImageExtendedFormats` and the format table; the renderable formats blend | no: no snorm format blends | yes |
 | `depth_clip_control` | `depthClamp`, `VK_EXT_depth_clip_enable` | yes | yes |
 | `clip_distances` | `shaderClipDistance` | yes | yes |
 | `dual_source_blending` | `dualSrcBlend` | yes | yes |
@@ -80,7 +80,7 @@ What each device's Vulkan offers for the features still to land:
 | mesh shaders | `VK_EXT_mesh_shader` | yes | yes |
 | ray queries | `VK_KHR_acceleration_structure`, `VK_KHR_ray_query` | yes | yes |
 
-`shader_f16` on lavapipe is the one gap.
+`shader_f16` and the texture format tiers are lavapipe's gaps.
 - A web-tier feature also runs on wgpu-native and in `web-smoke` wherever those report it.
 
 ## Features
@@ -128,6 +128,7 @@ Each slice is done under the gate of `vulkan-backend.md` ("Slices"), tests first
 4. **N4, texture format tiers.** Depends on N1.
    - The port reports `texture_formats_tier1` and `tier2` from the format table; the table gains the tier formats.
    - Tests: wgz's `compute: write an r8unorm storage texture` runs on lavapipe and the Arc instead of skipping; a read-write `rgba8unorm` storage binding is refused without tier2 and accepted with it; an equivalence tile (r8 written by compute against r8 uploaded).
+   - As built: the table has every format either tier names (the 16-bit normalised ones exist only with tier1; `r8snorm`, `rg8snorm` and `rgba8snorm` render with it, `rg11b10ufloat` with `rg11b10_ufloat_renderable`). Tier1 needs `shaderStorageImageExtendedFormats`, `rg11b10ufloat` rendering, a storage image of every tier1 storage format, and a blending color attachment of every format the tier makes renderable, as Dawn asks; tier2 needs a storage image of every read-write format. Asking for tier2 gives tier1 and tier1 gives `rg11b10_ufloat_renderable` (WebGPU's feature dependencies). Lavapipe blends no snorm format, so it has neither tier, here or in Dawn: the r8unorm test and the equivalence check run on the Arc and skip on lavapipe, where the tile draws its fallback. The tile is `native/r8_storage`; the acid targets ask for `acid.optional_features`, and `acid: the native scene draws the same pixels with its features and without` renders it both ways on one device.
 5. **N5, immediates.** Depends on N2.
    - `var<immediate>` in the front end and emitter; `PipelineLayoutDescriptor.immediate_size`; `setImmediates(offset, bytes)` on render and compute passes; the shim maps it when the browser has the language feature.
    - Tests: cases (two immediates in one entry point, an immediate larger than 64 bytes, a use without `requires`); spirv-val; `setImmediates` out of range or without a layout size is a validation error; the fake checks stage flags and range of each `vkCmdPushConstants`; equivalence tile (a colour per draw from immediates against a uniform buffer per draw).

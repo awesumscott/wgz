@@ -279,6 +279,37 @@ test "a format no candidate of which the device supports is unsupported" {
     try rig.deinit();
 }
 
+test "the texture format tiers: a device asked for tier2 has tier1 and rg11b10ufloat-renderable, and makes the tiers' textures" {
+    if (!errors.validation) return error.SkipZigTest;
+    var d = dt.fakeDevice("gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
+    d.desc.features.shader_storage_image_extended_formats = true;
+    const devices = [_]fake.Device{d};
+    // without the tiers: r8unorm is no storage texture, r16unorm no format, r8snorm and rg11b10ufloat no render attachment
+    var rig: Rig = undefined;
+    try rig.init(.{ .devices = &devices });
+    const Case = struct { format: c.WGPUTextureFormat, usage: u64, message: []const u8 };
+    const refused = [_]Case{
+        .{ .format = c.WGPUTextureFormat_R8Unorm, .usage = c.WGPUTextureUsage_StorageBinding, .message = "In wgpuDeviceCreateTexture: the format r8unorm cannot be a storage binding on this device" },
+        .{ .format = c.WGPUTextureFormat_R16Unorm, .usage = c.WGPUTextureUsage_TextureBinding, .message = "In wgpuDeviceCreateTexture: the format r16unorm needs a feature the device was not created with" },
+        .{ .format = c.WGPUTextureFormat_R8Snorm, .usage = attachment, .message = "In wgpuDeviceCreateTexture: the format r8snorm cannot be a render attachment" },
+        .{ .format = c.WGPUTextureFormat_RG11B10Ufloat, .usage = attachment, .message = "In wgpuDeviceCreateTexture: the format rg11b10ufloat cannot be a render attachment" },
+    };
+    for (refused) |case| {
+        port.wgpuTextureRelease(simple(&rig, 4, 4, case.format, case.usage));
+        try t.expectEqualStrings(case.message, rig.lastError());
+    }
+    try rig.deinit();
+
+    const tier2 = [_]c.WGPUFeatureName{c.WGPUFeatureName_TextureFormatsTier2};
+    try rig.initWith(.{ .devices = &devices }, std.heap.page_allocator, true, &tier2);
+    for ([_]c.WGPUFeatureName{ c.WGPUFeatureName_TextureFormatsTier1, c.WGPUFeatureName_TextureFormatsTier2, c.WGPUFeatureName_RG11B10UfloatRenderable }) |f| {
+        try t.expectEqual(@as(u32, 1), port.wgpuDeviceHasFeature(rig.dev, f));
+    }
+    for (refused) |case| port.wgpuTextureRelease(simple(&rig, 4, 4, case.format, case.usage | c.WGPUTextureUsage_CopySrc));
+    try t.expectEqual(@as(usize, 0), rig.errorCount());
+    try rig.deinit();
+}
+
 test "a descriptor that breaks a rule gives an invalid texture that keeps its size and format, and using it is an error" {
     if (!errors.validation) return error.SkipZigTest;
     var rig: Rig = undefined;

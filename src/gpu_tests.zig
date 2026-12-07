@@ -296,6 +296,26 @@ test "compute: write an r8unorm storage texture (needs texture-formats-tier1)" {
     try std.testing.expectEqual(@as(usize, 0), h.error_count);
 }
 
+/// Errors a bind group layout with one read-write `rgba8unorm` storage texture reports on a device made with `features`.
+fn readWriteRgba8Errors(features: []const gpu.Feature) !?usize {
+    var h: Headless = undefined;
+    try startHeadless(&h, .{ .optional_features = features });
+    defer h.deinit();
+    for (features) |f| if (!h.has(f)) return null;
+    const bgl = try h.device.createBindGroupLayout(.{ .entries = &.{.storageTexture(0, .{ .compute = true }, .read_write, .rgba8_unorm, .@"2d")} });
+    bgl.deinit();
+    _ = h.device.poll(true);
+    h.instance.processEvents();
+    return h.error_count;
+}
+
+test "storage textures: read-write rgba8unorm is refused without texture-formats-tier2 and accepted with it" {
+    if (!gpu.validates) return error.SkipZigTest;
+    try std.testing.expectEqual(@as(?usize, 1), try readWriteRgba8Errors(&.{}));
+    const with = try readWriteRgba8Errors(&.{.texture_formats_tier2}) orelse return error.SkipZigTest;
+    try std.testing.expectEqual(@as(usize, 0), with);
+}
+
 test "uncaptured validation errors reach the error callback" {
     if (!gpu.validates) return error.SkipZigTest;
     var h: Headless = undefined;
@@ -631,8 +651,8 @@ test "createShaderModule refuses unavailable code and a requirement the device l
 /// lavapipe on Linux and the Intel Arc 140T on Windows, measured. A slice that lands a feature adds it to the rows of the
 /// devices that have it, so a test that skips itself for want of the feature fails there instead.
 const presence = [_]struct { name: []const u8, features: []const gpu.Feature }{
-    .{ .name = "llvmpipe", .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage } },
-    .{ .name = "Arc(TM) 140T", .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage } },
+    .{ .name = "llvmpipe", .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage } },
+    .{ .name = "Arc(TM) 140T", .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .texture_formats_tier1, .texture_formats_tier2, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage } },
 };
 
 test "the port reports the presence table's features on lavapipe and the Arc" {

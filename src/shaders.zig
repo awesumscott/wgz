@@ -19,6 +19,9 @@ pub const acid_compute =
     \\@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3u) { data[id.x] = data[id.x] * 2u; }
 ;
 
+/// Writes `(x * 31 + y * 17) mod 256` / 255 into an `r8unorm` storage texture (the `native` scene's `r8_storage` tile).
+pub const acid_r8_storage = storageWrite("r8unorm", "vec4f(f32((id.x * 31u + id.y * 17u) % 256u) / 255.0, 0.0, 0.0, 0.0)");
+
 /// Iterates a linear congruential generator 256 times per word of a storage buffer: work long enough to time (`timing_check.zig`).
 pub const timing_busy =
     \\@group(0) @binding(0) var<storage, read_write> data: array<u32>;

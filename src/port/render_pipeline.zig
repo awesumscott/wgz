@@ -283,6 +283,12 @@ fn blendComponentProblem(b: c.WGPUBlendComponent, which: []const u8) ?events.Mes
     return null;
 }
 
+/// Whether format `spec` exists only with a feature that `features` lacks (`depth32float-stencil8`, the 16-bit normalised formats).
+fn formatFeatureMissing(spec: *const format.Spec, features: adapter_mod.FeatureSet) bool {
+    const name = spec.feature orelse return false;
+    return !features.contains(adapter_mod.featureFromName(name).?);
+}
+
 /// Why `targets` are not valid color targets of a pipeline on a device with `limits` and `features` whose formats the device
 /// resolves through `props`, or null.
 pub fn targetsProblem(targets: []const c.WGPUColorTargetState, limits: *const c.WGPULimits, features: adapter_mod.FeatureSet, props: *const format.Props) ?events.Message {
@@ -293,7 +299,8 @@ pub fn targetsProblem(targets: []const c.WGPUColorTargetState, limits: *const c.
         const spec = format.spec(t.format) orelse return .print("color target {d} has the unknown format {d}", .{ i, t.format });
         const resolved = format.resolve(t.format, props) orelse return .print("the format {s} of color target {d} is not supported by this device", .{ spec.name, i });
         if (t.writeMask & ~@as(u64, c.WGPUColorWriteMask_All) != 0) return .print("color target {d} has the write mask bits 0x{x}, which name no channel", .{ i, t.writeMask });
-        if (!spec.render or spec.isDepthStencil()) return .print("color target {d} has the format {s}, which is not a color render target", .{ i, spec.name });
+        if (formatFeatureMissing(spec, features)) return .print("the format {s} of color target {d} needs a feature the device was not created with", .{ spec.name, i });
+        if (!spec.renderable(features) or spec.isDepthStencil()) return .print("color target {d} has the format {s}, which is not a color render target", .{ i, spec.name });
         if (t.blend) |blend| {
             const color = blendComponent(blend.*.color);
             const alpha = blendComponent(blend.*.alpha);
@@ -378,11 +385,7 @@ pub fn depthStencilWrites(ds: *const c.WGPUDepthStencilState, spec: *const forma
 pub fn depthStencilProblem(ds: *const c.WGPUDepthStencilState, resolved: format.Resolved, features: adapter_mod.FeatureSet, topo: c.WGPUPrimitiveTopology) ?events.Message {
     const spec = resolved.spec;
     if (!spec.isDepthStencil()) return .print("the depth-stencil format {s} has no depth or stencil", .{spec.name});
-    if (spec.feature) |name| {
-        if (adapter_mod.featureFromName(name)) |feature| {
-            if (!features.contains(feature)) return .print("the format {s} needs a feature the device was not created with", .{spec.name});
-        }
-    }
+    if (formatFeatureMissing(spec, features)) return .print("the format {s} needs a feature the device was not created with", .{spec.name});
     if (ds.depthWriteEnabled != c.WGPUOptionalBool_False and ds.depthWriteEnabled != c.WGPUOptionalBool_True and ds.depthWriteEnabled != c.WGPUOptionalBool_Undefined) return .print("depthWriteEnabled {d} names no value", .{ds.depthWriteEnabled});
     if (compareOp(ds.depthCompare) == null) return .print("the depth compare function {d} is unknown", .{ds.depthCompare});
     inline for (.{ .{ "front", ds.stencilFront }, .{ "back", ds.stencilBack } }) |named| {

@@ -49,6 +49,65 @@ OpFunctionEnd
 %30 = OpFunctionCall %2 %1 %29
 OpReturn
 OpFunctionEnd
+=== shader acid_r8_storage ===
+; SPIR-V 1.3, bound 40
+OpCapability Shader
+OpCapability StorageImageExtendedFormats
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %36 "main" %33
+OpExecutionMode %36 LocalSize 4 4 1
+OpName %6 "id"
+OpName %11 "out"
+OpName %1 "main"
+OpName %33 "id"
+OpDecorate %11 DescriptorSet 0
+OpDecorate %11 Binding 0
+OpDecorate %11 NonReadable
+OpDecorate %33 BuiltIn GlobalInvocationId
+%2 = OpTypeVoid
+%3 = OpTypeInt 32 0
+%4 = OpTypeVector %3 3
+%5 = OpTypeFunction %2 %4
+%8 = OpTypeFloat 32
+%9 = OpTypeImage %8 1 0 0 0 2 R8
+%10 = OpTypePointer UniformConstant %9
+%11 = OpVariable %10 UniformConstant
+%13 = OpTypeVector %3 2
+%15 = OpTypeInt 32 1
+%16 = OpTypeVector %15 2
+%19 = OpConstant %3 31
+%22 = OpConstant %3 17
+%25 = OpConstant %3 256
+%28 = OpConstant %8 1132396544
+%30 = OpConstant %8 0
+%31 = OpTypeVector %8 4
+%34 = OpTypePointer Input %4
+%33 = OpVariable %34 Input
+%35 = OpTypeFunction %2
+%1 = OpFunction %2 0 %5
+%6 = OpFunctionParameter %4
+%7 = OpLabel
+%12 = OpLoad %9 %11
+%14 = OpVectorShuffle %13 %6 %6 0 1
+%17 = OpBitcast %16 %14
+%18 = OpCompositeExtract %3 %6 0
+%20 = OpIMul %3 %18 %19
+%21 = OpCompositeExtract %3 %6 1
+%23 = OpIMul %3 %21 %22
+%24 = OpIAdd %3 %20 %23
+%26 = OpUMod %3 %24 %25
+%27 = OpConvertUToF %8 %26
+%29 = OpFDiv %8 %27 %28
+%32 = OpCompositeConstruct %31 %29 %30 %30 %30
+OpImageWrite %12 %17 %32
+OpReturn
+OpFunctionEnd
+%36 = OpFunction %2 0 %35
+%37 = OpLabel
+%38 = OpLoad %4 %33
+%39 = OpFunctionCall %2 %1 %38
+OpReturn
+OpFunctionEnd
 === shader timing_busy ===
 ; SPIR-V 1.3, bound 50
 OpCapability Shader

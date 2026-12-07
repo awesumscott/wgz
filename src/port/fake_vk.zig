@@ -2937,6 +2937,27 @@ const texel_sizes = [_]TexelSize{
     .{ .f = vc.VK_FORMAT_R16G16B16A16_SFLOAT, .bytes = 8 },
     .{ .f = vc.VK_FORMAT_D32_SFLOAT_S8_UINT, .bytes = 8 },
     .{ .f = vc.VK_FORMAT_R32G32B32A32_SFLOAT, .bytes = 16 },
+    // the formats texture-formats-tier1 and tier2 add
+    .{ .f = vc.VK_FORMAT_R16_UNORM, .bytes = 2 },
+    .{ .f = vc.VK_FORMAT_R16_SNORM, .bytes = 2 },
+    .{ .f = vc.VK_FORMAT_R16_SINT, .bytes = 2 },
+    .{ .f = vc.VK_FORMAT_R8G8_SNORM, .bytes = 2 },
+    .{ .f = vc.VK_FORMAT_R8G8_UINT, .bytes = 2 },
+    .{ .f = vc.VK_FORMAT_R8G8_SINT, .bytes = 2 },
+    .{ .f = vc.VK_FORMAT_R16G16_UNORM, .bytes = 4 },
+    .{ .f = vc.VK_FORMAT_R16G16_SNORM, .bytes = 4 },
+    .{ .f = vc.VK_FORMAT_R16G16_UINT, .bytes = 4 },
+    .{ .f = vc.VK_FORMAT_R16G16_SINT, .bytes = 4 },
+    .{ .f = vc.VK_FORMAT_R8G8B8A8_SNORM, .bytes = 4 },
+    .{ .f = vc.VK_FORMAT_R8G8B8A8_SINT, .bytes = 4 },
+    .{ .f = vc.VK_FORMAT_A2B10G10R10_UINT_PACK32, .bytes = 4 },
+    .{ .f = vc.VK_FORMAT_B10G11R11_UFLOAT_PACK32, .bytes = 4 },
+    .{ .f = vc.VK_FORMAT_R16G16B16A16_UNORM, .bytes = 8 },
+    .{ .f = vc.VK_FORMAT_R16G16B16A16_SNORM, .bytes = 8 },
+    .{ .f = vc.VK_FORMAT_R16G16B16A16_UINT, .bytes = 8 },
+    .{ .f = vc.VK_FORMAT_R16G16B16A16_SINT, .bytes = 8 },
+    .{ .f = vc.VK_FORMAT_R32G32B32A32_UINT, .bytes = 16 },
+    .{ .f = vc.VK_FORMAT_R32G32B32A32_SINT, .bytes = 16 },
 };
 
 /// Bytes per texel of the fake's image storage. A depth-stencil texel holds its planes side by side (see `plane`). A format the
