@@ -1,12 +1,12 @@
 //! Tests of the IME on the Linux windows: a window on an Xvfb of the test's own, keys injected with XTEST, and a fake fcitx5 or ibus
-//! (`ime_fake.zig`) on a private socket, which the environment names (nothing here reaches a real session bus or daemon).
+//! (`testing.ime`) on a private socket, which the environment names (nothing here reaches a real session bus or daemon).
 const std = @import("std");
 const input = @import("wgz_input");
 const win = @import("window.zig");
 const ime = @import("ime.zig");
-const fake = @import("ime_fake.zig");
 const ime_tests = @import("ime_tests.zig");
 const testing = @import("testing.zig");
+const fake = testing.ime;
 const dbus = @import("dbus.zig");
 const T = std.testing;
 
@@ -14,7 +14,7 @@ const caret: input.Rect = .{ .x = 10, .y = 20, .width = 2, .height = 18 };
 
 /// A server, a host and a keyboard child focused on it, and a fake daemon (or none) that the environment names.
 const F = struct {
-    env: ime_tests.EnvGuard,
+    env: fake.Env,
     fake: ?*fake.Fake,
     rig: *testing.Rig,
     host: *win.HostWindow,
@@ -26,7 +26,7 @@ const F = struct {
     const Options = struct { flavor: ?ime.Flavor = null, keyboard: bool = true, preedit: bool = false };
 
     fn start(o: Options) !F {
-        var env = try ime_tests.EnvGuard.isolate();
+        var env = try fake.Env.isolate(T.allocator);
         errdefer env.restore();
         const daemon: ?*fake.Fake = if (o.flavor) |fl| try fake.Fake.start(T.allocator, .{ .flavor = fl }) else null;
         errdefer if (daemon) |d| d.stop();
@@ -277,7 +277,7 @@ test "window ime: a daemon that hangs is dropped after the timeout, and typing c
 }
 
 test "window ime: a child of a foreign window learns the deadline of a hung daemon, and pump types the key once it has passed" {
-    var env = try ime_tests.EnvGuard.isolate();
+    var env = try fake.Env.isolate(T.allocator);
     defer env.restore();
     const daemon = try fake.Fake.start(T.allocator, .{ .flavor = .fcitx });
     defer daemon.stop();

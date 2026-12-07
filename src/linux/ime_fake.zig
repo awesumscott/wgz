@@ -1,12 +1,70 @@
-//! A fake IME daemon for the tests: a D-Bus peer on a private abstract socket that speaks the bus's own methods (`Hello`,
-//! `AddMatch`) and either fcitx5's or ibus's input context interface, records what the client sent, and answers keys from a script
-//! (handled or not, with a commit or a composition, after a delay, or never). It runs on a thread of its own, so the tests
-//! drive the window while it answers.
+//! A fake IME daemon, exported as `wgz.linux.testing.ime`: a D-Bus peer on a private abstract socket that speaks the bus's own
+//! methods (`Hello`, `AddMatch`) and either fcitx5's or ibus's input context interface, records what the client sent, and answers
+//! keys from a script (handled or not, with a commit or a composition, after a delay, or never). It runs on a thread of its own, so
+//! a test drives the window while it answers.
+//!
+//! A window finds it the way it finds a real daemon, through the environment: `Env.use` sets `DBUS_SESSION_BUS_ADDRESS` (fcitx
+//! flavour) or `IBUS_ADDRESS` (ibus flavour) to `Fake.address`, after `Env.isolate` emptied both and pointed `XDG_CONFIG_HOME`
+//! where there is no ibus address file. The window reads them when it first needs the daemon (the pump after the first
+//! `setTextInput(true)` with focus) and again `retry_ms` after a failure, so set them before that. The address is an abstract
+//! socket, so a child process started with the variable reaches a fake in its parent. Nothing here depends on `std.testing`: a
+//! harness executable may use it as well as a test.
 const std = @import("std");
 const linux = std.os.linux;
 const dbus = @import("dbus.zig");
 const ime = @import("ime.zig");
+const xvfb = @import("xvfb.zig");
 const sync = @import("wgz_input").sync;
+
+/// Which daemon the fake plays: fcitx5 on a session bus, or ibus on its own bus.
+pub const Flavor = ime.Flavor;
+
+/// How long after a failure (no daemon, or one dropped) a window tries to connect again, which is when it reads the environment
+/// again.
+pub const retry_ms = ime.retry_ms;
+
+/// The environment variables that decide which daemon a window reaches, saved, pointed at fakes, and put back. Unset values are
+/// set empty, which wgz reads as unset.
+pub const Env = struct {
+    const names = [_][*:0]const u8{ "DBUS_SESSION_BUS_ADDRESS", "IBUS_ADDRESS", "XDG_CONFIG_HOME" };
+    alloc: std.mem.Allocator,
+    saved: [names.len]?[:0]u8,
+
+    /// Saves the three variables and sets them to name no daemon at all: both addresses empty, and `XDG_CONFIG_HOME` a directory
+    /// that does not exist, so neither a real session bus nor the user's ibus address file is reached.
+    pub fn isolate(alloc: std.mem.Allocator) !Env {
+        var g: Env = .{ .alloc = alloc, .saved = @splat(null) };
+        errdefer g.free();
+        for (names, 0..) |n, i| {
+            if (std.c.getenv(n)) |v| g.saved[i] = try alloc.dupeSentinel(u8, std.mem.span(v), 0);
+        }
+        xvfb.setEnv("DBUS_SESSION_BUS_ADDRESS", "");
+        xvfb.setEnv("IBUS_ADDRESS", "");
+        xvfb.setEnv("XDG_CONFIG_HOME", "/nonexistent/wgz-ime-test");
+        return g;
+    }
+
+    /// Makes `f` the session bus (fcitx flavour) or ibus's bus (ibus flavour).
+    pub fn use(_: *Env, f: *const Fake) void {
+        var buf: [128:0]u8 = undefined;
+        const a = f.address(&buf);
+        buf[a.len] = 0;
+        xvfb.setEnv(if (f.opts.flavor == .fcitx) "DBUS_SESSION_BUS_ADDRESS" else "IBUS_ADDRESS", &buf);
+    }
+
+    /// Puts the three variables back as `isolate` found them.
+    pub fn restore(self: *Env) void {
+        for (names, 0..) |n, i| xvfb.restoreEnv(n, self.saved[i]);
+        self.free();
+    }
+
+    fn free(self: *Env) void {
+        for (&self.saved) |*s| if (s.*) |v| {
+            self.alloc.free(v);
+            s.* = null;
+        };
+    }
+};
 
 /// What the daemon does with one key.
 pub const Answer = struct {
@@ -15,6 +73,9 @@ pub const Answer = struct {
     commit: []const u8 = "",
     /// A composition it sends before answering (null sends none).
     preedit: ?[]const u8 = null,
+    /// The caret in `preedit`, a byte offset for both flavours; null puts it at the end.
+    cursor: ?u32 = null,
+    /// How long it waits before answering.
     delay_ms: u32 = 0,
     /// Never answers this key or any later message.
     hang: bool = false,
@@ -23,23 +84,34 @@ pub const Answer = struct {
 };
 
 /// A key as the client sent it.
-pub const KeyRec = struct { keyval: u32, keycode: u32, state: u32, release: bool };
+pub const KeyRec = struct {
+    /// The X keysym.
+    keyval: u32,
+    /// The X keycode (fcitx) or the evdev code (ibus).
+    keycode: u32,
+    /// The X modifier state, without ibus's release bit.
+    state: u32,
+    release: bool,
+};
 
 /// One thing the client did.
 pub const Record = union(enum) {
-    /// `CreateInputContext`, with fcitx's "program" and "display" properties (empty for ibus).
+    /// `CreateInputContext`.
     create,
+    /// The capabilities set: fcitx5's `CapabilityFlag` bits, or ibus's.
     caps: u64,
     focus_in,
     focus_out,
+    /// The caret rectangle: x, y, width, height in root coordinates.
     cursor: [4]i32,
     key: KeyRec,
+    /// The input context destroyed.
     destroy,
 };
 
 /// Which of the daemon's two faces and what it does about the handshake.
 pub const Options = struct {
-    flavor: ime.Flavor = .fcitx,
+    flavor: Flavor = .fcitx,
     /// Answers the authentication with `REJECTED`.
     reject_auth: bool = false,
     /// Accepts connections and says nothing.
@@ -50,7 +122,7 @@ pub const Options = struct {
 
 var next_name: std.atomic.Value(u32) = .init(0);
 
-/// The fake daemon.
+/// The fake daemon. Its fields are its own; a test reads it through the methods.
 pub const Fake = struct {
     alloc: std.mem.Allocator,
     opts: Options,
@@ -181,7 +253,8 @@ pub const Fake = struct {
         try self.queue(buf[0..n]);
     }
 
-    /// Sends a composition update to the client.
+    /// Sends a composition update to the client: `text` with the caret at byte offset `cursor` (negative for none, which ibus,
+    /// whose caret is always somewhere, gets as 0). Empty `text` ends the composition.
     pub fn emitPreedit(self: *Fake, text: []const u8, cursor: i32) !void {
         var buf: [dbus.max_message]u8 = undefined;
         const n = try self.preeditMessage(&buf, text, cursor);
@@ -254,6 +327,16 @@ pub const Fake = struct {
         return o.len;
     }
 
+    /// The characters of `text` before byte offset `cursor` (0 when negative).
+    fn charsBefore(text: []const u8, cursor: i32) u32 {
+        if (cursor <= 0) return 0;
+        const end = @min(@as(usize, @intCast(cursor)), text.len);
+        var n: u32 = 0;
+        var i: usize = 0;
+        while (i < end) : (n += 1) i += std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
+        return n;
+    }
+
     fn preeditMessage(self: *const Fake, out: []u8, text: []const u8, cursor: i32) !usize {
         var body_buf: [4096]u8 = undefined;
         var body: dbus.Builder = .{ .buf = &body_buf };
@@ -272,7 +355,7 @@ pub const Fake = struct {
             try dbus.encode(&o, self.signalHeader("HidePreeditText", ""), "");
         } else {
             try ibusText(&body, text);
-            try body.u32_(@intCast(cursor)); // characters
+            try body.u32_(charsBefore(text, cursor)); // ibus counts characters
             try body.boolean(true);
             try body.u32_(0);
             try dbus.encode(&o, self.signalHeader("UpdatePreeditText", "vubu"), body.buf[0..body.len]);
@@ -468,7 +551,7 @@ pub const Fake = struct {
         }
         if (a.delay_ms > 0) sleepMs(a.delay_ms);
         var buf: [dbus.max_message]u8 = undefined;
-        if (a.preedit) |p| sendAll(conn, buf[0 .. self.preeditMessage(&buf, p, @intCast(p.len)) catch 0]);
+        if (a.preedit) |p| sendAll(conn, buf[0 .. self.preeditMessage(&buf, p, @intCast(a.cursor orelse p.len)) catch 0]);
         if (a.commit.len > 0) sendAll(conn, buf[0 .. self.commitMessage(&buf, a.commit) catch 0]);
         var bb: [8]u8 = undefined;
         var b: dbus.Builder = .{ .buf = &bb };
