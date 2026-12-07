@@ -23,6 +23,8 @@ pub const Candidate = struct {
     /// The device name, for messages.
     name: []const u8,
     device_type: DeviceType,
+    /// The backend that enumerated it.
+    backend: c.WGPUBackendType,
     /// Whether the port can run on it, its limits aside (for Vulkan: version 1.3, a graphics and compute queue family, and the
     /// features wgz's pipelines need).
     meets_requirements: bool,
@@ -76,8 +78,8 @@ pub fn rank(device_type: DeviceType, low_power: bool) u8 {
     };
 }
 
-/// The index in `items` (each with a `candidate()`) of the adapter `req` gets: accepted ones only, only CPU devices when a
-/// fallback is forced, the best rank first and the enumeration order among equals.
+/// The index in `items` (each with a `candidate()`) of the adapter `req` gets: accepted ones only, of the backend it names if it
+/// names one, only CPU devices when a fallback is forced, the best rank first and the enumeration order among equals.
 pub fn select(items: anytype, req: Request) SelectError!usize {
     if (req.backend != c.WGPUBackendType_Undefined and !hal.offers(req.backend)) return error.BackendUnavailable;
     var best: ?usize = null;
@@ -85,6 +87,7 @@ pub fn select(items: anytype, req: Request) SelectError!usize {
     for (items, 0..) |*item, i| {
         const cand = item.candidate();
         if (!cand.accepted()) continue;
+        if (req.backend != c.WGPUBackendType_Undefined and cand.backend != req.backend) continue;
         if (req.force_fallback and cand.device_type != .cpu) continue;
         const r = rank(cand.device_type, req.low_power);
         if (best == null or r < best_rank) {
@@ -390,7 +393,7 @@ pub const Adapter = struct {
 const testing = std.testing;
 
 fn testCandidate(name: []const u8, device_type: DeviceType) Candidate {
-    return .{ .name = name, .device_type = device_type, .meets_requirements = true, .unmet_limit = null };
+    return .{ .name = name, .device_type = device_type, .backend = c.WGPUBackendType_Vulkan, .meets_requirements = true, .unmet_limit = null };
 }
 
 test "ranking prefers discrete, integrated, virtual, CPU and low_power swaps the first two" {
@@ -410,6 +413,15 @@ test "select takes the best accepted device and the first of equals" {
     try testing.expectEqual(@as(usize, 2), try select(&cands, .{}));
     try testing.expectEqual(@as(usize, 1), try select(&cands, .{ .low_power = true }));
     try testing.expectEqual(@as(usize, 2), try select(&cands, .{ .backend = c.WGPUBackendType_Vulkan }));
+}
+
+test "a request that names a backend takes only that backend's adapters" {
+    var other = testCandidate("dgpu", .discrete);
+    other.backend = c.WGPUBackendType_D3D12;
+    const cands = [_]Candidate{ other, testCandidate("cpu", .cpu) };
+    try testing.expectEqual(@as(usize, 0), try select(&cands, .{}));
+    try testing.expectEqual(@as(usize, 1), try select(&cands, .{ .backend = c.WGPUBackendType_Vulkan }));
+    try testing.expectError(error.NoAdapter, select(cands[0..1], .{ .backend = c.WGPUBackendType_Vulkan }));
 }
 
 test "select skips unaccepted devices" {

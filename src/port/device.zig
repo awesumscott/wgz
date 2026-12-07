@@ -191,7 +191,7 @@ pub const Device = struct {
         const self = try allocator.create(Device);
         errdefer allocator.destroy(self);
 
-        const backend = try hal.Device.open(allocator, inst.live(), &adapter.hal);
+        const backend = try hal.Device.open(allocator, &adapter.hal);
         self.* = .{
             .object = .init(.device),
             .id = inst.nextId(),
@@ -317,10 +317,11 @@ pub const Device = struct {
         return .{ .tag = self.id, .message = message, .payload = .{ .lost = .{ .info = self.lost_info, .reason = reason, .device = object.handleOf(c.WGPUDevice, self) } } };
     }
 
-    /// Loses the device because the backend call `what` failed with `e`. Caller holds the mutex; the report (if any) goes in `out`.
-    pub fn loseOnError(self: *Device, comptime what: []const u8, e: anyerror, out: *?events.Entry) void {
+    /// Loses the device because `what` (what the core was doing, or the backend call `hal.Device.callName` names) failed with `e`.
+    /// Caller holds the mutex; the report (if any) goes in `out`.
+    pub fn loseOnError(self: *Device, what: []const u8, e: anyerror, out: *?events.Entry) void {
         if (e == error.DeviceLost) self.gpu_dead.store(true, .release);
-        if (self.loseLocked(c.WGPUDeviceLostReason_Unknown, .print("the device was lost: " ++ what ++ " failed with {t}", .{e}))) |entry| {
+        if (self.loseLocked(c.WGPUDeviceLostReason_Unknown, .print("the device was lost: {s} failed with {t}", .{ what, e }))) |entry| {
             if (out.* == null) out.* = entry;
         }
     }
@@ -526,7 +527,7 @@ pub const Device = struct {
         if (self.gpu_dead.load(.acquire)) return null;
         var value = self.hal.completed() catch |e| {
             if (e == error.DeviceLost) self.gpu_dead.store(true, .release);
-            return self.loseLocked(c.WGPUDeviceLostReason_Unknown, .print("the device was lost: vkGetSemaphoreCounterValue failed with {t}", .{e}));
+            return self.loseLocked(c.WGPUDeviceLostReason_Unknown, .print("the device was lost: {s} failed with {t}", .{ self.hal.callName(.completed), e }));
         };
         if (!self.lost.load(.acquire)) value = @min(value, self.hung_at.load(.monotonic) - 1);
         self.completed = @max(self.completed, value);
@@ -612,14 +613,14 @@ pub const Device = struct {
         const value = if (target >= self.hung_at.load(.monotonic) and !self.lost.load(.acquire)) std.math.maxInt(u64) else target;
         const timeout_ms = fault.hangTimeout(self.hang_timeout_ms);
         const timeout_ns = @as(u64, timeout_ms) * std.time.ns_per_ms;
-        // The backend's device and queue handles are set once at creation, so the wait reads them with no lock.
+        // No lock is held for the wait: the backend guards what of its own it reads (`hal.Device.wait`).
         self.hal.wait(value, timeout_ns) catch |e| {
             self.mutex.lock();
             defer self.mutex.unlock();
             if (e != error.Timeout) self.gpu_dead.store(true, .release);
             return self.loseLocked(c.WGPUDeviceLostReason_Unknown, switch (e) {
                 error.Timeout => .print("the device hung: submission {d} did not complete within {d} ms", .{ target, timeout_ms }),
-                else => .print("the device was lost: vkWaitSemaphores failed with {t}", .{e}),
+                else => .print("the device was lost: {s} failed with {t}", .{ self.hal.callName(.wait), e }),
             });
         };
         return null;
@@ -664,7 +665,7 @@ pub const Device = struct {
         idle catch |e| {
             var lost: ?events.Entry = null;
             self.mutex.lock();
-            self.loseOnError("vkQueueWaitIdle", e, &lost);
+            self.loseOnError(self.hal.callName(.wait_queue), e, &lost);
             self.mutex.unlock();
             if (lost) |entry| self.instance().deliver(entry, self.lostMode());
         };

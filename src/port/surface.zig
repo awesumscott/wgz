@@ -1,4 +1,4 @@
-//! Window surfaces and presentation: the backend's surface for a Win32, Android or X11 (xcb) window (`hal.SurfaceTarget`; a
+//! Window surfaces and presentation: each running backend's surface for a Win32, Android or X11 (xcb) window (`hal.Surface`; a
 //! `VkSurfaceKHR` on Vulkan), its capabilities as `webgpu.h` reports them, `configure` (a swapchain), `getCurrentTexture` (acquire)
 //! and `present` (docs/design/vulkan-backend.md, "Surfaces and present").
 //!
@@ -196,14 +196,14 @@ pub const Slot = struct {
 const Native = struct {
     object: object.Object,
     instance: *Instance,
-    hal: hal.SurfaceTarget,
+    hal: hal.Surface,
 
     pub const kind: object.Kind = .window_surface;
 
     /// Destroys the surface once the last swapchain and the surface object are gone, and drops the instance.
     pub fn destroy(self: *Native) void {
         const inst = self.instance;
-        inst.live().destroySurface(self.hal);
+        inst.backends.destroySurface(self.hal);
         self.object.poison();
         inst.allocator().destroy(self);
         object.release(inst);
@@ -231,7 +231,7 @@ pub const Swapchain = struct {
         const self = try gpa.create(Swapchain);
         errdefer gpa.destroy(self);
         var slots: []Slot = &.{};
-        const made = try dev.hal.createSwapchain(native.hal, p, if (old) |o| &o.hal else null, &slots);
+        const made = try dev.hal.createSwapchain(&native.hal, p, if (old) |o| &o.hal else null, &slots);
         self.* = .{
             .object = .init(.swapchain),
             .device = dev,
@@ -314,11 +314,11 @@ const Pending = struct {
         self.lost = self.lost orelse entry;
     }
 
-    /// Loses the device because `what` failed with `e`.
-    fn lose(self: *Pending, dev: *Device, comptime what: []const u8, e: anyerror) void {
+    /// Loses the device because the backend call behind `call` failed with `e`.
+    fn lose(self: *Pending, dev: *Device, call: hal.Call, e: anyerror) void {
         var entry: ?events.Entry = null;
         dev.mutex.lock();
-        dev.loseOnError(what, e, &entry);
+        dev.loseOnError(dev.hal.callName(call), e, &entry);
         dev.mutex.unlock();
         if (entry) |en| self.loseLocked(dev, en);
     }
@@ -394,19 +394,15 @@ pub const Surface = struct {
     /// `WGPUSurfaceSourceAndroidNativeWindow`, `WGPUSurfaceSourceXCBWindow`). Null when there is no such source, the platform's surface extension is missing or
     /// Vulkan refuses: creation has no device to report to.
     pub fn create(inst: *Instance, desc: ?*const c.WGPUSurfaceDescriptor) ?*Surface {
-        const live = switch (inst.state) {
-            .live => |*l| l,
-            .unavailable => return null,
-        };
-        const target = live.createSurface(desc) orelse return null;
+        const target = inst.backends.createSurface(desc) orelse return null;
         const gpa = inst.allocator();
         const native = gpa.create(Native) catch {
-            live.destroySurface(target);
+            inst.backends.destroySurface(target);
             return null;
         };
         native.* = .{ .object = .init(.window_surface), .instance = inst, .hal = target };
         const self = gpa.create(Surface) catch {
-            live.destroySurface(target);
+            inst.backends.destroySurface(target);
             gpa.destroy(native);
             return null;
         };
@@ -433,8 +429,8 @@ pub const Surface = struct {
     pub fn capabilities(self: *Surface, adapter: *adapter_mod.Adapter, gpa: Allocator, out: *c.WGPUSurfaceCapabilities) c_uint {
         const next = out.nextInChain;
         out.* = .{ .nextInChain = next };
-        if (!adapter.hal.canPresent()) return c.WGPUStatus_Error;
-        const caps = adapter.hal.surfaceCaps(self.native.instance.live(), self.native.hal) orelse return c.WGPUStatus_Error;
+        if (adapter.hal.presentLack() != null) return c.WGPUStatus_Error;
+        const caps = adapter.hal.surfaceCaps(&self.native.hal) orelse return c.WGPUStatus_Error;
         const total = caps.format_count + caps.mode_count + caps.alpha_count;
         const block = gpa.alloc(c_uint, total) catch return c.WGPUStatus_Error;
         var at: usize = 0;
@@ -488,11 +484,11 @@ pub const Surface = struct {
             p.fail(dev, .validation, .init("the device and the surface belong to different instances"));
             return false;
         }
-        if (!adapter.hal.canPresent()) {
-            p.fail(dev, .validation, .init("the device was created without VK_KHR_swapchain"));
+        if (adapter.hal.presentLack()) |lack| {
+            p.fail(dev, .validation, .print("the device was created without {s}", .{lack}));
             return false;
         }
-        const caps = adapter.hal.surfaceCaps(native.instance.live(), native.hal) orelse {
+        const caps = adapter.hal.surfaceCaps(&native.hal) orelse {
             p.fail(dev, .validation, .init("the adapter cannot present to this surface"));
             return false;
         };
@@ -546,7 +542,7 @@ pub const Surface = struct {
             }, old) catch |e| {
                 self.retired = old;
                 switch (e) {
-                    error.DeviceLost => p.lose(dev, "vkCreateSwapchainKHR", e),
+                    error.DeviceLost => p.lose(dev, .create_swapchain, e),
                     error.OutOfHostMemory, error.OutOfDeviceMemory, error.OutOfMemory => p.fail(dev, .out_of_memory, .print("cannot create the swapchain: {t}", .{e})),
                     else => p.fail(dev, .validation, .print("cannot create the swapchain: {t}", .{e})),
                 }
@@ -647,7 +643,7 @@ pub const Surface = struct {
         if (self.outdated) return .{ .status = acquireStatus(.out_of_date) };
 
         // The window's size now: gone (minimised) or changed since the swapchain was made.
-        const now = switch (dev.adapter.hal.currentExtent(self.native.instance.live(), self.native.hal)) {
+        const now = switch (dev.adapter.hal.currentExtent(&self.native.hal)) {
             .failed => |v| return self.acquireFailed(p, dev, v),
             .extent => |e| e,
         };
@@ -692,7 +688,7 @@ pub const Surface = struct {
         switch (verdict) {
             .out_of_date => self.outdated = true,
             .surface_lost => self.lost = true,
-            .device_lost => p.lose(dev, "vkAcquireNextImageKHR", error.DeviceLost),
+            .device_lost => p.lose(dev, .acquire, error.DeviceLost),
             .out_of_memory => p.fail(dev, .out_of_memory, .init("cannot acquire an image: out of memory")),
             .unknown => p.fail(dev, .internal, .init("cannot acquire an image")),
             .timeout, .success, .suboptimal => {},
@@ -762,7 +758,7 @@ pub const Surface = struct {
             .out_of_date => self.outdated = true,
             .surface_lost => self.lost = true,
             .device_lost => {
-                p.lose(dev, "vkQueuePresentKHR", error.DeviceLost);
+                p.lose(dev, .present, error.DeviceLost);
                 return c.WGPUStatus_Error;
             },
             .out_of_memory => {

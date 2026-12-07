@@ -74,7 +74,8 @@ pub const Device = struct {
 
     /// Creates the device on `adapter` with its queue, timeline and command pool. The memory sub-allocator is started by
     /// `initMemory` once the device is where it stays. A failure leaves nothing behind.
-    pub fn open(gpa: Allocator, instance: *const vk_instance.Instance, adapter: *const vk_adapter.Adapter) OpenError!Device {
+    pub fn open(gpa: Allocator, adapter: *const vk_adapter.Adapter) OpenError!Device {
+        const instance = adapter.instance;
         const handle = try createVkDevice(instance, adapter);
         const getter: vk.DeviceGetter = .{ .gdpa = instance.fns.vkGetDeviceProcAddr.? };
         var missing: []const u8 = "";
@@ -163,6 +164,10 @@ pub const Device = struct {
     pub const acquireImage = vk_surface.acquire;
     /// `vk_surface.present`, as a method.
     pub const present = vk_surface.present;
+    /// `vk_commands.scopeState`, as a method.
+    pub const scopeState = vk_commands.scopeState;
+    /// `vk_commands.clearUsage`, as a method.
+    pub const clearUsage = vk_commands.clearUsage;
     /// `vk_commands.emitBarriers`, as a method.
     pub const emitBarriers = vk_commands.emitBarriers;
     /// `vk_commands.hostVisible`, as a method.
@@ -301,7 +306,7 @@ pub const Device = struct {
             .memoryOffset = allocation.offset,
         };
         try vk.call(self.fns.vkBindBufferMemory2, .{ self.handle, 1, &bind });
-        return .{ .buffer = buf, .allocation = allocation, .coherent = flags & vc.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT != 0 };
+        return .{ .buffer = buf, .allocation = allocation, .host_coherent = flags & vc.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT != 0 };
     }
 
     fn atomSize(self: *const Device) u64 {
@@ -526,7 +531,9 @@ pub const Device = struct {
         return value;
     }
 
-    /// Waits until the GPU finishes serial `serial`, for at most `timeout_ns`: `error.Timeout` if it does not.
+    /// Waits until the GPU finishes serial `serial`, for at most `timeout_ns`: `error.Timeout` if it does not (a serial not
+    /// submitted yet is one the timeline has not reached). `vkWaitSemaphores` reads no bookkeeping of the device, so it needs no
+    /// lock.
     pub fn wait(self: *Device, serial: u64, timeout_ns: u64) hal.Error!void {
         var value = serial;
         const info: vc.VkSemaphoreWaitInfo = .{
@@ -536,6 +543,19 @@ pub const Device = struct {
             .pValues = &value,
         };
         try vk.call(self.fns.vkWaitSemaphores, .{ self.handle, &info, timeout_ns });
+    }
+
+    /// The Vulkan command behind `call`.
+    pub fn callName(_: *const Device, call: hal.Call) []const u8 {
+        return switch (call) {
+            .submit => "vkQueueSubmit2",
+            .completed => "vkGetSemaphoreCounterValue",
+            .wait => "vkWaitSemaphores",
+            .wait_queue => "vkQueueWaitIdle",
+            .create_swapchain => "vkCreateSwapchainKHR",
+            .acquire => "vkAcquireNextImageKHR",
+            .present => "vkQueuePresentKHR",
+        };
     }
 
     /// Waits until the queue has finished everything it was given, presentation included. The caller holds the queue.
@@ -613,4 +633,15 @@ fn createTimeline(fns: *const vk.DeviceFns, device: vc.VkDevice) vk.Error!vc.VkS
     var semaphore: vc.VkSemaphore = null;
     try vk.call(fns.vkCreateSemaphore, .{ device, &info, null, &semaphore });
     return semaphore;
+}
+
+test "a loss names the Vulkan command that failed" {
+    const dev: Device = undefined;
+    try std.testing.expectEqualStrings("vkQueueSubmit2", dev.callName(.submit));
+    try std.testing.expectEqualStrings("vkWaitSemaphores", dev.callName(.wait));
+    try std.testing.expectEqualStrings("vkGetSemaphoreCounterValue", dev.callName(.completed));
+    try std.testing.expectEqualStrings("vkQueueWaitIdle", dev.callName(.wait_queue));
+    try std.testing.expectEqualStrings("vkCreateSwapchainKHR", dev.callName(.create_swapchain));
+    try std.testing.expectEqualStrings("vkAcquireNextImageKHR", dev.callName(.acquire));
+    try std.testing.expectEqualStrings("vkQueuePresentKHR", dev.callName(.present));
 }

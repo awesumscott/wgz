@@ -78,7 +78,7 @@ pub const Rig = struct {
         if (config.devices.len == 0) config.devices = &.{dt.fakeDevice("gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)};
         fake.reset(config);
         self.dev_result = .{};
-        self.inst = try instance_mod.Instance.create(parent, leak_check, .{ .fake = fake.getter() }, false);
+        self.inst = try instance_mod.Instance.create(parent, leak_check, fake.source(), false);
         errdefer self.inst.releasePublic();
         var ar: dt.AdapterResult = .{};
         _ = port.wgpuInstanceRequestAdapter(object.handleOf(c.WGPUInstance, self.inst), null, ar.info(process));
@@ -1512,7 +1512,7 @@ pub fn scenario(parent: std.mem.Allocator, cfg: fake.Config) !void {
     var config = cfg;
     config.devices = &.{discrete()};
     fake.reset(config);
-    const inst = try instance_mod.Instance.create(parent, false, .{ .fake = fake.getter() }, false);
+    const inst = try instance_mod.Instance.create(parent, false, fake.source(), false);
     defer inst.releasePublic();
     var ar: dt.AdapterResult = .{};
     _ = inst.requestAdapter(null, ar.info(process));

@@ -3,6 +3,7 @@
 //! make. It is the one walker of the command stream (`docs/design/d3d12-backend.md`, "Core and backends"): it keeps the trackers,
 //! the lazy zero-init and what is bound, and calls `hal.Device`'s commands, with a render pass as a neutral `hal.PassDesc`.
 const std = @import("std");
+const builtin = @import("builtin");
 const c = @import("c");
 const hal = @import("hal.zig");
 const state = @import("state.zig");
@@ -26,7 +27,7 @@ const map_read: u64 = c.WGPUBufferUsage_MapRead;
 /// Caller has called `Device.notePendingUseLocked(dst)`.
 pub fn copyFromStaging(dev: *Device, cmd: hal.Commands, staging: *const hal.Buffer, dst: *Buffer, src_offset: u64, dst_offset: u64, size: u64) void {
     var batch: hal.Barriers(1) = .init(&dev.hal);
-    batch.addBuffer(dst.tracker.use(.copy_dst));
+    batch.addBuffer(dst.tracker.use(.copy_dst), &dst.hal.?);
     dev.hal.emitBarriers(cmd, &batch);
     dev.hal.copyBuffer(cmd, staging, src_offset, &dst.hal.?, dst_offset, size);
     if (dst.usage & map_read != 0) dev.pending.host_barrier = true;
@@ -50,8 +51,8 @@ const copy_dst_only = state.TextureUsages.initMany(&.{.copy_dst});
 const copy_src_only = state.TextureUsages.initMany(&.{.copy_src});
 const present_only = state.TextureUsages.initMany(&.{.present});
 
-/// Zero-fills the uninitialised subresources of `r` (marking them initialised) with clears in `cmd`, just before the barrier of
-/// the use that needs their contents. Does nothing for subresources already initialised. Caller holds the device mutex and `cmd`
+/// Zero-fills the uninitialised subresources of `r` (marking them initialised) with clears in `cmd`, in the usage the backend
+/// clears `tex` in (`hal.Device.clearUsage`), just before the barrier of the use that needs their contents. Does nothing for subresources already initialised. Caller holds the device mutex and `cmd`
 /// is the next thing the queue runs for `tex`: the lazy-initialisation state is only meaningful in queue order.
 pub fn ensureInit(dev: *Device, cmd: hal.Commands, tex: *Texture, r: Texture.SubRange) void {
     var runs: [16]Texture.Run = undefined;
@@ -59,7 +60,7 @@ pub fn ensureInit(dev: *Device, cmd: hal.Commands, tex: *Texture, r: Texture.Sub
         const n = tex.takeUninitLocked(r, &runs);
         if (n == 0) return;
         var batch: hal.Barriers(1) = .init(&dev.hal);
-        const native = textureScope(dev, &batch, tex, copy_dst_only);
+        const native = textureScope(dev, &batch, tex, .initOne(dev.hal.clearUsage(tex)));
         dev.hal.emitBarriers(cmd, &batch);
         for (runs[0..n]) |run| dev.hal.clearTexture(cmd, tex, native, run);
         if (n < runs.len) return;
@@ -186,7 +187,7 @@ const PassUse = struct {
             self.seen[self.count] = .{ .buffer = buffer, .usage = usage };
             self.count += 1;
         }
-        self.buffers.add(buffer.tracker.use(usage));
+        self.buffers.add(buffer.tracker.use(usage), &buffer.hal.?);
         buffer.last_use_serial = self.serial;
     }
 
@@ -258,6 +259,7 @@ fn depthOf(d: encoder.DepthAttachment, native: u32) hal.PassDesc.Depth {
     return .{
         .view = &d.view.hal.?,
         .state = native,
+        .resolved = tex.resolved.?,
         .has_depth = d.has_depth,
         .has_stencil = d.has_stencil,
         .depth_load = if (d.depth_read_only) .load else loadOf(d.depth_clear or unwritten_depth),
@@ -269,10 +271,24 @@ fn depthOf(d: encoder.DepthAttachment, native: u32) hal.PassDesc.Depth {
     };
 }
 
+/// A render pass's description with the attachments it points at, kept from the pass's begin to its end (`hal.Device.endPass`
+/// is given it again).
+const OpenPass = struct {
+    colors: [8]hal.PassDesc.Color = undefined,
+    desc: hal.PassDesc = undefined,
+};
+
+/// Test builds: called with each pass description `hal.Device.beginPass` (`begin`) and `hal.Device.endPass` are given.
+pub var pass_observer: if (builtin.is_test) ?*const fn (*const hal.PassDesc, bool) void else void = if (builtin.is_test) null else {};
+
+fn observePass(desc: *const hal.PassDesc, begin: bool) void {
+    if (builtin.is_test) if (pass_observer) |f| f(desc, begin);
+}
+
 /// Records one render pass's start: the barriers of its attachments (one scope each texture) and of the buffers its draws bind (one
-/// scope for the whole pass, `rest` being what the pass records), then the pass itself, then the state WebGPU starts a pass with:
-/// the viewport and scissor of the whole attachments and a stencil reference of 0.
-fn beginPass(dev: *Device, cmd: hal.Commands, pass: *const encoder.RenderPass, rest: []const encoder.Command, serial: u64) void {
+/// scope for the whole pass, `rest` being what the pass records), then the pass itself, described in `open`, then the state WebGPU
+/// starts a pass with: the viewport and scissor of the whole attachments and a stencil reference of 0.
+fn beginPass(dev: *Device, cmd: hal.Commands, pass: *const encoder.RenderPass, rest: []const encoder.Command, serial: u64, open: *OpenPass) void {
     // A read-only aspect is only loaded, and a read-only state cannot be cleared into: whatever it holds that nobody defined is
     // zero-filled before the pass.
     if (pass.depth) |d| {
@@ -287,11 +303,10 @@ fn beginPass(dev: *Device, cmd: hal.Commands, pass: *const encoder.RenderPass, r
     if (pass.depth) |d| textures.add(d.view.texture, if (d.readOnly()) .depth_stencil_read else .depth_stencil_write);
     const buffers = gatherPassUse(dev, cmd, rest, serial, &textures);
     var batch: hal.Barriers(max_pass_textures + 1) = .init(&dev.hal);
-    batch.addScope(buffers);
+    batch.addScope(&buffers);
     textures.barriers(dev, &batch, max_pass_textures + 1, serial);
     dev.hal.emitBarriers(cmd, &batch);
-    var colors: [8]hal.PassDesc.Color = undefined;
-    for (pass.colors, colors[0..pass.colors.len]) |att, *color| {
+    for (pass.colors, open.colors[0..pass.colors.len]) |att, *color| {
         const tex = att.view.texture;
         // Loading a subresource nobody has written (or that a pass discarded) reads zeros: a load becomes a clear to zero.
         const unwritten = !att.clear and tex.isUninitLocked(attachmentRange(att.view, .all));
@@ -303,12 +318,13 @@ fn beginPass(dev: *Device, cmd: hal.Commands, pass: *const encoder.RenderPass, r
             .clear = if (unwritten) .{ 0, 0, 0, 0 } else att.clear_value,
             .resolved = tex.resolved.?,
         };
-        if (att.resolve) |target| color.resolve = .{ .view = &target.hal.?, .state = textures.stateOf(dev, target.texture) };
+        if (att.resolve) |target| color.resolve = .{ .view = &target.hal.?, .state = textures.stateOf(dev, target.texture), .resolved = target.texture.resolved.? };
     }
-    const desc: hal.PassDesc = .{
+    open.desc = .{
         .width = pass.width,
         .height = pass.height,
-        .colors = colors[0..pass.colors.len],
+        .samples = pass.samples,
+        .colors = open.colors[0..pass.colors.len],
         .depth = if (pass.depth) |d| depthOf(d, textures.stateOf(dev, d.view.texture)) else null,
     };
     // What the pass leaves behind: defined contents if stored, undefined (so uninitialised again) if discarded. A resolve target is
@@ -322,7 +338,8 @@ fn beginPass(dev: *Device, cmd: hal.Commands, pass: *const encoder.RenderPass, r
         if (d.has_stencil and !d.stencil_read_only) d.view.texture.setInitLocked(attachmentRange(d.view, .stencil), !d.stencil_discard);
     }
     beginTimestamps(dev, cmd, pass.timestamps, rest, serial);
-    dev.hal.beginPass(cmd, &desc);
+    observePass(&open.desc, true);
+    dev.hal.beginPass(cmd, &open.desc);
     dev.hal.setViewport(cmd, 0, 0, @floatFromInt(pass.width), @floatFromInt(pass.height), 0, 1);
     dev.hal.setScissor(cmd, 0, 0, pass.width, pass.height);
     dev.hal.setStencilReference(cmd, 0);
@@ -382,7 +399,7 @@ fn beginTimestamps(dev: *Device, cmd: hal.Commands, ts: ?encoder.TimestampWrites
 /// copy waiting for them; the ones it did not write are zero-filled, since a copy that waits for a query nobody writes never ends.
 fn resolveQueries(dev: *Device, cmd: hal.Commands, r: encoder.QueryResolve, serial: u64) void {
     var batch: hal.Barriers(1) = .init(&dev.hal);
-    batch.addBuffer(r.dst.tracker.use(.copy_dst));
+    batch.addBuffer(r.dst.tracker.use(.copy_dst), &r.dst.hal.?);
     dev.hal.emitBarriers(cmd, &batch);
     const bytes = query_mod.result_bytes;
     var at: usize = 0;
@@ -407,10 +424,11 @@ fn attachmentRange(view: *const texture_mod.TextureView, aspect: @import("format
     return .{ .mip = view.info.base_mip, .layer = view.info.base_layer, .layers = 1, .aspect = aspect };
 }
 
-/// Ends a render pass. A discarded attachment was stored as nothing defined and is already marked uninitialised; the next use that
-/// reads it zero-fills it (see `ensureInit`), or the next pass that loads it clears it.
-fn endPass(dev: *Device, cmd: hal.Commands) void {
-    dev.hal.endPass(cmd);
+/// Ends the render pass `open` describes. A discarded attachment was stored as nothing defined and is already marked uninitialised;
+/// the next use that reads it zero-fills it (see `ensureInit`), or the next pass that loads it clears it.
+fn endPass(dev: *Device, cmd: hal.Commands, open: *const OpenPass) void {
+    observePass(&open.desc, false);
+    dev.hal.endPass(cmd, &open.desc);
 }
 
 /// What the compute pass being recorded has set, and what the backend has bound for it so far.
@@ -432,14 +450,14 @@ fn dispatchCompute(dev: *Device, cmd: hal.Commands, st: *ComputeState, count: [3
     for (l.groups, 0..) |_, i| for (st.groups[i].?.bound) |b| switch (b.res) {
         .buffer => |x| {
             const usage = x.compute orelse continue;
-            buffers.add(x.buffer.tracker.use(usage));
+            buffers.add(x.buffer.tracker.use(usage), &x.buffer.hal.?);
             x.buffer.last_use_serial = serial;
         },
         .texture => |x| textures.bind(dev, cmd, x, .compute),
         .sampler => {},
     };
     var batch: hal.Barriers(max_bound_textures + 1) = .init(&dev.hal);
-    batch.addScope(buffers);
+    batch.addScope(&buffers);
     textures.barriers(dev, &batch, max_bound_textures + 1, serial);
     dev.hal.emitBarriers(cmd, &batch);
     if (st.bound_pipeline != p) {
@@ -501,11 +519,12 @@ pub fn record(dev: *Device, cmd: hal.Commands, cbs: []const *encoder.CommandBuff
         var render: RenderState = .{};
         var in_render = false;
         var pass_timestamps: ?encoder.TimestampWrites = null;
+        var open: OpenPass = .{};
         for (cb.commands, 0..) |*command, at| switch (command.*) {
             .copy_buffer => |copy| {
                 var batch: hal.Barriers(2) = .init(&dev.hal);
-                batch.addBuffer(copy.src.tracker.use(.copy_src));
-                batch.addBuffer(copy.dst.tracker.use(.copy_dst));
+                batch.addBuffer(copy.src.tracker.use(.copy_src), &copy.src.hal.?);
+                batch.addBuffer(copy.dst.tracker.use(.copy_dst), &copy.dst.hal.?);
                 dev.hal.emitBarriers(cmd, &batch);
                 dev.hal.copyBuffer(cmd, &copy.src.hal.?, copy.src_offset, &copy.dst.hal.?, copy.dst_offset, copy.size);
                 copy.src.last_use_serial = serial;
@@ -515,7 +534,7 @@ pub fn record(dev: *Device, cmd: hal.Commands, cbs: []const *encoder.CommandBuff
             .copy_buffer_to_texture => |copy| {
                 prepareWrite(dev, cmd, copy.texture, copy.region, copy.extent);
                 var batch: hal.Barriers(2) = .init(&dev.hal);
-                batch.addBuffer(copy.buffer.tracker.use(.copy_src));
+                batch.addBuffer(copy.buffer.tracker.use(.copy_src), &copy.buffer.hal.?);
                 const native = textureScope(dev, &batch, copy.texture, copy_dst_only);
                 dev.hal.emitBarriers(cmd, &batch);
                 dev.hal.copyBufferToTexture(cmd, &copy.buffer.hal.?, copy.texture, native, .{ .region = copy.region, .extent = copy.extent, .offset = copy.offset, .row_texels = copy.row_texels, .image_rows = copy.image_rows });
@@ -525,7 +544,7 @@ pub fn record(dev: *Device, cmd: hal.Commands, cbs: []const *encoder.CommandBuff
             .copy_texture_to_buffer => |copy| {
                 ensureInit(dev, cmd, copy.texture, texture_mod.copyRange(copy.texture.info, copy.region, copy.extent));
                 var batch: hal.Barriers(2) = .init(&dev.hal);
-                batch.addBuffer(copy.buffer.tracker.use(.copy_dst));
+                batch.addBuffer(copy.buffer.tracker.use(.copy_dst), &copy.buffer.hal.?);
                 const native = textureScope(dev, &batch, copy.texture, copy_src_only);
                 dev.hal.emitBarriers(cmd, &batch);
                 dev.hal.copyTextureToBuffer(cmd, copy.texture, native, &copy.buffer.hal.?, .{ .region = copy.region, .extent = copy.extent, .offset = copy.offset, .row_texels = copy.row_texels, .image_rows = copy.image_rows });
@@ -556,11 +575,11 @@ pub fn record(dev: *Device, cmd: hal.Commands, cbs: []const *encoder.CommandBuff
                 render = .{};
                 in_render = true;
                 pass_timestamps = pass.timestamps;
-                beginPass(dev, cmd, pass, cb.commands[at + 1 ..], serial);
+                beginPass(dev, cmd, pass, cb.commands[at + 1 ..], serial, &open);
             },
             .end_render_pass => {
                 in_render = false;
-                endPass(dev, cmd);
+                endPass(dev, cmd, &open);
                 if (pass_timestamps) |ts| if (ts.end) |e| writeTimestamp(dev, cmd, ts.set, e);
                 pass_timestamps = null;
             },

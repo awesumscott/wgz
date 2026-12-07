@@ -10,6 +10,9 @@ const adapter_mod = @import("../adapter.zig");
 const format = @import("../format.zig");
 const shader = @import("../shader.zig");
 const vk_format = @import("format.zig");
+const vk_instance = @import("instance.zig");
+const vk_surface = @import("surface.zig");
+const surface = @import("../surface.zig");
 
 const Allocator = std.mem.Allocator;
 const vc = vk.c;
@@ -259,8 +262,9 @@ pub fn lacks(have: Features, needs: shader.Needs) ?[]const u8 {
     return null;
 }
 
-/// A physical device: its handle and what the port read from it.
+/// A physical device: the instance it was enumerated from, its handle and what the port read from it.
 pub const Adapter = struct {
+    instance: *const vk_instance.Instance,
     physical: vc.VkPhysicalDevice,
     desc: Description,
 
@@ -269,6 +273,7 @@ pub const Adapter = struct {
         return .{
             .name = self.desc.name(),
             .device_type = deviceType(self.desc.device_type),
+            .backend = c.WGPUBackendType_Vulkan,
             .meets_requirements = meetsRequirements(&self.desc),
             .unmet_limit = adapter_mod.shortfall(&limitsFor(&self.desc)),
         };
@@ -310,6 +315,21 @@ pub const Adapter = struct {
     /// The first feature a module that needs `needs` lacks on this device (`lacks`), or null.
     pub fn shaderLacks(self: *const Adapter, needs: shader.Needs) ?[]const u8 {
         return lacks(self.desc.features, needs);
+    }
+
+    /// `VK_KHR_swapchain` when the device lacks it and so cannot present, else null.
+    pub fn presentLack(self: *const Adapter) ?[]const u8 {
+        return if (self.desc.has_swapchain) null else "VK_KHR_swapchain";
+    }
+
+    /// What `target` offers this adapter (`vk_surface.query`).
+    pub fn surfaceCaps(self: *const Adapter, target: vk_surface.Target) ?surface.Caps {
+        return vk_surface.query(self.instance, self, target);
+    }
+
+    /// The size of `target`'s window now (`vk_surface.currentExtent`).
+    pub fn currentExtent(self: *const Adapter, target: vk_surface.Target) surface.Now {
+        return vk_surface.currentExtent(self.instance, self, target);
     }
 };
 
@@ -355,7 +375,7 @@ test "adapter types map from the Vulkan device types" {
 }
 
 test "a candidate and an identity carry what selection and the info read" {
-    var a: Adapter = .{ .physical = null, .desc = testDesc("llvmpipe", vc.VK_PHYSICAL_DEVICE_TYPE_CPU) };
+    var a: Adapter = .{ .instance = undefined, .physical = null, .desc = testDesc("llvmpipe", vc.VK_PHYSICAL_DEVICE_TYPE_CPU) };
     a.desc.vendor_id = 0x10005;
     a.desc.device_id = 7;
     fixedText(&a.desc.driver_name, "llvmpipe");
@@ -536,7 +556,7 @@ test "a device below a WebGPU default limit is no adapter, and says which limit"
     d = testDesc("weak", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
     d.limits.maxImageDimension2D = 4096;
     try testing.expect(!accepts(&d));
-    const a: Adapter = .{ .physical = null, .desc = d };
+    const a: Adapter = .{ .instance = undefined, .physical = null, .desc = d };
     try testing.expectError(error.NoAdapter, adapter_mod.select(&[_]Adapter{a}, .{}));
 }
 

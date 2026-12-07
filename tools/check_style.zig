@@ -1,6 +1,7 @@
 //! Fails on style drift: tracked JS indented with spaces instead of tabs (spaces are allowed only for alignment
 //! after a tab-indented prefix), tracked Zig files that are not `zig fmt` clean, and a Zig file outside the port's backend
-//! directories that imports a backend's bindings (`docs/design/d3d12-backend.md`, "Core and backends").
+//! directories that imports a backend's bindings or a file of a backend directory (`docs/design/d3d12-backend.md`, "Core and
+//! backends").
 //! Run as `zig build check-style` (which passes the build's own zig); standalone: `zig run tools/check_style.zig -- [zig-exe]`
 //! from inside the repo. Without an argument zig comes from $ZIG, else PATH. Exit 1 on any violation.
 const std = @import("std");
@@ -14,35 +15,63 @@ const backend_dirs = [_][]const u8{ "src/port/vulkan/", "src/port/d3d12/" };
 /// The backends' bindings, by file name.
 const backend_bindings = [_][]const u8{ "vk.zig", "d3d12.zig" };
 
-/// Files outside the backend directories that still import a backend's bindings: the port's tests that drive the Vulkan fake
+/// The one core file that imports the backend directories: it dispatches to them.
+const dispatcher = "src/port/hal.zig";
+
+/// The file whose `test` blocks import the backend directories, so that the backends' own tests run.
+const test_importer = "src/port/port.zig";
+
+/// Files outside the backend directories that still import a backend: the port's tests that drive the Vulkan fake
 /// (`vulkan/fake_vk.zig`) in Vulkan's own values: each configures it with them (`VkResult` faults, device types, format properties,
 /// surface capabilities), asserts the Vulkan calls the port makes (layouts, stage and access masks, create infos, the image barrier
 /// log), or both. The software GPU's logs they read through `fake/gpu.zig`. An entry comes off when its suite runs once per backend
 /// on a neutral fake configuration and its assertions on Vulkan's calls move beside the backend (`docs/design/d3d12-backend.md`,
 /// "Slices", D1 on). An entry that no longer imports one is reported.
 const not_yet_split = [_][]const u8{
-    "src/port/buffer_tests.zig",   "src/port/compute_tests.zig", "src/port/copy_tests.zig",
-    "src/port/depth_tests.zig",    "src/port/driver_tests.zig",  "src/port/pass_tests.zig",
-    "src/port/query_tests.zig",    "src/port/render_tests.zig",  "src/port/review_tests.zig",
-    "src/port/sampling_tests.zig", "src/port/surface_tests.zig", "src/port/texture_fault_tests.zig",
-    "src/port/texture_tests.zig",
+    "src/port/buffer_tests.zig",  "src/port/compute_tests.zig",       "src/port/copy_tests.zig",
+    "src/port/depth_tests.zig",   "src/port/driver_tests.zig",        "src/port/driver_fault_tests.zig",
+    "src/port/panic_tests.zig",   "src/port/pass_tests.zig",          "src/port/query_tests.zig",
+    "src/port/render_tests.zig",  "src/port/review_tests.zig",        "src/port/sampling_tests.zig",
+    "src/port/surface_tests.zig", "src/port/texture_fault_tests.zig", "src/port/texture_tests.zig",
+    "src/port/trace_tests.zig",
 };
 
 /// A tracked file and its contents.
 pub const Source = struct { path: []const u8, content: []const u8 };
 
-/// Whether `content` has an `@import` of a backend's bindings: a path whose file name is one of `backend_bindings`.
-pub fn importsBackend(content: []const u8) bool {
+/// Whether `content`, the file at `path`, has an `@import` of a backend: of its bindings (a path whose file name is one of
+/// `backend_bindings`), or of a file in a backend directory, which only `dispatcher` and the `test` blocks of `test_importer` may
+/// import.
+pub fn importsBackend(path: []const u8, content: []const u8) bool {
     const open = "@import(\"";
-    var rest = content;
-    while (std.mem.indexOf(u8, rest, open)) |at| {
-        rest = rest[at + open.len ..];
-        const end = std.mem.indexOfScalar(u8, rest, '"') orelse return false;
-        const name = std.fs.path.basenamePosix(rest[0..end]);
-        for (backend_bindings) |b| if (std.mem.eql(u8, name, b)) return true;
-        rest = rest[end..];
+    var at: usize = 0;
+    while (std.mem.indexOfPos(u8, content, at, open)) |start| {
+        const name_at = start + open.len;
+        const end = std.mem.indexOfScalarPos(u8, content, name_at, '"') orelse return false;
+        const name = content[name_at..end];
+        at = end;
+        for (backend_bindings) |b| if (std.mem.eql(u8, std.fs.path.basenamePosix(name), b)) return true;
+        if (std.mem.eql(u8, path, dispatcher)) continue;
+        if (std.mem.eql(u8, path, test_importer) and inTestBlock(content, start)) continue;
+        if (inBackendDir(path, name)) return true;
     }
     return false;
+}
+
+/// Whether the import `name` of the file at `path` resolves into a backend directory.
+fn inBackendDir(path: []const u8, name: []const u8) bool {
+    var buf: [1024]u8 = undefined;
+    var fba: std.heap.FixedBufferAllocator = .init(&buf);
+    const full = std.fs.path.resolveAllocPosix(fba.allocator(), &.{ std.fs.path.dirnamePosix(path) orelse "", name }) catch return true;
+    for (backend_dirs) |d| if (std.mem.startsWith(u8, full, d)) return true;
+    return false;
+}
+
+/// Whether offset `pos` of `content` is inside a top-level `test` block (one that starts and ends at the start of a line).
+fn inTestBlock(content: []const u8, pos: usize) bool {
+    const begin = std.mem.lastIndexOf(u8, content[0..pos], "\ntest ") orelse return false;
+    const close = std.mem.indexOfPos(u8, content, begin, "\n}") orelse return true;
+    return pos < close;
 }
 
 fn listed(list: []const []const u8, path: []const u8) bool {
@@ -50,7 +79,7 @@ fn listed(list: []const []const u8, path: []const u8) bool {
     return false;
 }
 
-/// Writes one message per file of `sources` outside `backend_dirs` that imports a backend's bindings and is not in `allowed`, and
+/// Writes one message per file of `sources` outside `backend_dirs` that imports a backend and is not in `allowed`, and
 /// one per entry of `allowed` that names no such importer (split already, or gone), returning how many it wrote.
 pub fn checkBackendImports(w: *std.Io.Writer, sources: []const Source, allowed: []const []const u8) !usize {
     var bad: usize = 0;
@@ -58,16 +87,16 @@ pub fn checkBackendImports(w: *std.Io.Writer, sources: []const Source, allowed: 
         const inside = for (backend_dirs) |d| {
             if (std.mem.startsWith(u8, s.path, d)) break true;
         } else false;
-        if (inside or !importsBackend(s.content) or listed(allowed, s.path)) continue;
-        try w.print("{s}: imports a backend's bindings outside src/port/vulkan/ and src/port/d3d12/\n", .{s.path});
+        if (inside or !importsBackend(s.path, s.content) or listed(allowed, s.path)) continue;
+        try w.print("{s}: imports a backend outside src/port/vulkan/ and src/port/d3d12/\n", .{s.path});
         bad += 1;
     }
     for (allowed) |a| {
         const still = for (sources) |s| {
-            if (std.mem.eql(u8, s.path, a)) break importsBackend(s.content);
+            if (std.mem.eql(u8, s.path, a)) break importsBackend(s.path, s.content);
         } else false;
         if (still) continue;
-        try w.print("{s}: no longer imports a backend's bindings; take it off not_yet_split in tools/check_style.zig\n", .{a});
+        try w.print("{s}: no longer imports a backend; take it off not_yet_split in tools/check_style.zig\n", .{a});
         bad += 1;
     }
     return bad;
@@ -211,11 +240,28 @@ test "a passing zig fmt reports nothing" {
 }
 
 test "an import of a backend's bindings is found by file name, in any directory" {
-    try std.testing.expect(importsBackend("const vk = @import(\"vk.zig\");"));
-    try std.testing.expect(importsBackend("const a = @import(\"std\");\nconst d = @import(\"../d3d12.zig\");"));
-    try std.testing.expect(!importsBackend("const fake = @import(\"fake_vk.zig\");\nconst s = @import(\"vulkan/sync.zig\");"));
-    try std.testing.expect(!importsBackend("const x = \"vk.zig\";"));
-    try std.testing.expect(!importsBackend("const broken = @import(\"vk.zig"));
+    try std.testing.expect(importsBackend("src/a.zig", "const vk = @import(\"vk.zig\");"));
+    try std.testing.expect(importsBackend("src/a.zig", "const a = @import(\"std\");\nconst d = @import(\"../d3d12.zig\");"));
+    try std.testing.expect(!importsBackend("src/a.zig", "const fake = @import(\"fake_vk.zig\");\nconst s = @import(\"port/sync.zig\");"));
+    try std.testing.expect(!importsBackend("src/a.zig", "const x = \"vk.zig\";"));
+    try std.testing.expect(!importsBackend("src/a.zig", "const broken = @import(\"vk.zig"));
+}
+
+test "an import of a file in a backend directory is found by where it resolves" {
+    try std.testing.expect(importsBackend("src/port/translate.zig", "const s = @import(\"vulkan/sync.zig\");"));
+    try std.testing.expect(importsBackend("src/port/fake/gpu.zig", "const s = @import(\"../d3d12/sync.zig\");"));
+    try std.testing.expect(importsBackend("src/port/state.zig", "const f = @import(\"./vulkan/fake_vk.zig\");"));
+    try std.testing.expect(!importsBackend("src/port/translate.zig", "const g = @import(\"fake/gpu.zig\");\nconst c = @import(\"c\");"));
+    try std.testing.expect(!importsBackend("src/port/vulkan_notes.zig", "const s = @import(\"../vulkan.zig\");"));
+}
+
+test "hal.zig imports the backend directories but not the bindings, and port.zig only from a test block" {
+    try std.testing.expect(!importsBackend(dispatcher, "const d = @import(\"vulkan/device.zig\");"));
+    try std.testing.expect(importsBackend(dispatcher, "const vk = @import(\"vk.zig\");"));
+    try std.testing.expect(!importsBackend(test_importer, "const a = 1;\ntest {\n    _ = @import(\"vulkan/sync.zig\");\n}\n"));
+    try std.testing.expect(importsBackend(test_importer, "test {\n}\nconst s = @import(\"vulkan/sync.zig\");\n"));
+    try std.testing.expect(importsBackend(test_importer, "const s = @import(\"vulkan/sync.zig\");\ntest {\n}\n"));
+    try std.testing.expect(!importsBackend(test_importer, "const a = 1;\ntest {\n    _ = @import(\"vulkan/sync.zig\");"));
 }
 
 test "a file outside the backend directories that imports the bindings is reported unless it is not split yet" {
@@ -227,9 +273,14 @@ test "a file outside the backend directories that imports the bindings is report
         .{ .path = "src/port/d3d12/sync.zig", .content = "const d = @import(\"../d3d12.zig\");" },
         .{ .path = "src/port/texture.zig", .content = "const vk = @import(\"vk.zig\");" },
         .{ .path = "src/port/encoder.zig", .content = "const std = @import(\"std\");" },
+        .{ .path = "src/port/translate.zig", .content = "const sync = @import(\"vulkan/sync.zig\");" },
     };
-    try std.testing.expectEqual(@as(usize, 1), try checkBackendImports(&aw.writer, &sources, &.{"src/port/texture.zig"}));
-    try std.testing.expectEqualStrings("src/port/state.zig: imports a backend's bindings outside src/port/vulkan/ and src/port/d3d12/\n", aw.written());
+    try std.testing.expectEqual(@as(usize, 2), try checkBackendImports(&aw.writer, &sources, &.{"src/port/texture.zig"}));
+    try std.testing.expectEqualStrings(
+        "src/port/state.zig: imports a backend outside src/port/vulkan/ and src/port/d3d12/\n" ++
+            "src/port/translate.zig: imports a backend outside src/port/vulkan/ and src/port/d3d12/\n",
+        aw.written(),
+    );
 }
 
 test "a not-yet-split entry that imports no bindings, or names no file, is reported" {
@@ -238,8 +289,8 @@ test "a not-yet-split entry that imports no bindings, or names no file, is repor
     const sources = [_]Source{.{ .path = "src/port/encoder.zig", .content = "const std = @import(\"std\");" }};
     try std.testing.expectEqual(@as(usize, 2), try checkBackendImports(&aw.writer, &sources, &.{ "src/port/encoder.zig", "src/port/gone.zig" }));
     try std.testing.expectEqualStrings(
-        "src/port/encoder.zig: no longer imports a backend's bindings; take it off not_yet_split in tools/check_style.zig\n" ++
-            "src/port/gone.zig: no longer imports a backend's bindings; take it off not_yet_split in tools/check_style.zig\n",
+        "src/port/encoder.zig: no longer imports a backend; take it off not_yet_split in tools/check_style.zig\n" ++
+            "src/port/gone.zig: no longer imports a backend; take it off not_yet_split in tools/check_style.zig\n",
         aw.written(),
     );
 }

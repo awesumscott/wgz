@@ -14,6 +14,7 @@ const sync = @import("sync.zig");
 const vk_device = @import("device.zig");
 const vk_format = @import("format.zig");
 const vk_texture = @import("texture.zig");
+const vk_buffer = @import("buffer.zig");
 const vk_pipeline = @import("pipeline.zig");
 
 const vc = vk.c;
@@ -27,19 +28,19 @@ pub fn Barriers(comptime capacity: usize) type {
         const Self = @This();
         batch: sync.Batch(capacity) = .{},
 
-        /// Adds the barrier a buffer change needs, if any.
-        pub fn addBuffer(self: *Self, change: ?state.BufferChange) void {
+        /// Adds the barrier a buffer change needs, if any: a memory barrier, which names no buffer.
+        pub fn addBuffer(self: *Self, change: ?state.BufferChange, _: *const vk_buffer.Buffer) void {
             self.batch.add(sync.bufferBarrier(change));
         }
 
         /// Adds the barrier the buffers of one scope need together, if any.
-        pub fn addScope(self: *Self, scope: ?sync.Barrier) void {
-            self.batch.add(scope);
+        pub fn addScope(self: *Self, scope: *const BufferScope) void {
+            self.batch.add(scope.barrier);
         }
 
         /// Adds the barrier a change of `tex` (the whole image) needs, if any.
         pub fn addTexture(self: *Self, change: ?state.TextureChange, tex: *const Texture) void {
-            self.batch.addImage(sync.imageBarrier(change), tex.hal.?.vulkan.image, vk_texture.imageAspects(tex.resolved.?));
+            self.batch.addImage(sync.imageBarrier(change), tex.hal.?.vulkan.image, vk_format.imageAspects(tex.resolved.?));
         }
     };
 }
@@ -48,8 +49,8 @@ pub fn Barriers(comptime capacity: usize) type {
 pub const BufferScope = struct {
     barrier: ?sync.Barrier = null,
 
-    /// Adds the barrier a buffer change needs, if any.
-    pub fn add(self: *BufferScope, change: ?state.BufferChange) void {
+    /// Adds the barrier a buffer change needs, if any (a memory barrier, which names no buffer).
+    pub fn add(self: *BufferScope, change: ?state.BufferChange, _: *const vk_buffer.Buffer) void {
         if (sync.bufferBarrier(change)) |b| self.barrier = sync.mergeBarrier(self.barrier, b);
     }
 };
@@ -81,8 +82,13 @@ pub fn hostVisible(dev: *Device, cmd: Commands) void {
 }
 
 /// The layout a scope that uses a texture of `usage` as `usages` has it in.
-pub fn scopeState(usages: state.TextureUsages, usage: u64) u32 {
+pub fn scopeState(_: *const Device, usages: state.TextureUsages, usage: u64) u32 {
     return sync.scopeLayout(usages, vk_texture.sampledLayout(usage));
+}
+
+/// The usage a zero-fill has a texture in: `vkCmdClear*Image` wants every image as a transfer destination.
+pub fn clearUsage(_: *const Device, _: *const Texture) state.TextureUsage {
+    return .copy_dst;
 }
 
 // ---------------------------------------------------------------- copies and clears
@@ -231,8 +237,8 @@ pub fn beginPass(dev: *Device, cmd: Commands, pass: *const hal.PassDesc) void {
     dev.fns.vkCmdBeginRendering.?(cmd, &rendering);
 }
 
-/// Ends the render pass.
-pub fn endPass(dev: *Device, cmd: Commands) void {
+/// Ends the render pass (dynamic rendering resolves and stores by what `beginPass` was given).
+pub fn endPass(dev: *Device, cmd: Commands, _: *const hal.PassDesc) void {
     dev.fns.vkCmdEndRendering.?(cmd);
 }
 
@@ -333,6 +339,12 @@ pub fn endLabel(dev: *Device, cmd: Commands) void {
 }
 
 const testing = std.testing;
+
+test "Vulkan zero-fills every texture as a transfer destination" {
+    const dev: Device = undefined;
+    const tex: Texture = undefined;
+    try testing.expectEqual(state.TextureUsage.copy_dst, clearUsage(&dev, &tex));
+}
 
 test "clear colours take the representation the format samples as" {
     const formats = vk_format.formatsOf(&.{}, .{});

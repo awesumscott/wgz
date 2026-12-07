@@ -52,7 +52,8 @@ test "a submit that fails with DEVICE_LOST waits for the queue, loses the device
     try t.expect(rig.device.isLost());
     rig.pump();
     try t.expectEqual(@as(usize, 1), rig.dev_result.lost_calls);
-    try t.expectEqualStrings("the device was lost: vkQueueSubmit2 failed with DeviceLost", rig.dev_result.lost_text[0..rig.dev_result.lost_len]);
+    var want: [128]u8 = undefined;
+    try t.expectEqualStrings(try std.fmt.bufPrint(&want, "the device was lost: {s} failed with DeviceLost", .{rig.device.hal.callName(.submit)}), rig.dev_result.lost_text[0..rig.dev_result.lost_len]);
     port.wgpuBufferRelease(a);
     port.wgpuBufferRelease(b);
     try rig.deinit();
@@ -106,7 +107,7 @@ test "without a hang the lowered timeout is only the wait's bound" {
 fn hostScenario() !void {
     fake.reset(.{ .devices = &.{bt.discrete()} });
     defer bt.expectNothingLive() catch @panic("the fake driver still holds objects");
-    const inst = try instance_mod.Instance.create(std.heap.page_allocator, true, .{ .fake = fake.getter() }, false);
+    const inst = try instance_mod.Instance.create(std.heap.page_allocator, true, fake.source(), false);
     defer inst.releasePublic();
     var ar: dt.AdapterResult = .{};
     _ = inst.requestAdapter(null, ar.info(process));

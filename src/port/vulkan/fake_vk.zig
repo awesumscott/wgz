@@ -10,6 +10,7 @@ const std = @import("std");
 const vk = @import("../vk.zig");
 const adapter = @import("adapter.zig");
 const gpu = @import("../fake/gpu.zig");
+const hal = @import("../hal.zig");
 const hazard = @import("../fake/hazard.zig");
 
 const vc = vk.c;
@@ -367,11 +368,14 @@ fn traceOp(op: Op, run: *const Run) void {
             for (b.bufs[0..b.buf_count]) |x| gpu.traceLine("  buffer {any}", .{x});
             for (b.images[0..b.image_count]) |x| gpu.traceLine("  image {any}", .{x});
         },
+        .reset_queries => |r| gpu.traceLine("reset queries pool={d} first={d} count={d}", .{ r.pool, r.first, r.count }),
+        .write_timestamp => |w| gpu.traceLine("timestamp pool={d} query={d} stage={d}", .{ w.pool, w.query, w.stage }),
+        .copy_queries => |q| gpu.traceLine("copy queries pool={d} first={d} count={d} dst={d} offset={d} stride={d} flags={d}", .{ q.pool, q.first, q.count, q.dst, q.dst_offset, q.stride, q.flags }),
         else => {},
     }
 }
 
-test "the trace logs every attachment, barrier, bound vertex buffer and workgroup count, and nothing of the other commands" {
+test "the trace logs every attachment, barrier, bound vertex buffer, workgroup count and query command, and nothing else" {
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(std.heap.page_allocator);
     const saved = gpu.trace;
@@ -391,12 +395,15 @@ test "the trace logs every attachment, barrier, bound vertex buffer and workgrou
     traceOp(.{ .draw = .{ .indexed = false, .count = 3, .instances = 1, .first = 0, .base_vertex = 0, .first_instance = 0 } }, &run);
     traceOp(.{ .dispatch = .{ 2, 1, 1 } }, &run);
     traceOp(.end_rendering, &run);
+    traceOp(.{ .reset_queries = .{ .pool = 1, .first = 2, .count = 3 } }, &run);
+    traceOp(.{ .write_timestamp = .{ .pool = 1, .query = 2, .stage = 65536 } }, &run);
+    traceOp(.{ .copy_queries = .{ .pool = 1, .first = 2, .count = 3, .dst = 4, .dst_offset = 8, .stride = 8, .flags = 3 } }, &run);
     traceOp(.label_begin, &run);
     const text = out.items;
-    for ([_][]const u8{ "begin 8x4 colors=1\n", "  color view=3", "  depth view=3", "  stencil view=3", "barrier memory=1 buffers=1 images=1\n", "  memory ", "  buffer ", "  image ", "draw indexed=false count=3", "  vertex 2: buffer=4 offset=16\n", "dispatch { 2, 1, 1 } pipeline=1", "end\n" }) |want| {
+    for ([_][]const u8{ "begin 8x4 colors=1\n", "  color view=3", "  depth view=3", "  stencil view=3", "barrier memory=1 buffers=1 images=1\n", "  memory ", "  buffer ", "  image ", "draw indexed=false count=3", "  vertex 2: buffer=4 offset=16\n", "dispatch { 2, 1, 1 } pipeline=1", "end\n", "reset queries pool=1 first=2 count=3\n", "timestamp pool=1 query=2 stage=65536\n", "copy queries pool=1 first=2 count=3 dst=4 offset=8 stride=8 flags=3\n" }) |want| {
         try std.testing.expect(std.mem.indexOf(u8, text, want) != null);
     }
-    try std.testing.expectEqual(@as(usize, 13), std.mem.count(u8, text, "\n")); // the label added nothing
+    try std.testing.expectEqual(@as(usize, 16), std.mem.count(u8, text, "\n")); // the label added nothing
 }
 
 /// Records the fields of a buffer-image copy region that tests look at.
@@ -446,6 +453,11 @@ pub fn reset(c: Config) void {
 }
 
 /// The fake loader.
+/// The fake as the Vulkan backend's source, and no other backend's.
+pub fn source() hal.Source {
+    return .{ .vulkan = .{ .fake = getter() } };
+}
+
 pub fn getter() vk.InstanceGetter {
     return .{ .gipa = impl.vkGetInstanceProcAddr };
 }

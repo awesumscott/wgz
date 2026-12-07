@@ -68,3 +68,69 @@ barrier memory=0 buffers=0 images=1
   image .{ .img = 2, .old = 0, .new = 7, .aspect = 1, .src_stage = 65536, .dst_stage = 4096, .src_access = 0, .dst_access = 4096, .whole = true, .base_mip = 0, .levels = 4294967295, .base_layer = 0, .layers = 4294967295 }
 barrier memory=0 buffers=0 images=1
   image .{ .img = 2, .old = 7, .new = 1000001002, .aspect = 1, .src_stage = 4096, .dst_stage = 0, .src_access = 4096, .dst_access = 0, .whole = true, .base_mip = 0, .levels = 4294967295, .base_layer = 0, .layers = 4294967295 }
+== attachments
+barrier memory=0 buffers=0 images=2
+  image .{ .img = 0, .old = 0, .new = 2, .aspect = 1, .src_stage = 0, .dst_stage = 1024, .src_access = 0, .dst_access = 384, .whole = true, .base_mip = 0, .levels = 4294967295, .base_layer = 0, .layers = 4294967295 }
+  image .{ .img = 1, .old = 0, .new = 3, .aspect = 6, .src_stage = 0, .dst_stage = 768, .src_access = 0, .dst_access = 1536, .whole = true, .base_mip = 0, .levels = 4294967295, .base_layer = 0, .layers = 4294967295 }
+begin 4x4 colors=1
+  color view=0 layout=2 load=1 store=0 color={ 1065353216, 0, 0, 1065353216 } ds=0/0 resolve=null mode=0 resolve_layout=0
+  depth view=1 layout=3 load=1 store=0 color={ 0, 0, 0, 0 } ds=0.5/0 resolve=null mode=0 resolve_layout=0
+  stencil view=1 layout=3 load=1 store=0 color={ 0, 0, 0, 0 } ds=0/3 resolve=null mode=0 resolve_layout=0
+end
+barrier memory=2 buffers=0 images=0
+  memory .{ .src_stage = 1024, .src_access = 384, .dst_stage = 1024, .dst_access = 384 }
+  memory .{ .src_stage = 768, .src_access = 1536, .dst_stage = 768, .dst_access = 1536 }
+begin 4x4 colors=1
+  color view=0 layout=2 load=0 store=1 color={ 0, 0, 0, 0 } ds=0/0 resolve=null mode=0 resolve_layout=0
+  depth view=1 layout=3 load=0 store=1000301000 color={ 0, 0, 0, 0 } ds=0/0 resolve=null mode=0 resolve_layout=0
+  stencil view=1 layout=3 load=0 store=0 color={ 0, 0, 0, 0 } ds=0/0 resolve=null mode=0 resolve_layout=0
+end
+barrier memory=1 buffers=0 images=1
+  memory .{ .src_stage = 1024, .src_access = 384, .dst_stage = 1024, .dst_access = 384 }
+  image .{ .img = 1, .old = 3, .new = 4, .aspect = 6, .src_stage = 768, .dst_stage = 768, .src_access = 1536, .dst_access = 512, .whole = true, .base_mip = 0, .levels = 4294967295, .base_layer = 0, .layers = 4294967295 }
+begin 4x4 colors=1
+  color view=0 layout=2 load=1 store=0 color={ 0, 0, 0, 0 } ds=0/0 resolve=null mode=0 resolve_layout=0
+  depth view=1 layout=4 load=0 store=1000301000 color={ 0, 0, 0, 0 } ds=0/0 resolve=null mode=0 resolve_layout=0
+  stencil view=1 layout=4 load=0 store=1000301000 color={ 0, 0, 0, 0 } ds=0/0 resolve=null mode=0 resolve_layout=0
+end
+barrier memory=0 buffers=0 images=1
+  image .{ .img = 2, .old = 0, .new = 7, .aspect = 2, .src_stage = 0, .dst_stage = 4096, .src_access = 0, .dst_access = 4096, .whole = true, .base_mip = 0, .levels = 4294967295, .base_layer = 0, .layers = 4294967295 }
+barrier memory=1 buffers=0 images=1
+  memory .{ .src_stage = 1024, .src_access = 384, .dst_stage = 1024, .dst_access = 384 }
+  image .{ .img = 2, .old = 7, .new = 4, .aspect = 2, .src_stage = 4096, .dst_stage = 768, .src_access = 4096, .dst_access = 512, .whole = true, .base_mip = 0, .levels = 4294967295, .base_layer = 0, .layers = 4294967295 }
+begin 4x4 colors=1
+  color view=0 layout=2 load=0 store=0 color={ 0, 0, 0, 0 } ds=0/0 resolve=null mode=0 resolve_layout=0
+  depth view=2 layout=4 load=0 store=1000301000 color={ 0, 0, 0, 0 } ds=0/0 resolve=null mode=0 resolve_layout=0
+end
+barrier memory=0 buffers=0 images=3
+  image .{ .img = 3, .old = 0, .new = 2, .aspect = 1, .src_stage = 0, .dst_stage = 1024, .src_access = 0, .dst_access = 384, .whole = true, .base_mip = 0, .levels = 4294967295, .base_layer = 0, .layers = 4294967295 }
+  image .{ .img = 5, .old = 0, .new = 2, .aspect = 1, .src_stage = 0, .dst_stage = 1024, .src_access = 0, .dst_access = 384, .whole = true, .base_mip = 0, .levels = 4294967295, .base_layer = 0, .layers = 4294967295 }
+  image .{ .img = 4, .old = 0, .new = 3, .aspect = 2, .src_stage = 0, .dst_stage = 768, .src_access = 0, .dst_access = 1536, .whole = true, .base_mip = 0, .levels = 4294967295, .base_layer = 0, .layers = 4294967295 }
+begin 4x4 colors=1
+  color view=3 layout=2 load=1 store=1 color={ 1065353216, 0, 0, 1065353216 } ds=0/0 resolve=5 mode=2 resolve_layout=2
+  depth view=4 layout=3 load=1 store=1 color={ 0, 0, 0, 0 } ds=1/0 resolve=null mode=0 resolve_layout=0
+end
+barrier memory=0 buffers=0 images=1
+  image .{ .img = 6, .old = 0, .new = 2, .aspect = 1, .src_stage = 0, .dst_stage = 1024, .src_access = 0, .dst_access = 384, .whole = true, .base_mip = 0, .levels = 4294967295, .base_layer = 0, .layers = 4294967295 }
+begin 4x4 colors=1
+  color view=6 layout=2 load=1 store=0 color={ 7, 300, 0, 2 } ds=0/0 resolve=null mode=0 resolve_layout=0
+end
+== timestamps
+barrier memory=0 buffers=0 images=1
+  image .{ .img = 0, .old = 0, .new = 2, .aspect = 1, .src_stage = 0, .dst_stage = 1024, .src_access = 0, .dst_access = 384, .whole = true, .base_mip = 0, .levels = 4294967295, .base_layer = 0, .layers = 4294967295 }
+reset queries pool=0 first=0 count=2
+timestamp pool=0 query=0 stage=65536
+begin 4x4 colors=1
+  color view=0 layout=2 load=1 store=0 color={ 0, 0, 0, 0 } ds=0/0 resolve=null mode=0 resolve_layout=0
+end
+timestamp pool=0 query=1 stage=65536
+reset queries pool=0 first=2 count=2
+timestamp pool=0 query=2 stage=65536
+timestamp pool=0 query=3 stage=65536
+copy queries pool=0 first=0 count=4 dst=0 offset=0 stride=8 flags=3
+== faults
+barrier memory=0 buffers=0 images=1
+  image .{ .img = 0, .old = 0, .new = 2, .aspect = 1, .src_stage = 0, .dst_stage = 1024, .src_access = 0, .dst_access = 384, .whole = true, .base_mip = 0, .levels = 4294967295, .base_layer = 0, .layers = 4294967295 }
+begin 4x4 colors=1
+  color view=0 layout=2 load=1 store=0 color={ 1065353216, 1065353216, 1065353216, 1065353216 } ds=0/0 resolve=null mode=0 resolve_layout=0
+end

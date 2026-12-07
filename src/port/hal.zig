@@ -1,7 +1,8 @@
 //! What the port's core and its backends share (`docs/design/d3d12-backend.md`, "Core and backends"): the error set every backend
 //! call maps its failures into, and the backend objects the core holds. Each object is a union over the backends compiled in, and
 //! every call dispatches with `switch (x) { inline else => |*b| b.f(...) }`: with one backend the union has one field and the
-//! switch folds, so there is no vtable. The core validates, counts references, keeps serials and state, and calls these; nothing
+//! switch folds, so there is no vtable. What exists once per backend at the same time (`Instances`, a window's `Surface`) is a
+//! struct with an optional field per backend instead, and an adapter points at the instance it came from. The core validates, counts references, keeps serials and state, and calls these; nothing
 //! here takes a lock or reports an error to the user.
 const std = @import("std");
 const c = @import("c");
@@ -36,14 +37,40 @@ pub const Error = error{ OutOfHostMemory, OutOfDeviceMemory, DeviceLost, Surface
 /// The backends compiled in.
 pub const Backend = enum { vulkan };
 
-/// Whether a backend the port was built with is `backend` (`requestAdapter`'s `backendType`).
-pub fn offers(backend: c.WGPUBackendType) bool {
-    return backend == c.WGPUBackendType_Vulkan;
+const backends = std.enums.values(Backend);
+
+/// The backend `requestAdapter`'s `backendType` names, or null when the port was not built with it.
+pub fn backendOf(backend: c.WGPUBackendType) ?Backend {
+    return if (backend == c.WGPUBackendType_Vulkan) .vulkan else null;
 }
 
-/// Where the backends' entry points come from: the system's (the Vulkan loader, opened at runtime), or a test double of the
-/// Vulkan backend (`vulkan/fake_vk.zig`).
-pub const Source = vk_instance.Source;
+/// Whether a backend the port was built with is `backend` (`requestAdapter`'s `backendType`).
+pub fn offers(backend: c.WGPUBackendType) bool {
+    return backendOf(backend) != null;
+}
+
+/// The name of `backend` in messages.
+pub fn backendName(backend: Backend) []const u8 {
+    return switch (backend) {
+        .vulkan => "Vulkan",
+    };
+}
+
+/// The backends compiled in, named for messages ("Vulkan and D3D12").
+pub const built_with: []const u8 = blk: {
+    var names: []const u8 = "";
+    for (backends, 0..) |b, i| names = names ++ (if (i == 0) "" else " and ") ++ backendName(b);
+    break :blk names;
+};
+
+/// Where each backend's entry points come from; a backend whose source is null is not brought up.
+pub const Source = struct {
+    /// The system's Vulkan loader (opened at runtime), or a test double (`vulkan/fake_vk.zig`).
+    vulkan: ?vk_instance.Source = null,
+
+    /// Every backend from the system.
+    pub const system: Source = .{ .vulkan = .system };
+};
 
 /// A copy between a buffer and a texture: `extent` at `region` of the texture, the buffer's data at `offset` in rows of
 /// `row_texels` texels and images of `image_rows` rows (zero meaning tightly packed).
@@ -67,52 +94,109 @@ pub const MemoryClass = enum {
 /// Which way a host-visible range that is not coherent is brought up to date: the CPU's writes out to the GPU, or the GPU's in.
 pub const HostSync = enum { flush, invalidate };
 
-/// What an instance bring-up gives: a running instance, or why there is none (every `requestAdapter` then answers with it).
-pub const Started = union(enum) {
-    live: Instance,
-    unavailable: events.Message,
-};
+/// What a backend's bring-up gives: its running instance, or why there is none.
+pub fn Started(comptime Live: type) type {
+    return union(enum) {
+        live: Live,
+        unavailable: events.Message,
+    };
+}
 
-/// A running backend instance.
-pub const Instance = union(Backend) {
-    vulkan: vk_instance.Instance,
+/// The instance of each backend compiled in: running, unavailable with the reason, or null when its source was null. Each
+/// adapter points at its backend's instance, so the value stays where `bringUp` put it until `destroy`.
+pub const Instances = struct {
+    vulkan: ?Started(vk_instance.Instance) = null,
 
-    /// Brings the backend up from `source`, with its validation (the Vulkan validation layer) if `want_validation` and it is
-    /// there. Allocates only temporarily, from `gpa`.
-    pub fn bringUp(gpa: Allocator, source: Source, want_validation: bool) Started {
-        return switch (vk_instance.bringUp(gpa, source, want_validation)) {
-            .live => |l| .{ .live = .{ .vulkan = l } },
-            .unavailable => |m| .{ .unavailable = m },
-        };
+    fn LiveOf(comptime b: Backend) type {
+        return @FieldType(@typeInfo(@FieldType(Instances, @tagName(b))).optional.child, "live");
     }
 
-    /// Ends the instance. Every adapter's device is gone.
-    pub fn destroy(self: *Instance) void {
-        switch (self.*) {
-            inline else => |*b| b.destroy(),
+    /// Brings up each backend `source` names, with its validation (Vulkan: the validation layer) if `want_validation` and it is
+    /// there. Allocates only temporarily, from `gpa`.
+    pub fn bringUp(gpa: Allocator, source: Source, want_validation: bool) Instances {
+        var self: Instances = .{};
+        inline for (backends) |b| {
+            if (@field(source, @tagName(b))) |s| @field(self, @tagName(b)) = LiveOf(b).bringUp(gpa, s, want_validation);
+        }
+        return self;
+    }
+
+    /// Ends every running instance. Every adapter's device is gone.
+    pub fn destroy(self: *Instances) void {
+        inline for (backends) |b| {
+            if (@field(self, @tagName(b))) |*s| switch (s.*) {
+                .live => |*l| l.destroy(),
+                .unavailable => {},
+            };
         }
     }
 
-    /// The adapters, allocated from `gpa` (the caller frees the slice).
-    pub fn enumerate(self: *const Instance, gpa: Allocator) (Error || Allocator.Error)![]Adapter {
-        return switch (self.*) {
-            inline else => |*b| b.enumerate(gpa, Adapter),
+    /// The running instance of `b`, or null.
+    fn live(self: *const Instances, comptime b: Backend) ?*const LiveOf(b) {
+        if (@field(self, @tagName(b))) |*s| return switch (s.*) {
+            .live => |*l| l,
+            .unavailable => null,
+        };
+        return null;
+    }
+
+    /// Whether `backend` is running.
+    pub fn isLive(self: *const Instances, backend: Backend) bool {
+        return switch (backend) {
+            inline else => |b| self.live(b) != null,
         };
     }
 
-    /// The surface of the window `desc`'s chain names, or null when there is none the backend can make.
-    pub fn createSurface(self: *const Instance, desc: ?*const c.WGPUSurfaceDescriptor) ?SurfaceTarget {
-        return switch (self.*) {
-            inline else => |*b, tag| @unionInit(SurfaceTarget, @tagName(tag), vk_surface.createTarget(b, desc) orelse return null),
+    /// Whether any backend is running.
+    pub fn anyLive(self: *const Instances) bool {
+        inline for (backends) |b| if (self.live(b) != null) return true;
+        return false;
+    }
+
+    /// Why `backend` (null: the first backend) is not running: its bring-up's reason, or that it was not brought up.
+    pub fn whyNot(self: *const Instances, backend: ?Backend) events.Message {
+        const want = backend orelse backends[0];
+        inline for (backends) |b| {
+            if (b == want) if (@field(self, @tagName(b))) |s| switch (s) {
+                .unavailable => |m| return m,
+                .live => {},
+            };
+        }
+        return .print("the {s} backend was not brought up", .{backendName(want)});
+    }
+
+    /// The adapters of every running backend, in `Backend` order, allocated from `gpa` (the caller frees the slice). On an error,
+    /// `failed` is the backend whose enumeration failed.
+    pub fn enumerate(self: *const Instances, gpa: Allocator, failed: *Backend) (Error || Allocator.Error)![]Adapter {
+        var list: std.ArrayList(Adapter) = .empty;
+        errdefer list.deinit(gpa);
+        inline for (backends) |b| if (self.live(b)) |l| {
+            failed.* = b;
+            try l.enumerate(gpa, Adapter, &list);
         };
+        return list.toOwnedSlice(gpa);
+    }
+
+    /// The surface of the window `desc`'s chain names in each running backend that can make one, or null when none can.
+    pub fn createSurface(self: *const Instances, desc: ?*const c.WGPUSurfaceDescriptor) ?Surface {
+        var made: Surface = .{};
+        var any = false;
+        inline for (backends) |b| if (self.live(b)) |l| {
+            @field(made, @tagName(b)) = l.createSurface(desc);
+            any = any or @field(made, @tagName(b)) != null;
+        };
+        return if (any) made else null;
     }
 
     /// Destroys a surface no swapchain is left on.
-    pub fn destroySurface(self: *const Instance, target: SurfaceTarget) void {
-        switch (self.*) {
-            inline else => |*b, tag| vk_surface.destroyTarget(b, @field(target, @tagName(tag))),
-        }
+    pub fn destroySurface(self: *const Instances, s: Surface) void {
+        inline for (backends) |b| if (@field(s, @tagName(b))) |target| self.live(b).?.destroySurface(target);
     }
+};
+
+/// A window's surface in each backend that could make one.
+pub const Surface = struct {
+    vulkan: ?vk_surface.Target = null,
 };
 
 /// An enumerated adapter: a physical device and what the backend read from it.
@@ -168,24 +252,24 @@ pub const Adapter = union(Backend) {
         };
     }
 
-    /// Whether a device of the adapter can present to a surface at all (Vulkan: it has `VK_KHR_swapchain`).
-    pub fn canPresent(self: *const Adapter) bool {
+    /// What a device of the adapter lacks to present to a surface at all (Vulkan: `VK_KHR_swapchain`), or null when it can.
+    pub fn presentLack(self: *const Adapter) ?[]const u8 {
         return switch (self.*) {
-            inline else => |*b| b.desc.has_swapchain,
+            inline else => |*b| b.presentLack(),
         };
     }
 
-    /// What `target` offers this adapter, or null when it cannot present to it.
-    pub fn surfaceCaps(self: *const Adapter, instance: *const Instance, target: SurfaceTarget) ?surface.Caps {
+    /// What `s` offers this adapter, or null when it cannot present to it (or `s` has no surface in its backend).
+    pub fn surfaceCaps(self: *const Adapter, s: *const Surface) ?surface.Caps {
         return switch (self.*) {
-            inline else => |*b, tag| vk_surface.query(&@field(instance, @tagName(tag)), b, @field(target, @tagName(tag))),
+            inline else => |*b, tag| b.surfaceCaps(@field(s.*, @tagName(tag)) orelse return null),
         };
     }
 
-    /// The size of `target`'s window now.
-    pub fn currentExtent(self: *const Adapter, instance: *const Instance, target: SurfaceTarget) surface.Now {
+    /// The size of the window of `s` now; `surfaceCaps` found a surface in the adapter's backend.
+    pub fn currentExtent(self: *const Adapter, s: *const Surface) surface.Now {
         return switch (self.*) {
-            inline else => |*b, tag| vk_surface.currentExtent(&@field(instance, @tagName(tag)), b, @field(target, @tagName(tag))),
+            inline else => |*b, tag| b.currentExtent(@field(s.*, @tagName(tag)).?),
         };
     }
 };
@@ -204,7 +288,7 @@ pub const Buffer = union(Backend) {
     /// Whether the CPU's and the GPU's views of a host-visible buffer agree without `Device.syncBuffer`.
     pub fn coherent(self: *const Buffer) bool {
         return switch (self.*) {
-            inline else => |*b| b.coherent,
+            inline else => |*b| b.coherent(),
         };
     }
 };
@@ -257,9 +341,6 @@ pub const ComputePipeline = union(Backend) { vulkan: vk_pipeline.Pipeline };
 /// A render pipeline.
 pub const RenderPipeline = union(Backend) { vulkan: vk_pipeline.Pipeline };
 
-/// A window's surface.
-pub const SurfaceTarget = union(Backend) { vulkan: vk_surface.Target };
-
 /// What a surface reported that configuring it needs.
 pub const SurfaceCaps = union(Backend) {
     vulkan: vk_surface.Caps,
@@ -267,7 +348,7 @@ pub const SurfaceCaps = union(Backend) {
     /// The swapchain size for a surface configured `width` by `height` (none for a window with no area).
     pub fn extent(self: *const SurfaceCaps, width: u32, height: u32) surface.Extent {
         return switch (self.*) {
-            inline else => |*b| vk_surface.chooseExtent(b, width, height),
+            inline else => |*b| b.extent(width, height),
         };
     }
 };
@@ -279,21 +360,21 @@ pub const Swapchain = union(Backend) {
     /// Whether its images can be cleared, so that a frame nothing drew into is zero-filled before it is shown.
     pub fn canClear(self: *const Swapchain) bool {
         return switch (self.*) {
-            inline else => |*b| b.can_clear,
+            inline else => |*b| b.canClear(),
         };
     }
 
     /// Image `index`, as the image of a surface texture.
     pub fn image(self: *const Swapchain, index: u32) Texture {
         return switch (self.*) {
-            inline else => |*b, tag| @unionInit(Texture, @tagName(tag), vk_surface.image(b, index)),
+            inline else => |*b, tag| @unionInit(Texture, @tagName(tag), b.image(index)),
         };
     }
 
     /// What the present submission of image `index` signals and the present waits on.
     pub fn renderDone(self: *const Swapchain, index: u32) Semaphore {
         return switch (self.*) {
-            inline else => |*b, tag| @unionInit(Semaphore, @tagName(tag), b.render_done[index]),
+            inline else => |*b, tag| @unionInit(Semaphore, @tagName(tag), b.renderDone(index)),
         };
     }
 };
@@ -312,17 +393,17 @@ pub fn Barriers(comptime capacity: usize) type {
             };
         }
 
-        /// Adds what a buffer change needs, if anything.
-        pub fn addBuffer(self: *Self, change: ?state.BufferChange) void {
+        /// Adds what a change of `buf` needs, if anything.
+        pub fn addBuffer(self: *Self, change: ?state.BufferChange, buf: *const Buffer) void {
             switch (self.*) {
-                inline else => |*b| b.addBuffer(change),
+                inline else => |*b, tag| b.addBuffer(change, &@field(buf.*, @tagName(tag))),
             }
         }
 
         /// Adds what the buffers of one scope need together.
-        pub fn addScope(self: *Self, scope: BufferScope) void {
+        pub fn addScope(self: *Self, scope: *const BufferScope) void {
             switch (self.*) {
-                inline else => |*b, tag| b.addScope(@field(scope, @tagName(tag)).barrier),
+                inline else => |*b, tag| b.addScope(&@field(scope.*, @tagName(tag))),
             }
         }
 
@@ -346,18 +427,22 @@ pub const BufferScope = union(Backend) {
         };
     }
 
-    /// Adds what a buffer change needs, if anything.
-    pub fn add(self: *BufferScope, change: ?state.BufferChange) void {
+    /// Adds what a change of `buf` needs, if anything.
+    pub fn add(self: *BufferScope, change: ?state.BufferChange, buf: *const Buffer) void {
         switch (self.*) {
-            inline else => |*b| b.add(change),
+            inline else => |*b, tag| b.add(change, &@field(buf.*, @tagName(tag))),
         }
     }
 };
 
 /// A render pass as the core records it, after the zero-init rewrite: what each attachment loads and stores, and the clear values.
+/// The core keeps it alive from `Device.beginPass` to `Device.endPass`, which is given it again (D3D12 resolves and discards at
+/// the end of a pass).
 pub const PassDesc = struct {
     width: u32,
     height: u32,
+    /// The sample count of every attachment (a resolve target has one).
+    samples: u32,
     colors: []const Color,
     depth: ?Depth,
 
@@ -375,14 +460,19 @@ pub const PassDesc = struct {
         /// The clear value, and the format it is taken in.
         clear: [4]f64,
         resolved: format.Resolved,
-        /// The single-sample view a multisampled attachment resolves into, and its state.
-        resolve: ?struct { view: *const TextureView, state: u32 } = null,
+        /// The single-sample view a multisampled attachment resolves into.
+        resolve: ?Resolve = null,
     };
+
+    /// A resolve target: its view, the state the pass has it in, and its texture's format.
+    pub const Resolve = struct { view: *const TextureView, state: u32, resolved: format.Resolved };
 
     /// The depth-stencil attachment: one view, each aspect the format has with its own ops and clear value.
     pub const Depth = struct {
         view: *const TextureView,
         state: u32,
+        /// The texture's format.
+        resolved: format.Resolved,
         has_depth: bool,
         has_stencil: bool,
         depth_load: Load,
@@ -394,6 +484,21 @@ pub const PassDesc = struct {
     };
 };
 
+/// A backend call whose failure loses the device, named in the loss message (`Device.callName`).
+pub const Call = enum {
+    /// Handing a submission to the queue.
+    submit,
+    /// Reading the last serial the GPU finished.
+    completed,
+    /// Waiting for a serial.
+    wait,
+    /// Waiting for the queue to idle.
+    wait_queue,
+    create_swapchain,
+    acquire,
+    present,
+};
+
 /// A logical device and its queue.
 pub const Device = union(Backend) {
     vulkan: vk_device.Device,
@@ -401,11 +506,18 @@ pub const Device = union(Backend) {
     /// What can fail while opening a device.
     pub const OpenError = vk_device.OpenError;
 
-    /// Opens a device on `adapter` under `instance`. Its memory starts with `initMemory`, where the device stays. A failure leaves
-    /// nothing behind.
-    pub fn open(gpa: Allocator, instance: *const Instance, adapter: *const Adapter) OpenError!Device {
+    /// Opens a device on `adapter` (under the instance it was enumerated from). Its memory starts with `initMemory`, where the
+    /// device stays. A failure leaves nothing behind.
+    pub fn open(gpa: Allocator, adapter: *const Adapter) OpenError!Device {
         return switch (adapter.*) {
-            inline else => |*a, tag| @unionInit(Device, @tagName(tag), try @FieldType(Device, @tagName(tag)).open(gpa, &@field(instance, @tagName(tag)), a)),
+            inline else => |*a, tag| @unionInit(Device, @tagName(tag), try @FieldType(Device, @tagName(tag)).open(gpa, a)),
+        };
+    }
+
+    /// The backend call behind `call`, which the core names when its failure loses the device.
+    pub fn callName(self: *const Device, call: Call) []const u8 {
+        return switch (self.*) {
+            inline else => |*b| b.callName(call),
         };
     }
 
@@ -583,7 +695,9 @@ pub const Device = union(Backend) {
         };
     }
 
-    /// Waits until the GPU finishes `serial`, for at most `timeout_ns`: `error.Timeout` if it does not.
+    /// Waits until the GPU finishes `serial`, for at most `timeout_ns`: `error.Timeout` if it does not, which is also the answer
+    /// for a serial not submitted yet. The core holds no lock while it waits, so other threads keep submitting and retiring; the
+    /// backend guards whatever bookkeeping of its own the wait reads.
     pub fn wait(self: *Device, serial: u64, timeout_ns: u64) Error!void {
         return switch (self.*) {
             inline else => |*b| b.wait(serial, timeout_ns),
@@ -693,11 +807,12 @@ pub const Device = union(Backend) {
 
     // ------------------------------------------------------------ swapchains
 
-    /// A swapchain of `p` on `target`, retiring `old`; `slots` gets the core's ring of acquire slots (one more than the images,
-    /// allocated from the device's allocator, each with its semaphore), which the caller frees after `destroySwapchain`.
-    pub fn createSwapchain(self: *Device, target: SurfaceTarget, p: surface.Params, old: ?*const Swapchain, slots: *[]surface.Slot) (Error || Allocator.Error)!Swapchain {
+    /// A swapchain of `p` on `s` (which has a surface in the device's backend: its caps were read), retiring `old`; `slots` gets
+    /// the core's ring of acquire slots (one more than the images, allocated from the device's allocator, each with its
+    /// semaphore), which the caller frees after `destroySwapchain`.
+    pub fn createSwapchain(self: *Device, s: *const Surface, p: surface.Params, old: ?*const Swapchain, slots: *[]surface.Slot) (Error || Allocator.Error)!Swapchain {
         return switch (self.*) {
-            inline else => |*b, tag| @unionInit(Swapchain, @tagName(tag), try b.createSwapchain(@field(target, @tagName(tag)), p, if (old) |o| &@field(o.*, @tagName(tag)) else null, slots)),
+            inline else => |*b, tag| @unionInit(Swapchain, @tagName(tag), try b.createSwapchain(@field(s.*, @tagName(tag)).?, p, if (old) |o| &@field(o.*, @tagName(tag)) else null, slots)),
         };
     }
 
@@ -728,7 +843,7 @@ pub const Device = union(Backend) {
     /// compares and the texture commands are given.
     pub fn scopeState(self: *const Device, usages: state.TextureUsages, usage: u64) u32 {
         return switch (self.*) {
-            inline else => vk_commands.scopeState(usages, usage),
+            inline else => |*b| b.scopeState(usages, usage),
         };
     }
 
@@ -753,7 +868,15 @@ pub const Device = union(Backend) {
         }
     }
 
-    /// Records the zero-fill of a run of `tex`'s subresources, `tex` being in state `st`.
+    /// The usage the zero-fill of `tex` (`clearTexture`) has it in: Vulkan clears every texture as a copy destination, D3D12 one
+    /// created renderable as an attachment.
+    pub fn clearUsage(self: *const Device, tex: *const texture.Texture) state.TextureUsage {
+        return switch (self.*) {
+            inline else => |*b| b.clearUsage(tex),
+        };
+    }
+
+    /// Records the zero-fill of a run of `tex`'s subresources, `tex` being in state `st` (the scope state of `clearUsage`).
     pub fn clearTexture(self: *Device, cmd: Commands, tex: *const texture.Texture, st: u32, run: texture.Texture.Run) void {
         switch (self.*) {
             inline else => |*b, tag| b.clearTexture(@field(cmd, @tagName(tag)), tex, st, run),
@@ -788,10 +911,10 @@ pub const Device = union(Backend) {
         }
     }
 
-    /// Ends the render pass.
-    pub fn endPass(self: *Device, cmd: Commands) void {
+    /// Ends the render pass `pass`, the one `beginPass` was given.
+    pub fn endPass(self: *Device, cmd: Commands, pass: *const PassDesc) void {
         switch (self.*) {
-            inline else => |*b, tag| b.endPass(@field(cmd, @tagName(tag))),
+            inline else => |*b, tag| b.endPass(@field(cmd, @tagName(tag)), pass),
         }
     }
 
