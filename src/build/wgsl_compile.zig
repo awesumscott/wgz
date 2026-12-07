@@ -8,7 +8,7 @@
 //! build can never have one of them it is `ShaderCode.unavailable`, and its text or words are never analysed into the binary.
 //!
 //! With SPIR-V, a shader whose words for a Vulkan 1.1 device (`spirv.Options.vulkan_1_1`) differ from the others also carries those:
-//! as `spirv_1_1` behind `abi.spirv_1_1`, which only a port build that can meet such a device (Android, and test builds, which force
+//! as `spirv_1_1` behind `abi.spirv_1_1`, which only a port build that can meet such a device (Android, and wgz's own test builds, which force
 //! the port's 1.1 path) analyses into the binary, and as `spirv` itself behind `abi.spirv_is_1_1` (wgpu-native, whose naga takes
 //! only those).
 //!

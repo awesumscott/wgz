@@ -704,9 +704,11 @@ pub const Impl = enum {
     }
 };
 
-/// `wgz_options`: `gpu_impl`, `shader_format` and `port_validation` (`validation`, or on in Debug and ReleaseSafe).
+/// `wgz_options`: `gpu_impl`, `shader_format`, `port_validation` (`validation`, or on in Debug and ReleaseSafe) and `own_tests`,
+/// true only in wgz's own build (not as a dependency), whose test executables force the Vulkan 1.1 path (`abi.own_test_build`).
 fn optionsModule(b: *std.Build, impl: Impl, shader_format: ShaderFormat, validation: ?bool, optimize: std.lang.Optimize) *std.Build.Module {
     const opts = b.addOptions();
+    opts.addOption(bool, "own_tests", b.pkg_hash.len == 0);
     opts.addOption(Impl, "gpu_impl", impl);
     opts.addOption(ShaderFormat, "shader_format", shader_format);
     opts.addOption(bool, "port_validation", validation orelse (optimize == .debug or optimize == .safe));

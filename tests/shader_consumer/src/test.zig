@@ -103,6 +103,11 @@ test "a shader may come from an imported module" {
     }
 }
 
+test "a dependent's test build carries the Vulkan 1.1 words only on Android: wgz's own tests alone force the 1.1 path" {
+    if (!spirv or wgz.gpu.impl != .port) return error.SkipZigTest;
+    try std.testing.expectEqual(@import("builtin").target.abi.isAndroid(), shaders.zeroed.spirv_1_1.len != 0);
+}
+
 test "only the byte strings are shaders" {
     try std.testing.expect(!@hasDecl(shaders, "tile_size"));
     try std.testing.expect(!@hasDecl(shaders, "notAShader"));

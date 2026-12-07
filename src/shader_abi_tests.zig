@@ -284,8 +284,10 @@ test "in a spirv build the generated module of every wgz shader holds its words 
     try std.testing.expectEqual(texts.all.len, seen);
 }
 
-test "a test build with SPIR-V carries each wgz shader's Vulkan 1.1 words where they differ: beside its words on the port, as them on wgpu-native" {
-    // Test builds force the port's 1.1 path, so a port build carries the words whatever the target; naga takes only those.
+test "a wgz test build with SPIR-V carries each wgz shader's Vulkan 1.1 words where they differ: beside its words on the port, as them on wgpu-native" {
+    // wgz's own test builds force the port's 1.1 path, so a port build carries the words whatever the target; naga takes only those.
+    // A dependent's test build does not (`tests/shader_consumer`).
+    try std.testing.expect(abi.own_test_build);
     try std.testing.expectEqual(abi.format.hasSpirv(), abi.spirv_1_1 or abi.spirv_is_1_1);
     try std.testing.expect(!(abi.spirv_1_1 and abi.spirv_is_1_1));
     if (comptime !abi.format.hasSpirv()) return error.SkipZigTest;

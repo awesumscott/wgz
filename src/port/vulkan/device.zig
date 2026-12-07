@@ -7,7 +7,7 @@
 //! the hang timeout and every lock: each call here is made under the locks the core documents, and none takes one but the fences'
 //! own.
 const std = @import("std");
-const builtin = @import("builtin");
+const abi = @import("shader_abi");
 const vk = @import("../vk.zig");
 const alloc = @import("../alloc.zig");
 const hal = @import("../hal.zig");
@@ -55,13 +55,14 @@ pub const memory_optimal: alloc.Category = 1;
 /// What can fail while opening a device.
 pub const OpenError = vk.Error || error{MissingFunction};
 
-/// Test builds: whether devices of Vulkan 1.3 take the Vulkan 1.1 path, so the path runs on lavapipe and the fake. Null: as `WGZ_VK_FORCE_1_1=1` says. Release builds have no switch.
-pub var force_fallback: if (builtin.is_test) ?bool else void = if (builtin.is_test) null else {};
+/// wgz's own test builds (`abi.own_test_build`): whether devices of Vulkan 1.3 take the Vulkan 1.1 path, so the path runs on lavapipe
+/// and the fake. Null: as `WGZ_VK_FORCE_1_1=1` says. Other builds, a dependent's tests among them, have no switch.
+pub var force_fallback: if (abi.own_test_build) ?bool else void = if (abi.own_test_build) null else {};
 
-/// Whether a device on `adapter` takes the Vulkan 1.1 path: it is below 1.3, or (test builds) it is forced to.
+/// Whether a device on `adapter` takes the Vulkan 1.1 path: it is below 1.3, or (wgz's own test builds) it is forced to.
 fn takesFallback(adapter: *const vk_adapter.Adapter) bool {
     if (vk_adapter.takesFallback(&adapter.desc)) return true;
-    if (!builtin.is_test) return false;
+    if (!abi.own_test_build) return false;
     if (force_fallback) |f| return f;
     const v = std.c.getenv("WGZ_VK_FORCE_1_1") orelse return false;
     return std.mem.eql(u8, std.mem.span(v), "1");

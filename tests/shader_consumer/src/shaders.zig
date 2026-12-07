@@ -14,4 +14,7 @@ pub const hello = std.fmt.comptimePrint("const tile = {d}u;\n", .{tile_size}) ++
 /// Made from a fragment of an imported module.
 pub const imported = fragments.noop_compute;
 
+/// A zero-initialized workgroup variable: its words for a Vulkan 1.1 device differ (they zero it themselves).
+pub const zeroed = "var<workgroup> cell: u32;\n@compute @workgroup_size(1) fn main() { cell = 1u; }\n";
+
 fn notAShader() void {}

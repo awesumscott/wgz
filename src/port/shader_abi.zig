@@ -36,11 +36,16 @@ pub const Format = enum {
 /// The format of this build: `-Dshader-format`, resolved by `build.zig` with the port's backends (wasm builds are always `wgsl`).
 pub const format: Format = @field(Format, @tagName(options.shader_format));
 
+/// Whether this is a test build of wgz's own (`wgz_options.own_tests`, which only wgz's root build sets, and a test compilation):
+/// one that may force the port's Vulkan 1.1 path on any device (`WGZ_VK_FORCE_1_1`). A dependent's test build is not one, so it
+/// carries and accepts what its release build does.
+pub const own_test_build: bool = builtin.is_test and options.own_tests;
+
 /// Whether this build carries the SPIR-V the port's Vulkan 1.1 path takes (`ShaderCode.spirv_1_1`): it is a port build with SPIR-V
-/// that can meet a Vulkan 1.1 device, which only Android targets can (`docs/design/android.md`, "Vulkan 1.1 path"), or a test build,
-/// which forces the path on any device. Elsewhere those words are never analysed into the binary, and the port refuses a device below
-/// Vulkan 1.3.
-pub const spirv_1_1: bool = format.hasSpirv() and options.gpu_impl == .port and (builtin.target.abi.isAndroid() or builtin.is_test);
+/// that can meet a Vulkan 1.1 device, which only Android targets can (`docs/design/android.md`, "Vulkan 1.1 path"), or one of wgz's
+/// own test builds (`own_test_build`), which force the path on any device. Elsewhere those words are never analysed into the binary,
+/// and the port refuses a device below Vulkan 1.3.
+pub const spirv_1_1: bool = format.hasSpirv() and options.gpu_impl == .port and (builtin.target.abi.isAndroid() or own_test_build);
 
 /// Whether `ShaderCode.spirv` holds the words for a Vulkan 1.1 device where they differ: in a wgpu-native build, whose SPIR-V front
 /// end (naga) has no demote and refuses a workgroup variable's initializer, which are what the other words need
