@@ -151,6 +151,15 @@ pub const Seen = struct {
     live_resources: i32 = 0,
     live_descriptor_heaps: i32 = 0,
     live_heaps: i32 = 0,
+    live_blobs: i32 = 0,
+    live_root_signatures: i32 = 0,
+    /// Shader-visible descriptors written, `SetDescriptorHeaps` calls, descriptor tables set, and tables refused for a heap not
+    /// bound or found overwritten (a freed range written again) when they executed.
+    descriptors_written: u32 = 0,
+    heap_sets: u32 = 0,
+    tables_set: u32 = 0,
+    unbound_tables: u32 = 0,
+    stale_tables: u32 = 0,
     /// Heaps made, and buffer copies executed.
     heaps_made: u32 = 0,
     buffer_copies: u32 = 0,
@@ -537,6 +546,9 @@ const ListObj = struct {
     allocator: usize = 0,
     open: bool = true,
     events_open: u32 = 0,
+    /// The shader-visible heaps bound (views, samplers) and the root signatures set, as recording leaves them.
+    heaps: [2]?usize = .{ null, null },
+    roots: [2]?usize = .{ null, null },
     /// What it recorded since its last reset, executed in order by `ExecuteCommandLists`.
     cmds: std.ArrayList(Cmd) = .empty,
 };
@@ -549,6 +561,7 @@ const Cmd = union(enum) {
     clear: struct { view: Descriptor, color: [4]f32 },
     clear_ds: struct { view: Descriptor, flags: dc.D3D12_CLEAR_FLAGS, depth: f32, stencil: u8 },
     copy_region: struct { dst: Loc, src: Loc, at: [3]u32, box: ?dc.D3D12_BOX },
+    table: struct { heap: usize, slot: u32, count: u32, gens: u64 },
     targets: struct { count: u32, res: [8]usize },
     discard: struct { res: usize, sub: u32 },
     viewport: gpu.Viewport,
@@ -651,6 +664,11 @@ const device_vtbl: dc.ID3D12DeviceVtbl = .{
     .CreateCommittedResource = createCommittedResource,
     .GetResourceAllocationInfo = resourceAllocationInfo,
     .CreateDepthStencilView = createDepthStencilView,
+    .CreateRootSignature = createRootSignature,
+    .CreateConstantBufferView = createConstantBufferView,
+    .CreateShaderResourceView = createShaderResourceView,
+    .CreateUnorderedAccessView = createUnorderedAccessView,
+    .CreateSampler = createSampler,
 };
 
 fn queueRelease(this: [*c]dc.ID3D12CommandQueue) callconv(.c) c_ulong {
@@ -772,6 +790,8 @@ fn listReset(this: [*c]dc.ID3D12GraphicsCommandList, allocator: [*c]dc.ID3D12Com
     l.open = true;
     l.allocator = allocatorIndex(allocator);
     l.cmds.clearRetainingCapacity();
+    l.heaps = .{ null, null };
+    l.roots = .{ null, null };
     return d3d.S_OK;
 }
 
@@ -811,6 +831,11 @@ const list_vtbl: dc.ID3D12GraphicsCommandListVtbl = .{
     .CopyBufferRegion = copyBufferRegion,
     .ClearDepthStencilView = clearDepthStencilView,
     .CopyTextureRegion = copyTextureRegion,
+    .SetDescriptorHeaps = setDescriptorHeaps,
+    .SetComputeRootSignature = setComputeRoot,
+    .SetGraphicsRootSignature = setGraphicsRoot,
+    .SetComputeRootDescriptorTable = setComputeTable,
+    .SetGraphicsRootDescriptorTable = setGraphicsTable,
 };
 
 // ---------------------------------------------------------------- windows
@@ -988,7 +1013,7 @@ fn resourceRelease(this: [*c]dc.ID3D12Resource) callconv(.c) c_ulong {
     return unref(resourceIndex(this));
 }
 
-const resource_vtbl: dc.ID3D12ResourceVtbl = .{ .AddRef = resourceAddRef, .Release = resourceRelease, .Map = mapResource, .Unmap = unmapResource };
+const resource_vtbl: dc.ID3D12ResourceVtbl = .{ .AddRef = resourceAddRef, .Release = resourceRelease, .Map = mapResource, .Unmap = unmapResource, .GetGPUVirtualAddress = addressOf };
 
 /// The bytes of texture resource `i`, as the GPU would see them.
 pub fn textureBytes(i: usize) []u8 {
@@ -1004,43 +1029,196 @@ const descriptor_increment = 32;
 /// `mip`; every depth slice of a 3D texture's mip).
 const Descriptor = struct { res: ?usize = null, format: dc.DXGI_FORMAT = 0, mip: u32 = 0, first: u32 = 0, count: u32 = 1 };
 
+/// A view or sampler as a shader-visible heap holds it. All zeros is an empty slot, so a heap of a million of them costs only the
+/// pages it uses (fresh pages are zero).
+const ShaderDescriptor = extern struct {
+    kind: Kind = .none,
+    /// The resource's index plus one (0: none).
+    res: u32 = 0,
+    /// Counts the writes of the slot: a table set before a write sees another count when it executes.
+    gen: u32 = 0,
+
+    const Kind = enum(u32) { none = 0, cbv, srv, uav, sampler };
+};
+
 const DescriptorHeapObj = struct {
     com: dc.ID3D12DescriptorHeap = .{ .lpVtbl = @constCast(&descriptor_heap_vtbl) },
     used: bool = false,
     kind: dc.D3D12_DESCRIPTOR_HEAP_TYPE = 0,
+    visible: bool = false,
+    /// A CPU-only heap's descriptors, or a shader-visible one's.
     descs: []Descriptor = &.{},
+    shader: []ShaderDescriptor = &.{},
 };
 var descriptor_heaps: [8]DescriptorHeapObj = @splat(.{});
 
 fn createDescriptorHeap(_: [*c]dc.ID3D12Device, desc: [*c]const dc.D3D12_DESCRIPTOR_HEAP_DESC, riid: [*c]const dc.IID, out: [*c]?*anyopaque) callconv(.c) HRESULT {
     _ = gpu.bad(!d3d.sameGuid(riid, &d3d.iid.ID3D12DescriptorHeap) or desc.*.NumDescriptors == 0, @src());
     if (fails("CreateDescriptorHeap")) return d3d.E_OUTOFMEMORY;
-    // Render-target and depth-stencil heaps are never shader-visible.
+    // Render-target and depth-stencil heaps are never shader-visible; a shader-visible heap is at most D3D12's size.
     const cpu_only = desc.*.Type == dc.D3D12_DESCRIPTOR_HEAP_TYPE_RTV or desc.*.Type == dc.D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
-    _ = gpu.bad(cpu_only and desc.*.Flags != dc.D3D12_DESCRIPTOR_HEAP_FLAG_NONE, @src());
+    const visible = desc.*.Flags == dc.D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    const limit: u32 = if (desc.*.Type == dc.D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) dc.D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE else dc.D3D12_MAX_SHADER_VISIBLE_DESCRIPTOR_HEAP_SIZE_TIER_1;
+    if (gpu.bad((cpu_only and visible) or (visible and desc.*.NumDescriptors > limit), @src())) return d3d.E_INVALIDARG;
     const i = take(&descriptor_heaps);
-    descriptor_heaps[i].kind = desc.*.Type;
-    descriptor_heaps[i].descs = std.heap.page_allocator.alloc(Descriptor, desc.*.NumDescriptors) catch @panic("fake_d3d12: out of memory");
-    @memset(descriptor_heaps[i].descs, .{});
+    const h = &descriptor_heaps[i];
+    h.kind = desc.*.Type;
+    h.visible = visible;
+    if (visible) {
+        h.shader = std.heap.page_allocator.alloc(ShaderDescriptor, desc.*.NumDescriptors) catch @panic("fake_d3d12: out of memory");
+    } else {
+        h.descs = std.heap.page_allocator.alloc(Descriptor, desc.*.NumDescriptors) catch @panic("fake_d3d12: out of memory");
+        @memset(h.descs, .{});
+    }
     seen.live_descriptor_heaps += 1;
-    out.* = &descriptor_heaps[i].com;
+    out.* = &h.com;
     return d3d.S_OK;
+}
+
+fn freeDescriptors(h: *DescriptorHeapObj) void {
+    std.heap.page_allocator.free(h.descs);
+    std.heap.page_allocator.free(h.shader);
+    h.descs = &.{};
+    h.shader = &.{};
 }
 
 fn descriptorHeapRelease(this: [*c]dc.ID3D12DescriptorHeap) callconv(.c) c_ulong {
     const h = of(DescriptorHeapObj, this);
-    std.heap.page_allocator.free(h.descs);
-    h.descs = &.{};
+    freeDescriptors(h);
     return drop(h, &seen.live_descriptor_heaps);
 }
 
+fn heapIndexOf(this: [*c]dc.ID3D12DescriptorHeap) usize {
+    return (@intFromPtr(of(DescriptorHeapObj, this)) - @intFromPtr(&descriptor_heaps)) / @sizeOf(DescriptorHeapObj);
+}
+
 fn heapStart(this: [*c]dc.ID3D12DescriptorHeap, ret: [*c]dc.D3D12_CPU_DESCRIPTOR_HANDLE) callconv(.c) [*c]dc.D3D12_CPU_DESCRIPTOR_HANDLE {
-    const i = (@intFromPtr(of(DescriptorHeapObj, this)) - @intFromPtr(&descriptor_heaps)) / @sizeOf(DescriptorHeapObj);
-    ret.* = .{ .ptr = (i + 1) << 32 };
+    ret.* = .{ .ptr = (heapIndexOf(this) + 1) << 32 };
     return ret;
 }
 
-const descriptor_heap_vtbl: dc.ID3D12DescriptorHeapVtbl = .{ .Release = descriptorHeapRelease, .GetCPUDescriptorHandleForHeapStart = heapStart };
+/// A shader-visible heap's GPU handles: the same numbers as its CPU handles, in another space.
+fn gpuHeapStart(this: [*c]dc.ID3D12DescriptorHeap, ret: [*c]dc.D3D12_GPU_DESCRIPTOR_HANDLE) callconv(.c) [*c]dc.D3D12_GPU_DESCRIPTOR_HANDLE {
+    _ = gpu.bad(!of(DescriptorHeapObj, this).visible, @src());
+    ret.* = .{ .ptr = (heapIndexOf(this) + 1) << 32 | 1 << 63 };
+    return ret;
+}
+
+const descriptor_heap_vtbl: dc.ID3D12DescriptorHeapVtbl = .{ .Release = descriptorHeapRelease, .GetCPUDescriptorHandleForHeapStart = heapStart, .GetGPUDescriptorHandleForHeapStart = gpuHeapStart };
+
+/// The heap and slot a GPU handle names, or null (a violation) when it is in no live shader-visible heap.
+fn gpuSlot(handle: dc.D3D12_GPU_DESCRIPTOR_HANDLE) ?struct { heap: usize, slot: u32 } {
+    const raw = handle.ptr & ~(@as(u64, 1) << 63);
+    const heap = (raw >> 32) -% 1;
+    const offset = raw & 0xffff_ffff;
+    if (gpu.bad(handle.ptr >> 63 == 0 or heap >= descriptor_heaps.len or offset % descriptor_increment != 0, @src())) return null;
+    const h = &descriptor_heaps[heap];
+    if (gpu.bad(!h.used or !h.visible or offset / descriptor_increment >= h.shader.len, @src())) return null;
+    return .{ .heap = heap, .slot = @intCast(offset / descriptor_increment) };
+}
+
+/// The shader-visible descriptor a CPU handle names, or null (a violation) when it is in no live shader-visible heap of `kind`.
+fn shaderDescriptorAt(handle: dc.D3D12_CPU_DESCRIPTOR_HANDLE, kind: dc.D3D12_DESCRIPTOR_HEAP_TYPE) ?*ShaderDescriptor {
+    const heap = (handle.ptr >> 32) -% 1;
+    const offset = handle.ptr & 0xffff_ffff;
+    if (gpu.bad(heap >= descriptor_heaps.len or offset % descriptor_increment != 0, @src())) return null;
+    const h = &descriptor_heaps[heap];
+    if (gpu.bad(!h.used or !h.visible or h.kind != kind or offset / descriptor_increment >= h.shader.len, @src())) return null;
+    return &h.shader[offset / descriptor_increment];
+}
+
+/// Writes `kind` of resource `res` (null: none) into `d`.
+fn writeShaderDescriptor(d: *ShaderDescriptor, kind: ShaderDescriptor.Kind, res: ?usize) void {
+    d.* = .{ .kind = kind, .res = if (res) |r| @intCast(r + 1) else 0, .gen = d.gen +% 1 };
+    seen.descriptors_written += 1;
+}
+
+/// A buffer's GPU address: its index in the top bits, so an address names its buffer and offset.
+fn addressOf(this: [*c]dc.ID3D12Resource) callconv(.c) dc.D3D12_GPU_VIRTUAL_ADDRESS {
+    const i = resourceIndex(this);
+    _ = gpu.bad(!resources[i].used or !resources[i].buffer, @src());
+    return @as(u64, i + 1) << 40;
+}
+
+fn createConstantBufferView(_: [*c]dc.ID3D12Device, desc: [*c]const dc.D3D12_CONSTANT_BUFFER_VIEW_DESC, handle: dc.D3D12_CPU_DESCRIPTOR_HANDLE) callconv(.c) void {
+    const d = shaderDescriptorAt(handle, dc.D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) orelse return;
+    const va = desc.*.BufferLocation;
+    const i = (va >> 40) -% 1;
+    const offset = va & ((1 << 40) - 1);
+    if (gpu.bad(i >= resources.len or !resources[i].used or !resources[i].buffer, @src())) return;
+    // 256-byte placement and size, inside the buffer.
+    const size = desc.*.SizeInBytes;
+    if (gpu.bad(offset % 256 != 0 or size == 0 or size % 256 != 0 or offset + size > gpu.bufs[resources[i].slot].size, @src())) return;
+    writeShaderDescriptor(d, .cbv, i);
+}
+
+/// Whether a raw buffer view of `first` and `count` 4-byte elements fits buffer `r` and is named as one.
+fn rawView(r: *const ResourceObj, f: dc.DXGI_FORMAT, raw: bool, first: u64, count: u32, stride: u32) bool {
+    return f == dc.DXGI_FORMAT_R32_TYPELESS and raw and stride == 0 and count != 0 and (first + count) * 4 <= gpu.bufs[r.slot].size;
+}
+
+/// Whether `f` is a format a shader view of texture `r` may read, as `plane`.
+fn shaderViewFormat(r: *const ResourceObj, f: dc.DXGI_FORMAT, plane: u32) bool {
+    return switch (r.format) {
+        dc.DXGI_FORMAT_R16_TYPELESS => f == dc.DXGI_FORMAT_R16_UNORM and plane == 0,
+        dc.DXGI_FORMAT_R32_TYPELESS => f == dc.DXGI_FORMAT_R32_FLOAT and plane == 0,
+        dc.DXGI_FORMAT_R24G8_TYPELESS => (f == dc.DXGI_FORMAT_R24_UNORM_X8_TYPELESS and plane == 0) or (f == dc.DXGI_FORMAT_X24_TYPELESS_G8_UINT and plane == 1),
+        dc.DXGI_FORMAT_R32G8X24_TYPELESS => (f == dc.DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS and plane == 0) or (f == dc.DXGI_FORMAT_X32_TYPELESS_G8X24_UINT and plane == 1),
+        else => linearOf(f) == linearOf(r.format) and plane == 0,
+    };
+}
+
+fn createShaderResourceView(_: [*c]dc.ID3D12Device, res: [*c]dc.ID3D12Resource, desc: [*c]const dc.D3D12_SHADER_RESOURCE_VIEW_DESC, handle: dc.D3D12_CPU_DESCRIPTOR_HANDLE) callconv(.c) void {
+    const d = shaderDescriptorAt(handle, dc.D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) orelse return;
+    const i = liveResource(res) orelse return;
+    const r = &resources[i];
+    if (gpu.bad(desc == null, @src())) return;
+    const u = desc.*.unnamed_0;
+    const ok = switch (desc.*.ViewDimension) {
+        dc.D3D12_SRV_DIMENSION_BUFFER => r.buffer and rawView(r, desc.*.Format, u.Buffer.Flags == dc.D3D12_BUFFER_SRV_FLAG_RAW, u.Buffer.FirstElement, u.Buffer.NumElements, u.Buffer.StructureByteStride),
+        dc.D3D12_SRV_DIMENSION_TEXTURE1D => !r.buffer and u.Texture1D.MostDetailedMip + u.Texture1D.MipLevels <= r.mips and shaderViewFormat(r, desc.*.Format, 0),
+        dc.D3D12_SRV_DIMENSION_TEXTURE2D => !r.buffer and r.layers == 1 and !r.three_d and u.Texture2D.MostDetailedMip + u.Texture2D.MipLevels <= r.mips and shaderViewFormat(r, desc.*.Format, u.Texture2D.PlaneSlice),
+        dc.D3D12_SRV_DIMENSION_TEXTURE2DARRAY => !r.buffer and u.Texture2DArray.MostDetailedMip + u.Texture2DArray.MipLevels <= r.mips and u.Texture2DArray.FirstArraySlice + u.Texture2DArray.ArraySize <= r.layers and shaderViewFormat(r, desc.*.Format, u.Texture2DArray.PlaneSlice),
+        dc.D3D12_SRV_DIMENSION_TEXTURE2DMS => !r.buffer and r.samples > 1 and shaderViewFormat(r, desc.*.Format, 0),
+        dc.D3D12_SRV_DIMENSION_TEXTURE3D => !r.buffer and r.three_d and u.Texture3D.MostDetailedMip + u.Texture3D.MipLevels <= r.mips and shaderViewFormat(r, desc.*.Format, 0),
+        dc.D3D12_SRV_DIMENSION_TEXTURECUBE => !r.buffer and r.layers >= 6 and u.TextureCube.MostDetailedMip + u.TextureCube.MipLevels <= r.mips and shaderViewFormat(r, desc.*.Format, 0),
+        dc.D3D12_SRV_DIMENSION_TEXTURECUBEARRAY => !r.buffer and u.TextureCubeArray.First2DArrayFace + 6 * u.TextureCubeArray.NumCubes <= r.layers and shaderViewFormat(r, desc.*.Format, 0),
+        else => false,
+    };
+    if (gpu.bad(!ok, @src())) return;
+    writeShaderDescriptor(d, .srv, i);
+}
+
+fn createUnorderedAccessView(_: [*c]dc.ID3D12Device, res: [*c]dc.ID3D12Resource, counter: [*c]dc.ID3D12Resource, desc: [*c]const dc.D3D12_UNORDERED_ACCESS_VIEW_DESC, handle: dc.D3D12_CPU_DESCRIPTOR_HANDLE) callconv(.c) void {
+    const d = shaderDescriptorAt(handle, dc.D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) orelse return;
+    const i = liveResource(res) orelse return;
+    const r = &resources[i];
+    if (gpu.bad(desc == null or counter != null, @src())) return;
+    // A buffer made for unordered access (its UAV flag is kept as a texture's flags are), a texture made so.
+    const flagged = if (r.buffer) r.heap_type == dc.D3D12_HEAP_TYPE_DEFAULT and r.flags & dc.D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS != 0 else r.flags & dc.D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS != 0;
+    const u = desc.*.unnamed_0;
+    const typed = !r.buffer and desc.*.Format == r.format;
+    const ok = flagged and switch (desc.*.ViewDimension) {
+        dc.D3D12_UAV_DIMENSION_BUFFER => r.buffer and rawView(r, desc.*.Format, u.Buffer.Flags == dc.D3D12_BUFFER_UAV_FLAG_RAW, u.Buffer.FirstElement, u.Buffer.NumElements, u.Buffer.StructureByteStride),
+        dc.D3D12_UAV_DIMENSION_TEXTURE1D => typed and u.Texture1D.MipSlice < r.mips,
+        dc.D3D12_UAV_DIMENSION_TEXTURE2D => typed and r.layers == 1 and !r.three_d and u.Texture2D.MipSlice < r.mips,
+        dc.D3D12_UAV_DIMENSION_TEXTURE2DARRAY => typed and u.Texture2DArray.MipSlice < r.mips and u.Texture2DArray.FirstArraySlice + u.Texture2DArray.ArraySize <= r.layers,
+        dc.D3D12_UAV_DIMENSION_TEXTURE3D => typed and r.three_d and u.Texture3D.MipSlice < r.mips,
+        else => false,
+    };
+    if (gpu.bad(!ok, @src())) return;
+    writeShaderDescriptor(d, .uav, i);
+}
+
+fn createSampler(_: [*c]dc.ID3D12Device, desc: [*c]const dc.D3D12_SAMPLER_DESC, handle: dc.D3D12_CPU_DESCRIPTOR_HANDLE) callconv(.c) void {
+    const d = shaderDescriptorAt(handle, dc.D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) orelse return;
+    const s = desc.*;
+    const mode_ok = for ([_]dc.D3D12_TEXTURE_ADDRESS_MODE{ s.AddressU, s.AddressV, s.AddressW }) |m| {
+        if (m < dc.D3D12_TEXTURE_ADDRESS_MODE_WRAP or m > dc.D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE) break false;
+    } else true;
+    if (gpu.bad(!mode_ok or s.MaxAnisotropy < 1 or s.MaxAnisotropy > 16 or s.MinLOD > s.MaxLOD or s.ComparisonFunc == 0, @src())) return;
+    writeShaderDescriptor(d, .sampler, null);
+}
 
 fn descriptorIncrement(_: [*c]dc.ID3D12Device, _: dc.D3D12_DESCRIPTOR_HEAP_TYPE) callconv(.c) dc.UINT {
     return descriptor_increment;
@@ -1122,6 +1300,192 @@ fn linearOf(f: dc.DXGI_FORMAT) dc.DXGI_FORMAT {
         dc.DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => dc.DXGI_FORMAT_B8G8R8A8_UNORM,
         else => f,
     };
+}
+
+// ---------------------------------------------------------------- root signatures
+
+/// A root parameter as the fake keeps it: a descriptor table of `count` descriptors of the view or the sampler heap, or constants.
+const Param = struct { table: bool = false, samplers: bool = false, count: u32 = 0 };
+
+/// A serialized root signature: the parameters it was made of. Its bytes are the object itself.
+const BlobObj = struct {
+    com: dc.ID3DBlob = .{ .lpVtbl = @constCast(&blob_vtbl) },
+    used: bool = false,
+    params: [64]Param = undefined,
+    count: u32 = 0,
+};
+var blobs: [8]BlobObj = @splat(.{});
+
+const RootObj = struct {
+    com: dc.ID3D12RootSignature = .{ .lpVtbl = @constCast(&root_vtbl) },
+    used: bool = false,
+    params: [64]Param = undefined,
+    count: u32 = 0,
+};
+var roots: [32]RootObj = @splat(.{});
+
+/// The register class of a range type (`b`, `t`, `u`, `s`).
+const Register = struct { class: u32, space: u32, register: u32 };
+
+/// `D3D12SerializeVersionedRootSignature`: checks the description as D3D12 does (version 1.1; tables of one heap each, with
+/// ranges; no data flag on samplers; no root descriptors; no register declared twice) and keeps its parameters.
+fn serializeRootSignature(desc: [*c]const dc.D3D12_VERSIONED_ROOT_SIGNATURE_DESC, out: [*c][*c]dc.ID3DBlob, errors: [*c][*c]dc.ID3DBlob) callconv(.c) HRESULT {
+    if (errors != null) errors.* = null;
+    if (gpu.bad(desc.*.Version != dc.D3D_ROOT_SIGNATURE_VERSION_1_1, @src())) return d3d.E_INVALIDARG;
+    const d = desc.*.unnamed_0.Desc_1_1;
+    if (gpu.bad(d.NumParameters > 64 or d.NumStaticSamplers != 0, @src())) return d3d.E_INVALIDARG;
+    var regs: [256]Register = undefined;
+    var n: usize = 0;
+    var params: [64]Param = undefined;
+    var cost: u32 = 0;
+    for (d.pParameters[0..d.NumParameters], params[0..d.NumParameters]) |p, *out_p| switch (p.ParameterType) {
+        dc.D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => {
+            const t = p.unnamed_0.DescriptorTable;
+            if (gpu.bad(t.NumDescriptorRanges == 0, @src())) return d3d.E_INVALIDARG;
+            const samplers = t.pDescriptorRanges[0].RangeType == dc.D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
+            out_p.* = .{ .table = true, .samplers = samplers };
+            for (t.pDescriptorRanges[0..t.NumDescriptorRanges]) |r| {
+                const data = r.Flags & (dc.D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE | dc.D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC | dc.D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE) != 0;
+                if (gpu.bad((r.RangeType == dc.D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER) != samplers or (samplers and data) or r.NumDescriptors == 0, @src())) return d3d.E_INVALIDARG;
+                out_p.count = @max(out_p.count, r.OffsetInDescriptorsFromTableStart + r.NumDescriptors);
+                for (0..r.NumDescriptors) |k| {
+                    regs[n] = .{ .class = r.RangeType, .space = r.RegisterSpace, .register = r.BaseShaderRegister + @as(u32, @intCast(k)) };
+                    n += 1;
+                }
+            }
+            cost += 1;
+        },
+        dc.D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => {
+            const k = p.unnamed_0.Constants;
+            out_p.* = .{};
+            regs[n] = .{ .class = dc.D3D12_DESCRIPTOR_RANGE_TYPE_CBV, .space = k.RegisterSpace, .register = k.ShaderRegister };
+            n += 1;
+            cost += k.Num32BitValues;
+        },
+        else => {
+            gpu.violate(@src());
+            return d3d.E_INVALIDARG;
+        },
+    };
+    // A root signature holds 64 words, and each register is declared once.
+    if (gpu.bad(cost > 64, @src())) return d3d.E_INVALIDARG;
+    for (regs[0..n], 0..) |a, i| for (regs[i + 1 .. n]) |b| if (gpu.bad(std.meta.eql(a, b), @src())) return d3d.E_INVALIDARG;
+    const i = take(&blobs);
+    blobs[i].count = d.NumParameters;
+    blobs[i].params = params;
+    seen.live_blobs += 1;
+    out.* = &blobs[i].com;
+    return d3d.S_OK;
+}
+
+fn blobRelease(this: [*c]dc.ID3DBlob) callconv(.c) c_ulong {
+    return drop(of(BlobObj, this), &seen.live_blobs);
+}
+
+fn blobPointer(this: [*c]dc.ID3DBlob) callconv(.c) ?*anyopaque {
+    return of(BlobObj, this);
+}
+
+fn blobSize(_: [*c]dc.ID3DBlob) callconv(.c) dc.SIZE_T {
+    return @sizeOf(BlobObj);
+}
+
+const blob_vtbl: dc.ID3D10BlobVtbl = .{ .Release = blobRelease, .GetBufferPointer = blobPointer, .GetBufferSize = blobSize };
+
+fn createRootSignature(_: [*c]dc.ID3D12Device, node: dc.UINT, bytes: ?*const anyopaque, len: dc.SIZE_T, riid: [*c]const dc.IID, out: [*c]?*anyopaque) callconv(.c) HRESULT {
+    if (gpu.bad(node != 0 or !d3d.sameGuid(riid, &d3d.iid.ID3D12RootSignature) or len != @sizeOf(BlobObj), @src())) return d3d.E_INVALIDARG;
+    const blob: *const BlobObj = @ptrCast(@alignCast(bytes.?));
+    if (gpu.bad(!blob.used, @src())) return d3d.E_INVALIDARG;
+    if (fails("CreateRootSignature")) return d3d.E_OUTOFMEMORY;
+    const i = take(&roots);
+    roots[i].params = blob.params;
+    roots[i].count = blob.count;
+    seen.live_root_signatures += 1;
+    out.* = &roots[i].com;
+    return d3d.S_OK;
+}
+
+fn rootRelease(this: [*c]dc.ID3D12RootSignature) callconv(.c) c_ulong {
+    return drop(of(RootObj, this), &seen.live_root_signatures);
+}
+
+const root_vtbl: dc.ID3D12RootSignatureVtbl = .{ .Release = rootRelease };
+
+/// The root signature `this` is, by index.
+fn rootIndex(this: [*c]dc.ID3D12RootSignature) usize {
+    return (@intFromPtr(of(RootObj, this)) - @intFromPtr(&roots)) / @sizeOf(RootObj);
+}
+
+fn setDescriptorHeaps(this: [*c]dc.ID3D12GraphicsCommandList, count: dc.UINT, list: [*c]const [*c]dc.ID3D12DescriptorHeap) callconv(.c) void {
+    const l = recording(this) orelse return;
+    l.heaps = .{ null, null };
+    for (0..count) |k| {
+        const i = heapIndexOf(list[k]);
+        const h = &descriptor_heaps[i];
+        // Shader-visible heaps only, one of each type.
+        const slot: usize = if (h.kind == dc.D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) 1 else 0;
+        if (gpu.bad(!h.used or !h.visible or l.heaps[slot] != null, @src())) return;
+        l.heaps[slot] = i;
+    }
+    seen.heap_sets += 1;
+}
+
+fn setComputeRoot(this: [*c]dc.ID3D12GraphicsCommandList, rs: [*c]dc.ID3D12RootSignature) callconv(.c) void {
+    const l = recording(this) orelse return;
+    l.roots[0] = rootIndex(rs);
+}
+
+fn setGraphicsRoot(this: [*c]dc.ID3D12GraphicsCommandList, rs: [*c]dc.ID3D12RootSignature) callconv(.c) void {
+    const l = recording(this) orelse return;
+    l.roots[1] = rootIndex(rs);
+}
+
+/// Records a descriptor table set for dispatches (`which` 0) or draws (1): the root signature set has the parameter as a table,
+/// the heap it names is the one of its type bound, and the table is inside it. What the descriptors were then is noted, to find
+/// them overwritten (a freed range written again) when it executes.
+fn setTable(this: [*c]dc.ID3D12GraphicsCommandList, which: usize, index: dc.UINT, base: dc.D3D12_GPU_DESCRIPTOR_HANDLE) void {
+    const l = recording(this) orelse return;
+    const r = l.roots[which] orelse return gpu.violate(@src());
+    const root = &roots[r];
+    if (gpu.bad(!root.used or index >= root.count or !root.params[index].table, @src())) return;
+    const p = root.params[index];
+    const at = gpuSlot(base) orelse return;
+    if (l.heaps[@intFromBool(p.samplers)] != at.heap) {
+        seen.unbound_tables += 1;
+        return gpu.violate(@src());
+    }
+    const h = &descriptor_heaps[at.heap];
+    if (gpu.bad(at.slot + p.count > h.shader.len, @src())) return;
+    record(l, .{ .table = .{ .heap = at.heap, .slot = at.slot, .count = p.count, .gens = gensOf(h, at.slot, p.count) } });
+    seen.tables_set += 1;
+}
+
+/// A sum of the write counts of `count` descriptors from `slot` of `h`.
+fn gensOf(h: *const DescriptorHeapObj, slot: u32, count: u32) u64 {
+    var sum: u64 = 0;
+    for (h.shader[slot..][0..count], 0..) |d, k| sum +%= (@as(u64, d.gen) + 1) *% (k + 1);
+    return sum;
+}
+
+fn setComputeTable(this: [*c]dc.ID3D12GraphicsCommandList, index: dc.UINT, base: dc.D3D12_GPU_DESCRIPTOR_HANDLE) callconv(.c) void {
+    setTable(this, 0, index, base);
+}
+
+fn setGraphicsTable(this: [*c]dc.ID3D12GraphicsCommandList, index: dc.UINT, base: dc.D3D12_GPU_DESCRIPTOR_HANDLE) callconv(.c) void {
+    setTable(this, 1, index, base);
+}
+
+/// What a table executes with: its descriptors as they were set (a range freed and written again since is a violation), each
+/// written and naming a live resource.
+fn runTable(t: anytype) void {
+    const h = &descriptor_heaps[t.heap];
+    if (!h.used or gensOf(h, t.slot, t.count) != t.gens) {
+        seen.stale_tables += 1;
+        return gpu.violate(@src());
+    }
+    for (h.shader[t.slot..][0..t.count]) |d| {
+        if (gpu.bad(d.kind == .none or (d.res != 0 and !resources[d.res - 1].used), @src())) return;
+    }
 }
 
 // ---------------------------------------------------------------- swapchains
@@ -1534,6 +1898,7 @@ fn run(cmd: Cmd) void {
             gpu.log.clears += 1;
         },
         .copy_region => |cp| runCopy(cp.dst, cp.src, cp.at, cp.box),
+        .table => |tab| runTable(tab),
         .targets => |tg| {
             seen.target_sets += 1;
             seen.render_targets = tg.count;
@@ -1787,6 +2152,7 @@ fn createPlacedResource(this: [*c]dc.ID3D12Device, heap: [*c]dc.ID3D12Heap, offs
     if (gpu.bad(h.flags != dc.D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS or offset % placement != 0 or end > h.size, @src())) return d3d.E_INVALIDARG;
     if (fails("CreatePlacedResource")) return d3d.E_OUTOFMEMORY;
     const i = newBuffer(desc.*.Width, h.kind, state, h.mem, offset);
+    resources[i].flags = desc.*.Flags;
     resources[i].heap = heapIndex(heap);
     h.placed += 1;
     out.* = &resources[i].com;
@@ -1812,6 +2178,7 @@ fn createCommittedResource(_: [*c]dc.ID3D12Device, props: [*c]const dc.D3D12_HEA
     if (gpu.bad(!d3d.sameGuid(riid, &d3d.iid.ID3D12Resource) or clear != null or flags != dc.D3D12_HEAP_FLAG_NONE or badBuffer(desc, props.*.Type, state), @src())) return d3d.E_INVALIDARG;
     if (fails("CreateCommittedResource")) return d3d.E_OUTOFMEMORY;
     const i = newBuffer(desc.*.Width, props.*.Type, state, newMem(desc.*.Width), 0);
+    resources[i].flags = desc.*.Flags;
     resources[i].owns_mem = true;
     out.* = &resources[i].com;
     return d3d.S_OK;
@@ -2061,6 +2428,7 @@ const entry: d3d.Entry = .{
     .waitEvent = waitEvent,
     .closeEvent = closeEvent,
     .getClientRect = getClientRect,
+    .serializeRootSignature = serializeRootSignature,
 };
 
 /// The fake as the D3D12 backend's source, and no other backend's.
@@ -2076,7 +2444,7 @@ pub fn entryPoints() *const d3d.Entry {
 /// Starts a test with `c`, forgetting every object and what was seen.
 pub fn reset(c: Config) void {
     for (&lists) |*l| l.cmds.deinit(std.heap.page_allocator);
-    for (&descriptor_heaps) |*h| std.heap.page_allocator.free(h.descs);
+    for (&descriptor_heaps) |*h| freeDescriptors(h);
     for (&resources) |*r| std.heap.page_allocator.free(r.subs);
     for (&swapchains) |*sc| std.heap.page_allocator.free(sc.screen);
     config = c;
@@ -2096,6 +2464,8 @@ pub fn reset(c: Config) void {
     descriptor_heaps = @splat(.{});
     swapchains = @splat(.{});
     heaps = @splat(.{});
+    blobs = @splat(.{});
+    roots = @splat(.{});
 }
 
 /// Sets every serial fence (a device's first) to read `value`, as the GPU would after finishing it; the signals up to it are
@@ -2130,7 +2500,7 @@ pub fn addMessage(severity: dc.D3D12_MESSAGE_SEVERITY, text: []const u8) void {
 /// Whether nothing the fake made is alive and nothing broke a rule.
 pub fn expectNothingLive() !void {
     const t = std.testing;
-    inline for (.{ "live_factories", "live_adapters", "live_devices", "live_queues", "live_fences", "live_allocators", "live_lists", "live_info_queues", "live_events", "live_swapchains", "live_resources", "live_descriptor_heaps", "live_heaps" }) |f| {
+    inline for (.{ "live_factories", "live_adapters", "live_devices", "live_queues", "live_fences", "live_allocators", "live_lists", "live_info_queues", "live_events", "live_swapchains", "live_resources", "live_descriptor_heaps", "live_heaps", "live_blobs", "live_root_signatures" }) |f| {
         t.expectEqual(@as(i32, 0), @field(seen, f)) catch |e| {
             std.debug.print("fake_d3d12: {s} = {d}\n", .{ f, @field(seen, f) });
             return e;

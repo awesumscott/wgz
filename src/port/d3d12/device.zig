@@ -1,11 +1,11 @@
 //! D3D12's half of the device and its queue (`docs/design/d3d12-backend.md`, "Core and backends"): `ID3D12Device` at feature level
 //! 11_0, its direct queue, the fence whose value is the last serial the GPU finished, a second fence for waiting the queue idle,
-//! the command allocators and lists, recycled, the memory sub-allocator over `ID3D12Heap`s, buffers, textures, views and the debug layer's
-//! messages. The core keeps the serials, the submissions,
-//! retirement, the hang timeout and every lock: each call here is made under the locks the core documents, and only the fence
-//! waits, which run with no core lock, guard bookkeeping of their own.
+//! the command allocators and lists, recycled, the memory sub-allocator over `ID3D12Heap`s, buffers, textures, views, the binding
+//! model and the debug layer's messages. The core keeps the serials, the submissions, retirement, the hang timeout and every lock:
+//! each call here is made under the locks the core documents, and only the fence waits, which run with no core lock, guard
+//! bookkeeping of their own.
 //!
-//! The objects of the later slices are not made yet (B5 to B7): each is `noreturn` here, so the core cannot hold one and `hal`
+//! The objects of the later slices are not made yet (B6 and B7): each is `noreturn` here, so the core cannot hold one and `hal`
 //! leaves the calls about one out of this backend, and a creation the core can ask for answers `error.Unknown`. A backend call
 //! that a made object can lead to but whose slice has not landed is not declared here, and `hal` leaves it out too (`hal.builds`).
 const std = @import("std");
@@ -23,6 +23,8 @@ const d3d_commands = @import("commands.zig");
 const d3d_buffer = @import("buffer.zig");
 const d3d_copy = @import("copy.zig");
 const sync = @import("sync.zig");
+const binding = @import("binding.zig");
+const bind_group = @import("../bind_group.zig");
 const surface = @import("../surface.zig");
 const alloc = @import("../alloc.zig");
 const c = @import("c");
@@ -30,19 +32,19 @@ const c = @import("c");
 const Allocator = std.mem.Allocator;
 const dc = d3d.c;
 
-/// Objects not made yet: samplers, layouts and bind groups (B5), shader modules and pipelines (B6, B7), query sets (B7).
+/// Objects not made yet: shader modules and pipelines (B6, B7), query sets (B7).
 pub const Buffer = d3d_buffer.Buffer;
 pub const Texture = d3d_texture.Texture;
 pub const TextureView = d3d_texture.TextureView;
-pub const Sampler = noreturn;
+pub const Sampler = binding.Sampler;
 pub const ShaderModule = noreturn;
 pub const QuerySet = noreturn;
 /// What a submission and a present wait on: nothing, the queue keeps their order.
 pub const Semaphore = void;
-pub const BindGroupLayout = noreturn;
-pub const PipelineLayout = noreturn;
-pub const BindGroup = noreturn;
-pub const BindGroupScratch = noreturn;
+pub const BindGroupLayout = binding.BindGroupLayout;
+pub const PipelineLayout = binding.PipelineLayout;
+pub const BindGroup = binding.BindGroup;
+pub const BindGroupScratch = *binding.Scratch;
 pub const Pipeline = noreturn;
 pub const SurfaceCaps = d3d_surface.Caps;
 pub const Swapchain = d3d_surface.Swapchain;
@@ -118,6 +120,12 @@ pub const Device = struct {
     /// The slots of `rtvs` and `dsvs` a clear writes its view into: the command list reads it when the clear is recorded.
     scratch_rtv: u32,
     scratch_dsv: u32,
+    /// The shader-visible heaps of views and samplers, bound in every command list (`d3d12/binding.zig`).
+    views: binding.GpuHeap,
+    sampler_heap: binding.GpuHeap,
+    /// The sampler descriptions samplers have, and the sampler tables groups share.
+    sampler_cache: binding.SamplerCache = .{},
+    tables: binding.SamplerTables = .{},
     /// A committed upload buffer of `zero_bytes` zeros.
     zeros: *dc.ID3D12Resource,
     /// The sub-allocator, from `initMemory` on.
@@ -156,6 +164,10 @@ pub const Device = struct {
         errdefer dsvs.deinit();
         const scratch_rtv = try rtvs.take();
         const scratch_dsv = try dsvs.take();
+        var views = try binding.GpuHeap.init(gpa, device, dc.D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, binding.view_capacity);
+        errdefer views.deinit();
+        var sampler_heap = try binding.GpuHeap.init(gpa, device, dc.D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, binding.sampler_capacity);
+        errdefer sampler_heap.deinit();
         const zeros = try makeZeros(device);
         errdefer d3d.release(zeros);
         var info_queue: ?*dc.ID3D12InfoQueue = null;
@@ -163,7 +175,7 @@ pub const Device = struct {
             var q: ?*anyopaque = null;
             if (d3d.invoke(device, "QueryInterface", .{ &d3d.iid.ID3D12InfoQueue, &q }) >= 0) info_queue = @ptrCast(@alignCast(q.?));
         }
-        return .{ .adapter = adapter, .entry = instance.entry, .gpa = gpa, .device = device, .queue = queue, .fence = fence, .idle_fence = idle_fence, .info_queue = info_queue, .rtvs = rtvs, .dsvs = dsvs, .scratch_rtv = scratch_rtv, .scratch_dsv = scratch_dsv, .zeros = zeros };
+        return .{ .adapter = adapter, .entry = instance.entry, .gpa = gpa, .device = device, .queue = queue, .fence = fence, .idle_fence = idle_fence, .info_queue = info_queue, .rtvs = rtvs, .dsvs = dsvs, .scratch_rtv = scratch_rtv, .scratch_dsv = scratch_dsv, .views = views, .sampler_heap = sampler_heap, .zeros = zeros };
     }
 
     /// The zeroed upload buffer: committed, mapped once to be zeroed (an upload heap's memory is the CPU's to fill).
@@ -217,6 +229,9 @@ pub const Device = struct {
         self.drainMessages();
         if (self.info_queue) |q| d3d.release(q);
         d3d.release(self.zeros);
+        self.sampler_cache.deinit(self.gpa);
+        self.sampler_heap.deinit();
+        self.views.deinit();
         self.dsvs.deinit();
         self.rtvs.deinit();
         d3d.release(self.idle_fence);
@@ -352,9 +367,14 @@ pub const Device = struct {
     /// The row pitch `writeTexture` stages its rows at: a footprint's 256 bytes.
     pub const staging_row_alignment: u32 = d3d_copy.pitch_alignment;
 
-    /// Not before B5.
-    pub fn createSampler(_: *Device, _: *const c.WGPUSamplerDescriptor) hal.Error!Sampler {
-        return unbuilt();
+    /// A sampler: its description, deduplicated (`d3d12/binding.zig`, `SamplerCache`).
+    pub fn createSampler(self: *Device, d: *const c.WGPUSamplerDescriptor) hal.Error!Sampler {
+        return .{ .id = try self.sampler_cache.take(self.gpa, binding.samplerDesc(d)) };
+    }
+
+    /// Lets go of a sampler's description.
+    pub fn destroySampler(self: *Device, s: Sampler) void {
+        self.sampler_cache.drop(s.id);
     }
 
     /// Not before B6.
@@ -367,14 +387,116 @@ pub const Device = struct {
         return unbuilt();
     }
 
-    /// Not before B5.
-    pub fn createBindGroupLayout(_: *Device, _: []const layout.Entry) (hal.Error || error{OutOfMemory})!BindGroupLayout {
-        return unbuilt();
+    /// The sizes of a group's two tables; D3D12 has no object for it.
+    pub fn createBindGroupLayout(_: *Device, entries: []const layout.Entry) (hal.Error || error{OutOfMemory})!BindGroupLayout {
+        return .of(entries);
     }
 
-    /// Not before B5.
-    pub fn createPipelineLayout(_: *Device, _: []const *layout.BindGroupLayout) (hal.Error || error{OutOfMemory})!PipelineLayout {
-        return unbuilt();
+    /// Nothing to destroy.
+    pub fn destroyBindGroupLayout(_: *Device, _: BindGroupLayout) void {}
+
+    /// The root signature of `groups` (`d3d12/binding.zig`).
+    pub fn createPipelineLayout(self: *Device, groups: []const *layout.BindGroupLayout) (hal.Error || error{OutOfMemory})!PipelineLayout {
+        return binding.createPipelineLayout(self.gpa, self.entry, self.device, groups);
+    }
+
+    /// Releases a pipeline layout's root signature.
+    pub fn destroyPipelineLayout(_: *Device, l: PipelineLayout) void {
+        d3d.release(l.root);
+    }
+
+    /// Room for a group of `count` bindings, allocated before the device mutex is taken.
+    pub fn bindGroupScratch(self: *Device, count: usize) Allocator.Error!BindGroupScratch {
+        return binding.scratch(self.gpa, count);
+    }
+
+    /// Frees what `bindGroupScratch` allocated but a sampler table it gave.
+    pub fn freeBindGroupScratch(self: *Device, s: BindGroupScratch) void {
+        binding.freeScratch(self.gpa, s);
+    }
+
+    /// A group of `l` binding `list`: its views written into a range of the view heap, its samplers' table found among the
+    /// device's or written into the sampler heap from `s`. Caller holds the device mutex. A failure leaves nothing behind.
+    pub fn createBindGroup(self: *Device, s: *const BindGroupScratch, l: *const layout.BindGroupLayout, list: []const bind_group.Bound) hal.Error!BindGroup {
+        const sizes = l.hal.?.d3d12;
+        var group: BindGroup = .{ .views = 0, .view_count = sizes.views, .samplers = null };
+        if (sizes.views != 0) group.views = try self.views.take(sizes.views);
+        errdefer if (sizes.views != 0) self.views.free(group.views, sizes.views);
+        const scratch = s.*;
+        var v: u32 = 0;
+        var n: usize = 0;
+        for (list, l.entries) |b, e| switch (b.res) {
+            .sampler => |x| {
+                scratch.key[n] = x.hal.?.d3d12.id;
+                n += 1;
+            },
+            .buffer => |x| {
+                const h = self.views.cpuHandle(group.views + v);
+                v += 1;
+                const res = x.buffer.hal.?.d3d12.resource;
+                switch (e.kind.buffer.kind) {
+                    .uniform => {
+                        const desc = binding.cbvDesc(d3d.invoke(res, "GetGPUVirtualAddress", .{}), x.offset, x.size);
+                        d3d.invoke(self.device, "CreateConstantBufferView", .{ &desc, h });
+                    },
+                    .read_only_storage => d3d.invoke(self.device, "CreateShaderResourceView", .{ res, &binding.rawSrvDesc(x.offset, x.size), h }),
+                    .storage => d3d.invoke(self.device, "CreateUnorderedAccessView", .{ res, null, &binding.rawUavDesc(x.offset, x.size), h }),
+                }
+            },
+            .texture => |x| {
+                const h = self.views.cpuHandle(group.views + v);
+                v += 1;
+                const tex = &x.view.texture.hal.?.d3d12;
+                if (x.storage) {
+                    d3d.invoke(self.device, "CreateUnorderedAccessView", .{ tex.resource, null, &binding.textureUavDesc(tex, x.view.info), h });
+                } else d3d.invoke(self.device, "CreateShaderResourceView", .{ tex.resource, &binding.textureSrvDesc(tex, x.view.info), h });
+            },
+        };
+        if (n == 0) return group;
+        const key = scratch.key[0..n];
+        if (self.tables.find(key)) |tab| {
+            group.samplers = tab;
+            return group;
+        }
+        const start = try self.sampler_heap.take(@intCast(n));
+        for (key, 0..) |id, k| d3d.invoke(self.device, "CreateSampler", .{ &self.sampler_cache.desc(id), self.sampler_heap.cpuHandle(start + @as(u32, @intCast(k))) });
+        scratch.table.* = .{ .key = key, .storage = scratch.key, .start = start, .refs = 0, .next = null };
+        self.tables.add(scratch.table);
+        scratch.used = true;
+        group.samplers = scratch.table;
+        return group;
+    }
+
+    /// Frees a group's view range, and its sampler table when no other group shares it; nothing uses them any more. Caller holds
+    /// the device mutex.
+    pub fn destroyBindGroup(self: *Device, g: BindGroup, _: layout.Counts) void {
+        if (g.view_count != 0) self.views.free(g.views, g.view_count);
+        const tab = g.samplers orelse return;
+        if (!self.tables.drop(tab)) return;
+        self.sampler_heap.free(tab.start, @intCast(tab.key.len));
+        self.gpa.free(tab.storage);
+        self.gpa.destroy(tab);
+    }
+
+    /// Binds group `index` of `l` for dispatches (`compute`) or draws: one descriptor table set for its views and one for its
+    /// samplers, each where the layout has it.
+    pub fn bindGroup(self: *Device, cmd: Commands, compute: bool, l: *const hal.PipelineLayout, index: u32, group: *const hal.BindGroup) void {
+        const tables = l.d3d12.groups[index];
+        const g = &group.d3d12;
+        if (tables.views) |p| setTable(cmd, compute, p, self.views.gpuHandle(g.views));
+        if (tables.samplers) |p| setTable(cmd, compute, p, self.sampler_heap.gpuHandle(g.samplers.?.start));
+    }
+
+    fn setTable(cmd: Commands, compute: bool, param: u8, handle: dc.D3D12_GPU_DESCRIPTOR_HANDLE) void {
+        if (compute) {
+            d3d.invoke(cmd.list, "SetComputeRootDescriptorTable", .{ @as(dc.UINT, param), handle });
+        } else d3d.invoke(cmd.list, "SetGraphicsRootDescriptorTable", .{ @as(dc.UINT, param), handle });
+    }
+
+    /// Binds the shader-visible heaps in `l`, which they stay bound in until it is reset.
+    fn bindHeaps(self: *Device, l: *CommandList) void {
+        const heaps = [2][*c]dc.ID3D12DescriptorHeap{ self.views.heap, self.sampler_heap.heap };
+        d3d.invoke(l.list, "SetDescriptorHeaps", .{ @as(dc.UINT, 2), &heaps });
     }
 
     // ------------------------------------------------------------ commands and the queue
@@ -388,6 +510,7 @@ pub const Device = struct {
             try d3d.call(l.list, "Reset", .{ l.allocator, null });
             l.open = true;
             l.epoch = self.takeEpoch();
+            self.bindHeaps(l);
             return l;
         }
         // Room first, so that a list once made is always tracked and its slot in `free` is there.
@@ -400,6 +523,7 @@ pub const Device = struct {
         const list = try create(dc.ID3D12GraphicsCommandList, self.device, "CreateCommandList", .{ @as(dc.UINT, 0), dc.D3D12_COMMAND_LIST_TYPE_DIRECT, allocator, null }, &d3d.iid.ID3D12GraphicsCommandList);
         l.* = .{ .allocator = allocator, .list = list, .epoch = self.takeEpoch() };
         self.lists.appendAssumeCapacity(l);
+        self.bindHeaps(l);
         return l;
     }
 

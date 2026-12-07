@@ -103,6 +103,7 @@ const fault_ops = [_]FaultOp{
     .{ .name = "CreatePlacedResource", .op = .create_object, .result = E_OUTOFMEMORY },
     .{ .name = "CreateCommittedResource", .op = .create_object, .result = E_OUTOFMEMORY },
     .{ .name = "CreateSwapChainForHwnd", .op = .create_object, .result = E_OUTOFMEMORY },
+    .{ .name = "CreateRootSignature", .op = .create_object, .result = E_OUTOFMEMORY },
 };
 
 /// The fault entry of method `name`, or null.
@@ -129,6 +130,8 @@ pub const iid = struct {
     pub const ID3D12DescriptorHeap = guid(0x8efb471d, 0x616c, 0x4f49, .{ 0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51 });
     pub const ID3D12Resource = guid(0x696442be, 0xa72e, 0x4059, .{ 0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad });
     pub const ID3D12Heap = guid(0x6b3b2502, 0x6e51, 0x45b3, .{ 0x90, 0xee, 0x98, 0x84, 0x26, 0x5e, 0x8d, 0xf3 });
+    pub const ID3D12RootSignature = guid(0xc54a6b66, 0x72df, 0x4ee8, .{ 0x8b, 0xe5, 0xa9, 0x46, 0xa1, 0x42, 0x92, 0x14 });
+    pub const ID3D12PipelineState = guid(0x765a30f3, 0xf624, 0x4c6f, .{ 0xa8, 0x28, 0xac, 0xe9, 0x48, 0x62, 0x24, 0x45 });
 };
 
 fn guid(d1: u32, d2: u16, d3: u16, d4: [8]u8) c.GUID {
@@ -151,6 +154,8 @@ pub const Entry = struct {
     createDevice: @typeInfo(c.PFN_D3D12_CREATE_DEVICE).optional.child,
     /// `D3D12GetDebugInterface` (d3d12.dll).
     getDebugInterface: @typeInfo(c.PFN_D3D12_GET_DEBUG_INTERFACE).optional.child,
+    /// `D3D12SerializeVersionedRootSignature` (d3d12.dll): a root signature's description as the blob `CreateRootSignature` takes.
+    serializeRootSignature: @typeInfo(c.PFN_D3D12_SERIALIZE_VERSIONED_ROOT_SIGNATURE).optional.child,
     /// An auto-reset event, unsignalled (`CreateEventW(NULL, FALSE, FALSE, NULL)`), or null.
     createEvent: *const fn () callconv(.c) c.HANDLE,
     /// `WaitForSingleObject(event, ms)`: `WAIT_OBJECT_0` once it is signalled, `WAIT_TIMEOUT` after `ms`.
@@ -236,7 +241,8 @@ fn openSystem() LoadError!void {
     const create_factory = win.GetProcAddress(dxgi, "CreateDXGIFactory2");
     const create_device = win.GetProcAddress(d3d12, "D3D12CreateDevice");
     const get_debug = win.GetProcAddress(d3d12, "D3D12GetDebugInterface");
-    if (create_factory == null or create_device == null or get_debug == null) {
+    const serialize = win.GetProcAddress(d3d12, "D3D12SerializeVersionedRootSignature");
+    if (create_factory == null or create_device == null or get_debug == null or serialize == null) {
         _ = win.FreeLibrary(dxgi);
         _ = win.FreeLibrary(d3d12);
         return error.LibraryMissing;
@@ -247,6 +253,7 @@ fn openSystem() LoadError!void {
         .createFactory = @ptrCast(create_factory),
         .createDevice = @ptrCast(create_device),
         .getDebugInterface = @ptrCast(get_debug),
+        .serializeRootSignature = @ptrCast(serialize),
         .createEvent = win.createEvent,
         .waitEvent = win.waitEvent,
         .closeEvent = win.closeEvent,
