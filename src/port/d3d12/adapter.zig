@@ -252,7 +252,8 @@ pub const Adapter = struct {
         return @floatCast(1e9 / @as(f64, @floatFromInt(self.desc.timestamp_frequency)));
     }
 
-    /// Nothing yet: no shader module is made on D3D12 before D6.
+    /// Nothing: `needs` is read from SPIR-V capabilities, and what a DXIL container needs of the device is in its `SFI0` features,
+    /// which the runtime checks when a pipeline is made.
     pub fn shaderLacks(_: *const Adapter, _: shader.Needs) ?[]const u8 {
         return null;
     }

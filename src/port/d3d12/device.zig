@@ -1,13 +1,14 @@
 //! D3D12's half of the device and its queue (`docs/design/d3d12-backend.md`, "Core and backends"): `ID3D12Device` at feature level
 //! 11_0, its direct queue, the fence whose value is the last serial the GPU finished, a second fence for waiting the queue idle,
 //! the command allocators and lists, recycled, the memory sub-allocator over `ID3D12Heap`s, buffers, textures, views, the binding
-//! model and the debug layer's messages. The core keeps the serials, the submissions, retirement, the hang timeout and every lock:
-//! each call here is made under the locks the core documents, and only the fence waits, which run with no core lock, guard
-//! bookkeeping of their own.
+//! model, shader modules and compute pipelines, and the debug layer's messages. The core keeps the serials, the submissions,
+//! retirement, the hang timeout and every lock: each call here is made under the locks the core documents, and only the fence
+//! waits, which run with no core lock, guard bookkeeping of their own.
 //!
-//! The objects of the later slices are not made yet (B6 and B7): each is `noreturn` here, so the core cannot hold one and `hal`
-//! leaves the calls about one out of this backend, and a creation the core can ask for answers `error.Unknown`. A backend call
-//! that a made object can lead to but whose slice has not landed is not declared here, and `hal` leaves it out too (`hal.builds`).
+//! The objects of the last slice are not made yet (B7: render pipelines and query sets): each is `noreturn` here, so the core
+//! cannot hold one and `hal` leaves the calls about one out of this backend, and a creation the core can ask for answers
+//! `error.Unknown`. A backend call that a made object can lead to but whose slice has not landed is not declared here, and `hal`
+//! leaves it out too (`hal.builds`).
 const std = @import("std");
 const d3d = @import("../d3d12.zig");
 const hal = @import("../hal.zig");
@@ -24,20 +25,23 @@ const d3d_buffer = @import("buffer.zig");
 const d3d_copy = @import("copy.zig");
 const sync = @import("sync.zig");
 const binding = @import("binding.zig");
+const d3d_pipeline = @import("pipeline.zig");
+const abi = @import("shader_abi");
 const bind_group = @import("../bind_group.zig");
 const surface = @import("../surface.zig");
+const render_pipeline = @import("../render_pipeline.zig");
 const alloc = @import("../alloc.zig");
 const c = @import("c");
 
 const Allocator = std.mem.Allocator;
 const dc = d3d.c;
 
-/// Objects not made yet: shader modules and pipelines (B6, B7), query sets (B7).
+/// Objects not made yet: render pipelines and query sets (B7).
 pub const Buffer = d3d_buffer.Buffer;
 pub const Texture = d3d_texture.Texture;
 pub const TextureView = d3d_texture.TextureView;
 pub const Sampler = binding.Sampler;
-pub const ShaderModule = noreturn;
+pub const ShaderModule = d3d_pipeline.ShaderModule;
 pub const QuerySet = noreturn;
 /// What a submission and a present wait on: nothing, the queue keeps their order.
 pub const Semaphore = void;
@@ -45,7 +49,8 @@ pub const BindGroupLayout = binding.BindGroupLayout;
 pub const PipelineLayout = binding.PipelineLayout;
 pub const BindGroup = binding.BindGroup;
 pub const BindGroupScratch = *binding.Scratch;
-pub const Pipeline = noreturn;
+pub const ComputePipeline = d3d_pipeline.ComputePipeline;
+pub const RenderPipeline = noreturn;
 pub const SurfaceCaps = d3d_surface.Caps;
 pub const Swapchain = d3d_surface.Swapchain;
 pub const Barriers = d3d_commands.Barriers;
@@ -60,6 +65,10 @@ pub const CommandList = struct {
     /// Set anew each time the list starts recording, which is the start of what the buffers' states are kept for
     /// (`d3d12/buffer.zig`): the list is executed alone, and D3D12 returns the buffers to `COMMON` after it.
     epoch: u64 = 0,
+    /// The root parameter a dispatch sets `num_workgroups` in: the bound compute pipeline's, when its shader reads it.
+    dispatch_constants: ?u8 = null,
+    /// The compute root signature set, which is set again only when another is wanted (that forgets the tables set under it).
+    compute_root: ?*dc.ID3D12RootSignature = null,
 };
 
 /// The size of the device's zeroed upload buffer, which zero-fills take their bytes from.
@@ -377,8 +386,28 @@ pub const Device = struct {
         self.sampler_cache.drop(s.id);
     }
 
-    /// Not before B6.
-    pub fn createShaderModule(_: *Device, _: []const u32) hal.Error!ShaderModule {
+    /// A copy of the module's DXIL containers (`d3d12/pipeline.zig`).
+    pub fn createShaderModule(self: *Device, dxil: []const abi.WgzDxilEntry) hal.Error!ShaderModule {
+        return d3d_pipeline.createShaderModule(self.gpa, dxil);
+    }
+
+    /// Frees a module's containers.
+    pub fn destroyShaderModule(self: *Device, m: ShaderModule) void {
+        d3d_pipeline.destroyShaderModule(self.gpa, m);
+    }
+
+    /// The compute pipeline of entry point `index` of `module` over `l` (`d3d12/pipeline.zig`).
+    pub fn createComputePipeline(self: *Device, module: *const hal.ShaderModule, index: usize, l: *const hal.PipelineLayout) hal.Error!ComputePipeline {
+        return d3d_pipeline.createComputePipeline(self.device, module, index, l);
+    }
+
+    /// Releases a compute pipeline; render pipelines are not made before B7.
+    pub fn destroyPipeline(_: *Device, p: ComputePipeline) void {
+        d3d_pipeline.destroyComputePipeline(p);
+    }
+
+    /// Not before B7.
+    pub fn createRenderPipeline(_: *Device, _: *const render_pipeline.Source) (hal.Error || error{OutOfMemory})!RenderPipeline {
         return unbuilt();
     }
 
@@ -510,6 +539,8 @@ pub const Device = struct {
             try d3d.call(l.list, "Reset", .{ l.allocator, null });
             l.open = true;
             l.epoch = self.takeEpoch();
+            l.dispatch_constants = null;
+            l.compute_root = null;
             self.bindHeaps(l);
             return l;
         }
@@ -667,11 +698,15 @@ pub const Device = struct {
     pub const setScissor = d3d_commands.setScissor;
     /// `d3d12/commands.zig`.
     pub const setStencilReference = d3d_commands.setStencilReference;
+    /// `d3d12/commands.zig`.
+    pub const bindComputePipeline = d3d_commands.bindComputePipeline;
+    /// `d3d12/commands.zig`.
+    pub const dispatch = d3d_commands.dispatch;
 
     // ------------------------------------------------------------ the debug layer
 
     /// Passes the debug layer's stored messages to `message_sink` at their severity and clears them.
-    fn drainMessages(self: *Device) void {
+    pub fn drainMessages(self: *Device) void {
         const q = self.info_queue orelse return;
         const count = d3d.invoke(q, "GetNumStoredMessages", .{});
         var i: u64 = 0;

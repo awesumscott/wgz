@@ -440,7 +440,7 @@ test "the backend answers every creation of a later slice with an error, and rec
     var s: Stack = undefined;
     try s.init(d3d12_only, null);
     const d = &s.device.hal.d3d12;
-    try t.expectError(error.Unknown, d.createShaderModule(&.{}));
+    try t.expectError(error.Unknown, d.createRenderPipeline(undefined));
     try t.expectError(error.Unknown, d.createQuerySet(1));
 
     const cmd = try d.beginCommands();

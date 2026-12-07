@@ -104,6 +104,7 @@ const fault_ops = [_]FaultOp{
     .{ .name = "CreateCommittedResource", .op = .create_object, .result = E_OUTOFMEMORY },
     .{ .name = "CreateSwapChainForHwnd", .op = .create_object, .result = E_OUTOFMEMORY },
     .{ .name = "CreateRootSignature", .op = .create_object, .result = E_OUTOFMEMORY },
+    .{ .name = "CreateComputePipelineState", .op = .create_object, .result = E_OUTOFMEMORY },
 };
 
 /// The fault entry of method `name`, or null.

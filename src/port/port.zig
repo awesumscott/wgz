@@ -107,16 +107,23 @@ test {
         _ = @import("d3d12/surface.zig");
         _ = @import("d3d12/commands.zig");
         _ = @import("d3d12/texture.zig");
-        _ = @import("d3d12/driver_tests.zig");
-        _ = @import("d3d12/fault_tests.zig");
-        _ = @import("d3d12/surface_tests.zig");
         _ = @import("d3d12/buffer.zig");
-        _ = @import("d3d12/buffer_tests.zig");
         _ = @import("d3d12/format.zig");
         _ = @import("d3d12/copy.zig");
         _ = @import("d3d12/binding.zig");
+        _ = @import("d3d12/pipeline.zig");
+    }
+    // The D3D12 suites, on its fake and the system's D3D12, only in the port's own test build, which alone imports what they need:
+    // `wgsl`, the emitter's code their fake reads DXIL containers with (a `wgz` test build has those files in its root module), and
+    // `d3d12_test_shaders`, the shader set their compute suite runs.
+    if (@import("hal.zig").has_d3d12 and @import("port_backends").unit_tests) {
+        _ = @import("d3d12/driver_tests.zig");
+        _ = @import("d3d12/fault_tests.zig");
+        _ = @import("d3d12/surface_tests.zig");
+        _ = @import("d3d12/buffer_tests.zig");
         _ = @import("d3d12/binding_tests.zig");
         _ = @import("d3d12/texture_tests.zig");
+        _ = @import("d3d12/compute_tests.zig");
     }
     _ = @import("object.zig");
     _ = @import("errors.zig");

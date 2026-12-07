@@ -201,7 +201,7 @@ pub const ShaderModule = struct {
         self.entries = list;
         self.needs = needsOf(src.words);
         if (list.len == 0) return;
-        self.hal = dev.hal.createShaderModule(src.words) catch |e| {
+        self.hal = dev.hal.createShaderModule(.{ .words = src.words, .dxil = src.dxil }) catch |e| {
             dev.failCreation("wgpuDeviceCreateShaderModule", "shader module", e);
             return e;
         };

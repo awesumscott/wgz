@@ -140,7 +140,7 @@ pub const ComputePipeline = struct {
         const pipeline_layout = if (desc.layout != null) try explicitLayout(dev, op, desc.layout, &stages) else try autoLayout(dev, op, &stages);
         errdefer object.release(pipeline_layout);
 
-        const made = dev.hal.createComputePipeline(&module.hal.?, entry.name, &pipeline_layout.hal.?) catch |e| {
+        const made = dev.hal.createComputePipeline(&module.hal.?, .{ .name = entry.name, .index = (@intFromPtr(entry) - @intFromPtr(module.entries.ptr)) / @sizeOf(shader_mod.EntryPoint) }, &pipeline_layout.hal.?) catch |e| {
             dev.failCreation("wgpuDeviceCreateComputePipeline", "compute pipeline", e);
             return e;
         };

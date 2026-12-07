@@ -54,8 +54,13 @@ pub fn Barriers(comptime capacity: usize) type {
             self.buffer_len += 1;
         }
 
-        /// Adds nothing: the buffers of a scope are a draw's or a dispatch's (B5 to B7), and there are none yet.
-        pub fn addScope(_: *Self, _: *const BufferScope) void {}
+        /// Keeps the buffer uses of a scope, as `addBuffer` keeps one.
+        pub fn addScope(self: *Self, scope: *const BufferScope) void {
+            for (scope.uses[0..scope.len]) |u| {
+                self.buffers[self.buffer_len] = u;
+                self.buffer_len += 1;
+            }
+        }
 
         /// Keeps a change of `tex`, if there is one.
         pub fn addTexture(self: *Self, change: ?state.TextureChange, tex: *const texture.Texture) void {
@@ -72,8 +77,23 @@ pub const BufferUse = struct { buffer: *const d3d_buffer.Buffer, usage: state.Us
 /// A texture and the tracker's change of it.
 pub const TextureChange = struct { change: state.TextureChange, texture: *const d3d_texture.Texture };
 
-/// The buffers of one scope: a draw's or a dispatch's, which bind them (B5 to B7), so none yet.
-pub const BufferScope = struct {};
+/// The most buffer uses one scope holds: a dispatch binds at most `maxUniformBuffersPerShaderStage` plus
+/// `maxStorageBuffersPerShaderStage` buffers (20 at the limits D3D12 reports).
+pub const max_scope_buffers = 64;
+
+/// The buffers of one scope (a dispatch's, which binds them), each use once: D3D12 names each buffer in its barrier, so they are
+/// kept until the batch is emitted, as `Barriers.addBuffer` keeps one.
+pub const BufferScope = struct {
+    uses: [max_scope_buffers]BufferUse = undefined,
+    len: u32 = 0,
+
+    /// Keeps the use `usage` of `buf` unless the scope has it (the tracker's change is Vulkan's, as in `Barriers.addBuffer`).
+    pub fn add(self: *BufferScope, usage: state.Usage, _: ?state.BufferChange, buf: *const d3d_buffer.Buffer) void {
+        for (self.uses[0..self.len]) |u| if (u.buffer == buf and u.usage == usage) return;
+        self.uses[self.len] = .{ .buffer = buf, .usage = usage };
+        self.len += 1;
+    }
+};
 
 /// Barriers gathered into `ResourceBarrier` calls of up to 64.
 const Batch = struct {
@@ -335,4 +355,29 @@ pub fn setScissor(_: *Device, cmd: Commands, x: u32, y: u32, w: u32, h: u32) voi
 /// Sets the stencil reference.
 pub fn setStencilReference(_: *Device, cmd: Commands, reference: u32) void {
     d3d.invoke(cmd.list, "OMSetStencilRef", .{reference});
+}
+
+// ---------------------------------------------------------------- dispatches
+
+/// Binds a compute pipeline: its state, and its root signature when the list has another. Another root signature forgets the tables
+/// set under the last; the core binds a pipeline before its groups, and binds them all again when the layout changes. The same one
+/// is not set again, so the tables set under it stay.
+pub fn bindComputePipeline(_: *Device, cmd: Commands, p: *const hal.ComputePipeline) void {
+    const cp = &p.d3d12;
+    d3d.invoke(cmd.list, "SetPipelineState", .{cp.state});
+    if (cmd.compute_root != cp.root) {
+        d3d.invoke(cmd.list, "SetComputeRootSignature", .{cp.root});
+        cmd.compute_root = cp.root;
+    }
+    cmd.dispatch_constants = cp.dispatch_constants;
+}
+
+/// Records a dispatch of `x` by `y` by `z` workgroups, with `num_workgroups` set in the system constants first when the bound
+/// pipeline's shader reads it.
+pub fn dispatch(_: *Device, cmd: Commands, x: u32, y: u32, z: u32) void {
+    if (cmd.dispatch_constants) |param| {
+        const count = [3]u32{ x, y, z };
+        d3d.invoke(cmd.list, "SetComputeRoot32BitConstants", .{ @as(dc.UINT, param), @as(dc.UINT, 3), @as(?*const anyopaque, &count), @as(dc.UINT, 0) });
+    }
+    d3d.invoke(cmd.list, "Dispatch", .{ x, y, z });
 }

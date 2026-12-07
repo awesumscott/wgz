@@ -4,6 +4,9 @@
 //! host. It checks what D3D12 leaves to the application, counting each breach as a violation on the shared software GPU
 //! (`fake/gpu.zig`): a command allocator reset or released while a submission that used it has not completed, a list closed twice,
 //! reset or executed while open, debug events left open or closed unopened, an event closed while a live fence still names it.
+//! It runs no shader: a compute pipeline's container is checked (its digest, its stage, its bindings against the root signature,
+//! read with the emitter's own `wgsl.dxil`), and a dispatch checks the state of every resource its tables name and that no buffer
+//! an earlier dispatch wrote through a UAV is read with no barrier between.
 //!
 //! A queue keeps its signals in order; a fence completes up to a signal when the GPU gets there: at once unless `auto_complete`
 //! is off, when a wait with no timeout reaches it (the GPU drains), or when a test moves it (`setCompleted`). A removed device's
@@ -12,6 +15,9 @@ const std = @import("std");
 const d3d = @import("../d3d12.zig");
 const gpu = @import("../fake/gpu.zig");
 const hal = @import("../hal.zig");
+const wgsl = @import("wgsl");
+const dxil_container = wgsl.dxil.container;
+const dxil_resources = wgsl.dxil.resources;
 
 const dc = d3d.c;
 const HRESULT = d3d.HRESULT;
@@ -196,6 +202,17 @@ pub const Seen = struct {
     viewport: gpu.Viewport = .{ .x = 0, .y = 0, .width = 0, .height = 0, .min_depth = 0, .max_depth = 0 },
     scissor: gpu.Rect = .{ .x = 0, .y = 0, .width = 0, .height = 0 },
     stencil_ref: u32 = 0,
+    /// Pipeline state objects alive and made, and the shaders refused at their making (`createComputePipelineState` says why).
+    live_pipelines: i32 = 0,
+    pipelines_made: u32 = 0,
+    bad_shaders: u32 = 0,
+    /// Root signatures set for dispatches, and the dispatches executed, with the last one's size, the system constants it ran with
+    /// (null when none were set), its pipeline and how many descriptors its tables named.
+    compute_roots_set: u32 = 0,
+    dispatches: u32 = 0,
+    last_dispatch: struct { count: [3]u32 = .{ 0, 0, 0 }, constants: ?[3]u32 = null, pipeline: usize = 0, descriptors: u32 = 0 } = .{},
+    /// Dispatches that read a buffer an earlier dispatch wrote through a UAV with no barrier between.
+    uav_hazards: u32 = 0,
 };
 
 pub var config: Config = .{};
@@ -549,6 +566,10 @@ const ListObj = struct {
     /// The shader-visible heaps bound (views, samplers) and the root signatures set, as recording leaves them.
     heaps: [2]?usize = .{ null, null },
     roots: [2]?usize = .{ null, null },
+    /// The pipeline state set, the tables set for dispatches by root parameter, and the system constants set for them.
+    pso: ?usize = null,
+    compute_args: [64]?Table = @splat(null),
+    constants: ?[3]u32 = null,
     /// What it recorded since its last reset, executed in order by `ExecuteCommandLists`.
     cmds: std.ArrayList(Cmd) = .empty,
 };
@@ -561,7 +582,8 @@ const Cmd = union(enum) {
     clear: struct { view: Descriptor, color: [4]f32 },
     clear_ds: struct { view: Descriptor, flags: dc.D3D12_CLEAR_FLAGS, depth: f32, stencil: u8 },
     copy_region: struct { dst: Loc, src: Loc, at: [3]u32, box: ?dc.D3D12_BOX },
-    table: struct { heap: usize, slot: u32, count: u32, gens: u64 },
+    table: Table,
+    dispatch: Dispatch,
     targets: struct { count: u32, res: [8]usize },
     discard: struct { res: usize, sub: u32 },
     viewport: gpu.Viewport,
@@ -569,6 +591,12 @@ const Cmd = union(enum) {
     stencil_ref: u32,
     copy: struct { dst: usize, dst_offset: u64, src: usize, src_offset: u64, size: u64 },
 };
+/// A descriptor table as set: `count` descriptors from `slot` of shader-visible heap `heap`, and what they were then (`gensOf`).
+const Table = struct { heap: usize, slot: u32, count: u32, gens: u64 };
+
+/// A dispatch as recorded: its size, its pipeline, the system constants set for it, and the view tables of its root signature.
+const Dispatch = struct { count: [3]u32, pso: usize, constants: ?[3]u32, tables: [8]?Table };
+
 /// One side of a `CopyTextureRegion`: a texture's subresource, or a footprint of a buffer.
 const Loc = union(enum) {
     sub: struct { res: usize, index: u32 },
@@ -669,6 +697,7 @@ const device_vtbl: dc.ID3D12DeviceVtbl = .{
     .CreateShaderResourceView = createShaderResourceView,
     .CreateUnorderedAccessView = createUnorderedAccessView,
     .CreateSampler = createSampler,
+    .CreateComputePipelineState = createComputePipelineState,
 };
 
 fn queueRelease(this: [*c]dc.ID3D12CommandQueue) callconv(.c) c_ulong {
@@ -703,6 +732,11 @@ fn queueSignal(this: [*c]dc.ID3D12CommandQueue, fence: [*c]dc.ID3D12Fence, value
         r.touched = false;
         r.fence = f;
         r.inflight = value;
+    };
+    for (&pipelines) |*p| if (p.used and p.touched) {
+        p.touched = false;
+        p.fence = f;
+        p.inflight = value;
     };
     q.signals[q.pending] = .{ .fence = f, .value = value };
     q.pending += 1;
@@ -792,6 +826,9 @@ fn listReset(this: [*c]dc.ID3D12GraphicsCommandList, allocator: [*c]dc.ID3D12Com
     l.cmds.clearRetainingCapacity();
     l.heaps = .{ null, null };
     l.roots = .{ null, null };
+    l.pso = null;
+    l.compute_args = @splat(null);
+    l.constants = null;
     return d3d.S_OK;
 }
 
@@ -836,6 +873,9 @@ const list_vtbl: dc.ID3D12GraphicsCommandListVtbl = .{
     .SetGraphicsRootSignature = setGraphicsRoot,
     .SetComputeRootDescriptorTable = setComputeTable,
     .SetGraphicsRootDescriptorTable = setGraphicsTable,
+    .SetPipelineState = setPipelineState,
+    .SetComputeRoot32BitConstants = setComputeConstants,
+    .Dispatch = dispatch,
 };
 
 // ---------------------------------------------------------------- windows
@@ -902,6 +942,8 @@ const ResourceObj = struct {
     touched: bool = false,
     fence: ?usize = null,
     inflight: u64 = 0,
+    /// A buffer a dispatch wrote through a UAV, with no barrier on it since.
+    uav_written: bool = false,
 };
 var resources: [64]ResourceObj = @splat(.{});
 
@@ -1037,6 +1079,11 @@ const ShaderDescriptor = extern struct {
     res: u32 = 0,
     /// Counts the writes of the slot: a table set before a write sees another count when it executes.
     gen: u32 = 0,
+    /// A texture view's subresources: `mips` mips from `mip` of `layers` layers from `layer`, of plane `plane`.
+    range: Range = .{},
+
+    /// Subresources of a texture a view shows.
+    pub const Range = extern struct { mip: u8 = 0, mips: u8 = 0, plane: u8 = 0, pad: u8 = 0, layer: u16 = 0, layers: u16 = 0 };
 
     const Kind = enum(u32) { none = 0, cbv, srv, uav, sampler };
 };
@@ -1129,7 +1176,12 @@ fn shaderDescriptorAt(handle: dc.D3D12_CPU_DESCRIPTOR_HANDLE, kind: dc.D3D12_DES
 
 /// Writes `kind` of resource `res` (null: none) into `d`.
 fn writeShaderDescriptor(d: *ShaderDescriptor, kind: ShaderDescriptor.Kind, res: ?usize) void {
-    d.* = .{ .kind = kind, .res = if (res) |r| @intCast(r + 1) else 0, .gen = d.gen +% 1 };
+    writeTextureDescriptor(d, kind, res, .{});
+}
+
+/// Writes `kind` of resource `res` showing the subresources `range` (a texture view's) into `d`.
+fn writeTextureDescriptor(d: *ShaderDescriptor, kind: ShaderDescriptor.Kind, res: ?usize, range: ShaderDescriptor.Range) void {
+    d.* = .{ .kind = kind, .res = if (res) |r| @intCast(r + 1) else 0, .gen = d.gen +% 1, .range = range };
     seen.descriptors_written += 1;
 }
 
@@ -1186,7 +1238,7 @@ fn createShaderResourceView(_: [*c]dc.ID3D12Device, res: [*c]dc.ID3D12Resource, 
         else => false,
     };
     if (gpu.bad(!ok, @src())) return;
-    writeShaderDescriptor(d, .srv, i);
+    writeTextureDescriptor(d, .srv, i, srvRange(desc.*.ViewDimension, u));
 }
 
 fn createUnorderedAccessView(_: [*c]dc.ID3D12Device, res: [*c]dc.ID3D12Resource, counter: [*c]dc.ID3D12Resource, desc: [*c]const dc.D3D12_UNORDERED_ACCESS_VIEW_DESC, handle: dc.D3D12_CPU_DESCRIPTOR_HANDLE) callconv(.c) void {
@@ -1207,7 +1259,36 @@ fn createUnorderedAccessView(_: [*c]dc.ID3D12Device, res: [*c]dc.ID3D12Resource,
         else => false,
     };
     if (gpu.bad(!ok, @src())) return;
-    writeShaderDescriptor(d, .uav, i);
+    writeTextureDescriptor(d, .uav, i, uavRange(desc.*.ViewDimension, u));
+}
+
+fn rangeOf(mip: u32, mips: u32, plane: u32, layer: u32, layers: u32) ShaderDescriptor.Range {
+    return .{ .mip = @intCast(mip), .mips = @intCast(mips), .plane = @intCast(plane), .layer = @intCast(layer), .layers = @intCast(layers) };
+}
+
+/// The subresources a shader resource view of dimension `dim` shows: none for a buffer view, the only other kind made.
+fn srvRange(dim: dc.D3D12_SRV_DIMENSION, u: anytype) ShaderDescriptor.Range {
+    return switch (dim) {
+        dc.D3D12_SRV_DIMENSION_TEXTURE1D => rangeOf(u.Texture1D.MostDetailedMip, u.Texture1D.MipLevels, 0, 0, 1),
+        dc.D3D12_SRV_DIMENSION_TEXTURE2D => rangeOf(u.Texture2D.MostDetailedMip, u.Texture2D.MipLevels, u.Texture2D.PlaneSlice, 0, 1),
+        dc.D3D12_SRV_DIMENSION_TEXTURE2DARRAY => rangeOf(u.Texture2DArray.MostDetailedMip, u.Texture2DArray.MipLevels, u.Texture2DArray.PlaneSlice, u.Texture2DArray.FirstArraySlice, u.Texture2DArray.ArraySize),
+        dc.D3D12_SRV_DIMENSION_TEXTURE2DMS => rangeOf(0, 1, 0, 0, 1),
+        dc.D3D12_SRV_DIMENSION_TEXTURE3D => rangeOf(u.Texture3D.MostDetailedMip, u.Texture3D.MipLevels, 0, 0, 1),
+        dc.D3D12_SRV_DIMENSION_TEXTURECUBE => rangeOf(u.TextureCube.MostDetailedMip, u.TextureCube.MipLevels, 0, 0, 6),
+        dc.D3D12_SRV_DIMENSION_TEXTURECUBEARRAY => rangeOf(u.TextureCubeArray.MostDetailedMip, u.TextureCubeArray.MipLevels, 0, u.TextureCubeArray.First2DArrayFace, 6 * u.TextureCubeArray.NumCubes),
+        else => .{},
+    };
+}
+
+/// The subresources an unordered-access view of dimension `dim` shows: none for a buffer view, the only other kind made.
+fn uavRange(dim: dc.D3D12_UAV_DIMENSION, u: anytype) ShaderDescriptor.Range {
+    return switch (dim) {
+        dc.D3D12_UAV_DIMENSION_TEXTURE1D => rangeOf(u.Texture1D.MipSlice, 1, 0, 0, 1),
+        dc.D3D12_UAV_DIMENSION_TEXTURE2D => rangeOf(u.Texture2D.MipSlice, 1, 0, 0, 1),
+        dc.D3D12_UAV_DIMENSION_TEXTURE2DARRAY => rangeOf(u.Texture2DArray.MipSlice, 1, 0, u.Texture2DArray.FirstArraySlice, u.Texture2DArray.ArraySize),
+        dc.D3D12_UAV_DIMENSION_TEXTURE3D => rangeOf(u.Texture3D.MipSlice, 1, 0, 0, 1),
+        else => .{},
+    };
 }
 
 fn createSampler(_: [*c]dc.ID3D12Device, desc: [*c]const dc.D3D12_SAMPLER_DESC, handle: dc.D3D12_CPU_DESCRIPTOR_HANDLE) callconv(.c) void {
@@ -1305,7 +1386,7 @@ fn linearOf(f: dc.DXGI_FORMAT) dc.DXGI_FORMAT {
 // ---------------------------------------------------------------- root signatures
 
 /// A root parameter as the fake keeps it: a descriptor table of `count` descriptors of the view or the sampler heap, or constants.
-const Param = struct { table: bool = false, samplers: bool = false, count: u32 = 0 };
+const Param = struct { table: bool = false, samplers: bool = false, count: u32 = 0, constants: u32 = 0 };
 
 /// A serialized root signature: the parameters it was made of. Its bytes are the object itself.
 const BlobObj = struct {
@@ -1313,6 +1394,8 @@ const BlobObj = struct {
     used: bool = false,
     params: [64]Param = undefined,
     count: u32 = 0,
+    regs: [256]Register = undefined,
+    reg_count: u32 = 0,
 };
 var blobs: [8]BlobObj = @splat(.{});
 
@@ -1321,6 +1404,9 @@ const RootObj = struct {
     used: bool = false,
     params: [64]Param = undefined,
     count: u32 = 0,
+    /// Every register its parameters declare, which a shader's bindings must be among.
+    regs: [256]Register = undefined,
+    reg_count: u32 = 0,
 };
 var roots: [32]RootObj = @splat(.{});
 
@@ -1357,7 +1443,7 @@ fn serializeRootSignature(desc: [*c]const dc.D3D12_VERSIONED_ROOT_SIGNATURE_DESC
         },
         dc.D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => {
             const k = p.unnamed_0.Constants;
-            out_p.* = .{};
+            out_p.* = .{ .constants = k.Num32BitValues };
             regs[n] = .{ .class = dc.D3D12_DESCRIPTOR_RANGE_TYPE_CBV, .space = k.RegisterSpace, .register = k.ShaderRegister };
             n += 1;
             cost += k.Num32BitValues;
@@ -1373,6 +1459,8 @@ fn serializeRootSignature(desc: [*c]const dc.D3D12_VERSIONED_ROOT_SIGNATURE_DESC
     const i = take(&blobs);
     blobs[i].count = d.NumParameters;
     blobs[i].params = params;
+    blobs[i].regs = regs;
+    blobs[i].reg_count = @intCast(n);
     seen.live_blobs += 1;
     out.* = &blobs[i].com;
     return d3d.S_OK;
@@ -1400,6 +1488,8 @@ fn createRootSignature(_: [*c]dc.ID3D12Device, node: dc.UINT, bytes: ?*const any
     const i = take(&roots);
     roots[i].params = blob.params;
     roots[i].count = blob.count;
+    roots[i].regs = blob.regs;
+    roots[i].reg_count = blob.reg_count;
     seen.live_root_signatures += 1;
     out.* = &roots[i].com;
     return d3d.S_OK;
@@ -1430,9 +1520,17 @@ fn setDescriptorHeaps(this: [*c]dc.ID3D12GraphicsCommandList, count: dc.UINT, li
     seen.heap_sets += 1;
 }
 
+/// Sets the root signature of dispatches; another than the one set forgets the tables and constants set under it, as D3D12 does.
 fn setComputeRoot(this: [*c]dc.ID3D12GraphicsCommandList, rs: [*c]dc.ID3D12RootSignature) callconv(.c) void {
     const l = recording(this) orelse return;
-    l.roots[0] = rootIndex(rs);
+    const r = rootIndex(rs);
+    if (gpu.bad(!roots[r].used, @src())) return;
+    if (l.roots[0] != r) {
+        l.compute_args = @splat(null);
+        l.constants = null;
+    }
+    l.roots[0] = r;
+    seen.compute_roots_set += 1;
 }
 
 fn setGraphicsRoot(this: [*c]dc.ID3D12GraphicsCommandList, rs: [*c]dc.ID3D12RootSignature) callconv(.c) void {
@@ -1456,7 +1554,9 @@ fn setTable(this: [*c]dc.ID3D12GraphicsCommandList, which: usize, index: dc.UINT
     }
     const h = &descriptor_heaps[at.heap];
     if (gpu.bad(at.slot + p.count > h.shader.len, @src())) return;
-    record(l, .{ .table = .{ .heap = at.heap, .slot = at.slot, .count = p.count, .gens = gensOf(h, at.slot, p.count) } });
+    const tab: Table = .{ .heap = at.heap, .slot = at.slot, .count = p.count, .gens = gensOf(h, at.slot, p.count) };
+    record(l, .{ .table = tab });
+    if (which == 0) l.compute_args[index] = tab;
     seen.tables_set += 1;
 }
 
@@ -1486,6 +1586,167 @@ fn runTable(t: anytype) void {
     for (h.shader[t.slot..][0..t.count]) |d| {
         if (gpu.bad(d.kind == .none or (d.res != 0 and !resources[d.res - 1].used), @src())) return;
     }
+}
+
+// ---------------------------------------------------------------- pipelines and dispatches
+
+const PipelineObj = struct {
+    com: dc.ID3D12PipelineState = .{ .lpVtbl = @constCast(&pipeline_vtbl) },
+    used: bool = false,
+    /// The root signature it was made over.
+    root: usize = 0,
+    /// Named by a list executed since the queue's last signal; then the fence and value of the signal after it.
+    touched: bool = false,
+    fence: ?usize = null,
+    inflight: u64 = 0,
+};
+var pipelines: [16]PipelineObj = @splat(.{});
+
+/// The BYPASS digest, which a runtime from Agility SDK 1.615 on takes in place of the hash (the in-box one of Windows 10.0.26300
+/// does) and an older one refuses. The fake refuses it as the older ones do; the port never writes it.
+pub const bypass_digest: [16]u8 = @splat(1);
+
+/// A shader D3D12 refuses: counted apart, so a test can see the fake caught it, and as a violation.
+fn badShader() HRESULT {
+    seen.bad_shaders += 1;
+    gpu.violate(@src());
+    return d3d.E_INVALIDARG;
+}
+
+/// The register class of a `PSV0` binding's.
+fn rangeType(class: dxil_resources.Class) u32 {
+    return switch (class) {
+        .cbv => dc.D3D12_DESCRIPTOR_RANGE_TYPE_CBV,
+        .srv => dc.D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+        .uav => dc.D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+        .sampler => dc.D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER,
+    };
+}
+
+/// `CreateComputePipelineState`, checked as the runtime checks it: a live root signature and nothing else set but the shader, which
+/// is a container of one compute program whose digest is its hash (`dxil.container.digest`), and whose every binding (`PSV0`) is
+/// a register the root signature declares.
+fn createComputePipelineState(_: [*c]dc.ID3D12Device, desc: [*c]const dc.D3D12_COMPUTE_PIPELINE_STATE_DESC, riid: [*c]const dc.IID, out: [*c]?*anyopaque) callconv(.c) HRESULT {
+    const d = desc.*;
+    if (gpu.bad(!d3d.sameGuid(riid, &d3d.iid.ID3D12PipelineState) or d.pRootSignature == null or d.NodeMask != 0 or d.Flags != 0 or d.CachedPSO.CachedBlobSizeInBytes != 0, @src())) return d3d.E_INVALIDARG;
+    const r = rootIndex(d.pRootSignature);
+    if (gpu.bad(!roots[r].used, @src())) return d3d.E_INVALIDARG;
+    if (d.CS.pShaderBytecode == null or d.CS.BytecodeLength < dxil_container.header_size) return badShader();
+    const bytes = @as([*]const u8, @ptrCast(d.CS.pShaderBytecode.?))[0..d.CS.BytecodeLength];
+    if (!std.mem.eql(u8, bytes[0..4], &dxil_container.magic) or std.mem.readInt(u32, bytes[24..28], .little) != bytes.len) return badShader();
+    if (!std.mem.eql(u8, bytes[dxil_container.digest_offset..][0..16], &dxil_container.digest(bytes))) return badShader();
+    var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    defer arena.deinit();
+    const parsed = dxil_container.parse(arena.allocator(), bytes) catch return badShader();
+    const program = dxil_container.parseProgram(parsed.part("DXIL") orelse return badShader()) catch return badShader();
+    if (program.kind != .compute) return badShader();
+    const bindings = dxil_resources.readPsv(arena.allocator(), parsed.part("PSV0") orelse return badShader()) catch return badShader();
+    const root = &roots[r];
+    for (bindings) |b| {
+        const want: Register = .{ .class = rangeType(b.class), .space = b.space, .register = b.register };
+        for (root.regs[0..root.reg_count]) |have| {
+            if (std.meta.eql(have, want)) break;
+        } else return badShader();
+    }
+    const i = take(&pipelines);
+    pipelines[i].root = r;
+    seen.live_pipelines += 1;
+    seen.pipelines_made += 1;
+    out.* = &pipelines[i].com;
+    return d3d.S_OK;
+}
+
+fn pipelineIndex(this: [*c]dc.ID3D12PipelineState) usize {
+    return (@intFromPtr(of(PipelineObj, this)) - @intFromPtr(&pipelines)) / @sizeOf(PipelineObj);
+}
+
+/// Releases a pipeline state; one a submitted list still uses is a violation.
+fn pipelineRelease(this: [*c]dc.ID3D12PipelineState) callconv(.c) c_ulong {
+    const p = of(PipelineObj, this);
+    if (p.fence) |f| _ = gpu.bad(p.used and fences[f].completed < p.inflight and !gpu.dead, @src());
+    const out = drop(p, &seen.live_pipelines);
+    p.* = .{};
+    return out;
+}
+
+const pipeline_vtbl: dc.ID3D12PipelineStateVtbl = .{ .Release = pipelineRelease };
+
+fn setPipelineState(this: [*c]dc.ID3D12GraphicsCommandList, pso: [*c]dc.ID3D12PipelineState) callconv(.c) void {
+    const l = recording(this) orelse return;
+    const i = pipelineIndex(pso);
+    if (gpu.bad(!pipelines[i].used, @src())) return;
+    l.pso = i;
+}
+
+/// Sets constants of a root parameter for dispatches: the system constants, all three words (the only ones the port sets).
+fn setComputeConstants(this: [*c]dc.ID3D12GraphicsCommandList, index: dc.UINT, count: dc.UINT, data: ?*const anyopaque, offset: dc.UINT) callconv(.c) void {
+    const l = recording(this) orelse return;
+    const r = l.roots[0] orelse return gpu.violate(@src());
+    if (gpu.bad(index >= roots[r].count or roots[r].params[index].constants != 3 or count != 3 or offset != 0, @src())) return;
+    l.constants = @as(*const [3]u32, @ptrCast(@alignCast(data.?))).*;
+}
+
+/// Records a dispatch, which needs a pipeline made over the root signature set, and every table that root signature has set.
+fn dispatch(this: [*c]dc.ID3D12GraphicsCommandList, x: dc.UINT, y: dc.UINT, z: dc.UINT) callconv(.c) void {
+    const l = recording(this) orelse return;
+    const pso = l.pso orelse return gpu.violate(@src());
+    const r = l.roots[0] orelse return gpu.violate(@src());
+    if (gpu.bad(pipelines[pso].root != r, @src())) return;
+    var cmd: Dispatch = .{ .count = .{ x, y, z }, .pso = pso, .constants = l.constants, .tables = @splat(null) };
+    var views: usize = 0;
+    for (roots[r].params[0..roots[r].count], 0..) |p, k| if (p.table) {
+        const tab = l.compute_args[k] orelse return gpu.violate(@src());
+        // A group has one view table, and there are at most 8 groups.
+        if (p.samplers) continue;
+        cmd.tables[views] = tab;
+        views += 1;
+    };
+    record(l, .{ .dispatch = cmd });
+}
+
+/// The state a shader-visible descriptor's resource must be in for a dispatch.
+fn computeState(kind: ShaderDescriptor.Kind) u32 {
+    return switch (kind) {
+        .cbv => dc.D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+        .srv => dc.D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        else => dc.D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    };
+}
+
+/// Executes a dispatch: every descriptor of its view tables (each as set, `runTable`) names a resource in the state its kind needs,
+/// every subresource of a texture view's; no buffer it names was written through a UAV by an earlier dispatch with no barrier
+/// between. A buffer it has as a UAV is then written. (A texture's UAV may be read-only, which the fake cannot tell, so only
+/// buffers are held to the last rule.)
+fn runDispatch(dis: Dispatch) void {
+    pipelines[dis.pso].touched = true;
+    var descriptors: u32 = 0;
+    for (dis.tables) |maybe| if (maybe) |tab| {
+        runTable(tab);
+        for (descriptor_heaps[tab.heap].shader[tab.slot..][0..tab.count]) |d| {
+            descriptors += 1;
+            const r = &resources[d.res - 1];
+            const want = computeState(d.kind);
+            if (r.buffer) {
+                if (r.uav_written) {
+                    seen.uav_hazards += 1;
+                    gpu.violate(@src());
+                }
+                _ = holds(r, want);
+                continue;
+            }
+            const g = d.range;
+            for (@as(usize, g.layer)..@as(usize, g.layer) + g.layers) |layer| for (@as(usize, g.mip)..@as(usize, g.mip) + g.mips) |mip| {
+                _ = holdsSub(r, indexOf(r, @intCast(mip), @intCast(layer), g.plane), want);
+            };
+        }
+    };
+    for (dis.tables) |maybe| if (maybe) |tab| for (descriptor_heaps[tab.heap].shader[tab.slot..][0..tab.count]) |d| {
+        if (d.kind == .uav and resources[d.res - 1].buffer) resources[d.res - 1].uav_written = true;
+    };
+    seen.dispatches += 1;
+    seen.last_dispatch = .{ .count = dis.count, .constants = dis.constants, .pipeline = dis.pso, .descriptors = descriptors };
+    if (gpu.log.dispatches < gpu.log.dispatch_log.len) gpu.log.dispatch_log[gpu.log.dispatches] = .{ .count = dis.count };
+    gpu.log.dispatches += 1;
 }
 
 // ---------------------------------------------------------------- swapchains
@@ -1836,6 +2097,7 @@ fn run(cmd: Cmd) void {
         .transition => |tr| {
             const r = &resources[tr.res];
             r.touched = true;
+            r.uav_written = false;
             seen.transitions += 1;
             // The state before must be the one each subresource it names is in, a write state is held alone, and a transition
             // changes something.
@@ -1859,7 +2121,10 @@ fn run(cmd: Cmd) void {
         },
         .uav => |res| {
             seen.uav_barriers += 1;
-            if (res) |i| _ = gpu.bad(resources[i].state != dc.D3D12_RESOURCE_STATE_UNORDERED_ACCESS, @src());
+            if (res) |i| {
+                _ = gpu.bad(resources[i].state != dc.D3D12_RESOURCE_STATE_UNORDERED_ACCESS, @src());
+                resources[i].uav_written = false;
+            }
         },
         .clear => |cl| {
             const r = &resources[cl.view.res.?];
@@ -1899,6 +2164,7 @@ fn run(cmd: Cmd) void {
         },
         .copy_region => |cp| runCopy(cp.dst, cp.src, cp.at, cp.box),
         .table => |tab| runTable(tab),
+        .dispatch => |dis| runDispatch(dis),
         .targets => |tg| {
             seen.target_sets += 1;
             seen.render_targets = tg.count;
@@ -2345,11 +2611,12 @@ fn bufferImage(to_image: bool, b: *const ResourceObj, t: *const ResourceObj, s: 
     });
 }
 
-/// What D3D12 does once an `ExecuteCommandLists` finishes: the buffers of the GPU's own go back to `COMMON`.
+/// What D3D12 does once an `ExecuteCommandLists` finishes: the buffers of the GPU's own go back to `COMMON`, and every write is done.
 fn decay() void {
     for (&resources) |*r| if (r.used and r.buffer and r.heap_type == dc.D3D12_HEAP_TYPE_DEFAULT) {
         r.state = dc.D3D12_RESOURCE_STATE_COMMON;
         r.promoted = false;
+        r.uav_written = false;
     };
 }
 
@@ -2466,6 +2733,7 @@ pub fn reset(c: Config) void {
     heaps = @splat(.{});
     blobs = @splat(.{});
     roots = @splat(.{});
+    pipelines = @splat(.{});
 }
 
 /// Sets every serial fence (a device's first) to read `value`, as the GPU would after finishing it; the signals up to it are
@@ -2500,7 +2768,7 @@ pub fn addMessage(severity: dc.D3D12_MESSAGE_SEVERITY, text: []const u8) void {
 /// Whether nothing the fake made is alive and nothing broke a rule.
 pub fn expectNothingLive() !void {
     const t = std.testing;
-    inline for (.{ "live_factories", "live_adapters", "live_devices", "live_queues", "live_fences", "live_allocators", "live_lists", "live_info_queues", "live_events", "live_swapchains", "live_resources", "live_descriptor_heaps", "live_heaps", "live_blobs", "live_root_signatures" }) |f| {
+    inline for (.{ "live_factories", "live_adapters", "live_devices", "live_queues", "live_fences", "live_allocators", "live_lists", "live_info_queues", "live_events", "live_swapchains", "live_resources", "live_descriptor_heaps", "live_heaps", "live_blobs", "live_root_signatures", "live_pipelines" }) |f| {
         t.expectEqual(@as(i32, 0), @field(seen, f)) catch |e| {
             std.debug.print("fake_d3d12: {s} = {d}\n", .{ f, @field(seen, f) });
             return e;

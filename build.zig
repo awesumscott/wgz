@@ -205,19 +205,28 @@ pub fn build(b: *std.Build) !void {
 
         // Dev only, until the whole acid run on D3D12 (D8): the acid tiles whose D3D12 slices have landed, on the GPU and on WARP
         // with the debug layer on (`src/acid_d3d12.zig`).
+        const wgz_d3d12 = try createWgz(b, win_target, optimize, ndk, .port, .@"vulkan,d3d12", validation, shader_choice);
         const acid_d3d12 = b.addExecutable(.{
             .name = "wgz_acid_d3d12",
             .root_module = b.createModule(.{
                 .root_source_file = b.path("src/acid_d3d12.zig"),
                 .target = win_target,
                 .optimize = optimize,
-                .imports = &.{.{ .name = "wgz", .module = try createWgz(b, win_target, optimize, ndk, .port, .@"vulkan,d3d12", validation, shader_choice) }},
+                .imports = &.{.{ .name = "wgz", .module = wgz_d3d12 }},
             }),
         });
         const run_acid_d3d12 = b.addRunArtifact(acid_d3d12);
         run_acid_d3d12.setEnvironmentVariable("WGZ_D3D12_DEBUG", "1");
         run_acid_d3d12.setEnvironmentVariable("WSLENV", if (b.graph.environ_map.get("WSLENV")) |w| b.fmt("{s}:WGZ_D3D12_DEBUG", .{w}) else "WGZ_D3D12_DEBUG");
         b.step("acid-d3d12", "Render the acid tiles the port's D3D12 backend draws so far, on the GPU and on WARP (x86_64-windows via WSL interop)").dependOn(&run_acid_d3d12.step);
+
+        // Dev only, until D8 puts D3D12 in the Windows default set (then `test-windows` runs them): the exec cases and the storage
+        // texture check through the emitted DXIL on the GPU and on WARP, with the debug layer on (`src/spirv_exec_tests.zig`).
+        const exec_d3d12 = b.addTest(.{ .root_module = wgz_d3d12, .test_runner = portRunner(b), .filters = &.{"emitted DXIL"} });
+        const run_exec_d3d12 = b.addRunArtifact(exec_d3d12);
+        run_exec_d3d12.setEnvironmentVariable("WGZ_D3D12_DEBUG", "1");
+        run_exec_d3d12.setEnvironmentVariable("WSLENV", if (b.graph.environ_map.get("WSLENV")) |w| b.fmt("{s}:WGZ_D3D12_DEBUG", .{w}) else "WGZ_D3D12_DEBUG");
+        b.step("exec-d3d12", "Run the exec cases through the emitted DXIL on the port's D3D12 backend, on the GPU and on WARP (x86_64-windows via WSL interop)").dependOn(&run_exec_d3d12.step);
     }
 
     // Interactive Linux demo: `zig build demo-linux -- [seconds] [--inject]` (needs `DISPLAY`; Linux hosts only).
@@ -597,6 +606,8 @@ pub const PortImports = struct {
     abi: *std.Build.Module,
     /// The backends compiled in; `createPort` translates the headers of each (`translateVulkan`, `translateD3d12`) and no other's.
     backends: Backends,
+    /// Whether this is the port's own test build (`createStandalonePort`), which runs the D3D12 suites (`port_backends.unit_tests`).
+    unit_tests: bool = false,
 };
 
 /// The Zig webgpu.h port for `target`. Its exports replace libwgpu_native; wgz imports it as `wgz_port` (see `createWgz`). The
@@ -606,6 +617,7 @@ pub fn createPort(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std
     backends.addOption(bool, "vulkan", imports.backends.vulkan);
     backends.addOption(bool, "d3d12", imports.backends.d3d12);
     backends.addOption(bool, "d3d12_alone", d3d12_alone_builds);
+    backends.addOption(bool, "unit_tests", imports.unit_tests);
     const m = b.createModule(.{
         .root_source_file = b.path("src/port/port.zig"),
         .target = target,
@@ -625,22 +637,24 @@ pub fn createPort(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std
 }
 
 /// The port with freshly built inputs and both backends whatever the target, for its own test steps (which run whatever
-/// `-Dgpu-impl` is): off Windows the D3D12 backend runs on its fake.
+/// `-Dgpu-impl` is): off Windows the D3D12 backend runs on its fake. Its tests also import `d3d12_test_shaders`.
 fn createStandalonePort(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, ndk: []const u8, validation: ?bool) !*std.Build.Module {
     const c_mod = try translateWebgpu(b, target, optimize, ndk);
-    const options_mod = optionsModule(b, .port, resolveShaderFormat(.auto, .port, .both), validation, optimize);
-    return createPort(b, target, optimize, .{
-        .c = c_mod,
-        .fault = faultModule(b, target, optimize),
-        .options = options_mod,
-        .abi = b.createModule(.{
-            .root_source_file = b.path("src/port/shader_abi.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{ .{ .name = "wgz_options", .module = options_mod }, .{ .name = "c", .module = c_mod } },
-        }),
-        .backends = .both,
+    const format = resolveShaderFormat(.auto, .port, .both);
+    const options_mod = optionsModule(b, .port, format, validation, optimize);
+    const abi = b.createModule(.{
+        .root_source_file = b.path("src/port/shader_abi.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{ .{ .name = "wgz_options", .module = options_mod }, .{ .name = "c", .module = c_mod } },
     });
+    const m = try createPort(b, target, optimize, .{ .c = c_mod, .fault = faultModule(b, target, optimize), .options = options_mod, .abi = abi, .backends = .both, .unit_tests = true });
+    // The D3D12 fake reads DXIL containers with the emitter's code, as a module of its own: a `wgz` test build has those files in its
+    // root module, and a file belongs to one module.
+    m.addImport("wgsl", b.createModule(.{ .root_source_file = b.path("src/port/wgsl/wgsl.zig"), .target = target, .optimize = optimize }));
+    // The compute shaders of the D3D12 backend's tests, compiled as a consumer's set is (SPIR-V and DXIL).
+    m.addImport("d3d12_test_shaders", shaderSetModule(b, b, .{ .format = format, .abi = abi, .debug_names = true }, .{ .root = b.path("src/port/d3d12/fixtures/shaders.zig") }));
+    return m;
 }
 
 /// `src/fault.zig` as a module: wgz and the port import the same one, so the globals and `builtin.is_test` are shared.

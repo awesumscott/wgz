@@ -12,6 +12,7 @@
 //! such an object can lead to is left out of that backend's prong.
 const std = @import("std");
 const c = @import("c");
+const abi = @import("shader_abi");
 const build_backends = @import("port_backends");
 const events = @import("events.zig");
 const format = @import("format.zig");
@@ -162,6 +163,19 @@ pub const BufferTextureCopy = struct {
     offset: u64,
     row_texels: u32,
     image_rows: u32,
+};
+
+/// A shader module's payloads, of which the backend takes its own: Vulkan the SPIR-V `words`, D3D12 the `dxil` containers (one per
+/// entry point, in the reflection's order).
+pub const ShaderSource = struct {
+    words: []const u32,
+    dxil: ?[]const abi.WgzDxilEntry,
+};
+
+/// An entry point of a shader module: its name, and its place in the reflection's order.
+pub const EntryRef = struct {
+    name: [:0]const u8,
+    index: usize,
 };
 
 /// Where a buffer's memory should live.
@@ -429,10 +443,10 @@ pub const BindGroup = union(Backend) { vulkan: (if (has_vulkan) vk_bind_group.Bi
 pub const BindGroupScratch = union(Backend) { vulkan: (if (has_vulkan) vk_bind_group.Scratch else noreturn), d3d12: D3d(d3d_device.BindGroupScratch) };
 
 /// A compute pipeline.
-pub const ComputePipeline = union(Backend) { vulkan: (if (has_vulkan) vk_pipeline.Pipeline else noreturn), d3d12: D3d(d3d_device.Pipeline) };
+pub const ComputePipeline = union(Backend) { vulkan: (if (has_vulkan) vk_pipeline.Pipeline else noreturn), d3d12: D3d(d3d_device.ComputePipeline) };
 
 /// A render pipeline.
-pub const RenderPipeline = union(Backend) { vulkan: (if (has_vulkan) vk_pipeline.Pipeline else noreturn), d3d12: D3d(d3d_device.Pipeline) };
+pub const RenderPipeline = union(Backend) { vulkan: (if (has_vulkan) vk_pipeline.Pipeline else noreturn), d3d12: D3d(d3d_device.RenderPipeline) };
 
 /// What a surface reported that configuring it needs.
 pub const SurfaceCaps = union(Backend) {
@@ -730,10 +744,14 @@ pub const Device = union(Backend) {
         }
     }
 
-    /// The shader module of the SPIR-V `words`.
-    pub fn createShaderModule(self: *Device, words: []const u32) Error!ShaderModule {
+    /// The shader module of `src`, whose payload for the device's backend the core checked is there: Vulkan takes the SPIR-V
+    /// words, D3D12 the DXIL containers.
+    pub fn createShaderModule(self: *Device, src: ShaderSource) Error!ShaderModule {
         return switch (self.*) {
-            inline else => |*b, tag| @unionInit(ShaderModule, @tagName(tag), try b.createShaderModule(words)),
+            inline else => |*b, tag| @unionInit(ShaderModule, @tagName(tag), try b.createShaderModule(switch (tag) {
+                .vulkan => src.words,
+                .d3d12 => src.dxil.?,
+            })),
         };
     }
 
@@ -899,10 +917,13 @@ pub const Device = union(Backend) {
         }
     }
 
-    /// The compute pipeline of entry point `entry` of `module` over `l`.
-    pub fn createComputePipeline(self: *Device, module: *const ShaderModule, entry: [:0]const u8, l: *const PipelineLayout) Error!ComputePipeline {
+    /// The compute pipeline of entry point `entry` of `module` over `l`: Vulkan names it, D3D12 takes its container by `entry.index`.
+    pub fn createComputePipeline(self: *Device, module: *const ShaderModule, entry: EntryRef, l: *const PipelineLayout) Error!ComputePipeline {
         return switch (module.*) {
-            inline else => |_, tag| @unionInit(ComputePipeline, @tagName(tag), try self.of(tag).createComputePipeline(module, entry, l)),
+            inline else => |_, tag| @unionInit(ComputePipeline, @tagName(tag), try self.of(tag).createComputePipeline(module, switch (tag) {
+                .vulkan => entry.name,
+                .d3d12 => entry.index,
+            }, l)),
         };
     }
 
