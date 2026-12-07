@@ -4,8 +4,9 @@
 //! retirement, the hang timeout and every lock: each call here is made under the locks the core documents, and only the fence
 //! waits, which run with no core lock, guard bookkeeping of their own.
 //!
-//! The objects of the later slices are not made yet (B2 to B7): each is `noreturn` here, so the core cannot hold one and `hal`
-//! leaves the calls about one out of this backend, and a creation the core can ask for answers `error.Unknown`.
+//! The objects of the later slices are not made yet (B3 to B7): each is `noreturn` here, so the core cannot hold one and `hal`
+//! leaves the calls about one out of this backend, and a creation the core can ask for answers `error.Unknown`. A backend call
+//! that a made object can lead to but whose slice has not landed is not declared here, and `hal` leaves it out too (`hal.builds`).
 const std = @import("std");
 const d3d = @import("../d3d12.zig");
 const hal = @import("../hal.zig");
@@ -15,29 +16,34 @@ const texture = @import("../texture.zig");
 const object = @import("../object.zig");
 const d3d_adapter = @import("adapter.zig");
 const d3d_instance = @import("instance.zig");
+const d3d_texture = @import("texture.zig");
+const d3d_surface = @import("surface.zig");
+const d3d_commands = @import("commands.zig");
+const surface = @import("../surface.zig");
 const c = @import("c");
 
 const Allocator = std.mem.Allocator;
 const dc = d3d.c;
 
-/// Objects not made yet: buffers and memory (B3), textures and views (B4), samplers, layouts and bind groups (B5), shader modules
-/// and pipelines (B6, B7), query sets (B7), swapchains and what presenting waits on (B2), barriers (B2).
+/// Objects not made yet: buffers and memory (B3), samplers, layouts and bind groups (B5), shader modules and pipelines (B6, B7),
+/// query sets (B7). Textures are a swapchain's back buffers until B4, and views their render-target views.
 pub const Buffer = noreturn;
-pub const Texture = noreturn;
-pub const TextureView = noreturn;
+pub const Texture = d3d_texture.Texture;
+pub const TextureView = d3d_texture.TextureView;
 pub const Sampler = noreturn;
 pub const ShaderModule = noreturn;
 pub const QuerySet = noreturn;
-pub const Semaphore = noreturn;
+/// What a submission and a present wait on: nothing, the queue keeps their order.
+pub const Semaphore = void;
 pub const BindGroupLayout = noreturn;
 pub const PipelineLayout = noreturn;
 pub const BindGroup = noreturn;
 pub const BindGroupScratch = noreturn;
 pub const Pipeline = noreturn;
-pub const SurfaceCaps = noreturn;
-pub const Swapchain = noreturn;
-pub const Barriers = noreturn;
-pub const BufferScope = noreturn;
+pub const SurfaceCaps = d3d_surface.Caps;
+pub const Swapchain = d3d_surface.Swapchain;
+pub const Barriers = d3d_commands.Barriers;
+pub const BufferScope = d3d_commands.BufferScope;
 
 /// A command allocator and the list recording into it.
 pub const CommandList = struct {
@@ -92,6 +98,8 @@ pub const Device = struct {
     idle_value: u64 = 0,
     /// The debug layer's message queue, when the layer is on.
     info_queue: ?*dc.ID3D12InfoQueue = null,
+    /// Render-target views: a swapchain's back buffers' and every view's.
+    rtvs: d3d_texture.RtvHeap,
     /// Every command list made, and the ones free for reuse (its capacity is kept at `lists.len`).
     lists: std.ArrayList(*CommandList) = .empty,
     free: std.ArrayList(*CommandList) = .empty,
@@ -117,12 +125,15 @@ pub const Device = struct {
         const fence = try create(dc.ID3D12Fence, device, "CreateFence", .{ @as(u64, 0), dc.D3D12_FENCE_FLAG_NONE }, &d3d.iid.ID3D12Fence);
         errdefer d3d.release(fence);
         const idle_fence = try create(dc.ID3D12Fence, device, "CreateFence", .{ @as(u64, 0), dc.D3D12_FENCE_FLAG_NONE }, &d3d.iid.ID3D12Fence);
+        errdefer d3d.release(idle_fence);
+        var rtvs = try d3d_texture.RtvHeap.init(gpa, device);
+        errdefer rtvs.deinit();
         var info_queue: ?*dc.ID3D12InfoQueue = null;
         if (instance.debug) {
             var q: ?*anyopaque = null;
             if (d3d.invoke(device, "QueryInterface", .{ &d3d.iid.ID3D12InfoQueue, &q }) >= 0) info_queue = @ptrCast(@alignCast(q.?));
         }
-        return .{ .adapter = adapter, .entry = instance.entry, .gpa = gpa, .device = device, .queue = queue, .fence = fence, .idle_fence = idle_fence, .info_queue = info_queue };
+        return .{ .adapter = adapter, .entry = instance.entry, .gpa = gpa, .device = device, .queue = queue, .fence = fence, .idle_fence = idle_fence, .info_queue = info_queue, .rtvs = rtvs };
     }
 
     /// Calls the creating method `name` of `parent` with `args` followed by `riid` and the out pointer, and returns the object.
@@ -139,6 +150,7 @@ pub const Device = struct {
     pub fn closeUnstarted(self: *Device) void {
         self.drainMessages();
         if (self.info_queue) |q| d3d.release(q);
+        self.rtvs.deinit();
         d3d.release(self.idle_fence);
         d3d.release(self.fence);
         d3d.release(self.queue);
@@ -191,7 +203,17 @@ pub const Device = struct {
 
     /// Not before B4.
     pub fn createTexture(_: *Device, _: texture.Info, _: format.Resolved) hal.Error!Texture {
-        return unbuilt();
+        return error.Unknown;
+    }
+
+    /// A render-target view of `tex` (`d3d12/texture.zig`).
+    pub fn createView(self: *Device, tex: *const Texture, info: texture.ViewInfo, r: format.Resolved) hal.Error!TextureView {
+        return d3d_texture.createView(&self.rtvs, self.device, tex, info, r);
+    }
+
+    /// Frees a view's slot.
+    pub fn destroyView(self: *Device, view: TextureView) void {
+        self.rtvs.free(view);
     }
 
     /// Not before B5.
@@ -253,7 +275,10 @@ pub const Device = struct {
         self.free.appendAssumeCapacity(cmd);
     }
 
-    /// No waits: presentation (B2) needs none, the queue keeps its order.
+    /// Nothing to note: the queue keeps the order of a present and the work before it.
+    pub fn noteWait(_: *Device, _: Semaphore) error{OutOfMemory}!void {}
+
+    /// No waits to forget.
     pub fn clearWaits(_: *Device) void {}
 
     /// Closes `cmds` and executes them, then signals `serial` on the fence. On a loss it first waits for the earlier work to
@@ -332,6 +357,42 @@ pub const Device = struct {
     pub fn endLabel(_: *Device, cmd: Commands) void {
         d3d.invoke(cmd.list, "EndEvent", .{});
     }
+
+    // ------------------------------------------------------------ swapchains and recording
+
+    /// A new configuration of a window's swapchain resizes the one the window has, which no work may still use.
+    pub const swapchain_needs_idle = true;
+
+    /// A configuration of the window's swapchain (`d3d12/surface.zig`); the configuration before needs no retiring, the window's
+    /// swapchain is resized in place.
+    pub fn createSwapchain(self: *Device, target: d3d_instance.Target, p: surface.Params, _: ?*const Swapchain, slots: *[]surface.Slot) (hal.Error || Allocator.Error)!Swapchain {
+        return d3d_surface.createSwapchain(self, target, p, slots);
+    }
+
+    /// `d3d12/surface.zig`.
+    pub const destroySwapchain = d3d_surface.destroySwapchain;
+    /// `d3d12/surface.zig`.
+    pub const acquireImage = d3d_surface.acquire;
+    /// `d3d12/surface.zig`.
+    pub const present = d3d_surface.present;
+    /// `d3d12/commands.zig`.
+    pub const scopeState = d3d_commands.scopeState;
+    /// `d3d12/commands.zig`.
+    pub const clearUsage = d3d_commands.clearUsage;
+    /// `d3d12/commands.zig`.
+    pub const emitBarriers = d3d_commands.emitBarriers;
+    /// `d3d12/commands.zig`.
+    pub const clearTexture = d3d_commands.clearTexture;
+    /// `d3d12/commands.zig`.
+    pub const beginPass = d3d_commands.beginPass;
+    /// `d3d12/commands.zig`.
+    pub const endPass = d3d_commands.endPass;
+    /// `d3d12/commands.zig`.
+    pub const setViewport = d3d_commands.setViewport;
+    /// `d3d12/commands.zig`.
+    pub const setScissor = d3d_commands.setScissor;
+    /// `d3d12/commands.zig`.
+    pub const setStencilReference = d3d_commands.setStencilReference;
 
     // ------------------------------------------------------------ the debug layer
 

@@ -68,6 +68,12 @@ fn makes(comptime Kind: type, comptime backend: Backend) bool {
     return @FieldType(Kind, @tagName(backend)) != noreturn;
 }
 
+/// Whether `backend`'s device has the call `name`: a D3D12 call whose slice has not landed is not declared, and the dispatchers of
+/// calls an object the backend does make can lead to leave it out (copies of a back buffer before B4, say).
+fn builds(comptime backend: Backend, comptime name: []const u8) bool {
+    return @hasDecl(@FieldType(Device, @tagName(backend)), name);
+}
+
 /// The `backend` half of `u`, one of the unions below, which holds it.
 fn half(u: anytype, comptime backend: Backend) @FieldType(@TypeOf(u), @tagName(backend)) {
     return switch (u) {
@@ -445,7 +451,7 @@ pub const Swapchain = union(Backend) {
 pub fn Barriers(comptime capacity: usize) type {
     return union(Backend) {
         vulkan: vk_commands.Barriers(capacity),
-        d3d12: D3d(d3d_device.Barriers),
+        d3d12: if (has_d3d12) d3d_device.Barriers(capacity) else noreturn,
 
         const Self = @This();
 
@@ -459,7 +465,7 @@ pub fn Barriers(comptime capacity: usize) type {
         /// Adds what a change of `buf` needs, if anything.
         pub fn addBuffer(self: *Self, change: ?state.BufferChange, buf: *const Buffer) void {
             switch (self.*) {
-                inline else => |*b, tag| b.addBuffer(change, &@field(buf.*, @tagName(tag))),
+                inline else => |*b, tag| if (comptime makes(Buffer, tag)) b.addBuffer(change, &@field(buf.*, @tagName(tag))) else unreachable,
             }
         }
 
@@ -494,7 +500,7 @@ pub const BufferScope = union(Backend) {
     /// Adds what a change of `buf` needs, if anything.
     pub fn add(self: *BufferScope, change: ?state.BufferChange, buf: *const Buffer) void {
         switch (self.*) {
-            inline else => |*b, tag| b.add(change, &@field(buf.*, @tagName(tag))),
+            inline else => |*b, tag| if (comptime makes(Buffer, tag)) b.add(change, &@field(buf.*, @tagName(tag))) else unreachable,
         }
     }
 };
@@ -662,7 +668,7 @@ pub const Device = union(Backend) {
     /// Destroys an image the device made and frees its memory; the GPU no longer uses it.
     pub fn destroyTexture(self: *Device, tex: Texture) void {
         switch (tex) {
-            inline else => |t, tag| self.of(tag).destroyTexture(t),
+            inline else => |t, tag| if (comptime builds(tag, "destroyTexture")) self.of(tag).destroyTexture(t) else unreachable,
         }
     }
 
@@ -894,6 +900,13 @@ pub const Device = union(Backend) {
         };
     }
 
+    /// Whether a new swapchain on a surface that has one needs the queue idle first (D3D12 resizes the window's swapchain in place).
+    pub fn swapchainNeedsIdle(self: *const Device) bool {
+        return switch (self.*) {
+            inline else => |*b| @TypeOf(b.*).swapchain_needs_idle,
+        };
+    }
+
     /// Destroys a swapchain with the semaphores of its `slots`; the queue is idle.
     pub fn destroySwapchain(self: *Device, sc: Swapchain, slots: []const surface.Slot) void {
         switch (sc) {
@@ -979,7 +992,7 @@ pub const Device = union(Backend) {
     /// Records a copy of `extent` from `src_region` of `src` (in `src_state`) to `dst_region` of `dst` (in `dst_state`).
     pub fn copyTexture(self: *Device, cmd: Commands, src: *const texture.Texture, src_state: u32, src_region: texture.TexelRegion, dst: *const texture.Texture, dst_state: u32, dst_region: texture.TexelRegion, extent: texture.Triple) void {
         switch (src.hal.?) {
-            inline else => |_, tag| self.of(tag).copyTexture(@field(cmd, @tagName(tag)), src, src_state, src_region, dst, dst_state, dst_region, extent),
+            inline else => |_, tag| if (comptime builds(tag, "copyTexture")) self.of(tag).copyTexture(@field(cmd, @tagName(tag)), src, src_state, src_region, dst, dst_state, dst_region, extent) else unreachable,
         }
     }
 

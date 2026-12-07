@@ -7,6 +7,7 @@ const c = @import("c");
 const d3d = @import("../d3d12.zig");
 const hal = @import("../hal.zig");
 const d3d_adapter = @import("adapter.zig");
+const d3d_surface = @import("surface.zig");
 
 const Allocator = std.mem.Allocator;
 const dc = d3d.c;
@@ -19,8 +20,8 @@ pub const Source = union(enum) {
     fake: *const d3d.Entry,
 };
 
-/// A window's surface in D3D12: none until swapchains land (D2), so no surface has a D3D12 target.
-pub const Target = noreturn;
+/// A window's surface in D3D12: its HWND and the window's swapchain (`d3d12/surface.zig`).
+pub const Target = *d3d_surface.Surface;
 
 /// What a bring-up gives: a running instance, or why there is none.
 pub const Started = hal.Started(Instance);
@@ -31,25 +32,29 @@ fn unavailable(comptime fmt: []const u8, args: anytype) Started {
 
 /// Loads what `source` names and creates the factory, with the debug layer if `want_debug` and it is installed. A failure leaves
 /// nothing behind.
-fn bringUpFrom(_: Allocator, source: Source, want_debug: bool) Started {
+fn bringUpFrom(gpa: Allocator, source: Source, want_debug: bool) Started {
     const entry = switch (source) {
         .system => d3d.acquireSystem() catch |e| return unavailable("{s}", .{d3d.loadFailure(e)}),
         .fake => |f| f,
     };
     const holds = source == .system;
-    const started = start(entry, holds, want_debug);
+    const started = start(gpa, entry, holds, want_debug);
     if (comptime d3d.is_windows) if (holds and started == .unavailable) d3d.releaseSystem();
     return started;
 }
 
-fn start(entry: *const d3d.Entry, holds_system: bool, want_debug: bool) Started {
+fn start(gpa: Allocator, entry: *const d3d.Entry, holds_system: bool, want_debug: bool) Started {
     // The debug layer must be on before the first device is made, the ones enumeration makes included.
     const debug = want_debug and enableDebugLayer(entry);
     var raw: ?*anyopaque = null;
     const r = entry.createFactory(0, &d3d.iid.IDXGIFactory6, &raw);
     if (r == d3d.E_NOINTERFACE) return unavailable("DXGI 1.6 (Windows 10 1803) is needed", .{});
     d3d.check(r) catch |e| return unavailable("CreateDXGIFactory2 failed: {t}", .{e});
-    return .{ .live = .{ .entry = entry, .factory = @ptrCast(@alignCast(raw.?)), .holds_system = holds_system, .debug = debug } };
+    const factory: *dc.IDXGIFactory6 = @ptrCast(@alignCast(raw.?));
+    // Tearing (an immediate present) needs DXGI 1.5 and a display stack that allows it; asked once.
+    var tearing: dc.WINBOOL = 0;
+    if (d3d.invoke(factory, "CheckFeatureSupport", .{ dc.DXGI_FEATURE_PRESENT_ALLOW_TEARING, @as(?*anyopaque, &tearing), @as(dc.UINT, @sizeOf(dc.WINBOOL)) }) < 0) tearing = 0;
+    return .{ .live = .{ .gpa = gpa, .entry = entry, .factory = factory, .holds_system = holds_system, .debug = debug, .tearing = tearing != 0 } };
 }
 
 /// Turns the debug layer on; false when it is not installed (it ships with the Graphics Tools optional feature).
@@ -64,12 +69,16 @@ fn enableDebugLayer(entry: *const d3d.Entry) bool {
 
 /// A running D3D12 instance: the entry points and the DXGI factory.
 pub const Instance = struct {
+    /// The instance's allocator, for the surfaces.
+    gpa: Allocator,
     entry: *const d3d.Entry,
     factory: *dc.IDXGIFactory6,
     /// Whether `Source.system` took a reference on the system's libraries.
     holds_system: bool,
     /// Whether the debug layer is on, so devices route its messages to the log.
     debug: bool,
+    /// Whether a present may tear (`DXGI_FEATURE_PRESENT_ALLOW_TEARING`), which the immediate present mode needs.
+    tearing: bool,
 
     /// `bringUpFrom`, as the instance type's.
     pub const bringUp = bringUpFrom;
@@ -117,9 +126,14 @@ pub const Instance = struct {
         return @ptrCast(@alignCast(raw.?));
     }
 
-    /// No surface before swapchains land (D2).
-    pub fn createSurface(_: *const Instance, _: ?*const c.WGPUSurfaceDescriptor) ?Target {
-        return null;
+    /// The surface of the HWND the chain of `desc` names, or null when it names none.
+    pub fn createSurface(self: *const Instance, desc: ?*const c.WGPUSurfaceDescriptor) ?Target {
+        return d3d_surface.createTarget(self.gpa, desc);
+    }
+
+    /// Frees a surface no swapchain is left on.
+    pub fn destroySurface(_: *const Instance, target: Target) void {
+        d3d_surface.destroyTarget(target);
     }
 };
 

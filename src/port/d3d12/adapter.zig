@@ -9,6 +9,8 @@ const adapter_mod = @import("../adapter.zig");
 const format = @import("../format.zig");
 const shader = @import("../shader.zig");
 const d3d_instance = @import("instance.zig");
+const d3d_surface = @import("surface.zig");
+const surface = @import("../surface.zig");
 
 const dc = d3d.c;
 const FeatureSet = adapter_mod.FeatureSet;
@@ -220,9 +222,9 @@ pub const Adapter = struct {
         return limitsFor(&self.desc);
     }
 
-    /// No format until textures land (D4).
+    /// The surface formats, as render targets, until textures land (B4).
     pub fn formats(_: *const Adapter) format.Formats {
-        return .none;
+        return d3d_surface.formats();
     }
 
     /// Nanoseconds per timestamp tick, 0 when the queue has no timestamps.
@@ -236,9 +238,19 @@ pub const Adapter = struct {
         return null;
     }
 
-    /// Swapchains, which arrive with B2.
+    /// Nothing: every D3D12 device's direct queue presents.
     pub fn presentLack(_: *const Adapter) ?[]const u8 {
-        return "a D3D12 swapchain (not built yet)";
+        return null;
+    }
+
+    /// What a window's surface offers the adapter (`d3d12/surface.zig`).
+    pub fn surfaceCaps(self: *const Adapter, _: d3d_instance.Target) ?surface.Caps {
+        return d3d_surface.capsOf(self.instance.tearing);
+    }
+
+    /// The window's client size now.
+    pub fn currentExtent(self: *const Adapter, target: d3d_instance.Target) surface.Now {
+        return d3d_surface.currentExtent(self.instance.entry, target);
     }
 };
 
@@ -312,9 +324,10 @@ test "a candidate and an identity carry the name, the type, the ids and the driv
     try t.expectEqual(@as(u32, 0x8c), id.device_id);
     try t.expectEqual(@as(c.WGPUBackendType, c.WGPUBackendType_D3D12), id.backend);
     try t.expect(a.features().eql(.empty));
-    try t.expect(a.formats().entries[0] == null);
+    try t.expect(format.resolve(c.WGPUTextureFormat_BGRA8UnormSrgb, &a.formats()) != null);
+    try t.expect(format.resolve(c.WGPUTextureFormat_R32Float, &a.formats()) == null);
     try t.expect(a.shaderLacks(.{}) == null);
-    try t.expect(a.presentLack() != null);
+    try t.expect(a.presentLack() == null);
 }
 
 test "the timestamp period is the queue's tick in nanoseconds, and 0 without timestamps" {

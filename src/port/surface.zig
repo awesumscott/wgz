@@ -231,6 +231,8 @@ pub const Swapchain = struct {
         const self = try gpa.create(Swapchain);
         errdefer gpa.destroy(self);
         var slots: []Slot = &.{};
+        // A backend that resizes the window's swapchain in place needs the work that may use its images done (presents included).
+        if (old != null and dev.hal.swapchainNeedsIdle()) dev.waitQueueIdle();
         const made = try dev.hal.createSwapchain(&native.hal, p, if (old) |o| &o.hal else null, &slots);
         self.* = .{
             .object = .init(.swapchain),

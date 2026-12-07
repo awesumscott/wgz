@@ -74,6 +74,13 @@ pub const Config = struct {
     event_fails: bool = false,
     /// Called from inside a wait, to check what the port holds while it is there.
     on_wait: ?*const fn () void = null,
+    /// Whether DXGI offers tearing (`DXGI_FEATURE_PRESENT_ALLOW_TEARING`).
+    tearing: bool = true,
+    /// Whether a present gives its frame back to the swapchain's waitable at once. Off, the frame stays queued (an occluded or
+    /// slow window), so the next wait on the waitable times out.
+    present_frees: bool = true,
+    /// What a `Present` that is made answers (`DXGI_STATUS_OCCLUDED`, say).
+    present_result: HRESULT = d3d.S_OK,
 };
 
 /// What the fake saw.
@@ -112,6 +119,35 @@ pub const Seen = struct {
     last_label: [32]u8 = @splat(0),
     last_label_metadata: u32 = 0,
     last_label_size: u32 = 0,
+    live_swapchains: i32 = 0,
+    live_resources: i32 = 0,
+    live_descriptor_heaps: i32 = 0,
+    /// The flags of the last `MakeWindowAssociation`.
+    window_flags: u32 = 0,
+    /// The description the last swapchain was made with, and the frame latency it was given.
+    swapchain_desc: dc.DXGI_SWAP_CHAIN_DESC1 = .{},
+    max_latency: u32 = 0,
+    /// `ResizeBuffers` calls, with the size, count and format of the last.
+    resizes: u32 = 0,
+    last_resize: struct { count: u32 = 0, width: u32 = 0, height: u32 = 0, format: dc.DXGI_FORMAT = 0 } = .{},
+    /// Presents made, with the sync interval and flags of the last.
+    presents: u32 = 0,
+    last_sync_interval: u32 = 0,
+    last_present_flags: u32 = 0,
+    /// Transitions and UAV barriers executed.
+    transitions: u32 = 0,
+    uav_barriers: u32 = 0,
+    /// Render-target clears executed, and the colour of the last.
+    clears: u32 = 0,
+    last_clear: [4]f32 = @splat(0),
+    discards: u32 = 0,
+    /// `OMSetRenderTargets` calls executed, and how many targets the last set.
+    target_sets: u32 = 0,
+    render_targets: u32 = 0,
+    /// The viewport, scissor rectangle and stencil reference last set.
+    viewport: gpu.Viewport = .{ .x = 0, .y = 0, .width = 0, .height = 0, .min_depth = 0, .max_depth = 0 },
+    scissor: gpu.Rect = .{ .x = 0, .y = 0, .width = 0, .height = 0 },
+    stencil_ref: u32 = 0,
 };
 
 pub var config: Config = .{};
@@ -200,11 +236,27 @@ fn enumByLuid(_: [*c]dc.IDXGIFactory6, luid: dc.LUID, riid: [*c]const dc.IID, ou
     return d3d.DXGI_ERROR_NOT_FOUND;
 }
 
+fn factoryFeature(_: [*c]dc.IDXGIFactory6, feature: dc.DXGI_FEATURE, data: ?*anyopaque, size: dc.UINT) callconv(.c) HRESULT {
+    if (gpu.bad(feature != dc.DXGI_FEATURE_PRESENT_ALLOW_TEARING or size != @sizeOf(dc.WINBOOL), @src())) return d3d.E_INVALIDARG;
+    const out: *dc.WINBOOL = @ptrCast(@alignCast(data.?));
+    out.* = @intFromBool(config.tearing);
+    return d3d.S_OK;
+}
+
+fn makeWindowAssociation(_: [*c]dc.IDXGIFactory6, window: dc.HWND, flags: dc.UINT) callconv(.c) HRESULT {
+    _ = gpu.bad(!windowOf(window).alive, @src());
+    seen.window_flags = flags;
+    return d3d.S_OK;
+}
+
 const factory_vtbl: dc.IDXGIFactory6Vtbl = .{
     .Release = factoryRelease,
     .EnumAdapterByGpuPreference = enumByPreference,
     .EnumWarpAdapter = enumWarp,
     .EnumAdapterByLuid = enumByLuid,
+    .CheckFeatureSupport = factoryFeature,
+    .MakeWindowAssociation = makeWindowAssociation,
+    .CreateSwapChainForHwnd = createSwapChainForHwnd,
 };
 
 fn adapterRelease(this: [*c]dc.IDXGIAdapter1) callconv(.c) c_ulong {
@@ -438,6 +490,21 @@ const ListObj = struct {
     allocator: usize = 0,
     open: bool = true,
     events_open: u32 = 0,
+    /// What it recorded since its last reset, executed in order by `ExecuteCommandLists`.
+    cmds: std.ArrayList(Cmd) = .empty,
+};
+
+/// A command as a list records it, with the descriptors it names already read (D3D12 reads a CPU descriptor when the command is
+/// recorded, so its slot may be reused after).
+const Cmd = union(enum) {
+    transition: struct { res: usize, sub: u32, before: u32, after: u32 },
+    uav: ?usize,
+    clear: struct { res: usize, format: dc.DXGI_FORMAT, color: [4]f32 },
+    targets: struct { count: u32, res: [8]usize },
+    discard: usize,
+    viewport: gpu.Viewport,
+    scissor: gpu.Rect,
+    stencil_ref: u32,
 };
 var lists: [64]ListObj = @splat(.{});
 
@@ -520,6 +587,9 @@ const device_vtbl: dc.ID3D12DeviceVtbl = .{
     .CreateCommandAllocator = createAllocator,
     .CreateCommandList = createList,
     .GetDeviceRemovedReason = getDeviceRemovedReason,
+    .CreateDescriptorHeap = createDescriptorHeap,
+    .GetDescriptorHandleIncrementSize = descriptorIncrement,
+    .CreateRenderTargetView = createRenderTargetView,
 };
 
 fn queueRelease(this: [*c]dc.ID3D12CommandQueue) callconv(.c) c_ulong {
@@ -535,7 +605,9 @@ fn execute(this: [*c]dc.ID3D12CommandQueue, count: dc.UINT, submitted: [*c]const
         if (gpu.bad(l.open, @src())) continue;
         q.unsignalled[q.unsignalled_count] = l.allocator;
         q.unsignalled_count += 1;
+        for (l.cmds.items) |cmd| run(cmd);
     }
+    decay();
 }
 
 fn queueSignal(this: [*c]dc.ID3D12CommandQueue, fence: [*c]dc.ID3D12Fence, value: u64) callconv(.c) HRESULT {
@@ -548,6 +620,11 @@ fn queueSignal(this: [*c]dc.ID3D12CommandQueue, fence: [*c]dc.ID3D12Fence, value
         allocators[a].inflight = value;
     }
     q.unsignalled_count = 0;
+    for (&resources) |*r| if (r.used and r.touched) {
+        r.touched = false;
+        r.fence = f;
+        r.inflight = value;
+    };
     q.signals[q.pending] = .{ .fence = f, .value = value };
     q.pending += 1;
     if (config.auto_complete) drain(q, q.pending);
@@ -616,6 +693,7 @@ const allocator_vtbl: dc.ID3D12CommandAllocatorVtbl = .{ .Release = allocatorRel
 fn listRelease(this: [*c]dc.ID3D12GraphicsCommandList) callconv(.c) c_ulong {
     const l = of(ListObj, this);
     _ = gpu.bad(l.used and inFlight(&allocators[l.allocator]), @src());
+    l.cmds.clearAndFree(std.heap.page_allocator);
     return drop(l, &seen.live_lists);
 }
 
@@ -632,6 +710,7 @@ fn listReset(this: [*c]dc.ID3D12GraphicsCommandList, allocator: [*c]dc.ID3D12Com
     if (gpu.bad(l.open or pso != null, @src())) return d3d.E_FAIL;
     l.open = true;
     l.allocator = allocatorIndex(allocator);
+    l.cmds.clearRetainingCapacity();
     return d3d.S_OK;
 }
 
@@ -655,7 +734,590 @@ fn endEvent(this: [*c]dc.ID3D12GraphicsCommandList) callconv(.c) void {
     seen.labels_ended += 1;
 }
 
-const list_vtbl: dc.ID3D12GraphicsCommandListVtbl = .{ .Release = listRelease, .Close = listClose, .Reset = listReset, .BeginEvent = beginEvent, .EndEvent = endEvent };
+const list_vtbl: dc.ID3D12GraphicsCommandListVtbl = .{
+    .Release = listRelease,
+    .Close = listClose,
+    .Reset = listReset,
+    .BeginEvent = beginEvent,
+    .EndEvent = endEvent,
+    .ResourceBarrier = resourceBarrier,
+    .ClearRenderTargetView = clearRenderTargetView,
+    .OMSetRenderTargets = setRenderTargets,
+    .DiscardResource = discardResource,
+    .RSSetViewports = setViewports,
+    .RSSetScissorRects = setScissorRects,
+    .OMSetStencilRef = setStencilRef,
+};
+
+// ---------------------------------------------------------------- windows
+
+/// A window a test makes: its client size and whether it still exists. Its address is its HWND (`hwnd`).
+pub const Window = struct {
+    width: u32 = 64,
+    height: u32 = 32,
+    alive: bool = true,
+};
+
+/// The HWND of `w`.
+pub fn hwnd(w: *Window) dc.HWND {
+    return @ptrCast(w);
+}
+
+fn windowOf(h: dc.HWND) *Window {
+    return @ptrCast(@alignCast(h));
+}
+
+/// `GetClientRect`: the window's client size, or a failure once it is gone.
+fn getClientRect(h: dc.HWND, rect: *dc.RECT) callconv(.c) c_int {
+    const w = windowOf(h);
+    if (!w.alive) return 0;
+    rect.* = .{ .left = 0, .top = 0, .right = @intCast(w.width), .bottom = @intCast(w.height) };
+    return 1;
+}
+
+// ---------------------------------------------------------------- resources
+
+/// A buffer or a texture. A texture's texels live on `fake/gpu.zig`'s images, in memory of its own.
+const ResourceObj = struct {
+    com: dc.ID3D12Resource = .{ .lpVtbl = @constCast(&resource_vtbl) },
+    used: bool = false,
+    refs: u32 = 0,
+    /// Its slot of `gpu.imgs`, and the slot of `gpu.mems` it owns.
+    slot: usize = 0,
+    mem: usize = 0,
+    format: dc.DXGI_FORMAT = 0,
+    /// Its state after the work executed so far.
+    state: u32 = 0,
+    /// The swapchain whose back buffer it is (which holds one reference).
+    swapchain: ?usize = null,
+    /// Named by a list executed since the queue's last signal; then the fence and value of the signal after it.
+    touched: bool = false,
+    fence: ?usize = null,
+    inflight: u64 = 0,
+};
+var resources: [64]ResourceObj = @splat(.{});
+
+fn resourceIndex(r: [*c]dc.ID3D12Resource) usize {
+    return (@intFromPtr(of(ResourceObj, r)) - @intFromPtr(&resources)) / @sizeOf(ResourceObj);
+}
+
+/// The live resource `r` is, or null (a violation) when it was released.
+fn liveResource(r: [*c]dc.ID3D12Resource) ?usize {
+    const i = resourceIndex(r);
+    if (gpu.bad(!resources[i].used, @src())) return null;
+    return i;
+}
+
+/// Bytes per texel of the formats a back buffer can have.
+fn texelSize(f: dc.DXGI_FORMAT) u32 {
+    return if (f == dc.DXGI_FORMAT_R16G16B16A16_FLOAT) 8 else 4;
+}
+
+/// A texture of `width` by `height` texels of `f`, in memory of its own (poisoned), with one reference.
+fn newTexture(width: u32, height: u32, f: dc.DXGI_FORMAT) usize {
+    const i = take(&resources);
+    const r = &resources[i];
+    r.refs = 1;
+    r.format = f;
+    r.slot = freeSlot(&gpu.imgs);
+    r.mem = freeSlot(&gpu.mems);
+    const texel = texelSize(f);
+    gpu.mems[r.mem] = .{ .used = true, .data = std.heap.page_allocator.alloc(u8, @as(usize, width) * height * texel) catch @panic("fake_d3d12: out of memory") };
+    gpu.createImage(r.slot, .{ .texel = texel, .width = width, .height = height, .format = f, .swap = true });
+    gpu.bindImage(r.slot, r.mem, 0);
+    seen.live_resources += 1;
+    return i;
+}
+
+/// A slot of `slots` (one of `fake/gpu.zig`'s arrays) nothing uses.
+fn freeSlot(slots: anytype) usize {
+    for (slots, 0..) |s, i| if (!s.used) return i;
+    @panic("fake_d3d12: out of slots");
+}
+
+/// Drops one reference to resource `i`; the last frees it, which is a violation while a submission that uses it runs.
+fn unref(i: usize) c_ulong {
+    const r = &resources[i];
+    if (gpu.bad(!r.used, @src())) return 0;
+    r.refs -= 1;
+    if (r.refs != 0) return r.refs;
+    if (r.fence) |f| _ = gpu.bad(fences[f].completed < r.inflight and !gpu.dead, @src());
+    gpu.destroyImage(r.slot);
+    std.heap.page_allocator.free(gpu.mems[r.mem].data);
+    gpu.mems[r.mem] = .{};
+    r.used = false;
+    seen.live_resources -= 1;
+    return 0;
+}
+
+fn resourceAddRef(this: [*c]dc.ID3D12Resource) callconv(.c) c_ulong {
+    const r = &resources[resourceIndex(this)];
+    r.refs += 1;
+    return r.refs;
+}
+
+fn resourceRelease(this: [*c]dc.ID3D12Resource) callconv(.c) c_ulong {
+    return unref(resourceIndex(this));
+}
+
+const resource_vtbl: dc.ID3D12ResourceVtbl = .{ .AddRef = resourceAddRef, .Release = resourceRelease };
+
+/// The bytes of texture resource `i`, as the GPU would see them.
+pub fn textureBytes(i: usize) []u8 {
+    return gpu.imageContents(resources[i].slot).?;
+}
+
+// ---------------------------------------------------------------- descriptor heaps
+
+/// The distance between two descriptors of a heap.
+const descriptor_increment = 32;
+
+const Descriptor = struct { res: ?usize = null, format: dc.DXGI_FORMAT = 0 };
+
+const DescriptorHeapObj = struct {
+    com: dc.ID3D12DescriptorHeap = .{ .lpVtbl = @constCast(&descriptor_heap_vtbl) },
+    used: bool = false,
+    kind: dc.D3D12_DESCRIPTOR_HEAP_TYPE = 0,
+    descs: []Descriptor = &.{},
+};
+var descriptor_heaps: [8]DescriptorHeapObj = @splat(.{});
+
+fn createDescriptorHeap(_: [*c]dc.ID3D12Device, desc: [*c]const dc.D3D12_DESCRIPTOR_HEAP_DESC, riid: [*c]const dc.IID, out: [*c]?*anyopaque) callconv(.c) HRESULT {
+    _ = gpu.bad(!d3d.sameGuid(riid, &d3d.iid.ID3D12DescriptorHeap) or desc.*.NumDescriptors == 0, @src());
+    if (fails("CreateDescriptorHeap")) return d3d.E_OUTOFMEMORY;
+    // Render-target and depth-stencil heaps are never shader-visible.
+    _ = gpu.bad(desc.*.Type == dc.D3D12_DESCRIPTOR_HEAP_TYPE_RTV and desc.*.Flags != dc.D3D12_DESCRIPTOR_HEAP_FLAG_NONE, @src());
+    const i = take(&descriptor_heaps);
+    descriptor_heaps[i].kind = desc.*.Type;
+    descriptor_heaps[i].descs = std.heap.page_allocator.alloc(Descriptor, desc.*.NumDescriptors) catch @panic("fake_d3d12: out of memory");
+    @memset(descriptor_heaps[i].descs, .{});
+    seen.live_descriptor_heaps += 1;
+    out.* = &descriptor_heaps[i].com;
+    return d3d.S_OK;
+}
+
+fn descriptorHeapRelease(this: [*c]dc.ID3D12DescriptorHeap) callconv(.c) c_ulong {
+    const h = of(DescriptorHeapObj, this);
+    std.heap.page_allocator.free(h.descs);
+    h.descs = &.{};
+    return drop(h, &seen.live_descriptor_heaps);
+}
+
+fn heapStart(this: [*c]dc.ID3D12DescriptorHeap, ret: [*c]dc.D3D12_CPU_DESCRIPTOR_HANDLE) callconv(.c) [*c]dc.D3D12_CPU_DESCRIPTOR_HANDLE {
+    const i = (@intFromPtr(of(DescriptorHeapObj, this)) - @intFromPtr(&descriptor_heaps)) / @sizeOf(DescriptorHeapObj);
+    ret.* = .{ .ptr = (i + 1) << 32 };
+    return ret;
+}
+
+const descriptor_heap_vtbl: dc.ID3D12DescriptorHeapVtbl = .{ .Release = descriptorHeapRelease, .GetCPUDescriptorHandleForHeapStart = heapStart };
+
+fn descriptorIncrement(_: [*c]dc.ID3D12Device, _: dc.D3D12_DESCRIPTOR_HEAP_TYPE) callconv(.c) dc.UINT {
+    return descriptor_increment;
+}
+
+/// The descriptor a CPU handle names, or null (a violation) when it is in no live heap of `kind`.
+fn descriptorAt(handle: dc.D3D12_CPU_DESCRIPTOR_HANDLE, kind: dc.D3D12_DESCRIPTOR_HEAP_TYPE) ?*Descriptor {
+    const heap = (handle.ptr >> 32) -% 1;
+    const offset = handle.ptr & 0xffff_ffff;
+    if (gpu.bad(heap >= descriptor_heaps.len or offset % descriptor_increment != 0, @src())) return null;
+    const h = &descriptor_heaps[heap];
+    if (gpu.bad(!h.used or h.kind != kind or offset / descriptor_increment >= h.descs.len, @src())) return null;
+    return &h.descs[offset / descriptor_increment];
+}
+
+fn createRenderTargetView(_: [*c]dc.ID3D12Device, res: [*c]dc.ID3D12Resource, desc: [*c]const dc.D3D12_RENDER_TARGET_VIEW_DESC, handle: dc.D3D12_CPU_DESCRIPTOR_HANDLE) callconv(.c) void {
+    const d = descriptorAt(handle, dc.D3D12_DESCRIPTOR_HEAP_TYPE_RTV) orelse return;
+    const i = liveResource(res) orelse return;
+    var f = resources[i].format;
+    if (desc != null) {
+        _ = gpu.bad(desc.*.ViewDimension != dc.D3D12_RTV_DIMENSION_TEXTURE2D or desc.*.unnamed_0.Texture2D.MipSlice != 0, @src());
+        // A view may read the texels as their sRGB or linear sibling, nothing else.
+        _ = gpu.bad(linearOf(desc.*.Format) != linearOf(f), @src());
+        f = desc.*.Format;
+    }
+    d.* = .{ .res = i, .format = f };
+}
+
+/// The linear format of an sRGB one (and any other unchanged).
+fn linearOf(f: dc.DXGI_FORMAT) dc.DXGI_FORMAT {
+    return switch (f) {
+        dc.DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => dc.DXGI_FORMAT_R8G8B8A8_UNORM,
+        dc.DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => dc.DXGI_FORMAT_B8G8R8A8_UNORM,
+        else => f,
+    };
+}
+
+// ---------------------------------------------------------------- swapchains
+
+const SwapchainObj = struct {
+    com: dc.IDXGISwapChain3 = .{ .lpVtbl = @constCast(&swapchain_vtbl) },
+    used: bool = false,
+    refs: u32 = 0,
+    queue: usize = 0,
+    window: *Window = undefined,
+    desc: dc.DXGI_SWAP_CHAIN_DESC1 = .{},
+    buffers: [16]usize = undefined,
+    current: u32 = 0,
+    /// The frame latency, and the frames the waitable lets an acquire have now.
+    latency: u32 = 3,
+    frames: u32 = 3,
+    /// What the window shows: the texels of the last present.
+    screen: []u8 = &.{},
+};
+var swapchains: [4]SwapchainObj = @splat(.{});
+
+/// The formats a flip-model swapchain's buffers can have.
+fn flipFormat(f: dc.DXGI_FORMAT) bool {
+    return switch (f) {
+        dc.DXGI_FORMAT_B8G8R8A8_UNORM, dc.DXGI_FORMAT_R8G8B8A8_UNORM, dc.DXGI_FORMAT_R16G16B16A16_FLOAT, dc.DXGI_FORMAT_R10G10B10A2_UNORM => true,
+        else => false,
+    };
+}
+
+fn swapchainIndex(this: [*c]dc.IDXGISwapChain3) usize {
+    return (@intFromPtr(of(SwapchainObj, this)) - @intFromPtr(&swapchains)) / @sizeOf(SwapchainObj);
+}
+
+fn queueIndex(q: *QueueObj) usize {
+    return (@intFromPtr(q) - @intFromPtr(&queues)) / @sizeOf(QueueObj);
+}
+
+/// The back buffers of swapchain `i`, as its description says, in `PRESENT`.
+fn makeBuffers(i: usize) void {
+    const sc = &swapchains[i];
+    for (sc.buffers[0..sc.desc.BufferCount]) |*b| {
+        b.* = newTexture(sc.desc.Width, sc.desc.Height, sc.desc.Format);
+        resources[b.*].swapchain = i;
+    }
+    sc.current = 0;
+}
+
+/// Lets go of the back buffers of `sc`: their only reference must be the swapchain's.
+fn dropBuffers(sc: *SwapchainObj) void {
+    for (sc.buffers[0..sc.desc.BufferCount]) |b| {
+        _ = gpu.bad(resources[b].refs != 1, @src()); // a back-buffer reference outstanding
+        _ = unref(b);
+    }
+}
+
+/// Whether `desc` breaks a rule of flip-model swapchains.
+fn badSwapchainDesc(desc: *const dc.DXGI_SWAP_CHAIN_DESC1) bool {
+    const effect = desc.SwapEffect == dc.DXGI_SWAP_EFFECT_FLIP_DISCARD or desc.SwapEffect == dc.DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+    const tearing = desc.Flags & dc.DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING != 0;
+    return !effect or desc.BufferCount < 2 or desc.BufferCount > 16 or desc.SampleDesc.Count != 1 or !flipFormat(desc.Format) or
+        desc.BufferUsage & dc.DXGI_USAGE_RENDER_TARGET_OUTPUT == 0 or (tearing and !config.tearing);
+}
+
+fn createSwapChainForHwnd(_: [*c]dc.IDXGIFactory6, device: [*c]dc.IUnknown, h: dc.HWND, desc: [*c]const dc.DXGI_SWAP_CHAIN_DESC1, full: [*c]const dc.DXGI_SWAP_CHAIN_FULLSCREEN_DESC, output: [*c]dc.IDXGIOutput, out: [*c][*c]dc.IDXGISwapChain1) callconv(.c) HRESULT {
+    // A D3D12 swapchain is made on the queue that presents.
+    const q = of(QueueObj, @as([*c]dc.ID3D12CommandQueue, @ptrCast(device)));
+    if (gpu.bad(!q.used or full != null or output != null or badSwapchainDesc(desc), @src())) return d3d.E_INVALIDARG;
+    if (fails("CreateSwapChainForHwnd")) return d3d.E_OUTOFMEMORY;
+    const w = windowOf(h);
+    if (!w.alive) return d3d.E_INVALIDARG;
+    for (swapchains) |sc| if (sc.used and sc.window == w) return d3d.E_ACCESSDENIED; // one swapchain per window
+    const i = take(&swapchains);
+    const sc = &swapchains[i];
+    sc.refs = 1;
+    sc.queue = queueIndex(q);
+    sc.window = w;
+    sc.desc = desc.*;
+    if (sc.desc.Width == 0) sc.desc.Width = w.width;
+    if (sc.desc.Height == 0) sc.desc.Height = w.height;
+    seen.swapchain_desc = sc.desc;
+    seen.live_swapchains += 1;
+    makeBuffers(i);
+    out.* = @ptrCast(&sc.com);
+    return d3d.S_OK;
+}
+
+fn swapchainQueryInterface(this: [*c]dc.IDXGISwapChain3, riid: [*c]const dc.IID, out: [*c]?*anyopaque) callconv(.c) HRESULT {
+    if (!d3d.sameGuid(riid, &d3d.iid.IDXGISwapChain3)) return d3d.E_NOINTERFACE;
+    swapchains[swapchainIndex(this)].refs += 1;
+    out.* = this;
+    return d3d.S_OK;
+}
+
+fn swapchainRelease(this: [*c]dc.IDXGISwapChain3) callconv(.c) c_ulong {
+    const sc = &swapchains[swapchainIndex(this)];
+    if (gpu.bad(!sc.used, @src())) return 0;
+    sc.refs -= 1;
+    if (sc.refs != 0) return sc.refs;
+    dropBuffers(sc);
+    std.heap.page_allocator.free(sc.screen);
+    sc.screen = &.{};
+    sc.used = false;
+    seen.live_swapchains -= 1;
+    return 0;
+}
+
+fn getBuffer(this: [*c]dc.IDXGISwapChain3, index: dc.UINT, riid: [*c]const dc.IID, out: [*c]?*anyopaque) callconv(.c) HRESULT {
+    const sc = &swapchains[swapchainIndex(this)];
+    if (gpu.bad(index >= sc.desc.BufferCount or !d3d.sameGuid(riid, &d3d.iid.ID3D12Resource), @src())) return d3d.E_INVALIDARG;
+    if (fails("GetBuffer")) return d3d.E_FAIL;
+    const r = &resources[sc.buffers[index]];
+    r.refs += 1;
+    out.* = &r.com;
+    return d3d.S_OK;
+}
+
+fn resizeBuffers(this: [*c]dc.IDXGISwapChain3, count: dc.UINT, width: dc.UINT, height: dc.UINT, f: dc.DXGI_FORMAT, flags: dc.UINT) callconv(.c) HRESULT {
+    const sc = &swapchains[swapchainIndex(this)];
+    seen.resizes += 1;
+    seen.last_resize = .{ .count = count, .width = width, .height = height, .format = f };
+    // The flags a swapchain was made with stay (tearing and the waitable cannot be added or dropped).
+    if (gpu.bad(flags != sc.desc.Flags or (f != 0 and !flipFormat(f)) or count > 16 or (count != 0 and count < 2), @src())) return d3d.E_INVALIDARG;
+    // Nothing the GPU still runs may name a back buffer.
+    _ = gpu.bad(queues[sc.queue].pending != 0, @src());
+    if (fails("ResizeBuffers")) return d3d.E_OUTOFMEMORY;
+    dropBuffers(sc);
+    if (count != 0) sc.desc.BufferCount = count;
+    sc.desc.Width = if (width != 0) width else sc.window.width;
+    sc.desc.Height = if (height != 0) height else sc.window.height;
+    if (f != 0) sc.desc.Format = f;
+    makeBuffers(swapchainIndex(this));
+    return d3d.S_OK;
+}
+
+fn currentBackBuffer(this: [*c]dc.IDXGISwapChain3) callconv(.c) dc.UINT {
+    return swapchains[swapchainIndex(this)].current;
+}
+
+fn setMaximumFrameLatency(this: [*c]dc.IDXGISwapChain3, latency: dc.UINT) callconv(.c) HRESULT {
+    const sc = &swapchains[swapchainIndex(this)];
+    if (gpu.bad(latency == 0 or latency > 16 or sc.desc.Flags & dc.DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT == 0, @src())) return d3d.E_INVALIDARG;
+    sc.latency = latency;
+    sc.frames = @min(sc.frames, latency);
+    seen.max_latency = latency;
+    return d3d.S_OK;
+}
+
+fn latencyWaitable(this: [*c]dc.IDXGISwapChain3) callconv(.c) dc.HANDLE {
+    const i = swapchainIndex(this);
+    if (gpu.bad(swapchains[i].desc.Flags & dc.DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT == 0, @src())) return null;
+    const e = take(&event_objs);
+    event_objs[e].swapchain = i;
+    seen.live_events += 1;
+    return &event_objs[e];
+}
+
+fn present(this: [*c]dc.IDXGISwapChain3, sync_interval: dc.UINT, flags: dc.UINT) callconv(.c) HRESULT {
+    const sc = &swapchains[swapchainIndex(this)];
+    if (removedDevice(queues[sc.queue].device)) return d3d.DXGI_ERROR_DEVICE_REMOVED;
+    const tearing = flags & dc.DXGI_PRESENT_ALLOW_TEARING != 0;
+    _ = gpu.bad(sync_interval > 4 or (tearing and (sync_interval != 0 or sc.desc.Flags & dc.DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING == 0)), @src());
+    const back = &resources[sc.buffers[sc.current]];
+    _ = gpu.bad(back.state != dc.D3D12_RESOURCE_STATE_PRESENT, @src());
+    seen.presents += 1;
+    seen.last_sync_interval = sync_interval;
+    seen.last_present_flags = flags;
+    // The window shows the buffer; flip-discard leaves the buffer undefined for its next frame.
+    const bytes = textureBytes(sc.buffers[sc.current]);
+    if (sc.screen.len != bytes.len) {
+        std.heap.page_allocator.free(sc.screen);
+        sc.screen = std.heap.page_allocator.alloc(u8, bytes.len) catch @panic("fake_d3d12: out of memory");
+    }
+    @memcpy(sc.screen, bytes);
+    @memset(bytes, gpu.poison_byte);
+    sc.current = (sc.current + 1) % sc.desc.BufferCount;
+    if (config.present_frees) sc.frames = @min(sc.latency, sc.frames + 1);
+    return config.present_result;
+}
+
+const swapchain_vtbl: dc.IDXGISwapChain3Vtbl = .{
+    .QueryInterface = swapchainQueryInterface,
+    .Release = swapchainRelease,
+    .Present = present,
+    .GetBuffer = getBuffer,
+    .ResizeBuffers = resizeBuffers,
+    .GetCurrentBackBufferIndex = currentBackBuffer,
+    .SetMaximumFrameLatency = setMaximumFrameLatency,
+    .GetFrameLatencyWaitableObject = latencyWaitable,
+};
+
+/// What the window `w` shows: the texels of its swapchain's last present, or null when it has no swapchain or nothing was
+/// presented.
+pub fn screenOf(w: *const Window) ?[]const u8 {
+    for (&swapchains) |*sc| if (sc.used and sc.window == w and sc.screen.len != 0) return sc.screen;
+    return null;
+}
+
+/// The back buffers of the swapchain on `w` (their resource slots), for tests to read.
+pub fn backBuffers(w: *const Window) []const usize {
+    for (&swapchains) |*sc| if (sc.used and sc.window == w) return sc.buffers[0..sc.desc.BufferCount];
+    return &.{};
+}
+
+/// Lets the swapchain on `w` have `n` more frames from its waitable (a frame the window finished showing).
+pub fn freeFrames(w: *const Window, n: u32) void {
+    for (&swapchains) |*sc| if (sc.used and sc.window == w) {
+        sc.frames = @min(sc.latency, sc.frames + n);
+    };
+}
+
+// ---------------------------------------------------------------- recording and executing
+
+/// The list `this` is, which must be recording.
+fn recording(this: [*c]dc.ID3D12GraphicsCommandList) ?*ListObj {
+    const l = of(ListObj, this);
+    if (gpu.bad(!l.open, @src())) return null;
+    return l;
+}
+
+fn record(l: *ListObj, cmd: Cmd) void {
+    l.cmds.append(std.heap.page_allocator, cmd) catch @panic("fake_d3d12: out of memory");
+}
+
+fn resourceBarrier(this: [*c]dc.ID3D12GraphicsCommandList, count: dc.UINT, barriers: [*c]const dc.D3D12_RESOURCE_BARRIER) callconv(.c) void {
+    const l = recording(this) orelse return;
+    _ = gpu.bad(count == 0, @src());
+    for (barriers[0..count]) |b| {
+        _ = gpu.bad(b.Flags != dc.D3D12_RESOURCE_BARRIER_FLAG_NONE, @src());
+        switch (b.Type) {
+            dc.D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => {
+                const tr = b.unnamed_0.Transition;
+                const i = liveResource(tr.pResource) orelse continue;
+                record(l, .{ .transition = .{ .res = i, .sub = tr.Subresource, .before = tr.StateBefore, .after = tr.StateAfter } });
+            },
+            dc.D3D12_RESOURCE_BARRIER_TYPE_UAV => {
+                const r = b.unnamed_0.UAV.pResource;
+                record(l, .{ .uav = if (r == null) null else liveResource(r) orelse continue });
+            },
+            else => gpu.violate(@src()),
+        }
+    }
+}
+
+fn clearRenderTargetView(this: [*c]dc.ID3D12GraphicsCommandList, rtv: dc.D3D12_CPU_DESCRIPTOR_HANDLE, color: [*c]const dc.FLOAT, rect_count: dc.UINT, rects: [*c]const dc.D3D12_RECT) callconv(.c) void {
+    const l = recording(this) orelse return;
+    _ = gpu.bad(rect_count != 0 or rects != null, @src());
+    const d = descriptorAt(rtv, dc.D3D12_DESCRIPTOR_HEAP_TYPE_RTV) orelse return;
+    const i = d.res orelse return gpu.violate(@src());
+    if (gpu.bad(!resources[i].used, @src())) return;
+    record(l, .{ .clear = .{ .res = i, .format = d.format, .color = color[0..4].* } });
+}
+
+fn setRenderTargets(this: [*c]dc.ID3D12GraphicsCommandList, count: dc.UINT, handles: [*c]const dc.D3D12_CPU_DESCRIPTOR_HANDLE, single: dc.WINBOOL, depth: [*c]const dc.D3D12_CPU_DESCRIPTOR_HANDLE) callconv(.c) void {
+    const l = recording(this) orelse return;
+    _ = gpu.bad(count > 8 or single != 0 or depth != null, @src());
+    var cmd: Cmd = .{ .targets = .{ .count = count, .res = undefined } };
+    for (handles[0..count], cmd.targets.res[0..count]) |h, *r| {
+        const d = descriptorAt(h, dc.D3D12_DESCRIPTOR_HEAP_TYPE_RTV) orelse return;
+        r.* = d.res orelse return gpu.violate(@src());
+    }
+    record(l, cmd);
+}
+
+fn discardResource(this: [*c]dc.ID3D12GraphicsCommandList, res: [*c]dc.ID3D12Resource, region: [*c]const dc.D3D12_DISCARD_REGION) callconv(.c) void {
+    const l = recording(this) orelse return;
+    _ = gpu.bad(region != null, @src());
+    record(l, .{ .discard = liveResource(res) orelse return });
+}
+
+fn setViewports(this: [*c]dc.ID3D12GraphicsCommandList, count: dc.UINT, v: [*c]const dc.D3D12_VIEWPORT) callconv(.c) void {
+    const l = recording(this) orelse return;
+    if (gpu.bad(count != 1, @src())) return;
+    record(l, .{ .viewport = .{ .x = v.*.TopLeftX, .y = v.*.TopLeftY, .width = v.*.Width, .height = v.*.Height, .min_depth = v.*.MinDepth, .max_depth = v.*.MaxDepth } });
+}
+
+fn setScissorRects(this: [*c]dc.ID3D12GraphicsCommandList, count: dc.UINT, r: [*c]const dc.D3D12_RECT) callconv(.c) void {
+    const l = recording(this) orelse return;
+    if (gpu.bad(count != 1 or r.*.right < r.*.left or r.*.bottom < r.*.top, @src())) return;
+    record(l, .{ .scissor = .{ .x = @intCast(r.*.left), .y = @intCast(r.*.top), .width = @intCast(r.*.right - r.*.left), .height = @intCast(r.*.bottom - r.*.top) } });
+}
+
+fn setStencilRef(this: [*c]dc.ID3D12GraphicsCommandList, reference: dc.UINT) callconv(.c) void {
+    const l = recording(this) orelse return;
+    record(l, .{ .stencil_ref = reference });
+}
+
+/// The states a resource can hold only alone.
+const write_states: u32 = dc.D3D12_RESOURCE_STATE_RENDER_TARGET | dc.D3D12_RESOURCE_STATE_UNORDERED_ACCESS | dc.D3D12_RESOURCE_STATE_DEPTH_WRITE | dc.D3D12_RESOURCE_STATE_COPY_DEST;
+
+/// Executes one recorded command on the software GPU, checking the states it needs.
+fn run(cmd: Cmd) void {
+    switch (cmd) {
+        .transition => |tr| {
+            const r = &resources[tr.res];
+            r.touched = true;
+            seen.transitions += 1;
+            // Whole resources only (subresource transitions arrive with textures, B4); the state before must be the one it is in,
+            // a write state is held alone, and a transition changes something.
+            _ = gpu.bad(tr.sub != dc.D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES or tr.before != r.state or tr.before == tr.after, @src());
+            _ = gpu.bad(tr.after & write_states != 0 and @popCount(tr.after) != 1, @src());
+            r.state = tr.after;
+        },
+        .uav => |res| {
+            seen.uav_barriers += 1;
+            if (res) |i| _ = gpu.bad(resources[i].state != dc.D3D12_RESOURCE_STATE_UNORDERED_ACCESS, @src());
+        },
+        .clear => |cl| {
+            const r = &resources[cl.res];
+            r.touched = true;
+            if (gpu.bad(r.state != dc.D3D12_RESOURCE_STATE_RENDER_TARGET, @src())) return;
+            var texel: [8]u8 = undefined;
+            const n = encodeColor(cl.format, cl.color, &texel);
+            gpu.fillSubresource(r.slot, 0, 0, null, texel[0..n]);
+            seen.clears += 1;
+            seen.last_clear = cl.color;
+            gpu.log.clears += 1;
+        },
+        .targets => |tg| {
+            seen.target_sets += 1;
+            seen.render_targets = tg.count;
+            for (tg.res[0..tg.count]) |i| resources[i].touched = true;
+        },
+        .discard => |i| {
+            const r = &resources[i];
+            r.touched = true;
+            if (gpu.bad(r.state != dc.D3D12_RESOURCE_STATE_RENDER_TARGET, @src())) return;
+            @memset(textureBytes(i), gpu.discard_byte);
+            seen.discards += 1;
+            gpu.log.discards += 1;
+        },
+        .viewport => |v| seen.viewport = v,
+        .scissor => |s| seen.scissor = s,
+        .stencil_ref => |v| seen.stencil_ref = v,
+    }
+}
+
+/// What D3D12 does once an `ExecuteCommandLists` finishes: buffers go back to `COMMON` (there are none before B3).
+fn decay() void {}
+
+/// The texel `color` is in format `f`, written to `out`; returns its size.
+fn encodeColor(f: dc.DXGI_FORMAT, color: [4]f32, out: *[8]u8) usize {
+    switch (f) {
+        dc.DXGI_FORMAT_R16G16B16A16_FLOAT => {
+            for (0..4) |k| std.mem.writeInt(u16, out[k * 2 ..][0..2], @bitCast(@as(f16, @floatCast(color[k]))), .little);
+            return 8;
+        },
+        dc.DXGI_FORMAT_R10G10B10A2_UNORM => {
+            const v = unorm(color[0], 1023) | unorm(color[1], 1023) << 10 | unorm(color[2], 1023) << 20 | unorm(color[3], 3) << 30;
+            std.mem.writeInt(u32, out[0..4], v, .little);
+            return 4;
+        },
+        else => {
+            const srgb = f == dc.DXGI_FORMAT_R8G8B8A8_UNORM_SRGB or f == dc.DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+            const bgra = linearOf(f) == dc.DXGI_FORMAT_B8G8R8A8_UNORM;
+            for (0..4) |k| {
+                const v = if (srgb and k < 3) srgbEncode(color[k]) else color[k];
+                const at = if (bgra and k < 3) 2 - k else k;
+                out[at] = @intCast(unorm(v, 255));
+            }
+            return 4;
+        },
+    }
+}
+
+fn unorm(v: f32, max: u32) u32 {
+    const clamped = std.math.clamp(v, 0, 1);
+    return @intFromFloat(@round(clamped * @as(f32, @floatFromInt(max))));
+}
+
+fn srgbEncode(v: f32) f32 {
+    const x = std.math.clamp(v, 0, 1);
+    return if (x <= 0.0031308) x * 12.92 else 1.055 * std.math.pow(f32, x, 1.0 / 2.4) - 0.055;
+}
 
 // ---------------------------------------------------------------- events
 
@@ -664,6 +1326,8 @@ const EventObj = struct {
     /// The fence and value it was set to complete on, if any.
     fence: ?usize = null,
     value: u64 = 0,
+    /// The swapchain whose frame-latency waitable it is: signalled while the swapchain has a frame to give.
+    swapchain: ?usize = null,
 };
 var event_objs: [32]EventObj = @splat(.{});
 
@@ -692,6 +1356,12 @@ fn waitEvent(handle: dc.HANDLE, ms: u32) callconv(.c) u32 {
     seen.last_wait_value = e.value;
     seen.last_wait_ms = ms;
     if (config.on_wait) |f| f();
+    if (e.swapchain) |i| {
+        const sc = &swapchains[i];
+        if (sc.frames == 0) return d3d.WAIT_TIMEOUT;
+        sc.frames -= 1;
+        return d3d.WAIT_OBJECT_0;
+    }
     // Waiting with no timeout, the CPU lets the GPU run as far as the signal it waits for.
     if (ms == d3d.infinite and !signalled(e)) if (e.fence) |f| reach(f, e.value);
     if (!signalled(e)) return d3d.WAIT_TIMEOUT;
@@ -723,6 +1393,7 @@ const entry: d3d.Entry = .{
     .createEvent = createEvent,
     .waitEvent = waitEvent,
     .closeEvent = closeEvent,
+    .getClientRect = getClientRect,
 };
 
 /// The fake as the D3D12 backend's source, and no other backend's.
@@ -737,6 +1408,9 @@ pub fn entryPoints() *const d3d.Entry {
 
 /// Starts a test with `c`, forgetting every object and what was seen.
 pub fn reset(c: Config) void {
+    for (&lists) |*l| l.cmds.deinit(std.heap.page_allocator);
+    for (&descriptor_heaps) |*h| std.heap.page_allocator.free(h.descs);
+    for (&swapchains) |*sc| std.heap.page_allocator.free(sc.screen);
     config = c;
     seen = .{};
     gpu.reset();
@@ -750,6 +1424,9 @@ pub fn reset(c: Config) void {
     allocators = @splat(.{});
     lists = @splat(.{});
     event_objs = @splat(.{});
+    resources = @splat(.{});
+    descriptor_heaps = @splat(.{});
+    swapchains = @splat(.{});
 }
 
 /// Sets every serial fence (a device's first) to read `value`, as the GPU would after finishing it; the signals up to it are
@@ -784,7 +1461,7 @@ pub fn addMessage(severity: dc.D3D12_MESSAGE_SEVERITY, text: []const u8) void {
 /// Whether nothing the fake made is alive and nothing broke a rule.
 pub fn expectNothingLive() !void {
     const t = std.testing;
-    inline for (.{ "live_factories", "live_adapters", "live_devices", "live_queues", "live_fences", "live_allocators", "live_lists", "live_info_queues", "live_events" }) |f| {
+    inline for (.{ "live_factories", "live_adapters", "live_devices", "live_queues", "live_fences", "live_allocators", "live_lists", "live_info_queues", "live_events", "live_swapchains", "live_resources", "live_descriptor_heaps" }) |f| {
         t.expectEqual(@as(i32, 0), @field(seen, f)) catch |e| {
             std.debug.print("fake_d3d12: {s} = {d}\n", .{ f, @field(seen, f) });
             return e;

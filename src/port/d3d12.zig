@@ -28,6 +28,8 @@ pub const E_NOINTERFACE = hr(0x80004002);
 pub const E_FAIL = hr(0x80004005);
 pub const E_OUTOFMEMORY = hr(0x8007000E);
 pub const E_INVALIDARG = hr(0x80070057);
+pub const E_ACCESSDENIED = hr(0x80070005);
+pub const DXGI_STATUS_OCCLUDED: HRESULT = 0x087A0001;
 pub const DXGI_ERROR_NOT_FOUND = hr(0x887A0002);
 pub const DXGI_ERROR_UNSUPPORTED = hr(0x887A0004);
 pub const DXGI_ERROR_DEVICE_REMOVED = hr(0x887A0005);
@@ -96,6 +98,8 @@ const FaultOp = struct { name: []const u8, op: fault.DriverOp, result: HRESULT }
 const fault_ops = [_]FaultOp{
     // The submission is not made; the device is removed, as the `Signal` after it would say.
     .{ .name = "ExecuteCommandLists", .op = .queue_submit, .result = DXGI_ERROR_DEVICE_REMOVED },
+    // A swapchain the system has no memory for.
+    .{ .name = "CreateSwapChainForHwnd", .op = .create_object, .result = E_OUTOFMEMORY },
 };
 
 /// The fault entry of method `name`, or null.
@@ -118,6 +122,9 @@ pub const iid = struct {
     pub const ID3D12GraphicsCommandList = guid(0x5b160d0f, 0xac1b, 0x4185, .{ 0x8b, 0xa8, 0xb3, 0xae, 0x42, 0xa5, 0xa4, 0x55 });
     pub const ID3D12Debug = guid(0x344488b7, 0x6846, 0x474b, .{ 0xb9, 0x89, 0xf0, 0x27, 0x44, 0x82, 0x45, 0xe0 });
     pub const ID3D12InfoQueue = guid(0x0742a90b, 0xc387, 0x483f, .{ 0xb9, 0x46, 0x30, 0xa7, 0xe4, 0xe6, 0x14, 0x58 });
+    pub const IDXGISwapChain3 = guid(0x94d99bdb, 0xf1f8, 0x4ab0, .{ 0xb2, 0x36, 0x7d, 0xa0, 0x17, 0x0e, 0xda, 0xb1 });
+    pub const ID3D12DescriptorHeap = guid(0x8efb471d, 0x616c, 0x4f49, .{ 0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51 });
+    pub const ID3D12Resource = guid(0x696442be, 0xa72e, 0x4059, .{ 0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad });
 };
 
 fn guid(d1: u32, d2: u16, d3: u16, d4: [8]u8) c.GUID {
@@ -146,6 +153,8 @@ pub const Entry = struct {
     waitEvent: *const fn (event: c.HANDLE, ms: u32) callconv(.c) u32,
     /// `CloseHandle(event)`.
     closeEvent: *const fn (event: c.HANDLE) callconv(.c) void,
+    /// `GetClientRect(hwnd, rect)` (user32): nonzero on success.
+    getClientRect: *const fn (hwnd: c.HWND, rect: *c.RECT) callconv(.c) c_int,
 };
 
 /// Whether this is a Windows build, the only one whose `acquireSystem` can succeed.
@@ -166,6 +175,7 @@ const win = struct {
     extern "kernel32" fn CreateEventW(attributes: ?*anyopaque, manual_reset: c_int, initial_state: c_int, name: ?[*:0]const u16) callconv(.winapi) ?*anyopaque;
     extern "kernel32" fn WaitForSingleObject(handle: ?*anyopaque, ms: u32) callconv(.winapi) u32;
     extern "kernel32" fn CloseHandle(handle: ?*anyopaque) callconv(.winapi) c_int;
+    extern "user32" fn GetClientRect(hwnd: c.HWND, rect: *c.RECT) callconv(.winapi) c_int;
 
     fn createEvent() callconv(.c) c.HANDLE {
         return CreateEventW(null, 0, 0, null);
@@ -177,6 +187,10 @@ const win = struct {
 
     fn closeEvent(event: c.HANDLE) callconv(.c) void {
         _ = CloseHandle(event);
+    }
+
+    fn getClientRect(hwnd: c.HWND, rect: *c.RECT) callconv(.c) c_int {
+        return GetClientRect(hwnd, rect);
     }
 };
 
@@ -232,6 +246,7 @@ fn openSystem() LoadError!void {
         .createEvent = win.createEvent,
         .waitEvent = win.waitEvent,
         .closeEvent = win.closeEvent,
+        .getClientRect = win.getClientRect,
     };
 }
 
@@ -254,6 +269,13 @@ pub fn systemRefs() u32 {
     system.mutex.lock();
     defer system.mutex.unlock();
     return system.refs;
+}
+
+/// `window` (a `webgpu.h` HWND) as the headers' `HWND`. A window handle is not a pointer to anything and need not be aligned as
+/// the headers' `struct HWND__` is, so it is reinterpreted rather than cast (a cast checks the alignment).
+pub fn hwndOf(window: ?*anyopaque) c.HWND {
+    const bits = window;
+    return @as(*const c.HWND, @ptrCast(&bits)).*;
 }
 
 /// Milliseconds for a wait of `timeout_ns`, rounded up so that a wait is never shorter than asked; `maxInt(u64)` waits forever.
@@ -342,6 +364,12 @@ test "an armed queue_submit fault fails ExecuteCommandLists without making it, o
     try t.expectEqual(@as(u32, 1), Probe.calls);
     try call(&obj, "ExecuteCommandLists", .{@as(c.UINT, 1)});
     try t.expectEqual(@as(u32, 2), Probe.calls);
+}
+
+test "a window handle that is not aligned as a pointer to a struct becomes an HWND as it is" {
+    const odd: ?*anyopaque = @ptrFromInt(0x10_0042);
+    try t.expectEqual(@as(usize, 0x10_0042), @intFromPtr(hwndOf(odd)));
+    try t.expect(hwndOf(null) == null);
 }
 
 test "GUIDs compare by value" {

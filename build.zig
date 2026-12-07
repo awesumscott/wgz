@@ -172,17 +172,27 @@ pub fn build(b: *std.Build) !void {
         port_unit_windows.dependOn(&run_port_unit_win.step);
         test_windows.dependOn(port_unit_windows);
 
-        // Interactive Win32 demo: `zig build demo-win32 -- [seconds] [--inject]`.
+        // Interactive Win32 demo: `zig build demo-win32 -- [seconds] [--inject] [--d3d12] [--warp]`. Dev-only `-Ddemo-d3d12` builds it
+        // on the port with its D3D12 backend beside Vulkan (dependents build Vulkan alone until X4's `-Dgpu-backends`), asks for a
+        // D3D12 adapter, and turns the debug layer on.
+        const demo_d3d12 = b.option(bool, "demo-d3d12", "demo-win32 on the port's D3D12 backend, debug layer on (dev only; add -- --warp for WARP)") orelse false;
+        const demo_wm = if (demo_d3d12) try createWgzWith(b, win_target, optimize, ndk, .port, validation, shader_choice, true) else wm;
         const demo = b.addExecutable(.{
             .name = "wgz_demo_win32",
             .root_module = b.createModule(.{
                 .root_source_file = b.path("src/demo_win32.zig"),
                 .target = win_target,
                 .optimize = optimize,
-                .imports = &.{.{ .name = "wgz", .module = wm }},
+                .imports = &.{.{ .name = "wgz", .module = demo_wm }},
             }),
         });
         const run_demo = b.addRunArtifact(demo);
+        if (demo_d3d12) {
+            run_demo.addArg("--d3d12");
+            run_demo.setEnvironmentVariable("WGZ_D3D12_DEBUG", "1");
+            const demo_wslenv = b.graph.environ_map.get("WSLENV");
+            run_demo.setEnvironmentVariable("WSLENV", if (demo_wslenv) |w| b.fmt("{s}:WGZ_D3D12_DEBUG", .{w}) else "WGZ_D3D12_DEBUG");
+        }
         run_demo.addPassthruArgs();
         b.step("demo-win32", "Run the Win32 window demo (x86_64-windows via WSL interop)").dependOn(&run_demo.step);
     }
@@ -998,6 +1008,12 @@ fn noWgpuNative(b: *std.Build, t: std.Target) []const u8 {
 /// `impl` picks the native webgpu.h implementation (null: the target's default, see `GpuImpl.default`; ignored for wasm); `validation` is `-Dport-validation` (`Options`).
 /// Fails with `error.LazyDependencyNeeded` until the build system has fetched the lazy packages (wgpu-native, or the header packages).
 pub fn createWgz(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, ndk: []const u8, impl: ?GpuImpl, validation: ?bool, shader_choice: ShaderFormatChoice) !*std.Build.Module {
+    return createWgzWith(b, target, optimize, ndk, impl, validation, shader_choice, false);
+}
+
+/// `createWgz`, with the port's D3D12 backend compiled in beside Vulkan when `d3d12` (a port build for Windows; until X4's
+/// `-Dgpu-backends` only `-Ddemo-d3d12` asks for it).
+fn createWgzWith(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, ndk: []const u8, impl: ?GpuImpl, validation: ?bool, shader_choice: ShaderFormatChoice, d3d12: bool) !*std.Build.Module {
     const t = target.result;
     const is_wasm = t.cpu.arch == .wasm32;
     const resolved: Impl = .resolve(impl, t);
@@ -1054,6 +1070,7 @@ pub fn createWgz(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.
             .fault = fault_mod,
             .options = options_mod,
             .abi = abi_mod,
+            .d3d12_c = if (d3d12) try translateD3d12(b, target, optimize) else null,
         }));
         if (t.abi.isAndroid()) {
             // dlopen for libvulkan, logcat, ANativeWindow (`android.zig`); the NDK's per-API stubs by path (Zig's library search ignores
