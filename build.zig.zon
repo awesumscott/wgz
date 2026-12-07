@@ -54,6 +54,12 @@
             .url = "https://github.com/KhronosGroup/SPIRV-Tools/archive/refs/tags/v2026.4.tar.gz",
             .hash = "N-V-__8AAJchlwH1qcBdsMbVmaIHJzBaNoJi0UqKXq1Ah8A3",
         },
+        // DXC's validator for the DXIL emitter's tests (`zig build dxil-val`, x86_64 Linux hosts only); consumers never fetch it.
+        .dxc_linux_x86_64 = .{
+            .lazy = true,
+            .url = "https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.10.2611/linux_dxc_2026_11_25.x86_x64.tar.gz",
+            .hash = "N-V-__8AAGsuKQIdUP8QIZ_jKXfPovlTfyihPA-d30ts98q3",
+        },
     },
     .fingerprint = 0x3493c2852520fa47,
     .minimum_zig_version = "0.17.1",

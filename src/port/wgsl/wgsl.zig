@@ -45,6 +45,8 @@ pub const ir_interp = @import("ir_interp.zig");
 pub const ir_verify = @import("ir_verify.zig");
 /// The SPIR-V emitter.
 pub const spirv = @import("spirv/spirv.zig");
+/// The DXIL emitter's bitstream, container and validator hash.
+pub const dxil = @import("dxil/dxil.zig");
 /// Conformance case headers and their check.
 pub const case = @import("case.zig");
 /// A source file: path and text.
