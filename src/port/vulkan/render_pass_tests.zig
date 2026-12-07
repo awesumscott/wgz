@@ -22,7 +22,7 @@ const Rig = bt.Rig;
 fn initFallback(rig: *Rig, cfg: fake.Config) !void {
     dt.usePath(true);
     try rig.init(cfg);
-    try t.expect(rig.device.hal.vulkan.takes(.render_passes));
+    try t.expect(rig.device.hal.vulkan.fallback);
 }
 
 /// Records an empty pass over `view` that loads it with `load` and stores it.

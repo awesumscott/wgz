@@ -199,45 +199,7 @@ pub fn accepts(d: *const Description) bool {
     return refusal(d) == null and adapter_mod.shortfall(&limitsFor(d)) == null;
 }
 
-/// The pieces of the Vulkan 1.1 path (`docs/design/android.md`, "Vulkan 1.1 path"), which a device below Vulkan 1.3 takes: each is
-/// true once it is built.
-pub const Fallback = struct {
-    /// `VkRenderPass` and `VkFramebuffer` objects in place of dynamic rendering (G2).
-    render_passes: bool = false,
-    /// A fence per submission in place of the timeline semaphore (G3).
-    fences: bool = false,
-    /// `vkCmdPipelineBarrier` and `vkQueueSubmit` in place of `synchronization2` (G4).
-    sync1: bool = false,
-    /// Shaders without `shaderDemoteToHelperInvocation`, `shaderZeroInitializeWorkgroupMemory` and `robustImageAccess` (G5).
-    shaders: bool = false,
-    /// Uniform buffers laid out without `uniformBufferStandardLayout`, which Vulkan 1.1 does not have (a `mat2x2<f32>` column is
-    /// 8 bytes apart in WGSL, 16 in Vulkan's extended layout) (G5b).
-    uniform_layout: bool = false,
-
-    /// Every piece built.
-    pub const complete: Fallback = .{ .render_passes = true, .fences = true, .sync1 = true, .shaders = true, .uniform_layout = true };
-
-    /// Why a device below 1.3 is refused while the path is not `complete`, naming what it lacks; null once it is.
-    pub fn lacking(comptime self: Fallback) ?[]const u8 {
-        const names = .{
-            .{ "render_passes", "render pass objects" },
-            .{ "fences", "fences" },
-            .{ "sync1", "the first synchronization API" },
-            .{ "shaders", "shaders without demote or zeroed workgroup memory" },
-            .{ "uniform_layout", "uniform buffers in the extended layout" },
-        };
-        comptime var text: []const u8 = "";
-        inline for (names) |n| {
-            if (!@field(self, n[0])) text = text ++ (if (text.len == 0) "" else ", ") ++ n[1];
-        }
-        return if (text.len == 0) null else "it is below Vulkan 1.3 and the port's 1.1 path lacks " ++ text;
-    }
-};
-
-/// What of the Vulkan 1.1 path is built.
-pub const fallback_built: Fallback = .complete;
-
-/// Whether `d` takes the Vulkan 1.1 path: it is below 1.3.
+/// Whether `d` takes the Vulkan 1.1 path (`docs/design/android.md`, "Vulkan 1.1 path"): it is below 1.3.
 pub fn takesFallback(d: *const Description) bool {
     return d.api_version < vk.required_version;
 }
@@ -255,17 +217,17 @@ pub fn androidFloor(api: u32, vendor: u32) ?[]const u8 {
 }
 
 /// Why the port cannot run on `d`, its limits aside, or null: Vulkan 1.1 or later, a graphics and compute queue family, the
-/// Android floor (`androidFloor`), the features wgz's pipelines need, and below Vulkan 1.3 a complete 1.1 path (`fallback_built`) and
-/// a build that carries the shaders it takes (`abi.spirv_1_1`).
+/// Android floor (`androidFloor`), the features wgz's pipelines need, and below Vulkan 1.3 a build that carries the shaders the 1.1
+/// path takes (`abi.spirv_1_1`).
 pub fn refusal(d: *const Description) ?[]const u8 {
-    return refusalWith(d, fallback_built, abi.spirv_1_1);
+    return refusalWith(d, abi.spirv_1_1);
 }
 
 /// Why a device below Vulkan 1.3 is refused by a build without the SPIR-V the 1.1 path takes (`abi.spirv_1_1`).
 pub const no_spirv_1_1 = "it is below Vulkan 1.3 and this build carries no shaders for Vulkan 1.1 (Android builds do)";
 
-/// `refusal` with `built` as what of the 1.1 path is built, and `spirv_1_1` as whether the build carries its shaders.
-pub fn refusalWith(d: *const Description, comptime built: Fallback, spirv_1_1: bool) ?[]const u8 {
+/// `refusal` with `spirv_1_1` as whether the build carries the 1.1 path's shaders.
+pub fn refusalWith(d: *const Description, spirv_1_1: bool) ?[]const u8 {
     if (d.api_version < vk.min_version) return "it is Vulkan 1.0; the port needs 1.1";
     if (d.queue_family == null) return "it has no queue family with graphics and compute";
     if (d.android_api) |api| if (androidFloor(api, d.vendor_id)) |why| return why;
@@ -277,7 +239,7 @@ pub fn refusalWith(d: *const Description, comptime built: Fallback, spirv_1_1: b
         .{ "robust_buffer_access", "robustBufferAccess" },
     };
     inline for (required) |f| if (!@field(d.features, f[0])) return "it lacks " ++ f[1];
-    if (takesFallback(d)) return (comptime built.lacking()) orelse if (spirv_1_1) null else no_spirv_1_1;
+    if (takesFallback(d)) return if (spirv_1_1) null else no_spirv_1_1;
     if (!d.features.uniform_buffer_standard_layout) return "it lacks uniformBufferStandardLayout";
     return null;
 }
@@ -493,46 +455,30 @@ fn vulkan11Desc() Description {
 
 test "a Vulkan 1.1 device with the 1.0 features is one the 1.1 path runs on, and a 1.0 device is refused" {
     var d = vulkan11Desc();
-    try testing.expect(refusalWith(&d, .complete, true) == null);
+    try testing.expect(refusalWith(&d, true) == null);
     d.api_version = vk.makeVersion(1, 2, 0); // a 1.2 device takes the 1.1 path too
-    try testing.expect(refusalWith(&d, .complete, true) == null);
+    try testing.expect(refusalWith(&d, true) == null);
     try testing.expect(takesFallback(&d));
     d.api_version = vk.makeVersion(1, 3, 0);
     try testing.expect(!takesFallback(&d));
     d.api_version = vk.makeVersion(1, 0, 61);
-    try testing.expectEqualStrings("it is Vulkan 1.0; the port needs 1.1", refusalWith(&d, .complete, true).?);
+    try testing.expectEqualStrings("it is Vulkan 1.0; the port needs 1.1", refusalWith(&d, true).?);
     d = vulkan11Desc();
     d.features.full_draw_index_uint32 = false;
-    try testing.expectEqualStrings("it lacks fullDrawIndexUint32", refusalWith(&d, .complete, true).?);
+    try testing.expectEqualStrings("it lacks fullDrawIndexUint32", refusalWith(&d, true).?);
 }
 
 test "a build without the 1.1 path's shaders refuses a device below 1.3, and takes a 1.3 device all the same" {
     var d = vulkan11Desc();
-    try testing.expectEqualStrings(no_spirv_1_1, refusalWith(&d, .complete, false).?);
+    try testing.expectEqualStrings(no_spirv_1_1, refusalWith(&d, false).?);
     d.api_version = vk.makeVersion(1, 3, 0);
     d.features.uniform_buffer_standard_layout = true;
-    try testing.expect(refusalWith(&d, .complete, false) == null);
+    try testing.expect(refusalWith(&d, false) == null);
     // A test build carries them: it forces the path on any device.
     try testing.expect(abi.spirv_1_1);
 }
 
-test "until the 1.1 path is complete a device below 1.3 is refused, naming what the path lacks" {
-    var d = vulkan11Desc();
-    const why = refusalWith(&d, .{ .fences = true }, true).?;
-    try testing.expect(std.mem.startsWith(u8, why, "it is below Vulkan 1.3 and the port's 1.1 path lacks "));
-    for ([_][]const u8{ "render pass objects", "the first synchronization API", "shaders", "uniform buffers" }) |piece| {
-        try testing.expect(std.mem.indexOf(u8, why, piece) != null);
-    }
-    try testing.expect(std.mem.indexOf(u8, why, "fences") == null);
-    try testing.expect(std.mem.indexOf(u8, refusalWith(&d, .{}, true).?, "fences") != null);
-    // A 1.3 device does not care what the 1.1 path lacks.
-    d.api_version = vk.makeVersion(1, 3, 0);
-    d.features.uniform_buffer_standard_layout = true;
-    try testing.expect(refusalWith(&d, .{}, true) == null);
-}
-
-test "with every piece of the 1.1 path built, a Vulkan 1.1 device with the 1.0 features is accepted" {
-    try testing.expectEqual(Fallback.complete, fallback_built);
+test "a Vulkan 1.1 device with the 1.0 features is accepted by a build that carries the 1.1 path's shaders" {
     const d = vulkan11Desc();
     try testing.expect(refusal(&d) == null);
     try testing.expect(accepts(&d));
@@ -550,7 +496,7 @@ test "on Android a device is refused below API 31, and an Imagination GPU below 
     var d = vulkan11Desc();
     d.android_api = 30;
     d.features.independent_blend = false;
-    try testing.expectEqualStrings(androidFloor(30, 0).?, refusalWith(&d, .complete, true).?);
+    try testing.expectEqualStrings(androidFloor(30, 0).?, refusalWith(&d, true).?);
     d = testDesc("phone", vc.VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
     d.vendor_id = imagination_vendor_id;
     d.android_api = 35;

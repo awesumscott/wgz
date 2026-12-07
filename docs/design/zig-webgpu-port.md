@@ -92,7 +92,7 @@ Android is a target (ruled 2026-12-06). A2 already builds `liba2map.so` for API 
 - No GLES backend. 7.4% of handhelds have no Vulkan (Android's dashboard, 28 days to 2025-11-24); Google states GLES is no longer under feature development and is moving it onto ANGLE over Vulkan; and the reasons under "OpenGL / GLES" hold on mobile as they do on desktop.
 - The port's floor on Android is Android 12 (API 31): Chrome ships WebGPU on Vulkan only from Android 12 and blocks the Vulkan drivers of Android 11 and older.
 - The port needs a Vulkan 1.1 path there: 62% of handhelds report 1.1 and 26% report 1.3, and one APK cannot pick an implementation per device.
-- Until that path has run on devices, Android's default stays wgpu-native ("Becoming the default").
+- With that path complete and run on the emulator (G6), Android's default is the port too ("Becoming the default"); an app for devices below Android 12 asks for wgpu-native.
 
 ## Testing
 
@@ -146,14 +146,14 @@ The exe is `wgz_demo_win32.exe` under the cache's `o/<hash>/` (`--cache-dir` pic
 
 Order: wgz prepares with the default unchanged; guitar-tutor, which depends on this checkout by path and so breaks at the flip commit, migrates and passes with `-Dgpu-impl=port`; the default flips; A2 follows at its next `sync-vendored.sh wgz`.
 
-Done through the flip (D1 to D5): `GpuImpl.default` is `port` on Windows and Linux and `wgpu_native` on Android, and guitar-tutor runs on both implementations. A2 (D6) and Android (below) remain.
+Done through the flip (D1 to D5): `GpuImpl.default` is `port` on Windows and Linux, and guitar-tutor runs on both implementations. Android followed with G6 (`android.md`): `port` there too. A2 (D6) remains; it builds for API 26, below the port's Android floor, so its Android build asks for `-Dgpu-impl=wgpu_native`.
 
 ### wgz
 
-- Default per target: an unset `-Dgpu-impl` is `port` on Windows and Linux (any arch; arm64 has no wgpu-native package at all) and `wgpu_native` on Android until the port has run on a device (below); any other OS (macOS until a Metal backend) is a configure error saying it has no supported implementation yet. wgz pins wgpu-native for x86_64 Linux, x86_64 Windows (gnu) and Android (aarch64, x86_64) only; for any other target `-Dgpu-impl=wgpu_native` is a configure error and the dev steps leave the wgpu-native oracle legs out of `test` (each such step fails naming the missing package). `gpuImplOption` returns `?GpuImpl` and `createWgz` resolves it against its target. `-Dshader-format=auto` follows: `spirv` wherever the port is.
+- Default per target: an unset `-Dgpu-impl` is `port` on Windows, Linux and Android (any arch; arm64 Linux and Windows have no wgpu-native package at all); any other OS (macOS until a Metal backend) is a configure error saying it has no supported implementation yet. wgz pins wgpu-native for x86_64 Linux, x86_64 Windows (gnu) and Android (aarch64, x86_64) only; for any other target `-Dgpu-impl=wgpu_native` is a configure error and the dev steps leave the wgpu-native oracle legs out of `test` (each such step fails naming the missing package). `gpuImplOption` returns `?GpuImpl` and `createWgz` resolves it against its target. `-Dshader-format=auto` follows: `spirv` wherever the port is.
 - wgpu-native stays, opt-in, as two things:
   - the oracle of wgz's own gate: the acid references, the naga tool, `spirv-native-test`, its coverage legs, and `test-windows -Dgpu-impl=wgpu_native` on D3D12;
-  - the build for machines the port does not serve: Windows without a Vulkan 1.3 driver, Android below Vulkan 1.3. It offers the web tier only.
+  - the build for machines the port does not serve: Windows without a Vulkan 1.3 driver, Android below 12. It offers the web tier only.
 - Dev steps: each step that needs one implementation already builds it explicitly, so the flip changes only which one the bare module is.
   - `test`'s main run is the port suite (with the port runner); the wgpu-native WGSL suite becomes its `native-test` leg, beside `spirv-native-test` and `port-unit`. `port-test` stays as a name for the main run.
   - `acid-baseline` builds its own wgpu-native module (it refuses anything else).

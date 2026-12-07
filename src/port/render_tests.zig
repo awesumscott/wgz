@@ -678,7 +678,7 @@ test "the buffers a pass reads are barriered once for the whole pass, and a seco
     // the pass's one memory barrier waits for the three writes and serves vertex input, index input and the fragment shader's uniform
     const want = vc.VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT | vc.VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT | vc.VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
     // (the Vulkan 1.1 path's vkCmdPipelineBarrier has one stage pair for the call, which the attachment's barrier widens)
-    const call: u64 = if (rig.device.hal.vulkan.takes(.sync1)) vc.VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT else 0;
+    const call: u64 = if (rig.device.hal.vulkan.fallback) vc.VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT else 0;
     try t.expectEqual(@as(u64, want) | call, fake.seen.last_barrier_dst_stage);
     try t.expectEqual(@as(u64, copy_stages), fake.seen.last_barrier_src_stage);
 

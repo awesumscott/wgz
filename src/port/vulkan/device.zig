@@ -55,8 +55,7 @@ pub const memory_optimal: alloc.Category = 1;
 /// What can fail while opening a device.
 pub const OpenError = vk.Error || error{MissingFunction};
 
-/// Test builds: whether devices take the Vulkan 1.1 path's pieces that are built (`vk_adapter.fallback_built`) whatever their
-/// version, so the path runs on lavapipe and the fake. Null: as `WGZ_VK_FORCE_1_1=1` says. Release builds have no switch.
+/// Test builds: whether devices of Vulkan 1.3 take the Vulkan 1.1 path, so the path runs on lavapipe and the fake. Null: as `WGZ_VK_FORCE_1_1=1` says. Release builds have no switch.
 pub var force_fallback: if (builtin.is_test) ?bool else void = if (builtin.is_test) null else {};
 
 /// Whether a device on `adapter` takes the Vulkan 1.1 path: it is below 1.3, or (test builds) it is forced to.
@@ -78,7 +77,8 @@ pub const Device = struct {
     handle: vc.VkDevice,
     fns: vk.DeviceFns,
     queue: vc.VkQueue,
-    /// Whether it takes the Vulkan 1.1 path (`vk_adapter.Fallback`): the pieces of it that are built (`takes`).
+    /// Whether it takes the Vulkan 1.1 path (`docs/design/android.md`, "Vulkan 1.1 path"): render pass objects, a fence per submission,
+    /// the first synchronization API, the shaders' 1.1 words, and no Vulkan 1.2 or 1.3 feature.
     fallback: bool,
     /// Counts submissions: each signals its serial. Null on the 1.1 path.
     timeline: vc.VkSemaphore,
@@ -133,12 +133,6 @@ pub const Device = struct {
         var cmd_pool: vc.VkCommandPool = null;
         try vk.call(fns.vkCreateCommandPool, .{ handle, &pool_info, null, &cmd_pool });
         return .{ .adapter = adapter, .instance = instance, .gpa = gpa, .handle = handle, .fns = fns, .queue = queue, .fallback = fallback, .timeline = timeline, .cmd_pool = cmd_pool };
-    }
-
-    /// Whether it takes `piece` of the Vulkan 1.1 path: it takes the path, and the piece is built (a device forced onto the path
-    /// in a test build keeps the 1.3 way of what is not).
-    pub fn takes(self: *const Device, comptime piece: std.meta.FieldEnum(vk_adapter.Fallback)) bool {
-        return self.fallback and @field(vk_adapter.fallback_built, @tagName(piece));
     }
 
     /// Starts the memory sub-allocator, whose callbacks point at this device: call it where the device stays.
@@ -433,7 +427,7 @@ pub const Device = struct {
 
     /// Destroys a view; nothing uses it any more.
     pub fn destroyView(self: *Device, view: vk_texture.TextureView) void {
-        if (self.takes(.render_passes)) self.passes.forgetView(&self.fns, self.handle, view.handle);
+        if (self.fallback) self.passes.forgetView(&self.fns, self.handle, view.handle);
         self.fns.vkDestroyImageView.?(self.handle, view.handle, null);
     }
 
@@ -659,40 +653,32 @@ pub const Device = struct {
     }
 };
 
-/// Whether a device on the Vulkan 1.1 path (`fallback`) still enables what `piece` of the path replaces: it is not built yet (only
-/// a test build's forced 1.3 device gets that far).
-fn keeps(fallback: bool, comptime piece: std.meta.FieldEnum(vk_adapter.Fallback)) bool {
-    return !fallback or !@field(vk_adapter.fallback_built, @tagName(piece));
-}
-
-/// The Vulkan 1.2 and 1.3 features a device enables: on the 1.1 path only those of the pieces not built, and each structure only
-/// when it enables something (a 1.1 device knows neither).
+/// The Vulkan 1.2 and 1.3 features a device on the 1.3 path enables. One on the 1.1 path enables none and chains neither structure,
+/// which a 1.1 device does not know.
 pub const LaterFeatures = struct {
     v12: vc.VkPhysicalDeviceVulkan12Features,
     v13: vc.VkPhysicalDeviceVulkan13Features,
 
-    /// Fills the features and chains them, `v12` then `v13`, leaving out a structure that enables nothing: the head of the chain,
-    /// or null. Call where `self` stays.
+    /// Fills the features and chains them, `v12` then `v13`: the head of the chain, or null on the 1.1 path (`fallback`). Call
+    /// where `self` stays.
     pub fn init(self: *LaterFeatures, fallback: bool) ?*anyopaque {
-        const shaders = keeps(fallback, .shaders);
+        if (fallback) return null;
         self.v13 = .{
             .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
-            .synchronization2 = @intFromBool(keeps(fallback, .sync1)),
-            .dynamicRendering = @intFromBool(keeps(fallback, .render_passes)),
+            .synchronization2 = vc.VK_TRUE,
+            .dynamicRendering = vc.VK_TRUE,
             // Vulkan 1.3 requires these; the SPIR-V from the WGSL front end relies on them (`spirv-emitter.md`).
-            .maintenance4 = @intFromBool(shaders),
-            .robustImageAccess = @intFromBool(shaders),
-            .shaderDemoteToHelperInvocation = @intFromBool(shaders),
-            .shaderZeroInitializeWorkgroupMemory = @intFromBool(shaders),
+            .maintenance4 = vc.VK_TRUE,
+            .robustImageAccess = vc.VK_TRUE,
+            .shaderDemoteToHelperInvocation = vc.VK_TRUE,
+            .shaderZeroInitializeWorkgroupMemory = vc.VK_TRUE,
         };
         self.v12 = .{
             .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
-            .timelineSemaphore = @intFromBool(keeps(fallback, .fences)),
-            .uniformBufferStandardLayout = @intFromBool(keeps(fallback, .uniform_layout)),
+            .pNext = &self.v13,
+            .timelineSemaphore = vc.VK_TRUE,
+            .uniformBufferStandardLayout = vc.VK_TRUE,
         };
-        const v13_head: ?*anyopaque = if (self.v13.synchronization2 | self.v13.dynamicRendering | self.v13.maintenance4 != 0) &self.v13 else null;
-        if (self.v12.timelineSemaphore | self.v12.uniformBufferStandardLayout == 0) return v13_head;
-        self.v12.pNext = v13_head;
         return &self.v12;
     }
 };
@@ -775,23 +761,11 @@ test "a device on the 1.1 path takes a module's 1.1 words, or its words when it 
     try std.testing.expectEqualSlices(u32, &words, dev.spirvOf(.{ .words = &words, .words_1_1 = &words_1_1, .dxil = null }));
 }
 
-test "a device enables the Vulkan 1.2 and 1.3 features of the 1.1 path's pieces not built, and no structure that enables nothing" {
+test "a device on the 1.3 path chains its Vulkan 1.2 and 1.3 features, and one on the 1.1 path none" {
     var later: LaterFeatures = undefined;
     const full: *const vc.VkPhysicalDeviceVulkan12Features = @ptrCast(@alignCast(later.init(false).?));
     try std.testing.expect(full.timelineSemaphore != 0 and full.uniformBufferStandardLayout != 0);
     const v13: *const vc.VkPhysicalDeviceVulkan13Features = @ptrCast(@alignCast(full.pNext.?));
     try std.testing.expect(v13.synchronization2 != 0 and v13.dynamicRendering != 0 and v13.shaderDemoteToHelperInvocation != 0);
-
-    const head = later.init(true);
-    const built = vk_adapter.fallback_built;
-    try std.testing.expectEqual(!built.render_passes, later.v13.dynamicRendering != 0);
-    try std.testing.expectEqual(!built.fences, later.v12.timelineSemaphore != 0);
-    try std.testing.expectEqual(!built.sync1, later.v13.synchronization2 != 0);
-    try std.testing.expectEqual(!built.shaders, later.v13.shaderZeroInitializeWorkgroupMemory != 0);
-    try std.testing.expectEqual(!built.uniform_layout, later.v12.uniformBufferStandardLayout != 0);
-    // Whichever structures enable something are chained, the 1.2 one first.
-    const v12_any = later.v12.timelineSemaphore | later.v12.uniformBufferStandardLayout != 0;
-    const v13_any = later.v13.synchronization2 | later.v13.dynamicRendering | later.v13.maintenance4 != 0;
-    const want: ?*anyopaque = if (v12_any) &later.v12 else if (v13_any) &later.v13 else null;
-    try std.testing.expectEqual(want, head);
+    try std.testing.expectEqual(@as(?*anyopaque, null), later.init(true));
 }

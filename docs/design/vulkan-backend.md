@@ -44,7 +44,7 @@ Probes: a raw Vulkan program (translate-c'd `vulkan_core.h`, loader opened at ru
   - Loaded on the first `wgpuCreateInstance`, refcounted across instances.
 - Dispatch: `vk.zig` builds `BaseFns`, `InstanceFns` and `DeviceFns` at comptime from name lists. Each field has type `@field(c, "PFN_" ++ name)` and is loaded with `vkGet*ProcAddr`. A missing required entry rejects the adapter.
 - Calls and results: every `VkResult`-returning call goes through `vk.call(op, f, args)`, which maps results to a Zig error set (`OutOfHostMemory`, `OutOfDeviceMemory`, `DeviceLost`, `SurfaceLost`, `OutOfDate`, `Timeout`, `NotReady`, `Unknown`) and holds the fault hook.
-- Required version: a Vulkan 1.3 instance and device. That makes timeline semaphores, dynamic rendering, `synchronization2` and `maintenance4` core, so the backend has one code path: no render-pass/framebuffer cache, no fence pools, no extension fallbacks. Both test devices are 1.4. Older devices (some Android) keep wgpu-native (`zig-webgpu-port.md`, "Becoming the default").
+- Required version: a Vulkan 1.3 instance and device. That makes timeline semaphores, dynamic rendering, `synchronization2` and `maintenance4` core, so the backend has one code path: no render-pass/framebuffer cache, no fence pools, no extension fallbacks. Both test devices are 1.4. A device of Vulkan 1.1 or 1.2 (most of Android) takes the Vulkan 1.1 path instead (`android.md`, "Vulkan 1.1 path").
 - Debug layer: with `WGZ_VK_VALIDATION=1` set and `VK_LAYER_KHRONOS_validation` installed, it is enabled and its messages go to `std.log`. It is not installed here, so no test relies on it.
 
 ### Headers in port builds

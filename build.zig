@@ -8,7 +8,7 @@
 //! calls become extern imports for the JS shim). The C headers are translated by the `translate_c` package.
 //!
 //! Option `-Dgpu-impl=port|wgpu_native` picks what implements webgpu.h on native targets (see `GpuImpl`). Unset, each target takes
-//! its default (`GpuImpl.default`): the port on Windows and Linux, wgpu-native on Android until the port has run on devices there;
+//! its default (`GpuImpl.default`): the port on Windows, Linux and Android (from Android 12; older devices need `wgpu_native`);
 //! any other OS is a configure error. wgpu-native stays opt-in as wgz's oracle (the acid references, the naga tool, `native-test`,
 //! `spirv-native-test`, the coverage legs, `test-windows` on D3D12) and for machines the port does not serve yet, on the targets a
 //! release is pinned for (`hasWgpuNative`); elsewhere `test` runs without the oracle legs. Web builds ignore it: the browser
@@ -72,7 +72,8 @@ pub fn build(b: *std.Build) !void {
 
     // The main run: the suite on the bare module, whichever implementation that is. Each other leg builds its implementation
     // explicitly, or reuses the main run when it is already that leg.
-    const run_tests = b.addRunArtifact(testExe(b, m, resolved));
+    const main_exe = testExe(b, m, resolved);
+    const run_tests = b.addRunArtifact(main_exe);
     const test_step = b.step("test", "Run unit and headless GPU tests on the build target (the main run, the port-test leg and, where wgz pins wgpu-native for the target, the native-test and spirv-native-test legs)");
     test_step.dependOn(&run_tests.step);
     test_step.dependOn(&b.addRunArtifact(inputTests(b, target, optimize)).step);
@@ -116,7 +117,8 @@ pub fn build(b: *std.Build) !void {
     // The port's own tests (export types against the header, the Vulkan-free cores) run on every `zig build test`, whatever -Dgpu-impl is.
     const port_unit = b.step("port-unit", "Run the port's own unit tests (Vulkan-free cores, the fake driver and, if present, the system loader)");
     // Under the port's runner (a child per test, so `panics "...": ` tests can die), without the wgz suite's skip list.
-    const run_port_unit = b.addRunArtifact(b.addTest(.{ .root_module = try createStandalonePort(b, target, optimize, ndk, validation), .test_runner = portRunner(b) }));
+    const port_unit_exe = b.addTest(.{ .root_module = try createStandalonePort(b, target, optimize, ndk, validation), .test_runner = portRunner(b) });
+    const run_port_unit = b.addRunArtifact(port_unit_exe);
     run_port_unit.addArg("--no-skips");
     port_unit.dependOn(&run_port_unit.step);
     test_step.dependOn(port_unit);
@@ -250,11 +252,21 @@ pub fn build(b: *std.Build) !void {
     // In a port build `port-test` names the main run. Windows: only linked here; running it is `test-windows` in a port build.
     const port_test = b.step("port-test", "Run the tests against the Zig webgpu.h port on the host; tests it cannot run yet are skipped by name (src/port/skips.zig)");
     const port_link = b.step("port-link", "Link the test exe against the Zig webgpu.h port for the host (also run, see port-test) and x86_64-windows");
-    if (resolved == .port) {
-        port_test.dependOn(&run_tests.step); // already the port
-    } else {
-        port_test.dependOn(&b.addRunArtifact(testExe(b, try createWgz(b, target, optimize, ndk, .port, null, validation, .auto), .port)).step);
+    const port_exe = if (resolved == .port) main_exe else testExe(b, try createWgz(b, target, optimize, ndk, .port, null, validation, .auto), .port);
+    const run_port = if (resolved == .port) run_tests else b.addRunArtifact(port_exe); // the main run when it is already the port
+    port_test.dependOn(&run_port.step);
+    // The port's suite and its unit tests again with every Vulkan device on the 1.1 path (`WGZ_VK_FORCE_1_1`, test builds only;
+    // docs/design/android.md, "Vulkan 1.1 path"): lavapipe and the fake, as a Vulkan 1.1 device would run them. Each runs after
+    // its 1.3 run, so the two never share the X server or the GPU.
+    const port_1_1 = b.step("port-test-1-1", "Run the port tests and the port's unit tests with every Vulkan device on the 1.1 path (WGZ_VK_FORCE_1_1=1)");
+    for ([_]*std.Build.Step.Compile{ port_exe, port_unit_exe }, [_]*std.Build.Step.Run{ run_port, run_port_unit }) |exe, after| {
+        const run = b.addRunArtifact(exe);
+        if (exe == port_unit_exe) run.addArg("--no-skips");
+        run.setEnvironmentVariable("WGZ_VK_FORCE_1_1", "1");
+        run.step.dependOn(&after.step);
+        port_1_1.dependOn(&run.step);
     }
+    test_step.dependOn(port_1_1);
     port_link.dependOn(port_test);
     // Runs the skipped tests too, to find entries that can come off the list (it reports the ones that pass).
     const try_skipped = b.addRunArtifact(testExe(b, try createWgz(b, target, optimize, ndk, .port, null, validation, .auto), .port));
@@ -398,11 +410,10 @@ pub const GpuImpl = enum {
     /// The Zig implementation under `src/port/`.
     port,
 
-    /// What an unset `-Dgpu-impl` builds for the native target `t`: the port on Windows and Linux (any arch), wgpu-native on
-    /// Android until the port has run there on devices (docs/design/zig-webgpu-port.md, "Becoming the default"); null for any
-    /// other OS, which has no supported implementation yet (macOS waits for Metal).
+    /// What an unset `-Dgpu-impl` builds for the native target `t`: the port on Windows, Linux and Android (any arch; on Android
+    /// it runs from Android 12, so an app for older devices asks for `wgpu_native`: docs/design/zig-webgpu-port.md, "Becoming the
+    /// default"); null for any other OS, which has no supported implementation yet (macOS waits for Metal).
     pub fn default(t: std.Target) ?GpuImpl {
-        if (t.abi.isAndroid()) return .wgpu_native;
         return switch (t.os.tag) {
             .linux, .windows => .port,
             else => null,
@@ -470,14 +481,14 @@ test "Backends.resolve: unset is Vulkan; D3D12 needs a Windows target; only the 
     try std.testing.expectEqual(none, try Backends.resolveChecked(.d3d12, wasm, .browser));
 }
 
-test "GpuImpl.default: the port on Windows and Linux (any arch), wgpu-native on Android, nothing elsewhere" {
+test "GpuImpl.default: the port on Windows, Linux and Android (any arch), nothing elsewhere" {
     const cases = [_]struct { std.Target.Query, ?GpuImpl }{
         .{ .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu }, .port },
         .{ .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu }, .port },
         .{ .{ .cpu_arch = .x86_64, .os_tag = .windows, .abi = .gnu }, .port },
         .{ .{ .cpu_arch = .aarch64, .os_tag = .windows, .abi = .gnu }, .port },
-        .{ .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .android, .android_api_level = 26 }, .wgpu_native },
-        .{ .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .android, .android_api_level = 26 }, .wgpu_native },
+        .{ .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .android, .android_api_level = 31 }, .port },
+        .{ .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .android, .android_api_level = 26 }, .port },
         .{ .{ .cpu_arch = .aarch64, .os_tag = .macos }, null },
         .{ .{ .cpu_arch = .x86_64, .os_tag = .macos }, null },
         .{ .{ .cpu_arch = .x86_64, .os_tag = .freebsd }, null },
@@ -553,7 +564,7 @@ pub fn options(b: *std.Build) Options {
     if (declared_options.get(b)) |o| return o;
     const default_ndk = if (b.graph.host.result.os.tag == .windows) "C:\\tools\\android-ndk-r27c" else "/mnt/c/tools/android-ndk-r27c";
     const o: Options = .{
-        .@"gpu-impl" = b.option(GpuImpl, "gpu-impl", "webgpu.h implementation on native targets: the Zig port or wgpu_native (default per target: port on Windows and Linux, wgpu_native on Android)"),
+        .@"gpu-impl" = b.option(GpuImpl, "gpu-impl", "webgpu.h implementation on native targets: the Zig port or wgpu_native (default: port on Windows, Linux and Android)"),
         .@"gpu-backends" = b.option(GpuBackends, "gpu-backends", "The port's backends: vulkan (default), d3d12 or vulkan,d3d12 (d3d12 on Windows targets only)"),
         .@"port-validation" = b.option(bool, "port-validation", "Port runtime validation on/off (default: on in Debug and ReleaseSafe, off in ReleaseFast and ReleaseSmall)"),
         .@"shader-format" = b.option(ShaderFormatChoice, "shader-format", "What shader modules are made from: auto (default), wgsl or spirv") orelse .auto,
@@ -676,7 +687,7 @@ pub const Impl = enum {
     pub fn resolve(impl: ?GpuImpl, target: std.Target) Impl {
         if (target.cpu.arch == .wasm32) return .browser;
         const native = impl orelse GpuImpl.default(target) orelse std.process.fatal(
-            "wgz: {t}-{t} has no supported webgpu.h implementation yet (the port runs on Windows and Linux, wgpu-native on Android)",
+            "wgz: {t}-{t} has no supported webgpu.h implementation yet (the port runs on Windows, Linux and Android)",
             .{ target.cpu.arch, target.os.tag },
         );
         return switch (native) {
@@ -1450,7 +1461,7 @@ const CoverageModules = struct {
 /// required `-Dcoverage-out=<dir>`, never into the repo (without it the step fails with a message). Driven by
 /// `tools/coverage.sh`, which passes it. `mods` is null for a target without wgpu-native, whose step is `no_oracle`.
 fn addCoverageStep(b: *std.Build, maybe_mods: ?CoverageModules, no_oracle: *std.Build.Step) void {
-    const step = b.step("coverage", "Run the Debug tests (wgpu-native with WGSL and with SPIR-V, port, port unit, skips, spirv-val, dxil-val, input) under kcov and merge (line coverage of src)");
+    const step = b.step("coverage", "Run the Debug tests (wgpu-native with WGSL and with SPIR-V, port and port unit on both Vulkan paths, skips, spirv-val, dxil-val, input) under kcov and merge (line coverage of src)");
     const out = b.option([]const u8, "coverage-out", "Directory kcov writes the `coverage` step output to (required by the step)") orelse {
         step.dependOn(&b.addFail("coverage needs -Dcoverage-out=<dir> (tools/coverage.sh passes it)").step);
         return;
@@ -1459,11 +1470,14 @@ fn addCoverageStep(b: *std.Build, maybe_mods: ?CoverageModules, no_oracle: *std.
     const merge = b.addSystemCommand(&.{ "kcov", "--merge" });
     merge.has_side_effects = true;
     merge.addArg(b.fmt("{s}/merged", .{out}));
-    const runs = [_]struct { name: []const u8, mod: ?*std.Build.Module, wrapped: bool }{
+    // `force_1_1`: the run puts every Vulkan device on the 1.1 path (`port-test-1-1`).
+    const runs = [_]struct { name: []const u8, mod: ?*std.Build.Module, wrapped: bool, force_1_1: bool = false }{
         .{ .name = "wgz", .mod = mods.wgz, .wrapped = false },
         .{ .name = "wgz-spirv", .mod = mods.wgz_spirv, .wrapped = false },
         .{ .name = "port", .mod = mods.port_wgz, .wrapped = true },
         .{ .name = "port-unit", .mod = mods.port_unit, .wrapped = true },
+        .{ .name = "port-1-1", .mod = mods.port_wgz, .wrapped = true, .force_1_1 = true },
+        .{ .name = "port-unit-1-1", .mod = mods.port_unit, .wrapped = true, .force_1_1 = true },
         .{ .name = "skips", .mod = mods.skips, .wrapped = false },
         .{ .name = "spirv-val", .mod = mods.spirv_val, .wrapped = false },
         .{ .name = "dxil-val", .mod = mods.dxil_val, .wrapped = false },
@@ -1485,7 +1499,8 @@ fn addCoverageStep(b: *std.Build, maybe_mods: ?CoverageModules, no_oracle: *std.
         run.has_side_effects = true; // the point is the files kcov writes, so never a cache hit
         run.step.dependOn(&mkdir.step);
         if (r.wrapped) {
-            if (std.mem.eql(u8, r.name, "port-unit")) run.addArg("--no-skips");
+            if (r.mod == mods.port_unit) run.addArg("--no-skips");
+            if (r.force_1_1) run.setEnvironmentVariable("WGZ_VK_FORCE_1_1", "1");
             run.setEnvironmentVariable("WGZ_TEST_WRAPPER", b.fmt("kcov {s} {s} {s}", .{ include, exclude, dir }));
         } else {
             run.addArgs(&.{ include, exclude, dir });

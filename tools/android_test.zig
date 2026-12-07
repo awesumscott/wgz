@@ -8,7 +8,8 @@
 //! `adb` is `<dir>/adb` (or `adb.exe`) when `--platform-tools` is given; otherwise the pinned default directory when it holds one,
 //! else the first on `PATH`. The device is `ANDROID_SERIAL` when set, else the only one attached. The exe run is the first of the
 //! device's ABIs (`ro.product.cpu.abilist`, in its order) that one was given for. Prints the lines of the run that are not a passing
-//! test, then `<model> (<abi>, API <n>): <p> passed, <s> skipped, <f> failed`; exits non-zero when anything failed, the exe
+//! test, then `<model> (<abi>, API <n>): <p> passed, <s> skipped, <f> failed`; `WGZ_VK_FORCE_1_1=1` on the host is passed on to
+//! the exe (the port's Vulkan 1.1 path on any device). Exits non-zero when anything failed, the exe
 //! died, or no `adb`, device or matching ABI was found, naming which. An APK is installed (`-r -t`), its `NativeActivity` started,
 //! and logcat read for up to `log_wait_ms` until a line under `<log tag>` holds `<text>`; then the app is stopped.
 const std = @import("std");
@@ -291,8 +292,7 @@ pub fn main(init: std.process.Init) !void {
     const pushed = try run(arena, io, &.{ adb, "-s", serial, "push", local, remote });
     if (pushed.code != 0) fail("{s}: adb push {s} exited {d}: {s}{s}", .{ serial, local, pushed.code, pushed.out, pushed.err });
 
-    // Zig's runner writes everything to stderr; the shell merges it so the lines keep their order.
-    const ran = try run(arena, io, &.{ adb, "-s", serial, "shell", "-T", "cd " ++ remote_dir ++ " && chmod 755 wgz_test && ./wgz_test 2>&1" });
+    const ran = try run(arena, io, &.{ adb, "-s", serial, "shell", "-T", runCommand(env.get("WGZ_VK_FORCE_1_1")) });
     var lines = std.mem.splitScalar(u8, ran.out, '\n');
     while (lines.next()) |line| {
         if (line.len != 0 and !isPassLine(line)) std.debug.print("{s}\n", .{std.mem.trimEnd(u8, line, "\r")});
@@ -302,6 +302,15 @@ pub fn main(init: std.process.Init) !void {
     const s = parseSummary(ran.out) orelse fail("{s}: the test exe exited {d} without a summary", .{ where, ran.code });
     std.debug.print("test-android: {s}: {d} passed, {d} skipped, {d} failed\n", .{ where, s.passed, s.skipped, s.failed });
     if (s.failed != 0 or ran.code != 0) fail("{s}: failed (exit {d})", .{ where, ran.code });
+}
+
+/// The device's shell command that runs the pushed exe, given the host's `WGZ_VK_FORCE_1_1` (`force_1_1`): a `1` there puts the
+/// port's devices on the Vulkan 1.1 path on the device too. Zig's runner writes everything to stderr; the shell merges it so the
+/// lines keep their order.
+fn runCommand(force_1_1: ?[]const u8) []const u8 {
+    const prefix = "cd " ++ remote_dir ++ " && chmod 755 wgz_test && ";
+    const forced = if (force_1_1) |v| std.mem.eql(u8, v, "1") else false;
+    return if (forced) prefix ++ "WGZ_VK_FORCE_1_1=1 ./wgz_test 2>&1" else prefix ++ "./wgz_test 2>&1";
 }
 
 /// `path` as `adb` reads it: a Windows adb run from WSL reads Windows paths.
@@ -332,6 +341,12 @@ fn runApk(arena: Allocator, io: std.Io, adb: []const u8, serial: []const u8, apk
         if (waited >= log_wait_ms) fail("{s}: {s} started but logged no \"{s}\" under {s} in {d} ms; its log:\n{s}", .{ serial, apk.package, apk.expect, apk.tag, log_wait_ms, log.out });
         try io.sleep(.fromMilliseconds(500), .awake);
     }
+}
+
+test "runCommand passes WGZ_VK_FORCE_1_1=1 on to the device, and nothing else" {
+    try std.testing.expectEqualStrings("cd /data/local/tmp/wgz-test && chmod 755 wgz_test && ./wgz_test 2>&1", runCommand(null));
+    try std.testing.expectEqualStrings("cd /data/local/tmp/wgz-test && chmod 755 wgz_test && ./wgz_test 2>&1", runCommand("0"));
+    try std.testing.expectEqualStrings("cd /data/local/tmp/wgz-test && chmod 755 wgz_test && WGZ_VK_FORCE_1_1=1 ./wgz_test 2>&1", runCommand("1"));
 }
 
 test "parseSummary reads Zig's runner, all passed or not, and the port's runner" {

@@ -470,7 +470,7 @@ test "the adapter reports its description, info, only the features it has and th
 // ---------------------------------------------------------------- device
 
 test "requestDevice makes a device with a timeline semaphore, the 1.3 features and the adapter's queue family" {
-    usePath(false); // the 1.3 path's device
+    usePath(false); // a 1.3 device on its own path; "a Vulkan 1.1 device is read ..." is the 1.1 path's counterpart
     defer usePath(null);
     var d = fakeDevice("gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
     d.desc.queue_family = 2;
@@ -1405,29 +1405,37 @@ test "on the 1.1 path a wait for a serial not submitted yet answers Timeout, aft
     s.inst.releasePublic();
 }
 
-test "a loss found by processEvents is reported even when the ready list cannot grow" {
-    usePath(false); // the timeline is read with nothing submitted; a fence is not
-    defer usePath(null);
-    var offset: usize = 0;
-    while (offset < 4) : (offset += 1) {
-        fake.reset(.{ .devices = &.{fakeDevice("gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)}, .counter_result = vc.VK_ERROR_DEVICE_LOST });
-        var failing = t.FailingAllocator.init(t.allocator, .{});
-        const inst = try Instance.create(failing.allocator(), false, fake.source(), .{});
-        var ar: AdapterResult = .{};
-        _ = inst.requestAdapter(null, ar.info(spontaneous));
-        const a = ar.adapterPtr();
-        var dr: DeviceResult = .{};
-        const desc = dr.descriptor(process);
-        _ = a.requestDevice(&desc, dr.info(spontaneous));
-        failing.fail_index = failing.alloc_index + offset;
-        inst.processEvents();
-        try t.expectEqual(@as(usize, 1), dr.lost_calls);
-        try t.expectEqual(@as(c.WGPUDeviceLostReason, c.WGPUDeviceLostReason_Unknown), dr.lost_reason);
-        object.release(dr.devicePtr());
-        object.release(a);
-        inst.releasePublic();
-        try t.expectEqual(@as(usize, 1), dr.lost_calls);
+test "a loss found by processEvents is reported even when the ready list cannot grow, on both queue paths" {
+    for (queue_paths) |fallback| {
+        usePath(fallback);
+        defer usePath(null);
+        var offset: usize = 0;
+        while (offset < 4) : (offset += 1) try processEventsLoss(offset);
     }
+}
+
+/// `processEvents` finds the device lost with the `offset`th allocation from there on failing. A fence is read only while its
+/// submission runs, so one is in flight; the timeline is read either way.
+fn processEventsLoss(offset: usize) !void {
+    fake.reset(.{ .devices = &.{fakeDevice("gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)}, .auto_complete = false });
+    var failing = t.FailingAllocator.init(t.allocator, .{});
+    const inst = try Instance.create(failing.allocator(), false, fake.source(), .{});
+    var ar: AdapterResult = .{};
+    _ = inst.requestAdapter(null, ar.info(spontaneous));
+    const a = ar.adapterPtr();
+    var dr: DeviceResult = .{};
+    const desc = dr.descriptor(process);
+    _ = a.requestDevice(&desc, dr.info(spontaneous));
+    submitEmpty(dr.devicePtr(), 1);
+    fake.config.counter_result = vc.VK_ERROR_DEVICE_LOST;
+    failing.fail_index = failing.alloc_index + offset;
+    inst.processEvents();
+    try t.expectEqual(@as(usize, 1), dr.lost_calls);
+    try t.expectEqual(@as(c.WGPUDeviceLostReason, c.WGPUDeviceLostReason_Unknown), dr.lost_reason);
+    object.release(dr.devicePtr());
+    object.release(a);
+    inst.releasePublic();
+    try t.expectEqual(@as(usize, 1), dr.lost_calls);
 }
 
 test "adapter info and limits keep the caller's nextInChain" {

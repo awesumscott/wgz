@@ -64,7 +64,7 @@ pub const BufferScope = struct {
 pub fn emitBarriers(dev: *Device, cmd: Commands, b: anytype) void {
     const batch = &b.batch;
     if (batch.empty()) return;
-    if (dev.takes(.sync1)) {
+    if (dev.fallback) {
         const capacity = batch.items.len;
         const s = sync.toSync1(capacity, batch);
         dev.fns.vkCmdPipelineBarrier.?(cmd, s.src_stage, s.dst_stage, 0, batch.len, &s.memory, 0, null, batch.image_len, &s.images);
@@ -209,7 +209,7 @@ fn toI32(v: f64) i32 {
 /// render pass or framebuffer that cannot be made leaves the pass out, its draws with it, and fails the submission
 /// (`Device.record_failure`).
 pub fn beginPass(dev: *Device, cmd: Commands, pass: *const hal.PassDesc) void {
-    if (dev.takes(.render_passes)) return beginRenderPass(dev, cmd, pass);
+    if (dev.fallback) return beginRenderPass(dev, cmd, pass);
     var infos: [8]vc.VkRenderingAttachmentInfo = undefined;
     for (pass.colors, infos[0..pass.colors.len]) |att, *info| {
         info.* = .{
@@ -276,7 +276,7 @@ fn beginRenderPass(dev: *Device, cmd: Commands, pass: *const hal.PassDesc) void 
 
 /// Ends the render pass (dynamic rendering and a render pass object resolve and store by what `beginPass` was given).
 pub fn endPass(dev: *Device, cmd: Commands, _: *const hal.PassDesc) void {
-    if (!dev.takes(.render_passes)) return dev.fns.vkCmdEndRendering.?(cmd);
+    if (!dev.fallback) return dev.fns.vkCmdEndRendering.?(cmd);
     if (dev.pass_skipped) {
         dev.pass_skipped = false;
         return;
@@ -353,7 +353,7 @@ pub fn dispatch(dev: *Device, cmd: Commands, x: u32, y: u32, z: u32) void {
 /// before it, which is where WebGPU puts the start of a pass and, written after the pass, its end. The Vulkan 1.1 path writes it
 /// with `vkCmdWriteTimestamp`, at the same stage.
 pub fn writeTimestamp(dev: *Device, cmd: Commands, set: *const hal.QuerySet, index: u32) void {
-    if (dev.takes(.sync1)) return dev.fns.vkCmdWriteTimestamp.?(cmd, vc.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, set.vulkan.pool, index);
+    if (dev.fallback) return dev.fns.vkCmdWriteTimestamp.?(cmd, vc.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, set.vulkan.pool, index);
     dev.fns.vkCmdWriteTimestamp2.?(cmd, vc.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, set.vulkan.pool, index);
 }
 

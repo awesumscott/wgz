@@ -433,6 +433,9 @@ var vk_devices: [1]vk_fake.Device = undefined;
 /// Runs `scenario` on the Vulkan fake and on the D3D12 fake, each device requested with `features`, and expects the same logs.
 fn sameOnBoth(comptime scenario: fn (Gpu, []u8) anyerror!usize, features: []const c.WGPUFeatureName) !void {
     var buf: [128]u8 = undefined;
+    // Vulkan's 1.3 path: the 1.1 path stores a read-only aspect, the one difference in its pass log (`trace_tests.zig`).
+    dt.usePath(false);
+    defer dt.usePath(null);
     vk_devices[0] = dt.fakeDevice("gpu", @import("../vk.zig").c.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
     vk_devices[0].desc.limits.timestampComputeAndGraphics = 1;
     vk_devices[0].desc.timestamp_valid_bits = 64;

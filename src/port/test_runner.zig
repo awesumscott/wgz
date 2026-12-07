@@ -124,6 +124,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
             }
         }
     }
+    // A forced run says so, since its counts look like the 1.3 run's (`vulkan/device.zig`, `force_fallback`).
+    const forced = init.environ.getAlloc(gpa, "WGZ_VK_FORCE_1_1") catch "";
+    if (std.mem.eql(u8, forced, "1")) try w.print("port: every Vulkan device on the 1.1 path (WGZ_VK_FORCE_1_1=1)\n", .{});
     try w.print("port: {d} passed, {d} failed, {d} tests skipped, see src/port/skips.zig ({d} more skipped themselves)\n", .{ passed, failed, skipped, self_skipped });
     try w.flush();
     if (failed != 0) std.process.exit(1);

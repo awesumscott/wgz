@@ -619,6 +619,56 @@ test "the fake loader returns null for a name it does not implement or hides" {
     try std.testing.expect(lookup("vkCreateInstance") == null);
 }
 
+test "each kind of handle has a range of its own, so a handle of one kind is never taken for another's" {
+    const values = @typeInfo(Tag).@"enum".field_values;
+    inline for (values, 0..) |a, i| {
+        inline for (values[i + 1 ..]) |b| {
+            const lo = @min(a, b);
+            const hi = @max(a, b);
+            try std.testing.expect(hi - lo >= tag_span); // the slots (8 apart) of one kind stay below the next kind's tag
+        }
+        try std.testing.expect(a + tag_span <= 1 << 32); // below the generation bits (`mkHandle`)
+    }
+    // The two kinds that once shared a tag.
+    _ = startEveryFeature(); // a device that writes timestamps
+    defer reset(.{});
+    var sem: vc.VkSemaphore = null;
+    const sem_info: vc.VkSemaphoreCreateInfo = .{ .sType = vc.VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+    try std.testing.expectEqual(vc.VK_SUCCESS, impl.vkCreateSemaphore(null, &sem_info, null, &sem));
+    var pool: vc.VkQueryPool = null;
+    const pool_info: vc.VkQueryPoolCreateInfo = .{ .sType = vc.VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = vc.VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2 };
+    try std.testing.expectEqual(vc.VK_SUCCESS, impl.vkCreateQueryPool(null, &pool_info, null, &pool));
+    try std.testing.expect(@intFromPtr(sem) & 0xFFFF_FFFF != @intFromPtr(pool) & 0xFFFF_FFFF);
+    impl.vkDestroyQueryPool(null, pool, null);
+    impl.vkDestroySemaphore(null, sem, null);
+}
+
+/// How far apart two kinds' tags are at least: room for 128K slots each.
+const tag_span = 0x10_0000;
+
+/// Each kind of handle's tag: the base its handles count up from, 8 apart per slot (`handle`, `mkHandle`).
+const Tag = enum(usize) {
+    memory = 0x10_0000,
+    buffer = 0x20_0000,
+    cmd = 0x30_0000,
+    image = 0x40_0000,
+    view = 0x50_0000,
+    semaphore = 0x60_0000,
+    surface = 0x70_0000,
+    swapchain = 0x80_0000,
+    shader = 0x90_0000,
+    set_layout = 0xA0_0000,
+    pipe_layout = 0xB0_0000,
+    desc_pool = 0xC0_0000,
+    set = 0xD0_0000,
+    pipeline = 0xE0_0000,
+    sampler = 0xF0_0000,
+    fence = 0x100_0000,
+    render_pass = 0x110_0000,
+    framebuffer = 0x120_0000,
+    query_pool = 0x130_0000,
+};
+
 fn handle(comptime T: type, tag: usize) T {
     return @ptrFromInt(tag);
 }
@@ -723,7 +773,7 @@ fn batch(signal: u64, waits: []const SemWait, bufs: []const vc.VkCommandBuffer, 
     if (config.auto_complete) config.counter_value = @max(config.counter_value, signal);
 }
 
-const fence_tag = 0x100_0000;
+const fence_tag = @backingInt(Tag.fence);
 
 /// A fence: unsignalled until a submission takes it (`serial`), signalled once the GPU finishes that submission.
 const Fence = struct {
@@ -2453,9 +2503,9 @@ const impl = struct {
 
 // ---------------------------------------------------------------- semaphores, surfaces and swapchains
 
-const sem_tag = 0x60_0000;
-const surface_tag = 0x70_0000;
-const swap_tag = 0x80_0000;
+const sem_tag = @backingInt(Tag.semaphore);
+const surface_tag = @backingInt(Tag.surface);
+const swap_tag = @backingInt(Tag.swapchain);
 const max_swap_images = 8;
 
 /// A semaphore. The timeline is the one the port numbers its submissions with. A binary one is signalled by an acquire or a
@@ -2607,9 +2657,9 @@ pub fn swapchainRetired(swapchain: usize) bool {
 
 // ---------------------------------------------------------------- memory, buffers and commands
 
-const memory_tag = 0x10_0000;
-const buffer_tag = 0x20_0000;
-const cmd_tag = 0x30_0000;
+const memory_tag = @backingInt(Tag.memory);
+const buffer_tag = @backingInt(Tag.buffer);
+const cmd_tag = @backingInt(Tag.cmd);
 
 const Queued = struct { serial: u64, cmds: [2]usize = .{ 0, 0 }, n: u8 = 0 };
 
@@ -2691,14 +2741,14 @@ const Op = union(enum) {
     copy_queries: struct { pool: usize, first: u32, count: u32, dst: usize, dst_offset: u64, stride: u64, flags: u32 },
 };
 
-const image_tag = 0x40_0000;
-const shader_tag = 0x90_0000;
-const set_layout_tag = 0xA0_0000;
-const pipe_layout_tag = 0xB0_0000;
-const desc_pool_tag = 0xC0_0000;
-const set_tag = 0xD0_0000;
-const pipeline_tag = 0xE0_0000;
-const sampler_tag = 0xF0_0000;
+const image_tag = @backingInt(Tag.image);
+const shader_tag = @backingInt(Tag.shader);
+const set_layout_tag = @backingInt(Tag.set_layout);
+const pipe_layout_tag = @backingInt(Tag.pipe_layout);
+const desc_pool_tag = @backingInt(Tag.desc_pool);
+const set_tag = @backingInt(Tag.set);
+const pipeline_tag = @backingInt(Tag.pipeline);
+const sampler_tag = @backingInt(Tag.sampler);
 
 /// A shader's bindings, one bit per (set, binding) below 8 and 16: which the module declares, and which of those it may write
 /// (a storage binding without the `NonWritable` decoration).
@@ -2809,8 +2859,8 @@ var desc_pools: [16]DescPool = @splat(.{});
 var sets: [256]DescSet = @splat(.{});
 var pipelines: [64]FakePipeline = @splat(.{});
 
-const render_pass_tag = 0x110_0000;
-const framebuffer_tag = 0x120_0000;
+const render_pass_tag = @backingInt(Tag.render_pass);
+const framebuffer_tag = @backingInt(Tag.framebuffer);
 /// The most attachments a render pass of the port has: eight colors, a resolve target each, and the depth-stencil attachment.
 const max_rp_attachments = 17;
 
@@ -2968,7 +3018,7 @@ pub fn descriptorBytes(set: usize, binding: u32) ?[]u8 {
 }
 
 const max_queries = 4096;
-const query_pool_tag = 0x60_0000;
+const query_pool_tag = @backingInt(Tag.query_pool);
 
 const QueryState = enum(u8) { undefined, reset, available };
 const QueryPool = struct {
@@ -3039,7 +3089,7 @@ pub fn queryValue(slot: usize, query: u32) ?u64 {
     return if (pool.used and query < pool.count and pool.state[query] == .available) pool.value[query] else null;
 }
 
-const view_tag = 0x50_0000;
+const view_tag = @backingInt(Tag.view);
 
 // ---------------------------------------------------------------- stages and accesses
 //

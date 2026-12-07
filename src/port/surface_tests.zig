@@ -549,40 +549,46 @@ test "GetCapabilities with nothing to report frees cleanly, and an adapter that 
 
 // ---------------------------------------------------------------- configure
 
-test "configure makes a two-image FIFO swapchain of the window's size, with the ring's semaphores, and unconfigure destroys it" {
-    dt.usePath(false); // the semaphore counts include the timeline
-    defer dt.usePath(null);
-    var s: SRig = undefined;
-    try s.init(.{});
-    s.configure(640, 480);
-    try t.expectEqual(@as(usize, 0), s.errorCount());
-    try t.expectEqual(@as(u32, 1), fake.seen.swapchain_creates);
-    try t.expectEqual(@as(u32, 2), fake.seen.last_swapchain_images);
-    try t.expectEqual([2]u32{ 640, 480 }, fake.seen.last_swapchain_extent);
-    try t.expectEqual(@as(u32, vc.VK_FORMAT_B8G8R8A8_UNORM), fake.seen.last_swapchain_format);
-    try t.expectEqual(@as(u32, vc.VK_PRESENT_MODE_FIFO_KHR), fake.seen.last_swapchain_mode);
-    try t.expectEqual(@as(u32, vc.VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR), fake.seen.last_swapchain_alpha);
-    try t.expectEqual(@as(u32, vc.VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR), fake.seen.last_swapchain_transform);
-    try t.expectEqual(@as(u32, vc.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vc.VK_IMAGE_USAGE_TRANSFER_DST_BIT), fake.seen.last_swapchain_usage);
-    try t.expect(!fake.seen.last_swapchain_had_old);
-    // the timeline, three acquire semaphores (images + 1) and one render-finished semaphore per image
-    try t.expectEqual(@as(i32, 1 + 3 + 2), fake.seen.live_semaphores);
-    port.wgpuSurfaceUnconfigure(s.surface);
-    try t.expectEqual(@as(i32, 0), fake.seen.live_swapchains);
-    try t.expectEqual(@as(i32, 1), fake.seen.live_semaphores);
-    try s.deinit();
+test "configure makes a two-image FIFO swapchain of the window's size, with the ring's semaphores, and unconfigure destroys it, on both queue paths" {
+    for (dt.queue_paths) |fallback| {
+        dt.usePath(fallback);
+        defer dt.usePath(null);
+        const timeline: i32 = @intFromBool(!fallback); // the 1.1 path has fences instead
+        var s: SRig = undefined;
+        try s.init(.{});
+        s.configure(640, 480);
+        try t.expectEqual(@as(usize, 0), s.errorCount());
+        try t.expectEqual(@as(u32, 1), fake.seen.swapchain_creates);
+        try t.expectEqual(@as(u32, 2), fake.seen.last_swapchain_images);
+        try t.expectEqual([2]u32{ 640, 480 }, fake.seen.last_swapchain_extent);
+        try t.expectEqual(@as(u32, vc.VK_FORMAT_B8G8R8A8_UNORM), fake.seen.last_swapchain_format);
+        try t.expectEqual(@as(u32, vc.VK_PRESENT_MODE_FIFO_KHR), fake.seen.last_swapchain_mode);
+        try t.expectEqual(@as(u32, vc.VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR), fake.seen.last_swapchain_alpha);
+        try t.expectEqual(@as(u32, vc.VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR), fake.seen.last_swapchain_transform);
+        try t.expectEqual(@as(u32, vc.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vc.VK_IMAGE_USAGE_TRANSFER_DST_BIT), fake.seen.last_swapchain_usage);
+        try t.expect(!fake.seen.last_swapchain_had_old);
+        // the timeline (1.3 path), three acquire semaphores (images + 1) and one render-finished semaphore per image
+        try t.expectEqual(timeline + 3 + 2, fake.seen.live_semaphores);
+        port.wgpuSurfaceUnconfigure(s.surface);
+        try t.expectEqual(@as(i32, 0), fake.seen.live_swapchains);
+        try t.expectEqual(timeline, fake.seen.live_semaphores);
+        try s.deinit();
+    }
 }
 
 test "mailbox asks for three images, a driver that makes more is used whole, and a surface limit is respected" {
-    dt.usePath(false); // the semaphore counts include the timeline
-    defer dt.usePath(null);
     var s: SRig = undefined;
-    try s.init(.{ .extra_images = 1, .surface = .{ .max_images = 3 } });
-    s.configureWith(s.config(64, 64, c.WGPUPresentMode_Mailbox));
-    try t.expectEqual(@as(u32, 3), fake.seen.last_swapchain_images);
-    try t.expectEqual(@as(usize, 4), fake.swapchainImageCount(0)); // the driver made one more
-    try t.expectEqual(@as(i32, 1 + 5 + 4), fake.seen.live_semaphores); // and the ring follows what it made
-    try s.deinit();
+    for (dt.queue_paths) |fallback| {
+        dt.usePath(fallback);
+        defer dt.usePath(null);
+        try s.init(.{ .extra_images = 1, .surface = .{ .max_images = 3 } });
+        s.configureWith(s.config(64, 64, c.WGPUPresentMode_Mailbox));
+        try t.expectEqual(@as(u32, 3), fake.seen.last_swapchain_images);
+        try t.expectEqual(@as(usize, 4), fake.swapchainImageCount(0)); // the driver made one more
+        // and the ring follows what it made, beside the 1.3 path's timeline
+        try t.expectEqual(@as(i32, @intFromBool(!fallback)) + 5 + 4, fake.seen.live_semaphores);
+        try s.deinit();
+    }
 
     try s.init(.{ .surface = .{ .min_images = 4, .max_images = 4 } });
     s.configure(64, 64);
@@ -727,21 +733,23 @@ test "a failed swapchain leaves the surface unconfigured, and says why by the ki
     try s.deinit();
 }
 
-test "a semaphore that cannot be made fails the swapchain and leaves nothing behind" {
-    dt.usePath(false); // the semaphore counts include the timeline
-    defer dt.usePath(null);
+test "a semaphore that cannot be made fails the swapchain and leaves nothing behind, on both queue paths" {
     var s: SRig = undefined;
-    try s.init(.{});
-    for ([_]u32{ 0, 2, 4 }) |at| { // an acquire semaphore, the last one, a render-finished one
-        fake.config.fail_binary_semaphore_at = fake.seen.binary_semaphores + at;
+    for (dt.queue_paths) |fallback| {
+        dt.usePath(fallback);
+        defer dt.usePath(null);
+        try s.init(.{});
+        for ([_]u32{ 0, 2, 4 }) |at| { // an acquire semaphore, the last one, a render-finished one
+            fake.config.fail_binary_semaphore_at = fake.seen.binary_semaphores + at;
+            s.configure(64, 64);
+            try t.expectEqual(@as(i32, 0), fake.seen.live_swapchains);
+            try t.expectEqual(@as(i32, @intFromBool(!fallback)), fake.seen.live_semaphores); // the 1.3 path's timeline only
+        }
+        fake.config.fail_binary_semaphore_at = null;
         s.configure(64, 64);
-        try t.expectEqual(@as(i32, 0), fake.seen.live_swapchains);
-        try t.expectEqual(@as(i32, 1), fake.seen.live_semaphores);
+        try t.expectEqual(@as(i32, 1), fake.seen.live_swapchains);
+        try s.deinit();
     }
-    fake.config.fail_binary_semaphore_at = null;
-    s.configure(64, 64);
-    try t.expectEqual(@as(i32, 1), fake.seen.live_swapchains);
-    try s.deinit();
 }
 
 test "a device lost while creating the swapchain reports the loss once" {

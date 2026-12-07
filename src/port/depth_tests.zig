@@ -509,7 +509,7 @@ test "a stencil8 attachment names the stencil aspect only, a depth-only one the 
 /// The store op of a read-only aspect: `NONE`, or on the Vulkan 1.1 path, whose render passes have no `NONE`, `STORE` (which a
 /// read-only layout makes a no-op, and in a writable one stores what was loaded).
 fn readOnlyStore(rig: *const Rig) vc.VkAttachmentStoreOp {
-    return if (rig.device.hal.vulkan.takes(.render_passes)) vc.VK_ATTACHMENT_STORE_OP_STORE else vc.VK_ATTACHMENT_STORE_OP_NONE;
+    return if (rig.device.hal.vulkan.fallback) vc.VK_ATTACHMENT_STORE_OP_STORE else vc.VK_ATTACHMENT_STORE_OP_NONE;
 }
 
 test "a read-only aspect is loaded, not written, and zero-filled first when nothing defined it" {

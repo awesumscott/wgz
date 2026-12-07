@@ -308,7 +308,7 @@ pub fn createRenderPipeline(dev: *Device, src: *const render_pipeline.Source) (h
         if (r.spec.aspects.stencil) rendering.stencilAttachmentFormat = depth_format;
     }
     // The 1.1 path makes the pipeline against a render pass compatible with every pass it can draw in.
-    const pass: vc.VkRenderPass = if (dev.takes(.render_passes)) try dev.passes.renderPass(dev.gpa, &dev.fns, dev.handle, &vk_render_pass.compatibleKey(color_formats, depth_format, src.samples)) else null;
+    const pass: vc.VkRenderPass = if (dev.fallback) try dev.passes.renderPass(dev.gpa, &dev.fns, dev.handle, &vk_render_pass.compatibleKey(color_formats, depth_format, src.samples)) else null;
     const info: vc.VkGraphicsPipelineCreateInfo = .{
         .sType = vc.VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
         .pNext = if (pass == null) &rendering else null,
