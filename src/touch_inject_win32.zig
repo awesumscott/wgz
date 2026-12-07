@@ -1,8 +1,8 @@
 //! Windows-only synthetic multi-touch for tests and the demo's `--inject`: touch `CreateSyntheticPointerDevice` digitizers
 //! of `per_device` contacts each, and one `InjectSyntheticPointerInput` call per device and report (see `Injector.frame`).
 const std = @import("std");
-const sync = @import("sync.zig");
-const input = @import("input.zig");
+const sync = @import("wgz_input").sync;
+const input = @import("wgz_input");
 
 const POINT = extern struct { x: i32, y: i32 };
 const RECT = extern struct { left: i32, top: i32, right: i32, bottom: i32 };

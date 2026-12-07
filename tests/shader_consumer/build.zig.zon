@@ -4,6 +4,8 @@
     .dependencies = .{
         .wgz = .{ .path = "../.." },
         .sets = .{ .path = "sets" },
+        // The same module wgz imports, named by its own path: a dependent may take it either way and gets one instance.
+        .wgz_input = .{ .path = "../../src/input" },
     },
     .fingerprint = 0xecea7fb70ae78875,
     .minimum_zig_version = "0.17.1",

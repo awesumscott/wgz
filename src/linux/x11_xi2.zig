@@ -7,7 +7,7 @@
 //! server; the server tests inject mouse and wheel input through XTEST.
 const std = @import("std");
 const Writer = std.Io.Writer;
-const input = @import("../input.zig");
+const input = @import("wgz_input");
 const x11 = @import("x11.zig");
 
 /// What `Pointer.init` can fail with.

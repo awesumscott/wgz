@@ -1,6 +1,6 @@
 //! A package that consumes wgz the way an external dependent does: a path dependency, `shaderModule` calls (its own set and sets in
-//! the `sets` package) and a test that checks what the generated modules hold. wgz's own `zig build test` runs this build, so the
-//! helper cannot rot unseen.
+//! the `sets` package), `wgz_input` named by its own path beside `wgz`, and a test that checks what the generated modules hold. wgz's
+//! own `zig build test` runs this build, so the helper cannot rot unseen.
 //! `-Doptimize`, `-Dgpu-impl` and `-Dshader-format` are forwarded to wgz like any dependent does.
 const std = @import("std");
 const wgz_build = @import("wgz");
@@ -15,6 +15,7 @@ pub fn build(b: *std.Build) !void {
         .@"shader-format" = wgz_build.shaderFormatOption(b),
     };
     const wgz = try wgz_build.dependencyModule(b, "wgz", "wgz", dep_args);
+    const wgz_input = b.dependency("wgz_input", .{}).module("wgz_input");
     // A module the shader set imports: std-only, built for the host like the set.
     const fragments = b.createModule(.{ .root_source_file = b.path("src/fragments.zig"), .target = b.graph.host });
     const shaders = try wgz_build.shaderModule(b, "wgz", dep_args, .{
@@ -33,6 +34,7 @@ pub fn build(b: *std.Build) !void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "wgz", .module = wgz },
+            .{ .name = "wgz_input", .module = wgz_input },
             .{ .name = "shaders", .module = shaders },
             .{ .name = "sets_shaders", .module = sets_shaders },
             .{ .name = "sets_shaders_dep", .module = sets_shaders_dep },

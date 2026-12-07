@@ -2,11 +2,11 @@
 //! `wait` and `wake`, damage, the title, children of foreign windows, failures.
 const std = @import("std");
 const linux = std.os.linux;
-const input = @import("../input.zig");
+const input = @import("wgz_input");
 const x11 = @import("x11.zig");
 const xt = @import("testing.zig");
 const win = @import("window.zig");
-const sync = @import("../sync.zig");
+const sync = @import("wgz_input").sync;
 const T = std.testing;
 
 const HostWindow = win.HostWindow;

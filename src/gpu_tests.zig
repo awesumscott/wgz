@@ -2,7 +2,7 @@
 //! On Linux they run on the software adapter (lavapipe); on Windows on the real GPU (D3D12).
 const std = @import("std");
 const gpu = @import("gpu.zig");
-const sync = @import("sync.zig");
+const sync = @import("wgz_input").sync;
 const Headless = @import("headless.zig");
 const wgz_shaders = @import("wgz_shaders");
 

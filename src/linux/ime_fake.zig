@@ -6,7 +6,7 @@ const std = @import("std");
 const linux = std.os.linux;
 const dbus = @import("dbus.zig");
 const ime = @import("ime.zig");
-const sync = @import("../sync.zig");
+const sync = @import("wgz_input").sync;
 
 /// What the daemon does with one key.
 pub const Answer = struct {

@@ -7,7 +7,7 @@
 //! (`error.XvfbUnavailable`, naming it on stderr), it never skips. Everything here is for tests: it allocates from
 //! `std.testing.allocator`, and tests run one at a time because `DISPLAY` and `XAUTHORITY` are process state.
 const std = @import("std");
-const input = @import("../input.zig");
+const input = @import("wgz_input");
 const x11 = @import("x11.zig");
 const xvfb = @import("xvfb.zig");
 const T = std.testing;

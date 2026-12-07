@@ -1,7 +1,7 @@
 //! Tests of keys and focus on the Linux windows, driven by XTEST on an Xvfb of the test's own: they mirror the Win32 key and focus
 //! tests (`surface_win32_tests.zig`) one for one.
 const std = @import("std");
-const input = @import("../input.zig");
+const input = @import("wgz_input");
 const x11 = @import("x11.zig");
 const win = @import("window.zig");
 const xt = @import("testing.zig");

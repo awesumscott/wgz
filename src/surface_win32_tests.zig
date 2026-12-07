@@ -2,8 +2,8 @@
 const std = @import("std");
 const gpu = @import("gpu.zig");
 const win32 = @import("surface_win32.zig");
-const input = @import("input.zig");
-const sync = @import("sync.zig");
+const input = @import("wgz_input");
+const sync = @import("wgz_input").sync;
 const touch_inject = @import("touch_inject_win32.zig");
 
 extern "user32" fn SendMessageW(win32.HWND, u32, usize, isize) callconv(.winapi) isize;

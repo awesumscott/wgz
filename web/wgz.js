@@ -875,7 +875,7 @@ Host.prototype.mappedRange = function (buf, offset, size) {
 
 /**
  * DOM `KeyboardEvent.code` of every `wgz.input.Key`, indexed by the enum's ordinal (index 0 is `unidentified`).
- * `web/test/input.test.mjs` compares it with the names printed from `src/input.zig` (`zig build web-test`), so edit
+ * `web/test/input.test.mjs` compares it with the names printed from `src/input/input.zig` (`zig build web-test`), so edit
  * the two together.
  */
 export const KEY_CODES = [

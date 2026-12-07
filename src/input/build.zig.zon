@@ -1,0 +1,8 @@
+.{
+    .name = .wgz_input,
+    .version = "0.0.0",
+    .dependencies = .{},
+    .fingerprint = 0x32fe39dd2488cd4,
+    .minimum_zig_version = "0.17.1",
+    .paths = .{ "build.zig", "build.zig.zon", "input.zig", "input_queue.zig", "sync.zig" },
+}

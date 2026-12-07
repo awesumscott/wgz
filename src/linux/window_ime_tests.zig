@@ -1,7 +1,7 @@
 //! Tests of the IME on the Linux windows: a window on an Xvfb of the test's own, keys injected with XTEST, and a fake fcitx5 or ibus
 //! (`ime_fake.zig`) on a private socket, which the environment names (nothing here reaches a real session bus or daemon).
 const std = @import("std");
-const input = @import("../input.zig");
+const input = @import("wgz_input");
 const win = @import("window.zig");
 const ime = @import("ime.zig");
 const fake = @import("ime_fake.zig");

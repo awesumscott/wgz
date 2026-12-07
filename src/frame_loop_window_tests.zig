@@ -9,9 +9,9 @@
 //! - `resize(*W, width, height)` of the client area and `pump(*W) bool` of the window thread.
 const std = @import("std");
 const gpu = @import("gpu.zig");
-const input = @import("input.zig");
+const input = @import("wgz_input");
 const frame_loop = @import("frame_loop.zig");
-const sync = @import("sync.zig");
+const sync = @import("wgz_input").sync;
 const surface = @import("surface.zig");
 
 /// How the loop under test is driven: `.spawned` is `FrameLoop.start` (the loop's own thread), `.caller` is `FrameLoop.run` on a

@@ -18,7 +18,7 @@
 //! is unmapped, has 0 x 0 metrics, as a minimised Win32 window does, until it is mapped again.
 const std = @import("std");
 const linux = std.os.linux;
-const input = @import("../input.zig");
+const input = @import("wgz_input");
 const x11 = @import("x11.zig");
 const x11_xkb = @import("x11_xkb.zig");
 const keysym = @import("keysym.zig");
@@ -29,7 +29,7 @@ const surface = @import("../surface.zig");
 const xi2 = @import("x11_xi2.zig");
 const randr = @import("x11_randr.zig");
 const ime_mod = @import("ime.zig");
-const sync = @import("../sync.zig");
+const sync = @import("wgz_input").sync;
 
 /// X11 test support for tests of programs that use these windows: an Xvfb of the test's own, XTEST input, `GetImage` pixels and
 /// close requests (see `testing.zig`).

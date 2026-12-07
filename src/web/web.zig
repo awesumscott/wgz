@@ -12,7 +12,7 @@
 //! and panics reach the browser console.
 const std = @import("std");
 const gpu = @import("../gpu.zig");
-const input = @import("../input.zig");
+const input = @import("wgz_input");
 const c = gpu.c;
 
 extern "env" fn wgz_web_log(level: u32, ptr: [*]const u8, len: usize) void;

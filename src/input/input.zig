@@ -3,7 +3,9 @@
 //! constants (and the text helpers shared with the web host), kept here (not in the Windows-only
 //! file) so they are unit-tested on every host.
 const std = @import("std");
-const sync = @import("sync.zig");
+
+/// Threading primitives (bounded queue, spin lock, waker) shared by the input queue and wgz's frame loop; `wgz.sync` re-exports it.
+pub const sync = @import("sync.zig");
 
 /// Device class behind a pointer.
 pub const PointerKind = enum(u8) { mouse, touch, pen, touchpad, unknown };
@@ -935,6 +937,12 @@ pub const Utf16Assembler = struct {
         return unit;
     }
 };
+
+test {
+    // This module is its own test root (wgz's test binary runs only wgz's own tests), so it pulls in its files' tests.
+    _ = sync;
+    _ = @import("input_queue.zig");
+}
 
 test "pointer flag and change mappings" {
     try std.testing.expectEqual(PointerKind.touch, kindFromWin(2));

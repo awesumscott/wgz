@@ -2,6 +2,8 @@
     .name = .wgz,
     .version = "0.0.0",
     .dependencies = .{
+        // wgz's input, a package of its own so a dependent can take it without wgz's GPU dependencies (src/input/build.zig).
+        .wgz_input = .{ .path = "src/input" },
         .wgpu_linux_x86_64 = .{
             .lazy = true,
             .url = "https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip",

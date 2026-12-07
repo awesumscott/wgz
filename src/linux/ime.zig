@@ -3,7 +3,7 @@
 //! is offered to the daemon first; the daemon's answer says whether it took the key, and only an unhandled key types through the
 //! keymap, in key order. Commits become `text`, composition updates `preedit`. All of it belongs to the window thread.
 const std = @import("std");
-const input = @import("../input.zig");
+const input = @import("wgz_input");
 const dbus = @import("dbus.zig");
 const x11 = @import("x11.zig");
 

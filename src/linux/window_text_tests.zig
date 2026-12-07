@@ -1,7 +1,7 @@
 //! Tests of `KeyEvent.char` and of `text` on the Linux windows, driven by XTEST on an Xvfb of the test's own with layouts set by
 //! `setxkbmap`: they mirror the Win32 key char and text tests (`surface_win32_tests.zig`).
 const std = @import("std");
-const input = @import("../input.zig");
+const input = @import("wgz_input");
 const win = @import("window.zig");
 const xt = @import("testing.zig");
 const keys = @import("window_keys_tests.zig");

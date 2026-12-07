@@ -2,7 +2,7 @@
 //! valuator events are assembled to the protocol's layout, since no injector makes them on a headless server), then the
 //! whole path against an Xvfb of the test's own with XTEST injecting a mouse.
 const std = @import("std");
-const input = @import("../input.zig");
+const input = @import("wgz_input");
 const x11 = @import("x11.zig");
 const xi2 = @import("x11_xi2.zig");
 const xt = @import("testing.zig");
