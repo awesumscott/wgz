@@ -16,3 +16,8 @@ comptime {
 export fn tiers_web_len() usize {
     return tiers.web_variant.wgsl.len;
 }
+
+/// An import of the JS shim, so `web-check` has one to find in `web/wgz.js`.
+export fn create_instance() usize {
+    return @intFromPtr(wgz.c.wgpuCreateInstance(null));
+}

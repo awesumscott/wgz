@@ -2,6 +2,7 @@ const std = @import("std");
 const wgz = @import("wgz");
 const wgz_input = @import("wgz_input");
 const shaders = @import("shaders");
+const expect = @import("expect");
 
 /// Whether the build made SPIR-V (a port build, or `-Dshader-format=spirv`) rather than WGSL text.
 const spirv = @hasField(wgz.gpu.ShaderCode, "spirv");
@@ -91,4 +92,9 @@ test "each distinct set file gets its own module, however its path is named" {
     try std.testing.expectEqual(@as(u32, 2), try workgroupX(sets_shaders_dep.from_sets));
     try std.testing.expect(!@hasDecl(sets_other, "from_sets"));
     try std.testing.expectEqual(@as(u32, 3), try workgroupX(sets_other.other));
+}
+
+test "-Dport-validation given to this build reaches wgz" {
+    const want = expect.port_validation orelse return error.SkipZigTest;
+    try std.testing.expectEqual(wgz.gpu.impl != .port or want, wgz.gpu.validates);
 }

@@ -203,7 +203,7 @@ A feature is reported when the device has it and its slice has landed. Until D7 
 
 ## Selection
 
-- `-Dgpu-impl=port` is unchanged. `-Dgpu-backends=` (port builds) names the backends compiled in: `vulkan` on Linux and Android; on Windows `vulkan` until D8, then `vulkan,d3d12` (owner ruling). Any of `vulkan`, `d3d12` or `vulkan,d3d12` may be named on Windows. `d3d12` for a non-Windows target is a configure error.
+- `-Dgpu-impl=port` is unchanged. `-Dgpu-backends=` (port builds; a field of `build.zig`'s `Options`, so dependents passing `depArgs` forward it unedited) names the backends compiled in: `vulkan` on Linux and Android; on Windows `vulkan` until D8, then `vulkan,d3d12` (owner ruling). Any of `vulkan`, `d3d12` or `vulkan,d3d12` may be named on Windows. `d3d12` for a non-Windows target is a configure error.
 - `gpu.backends` is the comptime set. `-Dshader-format=auto` gives a port build the payloads of its backends.
 - `backend_type`:
   - `.vulkan` or `.d3d12` asks for that backend only, and is `Unavailable` when it is not compiled in or has no accepted adapter;
