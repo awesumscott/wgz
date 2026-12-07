@@ -2,8 +2,8 @@
 const std = @import("std");
 const gpu = @import("gpu.zig");
 const win32 = @import("surface_win32.zig");
-const input = @import("input.zig");
-const sync = @import("sync.zig");
+const input = @import("wgz_input");
+const sync = @import("wgz_input").sync;
 const touch_inject = @import("touch_inject_win32.zig");
 
 extern "user32" fn SendMessageW(win32.HWND, u32, usize, isize) callconv(.winapi) isize;
@@ -222,7 +222,7 @@ test "keys: scan code and extended flag pick the physical key, phase and repeat 
     // The fake Shift Windows wraps around extended keys is dropped; an unknown scan code is unidentified.
     rig.send(WM_KEYDOWN, 0x10, keyLParam(0x2A, true, false, false));
     try rig.expectEmpty();
-    rig.send(WM_KEYDOWN, 0xFF, keyLParam(0x7E, false, false, false));
+    rig.send(WM_KEYDOWN, 0xFF, keyLParam(0x7F, false, false, false));
     try std.testing.expectEqual(input.Key.unidentified, (try rig.popKey()).key);
 
     // Injected without a scan code: the key is recovered from the virtual key (right arrow is extended).

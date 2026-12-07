@@ -1,5 +1,6 @@
 const std = @import("std");
 const wgz = @import("wgz");
+const wgz_input = @import("wgz_input");
 const shaders = @import("shaders");
 
 /// Whether the build made SPIR-V (a port build, or `-Dshader-format=spirv`) rather than WGSL text.
@@ -8,6 +9,12 @@ const spirv = @hasField(wgz.gpu.ShaderCode, "spirv");
 // The generated module's shaders are the very type wgz's `createShaderModule` takes.
 comptime {
     std.debug.assert(@TypeOf(shaders.hello) == wgz.gpu.ShaderCode);
+}
+
+// The `wgz_input` the wgz dependency publishes is the module wgz imports, not a second copy of the files.
+comptime {
+    std.debug.assert(wgz.input.Key == wgz_input.Key);
+    std.debug.assert(wgz.sync.Waker == wgz_input.sync.Waker);
 }
 
 test "a shader composes an embedded file and a spliced constant" {

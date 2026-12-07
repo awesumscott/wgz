@@ -4,7 +4,7 @@
 //! have one.
 const std = @import("std");
 const linux = std.os.linux;
-const input = @import("../input.zig");
+const input = @import("wgz_input");
 const x11 = @import("x11.zig");
 const randr = @import("x11_randr.zig");
 const xt = @import("testing.zig");

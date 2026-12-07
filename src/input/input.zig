@@ -3,7 +3,9 @@
 //! constants (and the text helpers shared with the web host), kept here (not in the Windows-only
 //! file) so they are unit-tested on every host.
 const std = @import("std");
-const sync = @import("sync.zig");
+
+/// Threading primitives (bounded queue, spin lock, waker) shared by the input queue and wgz's frame loop; `wgz.sync` re-exports it.
+pub const sync = @import("sync.zig");
 
 /// Device class behind a pointer.
 pub const PointerKind = enum(u8) { mouse, touch, pen, touchpad, unknown };
@@ -236,6 +238,19 @@ pub const Key = enum(u8) {
     numpad_decimal,
     numpad_enter,
     numpad_equal,
+    // Keys added later go after this point, so no earlier ordinal moves.
+    /// The JIS key left of right Shift (`ろ`), and the ABNT2 `/?` key in the same place.
+    intl_ro,
+    /// The JIS key left of Backspace (`¥`).
+    intl_yen,
+    /// The JIS key right of Space (`変換`, Henkan).
+    convert,
+    /// The JIS key left of Space (`無変換`, Muhenkan).
+    non_convert,
+    /// The JIS key that switches hiragana and katakana (`カタカナ/ひらがな`).
+    kana_mode,
+    /// The numpad's second separator key (USB Keypad Comma): `.` on ABNT2, whose `numpad_decimal` types `,`.
+    numpad_comma,
 };
 
 /// Key went down or came up.
@@ -604,7 +619,8 @@ const scan_base = blk: {
         .{ 0x4B, .numpad4 },        .{ 0x4C, .numpad5 },        .{ 0x4D, .numpad6 },         .{ 0x4E, .numpad_add },
         .{ 0x4F, .numpad1 },        .{ 0x50, .numpad2 },        .{ 0x51, .numpad3 },         .{ 0x52, .numpad0 },
         .{ 0x53, .numpad_decimal }, .{ 0x56, .intl_backslash }, .{ 0x57, .f11 },             .{ 0x58, .f12 },
-        .{ 0x59, .numpad_equal },
+        .{ 0x59, .numpad_equal },   .{ 0x73, .intl_ro },        .{ 0x7D, .intl_yen },        .{ 0x79, .convert },
+        .{ 0x7B, .non_convert },    .{ 0x70, .kana_mode },      .{ 0x7E, .numpad_comma },
     };
     const runs = [_]struct { u8, []const Key }{
         .{ 0x02, &.{ .digit1, .digit2, .digit3, .digit4, .digit5, .digit6, .digit7, .digit8, .digit9, .digit0 } },
@@ -650,6 +666,8 @@ const evdev_base = blk: {
         .{ 102, .home },         .{ 103, .arrow_up },      .{ 104, .page_up },        .{ 105, .arrow_left },     .{ 106, .arrow_right },
         .{ 107, .end },          .{ 108, .arrow_down },    .{ 109, .page_down },      .{ 110, .insert },         .{ 111, .delete },
         .{ 117, .numpad_equal }, .{ 119, .pause },         .{ 125, .meta_left },      .{ 126, .meta_right },     .{ 127, .context_menu },
+        .{ 89, .intl_ro },       .{ 124, .intl_yen },      .{ 92, .convert },         .{ 94, .non_convert },     .{ 93, .kana_mode },
+        .{ 121, .numpad_comma },
     };
     const runs = [_]struct { u8, []const Key }{
         .{ 2, &.{ .digit1, .digit2, .digit3, .digit4, .digit5, .digit6, .digit7, .digit8, .digit9, .digit0 } },
@@ -915,7 +933,10 @@ pub fn prepareCharState(state: *[256]u8, drop_altgr: bool) void {
     };
 }
 
-/// Assembles UTF-16 code units (WM_CHAR delivers one at a time) into codepoints. Unpaired surrogates are dropped.
+/// The fold of the `WM_CHAR`/`WM_SYSCHAR` stream: assembles UTF-16 code units, which the messages deliver one at a time, into
+/// codepoints, carrying a high surrogate across calls. Unpaired surrogates are dropped, not replaced with U+FFFD. Reset it by
+/// assigning `.{}` on focus loss (`WM_KILLFOCUS`), so half a pair never joins a unit typed after the focus returns. It does not
+/// filter: pass what `push` returns through `isTextCodepoint` before treating it as text.
 pub const Utf16Assembler = struct {
     high: u16 = 0,
 
@@ -935,6 +956,12 @@ pub const Utf16Assembler = struct {
         return unit;
     }
 };
+
+test {
+    // This module is its own test root (wgz's test binary runs only wgz's own tests), so it pulls in its files' tests.
+    _ = sync;
+    _ = @import("input_queue.zig");
+}
 
 test "pointer flag and change mappings" {
     try std.testing.expectEqual(PointerKind.touch, kindFromWin(2));
@@ -973,6 +1000,31 @@ test "keyFromScan: main block, rows and function keys" {
     try T.expectEqual(Key.control_left, keyFromScan(0x1D, false));
     try T.expectEqual(Key.alt_left, keyFromScan(0x38, false));
     try T.expectEqual(Key.caps_lock, keyFromScan(0x3A, false));
+}
+
+test "the JIS and ABNT keys: codes from Chromium's dom_code_data.inc and input-event-codes.h, ordinals after numpad_equal" {
+    const T = std.testing;
+    // Appended, so every earlier ordinal (and the web shim's index of every earlier key) stays where it was.
+    try T.expectEqual(@backingInt(Key.numpad_equal) + 1, @backingInt(Key.intl_ro));
+    try T.expectEqual(Key.intl_ro, keyFromScan(0x73, false));
+    try T.expectEqual(Key.unidentified, keyFromScan(0x73, true));
+    try T.expectEqual(Key.intl_ro, keyFromEvdev(89)); // KEY_RO, X11 keycode 97
+    try T.expectEqual(@as(?u16, 89), evdevFromKey(.intl_ro));
+    // Declaration order, Win32 scan code (never extended) and evdev code of the rest.
+    const rest = [_]struct { Key, u8, u16 }{
+        .{ .intl_yen, 0x7D, 124 }, // KEY_YEN
+        .{ .convert, 0x79, 92 }, // KEY_HENKAN
+        .{ .non_convert, 0x7B, 94 }, // KEY_MUHENKAN
+        .{ .kana_mode, 0x70, 93 }, // KEY_KATAKANAHIRAGANA
+        .{ .numpad_comma, 0x7E, 121 }, // KEY_KPCOMMA
+    };
+    for (rest, 1..) |r, i| {
+        try T.expectEqual(@backingInt(Key.intl_ro) + i, @backingInt(r[0]));
+        try T.expectEqual(r[0], keyFromScan(r[1], false));
+        try T.expectEqual(Key.unidentified, keyFromScan(r[1], true));
+        try T.expectEqual(r[0], keyFromEvdev(r[2]));
+        try T.expectEqual(@as(?u16, r[2]), evdevFromKey(r[0]));
+    }
 }
 
 test "keyFromScan: extended flag separates the navigation cluster from the numpad" {
@@ -1089,8 +1141,9 @@ test "keyFromVirtualKey and keyFromOrdinal" {
     for ([_]u32{ 0x20, 0x29, 0x2B, 0x2F, 0x5A, 0x5E, 0x6E, 0x70, 0x8F, 0x91, 0xA2, 0xA4, 0xA6 }) |vk| try T.expect(!isExtendedVirtualKey(vk));
     for ([_]u32{ 0x21, 0x28, 0x2C, 0x2E, 0x5B, 0x5D, 0x6F, 0x90, 0xA3, 0xA5 }) |vk| try T.expect(isExtendedVirtualKey(vk));
     try T.expectEqual(Key.a, keyFromOrdinal(@backingInt(Key.a)));
-    try T.expectEqual(Key.numpad_equal, keyFromOrdinal(@backingInt(Key.numpad_equal)));
-    try T.expectEqual(Key.unidentified, keyFromOrdinal(@as(u32, @backingInt(Key.numpad_equal)) + 1));
+    const last = comptime std.enums.values(Key)[std.enums.values(Key).len - 1];
+    try T.expectEqual(last, keyFromOrdinal(@backingInt(last)));
+    try T.expectEqual(Key.unidentified, keyFromOrdinal(@as(u32, @backingInt(last)) + 1));
     try T.expectEqual(Key.unidentified, keyFromOrdinal(0xFFFF_FFFF));
 }
 
@@ -1473,7 +1526,7 @@ test "HeldKeys tracks presses and releases and drains what is left" {
     h.press(.shift_left);
     h.press(.a);
     h.press(.a);
-    h.press(.numpad_equal); // highest ordinal, second word
+    h.press(.numpad_equal); // second word
     h.press(.unidentified);
     h.track(.{ .key = .b, .phase = .down });
     h.track(.{ .key = .b, .phase = .up });

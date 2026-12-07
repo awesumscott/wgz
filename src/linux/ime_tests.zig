@@ -1,6 +1,6 @@
 //! Tests of the D-Bus client and of the IME logic (`dbus.zig`, `ime.zig`) against the fake daemon (`ime_fake.zig`), without a window.
 const std = @import("std");
-const input = @import("../input.zig");
+const input = @import("wgz_input");
 const dbus = @import("dbus.zig");
 const ime = @import("ime.zig");
 const fake = @import("ime_fake.zig");

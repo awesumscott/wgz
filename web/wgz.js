@@ -875,7 +875,7 @@ Host.prototype.mappedRange = function (buf, offset, size) {
 
 /**
  * DOM `KeyboardEvent.code` of every `wgz.input.Key`, indexed by the enum's ordinal (index 0 is `unidentified`).
- * `web/test/input.test.mjs` compares it with the names printed from `src/input.zig` (`zig build web-test`), so edit
+ * `web/test/input.test.mjs` compares it with the names printed from `src/input/input.zig` (`zig build web-test`), so edit
  * the two together.
  */
 export const KEY_CODES = [
@@ -892,7 +892,8 @@ export const KEY_CODES = [
 	'AltLeft', 'AltRight', 'MetaLeft', 'MetaRight', 'ContextMenu', 'CapsLock', 'NumLock', 'ScrollLock',
 	'Pause', 'PrintScreen', 'Numpad0', 'Numpad1', 'Numpad2', 'Numpad3', 'Numpad4', 'Numpad5',
 	'Numpad6', 'Numpad7', 'Numpad8', 'Numpad9', 'NumpadAdd', 'NumpadSubtract', 'NumpadMultiply', 'NumpadDivide',
-	'NumpadDecimal', 'NumpadEnter', 'NumpadEqual',
+	'NumpadDecimal', 'NumpadEnter', 'NumpadEqual', 'IntlRo', 'IntlYen', 'Convert', 'NonConvert', 'KanaMode',
+	'NumpadComma',
 ];
 
 const KEY_ORDINALS = new Map(KEY_CODES.map((c, i) => [c, i]));

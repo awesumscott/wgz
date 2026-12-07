@@ -1,6 +1,6 @@
 //! Tests of `x11_xkb.zig`: the encoders and the modifier arithmetic on bytes, the extension against an Xvfb of the test's own.
 const std = @import("std");
-const input = @import("../input.zig");
+const input = @import("wgz_input");
 const x11 = @import("x11.zig");
 const xkb = @import("x11_xkb.zig");
 const xt = @import("testing.zig");

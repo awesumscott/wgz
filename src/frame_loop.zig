@@ -26,9 +26,9 @@
 //!   latest-wins slot for size/DPI so a drag-resize can never overflow or lose its final size.
 const std = @import("std");
 const gpu = @import("gpu.zig");
-const input = @import("input.zig");
+const input = @import("wgz_input");
 const surface = @import("surface.zig");
-const sync = @import("sync.zig");
+const sync = @import("wgz_input").sync;
 
 /// Host to render-thread command. Processed in FIFO order at the top of each frame.
 pub const Command = union(enum) {

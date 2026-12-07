@@ -2,6 +2,8 @@
     .name = .wgz,
     .version = "0.0.0",
     .dependencies = .{
+        // wgz's input, a package of its own so a dependent can take it without wgz's GPU dependencies (src/input/build.zig).
+        .wgz_input = .{ .path = "src/input" },
         .wgpu_linux_x86_64 = .{
             .lazy = true,
             .url = "https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip",
@@ -23,6 +25,7 @@
             .hash = "N-V-__8AAIV6GgPzrhI9UgYVJuTvVgZIm4n3bPc6dMAOpPYl",
         },
         .translate_c = .{
+            .lazy = true,
             .url = "git+https://codeberg.org/ziglang/translate-c?ref=zig-0.17.x#cfac21f3199b2b02ce3fd7db652aa456421fe4ab",
             .hash = "translate_c-2.0.2-Q_BUWvBNBwDnyehSiuAJmdFcMYHYGA-Jc3KiYdrV2Dqx",
         },

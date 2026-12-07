@@ -22,11 +22,12 @@ pub const acid = @import("acid.zig");
 /// Native driver of the acid scenes: blocking readback and PNG output (native only).
 pub const acid_native = if (gpu.is_wasm) struct {} else @import("acid_native.zig");
 
-/// Pointer events, metrics and the thread-safe input queue (platform-neutral).
-pub const input = @import("input.zig");
+/// Pointer events, metrics and the thread-safe input queue (platform-neutral): the `wgz_input` module, which a dependent may also
+/// take without wgz (`src/input/`, a package of its own).
+pub const input = @import("wgz_input");
 
-/// Threading primitives (bounded queue, spin lock) shared by input and the frame loop.
-pub const sync = @import("sync.zig");
+/// Threading primitives (bounded queue, spin lock) shared by input and the frame loop (`wgz_input.sync`).
+pub const sync = input.sync;
 
 /// The idle-gating answer (`TickResult`) shared by the native frame loop and the web host.
 pub const tick = @import("tick.zig");
@@ -65,9 +66,6 @@ test {
     _ = acid;
     if (!gpu.is_wasm) _ = @import("acid_tests.zig");
     _ = @import("fault_tests.zig");
-    _ = input;
-    _ = sync;
-    _ = @import("input_queue.zig");
     _ = @import("port/wgsl/wgsl.zig");
     _ = @import("shader_abi_tests.zig");
     _ = @import("spirv_naga_tests.zig");

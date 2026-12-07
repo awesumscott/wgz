@@ -1,0 +1,10 @@
+.{
+    .name = .input_consumer,
+    .version = "0.0.0",
+    .dependencies = .{
+        .wgz_input = .{ .path = "../../src/input" },
+    },
+    .fingerprint = 0xeb2ae30eb7a34c02,
+    .minimum_zig_version = "0.17.1",
+    .paths = .{ "build.zig", "build.zig.zon", "src" },
+}

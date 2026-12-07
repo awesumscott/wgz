@@ -6,7 +6,7 @@
 const std = @import("std");
 const Writer = std.Io.Writer;
 const x11 = @import("x11.zig");
-const input = @import("../input.zig");
+const input = @import("wgz_input");
 
 /// What `Xkb.init` can fail with.
 pub const InitError = x11.Error || error{

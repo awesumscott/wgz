@@ -3,7 +3,7 @@ const std = @import("std");
 const gpu = @import("gpu.zig");
 const surface = @import("surface.zig");
 const win32 = @import("surface_win32.zig");
-const input = @import("input.zig");
+const input = @import("wgz_input");
 const shared = @import("frame_loop_window_tests.zig");
 
 /// A hidden host window with a child that fills it.

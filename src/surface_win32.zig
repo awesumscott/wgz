@@ -18,9 +18,9 @@
 //! The process's DPI awareness is the host's business; wgz never changes it.
 const std = @import("std");
 const builtin = @import("builtin");
-const input = @import("input.zig");
+const input = @import("wgz_input");
 const surface = @import("surface.zig");
-const sync = @import("sync.zig");
+const sync = @import("wgz_input").sync;
 const gpu = @import("gpu.zig");
 
 comptime {
