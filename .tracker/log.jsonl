@@ -594,3 +594,9 @@
 {"op":"setState","id":"01M976DDR85P4TKHW7T73ZS8FP","state":"submitted","ts":1796620099222}
 {"op":"setState","id":"01M976DDSCT9GVRNKEV2BBQNCH","state":"submitted","ts":1796620099222}
 {"op":"appendBody","id":"01M976DDR85P4TKHW7T73ZS8FP","text":"Landed in guitar-tutor 7c3d3ea (local, not pushed; guitar-tutor's 01M8ZP2JQ marked done there). test 281/281, test-windows 1/1, demo shot, web 17/17 Playwright on both gpu-impls; 60 render PNGs bitwise identical port vs wgpu-native on lavapipe; render exe 9.9 MB on the port vs 18.5 MB.","ts":1796620099259}
+{"op":"setState","id":"01M976DZSXQJPTF6X6SR525B01","state":"leased","holder":"laneB","ts":1796622797495}
+{"op":"setState","id":"01M976DZTYZ85XGK5N3YV6RRTT","state":"leased","holder":"laneB","ts":1796622797495}
+{"op":"setState","id":"01M976DZSXQJPTF6X6SR525B01","state":"submitted","ts":1796622797543}
+{"op":"setState","id":"01M976DZTYZ85XGK5N3YV6RRTT","state":"submitted","ts":1796622797543}
+{"op":"appendBody","id":"01M976DZSXQJPTF6X6SR525B01","text":"Landed with one deferral: the fake-driver violation for an ext call without its feature needs an ext entry point; none exists yet. require() is tested directly in both validation modes. N7 (first ext Vulkan call) models that call in fake_vk and counts the violation.","ts":1796622797614}
+{"op":"appendBody","id":"01M976DZYYS1GNYWP90474HFWC","text":"Carries N1's deferred acceptance: fake_vk models the multi-draw ext call and counts a violation when it is made without its feature, also with -Dport-validation=false.","ts":1796622797675}

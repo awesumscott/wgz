@@ -125,7 +125,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M976DZS` Native tier N1: feature tiers and query
+- [s] `01M976DZS` Native tier N1: feature tiers and query
 
   <details><summary>gpu.Feature gains the missing WGPUFeatureNames and a wgz range from…</summary>
 
@@ -135,9 +135,11 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   Design: docs/design/native-features.md.
 
+  Landed with one deferral: the fake-driver violation for an ext call without its feature needs an ext entry point; none exists yet. require() is tested directly in both validation modes. N7 (first ext Vulkan call) models that call in fake_vk and counts the violation.
+
   </details>
 
-- [ ] `01M976DZT` Native tier N2: shader requirements (enable/requires, ShaderCode.unavailable, build-time web check)
+- [s] `01M976DZT` Native tier N2: shader requirements (enable/requires, ShaderCode.unavailable, build-time web check)
 
   <details><summary>enable and requires directives in the front end; requires in IR and…</summary>
 
@@ -228,6 +230,8 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
   Design: docs/design/native-features.md.
 
   Once D3D12 B7 has landed, this slice includes the D3D12 lowering of d3d12-backend.md (Native features on D3D12) and its equivalence tile runs on the D3D12 legs; before that D3D12 reports the feature absent and B10 catches up.
+
+  Carries N1's deferred acceptance: fake_vk models the multi-draw ext call and counts a violation when it is made without its feature, also with -Dport-validation=false.
 
   </details>
 
