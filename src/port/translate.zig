@@ -44,7 +44,7 @@ fn textureScope(dev: *const Device, batch: anytype, tex: *Texture, usages: state
 
 /// The state a scope that uses `tex` as `usages` has it in.
 fn scopeState(dev: *const Device, tex: *const Texture, usages: state.TextureUsages) u32 {
-    return dev.hal.scopeState(usages, tex.info.usage);
+    return dev.hal.scopeState(&tex.hal.?, usages, tex.info.usage);
 }
 
 const copy_dst_only = state.TextureUsages.initMany(&.{.copy_dst});

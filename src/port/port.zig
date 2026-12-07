@@ -84,6 +84,13 @@ test {
     _ = @import("vulkan/pipeline.zig");
     _ = @import("vulkan/surface.zig");
     _ = @import("vulkan/commands.zig");
+    if (@import("hal.zig").has_d3d12) {
+        _ = @import("d3d12/instance.zig");
+        _ = @import("d3d12/adapter.zig");
+        _ = @import("d3d12/device.zig");
+        _ = @import("d3d12/driver_tests.zig");
+        _ = @import("d3d12/fault_tests.zig");
+    }
     _ = @import("object.zig");
     _ = @import("errors.zig");
     _ = @import("events.zig");
