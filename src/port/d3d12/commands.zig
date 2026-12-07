@@ -1,27 +1,33 @@
 //! D3D12's half of recording (`docs/design/d3d12-backend.md`, "Core and backends"): the commands `translate.zig` records, in
-//! D3D12 terms. Barriers are legacy `ResourceBarrier`s (`d3d12/sync.zig` encodes each change), a render pass is
-//! `OMSetRenderTargets` with its clears before and its discards after, and the texture states the core passes are
-//! `D3D12_RESOURCE_STATES`. WebGPU's viewport and framebuffer coordinates are D3D's, so nothing flips.
+//! D3D12 terms. Barriers are legacy `ResourceBarrier`s (`d3d12/sync.zig` encodes each change, per subresource where a scope left
+//! parts of a texture in other states), a render pass is `OMSetRenderTargets` with its clears before and its discards after, and the
+//! texture states the core passes are `D3D12_RESOURCE_STATES`. Copies between buffers and textures name the buffer's side as
+//! re-based footprints (`d3d12/copy.zig`). WebGPU's viewport and framebuffer coordinates are D3D's, so nothing flips.
 const std = @import("std");
+const c = @import("c");
 const d3d = @import("../d3d12.zig");
 const hal = @import("../hal.zig");
 const state = @import("../state.zig");
+const format = @import("../format.zig");
 const texture = @import("../texture.zig");
 const sync = @import("sync.zig");
 const d3d_device = @import("device.zig");
 const d3d_buffer = @import("buffer.zig");
+const d3d_texture = @import("texture.zig");
+const d3d_format = @import("format.zig");
+const d3d_copy = @import("copy.zig");
 
 const dc = d3d.c;
 const Device = d3d_device.Device;
 const Commands = d3d_device.Commands;
 
-/// The D3D12 barrier of `b` on `resource`, of every subresource.
-pub fn resourceBarrier(b: sync.Barrier, resource: *dc.ID3D12Resource) dc.D3D12_RESOURCE_BARRIER {
+/// The D3D12 barrier of `b` on subresource `sub` (or `sync.all_subresources`) of `resource`.
+pub fn resourceBarrier(b: sync.Barrier, resource: *dc.ID3D12Resource, sub: u32) dc.D3D12_RESOURCE_BARRIER {
     var out: dc.D3D12_RESOURCE_BARRIER = .{};
     switch (b) {
         .transition => |tr| {
             out.Type = dc.D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            out.unnamed_0.Transition = .{ .pResource = resource, .Subresource = dc.D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, .StateBefore = tr.before, .StateAfter = tr.after };
+            out.unnamed_0.Transition = .{ .pResource = resource, .Subresource = sub, .StateBefore = tr.before, .StateAfter = tr.after };
         },
         .uav => {
             out.Type = dc.D3D12_RESOURCE_BARRIER_TYPE_UAV;
@@ -31,15 +37,15 @@ pub fn resourceBarrier(b: sync.Barrier, resource: *dc.ID3D12Resource) dc.D3D12_R
     return out;
 }
 
-/// Up to `capacity` barriers gathered for one command, emitted as one `ResourceBarrier`. A buffer's is known only in the command
-/// list it is emitted into, so its use is kept until then.
+/// Up to `capacity` buffer uses and texture changes gathered for one command, emitted together (`emitBarriers`). A buffer's barrier
+/// is known only in the command list it is emitted into, and a texture's may be one per subresource, so both are kept until then.
 pub fn Barriers(comptime capacity: usize) type {
     return struct {
         const Self = @This();
-        items: [capacity]dc.D3D12_RESOURCE_BARRIER = undefined,
-        len: u32 = 0,
         buffers: [capacity]BufferUse = undefined,
         buffer_len: u32 = 0,
+        textures: [capacity]TextureChange = undefined,
+        texture_len: u32 = 0,
 
         /// Keeps the use `usage` of `buf` for the command list the batch is emitted into (the tracker's change is Vulkan's: D3D12
         /// returns a buffer to `COMMON` after every list).
@@ -51,11 +57,11 @@ pub fn Barriers(comptime capacity: usize) type {
         /// Adds nothing: the buffers of a scope are a draw's or a dispatch's (B5 to B7), and there are none yet.
         pub fn addScope(_: *Self, _: *const BufferScope) void {}
 
-        /// Adds the barrier a change of `tex` (every subresource) needs, if any.
+        /// Keeps a change of `tex`, if there is one.
         pub fn addTexture(self: *Self, change: ?state.TextureChange, tex: *const texture.Texture) void {
-            const b = sync.textureBarrier(change) orelse return;
-            self.items[self.len] = resourceBarrier(b, tex.hal.?.d3d12.resource);
-            self.len += 1;
+            const ch = change orelse return;
+            self.textures[self.texture_len] = .{ .change = ch, .texture = &tex.hal.?.d3d12 };
+            self.texture_len += 1;
         }
     };
 }
@@ -63,19 +69,52 @@ pub fn Barriers(comptime capacity: usize) type {
 /// A buffer and how a command uses it.
 pub const BufferUse = struct { buffer: *const d3d_buffer.Buffer, usage: state.Usage };
 
+/// A texture and the tracker's change of it.
+pub const TextureChange = struct { change: state.TextureChange, texture: *const d3d_texture.Texture };
+
 /// The buffers of one scope: a draw's or a dispatch's, which bind them (B5 to B7), so none yet.
 pub const BufferScope = struct {};
 
-/// Emits the barriers of `b` (a `Barriers`) as one `ResourceBarrier`, if there are any: its buffers' in `cmd`, then its textures'.
+/// Barriers gathered into `ResourceBarrier` calls of up to 64.
+const Batch = struct {
+    list: *dc.ID3D12GraphicsCommandList,
+    items: [64]dc.D3D12_RESOURCE_BARRIER = undefined,
+    len: u32 = 0,
+    /// The resource `add` names.
+    resource: *dc.ID3D12Resource = undefined,
+
+    fn push(self: *Batch, b: dc.D3D12_RESOURCE_BARRIER) void {
+        if (self.len == self.items.len) self.flush();
+        self.items[self.len] = b;
+        self.len += 1;
+    }
+
+    /// `sync.textureBarriers`' sink, on `resource`.
+    pub fn add(self: *Batch, sub: u32, b: sync.Barrier) void {
+        self.push(resourceBarrier(b, self.resource, sub));
+    }
+
+    fn flush(self: *Batch) void {
+        if (self.len == 0) return;
+        d3d.invoke(self.list, "ResourceBarrier", .{ self.len, &self.items });
+        self.len = 0;
+    }
+};
+
+/// Emits the barriers of `b` (a `Barriers`), if there are any: its buffers' in `cmd`, then its textures'.
 pub fn emitBarriers(_: *Device, cmd: Commands, b: anytype) void {
+    var out: Batch = .{ .list = cmd.list };
     for (b.buffers[0..b.buffer_len]) |u| {
         const step = u.buffer.step(cmd.epoch, u.usage) orelse continue;
-        b.items[b.len] = resourceBarrier(step, u.buffer.resource);
-        b.len += 1;
+        out.push(resourceBarrier(step, u.buffer.resource, sync.all_subresources));
+    }
+    for (b.textures[0..b.texture_len]) |tc| {
+        out.resource = tc.texture.resource;
+        sync.textureBarriers(tc.change, tc.texture.shape, &out);
     }
     b.buffer_len = 0;
-    if (b.len == 0) return;
-    d3d.invoke(cmd.list, "ResourceBarrier", .{ b.len, &b.items });
+    b.texture_len = 0;
+    out.flush();
 }
 
 /// Copies `size` bytes from `src` at `src_offset` to `dst` at `dst_offset`.
@@ -87,7 +126,7 @@ pub fn copyBuffer(_: *Device, cmd: Commands, src: *const hal.Buffer, src_offset:
 /// this takes itself (the core asks no barrier for a zero-fill).
 pub fn clearBuffer(dev: *Device, cmd: Commands, b: *const d3d_buffer.Buffer, offset: u64, size: u64) void {
     if (b.step(cmd.epoch, .copy_dst)) |step| {
-        const barrier = resourceBarrier(step, b.resource);
+        const barrier = resourceBarrier(step, b.resource, sync.all_subresources);
         d3d.invoke(cmd.list, "ResourceBarrier", .{ @as(dc.UINT, 1), &barrier });
     }
     var done: u64 = 0;
@@ -103,22 +142,162 @@ pub fn scopeState(_: *const Device, usages: state.TextureUsages, _: u64) u32 {
     return sync.scopeState(usages);
 }
 
-/// The usage a zero-fill has a texture in: a render target is cleared as one (every texture is a swapchain's before B4).
-pub fn clearUsage(_: *const Device, _: *const texture.Texture) state.TextureUsage {
-    return .color_attachment;
+/// The usage a zero-fill has `tex` in: a depth texture (always a depth target) is cleared as one, a colour texture that can be an
+/// attachment as a render target, any other is a copy destination.
+pub fn clearUsage(_: *const Device, tex: *const texture.Texture) state.TextureUsage {
+    if (tex.resolved.?.spec.isDepthStencil()) return .depth_stencil_write;
+    if (tex.info.usage & c.WGPUTextureUsage_RenderAttachment != 0) return .color_attachment;
+    return .copy_dst;
 }
 
 const zero: [4]f32 = @splat(0);
 
-/// Zero-fills `tex` (a render target, in `RENDER_TARGET`) through its own view.
-pub fn clearTexture(_: *Device, cmd: Commands, tex: *const texture.Texture, _: u32, _: texture.Texture.Run) void {
-    d3d.invoke(cmd.list, "ClearRenderTargetView", .{ tex.hal.?.d3d12.rtv, &zero, @as(dc.UINT, 0), null });
+/// Zero-fills the run `run` of `tex`, which is in state `st` (`clearUsage`'s): through a depth-stencil or render-target view the
+/// device's scratch slot holds while the clear is recorded, else by copies from the device's zeroed upload buffer.
+pub fn clearTexture(dev: *Device, cmd: Commands, tex: *const texture.Texture, st: u32, run: texture.Texture.Run) void {
+    const h = &tex.hal.?.d3d12;
+    if (st == sync.depth_write) {
+        const desc = d3d_texture.dsvDesc(h, run.mip, run.layer, run.layers);
+        const handle = dev.dsvs.handle(dev.scratch_dsv);
+        d3d.invoke(dev.device, "CreateDepthStencilView", .{ h.resource, &desc, handle });
+        const spec = tex.resolved.?.spec;
+        const stencil = if (tex.aspect_count == 2) run.aspect_index == 1 else !spec.aspects.depth;
+        const flags: dc.D3D12_CLEAR_FLAGS = if (stencil) dc.D3D12_CLEAR_FLAG_STENCIL else dc.D3D12_CLEAR_FLAG_DEPTH;
+        d3d.invoke(cmd.list, "ClearDepthStencilView", .{ handle, flags, @as(f32, 0), @as(u8, 0), @as(dc.UINT, 0), null });
+        return;
+    }
+    if (st == sync.render_target) {
+        const desc = d3d_texture.rtvDesc(h, run.mip, run.layer, run.layers);
+        const handle = dev.rtvs.handle(dev.scratch_rtv);
+        d3d.invoke(dev.device, "CreateRenderTargetView", .{ h.resource, &desc, handle });
+        d3d.invoke(cmd.list, "ClearRenderTargetView", .{ handle, &zero, @as(dc.UINT, 0), null });
+        return;
+    }
+    // A copy from zeros, as many rows at a time as the zeroed buffer holds.
+    const info = tex.info;
+    const texel: u32 = tex.resolved.?.spec.texel;
+    const w = info.mipWidth(run.mip);
+    const pitch = std.mem.alignForward(u32, w * texel, d3d_copy.pitch_alignment);
+    const rows_per: u32 = @intCast(d3d_device.zero_bytes / pitch);
+    var layer = run.layer;
+    while (layer < run.layer + run.layers) : (layer += 1) {
+        const dst = subresource(h, h.shape.index(run.mip, layer, 0));
+        var z: u32 = 0;
+        while (z < info.mipDepth(run.mip)) : (z += 1) {
+            var y: u32 = 0;
+            while (y < info.mipHeight(run.mip)) : (y += rows_per) {
+                const n = @min(rows_per, info.mipHeight(run.mip) - y);
+                const src = footprint(dev.zeros, 0, h.view_format, w, n, pitch);
+                d3d.invoke(cmd.list, "CopyTextureRegion", .{ &dst, @as(dc.UINT, 0), y, z, &src, null });
+            }
+        }
+    }
+}
+
+/// The copy location of subresource `sub` of `tex`.
+fn subresource(tex: *const d3d_texture.Texture, sub: u32) dc.D3D12_TEXTURE_COPY_LOCATION {
+    var loc: dc.D3D12_TEXTURE_COPY_LOCATION = .{ .pResource = tex.resource, .Type = dc.D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
+    loc.unnamed_0.SubresourceIndex = sub;
+    return loc;
+}
+
+/// The copy location of a footprint of `buffer`: `width` by `height` texels of `f` at `offset` in rows of `pitch` bytes.
+fn footprint(buffer: *dc.ID3D12Resource, offset: u64, f: d3d_format.Dxgi, width: u32, height: u32, pitch: u32) dc.D3D12_TEXTURE_COPY_LOCATION {
+    var loc: dc.D3D12_TEXTURE_COPY_LOCATION = .{ .pResource = buffer, .Type = dc.D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT };
+    loc.unnamed_0.PlacedFootprint = .{ .Offset = offset, .Footprint = .{ .Format = f, .Width = width, .Height = height, .Depth = 1, .RowPitch = pitch } };
+    return loc;
+}
+
+/// Bytes per texel of `aspect` of format `s` in a buffer: a colour format's, the stencil's one, the depth's two or four.
+fn copyBytes(s: *const format.Spec, aspect: format.Aspect) u32 {
+    if (s.aspects.color) return s.texel;
+    if (aspect == .stencil or !s.aspects.depth) return 1;
+    return if (s.format == c.WGPUTextureFormat_Depth16Unorm) 2 else 4;
+}
+
+const BufferTextureCopy = hal.BufferTextureCopy;
+
+/// Records a copy between `buf` and `tex`, into the texture when `to_texture`: per image (an array layer, or a depth slice of a 3D
+/// texture), one or two `CopyTextureRegion`s with the buffer's side re-based (`d3d12/copy.zig`).
+fn bufferTexture(cmd: Commands, to_texture: bool, buf: *dc.ID3D12Resource, tex: *const texture.Texture, copy: BufferTextureCopy) void {
+    const h = &tex.hal.?.d3d12;
+    const spec = tex.resolved.?.spec;
+    const plane = d3d_format.planeOf(spec, copy.region.aspect);
+    const f = d3d_format.copyFormat(h.view_format, plane);
+    const texel = copyBytes(spec, copy.region.aspect);
+    const e = copy.extent;
+    const o = copy.region.origin;
+    const pitch = d3d_copy.pitchOf(copy.row_texels, e.x, texel);
+    const rows: u64 = if (copy.image_rows != 0) copy.image_rows else e.y;
+    const three_d = tex.info.dimension == c.WGPUTextureDimension_3D;
+    var i: u32 = 0;
+    while (i < e.z) : (i += 1) {
+        const layer = if (three_d) 0 else o.z + i;
+        const z = if (three_d) o.z + i else 0;
+        const sub = subresource(h, h.shape.index(copy.region.mip, layer, plane));
+        var out: [2]d3d_copy.Piece = undefined;
+        for (d3d_copy.pieces(copy.offset + i * rows * pitch, pitch, texel, e.x, e.y, &out)) |p| {
+            const foot = footprint(buf, p.offset, f, p.width, p.height, p.pitch);
+            if (to_texture) {
+                const box: dc.D3D12_BOX = .{ .left = p.left, .top = p.top, .front = 0, .right = p.right, .bottom = p.bottom, .back = 1 };
+                d3d.invoke(cmd.list, "CopyTextureRegion", .{ &sub, o.x + p.x, o.y, z, &foot, &box });
+            } else {
+                const x = o.x + p.x;
+                const box: dc.D3D12_BOX = .{ .left = x, .top = o.y, .front = z, .right = x + (p.right - p.left), .bottom = o.y + e.y, .back = z + 1 };
+                d3d.invoke(cmd.list, "CopyTextureRegion", .{ &foot, p.left, p.top, @as(dc.UINT, 0), &sub, &box });
+            }
+        }
+    }
+}
+
+/// Copies from `buf` into `tex`, which is in `COPY_DEST`.
+pub fn copyBufferToTexture(_: *Device, cmd: Commands, buf: *const hal.Buffer, tex: *const texture.Texture, _: u32, copy: BufferTextureCopy) void {
+    bufferTexture(cmd, true, buf.d3d12.resource, tex, copy);
+}
+
+/// Copies from `tex`, which is in `COPY_SOURCE`, into `buf`.
+pub fn copyTextureToBuffer(_: *Device, cmd: Commands, tex: *const texture.Texture, _: u32, buf: *const hal.Buffer, copy: BufferTextureCopy) void {
+    bufferTexture(cmd, false, buf.d3d12.resource, tex, copy);
+}
+
+/// Copies `extent` from `src_region` of `src` to `dst_region` of `dst` (each in its copy state, the same texture's subresources in
+/// theirs): per array layer and plane, a box, or the whole subresource for a depth-stencil or multisampled texture, which D3D12
+/// copies only so.
+pub fn copyTexture(_: *Device, cmd: Commands, src: *const texture.Texture, _: u32, src_region: texture.TexelRegion, dst: *const texture.Texture, _: u32, dst_region: texture.TexelRegion, extent: texture.Triple) void {
+    const s = &src.hal.?.d3d12;
+    const d = &dst.hal.?.d3d12;
+    const spec = src.resolved.?.spec;
+    const three_d = src.info.dimension == c.WGPUTextureDimension_3D;
+    const whole = spec.isDepthStencil() or src.info.sample_count != 1;
+    const both = spec.aspects.depth and spec.aspects.stencil and src_region.aspect == .all;
+    const first_plane = d3d_format.planeOf(spec, src_region.aspect);
+    const last_plane = if (both) 1 else first_plane;
+    const so = src_region.origin;
+    const do = dst_region.origin;
+    const layers = if (three_d) 1 else extent.z;
+    var i: u32 = 0;
+    while (i < layers) : (i += 1) {
+        const sl = if (three_d) 0 else so.z + i;
+        const dl = if (three_d) 0 else do.z + i;
+        var plane = first_plane;
+        while (plane <= last_plane) : (plane += 1) {
+            const from = subresource(s, s.shape.index(src_region.mip, sl, plane));
+            const to = subresource(d, d.shape.index(dst_region.mip, dl, plane));
+            if (whole) {
+                d3d.invoke(cmd.list, "CopyTextureRegion", .{ &to, @as(dc.UINT, 0), @as(dc.UINT, 0), @as(dc.UINT, 0), &from, null });
+                continue;
+            }
+            const sz = if (three_d) so.z else 0;
+            const box: dc.D3D12_BOX = .{ .left = so.x, .top = so.y, .front = sz, .right = so.x + extent.x, .bottom = so.y + extent.y, .back = sz + (if (three_d) extent.z else 1) };
+            d3d.invoke(cmd.list, "CopyTextureRegion", .{ &to, do.x, do.y, if (three_d) do.z else 0, &from, &box });
+        }
+    }
 }
 
 // ---------------------------------------------------------------- passes
 
 /// Begins `pass`: its colour attachments are cleared if they start so, then set as the render targets. The core moved them to
-/// `RENDER_TARGET` before. A depth-stencil attachment needs a depth texture, which arrives with B4.
+/// `RENDER_TARGET` before. A depth-stencil attachment arrives with render pipelines (B7).
 pub fn beginPass(_: *Device, cmd: Commands, pass: *const hal.PassDesc) void {
     var targets: [8]dc.D3D12_CPU_DESCRIPTOR_HANDLE = undefined;
     for (pass.colors, targets[0..pass.colors.len]) |att, *h| {
@@ -131,10 +310,13 @@ pub fn beginPass(_: *Device, cmd: Commands, pass: *const hal.PassDesc) void {
     d3d.invoke(cmd.list, "OMSetRenderTargets", .{ @as(dc.UINT, @intCast(pass.colors.len)), &targets, @as(dc.WINBOOL, 0), null });
 }
 
-/// Ends `pass`: an attachment it does not store is discarded.
+/// Ends `pass`: an attachment it does not store is discarded, the one subresource its view shows.
 pub fn endPass(_: *Device, cmd: Commands, pass: *const hal.PassDesc) void {
     for (pass.colors) |att| {
-        if (att.store == .discard) d3d.invoke(cmd.list, "DiscardResource", .{ att.view.d3d12.resource, null });
+        if (att.store != .discard) continue;
+        const v = &att.view.d3d12;
+        const region: dc.D3D12_DISCARD_REGION = .{ .NumRects = 0, .pRects = null, .FirstSubresource = v.sub, .NumSubresources = 1 };
+        d3d.invoke(cmd.list, "DiscardResource", .{ v.resource, &region });
     }
 }
 

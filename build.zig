@@ -202,6 +202,22 @@ pub fn build(b: *std.Build) !void {
         }
         run_demo.addPassthruArgs();
         b.step("demo-win32", "Run the Win32 window demo (x86_64-windows via WSL interop)").dependOn(&run_demo.step);
+
+        // Dev only, until the whole acid run on D3D12 (D8): the acid tiles whose D3D12 slices have landed, on the GPU and on WARP
+        // with the debug layer on (`src/acid_d3d12.zig`).
+        const acid_d3d12 = b.addExecutable(.{
+            .name = "wgz_acid_d3d12",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/acid_d3d12.zig"),
+                .target = win_target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "wgz", .module = try createWgzWith(b, win_target, optimize, ndk, .port, validation, shader_choice, true) }},
+            }),
+        });
+        const run_acid_d3d12 = b.addRunArtifact(acid_d3d12);
+        run_acid_d3d12.setEnvironmentVariable("WGZ_D3D12_DEBUG", "1");
+        run_acid_d3d12.setEnvironmentVariable("WSLENV", if (b.graph.environ_map.get("WSLENV")) |w| b.fmt("{s}:WGZ_D3D12_DEBUG", .{w}) else "WGZ_D3D12_DEBUG");
+        b.step("acid-d3d12", "Render the acid tiles the port's D3D12 backend draws so far, on the GPU and on WARP (x86_64-windows via WSL interop)").dependOn(&run_acid_d3d12.step);
     }
 
     // Interactive Linux demo: `zig build demo-linux -- [seconds] [--inject]` (needs `DISPLAY`; Linux hosts only).

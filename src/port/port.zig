@@ -112,6 +112,11 @@ test {
         _ = @import("d3d12/surface_tests.zig");
         _ = @import("d3d12/buffer.zig");
         _ = @import("d3d12/buffer_tests.zig");
+        _ = @import("d3d12/format.zig");
+        _ = @import("d3d12/copy.zig");
+        _ = @import("d3d12/binding.zig");
+        _ = @import("d3d12/binding_tests.zig");
+        _ = @import("d3d12/texture_tests.zig");
     }
     _ = @import("object.zig");
     _ = @import("errors.zig");

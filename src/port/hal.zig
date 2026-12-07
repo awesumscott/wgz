@@ -77,7 +77,7 @@ fn makes(comptime Kind: type, comptime backend: Backend) bool {
 }
 
 /// Whether `backend`'s device has the call `name`: a D3D12 call whose slice has not landed is not declared, and the dispatchers of
-/// calls an object the backend does make can lead to leave it out (copies of a back buffer before B4, say).
+/// calls an object the backend does make can lead to leave it out (`syncBuffer` on D3D12, say).
 fn builds(comptime backend: Backend, comptime name: []const u8) bool {
     return @hasDecl(@FieldType(Device, @tagName(backend)), name);
 }
@@ -698,7 +698,7 @@ pub const Device = union(Backend) {
     /// Destroys an image the device made and frees its memory; the GPU no longer uses it.
     pub fn destroyTexture(self: *Device, tex: Texture) void {
         switch (tex) {
-            inline else => |t, tag| if (comptime builds(tag, "destroyTexture")) self.of(tag).destroyTexture(t) else unreachable,
+            inline else => |t, tag| self.of(tag).destroyTexture(t),
         }
     }
 
@@ -819,6 +819,17 @@ pub const Device = union(Backend) {
     pub fn waitQueue(self: *Device) Error!void {
         return switch (self.*) {
             inline else => |*b| b.waitQueue(),
+        };
+    }
+
+    /// What the row pitch of the staging `writeTexture` packs its rows into is a multiple of: 1 (tightly packed) unless the backend
+    /// copies only from aligned rows (D3D12's 256).
+    pub fn stagingRowAlignment(self: *const Device) u32 {
+        return switch (self.*) {
+            inline else => |_, tag| blk: {
+                const T = @FieldType(Device, @tagName(tag));
+                break :blk if (@hasDecl(T, "staging_row_alignment")) T.staging_row_alignment else 1;
+            },
         };
     }
 
@@ -1008,21 +1019,21 @@ pub const Device = union(Backend) {
     /// Records a copy from `buf` into `tex` (in state `st`).
     pub fn copyBufferToTexture(self: *Device, cmd: Commands, buf: *const Buffer, tex: *const texture.Texture, st: u32, copy: BufferTextureCopy) void {
         switch (buf.*) {
-            inline else => |_, tag| if (comptime builds(tag, "copyBufferToTexture")) self.of(tag).copyBufferToTexture(@field(cmd, @tagName(tag)), buf, tex, st, copy) else unreachable,
+            inline else => |_, tag| self.of(tag).copyBufferToTexture(@field(cmd, @tagName(tag)), buf, tex, st, copy),
         }
     }
 
     /// Records a copy from `tex` (in state `st`) into `buf`.
     pub fn copyTextureToBuffer(self: *Device, cmd: Commands, tex: *const texture.Texture, st: u32, buf: *const Buffer, copy: BufferTextureCopy) void {
         switch (buf.*) {
-            inline else => |_, tag| if (comptime builds(tag, "copyTextureToBuffer")) self.of(tag).copyTextureToBuffer(@field(cmd, @tagName(tag)), tex, st, buf, copy) else unreachable,
+            inline else => |_, tag| self.of(tag).copyTextureToBuffer(@field(cmd, @tagName(tag)), tex, st, buf, copy),
         }
     }
 
     /// Records a copy of `extent` from `src_region` of `src` (in `src_state`) to `dst_region` of `dst` (in `dst_state`).
     pub fn copyTexture(self: *Device, cmd: Commands, src: *const texture.Texture, src_state: u32, src_region: texture.TexelRegion, dst: *const texture.Texture, dst_state: u32, dst_region: texture.TexelRegion, extent: texture.Triple) void {
         switch (src.hal.?) {
-            inline else => |_, tag| if (comptime builds(tag, "copyTexture")) self.of(tag).copyTexture(@field(cmd, @tagName(tag)), src, src_state, src_region, dst, dst_state, dst_region, extent) else unreachable,
+            inline else => |_, tag| self.of(tag).copyTexture(@field(cmd, @tagName(tag)), src, src_state, src_region, dst, dst_state, dst_region, extent),
         }
     }
 

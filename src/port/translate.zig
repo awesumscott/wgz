@@ -36,9 +36,14 @@ pub fn copyFromStaging(dev: *Device, cmd: hal.Commands, staging: *const hal.Buff
 /// The barrier for using `tex` as `usages` in one scope, added to `batch`; returns the state the scope's commands see. The first
 /// use of a surface texture also takes its acquire semaphore in as a wait of the submission these commands go out in.
 fn textureScope(dev: *const Device, batch: anytype, tex: *Texture, usages: state.TextureUsages) u32 {
+    return textureScopeOn(dev, batch, tex, usages, null);
+}
+
+/// `textureScope`, for a scope whose reads, when it also writes the texture, are on the subresources `reads`.
+fn textureScopeOn(dev: *const Device, batch: anytype, tex: *Texture, usages: state.TextureUsages, reads: ?state.Range) u32 {
     tex.useSurfaceLocked();
     const native = scopeState(dev, tex, usages);
-    batch.addTexture(tex.tracker.useScope(usages, native), tex);
+    batch.addTexture(tex.tracker.useScopeOn(usages, native, reads), tex);
     return native;
 }
 
@@ -559,8 +564,10 @@ pub fn record(dev: *Device, cmd: hal.Commands, cbs: []const *encoder.CommandBuff
                 var src_state: u32 = undefined;
                 var dst_state: u32 = undefined;
                 if (copy.src == copy.dst) {
-                    // One texture on both sides: one scope that wants two states, so it is one that does both.
-                    src_state = textureScope(dev, &batch, copy.src, state.TextureUsages.initMany(&.{ .copy_src, .copy_dst }));
+                    // One texture on both sides: one scope that wants two states, so it is one that does both, its read on the
+                    // source's subresources.
+                    const from = texture_mod.copyRange(copy.src.info, copy.src_region, copy.extent);
+                    src_state = textureScopeOn(dev, &batch, copy.src, state.TextureUsages.initMany(&.{ .copy_src, .copy_dst }), .{ .mip = from.mip, .layer = from.layer, .layers = from.layers });
                     dst_state = src_state;
                 } else {
                     src_state = textureScope(dev, &batch, copy.src, copy_src_only);

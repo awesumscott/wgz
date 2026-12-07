@@ -435,30 +435,13 @@ test "a debug layer that is not installed leaves the device without one" {
 
 // ---------------------------------------------------------------- what the later slices build
 
-test "a texture on a D3D12 device is invalid with an error until textures land" {
-    fake.reset(.{ .adapters = &.{discrete} });
-    var s: Stack = undefined;
-    try s.init(d3d12_only, null);
-    const desc: c.WGPUTextureDescriptor = .{ .usage = c.WGPUTextureUsage_RenderAttachment, .dimension = c.WGPUTextureDimension_2D, .size = .{ .width = 4, .height = 4, .depthOrArrayLayers = 1 }, .format = c.WGPUTextureFormat_RGBA8Unorm, .mipLevelCount = 1, .sampleCount = 1 };
-    const tex = port.wgpuDeviceCreateTexture(s.dev(), &desc);
-    try t.expectEqual(@as(usize, 1), s.dev_result.errors);
-    try t.expectEqualStrings("In wgpuDeviceCreateTexture: cannot create a 4x4 texture: Unknown", s.dev_result.error_text[0..s.dev_result.error_len]);
-    port.wgpuTextureRelease(tex);
-    s.deinit();
-    try fake.expectNothingLive();
-}
-
 test "the backend answers every creation of a later slice with an error, and records labels and host visibility itself" {
     fake.reset(.{ .adapters = &.{discrete} });
     var s: Stack = undefined;
     try s.init(d3d12_only, null);
     const d = &s.device.hal.d3d12;
-    try t.expectError(error.Unknown, d.createTexture(undefined, undefined));
-    try t.expectError(error.Unknown, d.createSampler(&.{}));
     try t.expectError(error.Unknown, d.createShaderModule(&.{}));
     try t.expectError(error.Unknown, d.createQuerySet(1));
-    try t.expectError(error.Unknown, d.createBindGroupLayout(&.{}));
-    try t.expectError(error.Unknown, d.createPipelineLayout(&.{}));
 
     const cmd = try d.beginCommands();
     d.beginLabel(cmd, "pass");

@@ -10,6 +10,7 @@ const format = @import("../format.zig");
 const shader = @import("../shader.zig");
 const d3d_instance = @import("instance.zig");
 const d3d_surface = @import("surface.zig");
+const d3d_format = @import("format.zig");
 const surface = @import("../surface.zig");
 
 const dc = d3d.c;
@@ -45,6 +46,8 @@ pub const Description = struct {
     uma: bool = false,
     /// Ticks per second of the direct queue's timestamps; 0 when it has none.
     timestamp_frequency: u64 = 10_000_000,
+    /// What the device offers of each format (`d3d12/format.zig`, `formatsOf`).
+    formats: format.Formats = .none,
 
     /// The adapter's name.
     pub fn name(self: *const Description) []const u8 {
@@ -105,6 +108,18 @@ fn feature(device: *dc.ID3D12Device, f: dc.D3D12_FEATURE, data: anytype) bool {
     return d3d.invoke(device, "CheckFeatureSupport", .{ f, @as(?*anyopaque, @ptrCast(data)), @as(dc.UINT, @sizeOf(@TypeOf(data.*))) }) >= 0;
 }
 
+/// `d3d12/format.zig`'s question about a format, put to a device.
+const FormatQuery = struct {
+    device: *dc.ID3D12Device,
+
+    /// What the device supports of `f`, or null when it does not know the format.
+    pub fn support(self: FormatQuery, f: d3d_format.Dxgi) ?d3d_format.Support {
+        var data: dc.D3D12_FEATURE_DATA_FORMAT_SUPPORT = .{ .Format = f };
+        if (!feature(self.device, dc.D3D12_FEATURE_FORMAT_SUPPORT, &data)) return null;
+        return .{ .s1 = data.Support1, .s2 = data.Support2 };
+    }
+};
+
 /// Fills the capabilities of `d` from `device`.
 fn readDevice(d: *Description, device: *dc.ID3D12Device) void {
     const levels = [_]dc.D3D_FEATURE_LEVEL{ dc.D3D_FEATURE_LEVEL_11_0, dc.D3D_FEATURE_LEVEL_11_1, dc.D3D_FEATURE_LEVEL_12_0, dc.D3D_FEATURE_LEVEL_12_1, dc.D3D_FEATURE_LEVEL_12_2 };
@@ -131,6 +146,7 @@ fn readDevice(d: *Description, device: *dc.ID3D12Device) void {
     }
     var arch: dc.D3D12_FEATURE_DATA_ARCHITECTURE1 = .{};
     if (feature(device, dc.D3D12_FEATURE_ARCHITECTURE1, &arch)) d.uma = arch.UMA != 0;
+    d.formats = d3d_format.formatsOf(FormatQuery{ .device = device });
 
     const desc: dc.D3D12_COMMAND_QUEUE_DESC = .{ .Type = dc.D3D12_COMMAND_LIST_TYPE_DIRECT };
     var raw_queue: ?*anyopaque = null;
@@ -212,9 +228,12 @@ pub const Adapter = struct {
         };
     }
 
-    /// No feature: D3D12 reports one when its slice has landed (`docs/design/d3d12-backend.md`, "Native features on D3D12").
-    pub fn features(_: *const Adapter) FeatureSet {
-        return .empty;
+    /// The features whose slice has landed and the device has (`docs/design/d3d12-backend.md`, "Native features on D3D12"): with
+    /// textures, `depth32float-stencil8` where the format is offered.
+    pub fn features(self: *const Adapter) FeatureSet {
+        var out: FeatureSet = .empty;
+        if (format.depth32Stencil8Supported(&self.desc.formats)) out.insert(.depth32_float_stencil8);
+        return out;
     }
 
     /// The limits it offers (`limitsFor`).
@@ -222,9 +241,9 @@ pub const Adapter = struct {
         return limitsFor(&self.desc);
     }
 
-    /// The surface formats, as render targets, until textures land (B4).
-    pub fn formats(_: *const Adapter) format.Formats {
-        return d3d_surface.formats();
+    /// What the device offers of each format, read when the adapter was described.
+    pub fn formats(self: *const Adapter) format.Formats {
+        return self.desc.formats;
     }
 
     /// Nanoseconds per timestamp tick, 0 when the queue has no timestamps.
@@ -323,9 +342,12 @@ test "a candidate and an identity carry the name, the type, the ids and the driv
     try t.expectEqual(@as(u32, 0x1414), id.vendor_id);
     try t.expectEqual(@as(u32, 0x8c), id.device_id);
     try t.expectEqual(@as(c.WGPUBackendType, c.WGPUBackendType_D3D12), id.backend);
+    // The formats are the described ones; with depth32float-stencil8 among them, so is its feature.
     try t.expect(a.features().eql(.empty));
-    try t.expect(format.resolve(c.WGPUTextureFormat_BGRA8UnormSrgb, &a.formats()) != null);
     try t.expect(format.resolve(c.WGPUTextureFormat_R32Float, &a.formats()) == null);
+    a.desc.formats.set(c.WGPUTextureFormat_Depth32FloatStencil8, .{ .native = dc.DXGI_FORMAT_D32_FLOAT_S8X24_UINT, .caps = .initMany(&.{ .sampled, .depth_stencil_attachment }) });
+    try t.expect(a.features().eql(.initOne(.depth32_float_stencil8)));
+    try t.expect(format.resolve(c.WGPUTextureFormat_Depth32FloatStencil8, &a.formats()) != null);
     try t.expect(a.shaderLacks(.{}) == null);
     try t.expect(a.presentLack() == null);
 }

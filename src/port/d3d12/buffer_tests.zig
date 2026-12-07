@@ -26,11 +26,11 @@ const map_write = c.WGPUBufferUsage_MapWrite;
 const copy_src = c.WGPUBufferUsage_CopySrc;
 const copy_dst = c.WGPUBufferUsage_CopyDst;
 
-const d3d12_only: c.WGPURequestAdapterOptions = .{ .backendType = c.WGPUBackendType_D3D12 };
-const warp_only: c.WGPURequestAdapterOptions = .{ .backendType = c.WGPUBackendType_D3D12, .forceFallbackAdapter = 1 };
+pub const d3d12_only: c.WGPURequestAdapterOptions = .{ .backendType = c.WGPUBackendType_D3D12 };
+pub const warp_only: c.WGPURequestAdapterOptions = .{ .backendType = c.WGPUBackendType_D3D12, .forceFallbackAdapter = 1 };
 
 /// An instance, a D3D12 device and its queue.
-const Rig = struct {
+pub const Rig = struct {
     inst: *instance_mod.Instance,
     adapter: c.WGPUAdapter,
     result: dt.DeviceResult,
@@ -38,7 +38,7 @@ const Rig = struct {
     queue: c.WGPUQueue,
 
     /// On the fake, configured with `cfg`.
-    fn init(self: *Rig, cfg: fake.Config) !void {
+    pub fn init(self: *Rig, cfg: fake.Config) !void {
         var conf = cfg;
         if (conf.adapters.len == 0) conf.adapters = &.{.{ .name = "Arc" }};
         fake.reset(conf);
@@ -46,7 +46,7 @@ const Rig = struct {
     }
 
     /// On `inst` (whose reference it takes), the adapter `options` selects.
-    fn initOn(self: *Rig, inst: *instance_mod.Instance, options: c.WGPURequestAdapterOptions) !void {
+    pub fn initOn(self: *Rig, inst: *instance_mod.Instance, options: c.WGPURequestAdapterOptions) !void {
         self.inst = inst;
         errdefer inst.releasePublic();
         var ar: dt.AdapterResult = .{};
@@ -62,20 +62,20 @@ const Rig = struct {
         self.queue = port.wgpuDeviceGetQueue(self.dev);
     }
 
-    fn deinit(self: *Rig) void {
+    pub fn deinit(self: *Rig) void {
         port.wgpuQueueRelease(self.queue);
         port.wgpuDeviceRelease(self.dev);
         port.wgpuAdapterRelease(self.adapter);
         self.inst.releasePublic();
     }
 
-    fn buffer(self: *Rig, usage: u64, size: u64) c.WGPUBuffer {
+    pub fn buffer(self: *Rig, usage: u64, size: u64) c.WGPUBuffer {
         const d: c.WGPUBufferDescriptor = .{ .usage = usage, .size = size };
         return port.wgpuDeviceCreateBuffer(self.dev, &d);
     }
 
     /// A buffer mapped at creation, filled with `data`, then unmapped.
-    fn filled(self: *Rig, usage: u64, data: []const u8) c.WGPUBuffer {
+    pub fn filled(self: *Rig, usage: u64, data: []const u8) c.WGPUBuffer {
         const d: c.WGPUBufferDescriptor = .{ .usage = usage, .size = data.len, .mappedAtCreation = 1 };
         const b = port.wgpuDeviceCreateBuffer(self.dev, &d);
         const p: [*]u8 = @ptrCast(port.wgpuBufferGetMappedRange(b, 0, data.len).?);
@@ -97,7 +97,7 @@ const Rig = struct {
     const Copy = struct { src: c.WGPUBuffer, src_offset: u64 = 0, dst: c.WGPUBuffer, dst_offset: u64 = 0, size: u64 };
 
     /// The `len` bytes at `offset` of `b` (a `MAP_READ` buffer), mapped for reading once the GPU is done; the caller unmaps.
-    fn read(self: *Rig, b: c.WGPUBuffer, offset: usize, len: usize) ![]const u8 {
+    pub fn read(self: *Rig, b: c.WGPUBuffer, offset: usize, len: usize) ![]const u8 {
         var rec: bt.MapRecord = .{};
         _ = port.wgpuBufferMapAsync(b, c.WGPUMapMode_Read, offset, len, rec.info(process));
         _ = port.wgpuDevicePoll(self.dev, 1, null);
@@ -109,7 +109,7 @@ const Rig = struct {
     }
 
     /// Copies `len` bytes of `b` into a new readback buffer and checks them against `want`.
-    fn expectContents(self: *Rig, b: c.WGPUBuffer, want: []const u8) !void {
+    pub fn expectContents(self: *Rig, b: c.WGPUBuffer, want: []const u8) !void {
         const rb = self.buffer(map_read | copy_dst, want.len);
         defer port.wgpuBufferRelease(rb);
         self.copies(&.{.{ .src = b, .dst = rb, .size = want.len }});
@@ -118,7 +118,7 @@ const Rig = struct {
     }
 };
 
-fn pattern(comptime n: usize, seed: u8) [n]u8 {
+pub fn pattern(comptime n: usize, seed: u8) [n]u8 {
     var out: [n]u8 = undefined;
     for (&out, 0..) |*b, i| b.* = @truncate(i *% 7 +% seed);
     return out;
