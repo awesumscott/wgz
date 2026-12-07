@@ -29,6 +29,9 @@ const sampler_mod = @import("sampler.zig");
 /// wgz's entry points beyond webgpu.h, which `gpu.zig` calls as Zig (docs/design/native-features.md, "Entry points").
 pub const ext = @import("ext.zig");
 
+/// Test builds only: what wgz's own suites use to run the port on its fake driver (`testing.zig`); empty in any other build.
+pub const testing = if (@import("builtin").is_test) @import("testing.zig") else struct {};
+
 const Buffer = buffer_mod.Buffer;
 const Texture = texture_mod.Texture;
 const TextureView = texture_mod.TextureView;

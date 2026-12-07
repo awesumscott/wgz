@@ -112,6 +112,13 @@ pub const Source = struct {
 
     /// Every backend compiled in, from the system.
     pub const system: Source = if (has_d3d12) .{ .vulkan = .system, .d3d12 = .system } else .{ .vulkan = .system };
+
+    /// Test builds only: the Vulkan fake started with one device that has every feature the backend reports
+    /// (`fake_vk.startEveryFeature`), for the suites outside the port (`port.testing`).
+    pub fn everyFeature() Source {
+        if (comptime !@import("builtin").is_test) @compileError("hal.Source.everyFeature is for test builds");
+        return @import("vulkan/fake_vk.zig").startEveryFeature();
+    }
 };
 
 /// Which backends bring up their validation: Vulkan's validation layer (`WGZ_VK_VALIDATION=1`), D3D12's debug layer

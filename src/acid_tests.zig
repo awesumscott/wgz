@@ -69,6 +69,28 @@ test "acid: a creation failure at any point fails render cleanly and leaks nothi
     }
 }
 
+/// The tile of `acid.scenes` named `name`.
+fn sceneTile(comptime name: []const u8) acid.Tile {
+    inline for (acid.scenes) |scene| {
+        inline for (scene.tiles) |tile| if (comptime std.mem.eql(u8, tile.name, name)) return tile;
+    }
+    @compileError("no acid tile " ++ name);
+}
+
+test "acid: r8_storage writes its texture with a compute shader on a device with texture-formats-tier1 (the port's fake driver)" {
+    if (gpu.impl != .port) return error.SkipZigTest;
+    const wgz_port = @import("wgz_port");
+    const instance: gpu.Instance = .{ .handle = (try wgz_port.testing.fakeInstance()).? };
+    gpu.fault.made(); // `Headless.deinit` drops it like an instance of its own
+    var h: Headless = undefined;
+    try h.init(.{ .instance = instance, .software = false, .required_features = &.{.texture_formats_tier1} });
+    defer h.deinit();
+    const scene: acid.Scene = .{ .name = "tier1", .tiles = &.{sceneTile("r8_storage")} };
+    var got: [acid.max_image_bytes]u8 = undefined;
+    try native.readScene(&h, &scene, &got);
+    try std.testing.expectEqual(@as(usize, 0), h.error_count);
+}
+
 test "acid scenes match the references on this target" {
     try runTarget(.{ .optional_features = &acid.optional_features });
 }

@@ -458,6 +458,30 @@ pub fn source() hal.Source {
     return .{ .vulkan = .{ .fake = getter() } };
 }
 
+/// The one device of `startEveryFeature`.
+var every_feature_devices: [1]Device = undefined;
+
+/// Starts the fake with one discrete GPU that gives every feature the Vulkan backend reports (timestamps from graphics and compute,
+/// every format capability, the extended storage formats), and returns it as the Vulkan source: for a suite outside the port that
+/// runs the port on a device no real test machine has (`port.testing`).
+pub fn startEveryFeature() hal.Source {
+    var d: adapter.Description = .{ .device_type = vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU };
+    d.limits.timestampComputeAndGraphics = 1;
+    d.limits.timestampPeriod = 1;
+    adapter.setName(&d, "fake gpu");
+    every_feature_devices = .{.{ .desc = d }};
+    reset(.{ .devices = &every_feature_devices });
+    return source();
+}
+
+test "startEveryFeature's device has the timestamp and format tier features" {
+    _ = startEveryFeature();
+    defer reset(.{});
+    const set = adapter.featuresFor(&every_feature_devices[0].desc);
+    try std.testing.expect(set.contains(.texture_formats_tier2) and set.contains(.timestamp_query));
+    try std.testing.expectEqual(!@import("builtin").target.abi.isAndroid(), set.contains(.timestamp_query_inside_passes));
+}
+
 pub fn getter() vk.InstanceGetter {
     return .{ .gipa = impl.vkGetInstanceProcAddr };
 }
