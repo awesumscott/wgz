@@ -12,6 +12,9 @@ const vk_adapter = @import("vulkan/adapter.zig");
 const device_mod = @import("device.zig");
 const fake = @import("vulkan/fake_vk.zig");
 const port = @import("port.zig");
+const ext = @import("ext.zig");
+const errors_mod = @import("errors.zig");
+const gpu = @import("fake/gpu.zig");
 
 const t = std.testing;
 const vc = vk.c;
@@ -1182,4 +1185,39 @@ test "an adapter below WebGPU's default limits is Unavailable, naming the limit"
     _ = inst.requestAdapter(null, ar.info(spontaneous));
     try eq(c.WGPURequestAdapterStatus_Unavailable, ar.status);
     try t.expectEqualStrings("weak gpu is below WebGPU's minimum for maxTextureDimension2D, so it is not a WebGPU adapter", ar.message());
+}
+
+// ---------------------------------------------------------------- wgz's own entry points (`ext.zig`)
+
+test "require refuses a feature the device lacks in every build, and reports it where the build validates" {
+    fake.reset(.{ .devices = &.{discreteDevice("gpu")} });
+    var s: Stack = undefined;
+    try s.init(null);
+    defer {
+        object.release(s.device);
+        object.release(s.adapter);
+        s.inst.releasePublic();
+    }
+    try t.expect(!ext.require(s.device, .binding_arrays, "wgzRenderPassMultiDraw"));
+    if (errors_mod.validation) {
+        try t.expectEqual(@as(usize, 1), s.dev_result.errors);
+        try t.expectEqualStrings("In wgzRenderPassMultiDraw: the device was not created with the feature binding_arrays", s.dev_result.error_text[0..s.dev_result.error_len]);
+    } else {
+        try t.expectEqual(@as(usize, 0), s.dev_result.errors);
+    }
+    try t.expectEqual(@as(u32, 0), gpu.log.violations);
+}
+
+test "require passes a feature the device was created with, silently" {
+    fake.reset(.{ .devices = &.{discreteDevice("gpu")} });
+    var s: Stack = undefined;
+    try s.init(null);
+    defer {
+        object.release(s.device);
+        object.release(s.adapter);
+        s.inst.releasePublic();
+    }
+    s.device.features.insert(.multi_draw_indirect); // no native slice has landed, so the device is given one
+    try t.expect(ext.require(s.device, .multi_draw_indirect, "wgzRenderPassMultiDraw"));
+    try t.expectEqual(@as(usize, 0), s.dev_result.errors);
 }

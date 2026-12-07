@@ -38,7 +38,7 @@ Unverified, each measured by the slice named:
 
 ## Core and backends
 
-`src/port/` keeps the core; `src/port/vulkan/` and `src/port/d3d12/` hold the backends; `src/port/fake/` the shared parts of the fake drivers. A file outside the two backend directories imports neither `vk.zig` nor `d3d12.zig`, which `check-style` enforces.
+`src/port/` keeps the core; `src/port/vulkan/` and `src/port/d3d12/` hold the backends; `src/port/fake/` the shared parts of the fake drivers. A file outside the two backend directories imports neither `vk.zig` nor `d3d12.zig`, nor any file of those directories but from `hal.zig` and `port.zig`'s test block (which runs the backends' tests), which `check-style` enforces; the port tests on its `not_yet_split` list are exempt until their suites run once per backend.
 
 - Core, unchanged in behaviour: `port.zig`, `object`, `errors`, `events`, `encoder`, `shader_abi`, and the validating, refcounting, state-keeping half of `instance`, `adapter`, `device`, `queue`, `buffer`, `texture`, `sampler`, `layout`, `bind_group`, `pipeline`, `render_pipeline`, `query`, `shader`, `surface`; `state.zig`; `format.zig`'s `Spec`; `translate.zig`, which stays the one walker of the command stream.
 - A core object holds its backend half as `hal: hal.Buffer` (and so on). `hal.zig` declares each as a union over the backends compiled in, and every call is `switch (x) { inline else => |*b| b.f(…) }`. With one backend the union has one field and the switch folds; there is no vtable.
