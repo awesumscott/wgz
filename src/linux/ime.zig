@@ -24,6 +24,11 @@ pub const max_pending = 32;
 /// commit the composition it is resetting, and an engine may commit in its own reset (Chromium's figure for the same rule).
 pub const cancel_discard_ms = 100;
 
+/// Longest composition kept for the focus-loss commit, in UTF-8 bytes (a `Preedit` holds only `input.max_preedit_bytes`), and
+/// the most of fcitx5's pieces gathered. A longer composition is cut there, and a character cut in two is not typed. No more
+/// characters than the input queue holds.
+pub const max_composition_bytes = 1024;
+
 /// Which daemon a client speaks to.
 pub const Flavor = enum { fcitx, ibus };
 
@@ -150,7 +155,7 @@ pub const Client = struct {
     flavor: Flavor,
     ic_buf: [128]u8 = undefined,
     ic_len: usize = 0,
-    pre: [1024]u8 = undefined,
+    pre: [max_composition_bytes]u8 = undefined,
 
     fn ic(self: *const Client) []const u8 {
         return self.ic_buf[0..self.ic_len];
@@ -386,8 +391,10 @@ pub const Ime = struct {
     /// The window may have moved, so the caret's place on the root must be looked up again.
     origin_stale: bool = true,
     preedit_showing: bool = false,
-    /// The last composition delivered, which focus loss commits on a preedit window.
-    last_preedit: input.Preedit = .{},
+    /// The daemon's composition while one shows, unclipped up to `max_composition_bytes`: what focus loss commits on a
+    /// preedit window.
+    composition: [max_composition_bytes]u8 = undefined,
+    composition_len: usize = 0,
     /// The `Want.cancel_gen` last seen.
     cancel_seen: u32 = 0,
     /// After a `Reset`, the daemon's commits and composition updates are dropped until this time (`dbus.nowMs()`), or until a
@@ -422,14 +429,16 @@ pub const Ime = struct {
     }
 
     /// Brings the daemon in line with `want`: connects when focus is wanted, sends focus in and out, and the caret rectangle
-    /// when it changed, and cancels the composition when `want.cancel_gen` moved. Ending the focus resets the composition
-    /// first, discarding it, when text input went off; when the window lost the focus, a preedit window commits the
-    /// composition it showed (an empty `preedit`, then its text) and then resets the daemon's, and a window without preedit
-    /// leaves it to the daemon.
+    /// when it changed, and cancels the composition when `want.cancel_gen` moved. Ending the focus first delivers what the
+    /// daemon has already sent, as still focused; then it resets the composition, discarding it, when text input went off;
+    /// when the window lost the focus, a preedit window commits the composition it showed (an empty `preedit`, then its
+    /// text) and then resets the daemon's, and a window without preedit leaves it to the daemon.
     pub fn sync(self: *Ime, ctx: anytype, want: Want) void {
         const cancel = want.cancel_gen != self.cancel_seen;
         self.cancel_seen = want.cancel_gen; // a cancel made while there is no focus is nothing, then or later
         if (!want.focus) {
+            // What the daemon sent before the focus went is still this window's, and comes first.
+            if (self.focused) self.service(ctx);
             if (self.focused) {
                 self.focused = false;
                 self.caret_sent = null;
@@ -448,6 +457,7 @@ pub const Ime = struct {
             self.focused = true;
             self.caret_sent = null;
         }
+        if (cancel) self.reset(ctx, c) catch return self.drop(ctx);
         if (self.caret_sent == null or self.caret_gen != want.caret_gen or self.origin_stale) {
             const origin = ctx.imeOrigin() orelse return;
             const rect: [4]i32 = .{
@@ -463,7 +473,6 @@ pub const Ime = struct {
                 self.caret_sent = rect;
             }
         }
-        if (cancel) self.reset(ctx, c) catch return self.drop(ctx);
     }
 
     /// The focus the daemon knows of ends: text input went off (`text_on` false), or the window lost the focus.
@@ -471,10 +480,12 @@ pub const Ime = struct {
         if (!text_on) {
             self.reset(ctx, c) catch return self.drop(ctx);
         } else if (self.want_preedit and self.preedit_showing) {
-            const p = self.last_preedit;
             self.clearPreedit(ctx);
-            self.typeUtf8(ctx, p.text());
+            self.typeUtf8(ctx, self.composition[0..self.composition_len]);
             self.reset(ctx, c) catch return self.drop(ctx);
+            // `reset` saw no composition showing, but there was one: the daemon's own commit of it is dropped, even when the
+            // focus is back before that commit is read.
+            self.discard_until = dbus.nowMs() + cancel_discard_ms;
         }
         c.focus(false) catch self.drop(ctx);
     }
@@ -542,7 +553,8 @@ pub const Ime = struct {
                 const pre = input.Preedit.fromUtf8(p.text, if (p.cursor) |k| .{ .start = @intCast(@min(k, std.math.maxInt(u16))), .end = @intCast(@min(k, std.math.maxInt(u16))) } else null);
                 ctx.imePreedit(pre);
                 self.preedit_showing = p.text.len > 0;
-                if (self.preedit_showing) self.last_preedit = pre;
+                self.composition_len = @min(p.text.len, max_composition_bytes);
+                @memcpy(self.composition[0..self.composition_len], p.text[0..self.composition_len]);
             },
             .reply => |r| {
                 for (0..self.len) |i| {

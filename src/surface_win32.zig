@@ -480,8 +480,10 @@ pub const Composition = struct {
     /// `GCS_COMPATTR`: one attribute byte per unit; `len` of them.
     attrs: [max_units]u8 = undefined,
 
-    /// Longest composition read, in UTF-16 units (a `Preedit` holds fewer bytes than this in any case).
-    pub const max_units = input.max_preedit_bytes;
+    /// Longest composition read, in UTF-16 units: a `Preedit` clips it to `input.max_preedit_bytes`, while focus loss commits
+    /// all of it. A longer composition is cut here. Twice the preedit's bytes, and half the input queue, so the commit's
+    /// `text` events fit.
+    pub const max_units = 512;
 };
 
 /// A wgz-owned child window of a host-provided parent. Heap-allocated: the WndProc keeps a pointer to it.
@@ -513,8 +515,12 @@ pub const ChildWindow = struct {
     preedit: bool,
     /// Window thread only: a non-empty `preedit` was delivered and no empty one has followed yet.
     preedit_active: bool = false,
-    /// Window thread only: the last non-empty `preedit` delivered, which focus loss commits.
-    last_preedit: input.Preedit = .{},
+    /// Window thread only: the IME's composition while a `preedit` of it shows, unclipped up to `Composition.max_units`
+    /// UTF-16 units, which focus loss commits.
+    composition: [Composition.max_units]u16 = undefined,
+    composition_len: usize = 0,
+    /// Window thread only: inside the window's own `CPS_CANCEL`, when a result the IME makes is not typed.
+    cancelling: bool = false,
     /// Counts `cancelComposition` calls (any thread); the window thread cancels when it sees it move (`cancel_seen`).
     cancel_req: std.atomic.Value(u32) = .init(0),
     cancel_seen: u32 = 0,
@@ -717,11 +723,14 @@ pub const ChildWindow = struct {
         _ = self.imm.setCandidateWindow(self.imm.ctx, himc, &cand);
     }
 
-    /// Window thread: cancels the IME's composition, with no result string, and clears the one the consumer sees. The IME's own
-    /// empty `WM_IME_COMPOSITION` and `WM_IME_ENDCOMPOSITION`, when it sends them, clear it first; either way it is one.
+    /// Window thread: cancels the IME's composition and clears the one the consumer sees. `CPS_CANCEL` makes no result string,
+    /// but an IME may commit what it is told to cancel: the `WM_IME_COMPOSITION` messages it sends meanwhile are not passed
+    /// on, so nothing is typed (`WM_IME_ENDCOMPOSITION` clears the `preedit` first when it comes; either way it is one).
     fn cancelIme(self: *ChildWindow) void {
         if (self.imm.getContext(self.imm.ctx, self.hwnd)) |himc| {
+            self.cancelling = true;
             _ = self.imm.notify(self.imm.ctx, himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+            self.cancelling = false;
             _ = self.imm.releaseContext(self.imm.ctx, self.hwnd, himc);
         }
         self.clearPreedit();
@@ -749,16 +758,20 @@ pub const ChildWindow = struct {
         if (attr_bytes < @as(i32, @intCast(out.len))) @memset(out.attrs[0..out.len], 0);
     }
 
-    /// Window thread: delivers the composition now in the IME as a `preedit` (an empty one clears it).
+    /// Window thread: delivers the composition now in the IME as a `preedit` (an empty one clears it). Without the focus
+    /// (a composition posted before `WM_KILLFOCUS`, or sent after it) the IME's composition is cancelled instead: nothing
+    /// composes once `focus == false` is delivered.
     fn pushComposition(self: *ChildWindow) void {
         if (!self.text_input_.load(.acquire)) return;
         var comp: Composition = .{};
         self.readComposition(&comp);
         if (comp.len == 0) return self.clearPreedit();
+        if (!self.focused) return self.cancelIme();
         const range = input.imeTargetRange(comp.attrs[0..comp.len]) orelse input.PreeditRange{ .start = comp.cursor, .end = comp.cursor };
         const p = input.Preedit.fromUtf16(comp.units[0..comp.len], range);
         self.preedit_active = !p.isEmpty();
-        if (self.preedit_active) self.last_preedit = p;
+        @memcpy(self.composition[0..comp.len], comp.units[0..comp.len]);
+        self.composition_len = comp.len;
         _ = self.input.push(.{ .preedit = p });
     }
 
@@ -1002,11 +1015,10 @@ fn childProc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) callconv(.win
             if (self.preedit_active) {
                 // Focus loss keeps the composition: the consumer gets what it showed as text, and the IME's copy is cancelled
                 // so it is not committed a second time.
-                const p = self.last_preedit;
                 self.clearPreedit();
-                var it = std.unicode.Utf8View.initUnchecked(p.text()).iterator();
-                while (it.nextCodepoint()) |cp| if (self.text_input_.load(.acquire) and input.isTextCodepoint(cp)) {
-                    _ = self.input.push(.{ .text = cp });
+                var pair: input.Utf16Assembler = .{};
+                for (self.composition[0..self.composition_len]) |u| if (pair.push(u)) |cp| {
+                    if (self.text_input_.load(.acquire) and input.isTextCodepoint(cp)) _ = self.input.push(.{ .text = cp });
                 };
                 self.cancelIme();
             }
@@ -1016,6 +1028,7 @@ fn childProc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) callconv(.win
             return 0;
         },
         input.wm.ime_composition => {
+            if (self.cancelling) return 0; // see `cancelIme`
             if (!self.preedit) return self.imm.defProc(self.imm.ctx, hwnd, msg, wparam, lparam);
             return self.onImeComposition(msg, wparam, lparam);
         },
@@ -1031,7 +1044,9 @@ fn childProc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) callconv(.win
             return self.imm.defProc(self.imm.ctx, hwnd, msg, wparam, shown);
         },
         WM_WGZ_TEXT_INPUT => {
-            self.apply_posted.store(false, .release);
+            // A read-modify-write, not a store: a store could be ordered after the loads in `applyTextInput`, and a caller
+            // that saw the flag still set would post nothing while its change went unread.
+            _ = self.apply_posted.swap(false, .acq_rel);
             self.applyTextInput();
             return 0;
         },

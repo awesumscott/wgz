@@ -691,6 +691,48 @@ test "ime: losing focus commits the composition showing, and one the daemon clea
     }
 }
 
+test "ime: losing focus commits the daemon's whole composition, not the preedit's clipped copy" {
+    for ([_]ime.Flavor{ .fcitx, .ibus }) |flavor| {
+        var env = try Env.isolate(T.allocator);
+        defer env.restore();
+        const f = try startFake(&env, flavor);
+        defer f.stop();
+        var im: ime.Ime = .{ .alloc = T.allocator, .want_preedit = true };
+        defer im.deinit();
+        var ctx: Ctx = .{};
+        defer ctx.deinit();
+        im.sync(&ctx, want_focus);
+        const n = input.max_preedit_bytes / 3 + 20; // past the clip
+        const long: [3 * n]u8 = @bitCast(@as([n][3]u8, @splat("한".*)));
+        try f.emitPreedit(&long, 0);
+        try pumpUntil(&im, &ctx, 1);
+        try T.expect(ctx.ev.items[0].preedit.text().len < long.len);
+        im.sync(&ctx, .{ .focus = false, .caret_gen = 1, .caret = .{} });
+        try T.expectEqual(@as(usize, 2 + n), ctx.ev.items.len);
+        for (ctx.ev.items[2..]) |e| try T.expectEqual(@as(u21, 0xD55C), e.text);
+    }
+}
+
+test "ime: a cancel is applied when the window's origin cannot be had" {
+    for ([_]ime.Flavor{ .fcitx, .ibus }) |flavor| {
+        var env = try Env.isolate(T.allocator);
+        defer env.restore();
+        const f = try startFake(&env, flavor);
+        defer f.stop();
+        var im: ime.Ime = .{ .alloc = T.allocator, .want_preedit = true };
+        defer im.deinit();
+        var ctx: Ctx = .{ .origin = null };
+        defer ctx.deinit();
+        im.sync(&ctx, want_focus);
+        try waitCount(f, .focus_in, 1);
+        var cancel = want_focus;
+        cancel.cancel_gen = 1;
+        im.sync(&ctx, cancel);
+        try waitCount(f, .reset, 1);
+        try T.expectEqual(@as(?[4]i32, null), f.last(.cursor)); // and the caret is still owed
+    }
+}
+
 test "ime: the fake's preedit caret is a byte offset for both flavours, in emitPreedit and in an answer" {
     for ([_]ime.Flavor{ .fcitx, .ibus }) |flavor| {
         var env = try Env.isolate(T.allocator);
