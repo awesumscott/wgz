@@ -599,6 +599,14 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
+- [ ] `01M98T2FN` Coverage: close the DXIL arc's uncovered lines
+
+  <details><summary>DXIL arc gate at ba9c562: every test leg passed; coverage 99.77%…</summary>
+
+  DXIL arc gate at ba9c562: every test leg passed; coverage 99.77% (36448/36533) vs 100% baseline. DXIL's share (27 lines): port/wgsl/dxc_validator.cpp 9, dxil/text.zig 5, dxil/decode.zig 3, dxil/signature.zig 3, dxil/dis.zig 2, dxil/check.zig 2, dxil/golden.zig 1, dxil/llvm.zig 1, dxil/emit.zig 1. Cover each or delete what is unreachable (never exclude). The D3D12 lines (fake_d3d12 49, device 3, commands 2, surface 1) and hal.zig/vulkan/device.zig 1 each belong to the D3D12 and Vulkan 1.1 arcs' gates. object.zig:39 is the known kcov closing-brace artifact. When done, raise the baseline only with --update if the D3D12/1.1 arcs are not yet in, or leave it for their gates.
+
+  </details>
+
 - [?] `01M6SABMM` (seq 13) Metal backend for the port: MSL compiled on device, a Mac-built metallib, or no Apple target?
 
   <details><summary>MSL on the device puts a compiler back in the runtime path; a metallib…</summary>
