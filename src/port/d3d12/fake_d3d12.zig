@@ -28,6 +28,10 @@ pub const Adapter = struct {
     vendor_id: u32 = 0x8086,
     device_id: u32 = 0x56a0,
     dedicated_memory: u64 = 16 << 30,
+    /// `SharedSystemMemory`: the system memory it may use.
+    shared_memory: u64 = 8 << 30,
+    /// `MaxGPUVirtualAddressBitsPerResource`.
+    va_bits: u32 = 40,
     /// What `CheckInterfaceSupport` gives as the user-mode driver's version; 0 answers `DXGI_ERROR_UNSUPPORTED`.
     driver_version: u64 = 0x001f_0000_0065_15e6,
     /// The highest feature level; below 11_0, `D3D12CreateDevice` fails.
@@ -74,6 +78,8 @@ pub const warp: Adapter = .{
     .vendor_id = 0x1414,
     .device_id = 0x8c,
     .dedicated_memory = 0,
+    .shared_memory = 16 << 30,
+    .va_bits = 32,
     .driver_version = 0x000a_0000_6578_0001,
     .shader_model = dc.D3D_SHADER_MODEL_6_7,
     .uma = true,
@@ -352,6 +358,7 @@ fn getDesc1(this: [*c]dc.IDXGIAdapter1, desc: [*c]dc.DXGI_ADAPTER_DESC1) callcon
         .VendorId = cfg.vendor_id,
         .DeviceId = cfg.device_id,
         .DedicatedVideoMemory = cfg.dedicated_memory,
+        .SharedSystemMemory = cfg.shared_memory,
         .AdapterLuid = luidOf(a.index),
         .Flags = if (a.index == null) dc.DXGI_ADAPTER_FLAG_SOFTWARE else 0,
     };
@@ -499,6 +506,11 @@ fn checkFeatureSupport(this: [*c]dc.ID3D12Device, feature: dc.D3D12_FEATURE, dat
             if (gpu.bad(size != @sizeOf(@TypeOf(a.*)), @src())) return d3d.E_INVALIDARG;
             a.UMA = @intFromBool(cfg.uma);
             a.CacheCoherentUMA = @intFromBool(cfg.uma);
+        },
+        dc.D3D12_FEATURE_GPU_VIRTUAL_ADDRESS_SUPPORT => {
+            const v: *dc.D3D12_FEATURE_DATA_GPU_VIRTUAL_ADDRESS_SUPPORT = @ptrCast(@alignCast(data.?));
+            if (gpu.bad(size != @sizeOf(@TypeOf(v.*)), @src())) return d3d.E_INVALIDARG;
+            v.* = .{ .MaxGPUVirtualAddressBitsPerResource = cfg.va_bits, .MaxGPUVirtualAddressBitsPerProcess = 47 };
         },
         else => return d3d.E_INVALIDARG,
     }

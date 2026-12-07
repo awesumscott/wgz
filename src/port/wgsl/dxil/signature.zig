@@ -304,9 +304,22 @@ const pixel_io_outputs = [_]Element{
     .{ .name = "SV_Coverage", .kind = .coverage, .comp = .u32, .cols = 1, .row = null, .used = 1 },
 };
 
-fn fixture(name: []const u8) !container.Container {
-    for (container.dxc_fixtures) |f| if (std.mem.eql(u8, f.name, name)) return container.parse(testing.allocator, f.bytes);
-    return error.TestUnexpectedResult;
+fn fixture(comptime name: []const u8) !container.Container {
+    const bytes = comptime for (container.dxc_fixtures) |f| {
+        if (std.mem.eql(u8, f.name, name)) break f.bytes;
+    } else @compileError("no DXC fixture " ++ name);
+    return container.parse(testing.allocator, bytes);
+}
+
+test "the signature and PSV0 writers free what they built when an allocation fails" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn f(a: Allocator) !void {
+            a.free(try writeSignature(a, &pixel_io_inputs, false));
+            a.free(try writePsv(a, .{ .stage = .vertex, .entry = "main", .inputs = &vertex_io_inputs, .outputs = &vertex_io_outputs, .dependencies = &@as([20]u32, @splat(0)), .resources = &.{
+                .{ .class = .uav, .kind = .raw_buffer, .space = 1, .register = 0 },
+            } }));
+        }
+    }.f, .{});
 }
 
 fn expectPart(c: container.Container, code: *const [4]u8, got: []const u8) !void {

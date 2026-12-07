@@ -254,7 +254,7 @@ pub fn main(init: std.process.Init) !void {
     defer it.deinit();
     _ = it.next();
     while (it.next()) |a| {
-        if (std.mem.eql(u8, a, "--inject")) do_inject = true else if (std.mem.eql(u8, a, "--d3d12")) backend = .d3d12 else if (std.mem.eql(u8, a, "--warp")) {
+        if (std.mem.eql(u8, a, "--inject")) do_inject = true else if (std.mem.eql(u8, a, "--vulkan")) backend = .vulkan else if (std.mem.eql(u8, a, "--d3d12")) backend = .d3d12 else if (std.mem.eql(u8, a, "--warp")) {
             fallback = true;
         } else if (std.fmt.parseFloat(f64, a)) |v| {
             seconds = v;

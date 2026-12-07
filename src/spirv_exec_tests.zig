@@ -21,12 +21,11 @@
 //! shader ABI, and the lines are held to the interpreter alone. `naga_refuses` is about naga and does not apply to it, and the
 //! entries of `naga_results` marked `port` are the departures of the port's Vulkan drivers, which the others are not.
 //!
-//! A Windows port build with the D3D12 backend (`-Dgpu-backends=vulkan,d3d12`; `zig build exec-d3d12` until D3D12 is in the
-//! default set) runs the same lines a fourth way: the DXIL emitter's container for `wgz_exec`, on the port's D3D12 device on the GPU
-//! and on WARP, held to the interpreter (`docs/design/d3d12-backend.md`, "Shaders"). Its departures are the `naga_results` entries
-//! of the `dxil` leg.
+//! On the port's D3D12 device (the `d3d12` and `warp` legs of `test-windows`) the lines run a fourth way instead: the DXIL
+//! emitter's container for `wgz_exec`, held to the interpreter (`docs/design/d3d12-backend.md`, "Shaders"). Its departures are the
+//! `naga_results` entries of the `dxil` leg. The differential leg runs each line through the SPIR-V on Vulkan and the DXIL on
+//! D3D12 on one GPU and holds them to each other too, the listed lines aside.
 const std = @import("std");
-const builtin = @import("builtin");
 const cases = @import("wgsl_cases");
 const wgsl = @import("port/wgsl/wgsl.zig");
 const abi = @import("shader_abi");
@@ -149,87 +148,83 @@ const Tally = struct {
     failed: usize = 0,
 };
 
-/// Runs every `lower` and `exec` case's lines on `h` through `legs`.
-fn runAll(h: *Headless, legs: Legs) !Tally {
+/// The devices a run's legs dispatch on: every leg on `main`, but DXIL on `dxil` when it is given (the differential run takes
+/// SPIR-V through Vulkan and DXIL through D3D12 on one GPU).
+const Devices = struct {
+    main: *Headless,
+    dxil: ?*Headless = null,
+
+    fn of(d: Devices, leg: Leg) *Headless {
+        return if (leg == .dxil) d.dxil orelse d.main else d.main;
+    }
+};
+
+/// Runs every `lower` and `exec` case's lines on `devs` through `legs`.
+fn runAll(devs: Devices, legs: Legs) !Tally {
     var tally: Tally = .{};
     for (cases.all) |case| {
         if (!std.mem.eql(u8, case.phase, "lower") and !std.mem.eql(u8, case.phase, "exec")) continue;
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
-        try runCase(arena.allocator(), h, &tally, legs, case.phase, case.name, case.text);
+        try runCase(arena.allocator(), devs, &tally, legs, case.phase, case.name, case.text);
     }
     return tally;
 }
 
-/// The legs of the main test: WGSL through naga (not in a port build, whose modules are compiled) and the emitted SPIR-V.
-const main_legs: Legs = if (gpu.impl == .port) .initOne(.spirv) else .initMany(&.{ .wgsl, .spirv });
+/// The legs of the main test on a device of `backend`: WGSL through naga and the emitted SPIR-V on wgpu-native; on the port, whose
+/// modules are compiled, the payload its backend takes: SPIR-V on Vulkan, DXIL on D3D12.
+fn mainLegs(backend: gpu.BackendType) Legs {
+    if (gpu.impl != .port) return .initMany(&.{ .wgsl, .spirv });
+    return .initOne(if (backend == .d3d12) .dxil else .spirv);
+}
 
-test "every run line agrees across naga's WGSL, naga's reading of the emitted SPIR-V and the IR interpreter" {
+test "every run line agrees across the legs this device takes (naga's WGSL, the emitted SPIR-V or DXIL) and the IR interpreter" {
     var h: Headless = undefined;
     try h.init(.{});
     defer h.deinit();
-    const tally = try runAll(&h, main_legs);
-    std.debug.print("spirv/exec on {s}: {d} run lines agree three ways, {d} through WGSL and the interpreter only because naga refuses their SPIR-V as listed, {d} listed naga deviations; not on the GPU:", .{ @tagName(h.info.backend), tally.three_way, tally.refused_lines, tally.deviations });
+    const legs = mainLegs(h.info.backend);
+    const tally = try runAll(.{ .main = &h }, legs);
+    std.debug.print("exec on {s} ({s}): {d} run lines agree three ways, {d} through WGSL and the interpreter only because naga refuses their SPIR-V as listed, {d} listed naga deviations; not on the GPU:", .{ @tagName(h.info.backend), h.info.name(), tally.three_way, tally.refused_lines, tally.deviations });
     for (std.enums.values(Skip)) |s| std.debug.print(" {d} {s}", .{ tally.skipped.get(s), @tagName(s) });
     std.debug.print("\n", .{});
     try std.testing.expectEqual(@as(usize, 0), tally.failed);
     try std.testing.expectEqual(if (naga_lists_apply) naga_refuses.len else 0, tally.refused);
-    try std.testing.expectEqual(deviationsOf(main_legs, h.info), tally.deviations);
+    try std.testing.expectEqual(deviationsOf(legs, .{ .main = &h }), tally.deviations);
     try std.testing.expect(tally.three_way >= 300);
 }
 
-/// How many `naga_results` entries apply to a run of `legs` on the adapter `info`.
-fn deviationsOf(legs: Legs, info: gpu.AdapterInfo) usize {
+test "differential: every run line agrees between the emitted SPIR-V through Vulkan and the emitted DXIL through D3D12 on the GPU" {
+    if (!Headless.differentialRun()) return error.SkipZigTest;
+    var vk: Headless = undefined;
+    try vk.init(.{ .backend = .vulkan, .software = false });
+    defer vk.deinit();
+    var dx: Headless = undefined;
+    try dx.init(.{ .backend = .d3d12, .software = false });
+    defer dx.deinit();
+    const devs: Devices = .{ .main = &vk, .dxil = &dx };
+    const legs: Legs = .initMany(&.{ .spirv, .dxil });
+    const tally = try runAll(devs, legs);
+    std.debug.print("exec, Vulkan against D3D12 on {s}: {d} run lines agree, {d} listed deviations\n", .{ dx.info.name(), tally.three_way, tally.deviations });
+    try std.testing.expectEqual(@as(usize, 0), tally.failed);
+    try std.testing.expectEqual(deviationsOf(legs, devs), tally.deviations);
+    try std.testing.expect(tally.three_way >= 300);
+}
+
+/// How many `naga_results` entries apply to a run of `legs` on `devs`.
+fn deviationsOf(legs: Legs, devs: Devices) usize {
     var n: usize = 0;
     for (naga_results) |d| {
-        if (legs.contains(d.leg) and resultApplies(d, info)) n += 1;
+        if (legs.contains(d.leg) and resultApplies(d, devs.of(d.leg).info)) n += 1;
     }
     return n;
 }
 
-/// Whether this build runs the DXIL leg: a Windows port build with the D3D12 backend.
-const dxil_leg = gpu.impl == .port and builtin.target.os.tag == .windows and std.mem.indexOfScalar(gpu.BackendType, gpu.backends, .d3d12) != null;
-
-test "every run line agrees between the emitted DXIL on D3D12, on the GPU and on WARP, and the IR interpreter" {
-    if (!dxil_leg) return error.SkipZigTest;
-    for ([_]bool{ false, true }) |warp| {
-        var h: Headless = undefined;
-        try h.init(.{ .backend = .d3d12, .software = warp });
-        defer h.deinit();
-        const tally = try runAll(&h, .initOne(.dxil));
-        std.debug.print("dxil/exec on D3D12 on {s}: {d} run lines agree with the interpreter, {d} listed deviations; not on the GPU:", .{ h.info.name(), tally.three_way, tally.deviations });
-        for (std.enums.values(Skip)) |sk| std.debug.print(" {d} {s}", .{ tally.skipped.get(sk), @tagName(sk) });
-        std.debug.print("\n", .{});
-        try std.testing.expectEqual(@as(usize, 0), tally.failed);
-        try std.testing.expectEqual(deviationsOf(.initOne(.dxil), h.info), tally.deviations);
-        try std.testing.expect(tally.three_way >= 300);
-    }
-}
-
-test "an r32float storage texture written by the emitted DXIL on D3D12, on the GPU and on WARP, holds what the shader means" {
-    if (!dxil_leg) return error.SkipZigTest;
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const text = for (texts.all) |t| {
-        if (std.mem.eql(u8, t.name, "storage_r32float")) break t.text;
-    } else return error.TestUnexpectedResult;
-    const compiled = try wgsl.compile(a, .{ .path = "storage_r32float", .text = text });
-    const reflection = try abiReflection(a, (try wgsl.spirv.emit(a, &compiled.module.?, .{})).reflection);
-    const emitted = try wgsl.dxil.emit(a, &compiled.module.?, .{});
+/// The DXIL emitter's container for each entry point of `m`, as a shader module takes them.
+fn dxilEntries(a: Allocator, m: *const ir.Module) ![]abi.WgzDxilEntry {
+    const emitted = try wgsl.dxil.emit(a, m, .{});
     const entries = try a.alloc(abi.WgzDxilEntry, emitted.entries.len);
     for (emitted.entries, entries) |e, *x| x.* = .{ .container = e.bytes.ptr, .size = e.bytes.len, .system = @fromBackingInt(@intCast(@backingInt(e.system))) };
-    for ([_]bool{ false, true }) |warp| {
-        var h: Headless = undefined;
-        try h.init(.{ .backend = .d3d12, .software = warp });
-        defer h.deinit();
-        const bytes = (try storageTextureRun(a, &h, .{ .dxil = .{ .entries = entries, .reflection = reflection } })) orelse {
-            std.debug.print("the DXIL does not run: {s}\n", .{h.lastError()});
-            return error.TestUnexpectedResult;
-        };
-        const vals = std.mem.bytesAsSlice(f32, bytes);
-        for (0..8) |y| for (0..8) |x| try std.testing.expectEqual(@as(f32, @floatFromInt(x + y * 100)), vals[y * 8 + x]);
-    }
+    return entries;
 }
 
 /// Runs entry point `main` of `code`, which writes the `r32float` storage texture at group 0, binding 0, over 2x2 workgroups,
@@ -262,7 +257,7 @@ fn storageTextureRun(a: Allocator, h: *Headless, code: Code) !?[]u8 {
     return if (h.error_count != errors) null else bytes;
 }
 
-test "an r32float storage texture written by the emitted SPIR-V matches the one its WGSL writes" {
+test "an r32float storage texture written by the emitted SPIR-V (DXIL on the port's D3D12) matches the one its WGSL writes" {
     var h: Headless = undefined;
     try h.init(.{});
     defer h.deinit();
@@ -278,8 +273,10 @@ test "an r32float storage texture written by the emitted SPIR-V matches the one 
     try std.testing.expectEqual(@as(?[]const u8, null), try wgsl.spirv.check.typesOf(a, words));
     // The port takes the 1.1 words on its 1.1 path (`WGZ_VK_FORCE_1_1`): the write there waits on the texel being inside.
     const words_1_1 = if (gpu.impl == .port) (try wgsl.spirv.emit(a, &compiled.module.?, .{ .vulkan_1_1 = true })).words else &.{};
-    const via_spirv = (try storageTextureRun(a, &h, .{ .spirv = .{ .words = words, .words_1_1 = words_1_1, .reflection = try abiReflection(a, emitted.reflection) } })) orelse {
-        std.debug.print("the SPIR-V does not run: {s}\n", .{h.lastError()});
+    const reflection = try abiReflection(a, emitted.reflection);
+    const code: Code = if (mainLegs(h.info.backend).contains(.dxil)) .{ .dxil = .{ .entries = try dxilEntries(a, &compiled.module.?), .reflection = reflection } } else .{ .spirv = .{ .words = words, .words_1_1 = words_1_1, .reflection = reflection } };
+    const via_spirv = (try storageTextureRun(a, &h, code)) orelse {
+        std.debug.print("the emitted code does not run: {s}\n", .{h.lastError()});
         return error.TestUnexpectedResult;
     };
     // A port build has no WGSL leg (see the header): there the texels are held to what the shader means.
@@ -327,7 +324,7 @@ fn skipOf(gpa: Allocator, m: *const ir.Module, fi: ir.FuncId) Allocator.Error!?S
 }
 
 /// Compiles `text`, then runs each of its functions' run lines.
-fn runCase(a: Allocator, h: *Headless, tally: *Tally, legs: Legs, phase: []const u8, name: []const u8, text: []const u8) !void {
+fn runCase(a: Allocator, devs: Devices, tally: *Tally, legs: Legs, phase: []const u8, name: []const u8, text: []const u8) !void {
     const result = try wgsl.compile(a, .{ .path = name, .text = text });
     const m = &result.module.?;
     const header = try interp.parseHeader(a, m, text);
@@ -344,7 +341,7 @@ fn runCase(a: Allocator, h: *Headless, tally: *Tally, legs: Legs, phase: []const
             tally.skipped.getPtr(s).* += runs.items.len;
             continue;
         }
-        try runFunction(a, h, tally, legs, .{ .phase = phase, .name = name, .text = text, .m = m }, fi, runs.items);
+        try runFunction(a, devs, tally, legs, .{ .phase = phase, .name = name, .text = text, .m = m }, fi, runs.items);
     }
 }
 
@@ -637,7 +634,7 @@ fn gpuAgree(x: V, y: V) bool {
 }
 
 /// Runs the lines `runs` of function `fi` through the GPU's `legs` and the interpreter, and compares.
-fn runFunction(a: Allocator, h: *Headless, tally: *Tally, legs: Legs, case: Case, fi: ir.FuncId, runs: []const interp.Run) !void {
+fn runFunction(a: Allocator, devs: Devices, tally: *Tally, legs: Legs, case: Case, fi: ir.FuncId, runs: []const interp.Run) !void {
     // The harness's bindings take the first group the case does not use.
     var group: u32 = 0;
     for (case.m.globals) |g| if (g.binding) |b| {
@@ -672,7 +669,7 @@ fn runFunction(a: Allocator, h: *Headless, tally: *Tally, legs: Legs, case: Case
     const out_stride = pool.stride(out_type);
     const label = try std.fmt.allocPrint(a, "{s}/{s}", .{ case.phase, case.name });
     var via: std.EnumArray(Leg, ?[]u8) = .initFill(null);
-    if (legs.contains(.wgsl)) switch (try dispatch(a, h, .{ .wgsl = text }, group, input, out_stride * n, n)) {
+    if (legs.contains(.wgsl)) switch (try dispatch(a, devs.of(.wgsl), .{ .wgsl = text }, group, input, out_stride * n, n)) {
         .bytes => |bytes| via.set(.wgsl, bytes),
         .refused => |why| {
             std.debug.print("{s}: {s}: the WGSL does not run: {s}\n", .{ label, f.name, why });
@@ -696,7 +693,7 @@ fn runFunction(a: Allocator, h: *Headless, tally: *Tally, legs: Legs, case: Case
     }
     const reflection = try abiReflection(a, out.reflection);
     const words_1_1 = if (gpu.impl == .port) (try wgsl.spirv.emit(a, &only, .{ .vulkan_1_1 = true })).words else &.{};
-    if (legs.contains(.spirv)) switch (try dispatch(a, h, .{ .spirv = .{ .words = out.words, .words_1_1 = words_1_1, .reflection = reflection } }, group, input, out_stride * n, n)) {
+    if (legs.contains(.spirv)) switch (try dispatch(a, devs.of(.spirv), .{ .spirv = .{ .words = out.words, .words_1_1 = words_1_1, .reflection = reflection } }, group, input, out_stride * n, n)) {
         .bytes => |bytes| via.set(.spirv, bytes),
         .refused => |why| {
             const known = if (!naga_lists_apply) null else for (naga_refuses) |r| {
@@ -711,14 +708,12 @@ fn runFunction(a: Allocator, h: *Headless, tally: *Tally, legs: Legs, case: Case
         },
     };
     if (legs.contains(.dxil)) {
-        const emitted = wgsl.dxil.emit(a, &only, .{}) catch |e| {
+        const entries = dxilEntries(a, &only) catch |e| {
             std.debug.print("{s}: {s}: the DXIL emitter refuses it: {t}\n", .{ label, f.name, e });
             tally.failed += runs.len;
             return;
         };
-        const entries = try a.alloc(abi.WgzDxilEntry, emitted.entries.len);
-        for (emitted.entries, entries) |e, *x| x.* = .{ .container = e.bytes.ptr, .size = e.bytes.len, .system = @fromBackingInt(@intCast(@backingInt(e.system))) };
-        switch (try dispatch(a, h, .{ .dxil = .{ .entries = entries, .reflection = reflection } }, group, input, out_stride * n, n)) {
+        switch (try dispatch(a, devs.of(.dxil), .{ .dxil = .{ .entries = entries, .reflection = reflection } }, group, input, out_stride * n, n)) {
             .bytes => |bytes| via.set(.dxil, bytes),
             .refused => |why| {
                 std.debug.print("{s}: {s}: the DXIL does not run: {s}\n", .{ label, f.name, why });
@@ -743,7 +738,7 @@ fn runFunction(a: Allocator, h: *Headless, tally: *Tally, legs: Legs, case: Case
             ran = true;
             const agrees = interp.approxEqual(mine, x, run.tolerance) and interp.approxEqual(run.result.?, x, run.tolerance);
             const l = for (naga_results) |d| {
-                if (d.leg == leg and std.mem.eql(u8, d.case, label) and std.mem.eql(u8, d.line, run.line) and resultApplies(d, h.info)) break true;
+                if (d.leg == leg and std.mem.eql(u8, d.case, label) and std.mem.eql(u8, d.line, run.line) and resultApplies(d, devs.of(leg).info)) break true;
             } else false;
             listed.set(leg, l);
             if (!l) {
@@ -753,12 +748,15 @@ fn runFunction(a: Allocator, h: *Headless, tally: *Tally, legs: Legs, case: Case
                 ok = false;
             } else tally.deviations += 1;
         }
-        // The legs that ran and are not listed agree with each other: exactly, floats within 2 ULP.
+        // The legs that ran and are not listed agree with each other: exactly, floats within 2 ULP or, on two
+        // backends (the differential run) within the run line's tolerance, which is WGSL's accuracy for the built-in, since each
+        // backend's compiler lowers it its own way (measured: `atan2` through DXIL is DXC's expansion of `Atan`, 1.2e-5 from the
+        // Arc's Vulkan `Atan2`).
         for (std.enums.values(Leg)) |x| for (std.enums.values(Leg)) |y| {
             if (@backingInt(x) >= @backingInt(y) or listed.get(x) or listed.get(y)) continue;
             const p = got.get(x) orelse continue;
             const q = got.get(y) orelse continue;
-            ok = ok and gpuAgree(p, q);
+            ok = ok and (gpuAgree(p, q) or (devs.of(x) != devs.of(y) and interp.approxEqual(p, q, run.tolerance)));
         };
         if (!ok) {
             std.debug.print("{s}: `{s}`\n  interpreter {any}\n  wgsl {any}\n  spirv {any}\n  dxil {any}\n", .{ label, run.line, mine, got.get(.wgsl), got.get(.spirv), got.get(.dxil) });

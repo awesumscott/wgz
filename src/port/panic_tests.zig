@@ -4,7 +4,6 @@ const std = @import("std");
 const c = @import("c");
 const object = @import("object.zig");
 const instance_mod = @import("instance.zig");
-const fake = @import("vulkan/fake_vk.zig");
 
 /// Any object kind: `cast` looks at the header and the declared kind only.
 const Dummy = struct {
@@ -43,7 +42,8 @@ test "panics \"wgz port: probe: handle is the wrong kind of object\": a device w
 
 test "panics \"wgz port: only AllowProcessEvents and AllowSpontaneous callbacks can fire\": a callback mode only WaitAny could serve" {
     if (!object.checked) return error.SkipZigTest;
-    const inst = try instance_mod.Instance.create(std.heap.page_allocator, true, fake.source(), .{});
+    // No backend is brought up: the callback mode is the core's to refuse, before any backend answers.
+    const inst = try instance_mod.Instance.create(std.heap.page_allocator, true, .{}, .{});
     const info: c.WGPURequestAdapterCallbackInfo = .{ .mode = c.WGPUCallbackMode_WaitAnyOnly };
     _ = inst.requestAdapter(null, info);
 }

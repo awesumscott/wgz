@@ -245,10 +245,9 @@ test "DXC's empty compute shader dumps with its triple, entry point and return" 
     const text = try disassemble(testing.allocator, (try container.parseProgram(c.part("DXIL").?)).bitcode);
     defer testing.allocator.free(text);
     for ([_][]const u8{ "TRIPLE \"dxil-ms-dx\"", "ENTRY 0 \"main\"", "    RET <", "NAME \"dx.entryPoints\"" }) |want| {
-        if (std.mem.indexOf(u8, text, want) == null) {
-            std.debug.print("{s}\nhas no {s}\n", .{ text, want });
-            return error.TestUnexpectedResult;
-        }
+        const found = std.mem.indexOf(u8, text, want) != null;
+        if (!found) std.debug.print("{s}\nhas no {s}\n", .{ text, want });
+        try testing.expect(found);
     }
     try testing.expectError(error.BadMagic, disassemble(testing.allocator, "nope"));
 }

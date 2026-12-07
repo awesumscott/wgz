@@ -2,7 +2,7 @@
 //! root package it also offers `test` (host), `test-windows` (cross-compiled, run through WSL
 //! interop) and `wasm` (compile check) steps; dependents never trigger those targets' downloads.
 //!
-//! Native targets implement webgpu.h with the Zig port under `src/port/` (Vulkan, loaded at runtime; D3D12 is being built,
+//! Native targets implement webgpu.h with the Zig port under `src/port/` (Vulkan, and D3D12 on Windows, both loaded at runtime:
 //! `docs/design/d3d12-backend.md`) or with the pinned wgpu-native release, whose static library is fetched per target through lazy
 //! `build.zig.zon` dependencies only when a build picks it. The port and wasm32 take their headers from source packages (wasm32's
 //! calls become extern imports for the JS shim). The C headers are translated by the `translate_c` package.
@@ -17,9 +17,9 @@
 //! Option `-Dport-validation=true|false` (port builds; default: on in Debug and ReleaseSafe, off otherwise) keeps or drops the port's
 //! runtime validation that wgz's own suites already prove (see `docs/design/vulkan-backend.md`, "Validation and errors").
 //!
-//! Option `-Dgpu-backends=vulkan|d3d12|vulkan,d3d12` (port builds; default `vulkan`) names the port's backends compiled in
-//! (`GpuBackends`); a build without one holds none of its code or shader payloads. `d3d12` needs a Windows target: on any other
-//! native target it is a configure error.
+//! Option `-Dgpu-backends=vulkan|d3d12|vulkan,d3d12` (port builds; default `vulkan,d3d12` on Windows, `vulkan` elsewhere) names
+//! the port's backends compiled in (`GpuBackends`); a build without one holds none of its code or shader payloads. `d3d12` needs
+//! a Windows target: on any other native target it is a configure error.
 //!
 //! Option `-Dshader-format=auto|wgsl|spirv` (default auto) picks what a shader module is made from (see `ShaderFormat`): `auto` is
 //! the payloads of the port's backends (SPIR-V for Vulkan, DXIL for D3D12), WGSL elsewhere. Consumers build their shaders with
@@ -159,76 +159,56 @@ pub fn build(b: *std.Build) !void {
         acid_baseline.dependOn(no_oracle);
     }
 
-    // x86_64-windows-gnu test binary, run directly from WSL through Windows interop so the tests exercise the real GPU: Vulkan on
-    // the port (the default), D3D12 with `-Dgpu-impl=wgpu_native`.
+    // x86_64-windows-gnu test binaries, run directly from WSL through Windows interop so the tests exercise the real GPU. A port
+    // build runs the suite once per leg (`windowsLegs`): Vulkan on the GPU, D3D12 on the GPU, D3D12 on WARP, and the differential
+    // leg, which compares the two backends on the GPU; `-Dgpu-impl=wgpu_native` runs it once, on wgpu-native's D3D12.
     const win_target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .windows, .abi = .gnu });
     {
         const wm = try createWgz(b, win_target, optimize, ndk, impl, backends, validation, shader_choice);
-        const run_win = b.addRunArtifact(testExe(b, wm, .resolve(impl, win_target.result)));
-        const test_windows = b.step("test-windows", "Cross-compile the tests for x86_64-windows and run them via WSL interop");
-        test_windows.dependOn(&run_win.step);
+        const win_impl: Impl = .resolve(impl, win_target.result);
+        const test_windows = b.step("test-windows", "Cross-compile the tests for x86_64-windows and run them via WSL interop (on the port, once per backend leg: test-windows-<leg>)");
+        if (win_impl == .port) {
+            const exe = testExe(b, wm, win_impl);
+            for (windowsLegs(.resolve(backends, win_target.result, win_impl))) |leg| {
+                const run = b.addRunArtifact(if (leg.differential) b.addTest(.{ .root_module = wm, .test_runner = portRunner(b), .filters = &.{"differential: "} }) else exe);
+                windowsEnv(b, run, &.{ .{ "WGZ_TEST_ADAPTER", leg.name }, .{ "WGZ_D3D12_DEBUG", "1" } });
+                const step = b.step(b.fmt("test-windows-{s}", .{leg.name}), leg.description);
+                step.dependOn(&run.step);
+                test_windows.dependOn(step);
+            }
+        } else test_windows.dependOn(&b.addRunArtifact(testExe(b, wm, win_impl)).step);
         test_windows.dependOn(&b.addRunArtifact(inputTests(b, win_target, optimize)).step);
         // The port's own tests on Windows, both backends compiled in: the fake suites as on Linux, and the tests that need the
         // system's D3D12 (WARP and the GPU, the struct layouts) with the debug layer on, so an error it reports fails the test.
-        // WSL passes a variable to a Windows process only when `WSLENV` names it.
         const run_port_unit_win = b.addRunArtifact(b.addTest(.{ .root_module = try createStandalonePort(b, win_target, optimize, ndk, validation), .test_runner = portRunner(b) }));
         run_port_unit_win.addArg("--no-skips");
-        run_port_unit_win.setEnvironmentVariable("WGZ_D3D12_DEBUG", "1");
-        const wslenv = b.graph.environ_map.get("WSLENV");
-        run_port_unit_win.setEnvironmentVariable("WSLENV", if (wslenv) |w| b.fmt("{s}:WGZ_D3D12_DEBUG", .{w}) else "WGZ_D3D12_DEBUG");
+        windowsEnv(b, run_port_unit_win, &.{.{ "WGZ_D3D12_DEBUG", "1" }});
         addBackendConsumerTests(b, test_windows, optimize);
         const port_unit_windows = b.step("port-unit-windows", "Cross-compile the port's unit tests for x86_64-windows and run them via WSL interop (the D3D12 backend on WARP and the GPU, debug layer on); part of test-windows");
         port_unit_windows.dependOn(&run_port_unit_win.step);
         test_windows.dependOn(port_unit_windows);
 
-        // Interactive Win32 demo: `zig build demo-win32 -- [seconds] [--inject] [--d3d12] [--warp]`. Dev-only `-Ddemo-d3d12` builds it
-        // on the port with its D3D12 backend beside Vulkan (the same as `-Dgpu-backends=vulkan,d3d12`), asks for a
-        // D3D12 adapter, and turns the debug layer on.
-        const demo_d3d12 = b.option(bool, "demo-d3d12", "demo-win32 on the port's D3D12 backend, debug layer on (dev only; add -- --warp for WARP)") orelse false;
-        const demo_wm = if (demo_d3d12) try createWgz(b, win_target, optimize, ndk, .port, .@"vulkan,d3d12", validation, shader_choice) else wm;
+        // Interactive Win32 demo: `zig build demo-win32 -- [seconds] [--inject] [--vulkan|--d3d12] [--warp]`. Without a backend
+        // flag the port chooses per machine. `WGZ_D3D12_DEBUG` and `WGZ_VK_VALIDATION`, when set, reach it.
         const demo = b.addExecutable(.{
             .name = "wgz_demo_win32",
             .root_module = b.createModule(.{
                 .root_source_file = b.path("src/demo_win32.zig"),
                 .target = win_target,
                 .optimize = optimize,
-                .imports = &.{.{ .name = "wgz", .module = demo_wm }},
+                .imports = &.{.{ .name = "wgz", .module = wm }},
             }),
         });
         const run_demo = b.addRunArtifact(demo);
-        if (demo_d3d12) {
-            run_demo.addArg("--d3d12");
-            run_demo.setEnvironmentVariable("WGZ_D3D12_DEBUG", "1");
-            const demo_wslenv = b.graph.environ_map.get("WSLENV");
-            run_demo.setEnvironmentVariable("WSLENV", if (demo_wslenv) |w| b.fmt("{s}:WGZ_D3D12_DEBUG", .{w}) else "WGZ_D3D12_DEBUG");
-        }
+        var forwarded: [2][2][]const u8 = undefined;
+        var n_forwarded: usize = 0;
+        for ([_][]const u8{ "WGZ_D3D12_DEBUG", "WGZ_VK_VALIDATION" }) |name| if (b.graph.environ_map.get(name)) |v| {
+            forwarded[n_forwarded] = .{ name, v };
+            n_forwarded += 1;
+        };
+        windowsEnv(b, run_demo, forwarded[0..n_forwarded]);
         run_demo.addPassthruArgs();
         b.step("demo-win32", "Run the Win32 window demo (x86_64-windows via WSL interop)").dependOn(&run_demo.step);
-
-        // Dev only, until the acid run on D3D12 joins the test legs (D8): every acid scene, on the GPU and on WARP
-        // with the debug layer on (`src/acid_d3d12.zig`).
-        const wgz_d3d12 = try createWgz(b, win_target, optimize, ndk, .port, .@"vulkan,d3d12", validation, shader_choice);
-        const acid_d3d12 = b.addExecutable(.{
-            .name = "wgz_acid_d3d12",
-            .root_module = b.createModule(.{
-                .root_source_file = b.path("src/acid_d3d12.zig"),
-                .target = win_target,
-                .optimize = optimize,
-                .imports = &.{.{ .name = "wgz", .module = wgz_d3d12 }},
-            }),
-        });
-        const run_acid_d3d12 = b.addRunArtifact(acid_d3d12);
-        run_acid_d3d12.setEnvironmentVariable("WGZ_D3D12_DEBUG", "1");
-        run_acid_d3d12.setEnvironmentVariable("WSLENV", if (b.graph.environ_map.get("WSLENV")) |w| b.fmt("{s}:WGZ_D3D12_DEBUG", .{w}) else "WGZ_D3D12_DEBUG");
-        b.step("acid-d3d12", "Render every acid scene on the port's D3D12 backend, on the GPU and on WARP (x86_64-windows via WSL interop)").dependOn(&run_acid_d3d12.step);
-
-        // Dev only, until D8 puts D3D12 in the Windows default set (then `test-windows` runs them): the exec cases and the storage
-        // texture check through the emitted DXIL on the GPU and on WARP, with the debug layer on (`src/spirv_exec_tests.zig`).
-        const exec_d3d12 = b.addTest(.{ .root_module = wgz_d3d12, .test_runner = portRunner(b), .filters = &.{"emitted DXIL"} });
-        const run_exec_d3d12 = b.addRunArtifact(exec_d3d12);
-        run_exec_d3d12.setEnvironmentVariable("WGZ_D3D12_DEBUG", "1");
-        run_exec_d3d12.setEnvironmentVariable("WSLENV", if (b.graph.environ_map.get("WSLENV")) |w| b.fmt("{s}:WGZ_D3D12_DEBUG", .{w}) else "WGZ_D3D12_DEBUG");
-        b.step("exec-d3d12", "Run the exec cases through the emitted DXIL on the port's D3D12 backend, on the GPU and on WARP (x86_64-windows via WSL interop)").dependOn(&run_exec_d3d12.step);
     }
 
     // Interactive Linux demo: `zig build demo-linux -- [seconds] [--inject]` (needs `DISPLAY`; Linux hosts only).
@@ -356,6 +336,52 @@ pub fn build(b: *std.Build) !void {
     }
 }
 
+/// A run of the test suite on Windows on the port (`test-windows-<name>`).
+const WindowsLeg = struct {
+    /// `WGZ_TEST_ADAPTER`'s value, which `src/headless.zig`'s `choice` reads, and the step's suffix.
+    name: []const u8,
+    description: []const u8,
+    /// Only the tests that compare two backends (`differential: `), built into an exe of their own.
+    differential: bool = false,
+};
+
+/// The legs of `test-windows` for a port with the backends `set`: each backend on the GPU, D3D12 on WARP, and, with both, the
+/// differential leg (`docs/design/d3d12-backend.md`, "Testing").
+fn windowsLegs(set: Backends) []const WindowsLeg {
+    const vk: WindowsLeg = .{ .name = "vulkan", .description = "Run the tests on the port's Vulkan on the GPU (x86_64-windows via WSL interop)" };
+    const dx: WindowsLeg = .{ .name = "d3d12", .description = "Run the tests on the port's D3D12 on the GPU, debug layer on (x86_64-windows via WSL interop)" };
+    const warp: WindowsLeg = .{ .name = "warp", .description = "Run the tests on the port's D3D12 on WARP, debug layer on (x86_64-windows via WSL interop)" };
+    const diff: WindowsLeg = .{ .name = "differential", .description = "Render every acid scene and run every exec case through Vulkan and through D3D12 on the GPU, and compare (x86_64-windows via WSL interop)", .differential = true };
+    if (set.vulkan and set.d3d12) return &.{ vk, dx, warp, diff };
+    return if (set.d3d12) &.{ dx, warp } else &.{vk};
+}
+
+test "windowsLegs: a leg per backend on the GPU, WARP with D3D12, the differential leg with both" {
+    const names = struct {
+        fn of(legs: []const WindowsLeg, buf: []u8) []const u8 {
+            var w: std.Io.Writer = .fixed(buf);
+            for (legs) |l| w.print("{s} ", .{l.name}) catch unreachable;
+            return w.buffered();
+        }
+    };
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("vulkan d3d12 warp differential ", names.of(windowsLegs(.both), &buf));
+    try std.testing.expectEqualStrings("d3d12 warp ", names.of(windowsLegs(.{ .vulkan = false, .d3d12 = true }), &buf));
+    try std.testing.expectEqualStrings("vulkan ", names.of(windowsLegs(.{ .vulkan = true, .d3d12 = false }), &buf));
+    try std.testing.expect(windowsLegs(.both)[3].differential);
+}
+
+/// Sets each `{ name, value }` of `vars` on `run`, a Windows exe started through WSL interop, and names them in `WSLENV`, without
+/// which WSL passes none of them to a Windows process.
+fn windowsEnv(b: *std.Build, run: *std.Build.Step.Run, vars: []const [2][]const u8) void {
+    var wslenv: []const u8 = std.mem.trimEnd(u8, b.graph.environ_map.get("WSLENV") orelse "", ":");
+    for (vars) |v| {
+        run.setEnvironmentVariable(v[0], v[1]);
+        wslenv = if (wslenv.len == 0) v[0] else b.fmt("{s}:{s}", .{ wslenv, v[0] });
+    }
+    if (vars.len != 0) run.setEnvironmentVariable("WSLENV", wslenv);
+}
+
 /// The `wgz_input` module (`src/input/`, a package of its own with no dependencies). wgz imports it rather than compiling its files
 /// into the wgz module, so a program that takes both gets one instance of each type.
 fn inputModule(b: *std.Build) *std.Build.Module {
@@ -453,9 +479,9 @@ pub const Backends = struct {
     /// Both backends: the port's own test builds (`createStandalonePort`), which run the D3D12 backend on its fake on any OS.
     pub const both: Backends = .{ .vulkan = true, .d3d12 = true };
 
-    /// The backends of `choice` (`-Dgpu-backends`, null when unset) for a build on `impl` for `target`: unset is `vulkan` (Windows
-    /// too, until D3D12 is the default there: `docs/design/d3d12-backend.md`, "Selection"); a build that is not the port has none.
-    /// D3D12 on a native target that is not Windows is a configure error naming it.
+    /// The backends of `choice` (`-Dgpu-backends`, null when unset) for a build on `impl` for `target`: unset is `vulkan,d3d12` on
+    /// Windows (the owner's ruling of 2026-12-06, `docs/design/d3d12-backend.md`, "Selection") and `vulkan` elsewhere; a build
+    /// that is not the port has none. D3D12 on a native target that is not Windows is a configure error naming it.
     pub fn resolve(choice: ?GpuBackends, target: std.Target, impl: Impl) Backends {
         return resolveChecked(choice, target, impl) catch std.process.fatal(
             "wgz: -Dgpu-backends={t} for {t}-{t}: the D3D12 backend needs a Windows target",
@@ -465,7 +491,7 @@ pub const Backends = struct {
 
     /// `resolve`, with the configure error as an error.
     fn resolveChecked(choice: ?GpuBackends, target: std.Target, impl: Impl) error{D3d12NeedsWindows}!Backends {
-        const c = choice orelse .vulkan;
+        const c: GpuBackends = choice orelse if (target.os.tag == .windows) .@"vulkan,d3d12" else .vulkan;
         const set: Backends = .{ .vulkan = c != .d3d12, .d3d12 = c != .vulkan };
         if (impl == .browser) return .{ .vulkan = false, .d3d12 = false };
         if (set.d3d12 and target.os.tag != .windows) return error.D3d12NeedsWindows;
@@ -473,12 +499,18 @@ pub const Backends = struct {
     }
 };
 
-test "Backends.resolve: unset is Vulkan; D3D12 needs a Windows target; only the port has backends" {
+test "Backends.resolve: unset is Vulkan and D3D12 on Windows, Vulkan elsewhere; D3D12 needs a Windows target; only the port has backends" {
     const linux = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu });
     const windows = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .x86_64, .os_tag = .windows, .abi = .gnu });
+    const android = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .android });
     const wasm = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .wasm32, .os_tag = .freestanding });
     const none: Backends = .{ .vulkan = false, .d3d12 = false };
-    try std.testing.expectEqual(Backends{ .vulkan = true, .d3d12 = false }, try Backends.resolveChecked(null, windows, .port));
+    const vk: Backends = .{ .vulkan = true, .d3d12 = false };
+    try std.testing.expectEqual(Backends.both, try Backends.resolveChecked(null, windows, .port));
+    try std.testing.expectEqual(vk, try Backends.resolveChecked(null, linux, .port));
+    try std.testing.expectEqual(vk, try Backends.resolveChecked(null, android, .port));
+    try std.testing.expectEqual(none, try Backends.resolveChecked(null, windows, .wgpu_native));
+    try std.testing.expectEqual(vk, try Backends.resolveChecked(.vulkan, windows, .port));
     try std.testing.expectEqual(Backends{ .vulkan = true, .d3d12 = false }, try Backends.resolveChecked(.vulkan, linux, .port));
     try std.testing.expectEqual(Backends{ .vulkan = false, .d3d12 = true }, try Backends.resolveChecked(.d3d12, windows, .port));
     try std.testing.expectEqual(Backends.both, try Backends.resolveChecked(.@"vulkan,d3d12", windows, .port));
@@ -572,7 +604,7 @@ pub fn options(b: *std.Build) Options {
     const default_ndk = if (b.graph.host.result.os.tag == .windows) "C:\\tools\\android-ndk-r27c" else "/mnt/c/tools/android-ndk-r27c";
     const o: Options = .{
         .@"gpu-impl" = b.option(GpuImpl, "gpu-impl", "webgpu.h implementation on native targets: the Zig port or wgpu_native (default: port on Windows, Linux and Android)"),
-        .@"gpu-backends" = b.option(GpuBackends, "gpu-backends", "The port's backends: vulkan (default), d3d12 or vulkan,d3d12 (d3d12 on Windows targets only)"),
+        .@"gpu-backends" = b.option(GpuBackends, "gpu-backends", "The port's backends: vulkan, d3d12 or vulkan,d3d12 (default: vulkan,d3d12 on Windows, vulkan elsewhere; d3d12 on Windows targets only)"),
         .@"port-validation" = b.option(bool, "port-validation", "Port runtime validation on/off (default: on in Debug and ReleaseSafe, off in ReleaseFast and ReleaseSmall)"),
         .@"shader-format" = b.option(ShaderFormatChoice, "shader-format", "What shader modules are made from: auto (default), wgsl or spirv") orelse .auto,
         .@"android-ndk" = b.option([]const u8, "android-ndk", "Android NDK root (default: the pinned r27c under C:\\tools)") orelse default_ndk,

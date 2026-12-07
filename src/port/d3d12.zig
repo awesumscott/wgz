@@ -36,6 +36,7 @@ pub const DXGI_ERROR_DEVICE_REMOVED = hr(0x887A0005);
 pub const DXGI_ERROR_DEVICE_HUNG = hr(0x887A0006);
 pub const DXGI_ERROR_DEVICE_RESET = hr(0x887A0007);
 pub const DXGI_ERROR_DRIVER_INTERNAL_ERROR = hr(0x887A0020);
+pub const DXGI_ERROR_INVALID_CALL = hr(0x887A0001);
 
 /// `WaitForSingleObject`'s answers.
 pub const WAIT_OBJECT_0: u32 = 0;
@@ -55,6 +56,39 @@ pub fn check(r: HRESULT) Error!void {
         DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_DRIVER_INTERNAL_ERROR => error.DeviceLost,
         else => error.Unknown,
     };
+}
+
+/// The name of a device-removal `HRESULT` (what `GetDeviceRemovedReason` answers), or the code in hex: a `std.fmt` value.
+pub fn resultName(r: HRESULT) ResultName {
+    return .{ .r = r };
+}
+
+/// `resultName`'s value.
+pub const ResultName = struct {
+    r: HRESULT,
+
+    pub fn format(self: ResultName, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const name: ?[]const u8 = switch (self.r) {
+            DXGI_ERROR_DEVICE_REMOVED => "DXGI_ERROR_DEVICE_REMOVED",
+            DXGI_ERROR_DEVICE_HUNG => "DXGI_ERROR_DEVICE_HUNG",
+            DXGI_ERROR_DEVICE_RESET => "DXGI_ERROR_DEVICE_RESET",
+            DXGI_ERROR_DRIVER_INTERNAL_ERROR => "DXGI_ERROR_DRIVER_INTERNAL_ERROR",
+            DXGI_ERROR_INVALID_CALL => "DXGI_ERROR_INVALID_CALL",
+            else => null,
+        };
+        if (name) |n| return w.writeAll(n);
+        try w.print("0x{X:0>8}", .{@as(u32, @bitCast(@as(i32, @intCast(self.r))))});
+    }
+};
+
+test "resultName names the removal codes and writes any other in hex" {
+    var buf: [64]u8 = undefined;
+    try t.expectEqualStrings("DXGI_ERROR_DEVICE_HUNG", try std.fmt.bufPrint(&buf, "{f}", .{resultName(DXGI_ERROR_DEVICE_HUNG)}));
+    try t.expectEqualStrings("DXGI_ERROR_DEVICE_REMOVED", try std.fmt.bufPrint(&buf, "{f}", .{resultName(DXGI_ERROR_DEVICE_REMOVED)}));
+    try t.expectEqualStrings("DXGI_ERROR_DEVICE_RESET", try std.fmt.bufPrint(&buf, "{f}", .{resultName(DXGI_ERROR_DEVICE_RESET)}));
+    try t.expectEqualStrings("DXGI_ERROR_DRIVER_INTERNAL_ERROR", try std.fmt.bufPrint(&buf, "{f}", .{resultName(DXGI_ERROR_DRIVER_INTERNAL_ERROR)}));
+    try t.expectEqualStrings("DXGI_ERROR_INVALID_CALL", try std.fmt.bufPrint(&buf, "{f}", .{resultName(DXGI_ERROR_INVALID_CALL)}));
+    try t.expectEqualStrings("0x80004005", try std.fmt.bufPrint(&buf, "{f}", .{resultName(E_FAIL)}));
 }
 
 // ---------------------------------------------------------------- COM calls
@@ -254,10 +288,10 @@ fn openSystem() LoadError!void {
     system.d3d12 = d3d12;
     system.dxgi = dxgi;
     system.entry = .{
-        .createFactory = @ptrCast(create_factory),
-        .createDevice = @ptrCast(create_device),
-        .getDebugInterface = @ptrCast(get_debug),
-        .serializeRootSignature = @ptrCast(serialize),
+        .createFactory = @ptrCast(@alignCast(create_factory)),
+        .createDevice = @ptrCast(@alignCast(create_device)),
+        .getDebugInterface = @ptrCast(@alignCast(get_debug)),
+        .serializeRootSignature = @ptrCast(@alignCast(serialize)),
         .createEvent = win.createEvent,
         .waitEvent = win.waitEvent,
         .closeEvent = win.closeEvent,

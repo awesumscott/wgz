@@ -109,4 +109,18 @@ int wgz_dxc_validate(const void *data, size_t size, uint32_t flags, int32_t *sta
 
 void wgz_dxc_free(void *p) { free(p); }
 
+// Checks the COM contract of the view handed to the validator, which this validator release never queries: IUnknown and
+// IDxcBlob answer with the view and a reference, any other interface with E_NOINTERFACE and null. 1 when it holds.
+int wgz_dxc_view_check(void) {
+  static const char bytes[4] = {'D', 'X', 'B', 'C'};
+  View *view = new View(bytes, sizeof bytes);
+  void *unknown = nullptr, *blob = nullptr, *other = reinterpret_cast<void *>(1);
+  bool ok = view->QueryInterface(__uuidof(IUnknown), &unknown) == S_OK && unknown == view;
+  ok = ok && view->QueryInterface(__uuidof(IDxcBlob), &blob) == S_OK && blob == view;
+  ok = ok && view->QueryInterface(__uuidof(IDxcValidator), &other) == E_NOINTERFACE && other == nullptr;
+  ok = ok && view->GetBufferSize() == sizeof bytes && view->Release() == 2 && view->Release() == 1;
+  view->Release();
+  return ok ? 1 : 0;
+}
+
 } // extern "C"

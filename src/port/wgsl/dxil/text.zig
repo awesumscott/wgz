@@ -9,9 +9,7 @@ const Value = llvm.Value;
 
 fn typeName(w: *Writer, m: *const llvm.Module, t: llvm.TypeId) Writer.Error!void {
     switch (m.types.items[t]) {
-        .void => try w.writeAll("void"),
-        .metadata => try w.writeAll("metadata"),
-        .float => try w.writeAll("float"),
+        .void, .metadata, .float => try w.writeAll(@tagName(m.types.items[t])),
         .int => |bits| try w.print("i{d}", .{bits}),
         .pointer => |p| {
             try typeName(w, m, p.pointee);
@@ -311,4 +309,32 @@ pub fn listing(gpa: std.mem.Allocator, m: *const llvm.Module) std.mem.Allocator.
     defer out.deinit();
     print(gpa, &out.writer, m) catch return error.OutOfMemory;
     return out.toOwnedSlice();
+}
+
+test "a function of parameters that returns a value lists its type, its return and a metadata value naming it" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m: llvm.Module = .{};
+    const void_t = try m.intern(a, .void);
+    const i32_t = try m.int(a, 32);
+    const f_t = try m.intern(a, .{ .function = .{ .ret = i32_t, .params = &.{ i32_t, i32_t } } });
+    const f_ptr = try m.intern(a, .{ .pointer = .{ .pointee = f_t, .space = 0 } });
+    const zero = try m.constInt(a, i32_t, 0);
+    const body = try a.create(llvm.Body);
+    body.* = .{};
+    try body.blocks.append(a, .{});
+    try body.insts.append(a, .{ .op = .{ .ret = zero }, .type = void_t });
+    try body.blocks.items[0].insts.append(a, 0);
+    try m.functions.append(a, .{ .name = "f", .type = f_t, .ptr_type = f_ptr, .body = body });
+    _ = try m.md(a, .{ .value = .{ .kind = .function, .index = 0 } });
+    try std.testing.expectEqualStrings(
+        \\define i32 @f(i32, i32) {
+        \\bb0:
+        \\  ret i32 0
+        \\}
+        \\
+        \\!0 = i32 (i32, i32)* @f
+        \\
+    , try listing(a, &m));
 }

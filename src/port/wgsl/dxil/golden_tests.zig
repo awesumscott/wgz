@@ -26,6 +26,13 @@ fn expectSame(name: []const u8, expected: []const u8, actual: []const u8) !void 
     return error.TestUnexpectedResult;
 }
 
+test "a shader whose workgroup D3D12 refuses dumps as not emitted" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try golden.dump(std.testing.allocator, &out.writer, "big", "@compute @workgroup_size(2048) fn main() {}");
+    try std.testing.expectEqualStrings("; not emitted: its workgroup is larger than D3D12 allows\n", out.written());
+}
+
 test "wgz's shader set emits DXIL that lists as its golden" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();

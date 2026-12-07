@@ -28,12 +28,11 @@ const test_importer = "src/port/port.zig";
 /// on a neutral fake configuration and its assertions on Vulkan's calls move beside the backend (`docs/design/d3d12-backend.md`,
 /// "Slices", D1 on). An entry that no longer imports one is reported.
 const not_yet_split = [_][]const u8{
-    "src/port/buffer_tests.zig",  "src/port/compute_tests.zig",       "src/port/copy_tests.zig",
-    "src/port/depth_tests.zig",   "src/port/driver_tests.zig",        "src/port/driver_fault_tests.zig",
-    "src/port/panic_tests.zig",   "src/port/pass_tests.zig",          "src/port/query_tests.zig",
-    "src/port/render_tests.zig",  "src/port/review_tests.zig",        "src/port/sampling_tests.zig",
-    "src/port/surface_tests.zig", "src/port/texture_fault_tests.zig", "src/port/texture_tests.zig",
-    "src/port/trace_tests.zig",
+    "src/port/buffer_tests.zig",        "src/port/compute_tests.zig",  "src/port/copy_tests.zig",
+    "src/port/depth_tests.zig",         "src/port/driver_tests.zig",   "src/port/driver_fault_tests.zig",
+    "src/port/pass_tests.zig",          "src/port/query_tests.zig",    "src/port/render_tests.zig",
+    "src/port/review_tests.zig",        "src/port/sampling_tests.zig", "src/port/surface_tests.zig",
+    "src/port/texture_fault_tests.zig", "src/port/texture_tests.zig",  "src/port/trace_tests.zig",
 };
 
 /// A tracked file and its contents.

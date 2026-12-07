@@ -195,14 +195,15 @@ The split lands first and G2, G3 and G4 build on it. Written before it, each wou
 ## Testing
 
 - Fake: `fake_d3d12.zig` under `port-unit` on every host, so the D3D12 backend's lines are in the kcov report from Linux. Each slice lands with the fake tests that cover its lines; the coverage baseline does not drop, and Windows-only code is the loader behind the same getter seam `vk.zig` has.
-- `test-windows` runs the test exe once per leg, chosen by runner flags:
-  - port, Vulkan, Arc (today's);
+- `test-windows` runs the test exe once per leg, chosen by `WGZ_TEST_ADAPTER` (B8 as built):
+  - port, Vulkan, Arc;
   - port, D3D12, Arc;
   - port, D3D12, WARP;
+  - port, differential (below);
   - wgpu-native, D3D12 (`-Dgpu-impl=wgpu_native`, the oracle).
-  Each D3D12 leg has its own skip list, empty when D8 is done.
+  The skip list (`src/port/skips.zig`) is one for every leg, and empty.
 - Acid: the port on D3D12 renders every scene on WARP and on the Arc against the existing references, under the tolerances wgpu-native on D3D12 passes today. D8 records the measured difference per tile beside the first milestone's table. A tile outside tolerance is investigated, not re-toleranced.
-- Differential: one exe holds both backends, so a `test-windows` leg renders every acid scene and runs every exec case on the Arc through Vulkan and through D3D12 and compares the two directly, at each tile's tolerance and with the exec table's listed NaN lines as the only allowed differences.
+- Differential: one exe holds both backends, so a `test-windows` leg renders every acid scene and runs every exec case on the Arc through Vulkan and through D3D12 and compares the two directly, at each tile's tolerance and with the exec table's listed NaN lines as the only allowed differences beyond each run line's own tolerance (B8 as built).
 - The presence table of `native-features.md` gains WARP and the Arc on D3D12.
 
 ## Native features on D3D12
@@ -443,6 +444,40 @@ Each is done under the gate of `vulkan-backend.md` ("Slices"), tests first.
   - `SV_Position.w` in a pixel shader is the clip-space w (2 for a triangle at w 2) where WGSL's `position.w`, as Vulkan's `FragCoord.w` on the same Arc, is its reciprocal (0.5); z is the same (0.25) on both. The emitter now writes `1 / SV_Position.w` for a fragment `position` (`dxil/emit.zig`; five goldens changed).
   - `zig build acid-d3d12` renders every acid scene now (`src/acid_d3d12.zig`): all 25 tiles match the references at their tolerances on the Arc and on WARP, the debug layer printing no warning or error. D8 records the per-tile differences.
   - A placed render target must be initialized by a clear, discard or copy before a `ResolveSubresource` writes it (the debug layer's error); `endPass` discards a resolve target first, which the resolve overwrites whole.
+
+## B8 as built
+
+- Selection: `adapter.select` with no backend named orders the accepted adapters by `preference`: any device that is not a CPU first, then the backends in `hal.Backend` order (Vulkan, then D3D12), then the rank. So a Windows machine takes its Vulkan device where it has one, else D3D12 on the GPU, else WARP (a lavapipe installed on Windows would come before WARP); Linux is unchanged. `gpu.default_backend` is `.default` on the port, `.d3d12` on Windows with wgpu-native.
+- Build: an unset `-Dgpu-backends` is `vulkan,d3d12` for a Windows target and `vulkan` elsewhere (`Backends.resolve`). `port-link` now compiles D3D12 for aarch64 Windows too, which needed `@alignCast` on the entry points `GetProcAddress` gives.
+- Legs: `src/headless.zig`'s `choice` reads `WGZ_TEST_ADAPTER` (`vulkan`, `d3d12`, `warp`, `differential`; any other value panics) and `Headless.init`, `Headless.adapterOptions` and every test that asked for `gpu.default_backend` take it. `test-windows` on the port runs the suite exe once per leg (`test-windows-vulkan`, `-d3d12`, `-warp`), the debug layer on in each, and `test-windows-differential` builds an exe of the `differential: ` tests alone. The legs replaced runner flags: the runner spawns a child per test, and an environment variable reaches every child and every test helper unchanged. The tests that asked for D3D12 or Vulkan by name fold into the leg's device: the exec harness takes the payload the device's backend takes (`mainLegs`: DXIL on D3D12), the storage-texture check likewise, and the wgpu-native-only repeats on Vulkan skip on the port.
+- The skip list is one for every leg and stays empty. What each D3D12 leg skips by itself is what the device does not report (`texture_formats_tier1`, `tier2`, `timestamp_query_inside_passes`: D10's), the differential tests, the wgpu-native-only tests, and the touch tests where Windows did not grant the window focus. Tests changed for D3D12, each on evidence:
+  - `fault: each failDriver creation fault…`: D3D12 makes no driver object for a view, a shader module, a bind group layout, a bind group or a sampler, so the armed fault is never taken there; the test says so per object.
+  - The frame-loop tests counted creations in order (`failAfter`), and `invalidate` counted forced ticks; on D3D12 the acquire can time out (below), which the loop retries with another acquire and another forced tick. `fault.failNextOf(kind)` fails the next creation of one kind, and `fault.createdOf(kind)` counts one kind, so the tests say what they mean whatever the machine's pacing.
+  - A D3D12 present fault is a device removed, not out of date, so `driverFaults` ends at that frame on D3D12. That fault now waits for the queue before it answers: the core takes a lost device's GPU for dead and frees what its work used, and on a device only the hook removed the debug layer ended the process (exit 125, nothing printed) over the resources released in flight.
+  - The presence table has rows for the Arc and WARP on D3D12 (`timestamp_query`, `depth32_float_stencil8`).
+  - `acid: r8_storage … (the port's fake driver)` asks the Vulkan fake for Vulkan by name.
+- Differential (`differential: ` in `acid_tests.zig` and `spirv_exec_tests.zig`): every acid tile of D3D12 equals Vulkan's on the Arc (max difference 0 in all 25), and the exec lines agree with the listed NaN lines aside. One departure from "the NaN lines as the only allowed differences", decided on measurement: two backends agree within the run line's own tolerance, not 2 ULP, since each compiler lowers a built-in its own way; `atan2(1, ±1)` through DXIL is DXC's expansion of `Atan`, 1.2e-5 from the Arc's Vulkan `Atan2`, inside the line's 2.5e-4 and WGSL's accuracy.
+- Loss: `hal.Device.removedReason` gives D3D12's `GetDeviceRemovedReason` (`d3d.resultName`: the DXGI removal codes by name, any other in hex), and the core's loss message after `error.DeviceLost` ends `; GetDeviceRemovedReason: DXGI_ERROR_DEVICE_HUNG` when the device says (`Device.lostMessage`). Vulkan says nothing more.
+- Limits: `maxBufferSize` is `2^MaxGPUVirtualAddressBitsPerResource` less 64 KiB, at most the adapter's dedicated and shared memory; `maxStorageBufferBindingSize` is that, at most 4 GiB - 4 (a raw view's byte size is what `arrayLength` reads, 32 bits). Measured (2026-12-07, debug layer on): the Arc spans 44 bits and makes committed buffers of 8 GiB; WARP spans 32 and makes 4 GiB - 64 KiB but not 4 GiB - 256 B (`E_OUTOFMEMORY`); raw UAVs of up to 4 GiB - 64 KiB raise no message on either.
+- Frame pacing, re-measured (2026-12-07, `demo-win32` on the Arc, `DwmGetCompositionTimingInfo` 30 Hz): the waitable came back 250 ms after each present at a frame latency of 1 and of 2 (16 frames in 3 s against 13; the second frame is the extra queued one), and wgpu-native's D3D12 and the port's Vulkan drew at the same 250 ms rhythm, in pairs. The session was locked (`GetForegroundWindow` was the lock screen, idle 17 min), so the 250 ms is the locked desktop's composition, not D3D12's; B2's measurement fits the same cause. The latency stays 1: it is the least latency, and a deeper queue bought nothing measurable. Pacing in an unlocked session is still to measure; a bound shorter than the compositor's interval only makes the frame loop retry the acquire, which the tests above now allow.
+- Acid per tile, the largest channel difference from the references (outliers 0 everywhere; Vulkan on the Arc re-measured the same day):
+
+| Tile | Tol | Arc, Vulkan | Arc, D3D12 | WARP |
+|---|---|---|---|---|
+| core: clear, buffer_to_texture, write_texture, compute, reversed_z, stencil, scissor | 0/0 | 0 | 0 | 0 |
+| core: msaa | 1/0 | 0 | 0 | 0 |
+| blend: additive, min, max | 0/0 | 0 | 0 | 0 |
+| blend: alpha | 1/0 | 1 | 1 | 1 |
+| blend: premultiplied, multiply | 1/0 | 0 | 0 | 0 |
+| blend: subtract, reverse_subtract | 1/0 | 0 | 0 | 1 |
+| formats: r8unorm, rgba16float, r32float_load, address_modes, mip_levels | 0/0 | 0 | 0 | 0 |
+| formats: rgba8_srgb, linear | 1/0 | 1 | 1 | 1 |
+| formats: rgb10a2unorm | 1/0 | 1 | 1 | 0 |
+| native: r8_storage | 0/0 | 0 | 0 | 0 |
+
+- Retired dev steps: `acid-d3d12` (`src/acid_d3d12.zig`) and `exec-d3d12`, which the D3D12 and WARP legs now run in full, and `-Ddemo-d3d12`: `demo-win32` builds with both backends by default and takes `--vulkan`, `--d3d12` and `--warp`, and the run step passes `WGZ_D3D12_DEBUG` and `WGZ_VK_VALIDATION` through when they are set.
+- A pass that renders mip 2 while two draws sample mips 0 and 1 through two groups (`render_tests.zig`'s `sampleTwoMips`) runs on the fake, the Arc and WARP: the scope's reads span both views, each subresource in its own state.
+- `not_yet_split`: `panic_tests.zig` came off: its one instance needs no backend (the callback mode is refused before any backend answers). The other fifteen drive `fake_vk.zig` in Vulkan's values (layouts, stage masks, the 1.1 queue paths); each needs its rig made backend-neutral before it can run on `fake_d3d12.zig`, and their D3D12 counterparts are the `d3d12/*_tests.zig` scenarios.
 
 ## Owner ruling (2026-12-06)
 

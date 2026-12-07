@@ -269,8 +269,8 @@ test "the reflection of wgz's own shaders is what the shaders say" {
     try std.testing.expectEqual(reflect.StorageAccess.write_only, storage.resources[0].storage_access);
 }
 
-test "in a spirv build the generated module of every wgz shader holds its words and its reflection" {
-    if (abi.format != .spirv) return error.SkipZigTest;
+test "in a build with SPIR-V the generated module of every wgz shader holds its words, its reflection and any DXIL per entry point" {
+    if (comptime !abi.format.hasSpirv()) return error.SkipZigTest;
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var seen: usize = 0;
@@ -279,6 +279,7 @@ test "in a spirv build the generated module of every wgz shader holds its words 
         try std.testing.expectEqual(@as(u32, 0x07230203), code.spirv[0]);
         try std.testing.expectEqual(@as(u32, 0x00010300), code.spirv[1]);
         try expectAbiMatches(try reflectionOf(arena.allocator(), name), code.reflection);
+        if (comptime abi.format.hasDxil()) try std.testing.expectEqual(@as(usize, code.reflection.entry_point_count), code.dxil.len);
         seen += 1;
     }
     try std.testing.expectEqual(texts.all.len, seen);

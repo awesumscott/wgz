@@ -21,7 +21,11 @@ pub const Kind = enum { thread, instance, adapter, device, buffer, texture, text
 
 const none = std.math.maxInt(u64);
 var seen: std.atomic.Value(u64) = .init(0);
+var seen_of: [std.enums.values(Kind).len]std.atomic.Value(u64) = @splat(.init(0));
 var target: std.atomic.Value(u64) = .init(none);
+/// The kind `failNextOf` armed, or `no_kind`.
+var target_kind: std.atomic.Value(u8) = .init(no_kind);
+const no_kind: u8 = 0xFF;
 var fired: std.atomic.Value(bool) = .init(false);
 var last: std.atomic.Value(u8) = .init(0);
 var stall_next: std.atomic.Value(bool) = .init(false);
@@ -50,7 +54,9 @@ pub fn spawn(config: std.Thread.SpawnConfig, comptime function: anytype, args: a
 pub fn hit(kind: Kind) bool {
     if (comptime !builtin.is_test) return false;
     const n = seen.fetchAdd(1, .monotonic);
-    if (n != target.load(.monotonic)) return false;
+    _ = seen_of[@backingInt(kind)].fetchAdd(1, .monotonic);
+    const of_kind = target_kind.cmpxchgStrong(@intCast(@backingInt(kind)), no_kind, .monotonic, .monotonic) == null;
+    if (!of_kind and n != target.load(.monotonic)) return false;
     last.store(@backingInt(kind), .monotonic);
     fired.store(true, .release);
     return true;
@@ -59,6 +65,12 @@ pub fn hit(kind: Kind) bool {
 /// Makes the creation after `n` successful ones (counted from the last `reset`) fail, once.
 pub fn failAfter(n: u64) void {
     target.store(n, .monotonic);
+}
+
+/// Makes the next creation of `kind` fail, once, however many of other kinds come first: for a sequence whose count of
+/// creations varies with the machine (an acquire the presentation engine makes time out and the caller retries).
+pub fn failNextOf(kind: Kind) void {
+    target_kind.store(@intCast(@backingInt(kind)), .monotonic);
 }
 
 /// Whether the armed failure has fired.
@@ -76,10 +88,17 @@ pub fn created() u64 {
     return seen.load(.monotonic);
 }
 
+/// Creations of `kind` seen since the last `reset`, failed or not.
+pub fn createdOf(kind: Kind) u64 {
+    return seen_of[@backingInt(kind)].load(.monotonic);
+}
+
 /// Disarms and zeroes every counter and flag, including `stallNext`, `limitSpins` and the port's faults.
 pub fn reset() void {
     target.store(none, .monotonic);
+    target_kind.store(no_kind, .monotonic);
     seen.store(0, .monotonic);
+    for (&seen_of) |*s| s.store(0, .monotonic);
     fired.store(false, .monotonic);
     stall_next.store(false, .monotonic);
     spin_cap.store(0, .monotonic);

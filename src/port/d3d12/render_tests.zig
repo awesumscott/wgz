@@ -566,6 +566,60 @@ fn sampleOtherMip(g: Gpu) !void {
     try t.expectEqualSlices(u8, &data, &again);
 }
 
+/// Rendering mip 2 of a texture while two draws sample mip 0 and mip 1 through two groups in the same pass: the pass's reads of
+/// the texture span both views (`translate.zig`'s `spanOf`), each read subresource is a shader resource and mip 2 a render target.
+/// The second draw covers the first, so mip 2 holds every other texel of mip 1.
+fn sampleTwoMips(g: Gpu) !void {
+    const tex = g.texture(.{ .width = 8, .height = 8, .mips = 3, .usage = attachment | binding | copy_dst | copy_src });
+    defer port.wgpuTextureRelease(tex);
+    var mip0: [8 * 8 * 4]u8 = undefined;
+    for (&mip0, 0..) |*b, i| b.* = @intCast(i % 251);
+    var mip1: [4 * 4 * 4]u8 = undefined;
+    for (&mip1, 0..) |*b, i| b.* = @intCast(255 - i);
+    for ([_][]const u8{ &mip0, &mip1 }, 0..) |data, mip| {
+        const side: u32 = @as(u32, 8) >> @intCast(mip);
+        const l: c.WGPUTexelCopyBufferLayout = .{ .bytesPerRow = side * 4, .rowsPerImage = side };
+        port.wgpuQueueWriteTexture(g.queue, &.{ .texture = tex, .mipLevel = @intCast(mip), .aspect = c.WGPUTextureAspect_All }, data.ptr, data.len, &l, &.{ .width = side, .height = side, .depthOrArrayLayers = 1 });
+    }
+    const p = g.pipeline(.{ .code = shaders.half_mip });
+    defer port.wgpuRenderPipelineRelease(p);
+    const bgl = port.wgpuRenderPipelineGetBindGroupLayout(p, 0);
+    defer port.wgpuBindGroupLayoutRelease(bgl);
+    var views: [2]c.WGPUTextureView = undefined;
+    var groups: [2]c.WGPUBindGroup = undefined;
+    for (&views, &groups, 0..) |*v, *grp, mip| {
+        v.* = mipView(tex, @intCast(mip));
+        const entries = [_]c.WGPUBindGroupEntry{.{ .binding = 0, .textureView = v.* }};
+        grp.* = port.wgpuDeviceCreateBindGroup(g.dev, &.{ .layout = bgl, .entryCount = 1, .entries = &entries });
+    }
+    defer for (views, groups) |v, grp| {
+        port.wgpuBindGroupRelease(grp);
+        port.wgpuTextureViewRelease(v);
+    };
+    const dst = mipView(tex, 2);
+    defer port.wgpuTextureViewRelease(dst);
+    const enc = port.wgpuDeviceCreateCommandEncoder(g.dev, null);
+    const pass = begin(enc, &.{color(dst, c.WGPULoadOp_Clear, c.WGPUStoreOp_Store, .{})}, null);
+    port.wgpuRenderPassEncoderSetPipeline(pass, p);
+    for (groups) |grp| {
+        port.wgpuRenderPassEncoderSetBindGroup(pass, 0, grp, 0, null);
+        port.wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
+    }
+    end(pass);
+    g.submit(enc);
+    var px: [2 * 2 * 4]u8 = undefined;
+    try g.readTexture(tex, 2, 2, 2, 4, &px);
+    var again0: [8 * 8 * 4]u8 = undefined;
+    try g.readTexture(tex, 0, 8, 8, 4, &again0);
+    var again1: [4 * 4 * 4]u8 = undefined;
+    try g.readTexture(tex, 1, 4, 4, 4, &again1);
+    try g.noErrors();
+    if (g.fake) return;
+    for (0..2) |y| for (0..2) |x| try t.expectEqualSlices(u8, mip1[((2 * y) * 4 + 2 * x) * 4 ..][0..4], px[(y * 2 + x) * 4 ..][0..4]);
+    try t.expectEqualSlices(u8, &mip0, &again0);
+    try t.expectEqualSlices(u8, &mip1, &again1);
+}
+
 /// A depth test across two passes: the first clears depth to 1 and draws red at 0.5, writing depth; the second holds depth
 /// read-only and draws green at 0.7 (behind, so not drawn) and blue at 0.25 (in front).
 fn depthTest(g: Gpu) !void {
@@ -659,7 +713,7 @@ fn manyBuffers(g: Gpu) !void {
     };
 }
 
-const scenarios = .{ builtinIndices, fragmentW, sampleOtherMip, depthTest, manyBuffers };
+const scenarios = .{ builtinIndices, fragmentW, sampleOtherMip, sampleTwoMips, depthTest, manyBuffers };
 
 fn runScenarios(rig: *Rig) !void {
     inline for (scenarios) |s| s(.ofD3d(rig)) catch |e| {
@@ -675,7 +729,7 @@ fn runScenarios(rig: *Rig) !void {
     }
 }
 
-test "render scenarios on the fake: indices, fragment position, sampling one mip while rendering another, depth, many buffers" {
+test "render scenarios on the fake: indices, fragment position, sampling one or two mips while rendering another, depth, many buffers" {
     var rig: Rig = undefined;
     try initFake(&rig, .{}, &timestamp_feature);
     try runScenarios(&rig);

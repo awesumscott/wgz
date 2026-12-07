@@ -175,6 +175,8 @@ test "the shader model is asked from the newest down until the runtime answers, 
     try t.expectEqual(@as(dc.D3D12_RESOURCE_BINDING_TIER, dc.D3D12_RESOURCE_BINDING_TIER_3), d.binding_tier);
     try t.expectEqual(@as(dc.D3D12_RESOURCE_HEAP_TIER, dc.D3D12_RESOURCE_HEAP_TIER_1), d.heap_tier);
     try t.expectEqual(@as(u64, 12_000_000), d.timestamp_frequency);
+    try t.expectEqual(@as(u32, 40), d.va_bits_per_resource);
+    try t.expectEqual(@as(u64, 8 << 30), d.shared_system_memory);
     try t.expectEqualStrings("", d.driver()); // the adapter gave no version
     try eq(dc.D3D_FEATURE_LEVEL_11_0, fake.seen.last_min_feature_level);
     object.release(a);
@@ -326,8 +328,9 @@ test "a removed device is lost from poll, naming GetCompletedValue, or from a wa
         try t.expect(s.device.isLost());
         try t.expectEqual(@as(usize, 1), s.dev_result.lost_calls);
         const call: @import("../hal.zig").Call = if (while_waiting) .wait else .completed;
-        var want: [128]u8 = undefined;
-        try t.expectEqualStrings(try std.fmt.bufPrint(&want, "the device was lost: {s} failed with DeviceLost", .{s.device.hal.callName(call)}), s.lostText());
+        const reason = if (while_waiting) "DXGI_ERROR_DEVICE_HUNG" else "DXGI_ERROR_DEVICE_REMOVED";
+        var want: [160]u8 = undefined;
+        try t.expectEqualStrings(try std.fmt.bufPrint(&want, "the device was lost: {s} failed with DeviceLost; GetDeviceRemovedReason: {s}", .{ s.device.hal.callName(call), reason }), s.lostText());
         s.deinit();
         try fake.expectNothingLive();
     }

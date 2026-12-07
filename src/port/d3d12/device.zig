@@ -313,6 +313,14 @@ pub const Device = struct {
         };
     }
 
+    /// Why D3D12 removed the device, for the loss message: `GetDeviceRemovedReason` named in `buf`, or null while it answers
+    /// `S_OK` (the device is not removed).
+    pub fn removedReason(self: *const Device, buf: []u8) ?[]const u8 {
+        const result = d3d.invoke(self.device, "GetDeviceRemovedReason", .{});
+        if (result == d3d.S_OK) return null;
+        return std.fmt.bufPrint(buf, "GetDeviceRemovedReason: {f}", .{d3d.resultName(result)}) catch buf;
+    }
+
     // ------------------------------------------------------------ objects
 
     /// A buffer of `size` bytes for the WebGPU `usage`, placed in a heap of `class`'s type; an upload or readback buffer is mapped

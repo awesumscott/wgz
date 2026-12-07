@@ -51,13 +51,13 @@ wgpu-native cannot render a native feature, so the second opinion comes from the
 - Equivalence tiles: an acid scene `native` has one tile per feature. The tile is rendered through the web-tier path, compared to a reference wgpu-native rendered on lavapipe as every acid tile is, and rendered again with the feature; the two renders must be equal at tolerance 0/0 on the same device. A feature whose output cannot be bitwise equal states its tolerance and reason.
 - The fake driver models each new Vulkan call. A call that needs a feature the device was not created with is a violation, which is what tests the kept check above.
 - spirv-val validates the emitter's output with the new capabilities; goldens cover each new construct; cases in `src/port/wgsl/cases` cover each directive and each gated construct, accepted with and rejected without.
-- Presence table: a test names, for lavapipe and for the Arc 140T, the features each must report, so a tile that skips itself because the feature is missing is a failure there, not a silent pass. The table is `presence` in `src/gpu_tests.zig`; a slice that lands a feature adds it to the rows of the devices below that have it.
+- Presence table: a test names, for lavapipe and for the Arc 140T on Vulkan, and for the Arc and WARP on D3D12, the features each must report, so a tile that skips itself because the feature is missing is a failure there, not a silent pass. The table is `presence` in `src/gpu_tests.zig`; a slice that lands a feature adds it to the rows of the devices below that have it.
 
 ### Presence, measured
 
 Measured 2026-12-06 for N1: lavapipe (Mesa 25.0.7, LLVM 19.1.7) and the Arc 140T (driver 101.8974, Vulkan 1.4.356).
 
-The port reports `timestamp_query`, `depth32_float_stencil8`, `float32_filterable`, `float32_blendable` and `bgra8_unorm_storage` on both, `timestamp_query_inside_passes` since N3 and `rg11b10_ufloat_renderable` since N4; the Arc also `texture_formats_tier1` and `tier2`. That is the table today.
+The port reports `timestamp_query`, `depth32_float_stencil8`, `float32_filterable`, `float32_blendable` and `bgra8_unorm_storage` on both, `timestamp_query_inside_passes` since N3 and `rg11b10_ufloat_renderable` since N4; the Arc also `texture_formats_tier1` and `tier2`. On D3D12 (rows since D3D12 B8, 2026-12-07), the Arc and WARP report `timestamp_query` and `depth32_float_stencil8`, the features whose D3D12 slices have landed; the rest come with D10 (`d3d12-backend.md`, "Native features on D3D12"). That is the table today.
 
 What each device's Vulkan offers for the features still to land:
 

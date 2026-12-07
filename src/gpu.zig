@@ -290,11 +290,11 @@ pub const backends: []const BackendType = if (impl == .port) blk: {
     const done = list;
     break :blk &done;
 } else &.{};
-/// The backend a request names by default: on the port its first backend compiled in, Vulkan unless the build has D3D12 alone
-/// (until a Windows port build chooses per machine, `docs/design/d3d12-backend.md`, "Selection"), D3D12 on Windows with
-/// wgpu-native (its D3D12 oracle runs), else whatever the adapter offers. `Headless`, the Win32 tests and demo, and consumers'
-/// hosts all use this one rule.
-pub const default_backend: BackendType = if (impl == .port) backends[0] else if (builtin.target.os.tag == .windows) .d3d12 else .default;
+/// The backend a request names by default: none on the port, which then chooses per machine among the backends compiled in (a
+/// Vulkan device where there is one, else D3D12 on hardware, else a CPU device: `docs/design/d3d12-backend.md`, "Selection"),
+/// D3D12 on Windows with wgpu-native (its D3D12 oracle runs), else whatever the adapter offers. `Headless`, the Win32 tests and
+/// demo, and consumers' hosts all use this one rule.
+pub const default_backend: BackendType = if (impl != .port and builtin.target.os.tag == .windows) .d3d12 else .default;
 pub const ErrorType = enum(u32) { none = c.WGPUErrorType_NoError, validation = c.WGPUErrorType_Validation, out_of_memory = c.WGPUErrorType_OutOfMemory, internal = c.WGPUErrorType_Internal, unknown = c.WGPUErrorType_Unknown, _ };
 /// Why a device was lost (`DeviceOptions.on_lost`).
 pub const LostReason = enum(u32) { unknown = c.WGPUDeviceLostReason_Unknown, destroyed = c.WGPUDeviceLostReason_Destroyed, callback_cancelled = c.WGPUDeviceLostReason_CallbackCancelled, failed_creation = c.WGPUDeviceLostReason_FailedCreation, _ };

@@ -609,10 +609,9 @@ test "a written module decodes to the same module, forward phi operands and ever
         "!4 = !{!2, !0, !3, !1}",
         "!dx.entryPoints = !{!4}",
     }) |line| {
-        if (std.mem.indexOf(u8, want, line) == null) {
-            std.debug.print("{s}\nhas no {s}\n", .{ want, line });
-            return error.TestUnexpectedResult;
-        }
+        const found = std.mem.indexOf(u8, want, line) != null;
+        if (!found) std.debug.print("{s}\nhas no {s}\n", .{ want, line });
+        try testing.expect(found);
     }
     // Rewriting the decoded module gives the same bytes.
     try testing.expectEqualSlices(u8, bytes, try llvm.write(a, &back));
@@ -637,6 +636,7 @@ test "records and blocks the writer never writes are refused" {
     for ([_][]const bitcode.Item{
         &.{rec(99, &.{})},
         &.{blk(99, &.{})},
+        &.{.{ .abbrev = .{ .ops = &.{ .{ .literal = 1 }, .{ .fixed = 8 } } } }},
         &.{blk(ids.type_block, &.{rec(99, &.{})})},
         &.{ types, blk(ids.constants_block, &.{ rec(ids.cst_settype, &.{2}), rec(99, &.{}) }) },
         &.{blk(ids.metadata_block, &.{rec(99, &.{})})},
