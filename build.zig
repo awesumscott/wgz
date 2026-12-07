@@ -99,6 +99,12 @@ pub fn build(b: *std.Build) !void {
     // spirv-val over the emitter's output, in a module of its own so the wgz module never links C++.
     const spirv_val = try spirvValTests(b);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = spirv_val })).step);
+    // DXC's validator over the DXIL emitter's containers, on the hosts DXC ships a Linux build for.
+    const dxil_val = b.step("dxil-val", "Run DXC's validator over the DXIL containers (x86_64 Linux hosts; part of test there)");
+    if (b.graph.host.result.cpu.arch == .x86_64 and b.graph.host.result.os.tag == .linux) {
+        dxil_val.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = try dxilValTests(b) })).step);
+        test_step.dependOn(dxil_val);
+    } else dxil_val.dependOn(&b.addFail("dxil-val needs an x86_64 Linux host: DXC's release has no other Linux build").step);
 
     // The port's own tests (export types against the header, the Vulkan-free cores) run on every `zig build test`, whatever -Dgpu-impl is.
     const port_unit = b.step("port-unit", "Run the port's own unit tests (Vulkan-free cores, the fake driver and, if present, the system loader)");
@@ -1319,6 +1325,28 @@ fn spirvValTests(b: *std.Build) !*std.Build.Module {
         },
     });
     m.linkLibrary(st.lib);
+    return m;
+}
+
+/// The root module of `src/port/wgsl/dxil_val_tests.zig` (host, Debug): the C shim over DXC's `IDxcValidator`, compiled against
+/// the lazy `dxc_linux_x86_64` package's headers, and `dxc_options.libdxil`, the path of the package's validator library, which
+/// the shim loads with dlopen. Nothing else builds the shim or fetches the package.
+fn dxilValTests(b: *std.Build) !*std.Build.Module {
+    const pkg = try b.dependencyLazy("dxc_linux_x86_64", .{});
+    const opts = b.addOptions();
+    opts.addOptionPath("libdxil", pkg.path("lib/libdxil.so"));
+    const m = b.createModule(.{
+        .root_source_file = b.path("src/port/wgsl/dxil_val_tests.zig"),
+        .target = b.graph.host,
+        .link_libc = true,
+        .link_libcpp = true,
+        .imports = &.{
+            .{ .name = "wgsl", .module = hostTool(b, "src/port/wgsl/wgsl.zig", &.{}) },
+            .{ .name = "dxc_options", .module = opts.createModule() },
+        },
+    });
+    m.addIncludePath(pkg.path("include/dxc"));
+    m.addCSourceFile(.{ .file = b.path("src/port/wgsl/dxc_validator.cpp"), .flags = &.{ "-std=c++17", "-fno-exceptions", "-fno-rtti" } });
     return m;
 }
 

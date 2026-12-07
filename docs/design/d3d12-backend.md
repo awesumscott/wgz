@@ -23,16 +23,22 @@ Looked up:
 - Microsoft announced (2024-09-19) that D3D12 will accept SPIR-V from shader model 7, "over several years".
 - Enhanced barriers need Windows 11 22H2 or an Agility SDK, and a driver that reports `EnhancedBarriersSupported`.
 - `CreateSwapChainForComposition` takes the command queue, requires `FLIP_SEQUENTIAL` and `SCALING_STRETCH`; `ISwapChainPanelNative::SetSwapChain` must run on the panel's UI thread.
-- DXC's Linux release package holds `dxc` and `libdxcompiler.so` for x86_64.
+- DXC's Linux release package holds the validator too; X1 measured its contents (below).
+
+Measured by X1 (2026-12-07):
+
+- The hash covers the container from offset 20 (`offsetof(DxilContainerHeader, Version)`, right after the digest at 4) to `ContainerSizeInBytes`: `HashAndUpdate` in `tools/clang/tools/dxcvalidator/dxcvalidator.cpp` at v1.10.2611, calling `ComputeHashRetail` (`lib/DxilHash/DxilHash.cpp`). For a pre-release shader model it writes the BYPASS digest instead.
+- The validator hashes every container-like input, valid or not, and returns the hashed copy; it never checks the digest it was given.
+- `dxc_linux_x86_64` is v1.10.2611's `linux_dxc_2026_11_25.x86_x64.tar.gz` (13,397,882 bytes, sha256 `71ee050836a94a9086dd8dfae37c7aa82e7bec55743f4601c3c38d6fb648f005`): `bin/dxc`, `bin/dxv` and `bin/dxv-3.7` (the same 323,560-byte file), `lib/libdxcompiler.so` (31,977,312 B), `lib/libdxil.so` (2,581,464 B, the standalone validator, exporting `DxcCreateInstance`), `include/dxc/` (`dxcapi.h`, `WinAdapter.h`, `dxcerrors.h`, `dxcisense.h`, `dxcpix.h`, `Support/ErrorCodes.h`), `include/hlsl/` (HLSL headers), the two licences and `ReleaseNotes.md`. Both libraries need only glibc, `libstdc++`, `libgcc_s`, `libm` and `libz`. `dxc --version`: `libdxcompiler.so: 1.10(5607-b6a4228f)(1.10.2611.19)`.
+- The smallest container the validator accepts for a compute shader has `SFI0`, `ISG1`, `OSG1`, `PSV0` and `DXIL`; without the first three or `PSV0` it reports "Missing part … required by module". `STAT`, `HASH` and `llvm.ident` are optional.
 
 Unverified, each measured by the slice named:
 
 - What WARP and the Arc report: feature level, highest shader model, resource binding and heap tiers, format support, timestamp frequency (D1).
 - That translate-c digests mingw's `d3d12.h` (D1). The fallback is hand-declared vtables under the same layout test.
-- The bytes the hash covers (recalled from DXC's source: the container from offset 20; the digest sits at offset 4), and whether the Linux package has `dxv` (X1).
 - Which GPUs have a D3D12 driver without shader model 6.0, and the Windows build that first accepts DXIL (recalled: 1703).
 - Out-of-bounds reads through a CBV, and through SRV and UAV buffer views, returning zero on D3D12 (D5 tests it on WARP and the Arc).
-- A composition swapchain on WARP (D9), and whether the in-box runtime's debug layer validates bytecode as INF-0004 describes (X1).
+- A composition swapchain on WARP (D9), and whether the in-box runtime's debug layer validates bytecode as INF-0004 describes, which needs a D3D12 device (D1; X1 had none).
 - Qualcomm's Vulkan and D3D12 drivers on Windows on ARM: no device here.
 - Xbox: whether the GDK accepts a container DXC did not produce. Nothing in this design is Xbox-specific; a GDK target is a design of its own.
 
@@ -238,6 +244,18 @@ Each is done under the gate of `vulkan-backend.md` ("Slices"), tests first.
 17. **D8, whole suite.** Empty skip lists on both D3D12 legs, acid on both with the table, the differential leg, `.default` per machine, the Windows default set, the size of the two-backend demo recorded in `zig-webgpu-port.md`. Depends on D7.
 18. **D9, composition surface.** `forComposition`, `compositionSwapChain`, `setCompositionScale`. Depends on D2. Tests: on the fake; a present to an unattached composition swapchain on the Arc; a Vulkan adapter refused for it.
 19. **D10, native features.** The lowerings above for every N slice that landed before D7; later N slices carry their own. Depends on D8.
+
+## X1 as built
+
+- `src/port/wgsl/dxil/`, exported as `wgsl.dxil`, all in the wgz test module:
+  - `bitcode.zig`: the item tree (blocks, abbreviation definitions, records with the abbreviation each used) and `Writer`, which encodes as LLVM 3.7's `BitstreamWriter` does;
+  - `reader.zig`: the tree of a stream, `BLOCKINFO` included, refusing a bad magic, truncation and malformed abbreviations or block lengths;
+  - `dis.zig`: an indented dump with LLVM 3.7's block and record names, text operands quoted;
+  - `container.zig`: parts, the `DXIL` program header, `hash` (`ComputeHashRetail`) and `digest`;
+  - `samples.zig`: the empty compute shader by hand, DXC's own module less its abbreviations, `llvm.ident`, the metadata kinds, `STAT` and `HASH`.
+- The DXC fixtures are `dxil/fixtures/*.hlsl`, built in that directory with the package's `dxc -T <cs|vs|ps>_6_0 -E main <name>.hlsl -Fo <name>.dxil` (the profile is the name's stage). Their hashed lengths leave 56 bytes in the last block for `compute_empty` and fewer for the rest, so both final-block cases are covered. Rewriting the tree read from each `DXIL` and `STAT` part gives DXC's bytes, and so does rebuilding each container from its parts.
+- `zig build dxil-val` (part of `test` on x86_64 Linux; elsewhere it fails, saying why) builds `dxil_val_tests.zig` with `dxc_validator.cpp`, a C shim over `IDxcValidator` compiled against the package's headers. The shim loads `libdxil.so` with dlopen, its path from the build's options, so nothing links against it. The tests: the hand-built shader and every fixture validate, and the validator's digest equals ours; ours equals the validator's for a container of every length from 32 to 180 bytes; a `PSV0` that disagrees with the module fails with the validator's message.
+- The sample declares `dx.valver` 1.10 and the 60-byte `PSV0` runtime info that version implies, as DXC does. Which validator version the emitter declares, and so which `PSV0` layout it writes, is X3's choice.
 
 ## Owner ruling (2026-12-06)
 
