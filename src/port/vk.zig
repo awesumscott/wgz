@@ -14,8 +14,12 @@ pub fn makeVersion(major: u32, minor: u32, patch: u32) u32 {
     return (major << 22) | (minor << 12) | patch;
 }
 
-/// The Vulkan version the port requires of instance and device.
+/// The Vulkan version of the port's main path (dynamic rendering, `synchronization2`, the timeline semaphore), and the one its
+/// instance asks for. A device below it takes the Vulkan 1.1 path (`vulkan/adapter.zig`, `Fallback`).
 pub const required_version = makeVersion(1, 3, 0);
+
+/// The oldest Vulkan the port runs on, of loader and device.
+pub const min_version = makeVersion(1, 1, 0);
 
 /// Major.minor of a packed version, for messages.
 pub fn versionMajor(v: u32) u32 {

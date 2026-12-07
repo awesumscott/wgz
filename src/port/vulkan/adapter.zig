@@ -21,7 +21,7 @@ const Limits = adapter_mod.Limits;
 
 /// The features the port requires, plus the optional ones it enables when present. `robustImageAccess`,
 /// `shaderDemoteToHelperInvocation` and `shaderZeroInitializeWorkgroupMemory` are not here: Vulkan 1.3 requires them, so the device
-/// enables them without asking.
+/// enables them without asking. Below Vulkan 1.2 there is no `uniform_buffer_standard_layout`: it stays false.
 pub const Features = struct {
     independent_blend: bool = false,
     fragment_stores_and_atomics: bool = false,
@@ -67,8 +67,10 @@ pub const Description = struct {
     limits: vc.VkPhysicalDeviceLimits = typicalLimits(),
     /// The memory types and heaps.
     memory: vc.VkPhysicalDeviceMemoryProperties = typicalMemory(),
-    /// `VkPhysicalDeviceMaintenance4Properties.maxBufferSize`.
+    /// `VkPhysicalDeviceMaintenance4Properties.maxBufferSize`; below Vulkan 1.3, the largest memory heap.
     max_buffer_size: u64 = 1 << 32,
+    /// The Android API level the device runs (`ro.build.version.sdk`); null off Android, where there is no floor to judge.
+    android_api: ?u32 = null,
     /// Whether the device offers `VK_KHR_swapchain`.
     has_swapchain: bool = false,
     /// What the device can do with each VkFormat the format table uses (`optimalTilingFeatures`); everything by default.
@@ -96,13 +98,22 @@ pub fn setName(d: *Description, text: []const u8) void {
 /// Reads `physical` through the instance's entry points. Allocates only temporarily, from `gpa`.
 pub fn describe(gpa: Allocator, fns: *const vk.InstanceFns, physical: vc.VkPhysicalDevice) (vk.Error || Allocator.Error)!Description {
     var d: Description = .{};
+    if (comptime builtin.target.abi.isAndroid()) d.android_api = androidApiLevel();
 
+    // A structure of a later Vulkan than the device's may not be chained, so the version is read first.
+    var props: vc.VkPhysicalDeviceProperties2 = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
+    fns.vkGetPhysicalDeviceProperties2.?(physical, &props);
+    const api = props.properties.apiVersion;
+    const v12 = api >= vk.makeVersion(1, 2, 0);
+    const v13 = api >= vk.required_version;
     var v12p: vc.VkPhysicalDeviceVulkan12Properties = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES };
     var m4: vc.VkPhysicalDeviceMaintenance4Properties = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES, .pNext = &v12p };
-    var drv: vc.VkPhysicalDeviceDriverProperties = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES, .pNext = &m4 };
-    var props: vc.VkPhysicalDeviceProperties2 = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &drv };
-    fns.vkGetPhysicalDeviceProperties2.?(physical, &props);
-    d.api_version = props.properties.apiVersion;
+    var drv: vc.VkPhysicalDeviceDriverProperties = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES, .pNext = if (v13) &m4 else &v12p };
+    if (v12) {
+        props.pNext = &drv;
+        fns.vkGetPhysicalDeviceProperties2.?(physical, &props);
+    }
+    d.api_version = api;
     d.device_type = props.properties.deviceType;
     d.vendor_id = props.properties.vendorID;
     d.device_id = props.properties.deviceID;
@@ -110,13 +121,14 @@ pub fn describe(gpa: Allocator, fns: *const vk.InstanceFns, physical: vc.VkPhysi
     d.driver_name = drv.driverName;
     d.driver_info = drv.driverInfo;
     d.limits = props.properties.limits;
-    d.max_buffer_size = m4.maxBufferSize;
-    d.sample_counts = .of(&props.properties.limits, v12p.framebufferIntegerColorSampleCounts);
+    // Before 1.2 nothing says which counts an integer color attachment has, so it is taken to have one sample.
+    d.sample_counts = .of(&props.properties.limits, if (v12) v12p.framebufferIntegerColorSampleCounts else vc.VK_SAMPLE_COUNT_1_BIT);
     fns.vkGetPhysicalDeviceMemoryProperties.?(physical, &d.memory);
+    d.max_buffer_size = if (v13) m4.maxBufferSize else largestHeap(&d.memory);
     d.format_props = vk_format.Props.query(fns, physical);
 
-    var v12: vc.VkPhysicalDeviceVulkan12Features = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
-    var feats: vc.VkPhysicalDeviceFeatures2 = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &v12 };
+    var v12f: vc.VkPhysicalDeviceVulkan12Features = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
+    var feats: vc.VkPhysicalDeviceFeatures2 = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = if (v12) &v12f else null };
     fns.vkGetPhysicalDeviceFeatures2.?(physical, &feats);
     d.features = .{
         .independent_blend = feats.features.independentBlend != 0,
@@ -124,7 +136,7 @@ pub fn describe(gpa: Allocator, fns: *const vk.InstanceFns, physical: vc.VkPhysi
         .full_draw_index_uint32 = feats.features.fullDrawIndexUint32 != 0,
         .depth_bias_clamp = feats.features.depthBiasClamp != 0,
         .robust_buffer_access = feats.features.robustBufferAccess != 0,
-        .uniform_buffer_standard_layout = v12.uniformBufferStandardLayout != 0,
+        .uniform_buffer_standard_layout = v12f.uniformBufferStandardLayout != 0,
         .sampler_anisotropy = feats.features.samplerAnisotropy != 0,
         .shader_storage_image_extended_formats = feats.features.shaderStorageImageExtendedFormats != 0,
         .shader_storage_image_write_without_format = feats.features.shaderStorageImageWriteWithoutFormat != 0,
@@ -151,6 +163,28 @@ pub fn describe(gpa: Allocator, fns: *const vk.InstanceFns, physical: vc.VkPhysi
     return d;
 }
 
+/// The size of the largest heap of `memory`: the largest buffer a device without `maintenance4` is taken to allow.
+pub fn largestHeap(memory: *const vc.VkPhysicalDeviceMemoryProperties) u64 {
+    var largest: u64 = 0;
+    for (memory.memoryHeaps[0..memory.memoryHeapCount]) |h| largest = @max(largest, h.size);
+    return largest;
+}
+
+/// `__system_property_get` (bionic): copies the property's value into `value` (`PROP_VALUE_MAX`, 92 bytes) and returns its length.
+extern "c" fn __system_property_get(name: [*:0]const u8, value: [*]u8) c_int;
+
+/// The API level of the Android system the process runs on, 0 when it cannot be read.
+fn androidApiLevel() u32 {
+    var value: [92]u8 = undefined;
+    const n = __system_property_get("ro.build.version.sdk", &value);
+    return parseApiLevel(value[0..@intCast(@max(n, 0))]);
+}
+
+/// The API level in `ro.build.version.sdk`'s value, 0 when it is not a number (which the floor refuses).
+pub fn parseApiLevel(text: []const u8) u32 {
+    return std.fmt.parseInt(u32, text, 10) catch 0;
+}
+
 /// Whether `list` names the extension `wanted`.
 pub fn hasExtension(list: []const vc.VkExtensionProperties, wanted: []const u8) bool {
     for (list) |*e| if (std.mem.eql(u8, std.mem.sliceTo(&e.extensionName, 0), wanted)) return true;
@@ -159,18 +193,88 @@ pub fn hasExtension(list: []const vc.VkExtensionProperties, wanted: []const u8) 
 
 // ---------------------------------------------------------------- what the core asks
 
-/// Whether the port can run on `d`: Vulkan 1.3, a graphics and compute queue family, the features wgz's pipelines need, and at
-/// least WebGPU's default limits (see `adapter.shortfall`).
+/// Whether the port can run on `d`: no `refusal`, and at least WebGPU's default limits (see `adapter.shortfall`).
 pub fn accepts(d: *const Description) bool {
-    return meetsRequirements(d) and adapter_mod.shortfall(&limitsFor(d)) == null;
+    return refusal(d) == null and adapter_mod.shortfall(&limitsFor(d)) == null;
 }
 
-/// Everything `accepts` asks except the limits.
-pub fn meetsRequirements(d: *const Description) bool {
-    return d.api_version >= vk.required_version and d.queue_family != null and
-        d.features.independent_blend and d.features.fragment_stores_and_atomics and
-        d.features.full_draw_index_uint32 and d.features.depth_bias_clamp and
-        d.features.robust_buffer_access and d.features.uniform_buffer_standard_layout;
+/// The pieces of the Vulkan 1.1 path (`docs/design/android.md`, "Vulkan 1.1 path"), which a device below Vulkan 1.3 takes: each is
+/// true once it is built.
+pub const Fallback = struct {
+    /// `VkRenderPass` and `VkFramebuffer` objects in place of dynamic rendering (G2).
+    render_passes: bool = false,
+    /// A fence per submission in place of the timeline semaphore (G3).
+    fences: bool = false,
+    /// `vkCmdPipelineBarrier` and `vkQueueSubmit` in place of `synchronization2` (G4).
+    sync1: bool = false,
+    /// Shaders without `shaderDemoteToHelperInvocation` and `shaderZeroInitializeWorkgroupMemory` (G5).
+    shaders: bool = false,
+    /// Uniform buffers laid out without `uniformBufferStandardLayout`, which Vulkan 1.1 does not have (a `mat2x2<f32>` column is
+    /// 8 bytes apart in WGSL, 16 in Vulkan's extended layout).
+    uniform_layout: bool = false,
+
+    /// Every piece built.
+    pub const complete: Fallback = .{ .render_passes = true, .fences = true, .sync1 = true, .shaders = true, .uniform_layout = true };
+
+    /// Why a device below 1.3 is refused while the path is not `complete`, naming what it lacks; null once it is.
+    pub fn lacking(comptime self: Fallback) ?[]const u8 {
+        const names = .{
+            .{ "render_passes", "render pass objects" },
+            .{ "fences", "fences" },
+            .{ "sync1", "the first synchronization API" },
+            .{ "shaders", "shaders without demote or zeroed workgroup memory" },
+            .{ "uniform_layout", "uniform buffers in the extended layout" },
+        };
+        comptime var text: []const u8 = "";
+        inline for (names) |n| {
+            if (!@field(self, n[0])) text = text ++ (if (text.len == 0) "" else ", ") ++ n[1];
+        }
+        return if (text.len == 0) null else "it is below Vulkan 1.3 and the port's 1.1 path lacks " ++ text;
+    }
+};
+
+/// What of the Vulkan 1.1 path is built.
+pub const fallback_built: Fallback = .{};
+
+/// Whether `d` takes the Vulkan 1.1 path: it is below 1.3.
+pub fn takesFallback(d: *const Description) bool {
+    return d.api_version < vk.required_version;
+}
+
+/// The PCI vendor ID of Imagination Technologies (PowerVR).
+pub const imagination_vendor_id: u32 = 0x1010;
+
+/// Why a device of vendor `vendor` on Android API level `api` is refused, or null: below Android 12 (API 31) for every GPU, below
+/// Android 16 (API 36) for Imagination's. Chrome ships WebGPU on Android's Vulkan drivers from those versions only, the largest
+/// body of testing against them there is (`docs/design/android.md`, "GPU path").
+pub fn androidFloor(api: u32, vendor: u32) ?[]const u8 {
+    if (api < 31) return "it runs on Android below 12 (API 31), whose Vulkan drivers WebGPU implementations refuse";
+    if (vendor == imagination_vendor_id and api < 36) return "it is an Imagination GPU on Android below 16 (API 36), whose drivers WebGPU implementations refuse";
+    return null;
+}
+
+/// Why the port cannot run on `d`, its limits aside, or null: Vulkan 1.1 or later, a graphics and compute queue family, the
+/// Android floor (`androidFloor`), the features wgz's pipelines need, and below Vulkan 1.3 a complete 1.1 path (`fallback_built`).
+pub fn refusal(d: *const Description) ?[]const u8 {
+    return refusalWith(d, fallback_built);
+}
+
+/// `refusal` with `built` as what of the 1.1 path is built.
+pub fn refusalWith(d: *const Description, comptime built: Fallback) ?[]const u8 {
+    if (d.api_version < vk.min_version) return "it is Vulkan 1.0; the port needs 1.1";
+    if (d.queue_family == null) return "it has no queue family with graphics and compute";
+    if (d.android_api) |api| if (androidFloor(api, d.vendor_id)) |why| return why;
+    const required = .{
+        .{ "independent_blend", "independentBlend" },
+        .{ "fragment_stores_and_atomics", "fragmentStoresAndAtomics" },
+        .{ "full_draw_index_uint32", "fullDrawIndexUint32" },
+        .{ "depth_bias_clamp", "depthBiasClamp" },
+        .{ "robust_buffer_access", "robustBufferAccess" },
+    };
+    inline for (required) |f| if (!@field(d.features, f[0])) return "it lacks " ++ f[1];
+    if (takesFallback(d)) return comptime built.lacking();
+    if (!d.features.uniform_buffer_standard_layout) return "it lacks uniformBufferStandardLayout";
+    return null;
 }
 
 /// The neutral kind of a Vulkan device type.
@@ -274,7 +378,8 @@ pub const Adapter = struct {
             .name = self.desc.name(),
             .device_type = deviceType(self.desc.device_type),
             .backend = c.WGPUBackendType_Vulkan,
-            .meets_requirements = meetsRequirements(&self.desc),
+            .meets_requirements = refusal(&self.desc) == null,
+            .refusal = refusal(&self.desc),
             .unmet_limit = adapter_mod.shortfall(&limitsFor(&self.desc)),
         };
     }
@@ -348,15 +453,22 @@ test "a device is accepted with Vulkan 1.3, a graphics and compute queue and the
     try testing.expect(accepts(&d));
     d.api_version = vk.makeVersion(1, 4, 305);
     try testing.expect(accepts(&d));
-    d.api_version = vk.makeVersion(1, 2, 0);
-    try testing.expect(!accepts(&d));
     d = testDesc("a", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
     d.queue_family = null;
     try testing.expect(!accepts(&d));
-    inline for (.{ "independent_blend", "fragment_stores_and_atomics", "full_draw_index_uint32", "depth_bias_clamp", "robust_buffer_access", "uniform_buffer_standard_layout" }) |f| {
+    try testing.expectEqualStrings("it has no queue family with graphics and compute", refusal(&d).?);
+    inline for (.{
+        .{ "independent_blend", "independentBlend" },
+        .{ "fragment_stores_and_atomics", "fragmentStoresAndAtomics" },
+        .{ "full_draw_index_uint32", "fullDrawIndexUint32" },
+        .{ "depth_bias_clamp", "depthBiasClamp" },
+        .{ "robust_buffer_access", "robustBufferAccess" },
+        .{ "uniform_buffer_standard_layout", "uniformBufferStandardLayout" },
+    }) |f| {
         d = testDesc("a", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
-        @field(d.features, f) = false;
+        @field(d.features, f[0]) = false;
         try testing.expect(!accepts(&d));
+        try testing.expectEqualStrings("it lacks " ++ f[1], refusal(&d).?);
     }
     d = testDesc("a", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
     d.features.sampler_anisotropy = false; // optional
@@ -364,6 +476,75 @@ test "a device is accepted with Vulkan 1.3, a graphics and compute queue and the
     d.features.shader_storage_image_write_without_format = false;
     d.features.sample_rate_shading = false;
     try testing.expect(accepts(&d));
+}
+
+/// A Vulkan 1.1 device with the Vulkan 1.0 features the port requires and nothing of 1.2 (no `uniformBufferStandardLayout`).
+fn vulkan11Desc() Description {
+    var d = testDesc("v11", vc.VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
+    d.api_version = vk.makeVersion(1, 1, 128);
+    d.features.uniform_buffer_standard_layout = false;
+    return d;
+}
+
+test "a Vulkan 1.1 device with the 1.0 features is one the 1.1 path runs on, and a 1.0 device is refused" {
+    var d = vulkan11Desc();
+    try testing.expect(refusalWith(&d, .complete) == null);
+    d.api_version = vk.makeVersion(1, 2, 0); // a 1.2 device takes the 1.1 path too
+    try testing.expect(refusalWith(&d, .complete) == null);
+    try testing.expect(takesFallback(&d));
+    d.api_version = vk.makeVersion(1, 3, 0);
+    try testing.expect(!takesFallback(&d));
+    d.api_version = vk.makeVersion(1, 0, 61);
+    try testing.expectEqualStrings("it is Vulkan 1.0; the port needs 1.1", refusalWith(&d, .complete).?);
+    d = vulkan11Desc();
+    d.features.full_draw_index_uint32 = false;
+    try testing.expectEqualStrings("it lacks fullDrawIndexUint32", refusalWith(&d, .complete).?);
+}
+
+test "until the 1.1 path is complete a device below 1.3 is refused, naming what the path lacks" {
+    var d = vulkan11Desc();
+    const why = refusalWith(&d, .{ .fences = true }).?;
+    try testing.expect(std.mem.startsWith(u8, why, "it is below Vulkan 1.3 and the port's 1.1 path lacks "));
+    for ([_][]const u8{ "render pass objects", "the first synchronization API", "shaders", "uniform buffers" }) |piece| {
+        try testing.expect(std.mem.indexOf(u8, why, piece) != null);
+    }
+    try testing.expect(std.mem.indexOf(u8, why, "fences") == null);
+    try testing.expect(std.mem.indexOf(u8, refusalWith(&d, .{}).?, "fences") != null);
+    try testing.expectEqualStrings(refusalWith(&d, fallback_built).?, refusal(&d).?);
+    try testing.expect(!accepts(&d));
+    // A 1.3 device does not care what the 1.1 path lacks.
+    d.api_version = vk.makeVersion(1, 3, 0);
+    d.features.uniform_buffer_standard_layout = true;
+    try testing.expect(refusalWith(&d, .{}) == null);
+}
+
+test "on Android a device is refused below API 31, and an Imagination GPU below API 36" {
+    try testing.expectEqualStrings("it runs on Android below 12 (API 31), whose Vulkan drivers WebGPU implementations refuse", androidFloor(30, 0x5143).?);
+    try testing.expect(androidFloor(31, 0x5143) == null); // Qualcomm
+    try testing.expect(androidFloor(31, 0x13B5) == null); // Arm
+    try testing.expectEqualStrings("it is an Imagination GPU on Android below 16 (API 36), whose drivers WebGPU implementations refuse", androidFloor(35, imagination_vendor_id).?);
+    try testing.expect(androidFloor(36, imagination_vendor_id) == null);
+    try testing.expectEqualStrings("it runs on Android below 12 (API 31), whose Vulkan drivers WebGPU implementations refuse", androidFloor(30, imagination_vendor_id).?);
+
+    // The floor is part of what a description is judged by, ahead of the features; off Android there is no API level to judge.
+    var d = vulkan11Desc();
+    d.android_api = 30;
+    d.features.independent_blend = false;
+    try testing.expectEqualStrings(androidFloor(30, 0).?, refusalWith(&d, .complete).?);
+    d = testDesc("phone", vc.VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
+    d.vendor_id = imagination_vendor_id;
+    d.android_api = 35;
+    try testing.expect(!accepts(&d));
+    d.android_api = 36;
+    try testing.expect(accepts(&d));
+    d.android_api = null;
+    try testing.expect(accepts(&d));
+}
+
+test "the Android API level is read from the system property's digits" {
+    try testing.expectEqual(@as(u32, 35), parseApiLevel("35"));
+    try testing.expectEqual(@as(u32, 0), parseApiLevel(""));
+    try testing.expectEqual(@as(u32, 0), parseApiLevel("Baklava"));
 }
 
 test "adapter types map from the Vulkan device types" {
@@ -383,9 +564,13 @@ test "a candidate and an identity carry what selection and the info read" {
     const cand = a.candidate();
     try testing.expectEqualStrings("llvmpipe", cand.name);
     try testing.expectEqual(adapter_mod.DeviceType.cpu, cand.device_type);
-    try testing.expect(cand.meets_requirements and cand.unmet_limit == null and cand.accepted());
+    try testing.expect(cand.meets_requirements and cand.unmet_limit == null and cand.accepted() and cand.refusal == null);
     a.desc.limits.maxImageDimension2D = 4096;
     try testing.expectEqualStrings("maxTextureDimension2D", a.candidate().unmet_limit.?);
+    a.desc.features.depth_bias_clamp = false;
+    try testing.expect(!a.candidate().meets_requirements);
+    try testing.expectEqualStrings("it lacks depthBiasClamp", a.candidate().refusal.?);
+    a.desc.features.depth_bias_clamp = true;
     const id = a.identity();
     try testing.expectEqualStrings("llvmpipe", id.name);
     try testing.expectEqualStrings("llvmpipe", id.driver);
@@ -546,7 +731,7 @@ test "a device below a WebGPU default limit is no adapter, and says which limit"
     d.limits.maxVertexInputBindings = 4;
     try testing.expectEqualStrings("maxVertexBuffers", adapter_mod.shortfall(&limitsFor(&d)).?);
     try testing.expect(!accepts(&d));
-    try testing.expect(meetsRequirements(&d));
+    try testing.expect(refusal(&d) == null);
     d = testDesc("weak", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
     d.limits.minUniformBufferOffsetAlignment = 512; // an alignment above the default is a shortfall too
     try testing.expectEqualStrings("minUniformBufferOffsetAlignment", adapter_mod.shortfall(&limitsFor(&d)).?);

@@ -5,7 +5,9 @@
 //! for the hazard kernel (`fake/hazard.zig`), and runs what executes on the shared software GPU (`fake/gpu.zig`), which keeps the
 //! memory, the logs tests read and the violation count. A submission's recorded commands execute when the timeline counter reaches
 //! its serial (at once unless `auto_complete` is off, which leaves the counter to the test), and destroying, freeing or resetting
-//! what an unfinished submission uses is counted as a violation. Global state, reset by every test; tests run one at a time.
+//! what an unfinished submission uses is counted as a violation. Each device answers as the Vulkan version of its description
+//! (`api_version`): a Vulkan 1.2 or 1.3 entry point or structure used on a device below that version is a violation too. Global
+//! state, reset by every test; tests run one at a time.
 const std = @import("std");
 const vk = @import("../vk.zig");
 const adapter = @import("adapter.zig");
@@ -337,6 +339,16 @@ pub const Seen = struct {
 pub var config: Config = .{};
 pub var seen: Seen = .{};
 
+/// The Vulkan version of the device `vkCreateDevice` made last (the fake has one logical device at a time), and of each physical
+/// device as `vkGetPhysicalDeviceProperties2` reported it (`Config.devices` may be gone by the time a device is made).
+var device_version: u32 = vk.required_version;
+var physical_versions: [8]u32 = @splat(vk.required_version);
+
+/// Counts a violation unless `version` is Vulkan 1.`minor` or later: a call or structure of that version used on an older device.
+fn needs(version: u32, minor: u32, where: std.builtin.SourceLocation) void {
+    if (version < vk.makeVersion(1, minor, 0)) gpu.violate(where);
+}
+
 fn traceAttachment(comptime what: []const u8, a: Attachment) void {
     gpu.traceLine("  " ++ what ++ " view={d} layout={d} load={d} store={d} color={any} ds={d}/{d} resolve={?d} mode={d} resolve_layout={d}", .{
         a.view, a.layout, a.load, a.store, a.color.uint32, a.ds.depth, a.ds.stencil, a.resolve, a.resolve_mode, a.resolve_layout,
@@ -424,6 +436,8 @@ pub fn reset(c: Config) void {
     format_props = if (c.devices.len != 0) c.devices[0].desc.format_props else .{};
     seen = .{};
     gpu.reset();
+    device_version = vk.required_version;
+    physical_versions = @splat(vk.required_version);
     queued_len = 0;
     for (&cmds) |*cmd| {
         cmd.ops.deinit(std.heap.page_allocator);
@@ -492,6 +506,38 @@ fn lookup(name: []const u8) vc.PFN_vkVoidFunction {
         if (std.mem.eql(u8, name, d)) return @ptrCast(&@field(impl, d));
     }
     return null;
+}
+
+test "a Vulkan 1.2 or 1.3 call or structure on a 1.1 device is a violation, and on a 1.3 device none" {
+    for ([_]u32{ vk.makeVersion(1, 1, 0), vk.required_version }) |version| {
+        const dev: Device = .{ .desc = .{ .api_version = version } };
+        reset(.{ .devices = (&dev)[0..1] });
+        defer reset(.{});
+        const physical = handle(vc.VkPhysicalDevice, 0x2000);
+        var m4: vc.VkPhysicalDeviceMaintenance4Properties = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES };
+        var v12p: vc.VkPhysicalDeviceVulkan12Properties = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES, .pNext = &m4 };
+        var drv: vc.VkPhysicalDeviceDriverProperties = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES, .pNext = &v12p };
+        var props: vc.VkPhysicalDeviceProperties2 = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &drv };
+        impl.vkGetPhysicalDeviceProperties2(physical, &props); // three
+        var v13f: vc.VkPhysicalDeviceVulkan13Features = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
+        var v12f: vc.VkPhysicalDeviceVulkan12Features = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &v13f };
+        var feats: vc.VkPhysicalDeviceFeatures2 = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &v12f };
+        impl.vkGetPhysicalDeviceFeatures2(physical, &feats); // two
+        const queue_info: vc.VkDeviceQueueCreateInfo = .{ .sType = vc.VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1 };
+        const info: vc.VkDeviceCreateInfo = .{ .sType = vc.VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &v12f, .queueCreateInfoCount = 1, .pQueueCreateInfos = &queue_info };
+        var device: vc.VkDevice = null;
+        try std.testing.expectEqual(vc.VK_SUCCESS, impl.vkCreateDevice(physical, &info, null, &device)); // two
+        var type_info: vc.VkSemaphoreTypeCreateInfo = .{ .sType = vc.VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, .semaphoreType = vc.VK_SEMAPHORE_TYPE_TIMELINE };
+        const sem_info: vc.VkSemaphoreCreateInfo = .{ .sType = vc.VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &type_info };
+        var timeline: vc.VkSemaphore = null;
+        _ = impl.vkCreateSemaphore(device, &sem_info, null, &timeline); // one
+        var value: u64 = 0;
+        _ = impl.vkGetSemaphoreCounterValue(device, timeline, &value); // one
+        _ = impl.vkQueueSubmit2(null, 0, &.{}, null); // one
+        impl.vkDestroySemaphore(device, timeline, null);
+        impl.vkDestroyDevice(device, null);
+        try std.testing.expectEqual(@as(u32, if (version == vk.required_version) 0 else 10), gpu.log.violations);
+    }
 }
 
 test "the fake loader returns null for a name it does not implement or hides" {
@@ -590,6 +636,7 @@ const impl = struct {
 
     pub fn vkGetPhysicalDeviceProperties2(physical: vc.VkPhysicalDevice, props: [*c]vc.VkPhysicalDeviceProperties2) callconv(.c) void {
         const d = &config.devices[deviceIndex(physical)].desc;
+        physical_versions[deviceIndex(physical)] = d.api_version;
         props.*.properties.apiVersion = d.api_version;
         props.*.properties.deviceType = d.device_type;
         props.*.properties.vendorID = d.vendor_id;
@@ -607,15 +654,18 @@ const impl = struct {
         while (node != null) : (node = node.*.pNext) {
             switch (node.*.sType) {
                 vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES => {
+                    needs(d.api_version, 2, @src());
                     const drv: [*c]vc.VkPhysicalDeviceDriverProperties = @ptrCast(@alignCast(node));
                     drv.*.driverName = d.driver_name;
                     drv.*.driverInfo = d.driver_info;
                 },
                 vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES => {
+                    needs(d.api_version, 2, @src());
                     const v12: [*c]vc.VkPhysicalDeviceVulkan12Properties = @ptrCast(@alignCast(node));
                     v12.*.framebufferIntegerColorSampleCounts = d.sample_counts.integer_color;
                 },
                 vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES => {
+                    needs(d.api_version, 3, @src());
                     const m4: [*c]vc.VkPhysicalDeviceMaintenance4Properties = @ptrCast(@alignCast(node));
                     m4.*.maxBufferSize = d.max_buffer_size;
                 },
@@ -626,6 +676,7 @@ const impl = struct {
 
     pub fn vkGetPhysicalDeviceFeatures2(physical: vc.VkPhysicalDevice, feats: [*c]vc.VkPhysicalDeviceFeatures2) callconv(.c) void {
         const f = config.devices[deviceIndex(physical)].desc.features;
+        const version = config.devices[deviceIndex(physical)].desc.api_version;
         feats.*.features.independentBlend = @intFromBool(f.independent_blend);
         feats.*.features.fragmentStoresAndAtomics = @intFromBool(f.fragment_stores_and_atomics);
         feats.*.features.fullDrawIndexUint32 = @intFromBool(f.full_draw_index_uint32);
@@ -637,7 +688,9 @@ const impl = struct {
         feats.*.features.sampleRateShading = @intFromBool(f.sample_rate_shading);
         var node: [*c]const vc.VkBaseInStructure = @ptrCast(@alignCast(feats.*.pNext));
         while (node != null) : (node = node.*.pNext) {
+            if (node.*.sType == vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES) needs(version, 3, @src());
             if (node.*.sType != vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES) continue;
+            needs(version, 2, @src());
             const v12: [*c]vc.VkPhysicalDeviceVulkan12Features = @ptrCast(@alignCast(@constCast(node)));
             v12.*.uniformBufferStandardLayout = @intFromBool(f.uniform_buffer_standard_layout);
         }
@@ -661,8 +714,9 @@ const impl = struct {
         return twoCall(vc.VkExtensionProperties, list[0..n], count, out);
     }
 
-    pub fn vkCreateDevice(_: vc.VkPhysicalDevice, info: [*c]const vc.VkDeviceCreateInfo, _: [*c]const vc.VkAllocationCallbacks, out: [*c]vc.VkDevice) callconv(.c) vc.VkResult {
+    pub fn vkCreateDevice(physical: vc.VkPhysicalDevice, info: [*c]const vc.VkDeviceCreateInfo, _: [*c]const vc.VkAllocationCallbacks, out: [*c]vc.VkDevice) callconv(.c) vc.VkResult {
         if (config.create_device != vc.VK_SUCCESS) return config.create_device;
+        device_version = physical_versions[deviceIndex(physical)];
         seen.device_extension_count = info.*.enabledExtensionCount;
         seen.device_queue_family = info.*.pQueueCreateInfos[0].queueFamilyIndex;
         var node: [*c]const vc.VkBaseInStructure = @ptrCast(@alignCast(info.*.pNext));
@@ -673,11 +727,13 @@ const impl = struct {
                     seen.core_features = f.*.features;
                 },
                 vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES => {
+                    needs(device_version, 2, @src());
                     const f: [*c]const vc.VkPhysicalDeviceVulkan12Features = @ptrCast(@alignCast(node));
                     seen.timeline_semaphore_enabled = f.*.timelineSemaphore != 0;
                     seen.uniform_standard_layout_enabled = f.*.uniformBufferStandardLayout != 0;
                 },
                 vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES => {
+                    needs(device_version, 3, @src());
                     const f: [*c]const vc.VkPhysicalDeviceVulkan13Features = @ptrCast(@alignCast(node));
                     seen.dynamic_rendering_enabled = f.*.dynamicRendering != 0;
                     seen.synchronization2_enabled = f.*.synchronization2 != 0;
@@ -706,6 +762,7 @@ const impl = struct {
         const type_info: [*c]const vc.VkSemaphoreTypeCreateInfo = @ptrCast(@alignCast(info.*.pNext));
         const timeline = type_info != null and type_info.*.sType == vc.VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO and
             type_info.*.semaphoreType == vc.VK_SEMAPHORE_TYPE_TIMELINE and type_info.*.initialValue == 0;
+        if (type_info != null and type_info.*.sType == vc.VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO) needs(device_version, 2, @src());
         if (timeline) seen.timeline_semaphore_created = true;
         if (!timeline) {
             const n = seen.binary_semaphores;
@@ -731,6 +788,7 @@ const impl = struct {
     }
 
     pub fn vkGetSemaphoreCounterValue(_: vc.VkDevice, _: vc.VkSemaphore, out: [*c]u64) callconv(.c) vc.VkResult {
+        needs(device_version, 2, @src());
         if (config.on_counter) |f| f();
         if (config.counter_result == vc.VK_ERROR_DEVICE_LOST) gpu.dead = true;
         syncExecute();
@@ -739,6 +797,7 @@ const impl = struct {
     }
 
     pub fn vkWaitSemaphores(_: vc.VkDevice, info: [*c]const vc.VkSemaphoreWaitInfo, timeout: u64) callconv(.c) vc.VkResult {
+        needs(device_version, 2, @src());
         if (config.on_wait) |f| f();
         seen.wait_calls += 1;
         seen.wait_timeout_ns = timeout;
@@ -959,6 +1018,7 @@ const impl = struct {
     }
 
     pub fn vkCmdPipelineBarrier2(cmd: vc.VkCommandBuffer, info: [*c]const vc.VkDependencyInfo) callconv(.c) void {
+        needs(device_version, 3, @src());
         const slot = &cmds[cmdIndex(cmd)];
         if (slot.state != .recording) gpu.violate(@src());
         var op: Op = .{ .barrier = .{ .count = info.*.memoryBarrierCount, .first = .{ .sType = vc.VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 } } };
@@ -1135,6 +1195,7 @@ const impl = struct {
     }
 
     pub fn vkCmdBeginRendering(cmd: vc.VkCommandBuffer, info: [*c]const vc.VkRenderingInfo) callconv(.c) void {
+        needs(device_version, 3, @src());
         const slot = &cmds[cmdIndex(cmd)];
         if (slot.state != .recording or slot.rendering) gpu.violate(@src());
         slot.rendering = true;
@@ -1178,6 +1239,7 @@ const impl = struct {
     }
 
     pub fn vkCmdEndRendering(cmd: vc.VkCommandBuffer) callconv(.c) void {
+        needs(device_version, 3, @src());
         const slot = &cmds[cmdIndex(cmd)];
         if (slot.state != .recording or !slot.rendering) gpu.violate(@src());
         slot.rendering = false;
@@ -1185,6 +1247,7 @@ const impl = struct {
     }
 
     pub fn vkQueueSubmit2(_: vc.VkQueue, count: u32, submits: [*c]const vc.VkSubmitInfo2, _: vc.VkFence) callconv(.c) vc.VkResult {
+        needs(device_version, 3, @src());
         if (failNow()) return config.fail_result;
         for (submits[0..count]) |sub| {
             if (seen.submits < seen.submit_cmds.len) seen.submit_cmds[seen.submits] = sub.commandBufferInfoCount;
@@ -1552,7 +1615,10 @@ const impl = struct {
         var rendering: ?*const vc.VkPipelineRenderingCreateInfo = null;
         var node: ?*const vc.VkBaseInStructure = @ptrCast(@alignCast(info.pNext));
         while (node) |n| : (node = n.pNext) {
-            if (n.sType == vc.VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO) rendering = @ptrCast(@alignCast(n));
+            if (n.sType == vc.VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO) {
+                needs(device_version, 3, @src());
+                rendering = @ptrCast(@alignCast(n));
+            }
         }
         if (gpu.bad(rendering == null, @src())) return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
         const r = rendering.?;
@@ -1753,6 +1819,7 @@ const impl = struct {
     }
 
     pub fn vkCmdWriteTimestamp2(cmd: vc.VkCommandBuffer, stage: vc.VkPipelineStageFlags2, pool: vc.VkQueryPool, query: u32) callconv(.c) void {
+        needs(device_version, 3, @src());
         const slot = &cmds[cmdIndex(cmd)];
         const i = slot.queryPool(pool);
         if (gpu.bad(slot.state != .recording or !query_pools[i].used or query >= query_pools[i].count or @popCount(stage) != 1 or !timestampsSupported(), @src())) return;

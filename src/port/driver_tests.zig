@@ -178,13 +178,13 @@ test "an instance whose loader lacks an entry point answers Unavailable and stil
     try t.expectEqual(@as(i32, 0), fake.seen.live_instances);
 }
 
-test "an old loader, a 1.0 loader and a failing vkCreateInstance each give a reason" {
-    fake.reset(.{ .instance_version = vk.makeVersion(1, 2, 0) });
+test "a 1.0 loader, one without vkEnumerateInstanceVersion and a failing vkCreateInstance each give a reason; a 1.1 loader comes up" {
+    fake.reset(.{ .instance_version = vk.makeVersion(1, 0, 0) });
     var inst = try newInstance();
     var r: AdapterResult = .{};
     _ = inst.requestAdapter(null, r.info(process));
     inst.processEvents();
-    try t.expectEqualStrings("the Vulkan loader is version 1.2, 1.3 is needed", r.message());
+    try t.expectEqualStrings("the Vulkan loader is version 1.0, 1.1 is needed", r.message());
     inst.releasePublic();
 
     fake.reset(.{ .hidden = &.{"vkEnumerateInstanceVersion"} });
@@ -192,7 +192,16 @@ test "an old loader, a 1.0 loader and a failing vkCreateInstance each give a rea
     r = .{};
     _ = inst.requestAdapter(null, r.info(process));
     inst.processEvents();
-    try t.expectEqualStrings("the Vulkan loader is version 1.0, 1.3 is needed", r.message());
+    try t.expectEqualStrings("the Vulkan loader is version 1.0, 1.1 is needed", r.message());
+    inst.releasePublic();
+
+    fake.reset(.{ .instance_version = vk.makeVersion(1, 1, 0), .devices = &.{discreteDevice("gpu")} });
+    inst = try newInstance();
+    r = .{};
+    _ = inst.requestAdapter(null, r.info(process));
+    inst.processEvents();
+    try eq(c.WGPURequestAdapterStatus_Success, r.status);
+    object.release(r.adapterPtr());
     inst.releasePublic();
 
     fake.reset(.{ .create_instance = vc.VK_ERROR_INCOMPATIBLE_DRIVER });
@@ -328,7 +337,33 @@ test "requestAdapter says Unavailable when no device is accepted or a fallback i
     r = .{};
     _ = inst.requestAdapter(null, r.info(spontaneous));
     try eq(c.WGPURequestAdapterStatus_Unavailable, r.status);
-    try t.expectEqualStrings("no adapter with the features the port needs", r.message());
+    try t.expectEqualStrings("compute-only cannot run the port: it has no queue family with graphics and compute", r.message());
+}
+
+test "a Vulkan 1.1 device is read without a 1.2 or 1.3 call and refused, naming what the port's 1.1 path lacks" {
+    var v11 = discreteDevice("v11");
+    v11.desc.api_version = vk.makeVersion(1, 1, 128);
+    v11.desc.features.uniform_buffer_standard_layout = false;
+    v11.desc.memory.memoryHeaps[0].size = 3 << 30;
+    @memcpy(v11.desc.driver_name[0..3], "drv");
+    fake.reset(.{ .devices = &.{v11} });
+    const inst = try newInstance();
+    defer inst.releasePublic();
+    var r: AdapterResult = .{};
+    _ = inst.requestAdapter(null, r.info(spontaneous));
+    try eq(c.WGPURequestAdapterStatus_Unavailable, r.status);
+    const why = vk_adapter.refusal(&v11.desc).?;
+    try t.expect(std.mem.indexOf(u8, why, "the port's 1.1 path lacks") != null);
+    var want: [256]u8 = undefined;
+    try t.expectEqualStrings(try std.fmt.bufPrint(&want, "v11 cannot run the port: {s}", .{why}), r.message());
+    try t.expectEqual(@as(u32, 0), gpu.log.violations);
+    // What it read: the version, no driver name (a 1.2 structure), the largest heap for the buffer size, one-sample integer targets.
+    const read = &inst.adapters[0].vulkan.desc;
+    try t.expectEqual(vk.makeVersion(1, 1, 128), read.api_version);
+    try t.expectEqualStrings("", std.mem.sliceTo(&read.driver_name, 0));
+    try t.expectEqual(@as(u64, 3 << 30), read.max_buffer_size);
+    try t.expectEqual(@as(vc.VkSampleCountFlags, vc.VK_SAMPLE_COUNT_1_BIT), read.sample_counts.integer_color);
+    try t.expect(!read.features.uniform_buffer_standard_layout);
 }
 
 test "the adapter reports its description, info, only the features it has and the Vulkan timestamp period" {
