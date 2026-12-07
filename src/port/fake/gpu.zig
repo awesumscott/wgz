@@ -113,9 +113,9 @@ pub const Log = struct {
 /// What the fake GPU executed since the last `reset`.
 pub var log: Log = .{};
 
-/// When set, every render pass begun and ended, draw, dispatch and barrier command the fake GPU executes appends one line to it
-/// (allocated from `page_allocator`), with the state a draw or dispatch runs with: the sequence a refactor of the port must leave
-/// as it was (`trace_tests.zig`). `reset` leaves it alone; whoever sets it frees it.
+/// When set, every render pass begun and ended, draw, dispatch, barrier and query command the fake GPU executes appends one line
+/// to it (allocated from `page_allocator`), with the state a draw or dispatch runs with: the sequence a refactor of the port must
+/// leave as it was (`trace_tests.zig`). `reset` leaves it alone; whoever sets it frees it.
 pub var trace: ?*std.ArrayList(u8) = null;
 
 /// Appends one line to `trace`, if it is set.
