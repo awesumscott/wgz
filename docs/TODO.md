@@ -523,6 +523,8 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   Design: docs/design/d3d12-backend.md.
 
+  From B3: copy_tests.zig (writeTexture, buffer&lt;->texture copies) acceptance lands here.
+
   </details>
 
 - [ ] `01M978VH9` D3D12 B5: binding model
@@ -534,8 +536,6 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
   Accepts: layout and bind-group suites; the fake's descriptor violations (heap not bound, freed range); out-of-bounds reads through a CBV and a storage view return zero on WARP and the Arc, otherwise the emitter clamps.
 
   Design: docs/design/d3d12-backend.md.
-
-  From B3: copy_tests.zig (writeTexture, buffer&lt;->texture copies) acceptance lands here.
 
   </details>
 
