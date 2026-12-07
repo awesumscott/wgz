@@ -454,6 +454,18 @@ pub fn waitCount(f: *fake.Fake, comptime tag: std.meta.Tag(fake.Record), n: usiz
     }
 }
 
+test "ime: Env.isolate that runs out of memory partway frees what it saved and changes nothing" {
+    var outer = try Env.isolate(T.allocator);
+    defer outer.restore();
+    xvfb.setEnv("DBUS_SESSION_BUS_ADDRESS", "unix:abstract=wgz-oom");
+    xvfb.setEnv("IBUS_ADDRESS", "unix:abstract=wgz-oom-ibus");
+    xvfb.setEnv("XDG_CONFIG_HOME", "/nonexistent/wgz-oom");
+    // The first copy succeeds and the second fails, so the errdefer has one saved value to free; T.allocator reports a leak.
+    var failing: std.testing.FailingAllocator = .init(T.allocator, .{ .fail_index = 1 });
+    try T.expectError(error.OutOfMemory, Env.isolate(failing.allocator()));
+    try T.expectEqualStrings("unix:abstract=wgz-oom", std.mem.span(std.c.getenv("DBUS_SESSION_BUS_ADDRESS").?));
+}
+
 const want_focus: ime.Want = .{ .focus = true, .caret_gen = 1, .caret = .{ .x = 10, .y = 20, .width = 2, .height = 18 } };
 
 fn startFake(env: *Env, flavor: ime.Flavor) !*fake.Fake {

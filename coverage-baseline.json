@@ -1,11 +1,11 @@
 {
 	"coverage": {
 		"percent": 100.0,
-		"covered": 27297,
-		"total": 27298,
+		"covered": 27574,
+		"total": 27575,
 		"tests": {
-			"passed": 2617,
-			"skipped": 33,
+			"passed": 2626,
+			"skipped": 35,
 			"failed": 0
 		},
 		"files": {
@@ -16,8 +16,9 @@
 			"gpu.zig": 100.0,
 			"gpu_timer.zig": 100.0,
 			"headless.zig": 100.0,
-			"input.zig": 100.0,
-			"input_queue.zig": 100.0,
+			"input/input.zig": 100.0,
+			"input/input_queue.zig": 100.0,
+			"input/sync.zig": 100.0,
 			"linux/compose.zig": 100.0,
 			"linux/dbus.zig": 100.0,
 			"linux/ime.zig": 100.0,
@@ -41,6 +42,7 @@
 			"port/encoder.zig": 100.0,
 			"port/errors.zig": 100.0,
 			"port/events.zig": 100.0,
+			"port/ext.zig": 100.0,
 			"port/fake_vk.zig": 100.0,
 			"port/format.zig": 100.0,
 			"port/instance.zig": 100.0,
@@ -53,6 +55,7 @@
 			"port/render_pipeline.zig": 100.0,
 			"port/sampler.zig": 100.0,
 			"port/shader.zig": 100.0,
+			"port/shader_abi.zig": 100.0,
 			"port/skips.zig": 100.0,
 			"port/state.zig": 100.0,
 			"port/surface.zig": 100.0,
@@ -66,6 +69,7 @@
 			"port/wgsl/check.zig": 100.0,
 			"port/wgsl/consteval.zig": 100.0,
 			"port/wgsl/diag.zig": 100.0,
+			"port/wgsl/directives.zig": 100.0,
 			"port/wgsl/golden.zig": 100.0,
 			"port/wgsl/interface.zig": 100.0,
 			"port/wgsl/ir.zig": 100.0,
@@ -93,7 +97,6 @@
 			"port/wgsl/value.zig": 100.0,
 			"port/wgsl/wgsl.zig": 100.0,
 			"surface.zig": 100.0,
-			"sync.zig": 100.0,
 			"tick.zig": 100.0,
 			"wgz.zig": 100.0
 		},
@@ -101,17 +104,19 @@
 			"acid_baseline.zig",
 			"android.zig",
 			"build/shader_dump.zig",
+			"build/wgsl_compile.zig",
 			"demo_linux.zig",
 			"demo_win32.zig",
+			"input/build.zig",
 			"linux/keysym_table.zig",
-			"port/shader_abi.zig",
 			"port/wgsl/spirv/samples.zig",
 			"shaders.zig",
 			"surface_win32.zig",
 			"touch_inject_win32.zig",
 			"wasm_check.zig",
 			"web/api_coverage.zig",
-			"web/web.zig"
+			"web/web.zig",
+			"win32_testing.zig"
 		]
 	},
 	"notes": [
