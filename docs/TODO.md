@@ -631,6 +631,8 @@ Android as a wgz target (owner, 2026-12-06): Android 12+ on Vulkan 1.1+, NativeA
 
   Design: docs/design/android.md.
 
+  Found 2026-12-06 (android.md, Packaging): build-tools 37.0.0 and platforms android-36/android-37.0 are in the Visual Studio SDK C:\Program Files (x86)\Android\android-sdk (Diegetica's .NET Android build uses it); emulator, platform-tools and the API 35 image are in C:\tools\android-sdk; JDK C:\Program Files\Android\openjdk\jdk-21.0.8; NDK C:\tools\android-ndk-r27c. The step takes the SDK root for build-tools/platform separately from where adb and the emulator live. Nothing needs installing.
+
   </details>
 
 - [ ] `01M976KP3` Android W2: activity, window and lifecycle (NativeActivity, exportActivity, lifecycle.zig)

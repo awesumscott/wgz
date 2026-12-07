@@ -448,3 +448,4 @@
 {"op":"setPriority","id":"01M976KPBRYGAQQZ8TT2JH2B0N","priority":60,"ts":1796611889539}
 {"op":"in","task":"01M976KPBRYGAQQZ8TT2JH2B0N","arc":"01M976KNKTWZ4E9ATQWT6AX21X","seq":0,"ts":1796611889553}
 {"op":"dep","from":"01M976KPBRYGAQQZ8TT2JH2B0N","to":"01M976KP3DZN6DYDKXR5NEDJ02","ts":1796611889566}
+{"op":"appendBody","id":"01M976KP21NXYXBZ90A59DNH9T","text":"Found 2026-12-06 (android.md, Packaging): build-tools 37.0.0 and platforms android-36/android-37.0 are in the Visual Studio SDK C:\\Program Files (x86)\\Android\\android-sdk (Diegetica's .NET Android build uses it); emulator, platform-tools and the API 35 image are in C:\\tools\\android-sdk; JDK C:\\Program Files\\Android\\openjdk\\jdk-21.0.8; NDK C:\\tools\\android-ndk-r27c. The step takes the SDK root for build-tools/platform separately from where adb and the emulator live. Nothing needs installing.","ts":1796612071607}
