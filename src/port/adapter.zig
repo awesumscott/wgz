@@ -25,11 +25,12 @@ pub const Candidate = struct {
     device_type: DeviceType,
     /// The backend that enumerated it.
     backend: c.WGPUBackendType,
-    /// Whether the port can run on it, its limits aside (for Vulkan: version 1.3, a graphics and compute queue family, and the
-    /// features wgz's pipelines need).
+    /// Whether the port can run on it, its limits aside (for Vulkan: no `vulkan/adapter.zig` `refusal`).
     meets_requirements: bool,
     /// The first limit below WebGPU's default (`shortfall`), or null.
     unmet_limit: ?[]const u8,
+    /// Why it does not meet the requirements, as a clause after its name ("it lacks independentBlend"), when the backend says.
+    refusal: ?[]const u8 = null,
 
     /// Whether the port takes it as an adapter: it meets the requirements and at least WebGPU's default limits.
     pub fn accepted(self: Candidate) bool {
@@ -48,6 +49,16 @@ pub fn limitRejection(items: anytype) ?struct { index: usize, limit: []const u8 
     for (items, 0..) |*item, i| {
         const cand = item.candidate();
         if (cand.meets_requirements) if (cand.unmet_limit) |l| return .{ .index = i, .limit = l };
+    }
+    return null;
+}
+
+/// The first adapter of `items` (each with a `candidate()`) that the backend refused with a reason, and the reason: what to say
+/// when nothing is accepted and no adapter fell short only on its limits.
+pub fn requirementRejection(items: anytype) ?struct { index: usize, reason: []const u8 } {
+    for (items, 0..) |*item, i| {
+        const cand = item.candidate();
+        if (!cand.meets_requirements) if (cand.refusal) |r| return .{ .index = i, .reason = r };
     }
     return null;
 }
@@ -458,6 +469,18 @@ test "limitRejection finds a device that fails only on limits" {
     try testing.expectEqual(@as(usize, 1), r.index);
     try testing.expectEqualStrings("maxTextureDimension2D", r.limit);
     try testing.expect(limitRejection(&[_]Candidate{ old, testCandidate("ok", .cpu) }) == null);
+}
+
+test "requirementRejection finds the first device refused with a reason" {
+    var silent = testCandidate("silent", .discrete);
+    silent.meets_requirements = false;
+    var old = testCandidate("old", .discrete);
+    old.meets_requirements = false;
+    old.refusal = "it is Vulkan 1.0; the port needs 1.1";
+    const r = requirementRejection(&[_]Candidate{ silent, testCandidate("ok", .cpu), old }).?;
+    try testing.expectEqual(@as(usize, 2), r.index);
+    try testing.expectEqualStrings("it is Vulkan 1.0; the port needs 1.1", r.reason);
+    try testing.expect(requirementRejection(&[_]Candidate{ silent, testCandidate("ok", .cpu) }) == null);
 }
 
 fn testIdentity(name: []const u8, driver: []const u8, driver_info: []const u8, device_type: DeviceType) Identity {

@@ -14,8 +14,12 @@ pub fn makeVersion(major: u32, minor: u32, patch: u32) u32 {
     return (major << 22) | (minor << 12) | patch;
 }
 
-/// The Vulkan version the port requires of instance and device.
+/// The Vulkan version of the port's main path (dynamic rendering, `synchronization2`, the timeline semaphore), and the one its
+/// instance asks for. A device below it takes the Vulkan 1.1 path (`vulkan/adapter.zig`, `Fallback`).
 pub const required_version = makeVersion(1, 3, 0);
+
+/// The oldest Vulkan the port runs on, of loader and device.
+pub const min_version = makeVersion(1, 1, 0);
 
 /// Major.minor of a packed version, for messages.
 pub fn versionMajor(v: u32) u32 {
@@ -121,6 +125,7 @@ const fault_ops = .{
     .{ "vkCreateQueryPool", fault.DriverOp.create_object },
     .{ "vkCreateSwapchainKHR", fault.DriverOp.create_object },
     .{ "vkQueueSubmit2", fault.DriverOp.queue_submit },
+    .{ "vkQueueSubmit", fault.DriverOp.queue_submit },
     .{ "vkAcquireNextImageKHR", fault.DriverOp.acquire },
     .{ "vkQueuePresentKHR", fault.DriverOp.present },
 };
@@ -259,8 +264,12 @@ pub const DeviceDispatch = Dispatch(&.{
     "vkGetDeviceQueue",
     "vkCreateSemaphore",
     "vkDestroySemaphore",
-    "vkGetSemaphoreCounterValue",
-    "vkWaitSemaphores",
+    "vkCreateFence",
+    "vkDestroyFence",
+    "vkResetFences",
+    "vkGetFenceStatus",
+    "vkWaitForFences",
+    "vkQueueSubmit",
     "vkDeviceWaitIdle",
     "vkAllocateMemory",
     "vkFreeMemory",
@@ -327,6 +336,9 @@ pub const DeviceDispatch = Dispatch(&.{
     "vkCmdWriteTimestamp2",
     "vkCmdCopyQueryPoolResults",
 }, &.{
+    // Vulkan 1.2's, which the timeline semaphore needs (a device on the 1.1 path does without).
+    "vkGetSemaphoreCounterValue",
+    "vkWaitSemaphores",
     // Present only when the device was created with `VK_KHR_swapchain`.
     "vkCreateSwapchainKHR",
     "vkDestroySwapchainKHR",
@@ -504,6 +516,7 @@ test "the Vulkan functions fault injection knows are told apart by type" {
     try std.testing.expectEqual(fault.DriverOp.create_object, faultOp(c.PFN_vkCreateBuffer).?);
     try std.testing.expectEqual(fault.DriverOp.create_object, faultOp(@typeInfo(c.PFN_vkCreateImageView).optional.child).?);
     try std.testing.expectEqual(fault.DriverOp.queue_submit, faultOp(c.PFN_vkQueueSubmit2).?);
+    try std.testing.expectEqual(fault.DriverOp.queue_submit, faultOp(c.PFN_vkQueueSubmit).?);
     try std.testing.expectEqual(fault.DriverOp.acquire, faultOp(c.PFN_vkAcquireNextImageKHR).?);
     try std.testing.expectEqual(fault.DriverOp.present, faultOp(c.PFN_vkQueuePresentKHR).?);
     try std.testing.expect(faultOp(c.PFN_vkCreateSemaphore) == null);

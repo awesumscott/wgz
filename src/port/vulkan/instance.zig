@@ -132,10 +132,10 @@ fn bringUpFrom(gpa: Allocator, source: Source, want_validation: bool) Started {
 
 fn start(gpa: Allocator, getter: vk.InstanceGetter, holds_loader: bool, want_validation: bool, missing: *[]const u8) Started {
     const base = vk.BaseDispatch.load(@as(vc.VkInstance, null), getter, missing) catch return unavailable("the Vulkan loader lacks {s}", .{missing.*});
-    if (base.vkEnumerateInstanceVersion == null) return unavailable("the Vulkan loader is version 1.0, 1.3 is needed", .{});
+    if (base.vkEnumerateInstanceVersion == null) return unavailable("the Vulkan loader is version 1.0, 1.1 is needed", .{});
     var version: u32 = 0;
     vk.call(base.vkEnumerateInstanceVersion, .{&version}) catch |e| return unavailable("vkEnumerateInstanceVersion failed: {t}", .{e});
-    if (version < vk.required_version) return unavailable("the Vulkan loader is version {d}.{d}, 1.3 is needed", .{ vk.versionMajor(version), vk.versionMinor(version) });
+    if (version < vk.min_version) return unavailable("the Vulkan loader is version {d}.{d}, 1.1 is needed", .{ vk.versionMajor(version), vk.versionMinor(version) });
 
     var ext_count: u32 = 0;
     vk.call(base.vkEnumerateInstanceExtensionProperties, .{ null, &ext_count, null }) catch |e| return unavailable("vkEnumerateInstanceExtensionProperties failed: {t}", .{e});

@@ -2,7 +2,7 @@
 //! and the allocator every object below it uses. It owns the allocator, so the Debug leak check runs when the last reference to
 //! anything under the instance is dropped.
 //!
-//! A backend that does not come up (for Vulkan: a missing loader, one older than 1.3 or a failed `vkCreateInstance`) does not fail
+//! A backend that does not come up (for Vulkan: a missing loader, one older than 1.1 or a failed `vkCreateInstance`) does not fail
 //! `wgpuCreateInstance`: a `requestAdapter` that only it could answer gets `Unavailable` and its reason, so an exe on a machine
 //! without it still starts.
 const std = @import("std");
@@ -209,8 +209,12 @@ pub const Instance = struct {
                 error.BackendUnavailable => .print("the {s} backend is not available; the port was built with {s}", .{ backendName(o.backendType), hal.built_with }),
                 error.NoAdapter => if (adapter_mod.limitRejection(self.adapters)) |r|
                     .print("{s} is below WebGPU's minimum for {s}, so it is not a WebGPU adapter", .{ self.adapters[r.index].candidate().name, r.limit })
+                else if (o.forceFallbackAdapter != 0)
+                    .init("no software adapter (a CPU device type)")
+                else if (adapter_mod.requirementRejection(self.adapters)) |r|
+                    .print("{s} cannot run the port: {s}", .{ self.adapters[r.index].candidate().name, r.reason })
                 else
-                    .init(if (o.forceFallbackAdapter != 0) "no software adapter (a CPU device type)" else "no adapter with the features the port needs"),
+                    .init("no adapter with the features the port needs"),
             };
             result.status = c.WGPURequestAdapterStatus_Unavailable;
             return;

@@ -1,10 +1,13 @@
 //! Vulkan's half of the device and its queue (`docs/design/d3d12-backend.md`, "Core and backends"): `VkDevice` with the features
-//! the port enables, its one queue, the timeline semaphore whose value is the last serial the GPU finished, the command pool and
+//! the port enables, its one queue, the timeline semaphore whose value is the last serial the GPU finished (on the Vulkan 1.1 path a
+//! fence per submission instead, `vulkan/fences.zig`), the command pool and
 //! its recycled command buffers, the memory sub-allocator's Vulkan side, the descriptor pools, and the creation and destruction
 //! of buffers, images, views, samplers, shader modules and query pools. The other objects and the commands are in the files
 //! named after them, and are methods here too. The core keeps the serials, the submissions, retirement, the deferred frees,
-//! the hang timeout and every lock: each call here is made under the locks the core documents, and none takes one.
+//! the hang timeout and every lock: each call here is made under the locks the core documents, and none takes one but the fences'
+//! own.
 const std = @import("std");
+const builtin = @import("builtin");
 const vk = @import("../vk.zig");
 const alloc = @import("../alloc.zig");
 const hal = @import("../hal.zig");
@@ -20,6 +23,7 @@ const vk_bind_group = @import("bind_group.zig");
 const vk_pipeline = @import("pipeline.zig");
 const vk_surface = @import("surface.zig");
 const vk_commands = @import("commands.zig");
+const vk_fences = @import("fences.zig");
 const c = @import("c");
 
 const Allocator = std.mem.Allocator;
@@ -50,6 +54,19 @@ pub const memory_optimal: alloc.Category = 1;
 /// What can fail while opening a device.
 pub const OpenError = vk.Error || error{MissingFunction};
 
+/// Test builds: whether devices take the Vulkan 1.1 path's pieces that are built (`vk_adapter.fallback_built`) whatever their
+/// version, so the path runs on lavapipe and the fake. Null: as `WGZ_VK_FORCE_1_1=1` says. Release builds have no switch.
+pub var force_fallback: if (builtin.is_test) ?bool else void = if (builtin.is_test) null else {};
+
+/// Whether a device on `adapter` takes the Vulkan 1.1 path: it is below 1.3, or (test builds) it is forced to.
+fn takesFallback(adapter: *const vk_adapter.Adapter) bool {
+    if (vk_adapter.takesFallback(&adapter.desc)) return true;
+    if (!builtin.is_test) return false;
+    if (force_fallback) |f| return f;
+    const v = std.c.getenv("WGZ_VK_FORCE_1_1") orelse return false;
+    return std.mem.eql(u8, std.mem.span(v), "1");
+}
+
 /// A logical device and its queue.
 pub const Device = struct {
     /// The physical device it was made on, and the instance; the core's adapter and instance outlive the device.
@@ -60,15 +77,22 @@ pub const Device = struct {
     handle: vc.VkDevice,
     fns: vk.DeviceFns,
     queue: vc.VkQueue,
-    /// Counts submissions: each signals its serial.
+    /// Whether it takes the Vulkan 1.1 path (`vk_adapter.Fallback`): fences in place of the timeline.
+    fallback: bool,
+    /// Counts submissions: each signals its serial. Null on the 1.1 path.
     timeline: vc.VkSemaphore,
+    /// The 1.1 path's fence per submission.
+    fences: vk_fences.Fences = .{},
     cmd_pool: vc.VkCommandPool,
     /// Command buffers made from the pool, and the ones free for reuse (its capacity is kept at `cmd_total`).
     cmd_total: usize = 0,
     free_cmds: std.ArrayList(vc.VkCommandBuffer) = .empty,
     memory: alloc.Allocator = undefined,
-    /// The wait infos of the semaphores the next submission waits on (`noteWait`).
+    /// The wait infos of the semaphores the next submission waits on (`noteWait`); on the 1.1 path the semaphores and their
+    /// stages, as `vkQueueSubmit` takes them.
     wait_infos: std.ArrayList(vc.VkSemaphoreSubmitInfo) = .empty,
+    wait_semaphores: std.ArrayList(vc.VkSemaphore) = .empty,
+    wait_stages: std.ArrayList(vc.VkPipelineStageFlags) = .empty,
     /// The descriptor pools bind groups take their sets from.
     pools: vk_bind_group.Pools = .{},
 
@@ -90,8 +114,9 @@ pub const Device = struct {
 
         var queue: vc.VkQueue = null;
         fns.vkGetDeviceQueue.?(handle, adapter.desc.queue_family.?, 0, &queue);
-        const timeline = try createTimeline(&fns, handle);
-        errdefer fns.vkDestroySemaphore.?(handle, timeline, null);
+        const fallback = takesFallback(adapter);
+        const timeline = if (fallback) null else try createTimeline(&fns, handle);
+        errdefer if (timeline != null) fns.vkDestroySemaphore.?(handle, timeline, null);
         const pool_info: vc.VkCommandPoolCreateInfo = .{
             .sType = vc.VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
             .flags = vc.VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
@@ -99,7 +124,7 @@ pub const Device = struct {
         };
         var cmd_pool: vc.VkCommandPool = null;
         try vk.call(fns.vkCreateCommandPool, .{ handle, &pool_info, null, &cmd_pool });
-        return .{ .adapter = adapter, .instance = instance, .gpa = gpa, .handle = handle, .fns = fns, .queue = queue, .timeline = timeline, .cmd_pool = cmd_pool };
+        return .{ .adapter = adapter, .instance = instance, .gpa = gpa, .handle = handle, .fns = fns, .queue = queue, .fallback = fallback, .timeline = timeline, .cmd_pool = cmd_pool };
     }
 
     /// Starts the memory sub-allocator, whose callbacks point at this device: call it where the device stays.
@@ -113,14 +138,17 @@ pub const Device = struct {
     /// Destroys what `open` made, without the memory sub-allocator: a device whose `initMemory` failed.
     pub fn closeUnstarted(self: *Device) void {
         self.fns.vkDestroyCommandPool.?(self.handle, self.cmd_pool, null);
-        self.fns.vkDestroySemaphore.?(self.handle, self.timeline, null);
+        self.fences.deinit(self.gpa, &self.fns, self.handle);
+        if (self.timeline != null) self.fns.vkDestroySemaphore.?(self.handle, self.timeline, null);
         self.fns.vkDestroyDevice.?(self.handle, null);
     }
 
-    /// Destroys the descriptor pools, frees the memory and destroys the command pool, the timeline and the device. Everything made
-    /// from it is gone already.
+    /// Destroys the descriptor pools, frees the memory and destroys the command pool, the timeline or fences and the device.
+    /// Everything made from it is gone already.
     pub fn close(self: *Device) void {
         self.wait_infos.deinit(self.gpa);
+        self.wait_semaphores.deinit(self.gpa);
+        self.wait_stages.deinit(self.gpa);
         self.free_cmds.deinit(self.gpa);
         self.pools.deinit(self);
         self.memory.deinit();
@@ -479,6 +507,12 @@ pub const Device = struct {
 
     /// Makes `semaphore` a wait of the next submission, at every stage.
     pub fn noteWait(self: *Device, semaphore: Semaphore) error{OutOfMemory}!void {
+        if (self.fallback) {
+            try self.wait_semaphores.ensureUnusedCapacity(self.gpa, 1);
+            try self.wait_stages.append(self.gpa, vc.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+            self.wait_semaphores.appendAssumeCapacity(semaphore);
+            return;
+        }
         try self.wait_infos.append(self.gpa, .{
             .sType = vc.VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
             .semaphore = semaphore,
@@ -489,6 +523,8 @@ pub const Device = struct {
     /// Forgets the waits noted since the last submission.
     pub fn clearWaits(self: *Device) void {
         self.wait_infos.clearRetainingCapacity();
+        self.wait_semaphores.clearRetainingCapacity();
+        self.wait_stages.clearRetainingCapacity();
     }
 
     /// Ends `cmds` and hands them to the queue as one submission that waits on the noted semaphores and signals `serial` on the
@@ -496,6 +532,7 @@ pub const Device = struct {
     /// runs must finish before the loss frees what it uses (a lost GPU is idle at once; an injected loss, `fault.failDriver`,
     /// leaves the real one running earlier work).
     pub fn submit(self: *Device, cmds: []const Commands, serial: u64, signal: ?Semaphore) hal.Error!void {
+        if (self.fallback) return self.submitFenced(cmds, serial, signal);
         var infos: [2]vc.VkCommandBufferSubmitInfo = undefined;
         for (cmds, infos[0..cmds.len]) |cmd, *info| {
             try vk.call(self.fns.vkEndCommandBuffer, .{cmd});
@@ -526,8 +563,32 @@ pub const Device = struct {
         };
     }
 
-    /// The last serial the GPU finished (the timeline's value).
+    /// `submit` on the 1.1 path: `vkQueueSubmit` with a fence that signals when the GPU finishes `serial`.
+    fn submitFenced(self: *Device, cmds: []const Commands, serial: u64, signal: ?Semaphore) hal.Error!void {
+        for (cmds) |cmd| try vk.call(self.fns.vkEndCommandBuffer, .{cmd});
+        const fence = try self.fences.take(self.gpa, &self.fns, self.handle);
+        const signals = [1]vc.VkSemaphore{signal orelse null};
+        const info: vc.VkSubmitInfo = .{
+            .sType = vc.VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .waitSemaphoreCount = @intCast(self.wait_semaphores.items.len),
+            .pWaitSemaphores = self.wait_semaphores.items.ptr,
+            .pWaitDstStageMask = self.wait_stages.items.ptr,
+            .commandBufferCount = @intCast(cmds.len),
+            .pCommandBuffers = cmds.ptr,
+            .signalSemaphoreCount = @intFromBool(signal != null),
+            .pSignalSemaphores = &signals,
+        };
+        vk.call(self.fns.vkQueueSubmit, .{ self.queue, 1, &info, fence }) catch |e| {
+            self.fences.unused(fence);
+            if (e == error.DeviceLost) _ = self.fns.vkQueueWaitIdle.?(self.queue);
+            return e;
+        };
+        self.fences.submitted(serial, fence);
+    }
+
+    /// The last serial the GPU finished (the timeline's value, or on the 1.1 path the newest signalled fence's).
     pub fn completed(self: *Device) hal.Error!u64 {
+        if (self.fallback) return self.fences.completed(&self.fns, self.handle);
         var value: u64 = 0;
         try vk.call(self.fns.vkGetSemaphoreCounterValue, .{ self.handle, self.timeline, &value });
         return value;
@@ -535,8 +596,9 @@ pub const Device = struct {
 
     /// Waits until the GPU finishes serial `serial`, for at most `timeout_ns`: `error.Timeout` if it does not (a serial not
     /// submitted yet is one the timeline has not reached). `vkWaitSemaphores` reads no bookkeeping of the device, so it needs no
-    /// lock.
+    /// lock; the 1.1 path's fences take their own (`Fences.wait`).
     pub fn wait(self: *Device, serial: u64, timeout_ns: u64) hal.Error!void {
+        if (self.fallback) return self.fences.wait(&self.fns, self.handle, serial, timeout_ns);
         var value = serial;
         const info: vc.VkSemaphoreWaitInfo = .{
             .sType = vc.VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
@@ -548,11 +610,11 @@ pub const Device = struct {
     }
 
     /// The Vulkan command behind `call`.
-    pub fn callName(_: *const Device, call: hal.Call) []const u8 {
+    pub fn callName(self: *const Device, call: hal.Call) []const u8 {
         return switch (call) {
-            .submit => "vkQueueSubmit2",
-            .completed => "vkGetSemaphoreCounterValue",
-            .wait => "vkWaitSemaphores",
+            .submit => if (self.fallback) "vkQueueSubmit" else "vkQueueSubmit2",
+            .completed => if (self.fallback) "vkGetFenceStatus" else "vkGetSemaphoreCounterValue",
+            .wait => if (self.fallback) "vkWaitForFences" else "vkWaitSemaphores",
             .wait_queue => "vkQueueWaitIdle",
             .create_swapchain => "vkCreateSwapchainKHR",
             .acquire => "vkAcquireNextImageKHR",
@@ -638,7 +700,12 @@ fn createTimeline(fns: *const vk.DeviceFns, device: vc.VkDevice) vk.Error!vc.VkS
 }
 
 test "a loss names the Vulkan command that failed" {
-    const dev: Device = undefined;
+    var dev: Device = undefined;
+    dev.fallback = true;
+    try std.testing.expectEqualStrings("vkQueueSubmit", dev.callName(.submit));
+    try std.testing.expectEqualStrings("vkWaitForFences", dev.callName(.wait));
+    try std.testing.expectEqualStrings("vkGetFenceStatus", dev.callName(.completed));
+    dev.fallback = false;
     try std.testing.expectEqualStrings("vkQueueSubmit2", dev.callName(.submit));
     try std.testing.expectEqualStrings("vkWaitSemaphores", dev.callName(.wait));
     try std.testing.expectEqualStrings("vkGetSemaphoreCounterValue", dev.callName(.completed));
