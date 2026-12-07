@@ -791,7 +791,7 @@ Android as a wgz target (owner, 2026-12-06): Android 12+ on Vulkan 1.1+, NativeA
 
   </details>
 
-- [ ] `01M976KP5` Android W3: pointer input
+- [s] `01M976KP5` Android W3: pointer input
 
   <details><summary>Accepts: translation tests over recorded AMotionEvent bytes (ids, tool…</summary>
 
@@ -799,9 +799,11 @@ Android as a wgz target (owner, 2026-12-06): Android 12+ on Vulkan 1.1+, NativeA
 
   Design: docs/design/android.md.
 
+  Landed 4fc6cec. Two-finger injection uses the emulator console (adb emu event send); input and sendevent can't (SELinux). Finger pressure is 1 in contact (contract); only pen pressure passes through. Not yet seen: real stylus/mouse hover (synthetic tests only); hover-exit for a never-entered pointer is untested.
+
   </details>
 
-- [ ] `01M976KP7` Android W4: keys and focus
+- [s] `01M976KP7` Android W4: keys and focus
 
   <details><summary>The evdev table shared with X11; char via KeyCharacterMap over JNI;…</summary>
 
