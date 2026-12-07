@@ -102,14 +102,9 @@ pub fn viewInfo(image: vc.VkImage, info: texture.ViewInfo, r: format.Resolved) v
     };
 }
 
-/// The Vulkan aspects of an image of `r`.
-pub fn imageAspects(r: format.Resolved) vc.VkImageAspectFlags {
-    return vk_format.imageAspects(r);
-}
-
 /// The Vulkan aspect mask of the aspect index of a `Texture.Run` on a texture of `r` that tracks `aspect_count` aspects.
 pub fn runAspectMask(r: format.Resolved, aspect_count: u8, aspect_index: u8) vc.VkImageAspectFlags {
-    if (aspect_count == 1) return imageAspects(r);
+    if (aspect_count == 1) return vk_format.imageAspects(r);
     return if (aspect_index == 0) vc.VK_IMAGE_ASPECT_DEPTH_BIT else vc.VK_IMAGE_ASPECT_STENCIL_BIT;
 }
 
@@ -191,7 +186,7 @@ test "a view's create info names its subresources, and a run's aspect mask is it
     try t.expectEqual(@as(vc.VkImageAspectFlags, vc.VK_IMAGE_ASPECT_COLOR_BIT), runAspectMask(color, 1, 0));
     try t.expectEqual(@as(vc.VkImageAspectFlags, vc.VK_IMAGE_ASPECT_DEPTH_BIT), runAspectMask(ds, 2, 0));
     try t.expectEqual(@as(vc.VkImageAspectFlags, vc.VK_IMAGE_ASPECT_STENCIL_BIT), runAspectMask(ds, 2, 1));
-    try t.expectEqual(imageAspects(ds), runAspectMask(ds, 1, 0));
+    try t.expectEqual(vk_format.imageAspects(ds), runAspectMask(ds, 1, 0));
     try t.expect((Texture{ .image = null }).owned() == false);
 }
 

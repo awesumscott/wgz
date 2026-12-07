@@ -312,17 +312,17 @@ pub fn Barriers(comptime capacity: usize) type {
             };
         }
 
-        /// Adds what a buffer change needs, if anything.
-        pub fn addBuffer(self: *Self, change: ?state.BufferChange) void {
+        /// Adds what a change of `buf` needs, if anything.
+        pub fn addBuffer(self: *Self, change: ?state.BufferChange, buf: *const Buffer) void {
             switch (self.*) {
-                inline else => |*b| b.addBuffer(change),
+                inline else => |*b, tag| b.addBuffer(change, &@field(buf.*, @tagName(tag))),
             }
         }
 
         /// Adds what the buffers of one scope need together.
-        pub fn addScope(self: *Self, scope: BufferScope) void {
+        pub fn addScope(self: *Self, scope: *const BufferScope) void {
             switch (self.*) {
-                inline else => |*b, tag| b.addScope(@field(scope, @tagName(tag)).barrier),
+                inline else => |*b, tag| b.addScope(&@field(scope.*, @tagName(tag))),
             }
         }
 
@@ -346,18 +346,22 @@ pub const BufferScope = union(Backend) {
         };
     }
 
-    /// Adds what a buffer change needs, if anything.
-    pub fn add(self: *BufferScope, change: ?state.BufferChange) void {
+    /// Adds what a change of `buf` needs, if anything.
+    pub fn add(self: *BufferScope, change: ?state.BufferChange, buf: *const Buffer) void {
         switch (self.*) {
-            inline else => |*b| b.add(change),
+            inline else => |*b, tag| b.add(change, &@field(buf.*, @tagName(tag))),
         }
     }
 };
 
 /// A render pass as the core records it, after the zero-init rewrite: what each attachment loads and stores, and the clear values.
+/// The core keeps it alive from `Device.beginPass` to `Device.endPass`, which is given it again (D3D12 resolves and discards at
+/// the end of a pass).
 pub const PassDesc = struct {
     width: u32,
     height: u32,
+    /// The sample count of every attachment (a resolve target has one).
+    samples: u32,
     colors: []const Color,
     depth: ?Depth,
 
@@ -375,14 +379,19 @@ pub const PassDesc = struct {
         /// The clear value, and the format it is taken in.
         clear: [4]f64,
         resolved: format.Resolved,
-        /// The single-sample view a multisampled attachment resolves into, and its state.
-        resolve: ?struct { view: *const TextureView, state: u32 } = null,
+        /// The single-sample view a multisampled attachment resolves into.
+        resolve: ?Resolve = null,
     };
+
+    /// A resolve target: its view, the state the pass has it in, and its texture's format.
+    pub const Resolve = struct { view: *const TextureView, state: u32, resolved: format.Resolved };
 
     /// The depth-stencil attachment: one view, each aspect the format has with its own ops and clear value.
     pub const Depth = struct {
         view: *const TextureView,
         state: u32,
+        /// The texture's format.
+        resolved: format.Resolved,
         has_depth: bool,
         has_stencil: bool,
         depth_load: Load,
@@ -728,7 +737,7 @@ pub const Device = union(Backend) {
     /// compares and the texture commands are given.
     pub fn scopeState(self: *const Device, usages: state.TextureUsages, usage: u64) u32 {
         return switch (self.*) {
-            inline else => vk_commands.scopeState(usages, usage),
+            inline else => |*b| b.scopeState(usages, usage),
         };
     }
 
@@ -753,7 +762,15 @@ pub const Device = union(Backend) {
         }
     }
 
-    /// Records the zero-fill of a run of `tex`'s subresources, `tex` being in state `st`.
+    /// The usage the zero-fill of `tex` (`clearTexture`) has it in: Vulkan clears every texture as a copy destination, D3D12 one
+    /// created renderable as an attachment.
+    pub fn clearUsage(self: *const Device, tex: *const texture.Texture) state.TextureUsage {
+        return switch (self.*) {
+            inline else => |*b| b.clearUsage(tex),
+        };
+    }
+
+    /// Records the zero-fill of a run of `tex`'s subresources, `tex` being in state `st` (the scope state of `clearUsage`).
     pub fn clearTexture(self: *Device, cmd: Commands, tex: *const texture.Texture, st: u32, run: texture.Texture.Run) void {
         switch (self.*) {
             inline else => |*b, tag| b.clearTexture(@field(cmd, @tagName(tag)), tex, st, run),
@@ -788,10 +805,10 @@ pub const Device = union(Backend) {
         }
     }
 
-    /// Ends the render pass.
-    pub fn endPass(self: *Device, cmd: Commands) void {
+    /// Ends the render pass `pass`, the one `beginPass` was given.
+    pub fn endPass(self: *Device, cmd: Commands, pass: *const PassDesc) void {
         switch (self.*) {
-            inline else => |*b, tag| b.endPass(@field(cmd, @tagName(tag))),
+            inline else => |*b, tag| b.endPass(@field(cmd, @tagName(tag)), pass),
         }
     }
 

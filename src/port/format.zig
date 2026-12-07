@@ -210,7 +210,7 @@ pub const Formats = struct {
         break :blk f;
     };
 
-    /// Sets what the device offers of `f` (a no-op for a format the table does not have).
+    /// Sets what the device offers of `f` (a test hook; a no-op for a format the table does not have).
     pub fn set(self: *Formats, f: c.WGPUTextureFormat, n: ?Native) void {
         for (table, &self.entries) |s, *e| {
             if (s.format == f) e.* = n;

@@ -163,6 +163,10 @@ pub const Device = struct {
     pub const acquireImage = vk_surface.acquire;
     /// `vk_surface.present`, as a method.
     pub const present = vk_surface.present;
+    /// `vk_commands.scopeState`, as a method.
+    pub const scopeState = vk_commands.scopeState;
+    /// `vk_commands.clearUsage`, as a method.
+    pub const clearUsage = vk_commands.clearUsage;
     /// `vk_commands.emitBarriers`, as a method.
     pub const emitBarriers = vk_commands.emitBarriers;
     /// `vk_commands.hostVisible`, as a method.

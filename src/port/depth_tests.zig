@@ -15,6 +15,8 @@ const tt = @import("texture_tests.zig");
 const ct = @import("compute_tests.zig");
 const rt = @import("render_tests.zig");
 const port = @import("port.zig");
+const hal = @import("hal.zig");
+const translate = @import("translate.zig");
 
 const t = std.testing;
 const vc = vk.c;
@@ -927,6 +929,58 @@ test "a multisampled pass with depth resolves into a single-sampled texture and 
     port.wgpuTextureRelease(color);
     port.wgpuRenderPipelineRelease(p);
     fx.deinit();
+    try rig.deinit();
+}
+
+/// What `translate.pass_observer` saw: the description of the last pass begun and whether the pass ended with the same one.
+const Seen = struct {
+    var begun: ?*const hal.PassDesc = null;
+    var ended_same: bool = false;
+    var samples: u32 = 0;
+    var color_format: c.WGPUTextureFormat = 0;
+    var resolve_format: c.WGPUTextureFormat = 0;
+    var depth_format: c.WGPUTextureFormat = 0;
+
+    fn observe(pass: *const hal.PassDesc, begin: bool) void {
+        if (!begin) {
+            ended_same = begun == pass and pass.samples == samples;
+            return;
+        }
+        begun = pass;
+        samples = pass.samples;
+        color_format = pass.colors[0].resolved.spec.format;
+        resolve_format = if (pass.colors[0].resolve) |r| r.resolved.spec.format else 0;
+        depth_format = if (pass.depth) |d| d.resolved.spec.format else 0;
+    }
+};
+
+test "a pass description gives the backend the sample count and each attachment's format, and lives until the pass ends" {
+    var rig: Rig = undefined;
+    try rig.init(.{});
+    translate.pass_observer = Seen.observe;
+    defer translate.pass_observer = null;
+    const color = msaa(&rig, 8, 8, tt.rgba8, attachment);
+    const depth = msaa(&rig, 8, 8, depth32, attachment);
+    const resolved = tt.simple(&rig, 8, 8, tt.rgba8, attachment);
+    const cv = tt.viewOf(color);
+    const dv = tt.viewOf(depth);
+    const rv = tt.viewOf(resolved);
+    var att = colorOf(cv, clear, discard);
+    att.resolveTarget = rv;
+    var ds = depthOf(dv, 1);
+    try t.expect(tt.submit(&rig, emptyPass(&rig, passOf(&.{att}, &ds))));
+    try t.expectEqual(@as(usize, 0), rig.errorCount());
+    try t.expectEqual(@as(u32, 4), Seen.samples);
+    try t.expectEqual(@as(c.WGPUTextureFormat, tt.rgba8), Seen.color_format);
+    try t.expectEqual(@as(c.WGPUTextureFormat, tt.rgba8), Seen.resolve_format);
+    try t.expectEqual(@as(c.WGPUTextureFormat, depth32), Seen.depth_format);
+    try t.expect(Seen.ended_same);
+    port.wgpuTextureViewRelease(rv);
+    port.wgpuTextureViewRelease(dv);
+    port.wgpuTextureViewRelease(cv);
+    port.wgpuTextureRelease(resolved);
+    port.wgpuTextureRelease(depth);
+    port.wgpuTextureRelease(color);
     try rig.deinit();
 }
 

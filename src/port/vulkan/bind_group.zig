@@ -167,17 +167,17 @@ pub fn createBindGroup(dev: *Device, s: *const Scratch, l: *const layout.BindGro
         };
         switch (b.res) {
             .buffer => |x| {
-                buffer_info.* = .{ .buffer = if (x.buffer.hal) |h| h.vulkan.buffer else null, .offset = x.offset, .range = x.size };
+                buffer_info.* = .{ .buffer = x.buffer.hal.?.vulkan.buffer, .offset = x.offset, .range = x.size };
                 w.pBufferInfo = buffer_info;
             },
             .texture => |x| {
                 // A storage image is always in `GENERAL`; a sampled one in the layout its texture samples in.
                 const image_layout: vc.VkImageLayout = if (x.storage) vc.VK_IMAGE_LAYOUT_GENERAL else vk_texture.sampledLayout(x.view.texture.info.usage);
-                image_info.* = .{ .sampler = null, .imageView = if (x.view.hal) |h| h.vulkan.handle else null, .imageLayout = image_layout };
+                image_info.* = .{ .sampler = null, .imageView = x.view.hal.?.vulkan.handle, .imageLayout = image_layout };
                 w.pImageInfo = image_info;
             },
             .sampler => |x| {
-                image_info.* = .{ .sampler = if (x.hal) |h| h.vulkan.handle else null, .imageView = null, .imageLayout = vc.VK_IMAGE_LAYOUT_UNDEFINED };
+                image_info.* = .{ .sampler = x.hal.?.vulkan.handle, .imageView = null, .imageLayout = vc.VK_IMAGE_LAYOUT_UNDEFINED };
                 w.pImageInfo = image_info;
             },
         }
