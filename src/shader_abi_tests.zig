@@ -12,12 +12,15 @@ const reflect = wgsl.spirv.reflect;
 
 test "the extern structs have the layout the port reads (64-bit)" {
     if (@sizeOf(usize) != 8) return error.SkipZigTest;
-    // chain {next 8, sType 4 + 4 padding}, then version 16, count 20, pointer 24.
+    // chain {next 8, sType 4 + 4 padding}, then version 16, count 20, pointer 24, requires count 32 (+ 4 padding), pointer 40.
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(c.WGPUChainedStruct));
-    try std.testing.expectEqual(@as(usize, 32), @sizeOf(abi.WgzShaderReflection));
+    try std.testing.expectEqual(@as(usize, 48), @sizeOf(abi.WgzShaderReflection));
     try std.testing.expectEqual(@as(usize, 16), @offsetOf(abi.WgzShaderReflection, "version"));
     try std.testing.expectEqual(@as(usize, 20), @offsetOf(abi.WgzShaderReflection, "entry_point_count"));
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(abi.WgzShaderReflection, "entry_points"));
+    try std.testing.expectEqual(@as(usize, 32), @offsetOf(abi.WgzShaderReflection, "requires_count"));
+    try std.testing.expectEqual(@as(usize, 40), @offsetOf(abi.WgzShaderReflection, "requires"));
+    try std.testing.expectEqual(@as(u32, 3), abi.abi_version);
 
     // name {ptr, len} 0..16, stage u64 16, workgroup_size 24..36, then five counts and pointers.
     try std.testing.expectEqual(@as(usize, 96), @sizeOf(abi.WgzEntryPoint));
@@ -96,6 +99,34 @@ test "a feature is possible when this build's implementation can ever report it,
     }
     comptime std.debug.assert(abi.Feature.timestamp_query.possible());
     comptime std.debug.assert(abi.Feature.binding_arrays.possible() == (impl == .port));
+}
+
+test "every device feature the front end's directives can need is a Feature of the same name" {
+    inline for (comptime std.meta.fieldNames(wgsl.directives.Need)) |n| try std.testing.expect(@hasField(abi.Feature, n));
+}
+
+test "allPossible is comptime and false once one feature is impossible in this build" {
+    comptime std.debug.assert(abi.allPossible(&.{}));
+    comptime std.debug.assert(abi.allPossible(&.{ .shader_f16, .timestamp_query }));
+    comptime std.debug.assert(abi.allPossible(&.{ .shader_f16, .binding_arrays }) == abi.Feature.binding_arrays.possible());
+}
+
+test "ShaderCode.unavailable has no payload, and a ShaderCode requires nothing unless told" {
+    const u: abi.ShaderCode = .unavailable;
+    try std.testing.expect(!u.available);
+    try std.testing.expectEqual(@as(usize, 0), u.requires.count());
+    switch (abi.format) {
+        .wgsl => {
+            try std.testing.expectEqual(@as(usize, 0), u.wgsl.len);
+            const plain: abi.ShaderCode = .{ .wgsl = "fn f() {}" };
+            try std.testing.expect(plain.available and plain.requires.count() == 0);
+        },
+        .spirv => {
+            try std.testing.expectEqual(@as(usize, 0), u.spirv.len);
+            try std.testing.expectEqual(@as(u32, 0), u.reflection.entry_point_count);
+            try std.testing.expectEqual(@as(u32, 0), u.reflection.requires_count);
+        },
+    }
 }
 
 test "a FeatureSet holds any feature, webgpu.h's and wgz's" {

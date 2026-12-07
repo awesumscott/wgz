@@ -132,6 +132,7 @@ pub const ComputePipeline = struct {
             .bad => |m| return self.fail("{s}", .{m.text()}),
         };
         if (module.needs.missing(dev.adapter.desc.features)) |feature| return self.fail("the module needs the device feature {s}, which this device lacks", .{feature});
+        if (module.missingFeature(dev.features)) |lack| return self.fail("the module requires the feature {t}, which the device was not created with", .{lack});
         if (errors.validation) if (workgroupProblem(entry.workgroup_size, &dev.limits)) |m| return self.fail("{s}", .{m.text()});
 
         const op = "wgpuDeviceCreateComputePipeline";

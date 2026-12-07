@@ -32,7 +32,7 @@ test "in a SPIR-V build a shader holds its words and its reflection" {
     const code = shaders.hello;
     try std.testing.expectEqual(@as(u32, 0x07230203), code.spirv[0]);
     const r = code.reflection;
-    try std.testing.expectEqual(@as(u32, 2), r.version); // the ABI of this wgz: `shader_abi.abi_version`
+    try std.testing.expectEqual(@as(u32, 3), r.version); // the ABI of this wgz: `shader_abi.abi_version`
     try std.testing.expectEqual(@as(u32, 0), r.entry_points[0].pair_count);
     try std.testing.expectEqual(@as(u32, 1), r.entry_point_count);
     const ep = r.entry_points[0];
@@ -55,6 +55,23 @@ test "a shader may come from an imported module" {
 test "only the byte strings are shaders" {
     try std.testing.expect(!@hasDecl(shaders, "tile_size"));
     try std.testing.expect(!@hasDecl(shaders, "notAShader"));
+}
+
+test "a web-tier variant reaches every build with its requirement, a native-tier one only the port" {
+    const tiers = @import("tiers");
+    const web = tiers.web_variant;
+    try std.testing.expect(web.available and web.requires.contains(.shader_f16) and web.requires.count() == 1);
+    try std.testing.expectEqual(@as(u32, 4), try workgroupX(web));
+    if (spirv) try std.testing.expectEqual(@as(u32, 1), web.reflection.requires_count);
+    const native = tiers.native_variant;
+    if (wgz.gpu.impl == .port) {
+        try std.testing.expect(native.available and native.requires.contains(.binding_arrays));
+        try std.testing.expectEqual(@as(u32, 5), try workgroupX(native));
+        if (spirv) try std.testing.expectEqual(@as(u32, @backingInt(wgz.gpu.Feature.binding_arrays)), native.reflection.requires[0]);
+    } else {
+        try std.testing.expect(!native.available);
+        try std.testing.expectEqual(@as(usize, 0), if (spirv) native.spirv.len else native.wgsl.len);
+    }
 }
 
 /// The workgroup size of `code`'s entry point, which tells the sets' shaders apart in either format.

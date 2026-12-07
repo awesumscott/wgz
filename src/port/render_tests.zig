@@ -302,6 +302,28 @@ test "a vertex-only pipeline is refused and a strip index format needs a strip" 
     try rig.deinit();
 }
 
+test "the module of each stage must have the features it requires on the device" {
+    var rig: Rig = undefined;
+    try rig.init(.{});
+    const needs = [_]c.WGPUFeatureName{@backingInt(abi.Feature.binding_arrays)};
+    var src: ct.Source = undefined;
+    src.init(&ct.plain_words, &tri_entries);
+    src.reflection.requires_count = needs.len;
+    src.reflection.requires = &needs;
+    const needy = ct.module(&rig, &src);
+    const plain = moduleOf(&rig, &tri_entries);
+    var d: Desc = undefined;
+    d.init(needy, null);
+    d.fragment.module = plain;
+    try expectPipelineError(&rig, &d, "In wgpuDeviceCreateRenderPipeline: the vertex module requires the feature binding_arrays, which the device was not created with");
+    d.init(plain, null);
+    d.fragment.module = needy;
+    try expectPipelineError(&rig, &d, "In wgpuDeviceCreateRenderPipeline: the fragment module requires the feature binding_arrays, which the device was not created with");
+    port.wgpuShaderModuleRelease(needy);
+    port.wgpuShaderModuleRelease(plain);
+    try rig.deinit();
+}
+
 pub fn expectPipelineError(rig: *Rig, d: *const Desc, text: []const u8) !void {
     const before = rig.errorCount();
     const p = pipelineOf(rig, d);

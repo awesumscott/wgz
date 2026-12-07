@@ -46,6 +46,9 @@ pub const Error = error{
     MapFailed,
     /// A blocking helper gave up waiting.
     Timeout,
+    /// A shader module requires a feature the device was not created with, or one this build cannot have
+    /// (`ShaderCode.unavailable`).
+    MissingFeature,
 };
 
 // Spec-fixed sentinels. Defined here because the header's UINT*_MAX macros do not translate
@@ -1106,7 +1109,11 @@ pub const Device = struct {
         return .{ .handle = try made(c.wgpuDeviceCreateSampler(self.handle, &cd)) };
     }
     /// Creates a shader module from `d.code`: WGSL source in a `wgsl` build, SPIR-V with its reflection in a `spirv` build.
+    /// Fails with `MissingFeature`, before calling in, when `d.code` is `unavailable` or requires a feature the device lacks.
     pub fn createShaderModule(self: Device, d: ShaderModuleDescriptor) Error!ShaderModule {
+        if (!d.code.available) return error.MissingFeature;
+        var needs = d.code.requires.iterator();
+        while (needs.next()) |f| if (!self.hasFeature(f)) return error.MissingFeature;
         if (fault.hit(.shader_module)) return error.CreateFailed;
         switch (shader_abi.format) {
             .wgsl => {

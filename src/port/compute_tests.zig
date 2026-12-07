@@ -498,6 +498,37 @@ test "a pipeline refuses an invalid module, a constant, a workgroup above the li
     try rig.deinit();
 }
 
+test "a module's reflection carries its required features, which a pipeline checks against the device's" {
+    var rig: Rig = undefined;
+    try rig.init(.{ .devices = &.{dt.fakeDevice("gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)} });
+    var src: Source = undefined;
+    src.init(&plain_words, &round_trip_entries);
+    const wanted = [_]c.WGPUFeatureName{@backingInt(abi.Feature.binding_arrays)};
+    src.reflection.requires_count = wanted.len;
+    src.reflection.requires = &wanted;
+    const m = module(&rig, &src);
+    const sm = object.cast(@import("shader.zig").ShaderModule, m, "test");
+    try t.expectEqual(object.State.valid, sm.object.state());
+    try t.expect(sm.requires.contains(.binding_arrays) and sm.requires.count() == 1);
+    const bad = pipelineOf(&rig, m, null, "main");
+    try t.expectEqualStrings("In wgpuDeviceCreateComputePipeline: the module requires the feature binding_arrays, which the device was not created with", rig.lastError());
+    port.wgpuComputePipelineRelease(bad);
+    const errors_before = rig.errorCount();
+    object.cast(@import("device.zig").Device, rig.dev, "test").features.insert(.binding_arrays);
+    const good = pipelineOf(&rig, m, null, "main");
+    try t.expectEqual(errors_before, rig.errorCount());
+    port.wgpuComputePipelineRelease(good);
+    port.wgpuShaderModuleRelease(m);
+
+    // A value that names no feature makes the module invalid.
+    const unknown = [_]c.WGPUFeatureName{0xbeef};
+    src.reflection.requires = &unknown;
+    const odd = module(&rig, &src);
+    try t.expectEqualStrings("In wgpuDeviceCreateShaderModule: the reflection requires the feature 48879, which names none", rig.lastError());
+    port.wgpuShaderModuleRelease(odd);
+    try rig.deinit();
+}
+
 test "an auto layout has the groups the shader uses, empty ones below, and GetBindGroupLayout returns them" {
     var rig: Rig = undefined;
     try rig.init(.{});

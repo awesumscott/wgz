@@ -17,6 +17,7 @@ const std = @import("std");
 const ast = @import("ast.zig");
 const check = @import("check.zig");
 const diag = @import("diag.zig");
+const directives = @import("directives.zig");
 const source = @import("source.zig");
 const types = @import("types.zig");
 
@@ -210,6 +211,9 @@ fn attrs(c: *Checker, list: []const u32, ctx: Context, entry: bool) Error!void {
     for (list) |a| {
         const kind = kindOf(c, a);
         const name = attrName(c, a);
+        if (kind == .blend_src and c.res.enabled.contains(.dual_source_blending)) {
+            return c.failToken(c.tree.mainToken(a), "{s}", .{try diag.unsupportedMessage(c.gpa, "@blend_src")});
+        }
         if (!validIn(ctx, kind, entry)) {
             const where: []const u8 = switch (ctx) {
                 .function => "functions",
@@ -599,14 +603,15 @@ fn isIntegral(c: *const Checker, ty: TypeId) bool {
     return scalar == .i32 or scalar == .u32;
 }
 
-/// The names `@builtin` accepts that need an extension this front end does not have, with the extension.
-const extension_builtins = [_]struct { name: []const u8, extension: []const u8, attribute_word: bool }{
-    .{ .name = "clip_distances", .extension = "clip_distances", .attribute_word = false },
-    .{ .name = "primitive_index", .extension = "primitive_index", .attribute_word = false },
-    .{ .name = "subgroup_invocation_id", .extension = "subgroups", .attribute_word = true },
-    .{ .name = "subgroup_size", .extension = "subgroups", .attribute_word = true },
-    .{ .name = "num_subgroups", .extension = "subgroups", .attribute_word = true },
-    .{ .name = "subgroup_id", .extension = "subgroups", .attribute_word = true },
+/// The names `@builtin` accepts that need an extension, with the extension. The front end has none of them yet: with the
+/// extension enabled each is unsupported.
+const extension_builtins = [_]struct { name: []const u8, extension: directives.Extension, attribute_word: bool }{
+    .{ .name = "clip_distances", .extension = .clip_distances, .attribute_word = false },
+    .{ .name = "primitive_index", .extension = .primitive_index, .attribute_word = false },
+    .{ .name = "subgroup_invocation_id", .extension = .subgroups, .attribute_word = true },
+    .{ .name = "subgroup_size", .extension = .subgroups, .attribute_word = true },
+    .{ .name = "num_subgroups", .extension = .subgroups, .attribute_word = true },
+    .{ .name = "subgroup_id", .extension = .subgroups, .attribute_word = true },
 };
 
 const vertex_inputs = [_][]const u8{ "vertex_index", "instance_index" };
@@ -686,7 +691,10 @@ fn builtinDecl(c: *Checker, ctx: *IoCtx, dir: Dir, attr: Index, ty: TypeId) Erro
     }
     for (extension_builtins) |e| {
         if (!std.mem.eql(u8, e.name, name)) continue;
-        return c.failToken(at, "use of '@builtin({s})'{s} requires enabling extension '{s}'", .{ name, if (e.attribute_word) " attribute" else "", e.extension });
+        if (c.res.enabled.contains(e.extension)) {
+            return c.failToken(at, "{s}", .{try diag.unsupportedMessage(c.gpa, try std.fmt.allocPrint(c.gpa, "@builtin({s})", .{name}))});
+        }
+        return c.failToken(at, "use of '@builtin({s})'{s} requires enabling extension '{t}'", .{ name, if (e.attribute_word) " attribute" else "", e.extension });
     }
     const want = try builtinType(c, name);
     if (ty != want) return c.failToken(at, "store type of '@builtin({s})' must be '{s}'", .{ name, try c.typeName(want) });

@@ -25,18 +25,48 @@ pub const format: Format = @field(Format, @tagName(options.shader_format));
 /// consumer's shader set at build time; web builds, which have no build step in the page, write `.{ .wgsl = text }` themselves. In a
 /// `spirv` build there is no `wgsl` field, so shader text that reaches `createShaderModule` is a compile error: shaders are
 /// compiled by the build, never at run time.
+///
+/// `requires` is what the module's `enable` and `requires` directives need of the device; `createShaderModule` returns
+/// `error.MissingFeature` on a device without all of it. A shader whose requirements this build can never have (`Feature.possible`)
+/// is generated as `.unavailable`, which holds no text or words and which `createShaderModule` always refuses.
 pub const ShaderCode = switch (format) {
     .wgsl => struct {
         /// The WGSL source.
         wgsl: []const u8,
+        /// The device features the module needs.
+        requires: FeatureSet = .empty,
+        /// False only for `unavailable`.
+        available: bool = true,
+
+        /// A shader this build cannot have.
+        pub const unavailable: @This() = .{ .wgsl = "", .available = false };
     },
     .spirv => struct {
         /// The SPIR-V 1.3 words.
         spirv: []const u32,
         /// What a pipeline needs to know about the entry points; `createShaderModule` chains it after the SPIR-V source.
         reflection: *const WgzShaderReflection,
+        /// The device features the module needs (the reflection carries them too, for the port).
+        requires: FeatureSet = .empty,
+        /// False only for `unavailable`.
+        available: bool = true,
+
+        /// A shader this build cannot have.
+        pub const unavailable: @This() = .{ .spirv = &.{}, .reflection = &empty_reflection, .available = false };
     },
 };
+
+const no_entry_points = [0]WgzEntryPoint{};
+
+/// The reflection of `ShaderCode.unavailable`: no entry points, no requirements.
+const empty_reflection: WgzShaderReflection = .{ .chain = .{ .next = null, .sType = s_type_reflection }, .version = abi_version, .entry_point_count = 0, .entry_points = &no_entry_points };
+
+/// Whether this build can have every feature of `list` (`Feature.possible`). The generated shader modules choose between a shader
+/// and `ShaderCode.unavailable` with it, at comptime.
+pub fn allPossible(comptime list: []const Feature) bool {
+    inline for (list) |f| if (!f.possible()) return false;
+    return true;
+}
 
 /// The first value of wgz's own features: the range `WgzShaderReflection`'s `sType` is in, outside every webgpu.h value.
 pub const wgz_feature_base: u32 = 0x7A47_1000;
@@ -127,15 +157,20 @@ pub const FeatureSet = std.EnumSet(Feature);
 /// not know, so it ignores the reflection.
 pub const s_type_reflection: c.WGPUSType = 0x7A47_0001;
 
-/// The version of this ABI that `WgzShaderReflection.version` carries; the port rejects any other.
-pub const abi_version: u32 = 2;
+/// The version of this ABI that `WgzShaderReflection.version` carries; the port rejects any other. 3 added the requirements.
+pub const abi_version: u32 = 3;
 
-/// The reflection of a shader module: its entry points. Chained after the module's `WGPUShaderSourceSPIRV`.
+const no_requirements = [0]c.WGPUFeatureName{};
+
+/// The reflection of a shader module: its entry points, and the device features it needs (`Feature` values, which pipeline
+/// creation on the port checks again). Chained after the module's `WGPUShaderSourceSPIRV`.
 pub const WgzShaderReflection = extern struct {
     chain: c.WGPUChainedStruct,
     version: u32,
     entry_point_count: u32,
     entry_points: [*]const WgzEntryPoint,
+    requires_count: u32 = 0,
+    requires: [*]const c.WGPUFeatureName = &no_requirements,
 };
 
 /// One entry point. Empty lists are non-null pointers to empty arrays; `workgroup_size` is all zeros except for compute.

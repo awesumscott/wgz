@@ -45,7 +45,7 @@ Some shaders are assembled at comptime with `++` and `comptimePrint` (A2's prelu
 - Structs: user structs as uniform blocks, vertex inputs, stage outputs and function values. Zero-initialised with `var o: S;` and never built with a constructor. No `@size`/`@align`.
 - Resources: `texture_2d<f32>`, `texture_storage_2d<r32float|r8unorm, write>`, `sampler`. No depth, multisampled, cube or array textures, and no comparison samplers.
 - Address spaces: function, `private` (with a const initializer), `uniform`, `storage` (`read`, `read_write`) and handle.
-- Module scope: `struct`, `const` (typed, e.g. `const PI: f32 = …`), `var` with `@group`/`@binding`, `fn`. No `override`, `alias`, `enable`, `requires`, `diagnostic` or `const_assert`.
+- Module scope: `struct`, `const` (typed, e.g. `const PI: f32 = …`), `var` with `@group`/`@binding`, `fn`, and `enable` and `requires` (`native-features.md`, "Shaders"). No `override`, `alias`, `diagnostic` or `const_assert`.
 - Attributes: `@vertex`, `@fragment`, `@compute`, `@workgroup_size(x[, y])`, `@location`, `@builtin`, `@interpolate(flat)`, `@group`, `@binding`.
 - Builtins (`@builtin`): `position` (vertex out, fragment in), `vertex_index`, `instance_index`, `global_invocation_id`, `frag_depth` and `sample_mask` (fragment out, guitar-tutor).
 - Built-in functions: `abs atan2 clamp cos cosh cross dot exp floor fract fwidth inverseSqrt length log max min mix normalize pow reflect round select sin smoothstep sqrt step`, `arrayLength(&g)` (the only `&` in the corpus), `textureSample`, `textureSampleLevel`, `textureLoad`, `textureStore`, `textureDimensions`, and value conversions `f32()`, `u32()`, `i32()`, `vec2i()`.

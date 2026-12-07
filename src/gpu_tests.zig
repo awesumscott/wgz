@@ -494,6 +494,30 @@ test "requestDevice drops an optional native feature the adapter lacks and fails
     try std.testing.expectError(error.NoDevice, h.adapter.requestDevice(h.instance, .{ .required_features = &.{.immediates} }));
 }
 
+test "createShaderModule refuses unavailable code and a requirement the device lacks, before calling in" {
+    var bogus: usize = 0x10;
+    _ = &bogus;
+    const nowhere: gpu.Device = .{ .handle = @ptrFromInt(bogus) };
+    try std.testing.expectError(error.MissingFeature, nowhere.createShaderModule(.{ .code = .unavailable }));
+
+    var h: Headless = undefined;
+    try startHeadless(&h, .{});
+    defer h.deinit();
+    const lacking = for (std.enums.values(gpu.Feature)) |f| {
+        if (!h.device.hasFeature(f)) break f;
+    } else return error.SkipZigTest;
+    var code = wgz_shaders.acid_compute;
+    code.requires = .initOne(lacking);
+    const before = gpu.fault.created();
+    try std.testing.expectError(error.MissingFeature, h.device.createShaderModule(.{ .code = code }));
+    try std.testing.expectEqual(before, gpu.fault.created());
+    try std.testing.expectEqual(@as(usize, 0), h.error_count);
+    // The same code without the requirement is fine.
+    code.requires = .empty;
+    const module = try h.device.createShaderModule(.{ .code = code });
+    module.deinit();
+}
+
 /// The features the port must report on the devices wgz is tested on (docs/design/native-features.md, "Presence table"):
 /// lavapipe on Linux and the Intel Arc 140T on Windows, measured. A slice that lands a feature adds it to the rows of the
 /// devices that have it, so a test that skips itself for want of the feature fails there instead.

@@ -25,6 +25,8 @@ pub const consteval = @import("consteval.zig");
 pub const types = @import("types.zig");
 /// Address spaces, layout, attributes, entry points and resource bindings.
 pub const interface = @import("interface.zig");
+/// `enable` and `requires`: extensions, language features and the device features they need.
+pub const directives = @import("directives.zig");
 /// Uniformity analysis.
 pub const uniformity = @import("uniformity.zig");
 /// Constant values.
@@ -57,6 +59,8 @@ pub const Result = struct {
     diagnostics: []const Diagnostic,
     /// The lowered module: set exactly when the whole pipeline (`compile`, `Phase.lower`) ran and found no error. Lives in the arena.
     module: ?ir.Module = null,
+    /// The device features the module's directives need; set once its directives have been read (an unknown name stops there).
+    requires: directives.Needs = .empty,
 
     /// Frees the diagnostics.
     pub fn deinit(self: *Result) void {
@@ -81,6 +85,12 @@ pub fn compileThrough(gpa: std.mem.Allocator, src: Source, last: Phase) error{Ou
     const a = arena.allocator();
     const parsed = try parser.parse(a, src.text);
     var first: ?Diagnostic = parsed.diagnostic;
+    var requires: directives.Needs = .empty;
+    if (first == null) {
+        const dirs = try directives.read(a, parsed.ast);
+        first = dirs.diagnostic;
+        requires = dirs.requires;
+    }
     // Tint reads literals while parsing, so a literal that does not fit comes before any resolver error.
     var literals: ?check.Literals = null;
     if (first == null and @backingInt(last) >= @backingInt(Phase.types)) {
@@ -106,7 +116,7 @@ pub fn compileThrough(gpa: std.mem.Allocator, src: Source, last: Phase) error{Ou
     if (outcome.diagnostic) |d| first = d;
     const diagnostics: []const Diagnostic = if (first) |d| try a.dupe(Diagnostic, &.{d}) else &.{};
     const module = outcome.module;
-    return .{ .arena = arena, .diagnostics = diagnostics, .module = module };
+    return .{ .arena = arena, .diagnostics = diagnostics, .module = module, .requires = requires };
 }
 
 /// Runs the whole front end over `src`; `Result.module` is set when it is accepted. Bad input never makes it return an error or panic. `src.text` must outlive the
@@ -128,6 +138,24 @@ test "compile accepts a module and reports the first parse error with its render
     var w: std.Io.Writer = .fixed(&buf);
     try bad.render(&w, src);
     try std.testing.expectEqualStrings("a.wgsl:1:21: error: unable to parse right side of + expression\nfn f() { let x = 1 +; }\n                    ^\n", w.buffered());
+}
+
+test "the device features a module's directives need reach the result, the IR and the reflection" {
+    const text = "enable wgz_shader_int64;\nrequires immediate_address_space, pointer_composite_access;\n@compute @workgroup_size(1) fn main() {}";
+    var result = try compile(std.testing.allocator, .{ .path = "a.wgsl", .text = text });
+    defer result.deinit();
+    try std.testing.expectEqual(@as(usize, 0), result.diagnostics.len);
+    var want: directives.Needs = .empty;
+    want.insert(.shader_int64);
+    want.insert(.immediates);
+    try std.testing.expect(result.requires.eql(want));
+    try std.testing.expect(result.module.?.requires.eql(want));
+    try std.testing.expect((try spirv.reflect.reflect(result.arena.allocator(), &result.module.?)).requires.eql(want));
+
+    var bad = try compile(std.testing.allocator, .{ .path = "a.wgsl", .text = "enable f16, nope;\nfn f() {}" });
+    defer bad.deinit();
+    try std.testing.expectEqualStrings("expected extension", bad.diagnostics[0].message);
+    try std.testing.expect(bad.module == null);
 }
 
 test "compile frees what it allocated when an allocation fails" {

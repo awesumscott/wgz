@@ -5,6 +5,7 @@ const std = @import("std");
 const ir = @import("../ir.zig");
 const types = @import("../types.zig");
 const interface = @import("../interface.zig");
+const directives = @import("../directives.zig");
 
 /// What a bound resource is.
 pub const ResourceKind = enum { uniform_buffer, storage_buffer, read_only_storage_buffer, filtering_sampler, comparison_sampler, sampled_texture, storage_texture };
@@ -74,9 +75,10 @@ pub const EntryPoint = struct {
     pairs: []const SamplePair = &.{},
 };
 
-/// The reflection of a module: its entry points in source order.
+/// The reflection of a module: its entry points in source order, and the device features its directives need.
 pub const Reflection = struct {
     entry_points: []const EntryPoint = &.{},
+    requires: directives.Needs = .empty,
 };
 
 /// The `WGPUTextureFormat` suffix (`R32Float` for `WGPUTextureFormat_R32Float`) of each WGSL texel format name.
@@ -322,5 +324,5 @@ pub fn reflect(arena: std.mem.Allocator, module: *const ir.Module) std.mem.Alloc
             .pairs = try pairsOf(arena, module, sampled[ep.function].pairs.items),
         };
     }
-    return .{ .entry_points = eps };
+    return .{ .entry_points = eps, .requires = module.requires };
 }

@@ -23,6 +23,7 @@ const ast = @import("ast.zig");
 const builtins = @import("builtins.zig");
 const consteval = @import("consteval.zig");
 const diag = @import("diag.zig");
+const directives = @import("directives.zig");
 const interface = @import("interface.zig");
 const lexer = @import("lexer.zig");
 const resolve = @import("resolve.zig");
@@ -63,6 +64,7 @@ pub const max_depth = 512;
 /// Reads every numeric literal of `tree`. The error, if any, is the first in source order.
 pub fn scanLiterals(gpa: Allocator, tree: ast.Ast) Allocator.Error!Literals {
     var result: Literals = .{ .values = .empty, .diagnostic = null };
+    const f16_enabled = (try directives.read(gpa, tree)).enabled.contains(.f16);
     for (tree.nodes.items(.tag), 0..) |tag, i| {
         if (tag != .int_literal and tag != .float_literal) continue;
         const node: Index = @intCast(i);
@@ -74,7 +76,7 @@ pub fn scanLiterals(gpa: Allocator, tree: ast.Ast) Allocator.Error!Literals {
                 continue;
             },
             .overflow => |name| try std.fmt.allocPrint(gpa, "value cannot be represented as '{s}'", .{name}),
-            .f16 => try diag.unsupportedMessage(gpa, "f16 literal"),
+            .f16 => if (f16_enabled) try diag.unsupportedMessage(gpa, "f16 literal") else "'f16' type used without 'f16' extension enabled",
         };
         const span = tree.tokens[token].span();
         if (result.diagnostic == null or span.start < result.diagnostic.?.span.start) result.diagnostic = .{ .span = span, .message = message };
@@ -1693,13 +1695,15 @@ test "a chain of member accesses deeper than the limit is an error" {
     try std.testing.expectEqualStrings("reached the maximum expression nesting depth of 512", checked.diagnostic.?.message);
 }
 
-test "f16 literals are unsupported and the first literal error in the source wins" {
+test "f16 literals need enable f16, are unsupported with it, and the first literal error in the source wins" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const gpa = arena.allocator();
     const parsed = try parser.parse(gpa, "const a = 1.5h; const b = 3000000000i;");
     const lits = try scanLiterals(gpa, parsed.ast);
-    try std.testing.expectEqualStrings("'f16 literal' is not supported by the wgz WGSL front end", lits.diagnostic.?.message);
+    try std.testing.expectEqualStrings("'f16' type used without 'f16' extension enabled", lits.diagnostic.?.message);
+    const enabled = try parser.parse(gpa, "enable f16;\nconst a = 1.5h;");
+    try std.testing.expectEqualStrings("'f16 literal' is not supported by the wgz WGSL front end", (try scanLiterals(gpa, enabled.ast)).diagnostic.?.message);
     const both = try parser.parse(gpa, "const a = 3000000000i; const b = 1e50f; const c = 1.5h;");
     const first = try scanLiterals(gpa, both.ast);
     try std.testing.expectEqual(@as(u32, 10), first.diagnostic.?.span.start);

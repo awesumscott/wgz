@@ -1,9 +1,13 @@
-//! `wgsl_compile`: the SPIR-V half of the shader build step (docs/design/spirv-emitter.md, "Build helper"). It reads what
-//! `src/build/shader_dump.zig` wrote (a `manifest` and one `<name>.wgsl` per shader), compiles each shader with the WGSL front end,
-//! emits SPIR-V and reflection, and writes `shaders.zig`: each shader as a `shader_abi.ShaderCode` holding its words and its
-//! reflection as constants.
+//! `wgsl_compile`: the compiling half of the shader build step (docs/design/spirv-emitter.md, "Build helper"). It reads what
+//! `src/build/shader_dump.zig` wrote (a `manifest` and one `<name>.wgsl` per shader), compiles each shader with the WGSL front end and
+//! writes `shaders.zig`: each shader as a `shader_abi.ShaderCode`. In the `spirv` format that holds its words and its reflection as
+//! constants; in the `wgsl` format the front end only checks, and the text passes through untouched, so a shader the browser would
+//! refuse fails a web build as it fails a port build (docs/design/native-features.md, "Shaders").
 //!
-//! usage: wgsl_compile --dump <dir> --out <dir> --set <label> [--no-debug-names]
+//! A shader whose directives need device features carries them in `requires`, and is generated behind `abi.allPossible`: where the
+//! build can never have one of them it is `ShaderCode.unavailable`, and its text or words are never analysed into the binary.
+//!
+//! usage: wgsl_compile --format <wgsl|spirv> --dump <dir> --out <dir> --set <label> [--no-debug-names]
 //!
 //! On any error it prints every failing shader's diagnostics, each under `shader '<name>' of <label>:`, with positions in the dumped
 //! text (the composed text a browser would see), and exits 1 without writing anything.
@@ -12,18 +16,24 @@ const wgsl = @import("wgsl");
 
 const spirv = wgsl.spirv;
 const reflect = spirv.reflect;
+const Needs = wgsl.directives.Needs;
+
+/// What the generated module holds (the names of `shader_abi.Format`).
+const Format = enum { wgsl, spirv };
 
 /// What the command line asks for.
 const Args = struct {
+    format: Format,
     dump: []const u8,
     out: []const u8,
     set: []const u8,
     debug_names: bool = true,
 };
 
-/// The arguments after the program name; null when they are not `--dump`, `--out` and `--set` with a value each, and optionally
-/// `--no-debug-names`.
+/// The arguments after the program name; null when they are not `--format`, `--dump`, `--out` and `--set` with a value each, and
+/// optionally `--no-debug-names`.
 fn parseArgs(argv: []const []const u8) ?Args {
+    var format: ?[]const u8 = null;
     var dump: ?[]const u8 = null;
     var out: ?[]const u8 = null;
     var set: ?[]const u8 = null;
@@ -35,12 +45,38 @@ fn parseArgs(argv: []const []const u8) ?Args {
             debug_names = false;
             continue;
         }
-        const slot = if (std.mem.eql(u8, a, "--dump")) &dump else if (std.mem.eql(u8, a, "--out")) &out else if (std.mem.eql(u8, a, "--set")) &set else return null;
+        const slot = if (std.mem.eql(u8, a, "--format")) &format else if (std.mem.eql(u8, a, "--dump")) &dump else if (std.mem.eql(u8, a, "--out")) &out else if (std.mem.eql(u8, a, "--set")) &set else return null;
         i += 1;
         if (i == argv.len) return null;
         slot.* = argv[i];
     }
-    return .{ .dump = dump orelse return null, .out = out orelse return null, .set = set orelse return null, .debug_names = debug_names };
+    return .{
+        .format = std.meta.stringToEnum(Format, format orelse return null) orelse return null,
+        .dump = dump orelse return null,
+        .out = out orelse return null,
+        .set = set orelse return null,
+        .debug_names = debug_names,
+    };
+}
+
+/// Writes `needs` as a list of `shader_abi.Feature` tags: `&.{ .shader_f16, .immediates }`.
+fn writeFeatureList(w: *std.Io.Writer, needs: Needs) std.Io.Writer.Error!void {
+    try w.writeAll("&.{");
+    var it = needs.iterator();
+    var first = true;
+    while (it.next()) |n| : (first = false) try w.print("{s} .{t}", .{ if (first) "" else ",", n });
+    try w.writeAll(" }");
+}
+
+/// Writes `pub const <name>: abi.ShaderCode` with `payload` (the fields that hold the shader). With requirements, the shader is
+/// chosen at comptime against `.unavailable`, so a build that cannot have them never analyses the payload.
+fn writeDecl(w: *std.Io.Writer, name: []const u8, needs: Needs, payload: []const u8) std.Io.Writer.Error!void {
+    if (needs.count() == 0) return w.print("pub const {f}: abi.ShaderCode = .{{ {s} }};\n", .{ std.zig.fmtId(name), payload });
+    try w.print("pub const {f}: abi.ShaderCode = if (abi.allPossible(", .{std.zig.fmtId(name)});
+    try writeFeatureList(w, needs);
+    try w.print(")) .{{ {s}, .requires = .initMany(", .{payload});
+    try writeFeatureList(w, needs);
+    try w.writeAll(") } else .unavailable;\n");
 }
 
 /// The `WGPUShaderStage` constant of `stage`.
@@ -98,8 +134,8 @@ fn writeIo(w: *std.Io.Writer, name: []const u8, ep: usize, dir: []const u8, list
     try w.writeAll("};\n");
 }
 
-/// Writes the Zig declarations of one shader: `pub const <name>: abi.ShaderCode`, and the private constants it points at (named with
-/// a `.`, which no shader name can contain).
+/// Writes the Zig declarations of one shader in the `spirv` format: `pub const <name>: abi.ShaderCode`, and the private constants it
+/// points at (named with a `.`, which no shader name can contain).
 fn writeShader(w: *std.Io.Writer, name: []const u8, words: []const u32, r: reflect.Reflection) std.Io.Writer.Error!void {
     try w.print("const @\"{s}.words\" = [_]u32{{", .{name});
     for (words, 0..) |word, i| {
@@ -132,32 +168,52 @@ fn writeShader(w: *std.Io.Writer, name: []const u8, words: []const u32, r: refle
         );
     }
     try w.writeAll("};\n");
+    try w.print("const @\"{s}.requires\" = [_]c.WGPUFeatureName{{", .{name});
+    var it = r.requires.iterator();
+    while (it.next()) |n| try w.print(" @backingInt(abi.Feature.{t}),", .{n});
+    try w.writeAll(" };\n");
     try w.print(
         "const @\"{s}.reflection\": abi.WgzShaderReflection = .{{ .chain = .{{ .next = null, .sType = abi.s_type_reflection }}, " ++
-            ".version = abi.abi_version, .entry_point_count = {d}, .entry_points = &@\"{s}.entry_points\" }};\n",
-        .{ name, r.entry_points.len, name },
+            ".version = abi.abi_version, .entry_point_count = {d}, .entry_points = &@\"{s}.entry_points\", " ++
+            ".requires_count = {d}, .requires = &@\"{s}.requires\" }};\n",
+        .{ name, r.entry_points.len, name, r.requires.count(), name },
     );
-    try w.print("pub const {f}: abi.ShaderCode = .{{ .spirv = &@\"{s}.words\", .reflection = &@\"{s}.reflection\" }};\n", .{ std.zig.fmtId(name), name, name });
+    var payload: [256]u8 = undefined;
+    try writeDecl(w, name, r.requires, std.fmt.bufPrint(&payload, ".spirv = &@\"{s}.words\", .reflection = &@\"{s}.reflection\"", .{ name, name }) catch return error.WriteFailed);
 }
 
-const header = "//! Generated by the shader build step (src/build/wgsl_compile.zig): the shaders of the set in the spirv format.\n" ++
-    "const abi = @import(\"shader_abi\");\nconst c = abi.c;\n";
+/// Writes the declaration of one shader in the `wgsl` format: its text, untouched, as a string literal.
+fn writeText(gpa: std.mem.Allocator, w: *std.Io.Writer, name: []const u8, text: []const u8, needs: Needs) !void {
+    const payload = try std.fmt.allocPrint(gpa, ".wgsl = \"{f}\"", .{std.zig.fmtString(text)});
+    defer gpa.free(payload);
+    try writeDecl(w, name, needs, payload);
+}
 
-/// Compiles every shader of `manifest` (names, one per line) read from `dump`, whose path is `dump_path`. Writes the generated source
-/// to `out` and returns true when every shader compiled; otherwise writes the diagnostics to `err` and returns false, leaving
-/// `out` with whatever was written before the failure (the caller discards it).
+fn header(format: Format) []const u8 {
+    return switch (format) {
+        .spirv => "//! Generated by the shader build step (src/build/wgsl_compile.zig): the shaders of the set in the spirv format.\n" ++
+            "const abi = @import(\"shader_abi\");\nconst c = abi.c;\n",
+        .wgsl => "//! Generated by the shader build step (src/build/wgsl_compile.zig): the shaders of the set in the wgsl format, checked.\n" ++
+            "const abi = @import(\"shader_abi\");\n",
+    };
+}
+
+/// Compiles every shader of `manifest` (names, one per line) read from `dump` into `format`. Writes the generated source to `out` and
+/// returns true when every shader compiled; otherwise writes the diagnostics to `err` and returns false, leaving `out` with whatever
+/// was written before the failure (the caller discards it).
 fn compileAll(
     gpa: std.mem.Allocator,
     io: std.Io,
     dump: std.Io.Dir,
     set_label: []const u8,
+    format: Format,
     debug_names: bool,
     out: *std.Io.Writer,
     err: *std.Io.Writer,
 ) !bool {
     const manifest = try dump.readFileAlloc(io, "manifest", gpa, .unlimited);
     defer gpa.free(manifest);
-    try out.writeAll(header);
+    try out.writeAll(header(format));
     var ok = true;
     var names = std.mem.tokenizeScalar(u8, manifest, '\n');
     while (names.next()) |name| {
@@ -174,6 +230,10 @@ fn compileAll(
             try result.render(err, src);
             continue;
         };
+        if (format == .wgsl) {
+            try writeText(a, out, name, text, module.requires);
+            continue;
+        }
         if (try wgsl.ir_verify.verify(a, &module)) |violation| {
             ok = false;
             try err.print("shader '{s}' of {s}:\n{s}: IR violation: {f}\n", .{ name, set_label, src.path, violation });
@@ -189,7 +249,7 @@ fn compileAll(
 pub fn main(init: std.process.Init) !void {
     const argv = try init.minimal.args.toSlice(init.arena.allocator());
     const args = parseArgs(@ptrCast(argv[1..])) orelse {
-        std.debug.print("usage: wgsl_compile --dump <dir> --out <dir> --set <label> [--no-debug-names]\n", .{});
+        std.debug.print("usage: wgsl_compile --format <wgsl|spirv> --dump <dir> --out <dir> --set <label> [--no-debug-names]\n", .{});
         std.process.exit(2);
     };
     var dump = try std.Io.Dir.cwd().openDir(init.io, args.dump, .{});
@@ -198,7 +258,7 @@ pub fn main(init: std.process.Init) !void {
     defer out.deinit();
     var err: std.Io.Writer.Allocating = .init(init.gpa);
     defer err.deinit();
-    if (!try compileAll(init.gpa, init.io, dump, args.set, args.debug_names, &out.writer, &err.writer)) {
+    if (!try compileAll(init.gpa, init.io, dump, args.set, args.format, args.debug_names, &out.writer, &err.writer)) {
         try std.Io.File.stderr().writeStreamingAll(init.io, err.written());
         std.process.exit(1);
     }
@@ -207,14 +267,17 @@ pub fn main(init: std.process.Init) !void {
     try out_dir.writeFile(init.io, .{ .sub_path = "shaders.zig", .data = out.written() });
 }
 
-test "the arguments need --dump, --out and --set, and take --no-debug-names" {
-    const a = parseArgs(&.{ "--dump", "d", "--out", "o", "--set", "s" }).?;
+test "the arguments need --format, --dump, --out and --set, and take --no-debug-names" {
+    const a = parseArgs(&.{ "--format", "spirv", "--dump", "d", "--out", "o", "--set", "s" }).?;
+    try std.testing.expectEqual(Format.spirv, a.format);
     try std.testing.expectEqualStrings("d", a.dump);
     try std.testing.expectEqualStrings("o", a.out);
     try std.testing.expectEqualStrings("s", a.set);
     try std.testing.expect(a.debug_names);
-    try std.testing.expect(!parseArgs(&.{ "--no-debug-names", "--set", "s", "--out", "o", "--dump", "d" }).?.debug_names);
-    try std.testing.expect(parseArgs(&.{ "--dump", "d", "--out", "o" }) == null);
+    try std.testing.expect(!parseArgs(&.{ "--no-debug-names", "--set", "s", "--out", "o", "--format", "wgsl", "--dump", "d" }).?.debug_names);
+    try std.testing.expect(parseArgs(&.{ "--dump", "d", "--out", "o", "--set", "s" }) == null);
+    try std.testing.expect(parseArgs(&.{ "--format", "glsl", "--dump", "d", "--out", "o", "--set", "s" }) == null);
+    try std.testing.expect(parseArgs(&.{ "--format", "wgsl", "--dump", "d", "--out", "o" }) == null);
     try std.testing.expect(parseArgs(&.{ "--dump", "d", "--out" }) == null);
     try std.testing.expect(parseArgs(&.{"--bogus"}) == null);
 }
@@ -257,7 +320,7 @@ test "a set compiles to a module of words and reflection that is valid Zig" {
     defer out.deinit();
     var err: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer err.deinit();
-    try std.testing.expect(try compileAll(std.testing.allocator, std.testing.io, tmp.dir, "fixture", true, &out.writer, &err.writer));
+    try std.testing.expect(try compileAll(std.testing.allocator, std.testing.io, tmp.dir, "fixture", .spirv, true, &out.writer, &err.writer));
     try std.testing.expectEqualStrings("", err.written());
     const text = out.written();
     for ([_][]const u8{
@@ -275,6 +338,7 @@ test "a set compiles to a module of words and reflection that is valid Zig" {
         ".pair_count = 1, .pairs = &@\"blur.ep0.pairs\" }",
         ".texture_group = 1, .texture_binding = 0, .sampler_group = 1, .sampler_binding = 1 }",
         ".version = abi.abi_version, .entry_point_count = 2,",
+        ".requires_count = 0, .requires = &@\"blur.requires\" };",
     }) |needle| {
         if (std.mem.find(u8, text, needle) == null) {
             std.debug.print("missing {s}\nin\n{s}\n", .{ needle, text });
@@ -298,24 +362,76 @@ test "debug names are in the words unless turned off" {
         defer out.deinit();
         var err: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer err.deinit();
-        try std.testing.expect(try compileAll(std.testing.allocator, std.testing.io, tmp.dir, "fixture", names, &out.writer, &err.writer));
+        try std.testing.expect(try compileAll(std.testing.allocator, std.testing.io, tmp.dir, "fixture", .spirv, names, &out.writer, &err.writer));
         size.* = out.written().len;
     }
     try std.testing.expect(sizes[0] > sizes[1]);
 }
 
-test "a shader with a WGSL error fails with its rendered diagnostic under the shader's name and set" {
+test "a shader with a WGSL error fails with its rendered diagnostic under the shader's name and set, in either format" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try writeFixture(tmp.dir, &.{ "good", "bad", "worse" }, &.{ fixture_render, "fn f() { let x = 1 +; }", "fn g() { let y: i32 = 1.5; }" });
+    for ([_]Format{ .spirv, .wgsl }) |format| {
+        var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer out.deinit();
+        var err: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer err.deinit();
+        try std.testing.expect(!try compileAll(std.testing.allocator, std.testing.io, tmp.dir, "src/shaders.zig", format, true, &out.writer, &err.writer));
+        const msg = err.written();
+        try std.testing.expect(std.mem.startsWith(u8, msg, "shader 'bad' of src/shaders.zig:\n"));
+        try std.testing.expect(std.mem.find(u8, msg, "bad.wgsl:1:21: error: unable to parse right side of + expression\nfn f() { let x = 1 +; }\n") != null);
+        try std.testing.expect(std.mem.find(u8, msg, "shader 'worse' of src/shaders.zig:\n") != null);
+        try std.testing.expect(std.mem.find(u8, msg, "shader 'good'") == null);
+    }
+}
+
+const fixture_native = "enable wgz_binding_arrays;\nrequires immediate_address_space;\n@compute @workgroup_size(1) fn main() {}\n";
+
+/// Compiles `names`/`texts` in `format` and returns the generated source, which must parse as Zig. Caller frees.
+fn generated(tmp: std.Io.Dir, names: []const []const u8, texts: []const []const u8, format: Format) ![]u8 {
+    try writeFixture(tmp, names, texts);
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
-    defer out.deinit();
+    errdefer out.deinit();
     var err: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer err.deinit();
-    try std.testing.expect(!try compileAll(std.testing.allocator, std.testing.io, tmp.dir, "src/shaders.zig", true, &out.writer, &err.writer));
-    const msg = err.written();
-    try std.testing.expect(std.mem.startsWith(u8, msg, "shader 'bad' of src/shaders.zig:\n"));
-    try std.testing.expect(std.mem.find(u8, msg, "bad.wgsl:1:21: error: unable to parse right side of + expression\nfn f() { let x = 1 +; }\n") != null);
-    try std.testing.expect(std.mem.find(u8, msg, "shader 'worse' of src/shaders.zig:\n") != null);
-    try std.testing.expect(std.mem.find(u8, msg, "shader 'good'") == null);
+    try std.testing.expect(try compileAll(std.testing.allocator, std.testing.io, tmp, "fixture", format, true, &out.writer, &err.writer));
+    try std.testing.expectEqualStrings("", err.written());
+    const text = try out.toOwnedSlice();
+    const z = try std.testing.allocator.dupeSentinel(u8, text, 0);
+    defer std.testing.allocator.free(z);
+    var tree = try std.zig.Ast.parse(std.testing.allocator, z, .{});
+    defer tree.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 0), tree.errors.len);
+    return text;
+}
+
+fn expectHas(text: []const u8, needle: []const u8) !void {
+    if (std.mem.find(u8, text, needle) == null) {
+        std.debug.print("missing {s}\nin\n{s}\n", .{ needle, text });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "a shader whose directives need features carries them and is chosen at comptime against unavailable" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const spirv_text = try generated(tmp.dir, &.{"native"}, &.{fixture_native}, .spirv);
+    defer std.testing.allocator.free(spirv_text);
+    try expectHas(spirv_text, "const @\"native.requires\" = [_]c.WGPUFeatureName{ @backingInt(abi.Feature.binding_arrays), @backingInt(abi.Feature.immediates), };");
+    try expectHas(spirv_text, ".requires_count = 2, .requires = &@\"native.requires\" };");
+    try expectHas(spirv_text, "pub const native: abi.ShaderCode = if (abi.allPossible(&.{ .binding_arrays, .immediates })) .{ .spirv = &@\"native.words\", .reflection = &@\"native.reflection\", .requires = .initMany(&.{ .binding_arrays, .immediates }) } else .unavailable;");
+}
+
+test "in the wgsl format a set is checked and its text passes through untouched, with its requirements" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const text = try generated(tmp.dir, &.{ "draw", "native" }, &.{ fixture_render, fixture_native }, .wgsl);
+    defer std.testing.allocator.free(text);
+    try std.testing.expect(std.mem.find(u8, text, "spirv") == null);
+    var draw: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer draw.deinit();
+    try draw.writer.print("pub const draw: abi.ShaderCode = .{{ .wgsl = \"{f}\" }};", .{std.zig.fmtString(fixture_render)});
+    try expectHas(text, draw.written());
+    try expectHas(text, "pub const native: abi.ShaderCode = if (abi.allPossible(&.{ .binding_arrays, .immediates })) .{ .wgsl = \"enable wgz_binding_arrays;\\nrequires immediate_address_space;\\n@compute @workgroup_size(1) fn main() {}\\n\", .requires = .initMany(&.{ .binding_arrays, .immediates }) } else .unavailable;");
 }

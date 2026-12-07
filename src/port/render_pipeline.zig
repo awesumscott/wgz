@@ -540,6 +540,7 @@ pub const RenderPipeline = struct {
             .bad => |m| return self.fail("vertex stage: {s}", .{m.text()}),
         };
         if (vs_module.needs.missing(dev.adapter.desc.features)) |feature| return self.fail("the vertex module needs the device feature {s}, which this device lacks", .{feature});
+        if (vs_module.missingFeature(dev.features)) |lack| return self.fail("the vertex module requires the feature {t}, which the device was not created with", .{lack});
         var fs_module: ?*ShaderModule = null;
         var fs: ?*const shader_mod.EntryPoint = null;
         var targets: []const c.WGPUColorTargetState = &.{};
@@ -554,6 +555,7 @@ pub const RenderPipeline = struct {
                 .bad => |p| return self.fail("fragment stage: {s}", .{p.text()}),
             };
             if (m.needs.missing(dev.adapter.desc.features)) |feature| return self.fail("the fragment module needs the device feature {s}, which this device lacks", .{feature});
+            if (m.missingFeature(dev.features)) |lack| return self.fail("the fragment module requires the feature {t}, which the device was not created with", .{lack});
             fs_module = m;
             if (f.targetCount != 0) targets = f.targets[0..f.targetCount];
         }

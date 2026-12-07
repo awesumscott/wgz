@@ -621,12 +621,13 @@ pub const ShaderSet = struct {
     imports: []const std.Build.Module.Import = &.{},
 };
 
-/// The shader dump of one set in one format (see `src/build/shader_dump.zig`): its output directory, and the modules generated from
-/// it, one per `shader_abi` module (a compilation holding two modules with the same root file fails).
+/// The shader dump of one set (see `src/build/shader_dump.zig`): its output directory, and the modules generated from it, one per
+/// `shader_abi` module (a compilation holding two modules with the same root file fails).
 const ShaderDump = struct {
     out: std.Build.LazyPath,
-    /// The directories `wgsl_compile` wrote from `out`, with and without debug names (`spirv` format only).
+    /// The directories `wgsl_compile` wrote from `out`: the `spirv` format with and without debug names, and the checked `wgsl`.
     compiled: [2]?std.Build.LazyPath = .{ null, null },
+    checked: ?std.Build.LazyPath = null,
     /// The display name of the set's file, which the compiler's diagnostics name.
     set_name: []const u8,
     modules: std.AutoArrayHashMapUnmanaged(*std.Build.Module, *std.Build.Module) = .empty,
@@ -646,11 +647,11 @@ fn writeRootIdentity(w: *std.Io.Writer, root: std.Build.LazyPath) std.Io.Writer.
     }
 }
 
-/// Runs the dump executable for `set` in `format`, once per distinct (owner, set file, imports, format). `owner` is the builder the
-/// steps belong to (the consumer's) and `wgz_b` the one holding `src/build/shader_dump.zig`.
-fn shaderDump(owner: *std.Build, wgz_b: *std.Build, format: ShaderFormat, set: ShaderSet) *ShaderDump {
+/// Runs the dump executable for `set`, once per distinct (owner, set file, imports). `owner` is the builder the steps belong to (the
+/// consumer's) and `wgz_b` the one holding `src/build/shader_dump.zig`.
+fn shaderDump(owner: *std.Build, wgz_b: *std.Build, set: ShaderSet) *ShaderDump {
     var key: std.Io.Writer.Allocating = .init(owner.allocator);
-    key.writer.print("{*}|{s}|", .{ owner, @tagName(format) }) catch @panic("OOM");
+    key.writer.print("{*}|", .{owner}) catch @panic("OOM");
     writeRootIdentity(&key.writer, set.root) catch @panic("OOM");
     for (set.imports) |i| key.writer.print("|{s}={*}", .{ i.name, i.module }) catch @panic("OOM");
     const entry = shader_dumps.getOrPut(owner.allocator, key.written()) catch @panic("OOM");
@@ -666,7 +667,6 @@ fn shaderDump(owner: *std.Build, wgz_b: *std.Build, format: ShaderFormat, set: S
         }),
     });
     const run = owner.addRunArtifact(exe);
-    run.addArg(@tagName(format));
     const dump = owner.allocator.create(ShaderDump) catch @panic("OOM");
     dump.* = .{ .out = run.addOutputDirectoryArg("shaders"), .set_name = set.root.getDisplayName() };
     entry.value_ptr.* = dump;
@@ -676,10 +676,11 @@ fn shaderDump(owner: *std.Build, wgz_b: *std.Build, format: ShaderFormat, set: S
 /// The `wgsl_compile` executables (ReleaseSafe, host), one per builder that has shader sets.
 var compile_exes: std.AutoArrayHashMapUnmanaged(*std.Build, *std.Build.Step.Compile) = .empty;
 
-/// The directory `wgsl_compile` writes `shaders.zig` into from `dump`'s output: SPIR-V and reflection of every shader of the set.
-/// A set with a WGSL error fails this step with the rendered diagnostics.
-fn shaderCompile(owner: *std.Build, wgz_b: *std.Build, dump: *ShaderDump, debug_names: bool) std.Build.LazyPath {
-    const slot = &dump.compiled[@intFromBool(debug_names)];
+/// The directory `wgsl_compile` writes `shaders.zig` into from `dump`'s output: in `spirv`, SPIR-V and reflection of every shader of
+/// the set; in `wgsl`, the checked text. Either way every shader goes through the WGSL front end, so a set with a WGSL error fails
+/// this step with the rendered diagnostics, and each shader carries what its directives require.
+fn shaderCompile(owner: *std.Build, wgz_b: *std.Build, dump: *ShaderDump, format: ShaderFormat, debug_names: bool) std.Build.LazyPath {
+    const slot = if (format == .wgsl) &dump.checked else &dump.compiled[@intFromBool(debug_names)];
     if (slot.*) |done| return done;
     const exe = compile_exes.get(owner) orelse blk: {
         const host = owner.graph.host;
@@ -697,11 +698,12 @@ fn shaderCompile(owner: *std.Build, wgz_b: *std.Build, dump: *ShaderDump, debug_
         break :blk e;
     };
     const run = owner.addRunArtifact(exe);
+    run.addArgs(&.{ "--format", @tagName(format) });
     run.addArg("--dump");
     run.addDirectoryArg(dump.out);
     run.addArg("--set");
     run.addArg(dump.set_name);
-    if (!debug_names) run.addArg("--no-debug-names");
+    if (format == .spirv and !debug_names) run.addArg("--no-debug-names");
     run.addArg("--out");
     slot.* = run.addOutputDirectoryArg("compiled");
     return slot.*.?;
@@ -710,12 +712,9 @@ fn shaderCompile(owner: *std.Build, wgz_b: *std.Build, dump: *ShaderDump, debug_
 /// The module of `set`'s shaders in `cfg`'s format: one `pub const <name>: shader_abi.ShaderCode` per shader. Equal requests get
 /// the same module.
 fn shaderSetModule(owner: *std.Build, wgz_b: *std.Build, cfg: ShaderConfig, set: ShaderSet) *std.Build.Module {
-    const dump = shaderDump(owner, wgz_b, cfg.format, set);
+    const dump = shaderDump(owner, wgz_b, set);
     const entry = dump.modules.getOrPut(owner.allocator, cfg.abi) catch @panic("OOM");
-    const generated = switch (cfg.format) {
-        .wgsl => dump.out,
-        .spirv => shaderCompile(owner, wgz_b, dump, cfg.debug_names),
-    };
+    const generated = shaderCompile(owner, wgz_b, dump, cfg.format, cfg.debug_names);
     if (!entry.found_existing) entry.value_ptr.* = owner.createModule(.{
         .root_source_file = generated.path(owner, "shaders.zig"),
         .target = cfg.abi.resolved_target,
@@ -1062,7 +1061,7 @@ fn spirvValTests(b: *std.Build) !*std.Build.Module {
 /// `wgz_shader_texts`: the composed text of each shader of wgz's own set (`texts.zig` of the shader dump), for the root package's
 /// tests. The dump is the same run `wgz_shaders` is built from, so the texts are the very ones the tests create modules from.
 fn shaderTextsModule(b: *std.Build) *std.Build.Module {
-    const dump = shaderDump(b, b, .wgsl, .{ .root = b.path("src/shaders.zig") });
+    const dump = shaderDump(b, b, .{ .root = b.path("src/shaders.zig") });
     return b.createModule(.{ .root_source_file = dump.out.path(b, "texts.zig"), .target = b.graph.host });
 }
 
@@ -1265,16 +1264,34 @@ fn addShaderStepTests(b: *std.Build, test_step: *std.Build.Step, optimize: std.l
     nested.has_side_effects = true;
     test_step.dependOn(&nested.step);
 
-    // A set with a WGSL error must fail a SPIR-V build with the rendered diagnostic, named after the shader and the set.
-    const bad = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "bad-set", "-Dgpu-impl=port", "-Dshader-format=spirv" });
-    bad.addArg("--cache-dir");
-    bad.addDirectoryArg(std.Build.LazyPath.cache_root.path(b, "shader_consumer_bad"));
-    bad.setCwd(b.path("tests/shader_consumer"));
-    bad.has_side_effects = true;
-    bad.expectExitCode(1);
-    bad.expectStdErrMatch("shader 'broken' of src/bad.zig:\n");
-    bad.expectStdErrMatch("broken.wgsl:1:21: error: unable to parse right side of + expression");
-    test_step.dependOn(&bad.step);
+    // The tiers set built for the browser, whose payloads `src/wasm_check.zig` asserts at comptime.
+    const wasm = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "wasm" });
+    wasm.addArg("--cache-dir");
+    wasm.addDirectoryArg(std.Build.LazyPath.cache_root.path(b, "shader_consumer"));
+    wasm.addArg(b.fmt("-Doptimize={t}", .{optimize}));
+    wasm.setCwd(b.path("tests/shader_consumer"));
+    wasm.has_side_effects = true;
+    test_step.dependOn(&wasm.step);
+
+    // A set with WGSL errors must fail a SPIR-V build, and a wasm build (which only checks), with the same rendered diagnostics,
+    // named after the shader and the set.
+    for ([_][]const []const u8{
+        &.{ "-Dgpu-impl=port", "-Dshader-format=spirv" },
+        &.{"-Dtarget=wasm32-freestanding"},
+    }, [_][]const u8{ "shader_consumer_bad", "shader_consumer_bad_wasm" }) |args, cache| {
+        const bad = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "bad-set" });
+        bad.addArgs(args);
+        bad.addArg("--cache-dir");
+        bad.addDirectoryArg(std.Build.LazyPath.cache_root.path(b, cache));
+        bad.setCwd(b.path("tests/shader_consumer"));
+        bad.has_side_effects = true;
+        bad.expectExitCode(1);
+        bad.expectStdErrMatch("shader 'broken' of src/bad.zig:\n");
+        bad.expectStdErrMatch("broken.wgsl:1:21: error: unable to parse right side of + expression");
+        bad.expectStdErrMatch("shader 'mistyped' of src/bad.zig:\n");
+        bad.expectStdErrMatch("mistyped.wgsl:1:23: error: cannot convert value of type 'abstract-float' to type 'i32'");
+        test_step.dependOn(&bad.step);
+    }
 
     // The same consumer against a copy of this package holding only its `.paths` (what a fetch or A2's vendoring sees), on the port,
     // so a file the port build needs that `.paths` misses fails here. The copy and its dependency fetches stay in the cache.
