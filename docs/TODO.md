@@ -15,6 +15,8 @@
 
   Accepts: test, test-windows, render, demo-win32 -- --shot and web pass with -Dgpu-impl=wgpu_native and with -Dgpu-impl=port; render output on lavapipe compared between the two, any difference investigated.
 
+  gpu.default_backend is still the right request. After D3D12 B8 it means per-machine choice on Windows, and .d3d12 works again as a pin. A2 keeps its d3d12 golden set for the port's D3D12 beside a Vulkan-on-Windows set; golden tests pin the family.
+
   </details>
 
 - [ ] <a id="01M976DDNEBY7GMR5AG417NXPD"></a>`01M976DDN` Port default D1: package is self-contained for a port build
@@ -52,6 +54,8 @@ Work A2 (map renderer: mapper, a2map) needs from wgz.
 
   Accepts: mapper and a2map test, test-windows, dll, so, web, android pass; the desktop screenshot run shows the map under Uno; a2map.dll size recorded.
 
+  gpu.default_backend is still the right request. After D3D12 B8 it means per-machine choice on Windows, and .d3d12 works again as a pin. A2 keeps its d3d12 golden set for the port's D3D12 beside a Vulkan-on-Windows set; golden tests pin the family.
+
   </details>
 
 - [ ] [`01M976DDN`](#01M976DDNEBY7GMR5AG417NXPD) Port default D1: package is self-contained for a port build
@@ -81,6 +85,8 @@ Work A2 (map renderer: mapper, a2map) needs from wgz.
   Update README, CLAUDE.md, build.zig header and help, gpu.zig comments. wgpu-native becomes opt-in: the gate's oracle (acid references, naga tool, spirv-native-test, coverage legs, D3D12 test-windows) and the build for machines the port does not serve.
 
   Accepts: bare zig build test runs the port suite as its main run; bare test-windows runs on Vulkan on the Arc and -Dgpu-impl=wgpu_native still passes on D3D12; a dependent with no options gets no wgpu-native package for Linux or Windows targets (tests/shader_consumer with an empty package cache); an Android target still links wgpu-native; coverage check passes.
+
+  The test-windows D3D12 leg stays -Dgpu-impl=wgpu_native until D3D12 B2; the port D3D12 legs arrive with B1 to B8. Stale text to fix with this task: zig-webgpu-port.md line 5 ('Vulkan stays the only backend off Apple'), 'Becoming the default' (port answers .d3d12 Unavailable), README and vulkan-backend.md ('the port's only backend').
 
   </details>
 
@@ -142,6 +148,8 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   Design: docs/design/native-features.md.
 
+  Once D3D12 B7 has landed, this slice includes the D3D12 lowering of d3d12-backend.md (Native features on D3D12) and its equivalence tile runs on the D3D12 legs; before that D3D12 reports the feature absent and B10 catches up.
+
   </details>
 
 - [ ] `01M976DZW` Native tier N4: texture format tiers (texture_formats_tier1/tier2)
@@ -153,6 +161,8 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
   Accepts: 'compute: write an r8unorm storage texture' runs instead of skipping on lavapipe and the Arc; a read-write rgba8unorm storage binding is refused without tier2 and accepted with it; an equivalence tile (r8 written by compute against r8 uploaded).
 
   Design: docs/design/native-features.md.
+
+  Once D3D12 B7 has landed, this slice includes the D3D12 lowering of d3d12-backend.md (Native features on D3D12) and its equivalence tile runs on the D3D12 legs; before that D3D12 reports the feature absent and B10 catches up.
 
   </details>
 
@@ -166,6 +176,8 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   Design: docs/design/native-features.md.
 
+  Once D3D12 B7 has landed, this slice includes the D3D12 lowering of d3d12-backend.md (Native features on D3D12) and its equivalence tile runs on the D3D12 legs; before that D3D12 reports the feature absent and B10 catches up.
+
   </details>
 
 - [ ] `01M976DZXR` Native tier N9: pipeline cache (measure first)
@@ -177,6 +189,8 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
   Accepts (if built): seeded data reaches every pipeline creation (fake); corrupt or foreign bytes are ignored; a fault at cache creation leaves a working device.
 
   Design: docs/design/native-features.md.
+
+  Once D3D12 B7 has landed, this slice includes the D3D12 lowering of d3d12-backend.md (Native features on D3D12) and its equivalence tile runs on the D3D12 legs; before that D3D12 reports the feature absent and B10 catches up.
 
   </details>
 
@@ -190,6 +204,8 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   Design: docs/design/native-features.md.
 
+  Once D3D12 B7 has landed, this slice includes the D3D12 lowering of d3d12-backend.md (Native features on D3D12) and its equivalence tile runs on the D3D12 legs; before that D3D12 reports the feature absent and B10 catches up.
+
   </details>
 
 - [ ] `01M976DZYY` Native tier N7: multi_draw_indirect and multi_draw_indirect_count
@@ -199,6 +215,8 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
   Accepts: bounds of offset + count * stride and of the count buffer; nativeLimits().max_multi_draw_count enforced; an equivalence tile.
 
   Design: docs/design/native-features.md.
+
+  Once D3D12 B7 has landed, this slice includes the D3D12 lowering of d3d12-backend.md (Native features on D3D12) and its equivalence tile runs on the D3D12 legs; before that D3D12 reports the feature absent and B10 catches up.
 
   </details>
 
@@ -212,6 +230,8 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   Design: docs/design/native-features.md.
 
+  Once D3D12 B7 has landed, this slice includes the D3D12 lowering of d3d12-backend.md (Native features on D3D12) and its equivalence tile runs on the D3D12 legs; before that D3D12 reports the feature absent and B10 catches up.
+
   </details>
 
 - [ ] `01M976E00` Native tier N10: occlusion queries
@@ -221,6 +241,8 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
   Accepts: a covered draw resolves to zero and an uncovered one to nonzero on every target; nesting and a missing set are refused.
 
   Design: docs/design/native-features.md.
+
+  Once D3D12 B7 has landed, this slice includes the D3D12 lowering of d3d12-backend.md (Native features on D3D12) and its equivalence tile runs on the D3D12 legs; before that D3D12 reports the feature absent and B10 catches up.
 
   </details>
 
@@ -232,6 +254,8 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   Design: docs/design/native-features.md.
 
+  Once D3D12 B7 has landed, this slice includes the D3D12 lowering of d3d12-backend.md (Native features on D3D12) and its equivalence tile runs on the D3D12 legs; before that D3D12 reports the feature absent and B10 catches up.
+
   </details>
 
 - [ ] `01M976E03` Native tier N12: shader_f16
@@ -241,6 +265,8 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
   Accepts: cases, spirv-val, an exec test on wgpu-native and the port.
 
   Design: docs/design/native-features.md.
+
+  Once D3D12 B7 has landed, this slice includes the D3D12 lowering of d3d12-backend.md (Native features on D3D12) and its equivalence tile runs on the D3D12 legs; before that D3D12 reports the feature absent and B10 catches up.
 
   </details>
 
@@ -252,6 +278,8 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   Design: docs/design/native-features.md.
 
+  Once D3D12 B7 has landed, this slice includes the D3D12 lowering of d3d12-backend.md (Native features on D3D12) and its equivalence tile runs on the D3D12 legs; before that D3D12 reports the feature absent and B10 catches up.
+
   </details>
 
 - [ ] `01M976E07` Native tier N14: WGSL atomics, then shader_int64 and 64-bit atomics
@@ -261,6 +289,8 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
   Accepts: atomics cases and exec tests on both implementations first; then a 64-bit equivalence test.
 
   Design: docs/design/native-features.md.
+
+  Once D3D12 B7 has landed, this slice includes the D3D12 lowering of d3d12-backend.md (Native features on D3D12) and its equivalence tile runs on the D3D12 legs; before that D3D12 reports the feature absent and B10 catches up.
 
   </details>
 
@@ -306,6 +336,8 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   Design: docs/design/android.md.
 
+  Prerequisite: S4 and S5 (d3d12-backend.md, Core and backends). The pass is the neutral PassDesc; this slice is src/port/vulkan/ only (the render pass and framebuffer cache behind beginRenderPass). The pass log compared is fake/gpu.zig's PassRecord, which the D3D12 fake fills too.
+
   </details>
 
 - [ ] `01M976KNS` Port Vulkan 1.1 path G3: fences per submission
@@ -317,6 +349,8 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
   Accepts: the event and fault suites (hangAfterSubmit, loss mid-submit) pass on both paths.
 
   Design: docs/design/android.md.
+
+  Prerequisite: S3. Fences are the 1.1 implementation of the queue's completed/wait; serials, retire and the hang timeout stay in the core and do not change.
 
   </details>
 
@@ -330,6 +364,8 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   Design: docs/design/android.md.
 
+  Prerequisite: S1 and S5. The masks come from a sync1 table in vulkan/sync.zig over state.zig's Change, not from sync2 masks. 'One rule set' is fake/hazard.zig: fake_vk widens sync1 barriers to the kernel's masks.
+
   </details>
 
 - [ ] `01M976KNX` Port Vulkan 1.1 path G5: shaders and limits
@@ -342,6 +378,8 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   Design: docs/design/android.md.
 
+  Workgroup zeroing is the IR pass that DXIL X2 also uses; whichever lands first adds it. The per-device module variants use DXIL X4's per-payload mechanism (ShaderCode holds one payload per format and variant the target needs). No prerequisite on the split.
+
   </details>
 
 - [ ] `01M976KNZ` Port Vulkan 1.1 path G6: whole suite on 1.1; Android's default becomes port
@@ -351,6 +389,232 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
   Accepts: zig build test runs the suite on lavapipe with WGZ_VK_FORCE_1_1 (test builds only), and the coverage run includes the path; test-android passes on a 1.1 emulator image, the API 35 emulator and the phone; an unset -Dgpu-impl for Android then resolves to port.
 
   Design: docs/design/android.md.
+
+  </details>
+
+- [ ] `01M978VGX` Port split S1: backend-neutral state tracker
+
+  <details><summary>state.zig names no Vulkan type; use and useScope return Change…</summary>
+
+  state.zig names no Vulkan type; use and useScope return Change (before/after in Usage terms); a mixed scope reports parts; vulkan/sync.zig holds the sync2 table.
+
+  Accepts: tracker unit tests in usage terms; a mixed scope reports its parts; the fake's barrier log over the whole unit suite equals a recording made before the change; a check-style import rule (no file outside backend dirs imports vk.zig or d3d12.zig) exists and covers state.zig.
+
+  Design: docs/design/d3d12-backend.md.
+
+  </details>
+
+- [ ] `01M978VGY` Port split S2: neutral format capabilities and allocator
+
+  <details><summary>Spec without VkFormat; Resolved { native, caps }; vulkan/format.zig;…</summary>
+
+  Spec without VkFormat; Resolved { native, caps }; vulkan/format.zig; alloc.zig on hal.Error with backend-defined categories, also handing out descriptor ranges.
+
+  Accepts: format tests against caps; every reported feature and limit on lavapipe and the Arc unchanged; the allocator suite passes with three categories.
+
+  Design: docs/design/d3d12-backend.md.
+
+  </details>
+
+- [ ] `01M978VGZ` Port split S3: hal interface for device, queue, memory and resources
+
+  <details><summary>hal.zig (union over compiled backends, inline else, no vtable). Vulkan…</summary>
+
+  hal.zig (union over compiled backends, inline else, no vtable). Vulkan halves of instance, adapter, device, queue, buffer, texture, sampler, query, shader move to src/port/vulkan/. Queue completion behind completed/wait; serials, retire and hang timeout stay in core. fault.failVk -> failDriver.
+
+  Accepts: suite counts unchanged on lavapipe and the Arc; the import rule covers the moved files; the ReleaseSmall demo within 1% of 798,208 B; the coverage baseline does not drop.
+
+  Design: docs/design/d3d12-backend.md.
+
+  </details>
+
+- [ ] `01M978VH0` Port split S4: hal interface for bindings, pipelines, commands and surfaces
+
+  <details><summary>layout, bind_group, pipeline, render_pipeline, surface split;…</summary>
+
+  layout, bind_group, pipeline, render_pipeline, surface split; translate.zig calls hal commands with a neutral PassDesc.
+
+  Accepts: as S3; the fake's pass, draw and dispatch logs equal a recording; the import rule covers all of src/port.
+
+  Design: docs/design/d3d12-backend.md.
+
+  </details>
+
+- [ ] `01M978VH1` Port split S5: shared fake GPU and hazard kernel
+
+  <details><summary>fake/gpu.zig (software GPU and logs) and fake/hazard.zig (Hz, useHz,…</summary>
+
+  fake/gpu.zig (software GPU and logs) and fake/hazard.zig (Hz, useHz, transitionHz, the rules over opaque masks); stage/access expansion and the layout check stay in fake_vk; unit tests read logs through fake/gpu.zig.
+
+  Accepts: kernel rules tested with a two-bit toy vocabulary and no Vulkan import; every existing hazard and violation test unchanged.
+
+  Design: docs/design/d3d12-backend.md.
+
+  </details>
+
+- [ ] `01M978VH2` DXIL X1: container, bitcode writer, validator hash, validator tool
+
+  <details><summary>src/port/wgsl/dxil/: bitcode.zig, container.zig, the validator hash…</summary>
+
+  src/port/wgsl/dxil/: bitcode.zig, container.zig, the validator hash (published keyless modified MD5), reader.zig, dis.zig; a pinned DXC Linux package as a lazy dev-only dependency with a C++ shim over IDxcValidator.
+
+  Accepts: the hash over checked-in DXC-built containers equals their digests; a hand-built empty compute shader passes DXC's validator; the reader round-trips the writer's output; the package contents and hashed byte range recorded in the doc.
+
+  Design: docs/design/d3d12-backend.md.
+
+  </details>
+
+- [ ] `01M978VH2Z` DXIL X2: functions, control flow, entry signatures
+
+  <details><summary>Types, constants, structured control flow to blocks, SSA construction,…</summary>
+
+  Types, constants, structured control flow to blocks, SSA construction, operators and built-ins, IO signatures, and the workgroup-zeroing IR pass (shared with G5).
+
+  Accepts: every lowering case validates and has a golden; dxil/check.zig tests.
+
+  Design: docs/design/d3d12-backend.md.
+
+  </details>
+
+- [ ] `01M978VH3` DXIL X3: resources and textures
+
+  <details><summary>Buffers, textures, samplers, arrayLength, resource metadata, PSV0, draw…</summary>
+
+  Buffers, textures, samplers, arrayLength, resource metadata, PSV0, draw constants for vertex_index/instance_index.
+
+  Accepts: every shader of wgz's set validates; goldens; the register and space of each binding read back.
+
+  Design: docs/design/d3d12-backend.md.
+
+  </details>
+
+- [ ] `01M978VH4` DXIL X4: build step and ShaderCode.dxil, -Dgpu-backends
+
+  <details><summary>ShaderCode.dxil, shaderModule per backend (one payload per format and…</summary>
+
+  ShaderCode.dxil, shaderModule per backend (one payload per format and variant the target needs), -Dgpu-backends.
+
+  Accepts: tests/shader_consumer built for Vulkan only, D3D12 only and both, asserting each payload; d3d12 for a non-Windows target is a configure error.
+
+  Design: docs/design/d3d12-backend.md.
+
+  </details>
+
+- [ ] `01M978VH5` D3D12 B1: bindings, adapters, device, queue
+
+  <details><summary>translate-c of Zig's bundled mingw d3d12.h, dxgi1_6.h,…</summary>
+
+  translate-c of Zig's bundled mingw d3d12.h, dxgi1_6.h, d3d12sdklayers.h; d3d12.dll/dxgi.dll loaded at run time, no Agility SDK; d3d.call; fake_d3d12 skeleton; DXGI adapters with WARP (force_fallback_adapter); FL 11_0 + SM 6.0 + binding tier 2 floor; device, queue, fence, loss and faults.
+
+  Accepts: driver and fault suites on the fake; requestAdapter(.d3d12) and a device on WARP and the Arc; force_fallback_adapter gives WARP; measured capabilities of both recorded in the doc; the struct layout test passes on Windows.
+
+  Design: docs/design/d3d12-backend.md.
+
+  </details>
+
+- [ ] `01M978VH6` D3D12 B2: HWND swapchain and clear screen
+
+  <details><summary>Flip-model swapchain on an HWND, frame-latency waitable, 100 ms acquire…</summary>
+
+  Flip-model swapchain on an HWND, frame-latency waitable, 100 ms acquire bound, ResizeBuffers after queue idle, RTV heap, d3d12/sync.zig (legacy ResourceBarrier table), a pass that only clears.
+
+  Accepts: the surface suite on the fake, including resize with an outstanding back-buffer reference; demo-win32 clears and resizes on the Arc and WARP with the debug layer silent.
+
+  Design: docs/design/d3d12-backend.md.
+
+  </details>
+
+- [ ] `01M978VH7` D3D12 B3: buffers
+
+  <details><summary>Heaps through alloc.zig, mapping, writeBuffer, buffer copies, zero-init.</summary>
+
+  Heaps through alloc.zig, mapping, writeBuffer, buffer copies, zero-init.
+
+  Accepts: buffer and copy suites on the fake, WARP and the Arc.
+
+  Design: docs/design/d3d12-backend.md.
+
+  </details>
+
+- [ ] `01M978VH8` D3D12 B4: textures and copies
+
+  <details><summary>Textures, views, writeTexture, the four copies with 512/256 footprint…</summary>
+
+  Textures, views, writeTexture, the four copies with 512/256 footprint re-basing, depth and stencil planes, clearTexture.
+
+  Accepts: texture, copy and texture-fault suites; the fake rejects a misaligned footprint; the copy acid tiles pass on WARP and the Arc.
+
+  Design: docs/design/d3d12-backend.md.
+
+  </details>
+
+- [ ] `01M978VH9` D3D12 B5: binding model
+
+  <details><summary>One root signature 1.1 per pipeline layout (per group a view table and…</summary>
+
+  One root signature 1.1 per pipeline layout (per group a view table and a sampler table; 16 root constants for immediates; 2 draw constants), no root descriptors; one shader-visible view heap and one sampler heap per device; bind group = fixed range; dynamic offsets via a per-submission ring; deduplicated samplers with tables cached by tuple; @group = space, @binding = register, space 8 is wgz's.
+
+  Accepts: layout and bind-group suites; the fake's descriptor violations (heap not bound, freed range); out-of-bounds reads through a CBV and a storage view return zero on WARP and the Arc, otherwise the emitter clamps.
+
+  Design: docs/design/d3d12-backend.md.
+
+  </details>
+
+- [ ] `01M978VHA` D3D12 B6: compute
+
+  <details><summary>Compute pipelines and dispatch.</summary>
+
+  Compute pipelines and dispatch.
+
+  Accepts: the compute suite; the exec cases on WARP and the Arc.
+
+  Design: docs/design/d3d12-backend.md.
+
+  </details>
+
+- [ ] `01M978VHB` D3D12 B7: render
+
+  <details><summary>Render pipelines, passes, draws, MSAA resolve, depth-stencil,…</summary>
+
+  Render pipelines, passes, draws, MSAA resolve, depth-stencil, timestamps, query resolve.
+
+  Accepts: pass, render, depth, sampling and query suites; the fake's pass log equals Vulkan's for every pass test.
+
+  Design: docs/design/d3d12-backend.md.
+
+  </details>
+
+- [ ] `01M978VHC` D3D12 B8: whole suite, acid, differential, per-machine default
+
+  <details><summary>Accepts: empty skip lists on both D3D12 legs (Arc, WARP); an acid table…</summary>
+
+  Accepts: empty skip lists on both D3D12 legs (Arc, WARP); an acid table per tile for WARP and the Arc; a differential leg (acid and exec through both backends on the Arc); backend_type .default chooses per machine on Windows (Vulkan 1.3 device, else D3D12 hardware, else WARP); the Windows default set becomes vulkan,d3d12; the two-backend demo size recorded in zig-webgpu-port.md.
+
+  Design: docs/design/d3d12-backend.md.
+
+  </details>
+
+- [ ] `01M978VHD` D3D12 B9: composition surface (XAML SwapChainPanel)
+
+  <details><summary>Surface.forComposition, compositionSwapChain, setCompositionScale; the…</summary>
+
+  Surface.forComposition, compositionSwapChain, setCompositionScale; the host calls SetSwapChain on its UI thread.
+
+  Accepts: fake tests; a present to an unattached composition swapchain on the Arc; a Vulkan adapter is refused for it.
+
+  Design: docs/design/d3d12-backend.md.
+
+  </details>
+
+- [ ] `01M978VHDV` D3D12 B10: native features that landed before B7
+
+  <details><summary>The doc's lowering table for every N slice that landed before B7.</summary>
+
+  The doc's lowering table for every N slice that landed before B7.
+
+  Accepts: each feature's equivalence tile on the D3D12 legs; the presence table gains WARP and the Arc on D3D12.
+
+  Design: docs/design/d3d12-backend.md.
 
   </details>
 
