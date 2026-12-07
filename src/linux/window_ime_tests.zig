@@ -692,3 +692,42 @@ test "window ime: a cancel does nothing with no daemon, with text input off, wit
         try T.expectEqual(@as(usize, 0), f.fake.?.count(.create));
     }
 }
+
+test "window ime: without the preedit option, ibus's commit on focus-out follows the focus event, once" {
+    var f = try F.start(.{ .flavor = .ibus, .reset_commits = true });
+    defer f.stop();
+    f.child.setTextInput(true, caret);
+    try f.waitRecords(.focus_in, 1);
+    try f.fake.?.emitPreedit("한", 3); // the daemon draws it
+    f.pumpFor(20);
+    try f.rig.setFocus(f.rig.poke.setup.root);
+    try f.waitText(1);
+    f.pumpFor(150);
+    var focus_at: ?usize = null;
+    var text_at: ?usize = null;
+    for (f.evs.items, 0..) |e, i| {
+        if (e == .focus and !e.focus) focus_at = i;
+        if (e == .text) text_at = i;
+    }
+    try T.expect(focus_at.? < text_at.?);
+    var buf: [4]u21 = undefined;
+    try T.expectEqualSlices(u21, &.{0xD55C}, f.texts(&buf));
+    try T.expectEqual(@as(usize, 0), f.fake.?.count(.reset));
+}
+
+test "window ime: without the preedit option, a commit after the focus loss is not typed once text input is off" {
+    var f = try F.start(.{ .flavor = .ibus });
+    defer f.stop();
+    f.child.setTextInput(true, caret);
+    try f.waitRecords(.focus_in, 1);
+    try f.rig.setFocus(f.rig.poke.setup.root);
+    try f.until(struct {
+        fn c(x: *F) bool {
+            return x.count(.focus) >= 1;
+        }
+    }.c);
+    f.child.setTextInput(false, caret);
+    try f.fake.?.emitCommit("한");
+    f.pumpFor(100);
+    try T.expectEqual(@as(usize, 0), f.count(.text));
+}
