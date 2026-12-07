@@ -1243,47 +1243,48 @@ bb0:
   %1 = call float @dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 1, i32 undef)
   %2 = call float @dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 2, i32 undef)
   %3 = call float @dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 3, i32 undef)
-  %4 = fcmp oeq float %0, %0
-  %5 = fcmp oeq float %1, %1
-  %6 = select i1 %4, float %0, float 0
-  %7 = select i1 %5, float %1, float 0
-  %8 = call float @dx.op.binary.f32(i32 35, float %6, float 0)
-  %9 = call float @dx.op.binary.f32(i32 36, float %8, float 4294967000)
-  %10 = call float @dx.op.binary.f32(i32 35, float %7, float 0)
-  %11 = call float @dx.op.binary.f32(i32 36, float %10, float 4294967000)
-  %12 = fptoui float %9 to i32
-  %13 = fptoui float %11 to i32
-  %14 = fcmp oge float %6, 4294967300
+  %4 = fdiv float 1, %3
+  %5 = fcmp oeq float %0, %0
+  %6 = fcmp oeq float %1, %1
+  %7 = select i1 %5, float %0, float 0
+  %8 = select i1 %6, float %1, float 0
+  %9 = call float @dx.op.binary.f32(i32 35, float %7, float 0)
+  %10 = call float @dx.op.binary.f32(i32 36, float %9, float 4294967000)
+  %11 = call float @dx.op.binary.f32(i32 35, float %8, float 0)
+  %12 = call float @dx.op.binary.f32(i32 36, float %11, float 4294967000)
+  %13 = fptoui float %10 to i32
+  %14 = fptoui float %12 to i32
   %15 = fcmp oge float %7, 4294967300
-  %16 = select i1 %14, i32 -1, i32 %12
+  %16 = fcmp oge float %8, 4294967300
   %17 = select i1 %15, i32 -1, i32 %13
-  %18 = and i32 %16, 1
-  %19 = icmp eq i32 %18, 1
-  br i1 %19, label bb1, label bb2
+  %18 = select i1 %16, i32 -1, i32 %14
+  %19 = and i32 %17, 1
+  %20 = icmp eq i32 %19, 1
+  br i1 %20, label bb1, label bb2
 bb1:
-  %20 = and i32 %17, 1
-  %21 = icmp eq i32 %20, 1
+  %21 = and i32 %18, 1
+  %22 = icmp eq i32 %21, 1
   br label bb2
 bb2:
-  %22 = phi i1 [ %19, bb0 ], [ %21, bb1 ]
-  br i1 %22, label bb3, label bb4
+  %23 = phi i1 [ %20, bb0 ], [ %22, bb1 ]
+  br i1 %23, label bb3, label bb4
 bb3:
   call void @dx.op.discard(i32 82, i1 true)
   br label bb4
 bb4:
-  %23 = fmul float %0, %0
-  %24 = fdiv float %23, 128
-  %25 = fmul float %1, %1
-  %26 = fdiv float %25, 256
-  %27 = fadd float %24, %26
-  %28 = call float @dx.op.unary.f32(i32 83, float %27)
-  %29 = call float @dx.op.unary.f32(i32 6, float %28)
-  %30 = call float @dx.op.unary.f32(i32 84, float %27)
-  %31 = call float @dx.op.unary.f32(i32 6, float %30)
-  %32 = fadd float %29, %31
-  %33 = call float @dx.op.unary.f32(i32 22, float %27)
-  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 0, float %32)
-  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 1, float %33)
+  %24 = fmul float %0, %0
+  %25 = fdiv float %24, 128
+  %26 = fmul float %1, %1
+  %27 = fdiv float %26, 256
+  %28 = fadd float %25, %27
+  %29 = call float @dx.op.unary.f32(i32 83, float %28)
+  %30 = call float @dx.op.unary.f32(i32 6, float %29)
+  %31 = call float @dx.op.unary.f32(i32 84, float %28)
+  %32 = call float @dx.op.unary.f32(i32 6, float %31)
+  %33 = fadd float %30, %32
+  %34 = call float @dx.op.unary.f32(i32 22, float %28)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 0, float %33)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 1, float %34)
   call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 2, float 0.25)
   call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 3, float 1)
   ret void
