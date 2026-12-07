@@ -78,6 +78,14 @@ pub const Request = struct {
     backend: c.WGPUBackendType = c.WGPUBackendType_Undefined,
 };
 
+/// How `select` orders accepted adapters, lower first: any device that is not a CPU before a CPU device, then the backends in
+/// `hal.Backend` order (Vulkan before D3D12), then `rank`.
+fn preference(cand: Candidate, low_power: bool) u16 {
+    const software: u16 = @intFromBool(cand.device_type == .cpu);
+    const backend: u16 = if (hal.backendOf(cand.backend)) |b| @backingInt(b) else std.enums.values(hal.Backend).len;
+    return software << 12 | backend << 8 | rank(cand.device_type, low_power);
+}
+
 /// Lower ranks are preferred: discrete, then integrated, virtual and CPU; `low_power` puts integrated first.
 pub fn rank(device_type: DeviceType, low_power: bool) u8 {
     return switch (device_type) {
@@ -90,17 +98,19 @@ pub fn rank(device_type: DeviceType, low_power: bool) u8 {
 }
 
 /// The index in `items` (each with a `candidate()`) of the adapter `req` gets: accepted ones only, of the backend it names if it
-/// names one, only CPU devices when a fallback is forced, the best rank first and the enumeration order among equals.
+/// names one, only CPU devices when a fallback is forced, by `preference` and the enumeration order among equals. A request
+/// that names no backend so chooses per machine (`docs/design/d3d12-backend.md`, "Selection"): a Vulkan device where there is
+/// one, else D3D12 on hardware, else a CPU device (WARP on Windows, lavapipe on Linux).
 pub fn select(items: anytype, req: Request) SelectError!usize {
     if (req.backend != c.WGPUBackendType_Undefined and !hal.offers(req.backend)) return error.BackendUnavailable;
     var best: ?usize = null;
-    var best_rank: u8 = 0;
+    var best_rank: u16 = 0;
     for (items, 0..) |*item, i| {
         const cand = item.candidate();
         if (!cand.accepted()) continue;
         if (req.backend != c.WGPUBackendType_Undefined and cand.backend != req.backend) continue;
         if (req.force_fallback and cand.device_type != .cpu) continue;
-        const r = rank(cand.device_type, req.low_power);
+        const r = preference(cand, req.low_power);
         if (best == null or r < best_rank) {
             best = i;
             best_rank = r;
@@ -434,6 +444,25 @@ test "a request that names a backend takes only that backend's adapters" {
     try testing.expectEqual(@as(usize, 0), try select(&cands, .{}));
     try testing.expectEqual(@as(usize, 1), try select(&cands, .{ .backend = c.WGPUBackendType_Vulkan }));
     try testing.expectError(error.NoAdapter, select(cands[0..1], .{ .backend = c.WGPUBackendType_Vulkan }));
+}
+
+test "with no backend named, a GPU comes first, then the backend order (Vulkan, then D3D12), then the rank" {
+    var d3d_discrete = testCandidate("d3d dgpu", .discrete);
+    d3d_discrete.backend = c.WGPUBackendType_D3D12;
+    var warp = testCandidate("warp", .cpu);
+    warp.backend = c.WGPUBackendType_D3D12;
+    const lavapipe = testCandidate("lavapipe", .cpu);
+    // A Vulkan device wins over a better-ranked D3D12 one: the machine's Vulkan, when it has one.
+    const cands = [_]Candidate{ warp, d3d_discrete, lavapipe, testCandidate("vk igpu", .integrated) };
+    try testing.expectEqual(@as(usize, 3), try select(&cands, .{}));
+    // Without one, D3D12 on hardware, before any CPU device.
+    try testing.expectEqual(@as(usize, 1), try select(cands[0..3], .{}));
+    // With none, the CPU devices in the same backend order.
+    try testing.expectEqual(@as(usize, 1), try select(&[_]Candidate{ warp, lavapipe }, .{}));
+    try testing.expectEqual(@as(usize, 0), try select(&[_]Candidate{warp}, .{}));
+    try testing.expectEqual(@as(usize, 2), try select(&cands, .{ .force_fallback = true }));
+    // A named backend ranks only its own adapters.
+    if (hal.has_d3d12) try testing.expectEqual(@as(usize, 1), try select(&cands, .{ .backend = c.WGPUBackendType_D3D12 }));
 }
 
 test "select skips unaccepted devices" {

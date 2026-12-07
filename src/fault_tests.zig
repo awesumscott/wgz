@@ -24,6 +24,34 @@ test "fault: disarmed it only counts creations and fails nothing" {
     try t.expect(!fault.injected());
 }
 
+test "fault: failNextOf(kind) fails the next creation of that kind alone, once, and reset disarms it" {
+    fault.reset();
+    defer fault.reset();
+    var h: Headless = undefined;
+    try h.init(.{});
+    defer h.deinit();
+    fault.reset();
+    fault.failNextOf(.texture);
+    const buf = try h.device.createBuffer(.{ .size = 16, .usage = .{ .copy_dst = true } });
+    defer buf.deinit();
+    try t.expect(!fault.injected());
+    const desc: gpu.TextureDescriptor = .{ .size = .{ .width = 4, .height = 4 }, .format = .rgba8_unorm, .usage = .{ .copy_dst = true } };
+    try t.expectError(error.CreateFailed, h.device.createTexture(desc));
+    try t.expect(fault.injected());
+    try t.expectEqual(fault.Kind.texture, fault.injectedKind());
+    const after = try h.device.createTexture(desc);
+    after.deinit();
+    try t.expectEqual(@as(u64, 2), fault.createdOf(.texture));
+    try t.expectEqual(@as(u64, 1), fault.createdOf(.buffer));
+    fault.reset();
+    try t.expectEqual(@as(u64, 0), fault.createdOf(.texture));
+    fault.failNextOf(.texture);
+    fault.reset();
+    const disarmed = try h.device.createTexture(desc);
+    disarmed.deinit();
+    try t.expect(!fault.injected());
+}
+
 test "fault: failAfter(k) fails exactly the creation after k others, once, and reset disarms it" {
     fault.reset();
     defer fault.reset();
@@ -243,15 +271,13 @@ test "fault: the timing check's start fails at every creation without keeping an
 test "fault: a blocking adapter or device request whose callback never fires times out" {
     fault.reset();
     defer fault.reset();
-    // The port has no software adapter on Windows (wgpu-native picks WARP there).
-    const fallback = Headless.software_default;
     const i = try inst();
     defer i.deinit();
     fault.limitSpins(50);
     fault.stallNext();
-    try t.expectError(error.Timeout, i.requestAdapter(.{ .force_fallback_adapter = fallback }));
+    try t.expectError(error.Timeout, i.requestAdapter(Headless.adapterOptions()));
     fault.reset();
-    const a = try i.requestAdapter(.{ .force_fallback_adapter = fallback });
+    const a = try i.requestAdapter(Headless.adapterOptions());
     defer a.deinit();
     fault.limitSpins(50);
     fault.stallNext();
@@ -364,7 +390,7 @@ test "fault: a timed-out adapter or device request does not write into the dead 
     try timedOutAdapter(i);
     try t.expect(stackSurvivesLateCallback(i, Fire.pump));
     fault.reset();
-    const a = try i.requestAdapter(.{ .force_fallback_adapter = Headless.software_default });
+    const a = try i.requestAdapter(Headless.adapterOptions());
     defer a.deinit();
     try timedOutDevice(a, i);
     try t.expect(stackSurvivesLateCallback(i, Fire.pump));
@@ -384,7 +410,7 @@ test "fault: releasing the instance while a timed-out request is still queued co
     fault.reset();
     const j = try inst();
     defer j.deinit();
-    const a = try j.requestAdapter(.{ .force_fallback_adapter = Headless.software_default });
+    const a = try j.requestAdapter(Headless.adapterOptions());
     a.deinit();
 }
 
@@ -508,14 +534,19 @@ test "fault: each failDriver creation fault makes an invalid object with an out_
         .{ .fault = .create_object, .what = .render_pipeline },
         .{ .fault = .create_object, .what = .sampler },
     };
+    // D3D12 makes no driver object for these: a view is a descriptor written into a heap (or nothing), a shader module a copy of
+    // its containers, a bind group layout the sizes of its tables, a bind group a range of the device's heap, a sampler an entry
+    // of the device's cache. No driver call can fail there, so the armed fault is never taken.
+    const d3d12_driverless = [_]Made{ .view, .shader_module, .bind_group_layout, .bind_group, .sampler };
     for (cases) |case| {
+        const fails = h.info.backend != .d3d12 or std.mem.indexOfScalar(Made, &d3d12_driverless, case.what) == null;
         for ([_]bool{ true, false }) |armed| {
             fault.reset();
             const before = h.error_count;
             try makeOne(&h, case.what, case.fault, armed);
-            try t.expectEqual(armed, fault.driverInjected());
-            try t.expectEqual(before + @intFromBool(armed), h.error_count);
-            if (armed) try t.expectEqual(gpu.ErrorType.out_of_memory, h.last_error_type);
+            try t.expectEqual(armed and fails, fault.driverInjected());
+            try t.expectEqual(before + @intFromBool(armed and fails), h.error_count);
+            if (armed and fails) try t.expectEqual(gpu.ErrorType.out_of_memory, h.last_error_type);
         }
     }
     try t.expectEqual(@as(usize, 0), h.lost_count);

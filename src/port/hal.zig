@@ -649,6 +649,14 @@ pub const Device = union(Backend) {
         };
     }
 
+    /// Why the driver says it removed the device, written into `buf`, for a loss message after `error.DeviceLost` (D3D12's
+    /// `GetDeviceRemovedReason`); null when it says nothing (Vulkan has no such call).
+    pub fn removedReason(self: *const Device, buf: []u8) ?[]const u8 {
+        return switch (self.*) {
+            inline else => |*b, tag| if (tag == .d3d12) b.removedReason(buf) else null,
+        };
+    }
+
     /// Starts the memory sub-allocator.
     pub fn initMemory(self: *Device) Allocator.Error!void {
         return switch (self.*) {

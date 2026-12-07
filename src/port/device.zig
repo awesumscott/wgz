@@ -328,9 +328,17 @@ pub const Device = struct {
     /// Caller holds the mutex; the report (if any) goes in `out`.
     pub fn loseOnError(self: *Device, what: []const u8, e: anyerror, out: *?events.Entry) void {
         if (e == error.DeviceLost) self.gpu_dead.store(true, .release);
-        if (self.loseLocked(c.WGPUDeviceLostReason_Unknown, .print("the device was lost: {s} failed with {t}", .{ what, e }))) |entry| {
+        if (self.loseLocked(c.WGPUDeviceLostReason_Unknown, self.lostMessage(what, e))) |entry| {
             if (out.* == null) out.* = entry;
         }
+    }
+
+    /// The message of a loss because `what` failed with `e`: after `error.DeviceLost`, with why the driver says it removed the
+    /// device (`hal.Device.removedReason`) when it says.
+    pub fn lostMessage(self: *const Device, what: []const u8, e: anyerror) events.Message {
+        var buf: [96]u8 = undefined;
+        const why = if (e == error.DeviceLost) self.hal.removedReason(&buf) else null;
+        return .print("the device was lost: {s} failed with {t}{s}{s}", .{ what, e, if (why != null) "; " else "", why orelse "" });
     }
 
     // ------------------------------------------------------------ resources
@@ -508,7 +516,7 @@ pub const Device = struct {
         const node = try self.newSubmission();
         var none: std.ArrayList(Ref) = .empty;
         self.submitLocked(node, null, &none) catch |e| {
-            if (self.loseLocked(c.WGPUDeviceLostReason_Unknown, .print("the device was lost: submitting pending writes failed with {t}", .{e}))) |entry| self.lost_report = entry;
+            if (self.loseLocked(c.WGPUDeviceLostReason_Unknown, self.lostMessage("submitting pending writes", e))) |entry| self.lost_report = entry;
         };
     }
 
@@ -534,7 +542,7 @@ pub const Device = struct {
         if (self.gpu_dead.load(.acquire)) return null;
         var value = self.hal.completed() catch |e| {
             if (e == error.DeviceLost) self.gpu_dead.store(true, .release);
-            return self.loseLocked(c.WGPUDeviceLostReason_Unknown, .print("the device was lost: {s} failed with {t}", .{ self.hal.callName(.completed), e }));
+            return self.loseLocked(c.WGPUDeviceLostReason_Unknown, self.lostMessage(self.hal.callName(.completed), e));
         };
         if (!self.lost.load(.acquire)) value = @min(value, self.hung_at.load(.monotonic) - 1);
         self.completed = @max(self.completed, value);
@@ -627,7 +635,7 @@ pub const Device = struct {
             if (e != error.Timeout) self.gpu_dead.store(true, .release);
             return self.loseLocked(c.WGPUDeviceLostReason_Unknown, switch (e) {
                 error.Timeout => .print("the device hung: submission {d} did not complete within {d} ms", .{ target, timeout_ms }),
-                else => .print("the device was lost: {s} failed with {t}", .{ self.hal.callName(.wait), e }),
+                else => self.lostMessage(self.hal.callName(.wait), e),
             });
         };
         return null;

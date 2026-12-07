@@ -9,6 +9,7 @@
 //! - `resize(*W, width, height)` of the client area and `pump(*W) bool` of the window thread.
 const std = @import("std");
 const gpu = @import("gpu.zig");
+const Headless = @import("headless.zig");
 const input = @import("wgz_input");
 const frame_loop = @import("frame_loop.zig");
 const sync = @import("wgz_input").sync;
@@ -114,7 +115,7 @@ pub fn renders(comptime W: type, comptime mode: Mode) !void {
     defer instance.deinit();
     const surf = try win.createSurface(instance);
     defer surf.deinit();
-    const adapter = try instance.requestAdapter(.{ .backend_type = gpu.default_backend });
+    const adapter = try instance.requestAdapter(Headless.adapterOptions());
     defer adapter.deinit();
     const device = try adapter.requestDevice(instance, .{ .on_error = frame_loop.FrameLoop.gpuErrorCallback, .on_error_ctx = &loop });
     defer device.deinit();
@@ -200,7 +201,7 @@ pub fn idles(comptime W: type, comptime mode: Mode) !void {
     defer instance.deinit();
     const surf = try win.createSurface(instance);
     defer surf.deinit();
-    const adapter = try instance.requestAdapter(.{ .backend_type = gpu.default_backend });
+    const adapter = try instance.requestAdapter(Headless.adapterOptions());
     defer adapter.deinit();
     const device = try adapter.requestDevice(instance, .{ .on_error = frame_loop.FrameLoop.gpuErrorCallback, .on_error_ctx = &loop });
     defer device.deinit();
@@ -303,7 +304,7 @@ pub fn retriesOwed(comptime W: type, comptime mode: Mode) !void {
     defer instance.deinit();
     const surf = try win.createSurface(instance);
     defer surf.deinit();
-    const adapter = try instance.requestAdapter(.{ .backend_type = gpu.default_backend });
+    const adapter = try instance.requestAdapter(Headless.adapterOptions());
     defer adapter.deinit();
     const device = try adapter.requestDevice(instance, .{ .on_error = frame_loop.FrameLoop.gpuErrorCallback, .on_error_ctx = &loop });
     defer device.deinit();
@@ -321,7 +322,7 @@ pub fn retriesOwed(comptime W: type, comptime mode: Mode) !void {
 
     // The acquire after the next tick answer times out (as it does for an occluded window or a busy GPU).
     gpu.fault.reset();
-    gpu.fault.failAfter(0);
+    gpu.fault.failNextOf(.surface_acquire);
     gate.dirty.store(true, .release);
     loop.wake();
     try std.testing.expect(waitFrames(&loop, 2, 10_000));
@@ -331,7 +332,7 @@ pub fn retriesOwed(comptime W: type, comptime mode: Mode) !void {
     // The acquire succeeds but the view of the texture cannot be created: the frame is still owed.
     _ = try settle(&loop, 10_000);
     gpu.fault.reset();
-    gpu.fault.failAfter(1);
+    gpu.fault.failNextOf(.texture_view);
     gate.dirty.store(true, .release);
     loop.wake();
     try std.testing.expect(waitFrames(&loop, 3, 10_000));
@@ -377,7 +378,7 @@ pub fn driverFaults(comptime W: type, comptime mode: Mode) !void {
     defer instance.deinit();
     const surf = try win.createSurface(instance);
     defer surf.deinit();
-    const adapter = try instance.requestAdapter(.{ .backend_type = gpu.default_backend });
+    const adapter = try instance.requestAdapter(Headless.adapterOptions());
     defer adapter.deinit();
     const device = try adapter.requestDevice(instance, .{ .on_error = frame_loop.FrameLoop.gpuErrorCallback, .on_error_ctx = &loop });
     defer device.deinit();
@@ -407,7 +408,8 @@ pub fn driverFaults(comptime W: type, comptime mode: Mode) !void {
         try std.testing.expectEqual(@as(usize, @intFromBool(how == .surface_lost)), seen.lost);
     }
 
-    // The present is rejected as out of date: that frame is gone, and the next one is acquired after a reconfigure.
+    // Vulkan rejects the present as out of date: that frame is gone, and the next one is acquired after a reconfigure. DXGI
+    // never says out of date: on D3D12 the fault is a device removed once the present is made, which loses the device.
     _ = try settle(&loop, 10_000);
     gpu.fault.reset();
     gpu.fault.failDriver(.present, 0);
@@ -415,6 +417,7 @@ pub fn driverFaults(comptime W: type, comptime mode: Mode) !void {
     loop.wake();
     try std.testing.expect(waitFrames(&loop, 4, 10_000));
     try std.testing.expect(gpu.fault.driverInjected());
+    if (adapter.info().backend == .d3d12) return;
     gate.dirty.store(true, .release);
     loop.wake();
     try std.testing.expect(waitFrames(&loop, 5, 10_000));
@@ -450,7 +453,7 @@ pub fn invalidates(comptime W: type, comptime mode: Mode) !void {
     defer instance.deinit();
     const surf = try win.createSurface(instance);
     defer surf.deinit();
-    const adapter = try instance.requestAdapter(.{ .backend_type = gpu.default_backend });
+    const adapter = try instance.requestAdapter(Headless.adapterOptions());
     defer adapter.deinit();
     const device = try adapter.requestDevice(instance, .{ .on_error = frame_loop.FrameLoop.gpuErrorCallback, .on_error_ctx = &loop });
     defer device.deinit();
@@ -466,19 +469,26 @@ pub fn invalidates(comptime W: type, comptime mode: Mode) !void {
     // answer holds the loop still.
     try std.testing.expect(waitFrames(&loop, 1, 10_000));
     const frames = try settle(&loop, 10_000);
-    const forced = gate.forced.load(.acquire);
+    var forced: u64 = gate.forced.load(.acquire);
+    // The owed frame's tick is forced once per acquire: an acquire the presentation engine lets time out (a compositor slower
+    // than the bound, as a locked session's is) is retried with another forced tick, and still yields one frame.
+    defer gpu.fault.reset();
+    gpu.fault.reset();
 
     loop.invalidate();
     try std.testing.expect(waitFrames(&loop, frames + 1, 10_000));
     try std.testing.expectEqual(frames + 1, try settle(&loop, 10_000));
-    try std.testing.expectEqual(forced + 1, gate.forced.load(.acquire));
+    forced += gpu.fault.createdOf(.surface_acquire);
+    try std.testing.expectEqual(forced, @as(u64, gate.forced.load(.acquire)));
 
     // And again from another thread: the loop sleeps in a 60 s idle wait, so only the invalidate can have woken it.
+    gpu.fault.reset();
     const t = try std.Thread.spawn(.{}, frame_loop.FrameLoop.invalidate, .{&loop});
     t.join();
     try std.testing.expect(waitFrames(&loop, frames + 2, 10_000));
     try std.testing.expectEqual(frames + 2, try settle(&loop, 10_000));
-    try std.testing.expectEqual(forced + 2, gate.forced.load(.acquire));
+    try std.testing.expect(gpu.fault.createdOf(.surface_acquire) >= 1);
+    try std.testing.expectEqual(forced + gpu.fault.createdOf(.surface_acquire), @as(u64, gate.forced.load(.acquire)));
 }
 
 /// A tick and a frame that fail when told to, and a command handler that counts.
@@ -553,7 +563,7 @@ pub fn commandsAndErrors(comptime W: type, comptime mode: Mode) !void {
     defer instance.deinit();
     const surf = try win.createSurface(instance);
     defer surf.deinit();
-    const adapter = try instance.requestAdapter(.{ .backend_type = gpu.default_backend });
+    const adapter = try instance.requestAdapter(Headless.adapterOptions());
     defer adapter.deinit();
     const device = try adapter.requestDevice(instance, .{ .on_error = frame_loop.FrameLoop.gpuErrorCallback, .on_error_ctx = &loop });
     defer device.deinit();
@@ -618,7 +628,7 @@ pub fn unconfigurable(comptime W: type, comptime mode: Mode) !void {
     defer instance.deinit();
     const surf = try win.createSurface(instance);
     defer surf.deinit();
-    const adapter = try instance.requestAdapter(.{ .backend_type = gpu.default_backend });
+    const adapter = try instance.requestAdapter(Headless.adapterOptions());
     defer adapter.deinit();
     const device = try adapter.requestDevice(instance, .{ .on_error = frame_loop.FrameLoop.gpuErrorCallback, .on_error_ctx = &loop });
     defer device.deinit();
@@ -724,7 +734,7 @@ pub fn callerThread(comptime W: type) !void {
     defer instance.deinit();
     const surf = try win.createSurface(instance);
     defer surf.deinit();
-    const adapter = try instance.requestAdapter(.{ .backend_type = gpu.default_backend });
+    const adapter = try instance.requestAdapter(Headless.adapterOptions());
     defer adapter.deinit();
     const device = try adapter.requestDevice(instance, .{ .on_error = frame_loop.FrameLoop.gpuErrorCallback, .on_error_ctx = &loop });
     defer device.deinit();
@@ -788,7 +798,7 @@ fn Env(comptime W: type) type {
             errdefer self.instance.deinit();
             self.surf = try self.win.createSurface(self.instance);
             errdefer self.surf.deinit();
-            self.adapter = try self.instance.requestAdapter(.{ .backend_type = gpu.default_backend });
+            self.adapter = try self.instance.requestAdapter(Headless.adapterOptions());
             errdefer self.adapter.deinit();
             self.device = try self.adapter.requestDevice(self.instance, .{ .on_error = frame_loop.FrameLoop.gpuErrorCallback, .on_error_ctx = &self.loop });
             errdefer self.device.deinit();

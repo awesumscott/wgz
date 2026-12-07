@@ -1,6 +1,7 @@
 //! Windows-only tests: a hidden parent window with a child surface, no user interaction.
 const std = @import("std");
 const gpu = @import("gpu.zig");
+const Headless = @import("headless.zig");
 const win32 = @import("surface_win32.zig");
 const input = @import("wgz_input");
 const sync = @import("wgz_input").sync;
@@ -155,7 +156,7 @@ test "hidden parent + child: window metrics and surface configure/acquire/presen
     defer instance.deinit();
     const surf = try child.createSurface(instance);
     defer surf.deinit();
-    const adapter = try instance.requestAdapter(.{ .backend_type = gpu.default_backend });
+    const adapter = try instance.requestAdapter(Headless.adapterOptions());
     defer adapter.deinit();
     const device = try adapter.requestDevice(instance, .{});
     defer device.deinit();

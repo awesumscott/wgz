@@ -83,7 +83,7 @@ test "acid: r8_storage writes its texture with a compute shader on a device with
     const instance: gpu.Instance = .{ .handle = (try wgz_port.testing.fakeInstance()).? };
     gpu.fault.made(); // `Headless.deinit` drops it like an instance of its own
     var h: Headless = undefined;
-    try h.init(.{ .instance = instance, .software = false, .required_features = &.{.texture_formats_tier1} });
+    try h.init(.{ .instance = instance, .backend = .vulkan, .software = false, .required_features = &.{.texture_formats_tier1} });
     defer h.deinit();
     const scene: acid.Scene = .{ .name = "tier1", .tiles = &.{sceneTile("r8_storage")} };
     var got: [acid.max_image_bytes]u8 = undefined;
@@ -95,9 +95,34 @@ test "acid scenes match the references on this target" {
     try runTarget(.{ .optional_features = &acid.optional_features });
 }
 
-test "acid scenes match the references on Vulkan (Windows only; wgpu-native's default there is D3D12)" {
-    if (builtin.target.os.tag != .windows) return error.SkipZigTest;
+test "acid scenes match the references on Vulkan (wgpu-native on Windows, whose default there is D3D12; each port leg has its own adapter)" {
+    if (builtin.target.os.tag != .windows or gpu.impl == .port) return error.SkipZigTest;
     try runTarget(.{ .backend = .vulkan, .optional_features = &acid.optional_features });
+}
+
+test "differential: every acid scene renders the same through Vulkan and through D3D12 on the GPU, at each tile's tolerance" {
+    if (!Headless.differentialRun()) return error.SkipZigTest;
+    var vk: Headless = undefined;
+    try vk.init(.{ .backend = .vulkan, .software = false, .optional_features = &acid.optional_features });
+    defer vk.deinit();
+    var dx: Headless = undefined;
+    try dx.init(.{ .backend = .d3d12, .software = false, .optional_features = &acid.optional_features });
+    defer dx.deinit();
+    var via_vk: [acid.max_image_bytes]u8 = undefined;
+    var via_dx: [acid.max_image_bytes]u8 = undefined;
+    var failures: usize = 0;
+    for (&acid.scenes) |*scene| {
+        try native.readScene(&vk, scene, &via_vk);
+        try native.readScene(&dx, scene, &via_dx);
+        for (0..scene.tiles.len) |i| {
+            var line: [256]u8 = undefined;
+            const rep = acid.reportTile(&line, scene, i, &via_dx, &via_vk);
+            if (!rep.ok) std.debug.print("{s}: D3D12 against Vulkan on {s}\n", .{ rep.text, dx.info.name() });
+            failures += @intFromBool(!rep.ok);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), vk.error_count + dx.error_count);
+    try std.testing.expectEqual(@as(usize, 0), failures);
 }
 
 test "acid: the native scene draws the same pixels with its features and without, on one device" {

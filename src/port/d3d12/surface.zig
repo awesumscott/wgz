@@ -278,12 +278,17 @@ pub fn acquire(dev: *Device, sc: *const Swapchain, timeout_ns: u64, _: hal.Semap
 }
 
 /// Presents the current back buffer of `sc` (`index`, which is in `PRESENT` by now) as its mode says. An occluded window is a
-/// success. The fault hook makes the present, then answers a removed device.
-pub fn present(_: *Device, sc: *const Swapchain, _: u32) surface.Verdict {
+/// success. The fault hook makes the present and waits for the queue to idle before it answers a removed device: the core then
+/// takes the GPU for dead and frees what the work used, which on a device only the hook removed must be finished (the debug layer
+/// ends the process over an object released in flight). The caller holds the queue, as `waitQueue` needs.
+pub fn present(dev: *Device, sc: *const Swapchain, _: u32) surface.Verdict {
     const s = sc.surface;
     const args = sc.mode.presentArgs();
     var r = d3d.invoke(s.chain.?, "Present", .{ args[0], args[1] });
-    if (fault.driverHit(.present) != null) r = d3d.DXGI_ERROR_DEVICE_REMOVED;
+    if (fault.driverHit(.present) != null) {
+        dev.waitQueue() catch {};
+        r = d3d.DXGI_ERROR_DEVICE_REMOVED;
+    }
     d3d.check(r) catch |e| return switch (e) {
         error.DeviceLost => .device_lost,
         error.OutOfDeviceMemory => .out_of_memory,

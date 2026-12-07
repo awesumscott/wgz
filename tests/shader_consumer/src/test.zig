@@ -29,7 +29,8 @@ test "-Dgpu-backends given to this build reaches wgz, and a port build carries t
     }
     try std.testing.expectEqual(hasBackend(.vulkan), spirv);
     try std.testing.expectEqual(hasBackend(.d3d12), dxil);
-    try std.testing.expectEqual(wgz.gpu.backends[0], wgz.gpu.default_backend);
+    // The port names no backend by default: it chooses per machine among those compiled in.
+    try std.testing.expectEqual(wgz.gpu.BackendType.default, wgz.gpu.default_backend);
     if (dxil) {
         // `hello` has one entry point: one signed container, which reads no system constants
         try std.testing.expectEqual(@as(usize, 1), shaders.hello.dxil.len);

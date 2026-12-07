@@ -11,6 +11,7 @@ const shader = @import("../shader.zig");
 const d3d_instance = @import("instance.zig");
 const d3d_surface = @import("surface.zig");
 const d3d_format = @import("format.zig");
+const d3d_buffer = @import("buffer.zig");
 const surface = @import("../surface.zig");
 
 const dc = d3d.c;
@@ -33,6 +34,10 @@ pub const Description = struct {
     software: bool = false,
     /// Bytes of video memory not shared with the CPU.
     dedicated_video_memory: u64 = 0,
+    /// Bytes of system memory the adapter may use (`DXGI_ADAPTER_DESC1.SharedSystemMemory`).
+    shared_system_memory: u64 = 8 << 30,
+    /// The address bits one resource may span (`MaxGPUVirtualAddressBitsPerResource`), which bound a buffer.
+    va_bits_per_resource: u32 = 40,
     /// The user-mode driver's version (`CheckInterfaceSupport`), as text; empty when the adapter does not say.
     driver_buf: [32]u8 = @splat(0),
     driver_len: usize = 0,
@@ -83,6 +88,7 @@ pub fn describe(entry: *const d3d.Entry, a: *dc.IDXGIAdapter1) d3d.Error!Descrip
         .luid = raw.AdapterLuid,
         .software = raw.Flags & dc.DXGI_ADAPTER_FLAG_SOFTWARE != 0,
         .dedicated_video_memory = raw.DedicatedVideoMemory,
+        .shared_system_memory = raw.SharedSystemMemory,
         .device = false,
         .feature_level = 0,
         .shader_model = 0,
@@ -146,6 +152,9 @@ fn readDevice(d: *Description, device: *dc.ID3D12Device) void {
     }
     var arch: dc.D3D12_FEATURE_DATA_ARCHITECTURE1 = .{};
     if (feature(device, dc.D3D12_FEATURE_ARCHITECTURE1, &arch)) d.uma = arch.UMA != 0;
+    // 31 bits is the least D3D12 gives a resource, at feature level 11_0.
+    var va: dc.D3D12_FEATURE_DATA_GPU_VIRTUAL_ADDRESS_SUPPORT = .{};
+    d.va_bits_per_resource = if (feature(device, dc.D3D12_FEATURE_GPU_VIRTUAL_ADDRESS_SUPPORT, &va)) va.MaxGPUVirtualAddressBitsPerResource else 31;
     d.formats = d3d_format.formatsOf(FormatQuery{ .device = device });
 
     const desc: dc.D3D12_COMMAND_QUEUE_DESC = .{ .Type = dc.D3D12_COMMAND_LIST_TYPE_DIRECT };
@@ -176,11 +185,23 @@ pub fn deviceType(d: *const Description) adapter_mod.DeviceType {
     return if (d.uma) .integrated else .discrete;
 }
 
-/// The limits `d` offers: WebGPU's defaults, raised to what D3D12 fixes for every device the port accepts. The binding counts,
-/// which follow the binding tier, and the buffer sizes, which follow the memory, keep the defaults until their slices (B3, B5).
+/// The largest buffer `d` makes: a resource spans at most `va_bits_per_resource` bits of address, less the 64 KiB a heap of its
+/// own rounds up to (measured on WARP, which spans 32 bits: 4 GiB - 64 KiB is made, 4 GiB - 256 B is out of memory), and no more
+/// than the adapter's memory, dedicated and shared.
+pub fn maxBufferSize(d: *const Description) u64 {
+    const span = (@as(u64, 1) << @intCast(@min(d.va_bits_per_resource, 63))) - d3d_buffer.placement;
+    return @min(span, d.dedicated_video_memory + d.shared_system_memory);
+}
+
+/// The limits `d` offers: WebGPU's defaults, raised to what D3D12 fixes for every device the port accepts, and the buffer sizes
+/// to `maxBufferSize`. A storage binding is a raw view, whose size `arrayLength` reads as a 32-bit count of bytes, so it binds
+/// at most 4 GiB - 4 (measured: the debug layer takes raw views of up to 4 GiB - 64 KiB on the Arc and WARP). The binding
+/// counts, which follow the binding tier, keep the defaults.
 pub fn limitsFor(d: *const Description) Limits {
-    _ = d;
     var l = adapter_mod.defaultLimits();
+    const buffer = maxBufferSize(d);
+    adapter_mod.setLimit(&l, "maxBufferSize", buffer);
+    adapter_mod.setLimit(&l, "maxStorageBufferBindingSize", @min(buffer, (4 << 30) - 4));
     const set = adapter_mod.setLimit;
     set(&l, "maxTextureDimension1D", dc.D3D12_REQ_TEXTURE1D_U_DIMENSION);
     set(&l, "maxTextureDimension2D", dc.D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION);
@@ -326,6 +347,26 @@ test "the limits are WebGPU's defaults raised to D3D12's fixed ones, and clear e
     try t.expectEqual(@as(u32, 1024), l.maxComputeInvocationsPerWorkgroup);
     try t.expectEqual(@as(u32, 64), l.maxComputeWorkgroupSizeZ);
     try t.expectEqual(adapter_mod.defaultLimits().maxStorageBuffersPerShaderStage, l.maxStorageBuffersPerShaderStage);
+}
+
+test "the buffer limits follow the address bits a resource may span and the adapter's memory" {
+    // WARP spans 32 bits: 4 GiB less the 64 KiB a heap of its own rounds up to; views bind it all.
+    var d = named("Microsoft Basic Render Driver");
+    d.va_bits_per_resource = 32;
+    d.shared_system_memory = 16 << 30;
+    var l = limitsFor(&d);
+    try t.expectEqual(@as(u64, (4 << 30) - 65536), l.maxBufferSize);
+    try t.expectEqual(@as(u64, (4 << 30) - 65536), l.maxStorageBufferBindingSize);
+    // The Arc spans 44 bits, so the adapter's memory bounds a buffer, and a raw view's 32-bit byte size a binding.
+    d.va_bits_per_resource = 44;
+    d.dedicated_video_memory = 128 << 20;
+    l = limitsFor(&d);
+    try t.expectEqual(@as(u64, (16 << 30) + (128 << 20)), l.maxBufferSize);
+    try t.expectEqual(@as(u64, (4 << 30) - 4), l.maxStorageBufferBindingSize);
+    try t.expectEqual(@as(u64, 65536), l.maxUniformBufferBindingSize);
+    // An adapter with less memory than WebGPU's default buffer is no WebGPU adapter.
+    d.shared_system_memory = 64 << 20;
+    try t.expectEqualStrings("maxBufferSize", adapter_mod.shortfall(&limitsFor(&d)).?);
 }
 
 test "a candidate and an identity carry the name, the type, the ids and the driver version" {

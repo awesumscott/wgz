@@ -14,11 +14,60 @@ comptime {
 /// Whether a test asks for the software adapter by default: on desktop Linux (lavapipe), not on Android, which has none.
 pub const software_default = builtin.target.os.tag == .linux and !builtin.target.abi.isAndroid();
 
+/// The adapter a run asks for where its caller names none.
+pub const Choice = struct {
+    backend: gpu.BackendType = gpu.default_backend,
+    software: bool = software_default,
+    /// The run is the differential leg: the tests that compare two backends run, and only they (`differentialRun`).
+    differential: bool = false,
+};
+
+/// The `Choice` that `WGZ_TEST_ADAPTER`'s value names: a leg of `test-windows` (`vulkan`; `d3d12`; `warp`, D3D12's software
+/// adapter; `differential`, which compares Vulkan and D3D12 on the GPU and takes the default otherwise). Unset or empty is the
+/// default; anything else is null.
+pub fn parseChoice(value: ?[]const u8) ?Choice {
+    const v = value orelse return .{};
+    if (v.len == 0) return .{};
+    if (std.mem.eql(u8, v, "vulkan")) return .{ .backend = .vulkan, .software = false };
+    if (std.mem.eql(u8, v, "d3d12")) return .{ .backend = .d3d12, .software = false };
+    if (std.mem.eql(u8, v, "warp")) return .{ .backend = .d3d12, .software = true };
+    if (std.mem.eql(u8, v, "differential")) return .{ .differential = true };
+    return null;
+}
+
+test "parseChoice names the test-windows legs and refuses anything else" {
+    try std.testing.expectEqual(Choice{}, parseChoice(null).?);
+    try std.testing.expectEqual(Choice{}, parseChoice("").?);
+    try std.testing.expectEqual(Choice{ .backend = .vulkan, .software = false }, parseChoice("vulkan").?);
+    try std.testing.expectEqual(Choice{ .backend = .d3d12, .software = false }, parseChoice("d3d12").?);
+    try std.testing.expectEqual(Choice{ .backend = .d3d12, .software = true }, parseChoice("warp").?);
+    try std.testing.expect(parseChoice("differential").?.differential);
+    try std.testing.expectEqual(@as(?Choice, null), parseChoice("lavapipe"));
+}
+
+/// The adapter this run asks for where its caller names none: `parseChoice` of `WGZ_TEST_ADAPTER`, which `test-windows` sets per
+/// leg. A value it does not name panics, so a mistyped leg cannot run on the default adapter unnoticed.
+pub fn choice() Choice {
+    const value: ?[]const u8 = if (std.c.getenv("WGZ_TEST_ADAPTER")) |p| std.mem.span(p) else null;
+    return parseChoice(value) orelse std.debug.panic("WGZ_TEST_ADAPTER={s} is not vulkan, d3d12, warp or differential", .{value.?});
+}
+
+/// Whether this run is the differential leg (`Choice.differential`).
+pub fn differentialRun() bool {
+    return choice().differential;
+}
+
+/// `requestAdapter`'s options for this run's adapter (`choice`).
+pub fn adapterOptions() gpu.RequestAdapterOptions {
+    const ch = choice();
+    return .{ .backend_type = ch.backend, .force_fallback_adapter = ch.software };
+}
+
 /// Options for `Headless.init`.
 pub const Options = struct {
-    /// Request the CPU fallback adapter (lavapipe on Linux). Null is `software_default`.
+    /// Request the CPU fallback adapter (lavapipe on Linux, WARP on Windows). Null is this run's `choice`.
     software: ?bool = null,
-    /// Backend to request. Null picks Vulkan on the port, otherwise per OS: D3D12 on Windows, whatever the adapter offers elsewhere.
+    /// Backend to request. Null is this run's `choice`: `gpu.default_backend` unless `WGZ_TEST_ADAPTER` names a leg.
     backend: ?gpu.BackendType = null,
     required_features: []const gpu.Feature = &.{},
     /// Features to request only if the adapter has them (query with `has`).
@@ -55,8 +104,9 @@ const Headless = @This();
 
 /// Initializes in place (the error callback holds a pointer to `self`, so it must not move).
 pub fn init(self: *Headless, opts: Options) InitError!void {
-    const software = opts.software orelse software_default;
-    const backend = opts.backend orelse gpu.default_backend;
+    const run = choice();
+    const software = opts.software orelse run.software;
+    const backend = opts.backend orelse run.backend;
     self.error_count = 0;
     self.last_error_len = 0;
     self.last_error_type = .none;

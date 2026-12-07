@@ -41,7 +41,7 @@ test "on_lost: releasing a device reports it destroyed once on the port, and not
     var rec: LostRecord = .{};
     const inst = try gpu.Instance.init();
     defer inst.deinit();
-    const adapter = try inst.requestAdapter(.{ .force_fallback_adapter = Headless.software_default, .backend_type = gpu.default_backend });
+    const adapter = try inst.requestAdapter(Headless.adapterOptions());
     defer adapter.deinit();
     const device = try adapter.requestDevice(inst, .{ .on_lost = LostRecord.on, .on_lost_ctx = &rec });
     _ = device.poll(true);
@@ -198,8 +198,8 @@ test "compute: storage buffer round trip" {
     try computeRoundTrip(.{});
 }
 
-test "compute: storage buffer round trip on Vulkan (Windows only; wgpu-native's default there is D3D12)" {
-    if (@import("builtin").target.os.tag != .windows) return error.SkipZigTest;
+test "compute: storage buffer round trip on Vulkan (wgpu-native on Windows, whose default there is D3D12; each port leg has its own adapter)" {
+    if (@import("builtin").target.os.tag != .windows or gpu.impl == .port) return error.SkipZigTest;
     try computeRoundTrip(.{ .backend = .vulkan });
 }
 
@@ -677,18 +677,22 @@ test "createShaderModule refuses unavailable code and a requirement the device l
 /// The features the port must report on the devices wgz is tested on (docs/design/native-features.md, "Presence table"):
 /// lavapipe on Linux and the Intel Arc 140T on Windows, measured. A slice that lands a feature adds it to the rows of the
 /// devices that have it, so a test that skips itself for want of the feature fails there instead.
-const presence = [_]struct { name: []const u8, features: []const gpu.Feature }{
-    .{ .name = "llvmpipe", .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage } },
-    .{ .name = "Arc(TM) 140T", .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .texture_formats_tier1, .texture_formats_tier2, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage } },
+/// The features the port reports per device and backend (`docs/design/native-features.md`, the presence table). D3D12 reports a
+/// feature once its D10 lowering lands (`docs/design/d3d12-backend.md`, "Native features on D3D12").
+const presence = [_]struct { name: []const u8, backend: gpu.BackendType, features: []const gpu.Feature }{
+    .{ .name = "llvmpipe", .backend = .vulkan, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage } },
+    .{ .name = "Arc(TM) 140T", .backend = .vulkan, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .texture_formats_tier1, .texture_formats_tier2, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage } },
+    .{ .name = "Arc(TM) 140T", .backend = .d3d12, .features = &.{ .timestamp_query, .depth32_float_stencil8 } },
+    .{ .name = "Microsoft Basic Render Driver", .backend = .d3d12, .features = &.{ .timestamp_query, .depth32_float_stencil8 } },
 };
 
-test "the port reports the presence table's features on lavapipe and the Arc" {
+test "the port reports the presence table's features on lavapipe, the Arc and WARP" {
     if (gpu.impl != .port) return error.SkipZigTest;
     var h: Headless = undefined;
     try startHeadless(&h, .{});
     defer h.deinit();
     const row = for (presence) |r| {
-        if (std.mem.indexOf(u8, h.info.name(), r.name) != null) break r;
+        if (r.backend == h.info.backend and std.mem.indexOf(u8, h.info.name(), r.name) != null) break r;
     } else return error.SkipZigTest;
     const have = h.adapter.features();
     // The Arc is also the a2-api35 emulator's GPU (gfxstream), where the port leaves inside-pass timestamps out by design
