@@ -110,6 +110,7 @@ fn draw(time_ms: f64) void {
         .text => |cp| std.log.info("text U+{X:0>4}", .{cp}),
         .preedit => |p| if (p.cursor) |c| std.log.info("preedit \"{s}\" {d}-{d}", .{ p.text(), c.start, c.end }) else std.log.info("preedit \"{s}\"", .{p.text()}),
         .focus => |f| std.log.info("focus {s}", .{if (f) "gained" else "lost"}),
+        .close_request => {}, // the web delivers none: the browser tab owns closing
         .pointer => |p| {
             if (p.phase == .wheel) {
                 std.log.info("wheel ({d:.1}, {d:.1}) dx={d:.2} dy={d:.2}", .{ p.x, p.y, p.wheel_x, p.wheel_y });

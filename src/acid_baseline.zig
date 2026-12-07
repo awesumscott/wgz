@@ -4,6 +4,11 @@
 const std = @import("std");
 const wgz = @import("wgz");
 
+comptime {
+    // The references are wgpu-native's; build.zig gives this tool its own wgpu-native module whatever `-Dgpu-impl` says.
+    if (wgz.gpu.impl != .wgpu_native) @compileError("acid-baseline writes references from wgpu-native only");
+}
+
 /// Entry point.
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());

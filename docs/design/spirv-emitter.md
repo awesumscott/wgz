@@ -21,7 +21,7 @@ The back half of the port's build-time shader path (`zig-webgpu-port.md`, "Shade
 - `spec.zig`: the subset of the SPIR-V grammar the emitter uses, written by hand: `Op`, `Capability`, `AddressingModel`, `MemoryModel`, `StorageClass`, `Decoration`, `BuiltIn`, `ExecutionModel`, `ExecutionMode`, `Dim`, `ImageFormat`, `ImageOperands` and the `GLSL.std.450` instruction numbers. Field names are the grammar's own spelling (an `Op` without its `Op` prefix; `Dim.@"2D"`; a name with aliases takes the primary one, `DemoteToHelperInvocation`). A test checks every name and value against SPIRV-Headers' `spirv.core.grammar.json` and `extinst.glsl.std.450.grammar.json`, read as data from the `spirv_grammar` module that wgz's own build generates from the lazy `spirv_headers` dependency (the commit SPIRV-Tools' pinned tag names, see slice 1's notes). Consumer builds never fetch SPIRV-Headers.
 - `builder.zig`: sections, ids and instruction encoding.
 - `emit.zig`: the IR walk.
-- `reflect.zig`: reflection from the IR (below), as host data; `tools/wgsl_compile.zig` writes it as Zig source.
+- `reflect.zig`: reflection from the IR (below), as host data; `src/build/wgsl_compile.zig` writes it as Zig source.
 - `reader.zig`: an instruction iterator over words, used by the unit tests to assert facts about the output.
 - `dis.zig`, `golden.zig`: a disassembler for the subset (opcode and enumerant names, `%N` ids) and the golden dumps built on it, `spirv/golden/*.spvasm` (one per lowering case, `lower_<name>`, `shaders.spvasm` with a named section per shader of wgz's set, one per wasm-only shader file, and `samples.spvasm`). `zig build spirv-golden` is their only writer. They stayed on `dis.zig` when spirv-dis arrived (slice 1's notes).
 
@@ -320,7 +320,7 @@ pub fn shaderModule(b: *std.Build, dep_name: []const u8, args: anytype, set: Sha
   - in `wgsl` format, also `shaders.zig`: `pub const <name>: abi.ShaderCode = .{ .wgsl = @embedFile("<name>.wgsl") };` per shader.
 
   A `wgsl` build therefore never builds the front end.
-- Compile (`spirv` format): a host executable, ReleaseSafe, from `tools/wgsl_compile.zig` (grown from `wgsl_check.zig`; imports `wgsl`). Run with `--dump <dir> --out <dir> [--no-debug-names]`.
+- Compile (`spirv` format): a host executable, ReleaseSafe, from `src/build/wgsl_compile.zig` (grown from `wgsl_check.zig`; imports `wgsl`). Run with `--dump <dir> --out <dir> [--no-debug-names]`.
   - It compiles every manifest entry with `Source.path` set to the dumped file's absolute path, emits SPIR-V, and writes `shaders.zig`. That file holds each module's words as a `[_]u32{…}` literal (target endianness for free) and its reflection as `abi.WgzShaderReflection` constants, using `abi.c.WGPU…` names for the enum values.
   - On any error it renders every failing shader's diagnostics, each prefixed with `shader '<name>' of <set root>:`, and exits 1. The positions are in the dumped text, which is the composed text the browser would see.
 - The module is `b.createModule(.{ .root_source_file = <dir>/shaders.zig, .imports = &.{.{ .name = "shader_abi", .module = cfg.abi }} })`. Unreferenced declarations are never analysed, so unused shaders cost the binary nothing.
@@ -477,7 +477,7 @@ Each slice lands with its tests written first, and with `zig build test`, `test 
    - A fixture consumer package under `tests/shader_consumer/` (a `build.zig.zon` with a `.path` dependency on the checkout, a set that `@embedFile`s a file and splices a `comptimePrint` constant) built by a `zig build test` step, proving the one-call path from outside.
    - Behaviour is unchanged: every suite passes as before.
    - Depends on nothing in the emitter. Runs in parallel with 2–5.
-7. **SPIR-V format.** `reflect.zig`, the rest of `shader_abi.zig` (extern structs and their layout test), `tools/wgsl_compile.zig`, the `spirv` branch of `createShaderModule`, `-Dshader-format=spirv` and `auto` resolving to it for port builds, and `spirv-native-test` in `zig build test`.
+7. **SPIR-V format.** `reflect.zig`, the rest of `shader_abi.zig` (extern structs and their layout test), `src/build/wgsl_compile.zig`, the `spirv` branch of `createShaderModule`, `-Dshader-format=spirv` and `auto` resolving to it for port builds, and `spirv-native-test` in `zig build test`.
    - Acceptance:
      - `zig build test -Dshader-format=spirv` and `test-windows -Dshader-format=spirv` pass the whole suite, acid scenes included;
      - the reflection of every `wgz_shaders` entry matches a hand-written expectation for a uniform, read-only storage, sampled texture, sampler and storage texture case;
@@ -534,7 +534,7 @@ Vulkan slice b made the two edits `vulkan-backend.md` needed: the device feature
 
 - `reflect.zig` holds host data (`Reflection`, `EntryPoint`, `Resource`, `Io`) with enums named like the ABI's, plus the one table from WGSL texel format names to `WGPUTextureFormat_` suffixes. `shader_abi_tests.zig` (in the wgz module, which has `c`) pins that every suffix exists in the translated header and every front-end format has an entry, the extern layouts, and, in a `spirv` build, that the generated constants of every `wgz_shaders` entry equal the host reflection field by field.
 - `shader_abi` imports `c` (the abi module is given wgz's translated header) and adds `abi_version`. Unused fields are literal `0`, which for `WGPUTextureSampleType` is `BindingNotUsed`.
-- `tools/wgsl_compile.zig` takes `--dump <dir> --out <dir> --set <label> [--no-debug-names]`. `<label>` is the set file's display name, so a failure reads `shader 'x' of src/shaders.zig:` followed by the diagnostic. The generated `shaders.zig` names its private constants `"<shader>.words"`, `"<shader>.reflection"` and so on, which no shader name can collide with (names are identifiers).
+- `src/build/wgsl_compile.zig` takes `--dump <dir> --out <dir> --set <label> [--no-debug-names]`. `<label>` is the set file's display name, so a failure reads `shader 'x' of src/shaders.zig:` followed by the diagnostic. The generated `shaders.zig` names its private constants `"<shader>.words"`, `"<shader>.reflection"` and so on, which no shader name can collide with (names are identifiers).
 - `build.zig`: the compile run sits behind `shaderSetModule` (keyed by dump and debug names), so a `wgsl` build never builds the front end. The compile executable is ReleaseSafe on the host. `resolveShaderFormat`: `auto` is `spirv` for port builds, `wgsl` with the port is a configure error, `spirv` anywhere native is allowed. The dev steps that always build the port (`port-test`, `port-link`, `port-try-skipped`, coverage) pass `auto`, so `-Dshader-format=wgsl` still runs the fast loop.
 - `spirv-native-test` builds wgz for wgpu-native with `spirv` and runs the whole suite; it is part of `test`, and when the build is already that configuration it is the same run.
 - `gpu.createShaderModule` chains `WGPUShaderSourceSPIRV` and then the reflection, as the design says. wgpu-native accepts the chain (the reflection's `sType` is skipped).

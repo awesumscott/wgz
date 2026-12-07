@@ -2,6 +2,11 @@
 //! (its calls stay unresolved externs, i.e. wasm imports for the JS shim).
 const gpu = @import("wgz").gpu;
 
+comptime {
+    // The browser implements webgpu.h here, whatever `-Dgpu-impl` says.
+    if (gpu.impl != .browser) @compileError("a wasm build reports gpu.impl == .browser");
+}
+
 export fn wgz_smoke() u32 {
     const inst = gpu.Instance.init() catch return 0;
     defer inst.deinit();
