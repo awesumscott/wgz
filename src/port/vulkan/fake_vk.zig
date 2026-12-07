@@ -7,7 +7,8 @@
 //! its serial (at once unless `auto_complete` is off, which leaves the counter to the test), and destroying, freeing or resetting
 //! what an unfinished submission uses is counted as a violation. A `vkQueueSubmit` (the 1.1 path's, which signals no timeline) takes
 //! the serial after the last one submitted, and its fence signals when the counter reaches it. Each device answers as the Vulkan version of its description
-//! (`api_version`): a Vulkan 1.2 or 1.3 entry point or structure used on a device below that version is a violation too. Global
+//! (`api_version`): a Vulkan 1.2 or 1.3 entry point or structure used on a device below that version, or on one whose
+//! `vkCreateDevice` did not enable the feature it belongs to (a device on the 1.1 path enables none), is a violation too. Global
 //! state, reset by every test; tests run one at a time.
 const std = @import("std");
 const vk = @import("../vk.zig");
@@ -375,9 +376,18 @@ pub var seen: Seen = .{};
 var device_version: u32 = vk.required_version;
 var physical_versions: [8]u32 = @splat(vk.required_version);
 
+/// Whether `vkCreateDevice` made the device since the last reset. Tests of raw calls make none: theirs answers as its version alone.
+var device_made = false;
+
 /// Counts a violation unless `version` is Vulkan 1.`minor` or later: a call or structure of that version used on an older device.
 fn needs(version: u32, minor: u32, where: std.builtin.SourceLocation) void {
     if (version < vk.makeVersion(1, minor, 0)) gpu.violate(where);
+}
+
+/// Counts one violation unless the device is Vulkan 1.`minor` or later and, when `vkCreateDevice` made it, enabled the feature
+/// (`enabled`, a `seen.*_enabled`) the call or structure belongs to: a device on the 1.1 path enables none, whatever its version.
+fn needsEnabled(minor: u32, enabled: bool, where: std.builtin.SourceLocation) void {
+    if (device_version < vk.makeVersion(1, minor, 0) or (device_made and !enabled)) gpu.violate(where);
 }
 
 fn traceAttachment(comptime what: []const u8, a: Attachment) void {
@@ -468,6 +478,7 @@ pub fn reset(c: Config) void {
     seen = .{};
     gpu.reset();
     device_version = vk.required_version;
+    device_made = false;
     physical_versions = @splat(vk.required_version);
     last_serial = 0;
     fences = @splat(.{});
@@ -558,6 +569,8 @@ test "a Vulkan 1.2 or 1.3 call or structure on a 1.1 device is a violation, and 
         var v12f: vc.VkPhysicalDeviceVulkan12Features = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &v13f };
         var feats: vc.VkPhysicalDeviceFeatures2 = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &v12f };
         impl.vkGetPhysicalDeviceFeatures2(physical, &feats); // two
+        v12f.timelineSemaphore = vc.VK_TRUE;
+        v13f.synchronization2 = vc.VK_TRUE;
         const queue_info: vc.VkDeviceQueueCreateInfo = .{ .sType = vc.VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1 };
         const info: vc.VkDeviceCreateInfo = .{ .sType = vc.VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &v12f, .queueCreateInfoCount = 1, .pQueueCreateInfos = &queue_info };
         var device: vc.VkDevice = null;
@@ -573,6 +586,33 @@ test "a Vulkan 1.2 or 1.3 call or structure on a 1.1 device is a violation, and 
         impl.vkDestroyDevice(device, null);
         try std.testing.expectEqual(@as(u32, if (version == vk.required_version) 0 else 10), gpu.log.violations);
     }
+}
+
+test "a 1.2 or 1.3 call on a 1.3 device that did not enable its feature is a violation, and a binary semaphore type is none" {
+    const dev: Device = .{ .desc = .{} };
+    reset(.{ .devices = (&dev)[0..1] });
+    defer reset(.{});
+    const physical = handle(vc.VkPhysicalDevice, 0x2000);
+    var props: vc.VkPhysicalDeviceProperties2 = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
+    impl.vkGetPhysicalDeviceProperties2(physical, &props);
+    const queue_info: vc.VkDeviceQueueCreateInfo = .{ .sType = vc.VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1 };
+    const info: vc.VkDeviceCreateInfo = .{ .sType = vc.VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1, .pQueueCreateInfos = &queue_info };
+    var device: vc.VkDevice = null;
+    try std.testing.expectEqual(vc.VK_SUCCESS, impl.vkCreateDevice(physical, &info, null, &device));
+    var binary_type: vc.VkSemaphoreTypeCreateInfo = .{ .sType = vc.VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, .semaphoreType = vc.VK_SEMAPHORE_TYPE_BINARY };
+    var binary: vc.VkSemaphore = null;
+    _ = impl.vkCreateSemaphore(device, &.{ .sType = vc.VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &binary_type }, null, &binary);
+    try std.testing.expectEqual(@as(u32, 0), gpu.log.violations);
+    var timeline_type: vc.VkSemaphoreTypeCreateInfo = .{ .sType = vc.VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, .semaphoreType = vc.VK_SEMAPHORE_TYPE_TIMELINE };
+    var timeline: vc.VkSemaphore = null;
+    _ = impl.vkCreateSemaphore(device, &.{ .sType = vc.VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &timeline_type }, null, &timeline); // one
+    var value: u64 = 0;
+    _ = impl.vkGetSemaphoreCounterValue(device, timeline, &value); // one
+    _ = impl.vkQueueSubmit2(null, 0, &.{}, null); // one
+    try std.testing.expectEqual(@as(u32, 3), gpu.log.violations);
+    impl.vkDestroySemaphore(device, timeline, null);
+    impl.vkDestroySemaphore(device, binary, null);
+    impl.vkDestroyDevice(device, null);
 }
 
 test "a fence signals when the GPU reaches its submission, and one reset or destroyed while that runs is a violation" {
@@ -956,6 +996,7 @@ const impl = struct {
     pub fn vkCreateDevice(physical: vc.VkPhysicalDevice, info: [*c]const vc.VkDeviceCreateInfo, _: [*c]const vc.VkAllocationCallbacks, out: [*c]vc.VkDevice) callconv(.c) vc.VkResult {
         if (config.create_device != vc.VK_SUCCESS) return config.create_device;
         device_version = physical_versions[deviceIndex(physical)];
+        device_made = true;
         seen.device_extension_count = info.*.enabledExtensionCount;
         seen.device_queue_family = info.*.pQueueCreateInfos[0].queueFamilyIndex;
         // What this device enables of Vulkan 1.2 and 1.3: nothing unless its chain says so.
@@ -1003,7 +1044,9 @@ const impl = struct {
         const type_info: [*c]const vc.VkSemaphoreTypeCreateInfo = @ptrCast(@alignCast(info.*.pNext));
         const timeline = type_info != null and type_info.*.sType == vc.VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO and
             type_info.*.semaphoreType == vc.VK_SEMAPHORE_TYPE_TIMELINE and type_info.*.initialValue == 0;
-        if (type_info != null and type_info.*.sType == vc.VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO) needs(device_version, 2, @src());
+        if (type_info != null and type_info.*.sType == vc.VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO) {
+            needsEnabled(2, type_info.*.semaphoreType != vc.VK_SEMAPHORE_TYPE_TIMELINE or seen.timeline_semaphore_enabled, @src());
+        }
         if (timeline) seen.timeline_semaphore_created = true;
         if (!timeline) {
             const n = seen.binary_semaphores;
@@ -1029,7 +1072,7 @@ const impl = struct {
     }
 
     pub fn vkGetSemaphoreCounterValue(_: vc.VkDevice, _: vc.VkSemaphore, out: [*c]u64) callconv(.c) vc.VkResult {
-        needs(device_version, 2, @src());
+        needsEnabled(2, seen.timeline_semaphore_enabled, @src());
         seen.timeline_calls += 1;
         if (config.on_counter) |f| f();
         if (config.counter_result == vc.VK_ERROR_DEVICE_LOST) gpu.dead = true;
@@ -1039,7 +1082,7 @@ const impl = struct {
     }
 
     pub fn vkWaitSemaphores(_: vc.VkDevice, info: [*c]const vc.VkSemaphoreWaitInfo, timeout: u64) callconv(.c) vc.VkResult {
-        needs(device_version, 2, @src());
+        needsEnabled(2, seen.timeline_semaphore_enabled, @src());
         seen.timeline_calls += 1;
         if (config.on_wait) |f| f();
         seen.wait_calls += 1;
@@ -1261,7 +1304,7 @@ const impl = struct {
     }
 
     pub fn vkCmdPipelineBarrier2(cmd: vc.VkCommandBuffer, info: [*c]const vc.VkDependencyInfo) callconv(.c) void {
-        needs(device_version, 3, @src());
+        needsEnabled(3, seen.synchronization2_enabled, @src());
         seen.sync2_calls += 1;
         recordBarrier(cmd, info);
     }
@@ -1447,7 +1490,7 @@ const impl = struct {
     }
 
     pub fn vkCmdBeginRendering(cmd: vc.VkCommandBuffer, info: [*c]const vc.VkRenderingInfo) callconv(.c) void {
-        needs(device_version, 3, @src());
+        needsEnabled(3, seen.dynamic_rendering_enabled, @src());
         const slot = &cmds[cmdIndex(cmd)];
         if (slot.state != .recording or slot.rendering) gpu.violate(@src());
         slot.rendering = true;
@@ -1492,7 +1535,7 @@ const impl = struct {
     }
 
     pub fn vkCmdEndRendering(cmd: vc.VkCommandBuffer) callconv(.c) void {
-        needs(device_version, 3, @src());
+        needsEnabled(3, seen.dynamic_rendering_enabled, @src());
         endPass(cmd);
     }
 
@@ -1644,7 +1687,7 @@ const impl = struct {
     }
 
     pub fn vkQueueSubmit2(_: vc.VkQueue, count: u32, submits: [*c]const vc.VkSubmitInfo2, _: vc.VkFence) callconv(.c) vc.VkResult {
-        needs(device_version, 3, @src());
+        needsEnabled(3, seen.synchronization2_enabled, @src());
         seen.sync2_calls += 1;
         if (failNow()) return config.fail_result;
         for (submits[0..count]) |sub| {
@@ -2025,7 +2068,7 @@ const impl = struct {
         var node: ?*const vc.VkBaseInStructure = @ptrCast(@alignCast(info.pNext));
         while (node) |n| : (node = n.pNext) {
             if (n.sType == vc.VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO) {
-                needs(device_version, 3, @src());
+                needsEnabled(3, seen.dynamic_rendering_enabled, @src());
                 rendering = @ptrCast(@alignCast(n));
             }
         }
@@ -2244,7 +2287,7 @@ const impl = struct {
     }
 
     pub fn vkCmdWriteTimestamp2(cmd: vc.VkCommandBuffer, stage: vc.VkPipelineStageFlags2, pool: vc.VkQueryPool, query: u32) callconv(.c) void {
-        needs(device_version, 3, @src());
+        needsEnabled(3, seen.synchronization2_enabled, @src());
         seen.sync2_calls += 1;
         writeTimestamp(cmd, stage, pool, query);
     }

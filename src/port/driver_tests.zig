@@ -408,6 +408,26 @@ test "a Vulkan 1.1 device is read without a 1.2 or 1.3 call and accepted, and it
     try t.expect(!read.features.uniform_buffer_standard_layout);
 }
 
+test "a 1.2 or 1.3 call on a 1.3 device that took the 1.1 path is a violation, as it enabled none of their features" {
+    for (queue_paths) |fallback| {
+        usePath(fallback);
+        defer usePath(null);
+        fake.reset(.{ .devices = &.{fakeDevice("gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)} });
+        var s: Stack = undefined;
+        try s.init(null);
+        const dev = &s.device.hal.vulkan;
+        const before = gpu.log.violations;
+        _ = dev.fns.vkQueueSubmit2.?(dev.queue, 0, &.{}, null); // synchronization2
+        var value: u64 = 0;
+        _ = dev.fns.vkGetSemaphoreCounterValue.?(dev.handle, dev.timeline, &value); // timelineSemaphore
+        try t.expectEqual(@as(u32, if (fallback) 2 else 0), gpu.log.violations - before);
+        gpu.log.violations = before;
+        object.release(s.device);
+        object.release(s.adapter);
+        s.inst.releasePublic();
+    }
+}
+
 test "a module's 1.1 words are what a device on the 1.1 path makes, which enables no demote; its words are what a 1.3 device makes" {
     const abi = @import("shader_abi");
     const ct = @import("compute_tests.zig");
