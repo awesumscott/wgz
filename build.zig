@@ -2,12 +2,16 @@
 //! root package it also offers `test` (host), `test-windows` (cross-compiled, run through WSL
 //! interop) and `wasm` (compile check) steps; dependents never trigger those targets' downloads.
 //!
-//! The wgpu-native release is fetched per target through lazy `build.zig.zon` dependencies:
-//! native targets link its static library. wasm32 takes `webgpu.h` from the webgpu-headers source
-//! package (calls become extern imports for the JS shim). The C headers are translated by the `translate_c` package.
+//! Native targets implement webgpu.h with the Zig port under `src/port/` (Vulkan, loaded at runtime; D3D12 is being built,
+//! `docs/design/d3d12-backend.md`) or with the pinned wgpu-native release, whose static library is fetched per target through lazy
+//! `build.zig.zon` dependencies only when a build picks it. The port and wasm32 take their headers from source packages (wasm32's
+//! calls become extern imports for the JS shim). The C headers are translated by the `translate_c` package.
 //!
-//! Option `-Dgpu-impl=wgpu_native|port` (default wgpu_native) picks what implements webgpu.h on native targets: wgpu-native's
-//! static library, or the Zig port under `src/port/` (see `GpuImpl`). Web builds ignore it: the browser implements it (`Impl`).
+//! Option `-Dgpu-impl=port|wgpu_native` picks what implements webgpu.h on native targets (see `GpuImpl`). Unset, each target takes
+//! its default (`GpuImpl.default`): the port on Windows and Linux, wgpu-native on Android until the port has run on devices there.
+//! wgpu-native stays opt-in as wgz's oracle (the acid references, the naga tool, `native-test`, `spirv-native-test`, the coverage
+//! legs, `test-windows` on D3D12) and for machines the port does not serve yet. Web builds ignore it: the browser implements it
+//! (`Impl`).
 //!
 //! Option `-Dport-validation=true|false` (port builds; default: on in Debug and ReleaseSafe, off otherwise) keeps or drops the port's
 //! runtime validation that wgz's own suites already prove (see `docs/design/vulkan-backend.md`, "Validation and errors").
@@ -85,6 +89,8 @@ pub fn build(b: *std.Build) !void {
     port_unit.dependOn(&run_port_unit.step);
     test_step.dependOn(port_unit);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = hostTool(b, "src/port/skips.zig", &.{}) })).step);
+    // This file's own tests (the per-target defaults).
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = hostTool(b, "build.zig", &.{}) })).step);
 
     addCoverageStep(b, .{
         .wgz = try createWgz(b, target, .debug, ndk, .wgpu_native, validation, .wgsl),
@@ -113,8 +119,8 @@ pub fn build(b: *std.Build) !void {
     run_baseline.has_side_effects = true;
     b.step("acid-baseline", "Rewrite src/acid/ref/*.png from wgpu-native on lavapipe (review by eye, then commit)").dependOn(&run_baseline.step);
 
-    // x86_64-windows-gnu test binary, run directly from WSL through Windows interop so the
-    // tests exercise D3D12 / the real GPU.
+    // x86_64-windows-gnu test binary, run directly from WSL through Windows interop so the tests exercise the real GPU: Vulkan on
+    // the port (the default), D3D12 with `-Dgpu-impl=wgpu_native`.
     const win_target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .windows, .abi = .gnu });
     {
         const wm = try createWgz(b, win_target, optimize, ndk, impl, validation, shader_choice);
@@ -264,18 +270,42 @@ pub const GpuImpl = enum {
     /// The Zig implementation under `src/port/`.
     port,
 
-    /// What an unset `-Dgpu-impl` builds for the native target `t`.
+    /// What an unset `-Dgpu-impl` builds for the native target `t`: the port on Windows and Linux (any arch), wgpu-native on
+    /// Android until the port has run there on devices (docs/design/zig-webgpu-port.md, "Becoming the default").
     pub fn default(t: std.Target) GpuImpl {
-        _ = t; // the same on every target until the port becomes the default (docs/design/zig-webgpu-port.md)
-        return .wgpu_native;
+        return if (t.abi.isAndroid()) .wgpu_native else .port;
     }
 };
+
+test "GpuImpl.default: the port on Windows and Linux (any arch), wgpu-native on Android" {
+    const cases = [_]struct { std.Target.Query, GpuImpl }{
+        .{ .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu }, .port },
+        .{ .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu }, .port },
+        .{ .{ .cpu_arch = .x86_64, .os_tag = .windows, .abi = .gnu }, .port },
+        .{ .{ .cpu_arch = .aarch64, .os_tag = .windows, .abi = .gnu }, .port },
+        .{ .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .android, .android_api_level = 26 }, .wgpu_native },
+        .{ .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .android, .android_api_level = 26 }, .wgpu_native },
+    };
+    for (cases) |c| {
+        const t = try std.zig.system.resolveTargetQuery(std.testing.io, c[0]);
+        try std.testing.expectEqual(c[1], GpuImpl.default(t));
+    }
+}
+
+test "Impl.resolve: wasm32 is the browser whatever is asked; elsewhere the choice, else the target's default" {
+    const wasm = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .wasm32, .os_tag = .freestanding });
+    try std.testing.expectEqual(Impl.browser, Impl.resolve(.wgpu_native, wasm));
+    try std.testing.expectEqual(Impl.browser, Impl.resolve(null, wasm));
+    const linux = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu });
+    try std.testing.expectEqual(Impl.port, Impl.resolve(null, linux));
+    try std.testing.expectEqual(Impl.wgpu_native, Impl.resolve(.wgpu_native, linux));
+}
 
 /// Declares and reads `-Dgpu-impl`; null when unset, which `createWgz` resolves per target (`GpuImpl.default`). A builder may
 /// declare an option once, so each package's `build` calls this once and passes the value down; dependents forward it as
 /// `.@"gpu-impl"` to every `b.dependency` that builds wgz.
 pub fn gpuImplOption(b: *std.Build) ?GpuImpl {
-    return b.option(GpuImpl, "gpu-impl", "webgpu.h implementation on native targets: wgpu_native or the Zig port (default per target, now wgpu_native)");
+    return b.option(GpuImpl, "gpu-impl", "webgpu.h implementation on native targets: the Zig port or wgpu_native (default per target: port on Windows and Linux, wgpu_native on Android)");
 }
 
 /// What the port module imports.

@@ -1,6 +1,6 @@
 # Vulkan backend
 
-The port's only backend for now (`zig-webgpu-port.md`). It implements exactly the functions in `src/port/port.zig`, for Linux, Windows and Android. Shaders arrive as SPIR-V plus reflection produced at build time (`wgsl-front-end.md`; the emitter is task 01M6SAAWM).
+The port's first backend and its default on Windows, Linux and Android (`zig-webgpu-port.md`, "Backends"); D3D12 is the second, on Windows (`d3d12-backend.md`). It implements exactly the functions in `src/port/port.zig`, for Linux, Windows and Android. Shaders arrive as SPIR-V plus reflection produced at build time (`wgsl-front-end.md`; the emitter is task 01M6SAAWM).
 
 ## Measured facts (2026-11-06)
 
@@ -382,7 +382,7 @@ Tests are written first: a slice's port-unit tests and its newly unskipped wgz t
    - Unit tests: auto-layout derivation from hand-built reflection tables; the pipeline-layout compatibility rules; descriptor pool growth and set freeing.
    - Clears:
      - `compute: storage buffer round trip`
-     - `compute: storage buffer round trip on Vulkan (Windows only; the default there is D3D12)`
+     - `compute: storage buffer round trip on Vulkan (Windows only; wgpu-native's default there is D3D12)`
      - `shader module: a descriptor takes the generated ShaderCode, with or without a label`
      - `every run line agrees across naga's WGSL, naga's reading of the emitted SPIR-V and the IR interpreter` (`spirv_exec_tests.zig`; in a port build its SPIR-V leg runs on the port and is held to the interpreter, since the lists of naga's departures do not describe a Vulkan driver)
    - Built (what later slices start from):
@@ -449,7 +449,7 @@ Tests are written first: a slice's port-unit tests and its newly unskipped wgz t
      - `compute: write an r32float storage texture`
      - `compute: write an r8unorm storage texture (needs texture-formats-tier1)` (skips itself: tier1 is never reported)
      - `acid scenes match the references on this target`
-     - `acid scenes match the references on Vulkan (Windows only; the default there is D3D12)`
+     - `acid scenes match the references on Vulkan (Windows only; wgpu-native's default there is D3D12)`
      - `acid: a creation failure at any point fails render cleanly and leaks nothing`
      - `an r32float storage texture written by the emitted SPIR-V matches the one its WGSL writes` (spirv_exec_tests; in a port build it has no WGSL leg and holds the texels to what the shader means)
    - Built (what later slices start from):

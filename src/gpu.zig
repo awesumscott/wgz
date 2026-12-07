@@ -21,7 +21,8 @@ const options = @import("wgz_options");
 
 const shader_abi = @import("shader_abi");
 
-/// What implements `webgpu.h`: on native targets the build's `-Dgpu-impl` (`wgpu_native` or `port`), on the web `browser`.
+/// What implements `webgpu.h`: on native targets the build's `-Dgpu-impl` (`port` or `wgpu_native`; unset, the port on Windows and
+/// Linux and wgpu-native on Android), on the web `browser`.
 pub const Impl = @TypeOf(options.gpu_impl);
 
 /// What implements `webgpu.h` in this build.
@@ -262,8 +263,9 @@ pub const BackendType = enum(u32) {
     opengles = c.WGPUBackendType_OpenGLES,
     _,
 };
-/// The backend a request names by default: Vulkan on the port (its only backend), D3D12 on Windows with wgpu-native (as the tests
-/// and the demo ran before the port), else whatever the adapter offers. `Headless` and the Win32 tests and demo all use this one rule.
+/// The backend a request names by default: Vulkan on the port (its one backend until D3D12 lands, `docs/design/d3d12-backend.md`;
+/// then a Windows port build chooses per machine), D3D12 on Windows with wgpu-native (its D3D12 oracle runs), else whatever the
+/// adapter offers. `Headless`, the Win32 tests and demo, and consumers' hosts all use this one rule.
 pub const default_backend: BackendType = if (impl == .port) .vulkan else if (builtin.target.os.tag == .windows) .d3d12 else .default;
 pub const ErrorType = enum(u32) { none = c.WGPUErrorType_NoError, validation = c.WGPUErrorType_Validation, out_of_memory = c.WGPUErrorType_OutOfMemory, internal = c.WGPUErrorType_Internal, unknown = c.WGPUErrorType_Unknown, _ };
 /// Why a device was lost (`DeviceOptions.on_lost`).
