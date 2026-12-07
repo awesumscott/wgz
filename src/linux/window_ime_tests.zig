@@ -555,7 +555,9 @@ test "window ime: focus loss mid-composition on a preedit window commits the las
                 return x.count(.focus) >= 1;
             }
         }.c);
-        f.pumpFor(150); // the daemon's own commit of what it reset arrives, and is not typed a second time
+        // The daemon's own commit of what it reset arrives, and is not typed a second time. Here the window has no focus, which
+        // alone drops it; the test of focus out and back in before a pump is the one where only the discard window does.
+        f.pumpFor(150);
         try T.expectEqual(@as(usize, 4), f.evs.items.len);
         try T.expect(f.evs.items[0] == .preedit and f.evs.items[0].preedit.isEmpty());
         try T.expect(f.evs.items[1] == .text and f.evs.items[1].text == 0xD55C);
@@ -563,6 +565,52 @@ test "window ime: focus loss mid-composition on a preedit window commits the las
         try T.expect(f.evs.items[3] == .focus and !f.evs.items[3].focus);
         try T.expect(try f.recordIndex(.reset) < try f.recordIndex(.focus_out));
     };
+}
+
+test "window ime: focus out and back in before a pump types the composition once, though the daemon commits what it resets" {
+    for (flavors) |flavor| {
+        var f = try F.start(.{ .flavor = flavor, .preedit = true, .reset_commits = true });
+        defer f.stop();
+        try f.composing("한");
+        // Both focus events reach the window in one pump, so it is focused again before the daemon's commit is read.
+        try f.rig.setFocus(f.rig.poke.setup.root);
+        try f.rig.setFocus(f.child.window);
+        f.pumpFor(200);
+        var buf: [8]u21 = undefined;
+        try T.expectEqualSlices(u21, &.{0xD55C}, f.texts(&buf));
+        try T.expectEqual(@as(usize, 1), f.fake.?.count(.reset));
+    }
+}
+
+test "window ime: on a preedit window a commit sent before the focus left is text, ahead of the focus event" {
+    for (flavors) |flavor| {
+        var f = try F.start(.{ .flavor = flavor, .preedit = true });
+        defer f.stop();
+        f.child.setTextInput(true, caret);
+        try f.waitRecords(.focus_in, 1);
+        f.drain();
+        try f.fake.?.emitCommit("日");
+        // The commit waits on the socket, unread, when the focus goes.
+        var pfd = [_]std.os.linux.pollfd{.{ .fd = f.child.imeFd(), .events = std.os.linux.POLL.IN }};
+        _ = std.os.linux.poll(&pfd, 1, 3000);
+        try T.expect(pfd[0].revents & std.os.linux.POLL.IN != 0);
+        try f.rig.setFocus(f.rig.poke.setup.root);
+        try f.until(struct {
+            fn c(x: *F) bool {
+                return x.count(.focus) >= 1;
+            }
+        }.c);
+        f.pumpFor(50);
+        var buf: [4]u21 = undefined;
+        try T.expectEqualSlices(u21, &.{0x65E5}, f.texts(&buf));
+        var text_at: ?usize = null;
+        var focus_at: ?usize = null;
+        for (f.evs.items, 0..) |e, i| {
+            if (e == .text) text_at = i;
+            if (e == .focus and !e.focus) focus_at = i;
+        }
+        try T.expect(text_at.? < focus_at.?);
+    }
 }
 
 test "window ime: focus loss with no composition showing sends no reset and types nothing" {
