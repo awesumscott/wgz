@@ -32,27 +32,38 @@ pub fn build(b: *std.Build) !void {
     const m = try createWgz(b, target, optimize, ndk, impl, validation, shader_choice);
     b.modules.put(b.allocator, b.graph.dupeString("wgz"), m) catch @panic("OOM");
     const abi = m.import_table.get("shader_abi").?;
-    shader_configs.put(b.allocator, b, .{ .format = resolveShaderFormat(shader_choice, impl, target.result.cpu.arch == .wasm32), .abi = abi, .debug_names = optimize == .debug or optimize == .safe }) catch @panic("OOM");
+    const resolved: Impl = .resolve(impl, target.result);
+    const format = resolveShaderFormat(shader_choice, resolved);
+    shader_configs.put(b.allocator, b, .{ .format = format, .abi = abi, .debug_names = optimize == .debug or optimize == .safe }) catch @panic("OOM");
 
     // Dev-only steps: skip when consumed as a dependency.
     if (b.pkg_hash.len != 0) return;
 
-    const run_tests = b.addRunArtifact(testExe(b, m, impl));
-    const test_step = b.step("test", "Run unit and headless GPU tests on the build target");
+    // The main run: the suite on the bare module, whichever implementation that is. Each other leg builds its implementation
+    // explicitly, or reuses the main run when it is already that leg.
+    const run_tests = b.addRunArtifact(testExe(b, m, resolved));
+    const test_step = b.step("test", "Run unit and headless GPU tests on the build target (the main run and the native-test, spirv-native-test and port-test legs)");
     test_step.dependOn(&run_tests.step);
     const check_enums = try addTools(b, test_step);
     addShaderStepTests(b, test_step, optimize, impl, shader_choice);
-    // The whole suite with every shader as our SPIR-V, on wgpu-native (docs/design/spirv-emitter.md, "Execution testing"): the build
-    // that is already that one runs it as `test` does.
+    // The whole suite on wgpu-native with its shaders as WGSL (naga compiles them).
+    const native_test = b.step("native-test", "Run the unit and headless GPU tests on wgpu-native with WGSL shaders");
+    if (resolved == .wgpu_native and format == .wgsl) {
+        native_test.dependOn(&run_tests.step);
+    } else {
+        native_test.dependOn(&b.addRunArtifact(testExe(b, try createWgz(b, target, optimize, ndk, .wgpu_native, validation, .wgsl), .wgpu_native)).step);
+    }
+    test_step.dependOn(native_test);
+    // The whole suite with every shader as our SPIR-V, on wgpu-native (docs/design/spirv-emitter.md, "Execution testing").
     const spirv_native = b.step("spirv-native-test", "Run the unit and headless GPU tests with every shader as the emitter's SPIR-V, on wgpu-native");
-    if (impl == .wgpu_native and resolveShaderFormat(shader_choice, impl, false) == .spirv) {
+    if (resolved == .wgpu_native and format == .spirv) {
         spirv_native.dependOn(&run_tests.step);
     } else {
         spirv_native.dependOn(&b.addRunArtifact(testExe(b, try createWgz(b, target, optimize, ndk, .wgpu_native, validation, .spirv), .wgpu_native)).step);
     }
     test_step.dependOn(spirv_native);
     // naga is wgpu-native's compiler, so its oracle tool links wgpu-native whatever `-Dgpu-impl` says.
-    try addWgsl(b, test_step, target, if (impl == .wgpu_native) m else try createWgz(b, target, optimize, ndk, .wgpu_native, validation, shader_choice));
+    try addWgsl(b, test_step, target, if (resolved == .wgpu_native) m else try createWgz(b, target, optimize, ndk, .wgpu_native, validation, shader_choice));
     // spirv-val over the emitter's output, in a module of its own so the wgz module never links C++.
     const spirv_val = try spirvValTests(b);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = spirv_val })).step);
@@ -75,14 +86,15 @@ pub fn build(b: *std.Build) !void {
         .spirv_val = spirv_val,
     });
 
-    // Rewrites the acid references from wgpu-native on lavapipe. Explicit and separate: no test run ever writes them.
+    // Rewrites the acid references from wgpu-native on lavapipe. Explicit and separate: no test run ever writes them. Its own
+    // wgpu-native module with WGSL shaders, whatever `-Dgpu-impl` and `-Dshader-format` say.
     const baseline = b.addExecutable(.{
         .name = "acid_baseline",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/acid_baseline.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{.{ .name = "wgz", .module = m }},
+            .imports = &.{.{ .name = "wgz", .module = try createWgz(b, target, optimize, ndk, .wgpu_native, validation, .wgsl) }},
         }),
     });
     const run_baseline = b.addRunArtifact(baseline);
@@ -96,7 +108,7 @@ pub fn build(b: *std.Build) !void {
     const win_target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .windows, .abi = .gnu });
     {
         const wm = try createWgz(b, win_target, optimize, ndk, impl, validation, shader_choice);
-        const run_win = b.addRunArtifact(testExe(b, wm, impl));
+        const run_win = b.addRunArtifact(testExe(b, wm, .resolve(impl, win_target.result)));
         b.step("test-windows", "Cross-compile the tests for x86_64-windows and run them via WSL interop").dependOn(&run_win.step);
 
         // Interactive Win32 demo: `zig build demo-win32 -- [seconds] [--inject]`.
@@ -132,10 +144,10 @@ pub fn build(b: *std.Build) !void {
 
     // The test exe built against the Zig port. Host: run (`port-test`, and part of `test`, so the skip list stays true and a
     // missing or mistyped export fails the fast loop; the exe is the one `port-link` linked before, so the run is all it adds).
-    // Windows: only linked here; running it is `test-windows -Dgpu-impl=port`.
+    // In a port build `port-test` names the main run. Windows: only linked here; running it is `test-windows` in a port build.
     const port_test = b.step("port-test", "Run the tests against the Zig webgpu.h port on the host; tests it cannot run yet are skipped by name (src/port/skips.zig)");
     const port_link = b.step("port-link", "Link the test exe against the Zig webgpu.h port for the host (also run, see port-test) and x86_64-windows");
-    if (impl == .port) {
+    if (resolved == .port) {
         port_test.dependOn(&run_tests.step); // already the port
     } else {
         port_test.dependOn(&b.addRunArtifact(testExe(b, try createWgz(b, target, optimize, ndk, .port, validation, .auto), .port)).step);
@@ -161,7 +173,7 @@ pub fn build(b: *std.Build) !void {
     // Zig side for wasm32-freestanding: compiles only, no wgpu-native.
     const wasm_target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding });
     {
-        const wm = try createWgz(b, wasm_target, optimize, ndk, .wgpu_native, validation, shader_choice);
+        const wm = try createWgz(b, wasm_target, optimize, ndk, null, validation, shader_choice);
         const wasm = b.addExecutable(.{
             .name = "wgz_check",
             .root_module = b.createModule(.{
@@ -186,7 +198,7 @@ fn portRunner(b: *std.Build) std.Build.Step.Compile.TestRunner {
 
 /// The test exe for `m`. A port build gets `src/port/test_runner.zig`, which skips the tests `src/port/skips.zig` lists and
 /// names any other test that reaches an unimplemented port function, instead of letting the first one panic the whole run.
-fn testExe(b: *std.Build, m: *std.Build.Module, impl: GpuImpl) *std.Build.Step.Compile {
+fn testExe(b: *std.Build, m: *std.Build.Module, impl: Impl) *std.Build.Step.Compile {
     return b.addTest(.{
         .root_module = m,
         .test_runner = if (impl == .port) portRunner(b) else null,
@@ -195,16 +207,23 @@ fn testExe(b: *std.Build, m: *std.Build.Module, impl: GpuImpl) *std.Build.Step.C
 
 /// What implements webgpu.h for native targets.
 pub const GpuImpl = enum {
-    /// wgpu-native's prebuilt static library (default).
+    /// wgpu-native's prebuilt static library.
     wgpu_native,
     /// The Zig implementation under `src/port/`.
     port,
+
+    /// What an unset `-Dgpu-impl` builds for the native target `t`.
+    pub fn default(t: std.Target) GpuImpl {
+        _ = t; // the same on every target until the port becomes the default (docs/design/zig-webgpu-port.md)
+        return .wgpu_native;
+    }
 };
 
-/// Declares and reads `-Dgpu-impl`. A builder may declare an option once, so each package's `build` calls this once and passes
-/// the value down; dependents forward it as `.@"gpu-impl"` to every `b.dependency` that builds wgz.
-pub fn gpuImplOption(b: *std.Build) GpuImpl {
-    return b.option(GpuImpl, "gpu-impl", "webgpu.h implementation on native targets: wgpu_native (default) or the Zig port") orelse .wgpu_native;
+/// Declares and reads `-Dgpu-impl`; null when unset, which `createWgz` resolves per target (`GpuImpl.default`). A builder may
+/// declare an option once, so each package's `build` calls this once and passes the value down; dependents forward it as
+/// `.@"gpu-impl"` to every `b.dependency` that builds wgz.
+pub fn gpuImplOption(b: *std.Build) ?GpuImpl {
+    return b.option(GpuImpl, "gpu-impl", "webgpu.h implementation on native targets: wgpu_native or the Zig port (default per target, now wgpu_native)");
 }
 
 /// What the port module imports.
@@ -241,7 +260,7 @@ pub fn createPort(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std
 /// The port with freshly built inputs, for its own test step (which runs whatever `-Dgpu-impl` is).
 fn createStandalonePort(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, ndk: []const u8, validation: ?bool) !*std.Build.Module {
     const c_mod = try translateWebgpu(b, target, optimize, ndk);
-    const options = optionsModule(b, .port, resolveShaderFormat(.auto, .port, false), validation, optimize);
+    const options = optionsModule(b, .port, resolveShaderFormat(.auto, .port), validation, optimize);
     return createPort(b, target, optimize, .{
         .c = c_mod,
         .vk_c = try translateVulkan(b, target, optimize),
@@ -270,10 +289,11 @@ pub const Impl = enum {
     /// The browser's WebGPU, through `web/wgz.js` (every wasm32 build).
     browser,
 
-    /// What a build of `impl` for `target` runs on: the browser on wasm32, `impl` elsewhere.
-    pub fn resolve(impl: GpuImpl, target: std.Target) Impl {
+    /// What a build of `impl` (`-Dgpu-impl`, null when unset) for `target` runs on: the browser on wasm32, `impl` or the target's
+    /// default elsewhere.
+    pub fn resolve(impl: ?GpuImpl, target: std.Target) Impl {
         if (target.cpu.arch == .wasm32) return .browser;
-        return switch (impl) {
+        return switch (impl orelse GpuImpl.default(target)) {
             .wgpu_native => .wgpu_native,
             .port => .port,
         };
@@ -509,13 +529,13 @@ pub fn shaderFormatOption(b: *std.Build) ShaderFormatChoice {
     return b.option(ShaderFormatChoice, "shader-format", "What shader modules are made from: auto (default), wgsl or spirv") orelse .auto;
 }
 
-/// The format a build with `choice` and `impl` produces: `auto` is `spirv` for a port build and `wgsl` otherwise, a port build
-/// cannot be `wgsl` (the port takes no shader text), and wasm builds are always `wgsl`.
-fn resolveShaderFormat(choice: ShaderFormatChoice, impl: GpuImpl, is_wasm: bool) ShaderFormat {
-    if (is_wasm) return .wgsl;
+/// The format a build with `choice` on `impl` produces: `auto` is `spirv` for a port build and `wgsl` otherwise, a port build
+/// cannot be `wgsl` (the port takes no shader text), and browser (wasm) builds are always `wgsl`.
+fn resolveShaderFormat(choice: ShaderFormatChoice, impl: Impl) ShaderFormat {
+    if (impl == .browser) return .wgsl;
     return switch (choice) {
         .auto => if (impl == .port) .spirv else .wgsl,
-        .wgsl => if (impl == .port) std.process.fatal("-Dshader-format=wgsl with -Dgpu-impl=port: the port takes SPIR-V built from the shader sets, not WGSL text", .{}) else .wgsl,
+        .wgsl => if (impl == .port) std.process.fatal("-Dshader-format=wgsl in a port build: the port takes SPIR-V built from the shader sets, not WGSL text", .{}) else .wgsl,
         .spirv => .spirv,
     };
 }
@@ -673,9 +693,9 @@ fn wgpuNativeDepName(t: std.Target) []const u8 {
 }
 
 /// Builds the `wgz` module for `target`. `ndk` is the NDK root (see `androidNdkOption`), used only for Android targets.
-/// `impl` picks the native webgpu.h implementation (ignored for wasm); `validation` is `-Dport-validation` (see `portValidationOption`).
+/// `impl` picks the native webgpu.h implementation (null: the target's default, see `GpuImpl.default`; ignored for wasm); `validation` is `-Dport-validation` (see `portValidationOption`).
 /// Fails with `error.LazyDependencyNeeded` until the build system has fetched the lazy packages (wgpu-native, or the header packages).
-pub fn createWgz(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, ndk: []const u8, impl: GpuImpl, validation: ?bool, shader_choice: ShaderFormatChoice) !*std.Build.Module {
+pub fn createWgz(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, ndk: []const u8, impl: ?GpuImpl, validation: ?bool, shader_choice: ShaderFormatChoice) !*std.Build.Module {
     const t = target.result;
     const is_wasm = t.cpu.arch == .wasm32;
     const resolved: Impl = .resolve(impl, t);
@@ -687,7 +707,7 @@ pub fn createWgz(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.
     if (is_wasm) tc.addSystemIncludePath(b.path("src/c/wasm_include")) else tc.defineCMacro("WGZ_NATIVE", "1");
 
     const fault_mod = faultModule(b, target, optimize);
-    const shader_format = resolveShaderFormat(shader_choice, impl, is_wasm);
+    const shader_format = resolveShaderFormat(shader_choice, resolved);
     const options_mod = optionsModule(b, resolved, shader_format, validation, optimize);
     const abi_mod = b.createModule(.{
         .root_source_file = b.path("src/port/shader_abi.zig"),
@@ -891,7 +911,7 @@ fn addWebSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.la
 
 /// The Debug modules whose tests `coverage` runs under kcov.
 const CoverageModules = struct {
-    /// wgz on wgpu-native: the default test run.
+    /// wgz on wgpu-native with WGSL: the `native-test` leg.
     wgz: *std.Build.Module,
     /// wgz on wgpu-native with every shader as the emitter's SPIR-V (the `spirv` branch of `createShaderModule`).
     wgz_spirv: *std.Build.Module,
@@ -1166,7 +1186,7 @@ fn addWgsl(b: *std.Build, test_step: *std.Build.Step, target: std.Build.Resolved
 /// nested `zig build test` builds exactly as an external dependent would (a path dependency on this checkout, `shaderModule` calls)
 /// with this build's `-Doptimize`, `-Dgpu-impl` and `-Dshader-format`, and once more on the port against a copy of this package that
 /// holds only its `.paths`. The nested builds read files the cache cannot see, so they always run.
-fn addShaderStepTests(b: *std.Build, test_step: *std.Build.Step, optimize: std.lang.Optimize, impl: GpuImpl, shader_choice: ShaderFormatChoice) void {
+fn addShaderStepTests(b: *std.Build, test_step: *std.Build.Step, optimize: std.lang.Optimize, impl: ?GpuImpl, shader_choice: ShaderFormatChoice) void {
     const set_mod = b.createModule(.{ .root_source_file = b.path("src/shaders.zig"), .target = b.graph.host });
     const dump_mod = hostTool(b, "src/build/shader_dump.zig", &.{.{ .name = "shader_set", .module = set_mod }});
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = dump_mod })).step);
@@ -1175,7 +1195,7 @@ fn addShaderStepTests(b: *std.Build, test_step: *std.Build.Step, optimize: std.l
     nested.addArg("--cache-dir");
     nested.addDirectoryArg(std.Build.LazyPath.cache_root.path(b, "shader_consumer"));
     nested.addArg(b.fmt("-Doptimize={t}", .{optimize}));
-    nested.addArg(b.fmt("-Dgpu-impl={s}", .{@tagName(impl)}));
+    if (impl) |i| nested.addArg(b.fmt("-Dgpu-impl={t}", .{i}));
     nested.addArg(b.fmt("-Dshader-format={s}", .{@tagName(shader_choice)}));
     nested.setCwd(b.path("tests/shader_consumer"));
     nested.has_side_effects = true;
