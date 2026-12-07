@@ -423,64 +423,6 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [s] `01M978VH2` DXIL X1: container, bitcode writer, validator hash, validator tool
-
-  <details><summary>src/port/wgsl/dxil/: bitcode.zig, container.zig, the validator hash…</summary>
-
-  src/port/wgsl/dxil/: bitcode.zig, container.zig, the validator hash (published keyless modified MD5), reader.zig, dis.zig; a pinned DXC Linux package as a lazy dev-only dependency with a C++ shim over IDxcValidator.
-
-  Accepts: the hash over checked-in DXC-built containers equals their digests; a hand-built empty compute shader passes DXC's validator; the reader round-trips the writer's output; the package contents and hashed byte range recorded in the doc.
-
-  Design: docs/design/d3d12-backend.md.
-
-  Landed 25d8295. Follow-up for X2/X3 or the gate: dxil_val_tests is not in the coverage step, so dxc.zig is unmeasured (spirv_val is in coverage); add it.
-
-  </details>
-
-- [s] `01M978VH2Z` DXIL X2: functions, control flow, entry signatures
-
-  <details><summary>Types, constants, structured control flow to blocks, SSA construction,…</summary>
-
-  Types, constants, structured control flow to blocks, SSA construction, operators and built-ins, IO signatures, and the workgroup-zeroing IR pass (shared with G5).
-
-  Accepts: every lowering case validates and has a golden; dxil/check.zig tests.
-
-  Design: docs/design/d3d12-backend.md.
-
-  Landed 78c4655. 31 of 39 golden cases emit and validate; the 8 resource cases (and num_workgroups, vertex/instance base) are X3's scope per the design. 140 accept-case/corpus modules validate under DXC, 0 invalid; 10 of wgz's 21 shaders (the rest use resources). workgroup_init.zig (zeroWorkgroup) in the IR layer; G5 decides when the SPIR-V path runs it. dxil-val is in the coverage step.
-
-  </details>
-
-- [s] `01M978VH3` DXIL X3: resources and textures
-
-  <details><summary>Buffers, textures, samplers, arrayLength, resource metadata, PSV0, draw…</summary>
-
-  Buffers, textures, samplers, arrayLength, resource metadata, PSV0, draw constants for vertex_index/instance_index.
-
-  Accepts: every shader of wgz's set validates; goldens; the register and space of each binding read back.
-
-  Design: docs/design/d3d12-backend.md.
-
-  Landed 4ff0cb4. All 21 wgz shaders validate; 194/197 accept cases and corpus (the rest: one oversize workgroup, two without IR). Kept dx.valver 1.10 / 60-byte PSV0. System constants at b0 space8 (draw: first vertex/instance; dispatch: num_workgroups). clamp_buffer_indices built, off by default (B5 decides). Follow-ups: B7 confirm SV_VertexID excludes BaseVertexLocation; B6/B10 indirect dispatch supplies num_workgroups (ExecuteIndirect root constants); B10 TypedUAVLoadAdditionalFormats.
-
-  </details>
-
-- [s] `01M978VH4` DXIL X4: build step and ShaderCode.dxil, -Dgpu-backends
-
-  <details><summary>ShaderCode.dxil, shaderModule per backend (one payload per format and…</summary>
-
-  ShaderCode.dxil, shaderModule per backend (one payload per format and variant the target needs), -Dgpu-backends.
-
-  Accepts: tests/shader_consumer built for Vulkan only, D3D12 only and both, asserting each payload; d3d12 for a non-Windows target is a configure error.
-
-  Design: docs/design/d3d12-backend.md.
-
-  Owner ruling 2026-12-06: -Dgpu-backends accepts vulkan, d3d12 or vulkan,d3d12 on Windows. Accepts also: each of the three builds on Windows, and a build with one backend contains no code or shader payload for the other (checked by symbol or payload absence).
-
-  Landed d018dd5. Deviation: a D3D12-only build cannot compile until D3D12 makes every object (Zig 0.17.1 segfaults on .? of an optional of a valueless union); build.zig d3d12_alone_builds=false with a hal test forcing the flip. The single-backend no-code check runs for vulkan only until then.
-
-  </details>
-
 - [s] `01M978VH5` D3D12 B1: bindings, adapters, device, queue
 
   <details><summary>translate-c of Zig's bundled mingw d3d12.h, dxgi1_6.h,…</summary>
@@ -634,6 +576,14 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
   <details><summary>From G1/G3: Vulkan 1.1 has no uniformBufferStandardLayout, and WGSL's…</summary>
 
   From G1/G3: Vulkan 1.1 has no uniformBufferStandardLayout, and WGSL's mat2x2 (and matCx2) in a uniform buffer has an 8-byte column stride where Vulkan 1.1's default uniform layout needs 16. The SPIR-V emitter must lay such uniforms out the way Vulkan 1.1 accepts on the fallback path (tracked as Fallback.uniform_layout in vulkan/adapter.zig). Accept: spirv-val with the 1.1 layout rules (no --uniform-buffer-standard-layout) over every case with such uniforms; an exec test of a mat2x2 uniform on the forced 1.1 path; fallback_built marks it. Design: docs/design/android.md.
+
+  </details>
+
+- [ ] `01M98N9BP` Core validation: check each vertex output and fragment input location against maxInterStageShaderVariables
+
+  <details><summary>From the DXIL review fixes: render_pipeline.interStageProblem checks…</summary>
+
+  From the DXIL review fixes: render_pipeline.interStageProblem checks only the number of vertex outputs against the limit, not each @location number. A location >= the limit (16 on D3D12) now surfaces on D3D12 as a refused module (error.LocationTooLarge at emit) rather than a WebGPU validation error at createRenderPipeline. Accept: a pipeline whose vertex output or fragment input location is >= maxInterStageShaderVariables is a validation error on every backend, with WebGPU's message; tests on the fake.
 
   </details>
 
