@@ -126,6 +126,7 @@ Execution modes: `OriginUpperLeft` on every fragment entry point (plus `DepthRep
 | `call` | `OpFunctionCall` (aggregate arguments converted to plain) |
 | `return` | `OpReturn`/`OpReturnValue` (value converted to plain) |
 | `discard` | `OpDemoteToHelperInvocationEXT`; execution continues |
+| `workgroup_barrier` | `OpControlBarrier` with execution and memory scope `Workgroup` and semantics `AcquireRelease \| WorkgroupMemory`; only `workgroup_init.zeroWorkgroup` adds one (`d3d12-backend.md`, "X2 as built") |
 
 `binary`, by operand type (`S` signed, `U` unsigned, `F` float):
 

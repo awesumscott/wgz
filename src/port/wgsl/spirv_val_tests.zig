@@ -160,6 +160,19 @@ test "spirv-val accepts the SPIR-V of every shader of wgz's set" {
     try std.testing.expectEqual(texts.all.len, tally.valid);
 }
 
+test "spirv-val accepts the workgroup-zeroing pass's output: the zero stores and the workgroup barrier" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const result = try wgsl.compile(a, .{ .path = "zero.wgsl", .text = "struct S { v: vec2f, n: array<u32, 3> }\nvar<workgroup> w: array<S, 2>;\n@compute @workgroup_size(4) fn main() { w[1].n[2] = 5u; }" });
+    const zeroed = try wgsl.workgroup_init.zeroWorkgroup(a, result.module.?);
+    const words = (try spirv.emit(a, &zeroed, .{})).words;
+    try std.testing.expect(try spirv_tools.validate(a, words, .{}) == null);
+    var barriers: usize = 0;
+    for (try spirv.reader.decode(a, words)) |in| barriers += @intFromBool(in.op == .ControlBarrier);
+    try std.testing.expectEqual(@as(usize, 1), barriers);
+}
+
 test "spirv-val accepts the modules naga refuses (sample_mask in both directions, a workgroup variable's zero initializer)" {
     for ([_][]const u8{
         "@fragment fn fs(@builtin(sample_mask) m: u32) {}",

@@ -240,6 +240,8 @@ pub const Machine = struct {
                 mc.discarded = true;
                 return null;
             },
+            // One invocation runs alone, so there is nothing to wait for.
+            .workgroup_barrier => return null,
             // The texture instructions; `block` runs the control flow.
             else => return trap("{s} is not interpreted", .{@tagName(in.op)}),
         }

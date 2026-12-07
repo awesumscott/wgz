@@ -5,6 +5,8 @@ const std = @import("std");
 const wgsl = @import("wgsl");
 const options = @import("dxc_options");
 const dxc = @import("dxc.zig");
+const cases = @import("wgsl_cases");
+const texts = @import("wgz_shader_texts");
 const dxil = wgsl.dxil;
 const container = dxil.container;
 
@@ -82,6 +84,98 @@ test "a container whose PSV0 disagrees with its module fails with the validator'
     defer v.deinit(gpa);
     try std.testing.expect(!v.ok());
     try std.testing.expect(std.mem.indexOf(u8, v.text, "Pipeline State Validation") != null);
+}
+
+/// How many rejected modules `validateWgsl` printed the listing of; it prints the first few.
+var listed: usize = 0;
+
+/// Compiles and emits `text` and validates every container, printing the validator's message and the module's listing for an
+/// invalid one. Returns the number of containers.
+fn validateWgsl(label: []const u8, text: []const u8) !usize {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const result = try wgsl.compile(a, .{ .path = label, .text = text });
+    const module = result.module orelse {
+        std.debug.print("{s}: {s}\n", .{ label, result.diagnostics[0].message });
+        return error.TestUnexpectedResult;
+    };
+    const out = try dxil.emit(a, &module, .{ .every_function = true });
+    for (out.entries) |entry| {
+        const v = try dxc.validate(a, entry.bytes, 0);
+        if (!v.ok()) {
+            const c = try container.parse(a, entry.bytes);
+            const m = try dxil.decode.decode(a, (try container.parseProgram(c.part("DXIL").?)).bitcode);
+            std.debug.print("{s} ({s}): the validator rejects it:\n{s}\n", .{ label, entry.name, v.text });
+            if (listed < 3) std.debug.print("{s}\n", .{try dxil.text.listing(a, &m)});
+            listed += 1;
+            return error.TestUnexpectedResult;
+        }
+    }
+    return out.entries.len;
+}
+
+/// What the modules came to.
+const Tally = struct {
+    /// Modules whose every container the validator accepts.
+    valid: usize = 0,
+    /// Modules that reach a resource, a texture, `arrayLength` or `num_workgroups`: DXIL X3's.
+    unsupported: usize = 0,
+    /// Compute shaders with a workgroup larger than D3D12 allows.
+    too_large: usize = 0,
+    no_ir: usize = 0,
+    invalid: usize = 0,
+};
+
+/// Compiles, emits and validates `text` like `validateWgsl`, counting the outcome in `tally`.
+fn tallyText(tally: *Tally, label: []const u8, text: []const u8) !void {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const result = try wgsl.compile(arena.allocator(), .{ .path = label, .text = text });
+    if (result.module == null) {
+        tally.no_ir += 1;
+        return;
+    }
+    _ = validateWgsl(label, text) catch |e| switch (e) {
+        error.Unsupported => {
+            tally.unsupported += 1;
+            return;
+        },
+        error.WorkgroupTooLarge => {
+            tally.too_large += 1;
+            return;
+        },
+        error.TestUnexpectedResult => {
+            tally.invalid += 1;
+            return;
+        },
+        else => return e,
+    };
+    tally.valid += 1;
+}
+
+test "DXC's validator accepts the DXIL of every accept case and corpus file without resources" {
+    try ready();
+    var tally: Tally = .{};
+    for (cases.all) |case| {
+        const h = try wgsl.case.parseHeader(case.text);
+        if (!case.live or h.expect != .accept) continue;
+        var buf: [256]u8 = undefined;
+        try tallyText(&tally, try std.fmt.bufPrint(&buf, "{s}/{s}", .{ case.phase, case.name }), case.text);
+    }
+    for (cases.corpus) |case| try tallyText(&tally, case.name, case.text);
+    std.debug.print("dxil-val, cases: {d} valid, {d} with resources (X3), {d} with a workgroup beyond D3D12's limits, {d} without IR, {d} invalid\n", .{ tally.valid, tally.unsupported, tally.too_large, tally.no_ir, tally.invalid });
+    try std.testing.expectEqual(@as(usize, 0), tally.invalid);
+    try std.testing.expect(tally.valid > 0);
+}
+
+test "DXC's validator accepts the DXIL of every shader of wgz's set without resources" {
+    try ready();
+    var tally: Tally = .{};
+    for (texts.all) |t| try tallyText(&tally, t.name, t.text);
+    std.debug.print("dxil-val, wgz's shaders: {d} valid, {d} with resources (X3)\n", .{ tally.valid, tally.unsupported });
+    try std.testing.expectEqual(@as(usize, 0), tally.invalid);
+    try std.testing.expectEqual(texts.all.len, tally.valid + tally.unsupported);
 }
 
 test "open fails on a missing library and on one without DxcCreateInstance; a bad flag fails the call" {
