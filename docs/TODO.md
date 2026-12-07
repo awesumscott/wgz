@@ -335,7 +335,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M976KNX` Port Vulkan 1.1 path G5: shaders and limits
+- [s] `01M976KNX` Port Vulkan 1.1 path G5: shaders and limits
 
   <details><summary>OpKill for discard without demote-to-helper; emitted zeroing of…</summary>
 
@@ -348,6 +348,8 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
   Workgroup zeroing is the IR pass that DXIL X2 also uses; whichever lands first adds it. The per-device module variants use DXIL X4's per-payload mechanism (ShaderCode holds one payload per format and variant the target needs). No prerequisite on the split.
 
   From G4: robustImageAccess is 1.3-only with no 1.1 equivalent without an extension; G5 handles it (grouped with the shaders piece). From G2: a failed render pass/framebuffer creation loses the device naming vkQueueSubmit; a dedicated hal.Call for recording would name it.
+
+  Landed 41c4eff. discard uses a flag plus OpKill at the end (Tint's approach) so derivatives hold: the acid tile is tolerance 0, not a stated difference. wgpu-native SPIR-V builds now use the 1.1 words where they differ (naga has no demote). Measured on lavapipe: wgpu-native WGSL leaves stale workgroup memory (zero-init test is port-only); naga 29.0.3 panics on the uniform-matrix shader (skips the wgpu-native WGSL leg).
 
   </details>
 
@@ -577,7 +579,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M98M5FP` Port Vulkan 1.1 path G5b: uniform buffer layout without uniformBufferStandardLayout
+- [s] `01M98M5FP` Port Vulkan 1.1 path G5b: uniform buffer layout without uniformBufferStandardLayout
 
   <details><summary>From G1/G3: Vulkan 1.1 has no uniformBufferStandardLayout, and WGSL's…</summary>
 

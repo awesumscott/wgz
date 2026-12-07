@@ -722,3 +722,8 @@
 {"op":"setState","id":"01M978VHBJVDV5RT4CAGVAR6MP","state":"leased","holder":"laneA","ts":1796669358899}
 {"op":"setState","id":"01M978VHBJVDV5RT4CAGVAR6MP","state":"submitted","ts":1796669358926}
 {"op":"appendBody","id":"01M978VHBJVDV5RT4CAGVAR6MP","text":"Landed 412fb41. Measured: SV_VertexID excludes BaseVertexLocation/StartVertexLocation and SV_InstanceID excludes StartInstanceLocation (word 0 = base/first vertex, word 1 = first instance). SV_Position.w in a pixel shader is clip-space w, not WGSL's 1/w: fixed in the emitter. All 25 acid tiles match on the Arc and WARP; d3d12_alone_builds = true. Follow-up: a read range is a single box, wrong when two bound reads straddle a written subresource (list of ranges).","ts":1796669358937}
+{"op":"setState","id":"01M976KNXAADHC5W3438R16JRP","state":"leased","holder":"laneB","ts":1796671035191}
+{"op":"setState","id":"01M98M5FPMZW3XT3KJ3YB84X53","state":"leased","holder":"laneB","ts":1796671035191}
+{"op":"setState","id":"01M976KNXAADHC5W3438R16JRP","state":"submitted","ts":1796671035203}
+{"op":"setState","id":"01M98M5FPMZW3XT3KJ3YB84X53","state":"submitted","ts":1796671035203}
+{"op":"appendBody","id":"01M976KNXAADHC5W3438R16JRP","text":"Landed 41c4eff. discard uses a flag plus OpKill at the end (Tint's approach) so derivatives hold: the acid tile is tolerance 0, not a stated difference. wgpu-native SPIR-V builds now use the 1.1 words where they differ (naga has no demote). Measured on lavapipe: wgpu-native WGSL leaves stale workgroup memory (zero-init test is port-only); naga 29.0.3 panics on the uniform-matrix shader (skips the wgpu-native WGSL leg).","ts":1796671035214}
