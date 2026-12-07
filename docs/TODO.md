@@ -7,7 +7,26 @@
 
 ## guitar-tutor support  (01M51PQWH)
 
-*(no open members under this arc)*
+- [ ] <a id="01M976DDR85P4TKHW7T73ZS8FP"></a>`01M976DDR` guitar-tutor: build-time shader set, gpu.default_backend, forward gpu-impl (port default D4)
+
+  <details><summary>In the guitar-tutor repo. Blocks the port default: engine/src/renderer.z…</summary>
+
+  In the guitar-tutor repo. Blocks the port default: engine/src/renderer.zig:186 and render.zig:251 pass .code = .{ .wgsl = … } (compile error in a spirv build); host_win32.zig:97 requests .d3d12 (port answers Unavailable); engine/build.zig does not forward gpu-impl. Add engine/src/shaders.zig and one wgz_build.shaderModule per wgz module (host, Windows, ReleaseFast, wasm).
+
+  Accepts: test, test-windows, render, demo-win32 -- --shot and web pass with -Dgpu-impl=wgpu_native and with -Dgpu-impl=port; render output on lavapipe compared between the two, any difference investigated.
+
+  </details>
+
+- [ ] <a id="01M976DDNEBY7GMR5AG417NXPD"></a>`01M976DDN` Port default D1: package is self-contained for a port build
+
+  <details><summary>shaderModule in spirv format compiles tools/wgsl_compile.zig, which…</summary>
+
+  shaderModule in spirv format compiles tools/wgsl_compile.zig, which build.zig.zon .paths and A2's sync-vendored.sh list do not carry; web/ and tools/check_imports.zig are also missing. Move tools/wgsl_compile.zig to src/build/; add web and tools/check_imports.zig to .paths. Design: zig-webgpu-port.md, Becoming the default.
+
+  Accepts: a test copies only .paths to a temp dir and builds tests/shader_consumer against it with -Dgpu-impl=port; it fails before the move and passes after. A2's sync-vendored.sh wgz --check still describes a buildable package.
+
+  </details>
+
 
 ## Repo tooling  (01M646JE8)
 
@@ -25,7 +44,46 @@ Standing category: build-side scripts, checks and dev steps that serve wgz's own
 Work A2 (map renderer: mapper, a2map) needs from wgz.
 
 
-*(no open members under this arc)*
+- [ ] `01M976DDT` A2: sync to the port default (port default D6)
+
+  <details><summary>In A2. It vendors 74c472e (330 commits back, before gpu.ShaderCode).…</summary>
+
+  In A2. It vendors 74c472e (330 commits back, before gpu.ShaderCode). Migrate mapper's 17 createShaderModule(.{ .wgsl = … }) sites to the shader set (spirv-emitter.md, Consumer migrations); a2map/src/host_win32.zig:102 to gpu.default_backend; mapper and a2map forward gpu-impl and shader-format; name and render a golden family for Vulkan on Windows; compare the lavapipe goldens without re-rendering; update ARCHITECTURE.md and a2map/README.md.
+
+  Accepts: mapper and a2map test, test-windows, dll, so, web, android pass; the desktop screenshot run shows the map under Uno; a2map.dll size recorded.
+
+  </details>
+
+- [ ] [`01M976DDN`](#01M976DDNEBY7GMR5AG417NXPD) Port default D1: package is self-contained for a port build
+- [ ] <a id="01M976DDP7VJKQD0PRM6ZZ0DK8"></a>`01M976DDP` Port default D2: wasm takes webgpu.h from webgpu_headers; gpu.Impl gains browser
+
+  <details><summary>Accepts: zig build wasm, web-demo, web-coverage, check-enums pass with…</summary>
+
+  Accepts: zig build wasm, web-demo, web-coverage, check-enums pass with the wgpu-native Linux zip absent from a fresh zig-pkg; wgz_enums.js unchanged; a wasm test asserts gpu.impl == .browser; every impl != .port and impl == .wgpu_native site is reviewed.
+
+  </details>
+
+- [ ] <a id="01M976DDQ07Z0JMXX9WR1VQTYP"></a>`01M976DDQ` Port default D3: dev steps ready for a port default (default unchanged)
+
+  <details><summary>gpuImplOption returns ?GpuImpl, resolved per target in createWgz;…</summary>
+
+  gpuImplOption returns ?GpuImpl, resolved per target in createWgz; acid-baseline builds its own wgpu-native module; test gains a native-test leg; port-test names the main run.
+
+  Accepts: zig build test and zig build test -Dgpu-impl=port both run both suites; acid-baseline -Dgpu-impl=port still writes wgpu-native references; tools/coverage.sh --check passes with the baseline unchanged.
+
+  </details>
+
+- [ ] [`01M976DDR`](#01M976DDR85P4TKHW7T73ZS8FP) guitar-tutor: build-time shader set, gpu.default_backend, forward gpu-impl (port default D4)
+- [ ] <a id="01M976DDSCT9GVRNKEV2BBQNCH"></a>`01M976DDS` Port default D5: flip the default (port on Windows and Linux, wgpu_native on Android)
+
+  <details><summary>Update README, CLAUDE.md, build.zig header and help, gpu.zig comments.…</summary>
+
+  Update README, CLAUDE.md, build.zig header and help, gpu.zig comments. wgpu-native becomes opt-in: the gate's oracle (acid references, naga tool, spirv-native-test, coverage legs, D3D12 test-windows) and the build for machines the port does not serve.
+
+  Accepts: bare zig build test runs the port suite as its main run; bare test-windows runs on Vulkan on the Arc and -Dgpu-impl=wgpu_native still passes on D3D12; a dependent with no options gets no wgpu-native package for Linux or Windows targets (tests/shader_consumer with an empty package cache); an Android target still links wgpu-native; coverage check passes.
+
+  </details>
+
 
 ## Zig WebGPU port  (01M6SAA71)
 
@@ -36,11 +94,193 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 </details>
 
 
-- [?] `01M6SABMJ` (seq 12) D3D12 backend for the port: how do shaders reach DXIL (DXC at build time, an own emitter, or Vulkan-only on Windows)?
+- [ ] [`01M976DDN`](#01M976DDNEBY7GMR5AG417NXPD) Port default D1: package is self-contained for a port build
+- [ ] [`01M976DDP`](#01M976DDP7VJKQD0PRM6ZZ0DK8) Port default D2: wasm takes webgpu.h from webgpu_headers; gpu.Impl gains browser
+- [ ] [`01M976DDQ`](#01M976DDQ07Z0JMXX9WR1VQTYP) Port default D3: dev steps ready for a port default (default unchanged)
+- [ ] [`01M976DDS`](#01M976DDSCT9GVRNKEV2BBQNCH) Port default D5: flip the default (port on Windows and Linux, wgpu_native on Android)
+- [ ] `01M976DDW` Port default D7: test-android runs the port suite on the emulator and the phone
 
-  <details><summary>DXIL is LLVM bitcode, in practice produced by Microsoft's DXC. Vulkan…</summary>
+  <details><summary>A step pushes the test exe with adb and runs it (x86_64 emulator, arm64…</summary>
 
-  DXIL is LLVM bitcode, in practice produced by Microsoft's DXC. Vulkan already runs on Windows GPUs, so a D3D12 backend is only needed where Vulkan drivers are missing or worse. Decide after the first milestone, with real-GPU numbers from test-windows on Vulkan.
+  A step pushes the test exe with adb and runs it (x86_64 emulator, arm64 device). The port's floor is Vulkan 1.3; ~26% of handhelds report 1.3 (Android dashboard, 2025-11).
+
+  Accepts: the Vulkan apiVersion of the a2-api35 emulator and of the phone is recorded in zig-webgpu-port.md; the suite passes on each device reporting 1.3+; Android's default becomes port only if both pass, otherwise the doc records why not.
+
+  </details>
+
+- [ ] `01M976DZS` Native tier N1: feature tiers and query
+
+  <details><summary>gpu.Feature gains the missing WGPUFeatureNames and a wgz range from…</summary>
+
+  gpu.Feature gains the missing WGPUFeatureNames and a wgz range from 0x7A47_1000 in shader_abi.zig; tier(), comptime possible(), FeatureSet, features(), inline hasFeature; src/port/ext.zig with a feature check that -Dport-validation=false keeps.
+
+  Accepts: hasFeature of a native feature is false on a wgpu-native build with no C call; wasm_check.zig compiles a branch guarded by hasFeature(.binding_arrays) naming a shader absent from the web build; requestDevice drops an optional native feature and fails a required one; the fake driver counts a violation for an ext call without its feature, also with validation off; a presence table for lavapipe and the Arc is measured, recorded and asserted.
+
+  Design: docs/design/native-features.md.
+
+  </details>
+
+- [ ] `01M976DZT` Native tier N2: shader requirements (enable/requires, ShaderCode.unavailable, build-time web check)
+
+  <details><summary>enable and requires directives in the front end; requires in IR and…</summary>
+
+  enable and requires directives in the front end; requires in IR and reflection ABI 3; ShaderCode.unavailable; error.MissingFeature; the front end as a check step in wgsl builds, so web builds fail at build time on a shader the browser would refuse.
+
+  Accepts: cases for unknown extension, directive after a declaration, gated construct without its directive; tests/shader_consumer gets web-tier and native-tier variants built for port, wgpu-native and wasm, asserting each payload; a type error fails a wasm build with the port build's diagnostic; createShaderModule on unavailable or a missing feature returns error.MissingFeature with no driver call.
+
+  Design: docs/design/native-features.md.
+
+  </details>
+
+- [ ] `01M976DZV` Native tier N3: timestamps where the work is (compute-pass timestamp_writes, writeTimestamp inside passes, GpuTimer.scope)
+
+  <details><summary>ComputePassDescriptor.timestamp_writes (port, shim, wgpu-native);…</summary>
+
+  ComputePassDescriptor.timestamp_writes (port, shim, wgpu-native); writeTimestamp on passes under native timestamp_query_inside_passes; GpuTimer.scope. A2 can then drop the per-slot pass split in mapper/src/map.zig that exists only to time layers.
+
+  Accepts: a compute interval is nonzero and at most the frame's on lavapipe, the Arc and web-smoke; two scopes in one render pass give two intervals summing to at most the pass's; the fake's pass_log shows one vkCmdBeginRendering; the fake rejects a reset inside a pass; without the feature GpuTimer returns today's intervals.
+
+  Design: docs/design/native-features.md.
+
+  </details>
+
+- [ ] `01M976DZW` Native tier N4: texture format tiers (texture_formats_tier1/tier2)
+
+  <details><summary>The port reports texture_formats_tier1 and tier2 from the format table.</summary>
+
+  The port reports texture_formats_tier1 and tier2 from the format table.
+
+  Accepts: 'compute: write an r8unorm storage texture' runs instead of skipping on lavapipe and the Arc; a read-write rgba8unorm storage binding is refused without tier2 and accepted with it; an equivalence tile (r8 written by compute against r8 uploaded).
+
+  Design: docs/design/native-features.md.
+
+  </details>
+
+- [ ] `01M976DZX` Native tier N5: immediates (var&lt;immediate>, setImmediates, 64 bytes)
+
+  <details><summary>var&lt;immediate> in front end and emitter; PipelineLayoutDescriptor.immedi…</summary>
+
+  var&lt;immediate> in front end and emitter; PipelineLayoutDescriptor.immediate_size; setImmediates through the functions already in the pinned webgpu.h; the shim maps it when the browser has the language feature. Fixed 64 bytes.
+
+  Accepts: cases (two immediates, over 64 bytes, missing requires); spirv-val; range errors; the fake checks stages and range of vkCmdPushConstants; an equivalence tile against a uniform buffer per draw.
+
+  Design: docs/design/native-features.md.
+
+  </details>
+
+- [ ] `01M976DZXR` Native tier N9: pipeline cache (measure first)
+
+  <details><summary>Measure pipeline-creation time for mapper's 11 and guitar-tutor's 5…</summary>
+
+  Measure pipeline-creation time for mapper's 11 and guitar-tutor's 5 pipelines on the Arc and lavapipe, cold and warm; under 20 ms cold in total ends the slice with numbers recorded. Otherwise DeviceOptions.pipeline_cache and Device.pipelineCacheData.
+
+  Accepts (if built): seeded data reaches every pipeline creation (fake); corrupt or foreign bytes are ignored; a fault at cache creation leaves a working device.
+
+  Design: docs/design/native-features.md.
+
+  </details>
+
+- [ ] `01M976DZY` Native tier N6: indirect draws and dispatch, indirect_first_instance
+
+  <details><summary>drawIndirect, drawIndexedIndirect, dispatchWorkgroupsIndirect in…</summary>
+
+  drawIndirect, drawIndexedIndirect, dispatchWorkgroupsIndirect in gpu.zig, port and shim.
+
+  Accepts: usage and bounds rules per call; nonzero first instance refused without the feature; the indirect buffer is a read in the pass's scope (hazard model); an equivalence tile against direct draws.
+
+  Design: docs/design/native-features.md.
+
+  </details>
+
+- [ ] `01M976DZYY` Native tier N7: multi_draw_indirect and multi_draw_indirect_count
+
+  <details><summary>Accepts: bounds of offset + count * stride and of the count buffer;…</summary>
+
+  Accepts: bounds of offset + count * stride and of the count buffer; nativeLimits().max_multi_draw_count enforced; an equivalence tile.
+
+  Design: docs/design/native-features.md.
+
+  </details>
+
+- [ ] `01M976DZZ` Native tier N8: binding_arrays of sampled textures and samplers
+
+  <details><summary>BindGroupLayoutEntry.count; partially bound arrays; usage scope and…</summary>
+
+  BindGroupLayoutEntry.count; partially bound arrays; usage scope and zero-init per element. With N7 this turns mapper's per-tile bind-and-draw loop into one draw.
+
+  Accepts: cases and goldens; mismatched count refused; an out-of-bound index reads zero on lavapipe and the Arc; the fake checks each element's layout; an equivalence tile (16 textures in one array and one draw against 16 bind groups).
+
+  Design: docs/design/native-features.md.
+
+  </details>
+
+- [ ] `01M976E00` Native tier N10: occlusion queries
+
+  <details><summary>Accepts: a covered draw resolves to zero and an uncovered one to…</summary>
+
+  Accepts: a covered draw resolves to zero and an uncovered one to nonzero on every target; nesting and a missing set are refused.
+
+  Design: docs/design/native-features.md.
+
+  </details>
+
+- [ ] `01M976E01` Native tier N11: depth_clip_control, clip_distances, dual_source_blending
+
+  <details><summary>Accepts: one tile each against wgpu-native's reference.</summary>
+
+  Accepts: one tile each against wgpu-native's reference.
+
+  Design: docs/design/native-features.md.
+
+  </details>
+
+- [ ] `01M976E03` Native tier N12: shader_f16
+
+  <details><summary>Accepts: cases, spirv-val, an exec test on wgpu-native and the port.</summary>
+
+  Accepts: cases, spirv-val, an exec test on wgpu-native and the port.
+
+  Design: docs/design/native-features.md.
+
+  </details>
+
+- [ ] `01M976E04` Native tier N13: subgroups
+
+  <details><summary>Accepts: cases, spirv-val, an exec test on wgpu-native and the port.</summary>
+
+  Accepts: cases, spirv-val, an exec test on wgpu-native and the port.
+
+  Design: docs/design/native-features.md.
+
+  </details>
+
+- [ ] `01M976E07` Native tier N14: WGSL atomics, then shader_int64 and 64-bit atomics
+
+  <details><summary>Accepts: atomics cases and exec tests on both implementations first;…</summary>
+
+  Accepts: atomics cases and exec tests on both implementations first; then a 64-bit equivalence test.
+
+  Design: docs/design/native-features.md.
+
+  </details>
+
+- [ ] `01M976E08` Native tier N15: mesh shaders (design)
+
+  <details><summary>No consumer use yet and WGSL has no syntax. Accepts: a design doc with…</summary>
+
+  No consumer use yet and WGSL has no syntax. Accepts: a design doc with slices and a named test device.
+
+  Design: docs/design/native-features.md.
+
+  </details>
+
+- [ ] `01M976E09` Native tier N16: ray queries (design)
+
+  <details><summary>No consumer use yet (viewshed marches a height field) and WGSL has no…</summary>
+
+  No consumer use yet (viewshed marches a height field) and WGSL has no syntax. Accepts: a design doc with slices and a named test device.
+
+  Design: docs/design/native-features.md.
 
   </details>
 
@@ -52,6 +292,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
+- [ ] [`01M976DDR`](#01M976DDR85P4TKHW7T73ZS8FP) guitar-tutor: build-time shader set, gpu.default_backend, forward gpu-impl (port default D4)
 
 ## prism support  (01M8R44HJ)
 
@@ -196,13 +437,13 @@ Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled in prism 
 
   </details>
 
-- [ ] `01M976A5W` X11 IME: a commit arriving after FocusOut is delivered as text after focus=false
+- [ ] `01M976A5W` X11 IME: pin the commit that follows FocusOut on a window without preedit
 
   <details><summary>ibus commits a commit-mode preedit on FocusOut, and ime.zig's commit…</summary>
 
-  ibus commits a commit-mode preedit on FocusOut, and ime.zig's commit path does not check focused, so that text reaches the consumer after the focus=false event while text input is still on. Found in the 01M972PRB design (docs/design/input.md).
+  ibus commits a commit-mode preedit on FocusOut, and ime.zig's commit path does not check focused. On a window without ChildOptions.preedit (the system draws the composition) that text arrives after focus=false. Owner ruling 2026-12-06 keeps the composition on focus loss, so this text is wanted: deliver it, and pin and document the order (docs/design/input.md, Cancelling the composition).
 
-  Accepts (fake daemon, ibus flavour, Options.reset_commits): focus loss on a window without ChildOptions.preedit delivers the commit as text before the focus event, or not at all, never after it; pick the order input.md states and test it. Coordinate with 01M972PRB, whose cancel-on-focus-loss covers preedit windows.
+  Accepts (fake daemon, ibus flavour, Options.reset_commits, window without ChildOptions.preedit): focus loss mid-composition delivers focus == false and then the commit as text, exactly once; with text input turned off before the commit arrives, no text. The README's text-input paragraph states that on X11 without preedit a commit can follow the focus event.
 
   </details>
 
@@ -273,6 +514,11 @@ Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled in prism 
   - setTextInput(false): the cancel is counted before the detach.
   - WM_KILLFOCUS with ChildOptions.preedit: cancel counted, empty preedit before key releases and focus; without the option cancels() == 0.
   - From another thread: applied through the posted message; two calls before a pump cancel once.
+
+  Owner ruling 2026-12-06: focus loss COMMITS (a half-typed Hangul syllable is kept). On a preedit window wgz delivers the empty preedit, then the last preedit's text as text, then cancels the IME composition (Reset / CPS_CANCEL / discardMarkedText / disable-enable) so it is not committed twice, then key releases and focus == false. cancelComposition() and setTextInput(false) still discard. This replaces the focus-loss accepts above:
+  - X11, preedit window, mid-composition, each flavour, also with reset_commits: events are empty preedit, text (the last preedit, e.g. one Hangul syllable), key releases, focus == false; the fake records reset before focus_out; no second text.
+  - Win32 (FakeIme), WM_KILLFOCUS with ChildOptions.preedit: empty preedit, text, releases, focus; cancels() == 1; no WM_CHAR result.
+  - Focus loss with no composition showing: no text, no reset.
 
   </details>
 

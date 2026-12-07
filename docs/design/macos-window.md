@@ -171,7 +171,7 @@ Read from documentation and source:
 - `setTextInput(enabled, caret)` from any thread:
   - It stores the flag atomically and the caret under a spin lock, so gating is immediate. When the state or caret changed, it posts an application-defined event.
   - The main thread then calls `invalidateCharacterCoordinates` (caret moved), or `discardMarkedText` plus the clearing `preedit` (turned off mid-composition).
-- `cancelComposition()` (`input.md`) posts the same event and does the second of those with text input left on; focus loss does it too.
+- `cancelComposition()` (`input.md`) posts the same event and does the second of those with text input left on; focus loss does it too, after delivering the marked text as `text` (`input.md`).
 - Not used: `UCKeyTranslate` and TIS keyboard layouts. AppKit already translated the event, and the input context does the rest.
 
 ### API
