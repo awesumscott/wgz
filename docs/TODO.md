@@ -262,6 +262,8 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   Once D3D12 B7 has landed, this slice includes the D3D12 lowering of d3d12-backend.md (Native features on D3D12) and its equivalence tile runs on the D3D12 legs; before that D3D12 reports the feature absent and B10 catches up.
 
+  Also: workgroupUniformLoad's atomic overload (ptr&lt;workgroup, atomic&lt;T>>). 01M98RZ50 left it out because the front end has no atomic types yet.
+
   </details>
 
 - [ ] `01M976E08` Native tier N15: mesh shaders (design)
@@ -596,7 +598,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M98N9BP` Core validation: check each vertex output and fragment input location against maxInterStageShaderVariables
+- [s] `01M98N9BP` Core validation: check each vertex output and fragment input location against maxInterStageShaderVariables
 
   <details><summary>From the DXIL review fixes: render_pipeline.interStageProblem checks…</summary>
 
@@ -604,7 +606,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M98RZ50` WGSL front end: workgroupBarrier, storageBarrier, textureBarrier and workgroupUniformLoad
+- [s] `01M98RZ50` WGSL front end: workgroupBarrier, storageBarrier, textureBarrier and workgroupUniformLoad
 
   <details><summary>Found in B6: the front end refuses workgroupBarrier() (the IR has a…</summary>
 
@@ -635,6 +637,14 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
   <details><summary>After B8, 15 files remain on check-style's not_yet_split list. They…</summary>
 
   After B8, 15 files remain on check-style's not_yet_split list. They drive fake_vk.zig in Vulkan terms: image layouts, stage masks, the 1.1 queue paths. Give them a test setup that works for either backend, or move them under src/port/vulkan/, then empty the list.
+
+  </details>
+
+- [ ] `01M99E64C` Core validation: count clip_distances and fragment built-ins against maxInterStageShaderVariables
+
+  <details><summary>01M98N9BP checks only locations against maxInterStageShaderVariables.…</summary>
+
+  01M98N9BP checks only locations against maxInterStageShaderVariables. The spec also counts clip_distances and the fragment inter-stage built-ins (front_facing, sample_index, sample_mask, primitive_index…). The shader reflection (WgzIo) lists only locations, so carry those in the ABI and count them, with tests on the fake and against the spec.
 
   </details>
 

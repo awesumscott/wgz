@@ -749,3 +749,9 @@
 {"op":"add","id":"01M99D2W1WQJZBKKF8ZZ0Z3Z6E","title":"Port split: empty check-style's not_yet_split list","body":"After B8, 15 files remain on check-style's not_yet_split list. They drive fake_vk.zig in Vulkan terms: image layouts, stage masks, the 1.1 queue paths. Give them a test setup that works for either backend, or move them under src/port/vulkan/, then empty the list.","tags":[],"short":"01M99D2W1W","ts":1796685787196}
 {"op":"setPriority","id":"01M99D2W1WQJZBKKF8ZZ0Z3Z6E","priority":70,"ts":1796685787196}
 {"op":"in","task":"01M99D2W1WQJZBKKF8ZZ0Z3Z6E","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":0,"ts":1796685787196}
+{"op":"setState","id":"01M98RZ507AB66FR1A403NA99K","state":"submitted","ts":1796686942545}
+{"op":"setState","id":"01M98N9BPGNC85NZ0GFKGGBKNN","state":"submitted","ts":1796686942565}
+{"op":"appendBody","id":"01M976E07KHE1GFAY99FW7MXHY","text":"Also: workgroupUniformLoad's atomic overload (ptr<workgroup, atomic<T>>). 01M98RZ50 left it out because the front end has no atomic types yet.","ts":1796686942582}
+{"op":"add","id":"01M99E64C5PP3R171YXY28T3N5","title":"Core validation: count clip_distances and fragment built-ins against maxInterStageShaderVariables","body":"01M98N9BP checks only locations against maxInterStageShaderVariables. The spec also counts clip_distances and the fragment inter-stage built-ins (front_facing, sample_index, sample_mask, primitive_index…). The shader reflection (WgzIo) lists only locations, so carry those in the ABI and count them, with tests on the fake and against the spec.","tags":[],"short":"01M99E64C","ts":1796686942597}
+{"op":"setPriority","id":"01M99E64C5PP3R171YXY28T3N5","priority":65,"ts":1796686942597}
+{"op":"in","task":"01M99E64C5PP3R171YXY28T3N5","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":0,"ts":1796686942597}
