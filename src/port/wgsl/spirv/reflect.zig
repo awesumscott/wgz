@@ -1,5 +1,5 @@
 //! Reflection of a module's entry points (docs/design/spirv-emitter.md, "Reflection and ABI"): what a pipeline needs to know that
-//! the SPIR-V words do not say outright, built from the IR as host data. The build tool (`tools/wgsl_compile.zig`) writes it out as
+//! the SPIR-V words do not say outright, built from the IR as host data. The build tool (`src/build/wgsl_compile.zig`) writes it out as
 //! Zig source in the shape of `src/port/shader_abi.zig`'s extern structs, whose enumerants this file's names map to one to one.
 const std = @import("std");
 const ir = @import("../ir.zig");

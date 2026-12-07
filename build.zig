@@ -590,7 +590,7 @@ fn shaderCompile(owner: *std.Build, wgz_b: *std.Build, dump: *ShaderDump, debug_
         const e = owner.addExecutable(.{
             .name = "wgsl_compile",
             .root_module = owner.createModule(.{
-                .root_source_file = wgz_b.path("tools/wgsl_compile.zig"),
+                .root_source_file = wgz_b.path("src/build/wgsl_compile.zig"),
                 .target = host,
                 .optimize = .ReleaseSafe,
                 .imports = &.{.{ .name = "wgsl", .module = wgsl_mod }},
@@ -1069,7 +1069,7 @@ fn addWgsl(b: *std.Build, test_step: *std.Build.Step, target: std.Build.Resolved
         .imports = &.{.{ .name = "wgz", .module = wgz_mod }},
     });
     const check_mod = hostTool(b, "tools/wgsl_check.zig", &.{wgsl_import});
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = hostTool(b, "tools/wgsl_compile.zig", &.{wgsl_import}) })).step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = hostTool(b, "src/build/wgsl_compile.zig", &.{wgsl_import}) })).step);
     const check_exe = b.addExecutable(.{ .name = "wgsl_check", .root_module = check_mod });
     const naga_exe = b.addExecutable(.{ .name = "wgsl_naga", .root_module = naga_mod });
     const oracle_mod = hostTool(b, "tools/wgsl_oracle.zig", &.{wgsl_import});
@@ -1146,8 +1146,8 @@ fn addWgsl(b: *std.Build, test_step: *std.Build.Step, target: std.Build.Resolved
 
 /// The shader build step's own tests: the dump tool's (on wgz's own set), and the fixture package `tests/shader_consumer`, which a
 /// nested `zig build test` builds exactly as an external dependent would (a path dependency on this checkout, `shaderModule` calls)
-/// with this build's `-Doptimize`, `-Dgpu-impl` and `-Dshader-format`. The nested build reads files the cache cannot see, so it
-/// always runs.
+/// with this build's `-Doptimize`, `-Dgpu-impl` and `-Dshader-format`, and once more on the port against a copy of this package that
+/// holds only its `.paths`. The nested builds read files the cache cannot see, so they always run.
 fn addShaderStepTests(b: *std.Build, test_step: *std.Build.Step, optimize: std.lang.Optimize, impl: GpuImpl, shader_choice: ShaderFormatChoice) void {
     const set_mod = b.createModule(.{ .root_source_file = b.path("src/shaders.zig"), .target = b.graph.host });
     const dump_mod = hostTool(b, "src/build/shader_dump.zig", &.{.{ .name = "shader_set", .module = set_mod }});
@@ -1173,6 +1173,25 @@ fn addShaderStepTests(b: *std.Build, test_step: *std.Build.Step, optimize: std.l
     bad.expectStdErrMatch("shader 'broken' of src/bad.zig:\n");
     bad.expectStdErrMatch("broken.wgsl:1:21: error: unable to parse right side of + expression");
     test_step.dependOn(&bad.step);
+
+    // The same consumer against a copy of this package holding only its `.paths` (what a fetch or A2's vendoring sees), on the port,
+    // so a file the port build needs that `.paths` misses fails here. The copy and its dependency fetches stay in the cache.
+    const copy = b.addRunArtifact(b.addExecutable(.{ .name = "package_copy", .root_module = hostTool(b, "tools/package_copy.zig", &.{}) }));
+    copy.addDirectoryArg(std.Build.LazyPath.cache_root.path(b, "package_copy"));
+    copy.addArgs(&.{ "--keep", "tests/shader_consumer/zig-pkg" });
+    copy.addDirectoryArg(b.path("."));
+    copy.addArg(".");
+    copy.addDirectoryArg(b.path("tests/shader_consumer"));
+    copy.addArg("tests/shader_consumer");
+    copy.has_side_effects = true; // reads every listed file, which the cache cannot see
+    const copied = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "test", "-Dgpu-impl=port" });
+    copied.addArg("--cache-dir");
+    copied.addDirectoryArg(std.Build.LazyPath.cache_root.path(b, "package_copy_cache"));
+    copied.addArg(b.fmt("-Doptimize={t}", .{optimize}));
+    copied.setCwd(std.Build.LazyPath.cache_root.path(b, "package_copy/pkg/tests/shader_consumer"));
+    copied.has_side_effects = true;
+    copied.step.dependOn(&copy.step);
+    test_step.dependOn(&copied.step);
 }
 
 /// A tool under `tools/` built for the host, with `imports`.
@@ -1197,7 +1216,7 @@ fn addTools(b: *std.Build, test_step: *std.Build.Step) !*std.Build.Step {
     const input_mod = hostTool(b, "src/input.zig", &.{});
     const enums_mod = hostTool(b, "tools/gen_enums.zig", &.{ .{ .name = "c", .module = tc.mod }, .{ .name = "input", .module = input_mod } });
 
-    for ([_][]const u8{ "tools/check_style.zig", "tools/check_imports.zig", "tools/coverage.zig", "tools/gen_keysym.zig" }) |f| {
+    for ([_][]const u8{ "tools/check_style.zig", "tools/check_imports.zig", "tools/coverage.zig", "tools/gen_keysym.zig", "tools/package_copy.zig" }) |f| {
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = hostTool(b, f, &.{}) })).step);
     }
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = enums_mod })).step);
