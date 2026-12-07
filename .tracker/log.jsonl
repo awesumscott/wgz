@@ -270,3 +270,5 @@
 {"op":"setPriority","id":"01M972PRBA5Y1FWJM1KRJFVAEQ","priority":50,"ts":1796607795572}
 {"op":"add","id":"01M972PRC7WSBGWETFB1ZQ1HF0","title":"Windows: a fake IME for testing preedit end to end","body":"From the prism preedit design: the Windows preedit path is covered only by a pure adapter test. A fake IMM/TSF composition source in wgz's tests (and exported, like the Linux fake) would let consumers verify it.","tags":[],"short":"01M972PRC","ts":1796607795591}
 {"op":"setPriority","id":"01M972PRC7WSBGWETFB1ZQ1HF0","priority":80,"ts":1796607795602}
+{"op":"setTitle","id":"01M970BY31BE94P3S3D0EKH1WC","title":"input.keyFromScan: add intl_ro (scancode 0x73) so wgz and prism's win32 scancode tables agree","ts":1796608231635}
+{"op":"appendBody","id":"01M970BY31BE94P3S3D0EKH1WC","text":"Correction (2026-12-06): prism keeps its own table (its native win32 backend must build without wgz, for Enix's Windows commlink leg); prism task 28-key-residue pins it to keyFromScan with a drift test where intl_ro is the one named exception. Adding intl_ro here removes that exception.","ts":1796608231640}
