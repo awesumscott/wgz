@@ -41,7 +41,7 @@ test "on_lost: releasing a device reports it destroyed once on the port, and not
     var rec: LostRecord = .{};
     const inst = try gpu.Instance.init();
     defer inst.deinit();
-    const adapter = try inst.requestAdapter(.{ .force_fallback_adapter = @import("builtin").target.os.tag == .linux, .backend_type = gpu.default_backend });
+    const adapter = try inst.requestAdapter(.{ .force_fallback_adapter = Headless.software_default, .backend_type = gpu.default_backend });
     defer adapter.deinit();
     const device = try adapter.requestDevice(inst, .{ .on_lost = LostRecord.on, .on_lost_ctx = &rec });
     _ = device.poll(true);
@@ -664,7 +664,11 @@ test "the port reports the presence table's features on lavapipe and the Arc" {
         if (std.mem.indexOf(u8, h.info.name(), r.name) != null) break r;
     } else return error.SkipZigTest;
     const have = h.adapter.features();
-    for (row.features) |f| if (!have.contains(f)) {
+    // The Arc is also the a2-api35 emulator's GPU (gfxstream), where the port leaves inside-pass timestamps out by design
+    // (docs/design/android.md, "Mobile and the feature tiers").
+    const android = @import("builtin").target.abi.isAndroid();
+    if (android) try std.testing.expect(!have.contains(.timestamp_query_inside_passes));
+    for (row.features) |f| if (!(android and f == .timestamp_query_inside_passes) and !have.contains(f)) {
         std.debug.print("{s} does not report {t}\n", .{ h.info.name(), f });
         return error.TestExpectedEqual;
     };

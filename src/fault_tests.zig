@@ -212,7 +212,7 @@ test "fault: a blocking adapter or device request whose callback never fires tim
     fault.reset();
     defer fault.reset();
     // The port has no software adapter on Windows (wgpu-native picks WARP there).
-    const fallback = builtin.target.os.tag == .linux;
+    const fallback = Headless.software_default;
     const i = try inst();
     defer i.deinit();
     fault.limitSpins(50);
@@ -332,7 +332,7 @@ test "fault: a timed-out adapter or device request does not write into the dead 
     try timedOutAdapter(i);
     try t.expect(stackSurvivesLateCallback(i, Fire.pump));
     fault.reset();
-    const a = try i.requestAdapter(.{ .force_fallback_adapter = builtin.target.os.tag == .linux });
+    const a = try i.requestAdapter(.{ .force_fallback_adapter = Headless.software_default });
     defer a.deinit();
     try timedOutDevice(a, i);
     try t.expect(stackSurvivesLateCallback(i, Fire.pump));
@@ -352,7 +352,7 @@ test "fault: releasing the instance while a timed-out request is still queued co
     fault.reset();
     const j = try inst();
     defer j.deinit();
-    const a = try j.requestAdapter(.{ .force_fallback_adapter = builtin.target.os.tag == .linux });
+    const a = try j.requestAdapter(.{ .force_fallback_adapter = Headless.software_default });
     a.deinit();
 }
 

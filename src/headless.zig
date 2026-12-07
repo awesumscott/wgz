@@ -1,8 +1,8 @@
 //! Surface-less device for tests and offline rendering (native targets only).
 //!
 //! `Headless` owns an instance, adapter, device and queue, records uncaptured device errors, and
-//! offers blocking readback helpers. On Linux it asks for the fallback (software) adapter by
-//! default so tests run deterministically on lavapipe; elsewhere it takes the best real GPU.
+//! offers blocking readback helpers. On desktop Linux it asks for the fallback (software) adapter by
+//! default so tests run deterministically on lavapipe; elsewhere (Android included) it takes the best real GPU.
 const std = @import("std");
 const builtin = @import("builtin");
 const gpu = @import("gpu.zig");
@@ -11,9 +11,12 @@ comptime {
     if (gpu.is_wasm) @compileError("headless is native-only");
 }
 
+/// Whether a test asks for the software adapter by default: on desktop Linux (lavapipe), not on Android, which has none.
+pub const software_default = builtin.target.os.tag == .linux and !builtin.target.abi.isAndroid();
+
 /// Options for `Headless.init`.
 pub const Options = struct {
-    /// Request the CPU fallback adapter (lavapipe on Linux). Null picks per OS: software on Linux, hardware elsewhere.
+    /// Request the CPU fallback adapter (lavapipe on Linux). Null is `software_default`.
     software: ?bool = null,
     /// Backend to request. Null picks Vulkan on the port, otherwise per OS: D3D12 on Windows, whatever the adapter offers elsewhere.
     backend: ?gpu.BackendType = null,
@@ -50,7 +53,7 @@ const Headless = @This();
 
 /// Initializes in place (the error callback holds a pointer to `self`, so it must not move).
 pub fn init(self: *Headless, opts: Options) InitError!void {
-    const software = opts.software orelse (builtin.target.os.tag == .linux);
+    const software = opts.software orelse software_default;
     const backend = opts.backend orelse gpu.default_backend;
     self.error_count = 0;
     self.last_error_len = 0;

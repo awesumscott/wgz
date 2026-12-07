@@ -26,6 +26,9 @@
 //! Option `-Dandroid-ndk=<NDK root>` (default: the pinned r27c under `C:\tools`) names the NDK for Android
 //! targets. It is a build option rather than an environment read so the configure cache keys on it;
 //! dependents forward it to every package that declares it.
+//!
+//! `test-android` runs the suite on the attached Android device or emulator over adb (`tools/android_test.zig`); options
+//! `-Dandroid-platform-tools=<dir>` (where adb is) and `-Dandroid-abi=x86_64|arm64` (build one exe, not both).
 const std = @import("std");
 
 pub fn build(b: *std.Build) !void {
@@ -187,6 +190,27 @@ pub fn build(b: *std.Build) !void {
         port_link.dependOn(&testExe(b, try createWgz(b, b.resolveTargetQuery(q), optimize, ndk, .port, validation, .auto), .port).step);
     }
     test_step.dependOn(port_link);
+    test_step.dependOn(try androidImportsCheck(b, optimize, ndk, validation));
+
+    // The suite on an Android device or emulator over adb (docs/design/android.md, "Tests"): the test exe for each ABI asked for,
+    // run by `tools/android_test.zig` on the first ABI of the device's own list that there is an exe for.
+    {
+        const run_android = b.addRunArtifact(b.addExecutable(.{ .name = "android_test", .root_module = hostTool(b, "tools/android_test.zig", &.{}) }));
+        if (b.option([]const u8, "android-platform-tools", "Directory holding adb (default: the pinned SDK's platform-tools under C:\\tools, else PATH)")) |dir| {
+            run_android.addArgs(&.{ "--platform-tools", dir });
+        }
+        const only = b.option(AndroidAbi, "android-abi", "The ABI test-android builds for (default: both; the device picks)");
+        for ([_]AndroidAbi{ .x86_64, .arm64 }) |android_abi| {
+            if (only != null and only.? != android_abi) continue;
+            const at = b.resolveTargetQuery(android_abi.query());
+            const exe = testExe(b, try createWgz(b, at, optimize, ndk, impl, validation, shader_choice), .resolve(impl, at.result));
+            exe.setLibCFile(androidLibcFile(b, ndk, at));
+            run_android.addArgs(&.{ "--exe", @tagName(android_abi) });
+            run_android.addFileArg(exe.getEmittedBin());
+        }
+        run_android.has_side_effects = true; // the device is not an input the cache can see
+        b.step("test-android", "Run the tests on the attached Android device or emulator over adb (-Dandroid-abi, -Dandroid-platform-tools)").dependOn(&run_android.step);
+    }
 
     // Zig side for wasm32-freestanding: compiles only, no wgpu-native.
     const wasm_target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding });
@@ -300,6 +324,17 @@ test "Impl.resolve: wasm32 is the browser whatever is asked; elsewhere the choic
     try std.testing.expectEqual(Impl.port, Impl.resolve(null, linux));
     try std.testing.expectEqual(Impl.wgpu_native, Impl.resolve(.wgpu_native, linux));
 }
+
+/// An ABI `test-android` builds the test exe for.
+const AndroidAbi = enum {
+    x86_64,
+    arm64,
+
+    /// The Android target of the ABI, at the API level the port's compile check uses.
+    fn query(a: AndroidAbi) std.Target.Query {
+        return .{ .cpu_arch = if (a == .x86_64) .x86_64 else .aarch64, .os_tag = .linux, .abi = .android, .android_api_level = 29 };
+    }
+};
 
 /// Declares and reads `-Dgpu-impl`; null when unset, which `createWgz` resolves per target (`GpuImpl.default`). A builder may
 /// declare an option once, so each package's `build` calls this once and passes the value down; dependents forward it as
@@ -838,9 +873,10 @@ pub fn createWgz(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.
             .abi = abi_mod,
         }));
         if (t.abi.isAndroid()) {
-            // dlopen for libvulkan, logcat; the NDK's per-API stubs by path (Zig's library search ignores the `--libc` crt_dir).
+            // dlopen for libvulkan, logcat, ANativeWindow (`android.zig`); the NDK's per-API stubs by path (Zig's library search ignores
+            // the `--libc` crt_dir).
             const lib_dir = b.pathJoin(&.{ androidSysroot(b, ndk), "usr", "lib", androidTriple(t.cpu.arch), b.fmt("{d}", .{t.os.version_range.linux.android}) });
-            for ([_][]const u8{ "libdl.so", "liblog.so" }) |lib| m.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ lib_dir, lib }) });
+            for ([_][]const u8{ "libdl.so", "liblog.so", "libandroid.so" }) |lib| m.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ lib_dir, lib }) });
         }
     } else if (dep) |d| {
         m.addObjectFile(d.path("lib/libwgpu_native.a"));
@@ -1348,6 +1384,25 @@ fn hostTool(b: *std.Build, file: []const u8, imports: []const std.Build.Module.I
     return b.createModule(.{ .root_source_file = b.path(file), .target = b.graph.host, .imports = imports });
 }
 
+/// A shared library over wgz's Android helpers on the port (`tests/android_lib`), built for Android arm64 and checked by
+/// `tools/elf_imports.zig`: Android refuses at load time a library that imports a symbol none of its `DT_NEEDED` libraries defines,
+/// which the link does not catch.
+fn androidImportsCheck(b: *std.Build, optimize: std.lang.Optimize, ndk: []const u8, validation: ?bool) !*std.Build.Step {
+    const at = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .android, .android_api_level = 29 });
+    const wgz = try createWgz(b, at, optimize, ndk, .port, validation, .auto);
+    const lib = b.addLibrary(.{ .name = "wgz_android_lib", .linkage = .dynamic, .root_module = b.createModule(.{
+        .root_source_file = b.path("tests/android_lib/lib.zig"),
+        .target = at,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "wgz", .module = wgz }},
+    }) });
+    lib.setLibCFile(androidLibcFile(b, ndk, at));
+    const check = b.addRunArtifact(b.addExecutable(.{ .name = "elf_imports", .root_module = hostTool(b, "tools/elf_imports.zig", &.{}) }));
+    check.addFileArg(lib.getEmittedBin());
+    check.addArg(b.pathJoin(&.{ androidSysroot(b, ndk), "usr", "lib", androidTriple(.aarch64), "29" }));
+    return &check.step;
+}
+
 /// Zig tools that replace scripting: each tool's tests join `test_step`.
 /// `check-style`: zig fmt and JS indentation over the tracked files. `gen-enums`: rewrites `web/wgz_enums.js` from the
 /// translated `webgpu.h`. `gen-keysym`: rewrites `src/linux/keysym_table.zig` from X11's `keysymdef.h`. `check-enums`: fails when the checked-in `web/wgz_enums.js` differs from that output; returned so
@@ -1366,7 +1421,7 @@ fn addTools(b: *std.Build, test_step: *std.Build.Step) !*std.Build.Step {
     const input_mod = hostTool(b, "src/input/input.zig", &.{});
     const enums_mod = hostTool(b, "tools/gen_enums.zig", &.{ .{ .name = "c", .module = tc.mod }, .{ .name = "input", .module = input_mod } });
 
-    for ([_][]const u8{ "tools/check_style.zig", "tools/check_imports.zig", "tools/coverage.zig", "tools/gen_keysym.zig", "tools/package_copy.zig" }) |f| {
+    for ([_][]const u8{ "tools/android_test.zig", "tools/elf_imports.zig", "tools/check_style.zig", "tools/check_imports.zig", "tools/coverage.zig", "tools/gen_keysym.zig", "tools/package_copy.zig" }) |f| {
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = hostTool(b, f, &.{}) })).step);
     }
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = enums_mod })).step);

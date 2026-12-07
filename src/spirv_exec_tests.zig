@@ -21,7 +21,6 @@
 //! shader ABI, and the lines are held to the interpreter alone. `naga_refuses` is about naga and does not apply to it, and the
 //! entries of `naga_results` marked `port` are the departures of the port's Vulkan drivers, which the others are not.
 const std = @import("std");
-const builtin = @import("builtin");
 const cases = @import("wgsl_cases");
 const wgsl = @import("port/wgsl/wgsl.zig");
 const abi = @import("shader_abi");
@@ -59,13 +58,15 @@ const unordered = "naga's SPIR-V back end writes a float != as OpFOrdNotEqual, w
 const nan_folded = "DXC folds the lowering's NaN test x == x to true (HLSL assumes no NaN, as a Vulkan driver may without SignedZeroInfNanPreserve), so the NaN reaches naga's clamp of the conversion; WGSL leaves the result indeterminate, so this is no defect";
 
 /// Run lines whose result on a leg differs from WGSL's (or from the port's choice where WGSL leaves it open) because of naga or
-/// the platform compiler behind it, on `backend` (every backend when null), `os` (every one when null) and adapter `vendor` (every one when null), with why. The entries
+/// the platform compiler behind it, on `backend` (every backend when null) and adapter `vendor` (every one when null), with why. The entries
 /// marked `port` are for a port build, the others for wgpu-native's. Never worked around in the emitter or the cases: the leg is
 /// left out of that line's comparison, and the check that it still differs goes red when that changes.
 /// PCI vendor id of Intel.
 const intel: u32 = 0x8086;
+/// Vendor id of Mesa's drivers (`VK_VENDOR_ID_MESA`), lavapipe's.
+const mesa: u32 = 0x10005;
 
-const naga_results = [_]struct { case: []const u8, line: []const u8, leg: Leg, backend: ?gpu.BackendType = null, os: ?std.Target.Os.Tag = null, vendor: ?u32 = null, port: bool = false, reason: []const u8 }{
+const naga_results = [_]struct { case: []const u8, line: []const u8, leg: Leg, backend: ?gpu.BackendType = null, vendor: ?u32 = null, port: bool = false, reason: []const u8 }{
     .{ .case = "lower/float_to_integer", .line = "run toi(3000000000.0) = 2147483647", .leg = .wgsl, .reason = saturation },
     .{ .case = "lower/float_to_integer", .line = "run toi(nan) = 0", .leg = .wgsl, .reason = saturation },
     .{ .case = "lower/float_to_integer", .line = "run tou(5000000000.0) = 4294967295u", .leg = .wgsl, .reason = saturation },
@@ -76,15 +77,20 @@ const naga_results = [_]struct { case: []const u8, line: []const u8, leg: Leg, b
     .{ .case = "exec/conversions", .line = "run u_from_f(inf) = 4294967295u", .leg = .wgsl, .reason = saturation },
     .{ .case = "exec/conversions", .line = "run vi_from_f((1.5, -1.5, 3000000000.0)) = (1, -1, 2147483647)", .leg = .wgsl, .reason = saturation },
     .{ .case = "exec/conversions", .line = "run vu_from_f((1.5, -1.5, 5000000000.0, nan)) = (1u, 0u, 4294967295u, 0u)", .leg = .wgsl, .reason = saturation },
-    // Measured on the Intel Arc 140T (driver 101.8974): its Vulkan compiler folds the test too. lavapipe keeps it.
-    .{ .case = "lower/float_to_integer", .line = "run toi(nan) = 0", .leg = .spirv, .os = .windows, .vendor = intel, .port = true, .reason = nan_folded },
-    .{ .case = "exec/conversions", .line = "run i_from_f(nan) = 0", .leg = .spirv, .os = .windows, .vendor = intel, .port = true, .reason = nan_folded },
+    // Measured on the Intel Arc 140T (driver 101.8974), on Windows and as the a2-api35 emulator's GPU through gfxstream: its Vulkan
+    // compiler folds the test too. lavapipe keeps it.
+    .{ .case = "lower/float_to_integer", .line = "run toi(nan) = 0", .leg = .spirv, .vendor = intel, .port = true, .reason = nan_folded },
+    .{ .case = "exec/conversions", .line = "run i_from_f(nan) = 0", .leg = .spirv, .vendor = intel, .port = true, .reason = nan_folded },
+    // Measured on the a2-api35 emulator, whose Vulkan is the host's Arc 140T through gfxstream (wgpu-native).
+    .{ .case = "lower/float_to_integer", .line = "run toi(nan) = 0", .leg = .spirv, .backend = .vulkan, .vendor = intel, .reason = nan_folded },
+    .{ .case = "exec/conversions", .line = "run i_from_f(nan) = 0", .leg = .spirv, .backend = .vulkan, .vendor = intel, .reason = nan_folded },
     .{ .case = "lower/float_to_integer", .line = "run toi(nan) = 0", .leg = .spirv, .backend = .d3d12, .reason = nan_folded },
     .{ .case = "exec/conversions", .line = "run i_from_f(nan) = 0", .leg = .spirv, .backend = .d3d12, .reason = nan_folded },
-    .{ .case = "exec/comparisons", .line = "run eq_f(nan, nan) = (false, true)", .leg = .wgsl, .backend = .vulkan, .reason = unordered },
-    .{ .case = "exec/comparisons", .line = "run eq_f(nan, nan) = (false, true)", .leg = .spirv, .backend = .vulkan, .reason = unordered },
-    .{ .case = "exec/conversions", .line = "run b_from_f(nan) = true", .leg = .spirv, .backend = .vulkan, .reason = unordered ++ " (our OpFUnordNotEqual is read as != and written back so)" },
-    .{ .case = "exec/conversions", .line = "run vb_from_f((nan, 0.0)) = (true, false)", .leg = .spirv, .backend = .vulkan, .reason = unordered ++ " (our OpFUnordNotEqual is read as != and written back so)" },
+    // Measured on lavapipe. The Arc's Vulkan compiler (the emulator's) answers true for NaN != NaN whichever comparison it is given.
+    .{ .case = "exec/comparisons", .line = "run eq_f(nan, nan) = (false, true)", .leg = .wgsl, .backend = .vulkan, .vendor = mesa, .reason = unordered },
+    .{ .case = "exec/comparisons", .line = "run eq_f(nan, nan) = (false, true)", .leg = .spirv, .backend = .vulkan, .vendor = mesa, .reason = unordered },
+    .{ .case = "exec/conversions", .line = "run b_from_f(nan) = true", .leg = .spirv, .backend = .vulkan, .vendor = mesa, .reason = unordered ++ " (our OpFUnordNotEqual is read as != and written back so)" },
+    .{ .case = "exec/conversions", .line = "run vb_from_f((nan, 0.0)) = (true, false)", .leg = .spirv, .backend = .vulkan, .vendor = mesa, .reason = unordered ++ " (our OpFUnordNotEqual is read as != and written back so)" },
 };
 
 const logical_vector = "OpLogicalAnd and OpLogicalOr take bool vectors in SPIR-V (Tint writes them too); naga's SPIR-V front end reads them as its LogicalAnd and LogicalOr, which take scalars only";
@@ -103,11 +109,11 @@ const naga_refuses = [_]struct { case: []const u8, func: []const u8, message: []
 
 /// Whether the `naga_results` entry `d` is one of this build and the adapter `info`.
 fn resultApplies(d: anytype, info: gpu.AdapterInfo) bool {
-    return resultAppliesOn(d, gpu.impl == .port, builtin.os.tag, info);
+    return resultAppliesOn(d, gpu.impl == .port, info);
 }
 
-fn resultAppliesOn(d: anytype, port: bool, os: std.Target.Os.Tag, info: gpu.AdapterInfo) bool {
-    return d.port == port and (d.backend == null or d.backend.? == info.backend) and (d.os == null or d.os.? == os) and (d.vendor == null or d.vendor.? == info.vendor_id);
+fn resultAppliesOn(d: anytype, port: bool, info: gpu.AdapterInfo) bool {
+    return d.port == port and (d.backend == null or d.backend.? == info.backend) and (d.vendor == null or d.vendor.? == info.vendor_id);
 }
 
 test "a naga_results entry keyed to a vendor applies only to that vendor's adapter" {
@@ -115,11 +121,10 @@ test "a naga_results entry keyed to a vendor applies only to that vendor's adapt
         if (d.vendor != null) break d;
     } else return error.SkipZigTest;
     var info: gpu.AdapterInfo = .{ .backend = .vulkan, .vendor_id = intel, .device_id = 0, .name_buf = undefined, .name_len = 0 };
-    try std.testing.expect(resultAppliesOn(e, true, .windows, info));
-    try std.testing.expect(!resultAppliesOn(e, false, .windows, info));
-    try std.testing.expect(!resultAppliesOn(e, true, .linux, info));
+    try std.testing.expect(resultAppliesOn(e, true, info));
+    try std.testing.expect(!resultAppliesOn(e, false, info));
     info.vendor_id = 0x10DE;
-    try std.testing.expect(!resultAppliesOn(e, true, .windows, info));
+    try std.testing.expect(!resultAppliesOn(e, true, info));
 }
 
 /// What the run lines came to.
