@@ -78,6 +78,8 @@ Consumer pull is what guitar-tutor and A2 do today.
 
 Storage formats beyond the two tiers get no feature of their own: the tiers are what a browser can match.
 
+Phones need no tier of their own: a device reports what it has (`android.md`, "Mobile and the feature tiers").
+
 ## Slices
 
 Each slice is done under the gate of `vulkan-backend.md` ("Slices"), tests first. Order is consumer pull, then what later slices stand on.

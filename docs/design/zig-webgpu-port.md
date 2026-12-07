@@ -70,7 +70,7 @@ Hardware and driver facts here are from vendor and Mesa support lists, not measu
 - wgpu-native has a GLES backend, so `-Dgpu-impl=wgpu_native` already reaches a GL-only device, within what that device can do. A port GL backend could add only the size there.
 - Reopen if a consumer must ship a small binary to devices with GLES 3.1 and no Vulkan.
 
-### WebGL2 fallback on the web: not built; the audience is the owner's call
+### WebGL2 fallback on the web: not built (ruled 2026-12-06: old browsers are not a goal)
 
 wgz's web target calls the browser's WebGPU and `wgz.js` throws without `navigator.gpu`.
 
@@ -82,16 +82,15 @@ wgz's web target calls the browser's WebGPU and `wgz.js` throws without `navigat
 - WebGL2 is GLES 3.0: no compute, storage buffers or storage textures, and none of the per-version gaps listed above for ES 3.0. mapper's viewshed cannot run there at all; guitar-tutor's renderer could, without its `sample_mask` output.
 - It cannot live in the JS glue alone, since the shaders are WGSL. It would be a GLSL ES 3.00 emitter from the front end at build time, a second shim (`wgz_gl.js`) answering the same imports over WebGL2 with a state cache and emulated bind groups, and a tier below core in `gpu`, with every consumer carrying a path for it.
 - The gap closes without wgz: Chrome's Linux and Android lists grew through 2026 and Mozilla states Linux and Android for 2026.
-- Deciding variable: whether a consumer's web build must run today in one of the browsers listed. If it must, the three parts above are the work, and A2 still needs a map without viewshed there.
 
-### Android: Vulkan, not GLES
+### Android: Vulkan only, from Android 12, down to Vulkan 1.1
 
-Android is already a target: A2 builds `liba2map.so` for API 26 and runs on an API 35 emulator and a phone, on wgpu-native's Vulkan, and wgz has the `ANativeWindow` surface.
+Android is a target (ruled 2026-12-06). A2 already builds `liba2map.so` for API 26 and runs on an API 35 emulator and a phone, on wgpu-native's Vulkan. The GPU path, its floor and the Vulkan 1.1 slices are in `android.md`; in short:
 
-- GLES is not needed. Android's distribution dashboard (28 days to 2025-11-24, handhelds) has 7.4% of devices without Vulkan, and A2 requests Vulkan outright.
-- The port's floor is the gap: the same dashboard has 62% on Vulkan 1.1 and 26% on 1.3. Devices launched with Android 13 or later are expected to have 1.3.
-- wgpu-native also carries workarounds for Android drivers that the port has not met. This is one more reason Android's default waits for a run on a device ("Becoming the default").
-- Deciding variable: whether a consumer must run on Android devices other than the owner's own. If not, the owner's phone and the emulator decide, by measurement. If so, either Android stays on wgpu-native or the port gets a Vulkan 1.1 path (render pass and framebuffer objects, fences or `VK_KHR_timeline_semaphore`, the first synchronization API), which is its own design.
+- No GLES backend. 7.4% of handhelds have no Vulkan (Android's dashboard, 28 days to 2025-11-24); Google states GLES is no longer under feature development and is moving it onto ANGLE over Vulkan; and the reasons under "OpenGL / GLES" hold on mobile as they do on desktop.
+- The port's floor on Android is Android 12 (API 31): Chrome ships WebGPU on Vulkan only from Android 12 and blocks the Vulkan drivers of Android 11 and older.
+- The port needs a Vulkan 1.1 path there: 62% of handhelds report 1.1 and 26% report 1.3, and one APK cannot pick an implementation per device.
+- Until that path has run on devices, Android's default stays wgpu-native ("Becoming the default").
 
 ## Testing
 
@@ -164,7 +163,7 @@ Order: wgz prepares with the default unchanged; guitar-tutor, which depends on t
 
 ### Android
 
-The port has only been compiled for Android (`port-link`). A2 builds for API 26, whose baseline is Vulkan 1.1, and the port needs 1.3. A `test-android` step pushes the test exe to a running emulator (x86_64) or an attached device (arm64) with `adb` and runs it there. Android's default becomes `port` when the emulator and the owner's phone both pass. A device that reports less than 1.3 keeps Android on wgpu-native, and lowering the port's required version becomes its own task then.
+The port has only been compiled for Android (`port-link`). A2 builds for API 26, whose baseline is Vulkan 1.1, and the port needs 1.3. A `test-android` step pushes the test exe to a running emulator (x86_64) or an attached device (arm64) with `adb` and runs it there. Android's default becomes `port` when the Vulkan 1.1 path of `android.md` has landed and the emulator and the owner's phone both pass.
 
 ### guitar-tutor
 
