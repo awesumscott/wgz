@@ -491,7 +491,7 @@ fn endPass(dev: *Device, cmd: vc.VkCommandBuffer) void {
 fn imageSubresource(region: texture_mod.TexelRegion, tex: *const Texture, extent: texture_mod.Triple) vc.VkImageSubresourceLayers {
     const is_3d = tex.info.dimension == c.WGPUTextureDimension_3D;
     return .{
-        .aspectMask = @import("format.zig").vkAspectMask(tex.resolved.?, region.aspect),
+        .aspectMask = @import("vulkan/format.zig").aspectMask(tex.resolved.?, region.aspect),
         .mipLevel = region.mip,
         .baseArrayLayer = if (is_3d) 0 else region.origin.z,
         .layerCount = if (is_3d) 1 else extent.z,

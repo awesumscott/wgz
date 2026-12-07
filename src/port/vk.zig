@@ -66,8 +66,8 @@ pub const PFN_vkCreateXcbSurfaceKHR = ?*const fn (c.VkInstance, *const XcbSurfac
 
 // ---------------------------------------------------------------- results
 
-/// Every way a Vulkan call the port makes can fail.
-pub const Error = error{ OutOfHostMemory, OutOfDeviceMemory, DeviceLost, SurfaceLost, OutOfDate, Timeout, NotReady, PoolFull, Unknown };
+/// Every way a Vulkan call the port makes can fail: the backends' shared set.
+pub const Error = @import("hal.zig").Error;
 
 /// Maps a `VkResult` to success (`SUCCESS` and the other non-error codes, such as `INCOMPLETE` and `SUBOPTIMAL_KHR`) or an `Error`.
 pub fn check(r: c.VkResult) Error!void {

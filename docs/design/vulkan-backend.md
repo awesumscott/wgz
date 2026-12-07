@@ -196,7 +196,7 @@ Probes: a raw Vulkan program (translate-c'd `vulkan_core.h`, loader opened at ru
   - `maxInterStageShaderVariables` is `min(maxVertexOutputComponents, maxFragmentInputComponents) / 4 − 1`, which gives 31, as measured.
   - Nothing reads these, so parity with wgpu-native's numbers is not a goal. The port enforces what it reports.
 - `requestDevice`: features outside the adapter's, or limits beyond them, end the request with status `Error` and a message. Unset limits get the defaults. Several devices per adapter are allowed (the optional-feature test makes a second one).
-- Format table (`format.zig`): for each WebGPU format wgz can name it holds the VkFormat, texel size, aspects and the spec's capabilities (renderable, blendable, multisample, storage including feature-gated ones, sample types), intersected with `optimalTilingFeatures`.
+- Format table (`format.zig`): for each WebGPU format wgz can name it holds the texel size, aspects and the spec's capabilities (renderable, blendable, multisample, storage including feature-gated ones, sample types); `vulkan/format.zig` holds the VkFormats and turns `optimalTilingFeatures` and the sample counts into the neutral capabilities the core intersects them with.
   - `depth24plus` uses `X8_D24_UNORM_PACK32` if it is a depth attachment, else `D32_SFLOAT`.
   - `depth24plus-stencil8` uses `D24_UNORM_S8_UINT`, else `D32_SFLOAT_S8_UINT`.
   - `stencil8` uses `S8_UINT`, else either of those two (Arc lacks `S8_UINT`).

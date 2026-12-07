@@ -82,6 +82,7 @@ test {
     _ = @import("state.zig");
     _ = @import("vulkan/sync.zig");
     _ = @import("format.zig");
+    _ = @import("vulkan/format.zig");
     _ = @import("buffer.zig");
     _ = @import("texture.zig");
     _ = @import("encoder.zig");

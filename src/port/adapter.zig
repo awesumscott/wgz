@@ -8,6 +8,7 @@ const vk = @import("vk.zig");
 const object = @import("object.zig");
 const events = @import("events.zig");
 const format = @import("format.zig");
+const vk_format = @import("vulkan/format.zig");
 const shader_abi = @import("shader_abi");
 const Instance = @import("instance.zig").Instance;
 const Device = @import("device.zig").Device;
@@ -68,9 +69,9 @@ pub const Description = struct {
     /// Whether the device offers `VK_KHR_swapchain`.
     has_swapchain: bool = false,
     /// What the device can do with each VkFormat the format table uses (`optimalTilingFeatures`); everything by default.
-    format_props: format.Props = .{},
+    format_props: vk_format.Props = .{},
     /// The sample counts per kind of image (`VkPhysicalDeviceLimits` and `framebufferIntegerColorSampleCounts`).
-    sample_counts: format.SampleCounts = .{},
+    sample_counts: vk_format.SampleCounts = .{},
 
     /// `deviceName` as a slice.
     pub fn name(self: *const Description) []const u8 {
@@ -109,7 +110,7 @@ pub fn describe(gpa: Allocator, fns: *const vk.InstanceFns, physical: vc.VkPhysi
     d.max_buffer_size = m4.maxBufferSize;
     d.sample_counts = .of(&props.properties.limits, v12p.framebufferIntegerColorSampleCounts);
     fns.vkGetPhysicalDeviceMemoryProperties.?(physical, &d.memory);
-    d.format_props = format.Props.query(fns, physical);
+    d.format_props = vk_format.Props.query(fns, physical);
 
     var v12: vc.VkPhysicalDeviceVulkan12Features = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
     var feats: vc.VkPhysicalDeviceFeatures2 = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &v12 };
@@ -283,7 +284,7 @@ pub fn featureFromName(n: c.WGPUFeatureName) ?Feature {
 /// and with it `timestamp_query_inside_passes` (N3: Vulkan writes timestamps inside a render pass on any such device; not on
 /// Android, whose tile-based GPUs run a pass's draws per tile, so a timestamp between two draws measures nothing),
 /// `depth32float_stencil8` (c3), and from c4 `float32_filterable`, `float32_blendable` and `bgra8_unorm_storage` (each from the Vulkan
-/// format capabilities of the formats it names, `format.zig`); from N4 `rg11b10ufloat_renderable`, `texture_formats_tier1` and
+/// format capabilities of the formats it names, `formatsFor`); from N4 `rg11b10ufloat_renderable`, `texture_formats_tier1` and
 /// `texture_formats_tier2` (the format table's tiers, `format.tier1Supported`). The features the front end lacks are not
 /// reported; wgz's own features join as their slices land (native-features.md, "Slices").
 pub fn featuresFor(d: *const Description) FeatureSet {
@@ -292,16 +293,22 @@ pub fn featuresFor(d: *const Description) FeatureSet {
         set.insert(.timestamp_query);
         if (comptime !builtin.target.abi.isAndroid()) set.insert(.timestamp_query_inside_passes);
     }
-    if (format.depth32Stencil8Supported(&d.format_props)) set.insert(.depth32_float_stencil8);
-    if (format.float32FilterableSupported(&d.format_props)) set.insert(.float32_filterable);
-    if (format.float32BlendableSupported(&d.format_props)) set.insert(.float32_blendable);
-    if (format.bgra8StorageSupported(&d.format_props)) set.insert(.bgra8_unorm_storage);
-    if (format.rg11b10RenderableSupported(&d.format_props)) set.insert(.rg11b10_ufloat_renderable);
-    if (format.tier1Supported(&d.format_props, d.features.shader_storage_image_extended_formats)) {
+    const formats = formatsFor(d);
+    if (format.depth32Stencil8Supported(&formats)) set.insert(.depth32_float_stencil8);
+    if (format.float32FilterableSupported(&formats)) set.insert(.float32_filterable);
+    if (format.float32BlendableSupported(&formats)) set.insert(.float32_blendable);
+    if (format.bgra8StorageSupported(&formats)) set.insert(.bgra8_unorm_storage);
+    if (format.rg11b10RenderableSupported(&formats)) set.insert(.rg11b10_ufloat_renderable);
+    if (format.tier1Supported(&formats, d.features.shader_storage_image_extended_formats)) {
         set.insert(.texture_formats_tier1);
-        if (format.tier2Supported(&d.format_props)) set.insert(.texture_formats_tier2);
+        if (format.tier2Supported(&formats)) set.insert(.texture_formats_tier2);
     }
     return set;
+}
+
+/// What `d` offers of each format (`vulkan/format.zig`, from its format features and sample counts).
+pub fn formatsFor(d: *const Description) format.Formats {
+    return vk_format.formatsOf(&d.format_props, d.sample_counts);
 }
 
 /// Adds to `set` the features its features imply (WebGPU's "Feature Dependencies": a device created with one has the other):
@@ -478,6 +485,8 @@ pub const Adapter = struct {
     desc: Description,
     features: FeatureSet,
     limits: Limits,
+    /// What the device offers of each format, from `desc` (`formatsFor`).
+    formats: format.Formats,
 
     pub const kind: object.Kind = .adapter;
 
@@ -492,6 +501,7 @@ pub const Adapter = struct {
             .desc = desc.*,
             .features = featuresFor(desc),
             .limits = limitsFor(desc),
+            .formats = formatsFor(desc),
         };
         return self;
     }

@@ -320,7 +320,7 @@ fn resolveProblem(dev: *const Device, view: *const TextureView, target: *const T
     if (target.texture.info.format != view.texture.info.format) return .init("has a resolve target of another format");
     if (!errors.validation) return null;
     if (target.info.usage & c.WGPUTextureUsage_RenderAttachment == 0) return .init("has a resolve target that lacks the RENDER_ATTACHMENT usage");
-    if (!format.resolvable(view.texture.resolved.?.spec)) return .print("has the format {s}, which does not resolve", .{view.texture.resolved.?.spec.name});
+    if (!view.texture.resolved.?.caps.contains(.resolve)) return .print("has the format {s}, which does not resolve", .{view.texture.resolved.?.spec.name});
     for (earlier) |att| {
         const other: *const TextureView = object.cast(TextureView, att.view, "wgpuCommandEncoderBeginRenderPass");
         const same_target = other.texture == target.texture and other.info.base_mip == target.info.base_mip and other.info.base_layer == target.info.base_layer;

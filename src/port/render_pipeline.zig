@@ -11,6 +11,7 @@ const object = @import("object.zig");
 const events = @import("events.zig");
 const errors = @import("errors.zig");
 const format = @import("format.zig");
+const vk_format = @import("vulkan/format.zig");
 const adapter_mod = @import("adapter.zig");
 const layout_mod = @import("layout.zig");
 const shader_mod = @import("shader.zig");
@@ -291,13 +292,13 @@ fn formatFeatureMissing(spec: *const format.Spec, features: adapter_mod.FeatureS
 
 /// Why `targets` are not valid color targets of a pipeline on a device with `limits` and `features` whose formats the device
 /// resolves through `props`, or null.
-pub fn targetsProblem(targets: []const c.WGPUColorTargetState, limits: *const c.WGPULimits, features: adapter_mod.FeatureSet, props: *const format.Props) ?events.Message {
+pub fn targetsProblem(targets: []const c.WGPUColorTargetState, limits: *const c.WGPULimits, features: adapter_mod.FeatureSet, formats: *const format.Formats) ?events.Message {
     if (targets.len > limits.maxColorAttachments) return .print("{d} color targets are above maxColorAttachments {d}", .{ targets.len, limits.maxColorAttachments });
     var bytes: u32 = 0;
     for (targets, 0..) |t, i| {
         if (t.format == c.WGPUTextureFormat_Undefined) return .print("color target {d} is null, which the port does not support yet", .{i});
         const spec = format.spec(t.format) orelse return .print("color target {d} has the unknown format {d}", .{ i, t.format });
-        const resolved = format.resolve(t.format, props) orelse return .print("the format {s} of color target {d} is not supported by this device", .{ spec.name, i });
+        const resolved = format.resolve(t.format, formats) orelse return .print("the format {s} of color target {d} is not supported by this device", .{ spec.name, i });
         if (t.writeMask & ~@as(u64, c.WGPUColorWriteMask_All) != 0) return .print("color target {d} has the write mask bits 0x{x}, which name no channel", .{ i, t.writeMask });
         if (formatFeatureMissing(spec, features)) return .print("the format {s} of color target {d} needs a feature the device was not created with", .{ spec.name, i });
         if (!spec.renderable(features) or spec.isDepthStencil()) return .print("color target {d} has the format {s}, which is not a color render target", .{ i, spec.name });
@@ -592,12 +593,12 @@ pub const RenderPipeline = struct {
         const buffers: []const c.WGPUVertexBufferLayout = if (desc.vertex.bufferCount != 0) desc.vertex.buffers[0..desc.vertex.bufferCount] else &.{};
         if (vertexLayoutProblem(buffers, &dev.limits)) |m| return self.fail("{s}", .{m.text()});
         if (desc.fragment == null and desc.depthStencil == null) return self.fail("a pipeline needs a fragment stage or a depth-stencil state", .{});
-        if (targetsProblem(targets, &dev.limits, dev.features, &dev.adapter.desc.format_props)) |m| return self.fail("{s}", .{m.text()});
+        if (targetsProblem(targets, &dev.limits, dev.features, &dev.adapter.formats)) |m| return self.fail("{s}", .{m.text()});
         var depth_stencil: ?*const c.WGPUDepthStencilState = null;
         var depth_resolved: ?format.Resolved = null;
         if (desc.depthStencil) |ds| {
             depth_stencil = ds;
-            const resolved = format.resolve(ds.*.format, &dev.adapter.desc.format_props) orelse return self.fail("the depth-stencil format {d} is not supported by this device", .{ds.*.format});
+            const resolved = format.resolve(ds.*.format, &dev.adapter.formats) orelse return self.fail("the depth-stencil format {d} is not supported by this device", .{ds.*.format});
             if (depthStencilProblem(ds, resolved, dev.features, topo)) |m| return self.fail("{s}", .{m.text()});
             depth_resolved = resolved;
         }
@@ -750,7 +751,7 @@ pub const RenderPipeline = struct {
         const color_formats = try a.alloc(vc.VkFormat, src.targets.len);
         const attachments = try a.alloc(vc.VkPipelineColorBlendAttachmentState, src.targets.len);
         for (src.targets, color_formats, attachments) |t, *f, *att| {
-            f.* = format.resolve(t.format, &dev.adapter.desc.format_props).?.vk_format;
+            f.* = vk_format.vkFormat(format.resolve(t.format, &dev.adapter.formats).?);
             att.* = .{ .colorWriteMask = @intCast(t.writeMask) };
             if (t.blend) |blend| {
                 const color = blendComponent(blend.*.color);
@@ -784,8 +785,8 @@ pub const RenderPipeline = struct {
         if (src.depth_stencil) |ds| {
             const r = src.depth_resolved.?;
             depth_info = depthStencilInfo(ds, r.spec);
-            if (r.spec.aspects.depth) rendering.depthAttachmentFormat = r.vk_format;
-            if (r.spec.aspects.stencil) rendering.stencilAttachmentFormat = r.vk_format;
+            if (r.spec.aspects.depth) rendering.depthAttachmentFormat = vk_format.vkFormat(r);
+            if (r.spec.aspects.stencil) rendering.stencilAttachmentFormat = vk_format.vkFormat(r);
         }
         const info: vc.VkGraphicsPipelineCreateInfo = .{
             .sType = vc.VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
@@ -1013,7 +1014,7 @@ test "blend factors and operations map to Vulkan's, with the WebGPU defaults fil
 test "target rules: formats, write mask, blending and the per-sample byte limit" {
     if (!errors.validation) return error.SkipZigTest;
     var l = defaultLimits();
-    const props: format.Props = .{};
+    const props: format.Formats = .all;
     const none = adapter_mod.FeatureSet.empty;
     const rgba = target(c.WGPUTextureFormat_RGBA8Unorm, c.WGPUColorWriteMask_All);
     try testing.expect(targetsProblem(&.{rgba}, &l, none, &props) == null);
@@ -1047,8 +1048,8 @@ test "target rules: formats, write mask, blending and the per-sample byte limit"
     l.maxColorAttachments = 8;
     l.maxColorAttachmentBytesPerSample = 7;
     try testing.expectEqualStrings("the color targets take 8 bytes per sample, above maxColorAttachmentBytesPerSample 7", targetsProblem(&.{ rgba, rgba }, &l, none, &props).?.text());
-    var noblend: format.Props = .{};
-    noblend.set(vc.VK_FORMAT_R8G8B8A8_UNORM, vc.VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | vc.VK_FORMAT_FEATURE_TRANSFER_DST_BIT | vc.VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT);
+    var noblend: format.Formats = .all;
+    noblend.without(c.WGPUTextureFormat_RGBA8Unorm, .initOne(.blend));
     blended.blend = &alpha;
     l.maxColorAttachmentBytesPerSample = 32;
     try testing.expectEqualStrings("this device cannot blend the format rgba8unorm", targetsProblem(&.{blended}, &l, none, &noblend).?.text());

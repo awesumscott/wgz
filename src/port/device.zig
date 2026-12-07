@@ -375,16 +375,21 @@ pub const Device = struct {
 
     // ------------------------------------------------------------ memory
 
+    /// Vulkan's memory categories (`alloc.Category`): buffers, and optimal-tiling images, kept apart so that
+    /// `bufferImageGranularity` never applies.
+    const memory_linear: alloc.Category = 0;
+    const memory_optimal: alloc.Category = 1;
+
     fn memoryBackend(self: *Device) alloc.Backend {
         return .{ .ctx = self, .allocate = backendAllocate, .free = backendFree };
     }
 
-    fn backendAllocate(ctx: *anyopaque, memory_type: u32, size: u64, dedicated_for: u64, kind_: alloc.Kind) vk.Error!alloc.Memory {
+    fn backendAllocate(ctx: *anyopaque, memory_type: u32, size: u64, dedicated_for: u64, category: alloc.Category) vk.Error!alloc.Memory {
         const self: *Device = @ptrCast(@alignCast(ctx));
         const dedicated: vc.VkMemoryDedicatedAllocateInfo = .{
             .sType = vc.VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
-            .buffer = if (kind_ == .linear) vk.handleFrom(vc.VkBuffer, dedicated_for) else null,
-            .image = if (kind_ == .optimal) vk.handleFrom(vc.VkImage, dedicated_for) else null,
+            .buffer = if (category == memory_linear) vk.handleFrom(vc.VkBuffer, dedicated_for) else null,
+            .image = if (category == memory_optimal) vk.handleFrom(vc.VkImage, dedicated_for) else null,
         };
         const info: vc.VkMemoryAllocateInfo = .{
             .sType = vc.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
@@ -442,7 +447,7 @@ pub const Device = struct {
             .size = need,
             .alignment = alignment,
             .memory_type = memory_type,
-            .kind = .linear,
+            .category = memory_linear,
             .prefers_dedicated = dedicated.prefersDedicatedAllocation != 0 or dedicated.requiresDedicatedAllocation != 0,
             .resource = vk.handleBits(buf),
         });
@@ -480,7 +485,7 @@ pub const Device = struct {
             .size = req.memoryRequirements.size,
             .alignment = req.memoryRequirements.alignment,
             .memory_type = memory_type,
-            .kind = .optimal,
+            .category = memory_optimal,
             .prefers_dedicated = dedicated.prefersDedicatedAllocation != 0 or dedicated.requiresDedicatedAllocation != 0,
             .resource = vk.handleBits(image),
         });

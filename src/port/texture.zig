@@ -13,6 +13,7 @@ const events = @import("events.zig");
 const errors = @import("errors.zig");
 const alloc = @import("alloc.zig");
 const format = @import("format.zig");
+const vk_format = @import("vulkan/format.zig");
 const state_mod = @import("state.zig");
 const adapter_mod = @import("adapter.zig");
 const device_mod = @import("device.zig");
@@ -105,9 +106,8 @@ pub fn maxMips(width: u32, height: u32, depth: u32) u32 {
 pub const Capabilities = struct {
     limits: *const adapter_mod.Limits,
     features: adapter_mod.FeatureSet,
-    props: *const format.Props,
-    /// The sample counts the device supports per kind of image.
-    samples: format.SampleCounts = .{},
+    /// What the device offers of each format.
+    formats: *const format.Formats,
 };
 
 /// Why `info` makes no texture on a device with `caps`, or null. The structural problems (nothing sensible to create) are always
@@ -115,7 +115,7 @@ pub const Capabilities = struct {
 pub fn descriptorProblem(buf: []u8, info: Info, view_format_count: usize, caps: Capabilities) ?[]const u8 {
     if (info.dimension != c.WGPUTextureDimension_1D and info.dimension != c.WGPUTextureDimension_2D and info.dimension != c.WGPUTextureDimension_3D) return "the dimension is not 1D, 2D or 3D";
     if (info.width == 0 or info.height == 0 or info.depth_or_layers == 0) return std.fmt.bufPrint(buf, "the size {d}x{d}x{d} has a zero dimension", .{ info.width, info.height, info.depth_or_layers }) catch "the size has a zero dimension";
-    const resolved = format.resolve(info.format, caps.props) orelse return std.fmt.bufPrint(buf, "the format {d} is not supported by this device", .{info.format}) catch "the format is not supported";
+    const resolved = format.resolve(info.format, caps.formats) orelse return std.fmt.bufPrint(buf, "the format {d} is not supported by this device", .{info.format}) catch "the format is not supported";
     if (info.mip_levels == 0 or info.mip_levels > maxMips(info.width, info.height, info.depth())) return std.fmt.bufPrint(buf, "the mip level count {d} is not between 1 and {d}", .{ info.mip_levels, maxMips(info.width, info.height, info.depth()) }) catch "the mip level count is out of range";
     if (info.sample_count != 1 and info.sample_count != 4) return std.fmt.bufPrint(buf, "the sample count {d} is not 1 or 4", .{info.sample_count}) catch "the sample count is not 1 or 4";
     if (info.sample_count != 1) {
@@ -155,7 +155,7 @@ pub fn descriptorProblem(buf: []u8, info: Info, view_format_count: usize, caps: 
     if (info.sample_count != 1) {
         if (!spec.multisample) return std.fmt.bufPrint(buf, "the format {s} cannot be multisampled", .{spec.name}) catch "the format cannot be multisampled";
         if (info.usage & usage_attachment == 0) return "a multisampled texture is a render attachment";
-        if (!format.fourSamples(resolved, info.usage, caps.samples)) return std.fmt.bufPrint(buf, "this device cannot multisample {s} with this usage", .{spec.name}) catch "the device cannot multisample the format";
+        if (!format.fourSamples(resolved, info.usage)) return std.fmt.bufPrint(buf, "this device cannot multisample {s} with this usage", .{spec.name}) catch "the device cannot multisample the format";
     }
     if (info.usage & usage_attachment != 0 and !spec.renderable(caps.features)) return std.fmt.bufPrint(buf, "the format {s} cannot be a render attachment", .{spec.name}) catch "the format cannot be a render attachment";
     if (info.usage & usage_storage != 0) {
@@ -278,7 +278,7 @@ pub fn imageInfo(info: Info, r: format.Resolved) vc.VkImageCreateInfo {
             c.WGPUTextureDimension_3D => vc.VK_IMAGE_TYPE_3D,
             else => vc.VK_IMAGE_TYPE_2D,
         },
-        .format = r.vk_format,
+        .format = vk_format.vkFormat(r),
         .extent = .{ .width = info.width, .height = info.height, .depth = if (is_3d) info.depth_or_layers else 1 },
         .mipLevels = info.mip_levels,
         .arrayLayers = info.layers(),
@@ -371,7 +371,7 @@ pub fn bufferImageRegion(info: Info, r: format.Resolved, region: TexelRegion, ex
         .bufferOffset = offset,
         .bufferRowLength = row_texels,
         .bufferImageHeight = image_rows,
-        .imageSubresource = .{ .aspectMask = format.vkAspectMask(r, region.aspect), .mipLevel = region.mip, .baseArrayLayer = if (is_3d) 0 else region.origin.z, .layerCount = if (is_3d) 1 else extent.z },
+        .imageSubresource = .{ .aspectMask = vk_format.aspectMask(r, region.aspect), .mipLevel = region.mip, .baseArrayLayer = if (is_3d) 0 else region.origin.z, .layerCount = if (is_3d) 1 else extent.z },
         .imageOffset = .{ .x = @intCast(region.origin.x), .y = @intCast(region.origin.y), .z = if (is_3d) @intCast(region.origin.z) else 0 },
         .imageExtent = .{ .width = extent.x, .height = extent.y, .depth = if (is_3d) extent.z else 1 },
     };
@@ -537,13 +537,13 @@ pub const Texture = struct {
         var text: [256]u8 = undefined;
         var lost: ?events.Entry = null;
         var problem: ?struct { kind: errors.Kind, message: []const u8 } = null;
-        const caps: Capabilities = .{ .limits = &dev.limits, .features = dev.features, .props = &dev.adapter.desc.format_props, .samples = dev.adapter.desc.sample_counts };
+        const caps: Capabilities = .{ .limits = &dev.limits, .features = dev.features, .formats = &dev.adapter.formats };
         if (dev.isLost()) {
             self.object.setState(.invalid);
         } else if (descriptorProblem(&text, self.info, desc.viewFormatCount, caps)) |m| {
             problem = .{ .kind = .validation, .message = m };
         } else {
-            self.resolved = format.resolve(self.info.format, caps.props).?;
+            self.resolved = format.resolve(self.info.format, caps.formats).?;
             dev.mutex.lock();
             self.allocateLocked() catch |e| {
                 if (e == error.DeviceLost) {
@@ -646,7 +646,7 @@ pub const Texture = struct {
 
     /// The Vulkan aspects of the image (valid textures only).
     pub fn imageAspects(self: *const Texture) vc.VkImageAspectFlags {
-        return self.resolved.?.imageAspects();
+        return vk_format.imageAspects(self.resolved.?);
     }
 
     /// `wgpuTextureCreateView`: a view for `desc` (null means the defaults), valid or invalid after reporting why.
@@ -720,9 +720,9 @@ pub const TextureView = struct {
             .sType = vc.VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
             .image = tex.image,
             .viewType = vkViewType(self.info.dimension),
-            .format = r.vk_format,
+            .format = vk_format.vkFormat(r),
             .subresourceRange = .{
-                .aspectMask = format.vkAspectMask(r, self.info.aspect),
+                .aspectMask = vk_format.aspectMask(r, self.info.aspect),
                 .baseMipLevel = self.info.base_mip,
                 .levelCount = self.info.mip_count,
                 .baseArrayLayer = self.info.base_layer,
@@ -767,8 +767,8 @@ fn info2d(w: u32, h: u32, layers: u32, mips: u32, usage: u64) Info {
     return .{ .dimension = c.WGPUTextureDimension_2D, .width = w, .height = h, .depth_or_layers = layers, .mip_levels = mips, .sample_count = 1, .format = c.WGPUTextureFormat_RGBA8Unorm, .usage = usage };
 }
 
-fn capsOf(l: *const adapter_mod.Limits, p: *const format.Props, features: adapter_mod.FeatureSet) Capabilities {
-    return .{ .limits = l, .features = features, .props = p };
+fn capsOf(l: *const adapter_mod.Limits, p: *const format.Formats, features: adapter_mod.FeatureSet) Capabilities {
+    return .{ .limits = l, .features = features, .formats = p };
 }
 
 test "sampled bindings use GENERAL on textures that can be attachments or storage, the read-only layout otherwise" {
@@ -805,7 +805,7 @@ test "a descriptor with an undefined dimension is 2D" {
 test "texture descriptors: structural problems are always reported, WebGPU's rules by validating builds" {
     var buf: [256]u8 = undefined;
     const limits = adapter_mod.defaultLimits();
-    const props: format.Props = .{};
+    const props: format.Formats = .all;
     const cp = capsOf(&limits, &props, .empty);
     const ok = info2d(16, 16, 1, 5, usage_copy_dst | usage_binding | usage_attachment);
     try t.expect(descriptorProblem(&buf, ok, 0, cp) == null);
@@ -848,7 +848,7 @@ test "texture descriptors: the WebGPU usage, format and dimension rules" {
     if (!errors.validation) return error.SkipZigTest;
     var buf: [256]u8 = undefined;
     const limits = adapter_mod.defaultLimits();
-    const props: format.Props = .{};
+    const props: format.Formats = .all;
     const cp = capsOf(&limits, &props, .empty);
     const base = info2d(16, 16, 1, 1, usage_copy_dst);
     const Case = struct { mutate: *const fn (*Info) void, message: []const u8 };
@@ -979,8 +979,8 @@ test "a device that cannot do what the usage asks for says so" {
     if (!errors.validation) return error.SkipZigTest;
     var buf: [256]u8 = undefined;
     const limits = adapter_mod.defaultLimits();
-    var props: format.Props = .{};
-    props.set(vc.VK_FORMAT_R8G8B8A8_UNORM, vc.VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | vc.VK_FORMAT_FEATURE_TRANSFER_DST_BIT | vc.VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT);
+    var props: format.Formats = .all;
+    props.without(c.WGPUTextureFormat_RGBA8Unorm, .initOne(.sampled));
     const cp = capsOf(&limits, &props, .empty);
     try t.expectEqualStrings("this device cannot use rgba8unorm for sampling", descriptorProblem(&buf, info2d(4, 4, 1, 1, usage_binding), 0, cp).?);
     try t.expect(descriptorProblem(&buf, info2d(4, 4, 1, 1, usage_attachment), 0, cp) == null);
@@ -990,15 +990,16 @@ test "four samples need the format to multisample in WebGPU and the device to su
     if (!errors.validation) return error.SkipZigTest;
     var buf: [256]u8 = undefined;
     const limits = adapter_mod.defaultLimits();
-    const props: format.Props = .{};
+    const props: format.Formats = .all;
     var i = info2d(4, 4, 1, 1, usage_attachment | usage_binding);
     i.sample_count = 4;
     i.format = c.WGPUTextureFormat_R32Uint;
     try t.expectEqualStrings("the format r32uint cannot be multisampled", descriptorProblem(&buf, i, 0, capsOf(&limits, &props, .empty)).?);
     i.format = c.WGPUTextureFormat_RGBA8Uint;
     try t.expect(descriptorProblem(&buf, i, 0, capsOf(&limits, &props, .empty)) == null);
-    var cp = capsOf(&limits, &props, .empty);
-    cp.samples.integer_color = vc.VK_SAMPLE_COUNT_1_BIT;
+    var no_int = props;
+    no_int.without(c.WGPUTextureFormat_RGBA8Uint, .initOne(.four_samples));
+    const cp = capsOf(&limits, &no_int, .empty);
     try t.expectEqualStrings("this device cannot multisample rgba8uint with this usage", descriptorProblem(&buf, i, 0, cp).?);
     i.format = c.WGPUTextureFormat_RGBA8Unorm;
     try t.expect(descriptorProblem(&buf, i, 0, cp) == null);
@@ -1142,7 +1143,7 @@ test "view types, image usage and image create info" {
     try t.expectEqual(@as(vc.VkImageViewType, vc.VK_IMAGE_VIEW_TYPE_CUBE), vkViewType(c.WGPUTextureViewDimension_Cube));
     try t.expectEqual(@as(vc.VkImageViewType, vc.VK_IMAGE_VIEW_TYPE_CUBE_ARRAY), vkViewType(c.WGPUTextureViewDimension_CubeArray));
     try t.expectEqual(@as(vc.VkImageViewType, vc.VK_IMAGE_VIEW_TYPE_3D), vkViewType(c.WGPUTextureViewDimension_3D));
-    const props: format.Props = .{};
+    const props = vk_format.formatsOf(&.{}, .{});
     const color = format.resolve(c.WGPUTextureFormat_RGBA8Unorm, &props).?;
     const depth = format.resolve(c.WGPUTextureFormat_Depth32Float, &props).?;
     // Every image is a transfer destination, for zero-init.
@@ -1258,7 +1259,7 @@ test "regions of one texture overlap when the mip is shared and the layers or sl
 }
 
 test "buffer-image regions: layers for 2D, slices for 3D, a stencil aspect on a combined image" {
-    const props: format.Props = .{};
+    const props = vk_format.formatsOf(&.{}, .{});
     const rgba = format.resolve(c.WGPUTextureFormat_RGBA8Unorm, &props).?;
     const flat = bufferImageRegion(info2d(8, 8, 4, 2, 0), rgba, .{ .mip = 1, .origin = .{ .x = 1, .y = 2, .z = 1 }, .aspect = .all }, .{ .x = 3, .y = 2, .z = 2 }, 64, 64, 16);
     try t.expectEqual(@as(u64, 64), flat.bufferOffset);
@@ -1277,8 +1278,9 @@ test "buffer-image regions: layers for 2D, slices for 3D, a stencil aspect on a 
     try t.expectEqual(@as(u32, 3), deep.imageExtent.depth);
     try t.expectEqual(@as(u32, 0), deep.imageSubresource.baseArrayLayer);
     try t.expectEqual(@as(u32, 1), deep.imageSubresource.layerCount);
-    var no_s8: format.Props = .{};
-    no_s8.set(vc.VK_FORMAT_S8_UINT, 0);
+    var no_s8_props: vk_format.Props = .{};
+    no_s8_props.set(vc.VK_FORMAT_S8_UINT, 0);
+    const no_s8 = vk_format.formatsOf(&no_s8_props, .{});
     const stencil = format.resolve(c.WGPUTextureFormat_Stencil8, &no_s8).?;
     const s = bufferImageRegion(info2d(4, 4, 1, 1, 0), stencil, .{ .mip = 0, .origin = .{}, .aspect = .stencil }, .{ .x = 4, .y = 4, .z = 1 }, 0, 4, 4);
     try t.expectEqual(@as(vc.VkImageAspectFlags, vc.VK_IMAGE_ASPECT_STENCIL_BIT), s.imageSubresource.aspectMask);

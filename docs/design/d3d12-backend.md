@@ -67,17 +67,17 @@ The tracker ends at a `Change`; encoding begins at `hal.sync`.
 ### Formats
 
 - Core `format.zig` keeps `Spec` (texel size, aspects, the spec's capabilities, copy and aspect rules) and loses its `VkFormat`.
-- A backend fills, per WebGPU format, `Resolved { native: u32, caps }` at adapter time. `caps` is a neutral set: sampled, linear filter, colour attachment, blend, depth-stencil attachment, four samples, resolve, storage write, storage read-write. The feature helpers (`float32FilterableSupported` and the rest) read `caps`.
-- Vulkan: its candidate lists and `optimalTilingFeatures`, as now.
+- A backend fills, per WebGPU format, `Resolved { native: u32, caps }` at adapter time (`format.Formats`, the adapter's `formats`). `caps` is a neutral set: sampled, linear filter, colour attachment, blend, depth-stencil attachment, four samples as an attachment and four samples as a sampled texture (Vulkan's counts differ per usage, D3D12's `MULTISAMPLE_RENDERTARGET` and `MULTISAMPLE_LOAD`), resolve, storage write, storage read-write. The feature helpers (`float32FilterableSupported` and the rest) read `caps`.
+- Vulkan (`vulkan/format.zig`): its candidate lists, `optimalTilingFeatures` and sample counts, as before; a storage image is both storage capabilities, and resolve is the spec's rule.
 - D3D12: `d3d12/format.zig` holds the resource format (typeless for depth and for formats with an sRGB sibling), the view formats, and `CheckFeatureSupport(FORMAT_SUPPORT)`. `depth24plus` is `D32_FLOAT`; `depth24plus-stencil8` and `stencil8` are `D24_UNORM_S8_UINT`; the stencil aspect is plane 1.
 
 ### Memory
 
 `alloc.zig` is a library the backends call, not something the core sees.
 
-- Its error set becomes `hal.Error`, and `Kind` becomes a backend-defined category index. Vulkan passes linear and optimal. D3D12 passes buffer, texture and render-or-depth texture, which is resource heap tier 1's separation, used on every tier so there is one path.
+- Its error set is `hal.Error`, and a pool's category is a backend-defined index (`alloc.Category`). Vulkan passes linear and optimal. D3D12 passes buffer, texture and render-or-depth texture, which is resource heap tier 1's separation, used on every tier so there is one path.
 - D3D12 memory types are the heap types: `DEFAULT`, `UPLOAD` (`MAP_WRITE` and staging), `READBACK` (`MAP_READ`). WebGPU already limits `MAP_WRITE` to `COPY_SRC` and `MAP_READ` to `COPY_DST`, which is what those heaps allow. Blocks are `ID3D12Heap`s with placed resources; a dedicated request is a committed resource. A heap cannot be mapped, so the allocation carries no pointer and a mappable buffer maps itself once.
-- The same free-list code hands out descriptor ranges (below), in units of one descriptor.
+- The same free-list code hands out descriptor ranges (below), in units of one descriptor: `alloc.Ranges`, over one fixed heap, `PoolFull` when it has no room.
 - Zero-init stays in the core (the bit per subresource, the load-op rewrite). `clearBuffer` is `vkCmdFillBuffer` or a copy from a zeroed upload chunk. `clearTexture` is `vkCmdClear*Image`, or on D3D12 `ClearRenderTargetView`/`ClearDepthStencilView` for a texture created renderable and a copy from a zeroed upload chunk otherwise. A placed render target is always cleared or fully copied before use, which the load-op rewrite already guarantees.
 
 ### The fake drivers

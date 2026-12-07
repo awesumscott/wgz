@@ -17,15 +17,17 @@ const backend_bindings = [_][]const u8{ "vk.zig", "d3d12.zig" };
 /// Files outside the backend directories that still import a backend's bindings because the port split has not reached them yet.
 /// Each split slice moves the backend halves of its files out and takes them off; an entry that no longer imports one is reported.
 const not_yet_split = [_][]const u8{
-    "src/port/adapter.zig",       "src/port/alloc.zig",              "src/port/bind_group.zig",      "src/port/buffer.zig",
-    "src/port/buffer_tests.zig",  "src/port/compute_tests.zig",      "src/port/copy_tests.zig",      "src/port/depth_tests.zig",
-    "src/port/device.zig",        "src/port/driver_fault_tests.zig", "src/port/driver_tests.zig",    "src/port/ext.zig",
-    "src/port/fake_vk.zig",       "src/port/format.zig",             "src/port/instance.zig",        "src/port/layout.zig",
-    "src/port/pass_tests.zig",    "src/port/pipeline.zig",           "src/port/port.zig",            "src/port/query.zig",
-    "src/port/query_tests.zig",   "src/port/queue.zig",              "src/port/render_pipeline.zig", "src/port/render_tests.zig",
-    "src/port/review_tests.zig",  "src/port/sampler.zig",            "src/port/sampling_tests.zig",  "src/port/shader.zig",
-    "src/port/surface.zig",       "src/port/surface_tests.zig",      "src/port/texture.zig",         "src/port/texture_fault_tests.zig",
-    "src/port/texture_tests.zig", "src/port/translate.zig",
+    "src/port/adapter.zig",        "src/port/bind_group.zig",    "src/port/buffer.zig",
+    "src/port/buffer_tests.zig",   "src/port/compute_tests.zig", "src/port/copy_tests.zig",
+    "src/port/depth_tests.zig",    "src/port/device.zig",        "src/port/driver_fault_tests.zig",
+    "src/port/driver_tests.zig",   "src/port/ext.zig",           "src/port/fake_vk.zig",
+    "src/port/instance.zig",       "src/port/layout.zig",        "src/port/pass_tests.zig",
+    "src/port/pipeline.zig",       "src/port/port.zig",          "src/port/query.zig",
+    "src/port/query_tests.zig",    "src/port/queue.zig",         "src/port/render_pipeline.zig",
+    "src/port/render_tests.zig",   "src/port/review_tests.zig",  "src/port/sampler.zig",
+    "src/port/sampling_tests.zig", "src/port/shader.zig",        "src/port/surface.zig",
+    "src/port/surface_tests.zig",  "src/port/texture.zig",       "src/port/texture_fault_tests.zig",
+    "src/port/texture_tests.zig",  "src/port/translate.zig",
 };
 
 /// A tracked file and its contents.

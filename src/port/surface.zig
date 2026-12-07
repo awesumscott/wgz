@@ -687,7 +687,7 @@ pub const Surface = struct {
                 return false;
             },
         };
-        const resolved = format.resolve(cfg.format, &adapter.desc.format_props) orelse {
+        const resolved = format.resolve(cfg.format, &adapter.formats) orelse {
             p.fail(dev, .validation, .print("the device cannot make textures of the format {d}", .{cfg.format}));
             return false;
         };

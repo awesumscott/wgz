@@ -9,6 +9,7 @@ const vk = @import("vk.zig");
 const object = @import("object.zig");
 const errors = @import("errors.zig");
 const format = @import("format.zig");
+const vk_format = @import("vulkan/format.zig");
 const adapter_mod = @import("adapter.zig");
 const instance_mod = @import("instance.zig");
 const device_mod = @import("device.zig");
@@ -29,9 +30,10 @@ const process = c.WGPUCallbackMode_AllowProcessEvents;
 // ---------------------------------------------------------------- capability mapping
 
 test "the surface formats are the VkFormats the format table makes of the same WebGPU formats" {
+    const vk_all = vk_format.formatsOf(&.{}, .{});
     for (surface_mod.surface_formats) |p| {
         const spec = format.spec(p.wgpu).?;
-        try t.expectEqual(p.vk, spec.candidates[0]);
+        try t.expectEqual(p.vk, vk_format.vkFormat(format.resolve(p.wgpu, &vk_all).?));
         try t.expect(spec.render and !spec.isDepthStencil());
     }
 }
@@ -228,7 +230,7 @@ test "the pre-transform is the surface's own when allowed (a rotated device is n
 }
 
 test "the image usage keeps what the surface supports, TRANSFER_DST included only when it does" {
-    const r = format.resolve(c.WGPUTextureFormat_BGRA8Unorm, &(format.Props{})).?;
+    const r = format.resolve(c.WGPUTextureFormat_BGRA8Unorm, &format.Formats.all).?;
     const all = vc.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vc.VK_IMAGE_USAGE_TRANSFER_DST_BIT | vc.VK_IMAGE_USAGE_SAMPLED_BIT;
     try t.expectEqual(@as(vc.VkImageUsageFlags, vc.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vc.VK_IMAGE_USAGE_TRANSFER_DST_BIT), surface_mod.imageUsage(c.WGPUTextureUsage_RenderAttachment, r, all));
     try t.expectEqual(@as(vc.VkImageUsageFlags, vc.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT), surface_mod.imageUsage(c.WGPUTextureUsage_RenderAttachment, r, vc.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT));
