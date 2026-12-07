@@ -1,13 +1,16 @@
 //! `android_test`: runs a headless test exe on an Android device or emulator over `adb` (the `test-android` step, docs/design/android.md,
-//! "Tests"). No APK: the exe is pushed to `/data/local/tmp` and run with `adb shell`.
+//! "Tests"). No APK: the exe is pushed to `/data/local/tmp` and run with `adb shell`. With `--apk` it installs and starts an APK
+//! instead and waits for a line in logcat (`test-android-apk`).
 //!
 //! usage: android_test [--platform-tools <dir>] (--exe <abi> <path>)...
+//!        android_test [--platform-tools <dir>] --apk <path> <package> <log tag> <text>
 //!
 //! `adb` is `<dir>/adb` (or `adb.exe`) when `--platform-tools` is given; otherwise the pinned default directory when it holds one,
 //! else the first on `PATH`. The device is `ANDROID_SERIAL` when set, else the only one attached. The exe run is the first of the
 //! device's ABIs (`ro.product.cpu.abilist`, in its order) that one was given for. Prints the lines of the run that are not a passing
 //! test, then `<model> (<abi>, API <n>): <p> passed, <s> skipped, <f> failed`; exits non-zero when anything failed, the exe
-//! died, or no `adb`, device or matching ABI was found, naming which.
+//! died, or no `adb`, device or matching ABI was found, naming which. An APK is installed (`-r -t`), its `NativeActivity` started,
+//! and logcat read for up to `log_wait_ms` until a line under `<log tag>` holds `<text>`; then the app is stopped.
 const std = @import("std");
 const builtin = @import("builtin");
 
@@ -150,17 +153,24 @@ pub fn pickAbi(abilist: []const u8, have: []const Abi) ?Abi {
     return null;
 }
 
-/// What the command line asks for.
+/// How long the APK run waits for its log line.
+const log_wait_ms = 20_000;
+
+/// What the command line asks for: exes to run, or an APK.
 const Args = struct {
     platform_tools: ?[]const u8 = null,
     exes: []const Exe,
+    apk: ?Apk = null,
 };
+
+/// An APK to install and start, and the log line that says its native side ran.
+const Apk = struct { path: []const u8, package: []const u8, tag: []const u8, expect: []const u8 };
 
 /// A test exe and the ABI it was built for.
 const Exe = struct { abi: Abi, path: []const u8 };
 
-/// The arguments after the program name; null unless they are an optional `--platform-tools <dir>` and at least one
-/// `--exe <abi> <path>`.
+/// The arguments after the program name; null unless they are an optional `--platform-tools <dir>` and either at least one
+/// `--exe <abi> <path>` or one `--apk <path> <package> <tag> <text>`.
 fn parseArgs(arena: Allocator, argv: []const []const u8) !?Args {
     var args: Args = .{ .exes = &.{} };
     var exes: std.ArrayList(Exe) = .empty;
@@ -173,9 +183,12 @@ fn parseArgs(arena: Allocator, argv: []const []const u8) !?Args {
             const abi = std.meta.stringToEnum(Abi, argv[i + 1]) orelse return null;
             try exes.append(arena, .{ .abi = abi, .path = argv[i + 2] });
             i += 3;
+        } else if (std.mem.eql(u8, argv[i], "--apk") and i + 4 < argv.len and args.apk == null) {
+            args.apk = .{ .path = argv[i + 1], .package = argv[i + 2], .tag = argv[i + 3], .expect = argv[i + 4] };
+            i += 5;
         } else return null;
     }
-    if (exes.items.len == 0) return null;
+    if ((exes.items.len == 0) == (args.apk == null)) return null;
     args.exes = exes.items;
     return args;
 }
@@ -203,6 +216,19 @@ fn findAdb(arena: Allocator, io: std.Io, env: *const std.process.Environ.Map, pl
     return null;
 }
 
+/// Whether `logcat -d -s` output `out` has a line under `tag` that holds `text`.
+pub fn logHas(out: []const u8, tag: []const u8, text: []const u8) bool {
+    var lines = std.mem.splitScalar(u8, out, '\n');
+    while (lines.next()) |line| {
+        const at = std.mem.indexOf(u8, line, text) orelse continue;
+        const head = line[0..at];
+        // `<date> <time> <pid> <tid> <level> <tag>: <text>`
+        const colon = std.mem.lastIndexOf(u8, head, ": ") orelse continue;
+        if (std.mem.endsWith(u8, head[0..colon], tag) and (colon == tag.len or head[colon - tag.len - 1] == ' ')) return true;
+    }
+    return false;
+}
+
 /// A finished command's output and exit code (255 for a signal).
 const Ran = struct { out: []const u8, err: []const u8, code: u8 };
 
@@ -225,7 +251,7 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const env = init.environ_map;
     const argv = try init.minimal.args.toSlice(arena);
-    const args = (try parseArgs(arena, argv[1..])) orelse fail("usage: android_test [--platform-tools <dir>] (--exe <abi> <path>)...", .{});
+    const args = (try parseArgs(arena, argv[1..])) orelse fail("usage: android_test [--platform-tools <dir>] ((--exe <abi> <path>)... | --apk <path> <package> <log tag> <text>)", .{});
 
     const adb = (try findAdb(arena, io, env, args.platform_tools)) orelse if (args.platform_tools) |dir|
         fail("no adb in {s} (-Dandroid-platform-tools)", .{dir})
@@ -243,6 +269,8 @@ pub fn main(init: std.process.Init) !void {
         .several => fail("several devices attached ({s} devices): set ANDROID_SERIAL to one", .{adb}),
     };
 
+    if (args.apk) |apk| return runApk(arena, io, adb, serial, apk);
+
     const props = try run(arena, io, &.{ adb, "-s", serial, "shell", "-T", "getprop ro.product.cpu.abilist; getprop ro.build.version.sdk; getprop ro.product.model" });
     if (props.code != 0) fail("{s}: getprop exited {d}: {s}", .{ serial, props.code, props.err });
     var prop_lines = std.mem.splitScalar(u8, props.out, '\n');
@@ -257,12 +285,7 @@ pub fn main(init: std.process.Init) !void {
         if (e.abi == abi) break e.path;
     } else unreachable;
 
-    // A Windows adb (from WSL) reads Windows paths.
-    const local = if (builtin.os.tag == .linux and std.mem.endsWith(u8, adb, ".exe")) blk: {
-        const w = try run(arena, io, &.{ "wslpath", "-w", exe });
-        if (w.code != 0) fail("wslpath -w {s}: {s}", .{ exe, w.err });
-        break :blk std.mem.trimEnd(u8, w.out, "\r\n");
-    } else exe;
+    const local = try adbPath(arena, io, adb, exe);
     const remote = remote_dir ++ "/wgz_test";
     _ = try run(arena, io, &.{ adb, "-s", serial, "shell", "-T", "mkdir -p " ++ remote_dir });
     const pushed = try run(arena, io, &.{ adb, "-s", serial, "push", local, remote });
@@ -279,6 +302,36 @@ pub fn main(init: std.process.Init) !void {
     const s = parseSummary(ran.out) orelse fail("{s}: the test exe exited {d} without a summary", .{ where, ran.code });
     std.debug.print("test-android: {s}: {d} passed, {d} skipped, {d} failed\n", .{ where, s.passed, s.skipped, s.failed });
     if (s.failed != 0 or ran.code != 0) fail("{s}: failed (exit {d})", .{ where, ran.code });
+}
+
+/// `path` as `adb` reads it: a Windows adb run from WSL reads Windows paths.
+fn adbPath(arena: Allocator, io: std.Io, adb: []const u8, path: []const u8) ![]const u8 {
+    if (!(builtin.os.tag == .linux and std.mem.endsWith(u8, adb, ".exe"))) return path;
+    const w = try run(arena, io, &.{ "wslpath", "-w", path });
+    if (w.code != 0) fail("wslpath -w {s}: {s}", .{ path, w.err });
+    return std.mem.trimEnd(u8, w.out, "\r\n");
+}
+
+/// Installs `apk`, starts its `NativeActivity` with logcat cleared, waits for its line, and stops it.
+fn runApk(arena: Allocator, io: std.Io, adb: []const u8, serial: []const u8, apk: Apk) !void {
+    const installed = try run(arena, io, &.{ adb, "-s", serial, "install", "-r", "-t", try adbPath(arena, io, adb, apk.path) });
+    if (installed.code != 0) fail("{s}: adb install {s} exited {d}: {s}{s}", .{ serial, apk.path, installed.code, installed.out, installed.err });
+    _ = try run(arena, io, &.{ adb, "-s", serial, "logcat", "-c" });
+    const component = try std.fmt.allocPrint(arena, "{s}/android.app.NativeActivity", .{apk.package});
+    const started = try run(arena, io, &.{ adb, "-s", serial, "shell", "-T", "am", "start", "-W", "-n", component });
+    if (started.code != 0 or std.mem.indexOf(u8, started.out, "Error") != null) fail("{s}: am start {s}: {s}{s}", .{ serial, component, started.out, started.err });
+    defer _ = run(arena, io, &.{ adb, "-s", serial, "shell", "-T", "am", "force-stop", apk.package }) catch {};
+    const filter = try std.fmt.allocPrint(arena, "{s}:V", .{apk.tag});
+    var waited: u32 = 0;
+    while (true) : (waited += 500) {
+        const log = try run(arena, io, &.{ adb, "-s", serial, "logcat", "-d", "-s", filter });
+        if (logHas(log.out, apk.tag, apk.expect)) {
+            std.debug.print("test-android-apk: {s}: {s} logged \"{s}\"\n", .{ serial, apk.package, apk.expect });
+            return;
+        }
+        if (waited >= log_wait_ms) fail("{s}: {s} started but logged no \"{s}\" under {s} in {d} ms; its log:\n{s}", .{ serial, apk.package, apk.expect, apk.tag, log_wait_ms, log.out });
+        try io.sleep(.fromMilliseconds(500), .awake);
+    }
 }
 
 test "parseSummary reads Zig's runner, all passed or not, and the port's runner" {
@@ -344,4 +397,24 @@ test "parseArgs: optional platform tools, then one or more exes" {
     try std.testing.expectEqual(@as(?Args, null), try parseArgs(arena.allocator(), &.{}));
     try std.testing.expectEqual(@as(?Args, null), try parseArgs(arena.allocator(), &.{ "--exe", "mips", "/a" }));
     try std.testing.expectEqual(@as(?Args, null), try parseArgs(arena.allocator(), &.{ "--exe", "x86_64" }));
+}
+
+test "parseArgs: an APK with its package and the log line, instead of exes" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = (try parseArgs(arena.allocator(), &.{ "--apk", "/d.apk", "dev.wgz.demo", "wgz_demo", "native side up" })).?;
+    try std.testing.expectEqual(@as(usize, 0), a.exes.len);
+    try std.testing.expectEqualStrings("/d.apk", a.apk.?.path);
+    try std.testing.expectEqualStrings("dev.wgz.demo", a.apk.?.package);
+    try std.testing.expectEqualStrings("wgz_demo", a.apk.?.tag);
+    try std.testing.expectEqualStrings("native side up", a.apk.?.expect);
+    try std.testing.expectEqual(@as(?Args, null), try parseArgs(arena.allocator(), &.{ "--apk", "/d.apk", "dev.wgz.demo", "wgz_demo" }));
+    try std.testing.expectEqual(@as(?Args, null), try parseArgs(arena.allocator(), &.{ "--apk", "/d.apk", "p", "t", "x", "--exe", "x86_64", "/a" }));
+}
+
+test "logHas finds the line under its tag in `logcat -d -s` output" {
+    const out = "--------- beginning of main\n12-07 04:10:00.000  1234  1234 I wgz_demo: native side up on wgpu_native, instance ok\r\n";
+    try std.testing.expect(logHas(out, "wgz_demo", "native side up"));
+    try std.testing.expect(!logHas(out, "wgz", "native side up"));
+    try std.testing.expect(!logHas(out, "wgz_demo", "window created"));
 }

@@ -29,6 +29,10 @@
 //!
 //! `test-android` runs the suite on the attached Android device or emulator over adb (`tools/android_test.zig`); options
 //! `-Dandroid-platform-tools=<dir>` (where adb is) and `-Dandroid-abi=x86_64|arm64` (build one exe, not both).
+//!
+//! `androidApk` packages Android libraries into a signed debug APK with the SDK's build-tools (`-Dandroid-sdk`, `-Dandroid-jdk`);
+//! `android-demo` builds wgz's demo APK into `zig-out/android/`, and `test-android-apk` installs it on the device and waits for
+//! its log line.
 const std = @import("std");
 
 pub fn build(b: *std.Build) !void {
@@ -40,6 +44,8 @@ pub fn build(b: *std.Build) !void {
     const optimize = b.standardOptimizeOption(.{});
 
     const ndk = androidNdkOption(b);
+    const android_sdk = androidSdkOption(b);
+    const android_jdk = androidJdkOption(b);
     const impl = gpuImplOption(b);
     const validation = portValidationOption(b);
     const shader_choice = shaderFormatOption(b);
@@ -196,9 +202,8 @@ pub fn build(b: *std.Build) !void {
     // run by `tools/android_test.zig` on the first ABI of the device's own list that there is an exe for.
     {
         const run_android = b.addRunArtifact(b.addExecutable(.{ .name = "android_test", .root_module = hostTool(b, "tools/android_test.zig", &.{}) }));
-        if (b.option([]const u8, "android-platform-tools", "Directory holding adb (default: the pinned SDK's platform-tools under C:\\tools, else PATH)")) |dir| {
-            run_android.addArgs(&.{ "--platform-tools", dir });
-        }
+        const platform_tools = b.option([]const u8, "android-platform-tools", "Directory holding adb (default: the pinned SDK's platform-tools under C:\\tools, else PATH)");
+        if (platform_tools) |dir| run_android.addArgs(&.{ "--platform-tools", dir });
         const only = b.option(AndroidAbi, "android-abi", "The ABI test-android builds for (default: both; the device picks)");
         for ([_]AndroidAbi{ .x86_64, .arm64 }) |android_abi| {
             if (only != null and only.? != android_abi) continue;
@@ -210,6 +215,28 @@ pub fn build(b: *std.Build) !void {
         }
         run_android.has_side_effects = true; // the device is not an input the cache can see
         b.step("test-android", "Run the tests on the attached Android device or emulator over adb (-Dandroid-abi, -Dandroid-platform-tools)").dependOn(&run_android.step);
+
+        // The packaging demo (`src/demo_android.zig`): one library per ABI in a debug APK.
+        var demo_libs: [2]*std.Build.Step.Compile = undefined;
+        for ([_]AndroidAbi{ .x86_64, .arm64 }, &demo_libs) |android_abi, *lib| {
+            const at = b.resolveTargetQuery(android_abi.query());
+            lib.* = b.addLibrary(.{ .name = "wgz_demo", .linkage = .dynamic, .root_module = b.createModule(.{
+                .root_source_file = b.path("src/demo_android.zig"),
+                .target = at,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "wgz", .module = try createWgz(b, at, optimize, ndk, impl, validation, shader_choice) }},
+            }) });
+            lib.*.setLibCFile(androidLibcFile(b, ndk, at));
+        }
+        const demo_apk = apkFor(b, b, .{ .name = "wgz_demo", .package = "dev.wgz.demo", .libs = &demo_libs, .sdk = android_sdk, .jdk = android_jdk });
+        b.step("android-demo", "Build the Android demo APK into zig-out/android (-Dandroid-sdk, -Dandroid-jdk)").dependOn(&b.addInstallFile(demo_apk, "android/wgz_demo.apk").step);
+        const run_apk = b.addRunArtifact(b.addExecutable(.{ .name = "android_test", .root_module = hostTool(b, "tools/android_test.zig", &.{}) }));
+        if (platform_tools) |dir| run_apk.addArgs(&.{ "--platform-tools", dir });
+        run_apk.addArg("--apk");
+        run_apk.addFileArg(demo_apk);
+        run_apk.addArgs(&.{ "dev.wgz.demo", "wgz_demo", "native side up" });
+        run_apk.has_side_effects = true;
+        b.step("test-android-apk", "Install the Android demo APK on the attached device or emulator and wait for its log line").dependOn(&run_apk.step);
     }
 
     // Zig side for wasm32-freestanding: compiles only, no wgpu-native.
@@ -917,6 +944,80 @@ pub fn androidNdkOption(b: *std.Build) []const u8 {
     return b.option([]const u8, "android-ndk", "Android NDK root (default: the pinned r27c under C:\\tools)") orelse default_ndk;
 }
 
+/// Declares and reads `-Dandroid-sdk`, the SDK root holding `build-tools/<version>` and `platforms/android-<n>` for `androidApk`
+/// (default: the Visual Studio SDK under `C:\Program Files (x86)\Android`, reached through `/mnt/c` from WSL). `adb` and the
+/// emulator may live elsewhere (`-Dandroid-platform-tools`). Called once per package, like `androidNdkOption`.
+pub fn androidSdkOption(b: *std.Build) []const u8 {
+    const default_sdk = if (b.graph.host.result.os.tag == .windows) "C:\\Program Files (x86)\\Android\\android-sdk" else "/mnt/c/Program Files (x86)/Android/android-sdk";
+    return b.option([]const u8, "android-sdk", "Android SDK root with build-tools and platforms (default: the Visual Studio SDK)") orelse default_sdk;
+}
+
+/// Declares and reads `-Dandroid-jdk`, the JDK whose `bin/java` runs `apksigner` and whose `keytool` makes the debug key
+/// (default: Visual Studio's OpenJDK 21 under `C:\Program Files\Android`). Called once per package, like `androidNdkOption`.
+pub fn androidJdkOption(b: *std.Build) []const u8 {
+    const default_jdk = if (b.graph.host.result.os.tag == .windows) "C:\\Program Files\\Android\\openjdk\\jdk-21.0.8" else "/mnt/c/Program Files/Android/openjdk/jdk-21.0.8";
+    return b.option([]const u8, "android-jdk", "JDK for apksigner and keytool (default: Visual Studio's OpenJDK 21)") orelse default_jdk;
+}
+
+/// What `androidApk` packages.
+pub const AndroidApk = struct {
+    /// The libraries' name, `lib<name>.so`, which the manifest's `NativeActivity` loads; also the app's label.
+    name: []const u8,
+    /// The application id, e.g. `dev.wgz.demo`.
+    package: []const u8,
+    /// One dynamic library per ABI (x86_64, aarch64), built for Android. The lowest of their API levels is the APK's
+    /// `minSdkVersion`. `androidApk` links them with a 16 KB max page size, which Android 15 devices need.
+    libs: []const *std.Build.Step.Compile,
+    /// A manifest to use instead of the generated one (`src/build/android_apk.zig`, `manifestXml`).
+    manifest: ?std.Build.LazyPath = null,
+    /// `androidSdkOption`.
+    sdk: []const u8,
+    /// `androidJdkOption`.
+    jdk: []const u8,
+};
+
+/// A signed debug APK of `opts.libs` from the SDK's build-tools, no Gradle: `aapt2 link` of the manifest against the newest
+/// platform's `android.jar`, the libraries stored uncompressed, `zipalign -P 16`, `apksigner` with `~/.android/debug.keystore`
+/// (made when missing). The step fails naming what is missing: build-tools, a platform, a JDK. `dep_name` and `args` name the
+/// wgz dependency, as for `shaderModule`. Propagates `error.LazyDependencyNeeded` like `dependencyModule`.
+pub fn androidApk(b: *std.Build, dep_name: []const u8, args: anytype, opts: AndroidApk) !std.Build.LazyPath {
+    const dep = try b.dependencyLazy(dep_name, args);
+    if (b.graph.needed_lazy_dependencies.count() != 0) return error.LazyDependencyNeeded;
+    return apkFor(b, dep.builder, opts);
+}
+
+/// `androidApk` with the steps in `owner` and the packaging tool from `wgz_b`.
+fn apkFor(owner: *std.Build, wgz_b: *std.Build, opts: AndroidApk) std.Build.LazyPath {
+    const tool = owner.addExecutable(.{ .name = "android_apk", .root_module = owner.createModule(.{
+        .root_source_file = wgz_b.path("src/build/android_apk.zig"),
+        .target = owner.graph.host,
+    }) });
+    const run = owner.addRunArtifact(tool);
+    run.addArgs(&.{ "--sdk", opts.sdk, "--jdk", opts.jdk, "--name", opts.name, "--package", opts.package });
+    var min_sdk: u32 = std.math.maxInt(u32);
+    for (opts.libs) |lib| {
+        const t = lib.rootModuleTarget();
+        if (!t.abi.isAndroid() or lib.kind != .lib or lib.linkage != .dynamic) std.debug.panic("androidApk: {s} is not an Android shared library", .{lib.name});
+        min_sdk = @min(min_sdk, t.os.version_range.linux.android);
+        lib.link_z_max_page_size = 16 * 1024;
+        run.addArgs(&.{ "--lib", switch (t.cpu.arch) {
+            .x86_64 => "x86_64",
+            .aarch64 => "arm64",
+            else => std.debug.panic("androidApk: no APK ABI for {t}", .{t.cpu.arch}),
+        } });
+        run.addFileArg(lib.getEmittedBin());
+    }
+    run.addArgs(&.{ "--min-sdk", owner.fmt("{d}", .{min_sdk}) });
+    if (opts.manifest) |m| {
+        run.addArg("--manifest");
+        run.addFileArg(m);
+    }
+    run.addArg("--work");
+    _ = run.addOutputDirectoryArg("work");
+    run.addArg("--out");
+    return run.addOutputFileArg(owner.fmt("{s}.apk", .{opts.name}));
+}
+
 /// NDK sysroot (bionic headers and per-API stubs) under the NDK root `ndk`. Public so consumers share the one lookup through `@import("wgz")`.
 pub fn androidSysroot(b: *std.Build, ndk: []const u8) []const u8 {
     return b.pathJoin(&.{ ndk, "toolchains", "llvm", "prebuilt", "windows-x86_64", "sysroot" });
@@ -1421,7 +1522,7 @@ fn addTools(b: *std.Build, test_step: *std.Build.Step) !*std.Build.Step {
     const input_mod = hostTool(b, "src/input/input.zig", &.{});
     const enums_mod = hostTool(b, "tools/gen_enums.zig", &.{ .{ .name = "c", .module = tc.mod }, .{ .name = "input", .module = input_mod } });
 
-    for ([_][]const u8{ "tools/android_test.zig", "tools/elf_imports.zig", "tools/check_style.zig", "tools/check_imports.zig", "tools/coverage.zig", "tools/gen_keysym.zig", "tools/package_copy.zig" }) |f| {
+    for ([_][]const u8{ "tools/android_test.zig", "tools/elf_imports.zig", "src/build/android_apk.zig", "tools/check_style.zig", "tools/check_imports.zig", "tools/coverage.zig", "tools/gen_keysym.zig", "tools/package_copy.zig" }) |f| {
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = hostTool(b, f, &.{}) })).step);
     }
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = enums_mod })).step);
