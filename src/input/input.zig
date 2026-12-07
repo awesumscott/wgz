@@ -238,6 +238,9 @@ pub const Key = enum(u8) {
     numpad_decimal,
     numpad_enter,
     numpad_equal,
+    // Keys added later go after this point, so no earlier ordinal moves.
+    /// The JIS key left of right Shift (`ろ`), and the ABNT2 `/?` key in the same place.
+    intl_ro,
 };
 
 /// Key went down or came up.
@@ -606,7 +609,7 @@ const scan_base = blk: {
         .{ 0x4B, .numpad4 },        .{ 0x4C, .numpad5 },        .{ 0x4D, .numpad6 },         .{ 0x4E, .numpad_add },
         .{ 0x4F, .numpad1 },        .{ 0x50, .numpad2 },        .{ 0x51, .numpad3 },         .{ 0x52, .numpad0 },
         .{ 0x53, .numpad_decimal }, .{ 0x56, .intl_backslash }, .{ 0x57, .f11 },             .{ 0x58, .f12 },
-        .{ 0x59, .numpad_equal },
+        .{ 0x59, .numpad_equal },   .{ 0x73, .intl_ro },
     };
     const runs = [_]struct { u8, []const Key }{
         .{ 0x02, &.{ .digit1, .digit2, .digit3, .digit4, .digit5, .digit6, .digit7, .digit8, .digit9, .digit0 } },
@@ -652,6 +655,7 @@ const evdev_base = blk: {
         .{ 102, .home },         .{ 103, .arrow_up },      .{ 104, .page_up },        .{ 105, .arrow_left },     .{ 106, .arrow_right },
         .{ 107, .end },          .{ 108, .arrow_down },    .{ 109, .page_down },      .{ 110, .insert },         .{ 111, .delete },
         .{ 117, .numpad_equal }, .{ 119, .pause },         .{ 125, .meta_left },      .{ 126, .meta_right },     .{ 127, .context_menu },
+        .{ 89, .intl_ro },
     };
     const runs = [_]struct { u8, []const Key }{
         .{ 2, &.{ .digit1, .digit2, .digit3, .digit4, .digit5, .digit6, .digit7, .digit8, .digit9, .digit0 } },
@@ -983,6 +987,16 @@ test "keyFromScan: main block, rows and function keys" {
     try T.expectEqual(Key.caps_lock, keyFromScan(0x3A, false));
 }
 
+test "the JIS and ABNT keys: codes from Chromium's dom_code_data.inc and input-event-codes.h, ordinals after numpad_equal" {
+    const T = std.testing;
+    // Appended, so every earlier ordinal (and the web shim's index of every earlier key) stays where it was.
+    try T.expectEqual(@backingInt(Key.numpad_equal) + 1, @backingInt(Key.intl_ro));
+    try T.expectEqual(Key.intl_ro, keyFromScan(0x73, false));
+    try T.expectEqual(Key.unidentified, keyFromScan(0x73, true));
+    try T.expectEqual(Key.intl_ro, keyFromEvdev(89)); // KEY_RO, X11 keycode 97
+    try T.expectEqual(@as(?u16, 89), evdevFromKey(.intl_ro));
+}
+
 test "keyFromScan: extended flag separates the navigation cluster from the numpad" {
     const T = std.testing;
     const pairs = [_]struct { u8, Key, Key }{
@@ -1097,8 +1111,9 @@ test "keyFromVirtualKey and keyFromOrdinal" {
     for ([_]u32{ 0x20, 0x29, 0x2B, 0x2F, 0x5A, 0x5E, 0x6E, 0x70, 0x8F, 0x91, 0xA2, 0xA4, 0xA6 }) |vk| try T.expect(!isExtendedVirtualKey(vk));
     for ([_]u32{ 0x21, 0x28, 0x2C, 0x2E, 0x5B, 0x5D, 0x6F, 0x90, 0xA3, 0xA5 }) |vk| try T.expect(isExtendedVirtualKey(vk));
     try T.expectEqual(Key.a, keyFromOrdinal(@backingInt(Key.a)));
-    try T.expectEqual(Key.numpad_equal, keyFromOrdinal(@backingInt(Key.numpad_equal)));
-    try T.expectEqual(Key.unidentified, keyFromOrdinal(@as(u32, @backingInt(Key.numpad_equal)) + 1));
+    const last = comptime std.enums.values(Key)[std.enums.values(Key).len - 1];
+    try T.expectEqual(last, keyFromOrdinal(@backingInt(last)));
+    try T.expectEqual(Key.unidentified, keyFromOrdinal(@as(u32, @backingInt(last)) + 1));
     try T.expectEqual(Key.unidentified, keyFromOrdinal(0xFFFF_FFFF));
 }
 
@@ -1481,7 +1496,7 @@ test "HeldKeys tracks presses and releases and drains what is left" {
     h.press(.shift_left);
     h.press(.a);
     h.press(.a);
-    h.press(.numpad_equal); // highest ordinal, second word
+    h.press(.numpad_equal); // second word
     h.press(.unidentified);
     h.track(.{ .key = .b, .phase = .down });
     h.track(.{ .key = .b, .phase = .up });
