@@ -28,6 +28,7 @@ Decisions for six tasks prism filed on 2026-12-06 (01M9746J7, 01M970BY31, 01M970
 - Appended after `numpad_equal`, so every existing ordinal, and the shim's `KEY_CODES` index of every existing key, is unchanged.
 - Touches `scan_base`, `evdev_base` (the round-trip test demands a code for every named key), `KEY_CODES` in `web/wgz.js` (checked against the enum by `web-test`).
 - The other JIS and ABNT keys followed, appended the same way: `intl_yen` (0x7D, evdev 124), `convert`, `non_convert`, `kana_mode` and `numpad_comma`.
+- `browser_back` followed for Android's Back (`android.md`, "Input mapping"): Win32 scan 0x6A extended (`VK_BROWSER_BACK`), evdev `KEY_BACK` (158; X11 keycode 166), DOM `BrowserBack`.
 
 ## UTF-16 pairing for `WM_CHAR` (01M970BY3T)
 

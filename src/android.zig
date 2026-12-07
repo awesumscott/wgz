@@ -19,6 +19,8 @@ const frame_loop = @import("frame_loop.zig");
 pub const lifecycle = @import("android/lifecycle.zig");
 /// Pointer input: `AMotionEvent`s as records, and their translation into wgz pointer events.
 pub const motion = @import("android/motion.zig");
+/// Key input: `AKeyEvent`s as records, their keys and characters, and their translation into wgz key events.
+pub const keys = @import("android/keys.zig");
 
 comptime {
     if (!builtin.target.abi.isAndroid()) @compileError("android is Android-only");
@@ -89,8 +91,17 @@ extern "android" fn AMotionEvent_getHistoricalX(event: *const anyopaque, index: 
 extern "android" fn AMotionEvent_getHistoricalY(event: *const anyopaque, index: usize, history: usize) f32;
 extern "android" fn AMotionEvent_getHistoricalPressure(event: *const anyopaque, index: usize, history: usize) f32;
 
+extern "android" fn AInputEvent_getDeviceId(event: *const anyopaque) i32;
+extern "android" fn AKeyEvent_getAction(event: *const anyopaque) i32;
+extern "android" fn AKeyEvent_getKeyCode(event: *const anyopaque) i32;
+extern "android" fn AKeyEvent_getScanCode(event: *const anyopaque) i32;
+extern "android" fn AKeyEvent_getMetaState(event: *const anyopaque) i32;
+extern "android" fn AKeyEvent_getRepeatCount(event: *const anyopaque) i32;
+extern "android" fn AKeyEvent_getEventTime(event: *const anyopaque) i64;
+
 extern "c" fn __system_property_get(name: [*:0]const u8, value: [*]u8) c_int;
 
+const input_event_key = 1;
 const input_event_motion = 2;
 const axis_vscroll = 9;
 const axis_hscroll = 10;
@@ -150,7 +161,7 @@ pub const Callbacks = extern struct {
 /// A JNI `jvalue`.
 const JValue = extern union { i: i32, l: ?*anyopaque, j: i64 };
 
-/// The JNI calls `readInsets` makes, by their index in `JNINativeInterface` (`<jni.h>`).
+/// The JNI calls `readInsets` and `keyChar` make, by their index in `JNINativeInterface` (`<jni.h>`).
 const Jni = struct {
     env: *const *const [232]?*const anyopaque,
 
@@ -193,7 +204,53 @@ const Jni = struct {
         if (self.threw() or fid == null) return null;
         return self.call(100, fn (Env, Obj, Obj) callconv(.c) i32)(self.env, obj, fid);
     }
+
+    /// `PushLocalFrame`: the local references made until `popFrame` go with it. False when it failed.
+    fn pushFrame(self: Jni, capacity: i32) bool {
+        const ok = self.call(19, fn (Env, i32) callconv(.c) i32)(self.env, capacity) == 0;
+        return !self.threw() and ok;
+    }
+
+    fn popFrame(self: Jni) void {
+        _ = self.call(20, fn (Env, Obj) callconv(.c) Obj)(self.env, null);
+    }
+
+    /// `class.name(args)` for a static method answering an object.
+    fn staticObject(self: Jni, class: Obj, name: [*:0]const u8, sig: [*:0]const u8, args: []const JValue) ?Obj {
+        const mid = self.call(113, fn (Env, Obj, [*:0]const u8, [*:0]const u8) callconv(.c) Obj)(self.env, class, name, sig);
+        if (self.threw() or mid == null) return null;
+        const r = self.call(116, fn (Env, Obj, Obj, [*]const JValue) callconv(.c) Obj)(self.env, class, mid, args.ptr);
+        return if (self.threw() or r == null) null else r;
+    }
+
+    /// `obj.name(args)` for a method answering an `int`.
+    fn intMethod(self: Jni, obj: Obj, name: [*:0]const u8, sig: [*:0]const u8, args: []const JValue) ?i32 {
+        const cls = self.call(31, fn (Env, Obj) callconv(.c) Obj)(self.env, obj);
+        const mid = self.call(33, fn (Env, Obj, [*:0]const u8, [*:0]const u8) callconv(.c) Obj)(self.env, cls, name, sig);
+        if (self.threw() or mid == null) return null;
+        const r = self.call(51, fn (Env, Obj, Obj, [*]const JValue) callconv(.c) i32)(self.env, obj, mid, args.ptr);
+        return if (self.threw()) null else r;
+    }
 };
+
+/// `KeyEvent.char` for a key event: `KeyCharacterMap.load(device).get(keycode, keys.charMeta(state))` over JNI, asked again without
+/// Alt when the layout has nothing for a right Alt (`keys.charMetaNoAlt`). 0 when a call fails. Main thread.
+fn keyChar(activity: *Activity, device: i32, keycode: i32, state: u32) u21 {
+    const jni: Jni = .{ .env = @ptrCast(@alignCast(activity.env orelse return 0)) };
+    if (!jni.pushFrame(4)) return 0;
+    defer jni.popFrame();
+    const cls = jni.call(6, fn (Jni.Env, [*:0]const u8) callconv(.c) Jni.Obj)(jni.env, "android/view/KeyCharacterMap");
+    if (jni.threw() or cls == null) return 0;
+    const device_arg: [1]JValue = .{.{ .i = device }};
+    const map = jni.staticObject(cls, "load", "(I)Landroid/view/KeyCharacterMap;", &device_arg) orelse return 0;
+    const args: [2]JValue = .{ .{ .i = keycode }, .{ .i = @bitCast(keys.charMeta(state)) } };
+    var cp = jni.intMethod(map, "get", "(II)I", &args) orelse return 0;
+    if (cp == 0 and keys.charMetaNoAlt(state) != keys.charMeta(state)) {
+        const plain: [2]JValue = .{ .{ .i = keycode }, .{ .i = @bitCast(keys.charMetaNoAlt(state)) } };
+        cp = jni.intMethod(map, "get", "(II)I", &plain) orelse return 0;
+    }
+    return keys.charOf(cp);
+}
 
 /// The system bars' and display cutout's insets over the activity's window (left, top, right, bottom, in pixels), through JNI:
 /// `getWindow().getDecorView().getRootWindowInsets().getInsets(WindowInsets.Type.systemBars() | displayCutout())`. Null below
@@ -252,7 +309,8 @@ fn readMotion(e: *const anyopaque) motion.Motion {
 
 /// Whether the system property `debug.wgz.record_input` is `1` (`adb shell setprop debug.wgz.record_input 1`, read when the
 /// activity starts): then each `AMotionEvent` is logged as its record's bytes in hex (`motion <hex>`, `Motion.encode`), the form
-/// `android/motion.zig`'s tests replay. A record longer than about 500 bytes is cut short by the log line's length.
+/// `android/motion.zig`'s tests replay (a record longer than about 500 bytes is cut short by the log line's length), and each
+/// `AKeyEvent` as its fields (`key action <a> keycode <k> scan <s> meta <m> repeat <r> char <c>`).
 fn recordingInput() bool {
     var value: [92]u8 = undefined; // PROP_VALUE_MAX
     const len = __system_property_get("debug.wgz.record_input", &value);
@@ -304,8 +362,8 @@ pub const LoopOptions = struct {
 /// the activity's events end, and the frame loop on whatever window the activity has (`attachLoop`). Made by `exportActivity`.
 pub const HostWindow = struct {
     activity: *Activity,
-    /// Events from the activity: `pointer` (`android/motion.zig`), `metrics` (0 x 0 while there is no window, as for an iconified
-    /// X11 window), `focus`, `close_request`. Key input comes with W4.
+    /// Events from the activity: `pointer` (`android/motion.zig`), `key` (`android/keys.zig`), `metrics` (0 x 0 while there is no
+    /// window, as for an iconified X11 window), `focus` (an `up` for every key still down before a `false`), `close_request`.
     input: input.InputQueue = .{},
     /// Guards the machine, the loop binding and the surface. Taken by the callbacks and by `attachLoop` and `detachLoop`, never by
     /// what the render thread may call.
@@ -333,6 +391,8 @@ pub const HostWindow = struct {
     input_queue: ?*anyopaque = null,
     /// Pointer state between motion events. Main thread.
     pointers: motion.Translator = .{},
+    /// The keys down, released when focus goes. Main thread.
+    keyboard: keys.Keyboard = .{},
     /// `recordingInput`, read at start.
     record_input: bool = false,
 
@@ -479,7 +539,10 @@ pub const HostWindow = struct {
             .metrics => |w| self.publish(@intCast(@max(0, ANativeWindow_getWidth(w))), @intCast(@max(0, ANativeWindow_getHeight(w)))),
             .metrics_gone => self.publish(0, 0),
             .invalidate => if (self.loop) |l| l.invalidate(),
-            .focus => |f| self.push(.{ .focus = f }),
+            .focus => |f| {
+                if (!f) self.keyboard.releaseAll(Sink{ .host = self });
+                self.push(.{ .focus = f });
+            },
             .close_request => {
                 self.close_requested.store(true, .release);
                 self.destroyed.store(true, .release);
@@ -649,8 +712,8 @@ pub const HostWindow = struct {
         AInputQueue_detachLooper(queue);
         if (of(a)) |self| self.input_queue = null;
     }
-    /// Reads every event waiting: a motion event is translated onto `input` and reported handled; the rest go back to the system
-    /// unhandled (keys come with W4). The batch ends with `Translator.flush`.
+    /// Reads every event waiting and translates it onto `input`: a motion event is reported handled, a key event when it is a key
+    /// wgz names (the others, volume and media keys, go back to the system). The batch ends with `Translator.flush`.
     fn onInput(_: c_int, _: c_int, data: ?*anyopaque) callconv(.c) c_int {
         const self: *HostWindow = @ptrCast(@alignCast(data.?));
         const queue = self.input_queue orelse return 0;
@@ -667,6 +730,19 @@ pub const HostWindow = struct {
                 }
                 self.pointers.translate(&m, Sink{ .host = self });
                 handled = 1;
+            } else if (AInputEvent_getType(e) == input_event_key) {
+                const state: u32 = @bitCast(AKeyEvent_getMetaState(e));
+                const r: keys.KeyRecord = .{
+                    .action = @bitCast(AKeyEvent_getAction(e)),
+                    .keycode = @bitCast(AKeyEvent_getKeyCode(e)),
+                    .scancode = @bitCast(AKeyEvent_getScanCode(e)),
+                    .meta = state,
+                    .repeat = @bitCast(AKeyEvent_getRepeatCount(e)),
+                    .time_ns = AKeyEvent_getEventTime(e),
+                    .char = keyChar(self.activity, AInputEvent_getDeviceId(e), AKeyEvent_getKeyCode(e), state),
+                };
+                if (self.record_input) log.info("key action {d} keycode {d} scan {d} meta 0x{x} repeat {d} char {d}", .{ r.action, r.keycode, r.scancode, r.meta, r.repeat, r.char });
+                handled = @intFromBool(self.keyboard.translate(r, Sink{ .host = self }));
             }
             AInputQueue_finishEvent(queue, e, handled);
         }

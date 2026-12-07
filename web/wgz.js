@@ -946,7 +946,7 @@ export const KEY_CODES = [
 	'Pause', 'PrintScreen', 'Numpad0', 'Numpad1', 'Numpad2', 'Numpad3', 'Numpad4', 'Numpad5',
 	'Numpad6', 'Numpad7', 'Numpad8', 'Numpad9', 'NumpadAdd', 'NumpadSubtract', 'NumpadMultiply', 'NumpadDivide',
 	'NumpadDecimal', 'NumpadEnter', 'NumpadEqual', 'IntlRo', 'IntlYen', 'Convert', 'NonConvert', 'KanaMode',
-	'NumpadComma',
+	'NumpadComma', 'BrowserBack',
 ];
 
 const KEY_ORDINALS = new Map(KEY_CODES.map((c, i) => [c, i]));

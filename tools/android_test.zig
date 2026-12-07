@@ -13,7 +13,7 @@
 //! the exe (the port's Vulkan 1.1 path on any device). Exits non-zero when anything failed, the exe
 //! died, or no `adb`, device or matching ABI was found, naming which. An APK is installed (`-r -t`), its `NativeActivity` started,
 //! and logcat read for up to `log_wait_ms` until a line under `<log tag>` holds `<text>`; then the app is stopped. `--window`
-//! drives the window demo (`src/demo_android.zig`) through HOME and back, `wm size`, a rotation and pointer input (`runWindow`).
+//! drives the window demo (`src/demo_android.zig`) through HOME and back, `wm size`, a rotation, pointer and key input (`runWindow`).
 const std = @import("std");
 const builtin = @import("builtin");
 
@@ -302,6 +302,33 @@ pub fn pointerScript(arena: Allocator, lines: []const PointerLine) ![]const u8 {
     return out.items;
 }
 
+/// The window demo's `key <phase> <key> char <c> mods <m> repeat <r>` and `focus <bool>` lines under `tag` in `logcat -d` output
+/// `out`, in order, as `<phase> <key> <c> <m>` and `focus <bool>`; auto-repeats are left out (how many come depends on timing).
+pub fn keyLines(arena: Allocator, out: []const u8, tag: []const u8) ![]const []const u8 {
+    var got: std.ArrayList([]const u8) = .empty;
+    var lines = std.mem.splitScalar(u8, out, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        if (logHas(line, tag, "focus ")) {
+            try got.append(arena, line[std.mem.indexOf(u8, line, "focus ").?..]);
+            continue;
+        }
+        if (!logHas(line, tag, "key ")) continue;
+        var it = std.mem.tokenizeScalar(u8, line[std.mem.indexOf(u8, line, "key ").? + "key ".len ..], ' ');
+        var f: [9][]const u8 = undefined;
+        var n: usize = 0;
+        while (it.next()) |w| : (n += 1) {
+            if (n == f.len) break;
+            f[n] = w;
+        }
+        // phase key "char" c "mods" m "repeat" r
+        if (n != 8 or !std.mem.eql(u8, f[2], "char") or !std.mem.eql(u8, f[4], "mods") or !std.mem.eql(u8, f[6], "repeat")) continue;
+        if (std.mem.eql(u8, f[7], "true")) continue;
+        try got.append(arena, try std.fmt.allocPrint(arena, "{s} {s} {s} {s}", .{ f[0], f[1], f[3], f[5] }));
+    }
+    return got.items;
+}
+
 /// The physical size in `wm size` output (`Physical size: 1080x2400`, maybe followed by an override).
 pub fn physicalSize(out: []const u8) ?[2]u32 {
     const key = "Physical size: ";
@@ -349,15 +376,15 @@ fn white(shot: Screencap, x: u32, y: u32) bool {
 }
 
 /// The window test (`test-android-window`): installs and starts the demo APK and drives it through HOME and back, a `wm size`,
-/// a rotation, a tap, a swipe and (on an emulator) two fingers, checking its log and screenshots (`docs/design/android.md`,
-/// "Tests").
+/// a rotation, a tap, a swipe, key events, focus loss with keys down and (on an emulator) two fingers and a hardware keyboard,
+/// checking its log and screenshots (`docs/design/android.md`, "Tests").
 fn runWindow(arena: Allocator, io: std.Io, adb: []const u8, serial: []const u8, apk: Apk) !void {
     const installed = try run(arena, io, &.{ adb, "-s", serial, "install", "-r", "-t", try adbPath(arena, io, adb, apk.path) });
     if (installed.code != 0) fail("{s}: adb install {s} exited {d}: {s}{s}", .{ serial, apk.path, installed.code, installed.out, installed.err });
     // The panel's own size and orientation, locked, before and after (failures included). It is set while the demo is in front:
     // with a launcher that asks for no sensor in front, the window manager would put back the rotation it had saved.
     const display = "wm size reset; cmd window user-rotation lock 0";
-    const restore = try std.fmt.allocPrint(arena, display ++ "; am force-stop {s}", .{apk.package});
+    const restore = try std.fmt.allocPrint(arena, display ++ "; cmd statusbar collapse; am force-stop {s}", .{apk.package});
     var d: Driver = .{ .arena = arena, .io = io, .adb = adb, .serial = serial, .apk = apk, .restore = restore };
     const listed = try run(arena, io, &.{ adb, "-s", serial, "shell", "-T", "wm size" });
     const panel = physicalSize(listed.out) orelse fail("{s}: `wm size` said no physical size: {s}", .{ serial, listed.out });
@@ -405,17 +432,46 @@ fn runWindow(arena: Allocator, io: std.Io, adb: []const u8, serial: []const u8, 
     d.expectAt("input swipe's up", swipe[swipe.len - 2], 800, 1000);
     std.debug.print("test-android-window: input swipe: {d} moves from 200 to 800\n", .{swipe.len - 4});
 
-    if (!std.mem.startsWith(u8, serial, "emulator-")) {
-        std.debug.print("test-android-window: two fingers: skipped, {s} has no emulator console\n", .{serial});
-        return;
-    }
-    try d.twoFingers(first.width, first.height);
-    const two = try d.expectPointers("two fingers", 2, "enter0 down0 enter1 down1 move0* move1* move0* move1* move0* move1* up0 leave0 up1 leave1");
-    d.expectAt("two fingers: the first's down", two[1], 300, 1200);
-    d.expectAt("two fingers: the second's down", two[3], 700, 1200);
-    d.expectAt("two fingers: the first's up", two[10], 180, 1200);
-    d.expectAt("two fingers: the second's up", two[12], 820, 1200);
-    std.debug.print("test-android-window: two fingers: {s}\n", .{try pointerScript(arena, two)});
+    const emulator = std.mem.startsWith(u8, serial, "emulator-");
+    if (emulator) {
+        try d.twoFingers(first.width, first.height);
+        const two = try d.expectPointers("two fingers", 2, "enter0 down0 enter1 down1 move0* move1* move0* move1* move0* move1* up0 leave0 up1 leave1");
+        d.expectAt("two fingers: the first's down", two[1], 300, 1200);
+        d.expectAt("two fingers: the second's down", two[3], 700, 1200);
+        d.expectAt("two fingers: the first's up", two[10], 180, 1200);
+        d.expectAt("two fingers: the second's up", two[12], 820, 1200);
+        std.debug.print("test-android-window: two fingers: {s}\n", .{try pointerScript(arena, two)});
+    } else std.debug.print("test-android-window: two fingers: skipped, {s} has no emulator console\n", .{serial});
+
+    // Keys: `input keyevent` injects key codes without scan codes; the emulator console types through its hardware keyboard, with
+    // scan codes and the meta state a real keyboard gives. `char` comes from the key character map. The focus changes so far
+    // (HOME and back) are not this part's.
+    d.keys_seen = (try keyLines(arena, try d.log(), apk.tag)).len;
+    try d.shell("input keyevent A ENTER BACK");
+    try d.expectKeys("input keyevent A ENTER BACK", .listed, &.{ "down a 97 0", "up a 97 0", "down enter 0 0", "up enter 0 0", "down browser_back 0 0", "up browser_back 0 0" });
+    std.debug.print("test-android-window: input keyevent: a, enter and browser_back down and up, char 97 for a\n", .{});
+    if (emulator) {
+        const r = try run(arena, io, &.{ adb, "-s", serial, "emu", "event", "text", "Hi!" });
+        if (r.code != 0 or std.mem.indexOf(u8, r.out, "KO") != null) d.die("{s}: adb emu event text: {s}{s}", .{ serial, r.out, r.err });
+        try d.expectKeys("the hardware keyboard's Hi!", .listed, &.{
+            "down shift_left 0 1", "down h 72 1",       "up h 72 1",           "up shift_left 0 0",
+            "down i 105 0",        "up i 105 0",        "down shift_left 0 1", "down digit1 33 1",
+            "up digit1 33 1",      "up shift_left 0 0",
+        });
+        std.debug.print("test-android-window: hardware keyboard: Hi! as shift_left, h (H), i (i), shift_left, digit1 (!)\n", .{});
+    } else std.debug.print("test-android-window: hardware keyboard: skipped, {s} has no emulator console\n", .{serial});
+    // Focus goes while keys are down: their releases come before `focus false`. Shift and A are held for 10 s, so their own ups
+    // (dropped then, as the keys are no longer down) cannot come before the shade takes focus. The releases are wgz's when the
+    // focus callback comes first and the system's cancelled ups when they do, in the system's order: any order.
+    try d.shell("input keycombination -t 10000 SHIFT_LEFT A >/dev/null 2>&1 &");
+    try d.expectKeys("Shift and A held", .listed, &.{ "down shift_left 0 0", "down a 65 1" });
+    try d.shell("cmd statusbar expand-notifications");
+    try d.expectKeys("focus lost with keys down", .any, &.{ "up a 65 1", "up shift_left 0 0" });
+    try d.expectKeys("focus lost after the releases", .listed, &.{"focus false"});
+    try d.shell("cmd statusbar collapse");
+    try d.expectKeys("focus back", .listed, &.{"focus true"});
+    try d.expectNoMoreKeys("focus back");
+    std.debug.print("test-android-window: focus lost with shift_left and a down: both released, then focus false; focus true\n", .{});
 }
 
 /// `runWindow`'s steps on one device.
@@ -431,6 +487,8 @@ const Driver = struct {
     seen: usize = 0,
     /// The `pointer` lines `expectPointers` has taken.
     pointers_seen: usize = 0,
+    /// The `key` and `focus` lines `expectKeys` has taken.
+    keys_seen: usize = 0,
 
     /// Puts the display back and fails.
     fn die(d: Driver, comptime fmt: []const u8, args: anytype) noreturn {
@@ -505,6 +563,43 @@ const Driver = struct {
             if (waited >= log_wait_ms) d.die("{s}: {s}: {d} of {d} leaves under {s} in {d} ms; the log:\n{s}", .{ d.serial, what, n, leaves, d.apk.tag, log_wait_ms, out });
             try d.io.sleep(.fromMilliseconds(250), .awake);
         }
+    }
+
+    /// Waits for `want.len` `keyLines` after those taken, takes them, and fails unless they are `want`, in its order or, when
+    /// `order` is `.any`, in any.
+    fn expectKeys(d: *Driver, what: []const u8, order: enum { listed, any }, want: []const []const u8) !void {
+        var waited: u32 = 0;
+        while (true) : (waited += 250) {
+            const out = try d.log();
+            const all = try keyLines(d.arena, out, d.apk.tag);
+            const got = all[@min(d.keys_seen, all.len)..];
+            if (got.len >= want.len) {
+                const taken = try d.arena.dupe([]const u8, got[0..want.len]);
+                d.keys_seen += want.len;
+                const expected = try d.arena.dupe([]const u8, want);
+                if (order == .any) for ([_][][]const u8{ taken, expected }) |list| {
+                    std.mem.sort([]const u8, list, {}, lessThan);
+                };
+                const same = for (taken, expected) |g, w| {
+                    if (!std.mem.eql(u8, g, w)) break false;
+                } else true;
+                if (!same) d.die("{s}: {s} gave \"{s}\", not \"{s}\"", .{ d.serial, what, try std.mem.join(d.arena, ", ", got), try std.mem.join(d.arena, ", ", want) });
+                return;
+            }
+            if (waited >= log_wait_ms) d.die("{s}: {s}: {d} of {d} key and focus lines under {s} in {d} ms; the log:\n{s}", .{ d.serial, what, got.len, want.len, d.apk.tag, log_wait_ms, out });
+            try d.io.sleep(.fromMilliseconds(250), .awake);
+        }
+    }
+
+    fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+        return std.mem.order(u8, a, b) == .lt;
+    }
+
+    /// Fails if a `keyLines` line comes after those taken, within half a second.
+    fn expectNoMoreKeys(d: *Driver, after: []const u8) !void {
+        try d.io.sleep(.fromMilliseconds(500), .awake);
+        const all = try keyLines(d.arena, try d.log(), d.apk.tag);
+        if (all.len > d.keys_seen) d.die("{s}: after {s}, more: \"{s}\"", .{ d.serial, after, try std.mem.join(d.arena, ", ", all[d.keys_seen..]) });
     }
 
     /// Fails unless `l` is a touch at `x`, `y` (to the pixel the log rounds to).
@@ -870,4 +965,25 @@ test "pointerScript: phase and id words, each run of one pointer's moves as one"
     const lines = [_]PointerLine{ l("enter", 0), l("down", 0), l("move", 0), l("move", 0), l("move", 1), l("move", 0), l("up", 0), l("leave", 0) };
     try std.testing.expectEqualStrings("enter0 down0 move0* move1* move0* up0 leave0", try pointerScript(arena.allocator(), &lines));
     try std.testing.expectEqualStrings("", try pointerScript(arena.allocator(), &.{}));
+}
+
+test "keyLines reads the demo's key and focus lines, without auto-repeats" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const out = "12-07 16:06:51.199 20878 20895 I wgz_demo: focus true\r\n" ++
+        "12-07 16:06:53.919 20878 20878 I wgz     : key action 0 keycode 29 scan 0 meta 0x0 repeat 0 char 97\n" ++
+        "12-07 16:06:53.923 20878 20895 I wgz_demo: key down a char 97 mods 0 repeat false\n" ++
+        "12-07 16:06:53.923 20878 20895 I wgz_demo: key down a char 97 mods 0 repeat true\n" ++
+        "12-07 16:06:53.923 20878 20895 I wgz_demo: key down a char 97 mods 0 repeat false extra\n" ++
+        "12-07 16:06:53.923 20878 20895 I wgz_demo: key down a nochar 97 mods 0 repeat false\n" ++
+        "12-07 16:06:53.923 20878 20895 I wgz_demo: key down a char 97 nomods 0 repeat false\n" ++
+        "12-07 16:06:53.923 20878 20895 I wgz_demo: key down a char 97 mods 0 norepeat false\n" ++
+        "12-07 16:06:53.923 20878 20895 I wgz_demo: key down\n" ++
+        "12-07 16:06:55.219 20878 20895 I wgz_demo: key up digit1 char 33 mods 1 repeat false\n" ++
+        "12-07 16:06:58.399 20878 20895 I other: focus false\n";
+    const got = try keyLines(arena.allocator(), out, "wgz_demo");
+    try std.testing.expectEqual(@as(usize, 3), got.len);
+    try std.testing.expectEqualStrings("focus true", got[0]);
+    try std.testing.expectEqualStrings("down a 97 0", got[1]);
+    try std.testing.expectEqualStrings("up digit1 33 1", got[2]);
 }

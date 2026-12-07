@@ -8,7 +8,8 @@
 //!   the device (the same across windows: the device survives them) and `<n>` counts the frames drawn since the app started;
 //! - `metrics <w>x<h>, scale <s>, refresh <ns> ns, safe area ...` for each metrics event, `window gone` when the activity loses
 //!   its window (HOME), and `closing, frame <n>` when the system finishes it;
-//! - `pointer <phase> <id> <kind> <x>,<y> buttons <bits> wheel <x>,<y>` for each pointer event.
+//! - `pointer <phase> <id> <kind> <x>,<y> buttons <bits> wheel <x>,<y>` for each pointer event, `key <phase> <key> char <code
+//!   point> mods <bits> repeat <bool>` for each key event and `focus <bool>` for each focus change.
 const std = @import("std");
 const wgz = @import("wgz");
 const gpu = wgz.gpu;
@@ -79,6 +80,8 @@ const App = struct {
                     const s = m.safeArea();
                     log.info("metrics {d}x{d}, scale {d:.3}, refresh {d} ns, safe area {d}x{d} at {d},{d}", .{ m.width, m.height, m.scale, m.refresh_ns, s.width, s.height, s.x, s.y });
                 },
+                .key => |k| log.info("key {t} {t} char {d} mods {d} repeat {}", .{ k.phase, k.key, k.char, @as(u8, @bitCast(k.mods)), k.repeat }),
+                .focus => |f| log.info("focus {}", .{f}),
                 .pointer => |p| log.info("pointer {t} {d} {t} {d:.0},{d:.0} buttons {d} wheel {d},{d}", .{ p.phase, p.id, p.kind, p.x, p.y, @as(u8, @bitCast(p.buttons)), p.wheel_x, p.wheel_y }),
                 else => {},
             };

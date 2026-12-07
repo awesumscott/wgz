@@ -79,6 +79,7 @@ test {
     if (!gpu.is_wasm) _ = @import("surface.zig");
     _ = @import("android/lifecycle.zig");
     _ = @import("android/motion.zig");
+    _ = @import("android/keys.zig");
     if (!gpu.is_wasm) {
         _ = @import("linux/keysym.zig");
         _ = @import("linux/compose.zig");

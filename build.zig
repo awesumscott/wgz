@@ -332,7 +332,7 @@ pub fn build(b: *std.Build) !void {
         run_window.addFileArg(demo_apk);
         run_window.addArgs(&.{ "dev.wgz.demo", "wgz_demo" });
         run_window.has_side_effects = true;
-        b.step("test-android-window", "Drive the Android demo through HOME and back, wm size, a rotation and pointer input, checking its log and screenshots").dependOn(&run_window.step);
+        b.step("test-android-window", "Drive the Android demo through HOME and back, wm size, a rotation, pointer and key input, checking its log and screenshots").dependOn(&run_window.step);
     }
 
     // Zig side for wasm32-freestanding: compiles only, no wgpu-native.

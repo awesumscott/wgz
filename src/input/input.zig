@@ -266,6 +266,8 @@ pub const Key = enum(u8) {
     kana_mode,
     /// The numpad's second separator key (USB Keypad Comma): `.` on ABNT2, whose `numpad_decimal` types `,`.
     numpad_comma,
+    /// Browser Back: a keyboard's Back key, and Android's Back (the system's back gesture and button).
+    browser_back,
 };
 
 /// Key went down or came up.
@@ -656,7 +658,7 @@ const scan_extended = scanTable(&.{
     .{ 0x38, .alt_right },    .{ 0x45, .num_lock },      .{ 0x47, .home },          .{ 0x48, .arrow_up },
     .{ 0x49, .page_up },      .{ 0x4B, .arrow_left },    .{ 0x4D, .arrow_right },   .{ 0x4F, .end },
     .{ 0x50, .arrow_down },   .{ 0x51, .page_down },     .{ 0x52, .insert },        .{ 0x53, .delete },
-    .{ 0x5B, .meta_left },    .{ 0x5C, .meta_right },    .{ 0x5D, .context_menu },
+    .{ 0x5B, .meta_left },    .{ 0x5C, .meta_right },    .{ 0x5D, .context_menu },  .{ 0x6A, .browser_back },
 });
 
 /// Key for a Win32 key message's scan code (lParam bits 16-23, set-1 make code) and extended-key flag (bit 24).
@@ -665,7 +667,7 @@ pub fn keyFromScan(scan: u8, extended: bool) Key {
     return if (extended) scan_extended[scan] else scan_base[scan];
 }
 
-/// Keys by Linux evdev code (`linux/input-event-codes.h`), 0 up to `KEY_COMPOSE` (127). The X11 keycode is the evdev code plus 8 and
+/// Keys by Linux evdev code (`linux/input-event-codes.h`), 0 up to `KEY_COMPOSE` (127), and `KEY_BACK` (158). The X11 keycode is the evdev code plus 8 and
 /// Wayland's `wl_keyboard.key` is the evdev code itself.
 const evdev_base = blk: {
     var pairs: []const Pair = &.{
@@ -682,7 +684,7 @@ const evdev_base = blk: {
         .{ 107, .end },          .{ 108, .arrow_down },    .{ 109, .page_down },      .{ 110, .insert },         .{ 111, .delete },
         .{ 117, .numpad_equal }, .{ 119, .pause },         .{ 125, .meta_left },      .{ 126, .meta_right },     .{ 127, .context_menu },
         .{ 89, .intl_ro },       .{ 124, .intl_yen },      .{ 92, .convert },         .{ 94, .non_convert },     .{ 93, .kana_mode },
-        .{ 121, .numpad_comma },
+        .{ 121, .numpad_comma }, .{ 158, .browser_back },
     };
     const runs = [_]struct { u8, []const Key }{
         .{ 2, &.{ .digit1, .digit2, .digit3, .digit4, .digit5, .digit6, .digit7, .digit8, .digit9, .digit0 } },
@@ -1040,6 +1042,16 @@ test "the JIS and ABNT keys: codes from Chromium's dom_code_data.inc and input-e
         try T.expectEqual(r[0], keyFromEvdev(r[2]));
         try T.expectEqual(@as(?u16, r[2]), evdevFromKey(r[0]));
     }
+}
+
+test "browser_back, Android's Back: appended, with Chromium's codes (Win32 0xE06A, evdev KEY_BACK)" {
+    const T = std.testing;
+    try T.expectEqual(@backingInt(Key.numpad_comma) + 1, @backingInt(Key.browser_back));
+    try T.expectEqual(Key.browser_back, keyFromScan(0x6A, true));
+    try T.expectEqual(Key.unidentified, keyFromScan(0x6A, false));
+    try T.expectEqual(Key.browser_back, keyFromVirtualKey(0xA6, 0xE06A)); // VK_BROWSER_BACK
+    try T.expectEqual(Key.browser_back, keyFromEvdev(158)); // X11 keycode 166, XF86Back
+    try T.expectEqual(@as(?u16, 158), evdevFromKey(.browser_back));
 }
 
 test "keyFromScan: extended flag separates the navigation cluster from the numpad" {
