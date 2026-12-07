@@ -1406,6 +1406,44 @@ test "on the 1.1 path a fence being waited on is not reused until the wait is ov
     s.inst.releasePublic();
 }
 
+/// Free fences `checkOverlappingWaits` found inside the inner wait (on serial 2, while the outer one waits on serial 1).
+var overlap_free: ?usize = null;
+var overlap_depth: u32 = 0;
+
+/// Called inside `vkWaitForFences`: the outer wait starts an inner one, inside which the GPU has finished all three serials.
+fn checkOverlappingWaits() void {
+    const dev = reuse_probe_device orelse return;
+    overlap_depth += 1;
+    defer overlap_depth -= 1;
+    if (overlap_depth == 1) {
+        dev.hal.wait(2, 1000) catch unreachable;
+        return;
+    }
+    fake.config.counter_value = 3;
+    _ = dev.hal.completed() catch unreachable;
+    overlap_free = dev.hal.vulkan.fences.free.items.len;
+}
+
+test "on the 1.1 path overlapping waits keep only the fences they wait on; every other finished fence is reused" {
+    usePath(true);
+    defer usePath(null);
+    fake.reset(.{ .devices = &.{fakeDevice("gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)}, .auto_complete = false, .on_wait = checkOverlappingWaits });
+    var s: Stack = undefined;
+    try s.init(null);
+    defer reuse_probe_device = null;
+    reuse_probe_device = s.device;
+    overlap_free = null;
+    submitEmpty(s.device, 3);
+    try s.device.hal.wait(1, 1000);
+    try t.expectEqual(@as(?usize, 1), overlap_free); // serial 3's fence; those of 1 and 2 were being waited on
+    try t.expectEqual(@as(u64, 3), try s.device.hal.completed());
+    try t.expectEqual(@as(usize, 3), s.device.hal.vulkan.fences.free.items.len);
+    object.release(s.device);
+    object.release(s.adapter);
+    s.inst.releasePublic();
+    try t.expectEqual(@as(u32, 0), gpu.log.violations);
+}
+
 test "on the 1.1 path a wait for a serial not submitted yet answers Timeout, after waiting for the newest submission" {
     usePath(true);
     defer usePath(null);

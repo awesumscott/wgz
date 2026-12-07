@@ -5,7 +5,7 @@
 //!
 //! `submit` runs under the core's queue lock, `completed` under its device lock and `wait` under none, so the bookkeeping has a
 //! lock of its own. A fence is reset and submitted again only once its serial is finished and no `wait` is inside
-//! `vkWaitForFences` (which may be waiting on it).
+//! `vkWaitForFences` on it: each wait pins the one fence it waits on, so overlapping waits keep every other fence reusable.
 const std = @import("std");
 const vk = @import("../vk.zig");
 const hal = @import("../hal.zig");
@@ -14,8 +14,9 @@ const object = @import("../object.zig");
 const Allocator = std.mem.Allocator;
 const vc = vk.c;
 
-/// A submitted serial and the fence its submission signals.
-const Entry = struct { serial: u64, fence: vc.VkFence };
+/// A submitted serial, the fence its submission signals, and the waits inside `vkWaitForFences` on that fence, which keep it from
+/// being reused.
+const Entry = struct { serial: u64, fence: vc.VkFence, waiters: u32 = 0 };
 
 /// The fences of one device.
 pub const Fences = struct {
@@ -29,8 +30,6 @@ pub const Fences = struct {
     total: usize = 0,
     /// The last serial known finished.
     done: u64 = 0,
-    /// Threads inside `vkWaitForFences`; while there are any, no fence is reused.
-    waiters: u32 = 0,
 
     /// A fence for the next submission: a free one, reset, or a new one. Hand it to `submitted` once the submission is made, or
     /// back with `unused` if it was not.
@@ -98,28 +97,38 @@ pub const Fences = struct {
         const target = for (self.inflight.items) |e| {
             if (e.serial >= serial) break e;
         } else newest;
-        self.waiters += 1;
+        self.entry(target.serial).waiters += 1;
         self.mutex.unlock();
 
         const result = vk.call(fns.vkWaitForFences, .{ device, 1, &target.fence, vc.VK_TRUE, timeout_ns });
         self.mutex.lock();
-        self.waiters -= 1;
+        self.entry(target.serial).waiters -= 1;
         if (result) |_| self.done = @max(self.done, target.serial) else |_| {}
         self.mutex.unlock();
         _ = try result;
         if (target.serial < serial) return error.Timeout;
     }
 
-    /// Moves the fences of finished serials to the free list, unless a `wait` may be waiting on one. Caller holds the mutex.
+    /// The in-flight entry of `serial`, which a wait has pinned (so it is still there). Caller holds the mutex.
+    fn entry(self: *Fences, serial: u64) *Entry {
+        var i: usize = 0;
+        while (self.inflight.items[i].serial != serial) i += 1;
+        return &self.inflight.items[i];
+    }
+
+    /// Moves the fences of finished serials to the free list, except those a `wait` is waiting on, which stay in flight (in order)
+    /// until it is over. Caller holds the mutex.
     fn reuseLocked(self: *Fences) void {
-        if (self.waiters != 0) return;
-        var n: usize = 0;
-        while (n < self.inflight.items.len and self.inflight.items[n].serial <= self.done) : (n += 1) {
-            self.free.appendAssumeCapacity(self.inflight.items[n].fence);
+        var kept: usize = 0;
+        for (self.inflight.items) |e| {
+            if (e.serial <= self.done and e.waiters == 0) {
+                self.free.appendAssumeCapacity(e.fence);
+            } else {
+                self.inflight.items[kept] = e;
+                kept += 1;
+            }
         }
-        const rest = self.inflight.items.len - n;
-        std.mem.copyForwards(Entry, self.inflight.items[0..rest], self.inflight.items[n..]);
-        self.inflight.shrinkRetainingCapacity(rest);
+        self.inflight.shrinkRetainingCapacity(kept);
     }
 
     /// Destroys every fence and frees the lists. The device is idle.
