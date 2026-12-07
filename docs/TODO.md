@@ -759,7 +759,7 @@ Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled in prism 
 
   </details>
 
-- [ ] `01M976A5S` Web: web.cancelComposition() with the input.md contract
+- [s] `01M976A5S` Web: web.cancelComposition() with the input.md contract
 
   <details><summary>The contract of docs/design/input.md on the web shim. End the…</summary>
 
@@ -777,7 +777,7 @@ Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled in prism 
 
   </details>
 
-- [ ] `01M976A5W` X11 IME: pin the commit that follows FocusOut on a window without preedit
+- [s] `01M976A5W` X11 IME: pin the commit that follows FocusOut on a window without preedit
 
   <details><summary>ibus commits a commit-mode preedit on FocusOut, and ime.zig's commit…</summary>
 
@@ -808,7 +808,7 @@ Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled in prism 
 
   </details>
 
-- [ ] `01M972PRA` Export the Linux fake IME daemon (ime_fake.zig) to consumers, with a documented way to point a window at it
+- [s] `01M972PRA` Export the Linux fake IME daemon (ime_fake.zig) to consumers, with a documented way to point a window at it
 
   <details><summary>prism task 08p-b-preedit-desktop (arc 01M970B7X) needs a desktop-verify…</summary>
 
@@ -826,7 +826,7 @@ Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled in prism 
 
   </details>
 
-- [ ] `01M972PRB` IME: a call to cancel the composition in progress (or document that setTextInput(false) does)
+- [s] `01M972PRB` IME: a call to cancel the composition in progress (or document that setTextInput(false) does)
 
   <details><summary>From the prism preedit design (rulings 01M970BM8): when focus moves…</summary>
 
@@ -862,7 +862,7 @@ Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled in prism 
 
   </details>
 
-- [ ] `01M972PRC` Windows: a fake IME for testing preedit end to end
+- [s] `01M972PRC` Windows: a fake IME for testing preedit end to end
 
   <details><summary>From the prism preedit design: the Windows preedit path is covered only…</summary>
 

@@ -576,3 +576,13 @@
 {"op":"appendBody","id":"01M978VHCBHPCMV1ZY29YPMT32","text":"Owner ruling 2026-12-06: the default Windows set becomes vulkan,d3d12 here; -Dgpu-backends=vulkan or =d3d12 still builds a single-backend binary, and backend_type pins one at run time. Record the size of all three builds.","ts":1796615966127}
 {"op":"add","id":"01M97BZD6G44PHBMFGRR0BXS1W","title":"Port on Windows (Vulkan): a presented frame is not yet what PrintWindow reads — prism desktop-verify's stress step sees transient stale captures (41/100), wgpu_native 0/100","body":"Found 2026-12-07 by prism task 01M976163 (desktop host defaults to the port). On the Intel Arc machine via WSL interop: `zig build desktop-verify -Ddesktop=wgz` (port) fails its stress step: 100 changes, 0 stale against a whole repaint, 41 (another run: 42) captures differed from the session's pixels() after the frame was presented, 0 persistent, worst 1387 px. The same command with -Dgpu-impl=wgpu_native passes (0 differed). desktop-verify captures with PrintWindow right after the shell's present. So with the port's Vulkan swapchain the window content readable after present returns lags by a frame (or the present has not completed). Decide: a wgz fix (present completion / present mode / wait on the swapchain image) or a documented property consumers must tolerate. Logs: prism session scratchpad gp/dv.log, dv2.log, dv-wn.log.","tags":[],"short":"01M97BZD6","ts":1796617516240}
 {"op":"setPriority","id":"01M97BZD6G44PHBMFGRR0BXS1W","priority":40,"ts":1796617516246}
+{"op":"setState","id":"01M972PRACHZV8DBRRQYXB4QH2","state":"leased","holder":"laneB","ts":1796617639817}
+{"op":"setState","id":"01M972PRC7WSBGWETFB1ZQ1HF0","state":"leased","holder":"laneB","ts":1796617639817}
+{"op":"setState","id":"01M972PRBA5Y1FWJM1KRJFVAEQ","state":"leased","holder":"laneB","ts":1796617639817}
+{"op":"setState","id":"01M976A5WP2E4YTZENAX7FM8G8","state":"leased","holder":"laneB","ts":1796617639817}
+{"op":"setState","id":"01M976A5SESZ73W6969BKJB2D6","state":"leased","holder":"laneB","ts":1796617639817}
+{"op":"setState","id":"01M972PRACHZV8DBRRQYXB4QH2","state":"submitted","ts":1796617639840}
+{"op":"setState","id":"01M972PRC7WSBGWETFB1ZQ1HF0","state":"submitted","ts":1796617639840}
+{"op":"setState","id":"01M972PRBA5Y1FWJM1KRJFVAEQ","state":"submitted","ts":1796617639840}
+{"op":"setState","id":"01M976A5WP2E4YTZENAX7FM8G8","state":"submitted","ts":1796617639840}
+{"op":"setState","id":"01M976A5SESZ73W6969BKJB2D6","state":"submitted","ts":1796617639840}
