@@ -3,7 +3,8 @@
 //!
 //! Every accept case, corpus file, sample and entry of wgz's shader set is emitted and validated twice: in the Vulkan 1.3
 //! environment with `uniformBufferStandardLayout`, and as the port's 1.1 path takes it (`vulkan_1_1`) in the Vulkan 1.1
-//! environment. A module spirv-val rejects is an emitter bug: it is fixed in the emitter, never listed here.
+//! environment, whose uniform buffers have the extended layout. A module spirv-val rejects is an emitter bug: it is fixed in the
+//! emitter, never listed here.
 const std = @import("std");
 const cases = @import("wgsl_cases");
 const texts = @import("wgz_shader_texts");
@@ -124,7 +125,7 @@ fn validateText(tally: *Tally, label: []const u8, text: []const u8) !void {
     for ([_]bool{ false, true }) |v11| {
         const out = try spirv.emit(arena.allocator(), &module, .{ .every_function = lone, .vulkan_1_1 = v11 });
         const env: spirv_tools.Env = if (lone) .universal_1_3 else if (v11) .vulkan_1_1 else .vulkan_1_3;
-        if (try spirv_tools.validate(arena.allocator(), out.words, .{ .env = env })) |diag| {
+        if (try spirv_tools.validate(arena.allocator(), out.words, .{ .env = env, .uniform_buffer_standard_layout = !v11 })) |diag| {
             std.debug.print("{s} ({t}): spirv-val rejects the SPIR-V: {s}\n", .{ label, env, diag.text });
             tally.invalid += 1;
             return;
@@ -142,10 +143,54 @@ test "spirv-val accepts the SPIR-V of every accept case and corpus file" {
         try validateText(&tally, try std.fmt.bufPrint(&buf, "{s}/{s}", .{ case.phase, case.name }), case.text);
     }
     for (cases.corpus) |case| try validateText(&tally, case.name, case.text);
-    std.debug.print("spirv-val, cases: {d} valid (Vulkan 1.3), {d} without an entry point valid with Linkage (universal 1.3), {d} without IR\n", .{ tally.valid, tally.linkage, tally.no_ir });
+    std.debug.print("spirv-val, cases: {d} valid (Vulkan 1.3, and their 1.1 modules in Vulkan 1.1), {d} without an entry point valid with Linkage (universal 1.3), {d} without IR\n", .{ tally.valid, tally.linkage, tally.no_ir });
     try std.testing.expectEqual(@as(usize, 0), tally.invalid);
     try std.testing.expect(tally.valid > 0);
     try std.testing.expect(tally.linkage > 0);
+}
+
+test "spirv-val accepts every uniform buffer of the accept cases in the 1.1 module's extended layout, which their 1.3 module's two-row matrices break" {
+    // An entry point that reads a uniform whole is appended for each, so the module declares them all, reached or not by the case.
+    var checked: usize = 0;
+    var narrow: usize = 0;
+    for (cases.all) |case| {
+        const h = try wgsl.case.parseHeader(case.text);
+        if (!case.live or h.expect != .accept) continue;
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const module = (try wgsl.compile(a, .{ .path = case.name, .text = case.text })).module orelse continue;
+        // One entry point per uniform, as two may share a binding.
+        var text: std.ArrayList(u8) = .empty;
+        try text.print(a, "{s}\n", .{case.text});
+        var uniforms: usize = 0;
+        for (module.globals) |g| {
+            if (g.space != .uniform) continue;
+            try text.print(a, "@compute @workgroup_size(1) fn wgz_uniform{d}() {{ var u = {s}; }}\n", .{ uniforms, g.name });
+            uniforms += 1;
+        }
+        if (uniforms == 0) continue;
+        const src: wgsl.Source = .{ .path = case.name, .text = text.items };
+        const result = try wgsl.compile(a, src);
+        const whole = result.module orelse {
+            var out: std.Io.Writer.Allocating = .init(a);
+            try result.render(&out.writer, src);
+            std.debug.print("{s}/{s}: the uniforms read whole do not compile:\n{s}\n", .{ case.phase, case.name, out.written() });
+            return error.TestUnexpectedResult;
+        };
+        const v11 = try spirv.emit(a, &whole, .{ .vulkan_1_1 = true });
+        if (try spirv_tools.validate(a, v11.words, .{ .env = .vulkan_1_1, .uniform_buffer_standard_layout = false })) |diag| {
+            std.debug.print("{s}/{s}: spirv-val rejects the 1.1 module's uniforms: {s}\n", .{ case.phase, case.name, diag.text });
+            return error.TestUnexpectedResult;
+        }
+        checked += 1;
+        const v13 = try spirv.emit(a, &whole, .{});
+        if (try spirv_tools.validate(a, v13.words, .{ .env = .vulkan_1_1, .uniform_buffer_standard_layout = false })) |diag| {
+            if (std.mem.indexOf(u8, diag.text, "uniformBufferStandardLayout") != null) narrow += 1;
+        }
+    }
+    std.debug.print("spirv-val, uniforms: {d} accept cases with uniform buffers valid in the extended layout, {d} of them with a two-row matrix\n", .{ checked, narrow });
+    try std.testing.expect(narrow > 0);
 }
 
 test "spirv-val accepts the SPIR-V of every sample" {

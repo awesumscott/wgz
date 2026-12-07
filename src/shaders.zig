@@ -198,6 +198,36 @@ pub const workgroup_zero =
     \\}
 ;
 
+/// Copies the floats of a uniform's two-row matrices, read whole, by a dynamic column and component, through an array and with the
+/// whole struct, to a storage buffer in their order in the uniform (whose floats 6 and 7 are padding).
+pub const uniform_narrow_matrices =
+    \\struct U { v: vec2f, m: mat2x2f, @align(16) a: array<mat4x2f, 2>, k: mat3x2f, f: f32 }
+    \\@group(0) @binding(0) var<uniform> u: U;
+    \\@group(0) @binding(1) var<storage, read_write> out: array<f32, 29>;
+    \\@compute @workgroup_size(1) fn main(@builtin(local_invocation_index) zero: u32) {
+    \\    let whole = u;
+    \\    out[0] = whole.v.x;
+    \\    out[1] = u.v.y;
+    \\    let m = u.m;
+    \\    out[2] = m[0].x;
+    \\    out[3] = m[0][1u + zero];
+    \\    out[4] = u.m[1u + zero].x;
+    \\    out[5] = u.m[1][1u + zero];
+    \\    for (var j = 0u; j < 2u; j++) {
+    \\        for (var c = 0u; c < 4u; c++) {
+    \\            out[6u + j * 8u + c * 2u] = u.a[j][c].x;
+    \\            out[7u + j * 8u + c * 2u] = whole.a[j][c].y;
+    \\        }
+    \\    }
+    \\    for (var c = 0u; c < 3u; c++) {
+    \\        let col = u.k[c];
+    \\        out[22u + c * 2u] = col.x;
+    \\        out[23u + c * 2u] = col.y;
+    \\    }
+    \\    out[28] = whole.f;
+    \\}
+;
+
 /// A compute shader writing `store` into a storage texture of WGSL texel format `format`.
 fn storageWrite(comptime format: []const u8, comptime store: []const u8) []const u8 {
     return std.fmt.comptimePrint(

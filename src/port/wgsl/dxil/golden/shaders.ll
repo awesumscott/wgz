@@ -2752,6 +2752,284 @@ attributes #3 = { nounwind }
 !20 = void ()* @main
 !21 = !"main"
 !22 = !{!20, !21, null, !14, !19}
+=== shader uniform_narrow_matrices ===
+; entry main (compute)
+%cbuffer.u = type { [8 x <4 x i32>] }
+%struct.RWByteAddressBuffer = type { i32 }
+%dx.types.Handle = type { i8* }
+%dx.types.CBufRet.f32 = type { float, float, float, float }
+
+define void @main() {
+bb0:
+  %0 = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 2, i32 0, i32 0, i1 false)
+  %1 = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 1, i32 0, i32 1, i1 false)
+  %2 = call i32 @dx.op.flattenedThreadIdInGroup.i32(i32 96)
+  %3 = call %dx.types.CBufRet.f32 @dx.op.cbufferLoadLegacy.f32(i32 59, %dx.types.Handle %0, i32 0)
+  %4 = extractvalue %dx.types.CBufRet.f32 %3, 0
+  %5 = extractvalue %dx.types.CBufRet.f32 %3, 1
+  %6 = extractvalue %dx.types.CBufRet.f32 %3, 2
+  %7 = extractvalue %dx.types.CBufRet.f32 %3, 3
+  %8 = call %dx.types.CBufRet.f32 @dx.op.cbufferLoadLegacy.f32(i32 59, %dx.types.Handle %0, i32 1)
+  %9 = extractvalue %dx.types.CBufRet.f32 %8, 0
+  %10 = extractvalue %dx.types.CBufRet.f32 %8, 1
+  %11 = call %dx.types.CBufRet.f32 @dx.op.cbufferLoadLegacy.f32(i32 59, %dx.types.Handle %0, i32 2)
+  %12 = extractvalue %dx.types.CBufRet.f32 %11, 0
+  %13 = extractvalue %dx.types.CBufRet.f32 %11, 1
+  %14 = extractvalue %dx.types.CBufRet.f32 %11, 2
+  %15 = extractvalue %dx.types.CBufRet.f32 %11, 3
+  %16 = call %dx.types.CBufRet.f32 @dx.op.cbufferLoadLegacy.f32(i32 59, %dx.types.Handle %0, i32 3)
+  %17 = extractvalue %dx.types.CBufRet.f32 %16, 0
+  %18 = extractvalue %dx.types.CBufRet.f32 %16, 1
+  %19 = extractvalue %dx.types.CBufRet.f32 %16, 2
+  %20 = extractvalue %dx.types.CBufRet.f32 %16, 3
+  %21 = call %dx.types.CBufRet.f32 @dx.op.cbufferLoadLegacy.f32(i32 59, %dx.types.Handle %0, i32 4)
+  %22 = extractvalue %dx.types.CBufRet.f32 %21, 0
+  %23 = extractvalue %dx.types.CBufRet.f32 %21, 1
+  %24 = extractvalue %dx.types.CBufRet.f32 %21, 2
+  %25 = extractvalue %dx.types.CBufRet.f32 %21, 3
+  %26 = call %dx.types.CBufRet.f32 @dx.op.cbufferLoadLegacy.f32(i32 59, %dx.types.Handle %0, i32 5)
+  %27 = extractvalue %dx.types.CBufRet.f32 %26, 0
+  %28 = extractvalue %dx.types.CBufRet.f32 %26, 1
+  %29 = extractvalue %dx.types.CBufRet.f32 %26, 2
+  %30 = extractvalue %dx.types.CBufRet.f32 %26, 3
+  %31 = call %dx.types.CBufRet.f32 @dx.op.cbufferLoadLegacy.f32(i32 59, %dx.types.Handle %0, i32 6)
+  %32 = extractvalue %dx.types.CBufRet.f32 %31, 0
+  %33 = extractvalue %dx.types.CBufRet.f32 %31, 1
+  %34 = extractvalue %dx.types.CBufRet.f32 %31, 2
+  %35 = extractvalue %dx.types.CBufRet.f32 %31, 3
+  %36 = call %dx.types.CBufRet.f32 @dx.op.cbufferLoadLegacy.f32(i32 59, %dx.types.Handle %0, i32 7)
+  %37 = extractvalue %dx.types.CBufRet.f32 %36, 0
+  %38 = extractvalue %dx.types.CBufRet.f32 %36, 1
+  %39 = extractvalue %dx.types.CBufRet.f32 %36, 2
+  call void @dx.op.bufferStore.f32(i32 69, %dx.types.Handle %1, i32 0, i32 undef, float %4, float undef, float undef, float undef, i8 1)
+  %40 = call %dx.types.CBufRet.f32 @dx.op.cbufferLoadLegacy.f32(i32 59, %dx.types.Handle %0, i32 0)
+  %41 = extractvalue %dx.types.CBufRet.f32 %40, 1
+  call void @dx.op.bufferStore.f32(i32 69, %dx.types.Handle %1, i32 4, i32 undef, float %41, float undef, float undef, float undef, i8 1)
+  %42 = call %dx.types.CBufRet.f32 @dx.op.cbufferLoadLegacy.f32(i32 59, %dx.types.Handle %0, i32 0)
+  %43 = extractvalue %dx.types.CBufRet.f32 %42, 2
+  %44 = extractvalue %dx.types.CBufRet.f32 %42, 3
+  %45 = call %dx.types.CBufRet.f32 @dx.op.cbufferLoadLegacy.f32(i32 59, %dx.types.Handle %0, i32 1)
+  %46 = extractvalue %dx.types.CBufRet.f32 %45, 0
+  %47 = extractvalue %dx.types.CBufRet.f32 %45, 1
+  call void @dx.op.bufferStore.f32(i32 69, %dx.types.Handle %1, i32 8, i32 undef, float %43, float undef, float undef, float undef, i8 1)
+  %48 = add i32 1, %2
+  %49 = call i32 @dx.op.binary.i32(i32 40, i32 %48, i32 1)
+  %50 = icmp eq i32 %49, 0
+  %51 = select i1 %50, float %43, float %44
+  call void @dx.op.bufferStore.f32(i32 69, %dx.types.Handle %1, i32 12, i32 undef, float %51, float undef, float undef, float undef, i8 1)
+  %52 = add i32 1, %2
+  %53 = mul i32 %52, 8
+  %54 = add i32 %53, 8
+  %55 = lshr i32 %54, 4
+  %56 = call %dx.types.CBufRet.f32 @dx.op.cbufferLoadLegacy.f32(i32 59, %dx.types.Handle %0, i32 %55)
+  %57 = extractvalue %dx.types.CBufRet.f32 %56, 0
+  %58 = extractvalue %dx.types.CBufRet.f32 %56, 1
+  %59 = extractvalue %dx.types.CBufRet.f32 %56, 2
+  %60 = extractvalue %dx.types.CBufRet.f32 %56, 3
+  %61 = lshr i32 %54, 2
+  %62 = and i32 %61, 3
+  %63 = icmp eq i32 %62, 2
+  %64 = select i1 %63, float %59, float %60
+  %65 = icmp eq i32 %62, 1
+  %66 = select i1 %65, float %58, float %64
+  %67 = icmp eq i32 %62, 0
+  %68 = select i1 %67, float %57, float %66
+  call void @dx.op.bufferStore.f32(i32 69, %dx.types.Handle %1, i32 16, i32 undef, float %68, float undef, float undef, float undef, i8 1)
+  %69 = add i32 1, %2
+  %70 = mul i32 %69, 4
+  %71 = add i32 %70, 16
+  %72 = lshr i32 %71, 4
+  %73 = call %dx.types.CBufRet.f32 @dx.op.cbufferLoadLegacy.f32(i32 59, %dx.types.Handle %0, i32 %72)
+  %74 = extractvalue %dx.types.CBufRet.f32 %73, 0
+  %75 = extractvalue %dx.types.CBufRet.f32 %73, 1
+  %76 = extractvalue %dx.types.CBufRet.f32 %73, 2
+  %77 = extractvalue %dx.types.CBufRet.f32 %73, 3
+  %78 = lshr i32 %71, 2
+  %79 = and i32 %78, 3
+  %80 = icmp eq i32 %79, 2
+  %81 = select i1 %80, float %76, float %77
+  %82 = icmp eq i32 %79, 1
+  %83 = select i1 %82, float %75, float %81
+  %84 = icmp eq i32 %79, 0
+  %85 = select i1 %84, float %74, float %83
+  call void @dx.op.bufferStore.f32(i32 69, %dx.types.Handle %1, i32 20, i32 undef, float %85, float undef, float undef, float undef, i8 1)
+  br label bb1
+bb1:
+  %86 = phi i32 [ 0, bb0 ], [ %141, bb9 ]
+  %87 = icmp ult i32 %86, 2
+  %88 = xor i1 %87, true
+  br i1 %88, label bb2, label bb3
+bb2:
+  br label bb10
+bb3:
+  br label bb4
+bb4:
+  %89 = phi i32 [ 0, bb3 ], [ %140, bb7 ]
+  %90 = icmp ult i32 %89, 4
+  %91 = xor i1 %90, true
+  br i1 %91, label bb5, label bb6
+bb5:
+  br label bb8
+bb6:
+  %92 = mul i32 %86, 8
+  %93 = add i32 6, %92
+  %94 = mul i32 %89, 2
+  %95 = add i32 %93, %94
+  %96 = mul i32 %86, 32
+  %97 = mul i32 %89, 8
+  %98 = add i32 %96, %97
+  %99 = add i32 %98, 32
+  %100 = lshr i32 %99, 4
+  %101 = call %dx.types.CBufRet.f32 @dx.op.cbufferLoadLegacy.f32(i32 59, %dx.types.Handle %0, i32 %100)
+  %102 = extractvalue %dx.types.CBufRet.f32 %101, 0
+  %103 = extractvalue %dx.types.CBufRet.f32 %101, 1
+  %104 = extractvalue %dx.types.CBufRet.f32 %101, 2
+  %105 = extractvalue %dx.types.CBufRet.f32 %101, 3
+  %106 = lshr i32 %99, 2
+  %107 = and i32 %106, 3
+  %108 = icmp eq i32 %107, 2
+  %109 = select i1 %108, float %104, float %105
+  %110 = icmp eq i32 %107, 1
+  %111 = select i1 %110, float %103, float %109
+  %112 = icmp eq i32 %107, 0
+  %113 = select i1 %112, float %102, float %111
+  %114 = mul i32 %95, 4
+  call void @dx.op.bufferStore.f32(i32 69, %dx.types.Handle %1, i32 %114, i32 undef, float %113, float undef, float undef, float undef, i8 1)
+  %115 = mul i32 %86, 8
+  %116 = add i32 7, %115
+  %117 = mul i32 %89, 2
+  %118 = add i32 %116, %117
+  %119 = call i32 @dx.op.binary.i32(i32 40, i32 %86, i32 1)
+  %120 = icmp eq i32 %119, 0
+  %121 = select i1 %120, float %12, float %22
+  %122 = select i1 %120, float %13, float %23
+  %123 = select i1 %120, float %14, float %24
+  %124 = select i1 %120, float %15, float %25
+  %125 = select i1 %120, float %17, float %27
+  %126 = select i1 %120, float %18, float %28
+  %127 = select i1 %120, float %19, float %29
+  %128 = select i1 %120, float %20, float %30
+  %129 = call i32 @dx.op.binary.i32(i32 40, i32 %89, i32 3)
+  %130 = icmp eq i32 %129, 2
+  %131 = select i1 %130, float %125, float %127
+  %132 = select i1 %130, float %126, float %128
+  %133 = icmp eq i32 %129, 1
+  %134 = select i1 %133, float %123, float %131
+  %135 = select i1 %133, float %124, float %132
+  %136 = icmp eq i32 %129, 0
+  %137 = select i1 %136, float %121, float %134
+  %138 = select i1 %136, float %122, float %135
+  %139 = mul i32 %118, 4
+  call void @dx.op.bufferStore.f32(i32 69, %dx.types.Handle %1, i32 %139, i32 undef, float %138, float undef, float undef, float undef, i8 1)
+  br label bb7
+bb7:
+  %140 = add i32 %89, 1
+  br label bb4
+bb8:
+  br label bb9
+bb9:
+  %141 = add i32 %86, 1
+  br label bb1
+bb10:
+  br label bb11
+bb11:
+  %142 = phi i32 [ 0, bb10 ], [ %182, bb14 ]
+  %143 = icmp ult i32 %142, 3
+  %144 = xor i1 %143, true
+  br i1 %144, label bb12, label bb13
+bb12:
+  br label bb15
+bb13:
+  %145 = mul i32 %142, 8
+  %146 = add i32 %145, 96
+  %147 = lshr i32 %146, 4
+  %148 = call %dx.types.CBufRet.f32 @dx.op.cbufferLoadLegacy.f32(i32 59, %dx.types.Handle %0, i32 %147)
+  %149 = extractvalue %dx.types.CBufRet.f32 %148, 0
+  %150 = extractvalue %dx.types.CBufRet.f32 %148, 1
+  %151 = extractvalue %dx.types.CBufRet.f32 %148, 2
+  %152 = extractvalue %dx.types.CBufRet.f32 %148, 3
+  %153 = lshr i32 %146, 2
+  %154 = and i32 %153, 3
+  %155 = icmp eq i32 %154, 2
+  %156 = select i1 %155, float %151, float %152
+  %157 = icmp eq i32 %154, 1
+  %158 = select i1 %157, float %150, float %156
+  %159 = icmp eq i32 %154, 0
+  %160 = select i1 %159, float %149, float %158
+  %161 = add i32 %145, 100
+  %162 = lshr i32 %161, 4
+  %163 = call %dx.types.CBufRet.f32 @dx.op.cbufferLoadLegacy.f32(i32 59, %dx.types.Handle %0, i32 %162)
+  %164 = extractvalue %dx.types.CBufRet.f32 %163, 0
+  %165 = extractvalue %dx.types.CBufRet.f32 %163, 1
+  %166 = extractvalue %dx.types.CBufRet.f32 %163, 2
+  %167 = extractvalue %dx.types.CBufRet.f32 %163, 3
+  %168 = lshr i32 %161, 2
+  %169 = and i32 %168, 3
+  %170 = icmp eq i32 %169, 2
+  %171 = select i1 %170, float %166, float %167
+  %172 = icmp eq i32 %169, 1
+  %173 = select i1 %172, float %165, float %171
+  %174 = icmp eq i32 %169, 0
+  %175 = select i1 %174, float %164, float %173
+  %176 = mul i32 %142, 2
+  %177 = add i32 22, %176
+  %178 = mul i32 %177, 4
+  call void @dx.op.bufferStore.f32(i32 69, %dx.types.Handle %1, i32 %178, i32 undef, float %160, float undef, float undef, float undef, i8 1)
+  %179 = mul i32 %142, 2
+  %180 = add i32 23, %179
+  %181 = mul i32 %180, 4
+  call void @dx.op.bufferStore.f32(i32 69, %dx.types.Handle %1, i32 %181, i32 undef, float %175, float undef, float undef, float undef, i8 1)
+  br label bb14
+bb14:
+  %182 = add i32 %142, 1
+  br label bb11
+bb15:
+  call void @dx.op.bufferStore.f32(i32 69, %dx.types.Handle %1, i32 112, i32 undef, float %39, float undef, float undef, float undef, i8 1)
+  ret void
+}
+
+declare %dx.types.Handle @dx.op.createHandle(i32, i8, i32, i32, i1) #0
+declare i32 @dx.op.flattenedThreadIdInGroup.i32(i32) #1
+declare %dx.types.CBufRet.f32 @dx.op.cbufferLoadLegacy.f32(i32, %dx.types.Handle, i32) #0
+declare void @dx.op.bufferStore.f32(i32, %dx.types.Handle, i32, i32, float, float, float, float, i8) #2
+declare i32 @dx.op.binary.i32(i32, i32, i32) #1
+
+attributes #0 = { nounwind readonly }
+attributes #1 = { nounwind readnone }
+attributes #2 = { nounwind }
+
+!dx.version = !{!2}
+!dx.valver = !{!4}
+!dx.shaderModel = !{!7}
+!dx.resources = !{!19}
+!dx.entryPoints = !{!26}
+!0 = i32 1
+!1 = i32 0
+!2 = !{!0, !1}
+!3 = i32 10
+!4 = !{!0, !3}
+!5 = !"cs"
+!6 = i32 6
+!7 = !{!5, !6, !1}
+!8 = i1 false
+!9 = %cbuffer.u* undef
+!10 = !"u"
+!11 = i32 128
+!12 = !{!1, !9, !10, !1, !1, !0, !11, null}
+!13 = %struct.RWByteAddressBuffer* undef
+!14 = !"out"
+!15 = i32 11
+!16 = !{!1, !13, !14, !1, !0, !0, !15, !8, !8, !8, null}
+!17 = !{!16}
+!18 = !{!12}
+!19 = !{null, !17, !18, null}
+!20 = i64 16
+!21 = i32 4
+!22 = !{!0, !0, !0}
+!23 = !{!1, !20, !21, !22}
+!24 = void ()* @main
+!25 = !"main"
+!26 = !{!24, !25, null, !19, !23}
 === shader storage_r32float ===
 ; entry main (compute)
 %"class.RWTexture2D<float>" = type { float }

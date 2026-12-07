@@ -211,7 +211,7 @@ pub const Fallback = struct {
     /// Shaders without `shaderDemoteToHelperInvocation`, `shaderZeroInitializeWorkgroupMemory` and `robustImageAccess` (G5).
     shaders: bool = false,
     /// Uniform buffers laid out without `uniformBufferStandardLayout`, which Vulkan 1.1 does not have (a `mat2x2<f32>` column is
-    /// 8 bytes apart in WGSL, 16 in Vulkan's extended layout).
+    /// 8 bytes apart in WGSL, 16 in Vulkan's extended layout) (G5b).
     uniform_layout: bool = false,
 
     /// Every piece built.
@@ -235,7 +235,7 @@ pub const Fallback = struct {
 };
 
 /// What of the Vulkan 1.1 path is built.
-pub const fallback_built: Fallback = .{ .render_passes = true, .fences = true, .sync1 = true, .shaders = true };
+pub const fallback_built: Fallback = .complete;
 
 /// Whether `d` takes the Vulkan 1.1 path: it is below 1.3.
 pub fn takesFallback(d: *const Description) bool {
@@ -525,12 +525,17 @@ test "until the 1.1 path is complete a device below 1.3 is refused, naming what 
     }
     try testing.expect(std.mem.indexOf(u8, why, "fences") == null);
     try testing.expect(std.mem.indexOf(u8, refusalWith(&d, .{}, true).?, "fences") != null);
-    try testing.expectEqualStrings(refusalWith(&d, fallback_built, true).?, refusal(&d).?);
-    try testing.expect(!accepts(&d));
     // A 1.3 device does not care what the 1.1 path lacks.
     d.api_version = vk.makeVersion(1, 3, 0);
     d.features.uniform_buffer_standard_layout = true;
     try testing.expect(refusalWith(&d, .{}, true) == null);
+}
+
+test "with every piece of the 1.1 path built, a Vulkan 1.1 device with the 1.0 features is accepted" {
+    try testing.expectEqual(Fallback.complete, fallback_built);
+    const d = vulkan11Desc();
+    try testing.expect(refusal(&d) == null);
+    try testing.expect(accepts(&d));
 }
 
 test "on Android a device is refused below API 31, and an Imagination GPU below API 36" {

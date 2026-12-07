@@ -1237,6 +1237,60 @@ test "for Vulkan 1.1, workgroup variables have no initializer and the entry poin
     try std.testing.expect(e.builtinVar(.LocalInvocationIndex) != null);
 }
 
+test "for Vulkan 1.1, a two-row matrix in a uniform buffer is its columns, 8 bytes apart, and is read back as a matrix" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const text =
+        \\struct U { v: vec2f, m: mat2x2f, n: mat3x3f, a: array<mat4x2f, 2>, k: mat3x2f, f: f32 }
+        \\@group(0) @binding(0) var<uniform> u: U;
+        \\@group(0) @binding(1) var<uniform> lone: mat2x2f;
+        \\@group(0) @binding(2) var<uniform> plain: vec4f;
+        \\@group(0) @binding(3) var<storage, read_write> out: array<vec4f, 4>;
+        \\@compute @workgroup_size(1) fn main(@builtin(local_invocation_index) i: u32) {
+        \\    let whole = u;
+        \\    out[0] = vec4f(whole.m[1], u.k[i]);
+        \\    out[1] = vec4f(u.a[i][i], lone[1]);
+        \\    out[2] = vec4f(u.n[0], u.f) + plain;
+        \\}
+    ;
+    const e = try emitWith(arena.allocator(), text, v11);
+    var block: u32 = 0;
+    var wrapper: u32 = 0;
+    for (e.insts) |in| {
+        if (in.op != .TypeStruct or !e.decorated(in.operands[0], .Block, null)) continue;
+        if (in.operands.len == 10) block = in.operands[0];
+        if (in.operands.len == 3 and e.memberDecorated(in.operands[0], 1, .Offset, 8)) wrapper = in.operands[0];
+    }
+    // `U`: v, m's two columns, n, a, k's three columns, f, at WGSL's offsets.
+    try std.testing.expect(block != 0);
+    for ([_]u32{ 0, 8, 16, 32, 80, 144, 152, 160, 168 }, 0..) |offset, k| try std.testing.expect(e.memberDecorated(block, @intCast(k), .Offset, offset));
+    try std.testing.expect(e.memberDecorated(block, 3, .MatrixStride, 16));
+    try std.testing.expect(!e.memberDecorated(block, 4, .MatrixStride, null));
+    // No matrix stride of 8 anywhere; `a`'s elements are structs of four columns, 32 bytes apart.
+    try std.testing.expectEqual(@as(usize, 0), matrixStrides8(e.insts));
+    var stride_32 = false;
+    for (e.insts) |in| {
+        if (in.op == .Decorate and in.operands[1] == @backingInt(spec.Decoration.ArrayStride) and in.operands[2] == 32) stride_32 = true;
+    }
+    try std.testing.expect(stride_32);
+    // `lone`: a block of its two columns. `plain` holds no such matrix and is a wrapped vector as before.
+    try std.testing.expect(wrapper != 0);
+    // Matrices are rebuilt from their columns, and the dynamic column chosen among them.
+    try std.testing.expect(e.has(.Select));
+    // Without the option the layout is the standard one, with matrix stride 8.
+    const standard = try emitWith(arena.allocator(), text, .{});
+    try std.testing.expect(matrixStrides8(standard.insts) > 0);
+}
+
+/// How many struct members of `insts` have `MatrixStride 8`.
+fn matrixStrides8(insts: []const Inst) usize {
+    var n: usize = 0;
+    for (insts) |in| {
+        if (in.op == .MemberDecorate and in.operands[2] == @backingInt(spec.Decoration.MatrixStride) and in.operands[3] == 8) n += 1;
+    }
+    return n;
+}
+
 test "for Vulkan 1.1, textureLoad clamps its coordinates and level into the texture, and textureStore skips coordinates outside it" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
