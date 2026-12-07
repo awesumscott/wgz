@@ -509,7 +509,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M978VHB` D3D12 B7: render
+- [s] `01M978VHB` D3D12 B7: render
 
   <details><summary>Render pipelines, passes, draws, MSAA resolve, depth-stencil,…</summary>
 
@@ -518,6 +518,8 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
   Accepts: pass, render, depth, sampling and query suites; the fake's pass log equals Vulkan's for every pass test.
 
   Design: docs/design/d3d12-backend.md.
+
+  Landed 412fb41. Measured: SV_VertexID excludes BaseVertexLocation/StartVertexLocation and SV_InstanceID excludes StartInstanceLocation (word 0 = base/first vertex, word 1 = first instance). SV_Position.w in a pixel shader is clip-space w, not WGSL's 1/w: fixed in the emitter. All 25 acid tiles match on the Arc and WARP; d3d12_alone_builds = true. Follow-up: a read range is a single box, wrong when two bound reads straddle a written subresource (list of ranges).
 
   </details>
 
