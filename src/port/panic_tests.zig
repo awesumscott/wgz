@@ -43,7 +43,7 @@ test "panics \"wgz port: probe: handle is the wrong kind of object\": a device w
 
 test "panics \"wgz port: only AllowProcessEvents and AllowSpontaneous callbacks can fire\": a callback mode only WaitAny could serve" {
     if (!object.checked) return error.SkipZigTest;
-    const inst = try instance_mod.Instance.create(std.heap.page_allocator, true, fake.source(), false);
+    const inst = try instance_mod.Instance.create(std.heap.page_allocator, true, fake.source(), .{});
     const info: c.WGPURequestAdapterCallbackInfo = .{ .mode = c.WGPUCallbackMode_WaitAnyOnly };
     _ = inst.requestAdapter(null, info);
 }

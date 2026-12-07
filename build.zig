@@ -160,6 +160,17 @@ pub fn build(b: *std.Build) !void {
         const test_windows = b.step("test-windows", "Cross-compile the tests for x86_64-windows and run them via WSL interop");
         test_windows.dependOn(&run_win.step);
         test_windows.dependOn(&b.addRunArtifact(inputTests(b, win_target, optimize)).step);
+        // The port's own tests on Windows, both backends compiled in: the fake suites as on Linux, and the tests that need the
+        // system's D3D12 (WARP and the GPU, the struct layouts) with the debug layer on, so an error it reports fails the test.
+        // WSL passes a variable to a Windows process only when `WSLENV` names it.
+        const run_port_unit_win = b.addRunArtifact(b.addTest(.{ .root_module = try createStandalonePort(b, win_target, optimize, ndk, validation), .test_runner = portRunner(b) }));
+        run_port_unit_win.addArg("--no-skips");
+        run_port_unit_win.setEnvironmentVariable("WGZ_D3D12_DEBUG", "1");
+        const wslenv = b.graph.environ_map.get("WSLENV");
+        run_port_unit_win.setEnvironmentVariable("WSLENV", if (wslenv) |w| b.fmt("{s}:WGZ_D3D12_DEBUG", .{w}) else "WGZ_D3D12_DEBUG");
+        const port_unit_windows = b.step("port-unit-windows", "Cross-compile the port's unit tests for x86_64-windows and run them via WSL interop (the D3D12 backend on WARP and the GPU, debug layer on); part of test-windows");
+        port_unit_windows.dependOn(&run_port_unit_win.step);
+        test_windows.dependOn(port_unit_windows);
 
         // Interactive Win32 demo: `zig build demo-win32 -- [seconds] [--inject]`.
         const demo = b.addExecutable(.{
@@ -489,11 +500,16 @@ pub const PortImports = struct {
     options: *std.Build.Module,
     /// `src/port/shader_abi.zig`, the module wgz and the generated shader modules share, whose reflection structs the port reads.
     abi: *std.Build.Module,
+    /// The translated D3D12 and DXGI headers (`translateD3d12`), or null for a port without its D3D12 backend. Until `-Dgpu-backends`
+    /// (`docs/design/d3d12-backend.md`, X4) only the port's own test legs compile the backend in.
+    d3d12_c: ?*std.Build.Module = null,
 };
 
 /// The Zig webgpu.h port for `target`. Its exports replace libwgpu_native; wgz imports it as `wgz_port` (see `createWgz`).
 pub fn createPort(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, imports: PortImports) *std.Build.Module {
-    return b.createModule(.{
+    const backends = b.addOptions();
+    backends.addOption(bool, "d3d12", imports.d3d12_c != null);
+    const m = b.createModule(.{
         .root_source_file = b.path("src/port/port.zig"),
         .target = target,
         .optimize = optimize,
@@ -504,11 +520,14 @@ pub fn createPort(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std
             .{ .name = "fault", .module = imports.fault },
             .{ .name = "wgz_options", .module = imports.options },
             .{ .name = "shader_abi", .module = imports.abi },
+            .{ .name = "port_backends", .module = backends.createModule() },
         },
     });
+    if (imports.d3d12_c) |d| m.addImport("d3d12_c", d);
+    return m;
 }
 
-/// The port with freshly built inputs, for its own test step (which runs whatever `-Dgpu-impl` is).
+/// The port with freshly built inputs and both backends, for its own test steps (which run whatever `-Dgpu-impl` is).
 fn createStandalonePort(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, ndk: []const u8, validation: ?bool) !*std.Build.Module {
     const c_mod = try translateWebgpu(b, target, optimize, ndk);
     const options_mod = optionsModule(b, .port, resolveShaderFormat(.auto, .port), validation, optimize);
@@ -523,6 +542,7 @@ fn createStandalonePort(b: *std.Build, target: std.Build.ResolvedTarget, optimiz
             .optimize = optimize,
             .imports = &.{ .{ .name = "wgz_options", .module = options_mod }, .{ .name = "c", .module = c_mod } },
         }),
+        .d3d12_c = try translateD3d12(b, target, optimize),
     });
 }
 
@@ -760,6 +780,30 @@ fn translateVulkan(b: *std.Build, target: std.Build.ResolvedTarget, optimize: st
     });
     tc.addIncludePath(headers.path("include"));
     return tc.mod;
+}
+
+/// Zig's bundled mingw-w64 `d3d12.h`, `dxgi1_6.h` and `d3d12sdklayers.h` (`src/c/d3d12_c.h`), translated for x86_64 Windows (or
+/// `target` itself when it is Windows) and compiled for `target`: on another OS the backend and its fake meet in the same module,
+/// whose layouts differ from Windows' and agree with each other (`docs/design/d3d12-backend.md`, "Device, adapters and surfaces").
+/// Nothing links against D3D12: the port loads `d3d12.dll` and `dxgi.dll` at runtime.
+fn translateD3d12(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) !*std.Build.Module {
+    // Lazy, so an `input_only` build never fetches it; null (and marked needed) until the build system has.
+    const translate_c = b.lazyImport(@This(), "translate_c") orelse return error.LazyDependencyNeeded;
+    const windows = if (target.result.os.tag == .windows) target else b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .windows, .abi = .gnu });
+    const dep = b.dependency("translate_c", .{});
+    const tc: translate_c.Translator = .init(dep, .{
+        .c_source_file = b.path("src/c/d3d12_c.h"),
+        .target = windows,
+        .optimize = .debug,
+        .link_libc = true,
+        .default_init = true,
+    });
+    return b.createModule(.{
+        .root_source_file = tc.output_file,
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{ .{ .name = "c_builtins", .module = dep.module("c_builtins") }, .{ .name = "helpers", .module = dep.module("helpers") } },
+    });
 }
 
 /// What a shader module is made from in a build (docs/design/spirv-emitter.md).

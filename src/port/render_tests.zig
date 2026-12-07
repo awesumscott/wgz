@@ -1165,7 +1165,7 @@ pub fn scenario(parent: std.mem.Allocator, cfg: fake.Config) !void {
     var config = cfg;
     config.devices = &.{bt.discrete()};
     fake.reset(config);
-    const inst = try instance_mod.Instance.create(parent, false, fake.source(), false);
+    const inst = try instance_mod.Instance.create(parent, false, fake.source(), .{});
     defer inst.releasePublic();
     var ar: dt.AdapterResult = .{};
     _ = inst.requestAdapter(null, ar.info(process));

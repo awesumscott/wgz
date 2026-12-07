@@ -1,0 +1,368 @@
+//! D3D12's half of the device and its queue (`docs/design/d3d12-backend.md`, "Core and backends"): `ID3D12Device` at feature level
+//! 11_0, its direct queue, the fence whose value is the last serial the GPU finished, a second fence for waiting the queue idle,
+//! the command allocators and lists, recycled, and the debug layer's messages. The core keeps the serials, the submissions,
+//! retirement, the hang timeout and every lock: each call here is made under the locks the core documents, and only the fence
+//! waits, which run with no core lock, guard bookkeeping of their own.
+//!
+//! The objects of the later slices are not made yet (B2 to B7): each is `noreturn` here, so the core cannot hold one and `hal`
+//! leaves the calls about one out of this backend, and a creation the core can ask for answers `error.Unknown`.
+const std = @import("std");
+const d3d = @import("../d3d12.zig");
+const hal = @import("../hal.zig");
+const format = @import("../format.zig");
+const layout = @import("../layout.zig");
+const texture = @import("../texture.zig");
+const object = @import("../object.zig");
+const d3d_adapter = @import("adapter.zig");
+const d3d_instance = @import("instance.zig");
+const c = @import("c");
+
+const Allocator = std.mem.Allocator;
+const dc = d3d.c;
+
+/// Objects not made yet: buffers and memory (B3), textures and views (B4), samplers, layouts and bind groups (B5), shader modules
+/// and pipelines (B6, B7), query sets (B7), swapchains and what presenting waits on (B2), barriers (B2).
+pub const Buffer = noreturn;
+pub const Texture = noreturn;
+pub const TextureView = noreturn;
+pub const Sampler = noreturn;
+pub const ShaderModule = noreturn;
+pub const QuerySet = noreturn;
+pub const Semaphore = noreturn;
+pub const BindGroupLayout = noreturn;
+pub const PipelineLayout = noreturn;
+pub const BindGroup = noreturn;
+pub const BindGroupScratch = noreturn;
+pub const Pipeline = noreturn;
+pub const SurfaceCaps = noreturn;
+pub const Swapchain = noreturn;
+pub const Barriers = noreturn;
+pub const BufferScope = noreturn;
+
+/// A command allocator and the list recording into it.
+pub const CommandList = struct {
+    allocator: *dc.ID3D12CommandAllocator,
+    list: *dc.ID3D12GraphicsCommandList,
+    /// Whether the list is recording (it is made so, and `Reset` makes it so again).
+    open: bool = true,
+};
+
+/// A command list: recording, or handed to the queue.
+pub const Commands = *CommandList;
+
+/// What can fail while opening a device.
+pub const OpenError = d3d.Error || Allocator.Error;
+
+/// The answer to a creation of an object whose slice has not landed.
+fn unbuilt() hal.Error!noreturn {
+    return error.Unknown;
+}
+
+/// Where the debug layer's messages go; tests swap it to see them.
+pub var message_sink: *const fn (level: std.log.Level, msg: []const u8) void = logMessage;
+
+fn logMessage(level: std.log.Level, msg: []const u8) void {
+    switch (level) {
+        inline else => |l| if (comptime std.log.logEnabled(l, .d3d12)) std.options.logFn(l, .d3d12, "{s}", .{msg}),
+    }
+}
+
+/// The log level of a debug-layer message's severity: corruption and errors are errors (a test that logs one fails).
+pub fn messageLevel(severity: dc.D3D12_MESSAGE_SEVERITY) std.log.Level {
+    return switch (severity) {
+        dc.D3D12_MESSAGE_SEVERITY_CORRUPTION, dc.D3D12_MESSAGE_SEVERITY_ERROR => .err,
+        dc.D3D12_MESSAGE_SEVERITY_WARNING => .warn,
+        dc.D3D12_MESSAGE_SEVERITY_INFO => .info,
+        else => .debug,
+    };
+}
+
+/// A logical device and its direct queue.
+pub const Device = struct {
+    adapter: *const d3d_adapter.Adapter,
+    entry: *const d3d.Entry,
+    /// Allocates the lists below.
+    gpa: Allocator,
+    device: *dc.ID3D12Device,
+    queue: *dc.ID3D12CommandQueue,
+    /// Signalled with each submission's serial.
+    fence: *dc.ID3D12Fence,
+    /// Signalled by `waitQueue` alone, with `idle_value`, so the serials' fence never runs ahead of the submissions.
+    idle_fence: *dc.ID3D12Fence,
+    idle_value: u64 = 0,
+    /// The debug layer's message queue, when the layer is on.
+    info_queue: ?*dc.ID3D12InfoQueue = null,
+    /// Every command list made, and the ones free for reuse (its capacity is kept at `lists.len`).
+    lists: std.ArrayList(*CommandList) = .empty,
+    free: std.ArrayList(*CommandList) = .empty,
+    /// Events a wait gave up on while the fence still names them: closing one could let the fence signal whatever reuses its
+    /// handle, so they live until the fences are gone. Guarded by `wait_mutex`, which waits take with no core lock held.
+    parked: std.ArrayList(d3d.c.HANDLE) = .empty,
+    wait_mutex: object.Mutex = .{},
+
+    /// Makes the device on `adapter` at feature level 11_0, with its queue and fences. A failure leaves nothing behind.
+    pub fn open(gpa: Allocator, adapter: *const d3d_adapter.Adapter) OpenError!Device {
+        const instance = adapter.instance;
+        const found = try instance.findAdapter(&adapter.desc);
+        var raw: ?*anyopaque = null;
+        const made = instance.entry.createDevice(@ptrCast(found), dc.D3D_FEATURE_LEVEL_11_0, &d3d.iid.ID3D12Device, &raw);
+        d3d.release(found);
+        try d3d.check(made);
+        const device: *dc.ID3D12Device = @ptrCast(@alignCast(raw.?));
+        errdefer d3d.release(device);
+
+        const queue_desc: dc.D3D12_COMMAND_QUEUE_DESC = .{ .Type = dc.D3D12_COMMAND_LIST_TYPE_DIRECT };
+        const queue = try create(dc.ID3D12CommandQueue, device, "CreateCommandQueue", .{&queue_desc}, &d3d.iid.ID3D12CommandQueue);
+        errdefer d3d.release(queue);
+        const fence = try create(dc.ID3D12Fence, device, "CreateFence", .{ @as(u64, 0), dc.D3D12_FENCE_FLAG_NONE }, &d3d.iid.ID3D12Fence);
+        errdefer d3d.release(fence);
+        const idle_fence = try create(dc.ID3D12Fence, device, "CreateFence", .{ @as(u64, 0), dc.D3D12_FENCE_FLAG_NONE }, &d3d.iid.ID3D12Fence);
+        var info_queue: ?*dc.ID3D12InfoQueue = null;
+        if (instance.debug) {
+            var q: ?*anyopaque = null;
+            if (d3d.invoke(device, "QueryInterface", .{ &d3d.iid.ID3D12InfoQueue, &q }) >= 0) info_queue = @ptrCast(@alignCast(q.?));
+        }
+        return .{ .adapter = adapter, .entry = instance.entry, .gpa = gpa, .device = device, .queue = queue, .fence = fence, .idle_fence = idle_fence, .info_queue = info_queue };
+    }
+
+    /// Calls the creating method `name` of `parent` with `args` followed by `riid` and the out pointer, and returns the object.
+    fn create(comptime T: type, parent: anytype, comptime name: []const u8, args: anytype, riid: *const dc.IID) d3d.Error!*T {
+        var raw: ?*anyopaque = null;
+        try d3d.call(parent, name, args ++ .{ riid, &raw });
+        return @ptrCast(@alignCast(raw.?));
+    }
+
+    /// Nothing until buffers and textures are made (B3), whose heaps it will start.
+    pub fn initMemory(_: *Device) Allocator.Error!void {}
+
+    /// Releases what `open` made.
+    pub fn closeUnstarted(self: *Device) void {
+        self.drainMessages();
+        if (self.info_queue) |q| d3d.release(q);
+        d3d.release(self.idle_fence);
+        d3d.release(self.fence);
+        d3d.release(self.queue);
+        d3d.release(self.device);
+        for (self.parked.items) |e| self.entry.closeEvent(e);
+        self.parked.deinit(self.gpa);
+    }
+
+    /// Releases the command lists and everything `open` made. Everything made from the device is gone, and the queue is idle.
+    pub fn close(self: *Device) void {
+        for (self.lists.items) |l| {
+            d3d.release(l.list);
+            d3d.release(l.allocator);
+            self.gpa.destroy(l);
+        }
+        self.lists.deinit(self.gpa);
+        self.free.deinit(self.gpa);
+        self.closeUnstarted();
+    }
+
+    /// Waits for the queue to finish everything (at once on a removed device). A failure is ignored: the device is going.
+    pub fn waitIdle(self: *Device) void {
+        self.waitQueue() catch {};
+    }
+
+    /// The D3D12 call behind `call`.
+    pub fn callName(_: *const Device, call: hal.Call) []const u8 {
+        return switch (call) {
+            .submit => "ID3D12CommandQueue::ExecuteCommandLists",
+            .completed => "ID3D12Fence::GetCompletedValue",
+            .wait => "ID3D12Fence::SetEventOnCompletion",
+            .wait_queue => "ID3D12CommandQueue::Signal",
+            .create_swapchain => "IDXGIFactory2::CreateSwapChainForHwnd",
+            .acquire => "WaitForSingleObjectEx",
+            .present => "IDXGISwapChain1::Present",
+        };
+    }
+
+    // ------------------------------------------------------------ objects of later slices
+
+    /// Not before B3.
+    pub fn createBuffer(_: *Device, _: u64, _: u64, _: hal.MemoryClass) hal.Error!Buffer {
+        return unbuilt();
+    }
+
+    /// Not before B3.
+    pub fn createStagingBuffer(_: *Device, _: u64) hal.Error!Buffer {
+        return unbuilt();
+    }
+
+    /// Not before B4.
+    pub fn createTexture(_: *Device, _: texture.Info, _: format.Resolved) hal.Error!Texture {
+        return unbuilt();
+    }
+
+    /// Not before B5.
+    pub fn createSampler(_: *Device, _: *const c.WGPUSamplerDescriptor) hal.Error!Sampler {
+        return unbuilt();
+    }
+
+    /// Not before B6.
+    pub fn createShaderModule(_: *Device, _: []const u32) hal.Error!ShaderModule {
+        return unbuilt();
+    }
+
+    /// Not before B7.
+    pub fn createQuerySet(_: *Device, _: u32) hal.Error!QuerySet {
+        return unbuilt();
+    }
+
+    /// Not before B5.
+    pub fn createBindGroupLayout(_: *Device, _: []const layout.Entry) (hal.Error || error{OutOfMemory})!BindGroupLayout {
+        return unbuilt();
+    }
+
+    /// Not before B5.
+    pub fn createPipelineLayout(_: *Device, _: []const *layout.BindGroupLayout) (hal.Error || error{OutOfMemory})!PipelineLayout {
+        return unbuilt();
+    }
+
+    // ------------------------------------------------------------ commands and the queue
+
+    /// A command list in the recording state: a free one reset, or a new one with its allocator. A free list's last submission
+    /// has completed (the core recycles it only then), so its allocator can be reset; a list whose reset fails is not used again,
+    /// and `close` releases it.
+    pub fn beginCommands(self: *Device) hal.Error!Commands {
+        if (self.free.pop()) |l| {
+            try d3d.call(l.allocator, "Reset", .{});
+            try d3d.call(l.list, "Reset", .{ l.allocator, null });
+            l.open = true;
+            return l;
+        }
+        // Room first, so that a list once made is always tracked and its slot in `free` is there.
+        self.lists.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfHostMemory;
+        self.free.ensureTotalCapacity(self.gpa, self.lists.items.len + 1) catch return error.OutOfHostMemory;
+        const l = self.gpa.create(CommandList) catch return error.OutOfHostMemory;
+        errdefer self.gpa.destroy(l);
+        const allocator = try create(dc.ID3D12CommandAllocator, self.device, "CreateCommandAllocator", .{dc.D3D12_COMMAND_LIST_TYPE_DIRECT}, &d3d.iid.ID3D12CommandAllocator);
+        errdefer d3d.release(allocator);
+        const list = try create(dc.ID3D12GraphicsCommandList, self.device, "CreateCommandList", .{ @as(dc.UINT, 0), dc.D3D12_COMMAND_LIST_TYPE_DIRECT, allocator, null }, &d3d.iid.ID3D12GraphicsCommandList);
+        l.* = .{ .allocator = allocator, .list = list };
+        self.lists.appendAssumeCapacity(l);
+        return l;
+    }
+
+    /// Takes back a list whose submission completed, or that was never submitted (closed here, so a reset can reopen it).
+    pub fn recycleCommands(self: *Device, cmd: Commands) void {
+        if (cmd.open) {
+            _ = d3d.invoke(cmd.list, "Close", .{});
+            cmd.open = false;
+        }
+        self.free.appendAssumeCapacity(cmd);
+    }
+
+    /// No waits: presentation (B2) needs none, the queue keeps its order.
+    pub fn clearWaits(_: *Device) void {}
+
+    /// Closes `cmds` and executes them, then signals `serial` on the fence. On a loss it first waits for the earlier work to
+    /// finish, as the core asks of every backend. `signal` is a semaphore, which D3D12 does not make.
+    pub fn submit(self: *Device, cmds: []const Commands, serial: u64, signal: ?Semaphore) hal.Error!void {
+        _ = signal;
+        var lists: [2]*dc.ID3D12CommandList = undefined;
+        for (cmds, lists[0..cmds.len]) |cmd, *l| {
+            try d3d.call(cmd.list, "Close", .{});
+            cmd.open = false;
+            l.* = @ptrCast(cmd.list);
+        }
+        defer self.drainMessages();
+        d3d.call(self.queue, "ExecuteCommandLists", .{ @as(dc.UINT, @intCast(cmds.len)), @as([*c]const [*c]dc.ID3D12CommandList, @ptrCast(&lists)) }) catch |e| return self.lostAfter(e, serial);
+        d3d.call(self.queue, "Signal", .{ self.fence, serial }) catch |e| return self.lostAfter(e, serial);
+    }
+
+    /// `e`, after waiting for the work before `serial` when `e` loses the device.
+    fn lostAfter(self: *Device, e: hal.Error, serial: u64) hal.Error {
+        if (e == error.DeviceLost) self.waitFence(self.fence, serial - 1, d3d.infinite) catch {};
+        return e;
+    }
+
+    /// The last serial the GPU finished; a fence that reads `UINT64_MAX` belongs to a removed device.
+    pub fn completed(self: *Device) hal.Error!u64 {
+        return readFence(self.fence);
+    }
+
+    fn readFence(fence: *dc.ID3D12Fence) hal.Error!u64 {
+        const v = d3d.invoke(fence, "GetCompletedValue", .{});
+        if (v == d3d.removed_fence_value) return error.DeviceLost;
+        return v;
+    }
+
+    /// Waits until the GPU finishes `serial`, for at most `timeout_ns` (`error.Timeout` otherwise, as for a serial not submitted).
+    pub fn wait(self: *Device, serial: u64, timeout_ns: u64) hal.Error!void {
+        return self.waitFence(self.fence, serial, d3d.waitMs(timeout_ns));
+    }
+
+    /// Waits until `fence` reaches `value`, for at most `ms`, on an event of its own (so that waits on other threads do not share
+    /// one). An event given up on stays registered with the fence, so it is parked rather than closed.
+    fn waitFence(self: *Device, fence: *dc.ID3D12Fence, value: u64, ms: u32) hal.Error!void {
+        if (try readFence(fence) >= value) return;
+        const event = self.entry.createEvent() orelse return error.OutOfHostMemory;
+        d3d.call(fence, "SetEventOnCompletion", .{ value, event }) catch |e| {
+            self.entry.closeEvent(event);
+            return e;
+        };
+        if (self.entry.waitEvent(event, ms) != d3d.WAIT_OBJECT_0) {
+            self.wait_mutex.lock();
+            defer self.wait_mutex.unlock();
+            self.parked.append(self.gpa, event) catch self.entry.closeEvent(event);
+            return error.Timeout;
+        }
+        self.entry.closeEvent(event);
+        // A removed device signals every event: its fence reads `UINT64_MAX`.
+        _ = try readFence(fence);
+    }
+
+    /// Signals the idle fence after everything given to the queue and waits for it. The caller holds the queue.
+    pub fn waitQueue(self: *Device) hal.Error!void {
+        self.idle_value += 1;
+        try d3d.call(self.queue, "Signal", .{ self.idle_fence, self.idle_value });
+        try self.waitFence(self.idle_fence, self.idle_value, d3d.infinite);
+    }
+
+    /// Nothing: the CPU reads a readback heap once the fence has passed the copy (Vulkan needs a `HOST` barrier).
+    pub fn hostVisible(_: *Device, _: Commands) void {}
+
+    /// Opens a PIX event named `name` (an ANSI string, metadata 1, its size with the terminator).
+    pub fn beginLabel(_: *Device, cmd: Commands, name: [:0]const u8) void {
+        d3d.invoke(cmd.list, "BeginEvent", .{ @as(dc.UINT, 1), @as(?*const anyopaque, name.ptr), @as(dc.UINT, @intCast(name.len + 1)) });
+    }
+
+    /// Closes the innermost PIX event.
+    pub fn endLabel(_: *Device, cmd: Commands) void {
+        d3d.invoke(cmd.list, "EndEvent", .{});
+    }
+
+    // ------------------------------------------------------------ the debug layer
+
+    /// Passes the debug layer's stored messages to `message_sink` at their severity and clears them.
+    fn drainMessages(self: *Device) void {
+        const q = self.info_queue orelse return;
+        const count = d3d.invoke(q, "GetNumStoredMessages", .{});
+        var i: u64 = 0;
+        while (i < count) : (i += 1) {
+            // The first call gives the size; a message that cannot be had is left out (the debug layer is all there is to tell).
+            var size: dc.SIZE_T = 0;
+            _ = d3d.invoke(q, "GetMessageA", .{ i, null, &size });
+            const bytes = self.gpa.alignedAlloc(u8, .of(dc.D3D12_MESSAGE), @max(size, @sizeOf(dc.D3D12_MESSAGE))) catch continue;
+            defer self.gpa.free(bytes);
+            const msg: *dc.D3D12_MESSAGE = @ptrCast(bytes.ptr);
+            if (d3d.invoke(q, "GetMessageA", .{ i, msg, &size }) >= 0) message_sink(messageLevel(msg.Severity), std.mem.sliceTo(msg.pDescription[0..msg.DescriptionByteLength], 0));
+        }
+        d3d.invoke(q, "ClearStoredMessages", .{});
+    }
+};
+
+test "debug-layer severities map to log levels, corruption and errors to errors" {
+    try std.testing.expectEqual(std.log.Level.err, messageLevel(dc.D3D12_MESSAGE_SEVERITY_CORRUPTION));
+    try std.testing.expectEqual(std.log.Level.err, messageLevel(dc.D3D12_MESSAGE_SEVERITY_ERROR));
+    try std.testing.expectEqual(std.log.Level.warn, messageLevel(dc.D3D12_MESSAGE_SEVERITY_WARNING));
+    try std.testing.expectEqual(std.log.Level.info, messageLevel(dc.D3D12_MESSAGE_SEVERITY_INFO));
+    try std.testing.expectEqual(std.log.Level.debug, messageLevel(dc.D3D12_MESSAGE_SEVERITY_MESSAGE));
+}
+
+test "the default message sink logs at the layer's severity" {
+    // Not .err (the test runner fails a test that logs one) nor .warn (it prints).
+    logMessage(.info, "layer says hi");
+    logMessage(.debug, "layer says hi");
+}

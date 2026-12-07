@@ -132,13 +132,14 @@ fn freeView(gpa: Allocator, v: c.WGPUStringView) void {
     if (v.length != 0) gpa.free(v.data[0..v.length]);
 }
 
-/// The `WGPUAdapterInfo` of `id`: `device` is the device name and `description` the driver name and info; `vendor` and
+/// The `WGPUAdapterInfo` of `id`: `device` is the device name and `description` the driver name and info (either alone when the
+/// other is empty: D3D12 has no driver name); `vendor` and
 /// `architecture` are empty. The strings are allocated from `gpa` and released by `freeInfo`.
 pub fn fillInfo(gpa: Allocator, id: Identity) Allocator.Error!c.WGPUAdapterInfo {
     const device = try ownedView(gpa, id.name);
     errdefer freeView(gpa, device);
     var buf: [520]u8 = undefined;
-    const text = if (id.driver_info.len == 0) id.driver else std.fmt.bufPrint(&buf, "{s} {s}", .{ id.driver, id.driver_info }) catch id.driver;
+    const text = if (id.driver_info.len == 0) id.driver else if (id.driver.len == 0) id.driver_info else std.fmt.bufPrint(&buf, "{s} {s}", .{ id.driver, id.driver_info }) catch id.driver;
     return .{
         .device = device,
         .description = try ownedView(gpa, text),
@@ -443,7 +444,7 @@ test "a forced fallback takes only a CPU device" {
 
 test "any backend the port was not built with is unavailable" {
     const cands = [_]Candidate{testCandidate("dgpu", .discrete)};
-    try testing.expectError(error.BackendUnavailable, select(&cands, .{ .backend = c.WGPUBackendType_D3D12 }));
+    try testing.expectError(error.BackendUnavailable, select(&cands, .{ .backend = c.WGPUBackendType_OpenGL }));
     try testing.expectError(error.BackendUnavailable, select(&cands, .{ .backend = c.WGPUBackendType_Metal }));
 }
 
@@ -476,12 +477,15 @@ test "info names the device and joins driver name and info; the strings are owne
     try testing.expectEqual(@as(u32, 7), info.deviceID);
 }
 
-test "info without driver info uses the driver name alone, and an empty name is an empty view" {
+test "info with only a driver name or only driver info uses that alone, and an empty name is an empty view" {
     const info = try fillInfo(testing.allocator, testIdentity("", "Intel", "", .integrated));
     defer freeInfo(testing.allocator, info);
     try testing.expectEqual(@as(usize, 0), info.device.length);
     try testing.expectEqualStrings("Intel", info.description.data[0..info.description.length]);
     try testing.expectEqual(@as(c.WGPUAdapterType, c.WGPUAdapterType_IntegratedGPU), info.adapterType);
+    const versioned = try fillInfo(testing.allocator, testIdentity("", "", "31.0.101.5590", .discrete));
+    defer freeInfo(testing.allocator, versioned);
+    try testing.expectEqualStrings("31.0.101.5590", versioned.description.data[0..versioned.description.length]);
 }
 
 test "info frees what it allocated when a later allocation fails" {

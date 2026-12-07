@@ -107,7 +107,7 @@ test "without a hang the lowered timeout is only the wait's bound" {
 fn hostScenario() !void {
     fake.reset(.{ .devices = &.{bt.discrete()} });
     defer bt.expectNothingLive() catch @panic("the fake driver still holds objects");
-    const inst = try instance_mod.Instance.create(std.heap.page_allocator, true, fake.source(), false);
+    const inst = try instance_mod.Instance.create(std.heap.page_allocator, true, fake.source(), .{});
     defer inst.releasePublic();
     var ar: dt.AdapterResult = .{};
     _ = inst.requestAdapter(null, ar.info(process));

@@ -214,7 +214,8 @@ pub const Device = struct {
     }
 
     /// Frees the device once its last reference is gone: waits for the GPU, reports `Destroyed` to a loss callback that has not
-    /// fired, and drops the adapter reference. By now no buffer references it, so no submission holds a reference either.
+    /// fired, and drops the adapter reference. By now no buffer references it, so a submission not retired yet holds no
+    /// reference either (it ran an empty command buffer), and the wait has finished it.
     pub fn destroy(self: *Device) void {
         const inst = self.instance();
         const adapter = self.adapter;
@@ -225,7 +226,13 @@ pub const Device = struct {
         const allocator = self.gpa();
         std.debug.assert(self.pending.refs.items.len == 0 and self.waiting_maps.items.len == 0);
         self.pending.refs.deinit(allocator);
-        std.debug.assert(self.sub_head == null); // every submission holds references that keep the device alive
+        while (self.sub_head) |s| {
+            self.sub_head = s.next;
+            std.debug.assert(s.refs.items.len == 0); // its references would keep the device alive
+            for (s.cmds[0..s.cmd_count]) |cmd| self.hal.recycleCommands(cmd);
+            self.dropSubmission(s);
+        }
+        self.sub_tail = null;
         for (self.deferred.items) |d| self.freeNow(d);
         self.deferred.deinit(allocator);
         self.waiting_maps.deinit(allocator);

@@ -20,7 +20,7 @@ const Allocator = std.mem.Allocator;
 /// Where each backend's entry points come from.
 pub const Source = hal.Source;
 
-/// Whether `value` of the `WGZ_VK_VALIDATION` environment variable asks for the validation layer.
+/// Whether `value` of a validation variable (`WGZ_VK_VALIDATION`, `WGZ_D3D12_DEBUG`) asks for it: `1`.
 pub fn validationWanted(value: ?[]const u8) bool {
     const v = value orelse return false;
     return std.mem.eql(u8, v, "1");
@@ -55,7 +55,7 @@ pub const Instance = struct {
 
     /// A new instance (one reference). With `use_debug_allocator` (Debug builds only) every object under it allocates through a
     /// leak-checking allocator whose report runs when the instance is destroyed. Only a failure to allocate the struct fails.
-    pub fn create(parent: Allocator, use_debug_allocator: bool, source: Source, want_validation: bool) Allocator.Error!*Instance {
+    pub fn create(parent: Allocator, use_debug_allocator: bool, source: Source, validation: hal.Validation) Allocator.Error!*Instance {
         const self = try parent.create(Instance);
         const debug = object.checked and use_debug_allocator;
         self.* = .{
@@ -65,7 +65,7 @@ pub const Instance = struct {
             .use_debug_allocator = debug,
             .backends = .{},
         };
-        self.backends = hal.Instances.bringUp(self.allocator(), source, want_validation);
+        self.backends = hal.Instances.bringUp(self.allocator(), source, validation);
         return self;
     }
 
@@ -338,8 +338,11 @@ fn backendName(backend: c.WGPUBackendType) []const u8 {
 /// the general purpose allocator.
 pub const production_parent: Allocator = if (object.checked) std.heap.page_allocator else std.heap.smp_allocator;
 
-/// `wgpuCreateInstance`: reads `WGZ_VK_VALIDATION` for the validation layer.
+/// `wgpuCreateInstance`: reads `WGZ_VK_VALIDATION` for Vulkan's validation layer and `WGZ_D3D12_DEBUG` for D3D12's debug layer.
 pub fn createSystem() Allocator.Error!*Instance {
-    const env: ?[]const u8 = if (std.c.getenv("WGZ_VK_VALIDATION")) |v| std.mem.span(v) else null;
-    return Instance.create(production_parent, true, .system, validationWanted(env));
+    return Instance.create(production_parent, true, .system, .{ .vulkan = envWanted("WGZ_VK_VALIDATION"), .d3d12 = envWanted("WGZ_D3D12_DEBUG") });
+}
+
+fn envWanted(comptime name: [:0]const u8) bool {
+    return validationWanted(if (std.c.getenv(name)) |v| std.mem.span(v) else null);
 }

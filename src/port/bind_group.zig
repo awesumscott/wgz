@@ -403,7 +403,7 @@ pub const BindGroup = struct {
         const gpa = dev.gpa();
         const own = try gpa.dupe(Bound, list);
         errdefer gpa.free(own);
-        const scratch = try dev.hal.bindGroupScratch(list.len);
+        const scratch = try dev.hal.bindGroupScratch(&l.hal.?, list.len);
         defer dev.hal.freeBindGroupScratch(scratch);
 
         dev.mutex.lock();
