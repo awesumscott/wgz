@@ -600,3 +600,12 @@
 {"op":"setState","id":"01M976DZTYZ85XGK5N3YV6RRTT","state":"submitted","ts":1796622797543}
 {"op":"appendBody","id":"01M976DZSXQJPTF6X6SR525B01","text":"Landed with one deferral: the fake-driver violation for an ext call without its feature needs an ext entry point; none exists yet. require() is tested directly in both validation modes. N7 (first ext Vulkan call) models that call in fake_vk and counts the violation.","ts":1796622797614}
 {"op":"appendBody","id":"01M976DZYYS1GNYWP90474HFWC","text":"Carries N1's deferred acceptance: fake_vk models the multi-draw ext call and counts a violation when it is made without its feature, also with -Dport-validation=false.","ts":1796622797675}
+{"op":"setState","id":"01M9746J70VGEG0JTGBT4G4SYX","state":"done","ts":1796627439340}
+{"op":"setState","id":"01M970BY31BE94P3S3D0EKH1WC","state":"done","ts":1796627439340}
+{"op":"setState","id":"01M970BY3T9M6KDYMBD545A0DT","state":"done","ts":1796627439340}
+{"op":"setState","id":"01M976A5V2KMV8WC913SG3DPJ2","state":"done","ts":1796627439340}
+{"op":"setState","id":"01M972PRACHZV8DBRRQYXB4QH2","state":"done","ts":1796627439340}
+{"op":"setState","id":"01M972PRC7WSBGWETFB1ZQ1HF0","state":"done","ts":1796627439340}
+{"op":"setState","id":"01M972PRBA5Y1FWJM1KRJFVAEQ","state":"done","ts":1796627439340}
+{"op":"setState","id":"01M976A5WP2E4YTZENAX7FM8G8","state":"done","ts":1796627439340}
+{"op":"setState","id":"01M976A5SESZ73W6969BKJB2D6","state":"done","ts":1796627439340}
