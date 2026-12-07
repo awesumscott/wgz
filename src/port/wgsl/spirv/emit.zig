@@ -718,6 +718,11 @@ const Emitter = struct {
                 try e.b.extension("SPV_EXT_demote_to_helper_invocation");
                 try e.b.put(&c.body, .DemoteToHelperInvocation, &.{});
             },
+            .workgroup_barrier => {
+                // Execution and memory scope Workgroup (2); semantics AcquireRelease (0x8) | WorkgroupMemory (0x100), as Tint writes it.
+                const workgroup = try e.constU32(2);
+                try e.b.put(&c.body, .ControlBarrier, &.{ workgroup, workgroup, try e.constU32(0x108) });
+            },
             .sample => |s| try e.texSample(c, i, s),
             .load_texel => |l| {
                 // A sampled texture is fetched at a level; a storage texture is read.

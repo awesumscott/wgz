@@ -257,6 +257,49 @@ Each is done under the gate of `vulkan-backend.md` ("Slices"), tests first.
 - `zig build dxil-val` (part of `test` on x86_64 Linux; elsewhere it fails, saying why) builds `dxil_val_tests.zig` with `dxc_validator.cpp`, a C shim over `IDxcValidator` compiled against the package's headers. The shim loads `libdxil.so` with dlopen, its path from the build's options, so nothing links against it. The tests: the hand-built shader and every fixture validate, and the validator's digest equals ours; ours equals the validator's for a container of every length from 32 to 180 bytes; a `PSV0` that disagrees with the module fails with the validator's message.
 - The sample declares `dx.valver` 1.10 and the 60-byte `PSV0` runtime info that version implies, as DXC does. Which validator version the emitter declares, and so which `PSV0` layout it writes, is X3's choice.
 
+## X2 as built
+
+- Files under `dxil/`:
+  - `llvm.zig`: the module in memory (types, module-level constants, globals, functions, instructions, metadata, attribute sets) and `write`, LLVM 3.7's record layout with relative value ids. Every constant is module-level. Metadata is interned as LLVM does: each string, constant and tuple once.
+  - `decode.zig`: the module back from the bytes, refusing any record `write` does not write. The tests, `check.zig` and the goldens all go through it, and rewriting a decoded module gives the same bytes.
+  - `text.zig`: a listing in the style of LLVM assembly, which the goldens are.
+  - `signature.zig`: `ISG1`, `OSG1` and `PSV0`. Given the elements DXC chose, they equal DXC's parts byte for byte for the new fixtures `vertex_io`, `pixel_io` and `compute_shared`.
+  - `emit.zig`, `check.zig`, `golden.zig`; `emit_tests.zig`, `golden_tests.zig`; goldens `dxil/golden/*.ll`, rewritten only by `zig build dxil-golden` (`tools/dxil_golden.zig`), for the same sets as the SPIR-V goldens.
+- `emit` returns one container per entry point (`SFI0`, `ISG1`, `OSG1`, `PSV0`, `DXIL`, signed). It runs `workgroup_init.zeroWorkgroup` first.
+- Everything is scalar: an IR value is its flat list of scalars, a `bool` is `i1`. Every call is inlined into the entry function, which DXIL requires below shader model 6.3.
+- Locals and private variables:
+  - Without an array in their type, they are SSA values, built during the walk by Braun et al.'s construction. A trivial phi is replaced by its one value at the end.
+  - With an array, they are memory: one `alloca` per leaf. A leaf is a scalar position in the struct tree, with every array, vector and matrix level folded into its element index. A `bool` is an `i32` there.
+  - A dynamic index into an SSA vector or matrix is a chain of selects (a store: one select per candidate). Into memory, it is index arithmetic and a `getelementptr`.
+  - A private variable is set to its initializer at the start of the entry point.
+- Workgroup variables are external group-shared globals, one per leaf. `PSV0` counts their bytes.
+- `zeroWorkgroup` (`src/port/wgsl/workgroup_init.zig`, the pass G5 shares): each compute entry point that uses workgroup variables starts with `if (local_invocation_index == 0) { zero each one } workgroupBarrier()`. The index is the entry point's own input when it has one, else a parameter the pass adds. The barrier is the new IR instruction `workgroup_barrier`: `dx.op.barrier(80, 9)` here, `OpControlBarrier Workgroup Workgroup AcquireRelease|WorkgroupMemory` in SPIR-V. The SPIR-V emitter does not run the pass yet; G5 decides when it does.
+- Control flow:
+  - An `if` branches to its arm and a merge block, or straight to the merge when the else is empty.
+  - A loop's header is its body's first block, and it has a continue block and a merge block.
+  - Code no branch reaches is not written, and every block of the output has a predecessor.
+  - The last `return` of an inlined function falls through when no other one branched to the call's exit.
+- IO: one signature element per input or output, a row each. `SV_Target n` is in row `n`. `SV_Depth`, `SV_Coverage` out and `SV_SampleIndex` are not in the register file.
+  - Locations are `LOC` with the location as index. `perspective` is `linear`, `linear` is `noperspective`; `centroid` and `sample` follow, `flat` is `constant`. A sample-rate input or `SV_SampleIndex` sets `PSV0`'s sample frequency.
+  - `front_facing` is `SV_IsFrontFace`, loaded as `i32` and compared with 0. `sample_mask` in is `dx.op.coverage`, `sample_index` is `dx.op.sampleIndex`.
+  - The compute built-ins are `dx.op.threadId`, `groupId`, `threadIdInGroup` and `flattenedThreadIdInGroup`.
+- Operators and built-ins:
+  - `exp`, `log` and `pow` go through DXIL's base-2 `Exp` and `Log`. `atan2` is DXC's expansion of `Atan`.
+  - Float `dot` is `dot2`, `dot3` or `dot4`. `length` and `normalize` use `Sqrt` and `Rsqrt`. `fwidth` is the sum of the absolute coarse derivatives.
+  - `mix`, `step`, `smoothstep`, `clamp`, `cross` and `reflect` follow WGSL's definitions. Matrix products are sums of scalar products.
+- `error.Unsupported` covers uniform, storage and handle globals, the texture instructions, `arrayLength` and `num_workgroups`, all X3's. `num_workgroups` needs a root constant, as `vertex_index` and `instance_index` need their base; X2 writes plain `SV_VertexID` and `SV_InstanceID`.
+- `error.WorkgroupTooLarge`: a workgroup over D3D12's 1024, 1024 and 64 per axis, or over 1024 invocations. WebGPU's limits are lower, so no device creates such a pipeline. The validator refuses it (case `interface/workgroup_size_from_const`, 16384 x 4).
+- `Options.every_function`: a module without entry points becomes one container whose `main` inlines every function no other function calls, with zero arguments. It is a pixel shader when one of them discards or takes a derivative, else a 1x1x1 compute shader. That is how lowering cases without entry points reach the validator, where SPIR-V used `Linkage`.
+- `check.zig` runs over every container the tests, goldens and cases emit:
+  - one defined `void ()` function, named by `dx.entryPoints`, and only `dx.op` declarations, each called with a constant opcode;
+  - blocks with one terminator each, phis first that name each predecessor once, a predecessor for every block but the first, allocas in the first block;
+  - dominance of every operand;
+  - the types of every instruction's operands.
+- Validation (`dxil_val_tests.zig`): of the accept cases and corpus, 140 modules validate, 54 reach a resource (X3), 1 has a workgroup too large, and 2 have no IR. 10 of wgz's 21 shaders validate; 11 use resources. Of the 39 lowering and execution cases with goldens, 31 emit and validate. The 8 that reach resources are X3's to validate: `lower` `discard_continues`, `matrix_operations`, `pointers_and_globals`, `texture_parameters`, `textures`, `transitive_resources`, and `exec` `discard`, `interpreter_only`. The validator found no emitter bug.
+- Measured: the validator accepts `PSV0` input-to-output dependency tables of zeros with no `dx.viewIdState` metadata, which is what the emitter writes. DXC computes both. Whether a runtime uses the tables is unverified (D1).
+- Unverified, for D6 and D7's execution tests: that `SV_Position.w` in a pixel shader is WGSL's `position.w`. `@invariant` is dropped: DXIL has no invariant output.
+- The coverage step includes the `dxil-val` module, so `dxc.zig` is measured.
+
 ## Owner ruling (2026-12-06)
 
 A default Windows build carries both backends from D8 on. `-Dgpu-backends` picks the set at build time (`vulkan`, `d3d12` or `vulkan,d3d12`), and `backend_type` pins one at run time.

@@ -121,6 +121,7 @@ const shapes = [_]Shape{
     .{ .BitwiseAnd, "trii" },
     .{ .Not, "tri" },
     .{ .Fwidth, "tri" },
+    .{ .ControlBarrier, "iii" },
     .{ .LoopMerge, "iil" },
     .{ .SelectionMerge, "il" },
     .{ .Label, "r" },

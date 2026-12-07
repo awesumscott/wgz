@@ -43,6 +43,8 @@ pub const golden = @import("golden.zig");
 pub const ir_interp = @import("ir_interp.zig");
 /// The IR's invariants, checked.
 pub const ir_verify = @import("ir_verify.zig");
+/// The IR pass that zero-initializes workgroup memory.
+pub const workgroup_init = @import("workgroup_init.zig");
 /// The SPIR-V emitter.
 pub const spirv = @import("spirv/spirv.zig");
 /// The DXIL emitter's bitstream, container and validator hash.

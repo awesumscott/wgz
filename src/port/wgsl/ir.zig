@@ -289,11 +289,14 @@ pub const Op = union(enum) {
     /// 1.3's `shaderDemoteToHelperInvocation`): execution continues, but it writes nothing to memory and its outputs are discarded.
     /// Not a terminator. Only fragment entry points reach one.
     discard,
+    /// No value. `workgroupBarrier()`: every invocation of the workgroup waits here, and what it wrote to workgroup memory before
+    /// is visible to all of them after. Only compute entry points reach one; `workgroup_init.zig` adds it.
+    workgroup_barrier,
 
     /// Whether the instruction produces no value.
     pub fn isStatement(op: Op) bool {
         return switch (op) {
-            .store, .store_texel, .if_, .loop, .break_, .continue_, .return_, .discard => true,
+            .store, .store_texel, .if_, .loop, .break_, .continue_, .return_, .discard, .workgroup_barrier => true,
             else => false,
         };
     }

@@ -1,0 +1,82 @@
+; entry main (compute)
+define void @main() {
+bb0:
+  %0 = icmp eq i32 0, 0
+  %1 = icmp eq i32 0, -1
+  %2 = icmp eq i32 0, -2147483648
+  %3 = and i1 %1, %2
+  %4 = or i1 %0, %3
+  %5 = select i1 %4, i32 1, i32 0
+  %6 = sdiv i32 0, %5
+  %7 = icmp eq i32 0, 0
+  %8 = icmp eq i32 0, -1
+  %9 = icmp eq i32 0, -2147483648
+  %10 = and i1 %8, %9
+  %11 = or i1 %7, %10
+  %12 = select i1 %11, i32 1, i32 0
+  %13 = srem i32 0, %12
+  %14 = icmp eq i32 0, 0
+  %15 = select i1 %14, i32 1, i32 0
+  %16 = udiv i32 0, %15
+  %17 = icmp eq i32 0, 0
+  %18 = select i1 %17, i32 1, i32 0
+  %19 = urem i32 0, %18
+  %20 = icmp eq i32 0, 0
+  %21 = icmp eq i32 0, 0
+  %22 = icmp eq i32 0, -1
+  %23 = icmp eq i32 0, -1
+  %24 = icmp eq i32 0, -2147483648
+  %25 = icmp eq i32 0, -2147483648
+  %26 = and i1 %22, %24
+  %27 = and i1 %23, %25
+  %28 = or i1 %20, %26
+  %29 = or i1 %21, %27
+  %30 = select i1 %28, i32 1, i32 0
+  %31 = select i1 %29, i32 1, i32 0
+  %32 = sdiv i32 0, %30
+  %33 = sdiv i32 0, %31
+  %34 = icmp eq i32 0, 0
+  %35 = icmp eq i32 0, -1
+  %36 = icmp eq i32 0, -2147483648
+  %37 = and i1 %35, %36
+  %38 = or i1 %34, %37
+  %39 = select i1 %38, i32 1, i32 0
+  %40 = sdiv i32 0, %39
+  %41 = add i32 0, 1
+  %42 = icmp eq i32 %41, 0
+  %43 = icmp eq i32 %41, -1
+  %44 = icmp eq i32 %40, -2147483648
+  %45 = and i1 %43, %44
+  %46 = or i1 %42, %45
+  %47 = select i1 %46, i32 1, i32 %41
+  %48 = srem i32 %40, %47
+  %49 = sdiv i32 0, 3
+  %50 = icmp eq i32 -1, 0
+  %51 = icmp eq i32 -1, -1
+  %52 = icmp eq i32 0, -2147483648
+  %53 = and i1 %51, %52
+  %54 = or i1 %50, %53
+  %55 = select i1 %54, i32 1, i32 -1
+  %56 = sdiv i32 0, %55
+  ret void
+}
+
+
+!dx.version = !{!2}
+!dx.valver = !{!4}
+!dx.shaderModel = !{!7}
+!dx.entryPoints = !{!13}
+!0 = i32 1
+!1 = i32 0
+!2 = !{!0, !1}
+!3 = i32 10
+!4 = !{!0, !3}
+!5 = !"cs"
+!6 = i32 6
+!7 = !{!5, !6, !1}
+!8 = i32 4
+!9 = !{!0, !0, !0}
+!10 = !{!8, !9}
+!11 = void ()* @main
+!12 = !"main"
+!13 = !{!11, !12, null, null, !10}

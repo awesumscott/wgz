@@ -47,6 +47,12 @@ test "every accept case of every phase lowers to a module the verifier accepts" 
             std.debug.print("{s}/{s}: {f}\n", .{ c.phase, c.name, v });
             return error.TestUnexpectedResult;
         }
+        // So does the workgroup-zeroing pass's output.
+        const zeroed = try wgsl.workgroup_init.zeroWorkgroup(arena.allocator(), result.module.?);
+        if (try verify(arena.allocator(), &zeroed)) |v| {
+            std.debug.print("{s}/{s} after zeroWorkgroup: {f}\n", .{ c.phase, c.name, v });
+            return error.TestUnexpectedResult;
+        }
         checked += 1;
     }
     try std.testing.expect(checked > 100);
@@ -706,4 +712,64 @@ test "code after a discard is kept, and the function still ends with a return" {
     }
     try std.testing.expect(stores >= 2); // `n = side()` and `o[0] = n` are still lowered
     try std.testing.expect(f.insts[f.body[f.body.len - 1]].op == .return_);
+}
+
+/// The IR dump of `text` after `zeroWorkgroup`, which must verify.
+fn zeroedDump(a: Allocator, text: []const u8) ![]const u8 {
+    const result = try lowered(a, text);
+    const m = try wgsl.workgroup_init.zeroWorkgroup(a, result.module.?);
+    if (try verify(a, &m)) |v| {
+        std.debug.print("{f}\n", .{v});
+        return error.TestUnexpectedResult;
+    }
+    var out: std.Io.Writer.Allocating = .init(a);
+    try wgsl.ir_print.print(&out.writer, &m);
+    return out.written();
+}
+
+fn expectLines(dump: []const u8, lines: []const []const u8) !void {
+    for (lines) |line| if (std.mem.indexOf(u8, dump, line) == null) {
+        std.debug.print("{s}\nhas no line {s}\n", .{ dump, line });
+        return error.TestUnexpectedResult;
+    };
+}
+
+test "zeroWorkgroup zeroes the workgroup variables a compute shader uses, through a new index parameter when it has none" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const dump = try zeroedDump(arena.allocator(),
+        \\var<workgroup> a: array<u32, 4>;
+        \\var<workgroup> unused: f32;
+        \\struct S { v: vec2f, m: mat2x2f, b: bool, k: i32 }
+        \\var<workgroup> s: S;
+        \\fn touch() { s.v.x = 1.0; }
+        \\@compute @workgroup_size(2) fn main(@builtin(global_invocation_id) g: vec3u) { a[g.x % 4u] = 2u; touch(); }
+    );
+    try expectLines(dump, &.{
+        "\"main\"(g: vec3<u32>, local_invocation_index: u32) {",
+        "  if %",
+        "global_ptr @0 \"a\" : ptr<workgroup, array<u32, 4>, read_write>",
+        "global_ptr @2 \"s\" : ptr<workgroup, S, read_write>",
+        "  workgroup_barrier\n",
+        "in param 1 builtin(local_invocation_index) : u32",
+    });
+    try std.testing.expect(std.mem.indexOf(u8, dump, "global_ptr @1") == null);
+}
+
+test "zeroWorkgroup reads the index from the entry point's own input, a parameter or a struct member" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const direct = try zeroedDump(arena.allocator(), "var<workgroup> w: u32;\n@compute @workgroup_size(1) fn main(@builtin(local_invocation_index) i: u32) { w = i; }");
+    try expectLines(direct, &.{ "\"main\"(i: u32) {", "  %0 = param 0 : u32\n  %4 = const 0u : u32\n  %5 = eq %0 %4 : bool\n" });
+    const member = try zeroedDump(arena.allocator(), "var<workgroup> w: u32;\nstruct In { @builtin(workgroup_id) g: vec3u, @builtin(local_invocation_index) i: u32 }\n@compute @workgroup_size(1) fn main(v: In) { w = v.i; }");
+    try expectLines(member, &.{"  %0 = param 0 : In\n  %5 = access_const %0 [1] : u32\n  %6 = const 0u : u32\n  %7 = eq %5 %6 : bool\n"});
+}
+
+test "zeroWorkgroup leaves modules without workgroup use as they are" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const result = try lowered(arena.allocator(), "var<workgroup> w: u32;\nfn f() -> u32 { return w; }\n@compute @workgroup_size(1) fn main() {}\n@fragment fn fs() {}");
+    const m = try wgsl.workgroup_init.zeroWorkgroup(arena.allocator(), result.module.?);
+    try std.testing.expectEqual(result.module.?.functions.ptr, m.functions.ptr);
+    try std.testing.expectEqual(result.module.?.entry_points.ptr, m.entry_points.ptr);
 }

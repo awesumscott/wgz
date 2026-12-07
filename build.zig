@@ -101,8 +101,9 @@ pub fn build(b: *std.Build) !void {
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = spirv_val })).step);
     // DXC's validator over the DXIL emitter's containers, on the hosts DXC ships a Linux build for.
     const dxil_val = b.step("dxil-val", "Run DXC's validator over the DXIL containers (x86_64 Linux hosts; part of test there)");
-    if (b.graph.host.result.cpu.arch == .x86_64 and b.graph.host.result.os.tag == .linux) {
-        dxil_val.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = try dxilValTests(b) })).step);
+    const dxil_val_mod: ?*std.Build.Module = if (b.graph.host.result.cpu.arch == .x86_64 and b.graph.host.result.os.tag == .linux) try dxilValTests(b) else null;
+    if (dxil_val_mod) |mod| {
+        dxil_val.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = mod })).step);
         test_step.dependOn(dxil_val);
     } else dxil_val.dependOn(&b.addFail("dxil-val needs an x86_64 Linux host: DXC's release has no other Linux build").step);
 
@@ -124,6 +125,7 @@ pub fn build(b: *std.Build) !void {
         .port_unit = try createStandalonePort(b, target, .debug, ndk, validation),
         .skips = hostTool(b, "src/port/skips.zig", &.{}),
         .spirv_val = spirv_val,
+        .dxil_val = dxil_val_mod,
         .input = inputTests(b, target, .debug).root_module,
     } else null, no_oracle);
 
@@ -1252,6 +1254,9 @@ const CoverageModules = struct {
     skips: *std.Build.Module,
     /// spirv-val over the emitter's output and the SPIRV-Tools wrapper (`src/port/wgsl/spirv_val_tests.zig`).
     spirv_val: *std.Build.Module,
+    /// DXC's validator over the DXIL emitter's output and the shim's wrapper (`src/port/wgsl/dxil_val_tests.zig`); null on hosts
+    /// DXC has no Linux build for.
+    dxil_val: ?*std.Build.Module,
     /// The tests of `wgz_input` (`src/input/input.zig`), which are not in the wgz test exes.
     input: *std.Build.Module,
 };
@@ -1263,7 +1268,7 @@ const CoverageModules = struct {
 /// required `-Dcoverage-out=<dir>`, never into the repo (without it the step fails with a message). Driven by
 /// `tools/coverage.sh`, which passes it. `mods` is null for a target without wgpu-native, whose step is `no_oracle`.
 fn addCoverageStep(b: *std.Build, maybe_mods: ?CoverageModules, no_oracle: *std.Build.Step) void {
-    const step = b.step("coverage", "Run the Debug tests (wgpu-native with WGSL and with SPIR-V, port, port unit, skips, spirv-val, input) under kcov and merge (line coverage of src)");
+    const step = b.step("coverage", "Run the Debug tests (wgpu-native with WGSL and with SPIR-V, port, port unit, skips, spirv-val, dxil-val, input) under kcov and merge (line coverage of src)");
     const out = b.option([]const u8, "coverage-out", "Directory kcov writes the `coverage` step output to (required by the step)") orelse {
         step.dependOn(&b.addFail("coverage needs -Dcoverage-out=<dir> (tools/coverage.sh passes it)").step);
         return;
@@ -1272,13 +1277,14 @@ fn addCoverageStep(b: *std.Build, maybe_mods: ?CoverageModules, no_oracle: *std.
     const merge = b.addSystemCommand(&.{ "kcov", "--merge" });
     merge.has_side_effects = true;
     merge.addArg(b.fmt("{s}/merged", .{out}));
-    const runs = [_]struct { name: []const u8, mod: *std.Build.Module, wrapped: bool }{
+    const runs = [_]struct { name: []const u8, mod: ?*std.Build.Module, wrapped: bool }{
         .{ .name = "wgz", .mod = mods.wgz, .wrapped = false },
         .{ .name = "wgz-spirv", .mod = mods.wgz_spirv, .wrapped = false },
         .{ .name = "port", .mod = mods.port_wgz, .wrapped = true },
         .{ .name = "port-unit", .mod = mods.port_unit, .wrapped = true },
         .{ .name = "skips", .mod = mods.skips, .wrapped = false },
         .{ .name = "spirv-val", .mod = mods.spirv_val, .wrapped = false },
+        .{ .name = "dxil-val", .mod = mods.dxil_val, .wrapped = false },
         .{ .name = "input", .mod = mods.input, .wrapped = false },
     };
     const include = "--include-path=./src"; // the build root is the run steps' cwd
@@ -1286,7 +1292,7 @@ fn addCoverageStep(b: *std.Build, maybe_mods: ?CoverageModules, no_oracle: *std.
     const exclude = "--exclude-pattern=_tests.zig,test_runner.zig";
     for (runs) |r| {
         const exe = b.addTest(.{
-            .root_module = r.mod,
+            .root_module = r.mod orelse continue,
             .use_llvm = true,
             .test_runner = if (r.wrapped) portRunner(b) else null,
         });
@@ -1343,6 +1349,8 @@ fn dxilValTests(b: *std.Build) !*std.Build.Module {
         .imports = &.{
             .{ .name = "wgsl", .module = hostTool(b, "src/port/wgsl/wgsl.zig", &.{}) },
             .{ .name = "dxc_options", .module = opts.createModule() },
+            .{ .name = "wgsl_cases", .module = (try wgslCases(b)).module },
+            .{ .name = "wgz_shader_texts", .module = shaderTextsModule(b) },
         },
     });
     m.addIncludePath(pkg.path("include/dxc"));
@@ -1479,6 +1487,13 @@ fn addWgsl(b: *std.Build, test_step: *std.Build.Step, target: std.Build.Resolved
     run_spirv_golden.setCwd(b.path("."));
     run_spirv_golden.has_side_effects = true;
     b.step("spirv-golden", "Rewrite the SPIR-V goldens (src/port/wgsl/spirv/golden/*.spvasm); review the diff, then commit").dependOn(&run_spirv_golden.step);
+
+    // The DXIL goldens, likewise.
+    const dxil_golden_exe = b.addExecutable(.{ .name = "dxil_golden", .root_module = hostTool(b, "tools/dxil_golden.zig", &.{ wgsl_import, .{ .name = "wgz_shader_texts", .module = shaderTextsModule(b) } }) });
+    const run_dxil_golden = b.addRunArtifact(dxil_golden_exe);
+    run_dxil_golden.setCwd(b.path("."));
+    run_dxil_golden.has_side_effects = true;
+    b.step("dxil-golden", "Rewrite the DXIL goldens (src/port/wgsl/dxil/golden/*.ll); review the diff, then commit").dependOn(&run_dxil_golden.step);
 
     // `spirv -- files...`: the disassembly and spirv-val's verdict, through SPIRV-Tools built from source.
     const st = try spirvTools(b);

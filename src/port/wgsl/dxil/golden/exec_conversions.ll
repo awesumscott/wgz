@@ -1,0 +1,104 @@
+; entry main (compute)
+define void @main() {
+bb0:
+  %0 = sitofp i32 0 to float
+  %1 = uitofp i32 0 to float
+  %2 = fcmp oeq float 0, 0
+  %3 = call float @dx.op.binary.f32(i32 35, float 0, float -2147483600)
+  %4 = call float @dx.op.binary.f32(i32 36, float %3, float 2147483500)
+  %5 = fptosi float %4 to i32
+  %6 = fcmp oge float 0, 2147483600
+  %7 = select i1 %6, i32 2147483647, i32 %5
+  %8 = fcmp oeq float 0, 0
+  %9 = call float @dx.op.binary.f32(i32 35, float 0, float 0)
+  %10 = call float @dx.op.binary.f32(i32 36, float %9, float 4294967000)
+  %11 = fptoui float %10 to i32
+  %12 = fcmp oge float 0, 4294967300
+  %13 = select i1 %12, i32 -1, i32 %11
+  %14 = icmp ne i32 0, 0
+  %15 = icmp ne i32 0, 0
+  %16 = fcmp une float 0, 0
+  %17 = select i1 false, float 1, float 0
+  %18 = zext i1 false to i32
+  %19 = zext i1 false to i32
+  %20 = sitofp i32 0 to float
+  %21 = sitofp i32 0 to float
+  %22 = uitofp i32 0 to float
+  %23 = uitofp i32 0 to float
+  %24 = uitofp i32 0 to float
+  %25 = fcmp oeq float 0, 0
+  %26 = fcmp oeq float 0, 0
+  %27 = fcmp oeq float 0, 0
+  %28 = call float @dx.op.binary.f32(i32 35, float 0, float -2147483600)
+  %29 = call float @dx.op.binary.f32(i32 36, float %28, float 2147483500)
+  %30 = call float @dx.op.binary.f32(i32 35, float 0, float -2147483600)
+  %31 = call float @dx.op.binary.f32(i32 36, float %30, float 2147483500)
+  %32 = call float @dx.op.binary.f32(i32 35, float 0, float -2147483600)
+  %33 = call float @dx.op.binary.f32(i32 36, float %32, float 2147483500)
+  %34 = fptosi float %29 to i32
+  %35 = fptosi float %31 to i32
+  %36 = fptosi float %33 to i32
+  %37 = fcmp oge float 0, 2147483600
+  %38 = fcmp oge float 0, 2147483600
+  %39 = fcmp oge float 0, 2147483600
+  %40 = select i1 %37, i32 2147483647, i32 %34
+  %41 = select i1 %38, i32 2147483647, i32 %35
+  %42 = select i1 %39, i32 2147483647, i32 %36
+  %43 = fcmp oeq float 0, 0
+  %44 = fcmp oeq float 0, 0
+  %45 = fcmp oeq float 0, 0
+  %46 = fcmp oeq float 0, 0
+  %47 = call float @dx.op.binary.f32(i32 35, float 0, float 0)
+  %48 = call float @dx.op.binary.f32(i32 36, float %47, float 4294967000)
+  %49 = call float @dx.op.binary.f32(i32 35, float 0, float 0)
+  %50 = call float @dx.op.binary.f32(i32 36, float %49, float 4294967000)
+  %51 = call float @dx.op.binary.f32(i32 35, float 0, float 0)
+  %52 = call float @dx.op.binary.f32(i32 36, float %51, float 4294967000)
+  %53 = call float @dx.op.binary.f32(i32 35, float 0, float 0)
+  %54 = call float @dx.op.binary.f32(i32 36, float %53, float 4294967000)
+  %55 = fptoui float %48 to i32
+  %56 = fptoui float %50 to i32
+  %57 = fptoui float %52 to i32
+  %58 = fptoui float %54 to i32
+  %59 = fcmp oge float 0, 4294967300
+  %60 = fcmp oge float 0, 4294967300
+  %61 = fcmp oge float 0, 4294967300
+  %62 = fcmp oge float 0, 4294967300
+  %63 = select i1 %59, i32 -1, i32 %55
+  %64 = select i1 %60, i32 -1, i32 %56
+  %65 = select i1 %61, i32 -1, i32 %57
+  %66 = select i1 %62, i32 -1, i32 %58
+  %67 = icmp ne i32 0, 0
+  %68 = icmp ne i32 0, 0
+  %69 = fcmp une float 0, 0
+  %70 = fcmp une float 0, 0
+  %71 = select i1 false, float 1, float 0
+  %72 = select i1 false, float 1, float 0
+  %73 = select i1 false, float 1, float 0
+  %74 = zext i1 false to i32
+  %75 = zext i1 false to i32
+  ret void
+}
+
+declare float @dx.op.binary.f32(i32, float, float) #0
+
+attributes #0 = { nounwind readnone }
+
+!dx.version = !{!2}
+!dx.valver = !{!4}
+!dx.shaderModel = !{!7}
+!dx.entryPoints = !{!13}
+!0 = i32 1
+!1 = i32 0
+!2 = !{!0, !1}
+!3 = i32 10
+!4 = !{!0, !3}
+!5 = !"cs"
+!6 = i32 6
+!7 = !{!5, !6, !1}
+!8 = i32 4
+!9 = !{!0, !0, !0}
+!10 = !{!8, !9}
+!11 = void ()* @main
+!12 = !"main"
+!13 = !{!11, !12, null, null, !10}

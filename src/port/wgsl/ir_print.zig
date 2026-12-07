@@ -207,6 +207,7 @@ const Printer = struct {
                 if (r) |v| try w.print(" %{d}", .{v});
             },
             .discard => try w.writeAll("discard"),
+            .workgroup_barrier => try w.writeAll("workgroup_barrier"),
         }
         if (in.type) |t| {
             try w.writeAll(" : ");
