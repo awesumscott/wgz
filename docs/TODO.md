@@ -19,7 +19,7 @@
 
   </details>
 
-- [ ] <a id="01M976DDNEBY7GMR5AG417NXPD"></a>`01M976DDN` Port default D1: package is self-contained for a port build
+- [s] <a id="01M976DDNEBY7GMR5AG417NXPD"></a>`01M976DDN` Port default D1: package is self-contained for a port build
 
   <details><summary>shaderModule in spirv format compiles tools/wgsl_compile.zig, which…</summary>
 
@@ -58,16 +58,18 @@ Work A2 (map renderer: mapper, a2map) needs from wgz.
 
   </details>
 
-- [ ] [`01M976DDN`](#01M976DDNEBY7GMR5AG417NXPD) Port default D1: package is self-contained for a port build
-- [ ] <a id="01M976DDP7VJKQD0PRM6ZZ0DK8"></a>`01M976DDP` Port default D2: wasm takes webgpu.h from webgpu_headers; gpu.Impl gains browser
+- [s] [`01M976DDN`](#01M976DDNEBY7GMR5AG417NXPD) Port default D1: package is self-contained for a port build
+- [s] <a id="01M976DDP7VJKQD0PRM6ZZ0DK8"></a>`01M976DDP` Port default D2: wasm takes webgpu.h from webgpu_headers; gpu.Impl gains browser
 
   <details><summary>Accepts: zig build wasm, web-demo, web-coverage, check-enums pass with…</summary>
 
   Accepts: zig build wasm, web-demo, web-coverage, check-enums pass with the wgpu-native Linux zip absent from a fresh zig-pkg; wgz_enums.js unchanged; a wasm test asserts gpu.impl == .browser; every impl != .port and impl == .wgpu_native site is reviewed.
 
+  Landed with a deviation: 'pass with the Linux zip absent from a fresh zig-pkg' cannot hold for wgz's own steps (every zig build configures every step, and the wgpu-native oracle legs need the zip). What holds: wasm, web-demo, web-coverage and check-enums read nothing from the zip, and a dependent's wasm build fetches no wgpu-native package (checked in the package copy with an empty global cache). Also fixed web-demo, broken on main since 42049ce (close_request unhandled).
+
   </details>
 
-- [ ] <a id="01M976DDQ07Z0JMXX9WR1VQTYP"></a>`01M976DDQ` Port default D3: dev steps ready for a port default (default unchanged)
+- [s] <a id="01M976DDQ07Z0JMXX9WR1VQTYP"></a>`01M976DDQ` Port default D3: dev steps ready for a port default (default unchanged)
 
   <details><summary>gpuImplOption returns ?GpuImpl, resolved per target in createWgz;…</summary>
 
@@ -100,9 +102,9 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 </details>
 
 
-- [ ] [`01M976DDN`](#01M976DDNEBY7GMR5AG417NXPD) Port default D1: package is self-contained for a port build
-- [ ] [`01M976DDP`](#01M976DDP7VJKQD0PRM6ZZ0DK8) Port default D2: wasm takes webgpu.h from webgpu_headers; gpu.Impl gains browser
-- [ ] [`01M976DDQ`](#01M976DDQ07Z0JMXX9WR1VQTYP) Port default D3: dev steps ready for a port default (default unchanged)
+- [s] [`01M976DDN`](#01M976DDNEBY7GMR5AG417NXPD) Port default D1: package is self-contained for a port build
+- [s] [`01M976DDP`](#01M976DDP7VJKQD0PRM6ZZ0DK8) Port default D2: wasm takes webgpu.h from webgpu_headers; gpu.Impl gains browser
+- [s] [`01M976DDQ`](#01M976DDQ07Z0JMXX9WR1VQTYP) Port default D3: dev steps ready for a port default (default unchanged)
 - [ ] [`01M976DDS`](#01M976DDSCT9GVRNKEV2BBQNCH) Port default D5: flip the default (port on Windows and Linux, wgpu_native on Android)
 - [ ] <a id="01M976DDW1VWNEWQZKD52S6KXQ"></a>`01M976DDW` Android T1: test-android runs the headless suite on an emulator or device over adb
 
@@ -957,9 +959,9 @@ Android as a wgz target (owner, 2026-12-06): Android 12+ on Vulkan 1.1+, NativeA
 
   </details>
 
-- [ ] [`01M976DDN`](#01M976DDNEBY7GMR5AG417NXPD) Port default D1: package is self-contained for a port build
-- [ ] [`01M976DDP`](#01M976DDP7VJKQD0PRM6ZZ0DK8) Port default D2: wasm takes webgpu.h from webgpu_headers; gpu.Impl gains browser
-- [ ] [`01M976DDQ`](#01M976DDQ07Z0JMXX9WR1VQTYP) Port default D3: dev steps ready for a port default (default unchanged)
+- [s] [`01M976DDN`](#01M976DDNEBY7GMR5AG417NXPD) Port default D1: package is self-contained for a port build
+- [s] [`01M976DDP`](#01M976DDP7VJKQD0PRM6ZZ0DK8) Port default D2: wasm takes webgpu.h from webgpu_headers; gpu.Impl gains browser
+- [s] [`01M976DDQ`](#01M976DDQ07Z0JMXX9WR1VQTYP) Port default D3: dev steps ready for a port default (default unchanged)
 - [ ] [`01M976DDR`](#01M976DDR85P4TKHW7T73ZS8FP) guitar-tutor: build-time shader set, gpu.default_backend, forward gpu-impl (port default D4)
 - [ ] [`01M976DDS`](#01M976DDSCT9GVRNKEV2BBQNCH) Port default D5: flip the default (port on Windows and Linux, wgpu_native on Android)
 
