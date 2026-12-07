@@ -503,6 +503,34 @@ test "a window whose swapchain is on another device cannot have one on this devi
     try fake.expectNothingLive();
 }
 
+test "a configure back on the window's device after another device was refused resizes once the queue idles" {
+    var window: fake.Window = .{};
+    var rig: Rig = undefined;
+    try rig.init(.{ .auto_complete = false }, &window);
+    rig.configure(64, 32);
+    const held = rig.acquire();
+    try t.expect(rig.draw(held.texture, c.WGPULoadOp_Clear, c.WGPUStoreOp_Store)); // still running on the fake GPU
+
+    var other: dt.DeviceResult = .{};
+    const desc = other.descriptor(spontaneous);
+    _ = object.cast(@import("../adapter.zig").Adapter, rig.adapter, "test").requestDevice(&desc, other.info(spontaneous));
+    var cfg = rig.config(64, 32, c.WGPUPresentMode_Fifo);
+    cfg.device = other.device;
+    port.wgpuSurfaceConfigure(rig.surface, &cfg); // refused: the window's swapchain is the first device's
+    try t.expectEqual(@as(usize, 1), other.errors);
+    port.wgpuDeviceRelease(other.device);
+
+    // The surface forgot the first configuration, which the texture keeps; the window's swapchain is resized for the new one
+    // only once the work using the old buffers is done (the fake counts a resize with the queue busy as a violation).
+    rig.configure(32, 16);
+    try t.expectEqual(@as(u32, 1), fake.seen.resizes);
+    fake.config.auto_complete = true;
+    port.wgpuTextureRelease(held.texture);
+    try rig.frame();
+    rig.deinit();
+    try fake.expectNothingLive();
+}
+
 // ---------------------------------------------------------------- failures
 
 test "a swapchain that cannot be made, or whose buffers cannot be had, leaves the surface unconfigured and nothing behind" {

@@ -122,6 +122,10 @@ pub const Seen = struct {
     live_swapchains: i32 = 0,
     live_resources: i32 = 0,
     live_descriptor_heaps: i32 = 0,
+    live_heaps: i32 = 0,
+    /// Heaps made, and buffer copies executed.
+    heaps_made: u32 = 0,
+    buffer_copies: u32 = 0,
     /// The flags of the last `MakeWindowAssociation`.
     window_flags: u32 = 0,
     /// The description the last swapchain was made with, and the frame latency it was given.
@@ -505,6 +509,7 @@ const Cmd = union(enum) {
     viewport: gpu.Viewport,
     scissor: gpu.Rect,
     stencil_ref: u32,
+    copy: struct { dst: usize, dst_offset: u64, src: usize, src_offset: u64, size: u64 },
 };
 var lists: [64]ListObj = @splat(.{});
 
@@ -590,6 +595,9 @@ const device_vtbl: dc.ID3D12DeviceVtbl = .{
     .CreateDescriptorHeap = createDescriptorHeap,
     .GetDescriptorHandleIncrementSize = descriptorIncrement,
     .CreateRenderTargetView = createRenderTargetView,
+    .CreateHeap = createHeap,
+    .CreatePlacedResource = createPlacedResource,
+    .CreateCommittedResource = createCommittedResource,
 };
 
 fn queueRelease(this: [*c]dc.ID3D12CommandQueue) callconv(.c) c_ulong {
@@ -747,6 +755,7 @@ const list_vtbl: dc.ID3D12GraphicsCommandListVtbl = .{
     .RSSetViewports = setViewports,
     .RSSetScissorRects = setScissorRects,
     .OMSetStencilRef = setStencilRef,
+    .CopyBufferRegion = copyBufferRegion,
 };
 
 // ---------------------------------------------------------------- windows
@@ -777,14 +786,24 @@ fn getClientRect(h: dc.HWND, rect: *dc.RECT) callconv(.c) c_int {
 
 // ---------------------------------------------------------------- resources
 
-/// A buffer or a texture. A texture's texels live on `fake/gpu.zig`'s images, in memory of its own.
+/// A buffer or a texture. A texture's texels live on `fake/gpu.zig`'s images, in memory of its own; a buffer's bytes on its
+/// buffers, in a heap or (committed) in memory of its own.
 const ResourceObj = struct {
     com: dc.ID3D12Resource = .{ .lpVtbl = @constCast(&resource_vtbl) },
     used: bool = false,
     refs: u32 = 0,
-    /// Its slot of `gpu.imgs`, and the slot of `gpu.mems` it owns.
+    buffer: bool = false,
+    /// Its slot of `gpu.imgs` or `gpu.bufs`, and the slot of `gpu.mems` it is in.
     slot: usize = 0,
     mem: usize = 0,
+    /// Whether it owns `mem` (a texture, a committed buffer), or the heap it is placed in.
+    owns_mem: bool = false,
+    heap: ?usize = null,
+    heap_type: dc.D3D12_HEAP_TYPE = dc.D3D12_HEAP_TYPE_DEFAULT,
+    /// Promoted from `COMMON` by a use in the list executing (a buffer of the GPU's own).
+    promoted: bool = false,
+    /// Maps not unmapped.
+    maps: u32 = 0,
     format: dc.DXGI_FORMAT = 0,
     /// Its state after the work executed so far.
     state: u32 = 0,
@@ -820,9 +839,9 @@ fn newTexture(width: u32, height: u32, f: dc.DXGI_FORMAT) usize {
     r.refs = 1;
     r.format = f;
     r.slot = freeSlot(&gpu.imgs);
-    r.mem = freeSlot(&gpu.mems);
     const texel = texelSize(f);
-    gpu.mems[r.mem] = .{ .used = true, .data = std.heap.page_allocator.alloc(u8, @as(usize, width) * height * texel) catch @panic("fake_d3d12: out of memory") };
+    r.mem = newMem(@as(u64, width) * height * texel);
+    r.owns_mem = true;
     gpu.createImage(r.slot, .{ .texel = texel, .width = width, .height = height, .format = f, .swap = true });
     gpu.bindImage(r.slot, r.mem, 0);
     seen.live_resources += 1;
@@ -842,9 +861,12 @@ fn unref(i: usize) c_ulong {
     r.refs -= 1;
     if (r.refs != 0) return r.refs;
     if (r.fence) |f| _ = gpu.bad(fences[f].completed < r.inflight and !gpu.dead, @src());
-    gpu.destroyImage(r.slot);
-    std.heap.page_allocator.free(gpu.mems[r.mem].data);
-    gpu.mems[r.mem] = .{};
+    if (r.buffer) {
+        gpu.bufs[r.slot].segs.deinit(std.heap.page_allocator);
+        gpu.bufs[r.slot] = .{};
+    } else gpu.destroyImage(r.slot);
+    if (r.owns_mem) freeMem(r.mem);
+    if (r.heap) |h| heaps[h].placed -= 1;
     r.used = false;
     seen.live_resources -= 1;
     return 0;
@@ -860,7 +882,7 @@ fn resourceRelease(this: [*c]dc.ID3D12Resource) callconv(.c) c_ulong {
     return unref(resourceIndex(this));
 }
 
-const resource_vtbl: dc.ID3D12ResourceVtbl = .{ .AddRef = resourceAddRef, .Release = resourceRelease };
+const resource_vtbl: dc.ID3D12ResourceVtbl = .{ .AddRef = resourceAddRef, .Release = resourceRelease, .Map = mapResource, .Unmap = unmapResource };
 
 /// The bytes of texture resource `i`, as the GPU would see them.
 pub fn textureBytes(i: usize) []u8 {
@@ -1142,12 +1164,6 @@ pub fn screenOf(w: *const Window) ?[]const u8 {
     return null;
 }
 
-/// The back buffers of the swapchain on `w` (their resource slots), for tests to read.
-pub fn backBuffers(w: *const Window) []const usize {
-    for (&swapchains) |*sc| if (sc.used and sc.window == w) return sc.buffers[0..sc.desc.BufferCount];
-    return &.{};
-}
-
 /// Lets the swapchain on `w` have `n` more frames from its waitable (a frame the window finished showing).
 pub fn freeFrames(w: *const Window, n: u32) void {
     for (&swapchains) |*sc| if (sc.used and sc.window == w) {
@@ -1244,6 +1260,8 @@ fn run(cmd: Cmd) void {
             // Whole resources only (subresource transitions arrive with textures, B4); the state before must be the one it is in,
             // a write state is held alone, and a transition changes something.
             _ = gpu.bad(tr.sub != dc.D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES or tr.before != r.state or tr.before == tr.after, @src());
+            // An upload or readback buffer stays in the state its heap pins.
+            _ = gpu.bad(r.buffer and r.heap_type != dc.D3D12_HEAP_TYPE_DEFAULT, @src());
             _ = gpu.bad(tr.after & write_states != 0 and @popCount(tr.after) != 1, @src());
             r.state = tr.after;
         },
@@ -1278,11 +1296,16 @@ fn run(cmd: Cmd) void {
         .viewport => |v| seen.viewport = v,
         .scissor => |s| seen.scissor = s,
         .stencil_ref => |v| seen.stencil_ref = v,
+        .copy => |cp| {
+            const d = &resources[cp.dst];
+            const s = &resources[cp.src];
+            if (!holds(s, dc.D3D12_RESOURCE_STATE_COPY_SOURCE) or !holds(d, dc.D3D12_RESOURCE_STATE_COPY_DEST)) return;
+            if (gpu.bad(gpu.bufferBytes(d.slot, cp.dst_offset, cp.size) == null or gpu.bufferBytes(s.slot, cp.src_offset, cp.size) == null, @src())) return;
+            gpu.copyBuffer(s.slot, cp.src_offset, d.slot, cp.dst_offset, cp.size);
+            seen.buffer_copies += 1;
+        },
     }
 }
-
-/// What D3D12 does once an `ExecuteCommandLists` finishes: buffers go back to `COMMON` (there are none before B3).
-fn decay() void {}
 
 /// The texel `color` is in format `f`, written to `out`; returns its size.
 fn encodeColor(f: dc.DXGI_FORMAT, color: [4]f32, out: *[8]u8) usize {
@@ -1317,6 +1340,172 @@ fn unorm(v: f32, max: u32) u32 {
 fn srgbEncode(v: f32) f32 {
     const x = std.math.clamp(v, 0, 1);
     return if (x <= 0.0031308) x * 12.92 else 1.055 * std.math.pow(f32, x, 1.0 / 2.4) - 0.055;
+}
+
+// ---------------------------------------------------------------- heaps and buffers
+
+const HeapObj = struct {
+    com: dc.ID3D12Heap = .{ .lpVtbl = @constCast(&heap_vtbl) },
+    used: bool = false,
+    size: u64 = 0,
+    kind: dc.D3D12_HEAP_TYPE = 0,
+    flags: dc.D3D12_HEAP_FLAGS = 0,
+    /// Its `gpu.mems` slot, and how many resources are placed in it.
+    mem: usize = 0,
+    placed: u32 = 0,
+};
+var heaps: [32]HeapObj = @splat(.{});
+
+/// The alignment of a heap and of a buffer placed in one.
+const placement = dc.D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+
+fn heapIndex(h: [*c]dc.ID3D12Heap) usize {
+    return (@intFromPtr(of(HeapObj, h)) - @intFromPtr(&heaps)) / @sizeOf(HeapObj);
+}
+
+/// A slot of `gpu.mems` with `size` bytes.
+fn newMem(size: u64) usize {
+    const m = freeSlot(&gpu.mems);
+    gpu.mems[m] = .{ .used = true, .data = std.heap.page_allocator.alloc(u8, @intCast(size)) catch @panic("fake_d3d12: out of memory") };
+    return m;
+}
+
+fn freeMem(m: usize) void {
+    std.heap.page_allocator.free(gpu.mems[m].data);
+    gpu.mems[m] = .{};
+}
+
+fn createHeap(_: [*c]dc.ID3D12Device, desc: [*c]const dc.D3D12_HEAP_DESC, riid: [*c]const dc.IID, out: [*c]?*anyopaque) callconv(.c) HRESULT {
+    const d = desc.*;
+    const kind = d.Properties.Type;
+    const known = kind == dc.D3D12_HEAP_TYPE_DEFAULT or kind == dc.D3D12_HEAP_TYPE_UPLOAD or kind == dc.D3D12_HEAP_TYPE_READBACK;
+    const separated = d.Flags == dc.D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS or d.Flags == dc.D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES or d.Flags == dc.D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES;
+    // Heap tier 1 keeps buffers, textures and render or depth textures in heaps of their own, which the port does on every tier.
+    if (gpu.bad(!d3d.sameGuid(riid, &d3d.iid.ID3D12Heap) or !known or !separated or d.SizeInBytes == 0 or d.SizeInBytes % placement != 0 or (d.Alignment != 0 and d.Alignment != placement), @src())) return d3d.E_INVALIDARG;
+    if (fails("CreateHeap")) return d3d.E_OUTOFMEMORY;
+    const i = take(&heaps);
+    heaps[i].size = d.SizeInBytes;
+    heaps[i].kind = kind;
+    heaps[i].flags = d.Flags;
+    heaps[i].mem = newMem(d.SizeInBytes);
+    seen.live_heaps += 1;
+    seen.heaps_made += 1;
+    out.* = &heaps[i].com;
+    return d3d.S_OK;
+}
+
+fn heapRelease(this: [*c]dc.ID3D12Heap) callconv(.c) c_ulong {
+    const h = of(HeapObj, this);
+    _ = gpu.bad(h.used and h.placed != 0, @src()); // a resource placed in it still lives
+    if (h.used) freeMem(h.mem);
+    return drop(h, &seen.live_heaps);
+}
+
+const heap_vtbl: dc.ID3D12HeapVtbl = .{ .Release = heapRelease };
+
+/// Whether `desc` breaks a rule of buffer resources, for a heap of `kind` (UAV only in `DEFAULT`) in `state`, which must be the
+/// one each heap type pins (`GENERIC_READ` for upload, `COPY_DEST` for readback, `COMMON` for a buffer of the GPU's own).
+fn badBuffer(desc: *const dc.D3D12_RESOURCE_DESC, kind: dc.D3D12_HEAP_TYPE, state: dc.D3D12_RESOURCE_STATES) bool {
+    const want: u32 = switch (kind) {
+        dc.D3D12_HEAP_TYPE_UPLOAD => dc.D3D12_RESOURCE_STATE_GENERIC_READ,
+        dc.D3D12_HEAP_TYPE_READBACK => dc.D3D12_RESOURCE_STATE_COPY_DEST,
+        else => dc.D3D12_RESOURCE_STATE_COMMON,
+    };
+    const uav = desc.Flags & dc.D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS != 0;
+    return desc.Dimension != dc.D3D12_RESOURCE_DIMENSION_BUFFER or desc.Layout != dc.D3D12_TEXTURE_LAYOUT_ROW_MAJOR or desc.Width == 0 or
+        desc.Height != 1 or desc.DepthOrArraySize != 1 or desc.MipLevels != 1 or desc.Format != dc.DXGI_FORMAT_UNKNOWN or
+        desc.SampleDesc.Count != 1 or (desc.Alignment != 0 and desc.Alignment != placement) or (uav and kind != dc.D3D12_HEAP_TYPE_DEFAULT) or state != want;
+}
+
+/// A buffer resource of `size` bytes in heap type `kind`, at `offset` of memory slot `mem` (poisoned), with one reference.
+fn newBuffer(size: u64, kind: dc.D3D12_HEAP_TYPE, state: u32, mem: usize, offset: u64) usize {
+    const i = take(&resources);
+    const r = &resources[i];
+    r.refs = 1;
+    r.buffer = true;
+    r.heap_type = kind;
+    r.state = state;
+    r.slot = freeSlot(&gpu.bufs);
+    r.mem = mem;
+    gpu.bufs[r.slot] = .{ .used = true, .size = size };
+    gpu.bindBuffer(r.slot, mem, offset);
+    seen.live_resources += 1;
+    return i;
+}
+
+fn createPlacedResource(_: [*c]dc.ID3D12Device, heap: [*c]dc.ID3D12Heap, offset: u64, desc: [*c]const dc.D3D12_RESOURCE_DESC, state: dc.D3D12_RESOURCE_STATES, clear: [*c]const dc.D3D12_CLEAR_VALUE, riid: [*c]const dc.IID, out: [*c]?*anyopaque) callconv(.c) HRESULT {
+    const h = &heaps[heapIndex(heap)];
+    const end = offset + std.mem.alignForward(u64, desc.*.Width, placement);
+    if (gpu.bad(!h.used or !d3d.sameGuid(riid, &d3d.iid.ID3D12Resource) or clear != null or badBuffer(desc, h.kind, state), @src())) return d3d.E_INVALIDARG;
+    if (gpu.bad(h.flags != dc.D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS or offset % placement != 0 or end > h.size, @src())) return d3d.E_INVALIDARG;
+    if (fails("CreatePlacedResource")) return d3d.E_OUTOFMEMORY;
+    const i = newBuffer(desc.*.Width, h.kind, state, h.mem, offset);
+    resources[i].heap = heapIndex(heap);
+    h.placed += 1;
+    out.* = &resources[i].com;
+    return d3d.S_OK;
+}
+
+fn createCommittedResource(_: [*c]dc.ID3D12Device, props: [*c]const dc.D3D12_HEAP_PROPERTIES, flags: dc.D3D12_HEAP_FLAGS, desc: [*c]const dc.D3D12_RESOURCE_DESC, state: dc.D3D12_RESOURCE_STATES, clear: [*c]const dc.D3D12_CLEAR_VALUE, riid: [*c]const dc.IID, out: [*c]?*anyopaque) callconv(.c) HRESULT {
+    if (gpu.bad(!d3d.sameGuid(riid, &d3d.iid.ID3D12Resource) or clear != null or flags != dc.D3D12_HEAP_FLAG_NONE or badBuffer(desc, props.*.Type, state), @src())) return d3d.E_INVALIDARG;
+    if (fails("CreateCommittedResource")) return d3d.E_OUTOFMEMORY;
+    const i = newBuffer(desc.*.Width, props.*.Type, state, newMem(desc.*.Width), 0);
+    resources[i].owns_mem = true;
+    out.* = &resources[i].com;
+    return d3d.S_OK;
+}
+
+fn mapResource(this: [*c]dc.ID3D12Resource, sub: dc.UINT, read: [*c]const dc.D3D12_RANGE, out: [*c]?*anyopaque) callconv(.c) HRESULT {
+    const r = &resources[resourceIndex(this)];
+    // Only memory the CPU can see maps; the CPU reads none of an upload heap's.
+    if (gpu.bad(!r.buffer or sub != 0 or r.heap_type == dc.D3D12_HEAP_TYPE_DEFAULT, @src())) return d3d.E_INVALIDARG;
+    _ = gpu.bad(r.heap_type == dc.D3D12_HEAP_TYPE_UPLOAD and (read == null or read.*.End > read.*.Begin), @src());
+    if (fails("Map")) return d3d.E_OUTOFMEMORY;
+    r.maps += 1;
+    out.* = gpu.bufferContents(r.slot).?.ptr;
+    return d3d.S_OK;
+}
+
+fn unmapResource(this: [*c]dc.ID3D12Resource, sub: dc.UINT, _: [*c]const dc.D3D12_RANGE) callconv(.c) void {
+    const r = &resources[resourceIndex(this)];
+    if (gpu.bad(sub != 0 or r.maps == 0, @src())) return;
+    r.maps -= 1;
+}
+
+fn copyBufferRegion(this: [*c]dc.ID3D12GraphicsCommandList, dst: [*c]dc.ID3D12Resource, dst_offset: u64, src: [*c]dc.ID3D12Resource, src_offset: u64, size: u64) callconv(.c) void {
+    const l = recording(this) orelse return;
+    const d = liveResource(dst) orelse return;
+    const s = liveResource(src) orelse return;
+    if (gpu.bad(!resources[d].buffer or !resources[s].buffer or size == 0, @src())) return;
+    record(l, .{ .copy = .{ .dst = d, .dst_offset = dst_offset, .src = s, .src_offset = src_offset, .size = size } });
+}
+
+/// Lets resource `r` be used in state `want` by the command executing: it holds it (alone, for a write state), or it is a buffer
+/// of the GPU's own in `COMMON`, which D3D12 promotes to `want` (and a buffer promoted to read states to further read states).
+fn holds(r: *ResourceObj, want: u32) bool {
+    r.touched = true;
+    const writes = want & write_states != 0;
+    if (r.state & want == want and (!writes or r.state == want)) return true;
+    const promotable = r.buffer and r.heap_type == dc.D3D12_HEAP_TYPE_DEFAULT;
+    if (promotable and r.state == dc.D3D12_RESOURCE_STATE_COMMON) {
+        r.state = want;
+        r.promoted = true;
+        return true;
+    }
+    if (promotable and r.promoted and !writes and r.state & write_states == 0) {
+        r.state |= want;
+        return true;
+    }
+    gpu.violate(@src());
+    return false;
+}
+
+/// What D3D12 does once an `ExecuteCommandLists` finishes: the buffers of the GPU's own go back to `COMMON`.
+fn decay() void {
+    for (&resources) |*r| if (r.used and r.buffer and r.heap_type == dc.D3D12_HEAP_TYPE_DEFAULT) {
+        r.state = dc.D3D12_RESOURCE_STATE_COMMON;
+        r.promoted = false;
+    };
 }
 
 // ---------------------------------------------------------------- events
@@ -1427,6 +1616,7 @@ pub fn reset(c: Config) void {
     resources = @splat(.{});
     descriptor_heaps = @splat(.{});
     swapchains = @splat(.{});
+    heaps = @splat(.{});
 }
 
 /// Sets every serial fence (a device's first) to read `value`, as the GPU would after finishing it; the signals up to it are
@@ -1461,7 +1651,7 @@ pub fn addMessage(severity: dc.D3D12_MESSAGE_SEVERITY, text: []const u8) void {
 /// Whether nothing the fake made is alive and nothing broke a rule.
 pub fn expectNothingLive() !void {
     const t = std.testing;
-    inline for (.{ "live_factories", "live_adapters", "live_devices", "live_queues", "live_fences", "live_allocators", "live_lists", "live_info_queues", "live_events", "live_swapchains", "live_resources", "live_descriptor_heaps" }) |f| {
+    inline for (.{ "live_factories", "live_adapters", "live_devices", "live_queues", "live_fences", "live_allocators", "live_lists", "live_info_queues", "live_events", "live_swapchains", "live_resources", "live_descriptor_heaps", "live_heaps" }) |f| {
         t.expectEqual(@as(i32, 0), @field(seen, f)) catch |e| {
             std.debug.print("fake_d3d12: {s} = {d}\n", .{ f, @field(seen, f) });
             return e;

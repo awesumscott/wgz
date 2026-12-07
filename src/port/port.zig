@@ -95,6 +95,8 @@ test {
         _ = @import("d3d12/driver_tests.zig");
         _ = @import("d3d12/fault_tests.zig");
         _ = @import("d3d12/surface_tests.zig");
+        _ = @import("d3d12/buffer.zig");
+        _ = @import("d3d12/buffer_tests.zig");
     }
     _ = @import("object.zig");
     _ = @import("errors.zig");

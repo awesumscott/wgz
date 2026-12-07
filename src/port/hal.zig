@@ -462,10 +462,11 @@ pub fn Barriers(comptime capacity: usize) type {
             };
         }
 
-        /// Adds what a change of `buf` needs, if anything.
-        pub fn addBuffer(self: *Self, change: ?state.BufferChange, buf: *const Buffer) void {
+        /// Adds what the use `usage` of `buf`, with the tracker's `change` (null: a read the buffer held since its last write), needs,
+        /// if anything. D3D12 needs the use as well: a buffer is back in `COMMON` in each command list.
+        pub fn addBuffer(self: *Self, usage: state.Usage, change: ?state.BufferChange, buf: *const Buffer) void {
             switch (self.*) {
-                inline else => |*b, tag| if (comptime makes(Buffer, tag)) b.addBuffer(change, &@field(buf.*, @tagName(tag))) else unreachable,
+                inline else => |*b, tag| b.addBuffer(usage, change, &@field(buf.*, @tagName(tag))),
             }
         }
 
@@ -497,10 +498,11 @@ pub const BufferScope = union(Backend) {
         };
     }
 
-    /// Adds what a change of `buf` needs, if anything.
-    pub fn add(self: *BufferScope, change: ?state.BufferChange, buf: *const Buffer) void {
+    /// Adds what the use `usage` of `buf`, with the tracker's `change`, needs, if anything. Only draws and dispatches bind buffers in
+    /// a scope, so a backend that makes neither has no `add`.
+    pub fn add(self: *BufferScope, usage: state.Usage, change: ?state.BufferChange, buf: *const Buffer) void {
         switch (self.*) {
-            inline else => |*b, tag| if (comptime makes(Buffer, tag)) b.add(change, &@field(buf.*, @tagName(tag))) else unreachable,
+            inline else => |*b, tag| if (comptime @hasDecl(@TypeOf(b.*), "add")) b.add(usage, change, &@field(buf.*, @tagName(tag))) else unreachable,
         }
     }
 };
@@ -654,7 +656,8 @@ pub const Device = union(Backend) {
     /// Brings `[offset, offset + size)` of a host-visible buffer that is not coherent up to date one way.
     pub fn syncBuffer(self: *Device, buf: *const Buffer, offset: u64, size: u64, how: HostSync) Error!void {
         return switch (buf.*) {
-            inline else => |*b, tag| self.of(tag).syncBuffer(b, offset, size, how),
+            // D3D12's mapped memory is coherent, so the core never asks it.
+            inline else => |*b, tag| if (comptime builds(tag, "syncBuffer")) self.of(tag).syncBuffer(b, offset, size, how) else unreachable,
         };
     }
 
@@ -978,14 +981,14 @@ pub const Device = union(Backend) {
     /// Records a copy from `buf` into `tex` (in state `st`).
     pub fn copyBufferToTexture(self: *Device, cmd: Commands, buf: *const Buffer, tex: *const texture.Texture, st: u32, copy: BufferTextureCopy) void {
         switch (buf.*) {
-            inline else => |_, tag| self.of(tag).copyBufferToTexture(@field(cmd, @tagName(tag)), buf, tex, st, copy),
+            inline else => |_, tag| if (comptime builds(tag, "copyBufferToTexture")) self.of(tag).copyBufferToTexture(@field(cmd, @tagName(tag)), buf, tex, st, copy) else unreachable,
         }
     }
 
     /// Records a copy from `tex` (in state `st`) into `buf`.
     pub fn copyTextureToBuffer(self: *Device, cmd: Commands, tex: *const texture.Texture, st: u32, buf: *const Buffer, copy: BufferTextureCopy) void {
         switch (buf.*) {
-            inline else => |_, tag| self.of(tag).copyTextureToBuffer(@field(cmd, @tagName(tag)), tex, st, buf, copy),
+            inline else => |_, tag| if (comptime builds(tag, "copyTextureToBuffer")) self.of(tag).copyTextureToBuffer(@field(cmd, @tagName(tag)), tex, st, buf, copy) else unreachable,
         }
     }
 
@@ -1052,17 +1055,17 @@ pub const Device = union(Backend) {
         }
     }
 
-    /// Binds `buf` at `offset` as vertex buffer `slot`.
+    /// Binds `buf` at `offset` as vertex buffer `slot`. At a draw, so only for a backend that makes render pipelines.
     pub fn bindVertexBuffer(self: *Device, cmd: Commands, slot: u32, buf: *const Buffer, offset: u64) void {
         switch (buf.*) {
-            inline else => |_, tag| self.of(tag).bindVertexBuffer(@field(cmd, @tagName(tag)), slot, buf, offset),
+            inline else => |_, tag| if (comptime makes(RenderPipeline, tag)) self.of(tag).bindVertexBuffer(@field(cmd, @tagName(tag)), slot, buf, offset) else unreachable,
         }
     }
 
-    /// Binds `buf` at `offset` as the index buffer, of format `f`.
+    /// Binds `buf` at `offset` as the index buffer, of format `f`. At a draw, so only for a backend that makes render pipelines.
     pub fn bindIndexBuffer(self: *Device, cmd: Commands, buf: *const Buffer, offset: u64, f: render_pipeline.IndexFormat) void {
         switch (buf.*) {
-            inline else => |_, tag| self.of(tag).bindIndexBuffer(@field(cmd, @tagName(tag)), buf, offset, f),
+            inline else => |_, tag| if (comptime makes(RenderPipeline, tag)) self.of(tag).bindIndexBuffer(@field(cmd, @tagName(tag)), buf, offset, f) else unreachable,
         }
     }
 

@@ -98,7 +98,10 @@ const FaultOp = struct { name: []const u8, op: fault.DriverOp, result: HRESULT }
 const fault_ops = [_]FaultOp{
     // The submission is not made; the device is removed, as the `Signal` after it would say.
     .{ .name = "ExecuteCommandLists", .op = .queue_submit, .result = DXGI_ERROR_DEVICE_REMOVED },
-    // A swapchain the system has no memory for.
+    // Memory, and the objects made in it or of their own, the system has no room for.
+    .{ .name = "CreateHeap", .op = .allocate_memory, .result = E_OUTOFMEMORY },
+    .{ .name = "CreatePlacedResource", .op = .create_object, .result = E_OUTOFMEMORY },
+    .{ .name = "CreateCommittedResource", .op = .create_object, .result = E_OUTOFMEMORY },
     .{ .name = "CreateSwapChainForHwnd", .op = .create_object, .result = E_OUTOFMEMORY },
 };
 
@@ -125,6 +128,7 @@ pub const iid = struct {
     pub const IDXGISwapChain3 = guid(0x94d99bdb, 0xf1f8, 0x4ab0, .{ 0xb2, 0x36, 0x7d, 0xa0, 0x17, 0x0e, 0xda, 0xb1 });
     pub const ID3D12DescriptorHeap = guid(0x8efb471d, 0x616c, 0x4f49, .{ 0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51 });
     pub const ID3D12Resource = guid(0x696442be, 0xa72e, 0x4059, .{ 0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad });
+    pub const ID3D12Heap = guid(0x6b3b2502, 0x6e51, 0x45b3, .{ 0x90, 0xee, 0x98, 0x84, 0x26, 0x5e, 0x8d, 0xf3 });
 };
 
 fn guid(d1: u32, d2: u16, d3: u16, d4: [8]u8) c.GUID {

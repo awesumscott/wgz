@@ -9,6 +9,7 @@ const state = @import("../state.zig");
 const texture = @import("../texture.zig");
 const sync = @import("sync.zig");
 const d3d_device = @import("device.zig");
+const d3d_buffer = @import("buffer.zig");
 
 const dc = d3d.c;
 const Device = d3d_device.Device;
@@ -30,12 +31,22 @@ pub fn resourceBarrier(b: sync.Barrier, resource: *dc.ID3D12Resource) dc.D3D12_R
     return out;
 }
 
-/// Up to `capacity` barriers gathered for one command, emitted as one `ResourceBarrier`.
+/// Up to `capacity` barriers gathered for one command, emitted as one `ResourceBarrier`. A buffer's is known only in the command
+/// list it is emitted into, so its use is kept until then.
 pub fn Barriers(comptime capacity: usize) type {
     return struct {
         const Self = @This();
         items: [capacity]dc.D3D12_RESOURCE_BARRIER = undefined,
         len: u32 = 0,
+        buffers: [capacity]BufferUse = undefined,
+        buffer_len: u32 = 0,
+
+        /// Keeps the use `usage` of `buf` for the command list the batch is emitted into (the tracker's change is Vulkan's: D3D12
+        /// returns a buffer to `COMMON` after every list).
+        pub fn addBuffer(self: *Self, usage: state.Usage, _: ?state.BufferChange, buf: *const d3d_buffer.Buffer) void {
+            self.buffers[self.buffer_len] = .{ .buffer = buf, .usage = usage };
+            self.buffer_len += 1;
+        }
 
         /// Adds nothing: the buffers of a scope are a draw's or a dispatch's (B5 to B7), and there are none yet.
         pub fn addScope(_: *Self, _: *const BufferScope) void {}
@@ -49,13 +60,42 @@ pub fn Barriers(comptime capacity: usize) type {
     };
 }
 
+/// A buffer and how a command uses it.
+pub const BufferUse = struct { buffer: *const d3d_buffer.Buffer, usage: state.Usage };
+
 /// The buffers of one scope: a draw's or a dispatch's, which bind them (B5 to B7), so none yet.
 pub const BufferScope = struct {};
 
-/// Emits the barriers of `b` (a `Barriers`) as one `ResourceBarrier`, if there are any.
+/// Emits the barriers of `b` (a `Barriers`) as one `ResourceBarrier`, if there are any: its buffers' in `cmd`, then its textures'.
 pub fn emitBarriers(_: *Device, cmd: Commands, b: anytype) void {
+    for (b.buffers[0..b.buffer_len]) |u| {
+        const step = u.buffer.step(cmd.epoch, u.usage) orelse continue;
+        b.items[b.len] = resourceBarrier(step, u.buffer.resource);
+        b.len += 1;
+    }
+    b.buffer_len = 0;
     if (b.len == 0) return;
     d3d.invoke(cmd.list, "ResourceBarrier", .{ b.len, &b.items });
+}
+
+/// Copies `size` bytes from `src` at `src_offset` to `dst` at `dst_offset`.
+pub fn copyBuffer(_: *Device, cmd: Commands, src: *const hal.Buffer, src_offset: u64, dst: *const hal.Buffer, dst_offset: u64, size: u64) void {
+    d3d.invoke(cmd.list, "CopyBufferRegion", .{ dst.d3d12.resource, dst_offset, src.d3d12.resource, src_offset, size });
+}
+
+/// Zero-fills `[offset, offset + size)` of `b` by copies from the device's zeroed upload buffer. A copy needs `COPY_DEST`, which
+/// this takes itself (the core asks no barrier for a zero-fill).
+pub fn clearBuffer(dev: *Device, cmd: Commands, b: *const d3d_buffer.Buffer, offset: u64, size: u64) void {
+    if (b.step(cmd.epoch, .copy_dst)) |step| {
+        const barrier = resourceBarrier(step, b.resource);
+        d3d.invoke(cmd.list, "ResourceBarrier", .{ @as(dc.UINT, 1), &barrier });
+    }
+    var done: u64 = 0;
+    while (done < size) {
+        const n = @min(size - done, d3d_device.zero_bytes);
+        d3d.invoke(cmd.list, "CopyBufferRegion", .{ b.resource, offset + done, dev.zeros, @as(u64, 0), n });
+        done += n;
+    }
 }
 
 /// The state a scope that uses a texture as `usages` puts it in.

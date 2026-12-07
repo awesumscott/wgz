@@ -27,7 +27,7 @@ const map_read: u64 = c.WGPUBufferUsage_MapRead;
 /// Caller has called `Device.notePendingUseLocked(dst)`.
 pub fn copyFromStaging(dev: *Device, cmd: hal.Commands, staging: *const hal.Buffer, dst: *Buffer, src_offset: u64, dst_offset: u64, size: u64) void {
     var batch: hal.Barriers(1) = .init(&dev.hal);
-    batch.addBuffer(dst.tracker.use(.copy_dst), &dst.hal.?);
+    batch.addBuffer(.copy_dst, dst.tracker.use(.copy_dst), &dst.hal.?);
     dev.hal.emitBarriers(cmd, &batch);
     dev.hal.copyBuffer(cmd, staging, src_offset, &dst.hal.?, dst_offset, size);
     if (dst.usage & map_read != 0) dev.pending.host_barrier = true;
@@ -187,7 +187,7 @@ const PassUse = struct {
             self.seen[self.count] = .{ .buffer = buffer, .usage = usage };
             self.count += 1;
         }
-        self.buffers.add(buffer.tracker.use(usage), &buffer.hal.?);
+        self.buffers.add(usage, buffer.tracker.use(usage), &buffer.hal.?);
         buffer.last_use_serial = self.serial;
     }
 
@@ -399,7 +399,7 @@ fn beginTimestamps(dev: *Device, cmd: hal.Commands, ts: ?encoder.TimestampWrites
 /// copy waiting for them; the ones it did not write are zero-filled, since a copy that waits for a query nobody writes never ends.
 fn resolveQueries(dev: *Device, cmd: hal.Commands, r: encoder.QueryResolve, serial: u64) void {
     var batch: hal.Barriers(1) = .init(&dev.hal);
-    batch.addBuffer(r.dst.tracker.use(.copy_dst), &r.dst.hal.?);
+    batch.addBuffer(.copy_dst, r.dst.tracker.use(.copy_dst), &r.dst.hal.?);
     dev.hal.emitBarriers(cmd, &batch);
     const bytes = query_mod.result_bytes;
     var at: usize = 0;
@@ -450,7 +450,7 @@ fn dispatchCompute(dev: *Device, cmd: hal.Commands, st: *ComputeState, count: [3
     for (l.groups, 0..) |_, i| for (st.groups[i].?.bound) |b| switch (b.res) {
         .buffer => |x| {
             const usage = x.compute orelse continue;
-            buffers.add(x.buffer.tracker.use(usage), &x.buffer.hal.?);
+            buffers.add(usage, x.buffer.tracker.use(usage), &x.buffer.hal.?);
             x.buffer.last_use_serial = serial;
         },
         .texture => |x| textures.bind(dev, cmd, x, .compute),
@@ -523,8 +523,8 @@ pub fn record(dev: *Device, cmd: hal.Commands, cbs: []const *encoder.CommandBuff
         for (cb.commands, 0..) |*command, at| switch (command.*) {
             .copy_buffer => |copy| {
                 var batch: hal.Barriers(2) = .init(&dev.hal);
-                batch.addBuffer(copy.src.tracker.use(.copy_src), &copy.src.hal.?);
-                batch.addBuffer(copy.dst.tracker.use(.copy_dst), &copy.dst.hal.?);
+                batch.addBuffer(.copy_src, copy.src.tracker.use(.copy_src), &copy.src.hal.?);
+                batch.addBuffer(.copy_dst, copy.dst.tracker.use(.copy_dst), &copy.dst.hal.?);
                 dev.hal.emitBarriers(cmd, &batch);
                 dev.hal.copyBuffer(cmd, &copy.src.hal.?, copy.src_offset, &copy.dst.hal.?, copy.dst_offset, copy.size);
                 copy.src.last_use_serial = serial;
@@ -534,7 +534,7 @@ pub fn record(dev: *Device, cmd: hal.Commands, cbs: []const *encoder.CommandBuff
             .copy_buffer_to_texture => |copy| {
                 prepareWrite(dev, cmd, copy.texture, copy.region, copy.extent);
                 var batch: hal.Barriers(2) = .init(&dev.hal);
-                batch.addBuffer(copy.buffer.tracker.use(.copy_src), &copy.buffer.hal.?);
+                batch.addBuffer(.copy_src, copy.buffer.tracker.use(.copy_src), &copy.buffer.hal.?);
                 const native = textureScope(dev, &batch, copy.texture, copy_dst_only);
                 dev.hal.emitBarriers(cmd, &batch);
                 dev.hal.copyBufferToTexture(cmd, &copy.buffer.hal.?, copy.texture, native, .{ .region = copy.region, .extent = copy.extent, .offset = copy.offset, .row_texels = copy.row_texels, .image_rows = copy.image_rows });
@@ -544,7 +544,7 @@ pub fn record(dev: *Device, cmd: hal.Commands, cbs: []const *encoder.CommandBuff
             .copy_texture_to_buffer => |copy| {
                 ensureInit(dev, cmd, copy.texture, texture_mod.copyRange(copy.texture.info, copy.region, copy.extent));
                 var batch: hal.Barriers(2) = .init(&dev.hal);
-                batch.addBuffer(copy.buffer.tracker.use(.copy_dst), &copy.buffer.hal.?);
+                batch.addBuffer(.copy_dst, copy.buffer.tracker.use(.copy_dst), &copy.buffer.hal.?);
                 const native = textureScope(dev, &batch, copy.texture, copy_src_only);
                 dev.hal.emitBarriers(cmd, &batch);
                 dev.hal.copyTextureToBuffer(cmd, copy.texture, native, &copy.buffer.hal.?, .{ .region = copy.region, .extent = copy.extent, .offset = copy.offset, .row_texels = copy.row_texels, .image_rows = copy.image_rows });

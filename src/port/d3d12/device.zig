@@ -1,10 +1,11 @@
 //! D3D12's half of the device and its queue (`docs/design/d3d12-backend.md`, "Core and backends"): `ID3D12Device` at feature level
 //! 11_0, its direct queue, the fence whose value is the last serial the GPU finished, a second fence for waiting the queue idle,
-//! the command allocators and lists, recycled, and the debug layer's messages. The core keeps the serials, the submissions,
+//! the command allocators and lists, recycled, the memory sub-allocator over `ID3D12Heap`s, buffers, and the debug layer's
+//! messages. The core keeps the serials, the submissions,
 //! retirement, the hang timeout and every lock: each call here is made under the locks the core documents, and only the fence
 //! waits, which run with no core lock, guard bookkeeping of their own.
 //!
-//! The objects of the later slices are not made yet (B3 to B7): each is `noreturn` here, so the core cannot hold one and `hal`
+//! The objects of the later slices are not made yet (B4 to B7): each is `noreturn` here, so the core cannot hold one and `hal`
 //! leaves the calls about one out of this backend, and a creation the core can ask for answers `error.Unknown`. A backend call
 //! that a made object can lead to but whose slice has not landed is not declared here, and `hal` leaves it out too (`hal.builds`).
 const std = @import("std");
@@ -19,15 +20,17 @@ const d3d_instance = @import("instance.zig");
 const d3d_texture = @import("texture.zig");
 const d3d_surface = @import("surface.zig");
 const d3d_commands = @import("commands.zig");
+const d3d_buffer = @import("buffer.zig");
 const surface = @import("../surface.zig");
+const alloc = @import("../alloc.zig");
 const c = @import("c");
 
 const Allocator = std.mem.Allocator;
 const dc = d3d.c;
 
-/// Objects not made yet: buffers and memory (B3), samplers, layouts and bind groups (B5), shader modules and pipelines (B6, B7),
-/// query sets (B7). Textures are a swapchain's back buffers until B4, and views their render-target views.
-pub const Buffer = noreturn;
+/// Objects not made yet: samplers, layouts and bind groups (B5), shader modules and pipelines (B6, B7), query sets (B7).
+/// Textures are a swapchain's back buffers until B4, and views their render-target views.
+pub const Buffer = d3d_buffer.Buffer;
 pub const Texture = d3d_texture.Texture;
 pub const TextureView = d3d_texture.TextureView;
 pub const Sampler = noreturn;
@@ -51,7 +54,16 @@ pub const CommandList = struct {
     list: *dc.ID3D12GraphicsCommandList,
     /// Whether the list is recording (it is made so, and `Reset` makes it so again).
     open: bool = true,
+    /// Set anew each time the list starts recording, which is the start of what the buffers' states are kept for
+    /// (`d3d12/buffer.zig`): the list is executed alone, and D3D12 returns the buffers to `COMMON` after it.
+    epoch: u64 = 0,
 };
+
+/// The size of the device's zeroed upload buffer, which zero-fills take their bytes from.
+pub const zero_bytes: u64 = 1 << 20;
+
+/// The heap size the sub-allocator sizes its blocks by (`alloc.block_size` each, since this is at least eight of them).
+const heap_size: u64 = 1 << 34;
 
 /// A command list: recording, or handed to the queue.
 pub const Commands = *CommandList;
@@ -100,6 +112,12 @@ pub const Device = struct {
     info_queue: ?*dc.ID3D12InfoQueue = null,
     /// Render-target views: a swapchain's back buffers' and every view's.
     rtvs: d3d_texture.RtvHeap,
+    /// A committed upload buffer of `zero_bytes` zeros.
+    zeros: *dc.ID3D12Resource,
+    /// The sub-allocator, from `initMemory` on.
+    memory: alloc.Allocator = undefined,
+    /// The epoch the next command list to start recording takes.
+    next_epoch: u64 = 1,
     /// Every command list made, and the ones free for reuse (its capacity is kept at `lists.len`).
     lists: std.ArrayList(*CommandList) = .empty,
     free: std.ArrayList(*CommandList) = .empty,
@@ -128,12 +146,28 @@ pub const Device = struct {
         errdefer d3d.release(idle_fence);
         var rtvs = try d3d_texture.RtvHeap.init(gpa, device);
         errdefer rtvs.deinit();
+        const zeros = try makeZeros(device);
+        errdefer d3d.release(zeros);
         var info_queue: ?*dc.ID3D12InfoQueue = null;
         if (instance.debug) {
             var q: ?*anyopaque = null;
             if (d3d.invoke(device, "QueryInterface", .{ &d3d.iid.ID3D12InfoQueue, &q }) >= 0) info_queue = @ptrCast(@alignCast(q.?));
         }
-        return .{ .adapter = adapter, .entry = instance.entry, .gpa = gpa, .device = device, .queue = queue, .fence = fence, .idle_fence = idle_fence, .info_queue = info_queue, .rtvs = rtvs };
+        return .{ .adapter = adapter, .entry = instance.entry, .gpa = gpa, .device = device, .queue = queue, .fence = fence, .idle_fence = idle_fence, .info_queue = info_queue, .rtvs = rtvs, .zeros = zeros };
+    }
+
+    /// The zeroed upload buffer: committed, mapped once to be zeroed (an upload heap's memory is the CPU's to fill).
+    fn makeZeros(device: *dc.ID3D12Device) d3d.Error!*dc.ID3D12Resource {
+        const props: dc.D3D12_HEAP_PROPERTIES = .{ .Type = dc.D3D12_HEAP_TYPE_UPLOAD };
+        const desc = d3d_buffer.description(zero_bytes, 0);
+        const zeros = try create(dc.ID3D12Resource, device, "CreateCommittedResource", .{ &props, @as(dc.D3D12_HEAP_FLAGS, dc.D3D12_HEAP_FLAG_NONE), &desc, d3d_buffer.MemoryType.upload.initialState(), null }, &d3d.iid.ID3D12Resource);
+        errdefer d3d.release(zeros);
+        const none: dc.D3D12_RANGE = .{};
+        var p: ?*anyopaque = null;
+        try d3d.call(zeros, "Map", .{ @as(dc.UINT, 0), &none, &p });
+        @memset(@as([*]u8, @ptrCast(p.?))[0..zero_bytes], 0);
+        d3d.invoke(zeros, "Unmap", .{ @as(dc.UINT, 0), null });
+        return zeros;
     }
 
     /// Calls the creating method `name` of `parent` with `args` followed by `riid` and the out pointer, and returns the object.
@@ -143,13 +177,34 @@ pub const Device = struct {
         return @ptrCast(@alignCast(raw.?));
     }
 
-    /// Nothing until buffers and textures are made (B3), whose heaps it will start.
-    pub fn initMemory(_: *Device) Allocator.Error!void {}
+    /// Starts the sub-allocator, whose blocks are `ID3D12Heap`s; the device is where it stays.
+    pub fn initMemory(self: *Device) Allocator.Error!void {
+        const sizes: [3]u64 = @splat(heap_size);
+        self.memory = try .init(self.gpa, .{ .ctx = self, .allocate = allocateHeap, .free = freeHeap }, &sizes);
+    }
+
+    /// A heap of `size` bytes of memory type `memory_type` (`d3d12/buffer.zig`'s heap types) for resources of `category`.
+    fn allocateHeap(ctx: *anyopaque, memory_type: u32, size: u64, _: u64, category: alloc.Category) hal.Error!alloc.Memory {
+        const self: *Device = @ptrCast(@alignCast(ctx));
+        const desc: dc.D3D12_HEAP_DESC = .{
+            .SizeInBytes = std.mem.alignForward(u64, size, d3d_buffer.placement),
+            .Properties = .{ .Type = @as(d3d_buffer.MemoryType, @fromBackingInt(@intCast(memory_type))).heapType() },
+            .Alignment = d3d_buffer.placement,
+            .Flags = @as(d3d_buffer.Category, @fromBackingInt(@intCast(category))).heapFlags(),
+        };
+        const heap = try create(dc.ID3D12Heap, self.device, "CreateHeap", .{&desc}, &d3d.iid.ID3D12Heap);
+        return .{ .handle = @intFromPtr(heap) };
+    }
+
+    fn freeHeap(_: *anyopaque, memory: alloc.Memory) void {
+        d3d.release(@as(*dc.ID3D12Heap, @ptrFromInt(memory.handle)));
+    }
 
     /// Releases what `open` made.
     pub fn closeUnstarted(self: *Device) void {
         self.drainMessages();
         if (self.info_queue) |q| d3d.release(q);
+        d3d.release(self.zeros);
         self.rtvs.deinit();
         d3d.release(self.idle_fence);
         d3d.release(self.fence);
@@ -168,6 +223,7 @@ pub const Device = struct {
         }
         self.lists.deinit(self.gpa);
         self.free.deinit(self.gpa);
+        self.memory.deinit();
         self.closeUnstarted();
     }
 
@@ -191,15 +247,57 @@ pub const Device = struct {
 
     // ------------------------------------------------------------ objects of later slices
 
-    /// Not before B3.
-    pub fn createBuffer(_: *Device, _: u64, _: u64, _: hal.MemoryClass) hal.Error!Buffer {
-        return unbuilt();
+    /// A buffer of `size` bytes for the WebGPU `usage`, placed in a heap of `class`'s type; an upload or readback buffer is mapped
+    /// for its life. A failure leaves nothing behind.
+    pub fn createBuffer(self: *Device, size: u64, usage: u64, class: hal.MemoryClass) hal.Error!Buffer {
+        const kind = d3d_buffer.MemoryType.of(class);
+        const bytes = d3d_buffer.width(size);
+        const track = self.gpa.create(Buffer.Track) catch return error.OutOfHostMemory;
+        errdefer self.gpa.destroy(track);
+        track.* = .{};
+        const a = try self.memory.alloc(.{
+            .size = std.mem.alignForward(u64, bytes, d3d_buffer.placement),
+            .alignment = d3d_buffer.placement,
+            .memory_type = @backingInt(kind),
+            .category = @backingInt(d3d_buffer.Category.buffer),
+        });
+        errdefer self.memory.free(a);
+        const desc = d3d_buffer.description(bytes, usage);
+        const heap: *dc.ID3D12Heap = @ptrFromInt(a.memory);
+        const resource = try create(dc.ID3D12Resource, self.device, "CreatePlacedResource", .{ heap, a.offset, &desc, kind.initialState(), null }, &d3d.iid.ID3D12Resource);
+        errdefer d3d.release(resource);
+        var mapped: ?[*]u8 = null;
+        if (kind != .default) {
+            // The CPU reads none of an upload buffer, and all of a readback one.
+            const none: dc.D3D12_RANGE = .{};
+            var p: ?*anyopaque = null;
+            try d3d.call(resource, "Map", .{ @as(dc.UINT, 0), if (kind == .upload) &none else null, &p });
+            mapped = @ptrCast(p.?);
+        }
+        return .{ .resource = resource, .allocation = a, .bytes = mapped, .kind = kind, .track = track };
     }
 
-    /// Not before B3.
-    pub fn createStagingBuffer(_: *Device, _: u64) hal.Error!Buffer {
-        return unbuilt();
+    /// A staging buffer of `size` bytes in an upload heap.
+    pub fn createStagingBuffer(self: *Device, size: u64) hal.Error!Buffer {
+        return self.createBuffer(size, c.WGPUBufferUsage_CopySrc, .upload);
     }
+
+    /// Releases a buffer and frees its memory; the GPU no longer uses it.
+    pub fn destroyBuffer(self: *Device, b: Buffer) void {
+        if (b.bytes != null) {
+            const none: dc.D3D12_RANGE = .{};
+            // What the CPU wrote of an upload buffer is all of it; it wrote none of a readback one.
+            d3d.invoke(b.resource, "Unmap", .{ @as(dc.UINT, 0), if (b.kind == .readback) &none else null });
+        }
+        d3d.release(b.resource);
+        self.memory.free(b.allocation);
+        self.gpa.destroy(b.track);
+    }
+
+    /// `d3d12/commands.zig`.
+    pub const copyBuffer = d3d_commands.copyBuffer;
+    /// `d3d12/commands.zig`.
+    pub const clearBuffer = d3d_commands.clearBuffer;
 
     /// Not before B4.
     pub fn createTexture(_: *Device, _: texture.Info, _: format.Resolved) hal.Error!Texture {
@@ -251,6 +349,7 @@ pub const Device = struct {
             try d3d.call(l.allocator, "Reset", .{});
             try d3d.call(l.list, "Reset", .{ l.allocator, null });
             l.open = true;
+            l.epoch = self.takeEpoch();
             return l;
         }
         // Room first, so that a list once made is always tracked and its slot in `free` is there.
@@ -261,9 +360,14 @@ pub const Device = struct {
         const allocator = try create(dc.ID3D12CommandAllocator, self.device, "CreateCommandAllocator", .{dc.D3D12_COMMAND_LIST_TYPE_DIRECT}, &d3d.iid.ID3D12CommandAllocator);
         errdefer d3d.release(allocator);
         const list = try create(dc.ID3D12GraphicsCommandList, self.device, "CreateCommandList", .{ @as(dc.UINT, 0), dc.D3D12_COMMAND_LIST_TYPE_DIRECT, allocator, null }, &d3d.iid.ID3D12GraphicsCommandList);
-        l.* = .{ .allocator = allocator, .list = list };
+        l.* = .{ .allocator = allocator, .list = list, .epoch = self.takeEpoch() };
         self.lists.appendAssumeCapacity(l);
         return l;
+    }
+
+    fn takeEpoch(self: *Device) u64 {
+        defer self.next_epoch += 1;
+        return self.next_epoch;
     }
 
     /// Takes back a list whose submission completed, or that was never submitted (closed here, so a reset can reopen it).
@@ -281,18 +385,20 @@ pub const Device = struct {
     /// No waits to forget.
     pub fn clearWaits(_: *Device) void {}
 
-    /// Closes `cmds` and executes them, then signals `serial` on the fence. On a loss it first waits for the earlier work to
+    /// Closes `cmds` and executes them, one `ExecuteCommandLists` each (so each list starts with every buffer in `COMMON`, as
+    /// `d3d12/buffer.zig` keeps them), then signals `serial` on the fence. On a loss it first waits for the earlier work to
     /// finish, as the core asks of every backend. `signal` is a semaphore, which D3D12 does not make.
     pub fn submit(self: *Device, cmds: []const Commands, serial: u64, signal: ?Semaphore) hal.Error!void {
         _ = signal;
-        var lists: [2]*dc.ID3D12CommandList = undefined;
-        for (cmds, lists[0..cmds.len]) |cmd, *l| {
+        for (cmds) |cmd| {
             try d3d.call(cmd.list, "Close", .{});
             cmd.open = false;
-            l.* = @ptrCast(cmd.list);
         }
         defer self.drainMessages();
-        d3d.call(self.queue, "ExecuteCommandLists", .{ @as(dc.UINT, @intCast(cmds.len)), @as([*c]const [*c]dc.ID3D12CommandList, @ptrCast(&lists)) }) catch |e| return self.lostAfter(e, serial);
+        for (cmds) |cmd| {
+            const one = [1][*c]dc.ID3D12CommandList{@ptrCast(cmd.list)};
+            d3d.call(self.queue, "ExecuteCommandLists", .{ @as(dc.UINT, 1), &one }) catch |e| return self.lostAfter(e, serial);
+        }
         d3d.call(self.queue, "Signal", .{ self.fence, serial }) catch |e| return self.lostAfter(e, serial);
     }
 
