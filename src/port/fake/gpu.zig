@@ -142,7 +142,7 @@ pub fn bad(broken: bool, where: std.builtin.SourceLocation) bool {
 /// The kinds of object a command names by handle. A handle carries the generation its slot had when the object was made, and
 /// destroying the object bumps the slot's generation (`gens`), so a recorded command that names an object that is gone, whose slot
 /// something else may have taken, is caught when it executes (`stale`).
-pub const Kind = enum { buffer, image, view, set, pipeline, sampler, query_pool };
+pub const Kind = enum { buffer, image, view, set, pipeline, sampler, query_pool, render_pass, framebuffer };
 
 /// The current generation of every slot of each kind, kept across a destroy and cleared by `reset`.
 var gens: [std.enums.values(Kind).len][256]u32 = @splat(@splat(0));

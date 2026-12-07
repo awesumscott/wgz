@@ -476,7 +476,9 @@ test "a texture a dispatch stores into is sampled by the next one after a barrie
     const log = gpu.log.dispatch_log[1];
     try t.expect(log.barrier);
     try t.expect(log.src_access & vc.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT != 0);
-    try t.expectEqual(@as(u64, vc.VK_ACCESS_2_SHADER_SAMPLED_READ_BIT), log.dst_access);
+    // (the Vulkan 1.1 path's shader read is any shader read)
+    const storage_read: u64 = if (rig.device.hal.vulkan.takes(.sync1)) vc.VK_ACCESS_2_SHADER_STORAGE_READ_BIT else 0;
+    try t.expectEqual(@as(u64, vc.VK_ACCESS_2_SHADER_SAMPLED_READ_BIT) | storage_read, log.dst_access);
     try t.expectEqual(@as(u64, vc.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT), log.dst_stage);
 
     port.wgpuBindGroupRelease(store_group);

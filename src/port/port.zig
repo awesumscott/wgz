@@ -99,6 +99,7 @@ test {
     _ = @import("vulkan/pipeline.zig");
     _ = @import("vulkan/surface.zig");
     _ = @import("vulkan/commands.zig");
+    _ = @import("vulkan/render_pass.zig");
     if (@import("hal.zig").has_d3d12) {
         _ = @import("d3d12/instance.zig");
         _ = @import("d3d12/adapter.zig");
@@ -158,6 +159,7 @@ test {
     _ = @import("query.zig");
     _ = @import("query_tests.zig");
     _ = @import("trace_tests.zig");
+    _ = @import("vulkan/render_pass_tests.zig");
     _ = ext;
     _ = @import("compute_tests.zig");
     _ = @import("render_tests.zig");

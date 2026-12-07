@@ -178,6 +178,8 @@ pub fn expectNothingLive() !void {
     try t.expectEqual(@as(i32, 0), fake.seen.live_pipelines);
     try t.expectEqual(@as(i32, 0), fake.seen.live_samplers);
     try t.expectEqual(@as(i32, 0), fake.seen.live_query_pools);
+    try t.expectEqual(@as(i32, 0), fake.seen.live_render_passes);
+    try t.expectEqual(@as(i32, 0), fake.seen.live_framebuffers);
     if (gpu.log.violations != 0) std.debug.print("the fake driver counted {d} violations, the last at line {d} of a fake (vulkan/fake_vk.zig or fake/gpu.zig)\n", .{ gpu.log.violations, gpu.log.last_violation_line });
     try t.expectEqual(@as(u32, 0), gpu.log.violations);
 }

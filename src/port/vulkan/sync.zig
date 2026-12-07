@@ -2,7 +2,7 @@
 //! stage, access and layout of each `state.zig` usage, and the `VkMemoryBarrier2` and `VkImageMemoryBarrier2` a `Change` needs.
 //! Pure. A buffer waits for its last write (and, before a write, the reads since); a texture's layout is a function of its scope's
 //! usages, and a move to another layout waits like a write. A first use of a buffer, a read of a never-written one and a read
-//! already made visible emit nothing.
+//! already made visible emit nothing. The Vulkan 1.1 path encodes the same barriers in the first synchronization API (`toSync1`).
 const std = @import("std");
 const vk = @import("../vk.zig");
 const state = @import("../state.zig");
@@ -250,6 +250,151 @@ pub fn Batch(comptime capacity: usize) type {
             return self.len == 0 and self.image_len == 0;
         }
     };
+}
+
+// ---------------------------------------------------------------- the first synchronization API
+
+/// Each `synchronization2` stage the functions above give, and its Vulkan 1.0 stage (`VkPipelineStageFlags`), for the 1.1 path's
+/// `vkCmdPipelineBarrier` (`docs/design/android.md`, G4). The index and vertex attribute inputs are one stage there.
+const stage_table = [_]struct { u64, vc.VkPipelineStageFlags }{
+    .{ vc.VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, vc.VK_PIPELINE_STAGE_TRANSFER_BIT },
+    .{ vc.VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT, vc.VK_PIPELINE_STAGE_VERTEX_INPUT_BIT },
+    .{ vc.VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT, vc.VK_PIPELINE_STAGE_VERTEX_INPUT_BIT },
+    .{ vc.VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, vc.VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT },
+    .{ vc.VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT, vc.VK_PIPELINE_STAGE_VERTEX_SHADER_BIT },
+    .{ vc.VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, vc.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT },
+    .{ vc.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, vc.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT },
+    .{ vc.VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT, vc.VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT },
+    .{ vc.VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT, vc.VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT },
+    .{ vc.VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, vc.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT },
+    .{ vc.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, vc.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT },
+    .{ vc.VK_PIPELINE_STAGE_2_HOST_BIT, vc.VK_PIPELINE_STAGE_HOST_BIT },
+};
+
+/// Each `synchronization2` access the functions above give, and its Vulkan 1.0 access (`VkAccessFlags`): sampled and storage
+/// reads are shader reads there, storage writes shader writes.
+const access_table = [_]struct { u64, vc.VkAccessFlags }{
+    .{ vc.VK_ACCESS_2_TRANSFER_READ_BIT, vc.VK_ACCESS_TRANSFER_READ_BIT },
+    .{ vc.VK_ACCESS_2_TRANSFER_WRITE_BIT, vc.VK_ACCESS_TRANSFER_WRITE_BIT },
+    .{ vc.VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT, vc.VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT },
+    .{ vc.VK_ACCESS_2_INDEX_READ_BIT, vc.VK_ACCESS_INDEX_READ_BIT },
+    .{ vc.VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT, vc.VK_ACCESS_INDIRECT_COMMAND_READ_BIT },
+    .{ vc.VK_ACCESS_2_UNIFORM_READ_BIT, vc.VK_ACCESS_UNIFORM_READ_BIT },
+    .{ vc.VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, vc.VK_ACCESS_SHADER_READ_BIT },
+    .{ vc.VK_ACCESS_2_SHADER_STORAGE_READ_BIT, vc.VK_ACCESS_SHADER_READ_BIT },
+    .{ vc.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, vc.VK_ACCESS_SHADER_WRITE_BIT },
+    .{ vc.VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT, vc.VK_ACCESS_COLOR_ATTACHMENT_READ_BIT },
+    .{ vc.VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, vc.VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT },
+    .{ vc.VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT, vc.VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT },
+    .{ vc.VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, vc.VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT },
+    .{ vc.VK_ACCESS_2_HOST_READ_BIT, vc.VK_ACCESS_HOST_READ_BIT },
+    .{ vc.VK_ACCESS_2_MEMORY_READ_BIT, vc.VK_ACCESS_MEMORY_READ_BIT },
+    .{ vc.VK_ACCESS_2_MEMORY_WRITE_BIT, vc.VK_ACCESS_MEMORY_WRITE_BIT },
+};
+
+fn translate(comptime T: type, table: anytype, mask: u64) T {
+    var out: T = 0;
+    for (table) |e| {
+        if (mask & e[0] != 0) out |= e[1];
+    }
+    return out;
+}
+
+/// The Vulkan 1.0 stages of the `synchronization2` stages `mask`.
+pub fn stages1(mask: u64) vc.VkPipelineStageFlags {
+    return translate(vc.VkPipelineStageFlags, stage_table, mask);
+}
+
+/// The Vulkan 1.0 accesses of the `synchronization2` accesses `mask`.
+pub fn accesses1(mask: u64) vc.VkAccessFlags {
+    return translate(vc.VkAccessFlags, access_table, mask);
+}
+
+/// A batch as one `vkCmdPipelineBarrier` takes it: the barriers with their accesses, and one pair of stage masks for all of them,
+/// each the union of theirs (a dependency at least as wide as each barrier's). An empty first scope is `TOP_OF_PIPE` and an empty
+/// second `BOTTOM_OF_PIPE`, which wait for and hold back nothing.
+pub fn Sync1(comptime capacity: usize) type {
+    return struct {
+        memory: [capacity]vc.VkMemoryBarrier = undefined,
+        images: [capacity]vc.VkImageMemoryBarrier = undefined,
+        src_stage: vc.VkPipelineStageFlags = 0,
+        dst_stage: vc.VkPipelineStageFlags = 0,
+    };
+}
+
+/// The Vulkan 1.0 form of `batch` (a `Batch(capacity)`), whose `len` and `image_len` barriers it has.
+pub fn toSync1(comptime capacity: usize, batch: *const Batch(capacity)) Sync1(capacity) {
+    var out: Sync1(capacity) = .{};
+    var src: u64 = 0;
+    var dst: u64 = 0;
+    for (batch.items[0..batch.len], out.memory[0..batch.len]) |b, *o| {
+        o.* = .{ .sType = vc.VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = accesses1(b.srcAccessMask), .dstAccessMask = accesses1(b.dstAccessMask) };
+        src |= b.srcStageMask;
+        dst |= b.dstStageMask;
+    }
+    for (batch.images[0..batch.image_len], out.images[0..batch.image_len]) |b, *o| {
+        o.* = .{
+            .sType = vc.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = accesses1(b.srcAccessMask),
+            .dstAccessMask = accesses1(b.dstAccessMask),
+            .oldLayout = b.oldLayout,
+            .newLayout = b.newLayout,
+            .srcQueueFamilyIndex = b.srcQueueFamilyIndex,
+            .dstQueueFamilyIndex = b.dstQueueFamilyIndex,
+            .image = b.image,
+            .subresourceRange = b.subresourceRange,
+        };
+        src |= b.srcStageMask;
+        dst |= b.dstStageMask;
+    }
+    out.src_stage = if (src == 0) vc.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT else stages1(src);
+    out.dst_stage = if (dst == 0) vc.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT else stages1(dst);
+    return out;
+}
+
+test "every stage and access the usage tables give has a Vulkan 1.0 one, and they keep their meaning" {
+    var stages: u64 = vc.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | vc.VK_PIPELINE_STAGE_2_HOST_BIT;
+    var accesses: u64 = vc.VK_ACCESS_2_MEMORY_WRITE_BIT | vc.VK_ACCESS_2_HOST_READ_BIT | vc.VK_ACCESS_2_MEMORY_READ_BIT;
+    for (std.enums.values(Usage)) |u| {
+        stages |= bufferAccess(u).stage;
+        accesses |= bufferAccess(u).access;
+    }
+    for (std.enums.values(TextureUsage)) |u| {
+        stages |= textureAccess(u).stage;
+        accesses |= textureAccess(u).access;
+    }
+    // Each bit maps to something, so no barrier loses a stage or access.
+    var bit: u64 = 1;
+    while (bit != 0) : (bit <<= 1) {
+        if (stages & bit != 0) try t.expect(stages1(bit) != 0);
+        if (accesses & bit != 0) try t.expect(accesses1(bit) != 0);
+    }
+    try t.expectEqual(@as(vc.VkPipelineStageFlags, vc.VK_PIPELINE_STAGE_VERTEX_INPUT_BIT), stages1(vc.VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT | vc.VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT));
+    try t.expectEqual(@as(vc.VkAccessFlags, vc.VK_ACCESS_SHADER_READ_BIT | vc.VK_ACCESS_SHADER_WRITE_BIT), accesses1(textureAccess(.storage_write_compute).access));
+    try t.expectEqual(@as(vc.VkAccessFlags, vc.VK_ACCESS_SHADER_READ_BIT), accesses1(textureAccess(.sampled_fragment).access));
+    try t.expectEqual(@as(vc.VkPipelineStageFlags, 0), stages1(0));
+}
+
+test "a batch in the first synchronization API: its barriers' accesses, one stage mask pair that covers them all, and empty scopes at the pipe's ends" {
+    var b: Batch(4) = .{};
+    b.add(bufferBarrier(.{ .before = .{ .write = .copy_dst }, .after = .vertex }));
+    b.addImage(.{ .barrier = .{ .src_stage = 0, .src_access = 0, .dst_stage = textureAccess(.sampled_fragment).stage, .dst_access = textureAccess(.sampled_fragment).access }, .old_layout = vc.VK_IMAGE_LAYOUT_UNDEFINED, .new_layout = vc.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL }, @ptrFromInt(0x40), vc.VK_IMAGE_ASPECT_COLOR_BIT);
+    const s = toSync1(4, &b);
+    try t.expectEqual(@as(vc.VkPipelineStageFlags, vc.VK_PIPELINE_STAGE_TRANSFER_BIT), s.src_stage);
+    try t.expectEqual(@as(vc.VkPipelineStageFlags, vc.VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | vc.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT), s.dst_stage);
+    try t.expectEqual(@as(vc.VkAccessFlags, vc.VK_ACCESS_TRANSFER_WRITE_BIT), s.memory[0].srcAccessMask);
+    try t.expectEqual(@as(vc.VkAccessFlags, vc.VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT), s.memory[0].dstAccessMask);
+    try t.expectEqual(@as(vc.VkAccessFlags, vc.VK_ACCESS_SHADER_READ_BIT), s.images[0].dstAccessMask);
+    try t.expectEqual(@as(vc.VkImageLayout, vc.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL), s.images[0].newLayout);
+    try t.expectEqual(b.images[0].subresourceRange, s.images[0].subresourceRange);
+    try t.expectEqual(@as(vc.VkStructureType, vc.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER), s.images[0].sType);
+
+    // A first use waits for nothing; a move to the presentation layout holds nothing back.
+    var first: Batch(1) = .{};
+    first.addImage(.{ .barrier = .{ .src_stage = 0, .src_access = 0, .dst_stage = 0, .dst_access = 0 }, .old_layout = vc.VK_IMAGE_LAYOUT_UNDEFINED, .new_layout = vc.VK_IMAGE_LAYOUT_PRESENT_SRC_KHR }, @ptrFromInt(0x40), vc.VK_IMAGE_ASPECT_COLOR_BIT);
+    const f = toSync1(1, &first);
+    try t.expectEqual(@as(vc.VkPipelineStageFlags, vc.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT), f.src_stage);
+    try t.expectEqual(@as(vc.VkPipelineStageFlags, vc.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT), f.dst_stage);
 }
 
 // ---------------------------------------------------------------- tests

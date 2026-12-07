@@ -234,7 +234,7 @@ pub const Fallback = struct {
 };
 
 /// What of the Vulkan 1.1 path is built.
-pub const fallback_built: Fallback = .{ .fences = true };
+pub const fallback_built: Fallback = .{ .render_passes = true, .fences = true, .sync1 = true };
 
 /// Whether `d` takes the Vulkan 1.1 path: it is below 1.3.
 pub fn takesFallback(d: *const Description) bool {

@@ -64,6 +64,9 @@ pub const Config = struct {
     /// What `vkCreateWin32SurfaceKHR`, `vkCreateAndroidSurfaceKHR`, `vkCreateXcbSurfaceKHR` and `vkCreateSwapchainKHR` answer.
     create_surface: vc.VkResult = vc.VK_SUCCESS,
     create_swapchain: vc.VkResult = vc.VK_SUCCESS,
+    /// What `vkCreateRenderPass` and `vkCreateFramebuffer` answer.
+    create_render_pass: vc.VkResult = vc.VK_SUCCESS,
+    create_framebuffer: vc.VkResult = vc.VK_SUCCESS,
     /// What `vkAcquireNextImageKHR` and `vkQueuePresentKHR` answer, for as long as it is not `SUCCESS`: an error code fails the call;
     /// `SUBOPTIMAL_KHR` lets the call work and then says so. Tests change it between frames.
     acquire_result: vc.VkResult = vc.VK_SUCCESS,
@@ -336,6 +339,18 @@ pub const Seen = struct {
     last_copy_queries: u32 = 0,
     /// The last label's text.
     last_label: [32]u8 = @splat(0),
+    /// Render pass and framebuffer objects (the 1.1 path's): live now and made, and the passes begun each way.
+    live_render_passes: i32 = 0,
+    render_pass_creates: u32 = 0,
+    live_framebuffers: i32 = 0,
+    framebuffer_creates: u32 = 0,
+    render_pass_begins: u32 = 0,
+    rendering_begins: u32 = 0,
+    /// Draws recorded (the draws executed are `gpu.log`'s).
+    draw_calls: u32 = 0,
+    /// Calls of `vkCmdPipelineBarrier2`, `vkCmdWriteTimestamp2` and `vkQueueSubmit2`, and of `vkCmdPipelineBarrier`.
+    sync2_calls: u32 = 0,
+    sync1_barriers: u32 = 0,
     /// Calls that count for `Config.fail_at`, and whether one was failed.
     counted_calls: u32 = 0,
     failed_a_call: bool = false,
@@ -476,6 +491,8 @@ pub fn reset(c: Config) void {
     desc_pools = @splat(.{});
     sets = @splat(.{});
     pipelines = @splat(.{});
+    render_passes = @splat(.{});
+    framebuffers = @splat(.{});
     samplers = @splat(.{});
     query_pools = @splat(.{});
     ts_clock = 0;
@@ -673,6 +690,7 @@ fn batch(signal: u64, waits: []const SemWait, bufs: []const vc.VkCommandBuffer, 
                 }
                 if (br.depth) |a| markViewInflight(a.view, signal);
                 if (br.stencil) |a| markViewInflight(a.view, signal);
+                if (br.framebuffer) |f| framebuffers[f].inflight = signal;
             },
             .reset_queries => |q| query_pools[q.pool].inflight = signal,
             .write_timestamp => |q| query_pools[q.pool].inflight = signal,
@@ -1189,29 +1207,38 @@ const impl = struct {
 
     pub fn vkCmdPipelineBarrier2(cmd: vc.VkCommandBuffer, info: [*c]const vc.VkDependencyInfo) callconv(.c) void {
         needs(device_version, 3, @src());
-        const slot = &cmds[cmdIndex(cmd)];
-        if (slot.state != .recording) gpu.violate(@src());
-        var op: Op = .{ .barrier = .{ .count = info.*.memoryBarrierCount, .first = .{ .sType = vc.VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 } } };
-        if (info.*.memoryBarrierCount != 0) {
-            op.barrier.first = info.*.pMemoryBarriers[0];
-            if (info.*.memoryBarrierCount > op.barrier.mems.len) @panic("fake: too many memory barriers in one call");
-            for (info.*.pMemoryBarriers[0..info.*.memoryBarrierCount], op.barrier.mems[0..info.*.memoryBarrierCount]) |mb, *out| out.* = .{ .src_stage = mb.srcStageMask, .src_access = mb.srcAccessMask, .dst_stage = mb.dstStageMask, .dst_access = mb.dstAccessMask };
+        seen.sync2_calls += 1;
+        recordBarrier(cmd, info);
+    }
+
+    /// The 1.1 path's barrier: recorded as the `vkCmdPipelineBarrier2` of the same barriers, each with the call's stage masks,
+    /// widened to the kernel's (`widenStages`), so one rule set judges both.
+    pub fn vkCmdPipelineBarrier(cmd: vc.VkCommandBuffer, src_stage: vc.VkPipelineStageFlags, dst_stage: vc.VkPipelineStageFlags, _: vc.VkDependencyFlags, memory_count: u32, memory: [*c]const vc.VkMemoryBarrier, buffer_count: u32, buffers: [*c]const vc.VkBufferMemoryBarrier, image_count: u32, images: [*c]const vc.VkImageMemoryBarrier) callconv(.c) void {
+        // Without synchronization2 neither scope may be empty.
+        _ = gpu.bad(src_stage == 0 or dst_stage == 0, @src());
+        seen.sync1_barriers += 1;
+        const src = widenStages(src_stage, true);
+        const dst = widenStages(dst_stage, false);
+        var mems: [8]vc.VkMemoryBarrier2 = undefined;
+        if (memory_count > mems.len) @panic("fake: too many memory barriers in one call");
+        for (mems[0..memory_count], 0..) |*o, i| o.* = .{ .sType = vc.VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, .srcStageMask = src, .srcAccessMask = widenAccesses(memory[i].srcAccessMask), .dstStageMask = dst, .dstAccessMask = widenAccesses(memory[i].dstAccessMask) };
+        var bufs: [8]vc.VkBufferMemoryBarrier2 = undefined;
+        if (buffer_count > bufs.len) @panic("fake: too many buffer barriers in one call");
+        for (bufs[0..buffer_count], 0..) |*o, i| {
+            const b = buffers[i];
+            o.* = .{ .sType = vc.VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2, .srcStageMask = src, .srcAccessMask = widenAccesses(b.srcAccessMask), .dstStageMask = dst, .dstAccessMask = widenAccesses(b.dstAccessMask), .buffer = b.buffer, .offset = b.offset, .size = b.size };
         }
-        if (info.*.bufferMemoryBarrierCount != 0) {
-            for (info.*.pBufferMemoryBarriers[0..info.*.bufferMemoryBarrierCount]) |bb| {
-                if (op.barrier.buf_count == op.barrier.bufs.len) @panic("fake: too many buffer barriers in one call");
-                op.barrier.bufs[op.barrier.buf_count] = .{ .buf = slot.buf(bb.buffer), .offset = bb.offset, .size = bb.size, .scope = .{ .src_stage = bb.srcStageMask, .src_access = bb.srcAccessMask, .dst_stage = bb.dstStageMask, .dst_access = bb.dstAccessMask } };
-                op.barrier.buf_count += 1;
-            }
+        var ims: [8]vc.VkImageMemoryBarrier2 = undefined;
+        if (image_count > ims.len) @panic("fake: too many image barriers in one call");
+        for (ims[0..image_count], 0..) |*o, i| {
+            const b = images[i];
+            o.* = .{ .sType = vc.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, .srcStageMask = src, .srcAccessMask = widenAccesses(b.srcAccessMask), .dstStageMask = dst, .dstAccessMask = widenAccesses(b.dstAccessMask), .oldLayout = b.oldLayout, .newLayout = b.newLayout, .image = b.image, .subresourceRange = b.subresourceRange };
         }
-        if (info.*.imageMemoryBarrierCount != 0) {
-            for (info.*.pImageMemoryBarriers[0..info.*.imageMemoryBarrierCount]) |ib| {
-                if (op.barrier.image_count == op.barrier.images.len) @panic("fake: too many image barriers in one call");
-                op.barrier.images[op.barrier.image_count] = .{ .img = slot.img(ib.image), .old = ib.oldLayout, .new = ib.newLayout, .aspect = ib.subresourceRange.aspectMask, .src_stage = ib.srcStageMask, .dst_stage = ib.dstStageMask, .src_access = ib.srcAccessMask, .dst_access = ib.dstAccessMask, .whole = ib.subresourceRange.levelCount == vc.VK_REMAINING_MIP_LEVELS and ib.subresourceRange.layerCount == vc.VK_REMAINING_ARRAY_LAYERS and ib.subresourceRange.baseMipLevel == 0 and ib.subresourceRange.baseArrayLayer == 0, .base_mip = ib.subresourceRange.baseMipLevel, .levels = ib.subresourceRange.levelCount, .base_layer = ib.subresourceRange.baseArrayLayer, .layers = ib.subresourceRange.layerCount };
-                op.barrier.image_count += 1;
-            }
-        }
-        slot.ops.append(std.heap.page_allocator, op) catch @panic("fake: out of memory");
+        recordBarrier(cmd, &.{ .sType = vc.VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = memory_count, .pMemoryBarriers = &mems, .bufferMemoryBarrierCount = buffer_count, .pBufferMemoryBarriers = &bufs, .imageMemoryBarrierCount = image_count, .pImageMemoryBarriers = &ims });
+    }
+
+    pub fn vkCmdWriteTimestamp(cmd: vc.VkCommandBuffer, stage: vc.VkPipelineStageFlagBits, pool: vc.VkQueryPool, query: u32) callconv(.c) void {
+        writeTimestamp(cmd, widenStages(stage, false), pool, query);
     }
 
     pub fn vkGetPhysicalDeviceFormatProperties(physical: vc.VkPhysicalDevice, f: vc.VkFormat, out: [*c]vc.VkFormatProperties) callconv(.c) void {
@@ -1369,6 +1396,7 @@ const impl = struct {
         const slot = &cmds[cmdIndex(cmd)];
         if (slot.state != .recording or slot.rendering) gpu.violate(@src());
         slot.rendering = true;
+        seen.rendering_begins += 1;
         var op: Op = .{ .begin_rendering = .{ .count = @intCast(info.*.colorAttachmentCount), .width = info.*.renderArea.extent.width, .height = info.*.renderArea.extent.height } };
         if (info.*.layerCount != 1 or info.*.colorAttachmentCount > op.begin_rendering.att.len) gpu.violate(@src());
         const n = @min(info.*.colorAttachmentCount, op.begin_rendering.att.len);
@@ -1410,14 +1438,159 @@ const impl = struct {
 
     pub fn vkCmdEndRendering(cmd: vc.VkCommandBuffer) callconv(.c) void {
         needs(device_version, 3, @src());
+        endPass(cmd);
+    }
+
+    pub fn vkCreateRenderPass(_: vc.VkDevice, info: [*c]const vc.VkRenderPassCreateInfo, _: [*c]const vc.VkAllocationCallbacks, out: [*c]vc.VkRenderPass) callconv(.c) vc.VkResult {
+        if (failNow()) return config.fail_result;
+        if (config.create_render_pass != vc.VK_SUCCESS) return config.create_render_pass;
+        const i = freeSlot(&render_passes) orelse return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
+        const ci = info.*;
+        // One subpass and no dependencies: the port's barriers come before a pass, and each attachment keeps one layout through it.
+        if (gpu.bad(ci.subpassCount != 1 or ci.dependencyCount != 0 or ci.attachmentCount > max_rp_attachments, @src())) return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
+        var rp: FakeRenderPass = .{ .used = true, .count = ci.attachmentCount };
+        for (ci.pAttachments[0..ci.attachmentCount], rp.attachments[0..ci.attachmentCount]) |a, *o| {
+            o.* = a;
+            if (a.storeOp == vc.VK_ATTACHMENT_STORE_OP_NONE or a.stencilStoreOp == vc.VK_ATTACHMENT_STORE_OP_NONE) needs(device_version, 3, @src());
+            _ = gpu.bad(a.initialLayout != a.finalLayout, @src());
+            // A read-only layout is loaded, and stored (which writes nothing there) or, from Vulkan 1.3, not stored.
+            if (a.initialLayout == vc.VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) {
+                const aspects = formatAspects(a.format);
+                const kept = [_]struct { u32, vc.VkAttachmentLoadOp, vc.VkAttachmentStoreOp }{ .{ vc.VK_IMAGE_ASPECT_DEPTH_BIT, a.loadOp, a.storeOp }, .{ vc.VK_IMAGE_ASPECT_STENCIL_BIT, a.stencilLoadOp, a.stencilStoreOp } };
+                for (kept) |k| if (aspects & k[0] != 0) {
+                    _ = gpu.bad(k[1] != vc.VK_ATTACHMENT_LOAD_OP_LOAD or k[2] == vc.VK_ATTACHMENT_STORE_OP_DONT_CARE, @src());
+                };
+            }
+        }
+        const sub = ci.pSubpasses[0];
+        // Every reference names an attachment in the layout it has throughout; the colors and the depth attachment share a sample
+        // count; a resolve target is single-sampled, of its multisampled color's format.
+        if (gpu.bad(sub.colorAttachmentCount > 8 or sub.inputAttachmentCount != 0 or sub.preserveAttachmentCount != 0 or sub.pipelineBindPoint != vc.VK_PIPELINE_BIND_POINT_GRAPHICS, @src())) return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
+        rp.color_count = sub.colorAttachmentCount;
+        var samples: ?vc.VkSampleCountFlagBits = null;
+        const color_refs: []const vc.VkAttachmentReference = if (sub.colorAttachmentCount == 0) &.{} else sub.pColorAttachments[0..sub.colorAttachmentCount];
+        for (color_refs, 0..) |ref, k| {
+            if (gpu.bad(!rpRef(&rp, ref), @src())) return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
+            rp.colors[k] = ref;
+            const s = rp.attachments[ref.attachment].samples;
+            _ = gpu.bad(samples != null and samples.? != s, @src());
+            samples = s;
+        }
+        if (sub.pDepthStencilAttachment != null) {
+            const ref = sub.pDepthStencilAttachment.*;
+            if (gpu.bad(!rpRef(&rp, ref) or formatAspects(rp.attachments[ref.attachment].format) & vc.VK_IMAGE_ASPECT_COLOR_BIT != 0, @src())) return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
+            rp.depth = ref;
+            _ = gpu.bad(samples != null and samples.? != rp.attachments[ref.attachment].samples, @src());
+        }
+        if (sub.pResolveAttachments != null) for (sub.pResolveAttachments[0..sub.colorAttachmentCount], 0..) |ref, k| {
+            if (ref.attachment == vc.VK_ATTACHMENT_UNUSED) continue;
+            if (gpu.bad(!rpRef(&rp, ref), @src())) return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
+            const target = rp.attachments[ref.attachment];
+            const src = rp.attachments[rp.colors[k].attachment];
+            _ = gpu.bad(target.samples != vc.VK_SAMPLE_COUNT_1_BIT or src.samples == vc.VK_SAMPLE_COUNT_1_BIT or target.format != src.format, @src());
+            rp.resolves[k] = ref;
+        };
+        render_passes[i] = rp;
+        out.* = mkHandle(vc.VkRenderPass, .render_pass, render_pass_tag, i);
+        seen.live_render_passes += 1;
+        seen.render_pass_creates += 1;
+        return vc.VK_SUCCESS;
+    }
+
+    pub fn vkDestroyRenderPass(_: vc.VkDevice, pass: vc.VkRenderPass, _: [*c]const vc.VkAllocationCallbacks) callconv(.c) void {
+        const i = slotOf(pass, render_pass_tag);
+        std.debug.assert(render_passes[i].used);
+        render_passes[i] = .{};
+        gpu.retire(.render_pass, i);
+        seen.live_render_passes -= 1;
+    }
+
+    pub fn vkCreateFramebuffer(_: vc.VkDevice, info: [*c]const vc.VkFramebufferCreateInfo, _: [*c]const vc.VkAllocationCallbacks, out: [*c]vc.VkFramebuffer) callconv(.c) vc.VkResult {
+        if (failNow()) return config.fail_result;
+        if (config.create_framebuffer != vc.VK_SUCCESS) return config.create_framebuffer;
+        const i = freeSlot(&framebuffers) orelse return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
+        const ci = info.*;
+        const rp = &render_passes[slotOf(ci.renderPass, render_pass_tag)];
+        if (gpu.bad(!rp.used or ci.attachmentCount != rp.count or ci.layers != 1 or ci.width == 0 or ci.height == 0, @src())) return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
+        var fb: FakeFramebuffer = .{ .used = true, .count = ci.attachmentCount, .width = ci.width, .height = ci.height };
+        // Each view is live, one subresource at least the framebuffer's size, of its attachment's format and sample count.
+        for (ci.pAttachments[0..ci.attachmentCount], rp.attachments[0..rp.count], 0..) |h, a, k| {
+            fb.views[k] = h;
+            fb.formats[k] = a.format;
+            fb.samples[k] = a.samples;
+            const v = views[viewIndex(h)];
+            const im = gpu.imgs[v.image];
+            _ = gpu.bad(!v.used or v.format != a.format or im.samples != a.samples or v.mips != 1 or v.layers != 1 or gpu.mipDim(im.width, v.base_mip) < ci.width or gpu.mipDim(im.height, v.base_mip) < ci.height, @src());
+        }
+        framebuffers[i] = fb;
+        out.* = mkHandle(vc.VkFramebuffer, .framebuffer, framebuffer_tag, i);
+        seen.live_framebuffers += 1;
+        seen.framebuffer_creates += 1;
+        return vc.VK_SUCCESS;
+    }
+
+    pub fn vkDestroyFramebuffer(_: vc.VkDevice, framebuffer: vc.VkFramebuffer, _: [*c]const vc.VkAllocationCallbacks) callconv(.c) void {
+        const i = slotOf(framebuffer, framebuffer_tag);
+        std.debug.assert(framebuffers[i].used);
+        if (gpu.busy(framebuffers[i].inflight)) gpu.violate(@src());
+        framebuffers[i] = .{};
+        gpu.retire(.framebuffer, i);
+        seen.live_framebuffers -= 1;
+    }
+
+    /// Records the same `begin_rendering` op `vkCmdBeginRendering` does: each attachment with the view the framebuffer binds there,
+    /// its subpass layout and ops, and its clear value; the depth and stencil aspects of the depth-stencil attachment as the two
+    /// attachments dynamic rendering names, each with its own aspect's clear value.
+    pub fn vkCmdBeginRenderPass(cmd: vc.VkCommandBuffer, begin: [*c]const vc.VkRenderPassBeginInfo, contents: vc.VkSubpassContents) callconv(.c) void {
         const slot = &cmds[cmdIndex(cmd)];
-        if (slot.state != .recording or !slot.rendering) gpu.violate(@src());
-        slot.rendering = false;
-        slot.ops.append(std.heap.page_allocator, .end_rendering) catch @panic("fake: out of memory");
+        if (slot.state != .recording or slot.rendering) gpu.violate(@src());
+        slot.rendering = true;
+        seen.render_pass_begins += 1;
+        const b = begin.*;
+        const rp = render_passes[slot.ref(.render_pass, render_pass_tag, b.renderPass)];
+        const fbi = slot.ref(.framebuffer, framebuffer_tag, b.framebuffer);
+        const fb = framebuffers[fbi];
+        // The framebuffer is compatible with the pass and the render area is all of it.
+        const area = b.renderArea;
+        var broken = !rp.used or !fb.used or contents != vc.VK_SUBPASS_CONTENTS_INLINE or fb.count != rp.count or area.offset.x != 0 or area.offset.y != 0 or area.extent.width != fb.width or area.extent.height != fb.height;
+        if (!broken) for (rp.attachments[0..rp.count], 0..) |a, k| {
+            broken = broken or a.format != fb.formats[k] or a.samples != fb.samples[k];
+        };
+        if (gpu.bad(broken, @src())) return;
+        const zero: vc.VkClearValue = .{ .color = .{ .uint32 = .{ 0, 0, 0, 0 } } };
+        const clears: []const vc.VkClearValue = if (b.clearValueCount == 0) &.{} else b.pClearValues[0..b.clearValueCount];
+        var op: Op = .{ .begin_rendering = .{ .count = @intCast(rp.color_count), .width = area.extent.width, .height = area.extent.height, .framebuffer = fbi } };
+        for (rp.colors[0..rp.color_count], op.begin_rendering.att[0..rp.color_count], 0..) |ref, *o, k| {
+            const a = rp.attachments[ref.attachment];
+            _ = gpu.bad(a.loadOp == vc.VK_ATTACHMENT_LOAD_OP_CLEAR and ref.attachment >= clears.len, @src());
+            const clear = if (ref.attachment < clears.len) clears[ref.attachment] else zero;
+            o.* = .{ .view = slot.view(fb.views[ref.attachment]), .layout = ref.layout, .load = a.loadOp, .store = a.storeOp, .color = clear.color };
+            if (rp.resolves[k]) |r| {
+                o.resolve = slot.view(fb.views[r.attachment]);
+                o.resolve_mode = vc.VK_RESOLVE_MODE_AVERAGE_BIT;
+                o.resolve_layout = r.layout;
+            }
+        }
+        if (rp.depth) |ref| {
+            const a = rp.attachments[ref.attachment];
+            const clear = if (ref.attachment < clears.len) clears[ref.attachment].depthStencil else zero.depthStencil;
+            const aspects = formatAspects(a.format);
+            const v = slot.view(fb.views[ref.attachment]);
+            const no_color: vc.VkClearColorValue = .{ .uint32 = .{ 0, 0, 0, 0 } };
+            if (aspects & vc.VK_IMAGE_ASPECT_DEPTH_BIT != 0) op.begin_rendering.depth = .{ .view = v, .layout = ref.layout, .load = a.loadOp, .store = a.storeOp, .color = no_color, .ds = .{ .depth = clear.depth, .stencil = 0 } };
+            if (aspects & vc.VK_IMAGE_ASPECT_STENCIL_BIT != 0) op.begin_rendering.stencil = .{ .view = v, .layout = ref.layout, .load = a.stencilLoadOp, .store = a.stencilStoreOp, .color = no_color, .ds = .{ .depth = 0, .stencil = clear.stencil } };
+            _ = gpu.bad((a.loadOp == vc.VK_ATTACHMENT_LOAD_OP_CLEAR or a.stencilLoadOp == vc.VK_ATTACHMENT_LOAD_OP_CLEAR) and ref.attachment >= clears.len, @src());
+        }
+        slot.ops.append(std.heap.page_allocator, op) catch @panic("fake: out of memory");
+    }
+
+    pub fn vkCmdEndRenderPass(cmd: vc.VkCommandBuffer) callconv(.c) void {
+        endPass(cmd);
     }
 
     pub fn vkQueueSubmit2(_: vc.VkQueue, count: u32, submits: [*c]const vc.VkSubmitInfo2, _: vc.VkFence) callconv(.c) vc.VkResult {
         needs(device_version, 3, @src());
+        seen.sync2_calls += 1;
         if (failNow()) return config.fail_result;
         for (submits[0..count]) |sub| {
             const signal = sub.pSignalSemaphoreInfos[0].value;
@@ -1770,7 +1943,7 @@ const impl = struct {
         const info = infos[0];
         const i = freeSlot(&pipelines) orelse return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
         const li = (@intFromPtr(info.layout) - pipe_layout_tag) / 8;
-        _ = gpu.bad(!pipe_layouts[li].used or info.renderPass != null, @src());
+        _ = gpu.bad(!pipe_layouts[li].used, @src());
         var g: GraphicsRecord = .{ .stage_count = info.stageCount };
 
         // Stages: a vertex shader, then maybe a fragment shader, each from a live module with an entry point.
@@ -1790,7 +1963,7 @@ const impl = struct {
         }
         g.fragment = info.stageCount == 2;
 
-        // The formats the pass will have, from the dynamic rendering info.
+        // The formats the pass will have, from the dynamic rendering info or, with neither, the render pass's one subpass.
         var rendering: ?*const vc.VkPipelineRenderingCreateInfo = null;
         var node: ?*const vc.VkBaseInStructure = @ptrCast(@alignCast(info.pNext));
         while (node) |n| : (node = n.pNext) {
@@ -1798,6 +1971,20 @@ const impl = struct {
                 needs(device_version, 3, @src());
                 rendering = @ptrCast(@alignCast(n));
             }
+        }
+        var from_pass: vc.VkPipelineRenderingCreateInfo = undefined;
+        var pass_formats: [8]vc.VkFormat = undefined;
+        if (info.renderPass != null) {
+            const rp = &render_passes[slotOf(info.renderPass, render_pass_tag)];
+            if (gpu.bad(rendering != null or !rp.used or info.subpass != 0, @src())) return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
+            for (rp.colors[0..rp.color_count], pass_formats[0..rp.color_count]) |ref, *f| f.* = rp.attachments[ref.attachment].format;
+            from_pass = .{ .sType = vc.VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .colorAttachmentCount = rp.color_count, .pColorAttachmentFormats = &pass_formats };
+            if (rp.depth) |ref| {
+                const f = rp.attachments[ref.attachment].format;
+                if (formatAspects(f) & vc.VK_IMAGE_ASPECT_DEPTH_BIT != 0) from_pass.depthAttachmentFormat = f;
+                if (formatAspects(f) & vc.VK_IMAGE_ASPECT_STENCIL_BIT != 0) from_pass.stencilAttachmentFormat = f;
+            }
+            rendering = &from_pass;
         }
         if (gpu.bad(rendering == null, @src())) return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
         const r = rendering.?;
@@ -1954,12 +2141,14 @@ const impl = struct {
     pub fn vkCmdDraw(cmd: vc.VkCommandBuffer, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32) callconv(.c) void {
         const slot = &cmds[cmdIndex(cmd)];
         if (slot.state != .recording) gpu.violate(@src());
+        seen.draw_calls += 1;
         slot.ops.append(std.heap.page_allocator, .{ .draw = .{ .indexed = false, .count = vertices, .instances = instances, .first = first_vertex, .base_vertex = 0, .first_instance = first_instance } }) catch @panic("fake: out of memory");
     }
 
     pub fn vkCmdDrawIndexed(cmd: vc.VkCommandBuffer, indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32) callconv(.c) void {
         const slot = &cmds[cmdIndex(cmd)];
         if (slot.state != .recording) gpu.violate(@src());
+        seen.draw_calls += 1;
         slot.ops.append(std.heap.page_allocator, .{ .draw = .{ .indexed = true, .count = indices, .instances = instances, .first = first_index, .base_vertex = base_vertex, .first_instance = first_instance } }) catch @panic("fake: out of memory");
     }
 
@@ -1999,10 +2188,8 @@ const impl = struct {
 
     pub fn vkCmdWriteTimestamp2(cmd: vc.VkCommandBuffer, stage: vc.VkPipelineStageFlags2, pool: vc.VkQueryPool, query: u32) callconv(.c) void {
         needs(device_version, 3, @src());
-        const slot = &cmds[cmdIndex(cmd)];
-        const i = slot.queryPool(pool);
-        if (gpu.bad(slot.state != .recording or !query_pools[i].used or query >= query_pools[i].count or @popCount(stage) != 1 or !timestampsSupported(), @src())) return;
-        slot.ops.append(std.heap.page_allocator, .{ .write_timestamp = .{ .pool = i, .query = query, .stage = stage } }) catch @panic("fake: out of memory");
+        seen.sync2_calls += 1;
+        writeTimestamp(cmd, stage, pool, query);
     }
 
     pub fn vkCmdCopyQueryPoolResults(cmd: vc.VkCommandBuffer, pool: vc.VkQueryPool, first: u32, count: u32, dst: vc.VkBuffer, dst_offset: vc.VkDeviceSize, stride: vc.VkDeviceSize, flags: vc.VkQueryResultFlags) callconv(.c) void {
@@ -2481,7 +2668,8 @@ const Op = union(enum) {
     buffer_image: struct { to_image: bool, buf: usize, img: usize, layout: vc.VkImageLayout, region: vc.VkBufferImageCopy },
     image_image: struct { src: usize, dst: usize, src_layout: vc.VkImageLayout, dst_layout: vc.VkImageLayout, region: vc.VkImageCopy },
     clear_image: struct { img: usize, layout: vc.VkImageLayout, range: vc.VkImageSubresourceRange, color: vc.VkClearColorValue, depth_stencil: bool, ds: vc.VkClearDepthStencilValue },
-    begin_rendering: struct { att: [8]Attachment = undefined, count: u8 = 0, width: u32, height: u32, depth: ?Attachment = null, stencil: ?Attachment = null },
+    /// A render pass begun, either way: dynamic rendering, or a render pass object and the framebuffer (slot) it binds.
+    begin_rendering: struct { att: [8]Attachment = undefined, count: u8 = 0, width: u32, height: u32, depth: ?Attachment = null, stencil: ?Attachment = null, framebuffer: ?usize = null },
     end_rendering,
     bind_pipeline: struct { pipeline: usize, point: vc.VkPipelineBindPoint },
     set_viewport: vc.VkViewport,
@@ -2607,6 +2795,110 @@ var pipe_layouts: [64]PipeLayout = @splat(.{});
 var desc_pools: [16]DescPool = @splat(.{});
 var sets: [256]DescSet = @splat(.{});
 var pipelines: [64]FakePipeline = @splat(.{});
+
+const render_pass_tag = 0x110_0000;
+const framebuffer_tag = 0x120_0000;
+/// The most attachments a render pass of the port has: eight colors, a resolve target each, and the depth-stencil attachment.
+const max_rp_attachments = 17;
+
+/// A render pass object: its attachments and the references of its one subpass.
+const FakeRenderPass = struct {
+    used: bool = false,
+    count: u32 = 0,
+    attachments: [max_rp_attachments]vc.VkAttachmentDescription = undefined,
+    color_count: u32 = 0,
+    colors: [8]vc.VkAttachmentReference = undefined,
+    resolves: [8]?vc.VkAttachmentReference = @splat(null),
+    depth: ?vc.VkAttachmentReference = null,
+};
+
+/// A framebuffer: its views, and the format and sample count of each attachment of the pass it was made against (what a pass it
+/// is begun with has to match).
+const FakeFramebuffer = struct {
+    used: bool = false,
+    inflight: u64 = 0,
+    count: u32 = 0,
+    width: u32 = 0,
+    height: u32 = 0,
+    views: [max_rp_attachments]vc.VkImageView = undefined,
+    formats: [max_rp_attachments]vc.VkFormat = undefined,
+    samples: [max_rp_attachments]vc.VkSampleCountFlagBits = undefined,
+};
+
+var render_passes: [64]FakeRenderPass = @splat(.{});
+var framebuffers: [64]FakeFramebuffer = @splat(.{});
+
+/// Records the barriers of `info` (`vkCmdPipelineBarrier2`'s, or `vkCmdPipelineBarrier`'s widened) as one barrier op.
+fn recordBarrier(cmd: vc.VkCommandBuffer, info: [*c]const vc.VkDependencyInfo) void {
+    const slot = &cmds[cmdIndex(cmd)];
+    if (slot.state != .recording) gpu.violate(@src());
+    var op: Op = .{ .barrier = .{ .count = info.*.memoryBarrierCount, .first = .{ .sType = vc.VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 } } };
+    if (info.*.memoryBarrierCount != 0) {
+        op.barrier.first = info.*.pMemoryBarriers[0];
+        if (info.*.memoryBarrierCount > op.barrier.mems.len) @panic("fake: too many memory barriers in one call");
+        for (info.*.pMemoryBarriers[0..info.*.memoryBarrierCount], op.barrier.mems[0..info.*.memoryBarrierCount]) |mb, *out| out.* = .{ .src_stage = mb.srcStageMask, .src_access = mb.srcAccessMask, .dst_stage = mb.dstStageMask, .dst_access = mb.dstAccessMask };
+    }
+    if (info.*.bufferMemoryBarrierCount != 0) {
+        for (info.*.pBufferMemoryBarriers[0..info.*.bufferMemoryBarrierCount]) |bb| {
+            if (op.barrier.buf_count == op.barrier.bufs.len) @panic("fake: too many buffer barriers in one call");
+            op.barrier.bufs[op.barrier.buf_count] = .{ .buf = slot.buf(bb.buffer), .offset = bb.offset, .size = bb.size, .scope = .{ .src_stage = bb.srcStageMask, .src_access = bb.srcAccessMask, .dst_stage = bb.dstStageMask, .dst_access = bb.dstAccessMask } };
+            op.barrier.buf_count += 1;
+        }
+    }
+    if (info.*.imageMemoryBarrierCount != 0) {
+        for (info.*.pImageMemoryBarriers[0..info.*.imageMemoryBarrierCount]) |ib| {
+            if (op.barrier.image_count == op.barrier.images.len) @panic("fake: too many image barriers in one call");
+            op.barrier.images[op.barrier.image_count] = .{ .img = slot.img(ib.image), .old = ib.oldLayout, .new = ib.newLayout, .aspect = ib.subresourceRange.aspectMask, .src_stage = ib.srcStageMask, .dst_stage = ib.dstStageMask, .src_access = ib.srcAccessMask, .dst_access = ib.dstAccessMask, .whole = ib.subresourceRange.levelCount == vc.VK_REMAINING_MIP_LEVELS and ib.subresourceRange.layerCount == vc.VK_REMAINING_ARRAY_LAYERS and ib.subresourceRange.baseMipLevel == 0 and ib.subresourceRange.baseArrayLayer == 0, .base_mip = ib.subresourceRange.baseMipLevel, .levels = ib.subresourceRange.levelCount, .base_layer = ib.subresourceRange.baseArrayLayer, .layers = ib.subresourceRange.layerCount };
+            op.barrier.image_count += 1;
+        }
+    }
+    slot.ops.append(std.heap.page_allocator, op) catch @panic("fake: out of memory");
+}
+
+/// The `synchronization2` stages a Vulkan 1.0 stage mask stands for in a first (`first`) or second scope: the vertex input stage is
+/// the index and vertex attribute inputs, `TOP_OF_PIPE` is no stage in a first scope and every stage in a second, `BOTTOM_OF_PIPE`
+/// the reverse; every other bit means the same in both APIs.
+fn widenStages(mask: vc.VkPipelineStageFlags, first: bool) u64 {
+    const top = vc.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+    const bottom = vc.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+    const vertex_input = vc.VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
+    var m: u64 = mask & ~@as(u32, top | bottom | vertex_input);
+    if (mask & vertex_input != 0) m |= vc.VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT | vc.VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT;
+    if (mask & @as(u32, if (first) bottom else top) != 0) m |= vc.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    return m;
+}
+
+/// The `synchronization2` accesses a Vulkan 1.0 access mask stands for: a shader read is a sampled or storage read, a shader write
+/// a storage write; every other bit means the same in both APIs.
+fn widenAccesses(mask: vc.VkAccessFlags) u64 {
+    const read = vc.VK_ACCESS_SHADER_READ_BIT;
+    const write = vc.VK_ACCESS_SHADER_WRITE_BIT;
+    var m: u64 = mask & ~@as(u32, read | write);
+    if (mask & read != 0) m |= vc.VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | vc.VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+    if (mask & write != 0) m |= vc.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+    return m;
+}
+
+/// Records a timestamp write of `stage` (one `synchronization2` stage) into query `query` of `pool`.
+fn writeTimestamp(cmd: vc.VkCommandBuffer, stage: u64, pool: vc.VkQueryPool, query: u32) void {
+    const slot = &cmds[cmdIndex(cmd)];
+    const i = slot.queryPool(pool);
+    if (gpu.bad(slot.state != .recording or !query_pools[i].used or query >= query_pools[i].count or @popCount(stage) != 1 or !timestampsSupported(), @src())) return;
+    slot.ops.append(std.heap.page_allocator, .{ .write_timestamp = .{ .pool = i, .query = query, .stage = stage } }) catch @panic("fake: out of memory");
+}
+
+/// Whether `ref` names an attachment of `rp` in the layout that attachment has throughout.
+fn rpRef(rp: *const FakeRenderPass, ref: vc.VkAttachmentReference) bool {
+    return ref.attachment < rp.count and rp.attachments[ref.attachment].initialLayout == ref.layout;
+}
+
+/// Ends the render pass `cmd` is in, begun either way.
+fn endPass(cmd: vc.VkCommandBuffer) void {
+    const slot = &cmds[cmdIndex(cmd)];
+    if (slot.state != .recording or !slot.rendering) gpu.violate(@src());
+    slot.rendering = false;
+    slot.ops.append(std.heap.page_allocator, .end_rendering) catch @panic("fake: out of memory");
+}
 const FakeSampler = struct { used: bool = false, inflight: u64 = 0 };
 var samplers: [64]FakeSampler = @splat(.{});
 
@@ -3191,12 +3483,12 @@ fn execDraw(run: *Run, d: @FieldType(Op, "draw")) void {
     for (pass_open[0..pass_count], p.color_formats[0..pass_count]) |a, f| {
         if (gpu.bad(gpu.imgs[views[a.view].image].format != f, @src())) return;
     }
-    // The depth and stencil formats and the sample count are the pass's, and a pass that holds an aspect read-only (its store op
-    // is NONE) is not written to.
+    // The depth and stencil formats and the sample count are the pass's, and a pass that holds an aspect read-only (`readOnly`)
+    // is not written to.
     const pass_depth_format = if (pass_depth) |a| gpu.imgs[views[a.view].image].format else 0;
     const pass_stencil_format = if (pass_stencil) |a| gpu.imgs[views[a.view].image].format else 0;
     if (gpu.bad(p.depth_format != pass_depth_format or p.stencil_format != pass_stencil_format or p.samples != pass_samples, @src())) return;
-    if (gpu.bad((pass_depth != null and pass_depth.?.store == vc.VK_ATTACHMENT_STORE_OP_NONE and p.depth_write) or (pass_stencil != null and pass_stencil.?.store == vc.VK_ATTACHMENT_STORE_OP_NONE and p.stencil_write), @src())) return;
+    if (gpu.bad((pass_depth != null and readOnly(pass_depth.?) and p.depth_write) or (pass_stencil != null and readOnly(pass_stencil.?) and p.stencil_write), @src())) return;
     if (!setsBound(run, pipe_layouts[p.layout], &p, vc.VK_SHADER_STAGE_VERTEX_BIT | vc.VK_SHADER_STAGE_FRAGMENT_BIT)) return;
     const viewport = run.viewport orelse return gpu.violate(@src());
     const scissor = run.scissor orelse return gpu.violate(@src());
@@ -3594,7 +3886,7 @@ fn beginDepthAspect(a: Attachment, aspect: u32, br: anytype) void {
         !layoutIs(im.layout, a.layout) or a.layout != im.layout or v.mips != 1 or v.layers != 1 or gpu.mipDim(im.width, v.base_mip) < br.width or gpu.mipDim(im.height, v.base_mip) < br.height;
     if (gpu.bad(broken, @src())) return;
     notePassSamples(im.samples);
-    const read_only = a.store == vc.VK_ATTACHMENT_STORE_OP_NONE;
+    const read_only = readOnly(a);
     const tests = stg.early_tests | stg.late_tests;
     touch(v.image, v.base_mip, 1, v.base_layer, 1, aspect, .{ .stage = tests, .access = if (read_only) vc.VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT else vc.VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
         (if (a.load == vc.VK_ATTACHMENT_LOAD_OP_LOAD) vc.VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT else 0) });
@@ -3606,6 +3898,12 @@ fn beginDepthAspect(a: Attachment, aspect: u32, br: anytype) void {
         depthTexel(im.format, a.ds.depth, &texel);
     } else texel = .{ @truncate(a.ds.stencil), 0, 0, 0 };
     fillSubresource(v.image, v.base_mip, v.base_layer, aspect, &texel, true);
+}
+
+/// Whether a pass holds the depth or stencil aspect `a` read-only: it does not store it (`NONE`, from Vulkan 1.3), or it has it in
+/// a read-only layout, where a store (all a Vulkan 1.1 render pass has) writes nothing.
+fn readOnly(a: Attachment) bool {
+    return a.store == vc.VK_ATTACHMENT_STORE_OP_NONE or a.layout == vc.VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
 }
 
 /// The attachments of a pass all have the same sample count.
@@ -4127,6 +4425,201 @@ test "the fake counts a render pass the port could never make: attachments, layo
         const violations = try passViolations(case.opts);
         try expectViolated(std.debug.print, case.name, violations);
     }
+}
+
+/// What a render pass object of the tests below is made of, with its framebuffer and begin info; the defaults are a valid one (a
+/// four-sample color attachment resolving into a single-sampled one, and a four-sample combined depth-stencil attachment, on a
+/// Vulkan 1.1 device), and each field breaks one thing.
+const RpOpts = struct {
+    version: u32 = vk.makeVersion(1, 1, 0),
+    subpasses: u32 = 1,
+    dependency: bool = false,
+    color_final: vc.VkImageLayout = vc.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    color_ref: vc.VkImageLayout = vc.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    resolve_samples: u32 = 1,
+    /// The layout of the depth image, its attachment and its reference, and the ops of each aspect.
+    depth_layout: vc.VkImageLayout = vc.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+    depth_load: vc.VkAttachmentLoadOp = vc.VK_ATTACHMENT_LOAD_OP_CLEAR,
+    depth_store: vc.VkAttachmentStoreOp = vc.VK_ATTACHMENT_STORE_OP_STORE,
+    stencil_load: vc.VkAttachmentLoadOp = vc.VK_ATTACHMENT_LOAD_OP_CLEAR,
+    stencil_store: vc.VkAttachmentStoreOp = vc.VK_ATTACHMENT_STORE_OP_STORE,
+    /// The framebuffer: its width, whether it binds the depth view where the resolve target belongs, and how many attachments it
+    /// binds.
+    fb_width: u32 = 4,
+    fb_swapped: bool = false,
+    fb_count: u32 = 3,
+    /// The begin info: the render area's width, and how many clear values it has.
+    area_width: u32 = 4,
+    clear_count: u32 = 3,
+    /// Destroys the resolve target's view between making the framebuffer and beginning the pass.
+    destroy_view: bool = false,
+};
+
+/// Makes and begins a render pass object of `o` through raw calls and returns the violations.
+fn rpViolations(o: RpOpts) !u32 {
+    return rpRun(o, null);
+}
+
+/// `rpViolations`, keeping what the fake GPU logged in `log`.
+fn rpRun(o: RpOpts, log: ?*gpu.Log) !u32 {
+    reset(.{});
+    defer reset(.{});
+    defer if (log) |l| {
+        l.* = gpu.log;
+    };
+    var g = try Gfx.init();
+    const color_usage = vc.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    const rgba = vc.VK_FORMAT_R8G8B8A8_UNORM;
+    const d24s8 = vc.VK_FORMAT_D24_UNORM_S8_UINT;
+    const both = vc.VK_IMAGE_ASPECT_DEPTH_BIT | vc.VK_IMAGE_ASPECT_STENCIL_BIT;
+    const color = try g.image(rgba, 4, color_usage);
+    const resolved = try g.image(rgba, o.resolve_samples, color_usage);
+    const depth = try g.image(d24s8, 4, vc.VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+    const views_made = [_]vc.VkImageView{ try g.view(color, rgba, vc.VK_IMAGE_ASPECT_COLOR_BIT), try g.view(resolved, rgba, vc.VK_IMAGE_ASPECT_COLOR_BIT), try g.view(depth, d24s8, both) };
+    g.transition(color, vc.VK_IMAGE_ASPECT_COLOR_BIT, vc.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    g.transition(resolved, vc.VK_IMAGE_ASPECT_COLOR_BIT, vc.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    g.transition(depth, both, o.depth_layout);
+    // The harness's barriers and submission are Vulkan 1.3's; the device is `o.version`'s for the pass.
+    device_version = o.version;
+
+    const color_layout = vc.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    const dont_load = vc.VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    const dont_store = vc.VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    const atts = [_]vc.VkAttachmentDescription{
+        .{ .format = rgba, .samples = 4, .loadOp = vc.VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = dont_store, .stencilLoadOp = dont_load, .stencilStoreOp = dont_store, .initialLayout = color_layout, .finalLayout = o.color_final },
+        .{ .format = rgba, .samples = o.resolve_samples, .loadOp = dont_load, .storeOp = vc.VK_ATTACHMENT_STORE_OP_STORE, .stencilLoadOp = dont_load, .stencilStoreOp = dont_store, .initialLayout = color_layout, .finalLayout = color_layout },
+        .{ .format = d24s8, .samples = 4, .loadOp = o.depth_load, .storeOp = o.depth_store, .stencilLoadOp = o.stencil_load, .stencilStoreOp = o.stencil_store, .initialLayout = o.depth_layout, .finalLayout = o.depth_layout },
+    };
+    const color_ref: vc.VkAttachmentReference = .{ .attachment = 0, .layout = o.color_ref };
+    const resolve_ref: vc.VkAttachmentReference = .{ .attachment = 1, .layout = color_layout };
+    const depth_ref: vc.VkAttachmentReference = .{ .attachment = 2, .layout = o.depth_layout };
+    const sub: vc.VkSubpassDescription = .{ .pipelineBindPoint = vc.VK_PIPELINE_BIND_POINT_GRAPHICS, .colorAttachmentCount = 1, .pColorAttachments = &color_ref, .pResolveAttachments = &resolve_ref, .pDepthStencilAttachment = &depth_ref };
+    const subs = [2]vc.VkSubpassDescription{ sub, sub };
+    const dependency: vc.VkSubpassDependency = .{ .srcSubpass = vc.VK_SUBPASS_EXTERNAL };
+    var pass: vc.VkRenderPass = null;
+    const pass_info: vc.VkRenderPassCreateInfo = .{
+        .sType = vc.VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+        .attachmentCount = atts.len,
+        .pAttachments = &atts,
+        .subpassCount = o.subpasses,
+        .pSubpasses = &subs,
+        .dependencyCount = @intFromBool(o.dependency),
+        .pDependencies = &dependency,
+    };
+    if (impl.vkCreateRenderPass(null, &pass_info, null, &pass) != vc.VK_SUCCESS) return gpu.log.violations;
+    defer impl.vkDestroyRenderPass(null, pass, null);
+
+    var bound = views_made;
+    if (o.fb_swapped) std.mem.swap(vc.VkImageView, &bound[1], &bound[2]);
+    var framebuffer: vc.VkFramebuffer = null;
+    const fb_info: vc.VkFramebufferCreateInfo = .{ .sType = vc.VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = pass, .attachmentCount = o.fb_count, .pAttachments = &bound, .width = o.fb_width, .height = 4, .layers = 1 };
+    if (impl.vkCreateFramebuffer(null, &fb_info, null, &framebuffer) != vc.VK_SUCCESS) return gpu.log.violations;
+    if (o.destroy_view) impl.vkDestroyImageView(null, views_made[1], null);
+
+    const clears = [3]vc.VkClearValue{ .{ .color = .{ .float32 = .{ 0, 0, 0, 1 } } }, .{ .color = .{ .float32 = .{ 0, 0, 0, 0 } } }, .{ .depthStencil = .{ .depth = 0.5, .stencil = 7 } } };
+    const begin: vc.VkRenderPassBeginInfo = .{
+        .sType = vc.VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+        .renderPass = pass,
+        .framebuffer = framebuffer,
+        .renderArea = .{ .offset = .{ .x = 0, .y = 0 }, .extent = .{ .width = o.area_width, .height = 4 } },
+        .clearValueCount = o.clear_count,
+        .pClearValues = &clears,
+    };
+    impl.vkCmdBeginRenderPass(g.cmd, &begin, vc.VK_SUBPASS_CONTENTS_INLINE);
+    impl.vkCmdEndRenderPass(g.cmd);
+    device_version = vk.required_version;
+    try g.finish();
+    impl.vkDestroyFramebuffer(null, framebuffer, null); // the submission completed
+    return gpu.log.violations;
+}
+
+test "the fake begins a render pass object as the dynamic rendering of the same attachments, each aspect with its own clear value" {
+    try std.testing.expectEqual(@as(u32, 0), try rpViolations(.{}));
+    // A read-only layout is loaded and stored on Vulkan 1.1, and from 1.3 may be not stored.
+    const read_only = vc.VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+    const load = vc.VK_ATTACHMENT_LOAD_OP_LOAD;
+    try std.testing.expectEqual(@as(u32, 0), try rpViolations(.{ .depth_layout = read_only, .depth_load = load, .stencil_load = load }));
+    const none = vc.VK_ATTACHMENT_STORE_OP_NONE;
+    try std.testing.expectEqual(@as(u32, 0), try rpViolations(.{ .version = vk.required_version, .depth_layout = read_only, .depth_load = load, .stencil_load = load, .depth_store = none, .stencil_store = none }));
+
+    // What the pass log and the trace keep of it.
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(std.heap.page_allocator);
+    const saved = gpu.trace;
+    defer gpu.trace = saved;
+    gpu.trace = &out;
+    var log: gpu.Log = undefined;
+    _ = try rpRun(.{}, &log);
+    const rec = log.pass_log[0];
+    try std.testing.expect(rec.depth and rec.stencil);
+    try std.testing.expectEqual(@as(u32, 1), rec.resolves);
+    try std.testing.expectEqual(@as(u32, vc.VK_RESOLVE_MODE_AVERAGE_BIT), rec.resolve_mode);
+    try std.testing.expectEqual(@as(f32, 0.5), rec.depth_clear);
+    try std.testing.expectEqual(@as(u32, 7), rec.stencil_clear);
+    // the depth line carries the depth clear only, the stencil line the stencil clear only, as dynamic rendering's two infos do
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "ds=0.5/0 ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "ds=0/7 ") != null);
+}
+
+test "the fake counts a render pass object, framebuffer or begin the port could never make" {
+    const read_only = vc.VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+    const load = vc.VK_ATTACHMENT_LOAD_OP_LOAD;
+    const Case = struct { name: []const u8, opts: RpOpts };
+    const cases = [_]Case{
+        .{ .name = "two subpasses", .opts = .{ .subpasses = 2 } },
+        .{ .name = "a subpass dependency", .opts = .{ .dependency = true } },
+        .{ .name = "an attachment that changes layout in the pass", .opts = .{ .color_final = vc.VK_IMAGE_LAYOUT_GENERAL } },
+        .{ .name = "a reference in another layout than its attachment", .opts = .{ .color_ref = vc.VK_IMAGE_LAYOUT_GENERAL } },
+        .{ .name = "STORE_OP_NONE on a Vulkan 1.1 device", .opts = .{ .depth_layout = read_only, .depth_load = load, .stencil_load = load, .depth_store = vc.VK_ATTACHMENT_STORE_OP_NONE } },
+        .{ .name = "clearing a read-only layout", .opts = .{ .depth_layout = read_only, .stencil_load = load } },
+        .{ .name = "a read-only layout stored as nothing defined", .opts = .{ .depth_layout = read_only, .depth_load = load, .stencil_load = load, .stencil_store = vc.VK_ATTACHMENT_STORE_OP_DONT_CARE } },
+        .{ .name = "resolving into a multisampled image", .opts = .{ .resolve_samples = 4 } },
+        .{ .name = "a framebuffer of another attachment count", .opts = .{ .fb_count = 2 } },
+        .{ .name = "a framebuffer whose views are not its attachments' formats", .opts = .{ .fb_swapped = true } },
+        .{ .name = "a framebuffer larger than its views", .opts = .{ .fb_width = 8, .area_width = 8 } },
+        .{ .name = "a render area that is not the whole framebuffer", .opts = .{ .area_width = 2 } },
+        .{ .name = "a clear with no clear value", .opts = .{ .clear_count = 0 } },
+        .{ .name = "a view destroyed after its framebuffer was made", .opts = .{ .destroy_view = true } },
+    };
+    for (cases) |case| {
+        const violations = try rpViolations(case.opts);
+        try expectViolated(std.debug.print, case.name, violations);
+    }
+}
+
+test "the fake counts a framebuffer destroyed while its pass runs, and a pipeline given both a render pass and dynamic rendering formats" {
+    reset(.{ .auto_complete = false });
+    defer reset(.{});
+    var g = try Gfx.init();
+    const rgba = vc.VK_FORMAT_R8G8B8A8_UNORM;
+    const im = try g.image(rgba, 1, vc.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+    const v = try g.view(im, rgba, vc.VK_IMAGE_ASPECT_COLOR_BIT);
+    g.transition(im, vc.VK_IMAGE_ASPECT_COLOR_BIT, vc.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    const layout = vc.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    const att: vc.VkAttachmentDescription = .{ .format = rgba, .samples = 1, .loadOp = vc.VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = vc.VK_ATTACHMENT_STORE_OP_STORE, .initialLayout = layout, .finalLayout = layout };
+    const ref: vc.VkAttachmentReference = .{ .attachment = 0, .layout = layout };
+    const sub: vc.VkSubpassDescription = .{ .pipelineBindPoint = vc.VK_PIPELINE_BIND_POINT_GRAPHICS, .colorAttachmentCount = 1, .pColorAttachments = &ref };
+    var pass: vc.VkRenderPass = null;
+    try vk.check(impl.vkCreateRenderPass(null, &.{ .sType = vc.VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = 1, .pAttachments = &att, .subpassCount = 1, .pSubpasses = &sub }, null, &pass));
+    var framebuffer: vc.VkFramebuffer = null;
+    try vk.check(impl.vkCreateFramebuffer(null, &.{ .sType = vc.VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = pass, .attachmentCount = 1, .pAttachments = &v, .width = 4, .height = 4, .layers = 1 }, null, &framebuffer));
+    const begin: vc.VkRenderPassBeginInfo = .{ .sType = vc.VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = pass, .framebuffer = framebuffer, .renderArea = .{ .offset = .{ .x = 0, .y = 0 }, .extent = .{ .width = 4, .height = 4 } } };
+    impl.vkCmdBeginRenderPass(g.cmd, &begin, vc.VK_SUBPASS_CONTENTS_INLINE);
+    impl.vkCmdEndRenderPass(g.cmd);
+    try g.finish();
+    try std.testing.expectEqual(@as(u32, 0), gpu.log.violations);
+    impl.vkDestroyFramebuffer(null, framebuffer, null);
+    try std.testing.expectEqual(@as(u32, 1), gpu.log.violations);
+
+    const formats = [1]vc.VkFormat{rgba};
+    const rendering: vc.VkPipelineRenderingCreateInfo = .{ .sType = vc.VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .colorAttachmentCount = 1, .pColorAttachmentFormats = &formats };
+    var layout_handle: vc.VkPipelineLayout = null;
+    try vk.check(impl.vkCreatePipelineLayout(null, &.{ .sType = vc.VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO }, null, &layout_handle));
+    var pipeline: vc.VkPipeline = null;
+    const info: vc.VkGraphicsPipelineCreateInfo = .{ .sType = vc.VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &rendering, .renderPass = pass, .layout = layout_handle };
+    try std.testing.expectEqual(vc.VK_ERROR_OUT_OF_HOST_MEMORY, impl.vkCreateGraphicsPipelines(null, null, 1, &info, null, &pipeline));
+    try std.testing.expect(gpu.log.violations > 1);
+    impl.vkDestroyRenderPass(null, pass, null);
 }
 
 /// What a pipeline and the pass it draws in are made of; the defaults are a valid pair.
@@ -4977,6 +5470,63 @@ test "a barrier makes a write visible only to the stages and accesses of its sco
     r.barrier(&.{ memBarrier(xfer_w, .{ .stage = stg.compute_shader }), memBarrier(.{ .stage = stg.compute_shader }, xfer_r) }, &.{}, &.{});
     r.copy(a, b, 0, 0, 64);
     try std.testing.expectEqual(@as(u32, 1), try r.submit());
+}
+
+/// `fillThenCopy` with a `vkCmdPipelineBarrier` of `barriers` (the first synchronization API) between the fill and the copy.
+fn fillThenCopy1(src_stage: vc.VkPipelineStageFlags, dst_stage: vc.VkPipelineStageFlags, barriers: []const vc.VkMemoryBarrier) !u32 {
+    reset(.{});
+    defer reset(.{});
+    var r = try HazardRig.init();
+    const a = try r.buffer();
+    const b = try r.buffer();
+    r.fill(a, 0, 256);
+    impl.vkCmdPipelineBarrier(r.cmd, src_stage, dst_stage, 0, @intCast(barriers.len), barriers.ptr, 0, null, 0, null);
+    r.copy(a, b, 0, 0, 64);
+    return r.submit();
+}
+
+test "the hazard model judges a barrier of the first synchronization API as the synchronization2 one it widens to" {
+    const transfer = vc.VK_PIPELINE_STAGE_TRANSFER_BIT;
+    const write: vc.VkMemoryBarrier = .{ .sType = vc.VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = vc.VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = vc.VK_ACCESS_TRANSFER_READ_BIT };
+    const all_memory: vc.VkMemoryBarrier = .{ .sType = vc.VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = vc.VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = vc.VK_ACCESS_MEMORY_READ_BIT };
+    const available: vc.VkMemoryBarrier = .{ .sType = vc.VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = vc.VK_ACCESS_TRANSFER_WRITE_BIT };
+    const visible: vc.VkMemoryBarrier = .{ .sType = vc.VK_STRUCTURE_TYPE_MEMORY_BARRIER, .dstAccessMask = vc.VK_ACCESS_TRANSFER_READ_BIT };
+    const Case = struct { name: []const u8, src: vc.VkPipelineStageFlags, dst: vc.VkPipelineStageFlags, barriers: []const vc.VkMemoryBarrier, sync2: []const vc.VkMemoryBarrier2, hazards: u32 };
+    const cases = [_]Case{
+        .{ .name = "transfer to transfer", .src = transfer, .dst = transfer, .barriers = &.{write}, .sync2 = &.{memBarrier(xfer_w, xfer_r)}, .hazards = 0 },
+        .{ .name = "all commands and all memory", .src = vc.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, .dst = vc.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, .barriers = &.{all_memory}, .sync2 = &.{memBarrier(.{ .stage = all_commands, .access = vc.VK_ACCESS_2_MEMORY_WRITE_BIT }, .{ .stage = all_commands, .access = vc.VK_ACCESS_2_MEMORY_READ_BIT })}, .hazards = 0 },
+        .{ .name = "a first scope of TOP_OF_PIPE, which is no stage", .src = vc.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, .dst = transfer, .barriers = &.{visible}, .sync2 = &.{memBarrier(.{}, xfer_r)}, .hazards = 1 },
+        .{ .name = "a first scope of another stage", .src = vc.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, .dst = transfer, .barriers = &.{write}, .sync2 = &.{memBarrier(.{ .stage = stg.compute_shader, .access = xfer_write }, xfer_r)}, .hazards = 1 },
+        .{ .name = "a second scope of another stage", .src = transfer, .dst = vc.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, .barriers = &.{write}, .sync2 = &.{memBarrier(xfer_w, .{ .stage = stg.fragment_shader, .access = xfer_read })}, .hazards = 1 },
+        .{ .name = "availability and visibility in two barriers of one call, which do not chain", .src = transfer, .dst = transfer, .barriers = &.{ available, visible }, .sync2 = &.{ memBarrier(xfer_w, .{ .stage = stg.all_transfer }), memBarrier(.{ .stage = stg.all_transfer }, xfer_r) }, .hazards = 1 },
+    };
+    for (cases) |case| {
+        try expectViolations(std.debug.print, case.name, case.hazards, try fillThenCopy1(case.src, case.dst, case.barriers));
+        reset(.{});
+        var r = try HazardRig.init();
+        const a = try r.buffer();
+        const b = try r.buffer();
+        r.fill(a, 0, 256);
+        r.barrier(case.sync2, &.{}, &.{});
+        r.copy(a, b, 0, 0, 64);
+        try expectViolations(std.debug.print, case.name, case.hazards, try r.submit());
+        reset(.{});
+    }
+    // Without synchronization2 neither scope may be empty.
+    try std.testing.expect(try fillThenCopy1(0, transfer, &.{}) > 1);
+}
+
+test "the first synchronization API's stages and accesses widen to the ones they stand for" {
+    const top = vc.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+    const bottom = vc.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+    try std.testing.expectEqual(@as(u64, 0), widenStages(top, true));
+    try std.testing.expectEqual(@as(u64, all_commands), widenStages(top, false));
+    try std.testing.expectEqual(@as(u64, all_commands), widenStages(bottom, true));
+    try std.testing.expectEqual(@as(u64, 0), widenStages(bottom, false));
+    try std.testing.expectEqual(@as(u64, stg.index_input | stg.vertex_input | stg.fragment_shader), widenStages(vc.VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | vc.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, false));
+    try std.testing.expectEqual(@as(u64, stg.all_transfer), widenStages(vc.VK_PIPELINE_STAGE_TRANSFER_BIT, true));
+    const shader_rw = vc.VK_ACCESS_SHADER_READ_BIT | vc.VK_ACCESS_SHADER_WRITE_BIT;
+    try std.testing.expectEqual(@as(u64, vc.VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | vc.VK_ACCESS_2_SHADER_STORAGE_READ_BIT | vc.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | vc.VK_ACCESS_2_UNIFORM_READ_BIT), widenAccesses(shader_rw | vc.VK_ACCESS_UNIFORM_READ_BIT));
 }
 
 test "a write made visible to more scopes than the model keeps is visible to the last ones' union" {
