@@ -589,6 +589,14 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
+- [ ] `01M98RZ50` WGSL front end: workgroupBarrier, storageBarrier, textureBarrier and workgroupUniformLoad
+
+  <details><summary>Found in B6: the front end refuses workgroupBarrier() (the IR has a…</summary>
+
+  Found in B6: the front end refuses workgroupBarrier() (the IR has a workgroup_barrier instruction since X2, used only by the zeroing pass). Accept the synchronization built-ins with the uniformity rules (WGSL requires uniform control flow), lower to IR, emit SPIR-V (OpControlBarrier with the right scopes/semantics) and DXIL (dx.op.barrier flags), with cases checked against Tint and naga, spirv-val and DXC's validator, and an exec test of a shared-memory reduction on the port (Vulkan and D3D12).
+
+  </details>
+
 - [?] `01M6SABMM` (seq 13) Metal backend for the port: MSL compiled on device, a Mac-built metallib, or no Apple target?
 
   <details><summary>MSL on the device puts a compiler back in the runtime path; a metallib…</summary>
