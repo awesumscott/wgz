@@ -162,6 +162,8 @@ pub const ChildWindow = struct {
     caret: input.Rect = .{},
     caret_gen: u32 = 0,
     caret_lock: sync.SpinLock = .{},
+    /// Counts `cancelComposition` calls (any thread); the window thread cancels when it sees it move.
+    cancel_gen: std.atomic.Value(u32) = .init(0),
     /// The window has the keyboard focus (window thread).
     has_focus: bool = false,
     /// The input method daemon connection and the keys offered to it (window thread).
@@ -381,11 +383,25 @@ pub const ChildWindow = struct {
         if (self.host) |h| h.wake();
     }
 
+    /// Ends the input method's composition in progress without committing it: the daemon is told to reset it (`Reset`), what
+    /// it then commits or composes for that composition is dropped, and a `preedit` showing is cleared with an empty one (a
+    /// `preedit` queued before stays ahead of it). Text input stays on, the daemon focused and the caret where it was. For a
+    /// consumer whose own focus moves to another field: the text would land in the wrong one. Safe from any thread; calls are
+    /// counted, never merged with `setTextInput`, and the window thread applies them (once, however many) when it next pumps,
+    /// which a `HostWindow` child wakes. Does nothing without `ChildOptions.keyboard`, with text input off, without the focus,
+    /// or without a daemon.
+    pub fn cancelComposition(self: *ChildWindow) void {
+        if (!self.keyboard) return;
+        _ = self.cancel_gen.fetchAdd(1, .acq_rel);
+        if (self.host) |h| h.wake();
+    }
+
     /// What the window wants of the IME now.
     fn imeWant(self: *ChildWindow) ime_mod.Want {
         self.caret_lock.lock();
         defer self.caret_lock.unlock();
-        return .{ .focus = self.text_on.load(.acquire) and self.has_focus, .caret_gen = self.caret_gen, .caret = self.caret };
+        const on = self.text_on.load(.acquire);
+        return .{ .focus = on and self.has_focus, .text_on = on, .cancel_gen = self.cancel_gen.load(.acquire), .caret_gen = self.caret_gen, .caret = self.caret };
     }
 
     /// What the IME hands back: the window thread's side of `ime.Ime`.
@@ -515,7 +531,8 @@ pub const ChildWindow = struct {
     /// Focus left the window (`FocusOut`) or arrived (`FocusIn`). A change a grab causes (a window manager's key grab: `mode` 1 and
     /// 2) releases the keys but is no `focus` event, so dragging the window does not flicker focus. `detail` 0 and 3 are the ones
     /// for this window itself; the others say focus is on a related window. Losing focus tells the IME first, so a composition
-    /// showing is cleared before the key releases and the `focus` event, as on Win32.
+    /// showing is cleared (and, on a preedit window, committed as `text`) before the key releases and the `focus` event, as on
+    /// Win32.
     fn onFocus(self: *ChildWindow, f: anytype) void {
         if (self.xkb == null or (f.detail != 0 and f.detail != 3)) return;
         const grab = f.mode == 1 or f.mode == 2;

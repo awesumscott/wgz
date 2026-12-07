@@ -513,6 +513,13 @@ pub const ChildWindow = struct {
     preedit: bool,
     /// Window thread only: a non-empty `preedit` was delivered and no empty one has followed yet.
     preedit_active: bool = false,
+    /// Window thread only: the last non-empty `preedit` delivered, which focus loss commits.
+    last_preedit: input.Preedit = .{},
+    /// Counts `cancelComposition` calls (any thread); the window thread cancels when it sees it move (`cancel_seen`).
+    cancel_req: std.atomic.Value(u32) = .init(0),
+    cancel_seen: u32 = 0,
+    /// Window thread only: between `WM_SETFOCUS` and `WM_KILLFOCUS`.
+    focused: bool = false,
     /// The IME the window talks to, `Imm.system` by default. A seam for tests (`testing.FakeIme`), which have no IME to
     /// compose with. Window thread only.
     imm: *const Imm = &Imm.system,
@@ -602,6 +609,19 @@ pub const ChildWindow = struct {
         if (PostMessageW(self.hwnd, WM_WGZ_TEXT_INPUT, 0, 0) == 0) self.apply_posted.store(false, .release);
     }
 
+    /// Ends the IME's composition in progress without committing it (`ImmNotifyIME` with `CPS_CANCEL`, which produces no
+    /// result string) and clears a `preedit` showing with an empty one (a `preedit` queued before stays ahead of it). Text
+    /// input stays on, the IME attached and the caret where it was. For a consumer whose own focus moves to another field: the
+    /// text would land in the wrong one. Safe from any thread; calls are counted, never merged with `setTextInput`, and the
+    /// window thread applies them (once, however many) through the posted message `setTextInput` uses. Does nothing without
+    /// `ChildOptions.keyboard`, with text input off, or without the focus.
+    pub fn cancelComposition(self: *ChildWindow) void {
+        if (!self.keyboard) return;
+        _ = self.cancel_req.fetchAdd(1, .acq_rel);
+        if (self.apply_posted.swap(true, .acq_rel)) return;
+        if (PostMessageW(self.hwnd, WM_WGZ_TEXT_INPUT, 0, 0) == 0) self.apply_posted.store(false, .release);
+    }
+
     /// Latest client size and DPI (safe from any thread).
     pub fn metrics(self: *const ChildWindow) input.Metrics {
         return .{
@@ -660,17 +680,27 @@ pub const ChildWindow = struct {
         return p;
     }
 
-    /// Window thread: attach or detach the IME and place its windows at the caret box.
+    /// Window thread: attach or detach the IME (cancelling its composition first) and place its windows at the caret box, and
+    /// apply `cancelComposition` calls. A cancel asked for while text input is off or the window has no focus is dropped.
     fn applyTextInput(self: *ChildWindow) void {
         const on = self.text_input_.load(.acquire);
+        const req = self.cancel_req.load(.acquire);
+        const cancel = req != self.cancel_seen;
+        self.cancel_seen = req;
         if (on != self.ime_on) {
-            if (on) _ = self.imm.associateContextEx(self.imm.ctx, self.hwnd, null, IACE_DEFAULT) else _ = self.imm.associateContext(self.imm.ctx, self.hwnd, null);
+            if (on) {
+                _ = self.imm.associateContextEx(self.imm.ctx, self.hwnd, null, IACE_DEFAULT);
+            } else {
+                if (self.focused) self.cancelIme();
+                _ = self.imm.associateContext(self.imm.ctx, self.hwnd, null);
+            }
             self.ime_on = on;
         }
         if (!on) {
             self.clearPreedit();
             return;
         }
+        if (cancel and self.focused) self.cancelIme();
         self.caret_lock.lock();
         const r = self.caret;
         self.caret_lock.unlock();
@@ -685,6 +715,16 @@ pub const ChildWindow = struct {
         // Candidate list below the caret line, kept off the caret box itself.
         const cand: CANDIDATEFORM = .{ .dwIndex = 0, .dwStyle = CFS_EXCLUDE, .ptCurrentPos = .{ .x = x, .y = y + h }, .rcArea = .{ .left = x, .top = y, .right = x + w, .bottom = y + h } };
         _ = self.imm.setCandidateWindow(self.imm.ctx, himc, &cand);
+    }
+
+    /// Window thread: cancels the IME's composition, with no result string, and clears the one the consumer sees. The IME's own
+    /// empty `WM_IME_COMPOSITION` and `WM_IME_ENDCOMPOSITION`, when it sends them, clear it first; either way it is one.
+    fn cancelIme(self: *ChildWindow) void {
+        if (self.imm.getContext(self.imm.ctx, self.hwnd)) |himc| {
+            _ = self.imm.notify(self.imm.ctx, himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+            _ = self.imm.releaseContext(self.imm.ctx, self.hwnd, himc);
+        }
+        self.clearPreedit();
     }
 
     /// Window thread: ends the composition the consumer sees, if it sees one.
@@ -718,6 +758,7 @@ pub const ChildWindow = struct {
         const range = input.imeTargetRange(comp.attrs[0..comp.len]) orelse input.PreeditRange{ .start = comp.cursor, .end = comp.cursor };
         const p = input.Preedit.fromUtf16(comp.units[0..comp.len], range);
         self.preedit_active = !p.isEmpty();
+        if (self.preedit_active) self.last_preedit = p;
         _ = self.input.push(.{ .preedit = p });
     }
 
@@ -950,13 +991,25 @@ fn childProc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) callconv(.win
             return 0;
         },
         input.wm.setfocus => {
+            self.focused = true;
             self.applyTextInput(); // the IME context may have been reset while another window had focus
             _ = self.input.push(.{ .focus = true });
             return 0;
         },
         input.wm.killfocus => {
             self.utf16 = .{};
-            self.clearPreedit();
+            self.focused = false;
+            if (self.preedit_active) {
+                // Focus loss keeps the composition: the consumer gets what it showed as text, and the IME's copy is cancelled
+                // so it is not committed a second time.
+                const p = self.last_preedit;
+                self.clearPreedit();
+                var it = std.unicode.Utf8View.initUnchecked(p.text()).iterator();
+                while (it.nextCodepoint()) |cp| if (self.text_input_.load(.acquire) and input.isTextCodepoint(cp)) {
+                    _ = self.input.push(.{ .text = cp });
+                };
+                self.cancelIme();
+            }
             // Keys held while focus leaves would never see their release: report it now, before the focus event.
             while (self.held.drain()) |k| _ = self.input.push(.{ .key = .{ .key = k, .phase = .up, .mods = ChildWindow.currentMods(), .time_ms = @bitCast(GetMessageTime()) } });
             _ = self.input.push(.{ .focus = false });

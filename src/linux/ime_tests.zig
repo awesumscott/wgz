@@ -656,7 +656,7 @@ test "ime: the composition is reported only when asked for, whole, and cleared b
     };
 }
 
-test "ime: losing focus clears a composition in progress, and one the daemon clears is an empty one" {
+test "ime: losing focus commits the composition showing, and one the daemon clears is an empty one" {
     for ([_]ime.Flavor{ .fcitx, .ibus }) |flavor| {
         var env = try Env.isolate(T.allocator);
         defer env.restore();
@@ -671,18 +671,23 @@ test "ime: losing focus clears a composition in progress, and one the daemon cle
         try f.emitPreedit("ab", 1);
         try pumpUntil(&im, &ctx, 1);
         try T.expectEqual(input.PreeditRange{ .start = 1, .end = 1 }, ctx.ev.items[0].preedit.cursor.?);
+        // The window lost the focus with text input on: the composition is cleared and kept as text.
         im.sync(&ctx, .{ .focus = false, .caret_gen = 1, .caret = .{} });
-        try T.expectEqual(@as(usize, 2), ctx.ev.items.len);
+        try T.expectEqual(@as(usize, 4), ctx.ev.items.len);
         try T.expect(ctx.ev.items[1].preedit.isEmpty());
+        try T.expectEqual(@as(u21, 'a'), ctx.ev.items[2].text);
+        try T.expectEqual(@as(u21, 'b'), ctx.ev.items[3].text);
         im.sync(&ctx, .{ .focus = false, .caret_gen = 1, .caret = .{} });
-        try T.expectEqual(@as(usize, 2), ctx.ev.items.len); // once
+        try T.expectEqual(@as(usize, 4), ctx.ev.items.len); // once
+        try waitCount(f, .focus_out, 1);
 
         im.sync(&ctx, want_focus);
+        sleepMs(ime.cancel_discard_ms + 10); // past the reset's discard window
         try f.emitPreedit("c", 0);
-        try pumpUntil(&im, &ctx, 3);
+        try pumpUntil(&im, &ctx, 5);
         try f.emitPreedit("", -1);
-        try pumpUntil(&im, &ctx, 4);
-        try T.expect(ctx.ev.items[3].preedit.isEmpty());
+        try pumpUntil(&im, &ctx, 6);
+        try T.expect(ctx.ev.items[5].preedit.isEmpty());
     }
 }
 

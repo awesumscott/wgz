@@ -102,6 +102,8 @@ pub const Record = union(enum) {
     caps: u64,
     focus_in,
     focus_out,
+    /// `Reset`: drop the composition in progress.
+    reset,
     /// The caret rectangle: x, y, width, height in root coordinates.
     cursor: [4]i32,
     key: KeyRec,
@@ -118,6 +120,9 @@ pub const Options = struct {
     silent: bool = false,
     /// Answers `CreateInputContext` with an error.
     fail_create: bool = false,
+    /// `Reset` and `FocusOut` commit the composition the fake last sent (and then clear it), as an ibus engine in commit mode
+    /// does.
+    reset_commits: bool = false,
 };
 
 var next_name: std.atomic.Value(u32) = .init(0);
@@ -144,6 +149,9 @@ pub const Fake = struct {
     auth_hex: [32]u8 = undefined,
     auth_len: usize = 0,
     hung: bool = false,
+    /// The composition last sent and not since committed or cleared, under `mu`.
+    composition: [512]u8 = undefined,
+    composition_len: usize = 0,
 
     /// Starts the daemon on a socket of its own.
     pub fn start(alloc: std.mem.Allocator, opts: Options) !*Fake {
@@ -246,8 +254,9 @@ pub const Fake = struct {
         return out;
     }
 
-    /// Sends a commit to the client, as if the user had picked a candidate.
+    /// Sends a commit to the client, as if the user had picked a candidate. It ends the composition.
     pub fn emitCommit(self: *Fake, text: []const u8) !void {
+        self.remember("");
         var buf: [dbus.max_message]u8 = undefined;
         const n = try self.commitMessage(&buf, text);
         try self.queue(buf[0..n]);
@@ -256,6 +265,7 @@ pub const Fake = struct {
     /// Sends a composition update to the client: `text` with the caret at byte offset `cursor` (negative for none, which ibus,
     /// whose caret is always somewhere, gets as 0). Empty `text` ends the composition.
     pub fn emitPreedit(self: *Fake, text: []const u8, cursor: i32) !void {
+        self.remember(text);
         var buf: [dbus.max_message]u8 = undefined;
         const n = try self.preeditMessage(&buf, text, cursor);
         try self.queue(buf[0..n]);
@@ -271,6 +281,29 @@ pub const Fake = struct {
         h.kind = .signal;
         try dbus.encode(&o, h, "");
         try self.queue(o.buf[0..o.len]);
+    }
+
+    /// Keeps `text` as the composition in progress (empty: none).
+    fn remember(self: *Fake, text: []const u8) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        self.composition_len = @min(text.len, self.composition.len);
+        @memcpy(self.composition[0..self.composition_len], text[0..self.composition_len]);
+    }
+
+    /// With `Options.reset_commits`, commits the composition in progress and clears it.
+    fn commitComposition(self: *Fake, conn: i32) void {
+        if (!self.opts.reset_commits) return;
+        var text: [512]u8 = undefined;
+        self.mu.lock();
+        const n = self.composition_len;
+        @memcpy(text[0..n], self.composition[0..n]);
+        self.composition_len = 0;
+        self.mu.unlock();
+        if (n == 0) return;
+        var buf: [dbus.max_message]u8 = undefined;
+        sendAll(conn, buf[0 .. self.commitMessage(&buf, text[0..n]) catch 0]);
+        sendAll(conn, buf[0 .. self.preeditMessage(&buf, "", -1) catch 0]);
     }
 
     fn queue(self: *Fake, bytes: []const u8) !void {
@@ -508,7 +541,14 @@ pub const Fake = struct {
             return reply(conn, m, "", "");
         }
         if (std.mem.eql(u8, member, "FocusIn")) return self.recordReply(conn, m, .focus_in);
-        if (std.mem.eql(u8, member, "FocusOut")) return self.recordReply(conn, m, .focus_out);
+        if (std.mem.eql(u8, member, "FocusOut")) {
+            self.commitComposition(conn);
+            return self.recordReply(conn, m, .focus_out);
+        }
+        if (std.mem.eql(u8, member, "Reset")) {
+            self.commitComposition(conn);
+            return self.recordReply(conn, m, .reset);
+        }
         if (std.mem.eql(u8, member, "DestroyIC") or std.mem.eql(u8, member, "Destroy")) return self.recordReply(conn, m, .destroy);
         if (std.mem.eql(u8, member, "SetCursorRect") or std.mem.eql(u8, member, "SetCursorLocation")) {
             var v: [4]i32 = undefined;
@@ -551,8 +591,14 @@ pub const Fake = struct {
         }
         if (a.delay_ms > 0) sleepMs(a.delay_ms);
         var buf: [dbus.max_message]u8 = undefined;
-        if (a.preedit) |p| sendAll(conn, buf[0 .. self.preeditMessage(&buf, p, @intCast(a.cursor orelse p.len)) catch 0]);
-        if (a.commit.len > 0) sendAll(conn, buf[0 .. self.commitMessage(&buf, a.commit) catch 0]);
+        if (a.preedit) |p| {
+            self.remember(p);
+            sendAll(conn, buf[0 .. self.preeditMessage(&buf, p, @intCast(a.cursor orelse p.len)) catch 0]);
+        }
+        if (a.commit.len > 0) {
+            if (a.preedit == null) self.remember("");
+            sendAll(conn, buf[0 .. self.commitMessage(&buf, a.commit) catch 0]);
+        }
         var bb: [8]u8 = undefined;
         var b: dbus.Builder = .{ .buf = &bb };
         b.boolean(a.handled) catch return;

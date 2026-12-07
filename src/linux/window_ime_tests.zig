@@ -23,12 +23,12 @@ const F = struct {
     /// Everything the child has delivered.
     evs: std.ArrayList(input.InputEvent) = .empty,
 
-    const Options = struct { flavor: ?ime.Flavor = null, keyboard: bool = true, preedit: bool = false };
+    const Options = struct { flavor: ?ime.Flavor = null, keyboard: bool = true, preedit: bool = false, reset_commits: bool = false };
 
     fn start(o: Options) !F {
         var env = try fake.Env.isolate(T.allocator);
         errdefer env.restore();
-        const daemon: ?*fake.Fake = if (o.flavor) |fl| try fake.Fake.start(T.allocator, .{ .flavor = fl }) else null;
+        const daemon: ?*fake.Fake = if (o.flavor) |fl| try fake.Fake.start(T.allocator, .{ .flavor = fl, .reset_commits = o.reset_commits }) else null;
         errdefer if (daemon) |d| d.stop();
         if (daemon) |d| env.use(d);
         const rig = try testing.Rig.start(.{});
@@ -124,6 +124,37 @@ const F = struct {
             self.poll();
             self.host.wait(5);
         }
+    }
+
+    /// Pumps for `ms` milliseconds, collecting what the window delivers: long enough for anything the daemon sends to arrive.
+    fn pumpFor(self: *F, ms: u64) void {
+        const end = dbus.nowMs() + ms;
+        while (dbus.nowMs() < end) {
+            self.poll();
+            self.host.wait(5);
+        }
+        self.poll();
+    }
+
+    /// Where the first record of kind `tag` is in the fake's log.
+    fn recordIndex(self: *F, comptime tag: std.meta.Tag(fake.Record)) !usize {
+        const rs = try self.fake.?.records(T.allocator);
+        defer T.allocator.free(rs);
+        for (rs, 0..) |r, i| if (r == tag) return i;
+        return error.NoRecord;
+    }
+
+    /// Text input on with the daemon told, and a composition of `text` showing.
+    fn composing(self: *F, text: []const u8) !void {
+        self.child.setTextInput(true, caret);
+        try self.waitRecords(.focus_in, 1);
+        try self.fake.?.emitPreedit(text, @intCast(text.len));
+        try self.until(struct {
+            fn c(x: *F) bool {
+                return x.count(.preedit) >= 1;
+            }
+        }.c);
+        self.evs.clearRetainingCapacity();
     }
 
     fn waitText(self: *F, n: usize) !void {
@@ -435,4 +466,229 @@ test "window ime: destroying the window tells the daemon the context is done" {
     while (f.fake.?.count(.destroy) == 0 and dbus.nowMs() < end) ime_tests.sleepMs(2);
     try T.expectEqual(@as(usize, 1), f.fake.?.count(.destroy));
     try T.expectEqual(@as(usize, 1), f.fake.?.count(.focus_out));
+}
+
+// ---------------------------------------------------------------- cancelling the composition
+
+test "window ime: cancelComposition mid-composition sends one reset and no focus-out, and gives one empty preedit and no text" {
+    for (flavors) |flavor| for ([_]bool{ false, true }) |reset_commits| {
+        var f = try F.start(.{ .flavor = flavor, .preedit = true, .reset_commits = reset_commits });
+        defer f.stop();
+        try f.composing("한");
+        f.child.cancelComposition();
+        try f.waitRecords(.reset, 1);
+        f.pumpFor(150); // a commit the daemon makes of the composition it reset arrives, and is dropped
+        try T.expectEqual(@as(usize, 1), f.evs.items.len);
+        try T.expect(f.evs.items[0] == .preedit and f.evs.items[0].preedit.isEmpty());
+        try T.expectEqual(@as(usize, 1), f.fake.?.count(.reset));
+        try T.expectEqual(@as(usize, 0), f.fake.?.count(.focus_out));
+        // Text input stays on and the daemon focused: the next composition is delivered.
+        try f.fake.?.emitPreedit("に", 3);
+        try f.until(struct {
+            fn c(x: *F) bool {
+                return x.count(.preedit) >= 2;
+            }
+        }.c);
+        try T.expectEqualStrings("に", f.evs.items[1].preedit.text());
+    };
+}
+
+test "window ime: a key pressed right after a cancel is offered, and its commit is text even inside the discard window" {
+    for (flavors) |flavor| {
+        var f = try F.start(.{ .flavor = flavor, .preedit = true, .reset_commits = true });
+        defer f.stop();
+        try f.composing("に");
+        f.child.cancelComposition();
+        try f.waitRecords(.reset, 1);
+        try T.expect(f.child.ime.discarding());
+        try f.fake.?.answer(&.{.{ .handled = true, .commit = "あ" }});
+        try f.tap(.a);
+        try f.waitText(1);
+        var buf: [4]u21 = undefined;
+        try T.expectEqualSlices(u21, &.{0x3042}, f.texts(&buf));
+    }
+}
+
+test "window ime: a cancel with no composition and no unanswered key sends reset, delivers nothing, and drops no later commit" {
+    for (flavors) |flavor| {
+        var f = try F.start(.{ .flavor = flavor, .preedit = true });
+        defer f.stop();
+        f.child.setTextInput(true, caret);
+        try f.waitRecords(.focus_in, 1);
+        f.drain();
+        f.child.cancelComposition();
+        try f.waitRecords(.reset, 1);
+        f.poll();
+        try T.expectEqual(@as(usize, 0), f.evs.items.len);
+        try T.expect(!f.child.ime.discarding());
+        try f.fake.?.emitCommit("日");
+        try f.waitText(1);
+    }
+}
+
+test "window ime: setTextInput(false) mid-composition resets before focus-out, and gives one empty preedit and no text" {
+    for (flavors) |flavor| for ([_]bool{ false, true }) |reset_commits| {
+        var f = try F.start(.{ .flavor = flavor, .preedit = true, .reset_commits = reset_commits });
+        defer f.stop();
+        try f.composing("한");
+        f.child.setTextInput(false, caret);
+        try f.waitRecords(.focus_out, 1);
+        f.pumpFor(150);
+        try T.expect(try f.recordIndex(.reset) < try f.recordIndex(.focus_out));
+        try T.expectEqual(@as(usize, 1), f.evs.items.len);
+        try T.expect(f.evs.items[0] == .preedit and f.evs.items[0].preedit.isEmpty());
+    };
+}
+
+test "window ime: focus loss mid-composition on a preedit window commits the last preedit, resets, then releases keys and loses focus" {
+    for (flavors) |flavor| for ([_]bool{ false, true }) |reset_commits| {
+        var f = try F.start(.{ .flavor = flavor, .preedit = true, .reset_commits = reset_commits });
+        defer f.stop();
+        f.child.setTextInput(true, caret);
+        try f.waitRecords(.focus_in, 1);
+        try f.press(.shift_left, true); // held when the focus goes
+        try f.waitRecords(.key, 1);
+        try f.composing("한");
+        try f.rig.setFocus(f.rig.poke.setup.root);
+        try f.until(struct {
+            fn c(x: *F) bool {
+                return x.count(.focus) >= 1;
+            }
+        }.c);
+        f.pumpFor(150); // the daemon's own commit of what it reset arrives, and is not typed a second time
+        try T.expectEqual(@as(usize, 4), f.evs.items.len);
+        try T.expect(f.evs.items[0] == .preedit and f.evs.items[0].preedit.isEmpty());
+        try T.expect(f.evs.items[1] == .text and f.evs.items[1].text == 0xD55C);
+        try T.expect(f.evs.items[2] == .key and f.evs.items[2].key.phase == .up and f.evs.items[2].key.key == .shift_left);
+        try T.expect(f.evs.items[3] == .focus and !f.evs.items[3].focus);
+        try T.expect(try f.recordIndex(.reset) < try f.recordIndex(.focus_out));
+    };
+}
+
+test "window ime: focus loss with no composition showing sends no reset and types nothing" {
+    for (flavors) |flavor| {
+        var f = try F.start(.{ .flavor = flavor, .preedit = true, .reset_commits = true });
+        defer f.stop();
+        f.child.setTextInput(true, caret);
+        try f.waitRecords(.focus_in, 1);
+        try f.rig.setFocus(f.rig.poke.setup.root);
+        try f.waitRecords(.focus_out, 1);
+        f.pumpFor(50);
+        try T.expectEqual(@as(usize, 0), f.fake.?.count(.reset));
+        try T.expectEqual(@as(usize, 0), f.count(.text));
+        try T.expectEqual(@as(usize, 0), f.count(.preedit));
+    }
+}
+
+test "window ime: focus loss on a window without the preedit option sends no reset, and the daemon's own commit is text" {
+    for (flavors) |flavor| {
+        var f = try F.start(.{ .flavor = flavor, .reset_commits = true });
+        defer f.stop();
+        f.child.setTextInput(true, caret);
+        try f.waitRecords(.focus_in, 1);
+        try f.fake.?.emitPreedit("한", 3); // the daemon draws it; the window delivers none
+        f.pumpFor(20);
+        try f.rig.setFocus(f.rig.poke.setup.root);
+        try f.waitText(1);
+        try T.expectEqual(@as(usize, 0), f.fake.?.count(.reset));
+        var buf: [4]u21 = undefined;
+        try T.expectEqualSlices(u21, &.{0xD55C}, f.texts(&buf));
+    }
+}
+
+test "window ime: cancelComposition from another thread ends the wait and applies at the next pump" {
+    var f = try F.start(.{ .flavor = .ibus, .preedit = true });
+    defer f.stop();
+    f.child.setTextInput(true, caret);
+    try f.waitRecords(.focus_in, 1);
+    const Canceller = struct {
+        fn run(c: *win.ChildWindow) void {
+            ime_tests.sleepMs(50);
+            c.cancelComposition();
+        }
+    };
+    const t = try std.Thread.spawn(.{}, Canceller.run, .{f.child});
+    const t0 = dbus.nowMs();
+    f.host.wait(10_000); // ended by the wake, not by the timeout
+    const waited = dbus.nowMs() - t0;
+    t.join();
+    try T.expect(waited < 5000);
+    try f.waitRecords(.reset, 1);
+}
+
+test "window ime: text input off and on again before a pump sends neither reset nor focus-out, but a cancel between them resets" {
+    for (flavors) |flavor| {
+        var f = try F.start(.{ .flavor = flavor, .preedit = true });
+        defer f.stop();
+        f.child.setTextInput(true, caret);
+        try f.waitRecords(.focus_in, 1);
+        f.child.setTextInput(false, caret);
+        f.child.setTextInput(true, caret);
+        f.pumpFor(50);
+        try T.expectEqual(@as(usize, 0), f.fake.?.count(.reset));
+        try T.expectEqual(@as(usize, 0), f.fake.?.count(.focus_out));
+        f.child.setTextInput(false, caret);
+        f.child.cancelComposition();
+        f.child.setTextInput(true, caret);
+        try f.waitRecords(.reset, 1);
+        try T.expectEqual(@as(usize, 0), f.fake.?.count(.focus_out));
+    }
+}
+
+test "window ime: a key still unanswered at a cancel that the daemon then leaves alone types through the keymap" {
+    for (flavors) |flavor| {
+        var f = try F.start(.{ .flavor = flavor, .preedit = true });
+        defer f.stop();
+        f.child.setTextInput(true, caret);
+        try f.waitRecords(.focus_in, 1);
+        try f.fake.?.answer(&.{.{ .delay_ms = 150 }});
+        try f.tap(.a);
+        f.child.cancelComposition();
+        try f.waitText(1);
+        var buf: [4]u21 = undefined;
+        try T.expectEqualSlices(u21, &.{'a'}, f.texts(&buf));
+        try T.expectEqual(@as(usize, 1), f.fake.?.count(.reset));
+    }
+}
+
+test "window ime: a cancel does nothing with no daemon, with text input off, without focus or without keyboard" {
+    {
+        var f = try F.start(.{ .preedit = true });
+        defer f.stop();
+        f.child.setTextInput(true, caret);
+        f.child.cancelComposition();
+        f.pumpFor(20);
+        try T.expectEqual(@as(usize, 0), f.evs.items.len);
+    }
+    {
+        var f = try F.start(.{ .flavor = .fcitx, .preedit = true });
+        defer f.stop();
+        f.child.cancelComposition();
+        f.pumpFor(20);
+        try T.expectEqual(@as(usize, 0), f.fake.?.count(.create));
+        // Turned on later, the cancel made while it was off is not applied.
+        f.child.setTextInput(true, caret);
+        try f.waitRecords(.focus_in, 1);
+        f.pumpFor(20);
+        try T.expectEqual(@as(usize, 0), f.fake.?.count(.reset));
+    }
+    {
+        var f = try F.start(.{ .flavor = .ibus, .preedit = true });
+        defer f.stop();
+        f.child.setTextInput(true, caret);
+        try f.waitRecords(.focus_in, 1);
+        try f.rig.setFocus(f.rig.poke.setup.root);
+        try f.waitRecords(.focus_out, 1);
+        f.child.cancelComposition();
+        f.pumpFor(20);
+        try T.expectEqual(@as(usize, 0), f.fake.?.count(.reset));
+    }
+    {
+        var f = try F.start(.{ .flavor = .ibus, .keyboard = false });
+        defer f.stop();
+        f.child.setTextInput(true, caret);
+        f.child.cancelComposition();
+        f.settle();
+        try T.expectEqual(@as(usize, 0), f.fake.?.count(.create));
+    }
 }
