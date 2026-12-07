@@ -125,6 +125,7 @@ const fault_ops = .{
     .{ "vkCreateQueryPool", fault.DriverOp.create_object },
     .{ "vkCreateSwapchainKHR", fault.DriverOp.create_object },
     .{ "vkQueueSubmit2", fault.DriverOp.queue_submit },
+    .{ "vkQueueSubmit", fault.DriverOp.queue_submit },
     .{ "vkAcquireNextImageKHR", fault.DriverOp.acquire },
     .{ "vkQueuePresentKHR", fault.DriverOp.present },
 };
@@ -263,8 +264,12 @@ pub const DeviceDispatch = Dispatch(&.{
     "vkGetDeviceQueue",
     "vkCreateSemaphore",
     "vkDestroySemaphore",
-    "vkGetSemaphoreCounterValue",
-    "vkWaitSemaphores",
+    "vkCreateFence",
+    "vkDestroyFence",
+    "vkResetFences",
+    "vkGetFenceStatus",
+    "vkWaitForFences",
+    "vkQueueSubmit",
     "vkDeviceWaitIdle",
     "vkAllocateMemory",
     "vkFreeMemory",
@@ -331,6 +336,9 @@ pub const DeviceDispatch = Dispatch(&.{
     "vkCmdWriteTimestamp2",
     "vkCmdCopyQueryPoolResults",
 }, &.{
+    // Vulkan 1.2's, which the timeline semaphore needs (a device on the 1.1 path does without).
+    "vkGetSemaphoreCounterValue",
+    "vkWaitSemaphores",
     // Present only when the device was created with `VK_KHR_swapchain`.
     "vkCreateSwapchainKHR",
     "vkDestroySwapchainKHR",
@@ -508,6 +516,7 @@ test "the Vulkan functions fault injection knows are told apart by type" {
     try std.testing.expectEqual(fault.DriverOp.create_object, faultOp(c.PFN_vkCreateBuffer).?);
     try std.testing.expectEqual(fault.DriverOp.create_object, faultOp(@typeInfo(c.PFN_vkCreateImageView).optional.child).?);
     try std.testing.expectEqual(fault.DriverOp.queue_submit, faultOp(c.PFN_vkQueueSubmit2).?);
+    try std.testing.expectEqual(fault.DriverOp.queue_submit, faultOp(c.PFN_vkQueueSubmit).?);
     try std.testing.expectEqual(fault.DriverOp.acquire, faultOp(c.PFN_vkAcquireNextImageKHR).?);
     try std.testing.expectEqual(fault.DriverOp.present, faultOp(c.PFN_vkQueuePresentKHR).?);
     try std.testing.expect(faultOp(c.PFN_vkCreateSemaphore) == null);

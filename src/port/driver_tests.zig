@@ -9,6 +9,7 @@ const adapter_mod = @import("adapter.zig");
 const instance_mod = @import("instance.zig");
 const vk_instance = @import("vulkan/instance.zig");
 const vk_adapter = @import("vulkan/adapter.zig");
+const vk_device = @import("vulkan/device.zig");
 const device_mod = @import("device.zig");
 const fake = @import("vulkan/fake_vk.zig");
 const port = @import("port.zig");
@@ -163,6 +164,37 @@ pub const Stack = struct {
         self.device = self.dev_result.devicePtr();
     }
 };
+
+/// The two ways the Vulkan queue answers `completed` and `wait`, which the serial and loss tests run on: the timeline semaphore
+/// (false) and the Vulkan 1.1 path's fences (true).
+pub const queue_paths = [_]bool{ false, true };
+
+/// Opens the next devices on the 1.1 path (`fallback`), on the 1.3 path, or (null) as `WGZ_VK_FORCE_1_1` says.
+pub fn usePath(fallback: ?bool) void {
+    vk_device.force_fallback = fallback;
+}
+
+/// Submits `n` empty command buffers to `device`'s queue: `n` serials.
+pub fn submitEmpty(device: *Device, n: usize) void {
+    const dev = object.handleOf(c.WGPUDevice, device);
+    const queue = port.wgpuDeviceGetQueue(dev);
+    defer port.wgpuQueueRelease(queue);
+    for (0..n) |_| {
+        const enc = port.wgpuDeviceCreateCommandEncoder(dev, null);
+        const cb = port.wgpuCommandEncoderFinish(enc, null);
+        port.wgpuQueueSubmit(queue, 1, &[_]c.WGPUCommandBuffer{cb});
+        port.wgpuCommandBufferRelease(cb);
+        port.wgpuCommandEncoderRelease(enc);
+    }
+}
+
+/// Checks that the device took the queue path `fallback` names and used none of the other's objects or calls.
+fn expectPath(device: *Device, fallback: bool) !void {
+    try t.expectEqual(fallback, device.hal.vulkan.fallback);
+    try t.expectEqual(!fallback, fake.seen.timeline_semaphore_created);
+    try t.expectEqual(fallback, fake.seen.fence_creates != 0);
+    if (fallback) try t.expectEqual(@as(u32, 0), fake.seen.timeline_calls);
+}
 
 // ---------------------------------------------------------------- instance
 
@@ -391,6 +423,8 @@ test "the adapter reports its description, info, only the features it has and th
 // ---------------------------------------------------------------- device
 
 test "requestDevice makes a device with a timeline semaphore, the 1.3 features and the adapter's queue family" {
+    usePath(false); // the 1.3 path's device
+    defer usePath(null);
     var d = fakeDevice("gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
     d.desc.queue_family = 2;
     d.desc.has_swapchain = true;
@@ -691,102 +725,133 @@ test "an uncaptured error reaches the descriptor's callback synchronously and st
     try t.expectEqual(@as(usize, 1), s.dev_result.errors);
 }
 
-test "poll with nothing submitted returns true, and the serials follow the timeline" {
-    fake.reset(.{ .devices = &.{fakeDevice("gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)} });
-    var s: Stack = undefined;
-    try s.init(null);
-    defer {
-        object.release(s.device);
-        object.release(s.adapter);
-        s.inst.releasePublic();
+test "poll with nothing submitted returns true, and the serials follow what the GPU finished, on both queue paths" {
+    for (queue_paths) |fallback| {
+        usePath(fallback);
+        defer usePath(null);
+        fake.reset(.{ .devices = &.{fakeDevice("gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)}, .auto_complete = false });
+        var s: Stack = undefined;
+        try s.init(null);
+        defer {
+            object.release(s.device);
+            object.release(s.adapter);
+            s.inst.releasePublic();
+        }
+        try t.expect(s.device.poll(false));
+        try t.expect(s.device.poll(true));
+        try t.expectEqual(@as(u32, 0), fake.seen.wait_calls);
+
+        submitEmpty(s.device, 5);
+        fake.config.counter_value = 3;
+        try t.expect(!s.device.poll(false)); // retires up to 3
+        try t.expectEqual(@as(u64, 3), s.device.completed);
+        fake.config.counter_value = 5;
+        s.inst.processEvents(); // retires up to 5 for every device of the instance
+        try t.expectEqual(@as(u64, 5), s.device.completed);
+        try t.expect(s.device.poll(false));
+        fake.config.counter_value = 4; // never goes backwards
+        _ = s.device.poll(false);
+        try t.expectEqual(@as(u64, 5), s.device.completed);
+        submitEmpty(s.device, 2);
+        fake.config.counter_value = 7;
+        try t.expect(s.device.poll(false));
+        try t.expectEqual(@as(u64, 7), s.device.completed);
+        try expectPath(s.device, fallback);
     }
-    try t.expect(s.device.poll(false));
-    try t.expect(s.device.poll(true));
-    try t.expectEqual(@as(u32, 0), fake.seen.wait_calls);
-
-    s.device.submitted = 5;
-    fake.config.counter_value = 3;
-    try t.expect(!s.device.poll(false)); // retires up to 3
-    try t.expectEqual(@as(u64, 3), s.device.completed);
-    fake.config.counter_value = 5;
-    s.inst.processEvents(); // retires up to 5 for every device of the instance
-    try t.expectEqual(@as(u64, 5), s.device.completed);
-    try t.expect(s.device.poll(false));
-    fake.config.counter_value = 4; // never goes backwards
-    _ = s.device.poll(false);
-    try t.expectEqual(@as(u64, 5), s.device.completed);
 }
 
-test "poll(true) waits on the submitted serial with the hang timeout" {
-    fake.reset(.{ .devices = &.{fakeDevice("gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)} });
-    var s: Stack = undefined;
-    try s.init(null);
-    defer {
-        object.release(s.device);
-        object.release(s.adapter);
-        s.inst.releasePublic();
+test "poll(true) waits on the submitted serial with the hang timeout, on both queue paths" {
+    for (queue_paths) |fallback| {
+        usePath(fallback);
+        defer usePath(null);
+        fake.reset(.{ .devices = &.{fakeDevice("gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)}, .auto_complete = false });
+        var s: Stack = undefined;
+        try s.init(null);
+        defer {
+            object.release(s.device);
+            object.release(s.adapter);
+            s.inst.releasePublic();
+        }
+        try t.expectEqual(device_mod.default_hang_timeout_ms, s.device.hang_timeout_ms);
+        submitEmpty(s.device, 4);
+        try t.expect(s.device.poll(true));
+        try t.expectEqual(@as(u32, 1), fake.seen.wait_calls);
+        try t.expectEqual(@as(u64, 4), fake.seen.wait_value);
+        try t.expectEqual(@as(u64, 10_000 * std.time.ns_per_ms), fake.seen.wait_timeout_ns);
+        try t.expectEqual(@as(u64, 4), s.device.completed);
+        try expectPath(s.device, fallback);
     }
-    try t.expectEqual(device_mod.default_hang_timeout_ms, s.device.hang_timeout_ms);
-    s.device.submitted = 4;
-    fake.config.counter_value = 4;
-    try t.expect(s.device.poll(true));
-    try t.expectEqual(@as(u32, 1), fake.seen.wait_calls);
-    try t.expectEqual(@as(u64, 4), fake.seen.wait_value);
-    try t.expectEqual(@as(u64, 10_000 * std.time.ns_per_ms), fake.seen.wait_timeout_ns);
 }
 
-test "a submission that does not complete in the hang timeout loses the device once, with reason Unknown" {
-    fake.reset(.{ .devices = &.{fakeDevice("gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)}, .wait_result = vc.VK_TIMEOUT });
-    var s: Stack = undefined;
-    try s.init(c.WGPUCallbackMode_AllowProcessEvents);
-    s.device.submitted = 3;
-    s.device.hang_timeout_ms = 5;
-    try t.expect(s.device.poll(true)); // lost: nothing left that can finish
-    try t.expectEqual(@as(u64, 5 * std.time.ns_per_ms), fake.seen.wait_timeout_ns);
-    try t.expect(s.device.isLost());
-    try t.expectEqual(@as(usize, 1), s.dev_result.lost_calls);
-    try t.expectEqual(@as(c.WGPUDeviceLostReason, c.WGPUDeviceLostReason_Unknown), s.dev_result.lost_reason);
-    try t.expectEqualStrings("the device hung: submission 3 did not complete within 5 ms", s.dev_result.lost_text[0..s.dev_result.lost_len]);
-    try t.expect(s.device.poll(true));
-    try t.expectEqual(@as(u32, 1), fake.seen.wait_calls);
-    s.inst.processEvents();
-    object.release(s.device);
-    object.release(s.adapter);
-    s.inst.releasePublic();
-    try t.expectEqual(@as(usize, 1), s.dev_result.lost_calls); // no Destroyed report on top
-    try t.expectEqual(@as(u32, 1), fake.seen.idle_waits); // a hung device is drained before it is destroyed (its GPU may still run)
-}
-
-test "other wait failures lose the device too" {
-    fake.reset(.{ .devices = &.{fakeDevice("gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)}, .wait_result = vc.VK_ERROR_DEVICE_LOST });
-    var s: Stack = undefined;
-    try s.init(c.WGPUCallbackMode_AllowSpontaneous);
-    s.device.submitted = 1;
-    _ = s.device.poll(true);
-    try t.expectEqual(@as(usize, 1), s.dev_result.lost_calls);
-    var want: [128]u8 = undefined;
-    try t.expectEqualStrings(try std.fmt.bufPrint(&want, "the device was lost: {s} failed with DeviceLost", .{s.device.hal.callName(.wait)}), s.dev_result.lost_text[0..s.dev_result.lost_len]);
-    object.release(s.device);
-    object.release(s.adapter);
-    s.inst.releasePublic();
-}
-
-test "a device that cannot read its timeline is lost, from poll or from processEvents" {
-    for ([_]bool{ false, true }) |via_instance| {
-        fake.reset(.{ .devices = &.{fakeDevice("gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)}, .counter_result = vc.VK_ERROR_DEVICE_LOST });
+test "a submission that does not complete in the hang timeout loses the device once, with reason Unknown, on both queue paths" {
+    for (queue_paths) |fallback| {
+        usePath(fallback);
+        defer usePath(null);
+        fake.reset(.{ .devices = &.{fakeDevice("gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)}, .wait_result = vc.VK_TIMEOUT, .auto_complete = false });
         var s: Stack = undefined;
         try s.init(c.WGPUCallbackMode_AllowProcessEvents);
+        submitEmpty(s.device, 3);
+        s.device.hang_timeout_ms = 5;
+        try t.expect(s.device.poll(true)); // lost: nothing left that can finish
+        try t.expectEqual(@as(u64, 5 * std.time.ns_per_ms), fake.seen.wait_timeout_ns);
+        try t.expectEqual(@as(u64, 3), fake.seen.wait_value);
+        try t.expect(s.device.isLost());
+        try t.expectEqual(@as(usize, 1), s.dev_result.lost_calls);
+        try t.expectEqual(@as(c.WGPUDeviceLostReason, c.WGPUDeviceLostReason_Unknown), s.dev_result.lost_reason);
+        try t.expectEqualStrings("the device hung: submission 3 did not complete within 5 ms", s.dev_result.lost_text[0..s.dev_result.lost_len]);
+        try t.expect(s.device.poll(true));
+        try t.expectEqual(@as(u32, 1), fake.seen.wait_calls);
+        s.inst.processEvents();
+        try expectPath(s.device, fallback);
+        object.release(s.device);
+        object.release(s.adapter);
+        s.inst.releasePublic();
+        try t.expectEqual(@as(usize, 1), s.dev_result.lost_calls); // no Destroyed report on top
+        try t.expectEqual(@as(u32, 1), fake.seen.idle_waits); // a hung device is drained before it is destroyed (its GPU may still run)
+        try t.expectEqual(@as(u32, 0), gpu.log.violations);
+    }
+}
+
+test "other wait failures lose the device too, on both queue paths" {
+    for (queue_paths) |fallback| {
+        usePath(fallback);
+        defer usePath(null);
+        fake.reset(.{ .devices = &.{fakeDevice("gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)}, .wait_result = vc.VK_ERROR_DEVICE_LOST, .auto_complete = false });
+        var s: Stack = undefined;
+        try s.init(c.WGPUCallbackMode_AllowSpontaneous);
+        submitEmpty(s.device, 1);
+        _ = s.device.poll(true);
+        try t.expectEqual(@as(usize, 1), s.dev_result.lost_calls);
+        var want: [128]u8 = undefined;
+        try t.expectEqualStrings(try std.fmt.bufPrint(&want, "the device was lost: {s} failed with DeviceLost", .{s.device.hal.callName(.wait)}), s.dev_result.lost_text[0..s.dev_result.lost_len]);
+        try t.expectEqualStrings(if (fallback) "vkWaitForFences" else "vkWaitSemaphores", s.device.hal.callName(.wait));
+        object.release(s.device);
+        object.release(s.adapter);
+        s.inst.releasePublic();
+    }
+}
+
+test "a device that cannot read what the GPU finished is lost, from poll or from processEvents, on both queue paths" {
+    for ([_]bool{ false, true }) |via_instance| for (queue_paths) |fallback| {
+        usePath(fallback);
+        defer usePath(null);
+        fake.reset(.{ .devices = &.{fakeDevice("gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)}, .auto_complete = false });
+        var s: Stack = undefined;
+        try s.init(c.WGPUCallbackMode_AllowProcessEvents);
+        submitEmpty(s.device, 1); // a fence is read only while its submission runs
+        fake.config.counter_result = vc.VK_ERROR_DEVICE_LOST;
         if (via_instance) s.inst.processEvents() else _ = s.device.poll(false);
         s.inst.processEvents();
         try t.expect(s.device.isLost());
         try t.expectEqual(@as(usize, 1), s.dev_result.lost_calls);
         try t.expectEqual(@as(c.WGPUDeviceLostReason, c.WGPUDeviceLostReason_Unknown), s.dev_result.lost_reason);
         try t.expect(std.mem.indexOf(u8, s.dev_result.lost_text[0..s.dev_result.lost_len], s.device.hal.callName(.completed)) != null);
+        try t.expectEqualStrings(if (fallback) "vkGetFenceStatus" else "vkGetSemaphoreCounterValue", s.device.hal.callName(.completed));
         object.release(s.device);
         object.release(s.adapter);
         s.inst.releasePublic();
         try t.expectEqual(@as(usize, 1), s.dev_result.lost_calls);
-    }
+    };
 }
 
 test "a loss without a callback reports nothing but still silences errors" {
@@ -1156,38 +1221,146 @@ fn probeInstanceLock() void {
     }
 }
 
-test "poll waits on the semaphore without holding the device lock" {
-    fake.reset(.{ .devices = &.{fakeDevice("gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)}, .on_wait = probeDeviceLock });
+test "poll waits for the GPU without holding the device lock, on both queue paths" {
+    for (queue_paths) |fallback| {
+        usePath(fallback);
+        defer usePath(null);
+        fake.reset(.{ .devices = &.{fakeDevice("gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)}, .on_wait = probeDeviceLock, .auto_complete = false });
+        var s: Stack = undefined;
+        try s.init(null);
+        lock_probe_device = s.device;
+        lock_probe_hits = 0;
+        submitEmpty(s.device, 2);
+        try t.expect(s.device.poll(true));
+        try t.expectEqual(@as(u32, 1), lock_probe_hits);
+        object.release(s.device);
+        object.release(s.adapter);
+        s.inst.releasePublic();
+    }
+}
+
+test "processEvents retires a device without holding the instance lock, on both queue paths" {
+    for (queue_paths) |fallback| {
+        usePath(fallback);
+        defer usePath(null);
+        fake.reset(.{ .devices = &.{fakeDevice("gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)}, .auto_complete = false });
+        var s: Stack = undefined;
+        try s.init(null);
+        submitEmpty(s.device, 1); // a fence is read only while its submission runs
+        fake.config.on_counter = probeInstanceLock;
+        lock_probe_instance = s.inst;
+        lock_probe_hits = 0;
+        s.inst.processEvents();
+        try t.expectEqual(@as(u32, 1), lock_probe_hits);
+        fake.config.on_counter = null;
+        // The pin is dropped again: the device frees normally.
+        try t.expectEqual(@as(u32, 1), s.device.object.refs.load(.monotonic));
+        object.release(s.device);
+        object.release(s.adapter);
+        s.inst.releasePublic();
+        try t.expectEqual(@as(i32, 0), fake.seen.live_devices);
+        try t.expectEqual(@as(i32, 0), fake.seen.live_fences);
+    }
+}
+
+test "fences are reused once their submission retired, and none is reset or destroyed while the GPU runs it" {
+    usePath(true);
+    defer usePath(null);
+    fake.reset(.{ .devices = &.{fakeDevice("gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)}, .auto_complete = false });
     var s: Stack = undefined;
     try s.init(null);
-    lock_probe_device = s.device;
-    lock_probe_hits = 0;
-    s.device.submitted = 2;
+    submitEmpty(s.device, 3);
+    try t.expectEqual(@as(u32, 3), fake.seen.fence_creates);
     fake.config.counter_value = 2;
+    try t.expect(!s.device.poll(false));
+    submitEmpty(s.device, 2); // the two retired fences are reset and submitted again
+    try t.expectEqual(@as(u32, 3), fake.seen.fence_creates);
+    try t.expectEqual(@as(i32, 3), fake.seen.live_fences);
+    submitEmpty(s.device, 1);
+    try t.expectEqual(@as(u32, 4), fake.seen.fence_creates);
     try t.expect(s.device.poll(true));
-    try t.expectEqual(@as(u32, 1), lock_probe_hits);
+    try t.expectEqual(@as(u64, 6), s.device.completed);
+    object.release(s.device);
+    object.release(s.adapter);
+    s.inst.releasePublic();
+    try t.expectEqual(@as(i32, 0), fake.seen.live_fences);
+    try t.expectEqual(@as(u32, 0), gpu.log.violations);
+}
+
+test "on the 1.1 path a fence that cannot be made or reset fails its submission, which loses the device" {
+    usePath(true);
+    defer usePath(null);
+    for ([_]usize{ 0, 1 }) |submitted_first| {
+        fake.reset(.{ .devices = &.{fakeDevice("gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)} });
+        var s: Stack = undefined;
+        try s.init(c.WGPUCallbackMode_AllowSpontaneous);
+        submitEmpty(s.device, submitted_first); // with one submitted and retired, the next takes its fence and resets it
+        fake.config.fence_result = vc.VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        submitEmpty(s.device, 1);
+        try t.expect(s.device.isLost());
+        try t.expectEqual(@as(usize, 1), s.dev_result.lost_calls);
+        try t.expectEqualStrings("the device was lost: vkQueueSubmit failed with OutOfDeviceMemory", s.dev_result.lost_text[0..s.dev_result.lost_len]);
+        try t.expectEqual(@as(u32, @intCast(submitted_first)), fake.seen.fence_creates);
+        object.release(s.device);
+        object.release(s.adapter);
+        s.inst.releasePublic();
+        try t.expectEqual(@as(i32, 0), fake.seen.live_fences);
+    }
+}
+
+/// The device whose fences `checkReuseInsideWait` reads, and what it found.
+var reuse_probe_device: ?*Device = null;
+var reuse_probe_free: ?usize = null;
+
+/// Called inside `vkWaitForFences`: reads what the GPU finished, which may not reuse the fence being waited on.
+fn checkReuseInsideWait() void {
+    const dev = reuse_probe_device orelse return;
+    fake.config.counter_value = 1; // the fence waited on is signalled
+    _ = dev.hal.completed() catch unreachable;
+    reuse_probe_free = dev.hal.vulkan.fences.free.items.len;
+}
+
+test "on the 1.1 path a fence being waited on is not reused until the wait is over" {
+    usePath(true);
+    defer usePath(null);
+    fake.reset(.{ .devices = &.{fakeDevice("gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)}, .auto_complete = false, .on_wait = checkReuseInsideWait });
+    var s: Stack = undefined;
+    try s.init(null);
+    defer reuse_probe_device = null;
+    reuse_probe_device = s.device;
+    reuse_probe_free = null;
+    submitEmpty(s.device, 1);
+    try s.device.hal.wait(1, 1000);
+    try t.expectEqual(@as(?usize, 0), reuse_probe_free); // finished, but kept while the wait was inside the driver
+    try t.expectEqual(@as(u64, 1), try s.device.hal.completed());
+    try t.expectEqual(@as(usize, 1), s.device.hal.vulkan.fences.free.items.len); // reused once the wait was over
     object.release(s.device);
     object.release(s.adapter);
     s.inst.releasePublic();
 }
 
-test "processEvents retires a device without holding the instance lock" {
-    fake.reset(.{ .devices = &.{fakeDevice("gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)}, .on_counter = probeInstanceLock });
+test "on the 1.1 path a wait for a serial not submitted yet answers Timeout, after waiting for the newest submission" {
+    usePath(true);
+    defer usePath(null);
+    fake.reset(.{ .devices = &.{fakeDevice("gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)}, .auto_complete = false });
     var s: Stack = undefined;
     try s.init(null);
-    lock_probe_instance = s.inst;
-    lock_probe_hits = 0;
-    s.inst.processEvents();
-    try t.expectEqual(@as(u32, 1), lock_probe_hits);
-    // The pin is dropped again: the device frees normally.
-    try t.expectEqual(@as(u32, 1), s.device.object.refs.load(.monotonic));
+    try t.expectError(error.Timeout, s.device.hal.wait(1, 0));
+    try t.expectEqual(@as(u32, 0), fake.seen.wait_calls); // nothing to wait for
+    submitEmpty(s.device, 1);
+    try t.expectError(error.Timeout, s.device.hal.wait(2, 1000));
+    try t.expectEqual(@as(u64, 1), fake.seen.wait_value);
+    try t.expectEqual(@as(u64, 1000), fake.seen.wait_timeout_ns);
+    try s.device.hal.wait(1, 0); // the fake's wait succeeded: the GPU got there
+    try t.expectEqual(@as(u64, 1), try s.device.hal.completed());
     object.release(s.device);
     object.release(s.adapter);
     s.inst.releasePublic();
-    try t.expectEqual(@as(i32, 0), fake.seen.live_devices);
 }
 
 test "a loss found by processEvents is reported even when the ready list cannot grow" {
+    usePath(false); // the timeline is read with nothing submitted; a fence is not
+    defer usePath(null);
     var offset: usize = 0;
     while (offset < 4) : (offset += 1) {
         fake.reset(.{ .devices = &.{fakeDevice("gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)}, .counter_result = vc.VK_ERROR_DEVICE_LOST });

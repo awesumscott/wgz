@@ -550,6 +550,8 @@ test "GetCapabilities with nothing to report frees cleanly, and an adapter that 
 // ---------------------------------------------------------------- configure
 
 test "configure makes a two-image FIFO swapchain of the window's size, with the ring's semaphores, and unconfigure destroys it" {
+    dt.usePath(false); // the semaphore counts include the timeline
+    defer dt.usePath(null);
     var s: SRig = undefined;
     try s.init(.{});
     s.configure(640, 480);
@@ -572,6 +574,8 @@ test "configure makes a two-image FIFO swapchain of the window's size, with the 
 }
 
 test "mailbox asks for three images, a driver that makes more is used whole, and a surface limit is respected" {
+    dt.usePath(false); // the semaphore counts include the timeline
+    defer dt.usePath(null);
     var s: SRig = undefined;
     try s.init(.{ .extra_images = 1, .surface = .{ .max_images = 3 } });
     s.configureWith(s.config(64, 64, c.WGPUPresentMode_Mailbox));
@@ -724,6 +728,8 @@ test "a failed swapchain leaves the surface unconfigured, and says why by the ki
 }
 
 test "a semaphore that cannot be made fails the swapchain and leaves nothing behind" {
+    dt.usePath(false); // the semaphore counts include the timeline
+    defer dt.usePath(null);
     var s: SRig = undefined;
     try s.init(.{});
     for ([_]u32{ 0, 2, 4 }) |at| { // an acquire semaphore, the last one, a render-finished one
@@ -841,46 +847,50 @@ test "a configured surface keeps the device alive after every handle to it is re
 
 // ---------------------------------------------------------------- a frame
 
-test "a frame: the first submit waits for the acquire semaphore, the present transitions the image and shows what was drawn" {
-    var s: SRig = undefined;
-    try s.init(.{});
-    s.configure(640, 480);
-    const st = s.acquire();
-    try expectStatus(optimal, st);
-    try t.expectEqual(@as(u32, 640), port.wgpuTextureGetWidth(st.texture));
-    try t.expectEqual(@as(u32, 480), port.wgpuTextureGetHeight(st.texture));
-    try t.expectEqual(@as(c.WGPUTextureFormat, c.WGPUTextureFormat_BGRA8Unorm), port.wgpuTextureGetFormat(st.texture));
-    try t.expectEqual(@as(u32, 1), fake.seen.acquires);
-    try t.expectEqual(surface_mod.acquire_timeout_ns, fake.seen.acquire_timeout_ns);
-    try t.expectEqual(@as(u64, 100_000_000), fake.seen.acquire_timeout_ns);
+test "a frame: the first submit waits for the acquire semaphore, the present transitions the image and shows what was drawn, on both queue paths" {
+    for (dt.queue_paths) |fallback| {
+        dt.usePath(fallback);
+        defer dt.usePath(null);
+        var s: SRig = undefined;
+        try s.init(.{});
+        s.configure(640, 480);
+        const st = s.acquire();
+        try expectStatus(optimal, st);
+        try t.expectEqual(@as(u32, 640), port.wgpuTextureGetWidth(st.texture));
+        try t.expectEqual(@as(u32, 480), port.wgpuTextureGetHeight(st.texture));
+        try t.expectEqual(@as(c.WGPUTextureFormat, c.WGPUTextureFormat_BGRA8Unorm), port.wgpuTextureGetFormat(st.texture));
+        try t.expectEqual(@as(u32, 1), fake.seen.acquires);
+        try t.expectEqual(surface_mod.acquire_timeout_ns, fake.seen.acquire_timeout_ns);
+        try t.expectEqual(@as(u64, 100_000_000), fake.seen.acquire_timeout_ns);
 
-    try t.expect(s.draw(st.texture, load_clear));
-    try t.expectEqual(@as(u32, 1), fake.seen.last_submit_waits); // the draw waits for the image
-    const image = fake.swapchainImage(0, fake.seen.last_acquired_image);
-    try t.expectEqual(@as(vc.VkImageLayout, vc.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL), fake.imageLayout(image));
+        try t.expect(s.draw(st.texture, load_clear));
+        try t.expectEqual(@as(u32, 1), fake.seen.last_submit_waits); // the draw waits for the image
+        const image = fake.swapchainImage(0, fake.seen.last_acquired_image);
+        try t.expectEqual(@as(vc.VkImageLayout, vc.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL), fake.imageLayout(image));
 
-    try dt.eq(c.WGPUStatus_Success, s.present());
-    try t.expectEqual(@as(u32, 0), fake.seen.last_submit_waits); // the present submit has nothing left to wait for
-    try t.expectEqual(@as(u32, 1), fake.seen.binary_signals); // and signals the image's render-finished semaphore
-    try t.expectEqual(@as(u32, 1), fake.seen.presents);
-    try t.expectEqual(@as(u32, 1), fake.seen.presents_shown);
-    try t.expectEqual(@as(vc.VkImageLayout, vc.VK_IMAGE_LAYOUT_PRESENT_SRC_KHR), fake.imageLayout(image));
-    try t.expectEqualSlices(u8, &cleared_bgra, fake.seen.shown_pixels[0..4]);
-    try t.expectEqualStrings("displayed", fake.swapchainImageState(0, fake.seen.last_present_image));
-    // two image barriers: into the attachment layout from UNDEFINED, and on to PRESENT_SRC after the colour writes
-    try t.expectEqual(@as(u32, 2), fake.seen.image_barriers);
-    const into = fake.imageBarrier(0);
-    try t.expectEqual(@as(vc.VkImageLayout, vc.VK_IMAGE_LAYOUT_UNDEFINED), into.old);
-    try t.expectEqual(@as(vc.VkImageLayout, vc.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL), into.new);
-    // the transition chains to the wait on the acquire semaphore (ALL_COMMANDS): presentation is done with the image first
-    try t.expectEqual(@as(u64, vc.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT), into.src_stage);
-    const out = fake.imageBarrier(1);
-    try t.expectEqual(@as(vc.VkImageLayout, vc.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL), out.old);
-    try t.expectEqual(@as(vc.VkImageLayout, vc.VK_IMAGE_LAYOUT_PRESENT_SRC_KHR), out.new);
-    try t.expectEqual(@as(u64, vc.VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT), out.src_stage);
-    try t.expect(out.src_access & vc.VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT != 0);
-    port.wgpuTextureRelease(st.texture);
-    try s.deinit();
+        try dt.eq(c.WGPUStatus_Success, s.present());
+        try t.expectEqual(@as(u32, 0), fake.seen.last_submit_waits); // the present submit has nothing left to wait for
+        try t.expectEqual(@as(u32, 1), fake.seen.binary_signals); // and signals the image's render-finished semaphore
+        try t.expectEqual(@as(u32, 1), fake.seen.presents);
+        try t.expectEqual(@as(u32, 1), fake.seen.presents_shown);
+        try t.expectEqual(@as(vc.VkImageLayout, vc.VK_IMAGE_LAYOUT_PRESENT_SRC_KHR), fake.imageLayout(image));
+        try t.expectEqualSlices(u8, &cleared_bgra, fake.seen.shown_pixels[0..4]);
+        try t.expectEqualStrings("displayed", fake.swapchainImageState(0, fake.seen.last_present_image));
+        // two image barriers: into the attachment layout from UNDEFINED, and on to PRESENT_SRC after the colour writes
+        try t.expectEqual(@as(u32, 2), fake.seen.image_barriers);
+        const into = fake.imageBarrier(0);
+        try t.expectEqual(@as(vc.VkImageLayout, vc.VK_IMAGE_LAYOUT_UNDEFINED), into.old);
+        try t.expectEqual(@as(vc.VkImageLayout, vc.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL), into.new);
+        // the transition chains to the wait on the acquire semaphore (ALL_COMMANDS): presentation is done with the image first
+        try t.expectEqual(@as(u64, vc.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT), into.src_stage);
+        const out = fake.imageBarrier(1);
+        try t.expectEqual(@as(vc.VkImageLayout, vc.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL), out.old);
+        try t.expectEqual(@as(vc.VkImageLayout, vc.VK_IMAGE_LAYOUT_PRESENT_SRC_KHR), out.new);
+        try t.expectEqual(@as(u64, vc.VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT), out.src_stage);
+        try t.expect(out.src_access & vc.VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT != 0);
+        port.wgpuTextureRelease(st.texture);
+        try s.deinit();
+    }
 }
 
 test "the contents of an acquired image are undefined: a load becomes a clear to zero, every time the image comes round" {

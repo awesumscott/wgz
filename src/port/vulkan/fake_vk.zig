@@ -5,7 +5,8 @@
 //! for the hazard kernel (`fake/hazard.zig`), and runs what executes on the shared software GPU (`fake/gpu.zig`), which keeps the
 //! memory, the logs tests read and the violation count. A submission's recorded commands execute when the timeline counter reaches
 //! its serial (at once unless `auto_complete` is off, which leaves the counter to the test), and destroying, freeing or resetting
-//! what an unfinished submission uses is counted as a violation. Each device answers as the Vulkan version of its description
+//! what an unfinished submission uses is counted as a violation. A `vkQueueSubmit` (the 1.1 path's, which signals no timeline) takes
+//! the serial after the last one submitted, and its fence signals when the counter reaches it. Each device answers as the Vulkan version of its description
 //! (`api_version`): a Vulkan 1.2 or 1.3 entry point or structure used on a device below that version is a violation too. Global
 //! state, reset by every test; tests run one at a time.
 const std = @import("std");
@@ -34,15 +35,18 @@ pub const Config = struct {
     validation_layer: bool = false,
     /// Entry points the loader does not know.
     hidden: []const []const u8 = &.{},
+    /// What `vkWaitSemaphores` and `vkWaitForFences` answer, and `vkGetSemaphoreCounterValue` and `vkGetFenceStatus` when it is
+    /// not `SUCCESS`.
     wait_result: vc.VkResult = vc.VK_SUCCESS,
     counter_result: vc.VkResult = vc.VK_SUCCESS,
-    /// Called from inside `vkWaitSemaphores` and `vkGetSemaphoreCounterValue`, to check what the port holds while it is there.
+    /// Called from inside `vkWaitSemaphores` or `vkWaitForFences`, and `vkGetSemaphoreCounterValue` or `vkGetFenceStatus`, to check
+    /// what the port holds while it is there.
     on_wait: ?*const fn () void = null,
     on_counter: ?*const fn () void = null,
-    /// What `vkGetSemaphoreCounterValue` reports.
+    /// What `vkGetSemaphoreCounterValue` reports: the last serial the GPU finished.
     counter_value: u64 = 0,
-    /// Whether `vkQueueSubmit2` raises the timeline to the serial it signals at once (the GPU is infinitely fast). Off, the test
-    /// moves `counter_value` itself.
+    /// Whether `vkQueueSubmit2` and `vkQueueSubmit` raise the counter to the serial they submit at once (the GPU is infinitely
+    /// fast). Off, the test moves `counter_value` itself.
     auto_complete: bool = true,
     /// `VkMemoryRequirements.memoryTypeBits` and `alignment` of every buffer, and whether the driver prefers dedicated memory.
     type_bits: u32 = 0xFFFF_FFFF,
@@ -69,6 +73,8 @@ pub const Config = struct {
     on_present: ?*const fn () void = null,
     /// How many images the driver makes beyond the count a swapchain asks for.
     extra_images: u32 = 0,
+    /// What `vkCreateFence` and `vkResetFences` answer.
+    fence_result: vc.VkResult = vc.VK_SUCCESS,
     /// What `vkQueueWaitIdle` answers (after the queue drained).
     queue_idle_result: vc.VkResult = vc.VK_SUCCESS,
     /// Fails the creation of the binary semaphore with this index (counted from the last `reset`; the timeline is not binary).
@@ -179,6 +185,13 @@ pub const Seen = struct {
     /// The core features the device was created with (`VkPhysicalDeviceFeatures` of the chain's features2).
     core_features: vc.VkPhysicalDeviceFeatures = .{},
     timeline_semaphore_created: bool = false,
+    /// Calls of `vkGetSemaphoreCounterValue` and `vkWaitSemaphores`.
+    timeline_calls: u32 = 0,
+    /// Fences: live now, made, and the calls of `vkGetFenceStatus`.
+    live_fences: i32 = 0,
+    fence_creates: u32 = 0,
+    fence_reads: u32 = 0,
+    /// Waits (`vkWaitSemaphores` or `vkWaitForFences`): how many, and the timeout and serial of the last.
     wait_calls: u32 = 0,
     wait_timeout_ns: u64 = 0,
     wait_value: u64 = 0,
@@ -438,6 +451,8 @@ pub fn reset(c: Config) void {
     gpu.reset();
     device_version = vk.required_version;
     physical_versions = @splat(vk.required_version);
+    last_serial = 0;
+    fences = @splat(.{});
     queued_len = 0;
     for (&cmds) |*cmd| {
         cmd.ops.deinit(std.heap.page_allocator);
@@ -540,6 +555,44 @@ test "a Vulkan 1.2 or 1.3 call or structure on a 1.1 device is a violation, and 
     }
 }
 
+test "a fence signals when the GPU reaches its submission, and one reset or destroyed while that runs is a violation" {
+    const dev: Device = .{ .desc = .{} };
+    reset(.{ .devices = (&dev)[0..1], .auto_complete = false });
+    defer reset(.{});
+    const device = handle(vc.VkDevice, 0x3000);
+    var fence: vc.VkFence = null;
+    try std.testing.expectEqual(vc.VK_SUCCESS, impl.vkCreateFence(device, &.{ .sType = vc.VK_STRUCTURE_TYPE_FENCE_CREATE_INFO }, null, &fence));
+    try std.testing.expectEqual(vc.VK_TIMEOUT, impl.vkWaitForFences(device, 1, &fence, vc.VK_TRUE, 0)); // nothing signals it
+    const empty: vc.VkSubmitInfo = .{ .sType = vc.VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    try std.testing.expectEqual(vc.VK_SUCCESS, impl.vkQueueSubmit(null, 1, &empty, null));
+    try std.testing.expectEqual(vc.VK_SUCCESS, impl.vkQueueSubmit(null, 1, &empty, fence)); // serial 2
+    try std.testing.expectEqual(@as(u64, 2), seen.last_signal);
+    try std.testing.expectEqual(vc.VK_NOT_READY, impl.vkGetFenceStatus(device, fence));
+    config.counter_value = 1;
+    try std.testing.expectEqual(vc.VK_NOT_READY, impl.vkGetFenceStatus(device, fence));
+    try std.testing.expectEqual(@as(u32, 0), gpu.log.violations);
+    _ = impl.vkResetFences(device, 1, &fence); // its submission has not run
+    try std.testing.expectEqual(@as(u32, 1), gpu.log.violations);
+    try std.testing.expectEqual(vc.VK_SUCCESS, impl.vkQueueSubmit(null, 1, &empty, fence)); // serial 3
+    impl.vkDestroyFence(device, fence, null);
+    try std.testing.expectEqual(@as(u32, 2), gpu.log.violations);
+    try std.testing.expectEqual(vc.VK_SUCCESS, impl.vkCreateFence(device, &.{ .sType = vc.VK_STRUCTURE_TYPE_FENCE_CREATE_INFO }, null, &fence));
+    try std.testing.expectEqual(vc.VK_SUCCESS, impl.vkQueueSubmit(null, 1, &empty, fence)); // serial 4
+    try std.testing.expectEqual(vc.VK_SUCCESS, impl.vkWaitForFences(device, 1, &fence, vc.VK_TRUE, 1000));
+    try std.testing.expectEqual(@as(u64, 4), seen.wait_value);
+    try std.testing.expectEqual(vc.VK_SUCCESS, impl.vkGetFenceStatus(device, fence));
+    _ = impl.vkResetFences(device, 1, &fence);
+    try std.testing.expectEqual(vc.VK_NOT_READY, impl.vkGetFenceStatus(device, fence));
+    _ = impl.vkQueueSubmit(null, 1, &empty, fence);
+    _ = impl.vkQueueSubmit(null, 1, &empty, fence); // still pending: a violation
+    try std.testing.expectEqual(@as(u32, 3), gpu.log.violations);
+    config.counter_value = 99;
+    try std.testing.expectEqual(vc.VK_SUCCESS, impl.vkGetFenceStatus(device, fence)); // the GPU ran it
+    impl.vkDestroyFence(device, fence, null);
+    try std.testing.expectEqual(@as(u32, 3), gpu.log.violations);
+    try std.testing.expectEqual(@as(i32, 0), seen.live_fences);
+}
+
 test "the fake loader returns null for a name it does not implement or hides" {
     reset(.{});
     try std.testing.expect(lookup("vkNoSuchFunction") == null);
@@ -572,6 +625,121 @@ fn extension(name: []const u8) vc.VkExtensionProperties {
 
 fn deviceIndex(physical: vc.VkPhysicalDevice) usize {
     return @intFromPtr(physical) - 0x2000;
+}
+
+/// A semaphore a batch waits on, and at which stages.
+const SemWait = struct { semaphore: vc.VkSemaphore, stage: u64 };
+
+/// Queues one batch of a submission as serial `signal`: its waits, its command buffers and the binary semaphores it signals.
+fn batch(signal: u64, waits: []const SemWait, bufs: []const vc.VkCommandBuffer, binaries: []const vc.VkSemaphore) void {
+    if (seen.submits < seen.submit_cmds.len) seen.submit_cmds[seen.submits] = @intCast(bufs.len);
+    seen.submits += 1;
+    seen.last_submit_cmds = @intCast(bufs.len);
+    seen.last_signal = signal;
+    last_serial = @max(last_serial, signal);
+    var entry: Queued = .{ .serial = signal };
+    seen.submit_waits += @intCast(waits.len);
+    seen.last_submit_waits = @intCast(waits.len);
+    seen.binary_signals += @intCast(binaries.len);
+    for (waits) |w| waitBinary(w.semaphore, signal, w.stage);
+    for (binaries) |sg| signalBinary(sg, signal);
+    for (bufs) |buf| {
+        const idx = cmdIndex(buf);
+        entry.cmds[entry.n] = idx;
+        entry.n += 1;
+        cmds[idx].inflight = true;
+        for (cmds[idx].ops.items) |op| switch (op) {
+            .copy => |cp| {
+                gpu.bufs[cp.src].inflight = signal;
+                gpu.bufs[cp.dst].inflight = signal;
+            },
+            .fill => |f| gpu.bufs[f.dst].inflight = signal,
+            .barrier => |b| for (b.images[0..b.image_count]) |ib| {
+                gpu.imgs[ib.img].inflight = signal;
+            },
+            .buffer_image => |bi| {
+                gpu.bufs[bi.buf].inflight = signal;
+                gpu.imgs[bi.img].inflight = signal;
+            },
+            .image_image => |ii| {
+                gpu.imgs[ii.src].inflight = signal;
+                gpu.imgs[ii.dst].inflight = signal;
+            },
+            .clear_image => |cl| gpu.imgs[cl.img].inflight = signal,
+            .begin_rendering => |br| {
+                for (br.att[0..br.count]) |a| {
+                    markViewInflight(a.view, signal);
+                    if (a.resolve) |r| markViewInflight(r, signal);
+                }
+                if (br.depth) |a| markViewInflight(a.view, signal);
+                if (br.stencil) |a| markViewInflight(a.view, signal);
+            },
+            .reset_queries => |q| query_pools[q.pool].inflight = signal,
+            .write_timestamp => |q| query_pools[q.pool].inflight = signal,
+            .copy_queries => |q| {
+                query_pools[q.pool].inflight = signal;
+                gpu.bufs[q.dst].inflight = signal;
+            },
+            .end_rendering, .dispatch, .set_viewport, .set_scissor, .set_stencil_reference, .draw, .label_begin, .label_end => {},
+            .bind_vertex => |bv| gpu.bufs[bv.buffer].inflight = signal,
+            .bind_index => |bi| gpu.bufs[bi.buffer].inflight = signal,
+            .bind_pipeline => |bp| pipelines[bp.pipeline].inflight = signal,
+            .bind_sets => |bs| for (bs.sets[0..bs.count]) |si| {
+                sets[si].inflight = signal;
+                for (sets[si].written) |w| {
+                    const d = w orelse continue;
+                    switch (d) {
+                        .buffer => |x| gpu.bufs[x.buffer].inflight = signal,
+                        .image => |x| {
+                            views[x.view].inflight = signal;
+                            gpu.imgs[views[x.view].image].inflight = signal;
+                        },
+                        .sampler => |x| samplers[x.slot].inflight = signal,
+                    }
+                }
+            },
+        };
+    }
+    queued[queued_len] = entry;
+    queued_len += 1;
+    if (config.auto_complete) config.counter_value = @max(config.counter_value, signal);
+}
+
+const fence_tag = 0x100_0000;
+
+/// A fence: unsignalled until a submission takes it (`serial`), signalled once the GPU finishes that submission.
+const Fence = struct {
+    used: bool = false,
+    /// The serial of the submission that signals it (0: none since it was made or reset).
+    serial: u64 = 0,
+    /// Made signalled.
+    signaled: bool = false,
+};
+
+var fences: [64]Fence = @splat(.{});
+
+/// The last serial submitted, which a `vkQueueSubmit` counts on from.
+var last_serial: u64 = 0;
+
+fn fenceIndex(h: vc.VkFence) usize {
+    return (@intFromPtr(h) - fence_tag) / 8;
+}
+
+/// A submission takes `fence`: it signals when serial `serial` completes. A fence still pending or signalled is a violation.
+fn submitFence(fence: vc.VkFence, serial: u64) void {
+    const f = &fences[fenceIndex(fence)];
+    if (f.signaled or f.serial != 0) gpu.violate(@src());
+    f.serial = serial;
+}
+
+/// Whether `f` is signalled: made so, or its submission completed.
+fn fenceSignaled(f: *const Fence) bool {
+    return f.signaled or (f.serial != 0 and f.serial <= config.counter_value);
+}
+
+/// Whether the submission `f` belongs to has not run yet on a GPU that still runs.
+fn fenceRunning(f: *const Fence) bool {
+    return !gpu.dead and f.serial > gpu.executed_through;
 }
 
 const impl = struct {
@@ -789,6 +957,7 @@ const impl = struct {
 
     pub fn vkGetSemaphoreCounterValue(_: vc.VkDevice, _: vc.VkSemaphore, out: [*c]u64) callconv(.c) vc.VkResult {
         needs(device_version, 2, @src());
+        seen.timeline_calls += 1;
         if (config.on_counter) |f| f();
         if (config.counter_result == vc.VK_ERROR_DEVICE_LOST) gpu.dead = true;
         syncExecute();
@@ -798,6 +967,7 @@ const impl = struct {
 
     pub fn vkWaitSemaphores(_: vc.VkDevice, info: [*c]const vc.VkSemaphoreWaitInfo, timeout: u64) callconv(.c) vc.VkResult {
         needs(device_version, 2, @src());
+        seen.timeline_calls += 1;
         if (config.on_wait) |f| f();
         seen.wait_calls += 1;
         seen.wait_timeout_ns = timeout;
@@ -1250,80 +1420,89 @@ const impl = struct {
         needs(device_version, 3, @src());
         if (failNow()) return config.fail_result;
         for (submits[0..count]) |sub| {
-            if (seen.submits < seen.submit_cmds.len) seen.submit_cmds[seen.submits] = sub.commandBufferInfoCount;
-            seen.submits += 1;
-            seen.last_submit_cmds = sub.commandBufferInfoCount;
             const signal = sub.pSignalSemaphoreInfos[0].value;
-            seen.last_signal = signal;
-            var entry: Queued = .{ .serial = signal };
-            seen.submit_waits += sub.waitSemaphoreInfoCount;
-            seen.last_submit_waits = sub.waitSemaphoreInfoCount;
-            if (sub.signalSemaphoreInfoCount > 1) seen.binary_signals += sub.signalSemaphoreInfoCount - 1;
-            if (sub.waitSemaphoreInfoCount != 0) for (sub.pWaitSemaphoreInfos[0..sub.waitSemaphoreInfoCount]) |w| waitBinary(w.semaphore, signal, w.stageMask);
-            if (sub.signalSemaphoreInfoCount > 1) for (sub.pSignalSemaphoreInfos[1..sub.signalSemaphoreInfoCount]) |sg| signalBinary(sg.semaphore, signal);
-            for (sub.pCommandBufferInfos[0..sub.commandBufferInfoCount]) |ci| {
-                const idx = cmdIndex(ci.commandBuffer);
-                entry.cmds[entry.n] = idx;
-                entry.n += 1;
-                cmds[idx].inflight = true;
-                for (cmds[idx].ops.items) |op| switch (op) {
-                    .copy => |cp| {
-                        gpu.bufs[cp.src].inflight = signal;
-                        gpu.bufs[cp.dst].inflight = signal;
-                    },
-                    .fill => |f| gpu.bufs[f.dst].inflight = signal,
-                    .barrier => |b| for (b.images[0..b.image_count]) |ib| {
-                        gpu.imgs[ib.img].inflight = signal;
-                    },
-                    .buffer_image => |bi| {
-                        gpu.bufs[bi.buf].inflight = signal;
-                        gpu.imgs[bi.img].inflight = signal;
-                    },
-                    .image_image => |ii| {
-                        gpu.imgs[ii.src].inflight = signal;
-                        gpu.imgs[ii.dst].inflight = signal;
-                    },
-                    .clear_image => |cl| gpu.imgs[cl.img].inflight = signal,
-                    .begin_rendering => |br| {
-                        for (br.att[0..br.count]) |a| {
-                            markViewInflight(a.view, signal);
-                            if (a.resolve) |r| markViewInflight(r, signal);
-                        }
-                        if (br.depth) |a| markViewInflight(a.view, signal);
-                        if (br.stencil) |a| markViewInflight(a.view, signal);
-                    },
-                    .reset_queries => |q| query_pools[q.pool].inflight = signal,
-                    .write_timestamp => |q| query_pools[q.pool].inflight = signal,
-                    .copy_queries => |q| {
-                        query_pools[q.pool].inflight = signal;
-                        gpu.bufs[q.dst].inflight = signal;
-                    },
-                    .end_rendering, .dispatch, .set_viewport, .set_scissor, .set_stencil_reference, .draw, .label_begin, .label_end => {},
-                    .bind_vertex => |bv| gpu.bufs[bv.buffer].inflight = signal,
-                    .bind_index => |bi| gpu.bufs[bi.buffer].inflight = signal,
-                    .bind_pipeline => |bp| pipelines[bp.pipeline].inflight = signal,
-                    .bind_sets => |bs| for (bs.sets[0..bs.count]) |si| {
-                        sets[si].inflight = signal;
-                        for (sets[si].written) |w| {
-                            const d = w orelse continue;
-                            switch (d) {
-                                .buffer => |x| gpu.bufs[x.buffer].inflight = signal,
-                                .image => |x| {
-                                    views[x.view].inflight = signal;
-                                    gpu.imgs[views[x.view].image].inflight = signal;
-                                },
-                                .sampler => |x| samplers[x.slot].inflight = signal,
-                            }
-                        }
-                    },
-                };
-            }
-            queued[queued_len] = entry;
-            queued_len += 1;
-            if (config.auto_complete) config.counter_value = @max(config.counter_value, signal);
+            var bufs: [2]vc.VkCommandBuffer = undefined;
+            for (bufs[0..sub.commandBufferInfoCount], 0..) |*b, i| b.* = sub.pCommandBufferInfos[i].commandBuffer;
+            var waits: [8]SemWait = undefined;
+            for (waits[0..sub.waitSemaphoreInfoCount], 0..) |*x, i| x.* = .{ .semaphore = sub.pWaitSemaphoreInfos[i].semaphore, .stage = sub.pWaitSemaphoreInfos[i].stageMask };
+            var binaries: [2]vc.VkSemaphore = undefined;
+            const n_binary = sub.signalSemaphoreInfoCount -| 1;
+            for (binaries[0..n_binary], 1..) |*x, i| x.* = sub.pSignalSemaphoreInfos[i].semaphore;
+            batch(signal, waits[0..sub.waitSemaphoreInfoCount], bufs[0..sub.commandBufferInfoCount], binaries[0..n_binary]);
         }
         syncExecute();
         return vc.VK_SUCCESS;
+    }
+
+    pub fn vkQueueSubmit(_: vc.VkQueue, count: u32, submits: [*c]const vc.VkSubmitInfo, fence: vc.VkFence) callconv(.c) vc.VkResult {
+        if (failNow()) return config.fail_result;
+        for (submits[0..count]) |sub| {
+            var waits: [8]SemWait = undefined;
+            for (waits[0..sub.waitSemaphoreCount], 0..) |*w, i| w.* = .{ .semaphore = sub.pWaitSemaphores[i], .stage = sub.pWaitDstStageMask[i] };
+            const bufs: []const vc.VkCommandBuffer = if (sub.commandBufferCount == 0) &.{} else sub.pCommandBuffers[0..sub.commandBufferCount];
+            const binaries: []const vc.VkSemaphore = if (sub.signalSemaphoreCount == 0) &.{} else sub.pSignalSemaphores[0..sub.signalSemaphoreCount];
+            batch(last_serial + 1, waits[0..sub.waitSemaphoreCount], bufs, binaries);
+        }
+        if (fence != null) submitFence(fence, last_serial);
+        syncExecute();
+        return vc.VK_SUCCESS;
+    }
+
+    pub fn vkCreateFence(_: vc.VkDevice, info: [*c]const vc.VkFenceCreateInfo, _: [*c]const vc.VkAllocationCallbacks, out: [*c]vc.VkFence) callconv(.c) vc.VkResult {
+        if (config.fence_result != vc.VK_SUCCESS) return config.fence_result;
+        const i = freeSlot(&fences) orelse return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
+        fences[i] = .{ .used = true, .signaled = info.*.flags & vc.VK_FENCE_CREATE_SIGNALED_BIT != 0 };
+        out.* = handle(vc.VkFence, fence_tag + i * 8);
+        seen.live_fences += 1;
+        seen.fence_creates += 1;
+        return vc.VK_SUCCESS;
+    }
+
+    pub fn vkDestroyFence(_: vc.VkDevice, fence: vc.VkFence, _: [*c]const vc.VkAllocationCallbacks) callconv(.c) void {
+        const f = &fences[fenceIndex(fence)];
+        std.debug.assert(f.used);
+        if (fenceRunning(f)) gpu.violate(@src());
+        f.* = .{};
+        seen.live_fences -= 1;
+    }
+
+    pub fn vkResetFences(_: vc.VkDevice, count: u32, list: [*c]const vc.VkFence) callconv(.c) vc.VkResult {
+        if (config.fence_result != vc.VK_SUCCESS) return config.fence_result;
+        for (list[0..count]) |fence| {
+            const f = &fences[fenceIndex(fence)];
+            if (fenceRunning(f)) gpu.violate(@src());
+            f.serial = 0;
+            f.signaled = false;
+        }
+        return vc.VK_SUCCESS;
+    }
+
+    pub fn vkGetFenceStatus(_: vc.VkDevice, fence: vc.VkFence) callconv(.c) vc.VkResult {
+        if (config.on_counter) |f| f();
+        seen.fence_reads += 1;
+        if (config.counter_result == vc.VK_ERROR_DEVICE_LOST) gpu.dead = true;
+        syncExecute();
+        if (config.counter_result != vc.VK_SUCCESS) return config.counter_result;
+        return if (fenceSignaled(&fences[fenceIndex(fence)])) vc.VK_SUCCESS else vc.VK_NOT_READY;
+    }
+
+    pub fn vkWaitForFences(_: vc.VkDevice, count: u32, list: [*c]const vc.VkFence, _: vc.VkBool32, timeout: u64) callconv(.c) vc.VkResult {
+        if (config.on_wait) |f| f();
+        if (gpu.bad(count != 1, @src())) return vc.VK_ERROR_UNKNOWN;
+        const f = &fences[fenceIndex(list[0])];
+        seen.wait_calls += 1;
+        seen.wait_timeout_ns = timeout;
+        seen.wait_value = f.serial;
+        // A fence no submission signals can only time out.
+        if (!f.signaled and f.serial == 0) {
+            syncExecute();
+            return vc.VK_TIMEOUT;
+        }
+        // A wait that succeeds means the GPU got there.
+        if (config.wait_result == vc.VK_SUCCESS) config.counter_value = @max(config.counter_value, f.serial);
+        if (config.wait_result == vc.VK_ERROR_DEVICE_LOST) gpu.dead = true;
+        syncExecute();
+        return config.wait_result;
     }
 
     // ------------------------------------------------------------ shaders, descriptors, compute pipelines

@@ -167,6 +167,7 @@ pub fn expectNothingLive() !void {
     try t.expectEqual(@as(i32, 0), fake.seen.live_memories);
     try t.expectEqual(@as(i32, 0), fake.seen.live_pools);
     try t.expectEqual(@as(i32, 0), fake.seen.live_semaphores);
+    try t.expectEqual(@as(i32, 0), fake.seen.live_fences);
     try t.expectEqual(@as(i32, 0), fake.seen.live_surfaces);
     try t.expectEqual(@as(i32, 0), fake.seen.live_swapchains);
     try t.expectEqual(@as(i32, 0), fake.seen.live_shaders);

@@ -6,6 +6,7 @@ const fault = @import("fault");
 const object = @import("object.zig");
 const instance_mod = @import("instance.zig");
 const fake = @import("vulkan/fake_vk.zig");
+const vc = @import("vk.zig").c;
 const dt = @import("driver_tests.zig");
 const bt = @import("buffer_tests.zig");
 const port = @import("port.zig");
@@ -37,69 +38,105 @@ test "a failDriver creation fault makes an invalid buffer with an out-of-memory 
     }
 }
 
-test "a submit that fails with DEVICE_LOST waits for the queue, loses the device and frees everything" {
+test "a submit that fails with DEVICE_LOST waits for the queue, loses the device and frees everything, on both queue paths" {
     fault.reset();
     defer fault.reset();
-    var rig: Rig = undefined;
-    try rig.init(.{ .auto_complete = false });
-    const a = rig.buffer(copy_src | copy_dst, 256);
-    const b = rig.buffer(copy_src | copy_dst, 256);
-    rig.copy(a, 0, b, 0, 256); // still running on the fake GPU when the next submit fails
-    fault.failDriver(.queue_submit, 0);
-    rig.copy(b, 0, a, 0, 256);
-    try t.expect(fault.driverInjected());
-    try t.expectEqual(@as(u32, 1), fake.seen.queue_idle_waits);
-    try t.expect(rig.device.isLost());
-    rig.pump();
-    try t.expectEqual(@as(usize, 1), rig.dev_result.lost_calls);
-    var want: [128]u8 = undefined;
-    try t.expectEqualStrings(try std.fmt.bufPrint(&want, "the device was lost: {s} failed with DeviceLost", .{rig.device.hal.callName(.submit)}), rig.dev_result.lost_text[0..rig.dev_result.lost_len]);
-    port.wgpuBufferRelease(a);
-    port.wgpuBufferRelease(b);
-    try rig.deinit();
+    for (dt.queue_paths) |fallback| {
+        dt.usePath(fallback);
+        defer dt.usePath(null);
+        var rig: Rig = undefined;
+        try rig.init(.{ .auto_complete = false });
+        const a = rig.buffer(copy_src | copy_dst, 256);
+        const b = rig.buffer(copy_src | copy_dst, 256);
+        rig.copy(a, 0, b, 0, 256); // still running on the fake GPU when the next submit fails
+        fault.failDriver(.queue_submit, 0);
+        rig.copy(b, 0, a, 0, 256);
+        try t.expect(fault.driverInjected());
+        try t.expectEqual(@as(u32, 1), fake.seen.queue_idle_waits);
+        try t.expect(rig.device.isLost());
+        rig.pump();
+        try t.expectEqual(@as(usize, 1), rig.dev_result.lost_calls);
+        var want: [128]u8 = undefined;
+        try t.expectEqualStrings(try std.fmt.bufPrint(&want, "the device was lost: {s} failed with DeviceLost", .{rig.device.hal.callName(.submit)}), rig.dev_result.lost_text[0..rig.dev_result.lost_len]);
+        try t.expectEqualStrings(if (fallback) "vkQueueSubmit" else "vkQueueSubmit2", rig.device.hal.callName(.submit));
+        port.wgpuBufferRelease(a);
+        port.wgpuBufferRelease(b);
+        try rig.deinit();
+        fault.reset();
+    }
 }
 
-test "a hung submission makes poll(true) wait out the lowered hang timeout and lose the device; its work then retires" {
+test "a hung submission makes poll(true) give up within the lowered hang timeout and lose the device; its work then retires, on both queue paths" {
     fault.reset();
     defer fault.reset();
+    for (dt.queue_paths) |fallback| {
+        dt.usePath(fallback);
+        defer dt.usePath(null);
+        var rig: Rig = undefined;
+        try rig.init(.{});
+        const buf = rig.buffer(copy_dst | map_read, 256);
+        fault.hangTimeoutMs(5);
+        fault.hangAfterSubmit(0);
+        rig.write(buf, 0, &@as([16]u8, @splat(1)));
+        var rec: bt.MapRecord = .{};
+        rig.map(buf, c.WGPUMapMode_Read, 0, 256, &rec, process);
+        try t.expect(port.wgpuDevicePoll(rig.dev, 1, null) != 0); // lost: nothing left that can finish
+        // The hung serial is waited for as a value no submission signals: the timeline's largest, or past the newest fence.
+        try t.expectEqual(@as(u64, if (fallback) 1 else std.math.maxInt(u64)), fake.seen.wait_value);
+        try t.expectEqual(@as(u64, 5 * std.time.ns_per_ms), fake.seen.wait_timeout_ns);
+        try t.expect(rig.device.isLost());
+        rig.pump();
+        try t.expectEqual(@as(usize, 1), rig.dev_result.lost_calls);
+        try t.expectEqualStrings("the device hung: submission 1 did not complete within 5 ms", rig.dev_result.lost_text[0..rig.dev_result.lost_len]);
+        try t.expectEqual(@as(u32, 1), rec.calls);
+        try t.expectEqual(@as(c.WGPUMapAsyncStatus, c.WGPUMapAsyncStatus_Aborted), rec.status);
+        try t.expectEqual(@as(u64, 1), rig.device.completed); // lost, what the GPU finished is read as it is again
+        port.wgpuBufferRelease(buf);
+        try rig.deinit();
+        fault.reset();
+    }
+}
+
+test "a hung submission still running is waited for with the lowered hang timeout on the 1.1 path" {
+    fault.reset();
+    defer fault.reset();
+    dt.usePath(true);
+    defer dt.usePath(null);
     var rig: Rig = undefined;
-    try rig.init(.{});
-    const buf = rig.buffer(copy_dst | map_read, 256);
+    try rig.init(.{ .auto_complete = false, .wait_result = vc.VK_TIMEOUT });
     fault.hangTimeoutMs(5);
     fault.hangAfterSubmit(0);
-    rig.write(buf, 0, &@as([16]u8, @splat(1)));
-    var rec: bt.MapRecord = .{};
-    rig.map(buf, c.WGPUMapMode_Read, 0, 256, &rec, process);
-    try t.expect(port.wgpuDevicePoll(rig.dev, 1, null) != 0); // lost: nothing left that can finish
-    try t.expectEqual(@as(u64, std.math.maxInt(u64)), fake.seen.wait_value);
+    dt.submitEmpty(rig.device, 1);
+    try t.expect(port.wgpuDevicePoll(rig.dev, 1, null) != 0);
+    try t.expectEqual(@as(u64, 1), fake.seen.wait_value); // the newest fence, the hung submission's
     try t.expectEqual(@as(u64, 5 * std.time.ns_per_ms), fake.seen.wait_timeout_ns);
     try t.expect(rig.device.isLost());
     rig.pump();
-    try t.expectEqual(@as(usize, 1), rig.dev_result.lost_calls);
     try t.expectEqualStrings("the device hung: submission 1 did not complete within 5 ms", rig.dev_result.lost_text[0..rig.dev_result.lost_len]);
-    try t.expectEqual(@as(u32, 1), rec.calls);
-    try t.expectEqual(@as(c.WGPUMapAsyncStatus, c.WGPUMapAsyncStatus_Aborted), rec.status);
-    try t.expectEqual(@as(u64, 1), rig.device.completed); // lost, the timeline is read as it is again
-    port.wgpuBufferRelease(buf);
     try rig.deinit();
 }
 
-test "without a hang the lowered timeout is only the wait's bound" {
+test "without a hang the lowered timeout is only the wait's bound, on both queue paths" {
     fault.reset();
     defer fault.reset();
-    var rig: Rig = undefined;
-    try rig.init(.{ .auto_complete = false });
-    const a = rig.buffer(copy_src | copy_dst, 256);
-    const b = rig.buffer(copy_src | copy_dst, 256);
-    fault.hangTimeoutMs(7);
-    rig.copy(a, 0, b, 0, 256);
-    try t.expect(port.wgpuDevicePoll(rig.dev, 1, null) != 0);
-    try t.expectEqual(@as(u64, 1), fake.seen.wait_value);
-    try t.expectEqual(@as(u64, 7 * std.time.ns_per_ms), fake.seen.wait_timeout_ns);
-    try t.expect(!rig.device.isLost());
-    port.wgpuBufferRelease(a);
-    port.wgpuBufferRelease(b);
-    try rig.deinit();
+    for (dt.queue_paths) |fallback| {
+        dt.usePath(fallback);
+        defer dt.usePath(null);
+        var rig: Rig = undefined;
+        try rig.init(.{ .auto_complete = false });
+        const a = rig.buffer(copy_src | copy_dst, 256);
+        const b = rig.buffer(copy_src | copy_dst, 256);
+        fault.hangTimeoutMs(7);
+        rig.copy(a, 0, b, 0, 256);
+        try t.expect(port.wgpuDevicePoll(rig.dev, 1, null) != 0);
+        try t.expectEqual(@as(u64, 1), fake.seen.wait_value);
+        try t.expectEqual(@as(u64, 7 * std.time.ns_per_ms), fake.seen.wait_timeout_ns);
+        try t.expect(!rig.device.isLost());
+        port.wgpuBufferRelease(a);
+        port.wgpuBufferRelease(b);
+        try rig.deinit();
+        fault.reset();
+    }
 }
 
 /// A device, a buffer written, copied and read back, through the instance allocator; every step may fail. Leaks panic in the
@@ -157,15 +194,19 @@ fn failedOnlyByFault() !void {
     try t.expect(fault.hostAllocInjected());
 }
 
-test "failHostAlloc fails each instance allocation in turn and nothing leaks (the leak check panics otherwise)" {
+test "failHostAlloc fails each instance allocation in turn and nothing leaks (the leak check panics otherwise), on both queue paths" {
     fault.reset();
     defer fault.reset();
-    var k: u64 = 0;
-    while (true) : (k += 1) {
-        fault.reset();
-        fault.failHostAlloc(k);
-        try hostScenario();
-        if (!fault.hostAllocInjected()) break;
+    for (dt.queue_paths) |fallback| {
+        dt.usePath(fallback);
+        defer dt.usePath(null);
+        var k: u64 = 0;
+        while (true) : (k += 1) {
+            fault.reset();
+            fault.failHostAlloc(k);
+            try hostScenario();
+            if (!fault.hostAllocInjected()) break;
+        }
+        try t.expect(k > 10);
     }
-    try t.expect(k > 10);
 }
