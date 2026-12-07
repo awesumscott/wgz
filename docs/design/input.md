@@ -1,6 +1,6 @@
 # Input: the standalone module, key table, composition cancel, Windows fake IME
 
-Decisions for six tasks prism filed on 2026-12-06 (01M9746J7, 01M970BY31, 01M970BY3T, 01M972PRB, 01M972PRC, 01M972PRA). Nothing here is built. The Linux halves of the cancel and of the fake daemon's export are in `linux-window.md` (IME; Testing).
+Decisions for six tasks prism filed on 2026-12-06 (01M9746J7, 01M970BY31, 01M970BY3T, 01M972PRB, 01M972PRC, 01M972PRA), all built as written here. The Linux halves of the cancel and of the fake daemon's export are in `linux-window.md` (IME; Testing).
 
 ## `wgz_input`, a package of its own (01M9746J7)
 
@@ -27,7 +27,7 @@ Decisions for six tasks prism filed on 2026-12-06 (01M9746J7, 01M970BY31, 01M970
 - It is the JIS key left of right Shift and the ABNT2 key in the same place (Chromium `dom_code_data.inc`, the same four codes).
 - Appended after `numpad_equal`, so every existing ordinal, and the shim's `KEY_CODES` index of every existing key, is unchanged.
 - Touches `scan_base`, `evdev_base` (the round-trip test demands a code for every named key), `KEY_CODES` in `web/wgz.js` (checked against the enum by `web-test`).
-- `IntlYen` (0x7D, evdev 124) and the other JIS and ABNT keys stay unmapped; a task of their own.
+- The other JIS and ABNT keys followed, appended the same way: `intl_yen` (0x7D, evdev 124), `convert`, `non_convert`, `kana_mode` and `numpad_comma`.
 
 ## UTF-16 pairing for `WM_CHAR` (01M970BY3T)
 
@@ -35,14 +35,7 @@ Decisions for six tasks prism filed on 2026-12-06 (01M9746J7, 01M970BY31, 01M970
 
 ## Cancelling the composition (01M972PRB)
 
-What the code does today, mid-composition:
-
-| | `setTextInput(false)` | focus loss |
-|---|---|---|
-| Win32 | `ImmAssociateContext(hwnd, null)`, empty `preedit`. No `ImmNotifyIME`: the default context keeps its string and has it again when the IME is re-attached. | empty `preedit` only |
-| X11 | `FocusOut`, empty `preedit`. No `Reset`. ibus commits a commit-mode preedit on `FocusOut` (`bus_input_context_focus_out`), and that `CommitText` is typed as `text` if text input is still on. | the same |
-
-Neither is a cancel, and an off then on before the window thread pumps is coalesced away on both (one atomic flag), so a documented guarantee on `setTextInput(false)` cannot serve a consumer that moves between two fields with text input on. Hence a call.
+Before this, neither `setTextInput(false)` nor focus loss cancelled (Win32 detached the context, which kept its string; X11 sent `FocusOut`, on which ibus commits), and an off then on before the window thread pumps is coalesced away (one atomic flag), so no guarantee on `setTextInput(false)` could serve a consumer moving between two fields with text input on. Hence a call:
 
 - `ChildWindow.cancelComposition()` on every backend with a window (`web.cancelComposition()` on the web). Any thread; a counter, so it is never coalesced with `setTextInput`; applied by the window thread at its next pump (Win32: the posted `WM_WGZ_TEXT_INPUT`; X11: the eventfd). Nothing without `ChildOptions.keyboard`, with text input off, or without focus.
 - It discards. The IME's composition ends uncommitted, text input stays on, the IME stays attached and focused, and the caret rectangle stands.
@@ -50,12 +43,13 @@ Neither is a cancel, and an off then on before the window thread pumps is coales
 - What the consumer receives: one empty `preedit` if a non-empty one was delivered and not yet cleared, else nothing; no `text` from the cancelled composition. A `preedit` queued before the window thread applied the call precedes the empty one, so the last event of the old composition is always the empty one.
 - wgz also cancels whenever it ends the composition on its own account:
   - `setTextInput(false)`, on every window, before detaching.
-- Focus loss commits (owner ruling 2026-12-06: a half-typed Hangul syllable is kept, as browsers and native edit controls do). On a window that delivers `preedit` (Win32 and X11 with `ChildOptions.preedit`; Wayland and macOS always), wgz delivers the empty `preedit`, then the last `preedit`'s text as `text`, then cancels the IME's composition as above so the daemon or IME cannot commit it a second time, then the key releases and `focus == false`. wgz commits from its own copy rather than asking the IME (`CPS_COMPLETE`, ibus `FocusOut`), because neither fcitx5 nor every engine commits on request, and this way the order and the text are the same on every platform.
+- Focus loss commits (owner ruling 2026-12-06: a half-typed Hangul syllable is kept, as browsers and native edit controls do). On a window that delivers `preedit` (Win32 and X11 with `ChildOptions.preedit`; Wayland and macOS always), wgz delivers the empty `preedit`, then the composition's text as `text` (its own unclipped copy, up to `ime.max_composition_bytes` UTF-8 bytes on X11 and `Composition.max_units` UTF-16 units on Win32, where a `preedit` holds 256 bytes), then cancels the IME's composition as above so the daemon or IME cannot commit it a second time, then the key releases and `focus == false`. wgz commits from its own copy rather than asking the IME (`CPS_COMPLETE`, ibus `FocusOut`), because neither fcitx5 nor every engine commits on request, and this way the order and the text are the same on every platform.
   - Where the system draws the composition, focus loss stays the IME's business. On X11 an ibus commit-mode engine commits on `FocusOut`; that `text` is delivered even though it arrives after `focus == false`.
-- Win32: `ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0)`, then `clearPreedit`. The IME's own `WM_IME_COMPOSITION` (empty) and `WM_IME_ENDCOMPOSITION` clear it first when it sends them; either way one empty `preedit`. `CPS_CANCEL` produces no result string, so no `WM_CHAR`.
+- Win32: `ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0)`, then `clearPreedit`. The IME's own `WM_IME_COMPOSITION` (empty) and `WM_IME_ENDCOMPOSITION` clear it first when it sends them; either way one empty `preedit`. `CPS_CANCEL` produces no result string; an IME that makes one anyway has the `WM_IME_COMPOSITION` it sends during the call dropped, so no `WM_CHAR`. A composition that reaches the window without the focus (posted before `WM_KILLFOCUS`, or sent after it) is cancelled, not delivered.
+  - The window thread clears the posted-message flag with a swap, not a store: a store can be ordered after its loads of the request, and a caller that still saw the flag set would post nothing.
 - X11: `linux-window.md`, IME.
 - Wayland (W4): `disable`, `commit`, `enable`, the rectangle, `commit`; text-input-v3 resets its state on `enable`. macOS: `discardMarkedText` and the clearing `preedit`, as its `setTextInput(false)` already does.
-- Web: its own task (the shim must swallow the `compositionend` data of the composition it ended).
+- Web: `web.cancelComposition()`; the shim swallows the `compositionend` data of the composition it ended.
 
 ## A fake IME on Windows (01M972PRC)
 
@@ -64,13 +58,13 @@ Neither is a cancel, and an off then on before the window thread pumps is coales
 - So the fake sits in the process, on both sides of `ChildWindow`: it sends the window the messages an IME sends, and it answers the IMM calls the window makes.
 - The seam: `ChildWindow.imm: *const Imm`, a table of the calls `surface_win32.zig` makes about the IME, defaulting to the system's: `getContext`, `releaseContext`, `associateContext`, `associateContextEx`, `setCompositionWindow`, `setCandidateWindow`, `getCompositionString`, `notify`, and `defProc` (`DefWindowProcW` for the `WM_IME_*` messages only). It replaces `composition_source`, which stood in for the whole of `readComposition`; with the table that function's own code (byte counts, the caret clamp, the missing-attributes case) runs against the fake.
 - `wgz.win32.testing.FakeIme` (`src/win32_testing.zig`), the counterpart of `wgz.linux.testing.ime`:
-  - `attach(child, .{ .result = .sent | .posted })` installs the table; `detach` restores the system's.
+  - `attach(child, .{ .result = .sent | .posted, .cancel_commits = false })` installs the table; `detach` restores the system's.
   - `compose(text, cursor, target)`: UTF-8 in, held as UTF-16 with the caret and an optional target clause as `ATTR_TARGET_CONVERTED`; sends `WM_IME_STARTCOMPOSITION` when none is open, then `WM_IME_COMPOSITION` with `GCS_COMPSTR | GCS_COMPATTR | GCS_CURSORPOS`.
   - `commit(text, next)`: `WM_IME_COMPOSITION` with `GCS_RESULTSTR`, and `GCS_COMPSTR` too when `next` continues composing (the Korean shape); else `WM_IME_ENDCOMPOSITION` after it. The result's UTF-16 units reach the window as `WM_CHAR`, from inside `defProc` (`.sent`) or posted ahead of the composition message (`.posted`): the two ways `DefWindowProc` may deliver them, which the posted `WM_WGZ_COMPOSITION` ordering exists for.
   - `cancel()`: the user's Escape: an empty `WM_IME_COMPOSITION`, then `WM_IME_ENDCOMPOSITION`.
-  - `notify(CPS_CANCEL)` from the window does what `cancel()` does and is counted.
+  - `notify(CPS_CANCEL)` from the window does what `cancel()` does and is counted; with `cancel_commits` it commits the composition instead, as `commit` would, the counterpart of the Linux fake's `reset_commits`.
   - While the window has detached the context, `compose` and `commit` send nothing and return false.
-  - Read back: `attached()`, `composing()`, `cancels()`, `compositionForm()` and `candidateForm()` (the caret rectangle as placed), `compositionWindowShown()` (whether `WM_IME_SETCONTEXT` reached `defProc` with `ISC_SHOWUICOMPOSITIONWINDOW`; the test sends that message itself).
+  - Read back: `attached()`, `composing()`, `cancels()`, `results()` and `charsDelivered()` (result strings sent, and the `WM_CHAR` units `defProc` delivered for them), `compositionForm()` and `candidateForm()` (the caret rectangle as placed), `compositionWindowShown()` (whether `WM_IME_SETCONTEXT` reached `defProc` with `ISC_SHOWUICOMPOSITIONWINDOW`; the test sends that message itself).
   - Messages go by `SendMessageW`, so a call from another thread returns once the window thread has handled them; the fake's state is written before the send and read only inside it.
 - End to end means from the window's messages to the consumer's `InputQueue`. Not covered, and still on the README's untested list: imm32 and TSF themselves, a real IME's message order, candidate placement on screen.
 - wgz's own preedit tests move onto it, each in both result modes, and gain: a supplementary-plane commit (two `WM_CHAR` units, one `text`), the caret rectangle reaching both forms, attach and detach following `setTextInput`, the composition window suppressed only with `ChildOptions.preedit`, and the cancel cases above.
