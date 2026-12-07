@@ -921,7 +921,10 @@ pub fn prepareCharState(state: *[256]u8, drop_altgr: bool) void {
     };
 }
 
-/// Assembles UTF-16 code units (WM_CHAR delivers one at a time) into codepoints. Unpaired surrogates are dropped.
+/// The fold of the `WM_CHAR`/`WM_SYSCHAR` stream: assembles UTF-16 code units, which the messages deliver one at a time, into
+/// codepoints, carrying a high surrogate across calls. Unpaired surrogates are dropped, not replaced with U+FFFD. Reset it by
+/// assigning `.{}` on focus loss (`WM_KILLFOCUS`), so half a pair never joins a unit typed after the focus returns. It does not
+/// filter: pass what `push` returns through `isTextCodepoint` before treating it as text.
 pub const Utf16Assembler = struct {
     high: u16 = 0,
 
