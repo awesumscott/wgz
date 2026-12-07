@@ -231,6 +231,19 @@ test "DXC's validator accepts inter-stage signatures in fixed registers, with ga
     }) |src| _ = try validateWgsl("interstage", src, .{});
 }
 
+test "DXC's validator accepts workgroup zeroing in strided loops, under an if and by the first invocation" {
+    try ready();
+    _ = try validateWgsl("workgroup zeroing",
+        \\struct S { v: vec2f, n: array<u32, 3> }
+        \\var<workgroup> w: array<S, 5>;
+        \\var<workgroup> m: array<array<i32, 4>, 3>;
+        \\var<workgroup> one: mat2x2f;
+        \\var<workgroup> few: array<bool, 2>;
+        \\var<workgroup> big: array<f32, 4096>;
+        \\@compute @workgroup_size(4) fn main() { w[1].n[2] = u32(m[2][1]) + u32(one[1].x) + u32(few[1]) + u32(big[9]); }
+    , .{});
+}
+
 test "open fails on a missing library and on one without DxcCreateInstance; a bad flag fails the call" {
     var message: []u8 = undefined;
     try std.testing.expectError(error.LoadFailed, dxc.open(gpa, "/nonexistent/libdxil.so", &message));

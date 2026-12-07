@@ -765,6 +765,82 @@ test "zeroWorkgroup reads the index from the entry point's own input, a paramete
     try expectLines(member, &.{"  %0 = param 0 : In\n  %5 = access_const %0 [1] : u32\n  %6 = const 0u : u32\n  %7 = eq %5 %6 : bool\n"});
 }
 
+/// Sets every scalar of `v` to a value other than zero.
+fn poison(v: *wgsl.ir_interp.V) void {
+    switch (v.*) {
+        .agg => |items| for (items) |*item| poison(item),
+        .b => v.* = .{ .b = true },
+        .i => v.* = .{ .i = -7 },
+        .u => v.* = .{ .u = 7 },
+        .f => v.* = .{ .f = 7 },
+        .ptr => unreachable,
+    }
+}
+
+/// The scalars of `v` that are not zero.
+fn nonZero(v: wgsl.ir_interp.V) usize {
+    return switch (v) {
+        .agg => |items| blk: {
+            var n: usize = 0;
+            for (items) |item| n += nonZero(item);
+            break :blk n;
+        },
+        .b => |x| @intFromBool(x),
+        .i => |x| @intFromBool(x != 0),
+        .u => |x| @intFromBool(x != 0),
+        .f => |x| @intFromBool(x != 0),
+        .ptr => unreachable,
+    };
+}
+
+const workgroup_shapes =
+    \\struct S { v: vec2f, n: array<u32, 3> }
+    \\var<workgroup> w: array<S, 5>;
+    \\var<workgroup> m: array<array<i32, 4>, 3>;
+    \\var<workgroup> one: mat2x2f;
+    \\var<workgroup> few: array<bool, 2>;
+    \\@compute @workgroup_size(4) fn main() {
+    \\    let x = w[1].v.x + f32(w[4].n[2]) + f32(m[2][3]) + one[1].y + select(0.0, 1.0, few[1]);
+    \\}
+;
+
+test "zeroWorkgroup splits the zeroing among the invocations: each zeroes every workgroup-size-th element, all of them together" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const result = try lowered(a, workgroup_shapes);
+    const m = try wgsl.workgroup_init.zeroWorkgroup(a, result.module.?);
+    if (try verify(a, &m)) |v| {
+        std.debug.print("{f}\n", .{v});
+        return error.TestUnexpectedResult;
+    }
+    var mc: wgsl.ir_interp.Machine = try .init(a, &m, &.{});
+    for (mc.globals) |*g| poison(g);
+    var left: usize = 0;
+    for (mc.globals) |g| left += nonZero(g);
+    // 5 * (2 + 3) + 12 + 4 + 2 scalars.
+    try std.testing.expectEqual(@as(usize, 43), left);
+    for (0..4) |k| {
+        _ = try mc.call(m.entry_points[0].function, &.{.{ .u = @intCast(k) }});
+        var now: usize = 0;
+        for (mc.globals) |g| now += nonZero(g);
+        // Every invocation zeroes a share, none all of it until the last.
+        try std.testing.expect(now < left);
+        try std.testing.expect(k == 3 or now != 0);
+        left = now;
+    }
+    try std.testing.expectEqual(@as(usize, 0), left);
+}
+
+test "zeroWorkgroup zeroes a large array in a loop, not element by element" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const dump = try zeroedDump(arena.allocator(), "var<workgroup> big: array<f32, 4096>;\n@compute @workgroup_size(64) fn main() { big[1] = 1.0; }");
+    try expectLines(dump, &.{ "  loop {", "min %", "64u" });
+    // The declaration of the array, and no constant of it.
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, dump, " : array<f32, 4096>\n"));
+}
+
 test "zeroWorkgroup leaves modules without workgroup use as they are" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();

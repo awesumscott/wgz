@@ -187,6 +187,16 @@ test "workgroup variables are group-shared globals, zeroed by the first invocati
     try std.testing.expectEqual(@as(u32, 2), std.mem.readInt(u32, psvInfo(e, 40)[0..4], .little));
 }
 
+test "a large workgroup array is zeroed by a loop each invocation runs, not a store per element" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const e = try emitOne(arena.allocator(), "var<workgroup> big: array<f32, 4096>;\n@compute @workgroup_size(64) fn main() { big[1] = 1.0; }");
+    try std.testing.expect(e.bytes.len < 4096);
+    // The loop's zero store and the shader's own.
+    try std.testing.expectEqual(@as(usize, 2), occurrences(e.listing, "store float "));
+    try expectLines(e.listing, &.{ "call void @dx.op.barrier(i32 80, i32 9)", "add i32 %", ", 64" });
+}
+
 test "compute built-ins are dx.op calls and the shader has no signature" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
