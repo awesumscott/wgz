@@ -487,7 +487,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M978VH6` D3D12 B2: HWND swapchain and clear screen
+- [s] `01M978VH6` D3D12 B2: HWND swapchain and clear screen
 
   <details><summary>Flip-model swapchain on an HWND, frame-latency waitable, 100 ms acquire…</summary>
 
@@ -499,7 +499,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M978VH7` D3D12 B3: buffers
+- [s] `01M978VH7` D3D12 B3: buffers
 
   <details><summary>Heaps through alloc.zig, mapping, writeBuffer, buffer copies, zero-init.</summary>
 
@@ -508,6 +508,8 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
   Accepts: buffer and copy suites on the fake, WARP and the Arc.
 
   Design: docs/design/d3d12-backend.md.
+
+  Landed bba9e18. The copy suite is all texture copies, so its acceptance moves to B4. Buffers track D3D12's per-list state (COMMON reset after each ExecuteCommandLists); hal.Barriers.addBuffer/BufferScope.add take the use. Follow-ups: D3D12 frame latency measured ~250 ms waits at 30 Hz (re-measure on an active display before settling latency 1); limitsFor still reports default buffer-size limits.
 
   </details>
 
@@ -532,6 +534,8 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
   Accepts: layout and bind-group suites; the fake's descriptor violations (heap not bound, freed range); out-of-bounds reads through a CBV and a storage view return zero on WARP and the Arc, otherwise the emitter clamps.
 
   Design: docs/design/d3d12-backend.md.
+
+  From B3: copy_tests.zig (writeTexture, buffer&lt;->texture copies) acceptance lands here.
 
   </details>
 

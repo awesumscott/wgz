@@ -667,3 +667,9 @@
 {"op":"setState","id":"01M978VH3T920G083579B8QFGN","state":"leased","holder":"laneB","ts":1796648296528}
 {"op":"setState","id":"01M978VH3T920G083579B8QFGN","state":"submitted","ts":1796648296551}
 {"op":"appendBody","id":"01M978VH3T920G083579B8QFGN","text":"Landed 4ff0cb4. All 21 wgz shaders validate; 194/197 accept cases and corpus (the rest: one oversize workgroup, two without IR). Kept dx.valver 1.10 / 60-byte PSV0. System constants at b0 space8 (draw: first vertex/instance; dispatch: num_workgroups). clamp_buffer_indices built, off by default (B5 decides). Follow-ups: B7 confirm SV_VertexID excludes BaseVertexLocation; B6/B10 indirect dispatch supplies num_workgroups (ExecuteIndirect root constants); B10 TypedUAVLoadAdditionalFormats.","ts":1796648296572}
+{"op":"setState","id":"01M978VH6BR4PXVDWXSAE0YQAM","state":"leased","holder":"laneA","ts":1796652163392}
+{"op":"setState","id":"01M978VH7M3RMKMRKEB38F4FRJ","state":"leased","holder":"laneA","ts":1796652163392}
+{"op":"setState","id":"01M978VH6BR4PXVDWXSAE0YQAM","state":"submitted","ts":1796652163409}
+{"op":"setState","id":"01M978VH7M3RMKMRKEB38F4FRJ","state":"submitted","ts":1796652163409}
+{"op":"appendBody","id":"01M978VH7M3RMKMRKEB38F4FRJ","text":"Landed bba9e18. The copy suite is all texture copies, so its acceptance moves to B4. Buffers track D3D12's per-list state (COMMON reset after each ExecuteCommandLists); hal.Barriers.addBuffer/BufferScope.add take the use. Follow-ups: D3D12 frame latency measured ~250 ms waits at 30 Hz (re-measure on an active display before settling latency 1); limitsFor still reports default buffer-size limits.","ts":1796652163423}
+{"op":"appendBody","id":"01M978VH9GZE9BTEFA4JA3R9J3","text":"From B3: copy_tests.zig (writeTexture, buffer<->texture copies) acceptance lands here.","ts":1796652163438}
