@@ -17,6 +17,8 @@ const frame_loop = @import("frame_loop.zig");
 
 /// The pure lifecycle machine both Android shapes drive.
 pub const lifecycle = @import("android/lifecycle.zig");
+/// Pointer input: `AMotionEvent`s as records, and their translation into wgz pointer events.
+pub const motion = @import("android/motion.zig");
 
 comptime {
     if (!builtin.target.abi.isAndroid()) @compileError("android is Android-only");
@@ -69,6 +71,29 @@ extern "android" fn AInputQueue_preDispatchEvent(queue: *anyopaque, event: *anyo
 extern "android" fn AInputQueue_finishEvent(queue: *anyopaque, event: *anyopaque, handled: c_int) void;
 
 extern "android" fn AChoreographer_getInstance() ?*anyopaque;
+
+extern "android" fn AInputEvent_getType(event: *const anyopaque) i32;
+extern "android" fn AMotionEvent_getAction(event: *const anyopaque) i32;
+extern "android" fn AMotionEvent_getButtonState(event: *const anyopaque) i32;
+extern "android" fn AMotionEvent_getEventTime(event: *const anyopaque) i64;
+extern "android" fn AMotionEvent_getPointerCount(event: *const anyopaque) usize;
+extern "android" fn AMotionEvent_getPointerId(event: *const anyopaque, index: usize) i32;
+extern "android" fn AMotionEvent_getToolType(event: *const anyopaque, index: usize) i32;
+extern "android" fn AMotionEvent_getX(event: *const anyopaque, index: usize) f32;
+extern "android" fn AMotionEvent_getY(event: *const anyopaque, index: usize) f32;
+extern "android" fn AMotionEvent_getPressure(event: *const anyopaque, index: usize) f32;
+extern "android" fn AMotionEvent_getAxisValue(event: *const anyopaque, axis: i32, index: usize) f32;
+extern "android" fn AMotionEvent_getHistorySize(event: *const anyopaque) usize;
+extern "android" fn AMotionEvent_getHistoricalEventTime(event: *const anyopaque, history: usize) i64;
+extern "android" fn AMotionEvent_getHistoricalX(event: *const anyopaque, index: usize, history: usize) f32;
+extern "android" fn AMotionEvent_getHistoricalY(event: *const anyopaque, index: usize, history: usize) f32;
+extern "android" fn AMotionEvent_getHistoricalPressure(event: *const anyopaque, index: usize, history: usize) f32;
+
+extern "c" fn __system_property_get(name: [*:0]const u8, value: [*]u8) c_int;
+
+const input_event_motion = 2;
+const axis_vscroll = 9;
+const axis_hscroll = 10;
 
 const LooperCallback = fn (fd: c_int, events: c_int, data: ?*anyopaque) callconv(.c) c_int;
 const RefreshCallback = fn (period_ns: i64, data: ?*anyopaque) callconv(.c) void;
@@ -194,6 +219,46 @@ fn readInsets(activity: *Activity) ?[4]i32 {
     };
 }
 
+/// The `AMotionEvent` `e` as a record: its pointers (the first `motion.max_pointers`) and its newest `motion.max_history` history
+/// samples.
+fn readMotion(e: *const anyopaque) motion.Motion {
+    const n = @min(AMotionEvent_getPointerCount(e), motion.max_pointers);
+    var m: motion.Motion = .{
+        .action = @bitCast(AMotionEvent_getAction(e)),
+        .buttons = @bitCast(AMotionEvent_getButtonState(e)),
+        .time_ns = AMotionEvent_getEventTime(e),
+        .pointer_count = @intCast(n),
+    };
+    for (m.pointers[0..n], 0..) |*p, i| p.* = .{
+        .id = @bitCast(AMotionEvent_getPointerId(e, i)),
+        .tool = @fromBackingInt(@intCast(@as(u8, @truncate(@as(u32, @bitCast(AMotionEvent_getToolType(e, i))))))),
+        .at = .{ .x = AMotionEvent_getX(e, i), .y = AMotionEvent_getY(e, i), .pressure = AMotionEvent_getPressure(e, i) },
+        .vscroll = AMotionEvent_getAxisValue(e, axis_vscroll, i),
+        .hscroll = AMotionEvent_getAxisValue(e, axis_hscroll, i),
+    };
+    const samples = AMotionEvent_getHistorySize(e);
+    const first = samples -| motion.max_history;
+    m.history_count = @intCast(samples - first);
+    for (first..samples, 0..) |h, k| {
+        m.history_time_ns[k] = AMotionEvent_getHistoricalEventTime(e, h);
+        for (m.history[k][0..n], 0..) |*c, i| c.* = .{
+            .x = AMotionEvent_getHistoricalX(e, i, h),
+            .y = AMotionEvent_getHistoricalY(e, i, h),
+            .pressure = AMotionEvent_getHistoricalPressure(e, i, h),
+        };
+    }
+    return m;
+}
+
+/// Whether the system property `debug.wgz.record_input` is `1` (`adb shell setprop debug.wgz.record_input 1`, read when the
+/// activity starts): then each `AMotionEvent` is logged as its record's bytes in hex (`motion <hex>`, `Motion.encode`), the form
+/// `android/motion.zig`'s tests replay. A record longer than about 500 bytes is cut short by the log line's length.
+fn recordingInput() bool {
+    var value: [92]u8 = undefined; // PROP_VALUE_MAX
+    const len = __system_property_get("debug.wgz.record_input", &value);
+    return len == 1 and value[0] == '1';
+}
+
 // ---------------------------------------------------------------- the standalone activity
 
 /// Makes the library the native side of a `NativeActivity` (the manifest `androidApk` writes): exports `ANativeActivity_onCreate`,
@@ -239,8 +304,8 @@ pub const LoopOptions = struct {
 /// the activity's events end, and the frame loop on whatever window the activity has (`attachLoop`). Made by `exportActivity`.
 pub const HostWindow = struct {
     activity: *Activity,
-    /// Events from the activity: `metrics` (0 x 0 while there is no window, as for an iconified X11 window), `focus`,
-    /// `close_request`. Pointer and key input come with W3 and W4.
+    /// Events from the activity: `pointer` (`android/motion.zig`), `metrics` (0 x 0 while there is no window, as for an iconified
+    /// X11 window), `focus`, `close_request`. Key input comes with W4.
     input: input.InputQueue = .{},
     /// Guards the machine, the loop binding and the surface. Taken by the callbacks and by `attachLoop` and `detachLoop`, never by
     /// what the render thread may call.
@@ -266,13 +331,17 @@ pub const HostWindow = struct {
     /// The thread running the app's `main`.
     thread: ?std.Thread = null,
     input_queue: ?*anyopaque = null,
+    /// Pointer state between motion events. Main thread.
+    pointers: motion.Translator = .{},
+    /// `recordingInput`, read at start.
+    record_input: bool = false,
 
     const alloc = std.heap.c_allocator;
 
     fn start(activity: *Activity, comptime run: fn (*HostWindow) void) !void {
         const self = try alloc.create(HostWindow);
         errdefer alloc.destroy(self);
-        self.* = .{ .activity = activity };
+        self.* = .{ .activity = activity, .record_input = recordingInput() };
         self.readScale();
         activity.instance = self;
         const cb = activity.callbacks;
@@ -424,6 +493,15 @@ pub const HostWindow = struct {
         self.waker.wake();
     }
 
+    /// Where the translators deliver: the host's `push`.
+    const Sink = struct {
+        host: *HostWindow,
+
+        pub fn push(s: Sink, ev: input.InputEvent) void {
+            s.host.push(ev);
+        }
+    };
+
     fn publish(self: *HostWindow, w: u32, h: u32) void {
         self.width.store(w, .release);
         self.height.store(h, .release);
@@ -561,24 +639,38 @@ pub const HostWindow = struct {
         alloc.destroy(self);
     }
 
-    /// Input is read on the main thread's looper. Until W3 and W4 translate it, every event goes back to the system unhandled.
+    /// Input is read on the main thread's looper (`onInput`).
     fn onInputQueueCreated(a: *Activity, queue: *anyopaque) callconv(.c) void {
         const self = of(a) orelse return;
         self.input_queue = queue;
-        AInputQueue_attachLooper(queue, ALooper_forThread(), 1, onInput, queue);
+        AInputQueue_attachLooper(queue, ALooper_forThread(), 1, onInput, self);
     }
     fn onInputQueueDestroyed(a: *Activity, queue: *anyopaque) callconv(.c) void {
         AInputQueue_detachLooper(queue);
         if (of(a)) |self| self.input_queue = null;
     }
+    /// Reads every event waiting: a motion event is translated onto `input` and reported handled; the rest go back to the system
+    /// unhandled (keys come with W4). The batch ends with `Translator.flush`.
     fn onInput(_: c_int, _: c_int, data: ?*anyopaque) callconv(.c) c_int {
-        const queue = data.?;
+        const self: *HostWindow = @ptrCast(@alignCast(data.?));
+        const queue = self.input_queue orelse return 0;
         var ev: ?*anyopaque = null;
         while (AInputQueue_getEvent(queue, &ev) >= 0) {
             const e = ev orelse continue;
             if (AInputQueue_preDispatchEvent(queue, e) != 0) continue;
-            AInputQueue_finishEvent(queue, e, 0);
+            var handled: c_int = 0;
+            if (AInputEvent_getType(e) == input_event_motion) {
+                const m = readMotion(e);
+                if (self.record_input) {
+                    var buf: [motion.Motion.max_bytes]u8 = undefined;
+                    log.info("motion {x}", .{m.encode(&buf)});
+                }
+                self.pointers.translate(&m, Sink{ .host = self });
+                handled = 1;
+            }
+            AInputQueue_finishEvent(queue, e, handled);
         }
+        self.pointers.flush(Sink{ .host = self });
         return 1;
     }
 };

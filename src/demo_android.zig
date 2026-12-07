@@ -7,7 +7,8 @@
 //! - `rendering <w>x<h> on device <id>, frame <n>` each time the frame loop configures the window's surface, where `<id>` names
 //!   the device (the same across windows: the device survives them) and `<n>` counts the frames drawn since the app started;
 //! - `metrics <w>x<h>, scale <s>, refresh <ns> ns, safe area ...` for each metrics event, `window gone` when the activity loses
-//!   its window (HOME), and `closing, frame <n>` when the system finishes it.
+//!   its window (HOME), and `closing, frame <n>` when the system finishes it;
+//! - `pointer <phase> <id> <kind> <x>,<y> buttons <bits> wheel <x>,<y>` for each pointer event.
 const std = @import("std");
 const wgz = @import("wgz");
 const gpu = wgz.gpu;
@@ -78,6 +79,7 @@ const App = struct {
                     const s = m.safeArea();
                     log.info("metrics {d}x{d}, scale {d:.3}, refresh {d} ns, safe area {d}x{d} at {d},{d}", .{ m.width, m.height, m.scale, m.refresh_ns, s.width, s.height, s.x, s.y });
                 },
+                .pointer => |p| log.info("pointer {t} {d} {t} {d:.0},{d:.0} buttons {d} wheel {d},{d}", .{ p.phase, p.id, p.kind, p.x, p.y, @as(u8, @bitCast(p.buttons)), p.wheel_x, p.wheel_y }),
                 else => {},
             };
             while (loop.pollEvent()) |ev| switch (ev) {

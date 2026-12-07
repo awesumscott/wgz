@@ -13,7 +13,7 @@
 //! the exe (the port's Vulkan 1.1 path on any device). Exits non-zero when anything failed, the exe
 //! died, or no `adb`, device or matching ABI was found, naming which. An APK is installed (`-r -t`), its `NativeActivity` started,
 //! and logcat read for up to `log_wait_ms` until a line under `<log tag>` holds `<text>`; then the app is stopped. `--window`
-//! drives the window demo (`src/demo_android.zig`) through HOME and back, `wm size` and a rotation (`runWindow`).
+//! drives the window demo (`src/demo_android.zig`) through HOME and back, `wm size`, a rotation and pointer input (`runWindow`).
 const std = @import("std");
 const builtin = @import("builtin");
 
@@ -264,6 +264,44 @@ pub fn parseRenderings(out: []const u8, tag: []const u8, buf: []Rendering) []Ren
     return buf[0..n];
 }
 
+/// What the window demo logs for each pointer event: `pointer <phase> <id> <kind> <x>,<y> buttons <bits> wheel <x>,<y>`.
+pub const PointerLine = struct { phase: []const u8, id: u64, kind: []const u8, x: f32, y: f32 };
+
+/// The `pointer` lines under `tag` in `logcat -d` output `out`, in order, as many as `buf` holds.
+pub fn parsePointers(out: []const u8, tag: []const u8, buf: []PointerLine) []PointerLine {
+    var n: usize = 0;
+    var lines = std.mem.splitScalar(u8, out, '\n');
+    while (lines.next()) |raw| {
+        if (n == buf.len) break;
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        const marker = "pointer ";
+        if (!logHas(line, tag, marker)) continue;
+        const at = std.mem.indexOf(u8, line, marker).? + marker.len;
+        var it = std.mem.tokenizeAny(u8, line[at..], " ,");
+        const phase = it.next() orelse continue;
+        const id = std.fmt.parseInt(u64, it.next() orelse continue, 10) catch continue;
+        const kind = it.next() orelse continue;
+        const x = std.fmt.parseFloat(f32, it.next() orelse continue) catch continue;
+        const y = std.fmt.parseFloat(f32, it.next() orelse continue) catch continue;
+        buf[n] = .{ .phase = phase, .id = id, .kind = kind, .x = x, .y = y };
+        n += 1;
+    }
+    return buf[0..n];
+}
+
+/// `lines` as `<phase><id>` words separated by spaces, each run of the same pointer's moves one `move<id>*` (how many moves a
+/// gesture gives depends on the device's timing).
+pub fn pointerScript(arena: Allocator, lines: []const PointerLine) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (lines, 0..) |l, i| {
+        const is_move = std.mem.eql(u8, l.phase, "move");
+        if (is_move and i > 0 and std.mem.eql(u8, lines[i - 1].phase, "move") and lines[i - 1].id == l.id) continue;
+        if (out.items.len > 0) try out.append(arena, ' ');
+        try out.print(arena, "{s}{d}{s}", .{ l.phase, l.id, if (is_move) "*" else "" });
+    }
+    return out.items;
+}
+
 /// The physical size in `wm size` output (`Physical size: 1080x2400`, maybe followed by an override).
 pub fn physicalSize(out: []const u8) ?[2]u32 {
     const key = "Physical size: ";
@@ -310,8 +348,9 @@ fn white(shot: Screencap, x: u32, y: u32) bool {
     return p[0] > 240 and p[1] > 240 and p[2] > 240;
 }
 
-/// The window test (`test-android-window`): installs and starts the demo APK and drives it through HOME and back, a `wm size`
-/// and a rotation, checking its log and screenshots (`docs/design/android.md`, "Tests").
+/// The window test (`test-android-window`): installs and starts the demo APK and drives it through HOME and back, a `wm size`,
+/// a rotation, a tap, a swipe and (on an emulator) two fingers, checking its log and screenshots (`docs/design/android.md`,
+/// "Tests").
 fn runWindow(arena: Allocator, io: std.Io, adb: []const u8, serial: []const u8, apk: Apk) !void {
     const installed = try run(arena, io, &.{ adb, "-s", serial, "install", "-r", "-t", try adbPath(arena, io, adb, apk.path) });
     if (installed.code != 0) fail("{s}: adb install {s} exited {d}: {s}{s}", .{ serial, apk.path, installed.code, installed.out, installed.err });
@@ -352,6 +391,31 @@ fn runWindow(arena: Allocator, io: std.Io, adb: []const u8, serial: []const u8, 
     try d.shell("cmd window user-rotation lock 0");
     _ = try d.waitRendering(.{ first.width, first.height });
     std.debug.print("test-android-window: rotation: {d}x{d}, upright, and back\n", .{ turned.width, turned.height });
+
+    // Pointer input through the real input path: `input` injects into the system's dispatcher, the emulator console into the
+    // kernel's multi-touch device (`input` has no gesture with two pointers).
+    try d.shell("input tap 300 800");
+    const tap = try d.expectPointers("input tap", 1, "enter0 down0 up0 leave0");
+    d.expectAt("input tap", tap[1], 300, 800);
+    std.debug.print("test-android-window: input tap: {s}\n", .{try pointerScript(arena, tap)});
+
+    try d.shell("input swipe 200 1000 800 1000 300");
+    const swipe = try d.expectPointers("input swipe", 1, "enter0 down0 move0* up0 leave0");
+    d.expectAt("input swipe's down", swipe[1], 200, 1000);
+    d.expectAt("input swipe's up", swipe[swipe.len - 2], 800, 1000);
+    std.debug.print("test-android-window: input swipe: {d} moves from 200 to 800\n", .{swipe.len - 4});
+
+    if (!std.mem.startsWith(u8, serial, "emulator-")) {
+        std.debug.print("test-android-window: two fingers: skipped, {s} has no emulator console\n", .{serial});
+        return;
+    }
+    try d.twoFingers(first.width, first.height);
+    const two = try d.expectPointers("two fingers", 2, "enter0 down0 enter1 down1 move0* move1* move0* move1* move0* move1* up0 leave0 up1 leave1");
+    d.expectAt("two fingers: the first's down", two[1], 300, 1200);
+    d.expectAt("two fingers: the second's down", two[3], 700, 1200);
+    d.expectAt("two fingers: the first's up", two[10], 180, 1200);
+    d.expectAt("two fingers: the second's up", two[12], 820, 1200);
+    std.debug.print("test-android-window: two fingers: {s}\n", .{try pointerScript(arena, two)});
 }
 
 /// `runWindow`'s steps on one device.
@@ -365,6 +429,8 @@ const Driver = struct {
     restore: []const u8,
     /// The `rendering` lines `waitRendering` has taken.
     seen: usize = 0,
+    /// The `pointer` lines `expectPointers` has taken.
+    pointers_seen: usize = 0,
 
     /// Puts the display back and fails.
     fn die(d: Driver, comptime fmt: []const u8, args: anytype) noreturn {
@@ -417,6 +483,68 @@ const Driver = struct {
             if (waited >= log_wait_ms) d.die("{s}: no \"{s}\" under {s} in {d} ms; the log:\n{s}", .{ d.serial, text, d.apk.tag, log_wait_ms, out });
             try d.io.sleep(.fromMilliseconds(250), .awake);
         }
+    }
+
+    /// Waits for the `pointer` lines after those taken to hold `leaves` leaves, takes them, and fails unless their
+    /// `pointerScript` is `want`.
+    fn expectPointers(d: *Driver, what: []const u8, leaves: usize, want: []const u8) ![]const PointerLine {
+        var waited: u32 = 0;
+        while (true) : (waited += 250) {
+            const out = try d.log();
+            const buf = try d.arena.alloc(PointerLine, 4096);
+            const all = parsePointers(out, d.apk.tag, buf);
+            const got = all[@min(d.pointers_seen, all.len)..];
+            var n: usize = 0;
+            for (got) |l| n += @intFromBool(std.mem.eql(u8, l.phase, "leave"));
+            if (n >= leaves) {
+                d.pointers_seen = all.len;
+                const script = try pointerScript(d.arena, got);
+                if (!std.mem.eql(u8, script, want)) d.die("{s}: {s} gave \"{s}\", not \"{s}\"", .{ d.serial, what, script, want });
+                return got;
+            }
+            if (waited >= log_wait_ms) d.die("{s}: {s}: {d} of {d} leaves under {s} in {d} ms; the log:\n{s}", .{ d.serial, what, n, leaves, d.apk.tag, log_wait_ms, out });
+            try d.io.sleep(.fromMilliseconds(250), .awake);
+        }
+    }
+
+    /// Fails unless `l` is a touch at `x`, `y` (to the pixel the log rounds to).
+    fn expectAt(d: Driver, what: []const u8, l: PointerLine, x: f32, y: f32) void {
+        if (!std.mem.eql(u8, l.kind, "touch") or @abs(l.x - x) > 1 or @abs(l.y - y) > 1) {
+            d.die("{s}: {s} was a {s} at {d},{d}, not a touch at {d},{d}", .{ d.serial, what, l.kind, l.x, l.y, x, y });
+        }
+    }
+
+    /// Two fingers on the emulator's touchscreen through its console (`adb emu event send`, multi-touch protocol B, positions in
+    /// the device's 0 to 32767 range over the `width` x `height` display): down at 300,1200 and 700,1200, three steps of 40
+    /// pixels apart, then lifted one after the other.
+    fn twoFingers(d: Driver, width: u32, height: u32) !void {
+        const fx = struct {
+            fn x(v: u32, w: u32) u32 {
+                return v * 32767 / w;
+            }
+        }.x;
+        const y = fx(1200, height);
+        try d.emu(&.{ "EV_ABS:ABS_MT_SLOT:0", "EV_ABS:ABS_MT_TRACKING_ID:100", try d.abs("X", fx(300, width)), try d.abs("Y", y), "EV_SYN:0:0" });
+        try d.emu(&.{ "EV_ABS:ABS_MT_SLOT:1", "EV_ABS:ABS_MT_TRACKING_ID:101", try d.abs("X", fx(700, width)), try d.abs("Y", y), "EV_SYN:0:0" });
+        for (1..4) |i| {
+            const step: u32 = @intCast(40 * i);
+            try d.emu(&.{ "EV_ABS:ABS_MT_SLOT:0", try d.abs("X", fx(300 - step, width)), "EV_ABS:ABS_MT_SLOT:1", try d.abs("X", fx(700 + step, width)), "EV_SYN:0:0" });
+        }
+        try d.emu(&.{ "EV_ABS:ABS_MT_SLOT:0", "EV_ABS:ABS_MT_TRACKING_ID:-1", "EV_SYN:0:0" });
+        try d.emu(&.{ "EV_ABS:ABS_MT_SLOT:1", "EV_ABS:ABS_MT_TRACKING_ID:-1", "EV_SYN:0:0" });
+    }
+
+    fn abs(d: Driver, axis: []const u8, v: u32) ![]const u8 {
+        return std.fmt.allocPrint(d.arena, "EV_ABS:ABS_MT_POSITION_{s}:{d}", .{ axis, v });
+    }
+
+    /// One `adb emu event send` of `events`; the console answers `OK` or `KO: <why>`.
+    fn emu(d: Driver, events: []const []const u8) !void {
+        var argv: std.ArrayList([]const u8) = .empty;
+        try argv.appendSlice(d.arena, &.{ d.adb, "-s", d.serial, "emu", "event", "send" });
+        try argv.appendSlice(d.arena, events);
+        const r = try run(d.arena, d.io, argv.items);
+        if (r.code != 0 or std.mem.indexOf(u8, r.out, "KO") != null) d.die("{s}: adb emu event send: {s}{s}", .{ d.serial, r.out, r.err });
     }
 
     /// Screenshots until one is upright (the compositor may show a frame or two of the change first), failing after a while.
@@ -708,4 +836,38 @@ test "logHas finds the line under its tag in `logcat -d -s` output" {
     try std.testing.expect(logHas(out, "wgz_demo", "native side up"));
     try std.testing.expect(!logHas(out, "wgz", "native side up"));
     try std.testing.expect(!logHas(out, "wgz_demo", "window created"));
+}
+
+test "parsePointers reads the demo's pointer lines under its tag" {
+    const out = "12-07 15:42:43.430 30479 30528 I wgz_demo: pointer enter 0 touch 300,800 buttons 0 wheel 0,0\r\n" ++
+        "12-07 15:42:43.430 30479 30479 I wgz     : motion 0000\n" ++
+        "12-07 15:42:43.430 30479 30528 I wgz_demo: pointer wheel 2147483648 mouse 400,900 buttons 0 wheel -0.5,1\n" ++
+        "12-07 15:42:43.430 30479 30528 I other: pointer down 1 touch 1,1 buttons 1 wheel 0,0\n" ++
+        "12-07 15:42:43.430 30479 30528 I wgz_demo: pointer down x touch 1,1 buttons 1 wheel 0,0\n" ++
+        "12-07 15:42:43.430 30479 30528 I wgz_demo: pointer down 1\n" ++
+        "12-07 15:42:43.430 30479 30528 I wgz_demo: pointer down 1 touch y,1\n" ++
+        "12-07 15:42:43.430 30479 30528 I wgz_demo: pointer down 1 touch 1,y\n";
+    var buf: [4]PointerLine = undefined;
+    const got = parsePointers(out, "wgz_demo", &buf);
+    try std.testing.expectEqual(@as(usize, 2), got.len);
+    try std.testing.expectEqualStrings("enter", got[0].phase);
+    try std.testing.expectEqual(@as(u64, 0), got[0].id);
+    try std.testing.expectEqualStrings("touch", got[0].kind);
+    try std.testing.expectEqual(@as(f32, 300), got[0].x);
+    try std.testing.expectEqual(@as(f32, 800), got[0].y);
+    try std.testing.expectEqual(@as(u64, 2147483648), got[1].id);
+    try std.testing.expectEqual(@as(usize, 1), parsePointers(out, "wgz_demo", buf[0..1]).len);
+}
+
+test "pointerScript: phase and id words, each run of one pointer's moves as one" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const l = struct {
+        fn of(phase: []const u8, id: u64) PointerLine {
+            return .{ .phase = phase, .id = id, .kind = "touch", .x = 0, .y = 0 };
+        }
+    }.of;
+    const lines = [_]PointerLine{ l("enter", 0), l("down", 0), l("move", 0), l("move", 0), l("move", 1), l("move", 0), l("up", 0), l("leave", 0) };
+    try std.testing.expectEqualStrings("enter0 down0 move0* move1* move0* up0 leave0", try pointerScript(arena.allocator(), &lines));
+    try std.testing.expectEqualStrings("", try pointerScript(arena.allocator(), &.{}));
 }
