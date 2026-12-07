@@ -106,23 +106,24 @@ bb0:
   %1 = call float @dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 1, i32 undef)
   %2 = call float @dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 2, i32 undef)
   %3 = call float @dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 3, i32 undef)
-  %4 = call float @dx.op.loadInput.f32(i32 4, i32 1, i32 0, i8 0, i32 undef)
-  %5 = call float @dx.op.loadInput.f32(i32 4, i32 1, i32 0, i8 1, i32 undef)
-  %6 = call i32 @dx.op.loadInput.i32(i32 4, i32 2, i32 0, i8 0, i32 undef)
-  %7 = call float @dx.op.loadInput.f32(i32 4, i32 3, i32 0, i8 0, i32 undef)
-  %8 = call i32 @dx.op.loadInput.i32(i32 4, i32 4, i32 0, i8 0, i32 undef)
-  %9 = icmp ne i32 %8, 0
-  %10 = uitofp i32 %6 to float
-  br i1 %9, label bb1, label bb2
+  %4 = fdiv float 1, %3
+  %5 = call float @dx.op.loadInput.f32(i32 4, i32 1, i32 0, i8 0, i32 undef)
+  %6 = call float @dx.op.loadInput.f32(i32 4, i32 1, i32 0, i8 1, i32 undef)
+  %7 = call i32 @dx.op.loadInput.i32(i32 4, i32 2, i32 0, i8 0, i32 undef)
+  %8 = call float @dx.op.loadInput.f32(i32 4, i32 3, i32 0, i8 0, i32 undef)
+  %9 = call i32 @dx.op.loadInput.i32(i32 4, i32 4, i32 0, i8 0, i32 undef)
+  %10 = icmp ne i32 %9, 0
+  %11 = uitofp i32 %7 to float
+  br i1 %10, label bb1, label bb2
 bb1:
   br label bb2
 bb2:
-  %11 = phi float [ 0, bb0 ], [ 0.5, bb1 ]
-  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 0, float %4)
-  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 1, float %5)
-  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 2, float %10)
-  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 3, float %7)
-  call void @dx.op.storeOutput.f32(i32 5, i32 1, i32 0, i8 0, float %11)
+  %12 = phi float [ 0, bb0 ], [ 0.5, bb1 ]
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 0, float %5)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 1, float %6)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 2, float %11)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 3, float %8)
+  call void @dx.op.storeOutput.f32(i32 5, i32 1, i32 0, i8 0, float %12)
   ret void
 }
 

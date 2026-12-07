@@ -99,6 +99,8 @@ pub fn description(bytes: u64, usage: u64) dc.D3D12_RESOURCE_DESC {
 /// A buffer: its resource, its memory, the CPU's view of it, and its state in the command list being recorded.
 pub const Buffer = struct {
     resource: *dc.ID3D12Resource,
+    /// The resource's width (`width`), which a vertex or index buffer view of it reaches to.
+    size: u64,
     allocation: alloc.Allocation,
     /// The persistent mapping of an upload or readback buffer.
     bytes: ?[*]u8,

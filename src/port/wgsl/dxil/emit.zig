@@ -1320,8 +1320,11 @@ const Emitter = struct {
                     try e.loadInput(builtinElement(b), out);
                     out[0] = try e.cmp(.icmp_ne, out[0], try e.i32c(0));
                 },
-                // position.
-                else => try e.loadInput(builtinElement(b), out),
+                // position. A pixel shader's `SV_Position.w` is the clip-space w (measured in D3D12 B7); WGSL's is its reciprocal.
+                else => {
+                    try e.loadInput(builtinElement(b), out);
+                    if (e.stage == .fragment) out[3] = try e.binop(.sdiv, try e.f32c(1.0), out[3]);
+                },
             },
             .location => |loc| {
                 const fragment = e.stage == .fragment;

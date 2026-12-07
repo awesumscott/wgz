@@ -125,6 +125,7 @@ test {
         _ = @import("d3d12/binding_tests.zig");
         _ = @import("d3d12/texture_tests.zig");
         _ = @import("d3d12/compute_tests.zig");
+        _ = @import("d3d12/render_tests.zig");
     }
     _ = @import("object.zig");
     _ = @import("errors.zig");

@@ -5,10 +5,8 @@
 //! retirement, the hang timeout and every lock: each call here is made under the locks the core documents, and only the fence
 //! waits, which run with no core lock, guard bookkeeping of their own.
 //!
-//! The objects of the last slice are not made yet (B7: render pipelines and query sets): each is `noreturn` here, so the core
-//! cannot hold one and `hal` leaves the calls about one out of this backend, and a creation the core can ask for answers
-//! `error.Unknown`. A backend call that a made object can lead to but whose slice has not landed is not declared here, and `hal`
-//! leaves it out too (`hal.builds`).
+//! It makes every object the core holds (render pipelines and query sets last, B7). A backend call the core never makes of it
+//! (`syncBuffer`: its mapped memory is coherent) is not declared here, and `hal` leaves it out (`hal.builds`).
 const std = @import("std");
 const d3d = @import("../d3d12.zig");
 const hal = @import("../hal.zig");
@@ -36,13 +34,13 @@ const c = @import("c");
 const Allocator = std.mem.Allocator;
 const dc = d3d.c;
 
-/// Objects not made yet: render pipelines and query sets (B7).
 pub const Buffer = d3d_buffer.Buffer;
 pub const Texture = d3d_texture.Texture;
 pub const TextureView = d3d_texture.TextureView;
 pub const Sampler = binding.Sampler;
 pub const ShaderModule = d3d_pipeline.ShaderModule;
-pub const QuerySet = noreturn;
+/// A query set: a timestamp query heap. D3D12's queries need no reset.
+pub const QuerySet = struct { heap: *dc.ID3D12QueryHeap, count: u32 };
 /// What a submission and a present wait on: nothing, the queue keeps their order.
 pub const Semaphore = void;
 pub const BindGroupLayout = binding.BindGroupLayout;
@@ -50,7 +48,7 @@ pub const PipelineLayout = binding.PipelineLayout;
 pub const BindGroup = binding.BindGroup;
 pub const BindGroupScratch = *binding.Scratch;
 pub const ComputePipeline = d3d_pipeline.ComputePipeline;
-pub const RenderPipeline = noreturn;
+pub const RenderPipeline = d3d_pipeline.RenderPipeline;
 pub const SurfaceCaps = d3d_surface.Caps;
 pub const Swapchain = d3d_surface.Swapchain;
 pub const Barriers = d3d_commands.Barriers;
@@ -69,6 +67,23 @@ pub const CommandList = struct {
     dispatch_constants: ?u8 = null,
     /// The compute root signature set, which is set again only when another is wanted (that forgets the tables set under it).
     compute_root: ?*dc.ID3D12RootSignature = null,
+    /// Draws' state: the root signature set (as `compute_root`), the render pipeline bound and the state object set, and the
+    /// vertex buffers and index format bound. A vertex buffer's view takes its stride from the pipeline, so a slot is set at a draw
+    /// when it or the stride changed (`vertex_dirty`).
+    graphics_root: ?*dc.ID3D12RootSignature = null,
+    pipeline: ?*const d3d_pipeline.RenderPipeline = null,
+    pso: ?*dc.ID3D12PipelineState = null,
+    vertex: [render_pipeline.max_vertex_buffers]VertexBinding = @splat(.{}),
+    vertex_dirty: u32 = 0,
+    index_format: render_pipeline.IndexFormat = .uint32,
+
+    /// A vertex buffer bound: where its data starts, and how much of the buffer is left from there.
+    pub const VertexBinding = struct { address: u64 = 0, size: u32 = 0 };
+
+    /// Forgets what recording left bound, for a list that starts recording again.
+    fn restart(self: *CommandList, epoch: u64) void {
+        self.* = .{ .allocator = self.allocator, .list = self.list, .epoch = epoch };
+    }
 };
 
 /// The size of the device's zeroed upload buffer, which zero-fills take their bytes from.
@@ -82,11 +97,6 @@ pub const Commands = *CommandList;
 
 /// What can fail while opening a device.
 pub const OpenError = d3d.Error || Allocator.Error;
-
-/// The answer to a creation of an object whose slice has not landed.
-fn unbuilt() hal.Error!noreturn {
-    return error.Unknown;
-}
 
 /// Where the debug layer's messages go; tests swap it to see them.
 pub var message_sink: *const fn (level: std.log.Level, msg: []const u8) void = logMessage;
@@ -129,6 +139,9 @@ pub const Device = struct {
     /// The slots of `rtvs` and `dsvs` a clear writes its view into: the command list reads it when the clear is recorded.
     scratch_rtv: u32,
     scratch_dsv: u32,
+    /// The slot of `dsvs` a pass that holds an aspect read-only writes its read-only depth-stencil view into: `OMSetRenderTargets`
+    /// reads it when it is recorded.
+    pass_dsv: u32,
     /// The shader-visible heaps of views and samplers, bound in every command list (`d3d12/binding.zig`).
     views: binding.GpuHeap,
     sampler_heap: binding.GpuHeap,
@@ -179,12 +192,30 @@ pub const Device = struct {
         errdefer sampler_heap.deinit();
         const zeros = try makeZeros(device);
         errdefer d3d.release(zeros);
+        const pass_dsv = try dsvs.take();
         var info_queue: ?*dc.ID3D12InfoQueue = null;
         if (instance.debug) {
             var q: ?*anyopaque = null;
-            if (d3d.invoke(device, "QueryInterface", .{ &d3d.iid.ID3D12InfoQueue, &q }) >= 0) info_queue = @ptrCast(@alignCast(q.?));
+            if (d3d.invoke(device, "QueryInterface", .{ &d3d.iid.ID3D12InfoQueue, &q }) >= 0) {
+                info_queue = @ptrCast(@alignCast(q.?));
+                quietClearValues(info_queue.?);
+            }
         }
-        return .{ .adapter = adapter, .entry = instance.entry, .gpa = gpa, .device = device, .queue = queue, .fence = fence, .idle_fence = idle_fence, .info_queue = info_queue, .rtvs = rtvs, .dsvs = dsvs, .scratch_rtv = scratch_rtv, .scratch_dsv = scratch_dsv, .views = views, .sampler_heap = sampler_heap, .zeros = zeros };
+        return .{ .adapter = adapter, .entry = instance.entry, .gpa = gpa, .device = device, .queue = queue, .fence = fence, .idle_fence = idle_fence, .info_queue = info_queue, .rtvs = rtvs, .dsvs = dsvs, .scratch_rtv = scratch_rtv, .scratch_dsv = scratch_dsv, .pass_dsv = pass_dsv, .views = views, .sampler_heap = sampler_heap, .zeros = zeros };
+    }
+
+    /// The debug layer's messages the device keeps out of its log: that a clear's value is not the one its resource was made with
+    /// (or that none was given). It is advice about speed, and the port cannot take it: WebGPU names a clear value per pass, not
+    /// when the texture is made, and every lazy zero-fill is a clear too.
+    pub const quiet_messages = [_]dc.D3D12_MESSAGE_ID{ dc.D3D12_MESSAGE_ID_CLEARRENDERTARGETVIEW_MISMATCHINGCLEARVALUE, dc.D3D12_MESSAGE_ID_CLEARDEPTHSTENCILVIEW_MISMATCHINGCLEARVALUE };
+
+    /// Keeps `quiet_messages` out of `q`'s storage. A failure leaves them in, which only logs warnings.
+    fn quietClearValues(q: *dc.ID3D12InfoQueue) void {
+        var ids = quiet_messages;
+        var filter: dc.D3D12_INFO_QUEUE_FILTER = .{};
+        filter.DenyList.NumIDs = ids.len;
+        filter.DenyList.pIDList = &ids;
+        _ = d3d.invoke(q, "PushStorageFilter", .{&filter});
     }
 
     /// The zeroed upload buffer: committed, mapped once to be zeroed (an upload heap's memory is the CPU's to fill).
@@ -282,7 +313,7 @@ pub const Device = struct {
         };
     }
 
-    // ------------------------------------------------------------ objects of later slices
+    // ------------------------------------------------------------ objects
 
     /// A buffer of `size` bytes for the WebGPU `usage`, placed in a heap of `class`'s type; an upload or readback buffer is mapped
     /// for its life. A failure leaves nothing behind.
@@ -311,7 +342,7 @@ pub const Device = struct {
             try d3d.call(resource, "Map", .{ @as(dc.UINT, 0), if (kind == .upload) &none else null, &p });
             mapped = @ptrCast(p.?);
         }
-        return .{ .resource = resource, .allocation = a, .bytes = mapped, .kind = kind, .track = track };
+        return .{ .resource = resource, .size = bytes, .allocation = a, .bytes = mapped, .kind = kind, .track = track };
     }
 
     /// A staging buffer of `size` bytes in an upload heap.
@@ -401,19 +432,25 @@ pub const Device = struct {
         return d3d_pipeline.createComputePipeline(self.device, module, index, l);
     }
 
-    /// Releases a compute pipeline; render pipelines are not made before B7.
-    pub fn destroyPipeline(_: *Device, p: ComputePipeline) void {
-        d3d_pipeline.destroyComputePipeline(p);
+    /// Releases a compute or a render pipeline (`p` is either).
+    pub fn destroyPipeline(_: *Device, p: anytype) void {
+        if (@TypeOf(p) == ComputePipeline) d3d_pipeline.destroyComputePipeline(p) else d3d_pipeline.destroyRenderPipeline(p);
     }
 
-    /// Not before B7.
-    pub fn createRenderPipeline(_: *Device, _: *const render_pipeline.Source) (hal.Error || error{OutOfMemory})!RenderPipeline {
-        return unbuilt();
+    /// The render pipeline of `src` (`d3d12/pipeline.zig`).
+    pub fn createRenderPipeline(self: *Device, src: *const render_pipeline.Source) (hal.Error || error{OutOfMemory})!RenderPipeline {
+        return d3d_pipeline.createRenderPipeline(self.device, src);
     }
 
-    /// Not before B7.
-    pub fn createQuerySet(_: *Device, _: u32) hal.Error!QuerySet {
-        return unbuilt();
+    /// A query set of `count` timestamps: a timestamp query heap.
+    pub fn createQuerySet(self: *Device, count: u32) hal.Error!QuerySet {
+        const desc: dc.D3D12_QUERY_HEAP_DESC = .{ .Type = dc.D3D12_QUERY_HEAP_TYPE_TIMESTAMP, .Count = count };
+        return .{ .heap = try create(dc.ID3D12QueryHeap, self.device, "CreateQueryHeap", .{&desc}, &d3d.iid.ID3D12QueryHeap), .count = count };
+    }
+
+    /// Releases a query set's heap; the GPU no longer uses it.
+    pub fn destroyQuerySet(_: *Device, q: QuerySet) void {
+        d3d.release(q.heap);
     }
 
     /// The sizes of a group's two tables; D3D12 has no object for it.
@@ -537,10 +574,7 @@ pub const Device = struct {
         if (self.free.pop()) |l| {
             try d3d.call(l.allocator, "Reset", .{});
             try d3d.call(l.list, "Reset", .{ l.allocator, null });
-            l.open = true;
-            l.epoch = self.takeEpoch();
-            l.dispatch_constants = null;
-            l.compute_root = null;
+            l.restart(self.takeEpoch());
             self.bindHeaps(l);
             return l;
         }
@@ -702,6 +736,22 @@ pub const Device = struct {
     pub const bindComputePipeline = d3d_commands.bindComputePipeline;
     /// `d3d12/commands.zig`.
     pub const dispatch = d3d_commands.dispatch;
+    /// `d3d12/commands.zig`.
+    pub const bindRenderPipeline = d3d_commands.bindRenderPipeline;
+    /// `d3d12/commands.zig`.
+    pub const bindVertexBuffer = d3d_commands.bindVertexBuffer;
+    /// `d3d12/commands.zig`.
+    pub const bindIndexBuffer = d3d_commands.bindIndexBuffer;
+    /// `d3d12/commands.zig`.
+    pub const draw = d3d_commands.draw;
+    /// `d3d12/commands.zig`.
+    pub const drawIndexed = d3d_commands.drawIndexed;
+    /// `d3d12/commands.zig`.
+    pub const writeTimestamp = d3d_commands.writeTimestamp;
+    /// `d3d12/commands.zig`.
+    pub const resetQueries = d3d_commands.resetQueries;
+    /// `d3d12/commands.zig`.
+    pub const copyQueryResults = d3d_commands.copyQueryResults;
 
     // ------------------------------------------------------------ the debug layer
 

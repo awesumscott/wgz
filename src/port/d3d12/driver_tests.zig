@@ -433,15 +433,13 @@ test "a debug layer that is not installed leaves the device without one" {
     try fake.expectNothingLive();
 }
 
-// ---------------------------------------------------------------- what the later slices build
+// ---------------------------------------------------------------- labels and host visibility
 
-test "the backend answers every creation of a later slice with an error, and records labels and host visibility itself" {
+test "the backend records labels and host visibility itself" {
     fake.reset(.{ .adapters = &.{discrete} });
     var s: Stack = undefined;
     try s.init(d3d12_only, null);
     const d = &s.device.hal.d3d12;
-    try t.expectError(error.Unknown, d.createRenderPipeline(undefined));
-    try t.expectError(error.Unknown, d.createQuerySet(1));
 
     const cmd = try d.beginCommands();
     d.beginLabel(cmd, "pass");

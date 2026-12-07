@@ -427,10 +427,11 @@ pub const IndexFormat = enum {
 /// What the backend builds a render pipeline from: a valid description, in WebGPU's terms with the defaults filled in.
 pub const Source = struct {
     vs_module: *const hal.ShaderModule,
-    vs_name: [:0]const u8,
-    /// Null for a pipeline without a fragment stage (`fs_name` is then empty).
+    /// The vertex entry point: Vulkan names it, D3D12 takes its container by its place.
+    vs: hal.EntryRef,
+    /// Null for a pipeline without a fragment stage (`fs` is then an empty name at 0).
     fs_module: ?*const hal.ShaderModule,
-    fs_name: [:0]const u8,
+    fs: hal.EntryRef,
     buffers: []const c.WGPUVertexBufferLayout,
     targets: []const c.WGPUColorTargetState,
     /// What the device makes of each format, to find the targets'.
@@ -440,6 +441,8 @@ pub const Source = struct {
     topology: c.WGPUPrimitiveTopology,
     /// Whether the maximum index restarts the strip (a strip topology).
     restart: bool,
+    /// The index format a strip topology's indexed draws must use, when the pipeline names one (D3D12 builds the cut value in).
+    strip_index: ?IndexFormat,
     front_cw: bool,
     /// `None`, `Front` or `Back`.
     cull: c.WGPUCullMode,
@@ -449,6 +452,11 @@ pub const Source = struct {
     depth_stencil: ?*const c.WGPUDepthStencilState,
     depth_resolved: ?format.Resolved,
 };
+
+/// Entry point `e` of `m`: its name, and its place in the module's reflection.
+fn entryRef(m: *const ShaderModule, e: *const shader_mod.EntryPoint) hal.EntryRef {
+    return .{ .name = e.name, .index = (@intFromPtr(e) - @intFromPtr(m.entries.ptr)) / @sizeOf(shader_mod.EntryPoint) };
+}
 
 /// A render pipeline.
 pub const RenderPipeline = struct {
@@ -591,15 +599,16 @@ pub const RenderPipeline = struct {
 
         const src: Source = .{
             .vs_module = &vs_module.hal.?,
-            .vs_name = vs.name,
+            .vs = entryRef(vs_module, vs),
             .fs_module = if (fs_module) |m| &m.hal.? else null,
-            .fs_name = if (fs) |f| f.name else "",
+            .fs = if (fs) |f| entryRef(fs_module.?, f) else .{ .name = "", .index = 0 },
             .buffers = buffers,
             .targets = targets,
             .formats = &dev.adapter.formats,
             .layout = &pipeline_layout.hal.?,
             .topology = topo,
             .restart = isStrip(topo),
+            .strip_index = strip_index,
             .front_cw = front_cw,
             .cull = cull,
             .sample_mask = desc.multisample.mask,

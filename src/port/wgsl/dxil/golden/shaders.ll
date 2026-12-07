@@ -416,14 +416,15 @@ bb0:
   %1 = call float @dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 1, i32 undef)
   %2 = call float @dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 2, i32 undef)
   %3 = call float @dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 3, i32 undef)
-  %4 = call float @dx.op.loadInput.f32(i32 4, i32 1, i32 0, i8 0, i32 undef)
-  %5 = call float @dx.op.loadInput.f32(i32 4, i32 1, i32 0, i8 1, i32 undef)
-  %6 = call float @dx.op.loadInput.f32(i32 4, i32 1, i32 0, i8 2, i32 undef)
-  %7 = call float @dx.op.loadInput.f32(i32 4, i32 1, i32 0, i8 3, i32 undef)
-  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 0, float %4)
-  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 1, float %5)
-  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 2, float %6)
-  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 3, float %7)
+  %4 = fdiv float 1, %3
+  %5 = call float @dx.op.loadInput.f32(i32 4, i32 1, i32 0, i8 0, i32 undef)
+  %6 = call float @dx.op.loadInput.f32(i32 4, i32 1, i32 0, i8 1, i32 undef)
+  %7 = call float @dx.op.loadInput.f32(i32 4, i32 1, i32 0, i8 2, i32 undef)
+  %8 = call float @dx.op.loadInput.f32(i32 4, i32 1, i32 0, i8 3, i32 undef)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 0, float %5)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 1, float %6)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 2, float %7)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 3, float %8)
   ret void
 }
 
@@ -701,14 +702,15 @@ bb0:
   %1 = call float @dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 1, i32 undef)
   %2 = call float @dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 2, i32 undef)
   %3 = call float @dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 3, i32 undef)
-  %4 = call float @dx.op.loadInput.f32(i32 4, i32 1, i32 0, i8 0, i32 undef)
-  %5 = call float @dx.op.loadInput.f32(i32 4, i32 1, i32 0, i8 1, i32 undef)
-  %6 = call float @dx.op.loadInput.f32(i32 4, i32 1, i32 0, i8 2, i32 undef)
-  %7 = call float @dx.op.loadInput.f32(i32 4, i32 1, i32 0, i8 3, i32 undef)
-  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 0, float %4)
-  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 1, float %5)
-  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 2, float %6)
-  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 3, float %7)
+  %4 = fdiv float 1, %3
+  %5 = call float @dx.op.loadInput.f32(i32 4, i32 1, i32 0, i8 0, i32 undef)
+  %6 = call float @dx.op.loadInput.f32(i32 4, i32 1, i32 0, i8 1, i32 undef)
+  %7 = call float @dx.op.loadInput.f32(i32 4, i32 1, i32 0, i8 2, i32 undef)
+  %8 = call float @dx.op.loadInput.f32(i32 4, i32 1, i32 0, i8 3, i32 undef)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 0, float %5)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 1, float %6)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 2, float %7)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 3, float %8)
   ret void
 }
 
@@ -1241,14 +1243,15 @@ bb0:
   %1 = call float @dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 1, i32 undef)
   %2 = call float @dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 2, i32 undef)
   %3 = call float @dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 3, i32 undef)
-  %4 = fdiv float %1, 32
-  %5 = fmul float 0.6, %4
-  %6 = fsub float 0.8, %5
-  %7 = fmul float 0.6, %4
-  %8 = fadd float 0.2, %7
-  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 0, float %6)
+  %4 = fdiv float 1, %3
+  %5 = fdiv float %1, 32
+  %6 = fmul float 0.6, %5
+  %7 = fsub float 0.8, %6
+  %8 = fmul float 0.6, %5
+  %9 = fadd float 0.2, %8
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 0, float %7)
   call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 1, float 0.4)
-  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 2, float %8)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 2, float %9)
   call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 3, float 0.8)
   ret void
 }
@@ -1297,14 +1300,15 @@ bb0:
   %1 = call float @dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 1, i32 undef)
   %2 = call float @dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 2, i32 undef)
   %3 = call float @dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 3, i32 undef)
-  %4 = fdiv float %0, 32
-  %5 = fsub float 1, %4
-  %6 = fmul float 0.7, %4
-  %7 = fadd float 0.2, %6
-  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 0, float %4)
-  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 1, float %5)
+  %4 = fdiv float 1, %3
+  %5 = fdiv float %0, 32
+  %6 = fsub float 1, %5
+  %7 = fmul float 0.7, %5
+  %8 = fadd float 0.2, %7
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 0, float %5)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 1, float %6)
   call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 2, float 0.6)
-  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 3, float %7)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 3, float %8)
   ret void
 }
 
@@ -1450,17 +1454,18 @@ bb0:
   %3 = call float @dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 1, i32 undef)
   %4 = call float @dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 2, i32 undef)
   %5 = call float @dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 3, i32 undef)
-  %6 = fdiv float %2, 32
-  %7 = fdiv float %3, 32
-  %8 = call %dx.types.ResRet.f32 @dx.op.sample.f32(i32 60, %dx.types.Handle %1, %dx.types.Handle %0, float %6, float %7, float undef, float undef, i32 0, i32 0, i32 undef, float undef)
-  %9 = extractvalue %dx.types.ResRet.f32 %8, 0
-  %10 = extractvalue %dx.types.ResRet.f32 %8, 1
-  %11 = extractvalue %dx.types.ResRet.f32 %8, 2
-  %12 = extractvalue %dx.types.ResRet.f32 %8, 3
-  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 0, float %9)
-  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 1, float %10)
-  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 2, float %11)
-  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 3, float %12)
+  %6 = fdiv float 1, %5
+  %7 = fdiv float %2, 32
+  %8 = fdiv float %3, 32
+  %9 = call %dx.types.ResRet.f32 @dx.op.sample.f32(i32 60, %dx.types.Handle %1, %dx.types.Handle %0, float %7, float %8, float undef, float undef, i32 0, i32 0, i32 undef, float undef)
+  %10 = extractvalue %dx.types.ResRet.f32 %9, 0
+  %11 = extractvalue %dx.types.ResRet.f32 %9, 1
+  %12 = extractvalue %dx.types.ResRet.f32 %9, 2
+  %13 = extractvalue %dx.types.ResRet.f32 %9, 3
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 0, float %10)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 1, float %11)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 2, float %12)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 3, float %13)
   ret void
 }
 
@@ -1621,30 +1626,31 @@ bb0:
   %2 = call float @dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 1, i32 undef)
   %3 = call float @dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 2, i32 undef)
   %4 = call float @dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 3, i32 undef)
-  %5 = fdiv float %1, 4
-  %6 = fdiv float %2, 4
-  %7 = fcmp oeq float %5, %5
+  %5 = fdiv float 1, %4
+  %6 = fdiv float %1, 4
+  %7 = fdiv float %2, 4
   %8 = fcmp oeq float %6, %6
-  %9 = select i1 %7, float %5, float 0
+  %9 = fcmp oeq float %7, %7
   %10 = select i1 %8, float %6, float 0
-  %11 = call float @dx.op.binary.f32(i32 35, float %9, float -2147483600)
-  %12 = call float @dx.op.binary.f32(i32 36, float %11, float 2147483500)
-  %13 = call float @dx.op.binary.f32(i32 35, float %10, float -2147483600)
-  %14 = call float @dx.op.binary.f32(i32 36, float %13, float 2147483500)
-  %15 = fptosi float %12 to i32
-  %16 = fptosi float %14 to i32
-  %17 = fcmp oge float %9, 2147483600
+  %11 = select i1 %9, float %7, float 0
+  %12 = call float @dx.op.binary.f32(i32 35, float %10, float -2147483600)
+  %13 = call float @dx.op.binary.f32(i32 36, float %12, float 2147483500)
+  %14 = call float @dx.op.binary.f32(i32 35, float %11, float -2147483600)
+  %15 = call float @dx.op.binary.f32(i32 36, float %14, float 2147483500)
+  %16 = fptosi float %13 to i32
+  %17 = fptosi float %15 to i32
   %18 = fcmp oge float %10, 2147483600
-  %19 = select i1 %17, i32 2147483647, i32 %15
+  %19 = fcmp oge float %11, 2147483600
   %20 = select i1 %18, i32 2147483647, i32 %16
-  %21 = call %dx.types.ResRet.f32 @dx.op.textureLoad.f32(i32 66, %dx.types.Handle %0, i32 0, i32 %19, i32 %20, i32 undef, i32 undef, i32 undef, i32 undef)
-  %22 = extractvalue %dx.types.ResRet.f32 %21, 0
-  %23 = extractvalue %dx.types.ResRet.f32 %21, 1
-  %24 = extractvalue %dx.types.ResRet.f32 %21, 2
-  %25 = extractvalue %dx.types.ResRet.f32 %21, 3
-  %26 = fsub float 1, %22
-  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 0, float %22)
-  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 1, float %26)
+  %21 = select i1 %19, i32 2147483647, i32 %17
+  %22 = call %dx.types.ResRet.f32 @dx.op.textureLoad.f32(i32 66, %dx.types.Handle %0, i32 0, i32 %20, i32 %21, i32 undef, i32 undef, i32 undef, i32 undef)
+  %23 = extractvalue %dx.types.ResRet.f32 %22, 0
+  %24 = extractvalue %dx.types.ResRet.f32 %22, 1
+  %25 = extractvalue %dx.types.ResRet.f32 %22, 2
+  %26 = extractvalue %dx.types.ResRet.f32 %22, 3
+  %27 = fsub float 1, %23
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 0, float %23)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 1, float %27)
   call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 2, float 0)
   call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 3, float 1)
   ret void
@@ -1807,29 +1813,30 @@ bb0:
   %4 = call float @dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 1, i32 undef)
   %5 = call float @dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 2, i32 undef)
   %6 = call float @dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 3, i32 undef)
-  %7 = fdiv float %3, 32
-  %8 = fdiv float %4, 32
-  %9 = fmul float %7, 3
+  %7 = fdiv float 1, %6
+  %8 = fdiv float %3, 32
+  %9 = fdiv float %4, 32
   %10 = fmul float %8, 3
-  %11 = call %dx.types.ResRet.f32 @dx.op.sample.f32(i32 60, %dx.types.Handle %2, %dx.types.Handle %0, float %9, float %10, float undef, float undef, i32 0, i32 0, i32 undef, float undef)
-  %12 = extractvalue %dx.types.ResRet.f32 %11, 0
-  %13 = extractvalue %dx.types.ResRet.f32 %11, 1
-  %14 = extractvalue %dx.types.ResRet.f32 %11, 2
-  %15 = extractvalue %dx.types.ResRet.f32 %11, 3
-  %16 = call %dx.types.ResRet.f32 @dx.op.sample.f32(i32 60, %dx.types.Handle %2, %dx.types.Handle %1, float %9, float %10, float undef, float undef, i32 0, i32 0, i32 undef, float undef)
-  %17 = extractvalue %dx.types.ResRet.f32 %16, 0
-  %18 = extractvalue %dx.types.ResRet.f32 %16, 1
-  %19 = extractvalue %dx.types.ResRet.f32 %16, 2
-  %20 = extractvalue %dx.types.ResRet.f32 %16, 3
-  %21 = fcmp oge float %3, 16
-  %22 = select i1 %21, float %17, float %12
-  %23 = select i1 %21, float %18, float %13
-  %24 = select i1 %21, float %19, float %14
-  %25 = select i1 %21, float %20, float %15
-  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 0, float %22)
-  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 1, float %23)
-  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 2, float %24)
-  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 3, float %25)
+  %11 = fmul float %9, 3
+  %12 = call %dx.types.ResRet.f32 @dx.op.sample.f32(i32 60, %dx.types.Handle %2, %dx.types.Handle %0, float %10, float %11, float undef, float undef, i32 0, i32 0, i32 undef, float undef)
+  %13 = extractvalue %dx.types.ResRet.f32 %12, 0
+  %14 = extractvalue %dx.types.ResRet.f32 %12, 1
+  %15 = extractvalue %dx.types.ResRet.f32 %12, 2
+  %16 = extractvalue %dx.types.ResRet.f32 %12, 3
+  %17 = call %dx.types.ResRet.f32 @dx.op.sample.f32(i32 60, %dx.types.Handle %2, %dx.types.Handle %1, float %10, float %11, float undef, float undef, i32 0, i32 0, i32 undef, float undef)
+  %18 = extractvalue %dx.types.ResRet.f32 %17, 0
+  %19 = extractvalue %dx.types.ResRet.f32 %17, 1
+  %20 = extractvalue %dx.types.ResRet.f32 %17, 2
+  %21 = extractvalue %dx.types.ResRet.f32 %17, 3
+  %22 = fcmp oge float %3, 16
+  %23 = select i1 %22, float %18, float %13
+  %24 = select i1 %22, float %19, float %14
+  %25 = select i1 %22, float %20, float %15
+  %26 = select i1 %22, float %21, float %16
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 0, float %23)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 1, float %24)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 2, float %25)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 3, float %26)
   ret void
 }
 
@@ -1994,21 +2001,22 @@ bb0:
   %3 = call float @dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 1, i32 undef)
   %4 = call float @dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 2, i32 undef)
   %5 = call float @dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 3, i32 undef)
-  %6 = fdiv float %2, 8
-  %7 = fdiv float %3, 8
-  %8 = call float @dx.op.unary.f32(i32 22, float %6)
+  %6 = fdiv float 1, %5
+  %7 = fdiv float %2, 8
+  %8 = fdiv float %3, 8
   %9 = call float @dx.op.unary.f32(i32 22, float %7)
-  %10 = fdiv float %2, 8
-  %11 = call float @dx.op.unary.f32(i32 27, float %10)
-  %12 = call %dx.types.ResRet.f32 @dx.op.sampleLevel.f32(i32 62, %dx.types.Handle %1, %dx.types.Handle %0, float %8, float %9, float undef, float undef, i32 0, i32 0, i32 undef, float %11)
-  %13 = extractvalue %dx.types.ResRet.f32 %12, 0
-  %14 = extractvalue %dx.types.ResRet.f32 %12, 1
-  %15 = extractvalue %dx.types.ResRet.f32 %12, 2
-  %16 = extractvalue %dx.types.ResRet.f32 %12, 3
-  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 0, float %13)
-  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 1, float %14)
-  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 2, float %15)
-  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 3, float %16)
+  %10 = call float @dx.op.unary.f32(i32 22, float %8)
+  %11 = fdiv float %2, 8
+  %12 = call float @dx.op.unary.f32(i32 27, float %11)
+  %13 = call %dx.types.ResRet.f32 @dx.op.sampleLevel.f32(i32 62, %dx.types.Handle %1, %dx.types.Handle %0, float %9, float %10, float undef, float undef, i32 0, i32 0, i32 undef, float %12)
+  %14 = extractvalue %dx.types.ResRet.f32 %13, 0
+  %15 = extractvalue %dx.types.ResRet.f32 %13, 1
+  %16 = extractvalue %dx.types.ResRet.f32 %13, 2
+  %17 = extractvalue %dx.types.ResRet.f32 %13, 3
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 0, float %14)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 1, float %15)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 2, float %16)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 3, float %17)
   ret void
 }
 
@@ -2621,14 +2629,15 @@ bb0:
   %1 = call float @dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 1, i32 undef)
   %2 = call float @dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 2, i32 undef)
   %3 = call float @dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 3, i32 undef)
-  %4 = call float @dx.op.loadInput.f32(i32 4, i32 1, i32 0, i8 0, i32 undef)
-  %5 = call float @dx.op.loadInput.f32(i32 4, i32 1, i32 0, i8 1, i32 undef)
-  %6 = call float @dx.op.loadInput.f32(i32 4, i32 1, i32 0, i8 2, i32 undef)
-  %7 = call float @dx.op.loadInput.f32(i32 4, i32 1, i32 0, i8 3, i32 undef)
-  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 0, float %4)
-  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 1, float %5)
-  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 2, float %6)
-  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 3, float %7)
+  %4 = fdiv float 1, %3
+  %5 = call float @dx.op.loadInput.f32(i32 4, i32 1, i32 0, i8 0, i32 undef)
+  %6 = call float @dx.op.loadInput.f32(i32 4, i32 1, i32 0, i8 1, i32 undef)
+  %7 = call float @dx.op.loadInput.f32(i32 4, i32 1, i32 0, i8 2, i32 undef)
+  %8 = call float @dx.op.loadInput.f32(i32 4, i32 1, i32 0, i8 3, i32 undef)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 0, float %5)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 1, float %6)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 2, float %7)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 3, float %8)
   ret void
 }
 
@@ -2815,14 +2824,15 @@ bb0:
   %1 = call float @dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 1, i32 undef)
   %2 = call float @dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 2, i32 undef)
   %3 = call float @dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 3, i32 undef)
-  %4 = call float @dx.op.loadInput.f32(i32 4, i32 1, i32 0, i8 0, i32 undef)
-  %5 = call float @dx.op.loadInput.f32(i32 4, i32 1, i32 0, i8 1, i32 undef)
-  %6 = call float @dx.op.loadInput.f32(i32 4, i32 1, i32 0, i8 2, i32 undef)
-  %7 = call float @dx.op.loadInput.f32(i32 4, i32 1, i32 0, i8 3, i32 undef)
-  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 0, float %4)
-  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 1, float %5)
-  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 2, float %6)
-  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 3, float %7)
+  %4 = fdiv float 1, %3
+  %5 = call float @dx.op.loadInput.f32(i32 4, i32 1, i32 0, i8 0, i32 undef)
+  %6 = call float @dx.op.loadInput.f32(i32 4, i32 1, i32 0, i8 1, i32 undef)
+  %7 = call float @dx.op.loadInput.f32(i32 4, i32 1, i32 0, i8 2, i32 undef)
+  %8 = call float @dx.op.loadInput.f32(i32 4, i32 1, i32 0, i8 3, i32 undef)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 0, float %5)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 1, float %6)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 2, float %7)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 3, float %8)
   ret void
 }
 

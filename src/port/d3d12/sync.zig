@@ -34,6 +34,9 @@ pub const indirect_argument = s(dc.D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
 pub const copy_dest = s(dc.D3D12_RESOURCE_STATE_COPY_DEST);
 pub const copy_source = s(dc.D3D12_RESOURCE_STATE_COPY_SOURCE);
 pub const generic_read = s(dc.D3D12_RESOURCE_STATE_GENERIC_READ);
+/// The states of a resolve's source and destination, which a pass's end takes its attachments to and back (no usage has them).
+pub const resolve_source = s(dc.D3D12_RESOURCE_STATE_RESOLVE_SOURCE);
+pub const resolve_dest = s(dc.D3D12_RESOURCE_STATE_RESOLVE_DEST);
 
 /// The states a resource can only hold alone: those of a write.
 const write_states = render_target | unordered_access | depth_write | copy_dest;

@@ -103,24 +103,25 @@ bb0:
   %4 = call float @dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 1, i32 undef)
   %5 = call float @dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 2, i32 undef)
   %6 = call float @dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 3, i32 undef)
-  %7 = call %dx.types.ResRet.f32 @dx.op.sampleLevel.f32(i32 62, %dx.types.Handle %2, %dx.types.Handle %1, float %3, float %4, float undef, float undef, i32 0, i32 0, i32 undef, float 0)
-  %8 = extractvalue %dx.types.ResRet.f32 %7, 0
-  %9 = extractvalue %dx.types.ResRet.f32 %7, 1
-  %10 = extractvalue %dx.types.ResRet.f32 %7, 2
-  %11 = extractvalue %dx.types.ResRet.f32 %7, 3
-  %12 = call %dx.types.CBufRet.f32 @dx.op.cbufferLoadLegacy.f32(i32 59, %dx.types.Handle %0, i32 0)
-  %13 = extractvalue %dx.types.CBufRet.f32 %12, 0
-  %14 = extractvalue %dx.types.CBufRet.f32 %12, 1
-  %15 = extractvalue %dx.types.CBufRet.f32 %12, 2
-  %16 = extractvalue %dx.types.CBufRet.f32 %12, 3
-  %17 = fadd float %8, %13
+  %7 = fdiv float 1, %6
+  %8 = call %dx.types.ResRet.f32 @dx.op.sampleLevel.f32(i32 62, %dx.types.Handle %2, %dx.types.Handle %1, float %3, float %4, float undef, float undef, i32 0, i32 0, i32 undef, float 0)
+  %9 = extractvalue %dx.types.ResRet.f32 %8, 0
+  %10 = extractvalue %dx.types.ResRet.f32 %8, 1
+  %11 = extractvalue %dx.types.ResRet.f32 %8, 2
+  %12 = extractvalue %dx.types.ResRet.f32 %8, 3
+  %13 = call %dx.types.CBufRet.f32 @dx.op.cbufferLoadLegacy.f32(i32 59, %dx.types.Handle %0, i32 0)
+  %14 = extractvalue %dx.types.CBufRet.f32 %13, 0
+  %15 = extractvalue %dx.types.CBufRet.f32 %13, 1
+  %16 = extractvalue %dx.types.CBufRet.f32 %13, 2
+  %17 = extractvalue %dx.types.CBufRet.f32 %13, 3
   %18 = fadd float %9, %14
   %19 = fadd float %10, %15
   %20 = fadd float %11, %16
-  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 0, float %17)
-  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 1, float %18)
-  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 2, float %19)
-  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 3, float %20)
+  %21 = fadd float %12, %17
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 0, float %18)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 1, float %19)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 2, float %20)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 3, float %21)
   ret void
 }
 
