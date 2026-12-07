@@ -109,6 +109,21 @@ const naga_refuses = [_]struct { case: []const u8, message: []const u8, reason: 
         .message = workgroup_refusal,
         .reason = workgroup_reason,
     },
+    .{
+        .case = "lower/synchronization",
+        .message = workgroup_refusal,
+        .reason = workgroup_reason,
+    },
+    .{
+        .case = "builtins/accept_synchronization_functions",
+        .message = workgroup_refusal,
+        .reason = workgroup_reason,
+    },
+    .{
+        .case = "uniformity/barriers_in_uniform_control_flow",
+        .message = workgroup_refusal,
+        .reason = workgroup_reason,
+    },
 };
 
 const workgroup_refusal = "Initializer can't be used with address space WorkGroup";

@@ -146,7 +146,7 @@ pub fn zeroWorkgroup(arena: Allocator, m: ir.Module) Allocator.Error!ir.Module {
             _ = try b.add(&next, .{ .store = .{ .ptr = i, .value = sum } }, null);
             _ = try b.add(&body, .{ .loop = .{ .body = loop.items, .continuing = next.items } }, null);
         };
-        _ = try b.add(&body, .workgroup_barrier, null);
+        _ = try b.add(&body, .{ .barrier = .workgroup }, null);
         try body.appendSlice(arena, b.f.body[params..]);
         b.f.insts = b.insts.items;
         b.f.body = body.items;

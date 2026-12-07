@@ -182,6 +182,31 @@ pub const compute_round_trip =
     \\}
 ;
 
+/// The synchronization built-ins. A workgroup of 64 sums its 64 words of `src` in workgroup memory, halving the active
+/// invocations behind a `workgroupBarrier` each step, and every invocation gets the sum through `workgroupUniformLoad`. Then
+/// invocation `i` writes `sum + i` to the first half of its workgroup's 128 words of `out` and, after `storageBarrier`, the word
+/// invocation `63 - i` wrote plus one to the second half.
+pub const workgroup_reduce =
+    \\var<workgroup> partial: array<u32, 64>;
+    \\var<workgroup> total: u32;
+    \\@group(0) @binding(0) var<storage, read> src: array<u32>;
+    \\@group(0) @binding(1) var<storage, read_write> out: array<u32>;
+    \\@compute @workgroup_size(64) fn main(@builtin(local_invocation_index) i: u32, @builtin(workgroup_id) g: vec3u) {
+    \\    partial[i] = src[g.x * 64u + i];
+    \\    for (var stride = 32u; stride > 0u; stride = stride / 2u) {
+    \\        workgroupBarrier();
+    \\        if (i < stride) { partial[i] += partial[i + stride]; }
+    \\    }
+    \\    if (i == 0u) { total = partial[0]; }
+    \\    let sum = workgroupUniformLoad(&total);
+    \\    let base = g.x * 128u;
+    \\    out[base + i] = sum + i;
+    \\    storageBarrier();
+    \\    textureBarrier();
+    \\    if (sum > 0u) { out[base + 64u + i] = out[base + 63u - i] + 1u; }
+    \\}
+;
+
 /// Each invocation sums the workgroup memory it will write before writing it, so `out` holds what that memory started as: zero
 /// in WGSL. The writes leave non-zero memory behind for a later workgroup that reused it unzeroed.
 pub const workgroup_zero =

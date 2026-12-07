@@ -1498,9 +1498,11 @@ const Emitter = struct {
                 _ = try e.call(try e.dxop("dx.op.discard", e.t_void, &.{ e.t_i32, e.t_bool }, .write), 82, &.{try e.boolc(true)});
                 break :blk .none;
             },
-            .workgroup_barrier => blk: {
-                // SyncThreadGroup (1) | TGSM fence (8): GroupMemoryBarrierWithGroupSync.
-                _ = try e.call(try e.dxop("dx.op.barrier", e.t_void, &.{ e.t_i32, e.t_i32 }, .barrier), 80, &.{try e.i32c(9)});
+            .barrier => |b| blk: {
+                // SyncThreadGroup (1) with a group-shared memory fence (8), GroupMemoryBarrierWithGroupSync, for workgroup memory;
+                // with a global UAV fence (2), DeviceMemoryBarrierWithGroupSync, for storage buffers and textures, as Tint and naga do.
+                const flags: u32 = if (b == .workgroup) 1 | 8 else 1 | 2;
+                _ = try e.call(try e.dxop("dx.op.barrier", e.t_void, &.{ e.t_i32, e.t_i32 }, .barrier), 80, &.{try e.i32c(flags)});
                 break :blk .none;
             },
             .sample => |x| .{ .vals = try e.sample(frame, x) },

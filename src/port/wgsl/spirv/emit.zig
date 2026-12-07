@@ -913,10 +913,16 @@ const Emitter = struct {
                 try e.b.extension("SPV_EXT_demote_to_helper_invocation");
                 try e.b.put(&c.body, .DemoteToHelperInvocation, &.{});
             },
-            .workgroup_barrier => {
-                // Execution and memory scope Workgroup (2); semantics AcquireRelease (0x8) | WorkgroupMemory (0x100), as Tint writes it.
+            .barrier => |b| {
+                // Execution and memory scope Workgroup (2), as WGSL says; semantics AcquireRelease (0x8) and the memory's class:
+                // WorkgroupMemory (0x100), UniformMemory (0x40, storage buffers) or ImageMemory (0x800), as Tint writes them.
                 const workgroup = try e.constU32(2);
-                try e.b.put(&c.body, .ControlBarrier, &.{ workgroup, workgroup, try e.constU32(0x108) });
+                const memory: u32 = switch (b) {
+                    .workgroup => 0x100,
+                    .storage => 0x40,
+                    .texture => 0x800,
+                };
+                try e.b.put(&c.body, .ControlBarrier, &.{ workgroup, workgroup, try e.constU32(0x8 | memory) });
             },
             .sample => |s| try e.texSample(c, i, s),
             .load_texel => |l| {

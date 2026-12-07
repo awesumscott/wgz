@@ -181,6 +181,17 @@ pub const BuiltinFn = enum {
     }
 };
 
+/// The memory a `barrier` orders, besides waiting for the whole workgroup (WGSL's synchronization built-ins: each is a control
+/// barrier with acquire/release semantics at workgroup scope).
+pub const Barrier = enum {
+    /// `workgroupBarrier()`: the `workgroup` address space.
+    workgroup,
+    /// `storageBarrier()`: the `storage` address space.
+    storage,
+    /// `textureBarrier()`: storage textures (the `handle` address space).
+    texture,
+};
+
 /// How a `sample` picks the mip level.
 pub const Level = union(enum) {
     /// Implicit (fragment shaders): derivatives of the coordinates.
@@ -289,14 +300,15 @@ pub const Op = union(enum) {
     /// 1.3's `shaderDemoteToHelperInvocation`): execution continues, but it writes nothing to memory and its outputs are discarded.
     /// Not a terminator. Only fragment entry points reach one.
     discard,
-    /// No value. `workgroupBarrier()`: every invocation of the workgroup waits here, and what it wrote to workgroup memory before
-    /// is visible to all of them after. Only compute entry points reach one; `workgroup_init.zig` adds it.
-    workgroup_barrier,
+    /// No value. `workgroupBarrier()`, `storageBarrier()` or `textureBarrier()`: every invocation of the workgroup waits here, and
+    /// what it wrote before to the memory `Barrier` names is visible to all of them after. Only compute entry points reach one.
+    /// `workgroupUniformLoad(p)` is a `load` between two workgroup barriers; `workgroup_init.zig` adds a workgroup barrier too.
+    barrier: Barrier,
 
     /// Whether the instruction produces no value.
     pub fn isStatement(op: Op) bool {
         return switch (op) {
-            .store, .store_texel, .if_, .loop, .break_, .continue_, .return_, .discard, .workgroup_barrier => true,
+            .store, .store_texel, .if_, .loop, .break_, .continue_, .return_, .discard, .barrier => true,
             else => false,
         };
     }

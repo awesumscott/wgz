@@ -165,7 +165,7 @@ fn exerciseCheck(arena: std.mem.Allocator, text: []const u8, tree: ast.Ast, res:
     try exerciseInterface(tree, checked);
     if (try uniformity.analyze(arena, tree, res, &checked)) |d| {
         try std.testing.expect(d.span.start <= text.len and d.span.end() <= text.len);
-        try std.testing.expect(std.mem.endsWith(u8, d.message, "must only be called from uniform control flow"));
+        try std.testing.expect(std.mem.endsWith(u8, d.message, "must only be called from uniform control flow") or std.mem.endsWith(u8, d.message, "to be uniform"));
         for (d.notes) |n| try std.testing.expect(n.span.start <= text.len and n.span.end() <= text.len);
         var w: std.Io.Writer.Discarding = .init(&.{});
         try diag.render(&w.writer, .{ .path = "fuzz.wgsl", .text = text }, d);

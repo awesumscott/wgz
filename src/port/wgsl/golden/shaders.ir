@@ -762,6 +762,119 @@ fn#0 "main"(id: vec3<u32>) {
 entry compute "main" fn#0 workgroup_size(8, 1, 1)
   in param 0 builtin(global_invocation_id) : vec3<u32>
   resources @0
+=== shader workgroup_reduce ===
+global @0 "partial" workgroup read_write : array<u32, 64>
+global @1 "total" workgroup read_write : u32
+global @2 "src" storage read group(0) binding(0) : array<u32>
+global @3 "out" storage read_write group(0) binding(1) : array<u32>
+fn#0 "main"(i: u32, g: vec3<u32>) {
+  local $0 "stride" : u32
+  %0 = param 0 : u32
+  %1 = param 1 : vec3<u32>
+  %2 = global_ptr @0 "partial" : ptr<workgroup, array<u32, 64>, read_write>
+  %3 = const 63u : u32
+  %4 = min %0 %3 : u32
+  %5 = access %2 %4 : ptr<workgroup, u32, read_write>
+  %6 = global_ptr @2 "src" : ptr<storage, array<u32>, read>
+  %7 = access_const %1 [0] : u32
+  %8 = const 64u : u32
+  %9 = mul %7 %8 : u32
+  %10 = add %9 %0 : u32
+  %11 = access %6 %10 : ptr<storage, u32, read>
+  %12 = load %11 : u32
+  store %5 %12
+  %14 = const 32u : u32
+  %15 = local_ptr $0 "stride" : ptr<function, u32, read_write>
+  store %15 %14
+  loop {
+    %18 = local_ptr $0 "stride" : ptr<function, u32, read_write>
+    %19 = load %18 : u32
+    %20 = const 0u : u32
+    %21 = gt %19 %20 : bool
+    %22 = not %21 : bool
+    if %22 {
+      break
+    } else {
+    }
+    workgroup_barrier
+    %26 = local_ptr $0 "stride" : ptr<function, u32, read_write>
+    %27 = load %26 : u32
+    %28 = lt %0 %27 : bool
+    if %28 {
+      %30 = global_ptr @0 "partial" : ptr<workgroup, array<u32, 64>, read_write>
+      %31 = const 63u : u32
+      %32 = min %0 %31 : u32
+      %33 = access %30 %32 : ptr<workgroup, u32, read_write>
+      %34 = load %33 : u32
+      %35 = global_ptr @0 "partial" : ptr<workgroup, array<u32, 64>, read_write>
+      %36 = local_ptr $0 "stride" : ptr<function, u32, read_write>
+      %37 = load %36 : u32
+      %38 = add %0 %37 : u32
+      %39 = const 63u : u32
+      %40 = min %38 %39 : u32
+      %41 = access %35 %40 : ptr<workgroup, u32, read_write>
+      %42 = load %41 : u32
+      %43 = add %34 %42 : u32
+      store %33 %43
+    } else {
+    }
+  } continuing {
+    %45 = local_ptr $0 "stride" : ptr<function, u32, read_write>
+    %46 = local_ptr $0 "stride" : ptr<function, u32, read_write>
+    %47 = load %46 : u32
+    %48 = const 2u : u32
+    %49 = div %47 %48 : u32
+    store %45 %49
+  }
+  %51 = const 0u : u32
+  %52 = eq %0 %51 : bool
+  if %52 {
+    %54 = global_ptr @1 "total" : ptr<workgroup, u32, read_write>
+    %55 = global_ptr @0 "partial" : ptr<workgroup, array<u32, 64>, read_write>
+    %56 = access_const %55 [0] : ptr<workgroup, u32, read_write>
+    %57 = load %56 : u32
+    store %54 %57
+  } else {
+  }
+  %59 = global_ptr @1 "total" : ptr<workgroup, u32, read_write>
+  workgroup_barrier
+  %61 = load %59 : u32
+  workgroup_barrier
+  %63 = access_const %1 [0] : u32
+  %64 = const 128u : u32
+  %65 = mul %63 %64 : u32
+  %66 = global_ptr @3 "out" : ptr<storage, array<u32>, read_write>
+  %67 = add %65 %0 : u32
+  %68 = access %66 %67 : ptr<storage, u32, read_write>
+  %69 = add %61 %0 : u32
+  store %68 %69
+  storage_barrier
+  texture_barrier
+  %73 = const 0u : u32
+  %74 = gt %61 %73 : bool
+  if %74 {
+    %76 = global_ptr @3 "out" : ptr<storage, array<u32>, read_write>
+    %77 = const 64u : u32
+    %78 = add %65 %77 : u32
+    %79 = add %78 %0 : u32
+    %80 = access %76 %79 : ptr<storage, u32, read_write>
+    %81 = global_ptr @3 "out" : ptr<storage, array<u32>, read_write>
+    %82 = const 63u : u32
+    %83 = add %65 %82 : u32
+    %84 = sub %83 %0 : u32
+    %85 = access %81 %84 : ptr<storage, u32, read_write>
+    %86 = load %85 : u32
+    %87 = const 1u : u32
+    %88 = add %86 %87 : u32
+    store %80 %88
+  } else {
+  }
+  return
+}
+entry compute "main" fn#0 workgroup_size(64, 1, 1)
+  in param 0 builtin(local_invocation_index) : u32
+  in param 1 builtin(workgroup_id) : vec3<u32>
+  resources @2 @3
 === shader workgroup_zero ===
 struct S size 24 align 8 { a: array<u32, 3> @0, v: vec2<u32> @16, }
 global @0 "w" workgroup read_write : array<S, 40>

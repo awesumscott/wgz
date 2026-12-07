@@ -1,5 +1,6 @@
 //! Uniformity analysis (WGSL spec, "Uniformity"): proves that every call that needs uniform control flow (the derivative
-//! `fwidth` and the implicit-level `textureSample`) executes in it. It runs on the typed AST because the spec's rules are
+//! `fwidth`, the implicit-level `textureSample` and the synchronization functions) executes in it, and that the pointer given to
+//! `workgroupUniformLoad` is uniform. It runs on the typed AST because the spec's rules are
 //! written against syntax (`&&`, `||`, `for`) and because the error's notes must point at source. Its result feeds
 //! diagnostics only.
 //!
@@ -15,7 +16,9 @@
 //! that reaches the current point, joined at the end of `if`s and loops. A pointer-typed `let` is desugared (its
 //! initializer's view is remembered and its index values are captured where the `let` is). Parameters of pointer type, with
 //! their `param_i_contents` nodes and pointer parameter tags, do not exist here: `ptr<...>` in a type position is
-//! unsupported (see the inventory in the design document), so a function never takes or returns a pointer.
+//! unsupported (see the inventory in the design document), so a function never takes or returns a pointer. The one pointer
+//! parameter is a built-in's, `workgroupUniformLoad`'s, whose value (the variable and the index values, never what it points at)
+//! must be uniform.
 //!
 //! Tint's error is reproduced: the failure is reported at the built-in's call, with the notes `called by 'g' from 'f'`
 //! (the requirement came from a callee), the control-flow construct nearest the source of non-uniformity, and that source.
@@ -45,17 +48,22 @@ const first_param: Id = 3;
 
 /// Why a function must be called from uniform control flow, or be passed a uniform argument: the built-in at the bottom of
 /// the chain of calls, how many calls lie between, and (for a parameter) the notes that explain the chain up to the parameter.
+/// `arg` is set when the built-in's requirement is a uniform argument (that argument's index), not uniform control flow; `span`
+/// is then that argument's.
 const Origin = struct {
     name: []const u8,
     span: source.Span,
     depth: u32,
     notes: []const diag.Note,
+    arg: ?u32 = null,
 };
 
 /// A requirement `rtu -> site -> target`, and what it comes from.
 const Site = union(enum) {
     /// A call of a built-in that needs uniform control flow.
     builtin: struct { name: []const u8, span: source.Span },
+    /// An argument of a built-in call that must be a uniform value (`workgroupUniformLoad`'s pointer), the `index`th.
+    builtin_arg: struct { name: []const u8, arg: Index, index: u32 },
     /// A call of a user function whose call-site tag requires uniform control flow.
     call: struct { call: Index, callee: Index, origin: Origin },
     /// An argument of a call, for a parameter whose tag requires a uniform value.
@@ -72,8 +80,8 @@ const Vertex = struct {
 };
 
 /// A function's tags (the spec's call site, parameter, parameter return and function tags). Severities other than `error`
-/// and the potential-trigger-sets are not needed: `diagnostic` filters are unsupported and the only triggering rule is
-/// `derivative_uniformity`.
+/// and the potential-trigger-sets are not needed: `diagnostic` filters are unsupported, and the triggering rules are
+/// `derivative_uniformity` and the synchronization functions' unnamed one, both errors.
 const Tags = struct {
     call_site: ?Origin,
     params: []const ?Origin,
@@ -121,6 +129,8 @@ const Analyzer = struct {
     ptr_lets: std.AutoHashMapUnmanaged(Index, View) = .empty,
     frames: std.ArrayList(Frame) = .empty,
     value_return: Id = none_id,
+    /// The call that is a whole statement, while it is analysed: Tint's span of such a call is the callee's name.
+    stmt_call: Index = ast.none,
 
     // ---- graph ----
 
@@ -183,6 +193,8 @@ const Analyzer = struct {
             },
             .ident => {
                 if (a.checked.pool.isRef(a.checked.node_types[e])) return a.view(cf, e, a.checked.adjusted.contains(e));
+                // A pointer `let` is its initializer, `&` of a view.
+                if (a.typeOf(e) == .ptr) return a.view(cf, e, false);
                 return a.identifier(cf, e);
             },
             .member, .index => {
@@ -363,9 +375,9 @@ const Analyzer = struct {
                     const ref = a.checked.pool.get(a.checked.node_types[m.decl]).ref;
                     const var_name = a.name(a.tree.extraData(ast.VarDecl, a.tree.data(m.decl).lhs).name_token);
                     if (m.through) |p| return a.nonUniform(cf, m.span, "reading from '{s}' may result in a non-uniform value", .{p});
-                    // A workgroup variable cannot be used by a fragment shader, where the derivatives are, so its text never shows.
                     return switch (ref.space) {
                         .private => a.nonUniform(cf, m.span, "reading from module-scope private variable '{s}' may result in a non-uniform value", .{var_name}),
+                        .workgroup => a.nonUniform(cf, m.span, "reading from workgroup storage variable '{s}' may result in a non-uniform value", .{var_name}),
                         else => a.nonUniform(cf, m.span, "reading from read_write storage buffer '{s}' may result in a non-uniform value", .{var_name}),
                     };
                 }
@@ -413,6 +425,20 @@ const Analyzer = struct {
                         try a.edge(result, try a.nonUniform(cf, a.span(e), "return value of '{s}' may be non-uniform", .{f.text()}));
                     } else if (f == .textureLoad and a.isReadWriteTexture(arg_nodes[0])) {
                         try a.edge(result, try a.nonUniform(cf, a.span(e), "return value of '{s}' may be non-uniform", .{f.text()}));
+                    } else if (f.computeOnly()) {
+                        // A synchronization function: its pointer argument must be uniform, and it must be called in uniform
+                        // control flow (the requirement added last, so explored first). Its result is uniform.
+                        if (f == .workgroupUniformLoad) {
+                            const site = try a.node();
+                            a.g.items[site].site = .{ .builtin_arg = .{ .name = f.text(), .arg = arg_nodes[0], .index = 0 } };
+                            try a.edge(site, args[0]);
+                            try a.edge(rtu, site);
+                        }
+                        const site = try a.node();
+                        const at = if (e == a.stmt_call) a.span(d.lhs) else a.span(e);
+                        a.g.items[site].site = .{ .builtin = .{ .name = f.text(), .span = at } };
+                        try a.edge(site, cf);
+                        try a.edge(rtu, site);
                     }
                 }
             },
@@ -569,7 +595,11 @@ const Analyzer = struct {
                 const value = try a.nodeTo(&.{ try a.read(cf, view_of, true), cf });
                 try a.write(cf, view_of, value);
             },
-            .call_stmt => _ = try a.rhs(cf, d.lhs),
+            .call_stmt => {
+                a.stmt_call = d.lhs;
+                defer a.stmt_call = ast.none;
+                _ = try a.rhs(cf, d.lhs);
+            },
             // `discard` does not change uniformity; `const` and the empty statement do nothing.
             else => {},
         }
@@ -743,8 +773,12 @@ const Analyzer = struct {
         @memset(param_return, false);
         var tags: Tags = .{ .call_site = null, .params = param_tags, .param_return = param_return, .return_may_be_non_uniform = false };
         if (from[cf_start] != none_id) {
-            // Tint names the first requirement in source order; every one of them reaches the start of the function.
-            var origin = a.baseOrigin(a.g.items[a.g.items[rtu].edges.items[0]].site.?);
+            // Tint names the first requirement in source order; every one of them reaches the start of the function. A
+            // built-in's uniform argument comes with its call's requirement of uniform control flow, which is the one named.
+            const first = for (a.g.items[rtu].edges.items) |site| {
+                if (a.g.items[site].site.? != .builtin_arg) break site;
+            } else unreachable;
+            var origin = a.baseOrigin(a.g.items[first].site.?);
             origin.notes = &.{};
             tags.call_site = origin;
         }
@@ -762,6 +796,8 @@ const Analyzer = struct {
                     try notes.append(a.gpa, .{ .span = a.span(g.arg), .message = "possibly non-uniform value passed here" });
                     if (mid.len > 0) if (a.g.items[mid[mid.len - 1]].reason) |r| try notes.append(a.gpa, r);
                 },
+                // A built-in's argument is explained by the use of the parameter in it.
+                .builtin_arg => if (mid.len > 0) if (a.g.items[mid[mid.len - 1]].reason) |r| try notes.append(a.gpa, r),
                 else => {
                     try notes.append(a.gpa, a.controlNote(mid));
                     try notes.append(a.gpa, .{
@@ -785,11 +821,11 @@ const Analyzer = struct {
 
     /// What a requirement site says about its origin, as far as a tag needs: the built-in and how many calls away it is.
     fn baseOrigin(a: *Analyzer, site: Site) Origin {
-        _ = a;
         switch (site) {
             .builtin => |b| return .{ .name = b.name, .span = b.span, .depth = 0, .notes = &.{} },
-            .call => |c| return .{ .name = c.origin.name, .span = c.origin.span, .depth = c.origin.depth + 1, .notes = &.{} },
-            .arg => |g| return .{ .name = g.origin.name, .span = g.origin.span, .depth = g.origin.depth + 1, .notes = g.origin.notes },
+            .builtin_arg => |b| return .{ .name = b.name, .span = a.span(b.arg), .depth = 0, .notes = &.{}, .arg = b.index },
+            .call => |c| return .{ .name = c.origin.name, .span = c.origin.span, .depth = c.origin.depth + 1, .notes = &.{}, .arg = c.origin.arg },
+            .arg => |g| return .{ .name = g.origin.name, .span = g.origin.span, .depth = g.origin.depth + 1, .notes = g.origin.notes, .arg = g.origin.arg },
         }
     }
 
@@ -809,7 +845,7 @@ const Analyzer = struct {
         const origin = a.baseOrigin(site);
         var notes: std.ArrayList(diag.Note) = .empty;
         switch (site) {
-            .builtin => {},
+            .builtin, .builtin_arg => {},
             .call => |c| try notes.append(a.gpa, .{
                 .span = a.span(c.call),
                 .message = try std.fmt.allocPrint(a.gpa, "called {s}by '{s}' from '{s}'", .{
@@ -825,13 +861,13 @@ const Analyzer = struct {
         }
         const mid = path[2 .. path.len - 1];
         // After an argument Tint names only the source of the non-uniform value.
-        if (site != .arg) try notes.append(a.gpa, a.controlNote(mid));
+        if (site != .arg and site != .builtin_arg) try notes.append(a.gpa, a.controlNote(mid));
         if (mid.len > 0) if (a.g.items[mid[mid.len - 1]].reason) |r| try notes.append(a.gpa, r);
-        return .{
-            .span = origin.span,
-            .message = try std.fmt.allocPrint(a.gpa, "'{s}' must only be called from uniform control flow", .{origin.name}),
-            .notes = notes.items,
-        };
+        const message = if (origin.arg) |i|
+            try std.fmt.allocPrint(a.gpa, "'{s}' requires argument {d} to be uniform", .{ origin.name, i })
+        else
+            try std.fmt.allocPrint(a.gpa, "'{s}' must only be called from uniform control flow", .{origin.name});
+        return .{ .span = origin.span, .message = message, .notes = notes.items };
     }
 };
 

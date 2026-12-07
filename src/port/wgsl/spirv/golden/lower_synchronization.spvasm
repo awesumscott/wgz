@@ -1,0 +1,97 @@
+; SPIR-V 1.3, bound 61
+OpCapability Shader
+%31 = OpExtInstImport "GLSL.std.450"
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %57 "cs" %54
+OpExecutionMode %57 LocalSize 4 1 1
+OpName %6 "v"
+OpName %11 "w"
+OpName %1 "publish"
+OpName %29 "i"
+OpName %2 "pick"
+OpName %38 "g"
+OpName %43 "out"
+OpName %3 "cs"
+OpName %54 "g"
+OpDecorate %40 ArrayStride 4
+OpMemberDecorate %41 0 Offset 0
+OpDecorate %41 Block
+OpDecorate %43 DescriptorSet 0
+OpDecorate %43 Binding 0
+OpDecorate %54 BuiltIn WorkgroupId
+%4 = OpTypeInt 32 0
+%5 = OpTypeFunction %4 %4
+%8 = OpConstant %4 4
+%9 = OpTypeArray %4 %8
+%10 = OpTypePointer Workgroup %9
+%12 = OpConstantNull %9
+%11 = OpVariable %10 Workgroup %12
+%13 = OpConstant %4 3
+%15 = OpTypePointer Workgroup %4
+%16 = OpConstant %4 2
+%17 = OpConstant %4 264
+%18 = OpConstant %4 72
+%19 = OpConstant %4 2056
+%22 = OpConstant %4 0
+%35 = OpTypeVoid
+%36 = OpTypeVector %4 3
+%37 = OpTypeFunction %35 %36
+%40 = OpTypeArray %4 %8
+%41 = OpTypeStruct %40
+%42 = OpTypePointer StorageBuffer %41
+%43 = OpVariable %42 StorageBuffer
+%45 = OpTypePointer StorageBuffer %40
+%48 = OpTypePointer StorageBuffer %4
+%55 = OpTypePointer Input %36
+%54 = OpVariable %55 Input
+%56 = OpTypeFunction %35
+%1 = OpFunction %4 0 %5
+%6 = OpFunctionParameter %4
+%7 = OpLabel
+%14 = OpAccessChain %15 %11 %13
+OpStore %14 %6
+OpControlBarrier %16 %16 %17
+OpControlBarrier %16 %16 %18
+OpControlBarrier %16 %16 %19
+%20 = OpAccessChain %15 %11 %13
+OpControlBarrier %16 %16 %17
+%21 = OpLoad %4 %20
+OpControlBarrier %16 %16 %17
+%23 = OpAccessChain %15 %11 %22
+%24 = OpLoad %4 %23
+%25 = OpIAdd %4 %21 %24
+%26 = OpAccessChain %15 %11 %16
+%27 = OpLoad %4 %26
+%28 = OpIAdd %4 %25 %27
+OpReturnValue %28
+OpFunctionEnd
+%2 = OpFunction %4 0 %5
+%29 = OpFunctionParameter %4
+%30 = OpLabel
+%32 = OpExtInst %4 %31 UMin %29 %13
+%33 = OpAccessChain %15 %11 %32
+OpControlBarrier %16 %16 %17
+%34 = OpLoad %4 %33
+OpControlBarrier %16 %16 %17
+OpReturnValue %34
+OpFunctionEnd
+%3 = OpFunction %35 0 %37
+%38 = OpFunctionParameter %36
+%39 = OpLabel
+%44 = OpAccessChain %45 %43 %22
+%46 = OpCompositeExtract %4 %38 0
+%47 = OpAccessChain %48 %44 %46
+%49 = OpCompositeExtract %4 %38 0
+%50 = OpFunctionCall %4 %1 %49
+%51 = OpCompositeExtract %4 %38 1
+%52 = OpFunctionCall %4 %2 %51
+%53 = OpIAdd %4 %50 %52
+OpStore %47 %53
+OpReturn
+OpFunctionEnd
+%57 = OpFunction %35 0 %56
+%58 = OpLabel
+%59 = OpLoad %36 %54
+%60 = OpFunctionCall %35 %3 %59
+OpReturn
+OpFunctionEnd

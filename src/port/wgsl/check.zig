@@ -147,8 +147,9 @@ fn classify(name: []const u8) Class {
 
 const Stage = interface.Stage;
 
-/// A `discard` or a fragment-only built-in call in a function.
-const Use = struct { function: Index, node: Index, kind: enum { discard, fragment_builtin } };
+/// A `discard`, or a call of a fragment-only or compute-only built-in, in a function. `node` is what the error points at: the
+/// statement, the call, or the callee's name for a call statement (Tint's span of such a call).
+const Use = struct { function: Index, node: Index, kind: enum { discard, fragment_builtin, compute_builtin } };
 
 /// A call from one user function to another.
 const CallEdge = struct { caller: Index, callee: Index };
@@ -864,6 +865,10 @@ pub const Checker = struct {
         const converted = try c.gpa.alloc(Info, args.len);
         for (arg_nodes, args, params, converted) |a, info, want, *out| out.* = try c.convertTo(a, info, want);
         if (f.fragmentOnly() and c.in_body) try c.uses.append(c.gpa, .{ .function = c.cur_fn, .node = node, .kind = .fragment_builtin });
+        if (f.computeOnly() and c.in_body) {
+            const at = if (is_stmt) c.tree.data(node).lhs else node;
+            try c.uses.append(c.gpa, .{ .function = c.cur_fn, .node = at, .kind = .compute_builtin });
+        }
         if (f == .textureSample or f == .textureSampleLevel) {
             const offset_at: usize = if (f == .textureSample) 3 else 4;
             if (args.len > offset_at) try c.checkOffset(f, arg_nodes[offset_at], converted[offset_at], gaps[offset_at]);
@@ -1534,13 +1539,13 @@ pub const Checker = struct {
     }
 
     /// Reports the first `discard` or fragment-only built-in that an entry point of another stage reaches, directly or
-    /// through calls. Tint reports these after every function is checked, so type errors in later functions come first.
+    /// through calls, or compute-only built-in that a vertex or fragment entry point reaches. Tint reports these after every
+    /// function is checked, so type errors in later functions come first.
     fn stages(c: *Checker) Error!void {
         const top = c.tree.data(0);
         for (c.tree.list(top.lhs, top.rhs)) |entry| {
             if (c.tree.tag(entry) != .fn_decl) continue;
             const stage = c.stageOf(c.tree.extraData(ast.FnDecl, c.tree.data(entry).lhs)) orelse continue;
-            if (stage == .fragment) continue;
             // The functions the entry point reaches, each with the one that first called it.
             var parent: std.AutoHashMapUnmanaged(Index, Index) = .empty;
             try parent.put(c.gpa, entry, entry);
@@ -1556,11 +1561,16 @@ pub const Checker = struct {
             }
             for (c.uses.items) |use| {
                 if (!parent.contains(use.function)) continue;
+                const allowed = switch (use.kind) {
+                    .discard, .fragment_builtin => stage == .fragment,
+                    .compute_builtin => stage == .compute,
+                };
+                if (allowed) continue;
                 var notes: std.ArrayList(diag.Note) = .empty;
                 try c.callChain(&notes, parent, entry, use.function);
                 const message = switch (use.kind) {
                     .discard => try std.fmt.allocPrint(c.gpa, "discard statement cannot be used in {s} pipeline stage", .{@tagName(stage)}),
-                    .fragment_builtin => try std.fmt.allocPrint(c.gpa, "built-in cannot be used by {s} pipeline stage", .{@tagName(stage)}),
+                    .fragment_builtin, .compute_builtin => try std.fmt.allocPrint(c.gpa, "built-in cannot be used by {s} pipeline stage", .{@tagName(stage)}),
                 };
                 const span = if (use.kind == .discard) c.tree.mainSpan(use.node) else c.nodeSpan(use.node);
                 c.failure = .{ .span = span, .message = message, .notes = notes.items };
@@ -1590,8 +1600,9 @@ pub const Checker = struct {
             }
             if (c.size_gap) |gap| return c.failAt(gap.node, "array byte size (0x{x}) must not exceed 0x40000000 bytes", .{gap.bytes});
         }
-        try c.stages();
+        // Tint reports a variable an entry point's stage may not use before a statement or built-in it may not.
         try interface.finish(c);
+        try c.stages();
     }
 };
 
@@ -1947,6 +1958,21 @@ test "a stage error names the calls that lead from the entry point to it" {
     // Two entry points reach the same function: the first one to be wrong is reported.
     const two = try failure(a, "fn k() { discard; } @fragment fn fs() { k(); } @vertex fn vs() -> @builtin(position) vec4f { k(); return vec4f(); }");
     try std.testing.expectEqualStrings("discard statement cannot be used in vertex pipeline stage", two.message);
+}
+
+test "a compute-only built-in in another stage is blamed at its call, after a variable the stage may not use, as Tint does" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const text = "@vertex fn vs() -> @builtin(position) vec4f {\n  storageBarrier();\n  return vec4f();\n}";
+    const direct = try failure(a, text);
+    try std.testing.expectEqualStrings("built-in cannot be used by vertex pipeline stage", direct.message);
+    try std.testing.expectEqualStrings("storageBarrier", text[direct.span.start..][0..direct.span.len]);
+    const in_fragment = "var<workgroup> x: u32;\n@fragment fn fs() -> @location(0) vec4f {\n  let a = workgroupUniformLoad(&x);\n  return vec4f();\n}";
+    try std.testing.expectEqualStrings("var with 'workgroup' address space cannot be used by fragment pipeline stage", (try failure(a, in_fragment)).message);
+    const discard = try failure(a, "var<workgroup> x: u32;\n@vertex fn vs() -> @builtin(position) vec4f {\n  discard;\n  let a = x;\n  return vec4f();\n}");
+    try std.testing.expectEqualStrings("var with 'workgroup' address space cannot be used by vertex pipeline stage", discard.message);
+    _ = try checkTree(a, "var<workgroup> x: u32;\n@compute @workgroup_size(1) fn cs() { workgroupBarrier(); let a = workgroupUniformLoad(&x); }");
 }
 
 test "a type with a runtime-sized array is blamed where the array is, with the use as a note" {
