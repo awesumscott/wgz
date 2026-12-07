@@ -119,13 +119,15 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 - [s] [`01M976DDP`](#01M976DDP7VJKQD0PRM6ZZ0DK8) Port default D2: wasm takes webgpu.h from webgpu_headers; gpu.Impl gains browser
 - [s] [`01M976DDQ`](#01M976DDQ07Z0JMXX9WR1VQTYP) Port default D3: dev steps ready for a port default (default unchanged)
 - [s] [`01M976DDS`](#01M976DDSCT9GVRNKEV2BBQNCH) Port default D5: flip the default (port on Windows and Linux, wgpu_native on Android)
-- [ ] <a id="01M976DDW1VWNEWQZKD52S6KXQ"></a>`01M976DDW` Android T1: test-android runs the headless suite on an emulator or device over adb
+- [s] <a id="01M976DDW1VWNEWQZKD52S6KXQ"></a>`01M976DDW` Android T1: test-android runs the headless suite on an emulator or device over adb
 
   <details><summary>A step pushes the x86_64 or arm64 test exe to /data/local/tmp and runs…</summary>
 
   A step pushes the x86_64 or arm64 test exe to /data/local/tmp and runs it with adb shell (no APK). Design: docs/design/android.md.
 
   Accepts: fails naming adb or the device when none is attached; the suite's pass/fail and counts come back through the step; the apiVersion and feature set of the a2-api35 emulator and the owner's phone are recorded in android.md.
+
+  Landed 70670da. a2-api35 emulator (API 35, gfxstream over the Arc, Vulkan 1.3.0): wgpu-native x86_64 380 pass/13 skip, arm64 exe 380/13, -Dgpu-impl=port 385/8, 0 failures. No phone attached. Also fixed: port Android link lacked libandroid.so (ELF import check tools/elf_imports.zig + tests/android_lib).
 
   </details>
 
@@ -796,8 +798,8 @@ Android as a wgz target (owner, 2026-12-06): Android 12+ on Vulkan 1.1+, NativeA
 </details>
 
 
-- [ ] [`01M976DDW`](#01M976DDW1VWNEWQZKD52S6KXQ) Android T1: test-android runs the headless suite on an emulator or device over adb
-- [ ] `01M976KP2` Android W1: packaging (-Dandroid-sdk, wgz_build.androidApk, no Gradle)
+- [s] [`01M976DDW`](#01M976DDW1VWNEWQZKD52S6KXQ) Android T1: test-android runs the headless suite on an emulator or device over adb
+- [s] `01M976KP2` Android W1: packaging (-Dandroid-sdk, wgz_build.androidApk, no Gradle)
 
   <details><summary>SDK build-tools (aapt2, zipalign -p 16, apksigner). The SDK at…</summary>
 

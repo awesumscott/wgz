@@ -626,3 +626,8 @@
 {"op":"setState","id":"01M976DDTZDGS4KTQEMEXRARKN","state":"leased","holder":"laneA","ts":1796633752763}
 {"op":"setState","id":"01M976DDTZDGS4KTQEMEXRARKN","state":"submitted","ts":1796633752940}
 {"op":"appendBody","id":"01M976DDTZDGS4KTQEMEXRARKN","text":"Landed in A2 (local, not pushed): 8a43ffb (Zig pin 0.17.1) and b6143d8 (sync to wgz 193dab1 + D6). All legs pass except mapper test-windows on the port: one black pixel from a tile-seam crack (shared corners rounded per tile; wgpu-native on Vulkan shows it too, so not the port), filed as A2 01M97HG2H. a2map.dll ReleaseSafe 3,002,368 B on the port vs 13,786,112 B on wgpu-native. vulkan-windows golden family added; d3d12 kept. The design said 17 .wgsl sites; there were 13. Windows-side .NET build blocked by NETSDK1147 (SDK 10.0.201 pin lacks the android workload after a VS update); desktop screenshot taken via a WSL-built net10.0-desktop.","ts":1796633753039}
+{"op":"setState","id":"01M976DDW1VWNEWQZKD52S6KXQ","state":"leased","holder":"laneA","ts":1796636222182}
+{"op":"setState","id":"01M976KP21NXYXBZ90A59DNH9T","state":"leased","holder":"laneA","ts":1796636222182}
+{"op":"setState","id":"01M976DDW1VWNEWQZKD52S6KXQ","state":"submitted","ts":1796636222202}
+{"op":"setState","id":"01M976KP21NXYXBZ90A59DNH9T","state":"submitted","ts":1796636222202}
+{"op":"appendBody","id":"01M976DDW1VWNEWQZKD52S6KXQ","text":"Landed 70670da. a2-api35 emulator (API 35, gfxstream over the Arc, Vulkan 1.3.0): wgpu-native x86_64 380 pass/13 skip, arm64 exe 380/13, -Dgpu-impl=port 385/8, 0 failures. No phone attached. Also fixed: port Android link lacked libandroid.so (ELF import check tools/elf_imports.zig + tests/android_lib).","ts":1796636222220}
