@@ -9,7 +9,8 @@ const vk = @import("vk.zig");
 const object = @import("object.zig");
 const errors = @import("errors.zig");
 const instance_mod = @import("instance.zig");
-const fake = @import("fake_vk.zig");
+const fake = @import("vulkan/fake_vk.zig");
+const gpu = @import("fake/gpu.zig");
 const dt = @import("driver_tests.zig");
 const bt = @import("buffer_tests.zig");
 const tt = @import("texture_tests.zig");
@@ -183,8 +184,8 @@ fn expectFinishError(rig: *Rig, enc: c.WGPUCommandEncoder, text: []const u8) !vo
     }
 }
 
-fn lastDraw() fake.Draw {
-    return fake.seen.draw_log[fake.seen.draws - 1].?;
+fn lastDraw() gpu.Draw {
+    return gpu.log.draw_log[gpu.log.draws - 1].?;
 }
 
 // ---------------------------------------------------------------- pipelines
@@ -534,7 +535,7 @@ test "a draw reaches Vulkan with the pipeline, sets, vertex buffer and the dynam
     endPass(pass);
     try t.expect(tt.submit(&rig, enc));
     try t.expectEqual(@as(usize, 0), rig.errorCount());
-    try t.expectEqual(@as(u32, 1), fake.seen.draws);
+    try t.expectEqual(@as(u32, 1), gpu.log.draws);
     const d = lastDraw();
     try t.expect(!d.indexed);
     try t.expectEqual(@as(u32, 3), d.count);
@@ -542,11 +543,11 @@ test "a draw reaches Vulkan with the pipeline, sets, vertex buffer and the dynam
     try t.expectEqual(@as(u32, 0), d.first);
     try t.expectEqual(@as(u32, 1), d.first_instance);
     // WebGPU's y-down viewport is Vulkan's negative height from the bottom edge
-    try t.expectEqual(vc.VkViewport{ .x = 1, .y = 3, .width = 6, .height = -2, .minDepth = 0.25, .maxDepth = 0.75 }, d.viewport);
-    try t.expectEqual(@as(i32, 2), d.scissor.offset.x);
-    try t.expectEqual(@as(i32, 1), d.scissor.offset.y);
-    try t.expectEqual(@as(u32, 4), d.scissor.extent.width);
-    try t.expectEqual(@as(u32, 3), d.scissor.extent.height);
+    try t.expectEqual(gpu.Viewport{ .x = 1, .y = 3, .width = 6, .height = -2, .min_depth = 0.25, .max_depth = 0.75 }, d.viewport);
+    try t.expectEqual(@as(i32, 2), d.scissor.x);
+    try t.expectEqual(@as(i32, 1), d.scissor.y);
+    try t.expectEqual(@as(u32, 4), d.scissor.width);
+    try t.expectEqual(@as(u32, 3), d.scissor.height);
     try t.expectEqual(@as(u32, 7), d.stencil_reference);
     try t.expect(d.vertex[0] != null and d.vertex[0].?.offset == 8);
     try t.expect(d.vertex[1] == null);
@@ -572,11 +573,11 @@ test "a pass starts with the viewport and scissor of its attachments and a stenc
     port.wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
     endPass(pass);
     try t.expect(tt.submit(&rig, enc));
-    try t.expectEqual(@as(u32, 2), fake.seen.draws);
+    try t.expectEqual(@as(u32, 2), gpu.log.draws);
     const d = lastDraw();
-    try t.expectEqual(vc.VkViewport{ .x = 0, .y = 4, .width = 8, .height = -4, .minDepth = 0, .maxDepth = 1 }, d.viewport);
-    try t.expectEqual(@as(u32, 8), d.scissor.extent.width);
-    try t.expectEqual(@as(u32, 4), d.scissor.extent.height);
+    try t.expectEqual(gpu.Viewport{ .x = 0, .y = 4, .width = 8, .height = -4, .min_depth = 0, .max_depth = 1 }, d.viewport);
+    try t.expectEqual(@as(u32, 8), d.scissor.width);
+    try t.expectEqual(@as(u32, 4), d.scissor.height);
     try t.expectEqual(@as(u32, 0), d.stencil_reference);
     // the second pass binds everything again: nothing it set carries over from the first, nor does Vulkan's
     try t.expectEqual(@as(u32, 2), fake.seen.pipeline_binds);
@@ -597,7 +598,7 @@ test "two draws of one pipeline and group bind them once, a changed vertex range
     port.wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
     endPass(pass);
     try t.expect(tt.submit(&rig, enc));
-    try t.expectEqual(@as(u32, 3), fake.seen.draws);
+    try t.expectEqual(@as(u32, 3), gpu.log.draws);
     try t.expectEqual(@as(u32, 1), fake.seen.pipeline_binds);
     try t.expectEqual(@as(u32, 1), fake.seen.set_binds);
     try t.expectEqual(@as(u64, 16), lastDraw().vertex[0].?.offset);
@@ -647,7 +648,7 @@ test "a draw of nothing is valid and records nothing, and a null vertex buffer u
     endPass(pass);
     try t.expect(tt.submit(&rig, enc));
     try t.expectEqual(@as(usize, 0), rig.errorCount());
-    try t.expectEqual(@as(u32, 0), fake.seen.draws);
+    try t.expectEqual(@as(u32, 0), gpu.log.draws);
 
     enc = rig.encoder();
     pass = s.begin(enc);
@@ -739,7 +740,7 @@ test "debug groups open and close a Vulkan label, and do nothing without VK_EXT_
     try t.expect(tt.submit(&rig, e2));
     try t.expectEqual(@as(usize, 0), rig.errorCount());
     try t.expectEqual(@as(u32, 0), fake.seen.labels_begun);
-    try t.expectEqual(@as(u32, 1), fake.seen.draws);
+    try t.expectEqual(@as(u32, 1), gpu.log.draws);
     bare.deinit();
     try rig.deinit();
 }
@@ -1119,7 +1120,7 @@ test "a draw that binds a buffer it writes twice in one pass stage is a usage co
     port.wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
     endPass(pass);
     try t.expect(tt.submit(&rig, enc));
-    try t.expectEqual(@as(u32, 1), fake.seen.draws);
+    try t.expectEqual(@as(u32, 1), gpu.log.draws);
     port.wgpuTextureViewRelease(view);
     port.wgpuTextureRelease(tex);
     port.wgpuBufferRelease(vb);
@@ -1145,7 +1146,7 @@ test "a destroyed vertex or index buffer, or one mapped, makes the submit an err
     port.wgpuBufferDestroy(s.vertices);
     try t.expect(!tt.submit(&rig, enc));
     try t.expect(std.mem.indexOf(u8, rig.lastError(), "a command uses a buffer, but") != null);
-    try t.expectEqual(@as(u32, 0), fake.seen.draws);
+    try t.expectEqual(@as(u32, 0), gpu.log.draws);
 
     enc = rig.encoder();
     pass = beginOn(enc, s.view, c.WGPULoadOp_Clear);

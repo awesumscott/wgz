@@ -6,7 +6,8 @@ const c = @import("c");
 const vk = @import("vk.zig");
 const object = @import("object.zig");
 const errors = @import("errors.zig");
-const fake = @import("fake_vk.zig");
+const fake = @import("vulkan/fake_vk.zig");
+const gpu = @import("fake/gpu.zig");
 const dt = @import("driver_tests.zig");
 const bt = @import("buffer_tests.zig");
 const tt = @import("texture_tests.zig");
@@ -66,7 +67,7 @@ test "writeTexture repacks rows tightly through staging and the next submission 
     poll(&rig);
     try t.expectEqual(@as(u32, 1), fake.seen.submits);
     try t.expectEqual(@as(u32, 1), fake.seen.last_submit_cmds);
-    try t.expectEqual(@as(u32, 1), fake.seen.image_copies);
+    try t.expectEqual(@as(u32, 1), gpu.log.image_copies);
     try t.expectEqualSlices(u8, data[4..16], pixels(0)[0..12]);
     try t.expectEqualSlices(u8, data[24..36], pixels(0)[12..24]);
     try layoutIs(0, vc.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -90,12 +91,12 @@ test "writeTexture takes any bytesPerRow, an undefined stride for one row, and w
     writeTex(&rig, copyTex(tex, 0, 0, 3, 0), &data, layout(8, undefined_u32, undefined_u32), extent(4, 1, 1));
     try t.expectEqual(@as(usize, 0), rig.errorCount());
     poll(&rig);
-    const mip1 = fake.imageSubresource(0, 1, 1).?;
+    const mip1 = gpu.imageSubresource(0, 1, 1).?;
     try t.expectEqualSlices(u8, data[0..4], mip1[4..8]);
     try t.expectEqualSlices(u8, data[7..11], mip1[12..16]);
     try t.expectEqual(@as(u8, 0), mip1[0]);
-    try t.expectEqualSlices(u8, data[8..24], fake.imageSubresource(0, 0, 0).?[48..64]);
-    try t.expectEqual(@as(u8, 0xAA), fake.imageSubresource(0, 0, 1).?[0]); // the other layer is untouched, and not cleared either
+    try t.expectEqualSlices(u8, data[8..24], gpu.imageSubresource(0, 0, 0).?[48..64]);
+    try t.expectEqual(@as(u8, 0xAA), gpu.imageSubresource(0, 0, 1).?[0]); // the other layer is untouched, and not cleared either
     port.wgpuTextureRelease(tex);
     try rig.deinit();
 }
@@ -112,7 +113,7 @@ test "writeTexture to a 3D texture writes depth slices with the data's own image
     writeTex(&rig, copyTex(tex, 0, 0, 0, 1), &data, layout(0, 3, 4), extent(2, 2, 2));
     try t.expectEqual(@as(usize, 0), rig.errorCount());
     poll(&rig);
-    const vol = fake.imageSubresource(0, 0, 0).?;
+    const vol = gpu.imageSubresource(0, 0, 0).?;
     try t.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, vol[0..4]);
     try t.expectEqualSlices(u8, data[0..2], vol[4..6]);
     try t.expectEqualSlices(u8, data[3..5], vol[6..8]);
@@ -130,7 +131,7 @@ test "an empty writeTexture is valid and records nothing" {
     writeTex(&rig, copyTex(tex, 0, 4, 4, 0), "", layout(0, undefined_u32, undefined_u32), extent(0, 0, 0));
     try t.expectEqual(@as(usize, 0), rig.errorCount());
     poll(&rig);
-    try t.expectEqual(@as(u32, 0), fake.seen.image_copies);
+    try t.expectEqual(@as(u32, 0), gpu.log.image_copies);
     port.wgpuTextureRelease(tex);
     try rig.deinit();
 }
@@ -237,7 +238,7 @@ test "buffer to texture and texture to buffer move the texels, with a barrier fo
     try t.expectEqual(@as(usize, 0), rig.errorCount());
     // zero-init (clear), buffer write, copy into the texture, copy out: the texture went DST (clear and copy) then SRC
     try layoutIs(0, vc.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    try t.expectEqual(@as(u32, 2), fake.seen.image_copies);
+    try t.expectEqual(@as(u32, 2), gpu.log.image_copies);
     try t.expectEqual(@as(u32, 2), fake.seen.image_barriers); // UNDEFINED to DST at creation; DST to SRC before the read
     var rec: bt.MapRecord = .{};
     rig.map(out, c.WGPUMapMode_Read, 0, 2048, &rec, process);

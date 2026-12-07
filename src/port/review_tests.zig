@@ -5,7 +5,8 @@ const c = @import("c");
 const vk = @import("vk.zig");
 const object = @import("object.zig");
 const errors = @import("errors.zig");
-const fake = @import("fake_vk.zig");
+const fake = @import("vulkan/fake_vk.zig");
+const gpu = @import("fake/gpu.zig");
 const bt = @import("buffer_tests.zig");
 const tt = @import("texture_tests.zig");
 const ct = @import("copy_tests.zig");
@@ -62,7 +63,7 @@ test "a texture fully written before any read is never cleared" {
     const tex = simple(&rig, 4, 4, rgba8, copy_dst | copy_src);
     writeTex(&rig, copyTex(tex, 0, 0, 0, 0), &pattern(64), layout(0, 16, 4), extent(4, 4, 1));
     poll(&rig);
-    try t.expectEqual(@as(u32, 0), fake.seen.clears);
+    try t.expectEqual(@as(u32, 0), gpu.log.clears);
     try t.expectEqualSlices(u8, &pattern(64), pixels(0));
     port.wgpuTextureRelease(tex);
     try rig.deinit();
@@ -73,7 +74,7 @@ test "a texture nothing uses is never cleared either" {
     try rig.init(.{});
     const tex = simple(&rig, 4, 4, rgba8, copy_dst | copy_src);
     poll(&rig);
-    try t.expectEqual(@as(u32, 0), fake.seen.clears);
+    try t.expectEqual(@as(u32, 0), gpu.log.clears);
     try t.expectEqual(@as(u32, 0), fake.seen.submits);
     port.wgpuTextureRelease(tex);
     try rig.deinit();
@@ -85,7 +86,7 @@ test "a partial copy into an uninitialised subresource zero-fills the rest first
     const tex = simple(&rig, 4, 4, rgba8, copy_dst | copy_src);
     writeTex(&rig, copyTex(tex, 0, 1, 1, 0), &pattern(16), layout(0, 8, 2), extent(2, 2, 1));
     poll(&rig);
-    try t.expectEqual(@as(u32, 1), fake.seen.clears);
+    try t.expectEqual(@as(u32, 1), gpu.log.clears);
     const px = pixels(0);
     try t.expectEqualSlices(u8, &@as([16]u8, @splat(0)), px[0..16]);
     try t.expectEqualSlices(u8, &@as([4]u8, @splat(0)), px[16..20]);
@@ -94,7 +95,7 @@ test "a partial copy into an uninitialised subresource zero-fills the rest first
     // now initialised: a second partial write clears nothing
     writeTex(&rig, copyTex(tex, 0, 0, 0, 0), &pattern(16), layout(0, 8, 2), extent(2, 2, 1));
     poll(&rig);
-    try t.expectEqual(@as(u32, 1), fake.seen.clears);
+    try t.expectEqual(@as(u32, 1), gpu.log.clears);
     port.wgpuTextureRelease(tex);
     try rig.deinit();
 }
@@ -108,10 +109,10 @@ test "a whole-subresource copy initialises it without a clear, a partial one on 
     writeTex(&rig, copyTex(tex, 0, 0, 0, 0), &pattern(64), layout(0, 16, 4), extent(4, 4, 1));
     writeTex(&rig, copyTex(tex, 1, 0, 0, 0), &pattern(4), layout(0, 4, 1), extent(1, 1, 1));
     poll(&rig);
-    try t.expectEqual(@as(u32, 1), fake.seen.clears); // mip 1 only
-    try t.expectEqualSlices(u8, &pattern(64), fake.imageSubresource(0, 0, 0).?);
-    try t.expectEqualSlices(u8, pattern(4)[0..4], fake.imageSubresource(0, 1, 0).?[0..4]);
-    try t.expectEqual(@as(u8, 0), fake.imageSubresource(0, 1, 0).?[4]);
+    try t.expectEqual(@as(u32, 1), gpu.log.clears); // mip 1 only
+    try t.expectEqualSlices(u8, &pattern(64), gpu.imageSubresource(0, 0, 0).?);
+    try t.expectEqualSlices(u8, pattern(4)[0..4], gpu.imageSubresource(0, 1, 0).?[0..4]);
+    try t.expectEqual(@as(u8, 0), gpu.imageSubresource(0, 1, 0).?[4]);
     port.wgpuTextureRelease(tex);
     try rig.deinit();
 }
@@ -123,10 +124,10 @@ test "a discarded attachment loaded by the next pass reads zero, by a rewritten 
     const v = viewOf(tex);
     const out = rig.buffer(buf_dst | map_read, 1024);
     try t.expect(passOf(&rig, v, c.WGPULoadOp_Clear, c.WGPUStoreOp_Discard));
-    try t.expectEqual(@as(u32, 1), fake.seen.discards);
+    try t.expectEqual(@as(u32, 1), gpu.log.discards);
     try t.expect(passOf(&rig, v, c.WGPULoadOp_Load, c.WGPUStoreOp_Store));
-    try t.expectEqual(@as(u32, 0), fake.seen.clears);
-    try t.expectEqual(@as(u32, 2), fake.seen.pass_clears); // the second pass's load became a zero clear
+    try t.expectEqual(@as(u32, 0), gpu.log.clears);
+    try t.expectEqual(@as(u32, 2), gpu.log.pass_clears); // the second pass's load became a zero clear
     try t.expectEqualSlices(u8, &@as([16]u8, @splat(0)), pixels(0));
     port.wgpuBufferRelease(out);
     port.wgpuTextureViewRelease(v);
@@ -143,7 +144,7 @@ test "a discarded attachment copied out reads zero, by one clear before the copy
     try t.expect(passOf(&rig, v, c.WGPULoadOp_Clear, c.WGPUStoreOp_Discard));
     try t.expectEqualSlices(u8, &@as([16]u8, @splat(0xDD)), pixels(0)); // the fake poisons what Vulkan may drop
     try t.expect(readBack(&rig, tex, out, 2, 2));
-    try t.expectEqual(@as(u32, 1), fake.seen.clears);
+    try t.expectEqual(@as(u32, 1), gpu.log.clears);
     var rec: bt.MapRecord = .{};
     rig.map(out, c.WGPUMapMode_Read, 0, 1024, &rec, process);
     rig.pump();
@@ -152,7 +153,7 @@ test "a discarded attachment copied out reads zero, by one clear before the copy
     port.wgpuBufferUnmap(out);
     // initialised now: reading again clears nothing
     try t.expect(readBack(&rig, tex, out, 2, 2));
-    try t.expectEqual(@as(u32, 1), fake.seen.clears);
+    try t.expectEqual(@as(u32, 1), gpu.log.clears);
     port.wgpuBufferRelease(out);
     port.wgpuTextureViewRelease(v);
     port.wgpuTextureRelease(tex);
@@ -166,7 +167,7 @@ test "a stored attachment loaded by the next pass keeps its data" {
     const v = viewOf(tex);
     try t.expect(passOf(&rig, v, c.WGPULoadOp_Clear, c.WGPUStoreOp_Store));
     try t.expect(passOf(&rig, v, c.WGPULoadOp_Load, c.WGPUStoreOp_Store));
-    try t.expectEqual(@as(u32, 1), fake.seen.pass_clears); // the load stayed a load
+    try t.expectEqual(@as(u32, 1), gpu.log.pass_clears); // the load stayed a load
     try t.expectEqualSlices(u8, &.{ 51, 102, 153, 204 }, pixels(0)[0..4]);
     port.wgpuTextureViewRelease(v);
     port.wgpuTextureRelease(tex);
@@ -183,9 +184,9 @@ test "loading an attachment nothing ever wrote reads zero, and the layer or mip 
     const l1 = port.wgpuTextureCreateView(tex, &.{ .dimension = c.WGPUTextureViewDimension_2D, .mipLevelCount = 1, .arrayLayerCount = 1, .baseArrayLayer = 1 });
     try t.expect(passOf(&rig, l0, c.WGPULoadOp_Clear, c.WGPUStoreOp_Store));
     try t.expect(passOf(&rig, l1, c.WGPULoadOp_Load, c.WGPUStoreOp_Store));
-    try t.expectEqual(@as(u32, 2), fake.seen.pass_clears); // layer 0 cleared, layer 1 loaded as zeros
-    try t.expectEqualSlices(u8, &.{ 51, 102, 153, 204 }, fake.imageSubresource(0, 0, 0).?[0..4]);
-    try t.expectEqualSlices(u8, &@as([16]u8, @splat(0)), fake.imageSubresource(0, 0, 1).?);
+    try t.expectEqual(@as(u32, 2), gpu.log.pass_clears); // layer 0 cleared, layer 1 loaded as zeros
+    try t.expectEqualSlices(u8, &.{ 51, 102, 153, 204 }, gpu.imageSubresource(0, 0, 0).?[0..4]);
+    try t.expectEqualSlices(u8, &@as([16]u8, @splat(0)), gpu.imageSubresource(0, 0, 1).?);
     port.wgpuTextureViewRelease(l0);
     port.wgpuTextureViewRelease(l1);
     port.wgpuTextureRelease(tex);
@@ -206,9 +207,9 @@ test "a read of many layers clears each run of uninitialised ones, however many 
     const dst = copyBuf(out, 0, 256, 4);
     port.wgpuCommandEncoderCopyTextureToBuffer(enc, &src, &dst, &extent(4, 4, 40));
     try t.expect(submit(&rig, enc));
-    try t.expectEqual(@as(u32, 20), fake.seen.clears);
+    try t.expectEqual(@as(u32, 20), gpu.log.clears);
     for (0..40) |layer| {
-        const px = fake.imageSubresource(0, 0, @intCast(layer)).?;
+        const px = gpu.imageSubresource(0, 0, @intCast(layer)).?;
         if (layer % 2 == 0) try t.expectEqualSlices(u8, &pattern(64), px) else try t.expectEqualSlices(u8, &@as([64]u8, @splat(0)), px);
     }
     port.wgpuBufferRelease(out);
@@ -226,7 +227,7 @@ test "depth and stencil textures initialise each aspect on first read" {
     poll(&rig);
     // The stencil aspect was written whole, the depth aspect never: reading depth is not allowed on this format, so nothing clears
     // it yet, but a read of the stencil aspect finds the written data.
-    try t.expectEqual(@as(u32, 0), fake.seen.clears);
+    try t.expectEqual(@as(u32, 0), gpu.log.clears);
     try t.expectEqual(@as(u8, 1), pixels(0)[3]);
     port.wgpuTextureRelease(ds);
     try rig.deinit();

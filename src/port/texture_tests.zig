@@ -9,7 +9,8 @@ const errors = @import("errors.zig");
 const device_mod = @import("device.zig");
 const instance_mod = @import("instance.zig");
 const format = @import("format.zig");
-const fake = @import("fake_vk.zig");
+const fake = @import("vulkan/fake_vk.zig");
+const gpu = @import("fake/gpu.zig");
 const dt = @import("driver_tests.zig");
 const bt = @import("buffer_tests.zig");
 const port = @import("port.zig");
@@ -84,7 +85,7 @@ pub fn poll(rig: *Rig) void {
 
 /// The bytes of image slot `index`, mip 0, layer 0.
 pub fn pixels(index: usize) []const u8 {
-    return fake.imageSubresource(index, 0, 0).?;
+    return gpu.imageSubresource(index, 0, 0).?;
 }
 
 /// A pattern where every texel differs: byte `i` is `i * 3 + 1`.
@@ -130,14 +131,14 @@ test "a texture is zero-initialised by a clear in the pending writes, reports it
     try t.expectEqual(@as(u8, 0xAA), pixels(0)[0]);
     poll(&rig);
     try t.expectEqual(@as(u32, 0), fake.seen.submits);
-    try t.expectEqual(@as(u32, 0), fake.seen.clears);
+    try t.expectEqual(@as(u32, 0), gpu.log.clears);
     const out = rig.buffer(buf_dst | map_read, 1024);
     const enc = rig.encoder();
     const src = copyTex(tex, 0, 0, 0, 0);
     const dst = copyBuf(out, 0, 256, 2);
     port.wgpuCommandEncoderCopyTextureToBuffer(enc, &src, &dst, &extent(4, 2, 1));
     try std.testing.expect(submit(&rig, enc));
-    try t.expectEqual(@as(u32, 1), fake.seen.clears);
+    try t.expectEqual(@as(u32, 1), gpu.log.clears);
     try t.expectEqualSlices(u8, &@as([32]u8, @splat(0)), pixels(0));
     try t.expectEqual(@as(vc.VkImageLayout, vc.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL), fake.imageLayout(0));
     // two barriers, each with the access that makes the earlier work visible: UNDEFINED to the clear's layout, then to the read's
@@ -174,7 +175,7 @@ test "reading a subresource zero-fills it and nothing else, for 2D layers, 3D mi
     const strip = texture(&rig, line);
     try t.expectEqual(@as(i32, 3), fake.seen.live_images);
     try t.expectEqual(@as(u32, vc.VK_IMAGE_TYPE_1D), fake.seen.last_image_type);
-    try t.expectEqual([3]u32{ 4, 4, 4 }, fake.imageSize(1));
+    try t.expectEqual([3]u32{ 4, 4, 4 }, gpu.imageSize(1));
     const out = rig.buffer(buf_dst | map_read, 4096);
     // Reading one mip of one layer zero-fills that subresource and no other.
     var enc = rig.encoder();
@@ -182,24 +183,24 @@ test "reading a subresource zero-fills it and nothing else, for 2D layers, 3D mi
     var dst = copyBuf(out, 0, 256, 2);
     port.wgpuCommandEncoderCopyTextureToBuffer(enc, &src, &dst, &extent(4, 2, 1));
     try std.testing.expect(submit(&rig, enc));
-    try t.expectEqual(@as(u32, 1), fake.seen.clears);
-    for (fake.imageSubresource(0, 1, 1).?) |b| try t.expectEqual(@as(u8, 0), b);
-    try t.expectEqual(@as(u8, 0xAA), fake.imageSubresource(0, 0, 1).?[0]);
-    try t.expectEqual(@as(u8, 0xAA), fake.imageSubresource(0, 1, 0).?[0]);
-    try t.expectEqual(@as(u8, 0xAA), fake.imageSubresource(0, 1, 2).?[0]);
+    try t.expectEqual(@as(u32, 1), gpu.log.clears);
+    for (gpu.imageSubresource(0, 1, 1).?) |b| try t.expectEqual(@as(u8, 0), b);
+    try t.expectEqual(@as(u8, 0xAA), gpu.imageSubresource(0, 0, 1).?[0]);
+    try t.expectEqual(@as(u8, 0xAA), gpu.imageSubresource(0, 1, 0).?[0]);
+    try t.expectEqual(@as(u8, 0xAA), gpu.imageSubresource(0, 1, 2).?[0]);
     // A 3D texture is cleared a mip at a time, whatever slices are read; a 1D one the same.
     enc = rig.encoder();
     src = copyTex(cube, 0, 0, 0, 1);
     dst = copyBuf(out, 0, 256, 4);
     port.wgpuCommandEncoderCopyTextureToBuffer(enc, &src, &dst, &extent(4, 4, 2));
     try std.testing.expect(submit(&rig, enc));
-    for (fake.imageContents(1).?) |b| try t.expectEqual(@as(u8, 0), b);
+    for (gpu.imageContents(1).?) |b| try t.expectEqual(@as(u8, 0), b);
     enc = rig.encoder();
     src = copyTex(strip, 0, 0, 0, 0);
     dst = copyBuf(out, 0, 256, 1);
     port.wgpuCommandEncoderCopyTextureToBuffer(enc, &src, &dst, &extent(8, 1, 1));
     try std.testing.expect(submit(&rig, enc));
-    for (fake.imageContents(2).?) |b| try t.expectEqual(@as(u8, 0), b);
+    for (gpu.imageContents(2).?) |b| try t.expectEqual(@as(u8, 0), b);
     port.wgpuBufferRelease(out);
     port.wgpuTextureRelease(arr);
     port.wgpuTextureRelease(cube);
@@ -220,13 +221,13 @@ test "depth and stencil aspects are zero-filled one aspect at a time, as they ar
     var dst = copyBuf(out, 0, 256, 4);
     port.wgpuCommandEncoderCopyTextureToBuffer(enc, &src, &dst, &extent(4, 4, 1));
     try std.testing.expect(submit(&rig, enc));
-    for (fake.imageContents(0).?) |b| try t.expectEqual(@as(u8, 0), b);
+    for (gpu.imageContents(0).?) |b| try t.expectEqual(@as(u8, 0), b);
     enc = rig.encoder();
     src = copyTex(both, 0, 0, 0, 0);
     src.aspect = c.WGPUTextureAspect_StencilOnly;
     port.wgpuCommandEncoderCopyTextureToBuffer(enc, &src, &dst, &extent(4, 4, 1));
     try std.testing.expect(submit(&rig, enc));
-    try t.expectEqual(@as(u32, 2), fake.seen.clears);
+    try t.expectEqual(@as(u32, 2), gpu.log.clears);
     // The stencil plane (the fourth byte of each texel) was cleared; the depth plane, never read, was not.
     try t.expectEqual(@as(u8, 0), pixels(1)[3]);
     try t.expectEqual(@as(u8, 0xAA), pixels(1)[0]);
@@ -528,7 +529,7 @@ test "a view of a destroyed texture is valid, has no Vulkan view, and every use 
     try t.expect(!submit(&rig, enc)); // the pass was valid when recorded, but its texture is gone
     try t.expectEqual(errs + 1, rig.errorCount());
     try t.expectEqualStrings("In wgpuQueueSubmit: a render pass uses a texture view, but the texture was destroyed", rig.lastError());
-    try t.expectEqual(@as(u32, 0), fake.seen.passes);
+    try t.expectEqual(@as(u32, 0), gpu.log.passes);
     port.wgpuTextureViewRelease(before);
     port.wgpuTextureViewRelease(after);
     port.wgpuTextureRelease(tex);

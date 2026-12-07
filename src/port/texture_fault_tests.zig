@@ -6,7 +6,8 @@ const vk = @import("vk.zig");
 const object = @import("object.zig");
 const errors = @import("errors.zig");
 const instance_mod = @import("instance.zig");
-const fake = @import("fake_vk.zig");
+const fake = @import("vulkan/fake_vk.zig");
+const gpu = @import("fake/gpu.zig");
 const dt = @import("driver_tests.zig");
 const bt = @import("buffer_tests.zig");
 const tt = @import("texture_tests.zig");
@@ -163,7 +164,7 @@ fn sweepVulkan(comptime write: anytype, arg: anytype, rig: *Rig) !u32 {
         if (!failed) return k;
         // nothing of the staging buffer is left, and the write reported what happened
         try t.expectEqual(buffers, fake.seen.live_buffers);
-        try t.expectEqual(@as(u32, 0), fake.seen.violations);
+        try t.expectEqual(@as(u32, 0), gpu.log.violations);
         try t.expect(k < 50);
     }
 }
@@ -210,7 +211,7 @@ fn sweepHost(comptime write: anytype, arg: anytype, rig: *Rig, failing: *bt.Fail
         failing.fail_at = std.math.maxInt(usize);
         if (!failing.failed) return k;
         try t.expectEqual(buffers, fake.seen.live_buffers);
-        try t.expectEqual(@as(u32, 0), fake.seen.violations);
+        try t.expectEqual(@as(u32, 0), gpu.log.violations);
         try t.expect(k < 50);
     }
 }

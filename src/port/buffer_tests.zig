@@ -11,7 +11,8 @@ const hal = @import("hal.zig");
 const vk_buffer = @import("vulkan/buffer.zig");
 const device_mod = @import("device.zig");
 const instance_mod = @import("instance.zig");
-const fake = @import("fake_vk.zig");
+const fake = @import("vulkan/fake_vk.zig");
+const gpu = @import("fake/gpu.zig");
 const dt = @import("driver_tests.zig");
 const port = @import("port.zig");
 
@@ -176,8 +177,8 @@ pub fn expectNothingLive() !void {
     try t.expectEqual(@as(i32, 0), fake.seen.live_pipelines);
     try t.expectEqual(@as(i32, 0), fake.seen.live_samplers);
     try t.expectEqual(@as(i32, 0), fake.seen.live_query_pools);
-    if (fake.seen.violations != 0) std.debug.print("the fake driver counted {d} violations, the last at fake_vk.zig:{d}\n", .{ fake.seen.violations, fake.seen.last_violation_line });
-    try t.expectEqual(@as(u32, 0), fake.seen.violations);
+    if (gpu.log.violations != 0) std.debug.print("the fake driver counted {d} violations, the last at line {d} of a fake (vulkan/fake_vk.zig or fake/gpu.zig)\n", .{ gpu.log.violations, gpu.log.last_violation_line });
+    try t.expectEqual(@as(u32, 0), gpu.log.violations);
 }
 
 /// Memory like a discrete GPU's: device-local only, plain host memory, cached host memory.
@@ -417,7 +418,7 @@ test "a buffer mapped at creation in memory the CPU cannot see goes through a st
     const p: [*]u8 = @ptrCast(port.wgpuBufferGetMappedRange(b, 0, 16).?);
     try t.expectEqual(@as(u8, 0), p[0]);
     @memcpy(p[0..8], "stagedok");
-    try t.expectEqual(@as(u32, 0), fake.seen.copies);
+    try t.expectEqual(@as(u32, 0), gpu.log.copies);
     port.wgpuBufferUnmap(b);
     const rb = rig.buffer(map_read | copy_dst, 16);
     rig.copy(b, 0, rb, 0, 16);
@@ -427,7 +428,7 @@ test "a buffer mapped at creation in memory the CPU cannot see goes through a st
     rig.pump();
     try t.expectEqualStrings("stagedok", Rig.bytes(rb, 0, 8).?);
     try t.expectEqual(@as(u8, 0), Rig.bytes(rb, 0, 16).?[8]);
-    try t.expectEqual(@as(u32, 0), fake.seen.fills); // the staging copy covers the whole buffer
+    try t.expectEqual(@as(u32, 0), gpu.log.fills); // the staging copy covers the whole buffer
     port.wgpuBufferUnmap(rb);
     port.wgpuBufferRelease(b);
     port.wgpuBufferRelease(rb);
@@ -448,7 +449,7 @@ test "memory the CPU cannot see is zeroed with a fill in pending writes" {
     const b = rig.buffer(copy_src | copy_dst, 16);
     const rb = rig.buffer(map_read | copy_dst, 16);
     rig.copy(b, 0, rb, 0, 16);
-    try t.expectEqual(@as(u32, 1), fake.seen.fills);
+    try t.expectEqual(@as(u32, 1), gpu.log.fills);
     var rec: MapRecord = .{};
     rig.map(rb, c.WGPUMapMode_Read, 0, 16, &rec, process);
     rig.pump();
@@ -473,7 +474,7 @@ test "writeBuffer goes through staging into pending writes that the next submiss
     rig.copy(b, 0, rb, 0, 16);
     try t.expectEqual(@as(u32, 1), fake.seen.submits);
     try t.expectEqual(@as(u32, 2), fake.seen.last_submit_cmds);
-    try t.expectEqual(@as(u32, 2), fake.seen.copies);
+    try t.expectEqual(@as(u32, 2), gpu.log.copies);
     var rec: MapRecord = .{};
     rig.map(rb, c.WGPUMapMode_Read, 0, 16, &rec, process);
     rig.pump();
@@ -616,7 +617,7 @@ test "an encoder finishes once, takes no commands after, and a valid one submits
     }
     port.wgpuQueueSubmit(rig.queue, 1, &[_]c.WGPUCommandBuffer{cb});
     try t.expectEqual(@as(u32, 1), fake.seen.submits);
-    try t.expectEqual(@as(u32, 1), fake.seen.copies);
+    try t.expectEqual(@as(u32, 1), gpu.log.copies);
     const errs = rig.errorCount();
     port.wgpuQueueSubmit(rig.queue, 1, &[_]c.WGPUCommandBuffer{cb}); // again
     try t.expectEqual(errs + 1, rig.errorCount());
@@ -705,7 +706,7 @@ test "submit takes more than sixteen command buffers" {
     }
     port.wgpuQueueSubmit(rig.queue, cbs.len, &cbs);
     try t.expectEqual(@as(u32, 1), fake.seen.submits);
-    try t.expectEqual(@as(u32, 20), fake.seen.copies);
+    try t.expectEqual(@as(u32, 20), gpu.log.copies);
     for (cbs) |cb| port.wgpuCommandBufferRelease(cb);
     port.wgpuBufferRelease(a);
     port.wgpuBufferRelease(b);
@@ -1075,7 +1076,7 @@ test "a hung submission loses the device, but nothing it may still be using is f
     port.wgpuBufferRelease(rb);
     _ = port.wgpuDevicePoll(rig.dev, 0, null);
     try t.expectEqual(@as(i32, 2), fake.seen.live_buffers); // the GPU never said it was done: its buffers stay
-    try t.expectEqual(@as(u32, 0), fake.seen.violations);
+    try t.expectEqual(@as(u32, 0), gpu.log.violations);
     fake.config.counter_value = fake.seen.last_signal; // it was only slow
     fake.config.wait_result = vc.VK_SUCCESS;
     _ = port.wgpuDevicePoll(rig.dev, 0, null);
@@ -1473,7 +1474,7 @@ test "after the last public release, a zero-fill still pending is flushed and a 
     port.wgpuDeviceRelease(rig.dev);
     port.wgpuBufferUnmap(m);
     try t.expectEqual(@as(usize, 0), rig.device.pending.refs.items.len);
-    try t.expectEqual(@as(u32, 1), fake.seen.fills);
+    try t.expectEqual(@as(u32, 1), gpu.log.fills);
     port.wgpuBufferRelease(local);
     port.wgpuBufferRelease(m);
     port.wgpuAdapterRelease(rig.adapter);

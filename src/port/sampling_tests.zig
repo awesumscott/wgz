@@ -9,7 +9,8 @@ const abi = @import("shader_abi");
 const vk = @import("vk.zig");
 const object = @import("object.zig");
 const errors = @import("errors.zig");
-const fake = @import("fake_vk.zig");
+const fake = @import("vulkan/fake_vk.zig");
+const gpu = @import("fake/gpu.zig");
 const bt = @import("buffer_tests.zig");
 const tt = @import("texture_tests.zig");
 const ct = @import("compute_tests.zig");
@@ -358,13 +359,13 @@ test "a bind group on a destroyed texture is invalid, and a submit that uses a g
     const fine = ct.groupOf(&rig, auto, &.{viewEntry(0, v)});
     // The group made before the destroy is refused at submit, with nothing run.
     try t.expect(dispatchOnce(&rig, pipe, &.{fine}));
-    const dispatches = fake.seen.dispatches;
+    const dispatches = gpu.log.dispatches;
     const before = rig.errorCount();
     port.wgpuTextureDestroy(tex);
     try t.expect(!dispatchOnce(&rig, pipe, &.{fine}));
     try t.expectEqual(before + 1, rig.errorCount());
     try t.expect(std.mem.indexOf(u8, rig.lastError(), "a bind group binds a texture view, but the texture was destroyed") != null);
-    try t.expectEqual(dispatches, fake.seen.dispatches);
+    try t.expectEqual(dispatches, gpu.log.dispatches);
     port.wgpuBindGroupRelease(fine);
     port.wgpuBindGroupRelease(g);
     port.wgpuBindGroupLayoutRelease(auto);
@@ -394,7 +395,7 @@ test "a dispatch zero-fills a storage texture nothing wrote, then leaves it in G
     try t.expectEqual(@as(u8, 0xAA), tt.pixels(0)[0]);
 
     try t.expect(dispatchOnce(&rig, pipe, &.{g}));
-    try t.expectEqual(@as(u32, 1), fake.seen.clears);
+    try t.expectEqual(@as(u32, 1), gpu.log.clears);
     for (tt.pixels(0)) |b| try t.expectEqual(@as(u8, 0), b);
     try t.expectEqual(@as(vc.VkImageLayout, vc.VK_IMAGE_LAYOUT_GENERAL), fake.imageLayout(0));
     try t.expectEqual(@as(u32, 1), fake.seen.image_descriptor_reads);
@@ -402,9 +403,9 @@ test "a dispatch zero-fills a storage texture nothing wrote, then leaves it in G
     // The second dispatch finds it defined: no clear, and no transition either.
     const barriers = fake.seen.image_barriers;
     try t.expect(dispatchOnce(&rig, pipe, &.{g}));
-    try t.expectEqual(@as(u32, 1), fake.seen.clears);
+    try t.expectEqual(@as(u32, 1), gpu.log.clears);
     try t.expectEqual(barriers, fake.seen.image_barriers);
-    try t.expectEqual(@as(u32, 2), fake.seen.dispatches);
+    try t.expectEqual(@as(u32, 2), gpu.log.dispatches);
 
     port.wgpuBindGroupRelease(g);
     port.wgpuBindGroupLayoutRelease(bgl);
@@ -429,7 +430,7 @@ test "a sampled texture that was written whole is read as written, in the read-o
     const g = ct.groupOf(&rig, bgl, &.{ viewEntry(0, v), samplerEntry(1, s) });
     try t.expectEqual(@as(usize, 0), rig.errorCount());
     try t.expect(dispatchOnce(&rig, pipe, &.{g}));
-    try t.expectEqual(@as(u32, 0), fake.seen.clears);
+    try t.expectEqual(@as(u32, 0), gpu.log.clears);
     try t.expectEqualSlices(u8, &pattern, tt.pixels(0)[0..64]);
     try t.expectEqual(@as(vc.VkImageLayout, vc.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL), fake.imageLayout(0));
     port.wgpuBindGroupRelease(g);
@@ -471,8 +472,8 @@ test "a texture a dispatch stores into is sampled by the next one after a barrie
 
     // The texture samples in GENERAL because it can be stored into, so the one layout fits both descriptors.
     try t.expectEqual(@as(vc.VkImageLayout, vc.VK_IMAGE_LAYOUT_GENERAL), fake.imageLayout(0));
-    try t.expectEqual(@as(u32, 2), fake.seen.dispatches);
-    const log = fake.seen.dispatch_log[1];
+    try t.expectEqual(@as(u32, 2), gpu.log.dispatches);
+    const log = gpu.log.dispatch_log[1];
     try t.expect(log.barrier);
     try t.expect(log.src_access & vc.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT != 0);
     try t.expectEqual(@as(u64, vc.VK_ACCESS_2_SHADER_SAMPLED_READ_BIT), log.dst_access);
@@ -516,7 +517,7 @@ test "one dispatch may store into one mip level and sample another, and not the 
 
     try t.expect(dispatchOnce(&rig, pipe, &.{apart}));
     // Both mips were zero-filled (a clear for each) and the one layout serves both descriptors.
-    try t.expectEqual(@as(u32, 2), fake.seen.clears);
+    try t.expectEqual(@as(u32, 2), gpu.log.clears);
     try t.expectEqual(@as(vc.VkImageLayout, vc.VK_IMAGE_LAYOUT_GENERAL), fake.imageLayout(0));
     if (errors.validation) {
         const enc = rig.encoder();
@@ -586,8 +587,8 @@ test "a draw samples a texture nothing wrote as zeros, in the read-only layout, 
     try t.expectEqual(@as(usize, 0), rig.errorCount());
 
     try t.expectEqualStrings("", drawOnce(&rig, true, pipe, g, tv, vertices));
-    try t.expectEqual(@as(u32, 1), fake.seen.draws);
-    try t.expectEqual(@as(u32, 1), fake.seen.clears); // the source's zero-fill, before the pass
+    try t.expectEqual(@as(u32, 1), gpu.log.draws);
+    try t.expectEqual(@as(u32, 1), gpu.log.clears); // the source's zero-fill, before the pass
     for (tt.pixels(0)) |b| try t.expectEqual(@as(u8, 0), b);
     try t.expectEqual(@as(vc.VkImageLayout, vc.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL), fake.imageLayout(0));
     try t.expectEqual(@as(u32, 1), fake.seen.image_descriptor_reads);
@@ -627,7 +628,7 @@ test "a pass may render into one mip level of a texture and sample another, and 
 
     // Mip 1 is rendered into while mip 0 is sampled: the one layout of the scope is GENERAL, which is what the descriptor says.
     try t.expectEqualStrings("", drawOnce(&rig, true, pipe, g, mip1, vertices));
-    try t.expectEqual(@as(u32, 1), fake.seen.draws);
+    try t.expectEqual(@as(u32, 1), gpu.log.draws);
     try t.expectEqual(@as(vc.VkImageLayout, vc.VK_IMAGE_LAYOUT_GENERAL), fake.imageLayout(0));
 
     if (errors.validation) {
@@ -756,8 +757,8 @@ test "a draw that samples a multisampled texture and a depth aspect zero-fills t
     try t.expectEqual(@as(usize, 0), rig.errorCount());
 
     try t.expectEqualStrings("", drawOnce(&rig, true, pipe, g, target_view, vertices));
-    try t.expectEqual(@as(u32, 1), fake.seen.draws);
-    try t.expectEqual(@as(u32, 2), fake.seen.clears); // the multisampled color and the depth aspect
+    try t.expectEqual(@as(u32, 1), gpu.log.draws);
+    try t.expectEqual(@as(u32, 2), gpu.log.clears); // the multisampled color and the depth aspect
     try t.expectEqual(@as(vc.VkImageLayout, vc.VK_IMAGE_LAYOUT_GENERAL), fake.imageLayout(0));
     try t.expectEqual(@as(vc.VkImageLayout, vc.VK_IMAGE_LAYOUT_GENERAL), fake.imageLayout(1));
     try t.expectEqual(@as(u32, 2), fake.seen.image_descriptor_reads);

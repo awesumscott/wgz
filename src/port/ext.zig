@@ -41,12 +41,12 @@ pub fn computePassWriteTimestamp(pass: c.WGPUComputePassEncoder, query_set: c.WG
 // ---------------------------------------------------------------- tests
 
 const t = std.testing;
-const fake = @import("fake_vk.zig");
+const fake = @import("vulkan/fake_vk.zig");
+const gpu = @import("fake/gpu.zig");
 const driver_tests = @import("driver_tests.zig");
-const vc = @import("vk.zig").c;
 
 test "require refuses a feature the device lacks in every build, and reports it where the build validates" {
-    fake.reset(.{ .devices = &.{driver_tests.fakeDevice("gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)} });
+    fake.reset(.{ .devices = &.{driver_tests.discreteDevice("gpu")} });
     var s: driver_tests.Stack = undefined;
     try s.init(null);
     defer {
@@ -61,11 +61,11 @@ test "require refuses a feature the device lacks in every build, and reports it 
     } else {
         try t.expectEqual(@as(usize, 0), s.dev_result.errors);
     }
-    try t.expectEqual(@as(u32, 0), fake.seen.violations);
+    try t.expectEqual(@as(u32, 0), gpu.log.violations);
 }
 
 test "require passes a feature the device was created with, silently" {
-    fake.reset(.{ .devices = &.{driver_tests.fakeDevice("gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)} });
+    fake.reset(.{ .devices = &.{driver_tests.discreteDevice("gpu")} });
     var s: driver_tests.Stack = undefined;
     try s.init(null);
     defer {

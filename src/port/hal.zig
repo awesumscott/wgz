@@ -42,7 +42,7 @@ pub fn offers(backend: c.WGPUBackendType) bool {
 }
 
 /// Where the backends' entry points come from: the system's (the Vulkan loader, opened at runtime), or a test double of the
-/// Vulkan backend (`fake_vk.zig`).
+/// Vulkan backend (`vulkan/fake_vk.zig`).
 pub const Source = vk_instance.Source;
 
 /// A copy between a buffer and a texture: `extent` at `region` of the texture, the buffer's data at `offset` in rows of

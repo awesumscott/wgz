@@ -3,16 +3,14 @@
 const std = @import("std");
 const c = @import("c");
 const fault = @import("fault");
-const vk = @import("vk.zig");
 const object = @import("object.zig");
 const instance_mod = @import("instance.zig");
-const fake = @import("fake_vk.zig");
+const fake = @import("vulkan/fake_vk.zig");
 const dt = @import("driver_tests.zig");
 const bt = @import("buffer_tests.zig");
 const port = @import("port.zig");
 
 const t = std.testing;
-const vc = vk.c;
 const Rig = bt.Rig;
 const process = c.WGPUCallbackMode_AllowProcessEvents;
 const copy_src = c.WGPUBufferUsage_CopySrc;

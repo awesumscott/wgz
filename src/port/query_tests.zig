@@ -7,7 +7,8 @@ const vk = @import("vk.zig");
 const errors = @import("errors.zig");
 const adapter_mod = @import("adapter.zig");
 const vk_adapter = @import("vulkan/adapter.zig");
-const fake = @import("fake_vk.zig");
+const fake = @import("vulkan/fake_vk.zig");
+const gpu = @import("fake/gpu.zig");
 const dt = @import("driver_tests.zig");
 const bt = @import("buffer_tests.zig");
 const tt = @import("texture_tests.zig");
@@ -77,7 +78,7 @@ fn finishError(rig: *Rig, enc: c.WGPUCommandEncoder) []const u8 {
 }
 
 fn value(index: usize, n: usize) u64 {
-    return std.mem.readInt(u64, fake.bufferContents(index).?[n * 8 ..][0..8], .little);
+    return std.mem.readInt(u64, gpu.bufferContents(index).?[n * 8 ..][0..8], .little);
 }
 
 // ---------------------------------------------------------------- features
@@ -271,10 +272,10 @@ test "a pass's timestamps are written around it in a reset pool, and resolve cop
     try t.expectEqual(@as(usize, 0), rig.errorCount());
     // adjacent indices are one reset; the clock ticks once per write, begin first
     try t.expectEqual(@as(u32, 1), fake.seen.query_resets);
-    try t.expectEqual(@as(u32, 2), fake.seen.timestamp_writes);
-    try t.expectEqual(@as(u32, 0), fake.seen.timestamp_log[0].?.query);
-    try t.expectEqual(@as(u32, 1), fake.seen.timestamp_log[1].?.query);
-    try t.expectEqual(vc.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, fake.seen.timestamp_log[0].?.stage);
+    try t.expectEqual(@as(u32, 2), gpu.log.timestamp_writes);
+    try t.expectEqual(@as(u32, 0), gpu.log.timestamp_log[0].?.query);
+    try t.expectEqual(@as(u32, 1), gpu.log.timestamp_log[1].?.query);
+    try t.expectEqual(vc.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, gpu.log.timestamp_log[0].?.stage);
     try t.expectEqual(@as(u64, 1000), value(0, 32));
     try t.expectEqual(@as(u64, 2000), value(0, 33));
     // one copy of both, 64-bit and waiting, at the offset asked
@@ -300,19 +301,19 @@ test "indices that are not adjacent are reset one by one, and a single end index
     timedPass(enc, view, &writes(set, 5, 2));
     try t.expect(submit(&rig, enc));
     try t.expectEqual(@as(u32, 2), fake.seen.query_resets);
-    try t.expectEqual(@as(u32, 5), fake.seen.timestamp_log[0].?.query);
-    try t.expectEqual(@as(u32, 2), fake.seen.timestamp_log[1].?.query);
+    try t.expectEqual(@as(u32, 5), gpu.log.timestamp_log[0].?.query);
+    try t.expectEqual(@as(u32, 2), gpu.log.timestamp_log[1].?.query);
     enc = rig.encoder();
     timedPass(enc, view, &writes(set, undefined_index, 7));
     try t.expect(submit(&rig, enc));
     try t.expectEqual(@as(u32, 3), fake.seen.query_resets);
-    try t.expectEqual(@as(u32, 3), fake.seen.timestamp_writes);
-    try t.expectEqual(@as(u32, 7), fake.seen.timestamp_log[2].?.query);
+    try t.expectEqual(@as(u32, 3), gpu.log.timestamp_writes);
+    try t.expectEqual(@as(u32, 7), gpu.log.timestamp_log[2].?.query);
     enc = rig.encoder();
     timedPass(enc, view, &writes(set, 3, undefined_index));
     try t.expect(submit(&rig, enc));
     try t.expectEqual(@as(u32, 4), fake.seen.query_resets);
-    try t.expectEqual(@as(u32, 4), fake.seen.timestamp_writes);
+    try t.expectEqual(@as(u32, 4), gpu.log.timestamp_writes);
     try t.expectEqual(@as(usize, 0), rig.errorCount());
     port.wgpuQuerySetRelease(set);
     port.wgpuTextureViewRelease(view);
@@ -331,7 +332,7 @@ test "resolve zero-fills the queries nothing wrote earlier in the command buffer
     const enc = rig.encoder();
     timedPass(enc, view, &writes(set, 0, 2)); // writes 0 and 2
     port.wgpuCommandEncoderResolveQuerySet(enc, set, 0, 5, out, 0);
-    const fills_before = fake.seen.fills;
+    const fills_before = gpu.log.fills;
     try t.expect(submit(&rig, enc));
     try t.expectEqual(@as(usize, 0), rig.errorCount());
     try t.expectEqual(@as(u64, 1000), value(0, 0));
@@ -340,7 +341,7 @@ test "resolve zero-fills the queries nothing wrote earlier in the command buffer
     try t.expectEqual(@as(u64, 0), value(0, 3));
     try t.expectEqual(@as(u64, 0), value(0, 4));
     try t.expectEqual(@as(u32, 2), fake.seen.query_copies); // queries 0 and 2 are two runs
-    try t.expectEqual(fills_before + 2, fake.seen.fills); // query 1, and queries 3 and 4 together
+    try t.expectEqual(fills_before + 2, gpu.log.fills); // query 1, and queries 3 and 4 together
     port.wgpuQuerySetRelease(set);
     port.wgpuTextureViewRelease(view);
     port.wgpuTextureRelease(tex);
@@ -483,7 +484,7 @@ test "resolve is a transfer write: later reads and writes of the buffer are barr
     port.wgpuCommandEncoderResolveQuerySet(enc, set, 0, 2, out, 0);
     port.wgpuCommandEncoderCopyBufferToBuffer(enc, out, 0, copy_to, 0, 16); // reads what resolve wrote
     try t.expect(submit(&rig, enc));
-    try t.expectEqual(@as(u64, 1000), std.mem.readInt(u64, fake.bufferContents(1).?[0..8], .little));
+    try t.expectEqual(@as(u64, 1000), std.mem.readInt(u64, gpu.bufferContents(1).?[0..8], .little));
     try t.expectEqual(@as(usize, 0), rig.errorCount());
     // the copy's barrier waits for the resolve's transfer write
     const transfer: u64 = vc.VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
@@ -646,12 +647,12 @@ test "a compute pass's timestamps are written around it in a reset pool, and res
     try t.expect(submit(&rig, enc));
     try t.expectEqual(@as(usize, 0), rig.errorCount());
     try t.expectEqual(@as(u32, 1), fake.seen.query_resets);
-    try t.expectEqual(@as(u32, 2), fake.seen.timestamp_writes);
-    try t.expectEqual(@as(u32, 2), fake.seen.timestamp_log[0].?.query);
-    try t.expectEqual(@as(u32, 3), fake.seen.timestamp_log[1].?.query);
+    try t.expectEqual(@as(u32, 2), gpu.log.timestamp_writes);
+    try t.expectEqual(@as(u32, 2), gpu.log.timestamp_log[0].?.query);
+    try t.expectEqual(@as(u32, 3), gpu.log.timestamp_log[1].?.query);
     try t.expectEqual(@as(u64, 1000), value(0, 0));
     try t.expectEqual(@as(u64, 2000), value(0, 1));
-    try t.expectEqual(@as(u32, 0), fake.seen.violations);
+    try t.expectEqual(@as(u32, 0), gpu.log.violations);
     port.wgpuQuerySetRelease(set);
     port.wgpuBufferRelease(out);
     try rig.deinit();
@@ -740,12 +741,12 @@ test "timestamps written inside a render pass are reset before it begins, so it 
     port.wgpuCommandEncoderResolveQuerySet(enc, set, 0, 6, out, 0);
     try t.expect(submit(&rig, enc));
     try t.expectEqual(@as(usize, 0), rig.errorCount());
-    try t.expectEqual(@as(u32, 0), fake.seen.violations); // a reset inside the pass would be one
-    try t.expectEqual(@as(u32, 1), fake.seen.passes);
+    try t.expectEqual(@as(u32, 0), gpu.log.violations); // a reset inside the pass would be one
+    try t.expectEqual(@as(u32, 1), gpu.log.passes);
     // 0 to 3 in one reset, 5 in another; then the writes in the order the GPU reaches them
     try t.expectEqual(@as(u32, 2), fake.seen.query_resets);
     const order = [_]u32{ 0, 2, 3, 5, 1 };
-    for (order, 0..) |q, i| try t.expectEqual(q, fake.seen.timestamp_log[i].?.query);
+    for (order, 0..) |q, i| try t.expectEqual(q, gpu.log.timestamp_log[i].?.query);
     try t.expectEqual(@as(u64, 1000), value(0, 0));
     try t.expectEqual(@as(u64, 5000), value(0, 1));
     try t.expectEqual(@as(u64, 2000), value(0, 2));
@@ -774,9 +775,9 @@ test "timestamps written inside a compute pass are reset at its start, and two p
     port.wgpuCommandEncoderResolveQuerySet(enc, set, 0, 2, out, 0);
     try t.expect(submit(&rig, enc));
     try t.expectEqual(@as(usize, 0), rig.errorCount());
-    try t.expectEqual(@as(u32, 0), fake.seen.violations);
+    try t.expectEqual(@as(u32, 0), gpu.log.violations);
     try t.expectEqual(@as(u32, 2), fake.seen.query_resets);
-    try t.expectEqual(@as(u32, 4), fake.seen.timestamp_writes);
+    try t.expectEqual(@as(u32, 4), gpu.log.timestamp_writes);
     try t.expectEqual(@as(u64, 3000), value(0, 0)); // the second pass's
     try t.expectEqual(@as(u64, 4000), value(0, 1));
     port.wgpuQuerySetRelease(set);
@@ -804,9 +805,9 @@ test "a timestamp inside a pass needs timestamp_query_inside_passes on the devic
     const errs = rig.errorCount();
     try t.expect(submit(&rig, enc));
     try t.expectEqual(errs, rig.errorCount());
-    try t.expectEqual(@as(u32, 0), fake.seen.timestamp_writes);
+    try t.expectEqual(@as(u32, 0), gpu.log.timestamp_writes);
     try t.expectEqual(@as(u32, 0), fake.seen.query_resets);
-    try t.expectEqual(@as(u32, 0), fake.seen.violations);
+    try t.expectEqual(@as(u32, 0), gpu.log.violations);
     port.wgpuQuerySetRelease(set);
     port.wgpuTextureViewRelease(view);
     port.wgpuTextureRelease(tex);

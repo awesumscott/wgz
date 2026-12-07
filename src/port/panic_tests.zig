@@ -4,7 +4,7 @@ const std = @import("std");
 const c = @import("c");
 const object = @import("object.zig");
 const instance_mod = @import("instance.zig");
-const fake = @import("fake_vk.zig");
+const fake = @import("vulkan/fake_vk.zig");
 
 /// Any object kind: `cast` looks at the header and the declared kind only.
 const Dummy = struct {

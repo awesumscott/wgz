@@ -16,7 +16,8 @@ const device_mod = @import("device.zig");
 const texture_mod = @import("texture.zig");
 const surface_mod = @import("surface.zig");
 const vk_surface = @import("vulkan/surface.zig");
-const fake = @import("fake_vk.zig");
+const fake = @import("vulkan/fake_vk.zig");
+const gpu = @import("fake/gpu.zig");
 const dt = @import("driver_tests.zig");
 const bt = @import("buffer_tests.zig");
 const tt = @import("texture_tests.zig");
@@ -887,9 +888,9 @@ test "the contents of an acquired image are undefined: a load becomes a clear to
     try s.init(.{});
     s.configure(64, 64);
     for (0..5) |n| {
-        const clears = fake.seen.pass_clears;
+        const clears = gpu.log.pass_clears;
         try s.frame(load_load);
-        try t.expectEqual(clears + 1, fake.seen.pass_clears); // the LOAD was rewritten to a clear
+        try t.expectEqual(clears + 1, gpu.log.pass_clears); // the LOAD was rewritten to a clear
         try t.expectEqualSlices(u8, &@as([16]u8, @splat(0)), &fake.seen.shown_pixels); // not the 0xAA the image held, nor the last frame
         try t.expectEqual(@as(u32, @intCast(n % 2)), fake.seen.last_present_image); // two images take turns
     }
@@ -904,7 +905,7 @@ test "a frame that draws nothing is shown zero-filled, not as whatever the image
     const st = s.acquire();
     try dt.eq(c.WGPUStatus_Success, s.present());
     try t.expectEqual(@as(u32, 1), fake.seen.last_submit_waits); // this submit takes the acquire semaphore
-    try t.expectEqual(@as(u32, 1), fake.seen.clears);
+    try t.expectEqual(@as(u32, 1), gpu.log.clears);
     try t.expectEqualSlices(u8, &@as([16]u8, @splat(0)), &fake.seen.shown_pixels);
     try t.expectEqual(@as(u32, 2), fake.seen.image_barriers); // UNDEFINED to the clear's layout, then to PRESENT_SRC
     try t.expectEqual(@as(vc.VkImageLayout, vc.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL), fake.imageBarrier(0).new);
@@ -923,7 +924,7 @@ test "a swapchain whose images cannot be cleared presents what the frame drew, a
     try t.expectEqualSlices(u8, &cleared_bgra, fake.seen.shown_pixels[0..4]);
     const st = s.acquire();
     try dt.eq(c.WGPUStatus_Success, s.present());
-    try t.expectEqual(@as(u32, 0), fake.seen.clears);
+    try t.expectEqual(@as(u32, 0), gpu.log.clears);
     port.wgpuTextureRelease(st.texture);
     try s.deinit();
 }
@@ -1287,7 +1288,7 @@ test "the ring hands out a semaphore again only after the submission that waited
     try expectStatus(optimal, first);
     try t.expect(object.cast(texture_mod.Texture, first.texture, "test").swap.?.slot == &sc.slots[0]);
     port.wgpuTextureRelease(first.texture);
-    try t.expectEqual(@as(u32, 0), fake.seen.violations);
+    try t.expectEqual(@as(u32, 0), gpu.log.violations);
     try s.deinit();
 }
 
@@ -1749,8 +1750,8 @@ test "a first transition that does not chain to the acquire wait is a violation 
     // break the seed of the tracker: the transition now has no source stage, so nothing orders it after the wait
     object.cast(texture_mod.Texture, st.texture, "test").tracker.acquired = false;
     try t.expect(s.draw(st.texture, load_clear));
-    try t.expectEqual(@as(u32, 1), fake.seen.violations);
-    fake.seen.violations = 0;
+    try t.expectEqual(@as(u32, 1), gpu.log.violations);
+    gpu.log.violations = 0;
     port.wgpuTextureRelease(st.texture);
     try s.deinit();
 }

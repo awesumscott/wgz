@@ -10,7 +10,7 @@ const instance_mod = @import("instance.zig");
 const vk_instance = @import("vulkan/instance.zig");
 const vk_adapter = @import("vulkan/adapter.zig");
 const device_mod = @import("device.zig");
-const fake = @import("fake_vk.zig");
+const fake = @import("vulkan/fake_vk.zig");
 const port = @import("port.zig");
 
 const t = std.testing;
@@ -22,11 +22,17 @@ const Device = device_mod.Device;
 const process = c.WGPUCallbackMode_AllowProcessEvents;
 const spontaneous = c.WGPUCallbackMode_AllowSpontaneous;
 
+/// A fake physical device named `name`, of type `device_type`.
 pub fn fakeDevice(name: []const u8, device_type: vc.VkPhysicalDeviceType) fake.Device {
     var d: vk_adapter.Description = .{ .device_type = device_type };
     d.limits.timestampPeriod = 52.083;
     vk_adapter.setName(&d, name);
     return .{ .desc = d };
+}
+
+/// A discrete GPU named `name`: the device of a test that needs one and does not care which.
+pub fn discreteDevice(name: []const u8) fake.Device {
+    return fakeDevice(name, vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
 }
 
 pub fn newInstance() !*Instance {

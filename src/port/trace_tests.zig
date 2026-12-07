@@ -1,4 +1,4 @@
-//! The fake GPU's command trace (`fake_vk.trace`: every render pass begun and ended, draw, dispatch and barrier it executes, with
+//! The fake GPU's command trace (`gpu.trace`: every render pass begun and ended, draw, dispatch and barrier it executes, with
 //! the state each draw and dispatch runs with) over the failure sweeps' scenarios, compared with a recording made before the port
 //! split moved the command recording behind `hal.zig` (`docs/design/d3d12-backend.md`, "Slices", S4). A change that alters what
 //! the port records shows here as the first line that differs.
@@ -6,7 +6,8 @@
 //! To record again (only when the change is meant to alter the commands): run the port's unit tests with `WGZ_RECORD_TRACE` set to
 //! a file, check its differences, and copy it over `testdata/fake_trace.txt`.
 const std = @import("std");
-const fake = @import("fake_vk.zig");
+const fake = @import("vulkan/fake_vk.zig");
+const gpu = @import("fake/gpu.zig");
 const bt = @import("buffer_tests.zig");
 const tft = @import("texture_fault_tests.zig");
 const ct = @import("compute_tests.zig");
@@ -28,9 +29,9 @@ const scenarios = [_]Scenario{
 
 /// The trace of every scenario, each under a header line.
 fn traceAll(out: *std.ArrayList(u8)) !void {
-    const saved = fake.trace;
-    defer fake.trace = saved;
-    fake.trace = out;
+    const saved = gpu.trace;
+    defer gpu.trace = saved;
+    gpu.trace = out;
     for (scenarios) |s| {
         try out.print(std.heap.page_allocator, "== {s}\n", .{s.name});
         try s.run(std.heap.page_allocator, .{});

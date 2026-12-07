@@ -8,7 +8,8 @@ const fault = @import("fault");
 const vk = @import("vk.zig");
 const object = @import("object.zig");
 const instance_mod = @import("instance.zig");
-const fake = @import("fake_vk.zig");
+const fake = @import("vulkan/fake_vk.zig");
+const gpu = @import("fake/gpu.zig");
 const dt = @import("driver_tests.zig");
 const bt = @import("buffer_tests.zig");
 const tt = @import("texture_tests.zig");
@@ -197,7 +198,7 @@ fn dispatchOnce(rig: *Rig, r: Round, x: u32) void {
     _ = finishSubmit(rig, enc);
 }
 
-fn doubleHook(info: *const fake.Dispatch) void {
+fn doubleHook(info: *const gpu.Dispatch) void {
     std.debug.assert(fake.descriptorBytes(info.sets[0].?, 9) == null); // the set has no binding 9
     const bytes = fake.descriptorBytes(info.sets[0].?, 0).?;
     for (std.mem.bytesAsSlice(u32, bytes)) |*v| v.* = v.* *% 2 +% 1;
@@ -806,13 +807,13 @@ test "a dispatch runs the shader over the bound buffer: bindings reach the fake 
     dispatchOnce(&rig, r, 4);
     tt.poll(&rig);
     try t.expectEqual(@as(usize, 0), rig.errorCount());
-    try t.expectEqual(@as(u32, 1), fake.seen.dispatches);
-    try t.expectEqual([3]u32{ 4, 1, 1 }, fake.seen.dispatch_log[0].count);
+    try t.expectEqual(@as(u32, 1), gpu.log.dispatches);
+    try t.expectEqual([3]u32{ 4, 1, 1 }, gpu.log.dispatch_log[0].count);
     try t.expectEqual(@as(u32, 1), fake.seen.pipeline_binds);
     try t.expectEqual(@as(u32, 1), fake.seen.set_binds);
     // the write (a copy from staging) is made visible to the shader
-    try t.expect(fake.seen.dispatch_log[0].barrier);
-    try t.expect(fake.seen.dispatch_log[0].dst_stage & vc.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT != 0);
+    try t.expect(gpu.log.dispatch_log[0].barrier);
+    try t.expect(gpu.log.dispatch_log[0].dst_stage & vc.VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT != 0);
     // read it back: copy to a mappable buffer
     const rb = rig.buffer(c.WGPUBufferUsage_MapRead | c.WGPUBufferUsage_CopyDst, 128);
     rig.copy(r.buf, 0, rb, 0, 128);
@@ -863,8 +864,8 @@ test "dispatches are separate usage scopes: a write is made visible to the next 
     try t.expect(finishSubmit(&rig, enc));
     tt.poll(&rig);
     try t.expectEqual(@as(usize, 0), rig.errorCount());
-    try t.expectEqual(@as(u32, 4), fake.seen.dispatches);
-    const log = fake.seen.dispatch_log;
+    try t.expectEqual(@as(u32, 4), gpu.log.dispatches);
+    const log = gpu.log.dispatch_log;
     try t.expect(log[0].barrier); // after the host write's copy
     try t.expect(log[1].barrier); // write after write
     try t.expect(log[1].src_access & vc.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT != 0);
@@ -916,10 +917,10 @@ test "a uniform and a storage buffer are used by their own stage and access, and
     tt.poll(&rig);
     try t.expectEqual(@as(usize, 0), rig.errorCount());
     try t.expectEqual(@as(u32, 2), fake.seen.set_binds);
-    try t.expect(fake.seen.dispatch_log[0].barrier);
-    try t.expect(fake.seen.dispatch_log[0].dst_access & vc.VK_ACCESS_2_UNIFORM_READ_BIT != 0);
+    try t.expect(gpu.log.dispatch_log[0].barrier);
+    try t.expect(gpu.log.dispatch_log[0].dst_access & vc.VK_ACCESS_2_UNIFORM_READ_BIT != 0);
     // both buffers were written by the host's copies: one barrier does for both
-    try t.expect(fake.seen.dispatch_log[0].dst_access & vc.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT != 0);
+    try t.expect(gpu.log.dispatch_log[0].dst_access & vc.VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT != 0);
 
     // a second pass starts with nothing bound: the same pipeline and groups are bound again
     const enc2 = rig.encoder();
@@ -963,7 +964,7 @@ test "a dispatch of no workgroups is valid and records nothing, and a bind group
     try t.expect(finishSubmit(&rig, enc));
     tt.poll(&rig);
     try t.expectEqual(@as(usize, 0), rig.errorCount());
-    try t.expectEqual(@as(u32, 1), fake.seen.dispatches);
+    try t.expectEqual(@as(u32, 1), gpu.log.dispatches);
     r.deinit();
     try rig.deinit();
 }
@@ -1214,7 +1215,7 @@ test "a submit with a bind group whose buffer was destroyed or is mapped is an e
     port.wgpuBufferUnmap(mapped);
     port.wgpuQueueSubmit(rig.queue, 1, &[_]c.WGPUCommandBuffer{cb}); // the same buffer, unmapped, goes
     tt.poll(&rig);
-    try t.expectEqual(@as(u32, 1), fake.seen.dispatches);
+    try t.expectEqual(@as(u32, 1), gpu.log.dispatches);
     port.wgpuCommandBufferRelease(cb);
     port.wgpuBindGroupRelease(group);
     port.wgpuBufferRelease(mapped);

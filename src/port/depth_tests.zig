@@ -7,7 +7,8 @@ const vk = @import("vk.zig");
 const vk_pipeline = @import("vulkan/pipeline.zig");
 const object = @import("object.zig");
 const errors = @import("errors.zig");
-const fake = @import("fake_vk.zig");
+const fake = @import("vulkan/fake_vk.zig");
+const gpu = @import("fake/gpu.zig");
 const dt = @import("driver_tests.zig");
 const bt = @import("buffer_tests.zig");
 const tt = @import("texture_tests.zig");
@@ -135,7 +136,7 @@ test "a multisampled texture is a four-sample image with a 2D view, and only an 
     const tex = msaa(&rig, 8, 4, tt.rgba8, attachment);
     try t.expectEqual(@as(usize, 0), rig.errorCount());
     try t.expectEqual(@as(u32, 4), fake.seen.last_image_samples);
-    try t.expectEqual(@as(usize, 8 * 4 * 4 * 4), fake.imageSubresource(0, 0, 0).?.len); // every texel has four samples
+    try t.expectEqual(@as(usize, 8 * 4 * 4 * 4), gpu.imageSubresource(0, 0, 0).?.len); // every texel has four samples
     const v = tt.viewOf(tex);
     try t.expectEqual(@as(vc.VkImageViewType, vc.VK_IMAGE_VIEW_TYPE_2D), fake.seen.last_view_type);
     try t.expectEqual(@as(usize, 0), rig.errorCount());
@@ -202,7 +203,7 @@ test "a multisampled texture is not copied, written or read back" {
     port.wgpuBufferRelease(buf);
     port.wgpuTextureRelease(a);
     port.wgpuTextureRelease(b);
-    try t.expectEqual(@as(u32, 0), fake.seen.violations);
+    try t.expectEqual(@as(u32, 0), gpu.log.violations);
     try rig.deinit();
 }
 
@@ -323,7 +324,7 @@ test "a depth-stencil state is the pipeline's Vulkan depth-stencil state, format
     try t.expectEqual(@as(u32, 0xFFFF_FFFF), s.back.writeMask);
     port.wgpuRenderPipelineRelease(r);
     fx.deinit();
-    try t.expectEqual(@as(u32, 0), fake.seen.violations);
+    try t.expectEqual(@as(u32, 0), gpu.log.violations);
     try rig.deinit();
 }
 
@@ -428,7 +429,7 @@ test "a depth attachment begins with a depth clear value, the attachment layout 
     const ds = depthOf(v, 0.25);
     try t.expect(tt.submit(&rig, emptyPass(&rig, passOf(&.{}, &ds))));
     try t.expectEqual(@as(usize, 0), rig.errorCount());
-    const rec = fake.seen.pass_log[0];
+    const rec = gpu.log.pass_log[0];
     try t.expectEqual(@as(u32, 0), rec.colors);
     try t.expect(rec.depth and !rec.stencil);
     try t.expectEqual(@as(vc.VkImageLayout, vc.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL), rec.depth_layout);
@@ -440,9 +441,9 @@ test "a depth attachment begins with a depth clear value, the attachment layout 
     try t.expectEqual(@as(vc.VkImageLayout, vc.VK_IMAGE_LAYOUT_UNDEFINED), b.old);
     try t.expectEqual(@as(vc.VkImageLayout, vc.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL), b.new);
     try t.expectEqual(@as(u64, vc.VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | vc.VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT), b.dst_stage);
-    try expectFloat(0.25, fake.imageSubresource(0, 0, 0).?);
-    try t.expectEqual(@as(u32, 1), fake.seen.pass_clears);
-    try t.expectEqual(@as(u32, 0), fake.seen.violations);
+    try expectFloat(0.25, gpu.imageSubresource(0, 0, 0).?);
+    try t.expectEqual(@as(u32, 1), gpu.log.pass_clears);
+    try t.expectEqual(@as(u32, 0), gpu.log.violations);
     port.wgpuTextureViewRelease(v);
     port.wgpuTextureRelease(tex);
     try rig.deinit();
@@ -456,24 +457,24 @@ test "a combined depth-stencil attachment has an info for each aspect, and a dis
     var ds = bothOf(v, 1.0, 7);
     ds.depthStoreOp = discard;
     try t.expect(tt.submit(&rig, emptyPass(&rig, passOf(&.{}, &ds))));
-    const rec = fake.seen.pass_log[0];
+    const rec = gpu.log.pass_log[0];
     try t.expect(rec.depth and rec.stencil);
     try t.expectEqual(@as(vc.VkAttachmentStoreOp, vc.VK_ATTACHMENT_STORE_OP_DONT_CARE), rec.depth_store);
     try t.expectEqual(@as(vc.VkAttachmentStoreOp, vc.VK_ATTACHMENT_STORE_OP_STORE), rec.stencil_store);
     try t.expectEqual(@as(u32, 7), rec.stencil_clear);
-    const texel = fake.imageSubresource(0, 0, 0).?[0..4];
+    const texel = gpu.imageSubresource(0, 0, 0).?[0..4];
     try t.expectEqualSlices(u8, &.{ 0xDD, 0xDD, 0xDD, 7 }, texel); // the depth plane holds poison, the stencil plane the clear value
-    try t.expectEqual(@as(u32, 1), fake.seen.discards);
+    try t.expectEqual(@as(u32, 1), gpu.log.discards);
     // the discarded depth reads as zero in the next pass that loads it; the stored stencil is loaded as it is
     var again = bothOf(v, 0, 0);
     again.depthLoadOp = load;
     again.stencilLoadOp = load;
     try t.expect(tt.submit(&rig, emptyPass(&rig, passOf(&.{}, &again))));
-    const rec2 = fake.seen.pass_log[1];
+    const rec2 = gpu.log.pass_log[1];
     try t.expectEqual(@as(vc.VkAttachmentLoadOp, vc.VK_ATTACHMENT_LOAD_OP_CLEAR), rec2.depth_load);
     try t.expectEqual(@as(f32, 0), rec2.depth_clear);
     try t.expectEqual(@as(vc.VkAttachmentLoadOp, vc.VK_ATTACHMENT_LOAD_OP_LOAD), rec2.stencil_load);
-    try t.expectEqual(@as(u32, 0), fake.seen.violations);
+    try t.expectEqual(@as(u32, 0), gpu.log.violations);
     port.wgpuTextureViewRelease(v);
     port.wgpuTextureRelease(tex);
     try rig.deinit();
@@ -487,15 +488,15 @@ test "a stencil8 attachment names the stencil aspect only, a depth-only one the 
     try t.expectEqual(@as(vc.VkImageAspectFlags, vc.VK_IMAGE_ASPECT_STENCIL_BIT), fake.seen.last_view_aspect);
     var ds: c.WGPURenderPassDepthStencilAttachment = .{ .view = sv, .stencilLoadOp = clear, .stencilStoreOp = store, .stencilClearValue = 9 };
     try t.expect(tt.submit(&rig, emptyPass(&rig, passOf(&.{}, &ds))));
-    try t.expect(!fake.seen.pass_log[0].depth and fake.seen.pass_log[0].stencil);
-    try t.expectEqual(@as(u32, 9), fake.imageSubresource(0, 0, 0).?[0]);
+    try t.expect(!gpu.log.pass_log[0].depth and gpu.log.pass_log[0].stencil);
+    try t.expectEqual(@as(u32, 9), gpu.imageSubresource(0, 0, 0).?[0]);
 
     const d = tt.simple(&rig, 4, 4, depth32, attachment);
     const dv = tt.viewOf(d);
     ds = depthOf(dv, 1);
     try t.expect(tt.submit(&rig, emptyPass(&rig, passOf(&.{}, &ds))));
-    try t.expect(fake.seen.pass_log[1].depth and !fake.seen.pass_log[1].stencil);
-    try t.expectEqual(@as(u32, 0), fake.seen.violations);
+    try t.expect(gpu.log.pass_log[1].depth and !gpu.log.pass_log[1].stencil);
+    try t.expectEqual(@as(u32, 0), gpu.log.violations);
     port.wgpuTextureViewRelease(dv);
     port.wgpuTextureRelease(d);
     port.wgpuTextureViewRelease(sv);
@@ -512,13 +513,13 @@ test "a read-only aspect is loaded, never stored, and zero-filled first when not
     // nothing wrote the texture: a clear fills it (outside the pass, which cannot clear a read-only layout), then the pass only loads
     try t.expect(tt.submit(&rig, emptyPass(&rig, passOf(&.{}, &ro))));
     try t.expectEqual(@as(usize, 0), rig.errorCount());
-    try t.expectEqual(@as(u32, 1), fake.seen.clears);
-    try t.expectEqual(@as(u32, 0), fake.seen.pass_clears);
-    const rec = fake.seen.pass_log[0];
+    try t.expectEqual(@as(u32, 1), gpu.log.clears);
+    try t.expectEqual(@as(u32, 0), gpu.log.pass_clears);
+    const rec = gpu.log.pass_log[0];
     try t.expectEqual(@as(vc.VkImageLayout, vc.VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL), rec.depth_layout);
     try t.expectEqual(@as(vc.VkAttachmentLoadOp, vc.VK_ATTACHMENT_LOAD_OP_LOAD), rec.depth_load);
     try t.expectEqual(@as(vc.VkAttachmentStoreOp, vc.VK_ATTACHMENT_STORE_OP_NONE), rec.depth_store);
-    try expectFloat(0, fake.imageSubresource(0, 0, 0).?);
+    try expectFloat(0, gpu.imageSubresource(0, 0, 0).?);
     try t.expectEqual(@as(vc.VkImageLayout, vc.VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL), fake.imageLayout(0));
 
     // after a pass that wrote it, the same attachment needs no fill, and the texture goes back to the writable layout and again
@@ -526,10 +527,10 @@ test "a read-only aspect is loaded, never stored, and zero-filled first when not
     try t.expect(tt.submit(&rig, emptyPass(&rig, passOf(&.{}, &ds))));
     try t.expectEqual(@as(vc.VkImageLayout, vc.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL), fake.imageLayout(0));
     try t.expect(tt.submit(&rig, emptyPass(&rig, passOf(&.{}, &ro))));
-    try t.expectEqual(@as(u32, 1), fake.seen.clears);
+    try t.expectEqual(@as(u32, 1), gpu.log.clears);
     try t.expectEqual(@as(vc.VkImageLayout, vc.VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL), fake.imageLayout(0));
-    try expectFloat(0.5, fake.imageSubresource(0, 0, 0).?);
-    try t.expectEqual(@as(u32, 0), fake.seen.violations);
+    try expectFloat(0.5, gpu.imageSubresource(0, 0, 0).?);
+    try t.expectEqual(@as(u32, 0), gpu.log.violations);
     port.wgpuTextureViewRelease(v);
     port.wgpuTextureRelease(tex);
     try rig.deinit();
@@ -544,12 +545,12 @@ test "one read-only aspect of a combined format keeps the writable layout and th
     try t.expect(tt.submit(&rig, emptyPass(&rig, passOf(&.{}, &ds)))); // define both aspects
     ds = .{ .view = v, .depthReadOnly = 1, .stencilLoadOp = load, .stencilStoreOp = store };
     try t.expect(tt.submit(&rig, emptyPass(&rig, passOf(&.{}, &ds))));
-    const rec = fake.seen.pass_log[1];
+    const rec = gpu.log.pass_log[1];
     try t.expectEqual(@as(vc.VkImageLayout, vc.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL), rec.depth_layout);
     try t.expectEqual(@as(vc.VkImageLayout, vc.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL), rec.stencil_layout);
     try t.expectEqual(@as(vc.VkAttachmentStoreOp, vc.VK_ATTACHMENT_STORE_OP_NONE), rec.depth_store);
     try t.expectEqual(@as(vc.VkAttachmentStoreOp, vc.VK_ATTACHMENT_STORE_OP_STORE), rec.stencil_store);
-    try t.expectEqual(@as(u32, 0), fake.seen.violations);
+    try t.expectEqual(@as(u32, 0), gpu.log.violations);
     port.wgpuTextureViewRelease(v);
     port.wgpuTextureRelease(tex);
     try rig.deinit();
@@ -867,8 +868,8 @@ test "a depth-only draw runs on the fake GPU with the depth format, the state an
     const ds = bothOf(v, 1, 0);
     try t.expect(tt.submit(&rig, fx.drawPass(passOf(&.{}, &ds), p, false)));
     try t.expectEqual(@as(usize, 0), rig.errorCount());
-    try t.expectEqual(@as(u32, 1), fake.seen.draws);
-    try t.expectEqual(@as(u32, 0), fake.seen.violations);
+    try t.expectEqual(@as(u32, 1), gpu.log.draws);
+    try t.expectEqual(@as(u32, 0), gpu.log.violations);
     port.wgpuTextureViewRelease(v);
     port.wgpuTextureRelease(tex);
     port.wgpuRenderPipelineRelease(p);
@@ -899,24 +900,24 @@ test "a multisampled pass with depth resolves into a single-sampled texture and 
     ds.depthStoreOp = discard;
     try t.expect(tt.submit(&rig, fx.drawPass(passOf(&.{att}, &ds), p, true)));
     try t.expectEqual(@as(usize, 0), rig.errorCount());
-    try t.expectEqual(@as(u32, 0), fake.seen.violations);
-    const rec = fake.seen.pass_log[0];
+    try t.expectEqual(@as(u32, 0), gpu.log.violations);
+    const rec = gpu.log.pass_log[0];
     try t.expectEqual(@as(u32, 4), rec.samples);
     try t.expectEqual(@as(u32, 1), rec.resolves);
     try t.expectEqual(@as(vc.VkResolveModeFlagBits, vc.VK_RESOLVE_MODE_AVERAGE_BIT), rec.resolve_mode);
-    try t.expectEqual(@as(u32, 1), fake.seen.resolves);
-    try t.expectEqual(@as(u32, 2), fake.seen.discards); // the multisampled color and the depth
-    try t.expectEqual(@as(u32, 1), fake.seen.draws);
+    try t.expectEqual(@as(u32, 1), gpu.log.resolves);
+    try t.expectEqual(@as(u32, 2), gpu.log.discards); // the multisampled color and the depth
+    try t.expectEqual(@as(u32, 1), gpu.log.draws);
     // every sample was cleared to (51, 102, 153, 204), so the average is that
-    for (0..4) |i| try t.expectEqualSlices(u8, &.{ 51, 102, 153, 204 }, fake.imageSubresource(2, 0, 0).?[i * 4 ..][0..4]);
+    for (0..4) |i| try t.expectEqualSlices(u8, &.{ 51, 102, 153, 204 }, gpu.imageSubresource(2, 0, 0).?[i * 4 ..][0..4]);
 
     // the resolve target is defined, so a pass that loads it does not zero-fill it
-    const clears = fake.seen.pass_clears;
+    const clears = gpu.log.pass_clears;
     var load_resolved = colorOf(rv, load, store);
     load_resolved.clearValue = .{};
     try t.expect(tt.submit(&rig, emptyPass(&rig, passOf(&.{load_resolved}, null))));
-    try t.expectEqual(clears, fake.seen.pass_clears);
-    try t.expectEqualSlices(u8, &.{ 51, 102, 153, 204 }, fake.imageSubresource(2, 0, 0).?[0..4]);
+    try t.expectEqual(clears, gpu.log.pass_clears);
+    try t.expectEqualSlices(u8, &.{ 51, 102, 153, 204 }, gpu.imageSubresource(2, 0, 0).?[0..4]);
 
     port.wgpuTextureViewRelease(rv);
     port.wgpuTextureViewRelease(dv);
@@ -935,9 +936,9 @@ test "a multisampled attachment left unresolved and stored keeps its samples, an
     const color = msaa(&rig, 4, 4, tt.rgba8, attachment);
     const cv = tt.viewOf(color);
     try t.expect(tt.submit(&rig, emptyPass(&rig, passOf(&.{colorOf(cv, load, store)}, null))));
-    try t.expectEqual(@as(u32, 1), fake.seen.pass_clears); // nothing defined it: the load became a clear to zero
-    try t.expectEqual(@as(u32, 0), fake.seen.resolves);
-    try t.expectEqual(@as(u32, 0), fake.seen.violations);
+    try t.expectEqual(@as(u32, 1), gpu.log.pass_clears); // nothing defined it: the load became a clear to zero
+    try t.expectEqual(@as(u32, 0), gpu.log.resolves);
+    try t.expectEqual(@as(u32, 0), gpu.log.violations);
     port.wgpuTextureViewRelease(cv);
     port.wgpuTextureRelease(color);
     try rig.deinit();
@@ -967,7 +968,7 @@ test "a submit refuses a pass whose depth-stencil attachment or resolve target w
     port.wgpuTextureDestroy(resolved);
     try t.expect(!tt.submit(&rig, with_resolve));
     try t.expectEqualStrings("In wgpuQueueSubmit: a render pass uses a texture view, but the texture was destroyed", rig.lastError());
-    try t.expectEqual(@as(u32, 0), fake.seen.violations);
+    try t.expectEqual(@as(u32, 0), gpu.log.violations);
 
     port.wgpuTextureViewRelease(rv);
     port.wgpuTextureRelease(resolved);

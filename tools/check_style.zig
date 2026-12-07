@@ -14,16 +14,17 @@ const backend_dirs = [_][]const u8{ "src/port/vulkan/", "src/port/d3d12/" };
 /// The backends' bindings, by file name.
 const backend_bindings = [_][]const u8{ "vk.zig", "d3d12.zig" };
 
-/// Files outside the backend directories that still import a backend's bindings: the Vulkan fake driver and the tests that drive it
-/// with Vulkan's values and read its Vulkan logs (`ext.zig`'s tests among them). The port's own files are split (S1 to S4); S5
-/// moves the fake's Vulkan entry points into `src/port/vulkan/` and the tests onto the shared fake GPU, and takes these off. An
-/// entry that no longer imports one is reported.
+/// Files outside the backend directories that still import a backend's bindings: the port's tests that drive the Vulkan fake
+/// (`vulkan/fake_vk.zig`) in Vulkan's own values: each configures it with them (`VkResult` faults, device types, format properties,
+/// surface capabilities), asserts the Vulkan calls the port makes (layouts, stage and access masks, create infos, the image barrier
+/// log), or both. The software GPU's logs they read through `fake/gpu.zig`. An entry comes off when its suite runs once per backend
+/// on a neutral fake configuration and its assertions on Vulkan's calls move beside the backend (`docs/design/d3d12-backend.md`,
+/// "Slices", D1 on). An entry that no longer imports one is reported.
 const not_yet_split = [_][]const u8{
-    "src/port/buffer_tests.zig",   "src/port/compute_tests.zig",      "src/port/copy_tests.zig",
-    "src/port/depth_tests.zig",    "src/port/driver_fault_tests.zig", "src/port/driver_tests.zig",
-    "src/port/ext.zig",            "src/port/fake_vk.zig",            "src/port/pass_tests.zig",
-    "src/port/query_tests.zig",    "src/port/render_tests.zig",       "src/port/review_tests.zig",
-    "src/port/sampling_tests.zig", "src/port/surface_tests.zig",      "src/port/texture_fault_tests.zig",
+    "src/port/buffer_tests.zig",   "src/port/compute_tests.zig", "src/port/copy_tests.zig",
+    "src/port/depth_tests.zig",    "src/port/driver_tests.zig",  "src/port/pass_tests.zig",
+    "src/port/query_tests.zig",    "src/port/render_tests.zig",  "src/port/review_tests.zig",
+    "src/port/sampling_tests.zig", "src/port/surface_tests.zig", "src/port/texture_fault_tests.zig",
     "src/port/texture_tests.zig",
 };
 
