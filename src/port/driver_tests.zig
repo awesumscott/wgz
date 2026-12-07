@@ -446,6 +446,30 @@ test "requestDevice grants a feature the adapter reports and the device has it" 
     try t.expectEqual(@as(usize, 1), d.features.count());
 }
 
+test "requestDevice grants a wgz feature the adapter reports, and the device answers it by its value" {
+    fake.reset(.{ .devices = &.{fakeDevice("gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)} });
+    const inst = try newInstance();
+    defer inst.releasePublic();
+    var ar: AdapterResult = .{};
+    _ = inst.requestAdapter(null, ar.info(spontaneous));
+    const a = ar.adapterPtr();
+    defer object.release(a);
+    a.features.insert(.binding_arrays); // no native slice has landed, so this adapter is given one
+    const value = @backingInt(adapter_mod.Feature.binding_arrays);
+    try t.expect(a.hasFeature(value));
+    var dr: DeviceResult = .{};
+    var desc = dr.descriptor(null);
+    const feats = [_]c.WGPUFeatureName{value};
+    desc.requiredFeatureCount = 1;
+    desc.requiredFeatures = &feats;
+    _ = a.requestDevice(&desc, dr.info(spontaneous));
+    try eq(c.WGPURequestDeviceStatus_Success, dr.status);
+    const d = dr.devicePtr();
+    defer object.release(d);
+    try t.expectEqual(@as(u32, 1), port.wgpuDeviceHasFeature(object.handleOf(c.WGPUDevice, d), value));
+    try t.expectEqual(@as(u32, 0), port.wgpuDeviceHasFeature(object.handleOf(c.WGPUDevice, d), @backingInt(adapter_mod.Feature.immediates)));
+}
+
 test "requestDevice rejects a feature the adapter lacks, with a message" {
     fake.reset(.{ .devices = &.{fakeDevice("gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)} });
     const inst = try newInstance();
@@ -454,7 +478,10 @@ test "requestDevice rejects a feature the adapter lacks, with a message" {
     _ = inst.requestAdapter(null, ar.info(spontaneous));
     const a = ar.adapterPtr();
     defer object.release(a);
-    for ([_]c.WGPUFeatureName{ c.WGPUFeatureName_TimestampQuery, c.WGPUFeatureName_TextureFormatsTier1, 0xbeef }) |f| {
+    const wgz_native = @backingInt(adapter_mod.Feature.binding_arrays);
+    const wgz_web = @backingInt(adapter_mod.Feature.immediates);
+    for ([_]c.WGPUFeatureName{ c.WGPUFeatureName_TimestampQuery, c.WGPUFeatureName_TextureFormatsTier1, 0xbeef, wgz_native, wgz_web }) |f| {
+        try t.expect(!a.hasFeature(f));
         var dr: DeviceResult = .{};
         var desc = dr.descriptor(null);
         const feats = [_]c.WGPUFeatureName{f};

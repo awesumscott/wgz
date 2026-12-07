@@ -10,6 +10,7 @@
 //! emitter relies on, `ir_print.zig` dumps a module as text.
 const std = @import("std");
 const builtins = @import("builtins.zig");
+const directives = @import("directives.zig");
 const interface = @import("interface.zig");
 const source = @import("source.zig");
 const types = @import("types.zig");
@@ -100,6 +101,8 @@ pub const Module = struct {
     /// In dependency order: a function only calls functions with a smaller id.
     functions: []const Function,
     entry_points: []const EntryPoint,
+    /// The device features the module's directives need (`enable`, `requires`).
+    requires: directives.Needs = .empty,
 };
 
 /// A prefix operator: `-` (signed integers and floats), `!` (bool), `~` (integers); on vectors componentwise.

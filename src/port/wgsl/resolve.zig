@@ -17,10 +17,12 @@
 //!
 //! So an unresolved name in an early function is reported after a cycle in a later declaration, and a local redeclaration
 //! before it. Out-of-scope declarations are the ones the design's inventory excludes (`alias`, `override`, `const_assert`,
-//! `enable`, `requires`, `diagnostic`); out-of-scope predeclared types and functions are reported where they are used.
+//! `diagnostic`); out-of-scope predeclared types and functions are reported where they are used, after the check that the
+//! extension a gated one needs (`f16`, `subgroups`) is enabled.
 const std = @import("std");
 const ast = @import("ast.zig");
 const diag = @import("diag.zig");
+const directives = @import("directives.zig");
 const lexer = @import("lexer.zig");
 const source = @import("source.zig");
 
@@ -82,6 +84,10 @@ pub const Resolution = struct {
     order: []const Index,
     /// The first error, if any.
     diagnostic: ?diag.Diagnostic,
+    /// The extensions the module's `enable` directives turn on.
+    enabled: directives.Extensions = .empty,
+    /// The device features its directives need.
+    requires: directives.Needs = .empty,
 };
 
 const supported_builtin_functions = [_][]const u8{
@@ -242,6 +248,8 @@ const Resolver = struct {
     gpa: Allocator,
     tree: ast.Ast,
     refs: []?Ref,
+    /// The extensions the module enables, which the gated predeclared names need.
+    enabled: directives.Extensions = .empty,
     /// Module-scope names to their declaring node.
     names: std.StringHashMapUnmanaged(Index) = .empty,
     /// The module-scope declarations in source order, and a node-indexed map back to the position in that list.
@@ -377,8 +385,6 @@ const Resolver = struct {
         for (r.tree.list(root.lhs, root.rhs)) |n| {
             const t = r.tree.tag(n);
             const construct: []const u8 = switch (t) {
-                .enable_directive => "enable",
-                .requires_directive => "requires",
                 .diagnostic_directive => "diagnostic",
                 .alias_decl => "alias",
                 .override_decl => "override",
@@ -734,7 +740,13 @@ const Resolver = struct {
             }
             return r.failFmt(span, notes.items, "cannot use {s} as {s}", .{ try r.refLabel(ref), positionWord(ev.position) });
         }
-        if (ref == .predeclared and !ref.predeclared.entry().supported) return r.failUnsupported(span, name);
+        if (ref == .predeclared) {
+            if (directives.gate(name)) |ext| if (!r.enabled.contains(ext)) return switch (ext) {
+                .f16 => r.fail(span, "'f16' type used without 'f16' extension enabled", &.{}),
+                else => r.failFmt(span, &.{}, "cannot call built-in function '{s}' without extension '{t}'", .{ name, ext }),
+            };
+            if (!ref.predeclared.entry().supported) return r.failUnsupported(span, name);
+        }
     }
 
     fn run(r: *Resolver) Error![]const Index {
@@ -811,12 +823,14 @@ pub fn resolve(gpa: Allocator, tree: ast.Ast) Allocator.Error!Resolution {
     @memset(refs, null);
     const global_of = try gpa.alloc(u32, tree.nodes.len);
     @memset(global_of, no_global);
-    var r: Resolver = .{ .gpa = gpa, .tree = tree, .refs = refs, .global_of = global_of };
+    // `compileThrough` reports an unknown directive name before resolving; here only the known ones count.
+    const dirs = try directives.read(gpa, tree);
+    var r: Resolver = .{ .gpa = gpa, .tree = tree, .refs = refs, .global_of = global_of, .enabled = dirs.enabled };
     const order = r.run() catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Failed => return .{ .refs = refs, .order = &.{}, .diagnostic = r.failure },
     };
-    return .{ .refs = refs, .order = order, .diagnostic = null };
+    return .{ .refs = refs, .order = order, .diagnostic = null, .enabled = dirs.enabled, .requires = dirs.requires };
 }
 
 const parser = @import("parser.zig");
@@ -1021,12 +1035,31 @@ test "unsupported constructs are named where they are used" {
     try expectError("fn f() { const_assert true; }", 1, 10, "'const_assert' is not supported by the wgz WGSL front end");
     try expectError("fn f() { { const_assert true; } }", 1, 12, "'const_assert' is not supported by the wgz WGSL front end");
     try expectError("fn f() -> f32 { return atan(1.0); }", 1, 24, "'atan' is not supported by the wgz WGSL front end");
-    try expectError("var<private> v: vec2h;", 1, 17, "'vec2h' is not supported by the wgz WGSL front end");
-    try expectError("var<private> v: mat2x2<f32>; var<private> w: mat3x3h;", 1, 46, "'mat3x3h' is not supported by the wgz WGSL front end");
+    try expectError("enable f16;\nvar<private> v: vec2h;", 2, 17, "'vec2h' is not supported by the wgz WGSL front end");
+    try expectError("enable f16;\nvar<private> v: mat2x2<f32>; var<private> w: mat3x3h;", 2, 46, "'mat3x3h' is not supported by the wgz WGSL front end");
     // Only a use is refused; a user declaration with the name of an unsupported predeclared one is fine.
     try expectClean("fn atan(x: f32) -> f32 { return x; }\nfn f() -> f32 { let f16 = 1.0; return atan(f16); }");
     // A wrong position is reported before the construct is.
     try expectError("fn f() { let x = atan; }", 1, 18, "cannot use builtin function 'atan' as value");
+}
+
+test "a gated predeclared name needs its extension, before it is judged supported" {
+    try expectError("var<private> v: vec2h;", 1, 17, "'f16' type used without 'f16' extension enabled");
+    try expectError("fn f() { let x: f16 = 1.0; }", 1, 17, "'f16' type used without 'f16' extension enabled");
+    try expectError("@compute @workgroup_size(1) fn f() { let x = subgroupMax(1u); }", 1, 46, "cannot call built-in function 'subgroupMax' without extension 'subgroups'");
+    try expectError("enable subgroups;\n@compute @workgroup_size(1) fn f() { let x = subgroupMax(1u); }", 2, 46, "'subgroupMax' is not supported by the wgz WGSL front end");
+    // A user declaration of a gated name is not gated.
+    try expectClean("fn subgroupMax(x: u32) -> u32 { return x; }\nfn f() -> u32 { return subgroupMax(1u); }");
+}
+
+test "the resolution carries the extensions and the device features the directives need" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const r = try resolveText(arena.allocator(), "enable f16, wgz_binding_arrays;\nrequires immediate_address_space;\nfn f() {}");
+    try std.testing.expect(r.res.diagnostic == null);
+    try std.testing.expect(r.res.enabled.contains(.f16) and r.res.enabled.contains(.wgz_binding_arrays));
+    try std.testing.expectEqual(@as(usize, 3), r.res.requires.count());
+    try std.testing.expect(r.res.requires.contains(.shader_f16) and r.res.requires.contains(.binding_arrays) and r.res.requires.contains(.immediates));
 }
 
 test "template arguments are read in the position the template gives them" {

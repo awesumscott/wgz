@@ -113,7 +113,7 @@ const Lowerer = struct {
                 .resources = resources,
             };
         }
-        return .{ .types = l.pool, .constants = l.constants.items, .globals = globals, .functions = functions, .entry_points = entries };
+        return .{ .types = l.pool, .constants = l.constants.items, .globals = globals, .functions = functions, .entry_points = entries, .requires = l.res.requires };
     }
 
     /// The bound globals that the instructions of function `entry` and of the functions it calls refer to, in increasing order.

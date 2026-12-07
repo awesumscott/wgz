@@ -122,6 +122,8 @@ pub const ShaderModule = struct {
     arena: std.heap.ArenaAllocator,
     entries: []const EntryPoint = &.{},
     needs: Needs = .{},
+    /// The device features the module's directives need (the reflection's `requires`).
+    requires: adapter_mod.FeatureSet = .empty,
     /// Null for a module without entry points.
     handle: vc.VkShaderModule = null,
 
@@ -151,6 +153,13 @@ pub const ShaderModule = struct {
         };
         const a = self.arena.allocator();
         const refl = src.reflection;
+        for (refl.requires[0..refl.requires_count]) |value| {
+            const f = adapter_mod.Feature.fromValue(value) orelse {
+                dev.fail(.validation, "wgpuDeviceCreateShaderModule", "the reflection requires the feature {d}, which names none", .{value});
+                return error.Invalid;
+            };
+            self.requires.insert(f);
+        }
         const list = try a.alloc(EntryPoint, refl.entry_point_count);
         for (refl.entry_points[0..refl.entry_point_count], list) |*e, *out| {
             out.* = .{
@@ -185,6 +194,13 @@ pub const ShaderModule = struct {
         self.object.poison();
         dev.gpa().destroy(self);
         object.release(dev);
+    }
+
+    /// The first feature the module requires that `have` lacks, or null. Pipeline creation stops on one in every build: SPIR-V
+    /// using a feature the Vulkan device was not created with is undefined behaviour.
+    pub fn missingFeature(self: *const ShaderModule, have: adapter_mod.FeatureSet) ?adapter_mod.Feature {
+        var it = self.requires.differenceWith(have).iterator();
+        return it.next();
     }
 
     /// Why a call cannot use this module because of its state, or null.

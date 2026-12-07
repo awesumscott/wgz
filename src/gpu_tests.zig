@@ -448,6 +448,99 @@ test "requestDevice: an optional feature the adapter has is enabled, one it lack
     if (lack) |l| try std.testing.expect(!dev.hasFeature(l));
 }
 
+test "hasFeature of a feature this build cannot have is comptime false, with no call into webgpu.h" {
+    // Runtime handles no implementation could dereference: the answer is comptime-known all the same, and a call would fault.
+    var bogus: usize = 0x10;
+    _ = &bogus;
+    const dev: gpu.Device = .{ .handle = @ptrFromInt(bogus) };
+    const adapter: gpu.Adapter = .{ .handle = @ptrFromInt(bogus) };
+    var impossible: usize = 0;
+    inline for (comptime std.enums.values(gpu.Feature)) |f| {
+        if (comptime !f.possible()) {
+            const on_device = dev.hasFeature(f);
+            const on_adapter = adapter.hasFeature(f);
+            comptime std.debug.assert(!on_device and !on_adapter);
+            impossible += 1;
+        }
+    }
+    if (gpu.impl == .port) try std.testing.expectEqual(@as(usize, 0), impossible) else try std.testing.expect(impossible > 0);
+}
+
+test "features() is the set hasFeature answers, on the adapter and the device" {
+    var h: Headless = undefined;
+    try startHeadless(&h, .{ .optional_features = &.{.timestamp_query} });
+    defer h.deinit();
+    const a = h.adapter.features();
+    const d = h.device.features();
+    for (std.enums.values(gpu.Feature)) |f| {
+        try std.testing.expectEqual(h.adapter.hasFeature(f), a.contains(f));
+        try std.testing.expectEqual(h.device.hasFeature(f), d.contains(f));
+        if (d.contains(f)) try std.testing.expect(a.contains(f));
+    }
+    try std.testing.expectEqual(h.has(.timestamp_query), d.contains(.timestamp_query));
+}
+
+test "requestDevice drops an optional native feature the adapter lacks and fails on a required one" {
+    var h: Headless = undefined;
+    try startHeadless(&h, .{});
+    defer h.deinit();
+    // No native feature has landed on any implementation yet, so no adapter reports one.
+    for (std.enums.values(gpu.Feature)) |f| if (f.tier() == .native) try std.testing.expect(!h.adapter.hasFeature(f));
+    const dev = try h.adapter.requestDevice(h.instance, .{ .optional_features = &.{ .binding_arrays, .multi_draw_indirect } });
+    defer dev.deinit();
+    try std.testing.expect(!dev.hasFeature(.binding_arrays));
+    try std.testing.expect(!dev.features().contains(.multi_draw_indirect));
+    try std.testing.expectError(error.NoDevice, h.adapter.requestDevice(h.instance, .{ .required_features = &.{.binding_arrays} }));
+    try std.testing.expectError(error.NoDevice, h.adapter.requestDevice(h.instance, .{ .required_features = &.{.immediates} }));
+}
+
+test "createShaderModule refuses unavailable code and a requirement the device lacks, before calling in" {
+    var bogus: usize = 0x10;
+    _ = &bogus;
+    const nowhere: gpu.Device = .{ .handle = @ptrFromInt(bogus) };
+    try std.testing.expectError(error.MissingFeature, nowhere.createShaderModule(.{ .code = .unavailable }));
+
+    var h: Headless = undefined;
+    try startHeadless(&h, .{});
+    defer h.deinit();
+    const lacking = for (std.enums.values(gpu.Feature)) |f| {
+        if (!h.device.hasFeature(f)) break f;
+    } else return error.SkipZigTest;
+    var code = wgz_shaders.acid_compute;
+    code.requires = .initOne(lacking);
+    const before = gpu.fault.created();
+    try std.testing.expectError(error.MissingFeature, h.device.createShaderModule(.{ .code = code }));
+    try std.testing.expectEqual(before, gpu.fault.created());
+    try std.testing.expectEqual(@as(usize, 0), h.error_count);
+    // The same code without the requirement is fine.
+    code.requires = .empty;
+    const module = try h.device.createShaderModule(.{ .code = code });
+    module.deinit();
+}
+
+/// The features the port must report on the devices wgz is tested on (docs/design/native-features.md, "Presence table"):
+/// lavapipe on Linux and the Intel Arc 140T on Windows, measured. A slice that lands a feature adds it to the rows of the
+/// devices that have it, so a test that skips itself for want of the feature fails there instead.
+const presence = [_]struct { name: []const u8, features: []const gpu.Feature }{
+    .{ .name = "llvmpipe", .features = &.{ .timestamp_query, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage } },
+    .{ .name = "Arc(TM) 140T", .features = &.{ .timestamp_query, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage } },
+};
+
+test "the port reports the presence table's features on lavapipe and the Arc" {
+    if (gpu.impl != .port) return error.SkipZigTest;
+    var h: Headless = undefined;
+    try startHeadless(&h, .{});
+    defer h.deinit();
+    const row = for (presence) |r| {
+        if (std.mem.indexOf(u8, h.info.name(), r.name) != null) break r;
+    } else return error.SkipZigTest;
+    const have = h.adapter.features();
+    for (row.features) |f| if (!have.contains(f)) {
+        std.debug.print("{s} does not report {t}\n", .{ h.info.name(), f });
+        return error.TestExpectedEqual;
+    };
+}
+
 test "gpu timer: a frame that records no interval frees its slot and stays untimed" {
     var h: Headless = undefined;
     try startHeadless(&h, .{ .optional_features = &.{.timestamp_query} });

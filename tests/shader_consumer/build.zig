@@ -29,6 +29,8 @@ pub fn build(b: *std.Build) !void {
     const sets_shaders = try wgz_build.shaderModule(b, "wgz", dep_args, .{ .root = sets.builder.path("src/shaders.zig") });
     const sets_shaders_dep = try wgz_build.shaderModule(b, "wgz", dep_args, .{ .root = sets.path("src/shaders.zig") });
     const sets_other = try wgz_build.shaderModule(b, "wgz", dep_args, .{ .root = sets.path("src/other.zig") });
+    // A web-tier and a native-tier variant: what each build gets is asserted here, and for wasm by the `wasm` step.
+    const tiers = try wgz_build.shaderModule(b, "wgz", dep_args, .{ .root = b.path("src/tiers.zig") });
     const tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/test.zig"),
         .target = target,
@@ -40,12 +42,32 @@ pub fn build(b: *std.Build) !void {
             .{ .name = "sets_shaders", .module = sets_shaders },
             .{ .name = "sets_shaders_dep", .module = sets_shaders_dep },
             .{ .name = "sets_other", .module = sets_other },
+            .{ .name = "tiers", .module = tiers },
         },
     }) });
     b.step("test", "Check the generated shader module").dependOn(&b.addRunArtifact(tests).step);
 
-    // A set with a WGSL error. Built only by this step, which a SPIR-V build is expected to fail with the diagnostic (wgz's own
-    // `zig build test` runs it and checks that).
+    // The same tiers set built for the browser: `src/wasm_check.zig` asserts at comptime what a web build gets.
+    const wasm_target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding });
+    const wasm_args = .{ .target = wasm_target, .optimize = optimize };
+    const wasm = b.addExecutable(.{
+        .name = "wasm_check",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/wasm_check.zig"),
+            .target = wasm_target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "wgz", .module = try wgz_build.dependencyModule(b, "wgz", "wgz", wasm_args) },
+                .{ .name = "tiers", .module = try wgz_build.shaderModule(b, "wgz", wasm_args, .{ .root = b.path("src/tiers.zig") }) },
+            },
+        }),
+    });
+    wasm.entry = .disabled;
+    wasm.rdynamic = true;
+    b.step("wasm", "Compile the tiers set for wasm32-freestanding and assert what it holds").dependOn(&wasm.step);
+
+    // A set with WGSL errors. Built only by this step, which every build, SPIR-V or WGSL, native or wasm, is expected to fail with
+    // the front end's diagnostics (wgz's own `zig build test` runs it and checks that).
     const bad = try wgz_build.shaderModule(b, "wgz", dep_args, .{ .root = b.path("src/bad.zig") });
     const bad_test = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/bad_test.zig"),
@@ -53,5 +75,5 @@ pub fn build(b: *std.Build) !void {
         .optimize = optimize,
         .imports = &.{.{ .name = "bad", .module = bad }},
     }) });
-    b.step("bad-set", "Build a set with a WGSL error (fails in a SPIR-V build)").dependOn(&bad_test.step);
+    b.step("bad-set", "Build a set with WGSL errors (fails in every build)").dependOn(&bad_test.step);
 }

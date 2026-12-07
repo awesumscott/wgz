@@ -12,12 +12,15 @@ const reflect = wgsl.spirv.reflect;
 
 test "the extern structs have the layout the port reads (64-bit)" {
     if (@sizeOf(usize) != 8) return error.SkipZigTest;
-    // chain {next 8, sType 4 + 4 padding}, then version 16, count 20, pointer 24.
+    // chain {next 8, sType 4 + 4 padding}, then version 16, count 20, pointer 24, requires count 32 (+ 4 padding), pointer 40.
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(c.WGPUChainedStruct));
-    try std.testing.expectEqual(@as(usize, 32), @sizeOf(abi.WgzShaderReflection));
+    try std.testing.expectEqual(@as(usize, 48), @sizeOf(abi.WgzShaderReflection));
     try std.testing.expectEqual(@as(usize, 16), @offsetOf(abi.WgzShaderReflection, "version"));
     try std.testing.expectEqual(@as(usize, 20), @offsetOf(abi.WgzShaderReflection, "entry_point_count"));
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(abi.WgzShaderReflection, "entry_points"));
+    try std.testing.expectEqual(@as(usize, 32), @offsetOf(abi.WgzShaderReflection, "requires_count"));
+    try std.testing.expectEqual(@as(usize, 40), @offsetOf(abi.WgzShaderReflection, "requires"));
+    try std.testing.expectEqual(@as(u32, 3), abi.abi_version);
 
     // name {ptr, len} 0..16, stage u64 16, workgroup_size 24..36, then five counts and pointers.
     try std.testing.expectEqual(@as(usize, 96), @sizeOf(abi.WgzEntryPoint));
@@ -56,6 +59,82 @@ test "the enums of the ABI have the values the port switches on" {
     try std.testing.expectEqual(@as(u32, 2), @backingInt(abi.Interpolation.flat));
     try std.testing.expectEqual(@as(u32, 4), @backingInt(abi.Sampling.either));
     try std.testing.expectEqual(@as(c.WGPUSType, 0x7A47_0001), abi.s_type_reflection);
+}
+
+test "every WGPUFeatureName of webgpu.h is a web-tier Feature with its value" {
+    const names = .{ "CoreFeaturesAndLimits", "DepthClipControl", "Depth32FloatStencil8", "TextureCompressionBC", "TextureCompressionBCSliced3D", "TextureCompressionETC2", "TextureCompressionASTC", "TextureCompressionASTCSliced3D", "TimestampQuery", "IndirectFirstInstance", "ShaderF16", "RG11B10UfloatRenderable", "BGRA8UnormStorage", "Float32Filterable", "Float32Blendable", "ClipDistances", "DualSourceBlending", "Subgroups", "TextureFormatsTier1", "TextureFormatsTier2", "PrimitiveIndex", "TextureComponentSwizzle" };
+    inline for (names) |n| {
+        const f = abi.Feature.fromValue(@field(c, "WGPUFeatureName_" ++ n)) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(abi.Feature.Tier.web, f.tier());
+        try std.testing.expect(!f.wgz());
+        try std.testing.expect(f.possible());
+    }
+    var webgpu: usize = 0;
+    for (std.enums.values(abi.Feature)) |f| webgpu += @intFromBool(!f.wgz());
+    try std.testing.expectEqual(names.len, webgpu);
+}
+
+test "wgz's own features are numbered from 0x7A47_1000 and only immediates is web tier" {
+    try std.testing.expectEqual(@as(u32, 0x7A47_1000), abi.wgz_feature_base);
+    try std.testing.expectEqual(abi.wgz_feature_base, @backingInt(abi.Feature.immediates));
+    for (std.enums.values(abi.Feature)) |f| {
+        if (!f.wgz()) continue;
+        try std.testing.expect(@backingInt(f) >= abi.wgz_feature_base and @backingInt(f) < abi.wgz_feature_base + 0x1000);
+        try std.testing.expectEqual(if (f == .immediates) abi.Feature.Tier.web else .native, f.tier());
+    }
+    try std.testing.expectEqual(abi.Feature.binding_arrays, abi.Feature.fromValue(@backingInt(abi.Feature.binding_arrays)).?);
+    try std.testing.expectEqual(@as(?abi.Feature, null), abi.Feature.fromValue(abi.wgz_feature_base + 0xFFF));
+    try std.testing.expectEqual(@as(?abi.Feature, null), abi.Feature.fromValue(0));
+}
+
+test "a feature is possible when this build's implementation can ever report it, and comptime-known" {
+    const impl = @import("wgz_options").gpu_impl;
+    for (std.enums.values(abi.Feature)) |f| {
+        const want = !f.wgz() or switch (impl) {
+            .port => true,
+            .browser => f.tier() == .web,
+            .wgpu_native => false,
+        };
+        try std.testing.expectEqual(want, f.possible());
+    }
+    comptime std.debug.assert(abi.Feature.timestamp_query.possible());
+    comptime std.debug.assert(abi.Feature.binding_arrays.possible() == (impl == .port));
+}
+
+test "every device feature the front end's directives can need is a Feature of the same name" {
+    inline for (comptime std.meta.fieldNames(wgsl.directives.Need)) |n| try std.testing.expect(@hasField(abi.Feature, n));
+}
+
+test "allPossible is comptime and false once one feature is impossible in this build" {
+    comptime std.debug.assert(abi.allPossible(&.{}));
+    comptime std.debug.assert(abi.allPossible(&.{ .shader_f16, .timestamp_query }));
+    comptime std.debug.assert(abi.allPossible(&.{ .shader_f16, .binding_arrays }) == abi.Feature.binding_arrays.possible());
+}
+
+test "ShaderCode.unavailable has no payload, and a ShaderCode requires nothing unless told" {
+    const u: abi.ShaderCode = .unavailable;
+    try std.testing.expect(!u.available);
+    try std.testing.expectEqual(@as(usize, 0), u.requires.count());
+    switch (abi.format) {
+        .wgsl => {
+            try std.testing.expectEqual(@as(usize, 0), u.wgsl.len);
+            const plain: abi.ShaderCode = .{ .wgsl = "fn f() {}" };
+            try std.testing.expect(plain.available and plain.requires.count() == 0);
+        },
+        .spirv => {
+            try std.testing.expectEqual(@as(usize, 0), u.spirv.len);
+            try std.testing.expectEqual(@as(u32, 0), u.reflection.entry_point_count);
+            try std.testing.expectEqual(@as(u32, 0), u.reflection.requires_count);
+        },
+    }
+}
+
+test "a FeatureSet holds any feature, webgpu.h's and wgz's" {
+    var set: abi.FeatureSet = .empty;
+    set.insert(.timestamp_query);
+    set.insert(.binding_arrays);
+    try std.testing.expect(set.contains(.binding_arrays) and set.contains(.timestamp_query) and !set.contains(.immediates));
+    try std.testing.expectEqual(@as(usize, 2), set.count());
 }
 
 test "every texel format of the front end has a WGPUTextureFormat constant" {

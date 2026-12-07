@@ -48,6 +48,39 @@ for (const [k, arr] of Object.entries(names)) {
 /** Maps a header enum value to its WebGPU string; Undefined / unknown give undefined. */
 const en = (enumName, v) => names[enumName][v] ?? undefined;
 
+/** The first value of wgz's own features (`src/port/shader_abi.zig`), which no WebGPU feature name covers. */
+export const WGZ_FEATURE_BASE = 0x7A471000;
+
+/**
+ * wgz's own features a browser can have, by value, each with its test of the browser (such as
+ * `navigator.gpu.wgslLanguageFeatures.has(…)`). A web-tier one joins when the shim implements its slice; a native-tier one never does.
+ * @type {Map<number, () => boolean>}
+ */
+export const wgzFeatures = new Map();
+
+/** Whether `target` (a GPUAdapter or GPUDevice) has the feature `f`: a webgpu.h `WGPUFeatureName` or one of wgz's own. */
+export function hasFeature(target, f) {
+	if (f >= WGZ_FEATURE_BASE) {
+		const test = wgzFeatures.get(f);
+		return test !== undefined && test();
+	}
+	const n = en('FeatureName', f);
+	return n !== undefined && target.features.has(n);
+}
+
+/**
+ * The browser's names for the features a device request requires (`values`, webgpu.h or wgz values), and the first one `adapter`
+ * lacks as `missing` (null when it has them all). wgz's own features have no browser name: the browser needs no request for them.
+ */
+export function requiredFeatures(adapter, values) {
+	const out = [];
+	for (const f of values) {
+		if (!hasFeature(adapter, f)) return { names: out, missing: f };
+		if (f < WGZ_FEATURE_BASE) out.push(en('FeatureName', f));
+	}
+	return { names: out, missing: null };
+}
+
 class Surface {
 	constructor(canvas) {
 		this.canvas = canvas;
@@ -346,7 +379,7 @@ function makeImports(h) {
 			return 0n;
 		},
 		wgpuAdapterRelease(a) { h.release(a); },
-		wgpuAdapterHasFeature(a, f) { const n = en('FeatureName', f); return n && T(a).features.has(n) ? 1 : 0; },
+		wgpuAdapterHasFeature(a, f) { return hasFeature(T(a), f) ? 1 : 0; },
 		wgpuAdapterGetLimits(a, out) { h.writeLimits(T(a).limits, out); return E.Status.Success; },
 		wgpuAdapterGetInfo(a, out) {
 			const info = T(a).info || {};
@@ -372,24 +405,30 @@ function makeImports(h) {
 			const L = h.L.DeviceDescriptor;
 			const o = { label: undefined };
 			let errInfo = null;
+			let missing = null;
 			if (desc) {
 				o.label = h.str(desc + L.label);
 				const n = h.u32(desc + L.requiredFeatureCount);
 				const fp = h.u32(desc + L.requiredFeatures);
-				o.requiredFeatures = [];
-				for (let i = 0; i < n; i++) { const s = en('FeatureName', h.u32(fp + 4 * i)); if (s) o.requiredFeatures.push(s); }
+				const values = [];
+				for (let i = 0; i < n; i++) values.push(h.u32(fp + 4 * i));
+				({ names: o.requiredFeatures, missing } = requiredFeatures(T(adapter), values));
 				const lim = h.u32(desc + L.requiredLimits);
 				if (lim) o.requiredLimits = h.readLimits(lim);
 				errInfo = h.cbInfo('UncapturedErrorCallbackInfo', desc + L.uncapturedErrorCallbackInfo);
 			}
 			const cb = h.cbInfo('RequestDeviceCallbackInfo', info);
+			if (missing !== null) {
+				h.fire(cb, [E.RequestDeviceStatus.Error, 0], `required feature ${missing} is not supported by this adapter`);
+				return 0n;
+			}
 			h.requestDevice(T(adapter), o).then(
 				(d) => { h.watchDevice(d, errInfo); h.fire(cb, [E.RequestDeviceStatus.Success, h.add(d)], ''); },
 				(e) => h.fire(cb, [E.RequestDeviceStatus.Error, 0], String(e && e.message || e)));
 			return 0n;
 		},
 		wgpuDeviceRelease(d) { h.release(d); },
-		wgpuDeviceHasFeature(d, f) { const n = en('FeatureName', f); return n && T(d).features.has(n) ? 1 : 0; },
+		wgpuDeviceHasFeature(d, f) { return hasFeature(T(d), f) ? 1 : 0; },
 		wgpuDeviceGetQueue(d) { return h.add(T(d).queue); },
 
 		// ---------------------------------------------------------- device: resource creation
