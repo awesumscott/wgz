@@ -1,0 +1,241 @@
+# D3D12 backend
+
+Ruled 2026-12-06: the port gets a D3D12 backend, reversing "not built" (01M6SABMJ). Vulkan stays the first backend. The reasons weighed: WARP on GPU-less VMs, RDP and CI; Windows on ARM driver maturity; GPUs without Vulkan 1.3; DXGI flip-model presentation (HDR, VRR, MPO); XAML `SwapChainPanel`, which takes only a DXGI composition swapchain; Xbox (GDK).
+
+It is a second backend under one validation layer, so the first work is splitting `src/port` into a backend-neutral core and backends. The Android Vulkan 1.1 path (`android.md`, G2 to G4) is a second encoding inside the Vulkan backend and builds on the same split.
+
+## Facts
+
+Measured here (2026-12-06):
+
+- Vulkan-touching lines per file of `src/port` (`vk.`, `Vk…`, `VK_`): none in `encoder`, `object`, `errors`, `events`, `shader_abi`; 2 to 9 in `port`, `query`, `queue`, `shader`, `pipeline`, `alloc`; 27 to 62 in `layout`, `bind_group`, `buffer`, `sampler`, `texture`; 75 to 166 in `state`, `translate`, `surface`, `adapter`, `format`, `device`, `render_pipeline`. `state.zig`'s are its usage table and the `VkImageLayout` field; `alloc.zig`'s are its error set.
+- The IR is structured (`if_`, `loop`, `break_`, function-wide locals read through `load`/`store`), so its control flow is reducible by construction.
+- Zig 0.17.1 bundles mingw-w64's `d3d12.h` (through `ID3D12GraphicsCommandList7`, with the enhanced-barrier types and shader models to 6.7), `dxgi1_6.h`, `d3d12sdklayers.h` and `dcomp.h`. It has no `ISwapChainPanelNative`. `_mingw.h` defines `__LONG32` as `int` under `__LP64__`.
+- The owner's Windows is 10.0.26300; `System32` has `D3D12.dll`, `D3D12Core.dll`, `d3d12SDKLayers.dll` (the debug layer), `d3d10warp.dll`, `dxilconv.dll`, `dcomp.dll`, and no `dxil.dll` or `dxcompiler.dll`.
+- wgpu-native's Windows archive names both `d3dcompiler_47` and `dxcompiler.dll`, and `CreateSwapChainForComposition`; `wgpu.h` has `WGPUSurfaceSourceSwapChainPanel`.
+- No consumer calls `fault.failVk` (guitar-tutor and A2 checked).
+
+Looked up:
+
+- DXIL is LLVM 3.7 bitcode, in SSA form, with a reducible CFG; pointers may come from `alloca`; `rawBufferLoad`/`Store` arrive with DXIL 1.2, so shader model 6.0 uses `bufferLoad`/`bufferStore`; vertex, pixel and compute shaders start at 6.0, mesh shaders at 6.5 (DXC `docs/DXIL.rst`).
+- The validator hash is a modified MD5 with no key. Microsoft published it (DXC 1.8.2505, PR 6846; HLSL spec INF-0004), and from that release DXC hashes with its built-in validator and needs no `dxil.dll`. The runtime checks only that the digest matches.
+- A sentinel digest (`01` × 16, "BYPASS") skips the check, from Agility SDK 1.615. An older runtime does not know it.
+- Microsoft announced (2024-09-19) that D3D12 will accept SPIR-V from shader model 7, "over several years".
+- Enhanced barriers need Windows 11 22H2 or an Agility SDK, and a driver that reports `EnhancedBarriersSupported`.
+- `CreateSwapChainForComposition` takes the command queue, requires `FLIP_SEQUENTIAL` and `SCALING_STRETCH`; `ISwapChainPanelNative::SetSwapChain` must run on the panel's UI thread.
+- DXC's Linux release package holds `dxc` and `libdxcompiler.so` for x86_64.
+
+Unverified, each measured by the slice named:
+
+- What WARP and the Arc report: feature level, highest shader model, resource binding and heap tiers, format support, timestamp frequency (D1).
+- That translate-c digests mingw's `d3d12.h` (D1). The fallback is hand-declared vtables under the same layout test.
+- The bytes the hash covers (recalled from DXC's source: the container from offset 20; the digest sits at offset 4), and whether the Linux package has `dxv` (X1).
+- Which GPUs have a D3D12 driver without shader model 6.0, and the Windows build that first accepts DXIL (recalled: 1703).
+- Out-of-bounds reads through a CBV, and through SRV and UAV buffer views, returning zero on D3D12 (D5 tests it on WARP and the Arc).
+- A composition swapchain on WARP (D9), and whether the in-box runtime's debug layer validates bytecode as INF-0004 describes (X1).
+- Qualcomm's Vulkan and D3D12 drivers on Windows on ARM: no device here.
+- Xbox: whether the GDK accepts a container DXC did not produce. Nothing in this design is Xbox-specific; a GDK target is a design of its own.
+
+## Core and backends
+
+`src/port/` keeps the core; `src/port/vulkan/` and `src/port/d3d12/` hold the backends; `src/port/fake/` the shared parts of the fake drivers. A file outside the two backend directories imports neither `vk.zig` nor `d3d12.zig`, which `check-style` enforces.
+
+- Core, unchanged in behaviour: `port.zig`, `object`, `errors`, `events`, `encoder`, `shader_abi`, and the validating, refcounting, state-keeping half of `instance`, `adapter`, `device`, `queue`, `buffer`, `texture`, `sampler`, `layout`, `bind_group`, `pipeline`, `render_pipeline`, `query`, `shader`, `surface`; `state.zig`; `format.zig`'s `Spec`; `translate.zig`, which stays the one walker of the command stream.
+- A core object holds its backend half as `hal: hal.Buffer` (and so on). `hal.zig` declares each as a union over the backends compiled in, and every call is `switch (x) { inline else => |*b| b.f(…) }`. With one backend the union has one field and the switch folds; there is no vtable.
+- The backend interface, sized to what `translate.zig` and the object files call today:
+  - instance: `enumerate` (adapters with info, features, limits and the format capabilities below), `openDevice`;
+  - device: `createBuffer`, `createTexture`, `createView`, `createSampler`, `createShaderModule`, `createBindGroupLayout`, `createPipelineLayout`, `createBindGroup`, `createComputePipeline`, `createRenderPipeline`, `createQuerySet`, and a `destroy` for each, which the core calls from its deferred-free list when the last-use serial retires;
+  - queue: `beginCommands`, `submit(commands, serial, waits, signal)`, `completed() u64`, `wait(serial, timeout)`. The core keeps serials, retire, the hang timeout and `hangAfterSubmit`. Vulkan 1.3 answers with the timeline semaphore, the 1.1 path with fences (G3), D3D12 with an `ID3D12Fence`, which is the same monotonic counter;
+  - commands: `sync(changes)`, the four copies, `clearBuffer`, `clearTexture`, `beginRenderPass(PassDesc)`, `endRenderPass`, `setPipeline`, `setBindGroup(index, group, offsets)`, vertex and index buffers, viewport, scissor, blend constant, stencil reference, `draw`, `drawIndexed`, `dispatch`, `writeTimestamp`, `resolveQueries`, debug labels, `hostVisible` (Vulkan's `HOST` barrier; nothing on D3D12);
+  - surface: `create(source)`, `caps`, `configure`, `acquire(timeout)`, `present`, `unconfigure`.
+- `PassDesc` is neutral: attachments, resolve targets, load and store ops after the zero-init rewrite, the timestamp writes. Vulkan 1.3 encodes it as dynamic rendering, the 1.1 path as a cached `VkRenderPass` and framebuffer (G2), D3D12 as `OMSetRenderTargets` with clears, `DiscardResource` and `ResolveSubresource`.
+- Errors: `hal.Error` is today's `vk.Error` set under a neutral name; `HRESULT`s map into it (`E_OUTOFMEMORY`, `DXGI_ERROR_DEVICE_REMOVED`/`RESET`/`HUNG` → `DeviceLost`). `fault.failVk` and `VkFault` become `failDriver` and `DriverFault` with the same five ops.
+
+### State tracking and barrier encoding
+
+The tracker ends at a `Change`; encoding begins at `hal.sync`.
+
+- `state.zig` keeps, per buffer and per texture, in `Usage` terms only: the last write, the reads since, which reads are already synchronised with that write, and for a texture the usage set of its last scope. It names no stage, access, layout or resource state.
+- `use` and `useScope` return a `Change { resource, before, after }` for every use that adds a usage the resource did not hold since its last write, a first use included. Today's "no barrier needed" answers become the Vulkan encoder's to give.
+- Textures stay tracked whole. A scope that gives disjoint subresource ranges different usages (render to one mip while sampling another) reports the ranges as `parts`, and the next `Change` carries them as its `before`.
+- Encoders are pure tables over `Usage`:
+  - `vulkan/sync.zig`, sync2: stage, access and layout per usage (today's table, moved); the layout is a function of the usage set, `GENERAL` when `parts` is set; a first use or a read after reads in one layout emits nothing. Output is bit-identical to today's.
+  - `vulkan/sync.zig`, sync1 (G4): the same table narrowed to `VkPipelineStageFlags` and `VkAccessFlags`, emitted with `vkCmdPipelineBarrier`.
+  - `d3d12/sync.zig`: one `D3D12_RESOURCE_STATES` per usage; a resource's state is its write usage's state or the union of its read usages' states; a `Change` whose two states differ is a transition, per subresource when `parts` is set; a write after a write in `UNORDERED_ACCESS` is a UAV barrier.
+- Legacy `ResourceBarrier` only, no enhanced barriers: they need Windows 11 22H2 or the Agility SDK plus driver support, the legacy path is needed anyway wherever those are missing, and nothing wgz does needs what they add.
+
+### Formats
+
+- Core `format.zig` keeps `Spec` (texel size, aspects, the spec's capabilities, copy and aspect rules) and loses its `VkFormat`.
+- A backend fills, per WebGPU format, `Resolved { native: u32, caps }` at adapter time. `caps` is a neutral set: sampled, linear filter, colour attachment, blend, depth-stencil attachment, four samples, resolve, storage write, storage read-write. The feature helpers (`float32FilterableSupported` and the rest) read `caps`.
+- Vulkan: its candidate lists and `optimalTilingFeatures`, as now.
+- D3D12: `d3d12/format.zig` holds the resource format (typeless for depth and for formats with an sRGB sibling), the view formats, and `CheckFeatureSupport(FORMAT_SUPPORT)`. `depth24plus` is `D32_FLOAT`; `depth24plus-stencil8` and `stencil8` are `D24_UNORM_S8_UINT`; the stencil aspect is plane 1.
+
+### Memory
+
+`alloc.zig` is a library the backends call, not something the core sees.
+
+- Its error set becomes `hal.Error`, and `Kind` becomes a backend-defined category index. Vulkan passes linear and optimal. D3D12 passes buffer, texture and render-or-depth texture, which is resource heap tier 1's separation, used on every tier so there is one path.
+- D3D12 memory types are the heap types: `DEFAULT`, `UPLOAD` (`MAP_WRITE` and staging), `READBACK` (`MAP_READ`). WebGPU already limits `MAP_WRITE` to `COPY_SRC` and `MAP_READ` to `COPY_DST`, which is what those heaps allow. Blocks are `ID3D12Heap`s with placed resources; a dedicated request is a committed resource. A heap cannot be mapped, so the allocation carries no pointer and a mappable buffer maps itself once.
+- The same free-list code hands out descriptor ranges (below), in units of one descriptor.
+- Zero-init stays in the core (the bit per subresource, the load-op rewrite). `clearBuffer` is `vkCmdFillBuffer` or a copy from a zeroed upload chunk. `clearTexture` is `vkCmdClear*Image`, or on D3D12 `ClearRenderTargetView`/`ClearDepthStencilView` for a texture created renderable and a copy from a zeroed upload chunk otherwise. A placed render target is always cleared or fully copied before use, which the load-op rewrite already guarantees.
+
+### The fake drivers
+
+- `fake/gpu.zig`: what is not Vulkan in `fake_vk.zig`: memory with poisoning, buffers and their byte segments, images and texel planes, the software copies, fills, clears and resolves, handle generations, in-flight tracking, the violation counter, and the logs tests read (`PassRecord`, `Draw`, `DispatchRecord`, `TimestampRecord`).
+- `fake/hazard.zig`: the hazard model with its vocabulary taken out. `Hz`, `useHz`, `transitionHz`, `applyBarriers`, the segment and subresource bookkeeping and the rules stay as they are: a use after a write needs a barrier whose first scope covers the write and whose second covers the use; a write after reads needs an ordering; a barrier covers only what it names; the barriers of one call do not chain. Scopes are opaque mask pairs that the caller has already expanded, and whether a use writes is an argument.
+- `vulkan/fake_vk.zig` keeps the entry points, the stage and access expansion and the layout check. It feeds sync2 barriers, and sync1 barriers widened to the same masks, to the one kernel: G4's "one rule set".
+- `d3d12/fake_d3d12.zig` implements the COM vtables the backend calls. A transition is a barrier from everything to the uses its `StateAfter` permits; a UAV barrier is one from UAV to UAV. Its own checks stand where the layout check does: `StateBefore` equals the tracked state, each command finds the state bit it needs, a write state is held alone. It also counts what D3D12 leaves to the application: a final `Release` of anything a running command list uses, an allocator reset in flight, a descriptor table set from a heap that is not bound or a range since freed, `ResizeBuffers` with a back-buffer reference outstanding, a copy footprint off the 512-byte placement or 256-byte pitch alignment.
+- The port's unit tests read the logs through `fake/gpu.zig` and run once per backend; tests of one API's calls stay beside that backend.
+
+### Order
+
+The split lands first and G2, G3 and G4 build on it. Written before it, each would add a second Vulkan encoding to files that mix validation with Vulkan calls, and the split would then move both. After it, each is one file inside `src/port/vulkan/` behind an interface the D3D12 backend also implements, tested by the kernel and logs both share. G1 and G5 do not wait.
+
+## Shaders: an own DXIL emitter
+
+`src/port/wgsl/dxil/`, beside `spirv/`, from the same verified IR. Shader model 6.0 is the floor; a module is marked higher only when a feature it `requires` needs it.
+
+- Rejected, HLSL text plus DXC at build time: DXC is an LLVM fork `zig build` cannot build, released as binaries for Windows and x86_64 Linux only, so every consumer's build would download one and arm64 and macOS hosts could not build a Windows target. It also adds a text emitter whose output a second compiler reinterprets.
+- Rejected, DXBC (shader model 5.1 tokens): the format is smaller and structured like the IR, but it stops at 5.1, so `shader_f16`, subgroups, 64-bit integers, mesh shaders and ray queries could never lower; its only description is a token header; and nothing validates it but the runtime.
+- Rejected, SPIR-V into D3D12: announced for shader model 7 only.
+- Mesa's `nir_to_dxil` is this design's precedent: a DXIL writer with no LLVM.
+- Signing is not an obstacle: the emitter computes the validator hash itself, so the container loads on every D3D12 runtime with no `dxil.dll`, no Agility SDK and no developer mode. The BYPASS sentinel is not used, since older runtimes refuse it.
+- Parts:
+  - `bitcode.zig`: the LLVM 3.7 bitstream (blocks, records, the type, constant, metadata and function blocks);
+  - `container.zig`: the DXBC container with `DXIL`, `ISG1`, `OSG1`, `PSV0`, `SFI0` and `HASH` parts, and the hash;
+  - `emit.zig`: one container per entry point. Structured control flow becomes basic blocks; locals become SSA values during the walk (Braun's construction, which structured code makes direct), and arrays stay `alloca`;
+  - `reader.zig`, `dis.zig`, goldens under `dxil/golden/`, as `spirv/` has.
+- Mapping:
+  - `@group` is the register space and `@binding` the register, per class: `b` uniform buffers, `t` sampled textures and read-only storage buffers, `u` storage buffers and storage textures, `s` samplers. No layout is needed at build time. Space 8 is wgz's own.
+  - Buffers are raw: the emitter computes byte offsets from the WGSL layout, so a `mat2x2` column stride is whatever WGSL says.
+  - IO: user locations are semantic `LOC` with the location as index; built-ins map to `SV_Position`, `SV_VertexID`, `SV_InstanceID`, `SV_IsFrontFace`, `SV_Depth`, `SV_Coverage`, `SV_SampleIndex` and the compute thread ids.
+  - `vertex_index` and `instance_index` include the first vertex and instance in WGSL and not in D3D. A vertex shader that reads either adds two root constants (`b0, space8`) the backend sets per draw; reflection says which shaders do.
+  - Clip space, depth range and framebuffer origin are WebGPU's already: no viewport flip.
+  - `discard` is D3D's `discard`, which keeps running as WGSL's does.
+  - Workgroup variables are zeroed by emitted code (D3D leaves them undefined). That is the lowering G5 needs without `shaderZeroInitializeWorkgroupMemory`, so it is one IR pass both use.
+  - The IR leaves indices into `uniform` and `storage` memory unclamped and relies on the driver. On D3D12 a view in a descriptor table has a size the hardware bounds reads by and a root descriptor has none, which is why "Binding model" uses no root descriptors. That the bound holds is unverified: if D5's test finds a device where it does not, the emitter clamps those indices too.
+- Reflection is format-independent and unchanged. `gpu.ShaderCode` gets one payload per format the build's backends need (`spirv`, `dxil`), and `wgz_build.shaderModule` emits each; G5's per-device variants use the same mechanism.
+- Validating, where spirv-val stands for SPIR-V:
+  - `dxil/check.zig`: the emitter's own invariants, in `zig build test` on any host;
+  - DXC's validator over every golden and every shader of wgz's set, in `zig build test` on x86_64 Linux: a pinned DXC release package as a lazy dev-only dependency, as the wgpu-native zips are for the oracle, reached through a C++ shim over `IDxcValidator` that the dev steps build as they build SPIRV-Tools' wrapper. Dependents never fetch it;
+  - on Windows, the driver's own compile at pipeline creation on WARP and the Arc, with the debug layer on;
+  - execution: the exec cases of `spirv-emitter.md` ("Execution testing") run on D3D12 on WARP, which is deterministic as lavapipe is, and on the Arc. There is no DXIL execution on Linux.
+
+## Binding model
+
+- One root signature (version 1.1, data volatile) per pipeline layout:
+  - per bind group, a descriptor table for its buffers and textures and a second for its samplers, each omitted when empty;
+  - immediates: 16 root constants at `b1, space8`;
+  - the two draw constants above.
+  At most 8 × 2 + 16 + 2 = 34 of the 64 words.
+- No root descriptors. A root CBV, SRV or UAV has no size and so no bounds, and `arrayLength` has nothing to read.
+- The device owns one shader-visible `CBV_SRV_UAV` heap and one sampler heap, bound once per command list; RTV and DSV descriptors live in CPU-only heaps. Ranges come from `alloc.zig`'s free list.
+- A bind group is immutable, so it is a fixed range written once at `createBindGroup` (`CreateConstantBufferView`, `CreateShaderResourceView`, `CreateUnorderedAccessView` straight into the heap) and `setBindGroup` is one `SetGraphicsRootDescriptorTable`. The range is freed when the group's last-use serial retires.
+- Buffer views carry the bound offset and size: a CBV rounded up to 256 bytes (uniform buffers are allocated to a multiple of 256), a raw `R32_TYPELESS` SRV or UAV in 4-byte elements, which is what `arrayLength` reads through `getDimensions`.
+- Dynamic offsets: a group with dynamic bindings gets, at `setBindGroup`, a transient range from a per-submission ring in the same heap: the group's static descriptors copied and the dynamic buffers' views written at their offsets. The ring is freed when the submission retires. Translation already runs at submit, in order and under the device lock.
+- Samplers: D3D12 allows 2048 descriptors in the shader-visible sampler heap. Sampler descriptions are deduplicated per device, and a group's sampler table is a range cached by its tuple of samplers, so groups that share samplers share a range. A full heap is an out-of-memory error at `createBindGroup`.
+- The heap size is fixed at device creation, at the tier's limit capped at one million descriptors; a full heap is an out-of-memory error.
+- Binding arrays (N8) are a range of N in the group's table; an unbound element is a null descriptor, which reads zero.
+
+## Device, adapters and surfaces
+
+- Bindings: translate-c of Zig's bundled mingw `d3d12.h`, `dxgi1_6.h` and `d3d12sdklayers.h`, C style, so calls go through `lpVtbl`. They are translated for a Windows target; the Linux unit run compiles the backend and its fake against the same module, where the layouts differ from Windows' and agree with each other. A layout test of a dozen structs runs on Windows.
+- Loading: `d3d12.dll` and `dxgi.dll` with `LoadLibraryW` on the first instance, never linked; a missing one makes D3D12 adapters absent. Every `HRESULT` call goes through `d3d.call`, which maps the result and holds the fault hook, keyed by the method name at comptime.
+- No Agility SDK: it is a redistributable `D3D12Core.dll` beside the exe plus exported symbols, a binary the consumer would ship. The in-box runtime is the target and capabilities are asked with `CheckFeatureSupport`.
+- Adapters: `IDXGIFactory6::EnumAdapterByGpuPreference` (high performance, or minimum power for `low_power`), then WARP (`DXGI_ADAPTER_FLAG_SOFTWARE`), which alone answers `force_fallback_adapter`. `adapterType` is CPU for WARP, integrated when `ARCHITECTURE1.UMA`, else discrete.
+- Accepted: a device at feature level 11_0 whose highest shader model is at least 6.0 and whose resource binding tier is at least 2. An adapter below that is refused, never reported with lower limits, as on Vulkan.
+- Limits start at the WebGPU defaults and rise to what D3D12 fixes; `minUniformBufferOffsetAlignment` is 256.
+- Features reported as the Vulkan backend does: when the device has it and its slice has landed. `timestamp_query` from the queue's timestamp frequency; `depth32float_stencil8` always; `float32_filterable`, `float32_blendable` and `bgra8unorm_storage` from format support.
+- Debug layer: `WGZ_D3D12_DEBUG=1` enables it and sends its messages to `std.log`. `test-windows` sets it, so an error or corruption message fails the test; it is installed on the gate machine, which the Khronos layer is not.
+- Copies between buffers and textures: D3D12 wants the footprint offset on 512 bytes and the pitch on 256. `writeTexture` stages rows itself, so only `copyBufferToTexture` and `copyTextureToBuffer` with an unaligned offset need the footprint re-based on an aligned offset with a source box, split in two when a row straddles; the fake checks the alignment.
+- Loss: `DXGI_ERROR_DEVICE_REMOVED`, `RESET` or `HUNG` from any call, or a fence that reads `UINT64_MAX`, loses the device through the core's `loseLocked`, with `GetDeviceRemovedReason` in the message. `DriverFault` maps: `allocate_memory` and `create_object` to `E_OUTOFMEMORY` from the creating call; `queue_submit` to the removed code from the `Signal` after `ExecuteCommandLists`, with nothing executed; `acquire` to a waitable that times out or a removed code; `present` to a `Present` that is made and then answers removed.
+
+### Surfaces
+
+- Sources: an HWND (`Surface.fromHwnd`, so `HostWindow` and `ChildWindow` are unchanged), and a composition surface with no window, `Surface.forComposition`, chained with a private `sType` as `WgzShaderReflection` is.
+- Swapchain: `CreateSwapChainForHwnd` or `CreateSwapChainForComposition` on the queue, `FLIP_DISCARD` (`FLIP_SEQUENTIAL` for composition), two buffers (three for mailbox), the frame-latency waitable with a maximum latency of 1, and the tearing flag when DXGI has `PRESENT_ALLOW_TEARING`.
+- Formats: flip swapchains hold BGRA8, RGBA8, RGBA16F and RGB10A2 only. The sRGB surface formats are those buffers with an sRGB render-target view. The colour space is sRGB for the 8- and 10-bit formats and scRGB for RGBA16F. HDR metadata is not in `gpu.Surface` and is not added here.
+- Present modes: fifo is `Present(1, 0)`, mailbox `Present(0, 0)`, immediate `Present(0, ALLOW_TEARING)`.
+- Acquire waits on the waitable for 100 ms, the Vulkan backend's bound, and answers `Timeout` after it, so `frame_loop` keeps its owed frame and its 500 ms stop. The texture wraps `GetBuffer(GetCurrentBackBufferIndex())`. A second acquire before present returns the same texture, as on Vulkan.
+- DXGI never says "out of date". Before acquiring, an HWND surface compares the client rect with the configured size: zero is `Outdated`, a difference `SuccessSuboptimal`. A composition surface has no window to ask and is resized only by `configure`.
+- Resize: one swapchain per surface for its life. `configure` expires the current texture, waits for the queue to idle, releases every back-buffer reference (their `Texture` objects become `destroyed`), then calls `ResizeBuffers`. The retired-swapchain handling stays inside the Vulkan backend.
+- Present: the back buffer goes to `PRESENT` through the tracker, a frame nothing drew into is cleared, then `Present`. `DXGI_STATUS_OCCLUDED` is success.
+- Composition: the swapchain is created by the first `configure`, on whatever thread calls it. `Surface.compositionSwapChain()` returns the `IDXGISwapChain1*`, and the host attaches it on its UI thread (`ISwapChainPanelNative::SetSwapChain`, or `IDCompositionVisual::SetContent`). wgz calls neither, since `frame_loop` configures on the render thread and `SetSwapChain` refuses any thread but the panel's. `Surface.setCompositionScale` sets `IDXGISwapChain2::SetMatrixTransform` for the panel's DPI scale. A composition surface is D3D12 only: `requestAdapter` with it as `compatible_surface` returns no Vulkan adapter.
+
+## Testing
+
+- Fake: `fake_d3d12.zig` under `port-unit` on every host, so the D3D12 backend's lines are in the kcov report from Linux. Each slice lands with the fake tests that cover its lines; the coverage baseline does not drop, and Windows-only code is the loader behind the same getter seam `vk.zig` has.
+- `test-windows` runs the test exe once per leg, chosen by runner flags:
+  - port, Vulkan, Arc (today's);
+  - port, D3D12, Arc;
+  - port, D3D12, WARP;
+  - wgpu-native, D3D12 (`-Dgpu-impl=wgpu_native`, the oracle).
+  Each D3D12 leg has its own skip list, empty when D8 is done.
+- Acid: the port on D3D12 renders every scene on WARP and on the Arc against the existing references, under the tolerances wgpu-native on D3D12 passes today. D8 records the measured difference per tile beside the first milestone's table. A tile outside tolerance is investigated, not re-toleranced.
+- Differential: one exe holds both backends, so a `test-windows` leg renders every acid scene and runs every exec case on the Arc through Vulkan and through D3D12 and compares the two directly, at each tile's tolerance and with the exec table's listed NaN lines as the only allowed differences.
+- The presence table of `native-features.md` gains WARP and the Arc on D3D12.
+
+## Native features on D3D12
+
+A feature is reported when the device has it and its slice has landed. Until D7 lands D3D12 reports none.
+
+| Feature | D3D12 |
+|---|---|
+| compute-pass `timestamp_writes` | `EndQuery(TIMESTAMP)` before the first and after the last dispatch, `ResolveQueryData` |
+| `timestamp_query_inside_passes` | `EndQuery(TIMESTAMP)` between draws; D3D12 queries need no reset |
+| `texture_formats_tier1`, `tier2` | reported when every format of the tier has typed UAV store, and load for read-write (`FORMAT_SUPPORT2`, `TypedUAVLoadAdditionalFormats`) |
+| `immediates` | the 16 root constants; `SetGraphicsRoot32BitConstants`, `SetComputeRoot32BitConstants` |
+| indirect draws and dispatch | `ExecuteIndirect` with a draw, indexed-draw or dispatch signature, on the caller's buffer |
+| `indirect_first_instance` | reported. For a vertex shader that reads `vertex_index` or `instance_index`, a compute pre-pass copies the arguments into a buffer whose records lead with the two draw constants, and the signature loads them |
+| `multi_draw_indirect`, `_count` | `ExecuteIndirect` with `MaxCommandCount` and a count buffer; both reported |
+| `binding_arrays` | a descriptor range of N; `createHandle` with the non-uniform flag; null descriptors where unbound |
+| pipeline cache | `ID3D12PipelineLibrary`, serialised to the consumer's bytes; a device without it ignores the bytes |
+| occlusion queries | `BINARY_OCCLUSION` |
+| `depth_clip_control` | `DepthClipEnable = FALSE`; always |
+| `clip_distances` | `SV_ClipDistance`; always |
+| `dual_source_blending` | `SRC1` factors, the second source being the shader's `SV_Target1`; always |
+| `shader_f16` | shader model 6.2 and `Native16BitShaderOpsSupported` |
+| `subgroups` | wave intrinsics, when `WaveOps` |
+| `shader_int64`, 64-bit atomics | `Int64ShaderOps`; atomics need shader model 6.6 |
+| mesh shaders | shader model 6.5 and `MeshShaderTier`; with N15's design |
+| ray queries | shader model 6.5 and `RaytracingTier` 1.1; with N16's design |
+
+## Selection
+
+- `-Dgpu-impl=port` is unchanged. `-Dgpu-backends=` (port builds) names the backends compiled in: `vulkan` on Linux and Android; on Windows `vulkan` until D8, then `vulkan,d3d12`. `d3d12` for a non-Windows target is a configure error.
+- `gpu.backends` is the comptime set. `-Dshader-format=auto` gives a port build the payloads of its backends.
+- `backend_type`:
+  - `.vulkan` or `.d3d12` asks for that backend only, and is `Unavailable` when it is not compiled in or has no accepted adapter;
+  - `.default` chooses per machine. On Windows: Vulkan when an accepted device exists (1.3; Windows has no CPU Vulkan device), else D3D12 on hardware, else WARP. Elsewhere Vulkan, as now. `force_fallback_adapter` is lavapipe on Linux and WARP on Windows, which ends the one test that Windows had no software adapter for.
+- The choice is per machine because the machines D3D12 is for (no Vulkan 1.3 driver, a session without a GPU) are known only at run time. Vulkan goes first where both work: it is the backend the Arc has passed in full, and one backend on every OS keeps the native tier's lowerings and the goldens in step.
+- `gpu.default_backend` is `.default` on the port, and stays `.d3d12` on Windows for wgpu-native.
+- guitar-tutor and A2 ask for `gpu.default_backend` in the app, as "Becoming the default" already says; their `.d3d12` requests work again but pin the backend. A test that compares goldens pins the family it compares (`.vulkan` or `.d3d12`), so A2 keeps its `d3d12` set for the port's D3D12 beside the Vulkan-on-Windows set.
+
+## Slices
+
+Each is done under the gate of `vulkan-backend.md` ("Slices"), tests first.
+
+1. **S1, neutral state tracker.** `state.zig` without Vulkan, `Change`, `parts`; `vulkan/sync.zig`. Tests: the tracker's cases in usage terms; a mixed scope reports its parts; the fake's barrier log over the whole unit suite equals a recording made before the change; the `check-style` import rule, for `state.zig`.
+2. **S2, formats and allocator.** `Spec` without `VkFormat`, `caps`, `vulkan/format.zig`; `alloc.zig` on `hal.Error` and categories. Tests: the format tests against `caps`; every reported feature and limit on lavapipe and the Arc unchanged; the allocator's suite with three categories.
+3. **S3, the interface: device, queue, memory, resources.** `hal.zig`; the Vulkan halves of `instance`, `adapter`, `device`, `queue`, `buffer`, `texture`, `sampler`, `query`, `shader` move to `src/port/vulkan/`; `failDriver`. Depends on S1, S2. Tests: suite counts unchanged on lavapipe and the Arc; the import rule for the moved files; the ReleaseSmall demo within 1% of 798,208 B.
+4. **S4, the interface: bindings, pipelines, commands, surfaces.** `layout`, `bind_group`, `pipeline`, `render_pipeline`, `surface`; `translate.zig` calls `hal` commands with `PassDesc`. Depends on S3. Tests: as S3, plus the fake's pass, draw and dispatch logs equal to a recording; the import rule for all of `src/port`.
+5. **S5, the fake's shared parts.** `fake/gpu.zig`, `fake/hazard.zig`; unit tests read logs through it. Depends on S4. Tests: the kernel's rules with a two-bit toy vocabulary and no Vulkan import; every existing hazard and violation test unchanged.
+6. **X1, DXIL container and bitcode.** `bitcode.zig`, `container.zig`, the hash, `reader.zig`, `dis.zig`, the DXC package and validator shim. Depends on nothing. Tests: the hash over checked-in DXC-built containers equals their digests; a hand-built empty compute shader passes the validator; the reader round-trips what the writer wrote; the package's contents recorded here.
+7. **X2, functions.** Types, constants, control flow, SSA construction, operators and built-ins, entry-point signatures, the workgroup-zeroing IR pass. Depends on X1. Tests: every lowering case validates and has a golden; `check.zig`.
+8. **X3, resources.** Buffers, textures, samplers, `arrayLength`, resource metadata and `PSV0`. Depends on X2. Tests: every shader of wgz's set validates; goldens; register and space of each binding read back.
+9. **X4, build step.** `ShaderCode.dxil`, `shaderModule` per backend, `-Dgpu-backends`. Depends on X3. Tests: `tests/shader_consumer` built for Vulkan only, D3D12 only and both, asserting the payloads each gets.
+10. **D1, device.** Bindings, loader, `d3d.call`, `fake_d3d12` skeleton, adapters, device, queue, fence, loss and faults. Depends on S3. Tests: the driver and fault suites on the fake; on WARP and the Arc `requestAdapter(.d3d12)` and a device; the measured capabilities recorded here; the layout test.
+11. **D2, clear screen.** Swapchain on an HWND, acquire, present, the RTV heap, `d3d12/sync.zig`, a pass that only clears. Depends on D1, S4, S5. Tests: the surface suite on the fake, with resize under an outstanding reference; `demo-win32` clears and resizes on the Arc and on WARP with the debug layer silent.
+12. **D3, buffers.** Heaps through `alloc.zig`, mapping, `writeBuffer`, buffer copies, zero-init. Depends on D1. Tests: the buffer and copy suites on the fake and both real legs.
+13. **D4, textures.** Textures, views, `writeTexture`, the four copies with the footprint re-basing, depth and stencil planes, `clearTexture`. Depends on D3, D2. Tests: the texture, copy and texture-fault suites; the copy acid tiles on WARP and the Arc.
+14. **D5, binding model.** Descriptor heaps, root signatures, bind groups, samplers, dynamic offsets. Depends on D4. Tests: the layout and bind-group suites; the fake's descriptor violations; out-of-bounds reads through a CBV and a storage view return zero on WARP and the Arc.
+15. **D6, compute.** Compute pipelines and dispatch. Depends on D5, X4. Tests: the compute suite; the exec cases on WARP and the Arc.
+16. **D7, render.** Render pipelines, passes, draws, MSAA resolve, depth-stencil, timestamps and query resolve. Depends on D6. Tests: the pass, render, depth, sampling and query suites; the fake's pass log equal to Vulkan's for every pass test.
+17. **D8, whole suite.** Empty skip lists on both D3D12 legs, acid on both with the table, the differential leg, `.default` per machine, the Windows default set, the size of the two-backend demo recorded in `zig-webgpu-port.md`. Depends on D7.
+18. **D9, composition surface.** `forComposition`, `compositionSwapChain`, `setCompositionScale`. Depends on D2. Tests: on the fake; a present to an unattached composition swapchain on the Arc; a Vulkan adapter refused for it.
+19. **D10, native features.** The lowerings above for every N slice that landed before D7; later N slices carry their own. Depends on D8.
+
+## Owner question
+
+Whether a default Windows build carries both backends. The deciding variable is whether a consumer's default binary must start on a machine with no Vulkan 1.3 driver, against the size D8 measures for the second backend and the second shader payload. This design says yes, from D8 on; `-Dgpu-backends=vulkan` keeps today's binary.

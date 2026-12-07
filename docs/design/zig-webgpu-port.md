@@ -36,28 +36,30 @@ Borrowed from eeepc's render-lowering model ("fixed code, only data varies", the
 
 ## Backends
 
-Vulkan: SPIR-V is a documented binary format a Zig emitter can produce directly, and Vulkan runs on lavapipe inside `zig build test` and on real GPUs on Windows, Linux and Android. Backends are selected at comptime per target and the rest is compiled out; wgpu-native ships all of them in every binary.
+Backends are selected at comptime per target and the rest is compiled out; wgpu-native ships all of them in every binary.
 
-Metal (01M6SABMM) is held until the owner has a Mac.
+- Vulkan is the first backend, on Windows, Linux and Android: SPIR-V is a documented binary format a Zig emitter can produce directly, and Vulkan runs on lavapipe inside `zig build test` and on real GPUs.
+- D3D12 is the second, on Windows (below).
+- Metal (01M6SABMM) is held until the owner has a Mac.
 
-### D3D12: not built (01M6SABMJ, ruled 2026-12-06)
+### D3D12: built (ruled 2026-12-06, reversing 01M6SABMJ's "not built")
 
-Windows runs the port on Vulkan only.
+Design and slices: `d3d12-backend.md`.
 
-- Vulkan on the measured Windows GPU is complete: the Arc 140T driver reports 1.4.356, all 484 tests pass, every acid tile is within its tolerance (off by at most 1, only where 1 is allowed), and the demo paces like wgpu-native on D3D12 (88 frames against 92 in 3 s, same adapter).
-- A D3D12 backend is a second backend the size of the Vulkan one, plus a second shader path. DXIL is LLVM 3.7 bitcode in a DXBC container with signature and pipeline-validation parts and a validator hash.
-  - DXC at build time: DXC takes HLSL, so it needs an HLSL text emitter too, and DXC is a prebuilt binary (an LLVM fork `zig build` cannot build from source), which gives up "no binary downloads, any Zig host".
-  - An own DXIL emitter: possible without LLVM (Mesa's `nir_to_dxil` does it), but larger than the SPIR-V emitter and with no validator on Linux to stand where spirv-val does.
-  - Either way every native-tier feature needs a second lowering and a second differential leg.
-- What it would buy is machines with D3D12 and no Vulkan 1.3 driver: WARP (VMs, sessions without a GPU) and GPUs whose last driver predates 1.3 (by vendor support lists, not measured here: Intel before Skylake, AMD before the RX 400 series, NVIDIA before Maxwell). `-Dgpu-impl=wgpu_native` already serves those on D3D12, at the web tier, and no consumer ships to one.
-- Reopen on a measurement: a consumer that must run where Vulkan 1.3 is missing and needs what wgpu-native cannot give there (the size, or a native-tier feature), or a present defect of Vulkan under Win32 (a child HWND in a composited host, resize, a hybrid-GPU laptop) that DXGI would fix. The shader path would then be the own DXIL emitter from the same IR.
+- What decided it: WARP for VMs, RDP sessions and CI without a GPU; Windows on ARM driver maturity; GPUs whose last driver predates Vulkan 1.3; DXGI flip-model presentation (HDR, VRR, MPO); XAML `SwapChainPanel`, which takes only a DXGI composition swapchain; Xbox.
+- The earlier ruling's two objections, answered:
+  - The shader path is an own DXIL emitter from the same IR, with no DXC in any consumer's build. The validator hash is a published, keyless algorithm the emitter computes, so nothing needs `dxil.dll`, and DXC's validator checks the output in wgz's own dev steps as spirv-val does for SPIR-V.
+  - `src/port` is first split into a backend-neutral core and backends, so D3D12 is a second encoding under one validation layer, not a second port. The Android Vulkan 1.1 path builds on the same split.
+- Vulkan stays first on Windows. A Windows build carries both backends once D3D12 passes the whole suite, and `backend_type = .default` chooses per machine: Vulkan when the machine has an accepted Vulkan 1.3 device, else D3D12 on hardware, else WARP. The measurements that made Vulkan sufficient on the Arc stand: driver 1.4.356, 484 of 484 tests, every acid tile within tolerance, demo pacing equal to wgpu-native on D3D12 (88 frames against 92 in 3 s).
+- Every native-tier feature has a D3D12 lowering or is reported absent there (`d3d12-backend.md`, "Native features on D3D12").
+- `-Dgpu-impl=wgpu_native` on D3D12 stays as the oracle for the D3D12 legs, as it is for Vulkan.
 
 ### OpenGL / GLES: not built (decided 2026-12-06)
 
 Hardware and driver facts here are from vendor and Mesa support lists, not measured.
 
 - Where GL exists and neither Vulkan 1.3 nor D3D12 does:
-  - Windows: nowhere. D3D12 is part of Windows 10 and later and WARP is always present, while a VM or RDP session without a GPU driver has only GL 1.1. wgpu-native on D3D12 covers every such machine.
+  - Windows: nowhere. D3D12 is part of Windows 10 and later and WARP is always present, while a VM or RDP session without a GPU driver has only GL 1.1. D3D12 covers every such machine.
   - Linux: GPUs older than their Vulkan driver (Intel before Ivy Bridge, old nouveau and radeon), VMs on virgl, Raspberry Pi 3 and earlier. lavapipe runs the port on all of them in software, and it is the device `zig build test` already uses.
   - Android: see "Android" below. GLES is not what is missing there.
 - GLES sits below WebGPU core, which every consumer uses:
