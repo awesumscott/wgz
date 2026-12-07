@@ -1,6 +1,7 @@
 //! Vulkan's half of recording (`docs/design/d3d12-backend.md`, "Core and backends"): the commands `translate.zig` records, in
 //! Vulkan 1.3 terms. Barriers are `synchronization2` (`vulkan/sync.zig` encodes each tracker change), a render pass is dynamic
-//! rendering, the viewport's y flips through a negative height, and the texture states the core passes are image layouts.
+//! rendering (on the Vulkan 1.1 path a cached render pass object, `vulkan/render_pass.zig`), the viewport's y flips through a
+//! negative height, and the texture states the core passes are image layouts.
 const std = @import("std");
 const c = @import("c");
 const vk = @import("../vk.zig");
@@ -16,6 +17,7 @@ const vk_format = @import("format.zig");
 const vk_texture = @import("texture.zig");
 const vk_buffer = @import("buffer.zig");
 const vk_pipeline = @import("pipeline.zig");
+const vk_render_pass = @import("render_pass.zig");
 
 const vc = vk.c;
 const Device = vk_device.Device;
@@ -195,8 +197,11 @@ fn toI32(v: f64) i32 {
     return @intFromFloat(v);
 }
 
-/// Begins the dynamic rendering of `pass`.
+/// Begins `pass`: dynamic rendering, or on the Vulkan 1.1 path a cached render pass and framebuffer (`vulkan/render_pass.zig`). A
+/// render pass or framebuffer that cannot be made leaves the pass out, its draws with it, and fails the submission
+/// (`Device.record_failure`).
 pub fn beginPass(dev: *Device, cmd: Commands, pass: *const hal.PassDesc) void {
+    if (dev.takes(.render_passes)) return beginRenderPass(dev, cmd, pass);
     var infos: [8]vc.VkRenderingAttachmentInfo = undefined;
     for (pass.colors, infos[0..pass.colors.len]) |att, *info| {
         info.* = .{
@@ -238,9 +243,37 @@ pub fn beginPass(dev: *Device, cmd: Commands, pass: *const hal.PassDesc) void {
     dev.fns.vkCmdBeginRendering.?(cmd, &rendering);
 }
 
-/// Ends the render pass (dynamic rendering resolves and stores by what `beginPass` was given).
+/// `beginPass` on the Vulkan 1.1 path.
+fn beginRenderPass(dev: *Device, cmd: Commands, pass: *const hal.PassDesc) void {
+    const key = vk_render_pass.keyOf(pass);
+    const fb_key = vk_render_pass.framebufferKeyOf(pass);
+    // After a failure the submission is lost anyway: no more objects are made for it.
+    const made = if (dev.record_failure) |e| e else dev.passes.begin(dev.gpa, &dev.fns, dev.handle, &key, &fb_key);
+    const render_pass, const framebuffer = made catch |e| {
+        dev.record_failure = e;
+        dev.pass_skipped = true;
+        return;
+    };
+    var clears: [vk_render_pass.max_attachments]vc.VkClearValue = undefined;
+    const info: vc.VkRenderPassBeginInfo = .{
+        .sType = vc.VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+        .renderPass = render_pass,
+        .framebuffer = framebuffer,
+        .renderArea = .{ .offset = .{ .x = 0, .y = 0 }, .extent = .{ .width = pass.width, .height = pass.height } },
+        .clearValueCount = vk_render_pass.clearValues(pass, &clears),
+        .pClearValues = &clears,
+    };
+    dev.fns.vkCmdBeginRenderPass.?(cmd, &info, vc.VK_SUBPASS_CONTENTS_INLINE);
+}
+
+/// Ends the render pass (dynamic rendering and a render pass object resolve and store by what `beginPass` was given).
 pub fn endPass(dev: *Device, cmd: Commands, _: *const hal.PassDesc) void {
-    dev.fns.vkCmdEndRendering.?(cmd);
+    if (!dev.takes(.render_passes)) return dev.fns.vkCmdEndRendering.?(cmd);
+    if (dev.pass_skipped) {
+        dev.pass_skipped = false;
+        return;
+    }
+    dev.fns.vkCmdEndRenderPass.?(cmd);
 }
 
 /// The viewport of a WebGPU one: y flips through a negative height (core since Vulkan 1.1), so clip space needs no flip in the
@@ -289,13 +322,15 @@ pub fn bindIndexBuffer(dev: *Device, cmd: Commands, buf: *const hal.Buffer, offs
     dev.fns.vkCmdBindIndexBuffer.?(cmd, buf.vulkan.buffer, offset, vk_pipeline.indexType(f));
 }
 
-/// Draws.
+/// Draws (nothing in a pass that could not begin).
 pub fn draw(dev: *Device, cmd: Commands, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32) void {
+    if (dev.pass_skipped) return;
     dev.fns.vkCmdDraw.?(cmd, vertex_count, instance_count, first_vertex, first_instance);
 }
 
-/// Draws indexed.
+/// Draws indexed (nothing in a pass that could not begin).
 pub fn drawIndexed(dev: *Device, cmd: Commands, index_count: u32, instance_count: u32, first_index: u32, base_vertex: i32, first_instance: u32) void {
+    if (dev.pass_skipped) return;
     dev.fns.vkCmdDrawIndexed.?(cmd, index_count, instance_count, first_index, base_vertex, first_instance);
 }
 

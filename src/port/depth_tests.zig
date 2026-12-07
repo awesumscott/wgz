@@ -506,7 +506,13 @@ test "a stencil8 attachment names the stencil aspect only, a depth-only one the 
     try rig.deinit();
 }
 
-test "a read-only aspect is loaded, never stored, and zero-filled first when nothing defined it" {
+/// The store op of a read-only aspect: `NONE`, or on the Vulkan 1.1 path, whose render passes have no `NONE`, `STORE` (which a
+/// read-only layout makes a no-op, and in a writable one stores what was loaded).
+fn readOnlyStore(rig: *const Rig) vc.VkAttachmentStoreOp {
+    return if (rig.device.hal.vulkan.takes(.render_passes)) vc.VK_ATTACHMENT_STORE_OP_STORE else vc.VK_ATTACHMENT_STORE_OP_NONE;
+}
+
+test "a read-only aspect is loaded, not written, and zero-filled first when nothing defined it" {
     var rig: Rig = undefined;
     try rig.init(.{});
     const tex = tt.simple(&rig, 4, 4, depth32, attachment);
@@ -520,7 +526,7 @@ test "a read-only aspect is loaded, never stored, and zero-filled first when not
     const rec = gpu.log.pass_log[0];
     try t.expectEqual(@as(vc.VkImageLayout, vc.VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL), rec.depth_layout);
     try t.expectEqual(@as(vc.VkAttachmentLoadOp, vc.VK_ATTACHMENT_LOAD_OP_LOAD), rec.depth_load);
-    try t.expectEqual(@as(vc.VkAttachmentStoreOp, vc.VK_ATTACHMENT_STORE_OP_NONE), rec.depth_store);
+    try t.expectEqual(readOnlyStore(&rig), rec.depth_store);
     try expectFloat(0, gpu.imageSubresource(0, 0, 0).?);
     try t.expectEqual(@as(vc.VkImageLayout, vc.VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL), fake.imageLayout(0));
 
@@ -550,7 +556,7 @@ test "one read-only aspect of a combined format keeps the writable layout and th
     const rec = gpu.log.pass_log[1];
     try t.expectEqual(@as(vc.VkImageLayout, vc.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL), rec.depth_layout);
     try t.expectEqual(@as(vc.VkImageLayout, vc.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL), rec.stencil_layout);
-    try t.expectEqual(@as(vc.VkAttachmentStoreOp, vc.VK_ATTACHMENT_STORE_OP_NONE), rec.depth_store);
+    try t.expectEqual(readOnlyStore(&rig), rec.depth_store);
     try t.expectEqual(@as(vc.VkAttachmentStoreOp, vc.VK_ATTACHMENT_STORE_OP_STORE), rec.stencil_store);
     try t.expectEqual(@as(u32, 0), gpu.log.violations);
     port.wgpuTextureViewRelease(v);

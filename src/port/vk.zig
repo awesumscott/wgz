@@ -299,8 +299,12 @@ pub const DeviceDispatch = Dispatch(&.{
     "vkCmdCopyImage",
     "vkCmdClearColorImage",
     "vkCmdClearDepthStencilImage",
-    "vkCmdBeginRendering",
-    "vkCmdEndRendering",
+    "vkCreateRenderPass",
+    "vkDestroyRenderPass",
+    "vkCreateFramebuffer",
+    "vkDestroyFramebuffer",
+    "vkCmdBeginRenderPass",
+    "vkCmdEndRenderPass",
     "vkCmdPipelineBarrier2",
     "vkQueueSubmit2",
     "vkQueueWaitIdle",
@@ -336,9 +340,11 @@ pub const DeviceDispatch = Dispatch(&.{
     "vkCmdWriteTimestamp2",
     "vkCmdCopyQueryPoolResults",
 }, &.{
-    // Vulkan 1.2's, which the timeline semaphore needs (a device on the 1.1 path does without).
+    // Vulkan 1.2's, which the timeline semaphore needs, and 1.3's dynamic rendering (a device on the 1.1 path does without both).
     "vkGetSemaphoreCounterValue",
     "vkWaitSemaphores",
+    "vkCmdBeginRendering",
+    "vkCmdEndRendering",
     // Present only when the device was created with `VK_KHR_swapchain`.
     "vkCreateSwapchainKHR",
     "vkDestroySwapchainKHR",

@@ -9,6 +9,7 @@ const format = @import("../format.zig");
 const render_pipeline = @import("../render_pipeline.zig");
 const vk_device = @import("device.zig");
 const vk_format = @import("format.zig");
+const vk_render_pass = @import("render_pass.zig");
 
 const vc = vk.c;
 const Device = vk_device.Device;
@@ -298,15 +299,20 @@ pub fn createRenderPipeline(dev: *Device, src: *const render_pipeline.Source) (h
         .pColorAttachmentFormats = color_formats.ptr,
     };
     var depth_info: vc.VkPipelineDepthStencilStateCreateInfo = undefined;
+    var depth_format: vc.VkFormat = 0;
     if (src.depth_stencil) |ds| {
         const r = src.depth_resolved.?;
         depth_info = depthStencilInfo(ds, r.spec);
-        if (r.spec.aspects.depth) rendering.depthAttachmentFormat = vk_format.vkFormat(r);
-        if (r.spec.aspects.stencil) rendering.stencilAttachmentFormat = vk_format.vkFormat(r);
+        depth_format = vk_format.vkFormat(r);
+        if (r.spec.aspects.depth) rendering.depthAttachmentFormat = depth_format;
+        if (r.spec.aspects.stencil) rendering.stencilAttachmentFormat = depth_format;
     }
+    // The 1.1 path makes the pipeline against a render pass compatible with every pass it can draw in.
+    const pass: vc.VkRenderPass = if (dev.takes(.render_passes)) try dev.passes.renderPass(dev.gpa, &dev.fns, dev.handle, &vk_render_pass.compatibleKey(color_formats, depth_format, src.samples)) else null;
     const info: vc.VkGraphicsPipelineCreateInfo = .{
         .sType = vc.VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
-        .pNext = &rendering,
+        .pNext = if (pass == null) &rendering else null,
+        .renderPass = pass,
         .stageCount = stage_count,
         .pStages = &shader_stages,
         .pVertexInputState = &vertex_input,

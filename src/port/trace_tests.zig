@@ -201,6 +201,8 @@ test "the first line that differs between two traces is found" {
 }
 
 test "the fake's pass, draw, dispatch and barrier trace of the sweep scenarios equals the recording" {
+    dt.usePath(false);
+    defer dt.usePath(null);
     var got: std.ArrayList(u8) = .empty;
     defer got.deinit(std.heap.page_allocator);
     try traceAll(&got);
@@ -212,6 +214,29 @@ test "the fake's pass, draw, dispatch and barrier trace of the sweep scenarios e
     }
     if (firstDifference(recording, got.items)) |n| {
         std.debug.print("the trace differs from testdata/fake_trace.txt at line {d}:\n  recorded: {s}\n  now:      {s}\n", .{ n, lineAt(recording, n), lineAt(got.items, n) });
+        return error.TestUnexpectedResult;
+    }
+}
+
+/// `trace` as the Vulkan 1.1 path records it: a read-only aspect is stored, since its render passes have no `NONE`.
+fn asVulkan11(trace: []const u8) ![]u8 {
+    return std.mem.replaceOwned(u8, std.heap.page_allocator, trace, "store=1000301000", "store=0");
+}
+
+test "on the Vulkan 1.1 path's render pass objects the trace is the recording, with each read-only aspect stored" {
+    dt.usePath(true);
+    defer dt.usePath(null);
+    var got: std.ArrayList(u8) = .empty;
+    defer got.deinit(std.heap.page_allocator);
+    try traceAll(&got);
+    // The last scenario ran on render pass objects, never dynamic rendering.
+    try std.testing.expect(fake.seen.render_pass_begins != 0);
+    try std.testing.expectEqual(@as(u32, 0), fake.seen.rendering_begins);
+    const want = try asVulkan11(recording);
+    defer std.heap.page_allocator.free(want);
+    try std.testing.expect(!std.mem.eql(u8, want, recording)); // the recording has read-only aspects
+    if (firstDifference(want, got.items)) |n| {
+        std.debug.print("the 1.1 path's trace differs from testdata/fake_trace.txt at line {d}:\n  recorded: {s}\n  now:      {s}\n", .{ n, lineAt(want, n), lineAt(got.items, n) });
         return error.TestUnexpectedResult;
     }
 }
