@@ -459,7 +459,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M978VH4` DXIL X4: build step and ShaderCode.dxil, -Dgpu-backends
+- [s] `01M978VH4` DXIL X4: build step and ShaderCode.dxil, -Dgpu-backends
 
   <details><summary>ShaderCode.dxil, shaderModule per backend (one payload per format and…</summary>
 
@@ -470,6 +470,8 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
   Design: docs/design/d3d12-backend.md.
 
   Owner ruling 2026-12-06: -Dgpu-backends accepts vulkan, d3d12 or vulkan,d3d12 on Windows. Accepts also: each of the three builds on Windows, and a build with one backend contains no code or shader payload for the other (checked by symbol or payload absence).
+
+  Landed d018dd5. Deviation: a D3D12-only build cannot compile until D3D12 makes every object (Zig 0.17.1 segfaults on .? of an optional of a valueless union); build.zig d3d12_alone_builds=false with a hal test forcing the flip. The single-backend no-code check runs for vulkan only until then.
 
   </details>
 
@@ -484,6 +486,8 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
   Design: docs/design/d3d12-backend.md.
 
   Landed 742e529. Built behind an internal switch (PortImports.d3d12_c, port-unit/coverage/port-unit-windows only) until X4's -Dgpu-backends. Arc 140T: FL 12_2, SM>=6.7, binding tier 3; WARP: FL 12_1, SM>=6.7. Follow-up: GetDeviceRemovedReason in loss messages needs a hal hook; debug-layer bytecode check question moved to B6.
+
+  The internal switch PortImports.d3d12_c is gone: X4 replaced it with -Dgpu-backends.
 
   </details>
 
@@ -573,6 +577,8 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   Owner ruling 2026-12-06: the default Windows set becomes vulkan,d3d12 here; -Dgpu-backends=vulkan or =d3d12 still builds a single-backend binary, and backend_type pins one at run time. Record the size of all three builds.
 
+  From X4: set build.zig d3d12_alone_builds = true once D3D12 makes every object (the hal test forces it); the d3d12 consumer leg then runs its full test, including the binary contains-no-Vulkan check.
+
   </details>
 
 - [ ] `01M978VHD` D3D12 B9: composition surface (XAML SwapChainPanel)
@@ -607,7 +613,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M987KX8` Coverage: reach the N3/N4 paths on Linux through the fake driver
+- [s] `01M987KX8` Coverage: reach the N3/N4 paths on Linux through the fake driver
 
   <details><summary>Coverage at c4671ae: 99.77% (29187/29254) against the 100% baseline.…</summary>
 
