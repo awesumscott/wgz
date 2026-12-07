@@ -634,3 +634,8 @@
 {"op":"add","id":"01M97XXRP929PXEVTKG93Y8A1Q","title":"Flaky Linux test: xvfb 'a process that dies without stopping its server leaves none behind'","body":"Failed twice under parallel-lane load (lane B5 during S2, main after the T1/W1 merge at b9f1f1d), passed on rerun each time. Find the timing assumption (server teardown after the holder dies under -terminate) and make it deterministic; never skip it.","tags":[],"short":"01M97XXRP","ts":1796636336841}
 {"op":"setPriority","id":"01M97XXRP929PXEVTKG93Y8A1Q","priority":55,"ts":1796636336841}
 {"op":"in","task":"01M97XXRP929PXEVTKG93Y8A1Q","arc":"01M646JE8H092E8H0CR0B06EG0","seq":0,"ts":1796636336841}
+{"op":"setState","id":"01M978VGZG11SHK0JJ5SC63QY9","state":"leased","holder":"laneB","ts":1796637357415}
+{"op":"setState","id":"01M978VH0HPDVXWF4GTE4XP3NA","state":"leased","holder":"laneB","ts":1796637357415}
+{"op":"setState","id":"01M978VGZG11SHK0JJ5SC63QY9","state":"submitted","ts":1796637357441}
+{"op":"setState","id":"01M978VH0HPDVXWF4GTE4XP3NA","state":"submitted","ts":1796637357441}
+{"op":"appendBody","id":"01M978VGZG11SHK0JJ5SC63QY9","text":"Landed 11f6511. Size criterion re-baselined: 798,208 B predated N1-N4 and the IME work; the pre-split tree (05bd4b5) builds 809,472 B; S3 813,056 B (+0.44%), S4 810,496 B (+0.13%). Measure against the pre-split figure.","ts":1796637357461}

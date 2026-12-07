@@ -447,7 +447,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M978VGZ` Port split S3: hal interface for device, queue, memory and resources
+- [s] `01M978VGZ` Port split S3: hal interface for device, queue, memory and resources
 
   <details><summary>hal.zig (union over compiled backends, inline else, no vtable). Vulkan…</summary>
 
@@ -457,9 +457,11 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   Design: docs/design/d3d12-backend.md.
 
+  Landed 11f6511. Size criterion re-baselined: 798,208 B predated N1-N4 and the IME work; the pre-split tree (05bd4b5) builds 809,472 B; S3 813,056 B (+0.44%), S4 810,496 B (+0.13%). Measure against the pre-split figure.
+
   </details>
 
-- [ ] `01M978VH0` Port split S4: hal interface for bindings, pipelines, commands and surfaces
+- [s] `01M978VH0` Port split S4: hal interface for bindings, pipelines, commands and surfaces
 
   <details><summary>layout, bind_group, pipeline, render_pipeline, surface split;…</summary>
 
