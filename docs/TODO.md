@@ -493,7 +493,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M978VHA` D3D12 B6: compute
+- [s] `01M978VHA` D3D12 B6: compute
 
   <details><summary>Compute pipelines and dispatch.</summary>
 
@@ -502,6 +502,8 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
   Accepts: the compute suite; the exec cases on WARP and the Arc.
 
   Design: docs/design/d3d12-backend.md.
+
+  Landed 92ff283. Debug-layer question answered by measurement: the runtime checks only the container digest (a flipped bit is E_INVALIDARG); BYPASS makes the debug layer run its own 1.9 validator and only report; a correctly hashed container with broken bitcode kills the process (WARP exit 9, Arc igc access violation). So dxil-val (DXC's validator in zig build test) is the only bytecode check; never use BYPASS. Exec: all 334 run lines agree on the Arc and WARP. Follow-ups: B7 the D3D12 buffer scope caps at 64 uses with no overflow path; exec-d3d12 dev step goes away at B8; front end lacks workgroupBarrier().
 
   </details>
 
