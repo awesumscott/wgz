@@ -49,6 +49,14 @@ Standing category: build-side scripts, checks and dev steps that serve wgz's own
 
   </details>
 
+- [ ] `01M97XXRP` Flaky Linux test: xvfb 'a process that dies without stopping its server leaves none behind'
+
+  <details><summary>Failed twice under parallel-lane load (lane B5 during S2, main after…</summary>
+
+  Failed twice under parallel-lane load (lane B5 during S2, main after the T1/W1 merge at b9f1f1d), passed on rerun each time. Find the timing assumption (server teardown after the holder dies under -terminate) and make it deterministic; never skip it.
+
+  </details>
+
 
 ## A2 support  (01M647Q7Y)
 

@@ -631,3 +631,6 @@
 {"op":"setState","id":"01M976DDW1VWNEWQZKD52S6KXQ","state":"submitted","ts":1796636222202}
 {"op":"setState","id":"01M976KP21NXYXBZ90A59DNH9T","state":"submitted","ts":1796636222202}
 {"op":"appendBody","id":"01M976DDW1VWNEWQZKD52S6KXQ","text":"Landed 70670da. a2-api35 emulator (API 35, gfxstream over the Arc, Vulkan 1.3.0): wgpu-native x86_64 380 pass/13 skip, arm64 exe 380/13, -Dgpu-impl=port 385/8, 0 failures. No phone attached. Also fixed: port Android link lacked libandroid.so (ELF import check tools/elf_imports.zig + tests/android_lib).","ts":1796636222220}
+{"op":"add","id":"01M97XXRP929PXEVTKG93Y8A1Q","title":"Flaky Linux test: xvfb 'a process that dies without stopping its server leaves none behind'","body":"Failed twice under parallel-lane load (lane B5 during S2, main after the T1/W1 merge at b9f1f1d), passed on rerun each time. Find the timing assumption (server teardown after the holder dies under -terminate) and make it deterministic; never skip it.","tags":[],"short":"01M97XXRP","ts":1796636336841}
+{"op":"setPriority","id":"01M97XXRP929PXEVTKG93Y8A1Q","priority":55,"ts":1796636336841}
+{"op":"in","task":"01M97XXRP929PXEVTKG93Y8A1Q","arc":"01M646JE8H092E8H0CR0B06EG0","seq":0,"ts":1796636336841}
