@@ -7,30 +7,7 @@
 
 ## guitar-tutor support  (01M51PQWH)
 
-- [s] <a id="01M976DDR85P4TKHW7T73ZS8FP"></a>`01M976DDR` guitar-tutor: build-time shader set, gpu.default_backend, forward gpu-impl (port default D4)
-
-  <details><summary>In the guitar-tutor repo. Blocks the port default: engine/src/renderer.z…</summary>
-
-  In the guitar-tutor repo. Blocks the port default: engine/src/renderer.zig:186 and render.zig:251 pass .code = .{ .wgsl = … } (compile error in a spirv build); host_win32.zig:97 requests .d3d12 (port answers Unavailable); engine/build.zig does not forward gpu-impl. Add engine/src/shaders.zig and one wgz_build.shaderModule per wgz module (host, Windows, ReleaseFast, wasm).
-
-  Accepts: test, test-windows, render, demo-win32 -- --shot and web pass with -Dgpu-impl=wgpu_native and with -Dgpu-impl=port; render output on lavapipe compared between the two, any difference investigated.
-
-  gpu.default_backend is still the right request. After D3D12 B8 it means per-machine choice on Windows, and .d3d12 works again as a pin. A2 keeps its d3d12 golden set for the port's D3D12 beside a Vulkan-on-Windows set; golden tests pin the family.
-
-  Landed in guitar-tutor 7c3d3ea (local, not pushed; guitar-tutor's 01M8ZP2JQ marked done there). test 281/281, test-windows 1/1, demo shot, web 17/17 Playwright on both gpu-impls; 60 render PNGs bitwise identical port vs wgpu-native on lavapipe; render exe 9.9 MB on the port vs 18.5 MB.
-
-  </details>
-
-- [s] <a id="01M976DDNEBY7GMR5AG417NXPD"></a>`01M976DDN` Port default D1: package is self-contained for a port build
-
-  <details><summary>shaderModule in spirv format compiles tools/wgsl_compile.zig, which…</summary>
-
-  shaderModule in spirv format compiles tools/wgsl_compile.zig, which build.zig.zon .paths and A2's sync-vendored.sh list do not carry; web/ and tools/check_imports.zig are also missing. Move tools/wgsl_compile.zig to src/build/; add web and tools/check_imports.zig to .paths. Design: zig-webgpu-port.md, Becoming the default.
-
-  Accepts: a test copies only .paths to a temp dir and builds tests/shader_consumer against it with -Dgpu-impl=port; it fails before the move and passes after. A2's sync-vendored.sh wgz --check still describes a buildable package.
-
-  </details>
-
+*(no open members under this arc)*
 
 ## Repo tooling  (01M646JE8)
 
@@ -57,62 +34,21 @@ Standing category: build-side scripts, checks and dev steps that serve wgz's own
 
   </details>
 
+- [ ] `01M987KX8V` Flaky under kcov: ime 'when every daemon hangs, setup as a whole still ends within the one budget' (150 ms slack)
+
+  <details><summary>Failed once in the coverage leg at c4671ae under parallel-lane load…</summary>
+
+  Failed once in the coverage leg at c4671ae under parallel-lane load (ime_tests.zig:935, expects elapsed &lt; timeout_ms + 150); passed in the rerun. Under kcov the slack is too tight. Make the assertion measure the budget logic deterministically (e.g. an injected clock) rather than wall time; never skip it.
+
+  </details>
+
 
 ## A2 support  (01M647Q7Y)
 
 Work A2 (map renderer: mapper, a2map) needs from wgz.
 
 
-- [s] `01M976DDT` A2: sync to the port default (port default D6)
-
-  <details><summary>In A2. It vendors 74c472e (330 commits back, before gpu.ShaderCode).…</summary>
-
-  In A2. It vendors 74c472e (330 commits back, before gpu.ShaderCode). Migrate mapper's 17 createShaderModule(.{ .wgsl = … }) sites to the shader set (spirv-emitter.md, Consumer migrations); a2map/src/host_win32.zig:102 to gpu.default_backend; mapper and a2map forward gpu-impl and shader-format; name and render a golden family for Vulkan on Windows; compare the lavapipe goldens without re-rendering; update ARCHITECTURE.md and a2map/README.md.
-
-  Accepts: mapper and a2map test, test-windows, dll, so, web, android pass; the desktop screenshot run shows the map under Uno; a2map.dll size recorded.
-
-  gpu.default_backend is still the right request. After D3D12 B8 it means per-machine choice on Windows, and .d3d12 works again as a pin. A2 keeps its d3d12 golden set for the port's D3D12 beside a Vulkan-on-Windows set; golden tests pin the family.
-
-  N3 changed beginComputePass to take a ComputePassDescriptor: mapper/src/analysis/viewshed_gpu.zig (beginComputePass("viewshed")) and proj/proj_gpu_tests.zig ((null)) need .{ .label = "viewshed" } / .{} at the sync; A2 can then drop its per-slot pass split by using GpuTimer.scope.
-
-  Landed in A2 (local, not pushed): 8a43ffb (Zig pin 0.17.1) and b6143d8 (sync to wgz 193dab1 + D6). All legs pass except mapper test-windows on the port: one black pixel from a tile-seam crack (shared corners rounded per tile; wgpu-native on Vulkan shows it too, so not the port), filed as A2 01M97HG2H. a2map.dll ReleaseSafe 3,002,368 B on the port vs 13,786,112 B on wgpu-native. vulkan-windows golden family added; d3d12 kept. The design said 17 .wgsl sites; there were 13. Windows-side .NET build blocked by NETSDK1147 (SDK 10.0.201 pin lacks the android workload after a VS update); desktop screenshot taken via a WSL-built net10.0-desktop.
-
-  </details>
-
-- [s] [`01M976DDN`](#01M976DDNEBY7GMR5AG417NXPD) Port default D1: package is self-contained for a port build
-- [s] <a id="01M976DDP7VJKQD0PRM6ZZ0DK8"></a>`01M976DDP` Port default D2: wasm takes webgpu.h from webgpu_headers; gpu.Impl gains browser
-
-  <details><summary>Accepts: zig build wasm, web-demo, web-coverage, check-enums pass with…</summary>
-
-  Accepts: zig build wasm, web-demo, web-coverage, check-enums pass with the wgpu-native Linux zip absent from a fresh zig-pkg; wgz_enums.js unchanged; a wasm test asserts gpu.impl == .browser; every impl != .port and impl == .wgpu_native site is reviewed.
-
-  Landed with a deviation: 'pass with the Linux zip absent from a fresh zig-pkg' cannot hold for wgz's own steps (every zig build configures every step, and the wgpu-native oracle legs need the zip). What holds: wasm, web-demo, web-coverage and check-enums read nothing from the zip, and a dependent's wasm build fetches no wgpu-native package (checked in the package copy with an empty global cache). Also fixed web-demo, broken on main since 42049ce (close_request unhandled).
-
-  </details>
-
-- [s] <a id="01M976DDQ07Z0JMXX9WR1VQTYP"></a>`01M976DDQ` Port default D3: dev steps ready for a port default (default unchanged)
-
-  <details><summary>gpuImplOption returns ?GpuImpl, resolved per target in createWgz;…</summary>
-
-  gpuImplOption returns ?GpuImpl, resolved per target in createWgz; acid-baseline builds its own wgpu-native module; test gains a native-test leg; port-test names the main run.
-
-  Accepts: zig build test and zig build test -Dgpu-impl=port both run both suites; acid-baseline -Dgpu-impl=port still writes wgpu-native references; tools/coverage.sh --check passes with the baseline unchanged.
-
-  </details>
-
-- [s] [`01M976DDR`](#01M976DDR85P4TKHW7T73ZS8FP) guitar-tutor: build-time shader set, gpu.default_backend, forward gpu-impl (port default D4)
-- [s] <a id="01M976DDSCT9GVRNKEV2BBQNCH"></a>`01M976DDS` Port default D5: flip the default (port on Windows and Linux, wgpu_native on Android)
-
-  <details><summary>Update README, CLAUDE.md, build.zig header and help, gpu.zig comments.…</summary>
-
-  Update README, CLAUDE.md, build.zig header and help, gpu.zig comments. wgpu-native becomes opt-in: the gate's oracle (acid references, naga tool, spirv-native-test, coverage legs, D3D12 test-windows) and the build for machines the port does not serve.
-
-  Accepts: bare zig build test runs the port suite as its main run; bare test-windows runs on Vulkan on the Arc and -Dgpu-impl=wgpu_native still passes on D3D12; a dependent with no options gets no wgpu-native package for Linux or Windows targets (tests/shader_consumer with an empty package cache); an Android target still links wgpu-native; coverage check passes.
-
-  The test-windows D3D12 leg stays -Dgpu-impl=wgpu_native until D3D12 B2; the port D3D12 legs arrive with B1 to B8. Stale text to fix with this task: zig-webgpu-port.md line 5 ('Vulkan stays the only backend off Apple'), 'Becoming the default' (port answers .d3d12 Unavailable), README and vulkan-backend.md ('the port's only backend').
-
-  </details>
-
+*(no open members under this arc)*
 
 ## Zig WebGPU port  (01M6SAA71)
 
@@ -123,10 +59,6 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 </details>
 
 
-- [s] [`01M976DDN`](#01M976DDNEBY7GMR5AG417NXPD) Port default D1: package is self-contained for a port build
-- [s] [`01M976DDP`](#01M976DDP7VJKQD0PRM6ZZ0DK8) Port default D2: wasm takes webgpu.h from webgpu_headers; gpu.Impl gains browser
-- [s] [`01M976DDQ`](#01M976DDQ07Z0JMXX9WR1VQTYP) Port default D3: dev steps ready for a port default (default unchanged)
-- [s] [`01M976DDS`](#01M976DDSCT9GVRNKEV2BBQNCH) Port default D5: flip the default (port on Windows and Linux, wgpu_native on Android)
 - [s] <a id="01M976DDW1VWNEWQZKD52S6KXQ"></a>`01M976DDW` Android T1: test-android runs the headless suite on an emulator or device over adb
 
   <details><summary>A step pushes the x86_64 or arm64 test exe to /data/local/tmp and runs…</summary>
@@ -669,6 +601,14 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
+- [ ] `01M987KX8` Coverage: reach the N3/N4 paths on Linux through the fake driver
+
+  <details><summary>Coverage at c4671ae: 99.77% (29187/29254) against the 100% baseline.…</summary>
+
+  Coverage at c4671ae: 99.77% (29187/29254) against the 100% baseline. Uncovered: port/vulkan/format.zig 45 (texture-format tier checks reached only on a device with tier1/tier2, e.g. the Arc; lavapipe has neither), acid.zig 14 (the native r8_storage tile's tier path), timing_check.zig 4, port/encoder.zig 2, gpu.zig 1. kcov sees only Linux. Reach them in port-unit with a fake device that reports the tiers and timestamp_query_inside_passes (never exclude). Part of the native-tier arc's gate.
+
+  </details>
+
 - [?] `01M6SABMM` (seq 13) Metal backend for the port: MSL compiled on device, a Mac-built metallib, or no Apple target?
 
   <details><summary>MSL on the device puts a compiler back in the runtime path; a metallib…</summary>
@@ -677,7 +617,6 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [s] [`01M976DDR`](#01M976DDR85P4TKHW7T73ZS8FP) guitar-tutor: build-time shader set, gpu.default_backend, forward gpu-impl (port default D4)
 
 ## prism support  (01M8R44HJ)
 
@@ -887,11 +826,6 @@ Android as a wgz target (owner, 2026-12-06): Android 12+ on Vulkan 1.1+, NativeA
 
   </details>
 
-- [s] [`01M976DDN`](#01M976DDNEBY7GMR5AG417NXPD) Port default D1: package is self-contained for a port build
-- [s] [`01M976DDP`](#01M976DDP7VJKQD0PRM6ZZ0DK8) Port default D2: wasm takes webgpu.h from webgpu_headers; gpu.Impl gains browser
-- [s] [`01M976DDQ`](#01M976DDQ07Z0JMXX9WR1VQTYP) Port default D3: dev steps ready for a port default (default unchanged)
-- [s] [`01M976DDR`](#01M976DDR85P4TKHW7T73ZS8FP) guitar-tutor: build-time shader set, gpu.default_backend, forward gpu-impl (port default D4)
-- [s] [`01M976DDS`](#01M976DDSCT9GVRNKEV2BBQNCH) Port default D5: flip the default (port on Windows and Linux, wgpu_native on Android)
 
 ## Arc-less
 

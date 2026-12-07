@@ -650,3 +650,15 @@
 {"op":"setState","id":"01M978VH5EA8991CWNG1FBC2PK","state":"leased","holder":"laneA","ts":1796646194656}
 {"op":"setState","id":"01M978VH5EA8991CWNG1FBC2PK","state":"submitted","ts":1796646194722}
 {"op":"appendBody","id":"01M978VH5EA8991CWNG1FBC2PK","text":"Landed 742e529. Built behind an internal switch (PortImports.d3d12_c, port-unit/coverage/port-unit-windows only) until X4's -Dgpu-backends. Arc 140T: FL 12_2, SM>=6.7, binding tier 3; WARP: FL 12_1, SM>=6.7. Follow-up: GetDeviceRemovedReason in loss messages needs a hal hook; debug-layer bytecode check question moved to B6.","ts":1796646194776}
+{"op":"setState","id":"01M976DDNEBY7GMR5AG417NXPD","state":"done","ts":1796646499573}
+{"op":"setState","id":"01M976DDP7VJKQD0PRM6ZZ0DK8","state":"done","ts":1796646499573}
+{"op":"setState","id":"01M976DDQ07Z0JMXX9WR1VQTYP","state":"done","ts":1796646499573}
+{"op":"setState","id":"01M976DDR85P4TKHW7T73ZS8FP","state":"done","ts":1796646499573}
+{"op":"setState","id":"01M976DDSCT9GVRNKEV2BBQNCH","state":"done","ts":1796646499573}
+{"op":"setState","id":"01M976DDTZDGS4KTQEMEXRARKN","state":"done","ts":1796646499573}
+{"op":"add","id":"01M987KX89R6C9TVQDHCEQ3KEJ","title":"Coverage: reach the N3/N4 paths on Linux through the fake driver","body":"Coverage at c4671ae: 99.77% (29187/29254) against the 100% baseline. Uncovered: port/vulkan/format.zig 45 (texture-format tier checks reached only on a device with tier1/tier2, e.g. the Arc; lavapipe has neither), acid.zig 14 (the native r8_storage tile's tier path), timing_check.zig 4, port/encoder.zig 2, gpu.zig 1. kcov sees only Linux. Reach them in port-unit with a fake device that reports the tiers and timestamp_query_inside_passes (never exclude). Part of the native-tier arc's gate.","tags":[],"short":"01M987KX8","ts":1796646499593}
+{"op":"setPriority","id":"01M987KX89R6C9TVQDHCEQ3KEJ","priority":20,"ts":1796646499593}
+{"op":"in","task":"01M987KX89R6C9TVQDHCEQ3KEJ","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":0,"ts":1796646499593}
+{"op":"add","id":"01M987KX8VCJ6WV20X4HRZBB9G","title":"Flaky under kcov: ime 'when every daemon hangs, setup as a whole still ends within the one budget' (150 ms slack)","body":"Failed once in the coverage leg at c4671ae under parallel-lane load (ime_tests.zig:935, expects elapsed < timeout_ms + 150); passed in the rerun. Under kcov the slack is too tight. Make the assertion measure the budget logic deterministically (e.g. an injected clock) rather than wall time; never skip it.","tags":[],"short":"01M987KX8V","ts":1796646499611}
+{"op":"setPriority","id":"01M987KX8VCJ6WV20X4HRZBB9G","priority":55,"ts":1796646499611}
+{"op":"in","task":"01M987KX8VCJ6WV20X4HRZBB9G","arc":"01M646JE8H092E8H0CR0B06EG0","seq":0,"ts":1796646499611}
