@@ -112,11 +112,15 @@ pub const WgzDxilSystem = enum(u32) {
     dispatch,
 };
 
-/// One entry point's signed DXIL container.
+/// One entry point's signed DXIL container, or `unavailable`.
 pub const WgzDxilEntry = extern struct {
     container: [*]const u8,
     size: usize,
     system: WgzDxilSystem,
+
+    /// What a build with SPIR-V too writes for each entry point of a shader the DXIL emitter refuses (a workgroup or location
+    /// beyond D3D12's limits): the module still works on Vulkan, and D3D12 refuses it as having no DXIL.
+    pub const unavailable: WgzDxilEntry = .{ .container = "", .size = 0, .system = .none };
 
     /// The container's bytes.
     pub fn bytes(self: *const WgzDxilEntry) []const u8 {
