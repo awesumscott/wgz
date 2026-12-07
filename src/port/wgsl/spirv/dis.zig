@@ -67,6 +67,7 @@ const shapes = [_]Shape{
     .{ .ImageWrite, "iiioi*" },
     .{ .ImageQuerySizeLod, "trii" },
     .{ .ImageQuerySize, "tri" },
+    .{ .ImageQueryLevels, "tri" },
     .{ .ConvertFToU, "tri" },
     .{ .ConvertFToS, "tri" },
     .{ .ConvertSToF, "tri" },
@@ -121,6 +122,7 @@ const shapes = [_]Shape{
     .{ .BitwiseAnd, "trii" },
     .{ .Not, "tri" },
     .{ .Fwidth, "tri" },
+    .{ .All, "tri" },
     .{ .ControlBarrier, "iii" },
     .{ .LoopMerge, "iil" },
     .{ .SelectionMerge, "il" },
@@ -129,6 +131,7 @@ const shapes = [_]Shape{
     .{ .BranchConditional, "iiil*" },
     .{ .Return, "" },
     .{ .ReturnValue, "i" },
+    .{ .Kill, "" },
     .{ .Unreachable, "" },
     .{ .DemoteToHelperInvocation, "" },
 };

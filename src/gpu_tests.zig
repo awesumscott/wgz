@@ -241,6 +241,44 @@ fn computeRoundTrip(opts: Headless.Options) !void {
     try std.testing.expectEqual(@as(usize, 0), h.error_count);
 }
 
+test "compute: workgroup memory starts at zero in every workgroup (on the port's Vulkan 1.1 path, zeroed by the shader)" {
+    // `WGZ_VK_FORCE_1_1=1 zig build test` runs this on the 1.1 path, whose words zero the memory themselves and whose device
+    // does not enable `shaderZeroInitializeWorkgroupMemory`. Port only: on lavapipe wgpu-native hands a workgroup the memory an
+    // earlier one left (measured 2026-12-07: invocation 0 reads 134), and naga refuses the emitter's initializer.
+    if (gpu.impl != .port) return error.SkipZigTest;
+    var h: Headless = undefined;
+    try startHeadless(&h, .{});
+    defer h.deinit();
+    const module = try h.device.createShaderModule(.{ .code = wgz_shaders.workgroup_zero });
+    defer module.deinit();
+    const pipe = try h.device.createComputePipeline(.{ .module = module, .entry_point = "main" });
+    defer pipe.deinit();
+    const groups = 64;
+    const size = groups * 16 * @sizeOf(u32);
+    const buf = try h.device.createBuffer(.{ .size = size, .usage = .{ .storage = true, .copy_src = true } });
+    defer buf.deinit();
+    const bgl = pipe.bindGroupLayout(0);
+    defer bgl.deinit();
+    const group = try h.device.createBindGroup(.{ .layout = bgl, .entries = &.{.bufferEntry(0, buf, 0, gpu.whole_size)} });
+    defer group.deinit();
+    // Twice, so the second dispatch's workgroups may meet memory the first left non-zero.
+    for (0..2) |_| {
+        const enc = try h.device.createCommandEncoder(null);
+        defer enc.deinit();
+        const pass = try enc.beginComputePass(.{});
+        pass.setPipeline(pipe);
+        pass.setBindGroup(0, group);
+        pass.dispatchWorkgroups(groups, 1, 1);
+        pass.end();
+        pass.deinit();
+        try h.submitAndWait(enc);
+        const bytes = try h.readBuffer(alloc, buf, size);
+        defer alloc.free(bytes);
+        for (std.mem.bytesAsSlice(u32, bytes)) |v| try std.testing.expectEqual(@as(u32, 0), v);
+    }
+    try std.testing.expectEqual(@as(usize, 0), h.error_count);
+}
+
 /// Dispatches the compute shader `code` (see `wgz_shaders.storage_*`) that writes a storage texture of `format`
 /// and returns the readback.
 fn storageTextureRun(h: *Headless, format: gpu.TextureFormat, code: gpu.ShaderCode) ![]u8 {

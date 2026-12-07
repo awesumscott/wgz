@@ -1180,6 +1180,13 @@ pub const Device = struct {
                     dxil = .{ .chain = .{ .next = next, .sType = shader_abi.s_type_dxil }, .entry_count = d.code.dxil.len, .entries = d.code.dxil.ptr };
                     next = &dxil.chain;
                 }
+                var spirv_1_1: shader_abi.WgzShaderSourceSPIRV11 = undefined;
+                if (comptime shader_abi.spirv_1_1) {
+                    if (d.code.spirv_1_1.len != 0) {
+                        spirv_1_1 = .{ .chain = .{ .next = next, .sType = shader_abi.s_type_spirv_1_1 }, .code_size = d.code.spirv_1_1.len, .code = d.code.spirv_1_1.ptr };
+                        next = &spirv_1_1.chain;
+                    }
+                }
                 var spirv: c.WGPUShaderSourceSPIRV = undefined;
                 if (comptime shader_abi.format.hasSpirv()) {
                     spirv = .{ .chain = .{ .next = next, .sType = c.WGPUSType_ShaderSourceSPIRV }, .codeSize = @intCast(d.code.spirv.len), .code = d.code.spirv.ptr };

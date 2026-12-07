@@ -26,6 +26,8 @@ pub const Diagnostic = struct {
 pub const Env = enum {
     /// Vulkan 1.3, which the port targets.
     vulkan_1_3,
+    /// Vulkan 1.1, which the port's 1.1 path targets with the emitter's `vulkan_1_1` modules.
+    vulkan_1_1,
     /// SPIR-V 1.3 without an API's rules: for modules with `Linkage` and no entry point, which Vulkan forbids, so the bodies of
     /// functions no entry point reaches can still be validated.
     universal_1_3,
@@ -67,6 +69,7 @@ fn fail(gpa: Allocator, d: c.spv_diagnostic, out: ?*Diagnostic) Error {
 pub fn validate(gpa: Allocator, words: []const u32, opts: ValidateOptions) Allocator.Error!?Diagnostic {
     const ctx = c.spvContextCreate(switch (opts.env) {
         .vulkan_1_3 => c.SPV_ENV_VULKAN_1_3,
+        .vulkan_1_1 => c.SPV_ENV_VULKAN_1_1,
         .universal_1_3 => c.SPV_ENV_UNIVERSAL_1_3,
     });
     defer c.spvContextDestroy(ctx);

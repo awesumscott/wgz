@@ -10,6 +10,7 @@ const value_mod = @import("../value.zig");
 const spec = @import("spec.zig");
 const builder_mod = @import("builder.zig");
 const reflect = @import("reflect.zig");
+const workgroup_init = @import("../workgroup_init.zig");
 
 const Allocator = std.mem.Allocator;
 const Builder = builder_mod.Builder;
@@ -25,6 +26,13 @@ pub const Options = struct {
     /// Emit every function, not only those an entry point reaches, and declare `Linkage` when the module has no entry point, so
     /// that it stays valid. For the golden dumps, which show the code of modules without entry points.
     every_function: bool = false,
+    /// Emit for a Vulkan 1.1 device, which the port's 1.1 path runs on (`docs/design/android.md`, G5) and which lacks Vulkan
+    /// 1.3's `shaderDemoteToHelperInvocation`, `shaderZeroInitializeWorkgroupMemory` and `robustImageAccess`. `discard` sets a
+    /// private flag instead of demoting: the invocation runs on, a write to a buffer or texture waits on the flag, and the
+    /// fragment entry point's wrapper ends with `OpKill` when it is set, so derivatives after a `discard` are those of WGSL.
+    /// Workgroup variables are zeroed by code (`workgroup_init.zeroWorkgroup`). `textureLoad` clamps its level and coordinates
+    /// into the texture, and `textureStore` writes nothing outside it. A module with none of these is the same either way.
+    vulkan_1_1: bool = false,
 };
 
 /// A finished module.
@@ -40,10 +48,11 @@ pub const Error = Allocator.Error;
 
 /// Emits `module`, which must pass `ir_verify`. Everything is allocated in `arena`.
 pub fn emit(arena: Allocator, module: *const ir.Module, opts: Options) Error!Output {
+    const m = if (opts.vulkan_1_1) try workgroup_init.zeroWorkgroup(arena, module.*) else module.*;
     var e: Emitter = .{
         .arena = arena,
-        .m = module,
-        .pool = &module.types,
+        .m = &m,
+        .pool = &m.types,
         .opts = opts,
         .b = Builder.init(arena),
         .global_infos = try arena.alloc(?GlobalInfo, module.globals.len),
@@ -51,6 +60,7 @@ pub fn emit(arena: Allocator, module: *const ir.Module, opts: Options) Error!Out
     };
     @memset(e.global_infos, null);
     try e.run();
+    // The reflection is the source module's, which the zeroing adds nothing to that it shows: both variants share it.
     return .{ .words = try e.b.finish(), .reflection = try reflect.reflect(arena, module) };
 }
 
@@ -245,12 +255,21 @@ const Emitter = struct {
     reachable: []bool = &.{},
     /// The `GLSL.std.450` import, once used.
     glsl_set: ?Id = null,
+    /// With `vulkan_1_1`, the private bool a `discard` sets, when a reachable function has one.
+    discarded: ?Id = null,
 
     fn run(e: *Emitter) Error!void {
         try e.b.capability(.Shader);
         if (e.opts.every_function and e.m.entry_points.len == 0) try e.b.capability(.Linkage);
         try e.b.put(&e.b.memory_model, .MemoryModel, &.{ @backingInt(spec.AddressingModel.Logical), @backingInt(spec.MemoryModel.GLSL450) });
         try e.markReachable();
+        if (e.opts.vulkan_1_1 and e.reachesDiscard()) {
+            const bool_ty = try e.tyId(.bool, .plain);
+            const id = e.b.newId();
+            try e.b.put(&e.b.globals, .Variable, &.{ try e.pointerTo(.Private, bool_ty), id, @backingInt(spec.StorageClass.Private), try e.constInst(.ConstantFalse, bool_ty, &.{}) });
+            if (e.opts.debug_names) try e.b.name(id, "wgz_discarded");
+            e.discarded = id;
+        }
         for (e.m.functions, 0..) |_, fi| {
             if (e.reachable[fi]) e.func_ids[fi] = e.b.newId();
         }
@@ -274,6 +293,15 @@ const Emitter = struct {
                 if (in.op == .call) e.reachable[in.op.call.func] = true;
             }
         }
+    }
+
+    /// Whether a function `markReachable` marked holds a `discard`.
+    fn reachesDiscard(e: *const Emitter) bool {
+        for (e.m.functions, e.reachable) |f, reached| {
+            if (!reached) continue;
+            for (f.insts) |in| if (in.op == .discard) return true;
+        }
+        return false;
     }
 
     // ---- interned instructions ----
@@ -482,7 +510,7 @@ const Emitter = struct {
         if (g.init) |k| {
             const init = try e.constId(g.type, e.m.constants[k].value, .plain);
             try e.b.put(&e.b.globals, .Variable, &.{ ptr, id, @backingInt(sc), init });
-        } else if (g.space == .workgroup) {
+        } else if (g.space == .workgroup and !e.opts.vulkan_1_1) {
             const zero = try e.constInst(.ConstantNull, pointee, &.{});
             try e.b.put(&e.b.globals, .Variable, &.{ ptr, id, @backingInt(sc), zero });
         } else {
@@ -658,7 +686,12 @@ const Emitter = struct {
             },
             .store => |s| {
                 const p = c.vals[s.ptr];
-                try e.b.put(&c.body, .Store, &.{ p.id, try e.valueAs(c, s.value, p.layout) });
+                const v = try e.valueAs(c, s.value, p.layout);
+                // Buffer writes wait on the discard flag; a discarded invocation's other memory is its own.
+                const guard = if (e.pool.get(c.f.insts[s.ptr].type.?).ptr.space == .storage) try e.writeGuard(c, null) else null;
+                const merge = if (guard) |g| try e.openGuard(c, g) else null;
+                try e.b.put(&c.body, .Store, &.{ p.id, v });
+                if (merge) |m| try e.closeGuard(c, m);
             },
             .access_const => |a| {
                 if (e.pool.get(c.f.insts[a.base].type.?) == .ptr) return e.chain(c, i, a.base, try e.constU32(a.index));
@@ -714,6 +747,10 @@ const Emitter = struct {
             .break_ => try e.b.put(&c.body, .Branch, &.{c.loops.getLast().merge}),
             .continue_ => try e.b.put(&c.body, .Branch, &.{c.loops.getLast().continue_target}),
             .discard => {
+                if (e.discarded) |flag| {
+                    const bool_ty = try e.tyId(.bool, .plain);
+                    return e.b.put(&c.body, .Store, &.{ flag, try e.constInst(.ConstantTrue, bool_ty, &.{}) });
+                }
                 try e.b.capability(.DemoteToHelperInvocation);
                 try e.b.extension("SPV_EXT_demote_to_helper_invocation");
                 try e.b.put(&c.body, .DemoteToHelperInvocation, &.{});
@@ -725,6 +762,7 @@ const Emitter = struct {
             },
             .sample => |s| try e.texSample(c, i, s),
             .load_texel => |l| {
+                if (e.opts.vulkan_1_1) return e.clampedLoad(c, i, l.texture, l.coords, l.level);
                 // A sampled texture is fetched at a level; a storage texture is read.
                 const operands: []const u32 = if (l.level) |level|
                     &.{ c.vals[l.texture].id, c.vals[l.coords].id, @backingInt(spec.ImageOperands.Lod), c.vals[level].id }
@@ -732,7 +770,17 @@ const Emitter = struct {
                     &.{ c.vals[l.texture].id, c.vals[l.coords].id };
                 try e.value(c, i, if (l.level != null) .ImageFetch else .ImageRead, operands);
             },
-            .store_texel => |s| try e.b.put(&c.body, .ImageWrite, &.{ c.vals[s.texture].id, c.vals[s.coords].id, c.vals[s.value].id }),
+            .store_texel => |s| {
+                const texture = c.vals[s.texture].id;
+                if (!e.opts.vulkan_1_1) return e.b.put(&c.body, .ImageWrite, &.{ texture, c.vals[s.coords].id, c.vals[s.value].id });
+                // Written only inside the texture, and only by an invocation that has not discarded.
+                const coords = try e.unsignedOf(c, s.coords);
+                const below = try e.bodyInst(c, .ULessThan, try e.typeInst(.TypeVector, &.{ try e.tyId(.bool, .plain), 2 }), &.{ coords, try e.texelSize(c, s.texture, null) });
+                const inside = try e.bodyInst(c, .All, try e.tyId(.bool, .plain), &.{below});
+                const merge = try e.openGuard(c, (try e.writeGuard(c, inside)).?);
+                try e.b.put(&c.body, .ImageWrite, &.{ texture, coords, c.vals[s.value].id });
+                try e.closeGuard(c, merge);
+            },
             .dimensions => |d| {
                 try e.b.capability(.ImageQuery);
                 const texture = c.vals[d.texture].id;
@@ -741,6 +789,69 @@ const Emitter = struct {
                 try e.value(c, i, .ImageQuerySizeLod, &.{ texture, level });
             },
         }
+    }
+
+    /// What a memory write waits on: `also` (a bool id, or null for nothing), and with the discard flag, that the invocation has
+    /// not discarded. Null when it waits on nothing.
+    fn writeGuard(e: *Emitter, c: *FnCtx, also: ?Id) Allocator.Error!?Id {
+        const flag = e.discarded orelse return also;
+        const bool_ty = try e.tyId(.bool, .plain);
+        const live = try e.bodyInst(c, .LogicalNot, bool_ty, &.{try e.bodyInst(c, .Load, bool_ty, &.{flag})});
+        return if (also) |a| try e.bodyInst(c, .LogicalAnd, bool_ty, &.{ a, live }) else live;
+    }
+
+    /// Opens a selection on `cond` whose one arm holds what is written next, up to `closeGuard`; its merge block.
+    fn openGuard(e: *Emitter, c: *FnCtx, cond: Id) Allocator.Error!Id {
+        const arm = e.b.newId();
+        const merge = e.b.newId();
+        try e.b.put(&c.body, .SelectionMerge, &.{ merge, 0 });
+        try e.b.put(&c.body, .BranchConditional, &.{ cond, arm, merge });
+        try e.startBlock(c, arm);
+        return merge;
+    }
+
+    /// Closes the arm `openGuard` opened: what follows goes in `merge`.
+    fn closeGuard(e: *Emitter, c: *FnCtx, merge: Id) Allocator.Error!void {
+        try e.b.put(&c.body, .Branch, &.{merge});
+        try e.startBlock(c, merge);
+    }
+
+    /// The value of instruction `x`, an `i32` or `u32` scalar or `vec2`, as unsigned: a negative `i32` becomes a `u32` beyond any
+    /// texture's size or level count.
+    fn unsignedOf(e: *Emitter, c: *FnCtx, x: ir.InstId) Allocator.Error!Id {
+        const t = c.f.insts[x].type.?;
+        if (e.kind(t) == .u) return c.vals[x].id;
+        const u32_ty = try e.tyId(.u32, .plain);
+        const ty = if (e.pool.get(t) == .vec) try e.typeInst(.TypeVector, &.{ u32_ty, 2 }) else u32_ty;
+        return e.bodyInst(c, .Bitcast, ty, &.{c.vals[x].id});
+    }
+
+    /// The size, a `vec2<u32>`, of texture `texture` (an instruction): a storage texture's, or a sampled one's at `level`.
+    fn texelSize(e: *Emitter, c: *FnCtx, texture: ir.InstId, level: ?Id) Allocator.Error!Id {
+        try e.b.capability(.ImageQuery);
+        const ty = try e.typeInst(.TypeVector, &.{ try e.tyId(.u32, .plain), 2 });
+        if (level) |l| return e.bodyInst(c, .ImageQuerySizeLod, ty, &.{ c.vals[texture].id, l });
+        return e.bodyInst(c, .ImageQuerySize, ty, &.{c.vals[texture].id});
+    }
+
+    /// `load_texel` (instruction `i`) with `vulkan_1_1`: without `robustImageAccess` a fetch or read outside the texture is
+    /// undefined, so the level is clamped below the level count and the coordinates below the size at that level, as Tint does. A
+    /// negative coordinate, made unsigned, clamps to the last texel: WGSL lets an out-of-bounds load return any texel's value.
+    fn clampedLoad(e: *Emitter, c: *FnCtx, i: ir.InstId, texture: ir.InstId, coords: ir.InstId, level: ?ir.InstId) Allocator.Error!void {
+        const u32_ty = try e.tyId(.u32, .plain);
+        const uvec2 = try e.typeInst(.TypeVector, &.{ u32_ty, 2 });
+        const one = try e.constU32(1);
+        const tex = c.vals[texture].id;
+        var lod: ?Id = null;
+        if (level) |l| {
+            try e.b.capability(.ImageQuery);
+            const last = try e.bodyInst(c, .ISub, u32_ty, &.{ try e.bodyInst(c, .ImageQueryLevels, u32_ty, &.{tex}), one });
+            lod = try e.glsl(c, .UMin, u32_ty, &.{ try e.unsignedOf(c, l), last });
+        }
+        const max = try e.bodyInst(c, .ISub, uvec2, &.{ try e.texelSize(c, texture, lod), try e.constInst(.ConstantComposite, uvec2, &.{ one, one }) });
+        const at = try e.glsl(c, .UMin, uvec2, &.{ try e.unsignedOf(c, coords), max });
+        if (lod) |l| return e.value(c, i, .ImageFetch, &.{ tex, at, @backingInt(spec.ImageOperands.Lod), l });
+        try e.value(c, i, .ImageRead, &.{ tex, at });
     }
 
     /// Writes `op %type %id operands...` for instruction `i`, whose value it becomes (plain, of the instruction's type).
@@ -962,6 +1073,19 @@ const Emitter = struct {
             args[3 + k] = construct[1];
         }
         try e.b.put(&body, .FunctionCall, args);
+        // An invocation that discarded ends here, writing no output (`Options.vulkan_1_1`).
+        if (ep.stage == .fragment and e.discarded != null) {
+            const flag = e.discarded.?;
+            const discarded = e.b.newId();
+            try e.b.put(&body, .Load, &.{ try e.tyId(.bool, .plain), discarded, flag });
+            const kill = e.b.newId();
+            const merge = e.b.newId();
+            try e.b.put(&body, .SelectionMerge, &.{ merge, 0 });
+            try e.b.put(&body, .BranchConditional, &.{ discarded, kill, merge });
+            try e.b.put(&body, .Label, &.{kill});
+            try e.b.put(&body, .Kill, &.{});
+            try e.b.put(&body, .Label, &.{merge});
+        }
 
         for (outputs) |v| {
             var id: Id = args[1];

@@ -94,6 +94,17 @@ pub const acid_flat = prelude ++
     \\@fragment fn fs() -> @location(0) vec4f { return vec4f(1.0, 0.0, 0.0, 1.0); }
 ;
 
+/// Discards one pixel of each 2x2 quad, then colours the rest with `fwidth` of `x² / 128 + y² / 256`, whose derivatives are
+/// the same coarse or fine (each depends on one axis), and its fraction.
+pub const acid_discard = prelude ++
+    \\@fragment fn fs(@builtin(position) p: vec4f) -> @location(0) vec4f {
+    \\  let q = vec2u(p.xy);
+    \\  if ((q.x & 1u) == 1u && (q.y & 1u) == 1u) { discard; }
+    \\  let f = p.x * p.x / 128.0 + p.y * p.y / 256.0;
+    \\  return vec4f(fwidth(f), fract(f), 0.25, 1.0);
+    \\}
+;
+
 /// A vertical-gradient destination and a horizontal-gradient source with alpha, for the blend scene.
 pub const acid_blend = prelude ++
     \\@fragment fn fs_dst(@builtin(position) p: vec4f) -> @location(0) vec4f {
@@ -168,6 +179,22 @@ pub const compute_round_trip =
     \\@group(0) @binding(0) var<storage, read_write> data: array<u32>;
     \\@compute @workgroup_size(8) fn main(@builtin(global_invocation_id) id: vec3u) {
     \\    data[id.x] = data[id.x] * 2u + 1u;
+    \\}
+;
+
+/// Each invocation sums the workgroup memory it will write before writing it, so `out` holds what that memory started as: zero
+/// in WGSL. The writes leave non-zero memory behind for a later workgroup that reused it unzeroed.
+pub const workgroup_zero =
+    \\struct S { a: array<u32, 3>, v: vec2u }
+    \\var<workgroup> w: array<S, 40>;
+    \\var<workgroup> one: u32;
+    \\@group(0) @binding(0) var<storage, read_write> out: array<u32>;
+    \\@compute @workgroup_size(16) fn main(@builtin(local_invocation_index) i: u32, @builtin(workgroup_id) g: vec3u) {
+    \\    var sum = 0u;
+    \\    for (var k = i; k < 40u; k += 16u) { sum += w[k].a[0] + w[k].a[1] + w[k].a[2] + w[k].v.x + w[k].v.y; }
+    \\    if (i == 0u) { sum += one; one = 11u; }
+    \\    out[g.x * 16u + i] = sum;
+    \\    for (var k = i; k < 40u; k += 16u) { w[k] = S(array<u32, 3>(k + 1u, 7u, 9u), vec2u(3u, 5u)); }
     \\}
 ;
 

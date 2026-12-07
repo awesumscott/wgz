@@ -165,10 +165,11 @@ pub const BufferTextureCopy = struct {
     image_rows: u32,
 };
 
-/// A shader module's payloads, of which the backend takes its own: Vulkan the SPIR-V `words`, D3D12 the `dxil` containers (one per
-/// entry point, in the reflection's order).
+/// A shader module's payloads, of which the backend takes its own: Vulkan the SPIR-V `words` (on its 1.1 path `words_1_1`, unless
+/// empty), D3D12 the `dxil` containers (one per entry point, in the reflection's order).
 pub const ShaderSource = struct {
     words: []const u32,
+    words_1_1: []const u32 = &.{},
     dxil: ?[]const abi.WgzDxilEntry,
 };
 
@@ -749,7 +750,7 @@ pub const Device = union(Backend) {
     pub fn createShaderModule(self: *Device, src: ShaderSource) Error!ShaderModule {
         return switch (self.*) {
             inline else => |*b, tag| @unionInit(ShaderModule, @tagName(tag), try b.createShaderModule(switch (tag) {
-                .vulkan => src.words,
+                .vulkan => src,
                 .d3d12 => src.dxil.?,
             })),
         };

@@ -398,6 +398,43 @@ test "a Vulkan 1.1 device is read without a 1.2 or 1.3 call and refused, naming 
     try t.expect(!read.features.uniform_buffer_standard_layout);
 }
 
+test "a module's 1.1 words are what a device on the 1.1 path makes, which enables no demote; its words are what a 1.3 device makes" {
+    const abi = @import("shader_abi");
+    const ct = @import("compute_tests.zig");
+    // `words` declare DemoteToHelperInvocation (5379), as the 1.3 path's words of a shader with `discard` do; the 1.1 words do not.
+    const words = [_]u32{ 0x07230203, 0x00010300, 0, 8, 0, (2 << 16) | 17, 1, (2 << 16) | 17, 5379 };
+    const words_1_1 = [_]u32{ 0x07230203, 0x00010300, 0, 8, 0, (2 << 16) | 17, 1 };
+    const entries = [_]abi.WgzEntryPoint{ct.entry("main", c.WGPUShaderStage_Compute, .{ 1, 1, 1 }, &.{})};
+    const refl: abi.WgzShaderReflection = .{ .chain = .{ .next = null, .sType = abi.s_type_reflection }, .version = abi.abi_version, .entry_point_count = 1, .entry_points = &entries };
+    var v11: abi.WgzShaderSourceSPIRV11 = .{ .chain = .{ .next = @constCast(&refl.chain), .sType = abi.s_type_spirv_1_1 }, .code_size = words_1_1.len, .code = &words_1_1 };
+    var spirv: c.WGPUShaderSourceSPIRV = .{ .chain = .{ .next = &v11.chain, .sType = c.WGPUSType_ShaderSourceSPIRV }, .codeSize = words.len, .code = &words };
+    const desc: c.WGPUShaderModuleDescriptor = .{ .nextInChain = &spirv.chain };
+    for ([_]bool{ true, false }) |fallback| {
+        usePath(fallback);
+        defer usePath(null);
+        fake.reset(.{ .devices = &.{discreteDevice("gpu")} });
+        var s: Stack = undefined;
+        try s.init(null);
+        defer {
+            object.release(s.device);
+            object.release(s.adapter);
+            s.inst.releasePublic();
+        }
+        try t.expectEqual(!fallback, fake.seen.demote_enabled);
+        const m = port.wgpuDeviceCreateShaderModule(object.handleOf(c.WGPUDevice, s.device), &desc);
+        defer port.wgpuShaderModuleRelease(m);
+        try t.expectEqual(if (fallback) words_1_1.len else words.len, fake.seen.last_shader_words);
+        try t.expectEqual(@as(u32, 0), gpu.log.violations);
+        if (!fallback) continue;
+        // Words that demote, on a device that enabled no demote, are what the fake refuses.
+        spirv.chain.next = @constCast(&refl.chain);
+        defer spirv.chain.next = &v11.chain;
+        port.wgpuShaderModuleRelease(port.wgpuDeviceCreateShaderModule(object.handleOf(c.WGPUDevice, s.device), &desc));
+        try t.expectEqual(@as(u32, 1), gpu.log.violations);
+        gpu.log.violations = 0;
+    }
+}
+
 test "the adapter reports its description, info, only the features it has and the Vulkan timestamp period" {
     var d = fakeDevice("Intel(R) Arc(TM) 140T", vc.VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
     d.desc.vendor_id = 0x8086;

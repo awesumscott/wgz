@@ -276,7 +276,9 @@ test "an r32float storage texture written by the emitted SPIR-V matches the one 
     const emitted = try wgsl.spirv.emit(a, &compiled.module.?, .{});
     const words = emitted.words;
     try std.testing.expectEqual(@as(?[]const u8, null), try wgsl.spirv.check.typesOf(a, words));
-    const via_spirv = (try storageTextureRun(a, &h, .{ .spirv = .{ .words = words, .reflection = try abiReflection(a, emitted.reflection) } })) orelse {
+    // The port takes the 1.1 words on its 1.1 path (`WGZ_VK_FORCE_1_1`): the write there waits on the texel being inside.
+    const words_1_1 = if (gpu.impl == .port) (try wgsl.spirv.emit(a, &compiled.module.?, .{ .vulkan_1_1 = true })).words else &.{};
+    const via_spirv = (try storageTextureRun(a, &h, .{ .spirv = .{ .words = words, .words_1_1 = words_1_1, .reflection = try abiReflection(a, emitted.reflection) } })) orelse {
         std.debug.print("the SPIR-V does not run: {s}\n", .{h.lastError()});
         return error.TestUnexpectedResult;
     };
@@ -443,7 +445,8 @@ fn partOf(pool: *types.Pool, t: TypeId, k: usize) Allocator.Error!struct { TypeI
 /// Shader code for one leg.
 const Code = union(enum) {
     wgsl: []const u8,
-    spirv: struct { words: []const u32, reflection: *const abi.WgzShaderReflection },
+    /// `words_1_1` are the module's words for the port's Vulkan 1.1 path (`spirv.Options.vulkan_1_1`), which a port build chains.
+    spirv: struct { words: []const u32, words_1_1: []const u32 = &.{}, reflection: *const abi.WgzShaderReflection },
     /// One container per entry point, with the reflection the SPIR-V emitter wrote (which serves both payloads).
     dxil: struct { entries: []const abi.WgzDxilEntry, reflection: *const abi.WgzShaderReflection },
 };
@@ -543,6 +546,7 @@ const Outcome = union(enum) { bytes: []u8, refused: []const u8 };
 fn createModule(h: *Headless, code: Code) @FieldType(gpu.ShaderModule, "handle") {
     var wgsl_source: c.WGPUShaderSourceWGSL = undefined;
     var spirv_source: c.WGPUShaderSourceSPIRV = undefined;
+    var spirv_1_1: abi.WgzShaderSourceSPIRV11 = undefined;
     var dxil_source: abi.WgzShaderSourceDXIL = undefined;
     const chain: *c.WGPUChainedStruct = switch (code) {
         .wgsl => |text| blk: {
@@ -551,7 +555,12 @@ fn createModule(h: *Headless, code: Code) @FieldType(gpu.ShaderModule, "handle")
         },
         .spirv => |s| blk: {
             // wgpu-native skips the reflection, which the port reads.
-            spirv_source = .{ .chain = .{ .next = &@constCast(s.reflection).chain, .sType = c.WGPUSType_ShaderSourceSPIRV }, .codeSize = @intCast(s.words.len), .code = s.words.ptr };
+            var next: *c.WGPUChainedStruct = &@constCast(s.reflection).chain;
+            if (s.words_1_1.len != 0) {
+                spirv_1_1 = .{ .chain = .{ .next = next, .sType = abi.s_type_spirv_1_1 }, .code_size = s.words_1_1.len, .code = s.words_1_1.ptr };
+                next = &spirv_1_1.chain;
+            }
+            spirv_source = .{ .chain = .{ .next = next, .sType = c.WGPUSType_ShaderSourceSPIRV }, .codeSize = @intCast(s.words.len), .code = s.words.ptr };
             break :blk &spirv_source.chain;
         },
         .dxil => |d| blk: {
@@ -686,7 +695,8 @@ fn runFunction(a: Allocator, h: *Headless, tally: *Tally, legs: Legs, case: Case
         return;
     }
     const reflection = try abiReflection(a, out.reflection);
-    if (legs.contains(.spirv)) switch (try dispatch(a, h, .{ .spirv = .{ .words = out.words, .reflection = reflection } }, group, input, out_stride * n, n)) {
+    const words_1_1 = if (gpu.impl == .port) (try wgsl.spirv.emit(a, &only, .{ .vulkan_1_1 = true })).words else &.{};
+    if (legs.contains(.spirv)) switch (try dispatch(a, h, .{ .spirv = .{ .words = out.words, .words_1_1 = words_1_1, .reflection = reflection } }, group, input, out_stride * n, n)) {
         .bytes => |bytes| via.set(.spirv, bytes),
         .refused => |why| {
             const known = if (!naga_lists_apply) null else for (naga_refuses) |r| {

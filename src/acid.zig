@@ -451,6 +451,27 @@ fn scissorTile(r: *Recorder) Error!void {
     r.emit(t);
 }
 
+/// One pixel of each 2x2 quad discards, and the other three take `fwidth` across the whole quad: WGSL's `discard` makes the
+/// invocation a helper, which goes on computing. The port's Vulkan 1.1 path has no demote and kills the invocation only once
+/// the fragment shader has run (`spirv.Options.vulkan_1_1`), so its derivatives are WGSL's and the tile is bitwise the
+/// reference. `OpKill` where the `discard` is would leave the quad's derivatives undefined.
+fn discardTile(r: *Recorder) Error!void {
+    const t = try r.target();
+    defer t.deinit();
+    const view = try t.createView(.{});
+    defer view.deinit();
+    const module = try r.shader(wgz_shaders.acid_discard);
+    defer module.deinit();
+    const pipe = try r.pipeline(module, .{});
+    defer pipe.deinit();
+    const pass = try r.clearPass(view, .{ .b = 0.4, .a = 1 });
+    pass.setPipeline(pipe);
+    pass.draw(3, 1, 0, 0);
+    pass.end();
+    pass.deinit();
+    r.emit(t);
+}
+
 // ---------------------------------------------------------------- blend scene
 
 /// Draws a vertical-gradient destination, then a horizontal-gradient source with alpha under `state`.
@@ -708,6 +729,7 @@ pub const scenes = [_]Scene{
         .{ .name = "reversed_z", .record = reversedZTile },
         .{ .name = "stencil", .record = stencilTile },
         .{ .name = "scissor", .record = scissorTile },
+        .{ .name = "discard_derivatives", .record = discardTile },
     } },
     .{ .name = "blend", .tiles = &.{
         .{ .name = "alpha", .record = blendTile(gpu.BlendState.alpha_blending), .tol = blend_tol },

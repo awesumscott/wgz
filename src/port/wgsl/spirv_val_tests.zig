@@ -1,9 +1,9 @@
 //! spirv-val over the emitter's output, and the SPIRV-Tools wrapper's own tests (docs/design/spirv-emitter.md, "Validating the
 //! output"). The root of its own host test module, linked with SPIRV-Tools (C++), so the wgz module never links C++.
 //!
-//! Every accept case, corpus file, sample and entry of wgz's shader set is emitted and validated in the Vulkan 1.3
-//! environment with `uniformBufferStandardLayout`. A module spirv-val rejects is an emitter bug: it is fixed in the emitter, never
-//! listed here.
+//! Every accept case, corpus file, sample and entry of wgz's shader set is emitted and validated twice: in the Vulkan 1.3
+//! environment with `uniformBufferStandardLayout`, and as the port's 1.1 path takes it (`vulkan_1_1`) in the Vulkan 1.1
+//! environment. A module spirv-val rejects is an emitter bug: it is fixed in the emitter, never listed here.
 const std = @import("std");
 const cases = @import("wgsl_cases");
 const texts = @import("wgz_shader_texts");
@@ -120,11 +120,15 @@ fn validateText(tally: *Tally, label: []const u8, text: []const u8) !void {
         return;
     };
     const lone = module.entry_points.len == 0;
-    const out = try spirv.emit(arena.allocator(), &module, .{ .every_function = lone });
-    if (try spirv_tools.validate(arena.allocator(), out.words, .{ .env = if (lone) .universal_1_3 else .vulkan_1_3 })) |diag| {
-        std.debug.print("{s}: spirv-val rejects the SPIR-V: {s}\n", .{ label, diag.text });
-        tally.invalid += 1;
-        return;
+    // Each module twice: as the 1.3 path takes it, and as the 1.1 path does (`vulkan_1_1`), in its own environment.
+    for ([_]bool{ false, true }) |v11| {
+        const out = try spirv.emit(arena.allocator(), &module, .{ .every_function = lone, .vulkan_1_1 = v11 });
+        const env: spirv_tools.Env = if (lone) .universal_1_3 else if (v11) .vulkan_1_1 else .vulkan_1_3;
+        if (try spirv_tools.validate(arena.allocator(), out.words, .{ .env = env })) |diag| {
+            std.debug.print("{s} ({t}): spirv-val rejects the SPIR-V: {s}\n", .{ label, env, diag.text });
+            tally.invalid += 1;
+            return;
+        }
     }
     if (lone) tally.linkage += 1 else tally.valid += 1;
 }

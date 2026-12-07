@@ -7,6 +7,11 @@
 //! A shader whose directives need device features carries them in `requires`, and is generated behind `abi.allPossible`: where the
 //! build can never have one of them it is `ShaderCode.unavailable`, and its text or words are never analysed into the binary.
 //!
+//! With SPIR-V, a shader whose words for a Vulkan 1.1 device (`spirv.Options.vulkan_1_1`) differ from the others also carries those:
+//! as `spirv_1_1` behind `abi.spirv_1_1`, which only a port build that can meet such a device (Android, and test builds, which force
+//! the port's 1.1 path) analyses into the binary, and as `spirv` itself behind `abi.spirv_is_1_1` (wgpu-native, whose naga takes
+//! only those).
+//!
 //! usage: wgsl_compile --format <wgsl|spirv|dxil|spirv_dxil> --dump <dir> --out <dir> --set <label> [--no-debug-names]
 //!
 //! On any error it prints every failing shader's diagnostics, each under `shader '<name>' of <label>:`, with positions in the dumped
@@ -154,19 +159,24 @@ fn dxilFile(buf: []u8, name: []const u8, i: usize) []const u8 {
     return std.fmt.bufPrint(buf, "{s}.{d}.dxil", .{ name, i }) catch unreachable;
 }
 
-/// Writes the Zig declarations of one shader in a compiled format: `pub const <name>: abi.ShaderCode`, and the private constants it
-/// points at (named with a `.`, which no shader name can contain). `words` are its SPIR-V when the format has SPIR-V; `dxil` its
-/// containers when it has DXIL, which the caller wrote beside `shaders.zig` as `dxilFile`s and the module embeds, or null when the
-/// DXIL emitter refused the shader: then each entry point's container is `unavailable`.
-fn writeShader(w: *std.Io.Writer, name: []const u8, format: Format, words: []const u32, dxil: ?[]const wgsl.dxil.Entry, r: reflect.Reflection) std.Io.Writer.Error!void {
-    if (format.hasSpirv()) {
-        try w.print("const @\"{s}.words\" = [_]u32{{", .{name});
-        for (words, 0..) |word, i| {
-            if (i % 8 == 0) try w.writeAll("\n   ");
-            try w.print(" 0x{x:0>8},", .{word});
-        }
-        try w.writeAll("\n};\n");
+/// Writes `const @"<name>.<suffix>" = [_]u32{ ... };`.
+fn writeWords(w: *std.Io.Writer, name: []const u8, suffix: []const u8, words: []const u32) std.Io.Writer.Error!void {
+    try w.print("const @\"{s}.{s}\" = [_]u32{{", .{ name, suffix });
+    for (words, 0..) |word, i| {
+        if (i % 8 == 0) try w.writeAll("\n   ");
+        try w.print(" 0x{x:0>8},", .{word});
     }
+    try w.writeAll("\n};\n");
+}
+
+/// Writes the Zig declarations of one shader in a compiled format: `pub const <name>: abi.ShaderCode`, and the private constants it
+/// points at (named with a `.`, which no shader name can contain). `words` are its SPIR-V when the format has SPIR-V, and `words_1_1`
+/// its words for a Vulkan 1.1 device where they differ (null where they do not); `dxil` its containers when it has DXIL, which the
+/// caller wrote beside `shaders.zig` as `dxilFile`s and the module embeds, or null when the DXIL emitter refused the shader: then
+/// each entry point's container is `unavailable`.
+fn writeShader(w: *std.Io.Writer, name: []const u8, format: Format, words: []const u32, words_1_1: ?[]const u32, dxil: ?[]const wgsl.dxil.Entry, r: reflect.Reflection) std.Io.Writer.Error!void {
+    if (format.hasSpirv()) try writeWords(w, name, "words", words);
+    if (words_1_1) |list| try writeWords(w, name, "words_1_1", list);
     if (format.hasDxil()) {
         try w.print("const @\"{s}.dxil\" = [_]abi.WgzDxilEntry{{\n", .{name});
         if (dxil) |list| {
@@ -214,7 +224,10 @@ fn writeShader(w: *std.Io.Writer, name: []const u8, format: Format, words: []con
     );
     var payload_buf: [1024]u8 = undefined;
     var payload: std.Io.Writer = .fixed(&payload_buf);
-    if (format.hasSpirv()) try payload.print(".spirv = &@\"{s}.words\", ", .{name});
+    if (words_1_1 != null) {
+        try payload.print(".spirv = if (abi.spirv_is_1_1) &@\"{s}.words_1_1\" else &@\"{s}.words\", ", .{ name, name });
+        try payload.print(".spirv_1_1 = if (abi.spirv_1_1) &@\"{s}.words_1_1\" else &.{{}}, ", .{name});
+    } else if (format.hasSpirv()) try payload.print(".spirv = &@\"{s}.words\", ", .{name});
     if (format.hasDxil()) try payload.print(".dxil = &@\"{s}.dxil\", ", .{name});
     try payload.print(".reflection = &@\"{s}.reflection\"", .{name});
     try writeDecl(w, name, r.requires, payload.buffered());
@@ -278,6 +291,12 @@ fn compileAll(
         }
         // The reflection comes with the SPIR-V, which a DXIL-only build emits for it alone.
         const emitted = try spirv.emit(a, &module, .{ .debug_names = debug_names });
+        // The 1.1 path's words, kept where they differ.
+        var words_1_1: ?[]const u32 = null;
+        if (format.hasSpirv()) {
+            const v11 = try spirv.emit(a, &module, .{ .debug_names = debug_names, .vulkan_1_1 = true });
+            if (!std.mem.eql(u32, v11.words, emitted.words)) words_1_1 = v11.words;
+        }
         var dxil: ?[]const wgsl.dxil.Entry = &.{};
         if (format.hasDxil()) {
             if (wgsl.dxil.emit(a, &module, .{})) |output| {
@@ -298,7 +317,7 @@ fn compileAll(
                 },
             }
         }
-        try writeShader(out, name, format, emitted.words, dxil, emitted.reflection);
+        try writeShader(out, name, format, emitted.words, words_1_1, dxil, emitted.reflection);
     }
     return ok;
 }
@@ -382,7 +401,7 @@ test "a set compiles to a module of words and reflection that is valid Zig" {
     try std.testing.expectEqualStrings("", err.written());
     const text = out.written();
     for ([_][]const u8{
-        "pub const blur: abi.ShaderCode = .{ .spirv = &@\"blur.words\", .reflection = &@\"blur.reflection\" };",
+        "pub const blur: abi.ShaderCode = .{ .spirv = if (abi.spirv_is_1_1) &@\"blur.words_1_1\" else &@\"blur.words\", .spirv_1_1 = if (abi.spirv_1_1) &@\"blur.words_1_1\" else &.{}, .reflection = &@\"blur.reflection\" };",
         "pub const draw: abi.ShaderCode",
         "0x07230203,",
         ".kind = .uniform_buffer, .min_binding_size = 16, .sample_type = 0, .view_dimension = 0, .multisampled = 0, .storage_format = 0, .storage_access = 0 }",
@@ -408,6 +427,22 @@ test "a set compiles to a module of words and reflection that is valid Zig" {
     var tree = try std.zig.Ast.parse(std.testing.allocator, z, .{});
     defer tree.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 0), tree.errors.len);
+}
+
+test "a shader whose Vulkan 1.1 words differ carries them, chosen at comptime by abi.spirv_1_1 and abi.spirv_is_1_1; one whose words do not, none" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cut = "@fragment fn fs(@location(0) v: f32) -> @location(0) vec4f { if (v < 0.0) { discard; } return vec4f(v); }\n";
+    for ([_]Format{ .spirv, .spirv_dxil }) |format| {
+        const text = try generated(tmp.dir, &.{ "cut", "draw" }, &.{ cut, fixture_render }, format);
+        defer std.testing.allocator.free(text);
+        try expectHas(text, "const @\"cut.words_1_1\" = [_]u32{\n    0x07230203,");
+        try expectHas(text, "pub const cut: abi.ShaderCode = .{ .spirv = if (abi.spirv_is_1_1) &@\"cut.words_1_1\" else &@\"cut.words\", .spirv_1_1 = if (abi.spirv_1_1) &@\"cut.words_1_1\" else &.{}, ");
+        try std.testing.expect(std.mem.find(u8, text, "draw.words_1_1") == null);
+    }
+    const dxil_text = try generated(tmp.dir, &.{"cut"}, &.{cut}, .dxil);
+    defer std.testing.allocator.free(dxil_text);
+    try std.testing.expect(std.mem.find(u8, dxil_text, "words_1_1") == null);
 }
 
 test "debug names are in the words unless turned off" {
@@ -509,7 +544,7 @@ test "with DXIL a shader embeds one container per entry point, written beside th
     try std.testing.expectEqualStrings("DXBC", container[0..4]);
     const both = try generated(tmp.dir, &.{"blur"}, &.{fixture_compute}, .spirv_dxil);
     defer std.testing.allocator.free(both);
-    try expectHas(both, "pub const blur: abi.ShaderCode = .{ .spirv = &@\"blur.words\", .dxil = &@\"blur.dxil\", .reflection = &@\"blur.reflection\" };");
+    try expectHas(both, "pub const blur: abi.ShaderCode = .{ .spirv = if (abi.spirv_is_1_1) &@\"blur.words_1_1\" else &@\"blur.words\", .spirv_1_1 = if (abi.spirv_1_1) &@\"blur.words_1_1\" else &.{}, .dxil = &@\"blur.dxil\", .reflection = &@\"blur.reflection\" };");
 }
 
 test "a shader DXIL cannot hold fails the set under its name" {

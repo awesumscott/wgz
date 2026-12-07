@@ -453,8 +453,14 @@ pub const Device = struct {
         self.fns.vkDestroySampler.?(self.handle, s.handle, null);
     }
 
-    /// The shader module of the SPIR-V `words`.
-    pub fn createShaderModule(self: *Device, words: []const u32) hal.Error!ShaderModule {
+    /// The words of `src` this device takes: on the Vulkan 1.1 path its 1.1 words, unless it has none because they are the same.
+    pub fn spirvOf(self: *const Device, src: hal.ShaderSource) []const u32 {
+        return if (self.fallback and src.words_1_1.len != 0) src.words_1_1 else src.words;
+    }
+
+    /// The shader module of the SPIR-V of `src` this device takes (`spirvOf`).
+    pub fn createShaderModule(self: *Device, src: hal.ShaderSource) hal.Error!ShaderModule {
+        const words = self.spirvOf(src);
         const info: vc.VkShaderModuleCreateInfo = .{
             .sType = vc.VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
             .codeSize = words.len * 4,
@@ -756,6 +762,17 @@ test "a loss names the Vulkan command that failed" {
     try std.testing.expectEqualStrings("vkCreateSwapchainKHR", dev.callName(.create_swapchain));
     try std.testing.expectEqualStrings("vkAcquireNextImageKHR", dev.callName(.acquire));
     try std.testing.expectEqualStrings("vkQueuePresentKHR", dev.callName(.present));
+}
+
+test "a device on the 1.1 path takes a module's 1.1 words, or its words when it has none; the 1.3 path its words" {
+    const words = [_]u32{ 1, 2 };
+    const words_1_1 = [_]u32{ 3, 4, 5 };
+    var dev: Device = undefined;
+    dev.fallback = true;
+    try std.testing.expectEqualSlices(u32, &words_1_1, dev.spirvOf(.{ .words = &words, .words_1_1 = &words_1_1, .dxil = null }));
+    try std.testing.expectEqualSlices(u32, &words, dev.spirvOf(.{ .words = &words, .dxil = null }));
+    dev.fallback = false;
+    try std.testing.expectEqualSlices(u32, &words, dev.spirvOf(.{ .words = &words, .words_1_1 = &words_1_1, .dxil = null }));
 }
 
 test "a device enables the Vulkan 1.2 and 1.3 features of the 1.1 path's pieces not built, and no structure that enables nothing" {

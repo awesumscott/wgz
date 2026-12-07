@@ -57,6 +57,8 @@ pub const Source = union(enum) {
     ok: struct {
         /// The SPIR-V words (Vulkan's payload); empty when the descriptor has none.
         words: []const u32,
+        /// The SPIR-V words for a Vulkan 1.1 device (`abi.WgzShaderSourceSPIRV11`); empty when `words` serve it too.
+        words_1_1: []const u32,
         /// One DXIL container per entry point (D3D12's payload); null when the descriptor has none.
         dxil: ?[]const abi.WgzDxilEntry,
         reflection: *const abi.WgzShaderReflection,
@@ -68,6 +70,7 @@ pub const Source = union(enum) {
 /// it as such.
 pub fn sourceFrom(desc: *const c.WGPUShaderModuleDescriptor) Source {
     var spirv: ?*const c.WGPUShaderSourceSPIRV = null;
+    var spirv_1_1: ?*const abi.WgzShaderSourceSPIRV11 = null;
     var dxil: ?*const abi.WgzShaderSourceDXIL = null;
     var reflection: ?*const abi.WgzShaderReflection = null;
     var node: ?*const c.WGPUChainedStruct = desc.nextInChain;
@@ -76,10 +79,12 @@ pub fn sourceFrom(desc: *const c.WGPUShaderModuleDescriptor) Source {
             c.WGPUSType_ShaderSourceWGSL => return .{ .bad = .init("WGSL is not accepted by the port; shaders are compiled at build time") },
             c.WGPUSType_ShaderSourceSPIRV => spirv = @ptrCast(@alignCast(n)),
             abi.s_type_dxil => dxil = @ptrCast(@alignCast(n)),
+            abi.s_type_spirv_1_1 => spirv_1_1 = @ptrCast(@alignCast(n)),
             abi.s_type_reflection => reflection = @ptrCast(@alignCast(n)),
             else => {},
         }
     }
+    if (spirv_1_1 != null and spirv == null) return .{ .bad = .init("the descriptor has SPIR-V for Vulkan 1.1 without its SPIR-V") };
     if (spirv == null and dxil == null) return .{ .bad = .init("the descriptor has no SPIR-V or DXIL source") };
     const refl = reflection orelse return .{ .bad = .init("the source has no reflection chained with it (shaders come from the build's shader step)") };
     if (refl.version != abi.abi_version) return .{ .bad = .print("the reflection has version {d}; the port reads version {d}", .{ refl.version, abi.abi_version }) };
@@ -89,9 +94,15 @@ pub fn sourceFrom(desc: *const c.WGPUShaderModuleDescriptor) Source {
         words = src.code[0..src.codeSize];
         if (words[0] != spirv_magic) return .{ .bad = .init("the source is not SPIR-V (wrong magic number)") };
     }
+    var words_1_1: []const u32 = &.{};
+    if (spirv_1_1) |src| {
+        if (src.code_size < header_words) return .{ .bad = .init("the SPIR-V for Vulkan 1.1 is shorter than a SPIR-V header") };
+        words_1_1 = src.code[0..src.code_size];
+        if (words_1_1[0] != spirv_magic) return .{ .bad = .init("the SPIR-V for Vulkan 1.1 is not SPIR-V (wrong magic number)") };
+    }
     const entries: ?[]const abi.WgzDxilEntry = if (dxil) |d| d.entries[0..d.entry_count] else null;
     if (entries) |e| if (e.len != refl.entry_point_count) return .{ .bad = .print("the DXIL source has {d} containers for the reflection's {d} entry points", .{ e.len, refl.entry_point_count }) };
-    return .{ .ok = .{ .words = words, .dxil = entries, .reflection = refl } };
+    return .{ .ok = .{ .words = words, .words_1_1 = words_1_1, .dxil = entries, .reflection = refl } };
 }
 
 /// Why a module with SPIR-V (`spirv`) and DXIL (`dxil`) or not cannot be made on a device of `backend`: Vulkan takes SPIR-V, D3D12
@@ -201,7 +212,7 @@ pub const ShaderModule = struct {
         self.entries = list;
         self.needs = needsOf(src.words);
         if (list.len == 0) return;
-        self.hal = dev.hal.createShaderModule(.{ .words = src.words, .dxil = src.dxil }) catch |e| {
+        self.hal = dev.hal.createShaderModule(.{ .words = src.words, .words_1_1 = src.words_1_1, .dxil = src.dxil }) catch |e| {
             dev.failCreation("wgpuDeviceCreateShaderModule", "shader module", e);
             return e;
         };
@@ -324,6 +335,28 @@ test "a descriptor may carry DXIL instead of SPIR-V, or both, with one container
     try testing.expect(both.words.len == 5 and both.dxil.?.len == 1);
     dxil.entry_count = 0;
     try testing.expectEqualStrings("the DXIL source has 0 containers for the reflection's 1 entry points", sourceFrom(&desc).bad.text());
+}
+
+test "a descriptor may carry SPIR-V for a Vulkan 1.1 device beside its SPIR-V, never alone, and checked as SPIR-V" {
+    const words = [_]u32{ spirv_magic, 0, 0, 0, 0 };
+    var words_1_1 = [_]u32{ spirv_magic, 0, 0, 0, 0, 0 };
+    var refl = reflectionWith(abi.abi_version);
+    var v11: abi.WgzShaderSourceSPIRV11 = .{ .chain = .{ .next = &refl.chain, .sType = abi.s_type_spirv_1_1 }, .code_size = words_1_1.len, .code = &words_1_1 };
+    var spirv: c.WGPUShaderSourceSPIRV = .{ .chain = .{ .next = &v11.chain, .sType = c.WGPUSType_ShaderSourceSPIRV }, .codeSize = words.len, .code = &words };
+    var desc: c.WGPUShaderModuleDescriptor = .{ .nextInChain = &spirv.chain };
+    const both = sourceFrom(&desc).ok;
+    try testing.expect(both.words.len == 5 and both.words_1_1.len == 6);
+    // Without it, the 1.1 words are empty: the module's words serve both paths.
+    spirv.chain.next = &refl.chain;
+    try testing.expectEqual(@as(usize, 0), sourceFrom(&desc).ok.words_1_1.len);
+    desc.nextInChain = &v11.chain;
+    try testing.expectEqualStrings("the descriptor has SPIR-V for Vulkan 1.1 without its SPIR-V", sourceFrom(&desc).bad.text());
+    spirv.chain.next = &v11.chain;
+    desc.nextInChain = &spirv.chain;
+    words_1_1[0] = 0x12345678;
+    try testing.expectEqualStrings("the SPIR-V for Vulkan 1.1 is not SPIR-V (wrong magic number)", sourceFrom(&desc).bad.text());
+    v11.code_size = 4;
+    try testing.expectEqualStrings("the SPIR-V for Vulkan 1.1 is shorter than a SPIR-V header", sourceFrom(&desc).bad.text());
 }
 
 test "DXIL with an unavailable container is no DXIL to D3D12" {

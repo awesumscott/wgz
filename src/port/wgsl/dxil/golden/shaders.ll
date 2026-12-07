@@ -1143,6 +1143,190 @@ attributes #0 = { nounwind }
 !20 = void ()* @fs
 !21 = !"fs"
 !22 = !{!20, !21, !19, null, null}
+=== shader acid_discard ===
+; entry vs (vertex)
+%wgz.system = type { [2 x i32] }
+%dx.types.Handle = type { i8* }
+%dx.types.CBufRet.i32 = type { i32, i32, i32, i32 }
+
+define void @vs() {
+bb0:
+  %0 = alloca [6 x float], align 4
+  %1 = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 2, i32 0, i32 0, i1 false)
+  %2 = call i32 @dx.op.loadInput.i32(i32 4, i32 0, i32 0, i8 0, i32 undef)
+  %3 = call %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32 59, %dx.types.Handle %1, i32 0)
+  %4 = extractvalue %dx.types.CBufRet.i32 %3, 0
+  %5 = add i32 %2, %4
+  %6 = getelementptr [6 x float], [6 x float]* %0, i32 0, i32 0
+  store float -1, float* %6, align 4
+  %7 = getelementptr [6 x float], [6 x float]* %0, i32 0, i32 1
+  store float -1, float* %7, align 4
+  %8 = getelementptr [6 x float], [6 x float]* %0, i32 0, i32 2
+  store float 3, float* %8, align 4
+  %9 = getelementptr [6 x float], [6 x float]* %0, i32 0, i32 3
+  store float -1, float* %9, align 4
+  %10 = getelementptr [6 x float], [6 x float]* %0, i32 0, i32 4
+  store float -1, float* %10, align 4
+  %11 = getelementptr [6 x float], [6 x float]* %0, i32 0, i32 5
+  store float 3, float* %11, align 4
+  %12 = call i32 @dx.op.binary.i32(i32 40, i32 %5, i32 2)
+  %13 = mul i32 %12, 2
+  %14 = getelementptr [6 x float], [6 x float]* %0, i32 0, i32 %13
+  %15 = load float, float* %14, align 4
+  %16 = mul i32 %12, 2
+  %17 = add i32 %16, 1
+  %18 = getelementptr [6 x float], [6 x float]* %0, i32 0, i32 %17
+  %19 = load float, float* %18, align 4
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 0, float %15)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 1, float %19)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 2, float 0)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 3, float 1)
+  ret void
+}
+
+declare %dx.types.Handle @dx.op.createHandle(i32, i8, i32, i32, i1) #0
+declare i32 @dx.op.loadInput.i32(i32, i32, i32, i8, i32) #1
+declare %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32, %dx.types.Handle, i32) #0
+declare i32 @dx.op.binary.i32(i32, i32, i32) #1
+declare void @dx.op.storeOutput.f32(i32, i32, i32, i8, float) #2
+
+attributes #0 = { nounwind readonly }
+attributes #1 = { nounwind readnone }
+attributes #2 = { nounwind }
+
+!dx.version = !{!2}
+!dx.valver = !{!4}
+!dx.shaderModel = !{!7}
+!dx.resources = !{!14}
+!dx.entryPoints = !{!34}
+!0 = i32 1
+!1 = i32 0
+!2 = !{!0, !1}
+!3 = i32 10
+!4 = !{!0, !3}
+!5 = !"vs"
+!6 = i32 6
+!7 = !{!5, !6, !1}
+!8 = i1 false
+!9 = %wgz.system* undef
+!10 = !"wgz.system"
+!11 = i32 8
+!12 = !{!1, !9, !10, !11, !1, !0, !11, null}
+!13 = !{!12}
+!14 = !{null, null, !13, null}
+!15 = i32 3
+!16 = !{!15, !0}
+!17 = !"SV_VertexID"
+!18 = i8 5
+!19 = i8 1
+!20 = !{!1}
+!21 = i8 0
+!22 = !{!1, !17, !18, !19, !20, !21, !0, !19, !1, !21, !16}
+!23 = !{!22}
+!24 = i32 15
+!25 = !{!15, !24}
+!26 = !"SV_Position"
+!27 = i8 9
+!28 = i8 3
+!29 = i8 4
+!30 = !{!1, !26, !27, !28, !20, !29, !0, !29, !1, !21, !25}
+!31 = !{!30}
+!32 = !{!23, !31, null}
+!33 = void ()* @vs
+!34 = !{!33, !5, !32, !14, null}
+; entry fs (fragment)
+define void @fs() {
+bb0:
+  %0 = call float @dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 0, i32 undef)
+  %1 = call float @dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 1, i32 undef)
+  %2 = call float @dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 2, i32 undef)
+  %3 = call float @dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 3, i32 undef)
+  %4 = fcmp oeq float %0, %0
+  %5 = fcmp oeq float %1, %1
+  %6 = select i1 %4, float %0, float 0
+  %7 = select i1 %5, float %1, float 0
+  %8 = call float @dx.op.binary.f32(i32 35, float %6, float 0)
+  %9 = call float @dx.op.binary.f32(i32 36, float %8, float 4294967000)
+  %10 = call float @dx.op.binary.f32(i32 35, float %7, float 0)
+  %11 = call float @dx.op.binary.f32(i32 36, float %10, float 4294967000)
+  %12 = fptoui float %9 to i32
+  %13 = fptoui float %11 to i32
+  %14 = fcmp oge float %6, 4294967300
+  %15 = fcmp oge float %7, 4294967300
+  %16 = select i1 %14, i32 -1, i32 %12
+  %17 = select i1 %15, i32 -1, i32 %13
+  %18 = and i32 %16, 1
+  %19 = icmp eq i32 %18, 1
+  br i1 %19, label bb1, label bb2
+bb1:
+  %20 = and i32 %17, 1
+  %21 = icmp eq i32 %20, 1
+  br label bb2
+bb2:
+  %22 = phi i1 [ %19, bb0 ], [ %21, bb1 ]
+  br i1 %22, label bb3, label bb4
+bb3:
+  call void @dx.op.discard(i32 82, i1 true)
+  br label bb4
+bb4:
+  %23 = fmul float %0, %0
+  %24 = fdiv float %23, 128
+  %25 = fmul float %1, %1
+  %26 = fdiv float %25, 256
+  %27 = fadd float %24, %26
+  %28 = call float @dx.op.unary.f32(i32 83, float %27)
+  %29 = call float @dx.op.unary.f32(i32 6, float %28)
+  %30 = call float @dx.op.unary.f32(i32 84, float %27)
+  %31 = call float @dx.op.unary.f32(i32 6, float %30)
+  %32 = fadd float %29, %31
+  %33 = call float @dx.op.unary.f32(i32 22, float %27)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 0, float %32)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 1, float %33)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 2, float 0.25)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 3, float 1)
+  ret void
+}
+
+declare float @dx.op.loadInput.f32(i32, i32, i32, i8, i32) #0
+declare float @dx.op.binary.f32(i32, float, float) #0
+declare void @dx.op.discard(i32, i1) #1
+declare float @dx.op.unary.f32(i32, float) #0
+declare void @dx.op.storeOutput.f32(i32, i32, i32, i8, float) #1
+
+attributes #0 = { nounwind readnone }
+attributes #1 = { nounwind }
+
+!dx.version = !{!2}
+!dx.valver = !{!4}
+!dx.shaderModel = !{!7}
+!dx.entryPoints = !{!26}
+!0 = i32 1
+!1 = i32 0
+!2 = !{!0, !1}
+!3 = i32 10
+!4 = !{!0, !3}
+!5 = !"ps"
+!6 = i32 6
+!7 = !{!5, !6, !1}
+!8 = i32 3
+!9 = i32 15
+!10 = !{!8, !9}
+!11 = !"SV_Position"
+!12 = i8 9
+!13 = i8 3
+!14 = !{!1}
+!15 = i8 4
+!16 = i8 0
+!17 = !{!1, !11, !12, !13, !14, !15, !0, !15, !1, !16, !10}
+!18 = !{!17}
+!19 = !"SV_Target"
+!20 = i8 16
+!21 = !{!1, !19, !12, !20, !14, !16, !0, !15, !1, !16, !10}
+!22 = !{!21}
+!23 = !{!18, !22, null}
+!24 = void ()* @fs
+!25 = !"fs"
+!26 = !{!24, !25, !23, null, null}
 === shader acid_blend ===
 ; entry vs (vertex)
 %wgz.system = type { [2 x i32] }
@@ -2365,6 +2549,204 @@ attributes #2 = { nounwind }
 !15 = i64 16
 !16 = i32 4
 !17 = i32 8
+!18 = !{!17, !0, !0}
+!19 = !{!1, !15, !16, !18}
+!20 = void ()* @main
+!21 = !"main"
+!22 = !{!20, !21, null, !14, !19}
+=== shader workgroup_zero ===
+; entry main (compute)
+%struct.RWByteAddressBuffer = type { i32 }
+%dx.types.Handle = type { i8* }
+
+@w.0 = external addrspace(3) global [120 x i32], align 4
+@w.1 = external addrspace(3) global [80 x i32], align 4
+@one = external addrspace(3) global i32, align 4
+
+define void @main() {
+bb0:
+  %0 = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 1, i32 0, i32 0, i1 false)
+  %1 = call i32 @dx.op.flattenedThreadIdInGroup.i32(i32 96)
+  %2 = call i32 @dx.op.groupId.i32(i32 94, i32 0)
+  %3 = call i32 @dx.op.groupId.i32(i32 94, i32 1)
+  %4 = call i32 @dx.op.groupId.i32(i32 94, i32 2)
+  %5 = icmp eq i32 %1, 0
+  br i1 %5, label bb1, label bb2
+bb1:
+  store i32 0, i32 addrspace(3)* @one, align 4
+  br label bb2
+bb2:
+  br label bb3
+bb3:
+  %6 = phi i32 [ %1, bb2 ], [ %15, bb6 ]
+  %7 = icmp uge i32 %6, 120
+  br i1 %7, label bb4, label bb5
+bb4:
+  br label bb7
+bb5:
+  %8 = udiv i32 %6, 3
+  %9 = call i32 @dx.op.binary.i32(i32 40, i32 %8, i32 39)
+  %10 = urem i32 %6, 3
+  %11 = call i32 @dx.op.binary.i32(i32 40, i32 %10, i32 2)
+  %12 = mul i32 %9, 3
+  %13 = add i32 %12, %11
+  %14 = getelementptr [120 x i32], [120 x i32] addrspace(3)* @w.0, i32 0, i32 %13
+  store i32 0, i32 addrspace(3)* %14, align 4
+  br label bb6
+bb6:
+  %15 = add i32 %6, 16
+  br label bb3
+bb7:
+  br label bb8
+bb8:
+  %16 = phi i32 [ %1, bb7 ], [ %24, bb11 ]
+  %17 = icmp uge i32 %16, 40
+  br i1 %17, label bb9, label bb10
+bb9:
+  br label bb12
+bb10:
+  %18 = call i32 @dx.op.binary.i32(i32 40, i32 %16, i32 39)
+  %19 = mul i32 %18, 2
+  %20 = getelementptr [80 x i32], [80 x i32] addrspace(3)* @w.1, i32 0, i32 %19
+  store i32 0, i32 addrspace(3)* %20, align 4
+  %21 = mul i32 %18, 2
+  %22 = add i32 %21, 1
+  %23 = getelementptr [80 x i32], [80 x i32] addrspace(3)* @w.1, i32 0, i32 %22
+  store i32 0, i32 addrspace(3)* %23, align 4
+  br label bb11
+bb11:
+  %24 = add i32 %16, 16
+  br label bb8
+bb12:
+  call void @dx.op.barrier(i32 80, i32 9)
+  br label bb13
+bb13:
+  %25 = phi i32 [ %1, bb12 ], [ %57, bb16 ]
+  %26 = phi i32 [ 0, bb12 ], [ %56, bb16 ]
+  %27 = icmp ult i32 %25, 40
+  %28 = xor i1 %27, true
+  br i1 %28, label bb14, label bb15
+bb14:
+  br label bb17
+bb15:
+  %29 = call i32 @dx.op.binary.i32(i32 40, i32 %25, i32 39)
+  %30 = mul i32 %29, 3
+  %31 = getelementptr [120 x i32], [120 x i32] addrspace(3)* @w.0, i32 0, i32 %30
+  %32 = load i32, i32 addrspace(3)* %31, align 4
+  %33 = call i32 @dx.op.binary.i32(i32 40, i32 %25, i32 39)
+  %34 = mul i32 %33, 3
+  %35 = add i32 %34, 1
+  %36 = getelementptr [120 x i32], [120 x i32] addrspace(3)* @w.0, i32 0, i32 %35
+  %37 = load i32, i32 addrspace(3)* %36, align 4
+  %38 = add i32 %32, %37
+  %39 = call i32 @dx.op.binary.i32(i32 40, i32 %25, i32 39)
+  %40 = mul i32 %39, 3
+  %41 = add i32 %40, 2
+  %42 = getelementptr [120 x i32], [120 x i32] addrspace(3)* @w.0, i32 0, i32 %41
+  %43 = load i32, i32 addrspace(3)* %42, align 4
+  %44 = add i32 %38, %43
+  %45 = call i32 @dx.op.binary.i32(i32 40, i32 %25, i32 39)
+  %46 = mul i32 %45, 2
+  %47 = getelementptr [80 x i32], [80 x i32] addrspace(3)* @w.1, i32 0, i32 %46
+  %48 = load i32, i32 addrspace(3)* %47, align 4
+  %49 = add i32 %44, %48
+  %50 = call i32 @dx.op.binary.i32(i32 40, i32 %25, i32 39)
+  %51 = mul i32 %50, 2
+  %52 = add i32 %51, 1
+  %53 = getelementptr [80 x i32], [80 x i32] addrspace(3)* @w.1, i32 0, i32 %52
+  %54 = load i32, i32 addrspace(3)* %53, align 4
+  %55 = add i32 %49, %54
+  %56 = add i32 %26, %55
+  br label bb16
+bb16:
+  %57 = add i32 %25, 16
+  br label bb13
+bb17:
+  %58 = icmp eq i32 %1, 0
+  br i1 %58, label bb18, label bb19
+bb18:
+  %59 = load i32, i32 addrspace(3)* @one, align 4
+  %60 = add i32 %26, %59
+  store i32 11, i32 addrspace(3)* @one, align 4
+  br label bb19
+bb19:
+  %61 = phi i32 [ %26, bb17 ], [ %60, bb18 ]
+  %62 = mul i32 %2, 16
+  %63 = add i32 %62, %1
+  %64 = mul i32 %63, 4
+  call void @dx.op.bufferStore.i32(i32 69, %dx.types.Handle %0, i32 %64, i32 undef, i32 %61, i32 undef, i32 undef, i32 undef, i8 1)
+  br label bb20
+bb20:
+  %65 = phi i32 [ %1, bb19 ], [ %83, bb23 ]
+  %66 = icmp ult i32 %65, 40
+  %67 = xor i1 %66, true
+  br i1 %67, label bb21, label bb22
+bb21:
+  br label bb24
+bb22:
+  %68 = call i32 @dx.op.binary.i32(i32 40, i32 %65, i32 39)
+  %69 = add i32 %65, 1
+  %70 = mul i32 %68, 3
+  %71 = getelementptr [120 x i32], [120 x i32] addrspace(3)* @w.0, i32 0, i32 %70
+  store i32 %69, i32 addrspace(3)* %71, align 4
+  %72 = mul i32 %68, 3
+  %73 = add i32 %72, 1
+  %74 = getelementptr [120 x i32], [120 x i32] addrspace(3)* @w.0, i32 0, i32 %73
+  store i32 7, i32 addrspace(3)* %74, align 4
+  %75 = mul i32 %68, 3
+  %76 = add i32 %75, 2
+  %77 = getelementptr [120 x i32], [120 x i32] addrspace(3)* @w.0, i32 0, i32 %76
+  store i32 9, i32 addrspace(3)* %77, align 4
+  %78 = mul i32 %68, 2
+  %79 = getelementptr [80 x i32], [80 x i32] addrspace(3)* @w.1, i32 0, i32 %78
+  store i32 3, i32 addrspace(3)* %79, align 4
+  %80 = mul i32 %68, 2
+  %81 = add i32 %80, 1
+  %82 = getelementptr [80 x i32], [80 x i32] addrspace(3)* @w.1, i32 0, i32 %81
+  store i32 5, i32 addrspace(3)* %82, align 4
+  br label bb23
+bb23:
+  %83 = add i32 %65, 16
+  br label bb20
+bb24:
+  ret void
+}
+
+declare %dx.types.Handle @dx.op.createHandle(i32, i8, i32, i32, i1) #0
+declare i32 @dx.op.flattenedThreadIdInGroup.i32(i32) #1
+declare i32 @dx.op.groupId.i32(i32, i32) #1
+declare i32 @dx.op.binary.i32(i32, i32, i32) #1
+declare void @dx.op.barrier(i32, i32) #2
+declare void @dx.op.bufferStore.i32(i32, %dx.types.Handle, i32, i32, i32, i32, i32, i32, i8) #3
+
+attributes #0 = { nounwind readonly }
+attributes #1 = { nounwind readnone }
+attributes #2 = { noduplicate nounwind }
+attributes #3 = { nounwind }
+
+!dx.version = !{!2}
+!dx.valver = !{!4}
+!dx.shaderModel = !{!7}
+!dx.resources = !{!14}
+!dx.entryPoints = !{!22}
+!0 = i32 1
+!1 = i32 0
+!2 = !{!0, !1}
+!3 = i32 10
+!4 = !{!0, !3}
+!5 = !"cs"
+!6 = i32 6
+!7 = !{!5, !6, !1}
+!8 = i1 false
+!9 = %struct.RWByteAddressBuffer* undef
+!10 = !"out"
+!11 = i32 11
+!12 = !{!1, !9, !10, !1, !1, !0, !11, !8, !8, !8, null}
+!13 = !{!12}
+!14 = !{null, !13, null, null}
+!15 = i64 16
+!16 = i32 4
+!17 = i32 16
 !18 = !{!17, !0, !0}
 !19 = !{!1, !15, !16, !18}
 !20 = void ()* @main

@@ -905,6 +905,8 @@ const impl = struct {
         device_version = physical_versions[deviceIndex(physical)];
         seen.device_extension_count = info.*.enabledExtensionCount;
         seen.device_queue_family = info.*.pQueueCreateInfos[0].queueFamilyIndex;
+        // What this device enables of Vulkan 1.2 and 1.3: nothing unless its chain says so.
+        inline for (.{ "timeline_semaphore_enabled", "uniform_standard_layout_enabled", "dynamic_rendering_enabled", "synchronization2_enabled", "maintenance4_enabled", "robust_image_access_enabled", "demote_enabled", "zero_init_workgroup_enabled" }) |name| @field(seen, name) = false;
         var node: [*c]const vc.VkBaseInStructure = @ptrCast(@alignCast(info.*.pNext));
         while (node != null) : (node = node.*.pNext) {
             switch (node.*.sType) {
@@ -1685,6 +1687,8 @@ const impl = struct {
         const i = freeSlot(&shaders) orelse return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
         // SPIR-V is whole words that start with the magic number.
         _ = gpu.bad(info.*.codeSize == 0 or info.*.codeSize % 4 != 0 or info.*.pCode[0] != 0x07230203, @src());
+        // A module may declare `DemoteToHelperInvocation` only on a device that enabled it (the 1.1 path's words never do).
+        _ = gpu.bad(declaresCapability(info.*.pCode[0 .. info.*.codeSize / 4], 5379) and !seen.demote_enabled, @src());
         shaders[i] = .{ .used = true, .bindings = scanBindings(info.*.pCode[0 .. info.*.codeSize / 4]) };
         out.* = handle(vc.VkShaderModule, shader_tag + i * 8);
         seen.live_shaders += 1;
@@ -2714,6 +2718,15 @@ const Shader = struct { used: bool = false, bindings: BindingBits = .{} };
 
 /// Reads which bindings the SPIR-V in `words` declares and whether they are `NonWritable` (decorations only: ids that carry both a
 /// `DescriptorSet` and a `Binding`). Anything that does not parse as SPIR-V gives no bindings.
+/// Whether the module `words` declares capability `cap` (its `OpCapability` instructions, two words each, come first).
+fn declaresCapability(words: []const u32, cap: u32) bool {
+    var at: usize = 5;
+    while (at + 1 < words.len and words[at] == (2 << 16) | 17) : (at += 2) {
+        if (words[at + 1] == cap) return true;
+    }
+    return false;
+}
+
 fn scanBindings(words: []const u32) BindingBits {
     const Dec = struct { id: u32, set: ?u32 = null, binding: ?u32 = null, read_only: bool = false };
     var found: [128]Dec = undefined;
