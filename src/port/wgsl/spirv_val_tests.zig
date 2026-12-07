@@ -164,13 +164,27 @@ test "spirv-val accepts the workgroup-zeroing pass's output: the zero stores and
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    const result = try wgsl.compile(a, .{ .path = "zero.wgsl", .text = "struct S { v: vec2f, n: array<u32, 3> }\nvar<workgroup> w: array<S, 2>;\n@compute @workgroup_size(4) fn main() { w[1].n[2] = 5u; }" });
+    // Arrays through structs and arrays of arrays zeroed in strided loops (S.n: 15 elements for 4 invocations), a short array
+    // under an `if`, a matrix by invocation 0.
+    const result = try wgsl.compile(a, .{ .path = "zero.wgsl", .text =
+        \\struct S { v: vec2f, n: array<u32, 3> }
+        \\var<workgroup> w: array<S, 5>;
+        \\var<workgroup> m: array<array<i32, 4>, 3>;
+        \\var<workgroup> one: mat2x2f;
+        \\var<workgroup> few: array<bool, 2>;
+        \\@compute @workgroup_size(4) fn main() { w[1].n[2] = u32(m[2][1]) + u32(one[1].x) + u32(few[1]); }
+    });
     const zeroed = try wgsl.workgroup_init.zeroWorkgroup(a, result.module.?);
     const words = (try spirv.emit(a, &zeroed, .{})).words;
     try std.testing.expect(try spirv_tools.validate(a, words, .{}) == null);
     var barriers: usize = 0;
-    for (try spirv.reader.decode(a, words)) |in| barriers += @intFromBool(in.op == .ControlBarrier);
+    var loops: usize = 0;
+    for (try spirv.reader.decode(a, words)) |in| {
+        barriers += @intFromBool(in.op == .ControlBarrier);
+        loops += @intFromBool(in.op == .LoopMerge);
+    }
     try std.testing.expectEqual(@as(usize, 1), barriers);
+    try std.testing.expectEqual(@as(usize, 3), loops);
 }
 
 test "spirv-val accepts the modules naga refuses (sample_mask in both directions, a workgroup variable's zero initializer)" {

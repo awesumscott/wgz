@@ -103,6 +103,14 @@ pub fn payloadLack(backend: hal.Backend, spirv: bool, dxil: bool) ?[]const u8 {
     };
 }
 
+/// Whether a module's DXIL source (`entries`, null for none) can be made on D3D12: it has one and no container is unavailable
+/// (`abi.WgzDxilEntry.unavailable`).
+pub fn dxilUsable(entries: ?[]const abi.WgzDxilEntry) bool {
+    const list = entries orelse return false;
+    for (list) |e| if (e.size == 0) return false;
+    return true;
+}
+
 /// `WGPU_STRLEN`: a string view of this length is null-terminated.
 const string_length = std.math.maxInt(usize);
 
@@ -165,7 +173,7 @@ pub const ShaderModule = struct {
                 return error.Invalid;
             },
         };
-        if (payloadLack(std.meta.activeTag(dev.hal), src.words.len != 0, src.dxil != null)) |m| {
+        if (payloadLack(std.meta.activeTag(dev.hal), src.words.len != 0, dxilUsable(src.dxil))) |m| {
             dev.fail(.validation, "wgpuDeviceCreateShaderModule", "{s}", .{m});
             return error.Invalid;
         }
@@ -316,6 +324,15 @@ test "a descriptor may carry DXIL instead of SPIR-V, or both, with one container
     try testing.expect(both.words.len == 5 and both.dxil.?.len == 1);
     dxil.entry_count = 0;
     try testing.expectEqualStrings("the DXIL source has 0 containers for the reflection's 1 entry points", sourceFrom(&desc).bad.text());
+}
+
+test "DXIL with an unavailable container is no DXIL to D3D12" {
+    const good: abi.WgzDxilEntry = .{ .container = "DXBC", .size = 4, .system = .none };
+    const unavailable: abi.WgzDxilEntry = .unavailable;
+    try testing.expect(dxilUsable(&.{ good, good }));
+    try testing.expect(dxilUsable(&.{}));
+    try testing.expect(!dxilUsable(&.{ good, unavailable }));
+    try testing.expect(!dxilUsable(null));
 }
 
 test "each backend takes its own payload" {

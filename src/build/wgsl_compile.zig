@@ -10,7 +10,9 @@
 //! usage: wgsl_compile --format <wgsl|spirv|dxil|spirv_dxil> --dump <dir> --out <dir> --set <label> [--no-debug-names]
 //!
 //! On any error it prints every failing shader's diagnostics, each under `shader '<name>' of <label>:`, with positions in the dumped
-//! text (the composed text a browser would see), and exits 1 without writing anything.
+//! text (the composed text a browser would see), and exits 1 without writing anything. A shader the DXIL emitter refuses (a
+//! workgroup or location beyond D3D12's limits) is such an error in the `dxil` format; in `spirv_dxil` it keeps its SPIR-V and
+//! each entry point's container is `WgzDxilEntry.unavailable`, so only D3D12 refuses the module.
 const std = @import("std");
 const wgsl = @import("wgsl");
 
@@ -154,8 +156,9 @@ fn dxilFile(buf: []u8, name: []const u8, i: usize) []const u8 {
 
 /// Writes the Zig declarations of one shader in a compiled format: `pub const <name>: abi.ShaderCode`, and the private constants it
 /// points at (named with a `.`, which no shader name can contain). `words` are its SPIR-V when the format has SPIR-V; `dxil` its
-/// containers when it has DXIL, which the caller wrote beside `shaders.zig` as `dxilFile`s and the module embeds.
-fn writeShader(w: *std.Io.Writer, name: []const u8, format: Format, words: []const u32, dxil: []const wgsl.dxil.Entry, r: reflect.Reflection) std.Io.Writer.Error!void {
+/// containers when it has DXIL, which the caller wrote beside `shaders.zig` as `dxilFile`s and the module embeds, or null when the
+/// DXIL emitter refused the shader: then each entry point's container is `unavailable`.
+fn writeShader(w: *std.Io.Writer, name: []const u8, format: Format, words: []const u32, dxil: ?[]const wgsl.dxil.Entry, r: reflect.Reflection) std.Io.Writer.Error!void {
     if (format.hasSpirv()) {
         try w.print("const @\"{s}.words\" = [_]u32{{", .{name});
         for (words, 0..) |word, i| {
@@ -166,10 +169,12 @@ fn writeShader(w: *std.Io.Writer, name: []const u8, format: Format, words: []con
     }
     if (format.hasDxil()) {
         try w.print("const @\"{s}.dxil\" = [_]abi.WgzDxilEntry{{\n", .{name});
-        for (dxil, 0..) |e, i| {
-            var buf: [256]u8 = undefined;
-            try w.print("    .{{ .container = @embedFile(\"{f}\"), .size = {d}, .system = .{t} }},\n", .{ std.zig.fmtString(dxilFile(&buf, name, i)), e.bytes.len, e.system });
-        }
+        if (dxil) |list| {
+            for (list, 0..) |e, i| {
+                var buf: [256]u8 = undefined;
+                try w.print("    .{{ .container = @embedFile(\"{f}\"), .size = {d}, .system = .{t} }},\n", .{ std.zig.fmtString(dxilFile(&buf, name, i)), e.bytes.len, e.system });
+            }
+        } else for (r.entry_points) |_| try w.writeAll("    .unavailable,\n");
         try w.writeAll("};\n");
     }
     for (r.entry_points, 0..) |ep, i| {
@@ -273,20 +278,24 @@ fn compileAll(
         }
         // The reflection comes with the SPIR-V, which a DXIL-only build emits for it alone.
         const emitted = try spirv.emit(a, &module, .{ .debug_names = debug_names });
-        var dxil: []const wgsl.dxil.Entry = &.{};
+        var dxil: ?[]const wgsl.dxil.Entry = &.{};
         if (format.hasDxil()) {
-            const output = wgsl.dxil.emit(a, &module, .{}) catch |e| switch (e) {
+            if (wgsl.dxil.emit(a, &module, .{})) |output| {
+                dxil = output.entries;
+                for (output.entries, 0..) |entry, i| {
+                    var buf: [256]u8 = undefined;
+                    try blobs.writeFile(io, .{ .sub_path = dxilFile(&buf, name, i), .data = entry.bytes });
+                }
+            } else |e| switch (e) {
                 error.OutOfMemory => return e,
-                error.WorkgroupTooLarge, error.Unsupported => {
+                // With SPIR-V the shader still works on Vulkan, and D3D12 refuses it at run time.
+                error.WorkgroupTooLarge, error.LocationTooLarge, error.Unsupported => if (format.hasSpirv()) {
+                    dxil = null;
+                } else {
                     ok = false;
                     try err.print("shader '{s}' of {s}:\n{s}: DXIL: {t}\n", .{ name, set_label, src.path, e });
                     continue;
                 },
-            };
-            dxil = output.entries;
-            for (dxil, 0..) |entry, i| {
-                var buf: [256]u8 = undefined;
-                try blobs.writeFile(io, .{ .sub_path = dxilFile(&buf, name, i), .data = entry.bytes });
             }
         }
         try writeShader(out, name, format, emitted.words, dxil, emitted.reflection);
@@ -514,4 +523,14 @@ test "a shader DXIL cannot hold fails the set under its name" {
     try std.testing.expect(!try compileAll(std.testing.allocator, std.testing.io, tmp.dir, "src/shaders.zig", .dxil, true, tmp.dir, &out.writer, &err.writer));
     try std.testing.expect(std.mem.startsWith(u8, err.written(), "shader 'wide' of src/shaders.zig:\n"));
     try std.testing.expect(std.mem.endsWith(u8, err.written(), ": DXIL: WorkgroupTooLarge\n"));
+}
+
+test "with SPIR-V too, a shader DXIL cannot hold keeps its SPIR-V and has an unavailable container per entry point" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const text = try generated(tmp.dir, &.{"wide"}, &.{"@compute @workgroup_size(2048) fn main() {}\n@compute @workgroup_size(1) fn small() {}"}, .spirv_dxil);
+    defer std.testing.allocator.free(text);
+    try expectHas(text, "const @\"wide.dxil\" = [_]abi.WgzDxilEntry{\n    .unavailable,\n    .unavailable,\n};");
+    try expectHas(text, "pub const wide: abi.ShaderCode = .{ .spirv = &@\"wide.words\", .dxil = &@\"wide.dxil\", .reflection = &@\"wide.reflection\" };");
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "wide.0.dxil", .{}));
 }

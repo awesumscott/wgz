@@ -89,6 +89,12 @@ pub const Pool = struct {
         return slot.value_ptr.*;
     }
 
+    /// A copy of the pool with the same ids, interning into `gpa` (meant to be an arena) without touching `p`'s storage: how a
+    /// pass adds types to a module that shares `p` with others.
+    pub fn clone(p: *const Pool, gpa: Allocator) Allocator.Error!Pool {
+        return .{ .gpa = gpa, .list = try p.list.clone(gpa), .map = try p.map.clone(gpa), .structs = try p.structs.clone(gpa) };
+    }
+
     /// The type with id `id`.
     pub fn get(p: *const Pool, id: TypeId) Type {
         return p.list.items[@backingInt(id)];
@@ -374,6 +380,14 @@ test "the fixed ids and interning" {
     const s2 = try p.addStruct(11, "S", &.{.{ .name = "a", .type = .f32 }});
     try std.testing.expect(s1 != s2);
     try std.testing.expectEqualStrings("a", p.structInfo(s1).members[0].name);
+    // A clone keeps the ids and interns apart from its original.
+    var c = try p.clone(arena.allocator());
+    try std.testing.expectEqual(a, try c.vec(3, .f32));
+    const n = p.list.items.len;
+    const added = try c.vec(2, .bool);
+    try std.testing.expectEqual(n, p.list.items.len);
+    try std.testing.expectEqual(added, try p.vec(2, .bool));
+    try std.testing.expectEqualStrings("a", c.structInfo(s2).members[0].name);
 }
 
 test "names are Tint's" {

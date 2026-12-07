@@ -187,6 +187,16 @@ test "workgroup variables are group-shared globals, zeroed by the first invocati
     try std.testing.expectEqual(@as(u32, 2), std.mem.readInt(u32, psvInfo(e, 40)[0..4], .little));
 }
 
+test "a large workgroup array is zeroed by a loop each invocation runs, not a store per element" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const e = try emitOne(arena.allocator(), "var<workgroup> big: array<f32, 4096>;\n@compute @workgroup_size(64) fn main() { big[1] = 1.0; }");
+    try std.testing.expect(e.bytes.len < 4096);
+    // The loop's zero store and the shader's own.
+    try std.testing.expectEqual(@as(usize, 2), occurrences(e.listing, "store float "));
+    try expectLines(e.listing, &.{ "call void @dx.op.barrier(i32 80, i32 9)", "add i32 %", ", 64" });
+}
+
 test "compute built-ins are dx.op calls and the shader has no signature" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -248,6 +258,96 @@ test "fragment IO: front_facing, sample_index and sample_mask in, SV_Target, SV_
     try std.testing.expect(std.mem.indexOf(u8, e.listing, "dx.op.discard(").? < std.mem.lastIndexOf(u8, e.listing, "dx.op.storeOutput").?);
     // DepthOutput and SampleFrequency.
     try std.testing.expectEqualSlices(u8, &.{ 1, 1 }, psvInfo(e, 0)[0..2]);
+}
+
+/// One element of an `ISG1` or `OSG1` part: its name, semantic index and register (null outside the register file).
+const SigElement = struct { name: []const u8, index: u32, register: ?u32 };
+
+/// The elements of signature part `code`.
+fn sigElements(a: Allocator, e: Emitted, code: *const [4]u8) ![]SigElement {
+    const p = e.parts.part(code).?;
+    const n = std.mem.readInt(u32, p[0..4], .little);
+    const at = std.mem.readInt(u32, p[4..8], .little);
+    const out = try a.alloc(SigElement, n);
+    for (out, 0..) |*o, i| {
+        const el = p[at + 32 * i ..][0..32];
+        const name_at = std.mem.readInt(u32, el[4..8], .little);
+        const register = std.mem.readInt(u32, el[20..24], .little);
+        o.* = .{
+            .name = std.mem.sliceTo(p[name_at..], 0),
+            .index = std.mem.readInt(u32, el[8..12], .little),
+            .register = if (register == 0xffff_ffff) null else register,
+        };
+    }
+    return out;
+}
+
+test "a vertex output and the fragment input of the same location or SV_Position share a register, whatever either stage declares" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{
+        // The fragment shader reads a later location only, without position.
+        \\struct V { @builtin(position) p: vec4f, @location(0) a: vec4f, @location(1) b: vec2f }
+        \\@vertex fn vs() -> V { return V(vec4f(1.0), vec4f(2.0), vec2f(3.0)); }
+        \\@fragment fn fs(@location(1) b: vec2f) -> @location(0) vec4f { return vec4f(b, 0.0, 1.0); }
+        ,
+        // Position after the locations in the vertex shader, between them in the fragment shader.
+        \\struct V { @location(0) a: vec4f, @location(1) b: vec2f, @builtin(position) p: vec4f }
+        \\@vertex fn vs() -> V { return V(vec4f(2.0), vec2f(3.0), vec4f(1.0)); }
+        \\@fragment fn fs(@location(1) b: vec2f, @builtin(position) p: vec4f, @location(0) a: vec4f) -> @location(0) vec4f { return a + p + vec4f(b, 0.0, 1.0); }
+        ,
+        // front_facing before a location, locations out of order and with a gap.
+        \\struct V { @builtin(position) p: vec4f, @location(3) c: f32, @location(0) a: vec4f, @location(1) @interpolate(flat) k: u32 }
+        \\@vertex fn vs() -> V { return V(vec4f(1.0), 4.0, vec4f(2.0), 5u); }
+        \\@fragment fn fs(@builtin(front_facing) f: bool, @location(3) c: f32, @location(1) @interpolate(flat) k: u32) -> @location(0) vec4f { return vec4f(select(c, f32(k), f)); }
+        ,
+        // The fragment shader reads every location, in another order, and position last.
+        \\struct V { @location(1) b: vec2f, @builtin(position) p: vec4f, @location(0) a: vec4f }
+        \\@vertex fn vs() -> V { return V(vec2f(3.0), vec4f(1.0), vec4f(2.0)); }
+        \\@fragment fn fs(@location(0) a: vec4f, @location(1) b: vec2f, @builtin(position) p: vec4f) -> @location(0) vec4f { return a + p + vec4f(b, 0.0, 1.0); }
+    }) |src| {
+        const list = try emitAll(a, src);
+        const outs = try sigElements(a, list[0], "OSG1");
+        const ins = try sigElements(a, list[1], "ISG1");
+        var last_output: u32 = 0;
+        for (outs) |o| last_output = @max(last_output, o.register.?);
+        for (ins) |in| {
+            if (std.mem.eql(u8, in.name, "SV_IsFrontFace")) {
+                // A value the rasterizer makes comes after every register the vertex shader writes.
+                try std.testing.expect(in.register.? > last_output);
+                continue;
+            }
+            const out = for (outs) |o| {
+                if (std.mem.eql(u8, o.name, in.name) and o.index == in.index) break o;
+            } else return error.TestUnexpectedResult;
+            std.testing.expectEqual(out.register, in.register) catch |err| {
+                std.debug.print("{s}\n{s}{d}: vertex register {?d}, fragment register {?d}\n", .{ src, in.name, in.index, out.register, in.register });
+                return err;
+            };
+        }
+    }
+}
+
+test "an interstage location beyond D3D12's sixteen is refused" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{
+        "struct V { @builtin(position) p: vec4f, @location(16) x: f32 }\n@vertex fn vs() -> V { return V(vec4f(1.0), 2.0); }",
+        "@fragment fn fs(@location(16) x: vec4f) -> @location(0) vec4f { return x; }",
+    }) |src| {
+        const result = try wgsl.compile(a, .{ .path = "t.wgsl", .text = src });
+        try std.testing.expectError(error.LocationTooLarge, emit.emit(a, &result.module.?, .{}));
+    }
+    // A vertex input is matched by its name, not its register, so it may be any location.
+    const input = try wgsl.compile(a, .{ .path = "t.wgsl", .text = "@vertex fn vs(@location(20) p: vec4f) -> @builtin(position) vec4f { return p; }" });
+    _ = try emit.emit(a, &input.module.?, .{});
+    const highest = try emitAll(a, "struct V { @location(15) x: f32, @builtin(position) p: vec4f }\n@vertex fn vs() -> V { return V(2.0, vec4f(1.0)); }");
+    const elems = try sigElements(a, highest[0], "OSG1");
+    try std.testing.expectEqual(@as(?u32, 16), for (elems) |el| {
+        if (std.mem.eql(u8, el.name, "LOC")) break el.register;
+    } else null);
 }
 
 test "a fragment shader runs per sample for an input interpolated at sample rate" {
