@@ -485,7 +485,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M978VH2` DXIL X1: container, bitcode writer, validator hash, validator tool
+- [s] `01M978VH2` DXIL X1: container, bitcode writer, validator hash, validator tool
 
   <details><summary>src/port/wgsl/dxil/: bitcode.zig, container.zig, the validator hash…</summary>
 
@@ -494,6 +494,8 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
   Accepts: the hash over checked-in DXC-built containers equals their digests; a hand-built empty compute shader passes DXC's validator; the reader round-trips the writer's output; the package contents and hashed byte range recorded in the doc.
 
   Design: docs/design/d3d12-backend.md.
+
+  Landed 25d8295. Follow-up for X2/X3 or the gate: dxil_val_tests is not in the coverage step, so dxc.zig is unmeasured (spirv_val is in coverage); add it.
 
   </details>
 
