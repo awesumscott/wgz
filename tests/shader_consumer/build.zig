@@ -1,19 +1,18 @@
 //! A package that consumes wgz the way an external dependent does: a path dependency, `shaderModule` calls (its own set and sets in
 //! the `sets` package), `wgz_input` from the same dependency as `wgz`, and a test that checks what the generated modules hold. wgz's
 //! own `zig build test` runs this build, so the helper cannot rot unseen.
-//! `-Doptimize`, `-Dgpu-impl` and `-Dshader-format` are forwarded to wgz like any dependent does.
+//! wgz's options (`-Dgpu-impl`, `-Dport-validation`, `-Dshader-format`, ...) reach wgz through `wgz_build.depArgs`, as any dependent
+//! passes them: this file names none of them.
 const std = @import("std");
 const wgz_build = @import("wgz");
 
 pub fn build(b: *std.Build) !void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    const dep_args = .{
-        .target = target,
-        .optimize = optimize,
-        .@"gpu-impl" = wgz_build.gpuImplOption(b),
-        .@"shader-format" = wgz_build.shaderFormatOption(b),
-    };
+    const dep_args = wgz_build.depArgs(b, target, optimize);
+    // What the test expects of `gpu.validates`: `-Dport-validation`, when given, as wgz declared and read it.
+    const expect = b.addOptions();
+    expect.addOption(?bool, "port_validation", wgz_build.options(b).@"port-validation");
     const wgz = try wgz_build.dependencyModule(b, "wgz", "wgz", dep_args);
     // From the same wgz instance as `wgz`, as every dependent that takes both must (two instances would compile input.zig twice).
     const wgz_input = try wgz_build.dependencyModule(b, "wgz", "wgz_input", dep_args);
@@ -43,13 +42,14 @@ pub fn build(b: *std.Build) !void {
             .{ .name = "sets_shaders_dep", .module = sets_shaders_dep },
             .{ .name = "sets_other", .module = sets_other },
             .{ .name = "tiers", .module = tiers },
+            .{ .name = "expect", .module = expect.createModule() },
         },
     }) });
     b.step("test", "Check the generated shader module").dependOn(&b.addRunArtifact(tests).step);
 
     // The same tiers set built for the browser: `src/wasm_check.zig` asserts at comptime what a web build gets.
     const wasm_target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding });
-    const wasm_args = .{ .target = wasm_target, .optimize = optimize };
+    const wasm_args = wgz_build.depArgs(b, wasm_target, optimize);
     const wasm = b.addExecutable(.{
         .name = "wasm_check",
         .root_module = b.createModule(.{
@@ -65,6 +65,22 @@ pub fn build(b: *std.Build) !void {
     wasm.entry = .disabled;
     wasm.rdynamic = true;
     b.step("wasm", "Compile the tiers set for wasm32-freestanding and assert what it holds").dependOn(&wasm.step);
+
+    // What a web dependent takes from the wgz package besides the module: the shim installed beside its wasm, and
+    // `tools/check_imports.zig` checking that the shim defines every import of it.
+    const wgz_dep = b.dependency("wgz", wasm_args);
+    const web_check = b.step("web-check", "Install wgz's JS shim into zig-out/web and check that it defines every import of the wasm");
+    for ([_][]const u8{ "web/wgz.js", "web/wgz_enums.js" }) |f| {
+        web_check.dependOn(&b.addInstallFileWithDir(wgz_dep.path(f), .{ .custom = "web" }, std.fs.path.basename(f)).step);
+    }
+    const check_imports = b.addExecutable(.{ .name = "check_imports", .root_module = b.createModule(.{
+        .root_source_file = wgz_dep.path("tools/check_imports.zig"),
+        .target = b.graph.host,
+    }) });
+    const check = b.addRunArtifact(check_imports);
+    check.addFileArg(wasm.getEmittedBin());
+    check.addFileArg(wgz_dep.path("web/wgz.js"));
+    web_check.dependOn(&check.step);
 
     // A set with WGSL errors. Built only by this step, which every build, SPIR-V or WGSL, native or wasm, is expected to fail with
     // the front end's diagnostics (wgz's own `zig build test` runs it and checks that).

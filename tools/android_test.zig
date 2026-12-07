@@ -194,7 +194,7 @@ fn parseArgs(arena: Allocator, argv: []const []const u8) !?Args {
 }
 
 /// Where the platform tools are when `-Dandroid-platform-tools` is not given: the pinned SDK under `C:\tools` (reached as
-/// `/mnt/c/tools` from WSL), as `androidNdkOption` pins the NDK.
+/// `/mnt/c/tools` from WSL), as wgz's `-Dandroid-ndk` pins the NDK.
 const default_platform_tools = if (builtin.os.tag == .windows) "C:\\tools\\android-sdk\\platform-tools" else "/mnt/c/tools/android-sdk/platform-tools";
 
 /// `adb` or `adb.exe` in `dir`, if either exists.
