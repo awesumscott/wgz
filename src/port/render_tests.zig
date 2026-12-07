@@ -452,6 +452,22 @@ test "the stages' interface is checked: fragment inputs against vertex outputs, 
     d.init(mod, null);
     try expectPipelineError(&rig, &d, "outputs, above maxInterStageShaderVariables");
     port.wgpuShaderModuleRelease(mod);
+    // a vertex output, and a fragment input, at a location the limit does not reach (16 on the fake)
+    const limit = rig.device.limits.maxInterStageShaderVariables;
+    const past = [_]abi.WgzIo{ io(0, .f32, 4, .perspective), io(@intCast(limit), .f32, 4, .perspective) };
+    const far_out = [_]abi.WgzEntryPoint{ stage("vs", vertex_stage, &.{}, &position_in, &past), tri_entries[1] };
+    const far_in = [_]abi.WgzEntryPoint{ tri_entries[0], stage("fs", fragment_stage, &color_uniform, past[1..], &color_out) };
+    var out_text: [128]u8 = undefined;
+    var in_text: [128]u8 = undefined;
+    for ([_][]const abi.WgzEntryPoint{ &far_out, &far_in }, [_][]const u8{
+        try std.fmt.bufPrint(&out_text, "the vertex shader writes location {d}, which is not below maxInterStageShaderVariables {d}", .{ limit, limit }),
+        try std.fmt.bufPrint(&in_text, "the fragment shader reads location {d}, which the vertex shader does not write", .{limit}),
+    }) |entries, text| {
+        const far = moduleOf(&rig, entries);
+        d.init(far, null);
+        try expectPipelineError(&rig, &d, text);
+        port.wgpuShaderModuleRelease(far);
+    }
     try rig.deinit();
 }
 
