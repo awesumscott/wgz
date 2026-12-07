@@ -6,12 +6,11 @@
 const std = @import("std");
 const c = @import("c");
 const abi = @import("shader_abi");
-const vk = @import("vk.zig");
+const hal = @import("hal.zig");
 const object = @import("object.zig");
 const events = @import("events.zig");
 const errors = @import("errors.zig");
 const format = @import("format.zig");
-const vk_format = @import("vulkan/format.zig");
 const adapter_mod = @import("adapter.zig");
 const layout_mod = @import("layout.zig");
 const shader_mod = @import("shader.zig");
@@ -19,7 +18,6 @@ const pipeline_mod = @import("pipeline.zig");
 const device_mod = @import("device.zig");
 
 const Allocator = std.mem.Allocator;
-const vc = vk.c;
 const Device = device_mod.Device;
 const ShaderModule = shader_mod.ShaderModule;
 const PipelineLayout = layout_mod.PipelineLayout;
@@ -32,9 +30,8 @@ const op_name = "wgpuDeviceCreateRenderPipeline";
 
 // ---------------------------------------------------------------- vertex formats
 
-/// What a vertex format is to Vulkan and to the shader that reads it.
+/// What a vertex format is to the shader that reads it.
 pub const VertexFormat = struct {
-    vk_format: vc.VkFormat,
     /// Bytes one attribute takes.
     size: u32,
     /// What the shader sees: floats for float, unorm and snorm formats, else the integer type.
@@ -42,52 +39,52 @@ pub const VertexFormat = struct {
     components: u32,
 };
 
-fn vf(comptime name: c.WGPUVertexFormat, vkf: vc.VkFormat, size: u32, scalar: abi.Scalar, components: u32) struct { c.WGPUVertexFormat, VertexFormat } {
-    return .{ name, .{ .vk_format = vkf, .size = size, .scalar = scalar, .components = components } };
+fn vf(comptime name: c.WGPUVertexFormat, size: u32, scalar: abi.Scalar, components: u32) struct { c.WGPUVertexFormat, VertexFormat } {
+    return .{ name, .{ .size = size, .scalar = scalar, .components = components } };
 }
 
 const vertex_formats = [_]struct { c.WGPUVertexFormat, VertexFormat }{
-    vf(c.WGPUVertexFormat_Uint8, vc.VK_FORMAT_R8_UINT, 1, .u32, 1),
-    vf(c.WGPUVertexFormat_Uint8x2, vc.VK_FORMAT_R8G8_UINT, 2, .u32, 2),
-    vf(c.WGPUVertexFormat_Uint8x4, vc.VK_FORMAT_R8G8B8A8_UINT, 4, .u32, 4),
-    vf(c.WGPUVertexFormat_Sint8, vc.VK_FORMAT_R8_SINT, 1, .i32, 1),
-    vf(c.WGPUVertexFormat_Sint8x2, vc.VK_FORMAT_R8G8_SINT, 2, .i32, 2),
-    vf(c.WGPUVertexFormat_Sint8x4, vc.VK_FORMAT_R8G8B8A8_SINT, 4, .i32, 4),
-    vf(c.WGPUVertexFormat_Unorm8, vc.VK_FORMAT_R8_UNORM, 1, .f32, 1),
-    vf(c.WGPUVertexFormat_Unorm8x2, vc.VK_FORMAT_R8G8_UNORM, 2, .f32, 2),
-    vf(c.WGPUVertexFormat_Unorm8x4, vc.VK_FORMAT_R8G8B8A8_UNORM, 4, .f32, 4),
-    vf(c.WGPUVertexFormat_Snorm8, vc.VK_FORMAT_R8_SNORM, 1, .f32, 1),
-    vf(c.WGPUVertexFormat_Snorm8x2, vc.VK_FORMAT_R8G8_SNORM, 2, .f32, 2),
-    vf(c.WGPUVertexFormat_Snorm8x4, vc.VK_FORMAT_R8G8B8A8_SNORM, 4, .f32, 4),
-    vf(c.WGPUVertexFormat_Uint16, vc.VK_FORMAT_R16_UINT, 2, .u32, 1),
-    vf(c.WGPUVertexFormat_Uint16x2, vc.VK_FORMAT_R16G16_UINT, 4, .u32, 2),
-    vf(c.WGPUVertexFormat_Uint16x4, vc.VK_FORMAT_R16G16B16A16_UINT, 8, .u32, 4),
-    vf(c.WGPUVertexFormat_Sint16, vc.VK_FORMAT_R16_SINT, 2, .i32, 1),
-    vf(c.WGPUVertexFormat_Sint16x2, vc.VK_FORMAT_R16G16_SINT, 4, .i32, 2),
-    vf(c.WGPUVertexFormat_Sint16x4, vc.VK_FORMAT_R16G16B16A16_SINT, 8, .i32, 4),
-    vf(c.WGPUVertexFormat_Unorm16, vc.VK_FORMAT_R16_UNORM, 2, .f32, 1),
-    vf(c.WGPUVertexFormat_Unorm16x2, vc.VK_FORMAT_R16G16_UNORM, 4, .f32, 2),
-    vf(c.WGPUVertexFormat_Unorm16x4, vc.VK_FORMAT_R16G16B16A16_UNORM, 8, .f32, 4),
-    vf(c.WGPUVertexFormat_Snorm16, vc.VK_FORMAT_R16_SNORM, 2, .f32, 1),
-    vf(c.WGPUVertexFormat_Snorm16x2, vc.VK_FORMAT_R16G16_SNORM, 4, .f32, 2),
-    vf(c.WGPUVertexFormat_Snorm16x4, vc.VK_FORMAT_R16G16B16A16_SNORM, 8, .f32, 4),
-    vf(c.WGPUVertexFormat_Float16, vc.VK_FORMAT_R16_SFLOAT, 2, .f32, 1),
-    vf(c.WGPUVertexFormat_Float16x2, vc.VK_FORMAT_R16G16_SFLOAT, 4, .f32, 2),
-    vf(c.WGPUVertexFormat_Float16x4, vc.VK_FORMAT_R16G16B16A16_SFLOAT, 8, .f32, 4),
-    vf(c.WGPUVertexFormat_Float32, vc.VK_FORMAT_R32_SFLOAT, 4, .f32, 1),
-    vf(c.WGPUVertexFormat_Float32x2, vc.VK_FORMAT_R32G32_SFLOAT, 8, .f32, 2),
-    vf(c.WGPUVertexFormat_Float32x3, vc.VK_FORMAT_R32G32B32_SFLOAT, 12, .f32, 3),
-    vf(c.WGPUVertexFormat_Float32x4, vc.VK_FORMAT_R32G32B32A32_SFLOAT, 16, .f32, 4),
-    vf(c.WGPUVertexFormat_Uint32, vc.VK_FORMAT_R32_UINT, 4, .u32, 1),
-    vf(c.WGPUVertexFormat_Uint32x2, vc.VK_FORMAT_R32G32_UINT, 8, .u32, 2),
-    vf(c.WGPUVertexFormat_Uint32x3, vc.VK_FORMAT_R32G32B32_UINT, 12, .u32, 3),
-    vf(c.WGPUVertexFormat_Uint32x4, vc.VK_FORMAT_R32G32B32A32_UINT, 16, .u32, 4),
-    vf(c.WGPUVertexFormat_Sint32, vc.VK_FORMAT_R32_SINT, 4, .i32, 1),
-    vf(c.WGPUVertexFormat_Sint32x2, vc.VK_FORMAT_R32G32_SINT, 8, .i32, 2),
-    vf(c.WGPUVertexFormat_Sint32x3, vc.VK_FORMAT_R32G32B32_SINT, 12, .i32, 3),
-    vf(c.WGPUVertexFormat_Sint32x4, vc.VK_FORMAT_R32G32B32A32_SINT, 16, .i32, 4),
-    vf(c.WGPUVertexFormat_Unorm10_10_10_2, vc.VK_FORMAT_A2B10G10R10_UNORM_PACK32, 4, .f32, 4),
-    vf(c.WGPUVertexFormat_Unorm8x4BGRA, vc.VK_FORMAT_B8G8R8A8_UNORM, 4, .f32, 4),
+    vf(c.WGPUVertexFormat_Uint8, 1, .u32, 1),
+    vf(c.WGPUVertexFormat_Uint8x2, 2, .u32, 2),
+    vf(c.WGPUVertexFormat_Uint8x4, 4, .u32, 4),
+    vf(c.WGPUVertexFormat_Sint8, 1, .i32, 1),
+    vf(c.WGPUVertexFormat_Sint8x2, 2, .i32, 2),
+    vf(c.WGPUVertexFormat_Sint8x4, 4, .i32, 4),
+    vf(c.WGPUVertexFormat_Unorm8, 1, .f32, 1),
+    vf(c.WGPUVertexFormat_Unorm8x2, 2, .f32, 2),
+    vf(c.WGPUVertexFormat_Unorm8x4, 4, .f32, 4),
+    vf(c.WGPUVertexFormat_Snorm8, 1, .f32, 1),
+    vf(c.WGPUVertexFormat_Snorm8x2, 2, .f32, 2),
+    vf(c.WGPUVertexFormat_Snorm8x4, 4, .f32, 4),
+    vf(c.WGPUVertexFormat_Uint16, 2, .u32, 1),
+    vf(c.WGPUVertexFormat_Uint16x2, 4, .u32, 2),
+    vf(c.WGPUVertexFormat_Uint16x4, 8, .u32, 4),
+    vf(c.WGPUVertexFormat_Sint16, 2, .i32, 1),
+    vf(c.WGPUVertexFormat_Sint16x2, 4, .i32, 2),
+    vf(c.WGPUVertexFormat_Sint16x4, 8, .i32, 4),
+    vf(c.WGPUVertexFormat_Unorm16, 2, .f32, 1),
+    vf(c.WGPUVertexFormat_Unorm16x2, 4, .f32, 2),
+    vf(c.WGPUVertexFormat_Unorm16x4, 8, .f32, 4),
+    vf(c.WGPUVertexFormat_Snorm16, 2, .f32, 1),
+    vf(c.WGPUVertexFormat_Snorm16x2, 4, .f32, 2),
+    vf(c.WGPUVertexFormat_Snorm16x4, 8, .f32, 4),
+    vf(c.WGPUVertexFormat_Float16, 2, .f32, 1),
+    vf(c.WGPUVertexFormat_Float16x2, 4, .f32, 2),
+    vf(c.WGPUVertexFormat_Float16x4, 8, .f32, 4),
+    vf(c.WGPUVertexFormat_Float32, 4, .f32, 1),
+    vf(c.WGPUVertexFormat_Float32x2, 8, .f32, 2),
+    vf(c.WGPUVertexFormat_Float32x3, 12, .f32, 3),
+    vf(c.WGPUVertexFormat_Float32x4, 16, .f32, 4),
+    vf(c.WGPUVertexFormat_Uint32, 4, .u32, 1),
+    vf(c.WGPUVertexFormat_Uint32x2, 8, .u32, 2),
+    vf(c.WGPUVertexFormat_Uint32x3, 12, .u32, 3),
+    vf(c.WGPUVertexFormat_Uint32x4, 16, .u32, 4),
+    vf(c.WGPUVertexFormat_Sint32, 4, .i32, 1),
+    vf(c.WGPUVertexFormat_Sint32x2, 8, .i32, 2),
+    vf(c.WGPUVertexFormat_Sint32x3, 12, .i32, 3),
+    vf(c.WGPUVertexFormat_Sint32x4, 16, .i32, 4),
+    vf(c.WGPUVertexFormat_Unorm10_10_10_2, 4, .f32, 4),
+    vf(c.WGPUVertexFormat_Unorm8x4BGRA, 4, .f32, 4),
 };
 
 /// The vertex format `f` names, or null for a value that names none.
@@ -141,7 +138,8 @@ pub fn vertexLayoutProblem(buffers: []const c.WGPUVertexBufferLayout, limits: *c
 }
 
 /// The attributes of a vertex buffer layout (none for a hole).
-fn attributesOf(b: c.WGPUVertexBufferLayout) []const c.WGPUVertexAttribute {
+/// The attributes of a vertex buffer layout.
+pub fn attributesOf(b: c.WGPUVertexBufferLayout) []const c.WGPUVertexAttribute {
     return if (b.attributeCount == 0) &.{} else b.attributes[0..b.attributeCount];
 }
 
@@ -233,35 +231,19 @@ pub fn fragmentOutputProblem(outputs: []const abi.WgzIo, targets: []const c.WGPU
     return null;
 }
 
-/// The Vulkan blend factor of `f`, or null for a value the port does not do (dual-source factors, or none).
-pub fn blendFactor(f: c.WGPUBlendFactor) ?vc.VkBlendFactor {
+/// Whether the port blends with `f`: every factor but the dual-source ones (and `Undefined`, which `blendComponent` fills in).
+pub fn knownBlendFactor(f: c.WGPUBlendFactor) bool {
     return switch (f) {
-        c.WGPUBlendFactor_Zero => vc.VK_BLEND_FACTOR_ZERO,
-        c.WGPUBlendFactor_One => vc.VK_BLEND_FACTOR_ONE,
-        c.WGPUBlendFactor_Src => vc.VK_BLEND_FACTOR_SRC_COLOR,
-        c.WGPUBlendFactor_OneMinusSrc => vc.VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR,
-        c.WGPUBlendFactor_SrcAlpha => vc.VK_BLEND_FACTOR_SRC_ALPHA,
-        c.WGPUBlendFactor_OneMinusSrcAlpha => vc.VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
-        c.WGPUBlendFactor_Dst => vc.VK_BLEND_FACTOR_DST_COLOR,
-        c.WGPUBlendFactor_OneMinusDst => vc.VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR,
-        c.WGPUBlendFactor_DstAlpha => vc.VK_BLEND_FACTOR_DST_ALPHA,
-        c.WGPUBlendFactor_OneMinusDstAlpha => vc.VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA,
-        c.WGPUBlendFactor_SrcAlphaSaturated => vc.VK_BLEND_FACTOR_SRC_ALPHA_SATURATE,
-        c.WGPUBlendFactor_Constant => vc.VK_BLEND_FACTOR_CONSTANT_COLOR,
-        c.WGPUBlendFactor_OneMinusConstant => vc.VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR,
-        else => null,
+        c.WGPUBlendFactor_Zero, c.WGPUBlendFactor_One, c.WGPUBlendFactor_Src, c.WGPUBlendFactor_OneMinusSrc, c.WGPUBlendFactor_SrcAlpha, c.WGPUBlendFactor_OneMinusSrcAlpha, c.WGPUBlendFactor_Dst, c.WGPUBlendFactor_OneMinusDst, c.WGPUBlendFactor_DstAlpha, c.WGPUBlendFactor_OneMinusDstAlpha, c.WGPUBlendFactor_SrcAlphaSaturated, c.WGPUBlendFactor_Constant, c.WGPUBlendFactor_OneMinusConstant => true,
+        else => false,
     };
 }
 
-/// The Vulkan blend operation of `op`, or null for a value that names none.
-pub fn blendOp(op: c.WGPUBlendOperation) ?vc.VkBlendOp {
+/// Whether `op` names a blend operation (`Undefined` does not: `blendComponent` fills it in).
+pub fn knownBlendOp(op: c.WGPUBlendOperation) bool {
     return switch (op) {
-        c.WGPUBlendOperation_Add => vc.VK_BLEND_OP_ADD,
-        c.WGPUBlendOperation_Subtract => vc.VK_BLEND_OP_SUBTRACT,
-        c.WGPUBlendOperation_ReverseSubtract => vc.VK_BLEND_OP_REVERSE_SUBTRACT,
-        c.WGPUBlendOperation_Min => vc.VK_BLEND_OP_MIN,
-        c.WGPUBlendOperation_Max => vc.VK_BLEND_OP_MAX,
-        else => null,
+        c.WGPUBlendOperation_Add, c.WGPUBlendOperation_Subtract, c.WGPUBlendOperation_ReverseSubtract, c.WGPUBlendOperation_Min, c.WGPUBlendOperation_Max => true,
+        else => false,
     };
 }
 
@@ -277,8 +259,8 @@ pub fn blendComponent(b: c.WGPUBlendComponent) c.WGPUBlendComponent {
 /// Why the blend component `b` (defaults filled in) cannot be used, or null: its operation and factors are ones the port maps, and
 /// a min or max takes factors of one.
 fn blendComponentProblem(b: c.WGPUBlendComponent, which: []const u8) ?events.Message {
-    if (blendOp(b.operation) == null) return .print("the {s} blend operation {d} is unknown", .{ which, b.operation });
-    if (blendFactor(b.srcFactor) == null or blendFactor(b.dstFactor) == null) return .print("the {s} blend factors {d} and {d} are not supported by the port (dual-source blending needs a feature it lacks)", .{ which, b.srcFactor, b.dstFactor });
+    if (!knownBlendOp(b.operation)) return .print("the {s} blend operation {d} is unknown", .{ which, b.operation });
+    if (!knownBlendFactor(b.srcFactor) or !knownBlendFactor(b.dstFactor)) return .print("the {s} blend factors {d} and {d} are not supported by the port (dual-source blending needs a feature it lacks)", .{ which, b.srcFactor, b.dstFactor });
     const min_max = b.operation == c.WGPUBlendOperation_Min or b.operation == c.WGPUBlendOperation_Max;
     if (errors.validation and min_max and (b.srcFactor != c.WGPUBlendFactor_One or b.dstFactor != c.WGPUBlendFactor_One)) return .print("the {s} blend operation min or max needs the factors one and one", .{which});
     return null;
@@ -321,33 +303,19 @@ pub fn targetsProblem(targets: []const c.WGPUColorTargetState, limits: *const c.
 
 // ---------------------------------------------------------------- depth and stencil, multisampling
 
-/// The Vulkan compare operation of `f` (`Undefined` is `Always`), or null for a value that names none.
-pub fn compareOp(f: c.WGPUCompareFunction) ?vc.VkCompareOp {
+/// Whether `f` names a compare function (`Undefined` is `Always`).
+pub fn knownCompare(f: c.WGPUCompareFunction) bool {
     return switch (f) {
-        c.WGPUCompareFunction_Never => vc.VK_COMPARE_OP_NEVER,
-        c.WGPUCompareFunction_Less => vc.VK_COMPARE_OP_LESS,
-        c.WGPUCompareFunction_Equal => vc.VK_COMPARE_OP_EQUAL,
-        c.WGPUCompareFunction_LessEqual => vc.VK_COMPARE_OP_LESS_OR_EQUAL,
-        c.WGPUCompareFunction_Greater => vc.VK_COMPARE_OP_GREATER,
-        c.WGPUCompareFunction_NotEqual => vc.VK_COMPARE_OP_NOT_EQUAL,
-        c.WGPUCompareFunction_GreaterEqual => vc.VK_COMPARE_OP_GREATER_OR_EQUAL,
-        c.WGPUCompareFunction_Always, c.WGPUCompareFunction_Undefined => vc.VK_COMPARE_OP_ALWAYS,
-        else => null,
+        c.WGPUCompareFunction_Undefined, c.WGPUCompareFunction_Never, c.WGPUCompareFunction_Less, c.WGPUCompareFunction_Equal, c.WGPUCompareFunction_LessEqual, c.WGPUCompareFunction_Greater, c.WGPUCompareFunction_NotEqual, c.WGPUCompareFunction_GreaterEqual, c.WGPUCompareFunction_Always => true,
+        else => false,
     };
 }
 
-/// The Vulkan stencil operation of `op` (`Undefined` is `Keep`), or null for a value that names none.
-pub fn stencilOp(op: c.WGPUStencilOperation) ?vc.VkStencilOp {
+/// Whether `op` names a stencil operation (`Undefined` is `Keep`).
+pub fn knownStencilOp(op: c.WGPUStencilOperation) bool {
     return switch (op) {
-        c.WGPUStencilOperation_Keep, c.WGPUStencilOperation_Undefined => vc.VK_STENCIL_OP_KEEP,
-        c.WGPUStencilOperation_Zero => vc.VK_STENCIL_OP_ZERO,
-        c.WGPUStencilOperation_Replace => vc.VK_STENCIL_OP_REPLACE,
-        c.WGPUStencilOperation_Invert => vc.VK_STENCIL_OP_INVERT,
-        c.WGPUStencilOperation_IncrementClamp => vc.VK_STENCIL_OP_INCREMENT_AND_CLAMP,
-        c.WGPUStencilOperation_DecrementClamp => vc.VK_STENCIL_OP_DECREMENT_AND_CLAMP,
-        c.WGPUStencilOperation_IncrementWrap => vc.VK_STENCIL_OP_INCREMENT_AND_WRAP,
-        c.WGPUStencilOperation_DecrementWrap => vc.VK_STENCIL_OP_DECREMENT_AND_WRAP,
-        else => null,
+        c.WGPUStencilOperation_Undefined, c.WGPUStencilOperation_Keep, c.WGPUStencilOperation_Zero, c.WGPUStencilOperation_Replace, c.WGPUStencilOperation_Invert, c.WGPUStencilOperation_IncrementClamp, c.WGPUStencilOperation_DecrementClamp, c.WGPUStencilOperation_IncrementWrap, c.WGPUStencilOperation_DecrementWrap => true,
+        else => false,
     };
 }
 
@@ -388,11 +356,11 @@ pub fn depthStencilProblem(ds: *const c.WGPUDepthStencilState, resolved: format.
     if (!spec.isDepthStencil()) return .print("the depth-stencil format {s} has no depth or stencil", .{spec.name});
     if (formatFeatureMissing(spec, features)) return .print("the format {s} needs a feature the device was not created with", .{spec.name});
     if (ds.depthWriteEnabled != c.WGPUOptionalBool_False and ds.depthWriteEnabled != c.WGPUOptionalBool_True and ds.depthWriteEnabled != c.WGPUOptionalBool_Undefined) return .print("depthWriteEnabled {d} names no value", .{ds.depthWriteEnabled});
-    if (compareOp(ds.depthCompare) == null) return .print("the depth compare function {d} is unknown", .{ds.depthCompare});
+    if (!knownCompare(ds.depthCompare)) return .print("the depth compare function {d} is unknown", .{ds.depthCompare});
     inline for (.{ .{ "front", ds.stencilFront }, .{ "back", ds.stencilBack } }) |named| {
         const f: c.WGPUStencilFaceState = named[1];
-        if (compareOp(f.compare) == null) return .print("the {s} stencil compare function {d} is unknown", .{ named[0], f.compare });
-        if (stencilOp(f.failOp) == null or stencilOp(f.depthFailOp) == null or stencilOp(f.passOp) == null) return .print("a {s} stencil operation names nothing", .{named[0]});
+        if (!knownCompare(f.compare)) return .print("the {s} stencil compare function {d} is unknown", .{ named[0], f.compare });
+        if (!knownStencilOp(f.failOp) or !knownStencilOp(f.depthFailOp) or !knownStencilOp(f.passOp)) return .print("a {s} stencil operation names nothing", .{named[0]});
     }
     if (!errors.validation) return null;
     const writes_depth = ds.depthWriteEnabled == c.WGPUOptionalBool_True;
@@ -409,32 +377,6 @@ pub fn depthStencilProblem(ds: *const c.WGPUDepthStencilState, resolved: format.
     return null;
 }
 
-/// The Vulkan stencil state of a face (the reference is dynamic, so 0 here).
-fn stencilFace(f: c.WGPUStencilFaceState, read_mask: u32, write_mask: u32) vc.VkStencilOpState {
-    return .{
-        .failOp = stencilOp(f.failOp).?,
-        .passOp = stencilOp(f.passOp).?,
-        .depthFailOp = stencilOp(f.depthFailOp).?,
-        .compareOp = compareOp(f.compare).?,
-        .compareMask = read_mask,
-        .writeMask = write_mask,
-        .reference = 0,
-    };
-}
-
-/// The Vulkan depth-stencil state of `ds` (valid): an aspect is tested when the format has it.
-pub fn depthStencilInfo(ds: *const c.WGPUDepthStencilState, spec: *const format.Spec) vc.VkPipelineDepthStencilStateCreateInfo {
-    return .{
-        .sType = vc.VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
-        .depthTestEnable = @intFromBool(spec.aspects.depth),
-        .depthWriteEnable = @intFromBool(spec.aspects.depth and ds.depthWriteEnabled == c.WGPUOptionalBool_True),
-        .depthCompareOp = if (spec.aspects.depth) compareOp(ds.depthCompare).? else vc.VK_COMPARE_OP_ALWAYS,
-        .stencilTestEnable = @intFromBool(spec.aspects.stencil),
-        .front = stencilFace(ds.stencilFront, ds.stencilReadMask, ds.stencilWriteMask),
-        .back = stencilFace(ds.stencilBack, ds.stencilReadMask, ds.stencilWriteMask),
-    };
-}
-
 /// Why a pipeline of `count` samples cannot have these color targets and depth-stencil format (`depth`), or null.
 pub fn sampleProblem(count: u32, targets: []const c.WGPUColorTargetState, depth: ?*const format.Spec) ?events.Message {
     if (count != 1 and count != 4) return .print("the sample count {d} is not 1 or 4", .{count});
@@ -447,15 +389,11 @@ pub fn sampleProblem(count: u32, targets: []const c.WGPUColorTargetState, depth:
     return null;
 }
 
-/// The Vulkan topology of `t` (`Undefined` is a triangle list), or null for a value that names none.
-pub fn topology(t: c.WGPUPrimitiveTopology) ?vc.VkPrimitiveTopology {
+/// Whether `t` names a topology (`Undefined` is a triangle list).
+pub fn knownTopology(t: c.WGPUPrimitiveTopology) bool {
     return switch (t) {
-        c.WGPUPrimitiveTopology_Undefined, c.WGPUPrimitiveTopology_TriangleList => vc.VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
-        c.WGPUPrimitiveTopology_PointList => vc.VK_PRIMITIVE_TOPOLOGY_POINT_LIST,
-        c.WGPUPrimitiveTopology_LineList => vc.VK_PRIMITIVE_TOPOLOGY_LINE_LIST,
-        c.WGPUPrimitiveTopology_LineStrip => vc.VK_PRIMITIVE_TOPOLOGY_LINE_STRIP,
-        c.WGPUPrimitiveTopology_TriangleStrip => vc.VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP,
-        else => null,
+        c.WGPUPrimitiveTopology_Undefined, c.WGPUPrimitiveTopology_TriangleList, c.WGPUPrimitiveTopology_PointList, c.WGPUPrimitiveTopology_LineList, c.WGPUPrimitiveTopology_LineStrip, c.WGPUPrimitiveTopology_TriangleStrip => true,
+        else => false,
     };
 }
 
@@ -482,14 +420,35 @@ pub const IndexFormat = enum {
     pub fn size(self: IndexFormat) u64 {
         return if (self == .uint16) 2 else 4;
     }
-
-    /// The Vulkan index type.
-    pub fn vkType(self: IndexFormat) vc.VkIndexType {
-        return if (self == .uint16) vc.VK_INDEX_TYPE_UINT16 else vc.VK_INDEX_TYPE_UINT32;
-    }
 };
 
 // ---------------------------------------------------------------- the object
+
+/// What the backend builds a render pipeline from: a valid description, in WebGPU's terms with the defaults filled in.
+pub const Source = struct {
+    vs_module: *const hal.ShaderModule,
+    vs_name: [:0]const u8,
+    /// Null for a pipeline without a fragment stage (`fs_name` is then empty).
+    fs_module: ?*const hal.ShaderModule,
+    fs_name: [:0]const u8,
+    buffers: []const c.WGPUVertexBufferLayout,
+    targets: []const c.WGPUColorTargetState,
+    /// What the device makes of each format, to find the targets'.
+    formats: *const format.Formats,
+    layout: *const hal.PipelineLayout,
+    /// Not `Undefined`.
+    topology: c.WGPUPrimitiveTopology,
+    /// Whether the maximum index restarts the strip (a strip topology).
+    restart: bool,
+    front_cw: bool,
+    /// `None`, `Front` or `Back`.
+    cull: c.WGPUCullMode,
+    sample_mask: u32,
+    samples: u32,
+    alpha_to_coverage: bool,
+    depth_stencil: ?*const c.WGPUDepthStencilState,
+    depth_resolved: ?format.Resolved,
+};
 
 /// A render pipeline.
 pub const RenderPipeline = struct {
@@ -499,7 +458,8 @@ pub const RenderPipeline = struct {
     layout: ?*PipelineLayout = null,
     vertex_module: ?*ShaderModule = null,
     fragment_module: ?*ShaderModule = null,
-    handle: vc.VkPipeline = null,
+    /// The backend's pipeline (null for an invalid one).
+    hal: ?hal.RenderPipeline = null,
     /// The vertex buffer slots of the pipeline and the formats of its color targets, owned by the pipeline (empty when invalid).
     vertex: []const VertexLayout = &.{},
     color_formats: []const c.WGPUTextureFormat = &.{},
@@ -570,7 +530,7 @@ pub const RenderPipeline = struct {
         if (desc.primitive.unclippedDepth != 0) return self.fail("unclipped depth needs the depth-clip-control feature, which the port does not report", .{});
 
         // Primitive state.
-        const vk_topology = topology(desc.primitive.topology) orelse return self.fail("the primitive topology {d} is unknown", .{desc.primitive.topology});
+        if (!knownTopology(desc.primitive.topology)) return self.fail("the primitive topology {d} is unknown", .{desc.primitive.topology});
         const topo: c.WGPUPrimitiveTopology = if (desc.primitive.topology == c.WGPUPrimitiveTopology_Undefined) c.WGPUPrimitiveTopology_TriangleList else desc.primitive.topology;
         var strip_index: ?IndexFormat = null;
         if (desc.primitive.stripIndexFormat != c.WGPUIndexFormat_Undefined) {
@@ -582,10 +542,9 @@ pub const RenderPipeline = struct {
             c.WGPUFrontFace_CW => true,
             else => return self.fail("the front face {d} is unknown", .{desc.primitive.frontFace}),
         };
-        const cull: vc.VkCullModeFlags = switch (desc.primitive.cullMode) {
-            c.WGPUCullMode_Undefined, c.WGPUCullMode_None => vc.VK_CULL_MODE_NONE,
-            c.WGPUCullMode_Front => vc.VK_CULL_MODE_FRONT_BIT,
-            c.WGPUCullMode_Back => vc.VK_CULL_MODE_BACK_BIT,
+        const cull: c.WGPUCullMode = switch (desc.primitive.cullMode) {
+            c.WGPUCullMode_Undefined, c.WGPUCullMode_None => c.WGPUCullMode_None,
+            c.WGPUCullMode_Front, c.WGPUCullMode_Back => desc.primitive.cullMode,
             else => return self.fail("the cull mode {d} is unknown", .{desc.primitive.cullMode}),
         };
 
@@ -611,7 +570,7 @@ pub const RenderPipeline = struct {
             }
         }
 
-        // The layout, then everything Vulkan needs.
+        // The layout, then everything the backend needs.
         var stage_list: [2]pipeline_mod.StageEntry = undefined;
         stage_list[0] = .{ .stage = c.WGPUShaderStage_Vertex, .entry = vs };
         var stage_count: usize = 1;
@@ -630,15 +589,16 @@ pub const RenderPipeline = struct {
         errdefer gpa.free(color_formats);
         for (targets, color_formats) |t, *o| o.* = t.format;
 
-        const handle = try self.makeVulkan(.{
-            .vs_module = vs_module,
-            .vs = vs,
-            .fs_module = fs_module,
-            .fs = fs,
+        const src: Source = .{
+            .vs_module = &vs_module.hal.?,
+            .vs_name = vs.name,
+            .fs_module = if (fs_module) |m| &m.hal.? else null,
+            .fs_name = if (fs) |f| f.name else "",
             .buffers = buffers,
             .targets = targets,
-            .layout = pipeline_layout.handle,
-            .topology = vk_topology,
+            .formats = &dev.adapter.formats,
+            .layout = &pipeline_layout.hal.?,
+            .topology = topo,
             .restart = isStrip(topo),
             .front_cw = front_cw,
             .cull = cull,
@@ -647,7 +607,11 @@ pub const RenderPipeline = struct {
             .alpha_to_coverage = desc.multisample.alphaToCoverageEnabled != 0,
             .depth_stencil = depth_stencil,
             .depth_resolved = depth_resolved,
-        });
+        };
+        const made = dev.hal.createRenderPipeline(&src) catch |e| {
+            if (e != error.OutOfMemory) dev.failCreation(op_name, "render pipeline", e);
+            return e;
+        };
 
         object.retain(vs_module);
         self.vertex_module = vs_module;
@@ -656,7 +620,7 @@ pub const RenderPipeline = struct {
             self.fragment_module = m;
         }
         self.layout = pipeline_layout;
-        self.handle = handle;
+        self.hal = made;
         self.vertex = vertex_layouts;
         self.color_formats = color_formats;
         self.strip_index = strip_index;
@@ -667,155 +631,10 @@ pub const RenderPipeline = struct {
         }
     }
 
-    /// What `makeVulkan` builds the pipeline from.
-    const Source = struct {
-        vs_module: *ShaderModule,
-        vs: *const shader_mod.EntryPoint,
-        fs_module: ?*ShaderModule,
-        fs: ?*const shader_mod.EntryPoint,
-        buffers: []const c.WGPUVertexBufferLayout,
-        targets: []const c.WGPUColorTargetState,
-        layout: vc.VkPipelineLayout,
-        topology: vc.VkPrimitiveTopology,
-        restart: bool,
-        front_cw: bool,
-        cull: vc.VkCullModeFlags,
-        sample_mask: u32,
-        samples: u32,
-        alpha_to_coverage: bool,
-        depth_stencil: ?*const c.WGPUDepthStencilState,
-        depth_resolved: ?format.Resolved,
-    };
-
-    /// Calls `vkCreateGraphicsPipelines` for `src` (valid by now), reporting a failure as the creation's own.
-    fn makeVulkan(self: *RenderPipeline, src: Source) !vc.VkPipeline {
-        const dev = self.device;
-        var arena: std.heap.ArenaAllocator = .init(dev.gpa());
-        defer arena.deinit();
-        const a = arena.allocator();
-
-        var shader_stages: [2]vc.VkPipelineShaderStageCreateInfo = undefined;
-        shader_stages[0] = .{ .sType = vc.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = vc.VK_SHADER_STAGE_VERTEX_BIT, .module = src.vs_module.hal.?.vulkan.handle, .pName = src.vs.name.ptr };
-        var stage_count: u32 = 1;
-        if (src.fs_module) |m| {
-            shader_stages[1] = .{ .sType = vc.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = vc.VK_SHADER_STAGE_FRAGMENT_BIT, .module = m.hal.?.vulkan.handle, .pName = src.fs.?.name.ptr };
-            stage_count = 2;
-        }
-
-        var attribute_count: usize = 0;
-        for (src.buffers) |b| attribute_count += b.attributeCount;
-        const bindings = try a.alloc(vc.VkVertexInputBindingDescription, src.buffers.len);
-        const attributes = try a.alloc(vc.VkVertexInputAttributeDescription, attribute_count);
-        var at: usize = 0;
-        for (src.buffers, bindings, 0..) |b, *binding, slot| {
-            binding.* = .{ .binding = @intCast(slot), .stride = @intCast(b.arrayStride), .inputRate = if (b.stepMode == c.WGPUVertexStepMode_Instance) vc.VK_VERTEX_INPUT_RATE_INSTANCE else vc.VK_VERTEX_INPUT_RATE_VERTEX };
-            for (attributesOf(b)) |attr| {
-                attributes[at] = .{ .location = attr.shaderLocation, .binding = @intCast(slot), .format = (vertexFormat(attr.format) orelse unreachable).vk_format, .offset = @intCast(attr.offset) };
-                at += 1;
-            }
-        }
-        const vertex_input: vc.VkPipelineVertexInputStateCreateInfo = .{
-            .sType = vc.VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
-            .vertexBindingDescriptionCount = @intCast(bindings.len),
-            .pVertexBindingDescriptions = bindings.ptr,
-            .vertexAttributeDescriptionCount = @intCast(attributes.len),
-            .pVertexAttributeDescriptions = attributes.ptr,
-        };
-        const assembly: vc.VkPipelineInputAssemblyStateCreateInfo = .{
-            .sType = vc.VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
-            .topology = src.topology,
-            .primitiveRestartEnable = @intFromBool(src.restart),
-        };
-        const viewport: vc.VkPipelineViewportStateCreateInfo = .{ .sType = vc.VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .scissorCount = 1 };
-        var raster: vc.VkPipelineRasterizationStateCreateInfo = .{
-            .sType = vc.VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
-            .polygonMode = vc.VK_POLYGON_MODE_FILL,
-            .cullMode = src.cull,
-            .frontFace = if (src.front_cw) vc.VK_FRONT_FACE_CLOCKWISE else vc.VK_FRONT_FACE_COUNTER_CLOCKWISE,
-            .lineWidth = 1,
-        };
-        if (src.depth_stencil) |ds| {
-            raster.depthBiasEnable = @intFromBool(ds.*.depthBias != 0 or ds.*.depthBiasSlopeScale != 0 or ds.*.depthBiasClamp != 0);
-            raster.depthBiasConstantFactor = @floatFromInt(ds.*.depthBias);
-            raster.depthBiasClamp = ds.*.depthBiasClamp;
-            raster.depthBiasSlopeFactor = ds.*.depthBiasSlopeScale;
-        }
-        const sample_mask: vc.VkSampleMask = src.sample_mask;
-        const multisample: vc.VkPipelineMultisampleStateCreateInfo = .{
-            .sType = vc.VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
-            .rasterizationSamples = if (src.samples == 4) vc.VK_SAMPLE_COUNT_4_BIT else vc.VK_SAMPLE_COUNT_1_BIT,
-            .pSampleMask = &sample_mask,
-            .alphaToCoverageEnable = @intFromBool(src.alpha_to_coverage),
-        };
-
-        const color_formats = try a.alloc(vc.VkFormat, src.targets.len);
-        const attachments = try a.alloc(vc.VkPipelineColorBlendAttachmentState, src.targets.len);
-        for (src.targets, color_formats, attachments) |t, *f, *att| {
-            f.* = vk_format.vkFormat(format.resolve(t.format, &dev.adapter.formats).?);
-            att.* = .{ .colorWriteMask = @intCast(t.writeMask) };
-            if (t.blend) |blend| {
-                const color = blendComponent(blend.*.color);
-                const alpha = blendComponent(blend.*.alpha);
-                att.blendEnable = vc.VK_TRUE;
-                att.srcColorBlendFactor = blendFactor(color.srcFactor).?;
-                att.dstColorBlendFactor = blendFactor(color.dstFactor).?;
-                att.colorBlendOp = blendOp(color.operation).?;
-                att.srcAlphaBlendFactor = blendFactor(alpha.srcFactor).?;
-                att.dstAlphaBlendFactor = blendFactor(alpha.dstFactor).?;
-                att.alphaBlendOp = blendOp(alpha.operation).?;
-            }
-        }
-        const blend_state: vc.VkPipelineColorBlendStateCreateInfo = .{
-            .sType = vc.VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
-            .attachmentCount = @intCast(attachments.len),
-            .pAttachments = attachments.ptr,
-        };
-        const dynamic = [_]vc.VkDynamicState{ vc.VK_DYNAMIC_STATE_VIEWPORT, vc.VK_DYNAMIC_STATE_SCISSOR, vc.VK_DYNAMIC_STATE_STENCIL_REFERENCE };
-        const dynamic_state: vc.VkPipelineDynamicStateCreateInfo = .{
-            .sType = vc.VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
-            .dynamicStateCount = dynamic.len,
-            .pDynamicStates = &dynamic,
-        };
-        var rendering: vc.VkPipelineRenderingCreateInfo = .{
-            .sType = vc.VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
-            .colorAttachmentCount = @intCast(color_formats.len),
-            .pColorAttachmentFormats = color_formats.ptr,
-        };
-        var depth_info: vc.VkPipelineDepthStencilStateCreateInfo = undefined;
-        if (src.depth_stencil) |ds| {
-            const r = src.depth_resolved.?;
-            depth_info = depthStencilInfo(ds, r.spec);
-            if (r.spec.aspects.depth) rendering.depthAttachmentFormat = vk_format.vkFormat(r);
-            if (r.spec.aspects.stencil) rendering.stencilAttachmentFormat = vk_format.vkFormat(r);
-        }
-        const info: vc.VkGraphicsPipelineCreateInfo = .{
-            .sType = vc.VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
-            .pNext = &rendering,
-            .stageCount = stage_count,
-            .pStages = &shader_stages,
-            .pVertexInputState = &vertex_input,
-            .pInputAssemblyState = &assembly,
-            .pViewportState = &viewport,
-            .pRasterizationState = &raster,
-            .pMultisampleState = &multisample,
-            .pDepthStencilState = if (src.depth_stencil != null) &depth_info else null,
-            .pColorBlendState = &blend_state,
-            .pDynamicState = &dynamic_state,
-            .layout = src.layout,
-            .basePipelineIndex = -1,
-        };
-        var handle: vc.VkPipeline = null;
-        vk.call(dev.hal.vulkan.fns.vkCreateGraphicsPipelines, .{ dev.hal.vulkan.handle, null, 1, &info, null, &handle }) catch |e| {
-            dev.failCreation(op_name, "render pipeline", e);
-            return e;
-        };
-        return handle;
-    }
-
     /// Frees the pipeline and drops its references.
     pub fn destroy(self: *RenderPipeline) void {
         const dev = self.device;
-        if (self.handle != null) dev.hal.vulkan.fns.vkDestroyPipeline.?(dev.hal.vulkan.handle, self.handle, null);
+        if (self.hal) |p| dev.hal.destroyRenderPipeline(p);
         if (self.fragment_module) |m| object.release(m);
         if (self.vertex_module) |m| object.release(m);
         if (self.layout) |l| object.release(l);
@@ -870,20 +689,18 @@ fn defaultLimits() c.WGPULimits {
     return l;
 }
 
-test "every vertex format maps to a Vulkan format of its size and a scalar kind" {
+test "every vertex format has its size, components and a scalar kind" {
     var count: usize = 0;
     for (vertex_formats) |e| {
         const f = vertexFormat(e[0]).?;
-        try testing.expect(f.vk_format != 0 and f.size >= 1 and f.components >= 1 and f.components <= 4);
+        try testing.expect(f.size >= 1 and f.components >= 1 and f.components <= 4);
         count += 1;
     }
     try testing.expectEqual(@as(usize, 41), count);
-    try testing.expectEqual(@as(u32, vc.VK_FORMAT_R32G32_SFLOAT), vertexFormat(c.WGPUVertexFormat_Float32x2).?.vk_format);
     try testing.expectEqual(@as(u32, 8), vertexFormat(c.WGPUVertexFormat_Float32x2).?.size);
     try testing.expectEqual(abi.Scalar.u32, vertexFormat(c.WGPUVertexFormat_Uint8x4).?.scalar);
     try testing.expectEqual(abi.Scalar.i32, vertexFormat(c.WGPUVertexFormat_Sint16x2).?.scalar);
     try testing.expectEqual(abi.Scalar.f32, vertexFormat(c.WGPUVertexFormat_Unorm10_10_10_2).?.scalar);
-    try testing.expectEqual(@as(u32, vc.VK_FORMAT_B8G8R8A8_UNORM), vertexFormat(c.WGPUVertexFormat_Unorm8x4BGRA).?.vk_format);
     try testing.expect(vertexFormat(0) == null);
     try testing.expect(vertexFormat(0x7777) == null);
 }
@@ -981,30 +798,10 @@ test "fragment outputs need a target of a matching format with the channels they
     try testing.expect(fragmentOutputProblem(&.{io(0, .f32, 4, .perspective)}, &.{ rgba, target(c.WGPUTextureFormat_RGBA8Unorm, 0) }) == null);
 }
 
-test "blend factors and operations map to Vulkan's, with the WebGPU defaults filled in" {
-    try testing.expectEqual(@as(?vc.VkBlendFactor, vc.VK_BLEND_FACTOR_SRC_ALPHA), blendFactor(c.WGPUBlendFactor_SrcAlpha));
-    try testing.expectEqual(@as(?vc.VkBlendFactor, vc.VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR), blendFactor(c.WGPUBlendFactor_OneMinusDst));
-    try testing.expectEqual(@as(?vc.VkBlendFactor, vc.VK_BLEND_FACTOR_SRC_ALPHA_SATURATE), blendFactor(c.WGPUBlendFactor_SrcAlphaSaturated));
-    try testing.expectEqual(@as(?vc.VkBlendFactor, vc.VK_BLEND_FACTOR_CONSTANT_COLOR), blendFactor(c.WGPUBlendFactor_Constant));
-    const all = [_]struct { c.WGPUBlendFactor, vc.VkBlendFactor }{
-        .{ c.WGPUBlendFactor_Zero, vc.VK_BLEND_FACTOR_ZERO },
-        .{ c.WGPUBlendFactor_One, vc.VK_BLEND_FACTOR_ONE },
-        .{ c.WGPUBlendFactor_Src, vc.VK_BLEND_FACTOR_SRC_COLOR },
-        .{ c.WGPUBlendFactor_OneMinusSrc, vc.VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR },
-        .{ c.WGPUBlendFactor_OneMinusSrcAlpha, vc.VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA },
-        .{ c.WGPUBlendFactor_Dst, vc.VK_BLEND_FACTOR_DST_COLOR },
-        .{ c.WGPUBlendFactor_DstAlpha, vc.VK_BLEND_FACTOR_DST_ALPHA },
-        .{ c.WGPUBlendFactor_OneMinusDstAlpha, vc.VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA },
-        .{ c.WGPUBlendFactor_OneMinusConstant, vc.VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR },
-    };
-    for (all) |e| try testing.expectEqual(@as(?vc.VkBlendFactor, e[1]), blendFactor(e[0]));
-    try testing.expectEqual(@as(?vc.VkBlendOp, vc.VK_BLEND_OP_SUBTRACT), blendOp(c.WGPUBlendOperation_Subtract));
-    try testing.expectEqual(@as(?vc.VkBlendOp, vc.VK_BLEND_OP_MIN), blendOp(c.WGPUBlendOperation_Min));
-    try testing.expect(blendFactor(c.WGPUBlendFactor_Src1) == null);
-    try testing.expect(blendFactor(c.WGPUBlendFactor_Undefined) == null);
-    try testing.expectEqual(@as(?vc.VkBlendOp, vc.VK_BLEND_OP_REVERSE_SUBTRACT), blendOp(c.WGPUBlendOperation_ReverseSubtract));
-    try testing.expectEqual(@as(?vc.VkBlendOp, vc.VK_BLEND_OP_MAX), blendOp(c.WGPUBlendOperation_Max));
-    try testing.expect(blendOp(c.WGPUBlendOperation_Undefined) == null);
+test "the blend factors and operations the port does, with the WebGPU defaults filled in" {
+    try testing.expect(knownBlendFactor(c.WGPUBlendFactor_SrcAlphaSaturated) and knownBlendFactor(c.WGPUBlendFactor_OneMinusConstant));
+    try testing.expect(!knownBlendFactor(c.WGPUBlendFactor_Src1) and !knownBlendFactor(c.WGPUBlendFactor_Undefined));
+    try testing.expect(knownBlendOp(c.WGPUBlendOperation_Max) and !knownBlendOp(c.WGPUBlendOperation_Undefined));
     const d = blendComponent(.{});
     try testing.expectEqual(@as(c.WGPUBlendOperation, c.WGPUBlendOperation_Add), d.operation);
     try testing.expectEqual(@as(c.WGPUBlendFactor, c.WGPUBlendFactor_One), d.srcFactor);
@@ -1055,18 +852,15 @@ test "target rules: formats, write mask, blending and the per-sample byte limit"
     try testing.expectEqualStrings("this device cannot blend the format rgba8unorm", targetsProblem(&.{blended}, &l, none, &noblend).?.text());
 }
 
-test "topologies and index formats map to Vulkan's" {
-    try testing.expectEqual(@as(?vc.VkPrimitiveTopology, vc.VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST), topology(c.WGPUPrimitiveTopology_Undefined));
-    try testing.expectEqual(@as(?vc.VkPrimitiveTopology, vc.VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP), topology(c.WGPUPrimitiveTopology_TriangleStrip));
-    try testing.expectEqual(@as(?vc.VkPrimitiveTopology, vc.VK_PRIMITIVE_TOPOLOGY_POINT_LIST), topology(c.WGPUPrimitiveTopology_PointList));
-    try testing.expectEqual(@as(?vc.VkPrimitiveTopology, vc.VK_PRIMITIVE_TOPOLOGY_LINE_LIST), topology(c.WGPUPrimitiveTopology_LineList));
-    try testing.expectEqual(@as(?vc.VkPrimitiveTopology, vc.VK_PRIMITIVE_TOPOLOGY_LINE_STRIP), topology(c.WGPUPrimitiveTopology_LineStrip));
-    try testing.expect(topology(0x7777) == null);
+test "topologies, compare functions and stencil operations are known by name, and index formats by size" {
+    try testing.expect(knownTopology(c.WGPUPrimitiveTopology_Undefined) and knownTopology(c.WGPUPrimitiveTopology_LineStrip));
+    try testing.expect(!knownTopology(0x7777));
+    try testing.expect(knownCompare(c.WGPUCompareFunction_Undefined) and !knownCompare(0x77));
+    try testing.expect(knownStencilOp(c.WGPUStencilOperation_Undefined) and !knownStencilOp(0x77));
     try testing.expect(isStrip(c.WGPUPrimitiveTopology_LineStrip) and isStrip(c.WGPUPrimitiveTopology_TriangleStrip));
     try testing.expect(!isStrip(c.WGPUPrimitiveTopology_TriangleList) and !isStrip(c.WGPUPrimitiveTopology_Undefined));
     try testing.expectEqual(@as(?IndexFormat, .uint16), IndexFormat.from(c.WGPUIndexFormat_Uint16));
     try testing.expect(IndexFormat.from(c.WGPUIndexFormat_Undefined) == null);
     try testing.expectEqual(@as(u64, 4), IndexFormat.uint32.size());
     try testing.expectEqual(@as(u64, 2), IndexFormat.uint16.size());
-    try testing.expectEqual(@as(vc.VkIndexType, vc.VK_INDEX_TYPE_UINT32), IndexFormat.uint32.vkType());
 }

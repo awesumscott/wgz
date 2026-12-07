@@ -1160,7 +1160,7 @@ test "a destroyed vertex or index buffer, or one mapped, makes the submit an err
 // ---------------------------------------------------------------- failures
 
 /// Everything slice c2 does, once; every call may fail and nothing may leak or crash.
-fn scenario(parent: std.mem.Allocator, cfg: fake.Config) !void {
+pub fn scenario(parent: std.mem.Allocator, cfg: fake.Config) !void {
     var config = cfg;
     config.devices = &.{bt.discrete()};
     fake.reset(config);

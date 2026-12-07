@@ -419,6 +419,79 @@ pub const Seen = struct {
 pub var config: Config = .{};
 pub var seen: Seen = .{};
 
+/// When set, every render pass begun and ended, draw, dispatch and barrier command the fake GPU executes appends one line to it
+/// (allocated from `page_allocator`), with the state a draw or dispatch runs with: the sequence a refactor of the port must leave
+/// as it was (`trace_tests.zig`). `reset` leaves it alone; whoever sets it frees it.
+pub var trace: ?*std.ArrayList(u8) = null;
+
+fn traceLine(comptime fmt: []const u8, args: anytype) void {
+    const out = trace orelse return;
+    out.print(std.heap.page_allocator, fmt ++ "\n", args) catch @panic("fake: out of memory");
+}
+
+fn traceAttachment(comptime what: []const u8, a: Attachment) void {
+    traceLine("  " ++ what ++ " view={d} layout={d} load={d} store={d} color={any} ds={d}/{d} resolve={?d} mode={d} resolve_layout={d}", .{
+        a.view, a.layout, a.load, a.store, a.color.uint32, a.ds.depth, a.ds.stencil, a.resolve, a.resolve_mode, a.resolve_layout,
+    });
+}
+
+/// Appends the trace lines of `op` (nothing for the commands the trace leaves out), with `run` the state it runs with.
+fn traceOp(op: Op, run: *const Run) void {
+    if (trace == null) return;
+    switch (op) {
+        .begin_rendering => |br| {
+            traceLine("begin {d}x{d} colors={d}", .{ br.width, br.height, br.count });
+            for (br.att[0..br.count]) |a| traceAttachment("color", a);
+            if (br.depth) |a| traceAttachment("depth", a);
+            if (br.stencil) |a| traceAttachment("stencil", a);
+        },
+        .end_rendering => traceLine("end", .{}),
+        .draw => |d| {
+            traceLine("draw indexed={} count={d} instances={d} first={d} base_vertex={d} first_instance={d} pipeline={?d} sets={any} stencil={d}", .{
+                d.indexed, d.count, d.instances, d.first, d.base_vertex, d.first_instance, run.pipeline, run.sets, run.stencil_reference,
+            });
+            traceLine("  viewport={any} scissor={any} index={any}", .{ run.viewport, run.scissor, run.index });
+            for (run.vertex, 0..) |v, i| if (v) |x| traceLine("  vertex {d}: buffer={d} offset={d}", .{ i, x.buffer, x.offset });
+        },
+        .dispatch => |count| traceLine("dispatch {any} pipeline={?d} sets={any}", .{ count, run.pipeline, run.sets }),
+        .barrier => |b| {
+            traceLine("barrier memory={d} buffers={d} images={d}", .{ b.count, b.buf_count, b.image_count });
+            for (b.mems[0..b.count]) |m| traceLine("  memory {any}", .{m});
+            for (b.bufs[0..b.buf_count]) |x| traceLine("  buffer {any}", .{x});
+            for (b.images[0..b.image_count]) |x| traceLine("  image {any}", .{x});
+        },
+        else => {},
+    }
+}
+
+test "the trace logs every attachment, barrier, bound vertex buffer and workgroup count, and nothing of the other commands" {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(std.heap.page_allocator);
+    const saved = trace;
+    defer trace = saved;
+    trace = &out;
+    var run: Run = .{ .pipeline = 1 };
+    run.vertex[2] = .{ .buffer = 4, .offset = 16 };
+    const plain: Attachment = .{ .view = 3, .layout = 2, .load = 1, .store = 0, .color = .{ .uint32 = .{ 1, 2, 3, 4 } } };
+    var begin: Op = .{ .begin_rendering = .{ .count = 1, .width = 8, .height = 4, .depth = plain, .stencil = plain } };
+    begin.begin_rendering.att[0] = plain;
+    traceOp(begin, &run);
+    var barrier: Op = .{ .barrier = .{ .count = 1, .first = .{}, .buf_count = 1, .image_count = 1 } };
+    barrier.barrier.mems[0] = .{ .src_stage = 1, .src_access = 2, .dst_stage = 3, .dst_access = 4 };
+    barrier.barrier.bufs[0] = .{ .buf = 5, .offset = 0, .size = 64, .scope = barrier.barrier.mems[0] };
+    barrier.barrier.images[0] = .{ .img = 6, .old = 0, .new = 7, .aspect = 1, .src_stage = 0, .dst_stage = 1, .src_access = 0, .dst_access = 2, .whole = true, .base_mip = 0, .levels = 1, .base_layer = 0, .layers = 1 };
+    traceOp(barrier, &run);
+    traceOp(.{ .draw = .{ .indexed = false, .count = 3, .instances = 1, .first = 0, .base_vertex = 0, .first_instance = 0 } }, &run);
+    traceOp(.{ .dispatch = .{ 2, 1, 1 } }, &run);
+    traceOp(.end_rendering, &run);
+    traceOp(.label_begin, &run);
+    const text = out.items;
+    for ([_][]const u8{ "begin 8x4 colors=1\n", "  color view=3", "  depth view=3", "  stencil view=3", "barrier memory=1 buffers=1 images=1\n", "  memory ", "  buffer ", "  image ", "draw indexed=false count=3", "  vertex 2: buffer=4 offset=16\n", "dispatch { 2, 1, 1 } pipeline=1", "end\n" }) |want| {
+        try std.testing.expect(std.mem.indexOf(u8, text, want) != null);
+    }
+    try std.testing.expectEqual(@as(usize, 13), std.mem.count(u8, text, "\n")); // the label added nothing
+}
+
 /// Records the fields of a buffer-image copy region that tests look at.
 fn noteCopy(r: vc.VkBufferImageCopy) void {
     seen.last_copy_row_length = r.bufferRowLength;
@@ -3452,6 +3525,7 @@ fn execute(cmd: *Cmd) void {
     if (bad(cmd.stale(), @src())) return;
     var run: Run = .{};
     for (cmd.ops.items) |op| {
+        traceOp(op, &run);
         if (outsideOnly(op) and bad(pass_active, @src())) continue;
         switch (op) {
             .copy => |cp| {

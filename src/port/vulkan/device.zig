@@ -1,7 +1,8 @@
 //! Vulkan's half of the device and its queue (`docs/design/d3d12-backend.md`, "Core and backends"): `VkDevice` with the features
 //! the port enables, its one queue, the timeline semaphore whose value is the last serial the GPU finished, the command pool and
-//! its recycled command buffers, the memory sub-allocator's Vulkan side, and the creation and destruction of buffers, images,
-//! views, samplers, shader modules and query pools. The core keeps the serials, the submissions, retirement, the deferred frees,
+//! its recycled command buffers, the memory sub-allocator's Vulkan side, the descriptor pools, and the creation and destruction
+//! of buffers, images, views, samplers, shader modules and query pools. The other objects and the commands are in the files
+//! named after them, and are methods here too. The core keeps the serials, the submissions, retirement, the deferred frees,
 //! the hang timeout and every lock: each call here is made under the locks the core documents, and none takes one.
 const std = @import("std");
 const vk = @import("../vk.zig");
@@ -14,6 +15,11 @@ const vk_adapter = @import("adapter.zig");
 const vk_buffer = @import("buffer.zig");
 const vk_texture = @import("texture.zig");
 const vk_sampler = @import("sampler.zig");
+const vk_layout = @import("layout.zig");
+const vk_bind_group = @import("bind_group.zig");
+const vk_pipeline = @import("pipeline.zig");
+const vk_surface = @import("surface.zig");
+const vk_commands = @import("commands.zig");
 const c = @import("c");
 
 const Allocator = std.mem.Allocator;
@@ -38,6 +44,7 @@ pub const QuerySet = struct {
 /// Vulkan's memory categories (`alloc.Category`): buffers, and optimal-tiling images, kept apart so that
 /// `bufferImageGranularity` never applies.
 pub const memory_linear: alloc.Category = 0;
+/// The optimal-tiling images' category.
 pub const memory_optimal: alloc.Category = 1;
 
 /// What can fail while opening a device.
@@ -45,8 +52,9 @@ pub const OpenError = vk.Error || error{MissingFunction};
 
 /// A logical device and its queue.
 pub const Device = struct {
-    /// The physical device it was made on; the core's adapter outlives the device.
+    /// The physical device it was made on, and the instance; the core's adapter and instance outlive the device.
     adapter: *const vk_adapter.Adapter,
+    instance: *const vk_instance.Instance,
     /// Allocates the lists below.
     gpa: Allocator,
     handle: vc.VkDevice,
@@ -61,6 +69,8 @@ pub const Device = struct {
     memory: alloc.Allocator = undefined,
     /// The wait infos of the semaphores the next submission waits on (`noteWait`).
     wait_infos: std.ArrayList(vc.VkSemaphoreSubmitInfo) = .empty,
+    /// The descriptor pools bind groups take their sets from.
+    pools: vk_bind_group.Pools = .{},
 
     /// Creates the device on `adapter` with its queue, timeline and command pool. The memory sub-allocator is started by
     /// `initMemory` once the device is where it stays. A failure leaves nothing behind.
@@ -88,7 +98,7 @@ pub const Device = struct {
         };
         var cmd_pool: vc.VkCommandPool = null;
         try vk.call(fns.vkCreateCommandPool, .{ handle, &pool_info, null, &cmd_pool });
-        return .{ .adapter = adapter, .gpa = gpa, .handle = handle, .fns = fns, .queue = queue, .timeline = timeline, .cmd_pool = cmd_pool };
+        return .{ .adapter = adapter, .instance = instance, .gpa = gpa, .handle = handle, .fns = fns, .queue = queue, .timeline = timeline, .cmd_pool = cmd_pool };
     }
 
     /// Starts the memory sub-allocator, whose callbacks point at this device: call it where the device stays.
@@ -106,10 +116,12 @@ pub const Device = struct {
         self.fns.vkDestroyDevice.?(self.handle, null);
     }
 
-    /// Frees the memory and destroys the command pool, the timeline and the device. Everything made from it is gone already.
+    /// Destroys the descriptor pools, frees the memory and destroys the command pool, the timeline and the device. Everything made
+    /// from it is gone already.
     pub fn close(self: *Device) void {
         self.wait_infos.deinit(self.gpa);
         self.free_cmds.deinit(self.gpa);
+        self.pools.deinit(self);
         self.memory.deinit();
         self.closeUnstarted();
     }
@@ -118,6 +130,89 @@ pub const Device = struct {
     pub fn waitIdle(self: *Device) void {
         vk.call(self.fns.vkDeviceWaitIdle, .{self.handle}) catch {};
     }
+
+    // ------------------------------------------------------------ the other files' objects and commands
+
+    /// `vk_layout.createBindGroupLayout`, as a method.
+    pub const createBindGroupLayout = vk_layout.createBindGroupLayout;
+    /// `vk_layout.destroyBindGroupLayout`, as a method.
+    pub const destroyBindGroupLayout = vk_layout.destroyBindGroupLayout;
+    /// `vk_layout.createPipelineLayout`, as a method.
+    pub const createPipelineLayout = vk_layout.createPipelineLayout;
+    /// `vk_layout.destroyPipelineLayout`, as a method.
+    pub const destroyPipelineLayout = vk_layout.destroyPipelineLayout;
+    /// `vk_bind_group.scratch`, as a method.
+    pub const bindGroupScratch = vk_bind_group.scratch;
+    /// `vk_bind_group.freeScratch`, as a method.
+    pub const freeBindGroupScratch = vk_bind_group.freeScratch;
+    /// `vk_bind_group.createBindGroup`, as a method.
+    pub const createBindGroup = vk_bind_group.createBindGroup;
+    /// `vk_bind_group.destroyBindGroup`, as a method.
+    pub const destroyBindGroup = vk_bind_group.destroyBindGroup;
+    /// `vk_pipeline.createComputePipeline`, as a method.
+    pub const createComputePipeline = vk_pipeline.createComputePipeline;
+    /// `vk_pipeline.createRenderPipeline`, as a method.
+    pub const createRenderPipeline = vk_pipeline.createRenderPipeline;
+    /// `vk_pipeline.destroyPipeline`, as a method.
+    pub const destroyPipeline = vk_pipeline.destroyPipeline;
+    /// `vk_surface.createSwapchain`, as a method.
+    pub const createSwapchain = vk_surface.createSwapchain;
+    /// `vk_surface.destroySwapchain`, as a method.
+    pub const destroySwapchain = vk_surface.destroySwapchain;
+    /// `vk_surface.acquire`, as a method.
+    pub const acquireImage = vk_surface.acquire;
+    /// `vk_surface.present`, as a method.
+    pub const present = vk_surface.present;
+    /// `vk_commands.emitBarriers`, as a method.
+    pub const emitBarriers = vk_commands.emitBarriers;
+    /// `vk_commands.hostVisible`, as a method.
+    pub const hostVisible = vk_commands.hostVisible;
+    /// `vk_commands.copyBuffer`, as a method.
+    pub const copyBuffer = vk_commands.copyBuffer;
+    /// `vk_commands.clearTexture`, as a method.
+    pub const clearTexture = vk_commands.clearTexture;
+    /// `vk_commands.copyBufferToTexture`, as a method.
+    pub const copyBufferToTexture = vk_commands.copyBufferToTexture;
+    /// `vk_commands.copyTextureToBuffer`, as a method.
+    pub const copyTextureToBuffer = vk_commands.copyTextureToBuffer;
+    /// `vk_commands.copyTexture`, as a method.
+    pub const copyTexture = vk_commands.copyTexture;
+    /// `vk_commands.beginPass`, as a method.
+    pub const beginPass = vk_commands.beginPass;
+    /// `vk_commands.endPass`, as a method.
+    pub const endPass = vk_commands.endPass;
+    /// `vk_commands.setViewport`, as a method.
+    pub const setViewport = vk_commands.setViewport;
+    /// `vk_commands.setScissor`, as a method.
+    pub const setScissor = vk_commands.setScissor;
+    /// `vk_commands.setStencilReference`, as a method.
+    pub const setStencilReference = vk_commands.setStencilReference;
+    /// `vk_commands.bindComputePipeline`, as a method.
+    pub const bindComputePipeline = vk_commands.bindComputePipeline;
+    /// `vk_commands.bindRenderPipeline`, as a method.
+    pub const bindRenderPipeline = vk_commands.bindRenderPipeline;
+    /// `vk_commands.bindGroup`, as a method.
+    pub const bindGroup = vk_commands.bindGroup;
+    /// `vk_commands.bindVertexBuffer`, as a method.
+    pub const bindVertexBuffer = vk_commands.bindVertexBuffer;
+    /// `vk_commands.bindIndexBuffer`, as a method.
+    pub const bindIndexBuffer = vk_commands.bindIndexBuffer;
+    /// `vk_commands.draw`, as a method.
+    pub const draw = vk_commands.draw;
+    /// `vk_commands.drawIndexed`, as a method.
+    pub const drawIndexed = vk_commands.drawIndexed;
+    /// `vk_commands.dispatch`, as a method.
+    pub const dispatch = vk_commands.dispatch;
+    /// `vk_commands.writeTimestamp`, as a method.
+    pub const writeTimestamp = vk_commands.writeTimestamp;
+    /// `vk_commands.resetQueries`, as a method.
+    pub const resetQueries = vk_commands.resetQueries;
+    /// `vk_commands.copyQueryResults`, as a method.
+    pub const copyQueryResults = vk_commands.copyQueryResults;
+    /// `vk_commands.beginLabel`, as a method.
+    pub const beginLabel = vk_commands.beginLabel;
+    /// `vk_commands.endLabel`, as a method.
+    pub const endLabel = vk_commands.endLabel;
 
     // ------------------------------------------------------------ memory
 

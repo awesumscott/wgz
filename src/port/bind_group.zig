@@ -1,17 +1,12 @@
-//! Bind groups and the descriptor pools their sets come from (`docs/design/vulkan-backend.md`, "Source layout").
+//! Bind groups (`docs/design/vulkan-backend.md`, "Source layout"): the validation of a group's bindings against its layout, the
+//! usages each binding makes in a scope, and the conflicts of a scope's textures.
 //!
-//! A bind group is one `VkDescriptorSet` written when the group is made. Sets come from pools created with
-//! `FREE_DESCRIPTOR_SET`, which the device keeps in `Pools`: the accounting is the port's own (a set takes one of the pool's sets
-//! and its descriptors of each type), so a set is only asked of a pool with room, and a pool is added when none has. A set goes
-//! back when its group is destroyed, which is when nothing can still use it: command buffers and submissions hold references on
-//! the groups they record. Empty pools stay until the device is destroyed.
-//!
-//! A group binds buffers, samplers and texture views (sampled and storage). Its descriptors are written when it is made, so a
-//! sampled view's layout is the one its texture samples in (`vulkan/texture.zig`, `sampledLayout`) and a storage view's is `GENERAL`.
+//! A group's descriptors are the backend's (`hal.BindGroup`; on Vulkan a `VkDescriptorSet` from the device's pools), written when
+//! the group is made and given back when it is destroyed, which is when nothing can still use them: command buffers and submissions
+//! hold references on the groups they record. A group binds buffers, samplers and texture views (sampled and storage).
 const std = @import("std");
 const c = @import("c");
-const vk = @import("vk.zig");
-const vk_texture = @import("vulkan/texture.zig");
+const hal = @import("hal.zig");
 const object = @import("object.zig");
 const events = @import("events.zig");
 const errors = @import("errors.zig");
@@ -24,7 +19,6 @@ const format = @import("format.zig");
 const device_mod = @import("device.zig");
 
 const Allocator = std.mem.Allocator;
-const vc = vk.c;
 const Device = device_mod.Device;
 const Buffer = buffer_mod.Buffer;
 const Texture = texture_mod.Texture;
@@ -35,125 +29,6 @@ const Counts = layout_mod.Counts;
 
 /// `WGPU_WHOLE_SIZE`: a buffer binding of this size runs to the end of the buffer.
 const whole_size = std.math.maxInt(u64);
-
-// ---------------------------------------------------------------- pools
-
-/// One descriptor pool and what is left in it.
-pub const Pool = struct {
-    handle: vc.VkDescriptorPool,
-    sets: u32,
-    left: Counts,
-    /// Set when Vulkan refused a set the counts had room for (`FRAGMENTED_POOL`); cleared when a set comes back.
-    refused: bool = false,
-
-    /// Whether one more set of `need` descriptors fits.
-    pub fn fits(self: *const Pool, need: Counts) bool {
-        if (self.sets == 0 or self.refused) return false;
-        for (self.left, need) |have, want| if (have < want) return false;
-        return true;
-    }
-};
-
-/// What a pool made as the `made`th (counting from 0) holds, given the first set `need` it must take: pools double in size up to
-/// 1024 sets, with four descriptors of each type per set, and always room for `need`.
-pub fn geometry(made: usize, need: Counts) struct { sets: u32, counts: Counts } {
-    const sets: u32 = @min(@as(u32, 32) << @intCast(@min(made, 5)), 1024);
-    var counts: Counts = undefined;
-    for (&counts, need) |*n, want| n.* = @max(sets * 4, want);
-    return .{ .sets = sets, .counts = counts };
-}
-
-/// The device's descriptor pools. Guarded by the device mutex.
-pub const Pools = struct {
-    list: std.ArrayList(Pool) = .empty,
-
-    /// The newest pool with room for a set of `need`, or null.
-    pub fn find(self: *const Pools, need: Counts) ?usize {
-        var i = self.list.items.len;
-        while (i > 0) {
-            i -= 1;
-            if (self.list.items[i].fits(need)) return i;
-        }
-        return null;
-    }
-
-    /// Takes a set of `need` descriptors out of pool `index`.
-    pub fn take(self: *Pools, index: usize, need: Counts) void {
-        const p = &self.list.items[index];
-        p.sets -= 1;
-        for (&p.left, need) |*have, n| have.* -= n;
-    }
-
-    /// Puts a set of `need` descriptors back into pool `index`.
-    pub fn give(self: *Pools, index: usize, need: Counts) void {
-        const p = &self.list.items[index];
-        p.sets += 1;
-        p.refused = false;
-        for (&p.left, need) |*have, n| have.* += n;
-    }
-
-    /// Destroys every pool, and with them the sets still in them.
-    pub fn deinit(self: *Pools, dev: *Device) void {
-        for (self.list.items) |p| dev.hal.vulkan.fns.vkDestroyDescriptorPool.?(dev.hal.vulkan.handle, p.handle, null);
-        self.list.deinit(dev.gpa());
-    }
-};
-
-/// A set and the pool it came from.
-pub const Allocated = struct { set: vc.VkDescriptorSet, pool: usize };
-
-/// Adds a pool that has room for a set of `need`. Caller holds the device mutex.
-fn addPoolLocked(dev: *Device, need: Counts) vk.Error!usize {
-    const pools = &dev.pools;
-    pools.list.ensureUnusedCapacity(dev.gpa(), 1) catch return error.OutOfHostMemory;
-    const g = geometry(pools.list.items.len, need);
-    var sizes: [5]vc.VkDescriptorPoolSize = undefined;
-    const types = [5]vc.VkDescriptorType{ vc.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, vc.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, vc.VK_DESCRIPTOR_TYPE_SAMPLER, vc.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, vc.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE };
-    for (&sizes, types, g.counts) |*s, t, n| s.* = .{ .type = t, .descriptorCount = n };
-    const info: vc.VkDescriptorPoolCreateInfo = .{
-        .sType = vc.VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-        .flags = vc.VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
-        .maxSets = g.sets,
-        .poolSizeCount = sizes.len,
-        .pPoolSizes = &sizes,
-    };
-    var handle: vc.VkDescriptorPool = null;
-    try vk.call(dev.hal.vulkan.fns.vkCreateDescriptorPool, .{ dev.hal.vulkan.handle, &info, null, &handle });
-    pools.list.appendAssumeCapacity(.{ .handle = handle, .sets = g.sets, .left = g.counts });
-    return pools.list.items.len - 1;
-}
-
-/// A descriptor set of `l`, from a pool with room (a new one if need be). A pool with `FREE_DESCRIPTOR_SET` may refuse a set its
-/// counts have room for (`FRAGMENTED_POOL`); it is then passed over until a set comes back to it, and a new pool is asked. Caller
-/// holds the device mutex.
-pub fn allocateSetLocked(dev: *Device, l: *const BindGroupLayout) vk.Error!Allocated {
-    const need = l.counts();
-    while (true) {
-        const found = dev.pools.find(need);
-        const index = found orelse try addPoolLocked(dev, need);
-        const info: vc.VkDescriptorSetAllocateInfo = .{
-            .sType = vc.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-            .descriptorPool = dev.pools.list.items[index].handle,
-            .descriptorSetCount = 1,
-            .pSetLayouts = &l.handle,
-        };
-        var set: vc.VkDescriptorSet = null;
-        vk.call(dev.hal.vulkan.fns.vkAllocateDescriptorSets, .{ dev.hal.vulkan.handle, &info, &set }) catch |e| {
-            // A new pool that refuses its first set will refuse it again: that is a failure, not a pool to pass over.
-            if (e != error.PoolFull or found == null) return e;
-            dev.pools.list.items[index].refused = true;
-            continue;
-        };
-        dev.pools.take(index, need);
-        return .{ .set = set, .pool = index };
-    }
-}
-
-/// Returns a set to its pool. Caller holds the device mutex, and nothing uses the set any more.
-pub fn freeSetLocked(dev: *Device, a: Allocated, need: Counts) void {
-    _ = dev.hal.vulkan.fns.vkFreeDescriptorSets.?(dev.hal.vulkan.handle, dev.pools.list.items[a.pool].handle, 1, &a.set);
-    dev.pools.give(a.pool, need);
-}
 
 // ---------------------------------------------------------------- bind groups
 
@@ -365,8 +240,8 @@ pub const BindGroup = struct {
     /// A reference is held (null for an invalid group).
     layout: ?*BindGroupLayout = null,
     bound: []const Bound = &.{},
-    set: vc.VkDescriptorSet = null,
-    pool: usize = 0,
+    /// The backend's descriptors (null for an invalid group).
+    hal: ?hal.BindGroup = null,
 
     pub const kind: object.Kind = .bind_group;
 
@@ -522,61 +397,27 @@ pub const BindGroup = struct {
         };
     }
 
-    /// Allocates the set, writes the descriptors and takes the references. `list` is copied.
+    /// Makes the backend's descriptors, writes them and takes the references. `list` is copied.
     pub fn write(self: *BindGroup, l: *BindGroupLayout, list: []const Bound) !void {
         const dev = self.device;
         const gpa = dev.gpa();
         const own = try gpa.dupe(Bound, list);
         errdefer gpa.free(own);
-        const buffers = try gpa.alloc(vc.VkDescriptorBufferInfo, list.len);
-        defer gpa.free(buffers);
-        const images = try gpa.alloc(vc.VkDescriptorImageInfo, list.len);
-        defer gpa.free(images);
-        const writes = try gpa.alloc(vc.VkWriteDescriptorSet, list.len);
-        defer gpa.free(writes);
+        const scratch = try dev.hal.bindGroupScratch(list.len);
+        defer dev.hal.freeBindGroupScratch(scratch);
 
         dev.mutex.lock();
         var gone: ?Bound = null;
-        var allocated: vk.Error!Allocated = undefined;
-        // A resource destroyed since the checks above has no Vulkan object any more.
+        var made: hal.Error!hal.BindGroup = undefined;
+        // A resource destroyed since the checks above has no backend object any more.
         for (list) |b| if (goneProblem(b) != null) {
             gone = b;
             break;
         };
-        if (gone == null) {
-            allocated = allocateSetLocked(dev, l);
-            if (allocated) |a| {
-                for (list, buffers, images, writes, l.entries) |b, *buffer_info, *image_info, *w, le| {
-                    w.* = .{
-                        .sType = vc.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                        .dstSet = a.set,
-                        .dstBinding = b.binding,
-                        .descriptorCount = 1,
-                        .descriptorType = le.kind.descriptorType(),
-                    };
-                    switch (b.res) {
-                        .buffer => |x| {
-                            buffer_info.* = .{ .buffer = if (x.buffer.hal) |h| h.vulkan.buffer else null, .offset = x.offset, .range = x.size };
-                            w.pBufferInfo = buffer_info;
-                        },
-                        .texture => |x| {
-                            // A storage image is always in `GENERAL`; a sampled one in the layout its texture samples in.
-                            const layout: vc.VkImageLayout = if (x.storage) vc.VK_IMAGE_LAYOUT_GENERAL else vk_texture.sampledLayout(x.view.texture.info.usage);
-                            image_info.* = .{ .sampler = null, .imageView = if (x.view.hal) |h| h.vulkan.handle else null, .imageLayout = layout };
-                            w.pImageInfo = image_info;
-                        },
-                        .sampler => |x| {
-                            image_info.* = .{ .sampler = if (x.hal) |h| h.vulkan.handle else null, .imageView = null, .imageLayout = vc.VK_IMAGE_LAYOUT_UNDEFINED };
-                            w.pImageInfo = image_info;
-                        },
-                    }
-                }
-                dev.hal.vulkan.fns.vkUpdateDescriptorSets.?(dev.hal.vulkan.handle, @intCast(writes.len), writes.ptr, 0, null);
-            } else |_| {}
-        }
+        if (gone == null) made = dev.hal.createBindGroup(&scratch, l, list);
         dev.mutex.unlock();
         if (gone) |b| return self.fail("binding {d}: {s}", .{ b.binding, goneProblem(b).? });
-        const a = allocated catch |e| {
+        const g = made catch |e| {
             dev.failCreation("wgpuDeviceCreateBindGroup", "bind group", e);
             return e;
         };
@@ -588,16 +429,15 @@ pub const BindGroup = struct {
         object.retain(l);
         self.layout = l;
         self.bound = own;
-        self.set = a.set;
-        self.pool = a.pool;
+        self.hal = g;
     }
 
-    /// Frees the group: its set goes back to its pool and its references are dropped.
+    /// Frees the group: its descriptors go back to the device and its references are dropped.
     pub fn destroy(self: *BindGroup) void {
         const dev = self.device;
         if (self.layout) |l| {
             dev.mutex.lock();
-            freeSetLocked(dev, .{ .set = self.set, .pool = self.pool }, l.counts());
+            dev.hal.destroyBindGroup(self.hal.?, l.counts());
             dev.mutex.unlock();
             for (self.bound) |b| releaseResource(b.res);
             object.release(l);
@@ -692,42 +532,6 @@ pub fn scopeConflict(groups: []const *const BindGroup, mode: ScopeMode) ?events.
 // ---------------------------------------------------------------- tests
 
 const testing = std.testing;
-
-test "a pool fits a set while it has sets and descriptors of every type" {
-    var p: Pool = .{ .handle = null, .sets = 2, .left = .{ 4, 4, 4, 4, 4 } };
-    try testing.expect(p.fits(.{ 4, 0, 0, 0, 0 }));
-    try testing.expect(!p.fits(.{ 5, 0, 0, 0, 0 }));
-    try testing.expect(!p.fits(.{ 0, 0, 0, 0, 5 }));
-    p.sets = 0;
-    try testing.expect(!p.fits(.{ 0, 0, 0, 0, 0 }));
-}
-
-test "pools double in size up to 1024 sets and always have room for the first set" {
-    try testing.expectEqual(@as(u32, 32), geometry(0, @splat(0)).sets);
-    try testing.expectEqual(@as(u32, 64), geometry(1, @splat(0)).sets);
-    try testing.expectEqual(@as(u32, 1024), geometry(5, @splat(0)).sets);
-    try testing.expectEqual(@as(u32, 1024), geometry(40, @splat(0)).sets);
-    try testing.expectEqual(Counts{ 128, 128, 128, 128, 128 }, geometry(0, @splat(0)).counts);
-    try testing.expectEqual(Counts{ 128, 300, 128, 128, 128 }, geometry(0, .{ 1, 300, 0, 0, 0 }).counts);
-}
-
-test "sets are taken from the newest pool with room and given back" {
-    var pools: Pools = .{};
-    defer pools.list.deinit(testing.allocator);
-    try testing.expect(pools.find(.{ 1, 0, 0, 0, 0 }) == null);
-    try pools.list.append(testing.allocator, .{ .handle = null, .sets = 2, .left = .{ 2, 2, 2, 2, 2 } });
-    try pools.list.append(testing.allocator, .{ .handle = null, .sets = 1, .left = .{ 1, 1, 1, 1, 1 } });
-    try testing.expectEqual(@as(?usize, 1), pools.find(.{ 1, 1, 0, 0, 0 }));
-    pools.take(1, .{ 1, 1, 0, 0, 0 });
-    try testing.expectEqual(@as(?usize, 0), pools.find(.{ 1, 0, 0, 0, 0 })); // the newest has no set left
-    try testing.expectEqual(@as(?usize, 0), pools.find(.{ 2, 2, 2, 2, 2 }));
-    try testing.expect(pools.find(.{ 3, 0, 0, 0, 0 }) == null);
-    pools.take(0, .{ 2, 0, 0, 0, 0 });
-    try testing.expectEqual(@as(?usize, null), pools.find(.{ 1, 0, 0, 0, 0 })); // no uniform buffers left in the first
-    pools.give(1, .{ 1, 1, 0, 0, 0 });
-    try testing.expectEqual(@as(?usize, 1), pools.find(.{ 1, 1, 0, 0, 0 }));
-    try testing.expectEqual(@as(u32, 1), pools.list.items[1].sets);
-}
 
 test "a view's sample type follows its format and aspect, and float32 formats are float only with the feature" {
     const spec = format.spec;

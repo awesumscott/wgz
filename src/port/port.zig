@@ -79,6 +79,11 @@ test {
     _ = @import("vulkan/buffer.zig");
     _ = @import("vulkan/texture.zig");
     _ = @import("vulkan/sampler.zig");
+    _ = @import("vulkan/layout.zig");
+    _ = @import("vulkan/bind_group.zig");
+    _ = @import("vulkan/pipeline.zig");
+    _ = @import("vulkan/surface.zig");
+    _ = @import("vulkan/commands.zig");
     _ = @import("object.zig");
     _ = @import("errors.zig");
     _ = @import("events.zig");
@@ -111,6 +116,7 @@ test {
     _ = @import("sampler.zig");
     _ = @import("query.zig");
     _ = @import("query_tests.zig");
+    _ = @import("trace_tests.zig");
     _ = ext;
     _ = @import("compute_tests.zig");
     _ = @import("render_tests.zig");

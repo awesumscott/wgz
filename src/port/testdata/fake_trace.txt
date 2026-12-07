@@ -1,0 +1,70 @@
+== buffers
+barrier memory=1 buffers=0 images=0
+  memory .{ .src_stage = 4096, .src_access = 4096, .dst_stage = 4096, .dst_access = 4096 }
+barrier memory=1 buffers=0 images=0
+  memory .{ .src_stage = 4096, .src_access = 4096, .dst_stage = 4096, .dst_access = 2048 }
+barrier memory=2 buffers=0 images=0
+  memory .{ .src_stage = 4096, .src_access = 4096, .dst_stage = 4096, .dst_access = 2048 }
+  memory .{ .src_stage = 4096, .src_access = 4096, .dst_stage = 4096, .dst_access = 4096 }
+barrier memory=1 buffers=0 images=0
+  memory .{ .src_stage = 65536, .src_access = 65536, .dst_stage = 16384, .dst_access = 8192 }
+== textures
+barrier memory=0 buffers=0 images=1
+  image .{ .img = 0, .old = 0, .new = 7, .aspect = 1, .src_stage = 0, .dst_stage = 4096, .src_access = 0, .dst_access = 4096, .whole = true, .base_mip = 0, .levels = 4294967295, .base_layer = 0, .layers = 4294967295 }
+barrier memory=0 buffers=0 images=1
+  image .{ .img = 0, .old = 7, .new = 2, .aspect = 1, .src_stage = 4096, .dst_stage = 1024, .src_access = 4096, .dst_access = 384, .whole = true, .base_mip = 0, .levels = 4294967295, .base_layer = 0, .layers = 4294967295 }
+begin 4x4 colors=1
+  color view=0 layout=2 load=1 store=1 color={ 1065353216, 1056964608, 1048576000, 1065353216 } ds=0/0 resolve=null mode=0 resolve_layout=0
+end
+barrier memory=0 buffers=0 images=1
+  image .{ .img = 0, .old = 2, .new = 1, .aspect = 1, .src_stage = 1024, .dst_stage = 4096, .src_access = 384, .dst_access = 6144, .whole = true, .base_mip = 0, .levels = 4294967295, .base_layer = 0, .layers = 4294967295 }
+barrier memory=0 buffers=0 images=1
+  image .{ .img = 0, .old = 1, .new = 6, .aspect = 1, .src_stage = 4096, .dst_stage = 4096, .src_access = 4096, .dst_access = 2048, .whole = true, .base_mip = 0, .levels = 4294967295, .base_layer = 0, .layers = 4294967295 }
+barrier memory=1 buffers=0 images=1
+  memory .{ .src_stage = 4096, .src_access = 4096, .dst_stage = 4096, .dst_access = 2048 }
+  image .{ .img = 0, .old = 6, .new = 7, .aspect = 1, .src_stage = 4096, .dst_stage = 4096, .src_access = 4096, .dst_access = 4096, .whole = true, .base_mip = 0, .levels = 4294967295, .base_layer = 0, .layers = 4294967295 }
+barrier memory=1 buffers=0 images=0
+  memory .{ .src_stage = 65536, .src_access = 65536, .dst_stage = 16384, .dst_access = 8192 }
+== compute
+barrier memory=1 buffers=0 images=0
+  memory .{ .src_stage = 4096, .src_access = 4096, .dst_stage = 4096, .dst_access = 4096 }
+barrier memory=1 buffers=0 images=0
+  memory .{ .src_stage = 4096, .src_access = 4096, .dst_stage = 2048, .dst_access = 25769803776 }
+dispatch { 2, 1, 1 } pipeline=0 sets={ 0, null, null, null, null, null, null, null }
+barrier memory=1 buffers=0 images=0
+  memory .{ .src_stage = 2048, .src_access = 25769803776, .dst_stage = 2048, .dst_access = 25769803776 }
+dispatch { 2, 1, 1 } pipeline=0 sets={ 0, null, null, null, null, null, null, null }
+== render
+barrier memory=1 buffers=0 images=0
+  memory .{ .src_stage = 4096, .src_access = 4096, .dst_stage = 4096, .dst_access = 4096 }
+barrier memory=1 buffers=0 images=1
+  memory .{ .src_stage = 4096, .src_access = 4096, .dst_stage = 206158430336, .dst_access = 14 }
+  image .{ .img = 0, .old = 0, .new = 2, .aspect = 1, .src_stage = 0, .dst_stage = 1024, .src_access = 0, .dst_access = 384, .whole = true, .base_mip = 0, .levels = 4294967295, .base_layer = 0, .layers = 4294967295 }
+begin 8x4 colors=1
+  color view=0 layout=2 load=1 store=0 color={ 0, 0, 0, 0 } ds=0/0 resolve=null mode=0 resolve_layout=0
+draw indexed=false count=3 instances=1 first=0 base_vertex=0 first_instance=0 pipeline=0 sets={ 0, null, null, null, null, null, null, null } stencil=1
+  viewport=.{ .x = 0, .y = 4, .width = 4, .height = -4, .minDepth = 0, .maxDepth = 1 } scissor=.{ .offset = .{ .x = 0, .y = 0 }, .extent = .{ .width = 4, .height = 4 } } index=null
+  vertex 0: buffer=1 offset=0
+draw indexed=true count=3 instances=1 first=0 base_vertex=0 first_instance=0 pipeline=0 sets={ 0, null, null, null, null, null, null, null } stencil=1
+  viewport=.{ .x = 0, .y = 4, .width = 4, .height = -4, .minDepth = 0, .maxDepth = 1 } scissor=.{ .offset = .{ .x = 0, .y = 0 }, .extent = .{ .width = 4, .height = 4 } } index=.{ .buffer = 2, .offset = 0, .index_type = 0 }
+  vertex 0: buffer=1 offset=0
+end
+== surface
+barrier memory=0 buffers=0 images=1
+  image .{ .img = 0, .old = 0, .new = 2, .aspect = 1, .src_stage = 65536, .dst_stage = 1024, .src_access = 0, .dst_access = 384, .whole = true, .base_mip = 0, .levels = 4294967295, .base_layer = 0, .layers = 4294967295 }
+begin 640x480 colors=1
+  color view=0 layout=2 load=1 store=0 color={ 1065353216, 1056964608, 1048576000, 1065353216 } ds=0/0 resolve=null mode=0 resolve_layout=0
+end
+barrier memory=0 buffers=0 images=1
+  image .{ .img = 0, .old = 2, .new = 1000001002, .aspect = 1, .src_stage = 1024, .dst_stage = 0, .src_access = 384, .dst_access = 0, .whole = true, .base_mip = 0, .levels = 4294967295, .base_layer = 0, .layers = 4294967295 }
+barrier memory=0 buffers=0 images=1
+  image .{ .img = 2, .old = 0, .new = 2, .aspect = 1, .src_stage = 65536, .dst_stage = 1024, .src_access = 0, .dst_access = 384, .whole = true, .base_mip = 0, .levels = 4294967295, .base_layer = 0, .layers = 4294967295 }
+begin 640x480 colors=1
+  color view=0 layout=2 load=1 store=0 color={ 0, 0, 0, 0 } ds=0/0 resolve=null mode=0 resolve_layout=0
+end
+barrier memory=0 buffers=0 images=1
+  image .{ .img = 2, .old = 2, .new = 1000001002, .aspect = 1, .src_stage = 1024, .dst_stage = 0, .src_access = 384, .dst_access = 0, .whole = true, .base_mip = 0, .levels = 4294967295, .base_layer = 0, .layers = 4294967295 }
+barrier memory=0 buffers=0 images=1
+  image .{ .img = 2, .old = 0, .new = 7, .aspect = 1, .src_stage = 65536, .dst_stage = 4096, .src_access = 0, .dst_access = 4096, .whole = true, .base_mip = 0, .levels = 4294967295, .base_layer = 0, .layers = 4294967295 }
+barrier memory=0 buffers=0 images=1
+  image .{ .img = 2, .old = 7, .new = 1000001002, .aspect = 1, .src_stage = 4096, .dst_stage = 0, .src_access = 4096, .dst_access = 0, .whole = true, .base_mip = 0, .levels = 4294967295, .base_layer = 0, .layers = 4294967295 }

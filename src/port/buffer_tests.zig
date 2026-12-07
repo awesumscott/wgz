@@ -1507,7 +1507,7 @@ test "a submit that cannot get memory for its record reports out of memory and s
 // ---------------------------------------------------------------- failure sweeps
 
 /// Everything the slice does, once; every call may fail and nothing may leak or crash.
-fn scenario(parent: std.mem.Allocator, cfg: fake.Config) !void {
+pub fn scenario(parent: std.mem.Allocator, cfg: fake.Config) !void {
     var config = cfg;
     config.devices = &.{discrete()};
     fake.reset(config);

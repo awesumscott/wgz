@@ -10,12 +10,22 @@ const format = @import("format.zig");
 const shader = @import("shader.zig");
 const texture = @import("texture.zig");
 const adapter_mod = @import("adapter.zig");
+const state = @import("state.zig");
+const layout = @import("layout.zig");
+const bind_group = @import("bind_group.zig");
+const render_pipeline = @import("render_pipeline.zig");
+const surface = @import("surface.zig");
 const vk_instance = @import("vulkan/instance.zig");
 const vk_adapter = @import("vulkan/adapter.zig");
 const vk_device = @import("vulkan/device.zig");
 const vk_buffer = @import("vulkan/buffer.zig");
 const vk_texture = @import("vulkan/texture.zig");
 const vk_sampler = @import("vulkan/sampler.zig");
+const vk_layout = @import("vulkan/layout.zig");
+const vk_bind_group = @import("vulkan/bind_group.zig");
+const vk_pipeline = @import("vulkan/pipeline.zig");
+const vk_surface = @import("vulkan/surface.zig");
+const vk_commands = @import("vulkan/commands.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -34,6 +44,16 @@ pub fn offers(backend: c.WGPUBackendType) bool {
 /// Where the backends' entry points come from: the system's (the Vulkan loader, opened at runtime), or a test double of the
 /// Vulkan backend (`fake_vk.zig`).
 pub const Source = vk_instance.Source;
+
+/// A copy between a buffer and a texture: `extent` at `region` of the texture, the buffer's data at `offset` in rows of
+/// `row_texels` texels and images of `image_rows` rows (zero meaning tightly packed).
+pub const BufferTextureCopy = struct {
+    region: texture.TexelRegion,
+    extent: texture.Triple,
+    offset: u64,
+    row_texels: u32,
+    image_rows: u32,
+};
 
 /// Where a buffer's memory should live.
 pub const MemoryClass = enum {
@@ -78,6 +98,20 @@ pub const Instance = union(Backend) {
         return switch (self.*) {
             inline else => |*b| b.enumerate(gpa, Adapter),
         };
+    }
+
+    /// The surface of the window `desc`'s chain names, or null when there is none the backend can make.
+    pub fn createSurface(self: *const Instance, desc: ?*const c.WGPUSurfaceDescriptor) ?SurfaceTarget {
+        return switch (self.*) {
+            inline else => |*b, tag| @unionInit(SurfaceTarget, @tagName(tag), vk_surface.createTarget(b, desc) orelse return null),
+        };
+    }
+
+    /// Destroys a surface no swapchain is left on.
+    pub fn destroySurface(self: *const Instance, target: SurfaceTarget) void {
+        switch (self.*) {
+            inline else => |*b, tag| vk_surface.destroyTarget(b, @field(target, @tagName(tag))),
+        }
     }
 };
 
@@ -133,6 +167,27 @@ pub const Adapter = union(Backend) {
             inline else => |*b| b.shaderLacks(needs),
         };
     }
+
+    /// Whether a device of the adapter can present to a surface at all (Vulkan: it has `VK_KHR_swapchain`).
+    pub fn canPresent(self: *const Adapter) bool {
+        return switch (self.*) {
+            inline else => |*b| b.desc.has_swapchain,
+        };
+    }
+
+    /// What `target` offers this adapter, or null when it cannot present to it.
+    pub fn surfaceCaps(self: *const Adapter, instance: *const Instance, target: SurfaceTarget) ?surface.Caps {
+        return switch (self.*) {
+            inline else => |*b, tag| vk_surface.query(&@field(instance, @tagName(tag)), b, @field(target, @tagName(tag))),
+        };
+    }
+
+    /// The size of `target`'s window now.
+    pub fn currentExtent(self: *const Adapter, instance: *const Instance, target: SurfaceTarget) surface.Now {
+        return switch (self.*) {
+            inline else => |*b, tag| vk_surface.currentExtent(&@field(instance, @tagName(tag)), b, @field(target, @tagName(tag))),
+        };
+    }
 };
 
 /// A buffer and its memory.
@@ -183,6 +238,161 @@ pub const Commands = union(Backend) { vulkan: vk_device.Commands };
 
 /// Something a submission waits on or signals for the presentation engine (Vulkan: a binary semaphore).
 pub const Semaphore = union(Backend) { vulkan: vk_device.Semaphore };
+
+/// A bind group layout.
+pub const BindGroupLayout = union(Backend) { vulkan: vk_layout.BindGroupLayout };
+
+/// A pipeline layout.
+pub const PipelineLayout = union(Backend) { vulkan: vk_layout.PipelineLayout };
+
+/// A bind group's descriptors.
+pub const BindGroup = union(Backend) { vulkan: vk_bind_group.BindGroup };
+
+/// What writing a bind group needs that is allocated before the device mutex is taken.
+pub const BindGroupScratch = union(Backend) { vulkan: vk_bind_group.Scratch };
+
+/// A compute pipeline.
+pub const ComputePipeline = union(Backend) { vulkan: vk_pipeline.Pipeline };
+
+/// A render pipeline.
+pub const RenderPipeline = union(Backend) { vulkan: vk_pipeline.Pipeline };
+
+/// A window's surface.
+pub const SurfaceTarget = union(Backend) { vulkan: vk_surface.Target };
+
+/// What a surface reported that configuring it needs.
+pub const SurfaceCaps = union(Backend) {
+    vulkan: vk_surface.Caps,
+
+    /// The swapchain size for a surface configured `width` by `height` (none for a window with no area).
+    pub fn extent(self: *const SurfaceCaps, width: u32, height: u32) surface.Extent {
+        return switch (self.*) {
+            inline else => |*b| vk_surface.chooseExtent(b, width, height),
+        };
+    }
+};
+
+/// A swapchain and its images.
+pub const Swapchain = union(Backend) {
+    vulkan: vk_surface.Swapchain,
+
+    /// Whether its images can be cleared, so that a frame nothing drew into is zero-filled before it is shown.
+    pub fn canClear(self: *const Swapchain) bool {
+        return switch (self.*) {
+            inline else => |*b| b.can_clear,
+        };
+    }
+
+    /// Image `index`, as the image of a surface texture.
+    pub fn image(self: *const Swapchain, index: u32) Texture {
+        return switch (self.*) {
+            inline else => |*b, tag| @unionInit(Texture, @tagName(tag), vk_surface.image(b, index)),
+        };
+    }
+
+    /// What the present submission of image `index` signals and the present waits on.
+    pub fn renderDone(self: *const Swapchain, index: u32) Semaphore {
+        return switch (self.*) {
+            inline else => |*b, tag| @unionInit(Semaphore, @tagName(tag), b.render_done[index]),
+        };
+    }
+};
+
+/// Up to `capacity` barriers gathered for one command, emitted together (`Device.emitBarriers`).
+pub fn Barriers(comptime capacity: usize) type {
+    return union(Backend) {
+        vulkan: vk_commands.Barriers(capacity),
+
+        const Self = @This();
+
+        /// An empty set for `dev`'s backend.
+        pub fn init(dev: *const Device) Self {
+            return switch (dev.*) {
+                inline else => |_, tag| @unionInit(Self, @tagName(tag), .{}),
+            };
+        }
+
+        /// Adds what a buffer change needs, if anything.
+        pub fn addBuffer(self: *Self, change: ?state.BufferChange) void {
+            switch (self.*) {
+                inline else => |*b| b.addBuffer(change),
+            }
+        }
+
+        /// Adds what the buffers of one scope need together.
+        pub fn addScope(self: *Self, scope: BufferScope) void {
+            switch (self.*) {
+                inline else => |*b, tag| b.addScope(@field(scope, @tagName(tag)).barrier),
+            }
+        }
+
+        /// Adds what a change of `tex` (a whole texture with an image) needs, if anything.
+        pub fn addTexture(self: *Self, change: ?state.TextureChange, tex: *const texture.Texture) void {
+            switch (self.*) {
+                inline else => |*b| b.addTexture(change, tex),
+            }
+        }
+    };
+}
+
+/// The buffers one scope (a pass, a dispatch) uses, whose barriers the backend may join.
+pub const BufferScope = union(Backend) {
+    vulkan: vk_commands.BufferScope,
+
+    /// An empty scope for `dev`'s backend.
+    pub fn init(dev: *const Device) BufferScope {
+        return switch (dev.*) {
+            inline else => |_, tag| @unionInit(BufferScope, @tagName(tag), .{}),
+        };
+    }
+
+    /// Adds what a buffer change needs, if anything.
+    pub fn add(self: *BufferScope, change: ?state.BufferChange) void {
+        switch (self.*) {
+            inline else => |*b| b.add(change),
+        }
+    }
+};
+
+/// A render pass as the core records it, after the zero-init rewrite: what each attachment loads and stores, and the clear values.
+pub const PassDesc = struct {
+    width: u32,
+    height: u32,
+    colors: []const Color,
+    depth: ?Depth,
+
+    /// How an attachment starts.
+    pub const Load = enum { load, clear };
+    /// What an attachment keeps: its contents, nothing defined, or what it held (a read-only aspect, which is not written).
+    pub const Store = enum { store, discard, none };
+
+    /// A color attachment: its view and the state the pass has it in (`Device.scopeState`).
+    pub const Color = struct {
+        view: *const TextureView,
+        state: u32,
+        load: Load,
+        store: Store,
+        /// The clear value, and the format it is taken in.
+        clear: [4]f64,
+        resolved: format.Resolved,
+        /// The single-sample view a multisampled attachment resolves into, and its state.
+        resolve: ?struct { view: *const TextureView, state: u32 } = null,
+    };
+
+    /// The depth-stencil attachment: one view, each aspect the format has with its own ops and clear value.
+    pub const Depth = struct {
+        view: *const TextureView,
+        state: u32,
+        has_depth: bool,
+        has_stencil: bool,
+        depth_load: Load,
+        depth_store: Store,
+        depth_clear: f32,
+        stencil_load: Load,
+        stencil_store: Store,
+        stencil_clear: u32,
+    };
+};
 
 /// A logical device and its queue.
 pub const Device = union(Backend) {
@@ -391,6 +601,309 @@ pub const Device = union(Backend) {
     pub fn clearBuffer(self: *Device, cmd: Commands, buf: *const Buffer, offset: u64, size: u64) void {
         switch (self.*) {
             inline else => |*b, tag| b.clearBuffer(@field(cmd, @tagName(tag)), &@field(buf, @tagName(tag)), offset, size),
+        }
+    }
+
+    // ------------------------------------------------------------ layouts, bind groups, pipelines
+
+    /// The layout of `entries` (sorted and valid).
+    pub fn createBindGroupLayout(self: *Device, entries: []const layout.Entry) (Error || error{OutOfMemory})!BindGroupLayout {
+        return switch (self.*) {
+            inline else => |*b, tag| @unionInit(BindGroupLayout, @tagName(tag), try b.createBindGroupLayout(entries)),
+        };
+    }
+
+    /// Destroys a bind group layout.
+    pub fn destroyBindGroupLayout(self: *Device, l: BindGroupLayout) void {
+        switch (self.*) {
+            inline else => |*b, tag| b.destroyBindGroupLayout(@field(l, @tagName(tag))),
+        }
+    }
+
+    /// The pipeline layout of `groups` (valid), in group order.
+    pub fn createPipelineLayout(self: *Device, groups: []const *layout.BindGroupLayout) (Error || error{OutOfMemory})!PipelineLayout {
+        return switch (self.*) {
+            inline else => |*b, tag| @unionInit(PipelineLayout, @tagName(tag), try b.createPipelineLayout(groups)),
+        };
+    }
+
+    /// Destroys a pipeline layout.
+    pub fn destroyPipelineLayout(self: *Device, l: PipelineLayout) void {
+        switch (self.*) {
+            inline else => |*b, tag| b.destroyPipelineLayout(@field(l, @tagName(tag))),
+        }
+    }
+
+    /// What writing a group of `count` bindings needs, allocated before the device mutex is taken.
+    pub fn bindGroupScratch(self: *Device, count: usize) Allocator.Error!BindGroupScratch {
+        return switch (self.*) {
+            inline else => |*b, tag| @unionInit(BindGroupScratch, @tagName(tag), try b.bindGroupScratch(count)),
+        };
+    }
+
+    /// Frees what `bindGroupScratch` allocated.
+    pub fn freeBindGroupScratch(self: *Device, s: BindGroupScratch) void {
+        switch (self.*) {
+            inline else => |*b, tag| b.freeBindGroupScratch(@field(s, @tagName(tag))),
+        }
+    }
+
+    /// The descriptors of a group of `l` binding `list` (one per entry of `l`, every resource alive), written with `s`. Caller
+    /// holds the device mutex.
+    pub fn createBindGroup(self: *Device, s: *const BindGroupScratch, l: *const layout.BindGroupLayout, list: []const bind_group.Bound) Error!BindGroup {
+        return switch (self.*) {
+            inline else => |*b, tag| @unionInit(BindGroup, @tagName(tag), try b.createBindGroup(&@field(s.*, @tagName(tag)), l, list)),
+        };
+    }
+
+    /// Gives back a group's descriptors (`need` of each type); nothing uses them any more. Caller holds the device mutex.
+    pub fn destroyBindGroup(self: *Device, g: BindGroup, need: layout.Counts) void {
+        switch (self.*) {
+            inline else => |*b, tag| b.destroyBindGroup(@field(g, @tagName(tag)), need),
+        }
+    }
+
+    /// The compute pipeline of entry point `entry` of `module` over `l`.
+    pub fn createComputePipeline(self: *Device, module: *const ShaderModule, entry: [:0]const u8, l: *const PipelineLayout) Error!ComputePipeline {
+        return switch (self.*) {
+            inline else => |*b, tag| @unionInit(ComputePipeline, @tagName(tag), try b.createComputePipeline(module, entry, l)),
+        };
+    }
+
+    /// Destroys a compute pipeline.
+    pub fn destroyComputePipeline(self: *Device, p: ComputePipeline) void {
+        switch (self.*) {
+            inline else => |*b, tag| b.destroyPipeline(@field(p, @tagName(tag))),
+        }
+    }
+
+    /// The render pipeline of `src` (valid).
+    pub fn createRenderPipeline(self: *Device, src: *const render_pipeline.Source) (Error || error{OutOfMemory})!RenderPipeline {
+        return switch (self.*) {
+            inline else => |*b, tag| @unionInit(RenderPipeline, @tagName(tag), try b.createRenderPipeline(src)),
+        };
+    }
+
+    /// Destroys a render pipeline.
+    pub fn destroyRenderPipeline(self: *Device, p: RenderPipeline) void {
+        switch (self.*) {
+            inline else => |*b, tag| b.destroyPipeline(@field(p, @tagName(tag))),
+        }
+    }
+
+    // ------------------------------------------------------------ swapchains
+
+    /// A swapchain of `p` on `target`, retiring `old`; `slots` gets the core's ring of acquire slots (one more than the images,
+    /// allocated from the device's allocator, each with its semaphore), which the caller frees after `destroySwapchain`.
+    pub fn createSwapchain(self: *Device, target: SurfaceTarget, p: surface.Params, old: ?*const Swapchain, slots: *[]surface.Slot) (Error || Allocator.Error)!Swapchain {
+        return switch (self.*) {
+            inline else => |*b, tag| @unionInit(Swapchain, @tagName(tag), try b.createSwapchain(@field(target, @tagName(tag)), p, if (old) |o| &@field(o.*, @tagName(tag)) else null, slots)),
+        };
+    }
+
+    /// Destroys a swapchain with the semaphores of its `slots`; the queue is idle.
+    pub fn destroySwapchain(self: *Device, sc: Swapchain, slots: []const surface.Slot) void {
+        switch (self.*) {
+            inline else => |*b, tag| b.destroySwapchain(@field(sc, @tagName(tag)), slots),
+        }
+    }
+
+    /// Acquires an image of `sc`, waiting at most `timeout_ns`; `semaphore` is signalled when the image is free to use.
+    pub fn acquireImage(self: *Device, sc: *const Swapchain, timeout_ns: u64, semaphore: Semaphore) surface.Acquire {
+        return switch (self.*) {
+            inline else => |*b, tag| b.acquireImage(&@field(sc.*, @tagName(tag)), timeout_ns, semaphore),
+        };
+    }
+
+    /// Presents image `index` of `sc` once its present submission is done. The caller holds the queue.
+    pub fn present(self: *Device, sc: *const Swapchain, index: u32) surface.Verdict {
+        return switch (self.*) {
+            inline else => |*b, tag| b.present(&@field(sc.*, @tagName(tag)), index),
+        };
+    }
+
+    // ------------------------------------------------------------ commands
+
+    /// The state (Vulkan: the layout) a scope that uses a texture of WebGPU usage `usage` as `usages` has it in, which the tracker
+    /// compares and the texture commands are given.
+    pub fn scopeState(self: *const Device, usages: state.TextureUsages, usage: u64) u32 {
+        return switch (self.*) {
+            inline else => vk_commands.scopeState(usages, usage),
+        };
+    }
+
+    /// Records the barriers of `b` (a `Barriers`), if there are any.
+    pub fn emitBarriers(self: *Device, cmd: Commands, b: anytype) void {
+        switch (self.*) {
+            inline else => |*d, tag| d.emitBarriers(@field(cmd, @tagName(tag)), &@field(b.*, @tagName(tag))),
+        }
+    }
+
+    /// Records what makes the writes so far visible to the host (Vulkan's `HOST` barrier).
+    pub fn hostVisible(self: *Device, cmd: Commands) void {
+        switch (self.*) {
+            inline else => |*b, tag| b.hostVisible(@field(cmd, @tagName(tag))),
+        }
+    }
+
+    /// Records a copy of `size` bytes from `src` at `src_offset` to `dst` at `dst_offset`.
+    pub fn copyBuffer(self: *Device, cmd: Commands, src: *const Buffer, src_offset: u64, dst: *const Buffer, dst_offset: u64, size: u64) void {
+        switch (self.*) {
+            inline else => |*b, tag| b.copyBuffer(@field(cmd, @tagName(tag)), src, src_offset, dst, dst_offset, size),
+        }
+    }
+
+    /// Records the zero-fill of a run of `tex`'s subresources, `tex` being in state `st`.
+    pub fn clearTexture(self: *Device, cmd: Commands, tex: *const texture.Texture, st: u32, run: texture.Texture.Run) void {
+        switch (self.*) {
+            inline else => |*b, tag| b.clearTexture(@field(cmd, @tagName(tag)), tex, st, run),
+        }
+    }
+
+    /// Records a copy from `buf` into `tex` (in state `st`).
+    pub fn copyBufferToTexture(self: *Device, cmd: Commands, buf: *const Buffer, tex: *const texture.Texture, st: u32, copy: BufferTextureCopy) void {
+        switch (self.*) {
+            inline else => |*b, tag| b.copyBufferToTexture(@field(cmd, @tagName(tag)), buf, tex, st, copy),
+        }
+    }
+
+    /// Records a copy from `tex` (in state `st`) into `buf`.
+    pub fn copyTextureToBuffer(self: *Device, cmd: Commands, tex: *const texture.Texture, st: u32, buf: *const Buffer, copy: BufferTextureCopy) void {
+        switch (self.*) {
+            inline else => |*b, tag| b.copyTextureToBuffer(@field(cmd, @tagName(tag)), tex, st, buf, copy),
+        }
+    }
+
+    /// Records a copy of `extent` from `src_region` of `src` (in `src_state`) to `dst_region` of `dst` (in `dst_state`).
+    pub fn copyTexture(self: *Device, cmd: Commands, src: *const texture.Texture, src_state: u32, src_region: texture.TexelRegion, dst: *const texture.Texture, dst_state: u32, dst_region: texture.TexelRegion, extent: texture.Triple) void {
+        switch (self.*) {
+            inline else => |*b, tag| b.copyTexture(@field(cmd, @tagName(tag)), src, src_state, src_region, dst, dst_state, dst_region, extent),
+        }
+    }
+
+    /// Begins the render pass `pass`.
+    pub fn beginPass(self: *Device, cmd: Commands, pass: *const PassDesc) void {
+        switch (self.*) {
+            inline else => |*b, tag| b.beginPass(@field(cmd, @tagName(tag)), pass),
+        }
+    }
+
+    /// Ends the render pass.
+    pub fn endPass(self: *Device, cmd: Commands) void {
+        switch (self.*) {
+            inline else => |*b, tag| b.endPass(@field(cmd, @tagName(tag))),
+        }
+    }
+
+    /// Sets the viewport, in WebGPU's terms.
+    pub fn setViewport(self: *Device, cmd: Commands, x: f32, y: f32, w: f32, h: f32, min_depth: f32, max_depth: f32) void {
+        switch (self.*) {
+            inline else => |*b, tag| b.setViewport(@field(cmd, @tagName(tag)), x, y, w, h, min_depth, max_depth),
+        }
+    }
+
+    /// Sets the scissor rectangle.
+    pub fn setScissor(self: *Device, cmd: Commands, x: u32, y: u32, w: u32, h: u32) void {
+        switch (self.*) {
+            inline else => |*b, tag| b.setScissor(@field(cmd, @tagName(tag)), x, y, w, h),
+        }
+    }
+
+    /// Sets the stencil reference.
+    pub fn setStencilReference(self: *Device, cmd: Commands, reference: u32) void {
+        switch (self.*) {
+            inline else => |*b, tag| b.setStencilReference(@field(cmd, @tagName(tag)), reference),
+        }
+    }
+
+    /// Binds a compute pipeline.
+    pub fn bindComputePipeline(self: *Device, cmd: Commands, p: *const ComputePipeline) void {
+        switch (self.*) {
+            inline else => |*b, tag| b.bindComputePipeline(@field(cmd, @tagName(tag)), p),
+        }
+    }
+
+    /// Binds a render pipeline.
+    pub fn bindRenderPipeline(self: *Device, cmd: Commands, p: *const RenderPipeline) void {
+        switch (self.*) {
+            inline else => |*b, tag| b.bindRenderPipeline(@field(cmd, @tagName(tag)), p),
+        }
+    }
+
+    /// Binds `group` as group `index` of `l`, for dispatches (`compute`) or draws.
+    pub fn bindGroup(self: *Device, cmd: Commands, compute: bool, l: *const PipelineLayout, index: u32, group: *const BindGroup) void {
+        switch (self.*) {
+            inline else => |*b, tag| b.bindGroup(@field(cmd, @tagName(tag)), compute, l, index, group),
+        }
+    }
+
+    /// Binds `buf` at `offset` as vertex buffer `slot`.
+    pub fn bindVertexBuffer(self: *Device, cmd: Commands, slot: u32, buf: *const Buffer, offset: u64) void {
+        switch (self.*) {
+            inline else => |*b, tag| b.bindVertexBuffer(@field(cmd, @tagName(tag)), slot, buf, offset),
+        }
+    }
+
+    /// Binds `buf` at `offset` as the index buffer, of format `f`.
+    pub fn bindIndexBuffer(self: *Device, cmd: Commands, buf: *const Buffer, offset: u64, f: render_pipeline.IndexFormat) void {
+        switch (self.*) {
+            inline else => |*b, tag| b.bindIndexBuffer(@field(cmd, @tagName(tag)), buf, offset, f),
+        }
+    }
+
+    /// Records a draw.
+    pub fn draw(self: *Device, cmd: Commands, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32) void {
+        switch (self.*) {
+            inline else => |*b, tag| b.draw(@field(cmd, @tagName(tag)), vertex_count, instance_count, first_vertex, first_instance),
+        }
+    }
+
+    /// Records an indexed draw.
+    pub fn drawIndexed(self: *Device, cmd: Commands, index_count: u32, instance_count: u32, first_index: u32, base_vertex: i32, first_instance: u32) void {
+        switch (self.*) {
+            inline else => |*b, tag| b.drawIndexed(@field(cmd, @tagName(tag)), index_count, instance_count, first_index, base_vertex, first_instance),
+        }
+    }
+
+    /// Records a dispatch.
+    pub fn dispatch(self: *Device, cmd: Commands, x: u32, y: u32, z: u32) void {
+        switch (self.*) {
+            inline else => |*b, tag| b.dispatch(@field(cmd, @tagName(tag)), x, y, z),
+        }
+    }
+
+    /// Records the write of timestamp query `index` of `set`, once everything recorded before it is done.
+    pub fn writeTimestamp(self: *Device, cmd: Commands, set: *const QuerySet, index: u32) void {
+        switch (self.*) {
+            inline else => |*b, tag| b.writeTimestamp(@field(cmd, @tagName(tag)), set, index),
+        }
+    }
+
+    /// Records the reset of `count` queries of `set` from `first`, which a write needs first (outside any render pass).
+    pub fn resetQueries(self: *Device, cmd: Commands, set: *const QuerySet, first: u32, count: u32) void {
+        switch (self.*) {
+            inline else => |*b, tag| b.resetQueries(@field(cmd, @tagName(tag)), set, first, count),
+        }
+    }
+
+    /// Records the copy of `count` written queries of `set` from `first` to `dst` at `offset`, as 64-bit values.
+    pub fn copyQueryResults(self: *Device, cmd: Commands, set: *const QuerySet, first: u32, count: u32, dst: *const Buffer, offset: u64) void {
+        switch (self.*) {
+            inline else => |*b, tag| b.copyQueryResults(@field(cmd, @tagName(tag)), set, first, count, dst, offset),
+        }
+    }
+
+    /// Opens a debug label (a no-op where the backend has none).
+    pub fn beginLabel(self: *Device, cmd: Commands, name: [:0]const u8) void {
+        switch (self.*) {
+            inline else => |*b, tag| b.beginLabel(@field(cmd, @tagName(tag)), name),
+        }
+    }
+
+    /// Closes the innermost debug label.
+    pub fn endLabel(self: *Device, cmd: Commands) void {
+        switch (self.*) {
+            inline else => |*b, tag| b.endLabel(@field(cmd, @tagName(tag))),
         }
     }
 };

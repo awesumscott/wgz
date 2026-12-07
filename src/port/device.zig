@@ -171,8 +171,6 @@ pub const Device = struct {
     waits: std.ArrayList(*surface_mod.Slot) = .empty,
     /// A wait could not be noted (out of memory while recording, where nothing can unwind): the next submission fails.
     waits_failed: bool = false,
-    /// The descriptor pools bind groups take their sets from.
-    pools: bind_group_mod.Pools = .{},
 
     pub const kind: object.Kind = .device;
 
@@ -232,7 +230,6 @@ pub const Device = struct {
         self.deferred.deinit(allocator);
         self.waiting_maps.deinit(allocator);
         self.waits.deinit(allocator);
-        self.pools.deinit(self);
         self.hal.close();
         if (!was_lost and self.lost_info.callback != null) {
             inst.deliver(.{

@@ -15,6 +15,7 @@ const instance_mod = @import("instance.zig");
 const device_mod = @import("device.zig");
 const texture_mod = @import("texture.zig");
 const surface_mod = @import("surface.zig");
+const vk_surface = @import("vulkan/surface.zig");
 const fake = @import("fake_vk.zig");
 const dt = @import("driver_tests.zig");
 const bt = @import("buffer_tests.zig");
@@ -31,7 +32,7 @@ const process = c.WGPUCallbackMode_AllowProcessEvents;
 
 test "the surface formats are the VkFormats the format table makes of the same WebGPU formats" {
     const vk_all = vk_format.formatsOf(&.{}, .{});
-    for (surface_mod.surface_formats) |p| {
+    for (vk_surface.surface_formats) |p| {
         const spec = format.spec(p.wgpu).?;
         try t.expectEqual(p.vk, vk_format.vkFormat(format.resolve(p.wgpu, &vk_all).?));
         try t.expect(spec.render and !spec.isDepthStencil());
@@ -62,7 +63,7 @@ test "capabilities keep the driver's format order and drop what webgpu.h cannot 
         fmt(vc.VK_FORMAT_R8G8B8A8_SRGB, sc_nonlinear), // again
         fmt(vc.VK_FORMAT_R16G16B16A16_SFLOAT, sc_nonlinear),
     };
-    const out = surface_mod.Caps.of(&caps, &formats, &.{vc.VK_PRESENT_MODE_FIFO_KHR});
+    const out = vk_surface.capsOf(&caps, &formats, &.{vc.VK_PRESENT_MODE_FIFO_KHR});
     try t.expectEqual(@as(usize, 4), out.format_count);
     try t.expectEqual(@as(c.WGPUTextureFormat, c.WGPUTextureFormat_RGBA8UnormSrgb), out.formats[0].wgpu);
     try t.expectEqual(@as(c.WGPUTextureFormat, c.WGPUTextureFormat_BGRA8Unorm), out.formats[1].wgpu);
@@ -72,20 +73,20 @@ test "capabilities keep the driver's format order and drop what webgpu.h cannot 
 
 test "capabilities list the present modes in webgpu.h's order and only the supported ones" {
     const caps = vulkanCaps(vc.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, vc.VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR);
-    const out = surface_mod.Caps.of(&caps, &.{}, &.{ vc.VK_PRESENT_MODE_MAILBOX_KHR, vc.VK_PRESENT_MODE_FIFO_KHR, vc.VK_PRESENT_MODE_SHARED_DEMAND_REFRESH_KHR });
+    const out = vk_surface.capsOf(&caps, &.{}, &.{ vc.VK_PRESENT_MODE_MAILBOX_KHR, vc.VK_PRESENT_MODE_FIFO_KHR, vc.VK_PRESENT_MODE_SHARED_DEMAND_REFRESH_KHR });
     try t.expectEqual(@as(usize, 2), out.mode_count);
     try t.expectEqual(@as(c.WGPUPresentMode, c.WGPUPresentMode_Fifo), out.modes[0].wgpu);
     try t.expectEqual(@as(c.WGPUPresentMode, c.WGPUPresentMode_Mailbox), out.modes[1].wgpu);
-    try t.expectEqual(@as(usize, 0), surface_mod.Caps.of(&caps, &.{}, &.{}).mode_count);
+    try t.expectEqual(@as(usize, 0), vk_surface.capsOf(&caps, &.{}, &.{}).mode_count);
 }
 
 test "capabilities list the alpha modes with opaque first, so that Auto is the first one the surface has" {
     const all = vc.VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR | vc.VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR | vc.VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR | vc.VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
-    var out = surface_mod.Caps.of(&vulkanCaps(vc.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, all), &.{}, &.{});
+    var out = vk_surface.capsOf(&vulkanCaps(vc.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, all), &.{}, &.{});
     try t.expectEqual(@as(usize, 4), out.alpha_count);
     try t.expectEqual(@as(c.WGPUCompositeAlphaMode, c.WGPUCompositeAlphaMode_Opaque), out.alphas[0].wgpu);
     try t.expectEqual(@as(c.WGPUCompositeAlphaMode, c.WGPUCompositeAlphaMode_Inherit), out.alphas[3].wgpu);
-    out = surface_mod.Caps.of(&vulkanCaps(vc.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, vc.VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR | vc.VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR), &.{}, &.{});
+    out = vk_surface.capsOf(&vulkanCaps(vc.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, vc.VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR | vc.VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR), &.{}, &.{});
     try t.expectEqual(@as(c.WGPUCompositeAlphaMode, c.WGPUCompositeAlphaMode_Premultiplied), out.alphas[0].wgpu);
 }
 
@@ -93,7 +94,7 @@ test "capability usages follow the image usage flags; copies need TRANSFER_DST, 
     const color = vc.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     const usageOf = struct {
         fn f(flags: vc.VkImageUsageFlags) u64 {
-            return surface_mod.Caps.of(&vulkanCaps(flags, 0), &.{}, &.{}).usages;
+            return vk_surface.capsOf(&vulkanCaps(flags, 0), &.{}, &.{}).usages;
         }
     }.f;
     try t.expectEqual(@as(u64, c.WGPUTextureUsage_RenderAttachment), usageOf(color));
@@ -106,7 +107,7 @@ test "capability usages follow the image usage flags; copies need TRANSFER_DST, 
 }
 
 fn sampleCaps() surface_mod.Caps {
-    return surface_mod.Caps.of(
+    return vk_surface.capsOf(
         &vulkanCaps(vc.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vc.VK_IMAGE_USAGE_TRANSFER_DST_BIT, vc.VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR | vc.VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR),
         &.{ fmt(vc.VK_FORMAT_B8G8R8A8_UNORM, sc_nonlinear), fmt(vc.VK_FORMAT_R8G8B8A8_UNORM, sc_nonlinear) },
         &.{ vc.VK_PRESENT_MODE_FIFO_KHR, vc.VK_PRESENT_MODE_MAILBOX_KHR },
@@ -140,18 +141,18 @@ test "a configuration request resolves Undefined to FIFO and Auto to the first a
     const caps = sampleCaps();
     var buf: [256]u8 = undefined;
     const ok = surface_mod.check(&buf, &caps, request()).ok;
-    try t.expectEqual(@as(vc.VkFormat, vc.VK_FORMAT_B8G8R8A8_UNORM), ok.format.vk);
-    try t.expectEqual(@as(vc.VkPresentModeKHR, vc.VK_PRESENT_MODE_FIFO_KHR), ok.mode.vk);
-    try t.expectEqual(@as(vc.VkCompositeAlphaFlagBitsKHR, vc.VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR), ok.alpha.vk);
+    try t.expectEqual(@as(vc.VkFormat, vc.VK_FORMAT_B8G8R8A8_UNORM), ok.format.native);
+    try t.expectEqual(@as(vc.VkPresentModeKHR, vc.VK_PRESENT_MODE_FIFO_KHR), ok.mode.native);
+    try t.expectEqual(@as(vc.VkCompositeAlphaFlagBitsKHR, vc.VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR), ok.alpha.native);
     var r = request();
     r.mode = c.WGPUPresentMode_Undefined;
-    try t.expectEqual(@as(vc.VkPresentModeKHR, vc.VK_PRESENT_MODE_FIFO_KHR), surface_mod.check(&buf, &caps, r).ok.mode.vk);
+    try t.expectEqual(@as(vc.VkPresentModeKHR, vc.VK_PRESENT_MODE_FIFO_KHR), surface_mod.check(&buf, &caps, r).ok.mode.native);
     r.mode = c.WGPUPresentMode_Mailbox;
     r.alpha = c.WGPUCompositeAlphaMode_Inherit;
     r.usage = c.WGPUTextureUsage_RenderAttachment | c.WGPUTextureUsage_CopyDst;
     const second = surface_mod.check(&buf, &caps, r).ok;
-    try t.expectEqual(@as(vc.VkPresentModeKHR, vc.VK_PRESENT_MODE_MAILBOX_KHR), second.mode.vk);
-    try t.expectEqual(@as(vc.VkCompositeAlphaFlagBitsKHR, vc.VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR), second.alpha.vk);
+    try t.expectEqual(@as(vc.VkPresentModeKHR, vc.VK_PRESENT_MODE_MAILBOX_KHR), second.mode.native);
+    try t.expectEqual(@as(vc.VkCompositeAlphaFlagBitsKHR, vc.VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR), second.alpha.native);
 
     r = request();
     r.width = 0;
@@ -189,51 +190,51 @@ test "a configuration request resolves Undefined to FIFO and Auto to the first a
 test "image count: two for FIFO, three for mailbox, within the surface's limits" {
     const fifo = vc.VK_PRESENT_MODE_FIFO_KHR;
     const mailbox = vc.VK_PRESENT_MODE_MAILBOX_KHR;
-    try t.expectEqual(@as(u32, 2), surface_mod.imageCount(1, 0, fifo));
-    try t.expectEqual(@as(u32, 2), surface_mod.imageCount(2, 8, fifo));
-    try t.expectEqual(@as(u32, 3), surface_mod.imageCount(3, 0, fifo)); // the surface wants more
-    try t.expectEqual(@as(u32, 3), surface_mod.imageCount(2, 0, mailbox));
-    try t.expectEqual(@as(u32, 2), surface_mod.imageCount(2, 2, mailbox)); // and cannot have more
-    try t.expectEqual(@as(u32, 4), surface_mod.imageCount(4, 0, mailbox));
-    try t.expectEqual(@as(u32, 2), surface_mod.imageCount(1, 0, vc.VK_PRESENT_MODE_IMMEDIATE_KHR));
+    try t.expectEqual(@as(u32, 2), vk_surface.imageCount(1, 0, fifo));
+    try t.expectEqual(@as(u32, 2), vk_surface.imageCount(2, 8, fifo));
+    try t.expectEqual(@as(u32, 3), vk_surface.imageCount(3, 0, fifo)); // the surface wants more
+    try t.expectEqual(@as(u32, 3), vk_surface.imageCount(2, 0, mailbox));
+    try t.expectEqual(@as(u32, 2), vk_surface.imageCount(2, 2, mailbox)); // and cannot have more
+    try t.expectEqual(@as(u32, 4), vk_surface.imageCount(4, 0, mailbox));
+    try t.expectEqual(@as(u32, 2), vk_surface.imageCount(1, 0, vc.VK_PRESENT_MODE_IMMEDIATE_KHR));
 }
 
 test "the swapchain extent is the configured size clamped to the surface's extents" {
     var caps = std.mem.zeroes(vc.VkSurfaceCapabilitiesKHR);
     caps.minImageExtent = .{ .width = 16, .height = 8 };
     caps.maxImageExtent = .{ .width = 1024, .height = 512 };
-    try t.expectEqual(surface_mod.Extent{ .width = 640, .height = 480 }, surface_mod.chooseExtent(&caps, 640, 480));
-    try t.expectEqual(surface_mod.Extent{ .width = 16, .height = 8 }, surface_mod.chooseExtent(&caps, 1, 1));
-    try t.expectEqual(surface_mod.Extent{ .width = 1024, .height = 512 }, surface_mod.chooseExtent(&caps, 5000, 5000));
+    try t.expectEqual(surface_mod.Extent{ .width = 640, .height = 480 }, vk_surface.chooseExtent(&caps, 640, 480));
+    try t.expectEqual(surface_mod.Extent{ .width = 16, .height = 8 }, vk_surface.chooseExtent(&caps, 1, 1));
+    try t.expectEqual(surface_mod.Extent{ .width = 1024, .height = 512 }, vk_surface.chooseExtent(&caps, 5000, 5000));
     // a window's fixed size: min and max are the size
     caps.minImageExtent = .{ .width = 300, .height = 200 };
     caps.maxImageExtent = .{ .width = 300, .height = 200 };
-    try t.expectEqual(surface_mod.Extent{ .width = 300, .height = 200 }, surface_mod.chooseExtent(&caps, 640, 480));
+    try t.expectEqual(surface_mod.Extent{ .width = 300, .height = 200 }, vk_surface.chooseExtent(&caps, 640, 480));
     // a minimised window has none
     caps.minImageExtent = .{ .width = 0, .height = 0 };
     caps.maxImageExtent = .{ .width = 0, .height = 0 };
-    try t.expectEqual(surface_mod.Extent{ .width = 0, .height = 0 }, surface_mod.chooseExtent(&caps, 640, 480));
+    try t.expectEqual(surface_mod.Extent{ .width = 0, .height = 0 }, vk_surface.chooseExtent(&caps, 640, 480));
 }
 
 test "the pre-transform is the surface's own when allowed (a rotated device is not permanently suboptimal), else identity" {
     var caps = std.mem.zeroes(vc.VkSurfaceCapabilitiesKHR);
     caps.supportedTransforms = vc.VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR | vc.VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR;
     caps.currentTransform = vc.VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR;
-    try t.expectEqual(@as(vc.VkSurfaceTransformFlagBitsKHR, vc.VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR), surface_mod.chooseTransform(&caps));
+    try t.expectEqual(@as(vc.VkSurfaceTransformFlagBitsKHR, vc.VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR), vk_surface.chooseTransform(&caps));
     caps.currentTransform = vc.VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
-    try t.expectEqual(@as(vc.VkSurfaceTransformFlagBitsKHR, vc.VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR), surface_mod.chooseTransform(&caps));
+    try t.expectEqual(@as(vc.VkSurfaceTransformFlagBitsKHR, vc.VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR), vk_surface.chooseTransform(&caps));
     // a current transform the surface does not list: identity if it can, else whatever it has
     caps.currentTransform = vc.VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR;
-    try t.expectEqual(@as(vc.VkSurfaceTransformFlagBitsKHR, vc.VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR), surface_mod.chooseTransform(&caps));
+    try t.expectEqual(@as(vc.VkSurfaceTransformFlagBitsKHR, vc.VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR), vk_surface.chooseTransform(&caps));
     caps.supportedTransforms = vc.VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR;
-    try t.expectEqual(@as(vc.VkSurfaceTransformFlagBitsKHR, vc.VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR), surface_mod.chooseTransform(&caps));
+    try t.expectEqual(@as(vc.VkSurfaceTransformFlagBitsKHR, vc.VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR), vk_surface.chooseTransform(&caps));
 }
 
 test "the image usage keeps what the surface supports, TRANSFER_DST included only when it does" {
     const r = format.resolve(c.WGPUTextureFormat_BGRA8Unorm, &format.Formats.all).?;
     const all = vc.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vc.VK_IMAGE_USAGE_TRANSFER_DST_BIT | vc.VK_IMAGE_USAGE_SAMPLED_BIT;
-    try t.expectEqual(@as(vc.VkImageUsageFlags, vc.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vc.VK_IMAGE_USAGE_TRANSFER_DST_BIT), surface_mod.imageUsage(c.WGPUTextureUsage_RenderAttachment, r, all));
-    try t.expectEqual(@as(vc.VkImageUsageFlags, vc.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT), surface_mod.imageUsage(c.WGPUTextureUsage_RenderAttachment, r, vc.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT));
+    try t.expectEqual(@as(vc.VkImageUsageFlags, vc.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vc.VK_IMAGE_USAGE_TRANSFER_DST_BIT), vk_surface.imageUsage(c.WGPUTextureUsage_RenderAttachment, r, all));
+    try t.expectEqual(@as(vc.VkImageUsageFlags, vc.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT), vk_surface.imageUsage(c.WGPUTextureUsage_RenderAttachment, r, vc.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT));
 }
 
 // ---------------------------------------------------------------- the result table
@@ -254,7 +255,7 @@ test "acquire and present results map to a verdict and a getCurrentTexture statu
         .{ .result = error.Unknown, .verdict = .unknown, .status = c.WGPUSurfaceGetCurrentTextureStatus_Error },
     };
     for (cases) |cs| {
-        try t.expectEqual(cs.verdict, surface_mod.verdictOf(cs.result));
+        try t.expectEqual(cs.verdict, vk_surface.verdictOf(cs.result));
         try t.expectEqual(cs.status, surface_mod.acquireStatus(cs.verdict));
     }
 }
@@ -1434,7 +1435,7 @@ test "a swapchain is destroyed with no lock held, whether its last user is a vie
 // ---------------------------------------------------------------- failure sweeps
 
 /// A window, a swapchain, three frames, a reconfigure and a teardown, where every Vulkan call and every host allocation may fail.
-fn scenario(parent: std.mem.Allocator, cfg: fake.Config) !void {
+pub fn scenario(parent: std.mem.Allocator, cfg: fake.Config) !void {
     var config = cfg;
     config.devices = &.{swapDevice()};
     config.platform_surfaces = true;

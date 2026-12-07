@@ -1,7 +1,8 @@
-//! Window surfaces and presentation: `VkSurfaceKHR` for a Win32, Android or X11 (xcb) window, its capabilities as `webgpu.h` reports them,
-//! `configure` (a swapchain), `getCurrentTexture` (acquire) and `present` (docs/design/vulkan-backend.md, "Surfaces and present").
+//! Window surfaces and presentation: the backend's surface for a Win32, Android or X11 (xcb) window (`hal.SurfaceTarget`; a
+//! `VkSurfaceKHR` on Vulkan), its capabilities as `webgpu.h` reports them, `configure` (a swapchain), `getCurrentTexture` (acquire)
+//! and `present` (docs/design/vulkan-backend.md, "Surfaces and present").
 //!
-//! Objects. A `Surface` is the public handle. It owns a `Native` (the `VkSurfaceKHR`, which holds the instance) and, while
+//! Objects. A `Surface` is the public handle. It owns a `Native` (the backend's surface, which holds the instance) and, while
 //! configured, a device reference and a `Swapchain`. A swapchain holds the device and the `Native`; each surface texture holds its
 //! swapchain, so the swapchain (and with it the images, their semaphores and the window) lives until the last texture, view and
 //! submission using it is gone. The swapchain waits for the queue to idle before it destroys anything.
@@ -9,7 +10,7 @@
 //! Locking. `Surface.mutex` serialises configure, unconfigure, acquire and present (a swapchain's functions need external
 //! synchronisation). It is the outermost lock: the order is surface, then queue, then device (acquire and present take the device
 //! and queue mutexes while holding it, and nothing the device does takes it). The acquire (bounded at 100 ms) runs with no device
-//! lock held, and so does `vkQueuePresentKHR`, which holds only the queue mutex: the device mutex is never held while waiting for
+//! lock held, and so does the present call, which holds only the queue mutex: the device mutex is never held while waiting for
 //! the queue, so a present that blocks in the driver stalls the threads that want the queue and no others. References are
 //! dropped, errors reported and loss callbacks fired after the surface mutex is released (`Pending.settle`).
 //!
@@ -19,14 +20,11 @@
 //!
 //! Synchronisation. The acquire semaphore of a texture is a wait of the first submission that uses it (`Texture.useSurfaceLocked`).
 //! Its slot in the swapchain's ring is free again once the serial of that submission has completed. The present is a submission of
-//! its own: it zero-fills a frame nothing drew into, moves the image to `PRESENT_SRC`, and signals the image's render-finished
-//! semaphore, which `vkQueuePresentKHR` waits on.
+//! its own: it zero-fills a frame nothing drew into, moves the image to its present state, and signals the image's render-finished
+//! semaphore, which the present waits on.
 const std = @import("std");
 const c = @import("c");
-const vk = @import("vk.zig");
 const hal = @import("hal.zig");
-const vk_texture = @import("vulkan/texture.zig");
-const vk_instance = @import("vulkan/instance.zig");
 const object = @import("object.zig");
 const events = @import("events.zig");
 const errors = @import("errors.zig");
@@ -38,8 +36,6 @@ const texture_mod = @import("texture.zig");
 const instance_mod = @import("instance.zig");
 
 const Allocator = std.mem.Allocator;
-const vc = vk.c;
-const log = std.log.scoped(.wgz_port);
 const Instance = instance_mod.Instance;
 const Device = device_mod.Device;
 const Texture = texture_mod.Texture;
@@ -48,84 +44,29 @@ const Texture = texture_mod.Texture;
 /// an occluded or hidden window (which gives no image) becomes a `Timeout` that `frame_loop` retries with backoff.
 pub const acquire_timeout_ns: u64 = 100 * std.time.ns_per_ms;
 
-/// The value of `currentExtent` that says the swapchain decides the size.
-const extent_undefined: u32 = 0xFFFF_FFFF;
-
 // ---------------------------------------------------------------- capabilities (pure)
 
-const FormatPair = struct { wgpu: c.WGPUTextureFormat, vk: vc.VkFormat };
-const ModePair = struct { wgpu: c.WGPUPresentMode, vk: vc.VkPresentModeKHR };
-const AlphaPair = struct { wgpu: c.WGPUCompositeAlphaMode, vk: vc.VkCompositeAlphaFlagBitsKHR };
+/// A surface format as `webgpu.h` and the backend name it.
+pub const FormatPair = struct { wgpu: c.WGPUTextureFormat, native: u32 };
+/// A present mode as `webgpu.h` and the backend name it.
+pub const ModePair = struct { wgpu: c.WGPUPresentMode, native: u32 };
+/// An alpha mode as `webgpu.h` and the backend name it.
+pub const AlphaPair = struct { wgpu: c.WGPUCompositeAlphaMode, native: u32 };
 
-/// The surface formats the port reports, with the `SRGB_NONLINEAR` colour space.
-pub const surface_formats = [_]FormatPair{
-    .{ .wgpu = c.WGPUTextureFormat_BGRA8Unorm, .vk = vc.VK_FORMAT_B8G8R8A8_UNORM },
-    .{ .wgpu = c.WGPUTextureFormat_BGRA8UnormSrgb, .vk = vc.VK_FORMAT_B8G8R8A8_SRGB },
-    .{ .wgpu = c.WGPUTextureFormat_RGBA8Unorm, .vk = vc.VK_FORMAT_R8G8B8A8_UNORM },
-    .{ .wgpu = c.WGPUTextureFormat_RGBA8UnormSrgb, .vk = vc.VK_FORMAT_R8G8B8A8_SRGB },
-    .{ .wgpu = c.WGPUTextureFormat_RGBA16Float, .vk = vc.VK_FORMAT_R16G16B16A16_SFLOAT },
-    .{ .wgpu = c.WGPUTextureFormat_RGB10A2Unorm, .vk = vc.VK_FORMAT_A2B10G10R10_UNORM_PACK32 },
-};
-
-const present_modes = [_]ModePair{
-    .{ .wgpu = c.WGPUPresentMode_Fifo, .vk = vc.VK_PRESENT_MODE_FIFO_KHR },
-    .{ .wgpu = c.WGPUPresentMode_FifoRelaxed, .vk = vc.VK_PRESENT_MODE_FIFO_RELAXED_KHR },
-    .{ .wgpu = c.WGPUPresentMode_Immediate, .vk = vc.VK_PRESENT_MODE_IMMEDIATE_KHR },
-    .{ .wgpu = c.WGPUPresentMode_Mailbox, .vk = vc.VK_PRESENT_MODE_MAILBOX_KHR },
-};
-
-/// In the order `webgpu.h` wants them: `Auto` is the first one the surface supports, so opaque comes first.
-const alpha_modes = [_]AlphaPair{
-    .{ .wgpu = c.WGPUCompositeAlphaMode_Opaque, .vk = vc.VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR },
-    .{ .wgpu = c.WGPUCompositeAlphaMode_Premultiplied, .vk = vc.VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR },
-    .{ .wgpu = c.WGPUCompositeAlphaMode_Unpremultiplied, .vk = vc.VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR },
-    .{ .wgpu = c.WGPUCompositeAlphaMode_Inherit, .vk = vc.VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR },
-};
-
-/// What a surface can do with one adapter, in `webgpu.h` terms, plus the Vulkan numbers `configure` needs.
+/// What a surface can do with one adapter, in `webgpu.h` terms (with the backend's values), plus what the backend needs to
+/// configure it (`hal.SurfaceCaps`).
 pub const Caps = struct {
     usages: u64 = 0,
-    formats: [surface_formats.len]FormatPair = undefined,
+    formats: [8]FormatPair = undefined,
     format_count: usize = 0,
-    modes: [present_modes.len]ModePair = undefined,
+    modes: [4]ModePair = undefined,
     mode_count: usize = 0,
-    alphas: [alpha_modes.len]AlphaPair = undefined,
+    alphas: [4]AlphaPair = undefined,
     alpha_count: usize = 0,
-    vulkan: vc.VkSurfaceCapabilitiesKHR = std.mem.zeroes(vc.VkSurfaceCapabilitiesKHR),
+    hal: hal.SurfaceCaps,
 
-    /// Maps what the driver reported. Formats keep the driver's order, minus those `webgpu.h` has no name for and colour spaces
-    /// other than `SRGB_NONLINEAR`; usages are the `webgpu.h` ones the image usage flags allow.
-    pub fn of(surface: *const vc.VkSurfaceCapabilitiesKHR, formats: []const vc.VkSurfaceFormatKHR, modes: []const vc.VkPresentModeKHR) Caps {
-        var out: Caps = .{ .vulkan = surface.* };
-        const flags = surface.supportedUsageFlags;
-        if (flags & vc.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT != 0) out.usages |= c.WGPUTextureUsage_RenderAttachment;
-        if (flags & vc.VK_IMAGE_USAGE_SAMPLED_BIT != 0) out.usages |= c.WGPUTextureUsage_TextureBinding;
-        if (flags & vc.VK_IMAGE_USAGE_TRANSFER_DST_BIT != 0) out.usages |= c.WGPUTextureUsage_CopyDst;
-        if (flags & vc.VK_IMAGE_USAGE_TRANSFER_DST_BIT != 0 and flags & vc.VK_IMAGE_USAGE_TRANSFER_SRC_BIT != 0) out.usages |= c.WGPUTextureUsage_CopySrc;
-        for (formats) |f| {
-            if (f.colorSpace != vc.VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) continue;
-            const pair = for (surface_formats) |p| {
-                if (p.vk == f.format) break p;
-            } else continue;
-            if (out.findFormat(pair.wgpu) == null) {
-                out.formats[out.format_count] = pair;
-                out.format_count += 1;
-            }
-        }
-        for (present_modes) |p| {
-            if (std.mem.indexOfScalar(vc.VkPresentModeKHR, modes, p.vk) == null) continue;
-            out.modes[out.mode_count] = p;
-            out.mode_count += 1;
-        }
-        for (alpha_modes) |p| {
-            if (surface.supportedCompositeAlpha & p.vk == 0) continue;
-            out.alphas[out.alpha_count] = p;
-            out.alpha_count += 1;
-        }
-        return out;
-    }
-
-    fn findFormat(self: *const Caps, wgpu: c.WGPUTextureFormat) ?FormatPair {
+    /// The format `wgpu` among the surface's, or null.
+    pub fn findFormat(self: *const Caps, wgpu: c.WGPUTextureFormat) ?FormatPair {
         for (self.formats[0..self.format_count]) |p| if (p.wgpu == wgpu) return p;
         return null;
     }
@@ -152,7 +93,7 @@ pub const Request = struct {
     view_format_count: usize,
 };
 
-/// The Vulkan values a valid request resolves to.
+/// The values a valid request resolves to.
 pub const Chosen = struct { format: FormatPair, mode: ModePair, alpha: AlphaPair };
 
 /// The result of checking a request against the capabilities: what it resolves to, or why it is invalid (formatted into the buffer
@@ -175,57 +116,26 @@ pub fn check(buf: []u8, caps: *const Caps, r: Request) Check {
     return .{ .ok = .{ .format = fmt, .mode = mode, .alpha = alpha } };
 }
 
-/// How many images a swapchain asks for: two for FIFO (the frame loop renders on demand and presents at most one frame per wake, so a
-/// third would add one vsync of latency and no throughput), three for mailbox, never fewer than the surface's minimum nor more than
-/// its maximum (0 means none).
-pub fn imageCount(min: u32, max: u32, mode: vc.VkPresentModeKHR) u32 {
-    const want: u32 = if (mode == vc.VK_PRESENT_MODE_MAILBOX_KHR) 3 else 2;
-    const n = @max(min, want);
-    return if (max != 0) @min(n, max) else n;
-}
-
 /// A size in pixels.
 pub const Extent = struct { width: u32, height: u32 };
 
-/// The swapchain size for a surface configured `width` by `height`: that size clamped to the surface's minimum and maximum image
-/// extent (which on Windows both equal the window's client size).
-pub fn chooseExtent(caps: *const vc.VkSurfaceCapabilitiesKHR, width: u32, height: u32) Extent {
-    return .{
-        .width = std.math.clamp(width, caps.minImageExtent.width, @max(caps.minImageExtent.width, caps.maxImageExtent.width)),
-        .height = std.math.clamp(height, caps.minImageExtent.height, @max(caps.minImageExtent.height, caps.maxImageExtent.height)),
-    };
-}
+/// The window's size as an acquire finds it: the extent (null when the swapchain decides it), or the verdict of a failed query.
+pub const Now = union(enum) { extent: ?Extent, failed: Verdict };
 
-/// The pre-transform of a swapchain: the surface's own current transform when it allows it (Android 10+ calls a swapchain with
-/// any other transform suboptimal, which a rotated device would be for good), else identity, else the current transform. The
-/// images are then in the surface's orientation; wgz does not expose the rotation yet, so a rotating Android host reads it from
-/// the window size it passes (the surface's `currentExtent` already has width and height swapped).
-pub fn chooseTransform(caps: *const vc.VkSurfaceCapabilitiesKHR) vc.VkSurfaceTransformFlagBitsKHR {
-    if (caps.supportedTransforms & caps.currentTransform != 0) return caps.currentTransform;
-    return if (caps.supportedTransforms & vc.VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR != 0) vc.VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR else caps.currentTransform;
-}
+/// What a swapchain is made with: the capabilities, what the request resolved to, its size, its texture usage and format.
+pub const Params = struct {
+    caps: *const Caps,
+    chosen: Chosen,
+    extent: Extent,
+    usage: u64,
+    resolved: format.Resolved,
+};
 
-/// The Vulkan image usage of a swapchain for texture usage `usage` of `r`, limited to what the surface supports (the image flags
-/// of every texture include `TRANSFER_DST` for zero-fills; a surface without it cannot be cleared, and offers no copies).
-pub fn imageUsage(usage: u64, r: format.Resolved, supported: vc.VkImageUsageFlags) vc.VkImageUsageFlags {
-    return vk_texture.vkUsage(usage, r) & supported;
-}
+/// What an acquire said, and the image it acquired.
+pub const Acquire = struct { verdict: Verdict, index: u32 };
 
-/// What a Vulkan acquire or present call said.
+/// What an acquire or present said.
 pub const Verdict = enum { success, suboptimal, timeout, out_of_date, surface_lost, device_lost, out_of_memory, unknown };
-
-/// Classifies the result of `vk.callCode` on `vkAcquireNextImageKHR` or `vkQueuePresentKHR`.
-pub fn verdictOf(result: vk.Error!vc.VkResult) Verdict {
-    const code = result catch |e| return switch (e) {
-        error.Timeout, error.NotReady => .timeout,
-        error.OutOfDate => .out_of_date,
-        error.SurfaceLost => .surface_lost,
-        error.DeviceLost => .device_lost,
-        error.OutOfHostMemory, error.OutOfDeviceMemory => .out_of_memory,
-        error.PoolFull, error.Unknown => .unknown, // acquire and present answer no pool error
-    };
-    return if (code == vc.VK_SUBOPTIMAL_KHR) .suboptimal else .success;
-}
 
 /// The `getCurrentTexture` status an acquire verdict gives.
 pub fn acquireStatus(v: Verdict) c.WGPUSurfaceGetCurrentTextureStatus {
@@ -244,7 +154,8 @@ pub fn acquireStatus(v: Verdict) c.WGPUSurfaceGetCurrentTextureStatus {
 /// One acquire semaphore of a swapchain's ring. A slot is taken for an acquire, belongs to the first submission that uses the
 /// acquired image, and is free again once that submission's serial has completed. Guarded by the device mutex.
 pub const Slot = struct {
-    semaphore: vc.VkSemaphore = null,
+    /// The acquire semaphore, the backend's.
+    semaphore: hal.Semaphore = undefined,
     state: State = .free,
     /// The serial of the submission that waited on the semaphore (`consumed` only).
     serial: u64 = 0,
@@ -267,9 +178,9 @@ pub const Slot = struct {
         };
     }
 
-    /// The semaphore as the submission that uses the acquired image waits on it.
+    /// The semaphore the submission that uses the acquired image waits on.
     pub fn waitSemaphore(self: *const Slot) hal.Semaphore {
-        return .{ .vulkan = self.semaphore };
+        return self.semaphore;
     }
 
     /// Records that the submission `serial` waits on the semaphore.
@@ -281,17 +192,18 @@ pub const Slot = struct {
 
 // ---------------------------------------------------------------- native surface
 
-/// The `VkSurfaceKHR`. Swapchains hold it, so it outlives them (a surface may not be destroyed before the swapchains made from it).
+/// The backend's surface. Swapchains hold it, so it outlives them (a surface may not be destroyed before the swapchains made from it).
 const Native = struct {
     object: object.Object,
     instance: *Instance,
-    handle: vc.VkSurfaceKHR,
+    hal: hal.SurfaceTarget,
 
     pub const kind: object.Kind = .window_surface;
 
+    /// Destroys the surface once the last swapchain and the surface object are gone, and drops the instance.
     pub fn destroy(self: *Native) void {
         const inst = self.instance;
-        inst.live().vulkan.fns.vkDestroySurfaceKHR.?(inst.live().vulkan.handle, self.handle, null);
+        inst.live().destroySurface(self.hal);
         self.object.poison();
         inst.allocator().destroy(self);
         object.release(inst);
@@ -300,84 +212,34 @@ const Native = struct {
 
 // ---------------------------------------------------------------- swapchain
 
-/// What a swapchain is made with.
-const Params = struct {
-    format: FormatPair,
-    extent: Extent,
-    image_count: u32,
-    usage: vc.VkImageUsageFlags,
-    transform: vc.VkSurfaceTransformFlagBitsKHR,
-    alpha: vc.VkCompositeAlphaFlagBitsKHR,
-    mode: vc.VkPresentModeKHR,
-};
-
-/// A `VkSwapchainKHR`, its images and the semaphores of its frames.
+/// The backend's swapchain, with its images and the semaphores of its frames.
 pub const Swapchain = struct {
     object: object.Object,
     device: *Device,
     native: *Native,
-    handle: vc.VkSwapchainKHR,
+    hal: hal.Swapchain,
     extent: Extent,
-    /// The driver's images (at least as many as were asked for).
-    images: []vc.VkImage,
     /// Acquire semaphores: one more than there are images, so that one can be in use by an acquire while every image is in flight.
     slots: []Slot,
-    /// Per image: signalled by the present submission, waited on by `vkQueuePresentKHR`.
-    render_done: []vc.VkSemaphore,
-    /// Whether the images can be cleared (`TRANSFER_DST`), which lets a frame that drew nothing be zero-filled before it is shown.
+    /// Whether the images can be cleared, which lets a frame that drew nothing be zero-filled before it is shown.
     can_clear: bool,
 
     pub const kind: object.Kind = .swapchain;
 
-    fn create(dev: *Device, native: *Native, p: Params, old: ?*Swapchain) (vk.Error || Allocator.Error)!*Swapchain {
+    fn create(dev: *Device, native: *Native, p: Params, old: ?*Swapchain) (hal.Error || Allocator.Error)!*Swapchain {
         const gpa = dev.gpa();
         const self = try gpa.create(Swapchain);
         errdefer gpa.destroy(self);
-        const info: vc.VkSwapchainCreateInfoKHR = .{
-            .sType = vc.VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
-            .surface = native.handle,
-            .minImageCount = p.image_count,
-            .imageFormat = p.format.vk,
-            .imageColorSpace = vc.VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
-            .imageExtent = .{ .width = p.extent.width, .height = p.extent.height },
-            .imageArrayLayers = 1,
-            .imageUsage = p.usage,
-            .imageSharingMode = vc.VK_SHARING_MODE_EXCLUSIVE,
-            .preTransform = p.transform,
-            .compositeAlpha = p.alpha,
-            .presentMode = p.mode,
-            .clipped = vc.VK_TRUE,
-            .oldSwapchain = if (old) |o| o.handle else null,
-        };
-        var handle: vc.VkSwapchainKHR = null;
-        try vk.call(dev.hal.vulkan.fns.vkCreateSwapchainKHR, .{ dev.hal.vulkan.handle, &info, null, &handle });
-        errdefer dev.hal.vulkan.fns.vkDestroySwapchainKHR.?(dev.hal.vulkan.handle, handle, null);
-
-        var count: u32 = 0;
-        try vk.call(dev.hal.vulkan.fns.vkGetSwapchainImagesKHR, .{ dev.hal.vulkan.handle, handle, &count, null });
-        const images = try gpa.alloc(vc.VkImage, count);
-        errdefer gpa.free(images);
-        try vk.call(dev.hal.vulkan.fns.vkGetSwapchainImagesKHR, .{ dev.hal.vulkan.handle, handle, &count, images.ptr });
-        const slots = try gpa.alloc(Slot, count + 1);
-        errdefer gpa.free(slots);
-        const render_done = try gpa.alloc(vc.VkSemaphore, count);
-        errdefer gpa.free(render_done);
-        for (slots) |*s| s.* = .{};
-        for (render_done) |*s| s.* = null;
-        errdefer destroySemaphores(dev, slots, render_done);
-        for (slots) |*s| s.semaphore = try makeSemaphore(dev);
-        for (render_done) |*s| s.* = try makeSemaphore(dev);
-
+        var slots: []Slot = &.{};
+        const made = try dev.hal.createSwapchain(native.hal, p, if (old) |o| &o.hal else null, &slots);
         self.* = .{
             .object = .init(.swapchain),
             .device = dev,
             .native = native,
-            .handle = handle,
+            .hal = made,
             .extent = p.extent,
-            .images = images,
             .slots = slots,
-            .render_done = render_done,
-            .can_clear = p.usage & vc.VK_IMAGE_USAGE_TRANSFER_DST_BIT != 0,
+            .can_clear = made.canClear(),
         };
         object.retain(dev);
         object.retain(native);
@@ -390,12 +252,9 @@ pub const Swapchain = struct {
         const dev = self.device;
         const native = self.native;
         dev.waitQueueIdle();
-        destroySemaphores(dev, self.slots, self.render_done);
-        dev.hal.vulkan.fns.vkDestroySwapchainKHR.?(dev.hal.vulkan.handle, self.handle, null);
+        dev.hal.destroySwapchain(self.hal, self.slots);
         const gpa = dev.gpa();
-        gpa.free(self.images);
         gpa.free(self.slots);
-        gpa.free(self.render_done);
         self.object.poison();
         gpa.destroy(self);
         object.release(native);
@@ -424,18 +283,6 @@ pub const Swapchain = struct {
         self.device.mutex.unlock();
     }
 };
-
-fn makeSemaphore(dev: *Device) vk.Error!vc.VkSemaphore {
-    const info: vc.VkSemaphoreCreateInfo = .{ .sType = vc.VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
-    var semaphore: vc.VkSemaphore = null;
-    try vk.call(dev.hal.vulkan.fns.vkCreateSemaphore, .{ dev.hal.vulkan.handle, &info, null, &semaphore });
-    return semaphore;
-}
-
-fn destroySemaphores(dev: *Device, slots: []const Slot, render_done: []const vc.VkSemaphore) void {
-    for (slots) |s| if (s.semaphore != null) dev.hal.vulkan.fns.vkDestroySemaphore.?(dev.hal.vulkan.handle, s.semaphore, null);
-    for (render_done) |s| if (s != null) dev.hal.vulkan.fns.vkDestroySemaphore.?(dev.hal.vulkan.handle, s, null);
-}
 
 // ---------------------------------------------------------------- what is settled after the lock
 
@@ -548,47 +395,18 @@ pub const Surface = struct {
     /// Vulkan refuses: creation has no device to report to.
     pub fn create(inst: *Instance, desc: ?*const c.WGPUSurfaceDescriptor) ?*Surface {
         const live = switch (inst.state) {
-            .live => |*l| &l.vulkan,
+            .live => |*l| l,
             .unavailable => return null,
         };
-        if (!live.surfaces.base) return null;
-        var handle: vc.VkSurfaceKHR = null;
-        var node = (desc orelse return null).nextInChain;
-        const made: vk.Error!void = while (node != null) : (node = node.*.next) {
-            switch (node.*.sType) {
-                c.WGPUSType_SurfaceSourceWindowsHWND => {
-                    if (!live.surfaces.win32) return null;
-                    const src: *const c.WGPUSurfaceSourceWindowsHWND = @ptrCast(@alignCast(node));
-                    const info: vk.Win32SurfaceCreateInfo = .{ .hinstance = src.hinstance, .hwnd = src.hwnd };
-                    break vk.call(live.fns.vkCreateWin32SurfaceKHR, .{ live.handle, &info, null, &handle });
-                },
-                c.WGPUSType_SurfaceSourceAndroidNativeWindow => {
-                    if (!live.surfaces.android) return null;
-                    const src: *const c.WGPUSurfaceSourceAndroidNativeWindow = @ptrCast(@alignCast(node));
-                    const info: vk.AndroidSurfaceCreateInfo = .{ .window = src.window };
-                    break vk.call(live.fns.vkCreateAndroidSurfaceKHR, .{ live.handle, &info, null, &handle });
-                },
-                c.WGPUSType_SurfaceSourceXCBWindow => {
-                    if (!live.surfaces.xcb) return null;
-                    const src: *const c.WGPUSurfaceSourceXCBWindow = @ptrCast(@alignCast(node));
-                    const info: vk.XcbSurfaceCreateInfo = .{ .connection = src.connection, .window = src.window };
-                    break vk.call(live.fns.vkCreateXcbSurfaceKHR, .{ live.handle, &info, null, &handle });
-                },
-                else => {},
-            }
-        } else return null;
-        made catch |e| {
-            log.warn("cannot create the Vulkan surface: {t}", .{e});
-            return null;
-        };
+        const target = live.createSurface(desc) orelse return null;
         const gpa = inst.allocator();
         const native = gpa.create(Native) catch {
-            live.fns.vkDestroySurfaceKHR.?(live.handle, handle, null);
+            live.destroySurface(target);
             return null;
         };
-        native.* = .{ .object = .init(.window_surface), .instance = inst, .handle = handle };
+        native.* = .{ .object = .init(.window_surface), .instance = inst, .hal = target };
         const self = gpa.create(Surface) catch {
-            live.fns.vkDestroySurfaceKHR.?(live.handle, handle, null);
+            live.destroySurface(target);
             gpa.destroy(native);
             return null;
         };
@@ -615,9 +433,8 @@ pub const Surface = struct {
     pub fn capabilities(self: *Surface, adapter: *adapter_mod.Adapter, gpa: Allocator, out: *c.WGPUSurfaceCapabilities) c_uint {
         const next = out.nextInChain;
         out.* = .{ .nextInChain = next };
-        const live = &self.native.instance.live().vulkan;
-        if (!adapter.hal.vulkan.desc.has_swapchain) return c.WGPUStatus_Error;
-        const caps = queryAll(live, adapter, self.native) orelse return c.WGPUStatus_Error;
+        if (!adapter.hal.canPresent()) return c.WGPUStatus_Error;
+        const caps = adapter.hal.surfaceCaps(self.native.instance.live(), self.native.hal) orelse return c.WGPUStatus_Error;
         const total = caps.format_count + caps.mode_count + caps.alpha_count;
         const block = gpa.alloc(c_uint, total) catch return c.WGPUStatus_Error;
         var at: usize = 0;
@@ -671,11 +488,11 @@ pub const Surface = struct {
             p.fail(dev, .validation, .init("the device and the surface belong to different instances"));
             return false;
         }
-        if (!adapter.hal.vulkan.desc.has_swapchain) {
+        if (!adapter.hal.canPresent()) {
             p.fail(dev, .validation, .init("the device was created without VK_KHR_swapchain"));
             return false;
         }
-        const caps = queryAll(&native.instance.live().vulkan, adapter, native) orelse {
+        const caps = adapter.hal.surfaceCaps(native.instance.live(), native.hal) orelse {
             p.fail(dev, .validation, .init("the adapter cannot present to this surface"));
             return false;
         };
@@ -717,17 +534,15 @@ pub const Surface = struct {
         self.lost = false;
         self.suboptimal = false;
 
-        const extent = chooseExtent(&caps.vulkan, cfg.width, cfg.height);
+        const extent = caps.hal.extent(cfg.width, cfg.height);
         var made: ?*Swapchain = null;
         if (extent.width != 0 and extent.height != 0) {
             made = Swapchain.create(dev, native, .{
-                .format = chosen.format,
+                .caps = &caps,
+                .chosen = chosen,
                 .extent = extent,
-                .image_count = imageCount(caps.vulkan.minImageCount, caps.vulkan.maxImageCount, chosen.mode.vk),
-                .usage = imageUsage(cfg.usage, resolved, caps.vulkan.supportedUsageFlags),
-                .transform = chooseTransform(&caps.vulkan),
-                .alpha = chosen.alpha.vk,
-                .mode = chosen.mode.vk,
+                .usage = cfg.usage,
+                .resolved = resolved,
             }, old) catch |e| {
                 self.retired = old;
                 switch (e) {
@@ -832,11 +647,12 @@ pub const Surface = struct {
         if (self.outdated) return .{ .status = acquireStatus(.out_of_date) };
 
         // The window's size now: gone (minimised) or changed since the swapchain was made.
-        var now: vc.VkSurfaceCapabilitiesKHR = undefined;
-        const live = &self.native.instance.live().vulkan;
-        vk.call(live.fns.vkGetPhysicalDeviceSurfaceCapabilitiesKHR, .{ dev.adapter.hal.vulkan.physical, self.native.handle, &now }) catch |e| return self.acquireFailed(p, dev, verdictOf(e));
-        if (now.currentExtent.width == 0 and now.currentExtent.height == 0) return .{ .status = acquireStatus(.out_of_date) };
-        const resized = now.currentExtent.width != extent_undefined and (now.currentExtent.width != sc.extent.width or now.currentExtent.height != sc.extent.height);
+        const now = switch (dev.adapter.hal.currentExtent(self.native.instance.live(), self.native.hal)) {
+            .failed => |v| return self.acquireFailed(p, dev, v),
+            .extent => |e| e,
+        };
+        if (now) |e| if (e.width == 0 and e.height == 0) return .{ .status = acquireStatus(.out_of_date) };
+        const resized = if (now) |e| e.width != sc.extent.width or e.height != sc.extent.height else false;
 
         const slot = sc.takeSlot(p) orelse return .{ .status = acquireStatus(.timeout) }; // every semaphore still waits for the GPU
         const info: texture_mod.Info = .{
@@ -854,14 +670,15 @@ pub const Surface = struct {
             p.fail(dev, .out_of_memory, .init("cannot make the surface texture: out of memory"));
             return status_error;
         };
-        var index: u32 = 0;
-        const verdict = verdictOf(vk.callCode(dev.hal.vulkan.fns.vkAcquireNextImageKHR, .{ dev.hal.vulkan.handle, sc.handle, acquire_timeout_ns, slot.semaphore, null, &index }));
+        const got = dev.hal.acquireImage(&sc.hal, acquire_timeout_ns, slot.semaphore);
+        const verdict = got.verdict;
+        const index = got.index;
         if (verdict != .success and verdict != .suboptimal) {
             sc.freeSlot(slot);
             p.spare = tex;
             return self.acquireFailed(p, dev, verdict);
         }
-        tex.hal = .{ .vulkan = .{ .image = sc.images[index] } };
+        tex.hal = sc.hal.image(index);
         tex.swap = .{ .chain = sc, .index = index, .slot = slot, .wait_pending = true };
         object.retain(sc);
         self.current = tex;
@@ -924,15 +741,7 @@ pub const Surface = struct {
             else => dev.loseOnError("presenting", e, &lost_entry),
         }
         dev.mutex.unlock();
-        const present_info: vc.VkPresentInfoKHR = .{
-            .sType = vc.VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
-            .waitSemaphoreCount = 1,
-            .pWaitSemaphores = &sc.render_done[index],
-            .swapchainCount = 1,
-            .pSwapchains = &sc.handle,
-            .pImageIndices = &index,
-        };
-        const result: ?vk.Error!vc.VkResult = if (submitted) |_| vk.callCode(dev.hal.vulkan.fns.vkQueuePresentKHR, .{ dev.hal.vulkan.queue, &present_info }) else |_| null;
+        const result: ?Verdict = if (submitted) |_| dev.hal.present(&sc.hal, index) else |_| null;
         dev.queue_mutex.unlock();
         if (lost_entry) |en| p.loseLocked(dev, en);
         for (leftover.items) |r| r.release();
@@ -947,7 +756,7 @@ pub const Surface = struct {
         };
 
         self.takeCurrent(p);
-        switch (verdictOf(result.?)) {
+        switch (result.?) {
             .success => {},
             .suboptimal => self.suboptimal = true,
             .out_of_date => self.outdated = true,
@@ -984,25 +793,7 @@ fn submitPresent(dev: *Device, tex: *Texture, leftover: *std.ArrayList(device_mo
     object.retain(tex);
     leftover.appendAssumeCapacity(.{ .texture = tex });
     node_ours = false;
-    try dev.submitSignallingLocked(node, cmd, leftover, .{ .vulkan = chain.render_done[tex.swap.?.index] });
-}
-
-// ---------------------------------------------------------------- queries
-
-/// Asks the driver what `native` offers `adapter`; null when the adapter's queue cannot present to it or a call fails.
-fn queryAll(live: *const vk_instance.Instance, adapter: *const adapter_mod.Adapter, native: *const Native) ?Caps {
-    var supported: vc.VkBool32 = 0;
-    vk.call(live.fns.vkGetPhysicalDeviceSurfaceSupportKHR, .{ adapter.hal.vulkan.physical, adapter.hal.vulkan.desc.queue_family.?, native.handle, &supported }) catch return null;
-    if (supported == 0) return null;
-    var surface: vc.VkSurfaceCapabilitiesKHR = undefined;
-    vk.call(live.fns.vkGetPhysicalDeviceSurfaceCapabilitiesKHR, .{ adapter.hal.vulkan.physical, native.handle, &surface }) catch return null;
-    var formats: [64]vc.VkSurfaceFormatKHR = undefined;
-    var format_count: u32 = formats.len;
-    vk.call(live.fns.vkGetPhysicalDeviceSurfaceFormatsKHR, .{ adapter.hal.vulkan.physical, native.handle, &format_count, &formats }) catch return null;
-    var modes: [16]vc.VkPresentModeKHR = undefined;
-    var mode_count: u32 = modes.len;
-    vk.call(live.fns.vkGetPhysicalDeviceSurfacePresentModesKHR, .{ adapter.hal.vulkan.physical, native.handle, &mode_count, &modes }) catch return null;
-    return Caps.of(&surface, formats[0..format_count], modes[0..mode_count]);
+    try dev.submitSignallingLocked(node, cmd, leftover, chain.hal.renderDone(tex.swap.?.index));
 }
 
 /// Frees the arrays `Surface.capabilities` allocated from `gpa`.
