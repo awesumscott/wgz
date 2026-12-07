@@ -3,11 +3,11 @@
 //! interop) and `wasm` (compile check) steps; dependents never trigger those targets' downloads.
 //!
 //! The wgpu-native release is fetched per target through lazy `build.zig.zon` dependencies:
-//! native targets link its static library; wasm32 only borrows its `webgpu.h` (calls become
-//! extern imports for the JS shim). The C headers are translated by the `translate_c` package.
+//! native targets link its static library. wasm32 takes `webgpu.h` from the webgpu-headers source
+//! package (calls become extern imports for the JS shim). The C headers are translated by the `translate_c` package.
 //!
 //! Option `-Dgpu-impl=wgpu_native|port` (default wgpu_native) picks what implements webgpu.h on native targets: wgpu-native's
-//! static library, or the Zig port under `src/port/` (see `GpuImpl`). Web builds ignore it.
+//! static library, or the Zig port under `src/port/` (see `GpuImpl`). Web builds ignore it: the browser implements it (`Impl`).
 //!
 //! Option `-Dport-validation=true|false` (port builds; default: on in Debug and ReleaseSafe, off otherwise) keeps or drops the port's
 //! runtime validation that wgz's own suites already prove (see `docs/design/vulkan-backend.md`, "Validation and errors").
@@ -261,23 +261,42 @@ fn faultModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.la
     return b.createModule(.{ .root_source_file = b.path("src/fault.zig"), .target = target, .optimize = optimize });
 }
 
+/// What implements webgpu.h in a built `wgz` module, which it reports as `gpu.impl`: the native choice (`GpuImpl`), or the browser.
+pub const Impl = enum {
+    /// wgpu-native's prebuilt static library.
+    wgpu_native,
+    /// The Zig implementation under `src/port/`.
+    port,
+    /// The browser's WebGPU, through `web/wgz.js` (every wasm32 build).
+    browser,
+
+    /// What a build of `impl` for `target` runs on: the browser on wasm32, `impl` elsewhere.
+    pub fn resolve(impl: GpuImpl, target: std.Target) Impl {
+        if (target.cpu.arch == .wasm32) return .browser;
+        return switch (impl) {
+            .wgpu_native => .wgpu_native,
+            .port => .port,
+        };
+    }
+};
+
 /// `wgz_options`: `gpu_impl`, `shader_format` and `port_validation` (`validation`, or on in Debug and ReleaseSafe).
-fn optionsModule(b: *std.Build, impl: GpuImpl, shader_format: ShaderFormat, validation: ?bool, optimize: std.lang.Optimize) *std.Build.Module {
+fn optionsModule(b: *std.Build, impl: Impl, shader_format: ShaderFormat, validation: ?bool, optimize: std.lang.Optimize) *std.Build.Module {
     const opts = b.addOptions();
-    opts.addOption(GpuImpl, "gpu_impl", impl);
+    opts.addOption(Impl, "gpu_impl", impl);
     opts.addOption(ShaderFormat, "shader_format", shader_format);
     opts.addOption(bool, "port_validation", validation orelse (optimize == .debug or optimize == .safe));
     return opts.createModule();
 }
 
-/// `webgpu.h` from webgpu-headers and `wgpu.h` from the wgpu-native tag, both source packages (byte-identical to the release
-/// zip's copies), laid out as `webgpu/webgpu.h` and `webgpu/wgpu.h` for `src/c/wgz_c.h`.
-fn sourceHeaders(b: *std.Build) !std.Build.LazyPath {
+/// `webgpu.h` from webgpu-headers and, `with_wgpu`, `wgpu.h` from the wgpu-native tag, both source packages (byte-identical to the
+/// release zip's copies), laid out as `webgpu/webgpu.h` and `webgpu/wgpu.h` for `src/c/wgz_c.h`. wasm and the enum generator, which
+/// see the standard header alone, take only `webgpu.h`.
+fn sourceHeaders(b: *std.Build, with_wgpu: bool) !std.Build.LazyPath {
     const webgpu = try b.dependencyLazy("webgpu_headers", .{});
-    const wgpu = try b.dependencyLazy("wgpu_native_src", .{});
     const files = b.addWriteFiles();
     _ = files.addCopyFile(webgpu.path("webgpu.h"), "webgpu/webgpu.h");
-    _ = files.addCopyFile(wgpu.path("ffi/wgpu.h"), "webgpu/wgpu.h");
+    if (with_wgpu) _ = files.addCopyFile((try b.dependencyLazy("wgpu_native_src", .{})).path("ffi/wgpu.h"), "webgpu/wgpu.h");
     return files.getDirectory();
 }
 
@@ -426,7 +445,7 @@ fn spirvToolsGenerator(b: *std.Build, python: std.Build.LazyPath, tools: *std.Bu
 /// webgpu.h plus wgpu.h translated from the source header packages (a native target), for the port.
 fn translateWebgpu(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, ndk: []const u8) !*std.Build.Module {
     const tc = webgpuTranslator(b, target, optimize, ndk);
-    tc.addIncludePath(try sourceHeaders(b));
+    tc.addIncludePath(try sourceHeaders(b, true));
     tc.defineCMacro("WGZ_NATIVE", "1");
     return tc.mod;
 }
@@ -638,9 +657,8 @@ pub fn shaderModule(b: *std.Build, dep_name: []const u8, args: anytype, set: Sha
     return shaderSetModule(b, dep.builder, cfg, set);
 }
 
-/// The lazy dependency holding the pinned wgpu-native build (or, for wasm, only its headers) for `t`.
+/// The lazy dependency holding the pinned wgpu-native build for the native target `t`.
 fn wgpuNativeDepName(t: std.Target) []const u8 {
-    if (t.cpu.arch == .wasm32) return "wgpu_linux_x86_64"; // header only
     if (t.abi.isAndroid()) switch (t.cpu.arch) {
         .aarch64 => return "wgpu_android_aarch64",
         .x86_64 => return "wgpu_android_x86_64",
@@ -656,21 +674,21 @@ fn wgpuNativeDepName(t: std.Target) []const u8 {
 
 /// Builds the `wgz` module for `target`. `ndk` is the NDK root (see `androidNdkOption`), used only for Android targets.
 /// `impl` picks the native webgpu.h implementation (ignored for wasm); `validation` is `-Dport-validation` (see `portValidationOption`).
-/// Fails with `error.LazyDependencyNeeded` until the build system has fetched the lazy packages (wgpu-native, or the port's headers).
+/// Fails with `error.LazyDependencyNeeded` until the build system has fetched the lazy packages (wgpu-native, or the header packages).
 pub fn createWgz(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, ndk: []const u8, impl: GpuImpl, validation: ?bool, shader_choice: ShaderFormatChoice) !*std.Build.Module {
     const t = target.result;
     const is_wasm = t.cpu.arch == .wasm32;
-    const is_port = !is_wasm and impl == .port;
-    // A port build downloads no wgpu-native package (and so needs none for its target): its headers are source packages.
-    const dep = if (is_port) null else try b.dependencyLazy(wgpuNativeDepName(t), .{});
+    const resolved: Impl = .resolve(impl, t);
+    // Only a wgpu-native build downloads a wgpu-native package; the port and the browser take their headers from source packages.
+    const dep = if (resolved == .wgpu_native) try b.dependencyLazy(wgpuNativeDepName(t), .{}) else null;
 
     const tc = webgpuTranslator(b, target, optimize, ndk);
-    if (dep) |d| tc.addIncludePath(d.path("include")) else tc.addIncludePath(try sourceHeaders(b));
+    if (dep) |d| tc.addIncludePath(d.path("include")) else tc.addIncludePath(try sourceHeaders(b, !is_wasm));
     if (is_wasm) tc.addSystemIncludePath(b.path("src/c/wasm_include")) else tc.defineCMacro("WGZ_NATIVE", "1");
 
     const fault_mod = faultModule(b, target, optimize);
     const shader_format = resolveShaderFormat(shader_choice, impl, is_wasm);
-    const options_mod = optionsModule(b, if (is_wasm) .wgpu_native else impl, shader_format, validation, optimize);
+    const options_mod = optionsModule(b, resolved, shader_format, validation, optimize);
     const abi_mod = b.createModule(.{
         .root_source_file = b.path("src/port/shader_abi.zig"),
         .target = target,
@@ -699,7 +717,7 @@ pub fn createWgz(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.
         // Likewise the SPIR-V grammar the emitter's `spec.zig` is checked against (SPIRV-Headers, read as data).
         m.addImport("spirv_grammar", try spirvGrammar(b));
     }
-    if (is_port) {
+    if (resolved == .port) {
         // The port exports every wgpu* symbol wgz calls (a missing one is a link error); wgz.zig imports it, so it is one
         // compilation with the tests and shares the fault module and `builtin.is_test`.
         m.addImport("wgz_port", createPort(b, target, optimize, .{
@@ -714,8 +732,8 @@ pub fn createWgz(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.
             const lib_dir = b.pathJoin(&.{ androidSysroot(b, ndk), "usr", "lib", androidTriple(t.cpu.arch), b.fmt("{d}", .{t.os.version_range.linux.android}) });
             for ([_][]const u8{ "libdl.so", "liblog.so" }) |lib| m.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ lib_dir, lib }) });
         }
-    } else if (!is_wasm) {
-        m.addObjectFile(dep.?.path("lib/libwgpu_native.a"));
+    } else if (dep) |d| {
+        m.addObjectFile(d.path("lib/libwgpu_native.a"));
         if (t.os.tag == .linux or t.os.tag == .windows) {
             // The Rust static lib references the unwinder; Zig bundles LLVM libunwind.
             m.linkSystemLibrary("unwind", .{});
@@ -1205,14 +1223,13 @@ fn hostTool(b: *std.Build, file: []const u8, imports: []const std.Build.Module.I
 /// the steps that ship or load the file can depend on it. `tools/coverage.zig` is run by `tools/coverage.sh`.
 fn addTools(b: *std.Build, test_step: *std.Build.Step) !*std.Build.Step {
     // webgpu.h alone (no WGZ_NATIVE, so no wgpu.h), exactly what the wasm build sees; enum values are target independent.
-    const dep = try b.dependencyLazy("wgpu_linux_x86_64", .{});
     const tc: Translator = .init(b.dependency("translate_c", .{}), .{
         .c_source_file = b.path("src/c/wgz_c.h"),
         .target = b.graph.host,
         .optimize = .Debug,
         .link_libc = true,
     });
-    tc.addIncludePath(dep.path("include"));
+    tc.addIncludePath(try sourceHeaders(b, false));
     const input_mod = hostTool(b, "src/input.zig", &.{});
     const enums_mod = hostTool(b, "tools/gen_enums.zig", &.{ .{ .name = "c", .module = tc.mod }, .{ .name = "input", .module = input_mod } });
 

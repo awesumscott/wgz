@@ -21,10 +21,10 @@ const options = @import("wgz_options");
 
 const shader_abi = @import("shader_abi");
 
-/// What implements `webgpu.h` on native targets (the build's `-Dgpu-impl`; always `wgpu_native` on the web).
+/// What implements `webgpu.h`: on native targets the build's `-Dgpu-impl` (`wgpu_native` or `port`), on the web `browser`.
 pub const Impl = @TypeOf(options.gpu_impl);
 
-/// The build's `-Dgpu-impl`.
+/// What implements `webgpu.h` in this build.
 pub const impl: Impl = options.gpu_impl;
 
 /// Whether this build reports validation errors: true on wgpu-native and the web, the build's `-Dport-validation` on the port.
