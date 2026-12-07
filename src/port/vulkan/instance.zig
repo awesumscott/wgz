@@ -2,9 +2,12 @@
 //! extensions and validation layer it enables, the validation layer's message sink, and the enumeration of the physical devices.
 //! A bring-up that fails says why instead of failing, so the core's instance answers every `requestAdapter` with it.
 const std = @import("std");
+const c = @import("c");
 const vk = @import("../vk.zig");
 const events = @import("../events.zig");
 const vk_adapter = @import("adapter.zig");
+const vk_surface = @import("surface.zig");
+const hal = @import("../hal.zig");
 
 const Allocator = std.mem.Allocator;
 const vc = vk.c;
@@ -107,10 +110,7 @@ pub fn debugMessage(severity: vc.VkDebugUtilsMessageSeverityFlagBitsEXT, _: vc.V
 }
 
 /// What a bring-up gives: a running instance, or why there is none.
-pub const Started = union(enum) {
-    live: Instance,
-    unavailable: events.Message,
-};
+pub const Started = hal.Started(Instance);
 
 fn unavailable(comptime fmt: []const u8, args: anytype) Started {
     return .{ .unavailable = .print(fmt, args) };
@@ -118,7 +118,7 @@ fn unavailable(comptime fmt: []const u8, args: anytype) Started {
 
 /// Opens the loader `source` names and creates the instance, with the validation layer if `want_validation` and the loader has
 /// it. Allocates only temporarily, from `gpa`. A failure leaves nothing half made.
-pub fn bringUp(gpa: Allocator, source: Source, want_validation: bool) Started {
+fn bringUpFrom(gpa: Allocator, source: Source, want_validation: bool) Started {
     const getter = switch (source) {
         .system => vk.acquireLoader() catch return unavailable("the Vulkan loader {s} could not be opened", .{vk.library_name}),
         .fake => |g| g,
@@ -224,6 +224,9 @@ pub const Instance = struct {
     /// The surface extensions that were enabled.
     surfaces: SurfaceExtensions = .{},
 
+    /// `bringUpFrom`, as the instance type's.
+    pub const bringUp = bringUpFrom;
+
     /// Destroys the messenger and the instance, and drops the loader reference.
     pub fn destroy(self: *Instance) void {
         if (self.messenger != null) self.fns.vkDestroyDebugUtilsMessengerEXT.?(self.handle, self.messenger, null);
@@ -231,18 +234,26 @@ pub const Instance = struct {
         if (self.holds_loader) vk.releaseLoader();
     }
 
-    /// The physical devices, each read into an adapter and stored as the `vulkan` field of an `Item` (`hal.Adapter`), allocated
-    /// from `gpa` (the caller frees the slice).
-    pub fn enumerate(self: *const Instance, gpa: Allocator, comptime Item: type) (vk.Error || Allocator.Error)![]Item {
+    /// The physical devices, each read into an adapter that points at this instance and appended to `list` as the `vulkan` field
+    /// of an `Item` (`hal.Adapter`), growing it from `gpa`.
+    pub fn enumerate(self: *const Instance, gpa: Allocator, comptime Item: type, list: *std.ArrayList(Item)) (vk.Error || Allocator.Error)!void {
         var count: u32 = 0;
         try vk.call(self.fns.vkEnumeratePhysicalDevices, .{ self.handle, &count, null });
         const handles = try gpa.alloc(vc.VkPhysicalDevice, count);
         defer gpa.free(handles);
         try vk.call(self.fns.vkEnumeratePhysicalDevices, .{ self.handle, &count, handles.ptr });
         if (count != handles.len) return error.Unknown; // a device appeared or went between the two calls
-        const adapters = try gpa.alloc(Item, count);
-        errdefer gpa.free(adapters);
-        for (handles, adapters) |h, *a| a.* = .{ .vulkan = .{ .physical = h, .desc = try vk_adapter.describe(gpa, &self.fns, h) } };
-        return adapters;
+        try list.ensureUnusedCapacity(gpa, count);
+        for (handles) |h| list.appendAssumeCapacity(.{ .vulkan = .{ .instance = self, .physical = h, .desc = try vk_adapter.describe(gpa, &self.fns, h) } });
+    }
+
+    /// The surface of the window `desc`'s chain names (`vk_surface.createTarget`).
+    pub fn createSurface(self: *const Instance, desc: ?*const c.WGPUSurfaceDescriptor) ?vk_surface.Target {
+        return vk_surface.createTarget(self, desc);
+    }
+
+    /// Destroys a surface no swapchain is left on.
+    pub fn destroySurface(self: *const Instance, target: vk_surface.Target) void {
+        vk_surface.destroyTarget(self, target);
     }
 };

@@ -1,9 +1,10 @@
-//! The instance: the backend's instance (`hal.Instance`), the adapter list, the ready-callback list and the allocator every
-//! object below it uses. It owns the allocator, so the Debug leak check runs when the last reference to anything under the
-//! instance is dropped.
+//! The instance: each backend's instance (`hal.Instances`), the adapter list (every running backend's), the ready-callback list
+//! and the allocator every object below it uses. It owns the allocator, so the Debug leak check runs when the last reference to
+//! anything under the instance is dropped.
 //!
-//! A missing loader, a loader older than Vulkan 1.3 or a failed `vkCreateInstance` does not fail `wgpuCreateInstance`: the instance
-//! answers every `requestAdapter` with `Unavailable` and a message, so an exe on a machine without Vulkan still starts.
+//! A backend that does not come up (for Vulkan: a missing loader, one older than 1.3 or a failed `vkCreateInstance`) does not fail
+//! `wgpuCreateInstance`: a `requestAdapter` that only it could answer gets `Unavailable` and its reason, so an exe on a machine
+//! without it still starts.
 const std = @import("std");
 const builtin = @import("builtin");
 const c = @import("c");
@@ -16,11 +17,8 @@ const Device = @import("device.zig").Device;
 
 const Allocator = std.mem.Allocator;
 
-/// Where the backend's entry points come from.
+/// Where each backend's entry points come from.
 pub const Source = hal.Source;
-
-/// Whether the instance can serve adapters.
-pub const State = hal.Started;
 
 /// Whether `value` of the `WGZ_VK_VALIDATION` environment variable asks for the validation layer.
 pub fn validationWanted(value: ?[]const u8) bool {
@@ -37,7 +35,8 @@ pub const Instance = struct {
     use_debug_allocator: bool,
     /// Guards the adapter list, the ready list and the device list.
     mutex: object.Mutex = .{},
-    state: State,
+    /// The backends' instances; the adapters point into it, so it stays here.
+    backends: hal.Instances,
     /// The adapters, once enumerated.
     adapters: []hal.Adapter = &.{},
     enumerated: bool = false,
@@ -64,9 +63,9 @@ pub const Instance = struct {
             .parent = parent,
             .debug_allocator = if (object.checked) .{ .backing_allocator = parent } else {},
             .use_debug_allocator = debug,
-            .state = undefined,
+            .backends = .{},
         };
-        self.state = hal.Instance.bringUp(self.allocator(), source, want_validation);
+        self.backends = hal.Instances.bringUp(self.allocator(), source, want_validation);
         return self;
     }
 
@@ -110,11 +109,6 @@ pub const Instance = struct {
         return self.backing();
     }
 
-    /// The running backend instance. Only adapters and devices call this, and they exist only for a live instance.
-    pub fn live(self: *Instance) *hal.Instance {
-        return &self.state.live;
-    }
-
     /// A fresh id for tagging a device's callbacks.
     pub fn nextId(self: *Instance) u64 {
         return self.last_id.fetchAdd(1, .monotonic) + 1;
@@ -146,10 +140,7 @@ pub const Instance = struct {
         gpa.free(self.adapters);
         self.devices.deinit(gpa);
         self.ready.deinit(gpa);
-        switch (self.state) {
-            .live => |*l| l.destroy(),
-            .unavailable => {},
-        }
+        self.backends.destroy();
         const parent = self.parent;
         self.object.poison();
         if (object.checked and self.use_debug_allocator) {
@@ -184,10 +175,10 @@ pub const Instance = struct {
 
     // ------------------------------------------------------------ adapters
 
-    /// Enumerates the adapters once. Caller holds the mutex.
-    fn enumerate(self: *Instance, l: *const hal.Instance) !void {
+    /// Enumerates the adapters once; on an error `failed` is the backend that failed. Caller holds the mutex.
+    fn enumerate(self: *Instance, failed: *hal.Backend) !void {
         if (self.enumerated) return;
-        self.adapters = try l.enumerate(self.allocator());
+        self.adapters = try self.backends.enumerate(self.allocator(), failed);
         self.enumerated = true;
     }
 
@@ -196,31 +187,30 @@ pub const Instance = struct {
         const result = &entry.payload.adapter;
         self.mutex.lock();
         defer self.mutex.unlock();
-        const l = switch (self.state) {
-            .live => |*l| l,
-            .unavailable => |m| {
-                entry.message = m;
-                result.status = c.WGPURequestAdapterStatus_Unavailable;
-                return;
-            },
-        };
-        self.enumerate(l) catch |e| {
-            entry.message = .print("cannot enumerate the Vulkan devices: {t}", .{e});
+        const o: c.WGPURequestAdapterOptions = if (options) |p| p.* else .{};
+        const named = hal.backendOf(o.backendType);
+        if (!self.backends.anyLive() or (named != null and !self.backends.isLive(named.?))) {
+            entry.message = self.backends.whyNot(named);
+            result.status = c.WGPURequestAdapterStatus_Unavailable;
+            return;
+        }
+        var failed: hal.Backend = undefined;
+        self.enumerate(&failed) catch |e| {
+            entry.message = .print("cannot enumerate the {s} adapters: {t}", .{ hal.backendName(failed), e });
             result.status = c.WGPURequestAdapterStatus_Error;
             return;
         };
-        const o: c.WGPURequestAdapterOptions = if (options) |p| p.* else .{};
         const i = adapter_mod.select(self.adapters, .{
             .low_power = o.powerPreference == c.WGPUPowerPreference_LowPower,
             .force_fallback = o.forceFallbackAdapter != 0,
             .backend = o.backendType,
         }) catch |e| {
             entry.message = switch (e) {
-                error.BackendUnavailable => .print("the {s} backend is not available; the port only has Vulkan", .{backendName(o.backendType)}),
+                error.BackendUnavailable => .print("the {s} backend is not available; the port was built with {s}", .{ backendName(o.backendType), hal.built_with }),
                 error.NoAdapter => if (adapter_mod.limitRejection(self.adapters)) |r|
                     .print("{s} is below WebGPU's minimum for {s}, so it is not a WebGPU adapter", .{ self.adapters[r.index].candidate().name, r.limit })
                 else
-                    .init(if (o.forceFallbackAdapter != 0) "no software Vulkan device (a CPU device type)" else "no Vulkan device with the features the port needs"),
+                    .init(if (o.forceFallbackAdapter != 0) "no software adapter (a CPU device type)" else "no adapter with the features the port needs"),
             };
             result.status = c.WGPURequestAdapterStatus_Unavailable;
             return;

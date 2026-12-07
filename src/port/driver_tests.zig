@@ -36,7 +36,7 @@ pub fn discreteDevice(name: []const u8) fake.Device {
 }
 
 pub fn newInstance() !*Instance {
-    return Instance.create(std.heap.page_allocator, true, .{ .fake = fake.getter() }, false);
+    return Instance.create(std.heap.page_allocator, true, fake.source(), false);
 }
 
 /// Records one adapter request.
@@ -223,17 +223,17 @@ test "the instance enables the surface and debug extensions the loader offers" {
 test "WGZ_VK_VALIDATION asks for the validation layer and routes its messages to the log" {
     // Asked for and offered: the layer is enabled and a messenger made, then destroyed with the instance.
     fake.reset(.{ .validation_layer = true });
-    var inst = try Instance.create(std.heap.page_allocator, true, .{ .fake = fake.getter() }, true);
+    var inst = try Instance.create(std.heap.page_allocator, true, fake.source(), true);
     try t.expectEqual(@as(u32, 1), fake.seen.enabled_layer_count);
     try t.expectEqual(@as(i32, 1), fake.seen.live_messengers);
     inst.releasePublic();
     try t.expectEqual(@as(i32, 0), fake.seen.live_messengers);
     // Not asked for: not enabled even though offered. Asked for but not installed: nothing is enabled.
-    inst = try Instance.create(std.heap.page_allocator, true, .{ .fake = fake.getter() }, false);
+    inst = try Instance.create(std.heap.page_allocator, true, fake.source(), false);
     try t.expectEqual(@as(u32, 0), fake.seen.enabled_layer_count);
     inst.releasePublic();
     fake.reset(.{});
-    inst = try Instance.create(std.heap.page_allocator, true, .{ .fake = fake.getter() }, true);
+    inst = try Instance.create(std.heap.page_allocator, true, fake.source(), true);
     try t.expectEqual(@as(u32, 0), fake.seen.enabled_layer_count);
     try t.expectEqual(@as(i32, 0), fake.seen.live_messengers);
     inst.releasePublic();
@@ -286,7 +286,20 @@ test "requestAdapter takes the best device, honours low power and fallback, and 
     _ = inst.requestAdapter(&.{ .backendType = c.WGPUBackendType_D3D12 }, r.info(spontaneous));
     try eq(c.WGPURequestAdapterStatus_Unavailable, r.status);
     try t.expect(r.adapter == null);
-    try t.expectEqualStrings("the D3D12 backend is not available; the port only has Vulkan", r.message());
+    try t.expectEqualStrings("the D3D12 backend is not available; the port was built with Vulkan", r.message());
+}
+
+test "an instance whose sources name no backend answers every request with Unavailable and says so" {
+    fake.reset(.{ .devices = &.{fakeDevice("dgpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)} });
+    const inst = try Instance.create(std.heap.page_allocator, true, .{}, false);
+    defer inst.releasePublic();
+    for ([_]c.WGPUBackendType{ c.WGPUBackendType_Undefined, c.WGPUBackendType_Vulkan }) |backend| {
+        var r: AdapterResult = .{};
+        _ = inst.requestAdapter(&.{ .backendType = backend }, r.info(spontaneous));
+        try eq(c.WGPURequestAdapterStatus_Unavailable, r.status);
+        try t.expectEqualStrings("the Vulkan backend was not brought up", r.message());
+    }
+    try t.expect(inst.backends.createSurface(null) == null);
 }
 
 test "requestAdapter says Unavailable when no device is accepted or a fallback is forced and none is a CPU" {
@@ -297,7 +310,7 @@ test "requestAdapter says Unavailable when no device is accepted or a fallback i
     var r: AdapterResult = .{};
     _ = inst.requestAdapter(&.{ .forceFallbackAdapter = 1 }, r.info(spontaneous));
     try eq(c.WGPURequestAdapterStatus_Unavailable, r.status);
-    try t.expectEqualStrings("no software Vulkan device (a CPU device type)", r.message());
+    try t.expectEqualStrings("no software adapter (a CPU device type)", r.message());
     r = .{};
     _ = inst.requestAdapter(null, r.info(spontaneous));
     try t.expectEqualStrings("dgpu", r.adapterPtr().hal.vulkan.desc.name());
@@ -312,7 +325,7 @@ test "requestAdapter says Unavailable when no device is accepted or a fallback i
     r = .{};
     _ = inst.requestAdapter(null, r.info(spontaneous));
     try eq(c.WGPURequestAdapterStatus_Unavailable, r.status);
-    try t.expectEqualStrings("no Vulkan device with the features the port needs", r.message());
+    try t.expectEqualStrings("no adapter with the features the port needs", r.message());
 }
 
 test "the adapter reports its description, info, only the features it has and the Vulkan timestamp period" {
@@ -694,7 +707,8 @@ test "other wait failures lose the device too" {
     s.device.submitted = 1;
     _ = s.device.poll(true);
     try t.expectEqual(@as(usize, 1), s.dev_result.lost_calls);
-    try t.expectEqualStrings("the device was lost: vkWaitSemaphores failed with DeviceLost", s.dev_result.lost_text[0..s.dev_result.lost_len]);
+    var want: [128]u8 = undefined;
+    try t.expectEqualStrings(try std.fmt.bufPrint(&want, "the device was lost: {s} failed with DeviceLost", .{s.device.hal.callName(.wait)}), s.dev_result.lost_text[0..s.dev_result.lost_len]);
     object.release(s.device);
     object.release(s.adapter);
     s.inst.releasePublic();
@@ -710,7 +724,7 @@ test "a device that cannot read its timeline is lost, from poll or from processE
         try t.expect(s.device.isLost());
         try t.expectEqual(@as(usize, 1), s.dev_result.lost_calls);
         try t.expectEqual(@as(c.WGPUDeviceLostReason, c.WGPUDeviceLostReason_Unknown), s.dev_result.lost_reason);
-        try t.expect(std.mem.indexOf(u8, s.dev_result.lost_text[0..s.dev_result.lost_len], "vkGetSemaphoreCounterValue") != null);
+        try t.expect(std.mem.indexOf(u8, s.dev_result.lost_text[0..s.dev_result.lost_len], s.device.hal.callName(.completed)) != null);
         object.release(s.device);
         object.release(s.adapter);
         s.inst.releasePublic();
@@ -787,7 +801,7 @@ test "poll fires only the callbacks tagged with its device" {
 /// One run of the whole stack on `parent`; a failed allocation anywhere must end in an error status and free what was made.
 fn stackOn(parent: std.mem.Allocator) !void {
     fake.reset(.{ .devices = &.{fakeDevice("gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)} });
-    const inst = try Instance.create(parent, false, .{ .fake = fake.getter() }, false);
+    const inst = try Instance.create(parent, false, fake.source(), false);
     defer inst.releasePublic();
     inst.processEvents();
     for ([_]c.WGPUCallbackMode{ process, spontaneous }) |mode| {
@@ -830,7 +844,7 @@ test "a device request that cannot be queued fires with an error and frees the d
     while (offset < 8) : (offset += 1) {
         fake.reset(.{ .devices = &.{fakeDevice("gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)} });
         var failing = t.FailingAllocator.init(t.allocator, .{});
-        const inst = try Instance.create(failing.allocator(), false, .{ .fake = fake.getter() }, false);
+        const inst = try Instance.create(failing.allocator(), false, fake.source(), false);
         var ar: AdapterResult = .{};
         _ = inst.requestAdapter(null, ar.info(spontaneous));
         const a = ar.adapterPtr();
@@ -998,7 +1012,7 @@ test "a device's loss report is not fired by a new device that reuses its addres
     var attempt: usize = 0;
     while (attempt < 16 and !reused) : (attempt += 1) {
         fake.reset(.{ .devices = &.{fakeDevice("gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)} });
-        const inst = try Instance.create(std.heap.smp_allocator, false, .{ .fake = fake.getter() }, false);
+        const inst = try Instance.create(std.heap.smp_allocator, false, fake.source(), false);
         var ar: AdapterResult = .{};
         _ = inst.requestAdapter(null, ar.info(spontaneous));
         const a = ar.adapterPtr();
@@ -1121,7 +1135,7 @@ test "a loss found by processEvents is reported even when the ready list cannot 
     while (offset < 4) : (offset += 1) {
         fake.reset(.{ .devices = &.{fakeDevice("gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)}, .counter_result = vc.VK_ERROR_DEVICE_LOST });
         var failing = t.FailingAllocator.init(t.allocator, .{});
-        const inst = try Instance.create(failing.allocator(), false, .{ .fake = fake.getter() }, false);
+        const inst = try Instance.create(failing.allocator(), false, fake.source(), false);
         var ar: AdapterResult = .{};
         _ = inst.requestAdapter(null, ar.info(spontaneous));
         const a = ar.adapterPtr();

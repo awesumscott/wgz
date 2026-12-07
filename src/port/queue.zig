@@ -216,7 +216,7 @@ pub fn submit(dev: *Device, cbs: []const *CommandBuffer) void {
     } else if (submitLocked(dev, cbs, &leftover)) |_| {} else |e| {
         switch (e) {
             error.OutOfMemory => report = .{ .kind = .out_of_memory, .message = .init("out of memory") },
-            else => dev.loseOnError("vkQueueSubmit2", e, &lost),
+            else => dev.loseOnError(dev.hal.callName(.submit), e, &lost),
         }
     }
     if (dev.lost_report) |r| {

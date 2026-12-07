@@ -14,7 +14,12 @@ const vc = vk.c;
 pub const Buffer = struct {
     buffer: vc.VkBuffer,
     allocation: alloc.Allocation,
-    coherent: bool,
+    host_coherent: bool,
+
+    /// Whether the CPU's and the GPU's views of its memory agree without a flush or an invalidate.
+    pub fn coherent(self: *const Buffer) bool {
+        return self.host_coherent;
+    }
 
     /// The CPU's view of the buffer's memory, or null when it is not host-visible.
     pub fn mapped(self: *const Buffer) ?[*]u8 {

@@ -10,6 +10,7 @@ const std = @import("std");
 const vk = @import("../vk.zig");
 const adapter = @import("adapter.zig");
 const gpu = @import("../fake/gpu.zig");
+const hal = @import("../hal.zig");
 const hazard = @import("../fake/hazard.zig");
 
 const vc = vk.c;
@@ -446,6 +447,11 @@ pub fn reset(c: Config) void {
 }
 
 /// The fake loader.
+/// The fake as the Vulkan backend's source, and no other backend's.
+pub fn source() hal.Source {
+    return .{ .vulkan = .{ .fake = getter() } };
+}
+
 pub fn getter() vk.InstanceGetter {
     return .{ .gipa = impl.vkGetInstanceProcAddr };
 }

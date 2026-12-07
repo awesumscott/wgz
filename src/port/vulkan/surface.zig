@@ -51,7 +51,14 @@ const alpha_modes = [_]AlphaPair{
 };
 
 /// What the surface reported that configuring needs: its image counts, extents, transforms and image usages.
-pub const Caps = vc.VkSurfaceCapabilitiesKHR;
+pub const Caps = struct {
+    raw: vc.VkSurfaceCapabilitiesKHR,
+
+    /// The swapchain size for a surface configured `width` by `height` (`chooseExtent`).
+    pub fn extent(self: *const Caps, width: u32, height: u32) surface.Extent {
+        return chooseExtent(&self.raw, width, height);
+    }
+};
 
 /// A `VkSurfaceKHR`.
 pub const Target = struct {
@@ -61,7 +68,7 @@ pub const Target = struct {
 /// What the driver reported, as the core has it. Formats keep the driver's order, minus those `webgpu.h` has no name for and
 /// colour spaces other than `SRGB_NONLINEAR`; usages are the `webgpu.h` ones the image usage flags allow.
 pub fn capsOf(caps: *const vc.VkSurfaceCapabilitiesKHR, formats: []const vc.VkSurfaceFormatKHR, modes: []const vc.VkPresentModeKHR) surface.Caps {
-    var out: surface.Caps = .{ .hal = .{ .vulkan = caps.* } };
+    var out: surface.Caps = .{ .hal = .{ .vulkan = .{ .raw = caps.* } } };
     const flags = caps.supportedUsageFlags;
     if (flags & vc.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT != 0) out.usages |= c.WGPUTextureUsage_RenderAttachment;
     if (flags & vc.VK_IMAGE_USAGE_SAMPLED_BIT != 0) out.usages |= c.WGPUTextureUsage_TextureBinding;
@@ -214,6 +221,21 @@ pub const Swapchain = struct {
     render_done: []vc.VkSemaphore,
     /// Whether the images can be cleared (`TRANSFER_DST`).
     can_clear: bool,
+
+    /// Whether the images can be cleared.
+    pub fn canClear(self: *const Swapchain) bool {
+        return self.can_clear;
+    }
+
+    /// The image `index`, as a texture's image the device does not own.
+    pub fn image(self: *const Swapchain, index: u32) vk_texture.Texture {
+        return .{ .image = self.images[index] };
+    }
+
+    /// The render-finished semaphore of image `index`.
+    pub fn renderDone(self: *const Swapchain, index: u32) vc.VkSemaphore {
+        return self.render_done[index];
+    }
 };
 
 fn makeSemaphore(dev: *Device) vk.Error!vc.VkSemaphore {
@@ -232,7 +254,7 @@ fn destroySemaphores(dev: *Device, slots: []const surface.Slot, render_done: []c
 /// from the device's allocator and given to the caller, each with its acquire semaphore).
 pub fn createSwapchain(dev: *Device, target: Target, p: surface.Params, old: ?*const Swapchain, slots_out: *[]surface.Slot) (vk.Error || Allocator.Error)!Swapchain {
     const gpa = dev.gpa;
-    const caps = &p.caps.hal.vulkan;
+    const caps = &p.caps.hal.vulkan.raw;
     const usage = imageUsage(p.usage, p.resolved, caps.supportedUsageFlags);
     const info: vc.VkSwapchainCreateInfoKHR = .{
         .sType = vc.VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
@@ -286,11 +308,6 @@ pub fn acquire(dev: *Device, sc: *const Swapchain, timeout_ns: u64, semaphore: h
     var index: u32 = 0;
     const verdict = verdictOf(vk.callCode(dev.fns.vkAcquireNextImageKHR, .{ dev.handle, sc.handle, timeout_ns, semaphore.vulkan, null, &index }));
     return .{ .verdict = verdict, .index = index };
-}
-
-/// The image `index` of `sc`, as a texture's image the device does not own.
-pub fn image(sc: *const Swapchain, index: u32) vk_texture.Texture {
-    return .{ .image = sc.images[index] };
 }
 
 /// Presents image `index` of `sc` once its render-finished semaphore is signalled. The caller holds the queue.
