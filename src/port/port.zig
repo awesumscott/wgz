@@ -26,6 +26,9 @@ const pipeline_mod = @import("pipeline.zig");
 const render_pipeline_mod = @import("render_pipeline.zig");
 const sampler_mod = @import("sampler.zig");
 
+/// wgz's entry points beyond webgpu.h, which `gpu.zig` calls as Zig (docs/design/native-features.md, "Entry points").
+pub const ext = @import("ext.zig");
+
 const Buffer = buffer_mod.Buffer;
 const Texture = texture_mod.Texture;
 const TextureView = texture_mod.TextureView;
@@ -101,6 +104,7 @@ test {
     _ = @import("sampler.zig");
     _ = @import("query.zig");
     _ = @import("query_tests.zig");
+    _ = ext;
     _ = @import("compute_tests.zig");
     _ = @import("render_tests.zig");
     _ = @import("depth_tests.zig");

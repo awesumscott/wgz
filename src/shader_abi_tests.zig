@@ -58,6 +58,54 @@ test "the enums of the ABI have the values the port switches on" {
     try std.testing.expectEqual(@as(c.WGPUSType, 0x7A47_0001), abi.s_type_reflection);
 }
 
+test "every WGPUFeatureName of webgpu.h is a web-tier Feature with its value" {
+    const names = .{ "CoreFeaturesAndLimits", "DepthClipControl", "Depth32FloatStencil8", "TextureCompressionBC", "TextureCompressionBCSliced3D", "TextureCompressionETC2", "TextureCompressionASTC", "TextureCompressionASTCSliced3D", "TimestampQuery", "IndirectFirstInstance", "ShaderF16", "RG11B10UfloatRenderable", "BGRA8UnormStorage", "Float32Filterable", "Float32Blendable", "ClipDistances", "DualSourceBlending", "Subgroups", "TextureFormatsTier1", "TextureFormatsTier2", "PrimitiveIndex", "TextureComponentSwizzle" };
+    inline for (names) |n| {
+        const f = abi.Feature.fromValue(@field(c, "WGPUFeatureName_" ++ n)) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(abi.Feature.Tier.web, f.tier());
+        try std.testing.expect(!f.wgz());
+        try std.testing.expect(f.possible());
+    }
+    var webgpu: usize = 0;
+    for (std.enums.values(abi.Feature)) |f| webgpu += @intFromBool(!f.wgz());
+    try std.testing.expectEqual(names.len, webgpu);
+}
+
+test "wgz's own features are numbered from 0x7A47_1000 and only immediates is web tier" {
+    try std.testing.expectEqual(@as(u32, 0x7A47_1000), abi.wgz_feature_base);
+    try std.testing.expectEqual(abi.wgz_feature_base, @backingInt(abi.Feature.immediates));
+    for (std.enums.values(abi.Feature)) |f| {
+        if (!f.wgz()) continue;
+        try std.testing.expect(@backingInt(f) >= abi.wgz_feature_base and @backingInt(f) < abi.wgz_feature_base + 0x1000);
+        try std.testing.expectEqual(if (f == .immediates) abi.Feature.Tier.web else .native, f.tier());
+    }
+    try std.testing.expectEqual(abi.Feature.binding_arrays, abi.Feature.fromValue(@backingInt(abi.Feature.binding_arrays)).?);
+    try std.testing.expectEqual(@as(?abi.Feature, null), abi.Feature.fromValue(abi.wgz_feature_base + 0xFFF));
+    try std.testing.expectEqual(@as(?abi.Feature, null), abi.Feature.fromValue(0));
+}
+
+test "a feature is possible when this build's implementation can ever report it, and comptime-known" {
+    const impl = @import("wgz_options").gpu_impl;
+    for (std.enums.values(abi.Feature)) |f| {
+        const want = !f.wgz() or switch (impl) {
+            .port => true,
+            .browser => f.tier() == .web,
+            .wgpu_native => false,
+        };
+        try std.testing.expectEqual(want, f.possible());
+    }
+    comptime std.debug.assert(abi.Feature.timestamp_query.possible());
+    comptime std.debug.assert(abi.Feature.binding_arrays.possible() == (impl == .port));
+}
+
+test "a FeatureSet holds any feature, webgpu.h's and wgz's" {
+    var set: abi.FeatureSet = .empty;
+    set.insert(.timestamp_query);
+    set.insert(.binding_arrays);
+    try std.testing.expect(set.contains(.binding_arrays) and set.contains(.timestamp_query) and !set.contains(.immediates));
+    try std.testing.expectEqual(@as(usize, 2), set.count());
+}
+
 test "every texel format of the front end has a WGPUTextureFormat constant" {
     inline for (comptime reflect.textureFormatNames()) |name| {
         _ = @field(c, "WGPUTextureFormat_" ++ reflect.webgpuTextureFormat(name).?);

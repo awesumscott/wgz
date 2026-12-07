@@ -126,20 +126,12 @@ pub const TextureFormat = enum(u32) {
     }
 };
 
-/// Optional device features.
-pub const Feature = enum(u32) {
-    depth_clip_control = c.WGPUFeatureName_DepthClipControl,
-    timestamp_query = c.WGPUFeatureName_TimestampQuery,
-    shader_f16 = c.WGPUFeatureName_ShaderF16,
-    bgra8_unorm_storage = c.WGPUFeatureName_BGRA8UnormStorage,
-    float32_filterable = c.WGPUFeatureName_Float32Filterable,
-    float32_blendable = c.WGPUFeatureName_Float32Blendable,
-    subgroups = c.WGPUFeatureName_Subgroups,
-    /// Enables r8unorm/r8snorm/r8uint/r8sint (and more) as storage-texture formats.
-    texture_formats_tier1 = c.WGPUFeatureName_TextureFormatsTier1,
-    texture_formats_tier2 = c.WGPUFeatureName_TextureFormatsTier2,
-    _,
-};
+/// A device feature: webgpu.h's `WGPUFeatureName`s and wgz's own, each with a tier (docs/design/native-features.md). Ask for one in
+/// `DeviceOptions` and branch on `Device.hasFeature`; `possible()` says whether this build can ever have it.
+pub const Feature = shader_abi.Feature;
+
+/// A set of features, as `Adapter.features` and `Device.features` return.
+pub const FeatureSet = shader_abi.FeatureSet;
 
 pub const TextureDimension = enum(u32) { @"1d" = c.WGPUTextureDimension_1D, @"2d" = c.WGPUTextureDimension_2D, @"3d" = c.WGPUTextureDimension_3D };
 pub const TextureViewDimension = enum(u32) {
@@ -986,26 +978,34 @@ pub const Adapter = struct {
         _ = c.wgpuAdapterGetLimits(self.handle, &l);
         return l;
     }
-    /// Whether the adapter supports `f`.
-    pub fn hasFeature(self: Adapter, f: Feature) bool {
+    /// Whether the adapter supports `f`. Comptime false, with no call, when this build cannot have `f` (`Feature.possible`).
+    pub inline fn hasFeature(self: Adapter, f: Feature) bool {
+        if (!f.possible()) return false;
         return c.wgpuAdapterHasFeature(self.handle, @backingInt(f)) != 0;
+    }
+    /// Every feature the adapter supports.
+    pub fn features(self: Adapter) FeatureSet {
+        var set: FeatureSet = .empty;
+        inline for (comptime std.enums.values(Feature)) |f| if (self.hasFeature(f)) set.insert(f);
+        return set;
     }
 
     /// Blocking device request (native only). `instance` is pumped until the request completes.
     pub fn requestDevice(self: Adapter, instance: Instance, opts: DeviceOptions) Error!Device {
         if (is_wasm) @compileError("blocking requestDevice is native-only");
         if (fault.hit(.device)) return error.NoDevice;
-        const state = try Pending(NonNull(c.WGPUDevice)).create();
-        var feats: [32]c.WGPUFeatureName = undefined;
+        var wanted: FeatureSet = .empty;
+        for (opts.required_features) |f| {
+            // One this build cannot have fails here: wgpu-native never receives a wgz feature.
+            if (!f.possible()) return error.NoDevice;
+            wanted.insert(f);
+        }
+        for (opts.optional_features) |f| if (self.hasFeature(f)) wanted.insert(f);
+        var feats: [FeatureSet.len]c.WGPUFeatureName = undefined;
         var nf: usize = 0;
-        for (opts.required_features) |f| if (nf < feats.len) {
-            feats[nf] = @backingInt(f);
-            nf += 1;
-        };
-        for (opts.optional_features) |f| if (nf < feats.len and self.hasFeature(f)) {
-            feats[nf] = @backingInt(f);
-            nf += 1;
-        };
+        var it = wanted.iterator();
+        while (it.next()) |f| : (nf += 1) feats[nf] = @backingInt(f);
+        const state = try Pending(NonNull(c.WGPUDevice)).create();
         const dd: c.WGPUDeviceDescriptor = .{
             .label = sv(opts.label),
             .requiredFeatureCount = nf,
@@ -1050,9 +1050,17 @@ pub const Device = struct {
     pub fn queue(self: Device) Queue {
         return .{ .handle = c.wgpuDeviceGetQueue(self.handle).? };
     }
-    /// Whether the device was created with `f`.
-    pub fn hasFeature(self: Device, f: Feature) bool {
+    /// Whether the device was created with `f`. Comptime false, with no call, when this build cannot have `f` (`Feature.possible`),
+    /// so a branch on it, and the shader it names, is not analysed there.
+    pub inline fn hasFeature(self: Device, f: Feature) bool {
+        if (!f.possible()) return false;
         return c.wgpuDeviceHasFeature(self.handle, @backingInt(f)) != 0;
+    }
+    /// Every feature the device was created with.
+    pub fn features(self: Device) FeatureSet {
+        var set: FeatureSet = .empty;
+        inline for (comptime std.enums.values(Feature)) |f| if (self.hasFeature(f)) set.insert(f);
+        return set;
     }
     /// Pumps GPU work and callbacks (native only). With `wait`, blocks until the queue drains. Returns true when the queue is empty.
     pub fn poll(self: Device, wait: bool) bool {

@@ -10,9 +10,9 @@ Ruled 2026-12-06: wgz may expose GPU features beyond WebGPU, per target. This is
 | web | a WebGPU optional feature (`WGPUFeatureName`), or a WGSL language feature with its API | when the browser reports it | when the device has it and its slice has landed | when wgpu-native reports the same name |
 | native | no WebGPU counterpart | never | when the device has it and its slice has landed | never |
 
-- `gpu.Feature` keeps `webgpu.h`'s values for the features that have a `WGPUFeatureName`. Everything else is numbered from `0x7A47_1000` (the range `WgzShaderReflection`'s `sType` already uses), declared in `src/port/shader_abi.zig` so the build tools, the port and `gpu.zig` share one list. wgpu.h's `WGPUNativeFeature` numbers are not used: the semantics are wgz's, and wgpu-native never receives one.
-- `Feature.tier()` is `.web` or `.native`. `Feature.possible()` is comptime: false for a native feature unless `gpu.impl == .port`.
-- A wgz-range value is answered by whatever implements `webgpu.h` in the build: the port, or the JS shim for a web-tier one (a table from the value to a test such as `navigator.gpu.wgslLanguageFeatures.has(…)`). `gpu.zig` answers false for it on wgpu-native without calling in.
+- `gpu.Feature` keeps `webgpu.h`'s values for the features that have a `WGPUFeatureName`. Everything else is numbered from `0x7A47_1000` (the range `WgzShaderReflection`'s `sType` already uses), and the whole enum is `shader_abi.Feature` (`src/port/shader_abi.zig`), so the build tools, the port and `gpu.zig` share one list. wgpu.h's `WGPUNativeFeature` numbers are not used: the semantics are wgz's, and wgpu-native never receives one.
+- `Feature.tier()` is `.web` or `.native`. `Feature.possible()` is comptime: false for a native feature unless `gpu.impl == .port`, and for every wgz-range feature on wgpu-native.
+- A wgz-range value is answered by whatever implements `webgpu.h` in the build: the port, or the JS shim for a web-tier one (a table from the value to a test such as `navigator.gpu.wgslLanguageFeatures.has(…)`). `gpu.zig` answers false for it on wgpu-native without calling in, and `requestDevice` fails on one required there.
 - A feature moves from native to web when WebGPU ships it. Its value and its API stay, so consumers do not change.
 
 ## Query and degrade
@@ -51,7 +51,36 @@ wgpu-native cannot render a native feature, so the second opinion comes from the
 - Equivalence tiles: an acid scene `native` has one tile per feature. The tile is rendered through the web-tier path, compared to a reference wgpu-native rendered on lavapipe as every acid tile is, and rendered again with the feature; the two renders must be equal at tolerance 0/0 on the same device. A feature whose output cannot be bitwise equal states its tolerance and reason.
 - The fake driver models each new Vulkan call. A call that needs a feature the device was not created with is a violation, which is what tests the kept check above.
 - spirv-val validates the emitter's output with the new capabilities; goldens cover each new construct; cases in `src/port/wgsl/cases` cover each directive and each gated construct, accepted with and rejected without.
-- Presence table: a test names, for lavapipe and for the Arc 140T, the features each must report, so a tile that skips itself because the feature is missing is a failure there, not a silent pass. Slice N1 measures the table.
+- Presence table: a test names, for lavapipe and for the Arc 140T, the features each must report, so a tile that skips itself because the feature is missing is a failure there, not a silent pass. The table is `presence` in `src/gpu_tests.zig`; a slice that lands a feature adds it to the rows of the devices below that have it.
+
+### Presence, measured
+
+Measured 2026-12-06 for N1: lavapipe (Mesa 25.0.7, LLVM 19.1.7) and the Arc 140T (driver 101.8974, Vulkan 1.4.356).
+
+The port reports `timestamp_query`, `depth32_float_stencil8`, `float32_filterable`, `float32_blendable` and `bgra8_unorm_storage` on both; that is the table today.
+
+What each device's Vulkan offers for the features still to land:
+
+| Feature | Vulkan | lavapipe | Arc |
+|---|---|---|---|
+| `immediates` | `maxPushConstantsSize` ≥ 64 | 256 | 256 |
+| `timestamp_query_inside_passes` | `timestampComputeAndGraphics` | yes | yes |
+| `indirect_first_instance` | `drawIndirectFirstInstance` | yes | yes |
+| `multi_draw_indirect` | `multiDrawIndirect`, `maxDrawIndirectCount` | yes, 2³²−1 | yes, 2³²−1 |
+| `multi_draw_indirect_count` | `drawIndirectCount` | yes | yes |
+| `binding_arrays` | `shaderSampledImageArrayNonUniformIndexing`, `descriptorBindingPartiallyBound`, `runtimeDescriptorArray` | yes | yes |
+| `texture_formats_tier1`, `tier2` | `shaderStorageImageExtendedFormats` (and the format table) | yes | yes |
+| `depth_clip_control` | `depthClamp`, `VK_EXT_depth_clip_enable` | yes | yes |
+| `clip_distances` | `shaderClipDistance` | yes | yes |
+| `dual_source_blending` | `dualSrcBlend` | yes | yes |
+| `shader_f16` | `shaderFloat16`, `storageInputOutput16`, `uniformAndStorageBuffer16BitAccess` | no: `storageInputOutput16` is false | yes |
+| `subgroups` | `subgroupSupportedStages` with fragment and compute, the operations WGSL names | size 8; fragment, compute, task, mesh; every operation through quad | size 32; every stage; every operation through quad |
+| `shader_int64` | `shaderInt64` | yes | yes |
+| `shader_int64_atomics` | `shaderBufferInt64Atomics` | yes | yes |
+| mesh shaders | `VK_EXT_mesh_shader` | yes | yes |
+| ray queries | `VK_KHR_acceleration_structure`, `VK_KHR_ray_query` | yes | yes |
+
+`shader_f16` on lavapipe is the one gap.
 - A web-tier feature also runs on wgpu-native and in `web-smoke` wherever those report it.
 
 ## Features

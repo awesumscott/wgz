@@ -7,6 +7,7 @@ const vk = @import("vk.zig");
 const object = @import("object.zig");
 const events = @import("events.zig");
 const format = @import("format.zig");
+const shader_abi = @import("shader_abi");
 const Instance = @import("instance.zig").Instance;
 const Device = @import("device.zig").Device;
 
@@ -264,32 +265,28 @@ pub fn freeInfo(gpa: Allocator, info: c.WGPUAdapterInfo) void {
 
 // ---------------------------------------------------------------- features
 
-/// The WebGPU features the port can report once their slices land.
-pub const Feature = enum(c.WGPUFeatureName) {
-    timestamp_query = c.WGPUFeatureName_TimestampQuery,
-    depth32float_stencil8 = c.WGPUFeatureName_Depth32FloatStencil8,
-    float32_filterable = c.WGPUFeatureName_Float32Filterable,
-    float32_blendable = c.WGPUFeatureName_Float32Blendable,
-    bgra8_unorm_storage = c.WGPUFeatureName_BGRA8UnormStorage,
-};
+/// A device feature: webgpu.h's and wgz's own (`shader_abi.Feature`, docs/design/native-features.md). The port reports the ones
+/// `featuresFor` lists.
+pub const Feature = shader_abi.Feature;
 
 /// A set of features.
-pub const FeatureSet = std.EnumSet(Feature);
+pub const FeatureSet = shader_abi.FeatureSet;
 
-/// The feature behind a `WGPUFeatureName`, or null for one the port never reports.
+/// The feature behind a `WGPUFeatureName` or a wgz feature value, or null for a value that names none.
 pub fn featureFromName(n: c.WGPUFeatureName) ?Feature {
-    return std.enums.fromInt(Feature, n);
+    return Feature.fromValue(n);
 }
 
 /// What `d` reports: a feature when the Vulkan device supports it and the slice that implements it has landed: `timestamp_query`
 /// (c5: the device writes timestamps from graphics and compute, its queue family has valid bits, and `timestampPeriod` is above 0),
 /// `depth32float_stencil8` (c3), and from c4 `float32_filterable`, `float32_blendable` and `bgra8_unorm_storage` (each from the Vulkan
 /// format capabilities of the formats it names, `format.zig`). `texture_formats_tier1` and `tier2` are never reported
-/// (wgpu-native reports neither on Vulkan), and neither are the features the front end lacks.
+/// (wgpu-native reports neither on Vulkan), and neither are the features the front end lacks. wgz's own features join as their
+/// slices land (native-features.md, "Slices").
 pub fn featuresFor(d: *const Description) FeatureSet {
     var set: FeatureSet = .empty;
     if (d.limits.timestampComputeAndGraphics != 0 and d.timestamp_valid_bits != 0 and d.limits.timestampPeriod > 0) set.insert(.timestamp_query);
-    if (format.depth32Stencil8Supported(&d.format_props)) set.insert(.depth32float_stencil8);
+    if (format.depth32Stencil8Supported(&d.format_props)) set.insert(.depth32_float_stencil8);
     if (format.float32FilterableSupported(&d.format_props)) set.insert(.float32_filterable);
     if (format.float32BlendableSupported(&d.format_props)) set.insert(.float32_blendable);
     if (format.bgra8StorageSupported(&d.format_props)) set.insert(.bgra8_unorm_storage);
@@ -656,7 +653,7 @@ test "info frees what it allocated when a later allocation fails" {
 
 test "depth32float-stencil8 is reported when D32_SFLOAT_S8_UINT is a sampled depth-stencil attachment, and unknown feature names map to none" {
     var d = testDesc("a", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
-    try testing.expect(featuresFor(&d).contains(.depth32float_stencil8));
+    try testing.expect(featuresFor(&d).contains(.depth32_float_stencil8));
     const all = d.format_props.get(vc.VK_FORMAT_D32_SFLOAT_S8_UINT);
     const lacks = [_]vc.VkFormatFeatureFlags{
         all & ~@as(vc.VkFormatFeatureFlags, vc.VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT),
@@ -666,10 +663,10 @@ test "depth32float-stencil8 is reported when D32_SFLOAT_S8_UINT is a sampled dep
     };
     for (lacks) |features| {
         d.format_props.set(vc.VK_FORMAT_D32_SFLOAT_S8_UINT, features);
-        try testing.expect(!featuresFor(&d).contains(.depth32float_stencil8));
+        try testing.expect(!featuresFor(&d).contains(.depth32_float_stencil8));
     }
     try testing.expect(featureFromName(c.WGPUFeatureName_TimestampQuery) == Feature.timestamp_query);
-    try testing.expect(featureFromName(c.WGPUFeatureName_TextureFormatsTier1) == null);
+    try testing.expect(featureFromName(shader_abi.wgz_feature_base + 4) == Feature.binding_arrays);
     try testing.expect(featureFromName(0xdead) == null);
 }
 

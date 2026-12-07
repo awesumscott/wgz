@@ -39,6 +39,21 @@ export fn wgz_smoke_device(handle: ?*anyopaque) u32 {
     return 1;
 }
 
+/// A branch on a native feature is not analysed in a web build: `hasFeature` is comptime false there, so the shader variant the
+/// branch names need not exist (a web build's `ShaderCode` has no `spirv`; never called).
+export fn wgz_smoke_native_branch(handle: ?*anyopaque) u32 {
+    const dev: gpu.Device = .{ .handle = @ptrCast(handle.?) };
+    if (dev.hasFeature(.binding_arrays)) {
+        const variant: gpu.ShaderCode = .{ .spirv = native_variants.binding_array_tiles };
+        const module = dev.createShaderModule(.{ .code = variant }) catch return 0;
+        module.deinit();
+    }
+    return @intFromBool(dev.features().count() < gpu.FeatureSet.len);
+}
+
+/// A shader set with no native variant, as a web build's is.
+const native_variants = struct {};
+
 /// Compiles the cross-thread queue on the single-threaded wasm path (regression guard: it once failed to build there; never called).
 export fn wgz_smoke_queue() u32 {
     const sync = @import("wgz").sync;

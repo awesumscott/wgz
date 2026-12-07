@@ -974,7 +974,7 @@ test "texture descriptors: the WebGPU usage, format and dimension rules" {
     try t.expect(descriptorProblem(&buf, bgra, 0, capsOf(&limits, &props, adapter_mod.FeatureSet.initOne(.bgra8_unorm_storage))) == null);
     var d32s8 = base;
     d32s8.format = c.WGPUTextureFormat_Depth32FloatStencil8;
-    try t.expect(descriptorProblem(&buf, d32s8, 0, capsOf(&limits, &props, adapter_mod.FeatureSet.initOne(.depth32float_stencil8))) == null);
+    try t.expect(descriptorProblem(&buf, d32s8, 0, capsOf(&limits, &props, adapter_mod.FeatureSet.initOne(.depth32_float_stencil8))) == null);
 }
 
 test "a device that cannot do what the usage asks for says so" {

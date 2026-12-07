@@ -2,6 +2,9 @@
 //! "Reflection and ABI"). It is a module of its own (`shader_abi`) because a file may belong to only one module of a compilation and
 //! several modules need it. It holds the shader format, `ShaderCode`, and the reflection structs that travel with SPIR-V in a
 //! `spirv` build: extern structs the build tool writes as constants and the port reads from the chain of a shader module descriptor.
+//! It also holds `Feature`, the one list of device features that wgz, the port and the build tools share
+//! (docs/design/native-features.md).
+const std = @import("std");
 const options = @import("wgz_options");
 
 /// The webgpu.h types the reflection structs are made of.
@@ -34,6 +37,91 @@ pub const ShaderCode = switch (format) {
         reflection: *const WgzShaderReflection,
     },
 };
+
+/// The first value of wgz's own features: the range `WgzShaderReflection`'s `sType` is in, outside every webgpu.h value.
+pub const wgz_feature_base: u32 = 0x7A47_1000;
+
+/// A device feature: every `WGPUFeatureName` of webgpu.h with its value, then wgz's own features from `wgz_feature_base`, which
+/// no WebGPU feature name covers (docs/design/native-features.md, "Tiers"). A value only ever grows: a native feature that WebGPU
+/// ships moves to the web tier and keeps its value.
+pub const Feature = enum(u32) {
+    core_features_and_limits = c.WGPUFeatureName_CoreFeaturesAndLimits,
+    depth_clip_control = c.WGPUFeatureName_DepthClipControl,
+    depth32_float_stencil8 = c.WGPUFeatureName_Depth32FloatStencil8,
+    texture_compression_bc = c.WGPUFeatureName_TextureCompressionBC,
+    texture_compression_bc_sliced_3d = c.WGPUFeatureName_TextureCompressionBCSliced3D,
+    texture_compression_etc2 = c.WGPUFeatureName_TextureCompressionETC2,
+    texture_compression_astc = c.WGPUFeatureName_TextureCompressionASTC,
+    texture_compression_astc_sliced_3d = c.WGPUFeatureName_TextureCompressionASTCSliced3D,
+    timestamp_query = c.WGPUFeatureName_TimestampQuery,
+    indirect_first_instance = c.WGPUFeatureName_IndirectFirstInstance,
+    shader_f16 = c.WGPUFeatureName_ShaderF16,
+    rg11b10_ufloat_renderable = c.WGPUFeatureName_RG11B10UfloatRenderable,
+    bgra8_unorm_storage = c.WGPUFeatureName_BGRA8UnormStorage,
+    float32_filterable = c.WGPUFeatureName_Float32Filterable,
+    float32_blendable = c.WGPUFeatureName_Float32Blendable,
+    clip_distances = c.WGPUFeatureName_ClipDistances,
+    dual_source_blending = c.WGPUFeatureName_DualSourceBlending,
+    subgroups = c.WGPUFeatureName_Subgroups,
+    /// Enables r8unorm/r8snorm/r8uint/r8sint (and more) as storage-texture formats.
+    texture_formats_tier1 = c.WGPUFeatureName_TextureFormatsTier1,
+    texture_formats_tier2 = c.WGPUFeatureName_TextureFormatsTier2,
+    primitive_index = c.WGPUFeatureName_PrimitiveIndex,
+    texture_component_swizzle = c.WGPUFeatureName_TextureComponentSwizzle,
+
+    /// `var<immediate>` and `setImmediates`, 64 bytes (WGSL language feature `immediate_address_space`). Web tier.
+    immediates = wgz_feature_base,
+    /// Timestamps written inside render and compute passes. Native tier.
+    timestamp_query_inside_passes = wgz_feature_base + 1,
+    /// Many indirect draws in one call. Native tier.
+    multi_draw_indirect = wgz_feature_base + 2,
+    /// Indirect draws whose count is read from a buffer. Native tier.
+    multi_draw_indirect_count = wgz_feature_base + 3,
+    /// `binding_array` of sampled textures and samplers, indexed by a non-uniform value. Native tier.
+    binding_arrays = wgz_feature_base + 4,
+    /// `i64` and `u64` in shaders. Native tier.
+    shader_int64 = wgz_feature_base + 5,
+    /// 64-bit atomics on storage buffers. Native tier.
+    shader_int64_atomics = wgz_feature_base + 6,
+
+    /// Where a feature can exist (docs/design/native-features.md, "Tiers").
+    pub const Tier = enum {
+        /// A WebGPU feature: a browser, wgpu-native or the port may report it.
+        web,
+        /// No WebGPU counterpart: only the port reports it.
+        native,
+    };
+
+    /// The feature whose value is `v`, or null for a value no feature has.
+    pub fn fromValue(v: u32) ?Feature {
+        return std.enums.fromInt(Feature, v);
+    }
+
+    /// Whether the feature is one of wgz's own (numbered from `wgz_feature_base`), which wgpu-native never receives.
+    pub inline fn wgz(f: Feature) bool {
+        return @backingInt(f) >= wgz_feature_base;
+    }
+
+    /// The feature's tier: `.web` for webgpu.h's features and `immediates`, `.native` for the rest of wgz's.
+    pub inline fn tier(f: Feature) Tier {
+        return if (!f.wgz() or f == .immediates) .web else .native;
+    }
+
+    /// Whether this build's webgpu.h implementation (`wgz_options.gpu_impl`) can ever report the feature: everything on the port,
+    /// the web tier in the browser, webgpu.h's own features on wgpu-native. Inline, so it is comptime-known for a comptime-known
+    /// feature, and a branch it guards is not analysed in a build that cannot have the feature.
+    pub inline fn possible(f: Feature) bool {
+        if (!f.wgz()) return true;
+        return switch (options.gpu_impl) {
+            .port => true,
+            .browser => f.tier() == .web,
+            .wgpu_native => false,
+        };
+    }
+};
+
+/// A set of features (for diagnostics, and a shader module's requirements).
+pub const FeatureSet = std.EnumSet(Feature);
 
 /// The `sType` of `WgzShaderReflection`, private to wgz and outside every webgpu.h range. wgpu-native skips a chained struct it does
 /// not know, so it ignores the reflection.
