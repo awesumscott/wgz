@@ -87,3 +87,7 @@ Keyboard and text input, both backends (`wgz.input` types, `InputEvent.key`/`.te
 - Mapped ranges are staged copies in wasm memory (copied back on `unmap` for write maps).
 
 Consumers: A2's map renderer (mapper, a2map), which vendors a copy under `native/wgz`, and guitar-tutor. Work is tracked in `.tracker/` (`trk`), projected to `docs/TODO.md`.
+
+## License
+
+GPL-3.0-only. See `LICENSE`.
