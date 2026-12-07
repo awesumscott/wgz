@@ -539,7 +539,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M978VH5` D3D12 B1: bindings, adapters, device, queue
+- [s] `01M978VH5` D3D12 B1: bindings, adapters, device, queue
 
   <details><summary>translate-c of Zig's bundled mingw d3d12.h, dxgi1_6.h,…</summary>
 
@@ -548,6 +548,8 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
   Accepts: driver and fault suites on the fake; requestAdapter(.d3d12) and a device on WARP and the Arc; force_fallback_adapter gives WARP; measured capabilities of both recorded in the doc; the struct layout test passes on Windows.
 
   Design: docs/design/d3d12-backend.md.
+
+  Landed 742e529. Built behind an internal switch (PortImports.d3d12_c, port-unit/coverage/port-unit-windows only) until X4's -Dgpu-backends. Arc 140T: FL 12_2, SM>=6.7, binding tier 3; WARP: FL 12_1, SM>=6.7. Follow-up: GetDeviceRemovedReason in loss messages needs a hal hook; debug-layer bytecode check question moved to B6.
 
   </details>
 

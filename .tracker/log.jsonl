@@ -647,3 +647,6 @@
 {"op":"setState","id":"01M978VH2ZHTBREM4MPZA9J4PT","state":"leased","holder":"laneB","ts":1796645880353}
 {"op":"setState","id":"01M978VH2ZHTBREM4MPZA9J4PT","state":"submitted","ts":1796645880385}
 {"op":"appendBody","id":"01M978VH2ZHTBREM4MPZA9J4PT","text":"Landed 78c4655. 31 of 39 golden cases emit and validate; the 8 resource cases (and num_workgroups, vertex/instance base) are X3's scope per the design. 140 accept-case/corpus modules validate under DXC, 0 invalid; 10 of wgz's 21 shaders (the rest use resources). workgroup_init.zig (zeroWorkgroup) in the IR layer; G5 decides when the SPIR-V path runs it. dxil-val is in the coverage step.","ts":1796645880405}
+{"op":"setState","id":"01M978VH5EA8991CWNG1FBC2PK","state":"leased","holder":"laneA","ts":1796646194656}
+{"op":"setState","id":"01M978VH5EA8991CWNG1FBC2PK","state":"submitted","ts":1796646194722}
+{"op":"appendBody","id":"01M978VH5EA8991CWNG1FBC2PK","text":"Landed 742e529. Built behind an internal switch (PortImports.d3d12_c, port-unit/coverage/port-unit-windows only) until X4's -Dgpu-backends. Arc 140T: FL 12_2, SM>=6.7, binding tier 3; WARP: FL 12_1, SM>=6.7. Follow-up: GetDeviceRemovedReason in loss messages needs a hal hook; debug-layer bytecode check question moved to B6.","ts":1796646194776}
