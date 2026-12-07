@@ -11,7 +11,7 @@ comptime {
     std.debug.assert(@TypeOf(shaders.hello) == wgz.gpu.ShaderCode);
 }
 
-// `wgz_input` named by its own path is the module wgz imports, not a second copy of the files.
+// The `wgz_input` the wgz dependency publishes is the module wgz imports, not a second copy of the files.
 comptime {
     std.debug.assert(wgz.input.Key == wgz_input.Key);
     std.debug.assert(wgz.sync.Waker == wgz_input.sync.Waker);

@@ -15,13 +15,20 @@
 //! Option `-Dshader-format=auto|wgsl|spirv` (default auto) picks what a shader module is made from (see `ShaderFormat`). Consumers
 //! build their shaders with `shaderModule`, which reads the format back from the `wgz` module they link.
 //!
+//! Option `-Dinput_only=true` (default false) publishes only the `wgz_input` module and configures nothing else, so a dependent that
+//! wants wgz's input without the GPU (fetched by URL, where the `src/input` package is not reachable by path) fetches none of wgz's
+//! dependencies; they are all lazy for that reason. A program takes `wgz_input` from the one wgz dependency it also takes `wgz` from.
+//!
 //! Option `-Dandroid-ndk=<NDK root>` (default: the pinned r27c under `C:\tools`) names the NDK for Android
 //! targets. It is a build option rather than an environment read so the configure cache keys on it;
 //! dependents forward it to every package that declares it.
 const std = @import("std");
-const Translator = @import("translate_c").Translator;
 
 pub fn build(b: *std.Build) !void {
+    // The module wgz imports, published so a dependent of wgz can take it as `wgz_dep.module("wgz_input")`.
+    b.modules.put(b.allocator, b.graph.dupeString("wgz_input"), inputModule(b)) catch @panic("OOM");
+    if (b.option(bool, "input_only", "Publish only the wgz_input module and fetch none of wgz's dependencies") orelse false) return;
+
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
@@ -31,8 +38,6 @@ pub fn build(b: *std.Build) !void {
     const shader_choice = shaderFormatOption(b);
     const m = try createWgz(b, target, optimize, ndk, impl, validation, shader_choice);
     b.modules.put(b.allocator, b.graph.dupeString("wgz"), m) catch @panic("OOM");
-    // The module wgz imports, republished so a dependent of wgz can take it as `wgz_dep.module("wgz_input")`.
-    b.modules.put(b.allocator, b.graph.dupeString("wgz_input"), inputModule(b)) catch @panic("OOM");
     const abi = m.import_table.get("shader_abi").?;
     shader_configs.put(b.allocator, b, .{ .format = resolveShaderFormat(shader_choice, impl, target.result.cpu.arch == .wasm32), .abi = abi, .debug_names = optimize == .debug or optimize == .safe }) catch @panic("OOM");
 
@@ -43,7 +48,7 @@ pub fn build(b: *std.Build) !void {
     const test_step = b.step("test", "Run unit and headless GPU tests on the build target");
     test_step.dependOn(&run_tests.step);
     test_step.dependOn(&b.addRunArtifact(inputTests(b, target, optimize)).step);
-    addInputConsumerTest(b, test_step, optimize);
+    addInputConsumerTests(b, test_step, optimize);
     const check_enums = try addTools(b, test_step);
     addShaderStepTests(b, test_step, optimize, impl, shader_choice);
     // The whole suite with every shader as our SPIR-V, on wgpu-native (docs/design/spirv-emitter.md, "Execution testing"): the build
@@ -201,17 +206,29 @@ fn inputTests(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lan
     }) });
 }
 
-/// The fixture package `tests/input_consumer`, which names only `src/input` in its manifest: a nested `zig build test` runs its test
-/// natively and compiles it for x86_64-windows-gnu, so `wgz_input` stays takeable without wgz. Like the shader consumer's build, it
-/// reads files the cache cannot see, so it always runs.
-fn addInputConsumerTest(b: *std.Build, test_step: *std.Build.Step, optimize: std.lang.Optimize) void {
-    const nested = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "test" });
-    nested.addArg("--cache-dir");
-    nested.addDirectoryArg(std.Build.LazyPath.cache_root.path(b, "input_consumer"));
-    nested.addArg(b.fmt("-Doptimize={t}", .{optimize}));
-    nested.setCwd(b.path("tests/input_consumer"));
-    nested.has_side_effects = true;
-    test_step.dependOn(&nested.step);
+/// The fixture packages that take `wgz_input` without wgz, each built by a nested `zig build test` that, like the shader consumer's,
+/// reads files the cache cannot see and so always runs:
+/// - `tests/input_consumer` names only `src/input` in its manifest; its test runs natively and compiles for x86_64-windows-gnu.
+/// - `tests/input_url_consumer` names the wgz root (by path, the offline stand-in for a URL) and takes `wgz_input` with
+///   `-Dinput_only`. Nothing may be fetched: its package directory is a path under a file, so unpacking any package (a GPU
+///   dependency, `translate_c`) fails the build, and its global cache is one of its own, since Zig unpacks a lazy package whose
+///   tarball the global cache already holds whether or not the build asks for it.
+fn addInputConsumerTests(b: *std.Build, test_step: *std.Build.Step, optimize: std.lang.Optimize) void {
+    for ([_][]const u8{ "input_consumer", "input_url_consumer" }) |name| {
+        const nested = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "test" });
+        nested.addArg("--cache-dir");
+        nested.addDirectoryArg(std.Build.LazyPath.cache_root.path(b, name));
+        nested.addArg(b.fmt("-Doptimize={t}", .{optimize}));
+        if (std.mem.eql(u8, name, "input_url_consumer")) {
+            // Both relative to the fixture, the nested build's cwd. The global cache is under its gitignored `.zig-cache`: this
+            // build's own cache has no configure-time path, and an environment variable takes no LazyPath.
+            nested.addArgs(&.{ "--pkg-dir", "build.zig/no-fetch" });
+            nested.setEnvironmentVariable("ZIG_GLOBAL_CACHE_DIR", ".zig-cache/global");
+        }
+        nested.setCwd(b.path(b.fmt("tests/{s}", .{name})));
+        nested.has_side_effects = true;
+        test_step.dependOn(&nested.step);
+    }
 }
 
 /// `src/port/test_runner.zig` as a test runner.
@@ -437,7 +454,9 @@ fn spirvTools(b: *std.Build) !SpirvTools {
     for ([_]std.Build.LazyPath{ tools.path(""), tools.path("include"), gen.getDirectory(), headers.path("include") }) |p| mod.addIncludePath(p);
     const lib = b.addLibrary(.{ .name = "spirv_tools", .linkage = .static, .root_module = mod });
 
-    const tc: Translator = .init(b.dependency("translate_c", .{}), .{
+    // Lazy, so an `input_only` build never fetches it; null (and marked needed) until the build system has.
+    const translate_c = b.lazyImport(@This(), "translate_c") orelse return error.LazyDependencyNeeded;
+    const tc: translate_c.Translator = .init(b.dependency("translate_c", .{}), .{
         .c_source_file = tools.path("include/spirv-tools/libspirv.h"),
         .target = b.graph.host,
         .optimize = .debug,
@@ -460,14 +479,16 @@ fn spirvToolsGenerator(b: *std.Build, python: std.Build.LazyPath, tools: *std.Bu
 
 /// webgpu.h plus wgpu.h translated from the source header packages (a native target), for the port.
 fn translateWebgpu(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, ndk: []const u8) !*std.Build.Module {
-    const tc = webgpuTranslator(b, target, optimize, ndk);
+    // Lazy, so an `input_only` build never fetches it; null (and marked needed) until the build system has.
+    const translate_c = b.lazyImport(@This(), "translate_c") orelse return error.LazyDependencyNeeded;
+    const tc = webgpuTranslator(translate_c, b, target, optimize, ndk);
     tc.addIncludePath(try sourceHeaders(b));
     tc.defineCMacro("WGZ_NATIVE", "1");
     return tc.mod;
 }
 
 /// The translation of `src/c/wgz_c.h`; the caller adds the include path of whichever header packages it uses.
-fn webgpuTranslator(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, ndk: []const u8) Translator {
+fn webgpuTranslator(comptime translate_c: type, b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, ndk: []const u8) translate_c.Translator {
     const t = target.result;
     const is_wasm = t.cpu.arch == .wasm32;
     // Android has no bundled libc: translate-c reads the same NDK libc file the final link uses.
@@ -486,7 +507,9 @@ fn webgpuTranslator(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
 /// `vulkan_core.h` of the pinned Vulkan-Headers without prototypes (the loader is opened at runtime).
 fn translateVulkan(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) !*std.Build.Module {
     const headers = try b.dependencyLazy("vulkan_headers", .{});
-    const tc: Translator = .init(b.dependency("translate_c", .{}), .{
+    // Lazy, so an `input_only` build never fetches it; null (and marked needed) until the build system has.
+    const translate_c = b.lazyImport(@This(), "translate_c") orelse return error.LazyDependencyNeeded;
+    const tc: translate_c.Translator = .init(b.dependency("translate_c", .{}), .{
         .c_source_file = b.path("src/c/vk_c.h"),
         .target = target,
         .optimize = optimize,
@@ -699,7 +722,9 @@ pub fn createWgz(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.
     // A port build downloads no wgpu-native package (and so needs none for its target): its headers are source packages.
     const dep = if (is_port) null else try b.dependencyLazy(wgpuNativeDepName(t), .{});
 
-    const tc = webgpuTranslator(b, target, optimize, ndk);
+    // Lazy, so an `input_only` build never fetches it; null (and marked needed) until the build system has.
+    const translate_c = b.lazyImport(@This(), "translate_c") orelse return error.LazyDependencyNeeded;
+    const tc = webgpuTranslator(translate_c, b, target, optimize, ndk);
     if (dep) |d| tc.addIncludePath(d.path("include")) else tc.addIncludePath(try sourceHeaders(b));
     if (is_wasm) tc.addSystemIncludePath(b.path("src/c/wasm_include")) else tc.defineCMacro("WGZ_NATIVE", "1");
 
@@ -1226,7 +1251,9 @@ fn hostTool(b: *std.Build, file: []const u8, imports: []const std.Build.Module.I
 fn addTools(b: *std.Build, test_step: *std.Build.Step) !*std.Build.Step {
     // webgpu.h alone (no WGZ_NATIVE, so no wgpu.h), exactly what the wasm build sees; enum values are target independent.
     const dep = try b.dependencyLazy("wgpu_linux_x86_64", .{});
-    const tc: Translator = .init(b.dependency("translate_c", .{}), .{
+    // Lazy, so an `input_only` build never fetches it; null (and marked needed) until the build system has.
+    const translate_c = b.lazyImport(@This(), "translate_c") orelse return error.LazyDependencyNeeded;
+    const tc: translate_c.Translator = .init(b.dependency("translate_c", .{}), .{
         .c_source_file = b.path("src/c/wgz_c.h"),
         .target = b.graph.host,
         .optimize = .Debug,
