@@ -64,6 +64,12 @@ pub const Category = enum(alloc.Category) {
             .target => dc.D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES,
         };
     }
+
+    /// What a heap of the category is aligned on: a multisampled texture's 4 MiB for render and depth textures, which are the only
+    /// multisampled ones, else 64 KiB.
+    pub fn alignment(self: Category) u64 {
+        return if (self == .target) dc.D3D12_DEFAULT_MSAA_RESOURCE_PLACEMENT_ALIGNMENT else placement;
+    }
 };
 
 /// Where a placed resource and a heap are aligned.

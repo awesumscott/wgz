@@ -113,13 +113,24 @@ pub fn partsOf(usages: TextureUsages) TextureUsages {
     return .empty;
 }
 
+/// Subresources of a texture, in no backend's terms: `mips` levels from `mip`, `layers` array layers from `layer` (a 3D texture's
+/// one), every aspect.
+pub const Range = struct {
+    mip: u32,
+    mips: u32 = 1,
+    layer: u32,
+    layers: u32,
+};
+
 /// A scope's use of a texture that may need synchronisation: what the texture held before it, the scope's usages, the backend
-/// state the scope puts it in, and the scope's parts (`partsOf`).
+/// state the scope puts it in, and the scope's parts (`partsOf`) with the subresources its reads are on when the scope named them
+/// (`reads_on`: a backend that keeps a state per subresource, D3D12, puts those in the reads' states and the rest in the write's).
 pub const TextureChange = struct {
     before: TextureState,
     after: TextureUsages,
     native: u32,
     parts: TextureUsages,
+    reads_on: ?Range = null,
 };
 
 /// What happened to a texture so far, as far as synchronisation cares. Textures are tracked whole: the backend state of the last
@@ -139,6 +150,8 @@ pub const TextureState = struct {
     reads: TextureUsages = .empty,
     /// The parts of the last scope (`partsOf`).
     parts: TextureUsages = .empty,
+    /// The subresources the reads of the last scope's parts were on, when it named them.
+    reads_on: ?Range = null,
 
     /// The state of a swapchain texture just acquired: used, by the presentation engine, in state 0.
     pub const acquired_from_present: TextureState = .{ .used = true, .acquired = true };
@@ -147,6 +160,12 @@ pub const TextureState = struct {
     /// them may need synchronisation: a write, a move to another state (a first use included), or a read not held since. The
     /// usages of one scope are judged against the state before it, so they do not wait for each other.
     pub fn useScope(self: *TextureState, usages: TextureUsages, native: u32) ?TextureChange {
+        return self.useScopeOn(usages, native, null);
+    }
+
+    /// `useScope`, for a scope whose reads, when it has parts, are on the subresources `reads` (a copy within one texture: its
+    /// source); its writes and the rest of the texture are in `native`.
+    pub fn useScopeOn(self: *TextureState, usages: TextureUsages, native: u32, reads: ?Range) ?TextureChange {
         if (usages.count() == 0) return null;
         const before = self.*;
         var any = false;
@@ -156,7 +175,8 @@ pub const TextureState = struct {
             self.useOne(u, native);
         }
         self.parts = partsOf(usages);
-        return if (any) .{ .before = before, .after = usages, .native = native, .parts = self.parts } else null;
+        self.reads_on = if (self.parts.count() != 0) reads else null;
+        return if (any) .{ .before = before, .after = usages, .native = native, .parts = self.parts, .reads_on = self.reads_on } else null;
     }
 
     /// Records one use in `native`: a write starts over, a read that moves the texture to another state starts the reads over and
@@ -330,4 +350,18 @@ test "a mixed scope reports its parts, and the next change carries them as its b
     try t.expect(next.before.parts.eql(mixed.parts));
     try t.expect(next.parts.count() == 0);
     try t.expect(s.parts.count() == 0);
+}
+
+test "a mixed scope keeps the subresources its reads are on, and the next change carries them; a scope without parts has none" {
+    var s: TextureState = .{};
+    const src: Range = .{ .mip = 1, .layer = 2, .layers = 3 };
+    const copy = s.useScopeOn(TextureUsages.initMany(&.{ .copy_src, .copy_dst }), 1, src).?;
+    try t.expectEqual(src, copy.reads_on.?);
+    try t.expectEqual(@as(?Range, null), copy.before.reads_on);
+    const next = s.useScopeOn(TextureUsages.initOne(.copy_src), 2, null).?;
+    try t.expectEqual(src, next.before.reads_on.?);
+    try t.expectEqual(@as(?Range, null), next.reads_on);
+    // A range given with no parts names nothing apart.
+    try t.expectEqual(@as(?Range, null), s.useScopeOn(TextureUsages.initOne(.copy_dst), 3, src).?.reads_on);
+    try t.expectEqual(@as(u32, 1), (Range{ .mip = 0, .layer = 0, .layers = 1 }).mips);
 }

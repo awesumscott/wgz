@@ -40,13 +40,6 @@ pub const surface_formats = [_]Format{
     .{ .wgpu = c.WGPUTextureFormat_RGB10A2Unorm, .buffer = dc.DXGI_FORMAT_R10G10B10A2_UNORM, .view = dc.DXGI_FORMAT_R10G10B10A2_UNORM },
 };
 
-/// The device's formats before textures land (B4): the surface formats, as render targets that blend.
-pub fn formats() format.Formats {
-    var out: format.Formats = .none;
-    for (surface_formats) |f| out.set(f.wgpu, .{ .native = f.view, .caps = .initMany(&.{ .color_attachment, .blend }) });
-    return out;
-}
-
 /// A present mode, as the swapchain's native value: how many buffers it has and how it presents.
 pub const Mode = enum(u32) {
     /// `Present(1, 0)`: waits for the vertical blank.
@@ -79,7 +72,7 @@ pub const Caps = struct {
     }
 };
 
-/// What an HWND surface offers a D3D12 adapter: the flip-model formats, fifo and mailbox (and immediate where DXGI can tear), an
+/// opaque window, and render-target textures (a back buffer is not offered for copies or sampling yet).
 /// opaque window, and render-target textures (copies and sampling arrive with B4 and B5).
 pub fn capsOf(tearing: bool) surface.Caps {
     var out: surface.Caps = .{ .hal = .{ .d3d12 = .{} }, .usages = c.WGPUTextureUsage_RenderAttachment };
@@ -198,7 +191,7 @@ pub fn createSwapchain(dev: *Device, s: *Surface, p: surface.Params, slots_out: 
 
     var sc: Swapchain = .{ .surface = s, .count = count, .mode = mode, .images = undefined, .views = undefined };
     var made: u32 = 0;
-    errdefer for (sc.views[0..made]) |v| dev.rtvs.free(v);
+    errdefer for (sc.views[0..made]) |v| dev.rtvs.free(v.slot);
     errdefer releaseBuffers(s);
     for (0..count) |i| {
         var raw: ?*anyopaque = null;
@@ -208,7 +201,7 @@ pub fn createSwapchain(dev: *Device, s: *Surface, p: surface.Params, slots_out: 
     for (0..count) |i| {
         sc.views[i] = try dev.rtvs.make(dev.device, s.buffers[i].?, d3d_texture.viewFormat(p.resolved), 0);
         made += 1;
-        sc.images[i] = .{ .resource = s.buffers[i].?, .rtv = sc.views[i].handle };
+        sc.images[i] = .{ .resource = s.buffers[i].?, .view_format = d3d_texture.viewFormat(p.resolved) };
     }
     s.users += 1;
     slots_out.* = slots;
@@ -263,7 +256,7 @@ fn releaseChain(dev: *Device, s: *Surface) void {
 
 /// Ends a configuration, with its views; the last one releases the window's swapchain. The queue is idle.
 pub fn destroySwapchain(dev: *Device, sc: Swapchain, _: []const surface.Slot) void {
-    for (sc.views[0..sc.count]) |v| dev.rtvs.free(v);
+    for (sc.views[0..sc.count]) |v| dev.rtvs.free(v.slot);
     const s = sc.surface;
     s.users -= 1;
     if (s.users == 0) releaseChain(dev, s);

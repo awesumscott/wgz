@@ -73,7 +73,7 @@ pub fn textureState(u: state.TextureUsage) States {
 }
 
 /// The state a scope that uses a texture as `usages` puts it in: its write's, else the union of its reads'. A scope with a write and
-/// other usages (its `parts`) has them on other subresources, which take their own states with the subresource ranges (B4, B7).
+/// other usages (its `parts`) has them on other subresources: those of its reads (`TextureChange.reads_on`) take the reads' states (`textureBarriers`).
 pub fn scopeState(usages: state.TextureUsages) States {
     var reads: States = 0;
     var it = usages.iterator();
@@ -101,6 +101,64 @@ pub fn textureBarrier(change: ?state.TextureChange) ?Barrier {
     if (before != ch.native) return .{ .transition = .{ .before = before, .after = ch.native } };
     if (ch.native == unordered_access and ch.before.write != null) return .uav;
     return null;
+}
+
+/// How a texture's subresources are numbered: `mip + layer * mips + plane * mips * layers`, a 3D texture having one layer.
+pub const Shape = struct {
+    mips: u32 = 1,
+    layers: u32 = 1,
+    planes: u32 = 1,
+
+    /// How many subresources there are.
+    pub fn count(self: Shape) u32 {
+        return self.mips * self.layers * self.planes;
+    }
+
+    /// The index of a subresource.
+    pub fn index(self: Shape, mip: u32, layer: u32, plane: u32) u32 {
+        return mip + layer * self.mips + plane * self.mips * self.layers;
+    }
+
+    /// Whether subresource `sub` is in `r` (every plane of its mips and layers).
+    pub fn contains(self: Shape, r: state.Range, sub: u32) bool {
+        const mip = sub % self.mips;
+        const layer = (sub / self.mips) % self.layers;
+        return mip >= r.mip and mip < r.mip + r.mips and layer >= r.layer and layer < r.layer + r.layers;
+    }
+};
+
+/// Every subresource, for a barrier on a whole texture.
+pub const all_subresources: u32 = dc.D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+
+/// The union of the states of the reads among `parts`.
+fn readState(parts: state.TextureUsages) States {
+    var out: States = 0;
+    var it = parts.iterator();
+    while (it.next()) |u| if (!u.writes()) {
+        out |= textureState(u);
+    };
+    return out;
+}
+
+/// Gives `out.add(sub, barrier)` each barrier a texture change needs (`sub` is a subresource or `all_subresources`). A change with
+/// no subresources apart is `textureBarrier`'s, on every subresource. When the scope before it, or the scope itself, had its reads
+/// on subresources of their own (`TextureChange.reads_on`), each subresource goes from the state it was left in (the reads' union
+/// there, the scope's state elsewhere) to the one the scope wants, one transition per subresource that changes.
+pub fn textureBarriers(change: ?state.TextureChange, shape: Shape, out: anytype) void {
+    const ch = change orelse return;
+    const before_on = if (ch.before.parts.count() != 0) ch.before.reads_on else null;
+    if (before_on == null and ch.reads_on == null) {
+        if (textureBarrier(ch)) |b| out.add(all_subresources, b);
+        return;
+    }
+    const before_read = readState(ch.before.parts);
+    const after_read = readState(ch.parts);
+    var sub: u32 = 0;
+    while (sub < shape.count()) : (sub += 1) {
+        const from: States = if (before_on) |r| (if (shape.contains(r, sub)) before_read else ch.before.native) else ch.before.native;
+        const to: States = if (ch.reads_on) |r| (if (shape.contains(r, sub)) after_read else ch.native) else ch.native;
+        if (from != to) out.add(sub, .{ .transition = .{ .before = from, .after = to } });
+    }
 }
 
 /// A buffer's state in the command list being recorded after a use, and the barrier the use needs first.
@@ -194,4 +252,70 @@ test "a buffer read joins the read states it holds, and moves it from a write st
     const from_common = bufferStep(common, .index);
     try t.expectEqual(index_buffer, from_common.after);
     try t.expectEqual(common, from_common.barrier.?.transition.before);
+}
+
+/// The barriers `textureBarriers` gave, for the tests.
+const Collected = struct {
+    subs: [32]u32 = undefined,
+    barriers: [32]Barrier = undefined,
+    n: usize = 0,
+
+    fn add(self: *Collected, sub: u32, b: Barrier) void {
+        self.subs[self.n] = sub;
+        self.barriers[self.n] = b;
+        self.n += 1;
+    }
+};
+
+test "subresources are numbered mip first, then layer, then plane, and a range holds every plane of its mips and layers" {
+    const shape: Shape = .{ .mips = 3, .layers = 4, .planes = 2 };
+    try t.expectEqual(@as(u32, 24), shape.count());
+    try t.expectEqual(@as(u32, 1 + 2 * 3 + 1 * 12), shape.index(1, 2, 1));
+    const r: state.Range = .{ .mip = 1, .layer = 2, .layers = 2 };
+    try t.expect(shape.contains(r, shape.index(1, 2, 0)));
+    try t.expect(shape.contains(r, shape.index(1, 3, 1)));
+    try t.expect(!shape.contains(r, shape.index(0, 2, 0)));
+    try t.expect(!shape.contains(r, shape.index(1, 1, 1)));
+}
+
+test "a change with no subresources apart is one barrier on the whole texture" {
+    var out: Collected = .{};
+    textureBarriers(null, .{}, &out);
+    try t.expectEqual(@as(usize, 0), out.n);
+    textureBarriers(changeOf(.{}, &.{.copy_dst}), .{ .mips = 2 }, &out);
+    try t.expectEqual(@as(usize, 1), out.n);
+    try t.expectEqual(all_subresources, out.subs[0]);
+    try t.expectEqual(copy_dest, out.barriers[0].transition.after);
+}
+
+test "a copy within one texture puts its source's subresources in COPY_SOURCE and the rest in COPY_DEST, and the next scope gathers them" {
+    const shape: Shape = .{ .mips = 2, .layers = 2 };
+    var ts: state.TextureState = .{};
+    const both = state.TextureUsages.initMany(&.{ .copy_src, .copy_dst });
+    const src: state.Range = .{ .mip = 0, .layer = 1, .layers = 1 };
+    var out: Collected = .{};
+    textureBarriers(ts.useScopeOn(both, scopeState(both), src), shape, &out);
+    // From COMMON: the source subresource to COPY_SOURCE, the three others to COPY_DEST.
+    try t.expectEqual(@as(usize, 4), out.n);
+    for (out.subs[0..out.n], out.barriers[0..out.n]) |sub, b| {
+        try t.expectEqual(common, b.transition.before);
+        try t.expectEqual(if (sub == shape.index(0, 1, 0)) copy_source else copy_dest, b.transition.after);
+    }
+    // The same scope again: nothing moves.
+    out.n = 0;
+    textureBarriers(ts.useScopeOn(both, scopeState(both), src), shape, &out);
+    try t.expectEqual(@as(usize, 0), out.n);
+    // Another source: the old one goes to COPY_DEST, the new one to COPY_SOURCE.
+    out.n = 0;
+    textureBarriers(ts.useScopeOn(both, scopeState(both), .{ .mip = 1, .layer = 0, .layers = 1 }), shape, &out);
+    try t.expectEqual(@as(usize, 2), out.n);
+    try t.expectEqual(shape.index(1, 0, 0), out.subs[0]);
+    try t.expectEqual(copy_source, out.barriers[0].transition.after);
+    try t.expectEqual(shape.index(0, 1, 0), out.subs[1]);
+    try t.expectEqual(copy_dest, out.barriers[1].transition.after);
+    // A whole-texture read afterwards: every subresource ends in COPY_SOURCE, from where it was.
+    out.n = 0;
+    textureBarriers(ts.useScope(.initOne(.copy_src), copy_source), shape, &out);
+    try t.expectEqual(@as(usize, 3), out.n);
+    for (out.barriers[0..out.n]) |b| try t.expectEqual(copy_dest, b.transition.before);
 }

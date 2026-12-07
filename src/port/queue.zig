@@ -117,7 +117,9 @@ fn writeTextureLocked(dev: *Device, side: encoder.TextureSide, data: []const u8,
     const aspect = format.aspectOf(r.spec, side.aspect).?;
     const texel: u64 = format.copyTexel(r.spec, aspect, .from_buffer).?;
     const row_bytes = @as(u64, extent.x) * texel;
-    const total = row_bytes * extent.y * extent.z;
+    // Rows packed tightly, or at the pitch the backend copies from.
+    const pitch = std.mem.alignForward(u64, row_bytes, dev.hal.stagingRowAlignment());
+    const total = pitch * extent.y * extent.z;
     const src_row: u64 = if (layout.bytes_per_row == texture_mod.undefined_u32) row_bytes else layout.bytes_per_row;
     const src_rows: u64 = if (layout.rows_per_image == texture_mod.undefined_u32) extent.y else layout.rows_per_image;
     const staging = try dev.createStagingLocked(buffer_mod.paddedSize(total));
@@ -128,14 +130,15 @@ fn writeTextureLocked(dev: *Device, side: encoder.TextureSide, data: []const u8,
         var y: u64 = 0;
         while (y < extent.y) : (y += 1) {
             const from = layout.offset + z * src_rows * src_row + y * src_row;
-            @memcpy(out[(z * extent.y + y) * row_bytes ..][0..row_bytes], data[from..][0..row_bytes]);
+            @memcpy(out[(z * extent.y + y) * pitch ..][0..row_bytes], data[from..][0..row_bytes]);
         }
     }
     const cmd = try dev.pendingCommandsLocked();
     try dev.notePendingTextureLocked(tex);
     const texels: texture_mod.TexelRegion = .{ .mip = side.mip, .origin = side.origin, .aspect = aspect };
-    // The staging data is tightly packed: strides of zero say so, and no more is needed for one row or one image.
-    translate.copyStagingToTexture(dev, cmd, &staging, tex, texels, extent, if (extent.y == 1 and extent.z == 1) 0 else extent.x, if (extent.z == 1) 0 else extent.y);
+    // Tightly packed staging data has strides of zero, and no more is needed for one row or one image; padded rows name theirs.
+    const row_texels: u32 = if (pitch != row_bytes) @intCast(pitch / texel) else if (extent.y == 1 and extent.z == 1) 0 else extent.x;
+    translate.copyStagingToTexture(dev, cmd, &staging, tex, texels, extent, row_texels, if (extent.z == 1) 0 else extent.y);
     dev.freeBufferLocked(staging, dev.submitted + 1); // the serial of the submission that sends the copy
 }
 

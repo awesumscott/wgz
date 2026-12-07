@@ -1,11 +1,11 @@
 //! D3D12's half of the device and its queue (`docs/design/d3d12-backend.md`, "Core and backends"): `ID3D12Device` at feature level
 //! 11_0, its direct queue, the fence whose value is the last serial the GPU finished, a second fence for waiting the queue idle,
-//! the command allocators and lists, recycled, the memory sub-allocator over `ID3D12Heap`s, buffers, and the debug layer's
+//! the command allocators and lists, recycled, the memory sub-allocator over `ID3D12Heap`s, buffers, textures, views and the debug layer's
 //! messages. The core keeps the serials, the submissions,
 //! retirement, the hang timeout and every lock: each call here is made under the locks the core documents, and only the fence
 //! waits, which run with no core lock, guard bookkeeping of their own.
 //!
-//! The objects of the later slices are not made yet (B4 to B7): each is `noreturn` here, so the core cannot hold one and `hal`
+//! The objects of the later slices are not made yet (B5 to B7): each is `noreturn` here, so the core cannot hold one and `hal`
 //! leaves the calls about one out of this backend, and a creation the core can ask for answers `error.Unknown`. A backend call
 //! that a made object can lead to but whose slice has not landed is not declared here, and `hal` leaves it out too (`hal.builds`).
 const std = @import("std");
@@ -21,6 +21,8 @@ const d3d_texture = @import("texture.zig");
 const d3d_surface = @import("surface.zig");
 const d3d_commands = @import("commands.zig");
 const d3d_buffer = @import("buffer.zig");
+const d3d_copy = @import("copy.zig");
+const sync = @import("sync.zig");
 const surface = @import("../surface.zig");
 const alloc = @import("../alloc.zig");
 const c = @import("c");
@@ -29,7 +31,6 @@ const Allocator = std.mem.Allocator;
 const dc = d3d.c;
 
 /// Objects not made yet: samplers, layouts and bind groups (B5), shader modules and pipelines (B6, B7), query sets (B7).
-/// Textures are a swapchain's back buffers until B4, and views their render-target views.
 pub const Buffer = d3d_buffer.Buffer;
 pub const Texture = d3d_texture.Texture;
 pub const TextureView = d3d_texture.TextureView;
@@ -111,7 +112,12 @@ pub const Device = struct {
     /// The debug layer's message queue, when the layer is on.
     info_queue: ?*dc.ID3D12InfoQueue = null,
     /// Render-target views: a swapchain's back buffers' and every view's.
-    rtvs: d3d_texture.RtvHeap,
+    rtvs: d3d_texture.CpuHeap,
+    /// Depth-stencil views: every depth attachment view's.
+    dsvs: d3d_texture.CpuHeap,
+    /// The slots of `rtvs` and `dsvs` a clear writes its view into: the command list reads it when the clear is recorded.
+    scratch_rtv: u32,
+    scratch_dsv: u32,
     /// A committed upload buffer of `zero_bytes` zeros.
     zeros: *dc.ID3D12Resource,
     /// The sub-allocator, from `initMemory` on.
@@ -144,8 +150,12 @@ pub const Device = struct {
         errdefer d3d.release(fence);
         const idle_fence = try create(dc.ID3D12Fence, device, "CreateFence", .{ @as(u64, 0), dc.D3D12_FENCE_FLAG_NONE }, &d3d.iid.ID3D12Fence);
         errdefer d3d.release(idle_fence);
-        var rtvs = try d3d_texture.RtvHeap.init(gpa, device);
+        var rtvs = try d3d_texture.CpuHeap.init(gpa, device, dc.D3D12_DESCRIPTOR_HEAP_TYPE_RTV, d3d_texture.rtv_capacity);
         errdefer rtvs.deinit();
+        var dsvs = try d3d_texture.CpuHeap.init(gpa, device, dc.D3D12_DESCRIPTOR_HEAP_TYPE_DSV, d3d_texture.dsv_capacity);
+        errdefer dsvs.deinit();
+        const scratch_rtv = try rtvs.take();
+        const scratch_dsv = try dsvs.take();
         const zeros = try makeZeros(device);
         errdefer d3d.release(zeros);
         var info_queue: ?*dc.ID3D12InfoQueue = null;
@@ -153,7 +163,7 @@ pub const Device = struct {
             var q: ?*anyopaque = null;
             if (d3d.invoke(device, "QueryInterface", .{ &d3d.iid.ID3D12InfoQueue, &q }) >= 0) info_queue = @ptrCast(@alignCast(q.?));
         }
-        return .{ .adapter = adapter, .entry = instance.entry, .gpa = gpa, .device = device, .queue = queue, .fence = fence, .idle_fence = idle_fence, .info_queue = info_queue, .rtvs = rtvs, .zeros = zeros };
+        return .{ .adapter = adapter, .entry = instance.entry, .gpa = gpa, .device = device, .queue = queue, .fence = fence, .idle_fence = idle_fence, .info_queue = info_queue, .rtvs = rtvs, .dsvs = dsvs, .scratch_rtv = scratch_rtv, .scratch_dsv = scratch_dsv, .zeros = zeros };
     }
 
     /// The zeroed upload buffer: committed, mapped once to be zeroed (an upload heap's memory is the CPU's to fill).
@@ -186,11 +196,13 @@ pub const Device = struct {
     /// A heap of `size` bytes of memory type `memory_type` (`d3d12/buffer.zig`'s heap types) for resources of `category`.
     fn allocateHeap(ctx: *anyopaque, memory_type: u32, size: u64, _: u64, category: alloc.Category) hal.Error!alloc.Memory {
         const self: *Device = @ptrCast(@alignCast(ctx));
+        const kind: d3d_buffer.Category = @fromBackingInt(@intCast(category));
+        const alignment = kind.alignment();
         const desc: dc.D3D12_HEAP_DESC = .{
-            .SizeInBytes = std.mem.alignForward(u64, size, d3d_buffer.placement),
+            .SizeInBytes = std.mem.alignForward(u64, size, alignment),
             .Properties = .{ .Type = @as(d3d_buffer.MemoryType, @fromBackingInt(@intCast(memory_type))).heapType() },
-            .Alignment = d3d_buffer.placement,
-            .Flags = @as(d3d_buffer.Category, @fromBackingInt(@intCast(category))).heapFlags(),
+            .Alignment = alignment,
+            .Flags = kind.heapFlags(),
         };
         const heap = try create(dc.ID3D12Heap, self.device, "CreateHeap", .{&desc}, &d3d.iid.ID3D12Heap);
         return .{ .handle = @intFromPtr(heap) };
@@ -205,6 +217,7 @@ pub const Device = struct {
         self.drainMessages();
         if (self.info_queue) |q| d3d.release(q);
         d3d.release(self.zeros);
+        self.dsvs.deinit();
         self.rtvs.deinit();
         d3d.release(self.idle_fence);
         d3d.release(self.fence);
@@ -299,20 +312,45 @@ pub const Device = struct {
     /// `d3d12/commands.zig`.
     pub const clearBuffer = d3d_commands.clearBuffer;
 
-    /// Not before B4.
-    pub fn createTexture(_: *Device, _: texture.Info, _: format.Resolved) hal.Error!Texture {
-        return error.Unknown;
+    /// A texture of `info` made of `r`, placed in a heap of the textures' or the render and depth textures' category at the size and
+    /// alignment `GetResourceAllocationInfo` gives. Every subresource starts in `COMMON`. A failure leaves nothing behind.
+    pub fn createTexture(self: *Device, info: texture.Info, r: format.Resolved) hal.Error!Texture {
+        const desc = d3d_texture.description(info, r);
+        var need: dc.D3D12_RESOURCE_ALLOCATION_INFO = undefined;
+        _ = d3d.invoke(self.device, "GetResourceAllocationInfo", .{ &need, @as(dc.UINT, 0), @as(dc.UINT, 1), &desc });
+        // D3D12 answers `UINT64_MAX` for a texture it will not make.
+        if (need.SizeInBytes == std.math.maxInt(u64)) return error.OutOfDeviceMemory;
+        const category: d3d_buffer.Category = if (d3d_texture.isTarget(&desc)) .target else .texture;
+        const a = try self.memory.alloc(.{
+            .size = std.mem.alignForward(u64, need.SizeInBytes, need.Alignment),
+            .alignment = need.Alignment,
+            .memory_type = @backingInt(d3d_buffer.MemoryType.default),
+            .category = @backingInt(category),
+        });
+        errdefer self.memory.free(a);
+        const heap: *dc.ID3D12Heap = @ptrFromInt(a.memory);
+        const resource = try create(dc.ID3D12Resource, self.device, "CreatePlacedResource", .{ heap, a.offset, &desc, sync.common, null }, &d3d.iid.ID3D12Resource);
+        return d3d_texture.of(resource, a, info, r);
     }
 
-    /// A render-target view of `tex` (`d3d12/texture.zig`).
-    pub fn createView(self: *Device, tex: *const Texture, info: texture.ViewInfo, r: format.Resolved) hal.Error!TextureView {
-        return d3d_texture.createView(&self.rtvs, self.device, tex, info, r);
+    /// Releases a texture the device made and frees its memory; the GPU no longer uses it.
+    pub fn destroyTexture(self: *Device, tex: Texture) void {
+        d3d.release(tex.resource);
+        self.memory.free(tex.allocation.?);
     }
 
-    /// Frees a view's slot.
+    /// A view of `tex`, with its render-target or depth-stencil view when it can be an attachment (`d3d12/texture.zig`).
+    pub fn createView(self: *Device, tex: *const Texture, info: texture.ViewInfo, _: format.Resolved) hal.Error!TextureView {
+        return d3d_texture.createView(&self.rtvs, &self.dsvs, self.device, tex, info);
+    }
+
+    /// Frees a view's descriptor.
     pub fn destroyView(self: *Device, view: TextureView) void {
-        self.rtvs.free(view);
+        d3d_texture.destroyView(&self.rtvs, &self.dsvs, view);
     }
+
+    /// The row pitch `writeTexture` stages its rows at: a footprint's 256 bytes.
+    pub const staging_row_alignment: u32 = d3d_copy.pitch_alignment;
 
     /// Not before B5.
     pub fn createSampler(_: *Device, _: *const c.WGPUSamplerDescriptor) hal.Error!Sampler {
@@ -489,6 +527,12 @@ pub const Device = struct {
     pub const emitBarriers = d3d_commands.emitBarriers;
     /// `d3d12/commands.zig`.
     pub const clearTexture = d3d_commands.clearTexture;
+    /// `d3d12/commands.zig`.
+    pub const copyBufferToTexture = d3d_commands.copyBufferToTexture;
+    /// `d3d12/commands.zig`.
+    pub const copyTextureToBuffer = d3d_commands.copyTextureToBuffer;
+    /// `d3d12/commands.zig`.
+    pub const copyTexture = d3d_commands.copyTexture;
     /// `d3d12/commands.zig`.
     pub const beginPass = d3d_commands.beginPass;
     /// `d3d12/commands.zig`.

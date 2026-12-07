@@ -192,7 +192,7 @@ test "an HWND surface offers the flip-model formats, fifo and mailbox (immediate
     }
 }
 
-test "a surface is made only from an HWND, and the surface formats are the device's render targets" {
+test "a surface is made only from an HWND, and a surface format's view is the texture format's" {
     fake.reset(.{ .adapters = &.{.{ .name = "Arc" }} });
     const inst = try instance_mod.Instance.create(std.heap.page_allocator, true, fake.source(), .{});
     defer inst.releasePublic();
@@ -200,12 +200,7 @@ test "a surface is made only from an HWND, and the surface formats are the devic
     const desc: c.WGPUSurfaceDescriptor = .{ .nextInChain = &xcb.chain };
     try t.expect(port.wgpuInstanceCreateSurface(object.handleOf(c.WGPUInstance, inst), &desc) == null);
     try t.expect(port.wgpuInstanceCreateSurface(object.handleOf(c.WGPUInstance, inst), &.{}) == null);
-    const formats = d3d_surface.formats();
-    for (d3d_surface.surface_formats) |f| {
-        const r = @import("../format.zig").resolve(f.wgpu, &formats).?;
-        try t.expectEqual(@as(u32, f.view), r.native);
-        try t.expect(r.caps.contains(.color_attachment));
-    }
+    for (d3d_surface.surface_formats) |f| try t.expectEqual(f.view, @import("format.zig").view(f.wgpu).?);
 }
 
 // ---------------------------------------------------------------- frames
