@@ -12,7 +12,8 @@
 //!   block), a continue block and a merge block; `break`, `continue` and `return` branch to the innermost of those. Code no
 //!   branch reaches is not written.
 //! - Inputs and outputs are loaded and stored through `dx.op.loadInput` and `dx.op.storeOutput` with one signature element per
-//!   IO, a row each; compute built-ins and `sample_index` and `sample_mask` inputs are `dx.op` calls of their own.
+//!   IO, a row each; compute built-ins and `sample_index` and `sample_mask` inputs are `dx.op` calls of their own. Between the
+//!   vertex and fragment stages each value has a fixed row (`interstage`), since D3D12 links them by register.
 //! - Resources (`resources.zig` maps the bindings) get their handles at the start of the entry point. Uniform buffers are
 //!   CBVs read a 16-byte row at a time (`cbufferLoadLegacy`), storage buffers raw SRVs or UAVs read and written at byte offsets
 //!   the WGSL layout gives (`bufferLoad`, `bufferStore`), and `arrayLength` divides the view's byte size (`getDimensions`).
@@ -81,6 +82,27 @@ pub const Error = error{
     /// A compute entry point's workgroup size is beyond D3D12's limits (`max_workgroup`), which no D3D12 device lifts. WebGPU's
     /// own limits are lower, so such a pipeline fails its creation on every device anyway.
     WorkgroupTooLarge,
+    /// A vertex output or fragment input location is `interstage.locations` or more, beyond the 16 inter-stage variables the
+    /// D3D12 backend reports, so no D3D12 pipeline could use it.
+    LocationTooLarge,
+};
+
+/// The registers of the inter-stage signature: the vertex shader's outputs and the fragment shader's inputs. D3D12 links the two
+/// stages by register, so each value has a register of its own whatever else either stage declares: `SV_Position` the first,
+/// location `n` the one after it, and the values the rasterizer makes (`SV_IsFrontFace`) after every location.
+pub const interstage = struct {
+    /// The locations there are registers for: D3D12's `maxInterStageShaderVariables` (WebGPU's default).
+    pub const locations = 16;
+    /// `SV_Position`'s register.
+    pub const position = 0;
+    /// `SV_IsFrontFace`'s register.
+    pub const front_facing = locations + 1;
+
+    /// Location `n`'s register.
+    pub fn location(n: u32) Error!u32 {
+        if (n >= locations) return error.LocationTooLarge;
+        return n + 1;
+    }
 };
 
 /// D3D12's workgroup limits: X, Y and Z (`D3D12_CS_THREAD_GROUP_MAX_X`, `_Y`, `_Z`), and their product
@@ -1302,17 +1324,20 @@ const Emitter = struct {
                 else => try e.loadInput(builtinElement(b), out),
             },
             .location => |loc| {
-                const interp: signature.Interp = if (e.stage == .fragment) interpOf(loc.interpolation) else .undefined;
-                if (loc.interpolation.sampling == .sample and e.stage == .fragment and loc.interpolation.type != .flat) e.sample_frequency = true;
-                _ = try e.loadInput(.{ .name = "LOC", .index = loc.n, .comp = compOf(e.pool.scalarOf(io.type).?), .interp = interp, .cols = @intCast(out.len), .row = 0, .used = @intCast((@as(u16, 1) << @intCast(out.len)) - 1) }, out);
+                const fragment = e.stage == .fragment;
+                const interp: signature.Interp = if (fragment) interpOf(loc.interpolation) else .undefined;
+                if (loc.interpolation.sampling == .sample and fragment and loc.interpolation.type != .flat) e.sample_frequency = true;
+                const row = if (fragment) try interstage.location(loc.n) else 0;
+                _ = try e.loadInput(.{ .name = "LOC", .index = loc.n, .comp = compOf(e.pool.scalarOf(io.type).?), .interp = interp, .cols = @intCast(out.len), .row = row, .used = @intCast((@as(u16, 1) << @intCast(out.len)) - 1) }, out);
             },
         }
     }
 
-    /// Adds input element `el` in the next row and loads its components into `out`.
+    /// Adds input element `el` and loads its components into `out`. A fragment input keeps its inter-stage register; a vertex
+    /// input, which the input layout matches by name, takes the next row.
     fn loadInput(e: *Emitter, el: Element, out: []Value) Error!void {
         var elem = el;
-        elem.row = signature.vectors(e.inputs.items);
+        if (e.stage == .vertex) elem.row = signature.vectors(e.inputs.items);
         const id: u32 = @intCast(e.inputs.items.len);
         try e.inputs.append(e.a, elem);
         const float = el.comp == .f32;
@@ -1326,14 +1351,13 @@ const Emitter = struct {
         const comp = compOf(e.pool.scalarOf(io.type).?);
         const cols: u8 = @intCast(vals.len);
         const used: u8 = @intCast((@as(u16, 1) << @intCast(cols)) - 1);
-        var el: Element = switch (io.kind) {
+        const el: Element = switch (io.kind) {
             .builtin => |b| builtinElement(b),
             .location => |loc| if (e.stage == .fragment)
                 .{ .name = "SV_Target", .index = loc.n, .kind = .target, .comp = comp, .cols = cols, .row = loc.n, .used = used }
             else
-                .{ .name = "LOC", .index = loc.n, .comp = comp, .interp = interpOf(loc.interpolation), .cols = cols, .row = 0, .used = used },
+                .{ .name = "LOC", .index = loc.n, .comp = comp, .interp = interpOf(loc.interpolation), .cols = cols, .row = try interstage.location(loc.n), .used = used },
         };
-        if (el.row != null and el.kind != .target) el.row = signature.vectors(e.outputs.items);
         const id: u32 = @intCast(e.outputs.items.len);
         try e.outputs.append(e.a, el);
         const float = el.comp == .f32;
@@ -1978,10 +2002,10 @@ const Emitter = struct {
 /// and `sample_mask` (an output; as an input it is `dx.op.coverage` and has none). The compute built-ins have none either.
 fn builtinElement(b: interface.Builtin) Element {
     return switch (b) {
-        .position => .{ .name = "SV_Position", .kind = .position, .comp = .f32, .interp = .linear_noperspective, .cols = 4, .row = 0, .used = 0xf },
+        .position => .{ .name = "SV_Position", .kind = .position, .comp = .f32, .interp = .linear_noperspective, .cols = 4, .row = interstage.position, .used = 0xf },
         .vertex_index => .{ .name = "SV_VertexID", .kind = .vertex_id, .comp = .u32, .cols = 1, .row = 0, .used = 1 },
         .instance_index => .{ .name = "SV_InstanceID", .kind = .instance_id, .comp = .u32, .cols = 1, .row = 0, .used = 1 },
-        .front_facing => .{ .name = "SV_IsFrontFace", .kind = .is_front_face, .comp = .u32, .interp = .constant, .cols = 1, .row = 0, .used = 1 },
+        .front_facing => .{ .name = "SV_IsFrontFace", .kind = .is_front_face, .comp = .u32, .interp = .constant, .cols = 1, .row = interstage.front_facing, .used = 1 },
         .sample_index => .{ .name = "SV_SampleIndex", .kind = .sample_index, .comp = .u32, .interp = .constant, .cols = 1, .row = null, .used = 0 },
         .frag_depth => .{ .name = "SV_Depth", .kind = .depth, .comp = .f32, .cols = 1, .row = null, .used = 1 },
         else => .{ .name = "SV_Coverage", .kind = .coverage, .comp = .u32, .cols = 1, .row = null, .used = 1 },

@@ -220,6 +220,17 @@ test "DXC's validator accepts the resource shapes and shader flags the cases do 
     }
 }
 
+test "DXC's validator accepts inter-stage signatures in fixed registers, with gaps and front_facing after every location" {
+    try ready();
+    for ([_][]const u8{
+        \\struct V { @location(3) c: f32, @builtin(position) p: vec4f, @location(15) @interpolate(flat) k: u32 }
+        \\@vertex fn vs() -> V { return V(4.0, vec4f(1.0), 5u); }
+        \\@fragment fn fs(@builtin(front_facing) f: bool, @location(15) @interpolate(flat) k: u32) -> @location(0) vec4f { return vec4f(select(0.0, f32(k), f)); }
+        ,
+        \\@fragment fn fs(@location(2) @interpolate(linear, sample) b: vec2f, @builtin(sample_index) s: u32, @builtin(position) p: vec4f) -> @location(1) vec4f { return p + vec4f(b, f32(s), 1.0); }
+    }) |src| _ = try validateWgsl("interstage", src, .{});
+}
+
 test "open fails on a missing library and on one without DxcCreateInstance; a bad flag fails the call" {
     var message: []u8 = undefined;
     try std.testing.expectError(error.LoadFailed, dxc.open(gpa, "/nonexistent/libdxil.so", &message));

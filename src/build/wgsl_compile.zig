@@ -277,7 +277,7 @@ fn compileAll(
         if (format.hasDxil()) {
             const output = wgsl.dxil.emit(a, &module, .{}) catch |e| switch (e) {
                 error.OutOfMemory => return e,
-                error.WorkgroupTooLarge, error.Unsupported => {
+                error.WorkgroupTooLarge, error.LocationTooLarge, error.Unsupported => {
                     ok = false;
                     try err.print("shader '{s}' of {s}:\n{s}: DXIL: {t}\n", .{ name, set_label, src.path, e });
                     continue;
