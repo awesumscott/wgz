@@ -279,7 +279,7 @@ test "color formats map to their VkFormat" {
         try t.expectEqual(@as(vc.VkImageAspectFlags, vc.VK_IMAGE_ASPECT_COLOR_BIT), imageAspects(r));
     }
     try t.expect(resolveIn(c.WGPUTextureFormat_BC7RGBAUnorm, &props) == null);
-    try t.expectEqual(@as(usize, 0), candidatesFor(c.WGPUTextureFormat_BC7RGBAUnorm).len);
+    try t.expectEqual(@as(usize, 0), (comptime candidatesFor(c.WGPUTextureFormat_BC7RGBAUnorm)).len);
 }
 
 test "depth24plus falls back from X8_D24 to D32 when X8_D24 is not a depth attachment" {

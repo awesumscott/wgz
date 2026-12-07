@@ -23,6 +23,8 @@ pub const Options = struct {
     required_features: []const gpu.Feature = &.{},
     /// Features to request only if the adapter has them (query with `has`).
     optional_features: []const gpu.Feature = &.{},
+    /// An instance to use instead of a new one; `Headless` takes it over and releases it, also when `init` fails.
+    instance: ?gpu.Instance = null,
 };
 
 /// Errors from `Headless.init` beyond the thin API's own.
@@ -62,7 +64,7 @@ pub fn init(self: *Headless, opts: Options) InitError!void {
     self.lost_reason = null;
     self.lost_message_len = 0;
     self.enabled_len = 0;
-    self.instance = try gpu.Instance.init();
+    self.instance = opts.instance orelse try gpu.Instance.init();
     errdefer self.instance.deinit();
     self.adapter = self.instance.requestAdapter(.{ .force_fallback_adapter = software, .backend_type = backend }) catch |e| switch (e) {
         error.NoAdapter => if (software) try self.instance.requestAdapter(.{}) else return e,

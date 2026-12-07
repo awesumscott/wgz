@@ -606,13 +606,18 @@ pub const CommandEncoder = struct {
     /// Notes that the open pass writes query `index` of `set`, for `resolveQuerySet` and for the pass's resets. False, with the
     /// encoder failed, when out of memory.
     fn notePassQuery(self: *CommandEncoder, set: *QuerySet, index: u32) bool {
-        const bits = self.writtenBits(set) orelse return false;
-        bits[index] = true;
-        self.pass_queries.append(self.arena.allocator(), .{ .set = set, .index = index }) catch {
+        self.passQueryNoted(set, index) catch {
             self.stop(.out_of_memory, .init("out of memory"));
             return false;
         };
         return true;
+    }
+
+    /// The work of `notePassQuery`; fails when the arena cannot grow, before marking anything written.
+    fn passQueryNoted(self: *CommandEncoder, set: *QuerySet, index: u32) Allocator.Error!void {
+        const bits = try self.writtenBits(set);
+        try self.pass_queries.append(self.arena.allocator(), .{ .set = set, .index = index });
+        bits[index] = true;
     }
 
     /// Why the open pass cannot write a timestamp into query `index` of `set`, or null: the set is a usable set of the device, the
@@ -635,13 +640,10 @@ pub const CommandEncoder = struct {
         self.refs.appendAssumeCapacity(.{ .query_set = set });
     }
 
-    /// The written flags of `set` in this encoder (made all false at the first use). Null, with the encoder failed, when out of memory.
-    fn writtenBits(self: *CommandEncoder, set: *QuerySet) ?[]bool {
+    /// The written flags of `set` in this encoder (made all false at the first use, in the arena).
+    fn writtenBits(self: *CommandEncoder, set: *QuerySet) Allocator.Error![]bool {
         for (self.written.items) |w| if (w.set == set) return w.bits;
-        return self.newWrittenBits(set) catch {
-            self.stop(.out_of_memory, .init("out of memory"));
-            return null;
-        };
+        return self.newWrittenBits(set);
     }
 
     /// Allocates the written flags of `set` in the arena and lists them.
@@ -667,6 +669,12 @@ pub const CommandEncoder = struct {
         return null;
     }
 
+    /// A copy, in the arena, of the written flags of the queries `first` to `first + count` of `set` (`writtenBits`).
+    fn writtenCopy(self: *CommandEncoder, set: *QuerySet, first: u32, count: u32) Allocator.Error![]bool {
+        const bits = try self.writtenBits(set);
+        return self.arena.allocator().dupe(bool, bits[first..][0..count]);
+    }
+
     /// `wgpuCommandEncoderResolveQuerySet`: copies the timestamps of the queries `first` to `first + count` into `dst` at `dst_offset`,
     /// eight bytes each. A query no pass wrote earlier in this encoder reads as zero.
     pub fn resolveQuerySet(self: *CommandEncoder, set: *QuerySet, first: u32, count: u32, dst: *Buffer, dst_offset: u64) void {
@@ -674,8 +682,7 @@ pub const CommandEncoder = struct {
         if (self.resolveProblem(set, first, count, dst, dst_offset)) |m| return self.stop(.validation, m);
         if (count == 0) return; // valid, and there is nothing to copy
         if (!self.reserve(2)) return;
-        const bits = self.writtenBits(set) orelse return;
-        const written = self.arena.allocator().dupe(bool, bits[first..][0..count]) catch return self.stop(.out_of_memory, .init("out of memory"));
+        const written = self.writtenCopy(set, first, count) catch return self.stop(.out_of_memory, .init("out of memory"));
         self.commands.appendAssumeCapacity(.{ .resolve_query_set = .{ .set = set, .first = first, .written = written, .dst = dst, .dst_offset = dst_offset } });
         object.retain(set);
         object.retain(dst);

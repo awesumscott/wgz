@@ -121,8 +121,9 @@ test "ShaderCode.unavailable has no payload, and a ShaderCode requires nothing u
             const plain: abi.ShaderCode = .{ .wgsl = "fn f() {}" };
             try std.testing.expect(plain.available and plain.requires.count() == 0);
         },
-        .spirv => {
-            try std.testing.expectEqual(@as(usize, 0), u.spirv.len);
+        .spirv, .dxil, .spirv_dxil => {
+            if (comptime abi.format.hasSpirv()) try std.testing.expectEqual(@as(usize, 0), u.spirv.len);
+            if (comptime abi.format.hasDxil()) try std.testing.expectEqual(@as(usize, 0), u.dxil.len);
             try std.testing.expectEqual(@as(u32, 0), u.reflection.entry_point_count);
             try std.testing.expectEqual(@as(u32, 0), u.reflection.requires_count);
         },

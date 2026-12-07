@@ -542,6 +542,33 @@ test "gpu timer: without timestamp_query_inside_passes a scope is null and passe
     try std.testing.expectEqual(@as(usize, 0), h.error_count);
 }
 
+test "writeTimestamp in a build that can never have timestamp_query_inside_passes records nothing and raises no error" {
+    if (comptime gpu.Feature.timestamp_query_inside_passes.possible()) return error.SkipZigTest;
+    var h: Headless = undefined;
+    try startHeadless(&h, .{ .optional_features = &.{.timestamp_query} });
+    defer h.deinit();
+    if (!h.has(.timestamp_query)) return error.SkipZigTest;
+    const qs = try h.device.createQuerySet(.{ .type = .timestamp, .count = 2 });
+    defer qs.deinit();
+    const tex = try h.device.createTexture(.{ .size = .{ .width = 4, .height = 4 }, .format = .rgba8_unorm, .usage = .{ .render_attachment = true } });
+    defer tex.deinit();
+    const view = try tex.createView(.{});
+    defer view.deinit();
+    const enc = try h.device.createCommandEncoder(null);
+    defer enc.deinit();
+    const attachments = [_]gpu.RenderPassColorAttachment{.clear(view, .{ .a = 1 })};
+    const pass = try enc.beginRenderPass(.{ .color_attachments = &attachments });
+    pass.writeTimestamp(qs, 0);
+    pass.end();
+    pass.deinit();
+    const cpass = try enc.beginComputePass(.{});
+    cpass.writeTimestamp(qs, 1);
+    cpass.end();
+    cpass.deinit();
+    try h.submitAndWait(enc);
+    try std.testing.expectEqual(@as(usize, 0), h.error_count);
+}
+
 test "timing check: a compute pass's interval is nonzero and at most its frame's" {
     var h: Headless = undefined;
     try startHeadless(&h, .{ .optional_features = &.{.timestamp_query} });

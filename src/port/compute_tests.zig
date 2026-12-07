@@ -271,7 +271,7 @@ test "a descriptor with WGSL, no SPIR-V, no reflection, another reflection versi
 
     var no_source: c.WGPUShaderModuleDescriptor = .{};
     m = port.wgpuDeviceCreateShaderModule(rig.dev, &no_source);
-    try t.expect(std.mem.indexOf(u8, rig.lastError(), "no SPIR-V source") != null);
+    try t.expect(std.mem.indexOf(u8, rig.lastError(), "no SPIR-V or DXIL source") != null);
     port.wgpuShaderModuleRelease(m);
 
     var bad_words = plain_words;
@@ -280,7 +280,16 @@ test "a descriptor with WGSL, no SPIR-V, no reflection, another reflection versi
     m = module(&rig, &src);
     try t.expect(std.mem.indexOf(u8, rig.lastError(), "not SPIR-V") != null);
     port.wgpuShaderModuleRelease(m);
-    try t.expectEqual(@as(usize, 5), rig.errorCount());
+
+    // DXIL alone: the Vulkan backend takes SPIR-V
+    src.init(&plain_words, &round_trip_entries);
+    const containers = [_]abi.WgzDxilEntry{.{ .container = "DXBC", .size = 4, .system = .none }};
+    var dxil: abi.WgzShaderSourceDXIL = .{ .chain = .{ .next = &src.reflection.chain, .sType = abi.s_type_dxil }, .entry_count = round_trip_entries.len, .entries = &containers };
+    var dxil_desc: c.WGPUShaderModuleDescriptor = .{ .nextInChain = &dxil.chain };
+    m = port.wgpuDeviceCreateShaderModule(rig.dev, &dxil_desc);
+    try t.expectEqualStrings("In wgpuDeviceCreateShaderModule: the module has no SPIR-V, which the Vulkan backend takes", rig.lastError());
+    port.wgpuShaderModuleRelease(m);
+    try t.expectEqual(@as(usize, 6), rig.errorCount());
     try t.expectEqual(@as(u32, 0), fake.seen.shader_creates);
     try rig.deinit();
 }
