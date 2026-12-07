@@ -257,3 +257,7 @@ test "open fails on a missing library and on one without DxcCreateInstance; a ba
     // DxcValidatorFlags_ValidMask is 0x1f.
     try std.testing.expectError(error.CallFailed, dxc.validate(gpa, dxil.container.dxc_fixtures[0].bytes, 0x100));
 }
+
+test "the container view the shim hands the validator keeps the COM contract" {
+    try std.testing.expect(dxc.viewKeepsContract());
+}

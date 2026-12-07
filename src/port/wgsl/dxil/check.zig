@@ -29,12 +29,10 @@ pub fn check(gpa: Allocator, m: *const llvm.Module) Allocator.Error!?[]const u8 
     return null;
 }
 
-/// Fails (printing the problem and the module's listing) unless `m` passes `check`.
+/// Fails (printing the problem and the module's listing) unless `m` passes `check`. `gpa` is meant to be an arena, as for `check`.
 pub fn expectValid(gpa: Allocator, name: []const u8, m: *const llvm.Module) !void {
-    if (try check(gpa, m)) |msg| {
-        std.debug.print("{s}: {s}\n{s}\n", .{ name, msg, try text.listing(gpa, m) });
-        return error.TestUnexpectedResult;
-    }
+    const problem = if (try check(gpa, m)) |msg| try std.fmt.allocPrint(gpa, "{s}: {s}\n{s}", .{ name, msg, try text.listing(gpa, m) }) else "";
+    try std.testing.expectEqualStrings("", problem);
 }
 
 const Checker = struct {

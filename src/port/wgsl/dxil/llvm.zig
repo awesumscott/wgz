@@ -487,7 +487,7 @@ pub fn write(gpa: Allocator, m: *const Module) Allocator.Error![]u8 {
         try w.enterBlock(ids.metadata_block, 3);
         for (m.metadata.items) |node| switch (node) {
             .string => |s| try writeText(gpa, &w, &ops, ids.md_string, &.{}, s),
-            .value => |v| try rec(&w, ids.md_value, &.{ m.typeOf(null, v), globalId(m, v) }),
+            .value => |v| try rec(&w, ids.md_value, &.{ m.typeOf(null, v), valueId(m, &.{}, v) }),
             .node => |elems| {
                 ops.clearRetainingCapacity();
                 for (elems) |e| try ops.append(gpa, if (e) |id| id + 1 else 0);
@@ -522,15 +522,16 @@ fn writeText(gpa: Allocator, w: *bitcode.Writer, ops: *std.ArrayList(u64), code:
     try w.writeRecord(.{ .code = code, .ops = ops.items });
 }
 
-/// The absolute id of a module-level value.
-fn globalId(m: *const Module, v: Value) u32 {
+/// The absolute id of `v`, an instruction's being its entry in `numbers` (`numberInsts`; empty at module level, where no
+/// instruction is in scope).
+fn valueId(m: *const Module, numbers: []const u32, v: Value) u32 {
     const n_globals: u32 = @intCast(m.globals.items.len);
     const n_functions: u32 = @intCast(m.functions.items.len);
     return switch (v.kind) {
         .global => v.index,
         .function => n_globals + v.index,
         .constant => n_globals + n_functions + v.index,
-        .inst => unreachable,
+        .inst => numbers[v.index],
     };
 }
 
@@ -559,7 +560,7 @@ fn writeBody(gpa: Allocator, w: *bitcode.Writer, ops: *std.ArrayList(u64), m: *c
         next: u32,
 
         fn id(c: @This(), v: Value) u32 {
-            return if (v.kind == .inst) c.numbers[v.index] else globalId(c.m, v);
+            return valueId(c.m, c.numbers, v);
         }
         /// The operand relative to the next id, then its type when it refers forward.
         fn valueAndType(c: @This(), v: Value) Allocator.Error!void {

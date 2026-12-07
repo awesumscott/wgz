@@ -8,6 +8,13 @@ const Allocator = std.mem.Allocator;
 extern fn wgz_dxc_open(path: [*:0]const u8, err: *?[*:0]u8) c_int;
 extern fn wgz_dxc_validate(data: [*]const u8, size: usize, flags: u32, status: *i32, digest: *[16]u8, text: *?[*]u8, text_len: *usize) c_int;
 extern fn wgz_dxc_free(p: ?*anyopaque) void;
+extern fn wgz_dxc_view_check() c_int;
+
+/// Whether the shim's container view answers `QueryInterface` and counts references as COM requires (the validator release
+/// never queries it, so this is the only call that does).
+pub fn viewKeepsContract() bool {
+    return wgz_dxc_view_check() == 1;
+}
 
 /// Why the validator could not be used.
 pub const Error = error{

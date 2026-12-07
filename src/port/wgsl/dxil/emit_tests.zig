@@ -1185,6 +1185,34 @@ test "the check notices each kind of broken module" {
     }
 }
 
+test "the check answers out of memory at every allocation it makes" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const m = (try emitOne(a, "@compute @workgroup_size(1) fn main() { var x = 1; if (x > 0) { x = 2; } }")).module;
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing: std.testing.FailingAllocator = .init(a, .{ .fail_index = fail_index });
+        const got = check.check(failing.allocator(), &m);
+        if (!failing.has_induced_failure) {
+            try std.testing.expectEqual(@as(?[]const u8, null), try got);
+            break;
+        }
+        try std.testing.expectError(error.OutOfMemory, got);
+    }
+    try std.testing.expect(fail_index > 0);
+}
+
+test "a module of functions alone that discards is a pixel shader" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const result = try wgsl.compile(a, .{ .path = "t.wgsl", .text = "fn f() { discard; }" });
+    const out = try emit.emit(a, &result.module.?, .{ .every_function = true });
+    try std.testing.expectEqual(@as(usize, 1), out.entries.len);
+    try std.testing.expect(out.entries[0].stage == .fragment);
+}
+
 test "every accept case emits containers that decode, write back to the same bytes and pass the check, or its workgroup is refused" {
     var emitted: usize = 0;
     var refused: usize = 0;
