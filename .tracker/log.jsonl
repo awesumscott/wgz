@@ -682,3 +682,8 @@
 {"op":"appendBody","id":"01M978VH4HSZ81A4FZBNA2HR5C","text":"Landed d018dd5. Deviation: a D3D12-only build cannot compile until D3D12 makes every object (Zig 0.17.1 segfaults on .? of an optional of a valueless union); build.zig d3d12_alone_builds=false with a hal test forcing the flip. The single-backend no-code check runs for vulkan only until then.","ts":1796656833305}
 {"op":"appendBody","id":"01M978VHCBHPCMV1ZY29YPMT32","text":"From X4: set build.zig d3d12_alone_builds = true once D3D12 makes every object (the hal test forces it); the d3d12 consumer leg then runs its full test, including the binary contains-no-Vulkan check.","ts":1796656833318}
 {"op":"appendBody","id":"01M978VH5EA8991CWNG1FBC2PK","text":"The internal switch PortImports.d3d12_c is gone: X4 replaced it with -Dgpu-backends.","ts":1796656833332}
+{"op":"setState","id":"01M978VH8HBHRAGRY41QBM7SGX","state":"leased","holder":"laneA","ts":1796657763053}
+{"op":"setState","id":"01M978VH9GZE9BTEFA4JA3R9J3","state":"leased","holder":"laneA","ts":1796657763053}
+{"op":"setState","id":"01M978VH8HBHRAGRY41QBM7SGX","state":"submitted","ts":1796657763069}
+{"op":"setState","id":"01M978VH9GZE9BTEFA4JA3R9J3","state":"submitted","ts":1796657763069}
+{"op":"appendBody","id":"01M978VH9GZE9BTEFA4JA3R9J3","text":"Landed 7649e25. Out-of-bounds reads through CBV, raw SRV and UAV return 0 on the Arc and WARP, so clamp_buffer_indices stays off for D3D12. Not built (the core rejects them today): dynamic-offset ring, the 16 immediate root constants, binding arrays; each lands with the core change that accepts it (N5 immediates, N8 binding arrays, dynamic offsets). bindGroup tested directly until B6/B7 make pipelines.","ts":1796657763082}

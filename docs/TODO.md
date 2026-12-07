@@ -517,7 +517,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M978VH8` D3D12 B4: textures and copies
+- [s] `01M978VH8` D3D12 B4: textures and copies
 
   <details><summary>Textures, views, writeTexture, the four copies with 512/256 footprint…</summary>
 
@@ -531,7 +531,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M978VH9` D3D12 B5: binding model
+- [s] `01M978VH9` D3D12 B5: binding model
 
   <details><summary>One root signature 1.1 per pipeline layout (per group a view table and…</summary>
 
@@ -540,6 +540,8 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
   Accepts: layout and bind-group suites; the fake's descriptor violations (heap not bound, freed range); out-of-bounds reads through a CBV and a storage view return zero on WARP and the Arc, otherwise the emitter clamps.
 
   Design: docs/design/d3d12-backend.md.
+
+  Landed 7649e25. Out-of-bounds reads through CBV, raw SRV and UAV return 0 on the Arc and WARP, so clamp_buffer_indices stays off for D3D12. Not built (the core rejects them today): dynamic-offset ring, the 16 immediate root constants, binding arrays; each lands with the core change that accepts it (N5 immediates, N8 binding arrays, dynamic offsets). bindGroup tested directly until B6/B7 make pipelines.
 
   </details>
 
