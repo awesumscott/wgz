@@ -177,3 +177,42 @@ test "ChildSurface: the loop renders into each window the host gives while attac
     try T.expect(!loop.isRunning());
     try T.expect(a.quiet());
 }
+
+test "ChildSurface: a loop detached or deinit-ed can be freed while the host's queue is still fed" {
+    const media = Media.open() catch return error.SkipZigTest;
+    const a = try Reader.open(media, 64, 48);
+    defer a.close();
+
+    const instance = try gpu.Instance.init();
+    defer instance.deinit();
+    const adapter = try instance.requestAdapter(Headless.adapterOptions());
+    defer adapter.deinit();
+    const device = try adapter.requestDevice(instance, .{});
+    defer device.deinit();
+
+    var events: input.InputQueue = .{};
+    var child: android.ChildSurface = .init(.{ .input = &events });
+    defer child.deinit();
+    child.windowCreated(a.window);
+
+    // Detached: the queue no longer wakes the loop, which the app may then free while the host goes on pushing.
+    const first = try T.allocator.create(frame_loop.FrameLoop);
+    first.* = .{};
+    child.attachLoop(first, .{ .instance = instance, .adapter = adapter, .device = device, .on_frame = clearFrame });
+    _ = a.next() orelse return error.NoFrame;
+    child.detachLoop();
+    try T.expectEqual(@as(?*sync.Waker, null), events.waker.load(.acquire));
+    T.allocator.destroy(first);
+    child.setScale(2); // wgz's own `metrics` push
+    try T.expect(events.push(.{ .focus = true })); // and the host's
+
+    // The same after `deinit` with the loop attached.
+    const second = try T.allocator.create(frame_loop.FrameLoop);
+    second.* = .{};
+    child.attachLoop(second, .{ .instance = instance, .adapter = adapter, .device = device, .on_frame = clearFrame });
+    _ = a.next() orelse return error.NoFrame;
+    child.deinit();
+    try T.expectEqual(@as(?*sync.Waker, null), events.waker.load(.acquire));
+    T.allocator.destroy(second);
+    try T.expect(events.push(.{ .focus = false }));
+}

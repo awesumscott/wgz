@@ -171,6 +171,43 @@ pub fn renders(comptime W: type, comptime mode: Mode) !void {
     try std.testing.expect(saw_stopped);
 }
 
+/// `FrameLoop.deinit` detaches the loop from the window's input queue, so the loop can be freed while the window lives on and
+/// pushes (a resize publishes `metrics`): the pushes after it must not wake the freed loop.
+pub fn freedBeforeWindow(comptime W: type) !void {
+    const alloc = std.testing.allocator;
+    var win = try W.open(alloc, 320, 200);
+    defer win.close();
+
+    const instance = try gpu.Instance.init();
+    defer instance.deinit();
+    const surf = try win.createSurface(instance);
+    defer surf.deinit();
+    const adapter = try instance.requestAdapter(Headless.adapterOptions());
+    defer adapter.deinit();
+    const device = try adapter.requestDevice(instance, .{});
+    defer device.deinit();
+    const fmt = surf.preferredFormat(adapter) orelse return error.NoFormat;
+
+    const loop = try alloc.create(frame_loop.FrameLoop);
+    loop.* = .{};
+    loop.init(.{ .surface = surf, .device = device, .format = fmt, .metrics = win.metrics(), .on_frame = clearFrame, .input = win.queue() });
+    try loop.start();
+    try std.testing.expect(waitFrames(loop, 1, 10_000));
+    loop.deinit();
+    try std.testing.expectEqual(@as(?*sync.Waker, null), win.queue().waker.load(.acquire));
+    alloc.destroy(loop);
+
+    // The window goes on: a resize pushes its metrics into the queue the freed loop was woken by.
+    const before = win.queue().pushedTotal();
+    win.resize(400, 240);
+    const t0 = sync.nowNs();
+    while (win.queue().pushedTotal() == before and sync.nowNs() - t0 < 5_000_000_000) {
+        _ = win.pump();
+        sync.sleepMs(5);
+    }
+    try std.testing.expect(win.queue().pushedTotal() > before);
+}
+
 const Gate = struct {
     answer: std.atomic.Value(u8) = .init(1), // 0 render, 1 idle, 2 poll
     ticks: std.atomic.Value(u32) = .init(0),

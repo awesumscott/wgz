@@ -528,9 +528,12 @@ const Presenter = struct {
         loop.start() catch |e| log.err("cannot start the frame loop: {t}", .{e});
     }
 
+    /// Stops the loop and drops the surface. `deinit` also detaches the loop from `events`, so once the window, a detach or a
+    /// destroy has taken the surface, pushes to the queue no longer touch the loop and the app may free it; the next surface's
+    /// `init` attaches it again.
     fn dropSurface(self: *Presenter) void {
         const surf = self.surface orelse return;
-        if (self.loop) |l| l.stop();
+        if (self.loop) |l| l.deinit();
         surf.deinit();
         self.surface = null;
     }
