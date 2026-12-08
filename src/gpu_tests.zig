@@ -814,8 +814,8 @@ test "createShaderModule refuses unavailable code and a requirement the device l
 const presence = [_]struct { name: []const u8, backend: gpu.BackendType, features: []const gpu.Feature }{
     .{ .name = "llvmpipe", .backend = .vulkan, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage } },
     .{ .name = "Arc(TM) 140T", .backend = .vulkan, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .texture_formats_tier1, .texture_formats_tier2, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage } },
-    .{ .name = "Arc(TM) 140T", .backend = .d3d12, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .texture_formats_tier1, .texture_formats_tier2, .rg11b10_ufloat_renderable, .depth32_float_stencil8 } },
-    .{ .name = "Microsoft Basic Render Driver", .backend = .d3d12, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .texture_formats_tier1, .texture_formats_tier2, .rg11b10_ufloat_renderable, .depth32_float_stencil8 } },
+    .{ .name = "Arc(TM) 140T", .backend = .d3d12, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .texture_formats_tier1, .texture_formats_tier2, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage } },
+    .{ .name = "Microsoft Basic Render Driver", .backend = .d3d12, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .texture_formats_tier1, .texture_formats_tier2, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage } },
 };
 
 test "the port reports the presence table's features on lavapipe, the Arc and WARP" {

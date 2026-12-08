@@ -252,6 +252,8 @@ pub const Adapter = struct {
     /// The features whose slice has landed and the device has (`docs/design/d3d12-backend.md`, "Native features on D3D12"): with
     /// textures, `depth32float-stencil8` where the format is offered; with queries, `timestamp-query` where the direct queue has
     /// timestamps, and with it `timestamp-query-inside-passes` (`EndQuery` may be recorded between any two draws or dispatches);
+    /// `float32-filterable`, `float32-blendable` and `bgra8unorm-storage` from the format table as on Vulkan (`SHADER_SAMPLE`,
+    /// `BLENDABLE`, `UAV_TYPED_STORE`);
     /// `rg11b10ufloat-renderable`, `texture-formats-tier1` and `-tier2` from the format table's tiers (`format.tier1Supported`),
     /// where a storage format counts as usable in shaders when it has typed UAV loads, since a read-only storage texture is a UAV
     /// the shader loads from (`wgsl/dxil/resources.zig`).
@@ -261,6 +263,9 @@ pub const Adapter = struct {
         if (format.depth32Stencil8Supported(fs)) out.insert(.depth32_float_stencil8);
         if (self.desc.timestamp_frequency != 0) out.setUnion(.initMany(&.{ .timestamp_query, .timestamp_query_inside_passes }));
         if (format.rg11b10RenderableSupported(fs)) out.insert(.rg11b10_ufloat_renderable);
+        if (format.float32FilterableSupported(fs)) out.insert(.float32_filterable);
+        if (format.float32BlendableSupported(fs)) out.insert(.float32_blendable);
+        if (format.bgra8StorageSupported(fs)) out.insert(.bgra8_unorm_storage);
         if (format.tier1Supported(fs, format.tier1StorageLoadable(fs))) {
             out.insert(.texture_formats_tier1);
             if (format.tier2Supported(fs)) out.insert(.texture_formats_tier2);
@@ -449,6 +454,20 @@ test "the texture format tiers follow typed UAV store and load of their formats,
     // rg11b10ufloat that does not blend: no tier and no rg11b10ufloat-renderable.
     set = featuresWith(.{ .weak = dc.DXGI_FORMAT_R11G11B10_FLOAT, .s1_off = dc.D3D12_FORMAT_SUPPORT1_BLENDABLE }, true);
     try t.expect(!set.contains(.rg11b10_ufloat_renderable) and !set.contains(.texture_formats_tier1));
+}
+
+test "float32-filterable, float32-blendable and bgra8unorm-storage follow the format table" {
+    const all = featuresWith(.{}, true);
+    try t.expect(all.supersetOf(.initMany(&.{ .float32_filterable, .float32_blendable, .bgra8_unorm_storage })));
+    // A float32 format that samples but does not filter: blendable stays.
+    var set = featuresWith(.{ .weak = dc.DXGI_FORMAT_R32G32_FLOAT, .s1_off = dc.D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE }, true);
+    try t.expect(!set.contains(.float32_filterable) and set.contains(.float32_blendable));
+    // One that renders but does not blend: filterable stays.
+    set = featuresWith(.{ .weak = dc.DXGI_FORMAT_R32_FLOAT, .s1_off = dc.D3D12_FORMAT_SUPPORT1_BLENDABLE }, true);
+    try t.expect(set.contains(.float32_filterable) and !set.contains(.float32_blendable));
+    // bgra8unorm without typed UAV stores.
+    set = featuresWith(.{ .weak = dc.DXGI_FORMAT_B8G8R8A8_UNORM, .s2_off = dc.D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE }, true);
+    try t.expect(!set.contains(.bgra8_unorm_storage) and set.contains(.float32_filterable));
 }
 
 test "the timestamp period is the queue's tick in nanoseconds, and 0 without timestamps" {
