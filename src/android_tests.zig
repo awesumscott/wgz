@@ -77,6 +77,16 @@ const Reader = struct {
         return null;
     }
 
+    /// Waits for an image, one presented already included, and answers its first texel; null when none came in two seconds.
+    fn any(self: Reader) ?[4]u8 {
+        const t0 = sync.nowNs();
+        while (sync.nowNs() - t0 < 2_000_000_000) {
+            if (self.latest()) |px| return px;
+            sync.sleepMs(5);
+        }
+        return null;
+    }
+
     /// Whether no image is presented for a quarter of a second.
     fn quiet(self: Reader) bool {
         _ = self.latest();
@@ -162,8 +172,6 @@ test "ChildSurface: the loop renders into each window the host gives while attac
     _ = a.next() orelse return error.NoFrame;
     child.windowChanged(a.window);
     try T.expectEqual(@as(u32, 64), lastMetrics(&events).?.width);
-    child.windowRedrawNeeded(a.window);
-    _ = a.next() orelse return error.NoFrame;
 
     // Detached, nothing renders and there is no format; attached again, it does.
     child.detachLoop();
@@ -188,6 +196,34 @@ fn greenFrame(_: ?*anyopaque, f: *frame_loop.Frame) anyerror!void {
     const cb = try enc.finish();
     defer cb.deinit();
     f.queue.submit(&.{cb});
+}
+
+fn idle(_: ?*anyopaque, _: *frame_loop.Tick) anyerror!frame_loop.TickResult {
+    return .idle;
+}
+
+test "ChildSurface: a redraw the host asks for owes a frame of a loop that is idle" {
+    const media = Media.open() catch return error.SkipZigTest;
+    const a = try Reader.open(media, 64, 48);
+    defer a.close();
+
+    const instance = try gpu.Instance.init();
+    defer instance.deinit();
+    const adapter = try instance.requestAdapter(Headless.adapterOptions());
+    defer adapter.deinit();
+    const device = try adapter.requestDevice(instance, .{});
+    defer device.deinit();
+
+    var child: android.ChildSurface = .init(.{});
+    defer child.deinit();
+    child.windowCreated(a.window);
+    var loop: frame_loop.FrameLoop = .{};
+    child.attachLoop(&loop, .{ .instance = instance, .adapter = adapter, .device = device, .on_frame = clearFrame, .on_tick = idle, .idle_ms = 10_000 });
+    _ = a.any() orelse return error.NoFrame; // the frame a new surface owes
+    try T.expect(a.quiet()); // then idle
+    child.windowRedrawNeeded(a.window);
+    _ = a.any() orelse return error.NoFrame;
+    try T.expect(a.quiet());
 }
 
 test "ChildSurface: attaching another loop without a detach stops the first and renders through the second" {
