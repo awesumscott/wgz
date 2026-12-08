@@ -3,8 +3,8 @@
 //! instead and waits for a line in logcat (`test-android-apk`).
 //!
 //! usage: android_test [--platform-tools <dir>] (--exe <abi> <path>)...
-//!        android_test [--platform-tools <dir>] --apk <path> <package> <log tag> <text>
-//!        android_test [--platform-tools <dir>] --window <path> <package> <log tag>
+//!        android_test [--platform-tools <dir>] --apk <path> <package> <log tag> <text> (--dex <path> yes|no)...
+//!        android_test [--platform-tools <dir>] --window <path> <package> <log tag> [--ime <path>]
 //!
 //! `adb` is `<dir>/adb` (or `adb.exe`) when `--platform-tools` is given; otherwise the pinned default directory when it holds one,
 //! else the first on `PATH`. The device is `ANDROID_SERIAL` when set, else the only one attached. The exe run is the first of the
@@ -13,7 +13,8 @@
 //! the exe (the port's Vulkan 1.1 path on any device). Exits non-zero when anything failed, the exe
 //! died, or no `adb`, device or matching ABI was found, naming which. An APK is installed (`-r -t`), its `NativeActivity` started,
 //! and logcat read for up to `log_wait_ms` until a line under `<log tag>` holds `<text>`; then the app is stopped. `--window`
-//! drives the window demo (`src/demo_android.zig`) through HOME and back, `wm size`, a rotation, pointer and key input (`runWindow`).
+//! drives the window demo (`src/demo_android.zig`) through HOME and back, `wm size`, a rotation, pointer and key input, and with
+//! `--ime` text input through the test IME (`runWindow`). `--dex` first checks that an APK does, or does not, hold a dex.
 const std = @import("std");
 const builtin = @import("builtin");
 
@@ -166,7 +167,14 @@ const Args = struct {
     apk: ?Apk = null,
     /// `--window`: the window test of the demo APK (`expect` unused).
     window: ?Apk = null,
+    /// `--dex <path> yes|no` (with `--apk`): APKs that must, or must not, hold a dex.
+    dex: []const Dex = &.{},
+    /// `--ime <path>` (with `--window`): the test IME's APK, for the window test's text input part.
+    ime: ?[]const u8 = null,
 };
+
+/// An APK and whether it must hold a dex.
+const Dex = struct { path: []const u8, want: bool };
 
 /// An APK to install and start, and the log line that says its native side ran.
 const Apk = struct { path: []const u8, package: []const u8, tag: []const u8, expect: []const u8 };
@@ -175,10 +183,12 @@ const Apk = struct { path: []const u8, package: []const u8, tag: []const u8, exp
 const Exe = struct { abi: Abi, path: []const u8 };
 
 /// The arguments after the program name; null unless they are an optional `--platform-tools <dir>` and one of: at least one
-/// `--exe <abi> <path>`, one `--apk <path> <package> <tag> <text>`, or one `--window <path> <package> <tag>`.
+/// `--exe <abi> <path>`, one `--apk <path> <package> <tag> <text>` with any `--dex <path> yes|no`, or one `--window <path>
+/// <package> <tag>` with an optional `--ime <path>`.
 fn parseArgs(arena: Allocator, argv: []const []const u8) !?Args {
     var args: Args = .{ .exes = &.{} };
     var exes: std.ArrayList(Exe) = .empty;
+    var dex: std.ArrayList(Dex) = .empty;
     var i: usize = 0;
     while (i < argv.len) {
         if (std.mem.eql(u8, argv[i], "--platform-tools") and i + 1 < argv.len) {
@@ -194,11 +204,22 @@ fn parseArgs(arena: Allocator, argv: []const []const u8) !?Args {
         } else if (std.mem.eql(u8, argv[i], "--window") and i + 3 < argv.len and args.window == null) {
             args.window = .{ .path = argv[i + 1], .package = argv[i + 2], .tag = argv[i + 3], .expect = "" };
             i += 4;
+        } else if (std.mem.eql(u8, argv[i], "--dex") and i + 2 < argv.len) {
+            const want = std.mem.eql(u8, argv[i + 2], "yes");
+            if (!want and !std.mem.eql(u8, argv[i + 2], "no")) return null;
+            try dex.append(arena, .{ .path = argv[i + 1], .want = want });
+            i += 3;
+        } else if (std.mem.eql(u8, argv[i], "--ime") and i + 1 < argv.len) {
+            args.ime = argv[i + 1];
+            i += 2;
         } else return null;
     }
     const modes = @as(u8, @intFromBool(exes.items.len != 0)) + @intFromBool(args.apk != null) + @intFromBool(args.window != null);
     if (modes != 1) return null;
+    if (dex.items.len != 0 and args.apk == null) return null;
+    if (args.ime != null and args.window == null) return null;
     args.exes = exes.items;
+    args.dex = dex.items;
     return args;
 }
 
@@ -329,6 +350,43 @@ pub fn keyLines(arena: Allocator, out: []const u8, tag: []const u8) ![]const []c
     return got.items;
 }
 
+/// How many entries of the zip `bytes` (an APK) are dex files (`*.dex`), from its central directory; null when it is not a zip
+/// without ZIP64 records.
+pub fn dexEntries(bytes: []const u8) ?usize {
+    const zip = std.zip;
+    const end_at = std.mem.findLast(u8, bytes, &zip.end_record_sig) orelse return null;
+    if (bytes.len - end_at < @sizeOf(zip.EndRecord)) return null;
+    const end = std.mem.bytesToValue(zip.EndRecord, bytes[end_at..][0..@sizeOf(zip.EndRecord)]);
+    var at: usize = end.central_directory_offset;
+    var n: usize = 0;
+    for (0..end.record_count_total) |_| {
+        if (at > bytes.len or bytes.len - at < @sizeOf(zip.CentralDirectoryFileHeader)) return null;
+        const cd = std.mem.bytesToValue(zip.CentralDirectoryFileHeader, bytes[at..][0..@sizeOf(zip.CentralDirectoryFileHeader)]);
+        if (!std.mem.eql(u8, &cd.signature, &zip.central_file_header_sig)) return null;
+        const name_at = at + @sizeOf(zip.CentralDirectoryFileHeader);
+        if (bytes.len - name_at < cd.filename_len) return null;
+        n += @intFromBool(std.mem.endsWith(u8, bytes[name_at..][0..cd.filename_len], ".dex"));
+        at = name_at + @as(usize, cd.filename_len) + cd.extra_len + cd.comment_len;
+    }
+    return n;
+}
+
+/// The window demo's `text <hex>`, `preedit ...` and `focus <bool>` lines under `tag` in `logcat -d` output `out`, in order, as
+/// what follows the tag.
+pub fn imeLines(arena: Allocator, out: []const u8, tag: []const u8) ![]const []const u8 {
+    var got: std.ArrayList([]const u8) = .empty;
+    var lines = std.mem.splitScalar(u8, out, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        for ([_][]const u8{ "text ", "preedit ", "focus " }) |word| {
+            if (!logHas(line, tag, word)) continue;
+            try got.append(arena, line[std.mem.indexOf(u8, line, word).?..]);
+            break;
+        }
+    }
+    return got.items;
+}
+
 /// The physical size in `wm size` output (`Physical size: 1080x2400`, maybe followed by an override).
 pub fn physicalSize(out: []const u8) ?[2]u32 {
     const key = "Physical size: ";
@@ -378,19 +436,20 @@ fn white(shot: Screencap, x: u32, y: u32) bool {
 /// The window test (`test-android-window`): installs and starts the demo APK and drives it through HOME and back, a `wm size`,
 /// a rotation, a tap, a swipe, key events, focus loss with keys down and (on an emulator) two fingers and a hardware keyboard,
 /// checking its log and screenshots (`docs/design/android.md`, "Tests").
-fn runWindow(arena: Allocator, io: std.Io, adb: []const u8, serial: []const u8, apk: Apk) !void {
+fn runWindow(arena: Allocator, io: std.Io, adb: []const u8, serial: []const u8, apk: Apk, ime: ?[]const u8) !void {
     const installed = try run(arena, io, &.{ adb, "-s", serial, "install", "-r", "-t", try adbPath(arena, io, adb, apk.path) });
     if (installed.code != 0) fail("{s}: adb install {s} exited {d}: {s}{s}", .{ serial, apk.path, installed.code, installed.out, installed.err });
     // The panel's own size and orientation, locked, before and after (failures included). It is set while the demo is in front:
     // with a launcher that asks for no sensor in front, the window manager would put back the rotation it had saved.
     const display = "wm size reset; cmd window user-rotation lock 0";
-    const restore = try std.fmt.allocPrint(arena, display ++ "; cmd statusbar collapse; am force-stop {s}", .{apk.package});
+    const restore = try std.fmt.allocPrint(arena, display ++ "; cmd statusbar collapse; am force-stop {s}; setprop " ++ demo_text_prop ++ " none", .{apk.package});
     var d: Driver = .{ .arena = arena, .io = io, .adb = adb, .serial = serial, .apk = apk, .restore = restore };
     const listed = try run(arena, io, &.{ adb, "-s", serial, "shell", "-T", "wm size" });
     const panel = physicalSize(listed.out) orelse fail("{s}: `wm size` said no physical size: {s}", .{ serial, listed.out });
     _ = try run(arena, io, &.{ adb, "-s", serial, "logcat", "-c" });
+    try d.shell("setprop " ++ demo_text_prop ++ " none");
     try d.start();
-    defer d.shell(restore) catch {};
+    defer d.shell(d.restore) catch {};
     try d.shell(display);
 
     const first = try d.waitRendering(panel);
@@ -472,7 +531,16 @@ fn runWindow(arena: Allocator, io: std.Io, adb: []const u8, serial: []const u8, 
     try d.expectKeys("focus back", .listed, &.{"focus true"});
     try d.expectNoMoreKeys("focus back");
     std.debug.print("test-android-window: focus lost with shift_left and a down: both released, then focus false; focus true\n", .{});
+
+    if (ime) |path| try d.textInput(path);
 }
+
+/// The system property that turns the window demo's text input on and off, moves its caret, cancels its composition and makes it
+/// quit (`src/demo_android.zig`).
+const demo_text_prop = "debug.wgz.demo";
+/// The test IME (`tests/android_ime`) and the log tag it writes under.
+const test_ime = "dev.wgz.testime/.TestIme";
+const test_ime_tag = "wgz_testime";
 
 /// `runWindow`'s steps on one device.
 const Driver = struct {
@@ -489,6 +557,167 @@ const Driver = struct {
     pointers_seen: usize = 0,
     /// The `key` and `focus` lines `expectKeys` has taken.
     keys_seen: usize = 0,
+    /// The `text`, `preedit` and `focus` lines `expectIme` has taken.
+    ime_seen: usize = 0,
+    /// The test IME's log lines `waitIme` has taken.
+    testime_seen: usize = 0,
+
+    /// Text input through the test IME at `ime_apk`, selected for the part and the previous IME put back after it: `input text`
+    /// types no text while text input is off and does once it is on; the IME is started, shown and told the caret; a Korean
+    /// syllable composes and commits after an empty preedit; finishing keeps the composition, a selection moves its cursor, and
+    /// deleting is Backspace; a cancel discards and silences the connection that composed; focus loss commits wgz's copy before
+    /// `focus false` and the old connection cannot commit it again; text input off discards and hides the IME.
+    fn textInput(d: *Driver, ime_apk: []const u8) !void {
+        const installed = try run(d.arena, d.io, &.{ d.adb, "-s", d.serial, "install", "-r", "-t", try adbPath(d.arena, d.io, d.adb, ime_apk) });
+        if (installed.code != 0) d.die("{s}: adb install {s} exited {d}: {s}{s}", .{ d.serial, ime_apk, installed.code, installed.out, installed.err });
+        const prev = try run(d.arena, d.io, &.{ d.adb, "-s", d.serial, "shell", "-T", "settings get secure default_input_method" });
+        const old = std.mem.trim(u8, prev.out, " \r\n");
+        if (old.len != 0 and !std.mem.eql(u8, old, "null")) d.restore = try std.fmt.allocPrint(d.arena, "{s}; ime set {s}", .{ d.restore, old });
+        try d.shell("ime enable " ++ test_ime ++ " && ime set " ++ test_ime ++ " && logcat -b crash -c");
+        d.keys_seen = (try keyLines(d.arena, try d.log(), d.apk.tag)).len;
+        d.ime_seen = (try imeLines(d.arena, try d.log(), d.apk.tag)).len;
+        d.testime_seen = (try d.logOf(test_ime_tag)).len;
+
+        try d.shell("input text ab");
+        try d.expectKeys("input text ab with text input off", .listed, &.{ "down a 97 0", "up a 97 0", "down b 98 0", "up b 98 0" });
+        try d.expectNoMoreIme("input text ab with text input off");
+
+        try d.shell("setprop " ++ demo_text_prop ++ " on");
+        try d.waitIme("start type 1");
+        try d.waitIme("shown");
+        try d.waitIme("caret 100 300 360");
+        try d.shell("setprop " ++ demo_text_prop ++ " moved");
+        try d.waitIme("caret 200 500 560");
+        std.debug.print("test-android-window: text input on: the IME started as text, shown, the caret at 100,300 to 360, then 200,500\n", .{});
+
+        try d.shell("input text hi");
+        try d.expectKeys("input text hi", .listed, &.{ "down h 104 0", "up h 104 0", "down i 105 0", "up i 105 0" });
+        try d.expectIme("input text hi", &.{ "text 68", "text 69" });
+        std.debug.print("test-android-window: input text hi: the keys, and text h and i\n", .{});
+
+        for ([_][]const u8{ "314e", "d558", "d55c" }) |syllable| try d.imeOp("compose", syllable, "");
+        try d.imeOp("commit", "d55c", "");
+        try d.expectIme("composing 한", &.{ "preedit 314e 3..3", "preedit d558 3..3", "preedit d55c 3..3", "preedit -", "text d55c" });
+        std.debug.print("test-android-window: ㅎ 하 한 composed, then an empty preedit and 한 committed\n", .{});
+
+        try d.imeOp("compose", "61,62", "");
+        try d.imeOp("select", "", "--ei n 0 --ei cursor 1");
+        try d.imeOp("finish", "", "");
+        try d.expectIme("finishing ab", &.{ "preedit 61.62 2..2", "preedit 61.62 0..1", "preedit -", "text 61", "text 62" });
+        try d.imeOp("delete", "", "--ei n 1 --ei after 1");
+        try d.expectKeys("deleting one each side of the caret", .listed, &.{ "down backspace 0 0", "up backspace 0 0", "down delete 0 0", "up delete 0 0" });
+        std.debug.print("test-android-window: ab selected and finished as text; deleting is Backspace and Delete\n", .{});
+
+        try d.imeOp("compose", "ac00", "");
+        try d.expectIme("composing 가", &.{"preedit ac00 3..3"});
+        try d.shell("setprop " ++ demo_text_prop ++ " cancel1");
+        try d.expectIme("cancelling", &.{"preedit -"});
+        try d.waitIme("start type 1");
+        try d.imeOp("stale", "ac00", "");
+        try d.imeOp("commit", "7a", "");
+        try d.expectIme("committing after the cancel", &.{"text 7a"});
+        try d.expectNoMoreIme("the cancel");
+        std.debug.print("test-android-window: cancel: an empty preedit, the IME restarted, the old connection's commit dropped\n", .{});
+
+        try d.imeOp("compose", "d55c", "");
+        try d.expectIme("composing 한 again", &.{"preedit d55c 3..3"});
+        try d.shell("cmd statusbar expand-notifications");
+        try d.expectIme("focus lost while composing", &.{ "preedit -", "text d55c", "focus false" });
+        try d.imeOp("stale", "d55c", "");
+        try d.shell("cmd statusbar collapse");
+        try d.expectIme("focus back", &.{"focus true"});
+        try d.waitIme("start type 1");
+        try d.imeOp("commit", "71", "");
+        try d.expectIme("committing after focus came back", &.{"text 71"});
+        try d.expectNoMoreIme("focus back");
+        std.debug.print("test-android-window: focus loss commits 한 before focus false; the old connection's commit dropped; a new one works\n", .{});
+
+        try d.imeOp("compose", "b098", "");
+        try d.expectIme("composing 나", &.{"preedit b098 3..3"});
+        try d.shell("setprop " ++ demo_text_prop ++ " off");
+        try d.expectIme("text input off", &.{"preedit -"});
+        try d.waitIme("hidden");
+        d.keys_seen = (try keyLines(d.arena, try d.log(), d.apk.tag)).len;
+        try d.shell("input text c");
+        try d.expectKeys("input text c with text input off again", .listed, &.{ "down c 99 0", "up c 99 0" });
+        try d.expectNoMoreIme("text input off");
+        std.debug.print("test-android-window: text input off: an empty preedit, the IME hidden, keys type no text\n", .{});
+
+        // The activity finishing with the view made: the host detaches it in `onDestroy`, which the window going follows.
+        try d.shell("setprop " ++ demo_text_prop ++ " quit");
+        try d.waitLine("closing");
+        var waited: u32 = 0;
+        while (true) : (waited += 250) {
+            const acts = try run(d.arena, d.io, &.{ d.adb, "-s", d.serial, "shell", "-T", "dumpsys window windows" });
+            if (std.mem.indexOf(u8, acts.out, d.apk.package) == null) break;
+            if (waited >= log_wait_ms) d.die("{s}: the demo quit but its window is still listed after {d} ms", .{ d.serial, log_wait_ms });
+            try d.io.sleep(.fromMilliseconds(250), .awake);
+        }
+        const crashes = try run(d.arena, d.io, &.{ d.adb, "-s", d.serial, "logcat", "-d", "-b", "crash" });
+        if (std.mem.indexOf(u8, crashes.out, d.apk.package) != null) d.die("{s}: the demo crashed:\n{s}", .{ d.serial, crashes.out });
+        std.debug.print("test-android-window: quit with text input made: the activity finished, no crash\n", .{});
+    }
+
+    /// `logcat -d -s <tag>:V`, as lines.
+    fn logOf(d: Driver, tag: []const u8) ![]const []const u8 {
+        const filter = try std.fmt.allocPrint(d.arena, "{s}:V", .{tag});
+        const out = (try run(d.arena, d.io, &.{ d.adb, "-s", d.serial, "logcat", "-d", "-s", filter })).out;
+        var lines: std.ArrayList([]const u8) = .empty;
+        var it = std.mem.splitScalar(u8, out, '\n');
+        while (it.next()) |raw| {
+            const line = std.mem.trimEnd(u8, raw, "\r");
+            const marker = try std.fmt.allocPrint(d.arena, " {s}: ", .{tag});
+            if (std.mem.indexOf(u8, line, marker) != null) try lines.append(d.arena, line);
+        }
+        return lines.items;
+    }
+
+    /// Waits for a test IME line holding `text` after those taken, and takes every line up to it.
+    fn waitIme(d: *Driver, text: []const u8) !void {
+        var waited: u32 = 0;
+        while (true) : (waited += 250) {
+            const lines = try d.logOf(test_ime_tag);
+            for (lines[@min(d.testime_seen, lines.len)..], d.testime_seen..) |l, i| {
+                if (std.mem.indexOf(u8, l, text) == null) continue;
+                d.testime_seen = i + 1;
+                return;
+            }
+            if (waited >= log_wait_ms) d.die("{s}: the test IME logged no \"{s}\" in {d} ms; its log:\n{s}", .{ d.serial, text, log_wait_ms, try std.mem.join(d.arena, "\n", lines) });
+            try d.io.sleep(.fromMilliseconds(250), .awake);
+        }
+    }
+
+    /// Has the test IME do `op` with the code points `hex` and the further `am` extras `extra`, and waits until it has.
+    fn imeOp(d: *Driver, op: []const u8, hex: []const u8, extra: []const u8) !void {
+        const text = if (hex.len == 0) "" else try std.fmt.allocPrint(d.arena, " --es text {s}", .{hex});
+        try d.shell(try std.fmt.allocPrint(d.arena, "am broadcast -a dev.wgz.testime.OP -p dev.wgz.testime --es op {s}{s} {s} >/dev/null", .{ op, text, extra }));
+        try d.waitIme(try std.fmt.allocPrint(d.arena, "op {s} done", .{op}));
+    }
+
+    /// Waits for `want.len` `imeLines` after those taken, takes them, and fails unless they are `want`.
+    fn expectIme(d: *Driver, what: []const u8, want: []const []const u8) !void {
+        var waited: u32 = 0;
+        while (true) : (waited += 250) {
+            const all = try imeLines(d.arena, try d.log(), d.apk.tag);
+            const got = all[@min(d.ime_seen, all.len)..];
+            if (got.len >= want.len) {
+                d.ime_seen += want.len;
+                for (got[0..want.len], want) |g, w| {
+                    if (!std.mem.eql(u8, g, w)) d.die("{s}: {s} gave \"{s}\", not \"{s}\"", .{ d.serial, what, try std.mem.join(d.arena, ", ", got), try std.mem.join(d.arena, ", ", want) });
+                }
+                return;
+            }
+            if (waited >= log_wait_ms) d.die("{s}: {s}: {d} of {d} text, preedit and focus lines in {d} ms: \"{s}\"", .{ d.serial, what, got.len, want.len, log_wait_ms, try std.mem.join(d.arena, ", ", got) });
+            try d.io.sleep(.fromMilliseconds(250), .awake);
+        }
+    }
+
+    /// Fails if an `imeLines` line comes after those taken, within half a second.
+    fn expectNoMoreIme(d: *Driver, after: []const u8) !void {
+        try d.io.sleep(.fromMilliseconds(500), .awake);
+        const all = try imeLines(d.arena, try d.log(), d.apk.tag);
+        if (all.len > d.ime_seen) d.die("{s}: after {s}, more: \"{s}\"", .{ d.serial, after, try std.mem.join(d.arena, ", ", all[d.ime_seen..]) });
+    }
 
     /// Puts the display back and fails.
     fn die(d: Driver, comptime fmt: []const u8, args: anytype) noreturn {
@@ -678,7 +907,14 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const env = init.environ_map;
     const argv = try init.minimal.args.toSlice(arena);
-    const args = (try parseArgs(arena, argv[1..])) orelse fail("usage: android_test [--platform-tools <dir>] ((--exe <abi> <path>)... | --apk <path> <package> <log tag> <text> | --window <path> <package> <log tag>)", .{});
+    const args = (try parseArgs(arena, argv[1..])) orelse fail("usage: android_test [--platform-tools <dir>] ((--exe <abi> <path>)... | --apk <path> <package> <log tag> <text> (--dex <path> yes|no)... | --window <path> <package> <log tag> [--ime <path>])", .{});
+
+    for (args.dex) |d| {
+        const bytes = std.Io.Dir.cwd().readFileAlloc(io, d.path, arena, .unlimited) catch |e| fail("{s}: {t}", .{ d.path, e });
+        const n = dexEntries(bytes) orelse fail("{s} is not an APK", .{d.path});
+        if ((n != 0) != d.want) fail("{s} holds {d} dex files; it should hold {s}", .{ d.path, n, if (d.want) "one" else "none" });
+        std.debug.print("test-android-apk: {s}: {d} dex, as it should\n", .{ d.path, n });
+    }
 
     const adb = (try findAdb(arena, io, env, args.platform_tools)) orelse if (args.platform_tools) |dir|
         fail("no adb in {s} (-Dandroid-platform-tools)", .{dir})
@@ -697,7 +933,7 @@ pub fn main(init: std.process.Init) !void {
     };
 
     if (args.apk) |apk| return runApk(arena, io, adb, serial, apk);
-    if (args.window) |apk| return runWindow(arena, io, adb, serial, apk);
+    if (args.window) |apk| return runWindow(arena, io, adb, serial, apk, args.ime);
 
     const props = try run(arena, io, &.{ adb, "-s", serial, "shell", "-T", "getprop ro.product.cpu.abilist; getprop ro.build.version.sdk; getprop ro.product.model" });
     if (props.code != 0) fail("{s}: getprop exited {d}: {s}", .{ serial, props.code, props.err });
@@ -913,6 +1149,66 @@ test "parseArgs: an APK with its package and the log line, instead of exes" {
     try std.testing.expectEqualStrings("native side up", a.apk.?.expect);
     try std.testing.expectEqual(@as(?Args, null), try parseArgs(arena.allocator(), &.{ "--apk", "/d.apk", "dev.wgz.demo", "wgz_demo" }));
     try std.testing.expectEqual(@as(?Args, null), try parseArgs(arena.allocator(), &.{ "--apk", "/d.apk", "p", "t", "x", "--exe", "x86_64", "/a" }));
+}
+
+test "parseArgs: --dex checks go with --apk, --ime with --window" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = (try parseArgs(arena.allocator(), &.{ "--apk", "/p.apk", "dev.wgz.demo.plain", "wgz_demo", "up", "--dex", "/p.apk", "no", "--dex", "/d.apk", "yes" })).?;
+    try std.testing.expectEqual(@as(usize, 2), a.dex.len);
+    try std.testing.expectEqualStrings("/d.apk", a.dex[1].path);
+    try std.testing.expect(!a.dex[0].want and a.dex[1].want);
+    try std.testing.expectEqual(@as(?Args, null), try parseArgs(arena.allocator(), &.{ "--apk", "/p.apk", "p", "t", "x", "--dex", "/p.apk", "maybe" }));
+    try std.testing.expectEqual(@as(?Args, null), try parseArgs(arena.allocator(), &.{ "--window", "/d.apk", "p", "t", "--dex", "/p.apk", "no" }));
+    const w = (try parseArgs(arena.allocator(), &.{ "--window", "/d.apk", "dev.wgz.demo", "wgz_demo", "--ime", "/ime.apk" })).?;
+    try std.testing.expectEqualStrings("/ime.apk", w.ime.?);
+    try std.testing.expectEqual(@as(?Args, null), try parseArgs(arena.allocator(), &.{ "--apk", "/p.apk", "p", "t", "x", "--ime", "/ime.apk" }));
+}
+
+test "dexNames: the dex entries of a zip's central directory" {
+    const gpa = std.testing.allocator;
+    var zip_bytes: std.ArrayList(u8) = .empty;
+    defer zip_bytes.deinit(gpa);
+    const names = [_][]const u8{ "AndroidManifest.xml", "classes.dex", "lib/x86_64/libwgz_demo.so", "classes2.dex" };
+    var central: std.ArrayList(u8) = .empty;
+    defer central.deinit(gpa);
+    for (names) |n| {
+        var cd: std.zip.CentralDirectoryFileHeader = std.mem.zeroes(std.zip.CentralDirectoryFileHeader);
+        cd.signature = std.zip.central_file_header_sig;
+        cd.filename_len = @intCast(n.len);
+        try central.appendSlice(gpa, std.mem.asBytes(&cd));
+        try central.appendSlice(gpa, n);
+    }
+    try zip_bytes.appendSlice(gpa, central.items);
+    var end: std.zip.EndRecord = std.mem.zeroes(std.zip.EndRecord);
+    end.signature = std.zip.end_record_sig;
+    end.record_count_disk = names.len;
+    end.record_count_total = names.len;
+    end.central_directory_size = @intCast(central.items.len);
+    try zip_bytes.appendSlice(gpa, std.mem.asBytes(&end));
+    try std.testing.expectEqual(@as(?usize, 2), dexEntries(zip_bytes.items));
+    try std.testing.expectEqual(@as(?usize, null), dexEntries("not a zip"));
+}
+
+test "imeLines: the demo's text, preedit and focus lines, in order" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const out =
+        \\12-07 15:04:27.185 15834 15879 I wgz_demo: key down a char 97 mods 0 repeat false
+        \\12-07 15:04:27.186 15834 15879 I wgz_demo: text 61
+        \\12-07 15:04:27.187 15834 15879 I wgz_demo: preedit d558 3..3
+        \\12-07 15:04:27.188 15834 15879 I other: text 62
+        \\12-07 15:04:27.189 15834 15879 I wgz_demo: preedit -
+        \\12-07 15:04:27.190 15834 15879 I wgz_demo: focus false
+        \\12-07 15:04:27.191 15834 15879 I wgz_demo: ime on
+        \\
+    ;
+    const got = try imeLines(arena.allocator(), out, "wgz_demo");
+    try std.testing.expectEqual(@as(usize, 4), got.len);
+    try std.testing.expectEqualStrings("text 61", got[0]);
+    try std.testing.expectEqualStrings("preedit d558 3..3", got[1]);
+    try std.testing.expectEqualStrings("preedit -", got[2]);
+    try std.testing.expectEqualStrings("focus false", got[3]);
 }
 
 test "parseArgs: --window takes the APK, its package and log tag, alone" {

@@ -297,22 +297,30 @@ pub fn build(b: *std.Build) !void {
             }) });
             lib.*.setLibCFile(androidLibcFile(b, ndk, at));
         }
-        const demo_apk = apkFor(b, b, .{ .name = "wgz_demo", .package = "dev.wgz.demo", .libs = &demo_libs, .sdk = android_sdk, .jdk = android_jdk });
+        // The demo with text input, and the same libraries packaged without it (`dev.wgz.demo.plain`), which holds no dex.
+        const demo_apk = apkFor(b, b, .{ .name = "wgz_demo", .package = "dev.wgz.demo", .libs = &demo_libs, .sdk = android_sdk, .jdk = android_jdk, .text_input = true });
+        const plain_apk = apkFor(b, b, .{ .name = "wgz_demo", .package = "dev.wgz.demo.plain", .libs = &demo_libs, .sdk = android_sdk, .jdk = android_jdk });
         b.step("android-demo", "Build the Android demo APK into zig-out/android (-Dandroid-sdk, -Dandroid-jdk)").dependOn(&b.addInstallFile(demo_apk, "android/wgz_demo.apk").step);
         const run_apk = b.addRunArtifact(b.addExecutable(.{ .name = "android_test", .root_module = hostTool(b, "tools/android_test.zig", &.{}) }));
         if (platform_tools) |dir| run_apk.addArgs(&.{ "--platform-tools", dir });
         run_apk.addArg("--apk");
+        run_apk.addFileArg(plain_apk);
+        run_apk.addArgs(&.{ "dev.wgz.demo.plain", "wgz_demo", "native side up" });
+        run_apk.addArg("--dex");
+        run_apk.addFileArg(plain_apk);
+        run_apk.addArgs(&.{ "no", "--dex" });
         run_apk.addFileArg(demo_apk);
-        run_apk.addArgs(&.{ "dev.wgz.demo", "wgz_demo", "native side up" });
+        run_apk.addArg("yes");
         run_apk.has_side_effects = true;
-        b.step("test-android-apk", "Install the Android demo APK on the attached device or emulator and wait for its log line").dependOn(&run_apk.step);
+        b.step("test-android-apk", "Check the demo APKs' dex (none without text input), install the one without and wait for its log line").dependOn(&run_apk.step);
         const run_window = b.addRunArtifact(b.addExecutable(.{ .name = "android_test", .root_module = hostTool(b, "tools/android_test.zig", &.{}) }));
         if (platform_tools) |dir| run_window.addArgs(&.{ "--platform-tools", dir });
         run_window.addArg("--window");
         run_window.addFileArg(demo_apk);
-        run_window.addArgs(&.{ "dev.wgz.demo", "wgz_demo" });
+        run_window.addArgs(&.{ "dev.wgz.demo", "wgz_demo", "--ime" });
+        run_window.addFileArg(testImeApk(b, android_sdk, android_jdk));
         run_window.has_side_effects = true;
-        b.step("test-android-window", "Drive the Android demo through HOME and back, wm size, a rotation, pointer and key input, checking its log and screenshots").dependOn(&run_window.step);
+        b.step("test-android-window", "Drive the Android demo through HOME and back, wm size, a rotation, pointer, key and IME input, checking its log and screenshots").dependOn(&run_window.step);
     }
 
     // Zig side for wasm32-freestanding: compiles only, no wgpu-native.
@@ -1308,6 +1316,10 @@ pub const AndroidApk = struct {
     libs: []const *std.Build.Step.Compile,
     /// A manifest to use instead of the generated one (`src/build/android_apk.zig`, `manifestXml`).
     manifest: ?std.Build.LazyPath = null,
+    /// Packages wgz's text input view (`src/android/TextInput.java`, compiled with the JDK's `javac` and the build-tools' D8), which
+    /// `android.HostWindow.setTextInput` needs; the generated manifest then says the APK has code. Without it the APK holds no
+    /// dex.
+    text_input: bool = false,
     /// `androidSdkOption`.
     sdk: []const u8,
     /// `androidJdkOption`.
@@ -1350,10 +1362,33 @@ fn apkFor(owner: *std.Build, wgz_b: *std.Build, opts: AndroidApk) std.Build.Lazy
         run.addArg("--manifest");
         run.addFileArg(m);
     }
+    if (opts.text_input) {
+        run.addArg("--java");
+        run.addFileArg(wgz_b.path("src/android/TextInput.java"));
+    }
     run.addArg("--work");
     _ = run.addOutputDirectoryArg("work");
     run.addArg("--out");
     return run.addOutputFileArg(owner.fmt("{s}.apk", .{opts.name}));
+}
+
+/// The test IME (`tests/android_ime`): an input method service with no native code that `test-android-window` selects and
+/// drives over broadcasts, to compose text into the demo through its `InputConnection`.
+fn testImeApk(b: *std.Build, sdk: []const u8, jdk: []const u8) std.Build.LazyPath {
+    const run = b.addRunArtifact(b.addExecutable(.{ .name = "android_apk", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/build/android_apk.zig"),
+        .target = b.graph.host,
+    }) }));
+    run.addArgs(&.{ "--sdk", sdk, "--jdk", jdk, "--name", "wgz_testime", "--package", "dev.wgz.testime", "--min-sdk", "29", "--manifest" });
+    run.addFileArg(b.path("tests/android_ime/AndroidManifest.xml"));
+    run.addArg("--res");
+    run.addDirectoryArg(b.path("tests/android_ime/res"));
+    run.addArg("--java");
+    run.addFileArg(b.path("tests/android_ime/TestIme.java"));
+    run.addArg("--work");
+    _ = run.addOutputDirectoryArg("work");
+    run.addArg("--out");
+    return run.addOutputFileArg("wgz_testime.apk");
 }
 
 /// NDK sysroot (bionic headers and per-API stubs) under the NDK root `ndk`. Public so consumers share the one lookup through `@import("wgz")`.

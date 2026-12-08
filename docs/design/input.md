@@ -50,6 +50,7 @@ Before this, neither `setTextInput(false)` nor focus loss cancelled (Win32 detac
   - The window thread clears the posted-message flag with a swap, not a store: a store can be ordered after its loads of the request, and a caller that still saw the flag set would post nothing.
 - X11: `linux-window.md`, IME.
 - Wayland (W4): `disable`, `commit`, `enable`, the rectangle, `commit`; text-input-v3 resets its state on `enable`. macOS: `discardMarkedText` and the clearing `preedit`, as its `setTextInput(false)` already does.
+- Android (W5): `HostWindow.cancelComposition()`, and the composition is always delivered as `preedit` (`android.md`, "Window, input and lifecycle"). The connection that composed is silenced and the IME's input restarted (`InputMethodManager.restartInput`), so it forgets the composition.
 - Web: `web.cancelComposition()`; the shim swallows the `compositionend` data of the composition it ended.
 
 ## A fake IME on Windows (01M972PRC)

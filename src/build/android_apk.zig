@@ -2,12 +2,15 @@
 //! (`androidApk` in `build.zig`, docs/design/android.md, "Build and packaging").
 //!
 //! usage: android_apk --sdk <root> --jdk <dir> --name <name> --package <package> --min-sdk <n> [--manifest <file>]
-//!                    --work <dir> --out <apk> (--lib <abi> <path>)...
+//!                    [--res <dir>] --work <dir> --out <apk> (--lib <abi> <path>)... (--java <source>)...
 //!
 //! - The newest `<root>/build-tools/<version>` with `aapt2`, `zipalign` and `lib/apksigner.jar`, and the newest
 //!   `<root>/platforms/android-<n>/android.jar`; `<dir>/bin/java` and `keytool` run `apksigner` and make the key.
-//! - The manifest is `--manifest` or `manifestXml`'s (a `NativeActivity` loading `lib<name>.so`, no code), linked against the
-//!   platform's `android.jar` by `aapt2 link --debug-mode`.
+//! - The manifest is `--manifest` or `manifestXml`'s (a `NativeActivity` loading `lib<name>.so`, with code only when there is
+//!   Java), linked against the platform's `android.jar` by `aapt2 link --debug-mode`, with the resources of `--res` (compiled by
+//!   `aapt2 compile`) when given.
+//! - Java sources (`--java`) are compiled by the JDK's `javac` against `android.jar` and dexed by the build-tools' `lib/d8.jar`
+//!   into `classes.dex`; without any the APK holds no dex.
 //! - Each library goes in as `lib/<abi>/lib<name>.so`, stored uncompressed so it loads straight from the APK; then
 //!   `zipalign -P 16` (16 KB pages, Android 15 devices) and `apksigner` with the debug key `~/.android/debug.keystore`, which is
 //!   made with the SDK's usual alias and passwords when missing, so every debug build on the machine signs alike.
@@ -41,17 +44,20 @@ pub const ManifestOptions = struct {
     package: []const u8,
     min_sdk: u32,
     target_sdk: u32,
+    /// The APK carries `classes.dex` (Java built with `--java`, such as wgz's text input view).
+    has_code: bool = false,
 };
 
-/// The manifest of an APK with no code whose one activity is `android.app.NativeActivity` loading `lib<name>.so`. It handles
-/// its own rotation, resizing and keyboard changes (the window is resized, the activity is not recreated) and needs Vulkan 1.1.
+/// The manifest of an APK whose one activity is `android.app.NativeActivity` loading `lib<name>.so`, with no code unless
+/// `has_code`. It handles its own rotation, resizing and keyboard changes (the window is resized, the activity is not
+/// recreated) and needs Vulkan 1.1.
 pub fn manifestXml(gpa: Allocator, o: ManifestOptions) ![]u8 {
     return std.fmt.allocPrint(gpa,
         \\<?xml version="1.0" encoding="utf-8"?>
         \\<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="{[package]s}" android:versionCode="1" android:versionName="1.0">
         \\    <uses-sdk android:minSdkVersion="{[min]d}" android:targetSdkVersion="{[target]d}"/>
         \\    <uses-feature android:name="android.hardware.vulkan.version" android:version="0x401000" android:required="true"/>
-        \\    <application android:label="{[name]s}" android:hasCode="false">
+        \\    <application android:label="{[name]s}" android:hasCode="{[code]}">
         \\        <activity android:name="android.app.NativeActivity" android:exported="true"
         \\                  android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|density|uiMode">
         \\            <meta-data android:name="android.app.lib_name" android:value="{[name]s}"/>
@@ -63,7 +69,7 @@ pub fn manifestXml(gpa: Allocator, o: ManifestOptions) ![]u8 {
         \\    </application>
         \\</manifest>
         \\
-    , .{ .package = o.package, .min = o.min_sdk, .target = o.target_sdk, .name = o.name });
+    , .{ .package = o.package, .min = o.min_sdk, .target = o.target_sdk, .name = o.name, .code = o.has_code });
 }
 
 /// The API level of a platform directory name (`android-36`, `android-37.0`), or null for another name.
@@ -159,6 +165,10 @@ const Args = struct {
     work: []const u8,
     out: []const u8,
     libs: []const Lib,
+    /// Java sources, compiled into the APK's `classes.dex`.
+    java: []const []const u8,
+    /// A resource directory (`res/`) for `aapt2 compile`.
+    res: ?[]const u8,
 };
 
 /// A native library and its ABI.
@@ -175,6 +185,8 @@ fn parseArgs(arena: Allocator, argv: []const []const u8) !?Args {
     var work: ?[]const u8 = null;
     var out: ?[]const u8 = null;
     var libs: std.ArrayList(Lib) = .empty;
+    var java: std.ArrayList([]const u8) = .empty;
+    var res: ?[]const u8 = null;
     var i: usize = 0;
     while (i < argv.len) : (i += 2) {
         if (i + 1 >= argv.len) return null;
@@ -196,12 +208,16 @@ fn parseArgs(arena: Allocator, argv: []const []const u8) !?Args {
             work = v;
         } else if (std.mem.eql(u8, flag, "--out")) {
             out = v;
+        } else if (std.mem.eql(u8, flag, "--java")) {
+            try java.append(arena, v);
+        } else if (std.mem.eql(u8, flag, "--res")) {
+            res = v;
         } else if (std.mem.eql(u8, flag, "--lib") and i + 2 < argv.len) {
             try libs.append(arena, .{ .abi = std.meta.stringToEnum(Abi, v) orelse return null, .path = argv[i + 2] });
             i += 1;
         } else return null;
     }
-    if (libs.items.len == 0) return null;
+    if (libs.items.len == 0 and java.items.len == 0) return null;
     return .{
         .sdk = sdk orelse return null,
         .jdk = jdk orelse return null,
@@ -212,6 +228,8 @@ fn parseArgs(arena: Allocator, argv: []const []const u8) !?Args {
         .work = work orelse return null,
         .out = out orelse return null,
         .libs = libs.items,
+        .java = java.items,
+        .res = res,
     };
 }
 
@@ -289,6 +307,39 @@ const Runner = struct {
     }
 };
 
+/// What `dexOf` needs: the tools, the platform and the sources.
+const Dex = struct { java: []const u8, javac: []const u8, d8: []const u8, android_jar: []const u8, min_sdk: u32, work: []const u8, sources: []const []const u8 };
+
+/// `classes.dex` of the Java sources: `javac --release 11` against `android.jar` into `<work>/classes`, then D8 (from the
+/// build-tools' `d8.jar`, as `d8.bat` runs it) over every class file there.
+fn dexOf(r: Runner, d: Dex) ![]u8 {
+    const cwd = Io.Dir.cwd();
+    const classes = try std.fs.path.join(r.arena, &.{ d.work, "classes" });
+    const dex_dir = try std.fs.path.join(r.arena, &.{ d.work, "dex" });
+    for ([_][]const u8{ classes, dex_dir }) |dir| {
+        cwd.deleteTree(r.io, dir) catch {};
+        try cwd.createDirPath(r.io, dir);
+    }
+    var javac: std.ArrayList([]const u8) = .empty;
+    try javac.appendSlice(r.arena, &.{ d.javac, "--release", "11", "-classpath", try r.path(d.javac, d.android_jar), "-d", try r.path(d.javac, classes) });
+    for (d.sources) |src| try javac.append(r.arena, try r.path(d.javac, src));
+    try r.run(javac.items);
+
+    var d8: std.ArrayList([]const u8) = .empty;
+    const min_api = try std.fmt.allocPrint(r.arena, "{d}", .{d.min_sdk});
+    try d8.appendSlice(r.arena, &.{ d.java, "-cp", try r.path(d.java, d.d8), "com.android.tools.r8.D8", "--min-api", min_api, "--lib", try r.path(d.java, d.android_jar), "--output", try r.path(d.java, dex_dir) });
+    var dir = try cwd.openDir(r.io, classes, .{ .iterate = true });
+    defer dir.close(r.io);
+    var walker = try dir.walk(r.arena);
+    defer walker.deinit();
+    while (try walker.next(r.io)) |e| {
+        if (e.kind != .file or !std.mem.endsWith(u8, e.path, ".class")) continue;
+        try d8.append(r.arena, try r.path(d.java, try std.fs.path.join(r.arena, &.{ classes, e.path })));
+    }
+    try r.run(d8.items);
+    return cwd.readFileAlloc(r.io, try std.fs.path.join(r.arena, &.{ dex_dir, "classes.dex" }), r.arena, .unlimited);
+}
+
 /// The debug keystore the SDK's own tools use: `~/.android/debug.keystore` (`%USERPROFILE%` on Windows).
 fn debugKeystore(arena: Allocator, env: *const std.process.Environ.Map) ![]const u8 {
     const home = env.get(if (builtin.os.tag == .windows) "USERPROFILE" else "HOME") orelse fail("no home directory for the debug keystore", .{});
@@ -300,7 +351,7 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const argv = try init.minimal.args.toSlice(arena);
     const a = (try parseArgs(arena, argv[1..])) orelse
-        fail("usage: android_apk --sdk <root> --jdk <dir> --name <name> --package <package> --min-sdk <n> [--manifest <file>] --work <dir> --out <apk> (--lib <abi> <path>)...", .{});
+        fail("usage: android_apk --sdk <root> --jdk <dir> --name <name> --package <package> --min-sdk <n> [--manifest <file>] [--res <dir>] --work <dir> --out <apk> (--lib <abi> <path>)... (--java <source>)...", .{});
     const r: Runner = .{ .arena = arena, .io = io };
     const cwd = Io.Dir.cwd();
 
@@ -320,20 +371,34 @@ pub fn main(init: std.process.Init) !void {
 
     const manifest = a.manifest orelse blk: {
         const p = try std.fs.path.join(arena, &.{ a.work, "AndroidManifest.xml" });
-        const text = try manifestXml(arena, .{ .name = a.name, .package = a.package, .min_sdk = a.min_sdk, .target_sdk = platformApi(std.fs.path.basename(pf)).? });
+        const text = try manifestXml(arena, .{ .name = a.name, .package = a.package, .min_sdk = a.min_sdk, .target_sdk = platformApi(std.fs.path.basename(pf)).?, .has_code = a.java.len != 0 });
         try cwd.writeFile(io, .{ .sub_path = p, .data = text });
         break :blk p;
     };
 
     const linked = try std.fs.path.join(arena, &.{ a.work, "linked.apk" });
-    try r.run(&.{ aapt2, "link", "--debug-mode", "-o", try r.path(aapt2, linked), "--manifest", try r.path(aapt2, manifest), "-I", try r.path(aapt2, android_jar) });
+    var link: std.ArrayList([]const u8) = .empty;
+    try link.appendSlice(arena, &.{ aapt2, "link", "--debug-mode", "-o", try r.path(aapt2, linked), "--manifest", try r.path(aapt2, manifest), "-I", try r.path(aapt2, android_jar) });
+    if (a.res) |res| {
+        const flat = try std.fs.path.join(arena, &.{ a.work, "res.zip" });
+        try r.run(&.{ aapt2, "compile", "--dir", try r.path(aapt2, res), "-o", try r.path(aapt2, flat) });
+        try link.append(arena, try r.path(aapt2, flat));
+    }
+    try r.run(link.items);
 
-    const stored = try arena.alloc(Stored, a.libs.len);
-    for (a.libs, stored) |l, *s| s.* = .{
+    var stored: std.ArrayList(Stored) = .empty;
+    for (a.libs) |l| try stored.append(arena, .{
         .name = try std.fmt.allocPrint(arena, "lib/{s}/lib{s}.so", .{ l.abi.dirName(), a.name }),
         .data = try cwd.readFileAlloc(io, l.path, arena, .unlimited),
-    };
-    const merged = addStored(arena, try cwd.readFileAlloc(io, linked, arena, .unlimited), stored) catch |e| fail("{s}: {t}", .{ linked, e });
+    });
+    if (a.java.len != 0) {
+        const javac = (try tool(arena, io, jdk_bin, "javac")) orelse fail("no javac in {s} (-Dandroid-jdk; Java needs a JDK)", .{jdk_bin});
+        const d8 = try std.fs.path.join(arena, &.{ bt, "lib", "d8.jar" });
+        if (!exists(io, d8)) fail("no lib/d8.jar in {s} (-Dandroid-sdk)", .{bt});
+        const dex = try dexOf(r, .{ .java = java, .javac = javac, .d8 = d8, .android_jar = android_jar, .min_sdk = a.min_sdk, .work = a.work, .sources = a.java });
+        try stored.append(arena, .{ .name = "classes.dex", .data = dex });
+    }
+    const merged = addStored(arena, try cwd.readFileAlloc(io, linked, arena, .unlimited), stored.items) catch |e| fail("{s}: {t}", .{ linked, e });
     const unaligned = try std.fs.path.join(arena, &.{ a.work, "unaligned.apk" });
     try cwd.writeFile(io, .{ .sub_path = unaligned, .data = merged });
 
@@ -368,6 +433,12 @@ test "manifestXml: a NativeActivity of the library, no code, the SDK levels" {
     }
     try std.testing.expect(std.mem.startsWith(u8, m, "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<manifest "));
     try std.testing.expect(std.mem.endsWith(u8, m, "</manifest>\n"));
+}
+
+test "manifestXml: an APK with code says so" {
+    const m = try manifestXml(std.testing.allocator, .{ .name = "wgz_demo", .package = "dev.wgz.demo", .min_sdk = 29, .target_sdk = 36, .has_code = true });
+    defer std.testing.allocator.free(m);
+    try std.testing.expect(std.mem.indexOf(u8, m, "<application android:label=\"wgz_demo\" android:hasCode=\"true\">") != null);
 }
 
 test "platformApi reads android-<n> and android-<n>.<m>, nothing else" {
@@ -445,6 +516,19 @@ test "addStored copies an entry followed by a data descriptor whole, and refuses
 
     try std.testing.expectError(error.BadZip, addStored(gpa, "not a zip", &.{}));
     try std.testing.expectError(error.BadZip, addStored(gpa, base[0 .. base.len - 1], &.{}));
+}
+
+test "parseArgs: --java sources and --res, which an APK of Java alone needs no library with" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const java = [_][]const u8{ "--sdk", "/sdk", "--jdk", "/jdk", "--name", "ime", "--package", "dev.wgz.ime", "--min-sdk", "29", "--work", "/w", "--out", "/o.apk", "--java", "/A.java", "--java", "/B.java", "--res", "/res" };
+    const a = (try parseArgs(arena.allocator(), &java)).?;
+    try std.testing.expectEqual(@as(usize, 0), a.libs.len);
+    try std.testing.expectEqual(@as(usize, 2), a.java.len);
+    try std.testing.expectEqualStrings("/B.java", a.java[1]);
+    try std.testing.expectEqualStrings("/res", a.res.?);
+    // Neither a library nor Java: nothing to package.
+    try std.testing.expectEqual(@as(?Args, null), try parseArgs(arena.allocator(), java[0 .. java.len - 6]));
 }
 
 test "parseArgs: every flag but --manifest is required, and at least one library" {

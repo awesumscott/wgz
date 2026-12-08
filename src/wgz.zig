@@ -80,6 +80,7 @@ test {
     _ = @import("android/lifecycle.zig");
     _ = @import("android/motion.zig");
     _ = @import("android/keys.zig");
+    _ = @import("android/text.zig");
     if (!gpu.is_wasm) {
         _ = @import("linux/keysym.zig");
         _ = @import("linux/compose.zig");

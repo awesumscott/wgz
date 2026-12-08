@@ -21,6 +21,8 @@ pub const lifecycle = @import("android/lifecycle.zig");
 pub const motion = @import("android/motion.zig");
 /// Key input: `AKeyEvent`s as records, their keys and characters, and their translation into wgz key events.
 pub const keys = @import("android/keys.zig");
+/// Text input: what the IME does to the Java view's connection, as `text` and `preedit` events.
+pub const text = @import("android/text.zig");
 
 comptime {
     if (!builtin.target.abi.isAndroid()) @compileError("android is Android-only");
@@ -39,7 +41,7 @@ const prio_error = 6;
 /// Writes one line to logcat under the tag `wgz` (or the log scope's name when it is not `default`).
 pub fn logFn(comptime level: std.log.Level, comptime scope: @EnumLiteral(), comptime fmt: []const u8, args: anytype) void {
     var buf: [1024]u8 = undefined;
-    const text = std.mem.printSentinel(&buf, fmt, args, 0) catch blk: {
+    const line = std.mem.printSentinel(&buf, fmt, args, 0) catch blk: {
         // Truncated: keep what fits, still terminated.
         buf[buf.len - 1] = 0;
         break :blk buf[0 .. buf.len - 1 :0];
@@ -51,7 +53,7 @@ pub fn logFn(comptime level: std.log.Level, comptime scope: @EnumLiteral(), comp
         .info => prio_info,
         .debug => prio_debug,
     };
-    _ = __android_log_write(prio, tag.ptr, text.ptr);
+    _ = __android_log_write(prio, tag.ptr, line.ptr);
 }
 
 // ---------------------------------------------------------------- the NDK
@@ -66,6 +68,8 @@ extern "android" fn AConfiguration_delete(config: *anyopaque) void;
 extern "android" fn AConfiguration_fromAssetManager(out: *anyopaque, am: ?*anyopaque) void;
 extern "android" fn AConfiguration_getDensity(config: *anyopaque) i32;
 extern "android" fn ALooper_forThread() ?*anyopaque;
+extern "android" fn ALooper_addFd(looper: ?*anyopaque, fd: c_int, ident: c_int, events: c_int, callback: ?*const LooperCallback, data: ?*anyopaque) c_int;
+extern "android" fn ALooper_removeFd(looper: ?*anyopaque, fd: c_int) c_int;
 extern "android" fn AInputQueue_attachLooper(queue: *anyopaque, looper: ?*anyopaque, ident: c_int, callback: ?*const LooperCallback, data: ?*anyopaque) void;
 extern "android" fn AInputQueue_detachLooper(queue: *anyopaque) void;
 extern "android" fn AInputQueue_getEvent(queue: *anyopaque, out: *?*anyopaque) i32;
@@ -105,6 +109,8 @@ const input_event_key = 1;
 const input_event_motion = 2;
 const axis_vscroll = 9;
 const axis_hscroll = 10;
+const looper_poll_callback = -2;
+const looper_event_input = 1;
 
 const LooperCallback = fn (fd: c_int, events: c_int, data: ?*anyopaque) callconv(.c) c_int;
 const RefreshCallback = fn (period_ns: i64, data: ?*anyopaque) callconv(.c) void;
@@ -159,7 +165,10 @@ pub const Callbacks = extern struct {
 };
 
 /// A JNI `jvalue`.
-const JValue = extern union { i: i32, l: ?*anyopaque, j: i64 };
+const JValue = extern union { z: u8, i: i32, f: f32, l: ?*anyopaque, j: i64 };
+
+/// A JNI `JNINativeMethod`, for `RegisterNatives`.
+const NativeMethod = extern struct { name: [*:0]const u8, signature: [*:0]const u8, fn_ptr: *const anyopaque };
 
 /// The JNI calls `readInsets` and `keyChar` make, by their index in `JNINativeInterface` (`<jni.h>`).
 const Jni = struct {
@@ -221,6 +230,25 @@ const Jni = struct {
         if (self.threw() or mid == null) return null;
         const r = self.call(116, fn (Env, Obj, Obj, [*]const JValue) callconv(.c) Obj)(self.env, class, mid, args.ptr);
         return if (self.threw() or r == null) null else r;
+    }
+
+    /// `obj.name(args)` for a method answering nothing; false when it could not be called or threw.
+    fn voidMethod(self: Jni, obj: Obj, name: [*:0]const u8, sig: [*:0]const u8, args: []const JValue) bool {
+        const cls = self.call(31, fn (Env, Obj) callconv(.c) Obj)(self.env, obj);
+        const mid = self.call(33, fn (Env, Obj, [*:0]const u8, [*:0]const u8) callconv(.c) Obj)(self.env, cls, name, sig);
+        if (self.threw() or mid == null) return false;
+        self.call(63, fn (Env, Obj, Obj, [*]const JValue) callconv(.c) void)(self.env, obj, mid, args.ptr);
+        return !self.threw();
+    }
+
+    /// A Java string's UTF-16 units, in `buf` when they fit, else in memory from `alloc` (the caller frees what is not `buf`);
+    /// null when that fails.
+    fn stringUnits(self: Jni, str: Obj, buf: []u16, alloc: std.mem.Allocator) ?[]u16 {
+        if (str == null) return buf[0..0];
+        const len: usize = @intCast(@max(0, self.call(164, fn (Env, Obj) callconv(.c) i32)(self.env, str)));
+        const out = if (len <= buf.len) buf[0..len] else alloc.alloc(u16, len) catch return null;
+        self.call(220, fn (Env, Obj, i32, i32, [*]u16) callconv(.c) void)(self.env, str, 0, @intCast(len), out.ptr);
+        return out;
     }
 
     /// `obj.name(args)` for a method answering an `int`.
@@ -395,6 +423,24 @@ pub const HostWindow = struct {
     keyboard: keys.Keyboard = .{},
     /// `recordingInput`, read at start.
     record_input: bool = false,
+    /// Text input and the composition. Main thread.
+    text: text.Text = .{},
+    /// The Java view (`dev.wgz.TextInput`, a global reference), made at the first `setTextInput(true)`. Main thread.
+    view: ?*anyopaque = null,
+    /// The view was tried for and could not be made (an APK built without `text_input`): text input stays off. Main thread.
+    no_view: bool = false,
+    /// What `setTextInput` last asked, and a count of its calls; under `request_lock`, from any thread.
+    request_lock: sync.Mutex = .{},
+    want_text: bool = false,
+    want_caret: input.Rect = .{},
+    want_gen: u32 = 0,
+    /// The `want_gen` the main thread last applied.
+    applied_gen: u32 = 0,
+    /// Counts `cancelComposition` calls (any thread); the main thread cancels when it sees it move.
+    cancel_gen: std.atomic.Value(u32) = .init(0),
+    applied_cancel: u32 = 0,
+    /// An eventfd on the main thread's looper: `setTextInput` and `cancelComposition` write it, `onRequest` applies them.
+    request_fd: c_int = -1,
 
     const alloc = std.heap.c_allocator;
 
@@ -403,6 +449,10 @@ pub const HostWindow = struct {
         errdefer alloc.destroy(self);
         self.* = .{ .activity = activity, .record_input = recordingInput() };
         self.readScale();
+        self.request_fd = std.c.eventfd(0, 0o4000 | 0o2000000); // EFD_NONBLOCK | EFD_CLOEXEC
+        if (self.request_fd < 0) return error.SystemResources;
+        errdefer _ = std.c.close(self.request_fd);
+        if (ALooper_addFd(ALooper_forThread(), self.request_fd, looper_poll_callback, looper_event_input, onRequest, self) != 1) return error.SystemResources;
         activity.instance = self;
         const cb = activity.callbacks;
         cb.onStart = onStart;
@@ -480,11 +530,35 @@ pub const HostWindow = struct {
         self.waker.wake();
     }
 
-    /// Text input and the soft keyboard come with W5; until then this does nothing.
+    /// Turns text input on or off, with the caret in physical pixels from the window's origin (the IME is told where it is, for
+    /// a candidate window it places there). On shows the soft keyboard and connects the IME to wgz's view: committed text arrives
+    /// as `text` (a hardware key's character too), the composition as `preedit` (Android has no system-drawn composition, so
+    /// the app always gets it). Off ends a composition uncommitted (an empty `preedit` if one shows) and hides the keyboard.
+    /// Focus loss commits the composition: the empty `preedit`, its text as `text`, then the key releases and `focus == false`.
+    /// Needs an APK built with `text_input` (`androidApk`), else it does nothing but log once. Safe from any thread; the
+    /// activity's thread applies it, so an off then on before it does may be one change (use `cancelComposition` to end a
+    /// composition).
     pub fn setTextInput(self: *HostWindow, enabled: bool, caret: input.Rect) void {
-        _ = self;
-        _ = enabled;
-        _ = caret;
+        self.request_lock.lock();
+        self.want_text = enabled;
+        self.want_caret = caret;
+        self.want_gen +%= 1;
+        self.request_lock.unlock();
+        self.poke();
+    }
+
+    /// Ends the IME's composition without committing it: one empty `preedit` if one shows, no `text` from it, and the IME starts
+    /// over; text input stays on and the caret where it was. For an app whose own focus moves to another field. Safe from any
+    /// thread; calls are counted, never merged with `setTextInput`, and the activity's thread applies them before it. Nothing
+    /// with text input off.
+    pub fn cancelComposition(self: *HostWindow) void {
+        _ = self.cancel_gen.fetchAdd(1, .acq_rel);
+        self.poke();
+    }
+
+    fn poke(self: *HostWindow) void {
+        const one: u64 = 1;
+        _ = std.c.write(self.request_fd, std.mem.asBytes(&one), 8);
     }
 
     /// Renders through `loop` from now on: a surface over each window the activity gets, the loop started on it with `opts` and the
@@ -540,7 +614,10 @@ pub const HostWindow = struct {
             .metrics_gone => self.publish(0, 0),
             .invalidate => if (self.loop) |l| l.invalidate(),
             .focus => |f| {
-                if (!f) self.keyboard.releaseAll(Sink{ .host = self });
+                if (!f) {
+                    if (self.text.focusLost(Sink{ .host = self })) self.restartIme();
+                    self.keyboard.releaseAll(Sink{ .host = self });
+                }
                 self.push(.{ .focus = f });
             },
             .close_request => {
@@ -698,9 +775,130 @@ pub const HostWindow = struct {
         deliver(a, .destroy);
         refreshRates(self, "AChoreographer_unregisterRefreshRateCallback");
         if (self.thread) |t| t.join();
+        _ = ALooper_removeFd(ALooper_forThread(), self.request_fd);
+        _ = std.c.close(self.request_fd);
+        if (self.view) |v| {
+            const j = self.jni();
+            _ = j.voidMethod(v, "detach", "()V", &.{});
+            j.call(22, fn (Jni.Env, Jni.Obj) callconv(.c) void)(j.env, v);
+        }
         a.instance = null;
         alloc.destroy(self);
     }
+
+    // ------------------------------------------------ text input (the activity's main thread)
+
+    fn jni(self: *HostWindow) Jni {
+        return .{ .env = @ptrCast(@alignCast(self.activity.env.?)) };
+    }
+
+    /// `setTextInput` or `cancelComposition` was called: applies what changed, the cancels first.
+    fn onRequest(fd: c_int, _: c_int, data: ?*anyopaque) callconv(.c) c_int {
+        const self: *HostWindow = @ptrCast(@alignCast(data.?));
+        var count: u64 = 0;
+        _ = std.c.read(fd, std.mem.asBytes(&count), 8);
+        const sink: Sink = .{ .host = self };
+        const cancels = self.cancel_gen.load(.acquire);
+        if (cancels != self.applied_cancel) {
+            self.applied_cancel = cancels;
+            if (self.text.cancel(sink)) self.restartIme();
+        }
+        self.request_lock.lock();
+        const on = self.want_text;
+        const caret = self.want_caret;
+        const gen = self.want_gen;
+        self.request_lock.unlock();
+        if (gen == self.applied_gen) return 1;
+        self.applied_gen = gen;
+        if (on and !self.makeView()) return 1;
+        _ = self.text.setOn(on, sink); // off: `enable` restarts the IME, which forgets the composition
+        if (self.view) |v| {
+            const args: [5]JValue = .{ .{ .z = @intFromBool(on) }, .{ .f = caret.x }, .{ .f = caret.y }, .{ .f = caret.width }, .{ .f = caret.height } };
+            if (!self.jni().voidMethod(v, "enable", "(ZFFFF)V", &args)) log.err("text input: TextInput.enable failed", .{});
+        }
+        return 1;
+    }
+
+    /// The IME starts over, forgetting the composition wgz ended.
+    fn restartIme(self: *HostWindow) void {
+        const v = self.view orelse return;
+        if (!self.jni().voidMethod(v, "restart", "()V", &.{})) log.err("text input: TextInput.restart failed", .{});
+    }
+
+    /// Makes the Java view, once: `dev.wgz.TextInput` from the app's class loader, its natives registered. False (logged) when
+    /// it cannot, as in an APK without the class.
+    fn makeView(self: *HostWindow) bool {
+        if (self.view != null) return true;
+        if (self.no_view) return false;
+        self.no_view = true;
+        const j = self.jni();
+        if (!j.pushFrame(8)) return false;
+        defer j.popFrame();
+        const none: [1]JValue = .{.{ .j = 0 }};
+        const loader = j.objectMethod(self.activity.clazz, "getClassLoader", "()Ljava/lang/ClassLoader;", &none) orelse return false;
+        const name = j.call(167, fn (Jni.Env, [*:0]const u8) callconv(.c) Jni.Obj)(j.env, "dev.wgz.TextInput");
+        if (j.threw() or name == null) return false;
+        const cls = (j.objectMethod(loader, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;", &.{.{ .l = name }}) orelse null) orelse {
+            log.warn("text input needs an APK built with text_input (no dev.wgz.TextInput class)", .{});
+            return false;
+        };
+        const natives = [_]NativeMethod{
+            .{ .name = "nativeConnect", .signature = "(J)I", .fn_ptr = &Natives.connect },
+            .{ .name = "nativeCompose", .signature = "(JILjava/lang/String;I)V", .fn_ptr = &Natives.compose },
+            .{ .name = "nativeCommit", .signature = "(JILjava/lang/String;)V", .fn_ptr = &Natives.commit },
+            .{ .name = "nativeFinish", .signature = "(JI)V", .fn_ptr = &Natives.finish },
+            .{ .name = "nativeSelect", .signature = "(JIII)V", .fn_ptr = &Natives.select },
+        };
+        const registered = j.call(215, fn (Jni.Env, Jni.Obj, [*]const NativeMethod, i32) callconv(.c) i32)(j.env, cls, &natives, natives.len);
+        if (j.threw() or registered != 0) return false;
+        const ctor = j.call(33, fn (Jni.Env, Jni.Obj, [*:0]const u8, [*:0]const u8) callconv(.c) Jni.Obj)(j.env, cls, "<init>", "(Landroid/app/Activity;J)V");
+        if (j.threw() or ctor == null) return false;
+        const args: [2]JValue = .{ .{ .l = self.activity.clazz }, .{ .j = @intCast(@intFromPtr(self)) } };
+        const obj = j.call(30, fn (Jni.Env, Jni.Obj, Jni.Obj, [*]const JValue) callconv(.c) Jni.Obj)(j.env, cls, ctor, &args);
+        if (j.threw() or obj == null) return false;
+        self.view = j.call(21, fn (Jni.Env, Jni.Obj) callconv(.c) Jni.Obj)(j.env, obj);
+        self.no_view = self.view == null;
+        return self.view != null;
+    }
+
+    /// The Java view's natives: what the IME did to its connection, on the main thread. `host` is the `HostWindow`, which the
+    /// view stops calling once `onDestroy` detaches it.
+    const Natives = struct {
+        fn host(h: i64) *HostWindow {
+            return @ptrFromInt(@as(usize, @intCast(h)));
+        }
+
+        fn connect(_: Jni.Env, _: Jni.Obj, h: i64) callconv(.c) i32 {
+            const self = host(h);
+            return @bitCast(self.text.connect(Sink{ .host = self }));
+        }
+
+        fn compose(env: Jni.Env, _: Jni.Obj, h: i64, gen: i32, str: Jni.Obj, new_cursor: i32) callconv(.c) void {
+            const self = host(h);
+            var buf: [text.max_units]u16 = undefined;
+            const units = (Jni{ .env = env }).stringUnits(str, &buf, alloc) orelse return;
+            defer if (units.ptr != &buf) alloc.free(units);
+            self.text.compose(@bitCast(gen), units, new_cursor, Sink{ .host = self });
+        }
+
+        fn commit(env: Jni.Env, _: Jni.Obj, h: i64, gen: i32, str: Jni.Obj) callconv(.c) void {
+            const self = host(h);
+            var buf: [text.max_units]u16 = undefined;
+            const units = (Jni{ .env = env }).stringUnits(str, &buf, alloc) orelse return;
+            defer if (units.ptr != &buf) alloc.free(units);
+            self.text.commit(@bitCast(gen), units, Sink{ .host = self });
+        }
+
+        fn finish(_: Jni.Env, _: Jni.Obj, h: i64, gen: i32) callconv(.c) void {
+            const self = host(h);
+            self.text.finish(@bitCast(gen), Sink{ .host = self });
+        }
+
+        fn select(_: Jni.Env, _: Jni.Obj, h: i64, gen: i32, from: i32, to: i32) callconv(.c) void {
+            const self = host(h);
+            self.text.select(@bitCast(gen), from, to, Sink{ .host = self });
+        }
+    };
 
     /// Input is read on the main thread's looper (`onInput`).
     fn onInputQueueCreated(a: *Activity, queue: *anyopaque) callconv(.c) void {
@@ -743,6 +941,7 @@ pub const HostWindow = struct {
                 };
                 if (self.record_input) log.info("key action {d} keycode {d} scan {d} meta 0x{x} repeat {d} char {d}", .{ r.action, r.keycode, r.scancode, r.meta, r.repeat, r.char });
                 handled = @intFromBool(self.keyboard.translate(r, Sink{ .host = self }));
+                if (handled != 0) self.text.key(r, Sink{ .host = self });
             }
             AInputQueue_finishEvent(queue, e, handled);
         }

@@ -9,7 +9,14 @@
 //! - `metrics <w>x<h>, scale <s>, refresh <ns> ns, safe area ...` for each metrics event, `window gone` when the activity loses
 //!   its window (HOME), and `closing, frame <n>` when the system finishes it;
 //! - `pointer <phase> <id> <kind> <x>,<y> buttons <bits> wheel <x>,<y>` for each pointer event, `key <phase> <key> char <code
-//!   point> mods <bits> repeat <bool>` for each key event and `focus <bool>` for each focus change.
+//!   point> mods <bits> repeat <bool>` for each key event and `focus <bool>` for each focus change;
+//! - `text <hex>` for each `text` event, and `preedit <hex>.<hex>... <start>..<end>` (code points, the cursor in bytes) or
+//!   `preedit -` (the empty one) for each `preedit`.
+//!
+//! The APK is built with text input. The system property `debug.wgz.demo` drives it (read about every 100 ms): `on` turns it on
+//! with the caret at 100,300 (4 x 60 pixels), `moved` moves the caret to 200,500, `off` turns text input off, each new value
+//! `cancel<n>` cancels the composition, and `quit` returns from `main`, which finishes the activity. The demo logs `control
+//! <value>` when it acts on one.
 const std = @import("std");
 const wgz = @import("wgz");
 const gpu = wgz.gpu;
@@ -19,6 +26,41 @@ const android = wgz.android;
 pub const std_options: std.Options = .{ .logFn = android.logFn };
 
 const log = std.log.scoped(.wgz_demo);
+
+extern "c" fn __system_property_get(name: [*:0]const u8, value: [*]u8) c_int;
+
+/// Acts on a new value of `debug.wgz.demo` (see the file comment); `last` holds the value acted on. False for `quit`.
+fn control(host: *android.HostWindow, last: *[92]u8, last_len: *usize) bool {
+    var value: [92]u8 = undefined; // PROP_VALUE_MAX
+    const len: usize = @intCast(@max(0, __system_property_get("debug.wgz.demo", &value)));
+    const v = value[0..len];
+    if (std.mem.eql(u8, v, last[0..last_len.*])) return true;
+    @memcpy(last[0..len], v);
+    last_len.* = len;
+    if (std.mem.eql(u8, v, "on")) {
+        host.setTextInput(true, .{ .x = 100, .y = 300, .width = 4, .height = 60 });
+    } else if (std.mem.eql(u8, v, "moved")) {
+        host.setTextInput(true, .{ .x = 200, .y = 500, .width = 4, .height = 60 });
+    } else if (std.mem.eql(u8, v, "off")) {
+        host.setTextInput(false, .{});
+    } else if (std.mem.startsWith(u8, v, "cancel")) {
+        host.cancelComposition();
+    } else if (!std.mem.eql(u8, v, "quit")) return true;
+    log.info("control {s}", .{v});
+    return !std.mem.eql(u8, v, "quit");
+}
+
+/// Logs a `preedit` as its code points in hex and its cursor in bytes.
+fn logPreedit(p: *const wgz.input.Preedit) void {
+    if (p.isEmpty()) return log.info("preedit -", .{});
+    var buf: [wgz.input.max_preedit_bytes * 7]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    var it = (std.unicode.Utf8View.init(p.text()) catch return).iterator();
+    var first = true;
+    while (it.nextCodepoint()) |cp| : (first = false) w.print("{s}{x}", .{ if (first) "" else ".", cp }) catch return;
+    const c = p.cursor orelse wgz.input.PreeditRange{ .start = 0, .end = 0 };
+    log.info("preedit {s} {d}..{d}", .{ w.buffered(), c.start, c.end });
+}
 
 comptime {
     android.exportActivity(App);
@@ -74,7 +116,10 @@ const App = struct {
         });
         defer host.detachLoop();
 
+        var last: [92]u8 = undefined;
+        var last_len: usize = 0;
         while (host.pump()) {
+            if (!control(host, &last, &last_len)) break;
             while (host.input.pop()) |ev| switch (ev) {
                 .metrics => |m| if (m.width == 0) log.info("window gone", .{}) else {
                     const s = m.safeArea();
@@ -82,6 +127,8 @@ const App = struct {
                 },
                 .key => |k| log.info("key {t} {t} char {d} mods {d} repeat {}", .{ k.phase, k.key, k.char, @as(u8, @bitCast(k.mods)), k.repeat }),
                 .focus => |f| log.info("focus {}", .{f}),
+                .text => |cp| log.info("text {x}", .{cp}),
+                .preedit => |*p| logPreedit(p),
                 .pointer => |p| log.info("pointer {t} {d} {t} {d:.0},{d:.0} buttons {d} wheel {d},{d}", .{ p.phase, p.id, p.kind, p.x, p.y, @as(u8, @bitCast(p.buttons)), p.wheel_x, p.wheel_y }),
                 else => {},
             };
