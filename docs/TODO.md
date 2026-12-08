@@ -562,7 +562,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M978VHDV` D3D12 B10: native features that landed before B7
+- [s] `01M978VHDV` D3D12 B10: native features that landed before B7
 
   <details><summary>The doc's lowering table for every N slice that landed before B7.</summary>
 
@@ -645,6 +645,14 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
   <details><summary>01M98N9BP checks only locations against maxInterStageShaderVariables.…</summary>
 
   01M98N9BP checks only locations against maxInterStageShaderVariables. The spec also counts clip_distances and the fragment inter-stage built-ins (front_facing, sample_index, sample_mask, primitive_index…). The shader reflection (WgzIo) lists only locations, so carry those in the ABI and count them, with tests on the fake and against the spec.
+
+  </details>
+
+- [ ] `01M99KDWP` D3D12: report float32_filterable, float32_blendable and bgra8_unorm_storage
+
+  <details><summary>B10 left out float32_filterable, float32_blendable and…</summary>
+
+  B10 left out float32_filterable, float32_blendable and bgra8_unorm_storage on D3D12. They are older web-tier features that d3d12-backend.md's device section lists. Report each from the format support table (D3D12_FORMAT_SUPPORT1/2) and run their existing tests on the d3d12 and warp legs.
 
   </details>
 
@@ -875,6 +883,8 @@ Android as a wgz target (owner, 2026-12-06): Android 12+ on Vulkan 1.1+, NativeA
   <details><summary>Found 2026-12-07 by prism task 01M976163 (desktop host defaults to the…</summary>
 
   Found 2026-12-07 by prism task 01M976163 (desktop host defaults to the port). On the Intel Arc machine via WSL interop: `zig build desktop-verify -Ddesktop=wgz` (port) fails its stress step: 100 changes, 0 stale against a whole repaint, 41 (another run: 42) captures differed from the session's pixels() after the frame was presented, 0 persistent, worst 1387 px. The same command with -Dgpu-impl=wgpu_native passes (0 differed). desktop-verify captures with PrintWindow right after the shell's present. So with the port's Vulkan swapchain the window content readable after present returns lags by a frame (or the present has not completed). Decide: a wgz fix (present completion / present mode / wait on the swapchain image) or a documented property consumers must tolerate. Logs: prism session scratchpad gp/dv.log, dv2.log, dv-wn.log.
+
+  Lane A15 (merged): could not reproduce, because the desktop compositor ran at about 1 frame/s the whole session (display probably asleep). In that state PrintWindow waits on the compositor, and there were 0/100 stale captures on vulkan, d3d12 and warp under every variation tried. Prism's logs: all stale captures fell in iterations 58–99, during continuous presenting; each was exactly 1387 px off and right on the next capture, so it looks like a one-frame lag. The new test "present: a capture of the window (PrintWindow) right after present holds the frame just presented, frame after frame" (surface_win32_tests.zig) runs on every leg. It skips, printing the rate, when the compositor makes fewer than 5 frames in 250 ms. The Arc's Vulkan driver has no VK_KHR_present_wait or VK_KHR_present_id. Leading guess, unmeasured: Vulkan queues frames deeper than D3D12's latency of 1; the candidate fix is an acquire fence. Next: run `zig build test-windows-vulkan` with the display awake. State is recorded in vulkan-backend.md under "Surfaces and present".
 
   </details>
 
