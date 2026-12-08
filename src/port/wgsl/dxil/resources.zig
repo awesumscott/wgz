@@ -30,12 +30,14 @@ pub const psv_order = [_]Class{ .cbv, .sampler, .srv, .uav };
 /// DXIL's resource kinds (`DXIL::ResourceKind`) the emitter uses.
 pub const Kind = enum(u8) { texture2d = 2, raw_buffer = 11, cbuffer = 13, sampler = 14 };
 
-/// A binding: its class and kind, and the register and space it is bound at.
+/// A binding: its class and kind, and the register and space it is bound at. A binding array takes `count` registers from
+/// `register` on.
 pub const Binding = struct {
     class: Class,
     kind: Kind,
     space: u32,
     register: u32,
+    count: u32 = 1,
 
     /// `PSV0`'s resource type (`PSVResourceType`): sampler 1, CBV 2, typed SRV 3, raw SRV 4, typed UAV 6, raw UAV 7.
     pub fn psvType(b: Binding) u32 {
@@ -70,7 +72,7 @@ pub fn writePsv(gpa: Allocator, out: *std.ArrayList(u8), bindings: []const Bindi
     try put32(gpa, out, @intCast(bindings.len));
     if (bindings.len == 0) return;
     try put32(gpa, out, psv_entry_size);
-    for (bindings) |b| for ([_]u32{ b.psvType(), b.space, b.register, b.register, @backingInt(b.kind), 0 }) |v| try put32(gpa, out, v);
+    for (bindings) |b| for ([_]u32{ b.psvType(), b.space, b.register, b.register + b.count - 1, @backingInt(b.kind), 0 }) |v| try put32(gpa, out, v);
 }
 
 fn put32(gpa: Allocator, out: *std.ArrayList(u8), v: u32) Allocator.Error!void {
@@ -98,7 +100,8 @@ pub fn readPsv(a: Allocator, psv: []const u8) ReadError![]Binding {
         const ty = try word(psv, &at);
         const space = try word(psv, &at);
         const lower = try word(psv, &at);
-        if (try word(psv, &at) != lower) return error.Malformed;
+        const upper = try word(psv, &at);
+        if (upper < lower) return error.Malformed;
         const kind = std.enums.fromInt(Kind, try word(psv, &at)) orelse return error.Malformed;
         _ = try word(psv, &at);
         b.* = .{
@@ -112,6 +115,7 @@ pub fn readPsv(a: Allocator, psv: []const u8) ReadError![]Binding {
             .kind = kind,
             .space = space,
             .register = lower,
+            .count = upper - lower + 1,
         };
         // A CBV and a sampler have their own kinds, which nothing else has.
         if (b.psvType() != ty or (b.class == .cbv) != (kind == .cbuffer) or (b.class == .sampler) != (kind == .sampler)) return error.Malformed;
@@ -138,6 +142,7 @@ test "PSV0 bindings read back as written, and a part that is not laid out so is 
         .{ .class = .srv, .kind = .texture2d, .space = 1, .register = 0 },
         .{ .class = .uav, .kind = .raw_buffer, .space = 0, .register = 2 },
         .{ .class = .uav, .kind = .texture2d, .space = 0, .register = 3 },
+        .{ .class = .srv, .kind = .texture2d, .space = 2, .register = 4, .count = 16 },
     };
     var out: std.ArrayList(u8) = .empty;
     try put32(a, &out, 4);
@@ -158,7 +163,7 @@ test "PSV0 bindings read back as written, and a part that is not laid out so is 
     for ([_]struct { at: usize, v: u32 }{
         .{ .at = 12, .v = 16 }, // entry size
         .{ .at = 16, .v = 5 }, // type
-        .{ .at = 16 + 12, .v = 9 }, // upper bound
+        .{ .at = 16 + 24 * 2 + 12, .v = 0 }, // upper bound below the lower
         .{ .at = 16 + 16, .v = 99 }, // kind
         .{ .at = 16 + 16, .v = @backingInt(Kind.raw_buffer) }, // a raw CBV
         .{ .at = 16 + 24 * 2 + 16, .v = @backingInt(Kind.cbuffer) }, // an SRV of the CBV kind

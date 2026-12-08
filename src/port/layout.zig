@@ -50,6 +50,9 @@ pub const Entry = struct {
     /// `WGPUShaderStage` bits.
     visibility: u64,
     kind: Binding,
+    /// The elements of a binding array (`bindingArraySize`), which take the bindings from `binding` on: element `k` is bound with
+    /// a bind group entry of binding `binding + k`. 1 for any other entry.
+    count: u32 = 1,
 };
 
 /// Descriptors by type: uniform buffers, storage buffers, samplers, sampled textures, storage textures. The same order as the
@@ -59,10 +62,17 @@ pub const Counts = [5]u32;
 /// The stage bits a layout entry may be visible to.
 const stage_bits: u64 = c.WGPUShaderStage_Vertex | c.WGPUShaderStage_Fragment | c.WGPUShaderStage_Compute;
 
-/// The descriptors `entries` hold, by type.
+/// The descriptors `entries` hold, by type: a binding array holds one per element.
 pub fn countsOf(entries: []const Entry) Counts {
     var n: Counts = @splat(0);
-    for (entries) |e| n[e.kind.countIndex()] += 1;
+    for (entries) |e| n[e.kind.countIndex()] += e.count;
+    return n;
+}
+
+/// The descriptors `entries` hold in all, one per binding and per element of a binding array.
+pub fn slotCount(entries: []const Entry) usize {
+    var n: usize = 0;
+    for (entries) |e| n += e.count;
     return n;
 }
 
@@ -81,7 +91,6 @@ pub fn entryFrom(e: *const c.WGPUBindGroupLayoutEntry) Read {
     const used = @as(u32, @intFromBool(buffer_used)) + @intFromBool(sampler_used) + @intFromBool(texture_used) + @intFromBool(storage_used);
     if (used != 1) return .{ .bad = .print("binding {d} must have exactly one of buffer, sampler, texture and storageTexture set, not {d}", .{ e.binding, used }) };
     if (e.visibility & ~stage_bits != 0) return .{ .bad = .print("binding {d} has visibility bits 0x{x} that name no shader stage", .{ e.binding, e.visibility }) };
-    if (e.bindingArraySize > 1) return .{ .bad = .print("binding {d} is a binding array, which the port does not support", .{e.binding}) };
     const kind: Binding = if (buffer_used) blk: {
         if (e.buffer.hasDynamicOffset != 0) return .{ .bad = .print("binding {d} has a dynamic offset, which the port does not support yet", .{e.binding}) };
         break :blk .{ .buffer = .{ .kind = switch (e.buffer.type) {
@@ -111,7 +120,24 @@ pub fn entryFrom(e: *const c.WGPUBindGroupLayoutEntry) Read {
         if (e.storageTexture.format == c.WGPUTextureFormat_Undefined) return .{ .bad = .print("binding {d} is a storage texture and needs a format", .{e.binding}) };
         break :blk .{ .storage_texture = .{ .access = access, .format = e.storageTexture.format, .dimension = viewDimension(e.storageTexture.viewDimension) orelse return .{ .bad = .print("binding {d} has the unknown view dimension {d}", .{ e.binding, e.storageTexture.viewDimension }) } } };
     };
-    return .{ .ok = .{ .binding = e.binding, .visibility = e.visibility, .kind = kind } };
+    // A binding array holds single-sampled textures or samplers that do not compare: what an unbound element can be read as.
+    const count = @max(e.bindingArraySize, 1);
+    const array_ok = switch (kind) {
+        .texture => |t| !t.multisampled,
+        .sampler => |s| s != .comparison,
+        else => false,
+    };
+    if (count > 1 and !array_ok) return .{ .bad = .print("binding {d} is a binding array of {s}, but a binding array holds only single-sampled textures and samplers that do not compare", .{ e.binding, arrayKindName(kind) }) };
+    return .{ .ok = .{ .binding = e.binding, .visibility = e.visibility, .kind = kind, .count = count } };
+}
+
+fn arrayKindName(kind: Binding) []const u8 {
+    return switch (kind) {
+        .buffer => "buffers",
+        .sampler => "comparison samplers",
+        .texture => "multisampled textures",
+        .storage_texture => "storage textures",
+    };
 }
 
 /// A view dimension with `Undefined` read as 2D; null for a value that names none.
@@ -142,7 +168,7 @@ fn stageCountProblem(groups: []const []const Entry, limits: *const c.WGPULimits)
     for (stages, stage_names) |stage, name| {
         var n: Counts = @splat(0);
         for (groups) |entries| for (entries) |e| {
-            if (e.visibility & stage != 0) n[e.kind.countIndex()] += 1;
+            if (e.visibility & stage != 0) n[e.kind.countIndex()] += e.count;
         };
         for (n, max, 0..) |have, allowed, i| {
             if (have > allowed) return .print("{d} {s} are visible to the {s} stage, above {s} {d}", .{ have, count_names[i], name, limit_names[i], allowed });
@@ -152,15 +178,17 @@ fn stageCountProblem(groups: []const []const Entry, limits: *const c.WGPULimits)
 }
 
 /// Why `entries` make no bind group layout on a device with `limits`, or null: the structural problems always (`entries` sorted by
-/// binding, so a repeat is a neighbour), the WebGPU rules in validating builds.
+/// binding, so a repeat, or a binding among a binding array's, is a neighbour), the WebGPU rules in validating builds.
 pub fn layoutProblem(entries: []const Entry, limits: *const c.WGPULimits) ?events.Message {
     if (entries.len > 1) for (entries[1..], 0..) |e, i| {
-        if (e.binding == entries[i].binding) return .print("binding {d} appears twice", .{e.binding});
+        const prev = entries[i];
+        if (e.binding == prev.binding) return .print("binding {d} appears twice", .{e.binding});
+        if (e.binding - prev.binding < prev.count) return .print("binding {d} is one of the binding array at binding {d}, which takes bindings {d} to {d}", .{ e.binding, prev.binding, prev.binding, prev.binding + prev.count - 1 });
     };
     if (!errors.validation) return null;
     if (entries.len > limits.maxBindingsPerBindGroup) return .print("{d} bindings are above maxBindingsPerBindGroup {d}", .{ entries.len, limits.maxBindingsPerBindGroup });
     for (entries) |e| {
-        if (e.binding >= limits.maxBindingsPerBindGroup) return .print("binding {d} is not below maxBindingsPerBindGroup {d}", .{ e.binding, limits.maxBindingsPerBindGroup });
+        if (@as(u64, e.binding) + e.count > limits.maxBindingsPerBindGroup) return .print("binding {d} is not below maxBindingsPerBindGroup {d}", .{ @as(u64, e.binding) + e.count - 1, limits.maxBindingsPerBindGroup });
         const vertex = e.visibility & c.WGPUShaderStage_Vertex != 0;
         switch (e.kind) {
             .buffer => |b| if (vertex and b.kind == .storage) return .print("binding {d} is a read-write storage buffer visible to the vertex stage", .{e.binding}),
@@ -188,6 +216,14 @@ pub fn storageFormatProblem(entries: []const Entry, features: adapter_mod.Featur
     return null;
 }
 
+/// Why `entries` need a feature the device lacks, or null: a binding array needs `binding_arrays`. Kept in every build, since the
+/// backend's layout would need the device feature.
+pub fn arrayFeatureProblem(entries: []const Entry, features: adapter_mod.FeatureSet) ?events.Message {
+    if (features.contains(.binding_arrays)) return null;
+    for (entries) |e| if (e.count > 1) return .print("binding {d} is a binding array, which needs the feature binding_arrays, which the device was not created with", .{e.binding});
+    return null;
+}
+
 /// Why the layouts `groups` make no pipeline layout on a device with `limits`, or null.
 pub fn pipelineLayoutProblem(groups: []const []const Entry, limits: *const c.WGPULimits) ?events.Message {
     if (groups.len > limits.maxBindGroups) return .print("{d} bind group layouts are above maxBindGroups {d}", .{ groups.len, limits.maxBindGroups });
@@ -209,6 +245,22 @@ fn entryLess(_: void, a: Entry, b: Entry) bool {
 /// Sorts `entries` by binding.
 pub fn sortEntries(entries: []Entry) void {
     std.mem.sortUnstable(Entry, entries, {}, entryLess);
+}
+
+/// The entry of the sorted `entries` that binding `binding` belongs to (its own, or a binding array's whose bindings it is among)
+/// and the element it is of that entry, or null.
+pub fn findElement(entries: []const Entry, binding: u32) ?struct { index: usize, element: u32 } {
+    // The last entry at or below `binding`.
+    var lo: usize = 0;
+    var hi: usize = entries.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (entries[mid].binding <= binding) lo = mid + 1 else hi = mid;
+    }
+    if (lo == 0) return null;
+    const e = entries[lo - 1];
+    if (binding - e.binding >= e.count) return null;
+    return .{ .index = lo - 1, .element = binding - e.binding };
 }
 
 /// The entry for `binding` in the sorted `entries`, or null.
@@ -236,7 +288,7 @@ pub fn entryOfResource(r: *const abi.WgzResource, visibility: u64) Entry {
         .sampled_texture => .{ .texture = .{ .sample_type = r.sample_type, .dimension = r.view_dimension, .multisampled = r.multisampled != 0 } },
         .storage_texture => .{ .storage_texture = .{ .access = r.storage_access, .format = r.storage_format, .dimension = r.view_dimension } },
     };
-    return .{ .binding = r.binding, .visibility = visibility, .kind = kind };
+    return .{ .binding = r.binding, .visibility = visibility, .kind = kind, .count = r.count };
 }
 
 /// One stage of a pipeline, for deriving an auto layout.
@@ -274,6 +326,7 @@ pub fn deriveAuto(arena: Allocator, uses: []const StageUse, max_bind_groups: u32
         } else null;
         if (existing) |have| {
             have.kind = merged(have.kind, want.kind) orelse return .{ .bad = .print("binding {d} of group {d} is used as different kinds of resource by the stages", .{ r.binding, r.group }) };
+            if (have.count != want.count) return .{ .bad = .print("binding {d} of group {d} is a binding array of {d} in one stage and of {d} in another", .{ r.binding, r.group, have.count, want.count }) };
             have.visibility |= u.stage;
         } else try list.append(arena, want);
     };
@@ -339,6 +392,16 @@ pub fn resourceProblem(groups: []const []const Entry, stage: u64, r: *const abi.
     return null;
 }
 
+/// Why the layout `groups` cannot serve resource `r` for its number of elements, or null: a binding array of the shader needs one
+/// of as many elements, and a single binding a single entry. Kept in every build: the shader reaches as many descriptors as it
+/// declares. A binding the layout does not have is `resourceProblem`'s.
+pub fn countProblem(groups: []const []const Entry, r: *const abi.WgzResource) ?events.Message {
+    if (r.group >= groups.len) return null;
+    const e = find(groups[r.group], r.binding) orelse return null;
+    if (e.count == r.count) return null;
+    return .print("binding {d} of group {d} has {d} elements in the shader and {d} in the bind group layout", .{ r.binding, r.group, r.count, e.count });
+}
+
 /// Why the layout `groups` cannot serve the texture and sampler pair `p` (which the shader samples together), or null: a filtering
 /// sampler may not sample an `unfilterable-float` texture (WebGPU, "validating shader binding"; wgpu's `FilteringError::Float`). The
 /// bindings themselves are `resourceProblem`'s to check, so a pair whose entries are missing or of other kinds is not this check's.
@@ -401,7 +464,7 @@ pub const BindGroupLayout = struct {
             },
         };
         sortEntries(list);
-        if (layoutProblem(list, &dev.limits) orelse storageFormatProblem(list, dev.features)) |m| {
+        if (layoutProblem(list, &dev.limits) orelse storageFormatProblem(list, dev.features) orelse arrayFeatureProblem(list, dev.features)) |m| {
             dev.fail(.validation, "wgpuDeviceCreateBindGroupLayout", "{s}", .{m.text()});
             return error.Invalid;
         }
@@ -671,9 +734,83 @@ test "an entry with two members, bad visibility, a dynamic offset or a binding a
     try testing.expect(std.mem.indexOf(u8, entryFrom(&e).bad.text(), "dynamic offset") != null);
     e.buffer.hasDynamicOffset = 0;
     e.bindingArraySize = 4;
-    try testing.expect(std.mem.indexOf(u8, entryFrom(&e).bad.text(), "binding array") != null);
+    try testing.expectEqualStrings("binding 0 is a binding array of buffers, but a binding array holds only single-sampled textures and samplers that do not compare", entryFrom(&e).bad.text());
     e.bindingArraySize = 1;
-    try testing.expect(entryFrom(&e) == .ok);
+    try testing.expectEqual(@as(u32, 1), entryFrom(&e).ok.count);
+}
+
+test "a binding array holds single-sampled textures and samplers that do not compare, one binding per element" {
+    var e: c.WGPUBindGroupLayoutEntry = .{ .binding = 2, .visibility = fragment_stage, .bindingArraySize = 16, .texture = .{ .sampleType = c.WGPUTextureSampleType_Float } };
+    try testing.expectEqual(@as(u32, 16), entryFrom(&e).ok.count);
+    e.texture.multisampled = 1;
+    try testing.expect(std.mem.indexOf(u8, entryFrom(&e).bad.text(), "binding array of multisampled textures") != null);
+    e.texture = .{};
+    e.sampler.type = c.WGPUSamplerBindingType_NonFiltering;
+    try testing.expectEqual(@as(u32, 16), entryFrom(&e).ok.count);
+    e.sampler.type = c.WGPUSamplerBindingType_Comparison;
+    try testing.expect(std.mem.indexOf(u8, entryFrom(&e).bad.text(), "binding array of comparison samplers") != null);
+    e.sampler = .{};
+    e.storageTexture = .{ .access = c.WGPUStorageTextureAccess_WriteOnly, .format = c.WGPUTextureFormat_R32Float };
+    try testing.expect(std.mem.indexOf(u8, entryFrom(&e).bad.text(), "binding array of storage textures") != null);
+    e.bindingArraySize = 0;
+    try testing.expectEqual(@as(u32, 1), entryFrom(&e).ok.count);
+
+    // Its elements' bindings are its own: no other entry may have one, and they count against the limits.
+    const limits = limitsOf();
+    var tex = [_]Entry{ .{ .binding = 0, .visibility = compute_stage, .kind = .{ .sampler = .filtering }, .count = 4 }, uniform(4, compute_stage) };
+    try testing.expect(layoutProblem(&tex, &limits) == null);
+    try testing.expectEqual(Counts{ 1, 0, 4, 0, 0 }, countsOf(&tex));
+    try testing.expectEqual(@as(usize, 5), slotCount(&tex));
+    tex[1].binding = 3;
+    try testing.expectEqualStrings("binding 3 is one of the binding array at binding 0, which takes bindings 0 to 3", layoutProblem(&tex, &limits).?.text());
+    if (!errors.validation) return;
+    const over = [_]Entry{.{ .binding = 990, .visibility = compute_stage, .kind = .{ .sampler = .filtering }, .count = 11 }};
+    try testing.expectEqualStrings("binding 1000 is not below maxBindingsPerBindGroup 1000", layoutProblem(&over, &limits).?.text());
+    const many = [_]Entry{.{ .binding = 0, .visibility = compute_stage, .kind = .{ .sampler = .filtering }, .count = 17 }};
+    try testing.expectEqualStrings("17 samplers are visible to the compute stage, above maxSamplersPerShaderStage 16", layoutProblem(&many, &limits).?.text());
+}
+
+test "a binding belongs to its entry or to the binding array whose bindings it is among" {
+    const entries = [_]Entry{ uniform(1, compute_stage), .{ .binding = 3, .visibility = compute_stage, .kind = .{ .sampler = .filtering }, .count = 4 }, uniform(9, compute_stage) };
+    try testing.expect(findElement(&entries, 0) == null);
+    try testing.expectEqual(@as(usize, 0), findElement(&entries, 1).?.index);
+    try testing.expect(findElement(&entries, 2) == null);
+    for (3..7) |b| {
+        const at = findElement(&entries, @intCast(b)).?;
+        try testing.expectEqual(@as(usize, 1), at.index);
+        try testing.expectEqual(@as(u32, @intCast(b - 3)), at.element);
+    }
+    try testing.expect(findElement(&entries, 7) == null);
+    try testing.expectEqual(@as(usize, 2), findElement(&entries, 9).?.index);
+    try testing.expect(findElement(&.{}, 0) == null);
+}
+
+test "a binding array needs the feature, and the shader's count must be the layout's" {
+    const array = [_]Entry{.{ .binding = 0, .visibility = compute_stage, .kind = .{ .sampler = .filtering }, .count = 2 }};
+    try testing.expectEqualStrings("binding 0 is a binding array, which needs the feature binding_arrays, which the device was not created with", arrayFeatureProblem(&array, .empty).?.text());
+    try testing.expect(arrayFeatureProblem(&array, .initOne(.binding_arrays)) == null);
+    try testing.expect(arrayFeatureProblem(&.{uniform(0, compute_stage)}, .empty) == null);
+
+    var r = resource(0, 0, .filtering_sampler);
+    r.count = 2;
+    try testing.expectEqual(@as(u32, 2), entryOfResource(&r, compute_stage).count);
+    try testing.expect(countProblem(&.{&array}, &r) == null);
+    r.count = 3;
+    try testing.expectEqualStrings("binding 0 of group 0 has 3 elements in the shader and 2 in the bind group layout", countProblem(&.{&array}, &r).?.text());
+    try testing.expectEqualStrings("binding 0 of group 0 has 1 elements in the shader and 2 in the bind group layout", countProblem(&.{&array}, &resource(0, 0, .filtering_sampler)).?.text());
+    // what is not there is resourceProblem's
+    try testing.expect(countProblem(&.{&array}, &resource(1, 0, .filtering_sampler)) == null);
+    try testing.expect(countProblem(&.{&array}, &resource(0, 5, .filtering_sampler)) == null);
+
+    // An auto layout takes the count; two stages must agree on it.
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var other = r;
+    other.count = 2;
+    const clash = try deriveAuto(arena.allocator(), &.{ .{ .stage = compute_stage, .resources = &.{r} }, .{ .stage = fragment_stage, .resources = &.{other} } }, 4);
+    try testing.expectEqualStrings("binding 0 of group 0 is a binding array of 3 in one stage and of 2 in another", clash.bad.text());
+    const both = try deriveAuto(arena.allocator(), &.{ .{ .stage = compute_stage, .resources = &.{r} }, .{ .stage = fragment_stage, .resources = &.{r} } }, 4);
+    try testing.expectEqual(@as(u32, 3), both.groups[0][0].count);
 }
 
 test "a layout is invalid with a repeated binding, a binding out of range, a vertex write or too many bindings of a stage" {

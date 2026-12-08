@@ -475,6 +475,21 @@ pub const BindGroupLayoutEntry = extern struct {
     pub fn samplerBinding(binding: u32, visibility: ShaderStage, sampler_type: SamplerBindingType) BindGroupLayoutEntry {
         return .{ .binding = binding, .visibility = visibility, .sampler = .{ .type = sampler_type } };
     }
+    /// A binding array of `count` sampled textures (`binding_arrays`, a shader's `binding_array<texture_2d<T>, count>`). Element
+    /// `k` takes binding `binding + k`, which no other entry may have: a group binds it with a `BindGroupEntry` of that binding,
+    /// and an element a group leaves out reads zero.
+    pub fn sampledTextureArray(binding: u32, visibility: ShaderStage, sample_type: TextureSampleType, view_dimension: TextureViewDimension, count: u32) BindGroupLayoutEntry {
+        var e = sampledTexture(binding, visibility, sample_type, view_dimension);
+        e.binding_array_size = count;
+        return e;
+    }
+    /// A binding array of `count` samplers that do not compare (`binding_arrays`), whose elements take bindings as
+    /// `sampledTextureArray`'s do.
+    pub fn samplerArray(binding: u32, visibility: ShaderStage, sampler_type: SamplerBindingType, count: u32) BindGroupLayoutEntry {
+        var e = samplerBinding(binding, visibility, sampler_type);
+        e.binding_array_size = count;
+        return e;
+    }
 };
 
 /// One resource bound in a bind group. Build with the constructors below.

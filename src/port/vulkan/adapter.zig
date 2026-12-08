@@ -45,6 +45,11 @@ pub const Features = struct {
     multi_draw_indirect: bool = false,
     /// `VkPhysicalDeviceVulkan12Features.drawIndirectCount`, for `multi_draw_indirect_count`; below Vulkan 1.2 it stays false.
     draw_indirect_count: bool = false,
+    /// `VkPhysicalDeviceVulkan12Features.shaderSampledImageArrayNonUniformIndexing`, for `binding_arrays`.
+    sampled_image_array_non_uniform_indexing: bool = false,
+    /// `VkPhysicalDeviceRobustness2FeaturesEXT.nullDescriptor` (`VK_EXT_robustness2`), for `binding_arrays`: an unbound element
+    /// of a binding array is a null descriptor, which reads zero.
+    null_descriptor: bool = false,
 };
 
 /// Everything the port reads from a physical device. Real devices fill it with `describe`; tests build it by hand.
@@ -74,6 +79,8 @@ pub const Description = struct {
         .draw_indirect_first_instance = true,
         .multi_draw_indirect = true,
         .draw_indirect_count = true,
+        .sampled_image_array_non_uniform_indexing = true,
+        .null_descriptor = true,
     },
     limits: vc.VkPhysicalDeviceLimits = typicalLimits(),
     /// The memory types and heaps.
@@ -155,6 +162,7 @@ pub fn describe(gpa: Allocator, fns: *const vk.InstanceFns, physical: vc.VkPhysi
         .draw_indirect_first_instance = feats.features.drawIndirectFirstInstance != 0,
         .multi_draw_indirect = feats.features.multiDrawIndirect != 0,
         .draw_indirect_count = v12f.drawIndirectCount != 0,
+        .sampled_image_array_non_uniform_indexing = v12f.shaderSampledImageArrayNonUniformIndexing != 0,
     };
 
     var family_count: u32 = 0;
@@ -174,6 +182,13 @@ pub fn describe(gpa: Allocator, fns: *const vk.InstanceFns, physical: vc.VkPhysi
     defer gpa.free(exts);
     try vk.call(fns.vkEnumerateDeviceExtensionProperties, .{ physical, null, &ext_count, exts.ptr });
     d.has_swapchain = hasExtension(exts[0..ext_count], "VK_KHR_swapchain");
+    // `nullDescriptor` is read only from a device that has its extension.
+    if (v12 and hasExtension(exts[0..ext_count], "VK_EXT_robustness2")) {
+        var r2: vc.VkPhysicalDeviceRobustness2FeaturesEXT = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT };
+        var with_r2: vc.VkPhysicalDeviceFeatures2 = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &r2 };
+        fns.vkGetPhysicalDeviceFeatures2.?(physical, &with_r2);
+        d.features.null_descriptor = r2.nullDescriptor != 0;
+    }
     return d;
 }
 
@@ -276,7 +291,8 @@ pub fn deviceType(t: vc.VkPhysicalDeviceType) adapter_mod.DeviceType {
 /// format capabilities of the formats it names, `formatsFor`); from N4 `rg11b10ufloat_renderable`, `texture_formats_tier1` and
 /// `texture_formats_tier2` (the format table's tiers, `format.tier1Supported`); from N5 `immediates`, where push constants hold 64
 /// bytes (`maxPushConstantsSize`, which Vulkan guarantees at 128); from N6 `indirect_first_instance` (`drawIndirectFirstInstance`);
-/// from N7 `multi_draw_indirect` (`multiDrawIndirect`) and with it `multi_draw_indirect_count` (Vulkan 1.2's `drawIndirectCount`).
+/// from N7 `multi_draw_indirect` (`multiDrawIndirect`) and with it `multi_draw_indirect_count` (Vulkan 1.2's `drawIndirectCount`);
+/// from N8 `binding_arrays` (`shaderSampledImageArrayNonUniformIndexing` and `VK_EXT_robustness2`'s `nullDescriptor`).
 /// The features the front end lacks are not reported; wgz's own features join as their slices land (native-features.md,
 /// "Slices").
 pub fn featuresFor(d: *const Description) FeatureSet {
@@ -301,6 +317,7 @@ pub fn featuresFor(d: *const Description) FeatureSet {
         set.insert(.multi_draw_indirect);
         if (d.features.draw_indirect_count) set.insert(.multi_draw_indirect_count);
     }
+    if (d.features.sampled_image_array_non_uniform_indexing and d.features.null_descriptor) set.insert(.binding_arrays);
     return set;
 }
 
@@ -395,8 +412,12 @@ pub const Adapter = struct {
     /// The features it reports (`featuresFor`).
     pub fn features(self: *const Adapter) FeatureSet {
         var set = featuresFor(&self.desc);
-        // A device on the 1.1 path enables no Vulkan 1.2 feature: one forced there (wgz's own tests) has no `drawIndirectCount`.
-        if (@import("device.zig").takesFallback(self)) set.remove(.multi_draw_indirect_count);
+        // A device on the 1.1 path enables no Vulkan 1.2 feature: one forced there (wgz's own tests) has no `drawIndirectCount`
+        // and no non-uniform indexing.
+        if (@import("device.zig").takesFallback(self)) {
+            set.remove(.multi_draw_indirect_count);
+            set.remove(.binding_arrays);
+        }
         return set;
     }
 

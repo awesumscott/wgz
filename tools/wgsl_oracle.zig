@@ -1,13 +1,15 @@
 //! `wgsl-oracle`: runs naga and Tint over WGSL files and compares their verdicts with what each file's header expects
 //! (`zig build wgsl-oracle [-- files...]`).
 //!
-//! usage: wgsl_oracle --naga <wgsl_naga exe> --tint <wgsl_tint.cjs> --cases <dir> [file.wgsl...]
+//! usage: wgsl_oracle --naga <wgsl_naga exe> --tint <wgsl_tint.cjs> --cases <dir> --scratch <dir> [file.wgsl...]
 //!        Without files it takes every `<dir>/<phase>/*.wgsl` (the build's copy of `src/port/wgsl/cases`) and `<dir>/corpus/*.wgsl`.
 //!        A file with a case header (`// expect: ...`, see `src/port/wgsl/case.zig`) is checked: each oracle must give the
 //!        verdict the header implies (`// naga:` and `// tint:` lines override), and a Tint rejection must be at the position
 //!        and with the first message line `expect: reject` states. A corpus file has no header and must be accepted by both.
 //!        A file given on the command line without a header is only reported: naga, Tint and the front end side by side.
 //!        Tint printing nothing means `wgsl_tint.cjs` skipped (no Playwright or Chromium): said loudly, only naga is checked.
+//!        The oracles are asked about a file without its `wgz_` extensions (`oracleText`), which neither knows: a copy written
+//!        into the scratch directory when the file has any.
 //!        Exit 1 on any failed check.
 const std = @import("std");
 const wgsl = @import("wgsl");
@@ -122,33 +124,79 @@ fn doFile(arena: std.mem.Allocator, w: *std.Io.Writer, table: *std.Io.Writer, to
     }
 }
 
+/// `text` with each of wgz's own extensions (`wgz_<feature>`, a `directives.Extension`) left out of its `enable` directives, a directive naming nothing else left as an empty line
+/// (so positions stay where they were); null when it has none. The oracles know none of wgz's own extensions, and a native
+/// construct is spelled as naga spells it (docs/design/native-features.md, "Shaders").
+fn oracleText(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error!?[]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var changed = false;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    var first = true;
+    while (lines.next()) |line| {
+        if (!first) try out.append(arena, '\n');
+        first = false;
+        const trimmed = std.mem.trim(u8, line, " \t\r");
+        if (!std.mem.startsWith(u8, trimmed, "enable ") or std.mem.indexOf(u8, trimmed, "wgz_") == null) {
+            try out.appendSlice(arena, line);
+            continue;
+        }
+        changed = true;
+        const names = std.mem.trimEnd(u8, trimmed["enable ".len..], " ;");
+        var kept: std.ArrayList(u8) = .empty;
+        var it = std.mem.tokenizeAny(u8, names, ", ");
+        while (it.next()) |name| {
+            if (std.mem.startsWith(u8, name, "wgz_") and std.meta.stringToEnum(wgsl.directives.Extension, name) != null) continue;
+            try kept.appendSlice(arena, if (kept.items.len == 0) "enable " else ", ");
+            try kept.appendSlice(arena, name);
+        }
+        if (kept.items.len != 0) try out.print(arena, "{s};", .{kept.items});
+    }
+    return if (changed) out.items else null;
+}
+
+/// The paths to ask the oracles about for `files`: a file's own, or its `oracleText` written into `scratch`.
+fn oraclePaths(arena: std.mem.Allocator, io: std.Io, scratch: []const u8, files: []const []const u8) ![]const []const u8 {
+    const out = try arena.alloc([]const u8, files.len);
+    var dir = try std.Io.Dir.cwd().createDirPathOpen(io, scratch, .{});
+    defer dir.close(io);
+    for (files, out, 0..) |path, *asked, i| {
+        asked.* = path;
+        const text = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .unlimited) catch continue; // reported by `compare`
+        const dropped = try oracleText(arena, text) orelse continue;
+        const name = try std.fmt.allocPrint(arena, "{d}.wgsl", .{i});
+        try dir.writeFile(io, .{ .sub_path = name, .data = dropped });
+        asked.* = try std.Io.Dir.path.join(arena, &.{ scratch, name });
+    }
+    return out;
+}
+
 fn firstLine(s: []const u8) []const u8 {
     return s[0 .. std.mem.indexOfScalar(u8, s, '\n') orelse s.len];
 }
 
-/// Compares the oracles' JSON lines (`naga_out`, `tint_out`) for `files` with their headers. Files from index `accept_from` on
-/// are corpus files (no header, must be accepted). Returns whether every check passed.
-fn compare(arena: std.mem.Allocator, io: std.Io, w: *std.Io.Writer, naga_out: []const u8, tint_out: []const u8, files: []const []const u8, accept_from: usize) !bool {
+/// Compares the oracles' JSON lines (`naga_out`, `tint_out`) for `files`, which they were asked about as `asked`, with their
+/// headers. Files from index `accept_from` on are corpus files (no header, must be accepted). Returns whether every check passed.
+fn compare(arena: std.mem.Allocator, io: std.Io, w: *std.Io.Writer, naga_out: []const u8, tint_out: []const u8, files: []const []const u8, asked: []const []const u8, accept_from: usize) !bool {
     const naga = try parseAnswers(arena, naga_out);
     const tint = try parseAnswers(arena, tint_out);
     const tint_skipped = tint.count() == 0 and files.len != 0;
     if (tint_skipped) try w.writeAll("Tint: SKIPPED (no results; Playwright or Chromium missing?). Only naga is checked.\n");
     var table: std.Io.Writer.Allocating = .init(arena);
     var totals: Totals = .{};
-    for (files, 0..) |path, i| {
+    for (files, asked, 0..) |path, as, i| {
         const text = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .unlimited) catch |e| {
             totals.checked += 1;
             totals.failed += 1;
             try w.print("FAIL {s}: cannot read: {s}\n", .{ path, @errorName(e) });
             continue;
         };
-        const n = naga.get(path) orelse {
+        const n = naga.get(as) orelse {
             totals.checked += 1;
             totals.failed += 1;
             try w.print("FAIL {s}: naga gave no answer\n", .{shortName(path)});
             continue;
         };
-        try doFile(arena, w, &table.writer, &totals, path, text, i >= accept_from, n, tint.get(path));
+        try doFile(arena, w, &table.writer, &totals, path, text, i >= accept_from, n, tint.get(as));
     }
     if (table.written().len != 0) {
         try w.writeAll("\nDisagreements (cases with a naga: or tint: line):\n");
@@ -197,7 +245,7 @@ fn runOracle(arena: std.mem.Allocator, io: std.Io, argv: []const []const u8) ![]
 }
 
 fn usage(w: *std.Io.Writer) !bool {
-    try w.writeAll("usage: wgsl_oracle --naga <wgsl_naga exe> --tint <wgsl_tint.cjs> --cases <dir> [file.wgsl...]\n");
+    try w.writeAll("usage: wgsl_oracle --naga <wgsl_naga exe> --tint <wgsl_tint.cjs> --cases <dir> --scratch <dir> [file.wgsl...]\n");
     return false;
 }
 
@@ -208,10 +256,11 @@ fn run(gpa: std.mem.Allocator, io: std.Io, w: *std.Io.Writer, args: []const [:0]
     var naga_exe: ?[]const u8 = null;
     var tint_script: ?[]const u8 = null;
     var cases_dir: ?[]const u8 = null;
+    var scratch: ?[]const u8 = null;
     var given: std.ArrayList([]const u8) = .empty;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
-        const flag: *?[]const u8 = if (std.mem.eql(u8, args[i], "--naga")) &naga_exe else if (std.mem.eql(u8, args[i], "--tint")) &tint_script else if (std.mem.eql(u8, args[i], "--cases")) &cases_dir else {
+        const flag: *?[]const u8 = if (std.mem.eql(u8, args[i], "--naga")) &naga_exe else if (std.mem.eql(u8, args[i], "--tint")) &tint_script else if (std.mem.eql(u8, args[i], "--cases")) &cases_dir else if (std.mem.eql(u8, args[i], "--scratch")) &scratch else {
             try given.append(arena, args[i]);
             continue;
         };
@@ -219,13 +268,14 @@ fn run(gpa: std.mem.Allocator, io: std.Io, w: *std.Io.Writer, args: []const [:0]
         if (i == args.len) return usage(w);
         flag.* = args[i];
     }
-    if (naga_exe == null or tint_script == null or cases_dir == null) return usage(w);
+    if (naga_exe == null or tint_script == null or cases_dir == null or scratch == null) return usage(w);
     var files: []const []const u8 = given.items;
     var accept_from: usize = std.math.maxInt(usize);
     if (files.len == 0) files = try caseFiles(arena, io, cases_dir.?, &accept_from);
-    const naga_out = try runOracle(arena, io, try std.mem.concat(arena, []const u8, &.{ &.{naga_exe.?}, files }));
-    const tint_out = try runOracle(arena, io, try std.mem.concat(arena, []const u8, &.{ &.{ "node", tint_script.? }, files }));
-    return compare(arena, io, w, naga_out, tint_out, files, accept_from);
+    const asked = try oraclePaths(arena, io, scratch.?, files);
+    const naga_out = try runOracle(arena, io, try std.mem.concat(arena, []const u8, &.{ &.{naga_exe.?}, asked }));
+    const tint_out = try runOracle(arena, io, try std.mem.concat(arena, []const u8, &.{ &.{ "node", tint_script.? }, asked }));
+    return compare(arena, io, w, naga_out, tint_out, files, asked, accept_from);
 }
 
 /// Entry point.
@@ -283,6 +333,17 @@ test "parseAnswers reads JSON lines and ignores unknown fields" {
     try std.testing.expectEqual(@as(u32, 3), m.get("b").?.col);
     try std.testing.expectEqualStrings("t\nu", m.get("b").?.text.?);
     try std.testing.expectEqual(@as(?Answer, null), m.get("c"));
+}
+
+test "the oracles are asked without wgz's extensions, the lines kept where they were" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    try std.testing.expect(try oracleText(a, "enable f16;\nfn f() {}\n") == null);
+    try std.testing.expectEqualStrings("\nfn f() {}\n", (try oracleText(a, "enable wgz_binding_arrays;\nfn f() {}\n")).?);
+    try std.testing.expectEqualStrings("// c\nenable f16, subgroups;\n\nx", (try oracleText(a, "// c\nenable f16, wgz_shader_int64,subgroups;\n  enable wgz_binding_arrays, wgz_shader_int64_atomics ;\nx")).?);
+    // A name wgz does not know is left for the oracles to refuse.
+    try std.testing.expectEqualStrings("enable f16, wgz_bogus;", (try oracleText(a, "enable f16, wgz_bogus, wgz_shader_int64;")).?);
 }
 
 test "shortName keeps the last two path components" {

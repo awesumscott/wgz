@@ -282,8 +282,8 @@ pub const FeatureSet = std.EnumSet(Feature);
 pub const s_type_reflection: c.WGPUSType = 0x7A47_0001;
 
 /// The version of this ABI that `WgzShaderReflection.version` carries; the port rejects any other. 3 added the requirements, 4
-/// the entry points' immediates, 5 their inter-stage built-ins.
-pub const abi_version: u32 = 5;
+/// the entry points' immediates, 5 their inter-stage built-ins, 6 the resources' binding array counts.
+pub const abi_version: u32 = 6;
 
 const no_requirements = [0]c.WGPUFeatureName{};
 
@@ -368,6 +368,8 @@ pub const WgzResource = extern struct {
     multisampled: u32,
     storage_format: c.WGPUTextureFormat,
     storage_access: c.WGPUStorageTextureAccess,
+    /// The elements of a binding array (`binding_array<T, count>`), which take the bindings from `binding` on; 1 for everything else.
+    count: u32 = 1,
 };
 
 /// The scalar type of a location.

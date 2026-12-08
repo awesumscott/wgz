@@ -357,6 +357,12 @@ pub const Seen = struct {
     draw_calls: u32 = 0,
     /// Whether the device enabled Vulkan 1.2's `drawIndirectCount`.
     draw_indirect_count_enabled: bool = false,
+    /// Whether the device enabled Vulkan 1.2's `shaderSampledImageArrayNonUniformIndexing`, and `VK_EXT_robustness2` with its
+    /// `nullDescriptor` (a null image view in a descriptor is a violation without it).
+    non_uniform_indexing_enabled: bool = false,
+    null_descriptor_enabled: bool = false,
+    /// Null image descriptors written.
+    null_descriptor_writes: u32 = 0,
     /// Indirect draws (calls, not records) and indirect dispatches executed.
     indirect_draws: u32 = 0,
     indirect_dispatches: u32 = 0,
@@ -828,6 +834,7 @@ fn batch(signal: u64, waits: []const SemWait, bufs: []const vc.VkCommandBuffer, 
                             gpu.imgs[views[x.view].image].inflight = signal;
                         },
                         .sampler => |x| samplers[x.slot].inflight = signal,
+                        .null_image => {},
                     }
                 }
             },
@@ -992,11 +999,18 @@ const impl = struct {
         var node: [*c]const vc.VkBaseInStructure = @ptrCast(@alignCast(feats.*.pNext));
         while (node != null) : (node = node.*.pNext) {
             if (node.*.sType == vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES) needs(version, 3, @src());
+            if (node.*.sType == vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT) {
+                // Asked only of a device that has the extension.
+                _ = gpu.bad(!f.null_descriptor, @src());
+                const r2: [*c]vc.VkPhysicalDeviceRobustness2FeaturesEXT = @ptrCast(@alignCast(@constCast(node)));
+                r2.*.nullDescriptor = vc.VK_TRUE;
+            }
             if (node.*.sType != vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES) continue;
             needs(version, 2, @src());
             const v12: [*c]vc.VkPhysicalDeviceVulkan12Features = @ptrCast(@alignCast(@constCast(node)));
             v12.*.uniformBufferStandardLayout = @intFromBool(f.uniform_buffer_standard_layout);
             v12.*.drawIndirectCount = @intFromBool(f.draw_indirect_count);
+            v12.*.shaderSampledImageArrayNonUniformIndexing = @intFromBool(f.sampled_image_array_non_uniform_indexing);
         }
     }
 
@@ -1013,8 +1027,18 @@ const impl = struct {
     }
 
     pub fn vkEnumerateDeviceExtensionProperties(physical: vc.VkPhysicalDevice, _: [*c]const u8, count: [*c]u32, out: [*c]vc.VkExtensionProperties) callconv(.c) vc.VkResult {
-        const list = [_]vc.VkExtensionProperties{ extension("VK_KHR_maintenance1"), extension("VK_KHR_swapchain") };
-        const n: usize = if (config.devices[deviceIndex(physical)].desc.has_swapchain) 2 else 1;
+        // `VK_EXT_robustness2` where the device has its null descriptors (`null_descriptor`).
+        const desc = config.devices[deviceIndex(physical)].desc;
+        var list: [3]vc.VkExtensionProperties = .{ extension("VK_KHR_maintenance1"), undefined, undefined };
+        var n: usize = 1;
+        if (desc.has_swapchain) {
+            list[n] = extension("VK_KHR_swapchain");
+            n += 1;
+        }
+        if (desc.features.null_descriptor) {
+            list[n] = extension("VK_EXT_robustness2");
+            n += 1;
+        }
         return twoCall(vc.VkExtensionProperties, list[0..n], count, out);
     }
 
@@ -1025,7 +1049,9 @@ const impl = struct {
         seen.device_extension_count = info.*.enabledExtensionCount;
         seen.device_queue_family = info.*.pQueueCreateInfos[0].queueFamilyIndex;
         // What this device enables of Vulkan 1.2 and 1.3: nothing unless its chain says so.
-        inline for (.{ "timeline_semaphore_enabled", "uniform_standard_layout_enabled", "dynamic_rendering_enabled", "synchronization2_enabled", "maintenance4_enabled", "robust_image_access_enabled", "demote_enabled", "zero_init_workgroup_enabled", "draw_indirect_count_enabled" }) |name| @field(seen, name) = false;
+        inline for (.{ "timeline_semaphore_enabled", "uniform_standard_layout_enabled", "dynamic_rendering_enabled", "synchronization2_enabled", "maintenance4_enabled", "robust_image_access_enabled", "demote_enabled", "zero_init_workgroup_enabled", "draw_indirect_count_enabled", "non_uniform_indexing_enabled", "null_descriptor_enabled" }) |name| @field(seen, name) = false;
+        var robustness2 = false;
+        for (0..info.*.enabledExtensionCount) |k| robustness2 = robustness2 or std.mem.eql(u8, std.mem.span(info.*.ppEnabledExtensionNames[k]), "VK_EXT_robustness2");
         var node: [*c]const vc.VkBaseInStructure = @ptrCast(@alignCast(info.*.pNext));
         while (node != null) : (node = node.*.pNext) {
             switch (node.*.sType) {
@@ -1039,6 +1065,13 @@ const impl = struct {
                     seen.timeline_semaphore_enabled = f.*.timelineSemaphore != 0;
                     seen.uniform_standard_layout_enabled = f.*.uniformBufferStandardLayout != 0;
                     seen.draw_indirect_count_enabled = f.*.drawIndirectCount != 0;
+                    seen.non_uniform_indexing_enabled = f.*.shaderSampledImageArrayNonUniformIndexing != 0;
+                },
+                vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT => {
+                    // The structure of an extension the device enables, and has.
+                    _ = gpu.bad(!robustness2 or !config.devices[deviceIndex(physical)].desc.features.null_descriptor, @src());
+                    const f: [*c]const vc.VkPhysicalDeviceRobustness2FeaturesEXT = @ptrCast(@alignCast(node));
+                    seen.null_descriptor_enabled = f.*.nullDescriptor != 0;
                 },
                 vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES => {
                     needs(device_version, 3, @src());
@@ -1830,13 +1863,16 @@ const impl = struct {
         if (failNow()) return config.fail_result;
         const i = freeSlot(&set_layouts) orelse return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
         var l: SetLayout = .{ .used = true };
-        if (gpu.bad(info.*.bindingCount > l.bindings.len, @src())) return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
-        l.count = @intCast(info.*.bindingCount);
-        for (info.*.pBindings[0..info.*.bindingCount], l.bindings[0..l.count], 0..) |b, *out_b, n| {
-            // Bindings are unique, and a binding has one descriptor of a type the port makes.
-            for (l.bindings[0..n]) |earlier| _ = gpu.bad(earlier.binding == b.binding, @src());
-            _ = gpu.bad(b.descriptorCount != 1 or b.stageFlags == 0, @src());
-            out_b.* = .{ .binding = b.binding, .descriptor_type = b.descriptorType, .stages = b.stageFlags };
+        // Each element of a binding (one, or a binding array's count) is an entry of its own.
+        for (info.*.pBindings[0..info.*.bindingCount]) |b| {
+            // Bindings are unique, and a binding has descriptors of a type the port makes.
+            for (l.bindings[0..l.count]) |earlier| _ = gpu.bad(earlier.binding == b.binding, @src());
+            _ = gpu.bad(b.descriptorCount == 0 or b.stageFlags == 0, @src());
+            if (gpu.bad(l.count + b.descriptorCount > l.bindings.len, @src())) return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
+            for (0..b.descriptorCount) |k| {
+                l.bindings[l.count] = .{ .binding = b.binding, .element = @intCast(k), .descriptor_type = b.descriptorType, .stages = b.stageFlags };
+                l.count += 1;
+            }
         }
         set_layouts[i] = l;
         out.* = handle(vc.VkDescriptorSetLayout, set_layout_tag + i * 8);
@@ -1965,7 +2001,7 @@ const impl = struct {
             if (gpu.bad(!sets[i].used or w.descriptorCount != 1, @src())) continue;
             const l = set_layouts[sets[i].layout];
             const slot = for (l.bindings[0..l.count], 0..) |b, n| {
-                if (b.binding == w.dstBinding) break n;
+                if (b.binding == w.dstBinding and b.element == w.dstArrayElement) break n;
             } else l.count;
             if (gpu.bad(slot == l.count, @src())) continue; // a binding the layout does not have
             _ = gpu.bad(l.bindings[slot].descriptor_type != w.descriptorType, @src());
@@ -1980,6 +2016,11 @@ const impl = struct {
                 // The range lies inside the buffer and the buffer has the usage the descriptor type needs.
                 _ = gpu.bad(!buf.used or bi.offset + bi.range > buf.size or bi.range == 0 or buf.usage & want == 0, @src());
                 sets[i].written[slot] = .{ .buffer = .{ .buffer = bx, .gen = genOf(bi.buffer, buffer_tag), .offset = bi.offset, .range = bi.range } };
+            } else if (w.pImageInfo[0].imageView == null and w.descriptorType == vc.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) {
+                // A null descriptor, which reads zero: only with `nullDescriptor` enabled, and with no sampler.
+                if (gpu.bad(!seen.null_descriptor_enabled or w.pImageInfo[0].sampler != null, @src())) continue;
+                sets[i].written[slot] = .null_image;
+                seen.null_descriptor_writes += 1;
             } else if (w.descriptorType == vc.VK_DESCRIPTOR_TYPE_SAMPLER) {
                 const ii = w.pImageInfo[0];
                 // A sampler descriptor names a live sampler and no view.
@@ -2939,8 +2980,11 @@ fn scanBindings(words: []const u32) BindingBits {
     }
     return out;
 }
-const SetBinding = struct { binding: u32 = 0, descriptor_type: vc.VkDescriptorType = 0, stages: u32 = 0 };
-const SetLayout = struct { used: bool = false, count: u8 = 0, bindings: [16]SetBinding = @splat(.{}) };
+/// One descriptor of a set layout: a binding, or one element of a binding array.
+const SetBinding = struct { binding: u32 = 0, element: u32 = 0, descriptor_type: vc.VkDescriptorType = 0, stages: u32 = 0 };
+const SetLayout = struct { used: bool = false, count: u8 = 0, bindings: [max_set_descriptors]SetBinding = @splat(.{}) };
+/// The descriptors a set layout of the fake holds: a binding array of 16 with a few more bindings.
+const max_set_descriptors = 24;
 const PipeLayout = struct {
     used: bool = false,
     count: u8 = 0,
@@ -2958,13 +3002,15 @@ const DescPool = struct {
     used_sizes: [16]u32 = @splat(0),
 };
 /// What a descriptor of a set holds once written.
-const Written = union(enum) {
+pub const Written = union(enum) {
     buffer: struct { buffer: usize, gen: u32, offset: u64, range: u64 },
     /// A sampled or storage image: the view (a slot of `views`), the layout the descriptor says it is in, and the descriptor type.
     image: struct { view: usize, gen: u32, layout: vc.VkImageLayout, descriptor_type: vc.VkDescriptorType },
     sampler: struct { slot: usize, gen: u32 },
+    /// A null image view (`nullDescriptor`), which reads zero.
+    null_image,
 };
-const DescSet = struct { used: bool = false, pool: usize = 0, layout: usize = 0, inflight: u64 = 0, written: [16]?Written = @splat(null) };
+const DescSet = struct { used: bool = false, pool: usize = 0, layout: usize = 0, inflight: u64 = 0, written: [max_set_descriptors]?Written = @splat(null) };
 const VertexBinding = struct { described: bool = false, attributes: u32 = 0 };
 const FakePipeline = struct {
     used: bool = false,
@@ -3122,6 +3168,15 @@ pub fn descriptorImage(set: usize, binding: u32) ?ImageDescriptor {
         const w = sets[set].written[n] orelse return null;
         if (w != .image) return null;
         return .{ .view = w.image.view, .image = views[w.image.view].image, .layout = w.image.layout, .descriptor_type = w.image.descriptor_type };
+    }
+    return null;
+}
+
+/// What element `element` of the binding at `binding` of descriptor set slot `set` holds, or null when it was not written.
+pub fn descriptorAt(set: usize, binding: u32, element: u32) ?Written {
+    const l = set_layouts[sets[set].layout];
+    for (l.bindings[0..l.count], 0..) |b, n| {
+        if (b.binding == binding and b.element == element) return sets[set].written[n];
     }
     return null;
 }
@@ -3614,7 +3669,7 @@ fn setsBound(run: *const Run, layout: PipeLayout, p: *const FakePipeline, shader
         const need = set_layouts[want];
         if (gpu.bad(have.count != need.count, @src())) return false;
         for (have.bindings[0..have.count], need.bindings[0..need.count]) |a, b| {
-            if (gpu.bad(a.binding != b.binding or a.descriptor_type != b.descriptor_type or a.stages != b.stages, @src())) return false;
+            if (gpu.bad(a.binding != b.binding or a.element != b.element or a.descriptor_type != b.descriptor_type or a.stages != b.stages, @src())) return false;
         }
         for (sets[si].written[0..have.count], have.bindings[0..have.count]) |w, bind| {
             if (gpu.bad(w == null, @src())) return false; // a binding the shader may read was never written
@@ -3630,6 +3685,7 @@ fn setsBound(run: *const Run, layout: PipeLayout, p: *const FakePipeline, shader
                     if (writes) gpu.bufs[d.buffer].shader_written = true;
                 },
                 .sampler => |sm| if (gpu.bad(gpu.gen(.sampler, sm.slot) != sm.gen or !samplers[sm.slot].used, @src())) return false,
+                .null_image => {},
                 .image => |d| {
                     const v = views[d.view];
                     if (gpu.bad(gpu.gen(.view, d.view) != d.gen or !v.used or !gpu.imgs[v.image].used or !gpu.imgs[v.image].bound, @src())) return false;

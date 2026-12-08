@@ -58,6 +58,8 @@ pub const Resource = struct {
     /// A storage texture's WGSL texel format name (`rgba8unorm`); `webgpuTextureFormat` names its `WGPUTextureFormat`.
     storage_format: ?[]const u8 = null,
     storage_access: StorageAccess = .none,
+    /// The elements of a binding array, which take the bindings from `binding` on; 1 for everything else.
+    count: u32 = 1,
 };
 
 /// One user location of an entry point's inputs or outputs (built-ins are not listed).
@@ -220,7 +222,15 @@ fn ioList(arena: std.mem.Allocator, pool: *const types.Pool, list: []const ir.Io
 fn resourceOf(pool: *const types.Pool, g: ir.Global, sampled: bool) Resource {
     const b = g.binding.?;
     var r: Resource = .{ .group = b.group, .binding = b.binding, .kind = .filtering_sampler };
-    switch (pool.get(g.type)) {
+    // A binding array is reflected as its element, with its count.
+    const ty = switch (pool.get(g.type)) {
+        .binding_array => |a| blk: {
+            r.count = a.count;
+            break :blk a.elem;
+        },
+        else => g.type,
+    };
+    switch (pool.get(ty)) {
         .texture_sampled => |elem| {
             r.kind = .sampled_texture;
             r.sample_type = switch (scalarOf(pool, elem)) {
@@ -243,22 +253,29 @@ fn resourceOf(pool: *const types.Pool, g: ir.Global, sampled: bool) Resource {
         .sampler => {},
         else => {
             r.kind = if (g.space == .uniform) .uniform_buffer else if (g.access == .read) .read_only_storage_buffer else .storage_buffer;
-            r.min_binding_size = pool.sizeOf(g.type);
+            r.min_binding_size = pool.sizeOf(ty);
         },
     }
     return r;
 }
 
-/// Where a texture value of function `f` comes from: a global (loaded) or a parameter.
+/// Where a texture value of function `f` comes from: a global (loaded, or an element of a binding array loaded) or a parameter.
 const Origin = union(enum) { global: ir.GlobalId, param: u32, other };
 
 fn originOf(f: *const ir.Function, i: ir.InstId) Origin {
     return switch (f.insts[i].op) {
         .param => |n| .{ .param = n },
-        .load => |p| switch (f.insts[p].op) {
-            .global_ptr => |g| .{ .global = g },
-            else => .other,
-        },
+        .load => |p| globalOf(f, p),
+        else => .other,
+    };
+}
+
+/// The global pointer `p` points into: the global's own, or one of its elements.
+fn globalOf(f: *const ir.Function, p: ir.InstId) Origin {
+    return switch (f.insts[p].op) {
+        .global_ptr => |g| .{ .global = g },
+        .access => |a| globalOf(f, a.base),
+        .access_const => |a| globalOf(f, a.base),
         else => .other,
     };
 }

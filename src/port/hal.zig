@@ -991,8 +991,9 @@ pub const Device = union(Backend) {
         }
     }
 
-    /// The descriptors of a group of `l` binding `list` (one per entry of `l`, every resource alive), written with `s`. Caller
-    /// holds the device mutex.
+    /// The descriptors of a group of `l` binding `list` (the entries of `l` in its order, a binding array's elements in theirs, every
+    /// resource alive; an element of a binding array not in `list` is unbound and reads zero), written with `s`. Caller holds the
+    /// device mutex.
     pub fn createBindGroup(self: *Device, s: *const BindGroupScratch, l: *const layout.BindGroupLayout, list: []const bind_group.Bound) Error!BindGroup {
         return switch (s.*) {
             inline else => |*x, tag| @unionInit(BindGroup, @tagName(tag), try self.of(tag).createBindGroup(x, l, list)),

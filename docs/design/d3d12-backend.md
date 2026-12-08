@@ -165,7 +165,7 @@ The split lands first and G2, G3 and G4 build on it. Written before it, each wou
 - Dynamic offsets: a group with dynamic bindings gets, at `setBindGroup`, a transient range from a per-submission ring in the same heap: the group's static descriptors copied and the dynamic buffers' views written at their offsets. The ring is freed when the submission retires. Translation already runs at submit, in order and under the device lock.
 - Samplers: D3D12 allows 2048 descriptors in the shader-visible sampler heap. Sampler descriptions are deduplicated per device, and a group's sampler table is a range cached by its tuple of samplers, so groups that share samplers share a range. A full heap is an out-of-memory error at `createBindGroup`.
 - The heap size is fixed at device creation, at the tier's limit capped at one million descriptors; a full heap is an out-of-memory error.
-- Binding arrays (N8) are a range of N in the group's table; an unbound element is a null descriptor, which reads zero.
+- Binding arrays (N8) are a range of N in the group's table; an unbound element is a null descriptor, which reads zero ("N8 as built").
 
 ## Device, adapters and surfaces
 
@@ -219,7 +219,7 @@ A feature is reported when the device has it and its slice has landed (what each
 | indirect draws and dispatch | `ExecuteIndirect` of one record: the device's plain draw, indexed-draw or dispatch signature, or the pipeline's whose records lead with the system constants; the core's pre-pass writes those records ("N6 as built") |
 | `indirect_first_instance` | reported always: `ExecuteIndirect` takes the record's start instance |
 | `multi_draw_indirect`, `_count` | `ExecuteIndirect` with `MaxCommandCount` and a count buffer; both reported |
-| `binding_arrays` | a descriptor range of N; `createHandle` with the non-uniform flag; null descriptors where unbound |
+| `binding_arrays` | a descriptor range of N; `createHandle` with the non-uniform flag; null descriptors where unbound ("N8 as built") |
 | pipeline cache | `ID3D12PipelineLibrary`, serialised to the consumer's bytes; a device without it ignores the bytes |
 | occlusion queries | `BINARY_OCCLUSION` |
 | `depth_clip_control` | `DepthClipEnable = FALSE`; always |
@@ -512,6 +512,15 @@ The lowering of N6 (`native-features.md`, "Slices"), which landed after B7.
 - `drawIndirect` takes the most and an optional count buffer (`hal.IndirectDraw`): `ExecuteIndirect` with `MaxCommandCount` the most and the count buffer, the caller's or the scratch's count the pre-pass clamped, with the same signatures as N6 (the records are packed, so the strides are the signatures'). `multi_draw_indirect` and `multi_draw_indirect_count` are reported on every device; `max_multi_draw_count` is the port's bound, 2²⁰.
 - `fake_d3d12.zig` runs as many records as the count buffer says, at most the most, the count buffer in `INDIRECT_ARGUMENT`; a count a dispatch wrote is not known, and runs nothing.
 - Tests: the render scenario `multiIndices` (`builtinIndices`' draws as a `multiDrawIndirect` with a record of no instances and a `multiDrawIndexedIndirectCount` whose count leaves its second record out) on the fake and on the Arc and WARP, the presence rows, and the `native/multi_draw` tile on the D3D12 and WARP legs.
+
+## N8 as built
+
+- Root signature (`d3d12/binding.zig`, `rootParameters`): a binding array is one range of `NumDescriptors` its count, at registers from its binding on, in its group's view or sampler table, which takes as many descriptors (`BindGroupLayout.of`).
+- Bind group (`d3d12/device.zig`, `createBindGroup`): each element is a descriptor of the table; an element the group leaves out is a null SRV (`binding.null_srv_desc`: `CreateShaderResourceView` with no resource, a 2D view of one mip), which reads zero, and an unbound sampler the sampler of WebGPU's default descriptor (`binding.default_sampler_desc`), taken from the sampler cache once per device, since D3D12 has no null sampler. A group's sampler table is cached by its samplers as before, the default one among them.
+- DXIL (`wgsl/dxil/emit.zig`): the resource's record and `PSV0` binding span the array's registers (`resources.Binding.count`, the upper bound), its symbol is an array of the element's, and an element's handle is a `createHandle` made where the element is loaded, of the array's range at its register plus the index, with the non-uniform flag for a dynamic index (which the front end has clamped into the array). DXC's validator accepts every case's container.
+- `binding_arrays` is reported on every device.
+- `fake_d3d12.zig` takes a null SRV (one that names a texture dimension), skips null descriptors when a draw or dispatch checks its tables, and checks every register of a binding of a shader's `PSV0` against the root signature.
+- Tests: the `bindingArrays` scenario (a layout of a texture array, a sampler array and a buffer; a group that binds some elements and one that binds none) on the fake, where the unbound elements are counted as null views, and on the Arc and WARP with the debug layer on; the GPU test and the `native/binding_arrays` tile on the D3D12 and WARP legs.
 
 ## Owner ruling (2026-12-06)
 

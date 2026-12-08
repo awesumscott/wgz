@@ -78,7 +78,9 @@ const Layout = enum { plain, explicit, block, uniform, uniform_block };
 /// is interned afresh in whatever layout a use asks for. `loaded` marks a pointer into a `uniform`-layout buffer that reached a
 /// two-row matrix, which has no SPIR-V pointer there: `id` is the plain value it points at, read once (a uniform buffer does not
 /// change while a shader runs), and loads and accesses through it take parts of that value.
-const Val = struct { id: Id, layout: Layout = .plain, konst: ?ir.ConstId = null, loaded: bool = false };
+/// `nonuniform` marks a texture or sampler, or a pointer to one, that may differ between invocations: an element of a binding
+/// array at a dynamic index, or a parameter in a module with binding arrays. Its uses that reach a descriptor are `NonUniform`.
+const Val = struct { id: Id, layout: Layout = .plain, konst: ?ir.ConstId = null, loaded: bool = false, nonuniform: bool = false };
 
 const TypeKey = struct { t: TypeId, l: Layout };
 
@@ -278,12 +280,15 @@ const Emitter = struct {
     glsl_set: ?Id = null,
     /// With `vulkan_1_1`, the private bool a `discard` sets, when a reachable function has one.
     discarded: ?Id = null,
+    /// Whether the module has a binding array, so that a texture or sampler may come from one non-uniformly.
+    binding_arrays: bool = false,
 
     fn run(e: *Emitter) Error!void {
         try e.b.capability(.Shader);
         if (e.opts.every_function and e.m.entry_points.len == 0) try e.b.capability(.Linkage);
         try e.b.put(&e.b.memory_model, .MemoryModel, &.{ @backingInt(spec.AddressingModel.Logical), @backingInt(spec.MemoryModel.GLSL450) });
         try e.markReachable();
+        for (e.m.globals) |g| e.binding_arrays = e.binding_arrays or e.pool.get(g.type) == .binding_array;
         if (e.opts.vulkan_1_1 and e.reachesDiscard()) {
             const bool_ty = try e.tyId(.bool, .plain);
             const id = e.b.newId();
@@ -459,6 +464,14 @@ const Emitter = struct {
                 return e.typeInst(.TypeImage, &.{ try e.tyId(channel, .plain), @backingInt(spec.Dim.@"2D"), 0, 0, 0, 2, @backingInt(format.image) });
             },
             .ptr, .ref => |p| return e.pointerTo(storageClass(p.space), try e.tyId(p.store, layout)),
+            // A handle array has no layout.
+            .binding_array => |a| {
+                if (e.ir_types.get(.{ .t = t, .l = .plain })) |id| return id;
+                const id = e.b.newId();
+                try e.b.put(&e.b.globals, .TypeArray, &.{ id, try e.tyId(a.elem, .plain), try e.constU32(a.count) });
+                try e.ir_types.put(e.arena, .{ .t = t, .l = .plain }, id);
+                return id;
+            },
             .array, .@"struct" => {
                 const l = e.norm(t, layout);
                 if (e.ir_types.get(.{ .t = t, .l = l })) |id| return id;
@@ -693,6 +706,7 @@ const Emitter = struct {
         for (f.params, c.params, 0..) |p, *id, k| {
             id.* = e.b.newId();
             try e.b.put(&e.b.functions, .FunctionParameter, &.{ param_tys[k + 1], id.* });
+            if (e.handleParam(p.type)) try e.nonUniform(id.*);
             if (e.opts.debug_names) try e.b.name(id.*, p.name);
         }
         const label = e.b.newId();
@@ -805,7 +819,7 @@ const Emitter = struct {
         const in = c.f.insts[i];
         switch (in.op) {
             .constant => |k| c.vals[i] = .{ .id = try e.constId(e.m.constants[k].type, e.m.constants[k].value, .plain), .konst = k },
-            .param => |n| c.vals[i] = .{ .id = c.params[n] },
+            .param => |n| c.vals[i] = .{ .id = c.params[n], .nonuniform = e.handleParam(c.f.params[n].type) },
             .local_ptr => |l| c.vals[i] = .{ .id = c.locals[l] },
             .global_ptr => |gid| {
                 const gi = try e.globalInfo(gid);
@@ -837,7 +851,8 @@ const Emitter = struct {
                 }
                 const id = e.b.newId();
                 try e.b.put(&c.body, .Load, &.{ try e.tyId(in.type.?, c.vals[p].layout), id, c.vals[p].id });
-                c.vals[i] = .{ .id = id, .layout = e.norm(in.type.?, c.vals[p].layout) };
+                if (v.nonuniform) try e.nonUniform(id);
+                c.vals[i] = .{ .id = id, .layout = e.norm(in.type.?, c.vals[p].layout), .nonuniform = v.nonuniform };
             },
             .store => |s| {
                 const p = c.vals[s.ptr];
@@ -863,7 +878,17 @@ const Emitter = struct {
                 if (a.spill) return e.spill(c, i, a);
                 if (c.vals[a.base].loaded) return e.loadedPart(c, i, a.base, null, a.index);
                 if (isUniform(c.vals[a.base].layout)) return e.uniformChain(c, i, a.base, null, a.index);
-                if (e.pool.get(c.f.insts[a.base].type.?) == .ptr) return e.chain(c, i, a.base, c.vals[a.index].id);
+                if (e.pool.get(c.f.insts[a.base].type.?) == .ptr) {
+                    try e.chain(c, i, a.base, c.vals[a.index].id);
+                    // An element of a binding array at a dynamic index: the descriptor it reaches may differ between invocations.
+                    if (e.pool.get(e.pool.get(c.f.insts[a.base].type.?).ptr.store) == .binding_array) {
+                        try e.b.capability(.SampledImageArrayNonUniformIndexing);
+                        try e.b.extension("SPV_EXT_descriptor_indexing");
+                        try e.nonUniform(c.vals[i].id);
+                        c.vals[i].nonuniform = true;
+                    }
+                    return;
+                }
                 try e.value(c, i, .VectorExtractDynamic, &.{ c.vals[a.base].id, c.vals[a.index].id });
             },
             .swizzle => |s| {
@@ -1153,6 +1178,7 @@ const Emitter = struct {
     fn texSample(e: *Emitter, c: *FnCtx, i: ir.InstId, s: ir.Sample) Allocator.Error!void {
         const image_ty = try e.tyId(c.f.insts[s.texture].type.?, .plain);
         const combined = try e.bodyInst(c, .SampledImage, try e.typeInst(.TypeSampledImage, &.{image_ty}), &.{ c.vals[s.texture].id, c.vals[s.sampler].id });
+        if (c.vals[s.texture].nonuniform or c.vals[s.sampler].nonuniform) try e.nonUniform(combined);
         var operands: [5]u32 = .{ combined, c.vals[s.coords].id, @backingInt(spec.ImageOperands.None), 0, 0 };
         var n: usize = 3;
         if (s.level == .lod) {
@@ -1279,6 +1305,20 @@ const Emitter = struct {
     }
 
     /// `OpAccessChain` from pointer `base` by one index; the result is instruction `i`.
+    /// Whether a parameter of type `t` is a texture or sampler that may come from a binding array (`Val.nonuniform`).
+    fn handleParam(e: *const Emitter, t: TypeId) bool {
+        return e.binding_arrays and (e.pool.get(t) == .texture_sampled or t == .sampler);
+    }
+
+    /// Decorates `id` `NonUniform` (Vulkan's rule for a descriptor that is not dynamically uniform), and enables binding arrays'
+    /// non-uniform indexing, which is what the decoration is for.
+    fn nonUniform(e: *Emitter, id: Id) Allocator.Error!void {
+        try e.b.capability(.ShaderNonUniform);
+        try e.b.capability(.SampledImageArrayNonUniformIndexing);
+        try e.b.extension("SPV_EXT_descriptor_indexing");
+        try e.b.decorate(id, .NonUniform, &.{});
+    }
+
     fn chain(e: *Emitter, c: *FnCtx, i: ir.InstId, base: ir.InstId, index: Id) Allocator.Error!void {
         const p = c.vals[base];
         const layout = e.norm(e.pool.get(c.f.insts[i].type.?).ptr.store, childLayout(p.layout));

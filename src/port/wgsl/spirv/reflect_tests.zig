@@ -222,6 +222,30 @@ test "locations are reflected with their type and interpolation, built-ins and w
     try std.testing.expectEqual(@as(u32, 0), fs.outputs[0].location);
 }
 
+test "a binding array is reflected as its element with its count, and sampling an element samples the array" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const r = try reflectText(arena.allocator(),
+        \\enable wgz_binding_arrays;
+        \\@group(0) @binding(0) var t: binding_array<texture_2d<f32>, 4>;
+        \\@group(0) @binding(4) var s: binding_array<sampler, 2>;
+        \\@group(1) @binding(0) var loaded: binding_array<texture_2d<f32>, 3>;
+        \\@group(1) @binding(3) var ints: binding_array<texture_2d<u32>, 2>;
+        \\fn one(x: texture_2d<f32>, uv: vec2f) -> vec4f { return textureSampleLevel(x, s[1], uv, 0.0); }
+        \\@compute @workgroup_size(1) fn main(@builtin(local_invocation_index) i: u32) {
+        \\  let a = one(t[i], vec2f(0.5)) + textureLoad(loaded[i], vec2i(0), 0) + vec4f(textureLoad(ints[1], vec2i(0), 0));
+        \\}
+    );
+    const res = r.entry_points[0].resources;
+    try std.testing.expectEqual(@as(usize, 4), res.len);
+    try std.testing.expectEqual(reflect.Resource{ .group = 0, .binding = 0, .kind = .sampled_texture, .sample_type = .float, .view_dimension = .@"2d", .count = 4 }, res[0]);
+    try std.testing.expectEqual(reflect.Resource{ .group = 0, .binding = 4, .kind = .filtering_sampler, .count = 2 }, res[1]);
+    try std.testing.expectEqual(reflect.Resource{ .group = 1, .binding = 0, .kind = .sampled_texture, .sample_type = .unfilterable_float, .view_dimension = .@"2d", .count = 3 }, res[2]);
+    try std.testing.expectEqual(reflect.Resource{ .group = 1, .binding = 3, .kind = .sampled_texture, .sample_type = .uint, .view_dimension = .@"2d", .count = 2 }, res[3]);
+    try std.testing.expectEqual(@as(usize, 1), r.entry_points[0].pairs.len);
+    try std.testing.expectEqual(reflect.SamplePair{ .texture_group = 0, .texture_binding = 0, .sampler_group = 0, .sampler_binding = 4 }, r.entry_points[0].pairs[0]);
+}
+
 test "a fragment shader's inter-stage built-in inputs are reflected as a set; position and outputs are not in it" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();

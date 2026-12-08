@@ -244,7 +244,37 @@ fn moreViews(rig: *Rig) !void {
     try t.expectEqual(@as(u32, views.len), halGroup(g).d3d12.view_count);
 }
 
-const scenarios = .{ layouts, bindGroups, moreViews };
+/// Binding arrays: a range of the array's count in the root signature, and a group that binds some elements, whose others are
+/// null views and the default sampler.
+fn bindingArrays(rig: *Rig) !void {
+    const entries = [_]c.WGPUBindGroupLayoutEntry{
+        .{ .binding = 0, .visibility = fragment, .bindingArraySize = 4, .texture = .{ .sampleType = c.WGPUTextureSampleType_Float, .viewDimension = c.WGPUTextureViewDimension_2D } },
+        .{ .binding = 4, .visibility = fragment, .bindingArraySize = 2, .sampler = .{ .type = c.WGPUSamplerBindingType_Filtering } },
+        bufferEntry(6, c.WGPUBufferBindingType_Uniform),
+    };
+    const l = groupLayout(rig, &entries);
+    defer port.wgpuBindGroupLayoutRelease(l);
+    const pl = pipelineLayout(rig, &.{l});
+    defer port.wgpuPipelineLayoutRelease(pl);
+    const buf = rig.buffer(c.WGPUBufferUsage_Uniform, 256);
+    defer port.wgpuBufferRelease(buf);
+    const tex = textureOf(rig, c.WGPUTextureDimension_2D, 1, c.WGPUTextureFormat_RGBA8Unorm, c.WGPUTextureUsage_TextureBinding);
+    defer port.wgpuTextureRelease(tex);
+    const v = viewOf(tex, c.WGPUTextureViewDimension_2D, 0, 1, c.WGPUTextureAspect_All);
+    defer port.wgpuTextureViewRelease(v);
+    const s = samplerOf(rig, 32);
+    defer port.wgpuSamplerRelease(s);
+    const g = group(rig, l, &.{ .{ .binding = 2, .textureView = v }, .{ .binding = 6, .buffer = buf, .size = 256 }, .{ .binding = 5, .sampler = s } });
+    defer port.wgpuBindGroupRelease(g);
+    const empty = group(rig, l, &.{.{ .binding = 6, .buffer = buf, .size = 256 }});
+    defer port.wgpuBindGroupRelease(empty);
+    try noErrors(rig);
+    try t.expectEqual(@as(u32, 5), halGroup(g).d3d12.view_count);
+    const tables = halLayout(pl).d3d12.groups[0];
+    try t.expect(tables.views != null and tables.samplers != null);
+}
+
+const scenarios = .{ layouts, bindGroups, moreViews, bindingArrays };
 
 test "layouts and bind groups on the fake: root signatures, every kind of binding, shared sampler tables" {
     inline for (scenarios) |s| {
@@ -254,6 +284,16 @@ test "layouts and bind groups on the fake: root signatures, every kind of bindin
         rig.deinit();
         try fake.expectNothingLive();
     }
+}
+
+test "on the fake, a binding array's unbound elements are null views, the root signature has its registers, and a shader's fit" {
+    var rig: Rig = undefined;
+    try rig.init(.{});
+    try bindingArrays(&rig);
+    // Three unbound textures in the first group, four in the second.
+    try t.expectEqual(@as(u32, 7), fake.seen.null_views);
+    rig.deinit();
+    try fake.expectNothingLive();
 }
 
 test "layouts and bind groups on the system's D3D12, on the GPU and on WARP (skips off Windows)" {

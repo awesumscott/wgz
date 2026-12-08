@@ -44,7 +44,7 @@ pub fn stageFlags(visibility: u64) vc.VkShaderStageFlags {
 pub fn createBindGroupLayout(dev: *Device, entries: []const layout.Entry) (hal.Error || error{OutOfMemory})!BindGroupLayout {
     const bindings = try dev.gpa.alloc(vc.VkDescriptorSetLayoutBinding, entries.len);
     defer dev.gpa.free(bindings);
-    for (entries, bindings) |e, *b| b.* = .{ .binding = e.binding, .descriptorType = descriptorType(e.kind), .descriptorCount = 1, .stageFlags = stageFlags(e.visibility) };
+    for (entries, bindings) |e, *b| b.* = .{ .binding = e.binding, .descriptorType = descriptorType(e.kind), .descriptorCount = e.count, .stageFlags = stageFlags(e.visibility) };
     const info: vc.VkDescriptorSetLayoutCreateInfo = .{
         .sType = vc.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
         .bindingCount = @intCast(bindings.len),

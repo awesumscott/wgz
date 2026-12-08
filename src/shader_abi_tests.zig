@@ -20,7 +20,7 @@ test "the extern structs have the layout the port reads (64-bit)" {
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(abi.WgzShaderReflection, "entry_points"));
     try std.testing.expectEqual(@as(usize, 32), @offsetOf(abi.WgzShaderReflection, "requires_count"));
     try std.testing.expectEqual(@as(usize, 40), @offsetOf(abi.WgzShaderReflection, "requires"));
-    try std.testing.expectEqual(@as(u32, 5), abi.abi_version);
+    try std.testing.expectEqual(@as(u32, 6), abi.abi_version);
 
     // name {ptr, len} 0..16, stage u64 16, workgroup_size 24..36, then five counts and pointers, then the immediates' size and
     // slots, then the inter-stage built-ins (+ 4 padding).
@@ -40,7 +40,7 @@ test "the extern structs have the layout the port reads (64-bit)" {
     try std.testing.expectEqual(@as(usize, 104), @offsetOf(abi.WgzEntryPoint, "inter_stage_builtins"));
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(abi.WgzSamplePair));
 
-    // group 0, binding 4, kind 8, min_binding_size u64 16, then six u32 fields.
+    // group 0, binding 4, kind 8, min_binding_size u64 16, then seven u32 fields.
     try std.testing.expectEqual(@as(usize, 48), @sizeOf(abi.WgzResource));
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(abi.WgzResource, "kind"));
     try std.testing.expectEqual(@as(usize, 16), @offsetOf(abi.WgzResource, "min_binding_size"));
@@ -49,6 +49,7 @@ test "the extern structs have the layout the port reads (64-bit)" {
     try std.testing.expectEqual(@as(usize, 32), @offsetOf(abi.WgzResource, "multisampled"));
     try std.testing.expectEqual(@as(usize, 36), @offsetOf(abi.WgzResource, "storage_format"));
     try std.testing.expectEqual(@as(usize, 40), @offsetOf(abi.WgzResource, "storage_access"));
+    try std.testing.expectEqual(@as(usize, 44), @offsetOf(abi.WgzResource, "count"));
 
     try std.testing.expectEqual(@as(usize, 20), @sizeOf(abi.WgzIo));
     try std.testing.expectEqual(@as(usize, 4), @alignOf(abi.WgzIo));
@@ -209,6 +210,7 @@ fn expectAbiMatches(want: reflect.Reflection, got: *const abi.WgzShaderReflectio
                 .read_only => c.WGPUStorageTextureAccess_ReadOnly,
                 .read_write => c.WGPUStorageTextureAccess_ReadWrite,
             }), gr.storage_access);
+            try std.testing.expectEqual(wr.count, gr.count);
         }
         try std.testing.expectEqual(w.inter_stage_builtins, g.inter_stage_builtins);
         try expectIo(w.inputs, g.input_count, g.inputs);

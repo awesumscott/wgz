@@ -112,11 +112,11 @@ pub const BindGroupLayout = struct {
     views: u32,
     samplers: u32,
 
-    /// The table sizes of `entries`.
+    /// The table sizes of `entries`: a binding array takes a descriptor per element.
     pub fn of(entries: []const layout.Entry) BindGroupLayout {
         var out: BindGroupLayout = .{ .views = 0, .samplers = 0 };
         for (entries) |e| {
-            if (e.kind == .sampler) out.samplers += 1 else out.views += 1;
+            if (e.kind == .sampler) out.samplers += e.count else out.views += e.count;
         }
         return out;
     }
@@ -135,7 +135,7 @@ pub const PipelineLayout = struct {
 };
 
 /// The parameters of the root signature of `groups` (each a group's entries), in `params`, their ranges in `ranges` (one per
-/// entry), and where each group's tables are in `tables`; returns how many parameters there are. Views take the data-volatile flag
+/// entry, a binding array's of its count: registers from its binding on), and where each group's tables are in `tables`; returns how many parameters there are. Views take the data-volatile flag
 /// of version 1.1, which keeps a buffer written between binding and execution correct; samplers can take no data flag. The system
 /// constants follow the tables, and with `immediates` the root constants of the immediates come last.
 pub fn rootParameters(groups: []const []const layout.Entry, params: []dc.D3D12_ROOT_PARAMETER1, ranges: []dc.D3D12_DESCRIPTOR_RANGE1, tables: *[layout.max_groups]Tables, immediates: bool) u8 {
@@ -150,13 +150,13 @@ pub fn rootParameters(groups: []const []const layout.Entry, params: []dc.D3D12_R
                 if ((e.kind == .sampler) != samplers) continue;
                 ranges[r] = .{
                     .RangeType = rangeType(e.kind),
-                    .NumDescriptors = 1,
+                    .NumDescriptors = e.count,
                     .BaseShaderRegister = e.binding,
                     .RegisterSpace = @intCast(g),
                     .Flags = if (samplers) dc.D3D12_DESCRIPTOR_RANGE_FLAG_NONE else dc.D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
                     .OffsetInDescriptorsFromTableStart = offset,
                 };
-                offset += 1;
+                offset += e.count;
                 r += 1;
             }
             if (r == first) continue;
@@ -434,6 +434,18 @@ fn mapping(r: u32, g: u32, b: u32, a: u32) u32 {
 }
 
 /// The shader-resource view of the view `info` of `tex`: its dimension, the format its aspect is read as, its mips and layers.
+/// The view an unbound element of a binding array is: a null 2D texture view, which reads zero.
+pub const null_srv_desc: dc.D3D12_SHADER_RESOURCE_VIEW_DESC = .{
+    .Format = dc.DXGI_FORMAT_R8G8B8A8_UNORM,
+    .ViewDimension = dc.D3D12_SRV_DIMENSION_TEXTURE2D,
+    .Shader4ComponentMapping = default_mapping,
+    .unnamed_0 = .{ .Texture2D = .{ .MipLevels = 1 } },
+};
+
+/// The sampler an unbound element of a sampler binding array is: WebGPU's default descriptor's. D3D12 has no null sampler, and the
+/// element's texture is null anyway when nothing is bound beside it.
+pub const default_sampler_desc: c.WGPUSamplerDescriptor = .{ .lodMaxClamp = 32, .maxAnisotropy = 1 };
+
 pub fn textureSrvDesc(tex: *const d3d_texture.Texture, info: texture.ViewInfo) dc.D3D12_SHADER_RESOURCE_VIEW_DESC {
     const plane: u32 = if (info.aspect == .stencil and d3d_format.planes(tex.view_format) == 2) 1 else 0;
     var desc: dc.D3D12_SHADER_RESOURCE_VIEW_DESC = .{
