@@ -205,7 +205,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M976DZXR` Native tier N9: pipeline cache (measure first)
+- [s] `01M976DZXR` Native tier N9: pipeline cache (measure first)
 
   <details><summary>Measure pipeline-creation time for mapper's 11 and guitar-tutor's 5…</summary>
 
@@ -261,7 +261,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M976E00` Native tier N10: occlusion queries
+- [s] `01M976E00` Native tier N10: occlusion queries
 
   <details><summary>Accepts: a covered draw resolves to zero and an uncovered one to…</summary>
 
@@ -751,7 +751,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M9B0EKS` wgsl-oracle: corpus/indirect_prepass.wgsl fails on naga (immediate_address_space)
+- [s] `01M9B0EKS` wgsl-oracle: corpus/indirect_prepass.wgsl fails on naga (immediate_address_space)
 
   <details><summary>Seen by the N8 lane: wgsl-oracle fails on corpus/indirect_prepass.wgsl…</summary>
 
