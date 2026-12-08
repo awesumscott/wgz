@@ -881,3 +881,8 @@
 {"op":"dep","from":"01M9BC1K0X0PYX8PNH1CR0FJEE","to":"01M9BC1K08NYXG3H0901HKF0C0","ts":1796751805469}
 {"op":"dep","from":"01M9BC1K0X0PYX8PNH1CR0FJEE","to":"01M9BC1JZGQY9X10PQ7PEDGAN6","ts":1796751805469}
 {"op":"setState","id":"01M9AV4Z7D3G7M51FC3519AQQW","state":"submitted","ts":1796753801646}
+{"op":"setState","id":"01M976E01HA30748HM8V0PMNZV","state":"submitted","ts":1796762213754}
+{"op":"setState","id":"01M976E033JPJNKH4WH77FZGVH","state":"submitted","ts":1796762213784}
+{"op":"add","id":"01M9BNZ7D6K3DEM2S188E6H853","title":"Docs: wgsl-front-end.md inventory for f16","body":"N12 left the wgsl-front-end.md inventory without f16: types, h literals, constant evaluation, built-ins, address spaces, IO, and what stays unsupported (hex h literals; f16 in the immediate address space, which would need storagePushConstant16). Bring the inventory in line with the code.","tags":[],"short":"01M9BNZ7D","ts":1796762213798}
+{"op":"setPriority","id":"01M9BNZ7D6K3DEM2S188E6H853","priority":80,"ts":1796762213798}
+{"op":"in","task":"01M9BNZ7D6K3DEM2S188E6H853","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":0,"ts":1796762213798}

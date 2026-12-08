@@ -273,7 +273,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M976E01` Native tier N11: depth_clip_control, clip_distances, dual_source_blending
+- [s] `01M976E01` Native tier N11: depth_clip_control, clip_distances, dual_source_blending
 
   <details><summary>Accepts: one tile each against wgpu-native's reference.</summary>
 
@@ -287,7 +287,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M976E03` Native tier N12: shader_f16
+- [s] `01M976E03` Native tier N12: shader_f16
 
   <details><summary>Accepts: cases, spirv-val, an exec test on wgpu-native and the port.</summary>
 
@@ -852,6 +852,14 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
   <details><summary>Design: docs/design/ray-queries.md, slice N16f; acceptance and tests…</summary>
 
   Design: docs/design/ray-queries.md, slice N16f; acceptance and tests are listed there. Waits for a consumer (owner ruling 2026-12-08: file the slices, build when a consumer wants the feature).
+
+  </details>
+
+- [ ] `01M9BNZ7D` Docs: wgsl-front-end.md inventory for f16
+
+  <details><summary>N12 left the wgsl-front-end.md inventory without f16: types, h…</summary>
+
+  N12 left the wgsl-front-end.md inventory without f16: types, h literals, constant evaluation, built-ins, address spaces, IO, and what stays unsupported (hex h literals; f16 in the immediate address space, which would need storagePushConstant16). Bring the inventory in line with the code.
 
   </details>
 
