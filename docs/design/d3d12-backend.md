@@ -208,7 +208,7 @@ The split lands first and G2, G3 and G4 build on it. Written before it, each wou
 
 ## Native features on D3D12
 
-A feature is reported when the device has it and its slice has landed. Until D7 lands D3D12 reports none.
+A feature is reported when the device has it and its slice has landed (what each reports: `native-features.md`, "Presence, measured").
 
 | Feature | D3D12 |
 |---|---|
@@ -478,6 +478,16 @@ Each is done under the gate of `vulkan-backend.md` ("Slices"), tests first.
 - Retired dev steps: `acid-d3d12` (`src/acid_d3d12.zig`) and `exec-d3d12`, which the D3D12 and WARP legs now run in full, and `-Ddemo-d3d12`: `demo-win32` builds with both backends by default and takes `--vulkan`, `--d3d12` and `--warp`, and the run step passes `WGZ_D3D12_DEBUG` and `WGZ_VK_VALIDATION` through when they are set.
 - A pass that renders mip 2 while two draws sample mips 0 and 1 through two groups (`render_tests.zig`'s `sampleTwoMips`) runs on the fake, the Arc and WARP: the scope's reads span both views, each subresource in its own state.
 - `not_yet_split`: `panic_tests.zig` came off: its one instance needs no backend (the callback mode is refused before any backend answers). The other fifteen drive `fake_vk.zig` in Vulkan's values (layouts, stage masks, the 1.1 queue paths); each needs its rig made backend-neutral before it can run on `fake_d3d12.zig`, and their D3D12 counterparts are the `d3d12/*_tests.zig` scenarios.
+
+## B10 as built
+
+D10 for N1 to N4, the native-tier slices that landed before B7.
+
+- N1 (`Feature`, `hasFeature`, `ext.zig`'s kept check) and N2 (`requires`, `error.MissingFeature`) are the core's and needed nothing of the backend. N3's compute-pass `timestamp_writes` ran on D3D12 since B7.
+- `Adapter.features` adds `timestamp_query_inside_passes` with `timestamp_query` (`EndQuery` may sit between any two commands of a list, and a query needs no reset), and `rg11b10_ufloat_renderable`, `texture_formats_tier1` and `tier2` from the format table as Vulkan does (`format.tier1Supported`, `tier2Supported`). Where Vulkan asks `shaderStorageImageExtendedFormats`, D3D12 asks that every tier1 storage format have typed UAV loads (`format.tier1StorageLoadable`): the emitter makes a read-only storage texture a UAV that the shader loads from, so a tier1 format with stores but no loads could be bound read-only and not read.
+- Tests: the adapter's features from format support on fake descriptions; a pass writing a timestamp inside it, equal on both fakes and in order on the Arc and WARP; `compute: read and write an rgba8unorm storage texture, twice in one pass` (new, tier2's read-write path through DXIL); the presence rows of the Arc and WARP on D3D12; the `native/r8_storage` equivalence tile with its feature and without on the D3D12 and WARP legs. N1 to N3 have no tile (`native-features.md`, "Slices").
+- Measured (2026-12-07, Arc 32.0.101.8974, WARP 10.0.26100.9818): both report every feature above.
+- Not reported yet: `float32_filterable`, `float32_blendable` and `bgra8_unorm_storage`, which "Device, adapters and surfaces" lists and the format table could answer. They are c4's features, not N1 to N4, and no test exercises them on D3D12 yet.
 
 ## Owner ruling (2026-12-06)
 

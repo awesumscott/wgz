@@ -267,6 +267,14 @@ fn storageWrite(comptime format: []const u8, comptime store: []const u8) []const
 pub const storage_r32float = storageWrite("r32float", "vec4f(f32(id.x) + f32(id.y) * 100.0, 0.0, 0.0, 0.0)");
 /// Writes an `r8unorm` storage texture.
 pub const storage_r8unorm = storageWrite("r8unorm", "vec4f(f32(id.x) / 255.0, 0.0, 0.0, 0.0)");
+/// Adds `(x, y, 1, 1) / 255` to each texel of a read-write `rgba8unorm` storage texture (`texture-formats-tier2`).
+pub const storage_rgba8unorm_rw =
+    \\@group(0) @binding(0) var t: texture_storage_2d<rgba8unorm, read_write>;
+    \\@compute @workgroup_size(4, 4) fn main(@builtin(global_invocation_id) id: vec3u) {
+    \\    let p = vec2i(id.xy);
+    \\    textureStore(t, p, textureLoad(t, p) + vec4f(f32(id.x), f32(id.y), 1.0, 1.0) / 255.0);
+    \\}
+;
 
 /// Two instanced triangles at depths 0.3 (red) and 0.7 (blue), for the MSAA test.
 pub const msaa =

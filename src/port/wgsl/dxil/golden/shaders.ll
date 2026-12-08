@@ -3299,6 +3299,75 @@ attributes #2 = { nounwind }
 !20 = void ()* @main
 !21 = !"main"
 !22 = !{!20, !21, null, !16, !19}
+=== shader storage_rgba8unorm_rw ===
+; entry main (compute)
+%"class.RWTexture2D<vector<float, 4> >" = type { <4 x float> }
+%dx.types.Handle = type { i8* }
+%dx.types.ResRet.f32 = type { float, float, float, float, i32 }
+
+define void @main() {
+bb0:
+  %0 = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 1, i32 0, i32 0, i1 false)
+  %1 = call i32 @dx.op.threadId.i32(i32 93, i32 0)
+  %2 = call i32 @dx.op.threadId.i32(i32 93, i32 1)
+  %3 = call i32 @dx.op.threadId.i32(i32 93, i32 2)
+  %4 = call %dx.types.ResRet.f32 @dx.op.textureLoad.f32(i32 66, %dx.types.Handle %0, i32 undef, i32 %1, i32 %2, i32 undef, i32 undef, i32 undef, i32 undef)
+  %5 = extractvalue %dx.types.ResRet.f32 %4, 0
+  %6 = extractvalue %dx.types.ResRet.f32 %4, 1
+  %7 = extractvalue %dx.types.ResRet.f32 %4, 2
+  %8 = extractvalue %dx.types.ResRet.f32 %4, 3
+  %9 = uitofp i32 %1 to float
+  %10 = uitofp i32 %2 to float
+  %11 = fdiv float %9, 255
+  %12 = fdiv float %10, 255
+  %13 = fdiv float 1, 255
+  %14 = fdiv float 1, 255
+  %15 = fadd float %5, %11
+  %16 = fadd float %6, %12
+  %17 = fadd float %7, %13
+  %18 = fadd float %8, %14
+  call void @dx.op.textureStore.f32(i32 67, %dx.types.Handle %0, i32 %1, i32 %2, i32 undef, float %15, float %16, float %17, float %18, i8 15)
+  ret void
+}
+
+declare %dx.types.Handle @dx.op.createHandle(i32, i8, i32, i32, i1) #0
+declare i32 @dx.op.threadId.i32(i32, i32) #1
+declare %dx.types.ResRet.f32 @dx.op.textureLoad.f32(i32, %dx.types.Handle, i32, i32, i32, i32, i32, i32, i32) #0
+declare void @dx.op.textureStore.f32(i32, %dx.types.Handle, i32, i32, i32, float, float, float, float, i8) #2
+
+attributes #0 = { nounwind readonly }
+attributes #1 = { nounwind readnone }
+attributes #2 = { nounwind }
+
+!dx.version = !{!2}
+!dx.valver = !{!4}
+!dx.shaderModel = !{!7}
+!dx.resources = !{!16}
+!dx.entryPoints = !{!23}
+!0 = i32 1
+!1 = i32 0
+!2 = !{!0, !1}
+!3 = i32 10
+!4 = !{!0, !3}
+!5 = !"cs"
+!6 = i32 6
+!7 = !{!5, !6, !1}
+!8 = i1 false
+!9 = %"class.RWTexture2D<vector<float, 4> >"* undef
+!10 = !"t"
+!11 = i32 9
+!12 = !{!1, !11}
+!13 = i32 2
+!14 = !{!1, !9, !10, !1, !1, !0, !13, !8, !8, !8, !12}
+!15 = !{!14}
+!16 = !{null, !15, null, null}
+!17 = i64 8192
+!18 = i32 4
+!19 = !{!18, !18, !0}
+!20 = !{!1, !17, !18, !19}
+!21 = void ()* @main
+!22 = !"main"
+!23 = !{!21, !22, null, !16, !20}
 === shader msaa ===
 ; entry vs (vertex)
 %wgz.system = type { [2 x i32] }

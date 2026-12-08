@@ -26,6 +26,7 @@ const fake = @import("fake_d3d12.zig");
 const bt = @import("buffer_tests.zig");
 const d3d_device = @import("device.zig");
 const d3d_pipeline = @import("pipeline.zig");
+const ext = @import("../ext.zig");
 
 const t = std.testing;
 const dc = d3d.c;
@@ -394,6 +395,40 @@ fn passTimestamps(g: Gpu, out: []u8) !usize {
     return 0;
 }
 
+/// `timestamp_query` and `timestamp_query_inside_passes`.
+const inside_feature = [_]c.WGPUFeatureName{ c.WGPUFeatureName_TimestampQuery, @backingInt(abi.Feature.timestamp_query_inside_passes) };
+
+/// A pass that writes a timestamp inside it (`timestamp_query_inside_passes`), between the ones at its start and end; on a
+/// device the three are in order.
+fn insidePassTimestamps(g: Gpu, out: []u8) !usize {
+    const tex = g.texture(.{});
+    defer port.wgpuTextureRelease(tex);
+    const view = viewOf(tex);
+    defer port.wgpuTextureViewRelease(view);
+    const set = port.wgpuDeviceCreateQuerySet(g.dev, &.{ .type = c.WGPUQueryType_Timestamp, .count = 3 });
+    defer port.wgpuQuerySetRelease(set);
+    const dst = g.buffer(c.WGPUBufferUsage_QueryResolve | c.WGPUBufferUsage_CopySrc, 256);
+    defer port.wgpuBufferRelease(dst);
+    const rb = g.buffer(map_read, 24);
+    defer port.wgpuBufferRelease(rb);
+    const enc = port.wgpuDeviceCreateCommandEncoder(g.dev, null);
+    const tw: c.WGPUPassTimestampWrites = .{ .querySet = set, .beginningOfPassWriteIndex = 0, .endOfPassWriteIndex = 2 };
+    const att = [_]c.WGPURenderPassColorAttachment{color(view, c.WGPULoadOp_Clear, c.WGPUStoreOp_Store, .{})};
+    const pass = port.wgpuCommandEncoderBeginRenderPass(enc, &.{ .colorAttachmentCount = 1, .colorAttachments = &att, .timestampWrites = &tw }).?;
+    ext.renderPassWriteTimestamp(pass, set, 1);
+    end(pass);
+    port.wgpuCommandEncoderResolveQuerySet(enc, set, 0, 3, dst, 0);
+    port.wgpuCommandEncoderCopyBufferToBuffer(enc, dst, 0, rb, 0, 24);
+    g.submit(enc);
+    var bytes: [24]u8 align(8) = undefined;
+    try g.read(rb, &bytes);
+    try g.noErrors();
+    const ts = std.mem.bytesAsSlice(u64, &bytes);
+    if (!g.fake) try t.expect(ts[0] != 0 and ts[0] <= ts[1] and ts[1] <= ts[2]);
+    _ = out;
+    return 0;
+}
+
 /// What a pass scenario left in the fake's logs, in the terms both fakes share, and the texels it read back.
 const Logged = struct {
     passes: u32,
@@ -460,6 +495,7 @@ test "every pass scenario leaves the same pass log, draw log and texels on the D
     try sameOnBoth(depthReadOnly, &.{});
     try sameOnBoth(drawPass, &.{});
     try sameOnBoth(passTimestamps, &timestamp_feature);
+    try sameOnBoth(insidePassTimestamps, &inside_feature);
 }
 
 // ---------------------------------------------------------------- render scenarios on every device
@@ -751,6 +787,13 @@ test "render scenarios on the system's D3D12, on the GPU and on WARP (skips off 
         };
         var buf: [1]u8 = undefined;
         _ = try passTimestamps(.ofD3d(&rig), &buf);
+    }
+    for ([_]c.WGPURequestAdapterOptions{ bt.d3d12_only, bt.warp_only }) |options| {
+        var rig: Rig = undefined;
+        try initD3d(&rig, try instance_mod.createSystem(), options, &inside_feature);
+        defer rig.deinit();
+        var buf: [1]u8 = undefined;
+        _ = try insidePassTimestamps(.ofD3d(&rig), &buf);
     }
 }
 

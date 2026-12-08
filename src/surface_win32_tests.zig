@@ -186,6 +186,102 @@ test "hidden parent + child: window metrics and surface configure/acquire/presen
     surf.present();
 }
 
+extern "user32" fn PrintWindow(win32.HWND, *anyopaque, u32) callconv(.winapi) i32;
+extern "gdi32" fn CreateCompatibleDC(?*anyopaque) callconv(.winapi) ?*anyopaque;
+extern "gdi32" fn CreateDIBSection(?*anyopaque, *const BitmapInfoHeader, u32, *?*anyopaque, ?*anyopaque, u32) callconv(.winapi) ?*anyopaque;
+extern "gdi32" fn SelectObject(*anyopaque, *anyopaque) callconv(.winapi) ?*anyopaque;
+extern "gdi32" fn DeleteObject(*anyopaque) callconv(.winapi) i32;
+extern "gdi32" fn DeleteDC(*anyopaque) callconv(.winapi) i32;
+extern "dwmapi" fn DwmGetCompositionTimingInfo(?win32.HWND, *[dwm_timing_info_size]u8) callconv(.winapi) i32;
+extern "kernel32" fn Sleep(u32) callconv(.winapi) void;
+
+const BitmapInfoHeader = extern struct { size: u32 = @sizeOf(BitmapInfoHeader), width: i32, height: i32, planes: u16 = 1, bit_count: u16 = 32, compression: u32 = 0, size_image: u32 = 0, x_ppm: i32 = 0, y_ppm: i32 = 0, clr_used: u32 = 0, clr_important: u32 = 0 };
+
+/// `DWM_TIMING_INFO`, packed: `cbSize`, then `cFrame` (frames composed) at byte 56.
+const dwm_timing_info_size = 292;
+
+/// Frames the desktop compositor composed in `ms` milliseconds; null when DWM does not say.
+fn composedIn(ms: u32) ?u64 {
+    var info: [dwm_timing_info_size]u8 = @splat(0);
+    std.mem.writeInt(u32, info[0..4], dwm_timing_info_size, .little);
+    if (DwmGetCompositionTimingInfo(null, &info) < 0) return null;
+    const before = std.mem.readInt(u64, info[56..64], .little);
+    Sleep(ms);
+    if (DwmGetCompositionTimingInfo(null, &info) < 0) return null;
+    return std.mem.readInt(u64, info[56..64], .little) - before;
+}
+
+/// The pixel at the centre of `hwnd`'s client area as `PrintWindow` (`PW_CLIENTONLY | PW_RENDERFULLCONTENT`) reads it, `0xRRGGBB`.
+fn printedCentre(hwnd: win32.HWND, w: u32, h: u32) !u32 {
+    const dc = CreateCompatibleDC(null) orelse return error.NoDc;
+    defer _ = DeleteDC(dc);
+    var bits: ?*anyopaque = null;
+    const bmp = CreateDIBSection(null, &.{ .width = @intCast(w), .height = -@as(i32, @intCast(h)) }, 0, &bits, null, 0) orelse return error.NoBitmap;
+    defer _ = DeleteObject(bmp);
+    const old = SelectObject(dc, bmp) orelse return error.NoBitmap;
+    defer _ = SelectObject(dc, old);
+    if (PrintWindow(hwnd, dc, 1 | 2) == 0) return error.PrintWindowFailed;
+    const px: [*]const u32 = @ptrCast(@alignCast(bits.?));
+    return px[(h / 2) * w + w / 2] & 0xFF_FFFF;
+}
+
+test "present: a capture of the window (PrintWindow) right after present holds the frame just presented, frame after frame" {
+    // A compositor that composes a few frames a second (a desktop whose display is off) makes PrintWindow wait for it, which
+    // hides what this measures: skipped there, with the rate it measured.
+    const composed = composedIn(250) orelse return error.SkipZigTest;
+    if (composed < 5) {
+        std.debug.print("skipping: DWM composed {d} frames in 250 ms, too few to measure what a capture right after present holds\n", .{composed});
+        return error.SkipZigTest;
+    }
+    win32.setProcessPerMonitorDpiAware(); // PrintWindow's bitmap in physical pixels, unscaled
+    const alloc = std.testing.allocator;
+    const w = 160;
+    const h = 120;
+    const host = try win32.HostWindow.create(alloc, std.unicode.utf8ToUtf16LeStringLiteral("wgz capture test"), w, h, true);
+    defer host.destroy();
+    const child = try win32.ChildWindow.create(alloc, host.hwnd, .{ .width = w, .height = h });
+    defer child.destroy();
+    host.attach(child);
+    _ = host.pump();
+
+    const instance = try gpu.Instance.init();
+    defer instance.deinit();
+    const surf = try child.createSurface(instance);
+    defer surf.deinit();
+    const adapter = try instance.requestAdapter(Headless.adapterOptions());
+    defer adapter.deinit();
+    const device = try adapter.requestDevice(instance, .{});
+    defer device.deinit();
+    const queue = device.queue();
+    defer queue.deinit();
+    surf.configure(.{ .device = device, .format = .bgra8_unorm, .width = w, .height = h });
+
+    const frames = 60;
+    var stale: u32 = 0;
+    for (0..frames) |n| {
+        const i: u32 = @intCast(n);
+        _ = host.pump();
+        const rgb = [3]u32{ (i * 53 + 17) % 256, (i * 101 + 3) % 256, (i * 29 + 200) % 256 };
+        const frame = surf.acquire();
+        defer frame.deinit();
+        const view = try (frame.texture orelse return error.NoTexture).createView(.{});
+        defer view.deinit();
+        const enc = try device.createCommandEncoder(null);
+        defer enc.deinit();
+        const colour: gpu.Color = .{ .r = @as(f64, @floatFromInt(rgb[0])) / 255, .g = @as(f64, @floatFromInt(rgb[1])) / 255, .b = @as(f64, @floatFromInt(rgb[2])) / 255, .a = 1 };
+        const pass = try enc.beginRenderPass(.{ .color_attachments = &.{gpu.RenderPassColorAttachment.clear(view, colour)} });
+        pass.end();
+        pass.deinit();
+        const cb = try enc.finish();
+        defer cb.deinit();
+        queue.submit(&.{cb});
+        surf.present();
+        if (try printedCentre(host.hwnd, w, h) != rgb[0] << 16 | rgb[1] << 8 | rgb[2]) stale += 1;
+    }
+    errdefer std.debug.print("{d} of {d} captures right after present held an older frame (DWM composed {d} frames in 250 ms)\n", .{ stale, frames, composed });
+    try std.testing.expectEqual(@as(u32, 0), stale);
+}
+
 test "keys: scan code and extended flag pick the physical key, phase and repeat come from lParam" {
     var rig = try Rig.init();
     defer rig.deinit();
