@@ -1,0 +1,268 @@
+; SPIR-V 1.3, bound 199
+OpCapability Shader
+OpCapability GroupNonUniformArithmetic
+OpCapability GroupNonUniformVote
+OpCapability GroupNonUniform
+OpCapability GroupNonUniformBallot
+OpCapability GroupNonUniformShuffle
+OpCapability GroupNonUniformShuffleRelative
+OpCapability GroupNonUniformQuad
+%52 = OpExtInstImport "GLSL.std.450"
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %183 "main" %178 %180 %181
+OpEntryPoint Fragment %194 "fs" %189 %190 %192
+OpExecutionMode %183 LocalSize 64 1 1
+OpExecutionMode %194 OriginUpperLeft
+OpName %6 "i"
+OpName %7 "sid"
+OpName %8 "ss"
+OpName %10 "and"
+OpName %13 "and"
+OpName %24 "out"
+OpName %1 "main"
+OpName %163 "sid"
+OpName %164 "p"
+OpName %2 "fs"
+OpName %178 "i"
+OpName %180 "sid"
+OpName %181 "ss"
+OpName %189 "sid"
+OpName %190 "p"
+OpName %192 "result"
+OpDecorate %21 ArrayStride 4
+OpMemberDecorate %22 0 Offset 0
+OpDecorate %22 Block
+OpDecorate %24 DescriptorSet 0
+OpDecorate %24 Binding 0
+OpDecorate %178 BuiltIn LocalInvocationIndex
+OpDecorate %180 BuiltIn SubgroupLocalInvocationId
+OpDecorate %181 BuiltIn SubgroupSize
+OpDecorate %189 BuiltIn SubgroupLocalInvocationId
+OpDecorate %189 Flat
+OpDecorate %190 BuiltIn FragCoord
+OpDecorate %192 Location 0
+%3 = OpTypeVoid
+%4 = OpTypeInt 32 0
+%5 = OpTypeFunction %3 %4 %4 %4
+%11 = OpTypeBool
+%12 = OpTypePointer Function %11
+%14 = OpTypeFloat 32
+%16 = OpTypeInt 32 1
+%18 = OpConstant %16 4294967295
+%19 = OpTypeVector %16 2
+%21 = OpTypeRuntimeArray %4
+%22 = OpTypeStruct %21
+%23 = OpTypePointer StorageBuffer %22
+%24 = OpVariable %23 StorageBuffer
+%26 = OpTypePointer StorageBuffer %21
+%27 = OpConstant %4 0
+%29 = OpTypePointer StorageBuffer %4
+%30 = OpConstant %4 3
+%45 = OpConstant %4 1
+%49 = OpConstant %14 0
+%51 = OpConstant %14 1333788671
+%56 = OpConstant %14 1333788672
+%58 = OpConstant %4 4294967295
+%88 = OpConstant %4 2
+%110 = OpConstant %4 100
+%117 = OpConstant %4 4
+%120 = OpTypeVector %4 4
+%134 = OpConstant %4 5
+%145 = OpConstant %16 2
+%150 = OpConstant %4 6
+%152 = OpConstant %16 1
+%161 = OpTypeVector %14 4
+%162 = OpTypeFunction %161 %4 %161
+%173 = OpTypeVector %14 2
+%179 = OpTypePointer Input %4
+%178 = OpVariable %179 Input
+%180 = OpVariable %179 Input
+%181 = OpVariable %179 Input
+%182 = OpTypeFunction %3
+%189 = OpVariable %179 Input
+%191 = OpTypePointer Input %161
+%190 = OpVariable %191 Input
+%193 = OpTypePointer Output %161
+%192 = OpVariable %193 Output
+%1 = OpFunction %3 0 %5
+%6 = OpFunctionParameter %4
+%7 = OpFunctionParameter %4
+%8 = OpFunctionParameter %4
+%9 = OpLabel
+%10 = OpVariable %12 Function
+%13 = OpVariable %12 Function
+%15 = OpConvertUToF %14 %6
+%17 = OpBitcast %16 %6
+%20 = OpCompositeConstruct %19 %17 %18
+%25 = OpAccessChain %26 %24 %27
+%28 = OpAccessChain %29 %25 %27
+%31 = OpGroupNonUniformIAdd %4 %30 0 %6
+%32 = OpGroupNonUniformIMul %4 %30 0 %6
+%33 = OpIAdd %4 %31 %32
+%34 = OpGroupNonUniformUMin %4 %30 0 %6
+%35 = OpIAdd %4 %33 %34
+%36 = OpGroupNonUniformUMax %4 %30 0 %6
+%37 = OpIAdd %4 %35 %36
+%38 = OpGroupNonUniformBitwiseAnd %4 %30 0 %6
+%39 = OpIAdd %4 %37 %38
+%40 = OpGroupNonUniformBitwiseOr %4 %30 0 %6
+%41 = OpIAdd %4 %39 %40
+%42 = OpGroupNonUniformBitwiseXor %4 %30 0 %6
+%43 = OpIAdd %4 %41 %42
+OpStore %28 %43
+%44 = OpAccessChain %26 %24 %27
+%46 = OpAccessChain %29 %44 %45
+%47 = OpGroupNonUniformFAdd %14 %30 0 %15
+%48 = OpFOrdEqual %11 %47 %47
+%50 = OpSelect %14 %48 %47 %49
+%53 = OpExtInst %14 %52 FMax %50 %49
+%54 = OpExtInst %14 %52 FMin %53 %51
+%55 = OpConvertFToU %4 %54
+%57 = OpFOrdGreaterThanEqual %11 %50 %56
+%59 = OpSelect %4 %57 %58 %55
+%60 = OpGroupNonUniformFMul %14 %30 0 %15
+%61 = OpFOrdEqual %11 %60 %60
+%62 = OpSelect %14 %61 %60 %49
+%63 = OpExtInst %14 %52 FMax %62 %49
+%64 = OpExtInst %14 %52 FMin %63 %51
+%65 = OpConvertFToU %4 %64
+%66 = OpFOrdGreaterThanEqual %11 %62 %56
+%67 = OpSelect %4 %66 %58 %65
+%68 = OpIAdd %4 %59 %67
+%69 = OpGroupNonUniformFMin %14 %30 0 %15
+%70 = OpFOrdEqual %11 %69 %69
+%71 = OpSelect %14 %70 %69 %49
+%72 = OpExtInst %14 %52 FMax %71 %49
+%73 = OpExtInst %14 %52 FMin %72 %51
+%74 = OpConvertFToU %4 %73
+%75 = OpFOrdGreaterThanEqual %11 %71 %56
+%76 = OpSelect %4 %75 %58 %74
+%77 = OpIAdd %4 %68 %76
+%78 = OpGroupNonUniformFMax %14 %30 0 %15
+%79 = OpFOrdEqual %11 %78 %78
+%80 = OpSelect %14 %79 %78 %49
+%81 = OpExtInst %14 %52 FMax %80 %49
+%82 = OpExtInst %14 %52 FMin %81 %51
+%83 = OpConvertFToU %4 %82
+%84 = OpFOrdGreaterThanEqual %11 %80 %56
+%85 = OpSelect %4 %84 %58 %83
+%86 = OpIAdd %4 %77 %85
+OpStore %46 %86
+%87 = OpAccessChain %26 %24 %27
+%89 = OpAccessChain %29 %87 %88
+%90 = OpGroupNonUniformSMin %19 %30 0 %20
+%91 = OpCompositeExtract %16 %90 0
+%92 = OpBitcast %4 %91
+%93 = OpGroupNonUniformSMax %19 %30 0 %20
+%94 = OpCompositeExtract %16 %93 1
+%95 = OpBitcast %4 %94
+%96 = OpIAdd %4 %92 %95
+%97 = OpGroupNonUniformIAdd %19 %30 0 %20
+%98 = OpCompositeExtract %16 %97 0
+%99 = OpBitcast %4 %98
+%100 = OpIAdd %4 %96 %99
+OpStore %89 %100
+%101 = OpAccessChain %26 %24 %27
+%102 = OpAccessChain %29 %101 %30
+%103 = OpGroupNonUniformIAdd %4 %30 1 %6
+%104 = OpGroupNonUniformIAdd %4 %30 2 %6
+%105 = OpIAdd %4 %103 %104
+%106 = OpGroupNonUniformIMul %4 %30 1 %6
+%107 = OpIAdd %4 %105 %106
+%108 = OpGroupNonUniformIMul %4 %30 2 %6
+%109 = OpIAdd %4 %107 %108
+OpStore %102 %109
+%111 = OpULessThan %11 %6 %110
+%112 = OpGroupNonUniformAll %11 %30 %111
+%113 = OpIEqual %11 %7 %45
+%114 = OpGroupNonUniformAny %11 %30 %113
+%115 = OpGroupNonUniformElect %11 %30
+%116 = OpAccessChain %26 %24 %27
+%118 = OpAccessChain %29 %116 %117
+%119 = OpULessThan %11 %7 %30
+%121 = OpGroupNonUniformBallot %120 %30 %119
+%122 = OpCompositeExtract %4 %121 0
+OpStore %10 %112
+OpSelectionMerge %125 0
+OpBranchConditional %112 %123 %124
+%123 = OpLabel
+OpStore %10 %114
+OpBranch %125
+%124 = OpLabel
+OpBranch %125
+%125 = OpLabel
+%126 = OpLoad %11 %10
+OpStore %13 %126
+OpSelectionMerge %129 0
+OpBranchConditional %126 %127 %128
+%127 = OpLabel
+OpStore %13 %115
+OpBranch %129
+%128 = OpLabel
+OpBranch %129
+%129 = OpLabel
+%130 = OpLoad %11 %13
+%131 = OpSelect %4 %130 %45 %27
+%132 = OpIAdd %4 %122 %131
+OpStore %118 %132
+%133 = OpAccessChain %26 %24 %27
+%135 = OpAccessChain %29 %133 %134
+%136 = OpGroupNonUniformBroadcastFirst %4 %30 %6
+%137 = OpGroupNonUniformBroadcast %4 %30 %6 %88
+%138 = OpIAdd %4 %136 %137
+%139 = OpGroupNonUniformShuffle %4 %30 %6 %7
+%140 = OpIAdd %4 %138 %139
+%141 = OpGroupNonUniformShuffleXor %4 %30 %6 %45
+%142 = OpIAdd %4 %140 %141
+%143 = OpGroupNonUniformShuffleUp %4 %30 %6 %45
+%144 = OpIAdd %4 %142 %143
+%146 = OpBitcast %4 %145
+%147 = OpGroupNonUniformShuffleDown %4 %30 %6 %146
+%148 = OpIAdd %4 %144 %147
+OpStore %135 %148
+%149 = OpAccessChain %26 %24 %27
+%151 = OpAccessChain %29 %149 %150
+%153 = OpGroupNonUniformQuadBroadcast %4 %30 %6 %45
+%154 = OpIAdd %4 %8 %153
+%155 = OpGroupNonUniformQuadSwap %4 %30 %6 %27
+%156 = OpIAdd %4 %154 %155
+%157 = OpGroupNonUniformQuadSwap %4 %30 %6 %45
+%158 = OpIAdd %4 %156 %157
+%159 = OpGroupNonUniformQuadSwap %4 %30 %6 %88
+%160 = OpIAdd %4 %158 %159
+OpStore %151 %160
+OpReturn
+OpFunctionEnd
+%2 = OpFunction %161 0 %162
+%163 = OpFunctionParameter %4
+%164 = OpFunctionParameter %161
+%165 = OpLabel
+%166 = OpConvertUToF %14 %163
+%167 = OpCompositeExtract %14 %164 0
+%168 = OpGroupNonUniformQuadSwap %14 %30 %167 %27
+%169 = OpCompositeExtract %14 %164 1
+%170 = OpGroupNonUniformFMax %14 %30 0 %169
+%171 = OpCompositeExtract %14 %164 2
+%172 = OpCompositeExtract %14 %164 3
+%174 = OpCompositeConstruct %173 %171 %172
+%175 = OpGroupNonUniformFAdd %173 %30 0 %174
+%176 = OpCompositeExtract %14 %175 0
+%177 = OpCompositeConstruct %161 %166 %168 %170 %176
+OpReturnValue %177
+OpFunctionEnd
+%183 = OpFunction %3 0 %182
+%184 = OpLabel
+%185 = OpLoad %4 %178
+%186 = OpLoad %4 %180
+%187 = OpLoad %4 %181
+%188 = OpFunctionCall %3 %1 %185 %186 %187
+OpReturn
+OpFunctionEnd
+%194 = OpFunction %3 0 %182
+%195 = OpLabel
+%196 = OpLoad %4 %189
+%197 = OpLoad %161 %190
+%198 = OpFunctionCall %161 %2 %196 %197
+OpStore %192 %198
+OpReturn
+OpFunctionEnd

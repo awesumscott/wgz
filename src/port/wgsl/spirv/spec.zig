@@ -124,6 +124,31 @@ pub const Op = enum(u16) {
     Kill = 252,
     Unreachable = 255,
     DemoteToHelperInvocation = 5380,
+    GroupNonUniformElect = 333,
+    GroupNonUniformAll = 334,
+    GroupNonUniformAny = 335,
+    GroupNonUniformBroadcast = 337,
+    GroupNonUniformBroadcastFirst = 338,
+    GroupNonUniformBallot = 339,
+    GroupNonUniformShuffle = 345,
+    GroupNonUniformShuffleXor = 346,
+    GroupNonUniformShuffleUp = 347,
+    GroupNonUniformShuffleDown = 348,
+    GroupNonUniformIAdd = 349,
+    GroupNonUniformFAdd = 350,
+    GroupNonUniformIMul = 351,
+    GroupNonUniformFMul = 352,
+    GroupNonUniformSMin = 353,
+    GroupNonUniformUMin = 354,
+    GroupNonUniformFMin = 355,
+    GroupNonUniformSMax = 356,
+    GroupNonUniformUMax = 357,
+    GroupNonUniformFMax = 358,
+    GroupNonUniformBitwiseAnd = 359,
+    GroupNonUniformBitwiseOr = 360,
+    GroupNonUniformBitwiseXor = 361,
+    GroupNonUniformQuadBroadcast = 365,
+    GroupNonUniformQuadSwap = 366,
 };
 
 /// Capabilities the emitter declares.
@@ -142,6 +167,13 @@ pub const Capability = enum(u32) {
     StorageBuffer16BitAccess = 4433,
     UniformAndStorageBuffer16BitAccess = 4434,
     StorageInputOutput16 = 4436,
+    GroupNonUniform = 61,
+    GroupNonUniformVote = 62,
+    GroupNonUniformArithmetic = 63,
+    GroupNonUniformBallot = 64,
+    GroupNonUniformShuffle = 65,
+    GroupNonUniformShuffleRelative = 66,
+    GroupNonUniformQuad = 68,
 };
 
 /// The addressing model of `OpMemoryModel`.
@@ -205,6 +237,15 @@ pub const BuiltIn = enum(u32) {
     GlobalInvocationId = 28,
     WorkgroupId = 26,
     NumWorkgroups = 24,
+    SubgroupSize = 36,
+    SubgroupLocalInvocationId = 41,
+};
+
+/// The group operation of a non-uniform arithmetic instruction.
+pub const GroupOperation = enum(u32) {
+    Reduce = 0,
+    InclusiveScan = 1,
+    ExclusiveScan = 2,
 };
 
 /// Pipeline stage of an entry point.
@@ -349,7 +390,7 @@ test "every enumerant of the subset has the name and value of SPIRV-Headers' gra
     const arena = arena_state.allocator();
     const core = try std.json.parseFromSliceLeaky(std.json.Value, arena, grammar.core, .{});
     try checkEnum(Op, "Op", try grammarTable(arena, core.object.get("instructions").?.array.items, "opname", "opcode"));
-    inline for (.{ Capability, AddressingModel, MemoryModel, StorageClass, Decoration, BuiltIn, ExecutionModel, ExecutionMode, Dim, ImageFormat, ImageOperands }) |E| {
+    inline for (.{ Capability, AddressingModel, MemoryModel, StorageClass, Decoration, BuiltIn, ExecutionModel, ExecutionMode, Dim, ImageFormat, ImageOperands, GroupOperation }) |E| {
         const kinds = core.object.get("operand_kinds").?.array.items;
         const kind = for (kinds) |k| {
             if (std.mem.eql(u8, k.object.get("kind").?.string, @typeName(E)[std.mem.lastIndexOfScalar(u8, @typeName(E), '.').? + 1 ..])) break k;

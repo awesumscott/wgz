@@ -973,6 +973,7 @@ const Emitter = struct {
                 };
                 try e.b.put(&c.body, .ControlBarrier, &.{ workgroup, workgroup, try e.constU32(0x8 | memory) });
             },
+            .subgroup => |g| try e.subgroup(c, i, g.op, g.args),
             .sample => |s| try e.texSample(c, i, s),
             .load_texel => |l| {
                 if (e.opts.vulkan_1_1) return e.clampedLoad(c, i, l.texture, l.coords, l.level);
@@ -1027,6 +1028,90 @@ const Emitter = struct {
     fn closeGuard(e: *Emitter, c: *FnCtx, merge: Id) Allocator.Error!void {
         try e.b.put(&c.body, .Branch, &.{merge});
         try e.startBlock(c, merge);
+    }
+
+    /// The scope `Subgroup` of the group operations.
+    const subgroup_scope: u32 = 3;
+
+    /// `subgroup` (instruction `i`): the `OpGroupNonUniform*` instruction of `op` over `args`, with its capability. A lane that is
+    /// not a constant is given as a `u32`, the constant one of a broadcast as a `u32` constant.
+    fn subgroup(e: *Emitter, c: *FnCtx, i: ir.InstId, op: ir.SubgroupOp, args: []const ir.InstId) Allocator.Error!void {
+        const scope = try e.constU32(subgroup_scope);
+        const value_kind = if (args.len > 0) e.kind(c.f.insts[args[0]].type.?) else Kind.b;
+        const first = if (args.len > 0) c.vals[args[0]].id else 0;
+        switch (op) {
+            .elect => {
+                try e.b.capability(.GroupNonUniform);
+                try e.value(c, i, .GroupNonUniformElect, &.{scope});
+            },
+            .all, .any => {
+                try e.b.capability(.GroupNonUniformVote);
+                try e.value(c, i, if (op == .all) .GroupNonUniformAll else .GroupNonUniformAny, &.{ scope, first });
+            },
+            .ballot => {
+                try e.b.capability(.GroupNonUniformBallot);
+                try e.value(c, i, .GroupNonUniformBallot, &.{ scope, first });
+            },
+            .broadcast_first => {
+                try e.b.capability(.GroupNonUniformBallot);
+                try e.value(c, i, .GroupNonUniformBroadcastFirst, &.{ scope, first });
+            },
+            .broadcast, .quad_broadcast => {
+                try e.b.capability(if (op == .broadcast) .GroupNonUniformBallot else .GroupNonUniformQuad);
+                const lane = switch (e.m.constants[c.f.insts[args[1]].op.constant].value) {
+                    .i32 => |x| @as(u32, @intCast(x)),
+                    .u32 => |x| x,
+                    else => unreachable, // the lane of a broadcast is an integer constant
+                };
+                try e.value(c, i, if (op == .broadcast) .GroupNonUniformBroadcast else .GroupNonUniformQuadBroadcast, &.{ scope, first, try e.constU32(lane) });
+            },
+            .shuffle, .shuffle_xor, .shuffle_up, .shuffle_down => {
+                try e.b.capability(if (op == .shuffle or op == .shuffle_xor) .GroupNonUniformShuffle else .GroupNonUniformShuffleRelative);
+                const o: spec.Op = switch (op) {
+                    .shuffle => .GroupNonUniformShuffle,
+                    .shuffle_xor => .GroupNonUniformShuffleXor,
+                    .shuffle_up => .GroupNonUniformShuffleUp,
+                    else => .GroupNonUniformShuffleDown,
+                };
+                try e.value(c, i, o, &.{ scope, first, try e.unsignedOf(c, args[1]) });
+            },
+            .quad_swap_x, .quad_swap_y, .quad_swap_diagonal => {
+                try e.b.capability(.GroupNonUniformQuad);
+                const direction: u32 = switch (op) {
+                    .quad_swap_x => 0,
+                    .quad_swap_y => 1,
+                    else => 2,
+                };
+                try e.value(c, i, .GroupNonUniformQuadSwap, &.{ scope, first, try e.constU32(direction) });
+            },
+            .add, .mul, .min, .max, .bit_and, .bit_or, .bit_xor, .inclusive_add, .inclusive_mul, .exclusive_add, .exclusive_mul => {
+                try e.b.capability(.GroupNonUniformArithmetic);
+                const integer = value_kind != .f;
+                const o: spec.Op = switch (op) {
+                    .add, .inclusive_add, .exclusive_add => if (integer) .GroupNonUniformIAdd else .GroupNonUniformFAdd,
+                    .mul, .inclusive_mul, .exclusive_mul => if (integer) .GroupNonUniformIMul else .GroupNonUniformFMul,
+                    .min => switch (value_kind) {
+                        .s => .GroupNonUniformSMin,
+                        .u => .GroupNonUniformUMin,
+                        else => .GroupNonUniformFMin,
+                    },
+                    .max => switch (value_kind) {
+                        .s => .GroupNonUniformSMax,
+                        .u => .GroupNonUniformUMax,
+                        else => .GroupNonUniformFMax,
+                    },
+                    .bit_and => .GroupNonUniformBitwiseAnd,
+                    .bit_or => .GroupNonUniformBitwiseOr,
+                    else => .GroupNonUniformBitwiseXor,
+                };
+                const group: spec.GroupOperation = switch (op) {
+                    .inclusive_add, .inclusive_mul => .InclusiveScan,
+                    .exclusive_add, .exclusive_mul => .ExclusiveScan,
+                    else => .Reduce,
+                };
+                try e.value(c, i, o, &.{ scope, @backingInt(group), first });
+            },
+        }
     }
 
     /// The value of instruction `x`, an `i32` or `u32` scalar or `vec2`, as unsigned: a negative `i32` becomes a `u32` beyond any
@@ -1479,13 +1564,18 @@ const Emitter = struct {
                     .workgroup_id => .WorkgroupId,
                     .num_workgroups => .NumWorkgroups,
                     .clip_distances => .ClipDistance,
+                    .subgroup_invocation_id => .SubgroupLocalInvocationId,
+                    .subgroup_size => .SubgroupSize,
                 };
                 try e.b.decorate(id, .BuiltIn, &.{@backingInt(target)});
                 if (bi == .sample_index) try e.b.capability(.SampleRateShading);
                 if (bi == .clip_distances) try e.b.capability(.ClipDistance);
+                if (bi == .subgroup_invocation_id or bi == .subgroup_size) try e.b.capability(.GroupNonUniform);
                 // Vulkan requires Flat on SampleId, an integer fragment input (VUID-StandaloneSpirv-Flat-04744); SampleMask, an
                 // array, only allows it and gets it as Tint writes it.
                 if (input and (bi == .sample_index or bi == .sample_mask)) try e.b.decorate(id, .Flat, &.{});
+                // The subgroup built-ins are integers too: Flat in a fragment shader.
+                if (input and ep.stage == .fragment and (bi == .subgroup_invocation_id or bi == .subgroup_size)) try e.b.decorate(id, .Flat, &.{});
                 if (io.invariant and !input) try e.b.decorate(id, .Invariant, &.{});
             },
             .location => |loc| {

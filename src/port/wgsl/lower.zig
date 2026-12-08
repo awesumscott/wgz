@@ -720,12 +720,20 @@ const Lowerer = struct {
                 _ = try l.emit(null, span, .{ .barrier = .workgroup });
                 return loaded;
             },
+            .subgroupAdd, .subgroupAll, .subgroupAnd, .subgroupAny, .subgroupBallot, .subgroupBroadcast, .subgroupBroadcastFirst, .subgroupElect => return l.subgroupCall(f, result, span, vals),
+            .subgroupExclusiveAdd, .subgroupExclusiveMul, .subgroupInclusiveAdd, .subgroupInclusiveMul, .subgroupMax, .subgroupMin, .subgroupMul => return l.subgroupCall(f, result, span, vals),
+            .subgroupOr, .subgroupShuffle, .subgroupShuffleDown, .subgroupShuffleUp, .subgroupShuffleXor, .subgroupXor => return l.subgroupCall(f, result, span, vals),
+            .quadBroadcast, .quadSwapDiagonal, .quadSwapX, .quadSwapY => return l.subgroupCall(f, result, span, vals),
             else => {
                 // `mix(vecN, vecN, T)` has one scalar argument: widen it so that all arguments share a type.
                 if (f == .mix and l.typeOf(vals[2]) != l.typeOf(vals[0])) vals[2] = try l.splat(vals[2], l.typeOf(vals[0]), span);
                 return l.emit(result, span, .{ .builtin = .{ .fn_ = ir.BuiltinFn.fromWgsl(f).?, .args = vals } });
             },
         }
+    }
+
+    fn subgroupCall(l: *Lowerer, f: builtins.Fn, result: TypeId, span: source.Span, vals: []const InstId) Error!InstId {
+        return l.emit(result, span, .{ .subgroup = .{ .op = ir.SubgroupOp.fromWgsl(f), .args = vals } });
     }
 
     /// `v` converted to the scalar or vector type `ty`. An `f16` becomes an integer through `f32`, which holds every `f16`

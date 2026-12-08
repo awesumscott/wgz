@@ -267,6 +267,7 @@ const Verifier = struct {
                 };
                 try v.require(!fragment_only or ep.stage == .fragment, "entry point {s}: only a fragment shader may discard, sample with an implicit level or take derivatives", .{ep.name});
                 try v.require(inst.op != .barrier or ep.stage == .compute, "entry point {s}: only a compute shader may wait at a barrier", .{ep.name});
+                try v.require(inst.op != .subgroup or ep.stage != .vertex, "entry point {s}: a vertex shader has no subgroup operations", .{ep.name});
             }
         }
         var expected: std.ArrayList(ir.GlobalId) = .empty;
@@ -476,6 +477,34 @@ const Verifier = struct {
                 if (r) |value| try v.require(try v.use(value) == want.?, "return: value type differs from the result", .{});
             },
             .discard, .barrier => {},
+            .subgroup => |s| try v.subgroupCall(s.op, s.args, in.type.?),
+        }
+    }
+
+    /// The operands and result of a subgroup or quad operation, as `ir.SubgroupOp` documents them.
+    fn subgroupCall(v: *Verifier, op: ir.SubgroupOp, args: []const InstId, result: TypeId) Error!void {
+        const wants: usize = switch (op) {
+            .elect => 0,
+            .broadcast, .shuffle, .shuffle_xor, .shuffle_up, .shuffle_down, .quad_broadcast => 2,
+            else => 1,
+        };
+        try v.require(args.len == wants, "subgroup: wrong number of operands", .{});
+        switch (op) {
+            .elect => try v.require(result == .bool, "subgroup: elect gives a bool", .{}),
+            .all, .any => try v.require(try v.use(args[0]) == .bool and result == .bool, "subgroup: all and any take and give a bool", .{}),
+            .ballot => try v.require(try v.use(args[0]) == .bool and result == v.find(.{ .vec = .{ .n = 4, .elem = .u32 } }), "subgroup: ballot takes a bool and gives a vec4<u32>", .{}),
+            else => {
+                const t = try v.use(args[0]);
+                const shape = v.shapeOf(t) orelse return v.fail("subgroup: the value is a scalar or vector", .{});
+                try v.require(t == result and shape.elem != .bool, "subgroup: the result has the value's numeric type", .{});
+                const bitwise = op == .bit_and or op == .bit_or or op == .bit_xor;
+                try v.require(!bitwise or isInt(shape.elem), "subgroup: a bitwise reduction takes integers", .{});
+                if (wants == 2) {
+                    try v.require(isInt(try v.use(args[1])), "subgroup: the lane is an i32 or u32", .{});
+                    const constant_lane = op == .broadcast or op == .quad_broadcast;
+                    try v.require(!constant_lane or v.func.?.insts[args[1]].op == .constant, "subgroup: a broadcast's lane is a constant", .{});
+                }
+            },
         }
     }
 

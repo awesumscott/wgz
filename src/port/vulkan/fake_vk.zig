@@ -383,6 +383,9 @@ pub const Seen = struct {
     uniform_buffer_16_enabled: bool = false,
     input_output_16_enabled: bool = false,
     float16_int8_extension_enabled: bool = false,
+    /// The subgroup operations the device being used supports (`VkSubgroupFeatureFlags`): a module declaring a `GroupNonUniform`
+    /// capability the device lacks is a violation. Subgroup operations are Vulkan 1.1's and enable nothing.
+    subgroup_operations: u32 = 0,
     /// Null image descriptors written.
     null_descriptor_writes: u32 = 0,
     /// Indirect draws (calls, not records) and indirect dispatches executed.
@@ -1010,6 +1013,13 @@ const impl = struct {
                     const v12: [*c]vc.VkPhysicalDeviceVulkan12Properties = @ptrCast(@alignCast(node));
                     v12.*.framebufferIntegerColorSampleCounts = d.sample_counts.integer_color;
                 },
+                vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES => {
+                    const sg: [*c]vc.VkPhysicalDeviceSubgroupProperties = @ptrCast(@alignCast(node));
+                    sg.*.subgroupSize = d.subgroup.size;
+                    sg.*.supportedStages = d.subgroup.stages;
+                    sg.*.supportedOperations = d.subgroup.operations;
+                    sg.*.quadOperationsInAllStages = @intFromBool(d.subgroup.quad_in_all_stages);
+                },
                 vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES => {
                     needs(d.api_version, 3, @src());
                     const m4: [*c]vc.VkPhysicalDeviceMaintenance4Properties = @ptrCast(@alignCast(node));
@@ -1105,6 +1115,7 @@ const impl = struct {
         if (config.create_device != vc.VK_SUCCESS) return config.create_device;
         device_version = physical_versions[deviceIndex(physical)];
         device_made = true;
+        seen.subgroup_operations = config.devices[deviceIndex(physical)].desc.subgroup.operations;
         seen.device_extension_count = info.*.enabledExtensionCount;
         seen.device_queue_family = info.*.pQueueCreateInfos[0].queueFamilyIndex;
         // What this device enables of Vulkan 1.2 and 1.3: nothing unless its chain says so.
@@ -1934,6 +1945,18 @@ const impl = struct {
         _ = gpu.bad(declaresCapability(words, 4433) and !seen.storage_buffer_16_enabled, @src());
         _ = gpu.bad(declaresCapability(words, 4434) and !seen.uniform_buffer_16_enabled, @src());
         _ = gpu.bad(declaresCapability(words, 4436) and !seen.input_output_16_enabled, @src());
+        // The GroupNonUniform capabilities need the subgroup operations the device reported: Basic (61), Vote (62), Arithmetic (63),
+        // Ballot (64), Shuffle (65), ShuffleRelative (66) and Quad (68).
+        const group_capabilities = [_]struct { cap: u32, feature: u32 }{
+            .{ .cap = 61, .feature = vc.VK_SUBGROUP_FEATURE_BASIC_BIT },
+            .{ .cap = 62, .feature = vc.VK_SUBGROUP_FEATURE_VOTE_BIT },
+            .{ .cap = 63, .feature = vc.VK_SUBGROUP_FEATURE_ARITHMETIC_BIT },
+            .{ .cap = 64, .feature = vc.VK_SUBGROUP_FEATURE_BALLOT_BIT },
+            .{ .cap = 65, .feature = vc.VK_SUBGROUP_FEATURE_SHUFFLE_BIT },
+            .{ .cap = 66, .feature = vc.VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT },
+            .{ .cap = 68, .feature = vc.VK_SUBGROUP_FEATURE_QUAD_BIT },
+        };
+        for (group_capabilities) |g| _ = gpu.bad(declaresCapability(words, g.cap) and seen.subgroup_operations & g.feature == 0, @src());
         shaders[i] = .{ .used = true, .bindings = scanBindings(info.*.pCode[0 .. info.*.codeSize / 4]) };
         out.* = handle(vc.VkShaderModule, shader_tag + i * 8);
         seen.live_shaders += 1;

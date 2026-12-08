@@ -157,7 +157,7 @@ const Stage = interface.Stage;
 
 /// A `discard`, or a call of a fragment-only or compute-only built-in, in a function. `node` is what the error points at: the
 /// statement, the call, or the callee's name for a call statement (Tint's span of such a call).
-const Use = struct { function: Index, node: Index, kind: enum { discard, fragment_builtin, compute_builtin } };
+const Use = struct { function: Index, node: Index, kind: enum { discard, fragment_builtin, compute_builtin, subgroup_builtin } };
 
 /// A call from one user function to another.
 const CallEdge = struct { caller: Index, callee: Index };
@@ -887,6 +887,8 @@ pub const Checker = struct {
             const at = if (is_stmt) c.tree.data(node).lhs else node;
             try c.uses.append(c.gpa, .{ .function = c.cur_fn, .node = at, .kind = .compute_builtin });
         }
+        if (f.isSubgroup() and c.in_body) try c.uses.append(c.gpa, .{ .function = c.cur_fn, .node = node, .kind = .subgroup_builtin });
+        if (f == .subgroupBroadcast or f == .quadBroadcast) try c.checkLane(f, arg_nodes[1], converted[1]);
         if (f == .textureSample or f == .textureSampleLevel) {
             const offset_at: usize = if (f == .textureSample) 3 else 4;
             if (args.len > offset_at) try c.checkOffset(f, arg_nodes[offset_at], converted[offset_at], gaps[offset_at]);
@@ -906,6 +908,19 @@ pub const Checker = struct {
             if (c.naga_gap == null) c.naga_gap = node;
         }
         return out;
+    }
+
+    /// The lane of `subgroupBroadcast` or `quadBroadcast`: a const-expression, not negative, and below 4 for a quad.
+    fn checkLane(c: *Checker, f: builtins.Fn, node: Index, lane: Info) Error!void {
+        const name: []const u8 = if (f == .quadBroadcast) "id" else "sourceLaneIndex";
+        const v = lane.value orelse return c.failAt(node, "the '{s}' argument of '{s}' must be a const-expression", .{ name, f.text() });
+        const n: i64 = switch (v) {
+            .i32 => |x| x,
+            .u32 => |x| x,
+            else => unreachable, // the parameter is an `i32` or a `u32`
+        };
+        if (n < 0) return c.failAt(node, "the {s} argument of {s} must be greater than or equal to zero", .{ name, f.text() });
+        if (f == .quadBroadcast and n >= 4) return c.failAt(node, "the {s} argument of {s} must be less than 4", .{ name, f.text() });
     }
 
     /// The `offset` argument of a texture sample: a constant `vec2<i32>` with every component in [-8, 7].
@@ -1584,13 +1599,14 @@ pub const Checker = struct {
                 const allowed = switch (use.kind) {
                     .discard, .fragment_builtin => stage == .fragment,
                     .compute_builtin => stage == .compute,
+                    .subgroup_builtin => stage != .vertex,
                 };
                 if (allowed) continue;
                 var notes: std.ArrayList(diag.Note) = .empty;
                 try c.callChain(&notes, parent, entry, use.function);
                 const message = switch (use.kind) {
                     .discard => try std.fmt.allocPrint(c.gpa, "discard statement cannot be used in {s} pipeline stage", .{@tagName(stage)}),
-                    .fragment_builtin, .compute_builtin => try std.fmt.allocPrint(c.gpa, "built-in cannot be used by {s} pipeline stage", .{@tagName(stage)}),
+                    .fragment_builtin, .compute_builtin, .subgroup_builtin => try std.fmt.allocPrint(c.gpa, "built-in cannot be used by {s} pipeline stage", .{@tagName(stage)}),
                 };
                 const span = if (use.kind == .discard) c.tree.mainSpan(use.node) else c.nodeSpan(use.node);
                 c.failure = .{ .span = span, .message = message, .notes = notes.items };

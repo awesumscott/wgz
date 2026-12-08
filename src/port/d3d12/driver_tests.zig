@@ -184,6 +184,17 @@ test "the shader model is asked from the newest down until the runtime answers, 
     try fake.expectNothingLive();
 }
 
+test "wave operations are read from D3D12_OPTIONS1 and make subgroups" {
+    fake.reset(.{ .adapters = &.{ .{ .name = "waves" }, .{ .name = "no waves", .wave_ops = false } } });
+    const inst = try newInstance(.{});
+    const ar = request(inst, d3d12_only);
+    try t.expect(inst.adapters[0].d3d12.desc.wave_ops and inst.adapters[0].d3d12.features().contains(.subgroups));
+    try t.expect(!inst.adapters[1].d3d12.desc.wave_ops and !inst.adapters[1].d3d12.features().contains(.subgroups));
+    object.release(ar.adapterPtr());
+    inst.releasePublic();
+    try fake.expectNothingLive();
+}
+
 test "native 16-bit shader operations are read from D3D12_OPTIONS4 and, with shader model 6.2, make shader-f16" {
     fake.reset(.{ .adapters = &.{ .{ .name = "f16", .shader_model = dc.D3D_SHADER_MODEL_6_2 }, .{ .name = "no f16", .native_16bit = false } } });
     const inst = try newInstance(.{});

@@ -107,6 +107,15 @@ pub const Module = struct {
     /// The device features the module's directives need (`enable`, `requires`).
     requires: directives.Needs = .empty,
 
+    /// Whether a function of the module runs a subgroup or quad operation, or an entry point takes a subgroup built-in.
+    pub fn usesSubgroups(m: *const Module) bool {
+        for (m.functions) |f| for (f.insts) |in| if (in.op == .subgroup) return true;
+        for (m.entry_points) |ep| for (ep.inputs) |io| {
+            if (io.kind == .builtin and (io.kind.builtin == .subgroup_invocation_id or io.kind.builtin == .subgroup_size)) return true;
+        };
+        return false;
+    }
+
     /// Whether a type of the module holds an `f16`: a constant's, a global's, a function's result, parameter or local, or an
     /// instruction's. A module whose `f16` values were all folded into constants of other types has none.
     pub fn usesF16(m: *const Module) bool {
@@ -207,6 +216,78 @@ pub const Barrier = enum {
     storage,
     /// `textureBarrier()`: storage textures (the `handle` address space).
     texture,
+};
+
+/// A subgroup or quad operation (`enable subgroups;`). The reductions and scans take one numeric scalar or vector value and give
+/// one of its type; `bit_and`, `bit_or` and `bit_xor` take integers only.
+pub const SubgroupOp = enum {
+    /// No operand; a `bool`: whether the invocation is the subgroup's first active one.
+    elect,
+    /// One `bool`; a `bool`.
+    all,
+    any,
+    /// One `bool`; a `vec4<u32>`: bit `i` of the 128-bit mask is the operand of the invocation in lane `i`.
+    ballot,
+    /// A value and a lane: a constant `i32` or `u32`, not negative (a quad's below 4).
+    broadcast,
+    /// One value: that of the first active invocation.
+    broadcast_first,
+    /// A value and a lane (`i32` or `u32`, any value) whose value the result is.
+    shuffle,
+    shuffle_xor,
+    shuffle_up,
+    shuffle_down,
+    add,
+    mul,
+    min,
+    max,
+    bit_and,
+    bit_or,
+    bit_xor,
+    /// The scans: the operation over the values of the lanes up to this one (inclusive) or before it (exclusive; the identity in
+    /// the first lane).
+    inclusive_add,
+    inclusive_mul,
+    exclusive_add,
+    exclusive_mul,
+    /// A value and a constant lane of the quad (0 to 3): that lane's value.
+    quad_broadcast,
+    /// The value of the quad's neighbour across x, across y, or diagonally.
+    quad_swap_x,
+    quad_swap_y,
+    quad_swap_diagonal,
+
+    /// The IR operation for a WGSL subgroup or quad function.
+    pub fn fromWgsl(f: builtins.Fn) SubgroupOp {
+        return switch (f) {
+            .subgroupElect => .elect,
+            .subgroupAll => .all,
+            .subgroupAny => .any,
+            .subgroupBallot => .ballot,
+            .subgroupBroadcast => .broadcast,
+            .subgroupBroadcastFirst => .broadcast_first,
+            .subgroupShuffle => .shuffle,
+            .subgroupShuffleXor => .shuffle_xor,
+            .subgroupShuffleUp => .shuffle_up,
+            .subgroupShuffleDown => .shuffle_down,
+            .subgroupAdd => .add,
+            .subgroupMul => .mul,
+            .subgroupMin => .min,
+            .subgroupMax => .max,
+            .subgroupAnd => .bit_and,
+            .subgroupOr => .bit_or,
+            .subgroupXor => .bit_xor,
+            .subgroupInclusiveAdd => .inclusive_add,
+            .subgroupInclusiveMul => .inclusive_mul,
+            .subgroupExclusiveAdd => .exclusive_add,
+            .subgroupExclusiveMul => .exclusive_mul,
+            .quadBroadcast => .quad_broadcast,
+            .quadSwapX => .quad_swap_x,
+            .quadSwapY => .quad_swap_y,
+            .quadSwapDiagonal => .quad_swap_diagonal,
+            else => unreachable, // not a subgroup function
+        };
+    }
 };
 
 /// How a `sample` picks the mip level.
@@ -323,6 +404,9 @@ pub const Op = union(enum) {
     /// what it wrote before to the memory `Barrier` names is visible to all of them after. Only compute entry points reach one.
     /// `workgroupUniformLoad(p)` is a `load` between two workgroup barriers; `workgroup_init.zig` adds a workgroup barrier too.
     barrier: Barrier,
+    /// A subgroup or quad operation. All operands are earlier instructions; `Inst.type` is the result's. Only compute and fragment
+    /// entry points reach one (verified), in control flow the front end proved subgroup-uniform.
+    subgroup: struct { op: SubgroupOp, args: []const InstId },
 
     /// Whether the instruction produces no value.
     pub fn isStatement(op: Op) bool {
