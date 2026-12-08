@@ -190,6 +190,20 @@ pub const read_both =
     \\}
 ;
 
+/// The fragments of a draw read a colour from a read-only storage buffer, write it to a storage texture at their pixel, and
+/// return it: storage in the fragment stage. The vertices are a triangle over the whole target (as a line list, its first edge).
+pub const fragment_storage =
+    \\@group(0) @binding(0) var<storage, read> colour: vec4f;
+    \\@group(0) @binding(1) var w: texture_storage_2d<rgba8unorm, write>;
+    \\@vertex fn vs(@builtin(vertex_index) v: u32) -> @builtin(position) vec4f {
+    \\  return vec4f(vec2f(f32((v << 1u) & 2u), f32(v & 2u)) * 2.0 - 1.0, 0.0, 1.0);
+    \\}
+    \\@fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+    \\  textureStore(w, vec2i(pos.xy), colour);
+    \\  return colour;
+    \\}
+;
+
 /// A triangle over the whole target whose red is the depth texel of `d` (a depth-only view) under each pixel.
 pub const sample_depth =
     \\@group(0) @binding(0) var d: texture_2d<f32>;

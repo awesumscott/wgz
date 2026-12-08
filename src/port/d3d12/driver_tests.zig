@@ -264,6 +264,29 @@ test "a device that cannot be made, or whose queue, fences or zeroed buffer cann
     }
 }
 
+test "expectNothingLive fails, naming the count, while an object the fake made is alive" {
+    fake.reset(.{});
+    var raw: ?*anyopaque = null;
+    try eq(d3d.S_OK, fake.entryPoints().createFactory(0, &d3d.iid.IDXGIFactory6, &raw));
+    try t.expectError(error.TestExpectedEqual, fake.expectNothingLive());
+    d3d.release(@as(*dc.IDXGIFactory6, @ptrCast(@alignCast(raw.?))));
+    try fake.expectNothingLive();
+}
+
+test "an adapter gone by the time its device is made (EnumAdapterByLuid finds none) ends the request with Error" {
+    fake.reset(.{ .adapters = &.{discrete} });
+    const inst = try newInstance(.{});
+    const ar = request(inst, d3d12_only);
+    fake.config.adapters = &.{};
+    var dr: dt.DeviceResult = .{};
+    _ = ar.adapterPtr().requestDevice(null, dr.info(spontaneous));
+    try eq(c.WGPURequestDeviceStatus_Error, dr.status);
+    try t.expectEqual(@as(u32, 1), fake.seen.luid_lookups);
+    object.release(ar.adapterPtr());
+    inst.releasePublic();
+    try fake.expectNothingLive();
+}
+
 test "empty submissions signal their serials, complete, and reuse the command list once it retired" {
     fake.reset(.{ .adapters = &.{discrete} });
     var s: Stack = undefined;

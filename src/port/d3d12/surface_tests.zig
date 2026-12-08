@@ -251,6 +251,7 @@ test "configure makes a flip-discard swapchain on the queue with its waitable at
     try t.expectEqual(@as(u32, 1), fake.seen.max_latency);
     try eq(dc.DXGI_MWA_NO_ALT_ENTER, fake.seen.window_flags);
 
+    try t.expect(fake.screenOf(&window) == null); // nothing presented yet
     try rig.frame();
     try t.expect(allTexels(fake.screenOf(&window).?, &cleared_bgra));
     try t.expectEqual(@as(u32, 1), fake.seen.presents);
