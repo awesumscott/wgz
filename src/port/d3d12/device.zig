@@ -191,13 +191,13 @@ pub const Device = struct {
         errdefer dsvs.deinit();
         const scratch_rtv = try rtvs.take();
         const scratch_dsv = try dsvs.take();
+        const pass_dsv = try dsvs.take();
         var views = try binding.GpuHeap.init(gpa, device, dc.D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, binding.view_capacity);
         errdefer views.deinit();
         var sampler_heap = try binding.GpuHeap.init(gpa, device, dc.D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, binding.sampler_capacity);
         errdefer sampler_heap.deinit();
+        // The last thing that can fail.
         const zeros = try makeZeros(device);
-        errdefer d3d.release(zeros);
-        const pass_dsv = try dsvs.take();
         var info_queue: ?*dc.ID3D12InfoQueue = null;
         if (instance.debug) {
             var q: ?*anyopaque = null;

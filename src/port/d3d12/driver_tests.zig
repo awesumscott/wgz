@@ -243,12 +243,13 @@ test "requestDevice makes a device at feature level 11_0 on the adapter found ag
     }
 }
 
-test "a device that cannot be made, or whose queue or fences cannot, ends the request with Error and leaves nothing behind" {
+test "a device that cannot be made, or whose queue, fences or zeroed buffer cannot, ends the request with Error and leaves nothing behind" {
     for ([_]fake.Config{
         .{ .adapters = &.{discrete}, .fail_device_from = 2 }, // after enumeration's two
         .{ .adapters = &.{discrete}, .create_queue_result = d3d.E_OUTOFMEMORY },
         .{ .adapters = &.{discrete}, .fail_method = "CreateFence" },
         .{ .adapters = &.{discrete}, .fail_method = "CreateFence", .fail_after = 1 },
+        .{ .adapters = &.{discrete}, .fail_method = "Map" }, // the zeroed upload buffer, made and mapped last
     }) |cfg| {
         fake.reset(cfg);
         const inst = try newInstance(.{});
@@ -308,6 +309,20 @@ test "poll(true) waits on the fence with the hang timeout, and a submission past
     try t.expectEqual(@as(usize, 1), s.dev_result.lost_calls);
     try t.expectEqualStrings("the device hung: submission 1 did not complete within 5 ms", s.lostText());
     s.deinit(); // the queue drains before the device goes, and the wait's event outlives the fence
+    try fake.expectNothingLive();
+}
+
+test "a fence wait whose event cannot be set loses the device, naming the call, and closes the event" {
+    fake.reset(.{ .adapters = &.{discrete}, .auto_complete = false, .fail_method = "SetEventOnCompletion" });
+    var s: Stack = undefined;
+    try s.init(d3d12_only, process);
+    s.submitEmpty();
+    try t.expect(s.device.poll(true));
+    try t.expect(s.device.isLost());
+    s.inst.processEvents();
+    try t.expect(std.mem.indexOf(u8, s.lostText(), "SetEventOnCompletion") != null);
+    fake.config.fail_method = null;
+    s.deinit();
     try fake.expectNothingLive();
 }
 

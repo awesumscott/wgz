@@ -106,8 +106,8 @@ pub const Config = struct {
     fail_device_from: ?u32 = null,
     /// What `CreateCommandQueue` answers.
     create_queue_result: HRESULT = d3d.S_OK,
-    /// A device method of `CreateFence`, `CreateCommandAllocator` and `CreateCommandList` that answers `E_OUTOFMEMORY` once
-    /// `fail_after` calls of it have worked.
+    /// A method that fails once `fail_after` calls of it have worked: answering `E_OUTOFMEMORY` (`swapchain_failure` for the
+    /// swapchain creations), or null for `GetFrameLatencyWaitableObject`. Each method that can is named where it checks (`fails`).
     fail_method: ?[]const u8 = null,
     fail_after: u32 = 0,
     /// What `CreateSwapChainForHwnd` and `CreateSwapChainForComposition` answer when they are `fail_method`.
@@ -263,11 +263,9 @@ fn of(comptime T: type, this: anytype) *T {
 
 /// A free slot of `slots`, marked used; a test that runs out has made far more than any test needs.
 fn take(slots: anytype) usize {
-    for (slots, 0..) |*s, i| if (!s.used) {
-        s.* = .{ .used = true };
-        return i;
-    };
-    @panic("fake_d3d12: out of slots");
+    const i = freeSlot(slots);
+    slots[i] = .{ .used = true };
+    return i;
 }
 
 /// The answer of an interface's `Release`: the object is gone (every reference the backend holds is the only one), or a
@@ -932,6 +930,7 @@ fn completedValue(this: [*c]dc.ID3D12Fence) callconv(.c) u64 {
 
 fn setEventOnCompletion(this: [*c]dc.ID3D12Fence, value: u64, handle: dc.HANDLE) callconv(.c) HRESULT {
     const e = eventOf(handle) orelse return d3d.E_INVALIDARG;
+    if (fails("SetEventOnCompletion")) return d3d.E_OUTOFMEMORY;
     e.fence = fenceIndex(this);
     e.value = value;
     return d3d.S_OK;
@@ -1185,10 +1184,11 @@ fn indexOf(r: *const ResourceObj, mip: u32, layer: u32, plane: u32) u32 {
     return mip + layer * r.mips + plane * r.mips * r.layers;
 }
 
-/// A slot of `slots` (one of `fake/gpu.zig`'s arrays) nothing uses.
+/// A slot of `slots` nothing uses (any of the fake's arrays); a test that runs out has made far more than any test needs.
 fn freeSlot(slots: anytype) usize {
-    for (slots, 0..) |s, i| if (!s.used) return i;
-    @panic("fake_d3d12: out of slots");
+    return for (slots, 0..) |s, i| {
+        if (!s.used) break i;
+    } else @panic("fake_d3d12: out of slots");
 }
 
 /// Drops one reference to resource `i`; the last frees it, which is a violation while a submission that uses it runs.
@@ -1212,17 +1212,11 @@ fn unref(i: usize) c_ulong {
     return 0;
 }
 
-fn resourceAddRef(this: [*c]dc.ID3D12Resource) callconv(.c) c_ulong {
-    const r = &resources[resourceIndex(this)];
-    r.refs += 1;
-    return r.refs;
-}
-
 fn resourceRelease(this: [*c]dc.ID3D12Resource) callconv(.c) c_ulong {
     return unref(resourceIndex(this));
 }
 
-const resource_vtbl: dc.ID3D12ResourceVtbl = .{ .AddRef = resourceAddRef, .Release = resourceRelease, .Map = mapResource, .Unmap = unmapResource, .GetGPUVirtualAddress = addressOf };
+const resource_vtbl: dc.ID3D12ResourceVtbl = .{ .Release = resourceRelease, .Map = mapResource, .Unmap = unmapResource, .GetGPUVirtualAddress = addressOf };
 
 /// The bytes of texture resource `i`, as the GPU would see them.
 pub fn textureBytes(i: usize) []u8 {
@@ -2615,6 +2609,7 @@ fn setMaximumFrameLatency(this: [*c]dc.IDXGISwapChain3, latency: dc.UINT) callco
 fn latencyWaitable(this: [*c]dc.IDXGISwapChain3) callconv(.c) dc.HANDLE {
     const i = swapchainIndex(this);
     if (gpu.bad(swapchains[i].desc.Flags & dc.DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT == 0, @src())) return null;
+    if (fails("GetFrameLatencyWaitableObject")) return null;
     const e = take(&event_objs);
     event_objs[e].swapchain = i;
     seen.live_events += 1;

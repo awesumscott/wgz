@@ -559,7 +559,7 @@ test "a configure back on the window's device after another device was refused r
 // ---------------------------------------------------------------- failures
 
 test "a swapchain that cannot be made, or whose buffers cannot be had, leaves the surface unconfigured and nothing behind" {
-    for ([_][]const u8{ "CreateSwapChainForHwnd", "GetBuffer" }) |method| {
+    for ([_][]const u8{ "CreateSwapChainForHwnd", "GetBuffer", "GetFrameLatencyWaitableObject" }) |method| {
         var window: fake.Window = .{};
         var rig: Rig = undefined;
         try rig.init(.{ .fail_method = method }, &window);
