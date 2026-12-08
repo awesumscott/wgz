@@ -245,7 +245,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M976DZZ` Native tier N8: binding_arrays of sampled textures and samplers
+- [s] `01M976DZZ` Native tier N8: binding_arrays of sampled textures and samplers
 
   <details><summary>BindGroupLayoutEntry.count; partially bound arrays; usage scope and…</summary>
 
@@ -697,7 +697,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M99E64C` Core validation: count clip_distances and fragment built-ins against maxInterStageShaderVariables
+- [s] `01M99E64C` Core validation: count clip_distances and fragment built-ins against maxInterStageShaderVariables
 
   <details><summary>01M98N9BP checks only locations against maxInterStageShaderVariables.…</summary>
 
@@ -744,6 +744,14 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
   <details><summary>Found by the flaky-test lane: Win32 reports WM_POINTERUP with…</summary>
 
   Found by the flaky-test lane: Win32 reports WM_POINTERUP with POINTER_FLAG_CANCELED (for example palm rejection) as a pointer up, where Android maps the same case to cancel then leave since the Android review fixes. Map it to cancel on Win32 too, test with an injected canceled up or a synthesized message, and note it in docs/design/input.md.
+
+  </details>
+
+- [ ] `01M9B0EKS` wgsl-oracle: corpus/indirect_prepass.wgsl fails on naga (immediate_address_space)
+
+  <details><summary>Seen by the N8 lane: wgsl-oracle fails on corpus/indirect_prepass.wgsl…</summary>
+
+  Seen by the N8 lane: wgsl-oracle fails on corpus/indirect_prepass.wgsl (the port's N6 pre-pass shader) because naga rejects immediate_address_space. The corpus is meant to pass both oracles, or to carry a measured naga:/tint: disagreement line. Confirm on the N6 merge, then either record the disagreement in the corpus file's header the way the cases do, or write the pre-pass without immediates if naga's refusal matters for any leg that feeds it to naga.
 
   </details>
 
