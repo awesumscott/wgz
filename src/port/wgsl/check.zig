@@ -384,8 +384,8 @@ pub const Checker = struct {
             .texture_storage_2d => {
                 if (args.len != 2) return c.failAt(node, "'texture_storage_2d' requires 2 template arguments", .{});
                 const format = c.res.refs[args[0]].?.predeclared;
-                if (interface.needsTier1(format.entry().name)) {
-                    return c.failAt(args[0], "texel format '{s}' requires the 'texture_formats_tier1' feature", .{format.entry().name});
+                if (interface.needsTier1(format.entry().name) and !c.res.requires.contains(.texture_formats_tier1)) {
+                    return c.failAt(args[0], "texel format '{s}' requires the texture_formats_tier1 language feature, which is not allowed in the current environment", .{format.entry().name});
                 }
                 const access = accessOf(c.res.refs[args[1]].?.predeclared.entry().name);
                 return .{ .form = .{ .other = try c.pool.textureStorage(format, access) }, .base_name = name };
@@ -1050,7 +1050,7 @@ pub const Checker = struct {
             else => {},
         }
         var access: types.Access = switch (space) {
-            .storage, .uniform, .handle => .read,
+            .storage, .uniform, .immediate, .handle => .read,
             else => .read_write,
         };
         if (tmpl.len > 1) access = accessOf((try c.enumArg(tmpl[1], "access")).entry().name);

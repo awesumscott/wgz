@@ -119,7 +119,7 @@ const unsupported_builtin_functions = [_][]const u8{
 };
 
 /// The address spaces a program can name. `handle` is the space of textures and samplers; the language gives it no name.
-const address_spaces = [_][]const u8{ "function", "private", "workgroup", "uniform", "storage" };
+const address_spaces = [_][]const u8{ "function", "private", "workgroup", "uniform", "storage", "immediate" };
 const access_modes = [_][]const u8{ "read", "write", "read_write" };
 const texel_formats = [_][]const u8{
     "bgra8unorm",   "r16float",    "r16sint",    "r16snorm",    "r16uint",       "r16unorm",    "r32float",    "r32sint",    "r32uint",

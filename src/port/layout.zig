@@ -464,12 +464,26 @@ pub const BindGroupLayout = struct {
     }
 };
 
-/// A pipeline layout: bind group layouts in group order.
+/// The bytes of immediates a pipeline layout may have: WebGPU's default `maxImmediateSize`, fixed by wgz
+/// (docs/design/native-features.md, "Query and degrade").
+pub const max_immediate_size: u32 = 64;
+
+/// Why a pipeline layout cannot have `size` bytes of immediates on a device with `features`, or null.
+pub fn immediateSizeProblem(size: u32, features: adapter_mod.FeatureSet) ?events.Message {
+    if (size == 0) return null;
+    if (!features.contains(.immediates)) return .print("an immediate size of {d} needs the feature immediates, which the device was not created with", .{size});
+    if (size > max_immediate_size or size % 4 != 0) return .print("the immediate size {d} is not a multiple of 4 up to {d}", .{ size, max_immediate_size });
+    return null;
+}
+
+/// A pipeline layout: bind group layouts in group order, and the bytes of immediates.
 pub const PipelineLayout = struct {
     object: object.Object,
     device: *Device,
     /// A reference on each (empty for an invalid layout).
     groups: []const *BindGroupLayout = &.{},
+    /// The bytes of immediates its pipelines may read (0 for none).
+    immediate_size: u32 = 0,
     /// The backend's layout; null for an invalid one.
     hal: ?hal.PipelineLayout = null,
 
@@ -498,7 +512,9 @@ pub const PipelineLayout = struct {
             dev.fail(.validation, "wgpuDeviceCreatePipelineLayout", "{d} bind group layouts are above maxBindGroups {d}", .{ desc.bindGroupLayoutCount, dev.limits.maxBindGroups });
             return error.Invalid;
         }
-        for (desc.bindGroupLayouts[0..desc.bindGroupLayoutCount], list, 0..) |handle, *out, i| {
+        // webgpu.h lets an empty list be a null pointer.
+        const handles: []const c.WGPUBindGroupLayout = if (desc.bindGroupLayoutCount == 0) &.{} else desc.bindGroupLayouts[0..desc.bindGroupLayoutCount];
+        for (handles, list, 0..) |handle, *out, i| {
             const l = object.cast(BindGroupLayout, handle, "wgpuDeviceCreatePipelineLayout");
             if (l.device != dev) {
                 dev.fail(.validation, "wgpuDeviceCreatePipelineLayout", "bind group layout {d} belongs to another device", .{i});
@@ -515,13 +531,20 @@ pub const PipelineLayout = struct {
             dev.fail(.validation, "wgpuDeviceCreatePipelineLayout", "{s}", .{m.text()});
             return error.Invalid;
         }
+        // Kept in every build: the backend's layout is made with this many bytes of push constants or root constants.
+        if (immediateSizeProblem(desc.immediateSize, dev.features)) |m| {
+            dev.fail(.validation, "wgpuDeviceCreatePipelineLayout", "{s}", .{m.text()});
+            return error.Invalid;
+        }
+        self.immediate_size = desc.immediateSize;
         try self.make(list, "wgpuDeviceCreatePipelineLayout");
     }
 
-    /// A layout over `list`, which stay owned by the caller (the layout takes its own references); one reference.
-    pub fn createFrom(dev: *Device, list: []const *BindGroupLayout, comptime op: []const u8) Allocator.Error!*PipelineLayout {
+    /// A layout over `list`, which stay owned by the caller (the layout takes its own references), with `immediate_size` bytes of
+    /// immediates (checked by the caller); one reference.
+    pub fn createFrom(dev: *Device, list: []const *BindGroupLayout, immediate_size: u32, comptime op: []const u8) Allocator.Error!*PipelineLayout {
         const self = try dev.gpa().create(PipelineLayout);
-        self.* = .{ .object = .init(.pipeline_layout), .device = dev };
+        self.* = .{ .object = .init(.pipeline_layout), .device = dev, .immediate_size = immediate_size };
         object.retain(dev);
         self.make(list, op) catch {
             self.object.setState(.invalid);
@@ -535,7 +558,7 @@ pub const PipelineLayout = struct {
         const own = try gpa.alloc(*BindGroupLayout, list.len);
         errdefer gpa.free(own);
         @memcpy(own, list);
-        const made = dev.hal.createPipelineLayout(list) catch |e| {
+        const made = dev.hal.createPipelineLayout(list, self.immediate_size) catch |e| {
             if (e != error.OutOfMemory) dev.failCreation(op, "pipeline layout", e);
             return e;
         };

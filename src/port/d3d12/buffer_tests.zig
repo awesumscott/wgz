@@ -55,7 +55,11 @@ pub const Rig = struct {
         self.adapter = ar.adapter;
         errdefer port.wgpuAdapterRelease(self.adapter);
         self.result = .{};
-        const desc = self.result.descriptor(spontaneous);
+        var desc = self.result.descriptor(spontaneous);
+        // With immediates, which every D3D12 adapter has, for the suites whose shaders read them.
+        const immediates = [_]c.WGPUFeatureName{@backingInt(@import("../adapter.zig").Feature.immediates)};
+        desc.requiredFeatureCount = immediates.len;
+        desc.requiredFeatures = &immediates;
         _ = ar.adapterPtr().requestDevice(&desc, self.result.info(spontaneous));
         try eq(c.WGPURequestDeviceStatus_Success, self.result.status);
         self.dev = self.result.device;

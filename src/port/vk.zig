@@ -322,6 +322,7 @@ pub const DeviceDispatch = Dispatch(&.{
     "vkDestroyPipeline",
     "vkCmdBindPipeline",
     "vkCmdBindDescriptorSets",
+    "vkCmdPushConstants",
     "vkCmdDispatch",
     "vkCreateGraphicsPipelines",
     "vkCreateSampler",

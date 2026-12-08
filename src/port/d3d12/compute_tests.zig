@@ -138,6 +138,48 @@ fn dispatchSize(rig: *Rig) !void {
     if (try words(rig, out, 16, &buf)) |w| try t.expectEqualSlices(u32, &.{ 1, 2, 3 }, w[0..3]);
 }
 
+/// Immediates reach the shader as root constants at `b1, space8`: set before the pipeline, partly changed between two dispatches,
+/// each seeing its own.
+fn immediateConstants(rig: *Rig) !void {
+    const p = pipeline(rig, shaders.immediates, null);
+    defer port.wgpuComputePipelineRelease(p);
+    const first = rig.buffer(storage, 16);
+    defer port.wgpuBufferRelease(first);
+    const second = rig.buffer(storage, 16);
+    defer port.wgpuBufferRelease(second);
+    const g1 = group(rig, p, 0, &.{whole(0, first, 16)});
+    defer port.wgpuBindGroupRelease(g1);
+    const g2 = group(rig, p, 0, &.{whole(0, second, 16)});
+    defer port.wgpuBindGroupRelease(g2);
+    const enc = port.wgpuDeviceCreateCommandEncoder(rig.dev, null);
+    const cp = port.wgpuCommandEncoderBeginComputePass(enc, null);
+    const a = [_]u32{10};
+    const rest = [_]u32{ 20, 30, 40 };
+    port.wgpuComputePassEncoderSetImmediates(cp, 0, &a, 4);
+    port.wgpuComputePassEncoderSetImmediates(cp, 8, &rest, 12);
+    port.wgpuComputePassEncoderSetPipeline(cp, p);
+    port.wgpuComputePassEncoderSetBindGroup(cp, 0, g1, 0, null);
+    port.wgpuComputePassEncoderDispatchWorkgroups(cp, 1, 1, 1);
+    const changed = [_]u32{11};
+    port.wgpuComputePassEncoderSetImmediates(cp, 0, &changed, 4);
+    port.wgpuComputePassEncoderSetBindGroup(cp, 0, g2, 0, null);
+    port.wgpuComputePassEncoderDispatchWorkgroups(cp, 1, 1, 1);
+    port.wgpuComputePassEncoderEnd(cp);
+    port.wgpuComputePassEncoderRelease(cp);
+    submit(rig, enc);
+    try noErrors(rig);
+    var buf: [4]u32 = undefined;
+    if (try words(rig, first, 4, &buf)) |w| try t.expectEqualSlices(u32, &.{ 10, 20, 30, 40 }, w);
+    if (try words(rig, second, 4, &buf)) |w| try t.expectEqualSlices(u32, &.{ 11, 20, 30, 40 }, w);
+    if (onFake(rig)) {
+        // Both dispatches set the layout's 24 bytes (six words) of root constants.
+        try t.expectEqual(@as(u32, 2), fake.seen.immediate_sets);
+        const last = fake.seen.last_immediates;
+        try t.expect(last.compute and last.offset == 0);
+        try t.expectEqualSlices(u32, &.{ 11, 0, 20, 30, 40, 0 }, last.words[0..last.count]);
+    }
+}
+
 /// A uniform and a read-only storage buffer in group 0 and a storage buffer in group 1, over an explicit layout: two view tables.
 fn twoGroups(rig: *Rig) !void {
     var src_words: [100]u32 = undefined;
@@ -285,7 +327,7 @@ fn reduction(rig: *Rig) !void {
     };
 }
 
-const scenarios = .{ dispatchSize, twoGroups, chained, textures, workgroupMemory, reduction };
+const scenarios = .{ dispatchSize, twoGroups, chained, textures, workgroupMemory, reduction, immediateConstants };
 
 test "compute on the fake: pipelines over root signatures, dispatches with their tables, constants and barriers" {
     inline for (scenarios) |s| {

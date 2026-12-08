@@ -73,6 +73,10 @@ pub const EntryPoint = struct {
     outputs: []const Io,
     /// Every texture and sampler the entry point samples together, through calls and parameters, each pair once, in order of first use.
     pairs: []const SamplePair = &.{},
+    /// The size of the `immediate` variable it uses, rounded up to 4 bytes; 0 without one.
+    immediate_size: u32 = 0,
+    /// Bit `i` is set when 4-byte slot `i` of that variable holds data (WGSL's `AccessibleSlots`), which a draw or dispatch needs set.
+    immediate_slots: u32 = 0,
 };
 
 /// The reflection of a module: its entry points in source order, and the device features its directives need.
@@ -308,6 +312,35 @@ fn pairsOf(arena: std.mem.Allocator, module: *const ir.Module, found: []const Pa
 }
 
 /// The reflection of `module`'s entry points. Everything is allocated in `arena`.
+/// WGSL's `AccessibleSlots` of type `t` placed at byte `offset`, as a mask of 4-byte slots: every slot that holds a byte of a
+/// scalar, vector component, matrix column or struct member, and none of the padding. `t` is host-shareable and holds no array
+/// (the `immediate` address space allows none), so it is at most 64 bytes.
+fn accessibleSlots(pool: *const types.Pool, t: types.TypeId, offset: u64) u32 {
+    switch (pool.get(t)) {
+        .mat => |m| {
+            // A column is a vector of `rows`; its stride is its size rounded up to its alignment (vec3's is vec4's).
+            const column = m.rows * pool.sizeOf(m.elem);
+            const stride = if (m.rows == 3) column + pool.sizeOf(m.elem) else column;
+            var mask: u32 = 0;
+            for (0..m.cols) |i| mask |= slotsOfBytes(offset + i * stride, column);
+            return mask;
+        },
+        .@"struct" => {
+            var mask: u32 = 0;
+            for (pool.structInfo(t).members) |m| mask |= accessibleSlots(pool, m.type, offset + m.offset);
+            return mask;
+        },
+        else => return slotsOfBytes(offset, pool.sizeOf(t)),
+    }
+}
+
+/// The 4-byte slots that bytes `[offset, offset + size)` touch, as a mask.
+fn slotsOfBytes(offset: u64, size: u64) u32 {
+    var mask: u32 = 0;
+    for (offset / 4..(offset + size - 1) / 4 + 1) |i| mask |= @as(u32, 1) << @intCast(i);
+    return mask;
+}
+
 pub fn reflect(arena: std.mem.Allocator, module: *const ir.Module) std.mem.Allocator.Error!Reflection {
     const eps = try arena.alloc(EntryPoint, module.entry_points.len);
     const sampled = try sampledTextures(arena, module);
@@ -323,6 +356,11 @@ pub fn reflect(arena: std.mem.Allocator, module: *const ir.Module) std.mem.Alloc
             .outputs = try ioList(arena, &module.types, ep.outputs),
             .pairs = try pairsOf(arena, module, sampled[ep.function].pairs.items),
         };
+        if (ep.immediate) |g| {
+            const ty = module.globals[g].type;
+            out.immediate_size = @intCast(types.roundUp(4, module.types.sizeOf(ty)));
+            out.immediate_slots = accessibleSlots(&module.types, ty, 0);
+        }
     }
     return .{ .entry_points = eps, .requires = module.requires };
 }

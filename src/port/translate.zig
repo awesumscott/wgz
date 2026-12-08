@@ -243,6 +243,28 @@ const RenderState = struct {
     bound_groups: [layout_mod.max_groups]?*const bind_group_mod.BindGroup = @splat(null),
     bound_vertex: [render_pipeline_mod.max_vertex_buffers]struct { buffer: ?*const Buffer, offset: u64 } = @splat(.{ .buffer = null, .offset = 0 }),
     bound_index: struct { buffer: ?*const Buffer, format: ?render_pipeline_mod.IndexFormat, offset: u64 } = .{ .buffer = null, .format = null, .offset = 0 },
+    immediates: Immediates = .{},
+};
+
+/// A pass's immediates as `setImmediates` left them, and the layout they were last set for. The bytes are set before a draw or
+/// dispatch whose layout has immediates, when they changed or the layout did, so a pipeline of another layout sees them too.
+const Immediates = struct {
+    bytes: [layout_mod.max_immediate_size]u8 = @splat(0),
+    dirty: bool = false,
+    set_for: ?*const layout_mod.PipelineLayout = null,
+
+    fn write(self: *Immediates, offset: u32, bytes: []const u8) void {
+        @memcpy(self.bytes[offset..][0..bytes.len], bytes);
+        self.dirty = true;
+    }
+
+    /// Sets the bytes of `l`'s immediates on `cmd` when they are not what the bound pipeline of `l` sees, after it is bound.
+    fn flush(self: *Immediates, dev: *Device, cmd: hal.Commands, compute: bool, l: *const layout_mod.PipelineLayout) void {
+        if (l.immediate_size == 0 or (!self.dirty and self.set_for == l)) return;
+        dev.hal.setImmediates(cmd, compute, &l.hal.?, self.bytes[0..l.immediate_size]);
+        self.dirty = false;
+        self.set_for = l;
+    }
 };
 
 /// Gathers what the draws in `rest` (the commands after a pass's begin, up to its end) bind, by following the state they set: the
@@ -456,6 +478,7 @@ const ComputeState = struct {
     bound_pipeline: ?*const pipeline_mod.ComputePipeline = null,
     bound_layout: ?*const layout_mod.PipelineLayout = null,
     bound_groups: [layout_mod.max_groups]?*const bind_group_mod.BindGroup = @splat(null),
+    immediates: Immediates = .{},
 };
 
 /// Records one dispatch: the barriers of every buffer the groups bind (one scope) and of every texture (zero-filled first if
@@ -483,6 +506,7 @@ fn dispatchCompute(dev: *Device, cmd: hal.Commands, st: *ComputeState, count: [3
         st.bound_pipeline = p;
     }
     bindGroups(dev, cmd, true, l, &st.groups, &st.bound_layout, &st.bound_groups);
+    st.immediates.flush(dev, cmd, true, l);
     dev.hal.dispatch(cmd, count[0], count[1], count[2]);
 }
 
@@ -509,6 +533,7 @@ fn draw(dev: *Device, cmd: hal.Commands, st: *RenderState, comptime indexed: boo
         st.bound_pipeline = p;
     }
     bindGroups(dev, cmd, false, p.layout.?, &st.groups, &st.bound_layout, &st.bound_groups);
+    st.immediates.flush(dev, cmd, false, p.layout.?);
     for (p.vertex, 0..) |layout, slot| {
         if (layout.attributes == 0) continue;
         const v = st.vertex[slot].?;
@@ -620,6 +645,7 @@ pub fn record(dev: *Device, cmd: hal.Commands, cbs: []const *encoder.CommandBuff
             } else {
                 compute.groups[g.index] = g.group;
             },
+            .set_immediates => |s| if (in_render) render.immediates.write(s.offset, s.bytes) else compute.immediates.write(s.offset, s.bytes),
             .dispatch => |d| dispatchCompute(dev, cmd, &compute, .{ d.x, d.y, d.z }, serial),
             .set_render_pipeline => |p| render.pipeline = p,
             .set_vertex_buffer => |v| render.vertex[v.slot] = .{ .buffer = v.buffer, .offset = v.offset },

@@ -90,6 +90,8 @@ pub const EntryPoint = struct {
     inputs: []const Io,
     outputs: []const Io,
     resources: []const GlobalId,
+    /// The `immediate` global the entry point uses, if any.
+    immediate: ?GlobalId = null,
 };
 
 /// A lowered module. `types` is the pool of the checker, which still holds the abstract types and the pointer and reference

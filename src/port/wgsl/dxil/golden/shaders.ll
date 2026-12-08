@@ -1,3 +1,362 @@
+=== shader acid_quads_immediate ===
+; entry vs (vertex)
+%cbuffer.q = type { [2 x <4 x i32>] }
+%wgz.system = type { [2 x i32] }
+%dx.types.Handle = type { i8* }
+%dx.types.CBufRet.i32 = type { i32, i32, i32, i32 }
+%dx.types.CBufRet.f32 = type { float, float, float, float }
+
+define void @vs() {
+bb0:
+  %0 = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 2, i32 0, i32 0, i1 false)
+  %1 = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 2, i32 1, i32 1, i1 false)
+  %2 = call i32 @dx.op.loadInput.i32(i32 4, i32 0, i32 0, i8 0, i32 undef)
+  %3 = call %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32 59, %dx.types.Handle %0, i32 0)
+  %4 = extractvalue %dx.types.CBufRet.i32 %3, 0
+  %5 = add i32 %2, %4
+  %6 = call %dx.types.CBufRet.f32 @dx.op.cbufferLoadLegacy.f32(i32 59, %dx.types.Handle %1, i32 0)
+  %7 = extractvalue %dx.types.CBufRet.f32 %6, 0
+  %8 = call %dx.types.CBufRet.f32 @dx.op.cbufferLoadLegacy.f32(i32 59, %dx.types.Handle %1, i32 0)
+  %9 = extractvalue %dx.types.CBufRet.f32 %8, 2
+  %10 = icmp eq i32 %5, 1
+  %11 = xor i1 %10, true
+  br i1 %11, label bb1, label bb2
+bb1:
+  %12 = icmp eq i32 %5, 2
+  br label bb2
+bb2:
+  %13 = phi i1 [ %10, bb0 ], [ %12, bb1 ]
+  %14 = xor i1 %13, true
+  br i1 %14, label bb3, label bb4
+bb3:
+  %15 = icmp eq i32 %5, 4
+  br label bb4
+bb4:
+  %16 = phi i1 [ %13, bb2 ], [ %15, bb3 ]
+  %17 = select i1 %16, float %9, float %7
+  %18 = call %dx.types.CBufRet.f32 @dx.op.cbufferLoadLegacy.f32(i32 59, %dx.types.Handle %1, i32 0)
+  %19 = extractvalue %dx.types.CBufRet.f32 %18, 1
+  %20 = call %dx.types.CBufRet.f32 @dx.op.cbufferLoadLegacy.f32(i32 59, %dx.types.Handle %1, i32 0)
+  %21 = extractvalue %dx.types.CBufRet.f32 %20, 3
+  %22 = icmp eq i32 %5, 2
+  %23 = xor i1 %22, true
+  br i1 %23, label bb5, label bb6
+bb5:
+  %24 = icmp eq i32 %5, 4
+  br label bb6
+bb6:
+  %25 = phi i1 [ %22, bb4 ], [ %24, bb5 ]
+  %26 = xor i1 %25, true
+  br i1 %26, label bb7, label bb8
+bb7:
+  %27 = icmp eq i32 %5, 5
+  br label bb8
+bb8:
+  %28 = phi i1 [ %25, bb6 ], [ %27, bb7 ]
+  %29 = select i1 %28, float %21, float %19
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 0, float %17)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 1, float %29)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 2, float 0)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 3, float 1)
+  ret void
+}
+
+declare %dx.types.Handle @dx.op.createHandle(i32, i8, i32, i32, i1) #0
+declare i32 @dx.op.loadInput.i32(i32, i32, i32, i8, i32) #1
+declare %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32, %dx.types.Handle, i32) #0
+declare %dx.types.CBufRet.f32 @dx.op.cbufferLoadLegacy.f32(i32, %dx.types.Handle, i32) #0
+declare void @dx.op.storeOutput.f32(i32, i32, i32, i8, float) #2
+
+attributes #0 = { nounwind readonly }
+attributes #1 = { nounwind readnone }
+attributes #2 = { nounwind }
+
+!dx.version = !{!2}
+!dx.valver = !{!4}
+!dx.shaderModel = !{!7}
+!dx.resources = !{!18}
+!dx.entryPoints = !{!38}
+!0 = i32 1
+!1 = i32 0
+!2 = !{!0, !1}
+!3 = i32 10
+!4 = !{!0, !3}
+!5 = !"vs"
+!6 = i32 6
+!7 = !{!5, !6, !1}
+!8 = i1 false
+!9 = %wgz.system* undef
+!10 = !"wgz.system"
+!11 = i32 8
+!12 = !{!1, !9, !10, !11, !1, !0, !11, null}
+!13 = %cbuffer.q* undef
+!14 = !"q"
+!15 = i32 32
+!16 = !{!0, !13, !14, !11, !0, !0, !15, null}
+!17 = !{!12, !16}
+!18 = !{null, null, !17, null}
+!19 = i32 3
+!20 = !{!19, !0}
+!21 = !"SV_VertexID"
+!22 = i8 5
+!23 = i8 1
+!24 = !{!1}
+!25 = i8 0
+!26 = !{!1, !21, !22, !23, !24, !25, !0, !23, !1, !25, !20}
+!27 = !{!26}
+!28 = i32 15
+!29 = !{!19, !28}
+!30 = !"SV_Position"
+!31 = i8 9
+!32 = i8 3
+!33 = i8 4
+!34 = !{!1, !30, !31, !32, !24, !33, !0, !33, !1, !25, !29}
+!35 = !{!34}
+!36 = !{!27, !35, null}
+!37 = void ()* @vs
+!38 = !{!37, !5, !36, !18, null}
+; entry fs (fragment)
+%cbuffer.q = type { [2 x <4 x i32>] }
+%dx.types.Handle = type { i8* }
+%dx.types.CBufRet.f32 = type { float, float, float, float }
+
+define void @fs() {
+bb0:
+  %0 = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 2, i32 0, i32 1, i1 false)
+  %1 = call %dx.types.CBufRet.f32 @dx.op.cbufferLoadLegacy.f32(i32 59, %dx.types.Handle %0, i32 1)
+  %2 = extractvalue %dx.types.CBufRet.f32 %1, 0
+  %3 = extractvalue %dx.types.CBufRet.f32 %1, 1
+  %4 = extractvalue %dx.types.CBufRet.f32 %1, 2
+  %5 = extractvalue %dx.types.CBufRet.f32 %1, 3
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 0, float %2)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 1, float %3)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 2, float %4)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 3, float %5)
+  ret void
+}
+
+declare %dx.types.Handle @dx.op.createHandle(i32, i8, i32, i32, i1) #0
+declare %dx.types.CBufRet.f32 @dx.op.cbufferLoadLegacy.f32(i32, %dx.types.Handle, i32) #0
+declare void @dx.op.storeOutput.f32(i32, i32, i32, i8, float) #1
+
+attributes #0 = { nounwind readonly }
+attributes #1 = { nounwind }
+
+!dx.version = !{!2}
+!dx.valver = !{!4}
+!dx.shaderModel = !{!7}
+!dx.resources = !{!15}
+!dx.entryPoints = !{!30}
+!0 = i32 1
+!1 = i32 0
+!2 = !{!0, !1}
+!3 = i32 10
+!4 = !{!0, !3}
+!5 = !"ps"
+!6 = i32 6
+!7 = !{!5, !6, !1}
+!8 = i1 false
+!9 = %cbuffer.q* undef
+!10 = !"q"
+!11 = i32 8
+!12 = i32 32
+!13 = !{!1, !9, !10, !11, !0, !0, !12, null}
+!14 = !{!13}
+!15 = !{null, null, !14, null}
+!16 = i32 3
+!17 = i32 15
+!18 = !{!16, !17}
+!19 = !"SV_Target"
+!20 = i8 9
+!21 = i8 16
+!22 = !{!1}
+!23 = i8 0
+!24 = i8 4
+!25 = !{!1, !19, !20, !21, !22, !23, !0, !24, !1, !23, !18}
+!26 = !{!25}
+!27 = !{null, !26, null}
+!28 = void ()* @fs
+!29 = !"fs"
+!30 = !{!28, !29, !27, !15, null}
+=== shader acid_quads_uniform ===
+; entry vs (vertex)
+%cbuffer.q = type { [2 x <4 x i32>] }
+%wgz.system = type { [2 x i32] }
+%dx.types.Handle = type { i8* }
+%dx.types.CBufRet.i32 = type { i32, i32, i32, i32 }
+%dx.types.CBufRet.f32 = type { float, float, float, float }
+
+define void @vs() {
+bb0:
+  %0 = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 2, i32 0, i32 0, i1 false)
+  %1 = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 2, i32 1, i32 0, i1 false)
+  %2 = call i32 @dx.op.loadInput.i32(i32 4, i32 0, i32 0, i8 0, i32 undef)
+  %3 = call %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32 59, %dx.types.Handle %1, i32 0)
+  %4 = extractvalue %dx.types.CBufRet.i32 %3, 0
+  %5 = add i32 %2, %4
+  %6 = call %dx.types.CBufRet.f32 @dx.op.cbufferLoadLegacy.f32(i32 59, %dx.types.Handle %0, i32 0)
+  %7 = extractvalue %dx.types.CBufRet.f32 %6, 0
+  %8 = call %dx.types.CBufRet.f32 @dx.op.cbufferLoadLegacy.f32(i32 59, %dx.types.Handle %0, i32 0)
+  %9 = extractvalue %dx.types.CBufRet.f32 %8, 2
+  %10 = icmp eq i32 %5, 1
+  %11 = xor i1 %10, true
+  br i1 %11, label bb1, label bb2
+bb1:
+  %12 = icmp eq i32 %5, 2
+  br label bb2
+bb2:
+  %13 = phi i1 [ %10, bb0 ], [ %12, bb1 ]
+  %14 = xor i1 %13, true
+  br i1 %14, label bb3, label bb4
+bb3:
+  %15 = icmp eq i32 %5, 4
+  br label bb4
+bb4:
+  %16 = phi i1 [ %13, bb2 ], [ %15, bb3 ]
+  %17 = select i1 %16, float %9, float %7
+  %18 = call %dx.types.CBufRet.f32 @dx.op.cbufferLoadLegacy.f32(i32 59, %dx.types.Handle %0, i32 0)
+  %19 = extractvalue %dx.types.CBufRet.f32 %18, 1
+  %20 = call %dx.types.CBufRet.f32 @dx.op.cbufferLoadLegacy.f32(i32 59, %dx.types.Handle %0, i32 0)
+  %21 = extractvalue %dx.types.CBufRet.f32 %20, 3
+  %22 = icmp eq i32 %5, 2
+  %23 = xor i1 %22, true
+  br i1 %23, label bb5, label bb6
+bb5:
+  %24 = icmp eq i32 %5, 4
+  br label bb6
+bb6:
+  %25 = phi i1 [ %22, bb4 ], [ %24, bb5 ]
+  %26 = xor i1 %25, true
+  br i1 %26, label bb7, label bb8
+bb7:
+  %27 = icmp eq i32 %5, 5
+  br label bb8
+bb8:
+  %28 = phi i1 [ %25, bb6 ], [ %27, bb7 ]
+  %29 = select i1 %28, float %21, float %19
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 0, float %17)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 1, float %29)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 2, float 0)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 3, float 1)
+  ret void
+}
+
+declare %dx.types.Handle @dx.op.createHandle(i32, i8, i32, i32, i1) #0
+declare i32 @dx.op.loadInput.i32(i32, i32, i32, i8, i32) #1
+declare %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32, %dx.types.Handle, i32) #0
+declare %dx.types.CBufRet.f32 @dx.op.cbufferLoadLegacy.f32(i32, %dx.types.Handle, i32) #0
+declare void @dx.op.storeOutput.f32(i32, i32, i32, i8, float) #2
+
+attributes #0 = { nounwind readonly }
+attributes #1 = { nounwind readnone }
+attributes #2 = { nounwind }
+
+!dx.version = !{!2}
+!dx.valver = !{!4}
+!dx.shaderModel = !{!7}
+!dx.resources = !{!18}
+!dx.entryPoints = !{!38}
+!0 = i32 1
+!1 = i32 0
+!2 = !{!0, !1}
+!3 = i32 10
+!4 = !{!0, !3}
+!5 = !"vs"
+!6 = i32 6
+!7 = !{!5, !6, !1}
+!8 = i1 false
+!9 = %cbuffer.q* undef
+!10 = !"q"
+!11 = i32 32
+!12 = !{!1, !9, !10, !1, !1, !0, !11, null}
+!13 = %wgz.system* undef
+!14 = !"wgz.system"
+!15 = i32 8
+!16 = !{!0, !13, !14, !15, !1, !0, !15, null}
+!17 = !{!12, !16}
+!18 = !{null, null, !17, null}
+!19 = i32 3
+!20 = !{!19, !0}
+!21 = !"SV_VertexID"
+!22 = i8 5
+!23 = i8 1
+!24 = !{!1}
+!25 = i8 0
+!26 = !{!1, !21, !22, !23, !24, !25, !0, !23, !1, !25, !20}
+!27 = !{!26}
+!28 = i32 15
+!29 = !{!19, !28}
+!30 = !"SV_Position"
+!31 = i8 9
+!32 = i8 3
+!33 = i8 4
+!34 = !{!1, !30, !31, !32, !24, !33, !0, !33, !1, !25, !29}
+!35 = !{!34}
+!36 = !{!27, !35, null}
+!37 = void ()* @vs
+!38 = !{!37, !5, !36, !18, null}
+; entry fs (fragment)
+%cbuffer.q = type { [2 x <4 x i32>] }
+%dx.types.Handle = type { i8* }
+%dx.types.CBufRet.f32 = type { float, float, float, float }
+
+define void @fs() {
+bb0:
+  %0 = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 2, i32 0, i32 0, i1 false)
+  %1 = call %dx.types.CBufRet.f32 @dx.op.cbufferLoadLegacy.f32(i32 59, %dx.types.Handle %0, i32 1)
+  %2 = extractvalue %dx.types.CBufRet.f32 %1, 0
+  %3 = extractvalue %dx.types.CBufRet.f32 %1, 1
+  %4 = extractvalue %dx.types.CBufRet.f32 %1, 2
+  %5 = extractvalue %dx.types.CBufRet.f32 %1, 3
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 0, float %2)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 1, float %3)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 2, float %4)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 3, float %5)
+  ret void
+}
+
+declare %dx.types.Handle @dx.op.createHandle(i32, i8, i32, i32, i1) #0
+declare %dx.types.CBufRet.f32 @dx.op.cbufferLoadLegacy.f32(i32, %dx.types.Handle, i32) #0
+declare void @dx.op.storeOutput.f32(i32, i32, i32, i8, float) #1
+
+attributes #0 = { nounwind readonly }
+attributes #1 = { nounwind }
+
+!dx.version = !{!2}
+!dx.valver = !{!4}
+!dx.shaderModel = !{!7}
+!dx.resources = !{!14}
+!dx.entryPoints = !{!29}
+!0 = i32 1
+!1 = i32 0
+!2 = !{!0, !1}
+!3 = i32 10
+!4 = !{!0, !3}
+!5 = !"ps"
+!6 = i32 6
+!7 = !{!5, !6, !1}
+!8 = i1 false
+!9 = %cbuffer.q* undef
+!10 = !"q"
+!11 = i32 32
+!12 = !{!1, !9, !10, !1, !1, !0, !11, null}
+!13 = !{!12}
+!14 = !{null, null, !13, null}
+!15 = i32 3
+!16 = i32 15
+!17 = !{!15, !16}
+!18 = !"SV_Target"
+!19 = i8 9
+!20 = i8 16
+!21 = !{!1}
+!22 = i8 0
+!23 = i8 4
+!24 = !{!1, !18, !19, !20, !21, !22, !0, !23, !1, !22, !17}
+!25 = !{!24}
+!26 = !{null, !25, null}
+!27 = void ()* @fs
+!28 = !"fs"
+!29 = !{!27, !28, !26, !14, null}
 === shader acid_compute ===
 ; entry main (compute)
 %struct.RWByteAddressBuffer = type { i32 }
@@ -3368,6 +3727,128 @@ attributes #2 = { nounwind }
 !21 = void ()* @main
 !22 = !"main"
 !23 = !{!21, !22, null, !16, !20}
+=== shader immediates_compute ===
+; entry main (compute)
+%struct.RWByteAddressBuffer = type { i32 }
+%cbuffer.p = type { [1 x <4 x i32>] }
+%dx.types.Handle = type { i8* }
+%dx.types.CBufRet.i32 = type { i32, i32, i32, i32 }
+
+define void @main() {
+bb0:
+  %0 = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 2, i32 0, i32 1, i1 false)
+  %1 = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 1, i32 0, i32 0, i1 false)
+  %2 = call %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32 59, %dx.types.Handle %0, i32 0)
+  %3 = extractvalue %dx.types.CBufRet.i32 %2, 0
+  call void @dx.op.bufferStore.i32(i32 69, %dx.types.Handle %1, i32 0, i32 undef, i32 %3, i32 undef, i32 undef, i32 undef, i8 1)
+  %4 = call %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32 59, %dx.types.Handle %0, i32 0)
+  %5 = extractvalue %dx.types.CBufRet.i32 %4, 1
+  call void @dx.op.bufferStore.i32(i32 69, %dx.types.Handle %1, i32 4, i32 undef, i32 %5, i32 undef, i32 undef, i32 undef, i8 1)
+  %6 = call %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32 59, %dx.types.Handle %0, i32 0)
+  %7 = extractvalue %dx.types.CBufRet.i32 %6, 2
+  call void @dx.op.bufferStore.i32(i32 69, %dx.types.Handle %1, i32 8, i32 undef, i32 %7, i32 undef, i32 undef, i32 undef, i8 1)
+  %8 = call %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32 59, %dx.types.Handle %0, i32 0)
+  %9 = extractvalue %dx.types.CBufRet.i32 %8, 3
+  call void @dx.op.bufferStore.i32(i32 69, %dx.types.Handle %1, i32 12, i32 undef, i32 %9, i32 undef, i32 undef, i32 undef, i8 1)
+  ret void
+}
+
+declare %dx.types.Handle @dx.op.createHandle(i32, i8, i32, i32, i1) #0
+declare %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32, %dx.types.Handle, i32) #0
+declare void @dx.op.bufferStore.i32(i32, %dx.types.Handle, i32, i32, i32, i32, i32, i32, i8) #1
+
+attributes #0 = { nounwind readonly }
+attributes #1 = { nounwind }
+
+!dx.version = !{!2}
+!dx.valver = !{!4}
+!dx.shaderModel = !{!7}
+!dx.resources = !{!20}
+!dx.entryPoints = !{!27}
+!0 = i32 1
+!1 = i32 0
+!2 = !{!0, !1}
+!3 = i32 10
+!4 = !{!0, !3}
+!5 = !"cs"
+!6 = i32 6
+!7 = !{!5, !6, !1}
+!8 = i1 false
+!9 = %cbuffer.p* undef
+!10 = !"p"
+!11 = i32 8
+!12 = i32 16
+!13 = !{!1, !9, !10, !11, !0, !0, !12, null}
+!14 = %struct.RWByteAddressBuffer* undef
+!15 = !"out"
+!16 = i32 11
+!17 = !{!1, !14, !15, !1, !1, !0, !16, !8, !8, !8, null}
+!18 = !{!17}
+!19 = !{!13}
+!20 = !{null, !18, !19, null}
+!21 = i64 16
+!22 = i32 4
+!23 = !{!0, !0, !0}
+!24 = !{!1, !21, !22, !23}
+!25 = void ()* @main
+!26 = !"main"
+!27 = !{!25, !26, null, !20, !24}
+=== shader storage_r16unorm ===
+; entry main (compute)
+%"class.RWTexture2D<float>" = type { float }
+%dx.types.Handle = type { i8* }
+
+define void @main() {
+bb0:
+  %0 = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 1, i32 0, i32 0, i1 false)
+  %1 = call i32 @dx.op.threadId.i32(i32 93, i32 0)
+  %2 = call i32 @dx.op.threadId.i32(i32 93, i32 1)
+  %3 = call i32 @dx.op.threadId.i32(i32 93, i32 2)
+  %4 = mul i32 %2, 8
+  %5 = add i32 %1, %4
+  %6 = mul i32 %5, 1000
+  %7 = uitofp i32 %6 to float
+  %8 = fdiv float %7, 65535
+  call void @dx.op.textureStore.f32(i32 67, %dx.types.Handle %0, i32 %1, i32 %2, i32 undef, float %8, float 0, float 0, float 0, i8 15)
+  ret void
+}
+
+declare %dx.types.Handle @dx.op.createHandle(i32, i8, i32, i32, i1) #0
+declare i32 @dx.op.threadId.i32(i32, i32) #1
+declare void @dx.op.textureStore.f32(i32, %dx.types.Handle, i32, i32, i32, float, float, float, float, i8) #2
+
+attributes #0 = { nounwind readonly }
+attributes #1 = { nounwind readnone }
+attributes #2 = { nounwind }
+
+!dx.version = !{!2}
+!dx.valver = !{!4}
+!dx.shaderModel = !{!7}
+!dx.resources = !{!16}
+!dx.entryPoints = !{!22}
+!0 = i32 1
+!1 = i32 0
+!2 = !{!0, !1}
+!3 = i32 10
+!4 = !{!0, !3}
+!5 = !"cs"
+!6 = i32 6
+!7 = !{!5, !6, !1}
+!8 = i1 false
+!9 = %"class.RWTexture2D<float>"* undef
+!10 = !"out"
+!11 = i32 9
+!12 = !{!1, !11}
+!13 = i32 2
+!14 = !{!1, !9, !10, !1, !1, !0, !13, !8, !8, !8, !12}
+!15 = !{!14}
+!16 = !{null, !15, null, null}
+!17 = i32 4
+!18 = !{!17, !17, !0}
+!19 = !{!17, !18}
+!20 = void ()* @main
+!21 = !"main"
+!22 = !{!20, !21, null, !16, !19}
 === shader msaa ===
 ; entry vs (vertex)
 %wgz.system = type { [2 x i32] }

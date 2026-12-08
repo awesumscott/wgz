@@ -842,7 +842,14 @@ pub const BindGroupDescriptor = struct {
 pub const PipelineLayoutDescriptor = struct {
     label: ?[]const u8 = null,
     bind_group_layouts: []const BindGroupLayout,
+    /// Bytes of immediates (`var<immediate>`) the pipelines read: a multiple of 4, at most `max_immediate_size`. Above 0 it needs
+    /// the `immediates` feature.
+    immediate_size: u32 = 0,
 };
+
+/// The bytes of immediates a pipeline layout may have and `setImmediates` may write: WebGPU's default `maxImmediateSize`, which
+/// wgz fixes, so the `immediates` feature is the whole answer (docs/design/native-features.md, "Query and degrade").
+pub const max_immediate_size: u32 = 64;
 
 // ---------------------------------------------------------------- callbacks
 
@@ -1215,7 +1222,7 @@ pub const Device = struct {
         var handles: [16]c.WGPUBindGroupLayout = undefined;
         std.debug.assert(d.bind_group_layouts.len <= handles.len);
         for (d.bind_group_layouts, 0..) |l, i| handles[i] = l.handle;
-        const cd: c.WGPUPipelineLayoutDescriptor = .{ .label = sv(d.label), .bindGroupLayoutCount = d.bind_group_layouts.len, .bindGroupLayouts = &handles };
+        const cd: c.WGPUPipelineLayoutDescriptor = .{ .label = sv(d.label), .bindGroupLayoutCount = d.bind_group_layouts.len, .bindGroupLayouts = &handles, .immediateSize = d.immediate_size };
         return .{ .handle = try made(c.wgpuDeviceCreatePipelineLayout(self.handle, &cd)) };
     }
     /// Creates a render pipeline.
@@ -1647,6 +1654,14 @@ pub const RenderPass = struct {
         if (comptime !Feature.timestamp_query_inside_passes.possible()) return;
         wgz_port.ext.renderPassWriteTimestamp(self.handle, qs.handle, index);
     }
+    /// Writes `bytes` at `offset` of the pass's immediates, which the draws after it read through `var<immediate>`; both multiples
+    /// of 4, inside `max_immediate_size`. The bytes stay set for the rest of the pass, across pipelines. Needs the `immediates`
+    /// feature: without it this is a validation error and sets nothing; a build that can never have it (`Feature.possible`) sets
+    /// nothing.
+    pub fn setImmediates(self: RenderPass, offset: u32, bytes: []const u8) void {
+        if (comptime !Feature.immediates.possible()) return;
+        c.wgpuRenderPassEncoderSetImmediates(self.handle, offset, bytes.ptr, bytes.len);
+    }
     /// Selects the pipeline.
     pub fn setPipeline(self: RenderPass, p: RenderPipeline) void {
         c.wgpuRenderPassEncoderSetPipeline(self.handle, p.handle);
@@ -1708,6 +1723,12 @@ pub const ComputePass = struct {
     pub fn writeTimestamp(self: ComputePass, qs: QuerySet, index: u32) void {
         if (comptime !Feature.timestamp_query_inside_passes.possible()) return;
         wgz_port.ext.computePassWriteTimestamp(self.handle, qs.handle, index);
+    }
+    /// Writes `bytes` at `offset` of the pass's immediates, which the dispatches after it read through `var<immediate>`; as
+    /// `RenderPass.setImmediates`.
+    pub fn setImmediates(self: ComputePass, offset: u32, bytes: []const u8) void {
+        if (comptime !Feature.immediates.possible()) return;
+        c.wgpuComputePassEncoderSetImmediates(self.handle, offset, bytes.ptr, bytes.len);
     }
     /// Selects the pipeline.
     pub fn setPipeline(self: ComputePass, p: ComputePipeline) void {

@@ -60,15 +60,23 @@ pub fn destroyBindGroupLayout(dev: *Device, l: BindGroupLayout) void {
     dev.fns.vkDestroyDescriptorSetLayout.?(dev.handle, l.handle, null);
 }
 
-/// The pipeline layout of `groups` (valid), the set layouts in group order.
-pub fn createPipelineLayout(dev: *Device, groups: []const *layout.BindGroupLayout) (hal.Error || error{OutOfMemory})!PipelineLayout {
+/// The stages a push constant range of immediates is for, and that `vkCmdPushConstants` names: every stage a pipeline can have,
+/// so that one range serves render and compute pipelines alike.
+pub const immediate_stages: vc.VkShaderStageFlags = vc.VK_SHADER_STAGE_VERTEX_BIT | vc.VK_SHADER_STAGE_FRAGMENT_BIT | vc.VK_SHADER_STAGE_COMPUTE_BIT;
+
+/// The pipeline layout of `groups` (valid), the set layouts in group order, with a push constant range of `immediate_size` bytes
+/// from 0 for `immediate_stages` when there are immediates.
+pub fn createPipelineLayout(dev: *Device, groups: []const *layout.BindGroupLayout, immediate_size: u32) (hal.Error || error{OutOfMemory})!PipelineLayout {
     const sets = try dev.gpa.alloc(vc.VkDescriptorSetLayout, groups.len);
     defer dev.gpa.free(sets);
     for (groups, sets) |g, *s| s.* = g.hal.?.vulkan.handle;
+    const range: vc.VkPushConstantRange = .{ .stageFlags = immediate_stages, .offset = 0, .size = immediate_size };
     const info: vc.VkPipelineLayoutCreateInfo = .{
         .sType = vc.VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
         .setLayoutCount = @intCast(sets.len),
         .pSetLayouts = sets.ptr,
+        .pushConstantRangeCount = @intFromBool(immediate_size != 0),
+        .pPushConstantRanges = &range,
     };
     var handle: vc.VkPipelineLayout = null;
     try vk.call(dev.fns.vkCreatePipelineLayout, .{ dev.handle, &info, null, &handle });

@@ -1,12 +1,28 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { hasFeature, requiredFeatures, wgzFeatures, WGZ_FEATURE_BASE } from '../wgz.js';
+import { hasFeature, immediates, immediatesAvailable, requiredFeatures, wgzFeatures, WGZ_FEATURE_BASE } from '../wgz.js';
 
 const timestampQuery = 9;
 const shaderF16 = 11;
-const immediates = WGZ_FEATURE_BASE;
 const bindingArrays = WGZ_FEATURE_BASE + 4;
 const adapter = { features: new Set(['timestamp-query']) };
+
+test('immediates is the browser\'s WGSL language feature immediate_address_space', () => {
+	assert.equal(immediates, WGZ_FEATURE_BASE);
+	assert.equal(wgzFeatures.get(immediates), immediatesAvailable);
+	const saved = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+	try {
+		for (const [names, want] of [[['immediate_address_space'], true], [['readonly_and_readwrite_storage_textures'], false]]) {
+			Object.defineProperty(globalThis, 'navigator', { value: { gpu: { wgslLanguageFeatures: new Set(names) } }, configurable: true });
+			assert.equal(hasFeature(adapter, immediates), want);
+		}
+		Object.defineProperty(globalThis, 'navigator', { value: {}, configurable: true });
+		assert.equal(hasFeature(adapter, immediates), false);
+	} finally {
+		if (saved) Object.defineProperty(globalThis, 'navigator', saved);
+		else delete globalThis.navigator;
+	}
+});
 
 test('a webgpu.h feature is answered from the browser object by its name', () => {
 	assert.equal(hasFeature(adapter, timestampQuery), true);
@@ -23,6 +39,7 @@ test('a wgz feature is answered by its test, and false without one', () => {
 		wgzFeatures.delete(immediates);
 	}
 	assert.equal(hasFeature(adapter, immediates), false);
+	wgzFeatures.set(immediates, immediatesAvailable);
 });
 
 test('required features become browser names, wgz ones need none, and the first one lacking is missing', () => {
@@ -33,6 +50,6 @@ test('required features become browser names, wgz ones need none, and the first 
 	try {
 		assert.deepEqual(requiredFeatures(adapter, [immediates, timestampQuery]), { names: ['timestamp-query'], missing: null });
 	} finally {
-		wgzFeatures.delete(immediates);
+		wgzFeatures.set(immediates, immediatesAvailable);
 	}
 });

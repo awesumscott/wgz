@@ -125,6 +125,9 @@ pub const Config = struct {
 
 /// What the fake saw.
 pub const Seen = struct {
+    /// Root constants set at `b1, space8` (the immediates), and the last such call: graphics or compute, and its words.
+    immediate_sets: u32 = 0,
+    last_immediates: struct { compute: bool = false, offset: u32 = 0, words: [16]u32 = @splat(0), count: u32 = 0 } = .{},
     live_factories: i32 = 0,
     live_adapters: i32 = 0,
     live_devices: i32 = 0,
@@ -1484,7 +1487,7 @@ fn linearOf(f: dc.DXGI_FORMAT) dc.DXGI_FORMAT {
 // ---------------------------------------------------------------- root signatures
 
 /// A root parameter as the fake keeps it: a descriptor table of `count` descriptors of the view or the sampler heap, or constants.
-const Param = struct { table: bool = false, samplers: bool = false, count: u32 = 0, constants: u32 = 0 };
+const Param = struct { table: bool = false, samplers: bool = false, count: u32 = 0, constants: u32 = 0, register: u32 = 0 };
 
 /// A serialized root signature: the parameters it was made of. Its bytes are the object itself.
 const BlobObj = struct {
@@ -1541,7 +1544,7 @@ fn serializeRootSignature(desc: [*c]const dc.D3D12_VERSIONED_ROOT_SIGNATURE_DESC
         },
         dc.D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => {
             const k = p.unnamed_0.Constants;
-            out_p.* = .{ .constants = k.Num32BitValues };
+            out_p.* = .{ .constants = k.Num32BitValues, .register = k.ShaderRegister };
             regs[n] = .{ .class = dc.D3D12_DESCRIPTOR_RANGE_TYPE_CBV, .space = k.RegisterSpace, .register = k.ShaderRegister };
             n += 1;
             cost += k.Num32BitValues;
@@ -1887,11 +1890,22 @@ fn setPipelineState(this: [*c]dc.ID3D12GraphicsCommandList, pso: [*c]dc.ID3D12Pi
     l.pso = i;
 }
 
-/// Sets constants of a root parameter for dispatches: the system constants, all three words (the only ones the port sets).
+/// Sets root constants of the immediates (`b1`): `count` words from `offset`, inside the parameter's.
+fn setImmediateConstants(root: usize, compute: bool, index: dc.UINT, count: dc.UINT, data: ?*const anyopaque, offset: dc.UINT) void {
+    const p = roots[root].params[index];
+    if (gpu.bad(p.constants == 0 or count == 0 or offset + count > p.constants or data == null, @src())) return;
+    seen.immediate_sets += 1;
+    seen.last_immediates = .{ .compute = compute, .offset = offset, .count = count };
+    @memcpy(seen.last_immediates.words[0..count], @as([*]const u32, @ptrCast(@alignCast(data.?)))[0..count]);
+}
+
+/// Sets constants of a root parameter for dispatches: the system constants, all three words, or the immediates.
 fn setComputeConstants(this: [*c]dc.ID3D12GraphicsCommandList, index: dc.UINT, count: dc.UINT, data: ?*const anyopaque, offset: dc.UINT) callconv(.c) void {
     const l = recording(this) orelse return;
     const r = l.roots[0] orelse return gpu.violate(@src());
-    if (gpu.bad(index >= roots[r].count or roots[r].params[index].constants != 3 or count != 3 or offset != 0, @src())) return;
+    if (gpu.bad(index >= roots[r].count, @src())) return;
+    if (roots[r].params[index].register == 1) return setImmediateConstants(r, true, index, count, data, offset);
+    if (gpu.bad(roots[r].params[index].constants != 3 or count != 3 or offset != 0, @src())) return;
     l.constants = @as(*const [3]u32, @ptrCast(@alignCast(data.?))).*;
 }
 
@@ -1993,11 +2007,14 @@ fn setIndexBuffer(this: [*c]dc.ID3D12GraphicsCommandList, view: [*c]const dc.D3D
     l.index = .{ .res = at.res, .offset = at.offset, .size = v.SizeInBytes, .format = v.Format };
 }
 
-/// Sets the system constants for draws: the first two words of the root signature's three (the first vertex and instance).
+/// Sets constants for draws: the first two words of the root signature's three system constants (the first vertex and instance),
+/// or the immediates.
 fn setGraphicsConstants(this: [*c]dc.ID3D12GraphicsCommandList, index: dc.UINT, count: dc.UINT, data: ?*const anyopaque, offset: dc.UINT) callconv(.c) void {
     const l = recording(this) orelse return;
     const r = l.roots[1] orelse return gpu.violate(@src());
-    if (gpu.bad(index >= roots[r].count or roots[r].params[index].constants != 3 or count != 2 or offset != 0, @src())) return;
+    if (gpu.bad(index >= roots[r].count, @src())) return;
+    if (roots[r].params[index].register == 1) return setImmediateConstants(r, false, index, count, data, offset);
+    if (gpu.bad(roots[r].params[index].constants != 3 or count != 2 or offset != 0, @src())) return;
     l.draw_constants = @as(*const [2]u32, @ptrCast(@alignCast(data.?))).*;
 }
 

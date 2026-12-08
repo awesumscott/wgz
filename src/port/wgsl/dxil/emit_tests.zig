@@ -633,6 +633,25 @@ test "a vertex shader with a storage texture needs UAVs at every stage" {
     try std.testing.expectEqual(@as(u64, 0x4), f.features);
 }
 
+test "an immediate variable is a CBV at b1, space8, beside the system constants, read in rows" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const out = try emitAll(a,
+        \\requires immediate_address_space;
+        \\struct P { tint: vec4f, scale: f32 }
+        \\var<immediate> p: P;
+        \\@vertex fn vs(@builtin(vertex_index) v: u32) -> @builtin(position) vec4f { return vec4f(f32(v)) * p.scale; }
+        \\@fragment fn fs() -> @location(0) vec4f { return p.tint; }
+    );
+    const system: resources.Binding = .{ .class = .cbv, .kind = .cbuffer, .space = resources.system_space, .register = resources.system_register };
+    const immediates: resources.Binding = .{ .class = .cbv, .kind = .cbuffer, .space = resources.system_space, .register = resources.immediates_register };
+    try std.testing.expectEqualSlices(resources.Binding, &.{ system, immediates }, try bindings(a, out[0]));
+    try std.testing.expectEqualSlices(resources.Binding, &.{immediates}, try bindings(a, out[1]));
+    // Two rows of 16 bytes (`scale` is in the second), read as floats.
+    try expectLines(out[0].listing, &.{ "%cbuffer.p = type { [2 x <4 x i32>] }", "@dx.op.cbufferLoadLegacy.f32(i32 59, %dx.types.Handle %", "i32 1)", "= i32 32\n" });
+}
+
 test "vertex_index and instance_index add the draw constants, num_workgroups reads the dispatch's, from b0, space8" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -725,6 +744,7 @@ fn expectedBindings(a: Allocator, m: *const wgsl.ir.Module, ep: ?wgsl.ir.EntryPo
     };
     var out: std.ArrayList(resources.Binding) = .empty;
     if (system != .none) try out.append(a, .{ .class = .cbv, .kind = .cbuffer, .space = resources.system_space, .register = resources.system_register });
+    if (ep) |p| if (p.immediate != null) try out.append(a, .{ .class = .cbv, .kind = .cbuffer, .space = resources.system_space, .register = resources.immediates_register });
     for (used.items) |g| {
         const gl = m.globals[g];
         const b = gl.binding.?;

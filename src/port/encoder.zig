@@ -125,6 +125,8 @@ pub const Command = union(enum) {
     write_timestamp: PassQuery,
     set_compute_pipeline: *ComputePipeline,
     set_bind_group: struct { index: u32, group: *BindGroup },
+    /// Bytes of the pass's immediates from `offset` (the bytes are owned by the command stream).
+    set_immediates: struct { offset: u32, bytes: []const u8 },
     dispatch: struct { x: u32, y: u32, z: u32 },
     set_render_pipeline: *RenderPipeline,
     /// A vertex buffer range (the size is resolved).
@@ -630,6 +632,32 @@ pub const CommandEncoder = struct {
         return null;
     }
 
+    /// Records `size` bytes of `data` at `offset` of the open pass's immediates, the work of both pass encoders' `setImmediates`;
+    /// returns the 4-byte slots it sets (0 when it stopped the encoder). The feature and the range are checked in every build: the
+    /// bytes go into a fixed 64-byte block. A pass without the feature cannot have made a pipeline that reads immediates, so the
+    /// call stops there.
+    fn recordImmediates(self: *CommandEncoder, comptime op: []const u8, offset: u32, data: ?*const anyopaque, size: usize) u32 {
+        const dev = self.device;
+        if (!dev.features.contains(.immediates)) {
+            self.stop(.validation, .init(op ++ ": the device was not created with the feature immediates"));
+            return 0;
+        }
+        if (offset % 4 != 0 or size % 4 != 0 or size > layout_mod.max_immediate_size or offset > layout_mod.max_immediate_size - size) {
+            self.stop(.validation, .print(op ++ ": the range of {d} bytes at offset {d} is not 4-byte aligned inside the {d} bytes of immediates", .{ size, offset, layout_mod.max_immediate_size }));
+            return 0;
+        }
+        if (size == 0) return 0;
+        if (!self.reserve(0)) return 0;
+        const bytes = self.arena.allocator().dupe(u8, @as([*]const u8, @ptrCast(data.?))[0..size]) catch {
+            self.stop(.out_of_memory, .init("out of memory"));
+            return 0;
+        };
+        self.commands.appendAssumeCapacity(.{ .set_immediates = .{ .offset = offset, .bytes = bytes } });
+        const first = offset / 4;
+        const count: u5 = @intCast(size / 4);
+        return ((@as(u32, 1) << count) - 1) << @intCast(first);
+    }
+
     /// Records a timestamp written inside the open pass: the work of both pass encoders' `writeTimestamp`.
     fn writePassTimestamp(self: *CommandEncoder, comptime op: []const u8, set: *QuerySet, index: u32) void {
         if (self.passTimestampProblem(set, index)) |m| return self.stop(.validation, .print(op ++ ": {s}", .{m.text()}));
@@ -815,6 +843,8 @@ pub const RenderPassEncoder = struct {
     bound_texture_count: usize = 0,
     /// How many debug groups are open.
     debug_depth: u32 = 0,
+    /// The 4-byte slots of immediates `setImmediates` has set in this pass.
+    immediate_slots: u32 = 0,
 
     pub const kind: object.Kind = .render_pass_encoder;
 
@@ -954,6 +984,13 @@ pub const RenderPassEncoder = struct {
         enc.commands.appendAssumeCapacity(.{ .set_scissor = .{ .x = x, .y = y, .width = w, .height = h } });
     }
 
+    /// `wgpuRenderPassEncoderSetImmediates`: `size` bytes of `data` at `offset` of the pass's immediates, for the draws after it.
+    pub fn setImmediates(self: *RenderPassEncoder, offset: u32, data: ?*const anyopaque, size: usize) void {
+        const op = "wgpuRenderPassEncoderSetImmediates";
+        if (!self.live(op)) return;
+        self.immediate_slots |= self.encoder.recordImmediates(op, offset, data, size);
+    }
+
     /// `wgpuRenderPassEncoderSetStencilReference`.
     pub fn setStencilReference(self: *RenderPassEncoder, reference: u32) void {
         if (!self.live("wgpuRenderPassEncoderSetStencilReference")) return;
@@ -967,6 +1004,7 @@ pub const RenderPassEncoder = struct {
     fn drawProblem(self: *RenderPassEncoder, indexed: bool, count: u32, first: u32, first_instance: u32, instances: u32) ?events.Message {
         const p = self.pipeline orelse return .init("no pipeline is set");
         if (groupsProblem(p.layout.?, &self.groups, .render)) |m| return m;
+        if (errors.validation) if (immediatesProblem(p.immediate_slots, self.immediate_slots)) |m| return m;
         if (errors.validation) if (attachmentConflict(p.layout.?, &self.groups, self.colors, self.depth)) |m| return m;
         const something = count != 0 and instances != 0;
         if (something) {
@@ -1116,6 +1154,14 @@ pub fn groupsProblem(l: *const layout_mod.PipelineLayout, groups: *const [layout
     return bind_group_mod.scopeConflict(set[0..l.groups.len], mode);
 }
 
+/// Why a pipeline that reads the immediate slots `reads` cannot draw or dispatch in a pass that has set `set`, or null: every slot
+/// it reads must have been set (WebGPU's "Validate immediate data").
+pub fn immediatesProblem(reads: u32, set: u32) ?events.Message {
+    const missing = reads & ~set;
+    if (missing == 0) return null;
+    return .print("the pipeline reads the bytes of immediates from {d}, which setImmediates has not set in this pass", .{@ctz(missing) * 4});
+}
+
 /// Why the dispatch of `x` by `y` by `z` workgroups cannot be made with `pipeline` and the groups set so far, or null.
 pub fn dispatchProblem(pipeline: *const ComputePipeline, groups: *const [layout_mod.max_groups]?*BindGroup, limits: *const c.WGPULimits, x: u32, y: u32, z: u32) ?events.Message {
     if (groupsProblem(pipeline.layout.?, groups, .compute)) |m| return m;
@@ -1136,6 +1182,8 @@ pub const ComputePassEncoder = struct {
     /// What the pass has set so far (the encoder's references keep them alive).
     pipeline: ?*ComputePipeline = null,
     groups: [layout_mod.max_groups]?*BindGroup = @splat(null),
+    /// The 4-byte slots of immediates `setImmediates` has set in this pass.
+    immediate_slots: u32 = 0,
 
     pub const kind: object.Kind = .compute_pass_encoder;
 
@@ -1188,6 +1236,14 @@ pub const ComputePassEncoder = struct {
         self.groups[index] = group;
     }
 
+    /// `wgpuComputePassEncoderSetImmediates`: `size` bytes of `data` at `offset` of the pass's immediates, for the dispatches after
+    /// it.
+    pub fn setImmediates(self: *ComputePassEncoder, offset: u32, data: ?*const anyopaque, size: usize) void {
+        const op = "wgpuComputePassEncoderSetImmediates";
+        if (!self.live(op)) return;
+        self.immediate_slots |= self.encoder.recordImmediates(op, offset, data, size);
+    }
+
     /// `wgpuComputePassEncoderDispatchWorkgroups`. A dispatch of no workgroups is valid and records nothing.
     pub fn dispatch(self: *ComputePassEncoder, x: u32, y: u32, z: u32) void {
         const op = "wgpuComputePassEncoderDispatchWorkgroups";
@@ -1195,6 +1251,7 @@ pub const ComputePassEncoder = struct {
         const enc = self.encoder;
         const p = self.pipeline orelse return enc.stop(.validation, .init(op ++ ": no pipeline is set"));
         if (dispatchProblem(p, &self.groups, &enc.device.limits, x, y, z)) |m| return enc.stop(.validation, .print(op ++ ": {s}", .{m.text()}));
+        if (errors.validation) if (immediatesProblem(p.immediate_slots, self.immediate_slots)) |m| return enc.stop(.validation, .print(op ++ ": {s}", .{m.text()}));
         if (x == 0 or y == 0 or z == 0) return;
         if (!enc.reserve(0)) return;
         enc.commands.appendAssumeCapacity(.{ .dispatch = .{ .x = x, .y = y, .z = z } });

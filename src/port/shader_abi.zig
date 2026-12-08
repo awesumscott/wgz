@@ -271,8 +271,9 @@ pub const FeatureSet = std.EnumSet(Feature);
 /// not know, so it ignores the reflection.
 pub const s_type_reflection: c.WGPUSType = 0x7A47_0001;
 
-/// The version of this ABI that `WgzShaderReflection.version` carries; the port rejects any other. 3 added the requirements.
-pub const abi_version: u32 = 3;
+/// The version of this ABI that `WgzShaderReflection.version` carries; the port rejects any other. 3 added the requirements, 4
+/// the entry points' immediates.
+pub const abi_version: u32 = 4;
 
 const no_requirements = [0]c.WGPUFeatureName{};
 
@@ -300,6 +301,10 @@ pub const WgzEntryPoint = extern struct {
     outputs: [*]const WgzIo,
     pair_count: u32,
     pairs: [*]const WgzSamplePair,
+    /// The size in bytes of the `immediate` variable the entry point uses, rounded up to 4; 0 without one.
+    immediate_size: u32 = 0,
+    /// Bit `i` set: 4-byte slot `i` of that variable holds data (WGSL's `AccessibleSlots`), which a draw or dispatch needs set.
+    immediate_slots: u32 = 0,
 };
 
 /// A texture and a sampler the entry point passes to one sampling builtin (through calls and parameters), each named by its group

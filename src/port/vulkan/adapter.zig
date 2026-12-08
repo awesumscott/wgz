@@ -8,6 +8,7 @@ const c = @import("c");
 const vk = @import("../vk.zig");
 const adapter_mod = @import("../adapter.zig");
 const format = @import("../format.zig");
+const layout = @import("../layout.zig");
 const shader = @import("../shader.zig");
 const abi = @import("shader_abi");
 const vk_format = @import("format.zig");
@@ -261,8 +262,9 @@ pub fn deviceType(t: vc.VkPhysicalDeviceType) adapter_mod.DeviceType {
 /// Android, whose tile-based GPUs run a pass's draws per tile, so a timestamp between two draws measures nothing),
 /// `depth32float_stencil8` (c3), and from c4 `float32_filterable`, `float32_blendable` and `bgra8_unorm_storage` (each from the Vulkan
 /// format capabilities of the formats it names, `formatsFor`); from N4 `rg11b10ufloat_renderable`, `texture_formats_tier1` and
-/// `texture_formats_tier2` (the format table's tiers, `format.tier1Supported`). The features the front end lacks are not
-/// reported; wgz's own features join as their slices land (native-features.md, "Slices").
+/// `texture_formats_tier2` (the format table's tiers, `format.tier1Supported`); from N5 `immediates`, where push constants hold 64
+/// bytes (`maxPushConstantsSize`, which Vulkan guarantees at 128). The features the front end lacks are not reported; wgz's own
+/// features join as their slices land (native-features.md, "Slices").
 pub fn featuresFor(d: *const Description) FeatureSet {
     var set: FeatureSet = .empty;
     if (d.limits.timestampComputeAndGraphics != 0 and d.timestamp_valid_bits != 0 and d.limits.timestampPeriod > 0) {
@@ -279,6 +281,7 @@ pub fn featuresFor(d: *const Description) FeatureSet {
         set.insert(.texture_formats_tier1);
         if (format.tier2Supported(&formats)) set.insert(.texture_formats_tier2);
     }
+    if (d.limits.maxPushConstantsSize >= layout.max_immediate_size) set.insert(.immediates);
     return set;
 }
 
@@ -650,6 +653,7 @@ pub fn typicalLimits() vc.VkPhysicalDeviceLimits {
         .maxComputeWorkGroupInvocations = 1024,
         .maxComputeWorkGroupSize = .{ 1024, 1024, 1024 },
         .maxComputeWorkGroupCount = .{ 65535, 65535, 65535 },
+        .maxPushConstantsSize = 256,
         .timestampPeriod = 1.0,
         .nonCoherentAtomSize = 64,
     };

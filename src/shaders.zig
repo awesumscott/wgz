@@ -13,6 +13,24 @@ const prelude =
     \\}
 ;
 
+/// A quad over `rect` (x0, y0, x1, y1 in clip space) in `color`, the two read from `q`, which the variant declares: the body of
+/// the immediates tile's two shaders.
+const acid_quads_body =
+    \\struct Quad { rect: vec4f, color: vec4f }
+    \\@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    \\  let x = select(q.rect.x, q.rect.z, i == 1u || i == 2u || i == 4u);
+    \\  let y = select(q.rect.y, q.rect.w, i == 2u || i == 4u || i == 5u);
+    \\  return vec4f(x, y, 0.0, 1.0);
+    \\}
+    \\@fragment fn fs() -> @location(0) vec4f { return q.color; }
+;
+
+/// The immediates tile: each draw's quad and colour from immediates (`immediates`).
+pub const acid_quads_immediate = "requires immediate_address_space;\nvar<immediate> q: Quad;\n" ++ acid_quads_body;
+
+/// The same from a uniform buffer bound per draw, which every device can do.
+pub const acid_quads_uniform = "@group(0) @binding(0) var<uniform> q: Quad;\n" ++ acid_quads_body;
+
 /// Doubles every word of a storage buffer.
 pub const acid_compute =
     \\@group(0) @binding(0) var<storage, read_write> data: array<u32>;
@@ -275,6 +293,18 @@ pub const storage_rgba8unorm_rw =
     \\    textureStore(t, p, textureLoad(t, p) + vec4f(f32(id.x), f32(id.y), 1.0, 1.0) / 255.0);
     \\}
 ;
+
+/// Writes its immediates, a vec3 and the scalar packed after it, to words 0 to 3 of a storage buffer.
+pub const immediates_compute =
+    \\requires immediate_address_space;
+    \\struct P { v: vec3u, n: u32 }
+    \\var<immediate> p: P;
+    \\@group(0) @binding(0) var<storage, read_write> out: array<u32>;
+    \\@compute @workgroup_size(1) fn main() { out[0] = p.v.x; out[1] = p.v.y; out[2] = p.v.z; out[3] = p.n; }
+;
+
+/// Writes an `r16unorm` storage texture, which a module may name only when it requires `texture_formats_tier1`.
+pub const storage_r16unorm = "requires texture_formats_tier1;\n" ++ storageWrite("r16unorm", "vec4f(f32((id.x + id.y * 8u) * 1000u) / 65535.0, 0.0, 0.0, 0.0)");
 
 /// Two instanced triangles at depths 0.3 (red) and 0.7 (blue), for the MSAA test.
 pub const msaa =

@@ -58,6 +58,16 @@ export const WGZ_FEATURE_BASE = 0x7A471000;
  */
 export const wgzFeatures = new Map();
 
+/** wgz's `immediates` (`var<immediate>`, `setImmediates`): the browser's WGSL language feature `immediate_address_space`. */
+export const immediates = WGZ_FEATURE_BASE;
+
+/** Whether the browser has the WGSL language feature `immediate_address_space`, and with it `setImmediates`. */
+export function immediatesAvailable() {
+	return globalThis.navigator?.gpu?.wgslLanguageFeatures?.has('immediate_address_space') ?? false;
+}
+
+wgzFeatures.set(immediates, immediatesAvailable);
+
 /** Whether `target` (a GPUAdapter or GPUDevice) has the feature `f`: a webgpu.h `WGPUFeatureName` or one of wgz's own. */
 export function hasFeature(target, f) {
 	if (f >= WGZ_FEATURE_BASE) {
@@ -551,7 +561,10 @@ function makeImports(h) {
 			const lp = h.u32(p + L.bindGroupLayouts);
 			const layouts = [];
 			for (let i = 0; i < n; i++) layouts.push(T(h.u32(lp + 4 * i)));
-			return h.add(T(dev).createPipelineLayout({ label: h.str(p + L.label), bindGroupLayouts: layouts }));
+			const desc = { label: h.str(p + L.label), bindGroupLayouts: layouts };
+			const immediateSize = h.u32(p + L.immediateSize);
+			if (immediateSize) desc.immediateSize = immediateSize;
+			return h.add(T(dev).createPipelineLayout(desc));
 		},
 		wgpuDeviceCreateRenderPipeline(dev, p) {
 			const L = h.L.RenderPipelineDescriptor;
@@ -811,6 +824,10 @@ function makeImports(h) {
 		wgpuRenderPassEncoderSetIndexBuffer(p, buf, format, offset, size) {
 			T(p).setIndexBuffer(T(buf), en('IndexFormat', format), Number(offset), h.size64Param(size));
 		},
+		wgpuRenderPassEncoderSetImmediates(p, offset, data, size) {
+			data >>>= 0; size >>>= 0;
+			T(p).setImmediates(offset, new Uint8Array(h.memory.buffer, data, size));
+		},
 		wgpuRenderPassEncoderSetStencilReference(p, ref) { T(p).setStencilReference(ref); },
 		wgpuRenderPassEncoderSetViewport(p, x, y, w, hh, minD, maxD) { T(p).setViewport(x, y, w, hh, minD, maxD); },
 		wgpuRenderPassEncoderSetScissorRect(p, x, y, w, hh) { T(p).setScissorRect(x, y, w, hh); },
@@ -821,6 +838,10 @@ function makeImports(h) {
 		wgpuComputePassEncoderSetPipeline(p, pl) { T(p).setPipeline(T(pl)); },
 		wgpuComputePassEncoderSetBindGroup(p, index, group, nDyn, dynPtr) {
 			T(p).setBindGroup(index, T(group), h.dynOffsets(nDyn, dynPtr));
+		},
+		wgpuComputePassEncoderSetImmediates(p, offset, data, size) {
+			data >>>= 0; size >>>= 0;
+			T(p).setImmediates(offset, new Uint8Array(h.memory.buffer, data, size));
 		},
 		wgpuComputePassEncoderDispatchWorkgroups(p, x, y, z) { T(p).dispatchWorkgroups(x, y, z); },
 

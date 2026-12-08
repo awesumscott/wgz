@@ -17,7 +17,7 @@ pub const system_space = 8;
 /// `num_workgroups` (x, y, z), which D3D has no system value for.
 pub const system_register = 0;
 
-/// The register of the immediates (16 root constants) in `system_space`; nothing emits it yet.
+/// The register of the immediates (16 root constants) in `system_space`: the CBV a shader reads its `immediate` variable from.
 pub const immediates_register = 1;
 
 /// DXIL's resource classes (`DXIL::ResourceClass`), in `dx.resources`'s order: SRVs, UAVs, CBVs, samplers. `PSV0` and the

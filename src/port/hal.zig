@@ -887,10 +887,11 @@ pub const Device = union(Backend) {
         }
     }
 
-    /// The pipeline layout of `groups` (valid), in group order.
-    pub fn createPipelineLayout(self: *Device, groups: []const *layout.BindGroupLayout) (Error || error{OutOfMemory})!PipelineLayout {
+    /// The pipeline layout of `groups` (valid), in group order, with `immediate_size` bytes of immediates (0 for none; at most
+    /// `layout.max_immediate_size`, a multiple of 4) for every stage.
+    pub fn createPipelineLayout(self: *Device, groups: []const *layout.BindGroupLayout, immediate_size: u32) (Error || error{OutOfMemory})!PipelineLayout {
         return switch (self.*) {
-            inline else => |*b, tag| @unionInit(PipelineLayout, @tagName(tag), try b.createPipelineLayout(groups)),
+            inline else => |*b, tag| @unionInit(PipelineLayout, @tagName(tag), try b.createPipelineLayout(groups, immediate_size)),
         };
     }
 
@@ -1103,6 +1104,14 @@ pub const Device = union(Backend) {
     pub fn setStencilReference(self: *Device, cmd: Commands, reference: u32) void {
         switch (self.*) {
             inline else => |*b, tag| if (comptime makes(TextureView, tag)) b.setStencilReference(@field(cmd, @tagName(tag)), reference),
+        }
+    }
+
+    /// Sets the first `bytes.len` bytes of the immediates of `l` (a layout with that many at least), for dispatches (`compute`) or
+    /// draws, after the pipeline is bound.
+    pub fn setImmediates(self: *Device, cmd: Commands, compute: bool, l: *const PipelineLayout, bytes: []const u8) void {
+        switch (l.*) {
+            inline else => |_, tag| self.of(tag).setImmediates(@field(cmd, @tagName(tag)), compute, l, bytes),
         }
     }
 

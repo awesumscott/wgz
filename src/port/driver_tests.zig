@@ -631,7 +631,10 @@ test "requestDevice grants a wgz feature the adapter reports, and the device ans
 }
 
 test "requestDevice rejects a feature the adapter lacks, with a message" {
-    fake.reset(.{ .devices = &.{fakeDevice("gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)} });
+    // A device whose push constants hold less than 64 bytes has no immediates.
+    var dev = fakeDevice("gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
+    dev.desc.limits.maxPushConstantsSize = 60;
+    fake.reset(.{ .devices = &.{dev} });
     const inst = try newInstance();
     defer inst.releasePublic();
     var ar: AdapterResult = .{};

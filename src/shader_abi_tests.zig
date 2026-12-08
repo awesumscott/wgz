@@ -20,10 +20,10 @@ test "the extern structs have the layout the port reads (64-bit)" {
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(abi.WgzShaderReflection, "entry_points"));
     try std.testing.expectEqual(@as(usize, 32), @offsetOf(abi.WgzShaderReflection, "requires_count"));
     try std.testing.expectEqual(@as(usize, 40), @offsetOf(abi.WgzShaderReflection, "requires"));
-    try std.testing.expectEqual(@as(u32, 3), abi.abi_version);
+    try std.testing.expectEqual(@as(u32, 4), abi.abi_version);
 
-    // name {ptr, len} 0..16, stage u64 16, workgroup_size 24..36, then five counts and pointers.
-    try std.testing.expectEqual(@as(usize, 96), @sizeOf(abi.WgzEntryPoint));
+    // name {ptr, len} 0..16, stage u64 16, workgroup_size 24..36, then five counts and pointers, then the immediates' size and slots.
+    try std.testing.expectEqual(@as(usize, 104), @sizeOf(abi.WgzEntryPoint));
     try std.testing.expectEqual(@as(usize, 16), @offsetOf(abi.WgzEntryPoint, "stage"));
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(abi.WgzEntryPoint, "workgroup_size"));
     try std.testing.expectEqual(@as(usize, 36), @offsetOf(abi.WgzEntryPoint, "resource_count"));
@@ -34,6 +34,8 @@ test "the extern structs have the layout the port reads (64-bit)" {
     try std.testing.expectEqual(@as(usize, 72), @offsetOf(abi.WgzEntryPoint, "outputs"));
     try std.testing.expectEqual(@as(usize, 80), @offsetOf(abi.WgzEntryPoint, "pair_count"));
     try std.testing.expectEqual(@as(usize, 88), @offsetOf(abi.WgzEntryPoint, "pairs"));
+    try std.testing.expectEqual(@as(usize, 96), @offsetOf(abi.WgzEntryPoint, "immediate_size"));
+    try std.testing.expectEqual(@as(usize, 100), @offsetOf(abi.WgzEntryPoint, "immediate_slots"));
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(abi.WgzSamplePair));
 
     // group 0, binding 4, kind 8, min_binding_size u64 16, then six u32 fields.
@@ -276,6 +278,12 @@ test "in a build with SPIR-V the generated module of every wgz shader holds its 
     var seen: usize = 0;
     inline for (comptime shaderNames()) |name| {
         const code: abi.ShaderCode = @field(wgz_shaders, name);
+        // A shader whose requirements this build cannot have (immediates on wgpu-native) holds nothing.
+        if (comptime !code.available) {
+            try std.testing.expectEqual(@as(usize, 0), code.spirv.len);
+            seen += 1;
+            continue;
+        }
         try std.testing.expectEqual(@as(u32, 0x07230203), code.spirv[0]);
         try std.testing.expectEqual(@as(u32, 0x00010300), code.spirv[1]);
         try expectAbiMatches(try reflectionOf(arena.allocator(), name), code.reflection);
@@ -298,6 +306,8 @@ test "a wgz test build with SPIR-V carries each wgz shader's Vulkan 1.1 words wh
     var carried: usize = 0;
     inline for (comptime shaderNames()) |name| {
         const code: abi.ShaderCode = @field(wgz_shaders, name);
+        // A shader whose requirements this build cannot have (immediates on wgpu-native) holds no words at all.
+        if (comptime !code.available) continue;
         const text = for (texts.all) |t| {
             if (std.mem.eql(u8, t.name, name)) break t.text;
         } else unreachable;

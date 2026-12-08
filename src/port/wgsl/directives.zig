@@ -43,6 +43,7 @@ pub const Need = enum {
     shader_int64,
     shader_int64_atomics,
     immediates,
+    texture_formats_tier1,
 };
 
 /// The extensions a module enables.
@@ -65,9 +66,15 @@ pub fn extensionNeed(e: Extension) Need {
     };
 }
 
-/// The device feature `f` needs, if any: only `immediate_address_space` has one; the others need nothing of the device.
+/// The device feature `f` needs, if any: `immediate_address_space` needs `immediates`, and `texture_formats_tier1` (which lets
+/// storage textures name the 16-bit normalised formats) the device feature of that name, without which no such texture exists.
+/// The others need nothing of the device.
 pub fn languageNeed(f: LanguageFeature) ?Need {
-    return if (f == .immediate_address_space) .immediates else null;
+    return switch (f) {
+        .immediate_address_space => .immediates,
+        .texture_formats_tier1 => .texture_formats_tier1,
+        else => null,
+    };
 }
 
 /// What a module's directives say.
@@ -134,13 +141,15 @@ test "enable turns extensions on and each needs its device feature" {
     try std.testing.expect(d.requires.contains(.shader_f16) and d.requires.contains(.subgroups) and d.requires.contains(.binding_arrays));
 }
 
-test "requires names language features; only immediate_address_space needs a device feature" {
+test "requires names language features; only immediate_address_space and texture_formats_tier1 need a device feature" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const none = try readText(arena.allocator(), "requires readonly_and_readwrite_storage_textures, pointer_composite_access;");
     try std.testing.expect(none.diagnostic == null and none.requires.count() == 0 and none.enabled.count() == 0);
     const imm = try readText(arena.allocator(), "requires immediate_address_space;");
     try std.testing.expect(imm.requires.contains(.immediates));
+    const tier1 = try readText(arena.allocator(), "requires texture_formats_tier1;");
+    try std.testing.expect(tier1.requires.contains(.texture_formats_tier1) and tier1.requires.count() == 1);
     const bad = try readText(arena.allocator(), "requires subgroup_id, foo;");
     try std.testing.expectEqualStrings("feature 'foo' is not supported", bad.diagnostic.?.message);
 }

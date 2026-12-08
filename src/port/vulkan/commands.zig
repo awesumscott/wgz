@@ -19,6 +19,7 @@ const vk_texture = @import("texture.zig");
 const vk_buffer = @import("buffer.zig");
 const vk_pipeline = @import("pipeline.zig");
 const vk_render_pass = @import("render_pass.zig");
+const vk_layout = @import("layout.zig");
 
 const vc = vk.c;
 const Device = vk_device.Device;
@@ -318,6 +319,11 @@ pub fn bindRenderPipeline(dev: *Device, cmd: Commands, p: *const hal.RenderPipel
 pub fn bindGroup(dev: *Device, cmd: Commands, compute: bool, layout: *const hal.PipelineLayout, index: u32, group: *const hal.BindGroup) void {
     const point: vc.VkPipelineBindPoint = if (compute) vc.VK_PIPELINE_BIND_POINT_COMPUTE else vc.VK_PIPELINE_BIND_POINT_GRAPHICS;
     dev.fns.vkCmdBindDescriptorSets.?(cmd, point, layout.vulkan.handle, index, 1, &group.vulkan.set, 0, null);
+}
+
+/// Sets the first `bytes.len` bytes of the immediates of `layout`: its push constants, for every stage of its range.
+pub fn setImmediates(dev: *Device, cmd: Commands, _: bool, layout: *const hal.PipelineLayout, bytes: []const u8) void {
+    dev.fns.vkCmdPushConstants.?(cmd, layout.vulkan.handle, vk_layout.immediate_stages, 0, @intCast(bytes.len), bytes.ptr);
 }
 
 /// Binds `buf` at `offset` as vertex buffer `slot`.
