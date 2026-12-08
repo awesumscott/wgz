@@ -120,6 +120,7 @@ const Class = union(enum) {
     mat_alias: struct { cols: u8, rows: u8, elem: TypeId },
     array,
     binding_array,
+    atomic,
     sampler,
     texture_2d,
     texture_storage_2d,
@@ -134,6 +135,7 @@ fn classify(name: []const u8) Class {
     if (eq(u8, name, "f16")) return .{ .scalar = .f16 };
     if (eq(u8, name, "array")) return .array;
     if (eq(u8, name, "binding_array")) return .binding_array;
+    if (eq(u8, name, "atomic")) return .atomic;
     if (eq(u8, name, "sampler")) return .sampler;
     if (eq(u8, name, "texture_2d")) return .texture_2d;
     if (eq(u8, name, "texture_storage_2d")) return .texture_storage_2d;
@@ -389,6 +391,13 @@ pub const Checker = struct {
                 if (c.pool.get(elem) != .texture_sampled and elem != .sampler) return c.failAt(node, "binding_array element type must be a sampled texture type", .{});
                 const count = try c.arrayCount(args[1]);
                 return .{ .form = .{ .other = try c.pool.bindingArray(elem, count) }, .base_name = name };
+            },
+            .atomic => {
+                if (args.len == 0) return .{ .form = .missing, .base_name = name };
+                if (args.len != 1) return c.failAt(node, "'atomic' requires 1 template arguments", .{});
+                const elem = try c.typeExpr(args[0]);
+                if (elem != .i32 and elem != .u32) return c.failAt(args[0], "'atomic' only supports 'i32', 'u32' or 'vec2u' types", .{});
+                return .{ .form = .{ .other = try c.pool.atomic(elem) }, .base_name = name };
             },
             .texture_2d => {
                 if (args.len == 0) return .{ .form = .missing, .base_name = name };
@@ -1029,7 +1038,7 @@ pub const Checker = struct {
         const declared: ?TypeId = if (v.type != ast.none) try c.typeExpr(v.type) else null;
         const result = try c.initialize(node, word, declared, v.init);
         if (std.mem.eql(u8, word, "let")) {
-            if (c.pool.get(result.ty) == .binding_array) return c.failToken(v.name_token, "{s} cannot be used as the type of a 'let'", .{try c.typeName(result.ty)});
+            if (c.pool.get(result.ty) == .binding_array or c.pool.holdsAtomic(result.ty)) return c.failToken(v.name_token, "{s} cannot be used as the type of a 'let'", .{try c.typeName(result.ty)});
             if (c.runtimeSized(result.ty)) {
                 const name_span = c.tree.tokens[v.name_token].span();
                 const note: diag.Note = .{ .span = name_span, .message = try std.fmt.allocPrint(c.gpa, "while instantiating 'let {s}'", .{c.tree.tokenText(v.name_token)}) };
@@ -1143,6 +1152,7 @@ pub const Checker = struct {
             const note: diag.Note = .{ .span = c.tree.tokens[name_token].span(), .message = try std.fmt.allocPrint(c.gpa, "while instantiating parameter {s}", .{c.tree.tokenText(name_token)}) };
             if (c.runtimeSized(ty)) return c.badInstantiation(ty, .param, c.nodeSpan(pd.lhs), note);
             if (c.pool.get(ty) == .binding_array) return c.unsupported(pd.lhs, "binding_array parameter");
+            if (c.pool.holdsAtomic(ty)) return c.failAt(pd.lhs, "type of function parameter must be constructible", .{});
             try c.limitArrayCount(ty, c.nodeSpan(pd.lhs), note, false);
         }
         try c.attributes(f.ret_attrs_start, f.ret_attrs_end);
@@ -1198,8 +1208,8 @@ pub const Checker = struct {
         return switch (c.pool.get(ty)) {
             .array => |a| if (a.count == null) .runtime_array else null,
             .@"struct" => if (c.runtimeSized(ty)) .{ .in_struct = ty } else null,
-            .ptr, .sampler, .texture_sampled, .texture_storage, .binding_array => .handle,
-            else => null,
+            .ptr, .sampler, .texture_sampled, .texture_storage, .binding_array, .atomic => .handle,
+            else => if (c.pool.holdsAtomic(ty)) .handle else null,
         };
     }
 
@@ -1509,6 +1519,7 @@ pub const Checker = struct {
         const rhs = try c.load(d.rhs, try c.expr(d.rhs));
         if (!c.pool.isRef(lhs.ty)) return c.notAssignable(d.lhs, lhs.ty, "assign to");
         const r = c.pool.get(lhs.ty).ref;
+        if (c.pool.get(r.store) == .atomic) return c.failToken(op_token, "cannot assign '{s}' to '{s}'", .{ try c.typeName(rhs.ty), try c.typeName(r.store) });
         if (c.instantiation(r.store) != null) return c.failToken(op_token, "storage type of assignment must be constructible", .{});
         if (r.access == .read) return c.failToken(op_token, "cannot store into a read-only type '{s}'", .{try c.typeName(lhs.ty)});
         var assigned = rhs.ty;

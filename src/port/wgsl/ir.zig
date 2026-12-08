@@ -290,6 +290,44 @@ pub const SubgroupOp = enum {
     }
 };
 
+/// An atomic operation on an `atomic<T>` (`T` an `i32` or `u32`) in `workgroup` or `storage` memory.
+pub const AtomicOp = enum {
+    /// No operand besides the pointer; the value.
+    load,
+    /// One operand, the value to store. No result.
+    store,
+    /// One operand; the value the memory held before.
+    add,
+    sub,
+    max,
+    min,
+    bit_and,
+    bit_or,
+    bit_xor,
+    exchange,
+    /// Two operands, the value to compare with and the value to store when it equals the memory's; the value the memory held
+    /// before (lowering compares it with the first operand for whether the exchange happened).
+    compare_exchange,
+
+    /// The IR operation for a WGSL atomic function.
+    pub fn fromWgsl(f: builtins.Fn) AtomicOp {
+        return switch (f) {
+            .atomicLoad => .load,
+            .atomicStore => .store,
+            .atomicAdd => .add,
+            .atomicSub => .sub,
+            .atomicMax => .max,
+            .atomicMin => .min,
+            .atomicAnd => .bit_and,
+            .atomicOr => .bit_or,
+            .atomicXor => .bit_xor,
+            .atomicExchange => .exchange,
+            .atomicCompareExchangeWeak => .compare_exchange,
+            else => unreachable, // not an atomic function
+        };
+    }
+};
+
 /// How a `sample` picks the mip level.
 pub const Level = union(enum) {
     /// Implicit (fragment shaders): derivatives of the coordinates.
@@ -407,11 +445,15 @@ pub const Op = union(enum) {
     /// A subgroup or quad operation. All operands are earlier instructions; `Inst.type` is the result's. Only compute and fragment
     /// entry points reach one (verified), in control flow the front end proved subgroup-uniform.
     subgroup: struct { op: SubgroupOp, args: []const InstId },
+    /// An atomic operation on the `atomic<T>` that `ptr` points at (`ptr<workgroup|storage, atomic<T>, read_write>`); `args` are the
+    /// operands `AtomicOp` names, all of type `T`, and `Inst.type` is `T`, null exactly for `store`.
+    atomic: struct { op: AtomicOp, ptr: InstId, args: []const InstId },
 
     /// Whether the instruction produces no value.
     pub fn isStatement(op: Op) bool {
         return switch (op) {
             .store, .store_texel, .if_, .loop, .break_, .continue_, .return_, .discard, .barrier => true,
+            .atomic => |a| a.op == .store,
             else => false,
         };
     }

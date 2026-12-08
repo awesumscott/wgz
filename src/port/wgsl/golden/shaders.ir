@@ -2781,6 +2781,164 @@ entry compute "main" fn#0 workgroup_size(64, 1, 1)
   in param 1 builtin(subgroup_invocation_id) : u32
   in param 2 builtin(subgroup_size) : u32
   resources @0
+=== shader atomics_storage ===
+struct R size 44 align 4 { add: atomic<u32> @0, sub: atomic<u32> @4, umax: atomic<u32> @8, umin: atomic<u32> @12, or_: atomic<u32> @16, xor: atomic<u32> @20, and_: atomic<u32> @24, smax: atomic<i32> @28, smin: atomic<i32> @32, xchg: atomic<u32> @36, stored: atomic<u32> @40, }
+global @0 "r" storage read_write group(0) binding(0) : R
+fn#0 "main"(i: u32, g: vec3<u32>) {
+  %0 = param 0 : u32
+  %1 = param 1 : vec3<u32>
+  %2 = access_const %1 [0] : u32
+  %3 = const 64u : u32
+  %4 = mul %2 %3 : u32
+  %5 = add %4 %0 : u32
+  %6 = global_ptr @0 "r" : ptr<storage, R, read_write>
+  %7 = access_const %6 [0] : ptr<storage, atomic<u32>, read_write>
+  %8 = const 1u : u32
+  %9 = atomic_add %7 %8 : u32
+  %10 = global_ptr @0 "r" : ptr<storage, R, read_write>
+  %11 = access_const %10 [1] : ptr<storage, atomic<u32>, read_write>
+  %12 = const 1u : u32
+  %13 = atomic_sub %11 %12 : u32
+  %14 = global_ptr @0 "r" : ptr<storage, R, read_write>
+  %15 = access_const %14 [2] : ptr<storage, atomic<u32>, read_write>
+  %16 = atomic_max %15 %5 : u32
+  %17 = global_ptr @0 "r" : ptr<storage, R, read_write>
+  %18 = access_const %17 [3] : ptr<storage, atomic<u32>, read_write>
+  %19 = const 5u : u32
+  %20 = add %5 %19 : u32
+  %21 = atomic_min %18 %20 : u32
+  %22 = global_ptr @0 "r" : ptr<storage, R, read_write>
+  %23 = access_const %22 [4] : ptr<storage, atomic<u32>, read_write>
+  %24 = const 1u : u32
+  %25 = const 32u : u32
+  %26 = rem %5 %25 : u32
+  %27 = const 31u : u32
+  %28 = bit_and %26 %27 : u32
+  %29 = shl %24 %28 : u32
+  %30 = atomic_bit_or %23 %29 : u32
+  %31 = global_ptr @0 "r" : ptr<storage, R, read_write>
+  %32 = access_const %31 [5] : ptr<storage, atomic<u32>, read_write>
+  %33 = atomic_bit_xor %32 %5 : u32
+  %34 = global_ptr @0 "r" : ptr<storage, R, read_write>
+  %35 = access_const %34 [6] : ptr<storage, atomic<u32>, read_write>
+  %36 = const 1u : u32
+  %37 = const 32u : u32
+  %38 = rem %5 %37 : u32
+  %39 = const 31u : u32
+  %40 = bit_and %38 %39 : u32
+  %41 = shl %36 %40 : u32
+  %42 = complement %41 : u32
+  %43 = atomic_bit_and %35 %42 : u32
+  %44 = global_ptr @0 "r" : ptr<storage, R, read_write>
+  %45 = access_const %44 [7] : ptr<storage, atomic<i32>, read_write>
+  %46 = convert %5 : i32
+  %47 = const 64i : i32
+  %48 = sub %46 %47 : i32
+  %49 = atomic_max %45 %48 : i32
+  %50 = global_ptr @0 "r" : ptr<storage, R, read_write>
+  %51 = access_const %50 [8] : ptr<storage, atomic<i32>, read_write>
+  %52 = convert %5 : i32
+  %53 = const 64i : i32
+  %54 = sub %52 %53 : i32
+  %55 = atomic_min %51 %54 : i32
+  %56 = global_ptr @0 "r" : ptr<storage, R, read_write>
+  %57 = access_const %56 [9] : ptr<storage, atomic<u32>, read_write>
+  %58 = atomic_exchange %57 %5 : u32
+  %59 = const 2u : u32
+  %60 = eq %0 %59 : bool
+  if %60 {
+    %62 = global_ptr @0 "r" : ptr<storage, R, read_write>
+    %63 = access_const %62 [10] : ptr<storage, atomic<u32>, read_write>
+    %64 = const 7u : u32
+    atomic_store %63 %64
+  } else {
+  }
+  return
+}
+entry compute "main" fn#0 workgroup_size(64, 1, 1)
+  in param 0 builtin(local_invocation_index) : u32
+  in param 1 builtin(workgroup_id) : vec3<u32>
+  resources @0
+=== shader atomics_compare_exchange ===
+struct R size 8 align 4 { slot: atomic<u32> @0, winners: atomic<u32> @4, }
+struct __atomic_compare_exchange_result_u32 size 0 align 0 { old_value: u32 @0, exchanged: bool @0, }
+global @0 "r" storage read_write group(0) binding(0) : R
+fn#0 "main"(i: u32, g: vec3<u32>) {
+  %0 = param 0 : u32
+  %1 = param 1 : vec3<u32>
+  %2 = global_ptr @0 "r" : ptr<storage, R, read_write>
+  %3 = access_const %2 [0] : ptr<storage, atomic<u32>, read_write>
+  %4 = const 0u : u32
+  %5 = access_const %1 [0] : u32
+  %6 = const 64u : u32
+  %7 = mul %5 %6 : u32
+  %8 = add %7 %0 : u32
+  %9 = const 1u : u32
+  %10 = add %8 %9 : u32
+  %11 = atomic_compare_exchange %3 %4 %10 : u32
+  %12 = eq %11 %4 : bool
+  %13 = compose %11 %12 : __atomic_compare_exchange_result_u32
+  %14 = access_const %13 [1] : bool
+  if %14 {
+    %16 = global_ptr @0 "r" : ptr<storage, R, read_write>
+    %17 = access_const %16 [1] : ptr<storage, atomic<u32>, read_write>
+    %18 = const 1u : u32
+    %19 = atomic_add %17 %18 : u32
+  } else {
+  }
+  return
+}
+entry compute "main" fn#0 workgroup_size(64, 1, 1)
+  in param 0 builtin(local_invocation_index) : u32
+  in param 1 builtin(workgroup_id) : vec3<u32>
+  resources @0
+=== shader atomics_workgroup ===
+global @0 "total" storage read_write group(0) binding(0) : atomic<u32>
+global @1 "w" workgroup read_write : atomic<u32>
+fn#0 "main"(i: u32) {
+  %0 = param 0 : u32
+  %1 = global_ptr @1 "w" : ptr<workgroup, atomic<u32>, read_write>
+  %2 = const 2u : u32
+  %3 = atomic_add %1 %2 : u32
+  workgroup_barrier
+  %5 = const 0u : u32
+  %6 = eq %0 %5 : bool
+  if %6 {
+    %8 = global_ptr @0 "total" : ptr<storage, atomic<u32>, read_write>
+    %9 = global_ptr @1 "w" : ptr<workgroup, atomic<u32>, read_write>
+    %10 = atomic_load %9 : u32
+    %11 = atomic_add %8 %10 : u32
+  } else {
+  }
+  return
+}
+entry compute "main" fn#0 workgroup_size(64, 1, 1)
+  in param 0 builtin(local_invocation_index) : u32
+  resources @0
+=== shader atomics_uniform_load ===
+global @0 "total" storage read_write group(0) binding(0) : atomic<u32>
+global @1 "w" workgroup read_write : atomic<u32>
+fn#0 "main"(i: u32) {
+  %0 = param 0 : u32
+  %1 = global_ptr @1 "w" : ptr<workgroup, atomic<u32>, read_write>
+  %2 = const 3u : u32
+  %3 = atomic_add %1 %2 : u32
+  %4 = global_ptr @1 "w" : ptr<workgroup, atomic<u32>, read_write>
+  workgroup_barrier
+  %6 = atomic_load %4 : u32
+  workgroup_barrier
+  %8 = const 1u : u32
+  %9 = eq %0 %8 : bool
+  if %9 {
+    %11 = global_ptr @0 "total" : ptr<storage, atomic<u32>, read_write>
+    %12 = atomic_add %11 %6 : u32
+  } else {
+  }
+  return
+}
+entry compute "main" fn#0 workgroup_size(64, 1, 1)
+  in param 0 builtin(local_invocation_index) : u32
+  resources @0
 === shader immediates_compute ===
 struct P size 16 align 16 { v: vec3<u32> @0, n: u32 @12, }
 global @0 "p" immediate read : P

@@ -6648,6 +6648,287 @@ attributes #2 = { nounwind }
 !20 = void ()* @main
 !21 = !"main"
 !22 = !{!20, !21, null, !14, !19}
+=== shader atomics_storage ===
+; entry main (compute)
+%struct.RWByteAddressBuffer = type { i32 }
+%dx.types.Handle = type { i8* }
+
+define void @main() {
+bb0:
+  %0 = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 1, i32 0, i32 0, i1 false)
+  %1 = call i32 @dx.op.flattenedThreadIdInGroup.i32(i32 96)
+  %2 = call i32 @dx.op.groupId.i32(i32 94, i32 0)
+  %3 = call i32 @dx.op.groupId.i32(i32 94, i32 1)
+  %4 = call i32 @dx.op.groupId.i32(i32 94, i32 2)
+  %5 = mul i32 %2, 64
+  %6 = add i32 %5, %1
+  %7 = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle %0, i32 0, i32 0, i32 undef, i32 undef, i32 1)
+  %8 = sub i32 0, 1
+  %9 = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle %0, i32 0, i32 4, i32 undef, i32 undef, i32 %8)
+  %10 = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle %0, i32 7, i32 8, i32 undef, i32 undef, i32 %6)
+  %11 = add i32 %6, 5
+  %12 = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle %0, i32 6, i32 12, i32 undef, i32 undef, i32 %11)
+  %13 = urem i32 %6, 32
+  %14 = and i32 %13, 31
+  %15 = shl i32 1, %14
+  %16 = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle %0, i32 2, i32 16, i32 undef, i32 undef, i32 %15)
+  %17 = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle %0, i32 3, i32 20, i32 undef, i32 undef, i32 %6)
+  %18 = urem i32 %6, 32
+  %19 = and i32 %18, 31
+  %20 = shl i32 1, %19
+  %21 = xor i32 %20, -1
+  %22 = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle %0, i32 1, i32 24, i32 undef, i32 undef, i32 %21)
+  %23 = sub i32 %6, 64
+  %24 = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle %0, i32 5, i32 28, i32 undef, i32 undef, i32 %23)
+  %25 = sub i32 %6, 64
+  %26 = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle %0, i32 4, i32 32, i32 undef, i32 undef, i32 %25)
+  %27 = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle %0, i32 8, i32 36, i32 undef, i32 undef, i32 %6)
+  %28 = icmp eq i32 %1, 2
+  br i1 %28, label bb1, label bb2
+bb1:
+  %29 = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle %0, i32 8, i32 40, i32 undef, i32 undef, i32 7)
+  br label bb2
+bb2:
+  ret void
+}
+
+declare %dx.types.Handle @dx.op.createHandle(i32, i8, i32, i32, i1) #0
+declare i32 @dx.op.flattenedThreadIdInGroup.i32(i32) #1
+declare i32 @dx.op.groupId.i32(i32, i32) #1
+declare i32 @dx.op.atomicBinOp.i32(i32, %dx.types.Handle, i32, i32, i32, i32, i32) #2
+
+attributes #0 = { nounwind readonly }
+attributes #1 = { nounwind readnone }
+attributes #2 = { nounwind }
+
+!dx.version = !{!2}
+!dx.valver = !{!4}
+!dx.shaderModel = !{!7}
+!dx.resources = !{!14}
+!dx.entryPoints = !{!22}
+!0 = i32 1
+!1 = i32 0
+!2 = !{!0, !1}
+!3 = i32 10
+!4 = !{!0, !3}
+!5 = !"cs"
+!6 = i32 6
+!7 = !{!5, !6, !1}
+!8 = i1 false
+!9 = %struct.RWByteAddressBuffer* undef
+!10 = !"r"
+!11 = i32 11
+!12 = !{!1, !9, !10, !1, !1, !0, !11, !8, !8, !8, null}
+!13 = !{!12}
+!14 = !{null, !13, null, null}
+!15 = i64 16
+!16 = i32 4
+!17 = i32 64
+!18 = !{!17, !0, !0}
+!19 = !{!1, !15, !16, !18}
+!20 = void ()* @main
+!21 = !"main"
+!22 = !{!20, !21, null, !14, !19}
+=== shader atomics_compare_exchange ===
+; entry main (compute)
+%struct.RWByteAddressBuffer = type { i32 }
+%dx.types.Handle = type { i8* }
+
+define void @main() {
+bb0:
+  %0 = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 1, i32 0, i32 0, i1 false)
+  %1 = call i32 @dx.op.flattenedThreadIdInGroup.i32(i32 96)
+  %2 = call i32 @dx.op.groupId.i32(i32 94, i32 0)
+  %3 = call i32 @dx.op.groupId.i32(i32 94, i32 1)
+  %4 = call i32 @dx.op.groupId.i32(i32 94, i32 2)
+  %5 = mul i32 %2, 64
+  %6 = add i32 %5, %1
+  %7 = add i32 %6, 1
+  %8 = call i32 @dx.op.atomicCompareExchange.i32(i32 79, %dx.types.Handle %0, i32 0, i32 undef, i32 undef, i32 0, i32 %7)
+  %9 = icmp eq i32 %8, 0
+  br i1 %9, label bb1, label bb2
+bb1:
+  %10 = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle %0, i32 0, i32 4, i32 undef, i32 undef, i32 1)
+  br label bb2
+bb2:
+  ret void
+}
+
+declare %dx.types.Handle @dx.op.createHandle(i32, i8, i32, i32, i1) #0
+declare i32 @dx.op.flattenedThreadIdInGroup.i32(i32) #1
+declare i32 @dx.op.groupId.i32(i32, i32) #1
+declare i32 @dx.op.atomicCompareExchange.i32(i32, %dx.types.Handle, i32, i32, i32, i32, i32) #2
+declare i32 @dx.op.atomicBinOp.i32(i32, %dx.types.Handle, i32, i32, i32, i32, i32) #2
+
+attributes #0 = { nounwind readonly }
+attributes #1 = { nounwind readnone }
+attributes #2 = { nounwind }
+
+!dx.version = !{!2}
+!dx.valver = !{!4}
+!dx.shaderModel = !{!7}
+!dx.resources = !{!14}
+!dx.entryPoints = !{!22}
+!0 = i32 1
+!1 = i32 0
+!2 = !{!0, !1}
+!3 = i32 10
+!4 = !{!0, !3}
+!5 = !"cs"
+!6 = i32 6
+!7 = !{!5, !6, !1}
+!8 = i1 false
+!9 = %struct.RWByteAddressBuffer* undef
+!10 = !"r"
+!11 = i32 11
+!12 = !{!1, !9, !10, !1, !1, !0, !11, !8, !8, !8, null}
+!13 = !{!12}
+!14 = !{null, !13, null, null}
+!15 = i64 16
+!16 = i32 4
+!17 = i32 64
+!18 = !{!17, !0, !0}
+!19 = !{!1, !15, !16, !18}
+!20 = void ()* @main
+!21 = !"main"
+!22 = !{!20, !21, null, !14, !19}
+=== shader atomics_workgroup ===
+; entry main (compute)
+%struct.RWByteAddressBuffer = type { i32 }
+%dx.types.Handle = type { i8* }
+
+@w = external addrspace(3) global i32, align 4
+
+define void @main() {
+bb0:
+  %0 = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 1, i32 0, i32 0, i1 false)
+  %1 = call i32 @dx.op.flattenedThreadIdInGroup.i32(i32 96)
+  %2 = icmp eq i32 %1, 0
+  br i1 %2, label bb1, label bb2
+bb1:
+  %3 = atomicrmw xchg i32 addrspace(3)* @w, i32 0 seq_cst
+  br label bb2
+bb2:
+  call void @dx.op.barrier(i32 80, i32 9)
+  %4 = atomicrmw add i32 addrspace(3)* @w, i32 2 seq_cst
+  call void @dx.op.barrier(i32 80, i32 9)
+  %5 = icmp eq i32 %1, 0
+  br i1 %5, label bb3, label bb4
+bb3:
+  %6 = atomicrmw or i32 addrspace(3)* @w, i32 0 seq_cst
+  %7 = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle %0, i32 0, i32 0, i32 undef, i32 undef, i32 %6)
+  br label bb4
+bb4:
+  ret void
+}
+
+declare %dx.types.Handle @dx.op.createHandle(i32, i8, i32, i32, i1) #0
+declare i32 @dx.op.flattenedThreadIdInGroup.i32(i32) #1
+declare void @dx.op.barrier(i32, i32) #2
+declare i32 @dx.op.atomicBinOp.i32(i32, %dx.types.Handle, i32, i32, i32, i32, i32) #3
+
+attributes #0 = { nounwind readonly }
+attributes #1 = { nounwind readnone }
+attributes #2 = { noduplicate nounwind }
+attributes #3 = { nounwind }
+
+!dx.version = !{!2}
+!dx.valver = !{!4}
+!dx.shaderModel = !{!7}
+!dx.resources = !{!14}
+!dx.entryPoints = !{!22}
+!0 = i32 1
+!1 = i32 0
+!2 = !{!0, !1}
+!3 = i32 10
+!4 = !{!0, !3}
+!5 = !"cs"
+!6 = i32 6
+!7 = !{!5, !6, !1}
+!8 = i1 false
+!9 = %struct.RWByteAddressBuffer* undef
+!10 = !"total"
+!11 = i32 11
+!12 = !{!1, !9, !10, !1, !1, !0, !11, !8, !8, !8, null}
+!13 = !{!12}
+!14 = !{null, !13, null, null}
+!15 = i64 16
+!16 = i32 4
+!17 = i32 64
+!18 = !{!17, !0, !0}
+!19 = !{!1, !15, !16, !18}
+!20 = void ()* @main
+!21 = !"main"
+!22 = !{!20, !21, null, !14, !19}
+=== shader atomics_uniform_load ===
+; entry main (compute)
+%struct.RWByteAddressBuffer = type { i32 }
+%dx.types.Handle = type { i8* }
+
+@w = external addrspace(3) global i32, align 4
+
+define void @main() {
+bb0:
+  %0 = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 1, i32 0, i32 0, i1 false)
+  %1 = call i32 @dx.op.flattenedThreadIdInGroup.i32(i32 96)
+  %2 = icmp eq i32 %1, 0
+  br i1 %2, label bb1, label bb2
+bb1:
+  %3 = atomicrmw xchg i32 addrspace(3)* @w, i32 0 seq_cst
+  br label bb2
+bb2:
+  call void @dx.op.barrier(i32 80, i32 9)
+  %4 = atomicrmw add i32 addrspace(3)* @w, i32 3 seq_cst
+  call void @dx.op.barrier(i32 80, i32 9)
+  %5 = atomicrmw or i32 addrspace(3)* @w, i32 0 seq_cst
+  call void @dx.op.barrier(i32 80, i32 9)
+  %6 = icmp eq i32 %1, 1
+  br i1 %6, label bb3, label bb4
+bb3:
+  %7 = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle %0, i32 0, i32 0, i32 undef, i32 undef, i32 %5)
+  br label bb4
+bb4:
+  ret void
+}
+
+declare %dx.types.Handle @dx.op.createHandle(i32, i8, i32, i32, i1) #0
+declare i32 @dx.op.flattenedThreadIdInGroup.i32(i32) #1
+declare void @dx.op.barrier(i32, i32) #2
+declare i32 @dx.op.atomicBinOp.i32(i32, %dx.types.Handle, i32, i32, i32, i32, i32) #3
+
+attributes #0 = { nounwind readonly }
+attributes #1 = { nounwind readnone }
+attributes #2 = { noduplicate nounwind }
+attributes #3 = { nounwind }
+
+!dx.version = !{!2}
+!dx.valver = !{!4}
+!dx.shaderModel = !{!7}
+!dx.resources = !{!14}
+!dx.entryPoints = !{!22}
+!0 = i32 1
+!1 = i32 0
+!2 = !{!0, !1}
+!3 = i32 10
+!4 = !{!0, !3}
+!5 = !"cs"
+!6 = i32 6
+!7 = !{!5, !6, !1}
+!8 = i1 false
+!9 = %struct.RWByteAddressBuffer* undef
+!10 = !"total"
+!11 = i32 11
+!12 = !{!1, !9, !10, !1, !1, !0, !11, !8, !8, !8, null}
+!13 = !{!12}
+!14 = !{null, !13, null, null}
+!15 = i64 16
+!16 = i32 4
+!17 = i32 64
+!18 = !{!17, !0, !0}
+!19 = !{!1, !15, !16, !18}
+!20 = void ()* @main
+!21 = !"main"
+!22 = !{!20, !21, null, !14, !19}
 === shader immediates_compute ===
 ; entry main (compute)
 %struct.RWByteAddressBuffer = type { i32 }

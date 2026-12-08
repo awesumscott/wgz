@@ -1,0 +1,62 @@
+struct T size 20 align 4 { a: atomic<u32> @0, b: array<atomic<i32>, 4> @4, }
+struct __atomic_compare_exchange_result_u32 size 0 align 0 { old_value: u32 @0, exchanged: bool @0, }
+global @0 "s" storage read_write group(0) binding(0) : atomic<u32>
+global @1 "w" workgroup read_write : atomic<i32>
+global @2 "t" storage read_write group(0) binding(1) : T
+fn#0 "main"() {
+  %0 = global_ptr @0 "s" : ptr<storage, atomic<u32>, read_write>
+  %1 = atomic_load %0 : u32
+  %2 = global_ptr @0 "s" : ptr<storage, atomic<u32>, read_write>
+  %3 = const 1u : u32
+  atomic_store %2 %3
+  %5 = global_ptr @0 "s" : ptr<storage, atomic<u32>, read_write>
+  %6 = const 2u : u32
+  %7 = atomic_add %5 %6 : u32
+  %8 = global_ptr @0 "s" : ptr<storage, atomic<u32>, read_write>
+  %9 = const 2u : u32
+  %10 = atomic_sub %8 %9 : u32
+  %11 = global_ptr @0 "s" : ptr<storage, atomic<u32>, read_write>
+  %12 = const 3u : u32
+  %13 = atomic_max %11 %12 : u32
+  %14 = global_ptr @0 "s" : ptr<storage, atomic<u32>, read_write>
+  %15 = const 3u : u32
+  %16 = atomic_min %14 %15 : u32
+  %17 = global_ptr @0 "s" : ptr<storage, atomic<u32>, read_write>
+  %18 = const 3u : u32
+  %19 = atomic_bit_and %17 %18 : u32
+  %20 = global_ptr @0 "s" : ptr<storage, atomic<u32>, read_write>
+  %21 = const 3u : u32
+  %22 = atomic_bit_or %20 %21 : u32
+  %23 = global_ptr @0 "s" : ptr<storage, atomic<u32>, read_write>
+  %24 = const 3u : u32
+  %25 = atomic_bit_xor %23 %24 : u32
+  %26 = global_ptr @0 "s" : ptr<storage, atomic<u32>, read_write>
+  %27 = const 3u : u32
+  %28 = atomic_exchange %26 %27 : u32
+  %29 = global_ptr @0 "s" : ptr<storage, atomic<u32>, read_write>
+  %30 = const 1u : u32
+  %31 = const 2u : u32
+  %32 = atomic_compare_exchange %29 %30 %31 : u32
+  %33 = eq %32 %30 : bool
+  %34 = compose %32 %33 : __atomic_compare_exchange_result_u32
+  %35 = access_const %34 [0] : u32
+  %36 = access_const %34 [1] : bool
+  %37 = global_ptr @1 "w" : ptr<workgroup, atomic<i32>, read_write>
+  %38 = const 1i : i32
+  %39 = atomic_add %37 %38 : i32
+  %40 = global_ptr @2 "t" : ptr<storage, T, read_write>
+  %41 = access_const %40 [0] : ptr<storage, atomic<u32>, read_write>
+  %42 = const 1u : u32
+  %43 = atomic_add %41 %42 : u32
+  %44 = global_ptr @2 "t" : ptr<storage, T, read_write>
+  %45 = access_const %44 [1] : ptr<storage, array<atomic<i32>, 4>, read_write>
+  %46 = access_const %45 [2] : ptr<storage, atomic<i32>, read_write>
+  %47 = atomic_load %46 : i32
+  %48 = global_ptr @1 "w" : ptr<workgroup, atomic<i32>, read_write>
+  workgroup_barrier
+  %50 = atomic_load %48 : i32
+  workgroup_barrier
+  return
+}
+entry compute "main" fn#0 workgroup_size(1, 1, 1)
+  resources @0 @2

@@ -427,6 +427,9 @@ const Analyzer = struct {
                         try a.edge(result, try a.nonUniform(cf, a.span(e), "return value of '{s}' may be non-uniform", .{f.text()}));
                     } else if (f == .textureLoad and a.isReadWriteTexture(arg_nodes[0])) {
                         try a.edge(result, try a.nonUniform(cf, a.span(e), "return value of '{s}' may be non-uniform", .{f.text()}));
+                    } else if (f.isAtomic()) {
+                        // The value is whatever the memory held, which another invocation may have changed.
+                        try a.edge(result, try a.nonUniform(cf, a.span(e), "return value of '{s}' may be non-uniform", .{f.text()}));
                     } else if (f.isSubgroup()) {
                         // A subgroup function needs subgroup-uniform control flow, which Tint (and the spec's analysis) decides with the
                         // same graph; its result is not uniform.

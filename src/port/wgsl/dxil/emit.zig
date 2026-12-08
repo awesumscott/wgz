@@ -388,13 +388,14 @@ const Emitter = struct {
                 try leaf_count.appendSlice(e.a, ml.leaf_count);
                 try leaf_scalar.appendSlice(e.a, ml.leaf_scalar);
             },
-            // A scalar.
+            // A scalar; an atomic is its integer.
             else => {
-                try scalars.append(e.a, t);
+                const s = if (e.pool.get(t) == .atomic) e.pool.get(t).atomic else t;
+                try scalars.append(e.a, s);
                 try leaf_of.append(e.a, 0);
                 try elem_of.append(e.a, 0);
                 try leaf_count.append(e.a, 1);
-                try leaf_scalar.append(e.a, t);
+                try leaf_scalar.append(e.a, s);
             },
         }
         const l: Layout = .{ .scalars = scalars.items, .leaf_of = leaf_of.items, .elem_of = elem_of.items, .leaf_count = leaf_count.items, .leaf_scalar = leaf_scalar.items };
@@ -1697,6 +1698,10 @@ const Emitter = struct {
                 break :blk .none;
             },
             .subgroup => |g| .{ .vals = try e.subgroup(g.op, in.type.?, frame, g.args) },
+            .atomic => |a| blk: {
+                const old = try e.atomic(frame, a.op, frame.vals[a.ptr].ptr, a.args);
+                break :blk if (old) |v| .{ .vals = try e.a.dupe(Value, &.{v}) } else .none;
+            },
             .sample => |x| .{ .vals = try e.sample(frame, x) },
             .load_texel => |x| .{ .vals = try e.loadTexel(frame, x.texture, x.coords, x.level) },
             .store_texel => |x| blk: {
@@ -1916,6 +1921,69 @@ const Emitter = struct {
     }
 
     // ---- built-in functions ----
+
+    /// An atomic operation on the atomic `p` points at, the old value (null for a store). In group-shared memory it is `atomicrmw`
+    /// and `cmpxchg`, as DXC writes `InterlockedAdd` on a group-shared variable; in a storage buffer `atomicBinOp` (78) and
+    /// `atomicCompareExchange` (79) on its handle at the byte offset. A load is an `or` of zero and a store an exchange, as HLSL
+    /// (and Tint) have them.
+    fn atomic(e: *Emitter, frame: *const Frame, op: ir.AtomicOp, p: Ptr, args: []const InstId) Error!?Value {
+        const unsigned = e.pool.get(p.type).atomic == .u32;
+        const zero = try e.i32c(0);
+        const first: ?Value = if (args.len > 0) valsOf(frame, args[0])[0] else null;
+        switch (p.root.kind) {
+            .memory => |leaves| {
+                const at = try e.memAt(p, leaves, 0);
+                if (op == .compare_exchange) {
+                    const pair = try e.structType(llvm.cmpxchg_struct_name, &.{ e.t_i32, e.t_bool });
+                    const swapped = try e.add(.{ .cmpxchg = .{ .ptr = at, .cmp = first.?, .new = valsOf(frame, args[1])[0] } }, pair);
+                    return try e.extract(swapped, 0);
+                }
+                const code: llvm.RmwOp = switch (op) {
+                    .load => .@"or",
+                    .store, .exchange => .xchg,
+                    .add => .add,
+                    .sub => .sub,
+                    .max => if (unsigned) .umax else .max,
+                    .min => if (unsigned) .umin else .min,
+                    .bit_and => .@"and",
+                    .bit_or => .@"or",
+                    .bit_xor => .xor,
+                    .compare_exchange => unreachable, // above
+                };
+                const old = try e.add(.{ .atomicrmw = .{ .code = code, .ptr = at, .value = first orelse zero } }, e.t_i32);
+                return if (op == .store) null else old;
+            },
+            else => {
+                const handle = p.root.kind.buffer.handle;
+                const o = try e.bufferOffset(p);
+                const at = try e.address(o, 0);
+                const undef = try e.out.undef(e.a, e.t_i32);
+                const t_handle = try e.handleType();
+                if (op == .compare_exchange) {
+                    const f = try e.dxop("dx.op.atomicCompareExchange.i32", e.t_i32, &.{ e.t_i32, t_handle, e.t_i32, e.t_i32, e.t_i32, e.t_i32, e.t_i32 }, .write);
+                    return try e.call(f, 79, &.{ handle, at, undef, undef, first.?, valsOf(frame, args[1])[0] });
+                }
+                const code: u32 = switch (op) {
+                    .add, .sub => 0,
+                    .bit_and => 1,
+                    .bit_or, .load => 2,
+                    .bit_xor => 3,
+                    .min => if (unsigned) 6 else 4,
+                    .max => if (unsigned) 7 else 5,
+                    .store, .exchange => 8,
+                    .compare_exchange => unreachable, // above
+                };
+                const operand = switch (op) {
+                    .load => zero,
+                    .sub => try e.binop(.sub, zero, first.?),
+                    else => first.?,
+                };
+                const f = try e.dxop("dx.op.atomicBinOp.i32", e.t_i32, &.{ e.t_i32, t_handle, e.t_i32, e.t_i32, e.t_i32, e.t_i32, e.t_i32 }, .write);
+                const old = try e.call(f, 78, &.{ handle, try e.i32c(code), at, undef, undef, operand });
+                return if (op == .store) null else old;
+            },
+        }
+    }
 
     /// The overload suffix of the `dx.op` of a wave operation on values of scalar type `s`: `i32`, `f32` or `f16`.
     fn waveOverload(s: TypeId) []const u8 {
@@ -2404,6 +2472,15 @@ fn mapOperands(op: *llvm.Op, replace: *const std.AutoHashMapUnmanaged(u32, Value
         .store => |*x| {
             r(replace, &x.ptr);
             r(replace, &x.value);
+        },
+        .atomicrmw => |*x| {
+            r(replace, &x.ptr);
+            r(replace, &x.value);
+        },
+        .cmpxchg => |*x| {
+            r(replace, &x.ptr);
+            r(replace, &x.cmp);
+            r(replace, &x.new);
         },
         .gep => |*x| {
             r(replace, &x.ptr);

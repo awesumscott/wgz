@@ -562,6 +562,11 @@ The lowering of N6 (`native-features.md`, "Slices"), which landed after B7.
 - D3D12 (`d3d12/adapter.zig`): `subgroups` is reported where `D3D12_OPTIONS1.WaveOps` is; `fake_d3d12.zig` answers `OPTIONS1` (`Adapter.wave_ops`). `waveReadLaneAt` takes a lane that differs between invocations, which Microsoft's documentation promises only from shader model 6.5 on; the emitter keeps shader model 6.0 and the devices measured (the Arc and WARP, both 6.7) are the evidence it works.
 - Tests: `dxil/emit_tests.zig`, the DXIL goldens, `d3d12/adapter.zig` and `driver_tests.zig`; the subgroup test and the tile on the Arc and WARP.
 
+## N14 as built (WGSL atomics)
+
+- DXIL (`wgsl/dxil/emit.zig`): atomics in a storage buffer are `dx.op.atomicBinOp.i32` (78) and `atomicCompareExchange.i32` (79) on the buffer's handle at the byte offset (`bufferOffset`, the raw view's); in group-shared memory `atomicrmw` and `cmpxchg`, sequentially consistent, with the new `llvm.Op` forms, records 38 and 46 (`llvm.zig`; `decode.zig`, `text.zig` and `check.zig` read, print and check them). DXC's validator accepts every case. The group-shared variable holding an atomic is zeroed by the first invocation with an exchange before the barrier, like any workgroup memory.
+- Nothing is reported for D3D12: 32-bit atomics need no device feature. `shader_int64` and 64-bit atomics are not built (the Native features table above is their plan: `Int64ShaderOps`, and atomics from shader model 6.6).
+
 ## Owner ruling (2026-12-06)
 
 A default Windows build carries both backends from D8 on. `-Dgpu-backends` picks the set at build time (`vulkan`, `d3d12` or `vulkan,d3d12`), and `backend_type` pins one at run time.

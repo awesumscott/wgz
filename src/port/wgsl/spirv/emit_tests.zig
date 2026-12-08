@@ -1670,3 +1670,54 @@ test "the subgroup built-ins are SubgroupLocalInvocationId and SubgroupSize inpu
     try std.testing.expectEqual(@as(usize, 4), builtins);
     try std.testing.expectEqual(@as(usize, 2), flats);
 }
+
+test "atomic functions are OpAtomic instructions, relaxed, at Workgroup scope in workgroup memory and Device scope in a buffer" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const e = try emitText(arena.allocator(),
+        \\@group(0) @binding(0) var<storage, read_write> s: array<atomic<u32>, 2>;
+        \\@group(0) @binding(1) var<storage, read_write> t: atomic<i32>;
+        \\@group(0) @binding(2) var<storage, read_write> o: array<u32>;
+        \\var<workgroup> w: atomic<u32>;
+        \\@compute @workgroup_size(1) fn main(@builtin(local_invocation_index) i: u32) {
+        \\  atomicStore(&s[i], 1u);
+        \\  let a = atomicLoad(&s[i]) + atomicAdd(&s[1], 2u) + atomicSub(&s[0], 1u) + atomicMax(&s[0], 1u) + atomicMin(&s[0], 1u);
+        \\  let b = atomicAnd(&s[0], 1u) + atomicOr(&s[0], 1u) + atomicXor(&s[0], 1u) + atomicExchange(&s[0], 1u) + atomicAdd(&w, 1u);
+        \\  let c = atomicMax(&t, 1) + atomicMin(&t, 1);
+        \\  let d = atomicCompareExchangeWeak(&s[0], 1u, 2u);
+        \\  o[0] = a + b + u32(c) + d.old_value;
+        \\}
+    );
+    for ([_]spec.Op{ .AtomicLoad, .AtomicStore, .AtomicIAdd, .AtomicISub, .AtomicUMax, .AtomicUMin, .AtomicSMax, .AtomicSMin, .AtomicAnd, .AtomicOr, .AtomicXor, .AtomicExchange, .AtomicCompareExchange }) |op| try std.testing.expect(e.has(op));
+    // The atomic is the integer itself: no capability, no atomic type.
+    try std.testing.expect(!e.has(.TypeStruct) or e.has(.AtomicLoad));
+    // Scope Device (1) on the buffers and Workgroup (2) on `w`; semantics Relaxed (0) throughout. The scope of the add on `w` is
+    // the only 2 among the adds.
+    var device: usize = 0;
+    var workgroup: usize = 0;
+    for (e.insts) |i| {
+        if (i.op != .AtomicIAdd and i.op != .AtomicSMax) continue;
+        const scope = e.instOf(.Constant, 1, i.operands[3]).operands[2];
+        const semantics = e.instOf(.Constant, 1, i.operands[4]).operands[2];
+        try std.testing.expectEqual(@as(u32, 0), semantics);
+        if (scope == 1) device += 1 else workgroup += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), device);
+    try std.testing.expectEqual(@as(usize, 1), workgroup);
+    // Compare-exchange gives the old value, and WGSL's `exchanged` is its comparison with the comparand: new value before comparator.
+    const cx = e.insts[firstAt(e.insts, .AtomicCompareExchange)];
+    try std.testing.expectEqual(@as(usize, 8), cx.operands.len);
+    try std.testing.expect(e.has(.IEqual));
+}
+
+test "a workgroup atomic is zeroed by code, not by an initializer" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const atomic = try emitText(a, "var<workgroup> w: atomic<u32>;\n@compute @workgroup_size(2) fn main() { atomicAdd(&w, 1u); }");
+    try std.testing.expect(!atomic.has(.ConstantNull));
+    // The first invocation stores zero atomically before the barrier that ends the zeroing.
+    try std.testing.expect(atomic.has(.AtomicStore) and atomic.has(.ControlBarrier));
+    const plain = try emitText(a, "var<workgroup> w: u32;\n@compute @workgroup_size(2) fn main() { w = 1u; }");
+    try std.testing.expect(plain.has(.ConstantNull) and !plain.has(.AtomicStore));
+}

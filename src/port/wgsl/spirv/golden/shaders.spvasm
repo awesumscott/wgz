@@ -5173,6 +5173,345 @@ OpFunctionEnd
 %100 = OpFunctionCall %2 %1 %97 %98 %99
 OpReturn
 OpFunctionEnd
+=== shader atomics_storage ===
+; SPIR-V 1.3, bound 81
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %76 "main" %71 %73
+OpExecutionMode %76 LocalSize 64 1 1
+OpName %6 "i"
+OpName %7 "g"
+OpName %14 "R"
+OpMemberName %14 0 "add"
+OpMemberName %14 1 "sub"
+OpMemberName %14 2 "umax"
+OpMemberName %14 3 "umin"
+OpMemberName %14 4 "or_"
+OpMemberName %14 5 "xor"
+OpMemberName %14 6 "and_"
+OpMemberName %14 7 "smax"
+OpMemberName %14 8 "smin"
+OpMemberName %14 9 "xchg"
+OpMemberName %14 10 "stored"
+OpName %16 "r"
+OpName %1 "main"
+OpName %71 "i"
+OpName %73 "g"
+OpMemberDecorate %14 0 Offset 0
+OpMemberDecorate %14 1 Offset 4
+OpMemberDecorate %14 2 Offset 8
+OpMemberDecorate %14 3 Offset 12
+OpMemberDecorate %14 4 Offset 16
+OpMemberDecorate %14 5 Offset 20
+OpMemberDecorate %14 6 Offset 24
+OpMemberDecorate %14 7 Offset 28
+OpMemberDecorate %14 8 Offset 32
+OpMemberDecorate %14 9 Offset 36
+OpMemberDecorate %14 10 Offset 40
+OpDecorate %14 Block
+OpDecorate %16 DescriptorSet 0
+OpDecorate %16 Binding 0
+OpDecorate %71 BuiltIn LocalInvocationIndex
+OpDecorate %73 BuiltIn WorkgroupId
+%2 = OpTypeVoid
+%3 = OpTypeInt 32 0
+%4 = OpTypeVector %3 3
+%5 = OpTypeFunction %2 %3 %4
+%10 = OpConstant %3 64
+%13 = OpTypeInt 32 1
+%14 = OpTypeStruct %3 %3 %3 %3 %3 %3 %3 %13 %13 %3 %3
+%15 = OpTypePointer StorageBuffer %14
+%16 = OpVariable %15 StorageBuffer
+%17 = OpConstant %3 0
+%19 = OpTypePointer StorageBuffer %3
+%20 = OpConstant %3 1
+%24 = OpConstant %3 2
+%27 = OpConstant %3 3
+%29 = OpConstant %3 5
+%32 = OpConstant %3 4
+%34 = OpConstant %3 32
+%36 = OpConstant %3 31
+%42 = OpConstant %3 6
+%49 = OpConstant %3 7
+%51 = OpTypePointer StorageBuffer %13
+%53 = OpConstant %13 64
+%56 = OpConstant %3 8
+%61 = OpConstant %3 9
+%64 = OpTypeBool
+%69 = OpConstant %3 10
+%72 = OpTypePointer Input %3
+%71 = OpVariable %72 Input
+%74 = OpTypePointer Input %4
+%73 = OpVariable %74 Input
+%75 = OpTypeFunction %2
+%1 = OpFunction %2 0 %5
+%6 = OpFunctionParameter %3
+%7 = OpFunctionParameter %4
+%8 = OpLabel
+%9 = OpCompositeExtract %3 %7 0
+%11 = OpIMul %3 %9 %10
+%12 = OpIAdd %3 %11 %6
+%18 = OpAccessChain %19 %16 %17
+%21 = OpAtomicIAdd %3 %18 %20 %17 %20
+%22 = OpAccessChain %19 %16 %20
+%23 = OpAtomicISub %3 %22 %20 %17 %20
+%25 = OpAccessChain %19 %16 %24
+%26 = OpAtomicUMax %3 %25 %20 %17 %12
+%28 = OpAccessChain %19 %16 %27
+%30 = OpIAdd %3 %12 %29
+%31 = OpAtomicUMin %3 %28 %20 %17 %30
+%33 = OpAccessChain %19 %16 %32
+%35 = OpUMod %3 %12 %34
+%37 = OpBitwiseAnd %3 %35 %36
+%38 = OpShiftLeftLogical %3 %20 %37
+%39 = OpAtomicOr %3 %33 %20 %17 %38
+%40 = OpAccessChain %19 %16 %29
+%41 = OpAtomicXor %3 %40 %20 %17 %12
+%43 = OpAccessChain %19 %16 %42
+%44 = OpUMod %3 %12 %34
+%45 = OpBitwiseAnd %3 %44 %36
+%46 = OpShiftLeftLogical %3 %20 %45
+%47 = OpNot %3 %46
+%48 = OpAtomicAnd %3 %43 %20 %17 %47
+%50 = OpAccessChain %51 %16 %49
+%52 = OpBitcast %13 %12
+%54 = OpISub %13 %52 %53
+%55 = OpAtomicSMax %13 %50 %20 %17 %54
+%57 = OpAccessChain %51 %16 %56
+%58 = OpBitcast %13 %12
+%59 = OpISub %13 %58 %53
+%60 = OpAtomicSMin %13 %57 %20 %17 %59
+%62 = OpAccessChain %19 %16 %61
+%63 = OpAtomicExchange %3 %62 %20 %17 %12
+%65 = OpIEqual %64 %6 %24
+OpSelectionMerge %68 0
+OpBranchConditional %65 %66 %67
+%66 = OpLabel
+%70 = OpAccessChain %19 %16 %69
+OpAtomicStore %70 %20 %17 %49
+OpBranch %68
+%67 = OpLabel
+OpBranch %68
+%68 = OpLabel
+OpReturn
+OpFunctionEnd
+%76 = OpFunction %2 0 %75
+%77 = OpLabel
+%78 = OpLoad %3 %71
+%79 = OpLoad %4 %73
+%80 = OpFunctionCall %2 %1 %78 %79
+OpReturn
+OpFunctionEnd
+=== shader atomics_compare_exchange ===
+; SPIR-V 1.3, bound 42
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %37 "main" %32 %34
+OpExecutionMode %37 LocalSize 64 1 1
+OpName %6 "i"
+OpName %7 "g"
+OpName %9 "R"
+OpMemberName %9 0 "slot"
+OpMemberName %9 1 "winners"
+OpName %11 "r"
+OpName %24 "__atomic_compare_exchange_result_u32"
+OpMemberName %24 0 "old_value"
+OpMemberName %24 1 "exchanged"
+OpName %1 "main"
+OpName %32 "i"
+OpName %34 "g"
+OpMemberDecorate %9 0 Offset 0
+OpMemberDecorate %9 1 Offset 4
+OpDecorate %9 Block
+OpDecorate %11 DescriptorSet 0
+OpDecorate %11 Binding 0
+OpDecorate %32 BuiltIn LocalInvocationIndex
+OpDecorate %34 BuiltIn WorkgroupId
+%2 = OpTypeVoid
+%3 = OpTypeInt 32 0
+%4 = OpTypeVector %3 3
+%5 = OpTypeFunction %2 %3 %4
+%9 = OpTypeStruct %3 %3
+%10 = OpTypePointer StorageBuffer %9
+%11 = OpVariable %10 StorageBuffer
+%12 = OpConstant %3 0
+%14 = OpTypePointer StorageBuffer %3
+%16 = OpConstant %3 64
+%19 = OpConstant %3 1
+%22 = OpTypeBool
+%24 = OpTypeStruct %3 %22
+%33 = OpTypePointer Input %3
+%32 = OpVariable %33 Input
+%35 = OpTypePointer Input %4
+%34 = OpVariable %35 Input
+%36 = OpTypeFunction %2
+%1 = OpFunction %2 0 %5
+%6 = OpFunctionParameter %3
+%7 = OpFunctionParameter %4
+%8 = OpLabel
+%13 = OpAccessChain %14 %11 %12
+%15 = OpCompositeExtract %3 %7 0
+%17 = OpIMul %3 %15 %16
+%18 = OpIAdd %3 %17 %6
+%20 = OpIAdd %3 %18 %19
+%21 = OpAtomicCompareExchange %3 %13 %19 %12 %12 %20 %12
+%23 = OpIEqual %22 %21 %12
+%25 = OpCompositeConstruct %24 %21 %23
+%26 = OpCompositeExtract %22 %25 1
+OpSelectionMerge %29 0
+OpBranchConditional %26 %27 %28
+%27 = OpLabel
+%30 = OpAccessChain %14 %11 %19
+%31 = OpAtomicIAdd %3 %30 %19 %12 %19
+OpBranch %29
+%28 = OpLabel
+OpBranch %29
+%29 = OpLabel
+OpReturn
+OpFunctionEnd
+%37 = OpFunction %2 0 %36
+%38 = OpLabel
+%39 = OpLoad %3 %32
+%40 = OpLoad %4 %34
+%41 = OpFunctionCall %2 %1 %39 %40
+OpReturn
+OpFunctionEnd
+=== shader atomics_workgroup ===
+; SPIR-V 1.3, bound 37
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %33 "main" %30
+OpExecutionMode %33 LocalSize 64 1 1
+OpName %5 "i"
+OpName %14 "w"
+OpName %24 "total"
+OpName %1 "main"
+OpName %30 "i"
+OpMemberDecorate %22 0 Offset 0
+OpDecorate %22 Block
+OpDecorate %24 DescriptorSet 0
+OpDecorate %24 Binding 0
+OpDecorate %30 BuiltIn LocalInvocationIndex
+%2 = OpTypeVoid
+%3 = OpTypeInt 32 0
+%4 = OpTypeFunction %2 %3
+%7 = OpConstant %3 0
+%8 = OpTypeBool
+%13 = OpTypePointer Workgroup %3
+%14 = OpVariable %13 Workgroup
+%15 = OpConstant %3 2
+%16 = OpConstant %3 264
+%22 = OpTypeStruct %3
+%23 = OpTypePointer StorageBuffer %22
+%24 = OpVariable %23 StorageBuffer
+%26 = OpTypePointer StorageBuffer %3
+%28 = OpConstant %3 1
+%31 = OpTypePointer Input %3
+%30 = OpVariable %31 Input
+%32 = OpTypeFunction %2
+%1 = OpFunction %2 0 %4
+%5 = OpFunctionParameter %3
+%6 = OpLabel
+%9 = OpIEqual %8 %5 %7
+OpSelectionMerge %12 0
+OpBranchConditional %9 %10 %11
+%10 = OpLabel
+OpAtomicStore %14 %15 %7 %7
+OpBranch %12
+%11 = OpLabel
+OpBranch %12
+%12 = OpLabel
+OpControlBarrier %15 %15 %16
+%17 = OpAtomicIAdd %3 %14 %15 %7 %15
+OpControlBarrier %15 %15 %16
+%18 = OpIEqual %8 %5 %7
+OpSelectionMerge %21 0
+OpBranchConditional %18 %19 %20
+%19 = OpLabel
+%25 = OpAccessChain %26 %24 %7
+%27 = OpAtomicLoad %3 %14 %15 %7
+%29 = OpAtomicIAdd %3 %25 %28 %7 %27
+OpBranch %21
+%20 = OpLabel
+OpBranch %21
+%21 = OpLabel
+OpReturn
+OpFunctionEnd
+%33 = OpFunction %2 0 %32
+%34 = OpLabel
+%35 = OpLoad %3 %30
+%36 = OpFunctionCall %2 %1 %35
+OpReturn
+OpFunctionEnd
+=== shader atomics_uniform_load ===
+; SPIR-V 1.3, bound 38
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %34 "main" %31
+OpExecutionMode %34 LocalSize 64 1 1
+OpName %5 "i"
+OpName %14 "w"
+OpName %27 "total"
+OpName %1 "main"
+OpName %31 "i"
+OpMemberDecorate %25 0 Offset 0
+OpDecorate %25 Block
+OpDecorate %27 DescriptorSet 0
+OpDecorate %27 Binding 0
+OpDecorate %31 BuiltIn LocalInvocationIndex
+%2 = OpTypeVoid
+%3 = OpTypeInt 32 0
+%4 = OpTypeFunction %2 %3
+%7 = OpConstant %3 0
+%8 = OpTypeBool
+%13 = OpTypePointer Workgroup %3
+%14 = OpVariable %13 Workgroup
+%15 = OpConstant %3 2
+%16 = OpConstant %3 264
+%17 = OpConstant %3 3
+%20 = OpConstant %3 1
+%25 = OpTypeStruct %3
+%26 = OpTypePointer StorageBuffer %25
+%27 = OpVariable %26 StorageBuffer
+%29 = OpTypePointer StorageBuffer %3
+%32 = OpTypePointer Input %3
+%31 = OpVariable %32 Input
+%33 = OpTypeFunction %2
+%1 = OpFunction %2 0 %4
+%5 = OpFunctionParameter %3
+%6 = OpLabel
+%9 = OpIEqual %8 %5 %7
+OpSelectionMerge %12 0
+OpBranchConditional %9 %10 %11
+%10 = OpLabel
+OpAtomicStore %14 %15 %7 %7
+OpBranch %12
+%11 = OpLabel
+OpBranch %12
+%12 = OpLabel
+OpControlBarrier %15 %15 %16
+%18 = OpAtomicIAdd %3 %14 %15 %7 %17
+OpControlBarrier %15 %15 %16
+%19 = OpAtomicLoad %3 %14 %15 %7
+OpControlBarrier %15 %15 %16
+%21 = OpIEqual %8 %5 %20
+OpSelectionMerge %24 0
+OpBranchConditional %21 %22 %23
+%22 = OpLabel
+%28 = OpAccessChain %29 %27 %7
+%30 = OpAtomicIAdd %3 %28 %20 %7 %19
+OpBranch %24
+%23 = OpLabel
+OpBranch %24
+%24 = OpLabel
+OpReturn
+OpFunctionEnd
+%34 = OpFunction %2 0 %33
+%35 = OpLabel
+%36 = OpLoad %3 %31
+%37 = OpFunctionCall %2 %1 %36
+OpReturn
+OpFunctionEnd
 === shader immediates_compute ===
 ; SPIR-V 1.3, bound 44
 OpCapability Shader

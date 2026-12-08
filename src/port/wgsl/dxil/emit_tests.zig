@@ -1574,3 +1574,67 @@ test "the subgroup built-ins of a fragment shader are wave operations too, and n
     const isg = e.parts.part("ISG1").?;
     try std.testing.expectEqual(@as(u32, 1), std.mem.readInt(u32, isg[0..4], .little));
 }
+
+test "atomics in a storage buffer are atomicBinOp and atomicCompareExchange on its handle, at the byte offset" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const e = try emitOne(arena.allocator(),
+        \\struct S { a: u32, b: array<atomic<i32>, 2>, c: atomic<u32> }
+        \\@group(0) @binding(0) var<storage, read_write> s: S;
+        \\@compute @workgroup_size(1) fn main() {
+        \\  atomicStore(&s.c, 1u);
+        \\  let a = atomicLoad(&s.c) + atomicAdd(&s.c, 1u) + atomicSub(&s.c, 2u) + atomicMax(&s.c, 3u) + atomicMin(&s.c, 3u);
+        \\  let b = atomicAnd(&s.c, 3u) + atomicOr(&s.c, 3u) + atomicXor(&s.c, 3u) + atomicExchange(&s.c, 3u);
+        \\  let c = atomicMax(&s.b[1], -1) + atomicMin(&s.b[0], -1);
+        \\  let d = atomicCompareExchangeWeak(&s.c, 1u, 2u);
+        \\  s.a = a + b + u32(c) + d.old_value;
+        \\}
+    );
+    // atomicBinOp's operation: add 0, and 1, or 2 (a load is an or of zero), xor 3, signed min 4, signed max 5, unsigned min 6,
+    // unsigned max 7, exchange 8 (a store); a subtraction adds the negation.
+    try expectLines(e.listing, &.{
+        "i32 78, %dx.types.Handle %0, i32 8, i32 12, i32 undef, i32 undef, i32 1)",
+        "i32 78, %dx.types.Handle %0, i32 2, i32 12, i32 undef, i32 undef, i32 0)",
+        "i32 78, %dx.types.Handle %0, i32 0, i32 12, i32 undef, i32 undef, i32 1)",
+        "sub i32 0, 2",
+        "i32 78, %dx.types.Handle %0, i32 7, i32 12, i32 undef, i32 undef, i32 3)",
+        "i32 78, %dx.types.Handle %0, i32 6, i32 12, i32 undef, i32 undef, i32 3)",
+        "i32 78, %dx.types.Handle %0, i32 1, i32 12, i32 undef, i32 undef, i32 3)",
+        "i32 78, %dx.types.Handle %0, i32 3, i32 12, i32 undef, i32 undef, i32 3)",
+        "i32 78, %dx.types.Handle %0, i32 5, i32 8, i32 undef, i32 undef, i32 -1)",
+        "i32 78, %dx.types.Handle %0, i32 4, i32 4, i32 undef, i32 undef, i32 -1)",
+        "@dx.op.atomicCompareExchange.i32(i32 79, %dx.types.Handle %0, i32 12, i32 undef, i32 undef, i32 1, i32 2)",
+    });
+}
+
+test "atomics in group-shared memory are atomicrmw and cmpxchg, sequentially consistent" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const e = try emitOne(arena.allocator(),
+        \\var<workgroup> w: atomic<u32>;
+        \\var<workgroup> v: array<atomic<i32>, 4>;
+        \\@group(0) @binding(0) var<storage, read_write> out: array<u32, 2>;
+        \\@compute @workgroup_size(4) fn main(@builtin(local_invocation_index) i: u32) {
+        \\  atomicStore(&w, 1u);
+        \\  let a = atomicLoad(&w) + atomicAdd(&w, 1u) + atomicSub(&w, 1u) + atomicMax(&w, 2u) + atomicMin(&w, 2u);
+        \\  let b = atomicAnd(&w, 3u) + atomicOr(&w, 3u) + atomicXor(&w, 3u) + atomicExchange(&w, 3u);
+        \\  let c = atomicMax(&v[i], -1) + atomicMin(&v[i], -1);
+        \\  let d = atomicCompareExchangeWeak(&w, 1u, 2u);
+        \\  out[0] = a + b + u32(c) + d.old_value;
+        \\}
+    );
+    try expectLines(e.listing, &.{
+        "atomicrmw xchg i32 addrspace(3)* @w, i32 1 seq_cst",
+        "atomicrmw or i32 addrspace(3)* @w, i32 0 seq_cst",
+        "atomicrmw add i32 addrspace(3)* @w, i32 1 seq_cst",
+        "atomicrmw sub i32 addrspace(3)* @w, i32 1 seq_cst",
+        "atomicrmw umax i32 addrspace(3)* @w, i32 2 seq_cst",
+        "atomicrmw umin i32 addrspace(3)* @w, i32 2 seq_cst",
+        "atomicrmw and i32 addrspace(3)* @w, i32 3 seq_cst",
+        "atomicrmw xor i32 addrspace(3)* @w, i32 3 seq_cst",
+        "atomicrmw max i32 addrspace(3)*",
+        "atomicrmw min i32 addrspace(3)*",
+        "cmpxchg i32 addrspace(3)* @w, i32 1, i32 2 seq_cst seq_cst",
+        "extractvalue",
+    });
+}

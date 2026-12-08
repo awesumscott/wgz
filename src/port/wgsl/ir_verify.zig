@@ -478,6 +478,19 @@ const Verifier = struct {
             },
             .discard, .barrier => {},
             .subgroup => |s| try v.subgroupCall(s.op, s.args, in.type.?),
+            .atomic => |a| {
+                const pt = pool.get(try v.use(a.ptr));
+                try v.require(pt == .ptr and pt.ptr.access == .read_write and (pt.ptr.space == .workgroup or pt.ptr.space == .storage) and pool.get(pt.ptr.store) == .atomic, "atomic: needs a pointer to an atomic in workgroup or storage memory", .{});
+                const elem = pool.get(pt.ptr.store).atomic;
+                const wants: usize = switch (a.op) {
+                    .load => 0,
+                    .compare_exchange => 2,
+                    else => 1,
+                };
+                try v.require(a.args.len == wants, "atomic: wrong number of operands", .{});
+                for (a.args) |x| try v.require(try v.use(x) == elem, "atomic: an operand has the atomic's type", .{});
+                try v.require((in.type == null) == (a.op == .store) and (a.op == .store or in.type.? == elem), "atomic: the result is the atomic's type, none for a store", .{});
+            },
         }
     }
 

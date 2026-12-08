@@ -212,6 +212,10 @@ const Printer = struct {
             },
             .discard => try w.writeAll("discard"),
             .barrier => |b| try w.print("{t}_barrier", .{b}),
+            .atomic => |a| {
+                try w.print("atomic_{t} %{d}", .{ a.op, a.ptr });
+                try p.ids(a.args);
+            },
             .subgroup => |g| {
                 try w.print("subgroup_{t}", .{g.op});
                 try p.ids(g.args);

@@ -415,6 +415,10 @@ pub fn globalVar(c: *Checker, node: Index) Error!void {
         }
     }
     const space = ref.space;
+    if (c.pool.holdsAtomic(store)) {
+        if (space != .storage and space != .workgroup) return c.failSpan(var_span, "'atomic' variables must have 'storage' or 'workgroup' address space");
+        if (space == .storage and ref.access != .read_write) return c.failSpan(var_span, "atomic variables in 'storage' address space must have 'read_write' access mode");
+    }
     switch (space) {
         .private => if (c.runtimeSized(store)) {
             const note: diag.Note = .{ .span = var_span, .message = try std.fmt.allocPrint(c.gpa, "while instantiating 'var' {s}", .{c.tree.tokenText(v.name_token)}) };

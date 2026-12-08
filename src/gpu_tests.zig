@@ -1508,6 +1508,93 @@ test "subgroups: a reduction, the scans, the vote, the ballot, a broadcast, the 
     try std.testing.expectEqual(@as(usize, 0), h.error_count);
 }
 
+/// Runs `code`'s `main` over two workgroups of one storage buffer holding `start`, and gives the buffer back.
+fn runAtomics(h: *Headless, comptime T: type, code: gpu.ShaderCode, start: T) !T {
+    const module = try h.device.createShaderModule(.{ .code = code });
+    defer module.deinit();
+    const pipe = try h.device.createComputePipeline(.{ .module = module, .entry_point = "main" });
+    defer pipe.deinit();
+    const buf = try h.device.createBuffer(.{ .size = @sizeOf(T), .usage = .{ .storage = true, .copy_dst = true, .copy_src = true } });
+    defer buf.deinit();
+    h.queue.writeBuffer(buf, 0, std.mem.asBytes(&start));
+    const bgl = pipe.bindGroupLayout(0);
+    defer bgl.deinit();
+    const group = try h.device.createBindGroup(.{ .layout = bgl, .entries = &.{.bufferEntry(0, buf, 0, gpu.whole_size)} });
+    defer group.deinit();
+    const enc = try h.device.createCommandEncoder(null);
+    defer enc.deinit();
+    const pass = try enc.beginComputePass(.{});
+    pass.setPipeline(pipe);
+    pass.setBindGroup(0, group);
+    pass.dispatchWorkgroups(2, 1, 1);
+    pass.end();
+    pass.deinit();
+    try h.submitAndWait(enc);
+    const bytes = try h.readBuffer(alloc, buf, @sizeOf(T));
+    defer alloc.free(bytes);
+    var got: T = undefined;
+    @memcpy(std.mem.asBytes(&got), bytes);
+    try std.testing.expectEqual(@as(usize, 0), h.error_count);
+    return got;
+}
+
+test "atomics: every atomic function on storage memory, from 128 invocations of two workgroups" {
+    var h: Headless = undefined;
+    try startHeadless(&h, .{});
+    defer h.deinit();
+    // The words in the order of the shader's `R`: each starts at the identity of its operation.
+    const R = extern struct { add: u32, sub: u32, umax: u32, umin: u32, or_: u32, xor: u32, and_: u32, smax: i32, smin: i32, xchg: u32, stored: u32 };
+    const start = R{ .add = 0, .sub = 1000, .umax = 0, .umin = 0xffff_ffff, .or_ = 0, .xor = 0, .and_ = 0xffff_ffff, .smax = std.math.minInt(i32), .smin = std.math.maxInt(i32), .xchg = 0xffff_ffff, .stored = 0 };
+    const got = try runAtomics(&h, R, wgz_shaders.atomics_storage, start);
+    try std.testing.expectEqual(@as(u32, 128), got.add);
+    try std.testing.expectEqual(@as(u32, 1000 - 128), got.sub);
+    try std.testing.expectEqual(@as(u32, 127), got.umax);
+    try std.testing.expectEqual(@as(u32, 5), got.umin);
+    try std.testing.expectEqual(@as(u32, 0xffff_ffff), got.or_);
+    // 0 ^ 1 ^ ... ^ 127 is 0, and every bit of the mask is cleared by some invocation.
+    try std.testing.expectEqual(@as(u32, 0), got.xor);
+    try std.testing.expectEqual(@as(u32, 0), got.and_);
+    try std.testing.expectEqual(@as(i32, 63), got.smax);
+    try std.testing.expectEqual(@as(i32, -64), got.smin);
+    try std.testing.expect(got.xchg < 128);
+    try std.testing.expectEqual(@as(u32, 7), got.stored);
+}
+
+test "atomics: one of 128 invocations wins a compare-exchange and leaves its number plus one" {
+    var h: Headless = undefined;
+    try startHeadless(&h, .{});
+    defer h.deinit();
+    // naga's SPIR-V front end panics on the instruction's result (`Expression is not cached`), so wgpu-native takes this one as WGSL.
+    if (gpu.impl == .wgpu_native and @import("shader_abi").format != .wgsl) return error.SkipZigTest;
+    const R = extern struct { slot: u32, winners: u32 };
+    const got = try runAtomics(&h, R, wgz_shaders.atomics_compare_exchange, .{ .slot = 0, .winners = 0 });
+    try std.testing.expectEqual(@as(u32, 1), got.winners);
+    try std.testing.expect(got.slot >= 1 and got.slot <= 128);
+}
+
+/// Whether a workgroup atomic misbehaves on this device: wgpu-native on lavapipe (Mesa 25.0.7) does not zero a workgroup variable
+/// that is used atomically (the port zeroes it by code, `spirv/emit.zig`).
+fn lavapipeWorkgroupAtomics(h: *const Headless) bool {
+    return gpu.impl != .port and h.info.backend == .vulkan and std.mem.indexOf(u8, h.info.name(), "llvmpipe") != null;
+}
+
+test "atomics: a workgroup atomic starts at zero, takes 64 adds and is read by atomicLoad after a barrier" {
+    var h: Headless = undefined;
+    try startHeadless(&h, .{});
+    defer h.deinit();
+    if (lavapipeWorkgroupAtomics(&h)) return error.SkipZigTest;
+    // Each workgroup's first invocation adds its 64 times 2.
+    try std.testing.expectEqual(@as(u32, 256), try runAtomics(&h, u32, wgz_shaders.atomics_workgroup, 0));
+}
+
+test "atomics: workgroupUniformLoad of a workgroup atomic gives every invocation the sum" {
+    var h: Headless = undefined;
+    try startHeadless(&h, .{});
+    defer h.deinit();
+    if (lavapipeWorkgroupAtomics(&h)) return error.SkipZigTest;
+    try std.testing.expectEqual(@as(u32, 2 * 64 * 3), try runAtomics(&h, u32, wgz_shaders.atomics_uniform_load, 0));
+}
+
 /// The features the port must report on the devices wgz is tested on (`docs/design/native-features.md`, "Presence, measured"):
 /// lavapipe on Linux, the Intel Arc 140T on Vulkan, and the Arc and WARP on D3D12. A slice that lands a feature adds it to the
 /// rows of the devices that have it, so a test that skips itself for want of the feature fails there instead.

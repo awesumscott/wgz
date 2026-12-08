@@ -1,0 +1,113 @@
+; SPIR-V 1.3, bound 73
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %69 "main" %66
+OpExecutionMode %69 LocalSize 1 1 1
+OpName %5 "local_invocation_index"
+OpName %15 "w"
+OpName %21 "s"
+OpName %47 "__atomic_compare_exchange_result_u32"
+OpMemberName %47 0 "old_value"
+OpMemberName %47 1 "exchanged"
+OpName %55 "T"
+OpMemberName %55 0 "a"
+OpMemberName %55 1 "b"
+OpName %57 "t"
+OpName %1 "main"
+OpName %66 "local_invocation_index"
+OpMemberDecorate %19 0 Offset 0
+OpDecorate %19 Block
+OpDecorate %21 DescriptorSet 0
+OpDecorate %21 Binding 0
+OpDecorate %54 ArrayStride 4
+OpMemberDecorate %55 0 Offset 0
+OpMemberDecorate %55 1 Offset 4
+OpDecorate %55 Block
+OpDecorate %57 DescriptorSet 0
+OpDecorate %57 Binding 1
+OpDecorate %66 BuiltIn LocalInvocationIndex
+%2 = OpTypeVoid
+%3 = OpTypeInt 32 0
+%4 = OpTypeFunction %2 %3
+%7 = OpConstant %3 0
+%8 = OpTypeBool
+%13 = OpTypeInt 32 1
+%14 = OpTypePointer Workgroup %13
+%15 = OpVariable %14 Workgroup
+%16 = OpConstant %13 0
+%17 = OpConstant %3 2
+%18 = OpConstant %3 264
+%19 = OpTypeStruct %3
+%20 = OpTypePointer StorageBuffer %19
+%21 = OpVariable %20 StorageBuffer
+%23 = OpTypePointer StorageBuffer %3
+%24 = OpConstant %3 1
+%32 = OpConstant %3 3
+%47 = OpTypeStruct %3 %8
+%51 = OpConstant %13 1
+%53 = OpConstant %3 4
+%54 = OpTypeArray %13 %53
+%55 = OpTypeStruct %3 %54
+%56 = OpTypePointer StorageBuffer %55
+%57 = OpVariable %56 StorageBuffer
+%61 = OpTypePointer StorageBuffer %54
+%63 = OpTypePointer StorageBuffer %13
+%67 = OpTypePointer Input %3
+%66 = OpVariable %67 Input
+%68 = OpTypeFunction %2
+%1 = OpFunction %2 0 %4
+%5 = OpFunctionParameter %3
+%6 = OpLabel
+%9 = OpIEqual %8 %5 %7
+OpSelectionMerge %12 0
+OpBranchConditional %9 %10 %11
+%10 = OpLabel
+OpAtomicStore %15 %17 %7 %16
+OpBranch %12
+%11 = OpLabel
+OpBranch %12
+%12 = OpLabel
+OpControlBarrier %17 %17 %18
+%22 = OpAccessChain %23 %21 %7
+%25 = OpAtomicLoad %3 %22 %24 %7
+%26 = OpAccessChain %23 %21 %7
+OpAtomicStore %26 %24 %7 %24
+%27 = OpAccessChain %23 %21 %7
+%28 = OpAtomicIAdd %3 %27 %24 %7 %17
+%29 = OpAccessChain %23 %21 %7
+%30 = OpAtomicISub %3 %29 %24 %7 %17
+%31 = OpAccessChain %23 %21 %7
+%33 = OpAtomicUMax %3 %31 %24 %7 %32
+%34 = OpAccessChain %23 %21 %7
+%35 = OpAtomicUMin %3 %34 %24 %7 %32
+%36 = OpAccessChain %23 %21 %7
+%37 = OpAtomicAnd %3 %36 %24 %7 %32
+%38 = OpAccessChain %23 %21 %7
+%39 = OpAtomicOr %3 %38 %24 %7 %32
+%40 = OpAccessChain %23 %21 %7
+%41 = OpAtomicXor %3 %40 %24 %7 %32
+%42 = OpAccessChain %23 %21 %7
+%43 = OpAtomicExchange %3 %42 %24 %7 %32
+%44 = OpAccessChain %23 %21 %7
+%45 = OpAtomicCompareExchange %3 %44 %24 %7 %7 %17 %24
+%46 = OpIEqual %8 %45 %24
+%48 = OpCompositeConstruct %47 %45 %46
+%49 = OpCompositeExtract %3 %48 0
+%50 = OpCompositeExtract %8 %48 1
+%52 = OpAtomicIAdd %13 %15 %17 %7 %51
+%58 = OpAccessChain %23 %57 %7
+%59 = OpAtomicIAdd %3 %58 %24 %7 %24
+%60 = OpAccessChain %61 %57 %24
+%62 = OpAccessChain %63 %60 %17
+%64 = OpAtomicLoad %13 %62 %24 %7
+OpControlBarrier %17 %17 %18
+%65 = OpAtomicLoad %13 %15 %17 %7
+OpControlBarrier %17 %17 %18
+OpReturn
+OpFunctionEnd
+%69 = OpFunction %2 0 %68
+%70 = OpLabel
+%71 = OpLoad %3 %66
+%72 = OpFunctionCall %2 %1 %71
+OpReturn
+OpFunctionEnd
