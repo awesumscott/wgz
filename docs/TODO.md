@@ -693,7 +693,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M99D2W1W` Port split: empty check-style's not_yet_split list
+- [s] `01M99D2W1W` Port split: empty check-style's not_yet_split list
 
   <details><summary>After B8, 15 files remain on check-style's not_yet_split list. They…</summary>
 
