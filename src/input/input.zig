@@ -623,6 +623,13 @@ pub fn phaseFromPointerMessage(msg: u32) ?PointerPhase {
     };
 }
 
+/// Phase for a WM_POINTER* message whose POINTER_INFO carries `flags`: `phaseFromPointerMessage`, except that an up with
+/// POINTER_FLAG_CANCELED (a contact the system withdrew, such as a rejected palm) is `cancel`, as Android's `FLAG_CANCELED`.
+pub fn phaseFromPointer(msg: u32, flags: u32) ?PointerPhase {
+    const phase = phaseFromPointerMessage(msg) orelse return null;
+    return if (phase == .up and flags & pf.canceled != 0) .cancel else phase;
+}
+
 // ---------------------------------------------------------------- keyboard mappings
 
 const Pair = struct { u8, Key };
@@ -1004,6 +1011,15 @@ test "pointer flag and change mappings" {
     try std.testing.expect(m.primary and m.x2 and !m.middle);
     try std.testing.expectEqual(@as(?PointerPhase, .down), phaseFromPointerMessage(wm.pointerdown));
     try std.testing.expectEqual(@as(?PointerPhase, null), phaseFromPointerMessage(0x0100));
+}
+
+test "phaseFromPointer: a canceled up is cancel, the flag changes no other phase" {
+    try std.testing.expectEqual(@as(?PointerPhase, .cancel), phaseFromPointer(wm.pointerup, pf.canceled));
+    try std.testing.expectEqual(@as(?PointerPhase, .up), phaseFromPointer(wm.pointerup, 0));
+    try std.testing.expectEqual(@as(?PointerPhase, .move), phaseFromPointer(wm.pointerupdate, pf.canceled | pf.incontact));
+    try std.testing.expectEqual(@as(?PointerPhase, .leave), phaseFromPointer(wm.pointerleave, pf.canceled));
+    try std.testing.expectEqual(@as(?PointerPhase, .cancel), phaseFromPointer(wm.pointercapturechanged, 0));
+    try std.testing.expectEqual(@as(?PointerPhase, null), phaseFromPointer(0x0100, pf.canceled));
 }
 
 test "keyFromScan: main block, rows and function keys" {

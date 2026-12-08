@@ -799,7 +799,7 @@ fn deliver(rig: *Rig, inj: *touch_inject.Injector, cs: []const touch_inject.Cont
     var quiet: u32 = 0;
     var seen = rig.child.input.pushedTotal();
     const cadence_ms = 8;
-    while (if (cs[0].phase == .up) waited < 3000 and (rig.child.input.pushedTotal() - before < n or quiet < 50) else waited < cadence_ms) {
+    while (if (cs[0].phase == .up or cs[0].phase == .cancel) waited < 3000 and (rig.child.input.pushedTotal() - before < n or quiet < 50) else waited < cadence_ms) {
         sync.sleepMs(4);
         waited += 4;
         _ = rig.host.pump();
@@ -889,11 +889,12 @@ extern "user32" fn SetWindowLongPtrW(win32.HWND, i32, isize) callconv(.winapi) i
 extern "user32" fn CallWindowProcW(WNDPROC, win32.HWND, u32, usize, isize) callconv(.winapi) isize;
 
 fn recordProc(hwnd: win32.HWND, msg: u32, wparam: usize, lparam: isize) callconv(.winapi) isize {
-    if (input.phaseFromPointerMessage(msg)) |phase| record: {
+    if (input.phaseFromPointerMessage(msg) != null) record: {
         // What `onPointer` reads for the same message.
         const id: u32 = @truncate(wparam & 0xFFFF);
         var pi: win32.POINTER_INFO = undefined;
         if (win32.GetPointerInfo(id, &pi) == 0 or input.kindFromWin(pi.pointerType) != .touch) break :record;
+        const phase = input.phaseFromPointer(msg, pi.pointerFlags).?;
         sent.add(id, phase, @floatFromInt(pi.ptPixelLocation.x)) catch |e| {
             if (sent_error == null) sent_error = e;
         };
@@ -1003,6 +1004,100 @@ test "multi-touch: 2 injected contacts each get a down and an up with a stable d
 
 test "multi-touch: 80 injected contacts each get a down and an up with a stable distinct id, none dropped" {
     try multiTouchDrained(80);
+}
+
+/// What `fakePointerInfo` reports for every pointer id: the test sets it before each synthesized `WM_POINTER*` message.
+var fake_pointer: win32.POINTER_INFO = std.mem.zeroes(win32.POINTER_INFO);
+
+fn fakePointerInfo(id: u32, pi: *win32.POINTER_INFO) callconv(.winapi) i32 {
+    pi.* = fake_pointer;
+    pi.pointerId = id;
+    return 1;
+}
+
+extern "user32" fn GetCapture() callconv(.winapi) ?win32.HWND;
+
+/// Sends `msg` for pointer 7 of `kind` (a POINTER_INPUT_TYPE) with `flags`, as `GetPointerInfo` would describe it.
+fn sendPointer(rig: *Rig, msg: u32, kind: u32, flags: u32, change: u32) void {
+    fake_pointer = std.mem.zeroes(win32.POINTER_INFO);
+    fake_pointer.pointerType = kind;
+    fake_pointer.pointerFlags = flags;
+    fake_pointer.ButtonChangeType = change;
+    rig.send(msg, 7, 0);
+}
+
+fn popPointer(rig: *Rig) !input.PointerEvent {
+    const ev = rig.child.input.pop() orelse return error.NoEvent;
+    return switch (ev) {
+        .pointer => |p| p,
+        else => error.NotAPointerEvent,
+    };
+}
+
+test "pointer: an up with POINTER_FLAG_CANCELED is cancel, out of contact, and the system's leave follows it" {
+    var rig = try Rig.initOpts(false);
+    defer rig.deinit();
+    rig.child.pointer_source = fakePointerInfo;
+    const pf = input.pf;
+    const touch = 2;
+    sendPointer(&rig, input.wm.pointerenter, touch, 0x2, 0);
+    sendPointer(&rig, input.wm.pointerdown, touch, 0x2 | pf.incontact | pf.first, 1);
+    sendPointer(&rig, input.wm.pointerup, touch, pf.canceled, 2);
+    sendPointer(&rig, input.wm.pointerleave, touch, 0, 0);
+    try std.testing.expectEqual(input.PointerPhase.enter, (try popPointer(&rig)).phase);
+    try std.testing.expectEqual(input.PointerPhase.down, (try popPointer(&rig)).phase);
+    const c = try popPointer(&rig);
+    try std.testing.expectEqual(input.PointerPhase.cancel, c.phase);
+    try std.testing.expectEqual(input.PointerKind.touch, c.kind);
+    try std.testing.expectEqual(@as(u32, 7), c.id);
+    try std.testing.expect(!c.in_contact and !c.buttons.any());
+    try std.testing.expectEqual(@as(f32, 0), c.pressure);
+    try std.testing.expectEqual(input.PointerPhase.leave, (try popPointer(&rig)).phase);
+    try std.testing.expect(rig.child.input.pop() == null);
+
+    // A plain up is still up.
+    sendPointer(&rig, input.wm.pointerdown, touch, 0x2 | pf.incontact | pf.first, 1);
+    sendPointer(&rig, input.wm.pointerup, touch, 0, 2);
+    try std.testing.expectEqual(input.PointerPhase.down, (try popPointer(&rig)).phase);
+    try std.testing.expectEqual(input.PointerPhase.up, (try popPointer(&rig)).phase);
+}
+
+test "pointer: a cancelled mouse up releases the capture its down took" {
+    var rig = try Rig.initOpts(false);
+    defer rig.deinit();
+    rig.child.pointer_source = fakePointerInfo;
+    const mouse = 4;
+    sendPointer(&rig, input.wm.pointerdown, mouse, 0x2 | input.pf.incontact | input.pf.first, 1);
+    try std.testing.expectEqual(@as(?win32.HWND, rig.child.hwnd), GetCapture());
+    sendPointer(&rig, input.wm.pointerup, mouse, input.pf.canceled, 2);
+    try std.testing.expectEqual(@as(?win32.HWND, null), GetCapture());
+    try std.testing.expectEqual(input.PointerPhase.down, (try popPointer(&rig)).phase);
+    try std.testing.expectEqual(input.PointerPhase.cancel, (try popPointer(&rig)).phase);
+}
+
+test "touch: an up the system cancels (POINTER_FLAG_CANCELED) is cancel then leave, never up" {
+    var t = try touchRig(1);
+    defer t.rig.deinit();
+    defer t.inj.destroy();
+    t.rig.drain();
+    try report(&t.rig, &t.inj, 1, .down, 0);
+    try report(&t.rig, &t.inj, 1, .update, 1);
+    try report(&t.rig, &t.inj, 1, .cancel, 1);
+    var phases: [16]input.PointerPhase = undefined;
+    var n: usize = 0;
+    while (t.rig.child.input.pop()) |ev| switch (ev) {
+        .pointer => |p| if (p.kind == .touch and p.phase != .move) {
+            if (n == phases.len) return error.TooManyEvents;
+            phases[n] = p.phase;
+            n += 1;
+            if (p.phase == .cancel) {
+                try std.testing.expect(!p.in_contact and !p.buttons.any());
+                try std.testing.expectEqual(@as(f32, 0), p.pressure);
+            }
+        },
+        else => {},
+    };
+    try std.testing.expectEqualSlices(input.PointerPhase, &.{ .enter, .down, .cancel, .leave }, phases[0..n]);
 }
 
 test "multi-touch: 2 contacts never drained across many reports still lose no down or up" {

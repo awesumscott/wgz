@@ -49,6 +49,7 @@ const flag_incontact = 0x4;
 const flag_down = 0x10000;
 const flag_update = 0x20000;
 const flag_up = 0x40000;
+const flag_canceled = 0x8000;
 
 /// Most contacts one `Injector` can carry: `input.max_contacts`, the most wgz's queues guarantee to deliver undrained.
 pub const max_contacts = input.max_contacts;
@@ -61,8 +62,8 @@ pub const per_device = 2;
 
 const max_devices = max_contacts / per_device;
 
-/// What one contact does in a report.
-pub const Phase = enum { down, update, up };
+/// What one contact does in a report: `cancel` lifts it as withdrawn (an up with POINTER_FLAG_CANCELED, as palm rejection does).
+pub const Phase = enum { down, update, up, cancel };
 
 /// One contact in a report. `id` is the caller's contact number (stable across the reports of one touch); `x`, `y` are screen pixels.
 pub const Contact = struct { id: u32, x: i32, y: i32, phase: Phase };
@@ -133,6 +134,7 @@ fn pointerInfo(c: Contact) POINTER_TYPE_INFO {
         .down => flag_new | flag_inrange | flag_incontact | flag_down,
         .update => flag_inrange | flag_incontact | flag_update,
         .up => flag_up,
+        .cancel => flag_up | flag_canceled,
     };
     pi.ptPixelLocation = .{ .x = c.x, .y = c.y };
     pi.ptPixelLocationRaw = .{ .x = c.x, .y = c.y };
