@@ -863,6 +863,14 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
+- [ ] `01M9BPBAZ` Coverage: the 4 fake lines the arc gate left, and raise the baseline
+
+  <details><summary>The arc gate at 2313460 measured 99.99%: 2 uncovered lines in…</summary>
+
+  The arc gate at 2313460 measured 99.99%: 2 uncovered lines in port/d3d12/fake_d3d12.zig and 2 in port/vulkan/fake_vk.zig. --check passes within its 0.1 tolerance, but the target is 100%. Find the lines (tools/coverage.sh prints the per-file list; the line numbers are in the kcov output under COV_OUT), then cover them, or delete or make reachable the ones that can't be reached. Never exclude a line. Then raise coverage-baseline.json with --update, since the baseline still counts 27575 lines from before D3D12 was measured.
+
+  </details>
+
 - [?] `01M6SABMM` (seq 13) Metal backend for the port: MSL compiled on device, a Mac-built metallib, or no Apple target?
 
   <details><summary>MSL on the device puts a compiler back in the runtime path; a metallib…</summary>
