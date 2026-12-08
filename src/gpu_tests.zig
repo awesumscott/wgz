@@ -1445,9 +1445,18 @@ test "shader-f16: f16 read from a storage buffer, computed with, converted to an
 /// The features the port must report on the devices wgz is tested on (`docs/design/native-features.md`, "Presence, measured"):
 /// lavapipe on Linux, the Intel Arc 140T on Vulkan, and the Arc and WARP on D3D12. A slice that lands a feature adds it to the
 /// rows of the devices that have it, so a test that skips itself for want of the feature fails there instead.
-const presence = [_]struct { name: []const u8, backend: gpu.BackendType, features: []const gpu.Feature }{
+const presence = [_]struct {
+    name: []const u8,
+    backend: gpu.BackendType,
+    /// The row is for an Android build, where the same adapter name is another device's (a gfxstream guest, not the driver).
+    android: bool = false,
+    features: []const gpu.Feature,
+    /// Features the device must not report, where it lacks what they need: a row that lists none of them is not just stale.
+    absent: []const gpu.Feature = &.{},
+}{
     .{ .name = "llvmpipe", .backend = .vulkan, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count, .binding_arrays, .depth_clip_control, .clip_distances, .dual_source_blending } },
     .{ .name = "Arc(TM) 140T", .backend = .vulkan, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .texture_formats_tier1, .texture_formats_tier2, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count, .binding_arrays, .depth_clip_control, .clip_distances, .dual_source_blending, .shader_f16 } },
+    .{ .name = "Arc(TM) 140T", .backend = .vulkan, .android = true, .features = &.{ .timestamp_query, .texture_formats_tier1, .texture_formats_tier2, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count, .depth_clip_control, .clip_distances, .dual_source_blending, .shader_f16 }, .absent = &.{ .timestamp_query_inside_passes, .binding_arrays } },
     .{ .name = "Arc(TM) 140T", .backend = .d3d12, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .texture_formats_tier1, .texture_formats_tier2, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count, .binding_arrays, .depth_clip_control, .clip_distances, .dual_source_blending, .shader_f16 } },
     .{ .name = "Microsoft Basic Render Driver", .backend = .d3d12, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .texture_formats_tier1, .texture_formats_tier2, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count, .binding_arrays, .depth_clip_control, .clip_distances, .dual_source_blending, .shader_f16 } },
 };
@@ -1541,20 +1550,21 @@ test "the port reports the presence table's features on lavapipe, the Arc and WA
     var h: Headless = undefined;
     try startHeadless(&h, .{});
     defer h.deinit();
+    const android = @import("builtin").target.abi.isAndroid();
     const row = for (presence) |r| {
-        if (r.backend == h.info.backend and std.mem.indexOf(u8, h.info.name(), r.name) != null) break r;
+        if (r.backend == h.info.backend and r.android == android and std.mem.indexOf(u8, h.info.name(), r.name) != null) break r;
     } else return error.SkipZigTest;
     const have = h.adapter.features();
-    // The Arc is also the a2-api35 emulator's GPU (gfxstream), where the port leaves inside-pass timestamps out by design
-    // (docs/design/android.md, "Mobile and the feature tiers").
-    const android = @import("builtin").target.abi.isAndroid();
-    if (android) try std.testing.expect(!have.contains(.timestamp_query_inside_passes));
+    for (row.absent) |f| if (have.contains(f)) {
+        std.debug.print("{s} reports {t}\n", .{ h.info.name(), f });
+        return error.TestExpectedEqual;
+    };
     // A run forced onto the Vulkan 1.1 path (`WGZ_VK_FORCE_1_1=1`, the port's own tests) has no Vulkan 1.2 feature, so no
     // `multi_draw_indirect_count` and no `binding_arrays`.
     const on_1_1 = h.info.backend == .vulkan and if (std.c.getenv("WGZ_VK_FORCE_1_1")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
     const vulkan_1_2 = gpu.FeatureSet.initMany(&.{ .multi_draw_indirect_count, .binding_arrays });
     if (on_1_1) try std.testing.expect(!have.contains(.multi_draw_indirect_count) and !have.contains(.binding_arrays));
-    for (row.features) |f| if (!(android and f == .timestamp_query_inside_passes) and !(on_1_1 and vulkan_1_2.contains(f)) and !have.contains(f)) {
+    for (row.features) |f| if (!(on_1_1 and vulkan_1_2.contains(f)) and !have.contains(f)) {
         std.debug.print("{s} does not report {t}\n", .{ h.info.name(), f });
         return error.TestExpectedEqual;
     };
