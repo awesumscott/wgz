@@ -743,7 +743,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M9AV4Z7` Win32: a canceled pointer up (POINTER_FLAG_CANCELED) is reported as up, not cancel
+- [s] `01M9AV4Z7` Win32: a canceled pointer up (POINTER_FLAG_CANCELED) is reported as up, not cancel
 
   <details><summary>Found by the flaky-test lane: Win32 reports WM_POINTERUP with…</summary>
 
