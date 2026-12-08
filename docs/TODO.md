@@ -299,7 +299,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M976E04` Native tier N13: subgroups
+- [s] `01M976E04` Native tier N13: subgroups
 
   <details><summary>Accepts: cases, spirv-val, an exec test on wgpu-native and the port.</summary>
 
@@ -311,7 +311,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M976E07` Native tier N14: WGSL atomics, then shader_int64 and 64-bit atomics
+- [s] `01M976E07` Native tier N14: WGSL atomics, then shader_int64 and 64-bit atomics
 
   <details><summary>Accepts: atomics cases and exec tests on both implementations first;…</summary>
 
@@ -322,6 +322,8 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
   Once D3D12 B7 has landed, this slice includes the D3D12 lowering of d3d12-backend.md (Native features on D3D12) and its equivalence tile runs on the D3D12 legs; before that D3D12 reports the feature absent and B10 catches up.
 
   Also: workgroupUniformLoad's atomic overload (ptr&lt;workgroup, atomic&lt;T>>). 01M98RZ50 left it out because the front end has no atomic types yet.
+
+  Part 1 built (c2b12e8): WGSL atomics on i32/u32 in workgroup and storage memory, all 11 functions, and workgroupUniformLoad's atomic overload, on SPIR-V and DXIL. Part 2, shader_int64 and 64-bit atomics, is filed as its own task. Note: the lane wrote these tests alongside the code, not before it.
 
   </details>
 
@@ -855,7 +857,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M9BNZ7D` Docs: wgsl-front-end.md inventory for f16
+- [s] `01M9BNZ7D` Docs: wgsl-front-end.md inventory for f16
 
   <details><summary>N12 left the wgsl-front-end.md inventory without f16: types, h…</summary>
 
@@ -876,6 +878,14 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
   <details><summary>Found by the gate-fix lane after merging N11/N12: `zig build…</summary>
 
   Found by the gate-fix lane after merging N11/N12: `zig build test-windows -Dgpu-impl=wgpu_native` fails 2 tests. spirv_naga_tests "naga accepts the SPIR-V of every accept case the emitter can write" fails with naga reporting "Entry point a at Vertex is invalid" and "Type [0] '' is invalid", and spirv_exec_tests "every run line agrees across the legs" fails as well. N11 and N12 added SPIR-V for clip distances, dual-source blending and f16. First find out whether spirv-val accepts those modules. If the SPIR-V is valid and naga refuses it (as with StorageInputOutput16), list each case in naga_refuses with naga's reason, as the other refusals are. If the SPIR-V is wrong, fix the emitter. Check the f16 exec lines the same way. The gate's winnative leg must pass.
+
+  </details>
+
+- [ ] `01M9BYG85` Native tier N14b: shader_int64 and 64-bit atomics
+
+  <details><summary>The second half of N14: i64/u64 types and literals, shader_int64,…</summary>
+
+  The second half of N14: i64/u64 types and literals, shader_int64, shader_int64_atomics, and atomic&lt;i64|u64>. Lower on Vulkan (shaderInt64, shaderBufferInt64Atomics/shaderSharedInt64Atomics) and on D3D12 (Int64ShaderOps, the 64-bit atomics options), with the 64-bit equivalence test from N14's acceptance. native-features.md records what remains after part 1. Design: docs/design/native-features.md.
 
   </details>
 

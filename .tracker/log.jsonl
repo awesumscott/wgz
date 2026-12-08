@@ -894,3 +894,11 @@
 {"op":"setPriority","id":"01M9BVZ81WAE0EC6JPAHABY9Z8","priority":20,"ts":1796768505917}
 {"op":"in","task":"01M9BVZ81WAE0EC6JPAHABY9Z8","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":0,"ts":1796768505917}
 {"op":"setState","id":"01M9BVZ81WAE0EC6JPAHABY9Z8","state":"submitted","ts":1796770943945}
+{"op":"setState","id":"01M9BNZ7D6K3DEM2S188E6H853","state":"submitted","ts":1796771160143}
+{"op":"setState","id":"01M976E04TWBCT7XAPPEFSVWB5","state":"submitted","ts":1796771160167}
+{"op":"appendBody","id":"01M976E07KHE1GFAY99FW7MXHY","text":"Part 1 built (c2b12e8): WGSL atomics on i32/u32 in workgroup and storage memory, all 11 functions, and workgroupUniformLoad's atomic overload, on SPIR-V and DXIL. Part 2, shader_int64 and 64-bit atomics, is filed as its own task. Note: the lane wrote these tests alongside the code, not before it.","ts":1796771160188}
+{"op":"setState","id":"01M976E07KHE1GFAY99FW7MXHY","state":"submitted","ts":1796771160208}
+{"op":"add","id":"01M9BYG85410D45EV0SA0GY0TB","title":"Native tier N14b: shader_int64 and 64-bit atomics","body":"The second half of N14: i64/u64 types and literals, shader_int64, shader_int64_atomics, and atomic<i64|u64>. Lower on Vulkan (shaderInt64, shaderBufferInt64Atomics/shaderSharedInt64Atomics) and on D3D12 (Int64ShaderOps, the 64-bit atomics options), with the 64-bit equivalence test from N14's acceptance. native-features.md records what remains after part 1. Design: docs/design/native-features.md.","tags":[],"short":"01M9BYG85","ts":1796771160228}
+{"op":"setPriority","id":"01M9BYG85410D45EV0SA0GY0TB","priority":85,"ts":1796771160228}
+{"op":"in","task":"01M9BYG85410D45EV0SA0GY0TB","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":0,"ts":1796771160228}
+{"op":"dep","from":"01M9BYG85410D45EV0SA0GY0TB","to":"01M976E07KHE1GFAY99FW7MXHY","ts":1796771160228}
