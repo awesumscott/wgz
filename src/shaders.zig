@@ -468,6 +468,49 @@ pub const f16_compute =
     \\}
 ;
 
+/// A fragment shader whose colour is its pixel's quad neighbours' coordinates over 128: across x, across y and diagonally, with the
+/// quad operations (`subgroups`); alpha is the largest of the subgroup's ones. The fallback computes the same from the coordinate,
+/// since a pixel's quad neighbour is the pixel with the low bit of x, of y or of both flipped.
+pub const acid_subgroup_quad = "enable subgroups;\n" ++ prelude ++
+    \\@fragment fn fs(@builtin(position) p: vec4f) -> @location(0) vec4f {
+    \\  return vec4f(quadSwapX(p.x), quadSwapY(p.y), quadSwapDiagonal(p.x), subgroupMax(128.0)) / 128.0;
+    \\}
+;
+
+/// The same without the extension.
+pub const acid_subgroup_fallback = prelude ++
+    \\@fragment fn fs(@builtin(position) p: vec4f) -> @location(0) vec4f {
+    \\  let c = vec2u(p.xy);
+    \\  return vec4f(f32(c.x ^ 1u) + 0.5, f32(c.y ^ 1u) + 0.5, f32(c.x ^ 1u) + 0.5, 128.0) / 128.0;
+    \\}
+;
+
+/// For invocation `i` of 64, the subgroup's size and the invocation's lane in it, and the results of a reduction, the scans, the
+/// vote, the ballot, the broadcast, the shuffles and a quad swap over values the test knows from `i` alone (`subgroups`).
+pub const subgroup_compute =
+    \\enable subgroups;
+    \\struct Out { sid: u32, ss: u32, sum: u32, inclusive: u32, exclusive: u32, largest: u32, first: u32, xor1: u32, up1: u32, down1: u32, ballot: u32, all: u32, elect: u32, quad_x: u32 }
+    \\@group(0) @binding(0) var<storage, read_write> out: array<Out, 64>;
+    \\@compute @workgroup_size(64) fn main(@builtin(local_invocation_index) i: u32, @builtin(subgroup_invocation_id) sid: u32, @builtin(subgroup_size) ss: u32) {
+    \\  var o: Out;
+    \\  o.sid = sid;
+    \\  o.ss = ss;
+    \\  o.sum = subgroupAdd(i + 1u);
+    \\  o.inclusive = subgroupInclusiveAdd(1u);
+    \\  o.exclusive = subgroupExclusiveAdd(i + 1u);
+    \\  o.largest = subgroupMax(i);
+    \\  o.first = subgroupBroadcastFirst(i);
+    \\  o.xor1 = subgroupShuffleXor(i, 1u);
+    \\  o.up1 = subgroupShuffleUp(i, 1u);
+    \\  o.down1 = subgroupShuffleDown(i, 1u);
+    \\  o.ballot = subgroupBallot(sid % 2u == 0u).x;
+    \\  o.all = select(0u, 1u, subgroupAll(sid < ss));
+    \\  o.elect = select(0u, 1u, subgroupElect());
+    \\  o.quad_x = quadSwapX(i);
+    \\  out[i] = o;
+    \\}
+;
+
 /// Writes its immediates, a vec3 and the scalar packed after it, to words 0 to 3 of a storage buffer.
 pub const immediates_compute =
     \\requires immediate_address_space;

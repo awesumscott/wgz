@@ -4770,6 +4770,409 @@ OpFunctionEnd
 %79 = OpFunctionCall %2 %1 %78
 OpReturn
 OpFunctionEnd
+=== shader acid_subgroup_quad ===
+; SPIR-V 1.3, bound 62
+OpCapability Shader
+OpCapability GroupNonUniformQuad
+OpCapability GroupNonUniformArithmetic
+%21 = OpExtInstImport "GLSL.std.450"
+OpMemoryModel Logical GLSL450
+OpEntryPoint Vertex %51 "vs" %45 %47
+OpEntryPoint Fragment %58 "fs" %55 %57
+OpExecutionMode %58 OriginUpperLeft
+OpName %7 "i"
+OpName %9 "p"
+OpName %1 "vs"
+OpName %30 "p"
+OpName %2 "fs"
+OpName %45 "i"
+OpName %47 "result"
+OpName %55 "p"
+OpName %57 "result"
+OpDecorate %45 BuiltIn VertexIndex
+OpDecorate %47 BuiltIn Position
+OpDecorate %55 BuiltIn FragCoord
+OpDecorate %57 Location 0
+%3 = OpTypeFloat 32
+%4 = OpTypeVector %3 4
+%5 = OpTypeInt 32 0
+%6 = OpTypeFunction %4 %5
+%10 = OpTypeVector %3 2
+%11 = OpConstant %5 3
+%12 = OpTypeArray %10 %11
+%13 = OpTypePointer Function %12
+%14 = OpConstant %3 3212836864
+%15 = OpConstantComposite %10 %14 %14
+%16 = OpConstant %3 1077936128
+%17 = OpConstantComposite %10 %16 %14
+%18 = OpConstantComposite %10 %14 %16
+%19 = OpConstantComposite %12 %15 %17 %18
+%20 = OpConstant %5 2
+%24 = OpTypePointer Function %10
+%26 = OpConstant %3 0
+%27 = OpConstant %3 1065353216
+%29 = OpTypeFunction %4 %4
+%33 = OpConstant %5 0
+%36 = OpConstant %5 1
+%40 = OpConstant %3 1124073472
+%46 = OpTypePointer Input %5
+%45 = OpVariable %46 Input
+%48 = OpTypePointer Output %4
+%47 = OpVariable %48 Output
+%49 = OpTypeVoid
+%50 = OpTypeFunction %49
+%56 = OpTypePointer Input %4
+%55 = OpVariable %56 Input
+%57 = OpVariable %48 Output
+%1 = OpFunction %4 0 %6
+%7 = OpFunctionParameter %5
+%8 = OpLabel
+%9 = OpVariable %13 Function
+OpStore %9 %19
+%22 = OpExtInst %5 %21 UMin %7 %20
+%23 = OpAccessChain %24 %9 %22
+%25 = OpLoad %10 %23
+%28 = OpCompositeConstruct %4 %25 %26 %27
+OpReturnValue %28
+OpFunctionEnd
+%2 = OpFunction %4 0 %29
+%30 = OpFunctionParameter %4
+%31 = OpLabel
+%32 = OpCompositeExtract %3 %30 0
+%34 = OpGroupNonUniformQuadSwap %3 %11 %32 %33
+%35 = OpCompositeExtract %3 %30 1
+%37 = OpGroupNonUniformQuadSwap %3 %11 %35 %36
+%38 = OpCompositeExtract %3 %30 0
+%39 = OpGroupNonUniformQuadSwap %3 %11 %38 %20
+%41 = OpGroupNonUniformFMax %3 %11 0 %40
+%42 = OpCompositeConstruct %4 %34 %37 %39 %41
+%43 = OpCompositeConstruct %4 %40 %40 %40 %40
+%44 = OpFDiv %4 %42 %43
+OpReturnValue %44
+OpFunctionEnd
+%51 = OpFunction %49 0 %50
+%52 = OpLabel
+%53 = OpLoad %5 %45
+%54 = OpFunctionCall %4 %1 %53
+OpStore %47 %54
+OpReturn
+OpFunctionEnd
+%58 = OpFunction %49 0 %50
+%59 = OpLabel
+%60 = OpLoad %4 %55
+%61 = OpFunctionCall %4 %2 %60
+OpStore %57 %61
+OpReturn
+OpFunctionEnd
+=== shader acid_subgroup_fallback ===
+; SPIR-V 1.3, bound 85
+OpCapability Shader
+%21 = OpExtInstImport "GLSL.std.450"
+OpMemoryModel Logical GLSL450
+OpEntryPoint Vertex %74 "vs" %68 %70
+OpEntryPoint Fragment %81 "fs" %78 %80
+OpExecutionMode %81 OriginUpperLeft
+OpName %7 "i"
+OpName %9 "p"
+OpName %1 "vs"
+OpName %30 "p"
+OpName %2 "fs"
+OpName %68 "i"
+OpName %70 "result"
+OpName %78 "p"
+OpName %80 "result"
+OpDecorate %68 BuiltIn VertexIndex
+OpDecorate %70 BuiltIn Position
+OpDecorate %78 BuiltIn FragCoord
+OpDecorate %80 Location 0
+%3 = OpTypeFloat 32
+%4 = OpTypeVector %3 4
+%5 = OpTypeInt 32 0
+%6 = OpTypeFunction %4 %5
+%10 = OpTypeVector %3 2
+%11 = OpConstant %5 3
+%12 = OpTypeArray %10 %11
+%13 = OpTypePointer Function %12
+%14 = OpConstant %3 3212836864
+%15 = OpConstantComposite %10 %14 %14
+%16 = OpConstant %3 1077936128
+%17 = OpConstantComposite %10 %16 %14
+%18 = OpConstantComposite %10 %14 %16
+%19 = OpConstantComposite %12 %15 %17 %18
+%20 = OpConstant %5 2
+%24 = OpTypePointer Function %10
+%26 = OpConstant %3 0
+%27 = OpConstant %3 1065353216
+%29 = OpTypeFunction %4 %4
+%33 = OpTypeBool
+%34 = OpTypeVector %33 2
+%36 = OpConstantComposite %10 %26 %26
+%38 = OpConstant %3 1333788671
+%39 = OpConstantComposite %10 %38 %38
+%42 = OpTypeVector %5 2
+%44 = OpConstant %3 1333788672
+%45 = OpConstantComposite %10 %44 %44
+%47 = OpConstant %5 4294967295
+%48 = OpConstantComposite %42 %47 %47
+%51 = OpConstant %5 1
+%54 = OpConstant %3 1056964608
+%64 = OpConstant %3 1124073472
+%69 = OpTypePointer Input %5
+%68 = OpVariable %69 Input
+%71 = OpTypePointer Output %4
+%70 = OpVariable %71 Output
+%72 = OpTypeVoid
+%73 = OpTypeFunction %72
+%79 = OpTypePointer Input %4
+%78 = OpVariable %79 Input
+%80 = OpVariable %71 Output
+%1 = OpFunction %4 0 %6
+%7 = OpFunctionParameter %5
+%8 = OpLabel
+%9 = OpVariable %13 Function
+OpStore %9 %19
+%22 = OpExtInst %5 %21 UMin %7 %20
+%23 = OpAccessChain %24 %9 %22
+%25 = OpLoad %10 %23
+%28 = OpCompositeConstruct %4 %25 %26 %27
+OpReturnValue %28
+OpFunctionEnd
+%2 = OpFunction %4 0 %29
+%30 = OpFunctionParameter %4
+%31 = OpLabel
+%32 = OpVectorShuffle %10 %30 %30 0 1
+%35 = OpFOrdEqual %34 %32 %32
+%37 = OpSelect %10 %35 %32 %36
+%40 = OpExtInst %10 %21 FMax %37 %36
+%41 = OpExtInst %10 %21 FMin %40 %39
+%43 = OpConvertFToU %42 %41
+%46 = OpFOrdGreaterThanEqual %34 %37 %45
+%49 = OpSelect %42 %46 %48 %43
+%50 = OpCompositeExtract %5 %49 0
+%52 = OpBitwiseXor %5 %50 %51
+%53 = OpConvertUToF %3 %52
+%55 = OpFAdd %3 %53 %54
+%56 = OpCompositeExtract %5 %49 1
+%57 = OpBitwiseXor %5 %56 %51
+%58 = OpConvertUToF %3 %57
+%59 = OpFAdd %3 %58 %54
+%60 = OpCompositeExtract %5 %49 0
+%61 = OpBitwiseXor %5 %60 %51
+%62 = OpConvertUToF %3 %61
+%63 = OpFAdd %3 %62 %54
+%65 = OpCompositeConstruct %4 %55 %59 %63 %64
+%66 = OpCompositeConstruct %4 %64 %64 %64 %64
+%67 = OpFDiv %4 %65 %66
+OpReturnValue %67
+OpFunctionEnd
+%74 = OpFunction %72 0 %73
+%75 = OpLabel
+%76 = OpLoad %5 %68
+%77 = OpFunctionCall %4 %1 %76
+OpStore %70 %77
+OpReturn
+OpFunctionEnd
+%81 = OpFunction %72 0 %73
+%82 = OpLabel
+%83 = OpLoad %4 %78
+%84 = OpFunctionCall %4 %2 %83
+OpStore %80 %84
+OpReturn
+OpFunctionEnd
+=== shader subgroup_compute ===
+; SPIR-V 1.3, bound 101
+OpCapability Shader
+OpCapability GroupNonUniformArithmetic
+OpCapability GroupNonUniformBallot
+OpCapability GroupNonUniformShuffle
+OpCapability GroupNonUniformShuffleRelative
+OpCapability GroupNonUniformVote
+OpCapability GroupNonUniform
+OpCapability GroupNonUniformQuad
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %95 "main" %90 %92 %93
+OpExecutionMode %95 LocalSize 64 1 1
+OpName %5 "i"
+OpName %6 "sid"
+OpName %7 "ss"
+OpName %10 "Out"
+OpMemberName %10 0 "sid"
+OpMemberName %10 1 "ss"
+OpMemberName %10 2 "sum"
+OpMemberName %10 3 "inclusive"
+OpMemberName %10 4 "exclusive"
+OpMemberName %10 5 "largest"
+OpMemberName %10 6 "first"
+OpMemberName %10 7 "xor1"
+OpMemberName %10 8 "up1"
+OpMemberName %10 9 "down1"
+OpMemberName %10 10 "ballot"
+OpMemberName %10 11 "all"
+OpMemberName %10 12 "elect"
+OpMemberName %10 13 "quad_x"
+OpName %9 "o"
+OpName %64 "Out"
+OpMemberName %64 0 "sid"
+OpMemberName %64 1 "ss"
+OpMemberName %64 2 "sum"
+OpMemberName %64 3 "inclusive"
+OpMemberName %64 4 "exclusive"
+OpMemberName %64 5 "largest"
+OpMemberName %64 6 "first"
+OpMemberName %64 7 "xor1"
+OpMemberName %64 8 "up1"
+OpMemberName %64 9 "down1"
+OpMemberName %64 10 "ballot"
+OpMemberName %64 11 "all"
+OpMemberName %64 12 "elect"
+OpMemberName %64 13 "quad_x"
+OpName %69 "out"
+OpName %1 "main"
+OpName %90 "i"
+OpName %92 "sid"
+OpName %93 "ss"
+OpMemberDecorate %64 0 Offset 0
+OpMemberDecorate %64 1 Offset 4
+OpMemberDecorate %64 2 Offset 8
+OpMemberDecorate %64 3 Offset 12
+OpMemberDecorate %64 4 Offset 16
+OpMemberDecorate %64 5 Offset 20
+OpMemberDecorate %64 6 Offset 24
+OpMemberDecorate %64 7 Offset 28
+OpMemberDecorate %64 8 Offset 32
+OpMemberDecorate %64 9 Offset 36
+OpMemberDecorate %64 10 Offset 40
+OpMemberDecorate %64 11 Offset 44
+OpMemberDecorate %64 12 Offset 48
+OpMemberDecorate %64 13 Offset 52
+OpDecorate %66 ArrayStride 56
+OpMemberDecorate %67 0 Offset 0
+OpDecorate %67 Block
+OpDecorate %69 DescriptorSet 0
+OpDecorate %69 Binding 0
+OpDecorate %90 BuiltIn LocalInvocationIndex
+OpDecorate %92 BuiltIn SubgroupLocalInvocationId
+OpDecorate %93 BuiltIn SubgroupSize
+%2 = OpTypeVoid
+%3 = OpTypeInt 32 0
+%4 = OpTypeFunction %2 %3 %3 %3
+%10 = OpTypeStruct %3 %3 %3 %3 %3 %3 %3 %3 %3 %3 %3 %3 %3 %3
+%11 = OpTypePointer Function %10
+%12 = OpConstant %3 0
+%13 = OpConstantComposite %10 %12 %12 %12 %12 %12 %12 %12 %12 %12 %12 %12 %12 %12 %12
+%15 = OpTypePointer Function %3
+%16 = OpConstant %3 1
+%18 = OpConstant %3 2
+%21 = OpConstant %3 3
+%25 = OpConstant %3 4
+%29 = OpConstant %3 5
+%32 = OpConstant %3 6
+%35 = OpConstant %3 7
+%38 = OpConstant %3 8
+%41 = OpConstant %3 9
+%44 = OpConstant %3 10
+%47 = OpTypeBool
+%49 = OpTypeVector %3 4
+%52 = OpConstant %3 11
+%57 = OpConstant %3 12
+%61 = OpConstant %3 13
+%64 = OpTypeStruct %3 %3 %3 %3 %3 %3 %3 %3 %3 %3 %3 %3 %3 %3
+%65 = OpConstant %3 64
+%66 = OpTypeArray %64 %65
+%67 = OpTypeStruct %66
+%68 = OpTypePointer StorageBuffer %67
+%69 = OpVariable %68 StorageBuffer
+%71 = OpTypePointer StorageBuffer %66
+%73 = OpTypePointer StorageBuffer %64
+%91 = OpTypePointer Input %3
+%90 = OpVariable %91 Input
+%92 = OpVariable %91 Input
+%93 = OpVariable %91 Input
+%94 = OpTypeFunction %2
+%1 = OpFunction %2 0 %4
+%5 = OpFunctionParameter %3
+%6 = OpFunctionParameter %3
+%7 = OpFunctionParameter %3
+%8 = OpLabel
+%9 = OpVariable %11 Function
+OpStore %9 %13
+%14 = OpAccessChain %15 %9 %12
+OpStore %14 %6
+%17 = OpAccessChain %15 %9 %16
+OpStore %17 %7
+%19 = OpAccessChain %15 %9 %18
+%20 = OpIAdd %3 %5 %16
+%22 = OpGroupNonUniformIAdd %3 %21 0 %20
+OpStore %19 %22
+%23 = OpAccessChain %15 %9 %21
+%24 = OpGroupNonUniformIAdd %3 %21 1 %16
+OpStore %23 %24
+%26 = OpAccessChain %15 %9 %25
+%27 = OpIAdd %3 %5 %16
+%28 = OpGroupNonUniformIAdd %3 %21 2 %27
+OpStore %26 %28
+%30 = OpAccessChain %15 %9 %29
+%31 = OpGroupNonUniformUMax %3 %21 0 %5
+OpStore %30 %31
+%33 = OpAccessChain %15 %9 %32
+%34 = OpGroupNonUniformBroadcastFirst %3 %21 %5
+OpStore %33 %34
+%36 = OpAccessChain %15 %9 %35
+%37 = OpGroupNonUniformShuffleXor %3 %21 %5 %16
+OpStore %36 %37
+%39 = OpAccessChain %15 %9 %38
+%40 = OpGroupNonUniformShuffleUp %3 %21 %5 %16
+OpStore %39 %40
+%42 = OpAccessChain %15 %9 %41
+%43 = OpGroupNonUniformShuffleDown %3 %21 %5 %16
+OpStore %42 %43
+%45 = OpAccessChain %15 %9 %44
+%46 = OpUMod %3 %6 %18
+%48 = OpIEqual %47 %46 %12
+%50 = OpGroupNonUniformBallot %49 %21 %48
+%51 = OpCompositeExtract %3 %50 0
+OpStore %45 %51
+%53 = OpAccessChain %15 %9 %52
+%54 = OpULessThan %47 %6 %7
+%55 = OpGroupNonUniformAll %47 %21 %54
+%56 = OpSelect %3 %55 %16 %12
+OpStore %53 %56
+%58 = OpAccessChain %15 %9 %57
+%59 = OpGroupNonUniformElect %47 %21
+%60 = OpSelect %3 %59 %16 %12
+OpStore %58 %60
+%62 = OpAccessChain %15 %9 %61
+%63 = OpGroupNonUniformQuadSwap %3 %21 %5 %12
+OpStore %62 %63
+%70 = OpAccessChain %71 %69 %12
+%72 = OpAccessChain %73 %70 %5
+%74 = OpLoad %10 %9
+%76 = OpCompositeExtract %3 %74 0
+%77 = OpCompositeExtract %3 %74 1
+%78 = OpCompositeExtract %3 %74 2
+%79 = OpCompositeExtract %3 %74 3
+%80 = OpCompositeExtract %3 %74 4
+%81 = OpCompositeExtract %3 %74 5
+%82 = OpCompositeExtract %3 %74 6
+%83 = OpCompositeExtract %3 %74 7
+%84 = OpCompositeExtract %3 %74 8
+%85 = OpCompositeExtract %3 %74 9
+%86 = OpCompositeExtract %3 %74 10
+%87 = OpCompositeExtract %3 %74 11
+%88 = OpCompositeExtract %3 %74 12
+%89 = OpCompositeExtract %3 %74 13
+%75 = OpCompositeConstruct %64 %76 %77 %78 %79 %80 %81 %82 %83 %84 %85 %86 %87 %88 %89
+OpStore %72 %75
+OpReturn
+OpFunctionEnd
+%95 = OpFunction %2 0 %94
+%96 = OpLabel
+%97 = OpLoad %3 %90
+%98 = OpLoad %3 %92
+%99 = OpLoad %3 %93
+%100 = OpFunctionCall %2 %1 %97 %98 %99
+OpReturn
+OpFunctionEnd
 === shader immediates_compute ===
 ; SPIR-V 1.3, bound 44
 OpCapability Shader

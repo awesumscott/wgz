@@ -8,9 +8,9 @@ const abi = @import("shader_abi");
 const vk = @import("../vk.zig");
 const fake = @import("fake_vk.zig");
 const gpu = @import("../fake/gpu.zig");
-const bt = @import("../buffer_tests.zig");
-const ct = @import("../compute_tests.zig");
-const dt = @import("../driver_tests.zig");
+const bt = @import("buffer_tests.zig");
+const ct = @import("compute_tests.zig");
+const dt = @import("driver_tests.zig");
 const adapter = @import("adapter.zig");
 const port = @import("../port.zig");
 

@@ -1442,14 +1442,80 @@ test "shader-f16: f16 read from a storage buffer, computed with, converted to an
     try std.testing.expectEqual(@as(usize, 0), h.error_count);
 }
 
+test "subgroups: a reduction, the scans, the vote, the ballot, a broadcast, the shuffles and a quad swap over the subgroups of a workgroup" {
+    var h: Headless = undefined;
+    try startHeadless(&h, .{ .optional_features = &.{.subgroups} });
+    defer h.deinit();
+    if (!h.has(.subgroups)) return error.SkipZigTest;
+    const module = try h.device.createShaderModule(.{ .code = wgz_shaders.subgroup_compute });
+    defer module.deinit();
+    const pipe = try h.device.createComputePipeline(.{ .module = module, .entry_point = "main" });
+    defer pipe.deinit();
+    const Out = extern struct { sid: u32, ss: u32, sum: u32, inclusive: u32, exclusive: u32, largest: u32, first: u32, xor1: u32, up1: u32, down1: u32, ballot: u32, all: u32, elect: u32, quad_x: u32 };
+    const out_buf = try h.device.createBuffer(.{ .size = 64 * @sizeOf(Out), .usage = .{ .storage = true, .copy_src = true } });
+    defer out_buf.deinit();
+    const bgl = pipe.bindGroupLayout(0);
+    defer bgl.deinit();
+    const group = try h.device.createBindGroup(.{ .layout = bgl, .entries = &.{.bufferEntry(0, out_buf, 0, gpu.whole_size)} });
+    defer group.deinit();
+    const enc = try h.device.createCommandEncoder(null);
+    defer enc.deinit();
+    const pass = try enc.beginComputePass(.{});
+    pass.setPipeline(pipe);
+    pass.setBindGroup(0, group);
+    pass.dispatchWorkgroups(1, 1, 1);
+    pass.end();
+    pass.deinit();
+    try h.submitAndWait(enc);
+    const bytes = try h.readBuffer(alloc, out_buf, 64 * @sizeOf(Out));
+    defer alloc.free(bytes);
+    var got: [64]Out = undefined;
+    @memcpy(std.mem.asBytes(&got), bytes);
+    // The size is the subgroup's, and the workgroup is split into subgroups of consecutive lanes (WebGPU says no more). A size the
+    // 64 invocations do not fill leaves subgroups with inactive lanes, which this test does not model.
+    const size = got[0].ss;
+    if (size == 0 or 64 % size != 0 or size > 64) return error.SkipZigTest;
+    for (got, 0..) |o, i| {
+        const lane: u32 = o.sid;
+        try std.testing.expectEqual(size, o.ss);
+        try std.testing.expectEqual(@as(u32, @intCast(i)) % size, lane);
+        const base: u32 = @as(u32, @intCast(i)) - lane;
+        var sum: u32 = 0;
+        var before: u32 = 0;
+        for (0..size) |k| {
+            sum += base + @as(u32, @intCast(k)) + 1;
+            if (k < lane) before += base + @as(u32, @intCast(k)) + 1;
+        }
+        try std.testing.expectEqual(sum, o.sum);
+        try std.testing.expectEqual(lane + 1, o.inclusive);
+        try std.testing.expectEqual(before, o.exclusive);
+        try std.testing.expectEqual(base + size - 1, o.largest);
+        try std.testing.expectEqual(base, o.first);
+        try std.testing.expectEqual(base + (lane ^ 1), o.xor1);
+        if (lane > 0) try std.testing.expectEqual(@as(u32, @intCast(i)) - 1, o.up1);
+        if (lane + 1 < size) try std.testing.expectEqual(@as(u32, @intCast(i)) + 1, o.down1);
+        // Even lanes below 32: the ballot's first word.
+        var even: u32 = 0;
+        for (0..@min(size, 32)) |k| {
+            if (k % 2 == 0) even |= @as(u32, 1) << @intCast(k);
+        }
+        try std.testing.expectEqual(even, o.ballot);
+        try std.testing.expectEqual(@as(u32, 1), o.all);
+        try std.testing.expectEqual(@as(u32, @intFromBool(lane == 0)), o.elect);
+        // A quad is four consecutive lanes (in a one-dimensional workgroup): the partner across x is the neighbour.
+        if (size >= 4) try std.testing.expectEqual(@as(u32, @intCast(i)) ^ 1, o.quad_x);
+    }
+    try std.testing.expectEqual(@as(usize, 0), h.error_count);
+}
+
 /// The features the port must report on the devices wgz is tested on (`docs/design/native-features.md`, "Presence, measured"):
 /// lavapipe on Linux, the Intel Arc 140T on Vulkan, and the Arc and WARP on D3D12. A slice that lands a feature adds it to the
 /// rows of the devices that have it, so a test that skips itself for want of the feature fails there instead.
 const presence = [_]struct { name: []const u8, backend: gpu.BackendType, features: []const gpu.Feature }{
     .{ .name = "llvmpipe", .backend = .vulkan, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count, .binding_arrays, .depth_clip_control, .clip_distances, .dual_source_blending } },
-    .{ .name = "Arc(TM) 140T", .backend = .vulkan, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .texture_formats_tier1, .texture_formats_tier2, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count, .binding_arrays, .depth_clip_control, .clip_distances, .dual_source_blending, .shader_f16 } },
-    .{ .name = "Arc(TM) 140T", .backend = .d3d12, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .texture_formats_tier1, .texture_formats_tier2, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count, .binding_arrays, .depth_clip_control, .clip_distances, .dual_source_blending, .shader_f16 } },
-    .{ .name = "Microsoft Basic Render Driver", .backend = .d3d12, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .texture_formats_tier1, .texture_formats_tier2, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count, .binding_arrays, .depth_clip_control, .clip_distances, .dual_source_blending, .shader_f16 } },
+    .{ .name = "Arc(TM) 140T", .backend = .vulkan, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .texture_formats_tier1, .texture_formats_tier2, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count, .binding_arrays, .depth_clip_control, .clip_distances, .dual_source_blending, .shader_f16, .subgroups } },
+    .{ .name = "Arc(TM) 140T", .backend = .d3d12, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .texture_formats_tier1, .texture_formats_tier2, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count, .binding_arrays, .depth_clip_control, .clip_distances, .dual_source_blending, .shader_f16, .subgroups } },
+    .{ .name = "Microsoft Basic Render Driver", .backend = .d3d12, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .texture_formats_tier1, .texture_formats_tier2, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count, .binding_arrays, .depth_clip_control, .clip_distances, .dual_source_blending, .shader_f16, .subgroups } },
 };
 
 test "pipeline cache: a device's cache seeds the next, whose pipelines work as before, and damaged bytes are ignored" {

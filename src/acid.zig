@@ -140,7 +140,7 @@ pub const Rendered = struct {
 
 /// The features the `native` scene's tiles use when the device has them; a target asks for them as optional features. Each
 /// tile renders the same pixels without its feature (docs/design/native-features.md, "Testing").
-pub const optional_features = [_]gpu.Feature{ .texture_formats_tier1, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count, .binding_arrays, .depth_clip_control, .clip_distances, .dual_source_blending };
+pub const optional_features = [_]gpu.Feature{ .texture_formats_tier1, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count, .binding_arrays, .depth_clip_control, .clip_distances, .dual_source_blending, .subgroups };
 
 /// Records every tile of `scene` into one command buffer, submits it and returns the readback buffer (not yet mapped).
 pub fn render(device: gpu.Device, queue: gpu.Queue, scene: *const Scene) Error!Rendered {
@@ -841,6 +841,25 @@ fn clipDistancesTile(r: *Recorder) Error!void {
     r.emit(t);
 }
 
+/// A fragment shader that writes the coordinates of its pixel's quad neighbours: with `subgroups` by the quad operations, without
+/// from the pixel's own coordinates. Both are exact.
+fn subgroupTile(r: *Recorder) Error!void {
+    const t = try r.target();
+    defer t.deinit();
+    const view = try t.createView(.{});
+    defer view.deinit();
+    const module = try r.shader(if (r.has(.subgroups)) wgz_shaders.acid_subgroup_quad else wgz_shaders.acid_subgroup_fallback);
+    defer module.deinit();
+    const pipe = try r.pipeline(module, .{});
+    defer pipe.deinit();
+    const pass = try r.clearPass(view, .{ .r = 0.2, .g = 0.2, .b = 0.2, .a = 1 });
+    pass.setPipeline(pipe);
+    pass.draw(3, 1, 0, 0);
+    pass.end();
+    pass.deinit();
+    r.emit(t);
+}
+
 /// A colour where a per-channel mask is set and the cleared target elsewhere: with `dual_source_blending` one draw whose second
 /// source is the mask (one times the first source plus the target times one minus the second); without, two draws, the target
 /// times one minus the mask, then plus the masked colour. The mask is 0 or 1, so both are exact.
@@ -1012,6 +1031,7 @@ pub const scenes = [_]Scene{
         .{ .name = "depth_clip_control", .record = depthClipTile },
         .{ .name = "clip_distances", .record = clipDistancesTile },
         .{ .name = "dual_source_blending", .record = dualSourceTile },
+        .{ .name = "subgroups", .record = subgroupTile },
     } },
 };
 
