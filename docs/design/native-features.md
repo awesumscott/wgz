@@ -166,3 +166,9 @@ Each slice is done under the gate of `vulkan-backend.md` ("Slices"), tests first
 13. **N13, `subgroups`.** Depends on N2.
 14. **N14, WGSL atomics, then `shader_int64` and 64-bit atomics.** Depends on N2.
 15. **N15, mesh shaders** and **N16, ray queries.** Each starts as a design of its own (shader syntax, API, test device), written when a consumer wants it.
+
+## Mesh shaders and ray queries
+
+N15 and N16 are designed in `mesh-shaders.md` and `ray-queries.md`: the features `mesh_shader` and `ray_query`, `enable wgz_mesh_shader;` and `enable wgz_ray_query;` in naga's spelling, the lowerings to SPIR-V and DXIL, the API, and the slices N15a to N15f and N16a to N16f. Neither has a consumer, so the slices wait for one.
+
+Measured 2026-12-08: lavapipe, the Arc on Vulkan and on D3D12, and WARP each have both features (each design's "Facts"). The test device of both is lavapipe, with the Arc and WARP legs of `test-windows` running the same tests.
