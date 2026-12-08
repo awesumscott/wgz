@@ -115,7 +115,8 @@ const MSG = extern struct {
     lPrivate: u32,
 };
 
-const POINTER_INFO = extern struct {
+/// winuser.h's `POINTER_INFO`, which `GetPointerInfo` fills (the tests read it too).
+pub const POINTER_INFO = extern struct {
     pointerType: u32,
     pointerId: u32,
     frameId: u32,
@@ -171,7 +172,8 @@ extern "user32" fn GetMonitorInfoW(HMONITOR, *MONITORINFOEXW) callconv(.winapi) 
 extern "user32" fn GetDisplayConfigBufferSizes(u32, *u32, *u32) callconv(.winapi) i32;
 extern "user32" fn QueryDisplayConfig(u32, *u32, [*]DISPLAYCONFIG_PATH_INFO, *u32, [*]DISPLAYCONFIG_MODE_INFO, ?*anyopaque) callconv(.winapi) i32;
 extern "user32" fn DisplayConfigGetDeviceInfo(*DISPLAYCONFIG_SOURCE_DEVICE_NAME) callconv(.winapi) i32;
-extern "user32" fn GetPointerInfo(u32, *POINTER_INFO) callconv(.winapi) i32;
+/// The state of pointer `id` as of the pointer message being handled; 0 when it fails.
+pub extern "user32" fn GetPointerInfo(u32, *POINTER_INFO) callconv(.winapi) i32;
 extern "user32" fn GetPointerPenInfo(u32, *POINTER_PEN_INFO) callconv(.winapi) i32;
 extern "user32" fn ScreenToClient(HWND, *POINT) callconv(.winapi) i32;
 extern "user32" fn EnableMouseInPointer(i32) callconv(.winapi) i32;

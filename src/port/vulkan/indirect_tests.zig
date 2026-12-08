@@ -366,6 +366,48 @@ test "an indirect dispatch goes through the pre-pass with the workgroup limit, a
     try rig.deinit();
 }
 
+test "a Vulkan failure at any call of the pre-pass's first use ends cleanly and leaks nothing, and leaves no half-made pipeline or scratch" {
+    var k: u32 = 0;
+    while (true) : (k += 1) {
+        var rig: Rig = undefined;
+        try rig.init(.{});
+        const p = storagePipeline(&rig);
+        const args = argsBuffer(&rig, indirect_usage, &.{ 2, 1, 1 });
+        const out = rig.buffer(c.WGPUBufferUsage_Storage, 16);
+        const bgl = port.wgpuComputePipelineGetBindGroupLayout(p.pipe, 0);
+        const group = ct.groupOf(&rig, bgl, &.{ct.bufEntry(0, out, 0, whole)});
+        tt.poll(&rig);
+        fake.config.fail_at = fake.seen.counted_calls + k; // the k-th fallible call from the pass on
+        const enc = rig.encoder();
+        const cp = port.wgpuCommandEncoderBeginComputePass(enc, null);
+        port.wgpuComputePassEncoderSetPipeline(cp, p.pipe);
+        port.wgpuComputePassEncoderSetBindGroup(cp, 0, group, 0, null);
+        port.wgpuComputePassEncoderDispatchWorkgroupsIndirect(cp, args, 0);
+        port.wgpuComputePassEncoderEnd(cp);
+        port.wgpuComputePassEncoderRelease(cp);
+        if (port.wgpuCommandEncoderFinish(enc, null)) |cb| {
+            port.wgpuQueueSubmit(rig.queue, 1, &[_]c.WGPUCommandBuffer{cb});
+            port.wgpuCommandBufferRelease(cb);
+        }
+        port.wgpuCommandEncoderRelease(enc);
+        tt.poll(&rig);
+        fake.config.fail_at = null;
+        const failed = fake.seen.failed_a_call;
+        const pre = &rig.device.prepass;
+        if (!failed) try t.expect(pre.pipeline != null and pre.scratch != null);
+        port.wgpuBindGroupRelease(group);
+        port.wgpuBindGroupLayoutRelease(bgl);
+        port.wgpuBufferRelease(out);
+        port.wgpuBufferRelease(args);
+        port.wgpuComputePipelineRelease(p.pipe);
+        port.wgpuShaderModuleRelease(p.mod);
+        try rig.deinit();
+        if (!failed) break;
+        try t.expect(k < 100);
+    }
+    try t.expect(k > 8);
+}
+
 test "the scratch stays within the device's storage binding, and a pass whose jobs need more is refused as out of memory" {
     var rig: Rig = undefined;
     try rig.initWith(.{}, std.heap.page_allocator, true, &first_instance);

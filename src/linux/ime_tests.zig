@@ -908,12 +908,14 @@ test "ime: discovery and setup share one budget, so a fcitx5 that hangs leaves i
     defer im.deinit();
     var ctx: Ctx = .{};
     defer ctx.deinit();
-    const t0 = dbus.nowMs();
+    // On the virtual clock only the waits take time, so the bounds hold however slowly the code between them runs.
+    dbus.virtual_ms = 0;
+    defer dbus.virtual_ms = null;
     im.sync(&ctx, want_focus);
-    const took = dbus.nowMs() - t0;
+    const took = dbus.nowMs();
     try T.expect(im.client.?.flavor == .ibus);
-    try T.expect(took >= ime.fcitx_budget_ms - 50); // fcitx5 was given its share
-    try T.expect(took < ime.timeout_ms + 150); // not its own second on top
+    try T.expect(took >= ime.fcitx_budget_ms); // fcitx5 was given its share
+    try T.expect(took <= ime.timeout_ms); // not its own second on top
 }
 
 test "ime: when every daemon hangs, setup as a whole still ends within the one budget" {
@@ -929,8 +931,10 @@ test "ime: when every daemon hangs, setup as a whole still ends within the one b
     defer im.deinit();
     var ctx: Ctx = .{};
     defer ctx.deinit();
-    const t0 = dbus.nowMs();
+    // On the virtual clock only the waits take time: fcitx5's ends at its share, ibus's at the end of the budget, to the ms.
+    dbus.virtual_ms = 0;
+    defer dbus.virtual_ms = null;
     im.sync(&ctx, want_focus);
     try T.expect(im.client == null);
-    try T.expect(dbus.nowMs() - t0 < ime.timeout_ms + 150);
+    try T.expectEqual(@as(u64, ime.timeout_ms), dbus.nowMs());
 }

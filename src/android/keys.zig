@@ -299,12 +299,8 @@ pub const Keyboard = struct {
 const T = std.testing;
 
 test "every AKEYCODE listed names a wgz key" {
-    for (std.enums.values(Keycode)) |code| {
-        if (keyFromKeycode(@backingInt(code)) == .unidentified) {
-            std.debug.print("AKEYCODE_{s} names no key\n", .{@tagName(code)});
-            return error.Unnamed;
-        }
-    }
+    // An AKEYCODE that names no key fails as "expected null, found" it.
+    for (std.enums.values(Keycode)) |code| try T.expectEqual(@as(?Keycode, null), if (keyFromKeycode(@backingInt(code)) == .unidentified) code else null);
     try T.expectEqual(input.Key.browser_back, keyFromKeycode(4));
     try T.expectEqual(input.Key.digit0, keyFromKeycode(7));
     try T.expectEqual(input.Key.numpad7, keyFromKeycode(151));
@@ -350,10 +346,11 @@ test "the scan code and key code agree as Android's Generic.kl pairs them" {
         const by_code = keyFromKeycode(@backingInt(p[1]));
         // KEY_102ND is the ISO key by the backslash, which Android folds into BACKSLASH; the scan code keeps it apart.
         const want = if (p[0] == 86) input.Key.intl_backslash else by_code;
-        T.expectEqual(want, keyOf(p[0], @backingInt(p[1]))) catch |e| {
-            std.debug.print("scan {d}, AKEYCODE_{s}\n", .{ p[0], @tagName(p[1]) });
-            return e;
-        };
+        // The scan code and keycode are in both strings, so a mismatch names them.
+        var want_buf: [64]u8 = undefined;
+        var got_buf: [64]u8 = undefined;
+        const fmt = "scan {d}, AKEYCODE_{t}: {t}";
+        try T.expectEqualStrings(try std.fmt.bufPrint(&want_buf, fmt, .{ p[0], p[1], want }), try std.fmt.bufPrint(&got_buf, fmt, .{ p[0], p[1], keyOf(p[0], @backingInt(p[1])) }));
     }
 }
 

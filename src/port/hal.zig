@@ -99,14 +99,6 @@ test "build.zig lets D3D12 be the only backend exactly when it makes every objec
     try std.testing.expectEqual(all, build_backends.d3d12_alone);
 }
 
-/// The `backend` half of `u`, one of the unions below, which holds it.
-fn half(u: anytype, comptime backend: Backend) @FieldType(@TypeOf(u), @tagName(backend)) {
-    return switch (u) {
-        backend => |x| x,
-        else => unreachable,
-    };
-}
-
 /// The backend `requestAdapter`'s `backendType` names, or null when the port was not built with it.
 pub fn backendOf(backend: c.WGPUBackendType) ?Backend {
     if (has_vulkan and backend == c.WGPUBackendType_Vulkan) return .vulkan;
@@ -900,7 +892,7 @@ pub const Device = union(Backend) {
                 const T = @FieldType(Commands, @tagName(tag));
                 var native: [2]T = undefined;
                 for (cmds, native[0..cmds.len]) |cmd, *n| n.* = @field(cmd, @tagName(tag));
-                return b.submit(native[0..cmds.len], serial, if (signal) |s| half(s, tag) else null);
+                return b.submit(native[0..cmds.len], serial, if (signal) |s| @field(s, @tagName(tag)) else null);
             },
         }
     }

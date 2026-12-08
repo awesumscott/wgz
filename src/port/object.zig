@@ -28,6 +28,10 @@ const dead_magic: u32 = 0xDEADC0DE;
 /// exactly that point (the lock is free there, so the call does not deadlock). The hook must disarm itself while it runs.
 pub var lock_hook: if (builtin.is_test) ?*const fn (*const Mutex) void else void = if (builtin.is_test) null else {};
 
+/// Test builds only: called in `Object.tryRetain` between its read of the count and its exchange, so a test can change the count
+/// there as another thread would and make the exchange fail. The hook must disarm itself while it runs.
+pub var retain_hook: if (builtin.is_test) ?*const fn (*Object) void else void = if (builtin.is_test) null else {};
+
 /// A blocking futex mutex, as `sync.zig`'s (the port is a separate module and cannot import it).
 pub const Mutex = struct {
     inner: std.Io.Mutex = .init,
@@ -81,6 +85,7 @@ pub const Object = struct {
     pub fn tryRetain(self: *Object) bool {
         var cur = self.refs.load(.monotonic);
         while (cur != 0) {
+            if (builtin.is_test) if (retain_hook) |hook| hook(self);
             cur = self.refs.cmpxchgWeak(cur, cur + 1, .acq_rel, .monotonic) orelse return true;
         }
         return false;
@@ -159,6 +164,31 @@ test "tryRetain adds a reference to a live object and refuses a dead one" {
     try std.testing.expectEqual(@as(u32, 2), o.refs.load(.monotonic));
     try std.testing.expect(!o.drop());
     try std.testing.expect(o.drop());
+    try std.testing.expect(!o.tryRetain());
+    try std.testing.expectEqual(@as(u32, 0), o.refs.load(.monotonic));
+}
+
+test "tryRetain tries again when another thread changes the count first, and refuses once that thread dropped the last reference" {
+    const Race = struct {
+        var change: enum { retain, drop_last } = .retain;
+        /// Changes the count once, between tryRetain's read and its exchange, as a thread scheduled just then would.
+        fn hook(o: *Object) void {
+            retain_hook = null;
+            switch (change) {
+                .retain => o.retain(),
+                .drop_last => _ = o.drop(),
+            }
+        }
+    };
+    defer retain_hook = null;
+    var o: Object = .init(.device);
+    retain_hook = Race.hook;
+    try std.testing.expect(o.tryRetain());
+    try std.testing.expectEqual(@as(u32, 3), o.refs.load(.monotonic));
+    _ = o.drop();
+    _ = o.drop();
+    Race.change = .drop_last;
+    retain_hook = Race.hook;
     try std.testing.expect(!o.tryRetain());
     try std.testing.expectEqual(@as(u32, 0), o.refs.load(.monotonic));
 }

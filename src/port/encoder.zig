@@ -126,8 +126,9 @@ pub const Command = union(enum) {
     write_timestamp: PassQuery,
     set_compute_pipeline: *ComputePipeline,
     set_bind_group: struct { index: u32, group: *BindGroup },
-    /// Bytes of the pass's immediates from `offset` (the bytes are owned by the command stream).
-    set_immediates: struct { offset: u32, bytes: []const u8 },
+    /// Bytes of the pass's immediates from `offset`, held in the command (`len` of them, at most `max_immediate_size`, which
+    /// the command's largest kinds are bigger than).
+    set_immediates: Immediates,
     dispatch: struct { x: u32, y: u32, z: u32 },
     set_render_pipeline: *RenderPipeline,
     /// A vertex buffer range (the size is resolved).
@@ -149,6 +150,22 @@ pub const Command = union(enum) {
     push_debug_group: [:0]const u8,
     pop_debug_group,
 };
+
+/// A `setImmediates`, as recorded: `len` bytes at `offset` of the pass's immediates.
+pub const Immediates = struct {
+    offset: u32,
+    len: u8,
+    data: [layout_mod.max_immediate_size]u8,
+
+    /// The bytes set.
+    pub fn bytes(self: *const Immediates) []const u8 {
+        return self.data[0..self.len];
+    }
+};
+
+comptime {
+    std.debug.assert(@sizeOf(Immediates) <= @sizeOf(RenderPass)); // holding the bytes makes no command bigger
+}
 
 /// Where an indirect draw or dispatch reads its arguments: at `offset` of `buffer` (a reference is held), `max` records packed (a
 /// multi-draw's; 1 otherwise), of which a multi-draw with a `count` draws as many as the word there says, at most `max`.
@@ -713,11 +730,9 @@ pub const CommandEncoder = struct {
         }
         if (size == 0) return 0;
         if (!self.reserve(0)) return 0;
-        const bytes = self.arena.allocator().dupe(u8, @as([*]const u8, @ptrCast(data.?))[0..size]) catch {
-            self.stop(.out_of_memory, .init("out of memory"));
-            return 0;
-        };
-        self.commands.appendAssumeCapacity(.{ .set_immediates = .{ .offset = offset, .bytes = bytes } });
+        var command: Immediates = .{ .offset = offset, .len = @intCast(size), .data = undefined };
+        @memcpy(command.data[0..size], @as([*]const u8, @ptrCast(data.?))[0..size]);
+        self.commands.appendAssumeCapacity(.{ .set_immediates = command });
         const first = offset / 4;
         const count: u5 = @intCast(size / 4);
         return ((@as(u32, 1) << count) - 1) << @intCast(first);

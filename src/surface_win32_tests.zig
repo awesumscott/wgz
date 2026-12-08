@@ -809,69 +809,123 @@ fn deliver(rig: *Rig, inj: *touch_inject.Injector, cs: []const touch_inject.Cont
     }
 }
 
+/// Touch contacts as delivered, one slot per contact (a down to its up or cancel) in the order of their downs. A slot is not a
+/// pointer id: Windows may give a later contact the id of one that ended.
 const TouchTally = struct {
-    downs: [touch_inject.max_contacts]u32 = @splat(0),
-    ups: [touch_inject.max_contacts]u32 = @splat(0),
-    ids: [touch_inject.max_contacts]u32 = undefined,
+    const max = 4 * touch_inject.max_contacts;
+    ids: [max]u32 = undefined,
+    ups: [max]u32 = @splat(0),
+    cancels: [max]u32 = @splat(0),
+    moved: [max]bool = @splat(false),
+    start_x: [max]f32 = @splat(0),
+    last_x: [max]f32 = @splat(0),
     n: usize = 0,
-    cancels: usize = 0,
     moves: usize = 0,
-    start_x: [touch_inject.max_contacts]f32 = @splat(0),
-    last_x: [touch_inject.max_contacts]f32 = @splat(-1),
+    /// Cancels of a pointer with no contact in progress.
+    stray_cancels: usize = 0,
 
-    fn downsSeen(self: *const TouchTally) u32 {
-        var d: u32 = 0;
-        for (self.downs[0..self.n]) |v| d += v;
-        return d;
+    fn downsSeen(self: *const TouchTally) usize {
+        return self.n;
     }
 
-    fn slot(self: *TouchTally, id: u32) !usize {
-        for (self.ids[0..self.n], 0..) |v, i| if (v == id) return i;
-        if (self.n == self.ids.len) return error.TooManyDistinctIds;
-        self.ids[self.n] = id;
-        self.n += 1;
-        return self.n - 1;
+    /// The slot of the contact in progress under pointer `id`, if there is one.
+    fn current(self: *const TouchTally, id: u32) ?usize {
+        var s = self.n;
+        while (s > 0) {
+            s -= 1;
+            if (self.ids[s] == id) return if (self.ups[s] + self.cancels[s] == 0) s else null;
+        }
+        return null;
     }
 
-    /// Consumes the queue; fails when a touch event for a contact arrives out of order (move before down, anything after up).
+    /// Adds one touch event at `x`; fails when it is out of order (a second down, or a move or up with no contact in progress).
+    fn add(self: *TouchTally, id: u32, phase: input.PointerPhase, x: f32) !void {
+        switch (phase) {
+            .down => {
+                if (self.current(id) != null) return error.SecondDown;
+                if (self.n == max) return error.TooManyContacts;
+                self.ids[self.n] = id;
+                self.start_x[self.n] = x;
+                self.n += 1;
+            },
+            .move => {
+                const s = self.current(id) orelse return error.MoveWithoutDown;
+                self.moves += 1;
+                self.moved[s] = true;
+                self.last_x[s] = x;
+            },
+            .up => self.ups[self.current(id) orelse return error.UpWithoutDown] += 1,
+            .cancel => if (self.current(id)) |s| {
+                self.cancels[s] += 1;
+            } else {
+                self.stray_cancels += 1;
+            },
+            else => {},
+        }
+    }
+
+    /// Consumes the queue; fails when a touch event arrives out of order (see `add`).
     fn drain(self: *TouchTally, rig: *Rig) !void {
         _ = rig.host.pump();
         while (rig.child.input.pop()) |ev| switch (ev) {
-            .pointer => |p| {
-                if (p.kind != .touch) continue;
-                if (p.phase == .enter or p.phase == .leave or p.phase == .wheel) continue;
-                const s = try self.slot(p.id);
-                switch (p.phase) {
-                    .down => {
-                        self.downs[s] += 1;
-                        self.start_x[s] = p.x;
-                        try std.testing.expectEqual(@as(u32, 1), self.downs[s]);
-                    },
-                    .move => {
-                        self.moves += 1;
-                        try std.testing.expect(self.downs[s] == 1 and self.ups[s] == 0);
-                        self.last_x[s] = p.x;
-                    },
-                    .up => {
-                        self.ups[s] += 1;
-                        try std.testing.expect(self.downs[s] == 1);
-                    },
-                    .cancel => self.cancels += 1,
-                    else => {},
-                }
-            },
+            .pointer => |p| if (p.kind == .touch) try self.add(p.id, p.phase, p.x),
             else => {},
         };
     }
 };
 
-fn expectAllContacts(t: *const TouchTally, n: usize) !void {
-    try std.testing.expectEqual(n, t.n); // distinct ids
-    for (0..t.n) |i| {
-        try std.testing.expectEqual(@as(u32, 1), t.downs[i]);
-        try std.testing.expectEqual(@as(u32, 1), t.ups[i]);
+/// What Windows delivered to the touch rig's child window, recorded by `recordProc` ahead of wgz's window procedure. Under load
+/// Windows lifts a contact whose injection was not refreshed in time and starts another at the next report, so how many contacts
+/// a run has is Windows's to say; the tests hold wgz to delivering what Windows did (`expectAsSent`).
+var sent: TouchTally = .{};
+/// The first event `recordProc` could not add to `sent` (a window procedure cannot fail the test itself).
+var sent_error: ?anyerror = null;
+/// wgz's window procedure for the child, which `recordProc` calls on.
+var wgz_proc: isize = 0;
+
+const GWLP_WNDPROC = -4;
+const WNDPROC = *const fn (win32.HWND, u32, usize, isize) callconv(.winapi) isize;
+extern "user32" fn SetWindowLongPtrW(win32.HWND, i32, isize) callconv(.winapi) isize;
+extern "user32" fn CallWindowProcW(WNDPROC, win32.HWND, u32, usize, isize) callconv(.winapi) isize;
+
+fn recordProc(hwnd: win32.HWND, msg: u32, wparam: usize, lparam: isize) callconv(.winapi) isize {
+    if (input.phaseFromPointerMessage(msg)) |phase| record: {
+        // What `onPointer` reads for the same message.
+        const id: u32 = @truncate(wparam & 0xFFFF);
+        var pi: win32.POINTER_INFO = undefined;
+        if (win32.GetPointerInfo(id, &pi) == 0 or input.kindFromWin(pi.pointerType) != .touch) break :record;
+        sent.add(id, phase, @floatFromInt(pi.ptPixelLocation.x)) catch |e| {
+            if (sent_error == null) sent_error = e;
+        };
     }
-    try std.testing.expectEqual(@as(usize, 0), t.cancels);
+    return CallWindowProcW(@ptrFromInt(@as(usize, @bitCast(wgz_proc))), hwnd, msg, wparam, lparam);
+}
+
+/// Starts recording into `sent` what Windows delivers to `rig`'s child, until `stopRecording`.
+fn recordSent(rig: *Rig) void {
+    sent = .{};
+    sent_error = null;
+    wgz_proc = SetWindowLongPtrW(rig.child.hwnd, GWLP_WNDPROC, @bitCast(@intFromPtr(&recordProc)));
+}
+
+fn stopRecording(rig: *Rig) void {
+    _ = SetWindowLongPtrW(rig.child.hwnd, GWLP_WNDPROC, wgz_proc);
+}
+
+/// Checks that wgz delivered (`got`) every contact Windows did (`sent`), of which there are at least `n`: the same contacts in
+/// the same order, each with its down, its up or cancel, and its latest move.
+fn expectAsSent(got: *const TouchTally, n: usize) !void {
+    try std.testing.expectEqual(@as(?anyerror, null), sent_error);
+    try std.testing.expect(sent.n >= n);
+    try std.testing.expectEqual(sent.n, got.n);
+    try std.testing.expectEqual(sent.stray_cancels, got.stray_cancels);
+    for (0..sent.n) |s| {
+        try std.testing.expectEqual(sent.ids[s], got.ids[s]);
+        try std.testing.expectEqual(sent.ups[s], got.ups[s]);
+        try std.testing.expectEqual(sent.cancels[s], got.cancels[s]);
+        try std.testing.expectEqual(sent.moved[s], got.moved[s]);
+        if (sent.moved[s]) try std.testing.expectEqual(sent.last_x[s] - sent.start_x[s], got.last_x[s] - got.start_x[s]);
+    }
 }
 
 extern "user32" fn GetSystemMetrics(i32) callconv(.winapi) i32;
@@ -905,6 +959,8 @@ fn multiTouchDrained(n: u32) !void {
     var t = try touchRig(n);
     defer t.rig.deinit();
     defer t.inj.destroy();
+    recordSent(&t.rig);
+    defer stopRecording(&t.rig);
     var tally: TouchTally = .{};
     try report(&t.rig, &t.inj, n, .down, 0);
     try tally.drain(&t.rig);
@@ -914,7 +970,7 @@ fn multiTouchDrained(n: u32) !void {
     }
     try report(&t.rig, &t.inj, n, .up, 4);
     try tally.drain(&t.rig);
-    try expectAllContacts(&tally, n);
+    try expectAsSent(&tally, n);
     try std.testing.expect(tally.moves >= n);
     try std.testing.expectEqual(@as(u64, 0), t.rig.child.input.dropped());
     try std.testing.expectEqual(@as(u64, 0), t.rig.child.input.lostTransitions());
@@ -927,6 +983,8 @@ fn multiTouchUndrained(n: u32) !void {
     var t = try touchRig(n);
     defer t.rig.deinit();
     defer t.inj.destroy();
+    recordSent(&t.rig);
+    defer stopRecording(&t.rig);
     var tally: TouchTally = .{};
     try report(&t.rig, &t.inj, n, .down, 0);
     // Enough update reports of n moves to overflow the 1024-event queue that nobody drains (for 80 contacts: 20 x 80 = 1600).
@@ -934,10 +992,9 @@ fn multiTouchUndrained(n: u32) !void {
     for (1..reports + 1) |k| try report(&t.rig, &t.inj, n, .update, @intCast(k % sweep));
     try report(&t.rig, &t.inj, n, .up, @intCast(reports % sweep));
     try tally.drain(&t.rig);
-    try expectAllContacts(&tally, n);
+    // Each contact's latest move survived too: without a lift by Windows, the final update, `reports % sweep` px from its start.
+    try expectAsSent(&tally, n);
     try std.testing.expectEqual(@as(u64, 0), t.rig.child.input.lostTransitions());
-    // Each contact's latest move survived: its last reported move is the final update, `reports % sweep` px from its own start.
-    for (0..n) |i| try std.testing.expectEqual(@as(f32, @floatFromInt(reports % sweep)), tally.last_x[i] - tally.start_x[i]);
 }
 
 test "multi-touch: 2 injected contacts each get a down and an up with a stable distinct id, none dropped" {
