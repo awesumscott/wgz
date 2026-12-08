@@ -1,3 +1,5 @@
+// expect: accept
+// naga: reject  naga knows var<immediate> but not `requires immediate_address_space`; no leg gives naga this text (the port compiles it)
 requires immediate_address_space;
 struct Job {
   src: u32,

@@ -5,7 +5,8 @@
 //!        Without files it takes every `<dir>/<phase>/*.wgsl` (the build's copy of `src/port/wgsl/cases`) and `<dir>/corpus/*.wgsl`.
 //!        A file with a case header (`// expect: ...`, see `src/port/wgsl/case.zig`) is checked: each oracle must give the
 //!        verdict the header implies (`// naga:` and `// tint:` lines override), and a Tint rejection must be at the position
-//!        and with the first message line `expect: reject` states. A corpus file has no header and must be accepted by both.
+//!        and with the first message line `expect: reject` states. A corpus file without a header must be accepted by both;
+//!        one with a header (a measured `naga:` or `tint:` disagreement) is checked like a case.
 //!        A file given on the command line without a header is only reported: naga, Tint and the front end side by side.
 //!        Tint printing nothing means `wgsl_tint.cjs` skipped (no Playwright or Chromium): said loudly, only naga is checked.
 //!        The oracles are asked about a file without its `wgz_` extensions (`oracleText`), which neither knows: a copy written
@@ -175,7 +176,7 @@ fn firstLine(s: []const u8) []const u8 {
 }
 
 /// Compares the oracles' JSON lines (`naga_out`, `tint_out`) for `files`, which they were asked about as `asked`, with their
-/// headers. Files from index `accept_from` on are corpus files (no header, must be accepted). Returns whether every check passed.
+/// headers. Files from index `accept_from` on are corpus files (accept unless a header says otherwise). Returns whether every check passed.
 fn compare(arena: std.mem.Allocator, io: std.Io, w: *std.Io.Writer, naga_out: []const u8, tint_out: []const u8, files: []const []const u8, asked: []const []const u8, accept_from: usize) !bool {
     const naga = try parseAnswers(arena, naga_out);
     const tint = try parseAnswers(arena, tint_out);
