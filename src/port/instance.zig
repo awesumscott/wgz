@@ -41,6 +41,8 @@ pub const Instance = struct {
     /// The adapters, once enumerated.
     adapters: []hal.Adapter = &.{},
     enumerated: bool = false,
+    /// Why each backend that could not enumerate failed (`enumerate`).
+    enumeration_failures: hal.EnumerationFailures = .initFill(null),
     ready: events.Ready = .{},
     futures: events.Futures = .{},
     /// Every live device, so `processEvents` can retire their submissions.
@@ -176,11 +178,23 @@ pub const Instance = struct {
 
     // ------------------------------------------------------------ adapters
 
-    /// Enumerates the adapters once; on an error `failed` is the backend that failed. Caller holds the mutex.
-    fn enumerate(self: *Instance, failed: *hal.Backend) !void {
+    /// Enumerates the adapters once. A backend whose enumeration failed gives none, and `enumeration_failures` says why; when
+    /// nothing came of it at all and a backend failed, the next request enumerates again. Caller holds the mutex.
+    fn enumerate(self: *Instance) std.mem.Allocator.Error!void {
         if (self.enumerated) return;
-        self.adapters = try self.backends.enumerate(self.allocator(), failed);
-        self.enumerated = true;
+        self.allocator().free(self.adapters);
+        self.adapters = &.{};
+        self.adapters = try self.backends.enumerate(self.allocator(), &self.enumeration_failures);
+        self.enumerated = self.adapters.len != 0 or self.enumerationFailure(null) == null;
+    }
+
+    /// The backend whose enumeration failed, and why: `named`, or the first that failed when null.
+    fn enumerationFailure(self: *const Instance, named: ?hal.Backend) ?struct { backend: hal.Backend, err: anyerror } {
+        for (std.enums.values(hal.Backend)) |b| {
+            if (named != null and named.? != b) continue;
+            if (self.enumeration_failures.get(b)) |e| return .{ .backend = b, .err = e };
+        }
+        return null;
     }
 
     /// The adapters and a `compatibleSurface`, for `Request.presents`.
@@ -208,9 +222,14 @@ pub const Instance = struct {
             result.status = c.WGPURequestAdapterStatus_Unavailable;
             return;
         }
-        var failed: hal.Backend = undefined;
-        self.enumerate(&failed) catch |e| {
-            entry.message = .print("cannot enumerate the {s} adapters: {t}", .{ hal.backendName(failed), e });
+        self.enumerate() catch |e| {
+            entry.message = .print("cannot enumerate the adapters: {t}", .{e});
+            result.status = c.WGPURequestAdapterStatus_Error;
+            return;
+        };
+        // A request for a backend that could not enumerate says why; one for any backend chooses among those that could.
+        if (named != null) if (self.enumerationFailure(named)) |f| {
+            entry.message = .print("cannot enumerate the {s} adapters: {t}", .{ hal.backendName(f.backend), f.err });
             result.status = c.WGPURequestAdapterStatus_Error;
             return;
         };
@@ -230,6 +249,12 @@ pub const Instance = struct {
             req.presents = .{ .ctx = &compatible, .can = Compatible.can };
         }
         const i = adapter_mod.select(self.adapters, req) catch |e| {
+            // No adapter of the backends that enumerated fits: a backend that could not enumerate may have had one.
+            if (e == error.NoAdapter) if (self.enumerationFailure(null)) |f| {
+                entry.message = .print("cannot enumerate the {s} adapters: {t}", .{ hal.backendName(f.backend), f.err });
+                result.status = c.WGPURequestAdapterStatus_Error;
+                return;
+            };
             var plain = req;
             plain.presents = null;
             entry.message = switch (e) {

@@ -203,6 +203,25 @@ test "an enumeration that fails ends the request with Error, naming D3D12" {
     try fake.expectNothingLive();
 }
 
+test "a D3D12 enumeration that fails leaves Vulkan's adapters: a Vulkan or default request gets one, a D3D12 one says why not" {
+    if (comptime !@import("../hal.zig").has_vulkan) return error.SkipZigTest;
+    var source = @import("../vulkan/fake_vk.zig").startEveryFeature();
+    fake.reset(.{ .adapters = &.{discrete}, .enum_result = d3d.E_FAIL });
+    source.d3d12 = fake.source().d3d12;
+    const inst = try Instance.create(std.heap.page_allocator, true, source, .{});
+    for ([_]c.WGPURequestAdapterOptions{ .{ .backendType = c.WGPUBackendType_Vulkan }, .{} }) |o| {
+        const ar = request(inst, o);
+        try eq(c.WGPURequestAdapterStatus_Success, ar.status);
+        try t.expect(ar.adapterPtr().hal == .vulkan);
+        object.release(ar.adapterPtr());
+    }
+    const dx = request(inst, d3d12_only);
+    try eq(c.WGPURequestAdapterStatus_Error, dx.status);
+    try t.expectEqualStrings("cannot enumerate the D3D12 adapters: Unknown", dx.message());
+    inst.releasePublic();
+    try fake.expectNothingLive();
+}
+
 // ---------------------------------------------------------------- devices
 
 test "requestDevice makes a device at feature level 11_0 on the adapter found again by its LUID, or on WARP" {

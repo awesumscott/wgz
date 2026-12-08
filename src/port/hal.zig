@@ -49,6 +49,9 @@ pub const Error = error{ OutOfHostMemory, OutOfDeviceMemory, DeviceLost, Surface
 /// The port's backends, compiled in or not (`compiled`).
 pub const Backend = enum { vulkan, d3d12 };
 
+/// Why each backend's enumeration failed (`Instances.enumerate`), null for one that enumerated or is not running.
+pub const EnumerationFailures = std.EnumArray(Backend, ?anyerror);
+
 /// Whether the Vulkan backend is compiled in (`-Dgpu-backends`; the port's own test legs always build it).
 pub const has_vulkan = build_backends.vulkan;
 
@@ -264,14 +267,20 @@ pub const Instances = struct {
         return .print("the {s} backend was not brought up", .{backendName(want)});
     }
 
-    /// The adapters of every running backend, in `Backend` order, allocated from `gpa` (the caller frees the slice). On an error,
-    /// `failed` is the backend whose enumeration failed.
-    pub fn enumerate(self: *const Instances, gpa: Allocator, failed: *Backend) (Error || Allocator.Error)![]Adapter {
+    /// The adapters of every running backend, in `Backend` order, allocated from `gpa` (the caller frees the slice). A backend
+    /// whose enumeration fails gives none and its error is in `failed`, so it takes no other backend's adapters with it; only
+    /// running out of host memory fails the whole list.
+    pub fn enumerate(self: *const Instances, gpa: Allocator, failed: *EnumerationFailures) Allocator.Error![]Adapter {
         var list: std.ArrayList(Adapter) = .empty;
         errdefer list.deinit(gpa);
+        failed.* = .initFill(null);
         inline for (compiled) |b| if (self.live(b)) |l| {
-            failed.* = b;
-            try l.enumerate(gpa, Adapter, &list);
+            const kept = list.items.len;
+            l.enumerate(gpa, Adapter, &list) catch |e| {
+                if (e == error.OutOfMemory) return error.OutOfMemory;
+                list.shrinkRetainingCapacity(kept);
+                failed.set(b, e);
+            };
         };
         return list.toOwnedSlice(gpa);
     }
