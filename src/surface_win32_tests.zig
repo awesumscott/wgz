@@ -916,7 +916,11 @@ fn stopRecording(rig: *Rig) void {
 /// the same order, each with its down, its up or cancel, and its latest move.
 fn expectAsSent(got: *const TouchTally, n: usize) !void {
     try std.testing.expectEqual(@as(?anyerror, null), sent_error);
-    try std.testing.expect(sent.n >= n);
+    // Fewer than n contacts reaching the window is Windows merging injected contacts, which `touchRig`'s probe skips for too.
+    if (sent.n < n) {
+        std.debug.print("skipping: Windows delivered {d} of the {d} injected contacts to the window\n", .{ sent.n, n });
+        return error.SkipZigTest;
+    }
     try std.testing.expectEqual(sent.n, got.n);
     try std.testing.expectEqual(sent.stray_cancels, got.stray_cancels);
     for (0..sent.n) |s| {
@@ -932,9 +936,18 @@ extern "user32" fn GetSystemMetrics(i32) callconv(.winapi) i32;
 
 const TouchRig = struct { rig: Rig, inj: touch_inject.Injector };
 
-/// A rig plus an injector for `n` simultaneous contacts. Skips (with the evidence printed) when this machine's input stack
-/// does not deliver `n` injected contacts as continuous drags (a down, a move and an up each, under stable ids).
+/// Whether this run is `test-windows-input`'s (`WGZ_INPUT_TESTS=1`). Injected touch goes through the desktop's real input stack,
+/// so it needs the test window uncovered and nobody using the machine; the other legs skip those tests at once.
+fn injectedInputRun() bool {
+    const v = std.c.getenv("WGZ_INPUT_TESTS") orelse return false;
+    return std.mem.eql(u8, std.mem.span(v), "1");
+}
+
+/// A rig plus an injector for `n` simultaneous contacts. Skips outside `test-windows-input` (`injectedInputRun`), and (with the
+/// evidence printed) when this machine's input stack does not deliver `n` injected contacts as continuous drags (a down, a move
+/// and an up each, under stable ids).
 fn touchRig(n: u32) !TouchRig {
+    if (!injectedInputRun()) return error.SkipZigTest;
     var rig = try Rig.initVisible(900, 500);
     errdefer rig.deinit();
     var inj = touch_inject.Injector.create(n) catch |e| {
@@ -997,19 +1010,19 @@ fn multiTouchUndrained(n: u32) !void {
     try std.testing.expectEqual(@as(u64, 0), t.rig.child.input.lostTransitions());
 }
 
-test "multi-touch: 2 injected contacts each get a down and an up with a stable distinct id, none dropped" {
+test "injected touch: multi-touch: 2 injected contacts each get a down and an up with a stable distinct id, none dropped" {
     try multiTouchDrained(2);
 }
 
-test "multi-touch: 80 injected contacts each get a down and an up with a stable distinct id, none dropped" {
+test "injected touch: multi-touch: 80 injected contacts each get a down and an up with a stable distinct id, none dropped" {
     try multiTouchDrained(80);
 }
 
-test "multi-touch: 2 contacts never drained across many reports still lose no down or up" {
+test "injected touch: multi-touch: 2 contacts never drained across many reports still lose no down or up" {
     try multiTouchUndrained(2);
 }
 
-test "multi-touch: 80 contacts never drained across more reports than the queue holds still lose no down or up" {
+test "injected touch: multi-touch: 80 contacts never drained across more reports than the queue holds still lose no down or up" {
     try multiTouchUndrained(80);
 }
 
@@ -1666,7 +1679,7 @@ const TouchWaker = struct {
     }
 };
 
-test "wait: injected touch (WM_POINTER) ends a long wait" {
+test "injected touch: wait: injected touch (WM_POINTER) ends a long wait" {
     var t = try touchRig(1);
     defer t.rig.deinit();
     defer t.inj.destroy();
