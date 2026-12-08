@@ -399,7 +399,8 @@ pub const Preedit = struct {
     }
 
     /// Builds a preedit from UTF-16 units (Win32's composition string) and a range of unit indices, converted to byte
-    /// offsets. Lone surrogates become U+FFFD; truncation as in `fromUtf8`.
+    /// offsets (an index between the halves of a pair to the offset before it). Lone surrogates become U+FFFD; truncation as in
+    /// `fromUtf8`.
     pub fn fromUtf16(units: []const u16, cursor: ?PreeditRange) Preedit {
         var p: Preedit = .{};
         var i: usize = 0;
@@ -418,6 +419,11 @@ pub const Preedit = struct {
             if (u >= 0xD800 and u <= 0xDBFF and i + 1 < units.len and units[i + 1] >= 0xDC00 and units[i + 1] <= 0xDFFF) {
                 cp = 0x10000 + ((@as(u21, u) - 0xD800) << 10) + (units[i + 1] - 0xDC00);
                 step = 2;
+                // An index between the halves falls before the pair.
+                if (cursor) |c| {
+                    if (i + 1 == c.start) cs = n;
+                    if (i + 1 == c.end) ce = n;
+                }
             } else if (u >= 0xD800 and u <= 0xDFFF) {
                 cp = 0xFFFD;
             }
@@ -1613,6 +1619,13 @@ test "Preedit.fromUtf16 converts text and maps cursor units to byte offsets" {
     try T.expectEqual(PreeditRange{ .start = 8, .end = 8 }, end.cursor.?);
     try T.expectEqual(@as(?PreeditRange, null), Preedit.fromUtf16(&units, null).cursor);
     try T.expect(Preedit.fromUtf16(&.{}, .{ .start = 0, .end = 0 }).isEmpty());
+}
+
+test "Preedit.fromUtf16: a cursor index between the halves of a pair falls before the pair" {
+    const T = std.testing;
+    const units = [_]u16{ 'a', 0xD83D, 0xDE00, 'b' };
+    try T.expectEqual(PreeditRange{ .start = 1, .end = 1 }, Preedit.fromUtf16(&units, .{ .start = 2, .end = 2 }).cursor.?);
+    try T.expectEqual(PreeditRange{ .start = 0, .end = 1 }, Preedit.fromUtf16(&units, .{ .start = 0, .end = 2 }).cursor.?);
 }
 
 test "Preedit.fromUtf16 replaces lone surrogates and truncates" {

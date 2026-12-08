@@ -34,10 +34,13 @@ pub const Text = struct {
     }
 
     /// `setComposingText(units, new_cursor)`: the composition is now `units`, with the caret where `new_cursor` puts it (above 0,
-    /// from the end of the text, less one; otherwise from its start; clamped to the text). Empty text clears it.
+    /// from the end of the text, less one; otherwise from its start; clamped to the text). Empty text clears it. wgz keeps the
+    /// first `max_units` units, less one when the cut would split a surrogate pair.
     pub fn compose(self: *Text, gen: u32, units: []const u16, new_cursor: i32, sink: anytype) void {
         if (!self.speaks(gen)) return;
-        const n: u16 = @intCast(@min(units.len, max_units));
+        var n: u16 = @intCast(@min(units.len, max_units));
+        // A cut between the halves of a pair would leave a lone high surrogate, shown as U+FFFD and dropped from a commit.
+        if (n < units.len and n > 0 and units[n - 1] >= 0xD800 and units[n - 1] <= 0xDBFF) n -= 1;
         @memcpy(self.units[0..n], units[0..n]);
         self.len = n;
         const len: i64 = @intCast(units.len);
@@ -281,6 +284,36 @@ test "the copy is the first max_units units, a long commit is whole, surrogate p
     var lone = [_]u16{ 0xD83D, 'b' };
     t.commit(g, &lone, &r);
     try T.expectEqualStrings("text 62", r.take());
+}
+
+test "a composition cut at max_units never ends in half a surrogate pair: what showed is what focus loss commits" {
+    // Counts what arrives: the text events, and whether a preedit showed U+FFFD.
+    const Count = struct {
+        texts: usize = 0,
+        replaced: bool = false,
+        fn push(c: *@This(), ev: input.InputEvent) void {
+            switch (ev) {
+                .text => c.texts += 1,
+                .preedit => |p| if (std.mem.indexOf(u8, p.text(), "\u{FFFD}") != null) {
+                    c.replaced = true;
+                },
+                else => unreachable,
+            }
+        }
+    };
+    var c: Count = .{};
+    var t: Text = .{};
+    _ = t.setOn(true, &c);
+    const g = t.connect(&c);
+    var long: [max_units + 1]u16 = @splat('a');
+    long[max_units - 1] = 0xD83D; // the pair 😀 straddles the cut
+    long[max_units] = 0xDE00;
+    t.compose(g, &long, 1, &c);
+    try T.expectEqual(@as(u16, max_units - 1), t.len);
+    try T.expectEqual(@as(u16, max_units - 1), t.cursor.start);
+    try T.expect(!c.replaced);
+    try T.expect(t.focusLost(&c));
+    try T.expectEqual(@as(usize, max_units - 1), c.texts);
 }
 
 test "a new connection discards a composition still showing" {
