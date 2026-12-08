@@ -763,6 +763,9 @@ fn createVkDevice(instance: *const vk_instance.Instance, adapter: *const vk_adap
             // and reaches the driver without it is the driver's error, not hidden by the feature being on anyway.
             .drawIndirectFirstInstance = @intFromBool(wanted.contains(.indirect_first_instance)),
             .multiDrawIndirect = @intFromBool(wanted.contains(.multi_draw_indirect)),
+            .depthClamp = @intFromBool(wanted.contains(.depth_clip_control)),
+            .shaderClipDistance = @intFromBool(wanted.contains(.clip_distances)),
+            .dualSrcBlend = @intFromBool(wanted.contains(.dual_source_blending)),
         },
     };
     const priority: f32 = 1.0;

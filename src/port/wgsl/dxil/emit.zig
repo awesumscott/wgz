@@ -89,7 +89,8 @@ pub const Error = error{
 
 /// The registers of the inter-stage signature: the vertex shader's outputs and the fragment shader's inputs. D3D12 links the two
 /// stages by register, so each value has a register of its own whatever else either stage declares: `SV_Position` the first,
-/// location `n` the one after it, and the values the rasterizer makes (`SV_IsFrontFace`) after every location.
+/// location `n` the one after it, and the values the rasterizer makes (`SV_IsFrontFace`) after every location, then the clip
+/// distances.
 pub const interstage = struct {
     /// The locations there are registers for: D3D12's `maxInterStageShaderVariables` (WebGPU's default).
     pub const locations = 16;
@@ -97,6 +98,8 @@ pub const interstage = struct {
     pub const position = 0;
     /// `SV_IsFrontFace`'s register.
     pub const front_facing = locations + 1;
+    /// The first of `SV_ClipDistance`'s two registers, a vertex output the fragment shader does not read.
+    pub const clip_distances = front_facing + 1;
 
     /// Location `n`'s register.
     pub fn location(n: u32) Error!u32 {
@@ -1402,16 +1405,33 @@ const Emitter = struct {
 
     /// Stores output `io` from `vals`.
     fn output(e: *Emitter, io: ir.Io, vals: []const Value) Error!void {
+        if (io.kind == .builtin and io.kind.builtin == .clip_distances) {
+            // `SV_ClipDistance0` holds the first four, `SV_ClipDistance1` the rest, each a row of its own as Tint declares them.
+            var k: usize = 0;
+            while (k < vals.len) : (k += 4) {
+                const part = vals[k..@min(vals.len, k + 4)];
+                const index: u32 = @intCast(k / 4);
+                const cols: u8 = @intCast(part.len);
+                try e.storeOutput(.{ .name = "SV_ClipDistance", .index = index, .kind = .clip_distance, .comp = .f32, .interp = .linear, .cols = cols, .row = interstage.clip_distances + index, .used = @intCast((@as(u16, 1) << @intCast(cols)) - 1) }, part);
+            }
+            return;
+        }
         const comp = compOf(e.pool.scalarOf(io.type).?);
         const cols: u8 = @intCast(vals.len);
         const used: u8 = @intCast((@as(u16, 1) << @intCast(cols)) - 1);
         const el: Element = switch (io.kind) {
             .builtin => |b| builtinElement(b),
-            .location => |loc| if (e.stage == .fragment)
-                .{ .name = "SV_Target", .index = loc.n, .kind = .target, .comp = comp, .cols = cols, .row = loc.n, .used = used }
-            else
-                .{ .name = "LOC", .index = loc.n, .comp = comp, .interp = interpOf(loc.interpolation), .cols = cols, .row = try interstage.location(loc.n), .used = used },
+            // A second blend source is `SV_Target1`, which dual-source blending reads beside `SV_Target0`.
+            .location => |loc| if (e.stage == .fragment) blk: {
+                const n = if (loc.blend_src) |b| b else loc.n;
+                break :blk .{ .name = "SV_Target", .index = n, .kind = .target, .comp = comp, .cols = cols, .row = n, .used = used };
+            } else .{ .name = "LOC", .index = loc.n, .comp = comp, .interp = interpOf(loc.interpolation), .cols = cols, .row = try interstage.location(loc.n), .used = used },
         };
+        return e.storeOutput(el, vals);
+    }
+
+    /// Adds output element `el` and stores its components from `vals`.
+    fn storeOutput(e: *Emitter, el: Element, vals: []const Value) Error!void {
         const id: u32 = @intCast(e.outputs.items.len);
         try e.outputs.append(e.a, el);
         const float = el.comp == .f32;

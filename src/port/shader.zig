@@ -148,6 +148,10 @@ pub const EntryPoint = struct {
     immediate_slots: u32 = 0,
     /// The inter-stage built-ins it reads (`abi.InterStageBuiltin` bits).
     inter_stage_builtins: u32 = 0,
+    /// The size of the `clip_distances` array it writes; 0 without one.
+    clip_distances: u32 = 0,
+    /// Whether its outputs are the two sources of dual-source blending.
+    dual_source_blending: bool = false,
 };
 
 /// What looking up an entry point gave.
@@ -216,6 +220,8 @@ pub const ShaderModule = struct {
                 .immediate_size = e.immediate_size,
                 .immediate_slots = e.immediate_slots,
                 .inter_stage_builtins = e.inter_stage_builtins,
+                .clip_distances = e.clip_distances,
+                .dual_source_blending = e.dual_source_blending != 0,
             };
             if (e.immediate_size > layout_mod.max_immediate_size or e.immediate_size % 4 != 0) {
                 dev.fail(.validation, "wgpuDeviceCreateShaderModule", "the reflection gives the entry point {s} {d} bytes of immediates, not a multiple of 4 up to {d}", .{ out.name, e.immediate_size, layout_mod.max_immediate_size });

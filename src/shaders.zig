@@ -46,6 +46,80 @@ pub const acid_quads_immediate = "requires immediate_address_space;\nvar<immedia
 /// The same from a uniform buffer bound per draw, which every device can do.
 pub const acid_quads_uniform = "@group(0) @binding(0) var<uniform> q: Quad;\n" ++ acid_quads_body;
 
+/// The depth clip tile: instance 0 a near triangle in green, then instance 1 a far one in red that it partly hides, each in a flat
+/// colour, at a depth the variant's `z(k)` gives.
+const acid_depth_body =
+    \\struct Out { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) color: vec4f }
+    \\@vertex fn vs(@builtin(vertex_index) i: u32, @builtin(instance_index) k: u32) -> Out {
+    \\  var near = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(-1.0, 1.0));
+    \\  var far = array<vec2f, 3>(vec2f(-0.25, -1.0), vec2f(1.0, -1.0), vec2f(1.0, 1.0));
+    \\  let p = select(far[i], near[i], k == 0u);
+    \\  return Out(vec4f(p, z(k), 1.0), select(vec4f(1.0, 0.2, 0.2, 1.0), vec4f(0.2, 0.8, 0.4, 1.0), k == 0u));
+    \\}
+    \\@fragment fn fs(@location(0) @interpolate(flat) color: vec4f) -> @location(0) vec4f { return color; }
+    \\
+;
+
+/// The triangles before the near plane (-0.5) and beyond the far one (1.5), which an unclipped pipeline draws at the depths it
+/// clamps them to (`depth_clip_control`).
+pub const acid_depth_unclipped = "fn z(k: u32) -> f32 { return select(1.5, -0.5, k == 0u); }\n" ++ acid_depth_body;
+
+/// The same at those clamped depths (0 and 1), which every device draws.
+pub const acid_depth_clamped = "fn z(k: u32) -> f32 { return select(1.0, 0.0, k == 0u); }\n" ++ acid_depth_body;
+
+/// The clip distances tile: two quads, the left half in blue and the right in orange, each in a flat colour, cut where x < -0.25
+/// and where y > 0.5 (both on pixel edges); the variant declares `Out` with the two distances `d` and the fragment stage.
+const acid_clip_vertex =
+    \\@vertex fn vs(@builtin(vertex_index) i: u32, @builtin(instance_index) k: u32) -> Out {
+    \\  let x0 = select(0.0, -1.0, k == 0u);
+    \\  let x = select(x0, x0 + 1.0, i == 1u || i == 2u || i == 4u);
+    \\  let y = select(-1.0, 1.0, i == 2u || i == 4u || i == 5u);
+    \\  var o: Out;
+    \\  o.pos = vec4f(x, y, 0.0, 1.0);
+    \\  o.color = select(vec4f(1.0, 0.6, 0.0, 1.0), vec4f(0.2, 0.4, 1.0, 1.0), k == 0u);
+    \\  o.d[0] = x + 0.25;
+    \\  o.d[1] = 0.5 - y;
+    \\  return o;
+    \\}
+    \\
+;
+
+/// The cut made by the rasterizer: the distances are clip distances (`clip_distances`).
+pub const acid_clip_distances = "enable clip_distances;\nstruct Out { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) color: vec4f, @builtin(clip_distances) d: array<f32, 2> }\n" ++ acid_clip_vertex ++
+    \\@fragment fn fs(@location(0) @interpolate(flat) color: vec4f) -> @location(0) vec4f { return color; }
+;
+
+/// The same cut by the fragment shader, which discards where an interpolated distance is negative; every device can.
+pub const acid_clip_discard = "struct Out { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) color: vec4f, @location(1) d: vec2f }\n" ++ acid_clip_vertex ++
+    \\@fragment fn fs(@location(0) @interpolate(flat) color: vec4f, @location(1) d: vec2f) -> @location(0) vec4f {
+    \\  if (d.x < 0.0 || d.y < 0.0) { discard; }
+    \\  return color;
+    \\}
+;
+
+/// The dual-source tile's colour and per-channel mask at a pixel: 0 or 1 in 4x4 checks, so every blend is exact in unorm8.
+const acid_dual_common = prelude ++
+    \\fn color() -> vec4f { return vec4f(0.8, 0.2, 0.6, 1.0); }
+    \\fn mask(p: vec4f) -> vec4f {
+    \\  let c = vec2u(p.xy) / 4u;
+    \\  return vec4f(f32(c.x % 2u), f32(c.y % 2u), f32((c.x + c.y) % 2u), 1.0);
+    \\}
+    \\
+;
+
+/// The colour where the mask is set and the target elsewhere in one draw: the first source the masked colour, the second the
+/// mask, blended as one times the first plus the target times one minus the second (`dual_source_blending`).
+pub const acid_dual_source = "enable dual_source_blending;\n" ++ acid_dual_common ++
+    \\struct FO { @location(0) @blend_src(0) color: vec4f, @location(0) @blend_src(1) mask: vec4f }
+    \\@fragment fn fs(@builtin(position) p: vec4f) -> FO { return FO(color() * mask(p), mask(p)); }
+;
+
+/// The same in two draws, which every device can make: the target times one minus the mask, then plus the masked colour.
+pub const acid_dual_two_draws = acid_dual_common ++
+    \\@fragment fn fs_keep(@builtin(position) p: vec4f) -> @location(0) vec4f { return 1.0 - mask(p); }
+    \\@fragment fn fs_add(@builtin(position) p: vec4f) -> @location(0) vec4f { return color() * mask(p); }
+;
+
 /// The binding arrays tile: quad `k` of a 4x4 grid (instance `k`), whose colour the variant reads from texel (0, 0) of texture `k`.
 const acid_grid_vertex =
     \\struct Out { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) k: u32 }

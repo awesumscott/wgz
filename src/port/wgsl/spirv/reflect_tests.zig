@@ -266,6 +266,30 @@ test "a fragment shader's inter-stage built-in inputs are reflected as a set; po
     try std.testing.expectEqual(@as(u32, 0), eps[3].inter_stage_builtins);
 }
 
+test "a vertex shader's clip distances and a fragment shader's two blend sources are reflected; the sources are outputs at location 0" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const r = try reflectText(arena.allocator(),
+        \\enable clip_distances;
+        \\enable dual_source_blending;
+        \\struct VO { @builtin(position) p: vec4f, @builtin(clip_distances) d: array<f32, 5>, @location(0) c: vec4f }
+        \\struct FO { @location(0) @blend_src(0) a: vec4f, @location(0) @blend_src(1) b: vec4f }
+        \\@vertex fn vs() -> VO { return VO(); }
+        \\@fragment fn fs() -> FO { return FO(); }
+        \\@fragment fn plain() -> @location(0) vec4f { return vec4f(); }
+    );
+    const eps = r.entry_points;
+    try std.testing.expectEqual(@as(u32, 5), eps[0].clip_distances);
+    try std.testing.expect(!eps[0].dual_source_blending);
+    // The clip distances are a built-in, not a location: one output.
+    try std.testing.expectEqual(@as(usize, 1), eps[0].outputs.len);
+    try std.testing.expect(eps[1].dual_source_blending);
+    try std.testing.expectEqual(@as(u32, 0), eps[1].clip_distances);
+    try std.testing.expectEqual(@as(usize, 2), eps[1].outputs.len);
+    for (eps[1].outputs) |o| try std.testing.expectEqual(@as(u32, 0), o.location);
+    try std.testing.expect(!eps[2].dual_source_blending);
+}
+
 test "a module without entry points reflects nothing" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();

@@ -133,6 +133,8 @@ pub const Config = struct {
 
 /// What the fake saw.
 pub const Seen = struct {
+    /// Whether the last render pipeline made clips depth (`DepthClipEnable`; not for `depth_clip_control`'s unclipped depth).
+    last_depth_clip: bool = true,
     /// Root constants set at `b1, space8` (the immediates), and the last such call: graphics or compute, and its words.
     immediate_sets: u32 = 0,
     last_immediates: struct { compute: bool = false, offset: u32 = 0, words: [16]u32 = @splat(0), count: u32 = 0 } = .{},
@@ -2076,10 +2078,15 @@ fn createGraphicsPipelineState(_: [*c]dc.ID3D12Device, desc: [*c]const dc.D3D12_
     const n = d.NumRenderTargets;
     if (gpu.bad(n > 8 or (d.SampleDesc.Count != 1 and d.SampleDesc.Count != 4) or d.PrimitiveTopologyType == dc.D3D12_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED or d.SampleMask == 0, @src())) return d3d.E_INVALIDARG;
     for (d.RTVFormats[n..]) |f| if (gpu.bad(f != dc.DXGI_FORMAT_UNKNOWN, @src())) return d3d.E_INVALIDARG;
-    for (d.BlendState.RenderTarget[0..n]) |b| {
+    for (d.BlendState.RenderTarget[0..n], 0..) |b, k| {
         // D3D12 takes no colour factor for alpha.
-        const colour = [_]dc.D3D12_BLEND{ dc.D3D12_BLEND_SRC_COLOR, dc.D3D12_BLEND_INV_SRC_COLOR, dc.D3D12_BLEND_DEST_COLOR, dc.D3D12_BLEND_INV_DEST_COLOR };
+        const colour = [_]dc.D3D12_BLEND{ dc.D3D12_BLEND_SRC_COLOR, dc.D3D12_BLEND_INV_SRC_COLOR, dc.D3D12_BLEND_DEST_COLOR, dc.D3D12_BLEND_INV_DEST_COLOR, dc.D3D12_BLEND_SRC1_COLOR, dc.D3D12_BLEND_INV_SRC1_COLOR };
         if (gpu.bad(b.BlendEnable != 0 and (std.mem.indexOfScalar(dc.D3D12_BLEND, &colour, b.SrcBlendAlpha) != null or std.mem.indexOfScalar(dc.D3D12_BLEND, &colour, b.DestBlendAlpha) != null), @src())) return d3d.E_INVALIDARG;
+        // Dual-source blending reads `SV_Target1`, so it blends the one render target there is.
+        const second = [_]dc.D3D12_BLEND{ dc.D3D12_BLEND_SRC1_COLOR, dc.D3D12_BLEND_INV_SRC1_COLOR, dc.D3D12_BLEND_SRC1_ALPHA, dc.D3D12_BLEND_INV_SRC1_ALPHA };
+        for ([_]dc.D3D12_BLEND{ b.SrcBlend, b.DestBlend, b.SrcBlendAlpha, b.DestBlendAlpha }) |f| {
+            if (gpu.bad(b.BlendEnable != 0 and std.mem.indexOfScalar(dc.D3D12_BLEND, &second, f) != null and (k != 0 or n != 1), @src())) return d3d.E_INVALIDARG;
+        }
     }
     const i = take(&pipelines);
     const p = &pipelines[i];
@@ -2094,6 +2101,7 @@ fn createGraphicsPipelineState(_: [*c]dc.ID3D12Device, desc: [*c]const dc.D3D12_
     p.stencil_write = ds.StencilEnable != 0 and ds.StencilWriteMask != 0;
     p.topology_type = @intCast(d.PrimitiveTopologyType);
     p.cut = @intCast(d.IBStripCutValue);
+    seen.last_depth_clip = d.RasterizerState.DepthClipEnable != 0;
     p.slots = slots;
     seen.live_pipelines += 1;
     seen.pipelines_made += 1;

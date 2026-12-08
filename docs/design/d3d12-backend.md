@@ -536,6 +536,14 @@ The lowering of N6 (`native-features.md`, "Slices"), which landed after B7.
 - `fake_d3d12.zig` makes occlusion heaps, checks that a list opens one binary occlusion query at a time and ends the one it opened, counts each draw or `ExecuteIndirect` a query brackets as passing, and resolves a query to 0 or 1.
 - Tests: the `occlusionQueries` scenario leaves the same values on the D3D12 fake as on the Vulkan fake, and runs on the Arc and WARP with the debug layer on; the occlusion check of `native-features.md` (N10) on the D3D12 and WARP legs.
 
+## N11 as built
+
+- Unclipped depth is `DepthClipEnable = FALSE`; D3D12 clamps a fragment's depth into the viewport's range either way. The `src1` factors are `SRC1_COLOR`, `INV_SRC1_COLOR`, `SRC1_ALPHA` and `INV_SRC1_ALPHA` (the alpha ones for alpha, as for the first source).
+- DXIL (`wgsl/dxil/emit.zig`): the clip distances are `SV_ClipDistance0` (the first four) and `SV_ClipDistance1` (the rest), a row each after `SV_IsFrontFace` (`interstage.clip_distances`), as Tint declares them; the fragment shader reads neither. The second blend source is `SV_Target1`. DXC's validator accepts both.
+- `depth_clip_control`, `clip_distances` and `dual_source_blending` are reported on every device.
+- `fake_d3d12.zig` records whether a pipeline clips depth and refuses a `SRC1` factor beside a second render target, and a colour `SRC1` factor for alpha.
+- Tests: the blend factors' translation and `DepthClipEnable` on the fake (`d3d12/render_tests.zig`); the three tiles on the D3D12 and WARP legs.
+
 ## Owner ruling (2026-12-06)
 
 A default Windows build carries both backends from D8 on. `-Dgpu-backends` picks the set at build time (`vulkan`, `d3d12` or `vulkan,d3d12`), and `backend_type` pins one at run time.

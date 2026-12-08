@@ -14,6 +14,7 @@ pub const SemanticKind = enum(u8) {
     vertex_id = 1,
     instance_id = 2,
     position = 3,
+    clip_distance = 6,
     sample_index = 12,
     is_front_face = 13,
     coverage = 14,
@@ -25,6 +26,7 @@ pub const SemanticKind = enum(u8) {
         return switch (k) {
             .arbitrary => 0,
             .position => 1,
+            .clip_distance => 2,
             .vertex_id => 6,
             .instance_id => 8,
             .is_front_face => 9,

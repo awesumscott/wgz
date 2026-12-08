@@ -100,6 +100,8 @@ pub const Config = struct {
 /// The create info of a graphics pipeline, as the fake keeps it for tests to read.
 pub const GraphicsRecord = struct {
     stage_count: u32 = 0,
+    /// Whether the rasterizer clamps depth (and so does not clip it), which needs `depthClamp`.
+    depth_clamp: bool = false,
     fragment: bool = false,
     topology: vc.VkPrimitiveTopology = 0,
     restart: bool = false,
@@ -405,6 +407,15 @@ var physical_versions: [8]u32 = @splat(vk.required_version);
 var device_made = false;
 
 /// Counts a violation unless `version` is Vulkan 1.`minor` or later: a call or structure of that version used on an older device.
+/// Whether attachment blend `a` reads the fragment shader's second source.
+fn readsSecondSource(a: vc.VkPipelineColorBlendAttachmentState) bool {
+    for ([_]vc.VkBlendFactor{ a.srcColorBlendFactor, a.dstColorBlendFactor, a.srcAlphaBlendFactor, a.dstAlphaBlendFactor }) |f| switch (f) {
+        vc.VK_BLEND_FACTOR_SRC1_COLOR, vc.VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR, vc.VK_BLEND_FACTOR_SRC1_ALPHA, vc.VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA => return true,
+        else => {},
+    };
+    return false;
+}
+
 fn needs(version: u32, minor: u32, where: std.builtin.SourceLocation) void {
     if (version < vk.makeVersion(1, minor, 0)) gpu.violate(where);
 }
@@ -1014,6 +1025,9 @@ const impl = struct {
         feats.*.features.sampleRateShading = @intFromBool(f.sample_rate_shading);
         feats.*.features.drawIndirectFirstInstance = @intFromBool(f.draw_indirect_first_instance);
         feats.*.features.multiDrawIndirect = @intFromBool(f.multi_draw_indirect);
+        feats.*.features.depthClamp = @intFromBool(f.depth_clamp);
+        feats.*.features.shaderClipDistance = @intFromBool(f.shader_clip_distance);
+        feats.*.features.dualSrcBlend = @intFromBool(f.dual_src_blend);
         var node: [*c]const vc.VkBaseInStructure = @ptrCast(@alignCast(feats.*.pNext));
         while (node != null) : (node = node.*.pNext) {
             if (node.*.sType == vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES) needs(version, 3, @src());
@@ -2229,7 +2243,9 @@ const impl = struct {
         const vp = info.pViewportState.*;
         _ = gpu.bad(vp.viewportCount != 1 or vp.scissorCount != 1, @src());
         const rs = info.pRasterizationState.*;
-        _ = gpu.bad(rs.polygonMode != vc.VK_POLYGON_MODE_FILL or rs.lineWidth != 1 or rs.depthClampEnable != 0 or rs.rasterizerDiscardEnable != 0, @src());
+        _ = gpu.bad(rs.polygonMode != vc.VK_POLYGON_MODE_FILL or rs.lineWidth != 1 or rs.rasterizerDiscardEnable != 0, @src());
+        _ = gpu.bad(rs.depthClampEnable != 0 and seen.core_features.depthClamp == 0, @src()); // a clamp needs the feature
+        g.depth_clamp = rs.depthClampEnable != 0;
         g.cull_mode = rs.cullMode;
         g.front_face = rs.frontFace;
         g.bias_enable = rs.depthBiasEnable != 0;
@@ -2274,7 +2290,11 @@ const impl = struct {
             const cb = info.pColorBlendState.*;
             _ = gpu.bad(cb.attachmentCount != r.colorAttachmentCount, @src());
             const n = @min(cb.attachmentCount, g.blend.len);
-            for (cb.pAttachments[0..n], g.blend[0..n]) |a, *o| o.* = a;
+            for (cb.pAttachments[0..n], g.blend[0..n], 0..) |a, *o, k| {
+                o.* = a;
+                // A factor of the second source needs `dualSrcBlend`, and `maxFragmentDualSrcAttachments` is 1.
+                if (a.blendEnable != 0 and readsSecondSource(a)) _ = gpu.bad(seen.core_features.dualSrcBlend == 0 or k != 0 or n != 1, @src());
+            }
         }
 
         pipelines[i] = fake_pipeline;

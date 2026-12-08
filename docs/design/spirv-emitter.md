@@ -100,6 +100,7 @@ One wrapper per entry point: `void()`, named in `OpEntryPoint` by the WGSL name 
 | `sample_index` | fragment in | `SampleId` | capability `SampleRateShading` |
 | `sample_mask` | fragment in/out | `SampleMask`, type `array<u32, 1>` | the wrapper loads or stores element 0 through `OpAccessChain` |
 | `local_invocation_id`, `local_invocation_index`, `global_invocation_id`, `workgroup_id`, `num_workgroups` | compute in | same names | |
+| `clip_distances` | vertex out | `ClipDistance`, type `array<f32, N>` | capability `ClipDistance` (N11) |
 
 Execution modes: `OriginUpperLeft` on every fragment entry point (plus `DepthReplacing` as above), and `LocalSize x y z` on compute. No y flip and no depth remap: the port sets negative-height viewports, and both APIs use z in [0, 1].
 
@@ -216,6 +217,8 @@ The image and `sampler` types and the handle globals are slice 2's (they are glo
   - `SampleRateShading`: `sample_index`, or `sample` interpolation.
   - `StorageImageExtendedFormats` and `StorageImageWriteWithoutFormat`: the formats above.
   - `DemoteToHelperInvocationEXT` with `OpExtension "SPV_EXT_demote_to_helper_invocation"`: `discard`.
+  - `ClipDistance`: `clip_distances` (N11).
+- A fragment output with `@blend_src(i)` is decorated `Index i` beside its `Location 0` (N11).
 - Nothing else.
 
 ### What the port's device must enable (for `vulkan-backend.md` slice b)

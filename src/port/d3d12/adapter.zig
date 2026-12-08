@@ -262,7 +262,8 @@ pub const Adapter = struct {
     /// room for); with N6 `indirect_first_instance` everywhere (`ExecuteIndirect` takes the record's start instance); with N7
     /// `multi_draw_indirect` and `multi_draw_indirect_count` everywhere (`ExecuteIndirect` takes a most and a count buffer); with N8
     /// `binding_arrays` everywhere (a descriptor range of the array's count, indexed by a handle made at the use, and null
-    /// descriptors).
+    /// descriptors); with N11 `depth_clip_control`, `clip_distances` and `dual_source_blending` everywhere (`DepthClipEnable`,
+    /// `SV_ClipDistance` and the `SRC1` blend factors are in every feature level).
     pub fn features(self: *const Adapter) FeatureSet {
         const fs = &self.desc.formats;
         var out: FeatureSet = .empty;
@@ -279,6 +280,7 @@ pub const Adapter = struct {
         out.insert(.immediates);
         out.insert(.indirect_first_instance);
         out.setUnion(.initMany(&.{ .multi_draw_indirect, .multi_draw_indirect_count, .binding_arrays }));
+        out.setUnion(.initMany(&.{ .depth_clip_control, .clip_distances, .dual_source_blending }));
         return out;
     }
 
@@ -415,13 +417,13 @@ test "a candidate and an identity carry the name, the type, the ids and the driv
     try t.expectEqual(@as(u32, 0x8c), id.device_id);
     try t.expectEqual(@as(c.WGPUBackendType, c.WGPUBackendType_D3D12), id.backend);
     // The formats are the described ones; with depth32float-stencil8 among them, so is its feature. Timestamps, inside passes
-    // too, come with a queue that has a timestamp frequency. Immediates, indirect_first_instance, the multi-draws and binding arrays
-    // come always.
-    try t.expect(a.features().eql(.initMany(&.{ .timestamp_query, .timestamp_query_inside_passes, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count, .binding_arrays })));
+    // too, come with a queue that has a timestamp frequency. Immediates, indirect_first_instance, the multi-draws, binding arrays and
+    // N11's three come always.
+    try t.expect(a.features().eql(.initMany(&.{ .timestamp_query, .timestamp_query_inside_passes, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count, .binding_arrays, .depth_clip_control, .clip_distances, .dual_source_blending })));
     try t.expect(format.resolve(c.WGPUTextureFormat_R32Float, &a.formats()) == null);
     a.desc.formats.set(c.WGPUTextureFormat_Depth32FloatStencil8, .{ .native = dc.DXGI_FORMAT_D32_FLOAT_S8X24_UINT, .caps = .initMany(&.{ .sampled, .depth_stencil_attachment }) });
     a.desc.timestamp_frequency = 0;
-    try t.expect(a.features().eql(.initMany(&.{ .depth32_float_stencil8, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count, .binding_arrays })));
+    try t.expect(a.features().eql(.initMany(&.{ .depth32_float_stencil8, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count, .binding_arrays, .depth_clip_control, .clip_distances, .dual_source_blending })));
     try t.expectEqual(@as(f32, 0), a.timestampPeriod());
     try t.expect(format.resolve(c.WGPUTextureFormat_Depth32FloatStencil8, &a.formats()) != null);
     try t.expect(a.shaderLacks(.{}) == null);

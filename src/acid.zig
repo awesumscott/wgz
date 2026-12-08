@@ -140,7 +140,7 @@ pub const Rendered = struct {
 
 /// The features the `native` scene's tiles use when the device has them; a target asks for them as optional features. Each
 /// tile renders the same pixels without its feature (docs/design/native-features.md, "Testing").
-pub const optional_features = [_]gpu.Feature{ .texture_formats_tier1, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count, .binding_arrays };
+pub const optional_features = [_]gpu.Feature{ .texture_formats_tier1, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count, .binding_arrays, .depth_clip_control, .clip_distances, .dual_source_blending };
 
 /// Records every tile of `scene` into one command buffer, submits it and returns the readback buffer (not yet mapped).
 pub fn render(device: gpu.Device, queue: gpu.Queue, scene: *const Scene) Error!Rendered {
@@ -790,6 +790,90 @@ fn bindingArraysTile(r: *Recorder) Error!void {
     r.emit(t);
 }
 
+/// A near triangle and a far one it partly hides, at depths -0.5 and 1.5 (outside the depth range): with `depth_clip_control` an
+/// unclipped pipeline draws both at the depths it clamps them to (0 and 1, which the `less_equal` test against a cleared 1 passes);
+/// without, the same triangles at those depths.
+fn depthClipTile(r: *Recorder) Error!void {
+    const t = try r.target();
+    defer t.deinit();
+    const view = try t.createView(.{});
+    defer view.deinit();
+    const depth = try r.device.createTexture(.{ .size = .{ .width = tile_px, .height = tile_px }, .format = .depth32_float, .usage = .{ .render_attachment = true } });
+    defer depth.deinit();
+    const depth_view = try depth.createView(.{});
+    defer depth_view.deinit();
+    const with = r.has(.depth_clip_control);
+    const module = try r.shader(if (with) wgz_shaders.acid_depth_unclipped else wgz_shaders.acid_depth_clamped);
+    defer module.deinit();
+    const targets = [_]gpu.ColorTargetState{.{ .format = .rgba8_unorm }};
+    const pipe = try r.device.createRenderPipeline(.{
+        .vertex = .{ .module = module, .entry_point = "vs" },
+        .primitive = .{ .unclipped_depth = with },
+        .fragment = .{ .module = module, .entry_point = "fs", .targets = &targets },
+        .depth_stencil = .{ .format = .depth32_float, .depth_write_enabled = true, .depth_compare = .less_equal },
+    });
+    defer pipe.deinit();
+    const attachments = [_]gpu.RenderPassColorAttachment{.clear(view, .{ .r = 0.2, .g = 0.2, .b = 0.2, .a = 1 })};
+    const pass = try r.enc.beginRenderPass(.{ .color_attachments = &attachments, .depth_stencil = .{ .view = depth_view, .depth_store_op = .discard } });
+    pass.setPipeline(pipe);
+    pass.draw(3, 2, 0, 0);
+    pass.end();
+    pass.deinit();
+    r.emit(t);
+}
+
+/// Two quads cut where x < -0.25 and where y > 0.5: with `clip_distances` by the rasterizer, without by a fragment shader that
+/// discards where an interpolated distance is negative. Both cuts are on pixel edges, so the two agree on every pixel.
+fn clipDistancesTile(r: *Recorder) Error!void {
+    const t = try r.target();
+    defer t.deinit();
+    const view = try t.createView(.{});
+    defer view.deinit();
+    const module = try r.shader(if (r.has(.clip_distances)) wgz_shaders.acid_clip_distances else wgz_shaders.acid_clip_discard);
+    defer module.deinit();
+    const pipe = try r.pipeline(module, .{});
+    defer pipe.deinit();
+    const pass = try r.clearPass(view, .{ .r = 0.2, .g = 0.2, .b = 0.2, .a = 1 });
+    pass.setPipeline(pipe);
+    pass.draw(6, 2, 0, 0);
+    pass.end();
+    pass.deinit();
+    r.emit(t);
+}
+
+/// A colour where a per-channel mask is set and the cleared target elsewhere: with `dual_source_blending` one draw whose second
+/// source is the mask (one times the first source plus the target times one minus the second); without, two draws, the target
+/// times one minus the mask, then plus the masked colour. The mask is 0 or 1, so both are exact.
+fn dualSourceTile(r: *Recorder) Error!void {
+    const t = try r.target();
+    defer t.deinit();
+    const view = try t.createView(.{});
+    defer view.deinit();
+    const with = r.has(.dual_source_blending);
+    const module = try r.shader(if (with) wgz_shaders.acid_dual_source else wgz_shaders.acid_dual_two_draws);
+    defer module.deinit();
+    const dual: gpu.BlendState = .{
+        .color = .{ .src_factor = .one, .dst_factor = .one_minus_src1 },
+        .alpha = .{ .src_factor = .one, .dst_factor = .one_minus_src1_alpha },
+    };
+    const keep: gpu.BlendState = .{ .color = .{ .src_factor = .zero, .dst_factor = .src }, .alpha = .{ .src_factor = .zero, .dst_factor = .src_alpha } };
+    const add: gpu.BlendState = .{ .color = .{ .src_factor = .one, .dst_factor = .one }, .alpha = .{ .src_factor = .one, .dst_factor = .one } };
+    const first = try r.pipeline(module, if (with) .{ .blend = &dual } else .{ .fs = "fs_keep", .blend = &keep });
+    defer first.deinit();
+    const second: ?gpu.RenderPipeline = if (with) null else try r.pipeline(module, .{ .fs = "fs_add", .blend = &add });
+    defer if (second) |p| p.deinit();
+    const pass = try r.clearPass(view, .{ .r = 0.2, .g = 0.4, .b = 0.6, .a = 1 });
+    pass.setPipeline(first);
+    pass.draw(3, 1, 0, 0);
+    if (second) |p| {
+        pass.setPipeline(p);
+        pass.draw(3, 1, 0, 0);
+    }
+    pass.end();
+    pass.deinit();
+    r.emit(t);
+}
+
 /// 4x4 rgba8unorm-srgb: sampling decodes to linear.
 fn srgbTile(r: *Recorder) Error!void {
     var px: [64]u8 = undefined;
@@ -925,6 +1009,9 @@ pub const scenes = [_]Scene{
         .{ .name = "indirect", .record = indirectTile },
         .{ .name = "multi_draw", .record = multiDrawTile },
         .{ .name = "binding_arrays", .record = bindingArraysTile },
+        .{ .name = "depth_clip_control", .record = depthClipTile },
+        .{ .name = "clip_distances", .record = clipDistancesTile },
+        .{ .name = "dual_source_blending", .record = dualSourceTile },
     } },
 };
 

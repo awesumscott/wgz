@@ -35,7 +35,8 @@ const Errors = struct {
     }
 };
 
-/// A device on the software adapter, with an error sink.
+/// A device on the software adapter with the WGSL extensions' features it has, so that naga's capabilities cover the cases that
+/// enable them, with an error sink.
 const Rig = struct {
     errors: Errors = .{},
     instance: gpu.Instance,
@@ -46,7 +47,7 @@ const Rig = struct {
         rig.errors = .{};
         rig.instance = try gpu.Instance.init();
         rig.adapter = rig.instance.requestAdapter(.{ .force_fallback_adapter = true }) catch try rig.instance.requestAdapter(.{});
-        rig.device = try rig.adapter.requestDevice(rig.instance, .{ .label = "spirv-naga", .on_error = Errors.onError, .on_error_ctx = &rig.errors });
+        rig.device = try rig.adapter.requestDevice(rig.instance, .{ .label = "spirv-naga", .optional_features = &.{ .clip_distances, .dual_source_blending }, .on_error = Errors.onError, .on_error_ctx = &rig.errors });
     }
 
     fn deinit(rig: *Rig) void {

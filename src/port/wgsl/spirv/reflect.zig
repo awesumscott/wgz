@@ -97,6 +97,10 @@ pub const EntryPoint = struct {
     immediate_slots: u32 = 0,
     /// The inter-stage built-ins among its inputs (`InterStageBuiltin.bit`).
     inter_stage_builtins: u32 = 0,
+    /// The size of the `clip_distances` array a vertex shader writes; 0 without one.
+    clip_distances: u32 = 0,
+    /// Whether a fragment shader's outputs are the two sources of dual-source blending (`@blend_src`).
+    dual_source_blending: bool = false,
 };
 
 /// The reflection of a module: its entry points in source order, and the device features its directives need.
@@ -211,6 +215,14 @@ fn interStageBuiltins(inputs: []const ir.Io) u32 {
         .location => {},
     };
     return bits;
+}
+
+/// The size of the `clip_distances` array among `outputs`, or 0.
+fn clipDistances(pool: *const types.Pool, outputs: []const ir.Io) u32 {
+    for (outputs) |io| {
+        if (io.kind == .builtin and io.kind.builtin == .clip_distances) return interface.clipDistanceCount(pool, io.type).?;
+    }
+    return 0;
 }
 
 fn ioList(arena: std.mem.Allocator, pool: *const types.Pool, list: []const ir.Io) std.mem.Allocator.Error![]const Io {
@@ -406,6 +418,10 @@ pub fn reflect(arena: std.mem.Allocator, module: *const ir.Module) std.mem.Alloc
             .outputs = try ioList(arena, &module.types, ep.outputs),
             .pairs = try pairsOf(arena, module, sampled[ep.function].pairs.items),
             .inter_stage_builtins = interStageBuiltins(ep.inputs),
+            .clip_distances = clipDistances(&module.types, ep.outputs),
+            .dual_source_blending = for (ep.outputs) |io| {
+                if (io.kind == .location and io.kind.location.blend_src != null) break true;
+            } else false,
         };
         if (ep.immediate) |g| {
             const ty = module.globals[g].type;

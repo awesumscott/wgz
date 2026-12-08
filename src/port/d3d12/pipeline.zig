@@ -280,6 +280,11 @@ pub fn blendFactor(f: c.WGPUBlendFactor, alpha: bool) dc.D3D12_BLEND {
         c.WGPUBlendFactor_OneMinusDstAlpha => dc.D3D12_BLEND_INV_DEST_ALPHA,
         c.WGPUBlendFactor_SrcAlphaSaturated => dc.D3D12_BLEND_SRC_ALPHA_SAT,
         c.WGPUBlendFactor_Constant => dc.D3D12_BLEND_BLEND_FACTOR,
+        // The second source of dual-source blending, `SV_Target1`.
+        c.WGPUBlendFactor_Src1 => if (alpha) dc.D3D12_BLEND_SRC1_ALPHA else dc.D3D12_BLEND_SRC1_COLOR,
+        c.WGPUBlendFactor_OneMinusSrc1 => if (alpha) dc.D3D12_BLEND_INV_SRC1_ALPHA else dc.D3D12_BLEND_INV_SRC1_COLOR,
+        c.WGPUBlendFactor_Src1Alpha => dc.D3D12_BLEND_SRC1_ALPHA,
+        c.WGPUBlendFactor_OneMinusSrc1Alpha => dc.D3D12_BLEND_INV_SRC1_ALPHA,
         // OneMinusConstant; the core refuses every other.
         else => dc.D3D12_BLEND_INV_BLEND_FACTOR,
     };
@@ -407,7 +412,8 @@ pub fn renderDescription(src: *const render_pipeline.Source, elements: *[max_att
         .FillMode = dc.D3D12_FILL_MODE_SOLID,
         .CullMode = cullMode(src.cull),
         .FrontCounterClockwise = @intFromBool(!src.front_cw),
-        .DepthClipEnable = 1,
+        // Unclipped depth (`depth_clip_control`); D3D12 clamps a fragment's depth into the viewport's range either way.
+        .DepthClipEnable = @intFromBool(!src.unclipped_depth),
         .MultisampleEnable = @intFromBool(src.samples > 1),
     };
     if (src.depth_stencil) |ds| {

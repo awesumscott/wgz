@@ -228,7 +228,10 @@ const Printer = struct {
                 if (io.member) |member| try w.print(" member {d}", .{member});
                 switch (io.kind) {
                     .builtin => |b| try w.print(" builtin({s})", .{@tagName(b)}),
-                    .location => |loc| try w.print(" location({d}) {s},{s}", .{ loc.n, @tagName(loc.interpolation.type), @tagName(loc.interpolation.sampling) }),
+                    .location => |loc| {
+                        try w.print(" location({d}) {s},{s}", .{ loc.n, @tagName(loc.interpolation.type), @tagName(loc.interpolation.sampling) });
+                        if (loc.blend_src) |b| try w.print(" blend_src({d})", .{b});
+                    },
                 }
                 if (io.invariant) try w.writeAll(" invariant");
                 try w.writeAll(" : ");

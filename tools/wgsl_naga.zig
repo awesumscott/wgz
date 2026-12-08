@@ -3,8 +3,9 @@
 //! One JSON object per line on stdout: `{"file":"<path>","accept":true}`, or `"accept":false` with `"message"`, the whole
 //! uncaptured-error text (naga reports synchronously inside `createShaderModule`). It runs on wgz's own wgpu-native build and
 //! owns its device with an `on_error` of its own: `Headless.last_error` keeps 256 bytes, which cuts naga's messages short. The
-//! device has wgpu-native's binding array features where the adapter does (`native_features`), so that naga judges a binding
-//! array as WGSL rather than refusing the capability. Exit 2 when no device could be made or a file cannot be read.
+//! device has the WGSL extensions' features and wgpu-native's binding array features where the adapter does (`oracle_features`),
+//! so that naga judges `enable f16;`, `clip_distances`, `@blend_src` and a binding array as WGSL rather than refusing the
+//! capability. Exit 2 when no device could be made or a file cannot be read.
 const std = @import("std");
 const wgz = @import("wgz");
 const gpu = wgz.gpu;
@@ -22,20 +23,22 @@ const Errors = struct {
     }
 };
 
-/// wgpu.h's `WGPUNativeFeature_TextureBindingArray` and `_SampledTextureAndStorageBufferArrayNonUniformIndexing`: naga's
-/// capabilities for a `binding_array` of textures or samplers and its non-uniform index (wgz's `binding_arrays`).
-const native_features = [_]gpu.c.WGPUFeatureName{ 0x0003_0006, 0x0003_0007 };
+/// The features whose naga capabilities the WGSL cases use: `shader-f16`, `clip-distances` and `dual-source-blending` (the
+/// extensions `f16`, `clip_distances` and `dual_source_blending`), and wgpu.h's `WGPUNativeFeature_TextureBindingArray` and
+/// `_SampledTextureAndStorageBufferArrayNonUniformIndexing`, for a `binding_array` of textures or samplers and its non-uniform
+/// index (wgz's `binding_arrays`).
+const oracle_features = [_]gpu.c.WGPUFeatureName{ gpu.c.WGPUFeatureName_ShaderF16, gpu.c.WGPUFeatureName_ClipDistances, gpu.c.WGPUFeatureName_DualSourceBlending, 0x0003_0006, 0x0003_0007 };
 
 fn errorThunk(_: [*c]const gpu.c.WGPUDevice, kind: gpu.c.WGPUErrorType, message: gpu.c.WGPUStringView, ud1: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
     const text = if (message.data) |d| d[0..message.length] else "";
     Errors.onError(@fromBackingInt(kind), text, ud1);
 }
 
-/// A device of `adapter` with those of `native_features` it has, reporting errors to `errors`; null when none was made.
+/// A device of `adapter` with those of `oracle_features` it has, reporting errors to `errors`; null when none was made.
 fn nativeDevice(instance: gpu.Instance, adapter: gpu.Adapter, errors: *Errors) ?gpu.Device {
-    var feats: [native_features.len]gpu.c.WGPUFeatureName = undefined;
+    var feats: [oracle_features.len]gpu.c.WGPUFeatureName = undefined;
     var n: usize = 0;
-    for (native_features) |f| if (gpu.c.wgpuAdapterHasFeature(adapter.handle, f) != 0) {
+    for (oracle_features) |f| if (gpu.c.wgpuAdapterHasFeature(adapter.handle, f) != 0) {
         feats[n] = f;
         n += 1;
     };
@@ -111,7 +114,7 @@ fn run(gpa: std.mem.Allocator, io: std.Io, w: *std.Io.Writer, files: []const [:0
     return 0;
 }
 
-test "the oracle's device has the binding array features where the adapter does, so naga takes a binding array" {
+test "the oracle's device has the features of its list where the adapter does, so naga takes a binding array" {
     var errors: Errors = .{ .gpa = std.testing.allocator };
     defer errors.text.deinit(std.testing.allocator);
     var h: wgz.headless = undefined;
@@ -119,8 +122,8 @@ test "the oracle's device has the binding array features where the adapter does,
     defer h.deinit();
     const dev = nativeDevice(h.instance, h.adapter, &errors).?;
     defer dev.deinit();
-    for (native_features) |f| try std.testing.expectEqual(gpu.c.wgpuAdapterHasFeature(h.adapter.handle, f), gpu.c.wgpuDeviceHasFeature(dev.handle, f));
-    if (gpu.c.wgpuDeviceHasFeature(dev.handle, native_features[1]) == 0) return error.SkipZigTest;
+    for (oracle_features) |f| try std.testing.expectEqual(gpu.c.wgpuAdapterHasFeature(h.adapter.handle, f), gpu.c.wgpuDeviceHasFeature(dev.handle, f));
+    if (gpu.c.wgpuDeviceHasFeature(dev.handle, oracle_features[4]) == 0) return error.SkipZigTest;
     const v = verdict(dev, &errors, "a.wgsl", "@group(0) @binding(0) var t: binding_array<texture_2d<f32>, 2>;\n@group(0) @binding(2) var s: binding_array<sampler, 2>;\n@fragment fn fs(@location(0) @interpolate(flat) i: u32) -> @location(0) vec4f { return textureSample(t[i], s[i], vec2f()); }\n");
     try std.testing.expect(v.accept);
 }

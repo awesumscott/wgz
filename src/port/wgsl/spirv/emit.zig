@@ -1450,9 +1450,11 @@ const Emitter = struct {
                     .global_invocation_id => .GlobalInvocationId,
                     .workgroup_id => .WorkgroupId,
                     .num_workgroups => .NumWorkgroups,
+                    .clip_distances => .ClipDistance,
                 };
                 try e.b.decorate(id, .BuiltIn, &.{@backingInt(target)});
                 if (bi == .sample_index) try e.b.capability(.SampleRateShading);
+                if (bi == .clip_distances) try e.b.capability(.ClipDistance);
                 // Vulkan requires Flat on SampleId, an integer fragment input (VUID-StandaloneSpirv-Flat-04744); SampleMask, an
                 // array, only allows it and gets it as Tint writes it.
                 if (input and (bi == .sample_index or bi == .sample_mask)) try e.b.decorate(id, .Flat, &.{});
@@ -1460,6 +1462,8 @@ const Emitter = struct {
             },
             .location => |loc| {
                 try e.b.decorate(id, .Location, &.{loc.n});
+                // Dual-source blending: the second source is the output of index 1 at location 0.
+                if (loc.blend_src) |b| try e.b.decorate(id, .Index, &.{b});
                 // Vertex outputs and fragment inputs are interpolated; vertex inputs and fragment outputs are not (VUID 06201/06202).
                 if ((ep.stage == .vertex and !input) or (ep.stage == .fragment and input)) {
                     switch (loc.interpolation.type) {

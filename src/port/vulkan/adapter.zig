@@ -50,6 +50,12 @@ pub const Features = struct {
     /// `VkPhysicalDeviceRobustness2FeaturesEXT.nullDescriptor` (`VK_EXT_robustness2`), for `binding_arrays`: an unbound element
     /// of a binding array is a null descriptor, which reads zero.
     null_descriptor: bool = false,
+    /// `depthClamp`, for `depth_clip_control`: a pipeline whose depth is clamped is not clipped against the depth planes.
+    depth_clamp: bool = false,
+    /// `shaderClipDistance`, for `clip_distances`.
+    shader_clip_distance: bool = false,
+    /// `dualSrcBlend`, for `dual_source_blending`.
+    dual_src_blend: bool = false,
 };
 
 /// Everything the port reads from a physical device. Real devices fill it with `describe`; tests build it by hand.
@@ -81,6 +87,9 @@ pub const Description = struct {
         .draw_indirect_count = true,
         .sampled_image_array_non_uniform_indexing = true,
         .null_descriptor = true,
+        .depth_clamp = true,
+        .shader_clip_distance = true,
+        .dual_src_blend = true,
     },
     limits: vc.VkPhysicalDeviceLimits = typicalLimits(),
     /// The memory types and heaps.
@@ -163,6 +172,9 @@ pub fn describe(gpa: Allocator, fns: *const vk.InstanceFns, physical: vc.VkPhysi
         .multi_draw_indirect = feats.features.multiDrawIndirect != 0,
         .draw_indirect_count = v12f.drawIndirectCount != 0,
         .sampled_image_array_non_uniform_indexing = v12f.shaderSampledImageArrayNonUniformIndexing != 0,
+        .depth_clamp = feats.features.depthClamp != 0,
+        .shader_clip_distance = feats.features.shaderClipDistance != 0,
+        .dual_src_blend = feats.features.dualSrcBlend != 0,
     };
 
     var family_count: u32 = 0;
@@ -292,7 +304,9 @@ pub fn deviceType(t: vc.VkPhysicalDeviceType) adapter_mod.DeviceType {
 /// `texture_formats_tier2` (the format table's tiers, `format.tier1Supported`); from N5 `immediates`, where push constants hold 64
 /// bytes (`maxPushConstantsSize`, which Vulkan guarantees at 128); from N6 `indirect_first_instance` (`drawIndirectFirstInstance`);
 /// from N7 `multi_draw_indirect` (`multiDrawIndirect`) and with it `multi_draw_indirect_count` (Vulkan 1.2's `drawIndirectCount`);
-/// from N8 `binding_arrays` (`shaderSampledImageArrayNonUniformIndexing` and `VK_EXT_robustness2`'s `nullDescriptor`).
+/// from N8 `binding_arrays` (`shaderSampledImageArrayNonUniformIndexing` and `VK_EXT_robustness2`'s `nullDescriptor`); from N11
+/// `depth_clip_control` (`depthClamp`), `clip_distances` (`shaderClipDistance`) and `dual_source_blending` (`dualSrcBlend`), all
+/// Vulkan 1.0 features, so on the 1.1 path too.
 /// The features the front end lacks are not reported; wgz's own features join as their slices land (native-features.md,
 /// "Slices").
 pub fn featuresFor(d: *const Description) FeatureSet {
@@ -318,6 +332,9 @@ pub fn featuresFor(d: *const Description) FeatureSet {
         if (d.features.draw_indirect_count) set.insert(.multi_draw_indirect_count);
     }
     if (d.features.sampled_image_array_non_uniform_indexing and d.features.null_descriptor) set.insert(.binding_arrays);
+    if (d.features.depth_clamp) set.insert(.depth_clip_control);
+    if (d.features.shader_clip_distance) set.insert(.clip_distances);
+    if (d.features.dual_src_blend) set.insert(.dual_source_blending);
     return set;
 }
 

@@ -294,8 +294,9 @@ pub const FeatureSet = std.EnumSet(Feature);
 pub const s_type_reflection: c.WGPUSType = 0x7A47_0001;
 
 /// The version of this ABI that `WgzShaderReflection.version` carries; the port rejects any other. 3 added the requirements, 4
-/// the entry points' immediates, 5 their inter-stage built-ins, 6 the resources' binding array counts.
-pub const abi_version: u32 = 6;
+/// the entry points' immediates, 5 their inter-stage built-ins, 6 the resources' binding array counts, 7 the entry points' clip
+/// distances and dual-source blending.
+pub const abi_version: u32 = 7;
 
 const no_requirements = [0]c.WGPUFeatureName{};
 
@@ -330,6 +331,11 @@ pub const WgzEntryPoint = extern struct {
     /// The inter-stage built-ins the entry point reads (`InterStageBuiltin.bit`), which a fragment shader's inputs count against
     /// `maxInterStageShaderVariables`.
     inter_stage_builtins: u32 = 0,
+    /// The size of the `clip_distances` array a vertex shader writes (0 without one), whose every 4 take one of
+    /// `maxInterStageShaderVariables` from its outputs.
+    clip_distances: u32 = 0,
+    /// 1 when a fragment shader's outputs are the two sources of dual-source blending (`@blend_src`), else 0.
+    dual_source_blending: u32 = 0,
 };
 
 /// WebGPU's Inter-Stage Builtins: the built-in inputs of a fragment shader that each take one of `maxInterStageShaderVariables`
