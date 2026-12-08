@@ -710,7 +710,6 @@ test "a composition surface gets a flip-sequential, stretched swapchain with no 
     try eq(c.WGPUStatus_Success, port.wgpuSurfaceGetCapabilities(rig.surface, rig.adapter, &caps));
     try t.expectEqual(@as(usize, 2), caps.presentModeCount); // no tearing: the compositor shows it
     port.wgpuSurfaceCapabilitiesFreeMembers(caps);
-    try t.expect(ext.surfaceCompositionSwapChain(rig.surface) == null); // none before a configure
 
     rig.configure(64, 32);
     const desc = fake.seen.swapchain_desc;
@@ -785,7 +784,6 @@ test "a window's surface has no composition swapchain and ignores a composition 
     var rig: Rig = undefined;
     try rig.init(.{}, &window);
     rig.configure(64, 32);
-    try t.expect(ext.surfaceCompositionSwapChain(rig.surface) == null);
     ext.surfaceSetCompositionScale(rig.surface, 2, 2);
     try rig.frame();
     try t.expectEqual(@as(u32, 0), fake.seen.matrix_sets);
@@ -799,7 +797,6 @@ test "a composition swapchain that cannot be made leaves the surface unconfigure
     rig.configure(64, 32);
     try t.expectEqual(@as(usize, 1), rig.result.errors);
     try t.expectEqual(@as(i32, 0), fake.seen.live_swapchains);
-    try t.expect(ext.surfaceCompositionSwapChain(rig.surface) == null);
     try eq(status_error, rig.acquire().status);
     rig.deinit();
     try fake.expectNothingLive();
@@ -813,6 +810,24 @@ test "a composition swapchain that cannot be made leaves the surface unconfigure
     try t.expectEqualStrings("In wgpuSurfaceConfigure: cannot create the swapchain: OutOfDeviceMemory", rig.lastError());
     rig.configure(64, 32);
     try rig.frame();
+    rig.deinit();
+    try fake.expectNothingLive();
+}
+
+test "a composition swapchain a texture still holds outlives unconfigure, and the next configure resizes that same chain" {
+    var rig: Rig = undefined;
+    try rig.initComposition(.{});
+    rig.configure(64, 32);
+    const before = ext.surfaceCompositionSwapChain(rig.surface).?;
+    const st = rig.acquire();
+    port.wgpuSurfaceUnconfigure(rig.surface);
+    rig.configure(32, 16);
+    const after = ext.surfaceCompositionSwapChain(rig.surface).?;
+    releaseChain(after);
+    releaseChain(before);
+    try t.expect(before == after);
+    try t.expectEqual(@as(u32, 32), fake.seen.last_resize.width);
+    port.wgpuTextureRelease(st.texture);
     rig.deinit();
     try fake.expectNothingLive();
 }

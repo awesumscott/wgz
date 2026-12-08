@@ -113,8 +113,10 @@ pub const Surface = struct {
 
     /// The composition surface's DXGI swapchain (an `IDXGISwapChain1*`) as a new reference, which the caller releases
     /// (`IUnknown::Release`) once it has handed it to its panel or visual on the UI thread. It is the same swapchain from one
-    /// configure to the next on the same device (a configure resizes it); after `unconfigure`, or a configure on another device,
-    /// it is a new one to attach again. Null before the first configure, and for a window's surface. Callable from any thread.
+    /// configure to the next on the same device (a configure resizes it), across an `unconfigure` too while a texture of the old
+    /// configuration is alive (which keeps it); once `unconfigure` has released it, or after a configure on another device, it is
+    /// a new one to attach again, so a host compares it after each configure with the one it attached. Null before the first
+    /// configure, and for a window's surface. Callable from any thread.
     pub fn compositionSwapChain(self: Surface) ?*anyopaque {
         if (comptime !composition_supported) return null;
         return wgz_port.ext.surfaceCompositionSwapChain(self.handle);
