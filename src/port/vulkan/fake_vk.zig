@@ -438,7 +438,7 @@ fn traceOp(op: Op, run: *const Run) void {
     }
 }
 
-test "the trace logs every attachment, barrier, bound vertex buffer, workgroup count and query command, and nothing else" {
+test "the trace logs every attachment, barrier, bound vertex buffer, workgroup count, indirect command and query command, and nothing else" {
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(std.heap.page_allocator);
     const saved = gpu.trace;
@@ -457,16 +457,18 @@ test "the trace logs every attachment, barrier, bound vertex buffer, workgroup c
     traceOp(barrier, &run);
     traceOp(.{ .draw = .{ .indexed = false, .count = 3, .instances = 1, .first = 0, .base_vertex = 0, .first_instance = 0 } }, &run);
     traceOp(.{ .dispatch = .{ 2, 1, 1 } }, &run);
+    traceOp(.{ .draw_indirect = .{ .indexed = true, .buffer = 5, .offset = 8, .count = 2, .stride = 20 } }, &run);
+    traceOp(.{ .dispatch_indirect = .{ .buffer = 5, .offset = 4 } }, &run);
     traceOp(.end_rendering, &run);
     traceOp(.{ .reset_queries = .{ .pool = 1, .first = 2, .count = 3 } }, &run);
     traceOp(.{ .write_timestamp = .{ .pool = 1, .query = 2, .stage = 65536 } }, &run);
     traceOp(.{ .copy_queries = .{ .pool = 1, .first = 2, .count = 3, .dst = 4, .dst_offset = 8, .stride = 8, .flags = 3 } }, &run);
     traceOp(.label_begin, &run);
     const text = out.items;
-    for ([_][]const u8{ "begin 8x4 colors=1\n", "  color view=3", "  depth view=3", "  stencil view=3", "barrier memory=1 buffers=1 images=1\n", "  memory ", "  buffer ", "  image ", "draw indexed=false count=3", "  vertex 2: buffer=4 offset=16\n", "dispatch { 2, 1, 1 } pipeline=1", "end\n", "reset queries pool=1 first=2 count=3\n", "timestamp pool=1 query=2 stage=65536\n", "copy queries pool=1 first=2 count=3 dst=4 offset=8 stride=8 flags=3\n" }) |want| {
+    for ([_][]const u8{ "begin 8x4 colors=1\n", "  color view=3", "  depth view=3", "  stencil view=3", "barrier memory=1 buffers=1 images=1\n", "  memory ", "  buffer ", "  image ", "draw indexed=false count=3", "  vertex 2: buffer=4 offset=16\n", "dispatch { 2, 1, 1 } pipeline=1", "draw indirect indexed=true buffer=5 offset=8 count=2 stride=20\n", "dispatch indirect buffer=5 offset=4\n", "end\n", "reset queries pool=1 first=2 count=3\n", "timestamp pool=1 query=2 stage=65536\n", "copy queries pool=1 first=2 count=3 dst=4 offset=8 stride=8 flags=3\n" }) |want| {
         try std.testing.expect(std.mem.indexOf(u8, text, want) != null);
     }
-    try std.testing.expectEqual(@as(usize, 16), std.mem.count(u8, text, "\n")); // the label added nothing
+    try std.testing.expectEqual(@as(usize, 18), std.mem.count(u8, text, "\n")); // the label added nothing
 }
 
 /// Records the fields of a buffer-image copy region that tests look at.
@@ -4583,6 +4585,16 @@ const Gfx = struct {
         impl.vkCmdPipelineBarrier2(g.cmd, &.{ .sType = vc.VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &move });
     }
 
+    /// A buffer of `usage` holding `bytes`, written by the host, bound to the next kilobyte of the memory.
+    fn hostBuffer(g: *Gfx, usage: u32, bytes: []const u8) !vc.VkBuffer {
+        var b: vc.VkBuffer = null;
+        try vk.check(impl.vkCreateBuffer(null, &.{ .sType = vc.VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = bytes.len, .usage = usage }, null, &b));
+        try vk.check(impl.vkBindBufferMemory2(null, 1, &[_]vc.VkBindBufferMemoryInfo{.{ .sType = vc.VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO, .buffer = b, .memory = g.memory, .memoryOffset = g.next_offset }}));
+        g.next_offset += 1024;
+        @memcpy(gpu.bufferBytes(bufferIndex(b), 0, bytes.len).?, bytes);
+        return b;
+    }
+
     fn finish(g: Gfx) !void {
         try vk.check(impl.vkEndCommandBuffer(g.cmd));
         const submit_cmd: vc.VkCommandBufferSubmitInfo = .{ .sType = vc.VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = g.cmd };
@@ -4922,9 +4934,12 @@ const DrawOpts = struct {
     omit_depth_state: bool = false,
     test_without_format: bool = false,
     static_stencil_reference: bool = false,
+    /// Draw through `vkCmdDrawIndexedIndirect`, of a record the host wrote (3 indices, 1 instance), with an index buffer bound.
+    indexed_indirect: bool = false,
 };
 
-/// Makes a graphics pipeline of `o`, runs a pass of `o` that draws once with it, and returns the violations.
+/// Makes a graphics pipeline of `o`, runs a pass of `o` that draws once with it, and returns the violations. An
+/// `indexed_indirect` draw also has to have run as its record says.
 fn drawViolations(o: DrawOpts) !u32 {
     reset(.{});
     defer reset(.{});
@@ -5011,9 +5026,20 @@ fn drawViolations(o: DrawOpts) !u32 {
     impl.vkCmdBindPipeline(g.cmd, vc.VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
     impl.vkCmdSetViewport(g.cmd, 0, 1, &[_]vc.VkViewport{.{ .x = 0, .y = 0, .width = 4, .height = 4, .minDepth = 0, .maxDepth = 1 }});
     impl.vkCmdSetScissor(g.cmd, 0, 1, &[_]vc.VkRect2D{.{ .offset = .{ .x = 0, .y = 0 }, .extent = .{ .width = 4, .height = 4 } }});
-    impl.vkCmdDraw(g.cmd, 3, 1, 0, 0);
+    if (o.indexed_indirect) {
+        const index = try g.hostBuffer(vc.VK_BUFFER_USAGE_INDEX_BUFFER_BIT, std.mem.sliceAsBytes(&[3]u32{ 0, 1, 2 }));
+        const args = try g.hostBuffer(vc.VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, std.mem.sliceAsBytes(&[5]u32{ 3, 1, 0, 0, 0 }));
+        impl.vkCmdBindIndexBuffer(g.cmd, index, 0, vc.VK_INDEX_TYPE_UINT32);
+        impl.vkCmdDrawIndexedIndirect(g.cmd, args, 0, 1, 20);
+    } else impl.vkCmdDraw(g.cmd, 3, 1, 0, 0);
     impl.vkCmdEndRendering(g.cmd);
     try g.finish();
+    if (o.indexed_indirect) {
+        try std.testing.expectEqual(@as(u32, 1), seen.indirect_draws);
+        try std.testing.expectEqual(@as(u32, 1), gpu.log.draws);
+        const d = gpu.log.draw_log[0].?;
+        try std.testing.expect(d.indexed and d.count == 3 and d.instances == 1);
+    }
     return gpu.log.violations;
 }
 
@@ -5022,6 +5048,7 @@ test "the fake checks a draw's pipeline against the samples, depth and stencil f
     const both = vc.VK_FORMAT_D32_SFLOAT_S8_UINT;
     try std.testing.expectEqual(@as(u32, 0), try drawViolations(.{ .pipe_depth_format = both, .pipe_stencil_format = both }));
     try std.testing.expectEqual(@as(u32, 0), try drawViolations(.{ .pipe_depth_format = both, .pipe_stencil_format = both, .depth_write = false, .read_only = true }));
+    try std.testing.expectEqual(@as(u32, 0), try drawViolations(.{ .pipe_depth_format = both, .pipe_stencil_format = both, .indexed_indirect = true }));
     const misuses = [_]struct { name: []const u8, opts: DrawOpts }{
         .{ .name = "a pipeline of one sample in a pass of four", .opts = .{ .pipe_depth_format = both, .pipe_stencil_format = both, .pipe_samples = 1 } },
         .{ .name = "a pipeline of four samples in a pass of one", .opts = .{ .pipe_depth_format = both, .pipe_stencil_format = both, .pass_samples = 1 } },
@@ -5851,6 +5878,17 @@ test "a barrier covers only the resources it names" {
         r.copy(a, b, 0, 128, 64);
         const got = try r.submit();
         try expectViolations(std.debug.print, case.name, case.hazards, got);
+
+        // The same buffer barrier through the first synchronization API.
+        reset(.{});
+        var r1 = try HazardRig.init();
+        const a1 = try r1.buffer();
+        const b1 = try r1.buffer();
+        r1.fill(a1, 0, 64);
+        const one: vc.VkBufferMemoryBarrier = .{ .sType = vc.VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, .srcAccessMask = vc.VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = vc.VK_ACCESS_TRANSFER_READ_BIT, .buffer = if (case.on_b) b1 else a1, .offset = case.offset, .size = case.size };
+        impl.vkCmdPipelineBarrier(r1.cmd, vc.VK_PIPELINE_STAGE_TRANSFER_BIT, vc.VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, null, 1, &one, 0, null);
+        r1.copy(a1, b1, 0, 128, 64);
+        try expectViolations(std.debug.print, case.name, case.hazards, try r1.submit());
     }
 
     // Bytes that were not written need no barrier.
@@ -5887,6 +5925,39 @@ test "a barrier covers only the resources it names" {
         try std.testing.expectEqual(expected, try r.submit());
     }
     reset(.{});
+}
+
+test "the fake runs an indirect dispatch of counts the host wrote as the dispatch they say, and counts one beyond the device's limit" {
+    const S = struct {
+        var devices = [1]Device{.{ .desc = .{} }};
+    };
+    S.devices[0].desc.limits.maxComputeWorkGroupCount = .{ 65535, 65535, 65535 };
+    for ([_]u32{ 1, 65536 }) |value| {
+        reset(.{ .devices = &S.devices });
+        defer reset(.{});
+        var r = try HazardRig.init();
+        const b = try r.buffer();
+        const im = try r.image();
+        try r.computeSetup(b, im, false);
+        var args: vc.VkBuffer = null;
+        try vk.check(impl.vkCreateBuffer(null, &.{ .sType = vc.VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 12, .usage = vc.VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT }, null, &args));
+        try vk.check(impl.vkBindBufferMemory2(null, 1, &[_]vc.VkBindBufferMemoryInfo{.{ .sType = vc.VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO, .buffer = args, .memory = r.memory, .memoryOffset = r.next }}));
+        r.next += 256;
+        @memcpy(gpu.bufferBytes(bufferIndex(args), 0, 12).?, std.mem.sliceAsBytes(&[3]u32{ value, 1, 1 }));
+        impl.vkCmdBindPipeline(r.cmd, vc.VK_PIPELINE_BIND_POINT_COMPUTE, r.pipeline);
+        impl.vkCmdBindDescriptorSets(r.cmd, vc.VK_PIPELINE_BIND_POINT_COMPUTE, r.pipe_layout, 0, 1, &r.set, 0, null);
+        impl.vkCmdDispatchIndirect(r.cmd, args, 0);
+        const violations = try r.submit();
+        try std.testing.expectEqual(@as(u32, 1), seen.indirect_dispatches);
+        if (value == 1) {
+            try std.testing.expectEqual(@as(u32, 0), violations);
+            try std.testing.expectEqual(@as(u32, 1), gpu.log.dispatches);
+            try std.testing.expectEqual([3]u32{ 1, 1, 1 }, gpu.log.dispatch_log[0].count);
+        } else {
+            try std.testing.expectEqual(@as(u32, 1), violations);
+            try std.testing.expectEqual(@as(u32, 0), gpu.log.dispatches);
+        }
+    }
 }
 
 test "a write needs an execution dependency on the reads before it, and no memory dependency" {
