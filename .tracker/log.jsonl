@@ -798,3 +798,7 @@
 {"op":"add","id":"01M9APBBKC05WM0MSXWZYK59YA","title":"Port: null pointer with count 0 panics (render pass colorAttachments)","body":"Found by the D3D12 review-fix lane: a render pass with colorAttachmentCount = 0 and a null colorAttachments pointer (legal C usage, e.g. a depth-only pass) panics in src/port/encoder.zig:274 (renderPassProblem slices the null pointer). Treat count 0 as an empty slice wherever the port slices a (pointer, count) pair from webgpu.h; audit the other descriptor arrays for the same pattern, with tests.","tags":[],"short":"01M9APBBK","ts":1796729056876}
 {"op":"setPriority","id":"01M9APBBKC05WM0MSXWZYK59YA","priority":20,"ts":1796729056876}
 {"op":"in","task":"01M9APBBKC05WM0MSXWZYK59YA","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":0,"ts":1796729056876}
+{"op":"setState","id":"01M9APBBKC05WM0MSXWZYK59YA","state":"submitted","ts":1796733335018}
+{"op":"setState","id":"01M99PFZWKBZBATMRNYYD78FQ1","state":"submitted","ts":1796733335040}
+{"op":"setState","id":"01M9A1HX35ZMPCP99FASVGMJMX","state":"submitted","ts":1796733335054}
+{"op":"appendBody","id":"01M99PFZWKBZBATMRNYYD78FQ1","text":"Lane note: the bgra8unorm storage test skips on wgpu-native with SPIR-V, because naga 29.0.3's SPIR-V reader rejects StorageImageWriteWithoutFormat and wgpu-native then aborts the whole process. SPIR-V has no bgra8 format, so the emitter has to use that capability. The test runs on the port and on wgpu-native with WGSL.","ts":1796733335067}

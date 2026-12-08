@@ -711,11 +711,13 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M99PFZW` GPU tests for float32_filterable, float32_blendable and bgra8_unorm_storage
+- [s] `01M99PFZW` GPU tests for float32_filterable, float32_blendable and bgra8_unorm_storage
 
   <details><summary>float32_filterable, float32_blendable and bgra8_unorm_storage are…</summary>
 
   float32_filterable, float32_blendable and bgra8_unorm_storage are reported on Vulkan and D3D12, but no GPU test uses them on any backend; only the presence table and fake-level validation cover them. Add a GPU test for each: sample an r32float with a linear filter, blend into an rgba32float target, write a bgra8unorm storage texture (through SPIR-V and DXIL). Run them on the Vulkan, D3D12 and WARP legs and lavapipe.
+
+  Lane note: the bgra8unorm storage test skips on wgpu-native with SPIR-V, because naga 29.0.3's SPIR-V reader rejects StorageImageWriteWithoutFormat and wgpu-native then aborts the whole process. SPIR-V has no bgra8 format, so the emitter has to use that capability. The test runs on the port and on wgpu-native with WGSL.
 
   </details>
 
@@ -727,7 +729,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M9APBBK` Port: null pointer with count 0 panics (render pass colorAttachments)
+- [s] `01M9APBBK` Port: null pointer with count 0 panics (render pass colorAttachments)
 
   <details><summary>Found by the D3D12 review-fix lane: a render pass with…</summary>
 
@@ -869,7 +871,7 @@ Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled in prism 
 
   </details>
 
-- [ ] `01M9A1HX3` Input: KeyEvent.cancelled for a withdrawn key (Android FLAG_CANCELED)
+- [s] `01M9A1HX3` Input: KeyEvent.cancelled for a withdrawn key (Android FLAG_CANCELED)
 
   <details><summary>From the Android review (nit 7): when the user presses Android's…</summary>
 
