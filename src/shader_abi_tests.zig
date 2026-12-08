@@ -20,7 +20,7 @@ test "the extern structs have the layout the port reads (64-bit)" {
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(abi.WgzShaderReflection, "entry_points"));
     try std.testing.expectEqual(@as(usize, 32), @offsetOf(abi.WgzShaderReflection, "requires_count"));
     try std.testing.expectEqual(@as(usize, 40), @offsetOf(abi.WgzShaderReflection, "requires"));
-    try std.testing.expectEqual(@as(u32, 7), abi.abi_version);
+    try std.testing.expectEqual(@as(u32, 8), abi.abi_version);
 
     // name {ptr, len} 0..16, stage u64 16, workgroup_size 24..36, then five counts and pointers, then the immediates' size and
     // slots, the inter-stage built-ins, the clip distances and dual-source blending (+ 4 padding).
@@ -63,6 +63,7 @@ test "the enums of the ABI have the values the port switches on" {
     try std.testing.expectEqual(@as(u32, 2), @backingInt(abi.ResourceKind.read_only_storage_buffer));
     try std.testing.expectEqual(@as(u32, 6), @backingInt(abi.ResourceKind.storage_texture));
     try std.testing.expectEqual(@as(u32, 2), @backingInt(abi.Scalar.u32));
+    try std.testing.expectEqual(@as(u32, 3), @backingInt(abi.Scalar.f16));
     try std.testing.expectEqual(@as(u32, 2), @backingInt(abi.Interpolation.flat));
     try std.testing.expectEqual(@as(u32, 4), @backingInt(abi.Sampling.either));
     try std.testing.expectEqual(@as(u32, 1 << 0), abi.InterStageBuiltin.front_facing.bit());

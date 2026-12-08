@@ -43,7 +43,8 @@ pub const Io = interface.Io;
 /// A `@group`/`@binding` pair.
 pub const Binding = interface.Binding;
 
-/// A constant: `value` is of type `type` (concrete: bool, i32, u32, f32, or a vector, matrix, array or struct of them).
+/// A constant: `value` is of type `type` (concrete: bool, i32, u32, f32, f16, or a vector, matrix, array or struct of them). An
+/// `f16` scalar is a `Value.f16`.
 /// A matrix is a composite of column vectors, a struct a composite of its members; a `splat` stands for equal elements.
 pub const Const = struct { type: TypeId, value: Value };
 
@@ -105,6 +106,20 @@ pub const Module = struct {
     entry_points: []const EntryPoint,
     /// The device features the module's directives need (`enable`, `requires`).
     requires: directives.Needs = .empty,
+
+    /// Whether a type of the module holds an `f16`: a constant's, a global's, a function's result, parameter or local, or an
+    /// instruction's. A module whose `f16` values were all folded into constants of other types has none.
+    pub fn usesF16(m: *const Module) bool {
+        for (m.constants) |c| if (m.types.holdsF16(c.type)) return true;
+        for (m.globals) |g| if (m.types.holdsF16(g.type)) return true;
+        for (m.functions) |f| {
+            if (f.result) |r| if (m.types.holdsF16(r)) return true;
+            for (f.params) |p| if (m.types.holdsF16(p.type)) return true;
+            for (f.locals) |l| if (m.types.holdsF16(l.type)) return true;
+            for (f.insts) |in| if (in.type) |t| if (m.types.holdsF16(t)) return true;
+        }
+        return false;
+    }
 };
 
 /// A prefix operator: `-` (signed integers and floats), `!` (bool), `~` (integers); on vectors componentwise.
@@ -259,7 +274,9 @@ pub const Op = union(enum) {
     compose: []const InstId,
     /// The scalar or vector conversion to `Inst.type` (same shape, a different component type) of the operand: `f32(i)`,
     /// `vec3f(vu)`, `bool(x)`. A float to integer conversion only ever takes an operand lowering has clamped into the target's range
-    /// (and `NaN` made 0), so it is the plain truncating instruction. Never between equal types.
+    /// (and `NaN` made 0), so it is the plain truncating instruction; that operand is an `f32`, since lowering converts an `f16`
+    /// to `f32` first. Between `f32` and `f16` it is the float conversion (rounding to nearest), in either direction. A matrix
+    /// is converted column by column (`access_const`, `convert`, `compose`). Never between equal types.
     convert: InstId,
     unary: struct { op: UnaryOp, arg: InstId },
     /// Both operands have one type, and the result is it (or the bool type of the same shape for a comparison), except:

@@ -50,6 +50,8 @@ const Skip = enum {
     not_host_shareable,
     /// It reaches a variable with a binding or in workgroup memory.
     resources,
+    /// The case uses f16, which the emitters do not take yet (N12's emitter slices remove this).
+    f16,
 };
 
 /// A leg of the harness that runs on the GPU.
@@ -336,7 +338,7 @@ fn runCase(a: Allocator, devs: Devices, tally: *Tally, legs: Legs, phase: []cons
         try slot.value_ptr.append(a, run);
     }
     for (funcs.keys(), funcs.values()) |fi, runs| {
-        const skip: ?Skip = if (header.globals.len != 0) .globals else try skipOf(a, m, fi);
+        const skip: ?Skip = if (m.usesF16()) .f16 else if (header.globals.len != 0) .globals else try skipOf(a, m, fi);
         if (skip) |s| {
             tally.skipped.getPtr(s).* += runs.items.len;
             continue;

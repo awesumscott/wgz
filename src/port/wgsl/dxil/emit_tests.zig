@@ -795,7 +795,7 @@ fn readBack(name: []const u8, src: []const u8) !usize {
     const result = try wgsl.compile(a, .{ .path = name, .text = src });
     const module = result.module orelse return 0;
     const out = emit.emit(a, &module, .{ .every_function = true }) catch |err| switch (err) {
-        error.WorkgroupTooLarge => return 0,
+        error.WorkgroupTooLarge, error.F16Unsupported => return 0,
         else => return err,
     };
     var n: usize = 0;
@@ -1291,6 +1291,7 @@ test "every accept case emits containers that decode, write back to the same byt
                 refused += 1;
                 continue;
             },
+            error.F16Unsupported => continue, // N12's DXIL slice removes this
             else => return err,
         };
         for (out.entries) |entry| {
@@ -1303,4 +1304,12 @@ test "every accept case emits containers that decode, write back to the same byt
         emitted += 1;
     }
     try std.testing.expect(emitted > 100 and refused > 0);
+}
+
+test "a module that uses f16 is refused until the emitter takes it" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const result = try wgsl.compile(a, .{ .path = "t.wgsl", .text = "enable f16;\n@compute @workgroup_size(1) fn main() { var x = 1.5h; x += 1; }" });
+    try std.testing.expectError(error.F16Unsupported, emit.emit(a, &result.module.?, .{}));
 }

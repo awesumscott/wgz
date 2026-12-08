@@ -307,3 +307,17 @@ test "every WGSL texel format has its WGPUTextureFormat name and no other name i
     try std.testing.expectEqual(n, reflect.textureFormatNames().len);
     try std.testing.expectEqual(@as(?[]const u8, null), reflect.webgpuTextureFormat("not_a_format"));
 }
+
+test "an f16 location is reflected as f16" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The emitter does not take f16 yet, so the reflection is read from the IR directly.
+    const result = try wgsl.compile(a, .{ .path = "t.wgsl", .text =
+        \\enable f16;
+        \\@fragment fn fs(@location(0) c: vec3h) -> @location(0) vec4h { return vec4h(c, 1.0); }
+    });
+    const r = try reflect.reflect(a, &result.module.?);
+    try std.testing.expectEqual(reflect.Io{ .location = 0, .scalar = .f16, .components = 3, .interpolation = .perspective, .sampling = .center }, r.entry_points[0].inputs[0]);
+    try std.testing.expectEqual(reflect.Scalar.f16, r.entry_points[0].outputs[0].scalar);
+}

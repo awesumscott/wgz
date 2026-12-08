@@ -180,6 +180,8 @@ const Tally = struct {
     failed: usize = 0,
     /// Modules with a `discard`, refused for the demote extension.
     demote: usize = 0,
+    /// Modules that use f16, which the emitter does not take yet (N12's SPIR-V slice removes this).
+    f16: usize = 0,
     known_refused: std.ArrayList([]const u8) = .empty,
 
     fn deinit(t: *Tally) void {
@@ -203,7 +205,7 @@ test "naga accepts the SPIR-V of every accept case the emitter can write" {
         try one(&rig, &tally, case.phase, case.name, case.text);
     }
     for (cases.corpus) |case| try one(&rig, &tally, "corpus", case.name, case.text);
-    std.debug.print("spirv/naga: {d} accepted, {d} without IR, {d} with no entry point, {d} refused by naga as listed, {d} with discard refused as expected (naga lacks SPV_EXT_demote_to_helper_invocation)\n", .{ tally.accepted, tally.no_ir, tally.no_entry_point, tally.known_refused.items.len, tally.demote });
+    std.debug.print("spirv/naga: {d} accepted, {d} without IR, {d} with no entry point, {d} with f16 (not emitted yet), {d} refused by naga as listed, {d} with discard refused as expected (naga lacks SPV_EXT_demote_to_helper_invocation)\n", .{ tally.accepted, tally.no_ir, tally.no_entry_point, tally.f16, tally.known_refused.items.len, tally.demote });
     try std.testing.expectEqual(@as(usize, 0), tally.failed);
     try std.testing.expectEqual(naga_refuses.len, tally.known_refused.items.len);
     try std.testing.expect(tally.accepted > 0);
@@ -222,6 +224,10 @@ fn one(rig: *Rig, tally: *Tally, phase: []const u8, name: []const u8, text: []co
     // Without an entry point the module is a header: nothing is reachable, so there is nothing for naga to judge.
     if (module.entry_points.len == 0) {
         tally.no_entry_point += 1;
+        return;
+    }
+    if (module.usesF16()) {
+        tally.f16 += 1;
         return;
     }
     const label = try std.fmt.allocPrint(std.testing.allocator, "{s}/{s}", .{ phase, name });

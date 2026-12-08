@@ -684,6 +684,32 @@ test "violations: WGSL's run-time guarantees" {
             i.op.convert = 0;
         }
     }.e);
+    try broken("f16_conversions", .convert, "an f16 becomes an integer through f32", struct {
+        fn e(_: *ir.Module, i: *ir.Inst) void {
+            i.type = .i32; // the f16 to f32 conversion of `i32(h)`, now straight to the integer
+        }
+    }.e);
+}
+
+test "violations: an f16 matrix scaled by an f32" {
+    // Each edit makes a function's scalar parameter f32 where the matrix is of f16.
+    const Edit = struct {
+        fn scalar(m: *ir.Module, fi: usize, index: u32) void {
+            const f = &m.functions[fi];
+            @constCast(f.params)[index].type = .f32;
+            for (@constCast(f.insts)) |*x| if (x.op == .param and x.op.param == index) {
+                x.type = .f32;
+            };
+        }
+        fn right(m: *ir.Module, _: *ir.Inst) void {
+            scalar(m, 0, 1);
+        }
+        fn left(m: *ir.Module, _: *ir.Inst) void {
+            scalar(m, 1, 0);
+        }
+    };
+    try broken("f16_matrix_scale", .binary, "product:", Edit.right);
+    try broken("f16_matrix_scale", .binary, "product:", Edit.left);
 }
 
 test "violations: entry points" {
@@ -773,6 +799,7 @@ fn poison(v: *wgsl.ir_interp.V) void {
         .i => v.* = .{ .i = -7 },
         .u => v.* = .{ .u = 7 },
         .f => v.* = .{ .f = 7 },
+        .h => v.* = .{ .h = 7 },
         .ptr => unreachable,
     }
 }
@@ -789,18 +816,21 @@ fn nonZero(v: wgsl.ir_interp.V) usize {
         .i => |x| @intFromBool(x != 0),
         .u => |x| @intFromBool(x != 0),
         .f => |x| @intFromBool(x != 0),
+        .h => |x| @intFromBool(x != 0),
         .ptr => unreachable,
     };
 }
 
 const workgroup_shapes =
+    \\enable f16;
     \\struct S { v: vec2f, n: array<u32, 3> }
     \\var<workgroup> w: array<S, 5>;
     \\var<workgroup> m: array<array<i32, 4>, 3>;
     \\var<workgroup> one: mat2x2f;
     \\var<workgroup> few: array<bool, 2>;
+    \\var<workgroup> half: vec3h;
     \\@compute @workgroup_size(4) fn main() {
-    \\    let x = w[1].v.x + f32(w[4].n[2]) + f32(m[2][3]) + one[1].y + select(0.0, 1.0, few[1]);
+    \\    let x = w[1].v.x + f32(w[4].n[2]) + f32(m[2][3]) + one[1].y + select(0.0, 1.0, few[1]) + f32(half.y);
     \\}
 ;
 
@@ -818,8 +848,8 @@ test "zeroWorkgroup splits the zeroing among the invocations: each zeroes every 
     for (mc.globals) |*g| poison(g);
     var left: usize = 0;
     for (mc.globals) |g| left += nonZero(g);
-    // 5 * (2 + 3) + 12 + 4 + 2 scalars.
-    try std.testing.expectEqual(@as(usize, 43), left);
+    // 5 * (2 + 3) + 12 + 4 + 2 + 3 scalars.
+    try std.testing.expectEqual(@as(usize, 46), left);
     for (0..4) |k| {
         _ = try mc.call(m.entry_points[0].function, &.{.{ .u = @intCast(k) }});
         var now: usize = 0;
@@ -848,4 +878,23 @@ test "zeroWorkgroup leaves modules without workgroup use as they are" {
     const m = try wgsl.workgroup_init.zeroWorkgroup(arena.allocator(), result.module.?);
     try std.testing.expectEqual(result.module.?.functions.ptr, m.functions.ptr);
     try std.testing.expectEqual(result.module.?.entry_points.ptr, m.entry_points.ptr);
+}
+
+test "usesF16 finds an f16 in any of the module's types" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const texts = [_]struct { []const u8, bool }{
+        .{ "fn f() -> f32 { return 1.0; }", false },
+        .{ "enable f16;\nfn f() -> f32 { return f32(1.5h); }", false }, // folded: no f16 is left
+        .{ "enable f16;\nfn f() -> f16 { return 1h; }", true }, // a constant
+        .{ "enable f16;\nvar<workgroup> g: vec2h;\n@compute @workgroup_size(1) fn f() { g.x = g.y; }", true }, // a global
+        .{ "enable f16;\nfn f(x: f16) -> f16 { return x; }", true }, // a result
+        .{ "enable f16;\nfn f(x: vec3h) {}", true }, // a parameter
+        .{ "enable f16;\nfn f(x: f32) { var y = f16(x); }", true }, // a local
+        .{ "enable f16;\nfn f(x: f32) -> f32 { return f32(f16(x)); }", true }, // an instruction
+    };
+    for (texts) |t| {
+        const result = try lowered(arena.allocator(), t[0]);
+        try std.testing.expectEqual(t[1], result.module.?.usesF16());
+    }
 }

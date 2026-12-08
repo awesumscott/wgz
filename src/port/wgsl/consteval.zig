@@ -2,8 +2,9 @@
 //!
 //! Exactness follows the spec. `abstract-int` is an `i64` and every operation that leaves it is an error; `i32` and `u32`
 //! wrap, except division and remainder of the minimum by -1 and the shifts that lose bits or change the sign.
-//! `abstract-float` is an `f64` and `f32` is computed in `f64` and rounded once to `f32` (which is correct rounding for
-//! `+ - * /`, and `%` is exact); a result that is not finite is an error, as is an `abstract-float` that does not fit `f32`.
+//! `abstract-float` is an `f64`; `f32` and `f16` are computed in `f64` and rounded once to their type (which is correct
+//! rounding for `+ - * /`, and `%` is exact); a result that is not finite is an error, as is a value that does not fit the
+//! `f32` or `f16` it converts to (Tint's rule: beyond the largest finite value, even where rounding would reach it).
 //!
 //! An error sets `Ctx.message` (Tint's first line) and returns `error.ConstEval`; the caller attaches the position.
 //! Operands are already converted to the types `builtins` resolved, so the two sides of a scalar operation have one kind.
@@ -36,6 +37,7 @@ pub const Ctx = struct {
 };
 
 const f32_max: f64 = std.math.floatMax(f32);
+const f16_max: f64 = std.math.floatMax(f16);
 
 // ---- literals ----
 
@@ -44,8 +46,6 @@ pub const Literal = union(enum) {
     ok: Value,
     /// The value does not fit the literal's type, named as in "value cannot be represented as 'i32'".
     overflow: []const u8,
-    /// A suffix the front end does not support (`h`).
-    f16,
 };
 
 /// The value of the integer literal `text` (with its `i`/`u` suffix, if any).
@@ -71,12 +71,15 @@ fn intTypeName(suffix: lexer.Suffix) []const u8 {
 /// The value of the float literal `text` (with its `f`/`h` suffix, if any).
 pub fn parseFloat(text: []const u8) Literal {
     const suffix = lexer.literalSuffix(.float_literal, text);
-    if (suffix == .h) return .f16;
     const digits = if (suffix == .none) text else text[0 .. text.len - 1];
     const wide = std.fmt.parseFloat(f64, digits) catch unreachable; // the lexer accepted the form
     if (suffix == .f) {
         if (!(@abs(wide) <= f32_max)) return .{ .overflow = "f32" };
         return .{ .ok = .{ .f32 = std.fmt.parseFloat(f32, digits) catch unreachable } };
+    }
+    if (suffix == .h) {
+        if (!(@abs(wide) <= f16_max)) return .{ .overflow = "f16" };
+        return .{ .ok = .{ .f16 = std.fmt.parseFloat(f16, digits) catch unreachable } };
     }
     if (!std.math.isFinite(wide)) return .{ .overflow = "abstract-float" };
     return .{ .ok = .{ .abstract_float = wide } };
@@ -122,6 +125,11 @@ pub fn convert(ctx: *Ctx, pool: *const Pool, v: Value, to: TypeId) Error!Value {
             .abstract_float => |x| if (@abs(x) <= f32_max) .{ .f32 = @floatCast(x) } else notRepresentable(ctx, v, "f32"),
             else => v,
         },
+        .f16 => return switch (v) {
+            .abstract_int => |x| if (@abs(x) <= f16_max) .{ .f16 = @floatFromInt(x) } else notRepresentable(ctx, v, "f16"),
+            .abstract_float => |x| if (@abs(x) <= f16_max) .{ .f16 = @floatCast(x) } else notRepresentable(ctx, v, "f16"),
+            else => v,
+        },
         else => return v,
     }
 }
@@ -151,9 +159,9 @@ fn saturate(comptime T: type, x: f64) T {
     return @intFromFloat(t);
 }
 
-/// An explicit conversion (`i32(x)`, `f32(x)`, `bool(x)`, `u32(x)`) of the scalar or of every component of `v` to the scalar
-/// type `to`. Floats become integers by truncation with saturation; `abstract-int` and `abstract-float` that do not fit the
-/// target are errors, as in `convert`.
+/// An explicit conversion (`i32(x)`, `f32(x)`, `f16(x)`, `bool(x)`, `u32(x)`) of the scalar or of every component of `v` to
+/// the scalar type `to`. Floats become integers by truncation with saturation; `abstract-int` and `abstract-float` that do
+/// not fit the target are errors, as in `convert`, and so is any value beyond `f16`'s range converted to it (Tint).
 pub fn cast(ctx: *Ctx, v: Value, to: TypeId) Error!Value {
     switch (v) {
         .splat => |s| {
@@ -171,6 +179,7 @@ pub fn cast(ctx: *Ctx, v: Value, to: TypeId) Error!Value {
     const wide: f64 = switch (v) {
         .abstract_float => |x| x,
         .f32 => |x| x,
+        .f16 => |x| x,
         else => 0,
     };
     return switch (to) {
@@ -194,6 +203,16 @@ pub fn cast(ctx: *Ctx, v: Value, to: TypeId) Error!Value {
             .i32 => |x| .{ .u32 = @bitCast(x) },
             .u32 => v,
             else => .{ .u32 = saturate(u32, wide) },
+        },
+        .f16 => {
+            const x: f64 = switch (v) {
+                .bool => |b| @floatFromInt(@intFromBool(b)),
+                .abstract_int => |i| @floatFromInt(i),
+                .i32 => |i| @floatFromInt(i),
+                .u32 => |i| @floatFromInt(i),
+                else => wide,
+            };
+            return if (@abs(x) <= f16_max) .{ .f16 = @floatCast(x) } else notRepresentable(ctx, v, "f16");
         },
         else => switch (v) { // f32: the other targets of `resolveScalar` and the element types of vectors and matrices
             .bool => |x| .{ .f32 = @floatFromInt(@intFromBool(x)) },
@@ -250,10 +269,11 @@ pub fn unary(ctx: *Ctx, op: builtins.UnaryOp, v: Value) Allocator.Error!Value {
         .u32 => |x| return .{ .u32 = ~x },
         .abstract_float => |x| return .{ .abstract_float = -x },
         .f32 => |x| return .{ .f32 = -x },
+        .f16 => |x| return .{ .f16 = -x },
     }
 }
 
-fn floatOp(ctx: *Ctx, op: builtins.BinaryOp, a: Value, b: Value, x: f64, y: f64, is_f32: bool) Error!Value {
+fn floatOp(ctx: *Ctx, op: builtins.BinaryOp, a: Value, b: Value, x: f64, y: f64) Error!Value {
     const r: f64 = switch (op) {
         .add => x + y,
         .sub => x - y,
@@ -262,13 +282,7 @@ fn floatOp(ctx: *Ctx, op: builtins.BinaryOp, a: Value, b: Value, x: f64, y: f64,
         .rem => if (y == 0) std.math.nan(f64) else @rem(x, y),
         else => unreachable,
     };
-    if (is_f32) {
-        const narrow: f32 = @floatCast(r);
-        if (!std.math.isFinite(narrow)) return overflow(ctx, op, a, b);
-        return .{ .f32 = narrow };
-    }
-    if (!std.math.isFinite(r)) return overflow(ctx, op, a, b);
-    return .{ .abstract_float = r };
+    return rounded(a, r) orelse overflow(ctx, op, a, b);
 }
 
 fn cmp(op: builtins.BinaryOp, order: std.math.Order) bool {
@@ -377,15 +391,15 @@ fn scalarBinary(ctx: *Ctx, op: builtins.BinaryOp, a: Value, b: Value) Error!Valu
         .abstract_float => |x| {
             const y = b.abstract_float;
             return switch (op) {
-                .add, .sub, .mul, .div, .rem => floatOp(ctx, op, a, b, x, y, false),
+                .add, .sub, .mul, .div, .rem => floatOp(ctx, op, a, b, x, y),
                 else => .{ .bool = cmp(op, std.math.order(x, y)) },
             };
         },
-        else => { // f32
-            const x = a.f32;
-            const y = b.f32;
+        else => { // f32 and f16
+            const x = floatOf(a);
+            const y = floatOf(b);
             return switch (op) {
-                .add, .sub, .mul, .div, .rem => floatOp(ctx, op, a, b, x, y, true),
+                .add, .sub, .mul, .div, .rem => floatOp(ctx, op, a, b, x, y),
                 else => .{ .bool = cmp(op, std.math.order(x, y)) },
             };
         },
@@ -466,6 +480,7 @@ pub fn zero(ctx: *Ctx, pool: *const Pool, ty: TypeId) Allocator.Error!Value {
         .i32 => return .{ .i32 = 0 },
         .u32 => return .{ .u32 = 0 },
         .f32 => return .{ .f32 = 0 },
+        .f16 => return .{ .f16 = 0 },
         .vec => |v| return splatOf(ctx, try zero(ctx, pool, v.elem), v.n),
         .mat => |m| return splatOf(ctx, try splatOf(ctx, try zero(ctx, pool, m.elem), m.rows), m.cols),
         .array => |a| return splatOf(ctx, try zero(ctx, pool, a.elem), a.count.?),
@@ -543,16 +558,21 @@ fn isComposite(v: Value) bool {
     return v == .composite or v == .splat;
 }
 
-/// The float in `v` (`abstract-float` or `f32`).
+/// The float in `v` (`abstract-float`, `f32` or `f16`).
 fn floatOf(v: Value) f64 {
     return switch (v) {
         .f32 => |x| x,
+        .f16 => |x| x,
         else => v.abstract_float, // the overloads of the float functions only take floats
     };
 }
 
 fn floatTypeName(like: Value) []const u8 {
-    return if (like == .f32) "f32" else "abstract-float";
+    return switch (like) {
+        .f32 => "f32",
+        .f16 => "f16",
+        else => "abstract-float",
+    };
 }
 
 fn nonFiniteText(x: f64) []const u8 {
@@ -560,26 +580,25 @@ fn nonFiniteText(x: f64) []const u8 {
     return if (x < 0) "-inf" else "inf";
 }
 
-/// A float of the kind of `like` holding `r`, rounded once for `f32`; null when the result is not finite.
+/// A float of the kind of `like` holding `r`, rounded once for `f32` and `f16`; null when the result is not finite.
 fn rounded(like: Value, r: f64) ?Value {
-    if (like == .f32) {
-        const narrow: f32 = @floatCast(r);
-        return if (std.math.isFinite(narrow)) .{ .f32 = narrow } else null;
-    }
-    return if (std.math.isFinite(r)) .{ .abstract_float = r } else null;
+    const v = floatLike(like, r);
+    return if (std.math.isFinite(floatOf(v))) v else null;
 }
 
 /// `rounded`, or Tint's "value inf cannot be represented as 'f32'".
 fn finite(ctx: *Ctx, like: Value, r: f64) Error!Value {
-    return rounded(like, r) orelse {
-        const shown: f64 = if (like == .f32) @as(f32, @floatCast(r)) else r;
-        return ctx.fail("value {s} cannot be represented as '{s}'", .{ nonFiniteText(shown), floatTypeName(like) });
-    };
+    return rounded(like, r) orelse
+        ctx.fail("value {s} cannot be represented as '{s}'", .{ nonFiniteText(floatOf(floatLike(like, r))), floatTypeName(like) });
 }
 
-/// A float of the kind of `like` holding `x`, which is already representable.
+/// A float of the kind of `like` holding `x`, rounded to it.
 fn floatLike(like: Value, x: f64) Value {
-    return if (like == .f32) .{ .f32 = @floatCast(x) } else .{ .abstract_float = x };
+    return switch (like) {
+        .f32 => .{ .f32 = @floatCast(x) },
+        .f16 => .{ .f16 = @floatCast(x) },
+        else => .{ .abstract_float = x },
+    };
 }
 
 fn compare(a: Value, b: Value) std.math.Order {
@@ -588,6 +607,7 @@ fn compare(a: Value, b: Value) std.math.Order {
         .i32 => |x| std.math.order(x, b.i32),
         .u32 => |x| std.math.order(x, b.u32),
         .abstract_float => |x| std.math.order(x, b.abstract_float),
+        .f16 => |x| std.math.order(x, b.f16),
         else => std.math.order(a.f32, b.f32), // only numeric scalars are ordered
     };
 }
@@ -606,6 +626,7 @@ fn oneLike(like: Value) Value {
     return switch (like) {
         .abstract_float => .{ .abstract_float = 1 },
         .f32 => .{ .f32 = 1 },
+        .f16 => .{ .f16 = 1 },
         .abstract_int => .{ .abstract_int = 1 },
         .i32 => .{ .i32 = 1 },
         else => .{ .u32 = 1 },
@@ -675,6 +696,7 @@ fn absScalar(v: Value) Value {
         .i32 => |x| .{ .i32 = if (x < 0) 0 -% x else x },
         .abstract_float => |x| .{ .abstract_float = @abs(x) },
         .f32 => |x| .{ .f32 = @abs(x) },
+        .f16 => |x| .{ .f16 = @abs(x) },
         else => v, // u32
     };
 }
@@ -815,7 +837,14 @@ test "float literals and their ranges" {
     try testing.expectEqualStrings("f32", parseFloat("3.4028235e38f").overflow);
     try testing.expectEqualStrings("f32", parseFloat("1e39f").overflow);
     try testing.expectEqualStrings("abstract-float", parseFloat("1e309").overflow);
-    try testing.expect(parseFloat("1.5h") == .f16);
+    try testing.expect(parseFloat("1.5h").ok.eql(.{ .f16 = 1.5 }));
+    try testing.expect(parseFloat("1h").ok.eql(.{ .f16 = 1 }));
+    try testing.expect(parseFloat("0x1p-2h").ok.eql(.{ .f16 = 0.25 }));
+    try testing.expect(parseFloat("0.1h").ok.eql(.{ .f16 = 0.1 }));
+    try testing.expect(parseFloat("65504h").ok.eql(.{ .f16 = 65504 }));
+    try testing.expect(parseFloat("1e-8h").ok.eql(.{ .f16 = 0 }));
+    try testing.expectEqualStrings("f16", parseFloat("65505h").overflow);
+    try testing.expectEqualStrings("f16", parseFloat("1e5h").overflow);
 }
 
 test "implicit conversions check ranges" {
@@ -1269,4 +1298,78 @@ test "select picks per component" {
     const cond = [_]Value{ .{ .bool = true }, .{ .bool = false } };
     try expectCall(a, vec(&.{ ai(3), ai(2) }), .select, &.{ vec(&f), vec(&t), vec(&cond) });
     try expectCall(a, vec(&t), .select, &.{ vec(&f), vec(&t), .{ .bool = true } });
+}
+
+fn hv(x: f16) Value {
+    return .{ .f16 = x };
+}
+
+test "f16: conversions check its range" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var ctx = testCtx(&arena);
+    var pool = try Pool.init(arena.allocator());
+    try testing.expect((try convert(&ctx, &pool, ai(2049), .f16)).eql(hv(2048)));
+    try testing.expect((try convert(&ctx, &pool, ai(-65504), .f16)).eql(hv(-65504)));
+    try expectFails(&ctx, "value 65505 cannot be represented as 'f16'", convert(&ctx, &pool, ai(65505), .f16));
+    try testing.expect((try convert(&ctx, &pool, .{ .abstract_float = 0.1 }, .f16)).eql(hv(0.1)));
+    try expectFails(&ctx, "value 65504.5 cannot be represented as 'f16'", convert(&ctx, &pool, .{ .abstract_float = 65504.5 }, .f16));
+    try testing.expect((try convert(&ctx, &pool, vec(&.{ ai(1), ai(2) }), try pool.vec(2, .f16))).eql(vec(&.{ hv(1), hv(2) })));
+    // Explicit conversions: to f16 an out-of-range value is an error, from f16 integers saturate as from f32.
+    try testing.expect((try cast(&ctx, .{ .f32 = 0.1 }, .f16)).eql(hv(0.1)));
+    try testing.expect((try cast(&ctx, .{ .i32 = -3 }, .f16)).eql(hv(-3)));
+    try testing.expect((try cast(&ctx, .{ .u32 = 4097 }, .f16)).eql(hv(4096)));
+    try testing.expect((try cast(&ctx, .{ .bool = true }, .f16)).eql(hv(1)));
+    try testing.expect((try cast(&ctx, ai(7), .f16)).eql(hv(7)));
+    try testing.expect((try cast(&ctx, .{ .abstract_float = 1.5 }, .f16)).eql(hv(1.5)));
+    try testing.expect((try cast(&ctx, hv(2), .f16)).eql(hv(2)));
+    try expectFails(&ctx, "value 10000000000.0 cannot be represented as 'f16'", cast(&ctx, .{ .f32 = 1e10 }, .f16));
+    try expectFails(&ctx, "value 100000 cannot be represented as 'f16'", cast(&ctx, .{ .i32 = 100000 }, .f16));
+    try expectFails(&ctx, "value 70000 cannot be represented as 'f16'", cast(&ctx, .{ .u32 = 70000 }, .f16));
+    try expectFails(&ctx, "value 70000 cannot be represented as 'f16'", cast(&ctx, ai(70000), .f16));
+    try testing.expect((try cast(&ctx, hv(-2.5), .i32)).eql(.{ .i32 = -2 }));
+    try testing.expect((try cast(&ctx, hv(-2.5), .u32)).eql(.{ .u32 = 0 }));
+    try testing.expect((try cast(&ctx, hv(0.1), .f32)).eql(.{ .f32 = @as(f16, 0.1) }));
+    try testing.expect((try cast(&ctx, hv(-0.0), .bool)).eql(.{ .bool = false }));
+    try testing.expect((try cast(&ctx, hv(0.5), .bool)).eql(.{ .bool = true }));
+}
+
+test "f16: arithmetic rounds once and overflow is an error" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var ctx = testCtx(&arena);
+    const tenth: f16 = 0.1;
+    const fifth: f16 = 0.2;
+    try testing.expect((try bin(&ctx, .add, hv(tenth), hv(fifth))).eql(hv(@floatCast(@as(f64, tenth) + fifth))));
+    try testing.expect((try bin(&ctx, .div, hv(1), hv(3))).eql(hv(@floatCast(1.0 / 3.0))));
+    try testing.expect((try bin(&ctx, .rem, hv(5.5), hv(2))).eql(hv(1.5)));
+    try testing.expect((try bin(&ctx, .lt, hv(1), hv(2))).eql(.{ .bool = true }));
+    try testing.expect((try unary(&ctx, .neg, hv(1.5))).eql(hv(-1.5)));
+    try expectFails(&ctx, "'65504.0 + 65504.0' cannot be represented as 'f16'", bin(&ctx, .add, hv(65504), hv(65504)));
+    try expectFails(&ctx, "'300.0 * 300.0' cannot be represented as 'f16'", bin(&ctx, .mul, hv(300), hv(300)));
+    try expectFails(&ctx, "'1.0 / 0.0' cannot be represented as 'f16'", bin(&ctx, .div, hv(1), hv(0)));
+    var pool = try Pool.init(arena.allocator());
+    try testing.expect((try zero(&ctx, &pool, .f16)).eql(hv(0)));
+}
+
+test "f16: the float functions" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = &arena;
+    try expectCall(a, hv(2), .sqrt, &.{hv(4)});
+    try expectCall(a, hv(@floatCast(@sqrt(@as(f64, 2.0)))), .sqrt, &.{hv(2)});
+    try expectCall(a, hv(2.5), .abs, &.{hv(-2.5)});
+    try expectCall(a, hv(2), .max, &.{ hv(-1.5), hv(2) });
+    try expectCall(a, hv(0.5), .clamp, &.{ hv(-1), hv(0.5), hv(0.75) });
+    try expectCall(a, hv(0.5), .smoothstep, &.{ hv(0), hv(1), hv(0.5) });
+    try expectCall(a, hv(2.5), .mix, &.{ hv(1), hv(3), hv(0.75) });
+    try expectCall(a, hv(1), .step, &.{ hv(0.5), hv(0.5) });
+    try expectCall(a, hv(5), .length, &.{vec(&.{ hv(3), hv(4) })});
+    try expectCall(a, hv(11), .dot, &.{ vec(&.{ hv(3), hv(4) }), vec(&.{ hv(1), hv(2) }) });
+    try expectCall(a, vec(&.{ hv(0.6), hv(0.8) }), .normalize, &.{vec(&.{ hv(3), hv(4) })});
+    try expectCall(a, vec(&.{ hv(1), hv(-1) }), .reflect, &.{ vec(&.{ hv(1), hv(1) }), vec(&.{ hv(0), hv(1) }) });
+    try expectCallFails(a, "e^12.0 cannot be represented as 'f16'", .exp, &.{hv(12)});
+    try expectCallFails(a, "value inf cannot be represented as 'f16'", .cosh, &.{hv(12)});
+    try expectCallFails(a, "'10.0 ^ 5.0' cannot be represented as 'f16'", .pow, &.{ hv(10), hv(5) });
+    try expectCallFails(a, "'300.0 * 300.0' cannot be represented as 'f16'", .length, &.{vec(&.{ hv(300), hv(4) })});
 }

@@ -52,6 +52,15 @@ const Printer = struct {
         for (p.m.entry_points) |ep| try p.entryPoint(ep);
     }
 
+    /// `x` with WGSL's `suffix` (`f`, `h`), and a `.0` when it would read as an integer.
+    fn float(w: *std.Io.Writer, x: anytype, suffix: u8) Error!void {
+        var buf: [64]u8 = undefined;
+        const text = std.fmt.bufPrint(&buf, "{d}", .{x}) catch unreachable; // an f32 prints in well under 64 bytes
+        try w.writeAll(text);
+        if (std.mem.indexOfAny(u8, text, ".e") == null) try w.writeAll(".0");
+        try w.writeByte(suffix);
+    }
+
     fn constant(p: *Printer, c: ir.ConstId) Error!void {
         try p.value(p.m.constants[c].value);
     }
@@ -62,13 +71,8 @@ const Printer = struct {
             .bool => |x| try w.writeAll(if (x) "true" else "false"),
             .i32 => |x| try w.print("{d}i", .{x}),
             .u32 => |x| try w.print("{d}u", .{x}),
-            .f32 => |x| {
-                var buf: [64]u8 = undefined;
-                const text = std.fmt.bufPrint(&buf, "{d}", .{x}) catch unreachable; // an f32 prints in well under 64 bytes
-                try w.writeAll(text);
-                if (std.mem.indexOfAny(u8, text, ".e") == null) try w.writeAll(".0");
-                try w.writeByte('f');
-            },
+            .f32 => |x| try float(w, x, 'f'),
+            .f16 => |x| try float(w, x, 'h'),
             // Never in a verified module; printed so that a module the verifier rejects can still be read.
             .abstract_int => |x| try w.print("{d}ia", .{x}),
             .abstract_float => |x| try w.print("{d}fa", .{x}),

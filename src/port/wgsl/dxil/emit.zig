@@ -85,6 +85,9 @@ pub const Error = error{
     /// A vertex output or fragment input location is `interstage.locations` or more, beyond the 16 inter-stage variables the
     /// D3D12 backend reports, so no D3D12 pipeline could use it.
     LocationTooLarge,
+    /// The module uses `f16` (`ir.Module.usesF16`), which the emitter does not write yet (native tier N12's front-end slice; the
+    /// DXIL slice removes this).
+    F16Unsupported,
 };
 
 /// The registers of the inter-stage signature: the vertex shader's outputs and the fragment shader's inputs. D3D12 links the two
@@ -122,6 +125,7 @@ const valver: container.Version = .{ .major = 1, .minor = 10 };
 
 /// Emits every entry point of `module`, which must pass `ir_verify`. Everything is allocated in `arena`.
 pub fn emit(arena: Allocator, module: *const ir.Module, opts: Options) Error!Output {
+    if (module.usesF16()) return error.F16Unsupported;
     const m = try workgroup_init.zeroWorkgroup(arena, module.*);
     var entries: std.ArrayList(Entry) = .empty;
     for (m.entry_points) |ep| {

@@ -4,7 +4,8 @@
 //!
 //! Operand and argument types are the loaded types (the load rule has been applied). Abstract types convert to the
 //! type the other operand needs: the operands of a binary operator unify on a common scalar type (`abstract-int` with
-//! `abstract-float` is `abstract-float`, with a concrete type that type, `abstract-float` with `f32` is `f32`).
+//! `abstract-float` is `abstract-float`, with a concrete type that type, `abstract-float` with `f32` is `f32`, with `f16`
+//! `f16`; `f32` and `f16` have none).
 const std = @import("std");
 const resolve = @import("resolve.zig");
 const types = @import("types.zig");
@@ -126,7 +127,7 @@ const Form = union(enum) {
 
 fn form(pool: *const Pool, t: TypeId) ?Form {
     return switch (pool.get(t)) {
-        .abstract_int, .abstract_float, .bool, .i32, .u32, .f32 => .{ .scalar = t },
+        .abstract_int, .abstract_float, .bool, .i32, .u32, .f32, .f16 => .{ .scalar = t },
         .vec => |v| .{ .vec = .{ .n = v.n, .elem = v.elem } },
         .mat => |m| .{ .mat = .{ .cols = m.cols, .rows = m.rows, .elem = m.elem } },
         else => null,
@@ -336,11 +337,11 @@ pub const Call = struct {
 
 /// Which scalar types the type parameter `T` of an overload may be.
 const Domain = enum {
-    /// `abstract-int`, `abstract-float`, `i32`, `u32`, `f32`.
+    /// `abstract-int`, `abstract-float`, `i32`, `u32`, `f32`, `f16`.
     numeric,
-    /// `abstract-float`, `f32`.
+    /// `abstract-float`, `f32`, `f16`.
     float,
-    /// `f32`.
+    /// `f32` (the derivatives).
     f32_only,
     /// The numeric types and `bool`.
     any,
@@ -348,7 +349,7 @@ const Domain = enum {
     fn allows(d: Domain, t: TypeId) bool {
         return switch (d) {
             .numeric => t != .bool,
-            .float => t == .abstract_float or t == .f32,
+            .float => t == .abstract_float or t == .f32 or t == .f16,
             .f32_only => t == .f32,
             .any => true,
         };
@@ -358,7 +359,7 @@ const Domain = enum {
 /// What the arguments tied to `T` may be: a scalar or vector, vectors only, or `vec3`.
 const Layout = enum { any, vec, vec3 };
 
-const candidates = [_]TypeId{ .abstract_int, .abstract_float, .i32, .u32, .f32, .bool };
+const candidates = [_]TypeId{ .abstract_int, .abstract_float, .i32, .u32, .f32, .f16, .bool };
 
 /// The scalar type `T` that every element in `elems` converts to, the one with the smallest total conversion rank among
 /// those `domain` allows; null when there is none.
@@ -380,7 +381,7 @@ fn pickElem(pool: *const Pool, elems: []const TypeId, domain: Domain) ?TypeId {
 /// The component count of `t` (1 for a scalar), null for anything that is not a scalar or vector.
 fn width(pool: *const Pool, t: TypeId) ?u8 {
     return switch (pool.get(t)) {
-        .abstract_int, .abstract_float, .bool, .i32, .u32, .f32 => 1,
+        .abstract_int, .abstract_float, .bool, .i32, .u32, .f32, .f16 => 1,
         .vec => |v| v.n,
         else => null,
     };
@@ -638,7 +639,7 @@ fn resolveTexture(pool: *Pool, f: Fn, args: []const TypeId) Allocator.Error!?Cal
 
 /// What a constructor expression names.
 pub const Target = union(enum) {
-    /// `bool(..)`, `i32(..)`, `u32(..)`, `f32(..)`.
+    /// `bool(..)`, `i32(..)`, `u32(..)`, `f32(..)`, `f16(..)`.
     scalar: TypeId,
     /// `vec3<f32>(..)`, `vec3f(..)` (`elem` given) or `vec3(..)` (`elem` null: inferred).
     vec: struct { n: u8, elem: ?TypeId },
@@ -708,7 +709,7 @@ fn resolveScalar(pool: *const Pool, s: TypeId, args: []const TypeId) Constructed
 /// The scalar components of the arguments of a vector or matrix constructor; null when an argument is not a scalar or vector.
 fn components(pool: *const Pool, args: []const TypeId, out: *std.ArrayList(TypeId), gpa: Allocator) Allocator.Error!bool {
     for (args) |a| switch (pool.get(a)) {
-        .abstract_int, .abstract_float, .bool, .i32, .u32, .f32 => try out.append(gpa, a),
+        .abstract_int, .abstract_float, .bool, .i32, .u32, .f32, .f16 => try out.append(gpa, a),
         .vec => |v| for (0..v.n) |_| try out.append(gpa, v.elem),
         else => return false,
     };
@@ -1250,4 +1251,50 @@ test "texture loads, stores and dimensions" {
     try expectNoCall(&p, .textureDimensions, &.{ sampled_u, .i32, .i32 });
     try expectNoCall(&p, .textureDimensions, &.{.f32});
     try expectNoCall(&p, .textureDimensions, &.{});
+}
+
+test "f16 operands, calls and constructors" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var p = try Pool.init(arena.allocator());
+    const v2h = try p.vec(2, .f16);
+    const v3h = try p.vec(3, .f16);
+    const m22h = try p.mat(2, 2, .f16);
+    var r = (try testBinary(&p, .add, .abstract_float, .f16)).?;
+    try testing.expectEqual(TypeId.f16, r.result);
+    r = (try testBinary(&p, .mul, v2h, .abstract_int)).?;
+    try testing.expectEqual(Shape.vec_scalar, r.shape);
+    try testing.expectEqual(TypeId.f16, r.rhs);
+    r = (try testBinary(&p, .mul, m22h, v2h)).?;
+    try testing.expectEqual(v2h, r.result);
+    r = (try testBinary(&p, .lt, v2h, v2h)).?;
+    try testing.expectEqual(try p.vec(2, .bool), r.result);
+    try testing.expectEqual(@as(?BinaryResolution, null), try testBinary(&p, .add, .f16, .f32));
+    try testing.expectEqual(@as(?BinaryResolution, null), try testBinary(&p, .bit_and, .f16, .f16));
+    try testing.expectEqual(@as(?UnaryResolution, null), resolveUnary(&p, .complement, .f16));
+    try testing.expectEqual(v2h, resolveUnary(&p, .neg, v2h).?.result);
+    try expectCall(&p, .sqrt, &.{.f16}, .f16, &.{.f16});
+    try expectCall(&p, .max, &.{ .abstract_int, .f16 }, .f16, &.{ .f16, .f16 });
+    try expectCall(&p, .pow, &.{ v2h, try p.vec(2, .abstract_float) }, v2h, &.{ v2h, v2h });
+    try expectCall(&p, .mix, &.{ v2h, v2h, .abstract_float }, v2h, &.{ v2h, v2h, .f16 });
+    try expectCall(&p, .dot, &.{ v3h, v3h }, .f16, &.{ v3h, v3h });
+    try expectCall(&p, .cross, &.{ v3h, v3h }, v3h, &.{ v3h, v3h });
+    try expectCall(&p, .length, &.{v3h}, .f16, &.{v3h});
+    try expectCall(&p, .select, &.{ .f16, .abstract_float, .bool }, .f16, &.{ .f16, .f16, .bool });
+    try expectNoCall(&p, .max, &.{ .f16, .f32 });
+    try expectNoCall(&p, .fwidth, &.{.f16});
+    // Constructors: an explicit element type, or one inferred from an f16 component.
+    var o = try ctorOk(try resolveConstructor(&p, .{ .vec = .{ .n = 3, .elem = .f16 } }, &.{ .abstract_int, .f16, .abstract_float }));
+    try testing.expectEqual(v3h, o.result);
+    o = try ctorOk(try resolveConstructor(&p, .{ .vec = .{ .n = 2, .elem = null } }, &.{ .f16, .abstract_int }));
+    try testing.expectEqual(v2h, o.result);
+    o = try ctorOk(try resolveConstructor(&p, .{ .vec = .{ .n = 2, .elem = .f16 } }, &.{try p.vec(2, .f32)}));
+    try testing.expectEqual(Kind.convert, o.kind);
+    o = try ctorOk(try resolveConstructor(&p, .{ .mat = .{ .cols = 2, .rows = 2, .elem = null } }, &.{ v2h, v2h }));
+    try testing.expectEqual(m22h, o.result);
+    o = try ctorOk(try resolveConstructor(&p, .{ .mat = .{ .cols = 2, .rows = 2, .elem = .f16 } }, &.{try p.mat(2, 2, .f32)}));
+    try testing.expectEqual(Kind.convert, o.kind);
+    o = try ctorOk(try resolveConstructor(&p, .{ .scalar = .f16 }, &.{.u32}));
+    try testing.expectEqual(Kind.convert, o.kind);
+    try testing.expect((try resolveConstructor(&p, .{ .vec = .{ .n = 2, .elem = null } }, &.{ .f16, .f32 })) == .fail);
 }

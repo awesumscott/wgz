@@ -45,11 +45,13 @@ pub const Output = struct {
     reflection: reflect.Reflection,
 };
 
-/// What `emit` can fail with: only running out of memory, since it emits every IR operation.
-pub const Error = Allocator.Error;
+/// What `emit` can fail with: running out of memory, or a module that uses `f16` (`ir.Module.usesF16`), which the emitter does
+/// not write yet (native tier N12's front-end slice; the SPIR-V slice removes this).
+pub const Error = Allocator.Error || error{F16Unsupported};
 
 /// Emits `module`, which must pass `ir_verify`. Everything is allocated in `arena`.
 pub fn emit(arena: Allocator, module: *const ir.Module, opts: Options) Error!Output {
+    if (module.usesF16()) return error.F16Unsupported;
     const m = if (opts.vulkan_1_1) try workgroup_init.zeroWorkgroup(arena, module.*) else module.*;
     var e: Emitter = .{
         .arena = arena,
@@ -445,6 +447,7 @@ const Emitter = struct {
             .i32, .abstract_int => return e.typeInst(.TypeInt, &.{ 32, 1 }),
             .u32 => return e.typeInst(.TypeInt, &.{ 32, 0 }),
             .f32, .abstract_float => return e.typeInst(.TypeFloat, &.{32}),
+            .f16 => unreachable, // `emit` refuses a module that uses f16
             .sampler => return e.typeInst(.TypeSampler, &.{}),
             .vec => |v| return e.typeInst(.TypeVector, &.{ try e.tyId(v.elem, .plain), v.n }),
             .mat => |mt| {

@@ -443,6 +443,8 @@ pub fn globalVar(c: *Checker, node: Index) Error!void {
         if (size > max_immediate_size) {
             return c.failSpan(var_span, try std.fmt.allocPrint(c.gpa, "the 'immediate' address space holds at most {d} bytes, but type '{s}' is {d} bytes", .{ max_immediate_size, try c.typeName(store), size }));
         }
+        // 16-bit push constants need Vulkan's storagePushConstant16, which `shader_f16` does not ask for.
+        if (c.pool.holdsF16(store)) return c.failSpan(type_span, try diag.unsupportedMessage(c.gpa, "f16 in the immediate address space"));
     }
     var group: ?u32 = null;
     var binding: ?u32 = null;

@@ -163,6 +163,7 @@ const Lowerer = struct {
             .i32 => |x| @bitCast(x),
             .u32 => |x| x,
             .f32 => |x| @bitCast(x),
+            .f16 => |x| @as(u16, @bitCast(x)),
             else => null,
         };
         if (bits) |b| if (l.scalars.get(.{ .type = ty, .bits = b })) |id| return id;
@@ -454,7 +455,7 @@ const Lowerer = struct {
             else => {},
         }
         // WGSL defines what SPIR-V leaves undefined: integer division by zero, overflow, and shifts by the bit width or more.
-        if ((op == .div or op == .rem) and l.pool.scalarOf(l.typeOf(rhs)).? != .f32) rhs = try l.safeDivisor(lhs, rhs, span);
+        if ((op == .div or op == .rem) and !l.pool.isFloat(l.pool.scalarOf(l.typeOf(rhs)).?)) rhs = try l.safeDivisor(lhs, rhs, span);
         if (op == .shl or op == .shr) rhs = try l.shiftAmount(rhs, span);
         return l.emit(resolution.result, span, .{ .binary = .{ .op = ir.BinaryOp.fromWgsl(op).?, .lhs = lhs, .rhs = rhs } });
     }
@@ -727,11 +728,25 @@ const Lowerer = struct {
         }
     }
 
+    /// `v` converted to the scalar or vector type `ty`. An `f16` becomes an integer through `f32`, which holds every `f16`
+    /// exactly, so that `floatToInteger` has one float type to saturate.
     fn convertTo(l: *Lowerer, v: InstId, ty: TypeId, span: source.Span) Error!InstId {
         if (l.typeOf(v) == ty) return v;
         const target = l.pool.scalarOf(ty).?;
-        if (l.pool.scalarOf(l.typeOf(v)).? == .f32 and (target == .i32 or target == .u32)) return l.floatToInteger(v, ty, span);
+        const source_scalar = l.pool.scalarOf(l.typeOf(v)).?;
+        if (l.pool.isFloat(source_scalar) and (target == .i32 or target == .u32)) {
+            const wide = try l.convertTo(v, try l.withScalar(l.typeOf(v), .f32), span);
+            return l.floatToInteger(wide, ty, span);
+        }
         return l.emit(ty, span, .{ .convert = v });
+    }
+
+    /// The scalar or vector type with the shape of `ty` and the component type `scalar`.
+    fn withScalar(l: *Lowerer, ty: TypeId, scalar: TypeId) Error!TypeId {
+        return switch (l.pool.get(ty)) {
+            .vec => |v| l.pool.vec(v.n, scalar),
+            else => scalar,
+        };
     }
 
     /// A type constructor or conversion call; its result type is the call's type.
@@ -748,7 +763,18 @@ const Lowerer = struct {
                 return l.emit(ty, span, .{ .compose = vals });
             },
             .mat => |mt| {
-                if (vals.len == 1) return vals[0]; // `mat2x2f(m)`: matrices are f32, so the conversion is the identity
+                if (vals.len == 1) {
+                    // `mat2x2f(m)`: the identity, or (`mat2x2h(m)` of a `mat2x2f`) a conversion column by column.
+                    const from = l.typeOf(vals[0]);
+                    if (from == ty) return vals[0];
+                    const column = try l.pool.vec(mt.rows, l.pool.get(from).mat.elem);
+                    const cols = try l.gpa.alloc(InstId, mt.cols);
+                    for (cols, 0..) |*c, i| {
+                        const part = try l.emit(column, span, .{ .access_const = .{ .base = vals[0], .index = @intCast(i) } });
+                        c.* = try l.emit(try l.pool.vec(mt.rows, mt.elem), span, .{ .convert = part });
+                    }
+                    return l.emit(ty, span, .{ .compose = cols });
+                }
                 if (vals.len == @as(usize, mt.cols) * mt.rows) {
                     // Scalars fill the matrix column by column.
                     const column = try l.pool.vec(mt.rows, mt.elem);

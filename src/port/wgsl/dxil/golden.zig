@@ -26,6 +26,7 @@ pub fn dump(gpa: Allocator, w: *std.Io.Writer, name: []const u8, src: []const u8
     const module = result.module orelse return result.render(w, .{ .path = name, .text = src });
     const out = emit.emit(a, &module, .{ .every_function = true }) catch |e| switch (e) {
         error.WorkgroupTooLarge => return w.writeAll("; not emitted: its workgroup is larger than D3D12 allows\n"),
+        error.F16Unsupported => return w.writeAll("; not emitted: the emitter does not take f16 yet\n"),
         else => |x| return x,
     };
     for (out.entries) |entry| {

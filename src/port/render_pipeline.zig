@@ -161,13 +161,19 @@ fn attributeAt(buffers: []const c.WGPUVertexBufferLayout, location: u32) ?c.WGPU
     return null;
 }
 
+/// The kind of scalar a format must give a vertex input or take from a fragment output of `scalar`: an `f16` is read from and
+/// written to float formats, as an `f32` is.
+fn formatKind(scalar: abi.Scalar) abi.Scalar {
+    return if (scalar == .f16) .f32 else scalar;
+}
+
 /// Why the vertex shader's `inputs` are not served by the attributes of `buffers`, or null: every input needs an attribute at its
 /// location whose format gives the same kind of scalar (a missing component is Vulkan's to fill, an extra one is dropped).
 pub fn vertexInputProblem(inputs: []const abi.WgzIo, buffers: []const c.WGPUVertexBufferLayout) ?events.Message {
     for (inputs) |in| {
         const attribute = attributeAt(buffers, in.location) orelse return .print("the vertex shader reads location {d}, which no attribute provides", .{in.location});
         const f = vertexFormat(attribute.format) orelse continue; // reported by the layout check
-        if (f.scalar != in.scalar) return .print("the vertex shader reads location {d} as {s}, but the attribute is {s}", .{ in.location, @tagName(in.scalar), @tagName(f.scalar) });
+        if (f.scalar != formatKind(in.scalar)) return .print("the vertex shader reads location {d} as {s}, but the attribute is {s}", .{ in.location, @tagName(in.scalar), @tagName(f.scalar) });
     }
     return null;
 }
@@ -236,7 +242,7 @@ pub fn fragmentOutputProblem(outputs: []const abi.WgzIo, targets: []const c.WGPU
         if (o.location >= targets.len) return .print("the fragment shader writes location {d}, but there are {d} color targets", .{ o.location, targets.len });
         const t = targets[o.location];
         const spec = format.spec(t.format) orelse continue; // reported by the target check
-        if (targetScalar(spec) != o.scalar) return .print("the fragment shader writes location {d} as {s}, but the target format {s} takes {s}", .{ o.location, @tagName(o.scalar), spec.name, @tagName(targetScalar(spec)) });
+        if (targetScalar(spec) != formatKind(o.scalar)) return .print("the fragment shader writes location {d} as {s}, but the target format {s} takes {s}", .{ o.location, @tagName(o.scalar), spec.name, @tagName(targetScalar(spec)) });
         if (o.components < channelsWritten(spec, t.writeMask)) return .print("the fragment shader writes {d} components at location {d}, but the target {s} writes more channels", .{ o.components, o.location, spec.name });
     }
     for (targets, 0..) |t, i| {
@@ -831,6 +837,9 @@ test "vertex inputs need an attribute at their location giving the same scalar k
     try testing.expectEqualStrings("the vertex shader reads location 1, which no attribute provides", vertexInputProblem(&.{io(1, .f32, 2, .perspective)}, &buffers).?.text());
     try testing.expectEqualStrings("the vertex shader reads location 3 as i32, but the attribute is u32", vertexInputProblem(&.{io(3, .i32, 1, .flat)}, &buffers).?.text());
     try testing.expectEqualStrings("the vertex shader reads location 0 as u32, but the attribute is f32", vertexInputProblem(&.{io(0, .u32, 2, .flat)}, &buffers).?.text());
+    // An f16 input takes any float format, as an f32 one does.
+    try testing.expect(vertexInputProblem(&.{io(0, .f16, 2, .perspective)}, &buffers) == null);
+    try testing.expectEqualStrings("the vertex shader reads location 3 as f16, but the attribute is u32", vertexInputProblem(&.{io(3, .f16, 1, .perspective)}, &buffers).?.text());
 }
 
 test "fragment inputs are the vertex outputs: same location, type and interpolation" {
@@ -841,6 +850,9 @@ test "fragment inputs are the vertex outputs: same location, type and interpolat
     try testing.expectEqualStrings("the fragment shader reads location 2, which the vertex shader does not write", interStageProblem(&outs, &.{io(2, .f32, 1, .perspective)}, 0, 16, list, 0).?.text());
     try testing.expectEqualStrings("location 0 is f32 x4 in the vertex shader and f32 x3 in the fragment shader", interStageProblem(&outs, &.{io(0, .f32, 3, .perspective)}, 0, 16, list, 0).?.text());
     try testing.expectEqualStrings("location 0 is interpolated as perspective by the vertex shader and as linear by the fragment shader", interStageProblem(&outs, &.{io(0, .f32, 4, .linear)}, 0, 16, list, 0).?.text());
+    // f16 is a type of its own between the stages.
+    try testing.expectEqualStrings("location 0 is f32 x4 in the vertex shader and f16 x4 in the fragment shader", interStageProblem(&outs, &.{io(0, .f16, 4, .perspective)}, 0, 16, list, 0).?.text());
+    try testing.expect(interStageProblem(&.{io(0, .f16, 4, .perspective)}, &.{io(0, .f16, 4, .perspective)}, 0, 16, list, 0) == null);
     try testing.expectEqualStrings("the vertex shader has 2 outputs, above maxInterStageShaderVariables 1", interStageProblem(&outs, &.{}, 0, 1, list, 0).?.text());
 }
 
@@ -904,6 +916,9 @@ test "fragment outputs need a target of a matching format with the channels they
     try testing.expect(fragmentOutputProblem(&.{ io(0, .f32, 4, .perspective), io(1, .u32, 1, .perspective) }, &.{ rgba, uint }) == null);
     try testing.expectEqualStrings("the fragment shader writes location 1, but there are 1 color targets", fragmentOutputProblem(&.{io(1, .f32, 4, .perspective)}, &.{rgba}).?.text());
     try testing.expectEqualStrings("the fragment shader writes location 0 as u32, but the target format rgba8unorm takes f32", fragmentOutputProblem(&.{io(0, .u32, 4, .perspective)}, &.{rgba}).?.text());
+    // An f16 output writes a float target.
+    try testing.expect(fragmentOutputProblem(&.{io(0, .f16, 4, .perspective)}, &.{rgba}) == null);
+    try testing.expectEqualStrings("the fragment shader writes location 0 as f16, but the target format r32uint takes u32", fragmentOutputProblem(&.{io(0, .f16, 1, .perspective)}, &.{uint}).?.text());
     try testing.expectEqualStrings("the fragment shader writes 2 components at location 0, but the target rgba8unorm writes more channels", fragmentOutputProblem(&.{io(0, .f32, 2, .perspective)}, &.{rgba}).?.text());
     // a mask that leaves the extra channels out makes the shorter output enough
     try testing.expect(fragmentOutputProblem(&.{io(0, .f32, 2, .perspective)}, &.{target(c.WGPUTextureFormat_RGBA8Unorm, c.WGPUColorWriteMask_Red | c.WGPUColorWriteMask_Green)}) == null);

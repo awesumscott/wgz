@@ -23,12 +23,14 @@ pub const Ptr = struct {
     path: []const u32,
 };
 
-/// A runtime value. A vector is an `agg` of scalars, a matrix an `agg` of columns.
+/// A runtime value. A vector is an `agg` of scalars, a matrix an `agg` of columns. An `f16` operation is computed in `f32` and
+/// rounded to `f16` once, which for `+ - * /` and `sqrt` is the correctly rounded `f16` result (`f32` has more than twice the bits).
 pub const V = union(enum) {
     b: bool,
     i: i32,
     u: u32,
     f: f32,
+    h: f16,
     agg: []V,
     ptr: Ptr,
 };
@@ -70,8 +72,8 @@ pub const Machine = struct {
         return mc;
     }
 
-    fn tp(mc: *Machine) *types_mod.Pool {
-        return @constCast(&mc.m.types);
+    fn tp(mc: *Machine) *const types_mod.Pool {
+        return &mc.m.types;
     }
 
     fn clone(mc: *Machine, v: V) Allocator.Error!V {
@@ -92,10 +94,13 @@ pub const Machine = struct {
             .i32 => return .{ .i = 0 },
             .u32 => return .{ .u = 0 },
             .f32 => return .{ .f = 0 },
+            .f16 => return .{ .h = 0 },
             .vec => |t| return mc.repeat(t.elem, t.n),
             .mat => |t| {
-                const col = try pool.vec(t.rows, t.elem);
-                return mc.repeat(col, t.cols);
+                // Column by column, so that the module's pool needs no column type it lacks.
+                const out = try mc.gpa.alloc(V, t.cols);
+                for (out) |*o| o.* = try mc.repeat(t.elem, t.rows);
+                return .{ .agg = out };
             },
             .array => |t| return mc.repeat(t.elem, t.count orelse 0),
             .@"struct" => |i| {
@@ -119,6 +124,7 @@ pub const Machine = struct {
             .bool => |x| return .{ .b = x },
             .i32 => |x| return .{ .i = x },
             .u32 => |x| return .{ .u = x },
+            .f16 => |x| return .{ .h = x },
             .composite => |items| {
                 const out = try mc.gpa.alloc(V, items.len);
                 for (items, out) |item, *o| o.* = try mc.fromValue(item);
@@ -272,15 +278,22 @@ pub const Machine = struct {
             .i => |x| @floatFromInt(x),
             .u => |x| @floatFromInt(x),
             .f => |x| x,
+            .h => |x| x,
             else => unreachable,
         };
         switch (to) {
             .f32 => return .{ .f = as_f },
+            // Rounded once from the exact value (an integer through `f64`, which holds every `i32` and `u32`).
+            .f16 => return .{ .h = switch (v) {
+                .i => |x| @floatCast(@as(f64, @floatFromInt(x))),
+                .u => |x| @floatCast(@as(f64, @floatFromInt(x))),
+                else => @floatCast(as_f),
+            } },
             .bool => return .{ .b = switch (v) {
                 .b => |x| x,
                 .i => |x| x != 0,
                 .u => |x| x != 0,
-                else => v.f != 0,
+                else => as_f != 0,
             } },
             .i32 => switch (v) {
                 .f => |x| {
@@ -310,7 +323,7 @@ pub const Machine = struct {
         return switch (op) {
             .neg => switch (v) {
                 .i => |x| .{ .i = 0 -% x },
-                else => .{ .f = -v.f },
+                else => like(v, -fl(v)),
             },
             .not => .{ .b = !v.b },
             .complement => switch (v) {
@@ -337,28 +350,22 @@ pub const Machine = struct {
         return scalarBinary(op, a, b);
     }
 
-    /// The matrix products of SPIR-V; scalars and vectors take the other path.
+    /// The matrix products of SPIR-V; scalars and vectors take the other path. Each multiply and add rounds to the component
+    /// type, as the GPU's would.
     fn product(mc: *Machine, a: V, b: V) Error!V {
-        const dot = struct {
-            fn f(x: []const V, y: []const V) f32 {
-                var s: f32 = 0;
-                for (x, y) |p, q| s += p.f * q.f;
-                return s;
-            }
-        }.f;
         if (a == .agg and b == .agg and isMat(a) and !isMat(b)) { // mat * vec: sum of columns scaled
             const rows = a.agg[0].agg.len;
             const out = try mc.gpa.alloc(V, rows);
             for (out, 0..) |*o, r| {
-                var s: f32 = 0;
-                for (a.agg, b.agg) |col, x| s += col.agg[r].f * x.f;
-                o.* = .{ .f = s };
+                var s = like(b.agg[0], 0);
+                for (a.agg, b.agg) |col, x| s = try scalarBinary(.add, s, try scalarBinary(.mul, col.agg[r], x));
+                o.* = s;
             }
             return .{ .agg = out };
         }
         if (isMat(b) and a == .agg and !isMat(a)) { // vec * mat: dot with each column
             const out = try mc.gpa.alloc(V, b.agg.len);
-            for (out, b.agg) |*o, col| o.* = .{ .f = dot(a.agg, col.agg) };
+            for (out, b.agg) |*o, col| o.* = dotV(a, col);
             return .{ .agg = out };
         }
         if (isMat(a) and isMat(b)) { // mat * mat: a times each column of b
@@ -372,7 +379,7 @@ pub const Machine = struct {
         const out = try mc.gpa.alloc(V, m.agg.len);
         for (out, m.agg) |*o, col| {
             const inner = try mc.gpa.alloc(V, col.agg.len);
-            for (inner, col.agg) |*p, x| p.* = .{ .f = x.f * s.f };
+            for (inner, col.agg) |*p, x| p.* = like(x, fl(x) * fl(s));
             o.* = .{ .agg = inner };
         }
         return .{ .agg = out };
@@ -450,14 +457,14 @@ fn scalarBinary(op: ir.BinaryOp, a: V, b: V) Error!V {
             .ge => return .{ .b = x >= b.u },
         },
         else => {
-            const x = a.f;
-            const y = b.f;
+            const x = fl(a);
+            const y = fl(b);
             switch (op) {
-                .add => return .{ .f = x + y },
-                .sub => return .{ .f = x - y },
-                .mul => return .{ .f = x * y },
-                .div => return .{ .f = x / y },
-                .rem => return .{ .f = @rem(x, y) },
+                .add => return like(a, x + y),
+                .sub => return like(a, x - y),
+                .mul => return like(a, x * y),
+                .div => return like(a, x / y),
+                .rem => return like(a, @rem(x, y)),
                 .eq => return .{ .b = x == y },
                 .ne => return .{ .b = x != y },
                 .lt => return .{ .b = x < y },
@@ -475,7 +482,7 @@ fn scalarOrd(a: V, b: V) std.math.Order {
     return switch (a) {
         .i => std.math.order(a.i, b.i),
         .u => std.math.order(a.u, b.u),
-        else => std.math.order(a.f, b.f),
+        else => std.math.order(fl(a), fl(b)),
     };
 }
 
@@ -490,15 +497,27 @@ fn zipN(mc: *Machine, args: []const V, comptime f: fn ([]const V) V) Allocator.E
     return .{ .agg = out };
 }
 
+/// The float in `v` (an `f32` or an `f16`) as an `f32`.
 fn fl(v: V) f32 {
-    return v.f;
+    return switch (v) {
+        .h => |x| x,
+        else => v.f,
+    };
+}
+
+/// The float `x` as a value of the float type of `kind` (`f32` or `f16`), rounded to it.
+fn like(kind: V, x: f32) V {
+    return switch (kind) {
+        .h => .{ .h = @floatCast(x) },
+        else => .{ .f = x },
+    };
 }
 
 fn applyFloat(comptime kind: ir.BuiltinFn) fn ([]const V) V {
     return struct {
         fn f(a: []const V) V {
             const x = fl(a[0]);
-            return .{ .f = switch (kind) {
+            return like(a[0], switch (kind) {
                 .cos => @cos(x),
                 .cosh => std.math.cosh(x),
                 .sin => @sin(x),
@@ -515,7 +534,7 @@ fn applyFloat(comptime kind: ir.BuiltinFn) fn ([]const V) V {
                 .step => if (fl(a[1]) < x) 0 else 1,
                 .fwidth => 0,
                 else => unreachable,
-            } };
+            });
         }
     }.f;
 }
@@ -543,25 +562,26 @@ fn clampF(a: []const V) V {
 }
 
 fn mixF(a: []const V) V {
-    return .{ .f = a[0].f * (1 - a[2].f) + a[1].f * a[2].f };
+    return like(a[0], fl(a[0]) * (1 - fl(a[2])) + fl(a[1]) * fl(a[2]));
 }
 
 fn smoothF(a: []const V) V {
-    const t = std.math.clamp((a[2].f - a[0].f) / (a[1].f - a[0].f), 0, 1);
-    return .{ .f = t * t * (3 - 2 * t) };
+    const t = std.math.clamp((fl(a[2]) - fl(a[0])) / (fl(a[1]) - fl(a[0])), 0, 1);
+    return like(a[0], t * t * (3 - 2 * t));
 }
 
 fn absF(a: []const V) V {
     return switch (a[0]) {
         .i => |x| .{ .i = if (x < 0) 0 -% x else x },
         .u => a[0],
-        else => .{ .f = @abs(a[0].f) },
+        else => like(a[0], @abs(fl(a[0]))),
     };
 }
 
-fn dotV(x: V, y: V) f32 {
-    var s: f32 = 0;
-    for (x.agg, y.agg) |p, q| s += p.f * q.f;
+/// The dot product of two float vectors, each multiply and add rounded to their component type.
+fn dotV(x: V, y: V) V {
+    var s = like(x.agg[0], 0);
+    for (x.agg, y.agg) |p, q| s = like(p, fl(s) + fl(like(p, fl(p) * fl(q))));
     return s;
 }
 
@@ -581,31 +601,36 @@ fn builtinOf(mc: *Machine, frame: *Frame, f: ir.BuiltinFn, args: []const ir.Inst
             var sum: V = switch (a[0].agg[0]) {
                 .i => .{ .i = 0 },
                 .u => .{ .u = 0 },
-                else => .{ .f = 0 },
+                else => |x| like(x, 0),
             };
             for (a[0].agg, a[1].agg) |p, q| sum = try scalarBinary(.add, sum, try scalarBinary(.mul, p, q));
             return sum;
         },
-        .length => return .{ .f = if (a[0] == .agg) @sqrt(dotV(a[0], a[0])) else @abs(a[0].f) },
+        .length => {
+            if (a[0] != .agg) return like(a[0], @abs(fl(a[0])));
+            return like(a[0].agg[0], @sqrt(fl(dotV(a[0], a[0]))));
+        },
         .normalize => {
-            const len = @sqrt(dotV(a[0], a[0]));
+            const len = @sqrt(fl(dotV(a[0], a[0])));
             const out = try mc.gpa.alloc(V, a[0].agg.len);
-            for (out, a[0].agg) |*o, x| o.* = .{ .f = x.f / len };
+            for (out, a[0].agg) |*o, x| o.* = like(x, fl(x) / len);
             return .{ .agg = out };
         },
         .reflect => {
-            const d = 2 * dotV(a[0], a[1]);
+            const d = 2 * fl(dotV(a[0], a[1]));
             const out = try mc.gpa.alloc(V, a[0].agg.len);
-            for (out, a[0].agg, a[1].agg) |*o, x, n| o.* = .{ .f = x.f - d * n.f };
+            for (out, a[0].agg, a[1].agg) |*o, x, n| o.* = like(x, fl(x) - d * fl(n));
             return .{ .agg = out };
         },
         .cross => {
             const x = a[0].agg;
             const y = a[1].agg;
             const out = try mc.gpa.alloc(V, 3);
-            out[0] = .{ .f = x[1].f * y[2].f - x[2].f * y[1].f };
-            out[1] = .{ .f = x[2].f * y[0].f - x[0].f * y[2].f };
-            out[2] = .{ .f = x[0].f * y[1].f - x[1].f * y[0].f };
+            for (out, 0..) |*o, i| {
+                const j = (i + 1) % 3;
+                const k = (i + 2) % 3;
+                o.* = like(x[0], fl(x[j]) * fl(y[k]) - fl(x[k]) * fl(y[j]));
+            }
             return .{ .agg = out };
         },
         .arrayLength => return .{ .u = @intCast(mc.deref(frame, vals[args[0]].ptr).agg.len) },
@@ -644,7 +669,7 @@ pub const HeaderError = error{ BadHeader, Overflow, InvalidCharacter, OutOfMemor
 
 const Parser = struct {
     gpa: Allocator,
-    pool: *types_mod.Pool,
+    pool: *const types_mod.Pool,
     text: []const u8,
     at: usize = 0,
 
@@ -678,17 +703,28 @@ const Parser = struct {
                 const suffixed = std.mem.endsWith(u8, t, "f") and !std.mem.endsWith(u8, t, "inf");
                 return .{ .f = try std.fmt.parseFloat(f32, if (suffixed) t[0 .. t.len - 1] else t) };
             },
-            else => {
-                if (!p.eat('(')) return error.BadHeader;
-                var items: std.ArrayList(V) = .empty;
-                var k: u32 = 0;
-                while (!p.eat(')')) : (k += 1) {
-                    if (k > 0 and !p.eat(',')) return error.BadHeader;
-                    try items.append(p.gpa, try p.value(try partType(p.pool, ty, k)));
-                }
-                return .{ .agg = items.items };
-            },
+            .f16 => return .{ .h = try std.fmt.parseFloat(f16, std.mem.trimEnd(u8, p.token(), "h")) },
+            else => return p.list(.{ .type = ty }),
         }
+    }
+
+    /// A parenthesized list: the parts of a composite of type `of.type`, or a matrix column of `of.column`s.
+    fn list(p: *Parser, of: Part) HeaderError!V {
+        if (!p.eat('(')) return error.BadHeader;
+        var items: std.ArrayList(V) = .empty;
+        var k: u32 = 0;
+        while (!p.eat(')')) : (k += 1) {
+            if (k > 0 and !p.eat(',')) return error.BadHeader;
+            const item = switch (of) {
+                .column => |elem| try p.value(elem),
+                .type => |ty| switch (partOf(p.pool, ty, k)) {
+                    .type => |t| try p.value(t),
+                    .column => try p.list(partOf(p.pool, ty, k)),
+                },
+            };
+            try items.append(p.gpa, item);
+        }
+        return .{ .agg = items.items };
     }
 
     fn global(p: *Parser, m: *const ir.Module) HeaderError!GlobalValue {
@@ -698,12 +734,16 @@ const Parser = struct {
     }
 };
 
-fn partType(pool: *types_mod.Pool, ty: ir.TypeId, k: u32) Allocator.Error!ir.TypeId {
+/// What a part of a composite value is: a value of a type, or a matrix column of a scalar type. A column is no type of its own
+/// here, so reading a header never adds a type to the module's pool.
+const Part = union(enum) { type: ir.TypeId, column: ir.TypeId };
+
+fn partOf(pool: *const types_mod.Pool, ty: ir.TypeId, k: u32) Part {
     return switch (pool.get(ty)) {
-        .vec => |t| t.elem,
-        .mat => |t| try pool.vec(t.rows, t.elem),
-        .array => |t| t.elem,
-        else => pool.structInfo(ty).members[k].type,
+        .vec => |t| .{ .type = t.elem },
+        .mat => |t| .{ .column = t.elem },
+        .array => |t| .{ .type = t.elem },
+        else => .{ .type = pool.structInfo(ty).members[k].type },
     };
 }
 
@@ -718,9 +758,9 @@ fn funcIndex(m: *const ir.Module, name: []const u8) HeaderError!u32 {
 }
 
 /// Reads the `// global`, `// run` and `// trap` lines of `text`, the source `m` was compiled from. Allocates from `gpa`, meant
-/// to be an arena. Composite values may add vector types to `m`'s pool.
+/// to be an arena. `m` is left as it is: its pool may not take new types, since its allocator does not outlive `compile`.
 pub fn parseHeader(gpa: Allocator, m: *const ir.Module, text: []const u8) HeaderError!Header {
-    const pool: *types_mod.Pool = @constCast(&m.types);
+    const pool = &m.types;
     var globals: std.ArrayList(GlobalValue) = .empty;
     var runs: std.ArrayList(Run) = .empty;
     var lines = std.mem.splitScalar(u8, text, '\n');
@@ -758,6 +798,10 @@ pub fn parseHeader(gpa: Allocator, m: *const ir.Module, text: []const u8) Header
     return .{ .globals = globals.items, .runs = runs.items };
 }
 
+fn floatsAgree(a: f32, b: f32, tolerance: f32) bool {
+    return a == b or @abs(a - b) <= tolerance * @max(1.0, @abs(a)) or (std.math.isNan(a) and std.math.isNan(b));
+}
+
 /// The relative tolerance of a run line's floats.
 pub const run_tolerance: f32 = 1e-5;
 
@@ -768,7 +812,8 @@ pub fn approxEqual(a: V, b: V, tolerance: f32) bool {
         .b => b == .b and a.b == b.b,
         .i => b == .i and a.i == b.i,
         .u => b == .u and a.u == b.u,
-        .f => b == .f and (a.f == b.f or @abs(a.f - b.f) <= tolerance * @max(1.0, @abs(a.f)) or (std.math.isNan(a.f) and std.math.isNan(b.f))),
+        .f => b == .f and floatsAgree(a.f, b.f, tolerance),
+        .h => b == .h and floatsAgree(a.h, b.h, tolerance),
         .agg => |items| b == .agg and items.len == b.agg.len and for (items, b.agg) |x, y| {
             if (!approxEqual(x, y, tolerance)) break false;
         } else true,

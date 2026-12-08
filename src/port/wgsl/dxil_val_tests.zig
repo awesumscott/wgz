@@ -122,6 +122,8 @@ const Tally = struct {
     /// Compute shaders with a workgroup larger than D3D12 allows.
     too_large: usize = 0,
     no_ir: usize = 0,
+    /// Modules that use f16, which the emitter does not take yet (N12's DXIL slice removes this).
+    f16: usize = 0,
     invalid: usize = 0,
 };
 
@@ -138,6 +140,10 @@ fn tallyText(tally: *Tally, label: []const u8, text: []const u8, clamp: bool) !v
     _ = validateWgsl(label, text, .{ .every_function = true, .clamp_buffer_indices = clamp }) catch |e| switch (e) {
         error.WorkgroupTooLarge => {
             tally.too_large += 1;
+            return;
+        },
+        error.F16Unsupported => {
+            tally.f16 += 1;
             return;
         },
         error.TestUnexpectedResult => {
@@ -160,7 +166,7 @@ fn validateCases(clamp: bool) !void {
         try tallyText(&tally, try std.fmt.bufPrint(&buf, "{s}/{s}", .{ case.phase, case.name }), case.text, clamp);
     }
     for (cases.corpus) |case| try tallyText(&tally, case.name, case.text, clamp);
-    std.debug.print("dxil-val, cases{s}: {d} valid, {d} with a workgroup beyond D3D12's limits, {d} without IR, {d} invalid\n", .{ if (clamp) " (clamped)" else "", tally.valid, tally.too_large, tally.no_ir, tally.invalid });
+    std.debug.print("dxil-val, cases{s}: {d} valid, {d} with a workgroup beyond D3D12's limits, {d} without IR, {d} with f16 (not emitted yet), {d} invalid\n", .{ if (clamp) " (clamped)" else "", tally.valid, tally.too_large, tally.no_ir, tally.f16, tally.invalid });
     try std.testing.expectEqual(@as(usize, 0), tally.invalid);
     try std.testing.expect(tally.valid > 150);
 }

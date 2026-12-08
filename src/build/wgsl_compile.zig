@@ -293,7 +293,14 @@ fn compileAll(
             continue;
         }
         // The reflection comes with the SPIR-V, which a DXIL-only build emits for it alone.
-        const emitted = try spirv.emit(a, &module, .{ .debug_names = debug_names });
+        const emitted = spirv.emit(a, &module, .{ .debug_names = debug_names }) catch |e| switch (e) {
+            error.OutOfMemory => return e,
+            error.F16Unsupported => {
+                ok = false;
+                try err.print("shader '{s}' of {s}:\n{s}: f16 is not emitted yet\n", .{ name, set_label, src.path });
+                continue;
+            },
+        };
         // The 1.1 path's words, kept where they differ.
         var words_1_1: ?[]const u32 = null;
         if (format.hasSpirv()) {
@@ -311,7 +318,7 @@ fn compileAll(
             } else |e| switch (e) {
                 error.OutOfMemory => return e,
                 // With SPIR-V the shader still works on Vulkan, and D3D12 refuses it at run time.
-                error.WorkgroupTooLarge, error.LocationTooLarge, error.Unsupported => if (format.hasSpirv()) {
+                error.WorkgroupTooLarge, error.LocationTooLarge, error.Unsupported, error.F16Unsupported => if (format.hasSpirv()) {
                     dxil = null;
                 } else {
                     ok = false;
@@ -480,6 +487,21 @@ test "a shader with a WGSL error fails with its rendered diagnostic under the sh
         try std.testing.expect(std.mem.find(u8, msg, "bad.wgsl:1:21: error: unable to parse right side of + expression\nfn f() { let x = 1 +; }\n") != null);
         try std.testing.expect(std.mem.find(u8, msg, "shader 'worse' of src/shaders.zig:\n") != null);
         try std.testing.expect(std.mem.find(u8, msg, "shader 'good'") == null);
+    }
+}
+
+test "a shader that uses f16 fails: the emitters do not take it yet" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFixture(tmp.dir, &.{ "good", "half" }, &.{ fixture_render, "enable f16;\n@compute @workgroup_size(1) fn main() { var x = 1.5h; x += 1; }" });
+    for ([_]Format{ .spirv, .dxil }) |format| {
+        var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer out.deinit();
+        var err: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer err.deinit();
+        try std.testing.expect(!try compileAll(std.testing.allocator, std.testing.io, tmp.dir, "fixture", format, true, tmp.dir, &out.writer, &err.writer));
+        try std.testing.expect(std.mem.startsWith(u8, err.written(), "shader 'half' of fixture:\n"));
+        try std.testing.expect(std.mem.endsWith(u8, err.written(), "half.wgsl: f16 is not emitted yet\n"));
     }
 }
 

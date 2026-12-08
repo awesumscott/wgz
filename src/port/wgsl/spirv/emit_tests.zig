@@ -1391,3 +1391,11 @@ test "the synchronization built-ins are workgroup-scope control barriers over th
     try std.testing.expectEqual(@as(usize, 1), between);
     try std.testing.expectEqual(@as(usize, 0), after);
 }
+
+test "a module that uses f16 is refused until the emitter takes it" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const result = try wgsl.compile(a, .{ .path = "t.wgsl", .text = "enable f16;\n@compute @workgroup_size(1) fn main() { var x = 1.5h; x += 1; }" });
+    try std.testing.expectError(error.F16Unsupported, spirv.emit(a, &result.module.?, .{}));
+}

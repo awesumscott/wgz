@@ -295,8 +295,8 @@ pub const s_type_reflection: c.WGPUSType = 0x7A47_0001;
 
 /// The version of this ABI that `WgzShaderReflection.version` carries; the port rejects any other. 3 added the requirements, 4
 /// the entry points' immediates, 5 their inter-stage built-ins, 6 the resources' binding array counts, 7 the entry points' clip
-/// distances and dual-source blending.
-pub const abi_version: u32 = 7;
+/// distances and dual-source blending, 8 the `f16` scalar of a location.
+pub const abi_version: u32 = 8;
 
 const no_requirements = [0]c.WGPUFeatureName{};
 
@@ -391,7 +391,7 @@ pub const WgzResource = extern struct {
 };
 
 /// The scalar type of a location.
-pub const Scalar = enum(u32) { f32, i32, u32 };
+pub const Scalar = enum(u32) { f32, i32, u32, f16 };
 
 /// How a location is interpolated.
 pub const Interpolation = enum(u32) { perspective, linear, flat };
