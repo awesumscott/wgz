@@ -244,6 +244,11 @@ pub const BlendFactor = enum(u32) {
     one_minus_dst = c.WGPUBlendFactor_OneMinusDst,
     dst_alpha = c.WGPUBlendFactor_DstAlpha,
     one_minus_dst_alpha = c.WGPUBlendFactor_OneMinusDstAlpha,
+    /// The fragment shader's second source (`@blend_src(1)`), as the `src1` factors below; needs `dual_source_blending`.
+    src1 = c.WGPUBlendFactor_Src1,
+    one_minus_src1 = c.WGPUBlendFactor_OneMinusSrc1,
+    src1_alpha = c.WGPUBlendFactor_Src1Alpha,
+    one_minus_src1_alpha = c.WGPUBlendFactor_OneMinusSrc1Alpha,
 };
 pub const CompareFunction = enum(u32) {
     default = c.WGPUCompareFunction_Undefined,
@@ -589,6 +594,8 @@ pub const PrimitiveState = struct {
     topology: PrimitiveTopology = .triangle_list,
     front_face: FrontFace = .ccw,
     cull_mode: CullMode = .none,
+    /// Depth is clamped into the viewport's range instead of clipped against the near and far planes; needs `depth_clip_control`.
+    unclipped_depth: bool = false,
 };
 
 /// Stencil test and update for one face. The defaults (always pass, keep) leave the stencil buffer unused.
@@ -1300,7 +1307,7 @@ pub const Device = struct {
                 .bufferCount = d.vertex.buffers.len,
                 .buffers = @ptrCast(d.vertex.buffers.ptr),
             },
-            .primitive = .{ .topology = @backingInt(d.primitive.topology), .frontFace = @backingInt(d.primitive.front_face), .cullMode = @backingInt(d.primitive.cull_mode) },
+            .primitive = .{ .topology = @backingInt(d.primitive.topology), .frontFace = @backingInt(d.primitive.front_face), .cullMode = @backingInt(d.primitive.cull_mode), .unclippedDepth = @intFromBool(d.primitive.unclipped_depth) },
             .depthStencil = if (d.depth_stencil != null) &ds else null,
             .multisample = .{ .count = d.sample_count, .mask = 0xFFFF_FFFF },
         };

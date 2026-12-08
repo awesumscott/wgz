@@ -1138,6 +1138,20 @@ const mutations = [_]Mutation{
             b.insts.items[i] = .{ .op = .{ .cast = .{ .code = .fptosi, .value = firstInt(m, 32) } }, .type = m.typeOf(null, firstInt(m, 32)) };
         }
     }.f },
+    .{ .message = "fptrunc between the wrong types", .apply = struct {
+        fn f(_: Allocator, m: *llvm.Module) !void {
+            const b = mainBody(m);
+            const i = find(b, .binop);
+            b.insts.items[i] = .{ .op = .{ .cast = .{ .code = .fptrunc, .value = firstInt(m, 32) } }, .type = m.typeOf(null, firstInt(m, 32)) };
+        }
+    }.f },
+    .{ .message = "fpext between the wrong types", .apply = struct {
+        fn f(_: Allocator, m: *llvm.Module) !void {
+            const b = mainBody(m);
+            const i = find(b, .binop);
+            b.insts.items[i] = .{ .op = .{ .cast = .{ .code = .fpext, .value = firstInt(m, 32) } }, .type = m.typeOf(null, firstInt(m, 32)) };
+        }
+    }.f },
     .{ .message = "an alloca that is not a pointer", .apply = struct {
         fn f(_: Allocator, m: *llvm.Module) !void {
             const b = mainBody(m);
@@ -1303,4 +1317,191 @@ test "every accept case emits containers that decode, write back to the same byt
         emitted += 1;
     }
     try std.testing.expect(emitted > 100 and refused > 0);
+}
+
+/// The `DXIL` part's program header of `e`: its shader model and DXIL version.
+fn program(e: Emitted) !container.Program {
+    return container.parseProgram(e.parts.part("DXIL").?);
+}
+
+test "an entry point that uses f16 is shader model 6.2 and DXIL 1.2 with native 16-bit types; the others stay 6.0" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const list = try emitAll(arena.allocator(),
+        \\enable f16;
+        \\var<private> p: f16 = 1.5h;
+        \\const folded = 2.5h;
+        \\@compute @workgroup_size(1) fn half_math(@builtin(local_invocation_index) i: u32) { p = p * 2h + f16(i); }
+        \\@compute @workgroup_size(1) fn plain(@builtin(local_invocation_index) i: u32) { let x = f32(i) * f32(folded); }
+    );
+    try std.testing.expectEqual(@as(usize, 2), list.len);
+    const h = try program(list[0]);
+    try std.testing.expectEqual(container.Version{ .major = 6, .minor = 2 }, h.model);
+    try std.testing.expectEqual(container.Version{ .major = 1, .minor = 2 }, h.dxil);
+    try expectLines(list[0].listing, &.{ "fmul half 1.5, 2\n", "uitofp i32 %", " to half", "fadd half %" });
+    // LowPrecisionPresent and UseNativeLowPrecision; SFI0's UseNativeLowPrecision.
+    try std.testing.expectEqual(@as(u64, 0x80_0020), (try flags(list[0])).shader);
+    try std.testing.expectEqual(@as(u64, 0x4_0000), (try flags(list[0])).features);
+    try std.testing.expectEqualStrings(llvm.datalayout_16bit, llvm.dataLayoutOf(&list[0].module));
+    // The f16 constant folded into an f32 one, so this entry point has no half.
+    const p = try program(list[1]);
+    try std.testing.expectEqual(container.Version{ .major = 6, .minor = 0 }, p.model);
+    try std.testing.expectEqual(container.Version{ .major = 1, .minor = 0 }, p.dxil);
+    try expectNoLines(list[1].listing, &.{"half"});
+    try std.testing.expectEqual(@as(u64, 0), (try flags(list[1])).shader);
+    try std.testing.expectEqual(@as(u64, 0), (try flags(list[1])).features);
+    try std.testing.expectEqualStrings(llvm.datalayout, llvm.dataLayoutOf(&list[1].module));
+}
+
+test "f16 conversions: fptrunc and fpext with f32, int to half directly, half to int through float, bools by select and compare" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const e = try emitOne(arena.allocator(),
+        \\enable f16;
+        \\@fragment fn fs(@location(0) x: f32, @location(1) @interpolate(flat) i: i32, @location(2) @interpolate(flat) u: u32) -> @location(0) vec4f {
+        \\    let h = f16(x);
+        \\    let a = f16(i) + f16(u) + f16(x > 0.0) + h;
+        \\    return vec4f(f32(a), f32(i32(a)), f32(u32(h)), f32(bool(h)));
+        \\}
+    );
+    try expectLines(e.listing, &.{
+        "fptrunc float %", " to half",  "sitofp i32 %",   "uitofp i32 %",   "half 1, half 0",
+        "fpext half %",    " to float", "fptosi float %", "fptoui float %", "fcmp une half %",
+    });
+    try expectNoLines(e.listing, &.{ "fptosi half", "fptoui half" });
+}
+
+test "f16 operators and built-in functions are half instructions and the .f16 overloads of the dx.ops" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const e = try emitOne(arena.allocator(),
+        \\enable f16;
+        \\@fragment fn fs(@location(0) v: vec3h) -> @location(0) vec4h {
+        \\    let a = abs(v.x) + atan2(v.x, v.y) + cos(v.x) + cosh(v.y) + sin(v.z) + exp(v.x) + log(v.y) + pow(v.x, v.y);
+        \\    let b = sqrt(v.x) + inverseSqrt(v.y) + floor(v.z) + fract(v.x) + round(v.y) + v.x % v.y - v.z / v.x;
+        \\    let c = min(v.x, v.y) + max(v.x, v.y) + clamp(v.z, 0, 1) + mix(v.x, v.y, 0.5) + step(v.x, v.y) + smoothstep(0, 1, v.z);
+        \\    let d = length(v) + length(v.x) + dot(v.xy, v.yz) + dot(v, v) + dot(vec4h(v, 1), vec4h(1)) + normalize(v).x + cross(v, v.zxy).y + reflect(v, v.yzx).z;
+        \\    return vec4h(a, b, select(c, -d, v.x < v.y), d);
+        \\}
+    );
+    try expectLines(e.listing, &.{
+        "@dx.op.unary.f16(i32 6, ",                                 "@dx.op.unary.f16(i32 17, ",
+        "@dx.op.unary.f16(i32 12, ",                                "@dx.op.unary.f16(i32 18, ",
+        "@dx.op.unary.f16(i32 13, ",                                "@dx.op.unary.f16(i32 21, ",
+        "@dx.op.unary.f16(i32 23, ",                                "@dx.op.unary.f16(i32 24, ",
+        "@dx.op.unary.f16(i32 25, ",                                "@dx.op.unary.f16(i32 27, ",
+        "@dx.op.unary.f16(i32 22, ",                                "@dx.op.unary.f16(i32 26, ",
+        "@dx.op.unary.f16(i32 7, ",                                 "@dx.op.binary.f16(i32 36, ",
+        "@dx.op.binary.f16(i32 35, ",                               "@dx.op.dot2.f16(i32 54, ",
+        "@dx.op.dot3.f16(i32 55, ",                                 "@dx.op.dot4.f16(i32 56, ",
+        "frem half %",                                              "fdiv half %",
+        "fsub half -0, %",                                          "fcmp olt half %",
+        "half -1.57,",                                              "@dx.op.loadInput.f16(i32 4, i32 0, i32 0, i8 2, i32 undef)",
+        "@dx.op.storeOutput.f16(i32 5, i32 0, i32 0, i8 3, half %",
+    });
+    // Nothing goes through f32.
+    try expectNoLines(e.listing, &.{"float"});
+}
+
+test "f16 IO is 16-bit signature elements: F16 in the module, float16 in ISG1, OSG1 and PSV0" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const e = try emitOne(arena.allocator(),
+        \\enable f16;
+        \\struct O { @builtin(position) p: vec4f, @location(0) c: vec2h }
+        \\@vertex fn vs(@location(0) a: vec2h) -> O { return O(vec4f(vec2f(a), 0.0, 1.0), a); }
+    );
+    // ISG1's one element and OSG1's second (LOC0 after SV_Position) record DxilProgramSigCompType Float16 (6).
+    try std.testing.expectEqual(@as(u8, 6), e.parts.part("ISG1").?[8 + 16]);
+    try std.testing.expectEqual(@as(u8, 3), e.parts.part("OSG1").?[8 + 16]);
+    try std.testing.expectEqual(@as(u8, 6), e.parts.part("OSG1").?[8 + 32 + 16]);
+    // PSV0's first element, the input, too.
+    try std.testing.expectEqual(@as(u8, 6), psvElements(e)[12]);
+    // The module's elements: component type F16 (8).
+    try expectLines(e.listing, &.{ "@dx.op.loadInput.f16(i32 4, i32 0, i32 0, i8 1, i32 undef)", "@dx.op.storeOutput.f16(i32 5, i32 1, i32 0, i8 1, half %", "fpext half %", "i8 8" });
+}
+
+test "f16 in a storage buffer is read and written with the 16-bit raw buffer operations, never a 32-bit read-modify-write" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const e = try emitOne(arena.allocator(),
+        \\enable f16;
+        \\struct S { a: f16, b: vec3h, c: f32, d: vec2h, m: mat2x3h }
+        \\@group(0) @binding(0) var<storage, read_write> s: S;
+        \\@group(0) @binding(1) var<storage> r: array<vec3h>;
+        \\@compute @workgroup_size(1) fn main(@builtin(local_invocation_index) i: u32) {
+        \\    s.a = r[i].y;
+        \\    s.b = r[i];
+        \\    s.d = vec2h(f16(s.c));
+        \\    s.m[1] = s.m[0];
+        \\}
+    );
+    try expectLines(e.listing, &.{
+        // r[i].y: the half at i * 8 + 2, one component at alignment 2.
+        "mul i32 %",
+        ", 8\n",
+        "@dx.op.rawBufferLoad.f16(i32 139, %dx.types.Handle %",
+        ", i32 undef, i8 1, i32 2)",
+        // s.a at byte 0, s.b at byte 8 (vec3h aligns to 8), s.d at byte 20 after the f32 at 16.
+        "@dx.op.rawBufferStore.f16(i32 140, %dx.types.Handle %",
+        "i32 0, i32 undef, half %",
+        ", half undef, half undef, half undef, i8 1, i32 2)",
+        "i32 8, i32 undef, half %",
+        ", half undef, i8 7, i32 2)",
+        "@dx.op.bufferLoad.f32(i32 68, %dx.types.Handle %",
+        "i32 16, i32 undef)",
+        "i32 20, i32 undef, half %",
+        // m at byte 24, its columns eight bytes apart.
+        "i32 24, i32 undef, i8 7, i32 2)",
+        "i32 32, i32 undef, half %",
+        "%dx.types.ResRet.f16 = type { half, half, half, half, i32 }",
+    });
+    try expectNoLines(e.listing, &.{ "bufferStore", "bufferLoad.i32" });
+    // EnableRawAndStructuredBuffers with the low precision flags.
+    try std.testing.expectEqual(@as(u64, 0x80_0030), (try flags(e)).shader);
+}
+
+test "f16 in a uniform buffer is read as rows of eight halves, a dynamic index picking the half at run time" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const e = try emitOne(arena.allocator(),
+        \\enable f16;
+        \\struct U { a: f16, b: f16, c: vec2h, d: vec4h, m: mat2x2h }
+        \\@group(0) @binding(0) var<uniform> u: U;
+        \\@compute @workgroup_size(1) fn main(@builtin(local_invocation_index) i: u32) { var x = u.b + u.d.w + u.d[i] + u.m[1].y; }
+    );
+    try expectLines(e.listing, &.{
+        "%dx.types.CBufRet.f16.8 = type { half, half, half, half, half, half, half, half }",
+        "@dx.op.cbufferLoadLegacy.f16(i32 59, %dx.types.Handle %0, i32 0)",
+        "@dx.op.cbufferLoadLegacy.f16(i32 59, %dx.types.Handle %0, i32 1)",
+        // b is half 1 of row 0, d.w half 7; m[1].y at byte 22, half 3 of row 1.
+        "extractvalue %dx.types.CBufRet.f16.8 %",
+        ", 1\n",
+        ", 7\n",
+        ", 3\n",
+        // d[i] at byte 8 + 2 * i: its half is (byte >> 1) & 7.
+        ", 2\n",
+        "and i32 %",
+        ", 7\n",
+        // 24 bytes, rounded up to two rows.
+        "= i32 32\n",
+    });
+}
+
+test "f16 memory: half allocas and group-shared globals aligned to 2, two bytes a half of group-shared memory" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const e = try emitOne(arena.allocator(),
+        \\enable f16;
+        \\var<workgroup> w: array<vec3h, 4>;
+        \\@compute @workgroup_size(4) fn main(@builtin(local_invocation_index) i: u32) { var a: array<f16, 3>; a[i % 3] = 1h; w[i] = vec3h(a[0]); }
+    );
+    try expectLines(e.listing, &.{
+        "@w = external addrspace(3) global [12 x half], align 2",
+        "alloca [3 x half], align 2",
+        "store half 1, half* %",
+        "load half, half* %",
+        "store half %",
+    });
+    try std.testing.expectEqual(@as(u32, 24), std.mem.readInt(u32, psvInfo(e, 52)[0..4], .little));
 }

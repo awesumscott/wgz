@@ -32,7 +32,7 @@ pub const Options = struct {
     /// fragment entry point's wrapper ends with `OpKill` when it is set, so derivatives after a `discard` are those of WGSL.
     /// Workgroup variables are zeroed by code (`workgroup_init.zeroWorkgroup`). `textureLoad` clamps its level and coordinates
     /// into the texture, and `textureStore` writes nothing outside it. Vulkan 1.1 has no `uniformBufferStandardLayout`, so a
-    /// uniform buffer holding a two-row matrix, whose columns are 8 bytes apart, is in the extended layout (`Layout.uniform`). A
+    /// uniform buffer holding a matrix whose columns are less than 16 bytes apart (two rows of `f32`, or `f16`) is in the extended layout (`Layout.uniform`). A
     /// module with none of these is the same either way.
     vulkan_1_1: bool = false,
 };
@@ -70,13 +70,13 @@ pub fn emit(arena: Allocator, module: *const ir.Module, opts: Options) Error!Out
 /// of `Function`, `Private` and `Workgroup` variables, so such a type exists once per layout: `plain` carries none, `explicit`
 /// has `ArrayStride` and `Offset`s, and `block` (a struct only) is `explicit` plus `Block`. `uniform` and `uniform_block` are
 /// `explicit` and `block` in Vulkan 1.1's extended uniform layout (`Options.vulkan_1_1`), whose matrix columns are 16 bytes apart:
-/// a two-row matrix (`isNarrow`) is its column vectors, members of the struct that holds it, or of a struct of their own
-/// (`columnsType`) as an array element. Only a type that holds one has them; any other is `explicit` or `block` there.
+/// a matrix whose columns are closer (`isNarrow`: two rows of `f32`, any `f16` one) is its column vectors, members of the struct
+/// that holds it, or of a struct of their own (`columnsType`) as an array element. Only a type that holds one has them; any other is `explicit` or `block` there.
 const Layout = enum { plain, explicit, block, uniform, uniform_block };
 
 /// The SPIR-V value of an IR instruction. A pointer's layout is its pointee's. `konst` is set for a `constant` instruction, which
 /// is interned afresh in whatever layout a use asks for. `loaded` marks a pointer into a `uniform`-layout buffer that reached a
-/// two-row matrix, which has no SPIR-V pointer there: `id` is the plain value it points at, read once (a uniform buffer does not
+/// narrow matrix, which has no SPIR-V pointer there: `id` is the plain value it points at, read once (a uniform buffer does not
 /// change while a shader runs), and loads and accesses through it take parts of that value.
 /// `nonuniform` marks a texture or sampler, or a pointer to one, that may differ between invocations: an element of a binding
 /// array at a dynamic index, or a parameter in a module with binding arrays. Its uses that reach a descriptor are `NonUniform`.
@@ -271,7 +271,7 @@ const Emitter = struct {
     wrappers: std.AutoHashMapUnmanaged(TypeId, Id) = .empty,
     /// `wrapperType`'s structs in the extended uniform layout.
     uniform_wrappers: std.AutoHashMapUnmanaged(TypeId, Id) = .empty,
-    /// The struct of a two-row matrix's columns, by matrix type (`columnsType`).
+    /// The struct of a narrow matrix's columns, by matrix type (`columnsType`).
     columns: std.AutoHashMapUnmanaged(TypeId, Id) = .empty,
     global_infos: []?GlobalInfo,
     func_ids: []Id,
@@ -381,7 +381,7 @@ const Emitter = struct {
     }
 
     /// The layout a value of type `t` has when asked for `l`: only arrays and structs have one, only a struct is a block, and only
-    /// a type holding a two-row matrix has an extended uniform one.
+    /// a type holding a narrow matrix has an extended uniform one.
     fn norm(e: *const Emitter, t: TypeId, l: Layout) Layout {
         if (!e.sensitive(t)) return .plain;
         const array = e.pool.get(t) == .array;
@@ -393,12 +393,20 @@ const Emitter = struct {
         };
     }
 
-    /// Whether `t` is a matrix of two rows, whose columns are 8 bytes apart: Vulkan 1.1's uniform layout cannot express it.
+    /// Whether `t` is a matrix whose columns are less than 16 bytes apart (`columnStride`): two rows of `f32`, or `f16`. Vulkan
+    /// 1.1's uniform layout cannot express it.
     fn isNarrow(e: *const Emitter, t: TypeId) bool {
-        return e.pool.get(t) == .mat and e.pool.get(t).mat.rows == 2;
+        return e.pool.get(t) == .mat and columnStride(e.pool.get(t).mat) < 16;
     }
 
-    /// Whether `t` is or holds a two-row matrix (`isNarrow`).
+    /// How far apart the columns of a matrix of shape `mt` are: its column vector's alignment (WGSL's layout), 8 or 16 bytes for
+    /// `f32` and 4 or 8 for `f16`.
+    fn columnStride(mt: @FieldType(types.Type, "mat")) u32 {
+        const component: u32 = if (mt.elem == .f16) 2 else 4;
+        return component * @as(u32, if (mt.rows == 2) 2 else 4);
+    }
+
+    /// Whether `t` is or holds a narrow matrix (`isNarrow`).
     fn holdsNarrow(e: *const Emitter, t: TypeId) bool {
         return switch (e.pool.get(t)) {
             .mat => e.isNarrow(t),
@@ -416,7 +424,7 @@ const Emitter = struct {
         return e.typeInst(.TypeVector, &.{ try e.tyId(mt.elem, .plain), mt.rows });
     }
 
-    /// `struct { column 0, column 1, ... }` with the columns of two-row matrix `t` 8 bytes apart: how an array element of `t` is
+    /// `struct { column 0, column 1, ... }` with the columns of narrow matrix `t` at their stride: how an array element of `t` is
     /// laid out in the extended uniform layout.
     fn columnsType(e: *Emitter, t: TypeId) Allocator.Error!Id {
         if (e.columns.get(t)) |id| return id;
@@ -425,12 +433,13 @@ const Emitter = struct {
         @memset(ids[1..], try e.columnType(t));
         ids[0] = e.b.newId();
         try e.b.put(&e.b.globals, .TypeStruct, ids);
-        for (0..cols) |k| try e.b.decorateMember(ids[0], @intCast(k), .Offset, &.{@intCast(k * 8)});
+        const stride = columnStride(e.pool.get(t).mat);
+        for (0..cols) |k| try e.b.decorateMember(ids[0], @intCast(k), .Offset, &.{@as(u32, @intCast(k)) * stride});
         try e.columns.put(e.arena, t, ids[0]);
         return ids[0];
     }
 
-    /// The index in the extended uniform layout of member `k` of struct `t`: a two-row matrix before it takes one per column.
+    /// The index in the extended uniform layout of member `k` of struct `t`: a narrow matrix before it takes one per column.
     fn flatIndex(e: *const Emitter, t: TypeId, k: u32) u32 {
         var n: u32 = 0;
         for (e.pool.structInfo(t).members[0..k]) |m| n += if (e.isNarrow(m.type)) e.pool.get(m.type).mat.cols else 1;
@@ -445,6 +454,10 @@ const Emitter = struct {
             .i32, .abstract_int => return e.typeInst(.TypeInt, &.{ 32, 1 }),
             .u32 => return e.typeInst(.TypeInt, &.{ 32, 0 }),
             .f32, .abstract_float => return e.typeInst(.TypeFloat, &.{32}),
+            .f16 => {
+                try e.b.capability(.Float16);
+                return e.typeInst(.TypeFloat, &.{16});
+            },
             .sampler => return e.typeInst(.TypeSampler, &.{}),
             .vec => |v| return e.typeInst(.TypeVector, &.{ try e.tyId(v.elem, .plain), v.n }),
             .mat => |mt| {
@@ -509,7 +522,8 @@ const Emitter = struct {
         return id;
     }
 
-    /// Struct `t` in an extended uniform layout `l`: a two-row matrix member is its columns, members of their own 8 bytes apart.
+    /// Struct `t` in an extended uniform layout `l`: a narrow matrix member is its columns, members of their own at its column
+    /// stride.
     fn uniformStruct(e: *Emitter, t: TypeId, l: Layout) Allocator.Error!Id {
         const info = e.pool.structInfo(t);
         var ids: std.ArrayList(u32) = .empty;
@@ -535,7 +549,7 @@ const Emitter = struct {
             }
             for (0..e.pool.get(m.type).mat.cols) |k| {
                 if (e.opts.debug_names) try e.b.memberName(id, flat, try std.fmt.allocPrint(e.arena, "{s}.{d}", .{ m.name, k }));
-                try e.b.decorateMember(id, flat, .Offset, &.{m.offset + @as(u32, @intCast(k * 8))});
+                try e.b.decorateMember(id, flat, .Offset, &.{m.offset + @as(u32, @intCast(k)) * columnStride(e.pool.get(m.type).mat)});
                 flat += 1;
             }
         }
@@ -544,7 +558,7 @@ const Emitter = struct {
     }
 
     /// `Offset`, and for a matrix (or an array of them) `ColMajor` and `MatrixStride`, of member `k` of an explicit struct. An
-    /// array of two-row matrices in the extended uniform layout holds `columnsType` structs, which need neither.
+    /// array of narrow matrices in the extended uniform layout holds `columnsType` structs, which need neither.
     fn memberLayout(e: *Emitter, struct_id: Id, k: u32, member: TypeId, offset: u32, l: Layout) Allocator.Error!void {
         try e.b.decorateMember(struct_id, k, .Offset, &.{offset});
         var inner = member;
@@ -552,7 +566,7 @@ const Emitter = struct {
         if (e.pool.get(inner) != .mat) return;
         if (isUniform(l) and e.isNarrow(inner)) return;
         try e.b.decorateMember(struct_id, k, .ColMajor, &.{});
-        try e.b.decorateMember(struct_id, k, .MatrixStride, &.{if (e.pool.get(inner).mat.rows == 2) 8 else 16});
+        try e.b.decorateMember(struct_id, k, .MatrixStride, &.{columnStride(e.pool.get(inner).mat)});
     }
 
     /// `struct { store }` in block layout: what a buffer whose store type is not a struct is declared as.
@@ -567,7 +581,7 @@ const Emitter = struct {
         return id;
     }
 
-    /// `wrapperType` in the extended uniform layout, for a store type that holds a two-row matrix: such a matrix is its columns.
+    /// `wrapperType` in the extended uniform layout, for a store type that holds a narrow matrix: such a matrix is its columns.
     fn uniformWrapper(e: *Emitter, store: TypeId) Allocator.Error!Id {
         if (e.uniform_wrappers.get(store)) |id| return id;
         const id = e.b.newId();
@@ -577,7 +591,8 @@ const Emitter = struct {
             @memset(ids[1..], try e.columnType(store));
             ids[0] = id;
             try e.b.put(&e.b.globals, .TypeStruct, ids);
-            for (0..cols) |k| try e.b.decorateMember(id, @intCast(k), .Offset, &.{@intCast(k * 8)});
+            const stride = columnStride(e.pool.get(store).mat);
+            for (0..cols) |k| try e.b.decorateMember(id, @intCast(k), .Offset, &.{@as(u32, @intCast(k)) * stride});
         } else {
             const member = try e.tyId(store, .uniform);
             try e.b.put(&e.b.globals, .TypeStruct, &.{ id, member });
@@ -600,6 +615,8 @@ const Emitter = struct {
             .i32 => |x| return e.constInst(.Constant, ty, &.{@bitCast(x)}),
             .u32 => |x| return e.constInst(.Constant, ty, &.{x}),
             .f32 => |x| return e.constInst(.Constant, ty, &.{@bitCast(x)}),
+            // A 16-bit float takes the low half of its word, the high half zero.
+            .f16 => |x| return e.constInst(.Constant, ty, &.{@as(u16, @bitCast(x))}),
             else => {},
         }
         const info = e.pool.get(t);
@@ -655,6 +672,12 @@ const Emitter = struct {
                 break :blk try e.wrapperType(g.type);
             },
             else => try e.tyId(g.type, .plain),
+        };
+        // f16 in memory the host shares needs its 16-bit access (the immediate address space takes no f16).
+        if (e.pool.holdsF16(g.type)) switch (g.space) {
+            .storage => try e.b.capability(.StorageBuffer16BitAccess),
+            .uniform => try e.b.capability(.UniformAndStorageBuffer16BitAccess),
+            else => {},
         };
         const ptr = try e.pointerTo(sc, pointee);
         const id = e.b.newId();
@@ -1084,7 +1107,7 @@ const Emitter = struct {
         const scalar: Value = switch (e.kind(t)) {
             .s => .{ .i32 = n },
             .u => .{ .u32 = n },
-            else => .{ .f32 = @floatFromInt(n) },
+            else => if (e.pool.scalarOf(t).? == .f16) .{ .f16 = @floatFromInt(n) } else .{ .f32 = @floatFromInt(n) },
         };
         if (e.pool.get(t) != .vec) return e.constId(t, scalar, .plain);
         const elem = try e.arena.create(Value);
@@ -1092,7 +1115,8 @@ const Emitter = struct {
         return e.constId(t, .{ .splat = .{ .elem = elem, .count = e.pool.get(t).vec.n } }, .plain);
     }
 
-    /// `convert` (instruction `i`) of operand `x`: to and from bool by comparison and selection, the rest by one instruction.
+    /// `convert` (instruction `i`) of operand `x`: to and from bool by comparison and selection, between `f32` and `f16` by
+    /// `OpFConvert`, the rest by one instruction.
     fn conversion(e: *Emitter, c: *FnCtx, i: ir.InstId, x: ir.InstId) Allocator.Error!void {
         const to = c.f.insts[i].type.?;
         const from = c.f.insts[x].type.?;
@@ -1102,6 +1126,7 @@ const Emitter = struct {
         if (kf == .b) return e.value(c, i, .Select, &.{ v, try e.constAll(to, 1), try e.constAll(to, 0) });
         // NaN converts to true: unordered not-equal.
         if (kt == .b) return e.value(c, i, if (kf == .f) .FUnordNotEqual else .INotEqual, &.{ v, try e.constAll(from, 0) });
+        if (kt == .f and kf == .f) return e.value(c, i, .FConvert, &.{v});
         try e.value(c, i, convert_ops[@backingInt(kt)][@backingInt(kf)].?, &.{v});
     }
 
@@ -1208,7 +1233,7 @@ const Emitter = struct {
         c.vals[i] = .{ .id = id };
     }
 
-    /// The value of two-row matrix type `t` whose columns are members `first`, `first + 1`, ... of the `Uniform` struct `base`
+    /// The value of narrow matrix type `t` whose columns are members `first`, `first + 1`, ... of the `Uniform` struct `base`
     /// points at.
     fn columnsOf(e: *Emitter, c: *FnCtx, base: Id, t: TypeId, first: u32) Allocator.Error!Id {
         const column = try e.columnType(t);
@@ -1222,11 +1247,11 @@ const Emitter = struct {
     }
 
     /// `access_const` (`index`) or `access` (`dynamic`, an instruction) of pointer `base` (instruction), in an extended uniform
-    /// layout: a struct member by its index there, an element by its own; a two-row matrix reached so is read (`Val.loaded`).
+    /// layout: a struct member by its index there, an element by its own; a narrow matrix reached so is read (`Val.loaded`).
     fn uniformChain(e: *Emitter, c: *FnCtx, i: ir.InstId, base: ir.InstId, index: ?u32, dynamic: ?ir.InstId) Allocator.Error!void {
         const p = c.vals[base];
         const pointee = e.pool.get(c.f.insts[base].type.?).ptr.store;
-        // Only a struct or an array holding a two-row matrix has such a layout.
+        // Only a struct or an array holding a narrow matrix has such a layout.
         if (e.pool.get(pointee) == .@"struct") {
             const member = e.pool.structInfo(pointee).members[index.?].type;
             const flat = e.flatIndex(pointee, index.?);
@@ -1241,7 +1266,7 @@ const Emitter = struct {
         c.vals[i] = .{ .id = try e.columnsOf(c, element, elem, 0), .loaded = true };
     }
 
-    /// `access_const` (`index`) or `access` (`dynamic`) of a pointer that is its value (`Val.loaded`, a two-row matrix or a part of
+    /// `access_const` (`index`) or `access` (`dynamic`) of a pointer that is its value (`Val.loaded`, a narrow matrix or a part of
     /// one): the part of the value, itself loaded. A column at a dynamic index is chosen among the columns, as SPIR-V indexes a
     /// matrix value only by constants.
     fn loadedPart(e: *Emitter, c: *FnCtx, i: ir.InstId, base: ir.InstId, index: ?u32, dynamic: ?ir.InstId) Allocator.Error!void {
@@ -1260,17 +1285,19 @@ const Emitter = struct {
         const mt = e.pool.get(whole).mat;
         const bool_ty = try e.tyId(.bool, .plain);
         const bvec = try e.typeInst(.TypeVector, &.{ bool_ty, mt.rows });
+        const splat = try e.arena.alloc(u32, mt.rows);
         var chosen = try e.bodyInst(c, .CompositeExtract, ty, &.{ v, 0 });
         for (1..mt.cols) |k| {
             const column = try e.bodyInst(c, .CompositeExtract, ty, &.{ v, @intCast(k) });
             const is = try e.bodyInst(c, .IEqual, bool_ty, &.{ at, try e.constU32(@intCast(k)) });
-            const cond = try e.bodyInst(c, .CompositeConstruct, bvec, &.{ is, is });
+            @memset(splat, is);
+            const cond = try e.bodyInst(c, .CompositeConstruct, bvec, splat);
             chosen = try e.bodyInst(c, .Select, ty, &.{ cond, column, chosen });
         }
         c.vals[i] = .{ .id = chosen, .loaded = true };
     }
 
-    /// `id`, a value of type `t` in extended uniform layout `l`, as a plain value: a two-row matrix from its columns.
+    /// `id`, a value of type `t` in extended uniform layout `l`, as a plain value: a narrow matrix from its columns.
     fn fromUniform(e: *Emitter, c: *FnCtx, id: Id, t: TypeId, l: Layout) Allocator.Error!Id {
         if (!isUniform(l)) return e.convert(c, id, t, l, .plain);
         const info = e.pool.get(t);
@@ -1431,6 +1458,7 @@ const Emitter = struct {
     fn ioVar(e: *Emitter, ep: *const ir.EntryPoint, f: *const ir.Function, io: interface.Io, sc: spec.StorageClass) Allocator.Error!IoVar {
         const mask = isMask(io);
         const value_ty = try e.tyId(io.type, .plain);
+        if (e.pool.holdsF16(io.type)) try e.b.capability(.StorageInputOutput16);
         const ty = if (mask) try e.typeInst(.TypeArray, &.{ value_ty, try e.constU32(1) }) else value_ty;
         const id = e.b.newId();
         try e.b.put(&e.b.globals, .Variable, &.{ try e.pointerTo(sc, ty), id, @backingInt(sc) });
@@ -1450,9 +1478,11 @@ const Emitter = struct {
                     .global_invocation_id => .GlobalInvocationId,
                     .workgroup_id => .WorkgroupId,
                     .num_workgroups => .NumWorkgroups,
+                    .clip_distances => .ClipDistance,
                 };
                 try e.b.decorate(id, .BuiltIn, &.{@backingInt(target)});
                 if (bi == .sample_index) try e.b.capability(.SampleRateShading);
+                if (bi == .clip_distances) try e.b.capability(.ClipDistance);
                 // Vulkan requires Flat on SampleId, an integer fragment input (VUID-StandaloneSpirv-Flat-04744); SampleMask, an
                 // array, only allows it and gets it as Tint writes it.
                 if (input and (bi == .sample_index or bi == .sample_mask)) try e.b.decorate(id, .Flat, &.{});
@@ -1460,6 +1490,8 @@ const Emitter = struct {
             },
             .location => |loc| {
                 try e.b.decorate(id, .Location, &.{loc.n});
+                // Dual-source blending: the second source is the output of index 1 at location 0.
+                if (loc.blend_src) |b| try e.b.decorate(id, .Index, &.{b});
                 // Vertex outputs and fragment inputs are interpolated; vertex inputs and fragment outputs are not (VUID 06201/06202).
                 if ((ep.stage == .vertex and !input) or (ep.stage == .fragment and input)) {
                     switch (loc.interpolation.type) {

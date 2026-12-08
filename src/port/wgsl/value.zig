@@ -1,5 +1,5 @@
 //! Values of constant expressions: a scalar of any WGSL scalar type (abstract-int as `i64`, abstract-float as `f64`, `f32`
-//! kept as a Zig `f32`) or a composite. A composite is a vector, matrix (of column vectors), array or struct value; `splat`
+//! and `f16` kept as a Zig `f32` and `f16`) or a composite. A composite is a vector, matrix (of column vectors), array or struct value; `splat`
 //! is the compact form of a composite whose elements are all equal (zero values of large arrays). The value does not say
 //! which composite type it is; the type is kept beside it.
 //!
@@ -16,6 +16,7 @@ pub const Value = union(enum) {
     i32: i32,
     u32: u32,
     f32: f32,
+    f16: f16,
     composite: []const Value,
     splat: Splat,
 
@@ -55,10 +56,12 @@ pub const Value = union(enum) {
             .u32 => |x| return b == .u32 and b.u32 == x,
             .abstract_float => |x| return b == .abstract_float and @as(u64, @bitCast(b.abstract_float)) == @as(u64, @bitCast(x)),
             .f32 => |x| return b == .f32 and @as(u32, @bitCast(b.f32)) == @as(u32, @bitCast(x)),
+            .f16 => |x| return b == .f16 and @as(u16, @bitCast(b.f16)) == @as(u16, @bitCast(x)),
         }
     }
 
-    /// Writes a scalar the way Tint prints operands in messages. Composites are not printed.
+    /// Writes a scalar the way Tint prints operands in messages. Composites are not printed. Tint keeps an `f16` in a
+    /// `float`, so it prints as that `f32` would.
     pub fn formatScalar(v: Value, w: *std.Io.Writer) std.Io.Writer.Error!void {
         switch (v) {
             .bool => |x| try w.writeAll(if (x) "true" else "false"),
@@ -66,6 +69,7 @@ pub const Value = union(enum) {
             .i32 => |x| try w.print("{d}", .{x}),
             .u32 => |x| try w.print("{d}", .{x}),
             .abstract_float => |x| try formatFloat(w, x, false),
+            .f16 => |x| try formatFloat(w, x, true),
             else => try formatFloat(w, v.f32, true), // f32; composites are not printed
         }
     }
@@ -283,4 +287,16 @@ test "digit rounding is half to even and carries out of the first digit" {
         try std.testing.expectEqualStrings(c[2], r.digits);
         try std.testing.expectEqual(c[3], r.carried);
     }
+}
+
+test "f16 values print as Tint's float operands and compare by bits" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    try std.testing.expectEqualStrings("65504.0", try (Value{ .f16 = 65504 }).scalarText(gpa));
+    try std.testing.expectEqualStrings("0.0999755859375", try (Value{ .f16 = 0.1 }).scalarText(gpa));
+    try std.testing.expectEqualStrings("-1.5", try (Value{ .f16 = -1.5 }).scalarText(gpa));
+    try std.testing.expect((Value{ .f16 = 1.5 }).eql(.{ .f16 = 1.5 }));
+    try std.testing.expect(!(Value{ .f16 = 0.0 }).eql(.{ .f16 = -0.0 }));
+    try std.testing.expect(!(Value{ .f16 = 1.5 }).eql(.{ .f32 = 1.5 }));
 }

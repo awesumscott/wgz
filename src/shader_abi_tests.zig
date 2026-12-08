@@ -20,11 +20,11 @@ test "the extern structs have the layout the port reads (64-bit)" {
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(abi.WgzShaderReflection, "entry_points"));
     try std.testing.expectEqual(@as(usize, 32), @offsetOf(abi.WgzShaderReflection, "requires_count"));
     try std.testing.expectEqual(@as(usize, 40), @offsetOf(abi.WgzShaderReflection, "requires"));
-    try std.testing.expectEqual(@as(u32, 6), abi.abi_version);
+    try std.testing.expectEqual(@as(u32, 8), abi.abi_version);
 
     // name {ptr, len} 0..16, stage u64 16, workgroup_size 24..36, then five counts and pointers, then the immediates' size and
-    // slots, then the inter-stage built-ins (+ 4 padding).
-    try std.testing.expectEqual(@as(usize, 112), @sizeOf(abi.WgzEntryPoint));
+    // slots, the inter-stage built-ins, the clip distances and dual-source blending (+ 4 padding).
+    try std.testing.expectEqual(@as(usize, 120), @sizeOf(abi.WgzEntryPoint));
     try std.testing.expectEqual(@as(usize, 16), @offsetOf(abi.WgzEntryPoint, "stage"));
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(abi.WgzEntryPoint, "workgroup_size"));
     try std.testing.expectEqual(@as(usize, 36), @offsetOf(abi.WgzEntryPoint, "resource_count"));
@@ -38,6 +38,8 @@ test "the extern structs have the layout the port reads (64-bit)" {
     try std.testing.expectEqual(@as(usize, 96), @offsetOf(abi.WgzEntryPoint, "immediate_size"));
     try std.testing.expectEqual(@as(usize, 100), @offsetOf(abi.WgzEntryPoint, "immediate_slots"));
     try std.testing.expectEqual(@as(usize, 104), @offsetOf(abi.WgzEntryPoint, "inter_stage_builtins"));
+    try std.testing.expectEqual(@as(usize, 108), @offsetOf(abi.WgzEntryPoint, "clip_distances"));
+    try std.testing.expectEqual(@as(usize, 112), @offsetOf(abi.WgzEntryPoint, "dual_source_blending"));
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(abi.WgzSamplePair));
 
     // group 0, binding 4, kind 8, min_binding_size u64 16, then seven u32 fields.
@@ -61,6 +63,7 @@ test "the enums of the ABI have the values the port switches on" {
     try std.testing.expectEqual(@as(u32, 2), @backingInt(abi.ResourceKind.read_only_storage_buffer));
     try std.testing.expectEqual(@as(u32, 6), @backingInt(abi.ResourceKind.storage_texture));
     try std.testing.expectEqual(@as(u32, 2), @backingInt(abi.Scalar.u32));
+    try std.testing.expectEqual(@as(u32, 3), @backingInt(abi.Scalar.f16));
     try std.testing.expectEqual(@as(u32, 2), @backingInt(abi.Interpolation.flat));
     try std.testing.expectEqual(@as(u32, 4), @backingInt(abi.Sampling.either));
     try std.testing.expectEqual(@as(u32, 1 << 0), abi.InterStageBuiltin.front_facing.bit());

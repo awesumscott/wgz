@@ -50,6 +50,21 @@ pub const Features = struct {
     /// `VkPhysicalDeviceRobustness2FeaturesEXT.nullDescriptor` (`VK_EXT_robustness2`), for `binding_arrays`: an unbound element
     /// of a binding array is a null descriptor, which reads zero.
     null_descriptor: bool = false,
+    /// `depthClamp`, for `depth_clip_control`: a pipeline whose depth is clamped is not clipped against the depth planes.
+    depth_clamp: bool = false,
+    /// `shaderClipDistance`, for `clip_distances`.
+    shader_clip_distance: bool = false,
+    /// `dualSrcBlend`, for `dual_source_blending`.
+    dual_src_blend: bool = false,
+    /// `shaderFloat16`, for `shader_f16`: `VkPhysicalDeviceVulkan12Features`'s, or below Vulkan 1.2 that of
+    /// `VK_KHR_shader_float16_int8` (false without the extension).
+    shader_float16: bool = false,
+    /// `storageBuffer16BitAccess`, `uniformAndStorageBuffer16BitAccess` and `storageInputOutput16`
+    /// (`VkPhysicalDevice16BitStorageFeatures`, core in Vulkan 1.1), for `shader_f16`: f16 in storage and uniform buffers and at
+    /// a location.
+    storage_buffer_16bit_access: bool = false,
+    uniform_and_storage_buffer_16bit_access: bool = false,
+    storage_input_output_16: bool = false,
 };
 
 /// Everything the port reads from a physical device. Real devices fill it with `describe`; tests build it by hand.
@@ -81,6 +96,13 @@ pub const Description = struct {
         .draw_indirect_count = true,
         .sampled_image_array_non_uniform_indexing = true,
         .null_descriptor = true,
+        .depth_clamp = true,
+        .shader_clip_distance = true,
+        .dual_src_blend = true,
+        .shader_float16 = true,
+        .storage_buffer_16bit_access = true,
+        .uniform_and_storage_buffer_16bit_access = true,
+        .storage_input_output_16 = true,
     },
     limits: vc.VkPhysicalDeviceLimits = typicalLimits(),
     /// The memory types and heaps.
@@ -112,6 +134,9 @@ fn fixedText(dst: *[256]u8, src: []const u8) void {
 pub fn setName(d: *Description, text: []const u8) void {
     fixedText(&d.device_name, text);
 }
+
+/// The extension that has `shaderFloat16` below Vulkan 1.2 (core from 1.2).
+pub const shader_float16_int8 = "VK_KHR_shader_float16_int8";
 
 /// Reads `physical` through the instance's entry points. Allocates only temporarily, from `gpa`.
 pub fn describe(gpa: Allocator, fns: *const vk.InstanceFns, physical: vc.VkPhysicalDevice) (vk.Error || Allocator.Error)!Description {
@@ -145,8 +170,10 @@ pub fn describe(gpa: Allocator, fns: *const vk.InstanceFns, physical: vc.VkPhysi
     d.max_buffer_size = if (v13) m4.maxBufferSize else largestHeap(&d.memory);
     d.format_props = vk_format.Props.query(fns, physical);
 
+    // The 16-bit storage features are core in Vulkan 1.1, so read the same way on every device.
     var v12f: vc.VkPhysicalDeviceVulkan12Features = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
-    var feats: vc.VkPhysicalDeviceFeatures2 = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = if (v12) &v12f else null };
+    var s16: vc.VkPhysicalDevice16BitStorageFeatures = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES, .pNext = if (v12) &v12f else null };
+    var feats: vc.VkPhysicalDeviceFeatures2 = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &s16 };
     fns.vkGetPhysicalDeviceFeatures2.?(physical, &feats);
     d.features = .{
         .independent_blend = feats.features.independentBlend != 0,
@@ -163,6 +190,13 @@ pub fn describe(gpa: Allocator, fns: *const vk.InstanceFns, physical: vc.VkPhysi
         .multi_draw_indirect = feats.features.multiDrawIndirect != 0,
         .draw_indirect_count = v12f.drawIndirectCount != 0,
         .sampled_image_array_non_uniform_indexing = v12f.shaderSampledImageArrayNonUniformIndexing != 0,
+        .depth_clamp = feats.features.depthClamp != 0,
+        .shader_clip_distance = feats.features.shaderClipDistance != 0,
+        .dual_src_blend = feats.features.dualSrcBlend != 0,
+        .shader_float16 = v12f.shaderFloat16 != 0,
+        .storage_buffer_16bit_access = s16.storageBuffer16BitAccess != 0,
+        .uniform_and_storage_buffer_16bit_access = s16.uniformAndStorageBuffer16BitAccess != 0,
+        .storage_input_output_16 = s16.storageInputOutput16 != 0,
     };
 
     var family_count: u32 = 0;
@@ -188,6 +222,13 @@ pub fn describe(gpa: Allocator, fns: *const vk.InstanceFns, physical: vc.VkPhysi
         var with_r2: vc.VkPhysicalDeviceFeatures2 = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &r2 };
         fns.vkGetPhysicalDeviceFeatures2.?(physical, &with_r2);
         d.features.null_descriptor = r2.nullDescriptor != 0;
+    }
+    // Below Vulkan 1.2 `shaderFloat16` is the extension's, read only from a device that has it.
+    if (!v12 and hasExtension(exts[0..ext_count], shader_float16_int8)) {
+        var f16i8: vc.VkPhysicalDeviceShaderFloat16Int8Features = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES };
+        var with_f16: vc.VkPhysicalDeviceFeatures2 = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f16i8 };
+        fns.vkGetPhysicalDeviceFeatures2.?(physical, &with_f16);
+        d.features.shader_float16 = f16i8.shaderFloat16 != 0;
     }
     return d;
 }
@@ -292,7 +333,10 @@ pub fn deviceType(t: vc.VkPhysicalDeviceType) adapter_mod.DeviceType {
 /// `texture_formats_tier2` (the format table's tiers, `format.tier1Supported`); from N5 `immediates`, where push constants hold 64
 /// bytes (`maxPushConstantsSize`, which Vulkan guarantees at 128); from N6 `indirect_first_instance` (`drawIndirectFirstInstance`);
 /// from N7 `multi_draw_indirect` (`multiDrawIndirect`) and with it `multi_draw_indirect_count` (Vulkan 1.2's `drawIndirectCount`);
-/// from N8 `binding_arrays` (`shaderSampledImageArrayNonUniformIndexing` and `VK_EXT_robustness2`'s `nullDescriptor`).
+/// from N8 `binding_arrays` (`shaderSampledImageArrayNonUniformIndexing` and `VK_EXT_robustness2`'s `nullDescriptor`); from N11
+/// `depth_clip_control` (`depthClamp`), `clip_distances` (`shaderClipDistance`) and `dual_source_blending` (`dualSrcBlend`), all
+/// Vulkan 1.0 features, so on the 1.1 path too; from N12 `shader_f16` (`shaderFloat16` and the three 16-bit storage features,
+/// which lavapipe's `storageInputOutput16` lacks), on the 1.1 path too.
 /// The features the front end lacks are not reported; wgz's own features join as their slices land (native-features.md,
 /// "Slices").
 pub fn featuresFor(d: *const Description) FeatureSet {
@@ -318,6 +362,11 @@ pub fn featuresFor(d: *const Description) FeatureSet {
         if (d.features.draw_indirect_count) set.insert(.multi_draw_indirect_count);
     }
     if (d.features.sampled_image_array_non_uniform_indexing and d.features.null_descriptor) set.insert(.binding_arrays);
+    if (d.features.depth_clamp) set.insert(.depth_clip_control);
+    if (d.features.shader_clip_distance) set.insert(.clip_distances);
+    if (d.features.dual_src_blend) set.insert(.dual_source_blending);
+    const f = d.features;
+    if (f.shader_float16 and f.storage_buffer_16bit_access and f.uniform_and_storage_buffer_16bit_access and f.storage_input_output_16) set.insert(.shader_f16);
     return set;
 }
 
@@ -636,6 +685,17 @@ test "float32-filterable, float32-blendable and bgra8unorm-storage follow the fo
     try testing.expect(set.contains(.float32_filterable) and !set.contains(.float32_blendable));
     d.format_props.set(vc.VK_FORMAT_B8G8R8A8_UNORM, usable | vc.VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT);
     try testing.expect(!featuresFor(&d).contains(.bgra8_unorm_storage));
+}
+
+test "shader-f16 is reported where shaderFloat16 and the three 16-bit storage features all are" {
+    var d = testDesc("a", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
+    try testing.expect(featuresFor(&d).contains(.shader_f16));
+    // Each one short: lavapipe has no storageInputOutput16, for one.
+    inline for (.{ "shader_float16", "storage_buffer_16bit_access", "uniform_and_storage_buffer_16bit_access", "storage_input_output_16" }) |name| {
+        var short = d;
+        @field(short.features, name) = false;
+        try testing.expect(!featuresFor(&short).contains(.shader_f16));
+    }
 }
 
 test "the texture format tiers follow the format table and shaderStorageImageExtendedFormats, and imply what they need" {

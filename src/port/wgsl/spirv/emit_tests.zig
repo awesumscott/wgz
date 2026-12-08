@@ -1391,3 +1391,176 @@ test "the synchronization built-ins are workgroup-scope control barriers over th
     try std.testing.expectEqual(@as(usize, 1), between);
     try std.testing.expectEqual(@as(usize, 0), after);
 }
+
+/// The `OpTypeFloat 16` of `e`, of which there is one.
+fn halfType(e: Emitted) !u32 {
+    try std.testing.expectEqual(@as(usize, 1), countWith(e.insts, .TypeFloat, 1, 16));
+    return reader.findWith(e.insts, .TypeFloat, 1, 16).?.operands[0];
+}
+
+test "f16 is OpTypeFloat 16 with Float16, and its constants are one word holding the 16 bits" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const e = try emitText(arena.allocator(),
+        \\enable f16;
+        \\var<private> x: f16 = 1.5h;
+        \\var<private> v: vec2h = vec2h(-2h, 65504h);
+        \\var<workgroup> w: array<vec3h, 4>;
+        \\@compute @workgroup_size(1) fn main() { var l = x; v = v * l; w[0] = vec3h(v, l); }
+    );
+    const half = try halfType(e);
+    try std.testing.expect(e.capability(.Float16));
+    // Memory a shader alone sees needs no 16-bit access capability.
+    try std.testing.expect(!e.capability(.StorageBuffer16BitAccess));
+    try std.testing.expect(!e.capability(.UniformAndStorageBuffer16BitAccess));
+    try std.testing.expect(!e.capability(.StorageInputOutput16));
+    var bits: std.ArrayList(u32) = .empty;
+    for (e.insts) |i| {
+        if (i.op != .Constant or i.operands[0] != half) continue;
+        try std.testing.expectEqual(@as(usize, 3), i.operands.len);
+        try bits.append(arena.allocator(), i.operands[2]);
+    }
+    for ([_]f16{ 1.5, -2, 65504 }) |want| try std.testing.expect(std.mem.indexOfScalar(u32, bits.items, @as(u16, @bitCast(want))) != null);
+}
+
+test "a module without f16 declares no Float16" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const e = try emitText(arena.allocator(), "@compute @workgroup_size(1) fn main() { var x = 1.5; }");
+    try std.testing.expect(!e.capability(.Float16));
+    try std.testing.expectEqual(@as(usize, 0), countWith(e.insts, .TypeFloat, 1, 16));
+}
+
+test "f16 in a storage buffer, a uniform buffer and at a location needs its 16-bit access capability" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const storage = try emitText(a,
+        \\enable f16;
+        \\@group(0) @binding(0) var<storage, read_write> s: array<f16>;
+        \\@compute @workgroup_size(1) fn main() { s[0] = s[1]; }
+    );
+    try std.testing.expect(storage.capability(.Float16) and storage.capability(.StorageBuffer16BitAccess));
+    try std.testing.expect(!storage.capability(.UniformAndStorageBuffer16BitAccess) and !storage.capability(.StorageInputOutput16));
+    const uniform = try emitText(a,
+        \\enable f16;
+        \\struct U { a: f32, b: vec3h }
+        \\@group(0) @binding(0) var<uniform> u: U;
+        \\@group(0) @binding(1) var<storage, read_write> o: f32;
+        \\@compute @workgroup_size(1) fn main() { o = f32(u.b.y) + u.a; }
+    );
+    try std.testing.expect(uniform.capability(.UniformAndStorageBuffer16BitAccess));
+    try std.testing.expect(!uniform.capability(.StorageBuffer16BitAccess) and !uniform.capability(.StorageInputOutput16));
+    const io = try emitText(a,
+        \\enable f16;
+        \\struct V { @builtin(position) p: vec4f, @location(0) c: vec2h }
+        \\@vertex fn vs(@location(0) c: vec2h) -> V { return V(vec4f(), c); }
+        \\@fragment fn fs(@location(0) c: vec2h) -> @location(0) vec4h { return vec4h(c, 0, 1); }
+    );
+    try std.testing.expect(io.capability(.StorageInputOutput16));
+    try std.testing.expect(!io.capability(.StorageBuffer16BitAccess) and !io.capability(.UniformAndStorageBuffer16BitAccess));
+}
+
+test "f16 layouts: two-byte offsets and strides, matrix columns as far apart as their vectors' alignment" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const e = try emitText(arena.allocator(),
+        \\enable f16;
+        \\struct S { a: f16, b: f16, c: vec3h, d: mat2x2h, e: mat3x3h, f: mat4x2h, g: array<f16, 3> }
+        \\@group(0) @binding(0) var<storage, read_write> s: S;
+        \\@group(0) @binding(1) var<storage, read_write> t: array<vec3h>;
+        \\@compute @workgroup_size(1) fn main() { s.a = s.b; t[0] = s.c; }
+    );
+    const block = for (e.insts) |i| {
+        if (i.op == .TypeStruct and e.decorated(i.operands[0], .Block, null) and i.operands.len == 8) break i.operands[0];
+    } else return error.TestUnexpectedResult;
+    for ([_]u32{ 0, 2, 8, 16, 24, 48, 64 }, 0..) |offset, k| try std.testing.expect(e.memberDecorated(block, @intCast(k), .Offset, offset));
+    try std.testing.expect(e.memberDecorated(block, 3, .MatrixStride, 4));
+    try std.testing.expect(e.memberDecorated(block, 4, .MatrixStride, 8));
+    try std.testing.expect(e.memberDecorated(block, 5, .MatrixStride, 4));
+    var strides: [2]bool = .{ false, false };
+    for (e.insts) |i| {
+        if (i.op != .Decorate or i.operands[1] != @backingInt(spec.Decoration.ArrayStride)) continue;
+        if (i.operands[2] == 2) strides[0] = true;
+        if (i.operands[2] == 8) strides[1] = true;
+    }
+    try std.testing.expect(strides[0] and strides[1]);
+}
+
+test "for Vulkan 1.1, an f16 matrix in a uniform buffer is its columns at their own stride" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const text =
+        \\enable f16;
+        \\struct U { m: mat3x3h, n: mat4x4f, k: mat2x4h }
+        \\@group(0) @binding(0) var<uniform> u: U;
+        \\@group(0) @binding(1) var<storage, read_write> o: vec4h;
+        \\@compute @workgroup_size(1) fn main(@builtin(local_invocation_index) i: u32) { let w = u; o = vec4h(w.m[1] + u.m[i], u.k[1].x); }
+    ;
+    const e = try emitWith(arena.allocator(), text, v11);
+    const block = for (e.insts) |i| {
+        if (i.op == .TypeStruct and e.decorated(i.operands[0], .Block, null)) break i;
+    } else return error.TestUnexpectedResult;
+    // m's three columns 8 apart, n, k's two columns 8 apart.
+    try std.testing.expectEqual(@as(usize, 7), block.operands.len);
+    for ([_]u32{ 0, 8, 16, 32, 96, 104 }, 0..) |offset, k| try std.testing.expect(e.memberDecorated(block.operands[0], @intCast(k), .Offset, offset));
+    try std.testing.expect(e.memberDecorated(block.operands[0], 3, .MatrixStride, 16));
+    // The dynamic column of the three-row matrix is chosen among its columns by a three-component condition.
+    try std.testing.expect(e.has(.Select));
+    // Without the option the matrices are members, with their strides.
+    const standard = try emitWith(arena.allocator(), text, .{});
+    const std_block = for (standard.insts) |i| {
+        if (i.op == .TypeStruct and standard.decorated(i.operands[0], .Block, null)) break i;
+    } else return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 4), std_block.operands.len);
+    try std.testing.expect(standard.memberDecorated(std_block.operands[0], 0, .MatrixStride, 8));
+    try std.testing.expect(standard.memberDecorated(std_block.operands[0], 2, .MatrixStride, 8));
+}
+
+test "f16 conversions: OpFConvert between floats, integers by their conversion, bools by 16-bit constants" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rows = [_]struct { from: []const u8, to: []const u8, op: spec.Op }{
+        .{ .from = "f32", .to = "f16", .op = .FConvert },
+        .{ .from = "vec3h", .to = "vec3f", .op = .FConvert },
+        .{ .from = "i32", .to = "f16", .op = .ConvertSToF },
+        .{ .from = "vec2<u32>", .to = "vec2h", .op = .ConvertUToF },
+        .{ .from = "f16", .to = "i32", .op = .ConvertFToS },
+        .{ .from = "f16", .to = "bool", .op = .FUnordNotEqual },
+        .{ .from = "vec2<bool>", .to = "vec2h", .op = .Select },
+    };
+    for (rows) |r| {
+        const text = try std.fmt.allocPrint(a, "enable f16;\nfn f(x: {s}) -> {s} {{ return {s}(x); }}", .{ r.from, r.to, r.to });
+        const e = try emitFns(a, text);
+        if (!e.has(r.op)) {
+            std.debug.print("{s}: no {s}\n", .{ text, @tagName(r.op) });
+            return error.TestUnexpectedResult;
+        }
+    }
+    // The constants a bool converts by and an f16 is compared with are f16s.
+    for ([_][]const u8{ "fn f(x: bool) -> f16 { return f16(x); }", "fn f(x: f16) -> bool { return bool(x); }" }) |body| {
+        const e = try emitFns(a, try std.mem.concat(a, u8, &.{ "enable f16;\n", body }));
+        const half = try halfType(e);
+        for (e.insts) |i| {
+            if (i.op == .Constant and i.operands[2] != 0) try std.testing.expectEqual(half, i.operands[0]);
+        }
+        try std.testing.expect(countWith(e.insts, .Constant, 0, half) > 0);
+    }
+}
+
+test "the float built-in functions of f16 are the GLSL.std.450 instructions of f32, on the 16-bit type" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const e = try emitFns(arena.allocator(),
+        \\enable f16;
+        \\fn f(x: vec3h, y: f16) -> vec3h { return normalize(x) * length(x) + vec3h(sqrt(y), clamp(y, 0h, 1h), dot(x, x)); }
+    );
+    const half = try halfType(e);
+    const v3 = reader.findWith(e.insts, .TypeVector, 1, half).?.operands[0];
+    for ([_]spec.Glsl{ .Normalize, .Length, .Sqrt, .FMax, .FMin }) |g| try std.testing.expect(hasGlsl(e, g));
+    for (e.insts) |i| {
+        if (i.op == .ExtInst) try std.testing.expect(i.operands[0] == half or i.operands[0] == v3);
+    }
+    try std.testing.expect(e.has(.Dot));
+}

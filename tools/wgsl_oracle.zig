@@ -5,7 +5,7 @@
 //!        Without files it takes every `<dir>/<phase>/*.wgsl` (the build's copy of `src/port/wgsl/cases`) and `<dir>/corpus/*.wgsl`.
 //!        A file with a case header (`// expect: ...`, see `src/port/wgsl/case.zig`) is checked: each oracle must give the
 //!        verdict the header implies (`// naga:` and `// tint:` lines override), and a Tint rejection must be at the position
-//!        and with the first message line `expect: reject` states. A corpus file without a header must be accepted by both;
+//!        and with the first message line `expect: reject` states, unless a `// tint:` line says Tint rejects for its own reason. A corpus file without a header must be accepted by both;
 //!        one with a header (a measured `naga:` or `tint:` disagreement) is checked like a case.
 //!        A file given on the command line without a header is only reported: naga, Tint and the front end side by side.
 //!        Tint printing nothing means `wgsl_tint.cjs` skipped (no Playwright or Chromium): said loudly, only naga is checked.
@@ -43,7 +43,8 @@ fn word(accept: bool) []const u8 {
     return if (accept) "accept" else "reject";
 }
 
-/// The failures of one case: each oracle's verdict against what the header implies, and Tint's position and first line against `expect: reject`.
+/// The failures of one case: each oracle's verdict against what the header implies, and Tint's position and first line against
+/// `expect: reject` when no `tint:` line overrides it.
 /// An oracle that gave no answer (`null`) is not checked. Messages are allocated from `arena`.
 fn judge(arena: std.mem.Allocator, h: case.Header, naga: ?Answer, tint: ?Answer) ![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
@@ -53,7 +54,7 @@ fn judge(arena: std.mem.Allocator, h: case.Header, naga: ?Answer, tint: ?Answer)
     if (tint) |t| {
         if (t.accept != h.oracleAccepts(.tint)) {
             try out.append(arena, try std.fmt.allocPrint(arena, "Tint {s}s, expected {s}", .{ word(t.accept), word(h.oracleAccepts(.tint)) }));
-        } else if (!t.accept and h.expect == .reject) {
+        } else if (!t.accept and h.expect == .reject and h.tint == null) {
             const want = h.expect.reject;
             const got_message = t.message orelse "";
             if (t.line != want.line or t.col != want.col or !std.mem.eql(u8, got_message, want.message)) {
@@ -319,6 +320,9 @@ test "overrides name the oracle that differs, and an overridden reject is not co
     try expectJudge(h, .{ .file = "", .accept = false }, .{ .file = "", .accept = true }, &.{});
     try expectJudge(h, .{ .file = "", .accept = true }, .{ .file = "", .accept = false }, &.{ "naga accepts, expected reject", "Tint rejects, expected accept" });
     try expectJudge("// expect: accept\n// tint: reject\n", null, .{ .file = "", .accept = false, .line = 9, .col = 9, .message = "x" }, &.{});
+    // A `tint: reject` beside an expected reject says Tint rejects for a reason of its own (its device lacks the extension), so
+    // its position is not compared.
+    try expectJudge("// expect: reject 5:1 m\n// tint: reject\n", null, .{ .file = "", .accept = false, .line = 3, .col = 8, .message = "x" }, &.{});
 }
 
 test "parseAnswers reads JSON lines and ignores unknown fields" {

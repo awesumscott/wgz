@@ -265,6 +265,7 @@ fn zeroOf(arena: Allocator, pool: *const types.Pool, ty: TypeId) Allocator.Error
         .i32 => return .{ .i32 = 0 },
         .u32 => return .{ .u32 = 0 },
         .f32 => return .{ .f32 = 0 },
+        .f16 => return .{ .f16 = 0 },
         .vec => |v| return splat(arena, try zeroOf(arena, pool, v.elem), v.n),
         .mat => |mt| return splat(arena, try splat(arena, try zeroOf(arena, pool, mt.elem), mt.rows), mt.cols),
         // A struct: a workgroup variable's type is constructible, so it is no abstract, texture, sampler, pointer or reference type.

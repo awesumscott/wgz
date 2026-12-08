@@ -170,7 +170,7 @@ const Checker = struct {
     }
 
     fn isFloat(c: *const Checker, t: llvm.TypeId) bool {
-        return c.ty(t) == .float;
+        return c.ty(t) == .float or c.ty(t) == .half;
     }
 
     fn isInt(c: *const Checker, t: llvm.TypeId) bool {
@@ -226,6 +226,8 @@ const Checker = struct {
                     .sitofp, .uitofp => c.isInt(from) and c.isFloat(t),
                     .fptosi, .fptoui => c.isFloat(from) and c.isInt(t),
                     .zext => c.isInt(from) and c.isInt(t) and c.ty(from).int < c.ty(t).int,
+                    .fptrunc => c.ty(from) == .float and c.ty(t) == .half,
+                    .fpext => c.ty(from) == .half and c.ty(t) == .float,
                 };
                 if (!ok) return c.fail("bb{d}: {s} between the wrong types", .{ b, @tagName(x.code) });
             },

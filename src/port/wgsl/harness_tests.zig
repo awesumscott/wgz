@@ -209,7 +209,8 @@ fn exerciseInterface(tree: ast.Ast, checked: check.Checked) !void {
                 try std.testing.expect(io.type != types.TypeId.invalid);
                 if (io.kind != .location) continue;
                 for (ios[0..i]) |other| {
-                    if (other.kind == .location) try std.testing.expect(other.kind.location.n != io.kind.location.n);
+                    // The two `@blend_src` outputs share location 0.
+                    if (other.kind == .location) try std.testing.expect(other.kind.location.n != io.kind.location.n or other.kind.location.blend_src != io.kind.location.blend_src);
                 }
             }
         }

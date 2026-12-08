@@ -71,12 +71,16 @@ pub fn scanLiterals(gpa: Allocator, tree: ast.Ast) Allocator.Error!Literals {
         const token = tree.mainToken(node);
         const lit = if (tag == .int_literal) consteval.parseInt(tree.tokenText(token)) else consteval.parseFloat(tree.tokenText(token));
         const message: []const u8 = switch (lit) {
-            .ok => |v| {
+            .ok => |v| if (v == .f16 and !f16_enabled)
+                "'f16' type used without 'f16' extension enabled"
+            else if (v == .f16 and std.ascii.startsWithIgnoreCase(tree.tokenText(token), "0x"))
+                // naga refuses every hexadecimal float literal with the `h` suffix ("not representable by target type").
+                try diag.unsupportedMessage(gpa, "hexadecimal f16 literal")
+            else {
                 try result.values.put(gpa, node, v);
                 continue;
             },
             .overflow => |name| try std.fmt.allocPrint(gpa, "value cannot be represented as '{s}'", .{name}),
-            .f16 => if (f16_enabled) try diag.unsupportedMessage(gpa, "f16 literal") else "'f16' type used without 'f16' extension enabled",
         };
         const span = tree.tokens[token].span();
         if (result.diagnostic == null or span.start < result.diagnostic.?.span.start) result.diagnostic = .{ .span = span, .message = message };
@@ -113,7 +117,7 @@ const Class = union(enum) {
     vec_template: u8,
     vec_alias: struct { n: u8, elem: TypeId },
     mat_template: struct { cols: u8, rows: u8 },
-    mat_alias: struct { cols: u8, rows: u8 },
+    mat_alias: struct { cols: u8, rows: u8, elem: TypeId },
     array,
     binding_array,
     sampler,
@@ -127,6 +131,7 @@ fn classify(name: []const u8) Class {
     if (eq(u8, name, "i32")) return .{ .scalar = .i32 };
     if (eq(u8, name, "u32")) return .{ .scalar = .u32 };
     if (eq(u8, name, "f32")) return .{ .scalar = .f32 };
+    if (eq(u8, name, "f16")) return .{ .scalar = .f16 };
     if (eq(u8, name, "array")) return .array;
     if (eq(u8, name, "binding_array")) return .binding_array;
     if (eq(u8, name, "sampler")) return .sampler;
@@ -137,6 +142,7 @@ fn classify(name: []const u8) Class {
         if (name.len == 4) return .{ .vec_template = n };
         return .{ .vec_alias = .{ .n = n, .elem = switch (name[4]) {
             'f' => .f32,
+            'h' => .f16,
             'i' => .i32,
             else => .u32,
         } } };
@@ -144,7 +150,7 @@ fn classify(name: []const u8) Class {
     const cols = name[3] - '0';
     const rows = name[5] - '0';
     if (name.len == 6) return .{ .mat_template = .{ .cols = cols, .rows = rows } };
-    return .{ .mat_alias = .{ .cols = cols, .rows = rows } };
+    return .{ .mat_alias = .{ .cols = cols, .rows = rows, .elem = if (name[6] == 'h') .f16 else .f32 } };
 }
 
 const Stage = interface.Stage;
@@ -347,7 +353,7 @@ pub const Checker = struct {
             },
             .mat_alias => |m| {
                 if (args.len != 0) return c.failAt(node, "type '{s}' does not take template arguments", .{name});
-                return .{ .form = .{ .mat = .{ .cols = m.cols, .rows = m.rows, .elem = .f32 } }, .base_name = name };
+                return .{ .form = .{ .mat = .{ .cols = m.cols, .rows = m.rows, .elem = m.elem } }, .base_name = name };
             },
             .vec_template => |n| {
                 if (args.len == 0) return .{ .form = .{ .vec = .{ .n = n, .elem = null } }, .base_name = name };
@@ -360,7 +366,7 @@ pub const Checker = struct {
                 if (args.len == 0) return .{ .form = .{ .mat = .{ .cols = m.cols, .rows = m.rows, .elem = null } }, .base_name = name };
                 if (args.len > 1) return c.failAt(node, "'{s}' requires 1 template arguments", .{name});
                 const elem = try c.typeExpr(args[0]);
-                if (elem != .f32) return c.failAt(node, "matrix element type must be 'f32' or 'f16'", .{});
+                if (elem != .f32 and elem != .f16) return c.failAt(node, "matrix element type must be 'f32' or 'f16'", .{});
                 return .{ .form = .{ .mat = .{ .cols = m.cols, .rows = m.rows, .elem = elem } }, .base_name = name };
             },
             .array => {
@@ -464,6 +470,7 @@ pub const Checker = struct {
                     .abstract_float => .abstract_float,
                     .i32 => .i32,
                     .u32 => .u32,
+                    .f16 => .f16,
                     else => .f32,
                 }, .value = v };
             },
@@ -1719,7 +1726,7 @@ test "a chain of member accesses deeper than the limit is an error" {
     try std.testing.expectEqualStrings("reached the maximum expression nesting depth of 512", checked.diagnostic.?.message);
 }
 
-test "f16 literals need enable f16, are unsupported with it, and the first literal error in the source wins" {
+test "f16 literals need enable f16, are f16 values with it, and the first literal error in the source wins" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const gpa = arena.allocator();
@@ -1727,7 +1734,15 @@ test "f16 literals need enable f16, are unsupported with it, and the first liter
     const lits = try scanLiterals(gpa, parsed.ast);
     try std.testing.expectEqualStrings("'f16' type used without 'f16' extension enabled", lits.diagnostic.?.message);
     const enabled = try parser.parse(gpa, "enable f16;\nconst a = 1.5h;");
-    try std.testing.expectEqualStrings("'f16 literal' is not supported by the wgz WGSL front end", (try scanLiterals(gpa, enabled.ast)).diagnostic.?.message);
+    const enabled_lits = try scanLiterals(gpa, enabled.ast);
+    try std.testing.expect(enabled_lits.diagnostic == null);
+    var it = enabled_lits.values.valueIterator();
+    try std.testing.expect(it.next().?.eql(.{ .f16 = 1.5 }));
+    // naga refuses hexadecimal f16 literals, so the front end does too.
+    const hex = try parser.parse(gpa, "enable f16;\nconst a = 0x1p-2h;");
+    try std.testing.expectEqualStrings("'hexadecimal f16 literal' is not supported by the wgz WGSL front end", (try scanLiterals(gpa, hex.ast)).diagnostic.?.message);
+    const big = try parser.parse(gpa, "enable f16;\nconst a = 65536.0h;");
+    try std.testing.expectEqualStrings("value cannot be represented as 'f16'", (try scanLiterals(gpa, big.ast)).diagnostic.?.message);
     const both = try parser.parse(gpa, "const a = 3000000000i; const b = 1e50f; const c = 1.5h;");
     const first = try scanLiterals(gpa, both.ast);
     try std.testing.expectEqual(@as(u32, 10), first.diagnostic.?.span.start);

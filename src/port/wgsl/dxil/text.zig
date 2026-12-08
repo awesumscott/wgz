@@ -9,7 +9,7 @@ const Value = llvm.Value;
 
 fn typeName(w: *Writer, m: *const llvm.Module, t: llvm.TypeId) Writer.Error!void {
     switch (m.types.items[t]) {
-        .void, .metadata, .float => try w.writeAll(@tagName(m.types.items[t])),
+        .void, .metadata, .float, .half => try w.writeAll(@tagName(m.types.items[t])),
         .int => |bits| try w.print("i{d}", .{bits}),
         .pointer => |p| {
             try typeName(w, m, p.pointee);
@@ -60,7 +60,10 @@ const Fn = struct {
                 const shift: u6 = @intCast(64 - @as(u32, width));
                 try w.print("{d}", .{@as(i64, @bitCast(bits << shift)) >> shift});
             },
-            .float => |bits| try w.print("{d}", .{@as(f32, @bitCast(bits))}),
+            .float => |bits| if (f.m.types.items[c.type] == .half)
+                try w.print("{d}", .{@as(f16, @bitCast(@as(u16, @intCast(bits))))})
+            else
+                try w.print("{d}", .{@as(f32, @bitCast(bits))}),
             .undef => try w.writeAll("undef"),
             .aggregate => |elems| {
                 try w.writeAll("[");
@@ -94,7 +97,7 @@ const Fn = struct {
         if (!f.m.isVoid(in.type)) try w.print("%{d} = ", .{f.numbers[i]});
         switch (in.op) {
             .binop => |x| {
-                const float = f.m.types.items[in.type] == .float;
+                const float = f.m.types.items[in.type] == .float or f.m.types.items[in.type] == .half;
                 const name = switch (x.code) {
                     .add => if (float) "fadd" else "add",
                     .sub => if (float) "fsub" else "sub",
@@ -143,21 +146,21 @@ const Fn = struct {
             .alloca => |x| {
                 try w.writeAll("alloca ");
                 try typeName(w, f.m, x.elem);
-                try w.writeAll(", align 4");
+                try w.print(", align {d}", .{llvm.alignOf(f.m, x.elem)});
             },
             .load => |p| {
                 try w.writeAll("load ");
                 try typeName(w, f.m, in.type);
                 try w.writeAll(", ");
                 try f.typed(w, p);
-                try w.writeAll(", align 4");
+                try w.print(", align {d}", .{llvm.alignOf(f.m, in.type)});
             },
             .store => |x| {
                 try w.writeAll("store ");
                 try f.typed(w, x.value);
                 try w.writeAll(", ");
                 try f.typed(w, x.ptr);
-                try w.writeAll(", align 4");
+                try w.print(", align {d}", .{llvm.alignOf(f.m, f.m.typeOf(f.body, x.value))});
             },
             .gep => |x| {
                 try w.writeAll("getelementptr ");
