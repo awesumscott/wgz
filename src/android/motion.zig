@@ -7,7 +7,10 @@
 //! Pure: no NDK call, so it is tested on every host.
 //!
 //! - Each pointer id is a wgz pointer id, except the mouse's, which is `input.legacy_mouse_id` as on X11.
-//! - The tool type gives `kind`: a finger (and a palm, and an unknown tool) is `touch`, a stylus or eraser `pen`, a mouse `mouse`.
+//! - The tool type gives `kind`: a finger or a palm is `touch`, a stylus or eraser `pen`, a mouse `mouse`, any other tool
+//!   `unknown`.
+//! - A pointer the system cancels ends in `cancel` and `leave`: every one on `CANCEL`, the one a `POINTER_UP` or `UP` names when
+//!   it carries `flag_canceled` (Android 13 and later, a palm the system rejected).
 //! - Batched history samples become `move`s, oldest first, before the event's own.
 //! - `AXIS_VSCROLL` and `AXIS_HSCROLL` are wheel notches (Android's signs are Win32's); a fraction makes the unit `smooth`.
 //! - A pen's pressure passes through, clamped to 0..1; a finger in contact is 1 and a mouse with a button down is 1, the
@@ -40,6 +43,10 @@ pub const Action = enum(u8) {
     button_release = 12,
     _,
 };
+
+/// `AMOTION_EVENT_FLAG_CANCELED`: the `pointer_up` or `up` ends a pointer the system cancelled (API 33 and later), such as a
+/// palm it rejected, rather than one lifted.
+pub const flag_canceled: u32 = 0x20;
 
 /// `AMOTION_EVENT_TOOL_TYPE_*`.
 pub const Tool = enum(u8) {
@@ -93,6 +100,8 @@ pub const Motion = struct {
     action: u32,
     /// `AMotionEvent_getButtonState`.
     buttons: u32 = 0,
+    /// `AMotionEvent_getFlags`: `flag_canceled` is the one read.
+    flags: u32 = 0,
     /// `AMotionEvent_getEventTime`, nanoseconds of `CLOCK_MONOTONIC`.
     time_ns: i64,
     pointer_count: u8,
@@ -119,16 +128,17 @@ pub const Motion = struct {
 
     /// The record's byte form (`encode`) is at most this long.
     pub const max_bytes = header_bytes + max_pointers * pointer_bytes + max_history * (8 + max_pointers * 12);
-    const header_bytes = 4 + 4 + 8 + 1 + 1;
+    const header_bytes = 4 + 4 + 4 + 8 + 1 + 1;
     const pointer_bytes = 4 + 1 + 5 * 4;
 
     /// Writes the record as little-endian bytes into `buf` (`max_bytes` is always enough) and answers them: the action, buttons,
-    /// time, pointer and history counts, each pointer (id, tool, x, y, pressure, vscroll, hscroll), then each history sample (its
+    /// flags, time, pointer and history counts, each pointer (id, tool, x, y, pressure, vscroll, hscroll), then each history sample (its
     /// time, then x, y and pressure per pointer). This is the form `HostWindow` logs when recording and tests replay.
     pub fn encode(m: *const Motion, buf: []u8) []const u8 {
         var w: Writer = .{ .buf = buf };
         w.int(u32, m.action);
         w.int(u32, m.buttons);
+        w.int(u32, m.flags);
         w.int(i64, m.time_ns);
         w.int(u8, m.pointer_count);
         w.int(u8, m.history_count);
@@ -150,6 +160,7 @@ pub const Motion = struct {
         var m: Motion = .{
             .action = r.int(u32) orelse return null,
             .buttons = r.int(u32) orelse return null,
+            .flags = r.int(u32) orelse return null,
             .time_ns = r.int(i64) orelse return null,
             .pointer_count = r.int(u8) orelse return null,
             .history_count = r.int(u8) orelse return null,
@@ -241,6 +252,7 @@ pub const Translator = struct {
             },
             .up, .pointer_up => {
                 const p = m.pointers[index];
+                if (m.flags & flag_canceled != 0) return self.cancelOne(p, time, sink);
                 if (p.tool == .mouse) {
                     self.mouseButtons(p, buttonsOf(m.buttons), time, sink);
                     self.hold(p, time);
@@ -254,15 +266,7 @@ pub const Translator = struct {
                 push(sink, ev);
                 if (p.tool.kind() == .pen) self.hold(p, time) else self.depart(p, p.at, time, sink);
             },
-            .cancel => for (m.slice()) |p| {
-                var ev = contactEvent(p, p.at, .cancel, time, 0);
-                ev.buttons = .{};
-                ev.in_contact = false;
-                ev.pressure = 0;
-                push(sink, ev);
-                if (p.tool == .mouse) self.mouse_buttons = .{};
-                self.depart(p, p.at, time, sink);
-            },
+            .cancel => for (m.slice()) |p| self.cancelOne(p, time, sink),
             .hover_enter => for (m.slice()) |p| self.arrive(p, time, sink),
             .hover_move => {
                 for (0..m.history_count) |h| for (m.slice(), 0..) |p, i| {
@@ -285,6 +289,17 @@ pub const Translator = struct {
             },
             else => {},
         }
+    }
+
+    /// The system cancelled `p` (`cancel`, or a `pointer_up` or `up` with `flag_canceled`): `cancel`, then `leave`.
+    fn cancelOne(self: *Translator, p: Pointer, time: u32, sink: anytype) void {
+        var ev = contactEvent(p, p.at, .cancel, time, 0);
+        ev.buttons = .{};
+        ev.in_contact = false;
+        ev.pressure = 0;
+        push(sink, ev);
+        if (p.tool == .mouse) self.mouse_buttons = .{};
+        self.depart(p, p.at, time, sink);
     }
 
     /// Ends a batch: delivers every `leave` still held.
@@ -540,6 +555,24 @@ test "cancel ends every pointer: cancel then leave" {
     try T.expect(!r.slice()[0].in_contact);
 }
 
+test "a pointer the system cancels (FLAG_CANCELED on its pointer_up or up, a rejected palm) ends in cancel, not up" {
+    var t: Translator = .{};
+    var r: Recorder = .{};
+    t.translate(&motion(.down, 0, 0, &.{finger(0, 1, 1)}), &r);
+    t.translate(&motion(.pointer_down, 1, 0, &.{ finger(0, 1, 1), finger(1, 2, 2) }), &r);
+    r.len = 0;
+    var palm = motion(.pointer_up, 1, 5, &.{ finger(0, 1, 1), finger(1, 2, 2) });
+    palm.flags = flag_canceled;
+    t.translate(&palm, &r);
+    var last = motion(.up, 0, 6, &.{finger(0, 1, 1)});
+    last.flags = flag_canceled;
+    t.translate(&last, &r);
+    t.flush(&r);
+    try r.expectScript("cancel1 leave1 cancel0 leave0");
+    for (r.slice()) |e| try T.expect(!e.in_contact and !e.buttons.any() and e.button == .none);
+    try T.expectEqual(@as(f32, 2), r.slice()[0].x);
+}
+
 fn pen(x: f32, pressure: f32) Pointer {
     return .{ .id = 0, .tool = .stylus, .at = .{ .x = x, .y = 0, .pressure = pressure } };
 }
@@ -693,6 +726,7 @@ test "an outside event and an event without pointers deliver nothing" {
 test "a record's bytes decode to the same record, and anything else is refused" {
     var m = motion(.move, 0, 123_456, &.{ finger(0, 1.5, 2.5), .{ .id = 3, .tool = .stylus, .at = .{ .x = 4, .y = 5, .pressure = 0.5 }, .vscroll = 1, .hscroll = -1 } });
     m.buttons = 32;
+    m.flags = flag_canceled;
     m.history_count = 1;
     m.history_time_ns[0] = 99_000_000;
     m.history[0][0] = .{ .x = 1, .y = 2, .pressure = 1 };
@@ -702,6 +736,7 @@ test "a record's bytes decode to the same record, and anything else is refused" 
     const back = Motion.decode(bytes).?;
     try T.expectEqual(m.action, back.action);
     try T.expectEqual(m.buttons, back.buttons);
+    try T.expectEqual(m.flags, back.flags);
     try T.expectEqual(m.time_ns, back.time_ns);
     try T.expectEqualSlices(Pointer, m.slice(), back.slice());
     try T.expectEqual(m.history_time_ns[0], back.history_time_ns[0]);
@@ -711,7 +746,7 @@ test "a record's bytes decode to the same record, and anything else is refused" 
     @memcpy(longer[0..bytes.len], bytes);
     try T.expect(Motion.decode(longer[0 .. bytes.len + 1]) == null);
     var too_many = buf;
-    too_many[16] = max_pointers + 1;
+    too_many[20] = max_pointers + 1;
     try T.expect(Motion.decode(too_many[0..bytes.len]) == null);
     try T.expect(Motion.decode("") == null);
 }

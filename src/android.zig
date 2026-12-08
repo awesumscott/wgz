@@ -82,6 +82,7 @@ extern "android" fn AChoreographer_getInstance() ?*anyopaque;
 extern "android" fn AInputEvent_getType(event: *const anyopaque) i32;
 extern "android" fn AMotionEvent_getAction(event: *const anyopaque) i32;
 extern "android" fn AMotionEvent_getButtonState(event: *const anyopaque) i32;
+extern "android" fn AMotionEvent_getFlags(event: *const anyopaque) i32;
 extern "android" fn AMotionEvent_getEventTime(event: *const anyopaque) i64;
 extern "android" fn AMotionEvent_getPointerCount(event: *const anyopaque) usize;
 extern "android" fn AMotionEvent_getPointerId(event: *const anyopaque, index: usize) i32;
@@ -312,6 +313,7 @@ fn readMotion(e: *const anyopaque) motion.Motion {
     var m: motion.Motion = .{
         .action = @bitCast(AMotionEvent_getAction(e)),
         .buttons = @bitCast(AMotionEvent_getButtonState(e)),
+        .flags = @bitCast(AMotionEvent_getFlags(e)),
         .time_ns = AMotionEvent_getEventTime(e),
         .pointer_count = @intCast(n),
     };
