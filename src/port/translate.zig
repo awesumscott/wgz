@@ -214,7 +214,9 @@ const PassUse = struct {
     /// (`job`), else in the caller's buffer.
     fn indirectDraw(self: *PassUse, st: *const RenderState, indexed: bool, i: encoder.Indirect, job: ?indirect.Job) void {
         self.draw(st, indexed);
-        self.note(if (job != null) self.dev.prepass.buffer() else i.buffer, .indirect);
+        if (job != null) return self.note(self.dev.prepass.buffer(), .indirect);
+        self.note(i.buffer, .indirect);
+        if (i.count) |cnt| self.note(cnt.buffer, .indirect);
     }
 
     /// Notes what one draw binds: the buffers and textures of its groups (as the stages of their layout entries use them), its
@@ -570,8 +572,23 @@ fn bindGroups(dev: *Device, cmd: hal.Commands, compute: bool, layout: *const lay
 fn drawIndirect(dev: *Device, cmd: hal.Commands, st: *RenderState, comptime indexed: bool, i: encoder.Indirect, job: ?indirect.Job) void {
     bindDraw(dev, cmd, st, indexed);
     if (job) |j| {
-        dev.hal.drawIndirect(cmd, &dev.prepass.buffer().hal.?, j.outOffset(), indexed, j.params.constants != 0);
-    } else dev.hal.drawIndirect(cmd, &i.buffer.hal.?, i.offset, indexed, false);
+        const scratch = &dev.prepass.buffer().hal.?;
+        dev.hal.drawIndirect(cmd, .{
+            .buffer = scratch,
+            .offset = j.outOffset(),
+            .indexed = indexed,
+            .constants = j.params.constants != 0,
+            .max = i.max,
+            .count = if (i.count != null) .{ .buffer = scratch, .offset = j.countOffset() } else null,
+        });
+    } else dev.hal.drawIndirect(cmd, .{
+        .buffer = &i.buffer.hal.?,
+        .offset = i.offset,
+        .indexed = indexed,
+        .constants = false,
+        .max = i.max,
+        .count = if (i.count) |cnt| .{ .buffer = &cnt.buffer.hal.?, .offset = cnt.offset } else null,
+    });
 }
 
 /// Records one draw: the pipeline, groups, vertex buffers and index buffer that changed since the last draw, then the draw.

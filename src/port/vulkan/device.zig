@@ -61,7 +61,7 @@ pub const OpenError = vk.Error || error{MissingFunction};
 pub var force_fallback: if (abi.own_test_build) ?bool else void = if (abi.own_test_build) null else {};
 
 /// Whether a device on `adapter` takes the Vulkan 1.1 path: it is below 1.3, or (wgz's own test builds) it is forced to.
-fn takesFallback(adapter: *const vk_adapter.Adapter) bool {
+pub fn takesFallback(adapter: *const vk_adapter.Adapter) bool {
     if (vk_adapter.takesFallback(&adapter.desc)) return true;
     if (!abi.own_test_build) return false;
     if (force_fallback) |f| return f;
@@ -668,9 +668,9 @@ pub const LaterFeatures = struct {
     v12: vc.VkPhysicalDeviceVulkan12Features,
     v13: vc.VkPhysicalDeviceVulkan13Features,
 
-    /// Fills the features and chains them, `v12` then `v13`: the head of the chain, or null on the 1.1 path (`fallback`). Call
-    /// where `self` stays.
-    pub fn init(self: *LaterFeatures, fallback: bool) ?*anyopaque {
+    /// Fills the features and chains them, `v12` then `v13`: the head of the chain, or null on the 1.1 path (`fallback`). Of the
+    /// optional ones, `drawIndirectCount` is on when `wanted` holds `multi_draw_indirect_count`. Call where `self` stays.
+    pub fn init(self: *LaterFeatures, fallback: bool, wanted: FeatureSet) ?*anyopaque {
         if (fallback) return null;
         self.v13 = .{
             .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
@@ -687,6 +687,7 @@ pub const LaterFeatures = struct {
             .pNext = &self.v13,
             .timelineSemaphore = vc.VK_TRUE,
             .uniformBufferStandardLayout = vc.VK_TRUE,
+            .drawIndirectCount = @intFromBool(wanted.contains(.multi_draw_indirect_count)),
         };
         return &self.v12;
     }
@@ -697,7 +698,7 @@ fn createVkDevice(instance: *const vk_instance.Instance, adapter: *const vk_adap
     var later: LaterFeatures = undefined;
     var features: vc.VkPhysicalDeviceFeatures2 = .{
         .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
-        .pNext = later.init(fallback),
+        .pNext = later.init(fallback, wanted),
         .features = .{
             .independentBlend = vc.VK_TRUE,
             .fragmentStoresAndAtomics = vc.VK_TRUE,
@@ -711,6 +712,7 @@ fn createVkDevice(instance: *const vk_instance.Instance, adapter: *const vk_adap
             // A native or optional feature's Vulkan feature is enabled only on a device asked for it, so a call that needs it
             // and reaches the driver without it is the driver's error, not hidden by the feature being on anyway.
             .drawIndirectFirstInstance = @intFromBool(wanted.contains(.indirect_first_instance)),
+            .multiDrawIndirect = @intFromBool(wanted.contains(.multi_draw_indirect)),
         },
     };
     const priority: f32 = 1.0;
@@ -775,9 +777,11 @@ test "a device on the 1.1 path takes a module's 1.1 words, or its words when it 
 
 test "a device on the 1.3 path chains its Vulkan 1.2 and 1.3 features, and one on the 1.1 path none" {
     var later: LaterFeatures = undefined;
-    const full: *const vc.VkPhysicalDeviceVulkan12Features = @ptrCast(@alignCast(later.init(false).?));
-    try std.testing.expect(full.timelineSemaphore != 0 and full.uniformBufferStandardLayout != 0);
+    const full: *const vc.VkPhysicalDeviceVulkan12Features = @ptrCast(@alignCast(later.init(false, .initOne(.multi_draw_indirect_count)).?));
+    try std.testing.expect(full.timelineSemaphore != 0 and full.uniformBufferStandardLayout != 0 and full.drawIndirectCount != 0);
     const v13: *const vc.VkPhysicalDeviceVulkan13Features = @ptrCast(@alignCast(full.pNext.?));
     try std.testing.expect(v13.synchronization2 != 0 and v13.dynamicRendering != 0 and v13.shaderDemoteToHelperInvocation != 0);
-    try std.testing.expectEqual(@as(?*anyopaque, null), later.init(true));
+    try std.testing.expectEqual(@as(?*anyopaque, null), later.init(true, .empty));
+    const plain: *const vc.VkPhysicalDeviceVulkan12Features = @ptrCast(@alignCast(later.init(false, .empty).?));
+    try std.testing.expectEqual(@as(vc.VkBool32, 0), plain.drawIndirectCount);
 }

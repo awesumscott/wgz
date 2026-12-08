@@ -176,7 +176,10 @@ pub fn submitProblem(dev: *const Device, cbs: []const *CommandBuffer) ?events.Me
             },
             .set_vertex_buffer => |v| if (bufferProblem(v.buffer)) |m| return m,
             .set_index_buffer => |v| if (bufferProblem(v.buffer)) |m| return m,
-            .draw_indirect, .draw_indexed_indirect, .dispatch_indirect => |ind| if (bufferProblem(ind.buffer)) |m| return m,
+            .draw_indirect, .draw_indexed_indirect, .dispatch_indirect => |ind| {
+                if (bufferProblem(ind.buffer)) |m| return m;
+                if (ind.count) |cnt| if (bufferProblem(cnt.buffer)) |m| return m;
+            },
             .begin_compute_pass => |timestamps| if (timestamps) |ts| if (ts.set.stateProblem()) |m| return .print("a compute pass writes timestamps, but {s}", .{m}),
             .write_timestamp => |q| if (q.set.stateProblem()) |m| return .print("a pass writes a timestamp, but {s}", .{m}),
             .end_render_pass, .end_compute_pass, .set_compute_pipeline, .dispatch, .set_immediates => {},

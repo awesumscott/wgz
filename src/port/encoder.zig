@@ -149,8 +149,18 @@ pub const Command = union(enum) {
     pop_debug_group,
 };
 
-/// Where an indirect draw or dispatch reads its arguments: at `offset` of `buffer` (a reference is held).
+/// Where an indirect draw or dispatch reads its arguments: at `offset` of `buffer` (a reference is held), `max` records packed (a
+/// multi-draw's; 1 otherwise), of which a multi-draw with a `count` draws as many as the word there says, at most `max`.
 pub const Indirect = struct {
+    buffer: *Buffer,
+    offset: u64,
+    max: u32 = 1,
+    count: ?IndirectCount = null,
+};
+
+/// Where a multi-draw reads how many records it draws (`multi_draw_indirect_count`): a word at `offset` of `buffer` (a reference is
+/// held).
+pub const IndirectCount = struct {
     buffer: *Buffer,
     offset: u64,
 };
@@ -710,12 +720,14 @@ pub const CommandEncoder = struct {
         return ((@as(u32, 1) << count) - 1) << @intCast(first);
     }
 
-    /// Appends an indirect draw or dispatch reading `buf`, which it holds a reference on.
-    fn recordIndirect(self: *CommandEncoder, command: Command, buf: *Buffer) void {
-        if (!self.reserve(1)) return;
+    /// Appends an indirect draw or dispatch reading `buf`, and a count buffer `count`, which it holds references on.
+    fn recordIndirect(self: *CommandEncoder, command: Command, buf: *Buffer, count: ?*Buffer) void {
+        if (!self.reserve(2)) return;
         self.commands.appendAssumeCapacity(command);
-        object.retain(buf);
-        self.refs.appendAssumeCapacity(.{ .buffer = buf });
+        for ([_]?*Buffer{ buf, count }) |held| if (held) |b| {
+            object.retain(b);
+            self.refs.appendAssumeCapacity(.{ .buffer = b });
+        };
     }
 
     /// Records a timestamp written inside the open pass: the work of both pass encoders' `writeTimestamp`.
@@ -1118,14 +1130,37 @@ pub const RenderPassEncoder = struct {
     /// set, its range being the GPU's to keep to) and the buffer as indirect arguments.
     fn indirectDraw(self: *RenderPassEncoder, comptime op: []const u8, comptime what: IndirectKind, buf: *Buffer, offset: u64) void {
         if (!self.live(op)) return;
+        self.recordIndirectDraw(op, what, .{ .buffer = buf, .offset = offset });
+    }
+
+    /// A multi-draw (`ext.renderPassMultiDraw*`, under `multi_draw_indirect`, which the caller has checked): `max` records of `what`
+    /// packed from `offset` of `buf`, of which a `count` says how many to draw. The most is kept within
+    /// `nativeLimits().max_multi_draw_count` in every build (the pre-pass's scratch and the driver's count depend on it). A most of
+    /// 0 draws nothing.
+    pub fn multiDraw(self: *RenderPassEncoder, comptime op: []const u8, comptime what: IndirectKind, buf: *Buffer, offset: u64, max: u32, count: ?IndirectCount) void {
+        if (!self.live(op)) return;
+        const enc = self.encoder;
+        const most = enc.device.native_limits.max_multi_draw_count;
+        if (max > most) return enc.stop(.validation, .print(op ++ ": the count {d} is above nativeLimits().max_multi_draw_count {d}", .{ max, most }));
+        self.recordIndirectDraw(op, what, .{ .buffer = buf, .offset = offset, .max = max, .count = count });
+    }
+
+    /// Records the indirect draw `i` of `what` after checking the pass's state as a draw's (with every vertex buffer the pipeline
+    /// reads set, its range being the GPU's to keep to), its records' buffer and its count's as indirect arguments.
+    fn recordIndirectDraw(self: *RenderPassEncoder, comptime op: []const u8, comptime what: IndirectKind, i: Indirect) void {
         const enc = self.encoder;
         const indexed = what == .draw_indexed;
         if (self.drawProblem(indexed, 0, 0, 0, 0)) |m| return enc.stop(.validation, .print(op ++ ": {s}", .{m.text()}));
         const p = self.pipeline.?;
         if (vertexCoverageProblem(p, &self.vertex_buffers, null, 0, 0)) |m| return enc.stop(.validation, .print(op ++ ": {s}", .{m.text()}));
-        if (indirectProblem(enc.device, buf, offset, what.size())) |m| return enc.stop(.validation, .print(op ++ ": {s}", .{m.text()}));
-        if (indirectScopeConflict(p.layout.?, &self.groups, buf, .render)) |m| return enc.stop(.validation, .print(op ++ ": {s}", .{m.text()}));
-        enc.recordIndirect(@unionInit(Command, if (indexed) "draw_indexed_indirect" else "draw_indirect", .{ .buffer = buf, .offset = offset }), buf);
+        if (indirectProblem(enc.device, i.buffer, i.offset, @as(u64, what.size()) * i.max)) |m| return enc.stop(.validation, .print(op ++ ": {s}", .{m.text()}));
+        if (indirectScopeConflict(p.layout.?, &self.groups, i.buffer, .render)) |m| return enc.stop(.validation, .print(op ++ ": {s}", .{m.text()}));
+        if (i.count) |cnt| {
+            if (indirectProblem(enc.device, cnt.buffer, cnt.offset, 4)) |m| return enc.stop(.validation, .print(op ++ ": the count buffer: {s}", .{m.text()}));
+            if (indirectScopeConflict(p.layout.?, &self.groups, cnt.buffer, .render)) |m| return enc.stop(.validation, .print(op ++ ": the count buffer: {s}", .{m.text()}));
+        }
+        if (i.max == 0) return;
+        enc.recordIndirect(@unionInit(Command, if (indexed) "draw_indexed_indirect" else "draw_indirect", i), i.buffer, if (i.count) |cnt| cnt.buffer else null);
     }
 
     /// `wgpuRenderPassEncoderPushDebugGroup`: the label is copied into the command stream.
@@ -1354,7 +1389,7 @@ pub const ComputePassEncoder = struct {
         if (errors.validation) if (immediatesProblem(p.immediate_slots, self.immediate_slots)) |m| return enc.stop(.validation, .print(op ++ ": {s}", .{m.text()}));
         if (indirectProblem(enc.device, buf, offset, IndirectKind.dispatch.size())) |m| return enc.stop(.validation, .print(op ++ ": {s}", .{m.text()}));
         if (indirectScopeConflict(p.layout.?, &self.groups, buf, .compute)) |m| return enc.stop(.validation, .print(op ++ ": {s}", .{m.text()}));
-        enc.recordIndirect(.{ .dispatch_indirect = .{ .buffer = buf, .offset = offset } }, buf);
+        enc.recordIndirect(.{ .dispatch_indirect = .{ .buffer = buf, .offset = offset } }, buf, null);
     }
 
     /// `wgpuComputePassEncoderEnd`: closes the pass and unlocks the encoder.

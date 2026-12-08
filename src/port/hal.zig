@@ -338,6 +338,13 @@ pub const Adapter = union(Backend) {
         };
     }
 
+    /// The most draws one multi-draw may make, where it reports `multi_draw_indirect`.
+    pub fn maxMultiDrawCount(self: *const Adapter) u32 {
+        return switch (self.*) {
+            inline else => |*b| b.maxMultiDrawCount(),
+        };
+    }
+
     /// Nanoseconds per timestamp tick.
     pub fn timestampPeriod(self: *const Adapter) f32 {
         return switch (self.*) {
@@ -488,6 +495,23 @@ pub const Swapchain = union(Backend) {
         };
     }
 };
+
+/// An indirect draw as a backend records it: `max` records packed from `offset` of `buffer` (`indexed` ones or not), each led by
+/// the pipeline's `drawConstantWords` when `constants`, of which a `count` says how many are drawn, at most `max`. `B` is the
+/// buffer type: the union's, or a backend's own.
+pub fn IndirectDrawOf(comptime B: type) type {
+    return struct {
+        buffer: *const B,
+        offset: u64,
+        indexed: bool,
+        constants: bool,
+        max: u32 = 1,
+        count: ?struct { buffer: *const B, offset: u64 } = null,
+    };
+}
+
+/// An indirect draw of the core's buffers (`Device.drawIndirect`).
+pub const IndirectDraw = IndirectDrawOf(Buffer);
 
 /// The words of system constants each argument record of an indirect draw with `p` must lead with: D3D12's first vertex and first
 /// instance where the vertex shader reads `vertex_index` or `instance_index` (the indirect pre-pass writes them), else 0.
@@ -1189,11 +1213,17 @@ pub const Device = union(Backend) {
         }
     }
 
-    /// Records an indirect draw (`indexed` or not) of the arguments in `buf` at `offset`, each record led by the pipeline's
-    /// `drawConstantWords` when `constants`. With a render pipeline bound, so only for a backend that makes them.
-    pub fn drawIndirect(self: *Device, cmd: Commands, buf: *const Buffer, offset: u64, indexed: bool, constants: bool) void {
+    /// Records an indirect draw `d`. With a render pipeline bound, so only for a backend that makes them.
+    pub fn drawIndirect(self: *Device, cmd: Commands, d: IndirectDraw) void {
         switch (self.*) {
-            inline else => |*b, tag| if (comptime makes(RenderPipeline, tag)) b.drawIndirect(@field(cmd, @tagName(tag)), &@field(buf.*, @tagName(tag)), offset, indexed, constants),
+            inline else => |*b, tag| if (comptime makes(RenderPipeline, tag)) b.drawIndirect(@field(cmd, @tagName(tag)), .{
+                .buffer = &@field(d.buffer.*, @tagName(tag)),
+                .offset = d.offset,
+                .indexed = d.indexed,
+                .constants = d.constants,
+                .max = d.max,
+                .count = if (d.count) |cnt| .{ .buffer = &@field(cnt.buffer.*, @tagName(tag)), .offset = cnt.offset } else null,
+            }),
         }
     }
 

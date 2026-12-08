@@ -499,6 +499,12 @@ The lowering of N6 (`native-features.md`, "Slices"), which landed after B7.
 - `fake_d3d12.zig` adds command signatures (one draw, indexed draw or dispatch, optionally led by constants of the system constants' root parameter, whose root signature it needs, with the stride its arguments take) and `ExecuteIndirect`, recorded with the draw or dispatch the list would make, the records' and count buffer's bounds checked, and the signature's root signature the one set; executing, both buffers are in `INDIRECT_ARGUMENT`, and each record runs as its draw or dispatch with its constants. A buffer a dispatch wrote through a UAV is not known to the fake, which runs no shader, so records read from it run nothing.
 - Tests: the D3D12 compute scenario `indirectDispatch` (`dispatch_info` dispatched indirectly reads the counts the GPU read; a record over the limit writes nothing) and the render scenario `indirectIndices` (`builtinIndices`' draws made indirect land where the direct ones do, with `indirect_first_instance` and, without it, the plain draw's first instance of 1 drawing nothing), on the fake and on the Arc and WARP with the debug layer on; the presence rows; the `native/indirect` tile on the D3D12 and WARP legs.
 
+## N7 as built
+
+- `drawIndirect` takes the most and an optional count buffer (`hal.IndirectDraw`): `ExecuteIndirect` with `MaxCommandCount` the most and the count buffer, the caller's or the scratch's count the pre-pass clamped, with the same signatures as N6 (the records are packed, so the strides are the signatures'). `multi_draw_indirect` and `multi_draw_indirect_count` are reported on every device; `max_multi_draw_count` is the port's bound, 2²⁰.
+- `fake_d3d12.zig` runs as many records as the count buffer says, at most the most, the count buffer in `INDIRECT_ARGUMENT`; a count a dispatch wrote is not known, and runs nothing.
+- Tests: the render scenario `multiIndices` (`builtinIndices`' draws as a `multiDrawIndirect` with a record of no instances and a `multiDrawIndexedIndirectCount` whose count leaves its second record out) on the fake and on the Arc and WARP, the presence rows, and the `native/multi_draw` tile on the D3D12 and WARP legs.
+
 ## Owner ruling (2026-12-06)
 
 A default Windows build carries both backends from D8 on. `-Dgpu-backends` picks the set at build time (`vulkan`, `d3d12` or `vulkan,d3d12`), and `backend_type` pins one at run time.

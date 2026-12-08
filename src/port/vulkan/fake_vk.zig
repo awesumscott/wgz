@@ -355,6 +355,8 @@ pub const Seen = struct {
     rendering_begins: u32 = 0,
     /// Draws recorded (the draws executed are `gpu.log`'s).
     draw_calls: u32 = 0,
+    /// Whether the device enabled Vulkan 1.2's `drawIndirectCount`.
+    draw_indirect_count_enabled: bool = false,
     /// Indirect draws (calls, not records) and indirect dispatches executed.
     indirect_draws: u32 = 0,
     indirect_dispatches: u32 = 0,
@@ -807,7 +809,10 @@ fn batch(signal: u64, waits: []const SemWait, bufs: []const vc.VkCommandBuffer, 
                 gpu.bufs[q.dst].inflight = signal;
             },
             .end_rendering, .dispatch, .set_viewport, .set_scissor, .set_stencil_reference, .draw, .label_begin, .label_end => {},
-            .draw_indirect => |d| gpu.bufs[d.buffer].inflight = signal,
+            .draw_indirect => |d| {
+                gpu.bufs[d.buffer].inflight = signal;
+                if (d.count_buffer) |cb| gpu.bufs[cb].inflight = signal;
+            },
             .dispatch_indirect => |d| gpu.bufs[d.buffer].inflight = signal,
             .bind_vertex => |bv| gpu.bufs[bv.buffer].inflight = signal,
             .bind_index => |bi| gpu.bufs[bi.buffer].inflight = signal,
@@ -983,6 +988,7 @@ const impl = struct {
         feats.*.features.shaderStorageImageWriteWithoutFormat = @intFromBool(f.shader_storage_image_write_without_format);
         feats.*.features.sampleRateShading = @intFromBool(f.sample_rate_shading);
         feats.*.features.drawIndirectFirstInstance = @intFromBool(f.draw_indirect_first_instance);
+        feats.*.features.multiDrawIndirect = @intFromBool(f.multi_draw_indirect);
         var node: [*c]const vc.VkBaseInStructure = @ptrCast(@alignCast(feats.*.pNext));
         while (node != null) : (node = node.*.pNext) {
             if (node.*.sType == vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES) needs(version, 3, @src());
@@ -990,6 +996,7 @@ const impl = struct {
             needs(version, 2, @src());
             const v12: [*c]vc.VkPhysicalDeviceVulkan12Features = @ptrCast(@alignCast(@constCast(node)));
             v12.*.uniformBufferStandardLayout = @intFromBool(f.uniform_buffer_standard_layout);
+            v12.*.drawIndirectCount = @intFromBool(f.draw_indirect_count);
         }
     }
 
@@ -1018,7 +1025,7 @@ const impl = struct {
         seen.device_extension_count = info.*.enabledExtensionCount;
         seen.device_queue_family = info.*.pQueueCreateInfos[0].queueFamilyIndex;
         // What this device enables of Vulkan 1.2 and 1.3: nothing unless its chain says so.
-        inline for (.{ "timeline_semaphore_enabled", "uniform_standard_layout_enabled", "dynamic_rendering_enabled", "synchronization2_enabled", "maintenance4_enabled", "robust_image_access_enabled", "demote_enabled", "zero_init_workgroup_enabled" }) |name| @field(seen, name) = false;
+        inline for (.{ "timeline_semaphore_enabled", "uniform_standard_layout_enabled", "dynamic_rendering_enabled", "synchronization2_enabled", "maintenance4_enabled", "robust_image_access_enabled", "demote_enabled", "zero_init_workgroup_enabled", "draw_indirect_count_enabled" }) |name| @field(seen, name) = false;
         var node: [*c]const vc.VkBaseInStructure = @ptrCast(@alignCast(info.*.pNext));
         while (node != null) : (node = node.*.pNext) {
             switch (node.*.sType) {
@@ -1031,6 +1038,7 @@ const impl = struct {
                     const f: [*c]const vc.VkPhysicalDeviceVulkan12Features = @ptrCast(@alignCast(node));
                     seen.timeline_semaphore_enabled = f.*.timelineSemaphore != 0;
                     seen.uniform_standard_layout_enabled = f.*.uniformBufferStandardLayout != 0;
+                    seen.draw_indirect_count_enabled = f.*.drawIndirectCount != 0;
                 },
                 vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES => {
                     needs(device_version, 3, @src());
@@ -2291,6 +2299,14 @@ const impl = struct {
         recordDrawIndirect(cmd, true, buffer, offset, count, stride);
     }
 
+    pub fn vkCmdDrawIndirectCount(cmd: vc.VkCommandBuffer, buffer: vc.VkBuffer, offset: vc.VkDeviceSize, count_buffer: vc.VkBuffer, count_offset: vc.VkDeviceSize, max: u32, stride: u32) callconv(.c) void {
+        recordDrawIndirectCount(cmd, false, buffer, offset, count_buffer, count_offset, max, stride);
+    }
+
+    pub fn vkCmdDrawIndexedIndirectCount(cmd: vc.VkCommandBuffer, buffer: vc.VkBuffer, offset: vc.VkDeviceSize, count_buffer: vc.VkBuffer, count_offset: vc.VkDeviceSize, max: u32, stride: u32) callconv(.c) void {
+        recordDrawIndirectCount(cmd, true, buffer, offset, count_buffer, count_offset, max, stride);
+    }
+
     pub fn vkCmdDispatchIndirect(cmd: vc.VkCommandBuffer, buffer: vc.VkBuffer, offset: vc.VkDeviceSize) callconv(.c) void {
         const slot = &cmds[cmdIndex(cmd)];
         if (slot.state != .recording) gpu.violate(@src());
@@ -2838,7 +2854,7 @@ const Op = union(enum) {
     bind_index: struct { buffer: usize, offset: u64, index_type: vc.VkIndexType },
     draw: struct { indexed: bool, count: u32, instances: u32, first: u32, base_vertex: i32, first_instance: u32 },
     /// `vkCmdDrawIndirect` or `vkCmdDrawIndexedIndirect`: `count` records `stride` apart from `offset` of `buffer`.
-    draw_indirect: struct { indexed: bool, buffer: usize, offset: u64, count: u32, stride: u32 },
+    draw_indirect: struct { indexed: bool, buffer: usize, offset: u64, count: u32, stride: u32, count_buffer: ?usize = null, count_offset: u64 = 0 },
     /// `vkCmdDispatchIndirect`: the counts at `offset` of `buffer`.
     dispatch_indirect: struct { buffer: usize, offset: u64 },
     label_begin,
@@ -3638,6 +3654,15 @@ fn recordDrawIndirect(cmd: vc.VkCommandBuffer, indexed: bool, buffer: vc.VkBuffe
     slot.ops.append(std.heap.page_allocator, .{ .draw_indirect = .{ .indexed = indexed, .buffer = slot.buf(buffer), .offset = offset, .count = count, .stride = stride } }) catch @panic("fake: out of memory");
 }
 
+/// A Vulkan 1.2 call, which needs a device of that version and its `drawIndirectCount` enabled.
+fn recordDrawIndirectCount(cmd: vc.VkCommandBuffer, indexed: bool, buffer: vc.VkBuffer, offset: vc.VkDeviceSize, count_buffer: vc.VkBuffer, count_offset: vc.VkDeviceSize, max: u32, stride: u32) void {
+    needsEnabled(2, seen.draw_indirect_count_enabled, @src());
+    const slot = &cmds[cmdIndex(cmd)];
+    if (slot.state != .recording) gpu.violate(@src());
+    seen.draw_calls += 1;
+    slot.ops.append(std.heap.page_allocator, .{ .draw_indirect = .{ .indexed = indexed, .buffer = slot.buf(buffer), .offset = offset, .count = max, .stride = stride, .count_buffer = slot.buf(count_buffer), .count_offset = count_offset } }) catch @panic("fake: out of memory");
+}
+
 /// The bytes of `size` at `offset` of `buffer` for an indirect command: a live buffer with the indirect usage, an offset on 4
 /// bytes, and the range inside it. Null (a violation) otherwise. The command reads them, so they are touched as such.
 fn indirectBytes(buffer: usize, offset: u64, size: u64) ?[]u8 {
@@ -3653,12 +3678,22 @@ fn indirectBytes(buffer: usize, offset: u64, size: u64) ?[]u8 {
 /// is logged as a draw. Records a shader may have written are not known, and run nothing (`gpu.Buf.shader_written`).
 fn execDrawIndirect(run: *Run, d: @FieldType(Op, "draw_indirect")) void {
     const size: u64 = if (d.indexed) 20 else 16;
-    if (gpu.bad(d.count > 1 and (seen.core_features.multiDrawIndirect == 0 or d.stride % 4 != 0 or d.stride < size), @src())) return;
+    // A count read from a buffer needs a stride holding a record whatever the most; more than one record needs
+    // `multiDrawIndirect` unless the count is read.
+    if (gpu.bad((d.count > 1 or d.count_buffer != null) and (d.stride % 4 != 0 or d.stride < size), @src())) return;
+    if (gpu.bad(d.count > 1 and d.count_buffer == null and seen.core_features.multiDrawIndirect == 0, @src())) return;
     if (d.count == 0) return;
+    var n = d.count;
+    var unknown = false;
+    if (d.count_buffer) |cb| {
+        const word = indirectBytes(cb, d.count_offset, 4) orelse return;
+        unknown = gpu.bufs[cb].shader_written;
+        n = @min(n, std.mem.readInt(u32, word[0..4], .little));
+    }
     const bytes = indirectBytes(d.buffer, d.offset, (d.count - 1) * @as(u64, d.stride) + size) orelse return;
     seen.indirect_draws += 1;
-    if (gpu.bufs[d.buffer].shader_written) return;
-    for (0..d.count) |k| {
+    if (unknown or gpu.bufs[d.buffer].shader_written) return;
+    for (0..n) |k| {
         var w: [5]u32 = undefined;
         for (0..size / 4) |j| w[j] = std.mem.readInt(u32, bytes[k * d.stride + j * 4 ..][0..4], .little);
         const first_instance = if (d.indexed) w[4] else w[3];

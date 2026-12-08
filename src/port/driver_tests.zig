@@ -1560,7 +1560,7 @@ test "require passes a feature the device was created with, silently" {
         object.release(s.adapter);
         s.inst.releasePublic();
     }
-    s.device.features.insert(.multi_draw_indirect); // no native slice has landed, so the device is given one
+    s.device.features.insert(.multi_draw_indirect); // the fake device was not made with it, so the device is given it
     try t.expect(ext.require(s.device, .multi_draw_indirect, "wgzRenderPassMultiDraw"));
     try t.expectEqual(@as(usize, 0), s.dev_result.errors);
 }

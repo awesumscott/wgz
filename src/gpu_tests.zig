@@ -665,6 +665,105 @@ test "indirect: the arguments a dispatch writes are what a draw after it in the 
     try std.testing.expectEqual(@as(usize, 0), h.error_count);
 }
 
+/// The records of the multi-draw tests, from byte 8 of their buffer: three plain draws (one from instance 1), then two indexed.
+const multi_plain = [_]u32{ 2, 1, 3, 0, 1, 2, 6, 1, 1, 1, 9, 0 };
+const multi_indexed = [_]u32{ 2, 1, 1, 9, 0, 1, 1, 0, 2, 2 };
+
+/// How `multiPoints` draws `multi_plain` and `multi_indexed`: one draw at a time, or each list in one multi-draw, plain, or with a
+/// count word in another buffer that says `count`.
+const MultiMode = union(enum) { direct, multi, counted: u32 };
+
+/// The pixels of `index_points` drawn with `multi_plain` and then `multi_indexed`, as `mode` says. Caller frees them.
+fn multiPoints(h: *Headless, mode: MultiMode) ![]u8 {
+    const tex = try h.device.createTexture(.{ .size = .{ .width = 16, .height = 4 }, .format = .rgba8_unorm, .usage = .{ .render_attachment = true, .copy_src = true } });
+    defer tex.deinit();
+    const view = try tex.createView(.{});
+    defer view.deinit();
+    const module = try h.device.createShaderModule(.{ .code = wgz_shaders.index_points });
+    defer module.deinit();
+    const targets = [_]gpu.ColorTargetState{.{ .format = .rgba8_unorm }};
+    const pipe = try h.device.createRenderPipeline(.{
+        .vertex = .{ .module = module, .entry_point = "vs" },
+        .fragment = .{ .module = module, .entry_point = "fs", .targets = &targets },
+        .primitive = .{ .topology = .point_list },
+    });
+    defer pipe.deinit();
+    const indices = try h.device.createBuffer(.{ .size = 8 * 4, .usage = .{ .index = true, .copy_dst = true } });
+    defer indices.deinit();
+    h.queue.writeBuffer(indices, 0, std.mem.sliceAsBytes(&[8]u32{ 0, 1, 2, 3, 4, 5, 6, 7 }));
+    const plain = try h.device.createBuffer(.{ .size = 8 + @sizeOf(@TypeOf(multi_plain)), .usage = .{ .indirect = true, .copy_dst = true } });
+    defer plain.deinit();
+    h.queue.writeBuffer(plain, 8, std.mem.asBytes(&multi_plain));
+    const indexed = try h.device.createBuffer(.{ .size = 8 + @sizeOf(@TypeOf(multi_indexed)), .usage = .{ .indirect = true, .copy_dst = true } });
+    defer indexed.deinit();
+    h.queue.writeBuffer(indexed, 8, std.mem.asBytes(&multi_indexed));
+    const counts = try h.device.createBuffer(.{ .size = 8, .usage = .{ .indirect = true, .copy_dst = true } });
+    defer counts.deinit();
+    h.queue.writeBuffer(counts, 4, std.mem.asBytes(&@as(u32, if (mode == .counted) mode.counted else 0)));
+    const enc = try h.device.createCommandEncoder(null);
+    defer enc.deinit();
+    const attachments = [_]gpu.RenderPassColorAttachment{.clear(view, .{})};
+    const pass = try enc.beginRenderPass(.{ .color_attachments = &attachments });
+    pass.setPipeline(pipe);
+    pass.setIndexBuffer(indices, .uint32, 0, 8 * 4);
+    switch (mode) {
+        .direct => {
+            for (0..3) |k| {
+                const a = multi_plain[k * 4 ..][0..4];
+                pass.draw(a[0], a[1], a[2], a[3]);
+            }
+            for (0..2) |k| {
+                const a = multi_indexed[k * 5 ..][0..5];
+                pass.drawIndexed(a[0], a[1], a[2], @bitCast(a[3]), a[4]);
+            }
+        },
+        .multi => {
+            pass.multiDrawIndirect(plain, 8, 3);
+            pass.multiDrawIndexedIndirect(indexed, 8, 2);
+        },
+        .counted => {
+            pass.multiDrawIndirectCount(plain, 8, counts, 4, 3);
+            pass.multiDrawIndexedIndirectCount(indexed, 8, counts, 4, 2);
+        },
+    }
+    pass.end();
+    pass.deinit();
+    try h.submitAndWait(enc);
+    return h.readTexture(alloc, tex);
+}
+
+test "multi-draw: one call draws what its draws made one at a time draw, and a Count form as many as its count says, at most its most" {
+    if (gpu.impl != .port) return error.SkipZigTest;
+    var h: Headless = undefined;
+    try startHeadless(&h, .{ .optional_features = &.{ .multi_draw_indirect, .multi_draw_indirect_count, .indirect_first_instance } });
+    defer h.deinit();
+    if (!h.has(.multi_draw_indirect_count) or !h.has(.indirect_first_instance)) return error.SkipZigTest;
+    try std.testing.expect(h.device.nativeLimits().max_multi_draw_count >= 65535);
+    const direct = try multiPoints(&h, .direct);
+    defer alloc.free(direct);
+    const one_call = try multiPoints(&h, .multi);
+    defer alloc.free(one_call);
+    try std.testing.expectEqualSlices(u8, direct, one_call);
+    // Every draw landed: (4, 0), (6, 2) of instance 2, (9, 0), indices 1 and 2 at base 9, index 0 at base 2 of instance 2.
+    for ([_][2]u32{ .{ 4, 0 }, .{ 6, 2 }, .{ 9, 0 }, .{ 10, 0 }, .{ 11, 0 }, .{ 2, 2 } }) |at| try std.testing.expect(lit(direct, at[0], at[1]));
+    // A count of 5 draws the most, 3 and 2; a count of 1 the first of each.
+    const counted_all = try multiPoints(&h, .{ .counted = 5 });
+    defer alloc.free(counted_all);
+    try std.testing.expectEqualSlices(u8, direct, counted_all);
+    const counted_one = try multiPoints(&h, .{ .counted = 1 });
+    defer alloc.free(counted_one);
+    try std.testing.expect(lit(counted_one, 4, 0) and !lit(counted_one, 6, 2) and !lit(counted_one, 9, 0));
+    try std.testing.expect(lit(counted_one, 10, 0) and !lit(counted_one, 2, 2));
+    try std.testing.expectEqual(@as(usize, 0), h.error_count);
+}
+
+test "multi-draw: nativeLimits is zero on a device without the feature" {
+    var h: Headless = undefined;
+    try startHeadless(&h, .{});
+    defer h.deinit();
+    try std.testing.expectEqual(@as(u32, 0), h.device.nativeLimits().max_multi_draw_count);
+}
+
 /// What `dispatch_size` wrote dispatched indirectly with the counts at word 1 of `counts` (12 words read back). Caller frees it.
 fn dispatchedIndirectly(h: *Headless, counts: [3]u32) ![]u32 {
     const module = try h.device.createShaderModule(.{ .code = wgz_shaders.dispatch_size });
@@ -1064,13 +1163,13 @@ test "requestDevice drops an optional native feature the adapter lacks and fails
     try startHeadless(&h, .{});
     defer h.deinit();
     // The native features named here have not landed on any implementation yet, so no adapter reports them.
-    for ([_]gpu.Feature{ .binding_arrays, .multi_draw_indirect }) |f| try std.testing.expect(!h.adapter.hasFeature(f));
-    const dev = try h.adapter.requestDevice(h.instance, .{ .optional_features = &.{ .binding_arrays, .multi_draw_indirect } });
+    for ([_]gpu.Feature{ .binding_arrays, .shader_int64 }) |f| try std.testing.expect(!h.adapter.hasFeature(f));
+    const dev = try h.adapter.requestDevice(h.instance, .{ .optional_features = &.{ .binding_arrays, .shader_int64 } });
     defer dev.deinit();
     try std.testing.expect(!dev.hasFeature(.binding_arrays));
-    try std.testing.expect(!dev.features().contains(.multi_draw_indirect));
+    try std.testing.expect(!dev.features().contains(.shader_int64));
     try std.testing.expectError(error.NoDevice, h.adapter.requestDevice(h.instance, .{ .required_features = &.{.binding_arrays} }));
-    try std.testing.expectError(error.NoDevice, h.adapter.requestDevice(h.instance, .{ .required_features = &.{.multi_draw_indirect} }));
+    try std.testing.expectError(error.NoDevice, h.adapter.requestDevice(h.instance, .{ .required_features = &.{.shader_int64} }));
 }
 
 test "createShaderModule refuses unavailable code and a requirement the device lacks, before calling in" {
@@ -1101,10 +1200,10 @@ test "createShaderModule refuses unavailable code and a requirement the device l
 /// lavapipe on Linux, the Intel Arc 140T on Vulkan, and the Arc and WARP on D3D12. A slice that lands a feature adds it to the
 /// rows of the devices that have it, so a test that skips itself for want of the feature fails there instead.
 const presence = [_]struct { name: []const u8, backend: gpu.BackendType, features: []const gpu.Feature }{
-    .{ .name = "llvmpipe", .backend = .vulkan, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage, .immediates, .indirect_first_instance } },
-    .{ .name = "Arc(TM) 140T", .backend = .vulkan, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .texture_formats_tier1, .texture_formats_tier2, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage, .immediates, .indirect_first_instance } },
-    .{ .name = "Arc(TM) 140T", .backend = .d3d12, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .texture_formats_tier1, .texture_formats_tier2, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .immediates, .indirect_first_instance } },
-    .{ .name = "Microsoft Basic Render Driver", .backend = .d3d12, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .texture_formats_tier1, .texture_formats_tier2, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .immediates, .indirect_first_instance } },
+    .{ .name = "llvmpipe", .backend = .vulkan, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count } },
+    .{ .name = "Arc(TM) 140T", .backend = .vulkan, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .texture_formats_tier1, .texture_formats_tier2, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count } },
+    .{ .name = "Arc(TM) 140T", .backend = .d3d12, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .texture_formats_tier1, .texture_formats_tier2, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count } },
+    .{ .name = "Microsoft Basic Render Driver", .backend = .d3d12, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .texture_formats_tier1, .texture_formats_tier2, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count } },
 };
 
 test "the port reports the presence table's features on lavapipe, the Arc and WARP" {
@@ -1120,7 +1219,11 @@ test "the port reports the presence table's features on lavapipe, the Arc and WA
     // (docs/design/android.md, "Mobile and the feature tiers").
     const android = @import("builtin").target.abi.isAndroid();
     if (android) try std.testing.expect(!have.contains(.timestamp_query_inside_passes));
-    for (row.features) |f| if (!(android and f == .timestamp_query_inside_passes) and !have.contains(f)) {
+    // A run forced onto the Vulkan 1.1 path (`WGZ_VK_FORCE_1_1=1`, the port's own tests) has no Vulkan 1.2 feature, so no
+    // `multi_draw_indirect_count`.
+    const on_1_1 = h.info.backend == .vulkan and if (std.c.getenv("WGZ_VK_FORCE_1_1")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+    if (on_1_1) try std.testing.expect(!have.contains(.multi_draw_indirect_count));
+    for (row.features) |f| if (!(android and f == .timestamp_query_inside_passes) and !(on_1_1 and f == .multi_draw_indirect_count) and !have.contains(f)) {
         std.debug.print("{s} does not report {t}\n", .{ h.info.name(), f });
         return error.TestExpectedEqual;
     };

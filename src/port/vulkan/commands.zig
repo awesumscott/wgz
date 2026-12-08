@@ -353,12 +353,18 @@ pub fn dispatch(dev: *Device, cmd: Commands, x: u32, y: u32, z: u32) void {
     dev.fns.vkCmdDispatch.?(cmd, x, y, z);
 }
 
-/// Draws one record of arguments in `buf` at `offset` (nothing in a pass that could not begin). Vulkan wants no system constants.
-pub fn drawIndirect(dev: *Device, cmd: Commands, buf: *const vk_buffer.Buffer, offset: u64, indexed: bool, _: bool) void {
+/// Draws the records of `d` (nothing in a pass that could not begin): `vkCmdDraw(Indexed)Indirect`, or with a count
+/// `vkCmdDraw(Indexed)IndirectCount`, the records packed. Vulkan wants no system constants.
+pub fn drawIndirect(dev: *Device, cmd: Commands, d: hal.IndirectDrawOf(vk_buffer.Buffer)) void {
     if (dev.pass_skipped) return;
-    if (indexed) {
-        dev.fns.vkCmdDrawIndexedIndirect.?(cmd, buf.buffer, offset, 1, 20);
-    } else dev.fns.vkCmdDrawIndirect.?(cmd, buf.buffer, offset, 1, 16);
+    const stride: u32 = if (d.indexed) 20 else 16;
+    if (d.count) |cnt| {
+        const f = if (d.indexed) dev.fns.vkCmdDrawIndexedIndirectCount else dev.fns.vkCmdDrawIndirectCount;
+        f.?(cmd, d.buffer.buffer, d.offset, cnt.buffer.buffer, cnt.offset, d.max, stride);
+    } else {
+        const f = if (d.indexed) dev.fns.vkCmdDrawIndexedIndirect else dev.fns.vkCmdDrawIndirect;
+        f.?(cmd, d.buffer.buffer, d.offset, d.max, stride);
+    }
 }
 
 /// Dispatches the workgroup counts in `buf` at `offset`.

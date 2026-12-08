@@ -146,6 +146,8 @@ pub const Device = struct {
     hung_at: std.atomic.Value(u64) = .init(std.math.maxInt(u64)),
     features: adapter_mod.FeatureSet,
     limits: adapter_mod.Limits,
+    /// The native features' limits, each 0 without its feature.
+    native_limits: adapter_mod.NativeLimits = .{},
     sink: errors.Sink,
     lost_info: c.WGPUDeviceLostCallbackInfo,
     /// Set once, by the first loss; later losses report nothing.
@@ -204,6 +206,7 @@ pub const Device = struct {
             .hal = backend,
             .queue = .{ .object = .init(.queue) },
             .features = features,
+            .native_limits = .{ .max_multi_draw_count = if (features.contains(.multi_draw_indirect)) adapter.hal.maxMultiDrawCount() else 0 },
             .limits = limits,
             .sink = .{ .info = desc.uncapturedErrorCallbackInfo },
             .lost_info = desc.deviceLostCallbackInfo,

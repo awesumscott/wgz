@@ -11,6 +11,8 @@ const adapter_mod = @import("adapter.zig");
 const encoder_mod = @import("encoder.zig");
 const Device = @import("device.zig").Device;
 const QuerySet = @import("query.zig").QuerySet;
+const Buffer = @import("buffer.zig").Buffer;
+const RenderPassEncoder = encoder_mod.RenderPassEncoder;
 
 /// Whether `dev` was created with `feature`, which the call `op` needs. When it was not, the call must stop before the driver;
 /// a validating build also reports a validation error naming the call and the feature.
@@ -36,4 +38,40 @@ pub fn computePassWriteTimestamp(pass: c.WGPUComputePassEncoder, query_set: c.WG
     const p = object.cast(encoder_mod.ComputePassEncoder, pass, op);
     if (!require(p.encoder.device, .timestamp_query_inside_passes, op)) return;
     p.writeTimestamp(object.cast(QuerySet, query_set, op), index);
+}
+
+/// Draws `max_count` records of indirect draw arguments packed from `offset` of `buffer`, as that many `drawIndirect`s would
+/// (`multi_draw_indirect`); at most `deviceNativeLimits().max_multi_draw_count`. The errors go to the pass's encoder.
+pub fn renderPassMultiDrawIndirect(pass: c.WGPURenderPassEncoder, buffer: c.WGPUBuffer, offset: u64, max_count: u32) void {
+    multiDraw("wgzRenderPassMultiDrawIndirect", .draw, pass, buffer, offset, max_count, null, 0);
+}
+
+/// As `renderPassMultiDrawIndirect`, of indexed draw arguments (`drawIndexedIndirect`).
+pub fn renderPassMultiDrawIndexedIndirect(pass: c.WGPURenderPassEncoder, buffer: c.WGPUBuffer, offset: u64, max_count: u32) void {
+    multiDraw("wgzRenderPassMultiDrawIndexedIndirect", .draw_indexed, pass, buffer, offset, max_count, null, 0);
+}
+
+/// As `renderPassMultiDrawIndirect`, drawing as many of the `max_count` records as the 32-bit word at `count_offset` of
+/// `count_buffer` says when the GPU reads it (`multi_draw_indirect_count`).
+pub fn renderPassMultiDrawIndirectCount(pass: c.WGPURenderPassEncoder, buffer: c.WGPUBuffer, offset: u64, count_buffer: c.WGPUBuffer, count_offset: u64, max_count: u32) void {
+    multiDraw("wgzRenderPassMultiDrawIndirectCount", .draw, pass, buffer, offset, max_count, count_buffer, count_offset);
+}
+
+/// As `renderPassMultiDrawIndirectCount`, of indexed draw arguments.
+pub fn renderPassMultiDrawIndexedIndirectCount(pass: c.WGPURenderPassEncoder, buffer: c.WGPUBuffer, offset: u64, count_buffer: c.WGPUBuffer, count_offset: u64, max_count: u32) void {
+    multiDraw("wgzRenderPassMultiDrawIndexedIndirectCount", .draw_indexed, pass, buffer, offset, max_count, count_buffer, count_offset);
+}
+
+/// A multi-draw of `what`, with a count buffer when `count_buffer` is not null; it needs `multi_draw_indirect`, and with a count
+/// `multi_draw_indirect_count`.
+fn multiDraw(comptime op: []const u8, comptime what: encoder_mod.IndirectKind, pass: c.WGPURenderPassEncoder, buffer: c.WGPUBuffer, offset: u64, max_count: u32, count_buffer: c.WGPUBuffer, count_offset: u64) void {
+    const p = object.cast(RenderPassEncoder, pass, op);
+    if (!require(p.encoder.device, if (count_buffer != null) .multi_draw_indirect_count else .multi_draw_indirect, op)) return;
+    const count: ?encoder_mod.IndirectCount = if (count_buffer != null) .{ .buffer = object.cast(Buffer, count_buffer, op), .offset = count_offset } else null;
+    p.multiDraw(op, what, object.cast(Buffer, buffer, op), offset, max_count, count);
+}
+
+/// The limits of the native features on `device` (0 for a feature it was not created with).
+pub fn deviceNativeLimits(device: c.WGPUDevice) adapter_mod.NativeLimits {
+    return object.cast(Device, device, "wgzDeviceNativeLimits").native_limits;
 }

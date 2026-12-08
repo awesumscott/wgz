@@ -140,7 +140,7 @@ pub const Rendered = struct {
 
 /// The features the `native` scene's tiles use when the device has them; a target asks for them as optional features. Each
 /// tile renders the same pixels without its feature (docs/design/native-features.md, "Testing").
-pub const optional_features = [_]gpu.Feature{ .texture_formats_tier1, .immediates, .indirect_first_instance };
+pub const optional_features = [_]gpu.Feature{ .texture_formats_tier1, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count };
 
 /// Records every tile of `scene` into one command buffer, submits it and returns the readback buffer (not yet mapped).
 pub fn render(device: gpu.Device, queue: gpu.Queue, scene: *const Scene) Error!Rendered {
@@ -679,11 +679,25 @@ const indirect_indexed = [5]u32{ 6, 1, 0, 0, 3 };
 /// The quads of `immediatesTile` by instance: with `indirect_first_instance`, drawn with `drawIndirect` and `drawIndexedIndirect`
 /// from one buffer (the plain draws with a nonzero first instance need the feature); without, the same draws made directly.
 fn indirectTile(r: *Recorder) Error!void {
+    try instancedQuads(r, if (r.has(.indirect_first_instance)) .indirect else .direct);
+}
+
+/// The quads of `indirectTile`: with `multi_draw_indirect_count` (and `indirect_first_instance`), the plain draws in one
+/// `multiDrawIndirect` and the indexed one from a `multiDrawIndexedIndirectCount` of two records whose count says 1; without, the
+/// same draws made directly.
+fn multiDrawTile(r: *Recorder) Error!void {
+    try instancedQuads(r, if (r.has(.multi_draw_indirect_count) and r.has(.indirect_first_instance)) .multi else .direct);
+}
+
+/// How `instancedQuads` makes its draws.
+const QuadDraws = enum { direct, indirect, multi };
+
+/// `indirect_draws` and `indirect_indexed` of `acid_instanced_quads` into a tile, made as `how` says.
+fn instancedQuads(r: *Recorder, how: QuadDraws) Error!void {
     const t = try r.target();
     defer t.deinit();
     const view = try t.createView(.{});
     defer view.deinit();
-    const with = r.has(.indirect_first_instance);
     const module = try r.shader(wgz_shaders.acid_instanced_quads);
     defer module.deinit();
     const pipe = try r.pipeline(module, .{});
@@ -692,20 +706,35 @@ fn indirectTile(r: *Recorder) Error!void {
     defer indices.deinit();
     for (indices.mappedRangeMut(u32, 0, 6).?, 0..) |*x, i| x.* = @intCast(i);
     indices.unmap();
+    // The plain records, the indexed one, a second indexed one a count of 1 leaves out, and that count.
     const record_bytes = @sizeOf(@TypeOf(indirect_draws));
-    const args = try r.mappedBuffer(record_bytes + @sizeOf(@TypeOf(indirect_indexed)), .{ .indirect = true });
+    const indexed_bytes = @sizeOf(@TypeOf(indirect_indexed));
+    const args = try r.mappedBuffer(record_bytes + 2 * indexed_bytes + 4, .{ .indirect = true });
     defer args.deinit();
     @memcpy(args.mappedRangeMut(u32, 0, 8).?, std.mem.bytesAsSlice(u32, std.mem.asBytes(&indirect_draws)));
-    @memcpy(args.mappedRangeMut(u32, record_bytes, 5).?, &indirect_indexed);
+    const tail = args.mappedRangeMut(u32, record_bytes, 11).?;
+    @memcpy(tail[0..5], &indirect_indexed);
+    tail[5..10].* = .{ 6, 4, 0, 0, 0 };
+    tail[10] = 1;
     args.unmap();
     const pass = try r.clearPass(view, .{ .r = 0.2, .g = 0.2, .b = 0.2, .a = 1 });
     pass.setPipeline(pipe);
     pass.setIndexBuffer(indices, .uint32, 0, gpu.whole_size);
-    for (indirect_draws, 0..) |d, k| {
-        if (with) pass.drawIndirect(args, k * 16) else pass.draw(d[0], d[1], d[2], d[3]);
-    }
     const ix = indirect_indexed;
-    if (with) pass.drawIndexedIndirect(args, record_bytes) else pass.drawIndexed(ix[0], ix[1], ix[2], @bitCast(ix[3]), ix[4]);
+    switch (how) {
+        .direct => {
+            for (indirect_draws) |d| pass.draw(d[0], d[1], d[2], d[3]);
+            pass.drawIndexed(ix[0], ix[1], ix[2], @bitCast(ix[3]), ix[4]);
+        },
+        .indirect => {
+            for (0..indirect_draws.len) |k| pass.drawIndirect(args, k * 16);
+            pass.drawIndexedIndirect(args, record_bytes);
+        },
+        .multi => {
+            pass.multiDrawIndirect(args, 0, indirect_draws.len);
+            pass.multiDrawIndexedIndirectCount(args, record_bytes, args, record_bytes + 2 * indexed_bytes, 2);
+        },
+    }
     pass.end();
     pass.deinit();
     r.emit(t);
@@ -844,6 +873,7 @@ pub const scenes = [_]Scene{
         .{ .name = "r8_storage", .record = r8StorageTile },
         .{ .name = "immediates", .record = immediatesTile },
         .{ .name = "indirect", .record = indirectTile },
+        .{ .name = "multi_draw", .record = multiDrawTile },
     } },
 };
 

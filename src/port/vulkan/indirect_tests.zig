@@ -124,7 +124,8 @@ test "an indirect draw's buffer needs the INDIRECT usage, an offset on 4 bytes a
     try expectContains(drawError(s, args, 2, false, false), "wgpuRenderPassEncoderDrawIndirect: the indirect offset 2 is not a multiple of 4");
     try expectContains(drawError(s, args, 12, false, false), "the 16 bytes of arguments at offset 12 run past the indirect buffer's 24 bytes");
     try expectContains(drawError(s, args, 8, true, true), "wgpuRenderPassEncoderDrawIndexedIndirect: the 20 bytes of arguments at offset 8 run past");
-    try expectContains(drawError(s, no_usage, 0, false, false), "the indirect buffer lacks the INDIRECT usage");
+    // The usage is validation's; the state, alignment and bounds are kept in every build.
+    if (errors_mod.validation) try expectContains(drawError(s, no_usage, 0, false, false), "the indirect buffer lacks the INDIRECT usage");
     port.wgpuBufferDestroy(no_usage);
     try expectContains(drawError(s, no_usage, 0, false, false), "the indirect buffer: the buffer was destroyed");
     port.wgpuBufferRelease(no_usage);
@@ -175,13 +176,14 @@ test "an indirect dispatch's buffer is checked as a draw's, and a group that wri
     const group = ct.groupOf(&rig, bgl, &.{ct.bufEntry(0, args, 0, whole)});
     const other = rig.buffer(c.WGPUBufferUsage_Storage, 16);
     const other_group = ct.groupOf(&rig, bgl, &.{ct.bufEntry(0, other, 0, whole)});
-    const cases = [_]struct { group: c.WGPUBindGroup, offset: u64, err: []const u8 }{
+    const cases = [_]struct { group: c.WGPUBindGroup, offset: u64, err: []const u8, validation: bool = false }{
         .{ .group = other_group, .offset = 4, .err = "" },
         .{ .group = other_group, .offset = 6, .err = "wgpuComputePassEncoderDispatchWorkgroupsIndirect: the indirect offset 6 is not a multiple of 4" },
         .{ .group = other_group, .offset = 8, .err = "the 12 bytes of arguments at offset 8 run past the indirect buffer's 16 bytes" },
-        .{ .group = group, .offset = 0, .err = "binding 0 of group 0 writes the indirect buffer, which the call reads" },
+        .{ .group = group, .offset = 0, .err = "binding 0 of group 0 writes the indirect buffer, which the call reads", .validation = true },
     };
     for (cases) |k| {
+        if (k.validation and !errors_mod.validation) continue;
         const enc = rig.encoder();
         const pass = port.wgpuCommandEncoderBeginComputePass(enc, null);
         port.wgpuComputePassEncoderSetPipeline(pass, p.pipe);
@@ -364,6 +366,30 @@ test "an indirect dispatch goes through the pre-pass with the workgroup limit, a
     try rig.deinit();
 }
 
+test "the scratch stays within the device's storage binding, and a pass whose jobs need more is refused as out of memory" {
+    var rig: Rig = undefined;
+    try rig.initWith(.{}, std.heap.page_allocator, true, &first_instance);
+    rig.device.limits.maxStorageBufferBindingSize = 6000;
+    const s: Scene = .init(&rig);
+    const args = argsBuffer(&rig, indirect_usage, &.{ 3, 1, 0, 0, 0 });
+    for ([_]u32{ 110, 160 }) |draws| {
+        const enc = rig.encoder();
+        const pass = s.begin(enc, true);
+        for (0..draws) |_| port.wgpuRenderPassEncoderDrawIndexedIndirect(pass, args, 0);
+        endPass(pass);
+        _ = tt.submit(&rig, enc);
+        tt.poll(&rig);
+    }
+    // 110 jobs of 10 words are 4400 bytes: the scratch would double to 8 KiB, and takes the 6000 bytes the binding allows. 160
+    // need 6400.
+    try t.expectEqual(@as(u64, 6000), rig.device.prepass.scratch.?.buffer.size);
+    try expectContains(rig.lastError(), "out of memory");
+    try t.expectEqual(@as(u32, 110), fake.seen.indirect_draws);
+    port.wgpuBufferRelease(args);
+    s.deinit();
+    try rig.deinit();
+}
+
 test "the scratch grows to the largest pass's jobs, and the smaller one goes once its submission is done" {
     var rig: Rig = undefined;
     try rig.initWith(.{}, std.heap.page_allocator, true, &first_instance);
@@ -387,7 +413,6 @@ test "the scratch grows to the largest pass's jobs, and the smaller one goes onc
 }
 
 test "the Vulkan adapter reports indirect_first_instance where the device has drawIndirectFirstInstance" {
-    const vk_adapter = @import("adapter.zig");
     var d: vk_adapter.Description = .{};
     try t.expect(vk_adapter.featuresFor(&d).contains(.indirect_first_instance));
     d.features.draw_indirect_first_instance = false;
@@ -397,4 +422,212 @@ test "the Vulkan adapter reports indirect_first_instance where the device has dr
 test "an indirect buffer can be copied from: the pre-pass copies its records" {
     const vk_buffer = @import("buffer.zig");
     try t.expect(vk_buffer.vkUsage(c.WGPUBufferUsage_Indirect) & vc.VK_BUFFER_USAGE_TRANSFER_SRC_BIT != 0);
+}
+
+// ---------------------------------------------------------------- N7: multi-draw
+
+const ext = @import("../ext.zig");
+const errors_mod = @import("../errors.zig");
+const vk_adapter = @import("adapter.zig");
+
+const multi = [_]c.WGPUFeatureName{ @backingInt(adapter_mod.Feature.multi_draw_indirect), @backingInt(adapter_mod.Feature.indirect_first_instance) };
+const multi_count = [_]c.WGPUFeatureName{ @backingInt(adapter_mod.Feature.multi_draw_indirect), @backingInt(adapter_mod.Feature.multi_draw_indirect_count), @backingInt(adapter_mod.Feature.indirect_first_instance) };
+
+/// A rig whose device has `features`, on the Vulkan 1.3 path whatever `WGZ_VK_FORCE_1_1` says: `multi_draw_indirect_count` is a
+/// Vulkan 1.2 feature, which a device on the 1.1 path does not have.
+fn rigOn13(rig: *Rig, features: []const c.WGPUFeatureName) !void {
+    const vk_device = @import("device.zig");
+    vk_device.force_fallback = false;
+    defer vk_device.force_fallback = null;
+    try rig.initWith(.{}, std.heap.page_allocator, true, features);
+}
+
+/// How one pass of `multiDraw` draws: which call, from `buf` at `offset`, `max` records, and the count buffer of a `Count` form.
+const Multi = struct {
+    indexed: bool = false,
+    buf: c.WGPUBuffer,
+    offset: u64 = 0,
+    max: u32,
+    count: ?struct { buf: c.WGPUBuffer, offset: u64 = 0 } = null,
+};
+
+/// The finish error of one pass of `s` making the multi-draw `m` (or "" for none); a pass without one is submitted.
+fn multiDraw(s: Scene, m: Multi) []const u8 {
+    const enc = s.rig.encoder();
+    const pass = s.begin(enc, m.indexed);
+    if (m.count) |cnt| {
+        if (m.indexed) ext.renderPassMultiDrawIndexedIndirectCount(pass, m.buf, m.offset, cnt.buf, cnt.offset, m.max) else ext.renderPassMultiDrawIndirectCount(pass, m.buf, m.offset, cnt.buf, cnt.offset, m.max);
+    } else if (m.indexed) ext.renderPassMultiDrawIndexedIndirect(pass, m.buf, m.offset, m.max) else ext.renderPassMultiDrawIndirect(pass, m.buf, m.offset, m.max);
+    endPass(pass);
+    const before = s.rig.errorCount();
+    const cb = port.wgpuCommandEncoderFinish(enc, null);
+    port.wgpuCommandEncoderRelease(enc);
+    if (s.rig.errorCount() != before) {
+        port.wgpuCommandBufferRelease(cb);
+        return s.rig.lastError();
+    }
+    port.wgpuQueueSubmit(s.rig.queue, 1, &[_]c.WGPUCommandBuffer{cb});
+    port.wgpuCommandBufferRelease(cb);
+    tt.poll(s.rig);
+    return "";
+}
+
+test "a multi-draw on a device without its feature stops before the driver, reported where the build validates (also with -Dport-validation=false)" {
+    var rig: Rig = undefined;
+    try rig.initWith(.{}, std.heap.page_allocator, true, &first_instance);
+    const s: Scene = .init(&rig);
+    const args = argsBuffer(&rig, indirect_usage, &.{ 3, 1, 0, 0, 3, 1, 0, 0 });
+    const count = argsBuffer(&rig, indirect_usage, &.{1});
+    for ([_]Multi{ .{ .buf = args, .max = 2 }, .{ .buf = args, .max = 2, .count = .{ .buf = count } } }, [_][]const u8{ "the feature multi_draw_indirect", "the feature multi_draw_indirect_count" }) |m, feature| {
+        const before = rig.errorCount();
+        try t.expectEqualStrings("", multiDraw(s, m));
+        if (errors_mod.validation) {
+            try t.expectEqual(before + 1, rig.errorCount());
+            try expectContains(rig.lastError(), feature);
+        } else try t.expectEqual(before, rig.errorCount());
+    }
+    try t.expectEqual(@as(u32, 0), fake.seen.indirect_draws);
+    try t.expectEqual(@as(u32, 0), gpu.log.violations);
+    port.wgpuBufferRelease(count);
+    port.wgpuBufferRelease(args);
+    s.deinit();
+    try rig.deinit();
+}
+
+test "the fake counts a multi-draw that reaches the driver on a device without multiDrawIndirect or drawIndirectCount enabled (N1's acceptance)" {
+    var rig: Rig = undefined;
+    try rig.initWith(.{}, std.heap.page_allocator, true, &first_instance);
+    // Past the port's kept check, as a call would be without it: the core device is given the features its Vulkan device was not
+    // made with.
+    rig.device.features.insert(.multi_draw_indirect);
+    rig.device.features.insert(.multi_draw_indirect_count);
+    rig.device.native_limits.max_multi_draw_count = 16;
+    const s: Scene = .init(&rig);
+    const args = argsBuffer(&rig, indirect_usage, &.{ 3, 1, 0, 0, 3, 1, 0, 0 });
+    const count = argsBuffer(&rig, indirect_usage, &.{2});
+    try t.expectEqual(@as(vc.VkBool32, 0), fake.seen.core_features.multiDrawIndirect);
+    try t.expect(!fake.seen.draw_indirect_count_enabled);
+    try t.expectEqualStrings("", multiDraw(s, .{ .buf = args, .max = 2 }));
+    try t.expectEqual(@as(u32, 1), gpu.log.violations);
+    try t.expectEqualStrings("", multiDraw(s, .{ .buf = args, .max = 2, .count = .{ .buf = count } }));
+    try t.expectEqual(@as(u32, 2), gpu.log.violations);
+    gpu.log.violations = 0;
+    port.wgpuBufferRelease(count);
+    port.wgpuBufferRelease(args);
+    s.deinit();
+    try rig.deinit();
+}
+
+test "a multi-draw's records and count buffer are checked as an indirect draw's buffer, and its count against nativeLimits" {
+    var rig: Rig = undefined;
+    try rigOn13(&rig, &multi_count);
+    const s: Scene = .init(&rig);
+    const args = argsBuffer(&rig, indirect_usage, &.{ 3, 1, 0, 0, 3, 1, 0, 0, 0 });
+    const count = argsBuffer(&rig, indirect_usage, &.{ 2, 2 });
+    const no_usage = rig.buffer(c.WGPUBufferUsage_CopyDst, 16);
+    const most = ext.deviceNativeLimits(rig.dev).max_multi_draw_count;
+    try t.expectEqual(@min(vk_adapter.typicalLimits().maxDrawIndirectCount, adapter_mod.max_multi_draw_count), most);
+    const cases = [_]struct { m: Multi, err: []const u8, validation: bool = false }{
+        .{ .m = .{ .buf = args, .offset = 4, .max = 2 }, .err = "" },
+        .{ .m = .{ .buf = args, .offset = 8, .max = 2 }, .err = "wgzRenderPassMultiDrawIndirect: the 32 bytes of arguments at offset 8 run past the indirect buffer's 36 bytes" },
+        .{ .m = .{ .indexed = true, .buf = args, .max = 2 }, .err = "the 40 bytes of arguments at offset 0 run past" },
+        .{ .m = .{ .buf = args, .max = most + 1 }, .err = "is above nativeLimits().max_multi_draw_count" },
+        .{ .m = .{ .buf = args, .max = 0 }, .err = "" },
+        .{ .m = .{ .buf = args, .max = 2, .count = .{ .buf = count, .offset = 4 } }, .err = "" },
+        .{ .m = .{ .buf = args, .max = 2, .count = .{ .buf = count, .offset = 6 } }, .err = "wgzRenderPassMultiDrawIndirectCount: the count buffer: the indirect offset 6 is not a multiple of 4" },
+        .{ .m = .{ .buf = args, .max = 2, .count = .{ .buf = count, .offset = 8 } }, .err = "the count buffer: the 4 bytes of arguments at offset 8 run past" },
+        .{ .m = .{ .buf = args, .max = 2, .count = .{ .buf = no_usage } }, .err = "the count buffer: the indirect buffer lacks the INDIRECT usage", .validation = true },
+    };
+    for (cases) |k| {
+        if (k.validation and !errors_mod.validation) continue;
+        const got = multiDraw(s, k.m);
+        if (k.err.len == 0) try t.expectEqualStrings("", got) else try expectContains(got, k.err);
+    }
+    port.wgpuBufferRelease(no_usage);
+    port.wgpuBufferRelease(count);
+    port.wgpuBufferRelease(args);
+    s.deinit();
+    try rig.deinit();
+}
+
+test "nativeLimits().max_multi_draw_count is the adapter's with multi_draw_indirect and 0 without" {
+    var rig: Rig = undefined;
+    try rig.init(.{});
+    try t.expectEqual(@as(u32, 0), ext.deviceNativeLimits(rig.dev).max_multi_draw_count);
+    try rig.deinit();
+    var d: vk_adapter.Description = .{};
+    d.limits.maxDrawIndirectCount = 300;
+    try t.expectEqual(@as(u32, 300), vk_adapter.multiDrawCountOf(&d));
+    d.limits.maxDrawIndirectCount = std.math.maxInt(u32);
+    try t.expectEqual(adapter_mod.max_multi_draw_count, vk_adapter.multiDrawCountOf(&d));
+}
+
+test "the Vulkan adapter reports multi_draw_indirect with multiDrawIndirect, and _count with drawIndirectCount too" {
+    var d: vk_adapter.Description = .{};
+    try t.expect(vk_adapter.featuresFor(&d).contains(.multi_draw_indirect));
+    try t.expect(vk_adapter.featuresFor(&d).contains(.multi_draw_indirect_count));
+    d.features.draw_indirect_count = false;
+    try t.expect(vk_adapter.featuresFor(&d).contains(.multi_draw_indirect));
+    try t.expect(!vk_adapter.featuresFor(&d).contains(.multi_draw_indirect_count));
+    d.features.multi_draw_indirect = false;
+    d.features.draw_indirect_count = true;
+    try t.expect(!vk_adapter.featuresFor(&d).contains(.multi_draw_indirect));
+    try t.expect(!vk_adapter.featuresFor(&d).contains(.multi_draw_indirect_count));
+}
+
+test "a plain multi-draw is one vkCmdDrawIndirect of its records, and its Count form vkCmdDrawIndirectCount, on a device enabling their features" {
+    var rig: Rig = undefined;
+    try rigOn13(&rig, &multi_count);
+    const s: Scene = .init(&rig);
+    const args = argsBuffer(&rig, indirect_usage, &.{ 3, 1, 0, 0, 6, 2, 3, 1, 9, 1, 2, 2 });
+    const count = argsBuffer(&rig, indirect_usage, &.{2});
+    try t.expectEqual(@as(vc.VkBool32, 1), fake.seen.core_features.multiDrawIndirect);
+    try t.expect(fake.seen.draw_indirect_count_enabled);
+    try t.expectEqualStrings("", multiDraw(s, .{ .buf = args, .max = 3 }));
+    try t.expectEqual(@as(usize, 3), gpu.log.draws);
+    for (gpu.log.draw_log[0..3], [_][2]u32{ .{ 3, 0 }, .{ 6, 1 }, .{ 9, 2 } }) |d, want| {
+        try t.expectEqual(want[0], d.?.count);
+        try t.expectEqual(want[1], d.?.first_instance);
+    }
+    // At most 3, of which the count buffer says 2.
+    try t.expectEqualStrings("", multiDraw(s, .{ .buf = args, .max = 3, .count = .{ .buf = count } }));
+    try t.expectEqual(@as(usize, 5), gpu.log.draws);
+    try t.expectEqual(@as(usize, 0), gpu.log.dispatches);
+    try t.expectEqual(@as(u32, 0), gpu.log.violations);
+    port.wgpuBufferRelease(count);
+    port.wgpuBufferRelease(args);
+    s.deinit();
+    try rig.deinit();
+}
+
+test "an indexed multi-draw goes through the pre-pass with its records and its count, and draws from the scratch" {
+    var rig: Rig = undefined;
+    try rigOn13(&rig, &multi_count);
+    const s: Scene = .init(&rig);
+    const args = argsBuffer(&rig, indirect_usage, &.{ 3, 1, 0, 0, 0, 3, 1, 3, 0, 0, 3, 1, 0, 0, 1 });
+    const count = argsBuffer(&rig, indirect_usage, &.{ 0, 2 });
+    try t.expectEqualStrings("", multiDraw(s, .{ .indexed = true, .buf = args, .max = 3, .count = .{ .buf = count, .offset = 4 } }));
+    // 3 records of 5 words and the count read from word 0; then 3 written, and the clamped count after them.
+    try t.expectEqual(indirect.Params{ .src = 0, .dst = 16, .count = 3, .stride = 5, .kind = 1, .first_instance = 1, .limit = 6, .constants = 0, .count_src = 15, .count_dst = 31 }, lastJob());
+    try t.expectEqual(@as(usize, 1), gpu.log.dispatches);
+    try t.expectEqual(@as(u32, 1), fake.seen.indirect_draws);
+    try t.expectEqual(@as(u32, 0), gpu.log.violations);
+    port.wgpuBufferRelease(count);
+    port.wgpuBufferRelease(args);
+    s.deinit();
+    try rig.deinit();
+}
+
+test "an adapter whose device takes the Vulkan 1.1 path does not report multi_draw_indirect_count, a Vulkan 1.2 feature" {
+    const vk_device = @import("device.zig");
+    for ([_]bool{ true, false }) |fallback| {
+        vk_device.force_fallback = fallback;
+        defer vk_device.force_fallback = null;
+        var rig: Rig = undefined;
+        try rig.init(.{});
+        const count: c.WGPUFeatureName = @backingInt(adapter_mod.Feature.multi_draw_indirect_count);
+        try t.expectEqual(!fallback, port.wgpuAdapterHasFeature(rig.adapter, count) != 0);
+        try t.expect(port.wgpuAdapterHasFeature(rig.adapter, @backingInt(adapter_mod.Feature.multi_draw_indirect)) != 0);
+        try rig.deinit();
+    }
 }

@@ -351,6 +351,8 @@ pub const DeviceDispatch = Dispatch(&.{
     "vkCmdEndRendering",
     "vkCmdPipelineBarrier2",
     "vkQueueSubmit2",
+    "vkCmdDrawIndirectCount",
+    "vkCmdDrawIndexedIndirectCount",
     "vkCmdWriteTimestamp2",
     // Present only when the device was created with `VK_KHR_swapchain`.
     "vkCreateSwapchainKHR",

@@ -544,15 +544,17 @@ pub fn drawIndexed(_: *Device, cmd: Commands, index_count: u32, instance_count: 
     d3d.invoke(cmd.list, "DrawIndexedInstanced", .{ index_count, instance_count, first_index, base_vertex, first_instance });
 }
 
-/// Draws one record of arguments in `buf` at `offset` (`indexed` or not, as `drawIndexed` sets up for one): `ExecuteIndirect`, led
-/// by the system constants (`constants`, with the pipeline's signature) or not (the device's).
-pub fn drawIndirect(dev: *Device, cmd: Commands, buf: *const d3d_buffer.Buffer, offset: u64, indexed: bool, constants: bool) void {
+/// Draws the records of `d` (indexed or not, as `drawIndexed` sets up for one): `ExecuteIndirect` of at most `d.max` records and
+/// the count buffer, each led by the system constants (`d.constants`, with the pipeline's signature) or not (the device's).
+pub fn drawIndirect(dev: *Device, cmd: Commands, d: hal.IndirectDrawOf(d3d_buffer.Buffer)) void {
     const p = cmd.pipeline.?;
-    if (indexed) setState(cmd, p.stateFor(cmd.index_format));
+    if (d.indexed) setState(cmd, p.stateFor(cmd.index_format));
     setVertexBuffers(cmd);
-    const k: usize = @intFromBool(indexed);
-    const sig = if (constants) p.signatures.?[k] else dev.signatures[k];
-    d3d.invoke(cmd.list, "ExecuteIndirect", .{ sig, @as(dc.UINT, 1), buf.resource, offset, @as(?*dc.ID3D12Resource, null), @as(u64, 0) });
+    const k: usize = @intFromBool(d.indexed);
+    const sig = if (d.constants) p.signatures.?[k] else dev.signatures[k];
+    const count: ?*dc.ID3D12Resource = if (d.count) |cnt| cnt.buffer.resource else null;
+    const count_offset: u64 = if (d.count) |cnt| cnt.offset else 0;
+    d3d.invoke(cmd.list, "ExecuteIndirect", .{ sig, @as(dc.UINT, d.max), d.buffer.resource, d.offset, count, count_offset });
 }
 
 // ---------------------------------------------------------------- queries

@@ -577,6 +577,67 @@ fn indirectIndices(g: Gpu, with_feature: bool) !void {
     };
 }
 
+/// `builtinIndices`' draws as multi-draws: the plain draw and one of no instances in one `multiDrawIndirect`, the indexed draw
+/// from a `multiDrawIndexedIndirectCount` of two records whose count says 1. Each goes through the pre-pass (`index_points` reads
+/// the built-ins) and `ExecuteIndirect` of the most and, for the second, the count the pre-pass wrote.
+fn multiIndices(g: Gpu) !void {
+    const tex = g.texture(.{ .width = 16, .height = 4 });
+    defer port.wgpuTextureRelease(tex);
+    const view = viewOf(tex);
+    defer port.wgpuTextureViewRelease(view);
+    const p = g.pipeline(.{ .code = shaders.index_points, .topology = c.WGPUPrimitiveTopology_PointList });
+    defer port.wgpuRenderPipelineRelease(p);
+    const ix = g.filled(c.WGPUBufferUsage_Index, std.mem.sliceAsBytes(&[_]u32{ 0, 1 }));
+    defer port.wgpuBufferRelease(ix);
+    const plain = g.filled(c.WGPUBufferUsage_Indirect, std.mem.sliceAsBytes(&[_]u32{ 2, 2, 3, 1, 5, 0, 0, 0 }));
+    defer port.wgpuBufferRelease(plain);
+    const indexed = g.filled(c.WGPUBufferUsage_Indirect, std.mem.sliceAsBytes(&[_]u32{ 2, 1, 0, 9, 0, 2, 2, 0, 0, 0, 1 }));
+    defer port.wgpuBufferRelease(indexed);
+    const before = fake.seen.indirect_executes;
+    const enc = port.wgpuDeviceCreateCommandEncoder(g.dev, null);
+    const pass = begin(enc, &.{color(view, c.WGPULoadOp_Clear, c.WGPUStoreOp_Store, .{})}, null);
+    port.wgpuRenderPassEncoderSetPipeline(pass, p);
+    ext.renderPassMultiDrawIndirect(pass, plain, 0, 2);
+    port.wgpuRenderPassEncoderSetIndexBuffer(pass, ix, c.WGPUIndexFormat_Uint32, 0, whole);
+    ext.renderPassMultiDrawIndexedIndirectCount(pass, indexed, 0, indexed, 40, 2);
+    end(pass);
+    g.submit(enc);
+    var px: [16 * 4 * 4]u8 = undefined;
+    try g.readTexture(tex, 0, 16, 4, 4, &px);
+    try g.noErrors();
+    if (g.fake) return t.expectEqual(before + 2, fake.seen.indirect_executes);
+    for (0..4) |y| for (0..16) |x| {
+        const lit = (y >= 1 and y <= 2 and (x == 3 or x == 4)) or (y == 0 and (x == 9 or x == 10));
+        const want: [4]u8 = if (lit) .{ @intCast(x), @intCast(y), 0, 255 } else .{ 0, 0, 0, 0 };
+        t.expectEqualSlices(u8, &want, px[(y * 16 + x) * 4 ..][0..4]) catch |e| {
+            std.debug.print("pixel ({d}, {d})\n", .{ x, y });
+            return e;
+        };
+    };
+}
+
+const multi_features = [_]c.WGPUFeatureName{ c.WGPUFeatureName_IndirectFirstInstance, @backingInt(@import("../adapter.zig").Feature.multi_draw_indirect_count) };
+
+test "multi-draws on the fake: pre-pass, then ExecuteIndirect of the most and the count" {
+    var rig: Rig = undefined;
+    try initFake(&rig, .{}, &multi_features);
+    try multiIndices(.ofD3d(&rig));
+    try endRig(&rig);
+}
+
+test "multi-draws on the system's D3D12, on the GPU and on WARP: the points land where the single draws put them (skips off Windows)" {
+    if (comptime !d3d.is_windows) return error.SkipZigTest;
+    for ([_]c.WGPURequestAdapterOptions{ bt.d3d12_only, bt.warp_only }) |options| {
+        var rig: Rig = undefined;
+        try initD3d(&rig, try instance_mod.createSystem(), options, &multi_features);
+        defer rig.deinit();
+        multiIndices(.ofD3d(&rig)) catch |e| {
+            std.debug.print("on {s}\n", .{if (options.forceFallbackAdapter != 0) "WARP" else "the GPU"});
+            return e;
+        };
+    }
+}
+
 const first_instance_feature = [_]c.WGPUFeatureName{c.WGPUFeatureName_IndirectFirstInstance};
 
 fn firstInstanceIf(with: bool) []const c.WGPUFeatureName {

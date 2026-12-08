@@ -50,16 +50,19 @@ pub const no_count: u32 = 0xffff_ffff;
 /// Invocations per workgroup of the pre-pass shader.
 const workgroup_size = 64;
 
-/// One job of a batch: copy `bytes` of `source` from `source_offset` to the word `params.src` of the scratch, then rewrite them.
+/// One job of a batch: copy `bytes` of `source` from `source_offset` to the word `params.src` of the scratch (and a multi-draw's
+/// count word from `count_source` to `params.count_src`), then rewrite them.
 pub const Job = struct {
     source: *Buffer,
     source_offset: u64,
     bytes: u32,
+    count_source: ?encoder.IndirectCount = null,
     params: Params,
 
-    /// The scratch's words the job uses, read and written.
+    /// The scratch's words the job uses, read and written: the records and the count word each way.
     pub fn words(self: Job) u32 {
-        return self.bytes / 4 + self.outWords();
+        const count: u32 = @intFromBool(self.count_source != null);
+        return self.bytes / 4 + self.outWords() + 2 * count;
     }
 
     /// The words of the records the job writes.
@@ -70,6 +73,11 @@ pub const Job = struct {
     /// The byte offset in the scratch of the first record written, for the draw or dispatch.
     pub fn outOffset(self: Job) u64 {
         return @as(u64, self.params.dst) * 4;
+    }
+
+    /// The byte offset in the scratch of the count written, for a multi-draw that reads one.
+    pub fn countOffset(self: Job) u64 {
+        return @as(u64, self.params.count_dst) * 4;
     }
 };
 
@@ -118,16 +126,22 @@ pub const Walk = struct {
         const first_instance = self.dev.features.contains(.indirect_first_instance);
         // A plain draw is the driver's to run as it stands when nothing needs checking and the backend wants no constants.
         if (kind == .draw and first_instance and constants == 0) return null;
-        const in_words = kind.size() / 4;
+        const rec = kind.size() / 4;
+        const counted: u32 = @intFromBool(i.count != null);
+        const read = rec * i.max + counted;
         const j: Job = .{
             .source = i.buffer,
             .source_offset = i.offset,
-            .bytes = kind.size(),
+            .bytes = kind.size() * i.max,
+            .count_source = i.count,
             .params = .{
                 .src = self.used,
-                .dst = self.used + in_words,
-                .stride = in_words,
-                .kind = @intFromEnum(kind),
+                .dst = self.used + read,
+                .count = i.max,
+                .stride = rec,
+                .count_src = if (i.count != null) self.used + rec * i.max else no_count,
+                .count_dst = if (i.count != null) self.used + read + i.max * (rec + constants) else 0,
+                .kind = @backingInt(kind),
                 .first_instance = @intFromBool(first_instance),
                 .limit = switch (kind) {
                     .draw => 0,
@@ -181,11 +195,15 @@ pub const Prepass = struct {
     /// the last that may use it, is done. Caller holds the device mutex.
     pub fn prepare(self: *Prepass, dev: *Device, words: u32, serial: u64) (hal.Error || error{OutOfMemory})!void {
         if (words == 0) return;
-        if (self.pipeline == null) self.pipeline = try makePipeline(dev);
         const bytes = @as(u64, words) * 4;
+        // The pre-pass binds the scratch whole. A batch beyond the device's storage binding (more than some million records in
+        // one render pass) is refused as out of memory.
+        if (bytes > dev.limits.maxStorageBufferBindingSize) return error.OutOfDeviceMemory;
+        if (self.pipeline == null) self.pipeline = try makePipeline(dev);
         if (self.scratch) |s| if (s.buffer.size >= bytes) return;
         var size = min_bytes;
         while (size < bytes) size *= 2;
+        size = @min(size, dev.limits.maxStorageBufferBindingSize);
         const usage: u64 = c.WGPUBufferUsage_Storage | c.WGPUBufferUsage_Indirect | c.WGPUBufferUsage_CopyDst;
         const made = try dev.createBufferLocked(size, usage, .device_local);
         errdefer dev.freeBufferLocked(made, 0);
@@ -255,13 +273,20 @@ pub const Prepass = struct {
         while (sources.next()) |j| {
             scope.add(.copy_src, j.source.tracker.use(.copy_src), &j.source.hal.?);
             j.source.last_use_serial = serial;
+            const cnt = j.count_source orelse continue;
+            scope.add(.copy_src, cnt.buffer.tracker.use(.copy_src), &cnt.buffer.hal.?);
+            cnt.buffer.last_use_serial = serial;
         }
         // Room for a scope's buffers, as a dispatch's batch has (`translate.zig`).
         var into: hal.Barriers(bind_group_mod.max_bound_textures + 1) = .init(&dev.hal);
         into.addScope(&scope);
         dev.hal.emitBarriers(cmd, &into);
         var copies = jobs;
-        while (copies.next()) |j| dev.hal.copyBuffer(cmd, &j.source.hal.?, j.source_offset, &scratch.hal.?, @as(u64, j.params.src) * 4, j.bytes);
+        while (copies.next()) |j| {
+            dev.hal.copyBuffer(cmd, &j.source.hal.?, j.source_offset, &scratch.hal.?, @as(u64, j.params.src) * 4, j.bytes);
+            const cnt = j.count_source orelse continue;
+            dev.hal.copyBuffer(cmd, &cnt.buffer.hal.?, cnt.offset, &scratch.hal.?, @as(u64, j.params.count_src) * 4, 4);
+        }
         const p = &self.pipeline.?;
         dev.hal.bindComputePipeline(cmd, &p.pipeline);
         dev.hal.bindGroup(cmd, true, &p.layout, 0, &self.scratch.?.group);
@@ -316,5 +341,10 @@ test "a job's words hold its records read and written, the written ones led by t
     try std.testing.expectEqual(@as(u64, 56), draw.outOffset());
     const dispatch: Job = .{ .source = undefined, .source_offset = 0, .bytes = 12, .params = .{ .src = 0, .dst = 3, .stride = 3, .kind = 2, .first_instance = 1, .limit = 65535, .constants = 0 } };
     try std.testing.expectEqual(@as(u32, 6), dispatch.words());
+    var counted = draw;
+    counted.count_source = .{ .buffer = undefined, .offset = 0 };
+    counted.params.count_dst = 20;
+    try std.testing.expectEqual(@as(u32, 4 + 6 + 2), counted.words());
+    try std.testing.expectEqual(@as(u64, 80), counted.countOffset());
     try std.testing.expectEqual(@as(usize, 40), @sizeOf(Params));
 }
