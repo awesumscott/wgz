@@ -90,7 +90,8 @@ pub fn vertexFormat(f: c.WGPUVertexFormat) vc.VkFormat {
     };
 }
 
-/// The Vulkan blend factor of `f`, or null for a value the port does not do (dual-source factors, or none).
+/// The Vulkan blend factor of `f`, or null for a value that names none. The dual-source factors read the fragment shader's second
+/// source (`@blend_src(1)`).
 pub fn blendFactor(f: c.WGPUBlendFactor) ?vc.VkBlendFactor {
     return switch (f) {
         c.WGPUBlendFactor_Zero => vc.VK_BLEND_FACTOR_ZERO,
@@ -106,6 +107,10 @@ pub fn blendFactor(f: c.WGPUBlendFactor) ?vc.VkBlendFactor {
         c.WGPUBlendFactor_SrcAlphaSaturated => vc.VK_BLEND_FACTOR_SRC_ALPHA_SATURATE,
         c.WGPUBlendFactor_Constant => vc.VK_BLEND_FACTOR_CONSTANT_COLOR,
         c.WGPUBlendFactor_OneMinusConstant => vc.VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR,
+        c.WGPUBlendFactor_Src1 => vc.VK_BLEND_FACTOR_SRC1_COLOR,
+        c.WGPUBlendFactor_OneMinusSrc1 => vc.VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR,
+        c.WGPUBlendFactor_Src1Alpha => vc.VK_BLEND_FACTOR_SRC1_ALPHA,
+        c.WGPUBlendFactor_OneMinusSrc1Alpha => vc.VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA,
         else => null,
     };
 }
@@ -250,6 +255,9 @@ pub fn createRenderPipeline(dev: *Device, src: *const render_pipeline.Source) (h
         .cullMode = cullMode(src.cull),
         .frontFace = if (src.front_cw) vc.VK_FRONT_FACE_CLOCKWISE else vc.VK_FRONT_FACE_COUNTER_CLOCKWISE,
         .lineWidth = 1,
+        // Unclipped depth (`depth_clip_control`): with the clamp on and no `VK_EXT_depth_clip_enable` state, Vulkan does not
+        // clip against the depth planes and clamps each fragment's depth into the viewport's range, which is WebGPU's meaning.
+        .depthClampEnable = @intFromBool(src.unclipped_depth),
     };
     if (src.depth_stencil) |ds| {
         raster.depthBiasEnable = @intFromBool(ds.*.depthBias != 0 or ds.*.depthBiasSlopeScale != 0 or ds.*.depthBiasClamp != 0);
@@ -373,6 +381,10 @@ test "blend factors and operations map to Vulkan's" {
         .{ c.WGPUBlendFactor_DstAlpha, vc.VK_BLEND_FACTOR_DST_ALPHA },
         .{ c.WGPUBlendFactor_OneMinusDstAlpha, vc.VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA },
         .{ c.WGPUBlendFactor_OneMinusConstant, vc.VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR },
+        .{ c.WGPUBlendFactor_Src1, vc.VK_BLEND_FACTOR_SRC1_COLOR },
+        .{ c.WGPUBlendFactor_OneMinusSrc1, vc.VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR },
+        .{ c.WGPUBlendFactor_Src1Alpha, vc.VK_BLEND_FACTOR_SRC1_ALPHA },
+        .{ c.WGPUBlendFactor_OneMinusSrc1Alpha, vc.VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA },
     };
     for (all) |e| {
         try testing.expectEqual(@as(?vc.VkBlendFactor, e[1]), blendFactor(e[0]));
@@ -380,7 +392,6 @@ test "blend factors and operations map to Vulkan's" {
     }
     try testing.expectEqual(@as(?vc.VkBlendOp, vc.VK_BLEND_OP_SUBTRACT), blendOp(c.WGPUBlendOperation_Subtract));
     try testing.expectEqual(@as(?vc.VkBlendOp, vc.VK_BLEND_OP_MIN), blendOp(c.WGPUBlendOperation_Min));
-    try testing.expect(blendFactor(c.WGPUBlendFactor_Src1) == null);
     try testing.expect(blendFactor(c.WGPUBlendFactor_Undefined) == null);
     try testing.expectEqual(@as(?vc.VkBlendOp, vc.VK_BLEND_OP_REVERSE_SUBTRACT), blendOp(c.WGPUBlendOperation_ReverseSubtract));
     try testing.expectEqual(@as(?vc.VkBlendOp, vc.VK_BLEND_OP_MAX), blendOp(c.WGPUBlendOperation_Max));

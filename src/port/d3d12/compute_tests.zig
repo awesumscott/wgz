@@ -800,6 +800,45 @@ fn outcomeOf(dev: *d3d_device.Device, root: *dc.ID3D12RootSignature, bytes: []co
     return .{ .hr = hr, .errors = layer_errors };
 }
 
+/// A compute shader of `f16` arithmetic, workgroup memory and stores of halves, bound as `dispatch_info` is: the emitter writes it
+/// as shader model 6.2 with native 16-bit types.
+const f16_compute =
+    \\enable f16;
+    \\@group(0) @binding(0) var<storage, read_write> out: array<f16>;
+    \\var<workgroup> w: array<f16, 4>;
+    \\@compute @workgroup_size(4) fn main(@builtin(local_invocation_index) i: u32) {
+    \\  w[i] = f16(i) * 1.5h;
+    \\  workgroupBarrier();
+    \\  out[i] = w[3u - i] + 0.25h;
+    \\}
+;
+
+test "a shader model 6.2 container of f16 code makes a pipeline on the GPU and on WARP, which report shader-f16 (skips off Windows)" {
+    if (comptime !d3d.is_windows) return error.SkipZigTest;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const wgsl = @import("wgsl");
+    const compiled = try wgsl.compile(a, .{ .path = "f16.wgsl", .text = f16_compute });
+    const bytes = (try wgsl.dxil.emit(a, &compiled.module.?, .{})).entries[0].bytes;
+    const program = try dxil_container.parseProgram((try dxil_container.parse(a, bytes)).part("DXIL").?);
+    try t.expectEqual(dxil_container.Version{ .major = 6, .minor = 2 }, program.model);
+    for ([_]c.WGPURequestAdapterOptions{ bt.d3d12_only, bt.warp_only }) |options| {
+        var rig: Rig = undefined;
+        try rig.initOn(try instance_mod.createSystem(), options);
+        defer rig.deinit();
+        const p = pipeline(&rig, shaders.dispatch_info, null);
+        defer port.wgpuComputePipelineRelease(p);
+        const root = object.cast(pipeline_mod.ComputePipeline, p, "test").layout.?.hal.?.d3d12.root;
+        const dev = &rig.result.devicePtr().hal.d3d12;
+        const reported = dev.adapter.features().contains(.shader_f16);
+        const got = outcomeOf(dev, root, bytes);
+        if (std.c.getenv("WGZ_D3D12_REPORT") != null) std.debug.print("{s} ({s}): shader-f16 {s}, shader model 0x{x}, native 16-bit {}: HRESULT 0x{x:0>8}, {d} errors\n", .{ if (options.forceFallbackAdapter != 0) "WARP" else "the GPU", dev.adapter.desc.name(), if (reported) "reported" else "not reported", dev.adapter.desc.shader_model, dev.adapter.desc.native_16bit, @as(u32, @bitCast(got.hr)), got.errors });
+        try t.expect(reported);
+        try t.expectEqual(Outcome{ .hr = d3d.S_OK, .errors = 0 }, got);
+    }
+}
+
 test "the runtime refuses a digest that is not the container's hash; the debug layer validates only a BYPASS container (skips off Windows)" {
     if (comptime !d3d.is_windows) return error.SkipZigTest;
     var arena: std.heap.ArenaAllocator = .init(t.allocator);

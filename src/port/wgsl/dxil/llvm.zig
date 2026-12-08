@@ -22,6 +22,8 @@ pub const Type = union(enum) {
     int: u8,
     /// `float`, 32 bits.
     float,
+    /// `half`, 16 bits.
+    half,
     pointer: struct { pointee: TypeId, space: u8 },
     array: struct { len: u32, elem: TypeId },
     /// `<len x elem>`: only in resource types' first member, as DXC writes them.
@@ -33,7 +35,7 @@ pub const Type = union(enum) {
     fn eql(a: Type, b: Type) bool {
         if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
         return switch (a) {
-            .void, .metadata, .float => true,
+            .void, .metadata, .float, .half => true,
             .int => |w| w == b.int,
             .pointer => |p| p.pointee == b.pointer.pointee and p.space == b.pointer.space,
             .array => |r| r.len == b.array.len and r.elem == b.array.elem,
@@ -74,7 +76,7 @@ pub const Constant = struct {
     value: union(enum) {
         /// The bits of an integer, truncated to its width.
         int: u64,
-        /// The bits of a `float`.
+        /// The bits of a `float` or a `half`.
         float: u32,
         undef,
         /// Constant ids of the elements.
@@ -97,7 +99,7 @@ pub const Global = struct {
 pub const BinOp = enum(u8) { add = 0, sub = 1, mul = 2, udiv = 3, sdiv = 4, urem = 5, srem = 6, shl = 7, lshr = 8, ashr = 9, @"and" = 10, @"or" = 11, xor = 12 };
 
 /// The casts (`CastOpcodes` codes).
-pub const CastOp = enum(u8) { zext = 1, fptoui = 3, fptosi = 4, uitofp = 5, sitofp = 6 };
+pub const CastOp = enum(u8) { zext = 1, fptoui = 3, fptosi = 4, uitofp = 5, sitofp = 6, fptrunc = 7, fpext = 8 };
 
 /// The comparison predicates (`CmpInst::Predicate`).
 pub const Pred = enum(u8) {
@@ -187,6 +189,22 @@ pub const Named = struct { name: []const u8, nodes: []const u32 };
 pub const triple = "dxil-ms-dx";
 /// DXIL's data layout.
 pub const datalayout = "e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64";
+/// DXIL's data layout with native 16-bit types (`UseNativeLowPrecision`), where `i8`, `i16` and `half` keep their own sizes.
+pub const datalayout_16bit = "e-m:e-p:32:32-i1:32-i8:8-i16:16-i32:32-i64:64-f16:16-f32:32-f64:64-n8:16:32:64";
+
+/// The data layout of `m`: the 16-bit one when it uses native 16-bit types.
+pub fn dataLayoutOf(m: *const Module) []const u8 {
+    return if (m.native_16bit) datalayout_16bit else datalayout;
+}
+
+/// The alignment in bytes of a value of type `t` in memory (a scalar, or an array of them): 2 for `half`, else 4.
+pub fn alignOf(m: *const Module, t: TypeId) u32 {
+    return switch (m.types.items[t]) {
+        .half => 2,
+        .array => |r| alignOf(m, r.elem),
+        else => 4,
+    };
+}
 
 const ConstKey = struct { type: TypeId, tag: u8, bits: u64 };
 
@@ -200,6 +218,9 @@ pub const Module = struct {
     named: std.ArrayList(Named) = .empty,
     attr_sets: std.ArrayList([]const Attr) = .empty,
     const_map: std.AutoHashMapUnmanaged(ConstKey, u32) = .empty,
+    /// Whether the module uses native 16-bit types (`UseNativeLowPrecision`), which `dataLayoutOf` follows; `usesHalf` says
+    /// whether it should.
+    native_16bit: bool = false,
 
     /// The id of `t`, added when new.
     pub fn intern(m: *Module, a: Allocator, t: Type) Allocator.Error!TypeId {
@@ -243,6 +264,12 @@ pub const Module = struct {
     /// The `float` constant with bits `bits`.
     pub fn constFloat(m: *Module, a: Allocator, bits: u32) Allocator.Error!Value {
         const t = try m.intern(a, .float);
+        return m.internConst(a, .{ .type = t, .tag = 1, .bits = bits }, .{ .type = t, .value = .{ .float = bits } });
+    }
+
+    /// The `half` constant with bits `bits`.
+    pub fn constHalf(m: *Module, a: Allocator, bits: u16) Allocator.Error!Value {
+        const t = try m.intern(a, .half);
         return m.internConst(a, .{ .type = t, .tag = 1, .bits = bits }, .{ .type = t, .value = .{ .float = bits } });
     }
 
@@ -291,6 +318,44 @@ pub const Module = struct {
         };
     }
 
+    /// Whether an instruction of a function body makes or takes a `half`, as DXC's validator counts low precision: its result,
+    /// a store's value, a comparison's or cast's operand, or a callee's parameters or result hold one. A `half` constant no
+    /// instruction uses does not count.
+    pub fn usesHalf(m: *const Module) bool {
+        for (m.functions.items) |f| {
+            const body = f.body orelse continue;
+            for (body.blocks.items) |b| for (b.insts.items) |i| {
+                const in = body.insts.items[i];
+                const operand: ?TypeId = switch (in.op) {
+                    .store => |x| m.typeOf(body, x.value),
+                    .cmp => |x| m.typeOf(body, x.lhs),
+                    .cast => |x| m.typeOf(body, x.value),
+                    .call => |x| m.functions.items[x.callee].type,
+                    else => null,
+                };
+                if (m.holdsHalf(in.type) or (operand != null and m.holdsHalf(operand.?))) return true;
+            };
+        }
+        return false;
+    }
+
+    /// Whether type `t` is `half` or is made of one: an array, vector, pointer, struct or function type with one inside.
+    fn holdsHalf(m: *const Module, t: TypeId) bool {
+        return switch (m.types.items[t]) {
+            .half => true,
+            .array => |r| m.holdsHalf(r.elem),
+            .vector => |r| m.holdsHalf(r.elem),
+            .pointer => |p| m.holdsHalf(p.pointee),
+            .@"struct" => |st| for (st.elems) |e| {
+                if (m.holdsHalf(e)) break true;
+            } else false,
+            .function => |f| m.holdsHalf(f.ret) or for (f.params) |p| {
+                if (m.holdsHalf(p)) break true;
+            } else false,
+            .void, .metadata, .int, .float => false,
+        };
+    }
+
     /// Whether `t` is `void`.
     pub fn isVoid(m: *const Module, t: TypeId) bool {
         return m.types.items[t] == .void;
@@ -320,6 +385,7 @@ pub const ids = struct {
     pub const type_numentry = 1;
     pub const type_void = 2;
     pub const type_float = 3;
+    pub const type_half = 10;
     pub const type_integer = 7;
     pub const type_pointer = 8;
     pub const type_array = 11;
@@ -425,6 +491,7 @@ pub fn write(gpa: Allocator, m: *const Module) Allocator.Error![]u8 {
         .void => try rec(&w, ids.type_void, &.{}),
         .metadata => try rec(&w, ids.type_metadata, &.{}),
         .float => try rec(&w, ids.type_float, &.{}),
+        .half => try rec(&w, ids.type_half, &.{}),
         .int => |bits| try rec(&w, ids.type_integer, &.{bits}),
         .pointer => |p| try rec(&w, ids.type_pointer, &.{ p.pointee, p.space }),
         .array => |r| try rec(&w, ids.type_array, &.{ r.len, r.elem }),
@@ -446,7 +513,7 @@ pub fn write(gpa: Allocator, m: *const Module) Allocator.Error![]u8 {
     try w.endBlock();
 
     try writeText(gpa, &w, &ops, ids.module_triple, &.{}, triple);
-    try writeText(gpa, &w, &ops, ids.module_datalayout, &.{}, datalayout);
+    try writeText(gpa, &w, &ops, ids.module_datalayout, &.{}, dataLayoutOf(m));
 
     const n_globals: u32 = @intCast(m.globals.items.len);
     const n_functions: u32 = @intCast(m.functions.items.len);
@@ -618,20 +685,20 @@ fn writeBody(gpa: Allocator, w: *bitcode.Writer, ops: *std.ArrayList(u64), m: *c
                 try c.raw(x.elem);
                 try c.raw(m.typeOf(body, x.count));
                 try c.raw(c.id(x.count));
-                try c.raw(alignCode(4) | ids.alloca_explicit_type);
+                try c.raw(alignCode(alignOf(m, x.elem)) | ids.alloca_explicit_type);
                 break :blk ids.inst_alloca;
             },
             .load => |p| blk: {
                 try c.valueAndType(p);
                 try c.raw(in.type);
-                try c.raw(alignCode(4));
+                try c.raw(alignCode(alignOf(m, in.type)));
                 try c.raw(0);
                 break :blk ids.inst_load;
             },
             .store => |x| blk: {
                 try c.valueAndType(x.ptr);
                 try c.valueAndType(x.value);
-                try c.raw(alignCode(4));
+                try c.raw(alignCode(alignOf(m, m.typeOf(body, x.value))));
                 try c.raw(0);
                 break :blk ids.inst_store;
             },
@@ -697,6 +764,64 @@ test "types and constants intern, integers keep their width's bits, and value ty
     try testing.expect(!(try m.constFloat(a, 0)).eql(try m.constInt(a, i32_t, 0)));
     try testing.expectEqual(i32_t, m.typeOf(null, minus_one));
     try testing.expect(!m.isInt(i32_t, 1));
+}
+
+test "half: its constants intern apart from float's; an instruction that makes or takes one uses native 16-bit types" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m: Module = .{};
+    const one = try m.constFloat(a, @bitCast(@as(f32, 1)));
+    const h = try m.constHalf(a, @bitCast(@as(f16, 1)));
+    try testing.expect(!h.eql(one));
+    try testing.expectEqual(h, try m.constHalf(a, 0x3c00));
+    const half_t = m.typeOf(null, h);
+    const float_t = m.typeOf(null, one);
+    try testing.expect(m.types.items[half_t] == .half);
+    try testing.expectEqual(@as(u32, 2), alignOf(&m, try m.intern(a, .{ .array = .{ .len = 3, .elem = half_t } })));
+    try testing.expectEqual(@as(u32, 4), alignOf(&m, float_t));
+    try testing.expectEqualStrings(datalayout, dataLayoutOf(&m));
+    m.native_16bit = true;
+    try testing.expectEqualStrings(datalayout_16bit, dataLayoutOf(&m));
+
+    // A body of one instruction, `op` of type `t`: whether the module uses half.
+    const void_t = try m.intern(a, .void);
+    const i32_t = try m.int(a, 32);
+    const Probe = struct {
+        fn uses(mod: *Module, al: Allocator, op: Op, t: TypeId) !bool {
+            const body = try al.create(Body);
+            body.* = .{};
+            try body.insts.append(al, .{ .op = op, .type = t });
+            try body.blocks.append(al, .{});
+            try body.blocks.items[0].insts.append(al, 0);
+            mod.functions.items[0].body = body;
+            return mod.usesHalf();
+        }
+    };
+    const fn_t = try m.intern(a, .{ .function = .{ .ret = void_t, .params = &.{} } });
+    try m.functions.append(a, .{ .name = "main", .type = fn_t, .ptr_type = try m.intern(a, .{ .pointer = .{ .pointee = fn_t, .space = 0 } }) });
+    // A half constant alone is no use of it.
+    try testing.expect(!m.usesHalf());
+    try testing.expect(try Probe.uses(&m, a, .{ .binop = .{ .code = .add, .lhs = h, .rhs = h } }, half_t));
+    try testing.expect(!try Probe.uses(&m, a, .{ .binop = .{ .code = .add, .lhs = one, .rhs = one } }, float_t));
+    try testing.expect(try Probe.uses(&m, a, .{ .cast = .{ .code = .fpext, .value = h } }, float_t));
+    try testing.expect(try Probe.uses(&m, a, .{ .cmp = .{ .pred = .fcmp_oeq, .lhs = h, .rhs = h } }, try m.int(a, 1)));
+    const ptr_t = try m.intern(a, .{ .pointer = .{ .pointee = half_t, .space = 0 } });
+    try testing.expect(try Probe.uses(&m, a, .{ .store = .{ .ptr = try m.undef(a, ptr_t), .value = h } }, void_t));
+    const vec_t = try m.intern(a, .{ .vector = .{ .len = 2, .elem = half_t } });
+    try testing.expect(try Probe.uses(&m, a, .{ .alloca = .{ .elem = vec_t, .count = try m.constInt(a, i32_t, 1) } }, try m.intern(a, .{ .pointer = .{ .pointee = vec_t, .space = 0 } })));
+    // A call of a function taking a half, which returns nothing.
+    const store_t = try m.intern(a, .{ .function = .{ .ret = void_t, .params = &.{ i32_t, half_t } } });
+    try m.functions.append(a, .{ .name = "dx.op.store", .type = store_t, .ptr_type = try m.intern(a, .{ .pointer = .{ .pointee = store_t, .space = 0 } }) });
+    try testing.expect(try Probe.uses(&m, a, .{ .call = .{ .callee = 1, .args = &.{ try m.constInt(a, i32_t, 0), h } } }, void_t));
+    // One returning a struct with a half in it.
+    const res_t = try m.intern(a, .{ .@"struct" = .{ .name = "R", .elems = &.{ i32_t, half_t } } });
+    const load_t = try m.intern(a, .{ .function = .{ .ret = res_t, .params = &.{i32_t} } });
+    try m.functions.append(a, .{ .name = "dx.op.load", .type = load_t, .ptr_type = try m.intern(a, .{ .pointer = .{ .pointee = load_t, .space = 0 } }) });
+    try testing.expect(try Probe.uses(&m, a, .{ .call = .{ .callee = 2, .args = &.{try m.constInt(a, i32_t, 0)} } }, res_t));
+    const array_t = try m.intern(a, .{ .array = .{ .len = 2, .elem = half_t } });
+    try testing.expect(try Probe.uses(&m, a, .{ .load = try m.undef(a, try m.intern(a, .{ .pointer = .{ .pointee = array_t, .space = 0 } })) }, array_t));
+    try testing.expect(!try Probe.uses(&m, a, .{ .ret = null }, void_t));
 }
 
 test "signed VBR folding is LLVM's both ways" {

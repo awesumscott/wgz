@@ -58,7 +58,12 @@ pub const Builtin = enum {
     global_invocation_id,
     workgroup_id,
     num_workgroups,
+    /// A vertex output of type `array<f32, N>`, 1 <= N <= 8 (`enable clip_distances;`).
+    clip_distances,
 };
+
+/// The most clip distances a vertex shader may write: WebGPU's `maxClipDistances`, which wgz takes as fixed.
+pub const max_clip_distances = 8;
 
 /// The interpolation type of a user-defined IO location.
 pub const InterpolationType = enum { perspective, linear, flat };
@@ -70,10 +75,11 @@ pub const Sampling = enum { center, centroid, sample, first, either };
 /// types, `flat, first` for integers). It only matters for vertex outputs and fragment inputs.
 pub const Interpolation = struct { type: InterpolationType, sampling: Sampling };
 
-/// What an entry point input or output is bound to.
+/// What an entry point input or output is bound to. `blend_src` is the `@blend_src` of a fragment output (`enable
+/// dual_source_blending;`), which then is at location 0.
 pub const IoKind = union(enum) {
     builtin: Builtin,
-    location: struct { n: u32, interpolation: Interpolation },
+    location: struct { n: u32, interpolation: Interpolation, blend_src: ?u1 = null },
 };
 
 /// One entry point input (a parameter, or a member of a struct parameter) or output (the result, or a member of a struct
@@ -191,7 +197,7 @@ fn validIn(ctx: Context, kind: AttrKind, entry: bool) bool {
             else => false,
         },
         .param, .ret => entry and isIo(kind),
-        .member => isIo(kind) or kind == .@"align" or kind == .size,
+        .member => isIo(kind) or kind == .@"align" or kind == .size or kind == .blend_src,
         .global_var => kind == .group or kind == .binding,
     };
 }
@@ -218,9 +224,6 @@ fn attrs(c: *Checker, list: []const u32, ctx: Context, entry: bool) Error!void {
     for (list) |a| {
         const kind = kindOf(c, a);
         const name = attrName(c, a);
-        if (kind == .blend_src and c.res.enabled.contains(.dual_source_blending)) {
-            return c.failToken(c.tree.mainToken(a), "{s}", .{try diag.unsupportedMessage(c.gpa, "@blend_src")});
-        }
         if (!validIn(ctx, kind, entry)) {
             const where: []const u8 = switch (ctx) {
                 .function => "functions",
@@ -230,6 +233,9 @@ fn attrs(c: *Checker, list: []const u32, ctx: Context, entry: bool) Error!void {
                 .global_var => "module-scope 'var'",
             };
             return c.failToken(c.tree.mainToken(a), "'@{s}' is not valid for {s}", .{ name, where });
+        }
+        if (kind == .blend_src and !c.res.enabled.contains(.dual_source_blending)) {
+            return c.failToken(c.tree.mainToken(a), "use of '@blend_src' requires enabling extension 'dual_source_blending'", .{});
         }
         if (kind == .must_use or kind == .subgroup_size) {
             const construct = try std.fmt.allocPrint(c.gpa, "@{s}", .{name});
@@ -256,6 +262,17 @@ fn intValue(c: *Checker, arg: Index) Error!?i64 {
         .u32 => v.u32,
         else => null,
     };
+}
+
+/// The value of `@blend_src` attribute `attr` of a member with attributes `list`: 0 or 1, on a member at `@location(0)`.
+fn blendSrcArg(c: *Checker, attr: Index, list: []const u32) Error!u1 {
+    const at = c.tree.mainToken(attr);
+    const v = (try intValue(c, attrArgs(c, attr)[0])) orelse return c.failToken(at, "'@blend_src' must be an 'i32' or 'u32' value", .{});
+    if (v != 0 and v != 1) return c.failToken(at, "'@blend_src' value must be zero or one", .{});
+    for (list) |l| {
+        if (kindOf(c, l) == .location and try indexArg(c, l) == 0) return @intCast(v);
+    }
+    return c.failToken(at, "'@blend_src' can only be used with '@location(0)'", .{});
 }
 
 /// `@group`, `@binding` and `@location`: a non-negative `i32` or `u32` constant.
@@ -302,6 +319,7 @@ pub fn structDecl(c: *Checker, node: Index) Error!void {
                 if (@as(u64, @intCast(v)) < size) return c.failToken(c.tree.mainToken(a), "'@size' must be at least as big as the type's size ({d})", .{size});
                 size = @intCast(v);
             },
+            .blend_src => _ = try blendSrcArg(c, a, list),
             else => {},
         };
         offset = types.roundUp(align_, offset);
@@ -425,6 +443,8 @@ pub fn globalVar(c: *Checker, node: Index) Error!void {
         if (size > max_immediate_size) {
             return c.failSpan(var_span, try std.fmt.allocPrint(c.gpa, "the 'immediate' address space holds at most {d} bytes, but type '{s}' is {d} bytes", .{ max_immediate_size, try c.typeName(store), size }));
         }
+        // 16-bit push constants need Vulkan's storagePushConstant16, which `shader_f16` does not ask for.
+        if (c.pool.holdsF16(store)) return c.failSpan(type_span, try diag.unsupportedMessage(c.gpa, "f16 in the immediate address space"));
     }
     var group: ?u32 = null;
     var binding: ?u32 = null;
@@ -552,6 +572,7 @@ pub fn function(c: *Checker, node: Index) Error!void {
     if (st == .vertex and ctx.out_builtins & builtinBit(.position) == 0) {
         return c.failSpan(fn_span, "a vertex shader must include the 'position' builtin in its return type");
     }
+    try dualSource(c, ctx.out.items, fn_span);
     try c.iface.entries.append(c.gpa, .{
         .function = node,
         .stage = st,
@@ -561,6 +582,25 @@ pub fn function(c: *Checker, node: Index) Error!void {
         .used = &.{},
         .resources = &.{},
     });
+}
+
+/// The outputs of a fragment shader that uses `@blend_src`: every location has one (so every location is 0, which `@blend_src`
+/// needs), both 0 and 1 are there, and they have the same type.
+fn dualSource(c: *Checker, outputs: []const Io, fn_span: source.Span) Error!void {
+    var by_src: [2]?TypeId = .{ null, null };
+    var plain = false;
+    for (outputs) |o| switch (o.kind) {
+        .location => |l| if (l.blend_src) |b| {
+            by_src[b] = o.type;
+        } else {
+            plain = true;
+        },
+        .builtin => {},
+    };
+    if (by_src[0] == null and by_src[1] == null) return;
+    if (plain) return c.failSpan(fn_span, "use of '@blend_src' requires all the output '@location' attributes of the entry point to be paired with a '@blend_src' attribute");
+    if (by_src[0] == null or by_src[1] == null) return c.failSpan(fn_span, "use of '@blend_src' requires both '@blend_src(0)' and '@blend_src(1)'");
+    if (by_src[0].? != by_src[1].?) return c.failSpan(fn_span, "'@blend_src(0)' and '@blend_src(1)' must have the same type");
 }
 
 /// The three components of a `@workgroup_size`, missing ones 1: each an `i32` or `u32` constant (not mixed), at least 1, the
@@ -642,10 +682,10 @@ fn isIntegral(c: *const Checker, ty: TypeId) bool {
     return scalar == .i32 or scalar == .u32;
 }
 
-/// The names `@builtin` accepts that need an extension, with the extension. The front end has none of them yet: with the
-/// extension enabled each is unsupported.
-const extension_builtins = [_]struct { name: []const u8, extension: directives.Extension, attribute_word: bool }{
-    .{ .name = "clip_distances", .extension = .clip_distances, .attribute_word = false },
+/// The names `@builtin` accepts that need an extension, with the extension, and whether the front end has the built-in: with the
+/// extension enabled, one it lacks is unsupported.
+const extension_builtins = [_]struct { name: []const u8, extension: directives.Extension, attribute_word: bool, supported: bool = false }{
+    .{ .name = "clip_distances", .extension = .clip_distances, .attribute_word = false, .supported = true },
     .{ .name = "primitive_index", .extension = .primitive_index, .attribute_word = false },
     .{ .name = "subgroup_invocation_id", .extension = .subgroups, .attribute_word = true },
     .{ .name = "subgroup_size", .extension = .subgroups, .attribute_word = true },
@@ -654,7 +694,7 @@ const extension_builtins = [_]struct { name: []const u8, extension: directives.E
 };
 
 const vertex_inputs = [_][]const u8{ "vertex_index", "instance_index" };
-const vertex_outputs = [_][]const u8{"position"};
+const vertex_outputs = [_][]const u8{ "position", "clip_distances" };
 const fragment_inputs = [_][]const u8{ "position", "front_facing", "sample_index", "sample_mask" };
 const fragment_outputs = [_][]const u8{ "frag_depth", "sample_mask" };
 const compute_inputs = [_][]const u8{ "local_invocation_id", "local_invocation_index", "global_invocation_id", "workgroup_id", "num_workgroups", "global_invocation_index", "workgroup_index" };
@@ -669,7 +709,18 @@ fn builtinAllowed(stage: Stage, dir: Dir, name: []const u8) bool {
     return false;
 }
 
-/// The type `@builtin(name)` must have.
+/// N when `ty` is `array<f32, N>` with N at most `max_clip_distances`, the type `@builtin(clip_distances)` must have; else null.
+pub fn clipDistanceCount(pool: *const types.Pool, ty: TypeId) ?u32 {
+    const a = switch (pool.get(ty)) {
+        .array => |a| a,
+        else => return null,
+    };
+    const n = a.count orelse return null;
+    if (a.elem != .f32 or n > max_clip_distances) return null;
+    return n;
+}
+
+/// The type `@builtin(name)` must have; `clip_distances` has a type of its own (`clipDistanceCount`).
 fn builtinType(c: *Checker, name: []const u8) Allocator.Error!TypeId {
     if (std.mem.eql(u8, name, "position")) return c.pool.vec(4, .f32);
     if (std.mem.eql(u8, name, "front_facing")) return .bool;
@@ -685,6 +736,7 @@ fn ioDecl(c: *Checker, ctx: *IoCtx, dir: Dir, list: []const u32, ty: TypeId, nam
     var builtin: ?Index = null;
     var interpolate: ?Index = null;
     var invariant: ?Index = null;
+    var blend_src: ?Index = null;
     for (list) |a| switch (kindOf(c, a)) {
         .location, .builtin => |k| {
             if (location != null or builtin != null) return c.failToken(c.tree.mainToken(a), "multiple entry point IO attributes", .{});
@@ -692,14 +744,19 @@ fn ioDecl(c: *Checker, ctx: *IoCtx, dir: Dir, list: []const u32, ty: TypeId, nam
         },
         .interpolate => interpolate = a,
         .invariant => invariant = a,
+        .blend_src => blend_src = a,
         else => {},
     };
+    if (blend_src) |b| {
+        if (ctx.stage != .fragment or dir != .output) return c.failToken(c.tree.mainToken(b), "'@blend_src' can only be used for fragment shader output", .{});
+    }
     var io: Io = .{ .param = param, .member = member, .type = ty, .kind = undefined, .invariant = invariant != null };
     if (builtin) |b| {
         io.kind = .{ .builtin = try builtinDecl(c, ctx, dir, b, ty) };
         if (interpolate) |i| return c.failToken(c.tree.mainToken(i), "'@interpolate' can only be used with '@location'", .{});
     } else if (location) |l| {
-        io.kind = try locationDecl(c, ctx, dir, l, interpolate, ty, name_span);
+        const src: ?u1 = if (blend_src) |b| try blendSrcArg(c, b, list) else null;
+        io.kind = try locationDecl(c, ctx, dir, l, interpolate, src, ty, name_span);
     } else {
         const suffix: []const u8 = switch (where) {
             .param => " on parameter",
@@ -730,13 +787,17 @@ fn builtinDecl(c: *Checker, ctx: *IoCtx, dir: Dir, attr: Index, ty: TypeId) Erro
     }
     for (extension_builtins) |e| {
         if (!std.mem.eql(u8, e.name, name)) continue;
-        if (c.res.enabled.contains(e.extension)) {
-            return c.failToken(at, "{s}", .{try diag.unsupportedMessage(c.gpa, try std.fmt.allocPrint(c.gpa, "@builtin({s})", .{name}))});
+        if (!c.res.enabled.contains(e.extension)) {
+            return c.failToken(at, "use of '@builtin({s})'{s} requires enabling extension '{t}'", .{ name, if (e.attribute_word) " attribute" else "", e.extension });
         }
-        return c.failToken(at, "use of '@builtin({s})'{s} requires enabling extension '{t}'", .{ name, if (e.attribute_word) " attribute" else "", e.extension });
+        if (!e.supported) return c.failToken(at, "{s}", .{try diag.unsupportedMessage(c.gpa, try std.fmt.allocPrint(c.gpa, "@builtin({s})", .{name}))});
     }
-    const want = try builtinType(c, name);
-    if (ty != want) return c.failToken(at, "store type of '@builtin({s})' must be '{s}'", .{ name, try c.typeName(want) });
+    if (std.mem.eql(u8, name, "clip_distances")) {
+        if (clipDistanceCount(&c.pool, ty) == null) return c.failToken(at, "store type of '@builtin(clip_distances)' must be 'array<f32, N>' (N <= {d})", .{max_clip_distances});
+    } else {
+        const want = try builtinType(c, name);
+        if (ty != want) return c.failToken(at, "store type of '@builtin({s})' must be '{s}'", .{ name, try c.typeName(want) });
+    }
     if (!builtinAllowed(ctx.stage, dir, name)) {
         return c.failToken(at, "'@builtin({s})' cannot be used for {s} shader {s}", .{ name, @tagName(ctx.stage), if (dir == .input) "input" else "output" });
     }
@@ -752,14 +813,16 @@ fn builtinDecl(c: *Checker, ctx: *IoCtx, dir: Dir, attr: Index, ty: TypeId) Erro
 
 /// `@location(n)` (with the optional `@interpolate`) on an item of type `ty`: a numeric scalar or vector, not in compute, once
 /// per direction, and flat when it is integral and crosses the rasterizer.
-fn locationDecl(c: *Checker, ctx: *IoCtx, dir: Dir, attr: Index, interpolate: ?Index, ty: TypeId, name_span: source.Span) Error!IoKind {
+fn locationDecl(c: *Checker, ctx: *IoCtx, dir: Dir, attr: Index, interpolate: ?Index, blend_src: ?u1, ty: TypeId, name_span: source.Span) Error!IoKind {
     const n = try indexArg(c, attr);
     const at = c.tree.mainToken(attr);
     const numeric = if (c.pool.scalarOf(ty)) |s| s != .bool else false;
     if (!numeric) return c.failSpan(name_span, try std.fmt.allocPrint(c.gpa, "cannot apply '@location' to declaration of type '{s}'", .{try c.typeName(ty)}));
     if (ctx.stage == .compute) return c.failToken(at, "'@location' cannot be used by compute shaders", .{});
     for (ctx.list(dir).items) |other| {
-        if (other.kind == .location and other.kind.location.n == n) return c.failToken(at, "'@location({d})' appears multiple times", .{n});
+        if (other.kind != .location or other.kind.location.n != n) continue;
+        const src = blend_src orelse return c.failToken(at, "'@location({d})' appears multiple times", .{n});
+        if (other.kind.location.blend_src == src) return c.failToken(at, "'@location({d})' '@blend_src({d})' appears multiple times", .{ n, src });
     }
     const integral = isIntegral(c, ty);
     var interpolation: Interpolation = if (integral) .{ .type = .flat, .sampling = .first } else .{ .type = .perspective, .sampling = .center };
@@ -781,7 +844,7 @@ fn locationDecl(c: *Checker, ctx: *IoCtx, dir: Dir, attr: Index, interpolate: ?I
     } else if (integral and ((ctx.stage == .fragment and dir == .input) or (ctx.stage == .vertex and dir == .output))) {
         return c.failSpan(name_span, try std.fmt.allocPrint(c.gpa, "integral user-defined {s} {s} must have a '@interpolate(flat)' attribute", .{ @tagName(ctx.stage), if (dir == .input) "inputs" else "outputs" }));
     }
-    return .{ .location = .{ .n = n, .interpolation = interpolation } };
+    return .{ .location = .{ .n = n, .interpolation = interpolation, .blend_src = blend_src } };
 }
 
 // ---- resources ----

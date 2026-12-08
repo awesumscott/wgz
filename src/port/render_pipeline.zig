@@ -161,28 +161,42 @@ fn attributeAt(buffers: []const c.WGPUVertexBufferLayout, location: u32) ?c.WGPU
     return null;
 }
 
+/// The kind of scalar a format must give a vertex input or take from a fragment output of `scalar`: an `f16` is read from and
+/// written to float formats, as an `f32` is.
+fn formatKind(scalar: abi.Scalar) abi.Scalar {
+    return if (scalar == .f16) .f32 else scalar;
+}
+
 /// Why the vertex shader's `inputs` are not served by the attributes of `buffers`, or null: every input needs an attribute at its
 /// location whose format gives the same kind of scalar (a missing component is Vulkan's to fill, an extra one is dropped).
 pub fn vertexInputProblem(inputs: []const abi.WgzIo, buffers: []const c.WGPUVertexBufferLayout) ?events.Message {
     for (inputs) |in| {
         const attribute = attributeAt(buffers, in.location) orelse return .print("the vertex shader reads location {d}, which no attribute provides", .{in.location});
         const f = vertexFormat(attribute.format) orelse continue; // reported by the layout check
-        if (f.scalar != in.scalar) return .print("the vertex shader reads location {d} as {s}, but the attribute is {s}", .{ in.location, @tagName(in.scalar), @tagName(f.scalar) });
+        if (f.scalar != formatKind(in.scalar)) return .print("the vertex shader reads location {d} as {s}, but the attribute is {s}", .{ in.location, @tagName(in.scalar), @tagName(f.scalar) });
     }
     return null;
 }
 
 /// Why the vertex shader's `outputs` and the fragment shader's `inputs` (null without a fragment stage) break WebGPU's
-/// "validating inter-stage interfaces", or null: at most `max_variables` outputs (one fewer with a point-list `topology`), each
-/// at a location below `max_variables`; each input at the location of an output of the same type and interpolation (so below
-/// the limit too); and at most `max_variables` inputs, less one for each of the fragment shader's inter-stage built-ins
-/// (`builtins`, `abi.InterStageBuiltin` bits).
-pub fn interStageProblem(outputs: []const abi.WgzIo, inputs: ?[]const abi.WgzIo, builtins: u32, max_variables: u64, topology: c.WGPUPrimitiveTopology) ?events.Message {
-    if (topology == c.WGPUPrimitiveTopology_PointList) {
-        if (outputs.len + 1 > max_variables) return .print("the vertex shader has {d} outputs, above maxInterStageShaderVariables {d} less one for the point-list topology", .{ outputs.len, max_variables });
-    } else if (outputs.len > max_variables) return .print("the vertex shader has {d} outputs, above maxInterStageShaderVariables {d}", .{ outputs.len, max_variables });
+/// "validating inter-stage interfaces", or null. The vertex shader has `max_variables` variables, one fewer with a point-list
+/// `topology` and one fewer for every 4 of the `clip_distances` it writes; it writes at most that many outputs, each at a location
+/// below `max_variables` less the clip distances' share. Each input is at the location of an output of the same type and
+/// interpolation (so below the limit too), and there are at most `max_variables` inputs, less one for each of the fragment
+/// shader's inter-stage built-ins (`builtins`, `abi.InterStageBuiltin` bits).
+pub fn interStageProblem(outputs: []const abi.WgzIo, inputs: ?[]const abi.WgzIo, builtins: u32, max_variables: u64, topology: c.WGPUPrimitiveTopology, clip_distances: u32) ?events.Message {
+    const clip_share: u64 = (clip_distances + 3) / 4;
+    const points: u64 = @intFromBool(topology == c.WGPUPrimitiveTopology_PointList);
+    if (outputs.len + points + clip_share > max_variables) {
+        if (clip_share != 0) return .print("the vertex shader has {d} outputs, above maxInterStageShaderVariables {d} less {d} for its {d} clip distances{s}", .{ outputs.len, max_variables, clip_share, clip_distances, if (points != 0) " and one for the point-list topology" else "" });
+        if (points != 0) return .print("the vertex shader has {d} outputs, above maxInterStageShaderVariables {d} less one for the point-list topology", .{ outputs.len, max_variables });
+        return .print("the vertex shader has {d} outputs, above maxInterStageShaderVariables {d}", .{ outputs.len, max_variables });
+    }
     for (outputs) |out| {
-        if (out.location >= max_variables) return .print("the vertex shader writes location {d}, which is not below maxInterStageShaderVariables {d}", .{ out.location, max_variables });
+        if (out.location + clip_share >= max_variables) {
+            if (clip_share != 0) return .print("the vertex shader writes location {d}, which is not below maxInterStageShaderVariables {d} less {d} for its {d} clip distances", .{ out.location, max_variables, clip_share, clip_distances });
+            return .print("the vertex shader writes location {d}, which is not below maxInterStageShaderVariables {d}", .{ out.location, max_variables });
+        }
     }
     for (inputs orelse &.{}) |in| {
         const out = for (outputs) |o| {
@@ -228,7 +242,7 @@ pub fn fragmentOutputProblem(outputs: []const abi.WgzIo, targets: []const c.WGPU
         if (o.location >= targets.len) return .print("the fragment shader writes location {d}, but there are {d} color targets", .{ o.location, targets.len });
         const t = targets[o.location];
         const spec = format.spec(t.format) orelse continue; // reported by the target check
-        if (targetScalar(spec) != o.scalar) return .print("the fragment shader writes location {d} as {s}, but the target format {s} takes {s}", .{ o.location, @tagName(o.scalar), spec.name, @tagName(targetScalar(spec)) });
+        if (targetScalar(spec) != formatKind(o.scalar)) return .print("the fragment shader writes location {d} as {s}, but the target format {s} takes {s}", .{ o.location, @tagName(o.scalar), spec.name, @tagName(targetScalar(spec)) });
         if (o.components < channelsWritten(spec, t.writeMask)) return .print("the fragment shader writes {d} components at location {d}, but the target {s} writes more channels", .{ o.components, o.location, spec.name });
     }
     for (targets, 0..) |t, i| {
@@ -241,12 +255,36 @@ pub fn fragmentOutputProblem(outputs: []const abi.WgzIo, targets: []const c.WGPU
     return null;
 }
 
-/// Whether the port blends with `f`: every factor but the dual-source ones (and `Undefined`, which `blendComponent` fills in).
+/// Why a fragment shader that writes two blend sources (`dual`) or none does not fit `targets`, or null: a target blending with the
+/// second source needs a shader that writes it, and a shader that does has one target.
+pub fn dualSourceProblem(dual: bool, targets: []const c.WGPUColorTargetState) ?events.Message {
+    if (dual and targets.len != 1) return .print("the fragment shader writes two blend sources (@blend_src), which needs exactly one color target, not {d}", .{targets.len});
+    for (targets, 0..) |t, i| {
+        const blend = t.blend orelse continue;
+        if (!dual and readsSecondSource(blend.*)) return .print("color target {d} blends with the second source, which the fragment shader does not write (@blend_src(1))", .{i});
+    }
+    return null;
+}
+
+/// Whether `f` names a blend factor (`Undefined` does not: `blendComponent` fills it in).
 pub fn knownBlendFactor(f: c.WGPUBlendFactor) bool {
     return switch (f) {
         c.WGPUBlendFactor_Zero, c.WGPUBlendFactor_One, c.WGPUBlendFactor_Src, c.WGPUBlendFactor_OneMinusSrc, c.WGPUBlendFactor_SrcAlpha, c.WGPUBlendFactor_OneMinusSrcAlpha, c.WGPUBlendFactor_Dst, c.WGPUBlendFactor_OneMinusDst, c.WGPUBlendFactor_DstAlpha, c.WGPUBlendFactor_OneMinusDstAlpha, c.WGPUBlendFactor_SrcAlphaSaturated, c.WGPUBlendFactor_Constant, c.WGPUBlendFactor_OneMinusConstant => true,
+        else => dualSourceFactor(f),
+    };
+}
+
+/// Whether `f` reads the fragment shader's second source (`src1` and the like), which needs `dual_source_blending`.
+pub fn dualSourceFactor(f: c.WGPUBlendFactor) bool {
+    return switch (f) {
+        c.WGPUBlendFactor_Src1, c.WGPUBlendFactor_OneMinusSrc1, c.WGPUBlendFactor_Src1Alpha, c.WGPUBlendFactor_OneMinusSrc1Alpha => true,
         else => false,
     };
+}
+
+/// Whether blend state `b` (defaults filled in or not) reads the second source anywhere.
+fn readsSecondSource(b: c.WGPUBlendState) bool {
+    return dualSourceFactor(b.color.srcFactor) or dualSourceFactor(b.color.dstFactor) or dualSourceFactor(b.alpha.srcFactor) or dualSourceFactor(b.alpha.dstFactor);
 }
 
 /// Whether `op` names a blend operation (`Undefined` does not: `blendComponent` fills it in).
@@ -270,7 +308,7 @@ pub fn blendComponent(b: c.WGPUBlendComponent) c.WGPUBlendComponent {
 /// a min or max takes factors of one.
 fn blendComponentProblem(b: c.WGPUBlendComponent, which: []const u8) ?events.Message {
     if (!knownBlendOp(b.operation)) return .print("the {s} blend operation {d} is unknown", .{ which, b.operation });
-    if (!knownBlendFactor(b.srcFactor) or !knownBlendFactor(b.dstFactor)) return .print("the {s} blend factors {d} and {d} are not supported by the port (dual-source blending needs a feature it lacks)", .{ which, b.srcFactor, b.dstFactor });
+    if (!knownBlendFactor(b.srcFactor) or !knownBlendFactor(b.dstFactor)) return .print("the {s} blend factors {d} and {d} are not both known", .{ which, b.srcFactor, b.dstFactor });
     const min_max = b.operation == c.WGPUBlendOperation_Min or b.operation == c.WGPUBlendOperation_Max;
     if (errors.validation and min_max and (b.srcFactor != c.WGPUBlendFactor_One or b.dstFactor != c.WGPUBlendFactor_One)) return .print("the {s} blend operation min or max needs the factors one and one", .{which});
     return null;
@@ -299,6 +337,12 @@ pub fn targetsProblem(targets: []const c.WGPUColorTargetState, limits: *const c.
             const alpha = blendComponent(blend.*.alpha);
             if (blendComponentProblem(color, "color")) |m| return m;
             if (blendComponentProblem(alpha, "alpha")) |m| return m;
+            // Kept: a dual-source factor is undefined behaviour on a Vulkan device without `dualSrcBlend`, and with more than one
+            // attachment (`maxFragmentDualSrcAttachments` is 1 where it is not 0; D3D12 blends one render target with it).
+            if (readsSecondSource(blend.*)) {
+                if (!features.contains(.dual_source_blending)) return .print("color target {d} blends with the second source, which needs the dual-source-blending feature the device was not created with", .{i});
+                if (targets.len != 1) return .print("color target {d} blends with the second source, which needs exactly one color target, not {d}", .{ i, targets.len });
+            }
             if (errors.validation) {
                 if (spec.blend == .no) return .print("color target {d} has the format {s}, which cannot be blended", .{ i, spec.name });
                 if (spec.blend == .float32 and !features.contains(.float32_blendable)) return .print("color target {d} has the format {s}, which needs the float32-blendable feature to blend", .{ i, spec.name });
@@ -459,6 +503,8 @@ pub const Source = struct {
     sample_mask: u32,
     samples: u32,
     alpha_to_coverage: bool,
+    /// Depth is not clipped against the near and far planes, only clamped into the viewport's range (`depth_clip_control`).
+    unclipped_depth: bool = false,
     depth_stencil: ?*const c.WGPUDepthStencilState,
     depth_resolved: ?format.Resolved,
 };
@@ -547,7 +593,8 @@ pub const RenderPipeline = struct {
         // State the port does not do.
         const samples = if (desc.multisample.count == 0) 1 else desc.multisample.count;
         if (samples == 1 and desc.multisample.alphaToCoverageEnabled != 0) return self.fail("alpha to coverage needs a multisampled pipeline", .{});
-        if (desc.primitive.unclippedDepth != 0) return self.fail("unclipped depth needs the depth-clip-control feature, which the port does not report", .{});
+        // Kept: Vulkan clamps depth only on a device that enabled `depthClamp`.
+        if (desc.primitive.unclippedDepth != 0 and !dev.features.contains(.depth_clip_control)) return self.fail("unclipped depth needs the depth-clip-control feature, which the device was not created with", .{});
 
         // Primitive state.
         if (!knownTopology(desc.primitive.topology)) return self.fail("the primitive topology {d} is unknown", .{desc.primitive.topology});
@@ -586,8 +633,9 @@ pub const RenderPipeline = struct {
             if (vertexInputProblem(vs.inputs, buffers)) |m| return self.fail("{s}", .{m.text()});
             const inputs: ?[]const abi.WgzIo = if (fs) |f| f.inputs else null;
             const builtins: u32 = if (fs) |f| f.inter_stage_builtins else 0;
-            if (interStageProblem(vs.outputs, inputs, builtins, dev.limits.maxInterStageShaderVariables, topo)) |m| return self.fail("{s}", .{m.text()});
+            if (interStageProblem(vs.outputs, inputs, builtins, dev.limits.maxInterStageShaderVariables, topo, vs.clip_distances)) |m| return self.fail("{s}", .{m.text()});
             if (fs) |f| if (fragmentOutputProblem(f.outputs, targets)) |m| return self.fail("{s}", .{m.text()});
+            if (dualSourceProblem(if (fs) |f| f.dual_source_blending else false, targets)) |m| return self.fail("{s}", .{m.text()});
         }
 
         // The layout, then everything the backend needs.
@@ -626,6 +674,7 @@ pub const RenderPipeline = struct {
             .sample_mask = desc.multisample.mask,
             .samples = samples,
             .alpha_to_coverage = desc.multisample.alphaToCoverageEnabled != 0,
+            .unclipped_depth = desc.primitive.unclippedDepth != 0,
             .depth_stencil = depth_stencil,
             .depth_resolved = depth_resolved,
         };
@@ -788,17 +837,23 @@ test "vertex inputs need an attribute at their location giving the same scalar k
     try testing.expectEqualStrings("the vertex shader reads location 1, which no attribute provides", vertexInputProblem(&.{io(1, .f32, 2, .perspective)}, &buffers).?.text());
     try testing.expectEqualStrings("the vertex shader reads location 3 as i32, but the attribute is u32", vertexInputProblem(&.{io(3, .i32, 1, .flat)}, &buffers).?.text());
     try testing.expectEqualStrings("the vertex shader reads location 0 as u32, but the attribute is f32", vertexInputProblem(&.{io(0, .u32, 2, .flat)}, &buffers).?.text());
+    // An f16 input takes any float format, as an f32 one does.
+    try testing.expect(vertexInputProblem(&.{io(0, .f16, 2, .perspective)}, &buffers) == null);
+    try testing.expectEqualStrings("the vertex shader reads location 3 as f16, but the attribute is u32", vertexInputProblem(&.{io(3, .f16, 1, .perspective)}, &buffers).?.text());
 }
 
 test "fragment inputs are the vertex outputs: same location, type and interpolation" {
     const outs = [_]abi.WgzIo{ io(0, .f32, 4, .perspective), io(1, .u32, 1, .flat) };
     const list = c.WGPUPrimitiveTopology_TriangleList;
-    try testing.expect(interStageProblem(&outs, &.{ io(1, .u32, 1, .flat), io(0, .f32, 4, .perspective) }, 0, 16, list) == null);
-    try testing.expect(interStageProblem(&outs, &.{}, 0, 16, list) == null);
-    try testing.expectEqualStrings("the fragment shader reads location 2, which the vertex shader does not write", interStageProblem(&outs, &.{io(2, .f32, 1, .perspective)}, 0, 16, list).?.text());
-    try testing.expectEqualStrings("location 0 is f32 x4 in the vertex shader and f32 x3 in the fragment shader", interStageProblem(&outs, &.{io(0, .f32, 3, .perspective)}, 0, 16, list).?.text());
-    try testing.expectEqualStrings("location 0 is interpolated as perspective by the vertex shader and as linear by the fragment shader", interStageProblem(&outs, &.{io(0, .f32, 4, .linear)}, 0, 16, list).?.text());
-    try testing.expectEqualStrings("the vertex shader has 2 outputs, above maxInterStageShaderVariables 1", interStageProblem(&outs, &.{}, 0, 1, list).?.text());
+    try testing.expect(interStageProblem(&outs, &.{ io(1, .u32, 1, .flat), io(0, .f32, 4, .perspective) }, 0, 16, list, 0) == null);
+    try testing.expect(interStageProblem(&outs, &.{}, 0, 16, list, 0) == null);
+    try testing.expectEqualStrings("the fragment shader reads location 2, which the vertex shader does not write", interStageProblem(&outs, &.{io(2, .f32, 1, .perspective)}, 0, 16, list, 0).?.text());
+    try testing.expectEqualStrings("location 0 is f32 x4 in the vertex shader and f32 x3 in the fragment shader", interStageProblem(&outs, &.{io(0, .f32, 3, .perspective)}, 0, 16, list, 0).?.text());
+    try testing.expectEqualStrings("location 0 is interpolated as perspective by the vertex shader and as linear by the fragment shader", interStageProblem(&outs, &.{io(0, .f32, 4, .linear)}, 0, 16, list, 0).?.text());
+    // f16 is a type of its own between the stages.
+    try testing.expectEqualStrings("location 0 is f32 x4 in the vertex shader and f16 x4 in the fragment shader", interStageProblem(&outs, &.{io(0, .f16, 4, .perspective)}, 0, 16, list, 0).?.text());
+    try testing.expect(interStageProblem(&.{io(0, .f16, 4, .perspective)}, &.{io(0, .f16, 4, .perspective)}, 0, 16, list, 0) == null);
+    try testing.expectEqualStrings("the vertex shader has 2 outputs, above maxInterStageShaderVariables 1", interStageProblem(&outs, &.{}, 0, 1, list, 0).?.text());
 }
 
 test "each vertex output's location is below maxInterStageShaderVariables, and a point list leaves one variable fewer" {
@@ -806,17 +861,31 @@ test "each vertex output's location is below maxInterStageShaderVariables, and a
     const points = c.WGPUPrimitiveTopology_PointList;
     const high = [_]abi.WgzIo{ io(0, .f32, 4, .perspective), io(16, .f32, 4, .perspective) };
     const message = "the vertex shader writes location 16, which is not below maxInterStageShaderVariables 16";
-    try testing.expectEqualStrings(message, interStageProblem(&high, &.{}, 0, 16, list).?.text());
+    try testing.expectEqualStrings(message, interStageProblem(&high, &.{}, 0, 16, list, 0).?.text());
     // Also in a pipeline without a fragment stage, and before a fragment input at that location.
-    try testing.expectEqualStrings(message, interStageProblem(&high, null, 0, 16, list).?.text());
-    try testing.expectEqualStrings(message, interStageProblem(&high, &.{io(16, .f32, 4, .perspective)}, 0, 16, list).?.text());
-    try testing.expect(interStageProblem(&high, null, 0, 17, list) == null);
+    try testing.expectEqualStrings(message, interStageProblem(&high, null, 0, 16, list, 0).?.text());
+    try testing.expectEqualStrings(message, interStageProblem(&high, &.{io(16, .f32, 4, .perspective)}, 0, 16, list, 0).?.text());
+    try testing.expect(interStageProblem(&high, null, 0, 17, list, 0) == null);
     // A fragment input past the limit has no vertex output to match.
-    try testing.expectEqualStrings("the fragment shader reads location 16, which the vertex shader does not write", interStageProblem(&.{io(0, .f32, 4, .perspective)}, &.{io(16, .f32, 4, .perspective)}, 0, 16, list).?.text());
+    try testing.expectEqualStrings("the fragment shader reads location 16, which the vertex shader does not write", interStageProblem(&.{io(0, .f32, 4, .perspective)}, &.{io(16, .f32, 4, .perspective)}, 0, 16, list, 0).?.text());
     const two = [_]abi.WgzIo{ io(0, .f32, 4, .perspective), io(1, .f32, 4, .perspective) };
-    try testing.expect(interStageProblem(&two, null, 0, 2, list) == null);
-    try testing.expectEqualStrings("the vertex shader has 2 outputs, above maxInterStageShaderVariables 2 less one for the point-list topology", interStageProblem(&two, null, 0, 2, points).?.text());
-    try testing.expect(interStageProblem(&two, null, 0, 3, points) == null);
+    try testing.expect(interStageProblem(&two, null, 0, 2, list, 0) == null);
+    try testing.expectEqualStrings("the vertex shader has 2 outputs, above maxInterStageShaderVariables 2 less one for the point-list topology", interStageProblem(&two, null, 0, 2, points, 0).?.text());
+    try testing.expect(interStageProblem(&two, null, 0, 3, points, 0) == null);
+}
+
+test "every 4 clip distances a vertex shader writes take one of its maxInterStageShaderVariables and one location" {
+    const list = c.WGPUPrimitiveTopology_TriangleList;
+    const points = c.WGPUPrimitiveTopology_PointList;
+    const two = [_]abi.WgzIo{ io(0, .f32, 4, .perspective), io(1, .f32, 4, .perspective) };
+    try testing.expect(interStageProblem(&two, null, 0, 3, list, 4) == null);
+    try testing.expectEqualStrings("the vertex shader has 2 outputs, above maxInterStageShaderVariables 3 less 2 for its 5 clip distances", interStageProblem(&two, null, 0, 3, list, 5).?.text());
+    try testing.expectEqualStrings("the vertex shader has 2 outputs, above maxInterStageShaderVariables 3 less 1 for its 1 clip distances and one for the point-list topology", interStageProblem(&two, null, 0, 3, points, 1).?.text());
+    // The location bound falls with them: of 4 variables less 2, location 1 is the last.
+    const high = [_]abi.WgzIo{io(2, .f32, 4, .perspective)};
+    try testing.expectEqualStrings("the vertex shader writes location 2, which is not below maxInterStageShaderVariables 4 less 2 for its 8 clip distances", interStageProblem(&high, null, 0, 4, list, 8).?.text());
+    try testing.expect(interStageProblem(&high, null, 0, 4, list, 4) == null);
+    try testing.expect(interStageProblem(&high, null, 0, 3, list, 0) == null);
 }
 
 test "each inter-stage built-in a fragment shader reads takes one of its maxInterStageShaderVariables, whatever the topology" {
@@ -825,15 +894,15 @@ test "each inter-stage built-in a fragment shader reads takes one of its maxInte
     const two = [_]abi.WgzIo{ io(0, .f32, 4, .perspective), io(1, .f32, 4, .perspective) };
     const facing = abi.InterStageBuiltin.front_facing.bit();
     const mask = abi.InterStageBuiltin.sample_mask.bit();
-    try testing.expect(interStageProblem(&two, &two, facing, 3, list) == null);
-    try testing.expectEqualStrings("the fragment shader has 2 inputs and 2 inter-stage built-ins, above maxInterStageShaderVariables 3", interStageProblem(&two, &two, facing | mask, 3, list).?.text());
+    try testing.expect(interStageProblem(&two, &two, facing, 3, list, 0) == null);
+    try testing.expectEqualStrings("the fragment shader has 2 inputs and 2 inter-stage built-ins, above maxInterStageShaderVariables 3", interStageProblem(&two, &two, facing | mask, 3, list, 0).?.text());
     // Only the fragment stage counts them, so a point list does not take another variable from its inputs.
-    try testing.expect(interStageProblem(&two, two[0..1], facing | mask, 3, points) == null);
+    try testing.expect(interStageProblem(&two, two[0..1], facing | mask, 3, points, 0) == null);
     // Every one of the spec's built-ins counts, the vertex shader's outputs do not.
     var all: u32 = 0;
     for (std.enums.values(abi.InterStageBuiltin)) |b| all |= b.bit();
-    try testing.expect(interStageProblem(&two, &.{}, all, 6, list) == null);
-    try testing.expectEqualStrings("the fragment shader has 1 inputs and 6 inter-stage built-ins, above maxInterStageShaderVariables 6", interStageProblem(&two, two[0..1], all, 6, list).?.text());
+    try testing.expect(interStageProblem(&two, &.{}, all, 6, list, 0) == null);
+    try testing.expectEqualStrings("the fragment shader has 1 inputs and 6 inter-stage built-ins, above maxInterStageShaderVariables 6", interStageProblem(&two, two[0..1], all, 6, list, 0).?.text());
 }
 
 fn target(f: c.WGPUTextureFormat, mask: u64) c.WGPUColorTargetState {
@@ -847,6 +916,9 @@ test "fragment outputs need a target of a matching format with the channels they
     try testing.expect(fragmentOutputProblem(&.{ io(0, .f32, 4, .perspective), io(1, .u32, 1, .perspective) }, &.{ rgba, uint }) == null);
     try testing.expectEqualStrings("the fragment shader writes location 1, but there are 1 color targets", fragmentOutputProblem(&.{io(1, .f32, 4, .perspective)}, &.{rgba}).?.text());
     try testing.expectEqualStrings("the fragment shader writes location 0 as u32, but the target format rgba8unorm takes f32", fragmentOutputProblem(&.{io(0, .u32, 4, .perspective)}, &.{rgba}).?.text());
+    // An f16 output writes a float target.
+    try testing.expect(fragmentOutputProblem(&.{io(0, .f16, 4, .perspective)}, &.{rgba}) == null);
+    try testing.expectEqualStrings("the fragment shader writes location 0 as f16, but the target format r32uint takes u32", fragmentOutputProblem(&.{io(0, .f16, 1, .perspective)}, &.{uint}).?.text());
     try testing.expectEqualStrings("the fragment shader writes 2 components at location 0, but the target rgba8unorm writes more channels", fragmentOutputProblem(&.{io(0, .f32, 2, .perspective)}, &.{rgba}).?.text());
     // a mask that leaves the extra channels out makes the shorter output enough
     try testing.expect(fragmentOutputProblem(&.{io(0, .f32, 2, .perspective)}, &.{target(c.WGPUTextureFormat_RGBA8Unorm, c.WGPUColorWriteMask_Red | c.WGPUColorWriteMask_Green)}) == null);
@@ -856,9 +928,24 @@ test "fragment outputs need a target of a matching format with the channels they
     try testing.expect(fragmentOutputProblem(&.{io(0, .f32, 4, .perspective)}, &.{ rgba, target(c.WGPUTextureFormat_RGBA8Unorm, 0) }) == null);
 }
 
+test "a shader writing two blend sources has one target, and a target blending with the second source needs them" {
+    const rgba = target(c.WGPUTextureFormat_RGBA8Unorm, c.WGPUColorWriteMask_All);
+    var blended = rgba;
+    const dual: c.WGPUBlendState = .{ .color = .{ .operation = c.WGPUBlendOperation_Add, .srcFactor = c.WGPUBlendFactor_One, .dstFactor = c.WGPUBlendFactor_Src1 }, .alpha = .{} };
+    blended.blend = &dual;
+    try testing.expect(dualSourceProblem(true, &.{blended}) == null);
+    try testing.expect(dualSourceProblem(true, &.{rgba}) == null);
+    try testing.expect(dualSourceProblem(false, &.{rgba}) == null);
+    try testing.expectEqualStrings("color target 0 blends with the second source, which the fragment shader does not write (@blend_src(1))", dualSourceProblem(false, &.{blended}).?.text());
+    try testing.expectEqualStrings("the fragment shader writes two blend sources (@blend_src), which needs exactly one color target, not 2", dualSourceProblem(true, &.{ rgba, rgba }).?.text());
+    try testing.expectEqualStrings("the fragment shader writes two blend sources (@blend_src), which needs exactly one color target, not 0", dualSourceProblem(true, &.{}).?.text());
+}
+
 test "the blend factors and operations the port does, with the WebGPU defaults filled in" {
     try testing.expect(knownBlendFactor(c.WGPUBlendFactor_SrcAlphaSaturated) and knownBlendFactor(c.WGPUBlendFactor_OneMinusConstant));
-    try testing.expect(!knownBlendFactor(c.WGPUBlendFactor_Src1) and !knownBlendFactor(c.WGPUBlendFactor_Undefined));
+    try testing.expect(knownBlendFactor(c.WGPUBlendFactor_OneMinusSrc1Alpha) and !knownBlendFactor(c.WGPUBlendFactor_Undefined) and !knownBlendFactor(0x77));
+    try testing.expect(dualSourceFactor(c.WGPUBlendFactor_Src1) and dualSourceFactor(c.WGPUBlendFactor_OneMinusSrc1) and dualSourceFactor(c.WGPUBlendFactor_Src1Alpha));
+    try testing.expect(!dualSourceFactor(c.WGPUBlendFactor_Src) and !dualSourceFactor(c.WGPUBlendFactor_OneMinusSrcAlpha));
     try testing.expect(knownBlendOp(c.WGPUBlendOperation_Max) and !knownBlendOp(c.WGPUBlendOperation_Undefined));
     const d = blendComponent(.{});
     try testing.expectEqual(@as(c.WGPUBlendOperation, c.WGPUBlendOperation_Add), d.operation);
@@ -891,7 +978,13 @@ test "target rules: formats, write mask, blending and the per-sample byte limit"
     try testing.expect(targetsProblem(&.{f32t}, &l, adapter_mod.FeatureSet.initOne(.float32_blendable), &props) == null);
     const dual: c.WGPUBlendState = .{ .color = .{ .operation = c.WGPUBlendOperation_Add, .srcFactor = c.WGPUBlendFactor_Src1, .dstFactor = c.WGPUBlendFactor_Zero } };
     blended.blend = &dual;
-    try testing.expect(std.mem.indexOf(u8, targetsProblem(&.{blended}, &l, none, &props).?.text(), "dual-source") != null);
+    try testing.expectEqualStrings("color target 0 blends with the second source, which needs the dual-source-blending feature the device was not created with", targetsProblem(&.{blended}, &l, none, &props).?.text());
+    const dual_feature = adapter_mod.FeatureSet.initOne(.dual_source_blending);
+    try testing.expect(targetsProblem(&.{blended}, &l, dual_feature, &props) == null);
+    try testing.expectEqualStrings("color target 0 blends with the second source, which needs exactly one color target, not 2", targetsProblem(&.{ blended, rgba }, &l, dual_feature, &props).?.text());
+    const dual_alpha: c.WGPUBlendState = .{ .color = .{}, .alpha = .{ .operation = c.WGPUBlendOperation_Add, .srcFactor = c.WGPUBlendFactor_One, .dstFactor = c.WGPUBlendFactor_OneMinusSrc1Alpha } };
+    blended.blend = &dual_alpha;
+    try testing.expect(targetsProblem(&.{blended}, &l, none, &props) != null);
     const minmax: c.WGPUBlendState = .{ .color = .{ .operation = c.WGPUBlendOperation_Min, .srcFactor = c.WGPUBlendFactor_SrcAlpha, .dstFactor = c.WGPUBlendFactor_One } };
     blended.blend = &minmax;
     try testing.expectEqualStrings("the color blend operation min or max needs the factors one and one", targetsProblem(&.{blended}, &l, none, &props).?.text());

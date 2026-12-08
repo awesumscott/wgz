@@ -1,0 +1,183 @@
+; SPIR-V 1.3, bound 115
+OpCapability Shader
+OpCapability Linkage
+OpCapability Float16
+%21 = OpExtInstImport "GLSL.std.450"
+OpMemoryModel Logical GLSL450
+OpName %18 "v"
+OpName %1 "unary_exact"
+OpName %31 "x"
+OpName %2 "sqrt_h"
+OpName %34 "x"
+OpName %3 "inverse_sqrt_h"
+OpName %37 "x"
+OpName %4 "exp_h"
+OpName %40 "x"
+OpName %5 "log_h"
+OpName %45 "v"
+OpName %6 "trig"
+OpName %55 "x"
+OpName %56 "y"
+OpName %7 "pow_h"
+OpName %59 "y"
+OpName %60 "x"
+OpName %8 "atan2_h"
+OpName %64 "a"
+OpName %65 "b"
+OpName %66 "c"
+OpName %9 "limits"
+OpName %79 "t"
+OpName %10 "steps"
+OpName %89 "a"
+OpName %90 "b"
+OpName %11 "vectors"
+OpName %100 "a"
+OpName %101 "b"
+OpName %12 "crossed"
+OpName %106 "i"
+OpName %107 "n"
+OpName %13 "reflected"
+OpName %111 "a"
+OpName %112 "b"
+OpName %14 "dotted"
+%15 = OpTypeFloat 16
+%16 = OpTypeVector %15 4
+%17 = OpTypeFunction %16 %16
+%30 = OpTypeFunction %15 %15
+%43 = OpTypeVector %15 3
+%44 = OpTypeFunction %43 %43
+%54 = OpTypeFunction %15 %15 %15
+%63 = OpTypeFunction %16 %15 %15 %15
+%68 = OpConstant %15 0
+%69 = OpConstant %15 15360
+%78 = OpTypeFunction %16 %15
+%81 = OpConstant %15 14336
+%85 = OpConstant %15 16896
+%88 = OpTypeFunction %16 %43 %43
+%99 = OpTypeFunction %43 %43 %43
+%104 = OpTypeVector %15 2
+%105 = OpTypeFunction %104 %104 %104
+%110 = OpTypeFunction %15 %43 %43
+%1 = OpFunction %16 0 %17
+%18 = OpFunctionParameter %16
+%19 = OpLabel
+%20 = OpCompositeExtract %15 %18 0
+%22 = OpExtInst %15 %21 FAbs %20
+%23 = OpCompositeExtract %15 %18 0
+%24 = OpExtInst %15 %21 Fract %23
+%25 = OpCompositeExtract %15 %18 1
+%26 = OpExtInst %15 %21 RoundEven %25
+%27 = OpCompositeExtract %15 %18 3
+%28 = OpExtInst %15 %21 Floor %27
+%29 = OpCompositeConstruct %16 %22 %24 %26 %28
+OpReturnValue %29
+OpFunctionEnd
+%2 = OpFunction %15 0 %30
+%31 = OpFunctionParameter %15
+%32 = OpLabel
+%33 = OpExtInst %15 %21 Sqrt %31
+OpReturnValue %33
+OpFunctionEnd
+%3 = OpFunction %15 0 %30
+%34 = OpFunctionParameter %15
+%35 = OpLabel
+%36 = OpExtInst %15 %21 InverseSqrt %34
+OpReturnValue %36
+OpFunctionEnd
+%4 = OpFunction %15 0 %30
+%37 = OpFunctionParameter %15
+%38 = OpLabel
+%39 = OpExtInst %15 %21 Exp %37
+OpReturnValue %39
+OpFunctionEnd
+%5 = OpFunction %15 0 %30
+%40 = OpFunctionParameter %15
+%41 = OpLabel
+%42 = OpExtInst %15 %21 Log %40
+OpReturnValue %42
+OpFunctionEnd
+%6 = OpFunction %43 0 %44
+%45 = OpFunctionParameter %43
+%46 = OpLabel
+%47 = OpCompositeExtract %15 %45 0
+%48 = OpExtInst %15 %21 Sin %47
+%49 = OpCompositeExtract %15 %45 1
+%50 = OpExtInst %15 %21 Cos %49
+%51 = OpCompositeExtract %15 %45 2
+%52 = OpExtInst %15 %21 Cosh %51
+%53 = OpCompositeConstruct %43 %48 %50 %52
+OpReturnValue %53
+OpFunctionEnd
+%7 = OpFunction %15 0 %54
+%55 = OpFunctionParameter %15
+%56 = OpFunctionParameter %15
+%57 = OpLabel
+%58 = OpExtInst %15 %21 Pow %55 %56
+OpReturnValue %58
+OpFunctionEnd
+%8 = OpFunction %15 0 %54
+%59 = OpFunctionParameter %15
+%60 = OpFunctionParameter %15
+%61 = OpLabel
+%62 = OpExtInst %15 %21 Atan2 %59 %60
+OpReturnValue %62
+OpFunctionEnd
+%9 = OpFunction %16 0 %63
+%64 = OpFunctionParameter %15
+%65 = OpFunctionParameter %15
+%66 = OpFunctionParameter %15
+%67 = OpLabel
+%70 = OpExtInst %15 %21 FMax %64 %68
+%71 = OpExtInst %15 %21 FMin %70 %69
+%72 = OpExtInst %15 %21 FMin %64 %65
+%73 = OpExtInst %15 %21 FMax %66 %65
+%74 = OpExtInst %15 %21 FMin %73 %64
+%75 = OpExtInst %15 %21 FMax %64 %65
+%76 = OpExtInst %15 %21 FMax %75 %66
+%77 = OpCompositeConstruct %16 %71 %72 %74 %76
+OpReturnValue %77
+OpFunctionEnd
+%10 = OpFunction %16 0 %78
+%79 = OpFunctionParameter %15
+%80 = OpLabel
+%82 = OpExtInst %15 %21 Step %81 %79
+%83 = OpExtInst %15 %21 Step %79 %81
+%84 = OpExtInst %15 %21 SmoothStep %68 %69 %79
+%86 = OpExtInst %15 %21 FMix %69 %85 %79
+%87 = OpCompositeConstruct %16 %82 %83 %84 %86
+OpReturnValue %87
+OpFunctionEnd
+%11 = OpFunction %16 0 %88
+%89 = OpFunctionParameter %43
+%90 = OpFunctionParameter %43
+%91 = OpLabel
+%92 = OpExtInst %43 %21 Normalize %89
+%93 = OpExtInst %15 %21 Length %89
+%94 = OpCompositeExtract %15 %92 0
+%95 = OpCompositeExtract %15 %92 1
+%96 = OpExtInst %15 %21 Length %90
+%97 = OpFSub %15 %96 %69
+%98 = OpCompositeConstruct %16 %93 %94 %95 %97
+OpReturnValue %98
+OpFunctionEnd
+%12 = OpFunction %43 0 %99
+%100 = OpFunctionParameter %43
+%101 = OpFunctionParameter %43
+%102 = OpLabel
+%103 = OpExtInst %43 %21 Cross %100 %101
+OpReturnValue %103
+OpFunctionEnd
+%13 = OpFunction %104 0 %105
+%106 = OpFunctionParameter %104
+%107 = OpFunctionParameter %104
+%108 = OpLabel
+%109 = OpExtInst %104 %21 Reflect %106 %107
+OpReturnValue %109
+OpFunctionEnd
+%14 = OpFunction %15 0 %110
+%111 = OpFunctionParameter %43
+%112 = OpFunctionParameter %43
+%113 = OpLabel
+%114 = OpDot %15 %111 %112
+OpReturnValue %114
+OpFunctionEnd

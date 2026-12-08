@@ -122,7 +122,7 @@ const Verifier = struct {
     /// The component type and count of a scalar (1) or vector type.
     fn shapeOf(v: *Verifier, ty: TypeId) ?Shape {
         return switch (v.pool.get(ty)) {
-            .bool, .i32, .u32, .f32 => .{ .elem = ty, .n = 1 },
+            .bool, .i32, .u32, .f32, .f16 => .{ .elem = ty, .n = 1 },
             .vec => |t| .{ .elem = t.elem, .n = t.n },
             else => null,
         };
@@ -138,6 +138,10 @@ const Verifier = struct {
 
     fn isInt(ty: TypeId) bool {
         return ty == .i32 or ty == .u32;
+    }
+
+    fn isFloat(ty: TypeId) bool {
+        return ty == .f32 or ty == .f16;
     }
 
     // ---- module ----
@@ -173,6 +177,7 @@ const Verifier = struct {
             .i32 => return val == .i32,
             .u32 => return val == .u32,
             .f32 => return val == .f32,
+            .f16 => return val == .f16,
             .vec => |t| return v.partsFit(val, t.n, .{ .type = t.elem }),
             .mat => |t| return v.partsFit(val, t.cols, .{ .column = .{ .n = t.rows, .elem = t.elem } }),
             .array => |t| return t.count != null and v.partsFit(val, t.count.?, .{ .type = t.elem }),
@@ -378,6 +383,7 @@ const Verifier = struct {
                 const from = v.shapeOf(try v.use(a)) orelse return v.fail("convert: operand is not a scalar or vector", .{});
                 const to = v.shapeOf(in.type.?) orelse return v.fail("convert: result is not a scalar or vector", .{});
                 try v.require(from.n == to.n and from.elem != to.elem, "convert: needs the same size and a different component type", .{});
+                try v.require(from.elem != .f16 or !isInt(to.elem), "convert: an f16 becomes an integer through f32", .{});
                 if (from.elem == .f32 and isInt(to.elem)) {
                     const operand = v.func.?.insts[a].op;
                     try v.require(operand == .builtin and operand.builtin.fn_ == .clamp, "convert: a float to integer conversion takes a clamped operand", .{});
@@ -388,7 +394,7 @@ const Verifier = struct {
                 try v.require(t == in.type.?, "unary: result type differs from the operand's", .{});
                 const shape = v.shapeOf(t) orelse return v.fail("unary: operand is not a scalar or vector", .{});
                 const ok = switch (u.op) {
-                    .neg => shape.elem == .i32 or shape.elem == .f32,
+                    .neg => shape.elem == .i32 or isFloat(shape.elem),
                     .not => shape.elem == .bool,
                     .complement => isInt(shape.elem),
                 };
@@ -584,14 +590,14 @@ const Verifier = struct {
             .mat => |a| switch (rt) {
                 .vec => |b| if (a.cols == b.n) v.vecOf(a.rows, a.elem) else null,
                 .mat => |b| if (a.cols == b.rows) v.find(.{ .mat = .{ .cols = b.cols, .rows = a.rows, .elem = a.elem } }) else null,
-                .f32 => l,
+                .f32, .f16 => if (r == a.elem) l else null,
                 else => null,
             },
             .vec => |a| switch (rt) {
                 .mat => |b| if (a.n == b.rows) v.vecOf(b.cols, a.elem) else null,
                 else => null,
             },
-            .f32 => if (rt == .mat) r else null,
+            .f32, .f16 => if (rt == .mat and rt.mat.elem == l) r else null,
             else => null,
         };
         try v.require(want != null and want.? == result, "product: not a matrix product of these operands", .{});
@@ -620,7 +626,7 @@ const Verifier = struct {
         switch (op) {
             .div, .rem => {
                 const elem = v.shapeOf(in.type.?).?.elem;
-                if (elem == .f32) return;
+                if (isFloat(elem)) return;
                 const safe = in.op == .select or if (v.constScalar(rhs)) |c| (if (elem == .i32) c.i32 != 0 and c.i32 != -1 else c.u32 != 0) else false;
                 try v.require(safe, "{s}: the divisor must be a safe constant or a select", .{@tagName(op)});
             },

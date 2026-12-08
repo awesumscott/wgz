@@ -705,19 +705,36 @@ pub const Device = struct {
     }
 };
 
-/// The Vulkan 1.2 and 1.3 features a device on the 1.3 path enables, and `VK_EXT_robustness2`'s for `binding_arrays`. One on the
-/// 1.1 path enables none and chains no structure, which a 1.1 device does not know.
+/// The Vulkan 1.1, 1.2 and 1.3 features a device on the 1.3 path enables, and `VK_EXT_robustness2`'s for `binding_arrays`. One on
+/// the 1.1 path enables none of Vulkan 1.2 and 1.3, which a 1.1 device does not know; for `shader_f16` it chains the 16-bit
+/// storage features (core in 1.1) and `VK_KHR_shader_float16_int8`'s `shaderFloat16` (core in 1.2), and nothing otherwise.
 pub const LaterFeatures = struct {
+    v11: vc.VkPhysicalDeviceVulkan11Features,
     v12: vc.VkPhysicalDeviceVulkan12Features,
     v13: vc.VkPhysicalDeviceVulkan13Features,
     r2: vc.VkPhysicalDeviceRobustness2FeaturesEXT,
+    s16: vc.VkPhysicalDevice16BitStorageFeatures,
+    f16: vc.VkPhysicalDeviceShaderFloat16Int8Features,
 
-    /// Fills the features and chains them, `v12`, `v13`, then `r2` when `wanted` holds `binding_arrays`: the head of the chain, or
-    /// null on the 1.1 path (`fallback`). Of the optional ones, `drawIndirectCount` is on when `wanted` holds
-    /// `multi_draw_indirect_count`, and `shaderSampledImageArrayNonUniformIndexing` and `nullDescriptor` when it holds
-    /// `binding_arrays`. Call where `self` stays.
+    /// Fills the features and chains them, `v11`, `v12`, `v13`, then `r2` when `wanted` holds `binding_arrays`: the head of the
+    /// chain. On the 1.1 path (`fallback`) it is `s16` then `f16` when `wanted` holds `shader_f16`, else null. Of the optional
+    /// ones, `drawIndirectCount` is on when `wanted` holds `multi_draw_indirect_count`, `shaderSampledImageArrayNonUniformIndexing`
+    /// and `nullDescriptor` when it holds `binding_arrays`, and `shaderFloat16` and the 16-bit storage features when it holds
+    /// `shader_f16`. Call where `self` stays.
     pub fn init(self: *LaterFeatures, fallback: bool, wanted: FeatureSet) ?*anyopaque {
-        if (fallback) return null;
+        const half: vc.VkBool32 = @intFromBool(wanted.contains(.shader_f16));
+        if (fallback) {
+            if (half == 0) return null;
+            self.f16 = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES, .shaderFloat16 = vc.VK_TRUE };
+            self.s16 = .{
+                .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES,
+                .pNext = &self.f16,
+                .storageBuffer16BitAccess = vc.VK_TRUE,
+                .uniformAndStorageBuffer16BitAccess = vc.VK_TRUE,
+                .storageInputOutput16 = vc.VK_TRUE,
+            };
+            return &self.s16;
+        }
         const arrays = wanted.contains(.binding_arrays);
         self.r2 = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT, .nullDescriptor = vc.VK_TRUE };
         self.v13 = .{
@@ -738,8 +755,16 @@ pub const LaterFeatures = struct {
             .uniformBufferStandardLayout = vc.VK_TRUE,
             .drawIndirectCount = @intFromBool(wanted.contains(.multi_draw_indirect_count)),
             .shaderSampledImageArrayNonUniformIndexing = @intFromBool(arrays),
+            .shaderFloat16 = half,
         };
-        return &self.v12;
+        self.v11 = .{
+            .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
+            .pNext = &self.v12,
+            .storageBuffer16BitAccess = half,
+            .uniformAndStorageBuffer16BitAccess = half,
+            .storageInputOutput16 = half,
+        };
+        return &self.v11;
     }
 };
 
@@ -763,6 +788,9 @@ fn createVkDevice(instance: *const vk_instance.Instance, adapter: *const vk_adap
             // and reaches the driver without it is the driver's error, not hidden by the feature being on anyway.
             .drawIndirectFirstInstance = @intFromBool(wanted.contains(.indirect_first_instance)),
             .multiDrawIndirect = @intFromBool(wanted.contains(.multi_draw_indirect)),
+            .depthClamp = @intFromBool(wanted.contains(.depth_clip_control)),
+            .shaderClipDistance = @intFromBool(wanted.contains(.clip_distances)),
+            .dualSrcBlend = @intFromBool(wanted.contains(.dual_source_blending)),
         },
     };
     const priority: f32 = 1.0;
@@ -772,7 +800,7 @@ fn createVkDevice(instance: *const vk_instance.Instance, adapter: *const vk_adap
         .queueCount = 1,
         .pQueuePriorities = &priority,
     };
-    var extensions: [2][*:0]const u8 = undefined;
+    var extensions: [3][*:0]const u8 = undefined;
     var ext_count: u32 = 0;
     if (adapter.desc.has_swapchain) {
         extensions[ext_count] = "VK_KHR_swapchain";
@@ -781,6 +809,11 @@ fn createVkDevice(instance: *const vk_instance.Instance, adapter: *const vk_adap
     // `binding_arrays` is reported only where the extension is, and never on the 1.1 path.
     if (wanted.contains(.binding_arrays)) {
         extensions[ext_count] = "VK_EXT_robustness2";
+        ext_count += 1;
+    }
+    // Below Vulkan 1.2 `shaderFloat16` is the extension's, which `shader_f16` is reported only with.
+    if (fallback and wanted.contains(.shader_f16) and adapter.desc.api_version < vk.makeVersion(1, 2, 0)) {
+        extensions[ext_count] = vk_adapter.shader_float16_int8;
         ext_count += 1;
     }
     const info: vc.VkDeviceCreateInfo = .{
@@ -835,19 +868,27 @@ test "a device on the 1.1 path takes a module's 1.1 words, or its words when it 
     try std.testing.expectEqualSlices(u32, &words, dev.spirvOf(.{ .words = &words, .words_1_1 = &words_1_1, .dxil = null }));
 }
 
-test "a device on the 1.3 path chains its Vulkan 1.2 and 1.3 features, and one on the 1.1 path none" {
+/// The `VkPhysicalDeviceVulkan12Features` after the head of a 1.3 path's chain, `VkPhysicalDeviceVulkan11Features`.
+fn v12Of(head: ?*anyopaque) *const vc.VkPhysicalDeviceVulkan12Features {
+    const v11: *const vc.VkPhysicalDeviceVulkan11Features = @ptrCast(@alignCast(head.?));
+    std.debug.assert(v11.sType == vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES);
+    return @ptrCast(@alignCast(v11.pNext.?));
+}
+
+test "a device on the 1.3 path chains its Vulkan 1.1, 1.2 and 1.3 features, and one on the 1.1 path none" {
     var later: LaterFeatures = undefined;
-    const full: *const vc.VkPhysicalDeviceVulkan12Features = @ptrCast(@alignCast(later.init(false, .initOne(.multi_draw_indirect_count)).?));
+    const full = v12Of(later.init(false, .initOne(.multi_draw_indirect_count)));
     try std.testing.expect(full.timelineSemaphore != 0 and full.uniformBufferStandardLayout != 0 and full.drawIndirectCount != 0);
     const v13: *const vc.VkPhysicalDeviceVulkan13Features = @ptrCast(@alignCast(full.pNext.?));
     try std.testing.expect(v13.synchronization2 != 0 and v13.dynamicRendering != 0 and v13.shaderDemoteToHelperInvocation != 0);
     try std.testing.expectEqual(@as(?*anyopaque, null), later.init(true, .empty));
-    const plain: *const vc.VkPhysicalDeviceVulkan12Features = @ptrCast(@alignCast(later.init(false, .empty).?));
+    const plain = v12Of(later.init(false, .empty));
+    try std.testing.expectEqual(@as(vc.VkBool32, 0), plain.shaderFloat16);
     try std.testing.expectEqual(@as(vc.VkBool32, 0), plain.drawIndirectCount);
     try std.testing.expectEqual(@as(vc.VkBool32, 0), plain.shaderSampledImageArrayNonUniformIndexing);
     try std.testing.expectEqual(@as(?*anyopaque, null), @as(*const vc.VkPhysicalDeviceVulkan13Features, @ptrCast(@alignCast(plain.pNext.?))).pNext);
     // binding_arrays chains robustness2's null descriptors after 1.3, and enables non-uniform indexing.
-    const arrays: *const vc.VkPhysicalDeviceVulkan12Features = @ptrCast(@alignCast(later.init(false, .initOne(.binding_arrays)).?));
+    const arrays = v12Of(later.init(false, .initOne(.binding_arrays)));
     try std.testing.expectEqual(@as(vc.VkBool32, 1), arrays.shaderSampledImageArrayNonUniformIndexing);
     const r2: *const vc.VkPhysicalDeviceRobustness2FeaturesEXT = @ptrCast(@alignCast(@as(*const vc.VkPhysicalDeviceVulkan13Features, @ptrCast(@alignCast(arrays.pNext.?))).pNext.?));
     try std.testing.expectEqual(@as(vc.VkBool32, 1), r2.nullDescriptor);

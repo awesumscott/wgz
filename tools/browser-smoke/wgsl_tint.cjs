@@ -11,6 +11,9 @@
 const fs = require('node:fs');
 const http = require('node:http');
 
+// The features of the WGSL extensions, which the device asks for where the adapter has them so that Tint judges `enable`.
+const extensionFeatures = ['shader-f16', 'clip-distances', 'dual-source-blending'];
+
 const skip = (why) => { console.error('wgsl-tint: SKIPPED, ' + why); process.exit(0); };
 
 function loadChromium() {
@@ -45,17 +48,17 @@ async function main() {
 		console.error('wgsl-tint: ' + await page.evaluate(() => navigator.userAgent));
 		for (const file of files) {
 			const code = fs.readFileSync(file, 'utf8');
-			const r = await page.evaluate(async (code) => {
+			const r = await page.evaluate(async ({ code, extensions }) => {
 				const adapter = await navigator.gpu.requestAdapter();
 				if (!adapter) return { failed: 'no WebGPU adapter' };
-				const device = await adapter.requestDevice({ requiredFeatures: [...adapter.features].filter((f) => f === 'shader-f16') });
+				const device = await adapter.requestDevice({ requiredFeatures: [...adapter.features].filter((f) => extensions.includes(f)) });
 				device.pushErrorScope('validation');
 				const module = device.createShaderModule({ code });
 				const info = await module.getCompilationInfo();
 				const err = await device.popErrorScope();
 				device.destroy();
 				return { errors: info.messages.filter((m) => m.type === 'error').map((m) => m.message), scope: err ? err.message : null };
-			}, code);
+			}, { code, extensions: extensionFeatures });
 			if (r.failed) throw new Error(r.failed);
 			if (!r.errors.length && r.scope === null) { console.log(JSON.stringify({ file, accept: true })); continue; }
 			const at = parseScope(r.scope) || { line: 0, col: 0, message: (r.errors[0] || r.scope).split('\n')[0] };

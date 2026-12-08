@@ -1,5 +1,5 @@
-//! The DXIL emitter (docs/design/d3d12-backend.md, "Shaders"): one container per entry point, shader model 6.0, from the verified
-//! IR after `workgroup_init.zeroWorkgroup`.
+//! The DXIL emitter (docs/design/d3d12-backend.md, "Shaders"): one container per entry point, shader model 6.0 (6.2 for one
+//! that uses `f16`), from the verified IR after `workgroup_init.zeroWorkgroup`.
 //!
 //! - Everything is scalar: an IR value is the flat list of its scalars (vectors by component, matrices column by column, arrays
 //!   by element, structs by member), each one LLVM value; a `bool` is `i1`.
@@ -16,9 +16,12 @@
 //!   vertex and fragment stages each value has a fixed row (`interstage`), since D3D12 links them by register.
 //! - Resources (`resources.zig` maps the bindings) get their handles at the start of the entry point. Uniform buffers are
 //!   CBVs read a 16-byte row at a time (`cbufferLoadLegacy`), storage buffers raw SRVs or UAVs read and written at byte offsets
-//!   the WGSL layout gives (`bufferLoad`, `bufferStore`), and `arrayLength` divides the view's byte size (`getDimensions`).
+//!   the WGSL layout gives (`bufferLoad`, `bufferStore`; `rawBufferLoad`, `rawBufferStore` for `f16`), and `arrayLength` divides
+//!   the view's byte size (`getDimensions`).
 //!   Textures and samplers are handles, passed around like values.
 //! - `vertex_index`, `instance_index` and `num_workgroups` add or read the system constants (`resources.system_register`).
+//! - `f16` is `half`, a native 16-bit type: an entry point whose code has a `half` is shader model 6.2 and DXIL 1.2, with the
+//!   16-bit data layout, the low precision shader flags and `SFI0`'s native low precision feature; the others stay 6.0.
 const std = @import("std");
 const ir = @import("../ir.zig");
 const interface = @import("../interface.zig");
@@ -89,7 +92,8 @@ pub const Error = error{
 
 /// The registers of the inter-stage signature: the vertex shader's outputs and the fragment shader's inputs. D3D12 links the two
 /// stages by register, so each value has a register of its own whatever else either stage declares: `SV_Position` the first,
-/// location `n` the one after it, and the values the rasterizer makes (`SV_IsFrontFace`) after every location.
+/// location `n` the one after it, and the values the rasterizer makes (`SV_IsFrontFace`) after every location, then the clip
+/// distances.
 pub const interstage = struct {
     /// The locations there are registers for: D3D12's `maxInterStageShaderVariables` (WebGPU's default).
     pub const locations = 16;
@@ -97,6 +101,8 @@ pub const interstage = struct {
     pub const position = 0;
     /// `SV_IsFrontFace`'s register.
     pub const front_facing = locations + 1;
+    /// The first of `SV_ClipDistance`'s two registers, a vertex output the fragment shader does not read.
+    pub const clip_distances = front_facing + 1;
 
     /// Location `n`'s register.
     pub fn location(n: u32) Error!u32 {
@@ -112,9 +118,10 @@ pub const max_workgroup = struct {
     pub const invocations = 1024;
 };
 
-/// The DXIL versions the emitter writes: shader model 6.0, DXIL 1.0, and the validator version DXC 1.10.2611 declares, which
-/// fixes `PSV0`'s layout.
+/// The DXIL versions the emitter writes: shader model 6.0 and DXIL 1.0, or 6.2 and 1.2 (native 16-bit types) for an entry point
+/// with a `half`, and the validator version DXC 1.10.2611 declares, which fixes `PSV0`'s layout.
 const shader_model: container.Version = .{ .major = 6, .minor = 0 };
+const shader_model_16bit: container.Version = .{ .major = 6, .minor = 2 };
 const valver: container.Version = .{ .major = 1, .minor = 10 };
 
 /// Emits every entry point of `module`, which must pass `ir_verify`. Everything is allocated in `arena`.
@@ -216,6 +223,26 @@ const Texel = struct { comp: signature.CompType, n: u8 };
 
 /// A byte offset into a buffer: a constant part, and a dynamic one known to be a multiple of `dyn_align`.
 const Offset = struct { konst: u32 = 0, dyn: ?Value = null, dyn_align: u32 = 1 << 16 };
+
+/// How a buffer's scalar is read and written: as a 32-bit float, a 32-bit integer (`i32`, `u32`) or a 16-bit float.
+const Kind = enum {
+    f32,
+    i32,
+    f16,
+
+    fn of(s: TypeId) Kind {
+        return switch (s) {
+            .f32 => .f32,
+            .f16 => .f16,
+            else => .i32,
+        };
+    }
+
+    /// The bytes of one scalar.
+    fn size(k: Kind) u32 {
+        return if (k == .f16) 2 else 4;
+    }
+};
 
 /// Where a type's scalars are: for each flat position its scalar type, its leaf and its element in the leaf; for each leaf its
 /// element count and scalar type. A leaf is one scalar position of the struct tree, with every array, vector and matrix level
@@ -389,17 +416,23 @@ const Emitter = struct {
     }
 
     /// The LLVM type of an IR scalar in registers.
-    fn reg(e: *Emitter, s: TypeId) llvm.TypeId {
+    fn reg(e: *Emitter, s: TypeId) Error!llvm.TypeId {
         return switch (s) {
             .bool => e.t_bool,
             .f32 => e.t_f32,
+            .f16 => e.tHalf(),
             else => e.t_i32,
         };
     }
 
     /// The LLVM type of an IR scalar in memory, where a `bool` is an `i32`.
-    fn mem(e: *Emitter, s: TypeId) llvm.TypeId {
-        return if (s == .f32) e.t_f32 else e.t_i32;
+    fn mem(e: *Emitter, s: TypeId) Error!llvm.TypeId {
+        return if (s == .bool) e.t_i32 else e.reg(s);
+    }
+
+    /// `half`, interned on first use: a module that has it is one with native 16-bit types.
+    fn tHalf(e: *Emitter) Error!llvm.TypeId {
+        return e.out.intern(e.a, .half);
     }
 
     fn ptrTo(e: *Emitter, t: llvm.TypeId, space: u8) Error!llvm.TypeId {
@@ -416,6 +449,16 @@ const Emitter = struct {
         return e.out.constFloat(e.a, @bitCast(v));
     }
 
+    fn f16c(e: *Emitter, v: f16) Error!Value {
+        return e.out.constHalf(e.a, @bitCast(v));
+    }
+
+    /// The float constant `v` of the type of float value `like` (`float` or `half`).
+    fn floatLike(e: *Emitter, like: Value, v: f64) Error!Value {
+        if (e.out.types.items[e.out.typeOf(e.body, like)] == .half) return e.f16c(@floatCast(v));
+        return e.f32c(@floatCast(v));
+    }
+
     fn boolc(e: *Emitter, v: bool) Error!Value {
         return e.out.constInt(e.a, e.t_bool, @intFromBool(v));
     }
@@ -427,6 +470,7 @@ const Emitter = struct {
             .i32 => try out.append(e.a, try e.i32c(@bitCast(v.i32))),
             .u32 => try out.append(e.a, try e.i32c(v.u32)),
             .f32 => try out.append(e.a, try e.f32c(v.f32)),
+            .f16 => try out.append(e.a, try e.f16c(v.f16)),
             .vec => |vt| for (0..vt.n) |i| try e.constant(vt.elem, v.at(@intCast(i)), out),
             .mat => |mt| for (0..mt.cols) |i| {
                 const col = v.at(@intCast(i));
@@ -444,6 +488,7 @@ const Emitter = struct {
         for (l.scalars, out) |s, *o| o.* = switch (s) {
             .bool => try e.boolc(false),
             .f32 => try e.f32c(0),
+            .f16 => try e.f16c(0),
             else => try e.i32c(0),
         };
         return out;
@@ -507,17 +552,23 @@ const Emitter = struct {
 
     /// A float `dx.op` of class `unary` (FAbs 6, Saturate 7, Cos 12, Sin 13, Atan 17, Hcos 18, Exp 21, Frc 22, Log 23, Sqrt 24,
     /// Rsqrt 25, Round_ne 26, Round_ni 27, DerivCoarseX 83, DerivCoarseY 84).
+    /// The overload is `x`'s type's: `.f16` or `.f32`.
     fn unaryF(e: *Emitter, code: u32, x: Value) Error!Value {
-        return e.call(try e.dxop("dx.op.unary.f32", e.t_f32, &.{ e.t_i32, e.t_f32 }, .readnone), code, &.{x});
+        const t = e.out.typeOf(e.body, x);
+        const half = e.out.types.items[t] == .half;
+        return e.call(try e.dxop(if (half) "dx.op.unary.f16" else "dx.op.unary.f32", t, &.{ e.t_i32, t }, .readnone), code, &.{x});
     }
 
-    /// A `dx.op` of class `binary`: FMax 35, FMin 36 on floats, IMax 37, IMin 38, UMax 39, UMin 40 on integers.
+    /// A `dx.op` of class `binary`: FMax 35, FMin 36 on floats (the overload of `x`'s type), IMax 37, IMin 38, UMax 39, UMin 40 on
+    /// integers.
     fn binaryOp(e: *Emitter, code: u32, x: Value, y: Value) Error!Value {
-        const f = if (code <= 36)
-            try e.dxop("dx.op.binary.f32", e.t_f32, &.{ e.t_i32, e.t_f32, e.t_f32 }, .readnone)
-        else
-            try e.dxop("dx.op.binary.i32", e.t_i32, &.{ e.t_i32, e.t_i32, e.t_i32 }, .readnone);
-        return e.call(f, code, &.{ x, y });
+        const t = e.out.typeOf(e.body, x);
+        const name = switch (e.out.types.items[t]) {
+            .half => "dx.op.binary.f16",
+            .float => "dx.op.binary.f32",
+            else => "dx.op.binary.i32",
+        };
+        return e.call(try e.dxop(name, t, &.{ e.t_i32, t, t }, .readnone), code, &.{ x, y });
     }
 
     // ---- blocks and SSA construction ----
@@ -555,7 +606,7 @@ const Emitter = struct {
 
     fn newVars(e: *Emitter, scalars: []const TypeId) Error!u32 {
         const first: u32 = @intCast(e.var_types.items.len);
-        for (scalars) |s| try e.var_types.append(e.a, e.reg(s));
+        for (scalars) |s| try e.var_types.append(e.a, try e.reg(s));
         return first;
     }
 
@@ -669,13 +720,15 @@ const Emitter = struct {
         }
         const ptrs = try e.a.alloc(Value, l.leaf_count.len);
         for (ptrs, l.leaf_count, l.leaf_scalar, 0..) |*p, n, s, k| {
-            const st = e.mem(s);
+            const st = try e.mem(s);
             const lt = if (n == 1) st else try e.out.intern(e.a, .{ .array = .{ .len = n, .elem = st } });
             if (shared) |name| {
                 const full = if (l.leaf_count.len == 1) name else try std.fmt.allocPrint(e.a, "{s}.{d}", .{ name, k });
-                try e.out.globals.append(e.a, .{ .name = full, .type = lt, .ptr_type = try e.ptrTo(lt, 3), .space = 3 });
+                // A scalar's alignment is its size.
+                const size = llvm.alignOf(&e.out, st);
+                try e.out.globals.append(e.a, .{ .name = full, .type = lt, .ptr_type = try e.ptrTo(lt, 3), .space = 3, .alignment = size });
                 p.* = .{ .kind = .global, .index = @intCast(e.out.globals.items.len - 1) };
-                e.shared_bytes += 4 * n;
+                e.shared_bytes += size * n;
             } else {
                 try e.body.insts.append(e.a, .{ .op = .{ .alloca = .{ .elem = lt, .count = try e.i32c(1) } }, .type = try e.ptrTo(lt, 0) });
                 const i: u32 = @intCast(e.body.insts.items.len - 1);
@@ -718,7 +771,7 @@ const Emitter = struct {
             .memory => |leaves| for (out, 0..) |*o, k| {
                 const at = try e.memAt(p, leaves, @intCast(k));
                 const s = (try e.layout(p.type)).scalars[k];
-                const raw = try e.add(.{ .load = at }, e.mem(s));
+                const raw = try e.add(.{ .load = at }, try e.mem(s));
                 o.* = if (s == .bool) try e.cmp(.icmp_ne, raw, try e.i32c(0)) else raw;
             },
             .buffer => |b| if (b.class == .cbv) try e.cbufferLoad(p, b.handle, out) else try e.rawAccess(p, b.handle, out, null),
@@ -865,12 +918,20 @@ const Emitter = struct {
         return e.structType(if (float) "dx.types.ResRet.f32" else "dx.types.ResRet.i32", &.{ t, t, t, t, e.t_i32 });
     }
 
+    /// The `%dx.types.ResRet` of a buffer scalar of `kind`: `.f32`, `.i32` or `.f16`.
+    fn resRetOf(e: *Emitter, kind: Kind) Error!llvm.TypeId {
+        if (kind != .f16) return e.resRet(kind == .f32);
+        const t = try e.tHalf();
+        return e.structType("dx.types.ResRet.f16", &.{ t, t, t, t, e.t_i32 });
+    }
+
     /// The HLSL name of an element: `float`, `vector<int, 4>`.
     fn hlslElem(e: *Emitter, t: Texel) Error![]const u8 {
+        // A texel is never f16: WGSL has no such texture.
         const scalar = switch (t.comp) {
             .f32 => "float",
             .i32 => "int",
-            .u32 => "unsigned int",
+            else => "unsigned int",
         };
         if (t.n == 1) return scalar;
         return std.fmt.allocPrint(e.a, "vector<{s}, {d}>", .{ scalar, t.n });
@@ -987,7 +1048,7 @@ const Emitter = struct {
 
     /// System constant `c` (`System`), from row 0 of `b0, space8`.
     fn systemConstant(e: *Emitter, c: u32) Error!Value {
-        if (e.system_row == null) e.system_row = try e.cbufferRow(e.system_handle, try e.i32c(0), false);
+        if (e.system_row == null) e.system_row = try e.cbufferRow(e.system_handle, try e.i32c(0), .i32);
         return e.extract(e.system_row.?, c);
     }
 
@@ -1004,12 +1065,29 @@ const Emitter = struct {
         return out;
     }
 
-    /// `cbufferLoadLegacy`: row `row` of CBV `handle` as `%dx.types.CBufRet.f32` or `.i32`.
-    fn cbufferRow(e: *Emitter, handle: Value, row: Value, float: bool) Error!Value {
-        const t = if (float) e.t_f32 else e.t_i32;
-        const ret = try e.structType(if (float) "dx.types.CBufRet.f32" else "dx.types.CBufRet.i32", &.{ t, t, t, t });
-        const f = try e.dxop(if (float) "dx.op.cbufferLoadLegacy.f32" else "dx.op.cbufferLoadLegacy.i32", ret, &.{ e.t_i32, try e.handleType(), e.t_i32 }, .readonly);
+    /// `cbufferLoadLegacy`: row `row` of CBV `handle` as `%dx.types.CBufRet.f32` or `.i32` (four values), or `.f16.8` (eight).
+    fn cbufferRow(e: *Emitter, handle: Value, row: Value, kind: Kind) Error!Value {
+        const t = try e.kindType(kind);
+        const ret = switch (kind) {
+            .f32 => try e.structType("dx.types.CBufRet.f32", &.{ t, t, t, t }),
+            .i32 => try e.structType("dx.types.CBufRet.i32", &.{ t, t, t, t }),
+            .f16 => try e.structType("dx.types.CBufRet.f16.8", &.{ t, t, t, t, t, t, t, t }),
+        };
+        const f = try e.dxop(switch (kind) {
+            .f32 => "dx.op.cbufferLoadLegacy.f32",
+            .i32 => "dx.op.cbufferLoadLegacy.i32",
+            .f16 => "dx.op.cbufferLoadLegacy.f16",
+        }, ret, &.{ e.t_i32, try e.handleType(), e.t_i32 }, .readonly);
         return e.call(f, 59, &.{ handle, row });
+    }
+
+    /// The register type of a buffer scalar of `kind`.
+    fn kindType(e: *Emitter, kind: Kind) Error!llvm.TypeId {
+        return switch (kind) {
+            .f32 => e.t_f32,
+            .i32 => e.t_i32,
+            .f16 => e.tHalf(),
+        };
     }
 
     /// The byte offset `p` reaches in its buffer, from the WGSL layout. With `Options.clamp_buffer_indices`, each dynamic index
@@ -1025,9 +1103,9 @@ const Emitter = struct {
                     continue;
                 },
                 .array => |r| @intCast(e.pool.stride(r.elem)),
-                .mat => |m| if (m.rows == 2) 8 else 16,
+                .mat => |m| e.columnStride(m.rows, m.elem),
                 // A vector.
-                else => 4,
+                else => @intCast(e.pool.sizeOf(e.pool.scalarOf(t).?)),
             };
             switch (s.index) {
                 .konst => |k| o.konst += k * stride,
@@ -1052,12 +1130,18 @@ const Emitter = struct {
         return e.binaryOp(40, d, last);
     }
 
+    /// The bytes between a matrix's columns of `rows` `elem`s: AlignOf(vecR<elem>).
+    fn columnStride(e: *Emitter, rows: u8, elem: TypeId) u32 {
+        return (if (rows == 2) @as(u32, 2) else 4) * @as(u32, @intCast(e.pool.sizeOf(elem)));
+    }
+
     /// The byte offset of each of `t`'s scalars (in `layout`'s order) from `base`.
     fn scalarOffsets(e: *Emitter, t: TypeId, base: u32, out: *std.ArrayList(u32)) Error!void {
         switch (e.pool.get(t)) {
-            .vec => |v| for (0..v.n) |k| try out.append(e.a, base + 4 * @as(u32, @intCast(k))),
+            .vec => |v| for (0..v.n) |k| try out.append(e.a, base + @as(u32, @intCast(e.pool.sizeOf(v.elem) * k))),
             .mat => |m| for (0..m.cols) |c| for (0..m.rows) |r| {
-                try out.append(e.a, base + @as(u32, @intCast(c)) * (if (m.rows == 2) @as(u32, 8) else 16) + 4 * @as(u32, @intCast(r)));
+                const size: u32 = @intCast(e.pool.sizeOf(m.elem));
+                try out.append(e.a, base + @as(u32, @intCast(c)) * e.columnStride(m.rows, m.elem) + size * @as(u32, @intCast(r)));
             },
             .array => |r| for (0..r.count.?) |k| try e.scalarOffsets(r.elem, base + @as(u32, @intCast(k)) * @as(u32, @intCast(e.pool.stride(r.elem))), out),
             .@"struct" => for (e.pool.structInfo(t).members) |mb| try e.scalarOffsets(mb.type, base + mb.offset, out),
@@ -1073,37 +1157,40 @@ const Emitter = struct {
         return e.binop(.add, d, try e.i32c(o.konst + c));
     }
 
-    /// Loads `p`'s pointee from CBV `handle` into `out`: a `cbufferLoadLegacy` per row (and per float or integer reading), each
-    /// scalar taken from its column. A dynamic offset that is not a multiple of a row selects the column at run time.
+    /// Loads `p`'s pointee from CBV `handle` into `out`: a `cbufferLoadLegacy` per row (and per float, integer or 16-bit float
+    /// reading, the last eight halves a row), each scalar taken from its column. A dynamic offset that is not a multiple of a row
+    /// selects the column at run time.
     fn cbufferLoad(e: *Emitter, p: Ptr, handle: Value, out: []Value) Error!void {
         const o = try e.bufferOffset(p);
         var offs: std.ArrayList(u32) = .empty;
         try e.scalarOffsets(p.type, 0, &offs);
         const l = try e.layout(p.type);
-        const Row = struct { row: u32, float: bool, ret: Value };
+        const Row = struct { row: u32, kind: Kind, ret: Value };
         var rows: std.ArrayList(Row) = .empty;
         // The dynamic offset's rows, when it moves by whole rows.
         const dyn_rows: ?Value = if (o.dyn) |d| (if (o.dyn_align % 16 == 0) try e.binop(.lshr, d, try e.i32c(4)) else null) else null;
         for (out, offs.items, l.scalars) |*v, off, s| {
-            const float = s == .f32;
+            const kind: Kind = .of(s);
+            const size = kind.size();
             if (o.dyn == null or dyn_rows != null) {
                 const at = o.konst + off;
                 const ret = for (rows.items) |r| {
-                    if (r.row == at / 16 and r.float == float) break r.ret;
+                    if (r.row == at / 16 and r.kind == kind) break r.ret;
                 } else blk: {
                     const row = if (dyn_rows) |dr| (if (at / 16 == 0) dr else try e.binop(.add, dr, try e.i32c(at / 16))) else try e.i32c(at / 16);
-                    const ret = try e.cbufferRow(handle, row, float);
-                    try rows.append(e.a, .{ .row = at / 16, .float = float, .ret = ret });
+                    const ret = try e.cbufferRow(handle, row, kind);
+                    try rows.append(e.a, .{ .row = at / 16, .kind = kind, .ret = ret });
                     break :blk ret;
                 };
-                v.* = try e.extract(ret, at % 16 / 4);
+                v.* = try e.extract(ret, at % 16 / size);
                 continue;
             }
             const byte = try e.address(o, off);
-            const cols = try e.extractN(try e.cbufferRow(handle, try e.binop(.lshr, byte, try e.i32c(4)), float), 4);
-            const col = try e.binop(.@"and", try e.binop(.lshr, byte, try e.i32c(2)), try e.i32c(3));
-            v.* = cols[3];
-            var c: u32 = 3;
+            const n = 16 / size;
+            const cols = try e.extractN(try e.cbufferRow(handle, try e.binop(.lshr, byte, try e.i32c(4)), kind), n);
+            const col = try e.binop(.@"and", try e.binop(.lshr, byte, try e.i32c(std.math.log2_int(u32, size))), try e.i32c(n - 1));
+            v.* = cols[n - 1];
+            var c: u32 = n - 1;
             while (c > 0) {
                 c -= 1;
                 v.* = try e.select(try e.cmp(.icmp_eq, col, try e.i32c(c)), cols[c], v.*);
@@ -1111,8 +1198,9 @@ const Emitter = struct {
         }
     }
 
-    /// Reads (`write` null, into `out`) or writes `p`'s pointee in raw buffer `handle`: a `bufferLoad` or `bufferStore` per run
-    /// of up to four adjacent scalars that are all floats or all integers.
+    /// Reads (`write` null, into `out`) or writes `p`'s pointee in raw buffer `handle`: an operation per run of up to four
+    /// adjacent scalars of one `Kind`, `bufferLoad` or `bufferStore` for 32-bit ones, and for 16-bit floats `rawBufferLoad` or
+    /// `rawBufferStore` of the 16-bit overload, which writes just the halves its mask names.
     fn rawAccess(e: *Emitter, p: Ptr, handle: Value, out: []Value, write: ?[]const Value) Error!void {
         const o = try e.bufferOffset(p);
         var offs: std.ArrayList(u32) = .empty;
@@ -1121,20 +1209,35 @@ const Emitter = struct {
         const t_handle = try e.handleType();
         var k: usize = 0;
         while (k < out.len) {
-            const float = l.scalars[k] == .f32;
+            const kind: Kind = .of(l.scalars[k]);
+            const size = kind.size();
             var n: usize = 1;
-            while (k + n < out.len and n < 4 and (l.scalars[k + n] == .f32) == float and offs.items[k + n] == offs.items[k] + 4 * n) n += 1;
-            const t = if (float) e.t_f32 else e.t_i32;
+            while (k + n < out.len and n < 4 and Kind.of(l.scalars[k + n]) == kind and offs.items[k + n] == offs.items[k] + size * n) n += 1;
+            const t = try e.kindType(kind);
             const at = try e.address(o, offs.items[k]);
             const undef = try e.out.undef(e.a, e.t_i32);
+            // The components a store writes, or a raw load reads.
+            const mask: u8 = (@as(u8, 1) << @intCast(n)) - 1;
             if (write) |vals| {
-                const f = try e.dxop(if (float) "dx.op.bufferStore.f32" else "dx.op.bufferStore.i32", e.t_void, &.{ e.t_i32, t_handle, e.t_i32, e.t_i32, t, t, t, t, e.t_i8 }, .write);
-                var args: [8]Value = .{ handle, at, undef, undefined, undefined, undefined, undefined, try e.out.constInt(e.a, e.t_i8, (@as(u8, 1) << @intCast(n)) - 1) };
+                var args: [9]Value = .{ handle, at, undef, undefined, undefined, undefined, undefined, try e.out.constInt(e.a, e.t_i8, mask), undefined };
                 for (args[3..7], 0..) |*v, j| v.* = if (j < n) vals[k + j] else try e.out.undef(e.a, t);
-                _ = try e.call(f, 69, &args);
+                if (kind == .f16) {
+                    // The raw operation's last argument is the alignment: a half's.
+                    args[8] = try e.i32c(2);
+                    const f = try e.dxop("dx.op.rawBufferStore.f16", e.t_void, &.{ e.t_i32, t_handle, e.t_i32, e.t_i32, t, t, t, t, e.t_i8, e.t_i32 }, .write);
+                    _ = try e.call(f, 140, &args);
+                } else {
+                    const f = try e.dxop(if (kind == .f32) "dx.op.bufferStore.f32" else "dx.op.bufferStore.i32", e.t_void, &.{ e.t_i32, t_handle, e.t_i32, e.t_i32, t, t, t, t, e.t_i8 }, .write);
+                    _ = try e.call(f, 69, args[0..8]);
+                }
             } else {
-                const f = try e.dxop(if (float) "dx.op.bufferLoad.f32" else "dx.op.bufferLoad.i32", try e.resRet(float), &.{ e.t_i32, t_handle, e.t_i32, e.t_i32 }, .readonly);
-                const ret = try e.call(f, 68, &.{ handle, at, undef });
+                const ret = if (kind == .f16) blk: {
+                    const f = try e.dxop("dx.op.rawBufferLoad.f16", try e.resRetOf(kind), &.{ e.t_i32, t_handle, e.t_i32, e.t_i32, e.t_i8, e.t_i32 }, .readonly);
+                    break :blk try e.call(f, 139, &.{ handle, at, undef, try e.out.constInt(e.a, e.t_i8, mask), try e.i32c(2) });
+                } else blk: {
+                    const f = try e.dxop(if (kind == .f32) "dx.op.bufferLoad.f32" else "dx.op.bufferLoad.i32", try e.resRetOf(kind), &.{ e.t_i32, t_handle, e.t_i32, e.t_i32 }, .readonly);
+                    break :blk try e.call(f, 68, &.{ handle, at, undef });
+                };
                 for (out[k..][0..n], 0..) |*v, j| v.* = try e.extract(ret, @intCast(j));
             }
             k += n;
@@ -1394,29 +1497,56 @@ const Emitter = struct {
         if (e.stage == .vertex) elem.row = signature.vectors(e.inputs.items);
         const id: u32 = @intCast(e.inputs.items.len);
         try e.inputs.append(e.a, elem);
-        const float = el.comp == .f32;
-        const t = if (float) e.t_f32 else e.t_i32;
-        const f = try e.dxop(if (float) "dx.op.loadInput.f32" else "dx.op.loadInput.i32", t, &.{ e.t_i32, e.t_i32, e.t_i32, e.t_i8, e.t_i32 }, .readnone);
+        const kind = kindOf(el.comp);
+        const t = try e.kindType(kind);
+        const name = switch (kind) {
+            .f32 => "dx.op.loadInput.f32",
+            .i32 => "dx.op.loadInput.i32",
+            .f16 => "dx.op.loadInput.f16",
+        };
+        const f = try e.dxop(name, t, &.{ e.t_i32, e.t_i32, e.t_i32, e.t_i8, e.t_i32 }, .readnone);
         for (out, 0..) |*o, c| o.* = try e.call(f, 4, &.{ try e.i32c(id), try e.i32c(0), try e.out.constInt(e.a, e.t_i8, c), try e.out.undef(e.a, e.t_i32) });
     }
 
     /// Stores output `io` from `vals`.
     fn output(e: *Emitter, io: ir.Io, vals: []const Value) Error!void {
+        if (io.kind == .builtin and io.kind.builtin == .clip_distances) {
+            // `SV_ClipDistance0` holds the first four, `SV_ClipDistance1` the rest, each a row of its own as Tint declares them.
+            var k: usize = 0;
+            while (k < vals.len) : (k += 4) {
+                const part = vals[k..@min(vals.len, k + 4)];
+                const index: u32 = @intCast(k / 4);
+                const cols: u8 = @intCast(part.len);
+                try e.storeOutput(.{ .name = "SV_ClipDistance", .index = index, .kind = .clip_distance, .comp = .f32, .interp = .linear, .cols = cols, .row = interstage.clip_distances + index, .used = @intCast((@as(u16, 1) << @intCast(cols)) - 1) }, part);
+            }
+            return;
+        }
         const comp = compOf(e.pool.scalarOf(io.type).?);
         const cols: u8 = @intCast(vals.len);
         const used: u8 = @intCast((@as(u16, 1) << @intCast(cols)) - 1);
         const el: Element = switch (io.kind) {
             .builtin => |b| builtinElement(b),
-            .location => |loc| if (e.stage == .fragment)
-                .{ .name = "SV_Target", .index = loc.n, .kind = .target, .comp = comp, .cols = cols, .row = loc.n, .used = used }
-            else
-                .{ .name = "LOC", .index = loc.n, .comp = comp, .interp = interpOf(loc.interpolation), .cols = cols, .row = try interstage.location(loc.n), .used = used },
+            // A second blend source is `SV_Target1`, which dual-source blending reads beside `SV_Target0`.
+            .location => |loc| if (e.stage == .fragment) blk: {
+                const n = if (loc.blend_src) |b| b else loc.n;
+                break :blk .{ .name = "SV_Target", .index = n, .kind = .target, .comp = comp, .cols = cols, .row = n, .used = used };
+            } else .{ .name = "LOC", .index = loc.n, .comp = comp, .interp = interpOf(loc.interpolation), .cols = cols, .row = try interstage.location(loc.n), .used = used },
         };
+        return e.storeOutput(el, vals);
+    }
+
+    /// Adds output element `el` and stores its components from `vals`.
+    fn storeOutput(e: *Emitter, el: Element, vals: []const Value) Error!void {
         const id: u32 = @intCast(e.outputs.items.len);
         try e.outputs.append(e.a, el);
-        const float = el.comp == .f32;
-        const t = if (float) e.t_f32 else e.t_i32;
-        const f = try e.dxop(if (float) "dx.op.storeOutput.f32" else "dx.op.storeOutput.i32", e.t_void, &.{ e.t_i32, e.t_i32, e.t_i32, e.t_i8, t }, .write);
+        const kind = kindOf(el.comp);
+        const t = try e.kindType(kind);
+        const name = switch (kind) {
+            .f32 => "dx.op.storeOutput.f32",
+            .i32 => "dx.op.storeOutput.i32",
+            .f16 => "dx.op.storeOutput.f16",
+        };
+        const f = try e.dxop(name, e.t_void, &.{ e.t_i32, e.t_i32, e.t_i32, e.t_i8, t }, .write);
         for (vals, 0..) |v, c| _ = try e.call(f, 5, &.{ try e.i32c(id), try e.i32c(0), try e.out.constInt(e.a, e.t_i8, c), v });
     }
 
@@ -1446,7 +1576,7 @@ const Emitter = struct {
         const r = f.result orelse return null;
         const out = try e.a.alloc(Value, try e.count(r));
         const l = try e.layout(r);
-        for (out, l.scalars, 0..) |*o, s, k| o.* = if (e.cur) |b| try e.readVar(frame.ret.? + @as(u32, @intCast(k)), b) else try e.out.undef(e.a, e.reg(s));
+        for (out, l.scalars, 0..) |*o, s, k| o.* = if (e.cur) |b| try e.readVar(frame.ret.? + @as(u32, @intCast(k)), b) else try e.out.undef(e.a, try e.reg(s));
         return out;
     }
 
@@ -1633,10 +1763,17 @@ const Emitter = struct {
             .f32 => switch (from) {
                 .i32 => try e.cast(.sitofp, x, e.t_f32),
                 .u32 => try e.cast(.uitofp, x, e.t_f32),
+                .f16 => try e.cast(.fpext, x, e.t_f32),
                 else => try e.select(x, try e.f32c(1), try e.f32c(0)),
             },
-            .bool => if (from == .f32) try e.cmp(.fcmp_une, x, try e.f32c(0)) else try e.cmp(.icmp_ne, x, try e.i32c(0)),
-            // i32 or u32.
+            .f16 => switch (from) {
+                .i32 => try e.cast(.sitofp, x, try e.tHalf()),
+                .u32 => try e.cast(.uitofp, x, try e.tHalf()),
+                .f32 => try e.cast(.fptrunc, x, try e.tHalf()),
+                else => try e.select(x, try e.f16c(1), try e.f16c(0)),
+            },
+            .bool => if (e.pool.isFloat(from)) try e.cmp(.fcmp_une, x, try e.floatLike(x, 0)) else try e.cmp(.icmp_ne, x, try e.i32c(0)),
+            // i32 or u32, from anything but f16, which lowering converts to f32 first.
             else => switch (from) {
                 .f32 => try e.cast(if (to == .i32) .fptosi else .fptoui, x, e.t_i32),
                 .bool => try e.cast(.zext, x, e.t_i32),
@@ -1651,7 +1788,7 @@ const Emitter = struct {
         const s = e.pool.scalarOf(t).?;
         const out = try e.a.alloc(Value, xs.len);
         for (out, xs) |*o, x| o.* = switch (op) {
-            .neg => if (s == .f32) try e.binop(.sub, try e.f32c(-0.0), x) else try e.binop(.sub, try e.i32c(0), x),
+            .neg => if (e.pool.isFloat(s)) try e.binop(.sub, try e.floatLike(x, -0.0), x) else try e.binop(.sub, try e.i32c(0), x),
             .not => try e.binop(.xor, x, try e.boolc(true)),
             .complement => try e.binop(.xor, x, try e.i32c(0xffff_ffff)),
         };
@@ -1675,7 +1812,7 @@ const Emitter = struct {
 
     fn scalarBinary(e: *Emitter, op: ir.BinaryOp, s: TypeId, x: Value, y: Value) Error!Value {
         const signed = s == .i32;
-        if (s == .f32) {
+        if (e.pool.isFloat(s)) {
             // The float writes of the binary operators share their integer codes; bitwise operators and shifts take no floats.
             const code: ?llvm.BinOp = switch (op) {
                 .add => .add,
@@ -1781,7 +1918,7 @@ const Emitter = struct {
         switch (f) {
             .dot => {
                 const b = valsOf(frame, args[1]);
-                if (s != .f32) return e.a.dupe(Value, &.{try e.sumOfProducts(a0, b)});
+                if (!e.pool.isFloat(s)) return e.a.dupe(Value, &.{try e.sumOfProducts(a0, b)});
                 return e.a.dupe(Value, &.{try e.dot(a0, b)});
             },
             .length => {
@@ -1807,7 +1944,7 @@ const Emitter = struct {
             .reflect => {
                 // e1 - 2 * dot(e2, e1) * e2.
                 const b = valsOf(frame, args[1]);
-                const d = try e.binop(.mul, try e.f32c(2), try e.dot(b, a0));
+                const d = try e.binop(.mul, try e.floatLike(a0[0], 2), try e.dot(b, a0));
                 const out = try e.a.alloc(Value, a0.len);
                 for (out, a0, b) |*o, x, y| o.* = try e.binop(.sub, x, try e.binop(.mul, d, y));
                 return out;
@@ -1819,7 +1956,7 @@ const Emitter = struct {
             const x = a0[k];
             o.* = switch (f) {
                 .abs => switch (s) {
-                    .f32 => try e.unaryF(6, x),
+                    .f32, .f16 => try e.unaryF(6, x),
                     .i32 => try e.binaryOp(37, x, try e.binop(.sub, try e.i32c(0), x)),
                     else => x,
                 },
@@ -1834,18 +1971,18 @@ const Emitter = struct {
                 .floor => try e.unaryF(27, x),
                 .fract => try e.unaryF(22, x),
                 // DXIL's Exp and Log are base 2.
-                .exp => try e.unaryF(21, try e.binop(.mul, x, try e.f32c(std.math.log2e))),
-                .log => try e.binop(.mul, try e.unaryF(23, x), try e.f32c(std.math.ln2)),
+                .exp => try e.unaryF(21, try e.binop(.mul, x, try e.floatLike(x, std.math.log2e))),
+                .log => try e.binop(.mul, try e.unaryF(23, x), try e.floatLike(x, std.math.ln2)),
                 .pow => try e.unaryF(21, try e.binop(.mul, arg(frame, args, 1, k), try e.unaryF(23, x))),
                 .atan2 => try e.atan2(x, arg(frame, args, 1, k)),
                 .fwidth => try e.binop(.add, try e.unaryF(6, try e.unaryF(83, x)), try e.unaryF(6, try e.unaryF(84, x))),
                 .mix => blk: {
                     // e1 * (1 - e3) + e2 * e3.
                     const w = arg(frame, args, 2, k);
-                    const keep = try e.binop(.mul, x, try e.binop(.sub, try e.f32c(1), w));
+                    const keep = try e.binop(.mul, x, try e.binop(.sub, try e.floatLike(x, 1), w));
                     break :blk try e.binop(.add, keep, try e.binop(.mul, arg(frame, args, 1, k), w));
                 },
-                .step => try e.select(try e.cmp(.fcmp_ole, x, arg(frame, args, 1, k)), try e.f32c(1), try e.f32c(0)),
+                .step => try e.select(try e.cmp(.fcmp_ole, x, arg(frame, args, 1, k)), try e.floatLike(x, 1), try e.floatLike(x, 0)),
                 // smoothstep; `arrayLength` is `inst`'s.
                 else => blk: {
                     // t = saturate((x - low) / (high - low)); t * t * (3 - 2 * t), with x the third argument.
@@ -1853,7 +1990,7 @@ const Emitter = struct {
                     const v = arg(frame, args, 2, k);
                     const ratio = try e.binop(.sdiv, try e.binop(.sub, v, low), try e.binop(.sub, arg(frame, args, 1, k), low));
                     const tt = try e.unaryF(7, ratio);
-                    const poly = try e.binop(.sub, try e.f32c(3), try e.binop(.mul, try e.f32c(2), tt));
+                    const poly = try e.binop(.sub, try e.floatLike(x, 3), try e.binop(.mul, try e.floatLike(x, 2), tt));
                     break :blk try e.binop(.mul, try e.binop(.mul, tt, tt), poly);
                 },
             };
@@ -1863,39 +2000,42 @@ const Emitter = struct {
 
     fn minMax(e: *Emitter, min: bool, s: TypeId, x: Value, y: Value) Error!Value {
         const code: u32 = switch (s) {
-            .f32 => if (min) 36 else 35,
+            .f32, .f16 => if (min) 36 else 35,
             .i32 => if (min) 38 else 37,
             else => if (min) 40 else 39,
         };
         return e.binaryOp(code, x, y);
     }
 
-    /// A float dot product: `dx.op.dot2`, `dot3` or `dot4` (54, 55, 56).
+    /// A float dot product: `dx.op.dot2`, `dot3` or `dot4` (54, 55, 56), of the operands' type.
     fn dot(e: *Emitter, xs: []const Value, ys: []const Value) Error!Value {
         const n = xs.len;
-        const params = [_]llvm.TypeId{ e.t_i32, e.t_f32, e.t_f32, e.t_f32, e.t_f32, e.t_f32, e.t_f32, e.t_f32, e.t_f32 };
+        const t = e.out.typeOf(e.body, xs[0]);
+        var params: [9]llvm.TypeId = @splat(t);
+        params[0] = e.t_i32;
+        const half = e.out.types.items[t] == .half;
         const name = switch (n) {
-            2 => "dx.op.dot2.f32",
-            3 => "dx.op.dot3.f32",
-            else => "dx.op.dot4.f32",
+            2 => if (half) "dx.op.dot2.f16" else "dx.op.dot2.f32",
+            3 => if (half) "dx.op.dot3.f16" else "dx.op.dot3.f32",
+            else => if (half) "dx.op.dot4.f16" else "dx.op.dot4.f32",
         };
-        const f = try e.dxop(name, e.t_f32, params[0 .. 1 + 2 * n], .readnone);
+        const f = try e.dxop(name, t, params[0 .. 1 + 2 * n], .readnone);
         return e.call(f, @intCast(52 + n), try std.mem.concat(e.a, Value, &.{ xs, ys }));
     }
 
     /// `atan2(y, x)` as DXC expands it: `atan(y / x)`, moved by pi into the right quadrant, and +-pi/2 on the y axis.
     fn atan2(e: *Emitter, y: Value, x: Value) Error!Value {
         const pi = std.math.pi;
-        const zero = try e.f32c(0);
+        const zero = try e.floatLike(x, 0);
         const at = try e.unaryF(17, try e.binop(.sdiv, y, x));
         const x_lt = try e.cmp(.fcmp_olt, x, zero);
         const x_eq = try e.cmp(.fcmp_oeq, x, zero);
         const y_ge = try e.cmp(.fcmp_oge, y, zero);
         const y_lt = try e.cmp(.fcmp_olt, y, zero);
-        var r = try e.select(try e.binop(.@"and", x_lt, y_ge), try e.binop(.add, at, try e.f32c(pi)), at);
-        r = try e.select(try e.binop(.@"and", x_lt, y_lt), try e.binop(.sub, at, try e.f32c(pi)), r);
-        r = try e.select(try e.binop(.@"and", x_eq, y_lt), try e.f32c(-pi / 2.0), r);
-        return e.select(try e.binop(.@"and", x_eq, y_ge), try e.f32c(pi / 2.0), r);
+        var r = try e.select(try e.binop(.@"and", x_lt, y_ge), try e.binop(.add, at, try e.floatLike(x, pi)), at);
+        r = try e.select(try e.binop(.@"and", x_lt, y_lt), try e.binop(.sub, at, try e.floatLike(x, pi)), r);
+        r = try e.select(try e.binop(.@"and", x_eq, y_lt), try e.floatLike(x, -pi / 2.0), r);
+        return e.select(try e.binop(.@"and", x_eq, y_ge), try e.floatLike(x, pi / 2.0), r);
     }
 
     // ---- the container ----
@@ -1978,28 +2118,39 @@ const Emitter = struct {
             .real => |ep| ep.workgroup_size orelse .{ 0, 0, 0 },
             .every => .{ 1, 1, 1 },
         };
-        try e.out.namedNode(a, "dx.version", &.{try e.mdNode(&.{ try e.mdInt(e.t_i32, 1), try e.mdInt(e.t_i32, 0) })});
+        // Native 16-bit types need shader model 6.2 and DXIL 1.2. A `half` constant no instruction takes (an f16 value folded into
+        // a constant that went unused) is no use of them.
+        e.out.native_16bit = e.out.usesHalf();
+        const native16 = e.out.native_16bit;
+        const sm = if (native16) shader_model_16bit else shader_model;
+        const dxil_version: container.Version = .{ .major = 1, .minor = sm.minor };
+        try e.out.namedNode(a, "dx.version", &.{try e.mdNode(&.{ try e.mdInt(e.t_i32, dxil_version.major), try e.mdInt(e.t_i32, dxil_version.minor) })});
         try e.out.namedNode(a, "dx.valver", &.{try e.mdNode(&.{ try e.mdInt(e.t_i32, valver.major), try e.mdInt(e.t_i32, valver.minor) })});
         const model = switch (kind) {
             .vertex => "vs",
             .pixel => "ps",
             .compute => "cs",
         };
-        try e.out.namedNode(a, "dx.shaderModel", &.{try e.mdNode(&.{ try e.out.md(a, .{ .string = model }), try e.mdInt(e.t_i32, shader_model.major), try e.mdInt(e.t_i32, shader_model.minor) })});
+        try e.out.namedNode(a, "dx.shaderModel", &.{try e.mdNode(&.{ try e.out.md(a, .{ .string = model }), try e.mdInt(e.t_i32, sm.major), try e.mdInt(e.t_i32, sm.minor) })});
         const res = try e.mdResources();
         if (res) |r| try e.out.namedNode(a, "dx.resources", &.{r});
         const ins = try e.mdSignature(e.inputs.items);
         const outs = try e.mdSignature(e.outputs.items);
         const sigs: ?u32 = if (ins == null and outs == null) null else try e.mdNode(&.{ ins, outs, null });
         // The shader flags (`DXIL::ShaderFlags`) and the `SFI0` features (`ShaderFeatureInfo`) they imply: raw buffers (no
-        // feature) and typed UAV loads of more than one channel. A vertex shader has no UAV: WGSL gives it no writable storage,
-        // and a read-only storage texture is an SRV.
+        // feature), typed UAV loads of more than one channel, and native 16-bit types (`LowPrecisionPresent` and
+        // `UseNativeLowPrecision`, the feature `UseNativeLowPrecision`). A vertex shader has no UAV: WGSL gives it no writable
+        // storage, and a read-only storage texture is an SRV.
         var flags: u64 = 0;
         var features: u64 = 0;
         if (e.raw_buffers) flags |= 0x10;
         if (e.uav_multi_load) {
             flags |= 0x2000;
             features |= 0x800;
+        }
+        if (native16) {
+            flags |= 0x20 | 0x80_0000;
+            features |= 0x4_0000;
         }
         var props: std.ArrayList(?u32) = .empty;
         if (flags != 0) try props.appendSlice(a, &.{ try e.mdInt(e.t_i32, 0), try e.mdInt(try e.out.int(a, 64), flags) });
@@ -2016,8 +2167,8 @@ const Emitter = struct {
                 .pixel => .pixel,
                 .compute => .compute,
             },
-            .model = shader_model,
-            .dxil = .{ .major = 1, .minor = 0 },
+            .model = sm,
+            .dxil = dxil_version,
             .bitcode = code,
         });
         const in_v = signature.vectors(e.inputs.items);
@@ -2091,9 +2242,19 @@ fn texelOf(format: front.Predeclared) Texel {
     return .{ .comp = comp, .n = n };
 }
 
+/// How a signature element of component type `c` is loaded and stored.
+fn kindOf(c: signature.CompType) Kind {
+    return switch (c) {
+        .f32 => .f32,
+        .f16 => .f16,
+        .i32, .u32 => .i32,
+    };
+}
+
 fn compOf(s: TypeId) signature.CompType {
     return switch (s) {
         .f32 => .f32,
+        .f16 => .f16,
         .i32 => .i32,
         else => .u32,
     };

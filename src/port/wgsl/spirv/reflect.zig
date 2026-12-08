@@ -21,7 +21,7 @@ pub const ViewDimension = enum { none, @"2d" };
 pub const StorageAccess = enum { none, write_only, read_only, read_write };
 
 /// The scalar type of a location.
-pub const Scalar = enum { f32, i32, u32 };
+pub const Scalar = enum { f32, i32, u32, f16 };
 
 /// How a location is interpolated.
 pub const Interpolation = enum { perspective, linear, flat };
@@ -97,6 +97,10 @@ pub const EntryPoint = struct {
     immediate_slots: u32 = 0,
     /// The inter-stage built-ins among its inputs (`InterStageBuiltin.bit`).
     inter_stage_builtins: u32 = 0,
+    /// The size of the `clip_distances` array a vertex shader writes; 0 without one.
+    clip_distances: u32 = 0,
+    /// Whether a fragment shader's outputs are the two sources of dual-source blending (`@blend_src`).
+    dual_source_blending: bool = false,
 };
 
 /// The reflection of a module: its entry points in source order, and the device features its directives need.
@@ -163,6 +167,7 @@ fn scalarOf(pool: *const types.Pool, t: types.TypeId) Scalar {
     return switch (pool.scalarOf(t).?) {
         .i32 => .i32,
         .u32 => .u32,
+        .f16 => .f16,
         else => .f32,
     };
 }
@@ -213,6 +218,14 @@ fn interStageBuiltins(inputs: []const ir.Io) u32 {
     return bits;
 }
 
+/// The size of the `clip_distances` array among `outputs`, or 0.
+fn clipDistances(pool: *const types.Pool, outputs: []const ir.Io) u32 {
+    for (outputs) |io| {
+        if (io.kind == .builtin and io.kind.builtin == .clip_distances) return interface.clipDistanceCount(pool, io.type).?;
+    }
+    return 0;
+}
+
 fn ioList(arena: std.mem.Allocator, pool: *const types.Pool, list: []const ir.Io) std.mem.Allocator.Error![]const Io {
     var out: std.ArrayList(Io) = .empty;
     for (list) |io| if (ioOf(pool, io)) |r| try out.append(arena, r);
@@ -234,9 +247,9 @@ fn resourceOf(pool: *const types.Pool, g: ir.Global, sampled: bool) Resource {
         .texture_sampled => |elem| {
             r.kind = .sampled_texture;
             r.sample_type = switch (scalarOf(pool, elem)) {
-                .f32 => if (sampled) .float else .unfilterable_float,
                 .i32 => .sint,
                 .u32 => .uint,
+                else => if (sampled) .float else .unfilterable_float, // f32: a texture of f16 is no WGSL type
             };
             r.view_dimension = .@"2d";
         },
@@ -406,6 +419,10 @@ pub fn reflect(arena: std.mem.Allocator, module: *const ir.Module) std.mem.Alloc
             .outputs = try ioList(arena, &module.types, ep.outputs),
             .pairs = try pairsOf(arena, module, sampled[ep.function].pairs.items),
             .inter_stage_builtins = interStageBuiltins(ep.inputs),
+            .clip_distances = clipDistances(&module.types, ep.outputs),
+            .dual_source_blending = for (ep.outputs) |io| {
+                if (io.kind == .location and io.kind.location.blend_src != null) break true;
+            } else false,
         };
         if (ep.immediate) |g| {
             const ty = module.globals[g].type;

@@ -19,6 +19,8 @@ pub const TypeId = enum(u32) {
     u32,
     f32,
     sampler,
+    /// `f16` (`enable f16;`). After `sampler`, so that the ids before it keep their values.
+    f16,
     /// No type: the entry of a node that is not an expression or declaration.
     invalid = std.math.maxInt(u32),
     _,
@@ -45,6 +47,7 @@ pub const Type = union(enum) {
     u32,
     f32,
     sampler,
+    f16,
     vec: struct { n: u8, elem: TypeId },
     /// `cols` columns of `vec<rows>`.
     mat: struct { cols: u8, rows: u8, elem: TypeId },
@@ -75,7 +78,7 @@ pub const Pool = struct {
     /// A pool holding the fixed types. `gpa` is meant to be an arena: nothing is freed.
     pub fn init(gpa: Allocator) Allocator.Error!Pool {
         var p: Pool = .{ .gpa = gpa };
-        inline for (.{ .abstract_int, .abstract_float, .bool, .i32, .u32, .f32, .sampler }) |tag| {
+        inline for (.{ .abstract_int, .abstract_float, .bool, .i32, .u32, .f32, .sampler, .f16 }) |tag| {
             const t: Type = tag;
             _ = try p.intern(t);
         }
@@ -183,16 +186,16 @@ pub const Pool = struct {
     /// The scalar type of a scalar or the element of a vector; null for anything else.
     pub fn scalarOf(p: *const Pool, id: TypeId) ?TypeId {
         return switch (p.get(id)) {
-            .abstract_int, .abstract_float, .bool, .i32, .u32, .f32 => id,
+            .abstract_int, .abstract_float, .bool, .i32, .u32, .f32, .f16 => id,
             .vec => |v| v.elem,
             else => null,
         };
     }
 
-    /// Whether `id` is one of the six scalar types.
+    /// Whether `id` is one of the seven scalar types.
     pub fn isScalar(p: *const Pool, id: TypeId) bool {
         return switch (p.get(id)) {
-            .abstract_int, .abstract_float, .bool, .i32, .u32, .f32 => true,
+            .abstract_int, .abstract_float, .bool, .i32, .u32, .f32, .f16 => true,
             else => false,
         };
     }
@@ -219,7 +222,7 @@ pub const Pool = struct {
     /// Whether the scalar type `id` is a float (abstract included).
     pub fn isFloat(p: *const Pool, id: TypeId) bool {
         return switch (p.get(id)) {
-            .abstract_float, .f32 => true,
+            .abstract_float, .f32, .f16 => true,
             else => false,
         };
     }
@@ -248,9 +251,14 @@ pub const Pool = struct {
                 .u32 => 4,
                 .abstract_float => 5,
                 .f32 => 6,
+                .f16 => 7,
                 else => null,
             },
-            .abstract_float => if (p.get(to) == .f32) 1 else null,
+            .abstract_float => switch (p.get(to)) {
+                .f32 => 1,
+                .f16 => 2,
+                else => null,
+            },
             .vec => |a| switch (p.get(to)) {
                 .vec => |b| if (a.n == b.n) p.conversionRank(a.elem, b.elem) else null,
                 else => null,
@@ -270,7 +278,7 @@ pub const Pool = struct {
     /// Whether values of `id` may be stored in a `uniform` or `storage` buffer: no `bool`, texture or sampler anywhere inside.
     pub fn hostShareable(p: *const Pool, id: TypeId) bool {
         return switch (p.get(id)) {
-            .abstract_int, .abstract_float, .i32, .u32, .f32 => true,
+            .abstract_int, .abstract_float, .i32, .u32, .f32, .f16 => true,
             .bool, .sampler, .texture_sampled, .texture_storage, .binding_array, .ptr, .ref => false,
             .vec => |v| p.hostShareable(v.elem),
             .mat => |m| p.hostShareable(m.elem),
@@ -281,11 +289,27 @@ pub const Pool = struct {
         };
     }
 
-    /// AlignOf(`id`) in bytes (the spec's table); for a struct, the alignment `setStructLayout` recorded.
+    /// Whether `id` is `f16` or holds one: a vector, matrix or array of it, or a struct with such a member.
+    pub fn holdsF16(p: *const Pool, id: TypeId) bool {
+        return switch (p.get(id)) {
+            .f16 => true,
+            .vec => |v| v.elem == .f16,
+            .mat => |m| m.elem == .f16,
+            .array => |a| p.holdsF16(a.elem),
+            .@"struct" => |i| for (p.structs.items[i].members) |m| {
+                if (p.holdsF16(m.type)) break true;
+            } else false,
+            else => false,
+        };
+    }
+
+    /// AlignOf(`id`) in bytes (the spec's table); for a struct, the alignment `setStructLayout` recorded. An `f16` component
+    /// is 2 bytes where the others are 4, so its vectors and matrices align to half as much.
     pub fn alignOf(p: *const Pool, id: TypeId) u32 {
         return switch (p.get(id)) {
-            .vec => |v| if (v.n == 2) 8 else 16,
-            .mat => |m| if (m.rows == 2) 8 else 16,
+            .f16 => 2,
+            .vec => |v| (if (v.n == 2) @as(u32, 2) else 4) * p.alignOf(v.elem),
+            .mat => |m| (if (m.rows == 2) @as(u32, 2) else 4) * p.alignOf(m.elem),
             .array => |a| p.alignOf(a.elem),
             .@"struct" => |i| p.structs.items[i].align_,
             else => 4,
@@ -295,8 +319,9 @@ pub const Pool = struct {
     /// SizeOf(`id`) in bytes. A runtime-sized array counts one element, which is what a buffer binding needs at least.
     pub fn sizeOf(p: *const Pool, id: TypeId) u64 {
         return switch (p.get(id)) {
-            .vec => |v| @as(u64, v.n) * 4,
-            .mat => |m| @as(u64, m.cols) * (if (m.rows == 2) @as(u64, 8) else 16),
+            .f16 => 2,
+            .vec => |v| v.n * p.sizeOf(v.elem),
+            .mat => |m| m.cols * (if (m.rows == 2) @as(u64, 2) else 4) * p.sizeOf(m.elem),
             .array => |a| @as(u64, a.count orelse 1) *| p.stride(a.elem),
             .@"struct" => |i| p.structs.items[i].size,
             else => 4,
@@ -317,6 +342,7 @@ pub const Pool = struct {
             .i32 => try w.writeAll("i32"),
             .u32 => try w.writeAll("u32"),
             .f32 => try w.writeAll("f32"),
+            .f16 => try w.writeAll("f16"),
             .sampler => try w.writeAll("sampler"),
             .vec => |v| {
                 try w.print("vec{d}<", .{v.n});
@@ -549,4 +575,59 @@ test "which types a buffer can hold" {
     const ok = try p.addStruct(1, "A", &.{.{ .name = "a", .type = .f32 }});
     const bad = try p.addStruct(2, "B", &.{ .{ .name = "a", .type = .f32 }, .{ .name = "b", .type = try p.vec(3, .bool) } });
     try std.testing.expect(p.hostShareable(ok) and !p.hostShareable(bad));
+}
+
+test "f16: a fixed id after sampler, a float scalar, ranked after f32 and never concretized to" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var p = try Pool.init(gpa);
+    try std.testing.expectEqual(@as(u32, @backingInt(TypeId.sampler)) + 1, @backingInt(TypeId.f16));
+    try std.testing.expectEqual(Type.f16, p.get(.f16));
+    try std.testing.expect(p.isScalar(.f16) and p.isFloat(.f16) and !p.isInteger(.f16) and !p.isAbstract(.f16));
+    try std.testing.expectEqual(@as(?TypeId, .f16), p.scalarOf(try p.vec(3, .f16)));
+    try std.testing.expectEqual(@as(?TypeId, .f16), p.scalarOf(.f16));
+    try std.testing.expectEqual(@as(?u8, 2), p.conversionRank(.abstract_float, .f16));
+    try std.testing.expectEqual(@as(?u8, 7), p.conversionRank(.abstract_int, .f16));
+    try std.testing.expectEqual(@as(?u8, null), p.conversionRank(.f32, .f16));
+    try std.testing.expectEqual(@as(?u8, null), p.conversionRank(.f16, .f32));
+    try std.testing.expectEqual(@as(?u8, 2), p.conversionRank(try p.vec(2, .abstract_float), try p.vec(2, .f16)));
+    try std.testing.expectEqual(TypeId.f16, try p.concretize(.f16));
+    try std.testing.expect(p.hostShareable(.f16) and p.hostShareable(try p.mat(2, 3, .f16)));
+    try std.testing.expectEqualStrings("f16", try p.name(gpa, .f16));
+    try std.testing.expectEqualStrings("vec3<f16>", try p.name(gpa, try p.vec(3, .f16)));
+    try std.testing.expectEqualStrings("mat2x4<f16>", try p.name(gpa, try p.mat(2, 4, .f16)));
+}
+
+test "f16 layout: two bytes a component" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var p = try Pool.init(arena.allocator());
+    const cases = [_]struct { TypeId, u32, u64 }{
+        .{ .f16, 2, 2 },
+        .{ try p.vec(2, .f16), 4, 4 },
+        .{ try p.vec(3, .f16), 8, 6 },
+        .{ try p.vec(4, .f16), 8, 8 },
+        .{ try p.mat(2, 2, .f16), 4, 8 },
+        .{ try p.mat(3, 2, .f16), 4, 12 },
+        .{ try p.mat(2, 3, .f16), 8, 16 },
+        .{ try p.mat(4, 4, .f16), 8, 32 },
+        .{ try p.array(try p.vec(3, .f16), 3), 8, 24 },
+        .{ try p.array(.f16, 3), 2, 6 },
+    };
+    for (cases) |c| {
+        try std.testing.expectEqual(c[1], p.alignOf(c[0]));
+        try std.testing.expectEqual(c[2], p.sizeOf(c[0]));
+    }
+    try std.testing.expectEqual(@as(u64, 8), p.stride(try p.vec(3, .f16)));
+}
+
+test "which types hold an f16" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var p = try Pool.init(arena.allocator());
+    const holds = [_]TypeId{ .f16, try p.vec(2, .f16), try p.mat(2, 2, .f16), try p.array(try p.vec(3, .f16), null), try p.addStruct(1, "S", &.{ .{ .name = "a", .type = .f32 }, .{ .name = "b", .type = .f16 } }) };
+    for (holds) |t| try std.testing.expect(p.holdsF16(t));
+    const lacks = [_]TypeId{ .f32, try p.vec(2, .f32), try p.mat(2, 2, .f32), try p.array(.u32, 2), try p.addStruct(2, "T", &.{.{ .name = "a", .type = .f32 }}), .sampler };
+    for (lacks) |t| try std.testing.expect(!p.holdsF16(t));
 }

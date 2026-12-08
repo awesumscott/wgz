@@ -50,6 +50,8 @@ const Skip = enum {
     not_host_shareable,
     /// It reaches a variable with a binding or in workgroup memory.
     resources,
+    /// The case uses f16 and a device of the run lacks `shader_f16` (the port's lavapipe, which has no `storageInputOutput16`).
+    f16,
 };
 
 /// A leg of the harness that runs on the GPU.
@@ -63,6 +65,7 @@ const naga_lists_apply = gpu.impl != .port;
 
 const saturation = "naga's float-to-integer conversion clamps to the largest float below the limit (2147483520, 4294967040) where WGSL saturates to the limit (as Tint does), and takes NaN to the low end (WGSL leaves NaN's result indeterminate; the lowering's 0 is not guaranteed either)";
 const unordered = "naga's SPIR-V back end writes a float != as OpFOrdNotEqual, which is false for NaN; WGSL's != is true";
+const half_saturation = "naga's f16-to-integer conversion clamps the f16 into the integer's range as far as f16 holds it (65504), so infinity converts to 65504 and NaN to -65504, where WGSL saturates to the integer's limit (as Tint does) and leaves NaN's result indeterminate";
 const nan_folded = "DXC folds the lowering's NaN test x == x to true (HLSL assumes no NaN, as a Vulkan driver may without SignedZeroInfNanPreserve), so the NaN reaches naga's clamp of the conversion; WGSL leaves the result indeterminate, so this is no defect";
 
 /// Run lines whose result on a leg differs from WGSL's (or from the port's choice where WGSL leaves it open) because of naga or
@@ -85,10 +88,16 @@ const naga_results = [_]struct { case: []const u8, line: []const u8, leg: Leg, b
     .{ .case = "exec/conversions", .line = "run u_from_f(inf) = 4294967295u", .leg = .wgsl, .reason = saturation },
     .{ .case = "exec/conversions", .line = "run vi_from_f((1.5, -1.5, 3000000000.0)) = (1, -1, 2147483647)", .leg = .wgsl, .reason = saturation },
     .{ .case = "exec/conversions", .line = "run vu_from_f((1.5, -1.5, 5000000000.0, nan)) = (1u, 0u, 4294967295u, 0u)", .leg = .wgsl, .reason = saturation },
+    .{ .case = "lower/f16_conversions", .line = "run i_from_h(inf) = 2147483647", .leg = .wgsl, .reason = half_saturation },
+    .{ .case = "lower/f16_conversions", .line = "run i_from_h(-inf) = -2147483648", .leg = .wgsl, .reason = half_saturation },
+    .{ .case = "lower/f16_conversions", .line = "run i_from_h(nan) = 0", .leg = .wgsl, .reason = half_saturation },
+    .{ .case = "lower/f16_conversions", .line = "run u_from_h(inf) = 4294967295u", .leg = .wgsl, .reason = half_saturation },
     // Measured on the Intel Arc 140T (driver 101.8974), on Windows and as the a2-api35 emulator's GPU through gfxstream: its Vulkan
     // compiler folds the test too. lavapipe keeps it.
     .{ .case = "lower/float_to_integer", .line = "run toi(nan) = 0", .leg = .spirv, .vendor = intel, .port = true, .reason = nan_folded },
     .{ .case = "exec/conversions", .line = "run i_from_f(nan) = 0", .leg = .spirv, .vendor = intel, .port = true, .reason = nan_folded },
+    // The same test after f16's conversion to f32 (measured 2026-12-08, N12).
+    .{ .case = "lower/f16_conversions", .line = "run i_from_h(nan) = 0", .leg = .spirv, .vendor = intel, .port = true, .reason = nan_folded },
     // Measured on the a2-api35 emulator, whose Vulkan is the host's Arc 140T through gfxstream (wgpu-native).
     .{ .case = "lower/float_to_integer", .line = "run toi(nan) = 0", .leg = .spirv, .backend = .vulkan, .vendor = intel, .reason = nan_folded },
     .{ .case = "exec/conversions", .line = "run i_from_f(nan) = 0", .leg = .spirv, .backend = .vulkan, .vendor = intel, .reason = nan_folded },
@@ -97,6 +106,8 @@ const naga_results = [_]struct { case: []const u8, line: []const u8, leg: Leg, b
     // Measured on lavapipe. The Arc's Vulkan compiler (the emulator's) answers true for NaN != NaN whichever comparison it is given.
     .{ .case = "exec/comparisons", .line = "run eq_f(nan, nan) = (false, true)", .leg = .wgsl, .backend = .vulkan, .vendor = mesa, .reason = unordered },
     .{ .case = "exec/comparisons", .line = "run eq_f(nan, nan) = (false, true)", .leg = .spirv, .backend = .vulkan, .vendor = mesa, .reason = unordered },
+    .{ .case = "exec/f16_arithmetic", .line = "run equal(nan, nan) = (false, true)", .leg = .wgsl, .backend = .vulkan, .vendor = mesa, .reason = unordered },
+    .{ .case = "exec/f16_arithmetic", .line = "run equal(nan, nan) = (false, true)", .leg = .spirv, .backend = .vulkan, .vendor = mesa, .reason = unordered },
     .{ .case = "exec/conversions", .line = "run b_from_f(nan) = true", .leg = .spirv, .backend = .vulkan, .vendor = mesa, .reason = unordered ++ " (our OpFUnordNotEqual is read as != and written back so)" },
     .{ .case = "exec/conversions", .line = "run vb_from_f((nan, 0.0)) = (true, false)", .leg = .spirv, .backend = .vulkan, .vendor = mesa, .reason = unordered ++ " (our OpFUnordNotEqual is read as != and written back so)" },
 };
@@ -157,6 +168,11 @@ const Devices = struct {
     fn of(d: Devices, leg: Leg) *Headless {
         return if (leg == .dxil) d.dxil orelse d.main else d.main;
     }
+
+    /// Whether every device has `shader_f16`, which an f16 case's legs need.
+    fn haveF16(d: Devices) bool {
+        return d.main.has(.shader_f16) and (d.dxil == null or d.dxil.?.has(.shader_f16));
+    }
 };
 
 /// Runs every `lower` and `exec` case's lines on `devs` through `legs`.
@@ -180,7 +196,7 @@ fn mainLegs(backend: gpu.BackendType) Legs {
 
 test "every run line agrees across the legs this device takes (naga's WGSL, the emitted SPIR-V or DXIL) and the IR interpreter" {
     var h: Headless = undefined;
-    try h.init(.{});
+    try h.init(.{ .optional_features = &.{.shader_f16} });
     defer h.deinit();
     const legs = mainLegs(h.info.backend);
     const tally = try runAll(.{ .main = &h }, legs);
@@ -196,10 +212,10 @@ test "every run line agrees across the legs this device takes (naga's WGSL, the 
 test "differential: every run line agrees between the emitted SPIR-V through Vulkan and the emitted DXIL through D3D12 on the GPU" {
     if (!Headless.differentialRun()) return error.SkipZigTest;
     var vk: Headless = undefined;
-    try vk.init(.{ .backend = .vulkan, .software = false });
+    try vk.init(.{ .backend = .vulkan, .software = false, .optional_features = &.{.shader_f16} });
     defer vk.deinit();
     var dx: Headless = undefined;
-    try dx.init(.{ .backend = .d3d12, .software = false });
+    try dx.init(.{ .backend = .d3d12, .software = false, .optional_features = &.{.shader_f16} });
     defer dx.deinit();
     const devs: Devices = .{ .main = &vk, .dxil = &dx };
     const legs: Legs = .initMany(&.{ .spirv, .dxil });
@@ -298,12 +314,11 @@ fn wire(pool: *types.Pool, t: TypeId) Allocator.Error!?TypeId {
     };
 }
 
-/// Why function `fi` of `m` cannot run on the GPU; null when it can.
-fn skipOf(gpa: Allocator, m: *const ir.Module, fi: ir.FuncId) Allocator.Error!?Skip {
+/// Why function `fi` of `m` cannot run on the GPU; null when it can. `pool` is a clone of `m`'s (`Case.pool`).
+fn skipOf(gpa: Allocator, m: *const ir.Module, pool: *types.Pool, fi: ir.FuncId) Allocator.Error!?Skip {
     for (m.entry_points) |ep| if (ep.function == fi) return .entry_point;
     const f = &m.functions[fi];
     const result = f.result orelse return .no_result;
-    const pool: *types.Pool = @constCast(&m.types);
     if (try wire(pool, result) == null) return .not_host_shareable;
     for (f.params) |p| if (try wire(pool, p.type) == null) return .not_host_shareable;
     // Callees have smaller ids, so one backward sweep over the call graph finds everything `fi` reaches.
@@ -327,6 +342,8 @@ fn skipOf(gpa: Allocator, m: *const ir.Module, fi: ir.FuncId) Allocator.Error!?S
 fn runCase(a: Allocator, devs: Devices, tally: *Tally, legs: Legs, phase: []const u8, name: []const u8, text: []const u8) !void {
     const result = try wgsl.compile(a, .{ .path = name, .text = text });
     const m = &result.module.?;
+    // The module's pool interns into the compilation's allocator, which is gone: the harness's types go into a clone.
+    var pool = try m.types.clone(a);
     const header = try interp.parseHeader(a, m, text);
     var funcs: std.AutoArrayHashMapUnmanaged(ir.FuncId, std.ArrayList(interp.Run)) = .empty;
     for (header.runs) |run| {
@@ -336,20 +353,21 @@ fn runCase(a: Allocator, devs: Devices, tally: *Tally, legs: Legs, phase: []cons
         try slot.value_ptr.append(a, run);
     }
     for (funcs.keys(), funcs.values()) |fi, runs| {
-        const skip: ?Skip = if (header.globals.len != 0) .globals else try skipOf(a, m, fi);
+        const skip: ?Skip = if (m.usesF16() and !devs.haveF16()) .f16 else if (header.globals.len != 0) .globals else try skipOf(a, m, &pool, fi);
         if (skip) |s| {
             tally.skipped.getPtr(s).* += runs.items.len;
             continue;
         }
-        try runFunction(a, devs, tally, legs, .{ .phase = phase, .name = name, .text = text, .m = m }, fi, runs.items);
+        try runFunction(a, devs, tally, legs, .{ .phase = phase, .name = name, .text = text, .m = m, .pool = &pool }, fi, runs.items);
     }
 }
 
-const Case = struct { phase: []const u8, name: []const u8, text: []const u8, m: *const ir.Module };
+/// A case: `pool` is a clone of `m`'s types that the harness may intern into.
+const Case = struct { phase: []const u8, name: []const u8, text: []const u8, m: *const ir.Module, pool: *types.Pool };
 
 /// The case's text with the `wgz_exec` entry point appended for function `fi`, its bindings in group `group`.
 fn harnessText(a: Allocator, case: Case, fi: ir.FuncId, group: u32) ![]const u8 {
-    const pool: *types.Pool = @constCast(&case.m.types);
+    const pool = case.pool;
     const f = &case.m.functions[fi];
     var out: std.Io.Writer.Allocating = .init(a);
     const w = &out.writer;
@@ -389,6 +407,8 @@ fn store(pool: *types.Pool, t: TypeId, v: V, bytes: []u8, at: usize) Allocator.E
                 .b => |x| @intFromBool(x),
                 .i => |x| @bitCast(x),
                 .u => |x| x,
+                // An f16 takes two bytes.
+                .h => |x| return std.mem.writeInt(u16, bytes[at..][0..2], @bitCast(x), .little),
                 else => @bitCast(v.f),
             };
             std.mem.writeInt(u32, bytes[at..][0..4], word, .little);
@@ -415,6 +435,7 @@ fn load(a: Allocator, pool: *types.Pool, t: TypeId, as: TypeId, bytes: []const u
             return .{ .agg = parts };
         },
         else => {
+            if (as == .f16) return .{ .h = @bitCast(std.mem.readInt(u16, bytes[at..][0..2], .little)) };
             const word = std.mem.readInt(u32, bytes[at..][0..4], .little);
             return switch (pool.get(as)) {
                 .bool => .{ .b = word != 0 },
@@ -429,7 +450,7 @@ fn load(a: Allocator, pool: *types.Pool, t: TypeId, as: TypeId, bytes: []const u
 /// The type and offset of part `k` of a vector, matrix (a column), array or struct `t`.
 fn partOf(pool: *types.Pool, t: TypeId, k: usize) Allocator.Error!struct { TypeId, usize } {
     return switch (pool.get(t)) {
-        .vec => |v| .{ v.elem, 4 * k },
+        .vec => |v| .{ v.elem, pool.sizeOf(v.elem) * k },
         .mat => |mt| blk: {
             const column = try pool.vec(mt.rows, mt.elem);
             break :blk .{ column, k * pool.stride(column) };
@@ -610,13 +631,14 @@ fn dispatch(a: Allocator, h: *Headless, code: Code, group: u32, input: ?[]const 
     return .{ .bytes = bytes };
 }
 
-/// The distance in units in the last place between `x` and `y` (0 for two NaNs and for -0 and +0).
-fn ulps(x: f32, y: f32) u64 {
+/// The distance in units in the last place of `F` (`f32` or `f16`) between `x` and `y` (0 for two NaNs and for -0 and +0).
+fn ulps(comptime F: type, x: F, y: F) u64 {
     if (std.math.isNan(x) and std.math.isNan(y)) return 0;
+    const Bits = @Int(.signed, @bitSizeOf(F));
     const ordered = struct {
-        fn f(v: f32) i64 {
-            const i: i32 = @bitCast(v);
-            return if (i < 0) -@as(i64, i & 0x7fff_ffff) else i;
+        fn f(v: F) i64 {
+            const i: Bits = @bitCast(v);
+            return if (i < 0) -@as(i64, i & std.math.maxInt(Bits)) else i;
         }
     }.f;
     return @abs(ordered(x) - ordered(y));
@@ -625,7 +647,8 @@ fn ulps(x: f32, y: f32) u64 {
 /// Whether the two GPU results agree: exactly, floats within 2 ULP.
 fn gpuAgree(x: V, y: V) bool {
     return switch (x) {
-        .f => y == .f and ulps(x.f, y.f) <= 2,
+        .f => y == .f and ulps(f32, x.f, y.f) <= 2,
+        .h => y == .h and ulps(f16, x.h, y.h) <= 2,
         .agg => |items| y == .agg and items.len == y.agg.len and for (items, y.agg) |p, q| {
             if (!gpuAgree(p, q)) break false;
         } else true,
@@ -650,7 +673,8 @@ fn runFunction(a: Allocator, devs: Devices, tally: *Tally, legs: Legs, case: Cas
         tally.failed += runs.len;
         return;
     };
-    const pool: *types.Pool = @constCast(&hm.types);
+    var hm_pool = try hm.types.clone(a);
+    const pool = &hm_pool;
     const f = &case.m.functions[fi];
     var in_type: ?TypeId = null;
     var out_type: TypeId = undefined;
@@ -662,14 +686,16 @@ fn runFunction(a: Allocator, devs: Devices, tally: *Tally, legs: Legs, case: Cas
     var input: ?[]u8 = null;
     if (in_type) |t| {
         const stride = pool.stride(t);
-        input = try a.alloc(u8, stride * n);
+        input = try a.alloc(u8, std.mem.alignForward(u64, stride * n, 4));
         @memset(input.?, 0);
         for (runs, 0..) |run, k| try store(pool, t, .{ .agg = @constCast(run.args) }, input.?, k * stride);
     }
     const out_stride = pool.stride(out_type);
+    // A buffer is a whole number of words: with an f16 a line, an odd count leaves the last word half used.
+    const out_size = std.mem.alignForward(u64, out_stride * n, 4);
     const label = try std.fmt.allocPrint(a, "{s}/{s}", .{ case.phase, case.name });
     var via: std.EnumArray(Leg, ?[]u8) = .initFill(null);
-    if (legs.contains(.wgsl)) switch (try dispatch(a, devs.of(.wgsl), .{ .wgsl = text }, group, input, out_stride * n, n)) {
+    if (legs.contains(.wgsl)) switch (try dispatch(a, devs.of(.wgsl), .{ .wgsl = text }, group, input, out_size, n)) {
         .bytes => |bytes| via.set(.wgsl, bytes),
         .refused => |why| {
             std.debug.print("{s}: {s}: the WGSL does not run: {s}\n", .{ label, f.name, why });
@@ -693,7 +719,7 @@ fn runFunction(a: Allocator, devs: Devices, tally: *Tally, legs: Legs, case: Cas
     }
     const reflection = try abiReflection(a, out.reflection);
     const words_1_1 = if (gpu.impl == .port) (try wgsl.spirv.emit(a, &only, .{ .vulkan_1_1 = true })).words else &.{};
-    if (legs.contains(.spirv)) switch (try dispatch(a, devs.of(.spirv), .{ .spirv = .{ .words = out.words, .words_1_1 = words_1_1, .reflection = reflection } }, group, input, out_stride * n, n)) {
+    if (legs.contains(.spirv)) switch (try dispatch(a, devs.of(.spirv), .{ .spirv = .{ .words = out.words, .words_1_1 = words_1_1, .reflection = reflection } }, group, input, out_size, n)) {
         .bytes => |bytes| via.set(.spirv, bytes),
         .refused => |why| {
             const known = if (!naga_lists_apply) null else for (naga_refuses) |r| {
@@ -713,7 +739,7 @@ fn runFunction(a: Allocator, devs: Devices, tally: *Tally, legs: Legs, case: Cas
             tally.failed += runs.len;
             return;
         };
-        switch (try dispatch(a, devs.of(.dxil), .{ .dxil = .{ .entries = entries, .reflection = reflection } }, group, input, out_stride * n, n)) {
+        switch (try dispatch(a, devs.of(.dxil), .{ .dxil = .{ .entries = entries, .reflection = reflection } }, group, input, out_size, n)) {
             .bytes => |bytes| via.set(.dxil, bytes),
             .refused => |why| {
                 std.debug.print("{s}: {s}: the DXIL does not run: {s}\n", .{ label, f.name, why });

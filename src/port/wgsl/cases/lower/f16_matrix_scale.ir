@@ -1,0 +1,12 @@
+fn#0 "right"(m: mat2x2<f16>, s: f16) -> mat2x2<f16> {
+  %0 = param 0 : mat2x2<f16>
+  %1 = param 1 : f16
+  %2 = mul %0 %1 : mat2x2<f16>
+  return %2
+}
+fn#1 "left"(s: f16, m: mat2x2<f16>) -> mat2x2<f16> {
+  %0 = param 0 : f16
+  %1 = param 1 : mat2x2<f16>
+  %2 = mul %0 %1 : mat2x2<f16>
+  return %2
+}

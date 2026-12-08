@@ -141,7 +141,7 @@ const Gpu = struct {
         return port.wgpuDeviceCreateRenderPipeline(g.dev, &.{
             .layout = p.layout,
             .vertex = .{ .module = m, .entryPoint = name("vs"), .bufferCount = p.buffers.len, .buffers = p.buffers.ptr },
-            .primitive = .{ .topology = p.topology, .stripIndexFormat = p.strip },
+            .primitive = .{ .topology = p.topology, .stripIndexFormat = p.strip, .unclippedDepth = @intFromBool(p.unclipped) },
             .depthStencil = if (p.depth) |*d| d else null,
             .multisample = .{ .count = p.samples, .mask = 0xFFFF_FFFF },
             .fragment = &frag,
@@ -169,6 +169,8 @@ const Pipe = struct {
     strip: c.WGPUIndexFormat = c.WGPUIndexFormat_Undefined,
     depth: ?c.WGPUDepthStencilState = null,
     samples: u32 = 1,
+    /// Depth clamped, not clipped (`depth_clip_control`).
+    unclipped: bool = false,
     layout: c.WGPUPipelineLayout = null,
     blend: ?*const c.WGPUBlendState = null,
 };
@@ -1258,12 +1260,38 @@ test "a pipeline's state holds its formats, blend factors (alpha ones for alpha)
     try endRig(&rig);
 }
 
+test "unclipped depth turns DepthClipEnable off, and a device without depth_clip_control refuses it" {
+    for ([_]bool{ true, false }) |with| {
+        var rig: Rig = undefined;
+        const feature = [_]c.WGPUFeatureName{c.WGPUFeatureName_DepthClipControl};
+        try initFake(&rig, .{}, if (with) &feature else &.{});
+        const g: Gpu = .ofD3d(&rig);
+        const clipped = g.pipeline(.{ .code = shaders.vertex_color, .buffers = &vertex_layouts });
+        try t.expect(fake.seen.last_depth_clip);
+        port.wgpuRenderPipelineRelease(clipped);
+        const unclipped = g.pipeline(.{ .code = shaders.vertex_color, .buffers = &vertex_layouts, .unclipped = true });
+        port.wgpuRenderPipelineRelease(unclipped);
+        try t.expectEqual(!with, fake.seen.last_depth_clip);
+        try t.expectEqual(@as(usize, @intFromBool(!with)), g.errors());
+        try endRig(&rig);
+    }
+}
+
 test "the translations of blend factors, operations, comparisons, stencil operations, topologies, cull modes and vertex formats" {
     try t.expectEqual(@as(dc.D3D12_BLEND, dc.D3D12_BLEND_SRC_COLOR), d3d_pipeline.blendFactor(c.WGPUBlendFactor_Src, false));
     try t.expectEqual(@as(dc.D3D12_BLEND, dc.D3D12_BLEND_SRC_ALPHA), d3d_pipeline.blendFactor(c.WGPUBlendFactor_Src, true));
     try t.expectEqual(@as(dc.D3D12_BLEND, dc.D3D12_BLEND_INV_SRC_ALPHA), d3d_pipeline.blendFactor(c.WGPUBlendFactor_OneMinusSrc, true));
     try t.expectEqual(@as(dc.D3D12_BLEND, dc.D3D12_BLEND_DEST_ALPHA), d3d_pipeline.blendFactor(c.WGPUBlendFactor_Dst, true));
     try t.expectEqual(@as(dc.D3D12_BLEND, dc.D3D12_BLEND_INV_DEST_COLOR), d3d_pipeline.blendFactor(c.WGPUBlendFactor_OneMinusDst, false));
+    // The second source's factors, `SRC1`, with the alpha factor for alpha as the first source's.
+    try t.expectEqual(@as(dc.D3D12_BLEND, dc.D3D12_BLEND_SRC1_COLOR), d3d_pipeline.blendFactor(c.WGPUBlendFactor_Src1, false));
+    try t.expectEqual(@as(dc.D3D12_BLEND, dc.D3D12_BLEND_SRC1_ALPHA), d3d_pipeline.blendFactor(c.WGPUBlendFactor_Src1, true));
+    try t.expectEqual(@as(dc.D3D12_BLEND, dc.D3D12_BLEND_INV_SRC1_COLOR), d3d_pipeline.blendFactor(c.WGPUBlendFactor_OneMinusSrc1, false));
+    try t.expectEqual(@as(dc.D3D12_BLEND, dc.D3D12_BLEND_INV_SRC1_ALPHA), d3d_pipeline.blendFactor(c.WGPUBlendFactor_OneMinusSrc1, true));
+    for ([_]c.WGPUBlendFactor{ c.WGPUBlendFactor_Src1Alpha, c.WGPUBlendFactor_OneMinusSrc1Alpha }, [_]dc.D3D12_BLEND{ dc.D3D12_BLEND_SRC1_ALPHA, dc.D3D12_BLEND_INV_SRC1_ALPHA }) |f, want| {
+        try t.expectEqual(want, d3d_pipeline.blendFactor(f, false));
+        try t.expectEqual(want, d3d_pipeline.blendFactor(f, true));
+    }
     for ([_]c.WGPUBlendFactor{ c.WGPUBlendFactor_Zero, c.WGPUBlendFactor_One, c.WGPUBlendFactor_SrcAlpha, c.WGPUBlendFactor_OneMinusSrcAlpha, c.WGPUBlendFactor_DstAlpha, c.WGPUBlendFactor_OneMinusDstAlpha, c.WGPUBlendFactor_SrcAlphaSaturated, c.WGPUBlendFactor_Constant, c.WGPUBlendFactor_OneMinusConstant }, [_]dc.D3D12_BLEND{ dc.D3D12_BLEND_ZERO, dc.D3D12_BLEND_ONE, dc.D3D12_BLEND_SRC_ALPHA, dc.D3D12_BLEND_INV_SRC_ALPHA, dc.D3D12_BLEND_DEST_ALPHA, dc.D3D12_BLEND_INV_DEST_ALPHA, dc.D3D12_BLEND_SRC_ALPHA_SAT, dc.D3D12_BLEND_BLEND_FACTOR, dc.D3D12_BLEND_INV_BLEND_FACTOR }) |f, want| {
         try t.expectEqual(want, d3d_pipeline.blendFactor(f, false));
         try t.expectEqual(want, d3d_pipeline.blendFactor(f, true));

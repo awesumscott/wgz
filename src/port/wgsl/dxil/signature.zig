@@ -14,6 +14,7 @@ pub const SemanticKind = enum(u8) {
     vertex_id = 1,
     instance_id = 2,
     position = 3,
+    clip_distance = 6,
     sample_index = 12,
     is_front_face = 13,
     coverage = 14,
@@ -25,6 +26,7 @@ pub const SemanticKind = enum(u8) {
         return switch (k) {
             .arbitrary => 0,
             .position => 1,
+            .clip_distance => 2,
             .vertex_id => 6,
             .instance_id => 8,
             .is_front_face => 9,
@@ -40,6 +42,8 @@ pub const SemanticKind = enum(u8) {
 pub const CompType = enum(u8) {
     i32 = 4,
     u32 = 5,
+    /// A 16-bit float: a native 16-bit element (shader model 6.2).
+    f16 = 8,
     f32 = 9,
 
     /// The signature parts' `DxilProgramSigCompType`.
@@ -48,6 +52,7 @@ pub const CompType = enum(u8) {
             .u32 => 1,
             .i32 => 2,
             .f32 => 3,
+            .f16 => 6,
         };
     }
 };

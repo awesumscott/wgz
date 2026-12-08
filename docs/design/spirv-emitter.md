@@ -56,7 +56,8 @@ SPIR-V arrays and structs carry their layout in decorations, and Vulkan forbids 
 
 - Scalars, vectors, matrices, samplers and images ignore the layout: one id each, since none of them carries a layout decoration.
 - `explicit` arrays get `ArrayStride` = `pool.stride(elem)`. Runtime-sized arrays exist only in this layout (`OpTypeRuntimeArray`).
-- `explicit` structs get `OpMemberDecorate Offset` from `Member.offset`, with `ColMajor` and `MatrixStride` (8 for two-row matrices, else 16) on every member whose type is a matrix or an array (at any depth) of matrices.
+- `explicit` structs get `OpMemberDecorate Offset` from `Member.offset`, with `ColMajor` and `MatrixStride` (the column vector's alignment: 8 for two-row `f32` matrices, else 16; 4 and 8 for `f16`) on every member whose type is a matrix or an array (at any depth) of matrices.
+- `f16` is `OpTypeFloat 16`; its constants are one word, the 16 bits low and the high half zero. A conversion between `f32` and `f16` is `OpFConvert` (an `f16` reaches an integer through `f32`, as lowering writes it), and the built-in functions are the `GLSL.std.450` instructions of `f32` on the 16-bit type (N12).
 - `block` is `explicit` plus `Block`. It exists because a struct can be a buffer's root and also be nested inside another buffer, and `Block` must not be nested.
 - `plain` types carry no layout decorations. Every value outside a buffer uses them: locals, privates, workgroup variables, parameters, results, constants and IO.
 - Storage classes: `uniform` uses `Uniform`, `storage` uses `StorageBuffer` (core in 1.3), handle uses `UniformConstant`.
@@ -100,6 +101,7 @@ One wrapper per entry point: `void()`, named in `OpEntryPoint` by the WGSL name 
 | `sample_index` | fragment in | `SampleId` | capability `SampleRateShading` |
 | `sample_mask` | fragment in/out | `SampleMask`, type `array<u32, 1>` | the wrapper loads or stores element 0 through `OpAccessChain` |
 | `local_invocation_id`, `local_invocation_index`, `global_invocation_id`, `workgroup_id`, `num_workgroups` | compute in | same names | |
+| `clip_distances` | vertex out | `ClipDistance`, type `array<f32, N>` | capability `ClipDistance` (N11) |
 
 Execution modes: `OriginUpperLeft` on every fragment entry point (plus `DepthReplacing` as above), and `LocalSize x y z` on compute. No y flip and no depth remap: the port sets negative-height viewports, and both APIs use z in [0, 1].
 
@@ -216,6 +218,9 @@ The image and `sampler` types and the handle globals are slice 2's (they are glo
   - `SampleRateShading`: `sample_index`, or `sample` interpolation.
   - `StorageImageExtendedFormats` and `StorageImageWriteWithoutFormat`: the formats above.
   - `DemoteToHelperInvocationEXT` with `OpExtension "SPV_EXT_demote_to_helper_invocation"`: `discard`.
+  - `ClipDistance`: `clip_distances` (N11).
+  - `Float16`: any `f16` type. `StorageBuffer16BitAccess`: a storage buffer holding `f16`; `UniformAndStorageBuffer16BitAccess`: a uniform buffer holding it; `StorageInputOutput16`: an `f16` location. All core in SPIR-V 1.3, so on both paths with no `OpExtension` (N12).
+- A fragment output with `@blend_src(i)` is decorated `Index i` beside its `Location 0` (N11).
 - Nothing else.
 
 ### What the port's device must enable (for `vulkan-backend.md` slice b)
@@ -225,6 +230,7 @@ The SPIR-V above is only valid with these device features:
 - Required for adapter acceptance and enabled: `robustBufferAccess` and `uniformBufferStandardLayout` (the latter lets `mat2x2` in a uniform use column stride 8; the Vulkan 1.1 module, below, does without it).
 - Enabled; all three are mandatory in Vulkan 1.3: `robustImageAccess`, `shaderDemoteToHelperInvocation`, `shaderZeroInitializeWorkgroupMemory`.
 - Enabled when the device has them; a pipeline whose module needs a missing one is a validation error at pipeline creation: `shaderStorageImageExtendedFormats`, `shaderStorageImageWriteWithoutFormat`, `sampleRateShading`.
+- Enabled only on a device asked for `shader_f16`, which a module with `f16` requires: `shaderFloat16`, `storageBuffer16BitAccess`, `uniformAndStorageBuffer16BitAccess`, `storageInputOutput16` (`VkPhysicalDeviceVulkan11Features` and `VkPhysicalDeviceVulkan12Features` on the 1.3 path; `VkPhysicalDevice16BitStorageFeatures` and, with `VK_KHR_shader_float16_int8` below Vulkan 1.2, `VkPhysicalDeviceShaderFloat16Int8Features` on the 1.1 path).
 
 ### The Vulkan 1.1 module
 
@@ -233,7 +239,7 @@ The port's Vulkan 1.1 path (`android.md`, G5) has none of the three Vulkan 1.3 f
 - `discard` sets a `Private` bool, `wgz_discarded`, as Tint does without demote. A store to a `storage` buffer and a texel write run in a selection on its negation; the fragment entry point's wrapper, after the call, ends with `OpKill` when it is set, before writing the outputs. The invocation computes on as a helper would, so derivatives after a `discard` are WGSL's: the acid tile `core/discard_derivatives` matches the reference bitwise on both paths. `OpKill` at the `discard`, which the plan named, leaves the rest of the quad's derivatives undefined on hardware that ends the lane, so it is not used.
 - Workgroup memory: `workgroup_init.zeroWorkgroup` runs before the walk, and workgroup variables have no initializer.
 - Texel bounds. `VK_EXT_image_robustness` is an extension, and refusing devices without it would refuse the path, so the module bounds texel access itself, as Tint's robustness transform does: `textureLoad` clamps the level below `OpImageQueryLevels` and the coordinates below the size at that level (`UMin`; a negative `i32` coordinate, bit-cast to `u32`, clamps to the last texel, which WGSL allows), and `textureStore` writes only when every coordinate is below the size (`OpULessThan`, `OpAll`).
-- Uniform layout. Vulkan 1.1 has no `uniformBufferStandardLayout`, and its extended uniform layout puts a matrix's columns 16 bytes apart, where WGSL puts a two-row matrix's (`matCx2`) 8 apart. A uniform buffer holding one is laid out in `Layout.uniform` (and `uniform_block`): such a matrix is its column vectors, members of the struct that holds it at WGSL's offsets, or of a struct of their own (`columnsType`) as an array element; any other type there is `explicit` as before, so the buffer's bytes are WGSL's. A pointer that reaches such a matrix has no SPIR-V pointer, so it is read there, column by column (`Val.loaded`; a uniform buffer does not change while the shader runs), and accesses through it take parts of the value, a column at a dynamic index chosen with `OpSelect` among the columns. A load of a larger value is read in the extended layout and rebuilt plain (`fromUniform`).
+- Uniform layout. Vulkan 1.1 has no `uniformBufferStandardLayout`, and its extended uniform layout puts a matrix's columns 16 bytes apart, where WGSL puts a two-row matrix's (`matCx2`) 8 apart and an `f16` matrix's 4 or 8. A uniform buffer holding one is laid out in `Layout.uniform` (and `uniform_block`): such a matrix is its column vectors, members of the struct that holds it at WGSL's offsets, or of a struct of their own (`columnsType`) as an array element; any other type there is `explicit` as before, so the buffer's bytes are WGSL's. A pointer that reaches such a matrix has no SPIR-V pointer, so it is read there, column by column (`Val.loaded`; a uniform buffer does not change while the shader runs), and accesses through it take parts of the value, a column at a dynamic index chosen with `OpSelect` among the columns. A load of a larger value is read in the extended layout and rebuilt plain (`fromUniform`).
 - The reflection is the source module's, shared by both.
 - The shader build step writes it where it differs: as `ShaderCode.spirv_1_1` behind `abi.spirv_1_1` (a port build on Android, or a test build), and as `ShaderCode.spirv` itself behind `abi.spirv_is_1_1` (wgpu-native, whose naga has no demote and refuses the workgroup initializer, as the Measured facts and "Execution testing" record). So wgz's own set may hold `discard` and workgroup memory, and a wgpu-native SPIR-V build runs them.
 

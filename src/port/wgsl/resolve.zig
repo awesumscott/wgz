@@ -164,8 +164,7 @@ fn add(sink: []Entry, n: *usize, name: []const u8, kind: Kind, print: []const u8
 }
 
 fn fill(sink: []Entry, n: *usize) void {
-    for ([_][]const u8{ "bool", "i32", "u32", "f32" }) |t| add(sink, n, t, .type, t, true, .none);
-    add(sink, n, "f16", .type, "f16", false, .none);
+    for ([_][]const u8{ "bool", "i32", "u32", "f32", "f16" }) |t| add(sink, n, t, .type, t, true, .none);
     add(sink, n, "array", .type, "array", true, .array);
     add(sink, n, "binding_array", .type, "binding_array", true, .array);
     add(sink, n, "atomic", .type, "atomic", false, .type);
@@ -179,15 +178,15 @@ fn fill(sink: []Entry, n: *usize) void {
     for ([_][]const u8{ "texture_storage_1d", "texture_storage_2d_array", "texture_storage_3d" }) |t| add(sink, n, t, .type, t, false, .storage_texture);
     for ([_][]const u8{ "2", "3", "4" }) |d| {
         add(sink, n, "vec" ++ d, .type, "vec" ++ d, true, .type);
-        for ([_]struct { []const u8, []const u8, bool }{ .{ "f", "f32", true }, .{ "i", "i32", true }, .{ "u", "u32", true }, .{ "h", "f16", false } }) |s| {
-            add(sink, n, "vec" ++ d ++ s[0], .type, "vec" ++ d ++ "<" ++ s[1] ++ ">", s[2], .none);
+        for ([_]struct { []const u8, []const u8 }{ .{ "f", "f32" }, .{ "i", "i32" }, .{ "u", "u32" }, .{ "h", "f16" } }) |s| {
+            add(sink, n, "vec" ++ d ++ s[0], .type, "vec" ++ d ++ "<" ++ s[1] ++ ">", true, .none);
         }
     }
     for ([_][]const u8{ "2", "3", "4" }) |c| for ([_][]const u8{ "2", "3", "4" }) |r| {
         const base = "mat" ++ c ++ "x" ++ r;
         add(sink, n, base, .type, base, true, .type);
         add(sink, n, base ++ "f", .type, base ++ "<f32>", true, .none);
-        add(sink, n, base ++ "h", .type, base ++ "<f16>", false, .none);
+        add(sink, n, base ++ "h", .type, base ++ "<f16>", true, .none);
     };
     for (supported_builtin_functions) |f| add(sink, n, f, .function, f, true, .none);
     for (unsupported_builtin_functions) |f| add(sink, n, f, .function, f, false, if (std.mem.eql(u8, f, "bitcast")) .type else .none);
@@ -1037,8 +1036,7 @@ test "unsupported constructs are named where they are used" {
     try expectError("fn f() { const_assert true; }", 1, 10, "'const_assert' is not supported by the wgz WGSL front end");
     try expectError("fn f() { { const_assert true; } }", 1, 12, "'const_assert' is not supported by the wgz WGSL front end");
     try expectError("fn f() -> f32 { return atan(1.0); }", 1, 24, "'atan' is not supported by the wgz WGSL front end");
-    try expectError("enable f16;\nvar<private> v: vec2h;", 2, 17, "'vec2h' is not supported by the wgz WGSL front end");
-    try expectError("enable f16;\nvar<private> v: mat2x2<f32>; var<private> w: mat3x3h;", 2, 46, "'mat3x3h' is not supported by the wgz WGSL front end");
+
     // Only a use is refused; a user declaration with the name of an unsupported predeclared one is fine.
     try expectClean("fn atan(x: f32) -> f32 { return x; }\nfn f() -> f32 { let f16 = 1.0; return atan(f16); }");
     // A wrong position is reported before the construct is.
@@ -1048,6 +1046,9 @@ test "unsupported constructs are named where they are used" {
 test "a gated predeclared name needs its extension, before it is judged supported" {
     try expectError("var<private> v: vec2h;", 1, 17, "'f16' type used without 'f16' extension enabled");
     try expectError("fn f() { let x: f16 = 1.0; }", 1, 17, "'f16' type used without 'f16' extension enabled");
+    try expectError("fn f() { let x = mat2x3h(); }", 1, 18, "'f16' type used without 'f16' extension enabled");
+    // With the extension, the f16 types are supported.
+    try expectClean("enable f16;\nvar<private> v: vec2h; var<private> w: mat3x3h; var<private> x: f16; var<private> y: vec4<f16>;");
     try expectError("@compute @workgroup_size(1) fn f() { let x = subgroupMax(1u); }", 1, 46, "cannot call built-in function 'subgroupMax' without extension 'subgroups'");
     try expectError("enable subgroups;\n@compute @workgroup_size(1) fn f() { let x = subgroupMax(1u); }", 2, 46, "'subgroupMax' is not supported by the wgz WGSL front end");
     // A user declaration of a gated name is not gated.
@@ -1108,7 +1109,7 @@ test "the table has no duplicate names and Tint's spellings" {
     try std.testing.expect(predeclared("Sin") == null);
     try std.testing.expectEqualStrings("mat4x4<f32>", predeclared("mat4x4f").?.entry().print);
     try std.testing.expectEqualStrings("vec2<f16>", predeclared("vec2h").?.entry().print);
-    try std.testing.expect(!predeclared("vec2h").?.entry().supported);
+    try std.testing.expect(predeclared("vec2h").?.entry().supported and !predeclared("atan").?.entry().supported);
     try std.testing.expect(predeclared("read_write").?.entry().kind == .access);
     try std.testing.expect(predeclared("rgba8unorm").?.entry().kind == .texel_format);
     try std.testing.expect(predeclared("handle") == null);
