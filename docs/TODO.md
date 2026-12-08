@@ -759,6 +759,102 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
+- [ ] `01M9BC1JS` Mesh shaders N15a: front end #waits-for-consumer
+
+  <details><summary>Design: docs/design/mesh-shaders.md, slice N15a; acceptance and tests…</summary>
+
+  Design: docs/design/mesh-shaders.md, slice N15a; acceptance and tests are listed there. Waits for a consumer (owner ruling 2026-12-08: file the slices, build when a consumer wants the feature).
+
+  </details>
+
+- [ ] `01M9BC1JSZ` Mesh shaders N15b: wrapper pass and SPIR-V #waits-for-consumer
+
+  <details><summary>Design: docs/design/mesh-shaders.md, slice N15b; acceptance and tests…</summary>
+
+  Design: docs/design/mesh-shaders.md, slice N15b; acceptance and tests are listed there. Waits for a consumer (owner ruling 2026-12-08: file the slices, build when a consumer wants the feature).
+
+  </details>
+
+- [ ] `01M9BC1JT` Mesh shaders N15c: Vulkan #waits-for-consumer
+
+  <details><summary>Design: docs/design/mesh-shaders.md, slice N15c; acceptance and tests…</summary>
+
+  Design: docs/design/mesh-shaders.md, slice N15c; acceptance and tests are listed there. Waits for a consumer (owner ruling 2026-12-08: file the slices, build when a consumer wants the feature).
+
+  </details>
+
+- [ ] `01M9BC1JV` Mesh shaders N15d: DXIL #waits-for-consumer
+
+  <details><summary>Design: docs/design/mesh-shaders.md, slice N15d; acceptance and tests…</summary>
+
+  Design: docs/design/mesh-shaders.md, slice N15d; acceptance and tests are listed there. Waits for a consumer (owner ruling 2026-12-08: file the slices, build when a consumer wants the feature).
+
+  </details>
+
+- [ ] `01M9BC1JW` Mesh shaders N15e: D3D12 #waits-for-consumer
+
+  <details><summary>Design: docs/design/mesh-shaders.md, slice N15e; acceptance and tests…</summary>
+
+  Design: docs/design/mesh-shaders.md, slice N15e; acceptance and tests are listed there. Waits for a consumer (owner ruling 2026-12-08: file the slices, build when a consumer wants the feature).
+
+  </details>
+
+- [ ] `01M9BC1JWW` Mesh shaders N15f: indirect forms #waits-for-consumer
+
+  <details><summary>Design: docs/design/mesh-shaders.md, slice N15f; acceptance and tests…</summary>
+
+  Design: docs/design/mesh-shaders.md, slice N15f; acceptance and tests are listed there. Waits for a consumer (owner ruling 2026-12-08: file the slices, build when a consumer wants the feature).
+
+  </details>
+
+- [ ] `01M9BC1JX` Ray queries N16a: front end #waits-for-consumer
+
+  <details><summary>Design: docs/design/ray-queries.md, slice N16a; acceptance and tests…</summary>
+
+  Design: docs/design/ray-queries.md, slice N16a; acceptance and tests are listed there. Waits for a consumer (owner ruling 2026-12-08: file the slices, build when a consumer wants the feature).
+
+  </details>
+
+- [ ] `01M9BC1JY` Ray queries N16b: SPIR-V #waits-for-consumer
+
+  <details><summary>Design: docs/design/ray-queries.md, slice N16b; acceptance and tests…</summary>
+
+  Design: docs/design/ray-queries.md, slice N16b; acceptance and tests are listed there. Waits for a consumer (owner ruling 2026-12-08: file the slices, build when a consumer wants the feature).
+
+  </details>
+
+- [ ] `01M9BC1JYX` Ray queries N16c: acceleration structures on Vulkan #waits-for-consumer
+
+  <details><summary>Design: docs/design/ray-queries.md, slice N16c; acceptance and tests…</summary>
+
+  Design: docs/design/ray-queries.md, slice N16c; acceptance and tests are listed there. Waits for a consumer (owner ruling 2026-12-08: file the slices, build when a consumer wants the feature).
+
+  </details>
+
+- [ ] `01M9BC1JZ` Ray queries N16d: tracing on Vulkan #waits-for-consumer
+
+  <details><summary>Design: docs/design/ray-queries.md, slice N16d; acceptance and tests…</summary>
+
+  Design: docs/design/ray-queries.md, slice N16d; acceptance and tests are listed there. Waits for a consumer (owner ruling 2026-12-08: file the slices, build when a consumer wants the feature).
+
+  </details>
+
+- [ ] `01M9BC1K0` Ray queries N16e: DXIL #waits-for-consumer
+
+  <details><summary>Design: docs/design/ray-queries.md, slice N16e; acceptance and tests…</summary>
+
+  Design: docs/design/ray-queries.md, slice N16e; acceptance and tests are listed there. Waits for a consumer (owner ruling 2026-12-08: file the slices, build when a consumer wants the feature).
+
+  </details>
+
+- [ ] `01M9BC1K0X` Ray queries N16f: D3D12 #waits-for-consumer
+
+  <details><summary>Design: docs/design/ray-queries.md, slice N16f; acceptance and tests…</summary>
+
+  Design: docs/design/ray-queries.md, slice N16f; acceptance and tests are listed there. Waits for a consumer (owner ruling 2026-12-08: file the slices, build when a consumer wants the feature).
+
+  </details>
+
 - [?] `01M6SABMM` (seq 13) Metal backend for the port: MSL compiled on device, a Mac-built metallib, or no Apple target?
 
   <details><summary>MSL on the device puts a compiler back in the runtime path; a metallib…</summary>

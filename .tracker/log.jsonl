@@ -825,3 +825,58 @@
 {"op":"appendBody","id":"01M9888HZMEMDPA7BAT90DVH2A","text":"Built (92215a3): KDE's WheelScrollLines under [KDE] in kdeglobals ($XDG_CONFIG_HOME, then $XDG_CONFIG_DIRS) becomes lines_per_notch. GNOME's schemas and XSETTINGS have no wheel-step key, so those stay 3/3, as does chars_per_notch everywhere. The value is read at window creation and by the new ChildWindow.refreshSystem(), which hosts call (for example on focus) because Linux has no change notice. The kdeglobals placement comes from community reports and is untested on a real Plasma; the hands-on Linux pass (01M8XF5N2) should check it.","ts":1796750800977}
 {"op":"setState","id":"01M976E08YH312GRS66PAFRV8A","state":"submitted","ts":1796751744734}
 {"op":"setState","id":"01M976E09SE169MKBM5JD6Z3HJ","state":"submitted","ts":1796751744790}
+{"op":"add","id":"01M9BC1JS68ZKCR5B3BKFQZA19","title":"Mesh shaders N15a: front end","body":"Design: docs/design/mesh-shaders.md, slice N15a; acceptance and tests are listed there. Waits for a consumer (owner ruling 2026-12-08: file the slices, build when a consumer wants the feature).","tags":["waits-for-consumer"],"short":"01M9BC1JS","ts":1796751805222}
+{"op":"setPriority","id":"01M9BC1JS68ZKCR5B3BKFQZA19","priority":95,"ts":1796751805222}
+{"op":"in","task":"01M9BC1JS68ZKCR5B3BKFQZA19","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":0,"ts":1796751805222}
+{"op":"dep","from":"01M9BC1JS68ZKCR5B3BKFQZA19","to":"01M976DZTYZ85XGK5N3YV6RRTT","ts":1796751805222}
+{"op":"dep","from":"01M9BC1JS68ZKCR5B3BKFQZA19","to":"01M976E08YH312GRS66PAFRV8A","ts":1796751805222}
+{"op":"add","id":"01M9BC1JSZH7MSDBEZ591WE1ZB","title":"Mesh shaders N15b: wrapper pass and SPIR-V","body":"Design: docs/design/mesh-shaders.md, slice N15b; acceptance and tests are listed there. Waits for a consumer (owner ruling 2026-12-08: file the slices, build when a consumer wants the feature).","tags":["waits-for-consumer"],"short":"01M9BC1JSZ","ts":1796751805247}
+{"op":"setPriority","id":"01M9BC1JSZH7MSDBEZ591WE1ZB","priority":95,"ts":1796751805247}
+{"op":"in","task":"01M9BC1JSZH7MSDBEZ591WE1ZB","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":0,"ts":1796751805247}
+{"op":"dep","from":"01M9BC1JSZH7MSDBEZ591WE1ZB","to":"01M9BC1JS68ZKCR5B3BKFQZA19","ts":1796751805247}
+{"op":"add","id":"01M9BC1JTVFZD5Q5EEGM9RE4K9","title":"Mesh shaders N15c: Vulkan","body":"Design: docs/design/mesh-shaders.md, slice N15c; acceptance and tests are listed there. Waits for a consumer (owner ruling 2026-12-08: file the slices, build when a consumer wants the feature).","tags":["waits-for-consumer"],"short":"01M9BC1JT","ts":1796751805275}
+{"op":"setPriority","id":"01M9BC1JTVFZD5Q5EEGM9RE4K9","priority":95,"ts":1796751805275}
+{"op":"in","task":"01M9BC1JTVFZD5Q5EEGM9RE4K9","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":0,"ts":1796751805275}
+{"op":"dep","from":"01M9BC1JTVFZD5Q5EEGM9RE4K9","to":"01M9BC1JSZH7MSDBEZ591WE1ZB","ts":1796751805275}
+{"op":"add","id":"01M9BC1JVPPH7BXHAYBSYJ567A","title":"Mesh shaders N15d: DXIL","body":"Design: docs/design/mesh-shaders.md, slice N15d; acceptance and tests are listed there. Waits for a consumer (owner ruling 2026-12-08: file the slices, build when a consumer wants the feature).","tags":["waits-for-consumer"],"short":"01M9BC1JV","ts":1796751805302}
+{"op":"setPriority","id":"01M9BC1JVPPH7BXHAYBSYJ567A","priority":95,"ts":1796751805302}
+{"op":"in","task":"01M9BC1JVPPH7BXHAYBSYJ567A","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":0,"ts":1796751805302}
+{"op":"dep","from":"01M9BC1JVPPH7BXHAYBSYJ567A","to":"01M9BC1JSZH7MSDBEZ591WE1ZB","ts":1796751805302}
+{"op":"add","id":"01M9BC1JW9G6SDX23TVXQFE1CR","title":"Mesh shaders N15e: D3D12","body":"Design: docs/design/mesh-shaders.md, slice N15e; acceptance and tests are listed there. Waits for a consumer (owner ruling 2026-12-08: file the slices, build when a consumer wants the feature).","tags":["waits-for-consumer"],"short":"01M9BC1JW","ts":1796751805321}
+{"op":"setPriority","id":"01M9BC1JW9G6SDX23TVXQFE1CR","priority":95,"ts":1796751805321}
+{"op":"in","task":"01M9BC1JW9G6SDX23TVXQFE1CR","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":0,"ts":1796751805321}
+{"op":"dep","from":"01M9BC1JW9G6SDX23TVXQFE1CR","to":"01M9BC1JVPPH7BXHAYBSYJ567A","ts":1796751805321}
+{"op":"dep","from":"01M9BC1JW9G6SDX23TVXQFE1CR","to":"01M9BC1JTVFZD5Q5EEGM9RE4K9","ts":1796751805321}
+{"op":"add","id":"01M9BC1JWWF33RA2NHAKMTN5HD","title":"Mesh shaders N15f: indirect forms","body":"Design: docs/design/mesh-shaders.md, slice N15f; acceptance and tests are listed there. Waits for a consumer (owner ruling 2026-12-08: file the slices, build when a consumer wants the feature).","tags":["waits-for-consumer"],"short":"01M9BC1JWW","ts":1796751805341}
+{"op":"setPriority","id":"01M9BC1JWWF33RA2NHAKMTN5HD","priority":95,"ts":1796751805341}
+{"op":"in","task":"01M9BC1JWWF33RA2NHAKMTN5HD","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":0,"ts":1796751805341}
+{"op":"dep","from":"01M9BC1JWWF33RA2NHAKMTN5HD","to":"01M9BC1JW9G6SDX23TVXQFE1CR","ts":1796751805341}
+{"op":"dep","from":"01M9BC1JWWF33RA2NHAKMTN5HD","to":"01M976DZYYS1GNYWP90474HFWC","ts":1796751805341}
+{"op":"add","id":"01M9BC1JXN3QE5V7T1MRYCVEKQ","title":"Ray queries N16a: front end","body":"Design: docs/design/ray-queries.md, slice N16a; acceptance and tests are listed there. Waits for a consumer (owner ruling 2026-12-08: file the slices, build when a consumer wants the feature).","tags":["waits-for-consumer"],"short":"01M9BC1JX","ts":1796751805365}
+{"op":"setPriority","id":"01M9BC1JXN3QE5V7T1MRYCVEKQ","priority":95,"ts":1796751805365}
+{"op":"in","task":"01M9BC1JXN3QE5V7T1MRYCVEKQ","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":0,"ts":1796751805365}
+{"op":"dep","from":"01M9BC1JXN3QE5V7T1MRYCVEKQ","to":"01M976DZTYZ85XGK5N3YV6RRTT","ts":1796751805365}
+{"op":"dep","from":"01M9BC1JXN3QE5V7T1MRYCVEKQ","to":"01M976E09SE169MKBM5JD6Z3HJ","ts":1796751805365}
+{"op":"add","id":"01M9BC1JY92KRAW7GNVVHTADFM","title":"Ray queries N16b: SPIR-V","body":"Design: docs/design/ray-queries.md, slice N16b; acceptance and tests are listed there. Waits for a consumer (owner ruling 2026-12-08: file the slices, build when a consumer wants the feature).","tags":["waits-for-consumer"],"short":"01M9BC1JY","ts":1796751805386}
+{"op":"setPriority","id":"01M9BC1JY92KRAW7GNVVHTADFM","priority":95,"ts":1796751805386}
+{"op":"in","task":"01M9BC1JY92KRAW7GNVVHTADFM","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":0,"ts":1796751805386}
+{"op":"dep","from":"01M9BC1JY92KRAW7GNVVHTADFM","to":"01M9BC1JXN3QE5V7T1MRYCVEKQ","ts":1796751805386}
+{"op":"add","id":"01M9BC1JYXKCRS5V5Q74HCQGCR","title":"Ray queries N16c: acceleration structures on Vulkan","body":"Design: docs/design/ray-queries.md, slice N16c; acceptance and tests are listed there. Waits for a consumer (owner ruling 2026-12-08: file the slices, build when a consumer wants the feature).","tags":["waits-for-consumer"],"short":"01M9BC1JYX","ts":1796751805405}
+{"op":"setPriority","id":"01M9BC1JYXKCRS5V5Q74HCQGCR","priority":95,"ts":1796751805405}
+{"op":"in","task":"01M9BC1JYXKCRS5V5Q74HCQGCR","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":0,"ts":1796751805405}
+{"op":"dep","from":"01M9BC1JYXKCRS5V5Q74HCQGCR","to":"01M976DZSXQJPTF6X6SR525B01","ts":1796751805405}
+{"op":"dep","from":"01M9BC1JYXKCRS5V5Q74HCQGCR","to":"01M976E09SE169MKBM5JD6Z3HJ","ts":1796751805405}
+{"op":"add","id":"01M9BC1JZGQY9X10PQ7PEDGAN6","title":"Ray queries N16d: tracing on Vulkan","body":"Design: docs/design/ray-queries.md, slice N16d; acceptance and tests are listed there. Waits for a consumer (owner ruling 2026-12-08: file the slices, build when a consumer wants the feature).","tags":["waits-for-consumer"],"short":"01M9BC1JZ","ts":1796751805424}
+{"op":"setPriority","id":"01M9BC1JZGQY9X10PQ7PEDGAN6","priority":95,"ts":1796751805424}
+{"op":"in","task":"01M9BC1JZGQY9X10PQ7PEDGAN6","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":0,"ts":1796751805424}
+{"op":"dep","from":"01M9BC1JZGQY9X10PQ7PEDGAN6","to":"01M9BC1JY92KRAW7GNVVHTADFM","ts":1796751805424}
+{"op":"dep","from":"01M9BC1JZGQY9X10PQ7PEDGAN6","to":"01M9BC1JYXKCRS5V5Q74HCQGCR","ts":1796751805425}
+{"op":"add","id":"01M9BC1K08NYXG3H0901HKF0C0","title":"Ray queries N16e: DXIL","body":"Design: docs/design/ray-queries.md, slice N16e; acceptance and tests are listed there. Waits for a consumer (owner ruling 2026-12-08: file the slices, build when a consumer wants the feature).","tags":["waits-for-consumer"],"short":"01M9BC1K0","ts":1796751805449}
+{"op":"setPriority","id":"01M9BC1K08NYXG3H0901HKF0C0","priority":95,"ts":1796751805449}
+{"op":"in","task":"01M9BC1K08NYXG3H0901HKF0C0","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":0,"ts":1796751805449}
+{"op":"dep","from":"01M9BC1K08NYXG3H0901HKF0C0","to":"01M9BC1JXN3QE5V7T1MRYCVEKQ","ts":1796751805449}
+{"op":"add","id":"01M9BC1K0X0PYX8PNH1CR0FJEE","title":"Ray queries N16f: D3D12","body":"Design: docs/design/ray-queries.md, slice N16f; acceptance and tests are listed there. Waits for a consumer (owner ruling 2026-12-08: file the slices, build when a consumer wants the feature).","tags":["waits-for-consumer"],"short":"01M9BC1K0X","ts":1796751805469}
+{"op":"setPriority","id":"01M9BC1K0X0PYX8PNH1CR0FJEE","priority":95,"ts":1796751805469}
+{"op":"in","task":"01M9BC1K0X0PYX8PNH1CR0FJEE","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":0,"ts":1796751805469}
+{"op":"dep","from":"01M9BC1K0X0PYX8PNH1CR0FJEE","to":"01M9BC1K08NYXG3H0901HKF0C0","ts":1796751805469}
+{"op":"dep","from":"01M9BC1K0X0PYX8PNH1CR0FJEE","to":"01M9BC1JZGQY9X10PQ7PEDGAN6","ts":1796751805469}
