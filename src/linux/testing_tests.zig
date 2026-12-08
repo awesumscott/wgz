@@ -9,7 +9,23 @@ const wl = @import("window.zig");
 const input = @import("wgz_input");
 const T = std.testing;
 
-/// Whether process `pid` is running (a zombie is not: it only waits to be reaped).
+/// Whether the `/proc/<pid>/stat` text `stat` is of a process that is running: not a zombie (`Z`, waiting to be reaped) and not
+/// one being reaped (`X`, which its reaper shows for a moment, longer under load).
+fn running(stat: []const u8) bool {
+    const close = std.mem.lastIndexOfScalar(u8, stat, ')') orelse return false;
+    return close + 2 < stat.len and std.mem.indexOfScalar(u8, "ZXx", stat[close + 2]) == null;
+}
+
+test "xvfb: the process check counts a zombie and a process being reaped as ended" {
+    try T.expect(running("7 (Xvfb) S 1 7"));
+    try T.expect(running("7 (a) b) R 1 7"));
+    try T.expect(!running("7 (Xvfb) Z 1 7"));
+    try T.expect(!running("7 (Xvfb) X 1 7"));
+    try T.expect(!running("7 (Xvfb) x 1 7"));
+    try T.expect(!running("7 (Xvfb)"));
+}
+
+/// Whether process `pid` is running (see `running`).
 fn alive(pid: i32) bool {
     var path: [32:0]u8 = undefined;
     _ = std.fmt.bufPrintSentinel(&path, "/proc/{d}/stat", .{pid}, 0) catch unreachable;
@@ -20,11 +36,11 @@ fn alive(pid: i32) bool {
     var buf: [256]u8 = undefined;
     const n = linux.read(fd, &buf, buf.len);
     if (linux.errno(n) != .SUCCESS) return false;
-    const close = std.mem.lastIndexOfScalar(u8, buf[0..n], ')') orelse return false;
-    return close + 2 < n and buf[close + 2] != 'Z';
+    return running(buf[0..n]);
 }
 
-/// Waits for `pid` to end, woken by its exit (a pidfd), at most 60 s.
+/// Waits for `pid` to end, woken by its exit (a pidfd), at most 60 s. The pidfd's readiness is the answer: the process has
+/// exited then, whatever its reaper is doing with it, and its number may already be someone else's.
 fn endsSoon(pid: i32) bool {
     const rc = linux.pidfd_open(pid, 0);
     if (linux.errno(rc) == .SRCH) return true; // already gone and reaped
@@ -35,7 +51,7 @@ fn endsSoon(pid: i32) bool {
     while (true) {
         const n = linux.poll(&pfd, 1, 60_000);
         if (linux.errno(n) == .INTR) continue;
-        return linux.errno(n) == .SUCCESS and n == 1 and !alive(pid);
+        return linux.errno(n) == .SUCCESS and n == 1;
     }
 }
 
