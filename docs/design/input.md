@@ -1,4 +1,4 @@
-# Input: the standalone module, key table, composition cancel, Windows fake IME, cancelled keys
+# Input: the standalone module, key table, composition cancel, Windows fake IME, cancelled keys and pointers
 
 Decisions for six tasks prism filed on 2026-12-06 (01M9746J7, 01M970BY31, 01M970BY3T, 01M972PRB, 01M972PRC, 01M972PRA), all built as written here. The Linux halves of the cancel and of the fake daemon's export are in `linux-window.md` (IME; Testing).
 
@@ -77,3 +77,9 @@ Before this, neither `setTextInput(false)` nor focus loss cancelled (Win32 detac
 - Android sets it from `AKEY_EVENT_FLAG_CANCELED` (`AKeyEvent_getFlags`, bit 0x20): Back pressed on a three-button navigation bar and slid off, and the release the system sends for each key down when the window loses focus. wgz's own focus-loss releases on Android are cancelled too, so the key's `up` is the same whichever comes first (the other is dropped as the `up` of a key that is not down).
 - False on every other platform, whose systems have no such notion, focus-loss releases included, and on every `down`. The web shim passes no flag; `keyEventFromWeb` leaves the default.
 - `debug.wgz.record_input` logs the flags with each key (`flags <f>`). Tested on the host with a synthesized cancelled `up` (`android/keys.zig`).
+
+## Cancelled pointers on Win32 (01M9AV4Z7)
+
+- A `WM_POINTERUP` whose `POINTER_INFO` carries `POINTER_FLAG_CANCELED` (a contact the system withdrew, such as a rejected palm) is `cancel`, not `up`, as Android maps `FLAG_CANCELED` (`android.md`, "Input mapping"): `input.phaseFromPointer`. A `cancel` is out of contact, with no buttons and pressure 0, whichever message gave it (`WM_POINTERCAPTURECHANGED` too).
+- The `leave` after it is the system's own `WM_POINTERLEAVE`, which follows a touch's up whether or not it was canceled, so a touch ends in `cancel` then `leave` as on Android; a pen or mouse still in range leaves when it goes out of range, as after an up. A cancelled mouse up releases the capture its down took.
+- Tested with synthesized `WM_POINTER*` messages through `ChildWindow.pointer_source` (the `GetPointerInfo` seam). Not with injected touch: measured 2026-12-08, `InjectSyntheticPointerInput` delivers an up (or update) injected with `POINTER_FLAG_CANCELED` without the flag, in-range and in-contact or not. `recordProc`, which checks the multi-touch tests against what Windows sent, reads the phase the same way, so a contact the system lifts as canceled is a `cancel` on both sides.

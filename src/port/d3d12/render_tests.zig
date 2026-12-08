@@ -698,6 +698,53 @@ test "indirect draws on the fake: pre-pass, then ExecuteIndirect with the pipeli
     }
 }
 
+test "a plain indirect draw on the fake, which the port does not rewrite, runs the records the CPU wrote, up to the count" {
+    var rig: Rig = undefined;
+    try initFake(&rig, .{}, &multi_features);
+    try plainIndirect(.ofD3d(&rig));
+    try endRig(&rig);
+}
+
+/// Plain multi-draws without constants (`vertex_color` reads no built-in) on a device with `indirect_first_instance`: the port
+/// passes the caller's records to `ExecuteIndirect` as they are, so the fake runs them, two, and the one a count of 1 lets through.
+fn plainIndirect(g: Gpu) !void {
+    const tex = g.texture(.{});
+    defer port.wgpuTextureRelease(tex);
+    const view = viewOf(tex);
+    defer port.wgpuTextureViewRelease(view);
+    const p = g.pipeline(.{ .code = shaders.vertex_color, .buffers = &vertex_layouts });
+    defer port.wgpuRenderPipelineRelease(p);
+    try t.expectEqual(@as(?u8, null), halPipeline(p).d3d12.draw_constants);
+    const pos = g.filled(c.WGPUBufferUsage_Vertex, std.mem.sliceAsBytes(&quad));
+    defer port.wgpuBufferRelease(pos);
+    const cols = g.filled(c.WGPUBufferUsage_Vertex, &green);
+    defer port.wgpuBufferRelease(cols);
+    // Two records, and a count of 1 after them for the counted draw.
+    const args = g.filled(c.WGPUBufferUsage_Indirect, std.mem.sliceAsBytes(&[_]u32{ 3, 2, 1, 1, 4, 1, 0, 0, 1 }));
+    defer port.wgpuBufferRelease(args);
+    const v = gpu.log.violations;
+    const enc = port.wgpuDeviceCreateCommandEncoder(g.dev, null);
+    const pass = begin(enc, &.{color(view, c.WGPULoadOp_Clear, c.WGPUStoreOp_Store, .{})}, null);
+    port.wgpuRenderPassEncoderSetPipeline(pass, p);
+    port.wgpuRenderPassEncoderSetVertexBuffer(pass, 0, pos, 0, whole);
+    port.wgpuRenderPassEncoderSetVertexBuffer(pass, 1, cols, 0, whole);
+    ext.renderPassMultiDrawIndirect(pass, args, 0, 2);
+    ext.renderPassMultiDrawIndirectCount(pass, args, 0, args, 32, 2);
+    end(pass);
+    g.submit(enc);
+    _ = port.wgpuDevicePoll(g.dev, 1, null);
+    try g.noErrors();
+    try t.expectEqual(v, gpu.log.violations);
+    try t.expectEqual(@as(u32, 2), fake.seen.indirect_executes);
+    try t.expectEqual(@as(u32, 3), fake.seen.indirect_records);
+    try t.expectEqual(@as(u32, 3), gpu.log.draws);
+    for (gpu.log.draw_log[0..3], [_][4]u32{ .{ 3, 2, 1, 1 }, .{ 4, 1, 0, 0 }, .{ 3, 2, 1, 1 } }) |maybe, want| {
+        const d = maybe.?;
+        try t.expect(!d.indexed);
+        try t.expectEqual(want, [4]u32{ d.count, d.instances, d.first, d.first_instance });
+    }
+}
+
 test "indirect draws on the system's D3D12, on the GPU and on WARP: the points land where the direct draws put them (skips off Windows)" {
     if (comptime !d3d.is_windows) return error.SkipZigTest;
     for ([_]c.WGPURequestAdapterOptions{ bt.d3d12_only, bt.warp_only }) |options| for ([_]bool{ true, false }) |with| {
@@ -962,13 +1009,13 @@ fn manyAttributes(g: Gpu) !void {
     }
 }
 
-/// Sampling one aspect of a `depth24plus-stencil8` attachment while the pass holds that aspect read-only and writes the other:
+/// Sampling one aspect of a combined depth-stencil attachment of format `ds_format` while the pass holds that aspect read-only and
+/// writes the other:
 /// the depth (`sample_depth`, 0.5) while the draw replaces the stencil with 7, or the stencil (`sample_stencil`, 5) while the
 /// draw writes depth. Each plane of the one subresource is in its own state: the sampled one a shader resource and read-only
 /// depth, the written one `DEPTH_WRITE`. Red is the sampled texel.
-fn sampleOtherAspect(g: Gpu, comptime depth_sampled: bool) !void {
-    const d24s8 = c.WGPUTextureFormat_Depth24PlusStencil8;
-    const ds = g.texture(.{ .format = d24s8, .usage = attachment | binding });
+fn sampleOtherAspect(g: Gpu, comptime depth_sampled: bool, ds_format: c.WGPUTextureFormat) !void {
+    const ds = g.texture(.{ .format = ds_format, .usage = attachment | binding });
     defer port.wgpuTextureRelease(ds);
     const col = g.texture(.{});
     defer port.wgpuTextureRelease(col);
@@ -986,7 +1033,7 @@ fn sampleOtherAspect(g: Gpu, comptime depth_sampled: bool) !void {
     defer port.wgpuPipelineLayoutRelease(layout);
     const face: c.WGPUStencilFaceState = .{ .compare = c.WGPUCompareFunction_Always, .failOp = c.WGPUStencilOperation_Keep, .depthFailOp = c.WGPUStencilOperation_Keep, .passOp = if (depth_sampled) c.WGPUStencilOperation_Replace else c.WGPUStencilOperation_Keep };
     const p = g.pipeline(.{ .code = if (depth_sampled) shaders.sample_depth else shaders.sample_stencil, .layout = layout, .depth = .{
-        .format = d24s8,
+        .format = ds_format,
         .depthWriteEnabled = if (depth_sampled) c.WGPUOptionalBool_False else c.WGPUOptionalBool_True,
         .depthCompare = c.WGPUCompareFunction_Always,
         .stencilFront = face,
@@ -1062,14 +1109,19 @@ fn fragmentStorage(g: Gpu) !void {
 }
 
 fn sampleDepthWritingStencil(g: Gpu) !void {
-    return sampleOtherAspect(g, true);
+    try sampleOtherAspect(g, true, c.WGPUTextureFormat_Depth24PlusStencil8);
+    try sampleOtherAspect(g, true, c.WGPUTextureFormat_Depth32FloatStencil8);
 }
 
 fn sampleStencilWritingDepth(g: Gpu) !void {
-    return sampleOtherAspect(g, false);
+    try sampleOtherAspect(g, false, c.WGPUTextureFormat_Depth24PlusStencil8);
+    try sampleOtherAspect(g, false, c.WGPUTextureFormat_Depth32FloatStencil8);
 }
 
 const scenarios = .{ builtinIndices, fragmentW, sampleOtherMip, sampleTwoMips, depthTest, manyBuffers, manyAttributes, sampleDepthWritingStencil, sampleStencilWritingDepth, fragmentStorage };
+
+/// What the render scenarios' devices are requested with: timestamps, and `depth32float-stencil8` for `sampleOtherAspect`.
+const scenario_features = [_]c.WGPUFeatureName{ c.WGPUFeatureName_TimestampQuery, c.WGPUFeatureName_Depth32FloatStencil8 };
 
 fn runScenarios(rig: *Rig) !void {
     inline for (scenarios) |s| s(.ofD3d(rig)) catch |e| {
@@ -1087,7 +1139,7 @@ fn runScenarios(rig: *Rig) !void {
 
 test "render scenarios on the fake: indices, fragment position, sampling one or two mips while rendering another, depth, many buffers" {
     var rig: Rig = undefined;
-    try initFake(&rig, .{}, &timestamp_feature);
+    try initFake(&rig, .{}, &scenario_features);
     try runScenarios(&rig);
     var buf: [1]u8 = undefined;
     _ = try passTimestamps(.ofD3d(&rig), &buf);
@@ -1099,7 +1151,7 @@ test "render scenarios on the system's D3D12, on the GPU and on WARP (skips off 
     if (comptime !d3d.is_windows) return error.SkipZigTest;
     for ([_]c.WGPURequestAdapterOptions{ bt.d3d12_only, bt.warp_only }) |options| {
         var rig: Rig = undefined;
-        try initD3d(&rig, try instance_mod.createSystem(), options, &timestamp_feature);
+        try initD3d(&rig, try instance_mod.createSystem(), options, &scenario_features);
         defer rig.deinit();
         runScenarios(&rig) catch |e| {
             std.debug.print("on {s}\n", .{if (options.forceFallbackAdapter != 0) "WARP" else "the GPU"});
@@ -1359,6 +1411,55 @@ test "the fake catches a draw outside a pass, with no root signature or topology
         d3d.invoke(cmd.list, "SetGraphicsRoot32BitConstants", .{ @as(dc.UINT, system), @as(dc.UINT, 3), @as(?*const anyopaque, &words), @as(dc.UINT, 0) });
         try expectViolations(v, 2);
         try execute(&rig, cmd);
+        // A pipeline whose root signature has a table (its group), drawn with the table not set.
+        const sampling = g.pipeline(.{ .code = shaders.sample_stencil });
+        defer port.wgpuRenderPipelineRelease(sampling);
+        try g.noErrors();
+        cmd = try dev.beginCommands();
+        dev.bindRenderPipeline(cmd, halPipeline(sampling));
+        d3d.invoke(cmd.list, "DrawInstanced", draw3);
+        try expectViolations(v, 1);
+        try t.expectEqual(@as(u32, 0), fake.seen.tables_set);
+        try execute(&rig, cmd);
+    }
+    try endRig(&rig);
+}
+
+test "the fake refuses a clear to a colour it cannot encode in the target's format, a buffer in a state it cannot be promoted from, and a command signature of no draw or dispatch" {
+    var rig: Rig = undefined;
+    try initFake(&rig, .{}, &.{});
+    const g: Gpu = .ofD3d(&rig);
+    {
+        const v = gpu.log.violations;
+        // The fake encodes only zero in rgba32float: a clear to red is refused.
+        const tex = g.texture(.{ .format = c.WGPUTextureFormat_RGBA32Float });
+        defer port.wgpuTextureRelease(tex);
+        const view = viewOf(tex);
+        defer port.wgpuTextureViewRelease(view);
+        const enc = port.wgpuDeviceCreateCommandEncoder(g.dev, null);
+        end(begin(enc, &.{color(view, c.WGPULoadOp_Clear, c.WGPUStoreOp_Store, .{ .r = 1, .a = 1 })}, null));
+        g.submit(enc);
+        _ = port.wgpuDevicePoll(g.dev, 1, null);
+        try g.noErrors();
+        try expectViolations(v, 1);
+
+        // A copy into an upload buffer, which stays in GENERIC_READ.
+        const up = g.filled(c.WGPUBufferUsage_MapWrite | c.WGPUBufferUsage_CopySrc, &green);
+        defer port.wgpuBufferRelease(up);
+        const res = object.cast(@import("../buffer.zig").Buffer, up, "test").hal.?.d3d12.resource;
+        const dev = &rig.result.devicePtr().hal.d3d12;
+        const cmd = try dev.beginCommands();
+        d3d.invoke(cmd.list, "CopyBufferRegion", .{ res, @as(u64, 0), res, @as(u64, 8), @as(u64, 4) });
+        try execute(&rig, cmd);
+        try expectViolations(v, 1);
+
+        // A command signature whose last argument is a vertex buffer view.
+        const arg: dc.D3D12_INDIRECT_ARGUMENT_DESC = .{ .Type = dc.D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW };
+        const desc: dc.D3D12_COMMAND_SIGNATURE_DESC = .{ .ByteStride = 16, .NumArgumentDescs = 1, .pArgumentDescs = &arg };
+        var raw: ?*anyopaque = null;
+        try t.expectEqual(d3d.E_INVALIDARG, d3d.invoke(dev.device, "CreateCommandSignature", .{ &desc, @as(?*dc.ID3D12RootSignature, null), &d3d.iid.ID3D12CommandSignature, &raw }));
+        try t.expectEqual(@as(?*anyopaque, null), raw);
+        try expectViolations(v, 1);
     }
     try endRig(&rig);
 }

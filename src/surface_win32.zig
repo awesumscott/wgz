@@ -504,6 +504,8 @@ pub const ChildWindow = struct {
     /// Where the refresh interval and wheel settings come from; `readSystem`. A seam for tests, which cannot change the
     /// machine's settings or move a window between monitors.
     system_source: *const fn (HWND) System = readSystem,
+    /// Where `WM_POINTER*` messages are read (`GetPointerInfo`). A seam for tests, which cannot make the system cancel a contact.
+    pointer_source: *const fn (u32, *POINTER_INFO) callconv(.winapi) i32 = GetPointerInfo,
     /// Window thread only: the monitor the window was last read on.
     monitor: ?HMONITOR = null,
     /// A hidden top-level window of the same thread: `WM_SETTINGCHANGE` and `WM_DISPLAYCHANGE` are sent to top-level windows
@@ -869,12 +871,13 @@ pub const ChildWindow = struct {
     }
 
     fn onPointer(self: *ChildWindow, msg: u32, wparam: WPARAM, lparam: LPARAM) void {
-        const phase = input.phaseFromPointerMessage(msg) orelse return;
         const id: u32 = @truncate(wparam & 0xFFFF);
         var pi: POINTER_INFO = undefined;
-        if (GetPointerInfo(id, &pi) == 0) return;
+        if (self.pointer_source(id, &pi) == 0) return;
         const kind = input.kindFromWin(pi.pointerType);
         const flags = pi.pointerFlags;
+        // A canceled up (palm rejection) is `cancel`; the system's `WM_POINTERLEAVE` follows it as it follows a touch's up.
+        const phase = input.phaseFromPointer(msg, flags) orelse return;
         const buttons = input.buttonsFromPointerFlags(flags);
         const in_contact = flags & input.pf.incontact != 0;
         var ev: input.PointerEvent = .{ .id = id, .kind = kind, .phase = phase, .x = 0, .y = 0, .buttons = buttons, .in_contact = in_contact, .time_ms = pi.dwTime };
@@ -897,9 +900,14 @@ pub const ChildWindow = struct {
             if (GetPointerPenInfo(id, &pen) != 0 and pen.penMask & 1 != 0) ev.pressure = @as(f32, @floatFromInt(pen.pressure)) / 1024.0;
         }
         if (kind == .mouse) {
-            if (phase == .down) _ = SetCapture(self.hwnd) else if (phase == .up and !buttons.any()) _ = ReleaseCapture();
+            // A canceled up ends the press as an up does; a lost capture (`WM_POINTERCAPTURECHANGED`) has nothing to release.
+            if (phase == .down) _ = SetCapture(self.hwnd) else if (msg == input.wm.pointerup and !buttons.any()) _ = ReleaseCapture();
         }
-        if (phase == .cancel) ev.in_contact = false;
+        if (phase == .cancel) {
+            ev.in_contact = false;
+            ev.buttons = .{};
+            ev.pressure = 0;
+        }
         self.pushPointer(ev);
     }
 

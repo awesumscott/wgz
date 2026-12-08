@@ -145,6 +145,7 @@ const fault_ops = [_]FaultOp{
     .{ .name = "CreateRootSignature", .op = .create_object, .result = E_OUTOFMEMORY },
     .{ .name = "CreateComputePipelineState", .op = .create_object, .result = E_OUTOFMEMORY },
     .{ .name = "CreateGraphicsPipelineState", .op = .create_object, .result = E_OUTOFMEMORY },
+    .{ .name = "CreateCommandSignature", .op = .create_object, .result = E_OUTOFMEMORY },
     .{ .name = "CreateQueryHeap", .op = .create_object, .result = E_OUTOFMEMORY },
 };
 
