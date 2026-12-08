@@ -721,7 +721,7 @@ pub fn record(dev: *Device, cmd: hal.Commands, cbs: []const *encoder.CommandBuff
                 } else {
                     compute.groups[g.index] = g.group;
                 },
-                .set_immediates => |s| if (in_render) render.immediates.write(s.offset, s.bytes) else compute.immediates.write(s.offset, s.bytes),
+                .set_immediates => |*s| if (in_render) render.immediates.write(s.offset, s.bytes()) else compute.immediates.write(s.offset, s.bytes()),
                 .dispatch => |d| dispatchCompute(dev, cmd, &compute, .{ .direct = .{ d.x, d.y, d.z } }, serial),
                 .dispatch_indirect => dispatchIndirect(dev, cmd, &compute, job.?, serial),
                 .set_render_pipeline => |p| render.pipeline = p,
