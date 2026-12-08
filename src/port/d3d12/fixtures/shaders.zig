@@ -178,6 +178,18 @@ pub const attributes_30 = attributes(30);
 /// `attributes` at D3D12's 32 input registers, which leaves the built-ins none.
 pub const attributes_32 = attributes(32);
 
+/// Reads one `r32uint` texture through a read-only storage binding and a sampled one at once: word `y * 4 + x` of `out` is the
+/// texel at (x, y) through the first plus twice it through the second. A workgroup is 4 by 4.
+pub const read_both =
+    \\@group(0) @binding(0) var ro: texture_storage_2d<r32uint, read>;
+    \\@group(0) @binding(1) var sm: texture_2d<u32>;
+    \\@group(0) @binding(2) var<storage, read_write> out: array<u32>;
+    \\@compute @workgroup_size(4, 4) fn main(@builtin(global_invocation_id) id: vec3u) {
+    \\  let p = vec2i(id.xy);
+    \\  out[id.y * 4u + id.x] = textureLoad(ro, p).r + textureLoad(sm, p, 0).r * 2u;
+    \\}
+;
+
 /// A triangle over the whole target whose red is the depth texel of `d` (a depth-only view) under each pixel.
 pub const sample_depth =
     \\@group(0) @binding(0) var d: texture_2d<f32>;

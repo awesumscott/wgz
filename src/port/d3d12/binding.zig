@@ -1,7 +1,8 @@
 //! D3D12's binding model (`docs/design/d3d12-backend.md`, "Binding model"): one root signature 1.1 per pipeline layout, with per
 //! bind group a descriptor table of its buffers and textures and one of its samplers (each left out when empty), and the system
 //! constants at `b0, space8`; no root descriptors. `@group` is the register space and `@binding` the register, per class: `b`
-//! uniform buffers, `t` sampled textures and read-only storage buffers, `u` storage buffers and storage textures, `s` samplers.
+//! uniform buffers, `t` sampled textures, read-only storage buffers and read-only storage textures, `u` the writable storage
+//! buffers and textures, `s` samplers.
 //!
 //! The device owns one shader-visible heap of views and one of samplers, bound once per command list. A bind group is a fixed range
 //! of the view heap written once when it is made, and a range of the sampler heap that groups binding the same samplers share:
@@ -100,7 +101,8 @@ pub fn rangeType(b: layout.Binding) dc.D3D12_DESCRIPTOR_RANGE_TYPE {
             .storage => dc.D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
         },
         .texture => dc.D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-        .storage_texture => dc.D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+        // A read-only storage texture is an SRV, so that it shares a shader-resource state with sampled bindings of its texture.
+        .storage_texture => |x| if (x.access == c.WGPUStorageTextureAccess_ReadOnly) dc.D3D12_DESCRIPTOR_RANGE_TYPE_SRV else dc.D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
         .sampler => dc.D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER,
     };
 }
@@ -514,6 +516,8 @@ test "each binding is in its class's range: b uniform buffers, t sampled texture
     try t.expectEqual(@as(dc.D3D12_DESCRIPTOR_RANGE_TYPE, dc.D3D12_DESCRIPTOR_RANGE_TYPE_UAV), rangeType(storage));
     try t.expectEqual(@as(dc.D3D12_DESCRIPTOR_RANGE_TYPE, dc.D3D12_DESCRIPTOR_RANGE_TYPE_SRV), rangeType(sampled));
     try t.expectEqual(@as(dc.D3D12_DESCRIPTOR_RANGE_TYPE, dc.D3D12_DESCRIPTOR_RANGE_TYPE_UAV), rangeType(storage_texture));
+    const read_only_texture: layout.Binding = .{ .storage_texture = .{ .access = c.WGPUStorageTextureAccess_ReadOnly, .format = c.WGPUTextureFormat_R32Float, .dimension = c.WGPUTextureViewDimension_2D } };
+    try t.expectEqual(@as(dc.D3D12_DESCRIPTOR_RANGE_TYPE, dc.D3D12_DESCRIPTOR_RANGE_TYPE_SRV), rangeType(read_only_texture));
     try t.expectEqual(@as(dc.D3D12_DESCRIPTOR_RANGE_TYPE, dc.D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER), rangeType(sampler));
     try t.expectEqual(BindGroupLayout{ .views = 2, .samplers = 1 }, BindGroupLayout.of(&.{ entry(0, uniform), entry(1, sampler), entry(4, sampled) }));
 }

@@ -60,14 +60,16 @@ pub fn bufferState(u: state.Usage) States {
     };
 }
 
-/// The state a texture use wants. Every storage texture is a UAV, a read-only one included.
+/// The state a texture use wants. A writable storage texture is a UAV; a read-only one is an SRV, in the sampled ones' states.
 pub fn textureState(u: state.TextureUsage) States {
     return switch (u) {
         .copy_src => copy_source,
         .copy_dst => copy_dest,
         .sampled_vertex, .sampled_compute => non_pixel_shader,
         .sampled_fragment => pixel_shader,
-        .storage_read_vertex, .storage_read_fragment, .storage_read_compute, .storage_write_fragment, .storage_write_compute => unordered_access,
+        .storage_read_vertex, .storage_read_compute => non_pixel_shader,
+        .storage_read_fragment => pixel_shader,
+        .storage_write_fragment, .storage_write_compute => unordered_access,
         .color_attachment => render_target,
         .depth_stencil_write => depth_write,
         .depth_stencil_read => depth_read,
@@ -197,9 +199,7 @@ test "each usage has one state, and only the writes are write states" {
     for (std.enums.values(state.Usage)) |u| try t.expectEqual(u.writes(), isWrite(bufferState(u)));
     for (std.enums.values(state.TextureUsage)) |u| {
         const st = textureState(u);
-        // A read-only storage texture is a UAV too, which is a write state.
-        const storage_read = u == .storage_read_vertex or u == .storage_read_fragment or u == .storage_read_compute;
-        try t.expectEqual(u.writes() or storage_read, isWrite(st));
+        try t.expectEqual(u.writes(), isWrite(st));
     }
     try t.expectEqual(present, textureState(.present));
     try t.expectEqual(common, present);
@@ -233,9 +233,12 @@ test "a texture changes state with a transition, stays in a read state with noth
     try t.expect(textureBarrier(changeOf(read, &.{.sampled_fragment})) == null);
     const uav: state.TextureState = .{ .used = true, .native = unordered_access, .write = .storage_write_compute };
     try t.expect(textureBarrier(changeOf(uav, &.{.storage_write_compute})).? == .uav);
-    try t.expect(textureBarrier(changeOf(uav, &.{.storage_read_compute})).? == .uav);
-    const read_uav: state.TextureState = .{ .used = true, .native = unordered_access, .reads = .initOne(.storage_read_compute) };
-    try t.expect(textureBarrier(changeOf(read_uav, &.{.storage_read_fragment})) == null);
+    // A read-only storage read after a storage write moves the texture to a shader-resource state, as a sampled read does.
+    const after_write = textureBarrier(changeOf(uav, &.{.storage_read_compute})).?;
+    try t.expectEqual(unordered_access, after_write.transition.before);
+    try t.expectEqual(non_pixel_shader, after_write.transition.after);
+    // A read-only storage read and a sampled read share the state.
+    try t.expectEqual(non_pixel_shader, scopeState(.initMany(&.{ .storage_read_compute, .sampled_compute })));
 }
 
 test "a buffer write moves it to the write's state, and a write in UAV again waits with a UAV barrier" {

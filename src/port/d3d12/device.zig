@@ -527,7 +527,8 @@ pub const Device = struct {
                 const h = self.views.cpuHandle(group.views + v);
                 v += 1;
                 const tex = &x.view.texture.hal.?.d3d12;
-                if (x.storage) {
+                // A writable storage texture is a UAV; a sampled one, and a read-only storage one, an SRV (`binding.rangeType`).
+                if (binding.rangeType(e.kind) == dc.D3D12_DESCRIPTOR_RANGE_TYPE_UAV) {
                     d3d.invoke(self.device, "CreateUnorderedAccessView", .{ tex.resource, null, &binding.textureUavDesc(tex, x.view.info), h });
                 } else d3d.invoke(self.device, "CreateShaderResourceView", .{ tex.resource, &binding.textureSrvDesc(tex, x.view.info), h });
             },

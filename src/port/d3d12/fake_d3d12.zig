@@ -2009,8 +2009,8 @@ fn computeState(kind: ShaderDescriptor.Kind) u32 {
 
 /// Executes a dispatch: every descriptor of its view tables (each as set, `runTable`) names a resource in the state its kind needs,
 /// every subresource of a texture view's; no buffer it names was written through a UAV by an earlier dispatch with no barrier
-/// between. A buffer it has as a UAV is then written. (A texture's UAV may be read-only, which the fake cannot tell, so only
-/// buffers are held to the last rule.)
+/// between. A buffer it has as a UAV is then written. (Only buffers are held to the last rule; a texture's UAV, always a writable
+/// storage binding since read-only ones became SRVs, is not tracked per subresource here.)
 fn runDispatch(dis: Dispatch) void {
     pipelines[dis.pso].touched = true;
     var descriptors: u32 = 0;

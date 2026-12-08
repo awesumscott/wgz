@@ -611,9 +611,9 @@ test "a storage texture load reads the format's channels and fills in the rest; 
     try std.testing.expectEqual(@as(usize, 1), occurrences(one.listing, "extractvalue %dx.types.ResRet.i32"));
     try std.testing.expectEqual(@as(u64, 0), (try flags(one)).shader);
     const four = try emitOne(a,
-        \\@group(0) @binding(0) var r: texture_storage_2d<rgba8unorm, read>;
+        \\@group(0) @binding(0) var r: texture_storage_2d<rgba8unorm, read_write>;
         \\@group(0) @binding(1) var<storage, read_write> o: vec4f;
-        \\@compute @workgroup_size(1) fn main() { o = textureLoad(r, vec2i(0)); }
+        \\@compute @workgroup_size(1) fn main() { o = textureLoad(r, vec2i(0)); textureStore(r, vec2i(1), o); }
     );
     // TypedUAVLoadAdditionalFormats, in the flags (with raw buffers) and in `SFI0`.
     const f = try flags(four);
@@ -621,16 +621,26 @@ test "a storage texture load reads the format's channels and fills in the rest; 
     try std.testing.expectEqual(@as(u64, 0x800), f.features);
 }
 
-test "a vertex shader with a storage texture needs UAVs at every stage" {
+test "a read-only storage texture is a typed SRV read at level 0, needing no device feature, in any stage" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    const e = try emitOne(arena.allocator(),
+    const a = arena.allocator();
+    const four = try emitOne(a,
+        \\@group(0) @binding(0) var r: texture_storage_2d<rgba8unorm, read>;
+        \\@group(0) @binding(1) var<storage, read_write> o: vec4f;
+        \\@compute @workgroup_size(1) fn main() { o = textureLoad(r, vec2i(0)); }
+    );
+    try expectLines(four.listing, &.{ "%\"class.Texture2D<vector<float, 4> >\" = type { <4 x float> }", "i32 66, %dx.types.Handle %", ", i32 0, i32 0, i32 0, i32 undef" });
+    try std.testing.expectEqual(resources.Class.srv, (try bindings(a, four))[0].class);
+    try std.testing.expectEqual(@as(u64, 0x10), (try flags(four)).shader); // raw buffers alone
+    const vertex = try emitOne(a,
         \\@group(0) @binding(0) var r: texture_storage_2d<r32float, read>;
         \\@vertex fn vs() -> @builtin(position) vec4f { return textureLoad(r, vec2i(0)); }
     );
-    const f = try flags(e);
-    try std.testing.expectEqual(@as(u64, 0x10000), f.shader);
-    try std.testing.expectEqual(@as(u64, 0x4), f.features);
+    try expectLines(vertex.listing, &.{"%\"class.Texture2D<float>\" = type { float }"});
+    const f = try flags(vertex);
+    try std.testing.expectEqual(@as(u64, 0), f.shader);
+    try std.testing.expectEqual(@as(u64, 0), f.features);
 }
 
 test "an immediate variable is a CBV at b1, space8, beside the system constants, read in rows" {
@@ -754,7 +764,8 @@ fn expectedBindings(a: Allocator, m: *const wgsl.ir.Module, ep: ?wgsl.ir.EntryPo
             else => switch (m.types.get(gl.type)) {
                 .sampler => .{ .sampler, .sampler },
                 .texture_sampled => .{ .srv, .texture2d },
-                else => .{ .uav, .texture2d },
+                // A storage texture: an SRV read-only, else a UAV.
+                else => |st| .{ if (st.texture_storage.access == .read) .srv else .uav, .texture2d },
             },
         };
         try out.append(a, .{ .class = class, .kind = kind, .space = b.group, .register = b.binding });
