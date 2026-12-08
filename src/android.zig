@@ -371,8 +371,8 @@ pub fn exportActivity(comptime App: type) void {
     @export(&S.onCreate, .{ .name = "ANativeActivity_onCreate" });
 }
 
-/// What the activity renders with: `HostWindow.attachLoop` makes a surface over each window the activity gets and runs the loop
-/// on it with these options.
+/// What the app renders with: `HostWindow.withLoop` and `ChildSurface.attachLoop` make a surface over each window and run the
+/// loop on it with these options.
 pub const LoopOptions = struct {
     instance: gpu.Instance,
     adapter: gpu.Adapter,
@@ -433,14 +433,30 @@ const Presenter = struct {
         };
     }
 
+    /// A loop and its options, as `attachLoop` binds them.
+    const Binding = struct { loop: *frame_loop.FrameLoop, opts: LoopOptions };
+
     /// Renders through `loop` from now on. A loop already attached is detached first (stopped, its surface dropped), so only one
-    /// renders into the window.
-    fn attachLoop(self: *Presenter, loop: *frame_loop.FrameLoop, opts: LoopOptions) void {
+    /// renders into the window; answers it, for `restore`.
+    fn attachLoop(self: *Presenter, loop: *frame_loop.FrameLoop, opts: LoopOptions) ?Binding {
         self.lock.lock();
         defer self.lock.unlock();
+        const was: ?Binding = if (self.loop) |l| .{ .loop = l, .opts = self.loop_opts.? } else null;
         self.detachLocked();
         self.loop = loop;
         self.loop_opts = opts;
+        _ = self.apply(self.machine.step(.attach));
+        return was;
+    }
+
+    /// Detaches the loop attached, then attaches `was` again, if any (what `attachLoop` answered).
+    fn restore(self: *Presenter, was: ?Binding) void {
+        self.lock.lock();
+        defer self.lock.unlock();
+        self.detachLocked();
+        const b = was orelse return;
+        self.loop = b.loop;
+        self.loop_opts = b.opts;
         _ = self.apply(self.machine.step(.attach));
     }
 
@@ -616,7 +632,7 @@ pub const ChildSurface = struct {
     /// window's metrics. A loop already attached is detached first (stopped, its surface dropped). `loop` must stay where it is
     /// until it is detached: by `detachLoop`, another `attachLoop` or `deinit`.
     pub fn attachLoop(self: *ChildSurface, loop: *frame_loop.FrameLoop, opts: LoopOptions) void {
-        self.present.attachLoop(loop, opts);
+        _ = self.present.attachLoop(loop, opts);
     }
 
     /// Stops the loop and drops its surface; the loop is the app's again.
@@ -636,7 +652,7 @@ pub const ChildSurface = struct {
 };
 
 /// The activity's window as the app sees it, the counterpart of `linux.HostWindow`: input and metrics from the activity, a wait
-/// the activity's events end, and the frame loop on whatever window the activity has (`attachLoop`). Made by `exportActivity`.
+/// the activity's events end, and the frame loop on whatever window the activity has (`withLoop`). Made by `exportActivity`.
 pub const HostWindow = struct {
     activity: *Activity,
     /// Events from the activity: `pointer` (`android/motion.zig`), `key` (`android/keys.zig`), `metrics` (0 x 0 while there is no
@@ -710,8 +726,7 @@ pub const HostWindow = struct {
         refreshRates(self, "AChoreographer_registerRefreshRateCallback");
         const Main = struct {
             fn body(host: *HostWindow) void {
-                run(host);
-                host.detachLoop();
+                run(host); // `withLoop` has detached any loop: nothing of `main`'s frame is used after it returns
                 // Returning finishes the activity, unless it is finishing already.
                 if (!host.destroyed.load(.acquire)) ANativeActivity_finish(host.activity);
             }
@@ -787,17 +802,16 @@ pub const HostWindow = struct {
         _ = std.c.write(self.request_fd, std.mem.asBytes(&one), 8);
     }
 
-    /// Renders through `loop` from now on: a surface over each window the activity gets, the loop started on it with `opts` and the
-    /// window's metrics, and the loop stopped and the surface dropped when the window goes, inside the system's callback. The
-    /// device and everything on it are the app's and stay. `loop` must stay where it is until `detachLoop` (or `main` returns).
-    /// App thread; never from the render thread.
-    pub fn attachLoop(self: *HostWindow, loop: *frame_loop.FrameLoop, opts: LoopOptions) void {
-        self.present.attachLoop(loop, opts);
-    }
-
-    /// Stops the loop and drops its surface; the loop is the app's again. App thread; never from the render thread.
-    pub fn detachLoop(self: *HostWindow) void {
-        self.present.detachLoop();
+    /// Renders through `loop` while `body(args...)` runs on the calling thread, and returns what it returns: a surface over each
+    /// window the activity gets, the loop started on it with `opts` and the window's metrics, and the loop stopped and the surface
+    /// dropped when the window goes, inside the system's callback. Before `withLoop` returns, however `body` ends, the loop is
+    /// stopped, its surface dropped and detached from the host, so the loop, the device and what `opts` names may live in the
+    /// caller's frame: `main` cannot leave a loop rendering after it returns. Inside `body`, another `withLoop` renders through
+    /// its own loop and attaches this one again when it returns. App thread; never from the render thread.
+    pub fn withLoop(self: *HostWindow, loop: *frame_loop.FrameLoop, opts: LoopOptions, comptime body: anytype, args: anytype) @typeInfo(@TypeOf(body)).@"fn".return_type.? {
+        const was = self.present.attachLoop(loop, opts);
+        defer self.present.restore(was);
+        return @call(.auto, body, args);
     }
 
     /// The surface format the loop renders in: the one `attachLoop` was given or the first window took; null before then.

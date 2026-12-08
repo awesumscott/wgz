@@ -32,7 +32,7 @@ pub const Callback = union(enum) {
     content_rect,
     config_changed,
     low_memory,
-    /// The app attached its frame loop (`HostWindow.attachLoop`).
+    /// The app attached its frame loop (`HostWindow.withLoop`, `ChildSurface.attachLoop`).
     attach,
     /// The app detached it.
     detach,

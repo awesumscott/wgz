@@ -94,6 +94,35 @@ fn onFrame(userdata: ?*anyopaque, f: *wgz.frame_loop.Frame) anyerror!void {
     _ = state.frames.fetchAdd(1, .monotonic);
 }
 
+/// The app's thread while the loop renders (`HostWindow.withLoop`): logs input and the loop's events, acts on `debug.wgz.demo`, and
+/// returns on `quit` or when the activity finishes.
+fn run(host: *android.HostWindow, loop: *wgz.frame_loop.FrameLoop, device: gpu.Device, state: *const State) void {
+    var last: [92]u8 = undefined;
+    var last_len: usize = 0;
+    while (host.pump()) {
+        if (!control(host, &last, &last_len)) break;
+        while (host.input.pop()) |ev| switch (ev) {
+            .metrics => |m| if (m.width == 0) log.info("window gone", .{}) else {
+                const s = m.safeArea();
+                log.info("metrics {d}x{d}, scale {d:.3}, refresh {d} ns, safe area {d}x{d} at {d},{d}", .{ m.width, m.height, m.scale, m.refresh_ns, s.width, s.height, s.x, s.y });
+            },
+            .key => |k| log.info("key {t} {t} char {d} mods {d} repeat {}", .{ k.phase, k.key, k.char, @as(u8, @bitCast(k.mods)), k.repeat }),
+            .focus => |f| log.info("focus {}", .{f}),
+            .text => |cp| log.info("text {x}", .{cp}),
+            .preedit => |*p| logPreedit(p),
+            .pointer => |p| log.info("pointer {t} {d} {t} {d:.0},{d:.0} buttons {d} wheel {d},{d}", .{ p.phase, p.id, p.kind, p.x, p.y, @as(u8, @bitCast(p.buttons)), p.wheel_x, p.wheel_y }),
+            else => {},
+        };
+        while (loop.pollEvent()) |ev| switch (ev) {
+            .reconfigured => |r| log.info("rendering {d}x{d} on device {x}, frame {d}", .{ r.width, r.height, @intFromPtr(device.handle), state.frames.load(.monotonic) }),
+            .frame_error => |e| log.err("frame error {s}", .{e}),
+            .gpu_error => log.err("gpu error {s}", .{ev.gpuMessage()}),
+            else => {},
+        };
+        host.wait(100);
+    }
+}
+
 const App = struct {
     pub fn main(host: *android.HostWindow) !void {
         const instance = try gpu.Instance.init();
@@ -106,40 +135,14 @@ const App = struct {
         log.info("native side up on {t}, instance ok", .{gpu.impl});
 
         var state: State = .{};
-        host.attachLoop(&loop, .{
+        host.withLoop(&loop, .{
             .instance = instance,
             .adapter = adapter,
             .device = device,
             .usage = .{ .render_attachment = true, .copy_dst = true },
             .on_frame = onFrame,
             .userdata = &state,
-        });
-        defer host.detachLoop();
-
-        var last: [92]u8 = undefined;
-        var last_len: usize = 0;
-        while (host.pump()) {
-            if (!control(host, &last, &last_len)) break;
-            while (host.input.pop()) |ev| switch (ev) {
-                .metrics => |m| if (m.width == 0) log.info("window gone", .{}) else {
-                    const s = m.safeArea();
-                    log.info("metrics {d}x{d}, scale {d:.3}, refresh {d} ns, safe area {d}x{d} at {d},{d}", .{ m.width, m.height, m.scale, m.refresh_ns, s.width, s.height, s.x, s.y });
-                },
-                .key => |k| log.info("key {t} {t} char {d} mods {d} repeat {}", .{ k.phase, k.key, k.char, @as(u8, @bitCast(k.mods)), k.repeat }),
-                .focus => |f| log.info("focus {}", .{f}),
-                .text => |cp| log.info("text {x}", .{cp}),
-                .preedit => |*p| logPreedit(p),
-                .pointer => |p| log.info("pointer {t} {d} {t} {d:.0},{d:.0} buttons {d} wheel {d},{d}", .{ p.phase, p.id, p.kind, p.x, p.y, @as(u8, @bitCast(p.buttons)), p.wheel_x, p.wheel_y }),
-                else => {},
-            };
-            while (loop.pollEvent()) |ev| switch (ev) {
-                .reconfigured => |r| log.info("rendering {d}x{d} on device {x}, frame {d}", .{ r.width, r.height, @intFromPtr(device.handle), state.frames.load(.monotonic) }),
-                .frame_error => |e| log.err("frame error {s}", .{e}),
-                .gpu_error => log.err("gpu error {s}", .{ev.gpuMessage()}),
-                else => {},
-            };
-            host.wait(100);
-        }
+        }, run, .{ host, &loop, device, &state });
         log.info("closing, frame {d}", .{state.frames.load(.monotonic)});
     }
 };
