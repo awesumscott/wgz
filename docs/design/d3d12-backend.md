@@ -544,6 +544,18 @@ The lowering of N6 (`native-features.md`, "Slices"), which landed after B7.
 - `fake_d3d12.zig` records whether a pipeline clips depth and refuses a `SRC1` factor beside a second render target, and a colour `SRC1` factor for alpha.
 - Tests: the blend factors' translation and `DepthClipEnable` on the fake (`d3d12/render_tests.zig`); the three tiles on the D3D12 and WARP legs.
 
+## N12 as built
+
+- DXIL (`wgsl/dxil/emit.zig`): `f16` is LLVM's `half`, a native 16-bit type, as DXC writes `-enable-16bit-types` (measured on the pinned 1.10.2611). An entry point whose code makes or takes a `half` (`llvm.Module.usesHalf`) is shader model 6.2 and DXIL 1.2, with the 16-bit data layout (`i8:8-i16:16-f16:16`), the shader flags `LowPrecisionPresent` (0x20) and `UseNativeLowPrecision` (0x800000), and `SFI0`'s `UseNativeLowPrecision` (0x40000). The others stay 6.0, also in a module whose `f16` values all folded into unused constants: the validator counts the flags from the instructions ("Flags must match usage") and takes a `half` constant nothing uses in a 6.0 module.
+- The float `dx.op`s take their `.f16` overloads (`unary`, `binary`, `dot2` to `dot4`); conversions are `fptrunc` and `fpext` with `float`, `sitofp` and `uitofp` from the integers, a select from `bool`, `fcmp une` to it; an `f16` to an integer arrives from lowering through `f32`.
+- Storage buffers: runs of up to four adjacent halves are `rawBufferLoad.f16` and `rawBufferStore.f16` (139, 140) with their mask and an alignment of 2, so a write touches only its halves and two invocations writing neighbouring halves do not race; 32-bit scalars stay `bufferLoad` and `bufferStore`. The offsets are WGSL's `f16` layout (vectors of 2-byte components, matrix columns `AlignOf(vecR<f16>)` apart).
+- Uniform buffers: `cbufferLoadLegacy.f16`, a row of eight halves (`%dx.types.CBufRet.f16.8`), as DXC reads them; a dynamic offset within a row picks the half by `(byte >> 1) & 7`.
+- IO: an `f16` location is a 16-bit signature element (component type F16, 8, in the module; `DxilProgramSigCompType` 6 in `ISG1`, `OSG1` and `PSV0`), loaded and stored with `loadInput.f16` and `storeOutput.f16`.
+- Memory: `half` allocas and group-shared globals align to 2, and a half counts two bytes of group-shared memory.
+- DXC's validator accepts every case (the `f16` interface cases among them) and the goldens list the `f16` lowering and execution cases.
+- D3D12 (`d3d12/adapter.zig`): `shader_f16` is reported where the highest shader model is at least 6.2 and `D3D12_OPTIONS4.Native16BitShaderOpsSupported`. No shader model check against the device is needed: a module using `f16` requires `shader_f16` (`enable f16;`), so pipeline creation stops on a device without it before a 6.2 container reaches D3D12. `fake_d3d12.zig` answers `OPTIONS4` (`Adapter.native_16bit`). Measured 2026-12-08: the Arc 140T and WARP both answer shader model 6.7 and native 16-bit operations, so both report `shader_f16` (their presence rows have it), and both make a pipeline of a 6.2 container with the debug layer reporting nothing.
+- Tests: `dxil/emit_tests.zig` (versions and flags, operators and built-ins, conversions, IO elements, storage and uniform buffers, memory), `llvm.zig`'s `usesHalf`, `check.zig`'s casts; `d3d12/adapter.zig` and `d3d12/driver_tests.zig` on the fake; on Windows `d3d12/compute_tests.zig` makes a pipeline of a 6.2 container on the GPU and on WARP.
+
 ## Owner ruling (2026-12-06)
 
 A default Windows build carries both backends from D8 on. `-Dgpu-backends` picks the set at build time (`vulkan`, `d3d12` or `vulkan,d3d12`), and `backend_type` pins one at run time.
