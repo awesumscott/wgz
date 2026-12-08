@@ -8,6 +8,13 @@ comptime {
     if (gpu.is_wasm) @compileError("surface is native-only");
 }
 
+/// The port, for its composition entry points (`src/port/ext.zig`); only a port build has it.
+const wgz_port = if (gpu.impl == .port) @import("wgz_port") else struct {};
+const shader_abi = @import("shader_abi");
+
+/// Whether this build can make a composition surface (`Surface.forComposition`): the port with its D3D12 backend.
+pub const composition_supported = gpu.impl == .port and std.mem.indexOfScalar(gpu.BackendType, gpu.backends, .d3d12) != null;
+
 /// Presentation timing.
 pub const PresentMode = enum(u32) {
     /// Vsync; always available.
@@ -90,6 +97,35 @@ pub const Surface = struct {
         };
         const desc: c.WGPUSurfaceDescriptor = .{ .nextInChain = &src.chain, .label = .{ .data = null, .length = std.math.maxInt(usize) } };
         return .{ .handle = c.wgpuInstanceCreateSurface(instance.handle, &desc) orelse return error.CreateFailed };
+    }
+
+    /// A surface with no window, whose swapchain the host puts into its own composition tree (a XAML `SwapChainPanel` through
+    /// `ISwapChainPanelNative::SetSwapChain`, or `IDCompositionVisual::SetContent`): the first `configure` makes a DXGI
+    /// composition swapchain, which `compositionSwapChain` hands to the host. Only a D3D12 adapter presents to it, so request
+    /// the adapter with it as `compatible_surface`. `error.CreateFailed` in a build without the port's D3D12 backend
+    /// (`composition_supported`).
+    pub fn forComposition(instance: gpu.Instance) gpu.Error!Surface {
+        if (comptime !composition_supported) return error.CreateFailed;
+        var src: shader_abi.WgzSurfaceSourceComposition = .{ .chain = .{ .next = null, .sType = shader_abi.s_type_surface_composition } };
+        const desc: c.WGPUSurfaceDescriptor = .{ .nextInChain = &src.chain, .label = .{ .data = null, .length = std.math.maxInt(usize) } };
+        return .{ .handle = c.wgpuInstanceCreateSurface(instance.handle, &desc) orelse return error.CreateFailed };
+    }
+
+    /// The composition surface's DXGI swapchain (an `IDXGISwapChain1*`) as a new reference, which the caller releases
+    /// (`IUnknown::Release`) once it has handed it to its panel or visual on the UI thread. It is the same swapchain from one
+    /// configure to the next on the same device (a configure resizes it); after `unconfigure`, or a configure on another device,
+    /// it is a new one to attach again. Null before the first configure, and for a window's surface. Callable from any thread.
+    pub fn compositionSwapChain(self: Surface) ?*anyopaque {
+        if (comptime !composition_supported) return null;
+        return wgz_port.ext.surfaceCompositionSwapChain(self.handle);
+    }
+
+    /// Tells a composition surface the scale its host shows it at (a `SwapChainPanel`'s `CompositionScaleX` and `Y`), so that
+    /// its swapchain, sized in pixels, is shown one texel per pixel; the swapchain takes it by the next `acquire`. A scale that is
+    /// not positive and finite is ignored, and so is a window's surface. Callable from any thread.
+    pub fn setCompositionScale(self: Surface, x: f32, y: f32) void {
+        if (comptime !composition_supported) return;
+        wgz_port.ext.surfaceSetCompositionScale(self.handle, x, y);
     }
 
     /// Drops this reference.
@@ -176,4 +212,41 @@ test "the preferred format is bgra8 or rgba8 when offered, else the first, else 
     try t.expectEqual(gpu.TextureFormat.rgba8_unorm, Surface.pickFormat(&.{ rgba16, rgba }).?);
     try t.expectEqual(gpu.TextureFormat.rgba16_float, Surface.pickFormat(&.{rgba16}).?);
     try t.expect(Surface.pickFormat(&.{}) == null);
+}
+
+test "a build without the port's D3D12 backend makes no composition surface" {
+    if (comptime composition_supported) return error.SkipZigTest;
+    const instance = try gpu.Instance.init();
+    defer instance.deinit();
+    try std.testing.expectError(error.CreateFailed, Surface.forComposition(instance));
+}
+
+test "a composition surface takes a D3D12 adapter, presents unattached, and gives the host its swapchain (Windows, D3D12 port)" {
+    if (comptime !composition_supported) return error.SkipZigTest;
+    const t = std.testing;
+    const instance = try gpu.Instance.init();
+    defer instance.deinit();
+    const s = try Surface.forComposition(instance);
+    defer s.deinit();
+    const adapter = try instance.requestAdapter(.{ .compatible_surface = s.handle });
+    defer adapter.deinit();
+    try t.expectEqual(gpu.BackendType.d3d12, adapter.info().backend);
+    const device = try adapter.requestDevice(instance, .{});
+    defer device.deinit();
+    try t.expect(s.compositionSwapChain() == null);
+    s.setCompositionScale(1.5, 1.5);
+    s.configure(.{ .device = device, .format = .bgra8_unorm, .width = 64, .height = 32 });
+    const chain = s.compositionSwapChain() orelse return error.NoSwapchain;
+    // The host's reference, dropped as a host would once its panel holds the swapchain.
+    const IUnknown = extern struct { query: *const anyopaque, add_ref: *const anyopaque, release: *const fn (*anyopaque) callconv(.winapi) u32 };
+    _ = @as(*const *const IUnknown, @ptrCast(@alignCast(chain))).*.release(chain);
+    for (0..3) |_| {
+        var frame = s.acquire();
+        var tries: u32 = 0;
+        while (frame.status == .timeout and tries < 50) : (tries += 1) frame = s.acquire();
+        try t.expectEqual(AcquireStatus.ok, frame.status);
+        s.present(); // a frame nothing drew into is shown cleared
+        frame.deinit();
+    }
+    s.unconfigure();
 }

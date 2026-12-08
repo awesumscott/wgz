@@ -14,6 +14,9 @@ const texture_mod = @import("../texture.zig");
 const dt = @import("../driver_tests.zig");
 const fake = @import("fake_d3d12.zig");
 const d3d_surface = @import("surface.zig");
+const hal = @import("../hal.zig");
+const abi = @import("shader_abi");
+const ext = port.ext;
 
 const t = std.testing;
 const dc = d3d.c;
@@ -42,16 +45,28 @@ const Rig = struct {
     queue: c.WGPUQueue,
     surface: c.WGPUSurface,
 
+    /// What a rig's surface is made from: a window, or nothing (a composition surface).
+    const Source = union(enum) { hwnd: dc.HWND, composition };
+
     /// On the fake, configured with `cfg`, for `window`.
     fn init(self: *Rig, cfg: fake.Config, window: *fake.Window) !void {
+        try self.initFake(cfg, .{ .hwnd = fake.hwnd(window) });
+    }
+
+    /// On the fake, configured with `cfg`, with a composition surface.
+    fn initComposition(self: *Rig, cfg: fake.Config) !void {
+        try self.initFake(cfg, .composition);
+    }
+
+    fn initFake(self: *Rig, cfg: fake.Config, source: Source) !void {
         var conf = cfg;
         if (conf.adapters.len == 0) conf.adapters = &.{.{ .name = "Arc" }};
         fake.reset(conf);
-        try self.initOn(try instance_mod.Instance.create(std.heap.page_allocator, true, fake.source(), .{}), d3d12_only, fake.hwnd(window));
+        try self.initOn(try instance_mod.Instance.create(std.heap.page_allocator, true, fake.source(), .{}), d3d12_only, source);
     }
 
-    /// On `inst` (whose reference it takes), the adapter `options` selects, for the window `hwnd`.
-    fn initOn(self: *Rig, inst: *instance_mod.Instance, options: c.WGPURequestAdapterOptions, hwnd: dc.HWND) !void {
+    /// On `inst` (whose reference it takes), the adapter `options` selects, for a surface made from `source`.
+    fn initOn(self: *Rig, inst: *instance_mod.Instance, options: c.WGPURequestAdapterOptions, source: Source) !void {
         self.inst = inst;
         errdefer inst.releasePublic();
         var ar: dt.AdapterResult = .{};
@@ -65,7 +80,10 @@ const Rig = struct {
         try eq(c.WGPURequestDeviceStatus_Success, self.result.status);
         self.dev = self.result.device;
         self.queue = port.wgpuDeviceGetQueue(self.dev);
-        self.surface = makeSurface(inst, hwnd) orelse return error.NoSurface;
+        self.surface = switch (source) {
+            .hwnd => |h| makeSurface(inst, h),
+            .composition => makeCompositionSurface(inst),
+        } orelse return error.NoSurface;
     }
 
     /// Releases everything in the usual order.
@@ -158,6 +176,18 @@ fn makeSurface(inst: *instance_mod.Instance, hwnd: dc.HWND) c.WGPUSurface {
     var src: c.WGPUSurfaceSourceWindowsHWND = .{ .chain = .{ .sType = c.WGPUSType_SurfaceSourceWindowsHWND }, .hwnd = hwnd };
     const desc: c.WGPUSurfaceDescriptor = .{ .nextInChain = &src.chain };
     return port.wgpuInstanceCreateSurface(object.handleOf(c.WGPUInstance, inst), &desc);
+}
+
+/// A composition surface on `inst`.
+fn makeCompositionSurface(inst: *instance_mod.Instance) c.WGPUSurface {
+    var src: abi.WgzSurfaceSourceComposition = .{ .chain = .{ .sType = abi.s_type_surface_composition } };
+    const desc: c.WGPUSurfaceDescriptor = .{ .nextInChain = &src.chain };
+    return port.wgpuInstanceCreateSurface(object.handleOf(c.WGPUInstance, inst), &desc);
+}
+
+/// Drops the reference `compositionSwapChain` gave.
+fn releaseChain(chain: *anyopaque) void {
+    d3d.release(@as(*dc.IDXGISwapChain1, @ptrCast(@alignCast(chain))));
 }
 
 /// Whether every texel of `bytes` is `texel`.
@@ -671,6 +701,169 @@ test "views of a back buffer take render-target view slots and give them back" {
     try fake.expectNothingLive();
 }
 
+// ---------------------------------------------------------------- composition surfaces
+
+test "a composition surface gets a flip-sequential, stretched swapchain with no window from its first configure, for the host" {
+    var rig: Rig = undefined;
+    try rig.initComposition(.{});
+    var caps: c.WGPUSurfaceCapabilities = .{};
+    try eq(c.WGPUStatus_Success, port.wgpuSurfaceGetCapabilities(rig.surface, rig.adapter, &caps));
+    try t.expectEqual(@as(usize, 2), caps.presentModeCount); // no tearing: the compositor shows it
+    port.wgpuSurfaceCapabilitiesFreeMembers(caps);
+    try t.expect(ext.surfaceCompositionSwapChain(rig.surface) == null); // none before a configure
+
+    rig.configure(64, 32);
+    const desc = fake.seen.swapchain_desc;
+    try t.expectEqual(@as(u32, 1), fake.seen.composition_swapchains);
+    try t.expectEqual(@as(u32, 64), desc.Width);
+    try t.expectEqual(@as(u32, 32), desc.Height);
+    try eq(dc.DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, desc.SwapEffect);
+    try eq(dc.DXGI_SCALING_STRETCH, desc.Scaling);
+    try t.expectEqual(@as(u32, 2), desc.BufferCount);
+    try eq(dc.DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, desc.Flags);
+    try t.expectEqual(@as(u32, 1), fake.seen.max_latency);
+    try t.expectEqual(@as(u32, 0), fake.seen.window_flags); // no window to associate
+
+    const chain = ext.surfaceCompositionSwapChain(rig.surface).?;
+    try t.expectEqual(@as(u32, 2), fake.chainRefs(chain)); // the surface's and the host's
+    try rig.frame();
+    try t.expect(allTexels(fake.screenOfChain(chain).?, &cleared_bgra));
+
+    // A resize is a configure: the same swapchain, resized. No window can disagree with its size, so no acquire is suboptimal.
+    rig.configure(96, 48);
+    try t.expectEqual(@as(u32, 1), fake.seen.resizes);
+    const again = ext.surfaceCompositionSwapChain(rig.surface).?;
+    try t.expect(again == chain);
+    releaseChain(again);
+    const st = rig.acquire();
+    try eq(optimal, st.status);
+    try t.expect(rig.draw(st.texture, c.WGPULoadOp_Clear, c.WGPUStoreOp_Store));
+    try eq(c.WGPUStatus_Success, rig.present());
+    port.wgpuTextureRelease(st.texture);
+    try t.expectEqual(@as(usize, 96 * 48 * 4), fake.screenOfChain(chain).?.len);
+
+    // The host's reference outlives the surface's.
+    rig.deinit();
+    try t.expectEqual(@as(u32, 1), fake.chainRefs(chain));
+    releaseChain(chain);
+    try fake.expectNothingLive();
+}
+
+test "the composition scale is the swapchain's inverse transform, set when it is made and by the acquire after a change" {
+    var rig: Rig = undefined;
+    try rig.initComposition(.{});
+    ext.surfaceSetCompositionScale(rig.surface, 2, 1.25); // before there is a swapchain
+    rig.configure(64, 32);
+    try t.expectEqual(@as(u32, 1), fake.seen.matrix_sets);
+    const m = fake.seen.matrix;
+    try t.expectEqual([6]f32{ 0.5, 0, 0, 0.8, 0, 0 }, [6]f32{ m._11, m._12, m._21, m._22, m._31, m._32 });
+
+    // Set from the host's thread, it reaches the swapchain on the render thread's next acquire.
+    ext.surfaceSetCompositionScale(rig.surface, 4, 4);
+    try t.expectEqual(@as(u32, 1), fake.seen.matrix_sets);
+    try rig.frame();
+    try t.expectEqual(@as(u32, 2), fake.seen.matrix_sets);
+    try t.expectEqual(@as(f32, 0.25), fake.seen.matrix._11);
+    try t.expectEqual(@as(f32, 0.25), fake.seen.matrix._22);
+    try rig.frame();
+    try t.expectEqual(@as(u32, 2), fake.seen.matrix_sets);
+
+    // A resize sets it again, and a scale that is not a positive number is ignored.
+    rig.configure(96, 48);
+    try t.expectEqual(@as(u32, 3), fake.seen.matrix_sets);
+    ext.surfaceSetCompositionScale(rig.surface, 0, 1);
+    ext.surfaceSetCompositionScale(rig.surface, 1, std.math.nan(f32));
+    try rig.frame();
+    try t.expectEqual(@as(u32, 3), fake.seen.matrix_sets);
+    try t.expectEqual(@as(f32, 0.25), fake.seen.matrix._11);
+    rig.deinit();
+    try fake.expectNothingLive();
+}
+
+test "a window's surface has no composition swapchain and ignores a composition scale" {
+    var window: fake.Window = .{};
+    var rig: Rig = undefined;
+    try rig.init(.{}, &window);
+    rig.configure(64, 32);
+    try t.expect(ext.surfaceCompositionSwapChain(rig.surface) == null);
+    ext.surfaceSetCompositionScale(rig.surface, 2, 2);
+    try rig.frame();
+    try t.expectEqual(@as(u32, 0), fake.seen.matrix_sets);
+    rig.deinit();
+    try fake.expectNothingLive();
+}
+
+test "a composition swapchain that cannot be made leaves the surface unconfigured, and the create_object fault is out of memory" {
+    var rig: Rig = undefined;
+    try rig.initComposition(.{ .fail_method = "CreateSwapChainForComposition" });
+    rig.configure(64, 32);
+    try t.expectEqual(@as(usize, 1), rig.result.errors);
+    try t.expectEqual(@as(i32, 0), fake.seen.live_swapchains);
+    try t.expect(ext.surfaceCompositionSwapChain(rig.surface) == null);
+    try eq(status_error, rig.acquire().status);
+    rig.deinit();
+    try fake.expectNothingLive();
+
+    fault.reset();
+    defer fault.reset();
+    try rig.initComposition(.{});
+    fault.failDriver(.create_object, 0);
+    rig.configure(64, 32);
+    try t.expect(fault.driverInjected());
+    try t.expectEqualStrings("In wgpuSurfaceConfigure: cannot create the swapchain: OutOfDeviceMemory", rig.lastError());
+    rig.configure(64, 32);
+    try rig.frame();
+    rig.deinit();
+    try fake.expectNothingLive();
+}
+
+test "no Vulkan adapter is given for a composition surface, and the default request gives a D3D12 one" {
+    if (comptime !hal.has_vulkan) return error.SkipZigTest;
+    var source = @import("../vulkan/fake_vk.zig").startEveryFeature();
+    fake.reset(.{ .adapters = &.{.{ .name = "Arc" }} });
+    source.d3d12 = fake.source().d3d12;
+    const inst = try instance_mod.Instance.create(std.heap.page_allocator, true, source, .{});
+    const surface = makeCompositionSurface(inst).?;
+
+    var vk: dt.AdapterResult = .{};
+    _ = inst.requestAdapter(&.{ .backendType = c.WGPUBackendType_Vulkan, .compatibleSurface = surface }, vk.info(spontaneous));
+    try eq(c.WGPURequestAdapterStatus_Unavailable, vk.status);
+    try t.expectEqualStrings("no adapter can present to the compatible surface", vk.message());
+
+    var any: dt.AdapterResult = .{};
+    _ = inst.requestAdapter(&.{ .compatibleSurface = surface }, any.info(spontaneous));
+    try eq(c.WGPURequestAdapterStatus_Success, any.status);
+    try t.expect(any.adapterPtr().hal == .d3d12);
+
+    // Without the surface the same request gives the Vulkan device, which cannot present to it.
+    var plain: dt.AdapterResult = .{};
+    _ = inst.requestAdapter(&.{}, plain.info(spontaneous));
+    try t.expect(plain.adapterPtr().hal == .vulkan);
+    var caps: c.WGPUSurfaceCapabilities = .{};
+    try eq(c.WGPUStatus_Error, port.wgpuSurfaceGetCapabilities(surface, plain.adapter, &caps));
+
+    port.wgpuAdapterRelease(plain.adapter);
+    port.wgpuAdapterRelease(any.adapter);
+    port.wgpuSurfaceRelease(surface);
+    inst.releasePublic();
+    try fake.expectNothingLive();
+}
+
+test "a compatible surface of another instance ends the request with Error" {
+    fake.reset(.{ .adapters = &.{.{ .name = "Arc" }} });
+    const inst = try instance_mod.Instance.create(std.heap.page_allocator, true, fake.source(), .{});
+    const other = try instance_mod.Instance.create(std.heap.page_allocator, true, fake.source(), .{});
+    const surface = makeCompositionSurface(other).?;
+    var ar: dt.AdapterResult = .{};
+    _ = inst.requestAdapter(&.{ .compatibleSurface = surface }, ar.info(spontaneous));
+    try eq(c.WGPURequestAdapterStatus_Error, ar.status);
+    try t.expectEqualStrings("the compatible surface belongs to another instance", ar.message());
+    port.wgpuSurfaceRelease(surface);
+    other.releasePublic();
+    inst.releasePublic();
+    try fake.expectNothingLive();
+}
+
 // ---------------------------------------------------------------- the system's D3D12
 
 /// A real window for the system tests, with its client area `w` by `h`.
@@ -748,7 +941,7 @@ test "the system's D3D12 presents to a window on the GPU and on WARP, through a 
         const window = try SystemWindow.open(64, 32);
         defer window.close();
         var rig: Rig = undefined;
-        try rig.initOn(try instance_mod.createSystem(), options, window.hwnd);
+        try rig.initOn(try instance_mod.createSystem(), options, .{ .hwnd = window.hwnd });
         defer rig.deinit();
         rig.configure(64, 32);
         for (0..3) |_| try rig.frame();
@@ -770,6 +963,30 @@ test "the system's D3D12 presents to a window on the GPU and on WARP, through a 
         const st = rig.acquireFrame();
         try eq(c.WGPUStatus_Success, rig.present());
         port.wgpuTextureRelease(st.texture);
+        port.wgpuSurfaceUnconfigure(rig.surface);
+        try t.expectEqual(@as(usize, 0), rig.result.errors);
+        try t.expect(port.wgpuDevicePoll(rig.dev, 1, null) != 0);
+    }
+}
+
+test "the system's D3D12 presents to an unattached composition swapchain on the GPU and on WARP (skips off Windows)" {
+    if (comptime !d3d.is_windows) return error.SkipZigTest;
+    for ([_]c.WGPURequestAdapterOptions{ d3d12_only, .{ .backendType = c.WGPUBackendType_D3D12, .forceFallbackAdapter = 1 } }) |options| {
+        var rig: Rig = undefined;
+        try rig.initOn(try instance_mod.createSystem(), options, .composition);
+        defer rig.deinit();
+        ext.surfaceSetCompositionScale(rig.surface, 1.5, 1.5);
+        rig.configure(64, 32);
+        releaseChain(ext.surfaceCompositionSwapChain(rig.surface) orelse return error.NoSwapchain);
+        for (0..3) |_| try rig.frame();
+        ext.surfaceSetCompositionScale(rig.surface, 2, 2);
+        const cfg = rig.config(96, 48, c.WGPUPresentMode_Mailbox);
+        port.wgpuSurfaceConfigure(rig.surface, &cfg);
+        for (0..3) |_| try rig.frame();
+        var srgb = rig.config(96, 48, c.WGPUPresentMode_Fifo);
+        srgb.format = c.WGPUTextureFormat_BGRA8UnormSrgb;
+        port.wgpuSurfaceConfigure(rig.surface, &srgb);
+        for (0..2) |_| try rig.frame();
         port.wgpuSurfaceUnconfigure(rig.surface);
         try t.expectEqual(@as(usize, 0), rig.result.errors);
         try t.expect(port.wgpuDevicePoll(rig.dev, 1, null) != 0);

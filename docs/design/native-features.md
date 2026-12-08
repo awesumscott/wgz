@@ -57,7 +57,7 @@ wgpu-native cannot render a native feature, so the second opinion comes from the
 
 Measured 2026-12-06 for N1: lavapipe (Mesa 25.0.7, LLVM 19.1.7) and the Arc 140T (driver 101.8974, Vulkan 1.4.356).
 
-The port reports `timestamp_query`, `depth32_float_stencil8`, `float32_filterable`, `float32_blendable` and `bgra8_unorm_storage` on both, `timestamp_query_inside_passes` since N3, `rg11b10_ufloat_renderable` since N4 and `immediates` since N5; the Arc also `texture_formats_tier1` and `tier2`. On D3D12 (measured 2026-12-07, B10), the Arc and WARP each report `timestamp_query`, `timestamp_query_inside_passes`, `depth32_float_stencil8`, `rg11b10_ufloat_renderable`, `texture_formats_tier1`, `tier2` and, since N5, `immediates`; `float32_filterable`, `float32_blendable` and `bgra8_unorm_storage` are not reported there yet (`d3d12-backend.md`, "B10 as built"). That is the table today.
+The port reports `timestamp_query`, `depth32_float_stencil8`, `float32_filterable`, `float32_blendable` and `bgra8_unorm_storage` on both, `timestamp_query_inside_passes` since N3, `rg11b10_ufloat_renderable` since N4 and `immediates` since N5; the Arc also `texture_formats_tier1` and `tier2`. On D3D12 (measured 2026-12-07, B10), the Arc and WARP each report `timestamp_query`, `timestamp_query_inside_passes`, `depth32_float_stencil8`, `rg11b10_ufloat_renderable`, `texture_formats_tier1`, `tier2`, `float32_filterable`, `float32_blendable` and `bgra8_unorm_storage` (`d3d12-backend.md`, "B10 as built") and, since N5, `immediates`. That is the table today.
 
 What each device's Vulkan offers for the features still to land:
 

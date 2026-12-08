@@ -136,6 +136,16 @@ pub const WgzShaderSourceSPIRV11 = extern struct {
     code: [*]const u32,
 };
 
+/// The `sType` of `WgzSurfaceSourceComposition`.
+pub const s_type_surface_composition: c.WGPUSType = 0x7A47_0004;
+
+/// A surface with no window, for a host's composition tree (`docs/design/d3d12-backend.md`, "Surfaces"): chained to a
+/// `WGPUSurfaceDescriptor`, it makes a surface whose swapchain is a DXGI composition swapchain, which the host attaches itself.
+/// Only the port's D3D12 backend makes one.
+pub const WgzSurfaceSourceComposition = extern struct {
+    chain: c.WGPUChainedStruct,
+};
+
 /// The system constants a DXIL entry point reads, which the D3D12 backend sets as root constants (`docs/design/d3d12-backend.md`,
 /// "Shaders": `dxil.System`).
 pub const WgzDxilSystem = enum(u32) {

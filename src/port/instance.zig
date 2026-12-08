@@ -14,6 +14,7 @@ const events = @import("events.zig");
 const hal = @import("hal.zig");
 const adapter_mod = @import("adapter.zig");
 const Device = @import("device.zig").Device;
+const Surface = @import("surface.zig").Surface;
 
 const Allocator = std.mem.Allocator;
 
@@ -182,6 +183,19 @@ pub const Instance = struct {
         self.enumerated = true;
     }
 
+    /// The adapters and a `compatibleSurface`, for `Request.presents`.
+    const Compatible = struct {
+        adapters: []const hal.Adapter,
+        surface: *const hal.Surface,
+
+        /// Whether adapter `i` can present to the surface: a device of it can present at all, and the surface is in its backend.
+        fn can(ctx: *const anyopaque, i: usize) bool {
+            const self: *const Compatible = @ptrCast(@alignCast(ctx));
+            const a = &self.adapters[i];
+            return a.presentLack() == null and a.surfaceCaps(self.surface) != null;
+        }
+    };
+
     /// Chooses an adapter for `options` and records the answer in `entry`.
     fn resolveAdapter(self: *Instance, options: ?*const c.WGPURequestAdapterOptions, entry: *events.Entry) void {
         const result = &entry.payload.adapter;
@@ -200,14 +214,29 @@ pub const Instance = struct {
             result.status = c.WGPURequestAdapterStatus_Error;
             return;
         };
-        const i = adapter_mod.select(self.adapters, .{
+        var req: adapter_mod.Request = .{
             .low_power = o.powerPreference == c.WGPUPowerPreference_LowPower,
             .force_fallback = o.forceFallbackAdapter != 0,
             .backend = o.backendType,
-        }) catch |e| {
+        };
+        var compatible: Compatible = undefined;
+        if (o.compatibleSurface) |s| {
+            const surface = object.cast(Surface, s, "wgpuInstanceRequestAdapter");
+            if (surface.native.instance != self) {
+                entry.message = .init("the compatible surface belongs to another instance");
+                return;
+            }
+            compatible = .{ .adapters = self.adapters, .surface = &surface.native.hal };
+            req.presents = .{ .ctx = &compatible, .can = Compatible.can };
+        }
+        const i = adapter_mod.select(self.adapters, req) catch |e| {
+            var plain = req;
+            plain.presents = null;
             entry.message = switch (e) {
                 error.BackendUnavailable => .print("the {s} backend is not available; the port was built with {s}", .{ backendName(o.backendType), hal.built_with }),
-                error.NoAdapter => if (adapter_mod.limitRejection(self.adapters)) |r|
+                error.NoAdapter => if (req.presents != null and (if (adapter_mod.select(self.adapters, plain)) |_| true else |_| false))
+                    .init("no adapter can present to the compatible surface")
+                else if (adapter_mod.limitRejection(self.adapters)) |r|
                     .print("{s} is below WebGPU's minimum for {s}, so it is not a WebGPU adapter", .{ self.adapters[r.index].candidate().name, r.limit })
                 else if (o.forceFallbackAdapter != 0)
                     .init("no software adapter (a CPU device type)")
