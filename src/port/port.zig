@@ -177,6 +177,7 @@ test {
     _ = @import("vulkan/binding_array_tests.zig");
     _ = @import("vulkan/raster_feature_tests.zig");
     _ = @import("vulkan/f16_tests.zig");
+    _ = @import("vulkan/subgroup_tests.zig");
 }
 
 test "stub message names the function" {

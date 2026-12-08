@@ -56,12 +56,14 @@ const Origin = struct {
     depth: u32,
     notes: []const diag.Note,
     arg: ?u32 = null,
+    /// The built-in is a subgroup function, which asks for subgroup-uniform control flow.
+    subgroup: bool = false,
 };
 
 /// A requirement `rtu -> site -> target`, and what it comes from.
 const Site = union(enum) {
     /// A call of a built-in that needs uniform control flow.
-    builtin: struct { name: []const u8, span: source.Span },
+    builtin: struct { name: []const u8, span: source.Span, subgroup: bool = false },
     /// An argument of a built-in call that must be a uniform value (`workgroupUniformLoad`'s pointer), the `index`th.
     builtin_arg: struct { name: []const u8, arg: Index, index: u32 },
     /// A call of a user function whose call-site tag requires uniform control flow.
@@ -272,7 +274,7 @@ const Analyzer = struct {
     }
 
     /// The use `e` of the parameter `decl` of the entry point `entry`: uniform only when every input it carries is a built-in
-    /// that is the same for the whole workgroup (`workgroup_id`, `num_workgroups`).
+    /// that is the same for the whole workgroup (`workgroup_id`, `num_workgroups`) or the whole dispatch (`subgroup_size`).
     fn entryParameter(a: *Analyzer, cf: Id, e: Index, decl: Index, entry: interface.EntryPoint) Allocator.Error!Id {
         const index = std.mem.indexOfScalar(u32, a.paramList(), decl).?;
         var uniform = true;
@@ -280,7 +282,7 @@ const Analyzer = struct {
         for (entry.inputs) |io| {
             if (io.param == null or io.param.? != index) continue;
             builtin_only = io.kind == .builtin;
-            const is_uniform = io.kind == .builtin and (io.kind.builtin == .workgroup_id or io.kind.builtin == .num_workgroups);
+            const is_uniform = io.kind == .builtin and (io.kind.builtin == .workgroup_id or io.kind.builtin == .num_workgroups or io.kind.builtin == .subgroup_size);
             if (!is_uniform) uniform = false;
         }
         if (uniform) return cf;
@@ -424,6 +426,17 @@ const Analyzer = struct {
                         try a.edge(rtu, site);
                         try a.edge(result, try a.nonUniform(cf, a.span(e), "return value of '{s}' may be non-uniform", .{f.text()}));
                     } else if (f == .textureLoad and a.isReadWriteTexture(arg_nodes[0])) {
+                        try a.edge(result, try a.nonUniform(cf, a.span(e), "return value of '{s}' may be non-uniform", .{f.text()}));
+                    } else if (f.isAtomic()) {
+                        // The value is whatever the memory held, which another invocation may have changed.
+                        try a.edge(result, try a.nonUniform(cf, a.span(e), "return value of '{s}' may be non-uniform", .{f.text()}));
+                    } else if (f.isSubgroup()) {
+                        // A subgroup function needs subgroup-uniform control flow, which Tint (and the spec's analysis) decides with the
+                        // same graph; its result is not uniform.
+                        const site = try a.node();
+                        a.g.items[site].site = .{ .builtin = .{ .name = f.text(), .span = a.span(e), .subgroup = true } };
+                        try a.edge(site, cf);
+                        try a.edge(rtu, site);
                         try a.edge(result, try a.nonUniform(cf, a.span(e), "return value of '{s}' may be non-uniform", .{f.text()}));
                     } else if (f.computeOnly()) {
                         // A synchronization function: its pointer argument must be uniform, and it must be called in uniform
@@ -822,10 +835,10 @@ const Analyzer = struct {
     /// What a requirement site says about its origin, as far as a tag needs: the built-in and how many calls away it is.
     fn baseOrigin(a: *Analyzer, site: Site) Origin {
         switch (site) {
-            .builtin => |b| return .{ .name = b.name, .span = b.span, .depth = 0, .notes = &.{} },
+            .builtin => |b| return .{ .name = b.name, .span = b.span, .depth = 0, .notes = &.{}, .subgroup = b.subgroup },
             .builtin_arg => |b| return .{ .name = b.name, .span = a.span(b.arg), .depth = 0, .notes = &.{}, .arg = b.index },
-            .call => |c| return .{ .name = c.origin.name, .span = c.origin.span, .depth = c.origin.depth + 1, .notes = &.{}, .arg = c.origin.arg },
-            .arg => |g| return .{ .name = g.origin.name, .span = g.origin.span, .depth = g.origin.depth + 1, .notes = g.origin.notes, .arg = g.origin.arg },
+            .call => |c| return .{ .name = c.origin.name, .span = c.origin.span, .depth = c.origin.depth + 1, .notes = &.{}, .arg = c.origin.arg, .subgroup = c.origin.subgroup },
+            .arg => |g| return .{ .name = g.origin.name, .span = g.origin.span, .depth = g.origin.depth + 1, .notes = g.origin.notes, .arg = g.origin.arg, .subgroup = g.origin.subgroup },
         }
     }
 
@@ -866,7 +879,7 @@ const Analyzer = struct {
         const message = if (origin.arg) |i|
             try std.fmt.allocPrint(a.gpa, "'{s}' requires argument {d} to be uniform", .{ origin.name, i })
         else
-            try std.fmt.allocPrint(a.gpa, "'{s}' must only be called from uniform control flow", .{origin.name});
+            try std.fmt.allocPrint(a.gpa, "'{s}' must only be called from {s}uniform control flow", .{ origin.name, if (origin.subgroup) "subgroup " else "" });
         return .{ .span = origin.span, .message = message, .notes = notes.items };
     }
 };

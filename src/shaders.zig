@@ -468,6 +468,104 @@ pub const f16_compute =
     \\}
 ;
 
+/// A fragment shader whose colour is its pixel's quad neighbours' coordinates over 128: across x, across y and diagonally, with the
+/// quad operations (`subgroups`); alpha is the largest of the subgroup's ones. The fallback computes the same from the coordinate,
+/// since a pixel's quad neighbour is the pixel with the low bit of x, of y or of both flipped.
+pub const acid_subgroup_quad = "enable subgroups;\n" ++ prelude ++
+    \\@fragment fn fs(@builtin(position) p: vec4f) -> @location(0) vec4f {
+    \\  return vec4f(quadSwapX(p.x), quadSwapY(p.y), quadSwapDiagonal(p.x), subgroupMax(128.0)) / 128.0;
+    \\}
+;
+
+/// The same without the extension.
+pub const acid_subgroup_fallback = prelude ++
+    \\@fragment fn fs(@builtin(position) p: vec4f) -> @location(0) vec4f {
+    \\  let c = vec2u(p.xy);
+    \\  return vec4f(f32(c.x ^ 1u) + 0.5, f32(c.y ^ 1u) + 0.5, f32(c.x ^ 1u) + 0.5, 128.0) / 128.0;
+    \\}
+;
+
+/// For invocation `i` of 64, the subgroup's size and the invocation's lane in it, and the results of a reduction, the scans, the
+/// vote, the ballot, the broadcast, the shuffles and a quad swap over values the test knows from `i` alone (`subgroups`).
+pub const subgroup_compute =
+    \\enable subgroups;
+    \\struct Out { sid: u32, ss: u32, sum: u32, inclusive: u32, exclusive: u32, largest: u32, first: u32, xor1: u32, up1: u32, down1: u32, ballot: u32, all: u32, elect: u32, quad_x: u32 }
+    \\@group(0) @binding(0) var<storage, read_write> out: array<Out, 64>;
+    \\@compute @workgroup_size(64) fn main(@builtin(local_invocation_index) i: u32, @builtin(subgroup_invocation_id) sid: u32, @builtin(subgroup_size) ss: u32) {
+    \\  var o: Out;
+    \\  o.sid = sid;
+    \\  o.ss = ss;
+    \\  o.sum = subgroupAdd(i + 1u);
+    \\  o.inclusive = subgroupInclusiveAdd(1u);
+    \\  o.exclusive = subgroupExclusiveAdd(i + 1u);
+    \\  o.largest = subgroupMax(i);
+    \\  o.first = subgroupBroadcastFirst(i);
+    \\  o.xor1 = subgroupShuffleXor(i, 1u);
+    \\  o.up1 = subgroupShuffleUp(i, 1u);
+    \\  o.down1 = subgroupShuffleDown(i, 1u);
+    \\  o.ballot = subgroupBallot(sid % 2u == 0u).x;
+    \\  o.all = select(0u, 1u, subgroupAll(sid < ss));
+    \\  o.elect = select(0u, 1u, subgroupElect());
+    \\  o.quad_x = quadSwapX(i);
+    \\  out[i] = o;
+    \\}
+;
+
+/// Two workgroups of 64 invocations, `n` the invocation's number among the 128: each applies every atomic function to its own word of
+/// a storage buffer (`atomicCompareExchangeWeak` is won by exactly one invocation).
+pub const atomics_storage =
+    \\struct R { add: atomic<u32>, sub: atomic<u32>, umax: atomic<u32>, umin: atomic<u32>, or_: atomic<u32>, xor: atomic<u32>, and_: atomic<u32>, smax: atomic<i32>, smin: atomic<i32>, xchg: atomic<u32>, stored: atomic<u32> }
+    \\@group(0) @binding(0) var<storage, read_write> r: R;
+    \\@compute @workgroup_size(64) fn main(@builtin(local_invocation_index) i: u32, @builtin(workgroup_id) g: vec3u) {
+    \\  let n = g.x * 64u + i;
+    \\  atomicAdd(&r.add, 1u);
+    \\  atomicSub(&r.sub, 1u);
+    \\  atomicMax(&r.umax, n);
+    \\  atomicMin(&r.umin, n + 5u);
+    \\  atomicOr(&r.or_, 1u << (n % 32u));
+    \\  atomicXor(&r.xor, n);
+    \\  atomicAnd(&r.and_, ~(1u << (n % 32u)));
+    \\  atomicMax(&r.smax, i32(n) - 64);
+    \\  atomicMin(&r.smin, i32(n) - 64);
+    \\  atomicExchange(&r.xchg, n);
+    \\  if (i == 2u) { atomicStore(&r.stored, 7u); }
+    \\}
+;
+
+/// Two workgroups of 64: every invocation tries to put its number plus one in `slot`, which holds 0 until one wins and counts the
+/// win in `winners`.
+pub const atomics_compare_exchange =
+    \\struct R { slot: atomic<u32>, winners: atomic<u32> }
+    \\@group(0) @binding(0) var<storage, read_write> r: R;
+    \\@compute @workgroup_size(64) fn main(@builtin(local_invocation_index) i: u32, @builtin(workgroup_id) g: vec3u) {
+    \\  if (atomicCompareExchangeWeak(&r.slot, 0u, g.x * 64u + i + 1u).exchanged) { atomicAdd(&r.winners, 1u); }
+    \\}
+;
+
+/// Two workgroups of 64: every invocation adds 2 to a workgroup atomic, and after a barrier the first reads it with `atomicLoad` and
+/// adds it to the buffer's `total`.
+pub const atomics_workgroup =
+    \\@group(0) @binding(0) var<storage, read_write> total: atomic<u32>;
+    \\var<workgroup> w: atomic<u32>;
+    \\@compute @workgroup_size(64) fn main(@builtin(local_invocation_index) i: u32) {
+    \\  atomicAdd(&w, 2u);
+    \\  workgroupBarrier();
+    \\  if (i == 0u) { atomicAdd(&total, atomicLoad(&w)); }
+    \\}
+;
+
+/// Two workgroups of 64: every invocation adds 3 to a workgroup atomic, and `workgroupUniformLoad`'s atomic overload gives each the
+/// sum, which the second invocation adds to the buffer's `total`.
+pub const atomics_uniform_load =
+    \\@group(0) @binding(0) var<storage, read_write> total: atomic<u32>;
+    \\var<workgroup> w: atomic<u32>;
+    \\@compute @workgroup_size(64) fn main(@builtin(local_invocation_index) i: u32) {
+    \\  atomicAdd(&w, 3u);
+    \\  let u = workgroupUniformLoad(&w);
+    \\  if (i == 1u) { atomicAdd(&total, u); }
+    \\}
+;
+
 /// Writes its immediates, a vec3 and the scalar packed after it, to words 0 to 3 of a storage buffer.
 pub const immediates_compute =
     \\requires immediate_address_space;

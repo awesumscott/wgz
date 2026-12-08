@@ -167,7 +167,7 @@ const Part = struct { steps: []const Step, dims: u32, count: u32 };
 
 /// Appends the parts of a value of type `ty`, reached by `path`, to `out`.
 fn split(arena: Allocator, pool: *const types.Pool, ty: TypeId, path: *std.ArrayList(Step), out: *std.ArrayList(Part)) Allocator.Error!void {
-    if (!holdsArray(pool, ty)) {
+    if (pool.get(ty) == .atomic or !holdsArray(pool, ty)) {
         var dims: u32 = 0;
         var count: u32 = 1;
         for (path.items) |s| if (s == .element) {
@@ -191,10 +191,10 @@ fn split(arena: Allocator, pool: *const types.Pool, ty: TypeId, path: *std.Array
     }
 }
 
-/// Whether a value of type `ty` holds an array.
+/// Whether a value of type `ty` holds an array, or an atomic, which is stored on its own by an atomic operation.
 fn holdsArray(pool: *const types.Pool, ty: TypeId) bool {
     return switch (pool.get(ty)) {
-        .array => true,
+        .array, .atomic => true,
         .@"struct" => for (pool.structInfo(ty).members) |mb| {
             if (holdsArray(pool, mb.type)) break true;
         } else false,
@@ -253,6 +253,12 @@ const Builder = struct {
                 ptr = try b.add(block, .{ .access = .{ .base = ptr, .index = at, .spill = false } }, try b.pool.ptr(g.space, ty, g.access));
             },
         };
+        if (b.pool.get(ty) == .atomic) {
+            const elem = b.pool.get(ty).atomic;
+            const zero = try b.add(block, .{ .constant = try b.constant(elem, try zeroOf(b.arena, b.pool, elem)) }, elem);
+            _ = try b.add(block, .{ .atomic = .{ .op = .store, .ptr = ptr, .args = try b.arena.dupe(ir.InstId, &.{zero}) } }, null);
+            return;
+        }
         const zero = try b.add(block, .{ .constant = try b.constant(ty, try zeroOf(b.arena, b.pool, ty)) }, ty);
         _ = try b.add(block, .{ .store = .{ .ptr = ptr, .value = zero } }, null);
     }

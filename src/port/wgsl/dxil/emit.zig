@@ -328,6 +328,8 @@ const Emitter = struct {
     /// Shader flags the validator expects: a raw buffer is bound; a UAV texture of more than one channel is loaded.
     raw_buffers: bool = false,
     uav_multi_load: bool = false,
+    /// Whether the entry point runs a wave operation or reads a lane built-in (the `WaveOps` shader flag and feature).
+    wave_ops: bool = false,
 
     fn init(a: Allocator, m: *const ir.Module, opts: Options) Error!Emitter {
         var e: Emitter = .{ .a = a, .m = m, .pool = &m.types, .opts = opts, .body = undefined, .t_void = 0, .t_bool = 0, .t_i8 = 0, .t_i32 = 0, .t_f32 = 0, .globals = try a.alloc(?*const Root, m.globals.len) };
@@ -386,13 +388,14 @@ const Emitter = struct {
                 try leaf_count.appendSlice(e.a, ml.leaf_count);
                 try leaf_scalar.appendSlice(e.a, ml.leaf_scalar);
             },
-            // A scalar.
+            // A scalar; an atomic is its integer.
             else => {
-                try scalars.append(e.a, t);
+                const s = if (e.pool.get(t) == .atomic) e.pool.get(t).atomic else t;
+                try scalars.append(e.a, s);
                 try leaf_of.append(e.a, 0);
                 try elem_of.append(e.a, 0);
                 try leaf_count.append(e.a, 1);
-                try leaf_scalar.append(e.a, t);
+                try leaf_scalar.append(e.a, s);
             },
         }
         const l: Layout = .{ .scalars = scalars.items, .leaf_of = leaf_of.items, .elem_of = elem_of.items, .leaf_count = leaf_count.items, .leaf_scalar = leaf_scalar.items };
@@ -1456,6 +1459,14 @@ const Emitter = struct {
                     const f = try e.dxop(nm, e.t_i32, &.{ e.t_i32, e.t_i32 }, .readnone);
                     for (out, 0..) |*o, c| o.* = try e.call(f, code, &.{try e.i32c(@intCast(c))});
                 },
+                .subgroup_invocation_id => {
+                    e.wave_ops = true;
+                    out[0] = try e.call(try e.dxop("dx.op.waveGetLaneIndex", e.t_i32, &.{e.t_i32}, .write), 111, &.{});
+                },
+                .subgroup_size => {
+                    e.wave_ops = true;
+                    out[0] = try e.call(try e.dxop("dx.op.waveGetLaneCount", e.t_i32, &.{e.t_i32}, .write), 112, &.{});
+                },
                 .local_invocation_index => out[0] = try e.call(try e.dxop("dx.op.flattenedThreadIdInGroup.i32", e.t_i32, &.{e.t_i32}, .readnone), 96, &.{}),
                 .num_workgroups => for (out, 0..) |*o, c| {
                     o.* = try e.systemConstant(@intCast(c));
@@ -1686,6 +1697,11 @@ const Emitter = struct {
                 _ = try e.call(try e.dxop("dx.op.barrier", e.t_void, &.{ e.t_i32, e.t_i32 }, .barrier), 80, &.{try e.i32c(flags)});
                 break :blk .none;
             },
+            .subgroup => |g| .{ .vals = try e.subgroup(g.op, in.type.?, frame, g.args) },
+            .atomic => |a| blk: {
+                const old = try e.atomic(frame, a.op, frame.vals[a.ptr].ptr, a.args);
+                break :blk if (old) |v| .{ .vals = try e.a.dupe(Value, &.{v}) } else .none;
+            },
             .sample => |x| .{ .vals = try e.sample(frame, x) },
             .load_texel => |x| .{ .vals = try e.loadTexel(frame, x.texture, x.coords, x.level) },
             .store_texel => |x| blk: {
@@ -1905,6 +1921,166 @@ const Emitter = struct {
     }
 
     // ---- built-in functions ----
+
+    /// An atomic operation on the atomic `p` points at, the old value (null for a store). In group-shared memory it is `atomicrmw`
+    /// and `cmpxchg`, as DXC writes `InterlockedAdd` on a group-shared variable; in a storage buffer `atomicBinOp` (78) and
+    /// `atomicCompareExchange` (79) on its handle at the byte offset. A load is an `or` of zero and a store an exchange, as HLSL
+    /// (and Tint) have them.
+    fn atomic(e: *Emitter, frame: *const Frame, op: ir.AtomicOp, p: Ptr, args: []const InstId) Error!?Value {
+        const unsigned = e.pool.get(p.type).atomic == .u32;
+        const zero = try e.i32c(0);
+        const first: ?Value = if (args.len > 0) valsOf(frame, args[0])[0] else null;
+        switch (p.root.kind) {
+            .memory => |leaves| {
+                const at = try e.memAt(p, leaves, 0);
+                if (op == .compare_exchange) {
+                    const pair = try e.structType(llvm.cmpxchg_struct_name, &.{ e.t_i32, e.t_bool });
+                    const swapped = try e.add(.{ .cmpxchg = .{ .ptr = at, .cmp = first.?, .new = valsOf(frame, args[1])[0] } }, pair);
+                    return try e.extract(swapped, 0);
+                }
+                const code: llvm.RmwOp = switch (op) {
+                    .load => .@"or",
+                    .store, .exchange => .xchg,
+                    .add => .add,
+                    .sub => .sub,
+                    .max => if (unsigned) .umax else .max,
+                    .min => if (unsigned) .umin else .min,
+                    .bit_and => .@"and",
+                    .bit_or => .@"or",
+                    .bit_xor => .xor,
+                    .compare_exchange => unreachable, // above
+                };
+                const old = try e.add(.{ .atomicrmw = .{ .code = code, .ptr = at, .value = first orelse zero } }, e.t_i32);
+                return if (op == .store) null else old;
+            },
+            else => {
+                const handle = p.root.kind.buffer.handle;
+                const o = try e.bufferOffset(p);
+                const at = try e.address(o, 0);
+                const undef = try e.out.undef(e.a, e.t_i32);
+                const t_handle = try e.handleType();
+                if (op == .compare_exchange) {
+                    const f = try e.dxop("dx.op.atomicCompareExchange.i32", e.t_i32, &.{ e.t_i32, t_handle, e.t_i32, e.t_i32, e.t_i32, e.t_i32, e.t_i32 }, .write);
+                    return try e.call(f, 79, &.{ handle, at, undef, undef, first.?, valsOf(frame, args[1])[0] });
+                }
+                const code: u32 = switch (op) {
+                    .add, .sub => 0,
+                    .bit_and => 1,
+                    .bit_or, .load => 2,
+                    .bit_xor => 3,
+                    .min => if (unsigned) 6 else 4,
+                    .max => if (unsigned) 7 else 5,
+                    .store, .exchange => 8,
+                    .compare_exchange => unreachable, // above
+                };
+                const operand = switch (op) {
+                    .load => zero,
+                    .sub => try e.binop(.sub, zero, first.?),
+                    else => first.?,
+                };
+                const f = try e.dxop("dx.op.atomicBinOp.i32", e.t_i32, &.{ e.t_i32, t_handle, e.t_i32, e.t_i32, e.t_i32, e.t_i32, e.t_i32 }, .write);
+                const old = try e.call(f, 78, &.{ handle, try e.i32c(code), at, undef, undef, operand });
+                return if (op == .store) null else old;
+            },
+        }
+    }
+
+    /// The overload suffix of the `dx.op` of a wave operation on values of scalar type `s`: `i32`, `f32` or `f16`.
+    fn waveOverload(s: TypeId) []const u8 {
+        return switch (s) {
+            .f32 => "f32",
+            .f16 => "f16",
+            else => "i32",
+        };
+    }
+
+    /// A wave operation `name` (`dx.op.<name>.<overload>`, opcode `code`) on `x`, whose operands after the value are `extra`
+    /// (the lane `i32`, or the operation and its sign as `i8`s): the overload is `x`'s own.
+    fn waveOp(e: *Emitter, name: []const u8, code: u32, s: TypeId, x: Value, extra: []const Value, extra_types: []const llvm.TypeId) Error!Value {
+        const t = try e.reg(s);
+        const params = try std.mem.concat(e.a, llvm.TypeId, &.{ &.{ e.t_i32, t }, extra_types });
+        const f = try e.dxop(try std.fmt.allocPrint(e.a, "dx.op.{s}.{s}", .{ name, waveOverload(s) }), t, params, .write);
+        return e.call(f, code, try std.mem.concat(e.a, Value, &.{ &.{x}, extra }));
+    }
+
+    /// The subgroup operation `op` as DXIL's wave operations (shader model 6.0): the shuffles are `WaveReadLaneAt` of a lane index
+    /// computed from `WaveGetLaneIndex`, the scans `WavePrefixOp` (exclusive), which an inclusive scan combines with the value.
+    fn subgroup(e: *Emitter, op: ir.SubgroupOp, t: TypeId, frame: *const Frame, args: []const InstId) Error![]const Value {
+        e.wave_ops = true;
+        const arg0: []const Value = if (args.len > 0) valsOf(frame, args[0]) else &.{};
+        const single = struct {
+            fn of(em: *Emitter, v: Value) Error![]const Value {
+                return em.a.dupe(Value, &.{v});
+            }
+        }.of;
+        const s = e.pool.scalarOf(t).?;
+        const sign: u32 = if (s == .u32) 1 else 0;
+        switch (op) {
+            .elect => return single(e, try e.call(try e.dxop("dx.op.waveIsFirstLane", e.t_bool, &.{e.t_i32}, .write), 110, &.{})),
+            .all => return single(e, try e.call(try e.dxop("dx.op.waveAllTrue", e.t_bool, &.{ e.t_i32, e.t_bool }, .write), 114, arg0)),
+            .any => return single(e, try e.call(try e.dxop("dx.op.waveAnyTrue", e.t_bool, &.{ e.t_i32, e.t_bool }, .write), 113, arg0)),
+            .ballot => {
+                const four = try e.structType("dx.types.fouri32", &.{ e.t_i32, e.t_i32, e.t_i32, e.t_i32 });
+                const ballot = try e.call(try e.dxop("dx.op.waveActiveBallot", four, &.{ e.t_i32, e.t_bool }, .write), 116, arg0);
+                return e.extractN(ballot, 4);
+            },
+            else => {},
+        }
+        const out = try e.a.alloc(Value, arg0.len);
+        const i8_t = e.t_i8;
+        const lane_t = [_]llvm.TypeId{e.t_i32};
+        const lane_index: ?Value = switch (op) {
+            .shuffle_xor, .shuffle_up, .shuffle_down => try e.call(try e.dxop("dx.op.waveGetLaneIndex", e.t_i32, &.{e.t_i32}, .write), 111, &.{}),
+            else => null,
+        };
+        for (out, arg0) |*o, x| {
+            o.* = switch (op) {
+                .broadcast_first => try e.waveOp("waveReadLaneFirst", 118, s, x, &.{}, &.{}),
+                .broadcast, .shuffle, .quad_broadcast => blk: {
+                    const lane = valsOf(frame, args[1])[0];
+                    break :blk if (op == .quad_broadcast)
+                        try e.waveOp("quadReadLaneAt", 122, s, x, &.{lane}, &lane_t)
+                    else
+                        try e.waveOp("waveReadLaneAt", 117, s, x, &.{lane}, &lane_t);
+                },
+                .shuffle_xor, .shuffle_up, .shuffle_down => blk: {
+                    const other = valsOf(frame, args[1])[0];
+                    const code: llvm.BinOp = switch (op) {
+                        .shuffle_xor => .xor,
+                        .shuffle_up => .sub,
+                        else => .add,
+                    };
+                    break :blk try e.waveOp("waveReadLaneAt", 117, s, x, &.{try e.binop(code, lane_index.?, other)}, &lane_t);
+                },
+                .quad_swap_x, .quad_swap_y, .quad_swap_diagonal => blk: {
+                    const direction: u32 = switch (op) {
+                        .quad_swap_x => 0,
+                        .quad_swap_y => 1,
+                        else => 2,
+                    };
+                    break :blk try e.waveOp("quadOp", 123, s, x, &.{try e.out.constInt(e.a, i8_t, direction)}, &.{i8_t});
+                },
+                .add, .mul, .min, .max => blk: {
+                    const code: u32 = switch (op) {
+                        .add => 0,
+                        .mul => 1,
+                        .min => 2,
+                        else => 3,
+                    };
+                    break :blk try e.waveOp("waveActiveOp", 119, s, x, &.{ try e.out.constInt(e.a, i8_t, code), try e.out.constInt(e.a, i8_t, sign) }, &.{ i8_t, i8_t });
+                },
+                .bit_and, .bit_or, .bit_xor => try e.waveOp("waveActiveBit", 120, s, x, &.{try e.out.constInt(e.a, i8_t, @backingInt(op) - @backingInt(ir.SubgroupOp.bit_and))}, &.{i8_t}),
+                .exclusive_add, .exclusive_mul, .inclusive_add, .inclusive_mul => blk: {
+                    const product = op == .exclusive_mul or op == .inclusive_mul;
+                    const prefix = try e.waveOp("wavePrefixOp", 121, s, x, &.{ try e.out.constInt(e.a, i8_t, @intFromBool(product)), try e.out.constInt(e.a, i8_t, sign) }, &.{ i8_t, i8_t });
+                    const inclusive = op == .inclusive_add or op == .inclusive_mul;
+                    break :blk if (!inclusive) prefix else try e.binop(if (product) .mul else .add, prefix, x);
+                },
+                .elect, .all, .any, .ballot => unreachable, // returned above
+            };
+        }
+        return out;
+    }
 
     fn builtin(e: *Emitter, f: ir.BuiltinFn, t: TypeId, frame: *const Frame, args: []const InstId) Error![]const Value {
         const s = e.pool.scalarOf(t).?;
@@ -2152,6 +2328,10 @@ const Emitter = struct {
             flags |= 0x20 | 0x80_0000;
             features |= 0x4_0000;
         }
+        if (e.wave_ops) {
+            flags |= 0x8_0000;
+            features |= 0x4000;
+        }
         var props: std.ArrayList(?u32) = .empty;
         if (flags != 0) try props.appendSlice(a, &.{ try e.mdInt(e.t_i32, 0), try e.mdInt(try e.out.int(a, 64), flags) });
         if (kind == .compute) try props.appendSlice(a, &.{ try e.mdInt(e.t_i32, 4), try e.mdNode(&.{ try e.mdInt(e.t_i32, size[0]), try e.mdInt(e.t_i32, size[1]), try e.mdInt(e.t_i32, size[2]) }) });
@@ -2292,6 +2472,15 @@ fn mapOperands(op: *llvm.Op, replace: *const std.AutoHashMapUnmanaged(u32, Value
         .store => |*x| {
             r(replace, &x.ptr);
             r(replace, &x.value);
+        },
+        .atomicrmw => |*x| {
+            r(replace, &x.ptr);
+            r(replace, &x.value);
+        },
+        .cmpxchg => |*x| {
+            r(replace, &x.ptr);
+            r(replace, &x.cmp);
+            r(replace, &x.new);
         },
         .gep => |*x| {
             r(replace, &x.ptr);

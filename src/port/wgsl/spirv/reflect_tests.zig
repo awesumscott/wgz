@@ -266,6 +266,19 @@ test "a fragment shader's inter-stage built-in inputs are reflected as a set; po
     try std.testing.expectEqual(@as(u32, 0), eps[3].inter_stage_builtins);
 }
 
+test "a fragment shader's subgroup inputs are inter-stage built-ins, a compute shader's are not" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const r = try reflectText(arena.allocator(),
+        \\enable subgroups;
+        \\@fragment fn fs(@builtin(subgroup_invocation_id) i: u32, @builtin(subgroup_size) s: u32) -> @location(0) vec4f { return vec4f(f32(i + s)); }
+        \\@compute @workgroup_size(1) fn cs(@builtin(subgroup_invocation_id) i: u32) {}
+    );
+    const bit = reflect.InterStageBuiltin.bit;
+    try std.testing.expectEqual(bit(.subgroup_invocation_id) | bit(.subgroup_size), r.entry_points[0].inter_stage_builtins);
+    try std.testing.expectEqual(@as(u32, 0), r.entry_points[1].inter_stage_builtins);
+}
+
 test "a vertex shader's clip distances and a fragment shader's two blend sources are reflected; the sources are outputs at location 0" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();

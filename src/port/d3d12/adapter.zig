@@ -50,6 +50,8 @@ pub const Description = struct {
     /// Whether shaders run 16-bit operations natively (`D3D12_OPTIONS4.Native16BitShaderOpsSupported`), which shader model 6.2's
     /// `half` needs.
     native_16bit: bool = true,
+    /// Whether shaders may use wave operations (`D3D12_OPTIONS1.WaveOps`), which WGSL's subgroup functions are.
+    wave_ops: bool = true,
     /// Memory shared with the CPU (an integrated GPU, or WARP).
     uma: bool = false,
     /// Ticks per second of the direct queue's timestamps; 0 when it has none.
@@ -98,6 +100,7 @@ pub fn describe(entry: *const d3d.Entry, a: *dc.IDXGIAdapter1) d3d.Error!Descrip
         .binding_tier = 0,
         .heap_tier = 0,
         .native_16bit = false,
+        .wave_ops = false,
         .timestamp_frequency = 0,
     };
     d.name_len = d3d.utf8Of(&d.name_buf, &raw.Description).len;
@@ -156,6 +159,8 @@ fn readDevice(d: *Description, device: *dc.ID3D12Device) void {
     }
     var options4: dc.D3D12_FEATURE_DATA_D3D12_OPTIONS4 = .{};
     if (feature(device, dc.D3D12_FEATURE_D3D12_OPTIONS4, &options4)) d.native_16bit = options4.Native16BitShaderOpsSupported != 0;
+    var options1: dc.D3D12_FEATURE_DATA_D3D12_OPTIONS1 = .{};
+    if (feature(device, dc.D3D12_FEATURE_D3D12_OPTIONS1, &options1)) d.wave_ops = options1.WaveOps != 0;
     var arch: dc.D3D12_FEATURE_DATA_ARCHITECTURE1 = .{};
     if (feature(device, dc.D3D12_FEATURE_ARCHITECTURE1, &arch)) d.uma = arch.UMA != 0;
     // 31 bits is the least D3D12 gives a resource, at feature level 11_0.
@@ -275,7 +280,8 @@ pub const Adapter = struct {
     /// `binding_arrays` everywhere (a descriptor range of the array's count, indexed by a handle made at the use, and null
     /// descriptors); with N11 `depth_clip_control`, `clip_distances` and `dual_source_blending` everywhere (`DepthClipEnable`,
     /// `SV_ClipDistance` and the `SRC1` blend factors are in every feature level); with N12 `shader_f16` where the device has
-    /// shader model 6.2, which the emitter writes an entry point that uses `f16` in, and native 16-bit shader operations.
+    /// shader model 6.2, which the emitter writes an entry point that uses `f16` in, and native 16-bit shader operations; with N13
+    /// `subgroups` where the device has wave operations (`WaveOps`, shader model 6.0, which every device here has).
     pub fn features(self: *const Adapter) FeatureSet {
         const fs = &self.desc.formats;
         var out: FeatureSet = .empty;
@@ -294,6 +300,7 @@ pub const Adapter = struct {
         out.setUnion(.initMany(&.{ .multi_draw_indirect, .multi_draw_indirect_count, .binding_arrays }));
         out.setUnion(.initMany(&.{ .depth_clip_control, .clip_distances, .dual_source_blending }));
         if (shaderF16Supported(&self.desc)) out.insert(.shader_f16);
+        if (self.desc.wave_ops) out.insert(.subgroups);
         return out;
     }
 
@@ -432,11 +439,11 @@ test "a candidate and an identity carry the name, the type, the ids and the driv
     // The formats are the described ones; with depth32float-stencil8 among them, so is its feature. Timestamps, inside passes
     // too, come with a queue that has a timestamp frequency. Immediates, indirect_first_instance, the multi-draws, binding arrays and
     // N11's three come always, and shader_f16 with the description's shader model 6.7 and native 16-bit operations.
-    try t.expect(a.features().eql(.initMany(&.{ .timestamp_query, .timestamp_query_inside_passes, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count, .binding_arrays, .depth_clip_control, .clip_distances, .dual_source_blending, .shader_f16 })));
+    try t.expect(a.features().eql(.initMany(&.{ .timestamp_query, .timestamp_query_inside_passes, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count, .binding_arrays, .depth_clip_control, .clip_distances, .dual_source_blending, .shader_f16, .subgroups })));
     try t.expect(format.resolve(c.WGPUTextureFormat_R32Float, &a.formats()) == null);
     a.desc.formats.set(c.WGPUTextureFormat_Depth32FloatStencil8, .{ .native = dc.DXGI_FORMAT_D32_FLOAT_S8X24_UINT, .caps = .initMany(&.{ .sampled, .depth_stencil_attachment }) });
     a.desc.timestamp_frequency = 0;
-    try t.expect(a.features().eql(.initMany(&.{ .depth32_float_stencil8, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count, .binding_arrays, .depth_clip_control, .clip_distances, .dual_source_blending, .shader_f16 })));
+    try t.expect(a.features().eql(.initMany(&.{ .depth32_float_stencil8, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count, .binding_arrays, .depth_clip_control, .clip_distances, .dual_source_blending, .shader_f16, .subgroups })));
     try t.expectEqual(@as(f32, 0), a.timestampPeriod());
     try t.expect(format.resolve(c.WGPUTextureFormat_Depth32FloatStencil8, &a.formats()) != null);
     try t.expect(a.shaderLacks(.{}) == null);
@@ -498,6 +505,13 @@ test "float32-filterable, float32-blendable and bgra8unorm-storage follow the fo
     // bgra8unorm without typed UAV stores.
     set = featuresWith(.{ .weak = dc.DXGI_FORMAT_B8G8R8A8_UNORM, .s2_off = dc.D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE }, true);
     try t.expect(!set.contains(.bgra8_unorm_storage) and set.contains(.float32_filterable));
+}
+
+test "subgroups need wave operations" {
+    var a: Adapter = .{ .instance = undefined, .desc = named("gpu") };
+    try t.expect(a.features().contains(.subgroups));
+    a.desc.wave_ops = false;
+    try t.expect(!a.features().contains(.subgroups));
 }
 
 test "shader-f16 needs shader model 6.2 and native 16-bit shader operations" {

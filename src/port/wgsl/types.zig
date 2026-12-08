@@ -61,9 +61,15 @@ pub const Type = union(enum) {
     texture_storage: struct { format: resolve.Predeclared, access: Access },
     /// `binding_array<elem, count>`: `count` sampled textures or samplers (`elem`) bound as one variable.
     binding_array: struct { elem: TypeId, count: u32 },
+    /// `atomic<elem>`, `elem` an `i32` or `u32`: laid out as `elem`, never a value (no load, no copy), only reached through a
+    /// pointer by the atomic built-in functions.
+    atomic: TypeId,
     ptr: Indirection,
     ref: Indirection,
 };
+
+/// The `StructInfo.node` of the structs `Pool.compareExchangeResult` makes: no declaration.
+const compare_exchange_node: u32 = std.math.maxInt(u32);
 
 /// The store type, address space and access of a pointer or reference.
 pub const Indirection = struct { space: AddressSpace, store: TypeId, access: Access };
@@ -118,6 +124,21 @@ pub const Pool = struct {
     /// `array<elem, count>`; a null `count` is a runtime-sized array.
     pub fn array(p: *Pool, elem: TypeId, count: ?u32) Allocator.Error!TypeId {
         return p.intern(.{ .array = .{ .elem = elem, .count = count } });
+    }
+
+    /// `atomic<elem>`.
+    pub fn atomic(p: *Pool, elem: TypeId) Allocator.Error!TypeId {
+        return p.intern(.{ .atomic = elem });
+    }
+
+    /// The struct `atomicCompareExchangeWeak` gives for atomics of `elem`: `old_value: elem` and `exchanged: bool`, named
+    /// `__atomic_compare_exchange_result_<elem>` as Tint prints it. One per `elem`.
+    pub fn compareExchangeResult(p: *Pool, elem: TypeId) Allocator.Error!TypeId {
+        const result_name = try std.fmt.allocPrint(p.gpa, "__atomic_compare_exchange_result_{s}", .{if (elem == .i32) "i32" else "u32"});
+        for (p.structs.items, 0..) |s, i| {
+            if (s.node == compare_exchange_node and std.mem.eql(u8, s.name, result_name)) return p.intern(.{ .@"struct" = @intCast(i) });
+        }
+        return p.addStruct(compare_exchange_node, result_name, &.{ .{ .name = "old_value", .type = elem }, .{ .name = "exchanged", .type = .bool } });
     }
 
     /// `texture_2d<sample>`.
@@ -280,12 +301,25 @@ pub const Pool = struct {
         return switch (p.get(id)) {
             .abstract_int, .abstract_float, .i32, .u32, .f32, .f16 => true,
             .bool, .sampler, .texture_sampled, .texture_storage, .binding_array, .ptr, .ref => false,
+            .atomic => true,
             .vec => |v| p.hostShareable(v.elem),
             .mat => |m| p.hostShareable(m.elem),
             .array => |a| p.hostShareable(a.elem),
             .@"struct" => |i| for (p.structs.items[i].members) |m| {
                 if (!p.hostShareable(m.type)) break false;
             } else true,
+        };
+    }
+
+    /// Whether `id` is an atomic or holds one: an array of atomics, or a struct with such a member.
+    pub fn holdsAtomic(p: *const Pool, id: TypeId) bool {
+        return switch (p.get(id)) {
+            .atomic => true,
+            .array => |a| p.holdsAtomic(a.elem),
+            .@"struct" => |i| for (p.structs.items[i].members) |m| {
+                if (p.holdsAtomic(m.type)) break true;
+            } else false,
+            else => false,
         };
     }
 
@@ -344,6 +378,11 @@ pub const Pool = struct {
             .f32 => try w.writeAll("f32"),
             .f16 => try w.writeAll("f16"),
             .sampler => try w.writeAll("sampler"),
+            .atomic => |e| {
+                try w.writeAll("atomic<");
+                try p.format(w, e);
+                try w.writeByte('>');
+            },
             .vec => |v| {
                 try w.print("vec{d}<", .{v.n});
                 try p.format(w, v.elem);
@@ -630,4 +669,41 @@ test "which types hold an f16" {
     for (holds) |t| try std.testing.expect(p.holdsF16(t));
     const lacks = [_]TypeId{ .f32, try p.vec(2, .f32), try p.mat(2, 2, .f32), try p.array(.u32, 2), try p.addStruct(2, "T", &.{.{ .name = "a", .type = .f32 }}), .sampler };
     for (lacks) |t| try std.testing.expect(!p.holdsF16(t));
+}
+
+test "atomics: a type of their own, laid out as the integer, which only a pointer reaches" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var p = try Pool.init(gpa);
+    const a = try p.atomic(.u32);
+    try std.testing.expectEqual(a, try p.atomic(.u32));
+    try std.testing.expect(a != try p.atomic(.i32));
+    try std.testing.expectEqualStrings("atomic<u32>", try p.name(gpa, a));
+    try std.testing.expectEqual(@as(u32, 4), p.alignOf(a));
+    try std.testing.expectEqual(@as(u64, 4), p.sizeOf(a));
+    try std.testing.expect(p.hostShareable(a) and p.hostShareable(try p.array(a, 4)));
+    const holder = try p.addStruct(1, "S", &.{ .{ .name = "x", .type = .f32 }, .{ .name = "a", .type = try p.array(a, 2) } });
+    const plain = try p.addStruct(2, "T", &.{.{ .name = "x", .type = .f32 }});
+    try std.testing.expect(p.holdsAtomic(a) and p.holdsAtomic(try p.array(a, 2)) and p.holdsAtomic(holder));
+    try std.testing.expect(!p.holdsAtomic(.u32) and !p.holdsAtomic(plain) and !p.holdsAtomic(try p.vec(2, .u32)));
+}
+
+test "the compare-exchange result struct is made once per integer type, with Tint's name" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var p = try Pool.init(gpa);
+    const u = try p.compareExchangeResult(.u32);
+    const i = try p.compareExchangeResult(.i32);
+    try std.testing.expectEqual(u, try p.compareExchangeResult(.u32));
+    try std.testing.expect(u != i);
+    try std.testing.expectEqualStrings("__atomic_compare_exchange_result_u32", try p.name(gpa, u));
+    try std.testing.expectEqualStrings("__atomic_compare_exchange_result_i32", try p.name(gpa, i));
+    const members = p.structInfo(i).members;
+    try std.testing.expectEqual(@as(usize, 2), members.len);
+    try std.testing.expectEqualStrings("old_value", members[0].name);
+    try std.testing.expectEqual(TypeId.i32, members[0].type);
+    try std.testing.expectEqualStrings("exchanged", members[1].name);
+    try std.testing.expectEqual(TypeId.bool, members[1].type);
 }

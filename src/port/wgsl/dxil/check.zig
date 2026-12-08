@@ -240,6 +240,24 @@ const Checker = struct {
                 try operands.appendSlice(c.gpa, &.{ x.ptr, x.value });
                 try c.same("store", c.pointee(c.typeOf(x.ptr)) orelse return c.fail("bb{d}: a store to a non-pointer", .{b}), c.typeOf(x.value));
             },
+            .atomicrmw => |x| {
+                try operands.appendSlice(c.gpa, &.{ x.ptr, x.value });
+                const pointed = c.pointee(c.typeOf(x.ptr)) orelse return c.fail("bb{d}: an atomicrmw on a non-pointer", .{b});
+                try c.same("atomicrmw", pointed, c.typeOf(x.value));
+                try c.same("atomicrmw", pointed, t);
+                if (!c.m.isInt(pointed, 32)) return c.fail("bb{d}: an atomicrmw on something that is not i32", .{b});
+            },
+            .cmpxchg => |x| {
+                try operands.appendSlice(c.gpa, &.{ x.ptr, x.cmp, x.new });
+                const pointed = c.pointee(c.typeOf(x.ptr)) orelse return c.fail("bb{d}: a cmpxchg on a non-pointer", .{b});
+                try c.same("cmpxchg", pointed, c.typeOf(x.cmp));
+                try c.same("cmpxchg", pointed, c.typeOf(x.new));
+                if (!c.m.isInt(pointed, 32)) return c.fail("bb{d}: a cmpxchg on something that is not i32", .{b});
+                switch (c.ty(t)) {
+                    .@"struct" => |st| if (st.elems.len != 2 or st.elems[0] != pointed or !c.m.isInt(st.elems[1], 1)) return c.fail("bb{d}: a cmpxchg whose result is not {{ i32, i1 }}", .{b}),
+                    else => return c.fail("bb{d}: a cmpxchg whose result is not a struct", .{b}),
+                }
+            },
             .gep => |x| {
                 try operands.append(c.gpa, x.ptr);
                 try operands.appendSlice(c.gpa, x.indices);

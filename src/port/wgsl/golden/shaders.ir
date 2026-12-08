@@ -2583,6 +2583,362 @@ fn#0 "main"(i: u32) {
 entry compute "main" fn#0 workgroup_size(2, 1, 1)
   in param 0 builtin(local_invocation_index) : u32
   resources @0 @1
+=== shader acid_subgroup_quad ===
+fn#0 "vs"(i: u32) -> vec4<f32> {
+  local $0 "p" : array<vec2<f32>, 3>
+  %0 = param 0 : u32
+  %1 = const ((-1.0f, -1.0f), (3.0f, -1.0f), (-1.0f, 3.0f)) : array<vec2<f32>, 3>
+  %2 = local_ptr $0 "p" : ptr<function, array<vec2<f32>, 3>, read_write>
+  store %2 %1
+  %4 = local_ptr $0 "p" : ptr<function, array<vec2<f32>, 3>, read_write>
+  %5 = const 2u : u32
+  %6 = min %0 %5 : u32
+  %7 = access %4 %6 : ptr<function, vec2<f32>, read_write>
+  %8 = load %7 : vec2<f32>
+  %9 = const 0.0f : f32
+  %10 = const 1.0f : f32
+  %11 = compose %8 %9 %10 : vec4<f32>
+  return %11
+}
+fn#1 "fs"(p: vec4<f32>) -> vec4<f32> {
+  %0 = param 0 : vec4<f32>
+  %1 = access_const %0 [0] : f32
+  %2 = subgroup_quad_swap_x %1 : f32
+  %3 = access_const %0 [1] : f32
+  %4 = subgroup_quad_swap_y %3 : f32
+  %5 = access_const %0 [0] : f32
+  %6 = subgroup_quad_swap_diagonal %5 : f32
+  %7 = const 128.0f : f32
+  %8 = subgroup_max %7 : f32
+  %9 = compose %2 %4 %6 %8 : vec4<f32>
+  %10 = const 128.0f : f32
+  %11 = splat %10 : vec4<f32>
+  %12 = div %9 %11 : vec4<f32>
+  return %12
+}
+entry vertex "vs" fn#0
+  in param 0 builtin(vertex_index) : u32
+  out result builtin(position) : vec4<f32>
+entry fragment "fs" fn#1
+  in param 0 builtin(position) : vec4<f32>
+  out result location(0) perspective,center : vec4<f32>
+=== shader acid_subgroup_fallback ===
+fn#0 "vs"(i: u32) -> vec4<f32> {
+  local $0 "p" : array<vec2<f32>, 3>
+  %0 = param 0 : u32
+  %1 = const ((-1.0f, -1.0f), (3.0f, -1.0f), (-1.0f, 3.0f)) : array<vec2<f32>, 3>
+  %2 = local_ptr $0 "p" : ptr<function, array<vec2<f32>, 3>, read_write>
+  store %2 %1
+  %4 = local_ptr $0 "p" : ptr<function, array<vec2<f32>, 3>, read_write>
+  %5 = const 2u : u32
+  %6 = min %0 %5 : u32
+  %7 = access %4 %6 : ptr<function, vec2<f32>, read_write>
+  %8 = load %7 : vec2<f32>
+  %9 = const 0.0f : f32
+  %10 = const 1.0f : f32
+  %11 = compose %8 %9 %10 : vec4<f32>
+  return %11
+}
+fn#1 "fs"(p: vec4<f32>) -> vec4<f32> {
+  %0 = param 0 : vec4<f32>
+  %1 = swizzle %0 .xy : vec2<f32>
+  %2 = eq %1 %1 : vec2<bool>
+  %3 = const splat(0.0f x 2) : vec2<f32>
+  %4 = select %2 ? %1 : %3 : vec2<f32>
+  %5 = const splat(0.0f x 2) : vec2<f32>
+  %6 = const splat(4294967000.0f x 2) : vec2<f32>
+  %7 = clamp %4 %5 %6 : vec2<f32>
+  %8 = convert %7 : vec2<u32>
+  %9 = const splat(4294967300.0f x 2) : vec2<f32>
+  %10 = ge %4 %9 : vec2<bool>
+  %11 = const splat(4294967295u x 2) : vec2<u32>
+  %12 = select %10 ? %11 : %8 : vec2<u32>
+  %13 = access_const %12 [0] : u32
+  %14 = const 1u : u32
+  %15 = bit_xor %13 %14 : u32
+  %16 = convert %15 : f32
+  %17 = const 0.5f : f32
+  %18 = add %16 %17 : f32
+  %19 = access_const %12 [1] : u32
+  %20 = const 1u : u32
+  %21 = bit_xor %19 %20 : u32
+  %22 = convert %21 : f32
+  %23 = const 0.5f : f32
+  %24 = add %22 %23 : f32
+  %25 = access_const %12 [0] : u32
+  %26 = const 1u : u32
+  %27 = bit_xor %25 %26 : u32
+  %28 = convert %27 : f32
+  %29 = const 0.5f : f32
+  %30 = add %28 %29 : f32
+  %31 = const 128.0f : f32
+  %32 = compose %18 %24 %30 %31 : vec4<f32>
+  %33 = const 128.0f : f32
+  %34 = splat %33 : vec4<f32>
+  %35 = div %32 %34 : vec4<f32>
+  return %35
+}
+entry vertex "vs" fn#0
+  in param 0 builtin(vertex_index) : u32
+  out result builtin(position) : vec4<f32>
+entry fragment "fs" fn#1
+  in param 0 builtin(position) : vec4<f32>
+  out result location(0) perspective,center : vec4<f32>
+=== shader subgroup_compute ===
+struct Out size 56 align 4 { sid: u32 @0, ss: u32 @4, sum: u32 @8, inclusive: u32 @12, exclusive: u32 @16, largest: u32 @20, first: u32 @24, xor1: u32 @28, up1: u32 @32, down1: u32 @36, ballot: u32 @40, all: u32 @44, elect: u32 @48, quad_x: u32 @52, }
+global @0 "out" storage read_write group(0) binding(0) : array<Out, 64>
+fn#0 "main"(i: u32, sid: u32, ss: u32) {
+  local $0 "o" : Out
+  %0 = param 0 : u32
+  %1 = param 1 : u32
+  %2 = param 2 : u32
+  %3 = const (0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u) : Out
+  %4 = local_ptr $0 "o" : ptr<function, Out, read_write>
+  store %4 %3
+  %6 = local_ptr $0 "o" : ptr<function, Out, read_write>
+  %7 = access_const %6 [0] : ptr<function, u32, read_write>
+  store %7 %1
+  %9 = local_ptr $0 "o" : ptr<function, Out, read_write>
+  %10 = access_const %9 [1] : ptr<function, u32, read_write>
+  store %10 %2
+  %12 = local_ptr $0 "o" : ptr<function, Out, read_write>
+  %13 = access_const %12 [2] : ptr<function, u32, read_write>
+  %14 = const 1u : u32
+  %15 = add %0 %14 : u32
+  %16 = subgroup_add %15 : u32
+  store %13 %16
+  %18 = local_ptr $0 "o" : ptr<function, Out, read_write>
+  %19 = access_const %18 [3] : ptr<function, u32, read_write>
+  %20 = const 1u : u32
+  %21 = subgroup_inclusive_add %20 : u32
+  store %19 %21
+  %23 = local_ptr $0 "o" : ptr<function, Out, read_write>
+  %24 = access_const %23 [4] : ptr<function, u32, read_write>
+  %25 = const 1u : u32
+  %26 = add %0 %25 : u32
+  %27 = subgroup_exclusive_add %26 : u32
+  store %24 %27
+  %29 = local_ptr $0 "o" : ptr<function, Out, read_write>
+  %30 = access_const %29 [5] : ptr<function, u32, read_write>
+  %31 = subgroup_max %0 : u32
+  store %30 %31
+  %33 = local_ptr $0 "o" : ptr<function, Out, read_write>
+  %34 = access_const %33 [6] : ptr<function, u32, read_write>
+  %35 = subgroup_broadcast_first %0 : u32
+  store %34 %35
+  %37 = local_ptr $0 "o" : ptr<function, Out, read_write>
+  %38 = access_const %37 [7] : ptr<function, u32, read_write>
+  %39 = const 1u : u32
+  %40 = subgroup_shuffle_xor %0 %39 : u32
+  store %38 %40
+  %42 = local_ptr $0 "o" : ptr<function, Out, read_write>
+  %43 = access_const %42 [8] : ptr<function, u32, read_write>
+  %44 = const 1u : u32
+  %45 = subgroup_shuffle_up %0 %44 : u32
+  store %43 %45
+  %47 = local_ptr $0 "o" : ptr<function, Out, read_write>
+  %48 = access_const %47 [9] : ptr<function, u32, read_write>
+  %49 = const 1u : u32
+  %50 = subgroup_shuffle_down %0 %49 : u32
+  store %48 %50
+  %52 = local_ptr $0 "o" : ptr<function, Out, read_write>
+  %53 = access_const %52 [10] : ptr<function, u32, read_write>
+  %54 = const 2u : u32
+  %55 = rem %1 %54 : u32
+  %56 = const 0u : u32
+  %57 = eq %55 %56 : bool
+  %58 = subgroup_ballot %57 : vec4<u32>
+  %59 = access_const %58 [0] : u32
+  store %53 %59
+  %61 = local_ptr $0 "o" : ptr<function, Out, read_write>
+  %62 = access_const %61 [11] : ptr<function, u32, read_write>
+  %63 = const 0u : u32
+  %64 = const 1u : u32
+  %65 = lt %1 %2 : bool
+  %66 = subgroup_all %65 : bool
+  %67 = select %66 ? %64 : %63 : u32
+  store %62 %67
+  %69 = local_ptr $0 "o" : ptr<function, Out, read_write>
+  %70 = access_const %69 [12] : ptr<function, u32, read_write>
+  %71 = const 0u : u32
+  %72 = const 1u : u32
+  %73 = subgroup_elect : bool
+  %74 = select %73 ? %72 : %71 : u32
+  store %70 %74
+  %76 = local_ptr $0 "o" : ptr<function, Out, read_write>
+  %77 = access_const %76 [13] : ptr<function, u32, read_write>
+  %78 = subgroup_quad_swap_x %0 : u32
+  store %77 %78
+  %80 = global_ptr @0 "out" : ptr<storage, array<Out, 64>, read_write>
+  %81 = access %80 %0 : ptr<storage, Out, read_write>
+  %82 = local_ptr $0 "o" : ptr<function, Out, read_write>
+  %83 = load %82 : Out
+  store %81 %83
+  return
+}
+entry compute "main" fn#0 workgroup_size(64, 1, 1)
+  in param 0 builtin(local_invocation_index) : u32
+  in param 1 builtin(subgroup_invocation_id) : u32
+  in param 2 builtin(subgroup_size) : u32
+  resources @0
+=== shader atomics_storage ===
+struct R size 44 align 4 { add: atomic<u32> @0, sub: atomic<u32> @4, umax: atomic<u32> @8, umin: atomic<u32> @12, or_: atomic<u32> @16, xor: atomic<u32> @20, and_: atomic<u32> @24, smax: atomic<i32> @28, smin: atomic<i32> @32, xchg: atomic<u32> @36, stored: atomic<u32> @40, }
+global @0 "r" storage read_write group(0) binding(0) : R
+fn#0 "main"(i: u32, g: vec3<u32>) {
+  %0 = param 0 : u32
+  %1 = param 1 : vec3<u32>
+  %2 = access_const %1 [0] : u32
+  %3 = const 64u : u32
+  %4 = mul %2 %3 : u32
+  %5 = add %4 %0 : u32
+  %6 = global_ptr @0 "r" : ptr<storage, R, read_write>
+  %7 = access_const %6 [0] : ptr<storage, atomic<u32>, read_write>
+  %8 = const 1u : u32
+  %9 = atomic_add %7 %8 : u32
+  %10 = global_ptr @0 "r" : ptr<storage, R, read_write>
+  %11 = access_const %10 [1] : ptr<storage, atomic<u32>, read_write>
+  %12 = const 1u : u32
+  %13 = atomic_sub %11 %12 : u32
+  %14 = global_ptr @0 "r" : ptr<storage, R, read_write>
+  %15 = access_const %14 [2] : ptr<storage, atomic<u32>, read_write>
+  %16 = atomic_max %15 %5 : u32
+  %17 = global_ptr @0 "r" : ptr<storage, R, read_write>
+  %18 = access_const %17 [3] : ptr<storage, atomic<u32>, read_write>
+  %19 = const 5u : u32
+  %20 = add %5 %19 : u32
+  %21 = atomic_min %18 %20 : u32
+  %22 = global_ptr @0 "r" : ptr<storage, R, read_write>
+  %23 = access_const %22 [4] : ptr<storage, atomic<u32>, read_write>
+  %24 = const 1u : u32
+  %25 = const 32u : u32
+  %26 = rem %5 %25 : u32
+  %27 = const 31u : u32
+  %28 = bit_and %26 %27 : u32
+  %29 = shl %24 %28 : u32
+  %30 = atomic_bit_or %23 %29 : u32
+  %31 = global_ptr @0 "r" : ptr<storage, R, read_write>
+  %32 = access_const %31 [5] : ptr<storage, atomic<u32>, read_write>
+  %33 = atomic_bit_xor %32 %5 : u32
+  %34 = global_ptr @0 "r" : ptr<storage, R, read_write>
+  %35 = access_const %34 [6] : ptr<storage, atomic<u32>, read_write>
+  %36 = const 1u : u32
+  %37 = const 32u : u32
+  %38 = rem %5 %37 : u32
+  %39 = const 31u : u32
+  %40 = bit_and %38 %39 : u32
+  %41 = shl %36 %40 : u32
+  %42 = complement %41 : u32
+  %43 = atomic_bit_and %35 %42 : u32
+  %44 = global_ptr @0 "r" : ptr<storage, R, read_write>
+  %45 = access_const %44 [7] : ptr<storage, atomic<i32>, read_write>
+  %46 = convert %5 : i32
+  %47 = const 64i : i32
+  %48 = sub %46 %47 : i32
+  %49 = atomic_max %45 %48 : i32
+  %50 = global_ptr @0 "r" : ptr<storage, R, read_write>
+  %51 = access_const %50 [8] : ptr<storage, atomic<i32>, read_write>
+  %52 = convert %5 : i32
+  %53 = const 64i : i32
+  %54 = sub %52 %53 : i32
+  %55 = atomic_min %51 %54 : i32
+  %56 = global_ptr @0 "r" : ptr<storage, R, read_write>
+  %57 = access_const %56 [9] : ptr<storage, atomic<u32>, read_write>
+  %58 = atomic_exchange %57 %5 : u32
+  %59 = const 2u : u32
+  %60 = eq %0 %59 : bool
+  if %60 {
+    %62 = global_ptr @0 "r" : ptr<storage, R, read_write>
+    %63 = access_const %62 [10] : ptr<storage, atomic<u32>, read_write>
+    %64 = const 7u : u32
+    atomic_store %63 %64
+  } else {
+  }
+  return
+}
+entry compute "main" fn#0 workgroup_size(64, 1, 1)
+  in param 0 builtin(local_invocation_index) : u32
+  in param 1 builtin(workgroup_id) : vec3<u32>
+  resources @0
+=== shader atomics_compare_exchange ===
+struct R size 8 align 4 { slot: atomic<u32> @0, winners: atomic<u32> @4, }
+struct __atomic_compare_exchange_result_u32 size 0 align 0 { old_value: u32 @0, exchanged: bool @0, }
+global @0 "r" storage read_write group(0) binding(0) : R
+fn#0 "main"(i: u32, g: vec3<u32>) {
+  %0 = param 0 : u32
+  %1 = param 1 : vec3<u32>
+  %2 = global_ptr @0 "r" : ptr<storage, R, read_write>
+  %3 = access_const %2 [0] : ptr<storage, atomic<u32>, read_write>
+  %4 = const 0u : u32
+  %5 = access_const %1 [0] : u32
+  %6 = const 64u : u32
+  %7 = mul %5 %6 : u32
+  %8 = add %7 %0 : u32
+  %9 = const 1u : u32
+  %10 = add %8 %9 : u32
+  %11 = atomic_compare_exchange %3 %4 %10 : u32
+  %12 = eq %11 %4 : bool
+  %13 = compose %11 %12 : __atomic_compare_exchange_result_u32
+  %14 = access_const %13 [1] : bool
+  if %14 {
+    %16 = global_ptr @0 "r" : ptr<storage, R, read_write>
+    %17 = access_const %16 [1] : ptr<storage, atomic<u32>, read_write>
+    %18 = const 1u : u32
+    %19 = atomic_add %17 %18 : u32
+  } else {
+  }
+  return
+}
+entry compute "main" fn#0 workgroup_size(64, 1, 1)
+  in param 0 builtin(local_invocation_index) : u32
+  in param 1 builtin(workgroup_id) : vec3<u32>
+  resources @0
+=== shader atomics_workgroup ===
+global @0 "total" storage read_write group(0) binding(0) : atomic<u32>
+global @1 "w" workgroup read_write : atomic<u32>
+fn#0 "main"(i: u32) {
+  %0 = param 0 : u32
+  %1 = global_ptr @1 "w" : ptr<workgroup, atomic<u32>, read_write>
+  %2 = const 2u : u32
+  %3 = atomic_add %1 %2 : u32
+  workgroup_barrier
+  %5 = const 0u : u32
+  %6 = eq %0 %5 : bool
+  if %6 {
+    %8 = global_ptr @0 "total" : ptr<storage, atomic<u32>, read_write>
+    %9 = global_ptr @1 "w" : ptr<workgroup, atomic<u32>, read_write>
+    %10 = atomic_load %9 : u32
+    %11 = atomic_add %8 %10 : u32
+  } else {
+  }
+  return
+}
+entry compute "main" fn#0 workgroup_size(64, 1, 1)
+  in param 0 builtin(local_invocation_index) : u32
+  resources @0
+=== shader atomics_uniform_load ===
+global @0 "total" storage read_write group(0) binding(0) : atomic<u32>
+global @1 "w" workgroup read_write : atomic<u32>
+fn#0 "main"(i: u32) {
+  %0 = param 0 : u32
+  %1 = global_ptr @1 "w" : ptr<workgroup, atomic<u32>, read_write>
+  %2 = const 3u : u32
+  %3 = atomic_add %1 %2 : u32
+  %4 = global_ptr @1 "w" : ptr<workgroup, atomic<u32>, read_write>
+  workgroup_barrier
+  %6 = atomic_load %4 : u32
+  workgroup_barrier
+  %8 = const 1u : u32
+  %9 = eq %0 %8 : bool
+  if %9 {
+    %11 = global_ptr @0 "total" : ptr<storage, atomic<u32>, read_write>
+    %12 = atomic_add %11 %6 : u32
+  } else {
+  }
+  return
+}
+entry compute "main" fn#0 workgroup_size(64, 1, 1)
+  in param 0 builtin(local_invocation_index) : u32
+  resources @0
 === shader immediates_compute ===
 struct P size 16 align 16 { v: vec3<u32> @0, n: u32 @12, }
 global @0 "p" immediate read : P

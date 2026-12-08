@@ -211,6 +211,8 @@ fn interStageBuiltins(inputs: []const ir.Io) u32 {
             .front_facing => InterStageBuiltin.front_facing.bit(),
             .sample_index => InterStageBuiltin.sample_index.bit(),
             .sample_mask => InterStageBuiltin.sample_mask.bit(),
+            .subgroup_invocation_id => InterStageBuiltin.subgroup_invocation_id.bit(),
+            .subgroup_size => InterStageBuiltin.subgroup_size.bit(),
             else => 0,
         },
         .location => {},
@@ -418,7 +420,7 @@ pub fn reflect(arena: std.mem.Allocator, module: *const ir.Module) std.mem.Alloc
             .inputs = try ioList(arena, &module.types, ep.inputs),
             .outputs = try ioList(arena, &module.types, ep.outputs),
             .pairs = try pairsOf(arena, module, sampled[ep.function].pairs.items),
-            .inter_stage_builtins = interStageBuiltins(ep.inputs),
+            .inter_stage_builtins = if (ep.stage == .fragment) interStageBuiltins(ep.inputs) else 0,
             .clip_distances = clipDistances(&module.types, ep.outputs),
             .dual_source_blending = for (ep.outputs) |io| {
                 if (io.kind == .location and io.kind.location.blend_src != null) break true;

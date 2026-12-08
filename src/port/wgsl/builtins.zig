@@ -272,6 +272,42 @@ pub const Fn = enum {
     textureBarrier,
     workgroupBarrier,
     workgroupUniformLoad,
+    atomicLoad,
+    atomicStore,
+    atomicAdd,
+    atomicSub,
+    atomicMax,
+    atomicMin,
+    atomicAnd,
+    atomicOr,
+    atomicXor,
+    atomicExchange,
+    atomicCompareExchangeWeak,
+    subgroupAdd,
+    subgroupAll,
+    subgroupAnd,
+    subgroupAny,
+    subgroupBallot,
+    subgroupBroadcast,
+    subgroupBroadcastFirst,
+    subgroupElect,
+    subgroupExclusiveAdd,
+    subgroupExclusiveMul,
+    subgroupInclusiveAdd,
+    subgroupInclusiveMul,
+    subgroupMax,
+    subgroupMin,
+    subgroupMul,
+    subgroupOr,
+    subgroupShuffle,
+    subgroupShuffleDown,
+    subgroupShuffleUp,
+    subgroupShuffleXor,
+    subgroupXor,
+    quadBroadcast,
+    quadSwapDiagonal,
+    quadSwapX,
+    quadSwapY,
 
     /// The function called `name`, if it is one of the supported ones.
     pub fn byName(name: []const u8) ?Fn {
@@ -285,7 +321,21 @@ pub const Fn = enum {
 
     /// Whether the call's value must be used (`@must_use`): every function with a result.
     pub fn mustUse(f: Fn) bool {
-        return f != .textureStore and !f.isBarrier();
+        return f != .textureStore and !f.isBarrier() and f != .atomicStore and !f.isAtomicRmw();
+    }
+
+    /// Whether the function is an atomic one that gives the old value and may be called as a statement (`atomicAdd` and the like,
+    /// `atomicExchange`, `atomicCompareExchangeWeak`).
+    pub fn isAtomicRmw(f: Fn) bool {
+        return switch (f) {
+            .atomicAdd, .atomicSub, .atomicMax, .atomicMin, .atomicAnd, .atomicOr, .atomicXor, .atomicExchange, .atomicCompareExchangeWeak => true,
+            else => false,
+        };
+    }
+
+    /// Whether the function is one of the atomic functions.
+    pub fn isAtomic(f: Fn) bool {
+        return f == .atomicLoad or f == .atomicStore or f.isAtomicRmw();
     }
 
     /// Whether the function is one of the barriers `workgroupBarrier`, `storageBarrier` and `textureBarrier`.
@@ -299,11 +349,22 @@ pub const Fn = enum {
         return f.isBarrier() or f == .workgroupUniformLoad;
     }
 
+    /// Whether the function is a subgroup or quad function (`enable subgroups;`), which only a compute or fragment shader may call,
+    /// in subgroup-uniform control flow.
+    pub fn isSubgroup(f: Fn) bool {
+        return @backingInt(f) >= @backingInt(Fn.subgroupAdd);
+    }
+
     /// Whether a call with constant arguments is itself a constant (the functions marked `@const`).
     pub fn isConst(f: Fn) bool {
         return switch (f) {
+            .subgroupAdd, .subgroupAll, .subgroupAnd, .subgroupAny, .subgroupBallot, .subgroupBroadcast, .subgroupBroadcastFirst, .subgroupElect => false,
+            .subgroupExclusiveAdd, .subgroupExclusiveMul, .subgroupInclusiveAdd, .subgroupInclusiveMul, .subgroupMax, .subgroupMin, .subgroupMul => false,
+            .subgroupOr, .subgroupShuffle, .subgroupShuffleDown, .subgroupShuffleUp, .subgroupShuffleXor, .subgroupXor => false,
+            .quadBroadcast, .quadSwapDiagonal, .quadSwapX, .quadSwapY => false,
             .fwidth, .arrayLength, .textureSample, .textureSampleLevel, .textureLoad, .textureStore, .textureDimensions => false,
             .storageBarrier, .textureBarrier, .workgroupBarrier, .workgroupUniformLoad => false,
+            .atomicLoad, .atomicStore, .atomicAdd, .atomicSub, .atomicMax, .atomicMin, .atomicAnd, .atomicOr, .atomicXor, .atomicExchange, .atomicCompareExchangeWeak => false,
             else => true,
         };
     }
@@ -339,6 +400,10 @@ pub const Call = struct {
 const Domain = enum {
     /// `abstract-int`, `abstract-float`, `i32`, `u32`, `f32`, `f16`.
     numeric,
+    /// `i32`, `u32`, `f32`, `f16`: an abstract argument becomes the concrete type it defaults to.
+    concrete_numeric,
+    /// `i32`, `u32`.
+    concrete_integer,
     /// `abstract-float`, `f32`, `f16`.
     float,
     /// `f32` (the derivatives).
@@ -349,6 +414,8 @@ const Domain = enum {
     fn allows(d: Domain, t: TypeId) bool {
         return switch (d) {
             .numeric => t != .bool,
+            .concrete_numeric => t == .i32 or t == .u32 or t == .f32 or t == .f16,
+            .concrete_integer => t == .i32 or t == .u32,
             .float => t == .abstract_float or t == .f32 or t == .f16,
             .f32_only => t == .f32,
             .any => true,
@@ -468,7 +535,42 @@ pub fn resolveCall(pool: *Pool, f: Fn, args: []const TypeId) Allocator.Error!?Ca
         .arrayLength => return resolveArrayLength(pool, args),
         .storageBarrier, .textureBarrier, .workgroupBarrier => return if (args.len == 0) .{ .result = null, .len = 0 } else null,
         .workgroupUniformLoad => return resolveWorkgroupUniformLoad(pool, args),
-        else => return resolveTexture(pool, f, args),
+        .atomicLoad, .atomicStore, .atomicAdd, .atomicSub, .atomicMax, .atomicMin, .atomicAnd, .atomicOr, .atomicXor, .atomicExchange, .atomicCompareExchangeWeak => return resolveAtomic(pool, f, args),
+        else => if (f.isSubgroup()) return resolveSubgroup(pool, f, args) else return resolveTexture(pool, f, args),
+    }
+}
+
+/// The lane index of a shuffle or broadcast: an `i32` or `u32` (an abstract integer becomes `i32`).
+fn laneIndex(t: TypeId) ?TypeId {
+    return integerIndex(t);
+}
+
+/// The subgroup and quad functions: `T` is a concrete numeric scalar or vector (an integer one for the bitwise reductions), the
+/// lane index of a shuffle or broadcast an `i32` or `u32`.
+fn resolveSubgroup(pool: *Pool, f: Fn, args: []const TypeId) Allocator.Error!?Call {
+    switch (f) {
+        .subgroupElect => return if (args.len == 0) .{ .result = .bool, .len = 0 } else null,
+        .subgroupAll, .subgroupAny => return if (args.len == 1 and args[0] == .bool) uniform(1, .bool, .bool) else null,
+        .subgroupBallot => return if (args.len == 1 and args[0] == .bool) uniform(1, .bool, try pool.vec(4, .u32)) else null,
+        .subgroupBroadcast, .subgroupShuffle, .subgroupShuffleDown, .subgroupShuffleUp, .subgroupShuffleXor, .quadBroadcast => {
+            if (args.len != 2) return null;
+            const u = unify(pool, args[0..1], .concrete_numeric, .any) orelse return null;
+            const t = try shaped(pool, u);
+            var call: Call = .{ .result = t, .len = 2 };
+            call.params[0] = t;
+            call.params[1] = laneIndex(args[1]) orelse return null;
+            return call;
+        },
+        else => {
+            if (args.len != 1) return null;
+            const domain: Domain = switch (f) {
+                .subgroupAnd, .subgroupOr, .subgroupXor => .concrete_integer,
+                else => .concrete_numeric,
+            };
+            const u = unify(pool, args, domain, .any) orelse return null;
+            const t = try shaped(pool, u);
+            return uniform(1, t, t);
+        },
     }
 }
 
@@ -519,8 +621,8 @@ fn resolveArrayLength(pool: *const Pool, args: []const TypeId) ?Call {
     return uniform(1, args[0], .u32);
 }
 
-/// `workgroupUniformLoad(p: ptr<workgroup, T>) -> T`, `T` concrete and constructible. A `workgroup` variable's type is always
-/// concrete and never runtime-sized, and atomics are outside the front end's inventory, so every pointer into `workgroup` matches.
+/// `workgroupUniformLoad(p: ptr<workgroup, T>) -> T`, `T` concrete and constructible, or `ptr<workgroup, atomic<T>>` giving `T`. A
+/// `workgroup` variable's type is always concrete and never runtime-sized, so every other pointer into `workgroup` matches.
 fn resolveWorkgroupUniformLoad(pool: *const Pool, args: []const TypeId) ?Call {
     if (args.len != 1) return null;
     const p = switch (pool.get(args[0])) {
@@ -528,7 +630,42 @@ fn resolveWorkgroupUniformLoad(pool: *const Pool, args: []const TypeId) ?Call {
         else => return null,
     };
     if (p.space != .workgroup) return null;
+    if (pool.holdsAtomic(p.store)) return switch (pool.get(p.store)) {
+        .atomic => |elem| uniform(1, args[0], elem),
+        else => null,
+    };
     return uniform(1, args[0], p.store);
+}
+
+/// The atomic functions: the first argument is a pointer to an `atomic<T>` in `workgroup` or `storage` memory, and `T` is `i32` or
+/// `u32`; the others convert to `T`. `atomicStore` has no result, `atomicCompareExchangeWeak` the struct of the old value and
+/// whether the exchange happened, the rest `T`.
+fn resolveAtomic(pool: *Pool, f: Fn, args: []const TypeId) Allocator.Error!?Call {
+    const wants: usize = switch (f) {
+        .atomicLoad => 1,
+        .atomicCompareExchangeWeak => 3,
+        else => 2,
+    };
+    if (args.len != wants) return null;
+    const p = switch (pool.get(args[0])) {
+        .ptr => |p| p,
+        else => return null,
+    };
+    if ((p.space != .workgroup and p.space != .storage) or p.access != .read_write) return null;
+    const elem = switch (pool.get(p.store)) {
+        .atomic => |e| e,
+        else => return null,
+    };
+    for (args[1..]) |a| if (pool.conversionRank(a, elem) == null) return null;
+    var call: Call = .{ .result = elem, .len = @intCast(wants) };
+    call.params[0] = args[0];
+    for (call.params[1..wants]) |*param| param.* = elem;
+    switch (f) {
+        .atomicStore => call.result = null,
+        .atomicCompareExchangeWeak => call.result = try pool.compareExchangeResult(elem),
+        else => {},
+    }
+    return call;
 }
 
 /// The type a texel coordinate, array index or mip level of type `t` converts to: `i32` or `u32` (an abstract integer

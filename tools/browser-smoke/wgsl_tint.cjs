@@ -12,7 +12,7 @@ const fs = require('node:fs');
 const http = require('node:http');
 
 // The features of the WGSL extensions, which the device asks for where the adapter has them so that Tint judges `enable`.
-const extensionFeatures = ['shader-f16', 'clip-distances', 'dual-source-blending'];
+const extensionFeatures = ['shader-f16', 'clip-distances', 'dual-source-blending', 'subgroups'];
 
 const skip = (why) => { console.error('wgsl-tint: SKIPPED, ' + why); process.exit(0); };
 

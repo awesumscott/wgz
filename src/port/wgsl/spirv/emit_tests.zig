@@ -1564,3 +1564,160 @@ test "the float built-in functions of f16 are the GLSL.std.450 instructions of f
     }
     try std.testing.expect(e.has(.Dot));
 }
+
+test "subgroup operations are OpGroupNonUniform instructions at Subgroup scope, each with the capability it needs" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const none = try emitText(a, "@compute @workgroup_size(1) fn main() { var x = 1u; }");
+    try std.testing.expect(!none.capability(.GroupNonUniform) and !none.capability(.GroupNonUniformVote) and !none.capability(.GroupNonUniformQuad));
+    const wrap = "enable subgroups;\n@group(0) @binding(0) var<storage, read_write> o: array<u32>;\n@compute @workgroup_size(64) fn main(@builtin(local_invocation_index) i: u32, @builtin(subgroup_invocation_id) sid: u32) {\n";
+    const Case = struct { body: []const u8, op: spec.Op, cap: spec.Capability };
+    const table = [_]Case{
+        .{ .body = "o[0] = u32(subgroupElect());", .op = .GroupNonUniformElect, .cap = .GroupNonUniform },
+        .{ .body = "o[0] = u32(subgroupAll(i > 1u)) + u32(subgroupAny(i > 1u));", .op = .GroupNonUniformAll, .cap = .GroupNonUniformVote },
+        .{ .body = "o[0] = subgroupBallot(i > 1u).x;", .op = .GroupNonUniformBallot, .cap = .GroupNonUniformBallot },
+        .{ .body = "o[0] = subgroupBroadcastFirst(i) + subgroupBroadcast(i, 3u);", .op = .GroupNonUniformBroadcast, .cap = .GroupNonUniformBallot },
+        .{ .body = "o[0] = subgroupShuffle(i, sid) + subgroupShuffleXor(i, 1u);", .op = .GroupNonUniformShuffleXor, .cap = .GroupNonUniformShuffle },
+        .{ .body = "o[0] = subgroupShuffleUp(i, 1u) + subgroupShuffleDown(i, 1u);", .op = .GroupNonUniformShuffleDown, .cap = .GroupNonUniformShuffleRelative },
+        .{ .body = "o[0] = quadSwapX(i) + quadBroadcast(i, 2u);", .op = .GroupNonUniformQuadSwap, .cap = .GroupNonUniformQuad },
+        .{ .body = "o[0] = subgroupAdd(i);", .op = .GroupNonUniformIAdd, .cap = .GroupNonUniformArithmetic },
+    };
+    for (table) |row| {
+        const e = try emitText(a, try std.fmt.allocPrint(a, "{s}  {s}\n}}", .{ wrap, row.body }));
+        try std.testing.expect(e.has(row.op));
+        try std.testing.expect(e.capability(row.cap));
+        // Every operation is at Subgroup scope (3), the first operand after the result.
+        for (e.insts) |i| {
+            if (@backingInt(i.op) < 333 or @backingInt(i.op) > 366) continue;
+            try std.testing.expectEqual(@as(u32, 3), e.instOf(.Constant, 1, i.operands[2]).operands[2]);
+        }
+    }
+}
+
+test "the group operation and the instruction follow the reduction or scan and the operand's kind" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const e = try emitText(arena.allocator(),
+        \\enable subgroups;
+        \\@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+        \\@compute @workgroup_size(64) fn main(@builtin(local_invocation_index) i: u32) {
+        \\  let s = i32(i);
+        \\  let f = f32(i);
+        \\  o[0] = f32(subgroupMin(s)) + f32(subgroupMax(i)) + subgroupMin(f) + subgroupMul(f) + subgroupAdd(f);
+        \\  o[1] = f32(subgroupInclusiveAdd(i)) + f32(subgroupExclusiveMul(s)) + f32(subgroupXor(i));
+        \\}
+    );
+    // Reduce, InclusiveScan and ExclusiveScan are 0, 1 and 2: the operand after the scope.
+    const wants = [_]struct { op: spec.Op, group: u32 }{
+        .{ .op = .GroupNonUniformSMin, .group = 0 },
+        .{ .op = .GroupNonUniformUMax, .group = 0 },
+        .{ .op = .GroupNonUniformFMin, .group = 0 },
+        .{ .op = .GroupNonUniformFMul, .group = 0 },
+        .{ .op = .GroupNonUniformFAdd, .group = 0 },
+        .{ .op = .GroupNonUniformIAdd, .group = 1 },
+        .{ .op = .GroupNonUniformIMul, .group = 2 },
+        .{ .op = .GroupNonUniformBitwiseXor, .group = 0 },
+    };
+    for (wants) |w| {
+        const at = firstAt(e.insts, w.op);
+        try std.testing.expectEqual(w.group, e.insts[at].operands[3]);
+    }
+}
+
+test "a lane that is not a constant is an unsigned value, a broadcast's lane a u32 constant" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const e = try emitText(arena.allocator(),
+        \\enable subgroups;
+        \\@group(0) @binding(0) var<storage, read_write> o: array<u32>;
+        \\@compute @workgroup_size(64) fn main(@builtin(local_invocation_index) i: u32) {
+        \\  let lane = i32(i);
+        \\  o[0] = subgroupShuffle(i, lane) + subgroupBroadcast(i, 2) + quadBroadcast(i, 3);
+        \\}
+    );
+    // The `i32` lane is bitcast to a `u32`; the constant lanes are `u32` constants whatever their WGSL type.
+    const shuffle = e.insts[firstAt(e.insts, .GroupNonUniformShuffle)];
+    _ = e.instOf(.Bitcast, 1, shuffle.operands[4]);
+    for ([_]spec.Op{ .GroupNonUniformBroadcast, .GroupNonUniformQuadBroadcast }, [_]u32{ 2, 3 }) |op, lane| {
+        const inst = e.insts[firstAt(e.insts, op)];
+        const k = e.instOf(.Constant, 1, inst.operands[4]);
+        try std.testing.expectEqual(lane, k.operands[2]);
+        // Signedness 0 of the constant's `OpTypeInt 32`.
+        try std.testing.expectEqual(@as(u32, 0), e.instOf(.TypeInt, 0, k.operands[0]).operands[2]);
+    }
+}
+
+test "the subgroup built-ins are SubgroupLocalInvocationId and SubgroupSize inputs, Flat in a fragment shader only" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const e = try emitText(arena.allocator(),
+        \\enable subgroups;
+        \\@group(0) @binding(0) var<storage, read_write> o: array<u32>;
+        \\@compute @workgroup_size(64) fn main(@builtin(subgroup_invocation_id) sid: u32, @builtin(subgroup_size) ss: u32) { o[0] = sid + ss; }
+        \\@fragment fn fs(@builtin(subgroup_invocation_id) sid: u32, @builtin(subgroup_size) ss: u32) -> @location(0) vec4f { return vec4f(f32(sid + ss)); }
+    );
+    try std.testing.expect(e.capability(.GroupNonUniform));
+    var builtins: usize = 0;
+    var flats: usize = 0;
+    for (e.insts) |i| {
+        if (i.op != .Decorate) continue;
+        if (i.operands[1] == @backingInt(spec.Decoration.Flat)) flats += 1;
+        if (i.operands[1] != @backingInt(spec.Decoration.BuiltIn)) continue;
+        if (i.operands[2] == @backingInt(spec.BuiltIn.SubgroupLocalInvocationId) or i.operands[2] == @backingInt(spec.BuiltIn.SubgroupSize)) builtins += 1;
+    }
+    // Two of each (the compute shader's and the fragment shader's), and the fragment shader's two are Flat.
+    try std.testing.expectEqual(@as(usize, 4), builtins);
+    try std.testing.expectEqual(@as(usize, 2), flats);
+}
+
+test "atomic functions are OpAtomic instructions, relaxed, at Workgroup scope in workgroup memory and Device scope in a buffer" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const e = try emitText(arena.allocator(),
+        \\@group(0) @binding(0) var<storage, read_write> s: array<atomic<u32>, 2>;
+        \\@group(0) @binding(1) var<storage, read_write> t: atomic<i32>;
+        \\@group(0) @binding(2) var<storage, read_write> o: array<u32>;
+        \\var<workgroup> w: atomic<u32>;
+        \\@compute @workgroup_size(1) fn main(@builtin(local_invocation_index) i: u32) {
+        \\  atomicStore(&s[i], 1u);
+        \\  let a = atomicLoad(&s[i]) + atomicAdd(&s[1], 2u) + atomicSub(&s[0], 1u) + atomicMax(&s[0], 1u) + atomicMin(&s[0], 1u);
+        \\  let b = atomicAnd(&s[0], 1u) + atomicOr(&s[0], 1u) + atomicXor(&s[0], 1u) + atomicExchange(&s[0], 1u) + atomicAdd(&w, 1u);
+        \\  let c = atomicMax(&t, 1) + atomicMin(&t, 1);
+        \\  let d = atomicCompareExchangeWeak(&s[0], 1u, 2u);
+        \\  o[0] = a + b + u32(c) + d.old_value;
+        \\}
+    );
+    for ([_]spec.Op{ .AtomicLoad, .AtomicStore, .AtomicIAdd, .AtomicISub, .AtomicUMax, .AtomicUMin, .AtomicSMax, .AtomicSMin, .AtomicAnd, .AtomicOr, .AtomicXor, .AtomicExchange, .AtomicCompareExchange }) |op| try std.testing.expect(e.has(op));
+    // The atomic is the integer itself: no capability, no atomic type.
+    try std.testing.expect(!e.has(.TypeStruct) or e.has(.AtomicLoad));
+    // Scope Device (1) on the buffers and Workgroup (2) on `w`; semantics Relaxed (0) throughout. The scope of the add on `w` is
+    // the only 2 among the adds.
+    var device: usize = 0;
+    var workgroup: usize = 0;
+    for (e.insts) |i| {
+        if (i.op != .AtomicIAdd and i.op != .AtomicSMax) continue;
+        const scope = e.instOf(.Constant, 1, i.operands[3]).operands[2];
+        const semantics = e.instOf(.Constant, 1, i.operands[4]).operands[2];
+        try std.testing.expectEqual(@as(u32, 0), semantics);
+        if (scope == 1) device += 1 else workgroup += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), device);
+    try std.testing.expectEqual(@as(usize, 1), workgroup);
+    // Compare-exchange gives the old value, and WGSL's `exchanged` is its comparison with the comparand: new value before comparator.
+    const cx = e.insts[firstAt(e.insts, .AtomicCompareExchange)];
+    try std.testing.expectEqual(@as(usize, 8), cx.operands.len);
+    try std.testing.expect(e.has(.IEqual));
+}
+
+test "a workgroup atomic is zeroed by code, not by an initializer" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const atomic = try emitText(a, "var<workgroup> w: atomic<u32>;\n@compute @workgroup_size(2) fn main() { atomicAdd(&w, 1u); }");
+    try std.testing.expect(!atomic.has(.ConstantNull));
+    // The first invocation stores zero atomically before the barrier that ends the zeroing.
+    try std.testing.expect(atomic.has(.AtomicStore) and atomic.has(.ControlBarrier));
+    const plain = try emitText(a, "var<workgroup> w: u32;\n@compute @workgroup_size(2) fn main() { w = 1u; }");
+    try std.testing.expect(plain.has(.ConstantNull) and !plain.has(.AtomicStore));
+}

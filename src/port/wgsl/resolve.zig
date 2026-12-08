@@ -91,31 +91,31 @@ pub const Resolution = struct {
 };
 
 const supported_builtin_functions = [_][]const u8{
-    "abs",                  "atan2",        "clamp",             "cos",                "cosh",           "cross",          "dot",
-    "exp",                  "floor",        "fract",             "fwidth",             "inverseSqrt",    "length",         "log",
-    "max",                  "min",          "mix",               "normalize",          "pow",            "reflect",        "round",
-    "select",               "sin",          "smoothstep",        "sqrt",               "step",           "arrayLength",    "textureSample",
-    "textureLoad",          "textureStore", "textureDimensions", "textureSampleLevel", "storageBarrier", "textureBarrier", "workgroupBarrier",
-    "workgroupUniformLoad",
+    "abs",                    "atan2",                     "clamp",                "cos",                  "cosh",                 "cross",                "dot",
+    "exp",                    "floor",                     "fract",                "fwidth",               "inverseSqrt",          "length",               "log",
+    "max",                    "min",                       "mix",                  "normalize",            "pow",                  "reflect",              "round",
+    "select",                 "sin",                       "smoothstep",           "sqrt",                 "step",                 "arrayLength",          "textureSample",
+    "textureLoad",            "textureStore",              "textureDimensions",    "textureSampleLevel",   "storageBarrier",       "textureBarrier",       "workgroupBarrier",
+    "workgroupUniformLoad",   "subgroupAdd",               "subgroupAll",          "subgroupAnd",          "subgroupAny",          "subgroupBallot",       "subgroupBroadcast",
+    "subgroupBroadcastFirst", "subgroupElect",             "subgroupExclusiveAdd", "subgroupExclusiveMul", "subgroupInclusiveAdd", "subgroupInclusiveMul", "subgroupMax",
+    "subgroupMin",            "subgroupMul",               "subgroupOr",           "subgroupShuffle",      "subgroupShuffleDown",  "subgroupShuffleUp",    "subgroupShuffleXor",
+    "subgroupXor",            "quadBroadcast",             "quadSwapDiagonal",     "quadSwapX",            "quadSwapY",            "atomicLoad",           "atomicStore",
+    "atomicAdd",              "atomicSub",                 "atomicMax",            "atomicMin",            "atomicAnd",            "atomicOr",             "atomicXor",
+    "atomicExchange",         "atomicCompareExchangeWeak",
 };
 
 const unsupported_builtin_functions = [_][]const u8{
-    "acos",                      "acosh",                     "all",                  "any",                          "asin",                 "asinh",                "atan",
-    "atanh",                     "bitcast",                   "ceil",                 "countLeadingZeros",            "countOneBits",         "countTrailingZeros",   "degrees",
-    "determinant",               "distance",                  "dot4I8Packed",         "dot4U8Packed",                 "dpdx",                 "dpdxCoarse",           "dpdxFine",
-    "dpdy",                      "dpdyCoarse",                "dpdyFine",             "exp2",                         "extractBits",          "faceForward",          "firstLeadingBit",
-    "firstTrailingBit",          "fma",                       "frexp",                "fwidthCoarse",                 "fwidthFine",           "insertBits",           "ldexp",
-    "log2",                      "modf",                      "pack2x16float",        "pack2x16snorm",                "pack2x16unorm",        "pack4x8snorm",         "pack4x8unorm",
-    "pack4xI8",                  "pack4xI8Clamp",             "pack4xU8",             "pack4xU8Clamp",                "quantizeToF16",        "radians",              "refract",
-    "reverseBits",               "saturate",                  "sign",                 "sinh",                         "tan",                  "tanh",                 "transpose",
-    "trunc",                     "unpack2x16float",           "unpack2x16snorm",      "unpack2x16unorm",              "unpack4x8snorm",       "unpack4x8unorm",       "unpack4xI8",
-    "unpack4xU8",                "textureGather",             "textureGatherCompare", "textureNumLayers",             "textureNumLevels",     "textureNumSamples",    "textureSampleBias",
-    "textureSampleCompare",      "textureSampleCompareLevel", "textureSampleGrad",    "textureSampleBaseClampToEdge", "atomicLoad",           "atomicStore",          "atomicAdd",
-    "atomicSub",                 "atomicMax",                 "atomicMin",            "atomicAnd",                    "atomicOr",             "atomicXor",            "atomicExchange",
-    "atomicCompareExchangeWeak", "subgroupAdd",               "subgroupAll",          "subgroupAnd",                  "subgroupAny",          "subgroupBallot",       "subgroupBroadcast",
-    "subgroupBroadcastFirst",    "subgroupElect",             "subgroupExclusiveAdd", "subgroupExclusiveMul",         "subgroupInclusiveAdd", "subgroupInclusiveMul", "subgroupMax",
-    "subgroupMin",               "subgroupMul",               "subgroupOr",           "subgroupShuffle",              "subgroupShuffleDown",  "subgroupShuffleUp",    "subgroupShuffleXor",
-    "subgroupXor",               "quadBroadcast",             "quadSwapDiagonal",     "quadSwapX",                    "quadSwapY",
+    "acos",                 "acosh",                     "all",                  "any",                          "asin",             "asinh",              "atan",
+    "atanh",                "bitcast",                   "ceil",                 "countLeadingZeros",            "countOneBits",     "countTrailingZeros", "degrees",
+    "determinant",          "distance",                  "dot4I8Packed",         "dot4U8Packed",                 "dpdx",             "dpdxCoarse",         "dpdxFine",
+    "dpdy",                 "dpdyCoarse",                "dpdyFine",             "exp2",                         "extractBits",      "faceForward",        "firstLeadingBit",
+    "firstTrailingBit",     "fma",                       "frexp",                "fwidthCoarse",                 "fwidthFine",       "insertBits",         "ldexp",
+    "log2",                 "modf",                      "pack2x16float",        "pack2x16snorm",                "pack2x16unorm",    "pack4x8snorm",       "pack4x8unorm",
+    "pack4xI8",             "pack4xI8Clamp",             "pack4xU8",             "pack4xU8Clamp",                "quantizeToF16",    "radians",            "refract",
+    "reverseBits",          "saturate",                  "sign",                 "sinh",                         "tan",              "tanh",               "transpose",
+    "trunc",                "unpack2x16float",           "unpack2x16snorm",      "unpack2x16unorm",              "unpack4x8snorm",   "unpack4x8unorm",     "unpack4xI8",
+    "unpack4xU8",           "textureGather",             "textureGatherCompare", "textureNumLayers",             "textureNumLevels", "textureNumSamples",  "textureSampleBias",
+    "textureSampleCompare", "textureSampleCompareLevel", "textureSampleGrad",    "textureSampleBaseClampToEdge",
 };
 
 /// The address spaces a program can name. `handle` is the space of textures and samplers; the language gives it no name.
@@ -167,7 +167,7 @@ fn fill(sink: []Entry, n: *usize) void {
     for ([_][]const u8{ "bool", "i32", "u32", "f32", "f16" }) |t| add(sink, n, t, .type, t, true, .none);
     add(sink, n, "array", .type, "array", true, .array);
     add(sink, n, "binding_array", .type, "binding_array", true, .array);
-    add(sink, n, "atomic", .type, "atomic", false, .type);
+    add(sink, n, "atomic", .type, "atomic", true, .type);
     add(sink, n, "ptr", .type, "ptr", false, .ptr);
     add(sink, n, "sampler", .type, "sampler", true, .none);
     add(sink, n, "sampler_comparison", .type, "sampler_comparison", false, .none);
@@ -1050,7 +1050,7 @@ test "a gated predeclared name needs its extension, before it is judged supporte
     // With the extension, the f16 types are supported.
     try expectClean("enable f16;\nvar<private> v: vec2h; var<private> w: mat3x3h; var<private> x: f16; var<private> y: vec4<f16>;");
     try expectError("@compute @workgroup_size(1) fn f() { let x = subgroupMax(1u); }", 1, 46, "cannot call built-in function 'subgroupMax' without extension 'subgroups'");
-    try expectError("enable subgroups;\n@compute @workgroup_size(1) fn f() { let x = subgroupMax(1u); }", 2, 46, "'subgroupMax' is not supported by the wgz WGSL front end");
+    try expectClean("enable subgroups;\n@compute @workgroup_size(1) fn f() { let x = subgroupMax(1u); }");
     // A user declaration of a gated name is not gated.
     try expectClean("fn subgroupMax(x: u32) -> u32 { return x; }\nfn f() -> u32 { return subgroupMax(1u); }");
 }

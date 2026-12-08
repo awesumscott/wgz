@@ -162,6 +162,22 @@ const Fn = struct {
                 try f.typed(w, x.ptr);
                 try w.print(", align {d}", .{llvm.alignOf(f.m, f.m.typeOf(f.body, x.value))});
             },
+            .atomicrmw => |x| {
+                try w.print("atomicrmw {s} ", .{@tagName(x.code)});
+                try f.typed(w, x.ptr);
+                try w.writeAll(", ");
+                try f.typed(w, x.value);
+                try w.writeAll(" seq_cst");
+            },
+            .cmpxchg => |x| {
+                try w.writeAll("cmpxchg ");
+                try f.typed(w, x.ptr);
+                try w.writeAll(", ");
+                try f.typed(w, x.cmp);
+                try w.writeAll(", ");
+                try f.typed(w, x.new);
+                try w.writeAll(" seq_cst seq_cst");
+            },
             .gep => |x| {
                 try w.writeAll("getelementptr ");
                 try typeName(w, f.m, x.base);

@@ -1,0 +1,198 @@
+global @0 "out" storage read_write group(0) binding(0) : array<u32>
+fn#0 "main"(i: u32, sid: u32, ss: u32) {
+  local $0 "and" : bool
+  local $1 "and" : bool
+  %0 = param 0 : u32
+  %1 = param 1 : u32
+  %2 = param 2 : u32
+  %3 = convert %0 : f32
+  %4 = convert %0 : i32
+  %5 = const -1i : i32
+  %6 = compose %4 %5 : vec2<i32>
+  %7 = global_ptr @0 "out" : ptr<storage, array<u32>, read_write>
+  %8 = access_const %7 [0] : ptr<storage, u32, read_write>
+  %9 = subgroup_add %0 : u32
+  %10 = subgroup_mul %0 : u32
+  %11 = add %9 %10 : u32
+  %12 = subgroup_min %0 : u32
+  %13 = add %11 %12 : u32
+  %14 = subgroup_max %0 : u32
+  %15 = add %13 %14 : u32
+  %16 = subgroup_bit_and %0 : u32
+  %17 = add %15 %16 : u32
+  %18 = subgroup_bit_or %0 : u32
+  %19 = add %17 %18 : u32
+  %20 = subgroup_bit_xor %0 : u32
+  %21 = add %19 %20 : u32
+  store %8 %21
+  %23 = global_ptr @0 "out" : ptr<storage, array<u32>, read_write>
+  %24 = access_const %23 [1] : ptr<storage, u32, read_write>
+  %25 = subgroup_add %3 : f32
+  %26 = eq %25 %25 : bool
+  %27 = const 0.0f : f32
+  %28 = select %26 ? %25 : %27 : f32
+  %29 = const 0.0f : f32
+  %30 = const 4294967000.0f : f32
+  %31 = clamp %28 %29 %30 : f32
+  %32 = convert %31 : u32
+  %33 = const 4294967300.0f : f32
+  %34 = ge %28 %33 : bool
+  %35 = const 4294967295u : u32
+  %36 = select %34 ? %35 : %32 : u32
+  %37 = subgroup_mul %3 : f32
+  %38 = eq %37 %37 : bool
+  %39 = const 0.0f : f32
+  %40 = select %38 ? %37 : %39 : f32
+  %41 = const 0.0f : f32
+  %42 = const 4294967000.0f : f32
+  %43 = clamp %40 %41 %42 : f32
+  %44 = convert %43 : u32
+  %45 = const 4294967300.0f : f32
+  %46 = ge %40 %45 : bool
+  %47 = const 4294967295u : u32
+  %48 = select %46 ? %47 : %44 : u32
+  %49 = add %36 %48 : u32
+  %50 = subgroup_min %3 : f32
+  %51 = eq %50 %50 : bool
+  %52 = const 0.0f : f32
+  %53 = select %51 ? %50 : %52 : f32
+  %54 = const 0.0f : f32
+  %55 = const 4294967000.0f : f32
+  %56 = clamp %53 %54 %55 : f32
+  %57 = convert %56 : u32
+  %58 = const 4294967300.0f : f32
+  %59 = ge %53 %58 : bool
+  %60 = const 4294967295u : u32
+  %61 = select %59 ? %60 : %57 : u32
+  %62 = add %49 %61 : u32
+  %63 = subgroup_max %3 : f32
+  %64 = eq %63 %63 : bool
+  %65 = const 0.0f : f32
+  %66 = select %64 ? %63 : %65 : f32
+  %67 = const 0.0f : f32
+  %68 = const 4294967000.0f : f32
+  %69 = clamp %66 %67 %68 : f32
+  %70 = convert %69 : u32
+  %71 = const 4294967300.0f : f32
+  %72 = ge %66 %71 : bool
+  %73 = const 4294967295u : u32
+  %74 = select %72 ? %73 : %70 : u32
+  %75 = add %62 %74 : u32
+  store %24 %75
+  %77 = global_ptr @0 "out" : ptr<storage, array<u32>, read_write>
+  %78 = access_const %77 [2] : ptr<storage, u32, read_write>
+  %79 = subgroup_min %6 : vec2<i32>
+  %80 = access_const %79 [0] : i32
+  %81 = convert %80 : u32
+  %82 = subgroup_max %6 : vec2<i32>
+  %83 = access_const %82 [1] : i32
+  %84 = convert %83 : u32
+  %85 = add %81 %84 : u32
+  %86 = subgroup_add %6 : vec2<i32>
+  %87 = access_const %86 [0] : i32
+  %88 = convert %87 : u32
+  %89 = add %85 %88 : u32
+  store %78 %89
+  %91 = global_ptr @0 "out" : ptr<storage, array<u32>, read_write>
+  %92 = access_const %91 [3] : ptr<storage, u32, read_write>
+  %93 = subgroup_inclusive_add %0 : u32
+  %94 = subgroup_exclusive_add %0 : u32
+  %95 = add %93 %94 : u32
+  %96 = subgroup_inclusive_mul %0 : u32
+  %97 = add %95 %96 : u32
+  %98 = subgroup_exclusive_mul %0 : u32
+  %99 = add %97 %98 : u32
+  store %92 %99
+  %101 = const 100u : u32
+  %102 = lt %0 %101 : bool
+  %103 = subgroup_all %102 : bool
+  %104 = const 1u : u32
+  %105 = eq %1 %104 : bool
+  %106 = subgroup_any %105 : bool
+  %107 = subgroup_elect : bool
+  %108 = global_ptr @0 "out" : ptr<storage, array<u32>, read_write>
+  %109 = access_const %108 [4] : ptr<storage, u32, read_write>
+  %110 = const 3u : u32
+  %111 = lt %1 %110 : bool
+  %112 = subgroup_ballot %111 : vec4<u32>
+  %113 = access_const %112 [0] : u32
+  %114 = const 0u : u32
+  %115 = const 1u : u32
+  %116 = local_ptr $0 "and" : ptr<function, bool, read_write>
+  store %116 %103
+  if %103 {
+    %119 = local_ptr $0 "and" : ptr<function, bool, read_write>
+    store %119 %106
+  } else {
+  }
+  %121 = local_ptr $0 "and" : ptr<function, bool, read_write>
+  %122 = load %121 : bool
+  %123 = local_ptr $1 "and" : ptr<function, bool, read_write>
+  store %123 %122
+  if %122 {
+    %126 = local_ptr $1 "and" : ptr<function, bool, read_write>
+    store %126 %107
+  } else {
+  }
+  %128 = local_ptr $1 "and" : ptr<function, bool, read_write>
+  %129 = load %128 : bool
+  %130 = select %129 ? %115 : %114 : u32
+  %131 = add %113 %130 : u32
+  store %109 %131
+  %133 = global_ptr @0 "out" : ptr<storage, array<u32>, read_write>
+  %134 = access_const %133 [5] : ptr<storage, u32, read_write>
+  %135 = subgroup_broadcast_first %0 : u32
+  %136 = const 2u : u32
+  %137 = subgroup_broadcast %0 %136 : u32
+  %138 = add %135 %137 : u32
+  %139 = subgroup_shuffle %0 %1 : u32
+  %140 = add %138 %139 : u32
+  %141 = const 1u : u32
+  %142 = subgroup_shuffle_xor %0 %141 : u32
+  %143 = add %140 %142 : u32
+  %144 = const 1u : u32
+  %145 = subgroup_shuffle_up %0 %144 : u32
+  %146 = add %143 %145 : u32
+  %147 = const 2i : i32
+  %148 = subgroup_shuffle_down %0 %147 : u32
+  %149 = add %146 %148 : u32
+  store %134 %149
+  %151 = global_ptr @0 "out" : ptr<storage, array<u32>, read_write>
+  %152 = access_const %151 [6] : ptr<storage, u32, read_write>
+  %153 = const 1i : i32
+  %154 = subgroup_quad_broadcast %0 %153 : u32
+  %155 = add %2 %154 : u32
+  %156 = subgroup_quad_swap_x %0 : u32
+  %157 = add %155 %156 : u32
+  %158 = subgroup_quad_swap_y %0 : u32
+  %159 = add %157 %158 : u32
+  %160 = subgroup_quad_swap_diagonal %0 : u32
+  %161 = add %159 %160 : u32
+  store %152 %161
+  return
+}
+fn#1 "fs"(sid: u32, p: vec4<f32>) -> vec4<f32> {
+  %0 = param 0 : u32
+  %1 = param 1 : vec4<f32>
+  %2 = convert %0 : f32
+  %3 = access_const %1 [0] : f32
+  %4 = subgroup_quad_swap_x %3 : f32
+  %5 = access_const %1 [1] : f32
+  %6 = subgroup_max %5 : f32
+  %7 = access_const %1 [2] : f32
+  %8 = access_const %1 [3] : f32
+  %9 = compose %7 %8 : vec2<f32>
+  %10 = subgroup_add %9 : vec2<f32>
+  %11 = access_const %10 [0] : f32
+  %12 = compose %2 %4 %6 %11 : vec4<f32>
+  return %12
+}
+entry compute "main" fn#0 workgroup_size(64, 1, 1)
+  in param 0 builtin(local_invocation_index) : u32
+  in param 1 builtin(subgroup_invocation_id) : u32
+  in param 2 builtin(subgroup_size) : u32
+  resources @0
+entry fragment "fs" fn#1
+  in param 0 builtin(subgroup_invocation_id) : u32
+  in param 1 builtin(position) : vec4<f32>
+  out result location(0) perspective,center : vec4<f32>

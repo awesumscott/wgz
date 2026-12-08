@@ -716,16 +716,39 @@ const Lowerer = struct {
             .workgroupUniformLoad => {
                 // Every invocation loads the value the others wrote before, and none writes it again before all have loaded.
                 _ = try l.emit(null, span, .{ .barrier = .workgroup });
-                const loaded = try l.emit(result, span, .{ .load = vals[0] });
+                const through = l.pool.get(l.typeOf(vals[0])).ptr.store;
+                const loaded = if (l.pool.get(through) == .atomic)
+                    try l.emit(result, span, .{ .atomic = .{ .op = .load, .ptr = vals[0], .args = &.{} } })
+                else
+                    try l.emit(result, span, .{ .load = vals[0] });
                 _ = try l.emit(null, span, .{ .barrier = .workgroup });
                 return loaded;
             },
+            .subgroupAdd, .subgroupAll, .subgroupAnd, .subgroupAny, .subgroupBallot, .subgroupBroadcast, .subgroupBroadcastFirst, .subgroupElect => return l.subgroupCall(f, result, span, vals),
+            .subgroupExclusiveAdd, .subgroupExclusiveMul, .subgroupInclusiveAdd, .subgroupInclusiveMul, .subgroupMax, .subgroupMin, .subgroupMul => return l.subgroupCall(f, result, span, vals),
+            .subgroupOr, .subgroupShuffle, .subgroupShuffleDown, .subgroupShuffleUp, .subgroupShuffleXor, .subgroupXor => return l.subgroupCall(f, result, span, vals),
+            .quadBroadcast, .quadSwapDiagonal, .quadSwapX, .quadSwapY => return l.subgroupCall(f, result, span, vals),
+            .atomicLoad, .atomicStore, .atomicAdd, .atomicSub, .atomicMax, .atomicMin, .atomicAnd, .atomicOr, .atomicXor, .atomicExchange, .atomicCompareExchangeWeak => return l.atomicCall(f, result, span, vals),
             else => {
                 // `mix(vecN, vecN, T)` has one scalar argument: widen it so that all arguments share a type.
                 if (f == .mix and l.typeOf(vals[2]) != l.typeOf(vals[0])) vals[2] = try l.splat(vals[2], l.typeOf(vals[0]), span);
                 return l.emit(result, span, .{ .builtin = .{ .fn_ = ir.BuiltinFn.fromWgsl(f).?, .args = vals } });
             },
         }
+    }
+
+    /// An atomic function. `atomicCompareExchangeWeak` gives the struct of the old value and whether it equals the comparand.
+    fn atomicCall(l: *Lowerer, f: builtins.Fn, result: TypeId, span: source.Span, vals: []const InstId) Error!InstId {
+        const op = ir.AtomicOp.fromWgsl(f);
+        const elem = l.pool.get(l.pool.get(l.typeOf(vals[0])).ptr.store).atomic;
+        const old = try l.emit(if (op == .store) null else elem, span, .{ .atomic = .{ .op = op, .ptr = vals[0], .args = vals[1..] } });
+        if (op != .compare_exchange) return old;
+        const exchanged = try l.emit(.bool, span, .{ .binary = .{ .op = .eq, .lhs = old, .rhs = vals[1] } });
+        return l.emit(result, span, .{ .compose = try l.gpa.dupe(InstId, &.{ old, exchanged }) });
+    }
+
+    fn subgroupCall(l: *Lowerer, f: builtins.Fn, result: TypeId, span: source.Span, vals: []const InstId) Error!InstId {
+        return l.emit(result, span, .{ .subgroup = .{ .op = ir.SubgroupOp.fromWgsl(f), .args = vals } });
     }
 
     /// `v` converted to the scalar or vector type `ty`. An `f16` becomes an integer through `f32`, which holds every `f16`

@@ -98,6 +98,12 @@ pub const Global = struct {
 /// The binary operators (`BinaryOperators` codes); the integer and float forms share a code and differ by type.
 pub const BinOp = enum(u8) { add = 0, sub = 1, mul = 2, udiv = 3, sdiv = 4, urem = 5, srem = 6, shl = 7, lshr = 8, ashr = 9, @"and" = 10, @"or" = 11, xor = 12 };
 
+/// The name of the struct type an `i32` `cmpxchg` has as its result type, `{ i32, i1 }` in LLVM.
+pub const cmpxchg_struct_name = "cmpxchg.i32";
+
+/// The operations of `atomicrmw` (`RMWOperations` codes); the others of LLVM are not used.
+pub const RmwOp = enum(u8) { xchg = 0, add = 1, sub = 2, @"and" = 3, @"or" = 5, xor = 6, max = 7, min = 8, umax = 9, umin = 10 };
+
 /// The casts (`CastOpcodes` codes).
 pub const CastOp = enum(u8) { zext = 1, fptoui = 3, fptosi = 4, uitofp = 5, sitofp = 6, fptrunc = 7, fpext = 8 };
 
@@ -141,6 +147,11 @@ pub const Op = union(enum) {
     alloca: struct { elem: TypeId, count: Value },
     load: Value,
     store: struct { ptr: Value, value: Value },
+    /// `atomicrmw` on a group-shared `i32`, sequentially consistent: the value the memory held before.
+    atomicrmw: struct { code: RmwOp, ptr: Value, value: Value },
+    /// `cmpxchg` on a group-shared `i32`, sequentially consistent both ways: the struct of the value held before and whether it
+    /// equalled `cmp` (the instruction's type is a struct of `i32` and `i1`).
+    cmpxchg: struct { ptr: Value, cmp: Value, new: Value },
     /// `getelementptr` of `ptr`, whose pointee is `base`.
     gep: struct { base: TypeId, ptr: Value, indices: []const Value },
     /// Member `index` of the struct value `agg`.
@@ -424,6 +435,12 @@ pub const ids = struct {
     pub const inst_call = 34;
     pub const inst_gep = 43;
     pub const inst_store = 44;
+    pub const inst_atomicrmw = 38;
+    pub const inst_cmpxchg = 46;
+
+    /// The ordering `seq_cst` and the scope `crossthread` of an atomic instruction's records.
+    pub const ordering_seq_cst = 6;
+    pub const scope_cross_thread = 1;
 
     /// The call record's flags: the explicit function type bit (`CALL_EXPLICIT_TYPE`), C calling convention, no tail call.
     pub const call_explicit_type = 1 << 15;
@@ -701,6 +718,26 @@ fn writeBody(gpa: Allocator, w: *bitcode.Writer, ops: *std.ArrayList(u64), m: *c
                 try c.raw(alignCode(alignOf(m, m.typeOf(body, x.value))));
                 try c.raw(0);
                 break :blk ids.inst_store;
+            },
+            .atomicrmw => |x| blk: {
+                try c.valueAndType(x.ptr);
+                try c.value(x.value);
+                try c.raw(@backingInt(x.code));
+                try c.raw(0);
+                try c.raw(ids.ordering_seq_cst);
+                try c.raw(ids.scope_cross_thread);
+                break :blk ids.inst_atomicrmw;
+            },
+            .cmpxchg => |x| blk: {
+                try c.valueAndType(x.ptr);
+                try c.valueAndType(x.cmp);
+                try c.value(x.new);
+                try c.raw(0);
+                try c.raw(ids.ordering_seq_cst);
+                try c.raw(ids.scope_cross_thread);
+                try c.raw(ids.ordering_seq_cst);
+                try c.raw(0);
+                break :blk ids.inst_cmpxchg;
             },
             .gep => |x| blk: {
                 try c.raw(0);

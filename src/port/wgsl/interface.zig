@@ -60,6 +60,10 @@ pub const Builtin = enum {
     num_workgroups,
     /// A vertex output of type `array<f32, N>`, 1 <= N <= 8 (`enable clip_distances;`).
     clip_distances,
+    /// A compute or fragment input `u32` (`enable subgroups;`): the invocation's lane in its subgroup.
+    subgroup_invocation_id,
+    /// A compute or fragment input `u32` (`enable subgroups;`): the subgroup's size.
+    subgroup_size,
 };
 
 /// The most clip distances a vertex shader may write: WebGPU's `maxClipDistances`, which wgz takes as fixed.
@@ -411,6 +415,10 @@ pub fn globalVar(c: *Checker, node: Index) Error!void {
         }
     }
     const space = ref.space;
+    if (c.pool.holdsAtomic(store)) {
+        if (space != .storage and space != .workgroup) return c.failSpan(var_span, "'atomic' variables must have 'storage' or 'workgroup' address space");
+        if (space == .storage and ref.access != .read_write) return c.failSpan(var_span, "atomic variables in 'storage' address space must have 'read_write' access mode");
+    }
     switch (space) {
         .private => if (c.runtimeSized(store)) {
             const note: diag.Note = .{ .span = var_span, .message = try std.fmt.allocPrint(c.gpa, "while instantiating 'var' {s}", .{c.tree.tokenText(v.name_token)}) };
@@ -687,17 +695,17 @@ fn isIntegral(c: *const Checker, ty: TypeId) bool {
 const extension_builtins = [_]struct { name: []const u8, extension: directives.Extension, attribute_word: bool, supported: bool = false }{
     .{ .name = "clip_distances", .extension = .clip_distances, .attribute_word = false, .supported = true },
     .{ .name = "primitive_index", .extension = .primitive_index, .attribute_word = false },
-    .{ .name = "subgroup_invocation_id", .extension = .subgroups, .attribute_word = true },
-    .{ .name = "subgroup_size", .extension = .subgroups, .attribute_word = true },
+    .{ .name = "subgroup_invocation_id", .extension = .subgroups, .attribute_word = true, .supported = true },
+    .{ .name = "subgroup_size", .extension = .subgroups, .attribute_word = true, .supported = true },
     .{ .name = "num_subgroups", .extension = .subgroups, .attribute_word = true },
     .{ .name = "subgroup_id", .extension = .subgroups, .attribute_word = true },
 };
 
 const vertex_inputs = [_][]const u8{ "vertex_index", "instance_index" };
 const vertex_outputs = [_][]const u8{ "position", "clip_distances" };
-const fragment_inputs = [_][]const u8{ "position", "front_facing", "sample_index", "sample_mask" };
+const fragment_inputs = [_][]const u8{ "position", "front_facing", "sample_index", "sample_mask", "subgroup_invocation_id", "subgroup_size" };
 const fragment_outputs = [_][]const u8{ "frag_depth", "sample_mask" };
-const compute_inputs = [_][]const u8{ "local_invocation_id", "local_invocation_index", "global_invocation_id", "workgroup_id", "num_workgroups", "global_invocation_index", "workgroup_index" };
+const compute_inputs = [_][]const u8{ "local_invocation_id", "local_invocation_index", "global_invocation_id", "workgroup_id", "num_workgroups", "global_invocation_index", "workgroup_index", "subgroup_invocation_id", "subgroup_size" };
 
 fn builtinAllowed(stage: Stage, dir: Dir, name: []const u8) bool {
     const allowed: []const []const u8 = switch (stage) {
@@ -799,6 +807,7 @@ fn builtinDecl(c: *Checker, ctx: *IoCtx, dir: Dir, attr: Index, ty: TypeId) Erro
         if (ty != want) return c.failToken(at, "store type of '@builtin({s})' must be '{s}'", .{ name, try c.typeName(want) });
     }
     if (!builtinAllowed(ctx.stage, dir, name)) {
+        if (std.mem.startsWith(u8, name, "subgroup_")) return c.failToken(at, "'@builtin({s})' is only valid as a compute or fragment shader input", .{name});
         return c.failToken(at, "'@builtin({s})' cannot be used for {s} shader {s}", .{ name, @tagName(ctx.stage), if (dir == .input) "input" else "output" });
     }
     const b = std.meta.stringToEnum(Builtin, name) orelse

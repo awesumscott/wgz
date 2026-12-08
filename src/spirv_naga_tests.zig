@@ -47,7 +47,7 @@ const Rig = struct {
         rig.errors = .{};
         rig.instance = try gpu.Instance.init();
         rig.adapter = rig.instance.requestAdapter(.{ .force_fallback_adapter = true }) catch try rig.instance.requestAdapter(.{});
-        rig.device = try rig.adapter.requestDevice(rig.instance, .{ .label = "spirv-naga", .optional_features = &.{ .clip_distances, .dual_source_blending, .shader_f16 }, .on_error = Errors.onError, .on_error_ctx = &rig.errors });
+        rig.device = try rig.adapter.requestDevice(rig.instance, .{ .label = "spirv-naga", .optional_features = &.{ .clip_distances, .dual_source_blending, .shader_f16, .subgroups }, .on_error = Errors.onError, .on_error_ctx = &rig.errors });
     }
 
     fn deinit(rig: *Rig) void {
@@ -198,6 +198,8 @@ const Tally = struct {
     f16_unavailable_listed: usize = 0,
     /// Modules naga refuses for CLIP_DISTANCE on a device without `clip_distances`.
     clip_unavailable: usize = 0,
+    /// Modules with subgroup operations or built-ins that naga refuses for them.
+    subgroups: usize = 0,
     known_refused: std.ArrayList([]const u8) = .empty,
 
     fn deinit(t: *Tally) void {
@@ -207,6 +209,10 @@ const Tally = struct {
 
 /// What naga says of a module that uses `OpDemoteToHelperInvocation`: its front end checks the capability before the extension.
 const demote_refusal = "unsupported capability DemoteToHelperInvocation";
+
+/// What naga says of a module that uses subgroup operations or built-ins: the capability its validator leaves off on a device
+/// without `subgroups`, or what its SPIR-V front end lacks.
+const subgroup_refusals = [_][]const u8{ "Capabilities(SUBGROUP)", "unsupported capability GroupNonUniform", "unsupported instruction GroupNonUniform" };
 
 test "naga accepts the SPIR-V of every accept case the emitter can write" {
     if (gpu.impl == .port) return error.SkipZigTest;
@@ -236,6 +242,7 @@ test "naga accepts the SPIR-V of every accept case the emitter can write" {
         try std.testing.expect(tally.f16_unavailable > 0);
         try std.testing.expectEqual(@as(usize, 0), tally.f16);
     }
+    try std.testing.expect(tally.subgroups > 0 or rig.device.hasFeature(.subgroups));
 }
 
 /// Compiles, emits and checks one case, counting it in `tally`.
@@ -271,6 +278,27 @@ fn one(rig: *Rig, tally: *Tally, phase: []const u8, name: []const u8, text: []co
             tally.failed += 1;
         }
         return;
+    }
+    if (module.usesSubgroups()) {
+        // Without the device feature naga's validator leaves the capability off; with it, naga's SPIR-V front end still lacks
+        // `GroupNonUniformQuad` and `OpGroupNonUniformElect`. A module naga takes must be one the device has the feature for.
+        if (refusal) |why| {
+            const known = for (subgroup_refusals) |marker| {
+                if (std.mem.indexOf(u8, why, marker) != null) break true;
+            } else false;
+            if (known) {
+                tally.subgroups += 1;
+            } else {
+                std.debug.print("{s}: naga was expected to refuse the subgroup capability and said: {s}\n", .{ label, why });
+                tally.failed += 1;
+            }
+            return;
+        }
+        if (!rig.device.hasFeature(.subgroups)) {
+            std.debug.print("{s}: naga took subgroup operations on a device without the feature\n", .{label});
+            tally.failed += 1;
+            return;
+        }
     }
     for (naga_refuses) |known| {
         if (!std.mem.eql(u8, known.case, label)) continue;

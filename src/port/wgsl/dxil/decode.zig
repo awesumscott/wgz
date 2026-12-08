@@ -309,6 +309,15 @@ fn remap(a: Allocator, op: *llvm.Op, first: u32, insts: []const u32) Error!void 
             try remapValue(&x.ptr, first, insts);
             try remapValue(&x.value, first, insts);
         },
+        .atomicrmw => |*x| {
+            try remapValue(&x.ptr, first, insts);
+            try remapValue(&x.value, first, insts);
+        },
+        .cmpxchg => |*x| {
+            try remapValue(&x.ptr, first, insts);
+            try remapValue(&x.cmp, first, insts);
+            try remapValue(&x.new, first, insts);
+        },
         .gep => |*x| {
             try remapValue(&x.ptr, first, insts);
             const copy = try a.dupe(Value, x.indices);
@@ -445,6 +454,30 @@ const FnDecoder = struct {
                 _ = try f.raw();
                 _ = try f.raw();
                 break :blk .{ .op = .{ .store = .{ .ptr = p.value, .value = v.value } }, .type = try f.voidType() };
+            },
+            ids.inst_atomicrmw => blk: {
+                const p = try f.valueAndType();
+                const v = try f.value();
+                const code = std.enums.fromInt(llvm.RmwOp, try f.raw()) orelse return error.Unsupported;
+                if (try f.raw() != 0 or try f.raw() != ids.ordering_seq_cst or try f.raw() != ids.scope_cross_thread) return error.Unsupported;
+                const pointee = switch (m.types.items[p.type]) {
+                    .pointer => |pt| pt.pointee,
+                    else => return error.Unsupported,
+                };
+                break :blk .{ .op = .{ .atomicrmw = .{ .code = code, .ptr = p.value, .value = v } }, .type = pointee };
+            },
+            ids.inst_cmpxchg => blk: {
+                const p = try f.valueAndType();
+                const cmp = try f.valueAndType();
+                const new = try f.value();
+                if (try f.raw() != 0 or try f.raw() != ids.ordering_seq_cst or try f.raw() != ids.scope_cross_thread or try f.raw() != ids.ordering_seq_cst or try f.raw() != 0) return error.Unsupported;
+                // The struct of the value and whether it matched: the one `cmpxchg` types its result with.
+                const i1_t = try f.boolType();
+                var result: ?TypeId = null;
+                for (m.types.items, 0..) |t, k| {
+                    if (t == .@"struct" and t.@"struct".elems.len == 2 and t.@"struct".elems[0] == cmp.type and t.@"struct".elems[1] == i1_t and std.mem.eql(u8, t.@"struct".name, llvm.cmpxchg_struct_name)) result = @intCast(k);
+                }
+                break :blk .{ .op = .{ .cmpxchg = .{ .ptr = p.value, .cmp = cmp.value, .new = new } }, .type = result orelse return error.Unsupported };
             },
             ids.inst_gep => blk: {
                 _ = try f.raw();

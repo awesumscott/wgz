@@ -45,17 +45,27 @@ pub const Output = struct {
     reflection: reflect.Reflection,
 };
 
+/// Whether a workgroup variable of `module` is or holds an atomic.
+fn holdsWorkgroupAtomic(module: *const ir.Module) bool {
+    for (module.globals) |g| if (g.space == .workgroup and module.types.holdsAtomic(g.type)) return true;
+    return false;
+}
+
 /// What `emit` can fail with: only running out of memory, since it emits every IR operation.
 pub const Error = Allocator.Error;
 
 /// Emits `module`, which must pass `ir_verify`. Everything is allocated in `arena`.
 pub fn emit(arena: Allocator, module: *const ir.Module, opts: Options) Error!Output {
-    const m = if (opts.vulkan_1_1) try workgroup_init.zeroWorkgroup(arena, module.*) else module.*;
+    // Workgroup memory is zeroed by code on the 1.1 path, and where it holds an atomic on every path: lavapipe (Mesa 25.0.7) leaves a
+    // workgroup atomic its initializer's zero out, which the shader then sees as garbage.
+    const zeroed_by_code = opts.vulkan_1_1 or holdsWorkgroupAtomic(module);
+    const m = if (zeroed_by_code) try workgroup_init.zeroWorkgroup(arena, module.*) else module.*;
     var e: Emitter = .{
         .arena = arena,
         .m = &m,
         .pool = &m.types,
         .opts = opts,
+        .zeroed_by_code = zeroed_by_code,
         .b = Builder.init(arena),
         .global_infos = try arena.alloc(?GlobalInfo, module.globals.len),
         .func_ids = try arena.alloc(Id, module.functions.len),
@@ -280,6 +290,8 @@ const Emitter = struct {
     glsl_set: ?Id = null,
     /// With `vulkan_1_1`, the private bool a `discard` sets, when a reachable function has one.
     discarded: ?Id = null,
+    /// Whether workgroup memory is zeroed by the entry points' code (`workgroup_init`), not by the variables' initializers.
+    zeroed_by_code: bool = false,
     /// Whether the module has a binding array, so that a texture or sampler may come from one non-uniformly.
     binding_arrays: bool = false,
 
@@ -459,6 +471,8 @@ const Emitter = struct {
                 return e.typeInst(.TypeFloat, &.{16});
             },
             .sampler => return e.typeInst(.TypeSampler, &.{}),
+            // An atomic is its integer in memory; what makes it atomic is the instruction.
+            .atomic => |elem| return e.tyId(elem, .plain),
             .vec => |v| return e.typeInst(.TypeVector, &.{ try e.tyId(v.elem, .plain), v.n }),
             .mat => |mt| {
                 const column = try e.typeInst(.TypeVector, &.{ try e.tyId(mt.elem, .plain), mt.rows });
@@ -684,7 +698,7 @@ const Emitter = struct {
         if (g.init) |k| {
             const init = try e.constId(g.type, e.m.constants[k].value, .plain);
             try e.b.put(&e.b.globals, .Variable, &.{ ptr, id, @backingInt(sc), init });
-        } else if (g.space == .workgroup and !e.opts.vulkan_1_1) {
+        } else if (g.space == .workgroup and !e.zeroed_by_code) {
             const zero = try e.constInst(.ConstantNull, pointee, &.{});
             try e.b.put(&e.b.globals, .Variable, &.{ ptr, id, @backingInt(sc), zero });
         } else {
@@ -973,6 +987,8 @@ const Emitter = struct {
                 };
                 try e.b.put(&c.body, .ControlBarrier, &.{ workgroup, workgroup, try e.constU32(0x8 | memory) });
             },
+            .subgroup => |g| try e.subgroup(c, i, g.op, g.args),
+            .atomic => |a| try e.atomic(c, i, a.op, a.ptr, a.args),
             .sample => |s| try e.texSample(c, i, s),
             .load_texel => |l| {
                 if (e.opts.vulkan_1_1) return e.clampedLoad(c, i, l.texture, l.coords, l.level);
@@ -1027,6 +1043,119 @@ const Emitter = struct {
     fn closeGuard(e: *Emitter, c: *FnCtx, merge: Id) Allocator.Error!void {
         try e.b.put(&c.body, .Branch, &.{merge});
         try e.startBlock(c, merge);
+    }
+
+    /// `atomic` (instruction `i`): the `OpAtomic*` instruction of `op` on `ptr`, relaxed as Tint writes it, at Workgroup scope for
+    /// workgroup memory and at Device scope for a storage buffer. The operands of a compare-exchange are the new value, then the
+    /// comparand.
+    fn atomic(e: *Emitter, c: *FnCtx, i: ir.InstId, op: ir.AtomicOp, ptr: ir.InstId, args: []const ir.InstId) Allocator.Error!void {
+        const space = e.pool.get(c.f.insts[ptr].type.?).ptr.space;
+        const scope = try e.constU32(if (space == .workgroup) 2 else 1);
+        const relaxed = try e.constU32(0);
+        const p = c.vals[ptr].id;
+        const signed = e.kind(e.pool.get(e.pool.get(c.f.insts[ptr].type.?).ptr.store).atomic) == .s;
+        switch (op) {
+            .load => try e.value(c, i, .AtomicLoad, &.{ p, scope, relaxed }),
+            .store => try e.b.put(&c.body, .AtomicStore, &.{ p, scope, relaxed, c.vals[args[0]].id }),
+            .compare_exchange => try e.value(c, i, .AtomicCompareExchange, &.{ p, scope, relaxed, relaxed, c.vals[args[1]].id, c.vals[args[0]].id }),
+            else => {
+                const o: spec.Op = switch (op) {
+                    .add => .AtomicIAdd,
+                    .sub => .AtomicISub,
+                    .max => if (signed) .AtomicSMax else .AtomicUMax,
+                    .min => if (signed) .AtomicSMin else .AtomicUMin,
+                    .bit_and => .AtomicAnd,
+                    .bit_or => .AtomicOr,
+                    .bit_xor => .AtomicXor,
+                    else => .AtomicExchange,
+                };
+                try e.value(c, i, o, &.{ p, scope, relaxed, c.vals[args[0]].id });
+            },
+        }
+    }
+
+    /// The scope `Subgroup` of the group operations.
+    const subgroup_scope: u32 = 3;
+
+    /// `subgroup` (instruction `i`): the `OpGroupNonUniform*` instruction of `op` over `args`, with its capability. A lane that is
+    /// not a constant is given as a `u32`, the constant one of a broadcast as a `u32` constant.
+    fn subgroup(e: *Emitter, c: *FnCtx, i: ir.InstId, op: ir.SubgroupOp, args: []const ir.InstId) Allocator.Error!void {
+        const scope = try e.constU32(subgroup_scope);
+        const value_kind = if (args.len > 0) e.kind(c.f.insts[args[0]].type.?) else Kind.b;
+        const first = if (args.len > 0) c.vals[args[0]].id else 0;
+        switch (op) {
+            .elect => {
+                try e.b.capability(.GroupNonUniform);
+                try e.value(c, i, .GroupNonUniformElect, &.{scope});
+            },
+            .all, .any => {
+                try e.b.capability(.GroupNonUniformVote);
+                try e.value(c, i, if (op == .all) .GroupNonUniformAll else .GroupNonUniformAny, &.{ scope, first });
+            },
+            .ballot => {
+                try e.b.capability(.GroupNonUniformBallot);
+                try e.value(c, i, .GroupNonUniformBallot, &.{ scope, first });
+            },
+            .broadcast_first => {
+                try e.b.capability(.GroupNonUniformBallot);
+                try e.value(c, i, .GroupNonUniformBroadcastFirst, &.{ scope, first });
+            },
+            .broadcast, .quad_broadcast => {
+                try e.b.capability(if (op == .broadcast) .GroupNonUniformBallot else .GroupNonUniformQuad);
+                const lane = switch (e.m.constants[c.f.insts[args[1]].op.constant].value) {
+                    .i32 => |x| @as(u32, @intCast(x)),
+                    .u32 => |x| x,
+                    else => unreachable, // the lane of a broadcast is an integer constant
+                };
+                try e.value(c, i, if (op == .broadcast) .GroupNonUniformBroadcast else .GroupNonUniformQuadBroadcast, &.{ scope, first, try e.constU32(lane) });
+            },
+            .shuffle, .shuffle_xor, .shuffle_up, .shuffle_down => {
+                try e.b.capability(if (op == .shuffle or op == .shuffle_xor) .GroupNonUniformShuffle else .GroupNonUniformShuffleRelative);
+                const o: spec.Op = switch (op) {
+                    .shuffle => .GroupNonUniformShuffle,
+                    .shuffle_xor => .GroupNonUniformShuffleXor,
+                    .shuffle_up => .GroupNonUniformShuffleUp,
+                    else => .GroupNonUniformShuffleDown,
+                };
+                try e.value(c, i, o, &.{ scope, first, try e.unsignedOf(c, args[1]) });
+            },
+            .quad_swap_x, .quad_swap_y, .quad_swap_diagonal => {
+                try e.b.capability(.GroupNonUniformQuad);
+                const direction: u32 = switch (op) {
+                    .quad_swap_x => 0,
+                    .quad_swap_y => 1,
+                    else => 2,
+                };
+                try e.value(c, i, .GroupNonUniformQuadSwap, &.{ scope, first, try e.constU32(direction) });
+            },
+            .add, .mul, .min, .max, .bit_and, .bit_or, .bit_xor, .inclusive_add, .inclusive_mul, .exclusive_add, .exclusive_mul => {
+                try e.b.capability(.GroupNonUniformArithmetic);
+                const integer = value_kind != .f;
+                const o: spec.Op = switch (op) {
+                    .add, .inclusive_add, .exclusive_add => if (integer) .GroupNonUniformIAdd else .GroupNonUniformFAdd,
+                    .mul, .inclusive_mul, .exclusive_mul => if (integer) .GroupNonUniformIMul else .GroupNonUniformFMul,
+                    .min => switch (value_kind) {
+                        .s => .GroupNonUniformSMin,
+                        .u => .GroupNonUniformUMin,
+                        else => .GroupNonUniformFMin,
+                    },
+                    .max => switch (value_kind) {
+                        .s => .GroupNonUniformSMax,
+                        .u => .GroupNonUniformUMax,
+                        else => .GroupNonUniformFMax,
+                    },
+                    .bit_and => .GroupNonUniformBitwiseAnd,
+                    .bit_or => .GroupNonUniformBitwiseOr,
+                    else => .GroupNonUniformBitwiseXor,
+                };
+                const group: spec.GroupOperation = switch (op) {
+                    .inclusive_add, .inclusive_mul => .InclusiveScan,
+                    .exclusive_add, .exclusive_mul => .ExclusiveScan,
+                    else => .Reduce,
+                };
+                try e.value(c, i, o, &.{ scope, @backingInt(group), first });
+            },
+        }
     }
 
     /// The value of instruction `x`, an `i32` or `u32` scalar or `vec2`, as unsigned: a negative `i32` becomes a `u32` beyond any
@@ -1479,13 +1608,18 @@ const Emitter = struct {
                     .workgroup_id => .WorkgroupId,
                     .num_workgroups => .NumWorkgroups,
                     .clip_distances => .ClipDistance,
+                    .subgroup_invocation_id => .SubgroupLocalInvocationId,
+                    .subgroup_size => .SubgroupSize,
                 };
                 try e.b.decorate(id, .BuiltIn, &.{@backingInt(target)});
                 if (bi == .sample_index) try e.b.capability(.SampleRateShading);
                 if (bi == .clip_distances) try e.b.capability(.ClipDistance);
+                if (bi == .subgroup_invocation_id or bi == .subgroup_size) try e.b.capability(.GroupNonUniform);
                 // Vulkan requires Flat on SampleId, an integer fragment input (VUID-StandaloneSpirv-Flat-04744); SampleMask, an
                 // array, only allows it and gets it as Tint writes it.
                 if (input and (bi == .sample_index or bi == .sample_mask)) try e.b.decorate(id, .Flat, &.{});
+                // The subgroup built-ins are integers too: Flat in a fragment shader.
+                if (input and ep.stage == .fragment and (bi == .subgroup_invocation_id or bi == .subgroup_size)) try e.b.decorate(id, .Flat, &.{});
                 if (io.invariant and !input) try e.b.decorate(id, .Invariant, &.{});
             },
             .location => |loc| {

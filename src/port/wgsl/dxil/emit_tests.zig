@@ -1505,3 +1505,136 @@ test "f16 memory: half allocas and group-shared globals aligned to 2, two bytes 
     });
     try std.testing.expectEqual(@as(u32, 24), std.mem.readInt(u32, psvInfo(e, 52)[0..4], .little));
 }
+
+test "subgroup operations are wave operations, and a module that has them says so in its shader flags and SFI0" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const none = try emitOne(a, "@compute @workgroup_size(1) fn main() { var x = 1u; }");
+    const none_flags = try flags(none);
+    try std.testing.expectEqual(@as(u64, 0), none_flags.shader & 0x8_0000);
+    try std.testing.expectEqual(@as(u64, 0), none_flags.features & 0x4000);
+    const e = try emitOne(a,
+        \\enable subgroups;
+        \\@group(0) @binding(0) var<storage, read_write> o: array<u32>;
+        \\@compute @workgroup_size(64) fn main(@builtin(local_invocation_index) i: u32, @builtin(subgroup_invocation_id) sid: u32, @builtin(subgroup_size) ss: u32) {
+        \\  let s = i32(i);
+        \\  let f = f32(i);
+        \\  o[0] = subgroupAdd(i) + subgroupMul(i) + subgroupMin(i) + subgroupMax(i) + subgroupAnd(i) + subgroupOr(i) + subgroupXor(i);
+        \\  o[1] = u32(subgroupMin(s)) + u32(subgroupMax(f)) + u32(subgroupAdd(f));
+        \\  o[2] = subgroupInclusiveAdd(i) + subgroupExclusiveAdd(i) + subgroupInclusiveMul(i) + subgroupExclusiveMul(i);
+        \\  o[3] = u32(subgroupAll(i < 9u)) + u32(subgroupAny(i < 9u)) + u32(subgroupElect()) + subgroupBallot(i < 9u).w;
+        \\  o[4] = subgroupBroadcastFirst(i) + subgroupBroadcast(i, 2u) + subgroupShuffle(i, sid) + subgroupShuffleXor(i, 1u) + subgroupShuffleUp(i, 1u) + subgroupShuffleDown(i, 1u);
+        \\  o[5] = ss + quadBroadcast(i, 1u) + quadSwapX(i) + quadSwapY(i) + quadSwapDiagonal(i);
+        \\}
+    );
+    try expectLines(e.listing, &.{
+        "@dx.op.waveGetLaneIndex(i32 111)",
+        "@dx.op.waveGetLaneCount(i32 112)",
+        "@dx.op.waveIsFirstLane(i32 110)",
+        "@dx.op.waveAllTrue(i32 114,",
+        "@dx.op.waveAnyTrue(i32 113,",
+        "call %dx.types.fouri32 @dx.op.waveActiveBallot(i32 116,",
+        "@dx.op.waveReadLaneFirst.i32(i32 118,",
+        "@dx.op.waveReadLaneAt.i32(i32 117,",
+        "@dx.op.quadReadLaneAt.i32(i32 122,",
+        "@dx.op.quadOp.i32(i32 123,",
+        // Sum 0, Product 1, Min 2, Max 3, with the sign: unsigned (1) for a u32, signed (0) for an i32 and a float.
+        "@dx.op.waveActiveOp.i32(i32 119, i32 %1, i8 0, i8 1)",
+        "@dx.op.waveActiveOp.i32(i32 119, i32 %1, i8 3, i8 1)",
+        "@dx.op.waveActiveOp.f32(i32 119, ",
+        "@dx.op.waveActiveBit.i32(i32 120, i32 %1, i8 0)",
+        "@dx.op.waveActiveBit.i32(i32 120, i32 %1, i8 2)",
+        "@dx.op.wavePrefixOp.i32(i32 121, i32 %1, i8 0, i8 1)",
+        "@dx.op.wavePrefixOp.i32(i32 121, i32 %1, i8 1, i8 1)",
+    });
+    const f = try flags(e);
+    try std.testing.expect(f.shader & 0x8_0000 != 0);
+    try std.testing.expect(f.features & 0x4000 != 0);
+    // The lane built-ins and the lane arithmetic of the relative shuffles come from the lane index; a quad swap is `quadOp` in
+    // each direction.
+    for ([_][]const u8{ "i8 0)", "i8 1)", "i8 2)" }) |direction| try expectLines(e.listing, &.{try std.fmt.allocPrint(a, "@dx.op.quadOp.i32(i32 123, i32 %1, {s}", .{direction})});
+    // The module needs no more than shader model 6.0.
+    try std.testing.expectEqual(@as(u64, 0), f.features & 0x4_0000);
+}
+
+test "the subgroup built-ins of a fragment shader are wave operations too, and need no signature element" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const e = try emitOne(arena.allocator(),
+        \\enable subgroups;
+        \\@fragment fn fs(@builtin(subgroup_invocation_id) sid: u32, @builtin(subgroup_size) ss: u32, @builtin(position) p: vec4f) -> @location(0) vec4f {
+        \\  return vec4f(f32(sid), f32(ss), quadSwapX(p.x), subgroupMax(p.y));
+        \\}
+    );
+    try expectLines(e.listing, &.{ "@dx.op.waveGetLaneIndex(i32 111)", "@dx.op.waveGetLaneCount(i32 112)", "@dx.op.quadOp.f32(i32 123,", "@dx.op.waveActiveOp.f32(i32 119," });
+    const f = try flags(e);
+    try std.testing.expect(f.shader & 0x8_0000 != 0 and f.features & 0x4000 != 0);
+    // Only the position input (SV_Position) and the colour output (SV_Target) are signature elements.
+    const isg = e.parts.part("ISG1").?;
+    try std.testing.expectEqual(@as(u32, 1), std.mem.readInt(u32, isg[0..4], .little));
+}
+
+test "atomics in a storage buffer are atomicBinOp and atomicCompareExchange on its handle, at the byte offset" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const e = try emitOne(arena.allocator(),
+        \\struct S { a: u32, b: array<atomic<i32>, 2>, c: atomic<u32> }
+        \\@group(0) @binding(0) var<storage, read_write> s: S;
+        \\@compute @workgroup_size(1) fn main() {
+        \\  atomicStore(&s.c, 1u);
+        \\  let a = atomicLoad(&s.c) + atomicAdd(&s.c, 1u) + atomicSub(&s.c, 2u) + atomicMax(&s.c, 3u) + atomicMin(&s.c, 3u);
+        \\  let b = atomicAnd(&s.c, 3u) + atomicOr(&s.c, 3u) + atomicXor(&s.c, 3u) + atomicExchange(&s.c, 3u);
+        \\  let c = atomicMax(&s.b[1], -1) + atomicMin(&s.b[0], -1);
+        \\  let d = atomicCompareExchangeWeak(&s.c, 1u, 2u);
+        \\  s.a = a + b + u32(c) + d.old_value;
+        \\}
+    );
+    // atomicBinOp's operation: add 0, and 1, or 2 (a load is an or of zero), xor 3, signed min 4, signed max 5, unsigned min 6,
+    // unsigned max 7, exchange 8 (a store); a subtraction adds the negation.
+    try expectLines(e.listing, &.{
+        "i32 78, %dx.types.Handle %0, i32 8, i32 12, i32 undef, i32 undef, i32 1)",
+        "i32 78, %dx.types.Handle %0, i32 2, i32 12, i32 undef, i32 undef, i32 0)",
+        "i32 78, %dx.types.Handle %0, i32 0, i32 12, i32 undef, i32 undef, i32 1)",
+        "sub i32 0, 2",
+        "i32 78, %dx.types.Handle %0, i32 7, i32 12, i32 undef, i32 undef, i32 3)",
+        "i32 78, %dx.types.Handle %0, i32 6, i32 12, i32 undef, i32 undef, i32 3)",
+        "i32 78, %dx.types.Handle %0, i32 1, i32 12, i32 undef, i32 undef, i32 3)",
+        "i32 78, %dx.types.Handle %0, i32 3, i32 12, i32 undef, i32 undef, i32 3)",
+        "i32 78, %dx.types.Handle %0, i32 5, i32 8, i32 undef, i32 undef, i32 -1)",
+        "i32 78, %dx.types.Handle %0, i32 4, i32 4, i32 undef, i32 undef, i32 -1)",
+        "@dx.op.atomicCompareExchange.i32(i32 79, %dx.types.Handle %0, i32 12, i32 undef, i32 undef, i32 1, i32 2)",
+    });
+}
+
+test "atomics in group-shared memory are atomicrmw and cmpxchg, sequentially consistent" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const e = try emitOne(arena.allocator(),
+        \\var<workgroup> w: atomic<u32>;
+        \\var<workgroup> v: array<atomic<i32>, 4>;
+        \\@group(0) @binding(0) var<storage, read_write> out: array<u32, 2>;
+        \\@compute @workgroup_size(4) fn main(@builtin(local_invocation_index) i: u32) {
+        \\  atomicStore(&w, 1u);
+        \\  let a = atomicLoad(&w) + atomicAdd(&w, 1u) + atomicSub(&w, 1u) + atomicMax(&w, 2u) + atomicMin(&w, 2u);
+        \\  let b = atomicAnd(&w, 3u) + atomicOr(&w, 3u) + atomicXor(&w, 3u) + atomicExchange(&w, 3u);
+        \\  let c = atomicMax(&v[i], -1) + atomicMin(&v[i], -1);
+        \\  let d = atomicCompareExchangeWeak(&w, 1u, 2u);
+        \\  out[0] = a + b + u32(c) + d.old_value;
+        \\}
+    );
+    try expectLines(e.listing, &.{
+        "atomicrmw xchg i32 addrspace(3)* @w, i32 1 seq_cst",
+        "atomicrmw or i32 addrspace(3)* @w, i32 0 seq_cst",
+        "atomicrmw add i32 addrspace(3)* @w, i32 1 seq_cst",
+        "atomicrmw sub i32 addrspace(3)* @w, i32 1 seq_cst",
+        "atomicrmw umax i32 addrspace(3)* @w, i32 2 seq_cst",
+        "atomicrmw umin i32 addrspace(3)* @w, i32 2 seq_cst",
+        "atomicrmw and i32 addrspace(3)* @w, i32 3 seq_cst",
+        "atomicrmw xor i32 addrspace(3)* @w, i32 3 seq_cst",
+        "atomicrmw max i32 addrspace(3)*",
+        "atomicrmw min i32 addrspace(3)*",
+        "cmpxchg i32 addrspace(3)* @w, i32 1, i32 2 seq_cst seq_cst",
+        "extractvalue",
+    });
+}
