@@ -799,7 +799,7 @@ fn deliver(rig: *Rig, inj: *touch_inject.Injector, cs: []const touch_inject.Cont
     var quiet: u32 = 0;
     var seen = rig.child.input.pushedTotal();
     const cadence_ms = 8;
-    while (if (cs[0].phase == .up or cs[0].phase == .cancel) waited < 3000 and (rig.child.input.pushedTotal() - before < n or quiet < 50) else waited < cadence_ms) {
+    while (if (cs[0].phase == .up) waited < 3000 and (rig.child.input.pushedTotal() - before < n or quiet < 50) else waited < cadence_ms) {
         sync.sleepMs(4);
         waited += 4;
         _ = rig.host.pump();
@@ -1034,6 +1034,8 @@ fn popPointer(rig: *Rig) !input.PointerEvent {
     };
 }
 
+// Synthesized, not injected: measured 2026-12-08, `InjectSyntheticPointerInput` delivers an up injected with POINTER_FLAG_CANCELED
+// (with or without in-range and in-contact, and an update with it too) without the flag, so only the system's own cancel has it.
 test "pointer: an up with POINTER_FLAG_CANCELED is cancel, out of contact, and the system's leave follows it" {
     var rig = try Rig.initOpts(false);
     defer rig.deinit();
@@ -1073,31 +1075,6 @@ test "pointer: a cancelled mouse up releases the capture its down took" {
     try std.testing.expectEqual(@as(?win32.HWND, null), GetCapture());
     try std.testing.expectEqual(input.PointerPhase.down, (try popPointer(&rig)).phase);
     try std.testing.expectEqual(input.PointerPhase.cancel, (try popPointer(&rig)).phase);
-}
-
-test "touch: an up the system cancels (POINTER_FLAG_CANCELED) is cancel then leave, never up" {
-    var t = try touchRig(1);
-    defer t.rig.deinit();
-    defer t.inj.destroy();
-    t.rig.drain();
-    try report(&t.rig, &t.inj, 1, .down, 0);
-    try report(&t.rig, &t.inj, 1, .update, 1);
-    try report(&t.rig, &t.inj, 1, .cancel, 1);
-    var phases: [16]input.PointerPhase = undefined;
-    var n: usize = 0;
-    while (t.rig.child.input.pop()) |ev| switch (ev) {
-        .pointer => |p| if (p.kind == .touch and p.phase != .move) {
-            if (n == phases.len) return error.TooManyEvents;
-            phases[n] = p.phase;
-            n += 1;
-            if (p.phase == .cancel) {
-                try std.testing.expect(!p.in_contact and !p.buttons.any());
-                try std.testing.expectEqual(@as(f32, 0), p.pressure);
-            }
-        },
-        else => {},
-    };
-    try std.testing.expectEqualSlices(input.PointerPhase, &.{ .enter, .down, .cancel, .leave }, phases[0..n]);
 }
 
 test "multi-touch: 2 contacts never drained across many reports still lose no down or up" {
