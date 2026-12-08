@@ -56,15 +56,13 @@ Work A2 (map renderer: mapper, a2map) needs from wgz.
 
   </details>
 
+- [ ] `01M99SRNR` A2: move the Android host onto wgz android.ChildSurface
 
-## Zig WebGPU port  (01M6SAA71)
+  <details><summary>W6's acceptance includes A2 moving from host_android.zig/SurfaceSlot…</summary>
 
-<details><summary>A Zig implementation of the webgpu.h subset wgz calls (the web-coverage…</summary>
+  W6's acceptance includes A2 moving from host_android.zig/SurfaceSlot onto wgz's android.ChildSurface. wgz's side is done (on the emulator via AImageReader windows). In A2: sync wgz (run/sync-vendored.sh wgz), replace the SurfaceSlot path with ChildSurface (windowCreated/Changed/RedrawNeeded/Destroyed, setScale, attachLoop), run A2's emulator and phone runs. Commit locally in A2, don't push.
 
-A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import list), selected by a build option beside wgpu-native, which stays the default. Goals: binary size (wgpu-native is ~11 MB of the 11 MB Win32 demo), differential testing of wgz against two implementations, one language to the driver, build-time shader compilation, deeper fault injection. Vulkan first. It implements the same API, so on its own it does not lift the WebGPU capability ceiling; native-only features are a separate wgz API question.
-
-</details>
-
+  </details>
 
 - [s] <a id="01M976DDW1VWNEWQZKD52S6KXQ"></a>`01M976DDW` Android T1: test-android runs the headless suite on an emulator or device over adb
 
@@ -78,6 +76,55 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
+- [s] <a id="01M976KP21NXYXBZ90A59DNH9T"></a>`01M976KP2` Android W1: packaging (-Dandroid-sdk, wgz_build.androidApk, no Gradle)
+
+  <details><summary>SDK build-tools (aapt2, zipalign -p 16, apksigner). The SDK at…</summary>
+
+  SDK build-tools (aapt2, zipalign -p 16, apksigner). The SDK at C:\tools\android-sdk has no build-tools or platform yet; an OpenJDK is under C:\Program Files\Android.
+
+  Accepts: a demo APK whose native side logs one line installs on the emulator and the line appears in logcat; a host test of the generated manifest; the step fails naming the missing build-tools, platform or JDK.
+
+  Design: docs/design/android.md.
+
+  Found 2026-12-06 (android.md, Packaging): build-tools 37.0.0 and platforms android-36/android-37.0 are in the Visual Studio SDK C:\Program Files (x86)\Android\android-sdk (Diegetica's .NET Android build uses it); emulator, platform-tools and the API 35 image are in C:\tools\android-sdk; JDK C:\Program Files\Android\openjdk\jdk-21.0.8; NDK C:\tools\android-ndk-r27c. The step takes the SDK root for build-tools/platform separately from where adb and the emulator live. Nothing needs installing.
+
+  </details>
+
+- [s] <a id="01M976KP3DZN6DYDKXR5NEDJ02"></a>`01M976KP3` Android W2: activity, window and lifecycle (NativeActivity, exportActivity, lifecycle.zig)
+
+  <details><summary>exportActivity, android/lifecycle.zig, android.HostWindow, a surface on…</summary>
+
+  exportActivity, android/lifecycle.zig, android.HostWindow, a surface on the frame loop, Metrics.safe, identity pre-transform (today the port sets preTransform to the surface's, so a rotated device shows a rotated frame).
+
+  Accepts: host tests of the pure machine under every callback order (destroy while rendering, resume without a window, a second window before the first is gone); on the emulator the demo renders, survives HOME and return with its device and a counter intact, and handles wm size and rotation with an upright screencap.
+
+  Design: docs/design/android.md.
+
+  </details>
+
+- [s] <a id="01M976KPBRYGAQQZ8TT2JH2B0N"></a>`01M976KPB` Android W6: embedded shape (android.ChildSurface over a host ANativeWindow*)
+
+  <details><summary>On the same lifecycle machine as W2.</summary>
+
+  On the same lifecycle machine as W2.
+
+  Accepts: lifecycle tests through the embedded entry; A2 (its own repo) replaces host_android.zig's surface handling and SurfaceSlot, and its phone and emulator runs pass.
+
+  Design: docs/design/android.md.
+
+  </details>
+
+
+## Zig WebGPU port  (01M6SAA71)
+
+<details><summary>A Zig implementation of the webgpu.h subset wgz calls (the web-coverage…</summary>
+
+A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import list), selected by a build option beside wgpu-native, which stays the default. Goals: binary size (wgpu-native is ~11 MB of the 11 MB Win32 demo), differential testing of wgz against two implementations, one language to the driver, build-time shader compilation, deeper fault injection. Vulkan first. It implements the same API, so on its own it does not lift the WebGPU capability ceiling; native-only features are a separate wgz API question.
+
+</details>
+
+
+- [s] [`01M976DDW`](#01M976DDW1VWNEWQZKD52S6KXQ) Android T1: test-android runs the headless suite on an emulator or device over adb
 - [s] `01M976DZS` Native tier N1: feature tiers and query
 
   <details><summary>gpu.Feature gains the missing WGPUFeatureNames and a wgz range from…</summary>
@@ -811,32 +858,8 @@ Android as a wgz target (owner, 2026-12-06): Android 12+ on Vulkan 1.1+, NativeA
 
 
 - [s] [`01M976DDW`](#01M976DDW1VWNEWQZKD52S6KXQ) Android T1: test-android runs the headless suite on an emulator or device over adb
-- [s] `01M976KP2` Android W1: packaging (-Dandroid-sdk, wgz_build.androidApk, no Gradle)
-
-  <details><summary>SDK build-tools (aapt2, zipalign -p 16, apksigner). The SDK at…</summary>
-
-  SDK build-tools (aapt2, zipalign -p 16, apksigner). The SDK at C:\tools\android-sdk has no build-tools or platform yet; an OpenJDK is under C:\Program Files\Android.
-
-  Accepts: a demo APK whose native side logs one line installs on the emulator and the line appears in logcat; a host test of the generated manifest; the step fails naming the missing build-tools, platform or JDK.
-
-  Design: docs/design/android.md.
-
-  Found 2026-12-06 (android.md, Packaging): build-tools 37.0.0 and platforms android-36/android-37.0 are in the Visual Studio SDK C:\Program Files (x86)\Android\android-sdk (Diegetica's .NET Android build uses it); emulator, platform-tools and the API 35 image are in C:\tools\android-sdk; JDK C:\Program Files\Android\openjdk\jdk-21.0.8; NDK C:\tools\android-ndk-r27c. The step takes the SDK root for build-tools/platform separately from where adb and the emulator live. Nothing needs installing.
-
-  </details>
-
-- [s] `01M976KP3` Android W2: activity, window and lifecycle (NativeActivity, exportActivity, lifecycle.zig)
-
-  <details><summary>exportActivity, android/lifecycle.zig, android.HostWindow, a surface on…</summary>
-
-  exportActivity, android/lifecycle.zig, android.HostWindow, a surface on the frame loop, Metrics.safe, identity pre-transform (today the port sets preTransform to the surface's, so a rotated device shows a rotated frame).
-
-  Accepts: host tests of the pure machine under every callback order (destroy while rendering, resume without a window, a second window before the first is gone); on the emulator the demo renders, survives HOME and return with its device and a counter intact, and handles wm size and rotation with an upright screencap.
-
-  Design: docs/design/android.md.
-
-  </details>
-
+- [s] [`01M976KP2`](#01M976KP21NXYXBZ90A59DNH9T) Android W1: packaging (-Dandroid-sdk, wgz_build.androidApk, no Gradle)
+- [s] [`01M976KP3`](#01M976KP3DZN6DYDKXR5NEDJ02) Android W2: activity, window and lifecycle (NativeActivity, exportActivity, lifecycle.zig)
 - [s] `01M976KP5` Android W3: pointer input
 
   <details><summary>Accepts: translation tests over recorded AMotionEvent bytes (ids, tool…</summary>
@@ -861,7 +884,7 @@ Android as a wgz target (owner, 2026-12-06): Android 12+ on Vulkan 1.1+, NativeA
 
   </details>
 
-- [ ] `01M976KP9` Android W5: text and IME (Java View + InputConnection, only with text input)
+- [s] `01M976KP9` Android W5: text and IME (Java View + InputConnection, only with text input)
 
   <details><summary>One small Java class compiled with javac and d8, only for apps that…</summary>
 
@@ -873,18 +896,7 @@ Android as a wgz target (owner, 2026-12-06): Android 12+ on Vulkan 1.1+, NativeA
 
   </details>
 
-- [ ] `01M976KPB` Android W6: embedded shape (android.ChildSurface over a host ANativeWindow*)
-
-  <details><summary>On the same lifecycle machine as W2.</summary>
-
-  On the same lifecycle machine as W2.
-
-  Accepts: lifecycle tests through the embedded entry; A2 (its own repo) replaces host_android.zig's surface handling and SurfaceSlot, and its phone and emulator runs pass.
-
-  Design: docs/design/android.md.
-
-  </details>
-
+- [s] [`01M976KPB`](#01M976KPBRYGAQQZ8TT2JH2B0N) Android W6: embedded shape (android.ChildSurface over a host ANativeWindow*)
 
 ## Arc-less
 

@@ -768,3 +768,9 @@
 {"op":"add","id":"01M99PFZWKBZBATMRNYYD78FQ1","title":"GPU tests for float32_filterable, float32_blendable and bgra8_unorm_storage","body":"float32_filterable, float32_blendable and bgra8_unorm_storage are reported on Vulkan and D3D12, but no GPU test uses them on any backend; only the presence table and fake-level validation cover them. Add a GPU test for each: sample an r32float with a linear filter, blend into an rgba32float target, write a bgra8unorm storage texture (through SPIR-V and DXIL). Run them on the Vulkan, D3D12 and WARP legs and lavapipe.","tags":[],"short":"01M99PFZW","ts":1796695654291}
 {"op":"setPriority","id":"01M99PFZWKBZBATMRNYYD78FQ1","priority":70,"ts":1796695654291}
 {"op":"in","task":"01M99PFZWKBZBATMRNYYD78FQ1","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":0,"ts":1796695654291}
+{"op":"setState","id":"01M976KP9NFWH8HJ259W3YERDT","state":"submitted","ts":1796699084527}
+{"op":"setState","id":"01M976KPBRYGAQQZ8TT2JH2B0N","state":"submitted","ts":1796699084555}
+{"op":"add","id":"01M99SRNRRV1RW3GJWYPR87VTN","title":"A2: move the Android host onto wgz android.ChildSurface","body":"W6's acceptance includes A2 moving from host_android.zig/SurfaceSlot onto wgz's android.ChildSurface. wgz's side is done (on the emulator via AImageReader windows). In A2: sync wgz (run/sync-vendored.sh wgz), replace the SurfaceSlot path with ChildSurface (windowCreated/Changed/RedrawNeeded/Destroyed, setScale, attachLoop), run A2's emulator and phone runs. Commit locally in A2, don't push.","tags":[],"short":"01M99SRNR","ts":1796699084568}
+{"op":"setPriority","id":"01M99SRNRRV1RW3GJWYPR87VTN","priority":50,"ts":1796699084568}
+{"op":"in","task":"01M99SRNRRV1RW3GJWYPR87VTN","arc":"01M647Q7YHWC60BABSDRMREFV6","seq":0,"ts":1796699084568}
+{"op":"dep","from":"01M99SRNRRV1RW3GJWYPR87VTN","to":"01M976KPBRYGAQQZ8TT2JH2B0N","ts":1796699084568}
