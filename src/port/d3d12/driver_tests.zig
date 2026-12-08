@@ -249,7 +249,9 @@ test "a device that cannot be made, or whose queue, fences or zeroed buffer cann
         .{ .adapters = &.{discrete}, .create_queue_result = d3d.E_OUTOFMEMORY },
         .{ .adapters = &.{discrete}, .fail_method = "CreateFence" },
         .{ .adapters = &.{discrete}, .fail_method = "CreateFence", .fail_after = 1 },
-        .{ .adapters = &.{discrete}, .fail_method = "Map" }, // the zeroed upload buffer, made and mapped last
+        .{ .adapters = &.{discrete}, .fail_method = "Map" }, // the zeroed upload buffer
+        .{ .adapters = &.{discrete}, .fail_method = "CreateCommandSignature" }, // the indirect signatures, made last
+        .{ .adapters = &.{discrete}, .fail_method = "CreateCommandSignature", .fail_after = 2 },
     }) |cfg| {
         fake.reset(cfg);
         const inst = try newInstance(.{});

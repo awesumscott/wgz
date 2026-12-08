@@ -2255,8 +2255,7 @@ fn executeIndirect(this: [*c]dc.ID3D12GraphicsCommandList, sig_com: [*c]dc.ID3D1
 }
 
 /// Executes an `ExecuteIndirect`: the records and count buffers in `INDIRECT_ARGUMENT`, then each record up to the count read (at
-/// most `max`) run as its draw or dispatch, with the constants it leads with. Records a shader may have written run nothing
-/// (`gpu.Buf.shader_written`).
+/// most `max`) run as its plain draw. Records a shader may have written run nothing (`gpu.Buf.shader_written`).
 fn runIndirect(ind: Indirect) void {
     const sig = signatures[ind.sig];
     if (!holds(&resources[ind.args], dc.D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)) return;
@@ -2268,37 +2267,18 @@ fn runIndirect(ind: Indirect) void {
     seen.indirect_executes += 1;
     // A fake runs no shader: records a shader may have written are not known, and run nothing.
     if (gpu.bufs[resources[ind.args].slot].shader_written) return;
+    // The port's pre-pass rewrites every indirect call but a plain draw without constants (`indirect.zig`), so records the CPU
+    // wrote are only ever a plain draw's: the fake runs those and takes no other.
+    if (gpu.bad(ind.call != .draw or ind.call.draw.indexed or sig.constants != 0, @src())) return;
+    var d = ind.call.draw;
     for (0..n) |k| {
         const bytes = gpu.bufferBytes(resources[ind.args].slot, ind.offset + k * sig.stride, sig.stride).?;
-        var w: [8]u32 = undefined;
-        for (0..sig.stride / 4) |j| w[j] = std.mem.readInt(u32, bytes[j * 4 ..][0..4], .little);
-        const a = w[sig.constants..];
+        d.count = std.mem.readInt(u32, bytes[0..4], .little);
+        d.instances = std.mem.readInt(u32, bytes[4..8], .little);
+        d.first = std.mem.readInt(u32, bytes[8..12], .little);
+        d.first_instance = std.mem.readInt(u32, bytes[12..16], .little);
         seen.indirect_records += 1;
-        switch (ind.call) {
-            .dispatch => |template| {
-                var d = template;
-                d.count = a[0..3].*;
-                if (sig.constants != 0) d.constants = w[0..3].*;
-                runDispatch(d);
-            },
-            .draw => |template| {
-                var d = template;
-                if (d.indexed) {
-                    d.count = a[0];
-                    d.instances = a[1];
-                    d.first = a[2];
-                    d.base_vertex = @bitCast(a[3]);
-                    d.first_instance = a[4];
-                } else {
-                    d.count = a[0];
-                    d.instances = a[1];
-                    d.first = a[2];
-                    d.first_instance = a[3];
-                }
-                if (sig.constants != 0) d.constants = w[0..2].*;
-                runDraw(d);
-            },
-        }
+        runDraw(d);
     }
 }
 
@@ -3118,15 +3098,16 @@ fn run(cmd: Cmd) void {
                 while (at < bytes.len) : (at += texel) @memset(bytes[at + pl.off ..][0..pl.size], gpu.discard_byte);
             } else @memset(bytes, gpu.discard_byte);
             seen.discards += 1;
-            // A pass's discards are of its attachments (as Vulkan's store ops are); a resolve target's is its initialization.
-            if (open_pass) |p| {
-                const attached = for (p.colors[0..p.count]) |v| {
-                    if (v.res == dis.res) break true;
-                } else if (p.depth) |v| v.res == dis.res else false;
-                if (attached) gpu.log.discards += 1;
-            } else gpu.log.discards += 1;
+            // The port discards only as it ends a pass: its attachments' (logged, as Vulkan's store ops are) and a resolve target's
+            // (its initialization). The fake takes no other.
+            if (gpu.bad(open_pass == null, @src())) return;
+            const p = open_pass.?;
+            const attached = for (p.colors[0..p.count]) |v| {
+                if (v.res == dis.res) break true;
+            } else if (p.depth) |v| v.res == dis.res else false;
+            if (attached) gpu.log.discards += 1;
             // The open pass's depth-stencil view: the aspect of this plane is not kept.
-            if (open_pass) |p| if (p.record) |at| if (p.depth) |v| if (v.res == dis.res and indexOf(r, v.mip, v.first, s[2]) == dis.sub) {
+            if (p.record) |at| if (p.depth) |v| if (v.res == dis.res and indexOf(r, v.mip, v.first, s[2]) == dis.sub) {
                 if (s[2] == 0) gpu.log.pass_log[at].depth_ops.store = .discard else gpu.log.pass_log[at].stencil_ops.store = .discard;
             };
         },

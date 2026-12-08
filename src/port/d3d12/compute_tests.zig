@@ -532,9 +532,12 @@ test "the fake catches a dispatch with no pipeline, no root signature, another's
     d3d.invoke(cmd.list, "SetPipelineState", .{halPipeline(inc).d3d12.state});
     d3d.invoke(cmd.list, "Dispatch", .{ @as(dc.UINT, 1), @as(dc.UINT, 1), @as(dc.UINT, 1) });
     try expectViolations(v, 1);
-    dev.bindComputePipeline(cmd, halPipeline(info));
+    // The list's pipeline state is `inc`'s, set behind the backend's back, so `info`'s is set directly too.
+    d3d.invoke(cmd.list, "SetPipelineState", .{halPipeline(info).d3d12.state});
+    const wrong_pipeline = gpu.log.last_violation_line;
     dev.dispatch(cmd, 1, 1, 1);
     try expectViolations(v, 1);
+    try t.expect(gpu.log.last_violation_line != wrong_pipeline);
     // Constants of a parameter that holds none, or not all three words of the system constants.
     const words3 = [3]u32{ 1, 2, 3 };
     d3d.invoke(cmd.list, "SetComputeRoot32BitConstants", .{ @as(dc.UINT, 0), @as(dc.UINT, 3), @as(?*const anyopaque, &words3), @as(dc.UINT, 0) });
