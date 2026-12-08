@@ -228,8 +228,8 @@ A feature is reported when the device has it and its slice has landed (what each
 | `shader_f16` | shader model 6.2 and `Native16BitShaderOpsSupported` |
 | `subgroups` | wave intrinsics, when `WaveOps` |
 | `shader_int64`, 64-bit atomics | `Int64ShaderOps`; atomics need shader model 6.6 |
-| mesh shaders | shader model 6.5 and `MeshShaderTier`; with N15's design |
-| ray queries | shader model 6.5 and `RaytracingTier` 1.1; with N16's design |
+| mesh shaders | shader model 6.5 and `MeshShaderTier`; see [mesh-shaders.md](mesh-shaders.md) |
+| ray queries | shader model 6.5 and `RaytracingTier` 1.1; see [ray-queries.md](ray-queries.md) |
 
 ## Selection
 

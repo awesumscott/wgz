@@ -165,7 +165,7 @@ Each slice is done under the gate of `vulkan-backend.md` ("Slices"), tests first
 12. **N12, `shader_f16`.** Depends on N2.
 13. **N13, `subgroups`.** Depends on N2.
 14. **N14, WGSL atomics, then `shader_int64` and 64-bit atomics.** Depends on N2.
-15. **N15, mesh shaders** and **N16, ray queries.** Each starts as a design of its own (shader syntax, API, test device), written when a consumer wants it.
+15. **N15, mesh shaders** and **N16, ray queries.** Each has a design of its own (shader syntax, API, test device, slices): [mesh-shaders.md](mesh-shaders.md) and [ray-queries.md](ray-queries.md).
 
 ## Mesh shaders and ray queries
 
