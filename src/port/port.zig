@@ -130,7 +130,7 @@ test {
     }
     _ = @import("object.zig");
     _ = @import("pipeline_cache.zig");
-    _ = @import("occlusion_tests.zig");
+    _ = @import("vulkan/occlusion_tests.zig");
     _ = @import("vulkan/pipeline_cache_tests.zig");
     _ = @import("errors.zig");
     _ = @import("events.zig");
