@@ -485,7 +485,7 @@ pub fn bindRenderPipeline(_: *Device, cmd: Commands, p: *const hal.RenderPipelin
 /// Binds `buf` from `offset` as vertex buffer `slot`, set at the next draw with the bound pipeline's stride.
 pub fn bindVertexBuffer(_: *Device, cmd: Commands, slot: u32, buf: *const hal.Buffer, offset: u64) void {
     const b = &buf.d3d12;
-    cmd.vertex[slot] = .{ .address = d3d.invoke(b.resource, "GetGPUVirtualAddress", .{}) + offset, .size = @intCast(b.size - offset) };
+    cmd.vertex[slot] = .{ .address = d3d.invoke(b.resource, "GetGPUVirtualAddress", .{}) + offset, .size = d3d_buffer.viewSize(b.size, offset) };
     cmd.vertex_dirty |= @as(u32, 1) << @intCast(slot);
 }
 
@@ -494,7 +494,7 @@ pub fn bindIndexBuffer(_: *Device, cmd: Commands, buf: *const hal.Buffer, offset
     const b = &buf.d3d12;
     const view: dc.D3D12_INDEX_BUFFER_VIEW = .{
         .BufferLocation = d3d.invoke(b.resource, "GetGPUVirtualAddress", .{}) + offset,
-        .SizeInBytes = @intCast(b.size - offset),
+        .SizeInBytes = d3d_buffer.viewSize(b.size, offset),
         .Format = if (f == .uint16) dc.DXGI_FORMAT_R16_UINT else dc.DXGI_FORMAT_R32_UINT,
     };
     d3d.invoke(cmd.list, "IASetIndexBuffer", .{&view});
