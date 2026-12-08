@@ -387,6 +387,7 @@ test "storage texture formats add exactly their capabilities" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const template =
+        \\requires texture_formats_tier1;
         \\@group(0) @binding(0) var t: texture_storage_2d<FMT, write>;
         \\fn take(c: texture_storage_2d<FMT, write>) {}
         \\@compute @workgroup_size(1) fn main() { take(t); }
@@ -397,6 +398,8 @@ test "storage texture formats add exactly their capabilities" {
         .{ .fmt = "r32sint", .image = .R32i, .extended = false, .no_format = false },
         .{ .fmt = "rg32float", .image = .Rg32f, .extended = true, .no_format = false },
         .{ .fmt = "rg11b10ufloat", .image = .R11fG11fB10f, .extended = true, .no_format = false },
+        .{ .fmt = "r16unorm", .image = .R16, .extended = true, .no_format = false },
+        .{ .fmt = "rgba16snorm", .image = .Rgba16Snorm, .extended = true, .no_format = false },
         .{ .fmt = "bgra8unorm", .image = .Unknown, .extended = false, .no_format = true },
     };
     for (cases) |c| {

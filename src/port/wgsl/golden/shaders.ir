@@ -1277,6 +1277,34 @@ fn#0 "main"(id: vec3<u32>) {
 entry compute "main" fn#0 workgroup_size(4, 4, 1)
   in param 0 builtin(global_invocation_id) : vec3<u32>
   resources @0
+=== shader storage_r16unorm ===
+global @0 "out" handle write group(0) binding(0) : texture_storage_2d<r16unorm, write>
+fn#0 "main"(id: vec3<u32>) {
+  %0 = param 0 : vec3<u32>
+  %1 = global_ptr @0 "out" : ptr<handle, texture_storage_2d<r16unorm, write>, write>
+  %2 = load %1 : texture_storage_2d<r16unorm, write>
+  %3 = swizzle %0 .xy : vec2<u32>
+  %4 = convert %3 : vec2<i32>
+  %5 = access_const %0 [0] : u32
+  %6 = access_const %0 [1] : u32
+  %7 = const 8u : u32
+  %8 = mul %6 %7 : u32
+  %9 = add %5 %8 : u32
+  %10 = const 1000u : u32
+  %11 = mul %9 %10 : u32
+  %12 = convert %11 : f32
+  %13 = const 65535.0f : f32
+  %14 = div %12 %13 : f32
+  %15 = const 0.0f : f32
+  %16 = const 0.0f : f32
+  %17 = const 0.0f : f32
+  %18 = compose %14 %15 %16 %17 : vec4<f32>
+  store_texel %2 %4 %18
+  return
+}
+entry compute "main" fn#0 workgroup_size(4, 4, 1)
+  in param 0 builtin(global_invocation_id) : vec3<u32>
+  resources @0
 === shader msaa ===
 struct VO size 32 align 16 { pos: vec4<f32> @0, color: vec4<f32> @16, }
 fn#0 "vs"(i: u32, inst: u32) -> VO {

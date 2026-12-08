@@ -8,7 +8,8 @@
 //!
 //! Tint's messages and positions are used wherever Tint rejects. Where only naga rejects the message is ours, in Tint's
 //! style: array strides and struct members in `uniform` (naga is stricter than the spec's relaxed layout Tint ships),
-//! workgroup sizes above 16384, `@builtin` depth modes, `workgroup_index`, and the 16-bit norm texel formats. Where only Tint
+//! workgroup sizes above 16384, `@builtin` depth modes, `workgroup_index`, and the 16-bit norm texel formats without `requires
+//! texture_formats_tier1` (in the style of Tint's language-feature messages). Where only Tint
 //! rejects (integral IO without `flat`, `read_write` storage in the vertex stage, `@location` in compute) its message is used.
 //!
 //! The result is `Interface`: every module-scope `var` with its address space, access, type and binding, and every entry point

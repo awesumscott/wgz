@@ -268,6 +268,9 @@ pub const storage_r32float = storageWrite("r32float", "vec4f(f32(id.x) + f32(id.
 /// Writes an `r8unorm` storage texture.
 pub const storage_r8unorm = storageWrite("r8unorm", "vec4f(f32(id.x) / 255.0, 0.0, 0.0, 0.0)");
 
+/// Writes an `r16unorm` storage texture, which a module may name only when it requires `texture_formats_tier1`.
+pub const storage_r16unorm = "requires texture_formats_tier1;\n" ++ storageWrite("r16unorm", "vec4f(f32((id.x + id.y * 8u) * 1000u) / 65535.0, 0.0, 0.0, 0.0)");
+
 /// Two instanced triangles at depths 0.3 (red) and 0.7 (blue), for the MSAA test.
 pub const msaa =
     \\struct VO { @builtin(position) pos: vec4f, @location(0) color: vec4f }

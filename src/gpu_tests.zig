@@ -418,6 +418,21 @@ test "compute: write an r8unorm storage texture (needs texture-formats-tier1)" {
     try std.testing.expectEqual(@as(usize, 0), h.error_count);
 }
 
+test "compute: write an r16unorm storage texture from a module that requires texture_formats_tier1" {
+    var h: Headless = undefined;
+    try startHeadless(&h, .{ .optional_features = &.{.texture_formats_tier1} });
+    defer h.deinit();
+    if (!h.has(.texture_formats_tier1)) {
+        return error.SkipZigTest;
+    }
+    const bytes = try storageTextureRun(&h, .r16_unorm, wgz_shaders.storage_r16unorm);
+    defer alloc.free(bytes);
+    const vals = std.mem.bytesAsSlice(u16, bytes);
+    for (0..8) |y| for (0..8) |x|
+        try std.testing.expectEqual(@as(u16, @intCast((x + y * 8) * 1000)), vals[y * 8 + x]);
+    try std.testing.expectEqual(@as(usize, 0), h.error_count);
+}
+
 /// Errors a bind group layout with one read-write `rgba8unorm` storage texture reports on a device made with `features`.
 fn readWriteRgba8Errors(features: []const gpu.Feature) !?usize {
     var h: Headless = undefined;

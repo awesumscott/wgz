@@ -124,6 +124,11 @@ const naga_refuses = [_]struct { case: []const u8, message: []const u8, reason: 
         .message = workgroup_refusal,
         .reason = workgroup_reason,
     },
+    .{
+        .case = "interface/accept_storage_texture_16_bit_formats_with_requires",
+        .message = "Capability Capabilities(STORAGE_TEXTURE_16BIT_NORM_FORMATS) is not supported",
+        .reason = "the 16-bit normalised storage formats need the device's texture_formats_tier1, which the rig's lavapipe device lacks, so naga's validator leaves the capability off",
+    },
 };
 
 const workgroup_refusal = "Initializer can't be used with address space WorkGroup";

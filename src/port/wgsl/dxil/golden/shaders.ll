@@ -3299,6 +3299,62 @@ attributes #2 = { nounwind }
 !20 = void ()* @main
 !21 = !"main"
 !22 = !{!20, !21, null, !16, !19}
+=== shader storage_r16unorm ===
+; entry main (compute)
+%"class.RWTexture2D<float>" = type { float }
+%dx.types.Handle = type { i8* }
+
+define void @main() {
+bb0:
+  %0 = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 1, i32 0, i32 0, i1 false)
+  %1 = call i32 @dx.op.threadId.i32(i32 93, i32 0)
+  %2 = call i32 @dx.op.threadId.i32(i32 93, i32 1)
+  %3 = call i32 @dx.op.threadId.i32(i32 93, i32 2)
+  %4 = mul i32 %2, 8
+  %5 = add i32 %1, %4
+  %6 = mul i32 %5, 1000
+  %7 = uitofp i32 %6 to float
+  %8 = fdiv float %7, 65535
+  call void @dx.op.textureStore.f32(i32 67, %dx.types.Handle %0, i32 %1, i32 %2, i32 undef, float %8, float 0, float 0, float 0, i8 15)
+  ret void
+}
+
+declare %dx.types.Handle @dx.op.createHandle(i32, i8, i32, i32, i1) #0
+declare i32 @dx.op.threadId.i32(i32, i32) #1
+declare void @dx.op.textureStore.f32(i32, %dx.types.Handle, i32, i32, i32, float, float, float, float, i8) #2
+
+attributes #0 = { nounwind readonly }
+attributes #1 = { nounwind readnone }
+attributes #2 = { nounwind }
+
+!dx.version = !{!2}
+!dx.valver = !{!4}
+!dx.shaderModel = !{!7}
+!dx.resources = !{!16}
+!dx.entryPoints = !{!22}
+!0 = i32 1
+!1 = i32 0
+!2 = !{!0, !1}
+!3 = i32 10
+!4 = !{!0, !3}
+!5 = !"cs"
+!6 = i32 6
+!7 = !{!5, !6, !1}
+!8 = i1 false
+!9 = %"class.RWTexture2D<float>"* undef
+!10 = !"out"
+!11 = i32 9
+!12 = !{!1, !11}
+!13 = i32 2
+!14 = !{!1, !9, !10, !1, !1, !0, !13, !8, !8, !8, !12}
+!15 = !{!14}
+!16 = !{null, !15, null, null}
+!17 = i32 4
+!18 = !{!17, !17, !0}
+!19 = !{!17, !18}
+!20 = void ()* @main
+!21 = !"main"
+!22 = !{!20, !21, null, !16, !19}
 === shader msaa ===
 ; entry vs (vertex)
 %wgz.system = type { [2 x i32] }
