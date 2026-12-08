@@ -968,11 +968,13 @@ Android as a wgz target (owner, 2026-12-06): Android 12+ on Vulkan 1.1+, NativeA
 
   </details>
 
-- [ ] `01M9888HZ` Linux: report the desktop's wheel settings (lines/chars per notch) instead of the fixed 3/3 default
+- [s] `01M9888HZ` Linux: report the desktop's wheel settings (lines/chars per notch) instead of the fixed 3/3 default
 
   <details><summary>From prism (2026-12-07, task 01M970B9E): wgz.linux has no…</summary>
 
   From prism (2026-12-07, task 01M970B9E): wgz.linux has no wheel-settings query, so prism's desktop host gets the default 3 lines and 3 characters a notch. Read the desktop's setting where one exists (e.g. XSETTINGS / GSettings org.gnome.desktop.peripherals.mouse; KDE kcminputrc WheelScrollLines) or document that Linux has no portable source.
+
+  Built (92215a3): KDE's WheelScrollLines under [KDE] in kdeglobals ($XDG_CONFIG_HOME, then $XDG_CONFIG_DIRS) becomes lines_per_notch. GNOME's schemas and XSETTINGS have no wheel-step key, so those stay 3/3, as does chars_per_notch everywhere. The value is read at window creation and by the new ChildWindow.refreshSystem(), which hosts call (for example on focus) because Linux has no change notice. The kdeglobals placement comes from community reports and is untested on a real Plasma; the hands-on Linux pass (01M8XF5N2) should check it.
 
   </details>
 
