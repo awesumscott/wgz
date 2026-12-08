@@ -1030,14 +1030,14 @@ fn fakePointerInfo(id: u32, pi: *win32.POINTER_INFO) callconv(.winapi) i32 {
 
 extern "user32" fn GetCapture() callconv(.winapi) ?win32.HWND;
 
-/// A hidden rig whose pointer messages come from `fakePointerInfo`. `SendMessage` of a `WM_POINTER*` is refused (error 87) by a
-/// process that is not per-monitor DPI aware, which another test (the capture one, skipped where DWM composes slowly) otherwise sets.
+/// A hidden rig whose pointer messages come from `fakePointerInfo`.
 fn initFakePointer() !Rig {
-    win32.setProcessPerMonitorDpiAware();
     var rig = try Rig.initOpts(false);
     rig.child.pointer_source = fakePointerInfo;
     return rig;
 }
+
+extern "user32" fn GetWindowLongPtrW(win32.HWND, i32) callconv(.winapi) isize;
 
 /// Sends `msg` for pointer 7 of `kind` (a POINTER_INPUT_TYPE) with `flags`, as `GetPointerInfo` would describe it.
 fn sendPointer(rig: *Rig, msg: u32, kind: u32, flags: u32, change: u32) void {
@@ -1045,7 +1045,11 @@ fn sendPointer(rig: *Rig, msg: u32, kind: u32, flags: u32, change: u32) void {
     fake_pointer.pointerType = kind;
     fake_pointer.pointerFlags = flags;
     fake_pointer.ButtonChangeType = change;
-    rig.send(msg, 7, 0);
+    // Straight to the window procedure: `SendMessage` of a `WM_POINTER*` is refused by Windows (error 87) in a process that has run
+    // other tests first (measured on the wgpu_native leg, whose tests share one process; the port runs each in its own), and
+    // `fake_pointer` stands in for the pointer the system would have to know.
+    const proc: WNDPROC = @ptrFromInt(@as(usize, @bitCast(GetWindowLongPtrW(rig.child.hwnd, GWLP_WNDPROC))));
+    _ = CallWindowProcW(proc, rig.child.hwnd, msg, 7, 0);
 }
 
 fn popPointer(rig: *Rig) !input.PointerEvent {
