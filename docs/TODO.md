@@ -871,7 +871,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M9BVZ81` wgpu_native leg: naga refuses N11/N12 SPIR-V (2 tests fail)
+- [s] `01M9BVZ81` wgpu_native leg: naga refuses N11/N12 SPIR-V (2 tests fail)
 
   <details><summary>Found by the gate-fix lane after merging N11/N12: `zig build…</summary>
 
