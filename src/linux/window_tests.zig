@@ -875,3 +875,56 @@ test "a connection that can no longer send closes the host and a foreign child a
     _ = linux.shutdown(child.conn.fd, 1);
     try T.expect(!child.pump());
 }
+
+var fake_wheel: win.wheel.Wheel = .{};
+
+fn fakeWheelSource(_: std.mem.Allocator) win.wheel.Wheel {
+    return fake_wheel;
+}
+
+test "wheel settings: read at creation, re-read by refreshSystem, an event and hook call only when they change, kept through a resize" {
+    const rig = try Rig.start(.{});
+    defer rig.stop();
+    const host = try HostWindow.create(T.allocator, "t", 100, 100, false, .auto);
+    defer host.destroy();
+    fake_wheel = .{ .lines = 7, .chars = 3 };
+    const child = try ChildWindow.create(T.allocator, .{ .host = host }, .{ .width = 100, .height = 100, .wheel_source = fakeWheelSource });
+    defer child.destroy();
+    var seen: Seen = .{};
+    child.setMetricsHook(Seen.onMetrics, &seen);
+    try T.expectEqual(@as(u32, 7), child.metrics().lines_per_notch);
+    try T.expectEqual(@as(u32, 3), child.metrics().chars_per_notch);
+
+    child.refreshSystem();
+    try T.expectEqual(@as(usize, 0), seen.metrics_calls);
+
+    fake_wheel = .{ .lines = 1, .chars = 5 };
+    child.refreshSystem();
+    try T.expectEqual(@as(usize, 1), seen.metrics_calls);
+    try T.expectEqual(@as(u32, 1), seen.last.lines_per_notch);
+    try T.expectEqual(@as(u32, 5), seen.last.chars_per_notch);
+    try T.expectEqual(@as(u32, 100), seen.last.width);
+    var evs: [4]input.InputEvent = undefined;
+    try T.expectEqual(@as(usize, 1), drain(child, &evs));
+    try T.expectEqual(@as(u32, 1), evs[0].metrics.lines_per_notch);
+
+    host.resizeClient(120, 90);
+    try T.expectEqual(@as(u32, 1), child.metrics().lines_per_notch);
+    try T.expectEqual(@as(u32, 120), child.metrics().width);
+}
+
+test "with no config the default wheel source gives 3 and 3" {
+    const rig = try Rig.start(.{});
+    defer rig.stop();
+    const host = try HostWindow.create(T.allocator, "t", 100, 100, false, .auto);
+    defer host.destroy();
+    const none = struct {
+        fn f(a: std.mem.Allocator) win.wheel.Wheel {
+            return win.wheel.readDirs(a, &.{"/nonexistent/dir"});
+        }
+    };
+    const child = try ChildWindow.create(T.allocator, .{ .host = host }, .{ .width = 100, .height = 100, .wheel_source = none.f });
+    defer child.destroy();
+    try T.expectEqual(@as(u32, 3), child.metrics().lines_per_notch);
+    try T.expectEqual(@as(u32, 3), child.metrics().chars_per_notch);
+}

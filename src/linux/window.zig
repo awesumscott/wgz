@@ -14,7 +14,8 @@
 //! Metrics: `refresh_ns` is the refresh interval of the RANDR CRTC under the window's centre (0 when unknown: no RANDR, an
 //! output without a rate, a window off every output), read again when the window moves or resizes and on RANDR's change events.
 //! `width` and `height` are the child's size in physical pixels, `scale` is `Xft.dpi` / 96 from the root window's
-//! `RESOURCE_MANAGER` (1 when it sets none), followed as that property changes. An unmapped (iconified) window, or one whose host
+//! `RESOURCE_MANAGER` (1 when it sets none), followed as that property changes. `lines_per_notch` is KDE's `WheelScrollLines`
+//! (`wheel.zig`), read at creation and by `refreshSystem`; `chars_per_notch` and any desktop without the setting are 3. An unmapped (iconified) window, or one whose host
 //! is unmapped, has 0 x 0 metrics, as a minimised Win32 window does, until it is mapped again.
 const std = @import("std");
 const linux = std.os.linux;
@@ -30,6 +31,7 @@ const xi2 = @import("x11_xi2.zig");
 const randr = @import("x11_randr.zig");
 const ime_mod = @import("ime.zig");
 const sync = @import("wgz_input").sync;
+pub const wheel = @import("wheel.zig");
 
 /// X11 test support for tests of programs that use these windows: an Xvfb of the test's own, XTEST input, `GetImage` pixels and
 /// close requests (see `testing.zig`).
@@ -78,6 +80,9 @@ pub const ChildOptions = struct {
     /// the application draws the composition; off, the daemon draws it itself at the `setTextInput` rectangle. Fixed for the
     /// window's life.
     preedit: bool = false,
+    /// Where the wheel settings come from (`wheel.read`: KDE's `kdeglobals`). A seam for tests, which must not depend on the
+    /// machine's config files.
+    wheel_source: *const fn (std.mem.Allocator) wheel.Wheel = wheel.read,
 };
 
 /// What a keyboard child selects beyond the window's own events.
@@ -141,6 +146,10 @@ pub const ChildWindow = struct {
     host_unmapped: bool = false,
     scale_bits: std.atomic.Value(u32),
     refresh_ns_: std.atomic.Value(u32) = .init(0),
+    lines_: std.atomic.Value(u32) = .init(3),
+    chars_: std.atomic.Value(u32) = .init(3),
+    /// `ChildOptions.wheel_source`.
+    wheel_source: *const fn (std.mem.Allocator) wheel.Wheel = wheel.read,
     /// RANDR, for `refresh_ns_`; null when the server has none.
     randr: ?randr.Randr = null,
     /// Where the window was last seen, in its parent's coordinates, to tell a move.
@@ -269,6 +278,10 @@ pub const ChildWindow = struct {
         self.pos_y = clampI16(opts.y);
         self.randr = try randr.Randr.init(conn);
         self.refresh_ns_.store(self.displayRefresh(), .release);
+        self.wheel_source = opts.wheel_source;
+        const w = self.wheel_source(self.alloc);
+        self.lines_.store(w.lines, .release);
+        self.chars_.store(w.chars, .release);
         if (opts.keyboard) self.xkb = try x11_xkb.Xkb.init(conn); // last, so nothing after it can fail and leak its keymap
     }
 
@@ -330,7 +343,21 @@ pub const ChildWindow = struct {
             .height = self.height_.load(.acquire),
             .scale = @bitCast(self.scale_bits.load(.acquire)),
             .refresh_ns = self.refresh_ns_.load(.acquire),
+            .lines_per_notch = self.lines_.load(.acquire),
+            .chars_per_notch = self.chars_.load(.acquire),
         };
+    }
+
+    /// Reads the wheel settings again and, when they differ, publishes `metrics`. They are read when the window is created and
+    /// here only: Linux has no change notice for them, so a host that wants to follow the desktop's setting calls this (say
+    /// when the window gains focus). Window thread.
+    pub fn refreshSystem(self: *ChildWindow) void {
+        const w = self.wheel_source(self.alloc);
+        var m = self.metrics();
+        if (w.lines == m.lines_per_notch and w.chars == m.chars_per_notch) return;
+        m.lines_per_notch = w.lines;
+        m.chars_per_notch = w.chars;
+        self.publish(m);
     }
 
     /// For a child of a foreign window: reads and handles what the server sent, without blocking. Returns false once the
@@ -552,6 +579,8 @@ pub const ChildWindow = struct {
         self.height_.store(m.height, .release);
         self.scale_bits.store(@bitCast(m.scale), .release);
         self.refresh_ns_.store(m.refresh_ns, .release);
+        self.lines_.store(m.lines_per_notch, .release);
+        self.chars_.store(m.chars_per_notch, .release);
         _ = self.input.push(.{ .metrics = m });
         if (self.hook) |h| h(self.hook_ctx, m);
     }
