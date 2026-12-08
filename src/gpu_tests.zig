@@ -319,12 +319,12 @@ test "compute: two-row matrices in a uniform buffer, read whole, by column and t
     try std.testing.expectEqual(@as(usize, 0), h.error_count);
 }
 
-/// Dispatches the compute shader `code` (see `wgz_shaders.storage_*`) that writes a storage texture of `format`
-/// and returns the readback.
-fn storageTextureRun(h: *Headless, format: gpu.TextureFormat, code: gpu.ShaderCode) ![]u8 {
+/// Dispatches the compute shader `code` (see `wgz_shaders.storage_*`) over an 8x8 storage texture of `format` bound with
+/// `access`, `dispatches` times in one pass, and returns the readback.
+fn storageTextureRun(h: *Headless, format: gpu.TextureFormat, access: gpu.StorageTextureAccess, dispatches: u32, code: gpu.ShaderCode) ![]u8 {
     const module = try h.device.createShaderModule(.{ .code = code });
     defer module.deinit();
-    const bgl = try h.device.createBindGroupLayout(.{ .entries = &.{.storageTexture(0, .{ .compute = true }, .write_only, format, .@"2d")} });
+    const bgl = try h.device.createBindGroupLayout(.{ .entries = &.{.storageTexture(0, .{ .compute = true }, access, format, .@"2d")} });
     defer bgl.deinit();
     const layout = try h.device.createPipelineLayout(.{ .bind_group_layouts = &.{bgl} });
     defer layout.deinit();
@@ -341,7 +341,7 @@ fn storageTextureRun(h: *Headless, format: gpu.TextureFormat, code: gpu.ShaderCo
     const pass = try enc.beginComputePass(.{});
     pass.setPipeline(pipe);
     pass.setBindGroup(0, group);
-    pass.dispatchWorkgroups(2, 2, 1);
+    for (0..dispatches) |_| pass.dispatchWorkgroups(2, 2, 1);
     pass.end();
     pass.deinit();
     try h.submitAndWait(enc);
@@ -352,7 +352,7 @@ test "compute: write an r32float storage texture" {
     var h: Headless = undefined;
     try startHeadless(&h, .{});
     defer h.deinit();
-    const bytes = try storageTextureRun(&h, .r32_float, wgz_shaders.storage_r32float);
+    const bytes = try storageTextureRun(&h, .r32_float, .write_only, 1, wgz_shaders.storage_r32float);
     defer alloc.free(bytes);
     const vals = std.mem.bytesAsSlice(f32, bytes);
     for (0..8) |y| for (0..8) |x|
@@ -367,10 +367,22 @@ test "compute: write an r8unorm storage texture (needs texture-formats-tier1)" {
     if (!h.has(.texture_formats_tier1)) {
         return error.SkipZigTest;
     }
-    const bytes = try storageTextureRun(&h, .r8_unorm, wgz_shaders.storage_r8unorm);
+    const bytes = try storageTextureRun(&h, .r8_unorm, .write_only, 1, wgz_shaders.storage_r8unorm);
     defer alloc.free(bytes);
     for (0..8) |y| for (0..8) |x|
         try std.testing.expectEqual(@as(u8, @intCast(x)), bytes[y * 8 + x]);
+    try std.testing.expectEqual(@as(usize, 0), h.error_count);
+}
+
+test "compute: read and write an rgba8unorm storage texture, twice in one pass (needs texture-formats-tier2)" {
+    var h: Headless = undefined;
+    try startHeadless(&h, .{ .optional_features = &.{.texture_formats_tier2} });
+    defer h.deinit();
+    if (!h.has(.texture_formats_tier2)) return error.SkipZigTest;
+    const bytes = try storageTextureRun(&h, .rgba8_unorm, .read_write, 2, wgz_shaders.storage_rgba8unorm_rw);
+    defer alloc.free(bytes);
+    for (0..8) |y| for (0..8) |x|
+        try std.testing.expectEqualSlices(u8, &.{ @intCast(2 * x), @intCast(2 * y), 2, 2 }, bytes[(y * 8 + x) * 4 ..][0..4]);
     try std.testing.expectEqual(@as(usize, 0), h.error_count);
 }
 
@@ -752,16 +764,14 @@ test "createShaderModule refuses unavailable code and a requirement the device l
     module.deinit();
 }
 
-/// The features the port must report on the devices wgz is tested on (docs/design/native-features.md, "Presence table"):
-/// lavapipe on Linux and the Intel Arc 140T on Windows, measured. A slice that lands a feature adds it to the rows of the
-/// devices that have it, so a test that skips itself for want of the feature fails there instead.
-/// The features the port reports per device and backend (`docs/design/native-features.md`, the presence table). D3D12 reports a
-/// feature once its D10 lowering lands (`docs/design/d3d12-backend.md`, "Native features on D3D12").
+/// The features the port must report on the devices wgz is tested on (`docs/design/native-features.md`, "Presence, measured"):
+/// lavapipe on Linux, the Intel Arc 140T on Vulkan, and the Arc and WARP on D3D12. A slice that lands a feature adds it to the
+/// rows of the devices that have it, so a test that skips itself for want of the feature fails there instead.
 const presence = [_]struct { name: []const u8, backend: gpu.BackendType, features: []const gpu.Feature }{
     .{ .name = "llvmpipe", .backend = .vulkan, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage } },
     .{ .name = "Arc(TM) 140T", .backend = .vulkan, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .texture_formats_tier1, .texture_formats_tier2, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage } },
-    .{ .name = "Arc(TM) 140T", .backend = .d3d12, .features = &.{ .timestamp_query, .depth32_float_stencil8 } },
-    .{ .name = "Microsoft Basic Render Driver", .backend = .d3d12, .features = &.{ .timestamp_query, .depth32_float_stencil8 } },
+    .{ .name = "Arc(TM) 140T", .backend = .d3d12, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .texture_formats_tier1, .texture_formats_tier2, .rg11b10_ufloat_renderable, .depth32_float_stencil8 } },
+    .{ .name = "Microsoft Basic Render Driver", .backend = .d3d12, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .texture_formats_tier1, .texture_formats_tier2, .rg11b10_ufloat_renderable, .depth32_float_stencil8 } },
 };
 
 test "the port reports the presence table's features on lavapipe, the Arc and WARP" {

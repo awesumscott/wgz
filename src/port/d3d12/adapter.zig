@@ -251,11 +251,20 @@ pub const Adapter = struct {
 
     /// The features whose slice has landed and the device has (`docs/design/d3d12-backend.md`, "Native features on D3D12"): with
     /// textures, `depth32float-stencil8` where the format is offered; with queries, `timestamp-query` where the direct queue has
-    /// timestamps.
+    /// timestamps, and with it `timestamp-query-inside-passes` (`EndQuery` may be recorded between any two draws or dispatches);
+    /// `rg11b10ufloat-renderable`, `texture-formats-tier1` and `-tier2` from the format table's tiers (`format.tier1Supported`),
+    /// where a storage format counts as usable in shaders when it has typed UAV loads, since a read-only storage texture is a UAV
+    /// the shader loads from (`wgsl/dxil/resources.zig`).
     pub fn features(self: *const Adapter) FeatureSet {
+        const fs = &self.desc.formats;
         var out: FeatureSet = .empty;
-        if (format.depth32Stencil8Supported(&self.desc.formats)) out.insert(.depth32_float_stencil8);
-        if (self.desc.timestamp_frequency != 0) out.insert(.timestamp_query);
+        if (format.depth32Stencil8Supported(fs)) out.insert(.depth32_float_stencil8);
+        if (self.desc.timestamp_frequency != 0) out.setUnion(.initMany(&.{ .timestamp_query, .timestamp_query_inside_passes }));
+        if (format.rg11b10RenderableSupported(fs)) out.insert(.rg11b10_ufloat_renderable);
+        if (format.tier1Supported(fs, format.tier1StorageLoadable(fs))) {
+            out.insert(.texture_formats_tier1);
+            if (format.tier2Supported(fs)) out.insert(.texture_formats_tier2);
+        }
         return out;
     }
 
@@ -386,9 +395,9 @@ test "a candidate and an identity carry the name, the type, the ids and the driv
     try t.expectEqual(@as(u32, 0x1414), id.vendor_id);
     try t.expectEqual(@as(u32, 0x8c), id.device_id);
     try t.expectEqual(@as(c.WGPUBackendType, c.WGPUBackendType_D3D12), id.backend);
-    // The formats are the described ones; with depth32float-stencil8 among them, so is its feature. Timestamps come with a queue
-    // that has a timestamp frequency.
-    try t.expect(a.features().eql(.initOne(.timestamp_query)));
+    // The formats are the described ones; with depth32float-stencil8 among them, so is its feature. Timestamps, inside passes
+    // too, come with a queue that has a timestamp frequency.
+    try t.expect(a.features().eql(.initMany(&.{ .timestamp_query, .timestamp_query_inside_passes })));
     try t.expect(format.resolve(c.WGPUTextureFormat_R32Float, &a.formats()) == null);
     a.desc.formats.set(c.WGPUTextureFormat_Depth32FloatStencil8, .{ .native = dc.DXGI_FORMAT_D32_FLOAT_S8X24_UINT, .caps = .initMany(&.{ .sampled, .depth_stencil_attachment }) });
     a.desc.timestamp_frequency = 0;
@@ -397,6 +406,49 @@ test "a candidate and an identity carry the name, the type, the ids and the driv
     try t.expect(format.resolve(c.WGPUTextureFormat_Depth32FloatStencil8, &a.formats()) != null);
     try t.expect(a.shaderLacks(.{}) == null);
     try t.expect(a.presentLack() == null);
+}
+
+/// A device that supports every bit of every format, but for `weak`, which lacks `s1_off` and `s2_off`.
+const Supports = struct {
+    weak: d3d_format.Dxgi = dc.DXGI_FORMAT_UNKNOWN,
+    s1_off: u32 = 0,
+    s2_off: u32 = 0,
+
+    pub fn support(self: Supports, f: d3d_format.Dxgi) ?d3d_format.Support {
+        if (f == self.weak) return .{ .s1 = ~self.s1_off, .s2 = ~self.s2_off };
+        return .{ .s1 = ~@as(u32, 0), .s2 = ~@as(u32, 0) };
+    }
+};
+
+fn featuresWith(s: Supports, timestamps: bool) FeatureSet {
+    var a: Adapter = .{ .instance = undefined, .desc = named("gpu") };
+    a.desc.formats = d3d_format.formatsOf(s);
+    a.desc.timestamp_frequency = if (timestamps) 10_000_000 else 0;
+    return a.features();
+}
+
+test "timestamps inside passes come with timestamps: EndQuery is allowed between draws and dispatches" {
+    try t.expect(featuresWith(.{}, true).supersetOf(.initMany(&.{ .timestamp_query, .timestamp_query_inside_passes })));
+    const none = featuresWith(.{}, false);
+    try t.expect(!none.contains(.timestamp_query) and !none.contains(.timestamp_query_inside_passes));
+}
+
+test "the texture format tiers follow typed UAV store and load of their formats, and rg11b10ufloat-renderable its blending" {
+    const uav_load: u32 = dc.D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD;
+    var set = featuresWith(.{}, true);
+    try t.expect(set.supersetOf(.initMany(&.{ .rg11b10_ufloat_renderable, .texture_formats_tier1, .texture_formats_tier2 })));
+    // A read-write format without typed UAV loads: tier1 stays, tier2 goes.
+    set = featuresWith(.{ .weak = dc.DXGI_FORMAT_R32G32B32A32_UINT, .s2_off = uav_load }, true);
+    try t.expect(set.contains(.texture_formats_tier1) and !set.contains(.texture_formats_tier2));
+    // A tier1 storage format without typed UAV loads: neither, since a read-only storage texture is a UAV the shader loads from.
+    set = featuresWith(.{ .weak = dc.DXGI_FORMAT_R8G8_UNORM, .s2_off = uav_load }, true);
+    try t.expect(!set.contains(.texture_formats_tier1) and !set.contains(.texture_formats_tier2) and set.contains(.rg11b10_ufloat_renderable));
+    // A tier1 storage format without typed UAV stores: neither.
+    set = featuresWith(.{ .weak = dc.DXGI_FORMAT_R8G8_UNORM, .s2_off = dc.D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE }, true);
+    try t.expect(!set.contains(.texture_formats_tier1));
+    // rg11b10ufloat that does not blend: no tier and no rg11b10ufloat-renderable.
+    set = featuresWith(.{ .weak = dc.DXGI_FORMAT_R11G11B10_FLOAT, .s1_off = dc.D3D12_FORMAT_SUPPORT1_BLENDABLE }, true);
+    try t.expect(!set.contains(.rg11b10_ufloat_renderable) and !set.contains(.texture_formats_tier1));
 }
 
 test "the timestamp period is the queue's tick in nanoseconds, and 0 without timestamps" {

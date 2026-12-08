@@ -311,6 +311,13 @@ pub fn tier1Supported(formats: *const Formats, extended_formats: bool) bool {
     return true;
 }
 
+/// Whether every tier1 storage format can be read as well as written by a storage binding (`storage_read_write`): what a backend
+/// whose read-only storage textures are loads of a typed view (D3D12's UAVs) needs before its shaders can use the tier's formats.
+pub fn tier1StorageLoadable(formats: *const Formats) bool {
+    for (&table) |*s| if (s.storage == .tier1 and !allHave(&.{s.format}, formats, .initOne(.storage_read_write))) return false;
+    return true;
+}
+
 /// Whether the device offers `texture-formats-tier2` once it has tier1: every format of `tier2_read_write` a read-write storage
 /// texture.
 pub fn tier2Supported(formats: *const Formats) bool {
