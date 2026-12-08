@@ -48,11 +48,11 @@ Standing category: build-side scripts, checks and dev steps that serve wgz's own
 Work A2 (map renderer: mapper, a2map) needs from wgz.
 
 
-- [ ] `01M993B4H` A2: Android builds pass -Dgpu-impl=wgpu_native (the port's floor is API 31; A2 targets API 26)
+- [ ] `01M993B4H` A2: raise the Android floor to API 31 and build on the port
 
   <details><summary>From G6: wgz's Android default is now the port, which refuses devices…</summary>
 
-  From G6: wgz's Android default is now the port, which refuses devices below Android 12 (API 31). A2 builds liba2map.so for API 26 and relies on the default, so its next wgz sync breaks on Android 8-11 devices. In A2 (local commits only, never push): the android step passes -Dgpu-impl=wgpu_native through wgz_build.depArgs (or raise A2's floor to API 31 if the owner prefers; that is the owner's call — ask). Accept: a2map android builds against the synced wgz; the emulator run passes.
+  From G6: wgz's Android default is now the port, which refuses devices below Android 12 (API 31). Owner ruling (2026-12-07): raise A2's Android floor to API 31 and use the port, not wgpu_native. In A2 (local commits only, never push): set minSdk/target API to 31 in the android build (liba2map.so, the APK/manifest, any NDK platform level), sync wgz, drop anything that only existed for API 26–30. Accept: a2map android builds against the synced wgz on the port; the emulator run passes.
 
   </details>
 
