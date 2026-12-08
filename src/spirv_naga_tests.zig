@@ -192,6 +192,12 @@ const Tally = struct {
     demote: usize = 0,
     /// Of `accepted`, the modules that use f16.
     f16: usize = 0,
+    /// Modules that use f16 on a device without `shader_f16`, where naga's validator refuses the type for its FLOAT16 capability.
+    f16_unavailable: usize = 0,
+    /// Of `f16_unavailable`, the cases `naga_refuses` lists.
+    f16_unavailable_listed: usize = 0,
+    /// Modules naga refuses for CLIP_DISTANCE on a device without `clip_distances`.
+    clip_unavailable: usize = 0,
     known_refused: std.ArrayList([]const u8) = .empty,
 
     fn deinit(t: *Tally) void {
@@ -218,10 +224,18 @@ test "naga accepts the SPIR-V of every accept case the emitter can write" {
     std.debug.print("spirv/naga: {d} accepted, {d} without IR, {d} with no entry point, {d} refused by naga as listed, {d} with discard refused as expected (naga lacks SPV_EXT_demote_to_helper_invocation)\n", .{ tally.accepted, tally.no_ir, tally.no_entry_point, tally.known_refused.items.len, tally.demote });
     std.debug.print("spirv/naga: {d} of the accepted use f16\n", .{tally.f16});
     try std.testing.expectEqual(@as(usize, 0), tally.failed);
-    try std.testing.expectEqual(naga_refuses.len, tally.known_refused.items.len);
+    try std.testing.expectEqual(naga_refuses.len, tally.known_refused.items.len + tally.f16_unavailable_listed);
     try std.testing.expect(tally.accepted > 0);
     try std.testing.expect(tally.demote > 0);
-    try std.testing.expect(tally.f16 > 0);
+    // wgpu-native grants naga's FLOAT16 capability only on a device with `shader_f16`: Vulkan has it, the D3D12 adapters under wgpu-native
+    // (WARP, and the GPU without DXC) do not, so their f16 modules are not judged.
+    if (rig.device.hasFeature(.shader_f16)) {
+        try std.testing.expect(tally.f16 > 0);
+        try std.testing.expectEqual(@as(usize, 0), tally.f16_unavailable);
+    } else {
+        try std.testing.expect(tally.f16_unavailable > 0);
+        try std.testing.expectEqual(@as(usize, 0), tally.f16);
+    }
 }
 
 /// Compiles, emits and checks one case, counting it in `tally`.
@@ -240,6 +254,13 @@ fn one(rig: *Rig, tally: *Tally, phase: []const u8, name: []const u8, text: []co
     }
     const label = try std.fmt.allocPrint(std.testing.allocator, "{s}/{s}", .{ phase, name });
     defer std.testing.allocator.free(label);
+    if (module.usesF16() and !rig.device.hasFeature(.shader_f16)) {
+        tally.f16_unavailable += 1;
+        for (naga_refuses) |known| {
+            if (std.mem.eql(u8, known.case, label)) tally.f16_unavailable_listed += 1;
+        }
+        return;
+    }
     const out = try spirv.emit(arena.allocator(), &module, .{});
     const refusal = rig.check(out.words);
     if (hasDiscard(&module)) {
@@ -256,6 +277,11 @@ fn one(rig: *Rig, tally: *Tally, phase: []const u8, name: []const u8, text: []co
         if (refusal != null and std.mem.indexOf(u8, refusal.?, known.message) != null) {
             try tally.known_refused.append(std.testing.allocator, known.case);
         } else std.debug.print("{s}: naga was expected to refuse ({s}) and said: {?s}\n", .{ label, known.reason, refusal });
+        return;
+    }
+    // wgpu-native grants naga's CLIP_DISTANCE capability only on a device with `clip_distances` (D3D12 under wgpu-native has none).
+    if (refusal != null and !rig.device.hasFeature(.clip_distances) and std.mem.indexOf(u8, refusal.?, "Capabilities(CLIP_DISTANCE) is not supported") != null) {
+        tally.clip_unavailable += 1;
         return;
     }
     if (refusal) |why| {
