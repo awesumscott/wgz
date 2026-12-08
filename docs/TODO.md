@@ -62,6 +62,8 @@ Work A2 (map renderer: mapper, a2map) needs from wgz.
 
   W6's acceptance includes A2 moving from host_android.zig/SurfaceSlot onto wgz's android.ChildSurface. wgz's side is done (on the emulator via AImageReader windows). In A2: sync wgz (run/sync-vendored.sh wgz), replace the SurfaceSlot path with ChildSurface (windowCreated/Changed/RedrawNeeded/Destroyed, setScale, attachLoop), run A2's emulator and phone runs. Commit locally in A2, don't push.
 
+  Order: after the A2 Android floor (01M993B4H), because syncing wgz into A2 breaks its API 26 build until that is settled. Also after the Android arc's review fixes land in wgz; they change ChildSurface attach/detach and loop teardown, which this move uses.
+
   </details>
 
 - [s] <a id="01M976DDW1VWNEWQZKD52S6KXQ"></a>`01M976DDW` Android T1: test-android runs the headless suite on an emulator or device over adb
@@ -274,6 +276,8 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
   Design: docs/design/native-features.md.
 
   Once D3D12 B7 has landed, this slice includes the D3D12 lowering of d3d12-backend.md (Native features on D3D12) and its equivalence tile runs on the D3D12 legs; before that D3D12 reports the feature absent and B10 catches up.
+
+  Also: count clip_distances against maxInterStageShaderVariables, per the spec, through the built-in ABI that 01M99E64C5 adds.
 
   </details>
 
@@ -693,7 +697,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   <details><summary>01M98N9BP checks only locations against maxInterStageShaderVariables.…</summary>
 
-  01M98N9BP checks only locations against maxInterStageShaderVariables. The spec also counts clip_distances and the fragment inter-stage built-ins (front_facing, sample_index, sample_mask, primitive_index…). The shader reflection (WgzIo) lists only locations, so carry those in the ABI and count them, with tests on the fake and against the spec.
+  01M98N9BP checks only locations against maxInterStageShaderVariables. The spec also counts the fragment inter-stage built-ins (front_facing, sample_index, sample_mask, primitive_index…). The shader reflection (WgzIo) lists only locations, so carry the built-ins in the ABI and count them, with tests on the fake and against the spec. Counting clip_distances belongs to N11 (01M976E01H), which needs this task, because no pipeline can use clip_distances before N11.
 
   </details>
 
@@ -915,6 +919,8 @@ Android as a wgz target (owner, 2026-12-06): Android 12+ on Vulkan 1.1+, NativeA
   Found 2026-12-07 by prism task 01M976163 (desktop host defaults to the port). On the Intel Arc machine via WSL interop: `zig build desktop-verify -Ddesktop=wgz` (port) fails its stress step: 100 changes, 0 stale against a whole repaint, 41 (another run: 42) captures differed from the session's pixels() after the frame was presented, 0 persistent, worst 1387 px. The same command with -Dgpu-impl=wgpu_native passes (0 differed). desktop-verify captures with PrintWindow right after the shell's present. So with the port's Vulkan swapchain the window content readable after present returns lags by a frame (or the present has not completed). Decide: a wgz fix (present completion / present mode / wait on the swapchain image) or a documented property consumers must tolerate. Logs: prism session scratchpad gp/dv.log, dv2.log, dv-wn.log.
 
   Lane A15 (merged): could not reproduce, because the desktop compositor ran at about 1 frame/s the whole session (display probably asleep). In that state PrintWindow waits on the compositor, and there were 0/100 stale captures on vulkan, d3d12 and warp under every variation tried. Prism's logs: all stale captures fell in iterations 58–99, during continuous presenting; each was exactly 1387 px off and right on the next capture, so it looks like a one-frame lag. The new test "present: a capture of the window (PrintWindow) right after present holds the frame just presented, frame after frame" (surface_win32_tests.zig) runs on every leg. It skips, printing the rate, when the compositor makes fewer than 5 frames in 250 ms. The Arc's Vulkan driver has no VK_KHR_present_wait or VK_KHR_present_id. Leading guess, unmeasured: Vulkan queues frames deeper than D3D12's latency of 1; the candidate fix is an acquire fence. Next: run `zig build test-windows-vulkan` with the display awake. State is recorded in vulkan-backend.md under "Surfaces and present".
+
+  Order: after the frame-pacing measurement (01M99D2W1D). The candidate fix, an acquire fence that limits Vulkan's queue depth, changes frame pacing, so the pacing baseline from an unlocked session comes first. Both need the display awake, so they can be done in one sitting.
 
   </details>
 
