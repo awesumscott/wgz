@@ -848,8 +848,10 @@ const Driver = struct {
             }
         }.x;
         const y = fx(1200, height);
-        try d.emu(&.{ "EV_ABS:ABS_MT_SLOT:0", "EV_ABS:ABS_MT_TRACKING_ID:100", try d.abs("X", fx(300, width)), try d.abs("Y", y), "EV_SYN:0:0" });
-        try d.emu(&.{ "EV_ABS:ABS_MT_SLOT:1", "EV_ABS:ABS_MT_TRACKING_ID:101", try d.abs("X", fx(700, width)), try d.abs("Y", y), "EV_SYN:0:0" });
+        // The touchscreen has a pressure axis, and a contact that reports none is hovering to the system (no `down`, only hover moves).
+        const pressed = "EV_ABS:ABS_MT_PRESSURE:500";
+        try d.emu(&.{ "EV_ABS:ABS_MT_SLOT:0", "EV_ABS:ABS_MT_TRACKING_ID:100", pressed, try d.abs("X", fx(300, width)), try d.abs("Y", y), "EV_SYN:0:0" });
+        try d.emu(&.{ "EV_ABS:ABS_MT_SLOT:1", "EV_ABS:ABS_MT_TRACKING_ID:101", pressed, try d.abs("X", fx(700, width)), try d.abs("Y", y), "EV_SYN:0:0" });
         for (1..4) |i| {
             const step: u32 = @intCast(40 * i);
             try d.emu(&.{ "EV_ABS:ABS_MT_SLOT:0", try d.abs("X", fx(300 - step, width)), "EV_ABS:ABS_MT_SLOT:1", try d.abs("X", fx(700 + step, width)), "EV_SYN:0:0" });

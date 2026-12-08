@@ -1030,13 +1030,26 @@ fn fakePointerInfo(id: u32, pi: *win32.POINTER_INFO) callconv(.winapi) i32 {
 
 extern "user32" fn GetCapture() callconv(.winapi) ?win32.HWND;
 
+/// A hidden rig whose pointer messages come from `fakePointerInfo`.
+fn initFakePointer() !Rig {
+    var rig = try Rig.initOpts(false);
+    rig.child.pointer_source = fakePointerInfo;
+    return rig;
+}
+
+extern "user32" fn GetWindowLongPtrW(win32.HWND, i32) callconv(.winapi) isize;
+
 /// Sends `msg` for pointer 7 of `kind` (a POINTER_INPUT_TYPE) with `flags`, as `GetPointerInfo` would describe it.
 fn sendPointer(rig: *Rig, msg: u32, kind: u32, flags: u32, change: u32) void {
     fake_pointer = std.mem.zeroes(win32.POINTER_INFO);
     fake_pointer.pointerType = kind;
     fake_pointer.pointerFlags = flags;
     fake_pointer.ButtonChangeType = change;
-    rig.send(msg, 7, 0);
+    // Straight to the window procedure: `SendMessage` of a `WM_POINTER*` is refused by Windows (error 87) in a process that has run
+    // other tests first (measured on the wgpu_native leg, whose tests share one process; the port runs each in its own), and
+    // `fake_pointer` stands in for the pointer the system would have to know.
+    const proc: WNDPROC = @ptrFromInt(@as(usize, @bitCast(GetWindowLongPtrW(rig.child.hwnd, GWLP_WNDPROC))));
+    _ = CallWindowProcW(proc, rig.child.hwnd, msg, 7, 0);
 }
 
 fn popPointer(rig: *Rig) !input.PointerEvent {
@@ -1050,9 +1063,8 @@ fn popPointer(rig: *Rig) !input.PointerEvent {
 // Synthesized, not injected: measured 2026-12-08, `InjectSyntheticPointerInput` delivers an up injected with POINTER_FLAG_CANCELED
 // (with or without in-range and in-contact, and an update with it too) without the flag, so only the system's own cancel has it.
 test "pointer: an up with POINTER_FLAG_CANCELED is cancel, out of contact, and the system's leave follows it" {
-    var rig = try Rig.initOpts(false);
+    var rig = try initFakePointer();
     defer rig.deinit();
-    rig.child.pointer_source = fakePointerInfo;
     const pf = input.pf;
     const touch = 2;
     sendPointer(&rig, input.wm.pointerenter, touch, 0x2, 0);
@@ -1078,9 +1090,8 @@ test "pointer: an up with POINTER_FLAG_CANCELED is cancel, out of contact, and t
 }
 
 test "pointer: a cancelled mouse up releases the capture its down took" {
-    var rig = try Rig.initOpts(false);
+    var rig = try initFakePointer();
     defer rig.deinit();
-    rig.child.pointer_source = fakePointerInfo;
     const mouse = 4;
     sendPointer(&rig, input.wm.pointerdown, mouse, 0x2 | input.pf.incontact | input.pf.first, 1);
     try std.testing.expectEqual(@as(?win32.HWND, rig.child.hwnd), GetCapture());
