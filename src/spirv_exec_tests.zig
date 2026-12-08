@@ -230,6 +230,8 @@ test "differential: every run line agrees between the emitted SPIR-V through Vul
 fn deviationsOf(legs: Legs, devs: Devices) usize {
     var n: usize = 0;
     for (naga_results) |d| {
+        // An f16 case does not run where a device lacks `shader_f16` (Skip.f16), so its deviations are not seen.
+        if (std.mem.indexOf(u8, d.case, "f16") != null and !devs.haveF16()) continue;
         if (legs.contains(d.leg) and resultApplies(d, devs.of(d.leg).info)) n += 1;
     }
     return n;
