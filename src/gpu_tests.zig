@@ -41,7 +41,7 @@ test "on_lost: releasing a device reports it destroyed once on the port, and not
     var rec: LostRecord = .{};
     const inst = try gpu.Instance.init();
     defer inst.deinit();
-    const adapter = try inst.requestAdapter(Headless.adapterOptions());
+    const adapter = try Headless.requestAdapter(inst);
     defer adapter.deinit();
     const device = try adapter.requestDevice(inst, .{ .on_lost = LostRecord.on, .on_lost_ctx = &rec });
     _ = device.poll(true);

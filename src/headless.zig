@@ -20,7 +20,33 @@ pub const Choice = struct {
     software: bool = software_default,
     /// The run is the differential leg: the tests that compare two backends run, and only they (`differentialRun`).
     differential: bool = false,
+    /// A leg named the backend and the kind of adapter: the run takes that adapter or fails, never another (`want`).
+    leg: bool = false,
+
+    /// What an adapter of this run must be: a leg's backend and kind, nothing by default.
+    pub fn want(self: Choice) Want {
+        return if (self.leg) .{ .backend = self.backend, .software = self.software } else .{};
+    }
 };
+
+/// What an adapter must be, where a test leg or a caller pins it: its backend, and whether it is a software adapter.
+pub const Want = struct {
+    backend: ?gpu.BackendType = null,
+    software: ?bool = null,
+};
+
+/// Why `info` is not the adapter `want` pins, written into `buf`; null when it is.
+pub fn wrongAdapter(want: Want, info: gpu.AdapterInfo, buf: []u8) ?[]const u8 {
+    if (want.backend) |b| if (b != .default and info.backend != b) return std.fmt.bufPrint(buf, "a {t} adapter, not {t}", .{ info.backend, b }) catch buf;
+    if (want.software) |s| if (s != (info.adapter_type == .cpu)) return if (s) "a GPU, not a software adapter" else "a software adapter, not a GPU";
+    return null;
+}
+
+/// Ends the run when `info` is not the adapter `want` pins: a leg that ran on another adapter would pass for the wrong reason.
+fn expectAdapter(want: Want, info: *const gpu.AdapterInfo) void {
+    var buf: [64]u8 = undefined;
+    if (wrongAdapter(want, info.*, &buf)) |why| std.debug.panic("the adapter asked for is not what was given: {s} ({s})", .{ why, info.name() });
+}
 
 /// The `Choice` that `WGZ_TEST_ADAPTER`'s value names: a leg of `test-windows` (`vulkan`; `d3d12`; `warp`, D3D12's software
 /// adapter; `differential`, which compares Vulkan and D3D12 on the GPU and takes the default otherwise). Unset or empty is the
@@ -28,9 +54,9 @@ pub const Choice = struct {
 pub fn parseChoice(value: ?[]const u8) ?Choice {
     const v = value orelse return .{};
     if (v.len == 0) return .{};
-    if (std.mem.eql(u8, v, "vulkan")) return .{ .backend = .vulkan, .software = false };
-    if (std.mem.eql(u8, v, "d3d12")) return .{ .backend = .d3d12, .software = false };
-    if (std.mem.eql(u8, v, "warp")) return .{ .backend = .d3d12, .software = true };
+    if (std.mem.eql(u8, v, "vulkan")) return .{ .backend = .vulkan, .software = false, .leg = true };
+    if (std.mem.eql(u8, v, "d3d12")) return .{ .backend = .d3d12, .software = false, .leg = true };
+    if (std.mem.eql(u8, v, "warp")) return .{ .backend = .d3d12, .software = true, .leg = true };
     if (std.mem.eql(u8, v, "differential")) return .{ .differential = true };
     return null;
 }
@@ -38,11 +64,34 @@ pub fn parseChoice(value: ?[]const u8) ?Choice {
 test "parseChoice names the test-windows legs and refuses anything else" {
     try std.testing.expectEqual(Choice{}, parseChoice(null).?);
     try std.testing.expectEqual(Choice{}, parseChoice("").?);
-    try std.testing.expectEqual(Choice{ .backend = .vulkan, .software = false }, parseChoice("vulkan").?);
-    try std.testing.expectEqual(Choice{ .backend = .d3d12, .software = false }, parseChoice("d3d12").?);
-    try std.testing.expectEqual(Choice{ .backend = .d3d12, .software = true }, parseChoice("warp").?);
+    try std.testing.expectEqual(Choice{ .backend = .vulkan, .software = false, .leg = true }, parseChoice("vulkan").?);
+    try std.testing.expectEqual(Choice{ .backend = .d3d12, .software = false, .leg = true }, parseChoice("d3d12").?);
+    try std.testing.expectEqual(Choice{ .backend = .d3d12, .software = true, .leg = true }, parseChoice("warp").?);
     try std.testing.expect(parseChoice("differential").?.differential);
     try std.testing.expectEqual(@as(?Choice, null), parseChoice("lavapipe"));
+}
+
+test "an adapter of another backend, or a GPU where software was asked for or the other way round, is the wrong adapter" {
+    const info = struct {
+        fn of(backend: gpu.BackendType, t: gpu.AdapterType) gpu.AdapterInfo {
+            return .{ .backend = backend, .adapter_type = t, .vendor_id = 0, .device_id = 0, .name_buf = undefined, .name_len = 0 };
+        }
+    }.of;
+    var buf: [64]u8 = undefined;
+    const warp: Want = .{ .backend = .d3d12, .software = true };
+    try std.testing.expect(wrongAdapter(warp, info(.d3d12, .cpu), &buf) == null);
+    try std.testing.expectEqualStrings("a vulkan adapter, not d3d12", wrongAdapter(warp, info(.vulkan, .cpu), &buf).?);
+    try std.testing.expectEqualStrings("a GPU, not a software adapter", wrongAdapter(warp, info(.d3d12, .integrated_gpu), &buf).?);
+    const gpu_leg: Want = .{ .backend = .d3d12, .software = false };
+    try std.testing.expectEqualStrings("a software adapter, not a GPU", wrongAdapter(gpu_leg, info(.d3d12, .cpu), &buf).?);
+    try std.testing.expect(wrongAdapter(gpu_leg, info(.d3d12, .discrete_gpu), &buf) == null);
+    // What was not pinned is not checked.
+    try std.testing.expect(wrongAdapter(.{}, info(.vulkan, .cpu), &buf) == null);
+    try std.testing.expect(wrongAdapter(.{ .software = true }, info(.metal, .cpu), &buf) == null);
+    // parseChoice pins both for a leg and neither by default.
+    try std.testing.expectEqual(Want{ .backend = .d3d12, .software = true }, parseChoice("warp").?.want());
+    try std.testing.expectEqual(Want{}, parseChoice(null).?.want());
+    try std.testing.expectEqual(Want{}, parseChoice("differential").?.want());
 }
 
 /// The adapter this run asks for where its caller names none: `parseChoice` of `WGZ_TEST_ADAPTER`, which `test-windows` sets per
@@ -61,6 +110,13 @@ pub fn differentialRun() bool {
 pub fn adapterOptions() gpu.RequestAdapterOptions {
     const ch = choice();
     return .{ .backend_type = ch.backend, .force_fallback_adapter = ch.software };
+}
+
+/// This run's adapter from `instance` (`adapterOptions`); on a leg, one of another backend or kind ends the run.
+pub fn requestAdapter(instance: gpu.Instance) gpu.Error!gpu.Adapter {
+    const adapter = try instance.requestAdapter(adapterOptions());
+    expectAdapter(choice().want(), &adapter.info());
+    return adapter;
 }
 
 /// Options for `Headless.init`.
@@ -107,6 +163,11 @@ pub fn init(self: *Headless, opts: Options) InitError!void {
     const run = choice();
     const software = opts.software orelse run.software;
     const backend = opts.backend orelse run.backend;
+    // What the caller or the leg named is what the adapter must be; only an unpinned software default falls back to any adapter.
+    const want: Want = .{
+        .backend = if (opts.backend) |b| b else run.want().backend,
+        .software = if (opts.software) |s| s else run.want().software,
+    };
     self.error_count = 0;
     self.last_error_len = 0;
     self.last_error_type = .none;
@@ -117,11 +178,12 @@ pub fn init(self: *Headless, opts: Options) InitError!void {
     self.instance = opts.instance orelse try gpu.Instance.init();
     errdefer self.instance.deinit();
     self.adapter = self.instance.requestAdapter(.{ .force_fallback_adapter = software, .backend_type = backend }) catch |e| switch (e) {
-        error.NoAdapter => if (software) try self.instance.requestAdapter(.{}) else return e,
+        error.NoAdapter => if (software and want.software == null) try self.instance.requestAdapter(.{}) else return e,
         else => return e,
     };
     errdefer self.adapter.deinit();
     self.info = self.adapter.info();
+    expectAdapter(want, &self.info);
 
     for (opts.required_features) |f| self.addFeature(f);
     for (opts.optional_features) |f| if (self.adapter.hasFeature(f)) self.addFeature(f);

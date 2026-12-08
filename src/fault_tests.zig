@@ -275,9 +275,9 @@ test "fault: a blocking adapter or device request whose callback never fires tim
     defer i.deinit();
     fault.limitSpins(50);
     fault.stallNext();
-    try t.expectError(error.Timeout, i.requestAdapter(Headless.adapterOptions()));
+    try t.expectError(error.Timeout, Headless.requestAdapter(i));
     fault.reset();
-    const a = try i.requestAdapter(Headless.adapterOptions());
+    const a = try Headless.requestAdapter(i);
     defer a.deinit();
     fault.limitSpins(50);
     fault.stallNext();
@@ -390,7 +390,7 @@ test "fault: a timed-out adapter or device request does not write into the dead 
     try timedOutAdapter(i);
     try t.expect(stackSurvivesLateCallback(i, Fire.pump));
     fault.reset();
-    const a = try i.requestAdapter(Headless.adapterOptions());
+    const a = try Headless.requestAdapter(i);
     defer a.deinit();
     try timedOutDevice(a, i);
     try t.expect(stackSurvivesLateCallback(i, Fire.pump));
@@ -410,7 +410,7 @@ test "fault: releasing the instance while a timed-out request is still queued co
     fault.reset();
     const j = try inst();
     defer j.deinit();
-    const a = try j.requestAdapter(Headless.adapterOptions());
+    const a = try Headless.requestAdapter(j);
     a.deinit();
 }
 

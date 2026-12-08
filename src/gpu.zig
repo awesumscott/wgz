@@ -283,6 +283,15 @@ pub const BackendType = enum(u32) {
     opengles = c.WGPUBackendType_OpenGLES,
     _,
 };
+/// The kind of device an adapter is (`WGPUAdapterType`).
+pub const AdapterType = enum(u32) {
+    discrete_gpu = c.WGPUAdapterType_DiscreteGPU,
+    integrated_gpu = c.WGPUAdapterType_IntegratedGPU,
+    /// A software adapter.
+    cpu = c.WGPUAdapterType_CPU,
+    unknown = c.WGPUAdapterType_Unknown,
+    _,
+};
 /// The port's backends compiled in (`-Dgpu-backends`), in `BackendType` terms; empty on wgpu-native and in the browser.
 pub const backends: []const BackendType = if (impl == .port) blk: {
     var list: [wgz_port.backends.len]BackendType = undefined;
@@ -395,6 +404,8 @@ pub const Color = extern struct { r: f64 = 0, g: f64 = 0, b: f64 = 0, a: f64 = 0
 /// Adapter identification, copied out of the C struct (slices borrow from `Adapter.info`'s storage).
 pub const AdapterInfo = struct {
     backend: BackendType,
+    /// The kind of device: a discrete or integrated GPU, or a CPU (a software adapter: lavapipe, WARP).
+    adapter_type: AdapterType = .unknown,
     vendor_id: u32,
     device_id: u32,
     /// Fixed-size copies so no C allocation outlives the call.
@@ -1029,7 +1040,7 @@ pub const Adapter = struct {
         var ci: c.WGPUAdapterInfo = .{};
         _ = c.wgpuAdapterGetInfo(self.handle, &ci);
         defer c.wgpuAdapterInfoFreeMembers(ci);
-        var out: AdapterInfo = .{ .backend = @fromBackingInt(ci.backendType), .vendor_id = ci.vendorID, .device_id = ci.deviceID, .name_buf = undefined, .name_len = 0 };
+        var out: AdapterInfo = .{ .backend = @fromBackingInt(ci.backendType), .adapter_type = @fromBackingInt(ci.adapterType), .vendor_id = ci.vendorID, .device_id = ci.deviceID, .name_buf = undefined, .name_len = 0 };
         const d = svSlice(if (ci.device.length != 0) ci.device else ci.description);
         out.name_len = @min(d.len, out.name_buf.len);
         @memcpy(out.name_buf[0..out.name_len], d[0..out.name_len]);
