@@ -182,7 +182,17 @@ const Root = struct {
         buffer: struct { handle: Value, class: resources.Class },
         /// A texture or sampler: its handle is its value.
         handle: Value,
+        /// A binding array: each element's handle is made where it is loaded.
+        handles: *Handles,
     },
+};
+
+/// A binding array's registers: an element's handle is `createHandle` of its class and range at `register` plus its index.
+const Handles = struct {
+    class: resources.Class,
+    register: u32,
+    /// Set by `createHandles`.
+    range_id: u32 = 0,
 };
 
 /// A resource an entry point binds: a bound variable, or the system constants.
@@ -195,8 +205,10 @@ const Res = struct {
     elem: ?Texel = null,
     /// A CBV's size in bytes.
     size: u32 = 0,
-    /// Where `createHandles` puts the handle: in the variable's root, or `Emitter.system_handle`.
-    slot: *Value,
+    /// Where `createHandles` puts the handle: in the variable's root, or `Emitter.system_handle`. A binding array has none.
+    slot: ?*Value,
+    /// A binding array's registers, whose range id `createHandles` sets.
+    handles: ?*Handles = null,
 };
 
 /// The elements of a texture: a sampled one's four of its sample type, a storage one's channels of its format.
@@ -711,6 +723,17 @@ const Emitter = struct {
             },
             .buffer => |b| if (b.class == .cbv) try e.cbufferLoad(p, b.handle, out) else try e.rawAccess(p, b.handle, out, null),
             .handle => |h| out[0] = h,
+            // An element's handle, made here (the front end lets nothing take the whole array): at a dynamic index it may differ
+            // between invocations, which the handle says.
+            .handles => |h| {
+                const at = p.steps[0].index;
+                const index = switch (at) {
+                    .konst => |k| try e.i32c(h.register + k),
+                    .dyn => |d| if (h.register == 0) d else try e.binop(.add, d, try e.i32c(h.register)),
+                };
+                const f = try e.dxop("dx.op.createHandle", try e.handleType(), &.{ e.t_i32, e.t_i8, e.t_i32, e.t_i32, e.t_bool }, .readonly);
+                out[0] = try e.call(f, 57, &.{ try e.out.constInt(e.a, e.t_i8, @backingInt(h.class)), try e.i32c(h.range_id), index, try e.boolc(at == .dyn) });
+            },
         }
         return out;
     }
@@ -880,11 +903,15 @@ const Emitter = struct {
                 res.slot = &r.kind.buffer.handle;
                 e.raw_buffers = true;
             },
-            // The handle space: a sampler or a texture.
+            // The handle space: a sampler or a texture, or a binding array of them.
             else => {
                 r.* = .{ .type = gl.type, .kind = .{ .handle = undefined } };
                 res.slot = &r.kind.handle;
-                switch (e.pool.get(gl.type)) {
+                const one = switch (e.pool.get(gl.type)) {
+                    .binding_array => |b| b.elem,
+                    else => gl.type,
+                };
+                switch (e.pool.get(one)) {
                     .sampler => {
                         res.binding = .{ .class = .sampler, .kind = .sampler, .space = at.group, .register = at.binding };
                         res.symbol = try e.structType("struct.SamplerState", &.{e.t_i32});
@@ -908,6 +935,16 @@ const Emitter = struct {
                         const member = if (t.n == 1) e.compReg(t.comp) else try e.out.intern(a, .{ .vector = .{ .len = t.n, .elem = e.compReg(t.comp) } });
                         res.symbol = try e.structType(name, &.{member});
                     },
+                }
+                if (e.pool.get(gl.type) == .binding_array) {
+                    const n = e.pool.get(gl.type).binding_array.count;
+                    const h = try a.create(Handles);
+                    h.* = .{ .class = res.binding.class, .register = res.binding.register };
+                    r.kind = .{ .handles = h };
+                    res.slot = null;
+                    res.handles = h;
+                    res.binding.count = n;
+                    res.symbol = try e.out.intern(a, .{ .array = .{ .len = n, .elem = res.symbol } });
                 }
             },
         }
@@ -933,7 +970,11 @@ const Emitter = struct {
         const f = try e.dxop("dx.op.createHandle", handle, &.{ e.t_i32, e.t_i8, e.t_i32, e.t_i32, e.t_bool }, .readonly);
         for (e.res.items, 0..) |r, i| {
             const class = r.binding.class;
-            r.slot.* = try e.call(f, 57, &.{ try e.out.constInt(e.a, e.t_i8, @backingInt(class)), try e.i32c(e.rangeId(i)), try e.i32c(r.binding.register), try e.boolc(false) });
+            if (r.handles) |h| {
+                h.range_id = e.rangeId(i);
+                continue;
+            }
+            r.slot.?.* = try e.call(f, 57, &.{ try e.out.constInt(e.a, e.t_i8, @backingInt(class)), try e.i32c(e.rangeId(i)), try e.i32c(r.binding.register), try e.boolc(false) });
         }
     }
 
@@ -1893,7 +1934,8 @@ const Emitter = struct {
     }
 
     /// `dx.resources`: the four lists of resource records (SRVs, UAVs, CBVs, samplers), null when there are none. A record
-    /// is its range id, an `undef` of the symbol's pointer type, the name, the space, the register, a range of one, then the
+    /// is its range id, an `undef` of the symbol's pointer type, the name, the space, the register, its range (one, or a binding
+    /// array's count), then the
     /// class's fields: a kind and a sample count (SRV); a kind, globally coherent, has a counter and rasterizer ordered (UAV);
     /// the size in bytes (CBV); the sampler kind, 0 for a plain sampler. A texture's last field names its component type.
     fn mdResources(e: *Emitter) Error!?u32 {
@@ -1909,7 +1951,7 @@ const Emitter = struct {
                 try e.out.md(a, .{ .string = r.name }),
                 try e.mdInt(e.t_i32, r.binding.space),
                 try e.mdInt(e.t_i32, r.binding.register),
-                try e.mdInt(e.t_i32, 1),
+                try e.mdInt(e.t_i32, r.binding.count),
             });
             const extra: ?u32 = if (r.elem) |t| try e.mdNode(&.{ try e.mdInt(e.t_i32, 0), try e.mdInt(e.t_i32, @backingInt(t.comp)) }) else null;
             switch (r.binding.class) {

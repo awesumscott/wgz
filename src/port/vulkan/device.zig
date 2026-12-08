@@ -105,6 +105,8 @@ pub const Device = struct {
     record_failure: ?hal.Error = null,
     /// Whether the render pass being recorded could not begin, so its draws are left out (`beginPass`).
     pass_skipped: bool = false,
+    /// The sampler an unbound element of a sampler binding array holds (`nullSampler`), once one was needed.
+    null_sampler: vc.VkSampler = null,
 
     /// Creates the device on `adapter` with its queue, timeline and command pool, enabling the Vulkan features of the WebGPU
     /// `features` it was asked for. The memory sub-allocator is started by `initMemory` once the device is where it stays. A
@@ -162,6 +164,7 @@ pub const Device = struct {
         self.wait_stages.deinit(self.gpa);
         self.free_cmds.deinit(self.gpa);
         self.pools.deinit(self);
+        if (self.null_sampler != null) self.fns.vkDestroySampler.?(self.handle, self.null_sampler, null);
         self.passes.deinit(self.gpa, &self.fns, self.handle);
         self.memory.deinit();
         self.closeUnstarted();
@@ -451,6 +454,13 @@ pub const Device = struct {
         return .{ .handle = handle };
     }
 
+    /// The sampler of WebGPU's default descriptor, made on first use and kept until the device closes: what an unbound element of
+    /// a sampler binding array holds, since Vulkan has no null sampler. Called under the device mutex.
+    pub fn nullSampler(self: *Device) hal.Error!vc.VkSampler {
+        if (self.null_sampler == null) self.null_sampler = (try self.createSampler(&.{ .lodMaxClamp = 32, .maxAnisotropy = 1 })).handle;
+        return self.null_sampler;
+    }
+
     /// Destroys a sampler; nothing uses it any more.
     pub fn destroySampler(self: *Device, s: vk_sampler.Sampler) void {
         self.fns.vkDestroySampler.?(self.handle, s.handle, null);
@@ -663,18 +673,24 @@ pub const Device = struct {
     }
 };
 
-/// The Vulkan 1.2 and 1.3 features a device on the 1.3 path enables. One on the 1.1 path enables none and chains neither structure,
-/// which a 1.1 device does not know.
+/// The Vulkan 1.2 and 1.3 features a device on the 1.3 path enables, and `VK_EXT_robustness2`'s for `binding_arrays`. One on the
+/// 1.1 path enables none and chains no structure, which a 1.1 device does not know.
 pub const LaterFeatures = struct {
     v12: vc.VkPhysicalDeviceVulkan12Features,
     v13: vc.VkPhysicalDeviceVulkan13Features,
+    r2: vc.VkPhysicalDeviceRobustness2FeaturesEXT,
 
-    /// Fills the features and chains them, `v12` then `v13`: the head of the chain, or null on the 1.1 path (`fallback`). Of the
-    /// optional ones, `drawIndirectCount` is on when `wanted` holds `multi_draw_indirect_count`. Call where `self` stays.
+    /// Fills the features and chains them, `v12`, `v13`, then `r2` when `wanted` holds `binding_arrays`: the head of the chain, or
+    /// null on the 1.1 path (`fallback`). Of the optional ones, `drawIndirectCount` is on when `wanted` holds
+    /// `multi_draw_indirect_count`, and `shaderSampledImageArrayNonUniformIndexing` and `nullDescriptor` when it holds
+    /// `binding_arrays`. Call where `self` stays.
     pub fn init(self: *LaterFeatures, fallback: bool, wanted: FeatureSet) ?*anyopaque {
         if (fallback) return null;
+        const arrays = wanted.contains(.binding_arrays);
+        self.r2 = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT, .nullDescriptor = vc.VK_TRUE };
         self.v13 = .{
             .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+            .pNext = if (arrays) &self.r2 else null,
             .synchronization2 = vc.VK_TRUE,
             .dynamicRendering = vc.VK_TRUE,
             // Vulkan 1.3 requires these; the SPIR-V from the WGSL front end relies on them (`spirv-emitter.md`).
@@ -689,6 +705,7 @@ pub const LaterFeatures = struct {
             .timelineSemaphore = vc.VK_TRUE,
             .uniformBufferStandardLayout = vc.VK_TRUE,
             .drawIndirectCount = @intFromBool(wanted.contains(.multi_draw_indirect_count)),
+            .shaderSampledImageArrayNonUniformIndexing = @intFromBool(arrays),
         };
         return &self.v12;
     }
@@ -723,14 +740,24 @@ fn createVkDevice(instance: *const vk_instance.Instance, adapter: *const vk_adap
         .queueCount = 1,
         .pQueuePriorities = &priority,
     };
-    const swapchain = [_][*:0]const u8{"VK_KHR_swapchain"};
+    var extensions: [2][*:0]const u8 = undefined;
+    var ext_count: u32 = 0;
+    if (adapter.desc.has_swapchain) {
+        extensions[ext_count] = "VK_KHR_swapchain";
+        ext_count += 1;
+    }
+    // `binding_arrays` is reported only where the extension is, and never on the 1.1 path.
+    if (wanted.contains(.binding_arrays)) {
+        extensions[ext_count] = "VK_EXT_robustness2";
+        ext_count += 1;
+    }
     const info: vc.VkDeviceCreateInfo = .{
         .sType = vc.VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
         .pNext = &features,
         .queueCreateInfoCount = 1,
         .pQueueCreateInfos = &queue_info,
-        .enabledExtensionCount = @intFromBool(adapter.desc.has_swapchain),
-        .ppEnabledExtensionNames = @ptrCast(&swapchain),
+        .enabledExtensionCount = ext_count,
+        .ppEnabledExtensionNames = @ptrCast(&extensions),
     };
     var handle: vc.VkDevice = null;
     try vk.call(instance.fns.vkCreateDevice, .{ adapter.physical, &info, null, &handle });
@@ -785,4 +812,11 @@ test "a device on the 1.3 path chains its Vulkan 1.2 and 1.3 features, and one o
     try std.testing.expectEqual(@as(?*anyopaque, null), later.init(true, .empty));
     const plain: *const vc.VkPhysicalDeviceVulkan12Features = @ptrCast(@alignCast(later.init(false, .empty).?));
     try std.testing.expectEqual(@as(vc.VkBool32, 0), plain.drawIndirectCount);
+    try std.testing.expectEqual(@as(vc.VkBool32, 0), plain.shaderSampledImageArrayNonUniformIndexing);
+    try std.testing.expectEqual(@as(?*anyopaque, null), @as(*const vc.VkPhysicalDeviceVulkan13Features, @ptrCast(@alignCast(plain.pNext.?))).pNext);
+    // binding_arrays chains robustness2's null descriptors after 1.3, and enables non-uniform indexing.
+    const arrays: *const vc.VkPhysicalDeviceVulkan12Features = @ptrCast(@alignCast(later.init(false, .initOne(.binding_arrays)).?));
+    try std.testing.expectEqual(@as(vc.VkBool32, 1), arrays.shaderSampledImageArrayNonUniformIndexing);
+    const r2: *const vc.VkPhysicalDeviceRobustness2FeaturesEXT = @ptrCast(@alignCast(@as(*const vc.VkPhysicalDeviceVulkan13Features, @ptrCast(@alignCast(arrays.pNext.?))).pNext.?));
+    try std.testing.expectEqual(@as(vc.VkBool32, 1), r2.nullDescriptor);
 }

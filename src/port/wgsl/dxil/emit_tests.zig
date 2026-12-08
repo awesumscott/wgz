@@ -758,17 +758,22 @@ fn expectedBindings(a: Allocator, m: *const wgsl.ir.Module, ep: ?wgsl.ir.EntryPo
     for (used.items) |g| {
         const gl = m.globals[g];
         const b = gl.binding.?;
+        // A binding array takes its element's class and kind, and a register per element.
+        const one, const count: u32 = switch (m.types.get(gl.type)) {
+            .binding_array => |x| .{ x.elem, x.count },
+            else => .{ gl.type, 1 },
+        };
         const class: resources.Class, const kind: resources.Kind = switch (gl.space) {
             .uniform => .{ .cbv, .cbuffer },
             .storage => .{ if (gl.access == .read) .srv else .uav, .raw_buffer },
-            else => switch (m.types.get(gl.type)) {
+            else => switch (m.types.get(one)) {
                 .sampler => .{ .sampler, .sampler },
                 .texture_sampled => .{ .srv, .texture2d },
                 // A storage texture: an SRV read-only, else a UAV.
                 else => |st| .{ if (st.texture_storage.access == .read) .srv else .uav, .texture2d },
             },
         };
-        try out.append(a, .{ .class = class, .kind = kind, .space = b.group, .register = b.binding });
+        try out.append(a, .{ .class = class, .kind = kind, .space = b.group, .register = b.binding, .count = count });
     }
     std.mem.sort(resources.Binding, out.items, {}, struct {
         fn lessThan(_: void, x: resources.Binding, y: resources.Binding) bool {

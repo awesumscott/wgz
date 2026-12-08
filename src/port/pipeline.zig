@@ -45,9 +45,13 @@ pub fn explicitLayout(dev: *Device, comptime op: []const u8, handle: c.WGPUPipel
     for (stages) |s| if (s.entry.immediate_size > l.immediate_size) {
         return invalid(dev, op, "the entry point {s} reads {d} bytes of immediates, above the pipeline layout's immediate size {d}", .{ s.entry.name, s.entry.immediate_size, l.immediate_size });
     };
+    var all: [layout_mod.max_groups][]const layout_mod.Entry = undefined;
+    const groups = l.entriesInto(&all);
+    // Kept in every build too: a shader indexing a binding array past the layout's elements reaches no descriptor.
+    for (stages) |s| for (s.entry.resources) |*r| {
+        if (layout_mod.countProblem(groups, r)) |m| return invalid(dev, op, "{s}", .{m.text()});
+    };
     if (errors.validation) {
-        var all: [layout_mod.max_groups][]const layout_mod.Entry = undefined;
-        const groups = l.entriesInto(&all);
         for (stages) |s| for (s.entry.resources) |*r| {
             if (layout_mod.resourceProblem(groups, s.stage, r)) |m| return invalid(dev, op, "{s}", .{m.text()});
         };

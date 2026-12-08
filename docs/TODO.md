@@ -18,13 +18,15 @@ Standing category: build-side scripts, checks and dev steps that serve wgz's own
 </details>
 
 
-- [ ] `01M97EE7G` Flaky Win32 test: multi-touch 2 contacts never drained across many reports (expected 2, found 6 under load)
+- [s] `01M97EE7G` Flaky Win32 test: multi-touch 2 contacts never drained across many reports (expected 2, found 6 under load)
 
   <details><summary>Failed once on test-windows (port default, Arc) at 49ccdca while two…</summary>
 
   Failed once on test-windows (port default, Arc) at 49ccdca while two lanes were building: surface_win32_tests 'multi-touch: 2 contacts never drained across many reports still lose no down or up', expected 2, found 6. Two fresh reruns passed (444 and 445 passed; the self-skip count also varied 6 vs 7). Find the timing dependence in the injected-touch path and make the test deterministic; never skip it.
 
   Fix committed (3c6e7d0), not verified. The tests now compare wgz's delivered contacts with what Windows delivered, tracked per contact lifetime. It couldn't be run because the Windows session was locked, so every injected-touch test skipped. To verify with the display unlocked: (1) insert `if (k == reports / 2) sync.sleepMs(300);` in multiTouchUndrained's update loop; (2) the old test at a24efb7 should fail with "expected 2, found 4", and the new one should pass; (3) run the new one repeatedly under load.
+
+  Verified 2026-12-08 with the desktop unlocked and clear, and a forced 300 ms stall mid-reports: the old test (a24efb7) failed with "expected 2, found 14", and the new one passed. One new run failed because Windows itself delivered fewer than 2 contacts. That is the same quirk touchRig's probe already skips for, so it now skips with a message. The touch tests are now their own step, test-windows-input, not part of test-windows.
 
   </details>
 
@@ -245,7 +247,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M976DZZ` Native tier N8: binding_arrays of sampled textures and samplers
+- [s] `01M976DZZ` Native tier N8: binding_arrays of sampled textures and samplers
 
   <details><summary>BindGroupLayoutEntry.count; partially bound arrays; usage scope and…</summary>
 
@@ -681,11 +683,13 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M99D2W1` D3D12: measure frame pacing in an unlocked Windows session
+- [s] `01M99D2W1` D3D12: measure frame pacing in an unlocked Windows session
 
   <details><summary>B8 found that the ~250 ms frame waits came from a locked Windows…</summary>
 
   B8 found that the ~250 ms frame waits came from a locked Windows session (30 Hz composition), not from D3D12. Measure frame pacing on the port's D3D12 and Vulkan in an unlocked, logged-in session (`zig build demo-win32 -- 3 --d3d12`, then `--vulkan`) and decide whether frame latency 1 holds. Record the result in docs/design/d3d12-backend.md.
+
+  Measured 2026-12-08, unlocked: the display runs at 30 Hz. demo-win32 -- 3 drew 90 frames on Vulkan and 81 on D3D12 (with four resizes), so both present at the display rate and frame latency 1 holds. Recorded in d3d12-backend.md.
 
   </details>
 
@@ -697,7 +701,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M99E64C` Core validation: count clip_distances and fragment built-ins against maxInterStageShaderVariables
+- [s] `01M99E64C` Core validation: count clip_distances and fragment built-ins against maxInterStageShaderVariables
 
   <details><summary>01M98N9BP checks only locations against maxInterStageShaderVariables.…</summary>
 
@@ -744,6 +748,14 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
   <details><summary>Found by the flaky-test lane: Win32 reports WM_POINTERUP with…</summary>
 
   Found by the flaky-test lane: Win32 reports WM_POINTERUP with POINTER_FLAG_CANCELED (for example palm rejection) as a pointer up, where Android maps the same case to cancel then leave since the Android review fixes. Map it to cancel on Win32 too, test with an injected canceled up or a synthesized message, and note it in docs/design/input.md.
+
+  </details>
+
+- [ ] `01M9B0EKS` wgsl-oracle: corpus/indirect_prepass.wgsl fails on naga (immediate_address_space)
+
+  <details><summary>Seen by the N8 lane: wgsl-oracle fails on corpus/indirect_prepass.wgsl…</summary>
+
+  Seen by the N8 lane: wgsl-oracle fails on corpus/indirect_prepass.wgsl (the port's N6 pre-pass shader) because naga rejects immediate_address_space. The corpus is meant to pass both oracles, or to carry a measured naga:/tint: disagreement line. Confirm on the N6 merge, then either record the disagreement in the corpus file's header the way the cases do, or write the pre-pass without immediates if naga's refusal matters for any leg that feeds it to naga.
 
   </details>
 
@@ -951,6 +963,8 @@ Android as a wgz target (owner, 2026-12-06): Android 12+ on Vulkan 1.1+, NativeA
   Lane A15 (merged): could not reproduce, because the desktop compositor ran at about 1 frame/s the whole session (display probably asleep). In that state PrintWindow waits on the compositor, and there were 0/100 stale captures on vulkan, d3d12 and warp under every variation tried. Prism's logs: all stale captures fell in iterations 58–99, during continuous presenting; each was exactly 1387 px off and right on the next capture, so it looks like a one-frame lag. The new test "present: a capture of the window (PrintWindow) right after present holds the frame just presented, frame after frame" (surface_win32_tests.zig) runs on every leg. It skips, printing the rate, when the compositor makes fewer than 5 frames in 250 ms. The Arc's Vulkan driver has no VK_KHR_present_wait or VK_KHR_present_id. Leading guess, unmeasured: Vulkan queues frames deeper than D3D12's latency of 1; the candidate fix is an acquire fence. Next: run `zig build test-windows-vulkan` with the display awake. State is recorded in vulkan-backend.md under "Surfaces and present".
 
   Order: after the frame-pacing measurement (01M99D2W1D). The candidate fix, an acquire fence that limits Vulkan's queue depth, changes frame pacing, so the pacing baseline from an unlocked session comes first. Both need the display awake, so they can be done in one sitting.
+
+  2026-12-08, unlocked, 30 Hz display: the capture test ran and passed on the Vulkan and D3D12 legs, with 0 of 60 captures stale. wgz's own test does not reproduce prism's 41/100. Next: run prism's desktop-verify stress step on the port with the display awake. If it still fails there, the difference is in prism's per-frame work (partial uploads, 640x480); compare against wgz's test.
 
   </details>
 

@@ -134,6 +134,8 @@ pub const Capability = enum(u32) {
     StorageImageExtendedFormats = 49,
     StorageImageWriteWithoutFormat = 56,
     DemoteToHelperInvocation = 5379,
+    ShaderNonUniform = 5301,
+    SampledImageArrayNonUniformIndexing = 5307,
 };
 
 /// The addressing model of `OpMemoryModel`.
@@ -177,6 +179,7 @@ pub const Decoration = enum(u32) {
     Binding = 33,
     DescriptorSet = 34,
     Offset = 35,
+    NonUniform = 5300,
 };
 
 /// Built-in values (operand of `Decoration.BuiltIn`).

@@ -492,6 +492,27 @@ test "the stages' interface is checked: fragment inputs against vertex outputs, 
         try expectPipelineError(&rig, &d, text);
         port.wgpuShaderModuleRelease(far);
     }
+    // the fragment shader's inter-stage built-ins count with its inputs: at the limit, then one past it
+    var outs: [32]abi.WgzIo = undefined;
+    for (&outs, 0..) |*o, i| o.* = io(@intCast(i), .f32, 4, .perspective);
+    const user = outs[0 .. limit - 2];
+    var fs = stage("fs", fragment_stage, &color_uniform, user, &color_out);
+    fs.inter_stage_builtins = abi.InterStageBuiltin.front_facing.bit() | abi.InterStageBuiltin.sample_index.bit();
+    const fits = [_]abi.WgzEntryPoint{ stage("vs", vertex_stage, &.{}, &position_in, user), fs };
+    const ok = moduleOf(&rig, &fits);
+    d.init(ok, null);
+    const before = rig.errorCount();
+    const pipeline = pipelineOf(&rig, &d);
+    try t.expectEqual(before, rig.errorCount());
+    try t.expectEqual(object.State.valid, object.cast(render_pipeline.RenderPipeline, pipeline, "test").object.state());
+    port.wgpuRenderPipelineRelease(pipeline);
+    port.wgpuShaderModuleRelease(ok);
+    fs.inter_stage_builtins |= abi.InterStageBuiltin.sample_mask.bit();
+    const over = [_]abi.WgzEntryPoint{ fits[0], fs };
+    const bad = moduleOf(&rig, &over);
+    d.init(bad, null);
+    try expectPipelineError(&rig, &d, try std.fmt.bufPrint(&in_text, "the fragment shader has {d} inputs and 3 inter-stage built-ins, above maxInterStageShaderVariables {d}", .{ limit - 2, limit }));
+    port.wgpuShaderModuleRelease(bad);
     try rig.deinit();
 }
 

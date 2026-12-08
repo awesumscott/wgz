@@ -175,6 +175,8 @@ pub const Seen = struct {
     live_heaps: i32 = 0,
     live_blobs: i32 = 0,
     live_root_signatures: i32 = 0,
+    /// Null shader resource views written (an unbound element of a binding array).
+    null_views: u32 = 0,
     /// Shader-visible descriptors written, `SetDescriptorHeaps` calls, descriptor tables set, and tables refused for a heap not
     /// bound or found overwritten (a freed range written again) when they executed.
     descriptors_written: u32 = 0,
@@ -1391,6 +1393,12 @@ fn shaderViewFormat(r: *const ResourceObj, f: dc.DXGI_FORMAT, plane: u32) bool {
 
 fn createShaderResourceView(_: [*c]dc.ID3D12Device, res: [*c]dc.ID3D12Resource, desc: [*c]const dc.D3D12_SHADER_RESOURCE_VIEW_DESC, handle: dc.D3D12_CPU_DESCRIPTOR_HANDLE) callconv(.c) void {
     const d = shaderDescriptorAt(handle, dc.D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) orelse return;
+    if (res == null) {
+        // A null descriptor, which reads zero: it needs a description of what it stands for.
+        if (gpu.bad(desc == null or desc.*.ViewDimension == dc.D3D12_SRV_DIMENSION_BUFFER, @src())) return;
+        seen.null_views += 1;
+        return writeTextureDescriptor(d, .srv, null, .{});
+    }
     const i = liveResource(res) orelse return;
     const r = &resources[i];
     if (gpu.bad(desc == null, @src())) return;
@@ -1847,12 +1855,12 @@ fn shaderParts(a: std.mem.Allocator, code: dc.D3D12_SHADER_BYTECODE, kind: dxil_
     if (program.kind != kind) return null;
     const bindings = dxil_resources.readPsv(a, parsed.part("PSV0") orelse return null) catch return null;
     const root = &roots[r];
-    for (bindings) |b| {
-        const want: Register = .{ .class = rangeType(b.class), .space = b.space, .register = b.register };
+    for (bindings) |b| for (0..b.count) |k| {
+        const want: Register = .{ .class = rangeType(b.class), .space = b.space, .register = b.register + @as(u32, @intCast(k)) };
         for (root.regs[0..root.reg_count]) |have| {
             if (std.meta.eql(have, want)) break;
         } else return null;
-    }
+    };
     return parsed;
 }
 
@@ -2034,6 +2042,7 @@ fn runDispatch(dis: Dispatch) void {
         runTable(tab);
         for (descriptor_heaps[tab.heap].shader[tab.slot..][0..tab.count]) |d| {
             descriptors += 1;
+            if (d.res == 0) continue; // a null view
             const r = &resources[d.res - 1];
             const want = computeState(d.kind);
             if (r.buffer) {
@@ -2418,6 +2427,7 @@ fn runDraw(d: Draw) void {
         runTable(tab);
         for (descriptor_heaps[tab.heap].shader[tab.slot..][0..tab.count]) |desc| {
             descriptors += 1;
+            if (desc.res == 0) continue; // a null view
             const r = &resources[desc.res - 1];
             const shader_read = dc.D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | dc.D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
             if (r.buffer) {

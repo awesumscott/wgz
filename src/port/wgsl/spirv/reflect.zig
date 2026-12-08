@@ -29,6 +29,22 @@ pub const Interpolation = enum { perspective, linear, flat };
 /// Where within the pixel a location is sampled.
 pub const Sampling = enum { center, centroid, sample, first, either };
 
+/// WebGPU's Inter-Stage Builtins, in the order of `shader_abi.InterStageBuiltin`: the fragment inputs that each take one of
+/// `maxInterStageShaderVariables`. The front end has the first three; the others come with their extensions.
+pub const InterStageBuiltin = enum(u5) {
+    front_facing,
+    sample_index,
+    sample_mask,
+    primitive_index,
+    subgroup_invocation_id,
+    subgroup_size,
+
+    /// The built-in's bit in `EntryPoint.inter_stage_builtins`.
+    pub fn bit(b: InterStageBuiltin) u32 {
+        return @as(u32, 1) << @backingInt(b);
+    }
+};
+
 /// One resource an entry point statically uses. Fields that do not apply to its kind keep their defaults (zero in the ABI).
 pub const Resource = struct {
     group: u32,
@@ -42,6 +58,8 @@ pub const Resource = struct {
     /// A storage texture's WGSL texel format name (`rgba8unorm`); `webgpuTextureFormat` names its `WGPUTextureFormat`.
     storage_format: ?[]const u8 = null,
     storage_access: StorageAccess = .none,
+    /// The elements of a binding array, which take the bindings from `binding` on; 1 for everything else.
+    count: u32 = 1,
 };
 
 /// One user location of an entry point's inputs or outputs (built-ins are not listed).
@@ -77,6 +95,8 @@ pub const EntryPoint = struct {
     immediate_size: u32 = 0,
     /// Bit `i` is set when 4-byte slot `i` of that variable holds data (WGSL's `AccessibleSlots`), which a draw or dispatch needs set.
     immediate_slots: u32 = 0,
+    /// The inter-stage built-ins among its inputs (`InterStageBuiltin.bit`).
+    inter_stage_builtins: u32 = 0,
 };
 
 /// The reflection of a module: its entry points in source order, and the device features its directives need.
@@ -178,6 +198,21 @@ fn ioOf(pool: *const types.Pool, io: ir.Io) ?Io {
     };
 }
 
+/// The inter-stage built-ins among `inputs`, as `InterStageBuiltin` bits.
+fn interStageBuiltins(inputs: []const ir.Io) u32 {
+    var bits: u32 = 0;
+    for (inputs) |io| switch (io.kind) {
+        .builtin => |b| bits |= switch (b) {
+            .front_facing => InterStageBuiltin.front_facing.bit(),
+            .sample_index => InterStageBuiltin.sample_index.bit(),
+            .sample_mask => InterStageBuiltin.sample_mask.bit(),
+            else => 0,
+        },
+        .location => {},
+    };
+    return bits;
+}
+
 fn ioList(arena: std.mem.Allocator, pool: *const types.Pool, list: []const ir.Io) std.mem.Allocator.Error![]const Io {
     var out: std.ArrayList(Io) = .empty;
     for (list) |io| if (ioOf(pool, io)) |r| try out.append(arena, r);
@@ -187,7 +222,15 @@ fn ioList(arena: std.mem.Allocator, pool: *const types.Pool, list: []const ir.Io
 fn resourceOf(pool: *const types.Pool, g: ir.Global, sampled: bool) Resource {
     const b = g.binding.?;
     var r: Resource = .{ .group = b.group, .binding = b.binding, .kind = .filtering_sampler };
-    switch (pool.get(g.type)) {
+    // A binding array is reflected as its element, with its count.
+    const ty = switch (pool.get(g.type)) {
+        .binding_array => |a| blk: {
+            r.count = a.count;
+            break :blk a.elem;
+        },
+        else => g.type,
+    };
+    switch (pool.get(ty)) {
         .texture_sampled => |elem| {
             r.kind = .sampled_texture;
             r.sample_type = switch (scalarOf(pool, elem)) {
@@ -210,22 +253,29 @@ fn resourceOf(pool: *const types.Pool, g: ir.Global, sampled: bool) Resource {
         .sampler => {},
         else => {
             r.kind = if (g.space == .uniform) .uniform_buffer else if (g.access == .read) .read_only_storage_buffer else .storage_buffer;
-            r.min_binding_size = pool.sizeOf(g.type);
+            r.min_binding_size = pool.sizeOf(ty);
         },
     }
     return r;
 }
 
-/// Where a texture value of function `f` comes from: a global (loaded) or a parameter.
+/// Where a texture value of function `f` comes from: a global (loaded, or an element of a binding array loaded) or a parameter.
 const Origin = union(enum) { global: ir.GlobalId, param: u32, other };
 
 fn originOf(f: *const ir.Function, i: ir.InstId) Origin {
     return switch (f.insts[i].op) {
         .param => |n| .{ .param = n },
-        .load => |p| switch (f.insts[p].op) {
-            .global_ptr => |g| .{ .global = g },
-            else => .other,
-        },
+        .load => |p| globalOf(f, p),
+        else => .other,
+    };
+}
+
+/// The global pointer `p` points into: the global's own, or one of its elements.
+fn globalOf(f: *const ir.Function, p: ir.InstId) Origin {
+    return switch (f.insts[p].op) {
+        .global_ptr => |g| .{ .global = g },
+        .access => |a| globalOf(f, a.base),
+        .access_const => |a| globalOf(f, a.base),
         else => .other,
     };
 }
@@ -355,6 +405,7 @@ pub fn reflect(arena: std.mem.Allocator, module: *const ir.Module) std.mem.Alloc
             .inputs = try ioList(arena, &module.types, ep.inputs),
             .outputs = try ioList(arena, &module.types, ep.outputs),
             .pairs = try pairsOf(arena, module, sampled[ep.function].pairs.items),
+            .inter_stage_builtins = interStageBuiltins(ep.inputs),
         };
         if (ep.immediate) |g| {
             const ty = module.globals[g].type;

@@ -176,6 +176,12 @@ pub fn build(b: *std.Build) !void {
                 step.dependOn(&run.step);
                 test_windows.dependOn(step);
             }
+            // Injected touch goes through the desktop's real input stack (the test window must be uncovered and the machine idle),
+            // so it is a step of its own, not part of `test-windows`: run it when Win32 input code changes and at an arc's gate.
+            const input_leg = windowsLegs(.resolve(backends, win_target.result, win_impl))[0];
+            const run_input = b.addRunArtifact(b.addTest(.{ .root_module = wm, .test_runner = portRunner(b), .filters = &.{"injected touch: "} }));
+            windowsEnv(b, run_input, &.{ .{ "WGZ_TEST_ADAPTER", input_leg.name }, .{ "WGZ_INPUT_TESTS", "1" } });
+            b.step("test-windows-input", "Run the injected-touch tests on the real desktop (x86_64-windows via WSL interop; the test window must be uncovered and the machine left alone); not part of test-windows").dependOn(&run_input.step);
         } else test_windows.dependOn(&b.addRunArtifact(testExe(b, wm, win_impl)).step);
         test_windows.dependOn(&b.addRunArtifact(inputTests(b, win_target, optimize)).step);
         // The port's own tests on Windows, both backends compiled in: the fake suites as on Linux, and the tests that need the
@@ -1850,6 +1856,8 @@ fn addWgsl(b: *std.Build, test_step: *std.Build.Step, target: std.Build.Resolved
     compare.addArtifactArg(naga_exe);
     compare.addArgs(&.{ "--tint", tint_script, "--cases" });
     compare.addDirectoryArg(cases.dir);
+    compare.addArg("--scratch");
+    _ = compare.addOutputDirectoryArg("oracle_text");
     compare.addPassthruArgs();
     compare.stdio = .inherit;
     oracle_step.dependOn(&compare.step);

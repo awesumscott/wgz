@@ -46,6 +46,29 @@ pub const acid_quads_immediate = "requires immediate_address_space;\nvar<immedia
 /// The same from a uniform buffer bound per draw, which every device can do.
 pub const acid_quads_uniform = "@group(0) @binding(0) var<uniform> q: Quad;\n" ++ acid_quads_body;
 
+/// The binding arrays tile: quad `k` of a 4x4 grid (instance `k`), whose colour the variant reads from texel (0, 0) of texture `k`.
+const acid_grid_vertex =
+    \\struct Out { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) k: u32 }
+    \\@vertex fn vs(@builtin(vertex_index) i: u32, @builtin(instance_index) k: u32) -> Out {
+    \\  let x0 = -1.0 + 0.5 * f32(k % 4u);
+    \\  let y0 = -1.0 + 0.5 * f32(k / 4u);
+    \\  let x = select(x0, x0 + 0.5, i == 1u || i == 2u || i == 4u);
+    \\  let y = select(y0, y0 + 0.5, i == 2u || i == 4u || i == 5u);
+    \\  return Out(vec4f(x, y, 0.0, 1.0), k);
+    \\}
+    \\
+;
+
+/// Each quad's texture from a binding array of 16, at the instance's index, which differs within the draw (`binding_arrays`).
+pub const acid_grid_array = "enable wgz_binding_arrays;\n@group(0) @binding(0) var t: binding_array<texture_2d<f32>, 16>;\n" ++ acid_grid_vertex ++
+    \\@fragment fn fs(@location(0) @interpolate(flat) k: u32) -> @location(0) vec4f { return textureLoad(t[k], vec2i(0), 0); }
+;
+
+/// The same with one texture, bound per draw, which every device can do.
+pub const acid_grid_single = "@group(0) @binding(0) var t: texture_2d<f32>;\n" ++ acid_grid_vertex ++
+    \\@fragment fn fs() -> @location(0) vec4f { return textureLoad(t, vec2i(0), 0); }
+;
+
 /// Doubles every word of a storage buffer.
 pub const acid_compute =
     \\@group(0) @binding(0) var<storage, read_write> data: array<u32>;
@@ -329,6 +352,19 @@ pub const sample_row =
 /// A full-screen triangle whose fragments are `(0.5, 1.5, -2, 3)`: values only a float target holds.
 pub const fill_wide = prelude ++
     \\@fragment fn fs() -> @location(0) vec4f { return vec4f(0.5, 1.5, -2.0, 3.0); }
+;
+
+/// Reads element `i` of a binding array of four textures for invocation `i` of six, loaded and sampled with sampler `i % 2` of
+/// two: element 3 is the last, so invocations 4 and 5 read it too (an index is clamped into the array).
+pub const binding_array_read =
+    \\enable wgz_binding_arrays;
+    \\@group(0) @binding(0) var t: binding_array<texture_2d<f32>, 4>;
+    \\@group(0) @binding(4) var s: binding_array<sampler, 2>;
+    \\@group(0) @binding(6) var<storage, read_write> out: array<vec4f, 12>;
+    \\@compute @workgroup_size(6) fn main(@builtin(local_invocation_index) i: u32) {
+    \\  out[i] = textureLoad(t[i], vec2i(0), 0);
+    \\  out[6u + i] = textureSampleLevel(t[i], s[i % 2u], vec2f(0.5), 0.0);
+    \\}
 ;
 
 /// Writes its immediates, a vec3 and the scalar packed after it, to words 0 to 3 of a storage buffer.

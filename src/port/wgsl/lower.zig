@@ -631,6 +631,7 @@ const Lowerer = struct {
         const store = l.pool.get(l.storeOf(base));
         const element: TypeId = switch (store) {
             .array => |a| a.elem,
+            .binding_array => |a| a.elem,
             .vec => |v| v.elem,
             else => try l.pool.vec(store.mat.rows, store.mat.elem),
         };
@@ -640,6 +641,7 @@ const Lowerer = struct {
         // Buffers rely on robust buffer access; every other dynamic index is clamped here.
         const fixed: ?u32 = switch (store) {
             .array => |a| a.count,
+            .binding_array => |a| a.count,
             .vec => |v| v.n,
             else => store.mat.cols,
         };

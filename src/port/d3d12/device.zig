@@ -155,6 +155,9 @@ pub const Device = struct {
     /// The sampler descriptions samplers have, and the sampler tables groups share.
     sampler_cache: binding.SamplerCache = .{},
     tables: binding.SamplerTables = .{},
+    /// The id in `sampler_cache` of the sampler an unbound element of a sampler binding array is (`binding.default_sampler_desc`),
+    /// taken on first use and kept with the cache.
+    null_sampler: ?u32 = null,
     /// A committed upload buffer of `zero_bytes` zeros.
     zeros: *dc.ID3D12Resource,
     /// The command signatures of indirect draws, indexed draws and dispatches whose records are the arguments alone.
@@ -509,8 +512,12 @@ pub const Device = struct {
     }
 
     /// A group of `l` binding `list`: its views written into a range of the view heap, its samplers' table found among the
-    /// device's or written into the sampler heap from `s`. Caller holds the device mutex. A failure leaves nothing behind.
+    /// device's or written into the sampler heap from `s`. An element of a binding array `list` leaves out is a null view, or the
+    /// sampler of `binding.default_sampler_desc`. Caller holds the device mutex. A failure leaves nothing behind.
     pub fn createBindGroup(self: *Device, s: *const BindGroupScratch, l: *const layout.BindGroupLayout, list: []const bind_group.Bound) hal.Error!BindGroup {
+        for (l.entries) |e| {
+            if (e.kind == .sampler and e.count > 1 and self.null_sampler == null) self.null_sampler = try self.sampler_cache.take(self.gpa, binding.samplerDesc(&binding.default_sampler_desc));
+        }
         const sizes = l.hal.?.d3d12;
         var group: BindGroup = .{ .views = 0, .view_count = sizes.views, .samplers = null };
         if (sizes.views != 0) group.views = try self.views.take(sizes.views);
@@ -518,33 +525,49 @@ pub const Device = struct {
         const scratch = s.*;
         var v: u32 = 0;
         var n: usize = 0;
-        for (list, l.entries) |b, e| switch (b.res) {
-            .sampler => |x| {
-                scratch.key[n] = x.hal.?.d3d12.id;
-                n += 1;
-            },
-            .buffer => |x| {
-                const h = self.views.cpuHandle(group.views + v);
-                v += 1;
-                const res = x.buffer.hal.?.d3d12.resource;
-                switch (e.kind.buffer.kind) {
-                    .uniform => {
-                        const desc = binding.cbvDesc(d3d.invoke(res, "GetGPUVirtualAddress", .{}), x.offset, x.size);
-                        d3d.invoke(self.device, "CreateConstantBufferView", .{ &desc, h });
-                    },
-                    .read_only_storage => d3d.invoke(self.device, "CreateShaderResourceView", .{ res, &binding.rawSrvDesc(x.offset, x.size), h }),
-                    .storage => d3d.invoke(self.device, "CreateUnorderedAccessView", .{ res, null, &binding.rawUavDesc(x.offset, x.size), h }),
+        var next: usize = 0;
+        for (l.entries) |e| for (0..e.count) |k| {
+            if (next == list.len or list[next].binding != e.binding or list[next].element != k) {
+                // An unbound element of a binding array, which holds only textures and samplers.
+                if (e.kind == .sampler) {
+                    scratch.key[n] = self.null_sampler.?;
+                    n += 1;
+                } else {
+                    d3d.invoke(self.device, "CreateShaderResourceView", .{ null, &binding.null_srv_desc, self.views.cpuHandle(group.views + v) });
+                    v += 1;
                 }
-            },
-            .texture => |x| {
-                const h = self.views.cpuHandle(group.views + v);
-                v += 1;
-                const tex = &x.view.texture.hal.?.d3d12;
-                // A writable storage texture is a UAV; a sampled one, and a read-only storage one, an SRV (`binding.rangeType`).
-                if (binding.rangeType(e.kind) == dc.D3D12_DESCRIPTOR_RANGE_TYPE_UAV) {
-                    d3d.invoke(self.device, "CreateUnorderedAccessView", .{ tex.resource, null, &binding.textureUavDesc(tex, x.view.info), h });
-                } else d3d.invoke(self.device, "CreateShaderResourceView", .{ tex.resource, &binding.textureSrvDesc(tex, x.view.info), h });
-            },
+                continue;
+            }
+            const b = list[next];
+            next += 1;
+            switch (b.res) {
+                .sampler => |x| {
+                    scratch.key[n] = x.hal.?.d3d12.id;
+                    n += 1;
+                },
+                .buffer => |x| {
+                    const h = self.views.cpuHandle(group.views + v);
+                    v += 1;
+                    const res = x.buffer.hal.?.d3d12.resource;
+                    switch (e.kind.buffer.kind) {
+                        .uniform => {
+                            const desc = binding.cbvDesc(d3d.invoke(res, "GetGPUVirtualAddress", .{}), x.offset, x.size);
+                            d3d.invoke(self.device, "CreateConstantBufferView", .{ &desc, h });
+                        },
+                        .read_only_storage => d3d.invoke(self.device, "CreateShaderResourceView", .{ res, &binding.rawSrvDesc(x.offset, x.size), h }),
+                        .storage => d3d.invoke(self.device, "CreateUnorderedAccessView", .{ res, null, &binding.rawUavDesc(x.offset, x.size), h }),
+                    }
+                },
+                .texture => |x| {
+                    const h = self.views.cpuHandle(group.views + v);
+                    v += 1;
+                    const tex = &x.view.texture.hal.?.d3d12;
+                    // A writable storage texture is a UAV; a sampled one, and a read-only storage one, an SRV (`binding.rangeType`).
+                    if (binding.rangeType(e.kind) == dc.D3D12_DESCRIPTOR_RANGE_TYPE_UAV) {
+                        d3d.invoke(self.device, "CreateUnorderedAccessView", .{ tex.resource, null, &binding.textureUavDesc(tex, x.view.info), h });
+                    } else d3d.invoke(self.device, "CreateShaderResourceView", .{ tex.resource, &binding.textureSrvDesc(tex, x.view.info), h });
+                },
+            }
         };
         if (n == 0) return group;
         const key = scratch.key[0..n];

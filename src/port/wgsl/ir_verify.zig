@@ -108,7 +108,7 @@ const Verifier = struct {
 
     fn isConstructible(v: *Verifier, ty: TypeId) bool {
         return switch (v.pool.get(ty)) {
-            .sampler, .texture_sampled, .texture_storage, .ptr, .ref => false,
+            .sampler, .texture_sampled, .texture_storage, .binding_array, .ptr, .ref => false,
             .array => |a| a.count != null and v.isConstructible(a.elem),
             .@"struct" => |i| for (v.pool.structs.items[i].members) |member| {
                 if (!v.isConstructible(member.type)) break false;
@@ -490,6 +490,11 @@ const Verifier = struct {
         var spills = false;
         switch (pool.get(store)) {
             .array => |a| {
+                count = a.count;
+                elem = a.elem;
+                spills = true;
+            },
+            .binding_array => |a| {
                 count = a.count;
                 elem = a.elem;
                 spills = true;

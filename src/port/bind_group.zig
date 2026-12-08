@@ -110,9 +110,10 @@ pub const Resource = union(enum) {
     sampler: *Sampler,
 };
 
-/// One binding of a group.
+/// One binding of a group: the layout entry's binding and, for a binding array, the element.
 pub const Bound = struct {
     binding: u32,
+    element: u32 = 0,
     res: Resource,
 };
 
@@ -272,34 +273,50 @@ pub const BindGroup = struct {
         const gpa = dev.gpa();
         const entries = l.entries;
         const given = carray.slice(desc.entries, desc.entryCount);
-        if (given.len != entries.len) return self.fail("the layout has {d} bindings and {d} entries were given", .{ entries.len, given.len });
+        const slots = layout_mod.slotCount(entries);
+        if (slots == entries.len and given.len != entries.len) return self.fail("the layout has {d} bindings and {d} entries were given", .{ entries.len, given.len });
 
-        // Every layout entry is given once, in whatever order. The references of the bindings made so far are taken at the end, so a
-        // failure in between has none to give back.
-        const list = try gpa.alloc(Bound, entries.len);
+        // Every layout entry is given once, in whatever order, and each element of a binding array at most once: one not given is
+        // unbound and reads zero. The references of the bindings made so far are taken at the end, so a failure in between has none
+        // to give back.
+        const first = try gpa.alloc(usize, entries.len);
+        defer gpa.free(first);
+        var at_slot: usize = 0;
+        for (entries, first) |le, *f| {
+            f.* = at_slot;
+            at_slot += le.count;
+        }
+        const list = try gpa.alloc(Bound, slots);
         defer gpa.free(list);
-        const seen = try gpa.alloc(bool, entries.len);
+        const seen = try gpa.alloc(bool, slots);
         defer gpa.free(seen);
         @memset(seen, false);
         for (given, 0..) |*e, i| {
-            const at = indexOfBinding(entries, e.binding) orelse return self.fail("entry {d} names binding {d}, which the layout does not have", .{ i, e.binding });
-            if (seen[at]) return self.fail("binding {d} is given twice", .{e.binding});
-            seen[at] = true;
-            list[at] = try self.boundOf(e, entries[at]);
+            const at = layout_mod.findElement(entries, e.binding) orelse return self.fail("entry {d} names binding {d}, which the layout does not have", .{ i, e.binding });
+            const slot = first[at.index] + at.element;
+            if (seen[slot]) return self.fail("binding {d} is given twice", .{e.binding});
+            seen[slot] = true;
+            list[slot] = try self.boundOf(e, entries[at.index], at.element);
         }
+        for (entries, first) |le, f| if (le.count == 1 and !seen[f]) return self.fail("binding {d} of the layout is given no entry", .{le.binding});
+        var n: usize = 0;
+        for (list, seen) |b, given_here| if (given_here) {
+            list[n] = b;
+            n += 1;
+        };
 
-        try self.write(l, list);
+        try self.write(l, list[0..n]);
     }
 
-    /// The binding of entry `e` for layout entry `le`.
-    fn boundOf(self: *BindGroup, e: *const c.WGPUBindGroupEntry, le: layout_mod.Entry) error{Invalid}!Bound {
+    /// The binding of entry `e` for layout entry `le` (its element `element`, for a binding array).
+    fn boundOf(self: *BindGroup, e: *const c.WGPUBindGroupEntry, le: layout_mod.Entry, element: u32) error{Invalid}!Bound {
         const resources = @as(u32, @intFromBool(e.buffer != null)) + @intFromBool(e.sampler != null) + @intFromBool(e.textureView != null);
         if (resources != 1) return self.fail("binding {d} must have exactly one of buffer, sampler and textureView set, not {d}", .{ e.binding, resources });
-        return switch (le.kind) {
-            .buffer => |b| .{ .binding = e.binding, .res = .{ .buffer = try self.bufferOf(e, le, b.kind) } },
-            .sampler => |k| .{ .binding = e.binding, .res = .{ .sampler = try self.samplerOf(e, k) } },
-            .texture, .storage_texture => .{ .binding = e.binding, .res = .{ .texture = try self.textureOf(e, le) } },
-        };
+        return .{ .binding = le.binding, .element = element, .res = switch (le.kind) {
+            .buffer => |b| .{ .buffer = try self.bufferOf(e, le, b.kind) },
+            .sampler => |k| .{ .sampler = try self.samplerOf(e, k) },
+            .texture, .storage_texture => .{ .texture = try self.textureOf(e, le) },
+        } };
     }
 
     /// The sampler binding of `e`, whose layout entry is of `kind`.
@@ -398,13 +415,14 @@ pub const BindGroup = struct {
         };
     }
 
-    /// Makes the backend's descriptors, writes them and takes the references. `list` is copied.
+    /// Makes the backend's descriptors, writes them and takes the references. `list` (in the layout's order, a binding array's
+    /// elements in theirs; an element of a binding array may be missing) is copied.
     pub fn write(self: *BindGroup, l: *BindGroupLayout, list: []const Bound) !void {
         const dev = self.device;
         const gpa = dev.gpa();
         const own = try gpa.dupe(Bound, list);
         errdefer gpa.free(own);
-        const scratch = try dev.hal.bindGroupScratch(&l.hal.?, list.len);
+        const scratch = try dev.hal.bindGroupScratch(&l.hal.?, layout_mod.slotCount(l.entries));
         defer dev.hal.freeBindGroupScratch(scratch);
 
         dev.mutex.lock();
@@ -468,12 +486,6 @@ pub const BindGroup = struct {
         return null;
     }
 };
-
-/// The index of `binding` in `entries` (sorted by binding), or null.
-fn indexOfBinding(entries: []const layout_mod.Entry, binding: u32) ?usize {
-    const e = layout_mod.find(entries, binding) orelse return null;
-    return (@intFromPtr(e) - @intFromPtr(entries.ptr)) / @sizeOf(layout_mod.Entry);
-}
 
 /// Whether two view ranges of one texture share a subresource: mips and layers overlap, and so do the aspects (`all` is each).
 pub fn rangesOverlap(a: Texture.SubRange, b: Texture.SubRange) bool {
