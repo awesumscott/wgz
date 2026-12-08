@@ -325,7 +325,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M976E08` Native tier N15: mesh shaders (design)
+- [s] `01M976E08` Native tier N15: mesh shaders (design)
 
   <details><summary>No consumer use yet and WGSL has no syntax. Accepts: a design doc with…</summary>
 
@@ -335,7 +335,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M976E09` Native tier N16: ray queries (design)
+- [s] `01M976E09` Native tier N16: ray queries (design)
 
   <details><summary>No consumer use yet (viewshed marches a height field) and WGSL has no…</summary>
 

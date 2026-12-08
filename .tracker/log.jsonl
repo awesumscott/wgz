@@ -823,3 +823,5 @@
 {"op":"setState","id":"01M976E008K5F5318FN9YYQX61","state":"submitted","ts":1796748078510}
 {"op":"setState","id":"01M9888HZMEMDPA7BAT90DVH2A","state":"submitted","ts":1796750800929}
 {"op":"appendBody","id":"01M9888HZMEMDPA7BAT90DVH2A","text":"Built (92215a3): KDE's WheelScrollLines under [KDE] in kdeglobals ($XDG_CONFIG_HOME, then $XDG_CONFIG_DIRS) becomes lines_per_notch. GNOME's schemas and XSETTINGS have no wheel-step key, so those stay 3/3, as does chars_per_notch everywhere. The value is read at window creation and by the new ChildWindow.refreshSystem(), which hosts call (for example on focus) because Linux has no change notice. The kdeglobals placement comes from community reports and is untested on a real Plasma; the hands-on Linux pass (01M8XF5N2) should check it.","ts":1796750800977}
+{"op":"setState","id":"01M976E08YH312GRS66PAFRV8A","state":"submitted","ts":1796751744734}
+{"op":"setState","id":"01M976E09SE169MKBM5JD6Z3HJ","state":"submitted","ts":1796751744790}
