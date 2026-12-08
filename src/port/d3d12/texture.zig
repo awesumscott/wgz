@@ -54,54 +54,88 @@ pub const TextureView = struct {
     dsv: dc.D3D12_DEPTH_STENCIL_VIEW_DESC = .{},
 };
 
-/// How many render-target views, and how many depth-stencil views, a device holds at once: one per back buffer of every swapchain
-/// and one per attachment view, and the one each clear borrows.
+/// How many render-target views, and how many depth-stencil views, one heap of the device holds: one per back buffer of every
+/// swapchain and one per attachment view, and the ones each clear and read-only pass borrow. A full heap takes another as big.
 pub const rtv_capacity = 1024;
 pub const dsv_capacity = 1024;
 
-/// One of the device's CPU-only descriptor heaps.
+/// One of the device's kinds of CPU-only descriptors (render-target or depth-stencil views): a chain of heaps of `capacity`
+/// descriptors each, which takes a heap more when every one is full, as WebGPU puts no bound on live views. Slot `s` is in heap
+/// `s / capacity`. Guarded by the device mutex, as every view is made and freed under it.
 pub const CpuHeap = struct {
-    heap: *dc.ID3D12DescriptorHeap,
-    start: dc.SIZE_T,
+    gpa: std.mem.Allocator,
+    device: *dc.ID3D12Device,
+    kind: dc.D3D12_DESCRIPTOR_HEAP_TYPE,
+    capacity: u32,
     increment: u32,
-    slots: alloc.Ranges,
+    heaps: std.ArrayList(Block) = .empty,
 
-    /// Makes a heap of `capacity` descriptors of `kind` on `device`. A failure leaves nothing behind.
+    const Block = struct {
+        heap: *dc.ID3D12DescriptorHeap,
+        start: dc.SIZE_T,
+        slots: alloc.Ranges,
+    };
+
+    /// Makes the first heap, of `capacity` descriptors of `kind` on `device`. A failure leaves nothing behind.
     pub fn init(gpa: std.mem.Allocator, device: *dc.ID3D12Device, kind: dc.D3D12_DESCRIPTOR_HEAP_TYPE, capacity: u32) (hal.Error || std.mem.Allocator.Error)!CpuHeap {
-        const desc: dc.D3D12_DESCRIPTOR_HEAP_DESC = .{ .Type = kind, .NumDescriptors = capacity };
+        var self: CpuHeap = .{ .gpa = gpa, .device = device, .kind = kind, .capacity = capacity, .increment = d3d.invoke(device, "GetDescriptorHandleIncrementSize", .{kind}) };
+        errdefer self.heaps.deinit(gpa);
+        try self.grow();
+        return self;
+    }
+
+    /// Adds a heap. A failure leaves the chain as it was.
+    fn grow(self: *CpuHeap) (hal.Error || std.mem.Allocator.Error)!void {
+        try self.heaps.ensureUnusedCapacity(self.gpa, 1);
+        const desc: dc.D3D12_DESCRIPTOR_HEAP_DESC = .{ .Type = self.kind, .NumDescriptors = self.capacity };
         var raw: ?*anyopaque = null;
-        try d3d.call(device, "CreateDescriptorHeap", .{ &desc, &d3d.iid.ID3D12DescriptorHeap, &raw });
+        try d3d.call(self.device, "CreateDescriptorHeap", .{ &desc, &d3d.iid.ID3D12DescriptorHeap, &raw });
         const heap: *dc.ID3D12DescriptorHeap = @ptrCast(@alignCast(raw.?));
         errdefer d3d.release(heap);
         var start: dc.D3D12_CPU_DESCRIPTOR_HANDLE = undefined;
         _ = d3d.invoke(heap, "GetCPUDescriptorHandleForHeapStart", .{&start});
-        return .{
-            .heap = heap,
-            .start = start.ptr,
-            .increment = d3d.invoke(device, "GetDescriptorHandleIncrementSize", .{kind}),
-            .slots = try .init(gpa, capacity),
-        };
+        self.heaps.appendAssumeCapacity(.{ .heap = heap, .start = start.ptr, .slots = try .init(self.gpa, self.capacity) });
     }
 
-    /// Releases the heap; every view in it is gone.
+    /// Releases the heaps; every view in them is gone.
     pub fn deinit(self: *CpuHeap) void {
-        self.slots.deinit();
-        d3d.release(self.heap);
+        for (self.heaps.items) |*h| {
+            h.slots.deinit();
+            d3d.release(h.heap);
+        }
+        self.heaps.deinit(self.gpa);
     }
 
     /// The handle of slot `slot`.
     pub fn handle(self: *const CpuHeap, slot: u32) dc.D3D12_CPU_DESCRIPTOR_HANDLE {
-        return .{ .ptr = self.start + @as(dc.SIZE_T, slot) * self.increment };
+        const h = &self.heaps.items[slot / self.capacity];
+        return .{ .ptr = h.start + @as(dc.SIZE_T, slot % self.capacity) * self.increment };
     }
 
-    /// A free slot (`PoolFull` with none left).
+    /// A free slot, in a new heap when every one is full (`OutOfHostMemory` or the heap's creation failure when it cannot be had).
     pub fn take(self: *CpuHeap) hal.Error!u32 {
-        return @intCast(try self.slots.alloc(1, 1));
+        for (self.heaps.items, 0..) |*h, i| {
+            const at = h.slots.alloc(1, 1) catch continue;
+            return @intCast(i * self.capacity + at);
+        }
+        self.grow() catch |e| return switch (e) {
+            error.OutOfMemory => error.OutOfHostMemory,
+            else => |x| x,
+        };
+        const last = self.heaps.items.len - 1;
+        return @intCast(last * self.capacity + try self.heaps.items[last].slots.alloc(1, 1));
     }
 
     /// Frees slot `slot`.
     pub fn free(self: *CpuHeap, slot: u32) void {
-        self.slots.free(slot, 1);
+        self.heaps.items[slot / self.capacity].slots.free(slot % self.capacity, 1);
+    }
+
+    /// The slots free in all the heaps.
+    pub fn freeCount(self: *const CpuHeap) u64 {
+        var n: u64 = 0;
+        for (self.heaps.items) |*h| n += h.slots.freeCount();
+        return n;
     }
 
     /// A render-target view of mip `mip` of the 2D `resource` (a back buffer), its texels read as `f`, in a new slot.

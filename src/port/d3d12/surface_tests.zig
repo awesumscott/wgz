@@ -689,12 +689,12 @@ test "views of a back buffer take render-target view slots and give them back" {
     rig.configure(64, 32);
     const st = rig.acquire();
     const rtvs = &rig.result.devicePtr().hal.d3d12.rtvs;
-    const before = rtvs.slots.freeCount();
+    const before = rtvs.freeCount();
     var views: [4]c.WGPUTextureView = undefined;
     for (&views) |*v| v.* = port.wgpuTextureCreateView(st.texture, null);
-    try t.expectEqual(before - 4, rtvs.slots.freeCount());
+    try t.expectEqual(before - 4, rtvs.freeCount());
     for (views) |v| port.wgpuTextureViewRelease(v);
-    try t.expectEqual(before, rtvs.slots.freeCount());
+    try t.expectEqual(before, rtvs.freeCount());
     port.wgpuTextureRelease(st.texture);
     try eq(c.WGPUStatus_Success, rig.present());
     rig.deinit();

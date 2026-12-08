@@ -1265,7 +1265,7 @@ const DescriptorHeapObj = struct {
     descs: []Descriptor = &.{},
     shader: []ShaderDescriptor = &.{},
 };
-var descriptor_heaps: [8]DescriptorHeapObj = @splat(.{});
+var descriptor_heaps: [16]DescriptorHeapObj = @splat(.{});
 
 fn createDescriptorHeap(_: [*c]dc.ID3D12Device, desc: [*c]const dc.D3D12_DESCRIPTOR_HEAP_DESC, riid: [*c]const dc.IID, out: [*c]?*anyopaque) callconv(.c) HRESULT {
     _ = gpu.bad(!d3d.sameGuid(riid, &d3d.iid.ID3D12DescriptorHeap) or desc.*.NumDescriptors == 0, @src());
