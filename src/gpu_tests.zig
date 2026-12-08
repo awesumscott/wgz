@@ -1091,6 +1091,36 @@ test "writeTimestamp in a build that can never have timestamp_query_inside_passe
     try std.testing.expectEqual(@as(usize, 0), h.error_count);
 }
 
+test "setImmediates and the multi-draws in a build that can never have their features set and draw nothing and raise no error" {
+    if (comptime gpu.Feature.immediates.possible() or gpu.Feature.multi_draw_indirect.possible() or gpu.Feature.multi_draw_indirect_count.possible()) return error.SkipZigTest;
+    var h: Headless = undefined;
+    try startHeadless(&h, .{});
+    defer h.deinit();
+    const args = try h.device.createBuffer(.{ .size = 64, .usage = .{ .indirect = true } });
+    defer args.deinit();
+    const tex = try h.device.createTexture(.{ .size = .{ .width = 4, .height = 4 }, .format = .rgba8_unorm, .usage = .{ .render_attachment = true } });
+    defer tex.deinit();
+    const view = try tex.createView(.{});
+    defer view.deinit();
+    const enc = try h.device.createCommandEncoder(null);
+    defer enc.deinit();
+    const attachments = [_]gpu.RenderPassColorAttachment{.clear(view, .{ .a = 1 })};
+    const pass = try enc.beginRenderPass(.{ .color_attachments = &attachments });
+    pass.setImmediates(0, std.mem.asBytes(&[1]u32{1}));
+    pass.multiDrawIndirect(args, 0, 2);
+    pass.multiDrawIndexedIndirect(args, 0, 2);
+    pass.multiDrawIndirectCount(args, 0, args, 60, 2);
+    pass.multiDrawIndexedIndirectCount(args, 0, args, 60, 2);
+    pass.end();
+    pass.deinit();
+    const cpass = try enc.beginComputePass(.{});
+    cpass.setImmediates(0, std.mem.asBytes(&[1]u32{1}));
+    cpass.end();
+    cpass.deinit();
+    try h.submitAndWait(enc);
+    try std.testing.expectEqual(@as(usize, 0), h.error_count);
+}
+
 test "timing check: a compute pass's interval is nonzero and at most its frame's" {
     var h: Headless = undefined;
     try startHeadless(&h, .{ .optional_features = &.{.timestamp_query} });
