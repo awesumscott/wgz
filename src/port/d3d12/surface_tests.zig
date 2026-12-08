@@ -817,6 +817,24 @@ test "a composition swapchain that cannot be made leaves the surface unconfigure
     try fake.expectNothingLive();
 }
 
+test "a device lost making a swapchain is lost at the call the surface's kind makes" {
+    for ([_][]const u8{ "CreateSwapChainForHwnd", "CreateSwapChainForComposition" }) |method| {
+        var window: fake.Window = .{};
+        var rig: Rig = undefined;
+        const cfg: fake.Config = .{ .fail_method = method, .swapchain_failure = d3d.DXGI_ERROR_DEVICE_REMOVED };
+        if (std.mem.endsWith(u8, method, "Hwnd")) try rig.init(cfg, &window) else try rig.initComposition(cfg);
+        rig.configure(64, 32);
+        try t.expect(rig.result.devicePtr().isLost());
+        const text = rig.result.lost_text[0..rig.result.lost_len];
+        if (std.mem.indexOf(u8, text, method) == null) {
+            std.debug.print("the loss of {s} says: {s}\n", .{ method, text });
+            return error.TestUnexpectedResult;
+        }
+        rig.deinit();
+        try fake.expectNothingLive();
+    }
+}
+
 test "no Vulkan adapter is given for a composition surface, and the default request gives a D3D12 one" {
     if (comptime !hal.has_vulkan) return error.SkipZigTest;
     var source = @import("../vulkan/fake_vk.zig").startEveryFeature();

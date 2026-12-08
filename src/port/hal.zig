@@ -305,6 +305,12 @@ pub const Surface = struct {
         return d3d_surface.compositionChain(self.d3d12 orelse return null);
     }
 
+    /// Whether it is a composition surface (D3D12's, with no window).
+    pub fn composition(self: *const Surface) bool {
+        if (comptime !has_d3d12) return false;
+        return (self.d3d12 orelse return false).composition();
+    }
+
     /// Sets a composition surface's scale, which its swapchain takes by the next acquire; nothing for a window's surface.
     pub fn setCompositionScale(self: *const Surface, x: f32, y: f32) void {
         if (comptime !has_d3d12) return;
@@ -631,7 +637,10 @@ pub const Call = enum {
     wait,
     /// Waiting for the queue to idle.
     wait_queue,
+    /// Making or resizing a window's swapchain.
     create_swapchain,
+    /// Making or resizing a composition surface's swapchain (D3D12's, `Surface.composition`).
+    create_composition_swapchain,
     acquire,
     present,
 };

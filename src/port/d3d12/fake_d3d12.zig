@@ -108,6 +108,8 @@ pub const Config = struct {
     /// `fail_after` calls of it have worked.
     fail_method: ?[]const u8 = null,
     fail_after: u32 = 0,
+    /// What `CreateSwapChainForHwnd` and `CreateSwapChainForComposition` answer when they are `fail_method`.
+    swapchain_failure: HRESULT = d3d.E_OUTOFMEMORY,
     /// Whether a queue's signals complete at once. Off, a fence moves when a wait with no timeout reaches it or the test moves it.
     auto_complete: bool = true,
     /// Whether `createEvent` fails.
@@ -2430,7 +2432,7 @@ fn createSwapChainForHwnd(_: [*c]dc.IDXGIFactory6, device: [*c]dc.IUnknown, h: d
     // A D3D12 swapchain is made on the queue that presents.
     const q = of(QueueObj, @as([*c]dc.ID3D12CommandQueue, @ptrCast(device)));
     if (gpu.bad(!q.used or full != null or output != null or badSwapchainDesc(desc), @src())) return d3d.E_INVALIDARG;
-    if (fails("CreateSwapChainForHwnd")) return d3d.E_OUTOFMEMORY;
+    if (fails("CreateSwapChainForHwnd")) return config.swapchain_failure;
     const w = windowOf(h);
     if (!w.alive) return d3d.E_INVALIDARG;
     for (swapchains) |sc| if (sc.used and sc.window == @as(?*Window, w)) return d3d.E_ACCESSDENIED; // one swapchain per window
@@ -2455,7 +2457,7 @@ fn createSwapChainForComposition(_: [*c]dc.IDXGIFactory6, device: [*c]dc.IUnknow
     const composition = desc.*.SwapEffect == dc.DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL and desc.*.Scaling == dc.DXGI_SCALING_STRETCH and
         desc.*.Width != 0 and desc.*.Height != 0;
     if (gpu.bad(!q.used or output != null or badSwapchainDesc(desc) or !composition, @src())) return d3d.E_INVALIDARG;
-    if (fails("CreateSwapChainForComposition")) return d3d.E_OUTOFMEMORY;
+    if (fails("CreateSwapChainForComposition")) return config.swapchain_failure;
     const i = take(&swapchains);
     const sc = &swapchains[i];
     sc.refs = 1;

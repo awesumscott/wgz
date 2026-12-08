@@ -545,7 +545,7 @@ pub const Surface = struct {
             }, old) catch |e| {
                 self.retired = old;
                 switch (e) {
-                    error.DeviceLost => p.lose(dev, .create_swapchain, e),
+                    error.DeviceLost => p.lose(dev, if (native.hal.composition()) .create_composition_swapchain else .create_swapchain, e),
                     error.OutOfHostMemory, error.OutOfDeviceMemory, error.OutOfMemory => p.fail(dev, .out_of_memory, .print("cannot create the swapchain: {t}", .{e})),
                     else => p.fail(dev, .validation, .print("cannot create the swapchain: {t}", .{e})),
                 }

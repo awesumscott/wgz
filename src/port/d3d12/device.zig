@@ -308,6 +308,7 @@ pub const Device = struct {
             .wait => "ID3D12Fence::SetEventOnCompletion",
             .wait_queue => "ID3D12CommandQueue::Signal",
             .create_swapchain => "IDXGIFactory2::CreateSwapChainForHwnd",
+            .create_composition_swapchain => "IDXGIFactory2::CreateSwapChainForComposition",
             .acquire => "WaitForSingleObjectEx",
             .present => "IDXGISwapChain1::Present",
         };
