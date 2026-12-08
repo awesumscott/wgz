@@ -24,9 +24,11 @@ Standing category: build-side scripts, checks and dev steps that serve wgz's own
 
   Failed once on test-windows (port default, Arc) at 49ccdca while two lanes were building: surface_win32_tests 'multi-touch: 2 contacts never drained across many reports still lose no down or up', expected 2, found 6. Two fresh reruns passed (444 and 445 passed; the self-skip count also varied 6 vs 7). Find the timing dependence in the injected-touch path and make the test deterministic; never skip it.
 
+  Fix committed (3c6e7d0), not verified. The tests now compare wgz's delivered contacts with what Windows delivered, tracked per contact lifetime. It couldn't be run because the Windows session was locked, so every injected-touch test skipped. To verify with the display unlocked: (1) insert `if (k == reports / 2) sync.sleepMs(300);` in multiTouchUndrained's update loop; (2) the old test at a24efb7 should fail with "expected 2, found 4", and the new one should pass; (3) run the new one repeatedly under load.
+
   </details>
 
-- [ ] `01M97XXRP` Flaky Linux test: xvfb 'a process that dies without stopping its server leaves none behind'
+- [s] `01M97XXRP` Flaky Linux test: xvfb 'a process that dies without stopping its server leaves none behind'
 
   <details><summary>Failed twice under parallel-lane load (lane B5 during S2, main after…</summary>
 
@@ -34,7 +36,7 @@ Standing category: build-side scripts, checks and dev steps that serve wgz's own
 
   </details>
 
-- [ ] `01M987KX8V` Flaky under kcov: ime 'when every daemon hangs, setup as a whole still ends within the one budget' (150 ms slack)
+- [s] `01M987KX8V` Flaky under kcov: ime 'when every daemon hangs, setup as a whole still ends within the one budget' (150 ms slack)
 
   <details><summary>Failed once in the coverage leg at c4671ae under parallel-lane load…</summary>
 
@@ -734,6 +736,14 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
   <details><summary>Found by the D3D12 review-fix lane: a render pass with…</summary>
 
   Found by the D3D12 review-fix lane: a render pass with colorAttachmentCount = 0 and a null colorAttachments pointer (legal C usage, e.g. a depth-only pass) panics in src/port/encoder.zig:274 (renderPassProblem slices the null pointer). Treat count 0 as an empty slice wherever the port slices a (pointer, count) pair from webgpu.h; audit the other descriptor arrays for the same pattern, with tests.
+
+  </details>
+
+- [ ] `01M9AV4Z7` Win32: a canceled pointer up (POINTER_FLAG_CANCELED) is reported as up, not cancel
+
+  <details><summary>Found by the flaky-test lane: Win32 reports WM_POINTERUP with…</summary>
+
+  Found by the flaky-test lane: Win32 reports WM_POINTERUP with POINTER_FLAG_CANCELED (for example palm rejection) as a pointer up, where Android maps the same case to cancel then leave since the Android review fixes. Map it to cancel on Win32 too, test with an injected canceled up or a synthesized message, and note it in docs/design/input.md.
 
   </details>
 
