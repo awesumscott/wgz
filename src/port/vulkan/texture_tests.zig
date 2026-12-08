@@ -3,17 +3,17 @@
 //! image, which layout every command found it in, and that nothing in use was freed. One test per validation rule.
 const std = @import("std");
 const c = @import("c");
-const vk = @import("vk.zig");
-const object = @import("object.zig");
-const errors = @import("errors.zig");
-const device_mod = @import("device.zig");
-const instance_mod = @import("instance.zig");
-const format = @import("format.zig");
-const fake = @import("vulkan/fake_vk.zig");
-const gpu = @import("fake/gpu.zig");
+const vk = @import("../vk.zig");
+const object = @import("../object.zig");
+const errors = @import("../errors.zig");
+const device_mod = @import("../device.zig");
+const instance_mod = @import("../instance.zig");
+const format = @import("../format.zig");
+const fake = @import("fake_vk.zig");
+const gpu = @import("../fake/gpu.zig");
 const dt = @import("driver_tests.zig");
 const bt = @import("buffer_tests.zig");
-const port = @import("port.zig");
+const port = @import("../port.zig");
 
 const t = std.testing;
 const vc = vk.c;

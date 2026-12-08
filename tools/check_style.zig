@@ -21,20 +21,6 @@ const dispatcher = "src/port/hal.zig";
 /// The file whose `test` blocks import the backend directories, so that the backends' own tests run.
 const test_importer = "src/port/port.zig";
 
-/// Files outside the backend directories that still import a backend: the port's tests that drive the Vulkan fake
-/// (`vulkan/fake_vk.zig`) in Vulkan's own values: each configures it with them (`VkResult` faults, device types, format properties,
-/// surface capabilities), asserts the Vulkan calls the port makes (layouts, stage and access masks, create infos, the image barrier
-/// log), or both. The software GPU's logs they read through `fake/gpu.zig`. An entry comes off when its suite runs once per backend
-/// on a neutral fake configuration and its assertions on Vulkan's calls move beside the backend (`docs/design/d3d12-backend.md`,
-/// "Slices", D1 on). An entry that no longer imports one is reported.
-const not_yet_split = [_][]const u8{
-    "src/port/buffer_tests.zig",        "src/port/compute_tests.zig",  "src/port/copy_tests.zig",
-    "src/port/depth_tests.zig",         "src/port/driver_tests.zig",   "src/port/driver_fault_tests.zig",
-    "src/port/pass_tests.zig",          "src/port/query_tests.zig",    "src/port/render_tests.zig",
-    "src/port/review_tests.zig",        "src/port/sampling_tests.zig", "src/port/surface_tests.zig",
-    "src/port/texture_fault_tests.zig", "src/port/texture_tests.zig",  "src/port/trace_tests.zig",
-};
-
 /// A tracked file and its contents.
 pub const Source = struct { path: []const u8, content: []const u8 };
 
@@ -73,29 +59,15 @@ fn inTestBlock(content: []const u8, pos: usize) bool {
     return pos < close;
 }
 
-fn listed(list: []const []const u8, path: []const u8) bool {
-    for (list) |s| if (std.mem.eql(u8, s, path)) return true;
-    return false;
-}
-
-/// Writes one message per file of `sources` outside `backend_dirs` that imports a backend and is not in `allowed`, and
-/// one per entry of `allowed` that names no such importer (split already, or gone), returning how many it wrote.
-pub fn checkBackendImports(w: *std.Io.Writer, sources: []const Source, allowed: []const []const u8) !usize {
+/// Writes one message per file of `sources` outside `backend_dirs` that imports a backend, returning how many it wrote.
+pub fn checkBackendImports(w: *std.Io.Writer, sources: []const Source) !usize {
     var bad: usize = 0;
     for (sources) |s| {
         const inside = for (backend_dirs) |d| {
             if (std.mem.startsWith(u8, s.path, d)) break true;
         } else false;
-        if (inside or !importsBackend(s.path, s.content) or listed(allowed, s.path)) continue;
+        if (inside or !importsBackend(s.path, s.content)) continue;
         try w.print("{s}: imports a backend outside src/port/vulkan/ and src/port/d3d12/\n", .{s.path});
-        bad += 1;
-    }
-    for (allowed) |a| {
-        const still = for (sources) |s| {
-            if (std.mem.eql(u8, s.path, a)) break importsBackend(s.path, s.content);
-        } else false;
-        if (still) continue;
-        try w.print("{s}: no longer imports a backend; take it off not_yet_split in tools/check_style.zig\n", .{a});
         bad += 1;
     }
     return bad;
@@ -186,7 +158,7 @@ pub fn main(init: std.process.Init) !void {
         const content = try std.Io.Dir.cwd().readFileAlloc(io, try std.Io.Dir.path.join(arena, &.{ root, f }), arena, .unlimited);
         try sources.append(arena, .{ .path = f, .content = content });
     };
-    bad += try checkBackendImports(w, sources.items, &not_yet_split);
+    bad += try checkBackendImports(w, sources.items);
     if (argv_fmt.items.len > 3) {
         if (std.process.run(gpa, io, .{ .argv = argv_fmt.items, .cwd = .{ .path = root } })) |r| {
             defer gpa.free(r.stdout);
@@ -263,7 +235,7 @@ test "hal.zig imports the backend directories but not the bindings, and port.zig
     try std.testing.expect(!importsBackend(test_importer, "const a = 1;\ntest {\n    _ = @import(\"vulkan/sync.zig\");"));
 }
 
-test "a file outside the backend directories that imports the bindings is reported unless it is not split yet" {
+test "a file outside the backend directories that imports the bindings is reported" {
     var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer aw.deinit();
     const sources = [_]Source{
@@ -274,29 +246,11 @@ test "a file outside the backend directories that imports the bindings is report
         .{ .path = "src/port/encoder.zig", .content = "const std = @import(\"std\");" },
         .{ .path = "src/port/translate.zig", .content = "const sync = @import(\"vulkan/sync.zig\");" },
     };
-    try std.testing.expectEqual(@as(usize, 2), try checkBackendImports(&aw.writer, &sources, &.{"src/port/texture.zig"}));
+    try std.testing.expectEqual(@as(usize, 3), try checkBackendImports(&aw.writer, &sources));
     try std.testing.expectEqualStrings(
         "src/port/state.zig: imports a backend outside src/port/vulkan/ and src/port/d3d12/\n" ++
+            "src/port/texture.zig: imports a backend outside src/port/vulkan/ and src/port/d3d12/\n" ++
             "src/port/translate.zig: imports a backend outside src/port/vulkan/ and src/port/d3d12/\n",
         aw.written(),
     );
-}
-
-test "a not-yet-split entry that imports no bindings, or names no file, is reported" {
-    var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
-    defer aw.deinit();
-    const sources = [_]Source{.{ .path = "src/port/encoder.zig", .content = "const std = @import(\"std\");" }};
-    try std.testing.expectEqual(@as(usize, 2), try checkBackendImports(&aw.writer, &sources, &.{ "src/port/encoder.zig", "src/port/gone.zig" }));
-    try std.testing.expectEqualStrings(
-        "src/port/encoder.zig: no longer imports a backend; take it off not_yet_split in tools/check_style.zig\n" ++
-            "src/port/gone.zig: no longer imports a backend; take it off not_yet_split in tools/check_style.zig\n",
-        aw.written(),
-    );
-}
-
-test "the not-yet-split list is outside the backend directories and names each file once" {
-    for (not_yet_split, 0..) |a, i| {
-        for (backend_dirs) |d| try std.testing.expect(!std.mem.startsWith(u8, a, d));
-        try std.testing.expect(!listed(not_yet_split[i + 1 ..], a));
-    }
 }

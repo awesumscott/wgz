@@ -3,19 +3,19 @@
 //! rules, device loss, and teardown in every order with the leak check on.
 const std = @import("std");
 const c = @import("c");
-const vk = @import("vk.zig");
-const object = @import("object.zig");
-const adapter_mod = @import("adapter.zig");
-const instance_mod = @import("instance.zig");
-const vk_instance = @import("vulkan/instance.zig");
-const vk_adapter = @import("vulkan/adapter.zig");
-const vk_device = @import("vulkan/device.zig");
-const device_mod = @import("device.zig");
-const fake = @import("vulkan/fake_vk.zig");
-const port = @import("port.zig");
-const ext = @import("ext.zig");
-const errors_mod = @import("errors.zig");
-const gpu = @import("fake/gpu.zig");
+const vk = @import("../vk.zig");
+const object = @import("../object.zig");
+const adapter_mod = @import("../adapter.zig");
+const instance_mod = @import("../instance.zig");
+const vk_instance = @import("instance.zig");
+const vk_adapter = @import("adapter.zig");
+const vk_device = @import("device.zig");
+const device_mod = @import("../device.zig");
+const fake = @import("fake_vk.zig");
+const port = @import("../port.zig");
+const ext = @import("../ext.zig");
+const errors_mod = @import("../errors.zig");
+const gpu = @import("../fake/gpu.zig");
 
 const t = std.testing;
 const vc = vk.c;
@@ -330,7 +330,7 @@ test "requestAdapter takes the best device, honours low power and fallback, and 
     _ = inst.requestAdapter(&.{ .backendType = c.WGPUBackendType_Metal }, r.info(spontaneous));
     try eq(c.WGPURequestAdapterStatus_Unavailable, r.status);
     try t.expect(r.adapter == null);
-    try t.expectEqualStrings("the Metal backend is not available; the port was built with " ++ @import("hal.zig").built_with, r.message());
+    try t.expectEqualStrings("the Metal backend is not available; the port was built with " ++ @import("../hal.zig").built_with, r.message());
 }
 
 test "an instance whose sources name no backend answers every request with Unavailable and says so" {

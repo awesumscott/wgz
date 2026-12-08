@@ -3,20 +3,20 @@
 //! format checks of a pass against its pipeline, and the lazy zero-fill of the aspects. The shaders are `render_tests.zig`'s.
 const std = @import("std");
 const c = @import("c");
-const vk = @import("vk.zig");
-const vk_pipeline = @import("vulkan/pipeline.zig");
-const object = @import("object.zig");
-const errors = @import("errors.zig");
-const fake = @import("vulkan/fake_vk.zig");
-const gpu = @import("fake/gpu.zig");
+const vk = @import("../vk.zig");
+const vk_pipeline = @import("pipeline.zig");
+const object = @import("../object.zig");
+const errors = @import("../errors.zig");
+const fake = @import("fake_vk.zig");
+const gpu = @import("../fake/gpu.zig");
 const dt = @import("driver_tests.zig");
 const bt = @import("buffer_tests.zig");
 const tt = @import("texture_tests.zig");
 const ct = @import("compute_tests.zig");
 const rt = @import("render_tests.zig");
-const port = @import("port.zig");
-const hal = @import("hal.zig");
-const translate = @import("translate.zig");
+const port = @import("../port.zig");
+const hal = @import("../hal.zig");
+const translate = @import("../translate.zig");
 
 const t = std.testing;
 const vc = vk.c;
@@ -294,7 +294,7 @@ test "a depth-stencil state is the pipeline's Vulkan depth-stencil state, format
     try t.expectEqual(@as(f32, 1.5), g.bias_slope);
     const dynamic_reference = @as(u32, 1) << vc.VK_DYNAMIC_STATE_STENCIL_REFERENCE;
     try t.expect(g.dynamic & dynamic_reference != 0);
-    const pipe = object.cast(@import("render_pipeline.zig").RenderPipeline, p, "test");
+    const pipe = object.cast(@import("../render_pipeline.zig").RenderPipeline, p, "test");
     try t.expectEqual(@as(?c.WGPUTextureFormat, depth24_stencil8), pipe.depth_format);
     try t.expect(pipe.writes.depth and pipe.writes.stencil);
     port.wgpuRenderPipelineRelease(p);
@@ -308,7 +308,7 @@ test "a depth-stencil state is the pipeline's Vulkan depth-stencil state, format
     try t.expectEqual(@as(vc.VkFormat, vc.VK_FORMAT_D32_SFLOAT), h.depth_format);
     try t.expectEqual(@as(vc.VkFormat, 0), h.stencil_format);
     try t.expect(h.depth_test and !h.depth_write and !h.stencil_test and !h.bias_enable);
-    try t.expect(!object.cast(@import("render_pipeline.zig").RenderPipeline, q, "test").writes.depth);
+    try t.expect(!object.cast(@import("../render_pipeline.zig").RenderPipeline, q, "test").writes.depth);
     port.wgpuRenderPipelineRelease(q);
 
     // stencil only (S8_UINT on this device): no depth format, no depth test, and the Undefined values are WebGPU's defaults
@@ -402,7 +402,7 @@ test "a multisampled pipeline is four samples with its mask and alpha to coverag
     try t.expectEqual(@as(u32, 4), fake.seen.last_graphics.samples);
     try t.expect(fake.seen.last_graphics.alpha_to_coverage);
     try t.expectEqual(@as(u32, 0xFFFF_FFF5), fake.seen.last_graphics.sample_mask);
-    try t.expectEqual(@as(u32, 4), object.cast(@import("render_pipeline.zig").RenderPipeline, p, "test").samples);
+    try t.expectEqual(@as(u32, 4), object.cast(@import("../render_pipeline.zig").RenderPipeline, p, "test").samples);
     port.wgpuRenderPipelineRelease(p);
 
     d.desc.multisample.count = 1;

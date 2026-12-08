@@ -3,13 +3,13 @@
 const std = @import("std");
 const c = @import("c");
 const fault = @import("fault");
-const object = @import("object.zig");
-const instance_mod = @import("instance.zig");
-const fake = @import("vulkan/fake_vk.zig");
-const vc = @import("vk.zig").c;
+const object = @import("../object.zig");
+const instance_mod = @import("../instance.zig");
+const fake = @import("fake_vk.zig");
+const vc = @import("../vk.zig").c;
 const dt = @import("driver_tests.zig");
 const bt = @import("buffer_tests.zig");
-const port = @import("port.zig");
+const port = @import("../port.zig");
 
 const t = std.testing;
 const Rig = bt.Rig;
@@ -27,7 +27,7 @@ test "a failDriver creation fault makes an invalid buffer with an out-of-memory 
         fault.failDriver(which, 0);
         const bad = rig.buffer(copy_dst, 256);
         try t.expect(fault.driverInjected());
-        try t.expectEqual(object.State.invalid, object.cast(@import("buffer.zig").Buffer, bad, "test").object.state());
+        try t.expectEqual(object.State.invalid, object.cast(@import("../buffer.zig").Buffer, bad, "test").object.state());
         try t.expectEqual(@as(usize, 1), rig.errorCount());
         try t.expect(std.mem.indexOf(u8, rig.lastError(), "cannot create a buffer of 256 bytes") != null);
         const good = rig.buffer(copy_dst, 256);

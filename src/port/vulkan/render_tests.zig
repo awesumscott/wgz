@@ -5,18 +5,18 @@ const std = @import("std");
 const c = @import("c");
 const abi = @import("shader_abi");
 const fault = @import("fault");
-const vk = @import("vk.zig");
-const object = @import("object.zig");
-const errors = @import("errors.zig");
-const instance_mod = @import("instance.zig");
-const fake = @import("vulkan/fake_vk.zig");
-const gpu = @import("fake/gpu.zig");
+const vk = @import("../vk.zig");
+const object = @import("../object.zig");
+const errors = @import("../errors.zig");
+const instance_mod = @import("../instance.zig");
+const fake = @import("fake_vk.zig");
+const gpu = @import("../fake/gpu.zig");
 const dt = @import("driver_tests.zig");
 const bt = @import("buffer_tests.zig");
 const tt = @import("texture_tests.zig");
 const ct = @import("compute_tests.zig");
-const port = @import("port.zig");
-const render_pipeline = @import("render_pipeline.zig");
+const port = @import("../port.zig");
+const render_pipeline = @import("../render_pipeline.zig");
 
 const t = std.testing;
 const vc = vk.c;
@@ -268,7 +268,7 @@ test "the Undefined values of a pipeline descriptor are WebGPU's defaults, and a
     try t.expect(g.blend[0].blendEnable == 0);
     try t.expectEqual(@as(vc.VkColorComponentFlags, 0xF), g.blend[0].colorWriteMask);
     // the layout was derived from the fragment shader's uniform, which only the fragment stage sees
-    const layout = object.cast(@import("render_pipeline.zig").RenderPipeline, p, "test").layout.?;
+    const layout = object.cast(@import("../render_pipeline.zig").RenderPipeline, p, "test").layout.?;
     try t.expectEqual(@as(usize, 1), layout.groups.len);
     try t.expectEqual(@as(u64, c.WGPUShaderStage_Fragment), layout.groups[0].entries[0].visibility);
     port.wgpuRenderPipelineRelease(p);
@@ -558,12 +558,12 @@ test "GetBindGroupLayout of a render pipeline names a group, and refuses one tha
     try rig.init(.{});
     const s = Scene.init(&rig);
     const l = port.wgpuRenderPipelineGetBindGroupLayout(s.pipe, 0);
-    try t.expect(object.cast(@import("layout.zig").BindGroupLayout, l, "test") == object.cast(@import("layout.zig").BindGroupLayout, s.bgl, "test"));
+    try t.expect(object.cast(@import("../layout.zig").BindGroupLayout, l, "test") == object.cast(@import("../layout.zig").BindGroupLayout, s.bgl, "test"));
     try t.expectEqual(@as(usize, 0), rig.errorCount());
     port.wgpuBindGroupLayoutRelease(l);
     const bad = port.wgpuRenderPipelineGetBindGroupLayout(s.pipe, 1);
     try t.expectEqualStrings("In wgpuRenderPipelineGetBindGroupLayout: the group index 1 is not below the pipeline layout's 1 groups", rig.lastError());
-    try t.expectEqual(object.State.invalid, object.cast(@import("layout.zig").BindGroupLayout, bad, "test").object.state());
+    try t.expectEqual(object.State.invalid, object.cast(@import("../layout.zig").BindGroupLayout, bad, "test").object.state());
     port.wgpuBindGroupLayoutRelease(bad);
     // an invalid pipeline has no layout to give
     var d: Desc = undefined;
@@ -1361,7 +1361,7 @@ test "a failDriver creation fault makes a render pipeline or a sampler invalid w
             if (armed) fault.failDriver(.create_object, 0);
             if (sampler) {
                 const smp = port.wgpuDeviceCreateSampler(rig.dev, &sampler_d);
-                try t.expectEqual(armed, object.cast(@import("sampler.zig").Sampler, smp, "test").object.state() == .invalid);
+                try t.expectEqual(armed, object.cast(@import("../sampler.zig").Sampler, smp, "test").object.state() == .invalid);
                 port.wgpuSamplerRelease(smp);
             } else {
                 const p = pipelineOf(&rig, &d);

@@ -6,17 +6,17 @@
 const std = @import("std");
 const c = @import("c");
 const abi = @import("shader_abi");
-const vk = @import("vk.zig");
-const object = @import("object.zig");
-const errors = @import("errors.zig");
-const fake = @import("vulkan/fake_vk.zig");
-const gpu = @import("fake/gpu.zig");
+const vk = @import("../vk.zig");
+const object = @import("../object.zig");
+const errors = @import("../errors.zig");
+const fake = @import("fake_vk.zig");
+const gpu = @import("../fake/gpu.zig");
 const bt = @import("buffer_tests.zig");
 const tt = @import("texture_tests.zig");
 const ct = @import("compute_tests.zig");
 const rt = @import("render_tests.zig");
-const bind_group_mod = @import("bind_group.zig");
-const port = @import("port.zig");
+const bind_group_mod = @import("../bind_group.zig");
+const port = @import("../port.zig");
 
 const t = std.testing;
 const vc = vk.c;
@@ -672,8 +672,8 @@ test "a pipeline with an explicit layout may not sample an unfilterable-float te
         const before = rig.errorCount();
         const render_pipe = rt.pipelineOf(&rig, &d);
         const compute_pipe = ct.pipelineOf(&rig, compute_mod, pl, "main");
-        const compute_state = object.cast(@import("pipeline.zig").ComputePipeline, compute_pipe, "test").object.state();
-        const render_state = object.cast(@import("render_pipeline.zig").RenderPipeline, render_pipe, "test").object.state();
+        const compute_state = object.cast(@import("../pipeline.zig").ComputePipeline, compute_pipe, "test").object.state();
+        const render_state = object.cast(@import("../render_pipeline.zig").RenderPipeline, render_pipe, "test").object.state();
         if (case.fails and errors.validation) {
             try t.expectEqual(before + 2, rig.errorCount());
             try t.expect(std.mem.indexOf(u8, rig.lastError(), text) != null);
@@ -692,7 +692,7 @@ test "a pipeline with an explicit layout may not sample an unfilterable-float te
 
     // An auto layout is derived from the shader, which says `float` for what it samples: never a conflict.
     const auto = ct.pipelineOf(&rig, compute_mod, null, "main");
-    try t.expectEqual(object.State.valid, object.cast(@import("pipeline.zig").ComputePipeline, auto, "test").object.state());
+    try t.expectEqual(object.State.valid, object.cast(@import("../pipeline.zig").ComputePipeline, auto, "test").object.state());
     port.wgpuComputePipelineRelease(auto);
     port.wgpuShaderModuleRelease(render_mod);
     port.wgpuShaderModuleRelease(compute_mod);
@@ -703,8 +703,8 @@ test "a pipeline with an explicit layout may not sample an unfilterable-float te
 
 test "a pass and a dispatch bind at most as many different textures as the port gathers barriers for" {
     const limit = bind_group_mod.max_bound_textures;
-    var textures: [limit + 1]@import("texture.zig").Texture = undefined;
-    var views: [limit + 1]@import("texture.zig").TextureView = undefined;
+    var textures: [limit + 1]@import("../texture.zig").Texture = undefined;
+    var views: [limit + 1]@import("../texture.zig").TextureView = undefined;
     var bound: [limit + 1]bind_group_mod.Bound = undefined;
     for (&bound, &views, &textures, 0..) |*b, *v, *tex, i| {
         v.texture = tex;
@@ -717,7 +717,7 @@ test "a pass and a dispatch bind at most as many different textures as the port 
     var again: bind_group_mod.BindGroup = undefined;
     again.bound = bound[0..3];
 
-    var pass: @import("encoder.zig").RenderPassEncoder = undefined;
+    var pass: @import("../encoder.zig").RenderPassEncoder = undefined;
     pass.bound_texture_count = 0;
     try t.expect(pass.noteTextures(&all) == null);
     try t.expect(pass.noteTextures(&again) == null); // a texture already in the set is not a new one
@@ -778,9 +778,9 @@ test "a draw that samples a multisampled texture and a depth aspect zero-fills t
 }
 
 test "a texture bound in a pass conflicts with a depth-stencil attachment only through an aspect the pass writes or the binding writes" {
-    const encoder_mod = @import("encoder.zig");
-    const texture_mod = @import("texture.zig");
-    const layout_mod = @import("layout.zig");
+    const encoder_mod = @import("../encoder.zig");
+    const texture_mod = @import("../texture.zig");
+    const layout_mod = @import("../layout.zig");
     var tex: texture_mod.Texture = undefined;
     var other: texture_mod.Texture = undefined;
     var view: texture_mod.TextureView = undefined;

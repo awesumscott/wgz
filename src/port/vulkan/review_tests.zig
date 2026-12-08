@@ -2,15 +2,15 @@
 //! use that reads it zero-fills it), a view racing a destroy, and the copy and view rules the review of slice c1 found wrong.
 const std = @import("std");
 const c = @import("c");
-const vk = @import("vk.zig");
-const object = @import("object.zig");
-const errors = @import("errors.zig");
-const fake = @import("vulkan/fake_vk.zig");
-const gpu = @import("fake/gpu.zig");
+const vk = @import("../vk.zig");
+const object = @import("../object.zig");
+const errors = @import("../errors.zig");
+const fake = @import("fake_vk.zig");
+const gpu = @import("../fake/gpu.zig");
 const bt = @import("buffer_tests.zig");
 const tt = @import("texture_tests.zig");
 const ct = @import("copy_tests.zig");
-const port = @import("port.zig");
+const port = @import("../port.zig");
 
 const t = std.testing;
 const vc = vk.c;
