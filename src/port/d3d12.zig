@@ -36,6 +36,8 @@ pub const DXGI_ERROR_DEVICE_REMOVED = hr(0x887A0005);
 pub const DXGI_ERROR_DEVICE_HUNG = hr(0x887A0006);
 pub const DXGI_ERROR_DEVICE_RESET = hr(0x887A0007);
 pub const DXGI_ERROR_DRIVER_INTERNAL_ERROR = hr(0x887A0020);
+/// What `CreateDXGIFactory2(DXGI_CREATE_FACTORY_DEBUG)` answers when DXGI's debug layer is not installed.
+pub const DXGI_ERROR_SDK_COMPONENT_MISSING = hr(0x887A002D);
 pub const DXGI_ERROR_INVALID_CALL = hr(0x887A0001);
 
 /// `WaitForSingleObject`'s answers.
@@ -171,7 +173,11 @@ pub const iid = struct {
     pub const ID3D12RootSignature = guid(0xc54a6b66, 0x72df, 0x4ee8, .{ 0x8b, 0xe5, 0xa9, 0x46, 0xa1, 0x42, 0x92, 0x14 });
     pub const ID3D12PipelineState = guid(0x765a30f3, 0xf624, 0x4c6f, .{ 0xa8, 0x28, 0xac, 0xe9, 0x48, 0x62, 0x24, 0x45 });
     pub const ID3D12QueryHeap = guid(0x0d9658ae, 0xed45, 0x469e, .{ 0xa6, 0x1d, 0x97, 0x0e, 0xc5, 0x83, 0xca, 0xb4 });
+    pub const IDXGIInfoQueue = guid(0xd67441c7, 0x672a, 0x476f, .{ 0x9e, 0x82, 0xcd, 0x55, 0xb4, 0x49, 0x49, 0xce });
 };
+
+/// `DXGI_DEBUG_DXGI`: the producer id of DXGI's own messages in its info queue.
+pub const dxgi_debug_dxgi = guid(0x25cddaa4, 0xb1c6, 0x47e1, .{ 0xac, 0x3e, 0x98, 0x87, 0x5b, 0x5a, 0x2e, 0x2a });
 
 fn guid(d1: u32, d2: u16, d3: u16, d4: [8]u8) c.GUID {
     return .{ .Data1 = d1, .Data2 = d2, .Data3 = d3, .Data4 = d4 };
@@ -195,6 +201,8 @@ pub const Entry = struct {
     getDebugInterface: @typeInfo(c.PFN_D3D12_GET_DEBUG_INTERFACE).optional.child,
     /// `D3D12SerializeVersionedRootSignature` (d3d12.dll): a root signature's description as the blob `CreateRootSignature` takes.
     serializeRootSignature: @typeInfo(c.PFN_D3D12_SERIALIZE_VERSIONED_ROOT_SIGNATURE).optional.child,
+    /// `DXGIGetDebugInterface1` (dxgi.dll): DXGI's info queue, when its debug layer is installed. Null where dxgi.dll lacks it.
+    getDxgiDebugInterface: ?*const fn (flags: c.UINT, riid: [*c]const c.IID, debug: [*c]?*anyopaque) callconv(.c) HRESULT = null,
     /// An auto-reset event, unsignalled (`CreateEventW(NULL, FALSE, FALSE, NULL)`), or null.
     createEvent: *const fn () callconv(.c) c.HANDLE,
     /// `WaitForSingleObject(event, ms)`: `WAIT_OBJECT_0` once it is signalled, `WAIT_TIMEOUT` after `ms`.
@@ -293,6 +301,7 @@ fn openSystem() LoadError!void {
         .createDevice = @ptrCast(@alignCast(create_device)),
         .getDebugInterface = @ptrCast(@alignCast(get_debug)),
         .serializeRootSignature = @ptrCast(@alignCast(serialize)),
+        .getDxgiDebugInterface = @ptrCast(@alignCast(win.GetProcAddress(dxgi, "DXGIGetDebugInterface1"))),
         .createEvent = win.createEvent,
         .waitEvent = win.waitEvent,
         .closeEvent = win.closeEvent,

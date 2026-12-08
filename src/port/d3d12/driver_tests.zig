@@ -441,6 +441,32 @@ test "the debug layer goes on before any device, and its messages reach the sink
     try fake.expectNothingLive();
 }
 
+test "with the debug layer, DXGI's too where installed: a debug factory whose messages reach the sink; else a plain factory" {
+    const saved = d3d_device.message_sink;
+    defer d3d_device.message_sink = saved;
+    d3d_device.message_sink = Sunk.sink;
+    for ([_]bool{ true, false }) |dxgi| {
+        fake.reset(.{ .adapters = &.{discrete}, .debug_layer = true, .dxgi_debug_layer = dxgi });
+        Sunk.count = 0;
+        const inst = try newInstance(.{ .d3d12 = true });
+        try t.expectEqual(@as(dc.UINT, if (dxgi) dc.DXGI_CREATE_FACTORY_DEBUG else 0), fake.seen.factory_flags);
+        try t.expectEqual(@as(i32, @intFromBool(dxgi)), fake.seen.live_dxgi_info_queues);
+        const ar = request(inst, d3d12_only);
+        var dr: dt.DeviceResult = .{};
+        _ = ar.adapterPtr().requestDevice(null, dr.info(spontaneous));
+        var s: Stack = .{ .inst = inst, .adapter = ar.adapterPtr(), .device = dr.devicePtr() };
+        fake.addDxgiMessage(dc.D3D12_MESSAGE_SEVERITY_WARNING, "dxgi: careful");
+        s.submitEmpty();
+        try t.expectEqual(@as(usize, @intFromBool(dxgi)), Sunk.count);
+        if (dxgi) {
+            try t.expectEqual(std.log.Level.warn, Sunk.levels[0]);
+            try t.expectEqualStrings("dxgi: careful", Sunk.text(0));
+        }
+        s.deinit();
+        try fake.expectNothingLive();
+    }
+}
+
 test "a debug layer asked for and not installed leaves D3D12 unavailable, saying so, so no run thinks it validated" {
     fake.reset(.{ .adapters = &.{discrete} });
     const inst = try newInstance(.{ .d3d12 = true });

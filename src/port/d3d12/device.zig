@@ -117,6 +117,11 @@ pub fn messageLevel(severity: dc.D3D12_MESSAGE_SEVERITY) std.log.Level {
     };
 }
 
+/// `message_sink` of a message at `severity`.
+fn sinkSeverity(severity: dc.D3D12_MESSAGE_SEVERITY, msg: []const u8) void {
+    message_sink(messageLevel(severity), msg);
+}
+
 /// A logical device and its direct queue.
 pub const Device = struct {
     adapter: *const d3d_adapter.Adapter,
@@ -777,8 +782,9 @@ pub const Device = struct {
 
     // ------------------------------------------------------------ the debug layer
 
-    /// Passes the debug layer's stored messages to `message_sink` at their severity and clears them.
+    /// Passes the debug layer's stored messages to `message_sink` at their severity and clears them, DXGI's debug layer's too.
     pub fn drainMessages(self: *Device) void {
+        self.adapter.instance.drainDxgi(self.gpa, sinkSeverity);
         const q = self.info_queue orelse return;
         const count = d3d.invoke(q, "GetNumStoredMessages", .{});
         var i: u64 = 0;

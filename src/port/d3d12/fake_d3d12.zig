@@ -98,6 +98,8 @@ pub const Config = struct {
     enum_result: HRESULT = d3d.S_OK,
     /// Whether the debug layer is installed (`D3D12GetDebugInterface`).
     debug_layer: bool = false,
+    /// Whether DXGI's debug layer is installed: a debug factory (`DXGI_CREATE_FACTORY_DEBUG`) and `DXGIGetDebugInterface1`.
+    dxgi_debug_layer: bool = false,
     /// The newest shader model the runtime knows: asked about a newer one, `CheckFeatureSupport` answers `E_INVALIDARG`.
     runtime_shader_model: dc.D3D_SHADER_MODEL = dc.D3D_SHADER_MODEL_6_7,
     /// `D3D12CreateDevice` fails with `E_OUTOFMEMORY` from this call on (counted from the reset), enumeration's included.
@@ -138,6 +140,9 @@ pub const Seen = struct {
     live_allocators: i32 = 0,
     live_lists: i32 = 0,
     live_info_queues: i32 = 0,
+    live_dxgi_info_queues: i32 = 0,
+    /// The flags of the last `CreateDXGIFactory2`.
+    factory_flags: dc.UINT = 0,
     live_events: i32 = 0,
     debug_enabled: bool = false,
     /// `D3D12CreateDevice` calls, failed ones included, and the feature level the last asked for.
@@ -419,8 +424,19 @@ const DebugObj = struct {
 };
 var debugs: [2]DebugObj = @splat(.{});
 
+/// DXGI's info queue (`DXGIGetDebugInterface1`), which holds DXGI's messages (`addDxgiMessage`) under its producer id.
+const DxgiInfoQueue = struct {
+    com: dc.IDXGIInfoQueue = .{ .lpVtbl = @constCast(&dxgi_info_vtbl) },
+    used: bool = false,
+    messages: [8]Message = undefined,
+    count: usize = 0,
+};
+var dxgi_info_queues: [2]DxgiInfoQueue = @splat(.{});
+
 fn createFactory(flags: dc.UINT, riid: [*c]const dc.IID, out: [*c]?*anyopaque) callconv(.c) HRESULT {
-    _ = gpu.bad(flags != 0, @src());
+    _ = gpu.bad(flags & ~@as(dc.UINT, dc.DXGI_CREATE_FACTORY_DEBUG) != 0, @src());
+    seen.factory_flags = flags;
+    if (flags & dc.DXGI_CREATE_FACTORY_DEBUG != 0 and !config.dxgi_debug_layer) return d3d.DXGI_ERROR_SDK_COMPONENT_MISSING;
     if (config.factory_result != d3d.S_OK) return config.factory_result;
     _ = gpu.bad(!d3d.sameGuid(riid, &d3d.iid.IDXGIFactory6), @src());
     const i = take(&factories);
@@ -463,6 +479,51 @@ fn enableDebugLayer(_: [*c]dc.ID3D12Debug) callconv(.c) void {
 }
 
 const debug_vtbl: dc.ID3D12DebugVtbl = .{ .Release = debugRelease, .EnableDebugLayer = enableDebugLayer };
+
+fn getDxgiDebugInterface(flags: dc.UINT, riid: [*c]const dc.IID, out: [*c]?*anyopaque) callconv(.c) HRESULT {
+    _ = gpu.bad(flags != 0 or !d3d.sameGuid(riid, &d3d.iid.IDXGIInfoQueue), @src());
+    if (!config.dxgi_debug_layer) return d3d.E_NOINTERFACE;
+    seen.live_dxgi_info_queues += 1;
+    out.* = &dxgi_info_queues[take(&dxgi_info_queues)].com;
+    return d3d.S_OK;
+}
+
+fn dxgiInfoRelease(this: [*c]dc.IDXGIInfoQueue) callconv(.c) c_ulong {
+    return drop(of(DxgiInfoQueue, this), &seen.live_dxgi_info_queues);
+}
+
+/// Only DXGI's own producer has messages; the port asks for no other.
+fn dxgiProducer(producer: dc.DXGI_DEBUG_ID) bool {
+    return !gpu.bad(!d3d.sameGuid(&producer, &d3d.dxgi_debug_dxgi), @src());
+}
+
+fn dxgiStoredMessages(this: [*c]dc.IDXGIInfoQueue, producer: dc.DXGI_DEBUG_ID) callconv(.c) u64 {
+    if (!dxgiProducer(producer)) return 0;
+    return of(DxgiInfoQueue, this).count;
+}
+
+fn dxgiGetMessage(this: [*c]dc.IDXGIInfoQueue, producer: dc.DXGI_DEBUG_ID, index: u64, msg: [*c]dc.DXGI_INFO_QUEUE_MESSAGE, length: [*c]dc.SIZE_T) callconv(.c) HRESULT {
+    const q = of(DxgiInfoQueue, this);
+    if (!dxgiProducer(producer) or gpu.bad(index >= q.count, @src())) return d3d.E_INVALIDARG;
+    const m = q.messages[@intCast(index)];
+    const need = @sizeOf(dc.DXGI_INFO_QUEUE_MESSAGE) + m.text.len + 1;
+    if (msg == null) {
+        length.* = need;
+        return d3d.S_OK;
+    }
+    if (gpu.bad(length.* < need, @src())) return d3d.E_INVALIDARG;
+    const text: [*]u8 = @as([*]u8, @ptrCast(msg)) + @sizeOf(dc.DXGI_INFO_QUEUE_MESSAGE);
+    @memcpy(text[0..m.text.len], m.text);
+    text[m.text.len] = 0;
+    msg.* = .{ .Producer = producer, .Severity = @intCast(m.severity), .pDescription = text, .DescriptionByteLength = m.text.len + 1 };
+    return d3d.S_OK;
+}
+
+fn dxgiClearMessages(this: [*c]dc.IDXGIInfoQueue, producer: dc.DXGI_DEBUG_ID) callconv(.c) void {
+    if (dxgiProducer(producer)) of(DxgiInfoQueue, this).count = 0;
+}
+
+const dxgi_info_vtbl: dc.IDXGIInfoQueueVtbl = .{ .Release = dxgiInfoRelease, .GetNumStoredMessages = dxgiStoredMessages, .GetMessageA = dxgiGetMessage, .ClearStoredMessages = dxgiClearMessages };
 
 fn deviceOf(this: [*c]dc.ID3D12Device) *DeviceObj {
     return of(DeviceObj, this);
@@ -3391,6 +3452,7 @@ const entry: d3d.Entry = .{
     .createFactory = createFactory,
     .createDevice = createDevice,
     .getDebugInterface = getDebugInterface,
+    .getDxgiDebugInterface = getDxgiDebugInterface,
     .createEvent = createEvent,
     .waitEvent = waitEvent,
     .closeEvent = closeEvent,
@@ -3430,6 +3492,7 @@ pub fn reset(c: Config) void {
     devices = @splat(.{});
     info_queues = @splat(.{});
     debugs = @splat(.{});
+    dxgi_info_queues = @splat(.{});
     queues = @splat(.{});
     fences = @splat(.{});
     allocators = @splat(.{});
@@ -3470,6 +3533,14 @@ pub fn addMessage(severity: dc.D3D12_MESSAGE_SEVERITY, text: []const u8) void {
     addMessageId(severity, 0, text);
 }
 
+/// Stores a message of DXGI's debug layer (its severities number as D3D12's) in every live DXGI info queue.
+pub fn addDxgiMessage(severity: dc.D3D12_MESSAGE_SEVERITY, text: []const u8) void {
+    for (&dxgi_info_queues) |*q| if (q.used) {
+        q.messages[q.count] = .{ .severity = severity, .text = text };
+        q.count += 1;
+    };
+}
+
 /// Stores a debug-layer message of id `id` in every live info queue whose storage filter lets it in.
 pub fn addMessageId(severity: dc.D3D12_MESSAGE_SEVERITY, id: dc.D3D12_MESSAGE_ID, text: []const u8) void {
     for (&info_queues) |*q| if (q.used) {
@@ -3482,7 +3553,7 @@ pub fn addMessageId(severity: dc.D3D12_MESSAGE_SEVERITY, id: dc.D3D12_MESSAGE_ID
 /// Whether nothing the fake made is alive and nothing broke a rule.
 pub fn expectNothingLive() !void {
     const t = std.testing;
-    inline for (.{ "live_factories", "live_adapters", "live_devices", "live_queues", "live_fences", "live_allocators", "live_lists", "live_info_queues", "live_events", "live_swapchains", "live_resources", "live_descriptor_heaps", "live_heaps", "live_blobs", "live_root_signatures", "live_pipelines", "live_query_heaps" }) |f| {
+    inline for (.{ "live_factories", "live_adapters", "live_devices", "live_queues", "live_fences", "live_allocators", "live_lists", "live_info_queues", "live_dxgi_info_queues", "live_events", "live_swapchains", "live_resources", "live_descriptor_heaps", "live_heaps", "live_blobs", "live_root_signatures", "live_pipelines", "live_query_heaps" }) |f| {
         t.expectEqual(@as(i32, 0), @field(seen, f)) catch |e| {
             std.debug.print("fake_d3d12: {s} = {d}\n", .{ f, @field(seen, f) });
             return e;
