@@ -284,6 +284,7 @@ pub const WgzIo = extern struct { location: u32, scalar: Scalar, components: u32
   - `pairs` lists each texture and sampler the entry point passes to one sampling builtin (`textureSample*`), through calls and parameters, once each in order of first use. A pair whose texture or sampler is a function value that is no global's load is left out.
   - `min_binding_size` is `pool.sizeOf(store type)`; a runtime array counts one element.
   - `inputs` and `outputs` are the location IO only, in IO order.
+  - `inter_stage_builtins` (version 5) is a bit set (`InterStageBuiltin`) of the WebGPU Inter-Stage Builtins among the inputs (`front_facing`, `sample_index`, `sample_mask`; `primitive_index` and the subgroup ones have bits for their slices). Pipeline creation counts each against `maxInterStageShaderVariables` with the fragment inputs, as "validating inter-stage interfaces" does.
 - A test pins the extern layouts (`@sizeOf`, `@offsetOf`) against hand-computed values (`WgzEntryPoint` is 96 bytes, `WgzSamplePair` 16).
 
 ### gpu.zig

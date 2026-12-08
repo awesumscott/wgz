@@ -222,6 +222,26 @@ test "locations are reflected with their type and interpolation, built-ins and w
     try std.testing.expectEqual(@as(u32, 0), fs.outputs[0].location);
 }
 
+test "a fragment shader's inter-stage built-in inputs are reflected as a set; position and outputs are not in it" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const r = try reflectText(arena.allocator(),
+        \\struct In { @builtin(front_facing) f: bool, @location(0) c: vec4f }
+        \\@fragment fn all(i: In, @builtin(sample_index) s: u32, @builtin(sample_mask) m: u32, @builtin(position) p: vec4f) -> @location(0) vec4f {
+        \\  return i.c + p + vec4f(select(0.0, f32(s + m), i.f));
+        \\}
+        \\@fragment fn mask_out() -> @builtin(sample_mask) u32 { return 1u; }
+        \\@fragment fn facing(@builtin(front_facing) f: bool) {}
+        \\@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f { return vec4f(f32(i)); }
+    );
+    const eps = r.entry_points;
+    const bit = reflect.InterStageBuiltin.bit;
+    try std.testing.expectEqual(bit(.front_facing) | bit(.sample_index) | bit(.sample_mask), eps[0].inter_stage_builtins);
+    try std.testing.expectEqual(@as(u32, 0), eps[1].inter_stage_builtins);
+    try std.testing.expectEqual(bit(.front_facing), eps[2].inter_stage_builtins);
+    try std.testing.expectEqual(@as(u32, 0), eps[3].inter_stage_builtins);
+}
+
 test "a module without entry points reflects nothing" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();

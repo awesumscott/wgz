@@ -29,6 +29,22 @@ pub const Interpolation = enum { perspective, linear, flat };
 /// Where within the pixel a location is sampled.
 pub const Sampling = enum { center, centroid, sample, first, either };
 
+/// WebGPU's Inter-Stage Builtins, in the order of `shader_abi.InterStageBuiltin`: the fragment inputs that each take one of
+/// `maxInterStageShaderVariables`. The front end has the first three; the others come with their extensions.
+pub const InterStageBuiltin = enum(u5) {
+    front_facing,
+    sample_index,
+    sample_mask,
+    primitive_index,
+    subgroup_invocation_id,
+    subgroup_size,
+
+    /// The built-in's bit in `EntryPoint.inter_stage_builtins`.
+    pub fn bit(b: InterStageBuiltin) u32 {
+        return @as(u32, 1) << @backingInt(b);
+    }
+};
+
 /// One resource an entry point statically uses. Fields that do not apply to its kind keep their defaults (zero in the ABI).
 pub const Resource = struct {
     group: u32,
@@ -77,6 +93,8 @@ pub const EntryPoint = struct {
     immediate_size: u32 = 0,
     /// Bit `i` is set when 4-byte slot `i` of that variable holds data (WGSL's `AccessibleSlots`), which a draw or dispatch needs set.
     immediate_slots: u32 = 0,
+    /// The inter-stage built-ins among its inputs (`InterStageBuiltin.bit`).
+    inter_stage_builtins: u32 = 0,
 };
 
 /// The reflection of a module: its entry points in source order, and the device features its directives need.
@@ -176,6 +194,21 @@ fn ioOf(pool: *const types.Pool, io: ir.Io) ?Io {
             .either => .either,
         },
     };
+}
+
+/// The inter-stage built-ins among `inputs`, as `InterStageBuiltin` bits.
+fn interStageBuiltins(inputs: []const ir.Io) u32 {
+    var bits: u32 = 0;
+    for (inputs) |io| switch (io.kind) {
+        .builtin => |b| bits |= switch (b) {
+            .front_facing => InterStageBuiltin.front_facing.bit(),
+            .sample_index => InterStageBuiltin.sample_index.bit(),
+            .sample_mask => InterStageBuiltin.sample_mask.bit(),
+            else => 0,
+        },
+        .location => {},
+    };
+    return bits;
 }
 
 fn ioList(arena: std.mem.Allocator, pool: *const types.Pool, list: []const ir.Io) std.mem.Allocator.Error![]const Io {
@@ -355,6 +388,7 @@ pub fn reflect(arena: std.mem.Allocator, module: *const ir.Module) std.mem.Alloc
             .inputs = try ioList(arena, &module.types, ep.inputs),
             .outputs = try ioList(arena, &module.types, ep.outputs),
             .pairs = try pairsOf(arena, module, sampled[ep.function].pairs.items),
+            .inter_stage_builtins = interStageBuiltins(ep.inputs),
         };
         if (ep.immediate) |g| {
             const ty = module.globals[g].type;

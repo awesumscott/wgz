@@ -20,10 +20,11 @@ test "the extern structs have the layout the port reads (64-bit)" {
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(abi.WgzShaderReflection, "entry_points"));
     try std.testing.expectEqual(@as(usize, 32), @offsetOf(abi.WgzShaderReflection, "requires_count"));
     try std.testing.expectEqual(@as(usize, 40), @offsetOf(abi.WgzShaderReflection, "requires"));
-    try std.testing.expectEqual(@as(u32, 4), abi.abi_version);
+    try std.testing.expectEqual(@as(u32, 5), abi.abi_version);
 
-    // name {ptr, len} 0..16, stage u64 16, workgroup_size 24..36, then five counts and pointers, then the immediates' size and slots.
-    try std.testing.expectEqual(@as(usize, 104), @sizeOf(abi.WgzEntryPoint));
+    // name {ptr, len} 0..16, stage u64 16, workgroup_size 24..36, then five counts and pointers, then the immediates' size and
+    // slots, then the inter-stage built-ins (+ 4 padding).
+    try std.testing.expectEqual(@as(usize, 112), @sizeOf(abi.WgzEntryPoint));
     try std.testing.expectEqual(@as(usize, 16), @offsetOf(abi.WgzEntryPoint, "stage"));
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(abi.WgzEntryPoint, "workgroup_size"));
     try std.testing.expectEqual(@as(usize, 36), @offsetOf(abi.WgzEntryPoint, "resource_count"));
@@ -36,6 +37,7 @@ test "the extern structs have the layout the port reads (64-bit)" {
     try std.testing.expectEqual(@as(usize, 88), @offsetOf(abi.WgzEntryPoint, "pairs"));
     try std.testing.expectEqual(@as(usize, 96), @offsetOf(abi.WgzEntryPoint, "immediate_size"));
     try std.testing.expectEqual(@as(usize, 100), @offsetOf(abi.WgzEntryPoint, "immediate_slots"));
+    try std.testing.expectEqual(@as(usize, 104), @offsetOf(abi.WgzEntryPoint, "inter_stage_builtins"));
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(abi.WgzSamplePair));
 
     // group 0, binding 4, kind 8, min_binding_size u64 16, then six u32 fields.
@@ -60,6 +62,12 @@ test "the enums of the ABI have the values the port switches on" {
     try std.testing.expectEqual(@as(u32, 2), @backingInt(abi.Scalar.u32));
     try std.testing.expectEqual(@as(u32, 2), @backingInt(abi.Interpolation.flat));
     try std.testing.expectEqual(@as(u32, 4), @backingInt(abi.Sampling.either));
+    try std.testing.expectEqual(@as(u32, 1 << 0), abi.InterStageBuiltin.front_facing.bit());
+    try std.testing.expectEqual(@as(u32, 1 << 5), abi.InterStageBuiltin.subgroup_size.bit());
+    // The build tool writes the front end's bits as they are.
+    const names = comptime std.meta.fieldNames(abi.InterStageBuiltin);
+    try std.testing.expectEqual(names.len, std.meta.fieldNames(reflect.InterStageBuiltin).len);
+    inline for (names) |n| try std.testing.expectEqual(@field(abi.InterStageBuiltin, n).bit(), @field(reflect.InterStageBuiltin, n).bit());
     try std.testing.expectEqual(@as(c.WGPUSType, 0x7A47_0001), abi.s_type_reflection);
 }
 
@@ -202,6 +210,7 @@ fn expectAbiMatches(want: reflect.Reflection, got: *const abi.WgzShaderReflectio
                 .read_write => c.WGPUStorageTextureAccess_ReadWrite,
             }), gr.storage_access);
         }
+        try std.testing.expectEqual(w.inter_stage_builtins, g.inter_stage_builtins);
         try expectIo(w.inputs, g.input_count, g.inputs);
         try expectIo(w.outputs, g.output_count, g.outputs);
         try std.testing.expectEqual(w.pairs.len, g.pair_count);

@@ -282,8 +282,8 @@ pub const FeatureSet = std.EnumSet(Feature);
 pub const s_type_reflection: c.WGPUSType = 0x7A47_0001;
 
 /// The version of this ABI that `WgzShaderReflection.version` carries; the port rejects any other. 3 added the requirements, 4
-/// the entry points' immediates.
-pub const abi_version: u32 = 4;
+/// the entry points' immediates, 5 their inter-stage built-ins.
+pub const abi_version: u32 = 5;
 
 const no_requirements = [0]c.WGPUFeatureName{};
 
@@ -315,6 +315,25 @@ pub const WgzEntryPoint = extern struct {
     immediate_size: u32 = 0,
     /// Bit `i` set: 4-byte slot `i` of that variable holds data (WGSL's `AccessibleSlots`), which a draw or dispatch needs set.
     immediate_slots: u32 = 0,
+    /// The inter-stage built-ins the entry point reads (`InterStageBuiltin.bit`), which a fragment shader's inputs count against
+    /// `maxInterStageShaderVariables`.
+    inter_stage_builtins: u32 = 0,
+};
+
+/// WebGPU's Inter-Stage Builtins: the built-in inputs of a fragment shader that each take one of `maxInterStageShaderVariables`
+/// ("validating inter-stage interfaces").
+pub const InterStageBuiltin = enum(u32) {
+    front_facing,
+    sample_index,
+    sample_mask,
+    primitive_index,
+    subgroup_invocation_id,
+    subgroup_size,
+
+    /// The built-in's bit in `WgzEntryPoint.inter_stage_builtins`.
+    pub fn bit(b: InterStageBuiltin) u32 {
+        return @as(u32, 1) << @intCast(@backingInt(b));
+    }
 };
 
 /// A texture and a sampler the entry point passes to one sampling builtin (through calls and parameters), each named by its group
