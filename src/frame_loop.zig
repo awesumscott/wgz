@@ -241,11 +241,21 @@ pub const FrameLoop = struct {
     /// Iterations whose tick declined to draw.
     skipped: std.atomic.Value(u64) = .init(0),
     queue: gpu.Queue = undefined,
+    /// The input queue whose pushes wake the loop (`Options.input` at the last `init`), detached again by `deinit`.
+    woken_by: ?*input.InputQueue = null,
 
-    /// Stores the options. No GPU work happens until `start`.
+    /// Stores the options and attaches the loop's waker to `Options.input` (moving it off the queue an earlier `init` gave). No
+    /// GPU work happens until `start`.
     pub fn init(self: *FrameLoop, opts: Options) void {
+        self.detachInput();
         self.opts = opts;
         if (opts.input) |q| q.setWaker(&self.mailbox.waker);
+        self.woken_by = opts.input;
+    }
+
+    fn detachInput(self: *FrameLoop) void {
+        if (self.woken_by) |q| q.releaseWaker(&self.mailbox.waker);
+        self.woken_by = null;
     }
 
     fn claim(self: *FrameLoop) !void {
@@ -327,9 +337,12 @@ pub const FrameLoop = struct {
         while (self.mailbox.state.load(.acquire) == .stopping) sync.sleepMs(1);
     }
 
-    /// Stops the loop. The surface and device stay owned by the caller.
+    /// Stops the loop and detaches it from `Options.input`: when it returns, that queue's pushes no longer touch the loop, so the
+    /// loop may be freed while the window lives on (a waker another loop attached to the queue since stays). Idempotent; `init`
+    /// again before the next `start`. The surface and device stay owned by the caller.
     pub fn deinit(self: *FrameLoop) void {
         self.stop();
+        self.detachInput();
     }
 
     /// Host side: enqueue a command (false if the queue is full).
@@ -635,6 +648,41 @@ test "mailbox: events cross threads and closures run on the consumer thread" {
         if (n < 10) try std.testing.expectEqual(@as(u64, n + 1), ev.user.a);
     }
     try std.testing.expectEqual(@as(u32, 11), n);
+}
+
+/// Options for a loop that is initialised but never started: `init` and `deinit` touch nothing but `input`.
+fn unstartedOptions(q: ?*input.InputQueue) Options {
+    return .{ .surface = undefined, .device = undefined, .format = .bgra8_unorm, .metrics = .{ .width = 0, .height = 0 }, .on_frame = undefined, .input = q };
+}
+
+test "frame loop: deinit detaches the loop from its input queue, so the loop can go while the window still pushes" {
+    var q: input.InputQueue = .{};
+    const loop = try std.testing.allocator.create(FrameLoop);
+    loop.* = .{};
+    loop.init(unstartedOptions(&q));
+    try std.testing.expect(q.push(.{ .focus = true }));
+    try std.testing.expect(loop.mailbox.waker.waitMs(0)); // attached: a push wakes it
+    loop.deinit();
+    try std.testing.expectEqual(@as(?*sync.Waker, null), q.waker.load(.acquire));
+    std.testing.allocator.destroy(loop);
+    try std.testing.expect(q.push(.{ .focus = false })); // would wake freed memory
+}
+
+test "frame loop: deinit leaves a waker another loop attached since, and init moves the loop to a new queue" {
+    var q1: input.InputQueue = .{};
+    var q2: input.InputQueue = .{};
+    var a: FrameLoop = .{};
+    var b: FrameLoop = .{};
+    a.init(unstartedOptions(&q1));
+    a.init(unstartedOptions(&q2)); // the first queue no longer wakes it
+    try std.testing.expectEqual(@as(?*sync.Waker, null), q1.waker.load(.acquire));
+    b.init(unstartedOptions(&q2)); // the queue is b's now
+    a.deinit();
+    try std.testing.expectEqual(@as(?*sync.Waker, &b.mailbox.waker), q2.waker.load(.acquire));
+    b.deinit();
+    try std.testing.expectEqual(@as(?*sync.Waker, null), q2.waker.load(.acquire));
+    var never: FrameLoop = .{};
+    never.deinit(); // a loop never initialised has nothing to detach
 }
 
 test "frame loop: a thread that cannot be spawned fails start and leaves the loop free" {

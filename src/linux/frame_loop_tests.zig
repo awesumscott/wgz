@@ -62,6 +62,12 @@ test "frame loop: renders on its own thread, follows resizes, runs posted closur
     try shared.renders(Window, .spawned);
 }
 
+test "frame loop: deinit detaches the loop from the window's input queue, so it can be freed while the window still pushes" {
+    const rig = try Rig.start(.{});
+    defer rig.stop();
+    try shared.freedBeforeWindow(Window);
+}
+
 test "frame loop: renders on its own thread, follows resizes, runs posted closures, stops cleanly (FrameLoop.run on the caller thread)" {
     const rig = try Rig.start(.{});
     defer rig.stop();

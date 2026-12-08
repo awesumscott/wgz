@@ -11,9 +11,12 @@
 //!   `aapt2 compile`) when given.
 //! - Java sources (`--java`) are compiled by the JDK's `javac` against `android.jar` and dexed by the build-tools' `lib/d8.jar`
 //!   into `classes.dex`; without any the APK holds no dex.
-//! - Each library goes in as `lib/<abi>/lib<name>.so`, stored uncompressed so it loads straight from the APK; then
-//!   `zipalign -P 16` (16 KB pages, Android 15 devices) and `apksigner` with the debug key `~/.android/debug.keystore`, which is
-//!   made with the SDK's usual alias and passwords when missing, so every debug build on the machine signs alike.
+//! - Each library goes in as `lib/<abi>/lib<name>.so`, stored uncompressed and page aligned by `zipalign -P 16` (16 KB pages,
+//!   Android 15 devices), so the generated manifest's `extractNativeLibs="false"` loads it straight from the APK; then
+//!   `apksigner` with the debug key `~/.android/debug.keystore`, which is made with the SDK's usual alias and passwords when
+//!   missing, so every debug build from the same home signs alike. Run from WSL the home is the Linux one, not
+//!   `%USERPROFILE%`: an APK of the same package signed by a Windows-side build (Android Studio, .NET) has another key, and
+//!   `adb install -r` over it fails with `INSTALL_FAILED_UPDATE_INCOMPATIBLE` until it is uninstalled.
 //!
 //! Fails naming the missing piece: build-tools, a platform, a JDK. Windows tools run from WSL get their paths through `wslpath -w`.
 const std = @import("std");
@@ -48,16 +51,16 @@ pub const ManifestOptions = struct {
     has_code: bool = false,
 };
 
-/// The manifest of an APK whose one activity is `android.app.NativeActivity` loading `lib<name>.so`, with no code unless
-/// `has_code`. It handles its own rotation, resizing and keyboard changes (the window is resized, the activity is not
-/// recreated) and needs Vulkan 1.1.
+/// The manifest of an APK whose one activity is `android.app.NativeActivity` loading `lib<name>.so` from the APK (not extracted),
+/// with no code unless `has_code`. It handles its own rotation, resizing and keyboard changes (the window is resized, the activity
+/// is not recreated) and needs Vulkan 1.1.
 pub fn manifestXml(gpa: Allocator, o: ManifestOptions) ![]u8 {
     return std.fmt.allocPrint(gpa,
         \\<?xml version="1.0" encoding="utf-8"?>
         \\<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="{[package]s}" android:versionCode="1" android:versionName="1.0">
         \\    <uses-sdk android:minSdkVersion="{[min]d}" android:targetSdkVersion="{[target]d}"/>
         \\    <uses-feature android:name="android.hardware.vulkan.version" android:version="0x401000" android:required="true"/>
-        \\    <application android:label="{[name]s}" android:hasCode="{[code]}">
+        \\    <application android:label="{[name]s}" android:hasCode="{[code]}" android:extractNativeLibs="false">
         \\        <activity android:name="android.app.NativeActivity" android:exported="true"
         \\                  android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|density|uiMode">
         \\            <meta-data android:name="android.app.lib_name" android:value="{[name]s}"/>
@@ -340,7 +343,8 @@ fn dexOf(r: Runner, d: Dex) ![]u8 {
     return cwd.readFileAlloc(r.io, try std.fs.path.join(r.arena, &.{ dex_dir, "classes.dex" }), r.arena, .unlimited);
 }
 
-/// The debug keystore the SDK's own tools use: `~/.android/debug.keystore` (`%USERPROFILE%` on Windows).
+/// The debug keystore the SDK's own tools use: `~/.android/debug.keystore` (`%USERPROFILE%` on Windows; from WSL the Linux home,
+/// so not the one Windows-side builds use).
 fn debugKeystore(arena: Allocator, env: *const std.process.Environ.Map) ![]const u8 {
     const home = env.get(if (builtin.os.tag == .windows) "USERPROFILE" else "HOME") orelse fail("no home directory for the debug keystore", .{});
     return std.fs.path.join(arena, &.{ home, ".android", "debug.keystore" });
@@ -419,7 +423,7 @@ test "manifestXml: a NativeActivity of the library, no code, the SDK levels" {
     for ([_][]const u8{
         "package=\"dev.wgz.demo\"",
         "<uses-sdk android:minSdkVersion=\"29\" android:targetSdkVersion=\"36\"/>",
-        "<application android:label=\"wgz_demo\" android:hasCode=\"false\">",
+        "<application android:label=\"wgz_demo\" android:hasCode=\"false\" android:extractNativeLibs=\"false\">",
         "<activity android:name=\"android.app.NativeActivity\" android:exported=\"true\"",
         "<meta-data android:name=\"android.app.lib_name\" android:value=\"wgz_demo\"/>",
         "<action android:name=\"android.intent.action.MAIN\"/>",
@@ -438,7 +442,7 @@ test "manifestXml: a NativeActivity of the library, no code, the SDK levels" {
 test "manifestXml: an APK with code says so" {
     const m = try manifestXml(std.testing.allocator, .{ .name = "wgz_demo", .package = "dev.wgz.demo", .min_sdk = 29, .target_sdk = 36, .has_code = true });
     defer std.testing.allocator.free(m);
-    try std.testing.expect(std.mem.indexOf(u8, m, "<application android:label=\"wgz_demo\" android:hasCode=\"true\">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, m, "<application android:label=\"wgz_demo\" android:hasCode=\"true\" android:extractNativeLibs=\"false\">") != null);
 }
 
 test "platformApi reads android-<n> and android-<n>.<m>, nothing else" {

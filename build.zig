@@ -288,7 +288,7 @@ pub fn build(b: *std.Build) !void {
         // The packaging demo (`src/demo_android.zig`): one library per ABI in a debug APK.
         var demo_libs: [2]*std.Build.Step.Compile = undefined;
         for ([_]AndroidAbi{ .x86_64, .arm64 }, &demo_libs) |android_abi, *lib| {
-            const at = b.resolveTargetQuery(android_abi.query());
+            const at = b.resolveTargetQuery(android_abi.apkQuery(.resolve(impl, b.resolveTargetQuery(android_abi.query()).result)));
             lib.* = b.addLibrary(.{ .name = "wgz_demo", .linkage = .dynamic, .root_module = b.createModule(.{
                 .root_source_file = b.path("src/demo_android.zig"),
                 .target = at,
@@ -582,7 +582,25 @@ const AndroidAbi = enum {
     fn query(a: AndroidAbi) std.Target.Query {
         return .{ .cpu_arch = if (a == .x86_64) .x86_64 else .aarch64, .os_tag = .linux, .abi = .android, .android_api_level = 29 };
     }
+
+    /// The target of a library an APK packages on `impl`. The APK's `minSdkVersion` is its libraries' lowest API level, so on the
+    /// port it is `port_android_api`: an APK that installed below it would fail at `requestAdapter`.
+    fn apkQuery(a: AndroidAbi, impl: Impl) std.Target.Query {
+        var q = a.query();
+        if (impl == .port) q.android_api_level = port_android_api;
+        return q;
+    }
 };
+
+/// The lowest Android API level the port's adapter accepts a GPU on (Android 12; `src/port/vulkan/adapter.zig`, `androidFloor`).
+const port_android_api = 31;
+
+test "AndroidAbi.apkQuery: an APK on the port starts at the port's API floor, one on wgpu-native at the compile check's" {
+    for ([_]AndroidAbi{ .x86_64, .arm64 }) |a| {
+        try std.testing.expectEqual(@as(?u32, port_android_api), a.apkQuery(.port).android_api_level);
+        try std.testing.expectEqual(a.query().android_api_level, a.apkQuery(.wgpu_native).android_api_level);
+    }
+}
 
 /// wgz's build options, which a dependent declares on its own builder (`options`) and passes on to every wgz dependency
 /// (`depArgs`), so an option wgz adds reaches every dependent with no edit there. The field names are the option names.

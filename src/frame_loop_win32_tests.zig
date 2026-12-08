@@ -134,3 +134,7 @@ test "frame loop: a minimised (zero-sized) window keeps ticking without renderin
 test "frame loop: run on the calling thread runs every callback there, takes work from other threads and stops from another" {
     try shared.callerThread(Window);
 }
+
+test "frame loop: deinit detaches the loop from the window's input queue, so it can be freed while the window still pushes" {
+    try shared.freedBeforeWindow(Window);
+}

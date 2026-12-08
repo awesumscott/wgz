@@ -77,6 +77,16 @@ const Reader = struct {
         return null;
     }
 
+    /// Waits for an image, one presented already included, and answers its first texel; null when none came in two seconds.
+    fn any(self: Reader) ?[4]u8 {
+        const t0 = sync.nowNs();
+        while (sync.nowNs() - t0 < 2_000_000_000) {
+            if (self.latest()) |px| return px;
+            sync.sleepMs(5);
+        }
+        return null;
+    }
+
     /// Whether no image is presented for a quarter of a second.
     fn quiet(self: Reader) bool {
         _ = self.latest();
@@ -162,12 +172,11 @@ test "ChildSurface: the loop renders into each window the host gives while attac
     _ = a.next() orelse return error.NoFrame;
     child.windowChanged(a.window);
     try T.expectEqual(@as(u32, 64), lastMetrics(&events).?.width);
-    child.windowRedrawNeeded(a.window);
-    _ = a.next() orelse return error.NoFrame;
 
-    // Detached, nothing renders; attached again, it does.
+    // Detached, nothing renders and there is no format; attached again, it does.
     child.detachLoop();
     try T.expect(!loop.isRunning());
+    try T.expectEqual(@as(?gpu.TextureFormat, null), child.format());
     try T.expect(a.quiet());
     child.attachLoop(&loop, .{ .instance = instance, .adapter = adapter, .device = device, .on_frame = clearFrame });
     _ = a.next() orelse return error.NoFrame;
@@ -176,4 +185,116 @@ test "ChildSurface: the loop renders into each window the host gives while attac
     child.deinit();
     try T.expect(!loop.isRunning());
     try T.expect(a.quiet());
+}
+
+fn greenFrame(_: ?*anyopaque, f: *frame_loop.Frame) anyerror!void {
+    const enc = try f.device.createCommandEncoder(null);
+    defer enc.deinit();
+    const pass = try enc.beginRenderPass(.{ .color_attachments = &.{gpu.RenderPassColorAttachment.clear(f.view, .{ .r = 0, .g = 1, .b = 0, .a = 1 })} });
+    pass.end();
+    pass.deinit();
+    const cb = try enc.finish();
+    defer cb.deinit();
+    f.queue.submit(&.{cb});
+}
+
+fn idle(_: ?*anyopaque, _: *frame_loop.Tick) anyerror!frame_loop.TickResult {
+    return .idle;
+}
+
+test "ChildSurface: a redraw the host asks for owes a frame of a loop that is idle" {
+    const media = Media.open() catch return error.SkipZigTest;
+    const a = try Reader.open(media, 64, 48);
+    defer a.close();
+
+    const instance = try gpu.Instance.init();
+    defer instance.deinit();
+    const adapter = try instance.requestAdapter(Headless.adapterOptions());
+    defer adapter.deinit();
+    const device = try adapter.requestDevice(instance, .{});
+    defer device.deinit();
+
+    var child: android.ChildSurface = .init(.{});
+    defer child.deinit();
+    child.windowCreated(a.window);
+    var loop: frame_loop.FrameLoop = .{};
+    child.attachLoop(&loop, .{ .instance = instance, .adapter = adapter, .device = device, .on_frame = clearFrame, .on_tick = idle, .idle_ms = 10_000 });
+    _ = a.any() orelse return error.NoFrame; // the frame a new surface owes
+    try T.expect(a.quiet()); // then idle
+    child.windowRedrawNeeded(a.window);
+    _ = a.any() orelse return error.NoFrame;
+    try T.expect(a.quiet());
+}
+
+test "ChildSurface: attaching another loop without a detach stops the first and renders through the second" {
+    const media = Media.open() catch return error.SkipZigTest;
+    const a = try Reader.open(media, 64, 48);
+    defer a.close();
+
+    const instance = try gpu.Instance.init();
+    defer instance.deinit();
+    const adapter = try instance.requestAdapter(Headless.adapterOptions());
+    defer adapter.deinit();
+    const device = try adapter.requestDevice(instance, .{});
+    defer device.deinit();
+
+    var child: android.ChildSurface = .init(.{});
+    defer child.deinit();
+    child.windowCreated(a.window);
+    var first: frame_loop.FrameLoop = .{};
+    child.attachLoop(&first, .{ .instance = instance, .adapter = adapter, .device = device, .on_frame = clearFrame });
+    try T.expectEqual(@as(u8, 255), (a.next() orelse return error.NoFrame)[0]);
+
+    var second: frame_loop.FrameLoop = .{};
+    child.attachLoop(&second, .{ .instance = instance, .adapter = adapter, .device = device, .on_frame = greenFrame });
+    try T.expect(!first.isRunning());
+    try T.expect(second.isRunning());
+    _ = a.next() orelse return error.NoFrame; // a frame the first may have queued before it stopped
+    const px = a.next() orelse return error.NoFrame;
+    try T.expectEqual(@as(u8, 0), px[0]);
+    try T.expectEqual(@as(u8, 255), px[1]);
+
+    // The window goes: the loop rendering into it is the one stopped.
+    child.windowDestroyed(a.window);
+    try T.expect(!second.isRunning());
+    try T.expect(a.quiet());
+}
+
+test "ChildSurface: a loop detached or deinit-ed can be freed while the host's queue is still fed" {
+    const media = Media.open() catch return error.SkipZigTest;
+    const a = try Reader.open(media, 64, 48);
+    defer a.close();
+
+    const instance = try gpu.Instance.init();
+    defer instance.deinit();
+    const adapter = try instance.requestAdapter(Headless.adapterOptions());
+    defer adapter.deinit();
+    const device = try adapter.requestDevice(instance, .{});
+    defer device.deinit();
+
+    var events: input.InputQueue = .{};
+    var child: android.ChildSurface = .init(.{ .input = &events });
+    defer child.deinit();
+    child.windowCreated(a.window);
+
+    // Detached: the queue no longer wakes the loop, which the app may then free while the host goes on pushing.
+    const first = try T.allocator.create(frame_loop.FrameLoop);
+    first.* = .{};
+    child.attachLoop(first, .{ .instance = instance, .adapter = adapter, .device = device, .on_frame = clearFrame });
+    _ = a.next() orelse return error.NoFrame;
+    child.detachLoop();
+    try T.expectEqual(@as(?*sync.Waker, null), events.waker.load(.acquire));
+    T.allocator.destroy(first);
+    child.setScale(2); // wgz's own `metrics` push
+    try T.expect(events.push(.{ .focus = true })); // and the host's
+
+    // The same after `deinit` with the loop attached.
+    const second = try T.allocator.create(frame_loop.FrameLoop);
+    second.* = .{};
+    child.attachLoop(second, .{ .instance = instance, .adapter = adapter, .device = device, .on_frame = clearFrame });
+    _ = a.next() orelse return error.NoFrame;
+    child.deinit();
+    try T.expectEqual(@as(?*sync.Waker, null), events.waker.load(.acquire));
+    T.allocator.destroy(second);
+    try T.expect(events.push(.{ .focus = false }));
 }

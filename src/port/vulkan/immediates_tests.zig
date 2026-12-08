@@ -13,6 +13,7 @@ const tt = @import("../texture_tests.zig");
 const vk_layout = @import("layout.zig");
 const adapter_mod = @import("../adapter.zig");
 const port = @import("../port.zig");
+const errors_mod = @import("../errors.zig");
 
 const t = std.testing;
 const vc = vk.c;
@@ -165,19 +166,28 @@ test "setImmediates before the pipeline reaches the dispatch as one vkCmdPushCon
     try rig.deinit();
 }
 
-test "a dispatch whose pipeline reads an immediate slot the pass has not set is an error, and a pipeline without immediates pushes none" {
+test "a dispatch whose pipeline reads an immediate slot the pass has not set is an error where the build validates (else the slot reads 0), and a pipeline without immediates pushes none" {
     var rig: Rig = undefined;
     try rigWith(&rig);
     const entries = computeEntry(8, 0b11);
     const mod = moduleWith(&rig, &entries);
     const pipe = ct.pipelineOf(&rig, mod, null, "main");
     const got = dispatchWith(&rig, pipe, &.{.{ .offset = 0, .words = &.{1} }});
-    try t.expect(std.mem.indexOf(u8, got, "the pipeline reads the bytes of immediates from 4, which setImmediates has not set in this pass") != null);
+    if (errors_mod.validation) {
+        try t.expect(std.mem.indexOf(u8, got, "the pipeline reads the bytes of immediates from 4, which setImmediates has not set in this pass") != null);
+        try t.expectEqual(@as(u32, 0), fake.seen.pushes);
+    } else {
+        // Unchecked, the dispatch is made: the slot never set reads the zero a pass's immediates start as.
+        try t.expectEqualStrings("", got);
+        try t.expectEqual(@as(u32, 1), fake.seen.pushes);
+        try t.expectEqualSlices(u8, std.mem.sliceAsBytes(&[_]u32{ 1, 0 }), fake.seen.last_push.bytes[0..8]);
+    }
+    const pushes = fake.seen.pushes;
     const plain_entries = computeEntry(0, 0);
     const plain_mod = moduleWith(&rig, &plain_entries);
     const plain = ct.pipelineOf(&rig, plain_mod, null, "main");
     try t.expectEqualStrings("", dispatchWith(&rig, plain, &.{.{ .offset = 0, .words = &.{1} }}));
-    try t.expectEqual(@as(u32, 0), fake.seen.pushes);
+    try t.expectEqual(pushes, fake.seen.pushes);
     port.wgpuComputePipelineRelease(plain);
     port.wgpuShaderModuleRelease(plain_mod);
     port.wgpuComputePipelineRelease(pipe);

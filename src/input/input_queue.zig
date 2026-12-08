@@ -53,14 +53,26 @@ pub fn EventQueue(comptime capacity: usize) type {
         lost_: u64 = 0,
         coalesced_: u64 = 0,
         pushed_: u64 = 0,
-        /// Woken after every accepted `push` when set, so a consumer that sleeps while idle sees new events at once.
+        /// Woken after every accepted `push` when set, so a consumer that sleeps while idle sees new events at once. Changed
+        /// and woken under `lock`, so once `setWaker` or `releaseWaker` returns no push touches the old one.
         waker: std.atomic.Value(?*sync.Waker) = .init(null),
 
         const Self = @This();
 
-        /// Attaches (or, with null, detaches) the waker `push` wakes. Safe while another thread is pushing: a push sees either value.
+        /// Attaches (or, with null, detaches) the waker `push` wakes. Safe while another thread is pushing: once it returns, no
+        /// push wakes the old waker, which its owner may then free.
         pub fn setWaker(self: *Self, w: ?*sync.Waker) void {
+            self.lock.lock();
+            defer self.lock.unlock();
             self.waker.store(w, .release);
+        }
+
+        /// Detaches `w` if it is the waker attached; one another owner attached since stays. As for `setWaker`, once it returns
+        /// no push wakes `w`.
+        pub fn releaseWaker(self: *Self, w: *sync.Waker) void {
+            self.lock.lock();
+            defer self.lock.unlock();
+            if (self.waker.load(.acquire) == w) self.waker.store(null, .release);
         }
 
         fn at(self: *Self, i: usize) *input.InputEvent {
@@ -84,8 +96,9 @@ pub fn EventQueue(comptime capacity: usize) type {
                 }
                 self.buf[(self.head + self.len_) % capacity] = ev;
                 self.len_ += 1;
+                // Under the lock, so a waker detached by `setWaker` or `releaseWaker` is never woken after they return.
+                if (self.waker.load(.acquire)) |w| w.wake();
             }
-            if (self.waker.load(.acquire)) |w| w.wake();
             return true;
         }
 
@@ -373,6 +386,54 @@ test "setWaker attaches and detaches the waker while pushes come from another th
     q.setWaker(null);
     try T.expect(q.push(.{ .text = 'y' }));
     try T.expect(!w.waitMs(0));
+}
+
+test "releaseWaker detaches only the waker it names" {
+    const T = std.testing;
+    var mine: sync.Waker = .{};
+    var other: sync.Waker = .{};
+    var q: EventQueue(4) = .{};
+    q.setWaker(&other);
+    q.releaseWaker(&mine); // another owner's waker stays
+    try T.expect(q.push(.{ .text = 'a' }));
+    try T.expect(other.waitMs(0));
+    q.setWaker(&mine);
+    q.releaseWaker(&mine);
+    try T.expect(q.push(.{ .text = 'b' }));
+    try T.expect(!mine.waitMs(0));
+    try T.expect(!other.waitMs(0));
+}
+
+test "once setWaker or releaseWaker returns, no push still in flight wakes the old waker" {
+    const T = std.testing;
+    var q: EventQueue(8) = .{};
+    var stop: std.atomic.Value(bool) = .init(false);
+    const Pusher = struct {
+        fn run(qq: *EventQueue(8), s: *std.atomic.Value(bool)) void {
+            while (!s.load(.acquire)) {
+                _ = qq.push(.{ .focus = true });
+                _ = qq.pop();
+            }
+        }
+    };
+    var pushers: [3]std.Thread = undefined;
+    for (&pushers) |*p| p.* = try std.Thread.spawn(.{}, Pusher.run, .{ &q, &stop });
+    defer {
+        stop.store(true, .release);
+        for (pushers) |p| p.join();
+    }
+    // A waker detached and then reused for something else (a freed loop's memory) must not be written to afterwards.
+    var stale = false;
+    for (0..20_000) |i| {
+        var w: sync.Waker = .{};
+        q.setWaker(&w);
+        for (0..i % 32) |_| std.atomic.spinLoopHint();
+        if (i % 2 == 0) q.releaseWaker(&w) else q.setWaker(null);
+        w.word.store(7, .release);
+        for (0..64) |_| std.atomic.spinLoopHint();
+        if (w.word.load(.acquire) != 7) stale = true;
+    }
+    try T.expect(!stale);
 }
 
 test "more than max_contacts contacts are still delivered, without the undrained guarantee" {

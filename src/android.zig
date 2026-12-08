@@ -82,6 +82,7 @@ extern "android" fn AChoreographer_getInstance() ?*anyopaque;
 extern "android" fn AInputEvent_getType(event: *const anyopaque) i32;
 extern "android" fn AMotionEvent_getAction(event: *const anyopaque) i32;
 extern "android" fn AMotionEvent_getButtonState(event: *const anyopaque) i32;
+extern "android" fn AMotionEvent_getFlags(event: *const anyopaque) i32;
 extern "android" fn AMotionEvent_getEventTime(event: *const anyopaque) i64;
 extern "android" fn AMotionEvent_getPointerCount(event: *const anyopaque) usize;
 extern "android" fn AMotionEvent_getPointerId(event: *const anyopaque, index: usize) i32;
@@ -312,6 +313,7 @@ fn readMotion(e: *const anyopaque) motion.Motion {
     var m: motion.Motion = .{
         .action = @bitCast(AMotionEvent_getAction(e)),
         .buttons = @bitCast(AMotionEvent_getButtonState(e)),
+        .flags = @bitCast(AMotionEvent_getFlags(e)),
         .time_ns = AMotionEvent_getEventTime(e),
         .pointer_count = @intCast(n),
     };
@@ -369,8 +371,8 @@ pub fn exportActivity(comptime App: type) void {
     @export(&S.onCreate, .{ .name = "ANativeActivity_onCreate" });
 }
 
-/// What the activity renders with: `HostWindow.attachLoop` makes a surface over each window the activity gets and runs the loop
-/// on it with these options.
+/// What the app renders with: `HostWindow.withLoop` and `ChildSurface.attachLoop` make a surface over each window and run the
+/// loop on it with these options.
 pub const LoopOptions = struct {
     instance: gpu.Instance,
     adapter: gpu.Adapter,
@@ -397,6 +399,9 @@ const Presenter = struct {
     machine: lifecycle.Machine = .{},
     loop: ?*frame_loop.FrameLoop = null,
     loop_opts: ?LoopOptions = null,
+    /// The surface format the loop renders in (`LoopOptions.format`, or the first window's), as `gpu.TextureFormat`'s value; 0 while
+    /// none. Atomic, so `format` takes no lock: the callbacks hold `lock` while they join the render thread.
+    format_word: std.atomic.Value(u32) = .init(0),
     surface: ?surface_mod.Surface = null,
     width: std.atomic.Value(u32) = .init(0),
     height: std.atomic.Value(u32) = .init(0),
@@ -431,27 +436,58 @@ const Presenter = struct {
         };
     }
 
-    fn attachLoop(self: *Presenter, loop: *frame_loop.FrameLoop, opts: LoopOptions) void {
+    /// A loop and its options, as `attachLoop` binds them.
+    const Binding = struct { loop: *frame_loop.FrameLoop, opts: LoopOptions };
+
+    /// Renders through `loop` from now on. A loop already attached is detached first (stopped, its surface dropped), so only one
+    /// renders into the window; answers it, for `restore`.
+    fn attachLoop(self: *Presenter, loop: *frame_loop.FrameLoop, opts: LoopOptions) ?Binding {
         self.lock.lock();
         defer self.lock.unlock();
+        const was: ?Binding = if (self.loop) |l| .{ .loop = l, .opts = self.loop_opts.? } else null;
+        self.detachLocked();
         self.loop = loop;
         self.loop_opts = opts;
+        self.publishFormat();
+        _ = self.apply(self.machine.step(.attach));
+        return was;
+    }
+
+    /// Detaches the loop attached, then attaches `was` again, if any (what `attachLoop` answered).
+    fn restore(self: *Presenter, was: ?Binding) void {
+        self.lock.lock();
+        defer self.lock.unlock();
+        self.detachLocked();
+        const b = was orelse return;
+        self.loop = b.loop;
+        self.loop_opts = b.opts;
+        self.publishFormat();
         _ = self.apply(self.machine.step(.attach));
     }
 
     fn detachLoop(self: *Presenter) void {
         self.lock.lock();
         defer self.lock.unlock();
+        self.detachLocked();
+    }
+
+    fn detachLocked(self: *Presenter) void {
         if (self.loop == null) return;
         _ = self.apply(self.machine.step(.detach));
         self.loop = null;
         self.loop_opts = null;
+        self.publishFormat();
     }
 
-    fn format(self: *Presenter) ?gpu.TextureFormat {
-        self.lock.lock();
-        defer self.lock.unlock();
-        return if (self.loop_opts) |o| o.format else null;
+    fn format(self: *const Presenter) ?gpu.TextureFormat {
+        const w = self.format_word.load(.acquire);
+        return if (w == 0) null else @fromBackingInt(@intCast(w));
+    }
+
+    /// Publishes the loop's format for `format`. The lock is held.
+    fn publishFormat(self: *Presenter) void {
+        const f = if (self.loop_opts) |o| o.format else null;
+        self.format_word.store(if (f) |x| @backingInt(x) else 0, .release);
     }
 
     /// Steps the machine with `cb` and performs the surface's actions, under the lock; answers the rest.
@@ -509,6 +545,7 @@ const Presenter = struct {
             return;
         };
         o.format = fmt;
+        self.publishFormat();
         self.surface = surf;
         loop.init(.{
             .surface = surf,
@@ -528,9 +565,12 @@ const Presenter = struct {
         loop.start() catch |e| log.err("cannot start the frame loop: {t}", .{e});
     }
 
+    /// Stops the loop and drops the surface. `deinit` also detaches the loop from `events`, so once the window, a detach or a
+    /// destroy has taken the surface, pushes to the queue no longer touch the loop and the app may free it; the next surface's
+    /// `init` attaches it again.
     fn dropSurface(self: *Presenter) void {
         const surf = self.surface orelse return;
-        if (self.loop) |l| l.stop();
+        if (self.loop) |l| l.deinit();
         surf.deinit();
         self.surface = null;
     }
@@ -600,10 +640,11 @@ pub const ChildSurface = struct {
         _ = self.present.step(.config_changed);
     }
 
-    /// Renders through `loop` from now on, as `HostWindow.attachLoop` does: a surface over each window the host gives, the loop
-    /// started on it with `opts` and the window's metrics. `loop` must stay where it is until `detachLoop` or `deinit`.
+    /// Renders through `loop` from now on: a surface over each window the host gives, the loop started on it with `opts` and the
+    /// window's metrics. A loop already attached is detached first (stopped, its surface dropped). `loop` must stay where it is
+    /// until it is detached: by `detachLoop`, another `attachLoop` or `deinit`.
     pub fn attachLoop(self: *ChildSurface, loop: *frame_loop.FrameLoop, opts: LoopOptions) void {
-        self.present.attachLoop(loop, opts);
+        _ = self.present.attachLoop(loop, opts);
     }
 
     /// Stops the loop and drops its surface; the loop is the app's again.
@@ -611,8 +652,9 @@ pub const ChildSurface = struct {
         self.present.detachLoop();
     }
 
-    /// The surface format the loop renders in: the one `attachLoop` was given or the first window took; null before then.
-    pub fn format(self: *ChildSurface) ?gpu.TextureFormat {
+    /// The surface format the loop renders in: the one `attachLoop` was given or the first window took; null before then and
+    /// once the loop is detached. Safe from any thread, the render thread included.
+    pub fn format(self: *const ChildSurface) ?gpu.TextureFormat {
         return self.present.format();
     }
 
@@ -623,7 +665,7 @@ pub const ChildSurface = struct {
 };
 
 /// The activity's window as the app sees it, the counterpart of `linux.HostWindow`: input and metrics from the activity, a wait
-/// the activity's events end, and the frame loop on whatever window the activity has (`attachLoop`). Made by `exportActivity`.
+/// the activity's events end, and the frame loop on whatever window the activity has (`withLoop`). Made by `exportActivity`.
 pub const HostWindow = struct {
     activity: *Activity,
     /// Events from the activity: `pointer` (`android/motion.zig`), `key` (`android/keys.zig`), `metrics` (0 x 0 while there is no
@@ -666,6 +708,9 @@ pub const HostWindow = struct {
 
     const alloc = std.heap.c_allocator;
 
+    /// Makes the host, registers it with the activity (the instance, the callbacks, the request fd on the main thread's looper,
+    /// the refresh rate callback) and starts `run` on a thread of its own. On failure nothing stays registered and the host is
+    /// freed, so the activity's callbacks find none.
     fn start(activity: *Activity, comptime run: fn (*HostWindow) void) !void {
         const self = try alloc.create(HostWindow);
         errdefer alloc.destroy(self);
@@ -677,8 +722,12 @@ pub const HostWindow = struct {
         if (self.request_fd < 0) return error.SystemResources;
         errdefer _ = std.c.close(self.request_fd);
         if (ALooper_addFd(ALooper_forThread(), self.request_fd, looper_poll_callback, looper_event_input, onRequest, self) != 1) return error.SystemResources;
+        errdefer _ = ALooper_removeFd(ALooper_forThread(), self.request_fd);
         activity.instance = self;
+        errdefer activity.instance = null;
         const cb = activity.callbacks;
+        const before = cb.*;
+        errdefer cb.* = before;
         cb.onStart = onStart;
         cb.onResume = onResume;
         cb.onPause = onPause;
@@ -695,15 +744,15 @@ pub const HostWindow = struct {
         cb.onConfigurationChanged = onConfig;
         cb.onLowMemory = onLowMemory;
         refreshRates(self, "AChoreographer_registerRefreshRateCallback");
+        errdefer refreshRates(self, "AChoreographer_unregisterRefreshRateCallback");
         const Main = struct {
             fn body(host: *HostWindow) void {
-                run(host);
-                host.detachLoop();
+                run(host); // `withLoop` has detached any loop: nothing of `main`'s frame is used after it returns
                 // Returning finishes the activity, unless it is finishing already.
                 if (!host.destroyed.load(.acquire)) ANativeActivity_finish(host.activity);
             }
         };
-        self.thread = try std.Thread.spawn(.{}, Main.body, .{self});
+        self.thread = try gpu.fault.spawn(.{}, Main.body, .{self});
     }
 
     /// The activity's host; null before `start` set it and after `onDestroy` freed it.
@@ -774,21 +823,21 @@ pub const HostWindow = struct {
         _ = std.c.write(self.request_fd, std.mem.asBytes(&one), 8);
     }
 
-    /// Renders through `loop` from now on: a surface over each window the activity gets, the loop started on it with `opts` and the
-    /// window's metrics, and the loop stopped and the surface dropped when the window goes, inside the system's callback. The
-    /// device and everything on it are the app's and stay. `loop` must stay where it is until `detachLoop` (or `main` returns).
-    /// App thread; never from the render thread.
-    pub fn attachLoop(self: *HostWindow, loop: *frame_loop.FrameLoop, opts: LoopOptions) void {
-        self.present.attachLoop(loop, opts);
+    /// Renders through `loop` while `body(args...)` runs on the calling thread, and returns what it returns: a surface over each
+    /// window the activity gets, the loop started on it with `opts` and the window's metrics, and the loop stopped and the surface
+    /// dropped when the window goes, inside the system's callback. Before `withLoop` returns, however `body` ends, the loop is
+    /// stopped, its surface dropped and detached from the host, so the loop, the device and what `opts` names may live in the
+    /// caller's frame: `main` cannot leave a loop rendering after it returns. Inside `body`, another `withLoop` renders through
+    /// its own loop and attaches this one again when it returns. App thread; never from the render thread.
+    pub fn withLoop(self: *HostWindow, loop: *frame_loop.FrameLoop, opts: LoopOptions, comptime body: anytype, args: anytype) @typeInfo(@TypeOf(body)).@"fn".return_type.? {
+        const was = self.present.attachLoop(loop, opts);
+        defer self.present.restore(was);
+        return @call(.auto, body, args);
     }
 
-    /// Stops the loop and drops its surface; the loop is the app's again. App thread; never from the render thread.
-    pub fn detachLoop(self: *HostWindow) void {
-        self.present.detachLoop();
-    }
-
-    /// The surface format the loop renders in: the one `attachLoop` was given or the first window took; null before then.
-    pub fn format(self: *HostWindow) ?gpu.TextureFormat {
+    /// The surface format the loop renders in: the one `withLoop` was given or the first window took; null before then and
+    /// outside `withLoop`. Safe from any thread, the render thread included.
+    pub fn format(self: *const HostWindow) ?gpu.TextureFormat {
         return self.present.format();
     }
 
@@ -851,6 +900,7 @@ pub const HostWindow = struct {
 
     /// The density from the configuration: `scale` is dpi / 160, Android's baseline.
     fn readScale(self: *HostWindow) void {
+        if (self.activity.asset_manager == null) return;
         const config = AConfiguration_new() orelse return;
         defer AConfiguration_delete(config);
         AConfiguration_fromAssetManager(config, self.activity.asset_manager);
@@ -1084,3 +1134,25 @@ pub const HostWindow = struct {
         return 1;
     }
 };
+
+extern "android" fn ALooper_prepare(opts: c_int) ?*anyopaque;
+
+test "HostWindow.start that cannot spawn the app's thread leaves nothing registered" {
+    const looper = ALooper_prepare(0); // the test thread's own, standing in for the activity's main thread
+    try std.testing.expect(looper != null);
+    var callbacks = std.mem.zeroes(Callbacks);
+    var activity = std.mem.zeroInit(Activity, .{ .callbacks = &callbacks, .sdk_version = 35 });
+    const App = struct {
+        fn run(_: *HostWindow) void {}
+    };
+    gpu.fault.reset();
+    defer gpu.fault.reset();
+    gpu.fault.failNextOf(.thread);
+    // A recycled fd number would still be polled for the freed host: note which one the request fd gets.
+    const probe = std.c.eventfd(0, 0);
+    _ = std.c.close(probe);
+    try std.testing.expectError(error.SystemResources, HostWindow.start(&activity, App.run));
+    try std.testing.expectEqual(@as(?*anyopaque, null), activity.instance);
+    try std.testing.expectEqual(std.mem.zeroes(Callbacks), callbacks);
+    try std.testing.expectEqual(@as(c_int, 0), ALooper_removeFd(looper, probe)); // not registered any more
+}
