@@ -178,6 +178,51 @@ test "ChildSurface: the loop renders into each window the host gives while attac
     try T.expect(a.quiet());
 }
 
+fn greenFrame(_: ?*anyopaque, f: *frame_loop.Frame) anyerror!void {
+    const enc = try f.device.createCommandEncoder(null);
+    defer enc.deinit();
+    const pass = try enc.beginRenderPass(.{ .color_attachments = &.{gpu.RenderPassColorAttachment.clear(f.view, .{ .r = 0, .g = 1, .b = 0, .a = 1 })} });
+    pass.end();
+    pass.deinit();
+    const cb = try enc.finish();
+    defer cb.deinit();
+    f.queue.submit(&.{cb});
+}
+
+test "ChildSurface: attaching another loop without a detach stops the first and renders through the second" {
+    const media = Media.open() catch return error.SkipZigTest;
+    const a = try Reader.open(media, 64, 48);
+    defer a.close();
+
+    const instance = try gpu.Instance.init();
+    defer instance.deinit();
+    const adapter = try instance.requestAdapter(Headless.adapterOptions());
+    defer adapter.deinit();
+    const device = try adapter.requestDevice(instance, .{});
+    defer device.deinit();
+
+    var child: android.ChildSurface = .init(.{});
+    defer child.deinit();
+    child.windowCreated(a.window);
+    var first: frame_loop.FrameLoop = .{};
+    child.attachLoop(&first, .{ .instance = instance, .adapter = adapter, .device = device, .on_frame = clearFrame });
+    try T.expectEqual(@as(u8, 255), (a.next() orelse return error.NoFrame)[0]);
+
+    var second: frame_loop.FrameLoop = .{};
+    child.attachLoop(&second, .{ .instance = instance, .adapter = adapter, .device = device, .on_frame = greenFrame });
+    try T.expect(!first.isRunning());
+    try T.expect(second.isRunning());
+    _ = a.next() orelse return error.NoFrame; // a frame the first may have queued before it stopped
+    const px = a.next() orelse return error.NoFrame;
+    try T.expectEqual(@as(u8, 0), px[0]);
+    try T.expectEqual(@as(u8, 255), px[1]);
+
+    // The window goes: the loop rendering into it is the one stopped.
+    child.windowDestroyed(a.window);
+    try T.expect(!second.isRunning());
+    try T.expect(a.quiet());
+}
+
 test "ChildSurface: a loop detached or deinit-ed can be freed while the host's queue is still fed" {
     const media = Media.open() catch return error.SkipZigTest;
     const a = try Reader.open(media, 64, 48);

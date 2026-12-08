@@ -431,9 +431,12 @@ const Presenter = struct {
         };
     }
 
+    /// Renders through `loop` from now on. A loop already attached is detached first (stopped, its surface dropped), so only one
+    /// renders into the window.
     fn attachLoop(self: *Presenter, loop: *frame_loop.FrameLoop, opts: LoopOptions) void {
         self.lock.lock();
         defer self.lock.unlock();
+        self.detachLocked();
         self.loop = loop;
         self.loop_opts = opts;
         _ = self.apply(self.machine.step(.attach));
@@ -442,6 +445,10 @@ const Presenter = struct {
     fn detachLoop(self: *Presenter) void {
         self.lock.lock();
         defer self.lock.unlock();
+        self.detachLocked();
+    }
+
+    fn detachLocked(self: *Presenter) void {
         if (self.loop == null) return;
         _ = self.apply(self.machine.step(.detach));
         self.loop = null;
@@ -603,8 +610,9 @@ pub const ChildSurface = struct {
         _ = self.present.step(.config_changed);
     }
 
-    /// Renders through `loop` from now on, as `HostWindow.attachLoop` does: a surface over each window the host gives, the loop
-    /// started on it with `opts` and the window's metrics. `loop` must stay where it is until `detachLoop` or `deinit`.
+    /// Renders through `loop` from now on: a surface over each window the host gives, the loop started on it with `opts` and the
+    /// window's metrics. A loop already attached is detached first (stopped, its surface dropped). `loop` must stay where it is
+    /// until it is detached: by `detachLoop`, another `attachLoop` or `deinit`.
     pub fn attachLoop(self: *ChildSurface, loop: *frame_loop.FrameLoop, opts: LoopOptions) void {
         self.present.attachLoop(loop, opts);
     }
