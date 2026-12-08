@@ -645,7 +645,8 @@ pub const Device = struct {
             .completed => if (self.fallback) "vkGetFenceStatus" else "vkGetSemaphoreCounterValue",
             .wait => if (self.fallback) "vkWaitForFences" else "vkWaitSemaphores",
             .wait_queue => "vkQueueWaitIdle",
-            .create_swapchain => "vkCreateSwapchainKHR",
+            // Vulkan has no composition surface.
+            .create_swapchain, .create_composition_swapchain => "vkCreateSwapchainKHR",
             .acquire => "vkAcquireNextImageKHR",
             .present => "vkQueuePresentKHR",
         };

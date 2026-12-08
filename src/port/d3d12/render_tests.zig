@@ -16,6 +16,7 @@ const hal = @import("../hal.zig");
 const object = @import("../object.zig");
 const port = @import("../port.zig");
 const instance_mod = @import("../instance.zig");
+const adapter_mod = @import("../adapter.zig");
 const render_pipeline = @import("../render_pipeline.zig");
 const query_mod = @import("../query.zig");
 const dt = @import("../driver_tests.zig");
@@ -198,7 +199,8 @@ fn end(pass: c.WGPURenderPassEncoder) void {
     port.wgpuRenderPassEncoderRelease(pass);
 }
 
-/// A D3D12 rig on `inst` (whose reference it takes), its device requested with `features`.
+/// A D3D12 rig on `inst` (whose reference it takes), its device requested with `features` and the adapter's `maxVertexAttributes`
+/// (`manyAttributes`), every other limit WebGPU's default.
 fn initD3d(rig: *Rig, inst: *instance_mod.Instance, options: c.WGPURequestAdapterOptions, features: []const c.WGPUFeatureName) !void {
     rig.inst = inst;
     errdefer inst.releasePublic();
@@ -207,10 +209,15 @@ fn initD3d(rig: *Rig, inst: *instance_mod.Instance, options: c.WGPURequestAdapte
     try dt.eq(c.WGPURequestAdapterStatus_Success, ar.status);
     rig.adapter = ar.adapter;
     errdefer port.wgpuAdapterRelease(rig.adapter);
+    var offered: c.WGPULimits = .{};
+    _ = port.wgpuAdapterGetLimits(rig.adapter, &offered);
+    var limits = adapter_mod.defaultLimits();
+    limits.maxVertexAttributes = offered.maxVertexAttributes;
     rig.result = .{};
     var desc = rig.result.descriptor(spontaneous);
     desc.requiredFeatureCount = features.len;
     desc.requiredFeatures = features.ptr;
+    desc.requiredLimits = &limits;
     _ = ar.adapterPtr().requestDevice(&desc, rig.result.info(spontaneous));
     try dt.eq(c.WGPURequestDeviceStatus_Success, rig.result.status);
     rig.dev = rig.result.device;
@@ -877,7 +884,154 @@ fn manyBuffers(g: Gpu) !void {
     };
 }
 
-const scenarios = .{ builtinIndices, fragmentW, sampleOtherMip, sampleTwoMips, depthTest, manyBuffers };
+/// A pipeline that reads as many vertex attributes as the device's `maxVertexAttributes` (30 or 32, `fixtures/shaders.zig`'s
+/// `attributes`) and both `vertex_index` and `instance_index`: its input signature, the built-ins' rows after the attributes', fits
+/// D3D12's 32 input registers. Red is the attributes' sum, 1/64 each.
+fn manyAttributes(g: Gpu) !void {
+    const n = g.result.devicePtr().limits.maxVertexAttributes;
+    const code = switch (n) {
+        30 => shaders.attributes_30,
+        32 => shaders.attributes_32,
+        else => return error.TestUnexpectedResult,
+    };
+    var attrs: [32]c.WGPUVertexAttribute = undefined;
+    for (attrs[0..n], 0..) |*a, k| a.* = .{ .format = c.WGPUVertexFormat_Float32, .offset = k * 4, .shaderLocation = @intCast(k) };
+    const layouts = [_]c.WGPUVertexBufferLayout{.{ .stepMode = c.WGPUVertexStepMode_Vertex, .arrayStride = n * 4, .attributeCount = n, .attributes = &attrs }};
+    const p = g.pipeline(.{ .code = code, .buffers = &layouts });
+    defer port.wgpuRenderPipelineRelease(p);
+    var values: [3 * 32]f32 = @splat(1.0 / 64.0);
+    const vb = g.filled(c.WGPUBufferUsage_Vertex, std.mem.sliceAsBytes(values[0 .. 3 * n]));
+    defer port.wgpuBufferRelease(vb);
+    const tex = g.texture(.{});
+    defer port.wgpuTextureRelease(tex);
+    const view = viewOf(tex);
+    defer port.wgpuTextureViewRelease(view);
+    const enc = port.wgpuDeviceCreateCommandEncoder(g.dev, null);
+    const pass = begin(enc, &.{color(view, c.WGPULoadOp_Clear, c.WGPUStoreOp_Store, .{})}, null);
+    port.wgpuRenderPassEncoderSetPipeline(pass, p);
+    port.wgpuRenderPassEncoderSetVertexBuffer(pass, 0, vb, 0, whole);
+    port.wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
+    end(pass);
+    g.submit(enc);
+    var px: [64]u8 = undefined;
+    try g.readTexture(tex, 0, 4, 4, 4, &px);
+    try g.noErrors();
+    if (g.fake) return;
+    const red: u8 = @intFromFloat(@round(@as(f32, @floatFromInt(n)) / 64.0 * 255.0));
+    for (0..16) |k| {
+        try t.expect(@abs(@as(i16, px[k * 4]) - red) <= 1);
+        try t.expectEqualSlices(u8, &.{ 0, 0, 255 }, px[k * 4 + 1 ..][0..3]);
+    }
+}
+
+/// Sampling one aspect of a `depth24plus-stencil8` attachment while the pass holds that aspect read-only and writes the other:
+/// the depth (`sample_depth`, 0.5) while the draw replaces the stencil with 7, or the stencil (`sample_stencil`, 5) while the
+/// draw writes depth. Each plane of the one subresource is in its own state: the sampled one a shader resource and read-only
+/// depth, the written one `DEPTH_WRITE`. Red is the sampled texel.
+fn sampleOtherAspect(g: Gpu, comptime depth_sampled: bool) !void {
+    const d24s8 = c.WGPUTextureFormat_Depth24PlusStencil8;
+    const ds = g.texture(.{ .format = d24s8, .usage = attachment | binding });
+    defer port.wgpuTextureRelease(ds);
+    const col = g.texture(.{});
+    defer port.wgpuTextureRelease(col);
+    const dv = viewOf(ds);
+    defer port.wgpuTextureViewRelease(dv);
+    const cv = viewOf(col);
+    defer port.wgpuTextureViewRelease(cv);
+    const aspect = if (depth_sampled) c.WGPUTextureAspect_DepthOnly else c.WGPUTextureAspect_StencilOnly;
+    const sv = port.wgpuTextureCreateView(ds, &.{ .dimension = c.WGPUTextureViewDimension_2D, .baseMipLevel = 0, .mipLevelCount = 1, .baseArrayLayer = 0, .arrayLayerCount = 1, .aspect = aspect });
+    defer port.wgpuTextureViewRelease(sv);
+    const entry: c.WGPUBindGroupLayoutEntry = .{ .binding = 0, .visibility = c.WGPUShaderStage_Fragment, .texture = .{ .sampleType = if (depth_sampled) c.WGPUTextureSampleType_UnfilterableFloat else c.WGPUTextureSampleType_Uint, .viewDimension = c.WGPUTextureViewDimension_2D } };
+    const bgl = port.wgpuDeviceCreateBindGroupLayout(g.dev, &.{ .entryCount = 1, .entries = &entry });
+    defer port.wgpuBindGroupLayoutRelease(bgl);
+    const layout = port.wgpuDeviceCreatePipelineLayout(g.dev, &.{ .bindGroupLayoutCount = 1, .bindGroupLayouts = &bgl });
+    defer port.wgpuPipelineLayoutRelease(layout);
+    const face: c.WGPUStencilFaceState = .{ .compare = c.WGPUCompareFunction_Always, .failOp = c.WGPUStencilOperation_Keep, .depthFailOp = c.WGPUStencilOperation_Keep, .passOp = if (depth_sampled) c.WGPUStencilOperation_Replace else c.WGPUStencilOperation_Keep };
+    const p = g.pipeline(.{ .code = if (depth_sampled) shaders.sample_depth else shaders.sample_stencil, .layout = layout, .depth = .{
+        .format = d24s8,
+        .depthWriteEnabled = if (depth_sampled) c.WGPUOptionalBool_False else c.WGPUOptionalBool_True,
+        .depthCompare = c.WGPUCompareFunction_Always,
+        .stencilFront = face,
+        .stencilBack = face,
+        .stencilReadMask = 0xff,
+        .stencilWriteMask = if (depth_sampled) 0xff else 0,
+    } });
+    defer port.wgpuRenderPipelineRelease(p);
+    const entries = [_]c.WGPUBindGroupEntry{.{ .binding = 0, .textureView = sv }};
+    const grp = port.wgpuDeviceCreateBindGroup(g.dev, &.{ .layout = bgl, .entryCount = 1, .entries = &entries });
+    defer port.wgpuBindGroupRelease(grp);
+    const enc = port.wgpuDeviceCreateCommandEncoder(g.dev, null);
+    const first: c.WGPURenderPassDepthStencilAttachment = .{ .view = dv, .depthLoadOp = c.WGPULoadOp_Clear, .depthStoreOp = c.WGPUStoreOp_Store, .depthClearValue = 0.5, .stencilLoadOp = c.WGPULoadOp_Clear, .stencilStoreOp = c.WGPUStoreOp_Store, .stencilClearValue = 5 };
+    end(begin(enc, &.{}, &first));
+    const second: c.WGPURenderPassDepthStencilAttachment = if (depth_sampled)
+        .{ .view = dv, .depthReadOnly = 1, .stencilLoadOp = c.WGPULoadOp_Load, .stencilStoreOp = c.WGPUStoreOp_Store }
+    else
+        .{ .view = dv, .depthLoadOp = c.WGPULoadOp_Load, .depthStoreOp = c.WGPUStoreOp_Store, .stencilReadOnly = 1 };
+    const pass = begin(enc, &.{color(cv, c.WGPULoadOp_Clear, c.WGPUStoreOp_Store, .{})}, &second);
+    port.wgpuRenderPassEncoderSetPipeline(pass, p);
+    port.wgpuRenderPassEncoderSetBindGroup(pass, 0, grp, 0, null);
+    port.wgpuRenderPassEncoderSetStencilReference(pass, 7);
+    port.wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
+    end(pass);
+    g.submit(enc);
+    var px: [64]u8 = undefined;
+    try g.readTexture(col, 0, 4, 4, 4, &px);
+    try g.noErrors();
+    if (g.fake) return;
+    const red: u8 = if (depth_sampled) 128 else 5;
+    for (0..16) |k| try t.expect(@abs(@as(i16, px[k * 4]) - red) <= 1);
+}
+
+/// Storage in the fragment stage, over a line list: the fragments read a read-only storage buffer (an SRV, in a shader-resource
+/// state) and write a storage texture (a UAV), and both colour the pixels the line covers.
+fn fragmentStorage(g: Gpu) !void {
+    const colour = [4]f32{ 0, 1, 0, 1 };
+    const src = g.filled(c.WGPUBufferUsage_Storage, std.mem.asBytes(&colour));
+    defer port.wgpuBufferRelease(src);
+    const st = g.texture(.{ .usage = c.WGPUTextureUsage_StorageBinding | copy_src });
+    defer port.wgpuTextureRelease(st);
+    const sv = viewOf(st);
+    defer port.wgpuTextureViewRelease(sv);
+    const target = g.texture(.{});
+    defer port.wgpuTextureRelease(target);
+    const tv = viewOf(target);
+    defer port.wgpuTextureViewRelease(tv);
+    const p = g.pipeline(.{ .code = shaders.fragment_storage, .topology = c.WGPUPrimitiveTopology_LineList });
+    defer port.wgpuRenderPipelineRelease(p);
+    const bgl = port.wgpuRenderPipelineGetBindGroupLayout(p, 0);
+    defer port.wgpuBindGroupLayoutRelease(bgl);
+    const entries = [_]c.WGPUBindGroupEntry{ .{ .binding = 0, .buffer = src, .size = 16 }, .{ .binding = 1, .textureView = sv } };
+    const grp = port.wgpuDeviceCreateBindGroup(g.dev, &.{ .layout = bgl, .entryCount = 2, .entries = &entries });
+    defer port.wgpuBindGroupRelease(grp);
+    const enc = port.wgpuDeviceCreateCommandEncoder(g.dev, null);
+    const pass = begin(enc, &.{color(tv, c.WGPULoadOp_Clear, c.WGPUStoreOp_Store, .{})}, null);
+    port.wgpuRenderPassEncoderSetPipeline(pass, p);
+    port.wgpuRenderPassEncoderSetBindGroup(pass, 0, grp, 0, null);
+    port.wgpuRenderPassEncoderDraw(pass, 2, 1, 0, 0);
+    end(pass);
+    g.submit(enc);
+    var drawn: [64]u8 = undefined;
+    try g.readTexture(target, 0, 4, 4, 4, &drawn);
+    var stored: [64]u8 = undefined;
+    try g.readTexture(st, 0, 4, 4, 4, &stored);
+    try g.noErrors();
+    if (g.fake) return;
+    // The line's pixels are green in both, the same ones.
+    try t.expectEqualSlices(u8, &drawn, &stored);
+    var green_pixels: usize = 0;
+    for (0..16) |k| green_pixels += @intFromBool(std.mem.eql(u8, drawn[k * 4 ..][0..4], &.{ 0, 255, 0, 255 }));
+    try t.expect(green_pixels > 0);
+}
+
+fn sampleDepthWritingStencil(g: Gpu) !void {
+    return sampleOtherAspect(g, true);
+}
+
+fn sampleStencilWritingDepth(g: Gpu) !void {
+    return sampleOtherAspect(g, false);
+}
+
+const scenarios = .{ builtinIndices, fragmentW, sampleOtherMip, sampleTwoMips, depthTest, manyBuffers, manyAttributes, sampleDepthWritingStencil, sampleStencilWritingDepth, fragmentStorage };
 
 fn runScenarios(rig: *Rig) !void {
     inline for (scenarios) |s| s(.ofD3d(rig)) catch |e| {
@@ -1056,6 +1210,54 @@ fn execute(rig: *Rig, cmd: d3d_device.Commands) !void {
 fn expectViolations(before: u32, n: u32) !void {
     try t.expectEqual(before + n, gpu.log.violations);
     gpu.log.violations = before;
+}
+
+test "the fake refuses what D3D12 does not define, and a depth-stencil view set while its planes are in no depth state" {
+    var rig: Rig = undefined;
+    try initFake(&rig, .{}, &.{});
+    const g: Gpu = .ofD3d(&rig);
+    {
+        const dev = &rig.result.devicePtr().hal.d3d12;
+        const ds = g.texture(.{ .format = c.WGPUTextureFormat_Depth24PlusStencil8, .usage = attachment });
+        defer port.wgpuTextureRelease(ds);
+        const col = g.texture(.{});
+        defer port.wgpuTextureRelease(col);
+        const ds_res = object.cast(@import("../texture.zig").Texture, ds, "test").hal.?.d3d12.resource;
+        const col_res = object.cast(@import("../texture.zig").Texture, col, "test").hal.?.d3d12.resource;
+        var v = gpu.log.violations;
+        // A feature CheckFeatureSupport does not know.
+        var data: [64]u8 = undefined;
+        try t.expectEqual(d3d.E_INVALIDARG, d3d.invoke(dev.device, "CheckFeatureSupport", .{ @as(dc.D3D12_FEATURE, 0x7fff), @as(?*anyopaque, &data), @as(dc.UINT, data.len) }));
+        // A render-target view of a buffer's dimension, a depth-stencil view of a 1D one.
+        var rtv: dc.D3D12_RENDER_TARGET_VIEW_DESC = .{ .Format = dc.DXGI_FORMAT_R8G8B8A8_UNORM, .ViewDimension = dc.D3D12_RTV_DIMENSION_BUFFER };
+        d3d.invoke(dev.device, "CreateRenderTargetView", .{ col_res, &rtv, dev.rtvs.handle(dev.scratch_rtv) });
+        var dsv: dc.D3D12_DEPTH_STENCIL_VIEW_DESC = .{ .Format = dc.DXGI_FORMAT_D24_UNORM_S8_UINT, .ViewDimension = dc.D3D12_DSV_DIMENSION_TEXTURE1D };
+        d3d.invoke(dev.device, "CreateDepthStencilView", .{ ds_res, &dsv, dev.dsvs.handle(dev.scratch_dsv) });
+        try expectViolations(v, 4); // each, and the view's dimension against its resource
+        // A root signature with a root descriptor, which the port never makes.
+        var param: dc.D3D12_ROOT_PARAMETER1 = .{ .ParameterType = dc.D3D12_ROOT_PARAMETER_TYPE_CBV };
+        var root: dc.D3D12_VERSIONED_ROOT_SIGNATURE_DESC = .{ .Version = dc.D3D_ROOT_SIGNATURE_VERSION_1_1 };
+        root.unnamed_0.Desc_1_1 = .{ .NumParameters = 1, .pParameters = &param };
+        var blob: [*c]dc.ID3DBlob = null;
+        try t.expectEqual(d3d.E_INVALIDARG, fake.entryPoints().serializeRootSignature(&root, &blob, null));
+        try expectViolations(v, 1);
+        // An aliasing barrier, a copy from a location of no type, and the depth-stencil view set in COMMON.
+        const cmd = try dev.beginCommands();
+        var alias: dc.D3D12_RESOURCE_BARRIER = .{ .Type = dc.D3D12_RESOURCE_BARRIER_TYPE_ALIASING };
+        d3d.invoke(cmd.list, "ResourceBarrier", .{ @as(dc.UINT, 1), &alias });
+        var bad: dc.D3D12_TEXTURE_COPY_LOCATION = .{ .pResource = col_res, .Type = 7 };
+        var good: dc.D3D12_TEXTURE_COPY_LOCATION = .{ .pResource = col_res, .Type = dc.D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
+        d3d.invoke(cmd.list, "CopyTextureRegion", .{ &good, @as(dc.UINT, 0), @as(dc.UINT, 0), @as(dc.UINT, 0), &bad, null });
+        dsv = .{ .Format = dc.DXGI_FORMAT_D24_UNORM_S8_UINT, .ViewDimension = dc.D3D12_DSV_DIMENSION_TEXTURE2D };
+        d3d.invoke(dev.device, "CreateDepthStencilView", .{ ds_res, &dsv, dev.dsvs.handle(dev.scratch_dsv) });
+        const handle = dev.dsvs.handle(dev.scratch_dsv);
+        const no_targets = [0]dc.D3D12_CPU_DESCRIPTOR_HANDLE{};
+        d3d.invoke(cmd.list, "OMSetRenderTargets", .{ @as(dc.UINT, 0), &no_targets, @as(dc.WINBOOL, 0), &handle });
+        v = gpu.log.violations;
+        try execute(&rig, cmd);
+        try expectViolations(v - 2, 4); // the barrier and the copy as recorded, a plane each at the run
+    }
+    try endRig(&rig);
 }
 
 test "the fake catches a draw outside a pass, with no root signature or topology, against other targets, or without its buffers" {

@@ -193,7 +193,58 @@ fn bindGroups(rig: *Rig) !void {
     try t.expectEqual(@as(u32, 11), halGroup(g).d3d12.view_count);
 }
 
-const scenarios = .{ layouts, bindGroups };
+/// A texture of `dimension` (`width` by `height` by `layers`), one mip, `samples` samples.
+fn plainTexture(rig: *Rig, dimension: c.WGPUTextureDimension, width: u32, height: u32, layers: u32, f: c.WGPUTextureFormat, samples: u32, usage: u64) c.WGPUTexture {
+    return port.wgpuDeviceCreateTexture(rig.dev, &.{ .usage = usage, .dimension = dimension, .size = .{ .width = width, .height = height, .depthOrArrayLayers = layers }, .format = f, .mipLevelCount = 1, .sampleCount = samples });
+}
+
+/// Groups of the view dimensions `bindGroups` leaves out: sampled 1D, multisampled, cube-array and `depth16unorm` views, and 1D and
+/// 3D storage views.
+fn moreViews(rig: *Rig) !void {
+    const sampled = c.WGPUTextureUsage_TextureBinding;
+    const storage = c.WGPUTextureUsage_StorageBinding;
+    const rgba8 = c.WGPUTextureFormat_RGBA8Unorm;
+    const line = plainTexture(rig, c.WGPUTextureDimension_1D, 8, 1, 1, rgba8, 1, sampled | storage);
+    defer port.wgpuTextureRelease(line);
+    const ms = plainTexture(rig, c.WGPUTextureDimension_2D, 8, 8, 1, rgba8, 4, sampled | c.WGPUTextureUsage_RenderAttachment);
+    defer port.wgpuTextureRelease(ms);
+    const cubes = plainTexture(rig, c.WGPUTextureDimension_2D, 8, 8, 12, rgba8, 1, sampled);
+    defer port.wgpuTextureRelease(cubes);
+    const d16 = plainTexture(rig, c.WGPUTextureDimension_2D, 8, 8, 1, c.WGPUTextureFormat_Depth16Unorm, 1, sampled);
+    defer port.wgpuTextureRelease(d16);
+    const vol = plainTexture(rig, c.WGPUTextureDimension_3D, 8, 8, 4, rgba8, 1, storage);
+    defer port.wgpuTextureRelease(vol);
+    const all = c.WGPUTextureAspect_All;
+    const views = [_]c.WGPUTextureView{
+        port.wgpuTextureCreateView(line, null),
+        port.wgpuTextureCreateView(ms, null),
+        viewOf(cubes, c.WGPUTextureViewDimension_CubeArray, 0, 12, all),
+        port.wgpuTextureCreateView(d16, null),
+        port.wgpuTextureCreateView(line, null),
+        port.wgpuTextureCreateView(vol, null),
+    };
+    defer for (views) |v| port.wgpuTextureViewRelease(v);
+    var ms_entry = textureEntry(1, c.WGPUTextureViewDimension_2D, c.WGPUTextureSampleType_UnfilterableFloat);
+    ms_entry.texture.multisampled = 1;
+    const entries = [_]c.WGPUBindGroupLayoutEntry{
+        textureEntry(0, c.WGPUTextureViewDimension_1D, c.WGPUTextureSampleType_Float),
+        ms_entry,
+        textureEntry(2, c.WGPUTextureViewDimension_CubeArray, c.WGPUTextureSampleType_Float),
+        textureEntry(3, c.WGPUTextureViewDimension_2D, c.WGPUTextureSampleType_Depth),
+        storageTextureEntry(4, c.WGPUTextureViewDimension_1D),
+        storageTextureEntry(5, c.WGPUTextureViewDimension_3D),
+    };
+    const l = groupLayout(rig, &entries);
+    defer port.wgpuBindGroupLayoutRelease(l);
+    var bound: [views.len]c.WGPUBindGroupEntry = undefined;
+    for (&bound, views, 0..) |*b, v, i| b.* = .{ .binding = @intCast(i), .textureView = v };
+    const g = group(rig, l, &bound);
+    defer port.wgpuBindGroupRelease(g);
+    try noErrors(rig);
+    try t.expectEqual(@as(u32, views.len), halGroup(g).d3d12.view_count);
+}
+
+const scenarios = .{ layouts, bindGroups, moreViews };
 
 test "layouts and bind groups on the fake: root signatures, every kind of binding, shared sampler tables" {
     inline for (scenarios) |s| {

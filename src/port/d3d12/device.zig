@@ -119,6 +119,11 @@ pub fn messageLevel(severity: dc.D3D12_MESSAGE_SEVERITY) std.log.Level {
     };
 }
 
+/// `message_sink` of a message at `severity`.
+fn sinkSeverity(severity: dc.D3D12_MESSAGE_SEVERITY, msg: []const u8) void {
+    message_sink(messageLevel(severity), msg);
+}
+
 /// A logical device and its direct queue.
 pub const Device = struct {
     adapter: *const d3d_adapter.Adapter,
@@ -191,13 +196,13 @@ pub const Device = struct {
         errdefer dsvs.deinit();
         const scratch_rtv = try rtvs.take();
         const scratch_dsv = try dsvs.take();
+        const pass_dsv = try dsvs.take();
         var views = try binding.GpuHeap.init(gpa, device, dc.D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, binding.view_capacity);
         errdefer views.deinit();
         var sampler_heap = try binding.GpuHeap.init(gpa, device, dc.D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, binding.sampler_capacity);
         errdefer sampler_heap.deinit();
         const zeros = try makeZeros(device);
         errdefer d3d.release(zeros);
-        const pass_dsv = try dsvs.take();
         var signatures: [3]*dc.ID3D12CommandSignature = undefined;
         var signed: usize = 0;
         errdefer for (signatures[0..signed]) |sig| d3d.release(sig);
@@ -321,6 +326,7 @@ pub const Device = struct {
             .wait => "ID3D12Fence::SetEventOnCompletion",
             .wait_queue => "ID3D12CommandQueue::Signal",
             .create_swapchain => "IDXGIFactory2::CreateSwapChainForHwnd",
+            .create_composition_swapchain => "IDXGIFactory2::CreateSwapChainForComposition",
             .acquire => "WaitForSingleObjectEx",
             .present => "IDXGISwapChain1::Present",
         };
@@ -534,7 +540,8 @@ pub const Device = struct {
                 const h = self.views.cpuHandle(group.views + v);
                 v += 1;
                 const tex = &x.view.texture.hal.?.d3d12;
-                if (x.storage) {
+                // A writable storage texture is a UAV; a sampled one, and a read-only storage one, an SRV (`binding.rangeType`).
+                if (binding.rangeType(e.kind) == dc.D3D12_DESCRIPTOR_RANGE_TYPE_UAV) {
                     d3d.invoke(self.device, "CreateUnorderedAccessView", .{ tex.resource, null, &binding.textureUavDesc(tex, x.view.info), h });
                 } else d3d.invoke(self.device, "CreateShaderResourceView", .{ tex.resource, &binding.textureSrvDesc(tex, x.view.info), h });
             },
@@ -793,8 +800,9 @@ pub const Device = struct {
 
     // ------------------------------------------------------------ the debug layer
 
-    /// Passes the debug layer's stored messages to `message_sink` at their severity and clears them.
+    /// Passes the debug layer's stored messages to `message_sink` at their severity and clears them, DXGI's debug layer's too.
     pub fn drainMessages(self: *Device) void {
+        self.adapter.instance.drainDxgi(self.gpa, sinkSeverity);
         const q = self.info_queue orelse return;
         const count = d3d.invoke(q, "GetNumStoredMessages", .{});
         var i: u64 = 0;

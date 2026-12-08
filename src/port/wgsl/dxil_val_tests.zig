@@ -185,11 +185,17 @@ test "DXC's validator accepts the resource shapes and shader flags the cases do 
     try ready();
     for ([_][]const u8{
         // A typed UAV load of four channels, beside a raw buffer.
-        \\@group(0) @binding(0) var r: texture_storage_2d<rgba8unorm, read>;
+        \\@group(0) @binding(0) var r: texture_storage_2d<rgba8unorm, read_write>;
         \\@group(0) @binding(1) var<storage, read_write> o: vec4f;
-        \\@compute @workgroup_size(1) fn main() { o = textureLoad(r, vec2i(0)); }
+        \\@compute @workgroup_size(1) fn main() { o = textureLoad(r, vec2i(0)); textureStore(r, vec2i(1), o); }
         ,
-        // A UAV in a vertex shader.
+        // A read-only storage texture of four channels, an SRV, and the same texture sampled.
+        \\@group(0) @binding(0) var r: texture_storage_2d<rgba8unorm, read>;
+        \\@group(0) @binding(1) var s: texture_2d<f32>;
+        \\@group(0) @binding(2) var<storage, read_write> o: vec4f;
+        \\@compute @workgroup_size(1) fn main() { o = textureLoad(r, vec2i(0)) + textureLoad(s, vec2i(0), 0) + vec4f(vec2f(textureDimensions(r)), 0.0, 0.0); }
+        ,
+        // A read-only storage texture (an SRV) in a vertex shader.
         \\@group(0) @binding(0) var r: texture_storage_2d<r32float, read>;
         \\@vertex fn vs() -> @builtin(position) vec4f { return textureLoad(r, vec2i(0)); }
         ,

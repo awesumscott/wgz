@@ -472,12 +472,44 @@ test "an attachment view holds a render-target or depth-stencil view, any other 
     try t.expectEqual(Heap.none, half(whole).heap);
     try t.expectEqual(Heap.dsv, half(dv).heap);
     const dev = &rig.result.devicePtr().hal.d3d12;
-    const rtv_free = dev.rtvs.slots.freeCount();
+    const rtv_free = dev.rtvs.freeCount();
     port.wgpuTextureViewRelease(cv);
-    try t.expectEqual(rtv_free + 1, dev.rtvs.slots.freeCount());
+    try t.expectEqual(rtv_free + 1, dev.rtvs.freeCount());
     for ([_]c.WGPUTextureView{ whole, dv }) |v| port.wgpuTextureViewRelease(v);
     port.wgpuTextureRelease(color);
     port.wgpuTextureRelease(depth);
+    rig.deinit();
+    try fake.expectNothingLive();
+}
+
+test "attachment views past a CPU heap's room take a heap more, and each still clears; the heaps go with the device" {
+    var rig: Rig = undefined;
+    try rig.init(.{});
+    const n = @import("texture.zig").rtv_capacity + 8;
+    // Arrays of the default limit's 256 layers, a view of each layer.
+    const per = 256;
+    const arrays = (n + per - 1) / per;
+    var textures: [2][arrays]c.WGPUTexture = undefined;
+    for (&textures, [_]c.WGPUTextureFormat{ rgba8, c.WGPUTextureFormat_Depth32Float }) |*list, f| {
+        for (list) |*tex| tex.* = texture(&rig, .{ .width = 4, .height = 4, .depth = per, .format = f, .usage = attachment });
+    }
+    var views: [2][n]c.WGPUTextureView = undefined;
+    for (&views, textures) |*list, texs| for (list, 0..) |*v, i| {
+        v.* = port.wgpuTextureCreateView(texs[i / per], &.{ .dimension = c.WGPUTextureViewDimension_2D, .baseArrayLayer = @intCast(i % per), .arrayLayerCount = 1, .mipLevelCount = 1 });
+    };
+    try t.expectEqual(@as(usize, 0), rig.result.errors);
+    // The last views, in the heaps past the first, are good attachments.
+    clearPass(&rig, views[0][n - 1], c.WGPUStoreOp_Store);
+    const enc = port.wgpuDeviceCreateCommandEncoder(rig.dev, null);
+    const d: c.WGPURenderPassDepthStencilAttachment = .{ .view = views[1][n - 1], .depthLoadOp = c.WGPULoadOp_Clear, .depthStoreOp = c.WGPUStoreOp_Store, .depthClearValue = 1 };
+    const none = [0]c.WGPURenderPassColorAttachment{};
+    const pass = port.wgpuCommandEncoderBeginRenderPass(enc, &.{ .colorAttachments = &none, .depthStencilAttachment = &d });
+    port.wgpuRenderPassEncoderEnd(pass);
+    port.wgpuRenderPassEncoderRelease(pass);
+    submit(&rig, enc);
+    try t.expectEqual(@as(usize, 0), rig.result.errors);
+    for (views) |list| for (list) |v| port.wgpuTextureViewRelease(v);
+    for (textures) |list| for (list) |tex| port.wgpuTextureRelease(tex);
     rig.deinit();
     try fake.expectNothingLive();
 }

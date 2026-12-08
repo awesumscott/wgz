@@ -156,7 +156,7 @@ test "hidden parent + child: window metrics and surface configure/acquire/presen
     defer instance.deinit();
     const surf = try child.createSurface(instance);
     defer surf.deinit();
-    const adapter = try instance.requestAdapter(Headless.adapterOptions());
+    const adapter = try Headless.requestAdapter(instance);
     defer adapter.deinit();
     const device = try adapter.requestDevice(instance, .{});
     defer device.deinit();
@@ -248,7 +248,7 @@ test "present: a capture of the window (PrintWindow) right after present holds t
     defer instance.deinit();
     const surf = try child.createSurface(instance);
     defer surf.deinit();
-    const adapter = try instance.requestAdapter(Headless.adapterOptions());
+    const adapter = try Headless.requestAdapter(instance);
     defer adapter.deinit();
     const device = try adapter.requestDevice(instance, .{});
     defer device.deinit();

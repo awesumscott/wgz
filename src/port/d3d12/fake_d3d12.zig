@@ -98,16 +98,20 @@ pub const Config = struct {
     enum_result: HRESULT = d3d.S_OK,
     /// Whether the debug layer is installed (`D3D12GetDebugInterface`).
     debug_layer: bool = false,
+    /// Whether DXGI's debug layer is installed: a debug factory (`DXGI_CREATE_FACTORY_DEBUG`) and `DXGIGetDebugInterface1`.
+    dxgi_debug_layer: bool = false,
     /// The newest shader model the runtime knows: asked about a newer one, `CheckFeatureSupport` answers `E_INVALIDARG`.
     runtime_shader_model: dc.D3D_SHADER_MODEL = dc.D3D_SHADER_MODEL_6_7,
     /// `D3D12CreateDevice` fails with `E_OUTOFMEMORY` from this call on (counted from the reset), enumeration's included.
     fail_device_from: ?u32 = null,
     /// What `CreateCommandQueue` answers.
     create_queue_result: HRESULT = d3d.S_OK,
-    /// A device method of `CreateFence`, `CreateCommandAllocator` and `CreateCommandList` that answers `E_OUTOFMEMORY` once
-    /// `fail_after` calls of it have worked.
+    /// A method that fails once `fail_after` calls of it have worked: answering `E_OUTOFMEMORY` (`swapchain_failure` for the
+    /// swapchain creations), or null for `GetFrameLatencyWaitableObject`. Each method that can is named where it checks (`fails`).
     fail_method: ?[]const u8 = null,
     fail_after: u32 = 0,
+    /// What `CreateSwapChainForHwnd` and `CreateSwapChainForComposition` answer when they are `fail_method`.
+    swapchain_failure: HRESULT = d3d.E_OUTOFMEMORY,
     /// Whether a queue's signals complete at once. Off, a fence moves when a wait with no timeout reaches it or the test moves it.
     auto_complete: bool = true,
     /// Whether `createEvent` fails.
@@ -136,6 +140,9 @@ pub const Seen = struct {
     live_allocators: i32 = 0,
     live_lists: i32 = 0,
     live_info_queues: i32 = 0,
+    live_dxgi_info_queues: i32 = 0,
+    /// The flags of the last `CreateDXGIFactory2`.
+    factory_flags: dc.UINT = 0,
     live_events: i32 = 0,
     debug_enabled: bool = false,
     /// `D3D12CreateDevice` calls, failed ones included, and the feature level the last asked for.
@@ -260,11 +267,9 @@ fn of(comptime T: type, this: anytype) *T {
 
 /// A free slot of `slots`, marked used; a test that runs out has made far more than any test needs.
 fn take(slots: anytype) usize {
-    for (slots, 0..) |*s, i| if (!s.used) {
-        s.* = .{ .used = true };
-        return i;
-    };
-    @panic("fake_d3d12: out of slots");
+    const i = freeSlot(slots);
+    slots[i] = .{ .used = true };
+    return i;
 }
 
 /// The answer of an interface's `Release`: the object is gone (every reference the backend holds is the only one), or a
@@ -421,8 +426,19 @@ const DebugObj = struct {
 };
 var debugs: [2]DebugObj = @splat(.{});
 
+/// DXGI's info queue (`DXGIGetDebugInterface1`), which holds DXGI's messages (`addDxgiMessage`) under its producer id.
+const DxgiInfoQueue = struct {
+    com: dc.IDXGIInfoQueue = .{ .lpVtbl = @constCast(&dxgi_info_vtbl) },
+    used: bool = false,
+    messages: [8]Message = undefined,
+    count: usize = 0,
+};
+var dxgi_info_queues: [2]DxgiInfoQueue = @splat(.{});
+
 fn createFactory(flags: dc.UINT, riid: [*c]const dc.IID, out: [*c]?*anyopaque) callconv(.c) HRESULT {
-    _ = gpu.bad(flags != 0, @src());
+    _ = gpu.bad(flags & ~@as(dc.UINT, dc.DXGI_CREATE_FACTORY_DEBUG) != 0, @src());
+    seen.factory_flags = flags;
+    if (flags & dc.DXGI_CREATE_FACTORY_DEBUG != 0 and !config.dxgi_debug_layer) return d3d.DXGI_ERROR_SDK_COMPONENT_MISSING;
     if (config.factory_result != d3d.S_OK) return config.factory_result;
     _ = gpu.bad(!d3d.sameGuid(riid, &d3d.iid.IDXGIFactory6), @src());
     const i = take(&factories);
@@ -465,6 +481,51 @@ fn enableDebugLayer(_: [*c]dc.ID3D12Debug) callconv(.c) void {
 }
 
 const debug_vtbl: dc.ID3D12DebugVtbl = .{ .Release = debugRelease, .EnableDebugLayer = enableDebugLayer };
+
+fn getDxgiDebugInterface(flags: dc.UINT, riid: [*c]const dc.IID, out: [*c]?*anyopaque) callconv(.c) HRESULT {
+    _ = gpu.bad(flags != 0 or !d3d.sameGuid(riid, &d3d.iid.IDXGIInfoQueue), @src());
+    if (!config.dxgi_debug_layer) return d3d.E_NOINTERFACE;
+    seen.live_dxgi_info_queues += 1;
+    out.* = &dxgi_info_queues[take(&dxgi_info_queues)].com;
+    return d3d.S_OK;
+}
+
+fn dxgiInfoRelease(this: [*c]dc.IDXGIInfoQueue) callconv(.c) c_ulong {
+    return drop(of(DxgiInfoQueue, this), &seen.live_dxgi_info_queues);
+}
+
+/// Only DXGI's own producer has messages; the port asks for no other.
+fn dxgiProducer(producer: dc.DXGI_DEBUG_ID) bool {
+    return !gpu.bad(!d3d.sameGuid(&producer, &d3d.dxgi_debug_dxgi), @src());
+}
+
+fn dxgiStoredMessages(this: [*c]dc.IDXGIInfoQueue, producer: dc.DXGI_DEBUG_ID) callconv(.c) u64 {
+    if (!dxgiProducer(producer)) return 0;
+    return of(DxgiInfoQueue, this).count;
+}
+
+fn dxgiGetMessage(this: [*c]dc.IDXGIInfoQueue, producer: dc.DXGI_DEBUG_ID, index: u64, msg: [*c]dc.DXGI_INFO_QUEUE_MESSAGE, length: [*c]dc.SIZE_T) callconv(.c) HRESULT {
+    const q = of(DxgiInfoQueue, this);
+    if (!dxgiProducer(producer) or gpu.bad(index >= q.count, @src())) return d3d.E_INVALIDARG;
+    const m = q.messages[@intCast(index)];
+    const need = @sizeOf(dc.DXGI_INFO_QUEUE_MESSAGE) + m.text.len + 1;
+    if (msg == null) {
+        length.* = need;
+        return d3d.S_OK;
+    }
+    if (gpu.bad(length.* < need, @src())) return d3d.E_INVALIDARG;
+    const text: [*]u8 = @as([*]u8, @ptrCast(msg)) + @sizeOf(dc.DXGI_INFO_QUEUE_MESSAGE);
+    @memcpy(text[0..m.text.len], m.text);
+    text[m.text.len] = 0;
+    msg.* = .{ .Producer = producer, .Severity = @intCast(m.severity), .pDescription = text, .DescriptionByteLength = m.text.len + 1 };
+    return d3d.S_OK;
+}
+
+fn dxgiClearMessages(this: [*c]dc.IDXGIInfoQueue, producer: dc.DXGI_DEBUG_ID) callconv(.c) void {
+    if (dxgiProducer(producer)) of(DxgiInfoQueue, this).count = 0;
+}
+
+const dxgi_info_vtbl: dc.IDXGIInfoQueueVtbl = .{ .Release = dxgiInfoRelease, .GetNumStoredMessages = dxgiStoredMessages, .GetMessageA = dxgiGetMessage, .ClearStoredMessages = dxgiClearMessages };
 
 fn deviceOf(this: [*c]dc.ID3D12Device) *DeviceObj {
     return of(DeviceObj, this);
@@ -875,6 +936,7 @@ fn completedValue(this: [*c]dc.ID3D12Fence) callconv(.c) u64 {
 
 fn setEventOnCompletion(this: [*c]dc.ID3D12Fence, value: u64, handle: dc.HANDLE) callconv(.c) HRESULT {
     const e = eventOf(handle) orelse return d3d.E_INVALIDARG;
+    if (fails("SetEventOnCompletion")) return d3d.E_OUTOFMEMORY;
     e.fence = fenceIndex(this);
     e.value = value;
     return d3d.S_OK;
@@ -1129,10 +1191,11 @@ fn indexOf(r: *const ResourceObj, mip: u32, layer: u32, plane: u32) u32 {
     return mip + layer * r.mips + plane * r.mips * r.layers;
 }
 
-/// A slot of `slots` (one of `fake/gpu.zig`'s arrays) nothing uses.
+/// A slot of `slots` nothing uses (any of the fake's arrays); a test that runs out has made far more than any test needs.
 fn freeSlot(slots: anytype) usize {
-    for (slots, 0..) |s, i| if (!s.used) return i;
-    @panic("fake_d3d12: out of slots");
+    return for (slots, 0..) |s, i| {
+        if (!s.used) break i;
+    } else @panic("fake_d3d12: out of slots");
 }
 
 /// Drops one reference to resource `i`; the last frees it, which is a violation while a submission that uses it runs.
@@ -1156,17 +1219,11 @@ fn unref(i: usize) c_ulong {
     return 0;
 }
 
-fn resourceAddRef(this: [*c]dc.ID3D12Resource) callconv(.c) c_ulong {
-    const r = &resources[resourceIndex(this)];
-    r.refs += 1;
-    return r.refs;
-}
-
 fn resourceRelease(this: [*c]dc.ID3D12Resource) callconv(.c) c_ulong {
     return unref(resourceIndex(this));
 }
 
-const resource_vtbl: dc.ID3D12ResourceVtbl = .{ .AddRef = resourceAddRef, .Release = resourceRelease, .Map = mapResource, .Unmap = unmapResource, .GetGPUVirtualAddress = addressOf };
+const resource_vtbl: dc.ID3D12ResourceVtbl = .{ .Release = resourceRelease, .Map = mapResource, .Unmap = unmapResource, .GetGPUVirtualAddress = addressOf };
 
 /// The bytes of texture resource `i`, as the GPU would see them.
 pub fn textureBytes(i: usize) []u8 {
@@ -1209,7 +1266,7 @@ const DescriptorHeapObj = struct {
     descs: []Descriptor = &.{},
     shader: []ShaderDescriptor = &.{},
 };
-var descriptor_heaps: [8]DescriptorHeapObj = @splat(.{});
+var descriptor_heaps: [16]DescriptorHeapObj = @splat(.{});
 
 fn createDescriptorHeap(_: [*c]dc.ID3D12Device, desc: [*c]const dc.D3D12_DESCRIPTOR_HEAP_DESC, riid: [*c]const dc.IID, out: [*c]?*anyopaque) callconv(.c) HRESULT {
     _ = gpu.bad(!d3d.sameGuid(riid, &d3d.iid.ID3D12DescriptorHeap) or desc.*.NumDescriptors == 0, @src());
@@ -1808,7 +1865,8 @@ fn vertexBytes(f: dc.DXGI_FORMAT) ?u32 {
     };
 }
 
-/// The locations a vertex shader's input signature (`ISG1`) reads as `LOC`, as a mask, or null for a part that does not parse.
+/// The locations a vertex shader's input signature (`ISG1`) reads as `LOC`, as a mask, or null for a part that does not parse or
+/// puts an element, a system value included, past the 32 input registers (`D3D12_VS_INPUT_REGISTER_COUNT`).
 fn vertexInputs(isg1: []const u8) ?u32 {
     if (isg1.len < 8) return null;
     const count = std.mem.readInt(u32, isg1[0..4], .little);
@@ -1820,6 +1878,8 @@ fn vertexInputs(isg1: []const u8) ?u32 {
         const name_at = std.mem.readInt(u32, e[4..8], .little);
         if (name_at >= isg1.len) return null;
         const name = std.mem.sliceTo(isg1[name_at..], 0);
+        const register = std.mem.readInt(u32, e[20..24], .little);
+        if (register != std.math.maxInt(u32) and register >= dc.D3D12_VS_INPUT_REGISTER_COUNT) return null;
         // System values (SV_VertexID, SV_InstanceID) come from no buffer.
         if (std.mem.readInt(u32, e[12..16], .little) != 0) continue;
         if (!std.mem.eql(u8, name, "LOC")) return null;
@@ -1965,8 +2025,8 @@ fn computeState(kind: ShaderDescriptor.Kind) u32 {
 
 /// Executes a dispatch: every descriptor of its view tables (each as set, `runTable`) names a resource in the state its kind needs,
 /// every subresource of a texture view's; no buffer it names was written through a UAV by an earlier dispatch with no barrier
-/// between. A buffer it has as a UAV is then written. (A texture's UAV may be read-only, which the fake cannot tell, so only
-/// buffers are held to the last rule.)
+/// between. A buffer it has as a UAV is then written. (Only buffers are held to the last rule; a texture's UAV, always a writable
+/// storage binding since read-only ones became SRVs, is not tracked per subresource here.)
 fn runDispatch(dis: Dispatch) void {
     pipelines[dis.pso].touched = true;
     var descriptors: u32 = 0;
@@ -2620,7 +2680,7 @@ fn createSwapChainForHwnd(_: [*c]dc.IDXGIFactory6, device: [*c]dc.IUnknown, h: d
     // A D3D12 swapchain is made on the queue that presents.
     const q = of(QueueObj, @as([*c]dc.ID3D12CommandQueue, @ptrCast(device)));
     if (gpu.bad(!q.used or full != null or output != null or badSwapchainDesc(desc), @src())) return d3d.E_INVALIDARG;
-    if (fails("CreateSwapChainForHwnd")) return d3d.E_OUTOFMEMORY;
+    if (fails("CreateSwapChainForHwnd")) return config.swapchain_failure;
     const w = windowOf(h);
     if (!w.alive) return d3d.E_INVALIDARG;
     for (swapchains) |sc| if (sc.used and sc.window == @as(?*Window, w)) return d3d.E_ACCESSDENIED; // one swapchain per window
@@ -2645,7 +2705,7 @@ fn createSwapChainForComposition(_: [*c]dc.IDXGIFactory6, device: [*c]dc.IUnknow
     const composition = desc.*.SwapEffect == dc.DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL and desc.*.Scaling == dc.DXGI_SCALING_STRETCH and
         desc.*.Width != 0 and desc.*.Height != 0;
     if (gpu.bad(!q.used or output != null or badSwapchainDesc(desc) or !composition, @src())) return d3d.E_INVALIDARG;
-    if (fails("CreateSwapChainForComposition")) return d3d.E_OUTOFMEMORY;
+    if (fails("CreateSwapChainForComposition")) return config.swapchain_failure;
     const i = take(&swapchains);
     const sc = &swapchains[i];
     sc.refs = 1;
@@ -2742,6 +2802,7 @@ fn setMaximumFrameLatency(this: [*c]dc.IDXGISwapChain3, latency: dc.UINT) callco
 fn latencyWaitable(this: [*c]dc.IDXGISwapChain3) callconv(.c) dc.HANDLE {
     const i = swapchainIndex(this);
     if (gpu.bad(swapchains[i].desc.Flags & dc.DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT == 0, @src())) return null;
+    if (fails("GetFrameLatencyWaitableObject")) return null;
     const e = take(&event_objs);
     event_objs[e].swapchain = i;
     seen.live_events += 1;
@@ -3580,6 +3641,7 @@ const entry: d3d.Entry = .{
     .createFactory = createFactory,
     .createDevice = createDevice,
     .getDebugInterface = getDebugInterface,
+    .getDxgiDebugInterface = getDxgiDebugInterface,
     .createEvent = createEvent,
     .waitEvent = waitEvent,
     .closeEvent = closeEvent,
@@ -3619,6 +3681,7 @@ pub fn reset(c: Config) void {
     devices = @splat(.{});
     info_queues = @splat(.{});
     debugs = @splat(.{});
+    dxgi_info_queues = @splat(.{});
     queues = @splat(.{});
     fences = @splat(.{});
     allocators = @splat(.{});
@@ -3660,6 +3723,14 @@ pub fn addMessage(severity: dc.D3D12_MESSAGE_SEVERITY, text: []const u8) void {
     addMessageId(severity, 0, text);
 }
 
+/// Stores a message of DXGI's debug layer (its severities number as D3D12's) in every live DXGI info queue.
+pub fn addDxgiMessage(severity: dc.D3D12_MESSAGE_SEVERITY, text: []const u8) void {
+    for (&dxgi_info_queues) |*q| if (q.used) {
+        q.messages[q.count] = .{ .severity = severity, .text = text };
+        q.count += 1;
+    };
+}
+
 /// Stores a debug-layer message of id `id` in every live info queue whose storage filter lets it in.
 pub fn addMessageId(severity: dc.D3D12_MESSAGE_SEVERITY, id: dc.D3D12_MESSAGE_ID, text: []const u8) void {
     for (&info_queues) |*q| if (q.used) {
@@ -3672,7 +3743,7 @@ pub fn addMessageId(severity: dc.D3D12_MESSAGE_SEVERITY, id: dc.D3D12_MESSAGE_ID
 /// Whether nothing the fake made is alive and nothing broke a rule.
 pub fn expectNothingLive() !void {
     const t = std.testing;
-    inline for (.{ "live_factories", "live_adapters", "live_devices", "live_queues", "live_fences", "live_allocators", "live_lists", "live_info_queues", "live_events", "live_swapchains", "live_resources", "live_descriptor_heaps", "live_heaps", "live_blobs", "live_root_signatures", "live_pipelines", "live_query_heaps", "live_command_signatures" }) |f| {
+    inline for (.{ "live_factories", "live_adapters", "live_devices", "live_queues", "live_fences", "live_allocators", "live_lists", "live_info_queues", "live_dxgi_info_queues", "live_events", "live_swapchains", "live_resources", "live_descriptor_heaps", "live_heaps", "live_blobs", "live_root_signatures", "live_pipelines", "live_query_heaps", "live_command_signatures" }) |f| {
         t.expectEqual(@as(i32, 0), @field(seen, f)) catch |e| {
             std.debug.print("fake_d3d12: {s} = {d}\n", .{ f, @field(seen, f) });
             return e;

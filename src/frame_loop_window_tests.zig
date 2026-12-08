@@ -115,7 +115,7 @@ pub fn renders(comptime W: type, comptime mode: Mode) !void {
     defer instance.deinit();
     const surf = try win.createSurface(instance);
     defer surf.deinit();
-    const adapter = try instance.requestAdapter(Headless.adapterOptions());
+    const adapter = try Headless.requestAdapter(instance);
     defer adapter.deinit();
     const device = try adapter.requestDevice(instance, .{ .on_error = frame_loop.FrameLoop.gpuErrorCallback, .on_error_ctx = &loop });
     defer device.deinit();
@@ -238,7 +238,7 @@ pub fn idles(comptime W: type, comptime mode: Mode) !void {
     defer instance.deinit();
     const surf = try win.createSurface(instance);
     defer surf.deinit();
-    const adapter = try instance.requestAdapter(Headless.adapterOptions());
+    const adapter = try Headless.requestAdapter(instance);
     defer adapter.deinit();
     const device = try adapter.requestDevice(instance, .{ .on_error = frame_loop.FrameLoop.gpuErrorCallback, .on_error_ctx = &loop });
     defer device.deinit();
@@ -341,7 +341,7 @@ pub fn retriesOwed(comptime W: type, comptime mode: Mode) !void {
     defer instance.deinit();
     const surf = try win.createSurface(instance);
     defer surf.deinit();
-    const adapter = try instance.requestAdapter(Headless.adapterOptions());
+    const adapter = try Headless.requestAdapter(instance);
     defer adapter.deinit();
     const device = try adapter.requestDevice(instance, .{ .on_error = frame_loop.FrameLoop.gpuErrorCallback, .on_error_ctx = &loop });
     defer device.deinit();
@@ -415,7 +415,7 @@ pub fn driverFaults(comptime W: type, comptime mode: Mode) !void {
     defer instance.deinit();
     const surf = try win.createSurface(instance);
     defer surf.deinit();
-    const adapter = try instance.requestAdapter(Headless.adapterOptions());
+    const adapter = try Headless.requestAdapter(instance);
     defer adapter.deinit();
     const device = try adapter.requestDevice(instance, .{ .on_error = frame_loop.FrameLoop.gpuErrorCallback, .on_error_ctx = &loop });
     defer device.deinit();
@@ -490,7 +490,7 @@ pub fn invalidates(comptime W: type, comptime mode: Mode) !void {
     defer instance.deinit();
     const surf = try win.createSurface(instance);
     defer surf.deinit();
-    const adapter = try instance.requestAdapter(Headless.adapterOptions());
+    const adapter = try Headless.requestAdapter(instance);
     defer adapter.deinit();
     const device = try adapter.requestDevice(instance, .{ .on_error = frame_loop.FrameLoop.gpuErrorCallback, .on_error_ctx = &loop });
     defer device.deinit();
@@ -600,7 +600,7 @@ pub fn commandsAndErrors(comptime W: type, comptime mode: Mode) !void {
     defer instance.deinit();
     const surf = try win.createSurface(instance);
     defer surf.deinit();
-    const adapter = try instance.requestAdapter(Headless.adapterOptions());
+    const adapter = try Headless.requestAdapter(instance);
     defer adapter.deinit();
     const device = try adapter.requestDevice(instance, .{ .on_error = frame_loop.FrameLoop.gpuErrorCallback, .on_error_ctx = &loop });
     defer device.deinit();
@@ -665,7 +665,7 @@ pub fn unconfigurable(comptime W: type, comptime mode: Mode) !void {
     defer instance.deinit();
     const surf = try win.createSurface(instance);
     defer surf.deinit();
-    const adapter = try instance.requestAdapter(Headless.adapterOptions());
+    const adapter = try Headless.requestAdapter(instance);
     defer adapter.deinit();
     const device = try adapter.requestDevice(instance, .{ .on_error = frame_loop.FrameLoop.gpuErrorCallback, .on_error_ctx = &loop });
     defer device.deinit();
@@ -771,7 +771,7 @@ pub fn callerThread(comptime W: type) !void {
     defer instance.deinit();
     const surf = try win.createSurface(instance);
     defer surf.deinit();
-    const adapter = try instance.requestAdapter(Headless.adapterOptions());
+    const adapter = try Headless.requestAdapter(instance);
     defer adapter.deinit();
     const device = try adapter.requestDevice(instance, .{ .on_error = frame_loop.FrameLoop.gpuErrorCallback, .on_error_ctx = &loop });
     defer device.deinit();
@@ -835,7 +835,7 @@ fn Env(comptime W: type) type {
             errdefer self.instance.deinit();
             self.surf = try self.win.createSurface(self.instance);
             errdefer self.surf.deinit();
-            self.adapter = try self.instance.requestAdapter(Headless.adapterOptions());
+            self.adapter = try Headless.requestAdapter(self.instance);
             errdefer self.adapter.deinit();
             self.device = try self.adapter.requestDevice(self.instance, .{ .on_error = frame_loop.FrameLoop.gpuErrorCallback, .on_error_ctx = &self.loop });
             errdefer self.device.deinit();

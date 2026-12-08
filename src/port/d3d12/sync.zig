@@ -60,14 +60,16 @@ pub fn bufferState(u: state.Usage) States {
     };
 }
 
-/// The state a texture use wants. Every storage texture is a UAV, a read-only one included.
+/// The state a texture use wants. A writable storage texture is a UAV; a read-only one is an SRV, in the sampled ones' states.
 pub fn textureState(u: state.TextureUsage) States {
     return switch (u) {
         .copy_src => copy_source,
         .copy_dst => copy_dest,
         .sampled_vertex, .sampled_compute => non_pixel_shader,
         .sampled_fragment => pixel_shader,
-        .storage_read_vertex, .storage_read_fragment, .storage_read_compute, .storage_write_fragment, .storage_write_compute => unordered_access,
+        .storage_read_vertex, .storage_read_compute => non_pixel_shader,
+        .storage_read_fragment => pixel_shader,
+        .storage_write_fragment, .storage_write_compute => unordered_access,
         .color_attachment => render_target,
         .depth_stencil_write => depth_write,
         .depth_stencil_read => depth_read,
@@ -122,20 +124,28 @@ pub const Shape = struct {
         return mip + layer * self.mips + plane * self.mips * self.layers;
     }
 
-    /// Whether subresource `sub` is in `r` (every plane of its mips and layers).
+    /// Whether subresource `sub` is in `r`: of its mips and layers, and of its aspect's plane (depth plane 0, stencil the last;
+    /// every plane for `all`).
     pub fn contains(self: Shape, r: state.Range, sub: u32) bool {
         const mip = sub % self.mips;
         const layer = (sub / self.mips) % self.layers;
-        return mip >= r.mip and mip < r.mip + r.mips and layer >= r.layer and layer < r.layer + r.layers;
+        const plane = sub / (self.mips * self.layers);
+        const in_plane = switch (r.aspect) {
+            .all => true,
+            .depth => plane == 0,
+            .stencil => plane == self.planes - 1,
+        };
+        return in_plane and mip >= r.mip and mip < r.mip + r.mips and layer >= r.layer and layer < r.layer + r.layers;
     }
 };
 
 /// Every subresource, for a barrier on a whole texture.
 pub const all_subresources: u32 = dc.D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
 
-/// The union of the states of the reads among `parts`.
+/// The union of the states of the reads among `parts`, with `DEPTH_READ` when the write is a depth-stencil attachment's: then
+/// the read is of the aspect the pass holds read-only (or of other subresources, where `DEPTH_READ` is one more read state).
 fn readState(parts: state.TextureUsages) States {
-    var out: States = 0;
+    var out: States = if (parts.contains(.depth_stencil_write)) depth_read else 0;
     var it = parts.iterator();
     while (it.next()) |u| if (!u.writes()) {
         out |= textureState(u);
@@ -189,9 +199,7 @@ test "each usage has one state, and only the writes are write states" {
     for (std.enums.values(state.Usage)) |u| try t.expectEqual(u.writes(), isWrite(bufferState(u)));
     for (std.enums.values(state.TextureUsage)) |u| {
         const st = textureState(u);
-        // A read-only storage texture is a UAV too, which is a write state.
-        const storage_read = u == .storage_read_vertex or u == .storage_read_fragment or u == .storage_read_compute;
-        try t.expectEqual(u.writes() or storage_read, isWrite(st));
+        try t.expectEqual(u.writes(), isWrite(st));
     }
     try t.expectEqual(present, textureState(.present));
     try t.expectEqual(common, present);
@@ -225,9 +233,12 @@ test "a texture changes state with a transition, stays in a read state with noth
     try t.expect(textureBarrier(changeOf(read, &.{.sampled_fragment})) == null);
     const uav: state.TextureState = .{ .used = true, .native = unordered_access, .write = .storage_write_compute };
     try t.expect(textureBarrier(changeOf(uav, &.{.storage_write_compute})).? == .uav);
-    try t.expect(textureBarrier(changeOf(uav, &.{.storage_read_compute})).? == .uav);
-    const read_uav: state.TextureState = .{ .used = true, .native = unordered_access, .reads = .initOne(.storage_read_compute) };
-    try t.expect(textureBarrier(changeOf(read_uav, &.{.storage_read_fragment})) == null);
+    // A read-only storage read after a storage write moves the texture to a shader-resource state, as a sampled read does.
+    const after_write = textureBarrier(changeOf(uav, &.{.storage_read_compute})).?;
+    try t.expectEqual(unordered_access, after_write.transition.before);
+    try t.expectEqual(non_pixel_shader, after_write.transition.after);
+    // A read-only storage read and a sampled read share the state.
+    try t.expectEqual(non_pixel_shader, scopeState(.initMany(&.{ .storage_read_compute, .sampled_compute })));
 }
 
 test "a buffer write moves it to the write's state, and a write in UAV again waits with a UAV barrier" {
@@ -321,4 +332,22 @@ test "a copy within one texture puts its source's subresources in COPY_SOURCE an
     textureBarriers(ts.useScope(.initOne(.copy_src), copy_source), shape, &out);
     try t.expectEqual(@as(usize, 3), out.n);
     for (out.barriers[0..out.n]) |b| try t.expectEqual(copy_dest, b.transition.before);
+}
+
+test "a pass writing one plane of a depth-stencil subresource while sampling the other keeps each plane in its own state" {
+    const shape: Shape = .{ .planes = 2 };
+    const scope = state.TextureUsages.initMany(&.{ .depth_stencil_write, .sampled_fragment });
+    for ([_]@import("../format.zig").Aspect{ .depth, .stencil }) |sampled| {
+        var ts: state.TextureState = .{};
+        var out: Collected = .{};
+        textureBarriers(ts.useScopeOn(scope, scopeState(scope), .{ .mip = 0, .layer = 0, .layers = 1, .aspect = sampled }), shape, &out);
+        try t.expectEqual(@as(usize, 2), out.n);
+        for (out.subs[0..out.n], out.barriers[0..out.n]) |sub, b| {
+            const read = sub == if (sampled == .depth) @as(u32, 0) else 1;
+            try t.expectEqual(if (read) depth_read | pixel_shader else depth_write, b.transition.after);
+        }
+    }
+    // A range of every aspect still holds both planes.
+    try t.expect(shape.contains(.{ .mip = 0, .layer = 0, .layers = 1 }, 1));
+    try t.expect(!shape.contains(.{ .mip = 0, .layer = 0, .layers = 1, .aspect = .depth }, 1));
 }

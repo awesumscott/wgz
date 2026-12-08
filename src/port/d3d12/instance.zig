@@ -8,6 +8,7 @@ const d3d = @import("../d3d12.zig");
 const hal = @import("../hal.zig");
 const d3d_adapter = @import("adapter.zig");
 const d3d_surface = @import("surface.zig");
+const object = @import("../object.zig");
 
 const Allocator = std.mem.Allocator;
 const dc = d3d.c;
@@ -30,8 +31,8 @@ fn unavailable(comptime fmt: []const u8, args: anytype) Started {
     return .{ .unavailable = .print(fmt, args) };
 }
 
-/// Loads what `source` names and creates the factory, with the debug layer if `want_debug` and it is installed. A failure leaves
-/// nothing behind.
+/// Loads what `source` names and creates the factory, with the debug layer if `want_debug` (D3D12 is unavailable when it is
+/// not installed). A failure leaves nothing behind.
 fn bringUpFrom(gpa: Allocator, source: Source, want_debug: bool) Started {
     const entry = switch (source) {
         .system => d3d.acquireSystem() catch |e| return unavailable("{s}", .{d3d.loadFailure(e)}),
@@ -44,18 +45,38 @@ fn bringUpFrom(gpa: Allocator, source: Source, want_debug: bool) Started {
 }
 
 fn start(gpa: Allocator, entry: *const d3d.Entry, holds_system: bool, want_debug: bool) Started {
-    // The debug layer must be on before the first device is made, the ones enumeration makes included.
+    // The debug layer must be on before the first device is made, the ones enumeration makes included. Asked for and missing,
+    // D3D12 is unavailable rather than quietly unvalidated: a run that asks for it (the test legs) relies on its silence.
     const debug = want_debug and enableDebugLayer(entry);
+    if (want_debug and !debug) return unavailable("the D3D12 debug layer was asked for (WGZ_D3D12_DEBUG=1) and is not installed (the Graphics Tools optional feature)", .{});
     var raw: ?*anyopaque = null;
-    const r = entry.createFactory(0, &d3d.iid.IDXGIFactory6, &raw);
+    // With the debug layer, DXGI's own too where it is installed (it reports swapchain misuse D3D12's does not see).
+    var dxgi_debug = debug;
+    var r = entry.createFactory(if (debug) dc.DXGI_CREATE_FACTORY_DEBUG else 0, &d3d.iid.IDXGIFactory6, &raw);
+    if (debug and r == d3d.DXGI_ERROR_SDK_COMPONENT_MISSING) {
+        dxgi_debug = false;
+        r = entry.createFactory(0, &d3d.iid.IDXGIFactory6, &raw);
+    }
     if (r == d3d.E_NOINTERFACE) return unavailable("DXGI 1.6 (Windows 10 1803) is needed", .{});
     d3d.check(r) catch |e| return unavailable("CreateDXGIFactory2 failed: {t}", .{e});
     const factory: *dc.IDXGIFactory6 = @ptrCast(@alignCast(raw.?));
+    const dxgi_info = if (dxgi_debug) dxgiInfoQueue(entry) else null;
     // Tearing (an immediate present) needs DXGI 1.5 and a display stack that allows it; asked once.
     var tearing: dc.WINBOOL = 0;
     if (d3d.invoke(factory, "CheckFeatureSupport", .{ dc.DXGI_FEATURE_PRESENT_ALLOW_TEARING, @as(?*anyopaque, &tearing), @as(dc.UINT, @sizeOf(dc.WINBOOL)) }) < 0) tearing = 0;
-    return .{ .live = .{ .gpa = gpa, .entry = entry, .factory = factory, .holds_system = holds_system, .debug = debug, .tearing = tearing != 0 } };
+    return .{ .live = .{ .gpa = gpa, .entry = entry, .factory = factory, .holds_system = holds_system, .debug = debug, .dxgi_info = dxgi_info, .tearing = tearing != 0 } };
 }
+
+/// DXGI's info queue, or null when `DXGIGetDebugInterface1` gives none.
+fn dxgiInfoQueue(entry: *const d3d.Entry) ?*dc.IDXGIInfoQueue {
+    const get = entry.getDxgiDebugInterface orelse return null;
+    var raw: ?*anyopaque = null;
+    if (get(0, &d3d.iid.IDXGIInfoQueue, &raw) < 0) return null;
+    return @ptrCast(@alignCast(raw.?));
+}
+
+/// Guards DXGI's info queue, which is the process's, as devices drain it.
+var dxgi_drain: object.Mutex = .{};
 
 /// Turns the debug layer on; false when it is not installed (it ships with the Graphics Tools optional feature).
 fn enableDebugLayer(entry: *const d3d.Entry) bool {
@@ -77,14 +98,37 @@ pub const Instance = struct {
     holds_system: bool,
     /// Whether the debug layer is on, so devices route its messages to the log.
     debug: bool,
+    /// DXGI's info queue when its debug layer is on too, whose messages devices route to the log as well (`drainDxgi`).
+    dxgi_info: ?*dc.IDXGIInfoQueue = null,
     /// Whether a present may tear (`DXGI_FEATURE_PRESENT_ALLOW_TEARING`), which the immediate present mode needs.
     tearing: bool,
 
     /// `bringUpFrom`, as the instance type's.
     pub const bringUp = bringUpFrom;
 
+    /// Gives `sink` each message DXGI's debug layer stored (its own producer's, at D3D12's severities, which DXGI's number alike)
+    /// and clears them; nothing without DXGI's debug layer.
+    pub fn drainDxgi(self: *const Instance, gpa: Allocator, sink: *const fn (dc.D3D12_MESSAGE_SEVERITY, []const u8) void) void {
+        const q = self.dxgi_info orelse return;
+        dxgi_drain.lock();
+        defer dxgi_drain.unlock();
+        const producer = d3d.dxgi_debug_dxgi;
+        const count = d3d.invoke(q, "GetNumStoredMessages", .{producer});
+        var i: u64 = 0;
+        while (i < count) : (i += 1) {
+            var size: dc.SIZE_T = 0;
+            _ = d3d.invoke(q, "GetMessageA", .{ producer, i, null, &size });
+            const bytes = gpa.alignedAlloc(u8, .of(dc.DXGI_INFO_QUEUE_MESSAGE), @max(size, @sizeOf(dc.DXGI_INFO_QUEUE_MESSAGE))) catch continue;
+            defer gpa.free(bytes);
+            const msg: *dc.DXGI_INFO_QUEUE_MESSAGE = @ptrCast(bytes.ptr);
+            if (d3d.invoke(q, "GetMessageA", .{ producer, i, msg, &size }) >= 0) sink(@intCast(msg.Severity), std.mem.sliceTo(msg.pDescription[0..msg.DescriptionByteLength], 0));
+        }
+        d3d.invoke(q, "ClearStoredMessages", .{producer});
+    }
+
     /// Releases the factory and drops the libraries' reference.
     pub fn destroy(self: *Instance) void {
+        if (self.dxgi_info) |q| d3d.release(q);
         d3d.release(self.factory);
         if (comptime d3d.is_windows) if (self.holds_system) d3d.releaseSystem();
     }

@@ -1,5 +1,6 @@
 //! The shaders of `d3d12/compute_tests.zig` and `d3d12/render_tests.zig`, a shader set the build compiles as a consumer's (`shaderSetModule`) into the
 //! port's unit tests as `d3d12_test_shaders`, SPIR-V and DXIL. Each `pub` byte string is one shader.
+const std = @import("std");
 
 /// Every invocation writes the dispatch's size (`num_workgroups`, a root constant on D3D12) to words 0 to 2, and its flat global
 /// index plus one to word 4 plus that index. A workgroup is 2 by 1 by 1.
@@ -150,4 +151,77 @@ pub const flat_depth =
     \\  return vec4f(vec2f(f32((v << 1u) & 2u), f32(v & 2u)) * 2.0 - 1.0, params.z, 1.0);
     \\}
     \\@fragment fn fs() -> @location(0) vec4f { return params.color; }
+;
+
+/// A triangle over the whole target from `vertex_index` whose colour's red is the sum of `n` `f32` attributes (locations 0 to
+/// n - 1) and green `instance_index`: as many attributes as `maxVertexAttributes` allows, and both built-ins besides.
+fn attributes(comptime n: u32) []const u8 {
+    comptime {
+        var fields: []const u8 = "";
+        var sum: []const u8 = "0.0";
+        for (0..n) |k| {
+            fields = fields ++ std.fmt.comptimePrint(", @location({d}) a{d}: f32", .{ k, k });
+            sum = sum ++ std.fmt.comptimePrint(" + in.a{d}", .{k});
+        }
+        return "struct In { @builtin(vertex_index) v: u32, @builtin(instance_index) i: u32" ++ fields ++ " }\n" ++
+            "struct Out { @builtin(position) pos: vec4f, @location(0) color: vec4f }\n" ++
+            "@vertex fn vs(in: In) -> Out {\n" ++
+            "  let p = vec2f(f32((in.v << 1u) & 2u), f32(in.v & 2u)) * 2.0 - 1.0;\n" ++
+            "  return Out(vec4f(p, 0.0, 1.0), vec4f(" ++ sum ++ ", f32(in.i), 0.0, 1.0));\n" ++
+            "}\n" ++
+            "@fragment fn fs(@location(0) color: vec4f) -> @location(0) vec4f { return color; }\n";
+    }
+}
+
+/// `attributes` at D3D12's `maxVertexAttributes`, 30: the 32 input registers less the two the built-ins take.
+pub const attributes_30 = attributes(30);
+/// `attributes` at D3D12's 32 input registers, which leaves the built-ins none.
+pub const attributes_32 = attributes(32);
+
+/// Reads one `r32uint` texture through a read-only storage binding and a sampled one at once: word `y * 4 + x` of `out` is the
+/// texel at (x, y) through the first plus twice it through the second. A workgroup is 4 by 4.
+pub const read_both =
+    \\@group(0) @binding(0) var ro: texture_storage_2d<r32uint, read>;
+    \\@group(0) @binding(1) var sm: texture_2d<u32>;
+    \\@group(0) @binding(2) var<storage, read_write> out: array<u32>;
+    \\@compute @workgroup_size(4, 4) fn main(@builtin(global_invocation_id) id: vec3u) {
+    \\  let p = vec2i(id.xy);
+    \\  out[id.y * 4u + id.x] = textureLoad(ro, p).r + textureLoad(sm, p, 0).r * 2u;
+    \\}
+;
+
+/// The fragments of a draw read a colour from a read-only storage buffer, write it to a storage texture at their pixel, and
+/// return it: storage in the fragment stage. The vertices are a triangle over the whole target (as a line list, its first edge).
+pub const fragment_storage =
+    \\@group(0) @binding(0) var<storage, read> colour: vec4f;
+    \\@group(0) @binding(1) var w: texture_storage_2d<rgba8unorm, write>;
+    \\@vertex fn vs(@builtin(vertex_index) v: u32) -> @builtin(position) vec4f {
+    \\  return vec4f(vec2f(f32((v << 1u) & 2u), f32(v & 2u)) * 2.0 - 1.0, 0.0, 1.0);
+    \\}
+    \\@fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+    \\  textureStore(w, vec2i(pos.xy), colour);
+    \\  return colour;
+    \\}
+;
+
+/// A triangle over the whole target whose red is the depth texel of `d` (a depth-only view) under each pixel.
+pub const sample_depth =
+    \\@group(0) @binding(0) var d: texture_2d<f32>;
+    \\@vertex fn vs(@builtin(vertex_index) v: u32) -> @builtin(position) vec4f {
+    \\  return vec4f(vec2f(f32((v << 1u) & 2u), f32(v & 2u)) * 2.0 - 1.0, 0.0, 1.0);
+    \\}
+    \\@fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+    \\  return vec4f(textureLoad(d, vec2i(pos.xy), 0).r, 0.0, 0.0, 1.0);
+    \\}
+;
+
+/// A triangle over the whole target whose red is the stencil texel of `s` (a stencil-only view) under each pixel, over 255.
+pub const sample_stencil =
+    \\@group(0) @binding(0) var s: texture_2d<u32>;
+    \\@vertex fn vs(@builtin(vertex_index) v: u32) -> @builtin(position) vec4f {
+    \\  return vec4f(vec2f(f32((v << 1u) & 2u), f32(v & 2u)) * 2.0 - 1.0, 0.0, 1.0);
+    \\}
+    \\@fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+    \\  return vec4f(f32(textureLoad(s, vec2i(pos.xy), 0).r) / 255.0, 0.0, 0.0, 1.0);
+    \\}
 ;

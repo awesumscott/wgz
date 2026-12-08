@@ -116,12 +116,18 @@ const max_pass_textures = 17 + max_bound_textures;
 /// A texture and how a scope uses it, and the subresources its bound reads cover (the smallest range holding every view read).
 const TextureUse = struct { tex: *Texture, usages: state.TextureUsages, reads: ?state.Range = null };
 
-/// The smallest range holding `a` (if any) and `b`.
+/// The smallest range holding `a` (if any) and `b`: one aspect when both are of it, else every aspect.
 fn spanOf(a: ?state.Range, b: Texture.SubRange) state.Range {
-    const r = a orelse return .{ .mip = b.mip, .mips = b.mips, .layer = b.layer, .layers = b.layers };
+    const r = a orelse return .{ .mip = b.mip, .mips = b.mips, .layer = b.layer, .layers = b.layers, .aspect = b.aspect };
     const mip = @min(r.mip, b.mip);
     const layer = @min(r.layer, b.layer);
-    return .{ .mip = mip, .mips = @max(r.mip + r.mips, b.mip + b.mips) - mip, .layer = layer, .layers = @max(r.layer + r.layers, b.layer + b.layers) - layer };
+    return .{
+        .mip = mip,
+        .mips = @max(r.mip + r.mips, b.mip + b.mips) - mip,
+        .layer = layer,
+        .layers = @max(r.layer + r.layers, b.layer + b.layers) - layer,
+        .aspect = if (r.aspect == b.aspect) r.aspect else .all,
+    };
 }
 
 /// The textures one scope (a pass, a dispatch) uses, each once with the union of its usages, and the views whose subresources were

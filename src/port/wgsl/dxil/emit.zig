@@ -896,13 +896,15 @@ const Emitter = struct {
                         const name = try std.fmt.allocPrint(a, "class.Texture2D<{s} >", .{try e.hlslElem(t)});
                         res.symbol = try e.structType(name, &.{try e.out.intern(a, .{ .vector = .{ .len = 4, .elem = e.compReg(t.comp) } })});
                     },
-                    // A storage texture.
+                    // A storage texture: a typed UAV, or an SRV when it is read-only (as Dawn's D3D12 backend has it), so that it
+                    // shares a shader-resource state with the texture's sampled bindings.
                     else => |st| {
                         const t = texelOf(st.texture_storage.format);
-                        res.binding = .{ .class = .uav, .kind = .texture2d, .space = at.group, .register = at.binding };
+                        const srv = st.texture_storage.access == .read;
+                        res.binding = .{ .class = if (srv) .srv else .uav, .kind = .texture2d, .space = at.group, .register = at.binding };
                         res.elem = t;
                         const elem = try e.hlslElem(t);
-                        const name = try std.fmt.allocPrint(a, "class.RWTexture2D<{s}{s}>", .{ elem, if (t.n == 1) "" else " " });
+                        const name = try std.fmt.allocPrint(a, "class.{s}Texture2D<{s}{s}>", .{ if (srv) "" else "RW", elem, if (t.n == 1) "" else " " });
                         const member = if (t.n == 1) e.compReg(t.comp) else try e.out.intern(a, .{ .vector = .{ .len = t.n, .elem = e.compReg(t.comp) } });
                         res.symbol = try e.structType(name, &.{member});
                     },
@@ -1143,20 +1145,26 @@ const Emitter = struct {
     }
 
     /// `textureLoad`: a sampled texture's texel at a level, or a storage texture's, whose missing channels read as WGSL says
-    /// (0, 0, 1).
+    /// (0, 0, 1). A read-only storage texture is an SRV, read at level 0 (its view's one mip); a writable one a UAV, which has
+    /// no level.
     fn loadTexel(e: *Emitter, frame: *const Frame, texture: InstId, coords: InstId, level: ?InstId) Error![]const Value {
-        const t = e.texelOfType(frame.func.insts[texture].type.?);
+        const ty = frame.func.insts[texture].type.?;
+        const t = e.texelOfType(ty);
         const float = t.comp == .f32;
         const xy = valsOf(frame, coords);
         const iu = try e.out.undef(e.a, e.t_i32);
-        const mip = if (level) |x| valsOf(frame, x)[0] else iu;
+        const uav = switch (e.pool.get(ty)) {
+            .texture_storage => |st| st.access != .read,
+            else => false,
+        };
+        const mip = if (level) |x| valsOf(frame, x)[0] else if (uav) iu else try e.i32c(0);
         const f = try e.dxop(if (float) "dx.op.textureLoad.f32" else "dx.op.textureLoad.i32", try e.resRet(float), &.{ e.t_i32, try e.handleType(), e.t_i32, e.t_i32, e.t_i32, e.t_i32, e.t_i32, e.t_i32, e.t_i32 }, .readonly);
         const ret = try e.call(f, 66, &.{ valsOf(frame, texture)[0], mip, xy[0], xy[1], iu, iu, iu, iu });
         const out = try e.a.alloc(Value, 4);
         @memcpy(out[0..t.n], try e.extractN(ret, t.n));
         for (out[t.n..], t.n..) |*o, k| o.* = if (float) try e.f32c(if (k == 3) 1 else 0) else try e.i32c(if (k == 3) 1 else 0);
         // A typed UAV load of more than one channel needs the device's `TypedUAVLoadAdditionalFormats`.
-        if (level == null and t.n > 1) e.uav_multi_load = true;
+        if (uav and t.n > 1) e.uav_multi_load = true;
         return out;
     }
 
@@ -1942,19 +1950,14 @@ const Emitter = struct {
         const outs = try e.mdSignature(e.outputs.items);
         const sigs: ?u32 = if (ins == null and outs == null) null else try e.mdNode(&.{ ins, outs, null });
         // The shader flags (`DXIL::ShaderFlags`) and the `SFI0` features (`ShaderFeatureInfo`) they imply: raw buffers (no
-        // feature), typed UAV loads of more than one channel, UAVs in a vertex shader.
+        // feature) and typed UAV loads of more than one channel. A vertex shader has no UAV: WGSL gives it no writable storage,
+        // and a read-only storage texture is an SRV.
         var flags: u64 = 0;
         var features: u64 = 0;
         if (e.raw_buffers) flags |= 0x10;
         if (e.uav_multi_load) {
             flags |= 0x2000;
             features |= 0x800;
-        }
-        if (kind == .vertex and for (e.res.items) |r| {
-            if (r.binding.class == .uav) break true;
-        } else false) {
-            flags |= 0x10000;
-            features |= 0x4;
         }
         var props: std.ArrayList(?u32) = .empty;
         if (flags != 0) try props.appendSlice(a, &.{ try e.mdInt(e.t_i32, 0), try e.mdInt(try e.out.int(a, 64), flags) });

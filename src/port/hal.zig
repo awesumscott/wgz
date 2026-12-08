@@ -49,6 +49,9 @@ pub const Error = error{ OutOfHostMemory, OutOfDeviceMemory, DeviceLost, Surface
 /// The port's backends, compiled in or not (`compiled`).
 pub const Backend = enum { vulkan, d3d12 };
 
+/// Why each backend's enumeration failed (`Instances.enumerate`), null for one that enumerated or is not running.
+pub const EnumerationFailures = std.EnumArray(Backend, ?anyerror);
+
 /// Whether the Vulkan backend is compiled in (`-Dgpu-backends`; the port's own test legs always build it).
 pub const has_vulkan = build_backends.vulkan;
 
@@ -150,7 +153,8 @@ pub const Source = struct {
 };
 
 /// Which backends bring up their validation: Vulkan's validation layer (`WGZ_VK_VALIDATION=1`), D3D12's debug layer
-/// (`WGZ_D3D12_DEBUG=1`); each only where it is installed.
+/// (`WGZ_D3D12_DEBUG=1`). Vulkan's comes on only where it is installed; D3D12 asked for its debug layer where it is not
+/// installed is unavailable, saying so.
 pub const Validation = struct {
     vulkan: bool = false,
     d3d12: bool = false,
@@ -264,14 +268,20 @@ pub const Instances = struct {
         return .print("the {s} backend was not brought up", .{backendName(want)});
     }
 
-    /// The adapters of every running backend, in `Backend` order, allocated from `gpa` (the caller frees the slice). On an error,
-    /// `failed` is the backend whose enumeration failed.
-    pub fn enumerate(self: *const Instances, gpa: Allocator, failed: *Backend) (Error || Allocator.Error)![]Adapter {
+    /// The adapters of every running backend, in `Backend` order, allocated from `gpa` (the caller frees the slice). A backend
+    /// whose enumeration fails gives none and its error is in `failed`, so it takes no other backend's adapters with it; only
+    /// running out of host memory fails the whole list.
+    pub fn enumerate(self: *const Instances, gpa: Allocator, failed: *EnumerationFailures) Allocator.Error![]Adapter {
         var list: std.ArrayList(Adapter) = .empty;
         errdefer list.deinit(gpa);
+        failed.* = .initFill(null);
         inline for (compiled) |b| if (self.live(b)) |l| {
-            failed.* = b;
-            try l.enumerate(gpa, Adapter, &list);
+            const kept = list.items.len;
+            l.enumerate(gpa, Adapter, &list) catch |e| {
+                if (e == error.OutOfMemory) return error.OutOfMemory;
+                list.shrinkRetainingCapacity(kept);
+                failed.set(b, e);
+            };
         };
         return list.toOwnedSlice(gpa);
     }
@@ -303,6 +313,12 @@ pub const Surface = struct {
     pub fn compositionSwapChain(self: *const Surface) ?*anyopaque {
         if (comptime !has_d3d12) return null;
         return d3d_surface.compositionChain(self.d3d12 orelse return null);
+    }
+
+    /// Whether it is a composition surface (D3D12's, with no window).
+    pub fn composition(self: *const Surface) bool {
+        if (comptime !has_d3d12) return false;
+        return (self.d3d12 orelse return false).composition();
     }
 
     /// Sets a composition surface's scale, which its swapchain takes by the next acquire; nothing for a window's surface.
@@ -673,7 +689,10 @@ pub const Call = enum {
     wait,
     /// Waiting for the queue to idle.
     wait_queue,
+    /// Making or resizing a window's swapchain.
     create_swapchain,
+    /// Making or resizing a composition surface's swapchain (D3D12's, `Surface.composition`).
+    create_composition_swapchain,
     acquire,
     present,
 };

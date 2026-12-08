@@ -251,6 +251,7 @@ test "configure makes a flip-discard swapchain on the queue with its waitable at
     try t.expectEqual(@as(u32, 1), fake.seen.max_latency);
     try eq(dc.DXGI_MWA_NO_ALT_ENTER, fake.seen.window_flags);
 
+    try t.expect(fake.screenOf(&window) == null); // nothing presented yet
     try rig.frame();
     try t.expect(allTexels(fake.screenOf(&window).?, &cleared_bgra));
     try t.expectEqual(@as(u32, 1), fake.seen.presents);
@@ -559,7 +560,7 @@ test "a configure back on the window's device after another device was refused r
 // ---------------------------------------------------------------- failures
 
 test "a swapchain that cannot be made, or whose buffers cannot be had, leaves the surface unconfigured and nothing behind" {
-    for ([_][]const u8{ "CreateSwapChainForHwnd", "GetBuffer" }) |method| {
+    for ([_][]const u8{ "CreateSwapChainForHwnd", "GetBuffer", "GetFrameLatencyWaitableObject" }) |method| {
         var window: fake.Window = .{};
         var rig: Rig = undefined;
         try rig.init(.{ .fail_method = method }, &window);
@@ -689,12 +690,12 @@ test "views of a back buffer take render-target view slots and give them back" {
     rig.configure(64, 32);
     const st = rig.acquire();
     const rtvs = &rig.result.devicePtr().hal.d3d12.rtvs;
-    const before = rtvs.slots.freeCount();
+    const before = rtvs.freeCount();
     var views: [4]c.WGPUTextureView = undefined;
     for (&views) |*v| v.* = port.wgpuTextureCreateView(st.texture, null);
-    try t.expectEqual(before - 4, rtvs.slots.freeCount());
+    try t.expectEqual(before - 4, rtvs.freeCount());
     for (views) |v| port.wgpuTextureViewRelease(v);
-    try t.expectEqual(before, rtvs.slots.freeCount());
+    try t.expectEqual(before, rtvs.freeCount());
     port.wgpuTextureRelease(st.texture);
     try eq(c.WGPUStatus_Success, rig.present());
     rig.deinit();
@@ -710,7 +711,6 @@ test "a composition surface gets a flip-sequential, stretched swapchain with no 
     try eq(c.WGPUStatus_Success, port.wgpuSurfaceGetCapabilities(rig.surface, rig.adapter, &caps));
     try t.expectEqual(@as(usize, 2), caps.presentModeCount); // no tearing: the compositor shows it
     port.wgpuSurfaceCapabilitiesFreeMembers(caps);
-    try t.expect(ext.surfaceCompositionSwapChain(rig.surface) == null); // none before a configure
 
     rig.configure(64, 32);
     const desc = fake.seen.swapchain_desc;
@@ -785,7 +785,6 @@ test "a window's surface has no composition swapchain and ignores a composition 
     var rig: Rig = undefined;
     try rig.init(.{}, &window);
     rig.configure(64, 32);
-    try t.expect(ext.surfaceCompositionSwapChain(rig.surface) == null);
     ext.surfaceSetCompositionScale(rig.surface, 2, 2);
     try rig.frame();
     try t.expectEqual(@as(u32, 0), fake.seen.matrix_sets);
@@ -799,7 +798,6 @@ test "a composition swapchain that cannot be made leaves the surface unconfigure
     rig.configure(64, 32);
     try t.expectEqual(@as(usize, 1), rig.result.errors);
     try t.expectEqual(@as(i32, 0), fake.seen.live_swapchains);
-    try t.expect(ext.surfaceCompositionSwapChain(rig.surface) == null);
     try eq(status_error, rig.acquire().status);
     rig.deinit();
     try fake.expectNothingLive();
@@ -815,6 +813,42 @@ test "a composition swapchain that cannot be made leaves the surface unconfigure
     try rig.frame();
     rig.deinit();
     try fake.expectNothingLive();
+}
+
+test "a composition swapchain a texture still holds outlives unconfigure, and the next configure resizes that same chain" {
+    var rig: Rig = undefined;
+    try rig.initComposition(.{});
+    rig.configure(64, 32);
+    const before = ext.surfaceCompositionSwapChain(rig.surface).?;
+    const st = rig.acquire();
+    port.wgpuSurfaceUnconfigure(rig.surface);
+    rig.configure(32, 16);
+    const after = ext.surfaceCompositionSwapChain(rig.surface).?;
+    releaseChain(after);
+    releaseChain(before);
+    try t.expect(before == after);
+    try t.expectEqual(@as(u32, 32), fake.seen.last_resize.width);
+    port.wgpuTextureRelease(st.texture);
+    rig.deinit();
+    try fake.expectNothingLive();
+}
+
+test "a device lost making a swapchain is lost at the call the surface's kind makes" {
+    for ([_][]const u8{ "CreateSwapChainForHwnd", "CreateSwapChainForComposition" }) |method| {
+        var window: fake.Window = .{};
+        var rig: Rig = undefined;
+        const cfg: fake.Config = .{ .fail_method = method, .swapchain_failure = d3d.DXGI_ERROR_DEVICE_REMOVED };
+        if (std.mem.endsWith(u8, method, "Hwnd")) try rig.init(cfg, &window) else try rig.initComposition(cfg);
+        rig.configure(64, 32);
+        try t.expect(rig.result.devicePtr().isLost());
+        const text = rig.result.lost_text[0..rig.result.lost_len];
+        if (std.mem.indexOf(u8, text, method) == null) {
+            std.debug.print("the loss of {s} says: {s}\n", .{ method, text });
+            return error.TestUnexpectedResult;
+        }
+        rig.deinit();
+        try fake.expectNothingLive();
+    }
 }
 
 test "no Vulkan adapter is given for a composition surface, and the default request gives a D3D12 one" {

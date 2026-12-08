@@ -125,7 +125,7 @@ test "ChildSurface: the loop renders into each window the host gives while attac
 
     const instance = try gpu.Instance.init();
     defer instance.deinit();
-    const adapter = try instance.requestAdapter(Headless.adapterOptions());
+    const adapter = try Headless.requestAdapter(instance);
     defer adapter.deinit();
     var loop: frame_loop.FrameLoop = .{};
     const device = try adapter.requestDevice(instance, .{ .on_error = frame_loop.FrameLoop.gpuErrorCallback, .on_error_ctx = &loop });

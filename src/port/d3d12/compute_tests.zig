@@ -366,7 +366,33 @@ fn indirectDispatch(rig: *Rig) !void {
     if (try words(rig, outs[1], 16, &buf)) |w| try t.expectEqualSlices(u32, &@as([16]u32, @splat(0)), w);
 }
 
-const scenarios = .{ dispatchSize, twoGroups, chained, textures, workgroupMemory, reduction, immediateConstants, indirectDispatch };
+/// One texture bound through a read-only storage binding and a sampled one in the same dispatch (`read_both`): both are reads,
+/// which WebGPU allows together, so the texture is in one shader-resource state that serves both (a read-only storage texture is
+/// an SRV).
+fn readOnlyAndSampled(rig: *Rig) !void {
+    const size: c.WGPUExtent3D = .{ .width = 4, .height = 4, .depthOrArrayLayers = 1 };
+    const tex = port.wgpuDeviceCreateTexture(rig.dev, &.{ .usage = c.WGPUTextureUsage_StorageBinding | c.WGPUTextureUsage_TextureBinding | c.WGPUTextureUsage_CopyDst, .dimension = c.WGPUTextureDimension_2D, .size = size, .format = c.WGPUTextureFormat_R32Uint, .mipLevelCount = 1, .sampleCount = 1 });
+    defer port.wgpuTextureRelease(tex);
+    var texels: [16]u32 = undefined;
+    for (&texels, 0..) |*v, i| v.* = @intCast(i * 3 + 1);
+    port.wgpuQueueWriteTexture(rig.queue, &.{ .texture = tex, .aspect = c.WGPUTextureAspect_All }, &texels, 64, &.{ .bytesPerRow = 16, .rowsPerImage = 4 }, &size);
+    const view = port.wgpuTextureCreateView(tex, null);
+    defer port.wgpuTextureViewRelease(view);
+    const p = pipeline(rig, shaders.read_both, null);
+    defer port.wgpuComputePipelineRelease(p);
+    const out = rig.buffer(storage, 64);
+    defer port.wgpuBufferRelease(out);
+    const g = group(rig, p, 0, &.{ .{ .binding = 0, .textureView = view }, .{ .binding = 1, .textureView = view }, whole(2, out, 64) });
+    defer port.wgpuBindGroupRelease(g);
+    const enc = port.wgpuDeviceCreateCommandEncoder(rig.dev, null);
+    pass(enc, &.{.{ .pipeline = p, .groups = &.{g}, .count = .{ 1, 1, 1 } }});
+    submit(rig, enc);
+    try noErrors(rig);
+    var buf: [16]u32 = undefined;
+    if (try words(rig, out, 16, &buf)) |w| for (w, texels) |got, texel| try t.expectEqual(texel * 3, got);
+}
+
+const scenarios = .{ dispatchSize, twoGroups, chained, textures, workgroupMemory, reduction, immediateConstants, indirectDispatch, readOnlyAndSampled };
 
 test "compute on the fake: pipelines over root signatures, dispatches with their tables, constants and barriers" {
     inline for (scenarios) |s| {

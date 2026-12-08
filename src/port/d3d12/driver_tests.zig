@@ -203,6 +203,25 @@ test "an enumeration that fails ends the request with Error, naming D3D12" {
     try fake.expectNothingLive();
 }
 
+test "a D3D12 enumeration that fails leaves Vulkan's adapters: a Vulkan or default request gets one, a D3D12 one says why not" {
+    if (comptime !@import("../hal.zig").has_vulkan) return error.SkipZigTest;
+    var source = @import("../vulkan/fake_vk.zig").startEveryFeature();
+    fake.reset(.{ .adapters = &.{discrete}, .enum_result = d3d.E_FAIL });
+    source.d3d12 = fake.source().d3d12;
+    const inst = try Instance.create(std.heap.page_allocator, true, source, .{});
+    for ([_]c.WGPURequestAdapterOptions{ .{ .backendType = c.WGPUBackendType_Vulkan }, .{} }) |o| {
+        const ar = request(inst, o);
+        try eq(c.WGPURequestAdapterStatus_Success, ar.status);
+        try t.expect(ar.adapterPtr().hal == .vulkan);
+        object.release(ar.adapterPtr());
+    }
+    const dx = request(inst, d3d12_only);
+    try eq(c.WGPURequestAdapterStatus_Error, dx.status);
+    try t.expectEqualStrings("cannot enumerate the D3D12 adapters: Unknown", dx.message());
+    inst.releasePublic();
+    try fake.expectNothingLive();
+}
+
 // ---------------------------------------------------------------- devices
 
 test "requestDevice makes a device at feature level 11_0 on the adapter found again by its LUID, or on WARP" {
@@ -224,12 +243,13 @@ test "requestDevice makes a device at feature level 11_0 on the adapter found ag
     }
 }
 
-test "a device that cannot be made, or whose queue or fences cannot, ends the request with Error and leaves nothing behind" {
+test "a device that cannot be made, or whose queue, fences or zeroed buffer cannot, ends the request with Error and leaves nothing behind" {
     for ([_]fake.Config{
         .{ .adapters = &.{discrete}, .fail_device_from = 2 }, // after enumeration's two
         .{ .adapters = &.{discrete}, .create_queue_result = d3d.E_OUTOFMEMORY },
         .{ .adapters = &.{discrete}, .fail_method = "CreateFence" },
         .{ .adapters = &.{discrete}, .fail_method = "CreateFence", .fail_after = 1 },
+        .{ .adapters = &.{discrete}, .fail_method = "Map" }, // the zeroed upload buffer, made and mapped last
     }) |cfg| {
         fake.reset(cfg);
         const inst = try newInstance(.{});
@@ -242,6 +262,29 @@ test "a device that cannot be made, or whose queue or fences cannot, ends the re
         inst.releasePublic();
         try fake.expectNothingLive();
     }
+}
+
+test "expectNothingLive fails, naming the count, while an object the fake made is alive" {
+    fake.reset(.{});
+    var raw: ?*anyopaque = null;
+    try eq(d3d.S_OK, fake.entryPoints().createFactory(0, &d3d.iid.IDXGIFactory6, &raw));
+    try t.expectError(error.TestExpectedEqual, fake.expectNothingLive());
+    d3d.release(@as(*dc.IDXGIFactory6, @ptrCast(@alignCast(raw.?))));
+    try fake.expectNothingLive();
+}
+
+test "an adapter gone by the time its device is made (EnumAdapterByLuid finds none) ends the request with Error" {
+    fake.reset(.{ .adapters = &.{discrete} });
+    const inst = try newInstance(.{});
+    const ar = request(inst, d3d12_only);
+    fake.config.adapters = &.{};
+    var dr: dt.DeviceResult = .{};
+    _ = ar.adapterPtr().requestDevice(null, dr.info(spontaneous));
+    try eq(c.WGPURequestDeviceStatus_Error, dr.status);
+    try t.expectEqual(@as(u32, 1), fake.seen.luid_lookups);
+    object.release(ar.adapterPtr());
+    inst.releasePublic();
+    try fake.expectNothingLive();
 }
 
 test "empty submissions signal their serials, complete, and reuse the command list once it retired" {
@@ -289,6 +332,20 @@ test "poll(true) waits on the fence with the hang timeout, and a submission past
     try t.expectEqual(@as(usize, 1), s.dev_result.lost_calls);
     try t.expectEqualStrings("the device hung: submission 1 did not complete within 5 ms", s.lostText());
     s.deinit(); // the queue drains before the device goes, and the wait's event outlives the fence
+    try fake.expectNothingLive();
+}
+
+test "a fence wait whose event cannot be set loses the device, naming the call, and closes the event" {
+    fake.reset(.{ .adapters = &.{discrete}, .auto_complete = false, .fail_method = "SetEventOnCompletion" });
+    var s: Stack = undefined;
+    try s.init(d3d12_only, process);
+    s.submitEmpty();
+    try t.expect(s.device.poll(true));
+    try t.expect(s.device.isLost());
+    s.inst.processEvents();
+    try t.expect(std.mem.indexOf(u8, s.lostText(), "SetEventOnCompletion") != null);
+    fake.config.fail_method = null;
+    s.deinit();
     try fake.expectNothingLive();
 }
 
@@ -422,16 +479,49 @@ test "the debug layer goes on before any device, and its messages reach the sink
     try fake.expectNothingLive();
 }
 
-test "a debug layer that is not installed leaves the device without one" {
+test "with the debug layer, DXGI's too where installed: a debug factory whose messages reach the sink; else a plain factory" {
+    const saved = d3d_device.message_sink;
+    defer d3d_device.message_sink = saved;
+    d3d_device.message_sink = Sunk.sink;
+    for ([_]bool{ true, false }) |dxgi| {
+        fake.reset(.{ .adapters = &.{discrete}, .debug_layer = true, .dxgi_debug_layer = dxgi });
+        Sunk.count = 0;
+        const inst = try newInstance(.{ .d3d12 = true });
+        try t.expectEqual(@as(dc.UINT, if (dxgi) dc.DXGI_CREATE_FACTORY_DEBUG else 0), fake.seen.factory_flags);
+        try t.expectEqual(@as(i32, @intFromBool(dxgi)), fake.seen.live_dxgi_info_queues);
+        const ar = request(inst, d3d12_only);
+        var dr: dt.DeviceResult = .{};
+        _ = ar.adapterPtr().requestDevice(null, dr.info(spontaneous));
+        var s: Stack = .{ .inst = inst, .adapter = ar.adapterPtr(), .device = dr.devicePtr() };
+        fake.addDxgiMessage(dc.D3D12_MESSAGE_SEVERITY_WARNING, "dxgi: careful");
+        s.submitEmpty();
+        try t.expectEqual(@as(usize, @intFromBool(dxgi)), Sunk.count);
+        if (dxgi) {
+            try t.expectEqual(std.log.Level.warn, Sunk.levels[0]);
+            try t.expectEqualStrings("dxgi: careful", Sunk.text(0));
+        }
+        s.deinit();
+        try fake.expectNothingLive();
+    }
+}
+
+test "a debug layer asked for and not installed leaves D3D12 unavailable, saying so, so no run thinks it validated" {
     fake.reset(.{ .adapters = &.{discrete} });
     const inst = try newInstance(.{ .d3d12 = true });
     try t.expect(!fake.seen.debug_enabled);
     const ar = request(inst, d3d12_only);
-    var dr: dt.DeviceResult = .{};
-    _ = ar.adapterPtr().requestDevice(null, dr.info(spontaneous));
-    try eq(c.WGPURequestDeviceStatus_Success, dr.status);
+    try eq(c.WGPURequestAdapterStatus_Unavailable, ar.status);
+    try t.expectEqualStrings("the D3D12 debug layer was asked for (WGZ_D3D12_DEBUG=1) and is not installed (the Graphics Tools optional feature)", ar.message());
+    inst.releasePublic();
+    try fake.expectNothingLive();
+}
+
+test "without the debug layer asked for, a device has none" {
+    fake.reset(.{ .adapters = &.{discrete}, .debug_layer = true });
+    var s: Stack = undefined;
+    try s.init(d3d12_only, null);
+    try t.expect(!fake.seen.debug_enabled);
     try t.expectEqual(@as(i32, 0), fake.seen.live_info_queues);
-    var s: Stack = .{ .inst = inst, .adapter = ar.adapterPtr(), .device = dr.devicePtr() };
     s.deinit();
     try fake.expectNothingLive();
 }

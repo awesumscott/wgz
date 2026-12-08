@@ -134,6 +134,13 @@ pub const Buffer = struct {
     }
 };
 
+/// The `SizeInBytes` of a vertex or index buffer view of a buffer `size` bytes wide from `offset`: to the buffer's end, clamped to
+/// the largest a view's `UINT` holds. A buffer can be larger (`maxBufferSize`); vertex fetch past the clamp is outside the view,
+/// which D3D12 reads as zero, as it does past a buffer's end.
+pub fn viewSize(size: u64, offset: u64) u32 {
+    return @intCast(@min(size - offset, std.math.maxInt(u32)));
+}
+
 const t = std.testing;
 
 test "a buffer is a multiple of 256 bytes wide, a UAV with storage, and each class has its heap type and pinned state" {
@@ -148,4 +155,11 @@ test "a buffer is a multiple of 256 bytes wide, a UAV with storage, and each cla
     try t.expectEqual(sync.common, MemoryType.of(.device_local).initialState());
     try t.expectEqual(@as(dc.D3D12_HEAP_FLAGS, dc.D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES), Category.target.heapFlags());
     try t.expectEqual(@as(dc.D3D12_HEAP_FLAGS, dc.D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES), Category.texture.heapFlags());
+}
+
+test "a vertex or index buffer view reaches to the buffer's end, clamped to the 4 GiB a view's UINT size holds" {
+    try t.expectEqual(@as(u32, 768), viewSize(1024, 256));
+    try t.expectEqual(@as(u32, (4 << 30) - 4096), viewSize(4 << 30, 4096));
+    try t.expectEqual(std.math.maxInt(u32), viewSize(5 << 30, 0));
+    try t.expectEqual(std.math.maxInt(u32), viewSize(5 << 30, 256));
 }
