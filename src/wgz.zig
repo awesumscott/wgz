@@ -81,7 +81,10 @@ test {
     _ = @import("android/motion.zig");
     _ = @import("android/keys.zig");
     _ = @import("android/text.zig");
-    if (builtin.target.abi.isAndroid()) _ = @import("android_tests.zig");
+    if (builtin.target.abi.isAndroid()) {
+        _ = @import("android.zig");
+        _ = @import("android_tests.zig");
+    }
     if (!gpu.is_wasm) {
         _ = @import("linux/keysym.zig");
         _ = @import("linux/compose.zig");

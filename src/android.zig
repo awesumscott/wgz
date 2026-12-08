@@ -399,6 +399,9 @@ const Presenter = struct {
     machine: lifecycle.Machine = .{},
     loop: ?*frame_loop.FrameLoop = null,
     loop_opts: ?LoopOptions = null,
+    /// The surface format the loop renders in (`LoopOptions.format`, or the first window's), as `gpu.TextureFormat`'s value; 0 while
+    /// none. Atomic, so `format` takes no lock: the callbacks hold `lock` while they join the render thread.
+    format_word: std.atomic.Value(u32) = .init(0),
     surface: ?surface_mod.Surface = null,
     width: std.atomic.Value(u32) = .init(0),
     height: std.atomic.Value(u32) = .init(0),
@@ -445,6 +448,7 @@ const Presenter = struct {
         self.detachLocked();
         self.loop = loop;
         self.loop_opts = opts;
+        self.publishFormat();
         _ = self.apply(self.machine.step(.attach));
         return was;
     }
@@ -457,6 +461,7 @@ const Presenter = struct {
         const b = was orelse return;
         self.loop = b.loop;
         self.loop_opts = b.opts;
+        self.publishFormat();
         _ = self.apply(self.machine.step(.attach));
     }
 
@@ -471,12 +476,18 @@ const Presenter = struct {
         _ = self.apply(self.machine.step(.detach));
         self.loop = null;
         self.loop_opts = null;
+        self.publishFormat();
     }
 
-    fn format(self: *Presenter) ?gpu.TextureFormat {
-        self.lock.lock();
-        defer self.lock.unlock();
-        return if (self.loop_opts) |o| o.format else null;
+    fn format(self: *const Presenter) ?gpu.TextureFormat {
+        const w = self.format_word.load(.acquire);
+        return if (w == 0) null else @fromBackingInt(@intCast(w));
+    }
+
+    /// Publishes the loop's format for `format`. The lock is held.
+    fn publishFormat(self: *Presenter) void {
+        const f = if (self.loop_opts) |o| o.format else null;
+        self.format_word.store(if (f) |x| @backingInt(x) else 0, .release);
     }
 
     /// Steps the machine with `cb` and performs the surface's actions, under the lock; answers the rest.
@@ -534,6 +545,7 @@ const Presenter = struct {
             return;
         };
         o.format = fmt;
+        self.publishFormat();
         self.surface = surf;
         loop.init(.{
             .surface = surf,
@@ -640,8 +652,9 @@ pub const ChildSurface = struct {
         self.present.detachLoop();
     }
 
-    /// The surface format the loop renders in: the one `attachLoop` was given or the first window took; null before then.
-    pub fn format(self: *ChildSurface) ?gpu.TextureFormat {
+    /// The surface format the loop renders in: the one `attachLoop` was given or the first window took; null before then and
+    /// once the loop is detached. Safe from any thread, the render thread included.
+    pub fn format(self: *const ChildSurface) ?gpu.TextureFormat {
         return self.present.format();
     }
 
@@ -695,6 +708,9 @@ pub const HostWindow = struct {
 
     const alloc = std.heap.c_allocator;
 
+    /// Makes the host, registers it with the activity (the instance, the callbacks, the request fd on the main thread's looper,
+    /// the refresh rate callback) and starts `run` on a thread of its own. On failure nothing stays registered and the host is
+    /// freed, so the activity's callbacks find none.
     fn start(activity: *Activity, comptime run: fn (*HostWindow) void) !void {
         const self = try alloc.create(HostWindow);
         errdefer alloc.destroy(self);
@@ -706,8 +722,12 @@ pub const HostWindow = struct {
         if (self.request_fd < 0) return error.SystemResources;
         errdefer _ = std.c.close(self.request_fd);
         if (ALooper_addFd(ALooper_forThread(), self.request_fd, looper_poll_callback, looper_event_input, onRequest, self) != 1) return error.SystemResources;
+        errdefer _ = ALooper_removeFd(ALooper_forThread(), self.request_fd);
         activity.instance = self;
+        errdefer activity.instance = null;
         const cb = activity.callbacks;
+        const before = cb.*;
+        errdefer cb.* = before;
         cb.onStart = onStart;
         cb.onResume = onResume;
         cb.onPause = onPause;
@@ -724,6 +744,7 @@ pub const HostWindow = struct {
         cb.onConfigurationChanged = onConfig;
         cb.onLowMemory = onLowMemory;
         refreshRates(self, "AChoreographer_registerRefreshRateCallback");
+        errdefer refreshRates(self, "AChoreographer_unregisterRefreshRateCallback");
         const Main = struct {
             fn body(host: *HostWindow) void {
                 run(host); // `withLoop` has detached any loop: nothing of `main`'s frame is used after it returns
@@ -731,7 +752,7 @@ pub const HostWindow = struct {
                 if (!host.destroyed.load(.acquire)) ANativeActivity_finish(host.activity);
             }
         };
-        self.thread = try std.Thread.spawn(.{}, Main.body, .{self});
+        self.thread = try gpu.fault.spawn(.{}, Main.body, .{self});
     }
 
     /// The activity's host; null before `start` set it and after `onDestroy` freed it.
@@ -814,8 +835,9 @@ pub const HostWindow = struct {
         return @call(.auto, body, args);
     }
 
-    /// The surface format the loop renders in: the one `attachLoop` was given or the first window took; null before then.
-    pub fn format(self: *HostWindow) ?gpu.TextureFormat {
+    /// The surface format the loop renders in: the one `withLoop` was given or the first window took; null before then and
+    /// outside `withLoop`. Safe from any thread, the render thread included.
+    pub fn format(self: *const HostWindow) ?gpu.TextureFormat {
         return self.present.format();
     }
 
@@ -878,6 +900,7 @@ pub const HostWindow = struct {
 
     /// The density from the configuration: `scale` is dpi / 160, Android's baseline.
     fn readScale(self: *HostWindow) void {
+        if (self.activity.asset_manager == null) return;
         const config = AConfiguration_new() orelse return;
         defer AConfiguration_delete(config);
         AConfiguration_fromAssetManager(config, self.activity.asset_manager);
@@ -1111,3 +1134,25 @@ pub const HostWindow = struct {
         return 1;
     }
 };
+
+extern "android" fn ALooper_prepare(opts: c_int) ?*anyopaque;
+
+test "HostWindow.start that cannot spawn the app's thread leaves nothing registered" {
+    const looper = ALooper_prepare(0); // the test thread's own, standing in for the activity's main thread
+    try std.testing.expect(looper != null);
+    var callbacks = std.mem.zeroes(Callbacks);
+    var activity = std.mem.zeroInit(Activity, .{ .callbacks = &callbacks, .sdk_version = 35 });
+    const App = struct {
+        fn run(_: *HostWindow) void {}
+    };
+    gpu.fault.reset();
+    defer gpu.fault.reset();
+    gpu.fault.failNextOf(.thread);
+    // A recycled fd number would still be polled for the freed host: note which one the request fd gets.
+    const probe = std.c.eventfd(0, 0);
+    _ = std.c.close(probe);
+    try std.testing.expectError(error.SystemResources, HostWindow.start(&activity, App.run));
+    try std.testing.expectEqual(@as(?*anyopaque, null), activity.instance);
+    try std.testing.expectEqual(std.mem.zeroes(Callbacks), callbacks);
+    try std.testing.expectEqual(@as(c_int, 0), ALooper_removeFd(looper, probe)); // not registered any more
+}

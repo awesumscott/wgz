@@ -165,9 +165,10 @@ test "ChildSurface: the loop renders into each window the host gives while attac
     child.windowRedrawNeeded(a.window);
     _ = a.next() orelse return error.NoFrame;
 
-    // Detached, nothing renders; attached again, it does.
+    // Detached, nothing renders and there is no format; attached again, it does.
     child.detachLoop();
     try T.expect(!loop.isRunning());
+    try T.expectEqual(@as(?gpu.TextureFormat, null), child.format());
     try T.expect(a.quiet());
     child.attachLoop(&loop, .{ .instance = instance, .adapter = adapter, .device = device, .on_frame = clearFrame });
     _ = a.next() orelse return error.NoFrame;
