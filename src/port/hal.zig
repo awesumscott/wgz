@@ -451,6 +451,9 @@ pub const Sampler = union(Backend) { vulkan: (if (has_vulkan) vk_sampler.Sampler
 /// A shader module.
 pub const ShaderModule = union(Backend) { vulkan: (if (has_vulkan) vk_device.ShaderModule else noreturn), d3d12: D3d(d3d_device.ShaderModule) };
 
+/// What a query set's queries count: timestamps, or the samples that pass the depth and stencil tests (occlusion).
+pub const QueryType = enum { timestamp, occlusion };
+
 /// A query set's queries.
 pub const QuerySet = union(Backend) { vulkan: (if (has_vulkan) vk_device.QuerySet else noreturn), d3d12: D3d(d3d_device.QuerySet) };
 
@@ -857,10 +860,10 @@ pub const Device = union(Backend) {
         }
     }
 
-    /// A set of `count` timestamp queries.
-    pub fn createQuerySet(self: *Device, count: u32) Error!QuerySet {
+    /// A set of `count` queries of `kind`.
+    pub fn createQuerySet(self: *Device, kind: QueryType, count: u32) Error!QuerySet {
         return switch (self.*) {
-            inline else => |*b, tag| @unionInit(QuerySet, @tagName(tag), try b.createQuerySet(count)),
+            inline else => |*b, tag| @unionInit(QuerySet, @tagName(tag), try b.createQuerySet(kind, count)),
         };
     }
 
@@ -1280,6 +1283,20 @@ pub const Device = union(Backend) {
     pub fn writeTimestamp(self: *Device, cmd: Commands, set: *const QuerySet, index: u32) void {
         switch (set.*) {
             inline else => |_, tag| self.of(tag).writeTimestamp(@field(cmd, @tagName(tag)), set, index),
+        }
+    }
+
+    /// Records the start of occlusion query `index` of `set`, inside a render pass: the samples the draws until its end pass count.
+    pub fn beginOcclusionQuery(self: *Device, cmd: Commands, set: *const QuerySet, index: u32) void {
+        switch (set.*) {
+            inline else => |_, tag| self.of(tag).beginOcclusionQuery(@field(cmd, @tagName(tag)), set, index),
+        }
+    }
+
+    /// Records the end of occlusion query `index` of `set`, in the render pass that began it.
+    pub fn endOcclusionQuery(self: *Device, cmd: Commands, set: *const QuerySet, index: u32) void {
+        switch (set.*) {
+            inline else => |_, tag| self.of(tag).endOcclusionQuery(@field(cmd, @tagName(tag)), set, index),
         }
     }
 

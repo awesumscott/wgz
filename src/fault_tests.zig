@@ -5,6 +5,7 @@ const builtin = @import("builtin");
 const gpu = @import("gpu.zig");
 const GpuTimer = @import("gpu_timer.zig").GpuTimer;
 const timing_check = @import("timing_check.zig");
+const occlusion_check = @import("occlusion_check.zig");
 const Headless = @import("headless.zig");
 const sync = @import("wgz_input").sync;
 const wgz_shaders = @import("wgz_shaders");
@@ -250,6 +251,36 @@ test "fault: the timing check's start fails at every creation without keeping an
         fault.reset();
         fault.failAfter(k);
         var run: timing_check.ComputeTiming = undefined;
+        if (run.start(h.device, h.queue, null)) |_| {
+            try t.expect(!fault.injected());
+            var polls: u32 = 0;
+            while (run.result() == null and polls < 100) : (polls += 1) _ = h.device.poll(true);
+            try t.expect(run.result() != null);
+            run.deinit();
+            try t.expectEqual(live, fault.live());
+            break;
+        } else |e| {
+            try t.expectEqual(error.CreateFailed, e);
+            try t.expect(fault.injected());
+            try t.expectEqual(live, fault.live());
+        }
+    }
+    try t.expectEqual(@as(u64, 12), k);
+    try t.expectEqual(@as(usize, 0), h.error_count);
+}
+
+test "fault: the occlusion check's start fails at every creation without keeping anything, and then runs" {
+    fault.reset();
+    defer fault.reset();
+    var h: Headless = undefined;
+    try h.init(.{});
+    defer h.deinit();
+    const live = fault.live();
+    var k: u64 = 0;
+    while (true) : (k += 1) {
+        fault.reset();
+        fault.failAfter(k);
+        var run: occlusion_check.OcclusionCheck = undefined;
         if (run.start(h.device, h.queue, null)) |_| {
             try t.expect(!fault.injected());
             var polls: u32 = 0;

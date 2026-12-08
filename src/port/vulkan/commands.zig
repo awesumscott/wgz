@@ -382,6 +382,16 @@ pub fn writeTimestamp(dev: *Device, cmd: Commands, set: *const hal.QuerySet, ind
     dev.fns.vkCmdWriteTimestamp2.?(cmd, vc.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, set.vulkan.pool, index);
 }
 
+/// Starts occlusion query `index` of `set` inside the render pass, not precise: WebGPU promises only zero or not.
+pub fn beginOcclusionQuery(dev: *Device, cmd: Commands, set: *const hal.QuerySet, index: u32) void {
+    dev.fns.vkCmdBeginQuery.?(cmd, set.vulkan.pool, index, 0);
+}
+
+/// Ends occlusion query `index` of `set`, in the render pass that began it.
+pub fn endOcclusionQuery(dev: *Device, cmd: Commands, set: *const hal.QuerySet, index: u32) void {
+    dev.fns.vkCmdEndQuery.?(cmd, set.vulkan.pool, index);
+}
+
 /// Resets `count` queries of `set` from `first`: Vulkan wants a reset before every write, outside any render pass.
 pub fn resetQueries(dev: *Device, cmd: Commands, set: *const hal.QuerySet, first: u32, count: u32) void {
     dev.fns.vkCmdResetQueryPool.?(cmd, set.vulkan.pool, first, count);

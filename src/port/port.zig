@@ -130,6 +130,7 @@ test {
     }
     _ = @import("object.zig");
     _ = @import("pipeline_cache.zig");
+    _ = @import("occlusion_tests.zig");
     _ = @import("vulkan/pipeline_cache_tests.zig");
     _ = @import("errors.zig");
     _ = @import("events.zig");
@@ -606,6 +607,17 @@ pub export fn wgpuRenderPassEncoderDrawIndirect(pass: ?*c.struct_WGPURenderPassE
 pub export fn wgpuRenderPassEncoderDrawIndexedIndirect(pass: ?*c.struct_WGPURenderPassEncoderImpl, indirect_buffer: ?*c.struct_WGPUBufferImpl, indirect_offset: u64) callconv(.c) void {
     const op = "wgpuRenderPassEncoderDrawIndexedIndirect";
     object.cast(RenderPassEncoder, pass, op).drawIndexedIndirect(object.cast(Buffer, indirect_buffer, op), indirect_offset);
+}
+
+/// Starts occlusion query `query_index` of the pass's occlusion query set: it counts the samples of the draws until
+/// `wgpuRenderPassEncoderEndOcclusionQuery` that pass the depth and stencil tests (zero or not is all WebGPU promises).
+pub export fn wgpuRenderPassEncoderBeginOcclusionQuery(pass: ?*c.struct_WGPURenderPassEncoderImpl, query_index: u32) callconv(.c) void {
+    object.cast(RenderPassEncoder, pass, "wgpuRenderPassEncoderBeginOcclusionQuery").beginOcclusionQuery(query_index);
+}
+
+/// Ends the pass's open occlusion query.
+pub export fn wgpuRenderPassEncoderEndOcclusionQuery(pass: ?*c.struct_WGPURenderPassEncoderImpl) callconv(.c) void {
+    object.cast(RenderPassEncoder, pass, "wgpuRenderPassEncoderEndOcclusionQuery").endOcclusionQuery();
 }
 
 /// Ends the pass, which unlocks its encoder.

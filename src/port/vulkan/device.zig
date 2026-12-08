@@ -289,6 +289,10 @@ pub const Device = struct {
     pub const dispatchIndirect = vk_commands.dispatchIndirect;
     /// `vk_commands.writeTimestamp`, as a method.
     pub const writeTimestamp = vk_commands.writeTimestamp;
+    /// `vk_commands.beginOcclusionQuery`, as a method.
+    pub const beginOcclusionQuery = vk_commands.beginOcclusionQuery;
+    /// `vk_commands.endOcclusionQuery`, as a method.
+    pub const endOcclusionQuery = vk_commands.endOcclusionQuery;
     /// `vk_commands.resetQueries`, as a method.
     pub const resetQueries = vk_commands.resetQueries;
     /// `vk_commands.copyQueryResults`, as a method.
@@ -517,11 +521,11 @@ pub const Device = struct {
         self.fns.vkDestroyShaderModule.?(self.handle, m.handle, null);
     }
 
-    /// A pool of `count` timestamp queries.
-    pub fn createQuerySet(self: *Device, count: u32) hal.Error!QuerySet {
+    /// A pool of `count` queries of `kind`.
+    pub fn createQuerySet(self: *Device, kind: hal.QueryType, count: u32) hal.Error!QuerySet {
         const info: vc.VkQueryPoolCreateInfo = .{
             .sType = vc.VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
-            .queryType = vc.VK_QUERY_TYPE_TIMESTAMP,
+            .queryType = if (kind == .occlusion) vc.VK_QUERY_TYPE_OCCLUSION else vc.VK_QUERY_TYPE_TIMESTAMP,
             .queryCount = count,
         };
         var pool: vc.VkQueryPool = null;

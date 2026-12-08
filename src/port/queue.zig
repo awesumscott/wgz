@@ -169,6 +169,7 @@ pub fn submitProblem(dev: *const Device, cbs: []const *CommandBuffer) ?events.Me
                 }
                 if (pass.depth) |d| if (d.view.stateProblem()) |m| return .print("a render pass uses a texture view, but {s}", .{m});
                 if (pass.timestamps) |ts| if (ts.set.stateProblem()) |m| return .print("a render pass writes timestamps, but {s}", .{m});
+                if (pass.occlusion) |set| if (set.stateProblem()) |m| return .print("a render pass writes occlusion queries, but {s}", .{m});
             },
             .resolve_query_set => |r| {
                 if (r.set.stateProblem()) |m| return .print("a command resolves a query set, but {s}", .{m});
@@ -182,7 +183,7 @@ pub fn submitProblem(dev: *const Device, cbs: []const *CommandBuffer) ?events.Me
             },
             .begin_compute_pass => |timestamps| if (timestamps) |ts| if (ts.set.stateProblem()) |m| return .print("a compute pass writes timestamps, but {s}", .{m}),
             .write_timestamp => |q| if (q.set.stateProblem()) |m| return .print("a pass writes a timestamp, but {s}", .{m}),
-            .end_render_pass, .end_compute_pass, .set_compute_pipeline, .dispatch, .set_immediates => {},
+            .end_render_pass, .end_compute_pass, .set_compute_pipeline, .dispatch, .set_immediates, .begin_occlusion_query, .end_occlusion_query => {},
             .set_render_pipeline, .set_viewport, .set_scissor, .set_stencil_reference, .draw, .draw_indexed, .push_debug_group, .pop_debug_group => {},
             .set_bind_group => |g| if (g.group.useProblem()) |m| return m,
         };

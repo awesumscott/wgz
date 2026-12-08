@@ -438,10 +438,10 @@ pub const Device = struct {
         self.deferFree(.{ .serial = serial, .resource = .{ .texture = t } });
     }
 
-    /// A set of `count` timestamp queries. Caller holds the mutex.
-    pub fn createQuerySetLocked(self: *Device, count: u32) hal.Error!hal.QuerySet {
+    /// A set of `count` queries of `query_type`. Caller holds the mutex.
+    pub fn createQuerySetLocked(self: *Device, query_type: hal.QueryType, count: u32) hal.Error!hal.QuerySet {
         try self.reserveResourceLocked();
-        const q = try self.hal.createQuerySet(count);
+        const q = try self.hal.createQuerySet(query_type, count);
         self.resources += 1;
         return q;
     }

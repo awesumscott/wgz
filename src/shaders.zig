@@ -78,6 +78,15 @@ pub const acid_compute =
 /// Writes `(x * 31 + y * 17) mod 256` / 255 into an `r8unorm` storage texture (the `native` scene's `r8_storage` tile).
 pub const acid_r8_storage = storageWrite("r8unorm", "vec4f(f32((id.x * 31u + id.y * 17u) % 256u) / 255.0, 0.0, 0.0, 0.0)");
 
+/// A triangle over the whole target at depth `instance_index / 4` (`occlusion_check.zig`): its first instance chooses how near it is.
+pub const occlusion_depth =
+    \\@vertex fn vs(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> @builtin(position) vec4f {
+    \\  let p = vec2f(f32((v << 1u) & 2u), f32(v & 2u)) * 2.0 - 1.0;
+    \\  return vec4f(p, f32(i) * 0.25, 1.0);
+    \\}
+    \\@fragment fn fs() -> @location(0) vec4f { return vec4f(1.0); }
+;
+
 /// Iterates a linear congruential generator 256 times per word of a storage buffer: work long enough to time (`timing_check.zig`).
 pub const timing_busy =
     \\@group(0) @binding(0) var<storage, read_write> data: array<u32>;

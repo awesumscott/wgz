@@ -149,9 +149,9 @@ test "Destroy frees the pool at once when nothing uses it, twice is fine and the
 test "query set descriptor rules" {
     var rig: Rig = undefined;
     try initTs(&rig, 64);
-    var d: c.WGPUQuerySetDescriptor = .{ .type = c.WGPUQueryType_Occlusion, .count = 2 };
+    var d: c.WGPUQuerySetDescriptor = .{ .type = c.WGPUQueryType_Occlusion, .count = 0 };
     var set = port.wgpuDeviceCreateQuerySet(rig.dev, &d);
-    try t.expectEqualStrings("In wgpuDeviceCreateQuerySet: occlusion query sets are not supported by the port", rig.lastError());
+    try t.expectEqualStrings("In wgpuDeviceCreateQuerySet: the count 0 is not from 1 to 4096", rig.lastError());
     port.wgpuQuerySetRelease(set);
     d = .{ .type = c.WGPUQueryType_Timestamp, .count = 0 };
     set = port.wgpuDeviceCreateQuerySet(rig.dev, &d);

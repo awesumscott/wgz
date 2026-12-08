@@ -2,7 +2,8 @@
 //! keyboard, text and focus event logging (Enter toggles text input; with it on, typed characters and IME text are
 //! logged as `text`, with it off only `key` events arrive), and the acid scenes (`wgz.acid`): rendered once at startup, read back with
 //! `mapAsync`, compared with the embedded references and logged per tile as `acid <scene>/<tile>: OK` or `FAILED (...)`; and the
-//! timing check (`wgz.timing_check`), logged as `timing compute: OK (...)` or `FAILED (...)`.
+//! timing check (`wgz.timing_check`), logged as `timing compute: OK (...)` or `FAILED (...)`; and the occlusion check
+//! (`wgz.occlusion_check`), logged as `occlusion: OK (...)` or `FAILED (...)`.
 const std = @import("std");
 const wgz = @import("wgz");
 const gpu = wgz.gpu;
@@ -79,6 +80,7 @@ pub fn init(host: web.Host) !void {
     demo_note(note.ptr, note.len);
     try startAcid(host.device, state.queue);
     try startTiming(host.device, state.queue);
+    try occlusion.start(host.device, state.queue, onOcclusion);
 }
 
 /// Frames drawn before the idle-gated page (`?idle=1`) starts answering `.idle`; by then the acid readbacks have been submitted.
@@ -218,6 +220,22 @@ fn onAcidMapped(status: gpu.MapStatus, ctx: ?*anyopaque) void {
         const rep = acid.reportTile(&line, scene, t, got, &want);
         if (rep.ok) std.log.info("{s}", .{rep.text}) else std.log.err("{s}", .{rep.text});
     }
+}
+
+// ---------------------------------------------------------------- occlusion check
+
+/// The occlusion check (`wgz.occlusion_check`), run once at startup.
+var occlusion: wgz.occlusion_check.OcclusionCheck = undefined;
+
+/// Logs `occlusion: OK (...)`, which the smoke test waits for, or `occlusion: FAILED (...)` as an error.
+fn onOcclusion(run: *wgz.occlusion_check.OcclusionCheck) void {
+    const v = run.result().?;
+    if (v.ok()) {
+        std.log.info("occlusion: OK (covered {d}, visible {d})", .{ v.covered, v.visible });
+    } else {
+        std.log.err("occlusion: FAILED (covered {d}, visible {d})", .{ v.covered, v.visible });
+    }
+    run.deinit();
 }
 
 // ---------------------------------------------------------------- timing check

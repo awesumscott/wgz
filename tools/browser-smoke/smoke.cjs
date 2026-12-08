@@ -72,6 +72,10 @@ async function run(browser, base) {
 	const timingLine = () => logs.find((l) => l.startsWith('timing compute:'));
 	for (let i = 0; i < 100 && !timingLine(); i++) await sleep(100);
 	check('timing compute reported OK', /^timing compute: OK/.test(timingLine() || ''), timingLine());
+	// The occlusion check: a draw behind the depth buffer resolves to zero, one in front of it to nonzero.
+	const occlusionLine = () => logs.find((l) => l.startsWith('occlusion:'));
+	for (let i = 0; i < 100 && !occlusionLine(); i++) await sleep(100);
+	check('occlusion reported OK', /^occlusion: OK/.test(occlusionLine() || ''), occlusionLine());
 
 	const mark = () => logs.length;
 	const waitLog = async (m, re) => { for (let i = 0; i < 100; i++) { if (logs.slice(m).some((l) => re.test(l))) return; await sleep(100); } };

@@ -785,6 +785,8 @@ function makeImports(h) {
 			}
 			const tw = h.passTimestampWrites(h.u32(p + L.timestampWrites));
 			if (tw) desc.timestampWrites = tw;
+			const oq = h.u32(p + L.occlusionQuerySet);
+			if (oq) desc.occlusionQuerySet = T(oq);
 			return h.add(T(e).beginRenderPass(desc));
 		},
 		wgpuCommandEncoderBeginComputePass(e, p) {
@@ -812,6 +814,8 @@ function makeImports(h) {
 		},
 
 		wgpuRenderPassEncoderEnd(p) { T(p).end(); },
+		wgpuRenderPassEncoderBeginOcclusionQuery(p, index) { T(p).beginOcclusionQuery(index); },
+		wgpuRenderPassEncoderEndOcclusionQuery(p) { T(p).endOcclusionQuery(); },
 		wgpuRenderPassEncoderPushDebugGroup(p, label) { T(p).pushDebugGroup(h.str(label)); },
 		wgpuRenderPassEncoderPopDebugGroup(p) { T(p).popDebugGroup(); },
 		wgpuRenderPassEncoderSetPipeline(p, pl) { T(p).setPipeline(T(pl)); },

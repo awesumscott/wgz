@@ -453,7 +453,7 @@ fn beginTimestamps(dev: *Device, cmd: hal.Commands, ts: ?encoder.TimestampWrites
     }
     for (rest) |command| switch (command) {
         .end_render_pass, .end_compute_pass => break,
-        .write_timestamp => |q| resets.add(q.set, q.index),
+        .write_timestamp, .begin_occlusion_query => |q| resets.add(q.set, q.index),
         else => {},
     };
     resets.flush();
@@ -721,6 +721,8 @@ pub fn record(dev: *Device, cmd: hal.Commands, cbs: []const *encoder.CommandBuff
                     pass_timestamps = null;
                 },
                 .write_timestamp => |q| writeTimestamp(dev, cmd, q.set, q.index),
+                .begin_occlusion_query => |q| dev.hal.beginOcclusionQuery(cmd, &q.set.hal.?, q.index),
+                .end_occlusion_query => |q| dev.hal.endOcclusionQuery(cmd, &q.set.hal.?, q.index),
                 .set_compute_pipeline => |p| compute.pipeline = p,
                 .set_bind_group => |g| if (in_render) {
                     render.groups[g.index] = g.group;

@@ -530,6 +530,12 @@ The lowering of N6 (`native-features.md`, "Slices"), which landed after B7.
 - `fake_d3d12.zig`: `ID3D12Device1` (`Config.device1`) with `CreatePipelineLibrary` only, and a library that keeps names, loads a state it holds by making it again from the description, refuses a name it holds when stored, and serialises the names; bytes not its own are a violation; `Config.library_seed_result` refuses a seed, and `fail_method` fails `CreatePipelineLibrary` or `Serialize`.
 - Tests (`d3d12/pipeline_cache_tests.zig`): states missed and stored on a cached device, none without; a serialised library seeds the next device, which loads both states and stores none; damaged, cut and another adapter's bytes start an empty library with no error; a refused seed gives an empty library; no `ID3D12Device1` or a failed creation, and a failed serialisation, give bytes with no data. On the Arc and WARP with the debug layer on, the GPU test of `native-features.md` (N9).
 
+## N10 as built
+
+- An occlusion set is a query heap of type `OCCLUSION` (`d3d12/device.zig`, `QuerySet.kind`); a query is `BeginQuery` and `EndQuery` of `BINARY_OCCLUSION` (`d3d12/commands.zig`), which answers 0 or 1, and `ResolveQueryData` takes the set's type. As with timestamps, nothing resets a query.
+- `fake_d3d12.zig` makes occlusion heaps, checks that a list opens one binary occlusion query at a time and ends the one it opened, counts each draw or `ExecuteIndirect` a query brackets as passing, and resolves a query to 0 or 1.
+- Tests: the `occlusionQueries` scenario leaves the same values on the D3D12 fake as on the Vulkan fake, and runs on the Arc and WARP with the debug layer on; the occlusion check of `native-features.md` (N10) on the D3D12 and WARP legs.
+
 ## Owner ruling (2026-12-06)
 
 A default Windows build carries both backends from D8 on. `-Dgpu-backends` picks the set at build time (`vulkan`, `d3d12` or `vulkan,d3d12`), and `backend_type` pins one at run time.

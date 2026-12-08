@@ -6,6 +6,7 @@ const sync = @import("wgz_input").sync;
 const Headless = @import("headless.zig");
 const wgz_shaders = @import("wgz_shaders");
 const timing_check = @import("timing_check.zig");
+const occlusion_check = @import("occlusion_check.zig");
 
 const alloc = std.testing.allocator;
 
@@ -1427,6 +1428,62 @@ test "pipeline cache: a device's cache seeds the next, whose pipelines work as b
         defer alloc.free(again);
         try std.testing.expect(again.len > 32);
         try std.testing.expectEqual(@as(usize, 0), next.error_count);
+    }
+}
+
+test "occlusion: a draw behind the depth buffer resolves to zero and one in front of it to nonzero" {
+    var h: Headless = undefined;
+    try startHeadless(&h, .{});
+    defer h.deinit();
+    var run: occlusion_check.OcclusionCheck = undefined;
+    try run.start(h.device, h.queue, null);
+    defer run.deinit();
+    var polls: u32 = 0;
+    const v = while (polls < 100) : (polls += 1) {
+        _ = h.device.poll(true);
+        if (run.result()) |v| break v;
+    } else return error.NoOcclusionResult;
+    errdefer std.debug.print("occlusion check: covered {d}, visible {d}\n", .{ v.covered, v.visible });
+    try std.testing.expect(v.ok());
+    try std.testing.expectEqual(@as(usize, 0), h.error_count);
+}
+
+test "occlusion: nested queries, a query without a set and an end without a begin are validation errors" {
+    if (!gpu.validates) return error.SkipZigTest;
+    var h: Headless = undefined;
+    try startHeadless(&h, .{});
+    defer h.deinit();
+    const tex = try h.device.createTexture(.{ .size = .{ .width = 4, .height = 4 }, .format = .rgba8_unorm, .usage = .{ .render_attachment = true } });
+    defer tex.deinit();
+    const view = try tex.createView(.{});
+    defer view.deinit();
+    const set = try h.device.createQuerySet(.{ .type = .occlusion, .count = 2 });
+    defer set.deinit();
+    const Misuse = enum { nested, no_set, unmatched_end };
+    for (std.enums.values(Misuse), 1..) |misuse, errors| {
+        const enc = try h.device.createCommandEncoder(null);
+        defer enc.deinit();
+        const attachments = [_]gpu.RenderPassColorAttachment{.clear(view, .{ .a = 1 })};
+        const pass = try enc.beginRenderPass(.{ .color_attachments = &attachments, .occlusion_query_set = if (misuse == .no_set) null else set });
+        switch (misuse) {
+            .nested => {
+                pass.beginOcclusionQuery(0);
+                pass.beginOcclusionQuery(1);
+                pass.endOcclusionQuery();
+            },
+            .no_set => {
+                pass.beginOcclusionQuery(0);
+                pass.endOcclusionQuery();
+            },
+            .unmatched_end => pass.endOcclusionQuery(),
+        }
+        pass.end();
+        pass.deinit();
+        const cb = enc.finish() catch null;
+        if (cb) |b| b.deinit();
+        _ = h.device.poll(true);
+        h.instance.processEvents();
+        try std.testing.expectEqual(errors, h.error_count);
     }
 }
 

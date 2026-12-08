@@ -1,6 +1,7 @@
-//! Query sets (`docs/design/vulkan-backend.md`, slice c5). The port has timestamp query sets only: one is the backend's set of
-//! timestamp queries (`hal.QuerySet`; a `VkQueryPool` on Vulkan), written by a render pass's `timestampWrites` and copied out by
-//! `resolveQuerySet`. Occlusion sets are refused with an error that says so (nothing wgz or its consumers use needs them).
+//! Query sets (`docs/design/vulkan-backend.md`, slice c5; occlusion sets, `docs/design/native-features.md`, N10). A set is the
+//! backend's set of queries of its type (`hal.QuerySet`; a `VkQueryPool` on Vulkan, a query heap on D3D12): timestamps, written by a
+//! pass's `timestampWrites` and inside passes, or occlusion queries, which a render pass that names the set brackets draws with.
+//! `resolveQuerySet` copies either out.
 //!
 //! `Destroy` marks the set destroyed at once and hands its pool to the device's deferred frees, keyed by the serial of the last
 //! submission that wrote it. A command buffer holds a reference to every set it writes or resolves until its submission retires, so the
@@ -27,14 +28,14 @@ pub const result_bytes: u64 = 8;
 /// `WGPU_QUERY_SET_INDEX_UNDEFINED`: a pass's begin or end index that writes nothing.
 pub const undefined_index: u32 = std.math.maxInt(u32);
 
-/// Why `desc` is no query set the port can make, or null. `has_feature` is whether the device was made with `timestamp_query`.
+/// Why `desc` is no query set the port can make, or null. `has_feature` is whether the device was made with `timestamp_query`,
+/// which a timestamp set needs; an occlusion set needs no feature.
 pub fn descriptorProblem(desc: *const c.WGPUQuerySetDescriptor, has_feature: bool) ?events.Message {
     switch (desc.type) {
-        c.WGPUQueryType_Timestamp => {},
-        c.WGPUQueryType_Occlusion => return .init("occlusion query sets are not supported by the port"),
+        c.WGPUQueryType_Timestamp => if (!has_feature) return .init("a timestamp query set needs the timestamp-query feature on the device"),
+        c.WGPUQueryType_Occlusion => {},
         else => return .print("the query type {d} names no query type", .{desc.type}),
     }
-    if (!has_feature) return .init("a timestamp query set needs the timestamp-query feature on the device");
     if (desc.count == 0 or desc.count > max_count) return .print("the count {d} is not from 1 to {d}", .{ desc.count, max_count });
     return null;
 }
@@ -45,6 +46,8 @@ pub const QuerySet = struct {
     device: *Device,
     /// The number of queries; kept by an invalid set too, as the getter answers it.
     count: u32,
+    /// What its queries count.
+    type: hal.QueryType,
     /// The backend's queries; null for an invalid or destroyed set.
     hal: ?hal.QuerySet = null,
     /// The serial of the last submission that uses the pool (guarded by the device mutex).
@@ -55,7 +58,7 @@ pub const QuerySet = struct {
     /// A query set for `desc`: valid, or invalid after reporting why. Only failing to allocate the struct itself fails.
     pub fn create(dev: *Device, desc: *const c.WGPUQuerySetDescriptor) Allocator.Error!*QuerySet {
         const self = try dev.gpa().create(QuerySet);
-        self.* = .{ .object = .init(.query_set), .device = dev, .count = desc.count };
+        self.* = .{ .object = .init(.query_set), .device = dev, .count = desc.count, .type = if (desc.type == c.WGPUQueryType_Occlusion) .occlusion else .timestamp };
         object.retain(dev);
         var lost: ?events.Entry = null;
         var problem: ?events.Message = null;
@@ -66,7 +69,7 @@ pub const QuerySet = struct {
             dev.fail(.validation, op_name, "{s}", .{m.text()});
         } else {
             dev.mutex.lock();
-            if (dev.createQuerySetLocked(desc.count)) |q| {
+            if (dev.createQuerySetLocked(self.type, desc.count)) |q| {
                 self.hal = q;
             } else |e| {
                 if (e == error.DeviceLost) dev.loseOnError("creating a query set", e, &lost) else problem = .print("cannot create the query set: {t}", .{e});
@@ -121,7 +124,7 @@ pub const QuerySet = struct {
 
 const testing = std.testing;
 
-test "a descriptor is a timestamp set of 1 to 4096 queries on a device with the feature" {
+test "a descriptor is a set of 1 to 4096 queries, a timestamp set on a device with the feature and an occlusion set on any" {
     var d: c.WGPUQuerySetDescriptor = .{ .type = c.WGPUQueryType_Timestamp, .count = 4 };
     try testing.expect(descriptorProblem(&d, true) == null);
     d.count = max_count;
@@ -133,7 +136,9 @@ test "a descriptor is a timestamp set of 1 to 4096 queries on a device with the 
     d.count = 4;
     try testing.expectEqualStrings("a timestamp query set needs the timestamp-query feature on the device", descriptorProblem(&d, false).?.text());
     d.type = c.WGPUQueryType_Occlusion;
-    try testing.expectEqualStrings("occlusion query sets are not supported by the port", descriptorProblem(&d, true).?.text());
+    try testing.expect(descriptorProblem(&d, false) == null);
+    d.count = 0;
+    try testing.expectEqualStrings("the count 0 is not from 1 to 4096", descriptorProblem(&d, false).?.text());
     d.type = 0x77;
     try testing.expectEqualStrings("the query type 119 names no query type", descriptorProblem(&d, true).?.text());
 }

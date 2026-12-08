@@ -39,8 +39,8 @@ pub const Texture = d3d_texture.Texture;
 pub const TextureView = d3d_texture.TextureView;
 pub const Sampler = binding.Sampler;
 pub const ShaderModule = d3d_pipeline.ShaderModule;
-/// A query set: a timestamp query heap. D3D12's queries need no reset.
-pub const QuerySet = struct { heap: *dc.ID3D12QueryHeap, count: u32 };
+/// A query set: a timestamp or an occlusion query heap. D3D12's queries need no reset.
+pub const QuerySet = struct { heap: *dc.ID3D12QueryHeap, count: u32, kind: hal.QueryType };
 /// What a submission and a present wait on: nothing, the queue keeps their order.
 pub const Semaphore = void;
 pub const BindGroupLayout = binding.BindGroupLayout;
@@ -530,10 +530,10 @@ pub const Device = struct {
         return d3d_pipeline.createRenderPipeline(self.device, self.pipelineLibrary(), src);
     }
 
-    /// A query set of `count` timestamps: a timestamp query heap.
-    pub fn createQuerySet(self: *Device, count: u32) hal.Error!QuerySet {
-        const desc: dc.D3D12_QUERY_HEAP_DESC = .{ .Type = dc.D3D12_QUERY_HEAP_TYPE_TIMESTAMP, .Count = count };
-        return .{ .heap = try create(dc.ID3D12QueryHeap, self.device, "CreateQueryHeap", .{&desc}, &d3d.iid.ID3D12QueryHeap), .count = count };
+    /// A query set of `count` queries of `kind`: a timestamp or an occlusion query heap.
+    pub fn createQuerySet(self: *Device, kind: hal.QueryType, count: u32) hal.Error!QuerySet {
+        const desc: dc.D3D12_QUERY_HEAP_DESC = .{ .Type = if (kind == .occlusion) dc.D3D12_QUERY_HEAP_TYPE_OCCLUSION else dc.D3D12_QUERY_HEAP_TYPE_TIMESTAMP, .Count = count };
+        return .{ .heap = try create(dc.ID3D12QueryHeap, self.device, "CreateQueryHeap", .{&desc}, &d3d.iid.ID3D12QueryHeap), .count = count, .kind = kind };
     }
 
     /// Releases a query set's heap; the GPU no longer uses it.
@@ -876,6 +876,10 @@ pub const Device = struct {
     pub const writeTimestamp = d3d_commands.writeTimestamp;
     /// `d3d12/commands.zig`.
     pub const resetQueries = d3d_commands.resetQueries;
+    /// `d3d_commands.beginOcclusionQuery`, as a method.
+    pub const beginOcclusionQuery = d3d_commands.beginOcclusionQuery;
+    /// `d3d_commands.endOcclusionQuery`, as a method.
+    pub const endOcclusionQuery = d3d_commands.endOcclusionQuery;
     /// `d3d12/commands.zig`.
     pub const copyQueryResults = d3d_commands.copyQueryResults;
 

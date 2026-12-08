@@ -260,6 +260,8 @@ pub const Seen = struct {
     indirect_records: u32 = 0,
     timestamps: u32 = 0,
     query_copies: u32 = 0,
+    /// Occlusion queries begun when their lists executed.
+    occlusion_queries: u32 = 0,
     /// Pipeline libraries live and made; the states the bytes of the last one made held (null for none); and the states looked
     /// up and found, looked up and missed, and stored.
     live_libraries: i32 = 0,
@@ -711,9 +713,14 @@ const ListObj = struct {
     topology: u32 = 0,
     vertex: [16]?VertexView = @splat(null),
     index: ?IndexView = null,
+    /// The occlusion query begun and not yet ended.
+    active_query: ?QueryRef = null,
     /// What it recorded since its last reset, executed in order by `ExecuteCommandLists`.
     cmds: std.ArrayList(Cmd) = .empty,
 };
+
+/// A query of a heap, as the query commands name it.
+const QueryRef = struct { heap: usize, index: u32 };
 
 /// A vertex buffer view as set: the buffer, where it starts in it, how much of it, and the stride.
 const VertexView = struct { res: usize, offset: u64, size: u32, stride: u32 };
@@ -752,6 +759,8 @@ const Cmd = union(enum) {
     draw: Draw,
     resolve: struct { dst: usize, dst_sub: u32, src: usize, src_sub: u32, format: dc.DXGI_FORMAT },
     timestamp: struct { heap: usize, index: u32 },
+    begin_query: QueryRef,
+    end_query: QueryRef,
     indirect: Indirect,
     resolve_queries: struct { heap: usize, first: u32, count: u32, dst: usize, offset: u64 },
     discard: struct { res: usize, sub: u32 },
@@ -1135,6 +1144,7 @@ fn listReset(this: [*c]dc.ID3D12GraphicsCommandList, allocator: [*c]dc.ID3D12Com
     l.pso = null;
     l.compute_args = @splat(null);
     l.constants = null;
+    l.active_query = null;
     return d3d.S_OK;
 }
 
@@ -1190,6 +1200,7 @@ const list_vtbl: dc.ID3D12GraphicsCommandListVtbl = .{
     .DrawIndexedInstanced = drawIndexedInstanced,
     .OMSetBlendFactor = setBlendFactor,
     .ResolveSubresource = resolveSubresource,
+    .BeginQuery = beginQuery,
     .EndQuery = endQuery,
     .ResolveQueryData = resolveQueryData,
     .ExecuteIndirect = executeIndirect,
@@ -2680,6 +2691,8 @@ const QueryHeapObj = struct {
     com: dc.ID3D12QueryHeap = .{ .lpVtbl = @constCast(&query_heap_vtbl) },
     used: bool = false,
     count: u32 = 0,
+    /// An occlusion heap; a timestamp heap otherwise.
+    occlusion: bool = false,
     /// Each query's value, and whether a list executed so far wrote it.
     values: []u64 = &.{},
     written: []bool = &.{},
@@ -2690,15 +2703,20 @@ const QueryHeapObj = struct {
 };
 var query_heaps: [8]QueryHeapObj = @splat(.{});
 
+/// The occlusion query running on the fake GPU, and what passed so far: the fake runs no shader, so each draw counts as one.
+var occlusion_run: ?struct { query: QueryRef, passed: u64 = 0 } = null;
+
 /// The value the next timestamp takes: ticks, one apart.
 var clock: u64 = 1000;
 
 fn createQueryHeap(_: [*c]dc.ID3D12Device, desc: [*c]const dc.D3D12_QUERY_HEAP_DESC, riid: [*c]const dc.IID, out: [*c]?*anyopaque) callconv(.c) HRESULT {
-    if (gpu.bad(!d3d.sameGuid(riid, &d3d.iid.ID3D12QueryHeap) or desc.*.Type != dc.D3D12_QUERY_HEAP_TYPE_TIMESTAMP or desc.*.Count == 0 or desc.*.NodeMask != 0, @src())) return d3d.E_INVALIDARG;
+    const occlusion = desc.*.Type == dc.D3D12_QUERY_HEAP_TYPE_OCCLUSION;
+    if (gpu.bad(!d3d.sameGuid(riid, &d3d.iid.ID3D12QueryHeap) or (desc.*.Type != dc.D3D12_QUERY_HEAP_TYPE_TIMESTAMP and !occlusion) or desc.*.Count == 0 or desc.*.NodeMask != 0, @src())) return d3d.E_INVALIDARG;
     if (fails("CreateQueryHeap")) return d3d.E_OUTOFMEMORY;
     const i = take(&query_heaps);
     const h = &query_heaps[i];
     h.count = desc.*.Count;
+    h.occlusion = occlusion;
     h.values = std.heap.page_allocator.alloc(u64, h.count) catch @panic("fake_d3d12: out of memory");
     h.written = std.heap.page_allocator.alloc(bool, h.count) catch @panic("fake_d3d12: out of memory");
     @memset(h.written, false);
@@ -2724,11 +2742,31 @@ fn queryHeapRelease(this: [*c]dc.ID3D12QueryHeap) callconv(.c) c_ulong {
 
 const query_heap_vtbl: dc.ID3D12QueryHeapVtbl = .{ .Release = queryHeapRelease };
 
-/// Records a timestamp write: a live timestamp heap, a query it has.
+/// The query type the port writes and resolves the queries of heap `i` as: timestamps, or binary occlusion.
+fn heapQueryType(i: usize) dc.D3D12_QUERY_TYPE {
+    return if (query_heaps[i].occlusion) dc.D3D12_QUERY_TYPE_BINARY_OCCLUSION else dc.D3D12_QUERY_TYPE_TIMESTAMP;
+}
+
+/// Records the start of a binary occlusion query of a live occlusion heap, inside a pass, while no other is open in the list.
+fn beginQuery(this: [*c]dc.ID3D12GraphicsCommandList, heap: [*c]dc.ID3D12QueryHeap, kind: dc.D3D12_QUERY_TYPE, index: dc.UINT) callconv(.c) void {
+    const l = recording(this) orelse return;
+    const i = queryHeapIndex(heap);
+    if (gpu.bad(!query_heaps[i].used or !query_heaps[i].occlusion or kind != dc.D3D12_QUERY_TYPE_BINARY_OCCLUSION or index >= query_heaps[i].count or l.active_query != null, @src())) return;
+    l.active_query = .{ .heap = i, .index = index };
+    record(l, .{ .begin_query = .{ .heap = i, .index = index } });
+}
+
+/// Records a timestamp write (a live timestamp heap, a query it has), or the end of the open occlusion query.
 fn endQuery(this: [*c]dc.ID3D12GraphicsCommandList, heap: [*c]dc.ID3D12QueryHeap, kind: dc.D3D12_QUERY_TYPE, index: dc.UINT) callconv(.c) void {
     const l = recording(this) orelse return;
     const i = queryHeapIndex(heap);
-    if (gpu.bad(!query_heaps[i].used or kind != dc.D3D12_QUERY_TYPE_TIMESTAMP or index >= query_heaps[i].count, @src())) return;
+    if (gpu.bad(!query_heaps[i].used or kind != heapQueryType(i) or index >= query_heaps[i].count, @src())) return;
+    if (query_heaps[i].occlusion) {
+        const open = l.active_query orelse return gpu.violate(@src());
+        if (gpu.bad(open.heap != i or open.index != index, @src())) return;
+        l.active_query = null;
+        return record(l, .{ .end_query = .{ .heap = i, .index = index } });
+    }
     record(l, .{ .timestamp = .{ .heap = i, .index = index } });
 }
 
@@ -2737,7 +2775,7 @@ fn resolveQueryData(this: [*c]dc.ID3D12GraphicsCommandList, heap: [*c]dc.ID3D12Q
     const l = recording(this) orelse return;
     const i = queryHeapIndex(heap);
     const d = liveResource(dst) orelse return;
-    if (gpu.bad(!query_heaps[i].used or kind != dc.D3D12_QUERY_TYPE_TIMESTAMP or count == 0 or first + count > query_heaps[i].count or !resources[d].buffer or offset % 8 != 0 or offset + count * 8 > gpu.bufs[resources[d].slot].size, @src())) return;
+    if (gpu.bad(!query_heaps[i].used or kind != heapQueryType(i) or count == 0 or first + count > query_heaps[i].count or !resources[d].buffer or offset % 8 != 0 or offset + count * 8 > gpu.bufs[resources[d].slot].size, @src())) return;
     record(l, .{ .resolve_queries = .{ .heap = i, .first = first, .count = count, .dst = d, .offset = offset } });
 }
 
@@ -2761,7 +2799,9 @@ fn runResolveQueries(rq: @FieldType(Cmd, "resolve_queries")) void {
     for (0..rq.count) |k| {
         const q = rq.first + k;
         if (gpu.bad(!h.written[q], @src())) return;
-        std.mem.writeInt(u64, bytes[k * 8 ..][0..8], h.values[q], .little);
+        // A binary occlusion query resolves to 0 or 1.
+        const v = if (h.occlusion) @intFromBool(h.values[q] != 0) else h.values[q];
+        std.mem.writeInt(u64, bytes[k * 8 ..][0..8], v, .little);
     }
     seen.query_copies += 1;
 }
@@ -3251,10 +3291,26 @@ fn run(cmd: Cmd) void {
         .dispatch => |dis| runDispatch(dis),
         .targets => |tg| runTargets(tg),
         .blend_factor => |f| seen.blend_factor = f,
-        .draw => |d| runDraw(d),
+        .draw => |d| {
+            runDraw(d);
+            if (occlusion_run) |*o| o.passed += 1;
+        },
         .resolve => |rs| runResolve(rs),
         .timestamp => |ts| runTimestamp(ts),
-        .indirect => |ind| runIndirect(ind),
+        .begin_query => |q| {
+            query_heaps[q.heap].touched = true;
+            occlusion_run = .{ .query = q };
+            seen.occlusion_queries += 1;
+        },
+        .end_query => |q| if (occlusion_run) |o| {
+            query_heaps[q.heap].values[q.index] = o.passed;
+            query_heaps[q.heap].written[q.index] = true;
+            occlusion_run = null;
+        },
+        .indirect => |ind| {
+            runIndirect(ind);
+            if (occlusion_run) |*o| o.passed += 1;
+        },
         .resolve_queries => |rq| runResolveQueries(rq),
         .discard => |dis| {
             const r = &resources[dis.res];
@@ -3822,6 +3878,7 @@ pub fn reset(c: Config) void {
         std.heap.page_allocator.free(h.written);
     }
     query_heaps = @splat(.{});
+    occlusion_run = null;
     open_pass = null;
     pending_count = 0;
     clock = 1000;

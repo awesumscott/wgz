@@ -436,6 +436,42 @@ fn insidePassTimestamps(g: Gpu, out: []u8) !usize {
     return 0;
 }
 
+/// A pass whose occlusion set's query 0 brackets one point and query 2 nothing, resolved with query 1, which nothing wrote: zero or
+/// not, as bytes (Vulkan counts samples, D3D12's binary queries answer 1), are 1, 0, 0. The fakes count a draw as passing.
+fn occlusionQueries(g: Gpu, out: []u8) !usize {
+    const tex = g.texture(.{ .width = 16, .height = 4 });
+    defer port.wgpuTextureRelease(tex);
+    const view = viewOf(tex);
+    defer port.wgpuTextureViewRelease(view);
+    const p = g.pipeline(.{ .code = shaders.index_points, .topology = c.WGPUPrimitiveTopology_PointList });
+    defer port.wgpuRenderPipelineRelease(p);
+    const set = port.wgpuDeviceCreateQuerySet(g.dev, &.{ .type = c.WGPUQueryType_Occlusion, .count = 3 });
+    defer port.wgpuQuerySetRelease(set);
+    const dst = g.buffer(c.WGPUBufferUsage_QueryResolve | c.WGPUBufferUsage_CopySrc, 256);
+    defer port.wgpuBufferRelease(dst);
+    const rb = g.buffer(map_read, 24);
+    defer port.wgpuBufferRelease(rb);
+    const enc = port.wgpuDeviceCreateCommandEncoder(g.dev, null);
+    const att = [_]c.WGPURenderPassColorAttachment{color(view, c.WGPULoadOp_Clear, c.WGPUStoreOp_Store, .{})};
+    const pass = port.wgpuCommandEncoderBeginRenderPass(enc, &.{ .colorAttachmentCount = 1, .colorAttachments = &att, .occlusionQuerySet = set }).?;
+    port.wgpuRenderPassEncoderSetPipeline(pass, p);
+    port.wgpuRenderPassEncoderBeginOcclusionQuery(pass, 0);
+    port.wgpuRenderPassEncoderDraw(pass, 1, 1, 0, 0);
+    port.wgpuRenderPassEncoderEndOcclusionQuery(pass);
+    port.wgpuRenderPassEncoderBeginOcclusionQuery(pass, 2);
+    port.wgpuRenderPassEncoderEndOcclusionQuery(pass);
+    end(pass);
+    port.wgpuCommandEncoderResolveQuerySet(enc, set, 0, 3, dst, 0);
+    port.wgpuCommandEncoderCopyBufferToBuffer(enc, dst, 0, rb, 0, 24);
+    g.submit(enc);
+    var bytes: [24]u8 align(8) = undefined;
+    try g.read(rb, &bytes);
+    try g.noErrors();
+    for (std.mem.bytesAsSlice(u64, &bytes), out[0..3]) |v, *o| o.* = @intFromBool(v != 0);
+    try t.expectEqualSlices(u8, &.{ 1, 0, 0 }, out[0..3]);
+    return 3;
+}
+
 /// What a pass scenario left in the fake's logs, in the terms both fakes share, and the texels it read back.
 const Logged = struct {
     passes: u32,
@@ -503,6 +539,8 @@ test "every pass scenario leaves the same pass log, draw log and texels on the D
     try sameOnBoth(drawPass, &.{});
     try sameOnBoth(passTimestamps, &timestamp_feature);
     try sameOnBoth(insidePassTimestamps, &inside_feature);
+    try sameOnBoth(occlusionQueries, &.{});
+    try t.expectEqual(@as(u32, 2), fake.seen.occlusion_queries);
 }
 
 // ---------------------------------------------------------------- render scenarios on every device
@@ -1067,8 +1105,9 @@ test "render scenarios on the system's D3D12, on the GPU and on WARP (skips off 
             std.debug.print("on {s}\n", .{if (options.forceFallbackAdapter != 0) "WARP" else "the GPU"});
             return e;
         };
-        var buf: [1]u8 = undefined;
+        var buf: [3]u8 = undefined;
         _ = try passTimestamps(.ofD3d(&rig), &buf);
+        _ = try occlusionQueries(.ofD3d(&rig), &buf);
     }
     for ([_]c.WGPURequestAdapterOptions{ bt.d3d12_only, bt.warp_only }) |options| {
         var rig: Rig = undefined;

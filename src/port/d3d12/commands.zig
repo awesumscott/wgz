@@ -564,10 +564,26 @@ pub fn writeTimestamp(_: *Device, cmd: Commands, set: *const hal.QuerySet, index
     d3d.invoke(cmd.list, "EndQuery", .{ set.d3d12.heap, dc.D3D12_QUERY_TYPE_TIMESTAMP, index });
 }
 
+/// Starts occlusion query `index` of `set` as a binary occlusion query: WebGPU promises only zero or not, which D3D12 answers as
+/// 0 or 1.
+pub fn beginOcclusionQuery(_: *Device, cmd: Commands, set: *const hal.QuerySet, index: u32) void {
+    d3d.invoke(cmd.list, "BeginQuery", .{ set.d3d12.heap, dc.D3D12_QUERY_TYPE_BINARY_OCCLUSION, index });
+}
+
+/// Ends occlusion query `index` of `set`.
+pub fn endOcclusionQuery(_: *Device, cmd: Commands, set: *const hal.QuerySet, index: u32) void {
+    d3d.invoke(cmd.list, "EndQuery", .{ set.d3d12.heap, dc.D3D12_QUERY_TYPE_BINARY_OCCLUSION, index });
+}
+
+/// The query type the queries of `set` are written and resolved as.
+fn queryType(set: *const hal.QuerySet) dc.D3D12_QUERY_TYPE {
+    return if (set.d3d12.kind == .occlusion) dc.D3D12_QUERY_TYPE_BINARY_OCCLUSION else dc.D3D12_QUERY_TYPE_TIMESTAMP;
+}
+
 /// Nothing: a D3D12 query needs no reset before it is written again.
 pub fn resetQueries(_: *Device, _: Commands, _: *const hal.QuerySet, _: u32, _: u32) void {}
 
-/// Copies `count` written timestamps of `set` from `first` into `dst` at `offset` (in `COPY_DEST`), 64 bits each.
+/// Copies `count` written queries of `set` from `first` into `dst` at `offset` (in `COPY_DEST`), 64 bits each.
 pub fn copyQueryResults(_: *Device, cmd: Commands, set: *const hal.QuerySet, first: u32, count: u32, dst: *const hal.Buffer, offset: u64) void {
-    d3d.invoke(cmd.list, "ResolveQueryData", .{ set.d3d12.heap, dc.D3D12_QUERY_TYPE_TIMESTAMP, first, count, dst.d3d12.resource, offset });
+    d3d.invoke(cmd.list, "ResolveQueryData", .{ set.d3d12.heap, queryType(set), first, count, dst.d3d12.resource, offset });
 }

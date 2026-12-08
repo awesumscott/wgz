@@ -85,6 +85,8 @@ pub const RenderPass = struct {
     height: u32,
     samples: u32 = 1,
     timestamps: ?TimestampWrites = null,
+    /// The occlusion query set the pass's `beginOcclusionQuery` writes (a reference is held).
+    occlusion: ?*QuerySet = null,
 };
 
 /// A `resolveQuerySet`, as recorded. `written` has one entry per resolved query: whether something wrote it earlier in the command
@@ -124,6 +126,10 @@ pub const Command = union(enum) {
     /// A timestamp written inside a pass (`timestamp_query_inside_passes`). The pass's start resets the query, as Vulkan allows no
     /// reset inside a render pass.
     write_timestamp: PassQuery,
+    /// An occlusion query begun inside a render pass, reset (as a timestamp written inside one) at the pass's start.
+    begin_occlusion_query: PassQuery,
+    /// The end of the occlusion query begun last in the pass.
+    end_occlusion_query: PassQuery,
     set_compute_pipeline: *ComputePipeline,
     set_bind_group: struct { index: u32, group: *BindGroup },
     /// Bytes of the pass's immediates from `offset`, held in the command (`len` of them, at most `max_immediate_size`, which
@@ -229,7 +235,7 @@ const WrittenQueries = struct {
     bits: []bool,
 };
 
-/// A query a pass writes: one of its own timestamp writes or a timestamp written inside it.
+/// A query a pass writes: one of its own timestamp writes, a timestamp written inside it or an occlusion query.
 pub const PassQuery = struct {
     set: *QuerySet,
     index: u32,
@@ -333,6 +339,7 @@ pub fn timestampWritesProblem(dev: *const Device, tw: *const c.WGPUPassTimestamp
     const set: *const QuerySet = object.cast(QuerySet, handle, op);
     if (set.stateProblem()) |m| return .print("the timestamp writes' query set: {s}", .{m});
     if (set.device != dev) return .init("the timestamp writes' query set belongs to another device than the encoder");
+    if (set.type != .timestamp) return .init("the timestamp writes' query set is not a timestamp set");
     const begin = tw.beginningOfPassWriteIndex;
     const end = tw.endOfPassWriteIndex;
     if (begin == query_mod.undefined_index and end == query_mod.undefined_index) return .init("the timestamp writes give neither a beginning nor an end index");
@@ -345,6 +352,12 @@ pub fn timestampWritesProblem(dev: *const Device, tw: *const c.WGPUPassTimestamp
 /// Why a render pass descriptor is not allowed, or null. A descriptor with something the port does not do yet is reported as such.
 pub fn renderPassProblem(dev: *const Device, desc: *const c.WGPURenderPassDescriptor) ?events.Message {
     if (desc.timestampWrites) |tw| if (timestampWritesProblem(dev, tw, "wgpuCommandEncoderBeginRenderPass")) |m| return m;
+    if (desc.occlusionQuerySet) |handle| {
+        const set: *const QuerySet = object.cast(QuerySet, handle, "wgpuCommandEncoderBeginRenderPass");
+        if (set.stateProblem()) |m| return .print("the occlusion query set: {s}", .{m});
+        if (set.device != dev) return .init("the occlusion query set belongs to another device than the encoder");
+        if (set.type != .occlusion) return .init("the occlusion query set is not an occlusion set");
+    }
     if (desc.colorAttachmentCount == 0 and desc.depthStencilAttachment == null) return .init("a render pass has at least one attachment");
     if (desc.colorAttachmentCount > dev.limits.maxColorAttachments) return .print("{d} color attachments are above maxColorAttachments {d}", .{ desc.colorAttachmentCount, dev.limits.maxColorAttachments });
     var width: u32 = 0;
@@ -608,7 +621,7 @@ pub const CommandEncoder = struct {
         var resolves: usize = 0;
         const given = carray.slice(desc.colorAttachments, n);
         for (given) |att| resolves += @intFromBool(att.resolveTarget != null);
-        if (!self.reserve(n + resolves + @intFromBool(desc.depthStencilAttachment != null) + 1)) return pass;
+        if (!self.reserve(n + resolves + @intFromBool(desc.depthStencilAttachment != null) + @intFromBool(desc.occlusionQuerySet != null) + 1)) return pass;
         self.pass_queries.clearRetainingCapacity();
         const timestamps = self.noteTimestamps(desc.timestampWrites, "wgpuCommandEncoderBeginRenderPass") orelse if (desc.timestampWrites != null) return pass else null;
         var width: u32 = 0;
@@ -661,7 +674,12 @@ pub const CommandEncoder = struct {
             object.retain(view);
             self.refs.appendAssumeCapacity(.{ .view = view });
         }
-        self.commands.appendAssumeCapacity(.{ .begin_render_pass = .{ .colors = colors, .depth = depth, .width = width, .height = height, .samples = samples, .timestamps = timestamps } });
+        const occlusion: ?*QuerySet = if (desc.occlusionQuerySet) |h| object.cast(QuerySet, h, "wgpuCommandEncoderBeginRenderPass") else null;
+        if (occlusion) |set| {
+            object.retain(set);
+            self.refs.appendAssumeCapacity(.{ .query_set = set });
+        }
+        self.commands.appendAssumeCapacity(.{ .begin_render_pass = .{ .colors = colors, .depth = depth, .width = width, .height = height, .samples = samples, .timestamps = timestamps, .occlusion = occlusion } });
         self.pass_open = true;
         self.pass_name = "render";
         pass.recording = true;
@@ -670,6 +688,7 @@ pub const CommandEncoder = struct {
         pass.samples = samples;
         pass.width = width;
         pass.height = height;
+        pass.occlusion = occlusion;
         return pass;
     }
 
@@ -933,6 +952,9 @@ pub const RenderPassEncoder = struct {
     bound_texture_count: usize = 0,
     /// How many debug groups are open.
     debug_depth: u32 = 0,
+    /// The pass's occlusion query set, and the query of it that is open (begun and not yet ended).
+    occlusion: ?*QuerySet = null,
+    occlusion_open: ?u32 = null,
     /// The 4-byte slots of immediates `setImmediates` has set in this pass.
     immediate_slots: u32 = 0,
 
@@ -1211,6 +1233,34 @@ pub const RenderPassEncoder = struct {
         self.encoder.writePassTimestamp(op, set, index);
     }
 
+    /// `wgpuRenderPassEncoderBeginOcclusionQuery`: starts query `index` of the pass's occlusion set. The pass must have one, the
+    /// index must be in it, no other occlusion query may be open (they do not nest) and the pass must not have written that query
+    /// already (a query is written once between resets, which come before the pass).
+    pub fn beginOcclusionQuery(self: *RenderPassEncoder, index: u32) void {
+        const op = "wgpuRenderPassEncoderBeginOcclusionQuery";
+        if (!self.live(op)) return;
+        const enc = self.encoder;
+        const set = self.occlusion orelse return enc.stop(.validation, .init(op ++ ": the pass has no occlusion query set"));
+        if (self.occlusion_open) |open| return enc.stop(.validation, .print(op ++ ": query {d} is still open (occlusion queries do not nest)", .{open}));
+        if (index >= set.count) return enc.stop(.validation, .print(op ++ ": the index {d} is not below the query set's {d} queries", .{ index, set.count }));
+        for (enc.pass_queries.items) |q| if (q.set == set and q.index == index) return enc.stop(.validation, .print(op ++ ": the pass already wrote query {d}", .{index}));
+        if (!enc.reserve(0)) return;
+        if (!enc.notePassQuery(set, index)) return;
+        enc.commands.appendAssumeCapacity(.{ .begin_occlusion_query = .{ .set = set, .index = index } });
+        self.occlusion_open = index;
+    }
+
+    /// `wgpuRenderPassEncoderEndOcclusionQuery`: ends the open occlusion query.
+    pub fn endOcclusionQuery(self: *RenderPassEncoder) void {
+        const op = "wgpuRenderPassEncoderEndOcclusionQuery";
+        if (!self.live(op)) return;
+        const enc = self.encoder;
+        const index = self.occlusion_open orelse return enc.stop(.validation, .init(op ++ ": no occlusion query is open"));
+        if (!enc.reserve(0)) return;
+        enc.commands.appendAssumeCapacity(.{ .end_occlusion_query = .{ .set = self.occlusion.?, .index = index } });
+        self.occlusion_open = null;
+    }
+
     /// `wgpuRenderPassEncoderEnd`: closes the pass and unlocks the encoder. A pass that ends inside a debug group is an error.
     pub fn end(self: *RenderPassEncoder) void {
         const enc = self.encoder;
@@ -1223,6 +1273,7 @@ pub const RenderPassEncoder = struct {
         enc.pass_open = false;
         if (enc.failure != null) return;
         if (self.debug_depth != 0) return enc.stop(.validation, .print("wgpuRenderPassEncoderEnd: {d} debug groups are still open", .{self.debug_depth}));
+        if (self.occlusion_open) |open| return enc.stop(.validation, .print("wgpuRenderPassEncoderEnd: occlusion query {d} is still open", .{open}));
         // `beginRenderPass` reserved the room for the begin command only; the end command may need more.
         enc.commands.append(enc.arena.allocator(), .end_render_pass) catch enc.stop(.out_of_memory, .init("out of memory"));
     }

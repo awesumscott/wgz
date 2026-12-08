@@ -100,7 +100,7 @@ pub fn pipelineOf(rig: *Rig, d: *const Desc) c.WGPURenderPipeline {
 }
 
 /// Everything a draw needs: the shader, an auto-layout pipeline, a uniform group, vertex and index buffers and a target.
-const Scene = struct {
+pub const Scene = struct {
     rig: *Rig,
     mod: c.WGPUShaderModule,
     pipe: c.WGPURenderPipeline,
@@ -112,7 +112,7 @@ const Scene = struct {
     tex: c.WGPUTexture,
     view: c.WGPUTextureView,
 
-    fn init(rig: *Rig) Scene {
+    pub fn init(rig: *Rig) Scene {
         const mod = moduleOf(rig, &tri_entries);
         var d: Desc = undefined;
         d.init(mod, null);
@@ -134,7 +134,7 @@ const Scene = struct {
         };
     }
 
-    fn deinit(self: Scene) void {
+    pub fn deinit(self: Scene) void {
         port.wgpuTextureViewRelease(self.view);
         port.wgpuTextureRelease(self.tex);
         port.wgpuBufferRelease(self.indices);
@@ -147,7 +147,7 @@ const Scene = struct {
     }
 
     /// A pass over the target that clears it, with the pipeline, group and vertex buffer set.
-    fn begin(self: Scene, enc: c.WGPUCommandEncoder) c.WGPURenderPassEncoder {
+    pub fn begin(self: Scene, enc: c.WGPUCommandEncoder) c.WGPURenderPassEncoder {
         const pass = beginOn(enc, self.view, c.WGPULoadOp_Clear);
         port.wgpuRenderPassEncoderSetPipeline(pass, self.pipe);
         port.wgpuRenderPassEncoderSetBindGroup(pass, 0, self.group, 0, null);

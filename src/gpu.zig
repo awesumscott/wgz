@@ -759,6 +759,8 @@ pub const RenderPassDescriptor = struct {
     depth_stencil: ?RenderPassDepthStencilAttachment = null,
     /// Timestamps at the pass boundaries; needs the `timestamp_query` feature.
     timestamp_writes: ?PassTimestampWrites = null,
+    /// The occlusion query set (`QueryType.occlusion`) the pass's `beginOcclusionQuery` writes; core WebGPU, no feature.
+    occlusion_query_set: ?QuerySet = null,
 };
 
 /// Compute pass description.
@@ -1635,6 +1637,7 @@ pub const CommandEncoder = struct {
             .colorAttachments = @ptrCast(d.color_attachments.ptr),
             .depthStencilAttachment = if (d.depth_stencil != null) &dsa else null,
             .timestampWrites = if (d.timestamp_writes != null) &tw else null,
+            .occlusionQuerySet = if (d.occlusion_query_set) |q| q.handle else null,
         };
         return .{ .handle = try made(c.wgpuCommandEncoderBeginRenderPass(self.handle, &cd)) };
     }
@@ -1684,7 +1687,7 @@ pub const CommandEncoder = struct {
 
 /// Records draw commands.
 /// Not wrapped yet (added with a shim entry when a consumer needs one): setBlendConstant (with `BlendFactor.constant`),
-/// insertDebugMarker, occlusion queries, executeBundles.
+/// insertDebugMarker, executeBundles.
 pub const RenderPass = struct {
     handle: NonNull(c.WGPURenderPassEncoder),
 
@@ -1704,6 +1707,16 @@ pub const RenderPass = struct {
     /// Closes the innermost debug group.
     pub fn popDebugGroup(self: RenderPass) void {
         c.wgpuRenderPassEncoderPopDebugGroup(self.handle);
+    }
+    /// Starts query `index` of the pass's `occlusion_query_set`: once resolved it is zero when no sample of the draws until
+    /// `endOcclusionQuery` passed the depth and stencil tests, and nonzero otherwise (a count or 1, as the implementation has it).
+    /// Queries do not nest, and a pass writes each query once.
+    pub fn beginOcclusionQuery(self: RenderPass, index: u32) void {
+        c.wgpuRenderPassEncoderBeginOcclusionQuery(self.handle, index);
+    }
+    /// Ends the open occlusion query.
+    pub fn endOcclusionQuery(self: RenderPass) void {
+        c.wgpuRenderPassEncoderEndOcclusionQuery(self.handle);
     }
     /// Writes a timestamp into query `index` of `qs` when the GPU reaches this point of the pass; needs the
     /// `timestamp_query_inside_passes` feature (native tier). The pass must write nothing else into that query. On a device without

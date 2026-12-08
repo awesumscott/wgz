@@ -347,6 +347,8 @@ pub const Seen = struct {
     last_query_pool_type: vc.VkQueryType = 0,
     last_query_pool_count: u32 = 0,
     query_resets: u32 = 0,
+    /// Occlusion queries begun when their command buffers executed.
+    occlusion_queries: u32 = 0,
     query_copies: u32 = 0,
     /// The last result copy: the stride and flags it was made with, the destination offset and how many queries it covered.
     last_copy_stride: u64 = 0,
@@ -448,6 +450,8 @@ fn traceOp(op: Op, run: *const Run) void {
         },
         .reset_queries => |r| gpu.traceLine("reset queries pool={d} first={d} count={d}", .{ r.pool, r.first, r.count }),
         .write_timestamp => |w| gpu.traceLine("timestamp pool={d} query={d} stage={d}", .{ w.pool, w.query, w.stage }),
+        .begin_query => |q| gpu.traceLine("begin query pool={d} query={d}", .{ q.pool, q.query }),
+        .end_query => |q| gpu.traceLine("end query pool={d} query={d}", .{ q.pool, q.query }),
         .copy_queries => |q| gpu.traceLine("copy queries pool={d} first={d} count={d} dst={d} offset={d} stride={d} flags={d}", .{ q.pool, q.first, q.count, q.dst, q.dst_offset, q.stride, q.flags }),
         else => {},
     }
@@ -823,6 +827,7 @@ fn batch(signal: u64, waits: []const SemWait, bufs: []const vc.VkCommandBuffer, 
             },
             .reset_queries => |q| query_pools[q.pool].inflight = signal,
             .write_timestamp => |q| query_pools[q.pool].inflight = signal,
+            .begin_query, .end_query => |q| query_pools[q.pool].inflight = signal,
             .copy_queries => |q| {
                 query_pools[q.pool].inflight = signal;
                 gpu.bufs[q.dst].inflight = signal;
@@ -1344,6 +1349,7 @@ const impl = struct {
         slot.refs.clearRetainingCapacity();
         slot.state = .initial;
         slot.rendering = false;
+        slot.active_query = null;
         return vc.VK_SUCCESS;
     }
 
@@ -2424,9 +2430,10 @@ const impl = struct {
         if (failNow()) return config.fail_result;
         const i = freeSlot(&query_pools) orelse return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
         const q = info.*;
-        // Only timestamp pools exist, they have queries, and the device must be able to write timestamps.
-        _ = gpu.bad(q.queryType != vc.VK_QUERY_TYPE_TIMESTAMP or q.queryCount == 0 or q.queryCount > max_queries or q.pipelineStatistics != 0 or !timestampsSupported(), @src());
-        query_pools[i] = .{ .used = true, .count = @min(q.queryCount, max_queries) };
+        // Timestamp pools, on a device that writes timestamps, and occlusion pools, with queries.
+        const occlusion = q.queryType == vc.VK_QUERY_TYPE_OCCLUSION;
+        _ = gpu.bad((!occlusion and (q.queryType != vc.VK_QUERY_TYPE_TIMESTAMP or !timestampsSupported())) or q.queryCount == 0 or q.queryCount > max_queries or q.pipelineStatistics != 0, @src());
+        query_pools[i] = .{ .used = true, .count = @min(q.queryCount, max_queries), .occlusion = occlusion };
         seen.query_pool_creates += 1;
         seen.live_query_pools += 1;
         seen.last_query_pool_type = q.queryType;
@@ -2442,6 +2449,25 @@ const impl = struct {
         query_pools[i] = .{};
         gpu.retire(.query_pool, i);
         seen.live_query_pools -= 1;
+    }
+
+    /// An occlusion query begun inside a render pass instance, not precise, while no other is active in the command buffer.
+    pub fn vkCmdBeginQuery(cmd: vc.VkCommandBuffer, pool: vc.VkQueryPool, query: u32, flags: vc.VkQueryControlFlags) callconv(.c) void {
+        const slot = &cmds[cmdIndex(cmd)];
+        const i = slot.queryPool(pool);
+        if (gpu.bad(slot.state != .recording or !slot.rendering or !query_pools[i].occlusion or query >= query_pools[i].count or flags != 0 or slot.active_query != null, @src())) return;
+        slot.active_query = .{ .pool = i, .query = query };
+        slot.ops.append(std.heap.page_allocator, .{ .begin_query = .{ .pool = i, .query = query } }) catch @panic("fake: out of memory");
+    }
+
+    /// Ends the active query, which must be this one.
+    pub fn vkCmdEndQuery(cmd: vc.VkCommandBuffer, pool: vc.VkQueryPool, query: u32) callconv(.c) void {
+        const slot = &cmds[cmdIndex(cmd)];
+        const i = slot.queryPool(pool);
+        const active = slot.active_query orelse return gpu.violate(@src());
+        if (gpu.bad(active.pool != i or active.query != query, @src())) return;
+        slot.active_query = null;
+        slot.ops.append(std.heap.page_allocator, .{ .end_query = .{ .pool = i, .query = query } }) catch @panic("fake: out of memory");
     }
 
     pub fn vkCmdResetQueryPool(cmd: vc.VkCommandBuffer, pool: vc.VkQueryPool, first: u32, count: u32) callconv(.c) void {
@@ -2934,6 +2960,9 @@ const Attachment = struct {
     resolve_layout: vc.VkImageLayout = 0,
 };
 
+/// A query of a pool, as the query commands name it.
+const QueryRef = struct { pool: usize, query: u32 };
+
 const Op = union(enum) {
     copy: struct { src: usize, dst: usize, src_offset: u64, dst_offset: u64, size: u64 },
     fill: struct { dst: usize, offset: u64, size: u64, value: u32 },
@@ -2961,6 +2990,8 @@ const Op = union(enum) {
     dispatch: [3]u32,
     reset_queries: struct { pool: usize, first: u32, count: u32 },
     write_timestamp: struct { pool: usize, query: u32, stage: u64 },
+    begin_query: QueryRef,
+    end_query: QueryRef,
     copy_queries: struct { pool: usize, first: u32, count: u32, dst: usize, dst_offset: u64, stride: u64, flags: u32 },
 };
 
@@ -3193,7 +3224,8 @@ fn rpRef(rp: *const FakeRenderPass, ref: vc.VkAttachmentReference) bool {
 /// Ends the render pass `cmd` is in, begun either way.
 fn endPass(cmd: vc.VkCommandBuffer) void {
     const slot = &cmds[cmdIndex(cmd)];
-    if (slot.state != .recording or !slot.rendering) gpu.violate(@src());
+    // A query begun in the pass ends in it.
+    if (slot.state != .recording or !slot.rendering or slot.active_query != null) gpu.violate(@src());
     slot.rendering = false;
     slot.ops.append(std.heap.page_allocator, .end_rendering) catch @panic("fake: out of memory");
 }
@@ -3305,6 +3337,8 @@ const QueryState = enum(u8) { undefined, reset, available };
 const QueryPool = struct {
     used: bool = false,
     count: u32 = 0,
+    /// An occlusion pool; a timestamp pool otherwise.
+    occlusion: bool = false,
     /// The serial of the last submission that uses it.
     inflight: u64 = 0,
     state: [max_queries]QueryState = @splat(.undefined),
@@ -3341,6 +3375,21 @@ fn execWriteTimestamp(q: anytype) void {
     pool.state[q.query] = .available;
     if (gpu.log.timestamp_writes < gpu.log.timestamp_log.len) gpu.log.timestamp_log[gpu.log.timestamp_writes] = .{ .pool = q.pool, .query = q.query, .stage = q.stage };
     gpu.log.timestamp_writes += 1;
+}
+
+/// Starts occlusion query `q`, which must be reset since its last write (Vulkan's rule for every query).
+fn execBeginQuery(run: *Run, q: anytype) void {
+    if (gpu.bad(query_pools[q.pool].state[q.query] != .reset, @src())) return;
+    run.occlusion = .{ .pool = q.pool, .query = q.query };
+    seen.occlusion_queries += 1;
+}
+
+/// Ends the running occlusion query: it holds what passed.
+fn execEndQuery(run: *Run, q: anytype) void {
+    const o = run.occlusion orelse return;
+    query_pools[q.pool].value[q.query] = o.passed;
+    query_pools[q.pool].state[q.query] = .available;
+    run.occlusion = null;
 }
 
 fn execCopyQueries(q: anytype) void {
@@ -3650,6 +3699,8 @@ const Cmd = struct {
     state: enum { initial, recording, executable } = .initial,
     /// Whether recording is inside a render pass instance (between `vkCmdBeginRendering` and `vkCmdEndRendering`).
     rendering: bool = false,
+    /// The query begun and not yet ended.
+    active_query: ?struct { pool: usize, query: u32 } = null,
     ops: std.ArrayList(Op) = .empty,
     /// Every object the recorded commands name by handle.
     refs: std.ArrayList(gpu.Ref) = .empty,
@@ -3740,6 +3791,8 @@ const Run = struct {
     labels: u32 = 0,
     /// The first memory barrier recorded since the last dispatch.
     barrier: ?vc.VkMemoryBarrier2 = null,
+    /// The occlusion query running, and what passed so far: the fake runs no shader, so each draw counts as one.
+    occlusion: ?struct { pool: usize, query: u32, passed: u64 = 0 } = null,
 };
 
 /// The pipeline stages (one mask) that shader stages `stages` (`VkShaderStageFlags`) run in.
@@ -4077,7 +4130,10 @@ fn execute(cmd: *Cmd) void {
             .set_stencil_reference => |ref| run.stencil_reference = ref,
             .bind_vertex => |bv| run.vertex[bv.binding] = .{ .buffer = bv.buffer, .offset = bv.offset },
             .bind_index => |bi| run.index = .{ .buffer = bi.buffer, .offset = bi.offset, .index_type = bi.index_type },
-            .draw => |d| execDraw(&run, d),
+            .draw => |d| {
+                execDraw(&run, d);
+                if (run.occlusion) |*o| o.passed += 1;
+            },
             .label_begin => run.labels += 1,
             .label_end => {
                 if (gpu.bad(run.labels == 0, @src())) continue;
@@ -4091,7 +4147,10 @@ fn execute(cmd: *Cmd) void {
                 }
             },
             .dispatch => |count| execDispatch(&run, count),
-            .draw_indirect => |d| execDrawIndirect(&run, d),
+            .draw_indirect => |d| {
+                execDrawIndirect(&run, d);
+                if (run.occlusion) |*o| o.passed += 1;
+            },
             .dispatch_indirect => |d| execDispatchIndirect(&run, d),
             .buffer_image => |bi| execBufferImage(bi),
             .image_image => |ii| execImageImage(ii),
@@ -4100,6 +4159,8 @@ fn execute(cmd: *Cmd) void {
             .end_rendering => execEnd(),
             .reset_queries => |q| execResetQueries(q),
             .write_timestamp => |q| execWriteTimestamp(q),
+            .begin_query => |q| execBeginQuery(&run, q),
+            .end_query => |q| execEndQuery(&run, q),
             .copy_queries => |q| execCopyQueries(q),
         }
     }
@@ -5417,12 +5478,12 @@ test "the fake counts timestamp misuse as violations" {
     }
 }
 
-test "the fake counts a pool the device cannot write timestamps to, or of another type, as a violation, and truncates valid bits" {
+test "the fake counts a timestamp pool the device cannot write timestamps to, or a pool of another type, as a violation, and truncates valid bits" {
     var cfg = timestampDevice();
     reset(cfg);
     defer reset(.{});
     var pool: vc.VkQueryPool = null;
-    try vk.check(impl.vkCreateQueryPool(null, &.{ .sType = vc.VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = vc.VK_QUERY_TYPE_OCCLUSION, .queryCount = 1 }, null, &pool));
+    try vk.check(impl.vkCreateQueryPool(null, &.{ .sType = vc.VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = vc.VK_QUERY_TYPE_PIPELINE_STATISTICS, .queryCount = 1 }, null, &pool));
     try std.testing.expectEqual(@as(u32, 1), gpu.log.violations);
     impl.vkDestroyQueryPool(null, pool, null);
     try vk.check(impl.vkCreateQueryPool(null, &.{ .sType = vc.VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = vc.VK_QUERY_TYPE_TIMESTAMP, .queryCount = max_queries + 1 }, null, &pool));
@@ -5438,6 +5499,10 @@ test "the fake counts a pool the device cannot write timestamps to, or of anothe
     no_ts.devices = &S.devices;
     reset(no_ts);
     try vk.check(impl.vkCreateQueryPool(null, &.{ .sType = vc.VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = vc.VK_QUERY_TYPE_TIMESTAMP, .queryCount = 1 }, null, &pool));
+    try std.testing.expectEqual(@as(u32, 1), gpu.log.violations);
+    impl.vkDestroyQueryPool(null, pool, null);
+    // An occlusion pool needs no timestamps.
+    try vk.check(impl.vkCreateQueryPool(null, &.{ .sType = vc.VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = vc.VK_QUERY_TYPE_OCCLUSION, .queryCount = 1 }, null, &pool));
     try std.testing.expectEqual(@as(u32, 1), gpu.log.violations);
     impl.vkDestroyQueryPool(null, pool, null);
 

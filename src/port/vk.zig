@@ -343,6 +343,8 @@ pub const DeviceDispatch = Dispatch(&.{
     "vkCreateQueryPool",
     "vkDestroyQueryPool",
     "vkCmdResetQueryPool",
+    "vkCmdBeginQuery",
+    "vkCmdEndQuery",
     "vkCmdWriteTimestamp",
     "vkCmdCopyQueryPoolResults",
 }, &.{
