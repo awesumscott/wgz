@@ -65,6 +65,8 @@ pub const CommandList = struct {
     epoch: u64 = 0,
     /// The root parameter a dispatch sets `num_workgroups` in: the bound compute pipeline's, when its shader reads it.
     dispatch_constants: ?u8 = null,
+    /// The command signature of an indirect dispatch led by those constants: the bound compute pipeline's, when it reads them.
+    compute_signature: ?*dc.ID3D12CommandSignature = null,
     /// The compute root signature set, which is set again only when another is wanted (that forgets the tables set under it).
     compute_root: ?*dc.ID3D12RootSignature = null,
     /// Draws' state: the root signature set (as `compute_root`), the render pipeline bound and the state object set, and the
@@ -150,6 +152,8 @@ pub const Device = struct {
     tables: binding.SamplerTables = .{},
     /// A committed upload buffer of `zero_bytes` zeros.
     zeros: *dc.ID3D12Resource,
+    /// The command signatures of indirect draws, indexed draws and dispatches whose records are the arguments alone.
+    signatures: [3]*dc.ID3D12CommandSignature,
     /// The sub-allocator, from `initMemory` on.
     memory: alloc.Allocator = undefined,
     /// The epoch the next command list to start recording takes.
@@ -162,8 +166,9 @@ pub const Device = struct {
     parked: std.ArrayList(d3d.c.HANDLE) = .empty,
     wait_mutex: object.Mutex = .{},
 
-    /// Makes the device on `adapter` at feature level 11_0, with its queue and fences. A failure leaves nothing behind.
-    pub fn open(gpa: Allocator, adapter: *const d3d_adapter.Adapter) OpenError!Device {
+    /// Makes the device on `adapter` at feature level 11_0, with its queue, fences and the command signatures of indirect calls.
+    /// The features asked for need nothing enabled on D3D12. A failure leaves nothing behind.
+    pub fn open(gpa: Allocator, adapter: *const d3d_adapter.Adapter, _: @import("../adapter.zig").FeatureSet) OpenError!Device {
         const instance = adapter.instance;
         const found = try instance.findAdapter(&adapter.desc);
         var raw: ?*anyopaque = null;
@@ -193,6 +198,13 @@ pub const Device = struct {
         const zeros = try makeZeros(device);
         errdefer d3d.release(zeros);
         const pass_dsv = try dsvs.take();
+        var signatures: [3]*dc.ID3D12CommandSignature = undefined;
+        var signed: usize = 0;
+        errdefer for (signatures[0..signed]) |sig| d3d.release(sig);
+        for ([_]d3d_pipeline.IndirectKind{ .draw, .draw_indexed, .dispatch }) |kind| {
+            signatures[signed] = try d3d_pipeline.commandSignature(device, kind, null, null);
+            signed += 1;
+        }
         var info_queue: ?*dc.ID3D12InfoQueue = null;
         if (instance.debug) {
             var q: ?*anyopaque = null;
@@ -201,7 +213,7 @@ pub const Device = struct {
                 quietClearValues(info_queue.?);
             }
         }
-        return .{ .adapter = adapter, .entry = instance.entry, .gpa = gpa, .device = device, .queue = queue, .fence = fence, .idle_fence = idle_fence, .info_queue = info_queue, .rtvs = rtvs, .dsvs = dsvs, .scratch_rtv = scratch_rtv, .scratch_dsv = scratch_dsv, .pass_dsv = pass_dsv, .views = views, .sampler_heap = sampler_heap, .zeros = zeros };
+        return .{ .adapter = adapter, .entry = instance.entry, .gpa = gpa, .device = device, .queue = queue, .fence = fence, .idle_fence = idle_fence, .info_queue = info_queue, .rtvs = rtvs, .dsvs = dsvs, .scratch_rtv = scratch_rtv, .scratch_dsv = scratch_dsv, .pass_dsv = pass_dsv, .views = views, .sampler_heap = sampler_heap, .zeros = zeros, .signatures = signatures };
     }
 
     /// The debug layer's messages the device keeps out of its log: that a clear's value is not the one its resource was made with
@@ -268,6 +280,7 @@ pub const Device = struct {
     pub fn closeUnstarted(self: *Device) void {
         self.drainMessages();
         if (self.info_queue) |q| d3d.release(q);
+        for (self.signatures) |sig| d3d.release(sig);
         d3d.release(self.zeros);
         self.sampler_cache.deinit(self.gpa);
         self.sampler_heap.deinit();
@@ -767,6 +780,10 @@ pub const Device = struct {
     pub const draw = d3d_commands.draw;
     /// `d3d12/commands.zig`.
     pub const drawIndexed = d3d_commands.drawIndexed;
+    /// `d3d12/commands.zig`.
+    pub const drawIndirect = d3d_commands.drawIndirect;
+    /// `d3d12/commands.zig`.
+    pub const dispatchIndirect = d3d_commands.dispatchIndirect;
     /// `d3d12/commands.zig`.
     pub const writeTimestamp = d3d_commands.writeTimestamp;
     /// `d3d12/commands.zig`.

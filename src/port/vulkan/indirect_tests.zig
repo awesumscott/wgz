@@ -1,0 +1,400 @@
+//! Indirect draws and dispatches (native-features.md, N6) through the exported `wgpu*` functions against `fake_vk.zig`: what the
+//! encoder checks of the buffer and the pass, the indirect read in the pass's scope (the fake's hazard model), the plain draw the
+//! driver reads from the caller's buffer, and the pre-pass every other call goes through: the copy into the device's scratch, the
+//! port's own compute pipeline with the job in its immediates, and the call reading the scratch. The fake runs no shader, so what
+//! the pre-pass computes is checked on real devices (`gpu_tests.zig`, `d3d12/compute_tests.zig`, `d3d12/render_tests.zig`).
+const std = @import("std");
+const c = @import("c");
+const abi = @import("shader_abi");
+const vk = @import("../vk.zig");
+const fake = @import("fake_vk.zig");
+const gpu = @import("../fake/gpu.zig");
+const bt = @import("../buffer_tests.zig");
+const ct = @import("../compute_tests.zig");
+const rt = @import("../render_tests.zig");
+const tt = @import("../texture_tests.zig");
+const adapter_mod = @import("../adapter.zig");
+const indirect = @import("../indirect.zig");
+const port = @import("../port.zig");
+
+const t = std.testing;
+const vc = vk.c;
+const Rig = bt.Rig;
+
+const first_instance = [_]c.WGPUFeatureName{@backingInt(adapter_mod.Feature.indirect_first_instance)};
+const indirect_usage = c.WGPUBufferUsage_Indirect | c.WGPUBufferUsage_CopyDst;
+const whole = ct.whole;
+
+/// A vertex stage reading `vec2<f32>` at location 0 and a fragment stage writing location 0: no groups.
+const position_in = [_]abi.WgzIo{rt.io(0, .f32, 2, .perspective)};
+const varying = [_]abi.WgzIo{rt.io(0, .f32, 4, .perspective)};
+const draw_entries = [_]abi.WgzEntryPoint{
+    rt.stage("vs", c.WGPUShaderStage_Vertex, &.{}, &position_in, &varying),
+    rt.stage("fs", c.WGPUShaderStage_Fragment, &.{}, &varying, &varying),
+};
+
+/// A pipeline of `draw_entries`, one vertex buffer and an 8 by 4 target, and the pass that draws into it.
+const Scene = struct {
+    rig: *Rig,
+    mod: c.WGPUShaderModule,
+    pipe: c.WGPURenderPipeline,
+    vertices: c.WGPUBuffer,
+    indices: c.WGPUBuffer,
+    tex: c.WGPUTexture,
+    view: c.WGPUTextureView,
+
+    fn init(rig: *Rig) Scene {
+        const mod = rt.moduleOf(rig, &draw_entries);
+        var d: rt.Desc = undefined;
+        d.init(mod, null);
+        const tex = tt.simple(rig, 8, 4, tt.rgba8, tt.attachment);
+        return .{
+            .rig = rig,
+            .mod = mod,
+            .pipe = rt.pipelineOf(rig, &d),
+            .vertices = rig.buffer(c.WGPUBufferUsage_Vertex, 64),
+            .indices = rig.buffer(c.WGPUBufferUsage_Index, 64),
+            .tex = tex,
+            .view = tt.viewOf(tex),
+        };
+    }
+
+    fn deinit(self: Scene) void {
+        port.wgpuTextureViewRelease(self.view);
+        port.wgpuTextureRelease(self.tex);
+        port.wgpuBufferRelease(self.indices);
+        port.wgpuBufferRelease(self.vertices);
+        port.wgpuRenderPipelineRelease(self.pipe);
+        port.wgpuShaderModuleRelease(self.mod);
+    }
+
+    /// A pass over the target with the pipeline and the vertex buffer set (and the index buffer, with `indexed`).
+    fn begin(self: Scene, enc: c.WGPUCommandEncoder, indexed: bool) c.WGPURenderPassEncoder {
+        const att: c.WGPURenderPassColorAttachment = .{ .view = self.view, .depthSlice = tt.undefined_u32, .loadOp = c.WGPULoadOp_Clear, .storeOp = c.WGPUStoreOp_Store };
+        const pass = port.wgpuCommandEncoderBeginRenderPass(enc, &.{ .colorAttachmentCount = 1, .colorAttachments = &att });
+        port.wgpuRenderPassEncoderSetPipeline(pass, self.pipe);
+        port.wgpuRenderPassEncoderSetVertexBuffer(pass, 0, self.vertices, 0, whole);
+        if (indexed) port.wgpuRenderPassEncoderSetIndexBuffer(pass, self.indices, c.WGPUIndexFormat_Uint16, 0, 12);
+        return pass;
+    }
+};
+
+fn endPass(pass: c.WGPURenderPassEncoder) void {
+    port.wgpuRenderPassEncoderEnd(pass);
+    port.wgpuRenderPassEncoderRelease(pass);
+}
+
+/// A buffer of `usage` holding `words`, written through the queue.
+fn argsBuffer(rig: *Rig, usage: u64, words: []const u32) c.WGPUBuffer {
+    const b = rig.buffer(usage, @max(words.len * 4, 4));
+    rig.write(b, 0, std.mem.sliceAsBytes(words));
+    return b;
+}
+
+fn expectContains(got: []const u8, text: []const u8) !void {
+    if (std.mem.indexOf(u8, got, text) == null) {
+        std.debug.print("wanted an error with \"{s}\", got \"{s}\"\n", .{ text, got });
+        return error.TestExpectedError;
+    }
+}
+
+/// The finish error of one pass of `s` making one indirect draw (`indexed` or not) from `buf` at `offset`.
+fn drawError(s: Scene, buf: c.WGPUBuffer, offset: u64, indexed: bool, with_index: bool) []const u8 {
+    const enc = s.rig.encoder();
+    const pass = s.begin(enc, with_index);
+    if (indexed) port.wgpuRenderPassEncoderDrawIndexedIndirect(pass, buf, offset) else port.wgpuRenderPassEncoderDrawIndirect(pass, buf, offset);
+    endPass(pass);
+    return rt.finishError(s.rig, enc);
+}
+
+/// The last `Params` the pre-pass pushed.
+fn lastJob() indirect.Params {
+    return std.mem.bytesToValue(indirect.Params, fake.seen.last_push.bytes[0..@sizeOf(indirect.Params)]);
+}
+
+// ---------------------------------------------------------------- the encoder's checks
+
+test "an indirect draw's buffer needs the INDIRECT usage, an offset on 4 bytes and its record inside it, and to be alive" {
+    var rig: Rig = undefined;
+    try rig.init(.{});
+    const s: Scene = .init(&rig);
+    const args = argsBuffer(&rig, indirect_usage, &.{ 3, 1, 0, 0, 0, 0 });
+    const no_usage = rig.buffer(c.WGPUBufferUsage_CopyDst | c.WGPUBufferUsage_Storage, 32);
+    try t.expectEqualStrings("", drawError(s, args, 8, false, false));
+    try expectContains(drawError(s, args, 2, false, false), "wgpuRenderPassEncoderDrawIndirect: the indirect offset 2 is not a multiple of 4");
+    try expectContains(drawError(s, args, 12, false, false), "the 16 bytes of arguments at offset 12 run past the indirect buffer's 24 bytes");
+    try expectContains(drawError(s, args, 8, true, true), "wgpuRenderPassEncoderDrawIndexedIndirect: the 20 bytes of arguments at offset 8 run past");
+    try expectContains(drawError(s, no_usage, 0, false, false), "the indirect buffer lacks the INDIRECT usage");
+    port.wgpuBufferDestroy(no_usage);
+    try expectContains(drawError(s, no_usage, 0, false, false), "the indirect buffer: the buffer was destroyed");
+    port.wgpuBufferRelease(no_usage);
+    port.wgpuBufferRelease(args);
+    s.deinit();
+    try rig.deinit();
+}
+
+test "an indirect draw needs what a draw needs: a pipeline, the vertex buffers it reads, and for an indexed one an index buffer" {
+    var rig: Rig = undefined;
+    try rig.init(.{});
+    const s: Scene = .init(&rig);
+    const args = argsBuffer(&rig, indirect_usage, &.{ 3, 1, 0, 0, 0 });
+    try expectContains(drawError(s, args, 0, true, false), "wgpuRenderPassEncoderDrawIndexedIndirect: no index buffer is set");
+    const enc = rig.encoder();
+    const att: c.WGPURenderPassColorAttachment = .{ .view = s.view, .depthSlice = tt.undefined_u32, .loadOp = c.WGPULoadOp_Clear, .storeOp = c.WGPUStoreOp_Store };
+    var pass = port.wgpuCommandEncoderBeginRenderPass(enc, &.{ .colorAttachmentCount = 1, .colorAttachments = &att });
+    port.wgpuRenderPassEncoderDrawIndirect(pass, args, 0);
+    endPass(pass);
+    try expectContains(rt.finishError(&rig, enc), "wgpuRenderPassEncoderDrawIndirect: no pipeline is set");
+    const enc2 = rig.encoder();
+    pass = port.wgpuCommandEncoderBeginRenderPass(enc2, &.{ .colorAttachmentCount = 1, .colorAttachments = &att });
+    port.wgpuRenderPassEncoderSetPipeline(pass, s.pipe);
+    port.wgpuRenderPassEncoderDrawIndirect(pass, args, 0);
+    endPass(pass);
+    try expectContains(rt.finishError(&rig, enc2), "wgpuRenderPassEncoderDrawIndirect: vertex buffer 0 is not set");
+    port.wgpuBufferRelease(args);
+    s.deinit();
+    try rig.deinit();
+}
+
+/// A compute pipeline over one read-write storage buffer at group 0, binding 0.
+fn storagePipeline(rig: *Rig) struct { mod: c.WGPUShaderModule, pipe: c.WGPUComputePipeline } {
+    const resources = [_]abi.WgzResource{ct.res(0, 0, .storage_buffer, 4)};
+    const entries = [_]abi.WgzEntryPoint{ct.entry("main", ct.compute, .{ 1, 1, 1 }, &resources)};
+    var src: ct.Source = undefined;
+    src.init(&ct.plain_words, &entries);
+    const mod = ct.module(rig, &src);
+    return .{ .mod = mod, .pipe = ct.pipelineOf(rig, mod, null, "main") };
+}
+
+test "an indirect dispatch's buffer is checked as a draw's, and a group that writes it conflicts with its read" {
+    var rig: Rig = undefined;
+    try rig.init(.{});
+    const p = storagePipeline(&rig);
+    const args = argsBuffer(&rig, indirect_usage | c.WGPUBufferUsage_Storage, &.{ 1, 1, 1, 0 });
+    const bgl = port.wgpuComputePipelineGetBindGroupLayout(p.pipe, 0);
+    const group = ct.groupOf(&rig, bgl, &.{ct.bufEntry(0, args, 0, whole)});
+    const other = rig.buffer(c.WGPUBufferUsage_Storage, 16);
+    const other_group = ct.groupOf(&rig, bgl, &.{ct.bufEntry(0, other, 0, whole)});
+    const cases = [_]struct { group: c.WGPUBindGroup, offset: u64, err: []const u8 }{
+        .{ .group = other_group, .offset = 4, .err = "" },
+        .{ .group = other_group, .offset = 6, .err = "wgpuComputePassEncoderDispatchWorkgroupsIndirect: the indirect offset 6 is not a multiple of 4" },
+        .{ .group = other_group, .offset = 8, .err = "the 12 bytes of arguments at offset 8 run past the indirect buffer's 16 bytes" },
+        .{ .group = group, .offset = 0, .err = "binding 0 of group 0 writes the indirect buffer, which the call reads" },
+    };
+    for (cases) |k| {
+        const enc = rig.encoder();
+        const pass = port.wgpuCommandEncoderBeginComputePass(enc, null);
+        port.wgpuComputePassEncoderSetPipeline(pass, p.pipe);
+        port.wgpuComputePassEncoderSetBindGroup(pass, 0, k.group, 0, null);
+        port.wgpuComputePassEncoderDispatchWorkgroupsIndirect(pass, args, k.offset);
+        port.wgpuComputePassEncoderEnd(pass);
+        port.wgpuComputePassEncoderRelease(pass);
+        const got = rt.finishError(&rig, enc);
+        if (k.err.len == 0) try t.expectEqualStrings("", got) else try expectContains(got, k.err);
+    }
+    port.wgpuBindGroupRelease(other_group);
+    port.wgpuBufferRelease(other);
+    port.wgpuBindGroupRelease(group);
+    port.wgpuBindGroupLayoutRelease(bgl);
+    port.wgpuBufferRelease(args);
+    port.wgpuComputePipelineRelease(p.pipe);
+    port.wgpuShaderModuleRelease(p.mod);
+    try rig.deinit();
+}
+
+test "a submission that names a destroyed indirect buffer is refused" {
+    var rig: Rig = undefined;
+    try rig.init(.{});
+    const s: Scene = .init(&rig);
+    const args = argsBuffer(&rig, indirect_usage, &.{ 3, 1, 0, 0 });
+    const enc = rig.encoder();
+    const pass = s.begin(enc, false);
+    port.wgpuRenderPassEncoderDrawIndirect(pass, args, 0);
+    endPass(pass);
+    const cb = port.wgpuCommandEncoderFinish(enc, null);
+    port.wgpuCommandEncoderRelease(enc);
+    port.wgpuBufferDestroy(args);
+    port.wgpuQueueSubmit(rig.queue, 1, &[_]c.WGPUCommandBuffer{cb});
+    port.wgpuCommandBufferRelease(cb);
+    try expectContains(rig.lastError(), "a command uses a buffer, but the buffer was destroyed");
+    port.wgpuBufferRelease(args);
+    s.deinit();
+    try rig.deinit();
+}
+
+// ---------------------------------------------------------------- what reaches the driver
+
+test "with indirect_first_instance a plain indirect draw is vkCmdDrawIndirect on the caller's buffer, after the write that filled it" {
+    var rig: Rig = undefined;
+    try rig.initWith(.{}, std.heap.page_allocator, true, &first_instance);
+    const s: Scene = .init(&rig);
+    const args = argsBuffer(&rig, indirect_usage, &.{ 0, 3, 2, 1, 4 });
+    const enc = rig.encoder();
+    const pass = s.begin(enc, false);
+    port.wgpuRenderPassEncoderDrawIndirect(pass, args, 4);
+    endPass(pass);
+    try t.expect(tt.submit(&rig, enc));
+    tt.poll(&rig);
+    try t.expectEqual(@as(vc.VkBool32, 1), fake.seen.core_features.drawIndirectFirstInstance);
+    try t.expectEqual(@as(u32, 1), fake.seen.indirect_draws);
+    // No pre-pass: no dispatch, no push.
+    try t.expectEqual(@as(usize, 0), gpu.log.dispatches);
+    try t.expectEqual(@as(u32, 0), fake.seen.pushes);
+    const d = gpu.log.draw_log[gpu.log.draws - 1].?;
+    try t.expectEqual(@as(u32, 3), d.count);
+    try t.expectEqual(@as(u32, 2), d.instances);
+    try t.expectEqual(@as(u32, 1), d.first);
+    try t.expectEqual(@as(u32, 4), d.first_instance);
+    try t.expectEqual(@as(u32, 0), gpu.log.violations);
+    port.wgpuBufferRelease(args);
+    s.deinit();
+    try rig.deinit();
+}
+
+test "arguments a dispatch wrote earlier in the encoder are read by the indirect draw after a barrier (the fake's hazard model)" {
+    var rig: Rig = undefined;
+    try rig.initWith(.{}, std.heap.page_allocator, true, &first_instance);
+    const s: Scene = .init(&rig);
+    const p = storagePipeline(&rig);
+    const args = rig.buffer(indirect_usage | c.WGPUBufferUsage_Storage, 16);
+    const bgl = port.wgpuComputePipelineGetBindGroupLayout(p.pipe, 0);
+    const group = ct.groupOf(&rig, bgl, &.{ct.bufEntry(0, args, 0, whole)});
+    const enc = rig.encoder();
+    const cp = port.wgpuCommandEncoderBeginComputePass(enc, null);
+    port.wgpuComputePassEncoderSetPipeline(cp, p.pipe);
+    port.wgpuComputePassEncoderSetBindGroup(cp, 0, group, 0, null);
+    port.wgpuComputePassEncoderDispatchWorkgroups(cp, 1, 1, 1);
+    port.wgpuComputePassEncoderEnd(cp);
+    port.wgpuComputePassEncoderRelease(cp);
+    const pass = s.begin(enc, false);
+    port.wgpuRenderPassEncoderDrawIndirect(pass, args, 0);
+    endPass(pass);
+    try t.expect(tt.submit(&rig, enc));
+    tt.poll(&rig);
+    try t.expectEqual(@as(u32, 1), fake.seen.indirect_draws);
+    try t.expectEqual(@as(u32, 0), gpu.log.violations);
+    port.wgpuBindGroupRelease(group);
+    port.wgpuBindGroupLayoutRelease(bgl);
+    port.wgpuBufferRelease(args);
+    port.wgpuComputePipelineRelease(p.pipe);
+    port.wgpuShaderModuleRelease(p.mod);
+    s.deinit();
+    try rig.deinit();
+}
+
+test "without indirect_first_instance a draw goes through the pre-pass, which may refuse its first instance, and is drawn from the scratch" {
+    var rig: Rig = undefined;
+    try rig.init(.{});
+    const s: Scene = .init(&rig);
+    const args = argsBuffer(&rig, indirect_usage, &.{ 0, 0, 3, 2, 1, 4 });
+    const enc = rig.encoder();
+    const pass = s.begin(enc, false);
+    port.wgpuRenderPassEncoderDrawIndirect(pass, args, 8);
+    endPass(pass);
+    try t.expect(tt.submit(&rig, enc));
+    tt.poll(&rig);
+    // The device does not enable the Vulkan feature it was not asked for.
+    try t.expectEqual(@as(vc.VkBool32, 0), fake.seen.core_features.drawIndirectFirstInstance);
+    try t.expectEqual(@as(usize, 1), gpu.log.dispatches);
+    try t.expectEqual(@as(u32, 1), fake.seen.pushes);
+    const job = lastJob();
+    try t.expectEqual(indirect.Params{ .src = 0, .dst = 4, .count = 1, .stride = 4, .kind = 0, .first_instance = 0, .limit = 0, .constants = 0 }, job);
+    // The fake runs no shader: the record the pre-pass writes is not known, and runs nothing.
+    try t.expectEqual(@as(u32, 1), fake.seen.indirect_draws);
+    try t.expectEqual(@as(usize, 0), gpu.log.draws);
+    try t.expectEqual(@as(u32, 0), gpu.log.violations);
+    port.wgpuBufferRelease(args);
+    s.deinit();
+    try rig.deinit();
+}
+
+test "an indexed indirect draw always goes through the pre-pass, which knows the indices bound" {
+    var rig: Rig = undefined;
+    try rig.initWith(.{}, std.heap.page_allocator, true, &first_instance);
+    const s: Scene = .init(&rig);
+    const args = argsBuffer(&rig, indirect_usage, &.{ 3, 1, 0, 0, 0 });
+    const enc = rig.encoder();
+    const pass = s.begin(enc, true);
+    port.wgpuRenderPassEncoderDrawIndexedIndirect(pass, args, 0);
+    port.wgpuRenderPassEncoderDrawIndexedIndirect(pass, args, 0);
+    endPass(pass);
+    try t.expect(tt.submit(&rig, enc));
+    tt.poll(&rig);
+    // Two jobs of one pass, each its 5 words read and 5 written: the second starts at word 10. 12 bytes of 16-bit indices are 6.
+    try t.expectEqual(@as(usize, 2), gpu.log.dispatches);
+    try t.expectEqual(indirect.Params{ .src = 10, .dst = 15, .count = 1, .stride = 5, .kind = 1, .first_instance = 1, .limit = 6, .constants = 0 }, lastJob());
+    try t.expectEqual(@as(u32, 2), fake.seen.indirect_draws);
+    try t.expectEqual(@as(u32, 0), gpu.log.violations);
+    port.wgpuBufferRelease(args);
+    s.deinit();
+    try rig.deinit();
+}
+
+test "an indirect dispatch goes through the pre-pass with the workgroup limit, and the pass's pipeline and group are bound again after" {
+    var rig: Rig = undefined;
+    try rig.init(.{});
+    const p = storagePipeline(&rig);
+    const args = argsBuffer(&rig, indirect_usage, &.{ 2, 1, 1 });
+    const out = rig.buffer(c.WGPUBufferUsage_Storage, 16);
+    const bgl = port.wgpuComputePipelineGetBindGroupLayout(p.pipe, 0);
+    const group = ct.groupOf(&rig, bgl, &.{ct.bufEntry(0, out, 0, whole)});
+    const enc = rig.encoder();
+    const cp = port.wgpuCommandEncoderBeginComputePass(enc, null);
+    port.wgpuComputePassEncoderSetPipeline(cp, p.pipe);
+    port.wgpuComputePassEncoderSetBindGroup(cp, 0, group, 0, null);
+    port.wgpuComputePassEncoderDispatchWorkgroups(cp, 1, 1, 1);
+    port.wgpuComputePassEncoderDispatchWorkgroupsIndirect(cp, args, 0);
+    port.wgpuComputePassEncoderDispatchWorkgroups(cp, 1, 1, 1);
+    port.wgpuComputePassEncoderEnd(cp);
+    port.wgpuComputePassEncoderRelease(cp);
+    try t.expect(tt.submit(&rig, enc));
+    tt.poll(&rig);
+    // The direct dispatch, the pre-pass and the direct one again, each with its own pipeline and sets bound (the fake checks
+    // them); the indirect dispatch reads what the pre-pass wrote, which the fake does not know, and runs nothing.
+    try t.expectEqual(@as(usize, 3), gpu.log.dispatches);
+    try t.expectEqual(@as(u32, 1), fake.seen.indirect_dispatches);
+    try t.expectEqual(indirect.Params{ .src = 0, .dst = 3, .count = 1, .stride = 3, .kind = 2, .first_instance = 0, .limit = 65535, .constants = 0 }, lastJob());
+    try t.expectEqual(@as(u32, 0), gpu.log.violations);
+    port.wgpuBindGroupRelease(group);
+    port.wgpuBindGroupLayoutRelease(bgl);
+    port.wgpuBufferRelease(out);
+    port.wgpuBufferRelease(args);
+    port.wgpuComputePipelineRelease(p.pipe);
+    port.wgpuShaderModuleRelease(p.mod);
+    try rig.deinit();
+}
+
+test "the scratch grows to the largest pass's jobs, and the smaller one goes once its submission is done" {
+    var rig: Rig = undefined;
+    try rig.initWith(.{}, std.heap.page_allocator, true, &first_instance);
+    const s: Scene = .init(&rig);
+    const args = argsBuffer(&rig, indirect_usage, &.{ 3, 1, 0, 0, 0 });
+    for ([_]u32{ 1, 300, 2 }) |draws| {
+        const enc = rig.encoder();
+        const pass = s.begin(enc, true);
+        for (0..draws) |_| port.wgpuRenderPassEncoderDrawIndexedIndirect(pass, args, 0);
+        endPass(pass);
+        try t.expect(tt.submit(&rig, enc));
+        tt.poll(&rig);
+    }
+    // 300 jobs of 10 words are 12000 bytes: the 4 KiB scratch made for the first became 16 KiB, and stayed.
+    try t.expectEqual(@as(u64, 16384), rig.device.prepass.scratch.?.buffer.size);
+    try t.expectEqual(@as(u32, 303), fake.seen.indirect_draws);
+    try t.expectEqual(@as(u32, 0), gpu.log.violations);
+    port.wgpuBufferRelease(args);
+    s.deinit();
+    try rig.deinit();
+}
+
+test "the Vulkan adapter reports indirect_first_instance where the device has drawIndirectFirstInstance" {
+    const vk_adapter = @import("adapter.zig");
+    var d: vk_adapter.Description = .{};
+    try t.expect(vk_adapter.featuresFor(&d).contains(.indirect_first_instance));
+    d.features.draw_indirect_first_instance = false;
+    try t.expect(!vk_adapter.featuresFor(&d).contains(.indirect_first_instance));
+}
+
+test "an indirect buffer can be copied from: the pre-pass copies its records" {
+    const vk_buffer = @import("buffer.zig");
+    try t.expect(vk_buffer.vkUsage(c.WGPUBufferUsage_Indirect) & vc.VK_BUFFER_USAGE_TRANSFER_SRC_BIT != 0);
+}

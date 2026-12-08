@@ -255,7 +255,7 @@ pub const Adapter = struct {
     /// `rg11b10ufloat-renderable`, `texture-formats-tier1` and `-tier2` from the format table's tiers (`format.tier1Supported`),
     /// where a storage format counts as usable in shaders when it has typed UAV loads, since a read-only storage texture is a UAV
     /// the shader loads from (`wgsl/dxil/resources.zig`); with N5 `immediates` everywhere (16 root constants, which every root signature has
-    /// room for).
+    /// room for); with N6 `indirect_first_instance` everywhere (`ExecuteIndirect` takes the record's start instance).
     pub fn features(self: *const Adapter) FeatureSet {
         const fs = &self.desc.formats;
         var out: FeatureSet = .empty;
@@ -267,6 +267,7 @@ pub const Adapter = struct {
             if (format.tier2Supported(fs)) out.insert(.texture_formats_tier2);
         }
         out.insert(.immediates);
+        out.insert(.indirect_first_instance);
         return out;
     }
 
@@ -398,12 +399,12 @@ test "a candidate and an identity carry the name, the type, the ids and the driv
     try t.expectEqual(@as(u32, 0x8c), id.device_id);
     try t.expectEqual(@as(c.WGPUBackendType, c.WGPUBackendType_D3D12), id.backend);
     // The formats are the described ones; with depth32float-stencil8 among them, so is its feature. Timestamps, inside passes
-    // too, come with a queue that has a timestamp frequency. Immediates come always.
-    try t.expect(a.features().eql(.initMany(&.{ .timestamp_query, .timestamp_query_inside_passes, .immediates })));
+    // too, come with a queue that has a timestamp frequency. Immediates and indirect_first_instance come always.
+    try t.expect(a.features().eql(.initMany(&.{ .timestamp_query, .timestamp_query_inside_passes, .immediates, .indirect_first_instance })));
     try t.expect(format.resolve(c.WGPUTextureFormat_R32Float, &a.formats()) == null);
     a.desc.formats.set(c.WGPUTextureFormat_Depth32FloatStencil8, .{ .native = dc.DXGI_FORMAT_D32_FLOAT_S8X24_UINT, .caps = .initMany(&.{ .sampled, .depth_stencil_attachment }) });
     a.desc.timestamp_frequency = 0;
-    try t.expect(a.features().eql(.initMany(&.{ .depth32_float_stencil8, .immediates })));
+    try t.expect(a.features().eql(.initMany(&.{ .depth32_float_stencil8, .immediates, .indirect_first_instance })));
     try t.expectEqual(@as(f32, 0), a.timestampPeriod());
     try t.expect(format.resolve(c.WGPUTextureFormat_Depth32FloatStencil8, &a.formats()) != null);
     try t.expect(a.shaderLacks(.{}) == null);

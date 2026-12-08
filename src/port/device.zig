@@ -28,6 +28,8 @@ const pipeline_mod = @import("pipeline.zig");
 const render_pipeline_mod = @import("render_pipeline.zig");
 const surface_mod = @import("surface.zig");
 const query_mod = @import("query.zig");
+const indirect = @import("indirect.zig");
+const layout_mod = @import("layout.zig");
 const Instance = @import("instance.zig").Instance;
 
 const Allocator = std.mem.Allocator;
@@ -73,10 +75,11 @@ pub const Ref = union(enum) {
     }
 };
 
-/// A buffer, texture, staging copy or query set that is not free to destroy until `serial` has completed.
+/// A buffer, texture, staging copy, query set or bind group of the device's own that is not free to destroy until `serial` has
+/// completed.
 const Deferred = struct {
     serial: u64,
-    resource: union(enum) { buffer: hal.Buffer, texture: hal.Texture, query_set: hal.QuerySet },
+    resource: union(enum) { buffer: hal.Buffer, texture: hal.Texture, query_set: hal.QuerySet, bind_group: struct { group: hal.BindGroup, need: layout_mod.Counts } },
 };
 
 /// Work handed to the queue under one serial.
@@ -171,6 +174,8 @@ pub const Device = struct {
     waits: std.ArrayList(*surface_mod.Slot) = .empty,
     /// A wait could not be noted (out of memory while recording, where nothing can unwind): the next submission fails.
     waits_failed: bool = false,
+    /// The pre-pass of indirect draws and dispatches, made at the first submission that needs it. Guarded by the mutex.
+    prepass: indirect.Prepass = .{},
 
     pub const kind: object.Kind = .device;
 
@@ -191,7 +196,7 @@ pub const Device = struct {
         const self = try allocator.create(Device);
         errdefer allocator.destroy(self);
 
-        const backend = try hal.Device.open(allocator, &adapter.hal);
+        const backend = try hal.Device.open(allocator, &adapter.hal, features);
         self.* = .{
             .object = .init(.device),
             .id = inst.nextId(),
@@ -233,6 +238,7 @@ pub const Device = struct {
             self.dropSubmission(s);
         }
         self.sub_tail = null;
+        self.prepass.deinit(self);
         for (self.deferred.items) |d| self.freeNow(d);
         self.deferred.deinit(allocator);
         self.waiting_maps.deinit(allocator);
@@ -383,6 +389,7 @@ pub const Device = struct {
             .buffer => |b| self.hal.destroyBuffer(b),
             .texture => |t| self.hal.destroyTexture(t),
             .query_set => |q| self.hal.destroyQuerySet(q),
+            .bind_group => |g| self.hal.destroyBindGroup(g.group, g.need),
         }
         self.resources -= 1;
     }
@@ -409,6 +416,19 @@ pub const Device = struct {
     /// Destroys a set made by `createQuerySetLocked` once `serial` has completed (at once if it has). Caller holds the mutex.
     pub fn freeQuerySetLocked(self: *Device, q: hal.QuerySet, serial: u64) void {
         self.deferFree(.{ .serial = serial, .resource = .{ .query_set = q } });
+    }
+
+    /// Makes room to free a bind group of the device's own later (`freeBindGroupLocked`), before it is made. Caller holds the
+    /// mutex.
+    pub fn reserveBindGroupLocked(self: *Device) hal.Error!void {
+        try self.reserveResourceLocked();
+        self.resources += 1;
+    }
+
+    /// Gives back a bind group of `need` descriptors, whose room `reserveBindGroupLocked` kept, once `serial` has completed. Caller
+    /// holds the mutex.
+    pub fn freeBindGroupLocked(self: *Device, g: hal.BindGroup, need: layout_mod.Counts, serial: u64) void {
+        self.deferFree(.{ .serial = serial, .resource = .{ .bind_group = .{ .group = g, .need = need } } });
     }
 
     fn deferFree(self: *Device, d: Deferred) void {

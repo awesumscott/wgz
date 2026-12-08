@@ -138,10 +138,62 @@ pub const Command = union(enum) {
     set_stencil_reference: u32,
     draw: struct { vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32 },
     draw_indexed: struct { index_count: u32, instance_count: u32, first_index: u32, base_vertex: i32, first_instance: u32 },
+    /// A draw whose arguments the GPU reads from a buffer (`drawIndirect`).
+    draw_indirect: Indirect,
+    /// An indexed draw whose arguments the GPU reads from a buffer (`drawIndexedIndirect`).
+    draw_indexed_indirect: Indirect,
+    /// A dispatch whose workgroup counts the GPU reads from a buffer (`dispatchWorkgroupsIndirect`).
+    dispatch_indirect: Indirect,
     /// A debug group label, owned by the command stream.
     push_debug_group: [:0]const u8,
     pop_debug_group,
 };
+
+/// Where an indirect draw or dispatch reads its arguments: at `offset` of `buffer` (a reference is held).
+pub const Indirect = struct {
+    buffer: *Buffer,
+    offset: u64,
+};
+
+/// The calls that read their arguments from a buffer, each a record of WebGPU's indirect parameters: four 32-bit words for a draw,
+/// five for an indexed draw, three for a dispatch.
+pub const IndirectKind = enum {
+    draw,
+    draw_indexed,
+    dispatch,
+
+    /// The bytes of one record.
+    pub fn size(self: IndirectKind) u32 {
+        return switch (self) {
+            .draw => 16,
+            .draw_indexed => 20,
+            .dispatch => 12,
+        };
+    }
+};
+
+/// Why `buf` cannot hold `bytes` of arguments at `offset` for a call on `dev`, or null. The state, the alignment and the bounds are
+/// kept in every build, since the driver must read inside the buffer; the device and the usage are validation's.
+pub fn indirectProblem(dev: *const Device, buf: *const Buffer, offset: u64, bytes: u64) ?events.Message {
+    if (buf.stateProblem()) |m| return .print("the indirect buffer: {s}", .{m});
+    if (offset % 4 != 0) return .print("the indirect offset {d} is not a multiple of 4", .{offset});
+    if (offset > buf.size or bytes > buf.size - offset) return .print("the {d} bytes of arguments at offset {d} run past the indirect buffer's {d} bytes", .{ bytes, offset, buf.size });
+    if (!errors.validation) return null;
+    if (buf.device != dev) return .init("the indirect buffer belongs to another device than the encoder");
+    if (buf.usage & c.WGPUBufferUsage_Indirect == 0) return .init("the indirect buffer lacks the INDIRECT usage");
+    return null;
+}
+
+/// Why the groups `l` binds cannot be in one scope with `buf` read as indirect arguments, or null: a binding that writes the buffer
+/// in `mode` conflicts with that read (WebGPU's usage scope validation; validation's).
+pub fn indirectScopeConflict(l: *const layout_mod.PipelineLayout, groups: *const [layout_mod.max_groups]?*BindGroup, buf: *const Buffer, mode: bind_group_mod.ScopeMode) ?events.Message {
+    if (!errors.validation) return null;
+    for (l.groups, 0..) |_, i| for (groups[i].?.bound) |b| switch (b.res) {
+        .buffer => |x| if (x.buffer == buf and x.writesIn(mode)) return .print("binding {d} of group {d} writes the indirect buffer, which the call reads", .{ b.binding, i }),
+        else => {},
+    };
+    return null;
+}
 
 /// The queries of `set` that passes recorded so far write.
 const WrittenQueries = struct {
@@ -658,6 +710,14 @@ pub const CommandEncoder = struct {
         return ((@as(u32, 1) << count) - 1) << @intCast(first);
     }
 
+    /// Appends an indirect draw or dispatch reading `buf`, which it holds a reference on.
+    fn recordIndirect(self: *CommandEncoder, command: Command, buf: *Buffer) void {
+        if (!self.reserve(1)) return;
+        self.commands.appendAssumeCapacity(command);
+        object.retain(buf);
+        self.refs.appendAssumeCapacity(.{ .buffer = buf });
+    }
+
     /// Records a timestamp written inside the open pass: the work of both pass encoders' `writeTimestamp`.
     fn writePassTimestamp(self: *CommandEncoder, comptime op: []const u8, set: *QuerySet, index: u32) void {
         if (self.passTimestampProblem(set, index)) |m| return self.stop(.validation, .print(op ++ ": {s}", .{m.text()}));
@@ -1042,6 +1102,32 @@ pub const RenderPassEncoder = struct {
         enc.commands.appendAssumeCapacity(.{ .draw_indexed = .{ .index_count = index_count, .instance_count = instance_count, .first_index = first_index, .base_vertex = base_vertex, .first_instance = first_instance } });
     }
 
+    /// `wgpuRenderPassEncoderDrawIndirect`: a draw whose four arguments (vertex count, instance count, first vertex, first
+    /// instance) the GPU reads from `buf` at `offset`.
+    pub fn drawIndirect(self: *RenderPassEncoder, buf: *Buffer, offset: u64) void {
+        self.indirectDraw("wgpuRenderPassEncoderDrawIndirect", .draw, buf, offset);
+    }
+
+    /// `wgpuRenderPassEncoderDrawIndexedIndirect`: an indexed draw whose five arguments (index count, instance count, first index,
+    /// base vertex, first instance) the GPU reads from `buf` at `offset`.
+    pub fn drawIndexedIndirect(self: *RenderPassEncoder, buf: *Buffer, offset: u64) void {
+        self.indirectDraw("wgpuRenderPassEncoderDrawIndexedIndirect", .draw_indexed, buf, offset);
+    }
+
+    /// Records an indirect draw of `kind` after checking the pass's state as a draw's (with every vertex buffer the pipeline reads
+    /// set, its range being the GPU's to keep to) and the buffer as indirect arguments.
+    fn indirectDraw(self: *RenderPassEncoder, comptime op: []const u8, comptime what: IndirectKind, buf: *Buffer, offset: u64) void {
+        if (!self.live(op)) return;
+        const enc = self.encoder;
+        const indexed = what == .draw_indexed;
+        if (self.drawProblem(indexed, 0, 0, 0, 0)) |m| return enc.stop(.validation, .print(op ++ ": {s}", .{m.text()}));
+        const p = self.pipeline.?;
+        if (vertexCoverageProblem(p, &self.vertex_buffers, null, 0, 0)) |m| return enc.stop(.validation, .print(op ++ ": {s}", .{m.text()}));
+        if (indirectProblem(enc.device, buf, offset, what.size())) |m| return enc.stop(.validation, .print(op ++ ": {s}", .{m.text()}));
+        if (indirectScopeConflict(p.layout.?, &self.groups, buf, .render)) |m| return enc.stop(.validation, .print(op ++ ": {s}", .{m.text()}));
+        enc.recordIndirect(@unionInit(Command, if (indexed) "draw_indexed_indirect" else "draw_indirect", .{ .buffer = buf, .offset = offset }), buf);
+    }
+
     /// `wgpuRenderPassEncoderPushDebugGroup`: the label is copied into the command stream.
     pub fn pushDebugGroup(self: *RenderPassEncoder, label: []const u8) void {
         const op = "wgpuRenderPassEncoderPushDebugGroup";
@@ -1255,6 +1341,20 @@ pub const ComputePassEncoder = struct {
         if (x == 0 or y == 0 or z == 0) return;
         if (!enc.reserve(0)) return;
         enc.commands.appendAssumeCapacity(.{ .dispatch = .{ .x = x, .y = y, .z = z } });
+    }
+
+    /// `wgpuComputePassEncoderDispatchWorkgroupsIndirect`: a dispatch whose three workgroup counts the GPU reads from `buf` at
+    /// `offset`. Counts above `maxComputeWorkgroupsPerDimension` dispatch nothing (the GPU's check, `indirect.zig`).
+    pub fn dispatchIndirect(self: *ComputePassEncoder, buf: *Buffer, offset: u64) void {
+        const op = "wgpuComputePassEncoderDispatchWorkgroupsIndirect";
+        if (!self.live(op)) return;
+        const enc = self.encoder;
+        const p = self.pipeline orelse return enc.stop(.validation, .init(op ++ ": no pipeline is set"));
+        if (dispatchProblem(p, &self.groups, &enc.device.limits, 1, 1, 1)) |m| return enc.stop(.validation, .print(op ++ ": {s}", .{m.text()}));
+        if (errors.validation) if (immediatesProblem(p.immediate_slots, self.immediate_slots)) |m| return enc.stop(.validation, .print(op ++ ": {s}", .{m.text()}));
+        if (indirectProblem(enc.device, buf, offset, IndirectKind.dispatch.size())) |m| return enc.stop(.validation, .print(op ++ ": {s}", .{m.text()}));
+        if (indirectScopeConflict(p.layout.?, &self.groups, buf, .compute)) |m| return enc.stop(.validation, .print(op ++ ": {s}", .{m.text()}));
+        enc.recordIndirect(.{ .dispatch_indirect = .{ .buffer = buf, .offset = offset } }, buf);
     }
 
     /// `wgpuComputePassEncoderEnd`: closes the pass and unlocks the encoder.

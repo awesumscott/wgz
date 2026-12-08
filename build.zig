@@ -683,6 +683,9 @@ pub fn createPort(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std
     });
     if (imports.backends.vulkan) m.addImport("vk_c", try translateVulkan(b, target, optimize));
     if (imports.backends.d3d12) m.addImport("d3d12_c", try translateD3d12(b, target, optimize));
+    // The port's own shaders (the indirect pre-pass), compiled for its backends as a consumer's set is.
+    const own: ShaderConfig = .{ .format = .ofBackends(imports.backends), .abi = imports.abi, .debug_names = false };
+    m.addImport("port_shaders", shaderSetModule(b, b, own, .{ .root = b.path("src/port/internal_shaders.zig") }));
     return m;
 }
 
@@ -1610,7 +1613,7 @@ const live_phases = [_][]const u8{ "parse", "resolve", "types", "builtins", "sta
 
 /// Files outside the cases directory that both the front end and the oracles must accept: shaders the repo ships, read
 /// from their one home instead of copied (a copy can drift). Each is copied into the case set as `corpus/<basename>`.
-const corpus_files = [_][]const u8{"web/demo/demo.wgsl"};
+const corpus_files = [_][]const u8{ "web/demo/demo.wgsl", "src/port/indirect_prepass.wgsl" };
 
 const wgsl_cases_dir = "src/port/wgsl/cases";
 

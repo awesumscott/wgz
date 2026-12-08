@@ -25,6 +25,21 @@ const acid_quads_body =
     \\@fragment fn fs() -> @location(0) vec4f { return q.color; }
 ;
 
+/// The indirect tile: instance `k` is quad `k` of four over `rect` in its colour (the immediates tile's quads), vertex `i` its
+/// corner, so a draw's first instance and instance count choose the quads.
+pub const acid_instanced_quads =
+    \\struct Out { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) color: vec4f }
+    \\@vertex fn vs(@builtin(vertex_index) i: u32, @builtin(instance_index) k: u32) -> Out {
+    \\  var rects = array<vec4f, 4>(vec4f(-1.0, -1.0, 0.0, 0.0), vec4f(0.0, -1.0, 1.0, 0.0), vec4f(-1.0, 0.0, 0.0, 1.0), vec4f(-0.5, -0.5, 0.5, 0.5));
+    \\  var colors = array<vec4f, 4>(vec4f(1.0, 0.2, 0.0, 1.0), vec4f(0.0, 0.6, 0.2, 1.0), vec4f(0.4, 0.0, 0.8, 1.0), vec4f(1.0, 1.0, 0.2, 1.0));
+    \\  let r = rects[k];
+    \\  let x = select(r.x, r.z, i == 1u || i == 2u || i == 4u);
+    \\  let y = select(r.y, r.w, i == 2u || i == 4u || i == 5u);
+    \\  return Out(vec4f(x, y, 0.0, 1.0), colors[k]);
+    \\}
+    \\@fragment fn fs(@location(0) @interpolate(flat) color: vec4f) -> @location(0) vec4f { return color; }
+;
+
 /// The immediates tile: each draw's quad and colour from immediates (`immediates`).
 pub const acid_quads_immediate = "requires immediate_address_space;\nvar<immediate> q: Quad;\n" ++ acid_quads_body;
 
@@ -352,4 +367,38 @@ pub const tiny =
     \\@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f { return vec4f(0.0, 0.0, 0.0, 1.0); }
     \\@fragment fn fs() -> @location(0) vec4f { return vec4f(1.0); }
     \\@compute @workgroup_size(1) fn cs() {}
+;
+
+/// Each vertex is a point on pixel (`vertex_index`, `instance_index`) of a 16 by 4 target, coloured `(vertex_index,
+/// instance_index, 0, 255) / 255`: where a draw's counts and starts put it, read back.
+pub const index_points =
+    \\struct Out { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) id: vec2u }
+    \\@vertex fn vs(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> Out {
+    \\  return Out(vec4f((f32(v) + 0.5) / 8.0 - 1.0, 1.0 - (f32(i) + 0.5) / 2.0, 0.0, 1.0), vec2u(v, i));
+    \\}
+    \\@fragment fn fs(@location(0) @interpolate(flat) id: vec2u) -> @location(0) vec4f {
+    \\  return vec4f(f32(id.x), f32(id.y), 0.0, 255.0) / 255.0;
+    \\}
+;
+
+/// Writes the arguments of an indirect draw of 2 vertices from vertex 5, one instance, into words 0 to 3.
+pub const indirect_args =
+    \\@group(0) @binding(0) var<storage, read_write> args: array<u32>;
+    \\@compute @workgroup_size(1) fn main() {
+    \\  args[0] = 2u;
+    \\  args[1] = 1u;
+    \\  args[2] = 5u;
+    \\  args[3] = 0u;
+    \\}
+;
+
+/// Every workgroup (of one invocation) writes the dispatch's size to words 0 to 2 and 1 to word 4 plus its flat index.
+pub const dispatch_size =
+    \\@group(0) @binding(0) var<storage, read_write> out: array<u32>;
+    \\@compute @workgroup_size(1) fn main(@builtin(workgroup_id) w: vec3u, @builtin(num_workgroups) n: vec3u) {
+    \\  out[0] = n.x;
+    \\  out[1] = n.y;
+    \\  out[2] = n.z;
+    \\  out[4u + w.x + w.y * n.x + w.z * n.x * n.y] = 1u;
+    \\}
 ;

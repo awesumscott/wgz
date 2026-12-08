@@ -216,8 +216,8 @@ A feature is reported when the device has it and its slice has landed (what each
 | `timestamp_query_inside_passes` | `EndQuery(TIMESTAMP)` between draws; D3D12 queries need no reset |
 | `texture_formats_tier1`, `tier2` | reported when every format of the tier has typed UAV store, and load for read-write (`FORMAT_SUPPORT2`, `TypedUAVLoadAdditionalFormats`) |
 | `immediates` | the 16 root constants; `SetGraphicsRoot32BitConstants`, `SetComputeRoot32BitConstants` |
-| indirect draws and dispatch | `ExecuteIndirect` with a draw, indexed-draw or dispatch signature, on the caller's buffer |
-| `indirect_first_instance` | reported. For a vertex shader that reads `vertex_index` or `instance_index`, a compute pre-pass copies the arguments into a buffer whose records lead with the two draw constants, and the signature loads them |
+| indirect draws and dispatch | `ExecuteIndirect` of one record: the device's plain draw, indexed-draw or dispatch signature, or the pipeline's whose records lead with the system constants; the core's pre-pass writes those records ("N6 as built") |
+| `indirect_first_instance` | reported always: `ExecuteIndirect` takes the record's start instance |
 | `multi_draw_indirect`, `_count` | `ExecuteIndirect` with `MaxCommandCount` and a count buffer; both reported |
 | `binding_arrays` | a descriptor range of N; `createHandle` with the non-uniform flag; null descriptors where unbound |
 | pipeline cache | `ID3D12PipelineLibrary`, serialised to the consumer's bytes; a device without it ignores the bytes |
@@ -488,6 +488,16 @@ D10 for N1 to N4, the native-tier slices that landed before B7.
 - Tests: the adapter's features from format support on fake descriptions; a pass writing a timestamp inside it, equal on both fakes and in order on the Arc and WARP; `compute: read and write an rgba8unorm storage texture, twice in one pass` (new, tier2's read-write path through DXIL); the presence rows of the Arc and WARP on D3D12; the `native/r8_storage` equivalence tile with its feature and without on the D3D12 and WARP legs. N1 to N3 have no tile (`native-features.md`, "Slices").
 - Measured (2026-12-07, Arc 32.0.101.8974, WARP 10.0.26100.9818): both report every feature above.
 - Not reported yet: `float32_filterable`, `float32_blendable` and `bgra8_unorm_storage`, which "Device, adapters and surfaces" lists and the format table could answer. They are c4's features, not N1 to N4, and no test exercises them on D3D12 yet.
+
+## N6 as built
+
+The lowering of N6 (`native-features.md`, "Slices"), which landed after B7.
+
+- Command signatures (`d3d12/pipeline.zig`, `commandSignature`): the device makes three at `open`, a draw's, an indexed draw's and a dispatch's records alone, with no root signature. A pipeline whose shader reads the system constants makes its own with them: a render pipeline that reads `vertex_index` or `instance_index` two (a `CONSTANT` argument of 2 words into the system constants' root parameter, then `DRAW` or `DRAW_INDEXED`; 24 and 28 bytes a record), a compute pipeline that reads `num_workgroups` one (3 words, then `DISPATCH`; 24 bytes). They are made over the pipeline's root signature, which D3D12 wants exactly when a signature sets root arguments, and go with the pipeline.
+- Recording (`d3d12/commands.zig`): `drawIndirect` sets up as `drawIndexed` does (the strip variant of the bound index format, the vertex buffers) and `dispatchIndirect` as a dispatch, then `ExecuteIndirect` of one record with the pipeline's signature when the record leads with the constants, else the device's. The core decides which (`hal.drawConstantWords`, `hal.dispatchConstantWords`): every record that leads with constants is the pre-pass's, which writes the first vertex (an indexed draw's base vertex) and the first instance, or the dispatch's size, before the arguments. So the design's plain dispatch signature on the caller's buffer is used by nothing yet: a dispatch always takes the pre-pass for its check of the counts (`native-features.md`, N6 as built), and a plain draw reads the caller's buffer only with `indirect_first_instance` and a vertex shader that reads neither built-in.
+- `indirect_first_instance` is reported on every D3D12 device.
+- `fake_d3d12.zig` adds command signatures (one draw, indexed draw or dispatch, optionally led by constants of the system constants' root parameter, whose root signature it needs, with the stride its arguments take) and `ExecuteIndirect`, recorded with the draw or dispatch the list would make, the records' and count buffer's bounds checked, and the signature's root signature the one set; executing, both buffers are in `INDIRECT_ARGUMENT`, and each record runs as its draw or dispatch with its constants. A buffer a dispatch wrote through a UAV is not known to the fake, which runs no shader, so records read from it run nothing.
+- Tests: the D3D12 compute scenario `indirectDispatch` (`dispatch_info` dispatched indirectly reads the counts the GPU read; a record over the limit writes nothing) and the render scenario `indirectIndices` (`builtinIndices`' draws made indirect land where the direct ones do, with `indirect_first_instance` and, without it, the plain draw's first instance of 1 drawing nothing), on the fake and on the Arc and WARP with the debug layer on; the presence rows; the `native/indirect` tile on the D3D12 and WARP legs.
 
 ## Owner ruling (2026-12-06)
 

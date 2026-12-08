@@ -39,6 +39,8 @@ pub const Features = struct {
     shader_storage_image_write_without_format: bool = false,
     /// Needed by a module with `sample_index` or `sample` interpolation.
     sample_rate_shading: bool = false,
+    /// `indirect_first_instance`: an indirect draw may start at another instance than 0.
+    draw_indirect_first_instance: bool = false,
 };
 
 /// Everything the port reads from a physical device. Real devices fill it with `describe`; tests build it by hand.
@@ -65,6 +67,7 @@ pub const Description = struct {
         .shader_storage_image_extended_formats = true,
         .shader_storage_image_write_without_format = true,
         .sample_rate_shading = true,
+        .draw_indirect_first_instance = true,
     },
     limits: vc.VkPhysicalDeviceLimits = typicalLimits(),
     /// The memory types and heaps.
@@ -143,6 +146,7 @@ pub fn describe(gpa: Allocator, fns: *const vk.InstanceFns, physical: vc.VkPhysi
         .shader_storage_image_extended_formats = feats.features.shaderStorageImageExtendedFormats != 0,
         .shader_storage_image_write_without_format = feats.features.shaderStorageImageWriteWithoutFormat != 0,
         .sample_rate_shading = feats.features.sampleRateShading != 0,
+        .draw_indirect_first_instance = feats.features.drawIndirectFirstInstance != 0,
     };
 
     var family_count: u32 = 0;
@@ -263,8 +267,9 @@ pub fn deviceType(t: vc.VkPhysicalDeviceType) adapter_mod.DeviceType {
 /// `depth32float_stencil8` (c3), and from c4 `float32_filterable`, `float32_blendable` and `bgra8_unorm_storage` (each from the Vulkan
 /// format capabilities of the formats it names, `formatsFor`); from N4 `rg11b10ufloat_renderable`, `texture_formats_tier1` and
 /// `texture_formats_tier2` (the format table's tiers, `format.tier1Supported`); from N5 `immediates`, where push constants hold 64
-/// bytes (`maxPushConstantsSize`, which Vulkan guarantees at 128). The features the front end lacks are not reported; wgz's own
-/// features join as their slices land (native-features.md, "Slices").
+/// bytes (`maxPushConstantsSize`, which Vulkan guarantees at 128); from N6 `indirect_first_instance` (`drawIndirectFirstInstance`).
+/// The features the front end lacks are not reported; wgz's own features join as their slices land (native-features.md,
+/// "Slices").
 pub fn featuresFor(d: *const Description) FeatureSet {
     var set: FeatureSet = .empty;
     if (d.limits.timestampComputeAndGraphics != 0 and d.timestamp_valid_bits != 0 and d.limits.timestampPeriod > 0) {
@@ -282,6 +287,7 @@ pub fn featuresFor(d: *const Description) FeatureSet {
         if (format.tier2Supported(&formats)) set.insert(.texture_formats_tier2);
     }
     if (d.limits.maxPushConstantsSize >= layout.max_immediate_size) set.insert(.immediates);
+    if (d.features.draw_indirect_first_instance) set.insert(.indirect_first_instance);
     return set;
 }
 

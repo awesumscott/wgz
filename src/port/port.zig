@@ -164,6 +164,8 @@ test {
     _ = ext;
     _ = @import("compute_tests.zig");
     _ = @import("vulkan/immediates_tests.zig");
+    _ = @import("indirect.zig");
+    _ = @import("vulkan/indirect_tests.zig");
     _ = @import("render_tests.zig");
     _ = @import("depth_tests.zig");
     _ = @import("sampling_tests.zig");
@@ -351,6 +353,12 @@ pub export fn wgpuCommandEncoderResolveQuerySet(encoder: ?*c.struct_WGPUCommandE
 /// Records a dispatch of `x` by `y` by `z` workgroups with the pipeline and bind groups set so far.
 pub export fn wgpuComputePassEncoderDispatchWorkgroups(pass: ?*c.struct_WGPUComputePassEncoderImpl, x: u32, y: u32, z: u32) callconv(.c) void {
     object.cast(ComputePassEncoder, pass, "wgpuComputePassEncoderDispatchWorkgroups").dispatch(x, y, z);
+}
+
+/// Records a dispatch whose workgroup counts the GPU reads from `indirect_buffer` at `indirect_offset` (three 32-bit words).
+pub export fn wgpuComputePassEncoderDispatchWorkgroupsIndirect(pass: ?*c.struct_WGPUComputePassEncoderImpl, indirect_buffer: ?*c.struct_WGPUBufferImpl, indirect_offset: u64) callconv(.c) void {
+    const op = "wgpuComputePassEncoderDispatchWorkgroupsIndirect";
+    object.cast(ComputePassEncoder, pass, op).dispatchIndirect(object.cast(Buffer, indirect_buffer, op), indirect_offset);
 }
 
 /// Ends the pass, which unlocks its encoder.
@@ -581,6 +589,18 @@ pub export fn wgpuRenderPassEncoderDraw(pass: ?*c.struct_WGPURenderPassEncoderIm
 /// Draws `index_count` indices of `instance_count` instances with the pipeline and index buffer set.
 pub export fn wgpuRenderPassEncoderDrawIndexed(pass: ?*c.struct_WGPURenderPassEncoderImpl, index_count: u32, instance_count: u32, first_index: u32, base_vertex: i32, first_instance: u32) callconv(.c) void {
     object.cast(RenderPassEncoder, pass, "wgpuRenderPassEncoderDrawIndexed").drawIndexed(index_count, instance_count, first_index, base_vertex, first_instance);
+}
+
+/// Records a draw whose arguments the GPU reads from `indirect_buffer` at `indirect_offset` (four 32-bit words).
+pub export fn wgpuRenderPassEncoderDrawIndirect(pass: ?*c.struct_WGPURenderPassEncoderImpl, indirect_buffer: ?*c.struct_WGPUBufferImpl, indirect_offset: u64) callconv(.c) void {
+    const op = "wgpuRenderPassEncoderDrawIndirect";
+    object.cast(RenderPassEncoder, pass, op).drawIndirect(object.cast(Buffer, indirect_buffer, op), indirect_offset);
+}
+
+/// Records an indexed draw whose arguments the GPU reads from `indirect_buffer` at `indirect_offset` (five 32-bit words).
+pub export fn wgpuRenderPassEncoderDrawIndexedIndirect(pass: ?*c.struct_WGPURenderPassEncoderImpl, indirect_buffer: ?*c.struct_WGPUBufferImpl, indirect_offset: u64) callconv(.c) void {
+    const op = "wgpuRenderPassEncoderDrawIndexedIndirect";
+    object.cast(RenderPassEncoder, pass, op).drawIndexedIndirect(object.cast(Buffer, indirect_buffer, op), indirect_offset);
 }
 
 /// Ends the pass, which unlocks its encoder.

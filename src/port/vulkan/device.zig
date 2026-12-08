@@ -29,6 +29,7 @@ const c = @import("c");
 
 const Allocator = std.mem.Allocator;
 const vc = vk.c;
+const FeatureSet = @import("../adapter.zig").FeatureSet;
 
 /// A command buffer: recording, or handed to the queue.
 pub const Commands = vc.VkCommandBuffer;
@@ -105,12 +106,13 @@ pub const Device = struct {
     /// Whether the render pass being recorded could not begin, so its draws are left out (`beginPass`).
     pass_skipped: bool = false,
 
-    /// Creates the device on `adapter` with its queue, timeline and command pool. The memory sub-allocator is started by
-    /// `initMemory` once the device is where it stays. A failure leaves nothing behind.
-    pub fn open(gpa: Allocator, adapter: *const vk_adapter.Adapter) OpenError!Device {
+    /// Creates the device on `adapter` with its queue, timeline and command pool, enabling the Vulkan features of the WebGPU
+    /// `features` it was asked for. The memory sub-allocator is started by `initMemory` once the device is where it stays. A
+    /// failure leaves nothing behind.
+    pub fn open(gpa: Allocator, adapter: *const vk_adapter.Adapter, features: FeatureSet) OpenError!Device {
         const instance = adapter.instance;
         const fallback = takesFallback(adapter);
-        const handle = try createVkDevice(instance, adapter, fallback);
+        const handle = try createVkDevice(instance, adapter, fallback, features);
         const getter: vk.DeviceGetter = .{ .gdpa = instance.fns.vkGetDeviceProcAddr.? };
         var missing: []const u8 = "";
         const fns = vk.DeviceDispatch.load(handle, getter, &missing) catch |e| {
@@ -250,6 +252,10 @@ pub const Device = struct {
     pub const drawIndexed = vk_commands.drawIndexed;
     /// `vk_commands.dispatch`, as a method.
     pub const dispatch = vk_commands.dispatch;
+    /// `vk_commands.drawIndirect`, as a method.
+    pub const drawIndirect = vk_commands.drawIndirect;
+    /// `vk_commands.dispatchIndirect`, as a method.
+    pub const dispatchIndirect = vk_commands.dispatchIndirect;
     /// `vk_commands.writeTimestamp`, as a method.
     pub const writeTimestamp = vk_commands.writeTimestamp;
     /// `vk_commands.resetQueries`, as a method.
@@ -686,7 +692,7 @@ pub const LaterFeatures = struct {
     }
 };
 
-fn createVkDevice(instance: *const vk_instance.Instance, adapter: *const vk_adapter.Adapter, fallback: bool) vk.Error!vc.VkDevice {
+fn createVkDevice(instance: *const vk_instance.Instance, adapter: *const vk_adapter.Adapter, fallback: bool, wanted: FeatureSet) vk.Error!vc.VkDevice {
     const f = adapter.desc.features;
     var later: LaterFeatures = undefined;
     var features: vc.VkPhysicalDeviceFeatures2 = .{
@@ -702,6 +708,9 @@ fn createVkDevice(instance: *const vk_instance.Instance, adapter: *const vk_adap
             .shaderStorageImageExtendedFormats = @intFromBool(f.shader_storage_image_extended_formats),
             .shaderStorageImageWriteWithoutFormat = @intFromBool(f.shader_storage_image_write_without_format),
             .sampleRateShading = @intFromBool(f.sample_rate_shading),
+            // A native or optional feature's Vulkan feature is enabled only on a device asked for it, so a call that needs it
+            // and reaches the driver without it is the driver's error, not hidden by the feature being on anyway.
+            .drawIndirectFirstInstance = @intFromBool(wanted.contains(.indirect_first_instance)),
         },
     };
     const priority: f32 = 1.0;

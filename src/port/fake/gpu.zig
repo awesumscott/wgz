@@ -245,6 +245,9 @@ pub const Buf = struct {
     offset: u64 = 0,
     /// The hazard records of the byte ranges used so far, see `touchBuffer`.
     segs: hazard.Segments = .empty,
+    /// Whether a shader may have written it. A fake runs no shader, so what such a buffer holds is not known: an indirect call
+    /// reading it is checked for all but the values of its arguments, and runs nothing.
+    shader_written: bool = false,
 };
 
 /// Buffers, by slot.
@@ -256,6 +259,7 @@ pub fn bindBuffer(i: usize, m: usize, offset: u64) void {
     b.bound = true;
     b.mem = m;
     b.offset = offset;
+    b.shader_written = false;
     @memset(mems[m].data[@intCast(offset)..][0..@intCast(b.size)], poison_byte);
 }
 

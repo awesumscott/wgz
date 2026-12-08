@@ -489,6 +489,24 @@ pub const Swapchain = union(Backend) {
     }
 };
 
+/// The words of system constants each argument record of an indirect draw with `p` must lead with: D3D12's first vertex and first
+/// instance where the vertex shader reads `vertex_index` or `instance_index` (the indirect pre-pass writes them), else 0.
+pub fn drawConstantWords(p: *const RenderPipeline) u32 {
+    return switch (p.*) {
+        .vulkan => 0,
+        inline .d3d12 => |x, tag| if (comptime makes(RenderPipeline, tag)) @as(u32, if (x.draw_constants != null) 2 else 0) else unreachable,
+    };
+}
+
+/// The words of system constants each argument record of an indirect dispatch with `p` must lead with: D3D12's dispatch size where
+/// the shader reads `num_workgroups`, else 0.
+pub fn dispatchConstantWords(p: *const ComputePipeline) u32 {
+    return switch (p.*) {
+        .vulkan => 0,
+        inline .d3d12 => |x, tag| if (comptime makes(ComputePipeline, tag)) @as(u32, if (x.dispatch_constants != null) 3 else 0) else unreachable,
+    };
+}
+
 /// Up to `capacity` barriers gathered for one command, emitted together (`Device.emitBarriers`).
 pub fn Barriers(comptime capacity: usize) type {
     return union(Backend) {
@@ -630,11 +648,11 @@ pub const Device = union(Backend) {
     /// What can fail while opening a device.
     pub const OpenError = (if (has_vulkan) vk_device.OpenError else error{}) || (if (has_d3d12) d3d_device.OpenError else error{});
 
-    /// Opens a device on `adapter` (under the instance it was enumerated from). Its memory starts with `initMemory`, where the
-    /// device stays. A failure leaves nothing behind.
-    pub fn open(gpa: Allocator, adapter: *const Adapter) OpenError!Device {
+    /// Opens a device on `adapter` (under the instance it was enumerated from) with the WebGPU `features` it was asked for (of
+    /// those the adapter reports). Its memory starts with `initMemory`, where the device stays. A failure leaves nothing behind.
+    pub fn open(gpa: Allocator, adapter: *const Adapter, features: adapter_mod.FeatureSet) OpenError!Device {
         return switch (adapter.*) {
-            inline else => |*a, tag| @unionInit(Device, @tagName(tag), try @FieldType(Device, @tagName(tag)).open(gpa, a)),
+            inline else => |*a, tag| @unionInit(Device, @tagName(tag), try @FieldType(Device, @tagName(tag)).open(gpa, a, features)),
         };
     }
 
@@ -1168,6 +1186,22 @@ pub const Device = union(Backend) {
     pub fn dispatch(self: *Device, cmd: Commands, x: u32, y: u32, z: u32) void {
         switch (self.*) {
             inline else => |*b, tag| if (comptime makes(ComputePipeline, tag)) b.dispatch(@field(cmd, @tagName(tag)), x, y, z),
+        }
+    }
+
+    /// Records an indirect draw (`indexed` or not) of the arguments in `buf` at `offset`, each record led by the pipeline's
+    /// `drawConstantWords` when `constants`. With a render pipeline bound, so only for a backend that makes them.
+    pub fn drawIndirect(self: *Device, cmd: Commands, buf: *const Buffer, offset: u64, indexed: bool, constants: bool) void {
+        switch (self.*) {
+            inline else => |*b, tag| if (comptime makes(RenderPipeline, tag)) b.drawIndirect(@field(cmd, @tagName(tag)), &@field(buf.*, @tagName(tag)), offset, indexed, constants),
+        }
+    }
+
+    /// Records an indirect dispatch of the workgroup counts in `buf` at `offset`, led by the pipeline's `dispatchConstantWords` when
+    /// `constants`. With a compute pipeline bound, so only for a backend that makes them.
+    pub fn dispatchIndirect(self: *Device, cmd: Commands, buf: *const Buffer, offset: u64, constants: bool) void {
+        switch (self.*) {
+            inline else => |*b, tag| if (comptime makes(ComputePipeline, tag)) b.dispatchIndirect(@field(cmd, @tagName(tag)), &@field(buf.*, @tagName(tag)), offset, constants),
         }
     }
 

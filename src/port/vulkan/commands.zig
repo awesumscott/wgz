@@ -353,6 +353,19 @@ pub fn dispatch(dev: *Device, cmd: Commands, x: u32, y: u32, z: u32) void {
     dev.fns.vkCmdDispatch.?(cmd, x, y, z);
 }
 
+/// Draws one record of arguments in `buf` at `offset` (nothing in a pass that could not begin). Vulkan wants no system constants.
+pub fn drawIndirect(dev: *Device, cmd: Commands, buf: *const vk_buffer.Buffer, offset: u64, indexed: bool, _: bool) void {
+    if (dev.pass_skipped) return;
+    if (indexed) {
+        dev.fns.vkCmdDrawIndexedIndirect.?(cmd, buf.buffer, offset, 1, 20);
+    } else dev.fns.vkCmdDrawIndirect.?(cmd, buf.buffer, offset, 1, 16);
+}
+
+/// Dispatches the workgroup counts in `buf` at `offset`.
+pub fn dispatchIndirect(dev: *Device, cmd: Commands, buf: *const vk_buffer.Buffer, offset: u64, _: bool) void {
+    dev.fns.vkCmdDispatchIndirect.?(cmd, buf.buffer, offset);
+}
+
 // ---------------------------------------------------------------- queries and labels
 
 /// Writes the timestamp of query `index` of `set` at the point the commands reach: `ALL_COMMANDS` waits for everything recorded

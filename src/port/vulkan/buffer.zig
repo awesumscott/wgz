@@ -63,6 +63,7 @@ pub fn vkUsage(usage: u64) vc.VkBufferUsageFlags {
     if (usage & c.WGPUBufferUsage_Vertex != 0) f |= vc.VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
     if (usage & c.WGPUBufferUsage_Uniform != 0) f |= vc.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
     if (usage & c.WGPUBufferUsage_Storage != 0) f |= vc.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-    if (usage & c.WGPUBufferUsage_Indirect != 0) f |= vc.VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+    // An indirect buffer is copied from too: the indirect pre-pass copies its arguments (`indirect.zig`).
+    if (usage & c.WGPUBufferUsage_Indirect != 0) f |= vc.VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | vc.VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
     return f;
 }

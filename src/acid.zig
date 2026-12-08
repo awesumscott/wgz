@@ -140,7 +140,7 @@ pub const Rendered = struct {
 
 /// The features the `native` scene's tiles use when the device has them; a target asks for them as optional features. Each
 /// tile renders the same pixels without its feature (docs/design/native-features.md, "Testing").
-pub const optional_features = [_]gpu.Feature{ .texture_formats_tier1, .immediates };
+pub const optional_features = [_]gpu.Feature{ .texture_formats_tier1, .immediates, .indirect_first_instance };
 
 /// Records every tile of `scene` into one command buffer, submits it and returns the readback buffer (not yet mapped).
 pub fn render(device: gpu.Device, queue: gpu.Queue, scene: *const Scene) Error!Rendered {
@@ -670,6 +670,47 @@ fn immediatesTile(r: *Recorder) Error!void {
     r.emit(t);
 }
 
+/// The draws of the indirect tile, of `acid_instanced_quads` (six vertices a quad, instance `k` quad `k`): quad 0, then quads 1
+/// and 2 from first instance 1, then quad 3 indexed from first instance 3, over them. A draw's record is WebGPU's indirect
+/// parameters.
+const indirect_draws = [_][4]u32{ .{ 6, 1, 0, 0 }, .{ 6, 2, 0, 1 } };
+const indirect_indexed = [5]u32{ 6, 1, 0, 0, 3 };
+
+/// The quads of `immediatesTile` by instance: with `indirect_first_instance`, drawn with `drawIndirect` and `drawIndexedIndirect`
+/// from one buffer (the plain draws with a nonzero first instance need the feature); without, the same draws made directly.
+fn indirectTile(r: *Recorder) Error!void {
+    const t = try r.target();
+    defer t.deinit();
+    const view = try t.createView(.{});
+    defer view.deinit();
+    const with = r.has(.indirect_first_instance);
+    const module = try r.shader(wgz_shaders.acid_instanced_quads);
+    defer module.deinit();
+    const pipe = try r.pipeline(module, .{});
+    defer pipe.deinit();
+    const indices = try r.mappedBuffer(6 * 4, .{ .index = true });
+    defer indices.deinit();
+    for (indices.mappedRangeMut(u32, 0, 6).?, 0..) |*x, i| x.* = @intCast(i);
+    indices.unmap();
+    const record_bytes = @sizeOf(@TypeOf(indirect_draws));
+    const args = try r.mappedBuffer(record_bytes + @sizeOf(@TypeOf(indirect_indexed)), .{ .indirect = true });
+    defer args.deinit();
+    @memcpy(args.mappedRangeMut(u32, 0, 8).?, std.mem.bytesAsSlice(u32, std.mem.asBytes(&indirect_draws)));
+    @memcpy(args.mappedRangeMut(u32, record_bytes, 5).?, &indirect_indexed);
+    args.unmap();
+    const pass = try r.clearPass(view, .{ .r = 0.2, .g = 0.2, .b = 0.2, .a = 1 });
+    pass.setPipeline(pipe);
+    pass.setIndexBuffer(indices, .uint32, 0, gpu.whole_size);
+    for (indirect_draws, 0..) |d, k| {
+        if (with) pass.drawIndirect(args, k * 16) else pass.draw(d[0], d[1], d[2], d[3]);
+    }
+    const ix = indirect_indexed;
+    if (with) pass.drawIndexedIndirect(args, record_bytes) else pass.drawIndexed(ix[0], ix[1], ix[2], @bitCast(ix[3]), ix[4]);
+    pass.end();
+    pass.deinit();
+    r.emit(t);
+}
+
 /// 4x4 rgba8unorm-srgb: sampling decodes to linear.
 fn srgbTile(r: *Recorder) Error!void {
     var px: [64]u8 = undefined;
@@ -802,6 +843,7 @@ pub const scenes = [_]Scene{
     .{ .name = "native", .tiles = &.{
         .{ .name = "r8_storage", .record = r8StorageTile },
         .{ .name = "immediates", .record = immediatesTile },
+        .{ .name = "indirect", .record = indirectTile },
     } },
 };
 

@@ -139,6 +139,11 @@ const naga_refuses = [_]struct { case: []const u8, message: []const u8, reason: 
         .message = immediates_refusal,
         .reason = immediates_reason,
     },
+    .{
+        .case = "corpus/indirect_prepass.wgsl",
+        .message = immediates_refusal,
+        .reason = immediates_reason,
+    },
 };
 
 const immediates_refusal = "Capability Capabilities(IMMEDIATES) is not supported";

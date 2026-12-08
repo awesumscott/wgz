@@ -833,6 +833,8 @@ function makeImports(h) {
 		wgpuRenderPassEncoderSetScissorRect(p, x, y, w, hh) { T(p).setScissorRect(x, y, w, hh); },
 		wgpuRenderPassEncoderDraw(p, vc, ic, fv, fi) { T(p).draw(vc, ic, fv, fi); },
 		wgpuRenderPassEncoderDrawIndexed(p, ic, inst, fi, bv, fInst) { T(p).drawIndexed(ic, inst, fi, bv, fInst); },
+		wgpuRenderPassEncoderDrawIndirect(p, buf, offset) { T(p).drawIndirect(T(buf), Number(offset)); },
+		wgpuRenderPassEncoderDrawIndexedIndirect(p, buf, offset) { T(p).drawIndexedIndirect(T(buf), Number(offset)); },
 
 		wgpuComputePassEncoderEnd(p) { T(p).end(); },
 		wgpuComputePassEncoderSetPipeline(p, pl) { T(p).setPipeline(T(pl)); },
@@ -844,6 +846,7 @@ function makeImports(h) {
 			T(p).setImmediates(offset, new Uint8Array(h.memory.buffer, data, size));
 		},
 		wgpuComputePassEncoderDispatchWorkgroups(p, x, y, z) { T(p).dispatchWorkgroups(x, y, z); },
+		wgpuComputePassEncoderDispatchWorkgroupsIndirect(p, buf, offset) { T(p).dispatchWorkgroupsIndirect(T(buf), Number(offset)); },
 
 		// ---------------------------------------------------------- canvas surface
 		wgpuSurfaceRelease(s) { h.release(s); },

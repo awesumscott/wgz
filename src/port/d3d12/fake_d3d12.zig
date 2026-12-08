@@ -237,6 +237,10 @@ pub const Seen = struct {
     read_only_flags: u32 = 0,
     /// Query heaps alive, timestamps written and copied out.
     live_query_heaps: i32 = 0,
+    live_command_signatures: i32 = 0,
+    /// `ExecuteIndirect` calls executed, and the records they ran.
+    indirect_executes: u32 = 0,
+    indirect_records: u32 = 0,
     timestamps: u32 = 0,
     query_copies: u32 = 0,
 };
@@ -663,6 +667,7 @@ const Cmd = union(enum) {
     draw: Draw,
     resolve: struct { dst: usize, dst_sub: u32, src: usize, src_sub: u32, format: dc.DXGI_FORMAT },
     timestamp: struct { heap: usize, index: u32 },
+    indirect: Indirect,
     resolve_queries: struct { heap: usize, first: u32, count: u32, dst: usize, offset: u64 },
     discard: struct { res: usize, sub: u32 },
     viewport: gpu.Viewport,
@@ -779,6 +784,7 @@ const device_vtbl: dc.ID3D12DeviceVtbl = .{
     .CreateComputePipelineState = createComputePipelineState,
     .CreateGraphicsPipelineState = createGraphicsPipelineState,
     .CreateQueryHeap = createQueryHeap,
+    .CreateCommandSignature = createCommandSignature,
 };
 
 fn queueRelease(this: [*c]dc.ID3D12CommandQueue) callconv(.c) c_ulong {
@@ -975,6 +981,7 @@ const list_vtbl: dc.ID3D12GraphicsCommandListVtbl = .{
     .ResolveSubresource = resolveSubresource,
     .EndQuery = endQuery,
     .ResolveQueryData = resolveQueryData,
+    .ExecuteIndirect = executeIndirect,
 };
 
 // ---------------------------------------------------------------- windows
@@ -1912,19 +1919,34 @@ fn setComputeConstants(this: [*c]dc.ID3D12GraphicsCommandList, index: dc.UINT, c
 /// Records a dispatch, which needs a pipeline made over the root signature set, and every table that root signature has set.
 fn dispatch(this: [*c]dc.ID3D12GraphicsCommandList, x: dc.UINT, y: dc.UINT, z: dc.UINT) callconv(.c) void {
     const l = recording(this) orelse return;
-    const pso = l.pso orelse return gpu.violate(@src());
-    const r = l.roots[0] orelse return gpu.violate(@src());
-    if (gpu.bad(pipelines[pso].root != r or pipelines[pso].graphics, @src())) return;
-    var cmd: Dispatch = .{ .count = .{ x, y, z }, .pso = pso, .constants = l.constants, .tables = @splat(null) };
+    const cmd = dispatchOf(l, .{ x, y, z }) orelse return;
+    record(l, .{ .dispatch = cmd });
+}
+
+/// A dispatch of `count` with what `l` has set, or null (a violation) when it cannot dispatch.
+fn dispatchOf(l: *ListObj, count: [3]u32) ?Dispatch {
+    const pso = l.pso orelse {
+        gpu.violate(@src());
+        return null;
+    };
+    const r = l.roots[0] orelse {
+        gpu.violate(@src());
+        return null;
+    };
+    if (gpu.bad(pipelines[pso].root != r or pipelines[pso].graphics, @src())) return null;
+    var cmd: Dispatch = .{ .count = count, .pso = pso, .constants = l.constants, .tables = @splat(null) };
     var views: usize = 0;
     for (roots[r].params[0..roots[r].count], 0..) |p, k| if (p.table) {
-        const tab = l.compute_args[k] orelse return gpu.violate(@src());
+        const tab = l.compute_args[k] orelse {
+            gpu.violate(@src());
+            return null;
+        };
         // A group has one view table, and there are at most 8 groups.
         if (p.samplers) continue;
         cmd.tables[views] = tab;
         views += 1;
     };
-    record(l, .{ .dispatch = cmd });
+    return cmd;
 }
 
 /// The state a shader-visible descriptor's resource must be in for a dispatch.
@@ -1964,7 +1986,10 @@ fn runDispatch(dis: Dispatch) void {
         }
     };
     for (dis.tables) |maybe| if (maybe) |tab| for (descriptor_heaps[tab.heap].shader[tab.slot..][0..tab.count]) |d| {
-        if (d.kind == .uav and resources[d.res - 1].buffer) resources[d.res - 1].uav_written = true;
+        if (d.kind == .uav and resources[d.res - 1].buffer) {
+            resources[d.res - 1].uav_written = true;
+            gpu.bufs[resources[d.res - 1].slot].shader_written = true;
+        }
     };
     seen.dispatches += 1;
     seen.last_dispatch = .{ .count = dis.count, .constants = dis.constants, .pipeline = dis.pso, .descriptors = descriptors };
@@ -2030,18 +2055,186 @@ fn drawIndexedInstanced(this: [*c]dc.ID3D12GraphicsCommandList, indices: dc.UINT
 /// set, and a topology.
 fn recordDraw(this: [*c]dc.ID3D12GraphicsCommandList, indexed: bool, count: u32, instances: u32, first: u32, base_vertex: i32, first_instance: u32) void {
     const l = recording(this) orelse return;
-    const pso = l.pso orelse return gpu.violate(@src());
-    const r = l.roots[1] orelse return gpu.violate(@src());
-    if (gpu.bad(pipelines[pso].root != r or !pipelines[pso].graphics or l.topology == 0, @src())) return;
+    const cmd = drawOf(l, indexed, count, instances, first, base_vertex, first_instance) orelse return;
+    record(l, .{ .draw = cmd });
+}
+
+/// A draw of these counts with what `l` has set, or null (a violation) when it cannot draw.
+fn drawOf(l: *ListObj, indexed: bool, count: u32, instances: u32, first: u32, base_vertex: i32, first_instance: u32) ?Draw {
+    const pso = l.pso orelse {
+        gpu.violate(@src());
+        return null;
+    };
+    const r = l.roots[1] orelse {
+        gpu.violate(@src());
+        return null;
+    };
+    if (gpu.bad(pipelines[pso].root != r or !pipelines[pso].graphics or l.topology == 0, @src())) return null;
     var cmd: Draw = .{ .indexed = indexed, .count = count, .instances = instances, .first = first, .base_vertex = base_vertex, .first_instance = first_instance, .pso = pso, .constants = l.draw_constants, .tables = @splat(null), .topology = l.topology, .vertex = l.vertex, .index = l.index };
     var views: usize = 0;
     for (roots[r].params[0..roots[r].count], 0..) |p, k| if (p.table) {
-        const tab = l.graphics_args[k] orelse return gpu.violate(@src());
+        const tab = l.graphics_args[k] orelse {
+            gpu.violate(@src());
+            return null;
+        };
         if (p.samplers) continue;
         cmd.tables[views] = tab;
         views += 1;
     };
-    record(l, .{ .draw = cmd });
+    return cmd;
+}
+
+// ---------------------------------------------------------------- indirect commands
+
+/// What a command signature's records are: a draw's, an indexed draw's or a dispatch's arguments, each led by `constants` words of
+/// the root parameter `param` of root signature `root` when the signature sets them.
+const SignatureObj = struct {
+    com: dc.ID3D12CommandSignature = .{ .lpVtbl = @constCast(&signature_vtbl) },
+    used: bool = false,
+    kind: dc.D3D12_INDIRECT_ARGUMENT_TYPE = 0,
+    stride: u32 = 0,
+    constants: u32 = 0,
+    param: u32 = 0,
+    root: ?usize = null,
+};
+var signatures: [32]SignatureObj = @splat(.{});
+
+/// The words of the arguments of a draw, an indexed draw or a dispatch, or null for another argument type.
+fn argumentWords(kind: dc.D3D12_INDIRECT_ARGUMENT_TYPE) ?u32 {
+    return switch (kind) {
+        dc.D3D12_INDIRECT_ARGUMENT_TYPE_DRAW => 4,
+        dc.D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED => 5,
+        dc.D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH => 3,
+        else => null,
+    };
+}
+
+/// Makes a command signature of one draw, indexed draw or dispatch, led or not by constants of the system constants' root
+/// parameter (register `b0`, which the root signature given has; D3D12 wants the root signature exactly when the signature sets
+/// root arguments), whose stride is what its arguments take.
+fn createCommandSignature(_: [*c]dc.ID3D12Device, desc: [*c]const dc.D3D12_COMMAND_SIGNATURE_DESC, rs: [*c]dc.ID3D12RootSignature, riid: [*c]const dc.IID, out: [*c]?*anyopaque) callconv(.c) HRESULT {
+    const d = desc.*;
+    if (gpu.bad(!d3d.sameGuid(riid, &d3d.iid.ID3D12CommandSignature) or d.NodeMask != 0 or d.NumArgumentDescs == 0 or d.NumArgumentDescs > 2, @src())) return d3d.E_INVALIDARG;
+    const args = d.pArgumentDescs[0..d.NumArgumentDescs];
+    const last = args[args.len - 1];
+    const words = argumentWords(last.Type) orelse {
+        gpu.violate(@src());
+        return d3d.E_INVALIDARG;
+    };
+    var sig: SignatureObj = .{ .used = true, .kind = last.Type, .stride = d.ByteStride };
+    if (args.len == 2) {
+        const k = args[0].unnamed_0.Constant;
+        if (gpu.bad(args[0].Type != dc.D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT or rs == null, @src())) return d3d.E_INVALIDARG;
+        const r = rootIndex(rs);
+        const want: u32 = if (last.Type == dc.D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH) 3 else 2;
+        if (gpu.bad(!roots[r].used or k.RootParameterIndex >= roots[r].count or roots[r].params[k.RootParameterIndex].register != 0 or roots[r].params[k.RootParameterIndex].constants != 3, @src())) return d3d.E_INVALIDARG;
+        if (gpu.bad(k.DestOffsetIn32BitValues != 0 or k.Num32BitValuesToSet != want, @src())) return d3d.E_INVALIDARG;
+        sig.constants = want;
+        sig.param = k.RootParameterIndex;
+        sig.root = r;
+    } else if (gpu.bad(rs != null, @src())) return d3d.E_INVALIDARG;
+    if (gpu.bad(d.ByteStride != (words + sig.constants) * 4, @src())) return d3d.E_INVALIDARG;
+    if (fails("CreateCommandSignature")) return d3d.E_OUTOFMEMORY;
+    const i = take(&signatures);
+    signatures[i] = sig;
+    seen.live_command_signatures += 1;
+    out.* = &signatures[i].com;
+    return d3d.S_OK;
+}
+
+fn signatureIndex(this: [*c]dc.ID3D12CommandSignature) usize {
+    return (@intFromPtr(of(SignatureObj, this)) - @intFromPtr(&signatures)) / @sizeOf(SignatureObj);
+}
+
+fn signatureRelease(this: [*c]dc.ID3D12CommandSignature) callconv(.c) c_ulong {
+    return drop(of(SignatureObj, this), &seen.live_command_signatures);
+}
+
+const signature_vtbl: dc.ID3D12CommandSignatureVtbl = .{ .Release = signatureRelease };
+
+/// An `ExecuteIndirect` as recorded: the signature, the most records, where the records and the count are, and the draw or
+/// dispatch each record fills in (what the list had set when it was recorded).
+const Indirect = struct {
+    sig: usize,
+    max: u32,
+    args: usize,
+    offset: u64,
+    count: ?struct { res: usize, offset: u64 },
+    call: union(enum) { draw: Draw, dispatch: Dispatch },
+};
+
+/// Records an `ExecuteIndirect`: a live signature; what a draw or dispatch of its kind needs set (for one that sets constants, the
+/// root signature it was made with, set for its kind); a records buffer holding `max` records from `offset`, and a count buffer
+/// holding a word at `count_offset`.
+fn executeIndirect(this: [*c]dc.ID3D12GraphicsCommandList, sig_com: [*c]dc.ID3D12CommandSignature, max: dc.UINT, args: [*c]dc.ID3D12Resource, offset: u64, count_buf: [*c]dc.ID3D12Resource, count_offset: u64) callconv(.c) void {
+    const l = recording(this) orelse return;
+    const si = signatureIndex(sig_com);
+    const sig = signatures[si];
+    if (gpu.bad(!sig.used or max == 0, @src())) return;
+    const a = liveResource(args) orelse return;
+    if (gpu.bad(!resources[a].buffer or offset % 4 != 0 or offset + @as(u64, max) * sig.stride > gpu.bufs[resources[a].slot].size, @src())) return;
+    var ind: Indirect = .{ .sig = si, .max = max, .args = a, .offset = offset, .count = null, .call = undefined };
+    if (count_buf != null) {
+        const ci = liveResource(count_buf) orelse return;
+        if (gpu.bad(!resources[ci].buffer or count_offset % 4 != 0 or count_offset + 4 > gpu.bufs[resources[ci].slot].size, @src())) return;
+        ind.count = .{ .res = ci, .offset = count_offset };
+    }
+    const dispatching = sig.kind == dc.D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+    if (sig.root) |r| if (gpu.bad(l.roots[@intFromBool(!dispatching)] != r, @src())) return;
+    if (dispatching) {
+        ind.call = .{ .dispatch = dispatchOf(l, .{ 0, 0, 0 }) orelse return };
+    } else {
+        ind.call = .{ .draw = drawOf(l, sig.kind == dc.D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED, 0, 0, 0, 0, 0) orelse return };
+    }
+    record(l, .{ .indirect = ind });
+}
+
+/// Executes an `ExecuteIndirect`: the records and count buffers in `INDIRECT_ARGUMENT`, then each record up to the count read (at
+/// most `max`) run as its draw or dispatch, with the constants it leads with. Records a shader may have written run nothing
+/// (`gpu.Buf.shader_written`).
+fn runIndirect(ind: Indirect) void {
+    const sig = signatures[ind.sig];
+    if (!holds(&resources[ind.args], dc.D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)) return;
+    var n = ind.max;
+    if (ind.count) |cnt| {
+        if (!holds(&resources[cnt.res], dc.D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)) return;
+        n = @min(n, std.mem.readInt(u32, gpu.bufferBytes(resources[cnt.res].slot, cnt.offset, 4).?[0..4], .little));
+    }
+    seen.indirect_executes += 1;
+    // A fake runs no shader: records a shader may have written are not known, and run nothing.
+    if (gpu.bufs[resources[ind.args].slot].shader_written) return;
+    for (0..n) |k| {
+        const bytes = gpu.bufferBytes(resources[ind.args].slot, ind.offset + k * sig.stride, sig.stride).?;
+        var w: [8]u32 = undefined;
+        for (0..sig.stride / 4) |j| w[j] = std.mem.readInt(u32, bytes[j * 4 ..][0..4], .little);
+        const a = w[sig.constants..];
+        seen.indirect_records += 1;
+        switch (ind.call) {
+            .dispatch => |template| {
+                var d = template;
+                d.count = a[0..3].*;
+                if (sig.constants != 0) d.constants = w[0..3].*;
+                runDispatch(d);
+            },
+            .draw => |template| {
+                var d = template;
+                if (d.indexed) {
+                    d.count = a[0];
+                    d.instances = a[1];
+                    d.first = a[2];
+                    d.base_vertex = @bitCast(a[3]);
+                    d.first_instance = a[4];
+                } else {
+                    d.count = a[0];
+                    d.instances = a[1];
+                    d.first = a[2];
+                    d.first_instance = a[3];
+                }
+                if (sig.constants != 0) d.constants = w[0..2].*;
+                runDraw(d);
+            },
+        }
+    }
 }
 
 fn setBlendFactor(this: [*c]dc.ID3D12GraphicsCommandList, factor: [*c]const dc.FLOAT) callconv(.c) void {
@@ -2790,6 +2983,7 @@ fn run(cmd: Cmd) void {
         .draw => |d| runDraw(d),
         .resolve => |rs| runResolve(rs),
         .timestamp => |ts| runTimestamp(ts),
+        .indirect => |ind| runIndirect(ind),
         .resolve_queries => |rq| runResolveQueries(rq),
         .discard => |dis| {
             const r = &resources[dis.res];
@@ -3379,6 +3573,7 @@ pub fn reset(c: Config) void {
     blobs = @splat(.{});
     roots = @splat(.{});
     pipelines = @splat(.{});
+    signatures = @splat(.{});
 }
 
 /// Sets every serial fence (a device's first) to read `value`, as the GPU would after finishing it; the signals up to it are
@@ -3419,7 +3614,7 @@ pub fn addMessageId(severity: dc.D3D12_MESSAGE_SEVERITY, id: dc.D3D12_MESSAGE_ID
 /// Whether nothing the fake made is alive and nothing broke a rule.
 pub fn expectNothingLive() !void {
     const t = std.testing;
-    inline for (.{ "live_factories", "live_adapters", "live_devices", "live_queues", "live_fences", "live_allocators", "live_lists", "live_info_queues", "live_events", "live_swapchains", "live_resources", "live_descriptor_heaps", "live_heaps", "live_blobs", "live_root_signatures", "live_pipelines", "live_query_heaps" }) |f| {
+    inline for (.{ "live_factories", "live_adapters", "live_devices", "live_queues", "live_fences", "live_allocators", "live_lists", "live_info_queues", "live_events", "live_swapchains", "live_resources", "live_descriptor_heaps", "live_heaps", "live_blobs", "live_root_signatures", "live_pipelines", "live_query_heaps", "live_command_signatures" }) |f| {
         t.expectEqual(@as(i32, 0), @field(seen, f)) catch |e| {
             std.debug.print("fake_d3d12: {s} = {d}\n", .{ f, @field(seen, f) });
             return e;

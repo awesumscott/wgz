@@ -16,6 +16,7 @@ const bind_group_mod = @import("bind_group.zig");
 const pipeline_mod = @import("pipeline.zig");
 const render_pipeline_mod = @import("render_pipeline.zig");
 const query_mod = @import("query.zig");
+const indirect = @import("indirect.zig");
 
 const Device = device_mod.Device;
 const Buffer = buffer_mod.Buffer;
@@ -209,6 +210,13 @@ const PassUse = struct {
         buffer.last_use_serial = self.serial;
     }
 
+    /// Notes what one indirect draw reads besides what `draw` notes: its arguments, in the scratch when a pre-pass job rewrote them
+    /// (`job`), else in the caller's buffer.
+    fn indirectDraw(self: *PassUse, st: *const RenderState, indexed: bool, i: encoder.Indirect, job: ?indirect.Job) void {
+        self.draw(st, indexed);
+        self.note(if (job != null) self.dev.prepass.buffer() else i.buffer, .indirect);
+    }
+
     /// Notes what one draw binds: the buffers and textures of its groups (as the stages of their layout entries use them), its
     /// vertex buffers and, for an indexed draw, the index buffer.
     fn draw(self: *PassUse, st: *const RenderState, indexed: bool) void {
@@ -272,16 +280,22 @@ const Immediates = struct {
 fn gatherPassUse(dev: *Device, cmd: hal.Commands, rest: []const encoder.Command, serial: u64, textures: *ScopeTextures) hal.BufferScope {
     var gathered: PassUse = .{ .dev = dev, .cmd = cmd, .textures = textures, .buffers = .init(&dev.hal, cmd), .serial = serial };
     var st: RenderState = .{};
-    for (rest) |command| switch (command) {
-        .end_render_pass => break,
-        .set_render_pipeline => |p| st.pipeline = p,
-        .set_bind_group => |g| st.groups[g.index] = g.group,
-        .set_vertex_buffer => |v| st.vertex[v.slot] = .{ .buffer = v.buffer, .offset = v.offset },
-        .set_index_buffer => |v| st.index = .{ .buffer = v.buffer, .format = v.format, .offset = v.offset },
-        .draw => gathered.draw(&st, false),
-        .draw_indexed => gathered.draw(&st, true),
-        else => {},
-    };
+    var walk: indirect.Walk = .{ .dev = dev };
+    for (rest) |*command| {
+        const job = walk.step(command);
+        switch (command.*) {
+            .end_render_pass => break,
+            .set_render_pipeline => |p| st.pipeline = p,
+            .set_bind_group => |g| st.groups[g.index] = g.group,
+            .set_vertex_buffer => |v| st.vertex[v.slot] = .{ .buffer = v.buffer, .offset = v.offset },
+            .set_index_buffer => |v| st.index = .{ .buffer = v.buffer, .format = v.format, .offset = v.offset },
+            .draw => gathered.draw(&st, false),
+            .draw_indexed => gathered.draw(&st, true),
+            .draw_indirect => |i| gathered.indirectDraw(&st, false, i, job),
+            .draw_indexed_indirect => |i| gathered.indirectDraw(&st, true, i, job),
+            else => {},
+        }
+    }
     return gathered.buffers;
 }
 
@@ -335,6 +349,9 @@ fn beginPass(dev: *Device, cmd: hal.Commands, pass: *const encoder.RenderPass, r
         if (d.has_depth and d.depth_read_only) ensureInit(dev, cmd, d.view.texture, attachmentRange(d.view, .depth));
         if (d.has_stencil and d.stencil_read_only) ensureInit(dev, cmd, d.view.texture, attachmentRange(d.view, .stencil));
     }
+    // The pass's indirect draws whose arguments need rewriting are rewritten first, outside the pass.
+    var jobs: indirect.PassJobs = .init(dev, rest);
+    if (jobs.next() != null) dev.prepass.run(dev, cmd, indirect.PassJobs.init(dev, rest), serial);
     var textures: ScopeTextures = .{};
     for (pass.colors) |att| {
         _ = textures.add(att.view.texture, .color_attachment);
@@ -481,12 +498,32 @@ const ComputeState = struct {
     immediates: Immediates = .{},
 };
 
+/// How a dispatch gets its workgroup counts: given, or from the arguments a pre-pass job rewrote into the scratch.
+const Dispatch = union(enum) {
+    direct: [3]u32,
+    indirect: indirect.Job,
+};
+
+/// Records one indirect dispatch: its pre-pass job (which binds its own pipeline and group, so the pass's are bound again after),
+/// then the dispatch, reading what the job wrote.
+fn dispatchIndirect(dev: *Device, cmd: hal.Commands, st: *ComputeState, job: indirect.Job, serial: u64) void {
+    dev.prepass.run(dev, cmd, indirect.OneJob{ .job = job }, serial);
+    st.bound_pipeline = null;
+    st.bound_layout = null;
+    st.immediates.set_for = null;
+    dispatchCompute(dev, cmd, st, .{ .indirect = job }, serial);
+}
+
 /// Records one dispatch: the barriers of every buffer the groups bind (one scope) and of every texture (zero-filled first if
 /// nothing defined it), the pipeline and the groups that changed since the last dispatch, then the dispatch itself.
-fn dispatchCompute(dev: *Device, cmd: hal.Commands, st: *ComputeState, count: [3]u32, serial: u64) void {
+fn dispatchCompute(dev: *Device, cmd: hal.Commands, st: *ComputeState, how: Dispatch, serial: u64) void {
     const p = st.pipeline.?;
     const l = p.layout.?;
     var buffers: hal.BufferScope = .init(&dev.hal, cmd);
+    if (how == .indirect) {
+        const scratch = dev.prepass.buffer();
+        buffers.add(.indirect, scratch.tracker.use(.indirect), &scratch.hal.?);
+    }
     var textures: ScopeTextures = .{};
     for (l.groups, 0..) |_, i| for (st.groups[i].?.bound) |b| switch (b.res) {
         .buffer => |x| {
@@ -507,7 +544,10 @@ fn dispatchCompute(dev: *Device, cmd: hal.Commands, st: *ComputeState, count: [3
     }
     bindGroups(dev, cmd, true, l, &st.groups, &st.bound_layout, &st.bound_groups);
     st.immediates.flush(dev, cmd, true, l);
-    dev.hal.dispatch(cmd, count[0], count[1], count[2]);
+    switch (how) {
+        .direct => |count| dev.hal.dispatch(cmd, count[0], count[1], count[2]),
+        .indirect => |job| dev.hal.dispatchIndirect(cmd, &dev.prepass.buffer().hal.?, job.outOffset(), job.params.constants != 0),
+    }
 }
 
 /// Binds the groups of `groups` that differ from what `bound_groups` says is bound for `layout`; a different layout than last time
@@ -525,8 +565,27 @@ fn bindGroups(dev: *Device, cmd: hal.Commands, compute: bool, layout: *const lay
     }
 }
 
+/// Records one indirect draw as `draw` binds for one, reading the arguments a pre-pass job rewrote into the scratch (`job`), or
+/// else the caller's.
+fn drawIndirect(dev: *Device, cmd: hal.Commands, st: *RenderState, comptime indexed: bool, i: encoder.Indirect, job: ?indirect.Job) void {
+    bindDraw(dev, cmd, st, indexed);
+    if (job) |j| {
+        dev.hal.drawIndirect(cmd, &dev.prepass.buffer().hal.?, j.outOffset(), indexed, j.params.constants != 0);
+    } else dev.hal.drawIndirect(cmd, &i.buffer.hal.?, i.offset, indexed, false);
+}
+
 /// Records one draw: the pipeline, groups, vertex buffers and index buffer that changed since the last draw, then the draw.
 fn draw(dev: *Device, cmd: hal.Commands, st: *RenderState, comptime indexed: bool, args: anytype) void {
+    bindDraw(dev, cmd, st, indexed);
+    if (indexed) {
+        dev.hal.drawIndexed(cmd, args.index_count, args.instance_count, args.first_index, args.base_vertex, args.first_instance);
+    } else {
+        dev.hal.draw(cmd, args.vertex_count, args.instance_count, args.first_vertex, args.first_instance);
+    }
+}
+
+/// Binds what changed since the last draw: the pipeline, groups, immediates, vertex buffers and (`indexed`) the index buffer.
+fn bindDraw(dev: *Device, cmd: hal.Commands, st: *RenderState, indexed: bool) void {
     const p = st.pipeline.?;
     if (st.bound_pipeline != p) {
         dev.hal.bindRenderPipeline(cmd, &p.hal.?);
@@ -547,9 +606,6 @@ fn draw(dev: *Device, cmd: hal.Commands, st: *RenderState, comptime indexed: boo
             dev.hal.bindIndexBuffer(cmd, &ix.buffer.hal.?, ix.offset, ix.format);
             st.bound_index = .{ .buffer = ix.buffer, .format = ix.format, .offset = ix.offset };
         }
-        dev.hal.drawIndexed(cmd, args.index_count, args.instance_count, args.first_index, args.base_vertex, args.first_instance);
-    } else {
-        dev.hal.draw(cmd, args.vertex_count, args.instance_count, args.first_vertex, args.first_instance);
     }
 }
 
@@ -563,101 +619,108 @@ pub fn record(dev: *Device, cmd: hal.Commands, cbs: []const *encoder.CommandBuff
         var in_render = false;
         var pass_timestamps: ?encoder.TimestampWrites = null;
         var open: OpenPass = .{};
-        for (cb.commands, 0..) |*command, at| switch (command.*) {
-            .copy_buffer => |copy| {
-                var batch: hal.Barriers(2) = .init(&dev.hal);
-                batch.addBuffer(.copy_src, copy.src.tracker.use(.copy_src), &copy.src.hal.?);
-                batch.addBuffer(.copy_dst, copy.dst.tracker.use(.copy_dst), &copy.dst.hal.?);
-                dev.hal.emitBarriers(cmd, &batch);
-                dev.hal.copyBuffer(cmd, &copy.src.hal.?, copy.src_offset, &copy.dst.hal.?, copy.dst_offset, copy.size);
-                copy.src.last_use_serial = serial;
-                copy.dst.last_use_serial = serial;
-                if (copy.dst.usage & map_read != 0) host_visible_write = true;
-            },
-            .copy_buffer_to_texture => |copy| {
-                prepareWrite(dev, cmd, copy.texture, copy.region, copy.extent);
-                var batch: hal.Barriers(2) = .init(&dev.hal);
-                batch.addBuffer(.copy_src, copy.buffer.tracker.use(.copy_src), &copy.buffer.hal.?);
-                const native = textureScope(dev, &batch, copy.texture, copy_dst_only);
-                dev.hal.emitBarriers(cmd, &batch);
-                dev.hal.copyBufferToTexture(cmd, &copy.buffer.hal.?, copy.texture, native, .{ .region = copy.region, .extent = copy.extent, .offset = copy.offset, .row_texels = copy.row_texels, .image_rows = copy.image_rows });
-                copy.buffer.last_use_serial = serial;
-                copy.texture.last_use_serial = serial;
-            },
-            .copy_texture_to_buffer => |copy| {
-                ensureInit(dev, cmd, copy.texture, texture_mod.copyRange(copy.texture.info, copy.region, copy.extent));
-                var batch: hal.Barriers(2) = .init(&dev.hal);
-                batch.addBuffer(.copy_dst, copy.buffer.tracker.use(.copy_dst), &copy.buffer.hal.?);
-                const native = textureScope(dev, &batch, copy.texture, copy_src_only);
-                dev.hal.emitBarriers(cmd, &batch);
-                dev.hal.copyTextureToBuffer(cmd, copy.texture, native, &copy.buffer.hal.?, .{ .region = copy.region, .extent = copy.extent, .offset = copy.offset, .row_texels = copy.row_texels, .image_rows = copy.image_rows });
-                copy.buffer.last_use_serial = serial;
-                copy.texture.last_use_serial = serial;
-                if (copy.buffer.usage & map_read != 0) host_visible_write = true;
-            },
-            .copy_texture_to_texture => |copy| {
-                ensureInit(dev, cmd, copy.src, texture_mod.copyRange(copy.src.info, copy.src_region, copy.extent));
-                prepareWrite(dev, cmd, copy.dst, copy.dst_region, copy.extent);
-                var batch: hal.Barriers(2) = .init(&dev.hal);
-                var src_state: u32 = undefined;
-                var dst_state: u32 = undefined;
-                if (copy.src == copy.dst) {
-                    // One texture on both sides: one scope that wants two states, so it is one that does both, its read on the
-                    // source's subresources.
-                    const from = texture_mod.copyRange(copy.src.info, copy.src_region, copy.extent);
-                    src_state = textureScopeOn(dev, &batch, copy.src, state.TextureUsages.initMany(&.{ .copy_src, .copy_dst }), .{ .mip = from.mip, .layer = from.layer, .layers = from.layers });
-                    dst_state = src_state;
+        var walk: indirect.Walk = .{ .dev = dev };
+        for (cb.commands, 0..) |*command, at| {
+            const job = walk.step(command);
+            switch (command.*) {
+                .copy_buffer => |copy| {
+                    var batch: hal.Barriers(2) = .init(&dev.hal);
+                    batch.addBuffer(.copy_src, copy.src.tracker.use(.copy_src), &copy.src.hal.?);
+                    batch.addBuffer(.copy_dst, copy.dst.tracker.use(.copy_dst), &copy.dst.hal.?);
+                    dev.hal.emitBarriers(cmd, &batch);
+                    dev.hal.copyBuffer(cmd, &copy.src.hal.?, copy.src_offset, &copy.dst.hal.?, copy.dst_offset, copy.size);
+                    copy.src.last_use_serial = serial;
+                    copy.dst.last_use_serial = serial;
+                    if (copy.dst.usage & map_read != 0) host_visible_write = true;
+                },
+                .copy_buffer_to_texture => |copy| {
+                    prepareWrite(dev, cmd, copy.texture, copy.region, copy.extent);
+                    var batch: hal.Barriers(2) = .init(&dev.hal);
+                    batch.addBuffer(.copy_src, copy.buffer.tracker.use(.copy_src), &copy.buffer.hal.?);
+                    const native = textureScope(dev, &batch, copy.texture, copy_dst_only);
+                    dev.hal.emitBarriers(cmd, &batch);
+                    dev.hal.copyBufferToTexture(cmd, &copy.buffer.hal.?, copy.texture, native, .{ .region = copy.region, .extent = copy.extent, .offset = copy.offset, .row_texels = copy.row_texels, .image_rows = copy.image_rows });
+                    copy.buffer.last_use_serial = serial;
+                    copy.texture.last_use_serial = serial;
+                },
+                .copy_texture_to_buffer => |copy| {
+                    ensureInit(dev, cmd, copy.texture, texture_mod.copyRange(copy.texture.info, copy.region, copy.extent));
+                    var batch: hal.Barriers(2) = .init(&dev.hal);
+                    batch.addBuffer(.copy_dst, copy.buffer.tracker.use(.copy_dst), &copy.buffer.hal.?);
+                    const native = textureScope(dev, &batch, copy.texture, copy_src_only);
+                    dev.hal.emitBarriers(cmd, &batch);
+                    dev.hal.copyTextureToBuffer(cmd, copy.texture, native, &copy.buffer.hal.?, .{ .region = copy.region, .extent = copy.extent, .offset = copy.offset, .row_texels = copy.row_texels, .image_rows = copy.image_rows });
+                    copy.buffer.last_use_serial = serial;
+                    copy.texture.last_use_serial = serial;
+                    if (copy.buffer.usage & map_read != 0) host_visible_write = true;
+                },
+                .copy_texture_to_texture => |copy| {
+                    ensureInit(dev, cmd, copy.src, texture_mod.copyRange(copy.src.info, copy.src_region, copy.extent));
+                    prepareWrite(dev, cmd, copy.dst, copy.dst_region, copy.extent);
+                    var batch: hal.Barriers(2) = .init(&dev.hal);
+                    var src_state: u32 = undefined;
+                    var dst_state: u32 = undefined;
+                    if (copy.src == copy.dst) {
+                        // One texture on both sides: one scope that wants two states, so it is one that does both, its read on the
+                        // source's subresources.
+                        const from = texture_mod.copyRange(copy.src.info, copy.src_region, copy.extent);
+                        src_state = textureScopeOn(dev, &batch, copy.src, state.TextureUsages.initMany(&.{ .copy_src, .copy_dst }), .{ .mip = from.mip, .layer = from.layer, .layers = from.layers });
+                        dst_state = src_state;
+                    } else {
+                        src_state = textureScope(dev, &batch, copy.src, copy_src_only);
+                        dst_state = textureScope(dev, &batch, copy.dst, copy_dst_only);
+                    }
+                    dev.hal.emitBarriers(cmd, &batch);
+                    dev.hal.copyTexture(cmd, copy.src, src_state, copy.src_region, copy.dst, dst_state, copy.dst_region, copy.extent);
+                    copy.src.last_use_serial = serial;
+                    copy.dst.last_use_serial = serial;
+                },
+                .begin_render_pass => |*pass| {
+                    render = .{};
+                    in_render = true;
+                    pass_timestamps = pass.timestamps;
+                    beginPass(dev, cmd, pass, cb.commands[at + 1 ..], serial, &open);
+                },
+                .end_render_pass => {
+                    in_render = false;
+                    endPass(dev, cmd, &open);
+                    if (pass_timestamps) |ts| if (ts.end) |e| writeTimestamp(dev, cmd, ts.set, e);
+                    pass_timestamps = null;
+                },
+                .resolve_query_set => |r| resolveQueries(dev, cmd, r, serial),
+                .begin_compute_pass => |ts| {
+                    compute = .{};
+                    pass_timestamps = ts;
+                    beginTimestamps(dev, cmd, ts, cb.commands[at + 1 ..], serial);
+                },
+                .end_compute_pass => {
+                    if (pass_timestamps) |ts| if (ts.end) |e| writeTimestamp(dev, cmd, ts.set, e);
+                    pass_timestamps = null;
+                },
+                .write_timestamp => |q| writeTimestamp(dev, cmd, q.set, q.index),
+                .set_compute_pipeline => |p| compute.pipeline = p,
+                .set_bind_group => |g| if (in_render) {
+                    render.groups[g.index] = g.group;
                 } else {
-                    src_state = textureScope(dev, &batch, copy.src, copy_src_only);
-                    dst_state = textureScope(dev, &batch, copy.dst, copy_dst_only);
-                }
-                dev.hal.emitBarriers(cmd, &batch);
-                dev.hal.copyTexture(cmd, copy.src, src_state, copy.src_region, copy.dst, dst_state, copy.dst_region, copy.extent);
-                copy.src.last_use_serial = serial;
-                copy.dst.last_use_serial = serial;
-            },
-            .begin_render_pass => |*pass| {
-                render = .{};
-                in_render = true;
-                pass_timestamps = pass.timestamps;
-                beginPass(dev, cmd, pass, cb.commands[at + 1 ..], serial, &open);
-            },
-            .end_render_pass => {
-                in_render = false;
-                endPass(dev, cmd, &open);
-                if (pass_timestamps) |ts| if (ts.end) |e| writeTimestamp(dev, cmd, ts.set, e);
-                pass_timestamps = null;
-            },
-            .resolve_query_set => |r| resolveQueries(dev, cmd, r, serial),
-            .begin_compute_pass => |ts| {
-                compute = .{};
-                pass_timestamps = ts;
-                beginTimestamps(dev, cmd, ts, cb.commands[at + 1 ..], serial);
-            },
-            .end_compute_pass => {
-                if (pass_timestamps) |ts| if (ts.end) |e| writeTimestamp(dev, cmd, ts.set, e);
-                pass_timestamps = null;
-            },
-            .write_timestamp => |q| writeTimestamp(dev, cmd, q.set, q.index),
-            .set_compute_pipeline => |p| compute.pipeline = p,
-            .set_bind_group => |g| if (in_render) {
-                render.groups[g.index] = g.group;
-            } else {
-                compute.groups[g.index] = g.group;
-            },
-            .set_immediates => |s| if (in_render) render.immediates.write(s.offset, s.bytes) else compute.immediates.write(s.offset, s.bytes),
-            .dispatch => |d| dispatchCompute(dev, cmd, &compute, .{ d.x, d.y, d.z }, serial),
-            .set_render_pipeline => |p| render.pipeline = p,
-            .set_vertex_buffer => |v| render.vertex[v.slot] = .{ .buffer = v.buffer, .offset = v.offset },
-            .set_index_buffer => |v| render.index = .{ .buffer = v.buffer, .format = v.format, .offset = v.offset },
-            .set_viewport => |v| dev.hal.setViewport(cmd, v.x, v.y, v.width, v.height, v.min_depth, v.max_depth),
-            .set_scissor => |r| dev.hal.setScissor(cmd, r.x, r.y, r.width, r.height),
-            .set_stencil_reference => |ref| dev.hal.setStencilReference(cmd, ref),
-            .draw => |d| draw(dev, cmd, &render, false, d),
-            .draw_indexed => |d| draw(dev, cmd, &render, true, d),
-            .push_debug_group => |name| dev.hal.beginLabel(cmd, name),
-            .pop_debug_group => dev.hal.endLabel(cmd),
-        };
+                    compute.groups[g.index] = g.group;
+                },
+                .set_immediates => |s| if (in_render) render.immediates.write(s.offset, s.bytes) else compute.immediates.write(s.offset, s.bytes),
+                .dispatch => |d| dispatchCompute(dev, cmd, &compute, .{ .direct = .{ d.x, d.y, d.z } }, serial),
+                .dispatch_indirect => dispatchIndirect(dev, cmd, &compute, job.?, serial),
+                .set_render_pipeline => |p| render.pipeline = p,
+                .set_vertex_buffer => |v| render.vertex[v.slot] = .{ .buffer = v.buffer, .offset = v.offset },
+                .set_index_buffer => |v| render.index = .{ .buffer = v.buffer, .format = v.format, .offset = v.offset },
+                .set_viewport => |v| dev.hal.setViewport(cmd, v.x, v.y, v.width, v.height, v.min_depth, v.max_depth),
+                .set_scissor => |r| dev.hal.setScissor(cmd, r.x, r.y, r.width, r.height),
+                .set_stencil_reference => |ref| dev.hal.setStencilReference(cmd, ref),
+                .draw => |d| draw(dev, cmd, &render, false, d),
+                .draw_indexed => |d| draw(dev, cmd, &render, true, d),
+                .draw_indirect => |i| drawIndirect(dev, cmd, &render, false, i, job),
+                .draw_indexed_indirect => |i| drawIndirect(dev, cmd, &render, true, i, job),
+                .push_debug_group => |name| dev.hal.beginLabel(cmd, name),
+                .pop_debug_group => dev.hal.endLabel(cmd),
+            }
+        }
     }
     return host_visible_write;
 }

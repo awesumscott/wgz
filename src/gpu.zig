@@ -1626,7 +1626,7 @@ pub const CommandEncoder = struct {
 
 /// Records draw commands.
 /// Not wrapped yet (added with a shim entry when a consumer needs one): setBlendConstant (with `BlendFactor.constant`),
-/// draw*Indirect, insertDebugMarker, occlusion queries, executeBundles.
+/// insertDebugMarker, occlusion queries, executeBundles.
 pub const RenderPass = struct {
     handle: NonNull(c.WGPURenderPassEncoder),
 
@@ -1702,6 +1702,20 @@ pub const RenderPass = struct {
         work.instances += instance_count;
         c.wgpuRenderPassEncoderDrawIndexed(self.handle, index_count, instance_count, first_index, base_vertex, first_instance);
     }
+    /// Draws with the arguments the GPU reads from `b` (usage `indirect`) at `offset`, a multiple of 4: vertex count, instance count,
+    /// first vertex and first instance, as `u32`s. A nonzero first instance draws nothing unless the device has
+    /// `indirect_first_instance`.
+    pub fn drawIndirect(self: RenderPass, b: Buffer, offset: u64) void {
+        work.draws += 1;
+        c.wgpuRenderPassEncoderDrawIndirect(self.handle, b.handle, offset);
+    }
+    /// Draws indexed primitives with the arguments the GPU reads from `b` (usage `indirect`) at `offset`, a multiple of 4: index
+    /// count, instance count, first index (`u32`), base vertex (`i32`) and first instance (`u32`). A nonzero first instance draws
+    /// nothing unless the device has `indirect_first_instance`.
+    pub fn drawIndexedIndirect(self: RenderPass, b: Buffer, offset: u64) void {
+        work.draws += 1;
+        c.wgpuRenderPassEncoderDrawIndexedIndirect(self.handle, b.handle, offset);
+    }
 };
 
 /// Records compute dispatches.
@@ -1741,6 +1755,11 @@ pub const ComputePass = struct {
     /// Dispatches `x * y * z` workgroups.
     pub fn dispatchWorkgroups(self: ComputePass, x: u32, y: u32, z: u32) void {
         c.wgpuComputePassEncoderDispatchWorkgroups(self.handle, x, y, z);
+    }
+    /// Dispatches the workgroup counts the GPU reads from `b` (usage `indirect`) at `offset`, a multiple of 4: three `u32`s. A count
+    /// above `maxComputeWorkgroupsPerDimension` dispatches nothing.
+    pub fn dispatchWorkgroupsIndirect(self: ComputePass, b: Buffer, offset: u64) void {
+        c.wgpuComputePassEncoderDispatchWorkgroupsIndirect(self.handle, b.handle, offset);
     }
 };
 

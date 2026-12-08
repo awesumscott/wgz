@@ -11,6 +11,7 @@ const object = @import("object.zig");
 const events = @import("events.zig");
 const errors = @import("errors.zig");
 const translate = @import("translate.zig");
+const indirect = @import("indirect.zig");
 const encoder = @import("encoder.zig");
 const device_mod = @import("device.zig");
 const buffer_mod = @import("buffer.zig");
@@ -175,6 +176,7 @@ pub fn submitProblem(dev: *const Device, cbs: []const *CommandBuffer) ?events.Me
             },
             .set_vertex_buffer => |v| if (bufferProblem(v.buffer)) |m| return m,
             .set_index_buffer => |v| if (bufferProblem(v.buffer)) |m| return m,
+            .draw_indirect, .draw_indexed_indirect, .dispatch_indirect => |ind| if (bufferProblem(ind.buffer)) |m| return m,
             .begin_compute_pass => |timestamps| if (timestamps) |ts| if (ts.set.stateProblem()) |m| return .print("a compute pass writes timestamps, but {s}", .{m}),
             .write_timestamp => |q| if (q.set.stateProblem()) |m| return .print("a pass writes a timestamp, but {s}", .{m}),
             .end_render_pass, .end_compute_pass, .set_compute_pipeline, .dispatch, .set_immediates => {},
@@ -246,6 +248,13 @@ fn submitLocked(dev: *Device, cbs: []const *CommandBuffer, leftover: *std.ArrayL
     errdefer if (node_ours) dev.dropSubmission(node);
     try leftover.ensureTotalCapacity(gpa, total);
     try dev.pending.refs.ensureUnusedCapacity(gpa, total);
+    // The indirect pre-pass's pipeline and scratch, made or grown now, while a failure can still unwind.
+    var words: u32 = 0;
+    for (cbs) |cb| words = @max(words, indirect.scratchWords(dev, cb.commands));
+    dev.prepass.prepare(dev, words, dev.submitted) catch |e| return switch (e) {
+        error.OutOfHostMemory, error.OutOfDeviceMemory => error.OutOfMemory,
+        else => |other| other,
+    };
 
     // From here on the trackers change, so a failure loses the device instead of unwinding.
     const cmd = try dev.beginCommandsLocked();
