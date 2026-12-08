@@ -137,6 +137,7 @@ const fault_ops = [_]FaultOp{
     .{ .name = "CreatePlacedResource", .op = .create_object, .result = E_OUTOFMEMORY },
     .{ .name = "CreateCommittedResource", .op = .create_object, .result = E_OUTOFMEMORY },
     .{ .name = "CreateSwapChainForHwnd", .op = .create_object, .result = E_OUTOFMEMORY },
+    .{ .name = "CreateSwapChainForComposition", .op = .create_object, .result = E_OUTOFMEMORY },
     .{ .name = "CreateRootSignature", .op = .create_object, .result = E_OUTOFMEMORY },
     .{ .name = "CreateComputePipelineState", .op = .create_object, .result = E_OUTOFMEMORY },
     .{ .name = "CreateGraphicsPipelineState", .op = .create_object, .result = E_OUTOFMEMORY },

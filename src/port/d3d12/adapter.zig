@@ -295,9 +295,9 @@ pub const Adapter = struct {
         return null;
     }
 
-    /// What a window's surface offers the adapter (`d3d12/surface.zig`).
-    pub fn surfaceCaps(self: *const Adapter, _: d3d_instance.Target) ?surface.Caps {
-        return d3d_surface.capsOf(self.instance.tearing);
+    /// What a window's or a composition surface offers the adapter (`d3d12/surface.zig`).
+    pub fn surfaceCaps(self: *const Adapter, target: d3d_instance.Target) ?surface.Caps {
+        return d3d_surface.capsOf(target.tears(self.instance.tearing));
     }
 
     /// The window's client size now.

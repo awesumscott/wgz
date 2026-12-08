@@ -936,6 +936,8 @@ pub const RequestAdapterOptions = struct {
     power_preference: PowerPreference = .default,
     force_fallback_adapter: bool = false,
     backend_type: BackendType = .default,
+    /// A surface the adapter must be able to present to (a `surface.Surface`'s `handle`), or null for any adapter.
+    compatible_surface: c.WGPUSurface = null,
 };
 
 /// Options for `Adapter.requestDevice`.
@@ -981,6 +983,7 @@ pub const Instance = struct {
             .powerPreference = @backingInt(opts.power_preference),
             .forceFallbackAdapter = flag(opts.force_fallback_adapter),
             .backendType = @backingInt(opts.backend_type),
+            .compatibleSurface = opts.compatible_surface,
         };
         const thunk = struct {
             fn f(status: c.WGPURequestAdapterStatus, adapter: c.WGPUAdapter, _: c.WGPUStringView, ud1: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {

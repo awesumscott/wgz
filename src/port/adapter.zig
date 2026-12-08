@@ -76,6 +76,11 @@ pub const Request = struct {
     low_power: bool = false,
     force_fallback: bool = false,
     backend: c.WGPUBackendType = c.WGPUBackendType_Undefined,
+    /// With a `compatibleSurface`: which adapters can present to it.
+    presents: ?Presents = null,
+
+    /// Whether the adapter at an index can present to the request's surface: `can(ctx, index)`.
+    pub const Presents = struct { ctx: *const anyopaque, can: *const fn (ctx: *const anyopaque, index: usize) bool };
 };
 
 /// How `select` orders accepted adapters, lower first: any device that is not a CPU before a CPU device, then the backends in
@@ -98,9 +103,10 @@ pub fn rank(device_type: DeviceType, low_power: bool) u8 {
 }
 
 /// The index in `items` (each with a `candidate()`) of the adapter `req` gets: accepted ones only, of the backend it names if it
-/// names one, only CPU devices when a fallback is forced, by `preference` and the enumeration order among equals. A request
-/// that names no backend so chooses per machine (`docs/design/d3d12-backend.md`, "Selection"): a Vulkan device where there is
-/// one, else D3D12 on hardware, else a CPU device (WARP on Windows, lavapipe on Linux).
+/// names one, only CPU devices when a fallback is forced, only those that can present to its surface if it has one, by
+/// `preference` and the enumeration order among equals. A request that names no backend so chooses per machine
+/// (`docs/design/d3d12-backend.md`, "Selection"): a Vulkan device where there is one, else D3D12 on hardware, else a CPU device
+/// (WARP on Windows, lavapipe on Linux).
 pub fn select(items: anytype, req: Request) SelectError!usize {
     if (req.backend != c.WGPUBackendType_Undefined and !hal.offers(req.backend)) return error.BackendUnavailable;
     var best: ?usize = null;
@@ -110,6 +116,7 @@ pub fn select(items: anytype, req: Request) SelectError!usize {
         if (!cand.accepted()) continue;
         if (req.backend != c.WGPUBackendType_Undefined and cand.backend != req.backend) continue;
         if (req.force_fallback and cand.device_type != .cpu) continue;
+        if (req.presents) |p| if (!p.can(p.ctx, i)) continue;
         const r = preference(cand, req.low_power);
         if (best == null or r < best_rank) {
             best = i;
@@ -435,6 +442,21 @@ test "select takes the best accepted device and the first of equals" {
     try testing.expectEqual(@as(usize, 2), try select(&cands, .{}));
     try testing.expectEqual(@as(usize, 1), try select(&cands, .{ .low_power = true }));
     try testing.expectEqual(@as(usize, 2), try select(&cands, .{ .backend = c.WGPUBackendType_Vulkan }));
+}
+
+test "a request with a compatible surface takes only the adapters that can present to it" {
+    const cands = [_]Candidate{ testCandidate("dgpu", .discrete), testCandidate("igpu", .integrated), testCandidate("cpu", .cpu) };
+    const only = struct {
+        fn igpu(ctx: *const anyopaque, i: usize) bool {
+            const items: *const [3]Candidate = @ptrCast(@alignCast(ctx));
+            return std.mem.eql(u8, items[i].name, "igpu");
+        }
+        fn none(_: *const anyopaque, _: usize) bool {
+            return false;
+        }
+    };
+    try testing.expectEqual(@as(usize, 1), try select(&cands, .{ .presents = .{ .ctx = &cands, .can = only.igpu } }));
+    try testing.expectError(error.NoAdapter, select(&cands, .{ .presents = .{ .ctx = &cands, .can = only.none } }));
 }
 
 test "a request that names a backend takes only that backend's adapters" {

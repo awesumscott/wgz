@@ -9,6 +9,11 @@
 //!
 //! The waitable gives a frame per present. An acquire that took one and was never presented (its texture expired by a configure,
 //! or dropped) still owes it, so the next acquire takes the image without waiting again.
+//!
+//! A composition surface (`WgzSurfaceSourceComposition`) has no window: its swapchain is made by `CreateSwapChainForComposition`
+//! (flip-sequential, stretched, no tearing), sized only by configure, and handed to the host (`compositionChain`), which attaches it
+//! to its visual tree on its own UI thread. The host's DPI scale (`setScale`) becomes the swapchain's inverse transform on the
+//! render thread: when the swapchain is made or resized, and by the first acquire after a change.
 const std = @import("std");
 const c = @import("c");
 const fault = @import("fault");
@@ -18,6 +23,8 @@ const format = @import("../format.zig");
 const surface = @import("../surface.zig");
 const d3d_texture = @import("texture.zig");
 const d3d_device = @import("device.zig");
+const abi = @import("shader_abi");
+const object = @import("../object.zig");
 
 const Allocator = std.mem.Allocator;
 const dc = d3d.c;
@@ -72,8 +79,8 @@ pub const Caps = struct {
     }
 };
 
-/// opaque window, and render-target textures (a back buffer is not offered for copies or sampling yet).
-/// opaque window, and render-target textures (copies and sampling arrive with B4 and B5).
+/// What a surface offers: the flip-model formats, fifo and mailbox (immediate when the swapchain may tear), an opaque window, and
+/// render-target textures.
 pub fn capsOf(tearing: bool) surface.Caps {
     var out: surface.Caps = .{ .hal = .{ .d3d12 = .{} }, .usages = c.WGPUTextureUsage_RenderAttachment };
     for (surface_formats) |f| {
@@ -94,10 +101,13 @@ pub fn capsOf(tearing: bool) surface.Caps {
 
 // ---------------------------------------------------------------- the window's surface
 
-/// A window's surface: the HWND, and the DXGI swapchain once a configure has made one.
+/// A window's surface, or a composition surface: the HWND (null for composition), and the DXGI swapchain once a configure has
+/// made one.
 pub const Surface = struct {
     gpa: Allocator,
     hwnd: dc.HWND,
+    /// Guards `chain` and the scale, which the host's thread reads and sets (`compositionChain`, `setScale`).
+    lock: object.Mutex = .{},
     /// The DXGI swapchain, the device it is on and its waitable; set while any configuration lives.
     chain: ?*dc.IDXGISwapChain3 = null,
     device: ?*Device = null,
@@ -110,16 +120,33 @@ pub const Surface = struct {
     users: u32 = 0,
     /// An acquire took a frame from the waitable that no present has given back.
     owed: bool = false,
+    /// A composition surface's scale (the host's DPI scale), and whether the swapchain's transform has yet to take it.
+    scale: [2]f32 = .{ 1, 1 },
+    scale_changed: bool = false,
+
+    /// Whether it is a composition surface, which has no window.
+    pub fn composition(self: *const Surface) bool {
+        return self.hwnd == null;
+    }
+
+    /// Whether its swapchain may tear, given that DXGI allows it: only a window's does.
+    pub fn tears(self: *const Surface, allowed: bool) bool {
+        return allowed and !self.composition();
+    }
 };
 
-/// The surface of the window an `WGPUSurfaceSourceWindowsHWND` in the chain of `desc` names, or null.
+/// The surface of the window an `WGPUSurfaceSourceWindowsHWND` in the chain of `desc` names, a composition surface for a
+/// `WgzSurfaceSourceComposition`, or null.
 pub fn createTarget(gpa: Allocator, desc: ?*const c.WGPUSurfaceDescriptor) ?*Surface {
     var node = (desc orelse return null).nextInChain;
     while (node != null) : (node = node.*.next) {
-        if (node.*.sType != c.WGPUSType_SurfaceSourceWindowsHWND) continue;
-        const src: *const c.WGPUSurfaceSourceWindowsHWND = @ptrCast(@alignCast(node));
+        const hwnd: dc.HWND = switch (node.*.sType) {
+            c.WGPUSType_SurfaceSourceWindowsHWND => d3d.hwndOf(@as(*const c.WGPUSurfaceSourceWindowsHWND, @ptrCast(@alignCast(node))).hwnd),
+            abi.s_type_surface_composition => null,
+            else => continue,
+        };
         const s = gpa.create(Surface) catch return null;
-        s.* = .{ .gpa = gpa, .hwnd = d3d.hwndOf(src.hwnd) };
+        s.* = .{ .gpa = gpa, .hwnd = hwnd };
         return s;
     }
     return null;
@@ -131,8 +158,10 @@ pub fn destroyTarget(s: *Surface) void {
     s.gpa.destroy(s);
 }
 
-/// The window's client size now; a window that is gone is a lost surface.
+/// The window's client size now; a window that is gone is a lost surface. A composition surface has no size but its
+/// configuration's.
 pub fn currentExtent(entry: *const d3d.Entry, s: *const Surface) surface.Now {
+    if (s.composition()) return .{ .extent = null };
     var r: dc.RECT = .{};
     if (entry.getClientRect(s.hwnd, &r) == 0) return .{ .failed = .surface_lost };
     return .{ .extent = .{ .width = @intCast(r.right - r.left), .height = @intCast(r.bottom - r.top) } };
@@ -185,6 +214,7 @@ pub fn createSwapchain(dev: *Device, s: *Surface, p: surface.Params, slots_out: 
         if (s.device != dev) return error.Unknown;
         releaseBuffers(s);
         try d3d.call(chain, "ResizeBuffers", .{ count, p.extent.width, p.extent.height, buffer_format, s.flags });
+        applyScale(s);
     } else try makeChain(dev, s, p, count, buffer_format);
     // From here a failure leaves the window's swapchain as it is, for the configurations alive or the next configure.
     errdefer if (s.users == 0) releaseChain(dev, s);
@@ -208,10 +238,11 @@ pub fn createSwapchain(dev: *Device, s: *Surface, p: surface.Params, slots_out: 
     return sc;
 }
 
-/// Makes the window's swapchain on `dev`'s queue, with its waitable at a frame latency of 1.
+/// Makes the surface's swapchain on `dev`'s queue, with its waitable at a frame latency of 1: the window's, or a composition one
+/// with the surface's scale.
 fn makeChain(dev: *Device, s: *Surface, p: surface.Params, count: u32, buffer_format: dc.DXGI_FORMAT) hal.Error!void {
     const factory = dev.adapter.instance.factory;
-    const flags = chainFlags(dev.adapter.instance.tearing);
+    const flags = chainFlags(s.tears(dev.adapter.instance.tearing));
     const desc: dc.DXGI_SWAP_CHAIN_DESC1 = .{
         .Width = p.extent.width,
         .Height = p.extent.height,
@@ -220,12 +251,16 @@ fn makeChain(dev: *Device, s: *Surface, p: surface.Params, count: u32, buffer_fo
         .BufferUsage = dc.DXGI_USAGE_RENDER_TARGET_OUTPUT,
         .BufferCount = count,
         .Scaling = dc.DXGI_SCALING_STRETCH,
-        .SwapEffect = dc.DXGI_SWAP_EFFECT_FLIP_DISCARD,
+        // A composition swapchain takes only the sequential flip model.
+        .SwapEffect = if (s.composition()) dc.DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL else dc.DXGI_SWAP_EFFECT_FLIP_DISCARD,
         .AlphaMode = @intCast(p.chosen.alpha.native),
         .Flags = flags,
     };
     var one: [*c]dc.IDXGISwapChain1 = null;
-    try d3d.call(factory, "CreateSwapChainForHwnd", .{ @as([*c]dc.IUnknown, @ptrCast(dev.queue)), s.hwnd, &desc, null, null, &one });
+    const queue: [*c]dc.IUnknown = @ptrCast(dev.queue);
+    if (s.composition()) {
+        try d3d.call(factory, "CreateSwapChainForComposition", .{ queue, &desc, null, &one });
+    } else try d3d.call(factory, "CreateSwapChainForHwnd", .{ queue, s.hwnd, &desc, null, null, &one });
     defer d3d.release(one);
     var raw: ?*anyopaque = null;
     try d3d.call(one, "QueryInterface", .{ &d3d.iid.IDXGISwapChain3, &raw });
@@ -234,8 +269,51 @@ fn makeChain(dev: *Device, s: *Surface, p: surface.Params, count: u32, buffer_fo
     try d3d.call(chain, "SetMaximumFrameLatency", .{@as(dc.UINT, 1)});
     const waitable = d3d.invoke(chain, "GetFrameLatencyWaitableObject", .{}) orelse return error.Unknown;
     // Alt+Enter would make the window exclusive full screen, which the port does not manage.
-    _ = d3d.invoke(factory, "MakeWindowAssociation", .{ s.hwnd, @as(dc.UINT, dc.DXGI_MWA_NO_ALT_ENTER) });
-    s.* = .{ .gpa = s.gpa, .hwnd = s.hwnd, .chain = chain, .device = dev, .waitable = waitable, .flags = flags };
+    if (!s.composition()) _ = d3d.invoke(factory, "MakeWindowAssociation", .{ s.hwnd, @as(dc.UINT, dc.DXGI_MWA_NO_ALT_ENTER) });
+    s.lock.lock();
+    defer s.lock.unlock();
+    s.chain = chain;
+    s.device = dev;
+    s.waitable = waitable;
+    s.flags = flags;
+    applyScaleLocked(s);
+}
+
+/// Gives a composition surface's swapchain its scale, as the inverse transform (the host scales the swapchain up by it).
+fn applyScale(s: *Surface) void {
+    s.lock.lock();
+    defer s.lock.unlock();
+    applyScaleLocked(s);
+}
+
+fn applyScaleLocked(s: *Surface) void {
+    s.scale_changed = false;
+    if (!s.composition()) return;
+    const m: dc.DXGI_MATRIX_3X2_F = .{ ._11 = 1 / s.scale[0], ._22 = 1 / s.scale[1] };
+    // Cosmetic: a transform DXGI refuses leaves the swapchain unscaled.
+    _ = d3d.invoke(s.chain.?, "SetMatrixTransform", .{&m});
+}
+
+/// A new reference to a composition surface's swapchain (as `IDXGISwapChain1*`), for its host; null before a configure made it
+/// and for a window's surface. Any thread.
+pub fn compositionChain(s: *Surface) ?*anyopaque {
+    if (!s.composition()) return null;
+    s.lock.lock();
+    defer s.lock.unlock();
+    const chain = s.chain orelse return null;
+    _ = d3d.invoke(chain, "AddRef", .{});
+    return chain;
+}
+
+/// Sets a composition surface's scale (`x` by `y`, each positive and finite, else ignored), which the swapchain takes by the next
+/// acquire. Nothing for a window's surface. Any thread.
+pub fn setScale(s: *Surface, x: f32, y: f32) void {
+    const valid = x > 0 and y > 0 and std.math.isFinite(x) and std.math.isFinite(y);
+    if (!s.composition() or !valid) return;
+    s.lock.lock();
+    defer s.lock.unlock();
+    s.scale = .{ x, y };
+    s.scale_changed = true;
 }
 
 /// Releases the surface's references to the buffers.
@@ -246,12 +324,19 @@ fn releaseBuffers(s: *Surface) void {
     };
 }
 
-/// Releases the window's swapchain, its buffers and its waitable: no configuration is left.
+/// Releases the surface's swapchain, its buffers and its waitable: no configuration is left.
 fn releaseChain(dev: *Device, s: *Surface) void {
     releaseBuffers(s);
     dev.entry.closeEvent(s.waitable);
-    d3d.release(s.chain.?);
-    s.* = .{ .gpa = s.gpa, .hwnd = s.hwnd };
+    s.lock.lock();
+    const chain = s.chain.?;
+    s.chain = null;
+    s.lock.unlock();
+    d3d.release(chain);
+    s.device = null;
+    s.waitable = null;
+    s.flags = 0;
+    s.owed = false;
 }
 
 /// Ends a configuration, with its views; the last one releases the window's swapchain. The queue is idle.
@@ -270,6 +355,11 @@ pub fn acquire(dev: *Device, sc: *const Swapchain, timeout_ns: u64, _: hal.Semap
         .surface_lost => .surface_lost,
     }, .index = 0 };
     const s = sc.surface;
+    if (s.composition()) {
+        s.lock.lock();
+        defer s.lock.unlock();
+        if (s.scale_changed) applyScaleLocked(s);
+    }
     if (!s.owed) {
         if (dev.entry.waitEvent(s.waitable, d3d.waitMs(timeout_ns)) != d3d.WAIT_OBJECT_0) return .{ .verdict = .timeout, .index = 0 };
         s.owed = true;

@@ -186,6 +186,10 @@ pub const Seen = struct {
     /// The description the last swapchain was made with, and the frame latency it was given.
     swapchain_desc: dc.DXGI_SWAP_CHAIN_DESC1 = .{},
     max_latency: u32 = 0,
+    /// Composition swapchains made, `SetMatrixTransform` calls and the last one's matrix.
+    composition_swapchains: u32 = 0,
+    matrix_sets: u32 = 0,
+    matrix: dc.DXGI_MATRIX_3X2_F = .{},
     /// `ResizeBuffers` calls, with the size, count and format of the last.
     resizes: u32 = 0,
     last_resize: struct { count: u32 = 0, width: u32 = 0, height: u32 = 0, format: dc.DXGI_FORMAT = 0 } = .{},
@@ -345,6 +349,7 @@ const factory_vtbl: dc.IDXGIFactory6Vtbl = .{
     .CheckFeatureSupport = factoryFeature,
     .MakeWindowAssociation = makeWindowAssociation,
     .CreateSwapChainForHwnd = createSwapChainForHwnd,
+    .CreateSwapChainForComposition = createSwapChainForComposition,
 };
 
 fn adapterRelease(this: [*c]dc.IDXGIAdapter1) callconv(.c) c_ulong {
@@ -2346,7 +2351,8 @@ const SwapchainObj = struct {
     used: bool = false,
     refs: u32 = 0,
     queue: usize = 0,
-    window: *Window = undefined,
+    /// The window it presents to; null for a composition swapchain, which has none.
+    window: ?*Window = null,
     desc: dc.DXGI_SWAP_CHAIN_DESC1 = .{},
     buffers: [16]usize = undefined,
     current: u32 = 0,
@@ -2407,7 +2413,7 @@ fn createSwapChainForHwnd(_: [*c]dc.IDXGIFactory6, device: [*c]dc.IUnknown, h: d
     if (fails("CreateSwapChainForHwnd")) return d3d.E_OUTOFMEMORY;
     const w = windowOf(h);
     if (!w.alive) return d3d.E_INVALIDARG;
-    for (swapchains) |sc| if (sc.used and sc.window == w) return d3d.E_ACCESSDENIED; // one swapchain per window
+    for (swapchains) |sc| if (sc.used and sc.window == @as(?*Window, w)) return d3d.E_ACCESSDENIED; // one swapchain per window
     const i = take(&swapchains);
     const sc = &swapchains[i];
     sc.refs = 1;
@@ -2420,6 +2426,43 @@ fn createSwapChainForHwnd(_: [*c]dc.IDXGIFactory6, device: [*c]dc.IUnknown, h: d
     seen.live_swapchains += 1;
     makeBuffers(i);
     out.* = @ptrCast(&sc.com);
+    return d3d.S_OK;
+}
+
+/// A composition swapchain: no window, so its size is the description's, and only `FLIP_SEQUENTIAL` with `SCALING_STRETCH`.
+fn createSwapChainForComposition(_: [*c]dc.IDXGIFactory6, device: [*c]dc.IUnknown, desc: [*c]const dc.DXGI_SWAP_CHAIN_DESC1, output: [*c]dc.IDXGIOutput, out: [*c][*c]dc.IDXGISwapChain1) callconv(.c) HRESULT {
+    const q = of(QueueObj, @as([*c]dc.ID3D12CommandQueue, @ptrCast(device)));
+    const composition = desc.*.SwapEffect == dc.DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL and desc.*.Scaling == dc.DXGI_SCALING_STRETCH and
+        desc.*.Width != 0 and desc.*.Height != 0;
+    if (gpu.bad(!q.used or output != null or badSwapchainDesc(desc) or !composition, @src())) return d3d.E_INVALIDARG;
+    if (fails("CreateSwapChainForComposition")) return d3d.E_OUTOFMEMORY;
+    const i = take(&swapchains);
+    const sc = &swapchains[i];
+    sc.refs = 1;
+    sc.queue = queueIndex(q);
+    sc.window = null;
+    sc.desc = desc.*;
+    seen.swapchain_desc = sc.desc;
+    seen.live_swapchains += 1;
+    seen.composition_swapchains += 1;
+    makeBuffers(i);
+    out.* = @ptrCast(&sc.com);
+    return d3d.S_OK;
+}
+
+fn swapchainAddRef(this: [*c]dc.IDXGISwapChain3) callconv(.c) c_ulong {
+    const sc = &swapchains[swapchainIndex(this)];
+    if (gpu.bad(!sc.used, @src())) return 0;
+    sc.refs += 1;
+    return sc.refs;
+}
+
+/// Only a composition swapchain takes a transform (DXGI answers `DXGI_ERROR_INVALID_CALL` for any other).
+fn setMatrixTransform(this: [*c]dc.IDXGISwapChain3, m: [*c]const dc.DXGI_MATRIX_3X2_F) callconv(.c) HRESULT {
+    const sc = &swapchains[swapchainIndex(this)];
+    if (gpu.bad(sc.window != null, @src())) return d3d.E_INVALIDARG;
+    seen.matrix_sets += 1;
+    seen.matrix = m.*;
     return d3d.S_OK;
 }
 
@@ -2457,15 +2500,17 @@ fn resizeBuffers(this: [*c]dc.IDXGISwapChain3, count: dc.UINT, width: dc.UINT, h
     const sc = &swapchains[swapchainIndex(this)];
     seen.resizes += 1;
     seen.last_resize = .{ .count = count, .width = width, .height = height, .format = f };
-    // The flags a swapchain was made with stay (tearing and the waitable cannot be added or dropped).
-    if (gpu.bad(flags != sc.desc.Flags or (f != 0 and !flipFormat(f)) or count > 16 or (count != 0 and count < 2), @src())) return d3d.E_INVALIDARG;
+    // The flags a swapchain was made with stay (tearing and the waitable cannot be added or dropped). A composition swapchain has
+    // no window to take a zero size from.
+    const no_size = sc.window == null and (width == 0 or height == 0);
+    if (gpu.bad(flags != sc.desc.Flags or (f != 0 and !flipFormat(f)) or count > 16 or (count != 0 and count < 2) or no_size, @src())) return d3d.E_INVALIDARG;
     // Nothing the GPU still runs may name a back buffer.
     _ = gpu.bad(queues[sc.queue].pending != 0, @src());
     if (fails("ResizeBuffers")) return d3d.E_OUTOFMEMORY;
     dropBuffers(sc);
     if (count != 0) sc.desc.BufferCount = count;
-    sc.desc.Width = if (width != 0) width else sc.window.width;
-    sc.desc.Height = if (height != 0) height else sc.window.height;
+    sc.desc.Width = if (width != 0) width else sc.window.?.width;
+    sc.desc.Height = if (height != 0) height else sc.window.?.height;
     if (f != 0) sc.desc.Format = f;
     makeBuffers(swapchainIndex(this));
     return d3d.S_OK;
@@ -2518,7 +2563,9 @@ fn present(this: [*c]dc.IDXGISwapChain3, sync_interval: dc.UINT, flags: dc.UINT)
 
 const swapchain_vtbl: dc.IDXGISwapChain3Vtbl = .{
     .QueryInterface = swapchainQueryInterface,
+    .AddRef = swapchainAddRef,
     .Release = swapchainRelease,
+    .SetMatrixTransform = setMatrixTransform,
     .Present = present,
     .GetBuffer = getBuffer,
     .ResizeBuffers = resizeBuffers,
@@ -2530,13 +2577,24 @@ const swapchain_vtbl: dc.IDXGISwapChain3Vtbl = .{
 /// What the window `w` shows: the texels of its swapchain's last present, or null when it has no swapchain or nothing was
 /// presented.
 pub fn screenOf(w: *const Window) ?[]const u8 {
-    for (&swapchains) |*sc| if (sc.used and sc.window == w and sc.screen.len != 0) return sc.screen;
+    for (&swapchains) |*sc| if (sc.used and sc.window == @as(?*const Window, w) and sc.screen.len != 0) return sc.screen;
     return null;
+}
+
+/// What the swapchain `chain` (an `IDXGISwapChain1*`, a composition one say) last presented, or null when nothing was.
+pub fn screenOfChain(chain: *anyopaque) ?[]const u8 {
+    const sc = &swapchains[swapchainIndex(@ptrCast(@alignCast(chain)))];
+    return if (sc.used and sc.screen.len != 0) sc.screen else null;
+}
+
+/// The references to the swapchain `chain` (an `IDXGISwapChain1*`).
+pub fn chainRefs(chain: *anyopaque) u32 {
+    return swapchains[swapchainIndex(@ptrCast(@alignCast(chain)))].refs;
 }
 
 /// Lets the swapchain on `w` have `n` more frames from its waitable (a frame the window finished showing).
 pub fn freeFrames(w: *const Window, n: u32) void {
-    for (&swapchains) |*sc| if (sc.used and sc.window == w) {
+    for (&swapchains) |*sc| if (sc.used and sc.window == @as(?*const Window, w)) {
         sc.frames = @min(sc.latency, sc.frames + n);
     };
 }

@@ -38,6 +38,7 @@ const vk_commands = @import("vulkan/commands.zig");
 const d3d_instance = @import("d3d12/instance.zig");
 const d3d_adapter = @import("d3d12/adapter.zig");
 const d3d_device = @import("d3d12/device.zig");
+const d3d_surface = @import("d3d12/surface.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -296,6 +297,19 @@ pub const Instances = struct {
 pub const Surface = struct {
     vulkan: ?(if (has_vulkan) vk_surface.Target else noreturn) = null,
     d3d12: ?D3d(d3d_instance.Target) = null,
+
+    /// A new reference to the DXGI composition swapchain of a composition surface (D3D12's), or null: before a configure made it,
+    /// and for a window's surface.
+    pub fn compositionSwapChain(self: *const Surface) ?*anyopaque {
+        if (comptime !has_d3d12) return null;
+        return d3d_surface.compositionChain(self.d3d12 orelse return null);
+    }
+
+    /// Sets a composition surface's scale, which its swapchain takes by the next acquire; nothing for a window's surface.
+    pub fn setCompositionScale(self: *const Surface, x: f32, y: f32) void {
+        if (comptime !has_d3d12) return;
+        d3d_surface.setScale(self.d3d12 orelse return, x, y);
+    }
 };
 
 /// An enumerated adapter: a physical device and what the backend read from it.

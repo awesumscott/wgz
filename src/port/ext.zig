@@ -2,7 +2,8 @@
 //! "Entry points"). wgz and the port are one compilation, so `gpu.zig` calls them as Zig through its `wgz_port` import, with no C
 //! ABI. Each starts with `require`, which stops a call whose feature the device was not created with before it reaches the
 //! driver. Vulkan with a feature that is not enabled is undefined behaviour, so the check is kept in every build, like object
-//! state and bounds; only its report is validation's. The entry points arrive with the slices of their features.
+//! state and bounds; only its report is validation's. The entry points arrive with the slices of their features. The composition
+//! surface's two (`docs/design/d3d12-backend.md`, "Surfaces") need no feature.
 const std = @import("std");
 const c = @import("c");
 const errors = @import("errors.zig");
@@ -11,6 +12,7 @@ const adapter_mod = @import("adapter.zig");
 const encoder_mod = @import("encoder.zig");
 const Device = @import("device.zig").Device;
 const QuerySet = @import("query.zig").QuerySet;
+const Surface = @import("surface.zig").Surface;
 
 /// Whether `dev` was created with `feature`, which the call `op` needs. When it was not, the call must stop before the driver;
 /// a validating build also reports a validation error naming the call and the feature.
@@ -36,4 +38,17 @@ pub fn computePassWriteTimestamp(pass: c.WGPUComputePassEncoder, query_set: c.WG
     const p = object.cast(encoder_mod.ComputePassEncoder, pass, op);
     if (!require(p.encoder.device, .timestamp_query_inside_passes, op)) return;
     p.writeTimestamp(object.cast(QuerySet, query_set, op), index);
+}
+
+/// The DXGI composition swapchain (`IDXGISwapChain1*`) of a composition surface (`WgzSurfaceSourceComposition`), as a new
+/// reference the caller releases, for the host to attach on its UI thread; null before the first configure and for a window's
+/// surface. Any thread.
+pub fn surfaceCompositionSwapChain(surface: c.WGPUSurface) ?*anyopaque {
+    return object.cast(Surface, surface, "wgzSurfaceCompositionSwapChain").native.hal.compositionSwapChain();
+}
+
+/// Sets the scale the host shows a composition surface at (its DPI scale, `x` by `y`, each positive and finite, else ignored):
+/// the swapchain takes the inverse as its transform by the next acquire. Nothing for a window's surface. Any thread.
+pub fn surfaceSetCompositionScale(surface: c.WGPUSurface, x: f32, y: f32) void {
+    object.cast(Surface, surface, "wgzSurfaceSetCompositionScale").native.hal.setCompositionScale(x, y);
 }
