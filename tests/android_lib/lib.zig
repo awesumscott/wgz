@@ -30,3 +30,11 @@ const App = struct {
 comptime {
     wgz.android.exportActivity(App);
 }
+
+/// The embedded shape, so the library imports what `ChildSurface` calls.
+export fn wgz_android_lib_child(window: *anyopaque) void {
+    var child: wgz.android.ChildSurface = .init(.{});
+    child.windowCreated(window);
+    child.windowDestroyed(window);
+    child.deinit();
+}

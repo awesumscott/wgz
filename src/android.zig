@@ -1,7 +1,8 @@
 //! Android platform layer (Android targets only): a `std.log` sink that writes to logcat, window references, and the standalone
 //! activity (`docs/design/android.md`, "Window, input and lifecycle"): `exportActivity` makes a library the native side of an
 //! `android.app.NativeActivity`, whose app runs on a thread of its own against a `HostWindow`, the counterpart of
-//! `win32.HostWindow` and `linux.HostWindow`.
+//! `win32.HostWindow` and `linux.HostWindow`; and the embedded shape, `ChildSurface`, the frame loop over a window a managed host
+//! owns. Both drive one lifecycle machine through a `Presenter`.
 //!
 //! A library root opts in to the log sink with `pub const std_options: std.Options = .{ .logFn = wgz.android.logFn };`.
 //!
@@ -386,6 +387,241 @@ pub const LoopOptions = struct {
     userdata: ?*anyopaque = null,
 };
 
+/// What both shapes share: the lifecycle machine, the app's frame loop and the surface over the window, and the window's metrics.
+/// `step` takes each callback and performs the surface's actions inside it, so a window the system destroys has nothing rendering
+/// to it when the callback returns.
+const Presenter = struct {
+    /// Guards the machine, the loop binding, the surface and `insets`. Taken by the callbacks and by `attachLoop` and
+    /// `detachLoop`, never by what the render thread may call.
+    lock: sync.Mutex = .{},
+    machine: lifecycle.Machine = .{},
+    loop: ?*frame_loop.FrameLoop = null,
+    loop_opts: ?LoopOptions = null,
+    surface: ?surface_mod.Surface = null,
+    width: std.atomic.Value(u32) = .init(0),
+    height: std.atomic.Value(u32) = .init(0),
+    scale_bits: std.atomic.Value(u32) = .init(@bitCast(@as(f32, 1))),
+    /// The display's refresh interval, 0 while unknown.
+    refresh_ns: std.atomic.Value(u32) = .init(0),
+    /// `Metrics.safe`, published with the size: its four `f32`s' bits, valid when `has_safe`.
+    safe_bits: [4]std.atomic.Value(u32) = @splat(.init(0)),
+    has_safe: std.atomic.Value(bool) = .init(false),
+    /// The window's system bar and display cutout insets (left, top, right, bottom), null while unknown.
+    insets: ?[4]i32 = null,
+    /// Where each `metrics` event goes, also the loop's input queue; none when null.
+    events: ?*input.InputQueue = null,
+    /// Woken with each `metrics` event.
+    waker: ?*sync.Waker = null,
+
+    /// What a step leaves to the owner, in this order after the surface's actions.
+    const Rest = struct { focus: ?bool = null, close_request: bool = false };
+
+    fn metrics(self: *const Presenter) input.Metrics {
+        return .{
+            .width = self.width.load(.acquire),
+            .height = self.height.load(.acquire),
+            .scale = @bitCast(self.scale_bits.load(.acquire)),
+            .refresh_ns = self.refresh_ns.load(.acquire),
+            .safe = if (!self.has_safe.load(.acquire)) null else .{
+                .x = @bitCast(self.safe_bits[0].load(.acquire)),
+                .y = @bitCast(self.safe_bits[1].load(.acquire)),
+                .width = @bitCast(self.safe_bits[2].load(.acquire)),
+                .height = @bitCast(self.safe_bits[3].load(.acquire)),
+            },
+        };
+    }
+
+    fn attachLoop(self: *Presenter, loop: *frame_loop.FrameLoop, opts: LoopOptions) void {
+        self.lock.lock();
+        defer self.lock.unlock();
+        self.loop = loop;
+        self.loop_opts = opts;
+        _ = self.apply(self.machine.step(.attach));
+    }
+
+    fn detachLoop(self: *Presenter) void {
+        self.lock.lock();
+        defer self.lock.unlock();
+        if (self.loop == null) return;
+        _ = self.apply(self.machine.step(.detach));
+        self.loop = null;
+        self.loop_opts = null;
+    }
+
+    fn format(self: *Presenter) ?gpu.TextureFormat {
+        self.lock.lock();
+        defer self.lock.unlock();
+        return if (self.loop_opts) |o| o.format else null;
+    }
+
+    /// Steps the machine with `cb` and performs the surface's actions, under the lock; answers the rest.
+    fn step(self: *Presenter, cb: lifecycle.Callback) Rest {
+        self.lock.lock();
+        defer self.lock.unlock();
+        return self.apply(self.machine.step(cb));
+    }
+
+    /// Performs the machine's actions, in order, and answers those that are the owner's. The lock is held.
+    fn apply(self: *Presenter, actions: lifecycle.Actions) Rest {
+        var rest: Rest = .{};
+        for (actions.slice()) |a| switch (a) {
+            .drop_surface => |w| {
+                self.dropSurface();
+                ANativeWindow_release(w);
+            },
+            .make_surface => |w| {
+                ANativeWindow_acquire(w);
+                self.makeSurface(w);
+            },
+            .metrics => |w| self.publish(@intCast(@max(0, ANativeWindow_getWidth(w))), @intCast(@max(0, ANativeWindow_getHeight(w)))),
+            .metrics_gone => self.publish(0, 0),
+            .invalidate => if (self.loop) |l| l.invalidate(),
+            .focus => |f| rest.focus = f,
+            .close_request => rest.close_request = true,
+        };
+        return rest;
+    }
+
+    fn publish(self: *Presenter, w: u32, h: u32) void {
+        self.width.store(w, .release);
+        self.height.store(h, .release);
+        if (self.insets) |in| {
+            const r = lifecycle.safeRect(in, w, h);
+            for ([_]f32{ r.x, r.y, r.width, r.height }, &self.safe_bits) |v, *bits| bits.store(@bitCast(v), .release);
+        }
+        self.has_safe.store(self.insets != null, .release);
+        const m = self.metrics();
+        if (self.surface != null) if (self.loop) |l| l.resize(m);
+        if (self.events) |q| _ = q.push(.{ .metrics = m });
+        if (self.waker) |wk| wk.wake();
+    }
+
+    fn makeSurface(self: *Presenter, w: *anyopaque) void {
+        const loop = self.loop.?;
+        const o = &self.loop_opts.?;
+        const surf = surface_mod.Surface.fromAndroidNativeWindow(o.instance, w) catch |e| {
+            log.err("no surface over the window: {t}", .{e});
+            return;
+        };
+        const fmt = o.format orelse surf.preferredFormat(o.adapter) orelse {
+            log.err("the window's surface offers no format", .{});
+            surf.deinit();
+            return;
+        };
+        o.format = fmt;
+        self.surface = surf;
+        loop.init(.{
+            .surface = surf,
+            .device = o.device,
+            .format = fmt,
+            .metrics = self.metrics(),
+            .present_mode = o.present_mode,
+            .usage = o.usage,
+            .on_frame = o.on_frame,
+            .on_tick = o.on_tick,
+            .idle_ms = o.idle_ms,
+            .poll_ns = o.poll_ns,
+            .on_command = o.on_command,
+            .userdata = o.userdata,
+            .input = self.events,
+        });
+        loop.start() catch |e| log.err("cannot start the frame loop: {t}", .{e});
+    }
+
+    fn dropSurface(self: *Presenter) void {
+        const surf = self.surface orelse return;
+        if (self.loop) |l| l.stop();
+        surf.deinit();
+        self.surface = null;
+    }
+};
+
+/// The embedded shape (`docs/design/android.md`, "Window, input and lifecycle"): the app's frame loop over a window a managed
+/// host owns (a `SurfaceView`'s `ANativeWindow*`), the counterpart of `win32.ChildWindow` for a host that keeps its activity, views
+/// and input. The host calls `windowCreated`, `windowChanged`, `windowRedrawNeeded` and `windowDestroyed` from its
+/// `SurfaceHolder.Callback`s, on the same lifecycle machine the standalone activity drives: the loop renders exactly while one is
+/// attached and the host has a window it has not destroyed, and `windowDestroyed` returns only once nothing renders to the window
+/// (the loop stopped and the surface dropped); the device and everything on it stay, and the next window gets a new surface. The
+/// window is the host's: wgz holds a reference on it only while its surface exists.
+///
+/// Threads: the `window*` calls, `setScale`, `attachLoop`, `detachLoop` and `deinit` may come from any thread but the render
+/// thread, one at a time or not (they take a lock); `metrics` from any.
+pub const ChildSurface = struct {
+    present: Presenter = .{},
+
+    /// What `init` takes.
+    pub const Options = struct {
+        /// `Metrics.scale`: the display's density / 160.
+        scale: f32 = 1,
+        /// Where `metrics` events go (each window's size, and 0 x 0 when it is destroyed), also the frame loop's input queue;
+        /// none when null.
+        input: ?*input.InputQueue = null,
+    };
+
+    /// A child surface with no window and no loop yet.
+    pub fn init(opts: Options) ChildSurface {
+        var self: ChildSurface = .{};
+        self.present.scale_bits.store(@bitCast(opts.scale), .release);
+        self.present.events = opts.input;
+        return self;
+    }
+
+    /// Stops the loop and drops the surface, if any; nothing renders afterwards and later calls do nothing. The loop is the
+    /// app's again.
+    pub fn deinit(self: *ChildSurface) void {
+        _ = self.present.step(.destroy);
+    }
+
+    /// The host has a window (`surfaceCreated`): its metrics are published, and the loop, if attached, renders into it. A window
+    /// that arrives before the last is destroyed takes over at once.
+    pub fn windowCreated(self: *ChildSurface, window: *anyopaque) void {
+        _ = self.present.step(.{ .window_created = window });
+    }
+
+    /// The window's size or format changed (`surfaceChanged`): its metrics are published and the loop follows.
+    pub fn windowChanged(self: *ChildSurface, window: *anyopaque) void {
+        _ = self.present.step(.{ .window_resized = window });
+    }
+
+    /// The system wants the window redrawn (`surfaceRedrawNeeded`): the loop owes a frame.
+    pub fn windowRedrawNeeded(self: *ChildSurface, window: *anyopaque) void {
+        _ = self.present.step(.{ .window_redraw = window });
+    }
+
+    /// The window is going (`surfaceDestroyed`): when this returns nothing renders to it and wgz holds no reference on it.
+    /// Metrics of 0 x 0 are published. A window that is not the current one changes nothing.
+    pub fn windowDestroyed(self: *ChildSurface, window: *anyopaque) void {
+        _ = self.present.step(.{ .window_destroyed = window });
+    }
+
+    /// The display's density changed: `Metrics.scale` is `scale` from now on, published with the window's size.
+    pub fn setScale(self: *ChildSurface, scale: f32) void {
+        self.present.scale_bits.store(@bitCast(scale), .release);
+        _ = self.present.step(.config_changed);
+    }
+
+    /// Renders through `loop` from now on, as `HostWindow.attachLoop` does: a surface over each window the host gives, the loop
+    /// started on it with `opts` and the window's metrics. `loop` must stay where it is until `detachLoop` or `deinit`.
+    pub fn attachLoop(self: *ChildSurface, loop: *frame_loop.FrameLoop, opts: LoopOptions) void {
+        self.present.attachLoop(loop, opts);
+    }
+
+    /// Stops the loop and drops its surface; the loop is the app's again.
+    pub fn detachLoop(self: *ChildSurface) void {
+        self.present.detachLoop();
+    }
+
+    /// The surface format the loop renders in: the one `attachLoop` was given or the first window took; null before then.
+    pub fn format(self: *ChildSurface) ?gpu.TextureFormat {
+        return self.present.format();
+    }
+
+    /// Latest metrics (safe from any thread): the window's size and the scale, 0 x 0 while there is no window.
+    pub fn metrics(self: *const ChildSurface) input.Metrics {
+        return self.present.metrics();
+    }
+};
+
 /// The activity's window as the app sees it, the counterpart of `linux.HostWindow`: input and metrics from the activity, a wait
 /// the activity's events end, and the frame loop on whatever window the activity has (`attachLoop`). Made by `exportActivity`.
 pub const HostWindow = struct {
@@ -393,25 +629,11 @@ pub const HostWindow = struct {
     /// Events from the activity: `pointer` (`android/motion.zig`), `key` (`android/keys.zig`), `metrics` (0 x 0 while there is no
     /// window, as for an iconified X11 window), `focus` (an `up` for every key still down before a `false`), `close_request`.
     input: input.InputQueue = .{},
-    /// Guards the machine, the loop binding and the surface. Taken by the callbacks and by `attachLoop` and `detachLoop`, never by
-    /// what the render thread may call.
-    lock: sync.Mutex = .{},
-    machine: lifecycle.Machine = .{},
-    loop: ?*frame_loop.FrameLoop = null,
-    loop_opts: ?LoopOptions = null,
-    surface: ?surface_mod.Surface = null,
+    /// The lifecycle machine, the loop and the surface over the activity's window, and the metrics (the refresh interval from
+    /// `AChoreographer`'s refresh rate callback, the insets as `readInsets` last read them).
+    present: Presenter = .{},
     /// `wait` sleeps on it; every event the app is given and `wake` end the sleep.
     waker: sync.Waker = .{},
-    width: std.atomic.Value(u32) = .init(0),
-    height: std.atomic.Value(u32) = .init(0),
-    scale_bits: std.atomic.Value(u32) = .init(@bitCast(@as(f32, 1))),
-    /// The display's refresh interval (`AChoreographer`'s refresh rate callback), 0 until it reports.
-    refresh_ns: std.atomic.Value(u32) = .init(0),
-    /// `Metrics.safe`, published with the size: its four `f32`s' bits, valid when `has_safe`.
-    safe_bits: [4]std.atomic.Value(u32) = @splat(.init(0)),
-    has_safe: std.atomic.Value(bool) = .init(false),
-    /// The window's system bar and display cutout insets (left, top, right, bottom) as `readInsets` last read them. Main thread.
-    insets: ?[4]i32 = null,
     close_requested: std.atomic.Value(bool) = .init(false),
     destroyed: std.atomic.Value(bool) = .init(false),
     /// The thread running the app's `main`.
@@ -448,6 +670,8 @@ pub const HostWindow = struct {
         const self = try alloc.create(HostWindow);
         errdefer alloc.destroy(self);
         self.* = .{ .activity = activity, .record_input = recordingInput() };
+        self.present.events = &self.input;
+        self.present.waker = &self.waker;
         self.readScale();
         self.request_fd = std.c.eventfd(0, 0o4000 | 0o2000000); // EFD_NONBLOCK | EFD_CLOEXEC
         if (self.request_fd < 0) return error.SystemResources;
@@ -489,18 +713,7 @@ pub const HostWindow = struct {
 
     /// Latest metrics (safe from any thread, the render thread included): 0 x 0 while the activity has no window.
     pub fn metrics(self: *const HostWindow) input.Metrics {
-        return .{
-            .width = self.width.load(.acquire),
-            .height = self.height.load(.acquire),
-            .scale = @bitCast(self.scale_bits.load(.acquire)),
-            .refresh_ns = self.refresh_ns.load(.acquire),
-            .safe = if (!self.has_safe.load(.acquire)) null else .{
-                .x = @bitCast(self.safe_bits[0].load(.acquire)),
-                .y = @bitCast(self.safe_bits[1].load(.acquire)),
-                .width = @bitCast(self.safe_bits[2].load(.acquire)),
-                .height = @bitCast(self.safe_bits[3].load(.acquire)),
-            },
-        };
+        return self.present.metrics();
     }
 
     /// Returns false once the activity is finishing (`close_request` has been given): the app should clean up and return from
@@ -566,66 +779,37 @@ pub const HostWindow = struct {
     /// device and everything on it are the app's and stay. `loop` must stay where it is until `detachLoop` (or `main` returns).
     /// App thread; never from the render thread.
     pub fn attachLoop(self: *HostWindow, loop: *frame_loop.FrameLoop, opts: LoopOptions) void {
-        self.lock.lock();
-        defer self.lock.unlock();
-        self.loop = loop;
-        self.loop_opts = opts;
-        self.apply(self.machine.step(.attach));
+        self.present.attachLoop(loop, opts);
     }
 
     /// Stops the loop and drops its surface; the loop is the app's again. App thread; never from the render thread.
     pub fn detachLoop(self: *HostWindow) void {
-        self.lock.lock();
-        defer self.lock.unlock();
-        if (self.loop == null) return;
-        self.apply(self.machine.step(.detach));
-        self.loop = null;
-        self.loop_opts = null;
+        self.present.detachLoop();
     }
 
     /// The surface format the loop renders in: the one `attachLoop` was given or the first window took; null before then.
     pub fn format(self: *HostWindow) ?gpu.TextureFormat {
-        self.lock.lock();
-        defer self.lock.unlock();
-        return if (self.loop_opts) |o| o.format else null;
+        return self.present.format();
     }
 
     // ------------------------------------------------ callbacks (the activity's main thread)
 
+    /// Steps the machine with `cb`: the presenter performs the surface's actions, then the host the focus and close ones.
     fn deliver(activity: *Activity, cb: lifecycle.Callback) void {
         const self = of(activity) orelse return;
-        self.lock.lock();
-        defer self.lock.unlock();
-        self.apply(self.machine.step(cb));
-    }
-
-    /// Performs the machine's actions, in order. The lock is held.
-    fn apply(self: *HostWindow, actions: lifecycle.Actions) void {
-        for (actions.slice()) |a| switch (a) {
-            .drop_surface => |w| {
-                self.dropSurface();
-                ANativeWindow_release(w);
-            },
-            .make_surface => |w| {
-                ANativeWindow_acquire(w);
-                self.makeSurface(w);
-            },
-            .metrics => |w| self.publish(@intCast(@max(0, ANativeWindow_getWidth(w))), @intCast(@max(0, ANativeWindow_getHeight(w)))),
-            .metrics_gone => self.publish(0, 0),
-            .invalidate => if (self.loop) |l| l.invalidate(),
-            .focus => |f| {
-                if (!f) {
-                    if (self.text.focusLost(Sink{ .host = self })) self.restartIme();
-                    self.keyboard.releaseAll(Sink{ .host = self });
-                }
-                self.push(.{ .focus = f });
-            },
-            .close_request => {
-                self.close_requested.store(true, .release);
-                self.destroyed.store(true, .release);
-                self.push(.close_request);
-            },
-        };
+        const rest = self.present.step(cb);
+        if (rest.focus) |f| {
+            if (!f) {
+                if (self.text.focusLost(Sink{ .host = self })) self.restartIme();
+                self.keyboard.releaseAll(Sink{ .host = self });
+            }
+            self.push(.{ .focus = f });
+        }
+        if (rest.close_request) {
+            self.close_requested.store(true, .release);
+            self.destroyed.store(true, .release);
+            self.push(.close_request);
+        }
     }
 
     fn push(self: *HostWindow, ev: input.InputEvent) void {
@@ -642,58 +826,6 @@ pub const HostWindow = struct {
         }
     };
 
-    fn publish(self: *HostWindow, w: u32, h: u32) void {
-        self.width.store(w, .release);
-        self.height.store(h, .release);
-        if (self.insets) |in| {
-            const r = lifecycle.safeRect(in, w, h);
-            for ([_]f32{ r.x, r.y, r.width, r.height }, &self.safe_bits) |v, *bits| bits.store(@bitCast(v), .release);
-        }
-        self.has_safe.store(self.insets != null, .release);
-        const m = self.metrics();
-        if (self.surface != null) if (self.loop) |l| l.resize(m);
-        self.push(.{ .metrics = m });
-    }
-
-    fn makeSurface(self: *HostWindow, w: *anyopaque) void {
-        const loop = self.loop.?;
-        const o = &self.loop_opts.?;
-        const surf = surface_mod.Surface.fromAndroidNativeWindow(o.instance, w) catch |e| {
-            log.err("no surface over the window: {t}", .{e});
-            return;
-        };
-        const fmt = o.format orelse surf.preferredFormat(o.adapter) orelse {
-            log.err("the window's surface offers no format", .{});
-            surf.deinit();
-            return;
-        };
-        o.format = fmt;
-        self.surface = surf;
-        loop.init(.{
-            .surface = surf,
-            .device = o.device,
-            .format = fmt,
-            .metrics = self.metrics(),
-            .present_mode = o.present_mode,
-            .usage = o.usage,
-            .on_frame = o.on_frame,
-            .on_tick = o.on_tick,
-            .idle_ms = o.idle_ms,
-            .poll_ns = o.poll_ns,
-            .on_command = o.on_command,
-            .userdata = o.userdata,
-            .input = &self.input,
-        });
-        loop.start() catch |e| log.err("cannot start the frame loop: {t}", .{e});
-    }
-
-    fn dropSurface(self: *HostWindow) void {
-        const surf = self.surface orelse return;
-        if (self.loop) |l| l.stop();
-        surf.deinit();
-        self.surface = null;
-    }
-
     /// Registers (or unregisters) `onRefresh` with the main thread's choreographer through `name`, where the system has it (API
     /// 30 and later; below, `refresh_ns` stays 0, unknown). Main thread.
     fn refreshRates(self: *HostWindow, comptime name: [:0]const u8) void {
@@ -705,13 +837,16 @@ pub const HostWindow = struct {
     /// The display's refresh interval changed (and once on registration): publish it with the metrics. Main thread.
     fn onRefresh(period_ns: i64, data: ?*anyopaque) callconv(.c) void {
         const self: *HostWindow = @ptrCast(@alignCast(data.?));
-        self.refresh_ns.store(@intCast(std.math.clamp(period_ns, 0, std.math.maxInt(u32))), .release);
+        self.present.refresh_ns.store(@intCast(std.math.clamp(period_ns, 0, std.math.maxInt(u32))), .release);
         deliver(self.activity, .config_changed);
     }
 
     /// Reads the window's insets again, keeping the last ones while the view has none to give (not attached yet). Main thread.
     fn refreshInsets(self: *HostWindow) void {
-        if (readInsets(self.activity)) |in| self.insets = in;
+        const in = readInsets(self.activity) orelse return;
+        self.present.lock.lock();
+        defer self.present.lock.unlock();
+        self.present.insets = in;
     }
 
     /// The density from the configuration: `scale` is dpi / 160, Android's baseline.
@@ -720,7 +855,7 @@ pub const HostWindow = struct {
         defer AConfiguration_delete(config);
         AConfiguration_fromAssetManager(config, self.activity.asset_manager);
         const dpi = AConfiguration_getDensity(config);
-        if (dpi > 0) self.scale_bits.store(@bitCast(@as(f32, @floatFromInt(dpi)) / 160), .release);
+        if (dpi > 0) self.present.scale_bits.store(@bitCast(@as(f32, @floatFromInt(dpi)) / 160), .release);
     }
 
     fn onStart(a: *Activity) callconv(.c) void {
