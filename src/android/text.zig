@@ -160,18 +160,20 @@ const Recorder = struct {
     fn push(r: *Recorder, ev: input.InputEvent) void {
         var w: std.Io.Writer = .fixed(r.buf[r.len..]);
         if (r.len != 0) w.writeByte(' ') catch unreachable;
-        switch (ev) {
-            .text => |cp| w.print("text {x}", .{cp}) catch unreachable,
-            .preedit => |p| if (p.isEmpty()) w.writeAll("preedit -") catch unreachable else {
-                w.writeAll("preedit ") catch unreachable;
-                const view = std.unicode.Utf8View.init(p.text()) catch unreachable;
-                var it = view.iterator();
-                var first = true;
-                while (it.nextCodepoint()) |cp| : (first = false) w.print("{s}{x}", .{ if (first) "" else ".", cp }) catch unreachable;
-                const c = p.cursor.?;
-                w.print(" {d}..{d}", .{ c.start, c.end }) catch unreachable;
-            },
-            else => unreachable,
+        // `Text` delivers text and preedit events only: any other is the inactive field `ev.text` names, which panics.
+        if (ev != .preedit) {
+            w.print("text {x}", .{ev.text}) catch unreachable;
+        } else if (ev.preedit.isEmpty()) {
+            w.writeAll("preedit -") catch unreachable;
+        } else {
+            const p = ev.preedit;
+            w.writeAll("preedit ") catch unreachable;
+            const view = std.unicode.Utf8View.init(p.text()) catch unreachable;
+            var it = view.iterator();
+            var first = true;
+            while (it.nextCodepoint()) |cp| : (first = false) w.print("{s}{x}", .{ if (first) "" else ".", cp }) catch unreachable;
+            const c = p.cursor.?;
+            w.print(" {d}..{d}", .{ c.start, c.end }) catch unreachable;
         }
         r.len += w.end;
     }

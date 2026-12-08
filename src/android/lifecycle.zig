@@ -262,26 +262,33 @@ const every_callback = [_]Callback{
     .detach,                     .content_rect,
 };
 
-/// Delivers every sequence of `len` callbacks drawn from `alphabet` to a new machine and host.
-fn everyOrder(alphabet: []const Callback, comptime len: usize) !void {
+/// A sequence of `len` callbacks whose delivery failed, and the error it failed with.
+fn Failing(comptime len: usize) type {
+    return struct { order: [len]Callback, err: anyerror };
+}
+
+/// Delivers every sequence of `len` callbacks drawn from `alphabet` to a new machine and host; the first that fails, or null.
+fn firstFailingOrder(alphabet: []const Callback, comptime len: usize) ?Failing(len) {
     var idx: [len]usize = @splat(0);
     while (true) {
         var m: Machine = .{};
         var h: SimHost = .{};
-        for (idx) |i| h.deliver(&m, alphabet[i]) catch |e| {
-            std.debug.print("callback order:", .{});
-            for (idx) |j| std.debug.print(" {any}", .{alphabet[j]});
-            std.debug.print("\n", .{});
-            return e;
-        };
+        var order: [len]Callback = undefined;
+        for (&order, idx) |*o, i| o.* = alphabet[i];
+        for (order) |cb| h.deliver(&m, cb) catch |e| return .{ .order = order, .err = e };
         var k: usize = 0;
         while (k < len) : (k += 1) {
             idx[k] += 1;
             if (idx[k] < alphabet.len) break;
             idx[k] = 0;
         }
-        if (k == len) return;
+        if (k == len) return null;
     }
+}
+
+/// Fails, naming the order and its error, unless every sequence of `len` callbacks drawn from `alphabet` is delivered.
+fn everyOrder(alphabet: []const Callback, comptime len: usize) !void {
+    try testing.expectEqual(@as(?Failing(len), null), firstFailingOrder(alphabet, len));
 }
 
 test "under every order of four callbacks, nothing renders to a window that is not the activity's, and the surface follows the rule" {

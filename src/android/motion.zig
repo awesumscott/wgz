@@ -543,6 +543,26 @@ test "batched history samples become moves, oldest first, before the event's own
     }
 }
 
+test "batched hover samples become hover moves, oldest first, before the event's own" {
+    var t: Translator = .{};
+    var r: Recorder = .{};
+    t.translate(&motion(.hover_enter, 0, 0, &.{pen(0, 0)}), &r);
+    r.len = 0;
+    var m = motion(.hover_move, 0, 30, &.{pen(30, 0)});
+    m.history_count = 2;
+    m.history_time_ns[0] = 10_000_000;
+    m.history_time_ns[1] = 20_000_000;
+    m.history[0][0] = .{ .x = 10, .y = 0, .pressure = 0 };
+    m.history[1][0] = .{ .x = 20, .y = 0, .pressure = 0 };
+    t.translate(&m, &r);
+    try r.expectScript("move0 move0 move0");
+    for (r.slice(), 1..) |e, sample| {
+        try T.expectEqual(@as(f32, @floatFromInt(sample * 10)), e.x);
+        try T.expectEqual(@as(u32, @intCast(sample * 10)), e.time_ms);
+        try T.expect(!e.in_contact);
+    }
+}
+
 test "cancel ends every pointer: cancel then leave" {
     var t: Translator = .{};
     var r: Recorder = .{};
