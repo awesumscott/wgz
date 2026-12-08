@@ -153,7 +153,8 @@ pub const Source = struct {
 };
 
 /// Which backends bring up their validation: Vulkan's validation layer (`WGZ_VK_VALIDATION=1`), D3D12's debug layer
-/// (`WGZ_D3D12_DEBUG=1`); each only where it is installed.
+/// (`WGZ_D3D12_DEBUG=1`). Vulkan's comes on only where it is installed; D3D12 asked for its debug layer where it is not
+/// installed is unavailable, saying so.
 pub const Validation = struct {
     vulkan: bool = false,
     d3d12: bool = false,

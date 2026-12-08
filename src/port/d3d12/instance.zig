@@ -30,8 +30,8 @@ fn unavailable(comptime fmt: []const u8, args: anytype) Started {
     return .{ .unavailable = .print(fmt, args) };
 }
 
-/// Loads what `source` names and creates the factory, with the debug layer if `want_debug` and it is installed. A failure leaves
-/// nothing behind.
+/// Loads what `source` names and creates the factory, with the debug layer if `want_debug` (D3D12 is unavailable when it is
+/// not installed). A failure leaves nothing behind.
 fn bringUpFrom(gpa: Allocator, source: Source, want_debug: bool) Started {
     const entry = switch (source) {
         .system => d3d.acquireSystem() catch |e| return unavailable("{s}", .{d3d.loadFailure(e)}),
@@ -44,8 +44,10 @@ fn bringUpFrom(gpa: Allocator, source: Source, want_debug: bool) Started {
 }
 
 fn start(gpa: Allocator, entry: *const d3d.Entry, holds_system: bool, want_debug: bool) Started {
-    // The debug layer must be on before the first device is made, the ones enumeration makes included.
+    // The debug layer must be on before the first device is made, the ones enumeration makes included. Asked for and missing,
+    // D3D12 is unavailable rather than quietly unvalidated: a run that asks for it (the test legs) relies on its silence.
     const debug = want_debug and enableDebugLayer(entry);
+    if (want_debug and !debug) return unavailable("the D3D12 debug layer was asked for (WGZ_D3D12_DEBUG=1) and is not installed (the Graphics Tools optional feature)", .{});
     var raw: ?*anyopaque = null;
     const r = entry.createFactory(0, &d3d.iid.IDXGIFactory6, &raw);
     if (r == d3d.E_NOINTERFACE) return unavailable("DXGI 1.6 (Windows 10 1803) is needed", .{});

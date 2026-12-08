@@ -441,16 +441,23 @@ test "the debug layer goes on before any device, and its messages reach the sink
     try fake.expectNothingLive();
 }
 
-test "a debug layer that is not installed leaves the device without one" {
+test "a debug layer asked for and not installed leaves D3D12 unavailable, saying so, so no run thinks it validated" {
     fake.reset(.{ .adapters = &.{discrete} });
     const inst = try newInstance(.{ .d3d12 = true });
     try t.expect(!fake.seen.debug_enabled);
     const ar = request(inst, d3d12_only);
-    var dr: dt.DeviceResult = .{};
-    _ = ar.adapterPtr().requestDevice(null, dr.info(spontaneous));
-    try eq(c.WGPURequestDeviceStatus_Success, dr.status);
+    try eq(c.WGPURequestAdapterStatus_Unavailable, ar.status);
+    try t.expectEqualStrings("the D3D12 debug layer was asked for (WGZ_D3D12_DEBUG=1) and is not installed (the Graphics Tools optional feature)", ar.message());
+    inst.releasePublic();
+    try fake.expectNothingLive();
+}
+
+test "without the debug layer asked for, a device has none" {
+    fake.reset(.{ .adapters = &.{discrete}, .debug_layer = true });
+    var s: Stack = undefined;
+    try s.init(d3d12_only, null);
+    try t.expect(!fake.seen.debug_enabled);
     try t.expectEqual(@as(i32, 0), fake.seen.live_info_queues);
-    var s: Stack = .{ .inst = inst, .adapter = ar.adapterPtr(), .device = dr.devicePtr() };
     s.deinit();
     try fake.expectNothingLive();
 }
