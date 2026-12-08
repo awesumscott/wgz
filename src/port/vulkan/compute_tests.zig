@@ -5,17 +5,17 @@ const std = @import("std");
 const c = @import("c");
 const abi = @import("shader_abi");
 const fault = @import("fault");
-const vk = @import("vk.zig");
-const object = @import("object.zig");
-const instance_mod = @import("instance.zig");
-const fake = @import("vulkan/fake_vk.zig");
-const gpu = @import("fake/gpu.zig");
+const vk = @import("../vk.zig");
+const object = @import("../object.zig");
+const instance_mod = @import("../instance.zig");
+const fake = @import("fake_vk.zig");
+const gpu = @import("../fake/gpu.zig");
 const dt = @import("driver_tests.zig");
 const bt = @import("buffer_tests.zig");
 const tt = @import("texture_tests.zig");
-const layout_mod = @import("layout.zig");
-const bind_group_mod = @import("bind_group.zig");
-const port = @import("port.zig");
+const layout_mod = @import("../layout.zig");
+const bind_group_mod = @import("../bind_group.zig");
+const port = @import("../port.zig");
 
 const t = std.testing;
 const vc = vk.c;
@@ -240,7 +240,7 @@ test "a module with no entry point is valid, makes no Vulkan module, and no pipe
     try t.expectEqual(@as(usize, 0), rig.errorCount());
     const pipe = pipelineOf(&rig, m, null, "main");
     try t.expectEqualStrings("In wgpuDeviceCreateComputePipeline: the module has no entry point main", rig.lastError());
-    try t.expectEqual(object.State.invalid, object.cast(@import("pipeline.zig").ComputePipeline, pipe, "test").object.state());
+    try t.expectEqual(object.State.invalid, object.cast(@import("../pipeline.zig").ComputePipeline, pipe, "test").object.state());
     port.wgpuComputePipelineRelease(pipe);
     port.wgpuShaderModuleRelease(m);
     try rig.deinit();
@@ -254,7 +254,7 @@ test "a descriptor with WGSL, no SPIR-V, no reflection, another reflection versi
     var wgsl_desc: c.WGPUShaderModuleDescriptor = .{ .nextInChain = @constCast(&wgsl.chain) };
     var m = port.wgpuDeviceCreateShaderModule(rig.dev, &wgsl_desc);
     try t.expectEqualStrings("In wgpuDeviceCreateShaderModule: WGSL is not accepted by the port; shaders are compiled at build time", rig.lastError());
-    try t.expectEqual(object.State.invalid, object.cast(@import("shader.zig").ShaderModule, m, "test").object.state());
+    try t.expectEqual(object.State.invalid, object.cast(@import("../shader.zig").ShaderModule, m, "test").object.state());
     port.wgpuShaderModuleRelease(m);
 
     src.init(&plain_words, &round_trip_entries);
@@ -331,7 +331,7 @@ test "bind group layout rules: one member per entry, unique bindings, vertex wri
     };
     var n: usize = 0;
     for (cases) |case| {
-        if (case.validation_only and !@import("errors.zig").validation) continue;
+        if (case.validation_only and !@import("../errors.zig").validation) continue;
         n += 1;
         const l = bglOf(&rig, case.entries);
         try t.expectEqual(n, rig.errorCount());
@@ -339,7 +339,7 @@ test "bind group layout rules: one member per entry, unique bindings, vertex wri
         try t.expectEqual(object.State.invalid, object.cast(layout_mod.BindGroupLayout, l, "test").object.state());
         port.wgpuBindGroupLayoutRelease(l);
     }
-    if (@import("errors.zig").validation) {
+    if (@import("../errors.zig").validation) {
         const l = bglOf(&rig, &.{bglEntry(0, c.WGPUShaderStage_Vertex, c.WGPUBufferBindingType_Storage)});
         try t.expect(std.mem.indexOf(u8, rig.lastError(), "vertex stage") != null);
         port.wgpuBindGroupLayoutRelease(l);
@@ -407,7 +407,7 @@ test "a compute pipeline with an explicit layout is checked against what its ent
     try t.expectEqual(@as(i32, 1), fake.seen.live_pipelines);
     port.wgpuComputePipelineRelease(p);
 
-    if (@import("errors.zig").validation) {
+    if (@import("../errors.zig").validation) {
         const Case = struct { entry: c.WGPUBindGroupLayoutEntry, text: []const u8 };
         const cases = [_]Case{
             .{ .entry = bglEntry(0, compute, c.WGPUBufferBindingType_Uniform), .text = "does not match" },
@@ -486,7 +486,7 @@ test "a pipeline refuses an invalid module, a constant, a workgroup above the li
     port.wgpuShaderModuleRelease(mod);
 
     // a workgroup above the limits
-    if (@import("errors.zig").validation) {
+    if (@import("../errors.zig").validation) {
         for ([_][3]u32{ .{ 257, 1, 1 }, .{ 1, 257, 1 }, .{ 1, 1, 65 }, .{ 128, 128, 1 } }) |size| {
             const big = [_]abi.WgzEntryPoint{entry("main", compute, size, &.{})};
             src.init(&plain_words, &big);
@@ -517,14 +517,14 @@ test "a module's reflection carries its required features, which a pipeline chec
     src.reflection.requires_count = wanted.len;
     src.reflection.requires = &wanted;
     const m = module(&rig, &src);
-    const sm = object.cast(@import("shader.zig").ShaderModule, m, "test");
+    const sm = object.cast(@import("../shader.zig").ShaderModule, m, "test");
     try t.expectEqual(object.State.valid, sm.object.state());
     try t.expect(sm.requires.contains(.binding_arrays) and sm.requires.count() == 1);
     const bad = pipelineOf(&rig, m, null, "main");
     try t.expectEqualStrings("In wgpuDeviceCreateComputePipeline: the module requires the feature binding_arrays, which the device was not created with", rig.lastError());
     port.wgpuComputePipelineRelease(bad);
     const errors_before = rig.errorCount();
-    object.cast(@import("device.zig").Device, rig.dev, "test").features.insert(.binding_arrays);
+    object.cast(@import("../device.zig").Device, rig.dev, "test").features.insert(.binding_arrays);
     const good = pipelineOf(&rig, m, null, "main");
     try t.expectEqual(errors_before, rig.errorCount());
     port.wgpuComputePipelineRelease(good);
@@ -597,7 +597,7 @@ test "an auto layout over more bindings of a stage than the limit allows, or a g
     src.init(&plain_words, &entries);
     var mod = module(&rig, &src);
     var p = pipelineOf(&rig, mod, null, "main");
-    if (@import("errors.zig").validation) try t.expect(std.mem.indexOf(u8, rig.lastError(), "13 uniform buffers") != null);
+    if (@import("../errors.zig").validation) try t.expect(std.mem.indexOf(u8, rig.lastError(), "13 uniform buffers") != null);
     port.wgpuComputePipelineRelease(p);
     port.wgpuShaderModuleRelease(mod);
 
@@ -626,7 +626,7 @@ test "a bind group is a descriptor set written with its buffer ranges" {
     try t.expectEqual(@as(u32, 1), fake.seen.set_allocs);
     try t.expectEqual(@as(u32, 2), fake.seen.descriptor_writes);
     try t.expectEqual(@as(u32, 1), fake.seen.descriptor_pool_creates);
-    const group = object.cast(@import("bind_group.zig").BindGroup, g, "test");
+    const group = object.cast(@import("../bind_group.zig").BindGroup, g, "test");
     try t.expectEqual(@as(u64, 64), group.bound[0].res.buffer.size);
     try t.expectEqual(@as(u64, 256), group.bound[1].res.buffer.size);
     port.wgpuBindGroupRelease(g);
@@ -665,12 +665,12 @@ test "bind group rules: entries against the layout and each buffer binding again
         .{ .entries = &.{ bufEntry(0, s, 4, whole), bufEntry(1, u, 0, whole) }, .text = "not a multiple of", .validation_only = true },
     };
     for (cases) |case| {
-        if (case.validation_only and !@import("errors.zig").validation) continue;
+        if (case.validation_only and !@import("../errors.zig").validation) continue;
         const before = rig.errorCount();
         const g = groupOf(&rig, bgl, case.entries);
         try t.expectEqual(before + 1, rig.errorCount());
         try t.expect(std.mem.indexOf(u8, rig.lastError(), case.text) != null);
-        try t.expectEqual(object.State.invalid, object.cast(@import("bind_group.zig").BindGroup, g, "test").object.state());
+        try t.expectEqual(object.State.invalid, object.cast(@import("../bind_group.zig").BindGroup, g, "test").object.state());
         port.wgpuBindGroupRelease(g);
     }
     try t.expectEqual(@as(u32, 0), fake.seen.set_allocs);
@@ -711,7 +711,7 @@ test "bind group rules: entries against the layout and each buffer binding again
 }
 
 test "a minimum binding size in the layout is held to by the range" {
-    if (!@import("errors.zig").validation) return error.SkipZigTest;
+    if (!@import("../errors.zig").validation) return error.SkipZigTest;
     var rig: Rig = undefined;
     try rig.init(.{});
     var e = bglEntry(0, compute, c.WGPUBufferBindingType_Storage);
@@ -1061,7 +1061,7 @@ test "dispatch rules: a pipeline, every group the layout needs, matching layouts
     var rig: Rig = undefined;
     try rig.init(.{});
     const r = Round.init(&rig);
-    const validation = @import("errors.zig").validation;
+    const validation = @import("../errors.zig").validation;
 
     // no pipeline
     var enc = rig.encoder();
@@ -1443,7 +1443,7 @@ test "a device lost while a compute object is being made is reported once, and t
     fake.config.fail_at = fake.seen.counted_calls;
     const m = roundTripModule(&rig);
     try t.expect(rig.device.isLost());
-    try t.expectEqual(object.State.invalid, object.cast(@import("shader.zig").ShaderModule, m, "test").object.state());
+    try t.expectEqual(object.State.invalid, object.cast(@import("../shader.zig").ShaderModule, m, "test").object.state());
     port.wgpuShaderModuleRelease(m);
     rig.pump();
     try t.expectEqual(@as(usize, 1), rig.dev_result.lost_calls);

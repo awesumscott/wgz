@@ -10,7 +10,7 @@ const port = @import("../port.zig");
 const instance_mod = @import("../instance.zig");
 const adapter_mod = @import("../adapter.zig");
 const device_mod = @import("../device.zig");
-const dt = @import("../driver_tests.zig");
+const dt = @import("../vulkan/driver_tests.zig");
 const fake = @import("fake_d3d12.zig");
 const d3d_device = @import("device.zig");
 

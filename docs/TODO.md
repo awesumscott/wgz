@@ -693,7 +693,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M99D2W1W` Port split: empty check-style's not_yet_split list
+- [s] `01M99D2W1W` Port split: empty check-style's not_yet_split list
 
   <details><summary>After B8, 15 files remain on check-style's not_yet_split list. They…</summary>
 
@@ -860,6 +860,14 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
   <details><summary>N12 left the wgsl-front-end.md inventory without f16: types, h…</summary>
 
   N12 left the wgsl-front-end.md inventory without f16: types, h literals, constant evaluation, built-ins, address spaces, IO, and what stays unsupported (hex h literals; f16 in the immediate address space, which would need storagePushConstant16). Bring the inventory in line with the code.
+
+  </details>
+
+- [ ] `01M9BPBAZ` Coverage: the 4 fake lines the arc gate left, and raise the baseline
+
+  <details><summary>The arc gate at 2313460 measured 99.99%: 2 uncovered lines in…</summary>
+
+  The arc gate at 2313460 measured 99.99%: 2 uncovered lines in port/d3d12/fake_d3d12.zig and 2 in port/vulkan/fake_vk.zig. --check passes within its 0.1 tolerance, but the target is 100%. Find the lines (tools/coverage.sh prints the per-file list; the line numbers are in the kcov output under COV_OUT), then cover them, or delete or make reachable the ones that can't be reached. Never exclude a line. Then raise coverage-baseline.json with --update, since the baseline still counts 27575 lines from before D3D12 was measured.
 
   </details>
 

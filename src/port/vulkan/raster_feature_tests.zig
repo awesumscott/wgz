@@ -7,8 +7,8 @@ const abi = @import("shader_abi");
 const vk = @import("../vk.zig");
 const fake = @import("fake_vk.zig");
 const gpu = @import("../fake/gpu.zig");
-const bt = @import("../buffer_tests.zig");
-const rt = @import("../render_tests.zig");
+const bt = @import("buffer_tests.zig");
+const rt = @import("render_tests.zig");
 const port = @import("../port.zig");
 const errors = @import("../errors.zig");
 

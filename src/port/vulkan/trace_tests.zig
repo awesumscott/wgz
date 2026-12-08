@@ -8,15 +8,15 @@
 //! To record again (only when the change is meant to alter the commands): run the port's unit tests with `WGZ_RECORD_TRACE` set to
 //! a file, check its differences, and copy it over `testdata/fake_trace.txt`.
 const std = @import("std");
-const fake = @import("vulkan/fake_vk.zig");
-const gpu = @import("fake/gpu.zig");
+const fake = @import("fake_vk.zig");
+const gpu = @import("../fake/gpu.zig");
 const bt = @import("buffer_tests.zig");
 const tft = @import("texture_fault_tests.zig");
 const ct = @import("compute_tests.zig");
 const rt = @import("render_tests.zig");
 const st = @import("surface_tests.zig");
 
-const recording = @embedFile("testdata/fake_trace.txt");
+const recording = @embedFile("../testdata/fake_trace.txt");
 
 const Scenario = struct { name: []const u8, run: *const fn (std.mem.Allocator, fake.Config) anyerror!void };
 
@@ -65,10 +65,10 @@ fn lineAt(text: []const u8, n: usize) []const u8 {
 
 const c = @import("c");
 const fault = @import("fault");
-const port = @import("port.zig");
+const port = @import("../port.zig");
 const tt = @import("texture_tests.zig");
 const dt = @import("driver_tests.zig");
-const vc = @import("vk.zig").c;
+const vc = @import("../vk.zig").c;
 
 const attachment = c.WGPUTextureUsage_RenderAttachment;
 const clear = c.WGPULoadOp_Clear;

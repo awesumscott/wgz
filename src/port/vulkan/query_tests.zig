@@ -3,16 +3,16 @@
 //! the feature rules, and one test per validation rule.
 const std = @import("std");
 const c = @import("c");
-const vk = @import("vk.zig");
-const errors = @import("errors.zig");
-const adapter_mod = @import("adapter.zig");
-const vk_adapter = @import("vulkan/adapter.zig");
-const fake = @import("vulkan/fake_vk.zig");
-const gpu = @import("fake/gpu.zig");
+const vk = @import("../vk.zig");
+const errors = @import("../errors.zig");
+const adapter_mod = @import("../adapter.zig");
+const vk_adapter = @import("adapter.zig");
+const fake = @import("fake_vk.zig");
+const gpu = @import("../fake/gpu.zig");
 const dt = @import("driver_tests.zig");
 const bt = @import("buffer_tests.zig");
 const tt = @import("texture_tests.zig");
-const port = @import("port.zig");
+const port = @import("../port.zig");
 
 const t = std.testing;
 const vc = vk.c;
@@ -871,7 +871,7 @@ test "a host allocation that fails while a pass notes a timestamp inside it fail
     devices[0] = tsDevice(64);
     var rig: Rig = undefined;
     try rig.initWith(.{ .devices = &devices }, failing.allocator(), true, &inside_features);
-    const set = querySet(&rig, @import("query.zig").max_count);
+    const set = querySet(&rig, @import("../query.zig").max_count);
     var out_of_memory: usize = 0;
     var j: usize = 0;
     while (true) : (j += 1) {
