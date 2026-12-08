@@ -203,7 +203,7 @@ test "an enumeration that fails ends the request with Error, naming D3D12" {
     try fake.expectNothingLive();
 }
 
-test "a D3D12 enumeration that fails leaves Vulkan's adapters: a Vulkan or default request gets one, a D3D12 one says why not" {
+test "a D3D12 enumeration that fails leaves Vulkan's adapters: a Vulkan or default request gets one, a D3D12 one, or one no Vulkan adapter fits, says why not" {
     if (comptime !@import("../hal.zig").has_vulkan) return error.SkipZigTest;
     var source = @import("../vulkan/fake_vk.zig").startEveryFeature();
     fake.reset(.{ .adapters = &.{discrete}, .enum_result = d3d.E_FAIL });
@@ -218,6 +218,10 @@ test "a D3D12 enumeration that fails leaves Vulkan's adapters: a Vulkan or defau
     const dx = request(inst, d3d12_only);
     try eq(c.WGPURequestAdapterStatus_Error, dx.status);
     try t.expectEqualStrings("cannot enumerate the D3D12 adapters: Unknown", dx.message());
+    // A request of any backend that no Vulkan adapter fits (the fake GPU is no fallback) says D3D12 might have had one.
+    const fallback = request(inst, .{ .forceFallbackAdapter = 1 });
+    try eq(c.WGPURequestAdapterStatus_Error, fallback.status);
+    try t.expectEqualStrings("cannot enumerate the D3D12 adapters: Unknown", fallback.message());
     inst.releasePublic();
     try fake.expectNothingLive();
 }

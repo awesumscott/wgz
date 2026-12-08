@@ -486,7 +486,7 @@ fn expectViolations(before: u32, n: u32) !void {
     gpu.log.violations = before;
 }
 
-test "the fake catches a dispatch with no pipeline, no root signature, another's pipeline, a table not set, and a UAV write not waited for" {
+test "the fake catches a dispatch with no pipeline, no root signature, another's pipeline, a table not set, a UAV write not waited for, and dispatch records the CPU wrote" {
     var rig: Rig = undefined;
     try rig.init(.{});
     const out = rig.buffer(storage, 256);
@@ -544,6 +544,26 @@ test "the fake catches a dispatch with no pipeline, no root signature, another's
     d3d.invoke(cmd.list, "SetComputeRoot32BitConstants", .{ @as(dc.UINT, halLayoutOf(info).d3d12.system), @as(dc.UINT, 2), @as(?*const anyopaque, &words3), @as(dc.UINT, 1) });
     try expectViolations(v, 2);
     try execute(&rig, cmd);
+
+    // Dispatch records the CPU wrote, which the port never gives (it rewrites every indirect dispatch): their buffer, in COMMON at
+    // the list's start, is promoted to COPY_SOURCE by a copy and then to INDIRECT_ARGUMENT as well, which the fake allows, and
+    // the records are refused.
+    const records = rig.filled(c.WGPUBufferUsage_Indirect | c.WGPUBufferUsage_CopySrc, std.mem.sliceAsBytes(&[_]u32{ 1, 1, 1 }));
+    const copy = rig.buffer(c.WGPUBufferUsage_CopyDst, 16);
+    _ = port.wgpuDevicePoll(rig.dev, 1, null);
+    const records_hal = &object.cast(buffer_mod.Buffer, records, "test").hal.?.d3d12;
+    const executes = fake.seen.indirect_executes;
+    cmd = try dev.beginCommands();
+    dev.bindComputePipeline(cmd, halPipeline(inc));
+    dev.bindGroup(cmd, true, halLayoutOf(inc), 0, halGroup(g));
+    d3d.invoke(cmd.list, "CopyBufferRegion", .{ object.cast(buffer_mod.Buffer, copy, "test").hal.?.d3d12.resource, @as(u64, 0), records_hal.resource, @as(u64, 0), @as(u64, 12) });
+    dev.dispatchIndirect(cmd, records_hal, 0, false);
+    try execute(&rig, cmd);
+    try t.expectEqual(executes + 1, fake.seen.indirect_executes);
+    try t.expectEqual(@as(u32, 0), fake.seen.indirect_records);
+    try expectViolations(v, 1);
+    port.wgpuBufferRelease(copy);
+    port.wgpuBufferRelease(records);
 
     port.wgpuBindGroupRelease(g);
     port.wgpuComputePipelineRelease(inc);

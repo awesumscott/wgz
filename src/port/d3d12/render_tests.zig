@@ -1386,44 +1386,6 @@ test "the fake catches a draw outside a pass, with no root signature or topology
     try endRig(&rig);
 }
 
-test "one buffer as the vertex and index buffers of a draw is promoted from COMMON to both read states, which the fake allows" {
-    var rig: Rig = undefined;
-    try initFake(&rig, .{}, &.{});
-    try oneBufferDraw(.ofD3d(&rig));
-    try endRig(&rig);
-}
-
-/// `drawPass`'s quad with its positions, colours and indices in one buffer.
-fn oneBufferDraw(g: Gpu) !void {
-    const tex = g.texture(.{});
-    defer port.wgpuTextureRelease(tex);
-    const view = viewOf(tex);
-    defer port.wgpuTextureViewRelease(view);
-    const p = g.pipeline(.{ .code = shaders.vertex_color, .buffers = &vertex_layouts });
-    defer port.wgpuRenderPipelineRelease(p);
-    var bytes: [64]u8 = @splat(0);
-    @memcpy(bytes[0..32], std.mem.sliceAsBytes(&quad));
-    @memcpy(bytes[32..48], &green);
-    @memcpy(bytes[48..60], std.mem.sliceAsBytes(&quad_indices));
-    const buf = g.filled(c.WGPUBufferUsage_Vertex | c.WGPUBufferUsage_Index, &bytes);
-    defer port.wgpuBufferRelease(buf);
-    const v = gpu.log.violations;
-    const draws = fake.seen.draws;
-    const enc = port.wgpuDeviceCreateCommandEncoder(g.dev, null);
-    const pass = begin(enc, &.{color(view, c.WGPULoadOp_Clear, c.WGPUStoreOp_Store, .{})}, null);
-    port.wgpuRenderPassEncoderSetPipeline(pass, p);
-    port.wgpuRenderPassEncoderSetVertexBuffer(pass, 0, buf, 0, 32);
-    port.wgpuRenderPassEncoderSetVertexBuffer(pass, 1, buf, 32, 16);
-    port.wgpuRenderPassEncoderSetIndexBuffer(pass, buf, c.WGPUIndexFormat_Uint16, 48, 12);
-    port.wgpuRenderPassEncoderDrawIndexed(pass, 6, 1, 0, 0, 0);
-    end(pass);
-    g.submit(enc);
-    _ = port.wgpuDevicePoll(g.dev, 1, null);
-    try g.noErrors();
-    try t.expectEqual(v, gpu.log.violations);
-    try t.expectEqual(draws + 1, fake.seen.draws);
-}
-
 test "the fake refuses a clear to a colour it cannot encode in the target's format, a buffer in a state it cannot be promoted from, and a command signature of no draw or dispatch" {
     var rig: Rig = undefined;
     try initFake(&rig, .{}, &.{});

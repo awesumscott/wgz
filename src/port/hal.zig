@@ -309,8 +309,8 @@ pub const Surface = struct {
 
     /// Whether it is a composition surface (D3D12's, with no window).
     pub fn composition(self: *const Surface) bool {
-        if (comptime !has_d3d12) return false;
-        return (self.d3d12 orelse return false).composition();
+        // One line: a build without D3D12 answers false on the line the D3D12 builds cover, not on one of its own.
+        return has_d3d12 and (self.d3d12 orelse return false).composition();
     }
 
     /// Sets a composition surface's scale, which its swapchain takes by the next acquire; nothing for a window's surface.
