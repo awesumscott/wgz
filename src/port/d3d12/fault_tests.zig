@@ -7,7 +7,7 @@ const d3d = @import("../d3d12.zig");
 const object = @import("../object.zig");
 const port = @import("../port.zig");
 const instance_mod = @import("../instance.zig");
-const dt = @import("../driver_tests.zig");
+const dt = @import("../vulkan/driver_tests.zig");
 const fake = @import("fake_d3d12.zig");
 
 const t = std.testing;

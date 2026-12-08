@@ -669,7 +669,7 @@ test "a module of DXIL is a copy of its containers, and a pipeline that cannot b
 /// Every compute path once: a module, a pipeline with its derived layout, a group, a dispatch and its submission; every call may
 /// fail and nothing may leak or crash.
 fn sweepScenario(parent: std.mem.Allocator) !void {
-    const dt = @import("../driver_tests.zig");
+    const dt = @import("../vulkan/driver_tests.zig");
     const process = c.WGPUCallbackMode_AllowProcessEvents;
     fake.reset(.{ .adapters = &.{.{ .name = "Arc" }} });
     const inst = try instance_mod.Instance.create(parent, false, fake.source(), .{});
@@ -721,7 +721,7 @@ fn sweepScenario(parent: std.mem.Allocator) !void {
 }
 
 test "a host allocation failure at any point of the compute paths ends cleanly and leaks nothing" {
-    const core_bt = @import("../buffer_tests.zig");
+    const core_bt = @import("../vulkan/buffer_tests.zig");
     var k: usize = 0;
     while (true) : (k += 1) {
         var failing: core_bt.FailOnce = .{ .backing = t.allocator, .fail_at = k };

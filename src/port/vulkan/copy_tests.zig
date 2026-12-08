@@ -3,15 +3,15 @@
 //! command found its images in. One test per validation rule, then failure sweeps and the inherited fault and race tests.
 const std = @import("std");
 const c = @import("c");
-const vk = @import("vk.zig");
-const object = @import("object.zig");
-const errors = @import("errors.zig");
-const fake = @import("vulkan/fake_vk.zig");
-const gpu = @import("fake/gpu.zig");
+const vk = @import("../vk.zig");
+const object = @import("../object.zig");
+const errors = @import("../errors.zig");
+const fake = @import("fake_vk.zig");
+const gpu = @import("../fake/gpu.zig");
 const dt = @import("driver_tests.zig");
 const bt = @import("buffer_tests.zig");
 const tt = @import("texture_tests.zig");
-const port = @import("port.zig");
+const port = @import("../port.zig");
 
 const t = std.testing;
 const vc = vk.c;
