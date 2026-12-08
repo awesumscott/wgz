@@ -211,7 +211,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M976DZY` Native tier N6: indirect draws and dispatch, indirect_first_instance
+- [s] `01M976DZY` Native tier N6: indirect draws and dispatch, indirect_first_instance
 
   <details><summary>drawIndirect, drawIndexedIndirect, dispatchWorkgroupsIndirect in…</summary>
 
@@ -225,7 +225,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M976DZYY` Native tier N7: multi_draw_indirect and multi_draw_indirect_count
+- [s] `01M976DZYY` Native tier N7: multi_draw_indirect and multi_draw_indirect_count
 
   <details><summary>Accepts: bounds of offset + count * stride and of the count buffer;…</summary>
 
@@ -710,6 +710,14 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
   <details><summary>float32_filterable, float32_blendable and bgra8_unorm_storage are…</summary>
 
   float32_filterable, float32_blendable and bgra8_unorm_storage are reported on Vulkan and D3D12, but no GPU test uses them on any backend; only the presence table and fake-level validation cover them. Add a GPU test for each: sample an r32float with a linear filter, blend into an rgba32float target, write a bgra8unorm storage texture (through SPIR-V and DXIL). Run them on the Vulkan, D3D12 and WARP legs and lavapipe.
+
+  </details>
+
+- [ ] `01M99VSZJ` port-unit -Dport-validation=false: an N5 immediates test fails
+
+  <details><summary>Found by the N6/N7 lane: with -Dport-validation=false, port-unit has…</summary>
+
+  Found by the N6/N7 lane: with -Dport-validation=false, port-unit has one failing test, an immediates test from N5. It fails at N5's merge too, so it isn't from N6/N7. The gate's novalid leg will fail on it. Find whether the test relies on validation (then gate it on gpu.validates) or the no-validation path has a real bug (then fix it).
 
   </details>
 

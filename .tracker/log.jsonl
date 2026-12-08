@@ -774,3 +774,8 @@
 {"op":"setPriority","id":"01M99SRNRRV1RW3GJWYPR87VTN","priority":50,"ts":1796699084568}
 {"op":"in","task":"01M99SRNRRV1RW3GJWYPR87VTN","arc":"01M647Q7YHWC60BABSDRMREFV6","seq":0,"ts":1796699084568}
 {"op":"dep","from":"01M99SRNRRV1RW3GJWYPR87VTN","to":"01M976KPBRYGAQQZ8TT2JH2B0N","ts":1796699084568}
+{"op":"setState","id":"01M976DZY9XBJSYV0XYWMXE3E7","state":"submitted","ts":1796701224480}
+{"op":"setState","id":"01M976DZYYS1GNYWP90474HFWC","state":"submitted","ts":1796701224501}
+{"op":"add","id":"01M99VSZJ7EW2048TZ0G6DDCEW","title":"port-unit -Dport-validation=false: an N5 immediates test fails","body":"Found by the N6/N7 lane: with -Dport-validation=false, port-unit has one failing test, an immediates test from N5. It fails at N5's merge too, so it isn't from N6/N7. The gate's novalid leg will fail on it. Find whether the test relies on validation (then gate it on gpu.validates) or the no-validation path has a real bug (then fix it).","tags":[],"short":"01M99VSZJ","ts":1796701224519}
+{"op":"setPriority","id":"01M99VSZJ7EW2048TZ0G6DDCEW","priority":25,"ts":1796701224519}
+{"op":"in","task":"01M99VSZJ7EW2048TZ0G6DDCEW","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":0,"ts":1796701224519}
