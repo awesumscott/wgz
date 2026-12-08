@@ -717,7 +717,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M99VSZJ` port-unit -Dport-validation=false: an N5 immediates test fails
+- [s] `01M99VSZJ` port-unit -Dport-validation=false: an N5 immediates test fails
 
   <details><summary>Found by the N6/N7 lane: with -Dport-validation=false, port-unit has…</summary>
 
@@ -856,6 +856,14 @@ Work prism (the Zig UI toolkit, ~/dev/zig/prism) needs from wgz. Ruled in prism 
   <details><summary>Design: docs/design/macos-window.md, slice M7 and Testing. Each item…</summary>
 
   Design: docs/design/macos-window.md, slice M7 and Testing. Each item recorded seen or not seen with the Mac model, the macOS version and the Vulkan driver.
+
+  </details>
+
+- [ ] `01M9A1HX3` Input: KeyEvent.cancelled for a withdrawn key (Android FLAG_CANCELED)
+
+  <details><summary>From the Android review (nit 7): when the user presses Android's…</summary>
+
+  From the Android review (nit 7): when the user presses Android's nav-bar Back and slides off, Android ends the key with FLAG_CANCELED, but wgz delivers a normal browser_back down and up, so the app acts on a press the user withdrew. The release must still be delivered, so key state stays right. Add a cancelled flag to the shared KeyEvent (false on every platform that has no such notion), set it from AKeyEvent FLAG_CANCELED, and document that apps ignore a cancelled release as an action. Test with a synthesized cancelled key up.
 
   </details>
 
