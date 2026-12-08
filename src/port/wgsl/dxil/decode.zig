@@ -73,7 +73,11 @@ const Decoder = struct {
             .record => |r| switch (r.code) {
                 ids.module_version => if (r.ops.len != 1 or r.ops[0] != 1) return error.Unsupported,
                 ids.module_triple => if (!std.mem.eql(u8, try d.text(r.ops), llvm.triple)) return error.Unsupported,
-                ids.module_datalayout => if (!std.mem.eql(u8, try d.text(r.ops), llvm.datalayout)) return error.Unsupported,
+                ids.module_datalayout => {
+                    const layout = try d.text(r.ops);
+                    d.m.native_16bit = std.mem.eql(u8, layout, llvm.datalayout_16bit);
+                    if (!d.m.native_16bit and !std.mem.eql(u8, layout, llvm.datalayout)) return error.Unsupported;
+                },
                 ids.module_globalvar => {
                     if (r.ops.len != 6) return error.Unsupported;
                     const t = try d.typeId(r.ops[0]);
@@ -154,6 +158,7 @@ const Decoder = struct {
                 ids.type_void => .void,
                 ids.type_metadata => .metadata,
                 ids.type_float => .float,
+                ids.type_half => .half,
                 ids.type_integer => .{ .int = std.math.cast(u8, r.ops[0]) orelse return error.Unsupported },
                 ids.type_pointer => .{ .pointer = .{ .pointee = try d.typeId(r.ops[0]), .space = @intCast(r.ops[1]) } },
                 ids.type_array => .{ .array = .{ .len = @intCast(r.ops[0]), .elem = try d.typeId(r.ops[1]) } },
@@ -424,7 +429,7 @@ const FnDecoder = struct {
                 const elem = try f.d.typeId(try f.raw());
                 _ = try f.raw();
                 const count = try f.d.global(try f.raw());
-                if (try f.raw() != llvm.alignCode(4) | ids.alloca_explicit_type) return error.Unsupported;
+                if (try f.raw() != llvm.alignCode(llvm.alignOf(m, elem)) | ids.alloca_explicit_type) return error.Unsupported;
                 break :blk .{ .op = .{ .alloca = .{ .elem = elem, .count = count } }, .type = try f.d.pointerTo(elem, 0) };
             },
             ids.inst_load => blk: {

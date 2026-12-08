@@ -318,7 +318,7 @@ fn compileAll(
             } else |e| switch (e) {
                 error.OutOfMemory => return e,
                 // With SPIR-V the shader still works on Vulkan, and D3D12 refuses it at run time.
-                error.WorkgroupTooLarge, error.LocationTooLarge, error.Unsupported, error.F16Unsupported => if (format.hasSpirv()) {
+                error.WorkgroupTooLarge, error.LocationTooLarge, error.Unsupported => if (format.hasSpirv()) {
                     dxil = null;
                 } else {
                     ok = false;

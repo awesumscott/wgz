@@ -39,6 +39,8 @@ pub const Adapter = struct {
     shader_model: dc.D3D_SHADER_MODEL = dc.D3D_SHADER_MODEL_6_6,
     binding_tier: dc.D3D12_RESOURCE_BINDING_TIER = dc.D3D12_RESOURCE_BINDING_TIER_3,
     heap_tier: dc.D3D12_RESOURCE_HEAP_TIER = dc.D3D12_RESOURCE_HEAP_TIER_2,
+    /// `D3D12_OPTIONS4.Native16BitShaderOpsSupported`.
+    native_16bit: bool = true,
     uma: bool = false,
     /// The direct queue's timestamp ticks per second; 0 makes `GetTimestampFrequency` fail.
     timestamp_frequency: u64 = 12_000_000,
@@ -588,6 +590,11 @@ fn checkFeatureSupport(this: [*c]dc.ID3D12Device, feature: dc.D3D12_FEATURE, dat
             const o: *dc.D3D12_FEATURE_DATA_D3D12_OPTIONS = @ptrCast(@alignCast(data.?));
             if (gpu.bad(size != @sizeOf(@TypeOf(o.*)), @src())) return d3d.E_INVALIDARG;
             o.* = .{ .ResourceBindingTier = cfg.binding_tier, .ResourceHeapTier = cfg.heap_tier };
+        },
+        dc.D3D12_FEATURE_D3D12_OPTIONS4 => {
+            const o: *dc.D3D12_FEATURE_DATA_D3D12_OPTIONS4 = @ptrCast(@alignCast(data.?));
+            if (gpu.bad(size != @sizeOf(@TypeOf(o.*)), @src())) return d3d.E_INVALIDARG;
+            o.* = .{ .Native16BitShaderOpsSupported = @intFromBool(cfg.native_16bit) };
         },
         dc.D3D12_FEATURE_FORMAT_SUPPORT => {
             const fs: *dc.D3D12_FEATURE_DATA_FORMAT_SUPPORT = @ptrCast(@alignCast(data.?));
