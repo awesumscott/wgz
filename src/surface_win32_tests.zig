@@ -1030,6 +1030,15 @@ fn fakePointerInfo(id: u32, pi: *win32.POINTER_INFO) callconv(.winapi) i32 {
 
 extern "user32" fn GetCapture() callconv(.winapi) ?win32.HWND;
 
+/// A hidden rig whose pointer messages come from `fakePointerInfo`. `SendMessage` of a `WM_POINTER*` is refused (error 87) by a
+/// process that is not per-monitor DPI aware, which another test (the capture one, skipped where DWM composes slowly) otherwise sets.
+fn initFakePointer() !Rig {
+    win32.setProcessPerMonitorDpiAware();
+    var rig = try Rig.initOpts(false);
+    rig.child.pointer_source = fakePointerInfo;
+    return rig;
+}
+
 /// Sends `msg` for pointer 7 of `kind` (a POINTER_INPUT_TYPE) with `flags`, as `GetPointerInfo` would describe it.
 fn sendPointer(rig: *Rig, msg: u32, kind: u32, flags: u32, change: u32) void {
     fake_pointer = std.mem.zeroes(win32.POINTER_INFO);
@@ -1050,9 +1059,8 @@ fn popPointer(rig: *Rig) !input.PointerEvent {
 // Synthesized, not injected: measured 2026-12-08, `InjectSyntheticPointerInput` delivers an up injected with POINTER_FLAG_CANCELED
 // (with or without in-range and in-contact, and an update with it too) without the flag, so only the system's own cancel has it.
 test "pointer: an up with POINTER_FLAG_CANCELED is cancel, out of contact, and the system's leave follows it" {
-    var rig = try Rig.initOpts(false);
+    var rig = try initFakePointer();
     defer rig.deinit();
-    rig.child.pointer_source = fakePointerInfo;
     const pf = input.pf;
     const touch = 2;
     sendPointer(&rig, input.wm.pointerenter, touch, 0x2, 0);
@@ -1078,9 +1086,8 @@ test "pointer: an up with POINTER_FLAG_CANCELED is cancel, out of contact, and t
 }
 
 test "pointer: a cancelled mouse up releases the capture its down took" {
-    var rig = try Rig.initOpts(false);
+    var rig = try initFakePointer();
     defer rig.deinit();
-    rig.child.pointer_source = fakePointerInfo;
     const mouse = 4;
     sendPointer(&rig, input.wm.pointerdown, mouse, 0x2 | input.pf.incontact | input.pf.first, 1);
     try std.testing.expectEqual(@as(?win32.HWND, rig.child.hwnd), GetCapture());
