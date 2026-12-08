@@ -8,6 +8,7 @@ const std = @import("std");
 const c = @import("c");
 const hal = @import("hal.zig");
 const object = @import("object.zig");
+const carray = @import("carray.zig");
 const events = @import("events.zig");
 const errors = @import("errors.zig");
 const state = @import("state.zig");
@@ -270,7 +271,7 @@ pub const BindGroup = struct {
         if (l.stateProblem()) |m| return self.fail("{s}", .{m});
         const gpa = dev.gpa();
         const entries = l.entries;
-        const given = desc.entries[0..desc.entryCount];
+        const given = carray.slice(desc.entries, desc.entryCount);
         if (given.len != entries.len) return self.fail("the layout has {d} bindings and {d} entries were given", .{ entries.len, given.len });
 
         // Every layout entry is given once, in whatever order. The references of the bindings made so far are taken at the end, so a

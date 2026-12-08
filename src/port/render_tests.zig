@@ -303,6 +303,30 @@ test "a vertex-only pipeline is refused and a strip index format needs a strip" 
     try rig.deinit();
 }
 
+test "a pipeline's vertex buffers, a buffer's attributes and the color targets may be null with a count of 0" {
+    var rig: Rig = undefined;
+    try rig.init(.{});
+    const entries = [_]abi.WgzEntryPoint{ stage("vs", vertex_stage, &.{}, &.{}, &varying), stage("fs", fragment_stage, &.{}, &varying, &.{}) };
+    const mod = moduleOf(&rig, &entries);
+    var d: Desc = undefined;
+    d.init(mod, null);
+    const ds_state: c.WGPUDepthStencilState = .{ .format = c.WGPUTextureFormat_Depth32Float, .depthWriteEnabled = c.WGPUOptionalBool_True, .depthCompare = c.WGPUCompareFunction_Less };
+    d.desc.depthStencil = &ds_state;
+    d.fragment.targetCount = 0;
+    d.fragment.targets = null;
+    d.desc.vertex.bufferCount = 0;
+    d.desc.vertex.buffers = null;
+    port.wgpuRenderPipelineRelease(pipelineOf(&rig, &d));
+    d.desc.vertex.bufferCount = 1;
+    d.desc.vertex.buffers = &d.buffers;
+    d.buffers[0].attributeCount = 0;
+    d.buffers[0].attributes = null;
+    port.wgpuRenderPipelineRelease(pipelineOf(&rig, &d));
+    try t.expectEqual(@as(usize, 0), rig.errorCount());
+    port.wgpuShaderModuleRelease(mod);
+    try rig.deinit();
+}
+
 test "the module of each stage must have the features it requires on the device" {
     var rig: Rig = undefined;
     try rig.init(.{});

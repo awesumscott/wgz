@@ -8,6 +8,7 @@ const c = @import("c");
 const abi = @import("shader_abi");
 const hal = @import("hal.zig");
 const object = @import("object.zig");
+const carray = @import("carray.zig");
 const events = @import("events.zig");
 const errors = @import("errors.zig");
 const format = @import("format.zig");
@@ -132,15 +133,14 @@ pub fn vertexLayoutProblem(buffers: []const c.WGPUVertexBufferLayout, limits: *c
         for (buffers[0..i]) |earlier| for (attributesOf(earlier)) |e| {
             if (e.shaderLocation == a.shaderLocation) return .print("the shader location {d} is used by two attributes", .{a.shaderLocation});
         };
-        for (b.attributes[0..ai]) |e| if (e.shaderLocation == a.shaderLocation) return .print("the shader location {d} is used by two attributes", .{a.shaderLocation});
+        for (attributesOf(b)[0..ai]) |e| if (e.shaderLocation == a.shaderLocation) return .print("the shader location {d} is used by two attributes", .{a.shaderLocation});
     };
     return null;
 }
 
 /// The attributes of a vertex buffer layout (none for a hole).
-/// The attributes of a vertex buffer layout.
 pub fn attributesOf(b: c.WGPUVertexBufferLayout) []const c.WGPUVertexAttribute {
-    return if (b.attributeCount == 0) &.{} else b.attributes[0..b.attributeCount];
+    return carray.slice(b.attributes, b.attributeCount);
 }
 
 /// The layout of slot data a draw checks, for the (valid) `buffers`, written into `out` (at least `buffers.len` long).
@@ -538,7 +538,7 @@ pub const RenderPipeline = struct {
             if (dev.adapter.hal.shaderLacks(m.needs)) |feature| return self.fail("the fragment module needs the device feature {s}, which this device lacks", .{feature});
             if (m.missingFeature(dev.features)) |lack| return self.fail("the fragment module requires the feature {t}, which the device was not created with", .{lack});
             fs_module = m;
-            if (f.targetCount != 0) targets = f.targets[0..f.targetCount];
+            targets = carray.slice(f.targets, f.targetCount);
         }
 
         // State the port does not do.
@@ -566,7 +566,7 @@ pub const RenderPipeline = struct {
         };
 
         // Vertex state, color targets and the interface between the stages.
-        const buffers: []const c.WGPUVertexBufferLayout = if (desc.vertex.bufferCount != 0) desc.vertex.buffers[0..desc.vertex.bufferCount] else &.{};
+        const buffers = carray.slice(desc.vertex.buffers, desc.vertex.bufferCount);
         if (vertexLayoutProblem(buffers, &dev.limits)) |m| return self.fail("{s}", .{m.text()});
         if (desc.fragment == null and desc.depthStencil == null) return self.fail("a pipeline needs a fragment stage or a depth-stencil state", .{});
         if (targetsProblem(targets, &dev.limits, dev.features, &dev.adapter.formats)) |m| return self.fail("{s}", .{m.text()});

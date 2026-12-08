@@ -506,6 +506,20 @@ test "a stencil8 attachment names the stencil aspect only, a depth-only one the 
     try rig.deinit();
 }
 
+test "a depth-only pass may give its color attachments as null with a count of 0" {
+    var rig: Rig = undefined;
+    try rig.init(.{});
+    const d = tt.simple(&rig, 4, 4, depth32, attachment);
+    const dv = tt.viewOf(d);
+    const ds = depthOf(dv, 1);
+    try t.expect(tt.submit(&rig, emptyPass(&rig, .{ .colorAttachmentCount = 0, .colorAttachments = null, .depthStencilAttachment = &ds })));
+    try t.expectEqual(@as(usize, 0), rig.errorCount());
+    try t.expect(gpu.log.pass_log[0].depth);
+    port.wgpuTextureViewRelease(dv);
+    port.wgpuTextureRelease(d);
+    try rig.deinit();
+}
+
 /// The store op of a read-only aspect: `NONE`, or on the Vulkan 1.1 path, whose render passes have no `NONE`, `STORE` (which a
 /// read-only layout makes a no-op, and in a writable one stores what was loaded).
 fn readOnlyStore(rig: *const Rig) vc.VkAttachmentStoreOp {

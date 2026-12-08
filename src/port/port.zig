@@ -139,6 +139,7 @@ test {
     _ = @import("buffer.zig");
     _ = @import("texture.zig");
     _ = @import("encoder.zig");
+    _ = @import("carray.zig");
     _ = @import("queue.zig");
     _ = @import("driver_tests.zig");
     _ = @import("panic_tests.zig");

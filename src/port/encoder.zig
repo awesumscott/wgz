@@ -7,6 +7,7 @@
 const std = @import("std");
 const c = @import("c");
 const object = @import("object.zig");
+const carray = @import("carray.zig");
 const events = @import("events.zig");
 const errors = @import("errors.zig");
 const format = @import("format.zig");
@@ -333,7 +334,8 @@ pub fn renderPassProblem(dev: *const Device, desc: *const c.WGPURenderPassDescri
     var height: u32 = 0;
     var samples: u32 = 0;
     var bytes: u32 = 0;
-    for (desc.colorAttachments[0..desc.colorAttachmentCount], 0..) |att, i| {
+    const colors = carray.slice(desc.colorAttachments, desc.colorAttachmentCount);
+    for (colors, 0..) |att, i| {
         const view: *const TextureView = object.cast(TextureView, att.view, "wgpuCommandEncoderBeginRenderPass");
         if (view.object.state() == .invalid) return .print("color attachment {d} is an invalid texture view", .{i});
         if (view.texture.device != dev) return .print("color attachment {d} belongs to another device than the encoder", .{i});
@@ -354,12 +356,12 @@ pub fn renderPassProblem(dev: *const Device, desc: *const c.WGPURenderPassDescri
         } else if (view.texture.info.sample_count != samples) {
             return .print("color attachment {d} has {d} samples, the first has {d}", .{ i, view.texture.info.sample_count, samples });
         }
-        if (att.resolveTarget) |target| if (resolveProblem(dev, view, object.cast(TextureView, target, "wgpuCommandEncoderBeginRenderPass"), desc.colorAttachments[0..i])) |m| return .print("color attachment {d}: {s}", .{ i, m.text() });
+        if (att.resolveTarget) |target| if (resolveProblem(dev, view, object.cast(TextureView, target, "wgpuCommandEncoderBeginRenderPass"), colors[0..i])) |m| return .print("color attachment {d}: {s}", .{ i, m.text() });
         if (!errors.validation) continue;
         if (view.info.usage & c.WGPUTextureUsage_RenderAttachment == 0) return .print("color attachment {d} lacks the RENDER_ATTACHMENT usage", .{i});
         if (!spec.render or spec.isDepthStencil()) return .print("color attachment {d} has the format {s}, which is not a color render target", .{ i, spec.name });
         bytes += spec.texel;
-        for (desc.colorAttachments[0..i]) |earlier| {
+        for (colors[0..i]) |earlier| {
             const other: *const TextureView = object.cast(TextureView, earlier.view, "wgpuCommandEncoderBeginRenderPass");
             if (other.texture == view.texture and other.info.base_mip == view.info.base_mip and other.info.base_layer == view.info.base_layer) return .print("color attachment {d} is the same texture subresource as an earlier attachment", .{i});
         }
@@ -587,14 +589,15 @@ pub const CommandEncoder = struct {
             return pass;
         };
         var resolves: usize = 0;
-        for (desc.colorAttachments[0..n]) |att| resolves += @intFromBool(att.resolveTarget != null);
+        const given = carray.slice(desc.colorAttachments, n);
+        for (given) |att| resolves += @intFromBool(att.resolveTarget != null);
         if (!self.reserve(n + resolves + @intFromBool(desc.depthStencilAttachment != null) + 1)) return pass;
         self.pass_queries.clearRetainingCapacity();
         const timestamps = self.noteTimestamps(desc.timestampWrites, "wgpuCommandEncoderBeginRenderPass") orelse if (desc.timestampWrites != null) return pass else null;
         var width: u32 = 0;
         var height: u32 = 0;
         var samples: u32 = 1;
-        for (desc.colorAttachments[0..n], colors, 0..) |att, *out, i| {
+        for (given, colors, 0..) |att, *out, i| {
             const view = object.cast(TextureView, att.view, "wgpuCommandEncoderBeginRenderPass");
             out.* = .{
                 .view = view,

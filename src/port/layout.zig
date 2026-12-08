@@ -7,6 +7,7 @@ const c = @import("c");
 const abi = @import("shader_abi");
 const hal = @import("hal.zig");
 const object = @import("object.zig");
+const carray = @import("carray.zig");
 const events = @import("events.zig");
 const errors = @import("errors.zig");
 const format = @import("format.zig");
@@ -392,7 +393,7 @@ pub const BindGroupLayout = struct {
         const gpa = dev.gpa();
         const list = try gpa.alloc(Entry, desc.entryCount);
         errdefer gpa.free(list);
-        for (desc.entries[0..desc.entryCount], list) |*e, *out| switch (entryFrom(e)) {
+        for (carray.slice(desc.entries, desc.entryCount), list) |*e, *out| switch (entryFrom(e)) {
             .ok => |entry| out.* = entry,
             .bad => |m| {
                 dev.fail(.validation, "wgpuDeviceCreateBindGroupLayout", "{s}", .{m.text()});
@@ -512,8 +513,7 @@ pub const PipelineLayout = struct {
             dev.fail(.validation, "wgpuDeviceCreatePipelineLayout", "{d} bind group layouts are above maxBindGroups {d}", .{ desc.bindGroupLayoutCount, dev.limits.maxBindGroups });
             return error.Invalid;
         }
-        // webgpu.h lets an empty list be a null pointer.
-        const handles: []const c.WGPUBindGroupLayout = if (desc.bindGroupLayoutCount == 0) &.{} else desc.bindGroupLayouts[0..desc.bindGroupLayoutCount];
+        const handles = carray.slice(desc.bindGroupLayouts, desc.bindGroupLayoutCount);
         for (handles, list, 0..) |handle, *out, i| {
             const l = object.cast(BindGroupLayout, handle, "wgpuDeviceCreatePipelineLayout");
             if (l.device != dev) {

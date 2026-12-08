@@ -803,6 +803,19 @@ test "a layout with many descriptors is one set written once per binding, and th
     try rig.deinit();
 }
 
+test "a null array with a count of 0 is empty: a bind group layout, a bind group and a pipeline layout" {
+    var rig: Rig = undefined;
+    try rig.init(.{});
+    const bgl = port.wgpuDeviceCreateBindGroupLayout(rig.dev, &.{ .entryCount = 0, .entries = null });
+    const g = port.wgpuDeviceCreateBindGroup(rig.dev, &.{ .layout = bgl, .entryCount = 0, .entries = null });
+    const pl = port.wgpuDeviceCreatePipelineLayout(rig.dev, &.{ .bindGroupLayoutCount = 0, .bindGroupLayouts = null });
+    try t.expectEqual(@as(usize, 0), rig.errorCount());
+    port.wgpuPipelineLayoutRelease(pl);
+    port.wgpuBindGroupRelease(g);
+    port.wgpuBindGroupLayoutRelease(bgl);
+    try rig.deinit();
+}
+
 // ---------------------------------------------------------------- compute passes
 
 test "a dispatch runs the shader over the bound buffer: bindings reach the fake GPU as the pass set them" {
