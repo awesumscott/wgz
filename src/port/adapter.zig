@@ -201,9 +201,11 @@ pub fn featureFromName(n: c.WGPUFeatureName) ?Feature {
 }
 
 /// Adds to `set` the features its features imply (WebGPU's "Feature Dependencies": a device created with one has the other):
-/// `texture_formats_tier2` implies `texture_formats_tier1`, which implies `rg11b10_ufloat_renderable`. A backend reports none
-/// without what it implies, so the adapter has them all.
+/// `texture_formats_tier2` implies `texture_formats_tier1`, which implies `rg11b10_ufloat_renderable`; wgz's
+/// `multi_draw_indirect_count` implies `multi_draw_indirect` (a multi-draw whose count is read). A backend reports none without
+/// what it implies, so the adapter has them all.
 pub fn withImplied(set: *FeatureSet) void {
+    if (set.contains(.multi_draw_indirect_count)) set.insert(.multi_draw_indirect);
     if (set.contains(.texture_formats_tier2)) set.insert(.texture_formats_tier1);
     if (set.contains(.texture_formats_tier1)) set.insert(.rg11b10_ufloat_renderable);
 }
@@ -212,6 +214,18 @@ pub fn withImplied(set: *FeatureSet) void {
 
 /// The limits struct of `webgpu.h`.
 pub const Limits = c.WGPULimits;
+
+/// The limits of wgz's native features that a feature bit does not fix (docs/design/native-features.md, "Query and degrade"),
+/// each 0 on a device without its feature.
+pub const NativeLimits = struct {
+    /// The most draws one multi-draw makes (`multi_draw_indirect`): at least 65535 with the feature, the floor Vulkan guarantees
+    /// with `multiDrawIndirect`, and at most `max_multi_draw_count`.
+    max_multi_draw_count: u32 = 0,
+};
+
+/// The port's own bound on `NativeLimits.max_multi_draw_count`: what one multi-draw's pre-pass job writes into the scratch stays
+/// at most 48 MiB, inside every device's storage binding (`indirect.zig`).
+pub const max_multi_draw_count: u32 = 1 << 20;
 
 const undefined_u32: u32 = std.math.maxInt(u32);
 const undefined_u64: u64 = std.math.maxInt(u64);

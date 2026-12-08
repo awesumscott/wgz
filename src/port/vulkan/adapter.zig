@@ -39,6 +39,12 @@ pub const Features = struct {
     shader_storage_image_write_without_format: bool = false,
     /// Needed by a module with `sample_index` or `sample` interpolation.
     sample_rate_shading: bool = false,
+    /// `indirect_first_instance`: an indirect draw may start at another instance than 0.
+    draw_indirect_first_instance: bool = false,
+    /// `multi_draw_indirect`: an indirect draw of more than one record.
+    multi_draw_indirect: bool = false,
+    /// `VkPhysicalDeviceVulkan12Features.drawIndirectCount`, for `multi_draw_indirect_count`; below Vulkan 1.2 it stays false.
+    draw_indirect_count: bool = false,
 };
 
 /// Everything the port reads from a physical device. Real devices fill it with `describe`; tests build it by hand.
@@ -65,6 +71,9 @@ pub const Description = struct {
         .shader_storage_image_extended_formats = true,
         .shader_storage_image_write_without_format = true,
         .sample_rate_shading = true,
+        .draw_indirect_first_instance = true,
+        .multi_draw_indirect = true,
+        .draw_indirect_count = true,
     },
     limits: vc.VkPhysicalDeviceLimits = typicalLimits(),
     /// The memory types and heaps.
@@ -143,6 +152,9 @@ pub fn describe(gpa: Allocator, fns: *const vk.InstanceFns, physical: vc.VkPhysi
         .shader_storage_image_extended_formats = feats.features.shaderStorageImageExtendedFormats != 0,
         .shader_storage_image_write_without_format = feats.features.shaderStorageImageWriteWithoutFormat != 0,
         .sample_rate_shading = feats.features.sampleRateShading != 0,
+        .draw_indirect_first_instance = feats.features.drawIndirectFirstInstance != 0,
+        .multi_draw_indirect = feats.features.multiDrawIndirect != 0,
+        .draw_indirect_count = v12f.drawIndirectCount != 0,
     };
 
     var family_count: u32 = 0;
@@ -263,8 +275,10 @@ pub fn deviceType(t: vc.VkPhysicalDeviceType) adapter_mod.DeviceType {
 /// `depth32float_stencil8` (c3), and from c4 `float32_filterable`, `float32_blendable` and `bgra8_unorm_storage` (each from the Vulkan
 /// format capabilities of the formats it names, `formatsFor`); from N4 `rg11b10ufloat_renderable`, `texture_formats_tier1` and
 /// `texture_formats_tier2` (the format table's tiers, `format.tier1Supported`); from N5 `immediates`, where push constants hold 64
-/// bytes (`maxPushConstantsSize`, which Vulkan guarantees at 128). The features the front end lacks are not reported; wgz's own
-/// features join as their slices land (native-features.md, "Slices").
+/// bytes (`maxPushConstantsSize`, which Vulkan guarantees at 128); from N6 `indirect_first_instance` (`drawIndirectFirstInstance`);
+/// from N7 `multi_draw_indirect` (`multiDrawIndirect`) and with it `multi_draw_indirect_count` (Vulkan 1.2's `drawIndirectCount`).
+/// The features the front end lacks are not reported; wgz's own features join as their slices land (native-features.md,
+/// "Slices").
 pub fn featuresFor(d: *const Description) FeatureSet {
     var set: FeatureSet = .empty;
     if (d.limits.timestampComputeAndGraphics != 0 and d.timestamp_valid_bits != 0 and d.limits.timestampPeriod > 0) {
@@ -282,7 +296,18 @@ pub fn featuresFor(d: *const Description) FeatureSet {
         if (format.tier2Supported(&formats)) set.insert(.texture_formats_tier2);
     }
     if (d.limits.maxPushConstantsSize >= layout.max_immediate_size) set.insert(.immediates);
+    if (d.features.draw_indirect_first_instance) set.insert(.indirect_first_instance);
+    if (d.features.multi_draw_indirect) {
+        set.insert(.multi_draw_indirect);
+        if (d.features.draw_indirect_count) set.insert(.multi_draw_indirect_count);
+    }
     return set;
+}
+
+/// The most draws one multi-draw makes on `d`: `maxDrawIndirectCount` (at least 65535 where `multiDrawIndirect` is), at most the
+/// port's bound (`adapter.max_multi_draw_count`).
+pub fn multiDrawCountOf(d: *const Description) u32 {
+    return @min(d.limits.maxDrawIndirectCount, adapter_mod.max_multi_draw_count);
 }
 
 /// What `d` offers of each format (`vulkan/format.zig`, from its format features and sample counts).
@@ -369,7 +394,10 @@ pub const Adapter = struct {
 
     /// The features it reports (`featuresFor`).
     pub fn features(self: *const Adapter) FeatureSet {
-        return featuresFor(&self.desc);
+        var set = featuresFor(&self.desc);
+        // A device on the 1.1 path enables no Vulkan 1.2 feature: one forced there (wgz's own tests) has no `drawIndirectCount`.
+        if (@import("device.zig").takesFallback(self)) set.remove(.multi_draw_indirect_count);
+        return set;
     }
 
     /// The limits it offers (`limitsFor`).
@@ -385,6 +413,11 @@ pub const Adapter = struct {
     /// Nanoseconds per timestamp tick.
     pub fn timestampPeriod(self: *const Adapter) f32 {
         return self.desc.limits.timestampPeriod;
+    }
+
+    /// The most draws one multi-draw may make (`multiDrawCountOf` its description).
+    pub fn maxMultiDrawCount(self: *const Adapter) u32 {
+        return multiDrawCountOf(&self.desc);
     }
 
     /// The first feature a module that needs `needs` lacks on this device (`lacks`), or null.
@@ -654,6 +687,7 @@ pub fn typicalLimits() vc.VkPhysicalDeviceLimits {
         .maxComputeWorkGroupSize = .{ 1024, 1024, 1024 },
         .maxComputeWorkGroupCount = .{ 65535, 65535, 65535 },
         .maxPushConstantsSize = 256,
+        .maxDrawIndirectCount = std.math.maxInt(u32),
         .timestampPeriod = 1.0,
         .nonCoherentAtomSize = 64,
     };

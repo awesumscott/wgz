@@ -851,6 +851,13 @@ pub const PipelineLayoutDescriptor = struct {
 /// wgz fixes, so the `immediates` feature is the whole answer (docs/design/native-features.md, "Query and degrade").
 pub const max_immediate_size: u32 = 64;
 
+/// The limits of the native features that a feature bit does not fix (docs/design/native-features.md, "Query and degrade"), each
+/// 0 on a device without its feature (`Device.nativeLimits`).
+pub const NativeLimits = struct {
+    /// The most draws one multi-draw may make (`multi_draw_indirect`): at least 65535 with the feature.
+    max_multi_draw_count: u32 = 0,
+};
+
 // ---------------------------------------------------------------- callbacks
 
 /// Receives uncaptured device errors (validation, out-of-memory, ...).
@@ -1124,6 +1131,11 @@ pub const Device = struct {
         var set: FeatureSet = .empty;
         inline for (comptime std.enums.values(Feature)) |f| if (self.hasFeature(f)) set.insert(f);
         return set;
+    }
+    /// The limits of the native features it was created with; all 0 in a build that can have none of them.
+    pub fn nativeLimits(self: Device) NativeLimits {
+        if (comptime !Feature.multi_draw_indirect.possible()) return .{};
+        return .{ .max_multi_draw_count = wgz_port.ext.deviceNativeLimits(self.handle).max_multi_draw_count };
     }
     /// Pumps GPU work and callbacks (native only). With `wait`, blocks until the queue drains. Returns true when the queue is empty.
     pub fn poll(self: Device, wait: bool) bool {
@@ -1629,7 +1641,7 @@ pub const CommandEncoder = struct {
 
 /// Records draw commands.
 /// Not wrapped yet (added with a shim entry when a consumer needs one): setBlendConstant (with `BlendFactor.constant`),
-/// draw*Indirect, insertDebugMarker, occlusion queries, executeBundles.
+/// insertDebugMarker, occlusion queries, executeBundles.
 pub const RenderPass = struct {
     handle: NonNull(c.WGPURenderPassEncoder),
 
@@ -1705,6 +1717,48 @@ pub const RenderPass = struct {
         work.instances += instance_count;
         c.wgpuRenderPassEncoderDrawIndexed(self.handle, index_count, instance_count, first_index, base_vertex, first_instance);
     }
+    /// Draws with the arguments the GPU reads from `b` (usage `indirect`) at `offset`, a multiple of 4: vertex count, instance count,
+    /// first vertex and first instance, as `u32`s. A nonzero first instance draws nothing unless the device has
+    /// `indirect_first_instance`.
+    pub fn drawIndirect(self: RenderPass, b: Buffer, offset: u64) void {
+        work.draws += 1;
+        c.wgpuRenderPassEncoderDrawIndirect(self.handle, b.handle, offset);
+    }
+    /// Draws indexed primitives with the arguments the GPU reads from `b` (usage `indirect`) at `offset`, a multiple of 4: index
+    /// count, instance count, first index (`u32`), base vertex (`i32`) and first instance (`u32`). A nonzero first instance draws
+    /// nothing unless the device has `indirect_first_instance`.
+    pub fn drawIndexedIndirect(self: RenderPass, b: Buffer, offset: u64) void {
+        work.draws += 1;
+        c.wgpuRenderPassEncoderDrawIndexedIndirect(self.handle, b.handle, offset);
+    }
+    /// `count` draws in one call, each record as `drawIndirect` reads one, packed from `offset` of `b`; `count` at most
+    /// `Device.nativeLimits().max_multi_draw_count`. Needs `multi_draw_indirect` (native tier): without it this is a validation error
+    /// and draws nothing; a build that can never have it (`Feature.possible`) draws nothing.
+    pub fn multiDrawIndirect(self: RenderPass, b: Buffer, offset: u64, count: u32) void {
+        if (comptime !Feature.multi_draw_indirect.possible()) return;
+        work.draws += 1;
+        wgz_port.ext.renderPassMultiDrawIndirect(self.handle, b.handle, offset, count);
+    }
+    /// As `multiDrawIndirect`, of indexed draws, each record as `drawIndexedIndirect` reads one.
+    pub fn multiDrawIndexedIndirect(self: RenderPass, b: Buffer, offset: u64, count: u32) void {
+        if (comptime !Feature.multi_draw_indirect.possible()) return;
+        work.draws += 1;
+        wgz_port.ext.renderPassMultiDrawIndexedIndirect(self.handle, b.handle, offset, count);
+    }
+    /// As `multiDrawIndirect` of `max_count` records, drawing as many of them as the `u32` at `count_offset` of `count_buffer`
+    /// (usage `indirect`) says when the GPU reads it. Needs `multi_draw_indirect_count` (native tier), as `multiDrawIndirect` needs
+    /// its feature.
+    pub fn multiDrawIndirectCount(self: RenderPass, b: Buffer, offset: u64, count_buffer: Buffer, count_offset: u64, max_count: u32) void {
+        if (comptime !Feature.multi_draw_indirect_count.possible()) return;
+        work.draws += 1;
+        wgz_port.ext.renderPassMultiDrawIndirectCount(self.handle, b.handle, offset, count_buffer.handle, count_offset, max_count);
+    }
+    /// As `multiDrawIndirectCount`, of indexed draws.
+    pub fn multiDrawIndexedIndirectCount(self: RenderPass, b: Buffer, offset: u64, count_buffer: Buffer, count_offset: u64, max_count: u32) void {
+        if (comptime !Feature.multi_draw_indirect_count.possible()) return;
+        work.draws += 1;
+        wgz_port.ext.renderPassMultiDrawIndexedIndirectCount(self.handle, b.handle, offset, count_buffer.handle, count_offset, max_count);
+    }
 };
 
 /// Records compute dispatches.
@@ -1744,6 +1798,11 @@ pub const ComputePass = struct {
     /// Dispatches `x * y * z` workgroups.
     pub fn dispatchWorkgroups(self: ComputePass, x: u32, y: u32, z: u32) void {
         c.wgpuComputePassEncoderDispatchWorkgroups(self.handle, x, y, z);
+    }
+    /// Dispatches the workgroup counts the GPU reads from `b` (usage `indirect`) at `offset`, a multiple of 4: three `u32`s. A count
+    /// above `maxComputeWorkgroupsPerDimension` dispatches nothing.
+    pub fn dispatchWorkgroupsIndirect(self: ComputePass, b: Buffer, offset: u64) void {
+        c.wgpuComputePassEncoderDispatchWorkgroupsIndirect(self.handle, b.handle, offset);
     }
 };
 

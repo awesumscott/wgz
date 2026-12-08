@@ -48,12 +48,54 @@ pub fn destroyShaderModule(gpa: Allocator, m: ShaderModule) void {
 }
 
 /// A compute pipeline: its state object, the root signature it was made over, and the root parameter of the system constants when
-/// its shader reads `num_workgroups`.
+/// its shader reads `num_workgroups`, with the command signature of an indirect dispatch whose records lead with them.
 pub const ComputePipeline = struct {
     state: *dc.ID3D12PipelineState,
     root: *dc.ID3D12RootSignature,
     dispatch_constants: ?u8,
+    signature: ?*dc.ID3D12CommandSignature = null,
 };
+
+/// The records `ExecuteIndirect` reads: a draw's four arguments, an indexed draw's five, a dispatch's three.
+pub const IndirectKind = enum {
+    draw,
+    draw_indexed,
+    dispatch,
+
+    /// The words of the arguments, and of the system constants that lead them when the shader reads them.
+    fn words(self: IndirectKind) struct { args: u32, constants: u32 } {
+        return switch (self) {
+            .draw => .{ .args = 4, .constants = 2 },
+            .draw_indexed => .{ .args = 5, .constants = 2 },
+            .dispatch => .{ .args = 3, .constants = 3 },
+        };
+    }
+};
+
+/// The command signature of records of `kind` made on `device`: the arguments alone, or, with `constants` (the root parameter of
+/// the system constants of `root`), each led by the system constants, which the signature sets as the root signature's.
+pub fn commandSignature(device: *dc.ID3D12Device, kind: IndirectKind, root: ?*dc.ID3D12RootSignature, constants: ?u8) hal.Error!*dc.ID3D12CommandSignature {
+    const w = kind.words();
+    var args: [2]dc.D3D12_INDIRECT_ARGUMENT_DESC = undefined;
+    var n: u32 = 0;
+    var stride = w.args * 4;
+    if (constants) |param| {
+        args[0] = .{ .Type = dc.D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT };
+        args[0].unnamed_0.Constant = .{ .RootParameterIndex = param, .DestOffsetIn32BitValues = 0, .Num32BitValuesToSet = w.constants };
+        n = 1;
+        stride += w.constants * 4;
+    }
+    args[n] = .{ .Type = switch (kind) {
+        .draw => dc.D3D12_INDIRECT_ARGUMENT_TYPE_DRAW,
+        .draw_indexed => dc.D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED,
+        .dispatch => dc.D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
+    } };
+    n += 1;
+    const desc: dc.D3D12_COMMAND_SIGNATURE_DESC = .{ .ByteStride = stride, .NumArgumentDescs = n, .pArgumentDescs = &args };
+    var raw: ?*anyopaque = null;
+    try d3d.call(device, "CreateCommandSignature", .{ &desc, if (constants != null) root else null, &d3d.iid.ID3D12CommandSignature, &raw });
+    return @ptrCast(@alignCast(raw.?));
+}
 
 /// The compute pipeline of entry point `index` of `module` over `layout`, made on `device`.
 pub fn createComputePipeline(device: *dc.ID3D12Device, module: *const hal.ShaderModule, index: usize, layout: *const hal.PipelineLayout) hal.Error!ComputePipeline {
@@ -63,11 +105,15 @@ pub fn createComputePipeline(device: *dc.ID3D12Device, module: *const hal.Shader
     desc.CS = .{ .pShaderBytecode = entry.bytes.ptr, .BytecodeLength = entry.bytes.len };
     var raw: ?*anyopaque = null;
     try d3d.call(device, "CreateComputePipelineState", .{ &desc, &d3d.iid.ID3D12PipelineState, &raw });
-    return .{ .state = @ptrCast(@alignCast(raw.?)), .root = l.root, .dispatch_constants = if (entry.system == .dispatch) l.system else null };
+    var out: ComputePipeline = .{ .state = @ptrCast(@alignCast(raw.?)), .root = l.root, .dispatch_constants = if (entry.system == .dispatch) l.system else null };
+    errdefer d3d.release(out.state);
+    if (out.dispatch_constants) |param| out.signature = try commandSignature(device, .dispatch, l.root, param);
+    return out;
 }
 
-/// Releases a compute pipeline's state object.
+/// Releases a compute pipeline's state object and command signature.
 pub fn destroyComputePipeline(p: ComputePipeline) void {
+    if (p.signature) |s| d3d.release(s);
     d3d.release(p.state);
 }
 
@@ -85,6 +131,8 @@ pub const RenderPipeline = struct {
     topology: dc.D3D_PRIMITIVE_TOPOLOGY,
     strides: [render_pipeline.max_vertex_buffers]u32 = @splat(0),
     draw_constants: ?u8,
+    /// With `draw_constants`, the command signatures of indirect draws and indexed draws whose records lead with them.
+    signatures: ?[2]*dc.ID3D12CommandSignature = null,
 
     /// The state an indexed draw with indices of `f` runs with.
     pub fn stateFor(self: *const RenderPipeline, f: render_pipeline.IndexFormat) *dc.ID3D12PipelineState {
@@ -333,6 +381,12 @@ pub fn createRenderPipeline(device: *dc.ID3D12Device, src: *const render_pipelin
         desc.IBStripCutValue = cutValue(true, .uint16);
         out.state16 = try makeState(device, &desc);
     }
+    errdefer if (out.state16) |s| d3d.release(s);
+    if (out.draw_constants) |param| {
+        const draw = try commandSignature(device, .draw, out.root, param);
+        errdefer d3d.release(draw);
+        out.signatures = .{ draw, try commandSignature(device, .draw_indexed, out.root, param) };
+    }
     return out;
 }
 
@@ -342,8 +396,9 @@ fn makeState(device: *dc.ID3D12Device, desc: *const dc.D3D12_GRAPHICS_PIPELINE_S
     return @ptrCast(@alignCast(raw.?));
 }
 
-/// Releases a render pipeline's state objects.
+/// Releases a render pipeline's state objects and command signatures.
 pub fn destroyRenderPipeline(p: RenderPipeline) void {
+    if (p.signatures) |list| for (list) |s| d3d.release(s);
     if (p.state16) |s| d3d.release(s);
     d3d.release(p.state);
 }

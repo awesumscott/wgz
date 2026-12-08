@@ -353,6 +353,25 @@ pub fn dispatch(dev: *Device, cmd: Commands, x: u32, y: u32, z: u32) void {
     dev.fns.vkCmdDispatch.?(cmd, x, y, z);
 }
 
+/// Draws the records of `d` (nothing in a pass that could not begin): `vkCmdDraw(Indexed)Indirect`, or with a count
+/// `vkCmdDraw(Indexed)IndirectCount`, the records packed. Vulkan wants no system constants.
+pub fn drawIndirect(dev: *Device, cmd: Commands, d: hal.IndirectDrawOf(vk_buffer.Buffer)) void {
+    if (dev.pass_skipped) return;
+    const stride: u32 = if (d.indexed) 20 else 16;
+    if (d.count) |cnt| {
+        const f = if (d.indexed) dev.fns.vkCmdDrawIndexedIndirectCount else dev.fns.vkCmdDrawIndirectCount;
+        f.?(cmd, d.buffer.buffer, d.offset, cnt.buffer.buffer, cnt.offset, d.max, stride);
+    } else {
+        const f = if (d.indexed) dev.fns.vkCmdDrawIndexedIndirect else dev.fns.vkCmdDrawIndirect;
+        f.?(cmd, d.buffer.buffer, d.offset, d.max, stride);
+    }
+}
+
+/// Dispatches the workgroup counts in `buf` at `offset`.
+pub fn dispatchIndirect(dev: *Device, cmd: Commands, buf: *const vk_buffer.Buffer, offset: u64, _: bool) void {
+    dev.fns.vkCmdDispatchIndirect.?(cmd, buf.buffer, offset);
+}
+
 // ---------------------------------------------------------------- queries and labels
 
 /// Writes the timestamp of query `index` of `set` at the point the commands reach: `ALL_COMMANDS` waits for everything recorded

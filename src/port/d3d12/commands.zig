@@ -444,6 +444,7 @@ pub fn bindComputePipeline(_: *Device, cmd: Commands, p: *const hal.ComputePipel
         cmd.compute_root = cp.root;
     }
     cmd.dispatch_constants = cp.dispatch_constants;
+    cmd.compute_signature = cp.signature;
 }
 
 /// Records a dispatch of `x` by `y` by `z` workgroups, with `num_workgroups` set in the system constants first when the bound
@@ -454,6 +455,13 @@ pub fn dispatch(_: *Device, cmd: Commands, x: u32, y: u32, z: u32) void {
         d3d.invoke(cmd.list, "SetComputeRoot32BitConstants", .{ @as(dc.UINT, param), @as(dc.UINT, 3), @as(?*const anyopaque, &count), @as(dc.UINT, 0) });
     }
     d3d.invoke(cmd.list, "Dispatch", .{ x, y, z });
+}
+
+/// Dispatches the workgroup counts in `buf` at `offset`: `ExecuteIndirect` of one record, led by the system constants (`constants`,
+/// with the pipeline's signature) or not (the device's).
+pub fn dispatchIndirect(dev: *Device, cmd: Commands, buf: *const d3d_buffer.Buffer, offset: u64, constants: bool) void {
+    const sig = if (constants) cmd.compute_signature.? else dev.signatures[2];
+    d3d.invoke(cmd.list, "ExecuteIndirect", .{ sig, @as(dc.UINT, 1), buf.resource, offset, @as(?*dc.ID3D12Resource, null), @as(u64, 0) });
 }
 
 /// Sets the pipeline state `pso` unless it is the one set (a list has one, for dispatches and draws alike).
@@ -534,6 +542,19 @@ pub fn drawIndexed(_: *Device, cmd: Commands, index_count: u32, instance_count: 
     setVertexBuffers(cmd);
     setDrawConstants(cmd, @bitCast(base_vertex), first_instance);
     d3d.invoke(cmd.list, "DrawIndexedInstanced", .{ index_count, instance_count, first_index, base_vertex, first_instance });
+}
+
+/// Draws the records of `d` (indexed or not, as `drawIndexed` sets up for one): `ExecuteIndirect` of at most `d.max` records and
+/// the count buffer, each led by the system constants (`d.constants`, with the pipeline's signature) or not (the device's).
+pub fn drawIndirect(dev: *Device, cmd: Commands, d: hal.IndirectDrawOf(d3d_buffer.Buffer)) void {
+    const p = cmd.pipeline.?;
+    if (d.indexed) setState(cmd, p.stateFor(cmd.index_format));
+    setVertexBuffers(cmd);
+    const k: usize = @intFromBool(d.indexed);
+    const sig = if (d.constants) p.signatures.?[k] else dev.signatures[k];
+    const count: ?*dc.ID3D12Resource = if (d.count) |cnt| cnt.buffer.resource else null;
+    const count_offset: u64 = if (d.count) |cnt| cnt.offset else 0;
+    d3d.invoke(cmd.list, "ExecuteIndirect", .{ sig, @as(dc.UINT, d.max), d.buffer.resource, d.offset, count, count_offset });
 }
 
 // ---------------------------------------------------------------- queries

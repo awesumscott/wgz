@@ -327,7 +327,46 @@ fn reduction(rig: *Rig) !void {
     };
 }
 
-const scenarios = .{ dispatchSize, twoGroups, chained, textures, workgroupMemory, reduction, immediateConstants };
+/// Indirect dispatches of a shader that reads `num_workgroups`: the pre-pass copies each record's counts, writes them led by the
+/// system constants, and `ExecuteIndirect` with the pipeline's signature sets both, so the shader reads the size the GPU read. A
+/// record with a count above the limit dispatches nothing. On the fake, which runs no shader, the pre-pass's output is not known
+/// and runs nothing; the calls and their states are checked.
+fn indirectDispatch(rig: *Rig) !void {
+    const p = pipeline(rig, shaders.dispatch_info, null);
+    defer port.wgpuComputePipelineRelease(p);
+    const args = wordsBuffer(rig, c.WGPUBufferUsage_Indirect, &.{ 0, 3, 2, 1, 1, 70000, 1 });
+    defer port.wgpuBufferRelease(args);
+    var outs: [2]c.WGPUBuffer = undefined;
+    var groups: [2]c.WGPUBindGroup = undefined;
+    for (&outs, &groups) |*o, *g| {
+        o.* = rig.buffer(storage, 64 * 4);
+        g.* = group(rig, p, 0, &.{whole(0, o.*, 64 * 4)});
+    }
+    defer for (outs, groups) |o, g| {
+        port.wgpuBindGroupRelease(g);
+        port.wgpuBufferRelease(o);
+    };
+    const before = fake.seen.indirect_executes;
+    const enc = port.wgpuDeviceCreateCommandEncoder(rig.dev, null);
+    const cp = port.wgpuCommandEncoderBeginComputePass(enc, null);
+    port.wgpuComputePassEncoderSetPipeline(cp, p);
+    for (groups, [_]u64{ 4, 16 }) |g, offset| {
+        port.wgpuComputePassEncoderSetBindGroup(cp, 0, g, 0, null);
+        port.wgpuComputePassEncoderDispatchWorkgroupsIndirect(cp, args, offset);
+    }
+    port.wgpuComputePassEncoderEnd(cp);
+    port.wgpuComputePassEncoderRelease(cp);
+    submit(rig, enc);
+    try noErrors(rig);
+    var buf: [16]u32 = undefined;
+    if (try words(rig, outs[0], 16, &buf)) |w| {
+        try t.expectEqualSlices(u32, &.{ 3, 2, 1 }, w[0..3]);
+        for (w[4..16], 1..) |v, k| try t.expectEqual(@as(u32, @intCast(k)), v);
+    } else try t.expectEqual(before + 2, fake.seen.indirect_executes);
+    if (try words(rig, outs[1], 16, &buf)) |w| try t.expectEqualSlices(u32, &@as([16]u32, @splat(0)), w);
+}
+
+const scenarios = .{ dispatchSize, twoGroups, chained, textures, workgroupMemory, reduction, immediateConstants, indirectDispatch };
 
 test "compute on the fake: pipelines over root signatures, dispatches with their tables, constants and barriers" {
     inline for (scenarios) |s| {
