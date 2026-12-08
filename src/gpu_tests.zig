@@ -1393,6 +1393,55 @@ test "binding arrays: elements a group binds are read at their index, an unbound
     try std.testing.expectEqual(@as(usize, 0), h.error_count);
 }
 
+test "shader-f16: f16 read from a storage buffer, computed with, converted to and from f32 and an integer, and written back" {
+    var h: Headless = undefined;
+    try startHeadless(&h, .{ .optional_features = &.{.shader_f16} });
+    defer h.deinit();
+    if (!h.has(.shader_f16)) return error.SkipZigTest;
+    const module = try h.device.createShaderModule(.{ .code = wgz_shaders.f16_compute });
+    defer module.deinit();
+    const pipe = try h.device.createComputePipeline(.{ .module = module, .entry_point = "main" });
+    defer pipe.deinit();
+    // `In`: a at 0, b at 8, s at 12, 16 bytes apart.
+    const In = extern struct { a: [4]f16, b: [2]f16, s: f16, pad: f16 = 0 };
+    const input = [2]In{
+        .{ .a = .{ 1, 2, 3, 4 }, .b = .{ 0.5, 4 }, .s = 2 },
+        .{ .a = .{ -1.5, 0.25, 8, 100 }, .b = .{ 2.25, 9 }, .s = 0.5 },
+    };
+    const in_buf = try h.device.createBuffer(.{ .size = @sizeOf(@TypeOf(input)), .usage = .{ .storage = true, .copy_dst = true } });
+    defer in_buf.deinit();
+    h.queue.writeBuffer(in_buf, 0, std.mem.sliceAsBytes(&input));
+    // `Out`: h at 0, f at 16, 32 bytes apart.
+    const Out = extern struct { h: [4]f16, pad: [4]f16, f: [4]f32 };
+    const out_buf = try h.device.createBuffer(.{ .size = 2 * @sizeOf(Out), .usage = .{ .storage = true, .copy_src = true } });
+    defer out_buf.deinit();
+    const bgl = pipe.bindGroupLayout(0);
+    defer bgl.deinit();
+    const group = try h.device.createBindGroup(.{ .layout = bgl, .entries = &.{ .bufferEntry(0, in_buf, 0, gpu.whole_size), .bufferEntry(1, out_buf, 0, gpu.whole_size) } });
+    defer group.deinit();
+    const enc = try h.device.createCommandEncoder(null);
+    defer enc.deinit();
+    const pass = try enc.beginComputePass(.{});
+    pass.setPipeline(pipe);
+    pass.setBindGroup(0, group);
+    pass.dispatchWorkgroups(1, 1, 1);
+    pass.end();
+    pass.deinit();
+    try h.submitAndWait(enc);
+    const bytes = try h.readBuffer(alloc, out_buf, 2 * @sizeOf(Out));
+    defer alloc.free(bytes);
+    var got: [2]Out = undefined;
+    @memcpy(std.mem.asBytes(&got), bytes);
+    // h: (2.5, 8, 5.5, 4) and (1.5, 9.125, 1.75, 41); scale 6 and 1.5. The square roots within f16's precision, the rest exact.
+    const want_h = [2][4]f32{ .{ std.math.sqrt1_2, 2, 6, 6 }, .{ 1.5, 3, 1.75, 41 } };
+    const want_f = [2][4]f32{ .{ 2.5, 8, 5.5, 4 }, .{ 1.5, 9.125, 1.75, 41.25 } };
+    for (got, want_h, want_f) |o, wh, wf| {
+        for (o.h, wh) |x, w| try std.testing.expectApproxEqRel(w, @as(f32, x), 1.0 / 1024.0);
+        try std.testing.expectEqualSlices(f32, &wf, &o.f);
+    }
+    try std.testing.expectEqual(@as(usize, 0), h.error_count);
+}
+
 /// The features the port must report on the devices wgz is tested on (`docs/design/native-features.md`, "Presence, measured"):
 /// lavapipe on Linux, the Intel Arc 140T on Vulkan, and the Arc and WARP on D3D12. A slice that lands a feature adds it to the
 /// rows of the devices that have it, so a test that skips itself for want of the feature fails there instead.

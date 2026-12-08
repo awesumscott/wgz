@@ -450,6 +450,24 @@ pub const binding_array_read =
     \\}
 ;
 
+/// For invocation `i` of two, reads `In` element `i` (f16 values) and writes `Out` element `i`: `h` is `a * s + (b, -b)`; `out.h`
+/// is `sqrt(b)` and the larger of `h.zw` and `s` tripled through f32, and `out.f` is `h.xyz` as f32 and `h.w` plus `i / 4` (u32 to
+/// f16 to f32) (`shader_f16`).
+pub const f16_compute =
+    \\enable f16;
+    \\struct In { a: vec4h, b: vec2h, s: f16 }
+    \\struct Out { h: vec4h, f: vec4f }
+    \\@group(0) @binding(0) var<storage, read> input: array<In, 2>;
+    \\@group(0) @binding(1) var<storage, read_write> output: array<Out, 2>;
+    \\@compute @workgroup_size(2) fn main(@builtin(local_invocation_index) i: u32) {
+    \\  let x = input[i];
+    \\  let h = x.a * x.s + vec4h(x.b, -x.b);
+    \\  let scale = f16(f32(x.s) * 3.0);
+    \\  output[i].h = vec4h(sqrt(x.b), max(h.zw, vec2h(scale)));
+    \\  output[i].f = vec4f(vec3f(h.xyz), f32(h.w) + f32(f16(i)) * 0.25);
+    \\}
+;
+
 /// Writes its immediates, a vec3 and the scalar packed after it, to words 0 to 3 of a storage buffer.
 pub const immediates_compute =
     \\requires immediate_address_space;

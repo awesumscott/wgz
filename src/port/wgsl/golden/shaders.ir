@@ -2530,6 +2530,59 @@ fn#0 "main"(i: u32) {
 entry compute "main" fn#0 workgroup_size(6, 1, 1)
   in param 0 builtin(local_invocation_index) : u32
   resources @0 @1 @2
+=== shader f16_compute ===
+struct In size 16 align 8 { a: vec4<f16> @0, b: vec2<f16> @8, s: f16 @12, }
+struct Out size 32 align 16 { h: vec4<f16> @0, f: vec4<f32> @16, }
+global @0 "input" storage read group(0) binding(0) : array<In, 2>
+global @1 "output" storage read_write group(0) binding(1) : array<Out, 2>
+fn#0 "main"(i: u32) {
+  %0 = param 0 : u32
+  %1 = global_ptr @0 "input" : ptr<storage, array<In, 2>, read>
+  %2 = access %1 %0 : ptr<storage, In, read>
+  %3 = load %2 : In
+  %4 = access_const %3 [0] : vec4<f16>
+  %5 = access_const %3 [2] : f16
+  %6 = splat %5 : vec4<f16>
+  %7 = mul %4 %6 : vec4<f16>
+  %8 = access_const %3 [1] : vec2<f16>
+  %9 = access_const %3 [1] : vec2<f16>
+  %10 = neg %9 : vec2<f16>
+  %11 = compose %8 %10 : vec4<f16>
+  %12 = add %7 %11 : vec4<f16>
+  %13 = access_const %3 [2] : f16
+  %14 = convert %13 : f32
+  %15 = const 3.0f : f32
+  %16 = mul %14 %15 : f32
+  %17 = convert %16 : f16
+  %18 = global_ptr @1 "output" : ptr<storage, array<Out, 2>, read_write>
+  %19 = access %18 %0 : ptr<storage, Out, read_write>
+  %20 = access_const %19 [0] : ptr<storage, vec4<f16>, read_write>
+  %21 = access_const %3 [1] : vec2<f16>
+  %22 = sqrt %21 : vec2<f16>
+  %23 = swizzle %12 .zw : vec2<f16>
+  %24 = splat %17 : vec2<f16>
+  %25 = max %23 %24 : vec2<f16>
+  %26 = compose %22 %25 : vec4<f16>
+  store %20 %26
+  %28 = global_ptr @1 "output" : ptr<storage, array<Out, 2>, read_write>
+  %29 = access %28 %0 : ptr<storage, Out, read_write>
+  %30 = access_const %29 [1] : ptr<storage, vec4<f32>, read_write>
+  %31 = swizzle %12 .xyz : vec3<f16>
+  %32 = convert %31 : vec3<f32>
+  %33 = access_const %12 [3] : f16
+  %34 = convert %33 : f32
+  %35 = convert %0 : f16
+  %36 = convert %35 : f32
+  %37 = const 0.25f : f32
+  %38 = mul %36 %37 : f32
+  %39 = add %34 %38 : f32
+  %40 = compose %32 %39 : vec4<f32>
+  store %30 %40
+  return
+}
+entry compute "main" fn#0 workgroup_size(2, 1, 1)
+  in param 0 builtin(local_invocation_index) : u32
+  resources @0 @1
 === shader immediates_compute ===
 struct P size 16 align 16 { v: vec3<u32> @0, n: u32 @12, }
 global @0 "p" immediate read : P
