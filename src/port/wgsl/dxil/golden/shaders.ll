@@ -6123,6 +6123,106 @@ attributes #2 = { nounwind }
 !30 = void ()* @main
 !31 = !"main"
 !32 = !{!30, !31, null, !26, !29}
+=== shader f16_compute ===
+; entry main (compute)
+%struct.ByteAddressBuffer = type { i32 }
+%struct.RWByteAddressBuffer = type { i32 }
+%dx.types.Handle = type { i8* }
+%dx.types.ResRet.f16 = type { half, half, half, half, i32 }
+
+define void @main() {
+bb0:
+  %0 = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 0, i32 0, i32 0, i1 false)
+  %1 = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 1, i32 0, i32 1, i1 false)
+  %2 = call i32 @dx.op.flattenedThreadIdInGroup.i32(i32 96)
+  %3 = mul i32 %2, 16
+  %4 = call %dx.types.ResRet.f16 @dx.op.rawBufferLoad.f16(i32 139, %dx.types.Handle %0, i32 %3, i32 undef, i8 15, i32 2)
+  %5 = extractvalue %dx.types.ResRet.f16 %4, 0
+  %6 = extractvalue %dx.types.ResRet.f16 %4, 1
+  %7 = extractvalue %dx.types.ResRet.f16 %4, 2
+  %8 = extractvalue %dx.types.ResRet.f16 %4, 3
+  %9 = add i32 %3, 8
+  %10 = call %dx.types.ResRet.f16 @dx.op.rawBufferLoad.f16(i32 139, %dx.types.Handle %0, i32 %9, i32 undef, i8 7, i32 2)
+  %11 = extractvalue %dx.types.ResRet.f16 %10, 0
+  %12 = extractvalue %dx.types.ResRet.f16 %10, 1
+  %13 = extractvalue %dx.types.ResRet.f16 %10, 2
+  %14 = fmul half %5, %13
+  %15 = fmul half %6, %13
+  %16 = fmul half %7, %13
+  %17 = fmul half %8, %13
+  %18 = fsub half -0, %11
+  %19 = fsub half -0, %12
+  %20 = fadd half %14, %11
+  %21 = fadd half %15, %12
+  %22 = fadd half %16, %18
+  %23 = fadd half %17, %19
+  %24 = fpext half %13 to float
+  %25 = fmul float %24, 3
+  %26 = fptrunc float %25 to half
+  %27 = call half @dx.op.unary.f16(i32 24, half %11)
+  %28 = call half @dx.op.unary.f16(i32 24, half %12)
+  %29 = call half @dx.op.binary.f16(i32 35, half %22, half %26)
+  %30 = call half @dx.op.binary.f16(i32 35, half %23, half %26)
+  %31 = mul i32 %2, 32
+  call void @dx.op.rawBufferStore.f16(i32 140, %dx.types.Handle %1, i32 %31, i32 undef, half %27, half %28, half %29, half %30, i8 15, i32 2)
+  %32 = fpext half %20 to float
+  %33 = fpext half %21 to float
+  %34 = fpext half %22 to float
+  %35 = fpext half %23 to float
+  %36 = uitofp i32 %2 to half
+  %37 = fpext half %36 to float
+  %38 = fmul float %37, 0.25
+  %39 = fadd float %35, %38
+  %40 = mul i32 %2, 32
+  %41 = add i32 %40, 16
+  call void @dx.op.bufferStore.f32(i32 69, %dx.types.Handle %1, i32 %41, i32 undef, float %32, float %33, float %34, float %39, i8 15)
+  ret void
+}
+
+declare %dx.types.Handle @dx.op.createHandle(i32, i8, i32, i32, i1) #0
+declare i32 @dx.op.flattenedThreadIdInGroup.i32(i32) #1
+declare %dx.types.ResRet.f16 @dx.op.rawBufferLoad.f16(i32, %dx.types.Handle, i32, i32, i8, i32) #0
+declare half @dx.op.unary.f16(i32, half) #1
+declare half @dx.op.binary.f16(i32, half, half) #1
+declare void @dx.op.rawBufferStore.f16(i32, %dx.types.Handle, i32, i32, half, half, half, half, i8, i32) #2
+declare void @dx.op.bufferStore.f32(i32, %dx.types.Handle, i32, i32, float, float, float, float, i8) #2
+
+attributes #0 = { nounwind readonly }
+attributes #1 = { nounwind readnone }
+attributes #2 = { nounwind }
+
+!dx.version = !{!2}
+!dx.valver = !{!4}
+!dx.shaderModel = !{!7}
+!dx.resources = !{!19}
+!dx.entryPoints = !{!26}
+!0 = i32 1
+!1 = i32 2
+!2 = !{!0, !1}
+!3 = i32 10
+!4 = !{!0, !3}
+!5 = !"cs"
+!6 = i32 6
+!7 = !{!5, !6, !1}
+!8 = i1 false
+!9 = i32 0
+!10 = %struct.ByteAddressBuffer* undef
+!11 = !"input"
+!12 = i32 11
+!13 = !{!9, !10, !11, !9, !9, !0, !12, !9, null}
+!14 = %struct.RWByteAddressBuffer* undef
+!15 = !"output"
+!16 = !{!9, !14, !15, !9, !0, !0, !12, !8, !8, !8, null}
+!17 = !{!13}
+!18 = !{!16}
+!19 = !{!17, !18, null, null}
+!20 = i64 8388656
+!21 = i32 4
+!22 = !{!1, !0, !0}
+!23 = !{!9, !20, !21, !22}
+!24 = void ()* @main
+!25 = !"main"
+!26 = !{!24, !25, null, !19, !23}
 === shader immediates_compute ===
 ; entry main (compute)
 %struct.RWByteAddressBuffer = type { i32 }

@@ -483,7 +483,7 @@ test "a shader with a WGSL error fails with its rendered diagnostic under the sh
     }
 }
 
-test "a shader that uses f16 compiles to SPIR-V; a DXIL-only build fails until the DXIL emitter takes it" {
+test "a shader that uses f16 compiles to SPIR-V and to DXIL" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try writeFixture(tmp.dir, &.{ "good", "half" }, &.{ fixture_render, "enable f16;\n@compute @workgroup_size(1) fn main() { var x = 1.5h; x += 1; }" });
@@ -492,11 +492,7 @@ test "a shader that uses f16 compiles to SPIR-V; a DXIL-only build fails until t
         defer out.deinit();
         var err: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer err.deinit();
-        const ok = try compileAll(std.testing.allocator, std.testing.io, tmp.dir, "fixture", format, true, tmp.dir, &out.writer, &err.writer);
-        try std.testing.expectEqual(format == .spirv, ok);
-        if (format == .spirv) continue;
-        try std.testing.expect(std.mem.startsWith(u8, err.written(), "shader 'half' of fixture:\n"));
-        try std.testing.expect(std.mem.endsWith(u8, err.written(), "half.wgsl: DXIL: F16Unsupported\n"));
+        try std.testing.expect(try compileAll(std.testing.allocator, std.testing.io, tmp.dir, "fixture", format, true, tmp.dir, &out.writer, &err.writer));
     }
 }
 

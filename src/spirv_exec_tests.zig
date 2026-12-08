@@ -96,6 +96,8 @@ const naga_results = [_]struct { case: []const u8, line: []const u8, leg: Leg, b
     // compiler folds the test too. lavapipe keeps it.
     .{ .case = "lower/float_to_integer", .line = "run toi(nan) = 0", .leg = .spirv, .vendor = intel, .port = true, .reason = nan_folded },
     .{ .case = "exec/conversions", .line = "run i_from_f(nan) = 0", .leg = .spirv, .vendor = intel, .port = true, .reason = nan_folded },
+    // The same test after f16's conversion to f32 (measured 2026-12-08, N12).
+    .{ .case = "lower/f16_conversions", .line = "run i_from_h(nan) = 0", .leg = .spirv, .vendor = intel, .port = true, .reason = nan_folded },
     // Measured on the a2-api35 emulator, whose Vulkan is the host's Arc 140T through gfxstream (wgpu-native).
     .{ .case = "lower/float_to_integer", .line = "run toi(nan) = 0", .leg = .spirv, .backend = .vulkan, .vendor = intel, .reason = nan_folded },
     .{ .case = "exec/conversions", .line = "run i_from_f(nan) = 0", .leg = .spirv, .backend = .vulkan, .vendor = intel, .reason = nan_folded },
