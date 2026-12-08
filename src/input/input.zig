@@ -292,6 +292,10 @@ pub const KeyEvent = struct {
     key: Key,
     phase: KeyPhase,
     repeat: bool = false,
+    /// True for an `up` that withdraws its press: the key is released, so key state stays right, but the app does not act on the
+    /// press, as Android apps ignore a cancelled release. Only Android has the notion (`AKEY_EVENT_FLAG_CANCELED`: Back pressed on
+    /// the navigation bar and slid off, and the releases of focus loss); false on every other platform and for every `down`.
+    cancelled: bool = false,
     mods: Mods = .{},
     /// Platform timestamp in milliseconds.
     time_ms: u32 = 0,

@@ -103,6 +103,7 @@ extern "android" fn AKeyEvent_getKeyCode(event: *const anyopaque) i32;
 extern "android" fn AKeyEvent_getScanCode(event: *const anyopaque) i32;
 extern "android" fn AKeyEvent_getMetaState(event: *const anyopaque) i32;
 extern "android" fn AKeyEvent_getRepeatCount(event: *const anyopaque) i32;
+extern "android" fn AKeyEvent_getFlags(event: *const anyopaque) i32;
 extern "android" fn AKeyEvent_getEventTime(event: *const anyopaque) i64;
 
 extern "c" fn __system_property_get(name: [*:0]const u8, value: [*]u8) c_int;
@@ -341,7 +342,7 @@ fn readMotion(e: *const anyopaque) motion.Motion {
 /// Whether the system property `debug.wgz.record_input` is `1` (`adb shell setprop debug.wgz.record_input 1`, read when the
 /// activity starts): then each `AMotionEvent` is logged as its record's bytes in hex (`motion <hex>`, `Motion.encode`), the form
 /// `android/motion.zig`'s tests replay (a record longer than about 500 bytes is cut short by the log line's length), and each
-/// `AKeyEvent` as its fields (`key action <a> keycode <k> scan <s> meta <m> repeat <r> char <c>`).
+/// `AKeyEvent` as its fields (`key action <a> keycode <k> scan <s> meta <m> repeat <r> flags <f> char <c>`).
 fn recordingInput() bool {
     var value: [92]u8 = undefined; // PROP_VALUE_MAX
     const len = __system_property_get("debug.wgz.record_input", &value);
@@ -1121,10 +1122,11 @@ pub const HostWindow = struct {
                     .scancode = @bitCast(AKeyEvent_getScanCode(e)),
                     .meta = state,
                     .repeat = @bitCast(AKeyEvent_getRepeatCount(e)),
+                    .flags = @bitCast(AKeyEvent_getFlags(e)),
                     .time_ns = AKeyEvent_getEventTime(e),
                     .char = keyChar(self.activity, AInputEvent_getDeviceId(e), AKeyEvent_getKeyCode(e), state),
                 };
-                if (self.record_input) log.info("key action {d} keycode {d} scan {d} meta 0x{x} repeat {d} char {d}", .{ r.action, r.keycode, r.scancode, r.meta, r.repeat, r.char });
+                if (self.record_input) log.info("key action {d} keycode {d} scan {d} meta 0x{x} repeat {d} flags 0x{x} char {d}", .{ r.action, r.keycode, r.scancode, r.meta, r.repeat, r.flags, r.char });
                 handled = @intFromBool(self.keyboard.translate(r, Sink{ .host = self }));
                 if (handled != 0) self.text.key(r, Sink{ .host = self });
             }

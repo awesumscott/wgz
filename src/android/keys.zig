@@ -212,6 +212,9 @@ pub fn charOf(unicode: i32) u21 {
 /// `AKEY_EVENT_ACTION_*`.
 pub const Action = enum(u8) { down = 0, up = 1, multiple = 2, _ };
 
+/// `AKEY_EVENT_FLAG_CANCELED`, a bit of `AKeyEvent_getFlags`: the `up` withdraws its press (`KeyEvent.cancelled`).
+pub const flag_canceled: u32 = 0x20;
+
 /// One `AKeyEvent`: what `Keyboard` needs of it.
 pub const KeyRecord = struct {
     /// `AKeyEvent_getAction`.
@@ -224,6 +227,8 @@ pub const KeyRecord = struct {
     meta: u32,
     /// `AKeyEvent_getRepeatCount`.
     repeat: u32 = 0,
+    /// `AKeyEvent_getFlags`: `flag_canceled` is the one read.
+    flags: u32 = 0,
     /// `AKeyEvent_getEventTime`, nanoseconds of `CLOCK_MONOTONIC`.
     time_ns: i64,
     /// `charOf` the character map's answer for the key code and `charMeta` (the host asks over JNI).
@@ -256,6 +261,7 @@ pub const Keyboard = struct {
             .key = key,
             .phase = phase,
             .repeat = phase == .down and r.repeat > 0,
+            .cancelled = phase == .up and r.flags & flag_canceled != 0,
             .mods = self.mods,
             .time_ms = self.time_ms,
             .char = r.char,
@@ -267,7 +273,7 @@ pub const Keyboard = struct {
     }
 
     /// Focus is going: an `up` for every key still down, lowest first, each with the modifiers its release leaves and the `char`
-    /// of its `down`.
+    /// of its `down`, and cancelled, as the release Android sends for it is (whichever comes first, the other is dropped).
     pub fn releaseAll(self: *Keyboard, sink: anytype) void {
         while (self.held.drain()) |k| {
             switch (k) {
@@ -277,7 +283,7 @@ pub const Keyboard = struct {
                 .meta_left, .meta_right => self.mods.super = self.isDown(.meta_left) or self.isDown(.meta_right),
                 else => {},
             }
-            sink.push(.{ .key = .{ .key = k, .phase = .up, .mods = self.mods, .time_ms = self.time_ms, .char = self.chars[@backingInt(k)] } });
+            sink.push(.{ .key = .{ .key = k, .phase = .up, .cancelled = true, .mods = self.mods, .time_ms = self.time_ms, .char = self.chars[@backingInt(k)] } });
         }
     }
 
@@ -426,6 +432,23 @@ test "a key's down, repeat and up, with its modifiers and character" {
     try T.expectEqual(input.KeyEvent{ .key = .shift_left, .phase = .up, .time_ms = 5 }, e[4]);
 }
 
+test "a cancelled up (FLAG_CANCELED, Back slid off) is delivered cancelled and releases the key; a plain up is not cancelled" {
+    var k: Keyboard = .{};
+    var r: Recorder = .{};
+    try T.expect(k.translate(record(.down, 4, 0, 0, 0), &r));
+    var withdrawn = record(.up, 4, 0, 0, 0);
+    withdrawn.flags = flag_canceled;
+    try T.expect(k.translate(withdrawn, &r));
+    try T.expect(k.translate(record(.up, 4, 0, 0, 0), &r)); // dropped: the key is up already
+    try T.expect(k.translate(record(.down, 4, 0, 0, 0), &r));
+    try T.expect(k.translate(record(.up, 4, 0, 0, 0), &r));
+    const e = r.slice();
+    try T.expectEqual(@as(usize, 4), e.len);
+    try T.expect(!e[0].cancelled);
+    try T.expectEqual(input.KeyEvent{ .key = .browser_back, .phase = .up, .cancelled = true, .time_ms = 5 }, e[1]);
+    try T.expect(!e[2].cancelled and !e[3].cancelled and e[3].phase == .up);
+}
+
 test "Back is a key the app gets; a key wgz does not name is delivered but left to the system" {
     var k: Keyboard = .{};
     var r: Recorder = .{};
@@ -446,7 +469,7 @@ test "an up for a key that is not down is dropped, and a string of characters is
     try T.expectEqual(@as(usize, 0), r.len);
 }
 
-test "focus loss releases every key down, lowest first, each with the modifiers its release leaves" {
+test "focus loss releases every key down, lowest first, cancelled, each with the modifiers its release leaves" {
     var k: Keyboard = .{};
     var r: Recorder = .{};
     const held = meta.shift_on | meta.ctrl_on;
@@ -460,8 +483,8 @@ test "focus loss releases every key down, lowest first, each with the modifiers 
     k.releaseAll(&r);
     const e = r.slice();
     try T.expectEqual(@as(usize, 6), e.len);
-    for (e) |x| try T.expectEqual(input.KeyPhase.up, x.phase);
-    try T.expectEqual(input.KeyEvent{ .key = .b, .phase = .up, .mods = .{ .shift = true, .ctrl = true, .alt = true, .super = true }, .time_ms = 5, .char = 'B' }, e[0]);
+    for (e) |x| try T.expect(x.phase == .up and x.cancelled);
+    try T.expectEqual(input.KeyEvent{ .key = .b, .phase = .up, .cancelled = true, .mods = .{ .shift = true, .ctrl = true, .alt = true, .super = true }, .time_ms = 5, .char = 'B' }, e[0]);
     try T.expectEqual(input.Key.shift_left, e[1].key);
     try T.expect(e[1].mods.shift); // the right one is still down
     try T.expectEqual(input.Key.shift_right, e[2].key);

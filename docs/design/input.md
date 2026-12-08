@@ -1,4 +1,4 @@
-# Input: the standalone module, key table, composition cancel, Windows fake IME
+# Input: the standalone module, key table, composition cancel, Windows fake IME, cancelled keys
 
 Decisions for six tasks prism filed on 2026-12-06 (01M9746J7, 01M970BY31, 01M970BY3T, 01M972PRB, 01M972PRC, 01M972PRA), all built as written here. The Linux halves of the cancel and of the fake daemon's export are in `linux-window.md` (IME; Testing).
 
@@ -70,3 +70,10 @@ Before this, neither `setTextInput(false)` nor focus loss cancelled (Win32 detac
   - Messages go by `SendMessageW`, so a call from another thread returns once the window thread has handled them; the fake's state is written before the send and read only inside it.
 - End to end means from the window's messages to the consumer's `InputQueue`. Not covered, and still on the README's untested list: imm32 and TSF themselves, a real IME's message order, candidate placement on screen.
 - wgz's own preedit tests move onto it, each in both result modes, and gain: a supplementary-plane commit (two `WM_CHAR` units, one `text`), the caret rectangle reaching both forms, attach and detach following `setTextInput`, the composition window suppressed only with `ChildOptions.preedit`, and the cancel cases above.
+
+## `KeyEvent.cancelled` (01M9A1HX3)
+
+- An `up` with `cancelled` true withdraws its press: the key is released, so held-key state stays right, and the app does not act on the press. A shortcut or Back that acts on release checks it.
+- Android sets it from `AKEY_EVENT_FLAG_CANCELED` (`AKeyEvent_getFlags`, bit 0x20): Back pressed on a three-button navigation bar and slid off, and the release the system sends for each key down when the window loses focus. wgz's own focus-loss releases on Android are cancelled too, so the key's `up` is the same whichever comes first (the other is dropped as the `up` of a key that is not down).
+- False on every other platform, whose systems have no such notion, focus-loss releases included, and on every `down`. The web shim passes no flag; `keyEventFromWeb` leaves the default.
+- `debug.wgz.record_input` logs the flags with each key (`flags <f>`). Tested on the host with a synthesized cancelled `up` (`android/keys.zig`).
