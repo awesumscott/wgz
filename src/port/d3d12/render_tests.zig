@@ -796,7 +796,73 @@ fn manyAttributes(g: Gpu) !void {
     }
 }
 
-const scenarios = .{ builtinIndices, fragmentW, sampleOtherMip, sampleTwoMips, depthTest, manyBuffers, manyAttributes };
+/// Sampling one aspect of a `depth24plus-stencil8` attachment while the pass holds that aspect read-only and writes the other:
+/// the depth (`sample_depth`, 0.5) while the draw replaces the stencil with 7, or the stencil (`sample_stencil`, 5) while the
+/// draw writes depth. Each plane of the one subresource is in its own state: the sampled one a shader resource and read-only
+/// depth, the written one `DEPTH_WRITE`. Red is the sampled texel.
+fn sampleOtherAspect(g: Gpu, comptime depth_sampled: bool) !void {
+    const d24s8 = c.WGPUTextureFormat_Depth24PlusStencil8;
+    const ds = g.texture(.{ .format = d24s8, .usage = attachment | binding });
+    defer port.wgpuTextureRelease(ds);
+    const col = g.texture(.{});
+    defer port.wgpuTextureRelease(col);
+    const dv = viewOf(ds);
+    defer port.wgpuTextureViewRelease(dv);
+    const cv = viewOf(col);
+    defer port.wgpuTextureViewRelease(cv);
+    const aspect = if (depth_sampled) c.WGPUTextureAspect_DepthOnly else c.WGPUTextureAspect_StencilOnly;
+    const sv = port.wgpuTextureCreateView(ds, &.{ .dimension = c.WGPUTextureViewDimension_2D, .baseMipLevel = 0, .mipLevelCount = 1, .baseArrayLayer = 0, .arrayLayerCount = 1, .aspect = aspect });
+    defer port.wgpuTextureViewRelease(sv);
+    const entry: c.WGPUBindGroupLayoutEntry = .{ .binding = 0, .visibility = c.WGPUShaderStage_Fragment, .texture = .{ .sampleType = if (depth_sampled) c.WGPUTextureSampleType_UnfilterableFloat else c.WGPUTextureSampleType_Uint, .viewDimension = c.WGPUTextureViewDimension_2D } };
+    const bgl = port.wgpuDeviceCreateBindGroupLayout(g.dev, &.{ .entryCount = 1, .entries = &entry });
+    defer port.wgpuBindGroupLayoutRelease(bgl);
+    const layout = port.wgpuDeviceCreatePipelineLayout(g.dev, &.{ .bindGroupLayoutCount = 1, .bindGroupLayouts = &bgl });
+    defer port.wgpuPipelineLayoutRelease(layout);
+    const face: c.WGPUStencilFaceState = .{ .compare = c.WGPUCompareFunction_Always, .failOp = c.WGPUStencilOperation_Keep, .depthFailOp = c.WGPUStencilOperation_Keep, .passOp = if (depth_sampled) c.WGPUStencilOperation_Replace else c.WGPUStencilOperation_Keep };
+    const p = g.pipeline(.{ .code = if (depth_sampled) shaders.sample_depth else shaders.sample_stencil, .layout = layout, .depth = .{
+        .format = d24s8,
+        .depthWriteEnabled = if (depth_sampled) c.WGPUOptionalBool_False else c.WGPUOptionalBool_True,
+        .depthCompare = c.WGPUCompareFunction_Always,
+        .stencilFront = face,
+        .stencilBack = face,
+        .stencilReadMask = 0xff,
+        .stencilWriteMask = if (depth_sampled) 0xff else 0,
+    } });
+    defer port.wgpuRenderPipelineRelease(p);
+    const entries = [_]c.WGPUBindGroupEntry{.{ .binding = 0, .textureView = sv }};
+    const grp = port.wgpuDeviceCreateBindGroup(g.dev, &.{ .layout = bgl, .entryCount = 1, .entries = &entries });
+    defer port.wgpuBindGroupRelease(grp);
+    const enc = port.wgpuDeviceCreateCommandEncoder(g.dev, null);
+    const first: c.WGPURenderPassDepthStencilAttachment = .{ .view = dv, .depthLoadOp = c.WGPULoadOp_Clear, .depthStoreOp = c.WGPUStoreOp_Store, .depthClearValue = 0.5, .stencilLoadOp = c.WGPULoadOp_Clear, .stencilStoreOp = c.WGPUStoreOp_Store, .stencilClearValue = 5 };
+    end(begin(enc, &.{}, &first));
+    const second: c.WGPURenderPassDepthStencilAttachment = if (depth_sampled)
+        .{ .view = dv, .depthReadOnly = 1, .stencilLoadOp = c.WGPULoadOp_Load, .stencilStoreOp = c.WGPUStoreOp_Store }
+    else
+        .{ .view = dv, .depthLoadOp = c.WGPULoadOp_Load, .depthStoreOp = c.WGPUStoreOp_Store, .stencilReadOnly = 1 };
+    const pass = begin(enc, &.{color(cv, c.WGPULoadOp_Clear, c.WGPUStoreOp_Store, .{})}, &second);
+    port.wgpuRenderPassEncoderSetPipeline(pass, p);
+    port.wgpuRenderPassEncoderSetBindGroup(pass, 0, grp, 0, null);
+    port.wgpuRenderPassEncoderSetStencilReference(pass, 7);
+    port.wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
+    end(pass);
+    g.submit(enc);
+    var px: [64]u8 = undefined;
+    try g.readTexture(col, 0, 4, 4, 4, &px);
+    try g.noErrors();
+    if (g.fake) return;
+    const red: u8 = if (depth_sampled) 128 else 5;
+    for (0..16) |k| try t.expect(@abs(@as(i16, px[k * 4]) - red) <= 1);
+}
+
+fn sampleDepthWritingStencil(g: Gpu) !void {
+    return sampleOtherAspect(g, true);
+}
+
+fn sampleStencilWritingDepth(g: Gpu) !void {
+    return sampleOtherAspect(g, false);
+}
+
+const scenarios = .{ builtinIndices, fragmentW, sampleOtherMip, sampleTwoMips, depthTest, manyBuffers, manyAttributes, sampleDepthWritingStencil, sampleStencilWritingDepth };
 
 fn runScenarios(rig: *Rig) !void {
     inline for (scenarios) |s| s(.ofD3d(rig)) catch |e| {

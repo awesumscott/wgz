@@ -177,3 +177,25 @@ fn attributes(comptime n: u32) []const u8 {
 pub const attributes_30 = attributes(30);
 /// `attributes` at D3D12's 32 input registers, which leaves the built-ins none.
 pub const attributes_32 = attributes(32);
+
+/// A triangle over the whole target whose red is the depth texel of `d` (a depth-only view) under each pixel.
+pub const sample_depth =
+    \\@group(0) @binding(0) var d: texture_2d<f32>;
+    \\@vertex fn vs(@builtin(vertex_index) v: u32) -> @builtin(position) vec4f {
+    \\  return vec4f(vec2f(f32((v << 1u) & 2u), f32(v & 2u)) * 2.0 - 1.0, 0.0, 1.0);
+    \\}
+    \\@fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+    \\  return vec4f(textureLoad(d, vec2i(pos.xy), 0).r, 0.0, 0.0, 1.0);
+    \\}
+;
+
+/// A triangle over the whole target whose red is the stencil texel of `s` (a stencil-only view) under each pixel, over 255.
+pub const sample_stencil =
+    \\@group(0) @binding(0) var s: texture_2d<u32>;
+    \\@vertex fn vs(@builtin(vertex_index) v: u32) -> @builtin(position) vec4f {
+    \\  return vec4f(vec2f(f32((v << 1u) & 2u), f32(v & 2u)) * 2.0 - 1.0, 0.0, 1.0);
+    \\}
+    \\@fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+    \\  return vec4f(f32(textureLoad(s, vec2i(pos.xy), 0).r) / 255.0, 0.0, 0.0, 1.0);
+    \\}
+;

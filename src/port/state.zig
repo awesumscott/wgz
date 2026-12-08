@@ -3,6 +3,7 @@
 //! backend state of its last scope and that scope's parts. A use that may need synchronisation returns a `Change`, the state before
 //! it and the use; whether it needs a barrier, and which, is the backend encoder's to say (`vulkan/sync.zig`).
 const std = @import("std");
+const Aspect = @import("format.zig").Aspect;
 
 /// Ways a command uses a buffer.
 pub const Usage = enum {
@@ -114,12 +115,13 @@ pub fn partsOf(usages: TextureUsages) TextureUsages {
 }
 
 /// Subresources of a texture, in no backend's terms: `mips` levels from `mip`, `layers` array layers from `layer` (a 3D texture's
-/// one), every aspect.
+/// one), of `aspect` (a depth-stencil texture's depth or stencil alone, or every aspect).
 pub const Range = struct {
     mip: u32,
     mips: u32 = 1,
     layer: u32,
     layers: u32,
+    aspect: Aspect = .all,
 };
 
 /// A scope's use of a texture that may need synchronisation: what the texture held before it, the scope's usages, the backend
