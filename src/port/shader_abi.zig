@@ -146,6 +146,18 @@ pub const WgzSurfaceSourceComposition = extern struct {
     chain: c.WGPUChainedStruct,
 };
 
+/// The `sType` of `WgzDevicePipelineCache`.
+pub const s_type_pipeline_cache: c.WGPUSType = 0x7A47_0005;
+
+/// A pipeline cache for the device (docs/design/native-features.md, N9): chained to a `WGPUDeviceDescriptor`, it makes the device
+/// keep one, seeded with `size` bytes at `data` that an earlier device's `wgzDevicePipelineCacheData` returned (none: it starts
+/// empty). Bytes of another device or driver, or damaged ones, are ignored. Only the port reads it.
+pub const WgzDevicePipelineCache = extern struct {
+    chain: c.WGPUChainedStruct,
+    data: ?[*]const u8,
+    size: usize,
+};
+
 /// The system constants a DXIL entry point reads, which the D3D12 backend sets as root constants (`docs/design/d3d12-backend.md`,
 /// "Shaders": `dxil.System`).
 pub const WgzDxilSystem = enum(u32) {

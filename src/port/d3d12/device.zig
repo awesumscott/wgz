@@ -173,6 +173,11 @@ pub const Device = struct {
     /// handle, so they live until the fences are gone. Guarded by `wait_mutex`, which waits take with no core lock held.
     parked: std.ArrayList(d3d.c.HANDLE) = .empty,
     wait_mutex: object.Mutex = .{},
+    /// The pipeline library every pipeline state is looked up in and stored to (`openPipelineCache`), or null; the bytes it was
+    /// made from, which it reads for as long as it lives; and the lock its calls take, since pipelines are made on any thread.
+    library: ?*dc.ID3D12PipelineLibrary = null,
+    library_seed: []u8 = &.{},
+    library_mutex: object.Mutex = .{},
 
     /// Makes the device on `adapter` at feature level 11_0, with its queue, fences and the command signatures of indirect calls.
     /// The features asked for need nothing enabled on D3D12. A failure leaves nothing behind.
@@ -227,7 +232,16 @@ pub const Device = struct {
     /// The debug layer's messages the device keeps out of its log: that a clear's value is not the one its resource was made with
     /// (or that none was given). It is advice about speed, and the port cannot take it: WebGPU names a clear value per pass, not
     /// when the texture is made, and every lazy zero-fill is a clear too.
-    pub const quiet_messages = [_]dc.D3D12_MESSAGE_ID{ dc.D3D12_MESSAGE_ID_CLEARRENDERTARGETVIEW_MISMATCHINGCLEARVALUE, dc.D3D12_MESSAGE_ID_CLEARDEPTHSTENCILVIEW_MISMATCHINGCLEARVALUE };
+    /// The pipeline library's misses are no errors either: a state not in it yet, a store another thread made first, and a
+    /// library the driver will not read (another driver's), which starts empty instead.
+    pub const quiet_messages = [_]dc.D3D12_MESSAGE_ID{
+        dc.D3D12_MESSAGE_ID_CLEARRENDERTARGETVIEW_MISMATCHINGCLEARVALUE,
+        dc.D3D12_MESSAGE_ID_CLEARDEPTHSTENCILVIEW_MISMATCHINGCLEARVALUE,
+        dc.D3D12_MESSAGE_ID_LOADPIPELINE_NAMENOTFOUND,
+        dc.D3D12_MESSAGE_ID_STOREPIPELINE_DUPLICATENAME,
+        dc.D3D12_MESSAGE_ID_CREATEPIPELINELIBRARY_DRIVERVERSIONMISMATCH,
+        dc.D3D12_MESSAGE_ID_CREATEPIPELINELIBRARY_ADAPTERVERSIONMISMATCH,
+    };
 
     /// Keeps `quiet_messages` out of `q`'s storage. A failure leaves them in, which only logs warnings.
     fn quietClearValues(q: *dc.ID3D12InfoQueue) void {
@@ -312,8 +326,52 @@ pub const Device = struct {
         }
         self.lists.deinit(self.gpa);
         self.free.deinit(self.gpa);
+        if (self.library) |lib| d3d.release(lib);
+        self.gpa.free(self.library_seed);
         self.memory.deinit();
         self.closeUnstarted();
+    }
+
+    /// Makes the pipeline library every pipeline state is looked up in and stored to from then on, from `seed` (a library
+    /// `pipelineCacheData` serialised on a device of the same identity, or none). A seed the driver will not read gives an empty
+    /// library; a device without `ID3D12Device1`, or a library the driver cannot make, leaves the device without one.
+    pub fn openPipelineCache(self: *Device, seed: []const u8) void {
+        var raw: ?*anyopaque = null;
+        if (d3d.invoke(self.device, "QueryInterface", .{ &d3d.iid.ID3D12Device1, &raw }) < 0) return;
+        const device1: *dc.ID3D12Device1 = @ptrCast(@alignCast(raw.?));
+        defer d3d.release(device1);
+        const copy = self.gpa.dupe(u8, seed) catch return;
+        self.library = makeLibrary(device1, copy);
+        if (self.library != null) {
+            self.library_seed = copy;
+            return;
+        }
+        self.gpa.free(copy);
+        if (seed.len != 0) self.library = makeLibrary(device1, &.{});
+    }
+
+    fn makeLibrary(device1: *dc.ID3D12Device1, blob: []const u8) ?*dc.ID3D12PipelineLibrary {
+        var raw: ?*anyopaque = null;
+        d3d.call(device1, "CreatePipelineLibrary", .{ if (blob.len != 0) blob.ptr else null, blob.len, &d3d.iid.ID3D12PipelineLibrary, &raw }) catch return null;
+        return @ptrCast(@alignCast(raw.?));
+    }
+
+    /// The pipeline library serialised, allocated from `gpa`; empty without a library or when it cannot be serialised.
+    pub fn pipelineCacheData(self: *Device, gpa: Allocator) Allocator.Error![]u8 {
+        const lib = self.library orelse return &.{};
+        self.library_mutex.lock();
+        defer self.library_mutex.unlock();
+        const out = try gpa.alloc(u8, d3d.invoke(lib, "GetSerializedSize", .{}));
+        d3d.call(lib, "Serialize", .{ out.ptr, out.len }) catch {
+            gpa.free(out);
+            return &.{};
+        };
+        return out;
+    }
+
+    /// The pipeline library and its lock, as pipeline creation takes them.
+    fn pipelineLibrary(self: *Device) d3d_pipeline.Library {
+        return .{ .library = self.library, .mutex = &self.library_mutex };
     }
 
     /// Waits for the queue to finish everything (at once on a removed device). A failure is ignored: the device is going.
@@ -459,7 +517,7 @@ pub const Device = struct {
 
     /// The compute pipeline of entry point `index` of `module` over `l` (`d3d12/pipeline.zig`).
     pub fn createComputePipeline(self: *Device, module: *const hal.ShaderModule, index: usize, l: *const hal.PipelineLayout) hal.Error!ComputePipeline {
-        return d3d_pipeline.createComputePipeline(self.device, module, index, l);
+        return d3d_pipeline.createComputePipeline(self.device, self.pipelineLibrary(), module, index, l);
     }
 
     /// Releases a compute or a render pipeline (`p` is either).
@@ -469,7 +527,7 @@ pub const Device = struct {
 
     /// The render pipeline of `src` (`d3d12/pipeline.zig`).
     pub fn createRenderPipeline(self: *Device, src: *const render_pipeline.Source) (hal.Error || error{OutOfMemory})!RenderPipeline {
-        return d3d_pipeline.createRenderPipeline(self.device, src);
+        return d3d_pipeline.createRenderPipeline(self.device, self.pipelineLibrary(), src);
     }
 
     /// A query set of `count` timestamps: a timestamp query heap.

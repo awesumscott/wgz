@@ -125,6 +125,10 @@ pub const Config = struct {
     present_frees: bool = true,
     /// What a `Present` that is made answers (`DXGI_STATUS_OCCLUDED`, say).
     present_result: HRESULT = d3d.S_OK,
+    /// Whether a device answers for `ID3D12Device1`, which makes pipeline libraries.
+    device1: bool = true,
+    /// What `CreatePipelineLibrary` answers for a library it is given bytes of (another driver's, say), making none unless `S_OK`.
+    library_seed_result: HRESULT = d3d.S_OK,
 };
 
 /// What the fake saw.
@@ -256,6 +260,14 @@ pub const Seen = struct {
     indirect_records: u32 = 0,
     timestamps: u32 = 0,
     query_copies: u32 = 0,
+    /// Pipeline libraries live and made; the states the bytes of the last one made held (null for none); and the states looked
+    /// up and found, looked up and missed, and stored.
+    live_libraries: i32 = 0,
+    library_creates: u32 = 0,
+    last_library_seed: ?u32 = null,
+    library_loads: u32 = 0,
+    library_misses: u32 = 0,
+    library_stores: u32 = 0,
 };
 
 pub var config: Config = .{};
@@ -538,6 +550,11 @@ fn deviceRelease(this: [*c]dc.ID3D12Device) callconv(.c) c_ulong {
 }
 
 fn deviceQueryInterface(_: [*c]dc.ID3D12Device, riid: [*c]const dc.IID, out: [*c]?*anyopaque) callconv(.c) HRESULT {
+    if (config.device1 and d3d.sameGuid(riid, &d3d.iid.ID3D12Device1)) {
+        const i = take(&device1s);
+        out.* = &device1s[i].com;
+        return d3d.S_OK;
+    }
     if (!seen.debug_enabled or !d3d.sameGuid(riid, &d3d.iid.ID3D12InfoQueue)) return d3d.E_NOINTERFACE;
     const i = take(&info_queues);
     seen.live_info_queues += 1;
@@ -853,6 +870,131 @@ const device_vtbl: dc.ID3D12DeviceVtbl = .{
     .CreateGraphicsPipelineState = createGraphicsPipelineState,
     .CreateQueryHeap = createQueryHeap,
     .CreateCommandSignature = createCommandSignature,
+};
+
+// ---------------------------------------------------------------- pipeline libraries
+
+/// A device's `ID3D12Device1` interface: only `CreatePipelineLibrary` and `Release`, all the port asks of it.
+const Device1Obj = struct {
+    com: dc.ID3D12Device1 = .{ .lpVtbl = @constCast(&device1_vtbl) },
+    used: bool = false,
+};
+var device1s: [8]Device1Obj = @splat(.{});
+
+fn device1Release(this: [*c]dc.ID3D12Device1) callconv(.c) c_ulong {
+    const d = of(Device1Obj, this);
+    if (gpu.bad(!d.used, @src())) return 0;
+    d.used = false;
+    return 0;
+}
+
+/// The most states a fake library holds.
+const max_library_states = 32;
+
+/// A pipeline library: the names of the states stored in it, those of the bytes it was made from first.
+const LibraryObj = struct {
+    com: dc.ID3D12PipelineLibrary = .{ .lpVtbl = @constCast(&library_vtbl) },
+    used: bool = false,
+    names: [max_library_states][20]u16 = undefined,
+    count: u32 = 0,
+
+    fn find(self: *const LibraryObj, name: [*c]const u16) bool {
+        const want = std.mem.span(@as([*:0]const u16, @ptrCast(name)));
+        for (self.names[0..self.count]) |*n| if (std.mem.eql(u16, std.mem.sliceTo(n, 0), want)) return true;
+        return false;
+    }
+};
+var libraries: [4]LibraryObj = @splat(.{});
+
+/// The first bytes of a fake library's serialisation, which then holds its count of states and their names.
+const library_magic = "FAKELIB\x00";
+
+/// `CreatePipelineLibrary`: empty, or from the bytes `Serialize` wrote. Other bytes are a violation (the port hands the runtime
+/// only bytes its own header vouches for); bytes `Config.library_seed_result` refuses make none.
+fn createPipelineLibrary(_: [*c]dc.ID3D12Device1, blob: ?*const anyopaque, size: dc.SIZE_T, riid: [*c]const dc.IID, out: [*c]?*anyopaque) callconv(.c) HRESULT {
+    if (gpu.bad(!d3d.sameGuid(riid, &d3d.iid.ID3D12PipelineLibrary) or (size != 0) != (blob != null), @src())) return d3d.E_INVALIDARG;
+    if (fails("CreatePipelineLibrary")) return d3d.E_OUTOFMEMORY;
+    if (size != 0 and config.library_seed_result != d3d.S_OK) return config.library_seed_result;
+    const i = take(&libraries);
+    const lib = &libraries[i];
+    seen.last_library_seed = null;
+    if (size != 0) {
+        const bytes = @as([*]const u8, @ptrCast(blob.?))[0..size];
+        const count = if (bytes.len >= library_magic.len + 4) std.mem.readInt(u32, bytes[library_magic.len..][0..4], .little) else 0;
+        if (gpu.bad(!std.mem.startsWith(u8, bytes, library_magic) or count > max_library_states or bytes.len != library_magic.len + 4 + count * 40, @src())) {
+            lib.used = false;
+            return d3d.E_INVALIDARG;
+        }
+        @memcpy(std.mem.sliceAsBytes(lib.names[0..count]), bytes[library_magic.len + 4 ..]);
+        lib.count = count;
+        seen.last_library_seed = count;
+    }
+    seen.library_creates += 1;
+    seen.live_libraries += 1;
+    out.* = &lib.com;
+    return d3d.S_OK;
+}
+
+const device1_vtbl: dc.ID3D12Device1Vtbl = .{ .Release = device1Release, .CreatePipelineLibrary = createPipelineLibrary };
+
+fn libraryRelease(this: [*c]dc.ID3D12PipelineLibrary) callconv(.c) c_ulong {
+    return drop(of(LibraryObj, this), &seen.live_libraries);
+}
+
+/// A state stored under `name` is made again from `desc` (the fake keeps no compiled state); another name is `E_INVALIDARG`.
+fn loadGraphicsPipeline(this: [*c]dc.ID3D12PipelineLibrary, name: [*c]const u16, desc: [*c]const dc.D3D12_GRAPHICS_PIPELINE_STATE_DESC, riid: [*c]const dc.IID, out: [*c]?*anyopaque) callconv(.c) HRESULT {
+    if (!of(LibraryObj, this).find(name)) return libraryMiss();
+    seen.library_loads += 1;
+    return createGraphicsPipelineState(null, desc, riid, out);
+}
+
+fn loadComputePipeline(this: [*c]dc.ID3D12PipelineLibrary, name: [*c]const u16, desc: [*c]const dc.D3D12_COMPUTE_PIPELINE_STATE_DESC, riid: [*c]const dc.IID, out: [*c]?*anyopaque) callconv(.c) HRESULT {
+    if (!of(LibraryObj, this).find(name)) return libraryMiss();
+    seen.library_loads += 1;
+    return createComputePipelineState(null, desc, riid, out);
+}
+
+fn libraryMiss() HRESULT {
+    seen.library_misses += 1;
+    return d3d.E_INVALIDARG;
+}
+
+/// Stores a live state under a new name; a name it has is `E_INVALIDARG`, as the runtime answers.
+fn storePipeline(this: [*c]dc.ID3D12PipelineLibrary, name: [*c]const u16, state: [*c]dc.ID3D12PipelineState) callconv(.c) HRESULT {
+    const lib = of(LibraryObj, this);
+    if (gpu.bad(!of(PipelineObj, state).used or lib.count == max_library_states, @src())) return d3d.E_INVALIDARG;
+    if (lib.find(name)) return d3d.E_INVALIDARG;
+    const want = std.mem.span(@as([*:0]const u16, @ptrCast(name)));
+    if (gpu.bad(want.len >= 20, @src())) return d3d.E_INVALIDARG;
+    lib.names[lib.count] = @splat(0);
+    @memcpy(lib.names[lib.count][0..want.len], want);
+    lib.count += 1;
+    seen.library_stores += 1;
+    return d3d.S_OK;
+}
+
+fn librarySize(this: [*c]dc.ID3D12PipelineLibrary) callconv(.c) dc.SIZE_T {
+    return library_magic.len + 4 + of(LibraryObj, this).count * 40;
+}
+
+fn librarySerialize(this: [*c]dc.ID3D12PipelineLibrary, data: ?*anyopaque, size: dc.SIZE_T) callconv(.c) HRESULT {
+    const lib = of(LibraryObj, this);
+    if (gpu.bad(data == null or size != librarySize(this), @src())) return d3d.E_INVALIDARG;
+    if (fails("Serialize")) return d3d.E_OUTOFMEMORY;
+    const out = @as([*]u8, @ptrCast(data.?))[0..size];
+    @memcpy(out[0..library_magic.len], library_magic);
+    std.mem.writeInt(u32, out[library_magic.len..][0..4], lib.count, .little);
+    @memcpy(out[library_magic.len + 4 ..], std.mem.sliceAsBytes(lib.names[0..lib.count]));
+    return d3d.S_OK;
+}
+
+const library_vtbl: dc.ID3D12PipelineLibraryVtbl = .{
+    .Release = libraryRelease,
+    .StorePipeline = storePipeline,
+    .LoadGraphicsPipeline = loadGraphicsPipeline,
+    .LoadComputePipeline = loadComputePipeline,
+    .GetSerializedSize = librarySize,
+    .Serialize = librarySerialize,
 };
 
 fn queueRelease(this: [*c]dc.ID3D12CommandQueue) callconv(.c) c_ulong {
@@ -3705,6 +3847,8 @@ pub fn reset(c: Config) void {
     roots = @splat(.{});
     pipelines = @splat(.{});
     signatures = @splat(.{});
+    device1s = @splat(.{});
+    libraries = @splat(.{});
 }
 
 /// Sets every serial fence (a device's first) to read `value`, as the GPU would after finishing it; the signals up to it are
@@ -3753,7 +3897,7 @@ pub fn addMessageId(severity: dc.D3D12_MESSAGE_SEVERITY, id: dc.D3D12_MESSAGE_ID
 /// Whether nothing the fake made is alive and nothing broke a rule.
 pub fn expectNothingLive() !void {
     const t = std.testing;
-    inline for (.{ "live_factories", "live_adapters", "live_devices", "live_queues", "live_fences", "live_allocators", "live_lists", "live_info_queues", "live_dxgi_info_queues", "live_events", "live_swapchains", "live_resources", "live_descriptor_heaps", "live_heaps", "live_blobs", "live_root_signatures", "live_pipelines", "live_query_heaps", "live_command_signatures" }) |f| {
+    inline for (.{ "live_libraries", "live_factories", "live_adapters", "live_devices", "live_queues", "live_fences", "live_allocators", "live_lists", "live_info_queues", "live_dxgi_info_queues", "live_events", "live_swapchains", "live_resources", "live_descriptor_heaps", "live_heaps", "live_blobs", "live_root_signatures", "live_pipelines", "live_query_heaps", "live_command_signatures" }) |f| {
         t.expectEqual(@as(i32, 0), @field(seen, f)) catch |e| {
             std.debug.print("fake_d3d12: {s} = {d}\n", .{ f, @field(seen, f) });
             return e;

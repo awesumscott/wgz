@@ -107,6 +107,8 @@ pub const Device = struct {
     pass_skipped: bool = false,
     /// The sampler an unbound element of a sampler binding array holds (`nullSampler`), once one was needed.
     null_sampler: vc.VkSampler = null,
+    /// The pipeline cache every pipeline is made with (`openPipelineCache`), or null.
+    pipeline_cache: vc.VkPipelineCache = null,
 
     /// Creates the device on `adapter` with its queue, timeline and command pool, enabling the Vulkan features of the WebGPU
     /// `features` it was asked for. The memory sub-allocator is started by `initMemory` once the device is where it stays. A
@@ -165,9 +167,35 @@ pub const Device = struct {
         self.free_cmds.deinit(self.gpa);
         self.pools.deinit(self);
         if (self.null_sampler != null) self.fns.vkDestroySampler.?(self.handle, self.null_sampler, null);
+        if (self.pipeline_cache != null) self.fns.vkDestroyPipelineCache.?(self.handle, self.pipeline_cache, null);
         self.passes.deinit(self.gpa, &self.fns, self.handle);
         self.memory.deinit();
         self.closeUnstarted();
+    }
+
+    /// Makes the pipeline cache every pipeline is made with from then on, seeded with `seed` (data `pipelineCacheData` gave on a
+    /// device of the same identity, or none). A failure leaves the device without one, which makes pipelines as before.
+    pub fn openPipelineCache(self: *Device, seed: []const u8) void {
+        const info: vc.VkPipelineCacheCreateInfo = .{
+            .sType = vc.VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+            .initialDataSize = seed.len,
+            .pInitialData = if (seed.len != 0) seed.ptr else null,
+        };
+        var cache: vc.VkPipelineCache = null;
+        vk.call(self.fns.vkCreatePipelineCache, .{ self.handle, &info, null, &cache }) catch return;
+        self.pipeline_cache = cache;
+    }
+
+    /// The pipeline cache's data, allocated from `gpa`; empty without a cache or when the driver gives none.
+    pub fn pipelineCacheData(self: *Device, gpa: Allocator) Allocator.Error![]u8 {
+        if (self.pipeline_cache == null) return &.{};
+        var size: usize = 0;
+        _ = self.fns.vkGetPipelineCacheData.?(self.handle, self.pipeline_cache, &size, null);
+        const buf = try gpa.alloc(u8, size);
+        defer gpa.free(buf);
+        // `INCOMPLETE` (pipelines made in between grew the cache) still writes valid data, as much as fits.
+        const r = self.fns.vkGetPipelineCacheData.?(self.handle, self.pipeline_cache, &size, buf.ptr);
+        return gpa.dupe(u8, buf[0..if (r < 0) 0 else size]);
     }
 
     /// Waits for the device to finish everything (at once on a lost device). A failure is ignored: the device is going.

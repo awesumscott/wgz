@@ -993,6 +993,11 @@ pub const DeviceOptions = struct {
     /// Called once when the device is lost (see `LostCallback`); none by default.
     on_lost: ?LostCallback = null,
     on_lost_ctx: ?*anyopaque = null,
+    /// A pipeline cache for the device (native tier, docs/design/native-features.md, N9): null keeps none; otherwise the device
+    /// makes every pipeline with one, seeded with these bytes, which an earlier device's `pipelineCacheData` returned (empty: it
+    /// starts empty). Bytes from another device or driver, or damaged ones, are ignored. Only the port keeps a cache; elsewhere
+    /// this is ignored.
+    pipeline_cache: ?[]const u8 = null,
 };
 
 /// Entry point: creates adapters and surfaces.
@@ -1102,7 +1107,13 @@ pub const Adapter = struct {
         var it = wanted.iterator();
         while (it.next()) |f| : (nf += 1) feats[nf] = @backingInt(f);
         const state = try Pending(NonNull(c.WGPUDevice)).create();
+        var cache: shader_abi.WgzDevicePipelineCache = .{ .chain = .{ .next = null, .sType = shader_abi.s_type_pipeline_cache }, .data = null, .size = 0 };
+        if (opts.pipeline_cache) |bytes| {
+            cache.data = bytes.ptr;
+            cache.size = bytes.len;
+        }
         const dd: c.WGPUDeviceDescriptor = .{
+            .nextInChain = if (impl == .port and opts.pipeline_cache != null) &cache.chain else null,
             .label = sv(opts.label),
             .requiredFeatureCount = nf,
             .requiredFeatures = &feats,
@@ -1162,6 +1173,12 @@ pub const Device = struct {
     pub fn nativeLimits(self: Device) NativeLimits {
         if (comptime !Feature.multi_draw_indirect.possible()) return .{};
         return .{ .max_multi_draw_count = wgz_port.ext.deviceNativeLimits(self.handle).max_multi_draw_count };
+    }
+    /// The device's pipeline cache as bytes to keep for the next run's `DeviceOptions.pipeline_cache`, allocated from `gpa` (the
+    /// caller frees them); empty when the device keeps no cache, as everywhere but the port.
+    pub fn pipelineCacheData(self: Device, gpa: std.mem.Allocator) std.mem.Allocator.Error![]u8 {
+        if (impl != .port) return &.{};
+        return wgz_port.ext.devicePipelineCacheData(self.handle, gpa);
     }
     /// Pumps GPU work and callbacks (native only). With `wait`, blocks until the queue drains. Returns true when the queue is empty.
     pub fn poll(self: Device, wait: bool) bool {

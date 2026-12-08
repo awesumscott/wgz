@@ -126,8 +126,11 @@ test {
         _ = @import("d3d12/texture_tests.zig");
         _ = @import("d3d12/compute_tests.zig");
         _ = @import("d3d12/render_tests.zig");
+        _ = @import("d3d12/pipeline_cache_tests.zig");
     }
     _ = @import("object.zig");
+    _ = @import("pipeline_cache.zig");
+    _ = @import("vulkan/pipeline_cache_tests.zig");
     _ = @import("errors.zig");
     _ = @import("events.zig");
     _ = @import("adapter.zig");

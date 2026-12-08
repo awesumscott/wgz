@@ -129,6 +129,8 @@ pub const Tables = struct { views: ?u8 = null, samplers: ?u8 = null };
 /// immediates are (null without).
 pub const PipelineLayout = struct {
     root: *dc.ID3D12RootSignature,
+    /// The hash of the root signature's serialised bytes, which names it in a pipeline state's key in the pipeline library.
+    root_hash: u64 = 0,
     groups: [layout.max_groups]Tables = @splat(.{}),
     system: u8,
     immediates: ?u8 = null,
@@ -201,6 +203,8 @@ pub fn createPipelineLayout(gpa: Allocator, entry_points: *const d3d.Entry, devi
     if (errors != null) d3d.release(errors);
     try d3d.check(made);
     defer d3d.release(blob);
+    const bytes: [*]const u8 = @ptrCast(d3d.invoke(blob, "GetBufferPointer", .{}));
+    out.root_hash = std.hash.Wyhash.hash(0, bytes[0..d3d.invoke(blob, "GetBufferSize", .{})]);
     var raw: ?*anyopaque = null;
     try d3d.call(device, "CreateRootSignature", .{ @as(dc.UINT, 0), d3d.invoke(blob, "GetBufferPointer", .{}), d3d.invoke(blob, "GetBufferSize", .{}), &d3d.iid.ID3D12RootSignature, &raw });
     out.root = @ptrCast(@alignCast(raw.?));

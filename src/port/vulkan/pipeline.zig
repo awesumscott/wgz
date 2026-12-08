@@ -33,7 +33,7 @@ pub fn createComputePipeline(dev: *Device, module: *const hal.ShaderModule, entr
         .basePipelineIndex = -1,
     };
     var handle: vc.VkPipeline = null;
-    try vk.call(dev.fns.vkCreateComputePipelines, .{ dev.handle, null, 1, &info, null, &handle });
+    try vk.call(dev.fns.vkCreateComputePipelines, .{ dev.handle, dev.pipeline_cache, 1, &info, null, &handle });
     return .{ .handle = handle };
 }
 
@@ -327,7 +327,7 @@ pub fn createRenderPipeline(dev: *Device, src: *const render_pipeline.Source) (h
         .basePipelineIndex = -1,
     };
     var handle: vc.VkPipeline = null;
-    try vk.call(dev.fns.vkCreateGraphicsPipelines, .{ dev.handle, null, 1, &info, null, &handle });
+    try vk.call(dev.fns.vkCreateGraphicsPipelines, .{ dev.handle, dev.pipeline_cache, 1, &info, null, &handle });
     return .{ .handle = handle };
 }
 

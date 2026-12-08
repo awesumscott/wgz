@@ -11,6 +11,7 @@ const d3d = @import("../d3d12.zig");
 const hal = @import("../hal.zig");
 const format = @import("../format.zig");
 const render_pipeline = @import("../render_pipeline.zig");
+const object = @import("../object.zig");
 
 const Allocator = std.mem.Allocator;
 const dc = d3d.c;
@@ -97,15 +98,84 @@ pub fn commandSignature(device: *dc.ID3D12Device, kind: IndirectKind, root: ?*dc
     return @ptrCast(@alignCast(raw.?));
 }
 
-/// The compute pipeline of entry point `index` of `module` over `layout`, made on `device`.
-pub fn createComputePipeline(device: *dc.ID3D12Device, module: *const hal.ShaderModule, index: usize, layout: *const hal.PipelineLayout) hal.Error!ComputePipeline {
+// ---------------------------------------------------------------- the pipeline library
+
+/// The device's pipeline library (docs/design/native-features.md, N9) and the lock its calls take: a pipeline state is looked up
+/// in it before it is made and stored in it after. Without a library every state is made.
+pub const Library = struct {
+    library: ?*dc.ID3D12PipelineLibrary = null,
+    mutex: *object.Mutex,
+};
+
+/// The name a pipeline state of key `key` has in the library: `wgz` and the key in hex, as a wide string.
+pub fn stateName(key: u64) [20]u16 {
+    var text: [20]u8 = undefined;
+    _ = std.fmt.bufPrint(&text, "wgz{x:0>16}\x00", .{key}) catch unreachable;
+    var out: [20]u16 = undefined;
+    for (text, &out) |ch, *w| w.* = ch;
+    return out;
+}
+
+/// Adds every field of `v` that is not a pointer to `h`, in order: what a pointer points at is the caller's to add.
+fn hashPlain(h: *std.hash.Wyhash, v: anytype) void {
+    switch (@typeInfo(@TypeOf(v))) {
+        .@"struct" => |s| inline for (s.field_names) |f| hashPlain(h, @field(v, f)),
+        .array => for (v) |e| hashPlain(h, e),
+        .pointer, .optional => {},
+        else => h.update(std.mem.asBytes(&v)),
+    }
+}
+
+/// The key of a pipeline state of `desc` made over a root signature whose bytes hash to `root_hash`: its fields, its shaders' bytes
+/// and its input layout.
+pub fn stateKey(desc: anytype, root_hash: u64) u64 {
+    var h: std.hash.Wyhash = .init(root_hash);
+    hashPlain(&h, desc.*);
+    if (@typeInfo(@TypeOf(desc)).pointer.child == dc.D3D12_COMPUTE_PIPELINE_STATE_DESC) {
+        h.update(bytecodeBytes(desc.CS));
+    } else {
+        h.update(bytecodeBytes(desc.VS));
+        h.update(bytecodeBytes(desc.PS));
+        for (0..desc.InputLayout.NumElements) |i| hashPlain(&h, desc.InputLayout.pInputElementDescs[i]);
+    }
+    return h.final();
+}
+
+fn bytecodeBytes(b: dc.D3D12_SHADER_BYTECODE) []const u8 {
+    if (b.BytecodeLength == 0) return "";
+    return @as([*]const u8, @ptrCast(b.pShaderBytecode.?))[0..b.BytecodeLength];
+}
+
+/// The pipeline state of `desc` (a compute or a graphics description) over a root signature whose bytes hash to `root_hash`: the
+/// library's when it has one by that key, else made on `device` and stored in the library. A store that fails (another thread
+/// stored the same state first) leaves the state as made.
+fn pipelineState(device: *dc.ID3D12Device, lib: Library, desc: anytype, root_hash: u64) hal.Error!*dc.ID3D12PipelineState {
+    const compute = @typeInfo(@TypeOf(desc)).pointer.child == dc.D3D12_COMPUTE_PIPELINE_STATE_DESC;
+    var raw: ?*anyopaque = null;
+    const name = if (lib.library != null) stateName(stateKey(desc, root_hash)) else undefined;
+    if (lib.library) |l| {
+        lib.mutex.lock();
+        const loaded = d3d.invoke(l, if (compute) "LoadComputePipeline" else "LoadGraphicsPipeline", .{ &name, desc, &d3d.iid.ID3D12PipelineState, &raw });
+        lib.mutex.unlock();
+        if (loaded >= 0) return @ptrCast(@alignCast(raw.?));
+    }
+    try d3d.call(device, if (compute) "CreateComputePipelineState" else "CreateGraphicsPipelineState", .{ desc, &d3d.iid.ID3D12PipelineState, &raw });
+    const state: *dc.ID3D12PipelineState = @ptrCast(@alignCast(raw.?));
+    if (lib.library) |l| {
+        lib.mutex.lock();
+        _ = d3d.invoke(l, "StorePipeline", .{ &name, state });
+        lib.mutex.unlock();
+    }
+    return state;
+}
+
+/// The compute pipeline of entry point `index` of `module` over `layout`, made on `device` or taken from `lib`.
+pub fn createComputePipeline(device: *dc.ID3D12Device, lib: Library, module: *const hal.ShaderModule, index: usize, layout: *const hal.PipelineLayout) hal.Error!ComputePipeline {
     const entry = module.d3d12.entries[index];
     const l = &layout.d3d12;
     var desc: dc.D3D12_COMPUTE_PIPELINE_STATE_DESC = .{ .pRootSignature = l.root };
     desc.CS = .{ .pShaderBytecode = entry.bytes.ptr, .BytecodeLength = entry.bytes.len };
-    var raw: ?*anyopaque = null;
-    try d3d.call(device, "CreateComputePipelineState", .{ &desc, &d3d.iid.ID3D12PipelineState, &raw });
-    var out: ComputePipeline = .{ .state = @ptrCast(@alignCast(raw.?)), .root = l.root, .dispatch_constants = if (entry.system == .dispatch) l.system else null };
+    var out: ComputePipeline = .{ .state = try pipelineState(device, lib, &desc, l.root_hash), .root = l.root, .dispatch_constants = if (entry.system == .dispatch) l.system else null };
     errdefer d3d.release(out.state);
     if (out.dispatch_constants) |param| out.signature = try commandSignature(device, .dispatch, l.root, param);
     return out;
@@ -363,12 +433,13 @@ pub fn renderDescription(src: *const render_pipeline.Source, elements: *[max_att
     return desc;
 }
 
-/// The render pipeline of `src` (valid), made on `device`: one state, and a second cutting strips at `0xFFFF` for a strip
-/// pipeline that names no strip index format. A failure leaves nothing behind.
-pub fn createRenderPipeline(device: *dc.ID3D12Device, src: *const render_pipeline.Source) hal.Error!RenderPipeline {
+/// The render pipeline of `src` (valid), made on `device` or taken from `lib`: one state, and a second cutting strips at `0xFFFF`
+/// for a strip pipeline that names no strip index format. A failure leaves nothing behind.
+pub fn createRenderPipeline(device: *dc.ID3D12Device, lib: Library, src: *const render_pipeline.Source) hal.Error!RenderPipeline {
     var elements: [max_attributes]dc.D3D12_INPUT_ELEMENT_DESC = undefined;
     var desc = renderDescription(src, &elements);
-    const state = try makeState(device, &desc);
+    const root_hash = src.layout.d3d12.root_hash;
+    const state = try pipelineState(device, lib, &desc, root_hash);
     errdefer d3d.release(state);
     var out: RenderPipeline = .{
         .state = state,
@@ -379,7 +450,7 @@ pub fn createRenderPipeline(device: *dc.ID3D12Device, src: *const render_pipelin
     for (src.buffers, 0..) |b, slot| out.strides[slot] = @intCast(b.arrayStride);
     if (src.restart and src.strip_index == null) {
         desc.IBStripCutValue = cutValue(true, .uint16);
-        out.state16 = try makeState(device, &desc);
+        out.state16 = try pipelineState(device, lib, &desc, root_hash);
     }
     errdefer if (out.state16) |s| d3d.release(s);
     if (out.draw_constants) |param| {
@@ -388,12 +459,6 @@ pub fn createRenderPipeline(device: *dc.ID3D12Device, src: *const render_pipelin
         out.signatures = .{ draw, try commandSignature(device, .draw_indexed, out.root, param) };
     }
     return out;
-}
-
-fn makeState(device: *dc.ID3D12Device, desc: *const dc.D3D12_GRAPHICS_PIPELINE_STATE_DESC) hal.Error!*dc.ID3D12PipelineState {
-    var raw: ?*anyopaque = null;
-    try d3d.call(device, "CreateGraphicsPipelineState", .{ desc, &d3d.iid.ID3D12PipelineState, &raw });
-    return @ptrCast(@alignCast(raw.?));
 }
 
 /// Releases a render pipeline's state objects and command signatures.

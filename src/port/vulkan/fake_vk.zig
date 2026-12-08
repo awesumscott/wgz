@@ -68,6 +68,8 @@ pub const Config = struct {
     /// What `vkCreateRenderPass` and `vkCreateFramebuffer` answer.
     create_render_pass: vc.VkResult = vc.VK_SUCCESS,
     create_framebuffer: vc.VkResult = vc.VK_SUCCESS,
+    /// What `vkCreatePipelineCache` answers; an error makes no cache.
+    create_pipeline_cache: vc.VkResult = vc.VK_SUCCESS,
     /// What `vkAcquireNextImageKHR` and `vkQueuePresentKHR` answer, for as long as it is not `SUCCESS`: an error code fails the call;
     /// `SUBOPTIMAL_KHR` lets the call work and then says so. Tests change it between frames.
     acquire_result: vc.VkResult = vc.VK_SUCCESS,
@@ -334,6 +336,13 @@ pub const Seen = struct {
     /// Query pools: live now, made, the create info of the last (type and count), and what executed: queries reset and result
     /// copies (the timestamps written are `gpu.log`'s).
     live_query_pools: i32 = 0,
+    /// Pipeline caches: live now and made; the pipelines a seed carried (`fakeCacheData`) at the last creation, null when it had
+    /// none; and the pipelines made with a cache and without one.
+    live_pipeline_caches: i32 = 0,
+    pipeline_cache_creates: u32 = 0,
+    last_cache_seed: ?u32 = null,
+    pipelines_cached: u32 = 0,
+    pipelines_uncached: u32 = 0,
     query_pool_creates: u32 = 0,
     last_query_pool_type: vc.VkQueryType = 0,
     last_query_pool_count: u32 = 0,
@@ -527,6 +536,7 @@ pub fn reset(c: Config) void {
     framebuffers = @splat(.{});
     samplers = @splat(.{});
     query_pools = @splat(.{});
+    pipeline_caches = @splat(.{});
     ts_clock = 0;
 }
 
@@ -735,6 +745,7 @@ const Tag = enum(usize) {
     render_pass = 0x110_0000,
     framebuffer = 0x120_0000,
     query_pool = 0x130_0000,
+    pipeline_cache = 0x140_0000,
 };
 
 fn handle(comptime T: type, tag: usize) T {
@@ -2062,8 +2073,9 @@ const impl = struct {
         seen.image_descriptor_writes += 1;
     }
 
-    pub fn vkCreateComputePipelines(_: vc.VkDevice, _: vc.VkPipelineCache, count: u32, infos: [*c]const vc.VkComputePipelineCreateInfo, _: [*c]const vc.VkAllocationCallbacks, out: [*c]vc.VkPipeline) callconv(.c) vc.VkResult {
+    pub fn vkCreateComputePipelines(_: vc.VkDevice, cache: vc.VkPipelineCache, count: u32, infos: [*c]const vc.VkComputePipelineCreateInfo, _: [*c]const vc.VkAllocationCallbacks, out: [*c]vc.VkPipeline) callconv(.c) vc.VkResult {
         if (failNow()) return config.fail_result;
+        useCache(cache);
         if (gpu.bad(count != 1, @src())) return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
         const info = infos[0];
         const i = freeSlot(&pipelines) orelse return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -2126,8 +2138,9 @@ const impl = struct {
 
     // ------------------------------------------------------------ graphics pipelines and draws
 
-    pub fn vkCreateGraphicsPipelines(_: vc.VkDevice, _: vc.VkPipelineCache, count: u32, infos: [*c]const vc.VkGraphicsPipelineCreateInfo, _: [*c]const vc.VkAllocationCallbacks, out: [*c]vc.VkPipeline) callconv(.c) vc.VkResult {
+    pub fn vkCreateGraphicsPipelines(_: vc.VkDevice, cache: vc.VkPipelineCache, count: u32, infos: [*c]const vc.VkGraphicsPipelineCreateInfo, _: [*c]const vc.VkAllocationCallbacks, out: [*c]vc.VkPipeline) callconv(.c) vc.VkResult {
         if (failNow()) return config.fail_result;
+        useCache(cache);
         if (gpu.bad(count != 1, @src())) return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
         const info = infos[0];
         const i = freeSlot(&pipelines) orelse return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -2364,6 +2377,48 @@ const impl = struct {
     }
 
     // ------------------------------------------------------------ query pools
+
+    /// A pipeline cache, seeded with data `vkGetPipelineCacheData` gave (`fakeCacheData`) or none. Data that is not the fake's is
+    /// a violation: the port hands the driver only data its own header vouches for.
+    pub fn vkCreatePipelineCache(_: vc.VkDevice, info: [*c]const vc.VkPipelineCacheCreateInfo, _: [*c]const vc.VkAllocationCallbacks, out: [*c]vc.VkPipelineCache) callconv(.c) vc.VkResult {
+        if (config.create_pipeline_cache != vc.VK_SUCCESS) return config.create_pipeline_cache;
+        const i = freeSlot(&pipeline_caches) orelse return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
+        const in = info.*;
+        var seed: ?u32 = null;
+        if (in.initialDataSize != 0) {
+            const bytes = @as([*]const u8, @ptrCast(in.pInitialData.?))[0..in.initialDataSize];
+            if (gpu.bad(bytes.len != fake_cache_len or !std.mem.eql(u8, bytes[0..fake_cache_header.len], &fake_cache_header), @src())) return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
+            seed = std.mem.readInt(u32, bytes[fake_cache_header.len..][0..4], .little);
+        }
+        pipeline_caches[i] = .{ .used = true, .pipelines = seed orelse 0 };
+        seen.last_cache_seed = seed;
+        seen.pipeline_cache_creates += 1;
+        seen.live_pipeline_caches += 1;
+        out.* = handle(vc.VkPipelineCache, pipeline_cache_tag + i * 8);
+        return vc.VK_SUCCESS;
+    }
+
+    pub fn vkDestroyPipelineCache(_: vc.VkDevice, cache: vc.VkPipelineCache, _: [*c]const vc.VkAllocationCallbacks) callconv(.c) void {
+        const i = slotOf(cache, pipeline_cache_tag);
+        if (gpu.bad(!pipeline_caches[i].used, @src())) return;
+        pipeline_caches[i] = .{};
+        seen.live_pipeline_caches -= 1;
+    }
+
+    /// The cache's data (`fakeCacheData`): Vulkan's two calls, `INCOMPLETE` with no bytes when the room is short.
+    pub fn vkGetPipelineCacheData(_: vc.VkDevice, cache: vc.VkPipelineCache, size: [*c]usize, data: ?*anyopaque) callconv(.c) vc.VkResult {
+        const i = slotOf(cache, pipeline_cache_tag);
+        if (gpu.bad(!pipeline_caches[i].used, @src())) return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
+        const out = data orelse {
+            size.* = fake_cache_len;
+            return vc.VK_SUCCESS;
+        };
+        if (gpu.bad(size.* < fake_cache_len, @src())) return vc.VK_INCOMPLETE;
+        const bytes: *[fake_cache_len]u8 = @ptrCast(out);
+        bytes.* = fakeCacheData(pipeline_caches[i].pipelines);
+        size.* = fake_cache_len;
+        return vc.VK_SUCCESS;
+    }
 
     pub fn vkCreateQueryPool(_: vc.VkDevice, info: [*c]const vc.VkQueryPoolCreateInfo, _: [*c]const vc.VkAllocationCallbacks, out: [*c]vc.VkQueryPool) callconv(.c) vc.VkResult {
         if (failNow()) return config.fail_result;
@@ -3204,6 +3259,43 @@ pub fn descriptorBytes(set: usize, binding: u32) ?[]u8 {
         return gpu.bufferBytes(w.buffer.buffer, w.buffer.offset, w.buffer.range);
     }
     return null;
+}
+
+const pipeline_cache_tag = @backingInt(Tag.pipeline_cache);
+
+/// A pipeline cache: the pipelines made with it, those of its seed among them.
+const PipelineCache = struct { used: bool = false, pipelines: u32 = 0 };
+var pipeline_caches: [4]PipelineCache = @splat(.{});
+
+/// The header of the fake's cache data: Vulkan's (32 bytes, version one), the fake's vendor, device and cache UUID.
+const fake_cache_header = blk: {
+    var h: [32]u8 = @splat(0);
+    std.mem.writeInt(u32, h[0..4], 32, .little);
+    std.mem.writeInt(u32, h[4..8], vc.VK_PIPELINE_CACHE_HEADER_VERSION_ONE, .little);
+    @memcpy(h[16..32], "wgz fake cache!!");
+    break :blk h;
+};
+/// The fake's cache data: the header, then how many pipelines were made with the cache.
+const fake_cache_len = fake_cache_header.len + 4;
+
+/// The data of a cache that has made `count` pipelines.
+pub fn fakeCacheData(count: u32) [fake_cache_len]u8 {
+    var out: [fake_cache_len]u8 = undefined;
+    @memcpy(out[0..fake_cache_header.len], &fake_cache_header);
+    std.mem.writeInt(u32, out[fake_cache_header.len..][0..4], count, .little);
+    return out;
+}
+
+/// Counts a pipeline made with `cache` (a live one) or without one.
+fn useCache(cache: vc.VkPipelineCache) void {
+    if (cache == null) {
+        seen.pipelines_uncached += 1;
+        return;
+    }
+    const i = slotOf(cache, pipeline_cache_tag);
+    if (gpu.bad(!pipeline_caches[i].used, @src())) return;
+    pipeline_caches[i].pipelines += 1;
+    seen.pipelines_cached += 1;
 }
 
 const max_queries = 4096;

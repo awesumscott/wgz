@@ -30,6 +30,8 @@ const surface_mod = @import("surface.zig");
 const query_mod = @import("query.zig");
 const indirect = @import("indirect.zig");
 const layout_mod = @import("layout.zig");
+const pipeline_cache = @import("pipeline_cache.zig");
+const abi = @import("shader_abi");
 const Instance = @import("instance.zig").Instance;
 
 const Allocator = std.mem.Allocator;
@@ -178,6 +180,8 @@ pub const Device = struct {
     waits_failed: bool = false,
     /// The pre-pass of indirect draws and dispatches, made at the first submission that needs it. Guarded by the mutex.
     prepass: indirect.Prepass = .{},
+    /// When the device keeps a pipeline cache (`WgzDevicePipelineCache`), the `pipeline_cache.identityHash` of its adapter.
+    pipeline_cache: ?u64 = null,
 
     pub const kind: object.Kind = .device;
 
@@ -216,9 +220,35 @@ pub const Device = struct {
             return e;
         };
         errdefer self.hal.close();
+        if (cacheSeed(desc)) |seed| {
+            const id = pipeline_cache.identityHash(adapter.hal.identity());
+            self.hal.openPipelineCache(pipeline_cache.unwrap(id, seed) orelse &.{});
+            self.pipeline_cache = id;
+        }
         try inst.registerDevice(self);
         object.retain(adapter);
         return self;
+    }
+
+    /// The bytes of the `WgzDevicePipelineCache` chained to `desc` (empty for none), or null when there is none: the device keeps
+    /// no cache.
+    fn cacheSeed(desc: *const c.WGPUDeviceDescriptor) ?[]const u8 {
+        var node: ?*const c.WGPUChainedStruct = desc.nextInChain;
+        while (node) |n| : (node = n.next) {
+            if (n.sType != abi.s_type_pipeline_cache) continue;
+            const ext: *const abi.WgzDevicePipelineCache = @ptrCast(@alignCast(n));
+            return if (ext.data) |p| p[0..ext.size] else &.{};
+        }
+        return null;
+    }
+
+    /// The device's pipeline cache as a consumer keeps it (`pipeline_cache.wrap`), allocated from `out`; empty when the device
+    /// keeps none.
+    pub fn pipelineCacheData(self: *Device, out: Allocator) Allocator.Error![]u8 {
+        const id = self.pipeline_cache orelse return &.{};
+        const data = try self.hal.pipelineCacheData(self.gpa());
+        defer self.gpa().free(data);
+        return pipeline_cache.wrap(out, id, data);
     }
 
     /// Frees the device once its last reference is gone: waits for the GPU, reports `Destroyed` to a loss callback that has not

@@ -90,3 +90,9 @@ fn multiDraw(comptime op: []const u8, comptime what: encoder_mod.IndirectKind, p
 pub fn deviceNativeLimits(device: c.WGPUDevice) adapter_mod.NativeLimits {
     return object.cast(Device, device, "wgzDeviceNativeLimits").native_limits;
 }
+
+/// The pipeline cache of `device` as the bytes a consumer keeps for a later device's `WgzDevicePipelineCache`, allocated from
+/// `gpa`; empty when the device was made without one (docs/design/native-features.md, N9).
+pub fn devicePipelineCacheData(device: c.WGPUDevice, gpa: std.mem.Allocator) std.mem.Allocator.Error![]u8 {
+    return object.cast(Device, device, "wgzDevicePipelineCacheData").pipelineCacheData(gpa);
+}

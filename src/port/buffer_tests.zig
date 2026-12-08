@@ -74,6 +74,11 @@ pub const Rig = struct {
 
     /// As `initOn`, with the device requested with `features`.
     pub fn initWith(self: *Rig, cfg: fake.Config, parent: std.mem.Allocator, leak_check: bool, features: []const c.WGPUFeatureName) !void {
+        try self.initChained(cfg, parent, leak_check, features, null);
+    }
+
+    /// As `initWith`, with `chain` as the device descriptor's `nextInChain`.
+    pub fn initChained(self: *Rig, cfg: fake.Config, parent: std.mem.Allocator, leak_check: bool, features: []const c.WGPUFeatureName, chain: ?*const c.WGPUChainedStruct) !void {
         var config = cfg;
         if (config.devices.len == 0) config.devices = &.{dt.fakeDevice("gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)};
         fake.reset(config);
@@ -89,6 +94,7 @@ pub const Rig = struct {
         var desc = self.dev_result.descriptor(process);
         desc.requiredFeatureCount = features.len;
         desc.requiredFeatures = features.ptr;
+        desc.nextInChain = @constCast(chain);
         _ = port.wgpuAdapterRequestDevice(self.adapter, &desc, self.dev_result.info(process));
         self.pump();
         try dt.eq(c.WGPURequestDeviceStatus_Success, self.dev_result.status);
@@ -178,6 +184,7 @@ pub fn expectNothingLive() !void {
     try t.expectEqual(@as(i32, 0), fake.seen.live_pipelines);
     try t.expectEqual(@as(i32, 0), fake.seen.live_samplers);
     try t.expectEqual(@as(i32, 0), fake.seen.live_query_pools);
+    try t.expectEqual(@as(i32, 0), fake.seen.live_pipeline_caches);
     try t.expectEqual(@as(i32, 0), fake.seen.live_render_passes);
     try t.expectEqual(@as(i32, 0), fake.seen.live_framebuffers);
     if (gpu.log.violations != 0) std.debug.print("the fake driver counted {d} violations, the last at line {d} of a fake (vulkan/fake_vk.zig or fake/gpu.zig)\n", .{ gpu.log.violations, gpu.log.last_violation_line });

@@ -746,6 +746,21 @@ pub const Device = union(Backend) {
         }
     }
 
+    /// Makes the pipeline cache every pipeline is made with from then on (docs/design/native-features.md, N9), seeded with the
+    /// backend's `seed` (`pipeline_cache.unwrap` vouched for it, or none). A failure leaves the device without one.
+    pub fn openPipelineCache(self: *Device, seed: []const u8) void {
+        switch (self.*) {
+            inline else => |*b| b.openPipelineCache(seed),
+        }
+    }
+
+    /// The pipeline cache's data, allocated from `gpa`: what `openPipelineCache` takes as a seed. Empty without a cache.
+    pub fn pipelineCacheData(self: *Device, gpa: Allocator) Allocator.Error![]u8 {
+        return switch (self.*) {
+            inline else => |*b| b.pipelineCacheData(gpa),
+        };
+    }
+
     /// Waits for the device to finish everything; a failure is ignored (the device is going).
     pub fn waitIdle(self: *Device) void {
         switch (self.*) {

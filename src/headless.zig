@@ -130,6 +130,8 @@ pub const Options = struct {
     optional_features: []const gpu.Feature = &.{},
     /// An instance to use instead of a new one; `Headless` takes it over and releases it, also when `init` fails.
     instance: ?gpu.Instance = null,
+    /// `DeviceOptions.pipeline_cache`: null keeps no pipeline cache.
+    pipeline_cache: ?[]const u8 = null,
 };
 
 /// Errors from `Headless.init` beyond the thin API's own.
@@ -195,6 +197,7 @@ pub fn init(self: *Headless, opts: Options) InitError!void {
         .on_error_ctx = self,
         .on_lost = onLost,
         .on_lost_ctx = self,
+        .pipeline_cache = opts.pipeline_cache,
     });
     self.queue = self.device.queue();
 }

@@ -75,7 +75,11 @@ test "render a triangle to a texture and read pixels back" {
     var h: Headless = undefined;
     try startHeadless(&h, .{});
     defer h.deinit();
+    try drawTriangle(&h);
+}
 
+/// Draws `tri` into a 64x64 texture on `h`'s device and checks a pixel inside it and one outside.
+fn drawTriangle(h: *Headless) !void {
     const tex = try h.device.createTexture(.{
         .size = .{ .width = 64, .height = 64 },
         .format = .rgba8_unorm,
@@ -207,7 +211,11 @@ fn computeRoundTrip(opts: Headless.Options) !void {
     var h: Headless = undefined;
     try startHeadless(&h, opts);
     defer h.deinit();
+    try computeRoundTripOn(&h);
+}
 
+/// The round trip of `compute_round_trip` on `h`'s device: each of 32 words becomes twice itself plus one.
+fn computeRoundTripOn(h: *Headless) !void {
     const module = try h.device.createShaderModule(.{ .code = wgz_shaders.compute_round_trip });
     defer module.deinit();
     const pipe = try h.device.createComputePipeline(.{ .module = module, .entry_point = "main" });
@@ -1393,6 +1401,34 @@ const presence = [_]struct { name: []const u8, backend: gpu.BackendType, feature
     .{ .name = "Arc(TM) 140T", .backend = .d3d12, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .texture_formats_tier1, .texture_formats_tier2, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count, .binding_arrays } },
     .{ .name = "Microsoft Basic Render Driver", .backend = .d3d12, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .texture_formats_tier1, .texture_formats_tier2, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count, .binding_arrays } },
 };
+
+test "pipeline cache: a device's cache seeds the next, whose pipelines work as before, and damaged bytes are ignored" {
+    var first: Headless = undefined;
+    try startHeadless(&first, .{ .pipeline_cache = &.{} });
+    try computeRoundTripOn(&first);
+    try drawTriangle(&first);
+    const bytes = try first.device.pipelineCacheData(alloc);
+    defer alloc.free(bytes);
+    first.deinit();
+    // Off the port there is no cache. On it the bytes hold the driver's data behind wgz's 32-byte header.
+    if (gpu.impl != .port) return std.testing.expectEqual(@as(usize, 0), bytes.len);
+    try std.testing.expect(bytes.len > 32);
+
+    const damaged = try alloc.dupe(u8, bytes);
+    defer alloc.free(damaged);
+    damaged[damaged.len / 2] ^= 0x55;
+    for ([_][]const u8{ bytes, damaged }) |seed| {
+        var next: Headless = undefined;
+        try startHeadless(&next, .{ .pipeline_cache = seed });
+        defer next.deinit();
+        try computeRoundTripOn(&next);
+        try drawTriangle(&next);
+        const again = try next.device.pipelineCacheData(alloc);
+        defer alloc.free(again);
+        try std.testing.expect(again.len > 32);
+        try std.testing.expectEqual(@as(usize, 0), next.error_count);
+    }
+}
 
 test "the port reports the presence table's features on lavapipe, the Arc and WARP" {
     if (gpu.impl != .port) return error.SkipZigTest;

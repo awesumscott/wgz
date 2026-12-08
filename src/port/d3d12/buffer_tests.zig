@@ -47,6 +47,11 @@ pub const Rig = struct {
 
     /// On `inst` (whose reference it takes), the adapter `options` selects.
     pub fn initOn(self: *Rig, inst: *instance_mod.Instance, options: c.WGPURequestAdapterOptions) !void {
+        try self.initChained(inst, options, null);
+    }
+
+    /// As `initOn`, with `chain` as the device descriptor's `nextInChain`.
+    pub fn initChained(self: *Rig, inst: *instance_mod.Instance, options: c.WGPURequestAdapterOptions, chain: ?*const c.WGPUChainedStruct) !void {
         self.inst = inst;
         errdefer inst.releasePublic();
         var ar: dt.AdapterResult = .{};
@@ -61,6 +66,7 @@ pub const Rig = struct {
         const features = [_]c.WGPUFeatureName{ @backingInt(Feature.immediates), @backingInt(Feature.binding_arrays) };
         desc.requiredFeatureCount = features.len;
         desc.requiredFeatures = &features;
+        desc.nextInChain = @constCast(chain);
         _ = ar.adapterPtr().requestDevice(&desc, self.result.info(spontaneous));
         try eq(c.WGPURequestDeviceStatus_Success, self.result.status);
         self.dev = self.result.device;
