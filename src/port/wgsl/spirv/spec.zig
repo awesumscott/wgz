@@ -155,6 +155,7 @@ pub const StorageClass = enum(u32) {
     Workgroup = 4,
     Private = 6,
     Function = 7,
+    PushConstant = 9,
     StorageBuffer = 12,
 };
 

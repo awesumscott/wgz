@@ -37,6 +37,10 @@ pub const max_size: u64 = 0xffffffff;
 /// The biggest size in bytes of an array or a struct that naga accepts (the stricter verdict wins).
 pub const max_naga_size: u64 = 0x40000000;
 
+/// The size in bytes of the `immediate` address space: WebGPU's default `maxImmediateSize`, which wgz fixes
+/// (docs/design/native-features.md, "Query and degrade"). Tint leaves the limit to the API; the front end holds a type to it.
+pub const max_immediate_size: u64 = 64;
+
 /// The biggest `@workgroup_size` component naga accepts (Tint has no such limit; the stricter verdict wins).
 pub const max_workgroup_size: u64 = 16384;
 
@@ -106,6 +110,8 @@ pub const EntryPoint = struct {
     outputs: []const Io,
     used: []const Index,
     resources: []const Index,
+    /// The `var_decl` of the `immediate` variable it uses, if any (at most one).
+    immediate: ?Index = null,
 };
 
 /// The interface of a module that checked clean. Both lists are in source order.
@@ -320,6 +326,23 @@ fn varDeclSpan(c: *const Checker, node: Index) source.Span {
     return c.varDeclSpan(node);
 }
 
+/// Where Tint blames the first array in `ty`, a variable's type in the `immediate` address space: the type as written for an
+/// array, the member's type for a member of a struct.
+fn immediateArray(c: *const Checker, ty: TypeId, at: source.Span) ?source.Span {
+    switch (c.pool.get(ty)) {
+        .array => return at,
+        .@"struct" => {
+            const info = c.pool.structInfo(ty);
+            const nodes = c.tree.rangeAt(c.tree.data(info.node).rhs);
+            for (nodes, info.members) |m, member| {
+                if (immediateArray(c, member.type, c.nodeSpan(c.tree.data(m).lhs))) |found| return found;
+            }
+            return null;
+        },
+        else => return null,
+    }
+}
+
 /// The first part of `ty` that cannot be in a buffer, and where Tint blames it: the type as written for a plain or array type,
 /// the member's type for a member of a struct.
 fn nonShareable(c: *const Checker, ty: TypeId, at: source.Span) ?struct { type: TypeId, span: source.Span } {
@@ -382,11 +405,26 @@ pub fn globalVar(c: *Checker, node: Index) Error!void {
             if (space == .uniform and c.runtimeSized(store)) return c.failSpan(var_span, "variables in 'uniform' address space must have a fixed footprint");
         },
         .workgroup => if (c.runtimeSized(store)) return c.failSpan(var_span, "variables in 'workgroup' address space must have a fixed footprint"),
+        .immediate => {
+            if (immediateArray(c, store, type_span)) |at| return c.failSpan(at, "arrays cannot be used in the <immediate> address space");
+            if (nonShareable(c, store, type_span)) |bad| {
+                return c.failSpan(bad.span, try std.fmt.allocPrint(c.gpa, "type '{s}' cannot be used in address space 'immediate' as it is non-host-shareable", .{try c.typeName(bad.type)}));
+            }
+        },
         else => {},
     }
     if (space != .storage and space != .handle) try c.varArrayCount(node, store);
     if (v.init != ast.none and space != .private) {
         return c.failSpan(var_span, try std.fmt.allocPrint(c.gpa, "var of address space '{s}' cannot have an initializer. var initializers are only supported for the address spaces 'private' and 'function'", .{@tagName(space)}));
+    }
+    if (space == .immediate) {
+        if (!c.res.requires.contains(.immediates)) {
+            return c.failSpan(var_span, "use of variable address space 'immediate' requires the immediate_address_space language feature, which is not allowed in the current environment");
+        }
+        const size = c.pool.sizeOf(store);
+        if (size > max_immediate_size) {
+            return c.failSpan(var_span, try std.fmt.allocPrint(c.gpa, "the 'immediate' address space holds at most {d} bytes, but type '{s}' is {d} bytes", .{ max_immediate_size, try c.typeName(store), size }));
+        }
     }
     var group: ?u32 = null;
     var binding: ?u32 = null;
@@ -798,8 +836,8 @@ fn collectUses(c: *Checker, ranges: std.AutoHashMapUnmanaged(Index, RefRange), e
 }
 
 /// Finishes the interface once every declaration is judged: orders the lists, finds what each entry point uses, and judges
-/// that per entry point: resource bindings are unique (Tint), workgroup variables are only used by compute shaders, and the vertex stage
-/// uses no writable storage (Tint).
+/// that per entry point: resource bindings are unique (Tint), it uses one `immediate` variable at most (Tint), workgroup variables
+/// are only used by compute shaders, and the vertex stage uses no writable storage (Tint).
 pub fn finish(c: *Checker) Error!void {
     const st = &c.iface;
     std.mem.sort(Global, st.globals.items, {}, lessGlobal);
@@ -827,6 +865,16 @@ pub fn finish(c: *Checker) Error!void {
                 c.failure = .{ .span = varDeclSpan(c, u.var_node), .message = message, .notes = try c.gpa.dupe(diag.Note, &.{note}) };
                 return error.Failed;
             }
+        }
+        for (uses.items, 0..) |u, i| {
+            if (st.globals.items[global_of.get(u.var_node).?].space != .immediate) continue;
+            for (uses.items[i + 1 ..]) |later| {
+                if (st.globals.items[global_of.get(later.var_node).?].space != .immediate) continue;
+                const message = try std.fmt.allocPrint(c.gpa, "entry point '{s}' uses two different 'immediate' variables.", .{entry_name});
+                c.failure = .{ .span = c.tree.tokens[c.tree.mainToken(ep.function)].span(), .message = message };
+                return error.Failed;
+            }
+            ep.immediate = u.var_node;
         }
         if (ep.stage != .compute) for (uses.items) |u| {
             const g = st.globals.items[global_of.get(u.var_node).?];

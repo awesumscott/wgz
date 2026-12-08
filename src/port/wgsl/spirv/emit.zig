@@ -171,6 +171,7 @@ fn storageClass(space: types.AddressSpace) spec.StorageClass {
         .workgroup => .Workgroup,
         .uniform => .Uniform,
         .storage => .StorageBuffer,
+        .immediate => .PushConstant,
         .handle => .UniformConstant,
     };
 }
@@ -625,7 +626,7 @@ const Emitter = struct {
         var layout: Layout = .plain;
         const extended = e.opts.vulkan_1_1 and g.space == .uniform and e.holdsNarrow(g.type);
         const pointee = switch (g.space) {
-            .uniform, .storage => if (extended and e.pool.get(g.type) == .@"struct") blk: {
+            .uniform, .storage, .immediate => if (extended and e.pool.get(g.type) == .@"struct") blk: {
                 layout = .uniform_block;
                 break :blk try e.tyId(g.type, .uniform_block);
             } else if (extended) blk: {

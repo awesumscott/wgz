@@ -172,6 +172,9 @@ pub const SurfaceConfig = struct {
 
 /// What the fake driver saw.
 pub const Seen = struct {
+    /// Calls of `vkCmdPushConstants`, and what the last one set.
+    pushes: u32 = 0,
+    last_push: struct { stages: vc.VkShaderStageFlags = 0, offset: u32 = 0, size: u32 = 0, bytes: [256]u8 = @splat(0) } = .{},
     live_instances: i32 = 0,
     live_devices: i32 = 0,
     live_semaphores: i32 = 0,
@@ -516,6 +519,13 @@ pub fn reset(c: Config) void {
 /// The fake as the Vulkan backend's source, and no other backend's.
 pub fn source() hal.Source {
     return .{ .vulkan = .{ .fake = getter() } };
+}
+
+/// The push constant range of pipeline layout `layout`: its size (0 for none) and stages.
+pub fn pushRange(layout: vc.VkPipelineLayout) struct { size: u32, stages: vc.VkShaderStageFlags } {
+    const l = pipe_layouts[(@intFromPtr(layout) - pipe_layout_tag) / 8];
+    std.debug.assert(l.used);
+    return .{ .size = l.push_size, .stages = l.push_stages };
 }
 
 /// The one device of `startEveryFeature`.
@@ -1829,7 +1839,14 @@ const impl = struct {
         if (failNow()) return config.fail_result;
         const i = freeSlot(&pipe_layouts) orelse return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
         var l: PipeLayout = .{ .used = true };
-        if (gpu.bad(info.*.setLayoutCount > l.sets.len or info.*.pushConstantRangeCount != 0, @src())) return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
+        if (gpu.bad(info.*.setLayoutCount > l.sets.len or info.*.pushConstantRangeCount > 1, @src())) return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
+        if (info.*.pushConstantRangeCount == 1) {
+            // A range within the device's push constants, 4-byte aligned, for some stage.
+            const r = info.*.pPushConstantRanges[0];
+            if (gpu.bad(r.offset != 0 or r.size == 0 or r.size % 4 != 0 or r.size > adapter.typicalLimits().maxPushConstantsSize or r.stageFlags == 0, @src())) return vc.VK_ERROR_OUT_OF_HOST_MEMORY;
+            l.push_size = r.size;
+            l.push_stages = r.stageFlags;
+        }
         l.count = @intCast(info.*.setLayoutCount);
         for (0..l.count) |k| {
             const o = &l.sets[k];
@@ -2027,6 +2044,19 @@ const impl = struct {
         var op: @FieldType(Op, "bind_sets") = .{ .first = first, .count = @intCast(count), .sets = undefined };
         for (list[0..count], op.sets[0..count]) |h, *o| o.* = slot.set(h);
         slot.ops.append(std.heap.page_allocator, .{ .bind_sets = op }) catch @panic("fake: out of memory");
+    }
+
+    /// Push constants must lie inside the layout's range and name exactly its stages (Vulkan's rules for one range). Each call is
+    /// logged (`seen.pushes`, `seen.last_push`).
+    pub fn vkCmdPushConstants(cmd: vc.VkCommandBuffer, layout: vc.VkPipelineLayout, stages: vc.VkShaderStageFlags, offset: u32, size: u32, data: ?*const anyopaque) callconv(.c) void {
+        const slot = &cmds[cmdIndex(cmd)];
+        const li = (@intFromPtr(layout) - pipe_layout_tag) / 8;
+        const l = pipe_layouts[li];
+        if (gpu.bad(slot.state != .recording or !l.used or data == null, @src())) return;
+        if (gpu.bad(size == 0 or offset % 4 != 0 or size % 4 != 0 or offset + size > l.push_size or stages != l.push_stages, @src())) return;
+        seen.pushes += 1;
+        seen.last_push = .{ .stages = stages, .offset = offset, .size = size };
+        @memcpy(seen.last_push.bytes[0..size], @as([*]const u8, @ptrCast(data.?))[0..size]);
     }
 
     pub fn vkCmdDispatch(cmd: vc.VkCommandBuffer, x: u32, y: u32, z: u32) callconv(.c) void {
@@ -2869,7 +2899,14 @@ fn scanBindings(words: []const u32) BindingBits {
 }
 const SetBinding = struct { binding: u32 = 0, descriptor_type: vc.VkDescriptorType = 0, stages: u32 = 0 };
 const SetLayout = struct { used: bool = false, count: u8 = 0, bindings: [16]SetBinding = @splat(.{}) };
-const PipeLayout = struct { used: bool = false, count: u8 = 0, sets: [8]usize = @splat(0) };
+const PipeLayout = struct {
+    used: bool = false,
+    count: u8 = 0,
+    sets: [8]usize = @splat(0),
+    /// Its push constant range from 0 (at most one): its size and stages.
+    push_size: u32 = 0,
+    push_stages: vc.VkShaderStageFlags = 0,
+};
 const DescPool = struct {
     used: bool = false,
     frees: bool = false,

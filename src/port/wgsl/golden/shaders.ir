@@ -1,3 +1,195 @@
+=== shader acid_quads_immediate ===
+struct Quad size 32 align 16 { rect: vec4<f32> @0, color: vec4<f32> @16, }
+global @0 "q" immediate read : Quad
+fn#0 "vs"(i: u32) -> vec4<f32> {
+  local $0 "or" : bool
+  local $1 "or" : bool
+  local $2 "or" : bool
+  local $3 "or" : bool
+  %0 = param 0 : u32
+  %1 = global_ptr @0 "q" : ptr<immediate, Quad, read>
+  %2 = access_const %1 [0] : ptr<immediate, vec4<f32>, read>
+  %3 = access_const %2 [0] : ptr<immediate, f32, read>
+  %4 = load %3 : f32
+  %5 = global_ptr @0 "q" : ptr<immediate, Quad, read>
+  %6 = access_const %5 [0] : ptr<immediate, vec4<f32>, read>
+  %7 = access_const %6 [2] : ptr<immediate, f32, read>
+  %8 = load %7 : f32
+  %9 = const 1u : u32
+  %10 = eq %0 %9 : bool
+  %11 = local_ptr $0 "or" : ptr<function, bool, read_write>
+  store %11 %10
+  %13 = not %10 : bool
+  if %13 {
+    %15 = const 2u : u32
+    %16 = eq %0 %15 : bool
+    %17 = local_ptr $0 "or" : ptr<function, bool, read_write>
+    store %17 %16
+  } else {
+  }
+  %19 = local_ptr $0 "or" : ptr<function, bool, read_write>
+  %20 = load %19 : bool
+  %21 = local_ptr $1 "or" : ptr<function, bool, read_write>
+  store %21 %20
+  %23 = not %20 : bool
+  if %23 {
+    %25 = const 4u : u32
+    %26 = eq %0 %25 : bool
+    %27 = local_ptr $1 "or" : ptr<function, bool, read_write>
+    store %27 %26
+  } else {
+  }
+  %29 = local_ptr $1 "or" : ptr<function, bool, read_write>
+  %30 = load %29 : bool
+  %31 = select %30 ? %8 : %4 : f32
+  %32 = global_ptr @0 "q" : ptr<immediate, Quad, read>
+  %33 = access_const %32 [0] : ptr<immediate, vec4<f32>, read>
+  %34 = access_const %33 [1] : ptr<immediate, f32, read>
+  %35 = load %34 : f32
+  %36 = global_ptr @0 "q" : ptr<immediate, Quad, read>
+  %37 = access_const %36 [0] : ptr<immediate, vec4<f32>, read>
+  %38 = access_const %37 [3] : ptr<immediate, f32, read>
+  %39 = load %38 : f32
+  %40 = const 2u : u32
+  %41 = eq %0 %40 : bool
+  %42 = local_ptr $2 "or" : ptr<function, bool, read_write>
+  store %42 %41
+  %44 = not %41 : bool
+  if %44 {
+    %46 = const 4u : u32
+    %47 = eq %0 %46 : bool
+    %48 = local_ptr $2 "or" : ptr<function, bool, read_write>
+    store %48 %47
+  } else {
+  }
+  %50 = local_ptr $2 "or" : ptr<function, bool, read_write>
+  %51 = load %50 : bool
+  %52 = local_ptr $3 "or" : ptr<function, bool, read_write>
+  store %52 %51
+  %54 = not %51 : bool
+  if %54 {
+    %56 = const 5u : u32
+    %57 = eq %0 %56 : bool
+    %58 = local_ptr $3 "or" : ptr<function, bool, read_write>
+    store %58 %57
+  } else {
+  }
+  %60 = local_ptr $3 "or" : ptr<function, bool, read_write>
+  %61 = load %60 : bool
+  %62 = select %61 ? %39 : %35 : f32
+  %63 = const 0.0f : f32
+  %64 = const 1.0f : f32
+  %65 = compose %31 %62 %63 %64 : vec4<f32>
+  return %65
+}
+fn#1 "fs"() -> vec4<f32> {
+  %0 = global_ptr @0 "q" : ptr<immediate, Quad, read>
+  %1 = access_const %0 [1] : ptr<immediate, vec4<f32>, read>
+  %2 = load %1 : vec4<f32>
+  return %2
+}
+entry vertex "vs" fn#0
+  in param 0 builtin(vertex_index) : u32
+  out result builtin(position) : vec4<f32>
+entry fragment "fs" fn#1
+  out result location(0) perspective,center : vec4<f32>
+=== shader acid_quads_uniform ===
+struct Quad size 32 align 16 { rect: vec4<f32> @0, color: vec4<f32> @16, }
+global @0 "q" uniform read group(0) binding(0) : Quad
+fn#0 "vs"(i: u32) -> vec4<f32> {
+  local $0 "or" : bool
+  local $1 "or" : bool
+  local $2 "or" : bool
+  local $3 "or" : bool
+  %0 = param 0 : u32
+  %1 = global_ptr @0 "q" : ptr<uniform, Quad, read>
+  %2 = access_const %1 [0] : ptr<uniform, vec4<f32>, read>
+  %3 = access_const %2 [0] : ptr<uniform, f32, read>
+  %4 = load %3 : f32
+  %5 = global_ptr @0 "q" : ptr<uniform, Quad, read>
+  %6 = access_const %5 [0] : ptr<uniform, vec4<f32>, read>
+  %7 = access_const %6 [2] : ptr<uniform, f32, read>
+  %8 = load %7 : f32
+  %9 = const 1u : u32
+  %10 = eq %0 %9 : bool
+  %11 = local_ptr $0 "or" : ptr<function, bool, read_write>
+  store %11 %10
+  %13 = not %10 : bool
+  if %13 {
+    %15 = const 2u : u32
+    %16 = eq %0 %15 : bool
+    %17 = local_ptr $0 "or" : ptr<function, bool, read_write>
+    store %17 %16
+  } else {
+  }
+  %19 = local_ptr $0 "or" : ptr<function, bool, read_write>
+  %20 = load %19 : bool
+  %21 = local_ptr $1 "or" : ptr<function, bool, read_write>
+  store %21 %20
+  %23 = not %20 : bool
+  if %23 {
+    %25 = const 4u : u32
+    %26 = eq %0 %25 : bool
+    %27 = local_ptr $1 "or" : ptr<function, bool, read_write>
+    store %27 %26
+  } else {
+  }
+  %29 = local_ptr $1 "or" : ptr<function, bool, read_write>
+  %30 = load %29 : bool
+  %31 = select %30 ? %8 : %4 : f32
+  %32 = global_ptr @0 "q" : ptr<uniform, Quad, read>
+  %33 = access_const %32 [0] : ptr<uniform, vec4<f32>, read>
+  %34 = access_const %33 [1] : ptr<uniform, f32, read>
+  %35 = load %34 : f32
+  %36 = global_ptr @0 "q" : ptr<uniform, Quad, read>
+  %37 = access_const %36 [0] : ptr<uniform, vec4<f32>, read>
+  %38 = access_const %37 [3] : ptr<uniform, f32, read>
+  %39 = load %38 : f32
+  %40 = const 2u : u32
+  %41 = eq %0 %40 : bool
+  %42 = local_ptr $2 "or" : ptr<function, bool, read_write>
+  store %42 %41
+  %44 = not %41 : bool
+  if %44 {
+    %46 = const 4u : u32
+    %47 = eq %0 %46 : bool
+    %48 = local_ptr $2 "or" : ptr<function, bool, read_write>
+    store %48 %47
+  } else {
+  }
+  %50 = local_ptr $2 "or" : ptr<function, bool, read_write>
+  %51 = load %50 : bool
+  %52 = local_ptr $3 "or" : ptr<function, bool, read_write>
+  store %52 %51
+  %54 = not %51 : bool
+  if %54 {
+    %56 = const 5u : u32
+    %57 = eq %0 %56 : bool
+    %58 = local_ptr $3 "or" : ptr<function, bool, read_write>
+    store %58 %57
+  } else {
+  }
+  %60 = local_ptr $3 "or" : ptr<function, bool, read_write>
+  %61 = load %60 : bool
+  %62 = select %61 ? %39 : %35 : f32
+  %63 = const 0.0f : f32
+  %64 = const 1.0f : f32
+  %65 = compose %31 %62 %63 %64 : vec4<f32>
+  return %65
+}
+fn#1 "fs"() -> vec4<f32> {
+  %0 = global_ptr @0 "q" : ptr<uniform, Quad, read>
+  %1 = access_const %0 [1] : ptr<uniform, vec4<f32>, read>
+  %2 = load %1 : vec4<f32>
+  return %2
+}
+entry vertex "vs" fn#0
+  in param 0 builtin(vertex_index) : u32
+  out result builtin(position) : vec4<f32>
+  resources @0
+entry fragment "fs" fn#1
+  out result location(0) perspective,center : vec4<f32>
+  resources @0
 === shader acid_compute ===
 global @0 "data" storage read_write group(0) binding(0) : array<u32>
 fn#0 "main"(id: vec3<u32>) {
@@ -1277,6 +1469,42 @@ fn#0 "main"(id: vec3<u32>) {
 entry compute "main" fn#0 workgroup_size(4, 4, 1)
   in param 0 builtin(global_invocation_id) : vec3<u32>
   resources @0
+=== shader immediates_compute ===
+struct P size 16 align 16 { v: vec3<u32> @0, n: u32 @12, }
+global @0 "p" immediate read : P
+global @1 "out" storage read_write group(0) binding(0) : array<u32>
+fn#0 "main"() {
+  %0 = global_ptr @1 "out" : ptr<storage, array<u32>, read_write>
+  %1 = access_const %0 [0] : ptr<storage, u32, read_write>
+  %2 = global_ptr @0 "p" : ptr<immediate, P, read>
+  %3 = access_const %2 [0] : ptr<immediate, vec3<u32>, read>
+  %4 = access_const %3 [0] : ptr<immediate, u32, read>
+  %5 = load %4 : u32
+  store %1 %5
+  %7 = global_ptr @1 "out" : ptr<storage, array<u32>, read_write>
+  %8 = access_const %7 [1] : ptr<storage, u32, read_write>
+  %9 = global_ptr @0 "p" : ptr<immediate, P, read>
+  %10 = access_const %9 [0] : ptr<immediate, vec3<u32>, read>
+  %11 = access_const %10 [1] : ptr<immediate, u32, read>
+  %12 = load %11 : u32
+  store %8 %12
+  %14 = global_ptr @1 "out" : ptr<storage, array<u32>, read_write>
+  %15 = access_const %14 [2] : ptr<storage, u32, read_write>
+  %16 = global_ptr @0 "p" : ptr<immediate, P, read>
+  %17 = access_const %16 [0] : ptr<immediate, vec3<u32>, read>
+  %18 = access_const %17 [2] : ptr<immediate, u32, read>
+  %19 = load %18 : u32
+  store %15 %19
+  %21 = global_ptr @1 "out" : ptr<storage, array<u32>, read_write>
+  %22 = access_const %21 [3] : ptr<storage, u32, read_write>
+  %23 = global_ptr @0 "p" : ptr<immediate, P, read>
+  %24 = access_const %23 [1] : ptr<immediate, u32, read>
+  %25 = load %24 : u32
+  store %22 %25
+  return
+}
+entry compute "main" fn#0 workgroup_size(1, 1, 1)
+  resources @1
 === shader storage_r16unorm ===
 global @0 "out" handle write group(0) binding(0) : texture_storage_2d<r16unorm, write>
 fn#0 "main"(id: vec3<u32>) {

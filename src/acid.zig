@@ -140,7 +140,7 @@ pub const Rendered = struct {
 
 /// The features the `native` scene's tiles use when the device has them; a target asks for them as optional features. Each
 /// tile renders the same pixels without its feature (docs/design/native-features.md, "Testing").
-pub const optional_features = [_]gpu.Feature{.texture_formats_tier1};
+pub const optional_features = [_]gpu.Feature{ .texture_formats_tier1, .immediates };
 
 /// Records every tile of `scene` into one command buffer, submits it and returns the readback buffer (not yet mapped).
 pub fn render(device: gpu.Device, queue: gpu.Queue, scene: *const Scene) Error!Rendered {
@@ -623,6 +623,53 @@ fn r8StorageTile(r: *Recorder) Error!void {
     try drawSampled(r, wgz_shaders.acid_sample, view, &.{nearest}, false);
 }
 
+/// One quad and colour per draw (`Quad` of the shaders, 32 bytes): from immediates with `immediates`, from a uniform buffer bound
+/// per draw without. The colours are exact in 8 bits, so the two paths draw the same pixels.
+const quads = [4][8]f32{
+    .{ -1.0, -1.0, 0.0, 0.0, 1.0, 0.2, 0.0, 1.0 },
+    .{ 0.0, -1.0, 1.0, 0.0, 0.0, 0.6, 0.2, 1.0 },
+    .{ -1.0, 0.0, 0.0, 1.0, 0.4, 0.0, 0.8, 1.0 },
+    .{ -0.5, -0.5, 0.5, 0.5, 1.0, 1.0, 0.2, 1.0 },
+};
+
+fn immediatesTile(r: *Recorder) Error!void {
+    const t = try r.target();
+    defer t.deinit();
+    const view = try t.createView(.{});
+    defer view.deinit();
+    const with = r.has(.immediates);
+    const module = try r.shader(if (with) wgz_shaders.acid_quads_immediate else wgz_shaders.acid_quads_uniform);
+    defer module.deinit();
+    const pipe = try r.pipeline(module, .{});
+    defer pipe.deinit();
+    var buffers: [quads.len]?gpu.Buffer = @splat(null);
+    var groups: [quads.len]?gpu.BindGroup = @splat(null);
+    defer for (groups, buffers) |g, b| {
+        if (g) |x| x.deinit();
+        if (b) |x| x.deinit();
+    };
+    if (!with) {
+        const bgl = pipe.bindGroupLayout(0);
+        defer bgl.deinit();
+        for (quads, &buffers, &groups) |q, *b, *g| {
+            const buf = try r.mappedBuffer(@sizeOf(@TypeOf(q)), .{ .uniform = true });
+            b.* = buf;
+            @memcpy(buf.mappedRangeMut(f32, 0, q.len).?, &q);
+            buf.unmap();
+            g.* = try r.device.createBindGroup(.{ .layout = bgl, .entries = &.{.bufferEntry(0, buf, 0, gpu.whole_size)} });
+        }
+    }
+    const pass = try r.clearPass(view, .{ .r = 0.2, .g = 0.2, .b = 0.2, .a = 1 });
+    pass.setPipeline(pipe);
+    for (quads, groups) |q, g| {
+        if (with) pass.setImmediates(0, std.mem.asBytes(&q)) else pass.setBindGroup(0, g.?);
+        pass.draw(6, 1, 0, 0);
+    }
+    pass.end();
+    pass.deinit();
+    r.emit(t);
+}
+
 /// 4x4 rgba8unorm-srgb: sampling decodes to linear.
 fn srgbTile(r: *Recorder) Error!void {
     var px: [64]u8 = undefined;
@@ -754,6 +801,7 @@ pub const scenes = [_]Scene{
     // One tile per feature, each drawing the same pixels with its feature and without (`optional_features`).
     .{ .name = "native", .tiles = &.{
         .{ .name = "r8_storage", .record = r8StorageTile },
+        .{ .name = "immediates", .record = immediatesTile },
     } },
 };
 

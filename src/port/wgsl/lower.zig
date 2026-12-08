@@ -101,7 +101,7 @@ const Lowerer = struct {
         for (fn_nodes.items, functions) |node, *out| out.* = try l.function(node);
         const entries = try l.gpa.alloc(ir.EntryPoint, iface.entry_points.len);
         for (iface.entry_points, entries) |ep, *out| {
-            const resources = try l.resourcesOf(functions, globals, l.func_of.get(ep.function).?);
+            const uses = try l.usesOf(functions, globals, l.func_of.get(ep.function).?);
             const f = l.tree.extraData(ast.FnDecl, l.tree.data(ep.function).lhs);
             out.* = .{
                 .name = l.tree.tokenText(f.name_token),
@@ -110,15 +110,17 @@ const Lowerer = struct {
                 .workgroup_size = ep.workgroup_size,
                 .inputs = ep.inputs,
                 .outputs = ep.outputs,
-                .resources = resources,
+                .resources = uses.resources,
+                .immediate = uses.immediate,
             };
         }
         return .{ .types = l.pool, .constants = l.constants.items, .globals = globals, .functions = functions, .entry_points = entries, .requires = l.res.requires };
     }
 
-    /// The bound globals that the instructions of function `entry` and of the functions it calls refer to, in increasing order.
-    /// (Statements after a `return` were not lowered, so a resource only they name is not one.)
-    fn resourcesOf(l: *Lowerer, functions: []const ir.Function, globals: []const ir.Global, entry: ir.FuncId) Error![]const ir.GlobalId {
+    /// The bound globals that the instructions of function `entry` and of the functions it calls refer to, in increasing order,
+    /// and the `immediate` one among the globals they refer to (the checker allows one). (Statements after a `return` were not
+    /// lowered, so a global only they name is not used.)
+    fn usesOf(l: *Lowerer, functions: []const ir.Function, globals: []const ir.Global, entry: ir.FuncId) Error!struct { resources: []const ir.GlobalId, immediate: ?ir.GlobalId } {
         const reached = try l.gpa.alloc(bool, functions.len);
         @memset(reached, false);
         const used = try l.gpa.alloc(bool, globals.len);
@@ -135,8 +137,12 @@ const Lowerer = struct {
             };
         }
         var out: std.ArrayList(ir.GlobalId) = .empty;
-        for (used, globals, 0..) |u, g, i| if (u and g.binding != null) try out.append(l.gpa, @intCast(i));
-        return out.items;
+        var immediate: ?ir.GlobalId = null;
+        for (used, globals, 0..) |u, g, i| {
+            if (u and g.binding != null) try out.append(l.gpa, @intCast(i));
+            if (u and g.space == .immediate) immediate = @intCast(i);
+        }
+        return .{ .resources = out.items, .immediate = immediate };
     }
 
     /// The constant value of the expression `node` as its consumer sees it; null when it is not a constant.

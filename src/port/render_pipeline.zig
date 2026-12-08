@@ -484,6 +484,8 @@ pub const RenderPipeline = struct {
     depth_format: ?c.WGPUTextureFormat = null,
     writes: DepthStencilWrites = .{ .depth = false, .stencil = false },
     samples: u32 = 1,
+    /// The 4-byte slots of immediates its entry points read.
+    immediate_slots: u32 = 0,
 
     pub const kind: object.Kind = .render_pipeline;
 
@@ -638,6 +640,7 @@ pub const RenderPipeline = struct {
         self.hal = made;
         self.vertex = vertex_layouts;
         self.color_formats = color_formats;
+        self.immediate_slots = pipeline_mod.immediateSlots(stages);
         self.strip_index = strip_index;
         self.samples = samples;
         if (depth_stencil) |ds| {

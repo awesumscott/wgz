@@ -34,6 +34,11 @@ pub const system_space: u32 = 8;
 /// How many 32-bit system constants the root signature holds at `b0, space8`: a draw's first vertex and first instance, or a
 /// dispatch's `num_workgroups`.
 pub const system_constants: u32 = 3;
+/// The register of the immediates in `system_space`, `b1`: as many root constants as WebGPU's 64 bytes of immediates, which a
+/// layout with immediates holds whatever its own size.
+pub const immediates_register: u32 = 1;
+/// How many 32-bit root constants hold the immediates.
+pub const immediate_constants: u32 = layout.max_immediate_size / 4;
 
 /// One of the device's shader-visible heaps: its CPU and GPU starts and the slots its ranges come from.
 pub const GpuHeap = struct {
@@ -118,17 +123,20 @@ pub const BindGroupLayout = struct {
 /// Where a group's tables are among a root signature's parameters.
 pub const Tables = struct { views: ?u8 = null, samplers: ?u8 = null };
 
-/// A pipeline layout: its root signature, where each group's tables are, and where the system constants are.
+/// A pipeline layout: its root signature, where each group's tables are, where the system constants are, and where the
+/// immediates are (null without).
 pub const PipelineLayout = struct {
     root: *dc.ID3D12RootSignature,
     groups: [layout.max_groups]Tables = @splat(.{}),
     system: u8,
+    immediates: ?u8 = null,
 };
 
 /// The parameters of the root signature of `groups` (each a group's entries), in `params`, their ranges in `ranges` (one per
 /// entry), and where each group's tables are in `tables`; returns how many parameters there are. Views take the data-volatile flag
-/// of version 1.1, which keeps a buffer written between binding and execution correct; samplers can take no data flag.
-pub fn rootParameters(groups: []const []const layout.Entry, params: []dc.D3D12_ROOT_PARAMETER1, ranges: []dc.D3D12_DESCRIPTOR_RANGE1, tables: *[layout.max_groups]Tables) u8 {
+/// of version 1.1, which keeps a buffer written between binding and execution correct; samplers can take no data flag. The system
+/// constants follow the tables, and with `immediates` the root constants of the immediates come last.
+pub fn rootParameters(groups: []const []const layout.Entry, params: []dc.D3D12_ROOT_PARAMETER1, ranges: []dc.D3D12_DESCRIPTOR_RANGE1, tables: *[layout.max_groups]Tables, immediates: bool) u8 {
     var p: u8 = 0;
     var r: usize = 0;
     for (groups, 0..) |entries, g| {
@@ -158,11 +166,16 @@ pub fn rootParameters(groups: []const []const layout.Entry, params: []dc.D3D12_R
     }
     params[p] = .{ .ParameterType = dc.D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, .ShaderVisibility = dc.D3D12_SHADER_VISIBILITY_ALL };
     params[p].unnamed_0.Constants = .{ .ShaderRegister = 0, .RegisterSpace = system_space, .Num32BitValues = system_constants };
+    p += 1;
+    if (!immediates) return p;
+    params[p] = .{ .ParameterType = dc.D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, .ShaderVisibility = dc.D3D12_SHADER_VISIBILITY_ALL };
+    params[p].unnamed_0.Constants = .{ .ShaderRegister = immediates_register, .RegisterSpace = system_space, .Num32BitValues = immediate_constants };
     return p + 1;
 }
 
-/// The pipeline layout of `groups`: its root signature, serialized and made on `device`. A failure leaves nothing behind.
-pub fn createPipelineLayout(gpa: Allocator, entry_points: *const d3d.Entry, device: *dc.ID3D12Device, groups: []const *layout.BindGroupLayout) (hal.Error || error{OutOfMemory})!PipelineLayout {
+/// The pipeline layout of `groups`, with the root constants of the immediates when `immediate_size` is not 0: its root signature,
+/// serialized and made on `device`. A failure leaves nothing behind.
+pub fn createPipelineLayout(gpa: Allocator, entry_points: *const d3d.Entry, device: *dc.ID3D12Device, groups: []const *layout.BindGroupLayout, immediate_size: u32) (hal.Error || error{OutOfMemory})!PipelineLayout {
     var lists: [layout.max_groups][]const layout.Entry = undefined;
     var total: usize = 0;
     for (groups, lists[0..groups.len]) |g, *l| {
@@ -171,10 +184,13 @@ pub fn createPipelineLayout(gpa: Allocator, entry_points: *const d3d.Entry, devi
     }
     const ranges = try gpa.alloc(dc.D3D12_DESCRIPTOR_RANGE1, total);
     defer gpa.free(ranges);
-    var params: [2 * layout.max_groups + 1]dc.D3D12_ROOT_PARAMETER1 = undefined;
+    var params: [2 * layout.max_groups + 2]dc.D3D12_ROOT_PARAMETER1 = undefined;
     var out: PipelineLayout = .{ .root = undefined, .system = 0 };
-    const count = rootParameters(lists[0..groups.len], &params, ranges, &out.groups);
-    out.system = count - 1;
+    const count = rootParameters(lists[0..groups.len], &params, ranges, &out.groups, immediate_size != 0);
+    if (immediate_size != 0) {
+        out.immediates = count - 1;
+        out.system = count - 2;
+    } else out.system = count - 1;
     var desc: dc.D3D12_VERSIONED_ROOT_SIGNATURE_DESC = .{ .Version = dc.D3D_ROOT_SIGNATURE_VERSION_1_1 };
     desc.unnamed_0.Desc_1_1 = .{ .NumParameters = count, .pParameters = &params, .Flags = dc.D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT };
     var blob: [*c]dc.ID3DBlob = null;
@@ -510,7 +526,7 @@ test "a root signature has per group a view table and a sampler table, each left
     var params: [2 * layout.max_groups + 1]dc.D3D12_ROOT_PARAMETER1 = undefined;
     var ranges: [7]dc.D3D12_DESCRIPTOR_RANGE1 = undefined;
     var tables: [layout.max_groups]Tables = undefined;
-    const n = rootParameters(&.{ &g0, &g1, &g2, &g3 }, &params, &ranges, &tables);
+    const n = rootParameters(&.{ &g0, &g1, &g2, &g3 }, &params, &ranges, &tables, false);
     try t.expectEqual(@as(u8, 5), n);
     try t.expectEqual(Tables{ .views = 0, .samplers = 1 }, tables[0]);
     try t.expectEqual(Tables{ .views = null, .samplers = 2 }, tables[1]);

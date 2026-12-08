@@ -26,6 +26,20 @@ pub const scale =
     \\}
 ;
 
+/// Writes the immediates' four words of data to words 0 to 3; `b` leaves a padding slot before it, which need not be set.
+pub const immediates =
+    \\requires immediate_address_space;
+    \\struct P { a: u32, b: vec2u, c: u32 }
+    \\var<immediate> p: P;
+    \\@group(0) @binding(0) var<storage, read_write> out: array<u32>;
+    \\@compute @workgroup_size(1) fn main() {
+    \\  out[0] = p.a;
+    \\  out[1] = p.b.x;
+    \\  out[2] = p.b.y;
+    \\  out[3] = p.c;
+    \\}
+;
+
 /// Adds one to every word of a storage buffer, 64 words a workgroup.
 pub const increment =
     \\@group(0) @binding(0) var<storage, read_write> data: array<u32>;

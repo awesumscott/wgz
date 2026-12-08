@@ -853,15 +853,17 @@ const Emitter = struct {
         return std.fmt.allocPrint(e.a, "vector<{s}, {d}>", .{ scalar, t.n });
     }
 
-    /// Records bound variable `g` as a resource of the entry point; `createHandles` gives it its handle.
+    /// Records bound variable `g`, or the `immediate` one, as a resource of the entry point; `createHandles` gives it its handle.
+    /// The immediates are a CBV at `b1, space8`, which the backend fills with root constants.
     fn addResource(e: *Emitter, g: ir.GlobalId) Error!void {
         const a = e.a;
         const gl = e.m.globals[g];
-        const at = gl.binding.?;
+        const immediates: ir.Binding = .{ .group = resources.system_space, .binding = resources.immediates_register };
+        const at = if (gl.space == .immediate) immediates else gl.binding.?;
         const r = try a.create(Root);
         var res: Res = .{ .binding = undefined, .name = gl.name, .symbol = undefined, .slot = undefined };
         switch (gl.space) {
-            .uniform => {
+            .uniform, .immediate => {
                 // A CBV is read in rows of 16 bytes, so its size is the variable's rounded up to a row.
                 res.size = @intCast(types.roundUp(16, e.pool.sizeOf(gl.type)));
                 res.binding = .{ .class = .cbv, .kind = .cbuffer, .space = at.group, .register = at.binding };

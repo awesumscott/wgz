@@ -25,7 +25,8 @@ test "the shader set's names are unique, and wgz_shaders holds each text" {
         // `wgz_shaders` is built from the same dump, so what the tests create modules from is the text checked here (in a `spirv` build,
         // the compiled module, whose words `shader_abi_tests.zig` checks).
         inline for (decls) |n| {
-            if (std.mem.eql(u8, n, s.name)) switch (abi.format) {
+            // A shader whose requirements the build cannot have (`ShaderCode.unavailable`: immediates on wgpu-native) holds nothing.
+            if (std.mem.eql(u8, n, s.name) and @field(wgz_shaders, n).available) switch (abi.format) {
                 .wgsl => try std.testing.expectEqualStrings(s.text, @field(wgz_shaders, n).wgsl),
                 .spirv, .spirv_dxil => try std.testing.expect(@field(wgz_shaders, n).spirv.len > 5),
                 .dxil => try std.testing.expectEqual(@as(usize, @field(wgz_shaders, n).reflection.entry_point_count), @field(wgz_shaders, n).dxil.len),

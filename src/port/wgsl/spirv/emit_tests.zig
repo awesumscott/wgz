@@ -383,6 +383,39 @@ test "globals of every address space, with their initializers and decorations" {
     try std.testing.expectEqual(@as(u32, @backingInt(spec.StorageClass.Uniform)), e.instOf(.Variable, 1, u).operands[2]);
 }
 
+test "an immediate variable is a PushConstant block with the storage layout, without a binding; a plain type is wrapped" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const e = try emitText(arena.allocator(),
+        \\requires immediate_address_space;
+        \\struct In { x: f32 }
+        \\struct P { a: f32, b: In, c: vec2f }
+        \\var<immediate> p: P;
+        \\var<immediate> q: vec4f;
+        \\@fragment fn fs() -> @location(0) vec4f { return vec4f(p.a, p.b.x, p.c); }
+        \\@compute @workgroup_size(1) fn cs() { var v = q; }
+    );
+    const p = reader.idNamed(e.insts, "p").?;
+    const q = reader.idNamed(e.insts, "q").?;
+    const push: u32 = @backingInt(spec.StorageClass.PushConstant);
+    try std.testing.expectEqual(push, e.instOf(.Variable, 1, p).operands[2]);
+    try std.testing.expectEqual(push, e.instOf(.Variable, 1, q).operands[2]);
+    try std.testing.expect(!e.decorated(p, .DescriptorSet, null) and !e.decorated(p, .Binding, null));
+    var block: ?u32 = null;
+    for (e.insts) |i| {
+        if (i.op != .TypeStruct) continue;
+        const name = reader.nameOf(e.insts, i.operands[0]) orelse continue;
+        if (std.mem.eql(u8, name, "P") and e.decorated(i.operands[0], .Block, null)) block = i.operands[0];
+    }
+    // Not the uniform layout: `b`, a struct, is at 4 and `c` at 8.
+    try std.testing.expect(e.memberDecorated(block.?, 1, .Offset, 4));
+    try std.testing.expect(e.memberDecorated(block.?, 2, .Offset, 8));
+    // q's vec4f is wrapped in a block of one member.
+    const q_ptr = e.instOf(.Variable, 1, q).operands[0];
+    const wrapper = e.instOf(.TypePointer, 0, q_ptr).operands[2];
+    try std.testing.expect(e.decorated(wrapper, .Block, null) and e.memberDecorated(wrapper, 0, .Offset, 0));
+}
+
 test "storage texture formats add exactly their capabilities" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();

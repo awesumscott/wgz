@@ -353,7 +353,7 @@ const Analyzer = struct {
     fn readOnly(a: *const Analyzer, decl: Index) bool {
         const ref = a.checked.pool.get(a.checked.node_types[decl]).ref;
         return switch (ref.space) {
-            .uniform, .handle => true,
+            .uniform, .immediate, .handle => true,
             .storage => ref.access == .read,
             else => false,
         };

@@ -1050,7 +1050,7 @@ pub const Checker = struct {
             else => {},
         }
         var access: types.Access = switch (space) {
-            .storage, .uniform, .handle => .read,
+            .storage, .uniform, .immediate, .handle => .read,
             else => .read_write,
         };
         if (tmpl.len > 1) access = accessOf((try c.enumArg(tmpl[1], "access")).entry().name);

@@ -25,7 +25,7 @@ pub const TypeId = enum(u32) {
 };
 
 /// Where a variable lives.
-pub const AddressSpace = enum { function, private, workgroup, uniform, storage, handle };
+pub const AddressSpace = enum { function, private, workgroup, uniform, storage, immediate, handle };
 
 /// How a reference or pointer may be used.
 pub const Access = enum { read, write, read_write };

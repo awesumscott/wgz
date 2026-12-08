@@ -163,6 +163,7 @@ test {
     _ = @import("vulkan/render_pass_tests.zig");
     _ = ext;
     _ = @import("compute_tests.zig");
+    _ = @import("vulkan/immediates_tests.zig");
     _ = @import("render_tests.zig");
     _ = @import("depth_tests.zig");
     _ = @import("sampling_tests.zig");
@@ -368,6 +369,10 @@ pub export fn wgpuComputePassEncoderSetBindGroup(pass: ?*c.struct_WGPUComputePas
 }
 
 /// Selects the pipeline for the dispatches that follow.
+pub export fn wgpuComputePassEncoderSetImmediates(pass: ?*c.struct_WGPUComputePassEncoderImpl, offset: u32, data: ?*const anyopaque, size: usize) callconv(.c) void {
+    object.cast(ComputePassEncoder, pass, "wgpuComputePassEncoderSetImmediates").setImmediates(offset, data, size);
+}
+
 pub export fn wgpuComputePassEncoderSetPipeline(pass: ?*c.struct_WGPUComputePassEncoderImpl, pipeline: ?*c.struct_WGPUComputePipelineImpl) callconv(.c) void {
     object.cast(ComputePassEncoder, pass, "wgpuComputePassEncoderSetPipeline").setPipeline(object.cast(ComputePipeline, pipeline, "wgpuComputePassEncoderSetPipeline"));
 }
@@ -609,6 +614,10 @@ pub export fn wgpuRenderPassEncoderSetIndexBuffer(pass: ?*c.struct_WGPURenderPas
 }
 
 /// Selects the pipeline for the draws that follow.
+pub export fn wgpuRenderPassEncoderSetImmediates(pass: ?*c.struct_WGPURenderPassEncoderImpl, offset: u32, data: ?*const anyopaque, size: usize) callconv(.c) void {
+    object.cast(RenderPassEncoder, pass, "wgpuRenderPassEncoderSetImmediates").setImmediates(offset, data, size);
+}
+
 pub export fn wgpuRenderPassEncoderSetPipeline(pass: ?*c.struct_WGPURenderPassEncoderImpl, pipeline: ?*c.struct_WGPURenderPipelineImpl) callconv(.c) void {
     object.cast(RenderPassEncoder, pass, "wgpuRenderPassEncoderSetPipeline").setPipeline(object.cast(RenderPipeline, pipeline, "wgpuRenderPassEncoderSetPipeline"));
 }

@@ -238,6 +238,8 @@ pub const Device = struct {
     pub const bindRenderPipeline = vk_commands.bindRenderPipeline;
     /// `vk_commands.bindGroup`, as a method.
     pub const bindGroup = vk_commands.bindGroup;
+    /// `vk_commands.setImmediates`, as a method.
+    pub const setImmediates = vk_commands.setImmediates;
     /// `vk_commands.bindVertexBuffer`, as a method.
     pub const bindVertexBuffer = vk_commands.bindVertexBuffer;
     /// `vk_commands.bindIndexBuffer`, as a method.

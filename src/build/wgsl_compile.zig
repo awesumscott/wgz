@@ -200,7 +200,7 @@ fn writeShader(w: *std.Io.Writer, name: []const u8, format: Format, words: []con
                 ".resource_count = {d}, .resources = &@\"{s}.ep{d}.resources\", " ++
                 ".input_count = {d}, .inputs = &@\"{s}.ep{d}.inputs\", " ++
                 ".output_count = {d}, .outputs = &@\"{s}.ep{d}.outputs\", " ++
-                ".pair_count = {d}, .pairs = &@\"{s}.ep{d}.pairs\" }},\n",
+                ".pair_count = {d}, .pairs = &@\"{s}.ep{d}.pairs\", .immediate_size = {d}, .immediate_slots = 0x{x} }},\n",
             .{
                 ep.name,              ep.name.len,          stageName(ep.stage),
                 ep.workgroup_size[0], ep.workgroup_size[1], ep.workgroup_size[2],
@@ -208,6 +208,7 @@ fn writeShader(w: *std.Io.Writer, name: []const u8, format: Format, words: []con
                 ep.inputs.len,        name,                 i,
                 ep.outputs.len,       name,                 i,
                 ep.pairs.len,         name,                 i,
+                ep.immediate_size,    ep.immediate_slots,
             },
         );
     }
@@ -412,7 +413,7 @@ test "a set compiles to a module of words and reflection that is valid Zig" {
         ".name = .{ .data = \"main\", .length = 4 }, .stage = c.WGPUShaderStage_Compute, .workgroup_size = .{ 8, 4, 1 },",
         ".stage = c.WGPUShaderStage_Vertex, .workgroup_size = .{ 0, 0, 0 }, .resource_count = 0,",
         ".location = 1, .scalar = .u32, .components = 1, .interpolation = .flat, .sampling = .first",
-        ".pair_count = 1, .pairs = &@\"blur.ep0.pairs\" }",
+        ".pair_count = 1, .pairs = &@\"blur.ep0.pairs\", .immediate_size = 0, .immediate_slots = 0x0 }",
         ".texture_group = 1, .texture_binding = 0, .sampler_group = 1, .sampler_binding = 1 }",
         ".version = abi.abi_version, .entry_point_count = 2,",
         ".requires_count = 0, .requires = &@\"blur.requires\" };",
@@ -514,6 +515,15 @@ test "a shader whose directives need features carries them and is chosen at comp
     try expectHas(spirv_text, "const @\"native.requires\" = [_]c.WGPUFeatureName{ @backingInt(abi.Feature.binding_arrays), @backingInt(abi.Feature.immediates), };");
     try expectHas(spirv_text, ".requires_count = 2, .requires = &@\"native.requires\" };");
     try expectHas(spirv_text, "pub const native: abi.ShaderCode = if (abi.allPossible(&.{ .binding_arrays, .immediates })) .{ .spirv = &@\"native.words\", .reflection = &@\"native.reflection\", .requires = .initMany(&.{ .binding_arrays, .immediates }) } else .unavailable;");
+}
+
+test "an entry point that uses an immediate carries its size and slots" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const fixture = "requires immediate_address_space;\nvar<immediate> c: vec3f;\n@fragment fn fs() -> @location(0) vec4f { return vec4f(c, 1.0); }\n";
+    const text = try generated(tmp.dir, &.{"imm"}, &.{fixture}, .spirv);
+    defer std.testing.allocator.free(text);
+    try expectHas(text, ".pair_count = 0, .pairs = &@\"imm.ep0.pairs\", .immediate_size = 12, .immediate_slots = 0x7 }");
 }
 
 test "in the wgsl format a set is checked and its text passes through untouched, with its requirements" {

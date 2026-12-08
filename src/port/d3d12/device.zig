@@ -470,8 +470,8 @@ pub const Device = struct {
     pub fn destroyBindGroupLayout(_: *Device, _: BindGroupLayout) void {}
 
     /// The root signature of `groups` (`d3d12/binding.zig`).
-    pub fn createPipelineLayout(self: *Device, groups: []const *layout.BindGroupLayout) (hal.Error || error{OutOfMemory})!PipelineLayout {
-        return binding.createPipelineLayout(self.gpa, self.entry, self.device, groups);
+    pub fn createPipelineLayout(self: *Device, groups: []const *layout.BindGroupLayout, immediate_size: u32) (hal.Error || error{OutOfMemory})!PipelineLayout {
+        return binding.createPipelineLayout(self.gpa, self.entry, self.device, groups, immediate_size);
     }
 
     /// Releases a pipeline layout's root signature.
@@ -550,6 +550,19 @@ pub const Device = struct {
         self.sampler_heap.free(tab.start, @intCast(tab.key.len));
         self.gpa.free(tab.storage);
         self.gpa.destroy(tab);
+    }
+
+    /// Sets the first `bytes.len` bytes of the immediates of `l`, its root constants at `b1, space8`, for dispatches (`compute`) or
+    /// draws.
+    pub fn setImmediates(_: *Device, cmd: Commands, compute: bool, l: *const hal.PipelineLayout, bytes: []const u8) void {
+        const param: dc.UINT = l.d3d12.immediates.?;
+        const words: dc.UINT = @intCast(bytes.len / 4);
+        const data: ?*const anyopaque = bytes.ptr;
+        if (compute) {
+            d3d.invoke(cmd.list, "SetComputeRoot32BitConstants", .{ param, words, data, @as(dc.UINT, 0) });
+        } else {
+            d3d.invoke(cmd.list, "SetGraphicsRoot32BitConstants", .{ param, words, data, @as(dc.UINT, 0) });
+        }
     }
 
     /// Binds group `index` of `l` for dispatches (`compute`) or draws: one descriptor table set for its views and one for its

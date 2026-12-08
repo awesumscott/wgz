@@ -41,6 +41,10 @@ pub fn explicitLayout(dev: *Device, comptime op: []const u8, handle: c.WGPUPipel
     const l = object.cast(PipelineLayout, handle, op);
     if (l.device != dev) return invalid(dev, op, "the pipeline layout belongs to another device", .{});
     if (l.stateProblem()) |m| return invalid(dev, op, "{s}", .{m});
+    // Kept in every build: a shader reading past the layout's push constants or root constants is undefined.
+    for (stages) |s| if (s.entry.immediate_size > l.immediate_size) {
+        return invalid(dev, op, "the entry point {s} reads {d} bytes of immediates, above the pipeline layout's immediate size {d}", .{ s.entry.name, s.entry.immediate_size, l.immediate_size });
+    };
     if (errors.validation) {
         var all: [layout_mod.max_groups][]const layout_mod.Entry = undefined;
         const groups = l.entriesInto(&all);
@@ -78,7 +82,9 @@ pub fn autoLayout(dev: *Device, comptime op: []const u8, stages: []const StageEn
         count += 1;
         if (l.object.state() != .valid) return error.Failed; // reported by its creation
     }
-    const result = try PipelineLayout.createFrom(dev, made[0..count], op);
+    var immediate_size: u32 = 0;
+    for (stages) |s| immediate_size = @max(immediate_size, s.entry.immediate_size);
+    const result = try PipelineLayout.createFrom(dev, made[0..count], immediate_size, op);
     if (result.object.state() != .valid) {
         object.release(result);
         return error.Failed;
@@ -91,10 +97,19 @@ fn invalid(dev: *Device, comptime op: []const u8, comptime fmt: []const u8, args
     return error.Invalid;
 }
 
+/// The 4-byte slots of immediates the entry points of `stages` read, which a draw or dispatch needs set (`immediate_slots`).
+pub fn immediateSlots(stages: []const StageEntry) u32 {
+    var slots: u32 = 0;
+    for (stages) |s| slots |= s.entry.immediate_slots;
+    return slots;
+}
+
 /// A compute pipeline.
 pub const ComputePipeline = struct {
     object: object.Object,
     device: *Device,
+    /// The 4-byte slots of immediates its entry point reads.
+    immediate_slots: u32 = 0,
     /// A reference is held on each (null for an invalid pipeline).
     layout: ?*PipelineLayout = null,
     module: ?*ShaderModule = null,
@@ -148,6 +163,7 @@ pub const ComputePipeline = struct {
         self.module = module;
         self.layout = pipeline_layout;
         self.hal = made;
+        self.immediate_slots = immediateSlots(&stages);
     }
 
     /// Frees the pipeline and drops its references.

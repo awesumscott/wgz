@@ -163,6 +163,30 @@ test "a struct with a runtime-sized array counts one element toward the minimum 
     try std.testing.expectEqual(@as(u64, 16), r.entry_points[0].resources[0].min_binding_size);
 }
 
+test "an entry point's immediate size is its variable's, rounded to 4 bytes; its slots leave the padding out" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const small = try reflectText(arena.allocator(),
+        \\requires immediate_address_space;
+        \\struct P { a: f32, b: vec3f, m: mat2x3f }
+        \\var<immediate> p: P;
+        \\var<immediate> q: vec2f;
+        \\fn first() -> f32 { return p.a; }
+        \\@fragment fn fs() -> @location(0) vec4f { return vec4f(first()); }
+        \\@vertex fn vs() -> @builtin(position) vec4f { return vec4f(q, 0.0, 1.0); }
+        \\@compute @workgroup_size(1) fn cs() {}
+    );
+    const eps = small.entry_points;
+    // a at 0 (slot 0), b at 16 (slots 4-6), m at 32 (slots 8-10 and 12-14); 64 bytes in all.
+    try std.testing.expectEqualStrings("fs", eps[0].name);
+    try std.testing.expectEqual(@as(u32, 64), eps[0].immediate_size);
+    try std.testing.expectEqual(@as(u32, 0b0111_0111_0111_0001), eps[0].immediate_slots);
+    try std.testing.expectEqual(@as(u32, 8), eps[1].immediate_size);
+    try std.testing.expectEqual(@as(u32, 0b11), eps[1].immediate_slots);
+    try std.testing.expectEqual(@as(u32, 0), eps[2].immediate_size);
+    try std.testing.expectEqual(@as(u32, 0), eps[2].immediate_slots);
+}
+
 test "locations are reflected with their type and interpolation, built-ins and workgroup sizes are not" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();

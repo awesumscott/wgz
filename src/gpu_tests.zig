@@ -433,6 +433,73 @@ test "compute: write an r16unorm storage texture from a module that requires tex
     try std.testing.expectEqual(@as(usize, 0), h.error_count);
 }
 
+test "compute: immediates set before the pipeline and changed between dispatches reach each dispatch" {
+    var h: Headless = undefined;
+    try startHeadless(&h, .{ .optional_features = &.{.immediates} });
+    defer h.deinit();
+    if (!h.has(.immediates)) return error.SkipZigTest;
+    const module = try h.device.createShaderModule(.{ .code = wgz_shaders.immediates_compute });
+    defer module.deinit();
+    const pipe = try h.device.createComputePipeline(.{ .module = module, .entry_point = "main" });
+    defer pipe.deinit();
+    const bgl = pipe.bindGroupLayout(0);
+    defer bgl.deinit();
+    var outs: [2]gpu.Buffer = undefined;
+    var groups: [2]gpu.BindGroup = undefined;
+    for (&outs, &groups) |*o, *g| {
+        o.* = try h.device.createBuffer(.{ .size = 16, .usage = .{ .storage = true, .copy_src = true } });
+        g.* = try h.device.createBindGroup(.{ .layout = bgl, .entries = &.{.bufferEntry(0, o.*, 0, gpu.whole_size)} });
+    }
+    defer for (outs, groups) |o, g| {
+        g.deinit();
+        o.deinit();
+    };
+    const enc = try h.device.createCommandEncoder(null);
+    defer enc.deinit();
+    const pass = try enc.beginComputePass(.{});
+    pass.setImmediates(0, std.mem.asBytes(&[4]u32{ 1, 2, 3, 4 }));
+    pass.setPipeline(pipe);
+    pass.setBindGroup(0, groups[0]);
+    pass.dispatchWorkgroups(1, 1, 1);
+    pass.setImmediates(4, std.mem.asBytes(&[1]u32{20}));
+    pass.setImmediates(12, std.mem.asBytes(&[1]u32{40}));
+    pass.setBindGroup(0, groups[1]);
+    pass.dispatchWorkgroups(1, 1, 1);
+    pass.end();
+    pass.deinit();
+    try h.submitAndWait(enc);
+    for (outs, [2][4]u32{ .{ 1, 2, 3, 4 }, .{ 1, 20, 3, 40 } }) |o, want| {
+        const bytes = try h.readBuffer(alloc, o, 16);
+        defer alloc.free(bytes);
+        try std.testing.expectEqualSlices(u8, std.mem.asBytes(&want), bytes);
+    }
+    try std.testing.expectEqual(@as(usize, 0), h.error_count);
+}
+
+test "immediates: setImmediates out of range, and a pipeline layout above 64 bytes, are validation errors" {
+    if (!gpu.validates) return error.SkipZigTest;
+    var h: Headless = undefined;
+    try startHeadless(&h, .{ .optional_features = &.{.immediates} });
+    defer h.deinit();
+    if (!h.has(.immediates)) return error.SkipZigTest;
+    const layout = try h.device.createPipelineLayout(.{ .bind_group_layouts = &.{}, .immediate_size = gpu.max_immediate_size + 4 });
+    layout.deinit();
+    _ = h.device.poll(true);
+    h.instance.processEvents();
+    try std.testing.expectEqual(@as(usize, 1), h.error_count);
+    const enc = try h.device.createCommandEncoder(null);
+    defer enc.deinit();
+    const pass = try enc.beginComputePass(.{});
+    pass.setImmediates(gpu.max_immediate_size - 4, std.mem.asBytes(&[2]u32{ 1, 2 }));
+    pass.end();
+    pass.deinit();
+    const cb = enc.finish() catch null;
+    if (cb) |b| b.deinit();
+    _ = h.device.poll(true);
+    h.instance.processEvents();
+    try std.testing.expectEqual(@as(usize, 2), h.error_count);
+}
+
 /// Errors a bind group layout with one read-write `rgba8unorm` storage texture reports on a device made with `features`.
 fn readWriteRgba8Errors(features: []const gpu.Feature) !?usize {
     var h: Headless = undefined;
@@ -784,7 +851,7 @@ test "requestDevice drops an optional native feature the adapter lacks and fails
     try std.testing.expect(!dev.hasFeature(.binding_arrays));
     try std.testing.expect(!dev.features().contains(.multi_draw_indirect));
     try std.testing.expectError(error.NoDevice, h.adapter.requestDevice(h.instance, .{ .required_features = &.{.binding_arrays} }));
-    try std.testing.expectError(error.NoDevice, h.adapter.requestDevice(h.instance, .{ .required_features = &.{.immediates} }));
+    try std.testing.expectError(error.NoDevice, h.adapter.requestDevice(h.instance, .{ .required_features = &.{.multi_draw_indirect} }));
 }
 
 test "createShaderModule refuses unavailable code and a requirement the device lacks, before calling in" {
@@ -817,10 +884,10 @@ test "createShaderModule refuses unavailable code and a requirement the device l
 /// The features the port reports per device and backend (`docs/design/native-features.md`, the presence table). D3D12 reports a
 /// feature once its D10 lowering lands (`docs/design/d3d12-backend.md`, "Native features on D3D12").
 const presence = [_]struct { name: []const u8, backend: gpu.BackendType, features: []const gpu.Feature }{
-    .{ .name = "llvmpipe", .backend = .vulkan, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage } },
-    .{ .name = "Arc(TM) 140T", .backend = .vulkan, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .texture_formats_tier1, .texture_formats_tier2, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage } },
-    .{ .name = "Arc(TM) 140T", .backend = .d3d12, .features = &.{ .timestamp_query, .depth32_float_stencil8 } },
-    .{ .name = "Microsoft Basic Render Driver", .backend = .d3d12, .features = &.{ .timestamp_query, .depth32_float_stencil8 } },
+    .{ .name = "llvmpipe", .backend = .vulkan, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage, .immediates } },
+    .{ .name = "Arc(TM) 140T", .backend = .vulkan, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .texture_formats_tier1, .texture_formats_tier2, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage, .immediates } },
+    .{ .name = "Arc(TM) 140T", .backend = .d3d12, .features = &.{ .timestamp_query, .depth32_float_stencil8, .immediates } },
+    .{ .name = "Microsoft Basic Render Driver", .backend = .d3d12, .features = &.{ .timestamp_query, .depth32_float_stencil8, .immediates } },
 };
 
 test "the port reports the presence table's features on lavapipe, the Arc and WARP" {
