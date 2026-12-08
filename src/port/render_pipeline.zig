@@ -174,9 +174,10 @@ pub fn vertexInputProblem(inputs: []const abi.WgzIo, buffers: []const c.WGPUVert
 
 /// Why the vertex shader's `outputs` and the fragment shader's `inputs` (null without a fragment stage) break WebGPU's
 /// "validating inter-stage interfaces", or null: at most `max_variables` outputs (one fewer with a point-list `topology`), each
-/// at a location below `max_variables`, and each input at the location of an output of the same type and interpolation (so
-/// below the limit too). The built-ins that count against the limit are not in the reflection, so they are not counted.
-pub fn interStageProblem(outputs: []const abi.WgzIo, inputs: ?[]const abi.WgzIo, max_variables: u64, topology: c.WGPUPrimitiveTopology) ?events.Message {
+/// at a location below `max_variables`; each input at the location of an output of the same type and interpolation (so below
+/// the limit too); and at most `max_variables` inputs, less one for each of the fragment shader's inter-stage built-ins
+/// (`builtins`, `abi.InterStageBuiltin` bits).
+pub fn interStageProblem(outputs: []const abi.WgzIo, inputs: ?[]const abi.WgzIo, builtins: u32, max_variables: u64, topology: c.WGPUPrimitiveTopology) ?events.Message {
     if (topology == c.WGPUPrimitiveTopology_PointList) {
         if (outputs.len + 1 > max_variables) return .print("the vertex shader has {d} outputs, above maxInterStageShaderVariables {d} less one for the point-list topology", .{ outputs.len, max_variables });
     } else if (outputs.len > max_variables) return .print("the vertex shader has {d} outputs, above maxInterStageShaderVariables {d}", .{ outputs.len, max_variables });
@@ -190,6 +191,8 @@ pub fn interStageProblem(outputs: []const abi.WgzIo, inputs: ?[]const abi.WgzIo,
         if (out.scalar != in.scalar or out.components != in.components) return .print("location {d} is {s} x{d} in the vertex shader and {s} x{d} in the fragment shader", .{ in.location, @tagName(out.scalar), out.components, @tagName(in.scalar), in.components });
         if (out.interpolation != in.interpolation) return .print("location {d} is interpolated as {s} by the vertex shader and as {s} by the fragment shader", .{ in.location, @tagName(out.interpolation), @tagName(in.interpolation) });
     }
+    const user = (inputs orelse return null).len;
+    if (user + @popCount(builtins) > max_variables) return .print("the fragment shader has {d} inputs and {d} inter-stage built-ins, above maxInterStageShaderVariables {d}", .{ user, @popCount(builtins), max_variables });
     return null;
 }
 
@@ -582,7 +585,8 @@ pub const RenderPipeline = struct {
         if (errors.validation) {
             if (vertexInputProblem(vs.inputs, buffers)) |m| return self.fail("{s}", .{m.text()});
             const inputs: ?[]const abi.WgzIo = if (fs) |f| f.inputs else null;
-            if (interStageProblem(vs.outputs, inputs, dev.limits.maxInterStageShaderVariables, topo)) |m| return self.fail("{s}", .{m.text()});
+            const builtins: u32 = if (fs) |f| f.inter_stage_builtins else 0;
+            if (interStageProblem(vs.outputs, inputs, builtins, dev.limits.maxInterStageShaderVariables, topo)) |m| return self.fail("{s}", .{m.text()});
             if (fs) |f| if (fragmentOutputProblem(f.outputs, targets)) |m| return self.fail("{s}", .{m.text()});
         }
 
@@ -789,12 +793,12 @@ test "vertex inputs need an attribute at their location giving the same scalar k
 test "fragment inputs are the vertex outputs: same location, type and interpolation" {
     const outs = [_]abi.WgzIo{ io(0, .f32, 4, .perspective), io(1, .u32, 1, .flat) };
     const list = c.WGPUPrimitiveTopology_TriangleList;
-    try testing.expect(interStageProblem(&outs, &.{ io(1, .u32, 1, .flat), io(0, .f32, 4, .perspective) }, 16, list) == null);
-    try testing.expect(interStageProblem(&outs, &.{}, 16, list) == null);
-    try testing.expectEqualStrings("the fragment shader reads location 2, which the vertex shader does not write", interStageProblem(&outs, &.{io(2, .f32, 1, .perspective)}, 16, list).?.text());
-    try testing.expectEqualStrings("location 0 is f32 x4 in the vertex shader and f32 x3 in the fragment shader", interStageProblem(&outs, &.{io(0, .f32, 3, .perspective)}, 16, list).?.text());
-    try testing.expectEqualStrings("location 0 is interpolated as perspective by the vertex shader and as linear by the fragment shader", interStageProblem(&outs, &.{io(0, .f32, 4, .linear)}, 16, list).?.text());
-    try testing.expectEqualStrings("the vertex shader has 2 outputs, above maxInterStageShaderVariables 1", interStageProblem(&outs, &.{}, 1, list).?.text());
+    try testing.expect(interStageProblem(&outs, &.{ io(1, .u32, 1, .flat), io(0, .f32, 4, .perspective) }, 0, 16, list) == null);
+    try testing.expect(interStageProblem(&outs, &.{}, 0, 16, list) == null);
+    try testing.expectEqualStrings("the fragment shader reads location 2, which the vertex shader does not write", interStageProblem(&outs, &.{io(2, .f32, 1, .perspective)}, 0, 16, list).?.text());
+    try testing.expectEqualStrings("location 0 is f32 x4 in the vertex shader and f32 x3 in the fragment shader", interStageProblem(&outs, &.{io(0, .f32, 3, .perspective)}, 0, 16, list).?.text());
+    try testing.expectEqualStrings("location 0 is interpolated as perspective by the vertex shader and as linear by the fragment shader", interStageProblem(&outs, &.{io(0, .f32, 4, .linear)}, 0, 16, list).?.text());
+    try testing.expectEqualStrings("the vertex shader has 2 outputs, above maxInterStageShaderVariables 1", interStageProblem(&outs, &.{}, 0, 1, list).?.text());
 }
 
 test "each vertex output's location is below maxInterStageShaderVariables, and a point list leaves one variable fewer" {
@@ -802,17 +806,34 @@ test "each vertex output's location is below maxInterStageShaderVariables, and a
     const points = c.WGPUPrimitiveTopology_PointList;
     const high = [_]abi.WgzIo{ io(0, .f32, 4, .perspective), io(16, .f32, 4, .perspective) };
     const message = "the vertex shader writes location 16, which is not below maxInterStageShaderVariables 16";
-    try testing.expectEqualStrings(message, interStageProblem(&high, &.{}, 16, list).?.text());
+    try testing.expectEqualStrings(message, interStageProblem(&high, &.{}, 0, 16, list).?.text());
     // Also in a pipeline without a fragment stage, and before a fragment input at that location.
-    try testing.expectEqualStrings(message, interStageProblem(&high, null, 16, list).?.text());
-    try testing.expectEqualStrings(message, interStageProblem(&high, &.{io(16, .f32, 4, .perspective)}, 16, list).?.text());
-    try testing.expect(interStageProblem(&high, null, 17, list) == null);
+    try testing.expectEqualStrings(message, interStageProblem(&high, null, 0, 16, list).?.text());
+    try testing.expectEqualStrings(message, interStageProblem(&high, &.{io(16, .f32, 4, .perspective)}, 0, 16, list).?.text());
+    try testing.expect(interStageProblem(&high, null, 0, 17, list) == null);
     // A fragment input past the limit has no vertex output to match.
-    try testing.expectEqualStrings("the fragment shader reads location 16, which the vertex shader does not write", interStageProblem(&.{io(0, .f32, 4, .perspective)}, &.{io(16, .f32, 4, .perspective)}, 16, list).?.text());
+    try testing.expectEqualStrings("the fragment shader reads location 16, which the vertex shader does not write", interStageProblem(&.{io(0, .f32, 4, .perspective)}, &.{io(16, .f32, 4, .perspective)}, 0, 16, list).?.text());
     const two = [_]abi.WgzIo{ io(0, .f32, 4, .perspective), io(1, .f32, 4, .perspective) };
-    try testing.expect(interStageProblem(&two, null, 2, list) == null);
-    try testing.expectEqualStrings("the vertex shader has 2 outputs, above maxInterStageShaderVariables 2 less one for the point-list topology", interStageProblem(&two, null, 2, points).?.text());
-    try testing.expect(interStageProblem(&two, null, 3, points) == null);
+    try testing.expect(interStageProblem(&two, null, 0, 2, list) == null);
+    try testing.expectEqualStrings("the vertex shader has 2 outputs, above maxInterStageShaderVariables 2 less one for the point-list topology", interStageProblem(&two, null, 0, 2, points).?.text());
+    try testing.expect(interStageProblem(&two, null, 0, 3, points) == null);
+}
+
+test "each inter-stage built-in a fragment shader reads takes one of its maxInterStageShaderVariables, whatever the topology" {
+    const list = c.WGPUPrimitiveTopology_TriangleList;
+    const points = c.WGPUPrimitiveTopology_PointList;
+    const two = [_]abi.WgzIo{ io(0, .f32, 4, .perspective), io(1, .f32, 4, .perspective) };
+    const facing = abi.InterStageBuiltin.front_facing.bit();
+    const mask = abi.InterStageBuiltin.sample_mask.bit();
+    try testing.expect(interStageProblem(&two, &two, facing, 3, list) == null);
+    try testing.expectEqualStrings("the fragment shader has 2 inputs and 2 inter-stage built-ins, above maxInterStageShaderVariables 3", interStageProblem(&two, &two, facing | mask, 3, list).?.text());
+    // Only the fragment stage counts them, so a point list does not take another variable from its inputs.
+    try testing.expect(interStageProblem(&two, two[0..1], facing | mask, 3, points) == null);
+    // Every one of the spec's built-ins counts, the vertex shader's outputs do not.
+    var all: u32 = 0;
+    for (std.enums.values(abi.InterStageBuiltin)) |b| all |= b.bit();
+    try testing.expect(interStageProblem(&two, &.{}, all, 6, list) == null);
+    try testing.expectEqualStrings("the fragment shader has 1 inputs and 6 inter-stage built-ins, above maxInterStageShaderVariables 6", interStageProblem(&two, two[0..1], all, 6, list).?.text());
 }
 
 fn target(f: c.WGPUTextureFormat, mask: u64) c.WGPUColorTargetState {

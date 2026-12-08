@@ -56,6 +56,8 @@ pub const Type = union(enum) {
     texture_sampled: TypeId,
     /// `texture_storage_2d<format, access>`.
     texture_storage: struct { format: resolve.Predeclared, access: Access },
+    /// `binding_array<elem, count>`: `count` sampled textures or samplers (`elem`) bound as one variable.
+    binding_array: struct { elem: TypeId, count: u32 },
     ptr: Indirection,
     ref: Indirection,
 };
@@ -123,6 +125,11 @@ pub const Pool = struct {
     /// `texture_storage_2d<format, access>`.
     pub fn textureStorage(p: *Pool, texel: resolve.Predeclared, access: Access) Allocator.Error!TypeId {
         return p.intern(.{ .texture_storage = .{ .format = texel, .access = access } });
+    }
+
+    /// `binding_array<elem, count>`.
+    pub fn bindingArray(p: *Pool, elem: TypeId, count: u32) Allocator.Error!TypeId {
+        return p.intern(.{ .binding_array = .{ .elem = elem, .count = count } });
     }
 
     /// `ptr<space, store, access>`.
@@ -264,7 +271,7 @@ pub const Pool = struct {
     pub fn hostShareable(p: *const Pool, id: TypeId) bool {
         return switch (p.get(id)) {
             .abstract_int, .abstract_float, .i32, .u32, .f32 => true,
-            .bool, .sampler, .texture_sampled, .texture_storage, .ptr, .ref => false,
+            .bool, .sampler, .texture_sampled, .texture_storage, .binding_array, .ptr, .ref => false,
             .vec => |v| p.hostShareable(v.elem),
             .mat => |m| p.hostShareable(m.elem),
             .array => |a| p.hostShareable(a.elem),
@@ -334,6 +341,11 @@ pub const Pool = struct {
                 try w.writeByte('>');
             },
             .texture_storage => |t| try w.print("texture_storage_2d<{s}, {s}>", .{ t.format.entry().name, @tagName(t.access) }),
+            .binding_array => |a| {
+                try w.writeAll("binding_array<");
+                try p.format(w, a.elem);
+                try w.print(", {d}>", .{a.count});
+            },
             .ptr => |i| try formatIndirection(p, w, "ptr", i),
             .ref => |i| try formatIndirection(p, w, "ref", i),
         }
@@ -411,6 +423,7 @@ test "names are Tint's" {
         .{ try p.ptr(.storage, try p.array(.f32, null), .read), "ptr<storage, array<f32>, read>" },
         .{ try p.textureSampled(.f32), "texture_2d<f32>" },
         .{ try p.textureStorage(resolve.predeclared("r32float").?, .write), "texture_storage_2d<r32float, write>" },
+        .{ try p.bindingArray(try p.textureSampled(.f32), 4), "binding_array<texture_2d<f32>, 4>" },
         .{ try p.addStruct(1, "Light", &.{}), "Light" },
     };
     for (cases) |c| try std.testing.expectEqualStrings(c[1], try p.name(gpa, c[0]));

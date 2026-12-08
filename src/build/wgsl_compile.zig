@@ -133,7 +133,7 @@ fn writeResources(w: *std.Io.Writer, name: []const u8, ep: usize, list: []const 
             .read_only => try w.writeAll("c.WGPUStorageTextureAccess_ReadOnly"),
             .read_write => try w.writeAll("c.WGPUStorageTextureAccess_ReadWrite"),
         }
-        try w.writeAll(" },\n");
+        try w.print(", .count = {d} }},\n", .{r.count});
     }
     try w.writeAll("};\n");
 }
@@ -200,7 +200,7 @@ fn writeShader(w: *std.Io.Writer, name: []const u8, format: Format, words: []con
                 ".resource_count = {d}, .resources = &@\"{s}.ep{d}.resources\", " ++
                 ".input_count = {d}, .inputs = &@\"{s}.ep{d}.inputs\", " ++
                 ".output_count = {d}, .outputs = &@\"{s}.ep{d}.outputs\", " ++
-                ".pair_count = {d}, .pairs = &@\"{s}.ep{d}.pairs\", .immediate_size = {d}, .immediate_slots = 0x{x} }},\n",
+                ".pair_count = {d}, .pairs = &@\"{s}.ep{d}.pairs\", .immediate_size = {d}, .immediate_slots = 0x{x}, .inter_stage_builtins = 0x{x} }},\n",
             .{
                 ep.name,              ep.name.len,          stageName(ep.stage),
                 ep.workgroup_size[0], ep.workgroup_size[1], ep.workgroup_size[2],
@@ -208,7 +208,7 @@ fn writeShader(w: *std.Io.Writer, name: []const u8, format: Format, words: []con
                 ep.inputs.len,        name,                 i,
                 ep.outputs.len,       name,                 i,
                 ep.pairs.len,         name,                 i,
-                ep.immediate_size,    ep.immediate_slots,
+                ep.immediate_size,    ep.immediate_slots,   ep.inter_stage_builtins,
             },
         );
     }
@@ -375,7 +375,7 @@ const fixture_compute =
 const fixture_render =
     \\struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f, @location(1) @interpolate(flat) id: u32 }
     \\@vertex fn vs(@builtin(vertex_index) i: u32, @location(0) p: vec2f) -> VO { return VO(vec4f(p, 0.0, 1.0), p, i); }
-    \\@fragment fn fs(v: VO) -> @location(0) vec4f { return vec4f(v.uv, f32(v.id), 1.0); }
+    \\@fragment fn fs(v: VO, @builtin(front_facing) f: bool) -> @location(0) vec4f { return vec4f(v.uv, f32(v.id), select(0.0, 1.0, f)); }
 ;
 
 fn writeFixture(tmp: std.Io.Dir, names: []const []const u8, texts: []const []const u8) !void {
@@ -405,15 +405,16 @@ test "a set compiles to a module of words and reflection that is valid Zig" {
         "pub const blur: abi.ShaderCode = .{ .spirv = if (abi.spirv_is_1_1) &@\"blur.words_1_1\" else &@\"blur.words\", .spirv_1_1 = if (abi.spirv_1_1) &@\"blur.words_1_1\" else &.{}, .reflection = &@\"blur.reflection\" };",
         "pub const draw: abi.ShaderCode",
         "0x07230203,",
-        ".kind = .uniform_buffer, .min_binding_size = 16, .sample_type = 0, .view_dimension = 0, .multisampled = 0, .storage_format = 0, .storage_access = 0 }",
+        ".kind = .uniform_buffer, .min_binding_size = 16, .sample_type = 0, .view_dimension = 0, .multisampled = 0, .storage_format = 0, .storage_access = 0, .count = 1 }",
         ".kind = .read_only_storage_buffer, .min_binding_size = 4,",
         ".kind = .sampled_texture, .min_binding_size = 0, .sample_type = c.WGPUTextureSampleType_Float, .view_dimension = c.WGPUTextureViewDimension_2D,",
         ".kind = .filtering_sampler,",
-        ".kind = .storage_texture, .min_binding_size = 0, .sample_type = 0, .view_dimension = c.WGPUTextureViewDimension_2D, .multisampled = 0, .storage_format = c.WGPUTextureFormat_RGBA8Unorm, .storage_access = c.WGPUStorageTextureAccess_WriteOnly }",
+        ".kind = .storage_texture, .min_binding_size = 0, .sample_type = 0, .view_dimension = c.WGPUTextureViewDimension_2D, .multisampled = 0, .storage_format = c.WGPUTextureFormat_RGBA8Unorm, .storage_access = c.WGPUStorageTextureAccess_WriteOnly, .count = 1 }",
         ".name = .{ .data = \"main\", .length = 4 }, .stage = c.WGPUShaderStage_Compute, .workgroup_size = .{ 8, 4, 1 },",
         ".stage = c.WGPUShaderStage_Vertex, .workgroup_size = .{ 0, 0, 0 }, .resource_count = 0,",
         ".location = 1, .scalar = .u32, .components = 1, .interpolation = .flat, .sampling = .first",
-        ".pair_count = 1, .pairs = &@\"blur.ep0.pairs\", .immediate_size = 0, .immediate_slots = 0x0 }",
+        ".pair_count = 1, .pairs = &@\"blur.ep0.pairs\", .immediate_size = 0, .immediate_slots = 0x0, .inter_stage_builtins = 0x0 }",
+        ".pairs = &@\"draw.ep1.pairs\", .immediate_size = 0, .immediate_slots = 0x0, .inter_stage_builtins = 0x1 }",
         ".texture_group = 1, .texture_binding = 0, .sampler_group = 1, .sampler_binding = 1 }",
         ".version = abi.abi_version, .entry_point_count = 2,",
         ".requires_count = 0, .requires = &@\"blur.requires\" };",
@@ -480,7 +481,7 @@ test "a shader with a WGSL error fails with its rendered diagnostic under the sh
     }
 }
 
-const fixture_native = "enable wgz_binding_arrays;\nrequires immediate_address_space;\n@compute @workgroup_size(1) fn main() {}\n";
+const fixture_native = "enable wgz_binding_arrays;\nrequires immediate_address_space;\n@group(0) @binding(0) var t: binding_array<texture_2d<f32>, 4>;\n@compute @workgroup_size(1) fn main() { let x = textureLoad(t[1], vec2i(0), 0); }\n";
 
 /// Compiles `names`/`texts` in `format` and returns the generated source, which must parse as Zig. Caller frees.
 fn generated(tmp: std.Io.Dir, names: []const []const u8, texts: []const []const u8, format: Format) ![]u8 {
@@ -514,7 +515,9 @@ test "a shader whose directives need features carries them and is chosen at comp
     defer std.testing.allocator.free(spirv_text);
     try expectHas(spirv_text, "const @\"native.requires\" = [_]c.WGPUFeatureName{ @backingInt(abi.Feature.binding_arrays), @backingInt(abi.Feature.immediates), };");
     try expectHas(spirv_text, ".requires_count = 2, .requires = &@\"native.requires\" };");
-    try expectHas(spirv_text, "pub const native: abi.ShaderCode = if (abi.allPossible(&.{ .binding_arrays, .immediates })) .{ .spirv = &@\"native.words\", .reflection = &@\"native.reflection\", .requires = .initMany(&.{ .binding_arrays, .immediates }) } else .unavailable;");
+    // A binding array is its element with its count.
+    try expectHas(spirv_text, ".kind = .sampled_texture, .min_binding_size = 0, .sample_type = c.WGPUTextureSampleType_UnfilterableFloat, .view_dimension = c.WGPUTextureViewDimension_2D, .multisampled = 0, .storage_format = 0, .storage_access = 0, .count = 4 }");
+    try expectHas(spirv_text, "pub const native: abi.ShaderCode = if (abi.allPossible(&.{ .binding_arrays, .immediates })) .{ .spirv = if (abi.spirv_is_1_1) &@\"native.words_1_1\" else &@\"native.words\", .spirv_1_1 = if (abi.spirv_1_1) &@\"native.words_1_1\" else &.{}, .reflection = &@\"native.reflection\", .requires = .initMany(&.{ .binding_arrays, .immediates }) } else .unavailable;");
 }
 
 test "an entry point that uses an immediate carries its size and slots" {
@@ -523,7 +526,7 @@ test "an entry point that uses an immediate carries its size and slots" {
     const fixture = "requires immediate_address_space;\nvar<immediate> c: vec3f;\n@fragment fn fs() -> @location(0) vec4f { return vec4f(c, 1.0); }\n";
     const text = try generated(tmp.dir, &.{"imm"}, &.{fixture}, .spirv);
     defer std.testing.allocator.free(text);
-    try expectHas(text, ".pair_count = 0, .pairs = &@\"imm.ep0.pairs\", .immediate_size = 12, .immediate_slots = 0x7 }");
+    try expectHas(text, ".pair_count = 0, .pairs = &@\"imm.ep0.pairs\", .immediate_size = 12, .immediate_slots = 0x7, .inter_stage_builtins = 0x0 }");
 }
 
 test "in the wgsl format a set is checked and its text passes through untouched, with its requirements" {
@@ -536,7 +539,7 @@ test "in the wgsl format a set is checked and its text passes through untouched,
     defer draw.deinit();
     try draw.writer.print("pub const draw: abi.ShaderCode = .{{ .wgsl = \"{f}\" }};", .{std.zig.fmtString(fixture_render)});
     try expectHas(text, draw.written());
-    try expectHas(text, "pub const native: abi.ShaderCode = if (abi.allPossible(&.{ .binding_arrays, .immediates })) .{ .wgsl = \"enable wgz_binding_arrays;\\nrequires immediate_address_space;\\n@compute @workgroup_size(1) fn main() {}\\n\", .requires = .initMany(&.{ .binding_arrays, .immediates }) } else .unavailable;");
+    try expectHas(text, "pub const native: abi.ShaderCode = if (abi.allPossible(&.{ .binding_arrays, .immediates })) .{ .wgsl = \"enable wgz_binding_arrays;\\nrequires immediate_address_space;\\n@group(0) @binding(0) var t: binding_array<texture_2d<f32>, 4>;\\n@compute @workgroup_size(1) fn main() { let x = textureLoad(t[1], vec2i(0), 0); }\\n\", .requires = .initMany(&.{ .binding_arrays, .immediates }) } else .unavailable;");
 }
 
 test "with DXIL a shader embeds one container per entry point, written beside the module, and has no words unless SPIR-V too" {

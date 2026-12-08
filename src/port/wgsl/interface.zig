@@ -373,7 +373,7 @@ pub fn globalVar(c: *Checker, node: Index) Error!void {
     const store = ref.store;
     const type_span = if (v.type != ast.none) c.nodeSpan(v.type) else var_span;
     const handle_type = switch (c.pool.get(store)) {
-        .sampler, .texture_sampled, .texture_storage => true,
+        .sampler, .texture_sampled, .texture_storage, .binding_array => true,
         else => false,
     };
     const written: ?types.AddressSpace = if (tmpl.len > 0) check.spaceOf(c.res.refs[tmpl[0]].?.predeclared.entry().name) else null;
@@ -835,6 +835,14 @@ fn collectUses(c: *Checker, ranges: std.AutoHashMapUnmanaged(Index, RefRange), e
     }
 }
 
+/// The bindings a resource of type `ty` takes: a binding array's count, else one.
+pub fn bindingCount(pool: *const types.Pool, ty: TypeId) u64 {
+    return switch (pool.get(ty)) {
+        .binding_array => |a| a.count,
+        else => 1,
+    };
+}
+
 /// Finishes the interface once every declaration is judged: orders the lists, finds what each entry point uses, and judges
 /// that per entry point: resource bindings are unique (Tint), it uses one `immediate` variable at most (Tint), workgroup variables
 /// are only used by compute shaders, and the vertex stage uses no writable storage (Tint).
@@ -856,12 +864,16 @@ pub fn finish(c: *Checker) Error!void {
         try collectUses(c, ranges, ep.function, &uses, &parent);
         const entry_name = c.tree.tokenText(c.tree.extraData(ast.FnDecl, c.tree.data(ep.function).lhs).name_token);
         for (uses.items, 0..) |u, i| {
-            const b = st.globals.items[global_of.get(u.var_node).?].binding orelse continue;
+            const g = st.globals.items[global_of.get(u.var_node).?];
+            const b = g.binding orelse continue;
             for (uses.items[0..i]) |earlier| {
-                const other = st.globals.items[global_of.get(earlier.var_node).?].binding orelse continue;
-                if (other.group != b.group or other.binding != b.binding) continue;
+                const og = st.globals.items[global_of.get(earlier.var_node).?];
+                const other = og.binding orelse continue;
+                // A binding array takes the bindings of its elements, from its own on.
+                const shared = @max(b.binding, other.binding);
+                if (other.group != b.group or shared >= b.binding + bindingCount(&c.pool, g.type) or shared >= other.binding + bindingCount(&c.pool, og.type)) continue;
                 const note: diag.Note = .{ .span = varDeclSpan(c, earlier.var_node), .message = "first resource binding usage declared here" };
-                const message = try std.fmt.allocPrint(c.gpa, "entry point '{s}' references multiple variables that use the same resource binding '@group({d})', '@binding({d})'", .{ entry_name, b.group, b.binding });
+                const message = try std.fmt.allocPrint(c.gpa, "entry point '{s}' references multiple variables that use the same resource binding '@group({d})', '@binding({d})'", .{ entry_name, b.group, shared });
                 c.failure = .{ .span = varDeclSpan(c, u.var_node), .message = message, .notes = try c.gpa.dupe(diag.Note, &.{note}) };
                 return error.Failed;
             }

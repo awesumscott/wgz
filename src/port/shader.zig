@@ -146,6 +146,8 @@ pub const EntryPoint = struct {
     /// The bytes of immediates it reads (its variable's size rounded up to 4), and which 4-byte slots of them hold data.
     immediate_size: u32 = 0,
     immediate_slots: u32 = 0,
+    /// The inter-stage built-ins it reads (`abi.InterStageBuiltin` bits).
+    inter_stage_builtins: u32 = 0,
 };
 
 /// What looking up an entry point gave.
@@ -213,6 +215,7 @@ pub const ShaderModule = struct {
                 .pairs = try a.dupe(abi.WgzSamplePair, e.pairs[0..e.pair_count]),
                 .immediate_size = e.immediate_size,
                 .immediate_slots = e.immediate_slots,
+                .inter_stage_builtins = e.inter_stage_builtins,
             };
             if (e.immediate_size > layout_mod.max_immediate_size or e.immediate_size % 4 != 0) {
                 dev.fail(.validation, "wgpuDeviceCreateShaderModule", "the reflection gives the entry point {s} {d} bytes of immediates, not a multiple of 4 up to {d}", .{ out.name, e.immediate_size, layout_mod.max_immediate_size });

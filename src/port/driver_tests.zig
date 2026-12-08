@@ -614,8 +614,8 @@ test "requestDevice grants a wgz feature the adapter reports, and the device ans
     _ = inst.requestAdapter(null, ar.info(spontaneous));
     const a = ar.adapterPtr();
     defer object.release(a);
-    a.features.insert(.binding_arrays); // no native slice has landed, so this adapter is given one
-    const value = @backingInt(adapter_mod.Feature.binding_arrays);
+    a.features.insert(.shader_int64); // its slice has not landed, so this adapter is given it
+    const value = @backingInt(adapter_mod.Feature.shader_int64);
     try t.expect(a.hasFeature(value));
     var dr: DeviceResult = .{};
     var desc = dr.descriptor(null);
@@ -641,7 +641,7 @@ test "requestDevice rejects a feature the adapter lacks, with a message" {
     _ = inst.requestAdapter(null, ar.info(spontaneous));
     const a = ar.adapterPtr();
     defer object.release(a);
-    const wgz_native = @backingInt(adapter_mod.Feature.binding_arrays);
+    const wgz_native = @backingInt(adapter_mod.Feature.shader_int64);
     const wgz_web = @backingInt(adapter_mod.Feature.immediates);
     for ([_]c.WGPUFeatureName{ c.WGPUFeatureName_TimestampQuery, c.WGPUFeatureName_TextureCompressionBC, 0xbeef, wgz_native, wgz_web }) |f| {
         try t.expect(!a.hasFeature(f));

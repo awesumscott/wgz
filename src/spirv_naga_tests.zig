@@ -91,6 +91,10 @@ fn hasDiscard(m: *const wgsl.ir.Module) bool {
     return false;
 }
 
+/// Why naga refuses a binding array's SPIR-V: its SPIR-V front end knows none of the capabilities of SPV_EXT_descriptor_indexing,
+/// which a binding array indexed at run time needs (`NonUniform`), though its WGSL front end takes the binding array.
+const descriptor_indexing_reason = "naga's SPIR-V front end knows no capability of SPV_EXT_descriptor_indexing";
+
 /// Cases whose SPIR-V naga's front end refuses although it follows the spec, with what naga says. Never worked around in the
 /// emitter. The check that naga still refuses them goes red when a wgpu-native bump fixes it.
 const naga_refuses = [_]struct { case: []const u8, message: []const u8, reason: []const u8 }{
@@ -143,6 +147,21 @@ const naga_refuses = [_]struct { case: []const u8, message: []const u8, reason: 
         .case = "corpus/indirect_prepass.wgsl",
         .message = immediates_refusal,
         .reason = immediates_reason,
+    },
+    .{
+        .case = "lower/binding_arrays",
+        .message = "unsupported capability ShaderNonUniform",
+        .reason = descriptor_indexing_reason,
+    },
+    .{
+        .case = "types/binding_array_of_samplers",
+        .message = "unsupported capability SampledImageArrayNonUniformIndexing",
+        .reason = descriptor_indexing_reason,
+    },
+    .{
+        .case = "types/binding_array_of_textures",
+        .message = "unsupported capability ShaderNonUniform",
+        .reason = descriptor_indexing_reason,
     },
 };
 

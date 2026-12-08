@@ -115,6 +115,7 @@ const Class = union(enum) {
     mat_template: struct { cols: u8, rows: u8 },
     mat_alias: struct { cols: u8, rows: u8 },
     array,
+    binding_array,
     sampler,
     texture_2d,
     texture_storage_2d,
@@ -127,6 +128,7 @@ fn classify(name: []const u8) Class {
     if (eq(u8, name, "u32")) return .{ .scalar = .u32 };
     if (eq(u8, name, "f32")) return .{ .scalar = .f32 };
     if (eq(u8, name, "array")) return .array;
+    if (eq(u8, name, "binding_array")) return .binding_array;
     if (eq(u8, name, "sampler")) return .sampler;
     if (eq(u8, name, "texture_2d")) return .texture_2d;
     if (eq(u8, name, "texture_storage_2d")) return .texture_storage_2d;
@@ -374,6 +376,14 @@ pub const Checker = struct {
                 }
                 return .{ .form = .{ .array = .{ .elem = elem, .count = count, .runtime = args.len == 1 } }, .base_name = name };
             },
+            .binding_array => {
+                if (args.len == 0) return .{ .form = .missing, .base_name = name };
+                if (args.len != 2) return c.failAt(node, "'binding_array' requires 2 template arguments", .{});
+                const elem = try c.typeExpr(args[0]);
+                if (c.pool.get(elem) != .texture_sampled and elem != .sampler) return c.failAt(node, "binding_array element type must be a sampled texture type", .{});
+                const count = try c.arrayCount(args[1]);
+                return .{ .form = .{ .other = try c.pool.bindingArray(elem, count) }, .base_name = name };
+            },
             .texture_2d => {
                 if (args.len == 0) return .{ .form = .missing, .base_name = name };
                 if (args.len > 1) return c.failAt(node, "'texture_2d' requires 1 template arguments", .{});
@@ -397,7 +407,7 @@ pub const Checker = struct {
     fn checkArrayElement(c: *Checker, elem_node: Index, elem: TypeId) Error!void {
         switch (c.pool.get(elem)) {
             .array => |a| if (a.count == null) return c.failAt(elem_node, "an array element type cannot contain a runtime-sized array", .{}),
-            .sampler, .texture_sampled, .texture_storage => return c.failAt(elem_node, "{s} cannot be used as an element type of an array", .{try c.typeName(elem)}),
+            .sampler, .texture_sampled, .texture_storage, .binding_array => return c.failAt(elem_node, "{s} cannot be used as an element type of an array", .{try c.typeName(elem)}),
             else => {},
         }
     }
@@ -702,6 +712,7 @@ pub const Checker = struct {
     fn elementOf(c: *Checker, store: TypeId) Allocator.Error!?struct { element: TypeId, count: ?u32 } {
         return switch (c.pool.get(store)) {
             .array => |a| .{ .element = a.elem, .count = a.count },
+            .binding_array => |a| .{ .element = a.elem, .count = a.count },
             .vec => |v| .{ .element = v.elem, .count = v.n },
             .mat => |m| .{ .element = try c.pool.vec(m.rows, m.elem), .count = m.cols },
             else => null,
@@ -996,6 +1007,7 @@ pub const Checker = struct {
         const declared: ?TypeId = if (v.type != ast.none) try c.typeExpr(v.type) else null;
         const result = try c.initialize(node, word, declared, v.init);
         if (std.mem.eql(u8, word, "let")) {
+            if (c.pool.get(result.ty) == .binding_array) return c.failToken(v.name_token, "{s} cannot be used as the type of a 'let'", .{try c.typeName(result.ty)});
             if (c.runtimeSized(result.ty)) {
                 const name_span = c.tree.tokens[v.name_token].span();
                 const note: diag.Note = .{ .span = name_span, .message = try std.fmt.allocPrint(c.gpa, "while instantiating 'let {s}'", .{c.tree.tokenText(v.name_token)}) };
@@ -1046,7 +1058,7 @@ pub const Checker = struct {
         var space: types.AddressSpace = if (c.module_scope) .private else .function;
         if (tmpl.len > 0) space = spaceOf((try c.enumArg(tmpl[0], "address space")).entry().name);
         switch (c.pool.get(ty)) {
-            .sampler, .texture_sampled, .texture_storage => space = .handle,
+            .sampler, .texture_sampled, .texture_storage, .binding_array => space = .handle,
             else => {},
         }
         var access: types.Access = switch (space) {
@@ -1086,7 +1098,7 @@ pub const Checker = struct {
                 .array => |a| if (a.count == null and i + 1 != nodes.len) {
                     return c.failToken(c.tree.mainToken(m), "runtime arrays may only appear as the last member of a struct", .{});
                 },
-                .sampler, .texture_sampled, .texture_storage => return c.failToken(c.tree.mainToken(m), "{s} cannot be used as the type of a structure member", .{try c.typeName(ty)}),
+                .sampler, .texture_sampled, .texture_storage, .binding_array => return c.failToken(c.tree.mainToken(m), "{s} cannot be used as the type of a structure member", .{try c.typeName(ty)}),
                 else => {},
             }
             c.node_types[m] = ty;
@@ -1108,6 +1120,7 @@ pub const Checker = struct {
             const name_token = c.tree.mainToken(p);
             const note: diag.Note = .{ .span = c.tree.tokens[name_token].span(), .message = try std.fmt.allocPrint(c.gpa, "while instantiating parameter {s}", .{c.tree.tokenText(name_token)}) };
             if (c.runtimeSized(ty)) return c.badInstantiation(ty, .param, c.nodeSpan(pd.lhs), note);
+            if (c.pool.get(ty) == .binding_array) return c.unsupported(pd.lhs, "binding_array parameter");
             try c.limitArrayCount(ty, c.nodeSpan(pd.lhs), note, false);
         }
         try c.attributes(f.ret_attrs_start, f.ret_attrs_end);
@@ -1163,7 +1176,7 @@ pub const Checker = struct {
         return switch (c.pool.get(ty)) {
             .array => |a| if (a.count == null) .runtime_array else null,
             .@"struct" => if (c.runtimeSized(ty)) .{ .in_struct = ty } else null,
-            .ptr, .sampler, .texture_sampled, .texture_storage => .handle,
+            .ptr, .sampler, .texture_sampled, .texture_storage, .binding_array => .handle,
             else => null,
         };
     }
@@ -1728,6 +1741,16 @@ test "a texture constructor without its template is reported after the name" {
     const d = checked.diagnostic.?;
     try std.testing.expectEqualStrings("expected '<' for 'texture_2d'", d.message);
     try std.testing.expectEqual(@as(u32, 27), d.span.start);
+}
+
+test "a binding array without its template is reported after the name" {
+    // Tint prints 0:0 for this too.
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const text = "enable wgz_binding_arrays;\n@group(0) @binding(0) var t: binding_array;";
+    const d = (try checkWith(arena.allocator(), arena.allocator(), text)).diagnostic.?;
+    try std.testing.expectEqualStrings("expected '<' for 'binding_array'", d.message);
+    try std.testing.expectEqual(@as(u32, text.len - 1), d.span.start);
 }
 
 const Parsed = struct { tree: ast.Ast, checked: Checked };

@@ -1850,6 +1850,8 @@ fn addWgsl(b: *std.Build, test_step: *std.Build.Step, target: std.Build.Resolved
     compare.addArtifactArg(naga_exe);
     compare.addArgs(&.{ "--tint", tint_script, "--cases" });
     compare.addDirectoryArg(cases.dir);
+    compare.addArg("--scratch");
+    _ = compare.addOutputDirectoryArg("oracle_text");
     compare.addPassthruArgs();
     compare.stdio = .inherit;
     oracle_step.dependOn(&compare.step);

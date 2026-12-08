@@ -167,6 +167,7 @@ fn fill(sink: []Entry, n: *usize) void {
     for ([_][]const u8{ "bool", "i32", "u32", "f32" }) |t| add(sink, n, t, .type, t, true, .none);
     add(sink, n, "f16", .type, "f16", false, .none);
     add(sink, n, "array", .type, "array", true, .array);
+    add(sink, n, "binding_array", .type, "binding_array", true, .array);
     add(sink, n, "atomic", .type, "atomic", false, .type);
     add(sink, n, "ptr", .type, "ptr", false, .ptr);
     add(sink, n, "sampler", .type, "sampler", true, .none);
@@ -743,6 +744,7 @@ const Resolver = struct {
         if (ref == .predeclared) {
             if (directives.gate(name)) |ext| if (!r.enabled.contains(ext)) return switch (ext) {
                 .f16 => r.fail(span, "'f16' type used without 'f16' extension enabled", &.{}),
+                .wgz_binding_arrays => r.fail(span, "'binding_array' type used without 'wgz_binding_arrays' extension enabled", &.{}),
                 else => r.failFmt(span, &.{}, "cannot call built-in function '{s}' without extension '{t}'", .{ name, ext }),
             };
             if (!ref.predeclared.entry().supported) return r.failUnsupported(span, name);

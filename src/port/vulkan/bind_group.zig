@@ -136,7 +136,7 @@ pub const Scratch = struct {
     writes: []vc.VkWriteDescriptorSet,
 };
 
-/// Room for the writes of `count` bindings.
+/// Room for the writes of `count` descriptors (a binding array's elements each).
 pub fn scratch(dev: *Device, count: usize) Allocator.Error!Scratch {
     const buffers = try dev.gpa.alloc(vc.VkDescriptorBufferInfo, count);
     errdefer dev.gpa.free(buffers);
@@ -153,18 +153,39 @@ pub fn freeScratch(dev: *Device, s: Scratch) void {
     dev.gpa.free(s.buffers);
 }
 
-/// A set of `l` with the descriptors of `list` (one per entry of `l`, in its order, every resource alive) written into it, using
-/// `s` (made for `list.len` bindings).
+/// A set of `l` with the descriptors of `list` (`hal.Device.createBindGroup`) written into it, using `s` (made for every descriptor
+/// of `l`). An element of a binding array that `list` leaves out is written too: a null view (`nullDescriptor`), which reads zero,
+/// or the device's `nullSampler`.
 pub fn createBindGroup(dev: *Device, s: *const Scratch, l: *const layout.BindGroupLayout, list: []const bind_group.Bound) hal.Error!BindGroup {
+    var unbound_sampler: vc.VkSampler = null;
+    for (l.entries) |le| {
+        if (le.kind == .sampler and le.count > 1) unbound_sampler = try dev.nullSampler();
+    }
     const a = try allocateSet(dev, l);
-    for (list, s.buffers, s.images, s.writes, l.entries) |b, *buffer_info, *image_info, *w, le| {
+    var n: usize = 0;
+    var next: usize = 0;
+    for (l.entries) |le| for (0..le.count) |k| {
+        const w = &s.writes[n];
+        const buffer_info = &s.buffers[n];
+        const image_info = &s.images[n];
+        n += 1;
         w.* = .{
             .sType = vc.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
             .dstSet = a.set,
-            .dstBinding = b.binding,
+            .dstBinding = le.binding,
+            .dstArrayElement = @intCast(k),
             .descriptorCount = 1,
             .descriptorType = vk_layout.descriptorType(le.kind),
+            .pImageInfo = image_info,
         };
+        const given = next < list.len and list[next].binding == le.binding and list[next].element == k;
+        if (!given) {
+            // An unbound element of a binding array, which holds only textures and samplers.
+            image_info.* = .{ .sampler = if (le.kind == .sampler) unbound_sampler else null, .imageView = null, .imageLayout = vc.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+            continue;
+        }
+        const b = list[next];
+        next += 1;
         switch (b.res) {
             .buffer => |x| {
                 buffer_info.* = .{ .buffer = x.buffer.hal.?.vulkan.buffer, .offset = x.offset, .range = x.size };
@@ -181,8 +202,9 @@ pub fn createBindGroup(dev: *Device, s: *const Scratch, l: *const layout.BindGro
                 w.pImageInfo = image_info;
             },
         }
-    }
-    dev.fns.vkUpdateDescriptorSets.?(dev.handle, @intCast(s.writes.len), s.writes.ptr, 0, null);
+        if (b.res == .buffer) w.pImageInfo = null;
+    };
+    dev.fns.vkUpdateDescriptorSets.?(dev.handle, @intCast(n), s.writes.ptr, 0, null);
     return a;
 }
 

@@ -140,7 +140,7 @@ pub const Rendered = struct {
 
 /// The features the `native` scene's tiles use when the device has them; a target asks for them as optional features. Each
 /// tile renders the same pixels without its feature (docs/design/native-features.md, "Testing").
-pub const optional_features = [_]gpu.Feature{ .texture_formats_tier1, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count };
+pub const optional_features = [_]gpu.Feature{ .texture_formats_tier1, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count, .binding_arrays };
 
 /// Records every tile of `scene` into one command buffer, submits it and returns the readback buffer (not yet mapped).
 pub fn render(device: gpu.Device, queue: gpu.Queue, scene: *const Scene) Error!Rendered {
@@ -740,6 +740,56 @@ fn instancedQuads(r: *Recorder, how: QuadDraws) Error!void {
     r.emit(t);
 }
 
+/// The colour of quad `k` of the binding arrays tile, exact in 8 bits.
+fn gridColor(k: usize) [4]u8 {
+    return .{ @intCast(k * 16), @intCast(255 - k * 16), @intCast(k * 37 % 256), 255 };
+}
+
+/// A 4x4 grid of quads, quad `k` the colour of a 1x1 texture of its own: with `binding_arrays`, the 16 textures in one binding
+/// array and one draw of 16 instances, each quad's fragments reading texture `k` at its instance's index; without, 16 bind groups
+/// and a draw each.
+fn bindingArraysTile(r: *Recorder) Error!void {
+    const t = try r.target();
+    defer t.deinit();
+    const view = try t.createView(.{});
+    defer view.deinit();
+    var textures: [16]Sampled = undefined;
+    var made: usize = 0;
+    defer for (textures[0..made]) |s| s.deinit();
+    for (&textures, 0..) |*s, k| {
+        s.* = try Sampled.init(r, .rgba8_unorm, 1, &gridColor(k), 256);
+        made += 1;
+    }
+    const with = r.has(.binding_arrays);
+    const module = try r.shader(if (with) wgz_shaders.acid_grid_array else wgz_shaders.acid_grid_single);
+    defer module.deinit();
+    const pipe = try r.pipeline(module, .{});
+    defer pipe.deinit();
+    const bgl = pipe.bindGroupLayout(0);
+    defer bgl.deinit();
+    var groups: [16]?gpu.BindGroup = @splat(null);
+    defer for (groups) |g| if (g) |x| x.deinit();
+    if (with) {
+        var entries: [16]gpu.BindGroupEntry = undefined;
+        for (&entries, textures, 0..) |*e, s, k| e.* = .view(@intCast(k), s.view);
+        groups[0] = try r.device.createBindGroup(.{ .layout = bgl, .entries = &entries });
+    } else for (&groups, textures) |*g, s| {
+        g.* = try r.device.createBindGroup(.{ .layout = bgl, .entries = &.{.view(0, s.view)} });
+    }
+    const pass = try r.clearPass(view, .{ .r = 0.2, .g = 0.2, .b = 0.2, .a = 1 });
+    pass.setPipeline(pipe);
+    if (with) {
+        pass.setBindGroup(0, groups[0].?);
+        pass.draw(6, 16, 0, 0);
+    } else for (groups, 0..) |g, k| {
+        pass.setBindGroup(0, g.?);
+        pass.draw(6, 1, 0, @intCast(k));
+    }
+    pass.end();
+    pass.deinit();
+    r.emit(t);
+}
+
 /// 4x4 rgba8unorm-srgb: sampling decodes to linear.
 fn srgbTile(r: *Recorder) Error!void {
     var px: [64]u8 = undefined;
@@ -874,6 +924,7 @@ pub const scenes = [_]Scene{
         .{ .name = "immediates", .record = immediatesTile },
         .{ .name = "indirect", .record = indirectTile },
         .{ .name = "multi_draw", .record = multiDrawTile },
+        .{ .name = "binding_arrays", .record = bindingArraysTile },
     } },
 };
 

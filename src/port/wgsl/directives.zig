@@ -115,9 +115,10 @@ fn fail(out: Directives, tree: ast.Ast, token: u32, message: []const u8) Directi
     return r;
 }
 
-/// The extension a predeclared name needs, if any: the `f16` types, and the subgroup and quad built-in functions.
+/// The extension a predeclared name needs, if any: the `f16` types, the subgroup and quad built-in functions, and `binding_array`.
 pub fn gate(name: []const u8) ?Extension {
     if (std.mem.eql(u8, name, "f16")) return .f16;
+    if (std.mem.eql(u8, name, "binding_array")) return .wgz_binding_arrays;
     if (name.len >= 4 and name[name.len - 1] == 'h' and (std.mem.startsWith(u8, name, "vec") or std.mem.startsWith(u8, name, "mat"))) return .f16;
     if (std.mem.startsWith(u8, name, "subgroup") or std.mem.startsWith(u8, name, "quad")) return .subgroups;
     return null;

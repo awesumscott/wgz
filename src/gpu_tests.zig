@@ -1293,12 +1293,12 @@ test "requestDevice drops an optional native feature the adapter lacks and fails
     try startHeadless(&h, .{});
     defer h.deinit();
     // The native features named here have not landed on any implementation yet, so no adapter reports them.
-    for ([_]gpu.Feature{ .binding_arrays, .shader_int64 }) |f| try std.testing.expect(!h.adapter.hasFeature(f));
-    const dev = try h.adapter.requestDevice(h.instance, .{ .optional_features = &.{ .binding_arrays, .shader_int64 } });
+    for ([_]gpu.Feature{ .shader_int64_atomics, .shader_int64 }) |f| try std.testing.expect(!h.adapter.hasFeature(f));
+    const dev = try h.adapter.requestDevice(h.instance, .{ .optional_features = &.{ .shader_int64_atomics, .shader_int64 } });
     defer dev.deinit();
-    try std.testing.expect(!dev.hasFeature(.binding_arrays));
+    try std.testing.expect(!dev.hasFeature(.shader_int64_atomics));
     try std.testing.expect(!dev.features().contains(.shader_int64));
-    try std.testing.expectError(error.NoDevice, h.adapter.requestDevice(h.instance, .{ .required_features = &.{.binding_arrays} }));
+    try std.testing.expectError(error.NoDevice, h.adapter.requestDevice(h.instance, .{ .required_features = &.{.shader_int64_atomics} }));
     try std.testing.expectError(error.NoDevice, h.adapter.requestDevice(h.instance, .{ .required_features = &.{.shader_int64} }));
 }
 
@@ -1326,14 +1326,72 @@ test "createShaderModule refuses unavailable code and a requirement the device l
     module.deinit();
 }
 
+test "binding arrays: elements a group binds are read at their index, an unbound one reads zero, an index past the array reads the last" {
+    var h: Headless = undefined;
+    try startHeadless(&h, .{ .optional_features = &.{.binding_arrays} });
+    defer h.deinit();
+    if (!h.has(.binding_arrays)) return error.SkipZigTest;
+    const module = try h.device.createShaderModule(.{ .code = wgz_shaders.binding_array_read });
+    defer module.deinit();
+    const layout = try h.device.createBindGroupLayout(.{ .entries = &.{
+        .sampledTextureArray(0, .{ .compute = true }, .float, .@"2d", 4),
+        .samplerArray(4, .{ .compute = true }, .filtering, 2),
+        .storageBuffer(6, .{ .compute = true }, false),
+    } });
+    defer layout.deinit();
+    const pl = try h.device.createPipelineLayout(.{ .bind_group_layouts = &.{layout} });
+    defer pl.deinit();
+    const pipe = try h.device.createComputePipeline(.{ .layout = pl, .module = module, .entry_point = "main" });
+    defer pipe.deinit();
+    // Elements 0 and 2 bound, 1 and 3 not; sampler 0 bound, sampler 1 the default one.
+    var textures: [2]gpu.Texture = undefined;
+    var views: [2]gpu.TextureView = undefined;
+    const colors = [2][4]u8{ .{ 255, 0, 0, 255 }, .{ 0, 51, 255, 102 } };
+    for (&textures, &views, colors) |*tex, *v, color| {
+        tex.* = try h.device.createTexture(.{ .size = .{ .width = 1, .height = 1 }, .format = .rgba8_unorm, .usage = .{ .texture_binding = true, .copy_dst = true } });
+        h.queue.writeTexture(.{ .texture = tex.* }, &color, .{ .bytes_per_row = 256, .rows_per_image = 1 }, .{ .width = 1, .height = 1 });
+        v.* = try tex.createView(.{});
+    }
+    defer for (textures, views) |tex, v| {
+        v.deinit();
+        tex.deinit();
+    };
+    const smp = try h.device.createSampler(.{});
+    defer smp.deinit();
+    const out = try h.device.createBuffer(.{ .size = 12 * 16, .usage = .{ .storage = true, .copy_src = true } });
+    defer out.deinit();
+    const group = try h.device.createBindGroup(.{ .layout = layout, .entries = &.{ .view(0, views[0]), .view(2, views[1]), .samplerEntry(4, smp), .bufferEntry(6, out, 0, gpu.whole_size) } });
+    defer group.deinit();
+    const enc = try h.device.createCommandEncoder(null);
+    defer enc.deinit();
+    const pass = try enc.beginComputePass(.{});
+    pass.setPipeline(pipe);
+    pass.setBindGroup(0, group);
+    pass.dispatchWorkgroups(1, 1, 1);
+    pass.end();
+    pass.deinit();
+    try h.submitAndWait(enc);
+    const bytes = try h.readBuffer(alloc, out, 12 * 16);
+    defer alloc.free(bytes);
+    const got = std.mem.bytesAsSlice([4]f32, bytes);
+    const red: [4]f32 = .{ 1, 0, 0, 1 };
+    const blue: [4]f32 = .{ 0, 0.2, 1, 0.4 };
+    const zero: [4]f32 = @splat(0);
+    // Loaded, then sampled; invocations 4 and 5 read element 3, which is unbound.
+    for ([12][4]f32{ red, zero, blue, zero, zero, zero, red, zero, blue, zero, zero, zero }, got) |want, have| {
+        for (want, have) |w, x| try std.testing.expectApproxEqAbs(w, x, 1.0 / 512.0);
+    }
+    try std.testing.expectEqual(@as(usize, 0), h.error_count);
+}
+
 /// The features the port must report on the devices wgz is tested on (`docs/design/native-features.md`, "Presence, measured"):
 /// lavapipe on Linux, the Intel Arc 140T on Vulkan, and the Arc and WARP on D3D12. A slice that lands a feature adds it to the
 /// rows of the devices that have it, so a test that skips itself for want of the feature fails there instead.
 const presence = [_]struct { name: []const u8, backend: gpu.BackendType, features: []const gpu.Feature }{
-    .{ .name = "llvmpipe", .backend = .vulkan, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count } },
-    .{ .name = "Arc(TM) 140T", .backend = .vulkan, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .texture_formats_tier1, .texture_formats_tier2, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count } },
-    .{ .name = "Arc(TM) 140T", .backend = .d3d12, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .texture_formats_tier1, .texture_formats_tier2, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count } },
-    .{ .name = "Microsoft Basic Render Driver", .backend = .d3d12, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .texture_formats_tier1, .texture_formats_tier2, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count } },
+    .{ .name = "llvmpipe", .backend = .vulkan, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count, .binding_arrays } },
+    .{ .name = "Arc(TM) 140T", .backend = .vulkan, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .texture_formats_tier1, .texture_formats_tier2, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count, .binding_arrays } },
+    .{ .name = "Arc(TM) 140T", .backend = .d3d12, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .texture_formats_tier1, .texture_formats_tier2, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count, .binding_arrays } },
+    .{ .name = "Microsoft Basic Render Driver", .backend = .d3d12, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .texture_formats_tier1, .texture_formats_tier2, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count, .binding_arrays } },
 };
 
 test "the port reports the presence table's features on lavapipe, the Arc and WARP" {
@@ -1350,10 +1408,11 @@ test "the port reports the presence table's features on lavapipe, the Arc and WA
     const android = @import("builtin").target.abi.isAndroid();
     if (android) try std.testing.expect(!have.contains(.timestamp_query_inside_passes));
     // A run forced onto the Vulkan 1.1 path (`WGZ_VK_FORCE_1_1=1`, the port's own tests) has no Vulkan 1.2 feature, so no
-    // `multi_draw_indirect_count`.
+    // `multi_draw_indirect_count` and no `binding_arrays`.
     const on_1_1 = h.info.backend == .vulkan and if (std.c.getenv("WGZ_VK_FORCE_1_1")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
-    if (on_1_1) try std.testing.expect(!have.contains(.multi_draw_indirect_count));
-    for (row.features) |f| if (!(android and f == .timestamp_query_inside_passes) and !(on_1_1 and f == .multi_draw_indirect_count) and !have.contains(f)) {
+    const vulkan_1_2 = gpu.FeatureSet.initMany(&.{ .multi_draw_indirect_count, .binding_arrays });
+    if (on_1_1) try std.testing.expect(!have.contains(.multi_draw_indirect_count) and !have.contains(.binding_arrays));
+    for (row.features) |f| if (!(android and f == .timestamp_query_inside_passes) and !(on_1_1 and vulkan_1_2.contains(f)) and !have.contains(f)) {
         std.debug.print("{s} does not report {t}\n", .{ h.info.name(), f });
         return error.TestExpectedEqual;
     };
