@@ -374,6 +374,15 @@ pub const Seen = struct {
     /// `nullDescriptor` (a null image view in a descriptor is a violation without it).
     non_uniform_indexing_enabled: bool = false,
     null_descriptor_enabled: bool = false,
+    /// Whether the device enabled `shaderFloat16` and the 16-bit storage features (Vulkan 1.1 and 1.2's structures, or below
+    /// 1.2 `VkPhysicalDevice16BitStorageFeatures` and `VK_KHR_shader_float16_int8`'s), and that extension. A module declaring
+    /// `Float16`, `StorageBuffer16BitAccess`, `UniformAndStorageBuffer16BitAccess` or `StorageInputOutput16` without its feature
+    /// is a violation.
+    float16_enabled: bool = false,
+    storage_buffer_16_enabled: bool = false,
+    uniform_buffer_16_enabled: bool = false,
+    input_output_16_enabled: bool = false,
+    float16_int8_extension_enabled: bool = false,
     /// Null image descriptors written.
     null_descriptor_writes: u32 = 0,
     /// Indirect draws (calls, not records) and indirect dispatches executed.
@@ -1031,6 +1040,18 @@ const impl = struct {
         var node: [*c]const vc.VkBaseInStructure = @ptrCast(@alignCast(feats.*.pNext));
         while (node != null) : (node = node.*.pNext) {
             if (node.*.sType == vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES) needs(version, 3, @src());
+            if (node.*.sType == vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES) {
+                const s16: [*c]vc.VkPhysicalDevice16BitStorageFeatures = @ptrCast(@alignCast(@constCast(node)));
+                s16.*.storageBuffer16BitAccess = @intFromBool(f.storage_buffer_16bit_access);
+                s16.*.uniformAndStorageBuffer16BitAccess = @intFromBool(f.uniform_and_storage_buffer_16bit_access);
+                s16.*.storageInputOutput16 = @intFromBool(f.storage_input_output_16);
+            }
+            if (node.*.sType == vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES) {
+                // Asked of a device below 1.2 only where it has the extension (which the fake offers with `shaderFloat16`).
+                _ = gpu.bad(version < vk.makeVersion(1, 2, 0) and !f.shader_float16, @src());
+                const f16i8: [*c]vc.VkPhysicalDeviceShaderFloat16Int8Features = @ptrCast(@alignCast(@constCast(node)));
+                f16i8.*.shaderFloat16 = @intFromBool(f.shader_float16);
+            }
             if (node.*.sType == vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT) {
                 // Asked only of a device that has the extension.
                 _ = gpu.bad(!f.null_descriptor, @src());
@@ -1043,6 +1064,7 @@ const impl = struct {
             v12.*.uniformBufferStandardLayout = @intFromBool(f.uniform_buffer_standard_layout);
             v12.*.drawIndirectCount = @intFromBool(f.draw_indirect_count);
             v12.*.shaderSampledImageArrayNonUniformIndexing = @intFromBool(f.sampled_image_array_non_uniform_indexing);
+            v12.*.shaderFloat16 = @intFromBool(f.shader_float16);
         }
     }
 
@@ -1059,9 +1081,10 @@ const impl = struct {
     }
 
     pub fn vkEnumerateDeviceExtensionProperties(physical: vc.VkPhysicalDevice, _: [*c]const u8, count: [*c]u32, out: [*c]vc.VkExtensionProperties) callconv(.c) vc.VkResult {
-        // `VK_EXT_robustness2` where the device has its null descriptors (`null_descriptor`).
+        // `VK_EXT_robustness2` where the device has its null descriptors (`null_descriptor`), and below Vulkan 1.2
+        // `VK_KHR_shader_float16_int8` where it has `shaderFloat16`.
         const desc = config.devices[deviceIndex(physical)].desc;
-        var list: [3]vc.VkExtensionProperties = .{ extension("VK_KHR_maintenance1"), undefined, undefined };
+        var list: [4]vc.VkExtensionProperties = .{ extension("VK_KHR_maintenance1"), undefined, undefined, undefined };
         var n: usize = 1;
         if (desc.has_swapchain) {
             list[n] = extension("VK_KHR_swapchain");
@@ -1069,6 +1092,10 @@ const impl = struct {
         }
         if (desc.features.null_descriptor) {
             list[n] = extension("VK_EXT_robustness2");
+            n += 1;
+        }
+        if (desc.api_version < vk.makeVersion(1, 2, 0) and desc.features.shader_float16) {
+            list[n] = extension(adapter.shader_float16_int8);
             n += 1;
         }
         return twoCall(vc.VkExtensionProperties, list[0..n], count, out);
@@ -1081,9 +1108,13 @@ const impl = struct {
         seen.device_extension_count = info.*.enabledExtensionCount;
         seen.device_queue_family = info.*.pQueueCreateInfos[0].queueFamilyIndex;
         // What this device enables of Vulkan 1.2 and 1.3: nothing unless its chain says so.
-        inline for (.{ "timeline_semaphore_enabled", "uniform_standard_layout_enabled", "dynamic_rendering_enabled", "synchronization2_enabled", "maintenance4_enabled", "robust_image_access_enabled", "demote_enabled", "zero_init_workgroup_enabled", "draw_indirect_count_enabled", "non_uniform_indexing_enabled", "null_descriptor_enabled" }) |name| @field(seen, name) = false;
+        inline for (.{ "timeline_semaphore_enabled", "uniform_standard_layout_enabled", "dynamic_rendering_enabled", "synchronization2_enabled", "maintenance4_enabled", "robust_image_access_enabled", "demote_enabled", "zero_init_workgroup_enabled", "draw_indirect_count_enabled", "non_uniform_indexing_enabled", "null_descriptor_enabled", "float16_enabled", "storage_buffer_16_enabled", "uniform_buffer_16_enabled", "input_output_16_enabled", "float16_int8_extension_enabled" }) |name| @field(seen, name) = false;
         var robustness2 = false;
-        for (0..info.*.enabledExtensionCount) |k| robustness2 = robustness2 or std.mem.eql(u8, std.mem.span(info.*.ppEnabledExtensionNames[k]), "VK_EXT_robustness2");
+        for (0..info.*.enabledExtensionCount) |k| {
+            const name = std.mem.span(info.*.ppEnabledExtensionNames[k]);
+            robustness2 = robustness2 or std.mem.eql(u8, name, "VK_EXT_robustness2");
+            seen.float16_int8_extension_enabled = seen.float16_int8_extension_enabled or std.mem.eql(u8, name, adapter.shader_float16_int8);
+        }
         var node: [*c]const vc.VkBaseInStructure = @ptrCast(@alignCast(info.*.pNext));
         while (node != null) : (node = node.*.pNext) {
             switch (node.*.sType) {
@@ -1098,6 +1129,26 @@ const impl = struct {
                     seen.uniform_standard_layout_enabled = f.*.uniformBufferStandardLayout != 0;
                     seen.draw_indirect_count_enabled = f.*.drawIndirectCount != 0;
                     seen.non_uniform_indexing_enabled = f.*.shaderSampledImageArrayNonUniformIndexing != 0;
+                    seen.float16_enabled = f.*.shaderFloat16 != 0;
+                },
+                vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES => {
+                    needs(device_version, 2, @src());
+                    const f: [*c]const vc.VkPhysicalDeviceVulkan11Features = @ptrCast(@alignCast(node));
+                    seen.storage_buffer_16_enabled = f.*.storageBuffer16BitAccess != 0;
+                    seen.uniform_buffer_16_enabled = f.*.uniformAndStorageBuffer16BitAccess != 0;
+                    seen.input_output_16_enabled = f.*.storageInputOutput16 != 0;
+                },
+                vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES => {
+                    const f: [*c]const vc.VkPhysicalDevice16BitStorageFeatures = @ptrCast(@alignCast(node));
+                    seen.storage_buffer_16_enabled = f.*.storageBuffer16BitAccess != 0;
+                    seen.uniform_buffer_16_enabled = f.*.uniformAndStorageBuffer16BitAccess != 0;
+                    seen.input_output_16_enabled = f.*.storageInputOutput16 != 0;
+                },
+                vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES => {
+                    // Core in Vulkan 1.2; below it, the structure of an extension the device enables.
+                    _ = gpu.bad(device_version < vk.makeVersion(1, 2, 0) and !seen.float16_int8_extension_enabled, @src());
+                    const f: [*c]const vc.VkPhysicalDeviceShaderFloat16Int8Features = @ptrCast(@alignCast(node));
+                    seen.float16_enabled = f.*.shaderFloat16 != 0;
                 },
                 vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT => {
                     // The structure of an extension the device enables, and has.
@@ -1876,7 +1927,13 @@ const impl = struct {
         // SPIR-V is whole words that start with the magic number.
         _ = gpu.bad(info.*.codeSize == 0 or info.*.codeSize % 4 != 0 or info.*.pCode[0] != 0x07230203, @src());
         // A module may declare `DemoteToHelperInvocation` only on a device that enabled it (the 1.1 path's words never do).
-        _ = gpu.bad(declaresCapability(info.*.pCode[0 .. info.*.codeSize / 4], 5379) and !seen.demote_enabled, @src());
+        const words = info.*.pCode[0 .. info.*.codeSize / 4];
+        _ = gpu.bad(declaresCapability(words, 5379) and !seen.demote_enabled, @src());
+        // Float16 and the 16-bit access capabilities need the features the device enabled for `shader_f16`.
+        _ = gpu.bad(declaresCapability(words, 9) and !seen.float16_enabled, @src());
+        _ = gpu.bad(declaresCapability(words, 4433) and !seen.storage_buffer_16_enabled, @src());
+        _ = gpu.bad(declaresCapability(words, 4434) and !seen.uniform_buffer_16_enabled, @src());
+        _ = gpu.bad(declaresCapability(words, 4436) and !seen.input_output_16_enabled, @src());
         shaders[i] = .{ .used = true, .bindings = scanBindings(info.*.pCode[0 .. info.*.codeSize / 4]) };
         out.* = handle(vc.VkShaderModule, shader_tag + i * 8);
         seen.live_shaders += 1;

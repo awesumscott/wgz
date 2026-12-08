@@ -1,1 +1,259 @@
-; not emitted: the emitter does not take f16 yet
+; SPIR-V 1.3, bound 161
+OpCapability Shader
+OpCapability Linkage
+OpCapability Float16
+OpMemoryModel Logical GLSL450
+OpName %20 "a"
+OpName %21 "b"
+OpName %1 "add"
+OpName %24 "a"
+OpName %25 "b"
+OpName %2 "sub"
+OpName %28 "a"
+OpName %29 "b"
+OpName %3 "mul"
+OpName %32 "a"
+OpName %33 "b"
+OpName %4 "div"
+OpName %36 "a"
+OpName %37 "b"
+OpName %5 "rem"
+OpName %41 "a"
+OpName %6 "neg"
+OpName %46 "a"
+OpName %47 "b"
+OpName %7 "vadd"
+OpName %58 "a"
+OpName %59 "s"
+OpName %8 "vscale"
+OpName %66 "a"
+OpName %68 "x"
+OpName %9 "compound"
+OpName %84 "a"
+OpName %85 "b"
+OpName %10 "less"
+OpName %94 "a"
+OpName %95 "b"
+OpName %11 "equal"
+OpName %102 "m"
+OpName %103 "v"
+OpName %12 "matvec"
+OpName %107 "v"
+OpName %108 "m"
+OpName %13 "vecmat"
+OpName %112 "a"
+OpName %113 "b"
+OpName %14 "matmat"
+OpName %116 "a"
+OpName %117 "b"
+OpName %15 "sum"
+OpName %141 "a"
+OpName %142 "b"
+OpName %143 "c"
+OpName %16 "pick"
+OpName %146 "S"
+OpMemberName %146 0 "a"
+OpMemberName %146 1 "b"
+OpName %148 "x"
+OpName %151 "g"
+OpName %17 "make"
+%18 = OpTypeFloat 16
+%19 = OpTypeFunction %18 %18 %18
+%40 = OpTypeFunction %18 %18
+%44 = OpTypeVector %18 3
+%45 = OpTypeFunction %44 %44 %44
+%49 = OpConstant %18 16384
+%53 = OpConstant %18 15360
+%56 = OpTypeVector %18 2
+%57 = OpTypeFunction %56 %56 %18
+%69 = OpTypePointer Function %18
+%75 = OpConstant %18 14336
+%78 = OpConstant %18 17408
+%81 = OpTypeBool
+%82 = OpTypeVector %81 4
+%83 = OpTypeFunction %82 %18 %18
+%92 = OpTypeVector %81 2
+%93 = OpTypeFunction %92 %18 %18
+%100 = OpTypeMatrix %56 2
+%101 = OpTypeFunction %56 %100 %56
+%106 = OpTypeFunction %56 %56 %100
+%111 = OpTypeFunction %100 %100 %100
+%140 = OpTypeFunction %56 %56 %56 %92
+%146 = OpTypeStruct %18 %56
+%147 = OpTypeFunction %146 %18
+%150 = OpTypePointer Private %44
+%152 = OpConstant %18 0
+%153 = OpConstantComposite %44 %152 %152 %152
+%151 = OpVariable %150 Private %153
+%155 = OpConstant %18 16896
+%1 = OpFunction %18 0 %19
+%20 = OpFunctionParameter %18
+%21 = OpFunctionParameter %18
+%22 = OpLabel
+%23 = OpFAdd %18 %20 %21
+OpReturnValue %23
+OpFunctionEnd
+%2 = OpFunction %18 0 %19
+%24 = OpFunctionParameter %18
+%25 = OpFunctionParameter %18
+%26 = OpLabel
+%27 = OpFSub %18 %24 %25
+OpReturnValue %27
+OpFunctionEnd
+%3 = OpFunction %18 0 %19
+%28 = OpFunctionParameter %18
+%29 = OpFunctionParameter %18
+%30 = OpLabel
+%31 = OpFMul %18 %28 %29
+OpReturnValue %31
+OpFunctionEnd
+%4 = OpFunction %18 0 %19
+%32 = OpFunctionParameter %18
+%33 = OpFunctionParameter %18
+%34 = OpLabel
+%35 = OpFDiv %18 %32 %33
+OpReturnValue %35
+OpFunctionEnd
+%5 = OpFunction %18 0 %19
+%36 = OpFunctionParameter %18
+%37 = OpFunctionParameter %18
+%38 = OpLabel
+%39 = OpFRem %18 %36 %37
+OpReturnValue %39
+OpFunctionEnd
+%6 = OpFunction %18 0 %40
+%41 = OpFunctionParameter %18
+%42 = OpLabel
+%43 = OpFNegate %18 %41
+OpReturnValue %43
+OpFunctionEnd
+%7 = OpFunction %44 0 %45
+%46 = OpFunctionParameter %44
+%47 = OpFunctionParameter %44
+%48 = OpLabel
+%50 = OpCompositeConstruct %44 %49 %49 %49
+%51 = OpFMul %44 %47 %50
+%52 = OpFAdd %44 %46 %51
+%54 = OpCompositeConstruct %44 %53 %53 %53
+%55 = OpFSub %44 %52 %54
+OpReturnValue %55
+OpFunctionEnd
+%8 = OpFunction %56 0 %57
+%58 = OpFunctionParameter %56
+%59 = OpFunctionParameter %18
+%60 = OpLabel
+%61 = OpCompositeConstruct %56 %59 %59
+%62 = OpFMul %56 %58 %61
+%63 = OpCompositeConstruct %56 %59 %59
+%64 = OpFDiv %56 %63 %58
+%65 = OpFAdd %56 %62 %64
+OpReturnValue %65
+OpFunctionEnd
+%9 = OpFunction %18 0 %40
+%66 = OpFunctionParameter %18
+%67 = OpLabel
+%68 = OpVariable %69 Function
+OpStore %68 %66
+%70 = OpLoad %18 %68
+%71 = OpFAdd %18 %70 %53
+OpStore %68 %71
+%72 = OpLoad %18 %68
+%73 = OpFMul %18 %72 %49
+OpStore %68 %73
+%74 = OpLoad %18 %68
+%76 = OpFSub %18 %74 %75
+OpStore %68 %76
+%77 = OpLoad %18 %68
+%79 = OpFDiv %18 %77 %78
+OpStore %68 %79
+%80 = OpLoad %18 %68
+OpReturnValue %80
+OpFunctionEnd
+%10 = OpFunction %82 0 %83
+%84 = OpFunctionParameter %18
+%85 = OpFunctionParameter %18
+%86 = OpLabel
+%87 = OpFOrdLessThan %81 %84 %85
+%88 = OpFOrdLessThanEqual %81 %84 %85
+%89 = OpFOrdGreaterThan %81 %84 %85
+%90 = OpFOrdGreaterThanEqual %81 %84 %85
+%91 = OpCompositeConstruct %82 %87 %88 %89 %90
+OpReturnValue %91
+OpFunctionEnd
+%11 = OpFunction %92 0 %93
+%94 = OpFunctionParameter %18
+%95 = OpFunctionParameter %18
+%96 = OpLabel
+%97 = OpFOrdEqual %81 %94 %95
+%98 = OpFUnordNotEqual %81 %94 %95
+%99 = OpCompositeConstruct %92 %97 %98
+OpReturnValue %99
+OpFunctionEnd
+%12 = OpFunction %56 0 %101
+%102 = OpFunctionParameter %100
+%103 = OpFunctionParameter %56
+%104 = OpLabel
+%105 = OpMatrixTimesVector %56 %102 %103
+OpReturnValue %105
+OpFunctionEnd
+%13 = OpFunction %56 0 %106
+%107 = OpFunctionParameter %56
+%108 = OpFunctionParameter %100
+%109 = OpLabel
+%110 = OpVectorTimesMatrix %56 %107 %108
+OpReturnValue %110
+OpFunctionEnd
+%14 = OpFunction %100 0 %111
+%112 = OpFunctionParameter %100
+%113 = OpFunctionParameter %100
+%114 = OpLabel
+%115 = OpMatrixTimesMatrix %100 %112 %113
+OpReturnValue %115
+OpFunctionEnd
+%15 = OpFunction %100 0 %111
+%116 = OpFunctionParameter %100
+%117 = OpFunctionParameter %100
+%118 = OpLabel
+%119 = OpCompositeExtract %56 %116 0
+%120 = OpCompositeExtract %56 %117 0
+%121 = OpFAdd %56 %119 %120
+%122 = OpCompositeExtract %56 %116 1
+%123 = OpCompositeExtract %56 %117 1
+%124 = OpFAdd %56 %122 %123
+%125 = OpCompositeConstruct %100 %121 %124
+%126 = OpCompositeExtract %56 %125 0
+%127 = OpCompositeExtract %56 %117 0
+%128 = OpFSub %56 %126 %127
+%129 = OpCompositeExtract %56 %125 1
+%130 = OpCompositeExtract %56 %117 1
+%131 = OpFSub %56 %129 %130
+%132 = OpCompositeConstruct %100 %128 %131
+%133 = OpCompositeExtract %56 %132 0
+%134 = OpCompositeExtract %56 %117 0
+%135 = OpFAdd %56 %133 %134
+%136 = OpCompositeExtract %56 %132 1
+%137 = OpCompositeExtract %56 %117 1
+%138 = OpFAdd %56 %136 %137
+%139 = OpCompositeConstruct %100 %135 %138
+OpReturnValue %139
+OpFunctionEnd
+%16 = OpFunction %56 0 %140
+%141 = OpFunctionParameter %56
+%142 = OpFunctionParameter %56
+%143 = OpFunctionParameter %92
+%144 = OpLabel
+%145 = OpSelect %56 %143 %142 %141
+OpReturnValue %145
+OpFunctionEnd
+%17 = OpFunction %146 0 %147
+%148 = OpFunctionParameter %18
+%149 = OpLabel
+%154 = OpFMul %18 %148 %49
+%156 = OpFMul %18 %148 %155
+%157 = OpCompositeConstruct %44 %148 %154 %156
+OpStore %151 %157
+%158 = OpFMul %18 %148 %49
+%159 = OpCompositeConstruct %56 %148 %158
+%160 = OpCompositeConstruct %146 %148 %159
+OpReturnValue %160
+OpFunctionEnd

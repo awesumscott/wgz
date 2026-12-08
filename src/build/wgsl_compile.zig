@@ -293,14 +293,7 @@ fn compileAll(
             continue;
         }
         // The reflection comes with the SPIR-V, which a DXIL-only build emits for it alone.
-        const emitted = spirv.emit(a, &module, .{ .debug_names = debug_names }) catch |e| switch (e) {
-            error.OutOfMemory => return e,
-            error.F16Unsupported => {
-                ok = false;
-                try err.print("shader '{s}' of {s}:\n{s}: f16 is not emitted yet\n", .{ name, set_label, src.path });
-                continue;
-            },
-        };
+        const emitted = try spirv.emit(a, &module, .{ .debug_names = debug_names });
         // The 1.1 path's words, kept where they differ.
         var words_1_1: ?[]const u32 = null;
         if (format.hasSpirv()) {
@@ -490,7 +483,7 @@ test "a shader with a WGSL error fails with its rendered diagnostic under the sh
     }
 }
 
-test "a shader that uses f16 fails: the emitters do not take it yet" {
+test "a shader that uses f16 compiles to SPIR-V; a DXIL-only build fails until the DXIL emitter takes it" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try writeFixture(tmp.dir, &.{ "good", "half" }, &.{ fixture_render, "enable f16;\n@compute @workgroup_size(1) fn main() { var x = 1.5h; x += 1; }" });
@@ -499,9 +492,11 @@ test "a shader that uses f16 fails: the emitters do not take it yet" {
         defer out.deinit();
         var err: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer err.deinit();
-        try std.testing.expect(!try compileAll(std.testing.allocator, std.testing.io, tmp.dir, "fixture", format, true, tmp.dir, &out.writer, &err.writer));
+        const ok = try compileAll(std.testing.allocator, std.testing.io, tmp.dir, "fixture", format, true, tmp.dir, &out.writer, &err.writer);
+        try std.testing.expectEqual(format == .spirv, ok);
+        if (format == .spirv) continue;
         try std.testing.expect(std.mem.startsWith(u8, err.written(), "shader 'half' of fixture:\n"));
-        try std.testing.expect(std.mem.endsWith(u8, err.written(), "half.wgsl: f16 is not emitted yet\n"));
+        try std.testing.expect(std.mem.endsWith(u8, err.written(), "half.wgsl: DXIL: F16Unsupported\n"));
     }
 }
 

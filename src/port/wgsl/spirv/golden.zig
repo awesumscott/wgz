@@ -22,10 +22,7 @@ pub fn dump(gpa: Allocator, w: *std.Io.Writer, name: []const u8, text: []const u
     defer arena.deinit();
     const result = try wgsl.compile(arena.allocator(), .{ .path = name, .text = text });
     const module = result.module orelse return result.render(w, .{ .path = name, .text = text });
-    const out = emit.emit(arena.allocator(), &module, .{ .every_function = true }) catch |e| switch (e) {
-        error.F16Unsupported => return w.writeAll("; not emitted: the emitter does not take f16 yet\n"),
-        else => |x| return x,
-    };
+    const out = try emit.emit(arena.allocator(), &module, .{ .every_function = true });
     try check.expectTypes(arena.allocator(), name, try reader.decode(arena.allocator(), out.words));
     try dis.print(w, out.words);
 }

@@ -61,6 +61,7 @@ pub const Op = enum(u16) {
     ConvertFToS = 110,
     ConvertSToF = 111,
     ConvertUToF = 112,
+    FConvert = 115,
     Bitcast = 124,
     SNegate = 126,
     FNegate = 127,
@@ -129,6 +130,7 @@ pub const Op = enum(u16) {
 pub const Capability = enum(u32) {
     Shader = 1,
     Linkage = 5,
+    Float16 = 9,
     ClipDistance = 32,
     ImageQuery = 50,
     SampleRateShading = 35,
@@ -137,6 +139,9 @@ pub const Capability = enum(u32) {
     DemoteToHelperInvocation = 5379,
     ShaderNonUniform = 5301,
     SampledImageArrayNonUniformIndexing = 5307,
+    StorageBuffer16BitAccess = 4433,
+    UniformAndStorageBuffer16BitAccess = 4434,
+    StorageInputOutput16 = 4436,
 };
 
 /// The addressing model of `OpMemoryModel`.

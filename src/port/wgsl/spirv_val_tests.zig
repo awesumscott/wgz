@@ -108,7 +108,7 @@ const Tally = struct {
     /// forbids `Linkage` and SPIR-V without it needs an entry point, so this is how their function bodies reach spirv-val.
     linkage: usize = 0,
     no_ir: usize = 0,
-    /// Modules that use f16, which the emitter does not take yet (N12's SPIR-V slice removes this).
+    /// Of `valid` and `linkage`, the modules that use f16.
     f16: usize = 0,
     invalid: usize = 0,
 };
@@ -122,10 +122,6 @@ fn validateText(tally: *Tally, label: []const u8, text: []const u8) !void {
         tally.no_ir += 1;
         return;
     };
-    if (module.usesF16()) {
-        tally.f16 += 1;
-        return;
-    }
     const lone = module.entry_points.len == 0;
     // Each module twice: as the 1.3 path takes it, and as the 1.1 path does (`vulkan_1_1`), in its own environment.
     for ([_]bool{ false, true }) |v11| {
@@ -138,6 +134,7 @@ fn validateText(tally: *Tally, label: []const u8, text: []const u8) !void {
         }
     }
     if (lone) tally.linkage += 1 else tally.valid += 1;
+    if (module.usesF16()) tally.f16 += 1;
 }
 
 test "spirv-val accepts the SPIR-V of every accept case and corpus file" {
@@ -149,10 +146,11 @@ test "spirv-val accepts the SPIR-V of every accept case and corpus file" {
         try validateText(&tally, try std.fmt.bufPrint(&buf, "{s}/{s}", .{ case.phase, case.name }), case.text);
     }
     for (cases.corpus) |case| try validateText(&tally, case.name, case.text);
-    std.debug.print("spirv-val, cases: {d} valid (Vulkan 1.3, and their 1.1 modules in Vulkan 1.1), {d} without an entry point valid with Linkage (universal 1.3), {d} without IR, {d} with f16 (not emitted yet)\n", .{ tally.valid, tally.linkage, tally.no_ir, tally.f16 });
+    std.debug.print("spirv-val, cases: {d} valid (Vulkan 1.3, and their 1.1 modules in Vulkan 1.1), {d} without an entry point valid with Linkage (universal 1.3), {d} without IR; {d} of the valid ones use f16\n", .{ tally.valid, tally.linkage, tally.no_ir, tally.f16 });
     try std.testing.expectEqual(@as(usize, 0), tally.invalid);
     try std.testing.expect(tally.valid > 0);
     try std.testing.expect(tally.linkage > 0);
+    try std.testing.expect(tally.f16 > 0);
 }
 
 test "spirv-val accepts every uniform buffer of the accept cases in the 1.1 module's extended layout, which their 1.3 module's two-row matrices break" {
@@ -166,7 +164,6 @@ test "spirv-val accepts every uniform buffer of the accept cases in the 1.1 modu
         defer arena.deinit();
         const a = arena.allocator();
         const module = (try wgsl.compile(a, .{ .path = case.name, .text = case.text })).module orelse continue;
-        if (module.usesF16()) continue; // the emitter does not take f16 yet (N12's SPIR-V slice removes this)
         // One entry point per uniform, as two may share a binding.
         var text: std.ArrayList(u8) = .empty;
         try text.print(a, "{s}\n", .{case.text});
