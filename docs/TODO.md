@@ -48,7 +48,7 @@ Standing category: build-side scripts, checks and dev steps that serve wgz's own
 Work A2 (map renderer: mapper, a2map) needs from wgz.
 
 
-- [ ] `01M993B4H` A2: raise the Android floor to API 31 and build on the port
+- [s] `01M993B4H` A2: raise the Android floor to API 31 and build on the port
 
   <details><summary>From G6: wgz's Android default is now the port, which refuses devices…</summary>
 
@@ -56,13 +56,15 @@ Work A2 (map renderer: mapper, a2map) needs from wgz.
 
   </details>
 
-- [ ] `01M99SRNR` A2: move the Android host onto wgz android.ChildSurface
+- [s] `01M99SRNR` A2: move the Android host onto wgz android.ChildSurface
 
   <details><summary>W6's acceptance includes A2 moving from host_android.zig/SurfaceSlot…</summary>
 
   W6's acceptance includes A2 moving from host_android.zig/SurfaceSlot onto wgz's android.ChildSurface. wgz's side is done (on the emulator via AImageReader windows). In A2: sync wgz (run/sync-vendored.sh wgz), replace the SurfaceSlot path with ChildSurface (windowCreated/Changed/RedrawNeeded/Destroyed, setScale, attachLoop), run A2's emulator and phone runs. Commit locally in A2, don't push.
 
   Order: after the A2 Android floor (01M993B4H), because syncing wgz into A2 breaks its API 26 build until that is settled. Also after the Android arc's review fixes land in wgz; they change ChildSurface attach/detach and loop teardown, which this move uses.
+
+  Done in A2 (local, not pushed): 7ad741c (API 31; wgz synced to 7be457f; LICENSE added to sync-vendored) and 1e7a83a (ChildSurface; ABI 24; surface_slot.zig deleted). The emulator run on a2-api35 passes: renders, Home and back, rotation, the Device suite 4/4. No phone was attached, so there was no phone run.
 
   </details>
 
