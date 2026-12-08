@@ -134,7 +134,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M976DZX` Native tier N5: immediates (var&lt;immediate>, setImmediates, 64 bytes)
+- [s] `01M976DZX` Native tier N5: immediates (var&lt;immediate>, setImmediates, 64 bytes)
 
   <details><summary>var&lt;immediate> in front end and emitter; PipelineLayoutDescriptor.immedi…</summary>
 
@@ -145,6 +145,8 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
   Design: docs/design/native-features.md.
 
   Once D3D12 B7 has landed, this slice includes the D3D12 lowering of d3d12-backend.md (Native features on D3D12) and its equivalence tile runs on the D3D12 legs; before that D3D12 reports the feature absent and B10 catches up.
+
+  Lane result (merged): ptr&lt;immediate, T> function parameters are left out because the front end has no pointer parameter types yet. maxImmediateSize stays 0 in the limits; the feature bit plus a fixed 64 bytes is the answer, per the design. Reflection ABI is now 4 (immediate_size, immediate_slots). D3D12 uses 16 root constants at b1 space8. Tint has no message for 16-bit unorm without requires; wgz's message is worded like Tint's.
 
   </details>
 
@@ -574,7 +576,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M97NP9R` WGSL front end: accept the 16-bit normalised storage formats (r16unorm etc.) under requires texture_formats_tier1
+- [s] `01M97NP9R` WGSL front end: accept the 16-bit normalised storage formats (r16unorm etc.) under requires texture_formats_tier1
 
   <details><summary>From N4: the port reports texture_formats_tier1 and accepts those…</summary>
 
