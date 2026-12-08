@@ -552,7 +552,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M978VHD` D3D12 B9: composition surface (XAML SwapChainPanel)
+- [s] `01M978VHD` D3D12 B9: composition surface (XAML SwapChainPanel)
 
   <details><summary>Surface.forComposition, compositionSwapChain, setCompositionScale; the…</summary>
 
@@ -650,11 +650,19 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M99KDWP` D3D12: report float32_filterable, float32_blendable and bgra8_unorm_storage
+- [s] `01M99KDWP` D3D12: report float32_filterable, float32_blendable and bgra8_unorm_storage
 
   <details><summary>B10 left out float32_filterable, float32_blendable and…</summary>
 
   B10 left out float32_filterable, float32_blendable and bgra8_unorm_storage on D3D12. They are older web-tier features that d3d12-backend.md's device section lists. Report each from the format support table (D3D12_FORMAT_SUPPORT1/2) and run their existing tests on the d3d12 and warp legs.
+
+  </details>
+
+- [ ] `01M99PFZW` GPU tests for float32_filterable, float32_blendable and bgra8_unorm_storage
+
+  <details><summary>float32_filterable, float32_blendable and bgra8_unorm_storage are…</summary>
+
+  float32_filterable, float32_blendable and bgra8_unorm_storage are reported on Vulkan and D3D12, but no GPU test uses them on any backend; only the presence table and fake-level validation cover them. Add a GPU test for each: sample an r32float with a linear filter, blend into an rgba32float target, write a bgra8unorm storage texture (through SPIR-V and DXIL). Run them on the Vulkan, D3D12 and WARP legs and lavapipe.
 
   </details>
 

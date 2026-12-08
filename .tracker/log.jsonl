@@ -763,3 +763,8 @@
 {"op":"setState","id":"01M97NP9R0F0814JKCY5M6FBD4","state":"submitted","ts":1796693940103}
 {"op":"setState","id":"01M976DZX3K4TPYD86P78EME0V","state":"submitted","ts":1796693940124}
 {"op":"appendBody","id":"01M976DZX3K4TPYD86P78EME0V","text":"Lane result (merged): ptr<immediate, T> function parameters are left out because the front end has no pointer parameter types yet. maxImmediateSize stays 0 in the limits; the feature bit plus a fixed 64 bytes is the answer, per the design. Reflection ABI is now 4 (immediate_size, immediate_slots). D3D12 uses 16 root constants at b1 space8. Tint has no message for 16-bit unorm without requires; wgz's message is worded like Tint's.","ts":1796693940140}
+{"op":"setState","id":"01M978VHD6N3CD91DF81Z1YJC1","state":"submitted","ts":1796695654259}
+{"op":"setState","id":"01M99KDWPR99TWSZ2F3YR66BVQ","state":"submitted","ts":1796695654276}
+{"op":"add","id":"01M99PFZWKBZBATMRNYYD78FQ1","title":"GPU tests for float32_filterable, float32_blendable and bgra8_unorm_storage","body":"float32_filterable, float32_blendable and bgra8_unorm_storage are reported on Vulkan and D3D12, but no GPU test uses them on any backend; only the presence table and fake-level validation cover them. Add a GPU test for each: sample an r32float with a linear filter, blend into an rgba32float target, write a bgra8unorm storage texture (through SPIR-V and DXIL). Run them on the Vulkan, D3D12 and WARP legs and lavapipe.","tags":[],"short":"01M99PFZW","ts":1796695654291}
+{"op":"setPriority","id":"01M99PFZWKBZBATMRNYYD78FQ1","priority":70,"ts":1796695654291}
+{"op":"in","task":"01M99PFZWKBZBATMRNYYD78FQ1","arc":"01M6SAA71658H5VA07Z9ZSA7XP","seq":0,"ts":1796695654291}
