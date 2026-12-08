@@ -33,8 +33,18 @@ pub const Kind = enum(u8) { method_call = 1, method_return = 2, err = 3, signal 
 /// Header flag: the sender wants no reply to this call.
 pub const flag_no_reply = 1;
 
-/// Milliseconds on the monotonic clock.
+/// When set, the clock `nowMs` reads instead of the monotonic one (a test of the deadlines sets it). It moves only while a
+/// connection waits for its socket: to the wait's deadline when the wait times out, else by the time the wait blocked. Time
+/// spent running code between the waits does not pass on it, so it measures what the deadlines allow, not how fast the code
+/// runs (slow under coverage or load).
+pub var virtual_ms: ?u64 = null;
+
+/// Milliseconds on the clock every deadline is in: `virtual_ms` when set, else the monotonic clock.
 pub fn nowMs() u64 {
+    return virtual_ms orelse monotonicMs();
+}
+
+fn monotonicMs() u64 {
     var ts: linux.timespec = undefined;
     _ = linux.clock_gettime(.MONOTONIC, &ts);
     return @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(ts.nsec)) / 1_000_000;
@@ -470,9 +480,22 @@ pub const Conn = struct {
             if (try self.recvOnce()) return;
             const now = nowMs();
             if (now >= deadline) return error.Timeout;
-            var p = [_]linux.pollfd{.{ .fd = self.fd, .events = linux.POLL.IN }};
-            _ = linux.poll(&p, 1, @intCast(@min(deadline - now, std.math.maxInt(i32))));
+            waitFor(self.fd, linux.POLL.IN, now, deadline);
         }
+    }
+
+    /// Waits until `fd` is ready for `events` or the clock, which read `now`, reaches `deadline`; on the virtual clock
+    /// (`virtual_ms`) the wait moves it.
+    fn waitFor(fd: i32, events: i16, now: u64, deadline: u64) void {
+        var p = [_]linux.pollfd{.{ .fd = fd, .events = events }};
+        const ms: i32 = @intCast(@min(deadline - now, std.math.maxInt(i32)));
+        const virtual = virtual_ms orelse {
+            _ = linux.poll(&p, 1, ms);
+            return;
+        };
+        const t0 = monotonicMs();
+        const n = linux.poll(&p, 1, ms);
+        virtual_ms = if (n == 0) deadline else @min(deadline, virtual + (monotonicMs() - t0));
     }
 
     /// One non-blocking read into the buffer; false when there was nothing.
@@ -531,8 +554,7 @@ pub const Conn = struct {
                 .AGAIN => {
                     const now = nowMs();
                     if (now >= deadline) return error.Timeout;
-                    var p = [_]linux.pollfd{.{ .fd = self.fd, .events = linux.POLL.OUT }};
-                    _ = linux.poll(&p, 1, @intCast(@min(deadline - now, std.math.maxInt(i32))));
+                    waitFor(self.fd, linux.POLL.OUT, now, deadline);
                 },
                 else => return error.ConnectionClosed,
             }
