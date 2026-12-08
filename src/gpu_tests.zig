@@ -445,6 +445,106 @@ test "compute: write an r16unorm storage texture from a module that requires tex
     try std.testing.expectEqual(@as(usize, 0), h.error_count);
 }
 
+test "compute: write a bgra8unorm storage texture, which stores blue first (needs bgra8_unorm_storage)" {
+    // SPIR-V has no bgra8unorm image format, so the emitter writes `Unknown` and the StorageImageWriteWithoutFormat capability,
+    // which naga 29.0.3's SPIR-V front end does not support (measured 2026-12-08: "unsupported capability
+    // StorageImageWriteWithoutFormat"), and wgpu-native then aborts the process on the invalid module.
+    if (gpu.impl == .wgpu_native and @import("shader_abi").format != .wgsl) return error.SkipZigTest;
+    var h: Headless = undefined;
+    try startHeadless(&h, .{ .optional_features = &.{.bgra8_unorm_storage} });
+    defer h.deinit();
+    if (!h.has(.bgra8_unorm_storage)) return error.SkipZigTest;
+    const bytes = try storageTextureRun(&h, .bgra8_unorm, .write_only, 1, wgz_shaders.storage_bgra8unorm);
+    defer alloc.free(bytes);
+    for (0..8) |y| for (0..8) |x|
+        try std.testing.expectEqualSlices(u8, &.{ 7, @intCast(y), @intCast(x), 255 }, bytes[(y * 8 + x) * 4 ..][0..4]);
+    try std.testing.expectEqual(@as(usize, 0), h.error_count);
+}
+
+test "sampling: a linear sampler filters an r32float texture between its texels (needs float32_filterable)" {
+    var h: Headless = undefined;
+    try startHeadless(&h, .{ .optional_features = &.{.float32_filterable} });
+    defer h.deinit();
+    if (!h.has(.float32_filterable)) return error.SkipZigTest;
+    const module = try h.device.createShaderModule(.{ .code = wgz_shaders.sample_row });
+    defer module.deinit();
+    const bgl = try h.device.createBindGroupLayout(.{ .entries = &.{
+        .sampledTexture(0, .{ .compute = true }, .float, .@"2d"),
+        .samplerBinding(1, .{ .compute = true }, .filtering),
+        .storageBuffer(2, .{ .compute = true }, false),
+    } });
+    defer bgl.deinit();
+    const layout = try h.device.createPipelineLayout(.{ .bind_group_layouts = &.{bgl} });
+    defer layout.deinit();
+    const pipe = try h.device.createComputePipeline(.{ .layout = layout, .module = module, .entry_point = "main" });
+    defer pipe.deinit();
+    // Two texels, 0 and 1: their centres are at u 0.25 and 0.75.
+    const tex = try h.device.createTexture(.{ .size = .{ .width = 2, .height = 1 }, .format = .r32_float, .usage = .{ .texture_binding = true, .copy_dst = true } });
+    defer tex.deinit();
+    h.queue.writeTexture(.{ .texture = tex }, std.mem.sliceAsBytes(&[_]f32{ 0, 1 }), .{ .bytes_per_row = 8, .rows_per_image = 1 }, .{ .width = 2, .height = 1 });
+    const view = try tex.createView(.{});
+    defer view.deinit();
+    const sampler = try h.device.createSampler(.{ .mag_filter = .linear, .min_filter = .linear });
+    defer sampler.deinit();
+    const out = try h.device.createBuffer(.{ .size = 16, .usage = .{ .storage = true, .copy_src = true } });
+    defer out.deinit();
+    const group = try h.device.createBindGroup(.{ .layout = bgl, .entries = &.{ .view(0, view), .samplerEntry(1, sampler), .bufferEntry(2, out, 0, gpu.whole_size) } });
+    defer group.deinit();
+    const enc = try h.device.createCommandEncoder(null);
+    defer enc.deinit();
+    const pass = try enc.beginComputePass(.{});
+    pass.setPipeline(pipe);
+    pass.setBindGroup(0, group);
+    pass.dispatchWorkgroups(1, 1, 1);
+    pass.end();
+    pass.deinit();
+    try h.submitAndWait(enc);
+    const bytes = try h.readBuffer(alloc, out, 16);
+    defer alloc.free(bytes);
+    // A nearest sampler would give 0, 0, 0 or 1, and 1.
+    for ([_]f32{ 0, 0.25, 0.5, 1 }, std.mem.bytesAsSlice(f32, bytes)) |want, got| try std.testing.expectApproxEqAbs(want, got, 1.0 / 256.0);
+    try std.testing.expectEqual(@as(usize, 0), h.error_count);
+}
+
+test "blending: an rgba32float target adds the fragment to what it holds, beyond 0 to 1 (needs float32_blendable)" {
+    var h: Headless = undefined;
+    try startHeadless(&h, .{ .optional_features = &.{.float32_blendable} });
+    defer h.deinit();
+    if (!h.has(.float32_blendable)) return error.SkipZigTest;
+    const module = try h.device.createShaderModule(.{ .code = wgz_shaders.fill_wide });
+    defer module.deinit();
+    const add: gpu.BlendComponent = .{ .src_factor = .one, .dst_factor = .one };
+    const blend: gpu.BlendState = .{ .color = add, .alpha = add };
+    const targets = [_]gpu.ColorTargetState{.{ .format = .rgba32_float, .blend = &blend }};
+    const pipe = try h.device.createRenderPipeline(.{
+        .vertex = .{ .module = module, .entry_point = "vs" },
+        .fragment = .{ .module = module, .entry_point = "fs", .targets = &targets },
+    });
+    defer pipe.deinit();
+    const tex = try h.device.createTexture(.{ .size = .{ .width = 4, .height = 4 }, .format = .rgba32_float, .usage = .{ .render_attachment = true, .copy_src = true } });
+    defer tex.deinit();
+    const view = try tex.createView(.{});
+    defer view.deinit();
+    const enc = try h.device.createCommandEncoder(null);
+    defer enc.deinit();
+    const attachments = [_]gpu.RenderPassColorAttachment{.clear(view, .{ .r = 0.25, .g = 0.25, .b = 0.25, .a = 0.25 })};
+    const pass = try enc.beginRenderPass(.{ .color_attachments = &attachments });
+    pass.setPipeline(pipe);
+    pass.draw(3, 1, 0, 0);
+    pass.draw(3, 1, 0, 0);
+    pass.end();
+    pass.deinit();
+    try h.submitAndWait(enc);
+    const px = try h.readTexture(alloc, tex);
+    defer alloc.free(px);
+    const vals = std.mem.bytesAsSlice(f32, px);
+    for (0..16) |i| {
+        const got: [4]f32 = vals[i * 4 ..][0..4].*;
+        try std.testing.expectEqualSlices(f32, &.{ 1.25, 3.25, -3.75, 6.25 }, &got);
+    }
+    try std.testing.expectEqual(@as(usize, 0), h.error_count);
+}
+
 test "compute: immediates set before the pipeline and changed between dispatches reach each dispatch" {
     var h: Headless = undefined;
     try startHeadless(&h, .{ .optional_features = &.{.immediates} });

@@ -309,6 +309,28 @@ pub const storage_rgba8unorm_rw =
     \\}
 ;
 
+/// Writes `(x, y, 7, 255) / 255` to each texel of a `bgra8unorm` storage texture (`bgra8_unorm_storage`).
+pub const storage_bgra8unorm = storageWrite("bgra8unorm", "vec4f(f32(id.x), f32(id.y), 7.0, 255.0) / 255.0");
+
+/// Samples a 2D texture with its sampler at four points along `v = 0.5` (`u` 0.25, 0.375, 0.5 and 0.75) and writes the red
+/// channels to words 0 to 3 of a storage buffer.
+pub const sample_row =
+    \\@group(0) @binding(0) var t: texture_2d<f32>;
+    \\@group(0) @binding(1) var s: sampler;
+    \\@group(0) @binding(2) var<storage, read_write> out: array<f32>;
+    \\@compute @workgroup_size(1) fn main() {
+    \\    out[0] = textureSampleLevel(t, s, vec2f(0.25, 0.5), 0.0).r;
+    \\    out[1] = textureSampleLevel(t, s, vec2f(0.375, 0.5), 0.0).r;
+    \\    out[2] = textureSampleLevel(t, s, vec2f(0.5, 0.5), 0.0).r;
+    \\    out[3] = textureSampleLevel(t, s, vec2f(0.75, 0.5), 0.0).r;
+    \\}
+;
+
+/// A full-screen triangle whose fragments are `(0.5, 1.5, -2, 3)`: values only a float target holds.
+pub const fill_wide = prelude ++
+    \\@fragment fn fs() -> @location(0) vec4f { return vec4f(0.5, 1.5, -2.0, 3.0); }
+;
+
 /// Writes its immediates, a vec3 and the scalar packed after it, to words 0 to 3 of a storage buffer.
 pub const immediates_compute =
     \\requires immediate_address_space;
