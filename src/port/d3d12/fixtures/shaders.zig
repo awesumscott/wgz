@@ -1,5 +1,6 @@
 //! The shaders of `d3d12/compute_tests.zig` and `d3d12/render_tests.zig`, a shader set the build compiles as a consumer's (`shaderSetModule`) into the
 //! port's unit tests as `d3d12_test_shaders`, SPIR-V and DXIL. Each `pub` byte string is one shader.
+const std = @import("std");
 
 /// Every invocation writes the dispatch's size (`num_workgroups`, a root constant on D3D12) to words 0 to 2, and its flat global
 /// index plus one to word 4 plus that index. A workgroup is 2 by 1 by 1.
@@ -151,3 +152,28 @@ pub const flat_depth =
     \\}
     \\@fragment fn fs() -> @location(0) vec4f { return params.color; }
 ;
+
+/// A triangle over the whole target from `vertex_index` whose colour's red is the sum of `n` `f32` attributes (locations 0 to
+/// n - 1) and green `instance_index`: as many attributes as `maxVertexAttributes` allows, and both built-ins besides.
+fn attributes(comptime n: u32) []const u8 {
+    comptime {
+        var fields: []const u8 = "";
+        var sum: []const u8 = "0.0";
+        for (0..n) |k| {
+            fields = fields ++ std.fmt.comptimePrint(", @location({d}) a{d}: f32", .{ k, k });
+            sum = sum ++ std.fmt.comptimePrint(" + in.a{d}", .{k});
+        }
+        return "struct In { @builtin(vertex_index) v: u32, @builtin(instance_index) i: u32" ++ fields ++ " }\n" ++
+            "struct Out { @builtin(position) pos: vec4f, @location(0) color: vec4f }\n" ++
+            "@vertex fn vs(in: In) -> Out {\n" ++
+            "  let p = vec2f(f32((in.v << 1u) & 2u), f32(in.v & 2u)) * 2.0 - 1.0;\n" ++
+            "  return Out(vec4f(p, 0.0, 1.0), vec4f(" ++ sum ++ ", f32(in.i), 0.0, 1.0));\n" ++
+            "}\n" ++
+            "@fragment fn fs(@location(0) color: vec4f) -> @location(0) vec4f { return color; }\n";
+    }
+}
+
+/// `attributes` at D3D12's `maxVertexAttributes`, 30: the 32 input registers less the two the built-ins take.
+pub const attributes_30 = attributes(30);
+/// `attributes` at D3D12's 32 input registers, which leaves the built-ins none.
+pub const attributes_32 = attributes(32);

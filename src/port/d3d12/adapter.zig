@@ -209,7 +209,9 @@ pub fn limitsFor(d: *const Description) Limits {
     set(&l, "maxTextureArrayLayers", dc.D3D12_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION);
     set(&l, "maxUniformBufferBindingSize", dc.D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16);
     set(&l, "minUniformBufferOffsetAlignment", dc.D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
-    set(&l, "maxVertexAttributes", dc.D3D12_IA_VERTEX_INPUT_STRUCTURE_ELEMENT_COUNT);
+    // The emitter gives `SV_VertexID` and `SV_InstanceID` input rows after the attributes', and a vertex shader has 32 input
+    // registers, so the attributes keep two free (as Dawn does: WebGPU does not count the built-ins against the limit).
+    set(&l, "maxVertexAttributes", dc.D3D12_VS_INPUT_REGISTER_COUNT - 2);
     set(&l, "maxColorAttachments", dc.D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT);
     set(&l, "maxComputeWorkgroupStorageSize", dc.D3D12_CS_TGSM_REGISTER_COUNT * 4);
     set(&l, "maxComputeInvocationsPerWorkgroup", dc.D3D12_CS_THREAD_GROUP_MAX_THREADS_PER_GROUP);
@@ -358,7 +360,7 @@ test "the limits are WebGPU's defaults raised to D3D12's fixed ones, and clear e
     try t.expectEqual(@as(u32, 2048), l.maxTextureArrayLayers);
     try t.expectEqual(@as(u64, 65536), l.maxUniformBufferBindingSize);
     try t.expectEqual(@as(u32, 256), l.minUniformBufferOffsetAlignment);
-    try t.expectEqual(@as(u32, 32), l.maxVertexAttributes);
+    try t.expectEqual(@as(u32, 30), l.maxVertexAttributes);
     try t.expectEqual(@as(u32, 32768), l.maxComputeWorkgroupStorageSize);
     try t.expectEqual(@as(u32, 1024), l.maxComputeInvocationsPerWorkgroup);
     try t.expectEqual(@as(u32, 64), l.maxComputeWorkgroupSizeZ);

@@ -1801,7 +1801,8 @@ fn vertexBytes(f: dc.DXGI_FORMAT) ?u32 {
     };
 }
 
-/// The locations a vertex shader's input signature (`ISG1`) reads as `LOC`, as a mask, or null for a part that does not parse.
+/// The locations a vertex shader's input signature (`ISG1`) reads as `LOC`, as a mask, or null for a part that does not parse or
+/// puts an element, a system value included, past the 32 input registers (`D3D12_VS_INPUT_REGISTER_COUNT`).
 fn vertexInputs(isg1: []const u8) ?u32 {
     if (isg1.len < 8) return null;
     const count = std.mem.readInt(u32, isg1[0..4], .little);
@@ -1813,6 +1814,8 @@ fn vertexInputs(isg1: []const u8) ?u32 {
         const name_at = std.mem.readInt(u32, e[4..8], .little);
         if (name_at >= isg1.len) return null;
         const name = std.mem.sliceTo(isg1[name_at..], 0);
+        const register = std.mem.readInt(u32, e[20..24], .little);
+        if (register != std.math.maxInt(u32) and register >= dc.D3D12_VS_INPUT_REGISTER_COUNT) return null;
         // System values (SV_VertexID, SV_InstanceID) come from no buffer.
         if (std.mem.readInt(u32, e[12..16], .little) != 0) continue;
         if (!std.mem.eql(u8, name, "LOC")) return null;

@@ -16,6 +16,7 @@ const hal = @import("../hal.zig");
 const object = @import("../object.zig");
 const port = @import("../port.zig");
 const instance_mod = @import("../instance.zig");
+const adapter_mod = @import("../adapter.zig");
 const render_pipeline = @import("../render_pipeline.zig");
 const query_mod = @import("../query.zig");
 const dt = @import("../driver_tests.zig");
@@ -198,7 +199,8 @@ fn end(pass: c.WGPURenderPassEncoder) void {
     port.wgpuRenderPassEncoderRelease(pass);
 }
 
-/// A D3D12 rig on `inst` (whose reference it takes), its device requested with `features`.
+/// A D3D12 rig on `inst` (whose reference it takes), its device requested with `features` and the adapter's `maxVertexAttributes`
+/// (`manyAttributes`), every other limit WebGPU's default.
 fn initD3d(rig: *Rig, inst: *instance_mod.Instance, options: c.WGPURequestAdapterOptions, features: []const c.WGPUFeatureName) !void {
     rig.inst = inst;
     errdefer inst.releasePublic();
@@ -207,10 +209,15 @@ fn initD3d(rig: *Rig, inst: *instance_mod.Instance, options: c.WGPURequestAdapte
     try dt.eq(c.WGPURequestAdapterStatus_Success, ar.status);
     rig.adapter = ar.adapter;
     errdefer port.wgpuAdapterRelease(rig.adapter);
+    var offered: c.WGPULimits = .{};
+    _ = port.wgpuAdapterGetLimits(rig.adapter, &offered);
+    var limits = adapter_mod.defaultLimits();
+    limits.maxVertexAttributes = offered.maxVertexAttributes;
     rig.result = .{};
     var desc = rig.result.descriptor(spontaneous);
     desc.requiredFeatureCount = features.len;
     desc.requiredFeatures = features.ptr;
+    desc.requiredLimits = &limits;
     _ = ar.adapterPtr().requestDevice(&desc, rig.result.info(spontaneous));
     try dt.eq(c.WGPURequestDeviceStatus_Success, rig.result.status);
     rig.dev = rig.result.device;
@@ -749,7 +756,47 @@ fn manyBuffers(g: Gpu) !void {
     };
 }
 
-const scenarios = .{ builtinIndices, fragmentW, sampleOtherMip, sampleTwoMips, depthTest, manyBuffers };
+/// A pipeline that reads as many vertex attributes as the device's `maxVertexAttributes` (30 or 32, `fixtures/shaders.zig`'s
+/// `attributes`) and both `vertex_index` and `instance_index`: its input signature, the built-ins' rows after the attributes', fits
+/// D3D12's 32 input registers. Red is the attributes' sum, 1/64 each.
+fn manyAttributes(g: Gpu) !void {
+    const n = g.result.devicePtr().limits.maxVertexAttributes;
+    const code = switch (n) {
+        30 => shaders.attributes_30,
+        32 => shaders.attributes_32,
+        else => return error.TestUnexpectedResult,
+    };
+    var attrs: [32]c.WGPUVertexAttribute = undefined;
+    for (attrs[0..n], 0..) |*a, k| a.* = .{ .format = c.WGPUVertexFormat_Float32, .offset = k * 4, .shaderLocation = @intCast(k) };
+    const layouts = [_]c.WGPUVertexBufferLayout{.{ .stepMode = c.WGPUVertexStepMode_Vertex, .arrayStride = n * 4, .attributeCount = n, .attributes = &attrs }};
+    const p = g.pipeline(.{ .code = code, .buffers = &layouts });
+    defer port.wgpuRenderPipelineRelease(p);
+    var values: [3 * 32]f32 = @splat(1.0 / 64.0);
+    const vb = g.filled(c.WGPUBufferUsage_Vertex, std.mem.sliceAsBytes(values[0 .. 3 * n]));
+    defer port.wgpuBufferRelease(vb);
+    const tex = g.texture(.{});
+    defer port.wgpuTextureRelease(tex);
+    const view = viewOf(tex);
+    defer port.wgpuTextureViewRelease(view);
+    const enc = port.wgpuDeviceCreateCommandEncoder(g.dev, null);
+    const pass = begin(enc, &.{color(view, c.WGPULoadOp_Clear, c.WGPUStoreOp_Store, .{})}, null);
+    port.wgpuRenderPassEncoderSetPipeline(pass, p);
+    port.wgpuRenderPassEncoderSetVertexBuffer(pass, 0, vb, 0, whole);
+    port.wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
+    end(pass);
+    g.submit(enc);
+    var px: [64]u8 = undefined;
+    try g.readTexture(tex, 0, 4, 4, 4, &px);
+    try g.noErrors();
+    if (g.fake) return;
+    const red: u8 = @intFromFloat(@round(@as(f32, @floatFromInt(n)) / 64.0 * 255.0));
+    for (0..16) |k| {
+        try t.expect(@abs(@as(i16, px[k * 4]) - red) <= 1);
+        try t.expectEqualSlices(u8, &.{ 0, 0, 255 }, px[k * 4 + 1 ..][0..3]);
+    }
+}
+
+const scenarios = .{ builtinIndices, fragmentW, sampleOtherMip, sampleTwoMips, depthTest, manyBuffers, manyAttributes };
 
 fn runScenarios(rig: *Rig) !void {
     inline for (scenarios) |s| s(.ofD3d(rig)) catch |e| {
