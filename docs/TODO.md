@@ -727,6 +727,14 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
+- [ ] `01M9APBBK` Port: null pointer with count 0 panics (render pass colorAttachments)
+
+  <details><summary>Found by the D3D12 review-fix lane: a render pass with…</summary>
+
+  Found by the D3D12 review-fix lane: a render pass with colorAttachmentCount = 0 and a null colorAttachments pointer (legal C usage, e.g. a depth-only pass) panics in src/port/encoder.zig:274 (renderPassProblem slices the null pointer). Treat count 0 as an empty slice wherever the port slices a (pointer, count) pair from webgpu.h; audit the other descriptor arrays for the same pattern, with tests.
+
+  </details>
+
 - [?] `01M6SABMM` (seq 13) Metal backend for the port: MSL compiled on device, a Mac-built metallib, or no Apple target?
 
   <details><summary>MSL on the device puts a compiler back in the runtime path; a metallib…</summary>
