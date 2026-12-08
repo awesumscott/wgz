@@ -871,6 +871,14 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
+- [ ] `01M9BVZ81` wgpu_native leg: naga refuses N11/N12 SPIR-V (2 tests fail)
+
+  <details><summary>Found by the gate-fix lane after merging N11/N12: `zig build…</summary>
+
+  Found by the gate-fix lane after merging N11/N12: `zig build test-windows -Dgpu-impl=wgpu_native` fails 2 tests. spirv_naga_tests "naga accepts the SPIR-V of every accept case the emitter can write" fails with naga reporting "Entry point a at Vertex is invalid" and "Type [0] '' is invalid", and spirv_exec_tests "every run line agrees across the legs" fails as well. N11 and N12 added SPIR-V for clip distances, dual-source blending and f16. First find out whether spirv-val accepts those modules. If the SPIR-V is valid and naga refuses it (as with StorageInputOutput16), list each case in naga_refuses with naga's reason, as the other refusals are. If the SPIR-V is wrong, fix the emitter. Check the f16 exec lines the same way. The gate's winnative leg must pass.
+
+  </details>
+
 - [?] `01M6SABMM` (seq 13) Metal backend for the port: MSL compiled on device, a Mac-built metallib, or no Apple target?
 
   <details><summary>MSL on the device puts a compiler back in the runtime path; a metallib…</summary>
