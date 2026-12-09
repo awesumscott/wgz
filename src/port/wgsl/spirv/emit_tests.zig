@@ -1728,8 +1728,9 @@ test "atomic functions are OpAtomic instructions, relaxed, at Workgroup scope in
         \\}
     );
     for ([_]spec.Op{ .AtomicLoad, .AtomicStore, .AtomicIAdd, .AtomicISub, .AtomicUMax, .AtomicUMin, .AtomicSMax, .AtomicSMin, .AtomicAnd, .AtomicOr, .AtomicXor, .AtomicExchange, .AtomicCompareExchange }) |op| try std.testing.expect(e.has(op));
-    // The atomic is the integer itself: no capability, no atomic type.
-    try std.testing.expect(!e.has(.TypeStruct) or e.has(.AtomicLoad));
+    // The atomic is the integer itself: a plain 32-bit unsigned result, and no capability beyond `Shader`.
+    try std.testing.expectEqual(try intType(e, 32, 0), e.insts[firstAt(e.insts, .AtomicLoad)].operands[0]);
+    try std.testing.expectEqual(@as(usize, 1), reader.count(e.insts, .Capability));
     // Scope Device (1) on the buffers and Workgroup (2) on `w`; semantics Relaxed (0) throughout. The scope of the add on `w` is
     // the only 2 among the adds.
     var device: usize = 0;
@@ -1743,10 +1744,14 @@ test "atomic functions are OpAtomic instructions, relaxed, at Workgroup scope in
     }
     try std.testing.expectEqual(@as(usize, 2), device);
     try std.testing.expectEqual(@as(usize, 1), workgroup);
-    // Compare-exchange gives the old value, and WGSL's `exchanged` is its comparison with the comparand: new value before comparator.
+    // Compare-exchange gives the old value; its operands end with the new value (2u) before the comparator (1u), whatever order
+    // WGSL's call gives them in, and WGSL's `exchanged` compares the old value with that comparator.
     const cx = e.insts[firstAt(e.insts, .AtomicCompareExchange)];
     try std.testing.expectEqual(@as(usize, 8), cx.operands.len);
-    try std.testing.expect(e.has(.IEqual));
+    try std.testing.expectEqual(@as(u32, 2), e.instOf(.Constant, 1, cx.operands[6]).operands[2]);
+    try std.testing.expectEqual(@as(u32, 1), e.instOf(.Constant, 1, cx.operands[7]).operands[2]);
+    const exchanged = reader.findWith(e.insts, .IEqual, 2, cx.operands[1]).?;
+    try std.testing.expectEqual(cx.operands[7], exchanged.operands[3]);
 }
 
 test "a workgroup atomic is zeroed by code, not by an initializer" {

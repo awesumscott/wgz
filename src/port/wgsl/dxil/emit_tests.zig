@@ -1555,7 +1555,10 @@ test "subgroup operations are wave operations, and a module that has them says s
     // The lane built-ins and the lane arithmetic of the relative shuffles come from the lane index; a quad swap is `quadOp` in
     // each direction.
     for ([_][]const u8{ "i8 0)", "i8 1)", "i8 2)" }) |direction| try expectLines(e.listing, &.{try std.fmt.allocPrint(a, "@dx.op.quadOp.i32(i32 123, i32 %1, {s}", .{direction})});
-    // The module needs no more than shader model 6.0.
+    // The module needs no more than shader model 6.0 and DXIL 1.0, and no 16-bit types.
+    const p = try program(e);
+    try std.testing.expectEqual(container.Version{ .major = 6, .minor = 0 }, p.model);
+    try std.testing.expectEqual(container.Version{ .major = 1, .minor = 0 }, p.dxil);
     try std.testing.expectEqual(@as(u64, 0), f.features & 0x4_0000);
 }
 
@@ -1809,6 +1812,14 @@ test "atomics on 64-bit integers: atomicBinOp.i64 on a storage buffer, atomicrmw
         "@dx.op.atomicCompareExchange.i64(i32 79, %dx.types.Handle %1,", "sub i64 0, 2",
         "atomicrmw xchg i64 addrspace(3)* @w, i64 1 seq_cst",            "atomicrmw umax i64 addrspace(3)* @w, i64 2 seq_cst",
         "atomicrmw max i64 addrspace(3)*",                               "cmpxchg i64 addrspace(3)* @w, i64 1, i64 2 seq_cst seq_cst",
+        // The rest of the operations of the buffer's overload (add 0, and 1, xor 3, signed min 4, unsigned min 6) and of the
+        // group-shared one, whose signed and unsigned minimums and arithmetic are `atomicrmw`s of their own.
+        "@dx.op.atomicBinOp.i64(i32 78, %dx.types.Handle %1, i32 0,",    "@dx.op.atomicBinOp.i64(i32 78, %dx.types.Handle %1, i32 1,",
+        "@dx.op.atomicBinOp.i64(i32 78, %dx.types.Handle %1, i32 3,",    "@dx.op.atomicBinOp.i64(i32 78, %dx.types.Handle %1, i32 4,",
+        "@dx.op.atomicBinOp.i64(i32 78, %dx.types.Handle %1, i32 6,",    "atomicrmw umin i64 addrspace(3)* @w, i64 2 seq_cst",
+        "atomicrmw min i64 addrspace(3)*",                               "atomicrmw add i64 addrspace(3)* @w, i64 1 seq_cst",
+        "atomicrmw sub i64 addrspace(3)* @w, i64 1 seq_cst",             "atomicrmw and i64 addrspace(3)* @w, i64 3 seq_cst",
+        "atomicrmw or i64 addrspace(3)* @w, i64 3 seq_cst",              "atomicrmw xor i64 addrspace(3)* @w, i64 3 seq_cst",
     });
     const p = try program(e);
     try std.testing.expectEqual(container.Version{ .major = 6, .minor = 6 }, p.model);

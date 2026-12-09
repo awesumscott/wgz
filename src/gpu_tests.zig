@@ -1482,7 +1482,9 @@ test "subgroups: a reduction, the scans, the vote, the ballot, a broadcast, the 
     // The size is the subgroup's, and the workgroup is split into subgroups of consecutive lanes (WebGPU says no more). A size the
     // 64 invocations do not fill leaves subgroups with inactive lanes, which this test does not model.
     const size = got[0].ss;
-    if (size == 0 or 64 % size != 0 or size > 64) return error.SkipZigTest;
+    // A size of 0 means the built-in is broken (the feature is reported), which is a failure and no reason to skip.
+    try std.testing.expect(size != 0);
+    if (64 % size != 0 or size > 64) return error.SkipZigTest;
     for (got, 0..) |o, i| {
         const lane: u32 = o.sid;
         try std.testing.expectEqual(size, o.ss);
