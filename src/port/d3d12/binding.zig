@@ -437,7 +437,6 @@ fn mapping(r: u32, g: u32, b: u32, a: u32) u32 {
     return r | g << 3 | b << 6 | a << 9 | 1 << 12;
 }
 
-/// The shader-resource view of the view `info` of `tex`: its dimension, the format its aspect is read as, its mips and layers.
 /// The view an unbound element of a binding array is: a null 2D texture view, which reads zero.
 pub const null_srv_desc: dc.D3D12_SHADER_RESOURCE_VIEW_DESC = .{
     .Format = dc.DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -450,6 +449,7 @@ pub const null_srv_desc: dc.D3D12_SHADER_RESOURCE_VIEW_DESC = .{
 /// element's texture is null anyway when nothing is bound beside it.
 pub const default_sampler_desc: c.WGPUSamplerDescriptor = .{ .lodMaxClamp = 32, .maxAnisotropy = 1 };
 
+/// The shader-resource view of the view `info` of `tex`: its dimension, the format its aspect is read as, its mips and layers.
 pub fn textureSrvDesc(tex: *const d3d_texture.Texture, info: texture.ViewInfo) dc.D3D12_SHADER_RESOURCE_VIEW_DESC {
     const plane: u32 = if (info.aspect == .stencil and d3d_format.planes(tex.view_format) == 2) 1 else 0;
     var desc: dc.D3D12_SHADER_RESOURCE_VIEW_DESC = .{
