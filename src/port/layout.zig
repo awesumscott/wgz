@@ -183,9 +183,15 @@ pub fn layoutProblem(entries: []const Entry, limits: *const c.WGPULimits) ?event
     if (entries.len > 1) for (entries[1..], 0..) |e, i| {
         const prev = entries[i];
         if (e.binding == prev.binding) return .print("binding {d} appears twice", .{e.binding});
-        if (e.binding - prev.binding < prev.count) return .print("binding {d} is one of the binding array at binding {d}, which takes bindings {d} to {d}", .{ e.binding, prev.binding, prev.binding, prev.binding + prev.count - 1 });
+        if (e.binding - prev.binding < prev.count) return .print("binding {d} is one of the binding array at binding {d}, which takes bindings {d} to {d}", .{ e.binding, prev.binding, prev.binding, @as(u64, prev.binding) + prev.count - 1 });
     };
-    if (!errors.validation) return null;
+    // A binding array's descriptors are the driver's count of them, so its size and its stage's total are bounded in every build.
+    var arrays = false;
+    for (entries) |e| if (e.count > 1) {
+        arrays = true;
+        if (@as(u64, e.binding) + e.count > limits.maxBindingsPerBindGroup) return .print("binding {d} is not below maxBindingsPerBindGroup {d}", .{ @as(u64, e.binding) + e.count - 1, limits.maxBindingsPerBindGroup });
+    };
+    if (!errors.validation) return if (arrays) stageCountProblem(&.{entries}, limits) else null;
     if (entries.len > limits.maxBindingsPerBindGroup) return .print("{d} bindings are above maxBindingsPerBindGroup {d}", .{ entries.len, limits.maxBindingsPerBindGroup });
     for (entries) |e| {
         if (@as(u64, e.binding) + e.count > limits.maxBindingsPerBindGroup) return .print("binding {d} is not below maxBindingsPerBindGroup {d}", .{ @as(u64, e.binding) + e.count - 1, limits.maxBindingsPerBindGroup });
@@ -227,7 +233,10 @@ pub fn arrayFeatureProblem(entries: []const Entry, features: adapter_mod.Feature
 /// Why the layouts `groups` make no pipeline layout on a device with `limits`, or null.
 pub fn pipelineLayoutProblem(groups: []const []const Entry, limits: *const c.WGPULimits) ?events.Message {
     if (groups.len > limits.maxBindGroups) return .print("{d} bind group layouts are above maxBindGroups {d}", .{ groups.len, limits.maxBindGroups });
-    if (!errors.validation) return null;
+    if (!errors.validation) {
+        for (groups) |entries| for (entries) |e| if (e.count > 1) return stageCountProblem(groups, limits);
+        return null;
+    }
     return stageCountProblem(groups, limits);
 }
 
@@ -811,6 +820,23 @@ test "a binding array needs the feature, and the shader's count must be the layo
     try testing.expectEqualStrings("binding 0 of group 0 is a binding array of 3 in one stage and of 2 in another", clash.bad.text());
     const both = try deriveAuto(arena.allocator(), &.{ .{ .stage = compute_stage, .resources = &.{r} }, .{ .stage = fragment_stage, .resources = &.{r} } }, 4);
     try testing.expectEqual(@as(u32, 3), both.groups[0][0].count);
+}
+
+test "a binding array whose elements run past a u32, or past maxBindingsPerBindGroup, is refused in every build without overflowing" {
+    const limits = limitsOf();
+    // The elements' last binding is beyond u32: the message is built from wider numbers.
+    const huge = [_]Entry{
+        .{ .binding = 100, .visibility = compute_stage, .kind = .{ .sampler = .filtering }, .count = 0xFFFF_FFF0 },
+        uniform(101, compute_stage),
+    };
+    try testing.expectEqualStrings("binding 101 is one of the binding array at binding 100, which takes bindings 100 to 4294967379", layoutProblem(&huge, &limits).?.text());
+    // Alone, it is above the device's bindings: the descriptor count the driver would be given is bounded in every build, as
+    // are the counts of a stage.
+    try testing.expectEqualStrings("binding 4294967379 is not below maxBindingsPerBindGroup 1000", layoutProblem(huge[0..1], &limits).?.text());
+    const big = [_]Entry{.{ .binding = 0, .visibility = compute_stage, .kind = .{ .sampler = .filtering }, .count = 17 }};
+    try testing.expectEqualStrings("17 samplers are visible to the compute stage, above maxSamplersPerShaderStage 16", layoutProblem(&big, &limits).?.text());
+    const groups = [_][]const Entry{ &big, &big };
+    try testing.expect(pipelineLayoutProblem(&groups, &limits) != null);
 }
 
 test "a layout is invalid with a repeated binding, a binding out of range, a vertex write or too many bindings of a stage" {
