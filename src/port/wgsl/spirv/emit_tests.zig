@@ -1798,7 +1798,7 @@ test "i64 and u64 are OpTypeInt 64 with Int64, and their constants are two words
 test "a module without 64-bit integers declares no Int64" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    const e = try emitText(arena.allocator(), "@compute @workgroup_size(1) fn main() { var x = 5u; x = x << 40u; }");
+    const e = try emitText(arena.allocator(), "@compute @workgroup_size(1) fn main() { var x = 5u; var n = 40u; x = x << n; }");
     try std.testing.expect(!e.capability(.Int64) and !e.capability(.Int64Atomics));
     try std.testing.expectEqual(@as(usize, 0), countWith(e.insts, .TypeInt, 1, 64));
 }

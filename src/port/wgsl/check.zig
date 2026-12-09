@@ -647,6 +647,9 @@ pub const Checker = struct {
         const l2 = try c.convertTo(d.lhs, l, lhs_ty);
         const r2 = try c.convertTo(d.rhs, r, resolution.rhs);
         var out: Info = .{ .ty = result_ty };
+        if ((op == .shl or op == .shr) and l2.value == null and r2.value != null) {
+            if (c.shiftTooFar(lhs_ty, r2.value.?)) |bits| return c.failAt(node, "{s}", .{consteval.shiftMessage(op, bits)});
+        }
         if (l2.value != null and r2.value != null) {
             if (c.module_scope and (op == .bit_and or op == .bit_or) and c.pool.scalarOf(resolution.lhs).? == .bool) {
                 return c.failAt(node, "operator {s} is not supported on bool constants at module scope", .{op.symbol()});
@@ -658,6 +661,20 @@ pub const Checker = struct {
             };
         }
         return out;
+    }
+
+    /// The bit width of `shifted` (a scalar or vector of integers) when a component of the constant `amount` reaches it, else
+    /// null. Tint rejects that for a left operand that is not a constant (two constants are `consteval`'s).
+    fn shiftTooFar(c: *const Checker, shifted: TypeId, amount: Value) ?u32 {
+        const bits: u32 = switch (c.pool.scalarOf(shifted).?) {
+            .i64, .u64 => 64,
+            else => 32,
+        };
+        for (0..@max(amount.count(), 1)) |k| switch (amount.at(@intCast(k))) {
+            .u32 => |x| if (x >= bits) return bits,
+            else => {},
+        };
+        return null;
     }
 
     fn memberExpr(c: *Checker, node: Index) Error!Info {
@@ -1552,7 +1569,10 @@ pub const Checker = struct {
             if ((op == .div or op == .rem) and rhs.value != null and consteval.hasIntegerZero(rhs.value.?)) {
                 return c.failToken(op_token, "integer division by zero is invalid", .{});
             }
-            _ = try c.convertTo(d.rhs, rhs, resolution.rhs);
+            const amount = try c.convertTo(d.rhs, rhs, resolution.rhs);
+            if ((op == .shl or op == .shr) and amount.value != null) {
+                if (c.shiftTooFar(r.store, amount.value.?)) |bits| return c.failToken(op_token, "{s}", .{consteval.shiftMessage(op, bits)});
+            }
             assigned = resolution.result;
         }
         if (c.pool.conversionRank(assigned, r.store) == null) {

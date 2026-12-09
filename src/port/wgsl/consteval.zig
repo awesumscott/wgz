@@ -137,7 +137,7 @@ pub fn convert(ctx: *Ctx, pool: *const Pool, v: Value, to: TypeId) Error!Value {
             else => v,
         },
         .f32 => return switch (v) {
-            .abstract_int => |x| .{ .f32 = @floatCast(@as(f64, @floatFromInt(x))) },
+            .abstract_int => |x| .{ .f32 = @floatFromInt(x) },
             .abstract_float => |x| if (@abs(x) <= f32_max) .{ .f32 = @floatCast(x) } else notRepresentable(ctx, v, "f32"),
             else => v,
         },
@@ -259,7 +259,7 @@ pub fn cast(ctx: *Ctx, v: Value, to: TypeId) Error!Value {
         },
         else => switch (v) { // f32: the other targets of `resolveScalar` and the element types of vectors and matrices
             .bool => |x| .{ .f32 = @floatFromInt(@intFromBool(x)) },
-            .abstract_int => |x| .{ .f32 = @floatCast(@as(f64, @floatFromInt(x))) },
+            .abstract_int => |x| .{ .f32 = @floatFromInt(x) },
             .i32 => |x| .{ .f32 = @floatFromInt(x) },
             .u32 => |x| .{ .f32 = @floatFromInt(x) },
             .i64 => |x| .{ .f32 = @floatFromInt(x) },
@@ -350,8 +350,16 @@ fn signBits(x: i64) u32 {
     return @clz(@as(u64, @bitCast(if (x < 0) ~x else x)));
 }
 
+/// Tint's message for a shift (`op`) by `bits` or more, `bits` being the width of what is shifted.
+pub fn shiftMessage(op: builtins.BinaryOp, bits: u32) []const u8 {
+    return switch (bits) {
+        64 => if (op == .shl) "shift left value must be less than the bit width of the lhs, which is 64" else "shift right value must be less than the bit width of the lhs, which is 64",
+        else => if (op == .shl) "shift left value must be less than the bit width of the lhs, which is 32" else "shift right value must be less than the bit width of the lhs, which is 32",
+    };
+}
+
 fn shiftError(ctx: *Ctx, op: builtins.BinaryOp, bits: u32) Error {
-    return ctx.fail("shift {s} value must be less than the bit width of the lhs, which is {d}", .{ if (op == .shl) "left" else "right", bits });
+    return ctx.fail("{s}", .{shiftMessage(op, bits)});
 }
 
 fn shift(ctx: *Ctx, op: builtins.BinaryOp, a: Value, count: u32) Error!Value {
