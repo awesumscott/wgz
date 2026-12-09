@@ -250,6 +250,18 @@ fn computeRoundTripOn(h: *Headless) !void {
     try std.testing.expectEqual(@as(usize, 0), h.error_count);
 }
 
+test "headless: the same feature listed over and over fits, and a feature a requested one implies is had" {
+    // More entries than there are features, as a caller passing a long list twice would.
+    var many: [64]gpu.Feature = @splat(.multi_draw_indirect_count);
+    var h: Headless = undefined;
+    try startHeadless(&h, .{ .optional_features = &many });
+    defer h.deinit();
+    if (!h.has(.multi_draw_indirect_count)) return error.SkipZigTest;
+    // `multi_draw_indirect_count` implies `multi_draw_indirect`, which the device has although nobody listed it.
+    try std.testing.expect(h.has(.multi_draw_indirect));
+    try std.testing.expectEqual(@as(usize, 0), h.error_count);
+}
+
 test "compute: workgroup memory starts at zero in every workgroup (on the port's Vulkan 1.1 path, zeroed by the shader)" {
     // `WGZ_VK_FORCE_1_1=1 zig build test` runs this on the 1.1 path, whose words zero the memory themselves and whose device
     // does not enable `shaderZeroInitializeWorkgroupMemory`. wgpu-native with WGSL: on lavapipe it hands a workgroup the memory an
