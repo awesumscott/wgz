@@ -139,6 +139,9 @@ pub const Identity = struct {
     device_type: DeviceType,
     vendor_id: u32,
     device_id: u32,
+    /// What else a pipeline cache's data depends on, as bytes the backend names (Vulkan's `driverVersion` and
+    /// `pipelineCacheUUID`); empty where the driver text says it all.
+    cache_key: []const u8 = "",
     /// The smallest and the largest subgroup the device runs, which `WGPUAdapterInfo` carries when the adapter has `subgroups`
     /// (WebGPU: at least 4 then); 0 without.
     subgroup_min_size: u32 = 0,

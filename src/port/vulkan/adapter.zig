@@ -122,6 +122,9 @@ pub const Description = struct {
     device_name: [256]u8 = @splat(0),
     driver_name: [256]u8 = @splat(0),
     driver_info: [256]u8 = @splat(0),
+    /// `driverVersion` (4 bytes, little-endian) and `pipelineCacheUUID` (16): what the driver says a pipeline cache of its own
+    /// depends on, the bytes the adapter's identity carries for the cache's header.
+    cache_key: [4 + vc.VK_UUID_SIZE]u8 = @splat(0),
     /// The first queue family with graphics and compute, if any.
     queue_family: ?u32 = 0,
     /// `timestampValidBits` of that family: how many low bits of a timestamp mean something (0: it writes none).
@@ -221,6 +224,8 @@ pub fn describe(gpa: Allocator, fns: *const vk.InstanceFns, physical: vc.VkPhysi
     d.device_name = props.properties.deviceName;
     d.driver_name = drv.driverName;
     d.driver_info = drv.driverInfo;
+    std.mem.writeInt(u32, d.cache_key[0..4], props.properties.driverVersion, .little);
+    d.cache_key[4..].* = props.properties.pipelineCacheUUID;
     d.limits = props.properties.limits;
     // Subgroup operations are Vulkan 1.1's: the properties are read the same way on every device.
     var sg: vc.VkPhysicalDeviceSubgroupProperties = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES };
@@ -557,6 +562,7 @@ pub const Adapter = struct {
             .device_type = deviceType(self.desc.device_type),
             .vendor_id = self.desc.vendor_id,
             .device_id = self.desc.device_id,
+            .cache_key = &self.desc.cache_key,
             .subgroup_min_size = if (has_subgroups) self.desc.subgroup.smallest() else 0,
             .subgroup_max_size = if (has_subgroups) self.desc.subgroup.largest() else 0,
         };

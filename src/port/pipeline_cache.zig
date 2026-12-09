@@ -15,13 +15,14 @@ pub const magic = "WGZPIPE\x01";
 /// The bytes before the backend's data.
 pub const header_len = magic.len + 3 * 8;
 
-/// The hash of what a backend's data depends on beyond the bytes themselves: the backend, the device and the driver.
+/// The hash of what a backend's data depends on beyond the bytes themselves: the backend, the device and the driver (its name, its
+/// text and the backend's `cache_key`).
 pub fn identityHash(id: adapter_mod.Identity) u64 {
     var h: std.hash.Wyhash = .init(0);
     h.update(std.mem.asBytes(&id.backend));
     h.update(std.mem.asBytes(&id.vendor_id));
     h.update(std.mem.asBytes(&id.device_id));
-    for ([_][]const u8{ id.name, id.driver, id.driver_info }) |s| {
+    for ([_][]const u8{ id.name, id.driver, id.driver_info, id.cache_key }) |s| {
         h.update(std.mem.asBytes(&s.len));
         h.update(s);
     }
@@ -75,6 +76,10 @@ test "another device, driver or backend has another identity" {
     try t.expect(identityHash(other) != id);
     other = arc;
     other.backend = 4;
+    try t.expect(identityHash(other) != id);
+    // A driver update changes the version and the cache UUID the driver names, whatever its text says.
+    other = arc;
+    other.cache_key = "\x01\x02\x03\x04";
     try t.expect(identityHash(other) != id);
     // The strings are taken with their lengths: moving a byte from one to the next is another identity.
     other = arc;
