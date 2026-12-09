@@ -72,56 +72,6 @@ Work A2 (map renderer: mapper, a2map) needs from wgz.
 
   </details>
 
-- [s] <a id="01M976DDW1VWNEWQZKD52S6KXQ"></a>`01M976DDW` Android T1: test-android runs the headless suite on an emulator or device over adb
-
-  <details><summary>A step pushes the x86_64 or arm64 test exe to /data/local/tmp and runs…</summary>
-
-  A step pushes the x86_64 or arm64 test exe to /data/local/tmp and runs it with adb shell (no APK). Design: docs/design/android.md.
-
-  Accepts: fails naming adb or the device when none is attached; the suite's pass/fail and counts come back through the step; the apiVersion and feature set of the a2-api35 emulator and the owner's phone are recorded in android.md.
-
-  Landed 70670da. a2-api35 emulator (API 35, gfxstream over the Arc, Vulkan 1.3.0): wgpu-native x86_64 380 pass/13 skip, arm64 exe 380/13, -Dgpu-impl=port 385/8, 0 failures. No phone attached. Also fixed: port Android link lacked libandroid.so (ELF import check tools/elf_imports.zig + tests/android_lib).
-
-  </details>
-
-- [s] <a id="01M976KP21NXYXBZ90A59DNH9T"></a>`01M976KP2` Android W1: packaging (-Dandroid-sdk, wgz_build.androidApk, no Gradle)
-
-  <details><summary>SDK build-tools (aapt2, zipalign -p 16, apksigner). The SDK at…</summary>
-
-  SDK build-tools (aapt2, zipalign -p 16, apksigner). The SDK at C:\tools\android-sdk has no build-tools or platform yet; an OpenJDK is under C:\Program Files\Android.
-
-  Accepts: a demo APK whose native side logs one line installs on the emulator and the line appears in logcat; a host test of the generated manifest; the step fails naming the missing build-tools, platform or JDK.
-
-  Design: docs/design/android.md.
-
-  Found 2026-12-06 (android.md, Packaging): build-tools 37.0.0 and platforms android-36/android-37.0 are in the Visual Studio SDK C:\Program Files (x86)\Android\android-sdk (Diegetica's .NET Android build uses it); emulator, platform-tools and the API 35 image are in C:\tools\android-sdk; JDK C:\Program Files\Android\openjdk\jdk-21.0.8; NDK C:\tools\android-ndk-r27c. The step takes the SDK root for build-tools/platform separately from where adb and the emulator live. Nothing needs installing.
-
-  </details>
-
-- [s] <a id="01M976KP3DZN6DYDKXR5NEDJ02"></a>`01M976KP3` Android W2: activity, window and lifecycle (NativeActivity, exportActivity, lifecycle.zig)
-
-  <details><summary>exportActivity, android/lifecycle.zig, android.HostWindow, a surface on…</summary>
-
-  exportActivity, android/lifecycle.zig, android.HostWindow, a surface on the frame loop, Metrics.safe, identity pre-transform (today the port sets preTransform to the surface's, so a rotated device shows a rotated frame).
-
-  Accepts: host tests of the pure machine under every callback order (destroy while rendering, resume without a window, a second window before the first is gone); on the emulator the demo renders, survives HOME and return with its device and a counter intact, and handles wm size and rotation with an upright screencap.
-
-  Design: docs/design/android.md.
-
-  </details>
-
-- [s] <a id="01M976KPBRYGAQQZ8TT2JH2B0N"></a>`01M976KPB` Android W6: embedded shape (android.ChildSurface over a host ANativeWindow*)
-
-  <details><summary>On the same lifecycle machine as W2.</summary>
-
-  On the same lifecycle machine as W2.
-
-  Accepts: lifecycle tests through the embedded entry; A2 (its own repo) replaces host_android.zig's surface handling and SurfaceSlot, and its phone and emulator runs pass.
-
-  Design: docs/design/android.md.
-
-  </details>
-
 
 ## Zig WebGPU port  (01M6SAA71)
 
@@ -132,7 +82,6 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 </details>
 
 
-- [s] [`01M976DDW`](#01M976DDW1VWNEWQZKD52S6KXQ) Android T1: test-android runs the headless suite on an emulator or device over adb
 - [s] `01M976DZS` Native tier N1: feature tiers and query
 
   <details><summary>gpu.Feature gains the missing WGPUFeatureNames and a wgz range from…</summary>
@@ -347,294 +296,6 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [s] `01M976KNP` Port on Android G1: adapter accepts Vulkan 1.1; API-level and vendor floor
-
-  <details><summary>requestAdapter on Android answers Unavailable below API 31, and for…</summary>
-
-  requestAdapter on Android answers Unavailable below API 31, and for Imagination below API 36 (Chrome's blocklist line).
-
-  Accepts: unit tests over fake device descriptions (1.1 accepted with the required features; API 30 refused; Imagination below API 36 refused); the fake driver takes a version and counts any 1.2 or 1.3 call on a 1.1 device as a violation.
-
-  Design: docs/design/android.md.
-
-  </details>
-
-- [s] `01M976KNQ` Port Vulkan 1.1 path G2: render pass and framebuffer objects
-
-  <details><summary>A cache keyed by attachment formats, sample count and load/store ops;…</summary>
-
-  A cache keyed by attachment formats, sample count and load/store ops; framebuffers keyed by views; pipelines created against a compatible pass.
-
-  Accepts: the fake's pass log is identical on both paths for every pass test; cache hit and eviction tests; a view destroyed in flight.
-
-  Design: docs/design/android.md.
-
-  Prerequisite: S4 and S5 (d3d12-backend.md, Core and backends). The pass is the neutral PassDesc; this slice is src/port/vulkan/ only (the render pass and framebuffer cache behind beginRenderPass). The pass log compared is fake/gpu.zig's PassRecord, which the D3D12 fake fills too.
-
-  From G3: move vkCmdBeginRendering/EndRendering to the optional list in vk.zig's DeviceDispatch, and drop the 1.2/1.3 feature structs from createVkDevice on the fallback path (a real 1.1 device fails to load or open otherwise; the fake flags them).
-
-  </details>
-
-- [s] `01M976KNS` Port Vulkan 1.1 path G3: fences per submission
-
-  <details><summary>A fence per submission; retire polls in order; the hang timeout is kept.</summary>
-
-  A fence per submission; retire polls in order; the hang timeout is kept.
-
-  Accepts: the event and fault suites (hangAfterSubmit, loss mid-submit) pass on both paths.
-
-  Design: docs/design/android.md.
-
-  Prerequisite: S3. Fences are the 1.1 implementation of the queue's completed/wait; serials, retire and the hang timeout stay in the core and do not change.
-
-  </details>
-
-- [s] `01M976KNV` Port Vulkan 1.1 path G4: first synchronization API
-
-  <details><summary>vkCmdPipelineBarrier and vkQueueSubmit, with masks mapped from…</summary>
-
-  vkCmdPipelineBarrier and vkQueueSubmit, with masks mapped from state.zig's output.
-
-  Accepts: the hazard model judges both encodings by one rule set and every barrier test passes on both.
-
-  Design: docs/design/android.md.
-
-  Prerequisite: S1 and S5. The masks come from a sync1 table in vulkan/sync.zig over state.zig's Change, not from sync2 masks. 'One rule set' is fake/hazard.zig: fake_vk widens sync1 barriers to the kernel's masks.
-
-  From G3: G3 already submits with vkQueueSubmit, so G4 is the barrier encoding only; move vkCmdPipelineBarrier2, vkQueueSubmit2 and vkCmdWriteTimestamp2 to the optional list in vk.zig's DeviceDispatch.
-
-  </details>
-
-- [s] `01M976KNX` Port Vulkan 1.1 path G5: shaders and limits
-
-  <details><summary>OpKill for discard without demote-to-helper; emitted zeroing of…</summary>
-
-  OpKill for discard without demote-to-helper; emitted zeroing of workgroup variables; maxBufferSize without maintenance4; both module variants built only for Android targets.
-
-  Accepts: spirv-val on both variants; an acid tile showing the discard derivative difference with a stated tolerance; an exec test of workgroup zero-init.
-
-  Design: docs/design/android.md.
-
-  Workgroup zeroing is the IR pass that DXIL X2 also uses; whichever lands first adds it. The per-device module variants use DXIL X4's per-payload mechanism (ShaderCode holds one payload per format and variant the target needs). No prerequisite on the split.
-
-  From G4: robustImageAccess is 1.3-only with no 1.1 equivalent without an extension; G5 handles it (grouped with the shaders piece). From G2: a failed render pass/framebuffer creation loses the device naming vkQueueSubmit; a dedicated hal.Call for recording would name it.
-
-  Landed 41c4eff. discard uses a flag plus OpKill at the end (Tint's approach) so derivatives hold: the acid tile is tolerance 0, not a stated difference. wgpu-native SPIR-V builds now use the 1.1 words where they differ (naga has no demote). Measured on lavapipe: wgpu-native WGSL leaves stale workgroup memory (zero-init test is port-only); naga 29.0.3 panics on the uniform-matrix shader (skips the wgpu-native WGSL leg).
-
-  </details>
-
-- [s] `01M976KNZ` Port Vulkan 1.1 path G6: whole suite on 1.1; Android's default becomes port
-
-  <details><summary>Accepts: zig build test runs the suite on lavapipe with…</summary>
-
-  Accepts: zig build test runs the suite on lavapipe with WGZ_VK_FORCE_1_1 (test builds only), and the coverage run includes the path; test-android passes on a 1.1 emulator image, the API 35 emulator and the phone; an unset -Dgpu-impl for Android then resolves to port.
-
-  Design: docs/design/android.md.
-
-  From G3: WGZ_VK_FORCE_1_1 exists (test builds only); add a full-suite leg under it and revisit the five fake tests pinned to the 1.3 path (timeline counts, 1.3 features, three surface semaphore counts, the processEvents loss test). Also fake_vk.zig tags semaphores and query pools both 0x60_0000.
-
-  Landed 249d940. No Vulkan 1.1 system image exists; the forced run on the API 35 emulator stands in (474 pass, 0 fail, both paths). Android's default is now port. Hands-on still open: the owner's phone with and without WGZ_VK_FORCE_1_1, and test-android-window on it; a real 1.1 device is unmeasured.
-
-  </details>
-
-- [s] `01M978VGX` Port split S1: backend-neutral state tracker
-
-  <details><summary>state.zig names no Vulkan type; use and useScope return Change…</summary>
-
-  state.zig names no Vulkan type; use and useScope return Change (before/after in Usage terms); a mixed scope reports parts; vulkan/sync.zig holds the sync2 table.
-
-  Accepts: tracker unit tests in usage terms; a mixed scope reports its parts; the fake's barrier log over the whole unit suite equals a recording made before the change; a check-style import rule (no file outside backend dirs imports vk.zig or d3d12.zig) exists and covers state.zig.
-
-  Design: docs/design/d3d12-backend.md.
-
-  </details>
-
-- [s] `01M978VGY` Port split S2: neutral format capabilities and allocator
-
-  <details><summary>Spec without VkFormat; Resolved { native, caps }; vulkan/format.zig;…</summary>
-
-  Spec without VkFormat; Resolved { native, caps }; vulkan/format.zig; alloc.zig on hal.Error with backend-defined categories, also handing out descriptor ranges.
-
-  Accepts: format tests against caps; every reported feature and limit on lavapipe and the Arc unchanged; the allocator suite passes with three categories.
-
-  Design: docs/design/d3d12-backend.md.
-
-  </details>
-
-- [s] `01M978VGZ` Port split S3: hal interface for device, queue, memory and resources
-
-  <details><summary>hal.zig (union over compiled backends, inline else, no vtable). Vulkan…</summary>
-
-  hal.zig (union over compiled backends, inline else, no vtable). Vulkan halves of instance, adapter, device, queue, buffer, texture, sampler, query, shader move to src/port/vulkan/. Queue completion behind completed/wait; serials, retire and hang timeout stay in core. fault.failVk -> failDriver.
-
-  Accepts: suite counts unchanged on lavapipe and the Arc; the import rule covers the moved files; the ReleaseSmall demo within 1% of 798,208 B; the coverage baseline does not drop.
-
-  Design: docs/design/d3d12-backend.md.
-
-  Landed 11f6511. Size criterion re-baselined: 798,208 B predated N1-N4 and the IME work; the pre-split tree (05bd4b5) builds 809,472 B; S3 813,056 B (+0.44%), S4 810,496 B (+0.13%). Measure against the pre-split figure.
-
-  </details>
-
-- [s] `01M978VH0` Port split S4: hal interface for bindings, pipelines, commands and surfaces
-
-  <details><summary>layout, bind_group, pipeline, render_pipeline, surface split;…</summary>
-
-  layout, bind_group, pipeline, render_pipeline, surface split; translate.zig calls hal commands with a neutral PassDesc.
-
-  Accepts: as S3; the fake's pass, draw and dispatch logs equal a recording; the import rule covers all of src/port.
-
-  Design: docs/design/d3d12-backend.md.
-
-  </details>
-
-- [s] `01M978VH1` Port split S5: shared fake GPU and hazard kernel
-
-  <details><summary>fake/gpu.zig (software GPU and logs) and fake/hazard.zig (Hz, useHz,…</summary>
-
-  fake/gpu.zig (software GPU and logs) and fake/hazard.zig (Hz, useHz, transitionHz, the rules over opaque masks); stage/access expansion and the layout check stay in fake_vk; unit tests read logs through fake/gpu.zig.
-
-  Accepts: kernel rules tested with a two-bit toy vocabulary and no Vulkan import; every existing hazard and violation test unchanged.
-
-  Design: docs/design/d3d12-backend.md.
-
-  </details>
-
-- [s] `01M978VH5` D3D12 B1: bindings, adapters, device, queue
-
-  <details><summary>translate-c of Zig's bundled mingw d3d12.h, dxgi1_6.h,…</summary>
-
-  translate-c of Zig's bundled mingw d3d12.h, dxgi1_6.h, d3d12sdklayers.h; d3d12.dll/dxgi.dll loaded at run time, no Agility SDK; d3d.call; fake_d3d12 skeleton; DXGI adapters with WARP (force_fallback_adapter); FL 11_0 + SM 6.0 + binding tier 2 floor; device, queue, fence, loss and faults.
-
-  Accepts: driver and fault suites on the fake; requestAdapter(.d3d12) and a device on WARP and the Arc; force_fallback_adapter gives WARP; measured capabilities of both recorded in the doc; the struct layout test passes on Windows.
-
-  Design: docs/design/d3d12-backend.md.
-
-  Landed 742e529. Built behind an internal switch (PortImports.d3d12_c, port-unit/coverage/port-unit-windows only) until X4's -Dgpu-backends. Arc 140T: FL 12_2, SM>=6.7, binding tier 3; WARP: FL 12_1, SM>=6.7. Follow-up: GetDeviceRemovedReason in loss messages needs a hal hook; debug-layer bytecode check question moved to B6.
-
-  The internal switch PortImports.d3d12_c is gone: X4 replaced it with -Dgpu-backends.
-
-  </details>
-
-- [s] `01M978VH6` D3D12 B2: HWND swapchain and clear screen
-
-  <details><summary>Flip-model swapchain on an HWND, frame-latency waitable, 100 ms acquire…</summary>
-
-  Flip-model swapchain on an HWND, frame-latency waitable, 100 ms acquire bound, ResizeBuffers after queue idle, RTV heap, d3d12/sync.zig (legacy ResourceBarrier table), a pass that only clears.
-
-  Accepts: the surface suite on the fake, including resize with an outstanding back-buffer reference; demo-win32 clears and resizes on the Arc and WARP with the debug layer silent.
-
-  Design: docs/design/d3d12-backend.md.
-
-  </details>
-
-- [s] `01M978VH7` D3D12 B3: buffers
-
-  <details><summary>Heaps through alloc.zig, mapping, writeBuffer, buffer copies, zero-init.</summary>
-
-  Heaps through alloc.zig, mapping, writeBuffer, buffer copies, zero-init.
-
-  Accepts: buffer and copy suites on the fake, WARP and the Arc.
-
-  Design: docs/design/d3d12-backend.md.
-
-  Landed bba9e18. The copy suite is all texture copies, so its acceptance moves to B4. Buffers track D3D12's per-list state (COMMON reset after each ExecuteCommandLists); hal.Barriers.addBuffer/BufferScope.add take the use. Follow-ups: D3D12 frame latency measured ~250 ms waits at 30 Hz (re-measure on an active display before settling latency 1); limitsFor still reports default buffer-size limits.
-
-  </details>
-
-- [s] `01M978VH8` D3D12 B4: textures and copies
-
-  <details><summary>Textures, views, writeTexture, the four copies with 512/256 footprint…</summary>
-
-  Textures, views, writeTexture, the four copies with 512/256 footprint re-basing, depth and stencil planes, clearTexture.
-
-  Accepts: texture, copy and texture-fault suites; the fake rejects a misaligned footprint; the copy acid tiles pass on WARP and the Arc.
-
-  Design: docs/design/d3d12-backend.md.
-
-  From B3: copy_tests.zig (writeTexture, buffer&lt;->texture copies) acceptance lands here.
-
-  </details>
-
-- [s] `01M978VH9` D3D12 B5: binding model
-
-  <details><summary>One root signature 1.1 per pipeline layout (per group a view table and…</summary>
-
-  One root signature 1.1 per pipeline layout (per group a view table and a sampler table; 16 root constants for immediates; 2 draw constants), no root descriptors; one shader-visible view heap and one sampler heap per device; bind group = fixed range; dynamic offsets via a per-submission ring; deduplicated samplers with tables cached by tuple; @group = space, @binding = register, space 8 is wgz's.
-
-  Accepts: layout and bind-group suites; the fake's descriptor violations (heap not bound, freed range); out-of-bounds reads through a CBV and a storage view return zero on WARP and the Arc, otherwise the emitter clamps.
-
-  Design: docs/design/d3d12-backend.md.
-
-  Landed 7649e25. Out-of-bounds reads through CBV, raw SRV and UAV return 0 on the Arc and WARP, so clamp_buffer_indices stays off for D3D12. Not built (the core rejects them today): dynamic-offset ring, the 16 immediate root constants, binding arrays; each lands with the core change that accepts it (N5 immediates, N8 binding arrays, dynamic offsets). bindGroup tested directly until B6/B7 make pipelines.
-
-  </details>
-
-- [s] `01M978VHA` D3D12 B6: compute
-
-  <details><summary>Compute pipelines and dispatch.</summary>
-
-  Compute pipelines and dispatch.
-
-  Accepts: the compute suite; the exec cases on WARP and the Arc.
-
-  Design: docs/design/d3d12-backend.md.
-
-  Landed 92ff283. Debug-layer question answered by measurement: the runtime checks only the container digest (a flipped bit is E_INVALIDARG); BYPASS makes the debug layer run its own 1.9 validator and only report; a correctly hashed container with broken bitcode kills the process (WARP exit 9, Arc igc access violation). So dxil-val (DXC's validator in zig build test) is the only bytecode check; never use BYPASS. Exec: all 334 run lines agree on the Arc and WARP. Follow-ups: B7 the D3D12 buffer scope caps at 64 uses with no overflow path; exec-d3d12 dev step goes away at B8; front end lacks workgroupBarrier().
-
-  </details>
-
-- [s] `01M978VHB` D3D12 B7: render
-
-  <details><summary>Render pipelines, passes, draws, MSAA resolve, depth-stencil,…</summary>
-
-  Render pipelines, passes, draws, MSAA resolve, depth-stencil, timestamps, query resolve.
-
-  Accepts: pass, render, depth, sampling and query suites; the fake's pass log equals Vulkan's for every pass test.
-
-  Design: docs/design/d3d12-backend.md.
-
-  Landed 412fb41. Measured: SV_VertexID excludes BaseVertexLocation/StartVertexLocation and SV_InstanceID excludes StartInstanceLocation (word 0 = base/first vertex, word 1 = first instance). SV_Position.w in a pixel shader is clip-space w, not WGSL's 1/w: fixed in the emitter. All 25 acid tiles match on the Arc and WARP; d3d12_alone_builds = true. Follow-up: a read range is a single box, wrong when two bound reads straddle a written subresource (list of ranges).
-
-  </details>
-
-- [s] `01M978VHC` D3D12 B8: whole suite, acid, differential, per-machine default
-
-  <details><summary>Accepts: empty skip lists on both D3D12 legs (Arc, WARP); an acid table…</summary>
-
-  Accepts: empty skip lists on both D3D12 legs (Arc, WARP); an acid table per tile for WARP and the Arc; a differential leg (acid and exec through both backends on the Arc); backend_type .default chooses per machine on Windows (Vulkan 1.3 device, else D3D12 hardware, else WARP); the Windows default set becomes vulkan,d3d12; the two-backend demo size recorded in zig-webgpu-port.md.
-
-  Design: docs/design/d3d12-backend.md.
-
-  Owner ruling 2026-12-06: the default Windows set becomes vulkan,d3d12 here; -Dgpu-backends=vulkan or =d3d12 still builds a single-backend binary, and backend_type pins one at run time. Record the size of all three builds.
-
-  From X4: set build.zig d3d12_alone_builds = true once D3D12 makes every object (the hal test forces it); the d3d12 consumer leg then runs its full test, including the binary contains-no-Vulkan check.
-
-  </details>
-
-- [s] `01M978VHD` D3D12 B9: composition surface (XAML SwapChainPanel)
-
-  <details><summary>Surface.forComposition, compositionSwapChain, setCompositionScale; the…</summary>
-
-  Surface.forComposition, compositionSwapChain, setCompositionScale; the host calls SetSwapChain on its UI thread.
-
-  Accepts: fake tests; a present to an unattached composition swapchain on the Arc; a Vulkan adapter is refused for it.
-
-  Design: docs/design/d3d12-backend.md.
-
-  </details>
-
-- [s] `01M978VHDV` D3D12 B10: native features that landed before B7
-
-  <details><summary>The doc's lowering table for every N slice that landed before B7.</summary>
-
-  The doc's lowering table for every N slice that landed before B7.
-
-  Accepts: each feature's equivalence tile on the D3D12 legs; the presence table gains WARP and the Arc on D3D12.
-
-  Design: docs/design/d3d12-backend.md.
-
-  </details>
-
 - [s] `01M97NP9R` WGSL front end: accept the 16-bit normalised storage formats (r16unorm etc.) under requires texture_formats_tier1
 
   <details><summary>From N4: the port reports texture_formats_tier1 and accepts those…</summary>
@@ -648,14 +309,6 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
   <details><summary>Coverage at c4671ae: 99.77% (29187/29254) against the 100% baseline.…</summary>
 
   Coverage at c4671ae: 99.77% (29187/29254) against the 100% baseline. Uncovered: port/vulkan/format.zig 45 (texture-format tier checks reached only on a device with tier1/tier2, e.g. the Arc; lavapipe has neither), acid.zig 14 (the native r8_storage tile's tier path), timing_check.zig 4, port/encoder.zig 2, gpu.zig 1. kcov sees only Linux. Reach them in port-unit with a fake device that reports the tiers and timestamp_query_inside_passes (never exclude). Part of the native-tier arc's gate.
-
-  </details>
-
-- [s] `01M98M5FP` Port Vulkan 1.1 path G5b: uniform buffer layout without uniformBufferStandardLayout
-
-  <details><summary>From G1/G3: Vulkan 1.1 has no uniformBufferStandardLayout, and WGSL's…</summary>
-
-  From G1/G3: Vulkan 1.1 has no uniformBufferStandardLayout, and WGSL's mat2x2 (and matCx2) in a uniform buffer has an 8-byte column stride where Vulkan 1.1's default uniform layout needs 16. The SPIR-V emitter must lay such uniforms out the way Vulkan 1.1 accepts on the fallback path (tracked as Fallback.uniform_layout in vulkan/adapter.zig). Accept: spirv-val with the 1.1 layout rules (no --uniform-buffer-standard-layout) over every case with such uniforms; an exec test of a mat2x2 uniform on the forced 1.1 path; fallback_built marks it. Design: docs/design/android.md.
 
   </details>
 
@@ -675,47 +328,11 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [s] `01M98T2FN` Coverage: close the DXIL arc's uncovered lines
-
-  <details><summary>DXIL arc gate at ba9c562: every test leg passed; coverage 99.77%…</summary>
-
-  DXIL arc gate at ba9c562: every test leg passed; coverage 99.77% (36448/36533) vs 100% baseline. DXIL's share (27 lines): port/wgsl/dxc_validator.cpp 9, dxil/text.zig 5, dxil/decode.zig 3, dxil/signature.zig 3, dxil/dis.zig 2, dxil/check.zig 2, dxil/golden.zig 1, dxil/llvm.zig 1, dxil/emit.zig 1. Cover each or delete what is unreachable (never exclude). The D3D12 lines (fake_d3d12 49, device 3, commands 2, surface 1) and hal.zig/vulkan/device.zig 1 each belong to the D3D12 and Vulkan 1.1 arcs' gates. object.zig:39 is the known kcov closing-brace artifact. When done, raise the baseline only with --update if the D3D12/1.1 arcs are not yet in, or leave it for their gates.
-
-  Lane result (merged e4b7efb): all 27 DXIL lines covered or removed, none excluded. Coverage 99.86% (38221/38273). What's left is in D3D12 and Vulkan 1.1 code (fake_d3d12 40, d3d12/device 4, fake_vk 4, d3d12/surface 1, hal 1, vulkan/device 1, the object.zig artifact). It is closed at the D3D12 and Android arc gates.
-
-  </details>
-
-- [s] `01M99D2W1` D3D12: measure frame pacing in an unlocked Windows session
-
-  <details><summary>B8 found that the ~250 ms frame waits came from a locked Windows…</summary>
-
-  B8 found that the ~250 ms frame waits came from a locked Windows session (30 Hz composition), not from D3D12. Measure frame pacing on the port's D3D12 and Vulkan in an unlocked, logged-in session (`zig build demo-win32 -- 3 --d3d12`, then `--vulkan`) and decide whether frame latency 1 holds. Record the result in docs/design/d3d12-backend.md.
-
-  Measured 2026-12-08, unlocked: the display runs at 30 Hz. demo-win32 -- 3 drew 90 frames on Vulkan and 81 on D3D12 (with four resizes), so both present at the display rate and frame latency 1 holds. Recorded in d3d12-backend.md.
-
-  </details>
-
-- [s] `01M99D2W1W` Port split: empty check-style's not_yet_split list
-
-  <details><summary>After B8, 15 files remain on check-style's not_yet_split list. They…</summary>
-
-  After B8, 15 files remain on check-style's not_yet_split list. They drive fake_vk.zig in Vulkan terms: image layouts, stage masks, the 1.1 queue paths. Give them a test setup that works for either backend, or move them under src/port/vulkan/, then empty the list.
-
-  </details>
-
 - [s] `01M99E64C` Core validation: count clip_distances and fragment built-ins against maxInterStageShaderVariables
 
   <details><summary>01M98N9BP checks only locations against maxInterStageShaderVariables.…</summary>
 
   01M98N9BP checks only locations against maxInterStageShaderVariables. The spec also counts the fragment inter-stage built-ins (front_facing, sample_index, sample_mask, primitive_index…). The shader reflection (WgzIo) lists only locations, so carry the built-ins in the ABI and count them, with tests on the fake and against the spec. Counting clip_distances belongs to N11 (01M976E01H), which needs this task, because no pipeline can use clip_distances before N11.
-
-  </details>
-
-- [s] `01M99KDWP` D3D12: report float32_filterable, float32_blendable and bgra8_unorm_storage
-
-  <details><summary>B10 left out float32_filterable, float32_blendable and…</summary>
-
-  B10 left out float32_filterable, float32_blendable and bgra8_unorm_storage on D3D12. They are older web-tier features that d3d12-backend.md's device section lists. Report each from the format support table (D3D12_FORMAT_SUPPORT1/2) and run their existing tests on the d3d12 and warp legs.
 
   </details>
 
@@ -870,6 +487,8 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
   <details><summary>The arc gate at 2313460 measured 99.99%: 2 uncovered lines in…</summary>
 
   The arc gate at 2313460 measured 99.99%: 2 uncovered lines in port/d3d12/fake_d3d12.zig and 2 in port/vulkan/fake_vk.zig. --check passes within its 0.1 tolerance, but the target is 100%. Find the lines (tools/coverage.sh prints the per-file list; the line numbers are in the kcov output under COV_OUT), then cover them, or delete or make reachable the ones that can't be reached. Never exclude a line. Then raise coverage-baseline.json with --update, since the baseline still counts 27575 lines from before D3D12 was measured.
+
+  The gate rerun at 2793bbf also left 2 uncovered lines in src/acid.zig, so the full list is fake_d3d12 2, fake_vk 2 and acid 2. --check passes at 99.99%.
 
   </details>
 
@@ -1041,46 +660,7 @@ Android as a wgz target (owner, 2026-12-06): Android 12+ on Vulkan 1.1+, NativeA
 </details>
 
 
-- [s] [`01M976DDW`](#01M976DDW1VWNEWQZKD52S6KXQ) Android T1: test-android runs the headless suite on an emulator or device over adb
-- [s] [`01M976KP2`](#01M976KP21NXYXBZ90A59DNH9T) Android W1: packaging (-Dandroid-sdk, wgz_build.androidApk, no Gradle)
-- [s] [`01M976KP3`](#01M976KP3DZN6DYDKXR5NEDJ02) Android W2: activity, window and lifecycle (NativeActivity, exportActivity, lifecycle.zig)
-- [s] `01M976KP5` Android W3: pointer input
-
-  <details><summary>Accepts: translation tests over recorded AMotionEvent bytes (ids, tool…</summary>
-
-  Accepts: translation tests over recorded AMotionEvent bytes (ids, tool kinds, history, scroll axes); adb shell input tap, swipe and a two-finger gesture arrive as the expected downs, moves and ups.
-
-  Design: docs/design/android.md.
-
-  Landed 4fc6cec. Two-finger injection uses the emulator console (adb emu event send); input and sendevent can't (SELinux). Finger pressure is 1 in contact (contract); only pen pressure passes through. Not yet seen: real stylus/mouse hover (synthetic tests only); hover-exit for a never-entered pointer is untested.
-
-  </details>
-
-- [s] `01M976KP7` Android W4: keys and focus
-
-  <details><summary>The evdev table shared with X11; char via KeyCharacterMap over JNI;…</summary>
-
-  The evdev table shared with X11; char via KeyCharacterMap over JNI; Back as a key.
-
-  Accepts: table tests; input keyevent sequences and a hardware-keyboard text sequence on the emulator.
-
-  Design: docs/design/android.md.
-
-  </details>
-
-- [s] `01M976KP9` Android W5: text and IME (Java View + InputConnection, only with text input)
-
-  <details><summary>One small Java class compiled with javac and d8, only for apps that…</summary>
-
-  One small Java class compiled with javac and d8, only for apps that turn text input on. setTextInput(enabled, rect); text and preedit under the Win32/X11 rules and docs/design/input.md (cancelComposition, focus loss commits).
-
-  Accepts: input text arrives as text; composing text through a test IME on the emulator produces preedits, and an empty preedit precedes the commit; an APK built without text_input contains no dex.
-
-  Design: docs/design/android.md.
-
-  </details>
-
-- [s] [`01M976KPB`](#01M976KPBRYGAQQZ8TT2JH2B0N) Android W6: embedded shape (android.ChildSurface over a host ANativeWindow*)
+*(no open members under this arc)*
 
 ## Arc-less
 
