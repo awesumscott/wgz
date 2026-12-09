@@ -103,7 +103,11 @@ test "the fake counts a module that declares Float16 or a 16-bit access capabili
     gpu.log.violations = 0;
     try rig.deinit();
     try rig.initWith(.{}, std.heap.page_allocator, true, &shader_f16);
-    for (caps) |cap| port.wgpuShaderModuleRelease(moduleDeclaring(&rig, cap));
+    for (caps[0..3]) |cap| port.wgpuShaderModuleRelease(moduleDeclaring(&rig, cap));
     try t.expectEqual(@as(u32, 0), gpu.log.violations);
+    // `shader_f16` does not enable `storageInputOutput16`, which no module of the emitter needs.
+    port.wgpuShaderModuleRelease(moduleDeclaring(&rig, caps[3]));
+    try t.expectEqual(@as(u32, 1), gpu.log.violations);
+    gpu.log.violations = 0;
     try rig.deinit();
 }
