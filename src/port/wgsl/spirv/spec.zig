@@ -116,6 +116,7 @@ pub const Op = enum(u16) {
     Not = 200,
     Fwidth = 209,
     ControlBarrier = 224,
+    Phi = 245,
     LoopMerge = 246,
     SelectionMerge = 247,
     Label = 248,

@@ -123,6 +123,8 @@ const FnCtx = struct {
     spills: []Id,
     params: []Id,
     body: Words = .empty,
+    /// The label of the block being written (a phi names the blocks its values come from).
+    block: Id = 0,
     /// The enclosing loops, innermost last: where `break` and `continue` branch.
     loops: std.ArrayList(LoopTargets) = .empty,
 };
@@ -761,6 +763,7 @@ const Emitter = struct {
             if (e.opts.debug_names) try e.b.name(id.*, p.name);
         }
         const label = e.b.newId();
+        c.block = label;
         try e.b.put(&e.b.functions, .Label, &.{label});
         for (f.locals, c.locals) |l, *id| {
             id.* = e.b.newId();
@@ -795,6 +798,7 @@ const Emitter = struct {
 
     /// Starts the block labelled `id`.
     fn startBlock(e: *Emitter, c: *FnCtx, id: Id) Allocator.Error!void {
+        c.block = id;
         try e.b.put(&c.body, .Label, &.{id});
     }
 
@@ -1068,6 +1072,11 @@ const Emitter = struct {
         const relaxed = try e.constU32(0);
         const p = c.vals[ptr].id;
         const signed = e.kind(e.pool.get(e.pool.get(c.f.insts[ptr].type.?).ptr.store).atomic) == .s;
+        // A write to a buffer waits on the discard flag like a store does; what it would have returned is then zero.
+        const guard = if (space == .storage and op != .load) try e.writeGuard(c, null) else null;
+        const skipped = c.block;
+        const merge = if (guard) |g| try e.openGuard(c, g) else null;
+        const ran = c.block;
         switch (op) {
             .load => try e.value(c, i, .AtomicLoad, &.{ p, scope, relaxed }),
             .store => try e.b.put(&c.body, .AtomicStore, &.{ p, scope, relaxed, c.vals[args[0]].id }),
@@ -1085,6 +1094,13 @@ const Emitter = struct {
                 };
                 try e.value(c, i, o, &.{ p, scope, relaxed, c.vals[args[0]].id });
             },
+        }
+        if (merge) |m| {
+            try e.closeGuard(c, m);
+            if (op == .store) return;
+            const ty = try e.tyId(c.f.insts[i].type.?, .plain);
+            const zero = try e.constInst(.ConstantNull, ty, &.{});
+            c.vals[i] = .{ .id = try e.bodyInst(c, .Phi, ty, &.{ c.vals[i].id, ran, zero, skipped }) };
         }
     }
 

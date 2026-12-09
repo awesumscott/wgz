@@ -305,6 +305,27 @@ pub const tri =
     \\@fragment fn fs() -> @location(0) vec4f { return vec4f(1.0, 0.0, 0.0, 1.0); }
 ;
 
+/// A full-screen triangle whose fragments with an odd `x` discard before they apply atomics to a storage buffer: `r[0]` counts
+/// the fragments that run on, `r[1]` collects the parities of `x` they see (bit 0 for even, bit 1 for odd), `r[2]` is exchanged
+/// to 9 and `r[3]` takes the greatest count `atomicAdd` returned plus one. A discarded fragment's atomics must not run, on the
+/// Vulkan 1.1 path too.
+pub const discard_atomics =
+    \\@group(0) @binding(0) var<storage, read_write> r: array<atomic<u32>, 4>;
+    \\@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    \\  var p = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+    \\  return vec4f(p[i], 0.0, 1.0);
+    \\}
+    \\@fragment fn fs(@builtin(position) p: vec4f) -> @location(0) vec4f {
+    \\  let x = u32(p.x);
+    \\  if ((x & 1u) == 1u) { discard; }
+    \\  let before = atomicAdd(&r[0], 1u);
+    \\  atomicOr(&r[1], 1u << (x & 1u));
+    \\  atomicExchange(&r[2], 9u);
+    \\  atomicMax(&r[3], before + 1u);
+    \\  return vec4f(1.0, 0.0, 0.0, 1.0);
+    \\}
+;
+
 /// A vertex-buffer position and a uniform colour.
 pub const uniform_color =
     \\struct U { color: vec4f }

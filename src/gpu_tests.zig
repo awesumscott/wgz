@@ -1595,6 +1595,52 @@ test "atomics: a workgroup atomic starts at zero, takes 64 adds and is read by a
     try std.testing.expectEqual(@as(u32, 256), try runAtomics(&h, u32, wgz_shaders.atomics_workgroup, 0));
 }
 
+test "atomics: fragments that discard apply none (`WGZ_VK_FORCE_1_1=1 zig build test` runs this on the Vulkan 1.1 path)" {
+    var h: Headless = undefined;
+    try startHeadless(&h, .{});
+    defer h.deinit();
+    const size = 8;
+    const tex = try h.device.createTexture(.{ .size = .{ .width = size, .height = size }, .format = .rgba8_unorm, .usage = .{ .render_attachment = true } });
+    defer tex.deinit();
+    const view = try tex.createView(.{});
+    defer view.deinit();
+    const module = try h.device.createShaderModule(.{ .code = wgz_shaders.discard_atomics });
+    defer module.deinit();
+    const targets = [_]gpu.ColorTargetState{.{ .format = .rgba8_unorm }};
+    const pipe = try h.device.createRenderPipeline(.{
+        .vertex = .{ .module = module, .entry_point = "vs" },
+        .fragment = .{ .module = module, .entry_point = "fs", .targets = &targets },
+    });
+    defer pipe.deinit();
+    const buf = try h.device.createBuffer(.{ .size = 16, .usage = .{ .storage = true, .copy_dst = true, .copy_src = true } });
+    defer buf.deinit();
+    h.queue.writeBuffer(buf, 0, std.mem.sliceAsBytes(&[4]u32{ 0, 0, 0, 0 }));
+    const bgl = pipe.bindGroupLayout(0);
+    defer bgl.deinit();
+    const group = try h.device.createBindGroup(.{ .layout = bgl, .entries = &.{.bufferEntry(0, buf, 0, gpu.whole_size)} });
+    defer group.deinit();
+    const enc = try h.device.createCommandEncoder(null);
+    defer enc.deinit();
+    const attachments = [_]gpu.RenderPassColorAttachment{.clear(view, .{ .a = 1 })};
+    const pass = try enc.beginRenderPass(.{ .color_attachments = &attachments });
+    pass.setPipeline(pipe);
+    pass.setBindGroup(0, group);
+    pass.draw(3, 1, 0, 0);
+    pass.end();
+    pass.deinit();
+    try h.submitAndWait(enc);
+    const bytes = try h.readBuffer(alloc, buf, 16);
+    defer alloc.free(bytes);
+    const got = std.mem.bytesAsSlice(u32, bytes);
+    // Half of the 64 fragments (the even columns) run on; the odd columns' atomics would have added to the count, set bit 1,
+    // and raised the largest `atomicAdd` result.
+    try std.testing.expectEqual(@as(u32, size * size / 2), got[0]);
+    try std.testing.expectEqual(@as(u32, 1), got[1]);
+    try std.testing.expectEqual(@as(u32, 9), got[2]);
+    try std.testing.expectEqual(@as(u32, size * size / 2), got[3]);
+    try std.testing.expectEqual(@as(usize, 0), h.error_count);
+}
+
 test "atomics: workgroupUniformLoad of a workgroup atomic gives every invocation the sum" {
     var h: Headless = undefined;
     try startHeadless(&h, .{});

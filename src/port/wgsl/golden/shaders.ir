@@ -1799,6 +1799,78 @@ entry vertex "vs" fn#0
   out result builtin(position) : vec4<f32>
 entry fragment "fs" fn#1
   out result location(0) perspective,center : vec4<f32>
+=== shader discard_atomics ===
+global @0 "r" storage read_write group(0) binding(0) : array<atomic<u32>, 4>
+fn#0 "vs"(i: u32) -> vec4<f32> {
+  local $0 "p" : array<vec2<f32>, 3>
+  %0 = param 0 : u32
+  %1 = const ((-1.0f, -1.0f), (3.0f, -1.0f), (-1.0f, 3.0f)) : array<vec2<f32>, 3>
+  %2 = local_ptr $0 "p" : ptr<function, array<vec2<f32>, 3>, read_write>
+  store %2 %1
+  %4 = local_ptr $0 "p" : ptr<function, array<vec2<f32>, 3>, read_write>
+  %5 = const 2u : u32
+  %6 = min %0 %5 : u32
+  %7 = access %4 %6 : ptr<function, vec2<f32>, read_write>
+  %8 = load %7 : vec2<f32>
+  %9 = const 0.0f : f32
+  %10 = const 1.0f : f32
+  %11 = compose %8 %9 %10 : vec4<f32>
+  return %11
+}
+fn#1 "fs"(p: vec4<f32>) -> vec4<f32> {
+  %0 = param 0 : vec4<f32>
+  %1 = access_const %0 [0] : f32
+  %2 = eq %1 %1 : bool
+  %3 = const 0.0f : f32
+  %4 = select %2 ? %1 : %3 : f32
+  %5 = const 0.0f : f32
+  %6 = const 4294967000.0f : f32
+  %7 = clamp %4 %5 %6 : f32
+  %8 = convert %7 : u32
+  %9 = const 4294967300.0f : f32
+  %10 = ge %4 %9 : bool
+  %11 = const 4294967295u : u32
+  %12 = select %10 ? %11 : %8 : u32
+  %13 = const 1u : u32
+  %14 = bit_and %12 %13 : u32
+  %15 = const 1u : u32
+  %16 = eq %14 %15 : bool
+  if %16 {
+    discard
+  } else {
+  }
+  %19 = global_ptr @0 "r" : ptr<storage, array<atomic<u32>, 4>, read_write>
+  %20 = access_const %19 [0] : ptr<storage, atomic<u32>, read_write>
+  %21 = const 1u : u32
+  %22 = atomic_add %20 %21 : u32
+  %23 = global_ptr @0 "r" : ptr<storage, array<atomic<u32>, 4>, read_write>
+  %24 = access_const %23 [1] : ptr<storage, atomic<u32>, read_write>
+  %25 = const 1u : u32
+  %26 = const 1u : u32
+  %27 = bit_and %12 %26 : u32
+  %28 = const 31u : u32
+  %29 = bit_and %27 %28 : u32
+  %30 = shl %25 %29 : u32
+  %31 = atomic_bit_or %24 %30 : u32
+  %32 = global_ptr @0 "r" : ptr<storage, array<atomic<u32>, 4>, read_write>
+  %33 = access_const %32 [2] : ptr<storage, atomic<u32>, read_write>
+  %34 = const 9u : u32
+  %35 = atomic_exchange %33 %34 : u32
+  %36 = global_ptr @0 "r" : ptr<storage, array<atomic<u32>, 4>, read_write>
+  %37 = access_const %36 [3] : ptr<storage, atomic<u32>, read_write>
+  %38 = const 1u : u32
+  %39 = add %22 %38 : u32
+  %40 = atomic_max %37 %39 : u32
+  %41 = const (1.0f, 0.0f, 0.0f, 1.0f) : vec4<f32>
+  return %41
+}
+entry vertex "vs" fn#0
+  in param 0 builtin(vertex_index) : u32
+  out result builtin(position) : vec4<f32>
+entry fragment "fs" fn#1
+  in param 0 builtin(position) : vec4<f32>
+  out result location(0) perspective,center : vec4<f32>
+  resources @0
 === shader uniform_color ===
 struct U size 16 align 16 { color: vec4<f32> @0, }
 global @0 "u" uniform read group(0) binding(0) : U

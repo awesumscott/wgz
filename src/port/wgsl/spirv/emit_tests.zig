@@ -1246,6 +1246,45 @@ test "for Vulkan 1.1, discard sets a private flag, memory writes wait on it, and
     try std.testing.expectEqual(@as(usize, 1), countWith(wrapper, .Load, 2, flag));
 }
 
+test "for Vulkan 1.1, buffer atomics that change memory wait on the discard flag, and one that does not run yields zero" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const text =
+        \\@group(0) @binding(0) var<storage, read_write> b: array<atomic<u32>, 4>;
+        \\@fragment fn fs(@location(0) v: f32) -> @location(0) vec4f {
+        \\    if (v < 0.0) { discard; }
+        \\    let old = atomicAdd(&b[0], 1u);
+        \\    atomicStore(&b[1], old);
+        \\    let swap = atomicCompareExchangeWeak(&b[2], 0u, 1u);
+        \\    return vec4f(f32(atomicLoad(&b[3]) + swap.old_value));
+        \\}
+    ;
+    const e = try emitWith(arena.allocator(), text, v11);
+    const fs = bodyOf(e, "fs");
+    const flag = reader.idNamed(e.insts, "wgz_discarded").?;
+    // The add, the store and the compare-exchange each run in a selection on the flag's negation (the `if` is a fourth); the load
+    // does not.
+    try std.testing.expectEqual(@as(usize, 4), reader.count(fs, .SelectionMerge));
+    try std.testing.expectEqual(@as(usize, 3), countWith(fs, .Load, 2, flag));
+    for ([_]spec.Op{ .AtomicIAdd, .AtomicStore, .AtomicCompareExchange }) |o| {
+        try std.testing.expectEqual(spec.Op.Label, fs[firstAt(fs, o) - 1].op);
+    }
+    try std.testing.expect(fs[firstAt(fs, .AtomicLoad) - 1].op != .Label);
+    // Each atomic that returns a value joins it with a null of its type from the block that skipped it.
+    try std.testing.expectEqual(@as(usize, 2), reader.count(fs, .Phi));
+    for (fs) |in| {
+        if (in.op != .Phi) continue;
+        try std.testing.expectEqual(@as(usize, 6), in.operands.len);
+        const skipped = reader.findWith(e.insts, .ConstantNull, 1, in.operands[4]).?;
+        try std.testing.expectEqual(in.operands[0], skipped.operands[0]);
+        const ran = reader.findWith(fs, .AtomicIAdd, 1, in.operands[2]) orelse reader.findWith(fs, .AtomicCompareExchange, 1, in.operands[2]);
+        try std.testing.expect(ran != null);
+    }
+    // Without the flag (Vulkan 1.3) the atomics stand alone.
+    const plain = try emitWith(arena.allocator(), text, .{});
+    try std.testing.expectEqual(@as(usize, 0), reader.count(bodyOf(plain, "fs"), .Phi));
+}
+
 test "for Vulkan 1.1, a module without discard, workgroup memory or texel access is the 1.3 module" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();

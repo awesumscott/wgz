@@ -127,6 +127,7 @@ const shapes = [_]Shape{
     .{ .Fwidth, "tri" },
     .{ .All, "tri" },
     .{ .ControlBarrier, "iii" },
+    .{ .Phi, "tri*" },
     .{ .LoopMerge, "iil" },
     .{ .SelectionMerge, "il" },
     .{ .Label, "r" },
