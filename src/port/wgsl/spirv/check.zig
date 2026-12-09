@@ -213,7 +213,7 @@ const Module = struct {
         const result = i.operands[0];
         const ops = i.operands[2..];
         switch (i.op) {
-            .ConvertFToU, .ConvertFToS, .ConvertSToF, .ConvertUToF, .FConvert, .Bitcast => {
+            .ConvertFToU, .ConvertFToS, .ConvertSToF, .ConvertUToF, .FConvert, .UConvert, .SConvert, .Bitcast => {
                 const r = m.vecOf(result).n;
                 const o = m.vecOf(m.typeOf(ops[0])).n;
                 if (r != o) return try say(gpa, i, "the result type %{d} has {d} components, the operand {d}", .{ result, r, o });
@@ -340,7 +340,7 @@ pub fn types(gpa: Allocator, insts: []const Inst) Allocator.Error!?[]const u8 {
             .ExtInst => if (i.operands[3] != @backingInt(spec.Glsl.Length)) {
                 if (try m.same(gpa, i, i.operands[4..], i.operands[0])) |why| return why;
             },
-            .ConvertFToU, .ConvertFToS, .ConvertSToF, .ConvertUToF, .FConvert, .Bitcast, .VectorShuffle, .Dot, .MatrixTimesScalar, .MatrixTimesVector, .VectorTimesMatrix, .MatrixTimesMatrix, .IEqual, .INotEqual, .UGreaterThan, .SGreaterThan, .UGreaterThanEqual, .SGreaterThanEqual, .ULessThan, .SLessThan, .ULessThanEqual, .SLessThanEqual, .FOrdEqual, .FUnordNotEqual, .FOrdLessThan, .FOrdGreaterThan, .FOrdLessThanEqual, .FOrdGreaterThanEqual, .LogicalEqual, .LogicalNotEqual => {
+            .ConvertFToU, .ConvertFToS, .ConvertSToF, .ConvertUToF, .FConvert, .UConvert, .SConvert, .Bitcast, .VectorShuffle, .Dot, .MatrixTimesScalar, .MatrixTimesVector, .VectorTimesMatrix, .MatrixTimesMatrix, .IEqual, .INotEqual, .UGreaterThan, .SGreaterThan, .UGreaterThanEqual, .SGreaterThanEqual, .ULessThan, .SLessThan, .ULessThanEqual, .SLessThanEqual, .FOrdEqual, .FUnordNotEqual, .FOrdLessThan, .FOrdGreaterThan, .FOrdLessThanEqual, .FOrdGreaterThanEqual, .LogicalEqual, .LogicalNotEqual => {
                 if (try m.shapes(gpa, i)) |why| return why;
             },
             else => {},

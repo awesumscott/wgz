@@ -614,7 +614,6 @@ test "requestDevice grants a wgz feature the adapter reports, and the device ans
     _ = inst.requestAdapter(null, ar.info(spontaneous));
     const a = ar.adapterPtr();
     defer object.release(a);
-    a.features.insert(.shader_int64); // its slice has not landed, so this adapter is given it
     const value = @backingInt(adapter_mod.Feature.shader_int64);
     try t.expect(a.hasFeature(value));
     var dr: DeviceResult = .{};
@@ -634,6 +633,7 @@ test "requestDevice rejects a feature the adapter lacks, with a message" {
     // A device whose push constants hold less than 64 bytes has no immediates.
     var dev = fakeDevice("gpu", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
     dev.desc.limits.maxPushConstantsSize = 60;
+    dev.desc.features.shader_int64 = false;
     fake.reset(.{ .devices = &.{dev} });
     const inst = try newInstance();
     defer inst.releasePublic();

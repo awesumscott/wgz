@@ -73,6 +73,8 @@ const shapes = [_]Shape{
     .{ .ConvertSToF, "tri" },
     .{ .ConvertUToF, "tri" },
     .{ .FConvert, "tri" },
+    .{ .UConvert, "tri" },
+    .{ .SConvert, "tri" },
     .{ .Bitcast, "tri" },
     .{ .SNegate, "tri" },
     .{ .FNegate, "tri" },
