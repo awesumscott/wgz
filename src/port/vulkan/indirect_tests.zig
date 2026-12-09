@@ -673,3 +673,23 @@ test "an adapter whose device takes the Vulkan 1.1 path does not report multi_dr
         try rig.deinit();
     }
 }
+test "a pass whose multi-draw jobs need more words than a u32 holds is refused as out of memory, not an overflow" {
+    var rig: Rig = undefined;
+    try rigOn13(&rig, &multi_count);
+    const s: Scene = .init(&rig);
+    const most = adapter_mod.max_multi_draw_count;
+    const args = argsBuffer(&rig, indirect_usage, &.{ 3, 1, 0, 0, 0 });
+    const big = rig.buffer(indirect_usage, @as(u64, most) * 20);
+    // Each indexed multi-draw of the most takes 10 words a record, read and written: 410 of them pass 2^32 words.
+    const enc = rig.encoder();
+    const pass = s.begin(enc, true);
+    for (0..410) |_| ext.renderPassMultiDrawIndexedIndirect(pass, big, 0, most);
+    endPass(pass);
+    try t.expect(!tt.submit(&rig, enc));
+    try expectContains(rig.lastError(), "out of memory");
+    try t.expectEqual(@as(u32, 0), gpu.log.violations);
+    port.wgpuBufferRelease(big);
+    port.wgpuBufferRelease(args);
+    s.deinit();
+    try rig.deinit();
+}
