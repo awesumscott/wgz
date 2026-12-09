@@ -71,6 +71,9 @@ pub const Features = struct {
     /// or below Vulkan 1.2 those of `VK_KHR_shader_atomic_int64` (false without the extension).
     shader_buffer_int64_atomics: bool = false,
     shader_shared_int64_atomics: bool = false,
+    /// `shaderSubgroupExtendedTypes`, for `subgroups` beside `shader_f16`: a subgroup operation on an `f16` (Vulkan 1.2's, or below
+    /// 1.2 that of `VK_KHR_shader_subgroup_extended_types`; false without the extension).
+    shader_subgroup_extended_types: bool = false,
 };
 
 /// What `VkPhysicalDeviceSubgroupProperties` (core in Vulkan 1.1) says of a device's subgroups, for `subgroups`.
@@ -135,6 +138,7 @@ pub const Description = struct {
         .shader_int64 = true,
         .shader_buffer_int64_atomics = true,
         .shader_shared_int64_atomics = true,
+        .shader_subgroup_extended_types = true,
     },
     limits: vc.VkPhysicalDeviceLimits = typicalLimits(),
     /// Its subgroup properties.
@@ -174,6 +178,9 @@ pub const shader_float16_int8 = "VK_KHR_shader_float16_int8";
 
 /// The extension that has the 64-bit integer atomics below Vulkan 1.2 (core from 1.2).
 pub const shader_atomic_int64 = "VK_KHR_shader_atomic_int64";
+
+/// The extension that has `shaderSubgroupExtendedTypes` below Vulkan 1.2 (core from 1.2).
+pub const shader_subgroup_extended_types = "VK_KHR_shader_subgroup_extended_types";
 
 /// Reads `physical` through the instance's entry points. Allocates only temporarily, from `gpa`.
 pub fn describe(gpa: Allocator, fns: *const vk.InstanceFns, physical: vc.VkPhysicalDevice) (vk.Error || Allocator.Error)!Description {
@@ -242,6 +249,7 @@ pub fn describe(gpa: Allocator, fns: *const vk.InstanceFns, physical: vc.VkPhysi
         .shader_int64 = feats.features.shaderInt64 != 0,
         .shader_buffer_int64_atomics = v12f.shaderBufferInt64Atomics != 0,
         .shader_shared_int64_atomics = v12f.shaderSharedInt64Atomics != 0,
+        .shader_subgroup_extended_types = v12f.shaderSubgroupExtendedTypes != 0,
     };
 
     var family_count: u32 = 0;
@@ -282,6 +290,13 @@ pub fn describe(gpa: Allocator, fns: *const vk.InstanceFns, physical: vc.VkPhysi
         fns.vkGetPhysicalDeviceFeatures2.?(physical, &with_a64);
         d.features.shader_buffer_int64_atomics = a64.shaderBufferInt64Atomics != 0;
         d.features.shader_shared_int64_atomics = a64.shaderSharedInt64Atomics != 0;
+    }
+    // Likewise `shaderSubgroupExtendedTypes`.
+    if (!v12 and hasExtension(exts[0..ext_count], shader_subgroup_extended_types)) {
+        var ext_types: vc.VkPhysicalDeviceShaderSubgroupExtendedTypesFeatures = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_EXTENDED_TYPES_FEATURES };
+        var with_types: vc.VkPhysicalDeviceFeatures2 = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &ext_types };
+        fns.vkGetPhysicalDeviceFeatures2.?(physical, &with_types);
+        d.features.shader_subgroup_extended_types = ext_types.shaderSubgroupExtendedTypes != 0;
     }
     return d;
 }
@@ -391,7 +406,7 @@ pub fn deviceType(t: vc.VkPhysicalDeviceType) adapter_mod.DeviceType {
 /// Vulkan 1.0 features, so on the 1.1 path too; from N12 `shader_f16` (`shaderFloat16` and the three 16-bit storage features,
 /// which lavapipe's `storageInputOutput16` lacks), on the 1.1 path too; from N13 `subgroups` (every operation of WGSL's subgroup and
 /// quad functions in compute and fragment shaders, from `VkPhysicalDeviceSubgroupProperties`, core in Vulkan 1.1 and with no feature
-/// to enable, so on the 1.1 path too); from N14b `shader_int64` (`shaderInt64`, a Vulkan 1.0 feature, so on the 1.1 path too) and
+/// to enable, so on the 1.1 path too, but with `shaderSubgroupExtendedTypes` where `shader_f16` is); from N14b `shader_int64` (`shaderInt64`, a Vulkan 1.0 feature, so on the 1.1 path too) and
 /// `shader_int64_atomics` (with it `shaderBufferInt64Atomics` and `shaderSharedInt64Atomics`, Vulkan 1.2's, or
 /// `VK_KHR_shader_atomic_int64`'s on the 1.1 path).
 /// The features the front end lacks are not reported; wgz's own features join as their slices land (native-features.md,
@@ -424,7 +439,10 @@ pub fn featuresFor(d: *const Description) FeatureSet {
     if (d.features.dual_src_blend) set.insert(.dual_source_blending);
     const f = d.features;
     if (f.shader_float16 and f.storage_buffer_16bit_access and f.uniform_and_storage_buffer_16bit_access and f.storage_input_output_16) set.insert(.shader_f16);
-    if (d.subgroup.complete()) set.insert(.subgroups);
+    // A device with both features runs subgroup operations on an f16 (WebGPU's `subgroups` and `shader-f16` are independent, and a
+    // module with both may mix them), which Vulkan does only with `shaderSubgroupExtendedTypes`: where a device can do f16 and
+    // lacks it, `subgroups` is not reported, rather than reported with a hole.
+    if (d.subgroup.complete() and (!set.contains(.shader_f16) or f.shader_subgroup_extended_types)) set.insert(.subgroups);
     if (f.shader_int64) {
         set.insert(.shader_int64);
         if (f.shader_buffer_int64_atomics and f.shader_shared_int64_atomics) set.insert(.shader_int64_atomics);
