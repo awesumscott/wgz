@@ -47,7 +47,7 @@ One fallback path that uses no extension, chosen per device at `requestDevice`; 
 
 - Core is met by every device the adapter accepts; one that cannot meet a core limit is refused, never reported with a lower one.
 - Web tier on phones: `texture_compression_etc2` and `astc` are the compressed formats there (BC is desktop's), so they join slice N11 when a consumer ships compressed textures. `float32_filterable`, `texture_formats_tier1` and `timestamp_query` are often missing; consumers already list them as optional.
-- Native tier on the 1.1 path: `binding_arrays` and `multi_draw_indirect_count` need Vulkan 1.2 features and are reported only where the device has them; `immediates` and `multi_draw_indirect` are Vulkan 1.0.
+- Native tier on the 1.1 path: `binding_arrays` and `multi_draw_indirect_count` need Vulkan 1.2 features and are reported only where the device has them; `immediates`, `multi_draw_indirect` and `shader_int64` (`shaderInt64`) are Vulkan 1.0; `shader_int64_atomics` is reported below 1.2 only where the device lists `VK_KHR_shader_atomic_int64` and has both atomics features.
 - `timestamp_query_inside_passes` is not reported on Android: a tile-based GPU runs a pass's draws per tile, so a timestamp between two draws measures nothing. `GpuTimer.scope` falls back to pass intervals there.
 - `-Dport-validation` and the kept checks are the same on every target.
 

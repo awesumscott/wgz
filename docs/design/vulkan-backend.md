@@ -168,6 +168,7 @@ Probes: a raw Vulkan program (translate-c'd `vulkan_core.h`, loader opened at ru
 
 - Accepted physical devices: `apiVersion` ≥ 1.3, a queue family with `GRAPHICS|COMPUTE`, and the features `independentBlend`, `fragmentStoresAndAtomics`, `fullDrawIndexUint32`, `depthBiasClamp`, `robustBufferAccess` (buffer and texel accesses are the only ones lowering leaves unclamped) and `uniformBufferStandardLayout` (a `mat2x2` in a uniform buffer has a column stride of 8, which std140 cannot express). The device enables, beyond those (`spirv-emitter.md`, "What the port's device must enable"):
   - always, since Vulkan 1.3 requires them: `robustImageAccess`, `shaderDemoteToHelperInvocation` (`discard` continues as a helper invocation), `shaderZeroInitializeWorkgroupMemory` (workgroup variables start as zero);
+  - on a device asked for `shader_int64`: `shaderInt64`, and for `shader_int64_atomics` also `shaderBufferInt64Atomics` and `shaderSharedInt64Atomics` (`VK_KHR_shader_atomic_int64` below Vulkan 1.2 on the 1.1 path);
   - when the device has them: `samplerAnisotropy`, `VK_KHR_swapchain`, and the three that only some modules need, `shaderStorageImageExtendedFormats`, `shaderStorageImageWriteWithoutFormat` and `sampleRateShading`. A pipeline whose module needs a missing one is a validation error at pipeline creation.
 - `requestAdapter`:
   - Backend: `backendType` must be `Undefined` or `Vulkan`; anything else gets `Unavailable`.

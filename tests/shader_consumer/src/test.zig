@@ -131,6 +131,21 @@ test "a web-tier variant reaches every build with its requirement, a native-tier
     }
 }
 
+test "the 64-bit integer variants need their features, and reach only the port" {
+    const tiers = @import("tiers");
+    const wide = tiers.int64_variant;
+    const atomics = tiers.int64_atomics_variant;
+    if (wgz.gpu.impl == .port) {
+        try std.testing.expect(wide.available and wide.requires.contains(.shader_int64) and wide.requires.count() == 1);
+        try std.testing.expect(atomics.available and atomics.requires.contains(.shader_int64) and atomics.requires.contains(.shader_int64_atomics) and atomics.requires.count() == 2);
+        try std.testing.expectEqual(@as(u32, 6), try workgroupX(wide));
+        try std.testing.expectEqual(@as(u32, 7), try workgroupX(atomics));
+    } else {
+        try std.testing.expect(!wide.available and !atomics.available);
+        try std.testing.expectEqual(@as(usize, 0), if (spirv) wide.spirv.len + atomics.spirv.len else wide.wgsl.len + atomics.wgsl.len);
+    }
+}
+
 /// The workgroup size of `code`'s entry point, which tells the sets' shaders apart in either format.
 fn workgroupX(code: wgz.gpu.ShaderCode) !u32 {
     if (compiled) return code.reflection.entry_points[0].workgroup_size[0];

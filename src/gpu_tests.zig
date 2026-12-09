@@ -1301,14 +1301,22 @@ test "requestDevice drops an optional native feature the adapter lacks and fails
     var h: Headless = undefined;
     try startHeadless(&h, .{});
     defer h.deinit();
-    // The native features named here have not landed on any implementation yet, so no adapter reports them.
-    for ([_]gpu.Feature{ .shader_int64_atomics, .shader_int64 }) |f| try std.testing.expect(!h.adapter.hasFeature(f));
-    const dev = try h.adapter.requestDevice(h.instance, .{ .optional_features = &.{ .shader_int64_atomics, .shader_int64 } });
+    // Two native features this adapter lacks: every one on wgpu-native, which reports none of them, and on the port those a device
+    // leaves out (the Android emulator has no `binding_arrays`). With none lacking, as on the port's desktop devices, there is nothing
+    // to drop.
+    var lacking: [2]gpu.Feature = undefined;
+    var n: usize = 0;
+    for (std.enums.values(gpu.Feature)) |f| {
+        if (f.tier() == .native and !h.adapter.hasFeature(f) and n < lacking.len) {
+            lacking[n] = f;
+            n += 1;
+        }
+    }
+    if (n == 0) return error.SkipZigTest;
+    const dev = try h.adapter.requestDevice(h.instance, .{ .optional_features = lacking[0..n] });
     defer dev.deinit();
-    try std.testing.expect(!dev.hasFeature(.shader_int64_atomics));
-    try std.testing.expect(!dev.features().contains(.shader_int64));
-    try std.testing.expectError(error.NoDevice, h.adapter.requestDevice(h.instance, .{ .required_features = &.{.shader_int64_atomics} }));
-    try std.testing.expectError(error.NoDevice, h.adapter.requestDevice(h.instance, .{ .required_features = &.{.shader_int64} }));
+    for (lacking[0..n]) |f| try std.testing.expect(!dev.hasFeature(f) and !dev.features().contains(f));
+    for (lacking[0..n]) |f| try std.testing.expectError(error.NoDevice, h.adapter.requestDevice(h.instance, .{ .required_features = &.{f} }));
 }
 
 test "createShaderModule refuses unavailable code and a requirement the device lacks, before calling in" {
@@ -1595,6 +1603,120 @@ test "atomics: workgroupUniformLoad of a workgroup atomic gives every invocation
     try std.testing.expectEqual(@as(u32, 2 * 64 * 3), try runAtomics(&h, u32, wgz_shaders.atomics_uniform_load, 0));
 }
 
+test "shader-int64: 64-bit integers read from a storage buffer and a uniform buffer, computed with, converted and written back" {
+    var h: Headless = undefined;
+    try startHeadless(&h, .{ .optional_features = &.{.shader_int64} });
+    defer h.deinit();
+    if (!h.has(.shader_int64)) return error.SkipZigTest;
+    const module = try h.device.createShaderModule(.{ .code = wgz_shaders.int64_compute });
+    defer module.deinit();
+    const pipe = try h.device.createComputePipeline(.{ .module = module, .entry_point = "main" });
+    defer pipe.deinit();
+    // `In`: a at 0, b at 8, c at 16 (a vec2 aligns to 16), s at 32, 48 bytes apart.
+    const In = extern struct { a: u64, b: i64, c: [2]u64, s: u32, pad: [3]u32 = @splat(0) };
+    const input = [2]In{
+        .{ .a = 0x1234_5678_9abc_def0, .b = -1_000_000_000_000, .c = .{ 0xffff_ffff_0000_0001, 0x1_0000_0003 }, .s = 12 },
+        .{ .a = std.math.maxInt(u64), .b = 5_000_000_000, .c = .{ 3, 7 }, .s = 63 },
+    };
+    const in_buf = try h.device.createBuffer(.{ .size = @sizeOf(@TypeOf(input)), .usage = .{ .storage = true, .copy_dst = true } });
+    defer in_buf.deinit();
+    h.queue.writeBuffer(in_buf, 0, std.mem.sliceAsBytes(&input));
+    // `Out`: sum at 0 to halves at 56, cmp at 64, words at 72, back at 80 (16-aligned), f at 96, 112 bytes apart.
+    const Out = extern struct { sum: u64, prod: u64, quo: u64, rem: u64, rot: u64, sar: i64, neg: i64, halves: u64, cmp: u32, pad0: u32, words: [2]u32, back: [2]i64, f: f32, pad1: [3]u32 };
+    const out_buf = try h.device.createBuffer(.{ .size = 2 * @sizeOf(Out), .usage = .{ .storage = true, .copy_src = true } });
+    defer out_buf.deinit();
+    // `K`: m at 0, d at 8.
+    const K = extern struct { m: u64, d: i64 };
+    const k: K = .{ .m = 1 << 32, .d = -7 };
+    const k_buf = try h.device.createBuffer(.{ .size = @sizeOf(K), .usage = .{ .uniform = true, .copy_dst = true } });
+    defer k_buf.deinit();
+    h.queue.writeBuffer(k_buf, 0, std.mem.asBytes(&k));
+    const bgl = pipe.bindGroupLayout(0);
+    defer bgl.deinit();
+    const group = try h.device.createBindGroup(.{ .layout = bgl, .entries = &.{ .bufferEntry(0, in_buf, 0, gpu.whole_size), .bufferEntry(1, out_buf, 0, gpu.whole_size), .bufferEntry(2, k_buf, 0, gpu.whole_size) } });
+    defer group.deinit();
+    const enc = try h.device.createCommandEncoder(null);
+    defer enc.deinit();
+    const pass = try enc.beginComputePass(.{});
+    pass.setPipeline(pipe);
+    pass.setBindGroup(0, group);
+    pass.dispatchWorkgroups(1, 1, 1);
+    pass.end();
+    pass.deinit();
+    try h.submitAndWait(enc);
+    const bytes = try h.readBuffer(alloc, out_buf, 2 * @sizeOf(Out));
+    defer alloc.free(bytes);
+    var got: [2]Out = undefined;
+    @memcpy(std.mem.asBytes(&got), bytes);
+    for (input, got) |x, o| {
+        const d = x.c[0] | 1;
+        const s: u6 = @intCast(x.s);
+        try std.testing.expectEqual(x.a +% x.c[0], o.sum);
+        try std.testing.expectEqual(x.a *% x.c[1] +% k.m, o.prod);
+        try std.testing.expectEqual(x.a / d, o.quo);
+        try std.testing.expectEqual(x.a % d, o.rem);
+        try std.testing.expectEqual(std.math.rotl(u64, x.a, s), o.rot);
+        try std.testing.expectEqual(x.b >> s, o.sar);
+        try std.testing.expectEqual(-%x.b +% @as(i64, x.s) +% k.d, o.neg);
+        try std.testing.expectEqual(@as(u64, @as(u32, @truncate(x.a))) *% (x.a >> 32), o.halves);
+        const bits: u32 = @as(u32, @intFromBool(x.a < x.c[0])) | @as(u32, @intFromBool(x.b < 0)) << 1 | @as(u32, @intFromBool(@max(x.a, x.c[0]) == x.a)) << 2 | @as(u32, @intFromBool(@abs(x.b) > 5)) << 3 | @as(u32, @intFromBool(std.math.clamp(x.b, -3, 3) == 3)) << 4;
+        try std.testing.expectEqual(bits, o.cmp);
+        const words: [2]u32 = .{ @truncate(x.a), @truncate(x.a >> 32) };
+        try std.testing.expectEqualSlices(u32, &words, &o.words);
+        try std.testing.expectEqual(@as(i64, words[0]), o.back[0]);
+        try std.testing.expectEqual(@as(i64, @as(i32, @bitCast(words[1]))), o.back[1]);
+        const f: f32 = @as(f32, @floatFromInt(x.b)) + @as(f32, @floatFromInt(x.a));
+        try std.testing.expectApproxEqRel(f, o.f, 1.0 / 1048576.0);
+    }
+    try std.testing.expectEqual(@as(usize, 0), h.error_count);
+}
+
+test "shader-int64-atomics: every atomic function on 64-bit integers in storage memory, from 128 invocations of two workgroups" {
+    var h: Headless = undefined;
+    try startHeadless(&h, .{ .optional_features = &.{ .shader_int64, .shader_int64_atomics } });
+    defer h.deinit();
+    if (!h.has(.shader_int64_atomics)) return error.SkipZigTest;
+    const R = extern struct { add: u64, sub: u64, umax: u64, umin: u64, or_: u64, xor: u64, and_: u64, smax: i64, smin: i64, xchg: u64, stored: u64, signed_add: i64 };
+    const start = R{ .add = 0, .sub = 1 << 50, .umax = 0, .umin = std.math.maxInt(u64), .or_ = 0, .xor = 0, .and_ = std.math.maxInt(u64), .smax = std.math.minInt(i64), .smin = std.math.maxInt(i64), .xchg = std.math.maxInt(u64), .stored = 0, .signed_add = 0 };
+    const got = try runAtomics(&h, R, wgz_shaders.int64_atomics_storage, start);
+    const big: u64 = 1 << 40;
+    try std.testing.expectEqual(128 * (big + 1), got.add);
+    try std.testing.expectEqual((1 << 50) - 3 * 128, got.sub);
+    try std.testing.expectEqual(big + 127, got.umax);
+    try std.testing.expectEqual(big + 5, got.umin);
+    // Every bit is set by some invocation (n mod 64 takes every value), and cleared by some.
+    try std.testing.expectEqual(@as(u64, std.math.maxInt(u64)), got.or_);
+    // 0 ^ 1 ^ ... ^ 127 is 0 in each half, and every bit of the mask is cleared by some invocation.
+    try std.testing.expectEqual(@as(u64, 0), got.xor);
+    try std.testing.expectEqual(@as(u64, 0), got.and_);
+    try std.testing.expectEqual(@as(i64, 63), got.smax);
+    try std.testing.expectEqual(-64 - @as(i64, 1 << 40), got.smin);
+    try std.testing.expectEqual(@as(u64, 1), got.xchg >> 40);
+    try std.testing.expect(got.xchg & (big - 1) < 128);
+    try std.testing.expectEqual(big + 7, got.stored);
+    try std.testing.expectEqual(@as(i64, -64), got.signed_add);
+}
+
+test "shader-int64-atomics: one of 128 invocations wins a 64-bit compare-exchange and leaves its number plus one, shifted" {
+    var h: Headless = undefined;
+    try startHeadless(&h, .{ .optional_features = &.{ .shader_int64, .shader_int64_atomics } });
+    defer h.deinit();
+    if (!h.has(.shader_int64_atomics)) return error.SkipZigTest;
+    const R = extern struct { slot: u64, winners: u64 };
+    const got = try runAtomics(&h, R, wgz_shaders.int64_atomics_compare_exchange, .{ .slot = 0, .winners = 0 });
+    try std.testing.expectEqual(@as(u64, 1), got.winners);
+    try std.testing.expect(got.slot & ((1 << 33) - 1) == 0 and got.slot >> 33 >= 1 and got.slot >> 33 <= 128);
+}
+
+test "shader-int64-atomics: a 64-bit workgroup atomic starts at zero, takes 64 adds beyond 32 bits and is read by atomicLoad after a barrier" {
+    var h: Headless = undefined;
+    try startHeadless(&h, .{ .optional_features = &.{ .shader_int64, .shader_int64_atomics } });
+    defer h.deinit();
+    if (!h.has(.shader_int64_atomics)) return error.SkipZigTest;
+    // Each workgroup's first invocation adds its 64 times 2 to the power 33.
+    try std.testing.expectEqual(@as(u64, 2 * 64) << 33, try runAtomics(&h, u64, wgz_shaders.int64_atomics_workgroup, 0));
+}
+
 /// The features the port must report on the devices wgz is tested on (`docs/design/native-features.md`, "Presence, measured"):
 /// lavapipe on Linux, the Intel Arc 140T on Vulkan, and the Arc and WARP on D3D12. A slice that lands a feature adds it to the
 /// rows of the devices that have it, so a test that skips itself for want of the feature fails there instead.
@@ -1607,11 +1729,11 @@ const presence = [_]struct {
     /// Features the device must not report, where it lacks what they need: a row that lists none of them is not just stale.
     absent: []const gpu.Feature = &.{},
 }{
-    .{ .name = "llvmpipe", .backend = .vulkan, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count, .binding_arrays, .depth_clip_control, .clip_distances, .dual_source_blending } },
-    .{ .name = "Arc(TM) 140T", .backend = .vulkan, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .texture_formats_tier1, .texture_formats_tier2, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count, .binding_arrays, .depth_clip_control, .clip_distances, .dual_source_blending, .shader_f16, .subgroups } },
-    .{ .name = "Arc(TM) 140T", .backend = .vulkan, .android = true, .features = &.{ .timestamp_query, .texture_formats_tier1, .texture_formats_tier2, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count, .depth_clip_control, .clip_distances, .dual_source_blending, .shader_f16 }, .absent = &.{ .timestamp_query_inside_passes, .binding_arrays } },
-    .{ .name = "Arc(TM) 140T", .backend = .d3d12, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .texture_formats_tier1, .texture_formats_tier2, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count, .binding_arrays, .depth_clip_control, .clip_distances, .dual_source_blending, .shader_f16, .subgroups } },
-    .{ .name = "Microsoft Basic Render Driver", .backend = .d3d12, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .texture_formats_tier1, .texture_formats_tier2, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count, .binding_arrays, .depth_clip_control, .clip_distances, .dual_source_blending, .shader_f16, .subgroups } },
+    .{ .name = "llvmpipe", .backend = .vulkan, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count, .binding_arrays, .depth_clip_control, .clip_distances, .dual_source_blending, .shader_int64, .shader_int64_atomics } },
+    .{ .name = "Arc(TM) 140T", .backend = .vulkan, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .texture_formats_tier1, .texture_formats_tier2, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count, .binding_arrays, .depth_clip_control, .clip_distances, .dual_source_blending, .shader_f16, .subgroups, .shader_int64 }, .absent = &.{.shader_int64_atomics} },
+    .{ .name = "Arc(TM) 140T", .backend = .vulkan, .android = true, .features = &.{ .timestamp_query, .texture_formats_tier1, .texture_formats_tier2, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count, .depth_clip_control, .clip_distances, .dual_source_blending, .shader_f16, .shader_int64 }, .absent = &.{ .timestamp_query_inside_passes, .binding_arrays, .shader_int64_atomics } },
+    .{ .name = "Arc(TM) 140T", .backend = .d3d12, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .texture_formats_tier1, .texture_formats_tier2, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count, .binding_arrays, .depth_clip_control, .clip_distances, .dual_source_blending, .shader_f16, .subgroups, .shader_int64 }, .absent = &.{.shader_int64_atomics} },
+    .{ .name = "Microsoft Basic Render Driver", .backend = .d3d12, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .texture_formats_tier1, .texture_formats_tier2, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count, .binding_arrays, .depth_clip_control, .clip_distances, .dual_source_blending, .shader_f16, .subgroups, .shader_int64, .shader_int64_atomics } },
 };
 
 test "pipeline cache: a device's cache seeds the next, whose pipelines work as before, and damaged bytes are ignored" {
