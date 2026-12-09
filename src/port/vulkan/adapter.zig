@@ -80,6 +80,10 @@ pub const Features = struct {
 pub const Subgroup = struct {
     /// `subgroupSize`.
     size: u32 = 32,
+    /// `VkPhysicalDeviceVulkan13Properties`' `minSubgroupSize` and `maxSubgroupSize` (subgroup size control); 0 where the device
+    /// has none (below Vulkan 1.3), when `size` is both.
+    min_size: u32 = 0,
+    max_size: u32 = 0,
     /// `supportedStages`: the shader stages a subgroup operation may run in.
     stages: vc.VkShaderStageFlags = vc.VK_SHADER_STAGE_COMPUTE_BIT | vc.VK_SHADER_STAGE_FRAGMENT_BIT,
     /// `supportedOperations`.
@@ -92,6 +96,16 @@ pub const Subgroup = struct {
     /// The operations WGSL's subgroup and quad functions need (the clustered ones it has no use for).
     pub const needed_operations: vc.VkSubgroupFeatureFlags = vc.VK_SUBGROUP_FEATURE_BASIC_BIT | vc.VK_SUBGROUP_FEATURE_VOTE_BIT | vc.VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
         vc.VK_SUBGROUP_FEATURE_BALLOT_BIT | vc.VK_SUBGROUP_FEATURE_SHUFFLE_BIT | vc.VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT | vc.VK_SUBGROUP_FEATURE_QUAD_BIT;
+
+    /// The smallest subgroup the device runs: Vulkan 1.3's `minSubgroupSize`, else `subgroupSize`.
+    pub fn smallest(g: Subgroup) u32 {
+        return if (g.min_size != 0) g.min_size else g.size;
+    }
+
+    /// The largest subgroup the device runs: Vulkan 1.3's `maxSubgroupSize`, else `subgroupSize`.
+    pub fn largest(g: Subgroup) u32 {
+        return if (g.max_size != 0) g.max_size else g.size;
+    }
 
     /// Whether a device with these properties runs every operation of WGSL's `subgroups` in the stages it names.
     pub fn complete(g: Subgroup) bool {
@@ -213,6 +227,13 @@ pub fn describe(gpa: Allocator, fns: *const vk.InstanceFns, physical: vc.VkPhysi
     var with_sg: vc.VkPhysicalDeviceProperties2 = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &sg };
     fns.vkGetPhysicalDeviceProperties2.?(physical, &with_sg);
     d.subgroup = .{ .size = sg.subgroupSize, .stages = sg.supportedStages, .operations = sg.supportedOperations, .quad_in_all_stages = sg.quadOperationsInAllStages != 0 };
+    if (v13) {
+        var v13p: vc.VkPhysicalDeviceVulkan13Properties = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES };
+        var with_v13: vc.VkPhysicalDeviceProperties2 = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &v13p };
+        fns.vkGetPhysicalDeviceProperties2.?(physical, &with_v13);
+        d.subgroup.min_size = v13p.minSubgroupSize;
+        d.subgroup.max_size = v13p.maxSubgroupSize;
+    }
     // Before 1.2 nothing says which counts an integer color attachment has, so it is taken to have one sample.
     d.sample_counts = .of(&props.properties.limits, if (v12) v12p.framebufferIntegerColorSampleCounts else vc.VK_SAMPLE_COUNT_1_BIT);
     fns.vkGetPhysicalDeviceMemoryProperties.?(physical, &d.memory);
@@ -527,6 +548,7 @@ pub const Adapter = struct {
 
     /// What `wgpuAdapterGetInfo` reports: the device name, the driver name and info.
     pub fn identity(self: *const Adapter) adapter_mod.Identity {
+        const has_subgroups = self.features().contains(.subgroups);
         return .{
             .name = self.desc.name(),
             .driver = std.mem.sliceTo(&self.desc.driver_name, 0),
@@ -535,6 +557,8 @@ pub const Adapter = struct {
             .device_type = deviceType(self.desc.device_type),
             .vendor_id = self.desc.vendor_id,
             .device_id = self.desc.device_id,
+            .subgroup_min_size = if (has_subgroups) self.desc.subgroup.smallest() else 0,
+            .subgroup_max_size = if (has_subgroups) self.desc.subgroup.largest() else 0,
         };
     }
 

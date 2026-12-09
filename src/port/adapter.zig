@@ -139,6 +139,10 @@ pub const Identity = struct {
     device_type: DeviceType,
     vendor_id: u32,
     device_id: u32,
+    /// The smallest and the largest subgroup the device runs, which `WGPUAdapterInfo` carries when the adapter has `subgroups`
+    /// (WebGPU: at least 4 then); 0 without.
+    subgroup_min_size: u32 = 0,
+    subgroup_max_size: u32 = 0,
 };
 
 /// The `WGPUAdapterType` of a device type.
@@ -175,6 +179,8 @@ pub fn fillInfo(gpa: Allocator, id: Identity) Allocator.Error!c.WGPUAdapterInfo 
         .adapterType = adapterType(id.device_type),
         .vendorID = id.vendor_id,
         .deviceID = id.device_id,
+        .subgroupMinSize = id.subgroup_min_size,
+        .subgroupMaxSize = id.subgroup_max_size,
     };
 }
 

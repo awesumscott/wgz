@@ -1032,6 +1032,12 @@ const impl = struct {
                     sg.*.supportedOperations = d.subgroup.operations;
                     sg.*.quadOperationsInAllStages = @intFromBool(d.subgroup.quad_in_all_stages);
                 },
+                vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES => {
+                    needs(d.api_version, 3, @src());
+                    const v13: [*c]vc.VkPhysicalDeviceVulkan13Properties = @ptrCast(@alignCast(node));
+                    v13.*.minSubgroupSize = d.subgroup.min_size;
+                    v13.*.maxSubgroupSize = d.subgroup.max_size;
+                },
                 vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES => {
                     needs(d.api_version, 3, @src());
                     const m4: [*c]vc.VkPhysicalDeviceMaintenance4Properties = @ptrCast(@alignCast(node));

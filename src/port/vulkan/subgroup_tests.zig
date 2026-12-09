@@ -12,6 +12,8 @@ const bt = @import("buffer_tests.zig");
 const ct = @import("compute_tests.zig");
 const dt = @import("driver_tests.zig");
 const adapter = @import("adapter.zig");
+const adapter_mod = @import("../adapter.zig");
+const object = @import("../object.zig");
 const port = @import("../port.zig");
 
 const t = std.testing;
@@ -183,5 +185,35 @@ test "the fake counts a subgroup operation on an f16 when shaderSubgroupExtended
     port.wgpuShaderModuleRelease(moduleSubgroupAddingHalf(&rig));
     try t.expectEqual(@as(u32, 1), gpu.log.violations);
     gpu.log.violations = 0;
+    try rig.deinit();
+}
+
+test "the adapter's info carries the subgroup sizes with subgroups: the size control's range on Vulkan 1.3, else the one size; 0 without" {
+    var d = dt.discreteDevice("sizes");
+    d.desc.subgroup.size = 32;
+    d.desc.subgroup.min_size = 16;
+    d.desc.subgroup.max_size = 64;
+    var rig: Rig = undefined;
+    try rig.init(.{ .devices = &.{d} });
+    var info = try adapter_mod.fillInfo(t.allocator, object.cast(adapter_mod.Adapter, rig.adapter, "test").hal.identity());
+    try t.expectEqual(@as(u32, 16), info.subgroupMinSize);
+    try t.expectEqual(@as(u32, 64), info.subgroupMaxSize);
+    adapter_mod.freeInfo(t.allocator, info);
+    try rig.deinit();
+    // Below Vulkan 1.3 there is the one size.
+    d.desc.api_version = vk.makeVersion(1, 2, 0);
+    try rig.init(.{ .devices = &.{d} });
+    info = try adapter_mod.fillInfo(t.allocator, object.cast(adapter_mod.Adapter, rig.adapter, "test").hal.identity());
+    try t.expectEqual(@as(u32, 32), info.subgroupMinSize);
+    try t.expectEqual(@as(u32, 32), info.subgroupMaxSize);
+    adapter_mod.freeInfo(t.allocator, info);
+    try rig.deinit();
+    // A device without the feature has none.
+    d.desc.subgroup.operations = 0;
+    try rig.init(.{ .devices = &.{d} });
+    info = try adapter_mod.fillInfo(t.allocator, object.cast(adapter_mod.Adapter, rig.adapter, "test").hal.identity());
+    try t.expectEqual(@as(u32, 0), info.subgroupMinSize);
+    try t.expectEqual(@as(u32, 0), info.subgroupMaxSize);
+    adapter_mod.freeInfo(t.allocator, info);
     try rig.deinit();
 }

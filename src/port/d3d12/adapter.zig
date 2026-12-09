@@ -52,6 +52,9 @@ pub const Description = struct {
     native_16bit: bool = true,
     /// Whether shaders may use wave operations (`D3D12_OPTIONS1.WaveOps`), which WGSL's subgroup functions are.
     wave_ops: bool = true,
+    /// The smallest and the largest wave (`D3D12_OPTIONS1.WaveLaneCountMin` and `WaveLaneCountMax`), a subgroup's sizes.
+    wave_lane_min: u32 = 4,
+    wave_lane_max: u32 = 32,
     /// Whether shaders may use 64-bit integer operations (`D3D12_OPTIONS1.Int64ShaderOps`), `shader_int64`'s.
     int64_ops: bool = true,
     /// Whether shaders may do atomics on 64-bit integers in group-shared memory (`D3D12_OPTIONS9.AtomicInt64OnGroupSharedSupported`);
@@ -106,6 +109,8 @@ pub fn describe(entry: *const d3d.Entry, a: *dc.IDXGIAdapter1) d3d.Error!Descrip
         .heap_tier = 0,
         .native_16bit = false,
         .wave_ops = false,
+        .wave_lane_min = 0,
+        .wave_lane_max = 0,
         .int64_ops = false,
         .atomic_int64_group_shared = false,
         .timestamp_frequency = 0,
@@ -169,6 +174,8 @@ fn readDevice(d: *Description, device: *dc.ID3D12Device) void {
     var options1: dc.D3D12_FEATURE_DATA_D3D12_OPTIONS1 = .{};
     if (feature(device, dc.D3D12_FEATURE_D3D12_OPTIONS1, &options1)) {
         d.wave_ops = options1.WaveOps != 0;
+        d.wave_lane_min = options1.WaveLaneCountMin;
+        d.wave_lane_max = options1.WaveLaneCountMax;
         d.int64_ops = options1.Int64ShaderOps != 0;
     }
     var options9: dc.D3D12_FEATURE_DATA_D3D12_OPTIONS9 = .{};
@@ -275,6 +282,7 @@ pub const Adapter = struct {
 
     /// What `wgpuAdapterGetInfo` reports: the adapter's name and the user-mode driver's version.
     pub fn identity(self: *const Adapter) adapter_mod.Identity {
+        const has_subgroups = self.features().contains(.subgroups);
         return .{
             .name = self.desc.name(),
             .driver = "",
@@ -283,6 +291,8 @@ pub const Adapter = struct {
             .device_type = deviceType(&self.desc),
             .vendor_id = self.desc.vendor_id,
             .device_id = self.desc.device_id,
+            .subgroup_min_size = if (has_subgroups) self.desc.wave_lane_min else 0,
+            .subgroup_max_size = if (has_subgroups) self.desc.wave_lane_max else 0,
         };
     }
 
@@ -536,6 +546,21 @@ test "subgroups need wave operations" {
     try t.expect(a.features().contains(.subgroups));
     a.desc.wave_ops = false;
     try t.expect(!a.features().contains(.subgroups));
+}
+
+test "the adapter's info carries the wave sizes with subgroups, and 0 without" {
+    var a: Adapter = .{ .instance = undefined, .desc = named("gpu") };
+    a.desc.wave_lane_min = 16;
+    a.desc.wave_lane_max = 64;
+    const info = try adapter_mod.fillInfo(t.allocator, a.identity());
+    defer adapter_mod.freeInfo(t.allocator, info);
+    try t.expectEqual(@as(u32, 16), info.subgroupMinSize);
+    try t.expectEqual(@as(u32, 64), info.subgroupMaxSize);
+    a.desc.wave_ops = false;
+    const none = try adapter_mod.fillInfo(t.allocator, a.identity());
+    defer adapter_mod.freeInfo(t.allocator, none);
+    try t.expectEqual(@as(u32, 0), none.subgroupMinSize);
+    try t.expectEqual(@as(u32, 0), none.subgroupMaxSize);
 }
 
 test "shader-f16 needs shader model 6.2 and native 16-bit shader operations" {
