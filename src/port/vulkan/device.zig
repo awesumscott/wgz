@@ -741,7 +741,6 @@ pub const LaterFeatures = struct {
                     .pNext = &self.f16,
                     .storageBuffer16BitAccess = vc.VK_TRUE,
                     .uniformAndStorageBuffer16BitAccess = vc.VK_TRUE,
-                    .storageInputOutput16 = vc.VK_TRUE,
                 };
                 head = &self.s16;
             }
@@ -776,7 +775,6 @@ pub const LaterFeatures = struct {
             .pNext = &self.v12,
             .storageBuffer16BitAccess = half,
             .uniformAndStorageBuffer16BitAccess = half,
-            .storageInputOutput16 = half,
         };
         return &self.v11;
     }

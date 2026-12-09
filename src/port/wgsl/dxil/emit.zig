@@ -1615,7 +1615,14 @@ const Emitter = struct {
                 const interp: signature.Interp = if (fragment) interpOf(loc.interpolation) else .undefined;
                 if (loc.interpolation.sampling == .sample and fragment and loc.interpolation.type != .flat) e.sample_frequency = true;
                 const row = if (fragment) try interstage.location(loc.n) else 0;
-                _ = try e.loadInput(.{ .name = "LOC", .index = loc.n, .comp = compOf(e.pool.scalarOf(io.type).?), .interp = interp, .cols = @intCast(out.len), .row = row, .used = @intCast((@as(u16, 1) << @intCast(out.len)) - 1) }, out);
+                // An f16 location is an f32 element, narrowed here, as Tint and naga do: the input layout and the render target
+                // then see the 32-bit element they were built for.
+                const half = e.pool.scalarOf(io.type).? == .f16;
+                const comp: signature.CompType = if (half) .f32 else compOf(e.pool.scalarOf(io.type).?);
+                _ = try e.loadInput(.{ .name = "LOC", .index = loc.n, .comp = comp, .interp = interp, .cols = @intCast(out.len), .row = row, .used = @intCast((@as(u16, 1) << @intCast(out.len)) - 1) }, out);
+                if (half) for (out) |*o| {
+                    o.* = try e.cast(.fptrunc, o.*, try e.tHalf());
+                };
             },
         }
     }
@@ -1651,7 +1658,9 @@ const Emitter = struct {
             }
             return;
         }
-        const comp = compOf(e.pool.scalarOf(io.type).?);
+        // An f16 location is written as an f32 element, widened here (see `input`).
+        const half = io.kind == .location and e.pool.scalarOf(io.type).? == .f16;
+        const comp: signature.CompType = if (half) .f32 else compOf(e.pool.scalarOf(io.type).?);
         const cols: u8 = @intCast(vals.len);
         const used: u8 = @intCast((@as(u16, 1) << @intCast(cols)) - 1);
         const el: Element = switch (io.kind) {
@@ -1662,7 +1671,10 @@ const Emitter = struct {
                 break :blk .{ .name = "SV_Target", .index = n, .kind = .target, .comp = comp, .cols = cols, .row = n, .used = used };
             } else .{ .name = "LOC", .index = loc.n, .comp = comp, .interp = interpOf(loc.interpolation), .cols = cols, .row = try interstage.location(loc.n), .used = used },
         };
-        return e.storeOutput(el, vals);
+        if (!half) return e.storeOutput(el, vals);
+        const wide = try e.a.alloc(Value, vals.len);
+        for (vals, wide) |v, *w| w.* = try e.cast(.fpext, v, e.t_f32);
+        return e.storeOutput(el, wide);
     }
 
     /// Adds output element `el` and stores its components from `vals`.

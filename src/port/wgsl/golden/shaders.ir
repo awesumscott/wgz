@@ -2655,6 +2655,44 @@ fn#0 "main"(i: u32) {
 entry compute "main" fn#0 workgroup_size(2, 1, 1)
   in param 0 builtin(local_invocation_index) : u32
   resources @0 @1
+=== shader f16_locations ===
+struct Varyings size 32 align 16 { pos: vec4<f32> @0, k: f16 @16, m: vec2<f16> @20, }
+fn#0 "vs"(p: vec2<f16>, c: vec2<f16>) -> Varyings {
+  %0 = param 0 : vec2<f16>
+  %1 = param 1 : vec2<f16>
+  %2 = convert %0 : vec2<f32>
+  %3 = const 0.0f : f32
+  %4 = const 1.0f : f32
+  %5 = compose %2 %3 %4 : vec4<f32>
+  %6 = access_const %1 [0] : f16
+  %7 = access_const %1 [0] : f16
+  %8 = access_const %1 [1] : f16
+  %9 = add %7 %8 : f16
+  %10 = access_const %1 [1] : f16
+  %11 = const 2.0h : f16
+  %12 = mul %10 %11 : f16
+  %13 = compose %9 %12 : vec2<f16>
+  %14 = compose %5 %6 %13 : Varyings
+  return %14
+}
+fn#1 "fs"(k: f16, m: vec2<f16>) -> vec4<f32> {
+  %0 = param 0 : f16
+  %1 = param 1 : vec2<f16>
+  %2 = const 1.0h : f16
+  %3 = compose %0 %1 %2 : vec4<f16>
+  %4 = convert %3 : vec4<f32>
+  return %4
+}
+entry vertex "vs" fn#0
+  in param 0 location(0) perspective,center : vec2<f16>
+  in param 1 location(1) perspective,center : vec2<f16>
+  out result member 0 builtin(position) : vec4<f32>
+  out result member 1 location(0) perspective,center : f16
+  out result member 2 location(1) perspective,center : vec2<f16>
+entry fragment "fs" fn#1
+  in param 0 location(0) perspective,center : f16
+  in param 1 location(1) perspective,center : vec2<f16>
+  out result location(0) perspective,center : vec4<f32>
 === shader acid_subgroup_quad ===
 fn#0 "vs"(i: u32) -> vec4<f32> {
   local $0 "p" : array<vec2<f32>, 3>

@@ -223,7 +223,7 @@ The image and `sampler` types and the handle globals are slice 2's (they are glo
   - `DemoteToHelperInvocationEXT` with `OpExtension "SPV_EXT_demote_to_helper_invocation"`: `discard`.
   - `ClipDistance`: `clip_distances` (N11).
   - `Int64`: any `i64` or `u64` type; `Int64Atomics`: an `atomic<i64>` or `atomic<u64>` (N14b; no extension, the feature is the device's).
-  - `Float16`: any `f16` type. `StorageBuffer16BitAccess`: a storage buffer holding `f16`; `UniformAndStorageBuffer16BitAccess`: a uniform buffer holding it; `StorageInputOutput16`: an `f16` location. All core in SPIR-V 1.3, so on both paths with no `OpExtension` (N12).
+  - `Float16`: any `f16` type. `StorageBuffer16BitAccess`: a storage buffer holding `f16`; `UniformAndStorageBuffer16BitAccess`: a uniform buffer holding it; An `f16` location needs no capability: it is an f32 `Input` or `Output`, converted by the wrapper with `OpFConvert`, which keeps `shader_f16` off `storageInputOutput16`, lavapipe's gap. All core in SPIR-V 1.3, so on both paths with no `OpExtension` (N12).
 - A fragment output with `@blend_src(i)` is decorated `Index i` beside its `Location 0` (N11).
 - Nothing else.
 
@@ -234,7 +234,7 @@ The SPIR-V above is only valid with these device features:
 - Required for adapter acceptance and enabled: `robustBufferAccess` and `uniformBufferStandardLayout` (the latter lets `mat2x2` in a uniform use column stride 8; the Vulkan 1.1 module, below, does without it).
 - Enabled; all three are mandatory in Vulkan 1.3: `robustImageAccess`, `shaderDemoteToHelperInvocation`, `shaderZeroInitializeWorkgroupMemory`.
 - Enabled when the device has them; a pipeline whose module needs a missing one is a validation error at pipeline creation: `shaderStorageImageExtendedFormats`, `shaderStorageImageWriteWithoutFormat`, `sampleRateShading`.
-- Enabled only on a device asked for `shader_f16`, which a module with `f16` requires: `shaderFloat16`, `storageBuffer16BitAccess`, `uniformAndStorageBuffer16BitAccess`, `storageInputOutput16` (`VkPhysicalDeviceVulkan11Features` and `VkPhysicalDeviceVulkan12Features` on the 1.3 path; `VkPhysicalDevice16BitStorageFeatures` and, with `VK_KHR_shader_float16_int8` below Vulkan 1.2, `VkPhysicalDeviceShaderFloat16Int8Features` on the 1.1 path).
+- Enabled only on a device asked for `shader_f16`, which a module with `f16` requires: `shaderFloat16`, `storageBuffer16BitAccess`, `uniformAndStorageBuffer16BitAccess` (`VkPhysicalDeviceVulkan11Features` and `VkPhysicalDeviceVulkan12Features` on the 1.3 path; `VkPhysicalDevice16BitStorageFeatures` and, with `VK_KHR_shader_float16_int8` below Vulkan 1.2, `VkPhysicalDeviceShaderFloat16Int8Features` on the 1.1 path).
 - Enabled only on a device asked for `shader_int64`, which a module with `i64` or `u64` requires: `shaderInt64`; and for `shader_int64_atomics`: `shaderBufferInt64Atomics` and `shaderSharedInt64Atomics` (`VkPhysicalDeviceVulkan12Features` on the 1.3 path; `VkPhysicalDeviceShaderAtomicInt64Features` with `VK_KHR_shader_atomic_int64` below Vulkan 1.2 on the 1.1 path).
 
 ### The Vulkan 1.1 module

@@ -50,7 +50,7 @@ const Skip = enum {
     not_host_shareable,
     /// It reaches a variable with a binding or in workgroup memory.
     resources,
-    /// The case uses f16 and a device of the run lacks `shader_f16` (the port's lavapipe, which has no `storageInputOutput16`).
+    /// The case uses f16 and a device of the run lacks `shader_f16` (a wgpu-native build with no native feature).
     f16,
     /// The case uses 64-bit integers and a device of the run lacks `shader_int64` (a wgpu-native build, which reports no native
     /// feature).

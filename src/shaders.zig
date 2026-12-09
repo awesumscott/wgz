@@ -489,6 +489,18 @@ pub const f16_compute =
     \\}
 ;
 
+/// f16 at a `@location` in every position (`shader_f16`): a vertex shader reading a `vec2h` position and a `vec2h` from an
+/// attribute, writing an `f16` and a `vec2h` between the stages, and a fragment shader reading them (wgpu-native refuses an f16 colour output to an f32 target, so it writes an f32 one). The
+/// attribute holds (0.2, 0.4), so the pixels are (0.2, 0.6, 0.8, 1) as unorm8: 51, 153, 204, 255.
+pub const f16_locations =
+    \\enable f16;
+    \\struct Varyings { @builtin(position) pos: vec4f, @location(0) k: f16, @location(1) m: vec2h }
+    \\@vertex fn vs(@location(0) p: vec2h, @location(1) c: vec2h) -> Varyings {
+    \\  return Varyings(vec4f(vec2f(p), 0.0, 1.0), c.x, vec2h(c.x + c.y, c.y * 2h));
+    \\}
+    \\@fragment fn fs(@location(0) k: f16, @location(1) m: vec2h) -> @location(0) vec4f { return vec4f(vec4h(k, m, 1h)); }
+;
+
 /// A fragment shader whose colour is its pixel's quad neighbours' coordinates over 128: across x, across y and diagonally, with the
 /// quad operations (`subgroups`); alpha is the largest of the subgroup's ones. The fallback computes the same from the coordinate,
 /// since a pixel's quad neighbour is the pixel with the low bit of x, of y or of both flipped.

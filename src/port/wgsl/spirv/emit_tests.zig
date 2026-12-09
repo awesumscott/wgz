@@ -1496,8 +1496,24 @@ test "f16 in a storage buffer, a uniform buffer and at a location needs its 16-b
         \\@vertex fn vs(@location(0) c: vec2h) -> V { return V(vec4f(), c); }
         \\@fragment fn fs(@location(0) c: vec2h) -> @location(0) vec4h { return vec4h(c, 0, 1); }
     );
-    try std.testing.expect(io.capability(.StorageInputOutput16));
+    // An f16 location is an f32 one on the wire, converted in the wrapper (each input and each output, in both entry points), so
+    // no module needs `StorageInputOutput16`, and every Input and Output variable is 32-bit.
+    try std.testing.expect(io.capability(.Float16));
+    try std.testing.expect(!io.capability(.StorageInputOutput16));
     try std.testing.expect(!io.capability(.StorageBuffer16BitAccess) and !io.capability(.UniformAndStorageBuffer16BitAccess));
+    try std.testing.expectEqual(@as(usize, 4), reader.count(io.insts, .FConvert));
+    var half_types: std.ArrayList(u32) = .empty;
+    for (io.insts) |t| {
+        if (t.op == .TypeFloat and t.operands[1] == 16) try half_types.append(a, t.operands[0]);
+    }
+    for (io.insts) |t| {
+        if (t.op == .TypeVector and std.mem.indexOfScalar(u32, half_types.items, t.operands[1]) != null) try half_types.append(a, t.operands[0]);
+    }
+    try std.testing.expect(half_types.items.len > 0);
+    for (io.insts) |p| {
+        if (p.op != .TypePointer or (p.operands[1] != @backingInt(spec.StorageClass.Input) and p.operands[1] != @backingInt(spec.StorageClass.Output))) continue;
+        try std.testing.expect(std.mem.indexOfScalar(u32, half_types.items, p.operands[2]) == null);
+    }
 }
 
 test "f16 layouts: two-byte offsets and strides, matrix columns as far apart as their vectors' alignment" {

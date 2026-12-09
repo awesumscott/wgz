@@ -6407,6 +6407,146 @@ attributes #2 = { nounwind }
 !24 = void ()* @main
 !25 = !"main"
 !26 = !{!24, !25, null, !19, !23}
+=== shader f16_locations ===
+; entry vs (vertex)
+define void @vs() {
+bb0:
+  %0 = call float @dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 0, i32 undef)
+  %1 = call float @dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 1, i32 undef)
+  %2 = fptrunc float %0 to half
+  %3 = fptrunc float %1 to half
+  %4 = call float @dx.op.loadInput.f32(i32 4, i32 1, i32 0, i8 0, i32 undef)
+  %5 = call float @dx.op.loadInput.f32(i32 4, i32 1, i32 0, i8 1, i32 undef)
+  %6 = fptrunc float %4 to half
+  %7 = fptrunc float %5 to half
+  %8 = fpext half %2 to float
+  %9 = fpext half %3 to float
+  %10 = fadd half %6, %7
+  %11 = fmul half %7, 2
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 0, float %8)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 1, float %9)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 2, float 0)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 3, float 1)
+  %12 = fpext half %6 to float
+  call void @dx.op.storeOutput.f32(i32 5, i32 1, i32 0, i8 0, float %12)
+  %13 = fpext half %10 to float
+  %14 = fpext half %11 to float
+  call void @dx.op.storeOutput.f32(i32 5, i32 2, i32 0, i8 0, float %13)
+  call void @dx.op.storeOutput.f32(i32 5, i32 2, i32 0, i8 1, float %14)
+  ret void
+}
+
+declare float @dx.op.loadInput.f32(i32, i32, i32, i8, i32) #0
+declare void @dx.op.storeOutput.f32(i32, i32, i32, i8, float) #1
+
+attributes #0 = { nounwind readnone }
+attributes #1 = { nounwind }
+
+!dx.version = !{!2}
+!dx.valver = !{!4}
+!dx.shaderModel = !{!7}
+!dx.entryPoints = !{!35}
+!0 = i32 1
+!1 = i32 2
+!2 = !{!0, !1}
+!3 = i32 10
+!4 = !{!0, !3}
+!5 = !"vs"
+!6 = i32 6
+!7 = !{!5, !6, !1}
+!8 = i32 3
+!9 = !{!8, !8}
+!10 = i32 0
+!11 = !"LOC"
+!12 = i8 9
+!13 = i8 0
+!14 = !{!10}
+!15 = i8 2
+!16 = !{!10, !11, !12, !13, !14, !13, !0, !15, !10, !13, !9}
+!17 = !{!0}
+!18 = !{!0, !11, !12, !13, !17, !13, !0, !15, !0, !13, !9}
+!19 = !{!16, !18}
+!20 = i32 15
+!21 = !{!8, !20}
+!22 = !"SV_Position"
+!23 = i8 3
+!24 = i8 4
+!25 = !{!10, !22, !12, !23, !14, !24, !0, !24, !10, !13, !21}
+!26 = !{!8, !0}
+!27 = i8 1
+!28 = !{!0, !11, !12, !13, !14, !15, !0, !27, !0, !13, !26}
+!29 = !{!1, !11, !12, !13, !17, !15, !0, !15, !1, !13, !9}
+!30 = !{!25, !28, !29}
+!31 = !{!19, !30, null}
+!32 = i64 8388640
+!33 = !{!10, !32}
+!34 = void ()* @vs
+!35 = !{!34, !5, !31, null, !33}
+; entry fs (fragment)
+define void @fs() {
+bb0:
+  %0 = call float @dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 0, i32 undef)
+  %1 = fptrunc float %0 to half
+  %2 = call float @dx.op.loadInput.f32(i32 4, i32 1, i32 0, i8 0, i32 undef)
+  %3 = call float @dx.op.loadInput.f32(i32 4, i32 1, i32 0, i8 1, i32 undef)
+  %4 = fptrunc float %2 to half
+  %5 = fptrunc float %3 to half
+  %6 = fpext half %1 to float
+  %7 = fpext half %4 to float
+  %8 = fpext half %5 to float
+  %9 = fpext half 1 to float
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 0, float %6)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 1, float %7)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 2, float %8)
+  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 3, float %9)
+  ret void
+}
+
+declare float @dx.op.loadInput.f32(i32, i32, i32, i8, i32) #0
+declare void @dx.op.storeOutput.f32(i32, i32, i32, i8, float) #1
+
+attributes #0 = { nounwind readnone }
+attributes #1 = { nounwind }
+
+!dx.version = !{!2}
+!dx.valver = !{!4}
+!dx.shaderModel = !{!7}
+!dx.entryPoints = !{!34}
+!0 = i32 1
+!1 = i32 2
+!2 = !{!0, !1}
+!3 = i32 10
+!4 = !{!0, !3}
+!5 = !"ps"
+!6 = i32 6
+!7 = !{!5, !6, !1}
+!8 = i32 3
+!9 = !{!8, !0}
+!10 = i32 0
+!11 = !"LOC"
+!12 = i8 9
+!13 = i8 0
+!14 = !{!10}
+!15 = i8 2
+!16 = i8 1
+!17 = !{!10, !11, !12, !13, !14, !15, !0, !16, !0, !13, !9}
+!18 = !{!8, !8}
+!19 = !{!0}
+!20 = !{!0, !11, !12, !13, !19, !15, !0, !15, !1, !13, !18}
+!21 = !{!17, !20}
+!22 = i32 15
+!23 = !{!8, !22}
+!24 = !"SV_Target"
+!25 = i8 16
+!26 = i8 4
+!27 = !{!10, !24, !12, !25, !14, !13, !0, !26, !10, !13, !23}
+!28 = !{!27}
+!29 = !{!21, !28, null}
+!30 = i64 8388640
+!31 = !{!10, !30}
+!32 = void ()* @fs
+!33 = !"fs"
+!34 = !{!32, !33, !29, null, !31}
 === shader acid_subgroup_quad ===
 ; entry vs (vertex)
 %wgz.system = type { [2 x i32] }

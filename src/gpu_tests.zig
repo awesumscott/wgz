@@ -1450,6 +1450,54 @@ test "shader-f16: f16 read from a storage buffer, computed with, converted to an
     try std.testing.expectEqual(@as(usize, 0), h.error_count);
 }
 
+test "shader-f16: f16 vertex inputs from float32x2 and float16x2 attributes, and f16 between the stages" {
+    var h: Headless = undefined;
+    try startHeadless(&h, .{ .optional_features = &.{.shader_f16} });
+    defer h.deinit();
+    if (!h.has(.shader_f16)) return error.SkipZigTest;
+    const module = try h.device.createShaderModule(.{ .code = wgz_shaders.f16_locations });
+    defer module.deinit();
+    const targets = [_]gpu.ColorTargetState{.{ .format = .rgba8_unorm }};
+    // A triangle past the target's corners; the attribute at location 1 holds the same pair at each corner.
+    const corners = [3][2]f32{ .{ -1, -1 }, .{ 3, -1 }, .{ -1, 3 } };
+    const half_corners = [3][2]f16{ .{ -1, -1 }, .{ 3, -1 }, .{ -1, 3 } };
+    const c32 = [2]f32{ 0.2, 0.4 };
+    const c16 = [2]f16{ 0.2, 0.4 };
+    inline for (.{ .{ gpu.VertexFormat.float32x2, 8, corners, c32 }, .{ gpu.VertexFormat.float16x2, 4, half_corners, c16 } }) |row| {
+        const format, const size, const positions, const color = row;
+        const vertices: [3]extern struct { p: @TypeOf(positions[0]), c: @TypeOf(color) } = .{ .{ .p = positions[0], .c = color }, .{ .p = positions[1], .c = color }, .{ .p = positions[2], .c = color } };
+        const vb = try h.device.createBuffer(.{ .size = @sizeOf(@TypeOf(vertices)), .usage = .{ .vertex = true, .copy_dst = true } });
+        defer vb.deinit();
+        h.queue.writeBuffer(vb, 0, std.mem.sliceAsBytes(&vertices));
+        const attrs = [_]gpu.VertexAttribute{ .{ .format = format, .offset = 0, .shader_location = 0 }, .{ .format = format, .offset = size, .shader_location = 1 } };
+        const vbufs = [_]gpu.VertexBufferLayout{.init(2 * size, .vertex, &attrs)};
+        const pipe = try h.device.createRenderPipeline(.{
+            .vertex = .{ .module = module, .entry_point = "vs", .buffers = &vbufs },
+            .fragment = .{ .module = module, .entry_point = "fs", .targets = &targets },
+        });
+        defer pipe.deinit();
+        const tex = try h.device.createTexture(.{ .size = .{ .width = 8, .height = 8 }, .format = .rgba8_unorm, .usage = .{ .render_attachment = true, .copy_src = true } });
+        defer tex.deinit();
+        const view = try tex.createView(.{});
+        defer view.deinit();
+        const enc = try h.device.createCommandEncoder(null);
+        defer enc.deinit();
+        const attachments = [_]gpu.RenderPassColorAttachment{.clear(view, .{})};
+        const pass = try enc.beginRenderPass(.{ .color_attachments = &attachments });
+        pass.setPipeline(pipe);
+        pass.setVertexBuffer(0, vb, 0, gpu.whole_size);
+        pass.draw(3, 1, 0, 0);
+        pass.end();
+        pass.deinit();
+        try h.submitAndWait(enc);
+        const px = try h.readTexture(alloc, tex);
+        defer alloc.free(px);
+        for ([_][2]u32{ .{ 0, 0 }, .{ 4, 4 }, .{ 7, 7 } }) |at|
+            try std.testing.expectEqualSlices(u8, &.{ 51, 153, 204, 255 }, &pixel(px, 8, at[0], at[1]));
+    }
+    try std.testing.expectEqual(@as(usize, 0), h.error_count);
+}
+
 test "subgroups: a reduction, the scans, the vote, the ballot, a broadcast, the shuffles and a quad swap over the subgroups of a workgroup" {
     var h: Headless = undefined;
     try startHeadless(&h, .{ .optional_features = &.{.subgroups} });
@@ -1777,7 +1825,7 @@ const presence = [_]struct {
     /// Features the device must not report, where it lacks what they need: a row that lists none of them is not just stale.
     absent: []const gpu.Feature = &.{},
 }{
-    .{ .name = "llvmpipe", .backend = .vulkan, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count, .binding_arrays, .depth_clip_control, .clip_distances, .dual_source_blending, .shader_int64, .shader_int64_atomics } },
+    .{ .name = "llvmpipe", .backend = .vulkan, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count, .binding_arrays, .depth_clip_control, .clip_distances, .dual_source_blending, .shader_f16, .shader_int64, .shader_int64_atomics } },
     .{ .name = "Arc(TM) 140T", .backend = .vulkan, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .texture_formats_tier1, .texture_formats_tier2, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count, .binding_arrays, .depth_clip_control, .clip_distances, .dual_source_blending, .shader_f16, .subgroups, .shader_int64 }, .absent = &.{.shader_int64_atomics} },
     .{ .name = "Arc(TM) 140T", .backend = .vulkan, .android = true, .features = &.{ .timestamp_query, .texture_formats_tier1, .texture_formats_tier2, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count, .depth_clip_control, .clip_distances, .dual_source_blending, .shader_f16, .shader_int64 }, .absent = &.{ .timestamp_query_inside_passes, .binding_arrays, .shader_int64_atomics } },
     .{ .name = "Arc(TM) 140T", .backend = .d3d12, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .texture_formats_tier1, .texture_formats_tier2, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count, .binding_arrays, .depth_clip_control, .clip_distances, .dual_source_blending, .shader_f16, .subgroups, .shader_int64 }, .absent = &.{.shader_int64_atomics} },

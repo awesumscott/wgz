@@ -208,6 +208,7 @@ pub const VertexFormat = enum(u32) {
     uint8x4 = c.WGPUVertexFormat_Uint8x4,
     unorm8x4 = c.WGPUVertexFormat_Unorm8x4,
     uint16x2 = c.WGPUVertexFormat_Uint16x2,
+    float16x2 = c.WGPUVertexFormat_Float16x2,
     float32 = c.WGPUVertexFormat_Float32,
     float32x2 = c.WGPUVertexFormat_Float32x2,
     float32x3 = c.WGPUVertexFormat_Float32x3,

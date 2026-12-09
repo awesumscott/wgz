@@ -60,8 +60,8 @@ pub const Features = struct {
     /// `VK_KHR_shader_float16_int8` (false without the extension).
     shader_float16: bool = false,
     /// `storageBuffer16BitAccess`, `uniformAndStorageBuffer16BitAccess` and `storageInputOutput16`
-    /// (`VkPhysicalDevice16BitStorageFeatures`, core in Vulkan 1.1), for `shader_f16`: f16 in storage and uniform buffers and at
-    /// a location.
+    /// (`VkPhysicalDevice16BitStorageFeatures`, core in Vulkan 1.1). The first two are for `shader_f16`: f16 in storage and
+    /// uniform buffers. An f16 at a location goes through f32, so `storageInputOutput16` is read but neither needed nor enabled.
     storage_buffer_16bit_access: bool = false,
     uniform_and_storage_buffer_16bit_access: bool = false,
     storage_input_output_16: bool = false,
@@ -388,8 +388,8 @@ pub fn deviceType(t: vc.VkPhysicalDeviceType) adapter_mod.DeviceType {
 /// from N7 `multi_draw_indirect` (`multiDrawIndirect`) and with it `multi_draw_indirect_count` (Vulkan 1.2's `drawIndirectCount`);
 /// from N8 `binding_arrays` (`shaderSampledImageArrayNonUniformIndexing` and `VK_EXT_robustness2`'s `nullDescriptor`); from N11
 /// `depth_clip_control` (`depthClamp`), `clip_distances` (`shaderClipDistance`) and `dual_source_blending` (`dualSrcBlend`), all
-/// Vulkan 1.0 features, so on the 1.1 path too; from N12 `shader_f16` (`shaderFloat16` and the three 16-bit storage features,
-/// which lavapipe's `storageInputOutput16` lacks), on the 1.1 path too; from N13 `subgroups` (every operation of WGSL's subgroup and
+/// Vulkan 1.0 features, so on the 1.1 path too; from N12 `shader_f16` (`shaderFloat16` and the two 16-bit buffer access features;
+/// an f16 location goes through f32, so lavapipe, which lacks `storageInputOutput16`, has it), on the 1.1 path too; from N13 `subgroups` (every operation of WGSL's subgroup and
 /// quad functions in compute and fragment shaders, from `VkPhysicalDeviceSubgroupProperties`, core in Vulkan 1.1 and with no feature
 /// to enable, so on the 1.1 path too); from N14b `shader_int64` (`shaderInt64`, a Vulkan 1.0 feature, so on the 1.1 path too) and
 /// `shader_int64_atomics` (with it `shaderBufferInt64Atomics` and `shaderSharedInt64Atomics`, Vulkan 1.2's, or
@@ -423,7 +423,7 @@ pub fn featuresFor(d: *const Description) FeatureSet {
     if (d.features.shader_clip_distance) set.insert(.clip_distances);
     if (d.features.dual_src_blend) set.insert(.dual_source_blending);
     const f = d.features;
-    if (f.shader_float16 and f.storage_buffer_16bit_access and f.uniform_and_storage_buffer_16bit_access and f.storage_input_output_16) set.insert(.shader_f16);
+    if (f.shader_float16 and f.storage_buffer_16bit_access and f.uniform_and_storage_buffer_16bit_access) set.insert(.shader_f16);
     if (d.subgroup.complete()) set.insert(.subgroups);
     if (f.shader_int64) {
         set.insert(.shader_int64);
@@ -749,15 +749,18 @@ test "float32-filterable, float32-blendable and bgra8unorm-storage follow the fo
     try testing.expect(!featuresFor(&d).contains(.bgra8_unorm_storage));
 }
 
-test "shader-f16 is reported where shaderFloat16 and the three 16-bit storage features all are" {
+test "shader-f16 is reported where shaderFloat16 and the two 16-bit buffer access features are, whatever storageInputOutput16 says" {
     var d = testDesc("a", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
     try testing.expect(featuresFor(&d).contains(.shader_f16));
-    // Each one short: lavapipe has no storageInputOutput16, for one.
-    inline for (.{ "shader_float16", "storage_buffer_16bit_access", "uniform_and_storage_buffer_16bit_access", "storage_input_output_16" }) |name| {
+    // Each one short.
+    inline for (.{ "shader_float16", "storage_buffer_16bit_access", "uniform_and_storage_buffer_16bit_access" }) |name| {
         var short = d;
         @field(short.features, name) = false;
         try testing.expect(!featuresFor(&short).contains(.shader_f16));
     }
+    // An f16 at a location is an f32 one on the wire: lavapipe has no storageInputOutput16, and has the feature.
+    d.features.storage_input_output_16 = false;
+    try testing.expect(featuresFor(&d).contains(.shader_f16));
 }
 
 test "the texture format tiers follow the format table and shaderStorageImageExtendedFormats, and imply what they need" {

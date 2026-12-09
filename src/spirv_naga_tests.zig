@@ -177,11 +177,6 @@ const naga_refuses = [_]struct { case: []const u8, message: []const u8, reason: 
         .reason = workgroup_reason,
     },
     .{
-        .case = "interface/f16_locations",
-        .message = "unsupported capability StorageInputOutput16",
-        .reason = "an f16 location needs the StorageInputOutput16 capability (core in SPIR-V 1.3, as Vulkan's storageInputOutput16 feature), which naga's SPIR-V front end does not know",
-    },
-    .{
         .case = "builtins/accept_synchronization_functions",
         .message = workgroup_refusal,
         .reason = workgroup_reason,

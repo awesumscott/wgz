@@ -1634,6 +1634,11 @@ const Emitter = struct {
         }
     }
 
+    /// Whether `io` is an f16 location, which travels as f32.
+    fn viaF32(e: *const Emitter, io: interface.Io) bool {
+        return io.kind == .location and e.pool.holdsF16(io.type);
+    }
+
     fn isMask(io: interface.Io) bool {
         return io.kind == .builtin and io.kind.builtin == .sample_mask;
     }
@@ -1641,8 +1646,9 @@ const Emitter = struct {
     /// An `Input` or `Output` variable for `io`, with its decorations.
     fn ioVar(e: *Emitter, ep: *const ir.EntryPoint, f: *const ir.Function, io: interface.Io, sc: spec.StorageClass) Allocator.Error!IoVar {
         const mask = isMask(io);
-        const value_ty = try e.tyId(io.type, .plain);
-        if (e.pool.holdsF16(io.type)) try e.b.capability(.StorageInputOutput16);
+        // An f16 location is an f32 one on the wire, converted in the wrapper, as Tint and naga do: so `StorageInputOutput16`,
+        // which lavapipe lacks, is not needed, and a 32-bit vertex format or colour target is what the pipeline binds.
+        const value_ty = if (e.viaF32(io)) try e.withScalarType(io.type, .f32) else try e.tyId(io.type, .plain);
         const ty = if (mask) try e.typeInst(.TypeArray, &.{ value_ty, try e.constU32(1) }) else value_ty;
         const id = e.b.newId();
         try e.b.put(&e.b.globals, .Variable, &.{ try e.pointerTo(sc, ty), id, @backingInt(sc) });
@@ -1719,12 +1725,23 @@ const Emitter = struct {
     fn ioLoad(e: *Emitter, body: *Words, v: IoVar) Allocator.Error!Id {
         const ptr = try e.ioPointer(body, v, .Input);
         const id = e.b.newId();
-        try e.b.put(body, .Load, &.{ try e.tyId(v.io.type, .plain), id, ptr });
-        return id;
+        if (!e.viaF32(v.io)) {
+            try e.b.put(body, .Load, &.{ try e.tyId(v.io.type, .plain), id, ptr });
+            return id;
+        }
+        try e.b.put(body, .Load, &.{ try e.withScalarType(v.io.type, .f32), id, ptr });
+        const narrow = e.b.newId();
+        try e.b.put(body, .FConvert, &.{ try e.tyId(v.io.type, .plain), narrow, id });
+        return narrow;
     }
 
     fn ioStore(e: *Emitter, body: *Words, v: IoVar, id: Id) Allocator.Error!void {
-        try e.b.put(body, .Store, &.{ try e.ioPointer(body, v, .Output), id });
+        var stored = id;
+        if (e.viaF32(v.io)) {
+            stored = e.b.newId();
+            try e.b.put(body, .FConvert, &.{ try e.withScalarType(v.io.type, .f32), stored, id });
+        }
+        try e.b.put(body, .Store, &.{ try e.ioPointer(body, v, .Output), stored });
     }
 };
 

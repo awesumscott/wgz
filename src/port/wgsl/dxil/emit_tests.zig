@@ -1397,14 +1397,15 @@ test "f16 operators and built-in functions are half instructions and the .f16 ov
         "@dx.op.dot3.f16(i32 55, ",                                 "@dx.op.dot4.f16(i32 56, ",
         "frem half %",                                              "fdiv half %",
         "fsub half -0, %",                                          "fcmp olt half %",
-        "half -1.57,",                                              "@dx.op.loadInput.f16(i32 4, i32 0, i32 0, i8 2, i32 undef)",
-        "@dx.op.storeOutput.f16(i32 5, i32 0, i32 0, i8 3, half %",
+        "half -1.57,",                                              "@dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 2, i32 undef)",
+        "@dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 3, float %", "fptrunc float %",
+        "fpext half %",
     });
-    // Nothing goes through f32.
-    try expectNoLines(e.listing, &.{"float"});
+    // Only the IO goes through f32: the arithmetic and the 16-bit operations are half.
+    try expectNoLines(e.listing, &.{ "fadd float", "fmul float", "fdiv float", "@dx.op.unary.f32", "@dx.op.binary.f32", "@dx.op.loadInput.f16", "@dx.op.storeOutput.f16" });
 }
 
-test "f16 IO is 16-bit signature elements: F16 in the module, float16 in ISG1, OSG1 and PSV0" {
+test "f16 IO is 32-bit signature elements, narrowed after the load and widened before the store: F32 in the module, float32 in ISG1, OSG1 and PSV0" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const e = try emitOne(arena.allocator(),
@@ -1412,14 +1413,15 @@ test "f16 IO is 16-bit signature elements: F16 in the module, float16 in ISG1, O
         \\struct O { @builtin(position) p: vec4f, @location(0) c: vec2h }
         \\@vertex fn vs(@location(0) a: vec2h) -> O { return O(vec4f(vec2f(a), 0.0, 1.0), a); }
     );
-    // ISG1's one element and OSG1's second (LOC0 after SV_Position) record DxilProgramSigCompType Float16 (6).
-    try std.testing.expectEqual(@as(u8, 6), e.parts.part("ISG1").?[8 + 16]);
+    // ISG1's one element and OSG1's second (LOC0 after SV_Position) record DxilProgramSigCompType Float32 (3), as Tint's do.
+    try std.testing.expectEqual(@as(u8, 3), e.parts.part("ISG1").?[8 + 16]);
     try std.testing.expectEqual(@as(u8, 3), e.parts.part("OSG1").?[8 + 16]);
-    try std.testing.expectEqual(@as(u8, 6), e.parts.part("OSG1").?[8 + 32 + 16]);
+    try std.testing.expectEqual(@as(u8, 3), e.parts.part("OSG1").?[8 + 32 + 16]);
     // PSV0's first element, the input, too.
-    try std.testing.expectEqual(@as(u8, 6), psvElements(e)[12]);
-    // The module's elements: component type F16 (8).
-    try expectLines(e.listing, &.{ "@dx.op.loadInput.f16(i32 4, i32 0, i32 0, i8 1, i32 undef)", "@dx.op.storeOutput.f16(i32 5, i32 1, i32 0, i8 1, half %", "fpext half %", "i8 8" });
+    try std.testing.expectEqual(@as(u8, 3), psvElements(e)[12]);
+    // The module's elements are 32-bit: the input is loaded as f32 and narrowed, the output widened and stored as f32.
+    try expectLines(e.listing, &.{ "@dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 1, i32 undef)", "fptrunc float %", "fpext half %", "@dx.op.storeOutput.f32(i32 5, i32 1, i32 0, i8 1, float %" });
+    try expectNoLines(e.listing, &.{ "@dx.op.loadInput.f16", "@dx.op.storeOutput.f16" });
 }
 
 test "f16 in a storage buffer is read and written with the 16-bit raw buffer operations, never a 32-bit read-modify-write" {
