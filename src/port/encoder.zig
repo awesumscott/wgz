@@ -229,6 +229,10 @@ pub fn indirectScopeConflict(l: *const layout_mod.PipelineLayout, groups: *const
     return null;
 }
 
+fn containsBuffer(list: []const *const Buffer, buf: *const Buffer) bool {
+    return std.mem.indexOfScalar(*const Buffer, list, buf) != null;
+}
+
 /// The queries of `set` that passes recorded so far write.
 const WrittenQueries = struct {
     set: *QuerySet,
@@ -959,6 +963,10 @@ pub const RenderPassEncoder = struct {
     occlusion_open: ?u32 = null,
     /// The 4-byte slots of immediates `setImmediates` has set in this pass.
     immediate_slots: u32 = 0,
+    /// The buffers the pass's draws have bound for writing, and those its indirect draws have read, in the encoder's arena (in
+    /// validating builds): a render pass is one usage scope, so a buffer is in both only by a conflict.
+    scope_written: std.ArrayList(*const Buffer) = .empty,
+    scope_indirect: std.ArrayList(*const Buffer) = .empty,
 
     pub const kind: object.Kind = .render_pass_encoder;
 
@@ -1113,11 +1121,47 @@ pub const RenderPassEncoder = struct {
         enc.commands.appendAssumeCapacity(.{ .set_stencil_reference = reference });
     }
 
+    /// Why the groups the pipeline `l` binds write a buffer an earlier indirect draw of the pass read as arguments (the pass is one
+    /// usage scope; `bind_group.scopeConflict` sees one draw's groups), or null. Validation's.
+    fn scopeWriteProblem(self: *const RenderPassEncoder, l: *const layout_mod.PipelineLayout) ?events.Message {
+        if (!errors.validation) return null;
+        for (l.groups, 0..) |_, i| for (self.groups[i].?.bound) |b| switch (b.res) {
+            .buffer => |x| if (x.writesIn(.render) and containsBuffer(self.scope_indirect.items, x.buffer)) {
+                return .print("binding {d} of group {d} writes a buffer that an earlier indirect draw of the pass reads", .{ b.binding, i });
+            },
+            else => {},
+        };
+        return null;
+    }
+
+    /// Notes the buffers the draw's groups bind for writing and the indirect buffers `read`, for the pass's later draws. False, with
+    /// the encoder failed, when out of memory. Validation's.
+    fn noteScope(self: *RenderPassEncoder, l: *const layout_mod.PipelineLayout, read: []const *const Buffer) bool {
+        if (!errors.validation) return true;
+        const a = self.encoder.arena.allocator();
+        for (l.groups, 0..) |_, i| for (self.groups[i].?.bound) |b| switch (b.res) {
+            .buffer => |x| if (x.writesIn(.render) and !containsBuffer(self.scope_written.items, x.buffer)) {
+                self.scope_written.append(a, x.buffer) catch return self.noteFailed();
+            },
+            else => {},
+        };
+        for (read) |buf| if (!containsBuffer(self.scope_indirect.items, buf)) {
+            self.scope_indirect.append(a, buf) catch return self.noteFailed();
+        };
+        return true;
+    }
+
+    fn noteFailed(self: *RenderPassEncoder) bool {
+        self.encoder.stop(.out_of_memory, .init("out of memory"));
+        return false;
+    }
+
     /// Why a draw cannot be made with the pipeline, groups and buffers set so far, or null. `count` is the vertices of a plain draw
     /// from `first` or the indices of an indexed one. A draw of nothing is checked only for what is set.
     fn drawProblem(self: *RenderPassEncoder, indexed: bool, count: u32, first: u32, first_instance: u32, instances: u32) ?events.Message {
         const p = self.pipeline orelse return .init("no pipeline is set");
         if (groupsProblem(p.layout.?, &self.groups, .render)) |m| return m;
+        if (self.scopeWriteProblem(p.layout.?)) |m| return m;
         if (errors.validation) if (immediatesProblem(p.immediate_slots, self.immediate_slots)) |m| return m;
         if (errors.validation) if (attachmentConflict(p.layout.?, &self.groups, self.colors, self.depth)) |m| return m;
         const something = count != 0 and instances != 0;
@@ -1140,6 +1184,7 @@ pub const RenderPassEncoder = struct {
         if (!self.live(op)) return;
         const enc = self.encoder;
         if (self.drawProblem(false, vertex_count, first_vertex, first_instance, instance_count)) |m| return enc.stop(.validation, .print(op ++ ": {s}", .{m.text()}));
+        if (!self.noteScope(self.pipeline.?.layout.?, &.{})) return;
         if (vertex_count == 0 or instance_count == 0) return;
         if (!enc.reserve(0)) return;
         enc.commands.appendAssumeCapacity(.{ .draw = .{ .vertex_count = vertex_count, .instance_count = instance_count, .first_vertex = first_vertex, .first_instance = first_instance } });
@@ -1151,6 +1196,7 @@ pub const RenderPassEncoder = struct {
         if (!self.live(op)) return;
         const enc = self.encoder;
         if (self.drawProblem(true, index_count, first_index, first_instance, instance_count)) |m| return enc.stop(.validation, .print(op ++ ": {s}", .{m.text()}));
+        if (!self.noteScope(self.pipeline.?.layout.?, &.{})) return;
         if (index_count == 0 or instance_count == 0) return;
         if (!enc.reserve(0)) return;
         enc.commands.appendAssumeCapacity(.{ .draw_indexed = .{ .index_count = index_count, .instance_count = instance_count, .first_index = first_index, .base_vertex = base_vertex, .first_instance = first_instance } });
@@ -1201,6 +1247,12 @@ pub const RenderPassEncoder = struct {
             if (indirectProblem(enc.device, cnt.buffer, cnt.offset, 4)) |m| return enc.stop(.validation, .print(op ++ ": the count buffer: {s}", .{m.text()}));
             if (indirectScopeConflict(p.layout.?, &self.groups, cnt.buffer, .render)) |m| return enc.stop(.validation, .print(op ++ ": the count buffer: {s}", .{m.text()}));
         }
+        if (errors.validation) {
+            if (containsBuffer(self.scope_written.items, i.buffer)) return enc.stop(.validation, .print(op ++ ": an earlier draw of the pass writes the buffer, which the call reads as indirect arguments", .{}));
+            if (i.count) |cnt| if (containsBuffer(self.scope_written.items, cnt.buffer)) return enc.stop(.validation, .print(op ++ ": an earlier draw of the pass writes the count buffer, which the call reads", .{}));
+        }
+        const read: []const *const Buffer = if (i.count) |cnt| &.{ i.buffer, cnt.buffer } else &.{i.buffer};
+        if (!self.noteScope(p.layout.?, read)) return;
         if (i.max == 0) return;
         enc.recordIndirect(@unionInit(Command, if (indexed) "draw_indexed_indirect" else "draw_indirect", i), i.buffer, if (i.count) |cnt| cnt.buffer else null);
     }

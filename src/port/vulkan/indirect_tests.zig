@@ -693,3 +693,70 @@ test "a pass whose multi-draw jobs need more words than a u32 holds is refused a
     s.deinit();
     try rig.deinit();
 }
+
+test "a buffer a draw of the pass writes is not read as indirect arguments later in the pass, nor the reverse: one usage scope" {
+    if (!errors_mod.validation) return error.SkipZigTest;
+    var rig: Rig = undefined;
+    try rig.init(.{});
+    const s: Scene = .init(&rig);
+    // A pipeline whose fragment stage writes a storage buffer at group 0, binding 0.
+    const fragment_resources = [_]abi.WgzResource{ct.res(0, 0, .storage_buffer, 4)};
+    const entries = [_]abi.WgzEntryPoint{
+        rt.stage("vs", c.WGPUShaderStage_Vertex, &.{}, &position_in, &varying),
+        rt.stage("fs", c.WGPUShaderStage_Fragment, &fragment_resources, &varying, &varying),
+    };
+    const mod = rt.moduleOf(&rig, &entries);
+    const bgl = ct.bglOf(&rig, &.{ct.bglEntry(0, c.WGPUShaderStage_Fragment, c.WGPUBufferBindingType_Storage)});
+    const pl = ct.plOf(&rig, &.{bgl});
+    var d: rt.Desc = undefined;
+    d.init(mod, pl);
+    const writer = rt.pipelineOf(&rig, &d);
+    const args = argsBuffer(&rig, indirect_usage | c.WGPUBufferUsage_Storage, &.{ 3, 1, 0, 0 });
+    const group = ct.groupOf(&rig, bgl, &.{ct.bufEntry(0, args, 0, whole)});
+    const draws = [_]struct { writes_first: bool, err: []const u8 }{
+        // Draw 1 writes the buffer; draw 2, whose groups do not bind it, reads it as arguments.
+        .{ .writes_first = true, .err = "an earlier draw of the pass writes the buffer, which the call reads as indirect arguments" },
+        // Draw 1 reads it as arguments; draw 2 writes it.
+        .{ .writes_first = false, .err = "binding 0 of group 0 writes a buffer that an earlier indirect draw of the pass reads" },
+    };
+    for (draws) |case| {
+        const enc = rig.encoder();
+        const pass = s.begin(enc, false);
+        if (case.writes_first) {
+            port.wgpuRenderPassEncoderSetPipeline(pass, writer);
+            port.wgpuRenderPassEncoderSetBindGroup(pass, 0, group, 0, null);
+            port.wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
+            port.wgpuRenderPassEncoderSetPipeline(pass, s.pipe);
+            port.wgpuRenderPassEncoderDrawIndirect(pass, args, 0);
+        } else {
+            port.wgpuRenderPassEncoderDrawIndirect(pass, args, 0);
+            port.wgpuRenderPassEncoderSetPipeline(pass, writer);
+            port.wgpuRenderPassEncoderSetBindGroup(pass, 0, group, 0, null);
+            port.wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
+        }
+        endPass(pass);
+        try expectContains(rt.finishError(&rig, enc), case.err);
+    }
+    // The same two calls in two passes of one encoder are two scopes.
+    for ([_]bool{ true, false }) |writes_first| {
+        const enc = rig.encoder();
+        for ([_]bool{ writes_first, !writes_first }) |writes| {
+            const pass = s.begin(enc, false);
+            if (writes) {
+                port.wgpuRenderPassEncoderSetPipeline(pass, writer);
+                port.wgpuRenderPassEncoderSetBindGroup(pass, 0, group, 0, null);
+                port.wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
+            } else port.wgpuRenderPassEncoderDrawIndirect(pass, args, 0);
+            endPass(pass);
+        }
+        try t.expectEqualStrings("", rt.finishError(&rig, enc));
+    }
+    port.wgpuBindGroupRelease(group);
+    port.wgpuBufferRelease(args);
+    port.wgpuRenderPipelineRelease(writer);
+    port.wgpuPipelineLayoutRelease(pl);
+    port.wgpuBindGroupLayoutRelease(bgl);
+    port.wgpuShaderModuleRelease(mod);
+    s.deinit();
+    try rig.deinit();
+}
