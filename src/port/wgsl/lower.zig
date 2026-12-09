@@ -43,7 +43,28 @@ pub fn lower(gpa: Allocator, tree: ast.Ast, res: resolve.Resolution, checked: ch
 }
 
 /// A scalar constant by type and bits, for sharing equal ones.
-const ScalarKey = struct { type: TypeId, bits: u32 };
+const ScalarKey = struct { type: TypeId, bits: u64 };
+
+/// The integer `n` as a value of the integer scalar type `scalar` (`-1` only for a signed one).
+fn intOf(scalar: TypeId, n: i64) Value {
+    return switch (scalar) {
+        .i32 => .{ .i32 = @intCast(n) },
+        .u32 => .{ .u32 = @intCast(n) },
+        .i64 => .{ .i64 = n },
+        else => .{ .u64 = @intCast(n) },
+    };
+}
+
+/// Whether the integer value `v` is `n`.
+fn isIntegerValue(v: Value, n: i64) bool {
+    return switch (v) {
+        .i32 => |x| x == n,
+        .u32 => |x| x == n,
+        .i64 => |x| x == n,
+        .u64 => |x| n >= 0 and x == n,
+        else => false,
+    };
+}
 
 const Lowerer = struct {
     gpa: Allocator,
@@ -158,11 +179,13 @@ const Lowerer = struct {
 
     /// The constant `v` of type `ty`; equal scalars share one entry.
     fn constant(l: *Lowerer, ty: TypeId, v: Value) Error!ir.ConstId {
-        const bits: ?u32 = switch (v) {
+        const bits: ?u64 = switch (v) {
             .bool => |x| @intFromBool(x),
-            .i32 => |x| @bitCast(x),
+            .i32 => |x| @as(u32, @bitCast(x)),
             .u32 => |x| x,
-            .f32 => |x| @bitCast(x),
+            .i64 => |x| @bitCast(x),
+            .u64 => |x| x,
+            .f32 => |x| @as(u32, @bitCast(x)),
             .f16 => |x| @as(u16, @bitCast(x)),
             else => null,
         };
@@ -320,7 +343,7 @@ const Lowerer = struct {
                 const ptr = try l.natural(d.lhs);
                 const cur = try l.load(ptr, span);
                 const ty = l.typeOf(cur);
-                const one = try l.constInst(ty, if (ty == .i32) .{ .i32 = 1 } else .{ .u32 = 1 }, span);
+                const one = try l.constInst(ty, intOf(ty, 1), span);
                 const op: ir.BinaryOp = if (l.tree.tag(node) == .increment) .add else .sub;
                 const next = try l.emit(ty, span, .{ .binary = .{ .op = op, .lhs = cur, .rhs = one } });
                 _ = try l.emit(null, span, .{ .store = .{ .ptr = ptr, .value = next } });
@@ -456,7 +479,7 @@ const Lowerer = struct {
         }
         // WGSL defines what SPIR-V leaves undefined: integer division by zero, overflow, and shifts by the bit width or more.
         if ((op == .div or op == .rem) and !l.pool.isFloat(l.pool.scalarOf(l.typeOf(rhs)).?)) rhs = try l.safeDivisor(lhs, rhs, span);
-        if (op == .shl or op == .shr) rhs = try l.shiftAmount(rhs, span);
+        if (op == .shl or op == .shr) rhs = try l.shiftAmount(l.typeOf(lhs), rhs, span);
         return l.emit(resolution.result, span, .{ .binary = .{ .op = ir.BinaryOp.fromWgsl(op).?, .lhs = lhs, .rhs = rhs } });
     }
 
@@ -493,44 +516,55 @@ const Lowerer = struct {
     /// which makes `lhs / rhs` be `lhs` and `lhs % rhs` be 0, as WGSL says.
     fn safeDivisor(l: *Lowerer, lhs: InstId, rhs: InstId, span: source.Span) Error!InstId {
         const ty = l.typeOf(rhs);
-        const signed = l.pool.scalarOf(ty).? == .i32;
+        const scalar = l.pool.scalarOf(ty).?;
+        const signed = scalar == .i32 or scalar == .i64;
         if (l.constScalar(rhs)) |c| {
-            if (if (signed) c.i32 != 0 and c.i32 != -1 else c.u32 != 0) return rhs;
+            if (!isIntegerValue(c, 0) and !(signed and isIntegerValue(c, -1))) return rhs;
         }
         const flag = try l.boolLike(ty);
-        const one: Value = if (signed) .{ .i32 = 1 } else .{ .u32 = 1 };
-        const none: Value = if (signed) .{ .i32 = 0 } else .{ .u32 = 0 };
+        const one = intOf(scalar, 1);
+        const none = intOf(scalar, 0);
         var bad = try l.emit(flag, span, .{ .binary = .{ .op = .eq, .lhs = rhs, .rhs = try l.shaped(ty, none, span) } });
         if (signed) {
-            const minus_one = try l.emit(flag, span, .{ .binary = .{ .op = .eq, .lhs = rhs, .rhs = try l.shaped(ty, .{ .i32 = -1 }, span) } });
-            const most_negative = try l.emit(flag, span, .{ .binary = .{ .op = .eq, .lhs = lhs, .rhs = try l.shaped(ty, .{ .i32 = std.math.minInt(i32) }, span) } });
+            const minus_one = try l.emit(flag, span, .{ .binary = .{ .op = .eq, .lhs = rhs, .rhs = try l.shaped(ty, intOf(scalar, -1), span) } });
+            const most_negative = try l.emit(flag, span, .{ .binary = .{ .op = .eq, .lhs = lhs, .rhs = try l.shaped(ty, if (scalar == .i64) .{ .i64 = std.math.minInt(i64) } else .{ .i32 = std.math.minInt(i32) }, span) } });
             const overflow = try l.emit(flag, span, .{ .binary = .{ .op = .bit_and, .lhs = minus_one, .rhs = most_negative } });
             bad = try l.emit(flag, span, .{ .binary = .{ .op = .bit_or, .lhs = bad, .rhs = overflow } });
         }
         return l.emit(ty, span, .{ .select = .{ .cond = bad, .if_true = try l.shaped(ty, one, span), .if_false = rhs } });
     }
 
-    /// A shift amount reduced modulo the bit width (32), unless it is a constant below it.
-    fn shiftAmount(l: *Lowerer, amount: InstId, span: source.Span) Error!InstId {
-        if (l.constScalar(amount)) |c| if (c.u32 < 32) return amount;
+    /// A shift amount reduced modulo the bit width (32, or 64 for the 64-bit integers) of the shifted operand's type `operand_ty`,
+    /// unless it is a constant below it.
+    fn shiftAmount(l: *Lowerer, operand_ty: TypeId, amount: InstId, span: source.Span) Error!InstId {
+        const scalar = l.pool.scalarOf(operand_ty).?;
+        const bits: u32 = if (scalar == .i64 or scalar == .u64) 64 else 32;
+        if (l.constScalar(amount)) |c| if (c == .u32 and c.u32 < bits) return amount;
         const ty = l.typeOf(amount);
-        return l.emit(ty, span, .{ .binary = .{ .op = .bit_and, .lhs = amount, .rhs = try l.shaped(ty, .{ .u32 = 31 }, span) } });
+        return l.emit(ty, span, .{ .binary = .{ .op = .bit_and, .lhs = amount, .rhs = try l.shaped(ty, .{ .u32 = bits - 1 }, span) } });
     }
 
-    /// `i32(x)` and `u32(x)` for a float `x`: out-of-range values saturate, as WGSL says (SPIR-V leaves them undefined). NaN, whose
+    /// `i32(x)`, `u32(x)`, `i64(x)` and `u64(x)` for a float `x`: out-of-range values saturate, as WGSL says (SPIR-V leaves them undefined). NaN, whose
     /// result WGSL leaves indeterminate, is tested with `x == x` and made 0; without `SignedZeroInfNanPreserve` a driver may fold
     /// that test (DXC does), so 0 is what the interpreter and lavapipe give, not a guarantee.
     fn floatToInteger(l: *Lowerer, x: InstId, ty: TypeId, span: source.Span) Error!InstId {
         const float_ty = l.typeOf(x);
         const flag = try l.boolLike(float_ty);
-        const signed = l.pool.scalarOf(ty).? == .i32;
+        const target = l.pool.scalarOf(ty).?;
+        const signed = target == .i32 or target == .i64;
+        const wide = target == .i64 or target == .u64;
         const ordered = try l.emit(flag, span, .{ .binary = .{ .op = .eq, .lhs = x, .rhs = x } });
         const clean = try l.emit(float_ty, span, .{ .select = .{ .cond = ordered, .if_true = x, .if_false = try l.shaped(float_ty, .{ .f32 = 0 }, span) } });
         // The largest float below the integer limit is what the convert may take; the limit itself and above is the maximum.
-        const low: f32 = if (signed) -2147483648.0 else 0.0;
-        const high: f32 = if (signed) 2147483520.0 else 4294967040.0;
-        const limit: f32 = if (signed) 2147483648.0 else 4294967296.0;
-        const maximum: Value = if (signed) .{ .i32 = std.math.maxInt(i32) } else .{ .u32 = std.math.maxInt(u32) };
+        const low: f32 = if (signed) (if (wide) -9223372036854775808.0 else -2147483648.0) else 0.0;
+        const high: f32 = if (wide) (if (signed) 9223371487098961920.0 else 18446742974197923840.0) else (if (signed) 2147483520.0 else 4294967040.0);
+        const limit: f32 = if (wide) (if (signed) 9223372036854775808.0 else 18446744073709551616.0) else (if (signed) 2147483648.0 else 4294967296.0);
+        const maximum: Value = switch (target) {
+            .i32 => .{ .i32 = std.math.maxInt(i32) },
+            .u32 => .{ .u32 = std.math.maxInt(u32) },
+            .i64 => .{ .i64 = std.math.maxInt(i64) },
+            else => .{ .u64 = std.math.maxInt(u64) },
+        };
         const args = try l.gpa.dupe(InstId, &.{ clean, try l.shaped(float_ty, .{ .f32 = low }, span), try l.shaped(float_ty, .{ .f32 = high }, span) });
         const clamped = try l.emit(float_ty, span, .{ .builtin = .{ .fn_ = .clamp, .args = args } });
         const converted = try l.emit(ty, span, .{ .convert = clamped });
@@ -757,7 +791,7 @@ const Lowerer = struct {
         if (l.typeOf(v) == ty) return v;
         const target = l.pool.scalarOf(ty).?;
         const source_scalar = l.pool.scalarOf(l.typeOf(v)).?;
-        if (l.pool.isFloat(source_scalar) and (target == .i32 or target == .u32)) {
+        if (l.pool.isFloat(source_scalar) and (target == .i32 or target == .u32 or target == .i64 or target == .u64)) {
             const wide = try l.convertTo(v, try l.withScalar(l.typeOf(v), .f32), span);
             return l.floatToInteger(wide, ty, span);
         }

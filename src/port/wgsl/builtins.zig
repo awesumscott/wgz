@@ -115,7 +115,7 @@ fn isNumeric(pool: *const Pool, s: TypeId) bool {
 }
 
 fn signedOrFloat(pool: *const Pool, s: TypeId) bool {
-    return s == .abstract_int or s == .i32 or pool.isFloat(s);
+    return s == .abstract_int or s == .i32 or s == .i64 or pool.isFloat(s);
 }
 
 /// What the operand type `t` is made of: a scalar, a vector or a matrix of one scalar type.
@@ -127,7 +127,7 @@ const Form = union(enum) {
 
 fn form(pool: *const Pool, t: TypeId) ?Form {
     return switch (pool.get(t)) {
-        .abstract_int, .abstract_float, .bool, .i32, .u32, .f32, .f16 => .{ .scalar = t },
+        .abstract_int, .abstract_float, .bool, .i32, .u32, .f32, .f16, .i64, .u64 => .{ .scalar = t },
         .vec => |v| .{ .vec = .{ .n = v.n, .elem = v.elem } },
         .mat => |m| .{ .mat = .{ .cols = m.cols, .rows = m.rows, .elem = m.elem } },
         else => null,
@@ -398,7 +398,7 @@ pub const Call = struct {
 
 /// Which scalar types the type parameter `T` of an overload may be.
 const Domain = enum {
-    /// `abstract-int`, `abstract-float`, `i32`, `u32`, `f32`, `f16`.
+    /// `abstract-int`, `abstract-float`, `i32`, `u32`, `f32`, `f16`, `i64`, `u64`.
     numeric,
     /// `i32`, `u32`, `f32`, `f16`: an abstract argument becomes the concrete type it defaults to.
     concrete_numeric,
@@ -426,7 +426,7 @@ const Domain = enum {
 /// What the arguments tied to `T` may be: a scalar or vector, vectors only, or `vec3`.
 const Layout = enum { any, vec, vec3 };
 
-const candidates = [_]TypeId{ .abstract_int, .abstract_float, .i32, .u32, .f32, .f16, .bool };
+const candidates = [_]TypeId{ .abstract_int, .abstract_float, .i32, .u32, .f32, .f16, .i64, .u64, .bool };
 
 /// The scalar type `T` that every element in `elems` converts to, the one with the smallest total conversion rank among
 /// those `domain` allows; null when there is none.
@@ -448,7 +448,7 @@ fn pickElem(pool: *const Pool, elems: []const TypeId, domain: Domain) ?TypeId {
 /// The component count of `t` (1 for a scalar), null for anything that is not a scalar or vector.
 fn width(pool: *const Pool, t: TypeId) ?u8 {
     return switch (pool.get(t)) {
-        .abstract_int, .abstract_float, .bool, .i32, .u32, .f32, .f16 => 1,
+        .abstract_int, .abstract_float, .bool, .i32, .u32, .f32, .f16, .i64, .u64 => 1,
         .vec => |v| v.n,
         else => null,
     };
@@ -637,8 +637,8 @@ fn resolveWorkgroupUniformLoad(pool: *const Pool, args: []const TypeId) ?Call {
     return uniform(1, args[0], p.store);
 }
 
-/// The atomic functions: the first argument is a pointer to an `atomic<T>` in `workgroup` or `storage` memory, and `T` is `i32` or
-/// `u32`; the others convert to `T`. `atomicStore` has no result, `atomicCompareExchangeWeak` the struct of the old value and
+/// The atomic functions: the first argument is a pointer to an `atomic<T>` in `workgroup` or `storage` memory, and `T` is `i32`,
+/// `u32`, `i64` or `u64`; the others convert to `T`. `atomicStore` has no result, `atomicCompareExchangeWeak` the struct of the old value and
 /// whether the exchange happened, the rest `T`.
 fn resolveAtomic(pool: *Pool, f: Fn, args: []const TypeId) Allocator.Error!?Call {
     const wants: usize = switch (f) {
@@ -776,7 +776,7 @@ fn resolveTexture(pool: *Pool, f: Fn, args: []const TypeId) Allocator.Error!?Cal
 
 /// What a constructor expression names.
 pub const Target = union(enum) {
-    /// `bool(..)`, `i32(..)`, `u32(..)`, `f32(..)`, `f16(..)`.
+    /// `bool(..)`, `i32(..)`, `u32(..)`, `f32(..)`, `f16(..)`, `i64(..)`, `u64(..)`.
     scalar: TypeId,
     /// `vec3<f32>(..)`, `vec3f(..)` (`elem` given) or `vec3(..)` (`elem` null: inferred).
     vec: struct { n: u8, elem: ?TypeId },
@@ -846,7 +846,7 @@ fn resolveScalar(pool: *const Pool, s: TypeId, args: []const TypeId) Constructed
 /// The scalar components of the arguments of a vector or matrix constructor; null when an argument is not a scalar or vector.
 fn components(pool: *const Pool, args: []const TypeId, out: *std.ArrayList(TypeId), gpa: Allocator) Allocator.Error!bool {
     for (args) |a| switch (pool.get(a)) {
-        .abstract_int, .abstract_float, .bool, .i32, .u32, .f32, .f16 => try out.append(gpa, a),
+        .abstract_int, .abstract_float, .bool, .i32, .u32, .f32, .f16, .i64, .u64 => try out.append(gpa, a),
         .vec => |v| for (0..v.n) |_| try out.append(gpa, v.elem),
         else => return false,
     };

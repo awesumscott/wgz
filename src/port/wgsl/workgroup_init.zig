@@ -270,6 +270,8 @@ fn zeroOf(arena: Allocator, pool: *const types.Pool, ty: TypeId) Allocator.Error
         .bool => return .{ .bool = false },
         .i32 => return .{ .i32 = 0 },
         .u32 => return .{ .u32 = 0 },
+        .i64 => return .{ .i64 = 0 },
+        .u64 => return .{ .u64 = 0 },
         .f32 => return .{ .f32 = 0 },
         .f16 => return .{ .f16 = 0 },
         .vec => |v| return splat(arena, try zeroOf(arena, pool, v.elem), v.n),

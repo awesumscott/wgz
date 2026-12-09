@@ -115,9 +115,11 @@ fn fail(out: Directives, tree: ast.Ast, token: u32, message: []const u8) Directi
     return r;
 }
 
-/// The extension a predeclared name needs, if any: the `f16` types, the subgroup and quad built-in functions, and `binding_array`.
+/// The extension a predeclared name needs, if any: the `f16` types, the subgroup and quad built-in functions, `binding_array` and
+/// the 64-bit integers.
 pub fn gate(name: []const u8) ?Extension {
     if (std.mem.eql(u8, name, "f16")) return .f16;
+    if (std.mem.eql(u8, name, "i64") or std.mem.eql(u8, name, "u64")) return .wgz_shader_int64;
     if (std.mem.eql(u8, name, "binding_array")) return .wgz_binding_arrays;
     if (name.len >= 4 and name[name.len - 1] == 'h' and (std.mem.startsWith(u8, name, "vec") or std.mem.startsWith(u8, name, "mat"))) return .f16;
     if (std.mem.startsWith(u8, name, "subgroup") or std.mem.startsWith(u8, name, "quad")) return .subgroups;
@@ -168,5 +170,6 @@ test "an unknown name is an error at the name, and stops the reading" {
 test "the gated predeclared names" {
     for ([_][]const u8{ "f16", "vec2h", "vec4h", "mat2x2h", "mat4x3h" }) |n| try std.testing.expectEqual(Extension.f16, gate(n).?);
     for ([_][]const u8{ "subgroupAdd", "subgroupBallot", "quadBroadcast", "quadSwapX" }) |n| try std.testing.expectEqual(Extension.subgroups, gate(n).?);
+    for ([_][]const u8{ "i64", "u64" }) |n| try std.testing.expectEqual(Extension.wgz_shader_int64, gate(n).?);
     for ([_][]const u8{ "vec2", "vec2f", "mat2x2f", "f32", "max", "textureSample" }) |n| try std.testing.expectEqual(@as(?Extension, null), gate(n));
 }

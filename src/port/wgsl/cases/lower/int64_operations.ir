@@ -1,0 +1,161 @@
+fn#0 "guarded"(a: i64, b: i64, p: u64, q: u64) -> i64 {
+  %0 = param 0 : i64
+  %1 = param 1 : i64
+  %2 = param 2 : u64
+  %3 = param 3 : u64
+  %4 = const 0li : i64
+  %5 = eq %1 %4 : bool
+  %6 = const -1li : i64
+  %7 = eq %1 %6 : bool
+  %8 = const -9223372036854775808li : i64
+  %9 = eq %0 %8 : bool
+  %10 = bit_and %7 %9 : bool
+  %11 = bit_or %5 %10 : bool
+  %12 = const 1li : i64
+  %13 = select %11 ? %12 : %1 : i64
+  %14 = div %0 %13 : i64
+  %15 = const 0li : i64
+  %16 = eq %1 %15 : bool
+  %17 = const -1li : i64
+  %18 = eq %1 %17 : bool
+  %19 = const -9223372036854775808li : i64
+  %20 = eq %0 %19 : bool
+  %21 = bit_and %18 %20 : bool
+  %22 = bit_or %16 %21 : bool
+  %23 = const 1li : i64
+  %24 = select %22 ? %23 : %1 : i64
+  %25 = rem %0 %24 : i64
+  %26 = add %14 %25 : i64
+  %27 = const 0lu : u64
+  %28 = eq %3 %27 : bool
+  %29 = const 1lu : u64
+  %30 = select %28 ? %29 : %3 : u64
+  %31 = div %2 %30 : u64
+  %32 = convert %31 : i64
+  %33 = add %26 %32 : i64
+  %34 = const 0lu : u64
+  %35 = eq %3 %34 : bool
+  %36 = const 1lu : u64
+  %37 = select %35 ? %36 : %3 : u64
+  %38 = rem %2 %37 : u64
+  %39 = convert %38 : i64
+  %40 = add %33 %39 : i64
+  return %40
+}
+fn#1 "shifts"(a: i64, p: u64, s: u32) -> u64 {
+  %0 = param 0 : i64
+  %1 = param 1 : u64
+  %2 = param 2 : u32
+  %3 = const 63u : u32
+  %4 = bit_and %2 %3 : u32
+  %5 = shl %0 %4 : i64
+  %6 = convert %5 : u64
+  %7 = const 63u : u32
+  %8 = bit_and %2 %7 : u32
+  %9 = shr %1 %8 : u64
+  %10 = bit_xor %6 %9 : u64
+  %11 = const 3u : u32
+  %12 = shl %1 %11 : u64
+  %13 = bit_xor %10 %12 : u64
+  return %13
+}
+fn#2 "from_float"(x: f32, v: vec2<f32>) -> vec2<i64> {
+  %0 = param 0 : f32
+  %1 = param 1 : vec2<f32>
+  %2 = eq %0 %0 : bool
+  %3 = const 0.0f : f32
+  %4 = select %2 ? %0 : %3 : f32
+  %5 = const -9223372000000000000.0f : f32
+  %6 = const 9223371500000000000.0f : f32
+  %7 = clamp %4 %5 %6 : f32
+  %8 = convert %7 : i64
+  %9 = const 9223372000000000000.0f : f32
+  %10 = ge %4 %9 : bool
+  %11 = const 9223372036854775807li : i64
+  %12 = select %10 ? %11 : %8 : i64
+  %13 = access_const %1 [0] : f32
+  %14 = eq %13 %13 : bool
+  %15 = const 0.0f : f32
+  %16 = select %14 ? %13 : %15 : f32
+  %17 = const 0.0f : f32
+  %18 = const 18446743000000000000.0f : f32
+  %19 = clamp %16 %17 %18 : f32
+  %20 = convert %19 : u64
+  %21 = const 18446744000000000000.0f : f32
+  %22 = ge %16 %21 : bool
+  %23 = const 18446744073709551615lu : u64
+  %24 = select %22 ? %23 : %20 : u64
+  %25 = convert %24 : i64
+  %26 = compose %12 %25 : vec2<i64>
+  %27 = eq %1 %1 : vec2<bool>
+  %28 = const splat(0.0f x 2) : vec2<f32>
+  %29 = select %27 ? %1 : %28 : vec2<f32>
+  %30 = const splat(-9223372000000000000.0f x 2) : vec2<f32>
+  %31 = const splat(9223371500000000000.0f x 2) : vec2<f32>
+  %32 = clamp %29 %30 %31 : vec2<f32>
+  %33 = convert %32 : vec2<i64>
+  %34 = const splat(9223372000000000000.0f x 2) : vec2<f32>
+  %35 = ge %29 %34 : vec2<bool>
+  %36 = const splat(9223372036854775807li x 2) : vec2<i64>
+  %37 = select %35 ? %36 : %33 : vec2<i64>
+  %38 = add %26 %37 : vec2<i64>
+  return %38
+}
+fn#3 "widths"(a: i32, b: u32, c: i64, d: u64) -> vec4<u64> {
+  %0 = param 0 : i32
+  %1 = param 1 : u32
+  %2 = param 2 : i64
+  %3 = param 3 : u64
+  %4 = convert %0 : u64
+  %5 = convert %1 : u64
+  %6 = convert %2 : u64
+  %7 = compose %4 %5 %6 %3 : vec4<u64>
+  %8 = convert %2 : i32
+  %9 = convert %8 : u64
+  %10 = convert %3 : u32
+  %11 = convert %10 : u64
+  %12 = const 0lu : u64
+  %13 = const 0lu : u64
+  %14 = compose %9 %11 %12 %13 : vec4<u64>
+  %15 = add %7 %14 : vec4<u64>
+  return %15
+}
+fn#4 "count"(n: u64) -> u64 {
+  local $0 "i" : u64
+  local $1 "k" : i64
+  %0 = param 0 : u64
+  %1 = const 0lu : u64
+  %2 = local_ptr $0 "i" : ptr<function, u64, read_write>
+  store %2 %1
+  %4 = const 1li : i64
+  %5 = local_ptr $1 "k" : ptr<function, i64, read_write>
+  store %5 %4
+  loop {
+    %8 = local_ptr $1 "k" : ptr<function, i64, read_write>
+    %9 = load %8 : i64
+    %10 = const 5li : i64
+    %11 = lt %9 %10 : bool
+    %12 = not %11 : bool
+    if %12 {
+      break
+    } else {
+    }
+    %15 = local_ptr $0 "i" : ptr<function, u64, read_write>
+    %16 = load %15 : u64
+    %17 = local_ptr $1 "k" : ptr<function, i64, read_write>
+    %18 = load %17 : i64
+    %19 = convert %18 : u64
+    %20 = add %16 %19 : u64
+    store %15 %20
+  } continuing {
+    %22 = local_ptr $1 "k" : ptr<function, i64, read_write>
+    %23 = load %22 : i64
+    %24 = const 1li : i64
+    %25 = add %23 %24 : i64
+    store %22 %25
+  }
+  %27 = local_ptr $0 "i" : ptr<function, u64, read_write>
+  %28 = load %27 : u64
+  %29 = add %28 %0 : u64
+  return %29
+}

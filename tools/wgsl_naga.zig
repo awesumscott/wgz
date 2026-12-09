@@ -26,8 +26,9 @@ const Errors = struct {
 /// The features whose naga capabilities the WGSL cases use: `shader-f16`, `clip-distances` and `dual-source-blending` (the
 /// extensions `f16`, `clip_distances` and `dual_source_blending`), and wgpu.h's `WGPUNativeFeature_TextureBindingArray` and
 /// `_SampledTextureAndStorageBufferArrayNonUniformIndexing`, for a `binding_array` of textures or samplers and its non-uniform
-/// index (wgz's `binding_arrays`).
-const oracle_features = [_]gpu.c.WGPUFeatureName{ gpu.c.WGPUFeatureName_ShaderF16, gpu.c.WGPUFeatureName_ClipDistances, gpu.c.WGPUFeatureName_DualSourceBlending, 0x0003_0006, 0x0003_0007 };
+/// index (wgz's `binding_arrays`), and `_ShaderInt64`, `_ShaderInt64AtomicMinMax` and `_ShaderInt64AtomicAllOps`, for `i64`, `u64` and
+/// their atomics (wgz's `shader_int64` and `shader_int64_atomics`).
+const oracle_features = [_]gpu.c.WGPUFeatureName{ gpu.c.WGPUFeatureName_ShaderF16, gpu.c.WGPUFeatureName_ClipDistances, gpu.c.WGPUFeatureName_DualSourceBlending, 0x0003_0006, 0x0003_0007, 0x0003_0026, 0x0003_002C, 0x0003_002D };
 
 fn errorThunk(_: [*c]const gpu.c.WGPUDevice, kind: gpu.c.WGPUErrorType, message: gpu.c.WGPUStringView, ud1: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
     const text = if (message.data) |d| d[0..message.length] else "";
@@ -142,4 +143,20 @@ test "naga accepts a valid module and rejects an invalid one with its full messa
     try emit(&out.writer, verdict(dev, &errors, "bad.wgsl", "fn f() { let x: f32 = 1u; }"));
     try std.testing.expectStringStartsWith(out.written(), "{\"file\":\"ok.wgsl\",\"accept\":true}\n{\"file\":\"bad.wgsl\",\"accept\":false,\"message\":\"");
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "wgsl:1:") != null);
+}
+
+test "the oracle's device takes 64-bit integers and their atomics where the adapter has the features" {
+    var errors: Errors = .{ .gpa = std.testing.allocator };
+    defer errors.text.deinit(std.testing.allocator);
+    var h: wgz.headless = undefined;
+    try h.init(.{});
+    defer h.deinit();
+    const dev = nativeDevice(h.instance, h.adapter, &errors).?;
+    defer dev.deinit();
+    const int64: gpu.c.WGPUFeatureName = 0x0003_0026;
+    const atomics: gpu.c.WGPUFeatureName = 0x0003_002D;
+    if (gpu.c.wgpuAdapterHasFeature(h.adapter.handle, int64) == 0) return error.SkipZigTest;
+    try std.testing.expect(verdict(dev, &errors, "a.wgsl", "var<private> x: u64 = 1lu;\n@compute @workgroup_size(1) fn main() { x += 2lu; }\n").accept);
+    if (gpu.c.wgpuAdapterHasFeature(h.adapter.handle, atomics) == 0) return error.SkipZigTest;
+    try std.testing.expect(verdict(dev, &errors, "b.wgsl", "@group(0) @binding(0) var<storage, read_write> a: atomic<u64>;\n@compute @workgroup_size(1) fn main() { atomicAdd(&a, 1lu); }\n").accept);
 }

@@ -29,6 +29,9 @@ pub const V = union(enum) {
     b: bool,
     i: i32,
     u: u32,
+    /// An `i64` and a `u64`.
+    il: i64,
+    ul: u64,
     f: f32,
     h: f16,
     agg: []V,
@@ -93,6 +96,8 @@ pub const Machine = struct {
             .bool => return .{ .b = false },
             .i32 => return .{ .i = 0 },
             .u32 => return .{ .u = 0 },
+            .i64 => return .{ .il = 0 },
+            .u64 => return .{ .ul = 0 },
             .f32 => return .{ .f = 0 },
             .f16 => return .{ .h = 0 },
             .vec => |t| return mc.repeat(t.elem, t.n),
@@ -124,6 +129,8 @@ pub const Machine = struct {
             .bool => |x| return .{ .b = x },
             .i32 => |x| return .{ .i = x },
             .u32 => |x| return .{ .u = x },
+            .i64 => |x| return .{ .il = x },
+            .u64 => |x| return .{ .ul = x },
             .f16 => |x| return .{ .h = x },
             .composite => |items| {
                 const out = try mc.gpa.alloc(V, items.len);
@@ -277,41 +284,55 @@ pub const Machine = struct {
             .b => |x| if (x) 1 else 0,
             .i => |x| @floatFromInt(x),
             .u => |x| @floatFromInt(x),
+            .il => |x| @floatFromInt(x),
+            .ul => |x| @floatFromInt(x),
             .f => |x| x,
             .h => |x| x,
             else => unreachable,
         };
+        const whole = intValue(v);
         switch (to) {
             .f32 => return .{ .f = as_f },
             // Rounded once from the exact value (an integer through `f64`, which holds every `i32` and `u32`).
-            .f16 => return .{ .h = switch (v) {
-                .i => |x| @floatCast(@as(f64, @floatFromInt(x))),
-                .u => |x| @floatCast(@as(f64, @floatFromInt(x))),
-                else => @floatCast(as_f),
-            } },
-            .bool => return .{ .b = switch (v) {
-                .b => |x| x,
-                .i => |x| x != 0,
-                .u => |x| x != 0,
-                else => as_f != 0,
-            } },
-            .i32 => switch (v) {
-                .f => |x| {
-                    if (std.math.isNan(x) or @as(f64, x) <= -2147483649.0 or x >= 2147483648.0) return trap("f32 {d} to i32 out of range", .{x});
-                    return .{ .i = @intFromFloat(x) };
-                },
-                .u => |x| return .{ .i = @bitCast(x) },
-                else => return .{ .i = @intFromFloat(as_f) },
+            .f16 => return .{ .h = if (whole) |x| @floatCast(@as(f64, @floatFromInt(x))) else @floatCast(as_f) },
+            .bool => return .{ .b = if (whole) |x| x != 0 else as_f != 0 },
+            .i32 => {
+                if (whole) |x| return .{ .i = @truncate(x) };
+                const x = v.f;
+                if (std.math.isNan(x) or @as(f64, x) <= -2147483649.0 or x >= 2147483648.0) return trap("f32 {d} to i32 out of range", .{x});
+                return .{ .i = @intFromFloat(x) };
             },
-            else => switch (v) { // u32
-                .f => |x| {
-                    if (std.math.isNan(x) or x <= -1.0 or x >= 4294967296.0) return trap("f32 {d} to u32 out of range", .{x});
-                    return .{ .u = @intFromFloat(x) };
-                },
-                .i => |x| return .{ .u = @bitCast(x) },
-                else => return .{ .u = @intFromFloat(as_f) },
+            .i64 => {
+                if (whole) |x| return .{ .il = @truncate(x) };
+                const x = v.f;
+                if (std.math.isNan(x) or x < -9223372036854775808.0 or x >= 9223372036854775808.0) return trap("f32 {d} to i64 out of range", .{x});
+                return .{ .il = @intFromFloat(x) };
+            },
+            .u64 => {
+                if (whole) |x| return .{ .ul = @truncate(@as(u128, @bitCast(x))) };
+                const x = v.f;
+                if (std.math.isNan(x) or x <= -1.0 or x >= 18446744073709551616.0) return trap("f32 {d} to u64 out of range", .{x});
+                return .{ .ul = @intFromFloat(x) };
+            },
+            else => { // u32
+                if (whole) |x| return .{ .u = @truncate(@as(u128, @bitCast(x))) };
+                const x = v.f;
+                if (std.math.isNan(x) or x <= -1.0 or x >= 4294967296.0) return trap("f32 {d} to u32 out of range", .{x});
+                return .{ .u = @intFromFloat(x) };
             },
         }
+    }
+
+    /// The integer in `v` as its value (a bool as 0 or 1), null for a float.
+    fn intValue(v: V) ?i128 {
+        return switch (v) {
+            .i => |x| x,
+            .u => |x| x,
+            .il => |x| x,
+            .ul => |x| x,
+            .b => |x| @intFromBool(x),
+            else => null,
+        };
     }
 
     fn unary(mc: *Machine, op: ir.UnaryOp, v: V) Error!V {
@@ -323,11 +344,14 @@ pub const Machine = struct {
         return switch (op) {
             .neg => switch (v) {
                 .i => |x| .{ .i = 0 -% x },
+                .il => |x| .{ .il = 0 -% x },
                 else => like(v, -fl(v)),
             },
             .not => .{ .b = !v.b },
             .complement => switch (v) {
                 .i => |x| .{ .i = ~x },
+                .il => |x| .{ .il = ~x },
+                .ul => |x| .{ .ul = ~x },
                 else => .{ .u = ~v.u },
             },
         };
@@ -456,6 +480,53 @@ fn scalarBinary(op: ir.BinaryOp, a: V, b: V) Error!V {
             .gt => return .{ .b = x > b.u },
             .ge => return .{ .b = x >= b.u },
         },
+        .il => |x| switch (op) {
+            .shl, .shr => {
+                if (b.u >= 64) return trap("shift by {d}", .{b.u});
+                const s: u6 = @intCast(b.u);
+                return .{ .il = if (op == .shl) x << s else x >> s };
+            },
+            .add => return .{ .il = x +% b.il },
+            .sub => return .{ .il = x -% b.il },
+            .mul => return .{ .il = x *% b.il },
+            .div, .rem => {
+                const y = b.il;
+                if (y == 0 or (x == std.math.minInt(i64) and y == -1)) return trap("i64 {s} {d} by {d}", .{ @tagName(op), x, y });
+                return .{ .il = if (op == .div) @divTrunc(x, y) else @rem(x, y) };
+            },
+            .bit_and => return .{ .il = x & b.il },
+            .bit_or => return .{ .il = x | b.il },
+            .bit_xor => return .{ .il = x ^ b.il },
+            .eq => return .{ .b = x == b.il },
+            .ne => return .{ .b = x != b.il },
+            .lt => return .{ .b = x < b.il },
+            .le => return .{ .b = x <= b.il },
+            .gt => return .{ .b = x > b.il },
+            .ge => return .{ .b = x >= b.il },
+        },
+        .ul => |x| switch (op) {
+            .shl, .shr => {
+                if (b.u >= 64) return trap("shift by {d}", .{b.u});
+                const s: u6 = @intCast(b.u);
+                return .{ .ul = if (op == .shl) x << s else x >> s };
+            },
+            .add => return .{ .ul = x +% b.ul },
+            .sub => return .{ .ul = x -% b.ul },
+            .mul => return .{ .ul = x *% b.ul },
+            .div, .rem => {
+                if (b.ul == 0) return trap("u64 {s} {d} by 0", .{ @tagName(op), x });
+                return .{ .ul = if (op == .div) x / b.ul else x % b.ul };
+            },
+            .bit_and => return .{ .ul = x & b.ul },
+            .bit_or => return .{ .ul = x | b.ul },
+            .bit_xor => return .{ .ul = x ^ b.ul },
+            .eq => return .{ .b = x == b.ul },
+            .ne => return .{ .b = x != b.ul },
+            .lt => return .{ .b = x < b.ul },
+            .le => return .{ .b = x <= b.ul },
+            .gt => return .{ .b = x > b.ul },
+            .ge => return .{ .b = x >= b.ul },
+        },
         else => {
             const x = fl(a);
             const y = fl(b);
@@ -482,6 +553,8 @@ fn scalarOrd(a: V, b: V) std.math.Order {
     return switch (a) {
         .i => std.math.order(a.i, b.i),
         .u => std.math.order(a.u, b.u),
+        .il => std.math.order(a.il, b.il),
+        .ul => std.math.order(a.ul, b.ul),
         else => std.math.order(fl(a), fl(b)),
     };
 }
@@ -573,7 +646,8 @@ fn smoothF(a: []const V) V {
 fn absF(a: []const V) V {
     return switch (a[0]) {
         .i => |x| .{ .i = if (x < 0) 0 -% x else x },
-        .u => a[0],
+        .il => |x| .{ .il = if (x < 0) 0 -% x else x },
+        .u, .ul => a[0],
         else => like(a[0], @abs(fl(a[0]))),
     };
 }
@@ -601,6 +675,8 @@ fn builtinOf(mc: *Machine, frame: *Frame, f: ir.BuiltinFn, args: []const ir.Inst
             var sum: V = switch (a[0].agg[0]) {
                 .i => .{ .i = 0 },
                 .u => .{ .u = 0 },
+                .il => .{ .il = 0 },
+                .ul => .{ .ul = 0 },
                 else => |x| like(x, 0),
             };
             for (a[0].agg, a[1].agg) |p, q| sum = try scalarBinary(.add, sum, try scalarBinary(.mul, p, q));
@@ -698,6 +774,8 @@ const Parser = struct {
             .bool => return .{ .b = std.mem.eql(u8, p.token(), "true") },
             .i32 => return .{ .i = try std.fmt.parseInt(i32, std.mem.trimEnd(u8, p.token(), "i"), 10) },
             .u32 => return .{ .u = try std.fmt.parseInt(u32, std.mem.trimEnd(u8, p.token(), "u"), 10) },
+            .i64 => return .{ .il = try std.fmt.parseInt(i64, std.mem.trimEnd(u8, p.token(), "li"), 10) },
+            .u64 => return .{ .ul = try std.fmt.parseInt(u64, std.mem.trimEnd(u8, p.token(), "lu"), 10) },
             .f32 => {
                 const t = p.token();
                 const suffixed = std.mem.endsWith(u8, t, "f") and !std.mem.endsWith(u8, t, "inf");
@@ -812,6 +890,8 @@ pub fn approxEqual(a: V, b: V, tolerance: f32) bool {
         .b => b == .b and a.b == b.b,
         .i => b == .i and a.i == b.i,
         .u => b == .u and a.u == b.u,
+        .il => b == .il and a.il == b.il,
+        .ul => b == .ul and a.ul == b.ul,
         .f => b == .f and floatsAgree(a.f, b.f, tolerance),
         .h => b == .h and floatsAgree(a.h, b.h, tolerance),
         .agg => |items| b == .agg and items.len == b.agg.len and for (items, b.agg) |x, y| {

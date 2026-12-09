@@ -150,7 +150,7 @@ pub const Token = struct {
 pub const Result = struct { tokens: []const Token, diagnostic: ?diag.Diagnostic };
 
 /// The suffix of a numeric literal.
-pub const Suffix = enum { none, i, u, f, h };
+pub const Suffix = enum { none, i, u, f, h, li, lu };
 
 const keywords = std.StaticStringMap(Tag).initComptime(.{
     .{ "alias", .kw_alias },
@@ -217,10 +217,13 @@ pub fn literalSuffix(tag: Tag, lit: []const u8) Suffix {
     if (lit.len == 0) return .none;
     const last = lit[lit.len - 1];
     switch (tag) {
-        .int_literal => return switch (last) {
-            'i' => .i,
-            'u' => .u,
-            else => .none,
+        .int_literal => {
+            const wide = lit.len > 2 and lit[lit.len - 2] == 'l';
+            return switch (last) {
+                'i' => if (wide) .li else .i,
+                'u' => if (wide) .lu else .u,
+                else => .none,
+            };
         },
         .float_literal => {
             const hex = lit.len > 1 and lit[0] == '0' and (lit[1] == 'x' or lit[1] == 'X');
@@ -412,13 +415,15 @@ const Lexer = struct {
             if (hex) {
                 if (is_float) {
                     if (has_exp and (c == 'f' or c == 'h')) i += 1;
-                } else if (c == 'i' or c == 'u') i += 1;
+                } else if (c == 'i' or c == 'u') {
+                    i += 1;
+                } else if (c == 'l' and (self.peek(i + 1) == 'i' or self.peek(i + 1) == 'u')) i += 2;
             } else if (is_float) {
                 if (c == 'f' or c == 'h') i += 1;
             } else if (c == 'i' or c == 'u' or c == 'f' or c == 'h') {
                 is_float = c == 'f' or c == 'h';
                 i += 1;
-            }
+            } else if (c == 'l' and (self.peek(i + 1) == 'i' or self.peek(i + 1) == 'u')) i += 2;
             // A suffix that does not fit ends the literal: `1x` is the integer `1` and the name `x`, as in Tint.
             if (!hex and !is_float and int_digits > 1 and t[start] == '0') bad = "integer literal cannot have leading 0s";
         }
@@ -551,6 +556,20 @@ test "hex integer literals and suffixes" {
     try expectOneLiteral("0x1f", .int_literal, .none);
     try expectOneLiteral("0x1fu", .int_literal, .u);
     try expectOneLiteral("0xAi", .int_literal, .i);
+}
+
+test "64-bit integer literal suffixes" {
+    try expectOneLiteral("0li", .int_literal, .li);
+    try expectOneLiteral("0lu", .int_literal, .lu);
+    try expectOneLiteral("42li", .int_literal, .li);
+    try expectOneLiteral("42lu", .int_literal, .lu);
+    try expectOneLiteral("0x1fli", .int_literal, .li);
+    try expectOneLiteral("0xFFlu", .int_literal, .lu);
+    // `l` alone, or before another letter, is not a suffix: it starts a name.
+    try expectTags("1l", &.{ .int_literal, .ident });
+    try expectTags("1lx", &.{ .int_literal, .ident });
+    try expectTags("1luu", &.{ .int_literal, .ident });
+    try expectTags("1.5li", &.{ .float_literal, .ident });
 }
 
 test "decimal float literals and suffixes" {

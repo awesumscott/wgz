@@ -15,6 +15,9 @@ pub const Value = union(enum) {
     abstract_float: f64,
     i32: i32,
     u32: u32,
+    /// `i64` and `u64` (`enable wgz_shader_int64;`).
+    i64: i64,
+    u64: u64,
     f32: f32,
     f16: f16,
     composite: []const Value,
@@ -54,6 +57,8 @@ pub const Value = union(enum) {
             .abstract_int => |x| return b == .abstract_int and b.abstract_int == x,
             .i32 => |x| return b == .i32 and b.i32 == x,
             .u32 => |x| return b == .u32 and b.u32 == x,
+            .i64 => |x| return b == .i64 and b.i64 == x,
+            .u64 => |x| return b == .u64 and b.u64 == x,
             .abstract_float => |x| return b == .abstract_float and @as(u64, @bitCast(b.abstract_float)) == @as(u64, @bitCast(x)),
             .f32 => |x| return b == .f32 and @as(u32, @bitCast(b.f32)) == @as(u32, @bitCast(x)),
             .f16 => |x| return b == .f16 and @as(u16, @bitCast(b.f16)) == @as(u16, @bitCast(x)),
@@ -68,6 +73,8 @@ pub const Value = union(enum) {
             .abstract_int => |x| try w.print("{d}", .{x}),
             .i32 => |x| try w.print("{d}", .{x}),
             .u32 => |x| try w.print("{d}", .{x}),
+            .i64 => |x| try w.print("{d}", .{x}),
+            .u64 => |x| try w.print("{d}", .{x}),
             .abstract_float => |x| try formatFloat(w, x, false),
             .f16 => |x| try formatFloat(w, x, true),
             else => try formatFloat(w, v.f32, true), // f32; composites are not printed
