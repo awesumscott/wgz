@@ -500,7 +500,7 @@ A Zig implementation of the webgpu.h subset wgz calls (the web-coverage import l
 
   </details>
 
-- [ ] `01M9BYG85` Native tier N14b: shader_int64 and 64-bit atomics
+- [s] `01M9BYG85` Native tier N14b: shader_int64 and 64-bit atomics
 
   <details><summary>The second half of N14: i64/u64 types and literals, shader_int64,…</summary>
 
