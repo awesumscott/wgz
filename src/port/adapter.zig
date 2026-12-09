@@ -203,10 +203,12 @@ pub fn featureFromName(n: c.WGPUFeatureName) ?Feature {
 /// Adds to `set` the features its features imply (WebGPU's "Feature Dependencies": a device created with one has the other):
 /// `texture_formats_tier2` implies `texture_formats_tier1`, which implies `rg11b10_ufloat_renderable`; wgz's
 /// `multi_draw_indirect_count` implies `multi_draw_indirect` (a multi-draw whose count is read), `shader_int64_atomics` implies
-/// `shader_int64` (an atomic of a 64-bit integer needs the type). A backend reports none without
+/// `shader_int64` (an atomic of a 64-bit integer needs the type), `timestamp_query_inside_passes` implies `timestamp_query` (the
+/// sets it writes into; Dawn and wgpu tie them so). A backend reports none without
 /// what it implies, so the adapter has them all.
 pub fn withImplied(set: *FeatureSet) void {
     if (set.contains(.multi_draw_indirect_count)) set.insert(.multi_draw_indirect);
+    if (set.contains(.timestamp_query_inside_passes)) set.insert(.timestamp_query);
     if (set.contains(.shader_int64_atomics)) set.insert(.shader_int64);
     if (set.contains(.texture_formats_tier2)) set.insert(.texture_formats_tier1);
     if (set.contains(.texture_formats_tier1)) set.insert(.rg11b10_ufloat_renderable);

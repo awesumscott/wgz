@@ -723,11 +723,13 @@ pub const CommandEncoder = struct {
         bits[index] = true;
     }
 
-    /// Why the open pass cannot write a timestamp into query `index` of `set`, or null: the set is a usable set of the device, the
+    /// Why the open pass cannot write a timestamp into query `index` of `set`, or null: the set is a usable timestamp set of the
+    /// device (an occlusion set is no place for one, in every build: the driver would write into a pool of another type), the
     /// index is in it, and the pass writes no other timestamp into that query (Vulkan writes a query once between resets).
     fn passTimestampProblem(self: *const CommandEncoder, set: *const QuerySet, index: u32) ?events.Message {
         if (set.stateProblem()) |m| return .init(m);
         if (set.device != self.device) return .init("the query set belongs to another device than the encoder");
+        if (set.type != .timestamp) return .init("the query set is not a timestamp set");
         if (index >= set.count) return .print("the index {d} is not below the query set's {d} queries", .{ index, set.count });
         for (self.pass_queries.items) |q| if (q.set == set and q.index == index) return .print("the pass already writes a timestamp into query {d}", .{index});
         return null;
