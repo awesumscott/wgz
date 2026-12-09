@@ -2009,6 +2009,8 @@ const impl = struct {
         _ = gpu.bad(declaresCapability(words, 4433) and !seen.storage_buffer_16_enabled, @src());
         _ = gpu.bad(declaresCapability(words, 4434) and !seen.uniform_buffer_16_enabled, @src());
         _ = gpu.bad(declaresCapability(words, 4436) and !seen.input_output_16_enabled, @src());
+        // ClipDistance needs `shaderClipDistance`, which a device enables only for `clip_distances`.
+        _ = gpu.bad(declaresCapability(words, 32) and seen.core_features.shaderClipDistance == 0, @src());
         // Int64 needs `shaderInt64`; Int64Atomics the buffer and shared atomics of `shader_int64_atomics`.
         _ = gpu.bad(declaresCapability(words, 11) and !seen.int64_enabled, @src());
         _ = gpu.bad(declaresCapability(words, 12) and !(seen.int64_buffer_atomics_enabled and seen.int64_shared_atomics_enabled), @src());
@@ -2656,7 +2658,8 @@ const impl = struct {
     pub fn vkCmdCopyQueryPoolResults(cmd: vc.VkCommandBuffer, pool: vc.VkQueryPool, first: u32, count: u32, dst: vc.VkBuffer, dst_offset: vc.VkDeviceSize, stride: vc.VkDeviceSize, flags: vc.VkQueryResultFlags) callconv(.c) void {
         const slot = &cmds[cmdIndex(cmd)];
         const i = slot.queryPool(pool);
-        if (gpu.bad(slot.state != .recording or !query_pools[i].used or count == 0 or first + count > query_pools[i].count, @src())) return;
+        // A copy is no render pass command either: it is a transfer.
+        if (gpu.bad(slot.state != .recording or slot.rendering or !query_pools[i].used or count == 0 or first + count > query_pools[i].count, @src())) return;
         slot.ops.append(std.heap.page_allocator, .{ .copy_queries = .{ .pool = i, .first = first, .count = count, .dst = slot.buf(dst), .dst_offset = dst_offset, .stride = stride, .flags = flags } }) catch @panic("fake: out of memory");
     }
 
@@ -5669,6 +5672,25 @@ test "the fake counts timestamp misuse as violations" {
         try std.testing.expect(gpu.log.violations >= 1);
         h.deinit();
     }
+}
+
+test "the fake counts a copy of query results recorded inside a render pass instance as a violation, and one after it as none" {
+    reset(timestampDevice());
+    defer reset(.{});
+    const h = try QueryHarness.init(2);
+    impl.vkCmdResetQueryPool(h.cmd, h.pool, 0, 1);
+    h.write(0);
+    const info: vc.VkRenderingInfo = .{ .sType = vc.VK_STRUCTURE_TYPE_RENDERING_INFO, .layerCount = 1 };
+    impl.vkCmdBeginRendering(h.cmd, &info);
+    try std.testing.expectEqual(@as(u32, 0), gpu.log.violations);
+    h.copy(0, 1, copy_flags);
+    try std.testing.expectEqual(@as(u32, 1), gpu.log.violations);
+    impl.vkCmdEndRendering(h.cmd);
+    h.copy(0, 1, copy_flags);
+    try std.testing.expectEqual(@as(u32, 1), gpu.log.violations);
+    try h.submit();
+    gpu.log.violations = 0;
+    h.deinit();
 }
 
 test "the fake counts a timestamp pool the device cannot write timestamps to, or a pool of another type, as a violation, and truncates valid bits" {
