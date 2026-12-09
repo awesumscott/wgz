@@ -52,6 +52,11 @@ pub const Description = struct {
     native_16bit: bool = true,
     /// Whether shaders may use wave operations (`D3D12_OPTIONS1.WaveOps`), which WGSL's subgroup functions are.
     wave_ops: bool = true,
+    /// Whether shaders may use 64-bit integer operations (`D3D12_OPTIONS1.Int64ShaderOps`), `shader_int64`'s.
+    int64_ops: bool = true,
+    /// Whether shaders may do atomics on 64-bit integers in group-shared memory (`D3D12_OPTIONS9.AtomicInt64OnGroupSharedSupported`);
+    /// on raw buffers shader model 6.6 has them on every device. `shader_int64_atomics` needs both.
+    atomic_int64_group_shared: bool = true,
     /// Memory shared with the CPU (an integrated GPU, or WARP).
     uma: bool = false,
     /// Ticks per second of the direct queue's timestamps; 0 when it has none.
@@ -101,6 +106,8 @@ pub fn describe(entry: *const d3d.Entry, a: *dc.IDXGIAdapter1) d3d.Error!Descrip
         .heap_tier = 0,
         .native_16bit = false,
         .wave_ops = false,
+        .int64_ops = false,
+        .atomic_int64_group_shared = false,
         .timestamp_frequency = 0,
     };
     d.name_len = d3d.utf8Of(&d.name_buf, &raw.Description).len;
@@ -160,7 +167,12 @@ fn readDevice(d: *Description, device: *dc.ID3D12Device) void {
     var options4: dc.D3D12_FEATURE_DATA_D3D12_OPTIONS4 = .{};
     if (feature(device, dc.D3D12_FEATURE_D3D12_OPTIONS4, &options4)) d.native_16bit = options4.Native16BitShaderOpsSupported != 0;
     var options1: dc.D3D12_FEATURE_DATA_D3D12_OPTIONS1 = .{};
-    if (feature(device, dc.D3D12_FEATURE_D3D12_OPTIONS1, &options1)) d.wave_ops = options1.WaveOps != 0;
+    if (feature(device, dc.D3D12_FEATURE_D3D12_OPTIONS1, &options1)) {
+        d.wave_ops = options1.WaveOps != 0;
+        d.int64_ops = options1.Int64ShaderOps != 0;
+    }
+    var options9: dc.D3D12_FEATURE_DATA_D3D12_OPTIONS9 = .{};
+    if (feature(device, dc.D3D12_FEATURE_D3D12_OPTIONS9, &options9)) d.atomic_int64_group_shared = options9.AtomicInt64OnGroupSharedSupported != 0;
     var arch: dc.D3D12_FEATURE_DATA_ARCHITECTURE1 = .{};
     if (feature(device, dc.D3D12_FEATURE_ARCHITECTURE1, &arch)) d.uma = arch.UMA != 0;
     // 31 bits is the least D3D12 gives a resource, at feature level 11_0.
@@ -193,6 +205,13 @@ pub fn meetsRequirements(d: *const Description) bool {
 /// Whether `d` runs the shaders of a module that uses `f16`: shader model 6.2 and native 16-bit shader operations.
 pub fn shaderF16Supported(d: *const Description) bool {
     return d.shader_model >= dc.D3D_SHADER_MODEL_6_2 and d.native_16bit;
+}
+
+/// Whether `d` runs the shaders of a module that uses 64-bit atomics: 64-bit integer operations, shader model 6.6 (which the
+/// emitter writes such an entry point in and which has the atomics on raw buffers everywhere) and, for group-shared memory, the
+/// optional `AtomicInt64OnGroupSharedSupported`.
+pub fn shaderInt64AtomicsSupported(d: *const Description) bool {
+    return d.int64_ops and d.shader_model >= dc.D3D_SHADER_MODEL_6_6 and d.atomic_int64_group_shared;
 }
 
 /// The neutral kind of an adapter: WARP is a CPU, a GPU that shares the CPU's memory integrated, any other discrete.
@@ -281,7 +300,9 @@ pub const Adapter = struct {
     /// descriptors); with N11 `depth_clip_control`, `clip_distances` and `dual_source_blending` everywhere (`DepthClipEnable`,
     /// `SV_ClipDistance` and the `SRC1` blend factors are in every feature level); with N12 `shader_f16` where the device has
     /// shader model 6.2, which the emitter writes an entry point that uses `f16` in, and native 16-bit shader operations; with N13
-    /// `subgroups` where the device has wave operations (`WaveOps`, shader model 6.0, which every device here has).
+    /// `subgroups` where the device has wave operations (`WaveOps`, shader model 6.0, which every device here has). With N14b
+    /// `shader_int64` where it has `Int64ShaderOps` and `shader_int64_atomics` where it also has shader model 6.6 and the group-shared
+    /// 64-bit atomics (`shaderInt64AtomicsSupported`).
     pub fn features(self: *const Adapter) FeatureSet {
         const fs = &self.desc.formats;
         var out: FeatureSet = .empty;
@@ -301,6 +322,8 @@ pub const Adapter = struct {
         out.setUnion(.initMany(&.{ .depth_clip_control, .clip_distances, .dual_source_blending }));
         if (shaderF16Supported(&self.desc)) out.insert(.shader_f16);
         if (self.desc.wave_ops) out.insert(.subgroups);
+        if (self.desc.int64_ops) out.insert(.shader_int64);
+        if (shaderInt64AtomicsSupported(&self.desc)) out.insert(.shader_int64_atomics);
         return out;
     }
 
@@ -438,12 +461,13 @@ test "a candidate and an identity carry the name, the type, the ids and the driv
     try t.expectEqual(@as(c.WGPUBackendType, c.WGPUBackendType_D3D12), id.backend);
     // The formats are the described ones; with depth32float-stencil8 among them, so is its feature. Timestamps, inside passes
     // too, come with a queue that has a timestamp frequency. Immediates, indirect_first_instance, the multi-draws, binding arrays and
-    // N11's three come always, and shader_f16 with the description's shader model 6.7 and native 16-bit operations.
-    try t.expect(a.features().eql(.initMany(&.{ .timestamp_query, .timestamp_query_inside_passes, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count, .binding_arrays, .depth_clip_control, .clip_distances, .dual_source_blending, .shader_f16, .subgroups })));
+    // N11's three come always, and shader_f16 with the description's shader model 6.7 and native 16-bit operations, subgroups with wave
+    // operations and, with 64-bit integer operations, shader_int64 and shader_int64_atomics (shader model 6.6 and the group-shared ones).
+    try t.expect(a.features().eql(.initMany(&.{ .timestamp_query, .timestamp_query_inside_passes, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count, .binding_arrays, .depth_clip_control, .clip_distances, .dual_source_blending, .shader_f16, .subgroups, .shader_int64, .shader_int64_atomics })));
     try t.expect(format.resolve(c.WGPUTextureFormat_R32Float, &a.formats()) == null);
     a.desc.formats.set(c.WGPUTextureFormat_Depth32FloatStencil8, .{ .native = dc.DXGI_FORMAT_D32_FLOAT_S8X24_UINT, .caps = .initMany(&.{ .sampled, .depth_stencil_attachment }) });
     a.desc.timestamp_frequency = 0;
-    try t.expect(a.features().eql(.initMany(&.{ .depth32_float_stencil8, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count, .binding_arrays, .depth_clip_control, .clip_distances, .dual_source_blending, .shader_f16, .subgroups })));
+    try t.expect(a.features().eql(.initMany(&.{ .depth32_float_stencil8, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count, .binding_arrays, .depth_clip_control, .clip_distances, .dual_source_blending, .shader_f16, .subgroups, .shader_int64, .shader_int64_atomics })));
     try t.expectEqual(@as(f32, 0), a.timestampPeriod());
     try t.expect(format.resolve(c.WGPUTextureFormat_Depth32FloatStencil8, &a.formats()) != null);
     try t.expect(a.shaderLacks(.{}) == null);
@@ -538,4 +562,19 @@ test "a name longer than the description keeps what fits" {
     const long: [300]u8 = @splat('x');
     d.setName(&long);
     try t.expectEqual(@as(usize, 256), d.name().len);
+}
+
+test "shader-int64 needs Int64ShaderOps, shader-int64-atomics also shader model 6.6 and 64-bit atomics on group-shared memory" {
+    var a: Adapter = .{ .instance = undefined, .desc = named("gpu") };
+    try t.expect(a.features().contains(.shader_int64) and a.features().contains(.shader_int64_atomics));
+    a.desc.atomic_int64_group_shared = false;
+    try t.expect(a.features().contains(.shader_int64) and !a.features().contains(.shader_int64_atomics));
+    a.desc.atomic_int64_group_shared = true;
+    a.desc.shader_model = dc.D3D_SHADER_MODEL_6_5;
+    try t.expect(a.features().contains(.shader_int64) and !a.features().contains(.shader_int64_atomics));
+    a.desc.shader_model = dc.D3D_SHADER_MODEL_6_6;
+    try t.expect(a.features().contains(.shader_int64_atomics));
+    // The atomics are no use without the type.
+    a.desc.int64_ops = false;
+    try t.expect(!a.features().contains(.shader_int64) and !a.features().contains(.shader_int64_atomics));
 }

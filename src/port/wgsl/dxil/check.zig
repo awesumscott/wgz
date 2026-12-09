@@ -225,7 +225,8 @@ const Checker = struct {
                 const ok = switch (x.code) {
                     .sitofp, .uitofp => c.isInt(from) and c.isFloat(t),
                     .fptosi, .fptoui => c.isFloat(from) and c.isInt(t),
-                    .zext => c.isInt(from) and c.isInt(t) and c.ty(from).int < c.ty(t).int,
+                    .zext, .sext => c.isInt(from) and c.isInt(t) and c.ty(from).int < c.ty(t).int,
+                    .trunc => c.isInt(from) and c.isInt(t) and c.ty(from).int > c.ty(t).int,
                     .fptrunc => c.ty(from) == .float and c.ty(t) == .half,
                     .fpext => c.ty(from) == .half and c.ty(t) == .float,
                 };
@@ -245,16 +246,16 @@ const Checker = struct {
                 const pointed = c.pointee(c.typeOf(x.ptr)) orelse return c.fail("bb{d}: an atomicrmw on a non-pointer", .{b});
                 try c.same("atomicrmw", pointed, c.typeOf(x.value));
                 try c.same("atomicrmw", pointed, t);
-                if (!c.m.isInt(pointed, 32)) return c.fail("bb{d}: an atomicrmw on something that is not i32", .{b});
+                if (!c.m.isInt(pointed, 32) and !c.m.isInt(pointed, 64)) return c.fail("bb{d}: an atomicrmw on something that is not i32 or i64", .{b});
             },
             .cmpxchg => |x| {
                 try operands.appendSlice(c.gpa, &.{ x.ptr, x.cmp, x.new });
                 const pointed = c.pointee(c.typeOf(x.ptr)) orelse return c.fail("bb{d}: a cmpxchg on a non-pointer", .{b});
                 try c.same("cmpxchg", pointed, c.typeOf(x.cmp));
                 try c.same("cmpxchg", pointed, c.typeOf(x.new));
-                if (!c.m.isInt(pointed, 32)) return c.fail("bb{d}: a cmpxchg on something that is not i32", .{b});
+                if (!c.m.isInt(pointed, 32) and !c.m.isInt(pointed, 64)) return c.fail("bb{d}: a cmpxchg on something that is not i32 or i64", .{b});
                 switch (c.ty(t)) {
-                    .@"struct" => |st| if (st.elems.len != 2 or st.elems[0] != pointed or !c.m.isInt(st.elems[1], 1)) return c.fail("bb{d}: a cmpxchg whose result is not {{ i32, i1 }}", .{b}),
+                    .@"struct" => |st| if (st.elems.len != 2 or st.elems[0] != pointed or !c.m.isInt(st.elems[1], 1)) return c.fail("bb{d}: a cmpxchg whose result is not {{ iN, i1 }}", .{b}),
                     else => return c.fail("bb{d}: a cmpxchg whose result is not a struct", .{b}),
                 }
             },

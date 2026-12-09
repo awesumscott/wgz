@@ -58,6 +58,7 @@ SPIR-V arrays and structs carry their layout in decorations, and Vulkan forbids 
 - `explicit` arrays get `ArrayStride` = `pool.stride(elem)`. Runtime-sized arrays exist only in this layout (`OpTypeRuntimeArray`).
 - `explicit` structs get `OpMemberDecorate Offset` from `Member.offset`, with `ColMajor` and `MatrixStride` (the column vector's alignment: 8 for two-row `f32` matrices, else 16; 4 and 8 for `f16`) on every member whose type is a matrix or an array (at any depth) of matrices.
 - `f16` is `OpTypeFloat 16`; its constants are one word, the 16 bits low and the high half zero. A conversion between `f32` and `f16` is `OpFConvert` (an `f16` reaches an integer through `f32`, as lowering writes it), and the built-in functions are the `GLSL.std.450` instructions of `f32` on the 16-bit type (N12).
+- `i64` and `u64` are `OpTypeInt 64 1` and `OpTypeInt 64 0`; a constant is two words, the low one first. A width change is `OpSConvert` (for a signed operand, whatever the result's signedness, and the result may be unsigned) or, for an unsigned operand, `OpUConvert`, which wants an unsigned result, followed by `OpBitcast` when the result is signed; the same width is `OpBitcast`. A conversion with a float is the usual `OpConvert*`, and a shift's amount stays the `u32` it is (lowering masks it with 63). An atomic of a 64-bit integer is the same `OpAtomic*` instruction on the 64-bit type (N14b).
 - `block` is `explicit` plus `Block`. It exists because a struct can be a buffer's root and also be nested inside another buffer, and `Block` must not be nested.
 - `plain` types carry no layout decorations. Every value outside a buffer uses them: locals, privates, workgroup variables, parameters, results, constants and IO.
 - Storage classes: `uniform` uses `Uniform`, `storage` uses `StorageBuffer` (core in 1.3), handle uses `UniformConstant`.
@@ -219,6 +220,7 @@ The image and `sampler` types and the handle globals are slice 2's (they are glo
   - `StorageImageExtendedFormats` and `StorageImageWriteWithoutFormat`: the formats above.
   - `DemoteToHelperInvocationEXT` with `OpExtension "SPV_EXT_demote_to_helper_invocation"`: `discard`.
   - `ClipDistance`: `clip_distances` (N11).
+  - `Int64`: any `i64` or `u64` type; `Int64Atomics`: an `atomic<i64>` or `atomic<u64>` (N14b; no extension, the feature is the device's).
   - `Float16`: any `f16` type. `StorageBuffer16BitAccess`: a storage buffer holding `f16`; `UniformAndStorageBuffer16BitAccess`: a uniform buffer holding it; `StorageInputOutput16`: an `f16` location. All core in SPIR-V 1.3, so on both paths with no `OpExtension` (N12).
 - A fragment output with `@blend_src(i)` is decorated `Index i` beside its `Location 0` (N11).
 - Nothing else.
@@ -231,6 +233,7 @@ The SPIR-V above is only valid with these device features:
 - Enabled; all three are mandatory in Vulkan 1.3: `robustImageAccess`, `shaderDemoteToHelperInvocation`, `shaderZeroInitializeWorkgroupMemory`.
 - Enabled when the device has them; a pipeline whose module needs a missing one is a validation error at pipeline creation: `shaderStorageImageExtendedFormats`, `shaderStorageImageWriteWithoutFormat`, `sampleRateShading`.
 - Enabled only on a device asked for `shader_f16`, which a module with `f16` requires: `shaderFloat16`, `storageBuffer16BitAccess`, `uniformAndStorageBuffer16BitAccess`, `storageInputOutput16` (`VkPhysicalDeviceVulkan11Features` and `VkPhysicalDeviceVulkan12Features` on the 1.3 path; `VkPhysicalDevice16BitStorageFeatures` and, with `VK_KHR_shader_float16_int8` below Vulkan 1.2, `VkPhysicalDeviceShaderFloat16Int8Features` on the 1.1 path).
+- Enabled only on a device asked for `shader_int64`, which a module with `i64` or `u64` requires: `shaderInt64`; and for `shader_int64_atomics`: `shaderBufferInt64Atomics` and `shaderSharedInt64Atomics` (`VkPhysicalDeviceVulkan12Features` on the 1.3 path; `VkPhysicalDeviceShaderAtomicInt64Features` with `VK_KHR_shader_atomic_int64` below Vulkan 1.2 on the 1.1 path).
 
 ### The Vulkan 1.1 module
 

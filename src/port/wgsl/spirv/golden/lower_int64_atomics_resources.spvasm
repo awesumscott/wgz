@@ -1,0 +1,170 @@
+; SPIR-V 1.3, bound 111
+OpCapability Shader
+OpCapability Int64Atomics
+OpCapability Int64
+OpCapability SampledImageArrayNonUniformIndexing
+OpCapability ShaderNonUniform
+OpExtension "SPV_EXT_descriptor_indexing"
+%43 = OpExtInstImport "GLSL.std.450"
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %107 "main" %104
+OpExecutionMode %107 LocalSize 2 1 1
+OpName %5 "i"
+OpName %15 "w"
+OpName %24 "t"
+OpName %28 "s"
+OpName %40 "ts"
+OpName %55 "counter"
+OpName %71 "U"
+OpMemberName %71 0 "m"
+OpName %73 "u"
+OpName %91 "readable"
+OpName %102 "out"
+OpName %1 "main"
+OpName %104 "i"
+OpDecorate %24 DescriptorSet 0
+OpDecorate %24 Binding 2
+OpDecorate %28 DescriptorSet 0
+OpDecorate %28 Binding 3
+OpDecorate %40 DescriptorSet 0
+OpDecorate %40 Binding 5
+OpDecorate %45 NonUniform
+OpDecorate %46 NonUniform
+OpMemberDecorate %53 0 Offset 0
+OpDecorate %53 Block
+OpDecorate %55 DescriptorSet 0
+OpDecorate %55 Binding 1
+OpMemberDecorate %71 0 Offset 0
+OpDecorate %71 Block
+OpDecorate %73 DescriptorSet 0
+OpDecorate %73 Binding 0
+OpDecorate %88 ArrayStride 4
+OpMemberDecorate %89 0 Offset 0
+OpDecorate %89 Block
+OpDecorate %91 DescriptorSet 0
+OpDecorate %91 Binding 7
+OpDecorate %91 NonWritable
+OpDecorate %102 DescriptorSet 0
+OpDecorate %102 Binding 4
+OpDecorate %102 NonReadable
+OpDecorate %104 BuiltIn LocalInvocationIndex
+%2 = OpTypeVoid
+%3 = OpTypeInt 32 0
+%4 = OpTypeFunction %2 %3
+%7 = OpConstant %3 0
+%8 = OpTypeBool
+%13 = OpTypeInt 64 0
+%14 = OpTypePointer Workgroup %13
+%15 = OpVariable %14 Workgroup
+%16 = OpConstant %13 0 0
+%17 = OpConstant %3 2
+%18 = OpConstant %3 264
+%19 = OpConstant %13 1 0
+%21 = OpTypeFloat 32
+%22 = OpTypeImage %21 1 0 0 0 1 Unknown
+%23 = OpTypePointer UniformConstant %22
+%24 = OpVariable %23 UniformConstant
+%26 = OpTypeSampler
+%27 = OpTypePointer UniformConstant %26
+%28 = OpVariable %27 UniformConstant
+%30 = OpTypeVector %21 2
+%31 = OpConstant %21 1056964608
+%32 = OpConstantComposite %30 %31 %31
+%33 = OpConstant %21 0
+%34 = OpTypeSampledImage %22
+%36 = OpTypeVector %21 4
+%38 = OpTypeArray %22 %17
+%39 = OpTypePointer UniformConstant %38
+%40 = OpVariable %39 UniformConstant
+%42 = OpConstant %3 1
+%47 = OpTypeInt 32 1
+%48 = OpTypeVector %47 2
+%49 = OpConstant %47 0
+%50 = OpConstantComposite %48 %49 %49
+%53 = OpTypeStruct %13
+%54 = OpTypePointer StorageBuffer %53
+%55 = OpVariable %54 StorageBuffer
+%57 = OpTypePointer StorageBuffer %13
+%59 = OpConstant %21 1120403456
+%63 = OpConstant %21 1602224127
+%67 = OpConstant %21 1602224128
+%69 = OpConstant %13 4294967295 4294967295
+%71 = OpTypeStruct %36
+%72 = OpTypePointer Uniform %71
+%73 = OpVariable %72 Uniform
+%75 = OpTypePointer Uniform %36
+%77 = OpTypePointer Uniform %21
+%87 = OpConstant %3 4
+%88 = OpTypeArray %3 %87
+%89 = OpTypeStruct %88
+%90 = OpTypePointer StorageBuffer %89
+%91 = OpVariable %90 StorageBuffer
+%93 = OpTypePointer StorageBuffer %88
+%95 = OpTypePointer StorageBuffer %3
+%100 = OpTypeImage %21 1 0 0 0 2 Rgba8
+%101 = OpTypePointer UniformConstant %100
+%102 = OpVariable %101 UniformConstant
+%105 = OpTypePointer Input %3
+%104 = OpVariable %105 Input
+%106 = OpTypeFunction %2
+%1 = OpFunction %2 0 %4
+%5 = OpFunctionParameter %3
+%6 = OpLabel
+%9 = OpIEqual %8 %5 %7
+OpSelectionMerge %12 0
+OpBranchConditional %9 %10 %11
+%10 = OpLabel
+OpAtomicStore %15 %17 %7 %16
+OpBranch %12
+%11 = OpLabel
+OpBranch %12
+%12 = OpLabel
+OpControlBarrier %17 %17 %18
+%20 = OpAtomicIAdd %13 %15 %17 %7 %19
+%25 = OpLoad %22 %24
+%29 = OpLoad %26 %28
+%35 = OpSampledImage %34 %25 %29
+%37 = OpImageSampleExplicitLod %36 %35 %32 Lod %33
+%41 = OpUMod %3 %5 %17
+%44 = OpExtInst %3 %43 UMin %41 %42
+%45 = OpAccessChain %23 %40 %44
+%46 = OpLoad %22 %45
+%51 = OpImageFetch %36 %46 %50 Lod %49
+%52 = OpFAdd %36 %37 %51
+%56 = OpAccessChain %57 %55 %7
+%58 = OpCompositeExtract %21 %52 0
+%60 = OpFMul %21 %58 %59
+%61 = OpFOrdEqual %8 %60 %60
+%62 = OpSelect %21 %61 %60 %33
+%64 = OpExtInst %21 %43 FMax %62 %33
+%65 = OpExtInst %21 %43 FMin %64 %63
+%66 = OpConvertFToU %13 %65
+%68 = OpFOrdGreaterThanEqual %8 %62 %67
+%70 = OpSelect %13 %68 %69 %66
+%74 = OpAccessChain %75 %73 %7
+%76 = OpAccessChain %77 %74 %7
+%78 = OpLoad %21 %76
+%79 = OpFOrdEqual %8 %78 %78
+%80 = OpSelect %21 %79 %78 %33
+%81 = OpExtInst %21 %43 FMax %80 %33
+%82 = OpExtInst %21 %43 FMin %81 %63
+%83 = OpConvertFToU %13 %82
+%84 = OpFOrdGreaterThanEqual %8 %80 %67
+%85 = OpSelect %13 %84 %69 %83
+%86 = OpIAdd %13 %70 %85
+%92 = OpAccessChain %93 %91 %7
+%94 = OpAccessChain %95 %92 %5
+%96 = OpLoad %3 %94
+%97 = OpUConvert %13 %96
+%98 = OpIAdd %13 %86 %97
+%99 = OpAtomicIAdd %13 %56 %42 %7 %98
+%103 = OpLoad %100 %102
+OpImageWrite %103 %50 %52
+OpReturn
+OpFunctionEnd
+%107 = OpFunction %2 0 %106
+%108 = OpLabel
+%109 = OpLoad %3 %104
+%110 = OpFunctionCall %2 %1 %109
+OpReturn
+OpFunctionEnd

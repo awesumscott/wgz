@@ -48,14 +48,20 @@ pub const Literal = union(enum) {
     overflow: []const u8,
 };
 
-/// The value of the integer literal `text` (with its `i`/`u` suffix, if any).
+/// The value of the integer literal `text` (with its `i`, `u`, `li` or `lu` suffix, if any).
 pub fn parseInt(text: []const u8) Literal {
     const suffix = lexer.literalSuffix(.int_literal, text);
-    const digits = if (suffix == .none) text else text[0 .. text.len - 1];
+    const digits = switch (suffix) {
+        .none => text,
+        .li, .lu => text[0 .. text.len - 2],
+        else => text[0 .. text.len - 1],
+    };
     const v = std.fmt.parseInt(u64, digits, 0) catch return .{ .overflow = intTypeName(suffix) };
     return switch (suffix) {
         .i => if (v <= std.math.maxInt(i32)) .{ .ok = .{ .i32 = @intCast(v) } } else .{ .overflow = "i32" },
         .u => if (v <= std.math.maxInt(u32)) .{ .ok = .{ .u32 = @intCast(v) } } else .{ .overflow = "u32" },
+        .li => if (v <= std.math.maxInt(i64)) .{ .ok = .{ .i64 = @intCast(v) } } else .{ .overflow = "i64" },
+        .lu => .{ .ok = .{ .u64 = v } },
         else => if (v <= std.math.maxInt(i64)) .{ .ok = .{ .abstract_int = @intCast(v) } } else .{ .overflow = "abstract-int" },
     };
 }
@@ -64,6 +70,8 @@ fn intTypeName(suffix: lexer.Suffix) []const u8 {
     return switch (suffix) {
         .i => "i32",
         .u => "u32",
+        .li => "i64",
+        .lu => "u64",
         else => "abstract-int",
     };
 }
@@ -120,6 +128,14 @@ pub fn convert(ctx: *Ctx, pool: *const Pool, v: Value, to: TypeId) Error!Value {
             .abstract_int => |x| if (x >= 0 and x <= std.math.maxInt(u32)) .{ .u32 = @intCast(x) } else notRepresentable(ctx, v, "u32"),
             else => v,
         },
+        .i64 => return switch (v) {
+            .abstract_int => |x| .{ .i64 = x },
+            else => v,
+        },
+        .u64 => return switch (v) {
+            .abstract_int => |x| if (x >= 0) .{ .u64 = @intCast(x) } else notRepresentable(ctx, v, "u64"),
+            else => v,
+        },
         .f32 => return switch (v) {
             .abstract_int => |x| .{ .f32 = @floatCast(@as(f64, @floatFromInt(x))) },
             .abstract_float => |x| if (@abs(x) <= f32_max) .{ .f32 = @floatCast(x) } else notRepresentable(ctx, v, "f32"),
@@ -154,8 +170,9 @@ fn mapType(ctx: *Ctx, pool: *const Pool, v: Value, elem: TypeId) Error!Value {
 fn saturate(comptime T: type, x: f64) T {
     if (x != x) return 0;
     const t = @trunc(x);
-    if (t >= @as(f64, std.math.maxInt(T))) return std.math.maxInt(T);
-    if (t <= @as(f64, std.math.minInt(T))) return std.math.minInt(T);
+    // The first float beyond each end (`maxInt(T)` itself is not a float for the 64-bit types).
+    if (t >= @as(f64, @floatFromInt(@as(i128, std.math.maxInt(T)) + 1))) return std.math.maxInt(T);
+    if (t <= @as(f64, @floatFromInt(@as(i128, std.math.minInt(T))))) return std.math.minInt(T);
     return @intFromFloat(t);
 }
 
@@ -188,6 +205,8 @@ pub fn cast(ctx: *Ctx, v: Value, to: TypeId) Error!Value {
             .abstract_int => |x| x != 0,
             .i32 => |x| x != 0,
             .u32 => |x| x != 0,
+            .i64 => |x| x != 0,
+            .u64 => |x| x != 0,
             else => wide != 0,
         } },
         .i32 => switch (v) {
@@ -195,6 +214,8 @@ pub fn cast(ctx: *Ctx, v: Value, to: TypeId) Error!Value {
             .abstract_int => |x| if (x >= std.math.minInt(i32) and x <= std.math.maxInt(i32)) Value{ .i32 = @intCast(x) } else notRepresentable(ctx, v, "i32"),
             .i32 => v,
             .u32 => |x| .{ .i32 = @bitCast(x) },
+            .i64 => |x| .{ .i32 = @truncate(x) },
+            .u64 => |x| .{ .i32 = @truncate(@as(i64, @bitCast(x))) },
             else => .{ .i32 = saturate(i32, wide) },
         },
         .u32 => switch (v) {
@@ -202,7 +223,27 @@ pub fn cast(ctx: *Ctx, v: Value, to: TypeId) Error!Value {
             .abstract_int => |x| if (x >= 0 and x <= std.math.maxInt(u32)) Value{ .u32 = @intCast(x) } else notRepresentable(ctx, v, "u32"),
             .i32 => |x| .{ .u32 = @bitCast(x) },
             .u32 => v,
+            .i64 => |x| .{ .u32 = @truncate(@as(u64, @bitCast(x))) },
+            .u64 => |x| .{ .u32 = @truncate(x) },
             else => .{ .u32 = saturate(u32, wide) },
+        },
+        .i64 => switch (v) {
+            .bool => |x| .{ .i64 = @intFromBool(x) },
+            .abstract_int => |x| .{ .i64 = x },
+            .i32 => |x| .{ .i64 = x },
+            .u32 => |x| .{ .i64 = x },
+            .i64 => v,
+            .u64 => |x| .{ .i64 = @bitCast(x) },
+            else => .{ .i64 = saturate(i64, wide) },
+        },
+        .u64 => switch (v) {
+            .bool => |x| .{ .u64 = @intFromBool(x) },
+            .abstract_int => |x| if (x >= 0) Value{ .u64 = @intCast(x) } else notRepresentable(ctx, v, "u64"),
+            .i32 => |x| .{ .u64 = @bitCast(@as(i64, x)) },
+            .u32 => |x| .{ .u64 = x },
+            .i64 => |x| .{ .u64 = @bitCast(x) },
+            .u64 => v,
+            else => .{ .u64 = saturate(u64, wide) },
         },
         .f16 => {
             const x: f64 = switch (v) {
@@ -210,6 +251,8 @@ pub fn cast(ctx: *Ctx, v: Value, to: TypeId) Error!Value {
                 .abstract_int => |i| @floatFromInt(i),
                 .i32 => |i| @floatFromInt(i),
                 .u32 => |i| @floatFromInt(i),
+                .i64 => |i| @floatFromInt(i),
+                .u64 => |i| @floatFromInt(i),
                 else => wide,
             };
             return if (@abs(x) <= f16_max) .{ .f16 = @floatCast(x) } else notRepresentable(ctx, v, "f16");
@@ -219,6 +262,8 @@ pub fn cast(ctx: *Ctx, v: Value, to: TypeId) Error!Value {
             .abstract_int => |x| .{ .f32 = @floatCast(@as(f64, @floatFromInt(x))) },
             .i32 => |x| .{ .f32 = @floatFromInt(x) },
             .u32 => |x| .{ .f32 = @floatFromInt(x) },
+            .i64 => |x| .{ .f32 = @floatFromInt(x) },
+            .u64 => |x| .{ .f32 = @floatFromInt(x) },
             .f32 => v,
             else => if (@abs(wide) <= f32_max) Value{ .f32 = @floatCast(wide) } else notRepresentable(ctx, v, "f32"),
         },
@@ -242,6 +287,8 @@ pub fn hasIntegerZero(v: Value) bool {
         .abstract_int => |x| x == 0,
         .i32 => |x| x == 0,
         .u32 => |x| x == 0,
+        .i64 => |x| x == 0,
+        .u64 => |x| x == 0,
         .composite, .splat => blk: {
             for (0..v.count()) |i| if (hasIntegerZero(v.at(@intCast(i)))) break :blk true;
             break :blk false;
@@ -267,6 +314,8 @@ pub fn unary(ctx: *Ctx, op: builtins.UnaryOp, v: Value) Allocator.Error!Value {
         .abstract_int => |x| return .{ .abstract_int = if (op == .neg) 0 -% x else ~x },
         .i32 => |x| return .{ .i32 = if (op == .neg) 0 -% x else ~x },
         .u32 => |x| return .{ .u32 = ~x },
+        .i64 => |x| return .{ .i64 = if (op == .neg) 0 -% x else ~x },
+        .u64 => |x| return .{ .u64 = ~x },
         .abstract_float => |x| return .{ .abstract_float = -x },
         .f32 => |x| return .{ .f32 = -x },
         .f16 => |x| return .{ .f16 = -x },
@@ -319,6 +368,18 @@ fn shift(ctx: *Ctx, op: builtins.BinaryOp, a: Value, count: u32) Error!Value {
             if (!left) return .{ .i32 = x >> @intCast(count) };
             if (signBits(x) - 32 <= count) return ctx.fail("shift left operation results in sign change", .{});
             return .{ .i32 = x << @intCast(count) };
+        },
+        .i64 => |x| {
+            if (count >= 64) return shiftError(ctx, op, 64);
+            if (!left) return .{ .i64 = x >> @intCast(count) };
+            if (signBits(x) <= count) return ctx.fail("shift left operation results in sign change", .{});
+            return .{ .i64 = x << @intCast(count) };
+        },
+        .u64 => |x| {
+            if (count >= 64) return shiftError(ctx, op, 64);
+            if (!left) return .{ .u64 = x >> @intCast(count) };
+            if (count > 0 and x >> @intCast(64 - count) != 0) return overflow(ctx, op, a, .{ .u32 = count });
+            return .{ .u64 = x << @intCast(count) };
         },
         else => {
             const x = a.u32;
@@ -385,6 +446,34 @@ fn scalarBinary(ctx: *Ctx, op: builtins.BinaryOp, a: Value, b: Value) Error!Valu
                 .bit_and => return .{ .u32 = x & y },
                 .bit_or => return .{ .u32 = x | y },
                 .bit_xor => return .{ .u32 = x ^ y },
+                else => return .{ .bool = cmp(op, std.math.order(x, y)) },
+            }
+        },
+        .i64 => |x| {
+            const y = b.i64;
+            switch (op) {
+                .add => return .{ .i64 = x +% y },
+                .sub => return .{ .i64 = x -% y },
+                .mul => return .{ .i64 = x *% y },
+                .div => return .{ .i64 = std.math.divTrunc(i64, x, y) catch return overflow(ctx, op, a, b) },
+                .rem => return .{ .i64 = if (x == std.math.minInt(i64) and y == -1) return overflow(ctx, op, a, b) else @rem(x, y) },
+                .bit_and => return .{ .i64 = x & y },
+                .bit_or => return .{ .i64 = x | y },
+                .bit_xor => return .{ .i64 = x ^ y },
+                else => return .{ .bool = cmp(op, std.math.order(x, y)) },
+            }
+        },
+        .u64 => |x| {
+            const y = b.u64;
+            switch (op) {
+                .add => return .{ .u64 = x +% y },
+                .sub => return .{ .u64 = x -% y },
+                .mul => return .{ .u64 = x *% y },
+                .div => return .{ .u64 = x / y },
+                .rem => return .{ .u64 = x % y },
+                .bit_and => return .{ .u64 = x & y },
+                .bit_or => return .{ .u64 = x | y },
+                .bit_xor => return .{ .u64 = x ^ y },
                 else => return .{ .bool = cmp(op, std.math.order(x, y)) },
             }
         },
@@ -479,6 +568,8 @@ pub fn zero(ctx: *Ctx, pool: *const Pool, ty: TypeId) Allocator.Error!Value {
         .bool => return .{ .bool = false },
         .i32 => return .{ .i32 = 0 },
         .u32 => return .{ .u32 = 0 },
+        .i64 => return .{ .i64 = 0 },
+        .u64 => return .{ .u64 = 0 },
         .f32 => return .{ .f32 = 0 },
         .f16 => return .{ .f16 = 0 },
         .vec => |v| return splatOf(ctx, try zero(ctx, pool, v.elem), v.n),
@@ -606,6 +697,8 @@ fn compare(a: Value, b: Value) std.math.Order {
         .abstract_int => |x| std.math.order(x, b.abstract_int),
         .i32 => |x| std.math.order(x, b.i32),
         .u32 => |x| std.math.order(x, b.u32),
+        .i64 => |x| std.math.order(x, b.i64),
+        .u64 => |x| std.math.order(x, b.u64),
         .abstract_float => |x| std.math.order(x, b.abstract_float),
         .f16 => |x| std.math.order(x, b.f16),
         else => std.math.order(a.f32, b.f32), // only numeric scalars are ordered
@@ -694,10 +787,11 @@ fn absScalar(v: Value) Value {
     return switch (v) {
         .abstract_int => |x| .{ .abstract_int = if (x < 0) 0 -% x else x },
         .i32 => |x| .{ .i32 = if (x < 0) 0 -% x else x },
+        .i64 => |x| .{ .i64 = if (x < 0) 0 -% x else x },
         .abstract_float => |x| .{ .abstract_float = @abs(x) },
         .f32 => |x| .{ .f32 = @abs(x) },
         .f16 => |x| .{ .f16 = @abs(x) },
-        else => v, // u32
+        else => v, // u32, u64
     };
 }
 
@@ -1372,4 +1466,102 @@ test "f16: the float functions" {
     try expectCallFails(a, "value inf cannot be represented as 'f16'", .cosh, &.{hv(12)});
     try expectCallFails(a, "'10.0 ^ 5.0' cannot be represented as 'f16'", .pow, &.{ hv(10), hv(5) });
     try expectCallFails(a, "'300.0 * 300.0' cannot be represented as 'f16'", .length, &.{vec(&.{ hv(300), hv(4) })});
+}
+
+fn lv(x: i64) Value {
+    return .{ .i64 = x };
+}
+
+fn uv(x: u64) Value {
+    return .{ .u64 = x };
+}
+
+test "64-bit integer literals and their ranges" {
+    try testing.expect(parseInt("5li").ok.eql(lv(5)));
+    try testing.expect(parseInt("9223372036854775807li").ok.eql(lv(std.math.maxInt(i64))));
+    try testing.expect(parseInt("0x7fffffffffffffffli").ok.eql(lv(std.math.maxInt(i64))));
+    try testing.expectEqualStrings("i64", parseInt("9223372036854775808li").overflow);
+    try testing.expectEqualStrings("i64", parseInt("0xffffffffffffffffffli").overflow);
+    try testing.expect(parseInt("18446744073709551615lu").ok.eql(uv(std.math.maxInt(u64))));
+    try testing.expect(parseInt("0xfffffffffffffffflu").ok.eql(uv(std.math.maxInt(u64))));
+    try testing.expectEqualStrings("u64", parseInt("18446744073709551616lu").overflow);
+}
+
+test "64-bit integers: conversions from abstract values and between types" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var ctx = testCtx(&arena);
+    var pool = try Pool.init(arena.allocator());
+    try testing.expect((try convert(&ctx, &pool, ai(-5), .i64)).eql(lv(-5)));
+    try testing.expect((try convert(&ctx, &pool, ai(std.math.maxInt(i64)), .u64)).eql(uv(std.math.maxInt(i64))));
+    try expectFails(&ctx, "value -1 cannot be represented as 'u64'", convert(&ctx, &pool, ai(-1), .u64));
+    try testing.expect((try convert(&ctx, &pool, vec(&.{ ai(1), ai(2) }), try pool.vec(2, .i64))).eql(vec(&.{ lv(1), lv(2) })));
+    // Explicit conversions keep the bits (a signed to an unsigned) or the value (a widening sign- or zero-extends).
+    try testing.expect((try cast(&ctx, .{ .i32 = -1 }, .i64)).eql(lv(-1)));
+    try testing.expect((try cast(&ctx, .{ .i32 = -1 }, .u64)).eql(uv(std.math.maxInt(u64))));
+    try testing.expect((try cast(&ctx, .{ .u32 = 4294967295 }, .i64)).eql(lv(4294967295)));
+    try testing.expect((try cast(&ctx, .{ .u32 = 4294967295 }, .u64)).eql(uv(4294967295)));
+    try testing.expect((try cast(&ctx, lv(-1), .u64)).eql(uv(std.math.maxInt(u64))));
+    try testing.expect((try cast(&ctx, uv(std.math.maxInt(u64)), .i64)).eql(lv(-1)));
+    try testing.expect((try cast(&ctx, lv(0x1_0000_0001), .i32)).eql(.{ .i32 = 1 }));
+    try testing.expect((try cast(&ctx, uv(0x1_ffff_ffff), .u32)).eql(.{ .u32 = 0xffff_ffff }));
+    try testing.expect((try cast(&ctx, uv(0x1_ffff_ffff), .i32)).eql(.{ .i32 = -1 }));
+    try testing.expect((try cast(&ctx, lv(-3), .f32)).eql(.{ .f32 = -3 }));
+    try testing.expect((try cast(&ctx, uv(1 << 40), .f32)).eql(.{ .f32 = 1099511627776 }));
+    try testing.expect((try cast(&ctx, .{ .f32 = -1.5 }, .i64)).eql(lv(-1)));
+    try testing.expect((try cast(&ctx, .{ .f32 = -1.5 }, .u64)).eql(uv(0)));
+    try testing.expect((try cast(&ctx, .{ .f32 = 1e30 }, .u64)).eql(uv(std.math.maxInt(u64))));
+    try testing.expect((try cast(&ctx, .{ .f32 = 1e30 }, .i64)).eql(lv(std.math.maxInt(i64))));
+    try testing.expect((try cast(&ctx, lv(0), .bool)).eql(.{ .bool = false }));
+    try testing.expect((try cast(&ctx, uv(9), .bool)).eql(.{ .bool = true }));
+    try testing.expect((try cast(&ctx, .{ .bool = true }, .u64)).eql(uv(1)));
+    try testing.expect((try cast(&ctx, ai(7), .i64)).eql(lv(7)));
+    try expectFails(&ctx, "value -1 cannot be represented as 'u64'", cast(&ctx, ai(-1), .u64));
+    try testing.expect((try zero(&ctx, &pool, .u64)).eql(uv(0)));
+    try testing.expect((try zero(&ctx, &pool, .i64)).eql(lv(0)));
+}
+
+test "64-bit integers: operators" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var ctx = testCtx(&arena);
+    try testing.expect((try bin(&ctx, .add, lv(std.math.maxInt(i64)), lv(1))).eql(lv(std.math.minInt(i64))));
+    try testing.expect((try bin(&ctx, .mul, uv(1 << 63), uv(2))).eql(uv(0)));
+    try testing.expect((try bin(&ctx, .sub, uv(0), uv(1))).eql(uv(std.math.maxInt(u64))));
+    try testing.expect((try bin(&ctx, .div, lv(-7), lv(2))).eql(lv(-3)));
+    try testing.expect((try bin(&ctx, .rem, lv(-7), lv(2))).eql(lv(-1)));
+    try testing.expect((try bin(&ctx, .div, uv(std.math.maxInt(u64)), uv(3))).eql(uv(6148914691236517205)));
+    try testing.expect((try bin(&ctx, .bit_xor, uv(0xf0f0), uv(0xff00))).eql(uv(0x0ff0)));
+    try testing.expect((try bin(&ctx, .bit_and, lv(-1), lv(0xff))).eql(lv(0xff)));
+    try testing.expect((try bin(&ctx, .bit_or, lv(1), lv(2))).eql(lv(3)));
+    try testing.expect((try bin(&ctx, .lt, lv(-1), lv(0))).eql(.{ .bool = true }));
+    try testing.expect((try bin(&ctx, .lt, uv(std.math.maxInt(u64)), uv(0))).eql(.{ .bool = false }));
+    try testing.expect((try bin(&ctx, .ge, uv(5), uv(5))).eql(.{ .bool = true }));
+    try testing.expect((try bin(&ctx, .shl, uv(1), .{ .u32 = 63 })).eql(uv(1 << 63)));
+    try testing.expect((try bin(&ctx, .shr, lv(-16), .{ .u32 = 2 })).eql(lv(-4)));
+    try testing.expect((try bin(&ctx, .shr, uv(1 << 63), .{ .u32 = 63 })).eql(uv(1)));
+    try expectFails(&ctx, "shift left value must be less than the bit width of the lhs, which is 64", bin(&ctx, .shl, uv(1), .{ .u32 = 64 }));
+    try expectFails(&ctx, "shift right value must be less than the bit width of the lhs, which is 64", bin(&ctx, .shr, lv(1), .{ .u32 = 70 }));
+    try expectFails(&ctx, "shift left operation results in sign change", bin(&ctx, .shl, lv(1), .{ .u32 = 63 }));
+    try expectFails(&ctx, "'18446744073709551615 << 1' cannot be represented as 'u64'", bin(&ctx, .shl, uv(std.math.maxInt(u64)), .{ .u32 = 1 }));
+    try expectFails(&ctx, "'-9223372036854775808 / -1' cannot be represented as 'i64'", bin(&ctx, .div, lv(std.math.minInt(i64)), lv(-1)));
+    try testing.expect((try unary(&ctx, .neg, lv(5))).eql(lv(-5)));
+    try testing.expect((try unary(&ctx, .neg, lv(std.math.minInt(i64)))).eql(lv(std.math.minInt(i64))));
+    try testing.expect((try unary(&ctx, .complement, lv(0))).eql(lv(-1)));
+    try testing.expect((try unary(&ctx, .complement, uv(0))).eql(uv(std.math.maxInt(u64))));
+    try testing.expect(hasIntegerZero(lv(0)) and hasIntegerZero(uv(0)) and !hasIntegerZero(uv(1)));
+}
+
+test "64-bit integers: the integer functions" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = &arena;
+    try expectCall(a, lv(5), .abs, &.{lv(-5)});
+    try expectCall(a, lv(std.math.minInt(i64)), .abs, &.{lv(std.math.minInt(i64))});
+    try expectCall(a, uv(5), .abs, &.{uv(5)});
+    try expectCall(a, lv(-9), .min, &.{ lv(-9), lv(3) });
+    try expectCall(a, uv(std.math.maxInt(u64)), .max, &.{ uv(3), uv(std.math.maxInt(u64)) });
+    try expectCall(a, lv(4), .clamp, &.{ lv(9), lv(1), lv(4) });
+    try expectCall(a, uv(7), .dot, &.{ vec(&.{ uv(1), uv(2) }), vec(&.{ uv(3), uv(2) }) });
+    try expectCall(a, uv(2), .select, &.{ uv(1), uv(2), .{ .bool = true } });
 }

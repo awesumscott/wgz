@@ -35,6 +35,16 @@ const Errors = struct {
     }
 };
 
+/// wgpu-native's `WGPUNativeFeature_ShaderInt64`, `_ShaderInt64AtomicMinMax` and `_ShaderInt64AtomicAllOps`.
+const native_int64: c.WGPUFeatureName = 0x0003_0026;
+const native_int64_min_max: c.WGPUFeatureName = 0x0003_002C;
+const native_int64_atomics: c.WGPUFeatureName = 0x0003_002D;
+
+fn errorThunk(_: [*c]const c.WGPUDevice, kind: c.WGPUErrorType, message: c.WGPUStringView, ud1: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
+    const text = if (message.data) |d| d[0..message.length] else "";
+    Errors.onError(@fromBackingInt(kind), text, ud1);
+}
+
 /// A device on the software adapter with the WGSL extensions' features it has, so that naga's capabilities cover the cases that
 /// enable them, with an error sink.
 const Rig = struct {
@@ -42,12 +52,54 @@ const Rig = struct {
     instance: gpu.Instance,
     adapter: gpu.Adapter,
     device: gpu.Device,
+    /// Whether the device has wgpu-native's `ShaderInt64` and `ShaderInt64AtomicAllOps` (the naga capabilities of `i64` and `u64` and
+    /// of their atomics): wgz's `shader_int64` features are not wgpu-native's to answer, so the device is made through its C API.
+    int64: bool = false,
+    int64_atomics: bool = false,
 
     fn init(rig: *Rig) !void {
         rig.errors = .{};
         rig.instance = try gpu.Instance.init();
         rig.adapter = rig.instance.requestAdapter(.{ .force_fallback_adapter = true }) catch try rig.instance.requestAdapter(.{});
-        rig.device = try rig.adapter.requestDevice(rig.instance, .{ .label = "spirv-naga", .optional_features = &.{ .clip_distances, .dual_source_blending, .shader_f16, .subgroups }, .on_error = Errors.onError, .on_error_ctx = &rig.errors });
+        rig.int64 = c.wgpuAdapterHasFeature(rig.adapter.handle, native_int64) != 0;
+        rig.int64_atomics = rig.int64 and c.wgpuAdapterHasFeature(rig.adapter.handle, native_int64_atomics) != 0 and c.wgpuAdapterHasFeature(rig.adapter.handle, native_int64_min_max) != 0;
+        rig.device = try rig.nativeDevice();
+    }
+
+    /// A device with the features of the rig's other tests and, where the adapter has them, those of naga's 64-bit integers.
+    fn nativeDevice(rig: *Rig) !gpu.Device {
+        var feats: [8]c.WGPUFeatureName = undefined;
+        var n: usize = 0;
+        for ([_]c.WGPUFeatureName{ c.WGPUFeatureName_ClipDistances, c.WGPUFeatureName_DualSourceBlending, c.WGPUFeatureName_ShaderF16, c.WGPUFeatureName_Subgroups }) |f| {
+            if (c.wgpuAdapterHasFeature(rig.adapter.handle, f) != 0) {
+                feats[n] = f;
+                n += 1;
+            }
+        }
+        const wide = [_]c.WGPUFeatureName{ native_int64, native_int64_min_max, native_int64_atomics };
+        if (rig.int64) for (wide[0..if (rig.int64_atomics) 3 else 1]) |f| {
+            feats[n] = f;
+            n += 1;
+        };
+        const Slot = struct {
+            device: c.WGPUDevice = null,
+            done: bool = false,
+            fn f(_: c.WGPURequestDeviceStatus, device: c.WGPUDevice, _: c.WGPUStringView, ud1: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
+                const s: *@This() = @ptrCast(@alignCast(ud1.?));
+                s.device = device;
+                s.done = true;
+            }
+        };
+        var slot: Slot = .{};
+        const desc: c.WGPUDeviceDescriptor = .{
+            .label = .{ .data = "spirv-naga", .length = 10 },
+            .requiredFeatureCount = n,
+            .requiredFeatures = &feats,
+            .uncapturedErrorCallbackInfo = .{ .callback = errorThunk, .userdata1 = &rig.errors },
+        };
+        _ = c.wgpuAdapterRequestDevice(rig.adapter.handle, &desc, .{ .mode = c.WGPUCallbackMode_AllowProcessEvents, .callback = Slot.f, .userdata1 = &slot });
+        while (!slot.done) rig.instance.processEvents();
+        return .{ .handle = slot.device orelse return error.NoDevice };
     }
 
     fn deinit(rig: *Rig) void {
@@ -170,6 +222,11 @@ const naga_refuses = [_]struct { case: []const u8, message: []const u8, reason: 
         .reason = descriptor_indexing_reason,
     },
     .{
+        .case = "lower/int64_atomics_resources",
+        .message = "unsupported capability SampledImageArrayNonUniformIndexing",
+        .reason = descriptor_indexing_reason,
+    },
+    .{
         .case = "types/binding_array_of_textures",
         .message = "unsupported capability ShaderNonUniform",
         .reason = descriptor_indexing_reason,
@@ -196,6 +253,14 @@ const Tally = struct {
     f16_unavailable: usize = 0,
     /// Of `f16_unavailable`, the cases `naga_refuses` lists.
     f16_unavailable_listed: usize = 0,
+    /// Of `accepted`, the modules that use 64-bit integers, and of those the ones with a 64-bit atomic.
+    int64: usize = 0,
+    int64_atomics: usize = 0,
+    /// Modules that use them on a device without wgpu-native's `ShaderInt64` or its atomics, where naga's validator refuses the type
+    /// or the atomic for the capability.
+    int64_unavailable: usize = 0,
+    /// Of `int64_unavailable`, the cases `naga_refuses` lists.
+    int64_unavailable_listed: usize = 0,
     /// Modules naga refuses for CLIP_DISTANCE on a device without `clip_distances`.
     clip_unavailable: usize = 0,
     /// Modules with subgroup operations or built-ins that naga refuses for them.
@@ -230,7 +295,7 @@ test "naga accepts the SPIR-V of every accept case the emitter can write" {
     std.debug.print("spirv/naga: {d} accepted, {d} without IR, {d} with no entry point, {d} refused by naga as listed, {d} with discard refused as expected (naga lacks SPV_EXT_demote_to_helper_invocation)\n", .{ tally.accepted, tally.no_ir, tally.no_entry_point, tally.known_refused.items.len, tally.demote });
     std.debug.print("spirv/naga: {d} of the accepted use f16\n", .{tally.f16});
     try std.testing.expectEqual(@as(usize, 0), tally.failed);
-    try std.testing.expectEqual(naga_refuses.len, tally.known_refused.items.len + tally.f16_unavailable_listed);
+    try std.testing.expectEqual(naga_refuses.len, tally.known_refused.items.len + tally.f16_unavailable_listed + tally.int64_unavailable_listed);
     try std.testing.expect(tally.accepted > 0);
     try std.testing.expect(tally.demote > 0);
     // wgpu-native grants naga's FLOAT16 capability only on a device with `shader_f16`: Vulkan has it, the D3D12 adapters under wgpu-native
@@ -243,6 +308,14 @@ test "naga accepts the SPIR-V of every accept case the emitter can write" {
         try std.testing.expectEqual(@as(usize, 0), tally.f16);
     }
     try std.testing.expect(tally.subgroups > 0 or rig.device.hasFeature(.subgroups));
+    std.debug.print("spirv/naga: {d} of the accepted use 64-bit integers, {d} of those 64-bit atomics; {d} not judged without the device features\n", .{ tally.int64, tally.int64_atomics, tally.int64_unavailable });
+    // The 64-bit integers are naga's `SHADER_INT64` capability, their atomics `SHADER_INT64_ATOMIC_ALL_OPS` with `_MIN_MAX`.
+    if (rig.int64 and rig.int64_atomics) {
+        try std.testing.expect(tally.int64 > 0 and tally.int64_atomics > 0);
+        try std.testing.expectEqual(@as(usize, 0), tally.int64_unavailable);
+    } else {
+        try std.testing.expect(tally.int64_unavailable > 0);
+    }
 }
 
 /// Compiles, emits and checks one case, counting it in `tally`.
@@ -265,6 +338,14 @@ fn one(rig: *Rig, tally: *Tally, phase: []const u8, name: []const u8, text: []co
         tally.f16_unavailable += 1;
         for (naga_refuses) |known| {
             if (std.mem.eql(u8, known.case, label)) tally.f16_unavailable_listed += 1;
+        }
+        return;
+    }
+    // A module with 64-bit integers or atomics is judged only on a device that has the capability of naga's validator.
+    if ((module.usesInt64() and !rig.int64) or (module.usesInt64Atomics() and !rig.int64_atomics)) {
+        tally.int64_unavailable += 1;
+        for (naga_refuses) |known| {
+            if (std.mem.eql(u8, known.case, label)) tally.int64_unavailable_listed += 1;
         }
         return;
     }
@@ -319,6 +400,8 @@ fn one(rig: *Rig, tally: *Tally, phase: []const u8, name: []const u8, text: []co
     }
     tally.accepted += 1;
     if (module.usesF16()) tally.f16 += 1;
+    if (module.usesInt64()) tally.int64 += 1;
+    if (module.usesInt64Atomics()) tally.int64_atomics += 1;
 }
 
 test "naga accepts the SPIR-V of the samples (layouts, handles, constants, IO, spills)" {

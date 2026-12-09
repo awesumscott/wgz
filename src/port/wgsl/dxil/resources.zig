@@ -38,6 +38,8 @@ pub const Binding = struct {
     space: u32,
     register: u32,
     count: u32 = 1,
+    /// A UAV an atomic of a 64-bit integer touches, `PSV0`'s `UsedByAtomic64` flag.
+    atomic64: bool = false,
 
     /// `PSV0`'s resource type (`PSVResourceType`): sampler 1, CBV 2, typed SRV 3, raw SRV 4, typed UAV 6, raw UAV 7.
     pub fn psvType(b: Binding) u32 {
@@ -72,7 +74,7 @@ pub fn writePsv(gpa: Allocator, out: *std.ArrayList(u8), bindings: []const Bindi
     try put32(gpa, out, @intCast(bindings.len));
     if (bindings.len == 0) return;
     try put32(gpa, out, psv_entry_size);
-    for (bindings) |b| for ([_]u32{ b.psvType(), b.space, b.register, b.register + b.count - 1, @backingInt(b.kind), 0 }) |v| try put32(gpa, out, v);
+    for (bindings) |b| for ([_]u32{ b.psvType(), b.space, b.register, b.register + b.count - 1, @backingInt(b.kind), @intFromBool(b.atomic64) }) |v| try put32(gpa, out, v);
 }
 
 fn put32(gpa: Allocator, out: *std.ArrayList(u8), v: u32) Allocator.Error!void {
@@ -103,7 +105,7 @@ pub fn readPsv(a: Allocator, psv: []const u8) ReadError![]Binding {
         const upper = try word(psv, &at);
         if (upper < lower) return error.Malformed;
         const kind = std.enums.fromInt(Kind, try word(psv, &at)) orelse return error.Malformed;
-        _ = try word(psv, &at);
+        const flags = try word(psv, &at);
         b.* = .{
             .class = switch (ty) {
                 1 => .sampler,
@@ -116,7 +118,9 @@ pub fn readPsv(a: Allocator, psv: []const u8) ReadError![]Binding {
             .space = space,
             .register = lower,
             .count = upper - lower + 1,
+            .atomic64 = flags == 1,
         };
+        if (flags > 1) return error.Malformed;
         // A CBV and a sampler have their own kinds, which nothing else has.
         if (b.psvType() != ty or (b.class == .cbv) != (kind == .cbuffer) or (b.class == .sampler) != (kind == .sampler)) return error.Malformed;
     }
@@ -180,4 +184,24 @@ test "the register names" {
     try testing.expectEqualStrings("s2", try std.fmt.bufPrint(&buf, "{f}", .{Binding{ .class = .sampler, .kind = .sampler, .space = 0, .register = 2 }}));
     try testing.expectEqualStrings("t1, space3", try std.fmt.bufPrint(&buf, "{f}", .{Binding{ .class = .srv, .kind = .texture2d, .space = 3, .register = 1 }}));
     try testing.expectEqualStrings("u4", try std.fmt.bufPrint(&buf, "{f}", .{Binding{ .class = .uav, .kind = .raw_buffer, .space = 0, .register = 4 }}));
+}
+
+test "a UAV an atomic of 64 bits touches has PSV0's UsedByAtomic64 flag, which reads back" {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    // The part starts with the size of its runtime info, none here.
+    try out.appendNTimes(testing.allocator, 0, 4);
+    const bindings = [_]Binding{
+        .{ .class = .uav, .kind = .raw_buffer, .space = 0, .register = 0, .atomic64 = true },
+        .{ .class = .uav, .kind = .raw_buffer, .space = 0, .register = 1 },
+    };
+    try writePsv(testing.allocator, &out, &bindings);
+    const back = try readPsv(testing.allocator, out.items);
+    defer testing.allocator.free(back);
+    try testing.expectEqualSlices(Binding, &bindings, back);
+    // A flag the validator has no meaning for is not a binding.
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    std.mem.writeInt(u32, out.items[out.items.len - 4 ..][0..4], 2, .little);
+    try testing.expectError(error.Malformed, readPsv(arena.allocator(), out.items));
 }

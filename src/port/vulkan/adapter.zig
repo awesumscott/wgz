@@ -65,6 +65,12 @@ pub const Features = struct {
     storage_buffer_16bit_access: bool = false,
     uniform_and_storage_buffer_16bit_access: bool = false,
     storage_input_output_16: bool = false,
+    /// `shaderInt64`, for `shader_int64`.
+    shader_int64: bool = false,
+    /// `shaderBufferInt64Atomics` and `shaderSharedInt64Atomics`, for `shader_int64_atomics`: `VkPhysicalDeviceVulkan12Features`'s,
+    /// or below Vulkan 1.2 those of `VK_KHR_shader_atomic_int64` (false without the extension).
+    shader_buffer_int64_atomics: bool = false,
+    shader_shared_int64_atomics: bool = false,
 };
 
 /// What `VkPhysicalDeviceSubgroupProperties` (core in Vulkan 1.1) says of a device's subgroups, for `subgroups`.
@@ -126,6 +132,9 @@ pub const Description = struct {
         .storage_buffer_16bit_access = true,
         .uniform_and_storage_buffer_16bit_access = true,
         .storage_input_output_16 = true,
+        .shader_int64 = true,
+        .shader_buffer_int64_atomics = true,
+        .shader_shared_int64_atomics = true,
     },
     limits: vc.VkPhysicalDeviceLimits = typicalLimits(),
     /// Its subgroup properties.
@@ -162,6 +171,9 @@ pub fn setName(d: *Description, text: []const u8) void {
 
 /// The extension that has `shaderFloat16` below Vulkan 1.2 (core from 1.2).
 pub const shader_float16_int8 = "VK_KHR_shader_float16_int8";
+
+/// The extension that has the 64-bit integer atomics below Vulkan 1.2 (core from 1.2).
+pub const shader_atomic_int64 = "VK_KHR_shader_atomic_int64";
 
 /// Reads `physical` through the instance's entry points. Allocates only temporarily, from `gpa`.
 pub fn describe(gpa: Allocator, fns: *const vk.InstanceFns, physical: vc.VkPhysicalDevice) (vk.Error || Allocator.Error)!Description {
@@ -227,6 +239,9 @@ pub fn describe(gpa: Allocator, fns: *const vk.InstanceFns, physical: vc.VkPhysi
         .storage_buffer_16bit_access = s16.storageBuffer16BitAccess != 0,
         .uniform_and_storage_buffer_16bit_access = s16.uniformAndStorageBuffer16BitAccess != 0,
         .storage_input_output_16 = s16.storageInputOutput16 != 0,
+        .shader_int64 = feats.features.shaderInt64 != 0,
+        .shader_buffer_int64_atomics = v12f.shaderBufferInt64Atomics != 0,
+        .shader_shared_int64_atomics = v12f.shaderSharedInt64Atomics != 0,
     };
 
     var family_count: u32 = 0;
@@ -259,6 +274,14 @@ pub fn describe(gpa: Allocator, fns: *const vk.InstanceFns, physical: vc.VkPhysi
         var with_f16: vc.VkPhysicalDeviceFeatures2 = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f16i8 };
         fns.vkGetPhysicalDeviceFeatures2.?(physical, &with_f16);
         d.features.shader_float16 = f16i8.shaderFloat16 != 0;
+    }
+    // Below Vulkan 1.2 the 64-bit atomics are the extension's, read only from a device that has it.
+    if (!v12 and hasExtension(exts[0..ext_count], shader_atomic_int64)) {
+        var a64: vc.VkPhysicalDeviceShaderAtomicInt64Features = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES };
+        var with_a64: vc.VkPhysicalDeviceFeatures2 = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &a64 };
+        fns.vkGetPhysicalDeviceFeatures2.?(physical, &with_a64);
+        d.features.shader_buffer_int64_atomics = a64.shaderBufferInt64Atomics != 0;
+        d.features.shader_shared_int64_atomics = a64.shaderSharedInt64Atomics != 0;
     }
     return d;
 }
@@ -368,7 +391,9 @@ pub fn deviceType(t: vc.VkPhysicalDeviceType) adapter_mod.DeviceType {
 /// Vulkan 1.0 features, so on the 1.1 path too; from N12 `shader_f16` (`shaderFloat16` and the three 16-bit storage features,
 /// which lavapipe's `storageInputOutput16` lacks), on the 1.1 path too; from N13 `subgroups` (every operation of WGSL's subgroup and
 /// quad functions in compute and fragment shaders, from `VkPhysicalDeviceSubgroupProperties`, core in Vulkan 1.1 and with no feature
-/// to enable, so on the 1.1 path too).
+/// to enable, so on the 1.1 path too); from N14b `shader_int64` (`shaderInt64`, a Vulkan 1.0 feature, so on the 1.1 path too) and
+/// `shader_int64_atomics` (with it `shaderBufferInt64Atomics` and `shaderSharedInt64Atomics`, Vulkan 1.2's, or
+/// `VK_KHR_shader_atomic_int64`'s on the 1.1 path).
 /// The features the front end lacks are not reported; wgz's own features join as their slices land (native-features.md,
 /// "Slices").
 pub fn featuresFor(d: *const Description) FeatureSet {
@@ -400,6 +425,10 @@ pub fn featuresFor(d: *const Description) FeatureSet {
     const f = d.features;
     if (f.shader_float16 and f.storage_buffer_16bit_access and f.uniform_and_storage_buffer_16bit_access and f.storage_input_output_16) set.insert(.shader_f16);
     if (d.subgroup.complete()) set.insert(.subgroups);
+    if (f.shader_int64) {
+        set.insert(.shader_int64);
+        if (f.shader_buffer_int64_atomics and f.shader_shared_int64_atomics) set.insert(.shader_int64_atomics);
+    }
     return set;
 }
 
@@ -939,4 +968,25 @@ test "extension lists are searched by exact name" {
     try testing.expect(hasExtension(&list, "VK_KHR_swapchain"));
     try testing.expect(!hasExtension(list[0..1], "VK_KHR_swapchain"));
     try testing.expect(!hasExtension(&list, "VK_KHR_swap"));
+}
+
+test "shader-int64 is reported where shaderInt64 is, shader-int64-atomics where the buffer and shared 64-bit atomics are too" {
+    var d = testDesc("a", vc.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
+    try testing.expect(featuresFor(&d).contains(.shader_int64) and featuresFor(&d).contains(.shader_int64_atomics));
+    var none = d;
+    none.features.shader_int64 = false;
+    // The atomics are no use without the type.
+    try testing.expect(!featuresFor(&none).contains(.shader_int64) and !featuresFor(&none).contains(.shader_int64_atomics));
+    inline for (.{ "shader_buffer_int64_atomics", "shader_shared_int64_atomics" }) |name| {
+        var short = d;
+        @field(short.features, name) = false;
+        try testing.expect(featuresFor(&short).contains(.shader_int64) and !featuresFor(&short).contains(.shader_int64_atomics));
+    }
+}
+
+test "asking for shader-int64-atomics asks for shader-int64 too" {
+    var set: FeatureSet = .empty;
+    set.insert(.shader_int64_atomics);
+    adapter_mod.withImplied(&set);
+    try testing.expect(set.contains(.shader_int64));
 }

@@ -659,3 +659,120 @@ pub const dispatch_size =
     \\  out[4u + w.x + w.y * n.x + w.z * n.x * n.y] = 1u;
     \\}
 ;
+
+/// A pixel's colour from a 64-bit integer: the product of two 32-bit hashes of the coordinates plus the x coordinate in the high
+/// word, then the xor with itself shifted right by 29 bits; the low and high words give the channels (`shader_int64`).
+pub const acid_int64 = "enable wgz_shader_int64;\n" ++ prelude ++
+    \\@fragment fn fs(@builtin(position) p: vec4f) -> @location(0) vec4f {
+    \\  let c = vec2u(p.xy);
+    \\  let a = u64(c.x * 2654435761u + 12345u) * u64(c.y * 40503u + 7u) + (u64(c.x) << 36u);
+    \\  let h = a ^ (a >> 29u);
+    \\  let lo = u32(h);
+    \\  let hi = u32(h >> 32u);
+    \\  return vec4f(f32(lo & 255u), f32((lo >> 8u) & 255u), f32(hi & 255u), 255.0) / 255.0;
+    \\}
+;
+
+/// The same colour from 32-bit integers: the product by 16-bit limbs, the sum by carrying, the shift and xor by words.
+pub const acid_int64_fallback = prelude ++
+    \\fn mul32(x: u32, y: u32) -> vec2u {
+    \\  let xl = x & 0xffffu;
+    \\  let xh = x >> 16u;
+    \\  let yl = y & 0xffffu;
+    \\  let yh = y >> 16u;
+    \\  let ll = xl * yl;
+    \\  let lh = xl * yh;
+    \\  let hl = xh * yl;
+    \\  let hh = xh * yh;
+    \\  let mid = (ll >> 16u) + (lh & 0xffffu) + (hl & 0xffffu);
+    \\  return vec2u((ll & 0xffffu) | (mid << 16u), hh + (lh >> 16u) + (hl >> 16u) + (mid >> 16u));
+    \\}
+    \\@fragment fn fs(@builtin(position) p: vec4f) -> @location(0) vec4f {
+    \\  let c = vec2u(p.xy);
+    \\  let m = mul32(c.x * 2654435761u + 12345u, c.y * 40503u + 7u);
+    \\  let hi_sum = m.y + (c.x << 4u);
+    \\  let a = vec2u(m.x, hi_sum);
+    \\  let h = vec2u(a.x ^ ((a.x >> 29u) | (a.y << 3u)), a.y ^ (a.y >> 29u));
+    \\  return vec4f(f32(h.x & 255u), f32((h.x >> 8u) & 255u), f32(h.y & 255u), 255.0) / 255.0;
+    \\}
+;
+
+/// For invocation `i` of 2, reads `In` element `i` (64-bit integers) and the uniform `k`, and writes `Out` element `i`: the sum, product
+/// (plus `k.m`), quotient, remainder, a rotation left, an arithmetic shift right, a negation (plus `k.d`), the product of the two
+/// halves, the comparisons, the words, the words extended and an `f32` of both (`shader_int64`).
+pub const int64_compute =
+    \\enable wgz_shader_int64;
+    \\struct In { a: u64, b: i64, c: vec2<u64>, s: u32 }
+    \\struct Out { sum: u64, prod: u64, quo: u64, rem: u64, rot: u64, sar: i64, neg: i64, halves: u64, cmp: u32, words: vec2u, back: vec2<i64>, f: f32 }
+    \\struct K { m: u64, d: i64 }
+    \\@group(0) @binding(0) var<storage, read> input: array<In, 2>;
+    \\@group(0) @binding(1) var<storage, read_write> output: array<Out, 2>;
+    \\@group(0) @binding(2) var<uniform> k: K;
+    \\@compute @workgroup_size(2) fn main(@builtin(local_invocation_index) i: u32) {
+    \\  let x = input[i];
+    \\  var o: Out;
+    \\  let d = x.c.x | 1lu;
+    \\  o.sum = x.a + x.c.x;
+    \\  o.prod = x.a * x.c.y + k.m;
+    \\  o.quo = x.a / d;
+    \\  o.rem = x.a % d;
+    \\  o.rot = (x.a << x.s) | (x.a >> (64u - x.s));
+    \\  o.sar = x.b >> x.s;
+    \\  o.neg = -x.b + i64(x.s) + k.d;
+    \\  o.halves = u64(u32(x.a)) * u64(u32(x.a >> 32u));
+    \\  o.cmp = u32(x.a < x.c.x) | (u32(x.b < 0li) << 1u) | (u32(max(x.a, x.c.x) == x.a) << 2u) | (u32(abs(x.b) > 5li) << 3u) | (u32(clamp(x.b, -3li, 3li) == 3li) << 4u);
+    \\  o.words = vec2u(u32(x.a), u32(x.a >> 32u));
+    \\  o.back = vec2<i64>(i64(o.words.x), i64(i32(o.words.y)));
+    \\  o.f = f32(x.b) + f32(x.a);
+    \\  output[i] = o;
+    \\}
+;
+
+/// Two workgroups of 64 invocations, `n` the invocation's number among the 128: each applies every atomic function on a 64-bit integer
+/// to its own word of a storage buffer, with operands beyond 32 bits (`atomicCompareExchangeWeak` is won by exactly one invocation).
+pub const int64_atomics_storage =
+    \\enable wgz_shader_int64, wgz_shader_int64_atomics;
+    \\struct R { add: atomic<u64>, sub: atomic<u64>, umax: atomic<u64>, umin: atomic<u64>, or_: atomic<u64>, xor: atomic<u64>, and_: atomic<u64>, smax: atomic<i64>, smin: atomic<i64>, xchg: atomic<u64>, stored: atomic<u64>, signed_add: atomic<i64> }
+    \\@group(0) @binding(0) var<storage, read_write> r: R;
+    \\@compute @workgroup_size(64) fn main(@builtin(local_invocation_index) i: u32, @builtin(workgroup_id) g: vec3u) {
+    \\  let n = u64(g.x * 64u + i);
+    \\  let big = 1lu << 40u;
+    \\  let bit = 1lu << (u32(n) % 64u);
+    \\  atomicAdd(&r.add, big + 1lu);
+    \\  atomicSub(&r.sub, 3lu);
+    \\  atomicMax(&r.umax, big + n);
+    \\  atomicMin(&r.umin, big + n + 5lu);
+    \\  atomicOr(&r.or_, bit);
+    \\  atomicXor(&r.xor, (n << 32u) | n);
+    \\  atomicAnd(&r.and_, ~bit);
+    \\  atomicMax(&r.smax, i64(n) - 64li);
+    \\  atomicMin(&r.smin, i64(n) - 64li - i64(big));
+    \\  atomicExchange(&r.xchg, big | n);
+    \\  atomicAdd(&r.signed_add, i64(n) - 64li);
+    \\  if (i == 2u) { atomicStore(&r.stored, big + 7lu); }
+    \\}
+;
+
+/// Two workgroups of 64: every invocation tries to put its number plus one in `slot`, which holds 0 until one wins and counts the
+/// win in `winners`; the number is shifted beyond 32 bits.
+pub const int64_atomics_compare_exchange =
+    \\enable wgz_shader_int64, wgz_shader_int64_atomics;
+    \\struct R { slot: atomic<u64>, winners: atomic<u64> }
+    \\@group(0) @binding(0) var<storage, read_write> r: R;
+    \\@compute @workgroup_size(64) fn main(@builtin(local_invocation_index) i: u32, @builtin(workgroup_id) g: vec3u) {
+    \\  if (atomicCompareExchangeWeak(&r.slot, 0lu, (u64(g.x * 64u + i) + 1lu) << 33u).exchanged) { atomicAdd(&r.winners, 1lu); }
+    \\}
+;
+
+/// Two workgroups of 64: every invocation adds 2 to the power 33 to a workgroup atomic, and after a barrier the first reads it with
+/// `atomicLoad` and adds it to the buffer's `total`.
+pub const int64_atomics_workgroup =
+    \\enable wgz_shader_int64, wgz_shader_int64_atomics;
+    \\@group(0) @binding(0) var<storage, read_write> total: atomic<u64>;
+    \\var<workgroup> w: atomic<u64>;
+    \\@compute @workgroup_size(64) fn main(@builtin(local_invocation_index) i: u32) {
+    \\  atomicAdd(&w, 1lu << 33u);
+    \\  workgroupBarrier();
+    \\  if (i == 0u) { atomicAdd(&total, atomicLoad(&w)); }
+    \\}
+;

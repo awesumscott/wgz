@@ -3319,3 +3319,554 @@ entry compute "main" fn#0 workgroup_size(1, 1, 1)
   in param 0 builtin(workgroup_id) : vec3<u32>
   in param 1 builtin(num_workgroups) : vec3<u32>
   resources @0
+=== shader acid_int64 ===
+fn#0 "vs"(i: u32) -> vec4<f32> {
+  local $0 "p" : array<vec2<f32>, 3>
+  %0 = param 0 : u32
+  %1 = const ((-1.0f, -1.0f), (3.0f, -1.0f), (-1.0f, 3.0f)) : array<vec2<f32>, 3>
+  %2 = local_ptr $0 "p" : ptr<function, array<vec2<f32>, 3>, read_write>
+  store %2 %1
+  %4 = local_ptr $0 "p" : ptr<function, array<vec2<f32>, 3>, read_write>
+  %5 = const 2u : u32
+  %6 = min %0 %5 : u32
+  %7 = access %4 %6 : ptr<function, vec2<f32>, read_write>
+  %8 = load %7 : vec2<f32>
+  %9 = const 0.0f : f32
+  %10 = const 1.0f : f32
+  %11 = compose %8 %9 %10 : vec4<f32>
+  return %11
+}
+fn#1 "fs"(p: vec4<f32>) -> vec4<f32> {
+  %0 = param 0 : vec4<f32>
+  %1 = swizzle %0 .xy : vec2<f32>
+  %2 = eq %1 %1 : vec2<bool>
+  %3 = const splat(0.0f x 2) : vec2<f32>
+  %4 = select %2 ? %1 : %3 : vec2<f32>
+  %5 = const splat(0.0f x 2) : vec2<f32>
+  %6 = const splat(4294967000.0f x 2) : vec2<f32>
+  %7 = clamp %4 %5 %6 : vec2<f32>
+  %8 = convert %7 : vec2<u32>
+  %9 = const splat(4294967300.0f x 2) : vec2<f32>
+  %10 = ge %4 %9 : vec2<bool>
+  %11 = const splat(4294967295u x 2) : vec2<u32>
+  %12 = select %10 ? %11 : %8 : vec2<u32>
+  %13 = access_const %12 [0] : u32
+  %14 = const 2654435761u : u32
+  %15 = mul %13 %14 : u32
+  %16 = const 12345u : u32
+  %17 = add %15 %16 : u32
+  %18 = convert %17 : u64
+  %19 = access_const %12 [1] : u32
+  %20 = const 40503u : u32
+  %21 = mul %19 %20 : u32
+  %22 = const 7u : u32
+  %23 = add %21 %22 : u32
+  %24 = convert %23 : u64
+  %25 = mul %18 %24 : u64
+  %26 = access_const %12 [0] : u32
+  %27 = convert %26 : u64
+  %28 = const 36u : u32
+  %29 = shl %27 %28 : u64
+  %30 = add %25 %29 : u64
+  %31 = const 29u : u32
+  %32 = shr %30 %31 : u64
+  %33 = bit_xor %30 %32 : u64
+  %34 = convert %33 : u32
+  %35 = const 32u : u32
+  %36 = shr %33 %35 : u64
+  %37 = convert %36 : u32
+  %38 = const 255u : u32
+  %39 = bit_and %34 %38 : u32
+  %40 = convert %39 : f32
+  %41 = const 8u : u32
+  %42 = shr %34 %41 : u32
+  %43 = const 255u : u32
+  %44 = bit_and %42 %43 : u32
+  %45 = convert %44 : f32
+  %46 = const 255u : u32
+  %47 = bit_and %37 %46 : u32
+  %48 = convert %47 : f32
+  %49 = const 255.0f : f32
+  %50 = compose %40 %45 %48 %49 : vec4<f32>
+  %51 = const 255.0f : f32
+  %52 = splat %51 : vec4<f32>
+  %53 = div %50 %52 : vec4<f32>
+  return %53
+}
+entry vertex "vs" fn#0
+  in param 0 builtin(vertex_index) : u32
+  out result builtin(position) : vec4<f32>
+entry fragment "fs" fn#1
+  in param 0 builtin(position) : vec4<f32>
+  out result location(0) perspective,center : vec4<f32>
+=== shader acid_int64_fallback ===
+fn#0 "vs"(i: u32) -> vec4<f32> {
+  local $0 "p" : array<vec2<f32>, 3>
+  %0 = param 0 : u32
+  %1 = const ((-1.0f, -1.0f), (3.0f, -1.0f), (-1.0f, 3.0f)) : array<vec2<f32>, 3>
+  %2 = local_ptr $0 "p" : ptr<function, array<vec2<f32>, 3>, read_write>
+  store %2 %1
+  %4 = local_ptr $0 "p" : ptr<function, array<vec2<f32>, 3>, read_write>
+  %5 = const 2u : u32
+  %6 = min %0 %5 : u32
+  %7 = access %4 %6 : ptr<function, vec2<f32>, read_write>
+  %8 = load %7 : vec2<f32>
+  %9 = const 0.0f : f32
+  %10 = const 1.0f : f32
+  %11 = compose %8 %9 %10 : vec4<f32>
+  return %11
+}
+fn#1 "mul32"(x: u32, y: u32) -> vec2<u32> {
+  %0 = param 0 : u32
+  %1 = param 1 : u32
+  %2 = const 65535u : u32
+  %3 = bit_and %0 %2 : u32
+  %4 = const 16u : u32
+  %5 = shr %0 %4 : u32
+  %6 = const 65535u : u32
+  %7 = bit_and %1 %6 : u32
+  %8 = const 16u : u32
+  %9 = shr %1 %8 : u32
+  %10 = mul %3 %7 : u32
+  %11 = mul %3 %9 : u32
+  %12 = mul %5 %7 : u32
+  %13 = mul %5 %9 : u32
+  %14 = const 16u : u32
+  %15 = shr %10 %14 : u32
+  %16 = const 65535u : u32
+  %17 = bit_and %11 %16 : u32
+  %18 = add %15 %17 : u32
+  %19 = const 65535u : u32
+  %20 = bit_and %12 %19 : u32
+  %21 = add %18 %20 : u32
+  %22 = const 65535u : u32
+  %23 = bit_and %10 %22 : u32
+  %24 = const 16u : u32
+  %25 = shl %21 %24 : u32
+  %26 = bit_or %23 %25 : u32
+  %27 = const 16u : u32
+  %28 = shr %11 %27 : u32
+  %29 = add %13 %28 : u32
+  %30 = const 16u : u32
+  %31 = shr %12 %30 : u32
+  %32 = add %29 %31 : u32
+  %33 = const 16u : u32
+  %34 = shr %21 %33 : u32
+  %35 = add %32 %34 : u32
+  %36 = compose %26 %35 : vec2<u32>
+  return %36
+}
+fn#2 "fs"(p: vec4<f32>) -> vec4<f32> {
+  %0 = param 0 : vec4<f32>
+  %1 = swizzle %0 .xy : vec2<f32>
+  %2 = eq %1 %1 : vec2<bool>
+  %3 = const splat(0.0f x 2) : vec2<f32>
+  %4 = select %2 ? %1 : %3 : vec2<f32>
+  %5 = const splat(0.0f x 2) : vec2<f32>
+  %6 = const splat(4294967000.0f x 2) : vec2<f32>
+  %7 = clamp %4 %5 %6 : vec2<f32>
+  %8 = convert %7 : vec2<u32>
+  %9 = const splat(4294967300.0f x 2) : vec2<f32>
+  %10 = ge %4 %9 : vec2<bool>
+  %11 = const splat(4294967295u x 2) : vec2<u32>
+  %12 = select %10 ? %11 : %8 : vec2<u32>
+  %13 = access_const %12 [0] : u32
+  %14 = const 2654435761u : u32
+  %15 = mul %13 %14 : u32
+  %16 = const 12345u : u32
+  %17 = add %15 %16 : u32
+  %18 = access_const %12 [1] : u32
+  %19 = const 40503u : u32
+  %20 = mul %18 %19 : u32
+  %21 = const 7u : u32
+  %22 = add %20 %21 : u32
+  %23 = call fn#1 "mul32" %17 %22 : vec2<u32>
+  %24 = access_const %23 [1] : u32
+  %25 = access_const %12 [0] : u32
+  %26 = const 4u : u32
+  %27 = shl %25 %26 : u32
+  %28 = add %24 %27 : u32
+  %29 = access_const %23 [0] : u32
+  %30 = compose %29 %28 : vec2<u32>
+  %31 = access_const %30 [0] : u32
+  %32 = access_const %30 [0] : u32
+  %33 = const 29u : u32
+  %34 = shr %32 %33 : u32
+  %35 = access_const %30 [1] : u32
+  %36 = const 3u : u32
+  %37 = shl %35 %36 : u32
+  %38 = bit_or %34 %37 : u32
+  %39 = bit_xor %31 %38 : u32
+  %40 = access_const %30 [1] : u32
+  %41 = access_const %30 [1] : u32
+  %42 = const 29u : u32
+  %43 = shr %41 %42 : u32
+  %44 = bit_xor %40 %43 : u32
+  %45 = compose %39 %44 : vec2<u32>
+  %46 = access_const %45 [0] : u32
+  %47 = const 255u : u32
+  %48 = bit_and %46 %47 : u32
+  %49 = convert %48 : f32
+  %50 = access_const %45 [0] : u32
+  %51 = const 8u : u32
+  %52 = shr %50 %51 : u32
+  %53 = const 255u : u32
+  %54 = bit_and %52 %53 : u32
+  %55 = convert %54 : f32
+  %56 = access_const %45 [1] : u32
+  %57 = const 255u : u32
+  %58 = bit_and %56 %57 : u32
+  %59 = convert %58 : f32
+  %60 = const 255.0f : f32
+  %61 = compose %49 %55 %59 %60 : vec4<f32>
+  %62 = const 255.0f : f32
+  %63 = splat %62 : vec4<f32>
+  %64 = div %61 %63 : vec4<f32>
+  return %64
+}
+entry vertex "vs" fn#0
+  in param 0 builtin(vertex_index) : u32
+  out result builtin(position) : vec4<f32>
+entry fragment "fs" fn#2
+  in param 0 builtin(position) : vec4<f32>
+  out result location(0) perspective,center : vec4<f32>
+=== shader int64_compute ===
+struct In size 48 align 16 { a: u64 @0, b: i64 @8, c: vec2<u64> @16, s: u32 @32, }
+struct Out size 112 align 16 { sum: u64 @0, prod: u64 @8, quo: u64 @16, rem: u64 @24, rot: u64 @32, sar: i64 @40, neg: i64 @48, halves: u64 @56, cmp: u32 @64, words: vec2<u32> @72, back: vec2<i64> @80, f: f32 @96, }
+struct K size 16 align 8 { m: u64 @0, d: i64 @8, }
+global @0 "input" storage read group(0) binding(0) : array<In, 2>
+global @1 "output" storage read_write group(0) binding(1) : array<Out, 2>
+global @2 "k" uniform read group(0) binding(2) : K
+fn#0 "main"(i: u32) {
+  local $0 "o" : Out
+  %0 = param 0 : u32
+  %1 = global_ptr @0 "input" : ptr<storage, array<In, 2>, read>
+  %2 = access %1 %0 : ptr<storage, In, read>
+  %3 = load %2 : In
+  %4 = const (0lu, 0lu, 0lu, 0lu, 0lu, 0li, 0li, 0lu, 0u, splat(0u x 2), splat(0li x 2), 0.0f) : Out
+  %5 = local_ptr $0 "o" : ptr<function, Out, read_write>
+  store %5 %4
+  %7 = access_const %3 [2] : vec2<u64>
+  %8 = access_const %7 [0] : u64
+  %9 = const 1lu : u64
+  %10 = bit_or %8 %9 : u64
+  %11 = local_ptr $0 "o" : ptr<function, Out, read_write>
+  %12 = access_const %11 [0] : ptr<function, u64, read_write>
+  %13 = access_const %3 [0] : u64
+  %14 = access_const %3 [2] : vec2<u64>
+  %15 = access_const %14 [0] : u64
+  %16 = add %13 %15 : u64
+  store %12 %16
+  %18 = local_ptr $0 "o" : ptr<function, Out, read_write>
+  %19 = access_const %18 [1] : ptr<function, u64, read_write>
+  %20 = access_const %3 [0] : u64
+  %21 = access_const %3 [2] : vec2<u64>
+  %22 = access_const %21 [1] : u64
+  %23 = mul %20 %22 : u64
+  %24 = global_ptr @2 "k" : ptr<uniform, K, read>
+  %25 = access_const %24 [0] : ptr<uniform, u64, read>
+  %26 = load %25 : u64
+  %27 = add %23 %26 : u64
+  store %19 %27
+  %29 = local_ptr $0 "o" : ptr<function, Out, read_write>
+  %30 = access_const %29 [2] : ptr<function, u64, read_write>
+  %31 = access_const %3 [0] : u64
+  %32 = const 0lu : u64
+  %33 = eq %10 %32 : bool
+  %34 = const 1lu : u64
+  %35 = select %33 ? %34 : %10 : u64
+  %36 = div %31 %35 : u64
+  store %30 %36
+  %38 = local_ptr $0 "o" : ptr<function, Out, read_write>
+  %39 = access_const %38 [3] : ptr<function, u64, read_write>
+  %40 = access_const %3 [0] : u64
+  %41 = const 0lu : u64
+  %42 = eq %10 %41 : bool
+  %43 = const 1lu : u64
+  %44 = select %42 ? %43 : %10 : u64
+  %45 = rem %40 %44 : u64
+  store %39 %45
+  %47 = local_ptr $0 "o" : ptr<function, Out, read_write>
+  %48 = access_const %47 [4] : ptr<function, u64, read_write>
+  %49 = access_const %3 [0] : u64
+  %50 = access_const %3 [3] : u32
+  %51 = const 63u : u32
+  %52 = bit_and %50 %51 : u32
+  %53 = shl %49 %52 : u64
+  %54 = access_const %3 [0] : u64
+  %55 = const 64u : u32
+  %56 = access_const %3 [3] : u32
+  %57 = sub %55 %56 : u32
+  %58 = const 63u : u32
+  %59 = bit_and %57 %58 : u32
+  %60 = shr %54 %59 : u64
+  %61 = bit_or %53 %60 : u64
+  store %48 %61
+  %63 = local_ptr $0 "o" : ptr<function, Out, read_write>
+  %64 = access_const %63 [5] : ptr<function, i64, read_write>
+  %65 = access_const %3 [1] : i64
+  %66 = access_const %3 [3] : u32
+  %67 = const 63u : u32
+  %68 = bit_and %66 %67 : u32
+  %69 = shr %65 %68 : i64
+  store %64 %69
+  %71 = local_ptr $0 "o" : ptr<function, Out, read_write>
+  %72 = access_const %71 [6] : ptr<function, i64, read_write>
+  %73 = access_const %3 [1] : i64
+  %74 = neg %73 : i64
+  %75 = access_const %3 [3] : u32
+  %76 = convert %75 : i64
+  %77 = add %74 %76 : i64
+  %78 = global_ptr @2 "k" : ptr<uniform, K, read>
+  %79 = access_const %78 [1] : ptr<uniform, i64, read>
+  %80 = load %79 : i64
+  %81 = add %77 %80 : i64
+  store %72 %81
+  %83 = local_ptr $0 "o" : ptr<function, Out, read_write>
+  %84 = access_const %83 [7] : ptr<function, u64, read_write>
+  %85 = access_const %3 [0] : u64
+  %86 = convert %85 : u32
+  %87 = convert %86 : u64
+  %88 = access_const %3 [0] : u64
+  %89 = const 32u : u32
+  %90 = shr %88 %89 : u64
+  %91 = convert %90 : u32
+  %92 = convert %91 : u64
+  %93 = mul %87 %92 : u64
+  store %84 %93
+  %95 = local_ptr $0 "o" : ptr<function, Out, read_write>
+  %96 = access_const %95 [8] : ptr<function, u32, read_write>
+  %97 = access_const %3 [0] : u64
+  %98 = access_const %3 [2] : vec2<u64>
+  %99 = access_const %98 [0] : u64
+  %100 = lt %97 %99 : bool
+  %101 = convert %100 : u32
+  %102 = access_const %3 [1] : i64
+  %103 = const 0li : i64
+  %104 = lt %102 %103 : bool
+  %105 = convert %104 : u32
+  %106 = const 1u : u32
+  %107 = shl %105 %106 : u32
+  %108 = bit_or %101 %107 : u32
+  %109 = access_const %3 [0] : u64
+  %110 = access_const %3 [2] : vec2<u64>
+  %111 = access_const %110 [0] : u64
+  %112 = max %109 %111 : u64
+  %113 = access_const %3 [0] : u64
+  %114 = eq %112 %113 : bool
+  %115 = convert %114 : u32
+  %116 = const 2u : u32
+  %117 = shl %115 %116 : u32
+  %118 = bit_or %108 %117 : u32
+  %119 = access_const %3 [1] : i64
+  %120 = abs %119 : i64
+  %121 = const 5li : i64
+  %122 = gt %120 %121 : bool
+  %123 = convert %122 : u32
+  %124 = const 3u : u32
+  %125 = shl %123 %124 : u32
+  %126 = bit_or %118 %125 : u32
+  %127 = access_const %3 [1] : i64
+  %128 = const -3li : i64
+  %129 = const 3li : i64
+  %130 = clamp %127 %128 %129 : i64
+  %131 = const 3li : i64
+  %132 = eq %130 %131 : bool
+  %133 = convert %132 : u32
+  %134 = const 4u : u32
+  %135 = shl %133 %134 : u32
+  %136 = bit_or %126 %135 : u32
+  store %96 %136
+  %138 = local_ptr $0 "o" : ptr<function, Out, read_write>
+  %139 = access_const %138 [9] : ptr<function, vec2<u32>, read_write>
+  %140 = access_const %3 [0] : u64
+  %141 = convert %140 : u32
+  %142 = access_const %3 [0] : u64
+  %143 = const 32u : u32
+  %144 = shr %142 %143 : u64
+  %145 = convert %144 : u32
+  %146 = compose %141 %145 : vec2<u32>
+  store %139 %146
+  %148 = local_ptr $0 "o" : ptr<function, Out, read_write>
+  %149 = access_const %148 [10] : ptr<function, vec2<i64>, read_write>
+  %150 = local_ptr $0 "o" : ptr<function, Out, read_write>
+  %151 = access_const %150 [9] : ptr<function, vec2<u32>, read_write>
+  %152 = access_const %151 [0] : ptr<function, u32, read_write>
+  %153 = load %152 : u32
+  %154 = convert %153 : i64
+  %155 = local_ptr $0 "o" : ptr<function, Out, read_write>
+  %156 = access_const %155 [9] : ptr<function, vec2<u32>, read_write>
+  %157 = access_const %156 [1] : ptr<function, u32, read_write>
+  %158 = load %157 : u32
+  %159 = convert %158 : i32
+  %160 = convert %159 : i64
+  %161 = compose %154 %160 : vec2<i64>
+  store %149 %161
+  %163 = local_ptr $0 "o" : ptr<function, Out, read_write>
+  %164 = access_const %163 [11] : ptr<function, f32, read_write>
+  %165 = access_const %3 [1] : i64
+  %166 = convert %165 : f32
+  %167 = access_const %3 [0] : u64
+  %168 = convert %167 : f32
+  %169 = add %166 %168 : f32
+  store %164 %169
+  %171 = global_ptr @1 "output" : ptr<storage, array<Out, 2>, read_write>
+  %172 = access %171 %0 : ptr<storage, Out, read_write>
+  %173 = local_ptr $0 "o" : ptr<function, Out, read_write>
+  %174 = load %173 : Out
+  store %172 %174
+  return
+}
+entry compute "main" fn#0 workgroup_size(2, 1, 1)
+  in param 0 builtin(local_invocation_index) : u32
+  resources @0 @1 @2
+=== shader int64_atomics_storage ===
+struct R size 96 align 8 { add: atomic<u64> @0, sub: atomic<u64> @8, umax: atomic<u64> @16, umin: atomic<u64> @24, or_: atomic<u64> @32, xor: atomic<u64> @40, and_: atomic<u64> @48, smax: atomic<i64> @56, smin: atomic<i64> @64, xchg: atomic<u64> @72, stored: atomic<u64> @80, signed_add: atomic<i64> @88, }
+global @0 "r" storage read_write group(0) binding(0) : R
+fn#0 "main"(i: u32, g: vec3<u32>) {
+  %0 = param 0 : u32
+  %1 = param 1 : vec3<u32>
+  %2 = access_const %1 [0] : u32
+  %3 = const 64u : u32
+  %4 = mul %2 %3 : u32
+  %5 = add %4 %0 : u32
+  %6 = convert %5 : u64
+  %7 = const 1099511627776lu : u64
+  %8 = const 1lu : u64
+  %9 = convert %6 : u32
+  %10 = const 64u : u32
+  %11 = rem %9 %10 : u32
+  %12 = const 63u : u32
+  %13 = bit_and %11 %12 : u32
+  %14 = shl %8 %13 : u64
+  %15 = global_ptr @0 "r" : ptr<storage, R, read_write>
+  %16 = access_const %15 [0] : ptr<storage, atomic<u64>, read_write>
+  %17 = const 1lu : u64
+  %18 = add %7 %17 : u64
+  %19 = atomic_add %16 %18 : u64
+  %20 = global_ptr @0 "r" : ptr<storage, R, read_write>
+  %21 = access_const %20 [1] : ptr<storage, atomic<u64>, read_write>
+  %22 = const 3lu : u64
+  %23 = atomic_sub %21 %22 : u64
+  %24 = global_ptr @0 "r" : ptr<storage, R, read_write>
+  %25 = access_const %24 [2] : ptr<storage, atomic<u64>, read_write>
+  %26 = add %7 %6 : u64
+  %27 = atomic_max %25 %26 : u64
+  %28 = global_ptr @0 "r" : ptr<storage, R, read_write>
+  %29 = access_const %28 [3] : ptr<storage, atomic<u64>, read_write>
+  %30 = add %7 %6 : u64
+  %31 = const 5lu : u64
+  %32 = add %30 %31 : u64
+  %33 = atomic_min %29 %32 : u64
+  %34 = global_ptr @0 "r" : ptr<storage, R, read_write>
+  %35 = access_const %34 [4] : ptr<storage, atomic<u64>, read_write>
+  %36 = atomic_bit_or %35 %14 : u64
+  %37 = global_ptr @0 "r" : ptr<storage, R, read_write>
+  %38 = access_const %37 [5] : ptr<storage, atomic<u64>, read_write>
+  %39 = const 32u : u32
+  %40 = shl %6 %39 : u64
+  %41 = bit_or %40 %6 : u64
+  %42 = atomic_bit_xor %38 %41 : u64
+  %43 = global_ptr @0 "r" : ptr<storage, R, read_write>
+  %44 = access_const %43 [6] : ptr<storage, atomic<u64>, read_write>
+  %45 = complement %14 : u64
+  %46 = atomic_bit_and %44 %45 : u64
+  %47 = global_ptr @0 "r" : ptr<storage, R, read_write>
+  %48 = access_const %47 [7] : ptr<storage, atomic<i64>, read_write>
+  %49 = convert %6 : i64
+  %50 = const 64li : i64
+  %51 = sub %49 %50 : i64
+  %52 = atomic_max %48 %51 : i64
+  %53 = global_ptr @0 "r" : ptr<storage, R, read_write>
+  %54 = access_const %53 [8] : ptr<storage, atomic<i64>, read_write>
+  %55 = convert %6 : i64
+  %56 = const 64li : i64
+  %57 = sub %55 %56 : i64
+  %58 = convert %7 : i64
+  %59 = sub %57 %58 : i64
+  %60 = atomic_min %54 %59 : i64
+  %61 = global_ptr @0 "r" : ptr<storage, R, read_write>
+  %62 = access_const %61 [9] : ptr<storage, atomic<u64>, read_write>
+  %63 = bit_or %7 %6 : u64
+  %64 = atomic_exchange %62 %63 : u64
+  %65 = global_ptr @0 "r" : ptr<storage, R, read_write>
+  %66 = access_const %65 [11] : ptr<storage, atomic<i64>, read_write>
+  %67 = convert %6 : i64
+  %68 = const 64li : i64
+  %69 = sub %67 %68 : i64
+  %70 = atomic_add %66 %69 : i64
+  %71 = const 2u : u32
+  %72 = eq %0 %71 : bool
+  if %72 {
+    %74 = global_ptr @0 "r" : ptr<storage, R, read_write>
+    %75 = access_const %74 [10] : ptr<storage, atomic<u64>, read_write>
+    %76 = const 7lu : u64
+    %77 = add %7 %76 : u64
+    atomic_store %75 %77
+  } else {
+  }
+  return
+}
+entry compute "main" fn#0 workgroup_size(64, 1, 1)
+  in param 0 builtin(local_invocation_index) : u32
+  in param 1 builtin(workgroup_id) : vec3<u32>
+  resources @0
+=== shader int64_atomics_compare_exchange ===
+struct R size 16 align 8 { slot: atomic<u64> @0, winners: atomic<u64> @8, }
+struct __atomic_compare_exchange_result_u64 size 0 align 0 { old_value: u64 @0, exchanged: bool @0, }
+global @0 "r" storage read_write group(0) binding(0) : R
+fn#0 "main"(i: u32, g: vec3<u32>) {
+  %0 = param 0 : u32
+  %1 = param 1 : vec3<u32>
+  %2 = global_ptr @0 "r" : ptr<storage, R, read_write>
+  %3 = access_const %2 [0] : ptr<storage, atomic<u64>, read_write>
+  %4 = const 0lu : u64
+  %5 = access_const %1 [0] : u32
+  %6 = const 64u : u32
+  %7 = mul %5 %6 : u32
+  %8 = add %7 %0 : u32
+  %9 = convert %8 : u64
+  %10 = const 1lu : u64
+  %11 = add %9 %10 : u64
+  %12 = const 33u : u32
+  %13 = shl %11 %12 : u64
+  %14 = atomic_compare_exchange %3 %4 %13 : u64
+  %15 = eq %14 %4 : bool
+  %16 = compose %14 %15 : __atomic_compare_exchange_result_u64
+  %17 = access_const %16 [1] : bool
+  if %17 {
+    %19 = global_ptr @0 "r" : ptr<storage, R, read_write>
+    %20 = access_const %19 [1] : ptr<storage, atomic<u64>, read_write>
+    %21 = const 1lu : u64
+    %22 = atomic_add %20 %21 : u64
+  } else {
+  }
+  return
+}
+entry compute "main" fn#0 workgroup_size(64, 1, 1)
+  in param 0 builtin(local_invocation_index) : u32
+  in param 1 builtin(workgroup_id) : vec3<u32>
+  resources @0
+=== shader int64_atomics_workgroup ===
+global @0 "total" storage read_write group(0) binding(0) : atomic<u64>
+global @1 "w" workgroup read_write : atomic<u64>
+fn#0 "main"(i: u32) {
+  %0 = param 0 : u32
+  %1 = global_ptr @1 "w" : ptr<workgroup, atomic<u64>, read_write>
+  %2 = const 8589934592lu : u64
+  %3 = atomic_add %1 %2 : u64
+  workgroup_barrier
+  %5 = const 0u : u32
+  %6 = eq %0 %5 : bool
+  if %6 {
+    %8 = global_ptr @0 "total" : ptr<storage, atomic<u64>, read_write>
+    %9 = global_ptr @1 "w" : ptr<workgroup, atomic<u64>, read_write>
+    %10 = atomic_load %9 : u64
+    %11 = atomic_add %8 %10 : u64
+  } else {
+  }
+  return
+}
+entry compute "main" fn#0 workgroup_size(64, 1, 1)
+  in param 0 builtin(local_invocation_index) : u32
+  resources @0

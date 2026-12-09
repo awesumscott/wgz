@@ -64,7 +64,9 @@ pub const max_depth = 512;
 /// Reads every numeric literal of `tree`. The error, if any, is the first in source order.
 pub fn scanLiterals(gpa: Allocator, tree: ast.Ast) Allocator.Error!Literals {
     var result: Literals = .{ .values = .empty, .diagnostic = null };
-    const f16_enabled = (try directives.read(gpa, tree)).enabled.contains(.f16);
+    const enabled = (try directives.read(gpa, tree)).enabled;
+    const f16_enabled = enabled.contains(.f16);
+    const int64_enabled = enabled.contains(.wgz_shader_int64);
     for (tree.nodes.items(.tag), 0..) |tag, i| {
         if (tag != .int_literal and tag != .float_literal) continue;
         const node: Index = @intCast(i);
@@ -73,6 +75,8 @@ pub fn scanLiterals(gpa: Allocator, tree: ast.Ast) Allocator.Error!Literals {
         const message: []const u8 = switch (lit) {
             .ok => |v| if (v == .f16 and !f16_enabled)
                 "'f16' type used without 'f16' extension enabled"
+            else if ((v == .i64 or v == .u64) and !int64_enabled)
+                (if (v == .i64) "'i64' type used without 'wgz_shader_int64' extension enabled" else "'u64' type used without 'wgz_shader_int64' extension enabled")
             else if (v == .f16 and std.ascii.startsWithIgnoreCase(tree.tokenText(token), "0x"))
                 // naga refuses every hexadecimal float literal with the `h` suffix ("not representable by target type").
                 try diag.unsupportedMessage(gpa, "hexadecimal f16 literal")
@@ -133,6 +137,8 @@ fn classify(name: []const u8) Class {
     if (eq(u8, name, "u32")) return .{ .scalar = .u32 };
     if (eq(u8, name, "f32")) return .{ .scalar = .f32 };
     if (eq(u8, name, "f16")) return .{ .scalar = .f16 };
+    if (eq(u8, name, "i64")) return .{ .scalar = .i64 };
+    if (eq(u8, name, "u64")) return .{ .scalar = .u64 };
     if (eq(u8, name, "array")) return .array;
     if (eq(u8, name, "binding_array")) return .binding_array;
     if (eq(u8, name, "atomic")) return .atomic;
@@ -396,7 +402,10 @@ pub const Checker = struct {
                 if (args.len == 0) return .{ .form = .missing, .base_name = name };
                 if (args.len != 1) return c.failAt(node, "'atomic' requires 1 template arguments", .{});
                 const elem = try c.typeExpr(args[0]);
-                if (elem != .i32 and elem != .u32) return c.failAt(args[0], "'atomic' only supports 'i32', 'u32' or 'vec2u' types", .{});
+                if (elem != .i32 and elem != .u32 and elem != .i64 and elem != .u64) return c.failAt(args[0], "'atomic' only supports 'i32', 'u32' or 'vec2u' types", .{});
+                if ((elem == .i64 or elem == .u64) and !c.res.enabled.contains(.wgz_shader_int64_atomics)) {
+                    return c.failAt(node, "'atomic<{s}>' used without 'wgz_shader_int64_atomics' extension enabled", .{if (elem == .i64) "i64" else "u64"});
+                }
                 return .{ .form = .{ .other = try c.pool.atomic(elem) }, .base_name = name };
             },
             .texture_2d => {
@@ -479,6 +488,8 @@ pub const Checker = struct {
                     .abstract_float => .abstract_float,
                     .i32 => .i32,
                     .u32 => .u32,
+                    .i64 => .i64,
+                    .u64 => .u64,
                     .f16 => .f16,
                     else => .f32,
                 }, .value = v };
@@ -1548,7 +1559,7 @@ pub const Checker = struct {
         const lhs = try c.expr(d.lhs);
         if (!c.pool.isRef(lhs.ty)) return c.notAssignable(d.lhs, lhs.ty, "modify");
         const r = c.pool.get(lhs.ty).ref;
-        if (r.store != .i32 and r.store != .u32) return c.failAt(d.lhs, "{s} statement can only be applied to an integer scalar", .{word});
+        if (r.store != .i32 and r.store != .u32 and r.store != .i64 and r.store != .u64) return c.failAt(d.lhs, "{s} statement can only be applied to an integer scalar", .{word});
         if (r.access == .read) return c.failToken(c.tree.mainToken(node), "cannot modify read-only type '{s}'", .{try c.typeName(lhs.ty)});
     }
 

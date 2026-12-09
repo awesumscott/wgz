@@ -122,7 +122,7 @@ const Verifier = struct {
     /// The component type and count of a scalar (1) or vector type.
     fn shapeOf(v: *Verifier, ty: TypeId) ?Shape {
         return switch (v.pool.get(ty)) {
-            .bool, .i32, .u32, .f32, .f16 => .{ .elem = ty, .n = 1 },
+            .bool, .i32, .u32, .f32, .f16, .i64, .u64 => .{ .elem = ty, .n = 1 },
             .vec => |t| .{ .elem = t.elem, .n = t.n },
             else => null,
         };
@@ -137,7 +137,7 @@ const Verifier = struct {
     }
 
     fn isInt(ty: TypeId) bool {
-        return ty == .i32 or ty == .u32;
+        return ty == .i32 or ty == .u32 or ty == .i64 or ty == .u64;
     }
 
     fn isFloat(ty: TypeId) bool {
@@ -176,6 +176,8 @@ const Verifier = struct {
             .bool => return val == .bool,
             .i32 => return val == .i32,
             .u32 => return val == .u32,
+            .i64 => return val == .i64,
+            .u64 => return val == .u64,
             .f32 => return val == .f32,
             .f16 => return val == .f16,
             .vec => |t| return v.partsFit(val, t.n, .{ .type = t.elem }),
@@ -395,7 +397,7 @@ const Verifier = struct {
                 try v.require(t == in.type.?, "unary: result type differs from the operand's", .{});
                 const shape = v.shapeOf(t) orelse return v.fail("unary: operand is not a scalar or vector", .{});
                 const ok = switch (u.op) {
-                    .neg => shape.elem == .i32 or isFloat(shape.elem),
+                    .neg => shape.elem == .i32 or shape.elem == .i64 or isFloat(shape.elem),
                     .not => shape.elem == .bool,
                     .complement => isInt(shape.elem),
                 };
@@ -403,7 +405,7 @@ const Verifier = struct {
             },
             .binary => |b| {
                 try v.binary(b.op, try v.use(b.lhs), try v.use(b.rhs), in.type.?);
-                try v.guards(b.op, b.rhs);
+                try v.guards(b.op, if (v.shapeOf(try v.use(b.lhs))) |shape| shape.elem else .f32, b.rhs);
             },
             .select => |s| {
                 const cond = try v.use(s.cond);
@@ -662,20 +664,28 @@ const Verifier = struct {
         return limit == .u32 and limit.u32 == max and v.func.?.insts[in.op.builtin.args[0]].type.? == .u32;
     }
 
-    /// What lowering guarantees about the right operand of an integer `/` or `%` and of a shift.
-    fn guards(v: *Verifier, op: ir.BinaryOp, rhs: InstId) Error!void {
+    /// What lowering guarantees about the right operand of an integer `/` or `%` and of a shift, whose left operand has the
+    /// component type `lhs_elem`: a shift amount is reduced modulo the bit width of that type.
+    fn guards(v: *Verifier, op: ir.BinaryOp, lhs_elem: TypeId, rhs: InstId) Error!void {
         const in = v.func.?.insts[rhs];
         switch (op) {
             .div, .rem => {
                 const elem = v.shapeOf(in.type.?).?.elem;
                 if (isFloat(elem)) return;
-                const safe = in.op == .select or if (v.constScalar(rhs)) |c| (if (elem == .i32) c.i32 != 0 and c.i32 != -1 else c.u32 != 0) else false;
+                const safe = in.op == .select or if (v.constScalar(rhs)) |c| switch (c) {
+                    .i32 => |x| x != 0 and x != -1,
+                    .u32 => |x| x != 0,
+                    .i64 => |x| x != 0 and x != -1,
+                    .u64 => |x| x != 0,
+                    else => false,
+                } else false;
                 try v.require(safe, "{s}: the divisor must be a safe constant or a select", .{@tagName(op)});
             },
             .shl, .shr => {
-                const masked = in.op == .binary and in.op.binary.op == .bit_and and if (v.constScalar(in.op.binary.rhs)) |c| c == .u32 and c.u32 == 31 else false;
-                const small = if (v.constScalar(rhs)) |c| c.u32 < 32 else false;
-                try v.require(masked or small, "{s}: the amount must be masked with 31 or a constant below 32", .{@tagName(op)});
+                const bits: u32 = if (lhs_elem == .i64 or lhs_elem == .u64) 64 else 32;
+                const masked = in.op == .binary and in.op.binary.op == .bit_and and if (v.constScalar(in.op.binary.rhs)) |c| c == .u32 and c.u32 == bits - 1 else false;
+                const small = if (v.constScalar(rhs)) |c| c == .u32 and c.u32 < bits else false;
+                try v.require(masked or small, "{s}: the amount must be masked with {d} or a constant below {d}", .{ @tagName(op), bits - 1, bits });
             },
             else => {},
         }

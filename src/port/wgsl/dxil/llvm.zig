@@ -101,11 +101,14 @@ pub const BinOp = enum(u8) { add = 0, sub = 1, mul = 2, udiv = 3, sdiv = 4, urem
 /// The name of the struct type an `i32` `cmpxchg` has as its result type, `{ i32, i1 }` in LLVM.
 pub const cmpxchg_struct_name = "cmpxchg.i32";
 
+/// The same for an `i64` `cmpxchg`, `{ i64, i1 }`.
+pub const cmpxchg_struct_name_i64 = "cmpxchg.i64";
+
 /// The operations of `atomicrmw` (`RMWOperations` codes); the others of LLVM are not used.
 pub const RmwOp = enum(u8) { xchg = 0, add = 1, sub = 2, @"and" = 3, @"or" = 5, xor = 6, max = 7, min = 8, umax = 9, umin = 10 };
 
 /// The casts (`CastOpcodes` codes).
-pub const CastOp = enum(u8) { zext = 1, fptoui = 3, fptosi = 4, uitofp = 5, sitofp = 6, fptrunc = 7, fpext = 8 };
+pub const CastOp = enum(u8) { trunc = 0, zext = 1, sext = 2, fptoui = 3, fptosi = 4, uitofp = 5, sitofp = 6, fptrunc = 7, fpext = 8 };
 
 /// The comparison predicates (`CmpInst::Predicate`).
 pub const Pred = enum(u8) {
@@ -208,10 +211,11 @@ pub fn dataLayoutOf(m: *const Module) []const u8 {
     return if (m.native_16bit) datalayout_16bit else datalayout;
 }
 
-/// The alignment in bytes of a value of type `t` in memory (a scalar, or an array of them): 2 for `half`, else 4.
+/// The alignment in bytes of a value of type `t` in memory (a scalar, or an array of them): 2 for `half`, 8 for `i64`, else 4.
 pub fn alignOf(m: *const Module, t: TypeId) u32 {
     return switch (m.types.items[t]) {
         .half => 2,
+        .int => |bits| if (bits == 64) 8 else 4,
         .array => |r| alignOf(m, r.elem),
         else => 4,
     };
@@ -350,6 +354,46 @@ pub const Module = struct {
         return false;
     }
 
+    /// Whether an instruction of a function body makes or takes an `i64`, as DXC's validator counts 64-bit integer operations: its
+    /// result, a store's value, a comparison's or cast's operand, or a callee's parameters or result hold one. An `i64` constant
+    /// no instruction uses does not count.
+    pub fn usesInt64(m: *const Module) bool {
+        for (m.functions.items) |f| {
+            const body = f.body orelse continue;
+            for (body.blocks.items) |b| for (b.insts.items) |i| {
+                const in = body.insts.items[i];
+                const operand: ?TypeId = switch (in.op) {
+                    .store => |x| m.typeOf(body, x.value),
+                    .cmp => |x| m.typeOf(body, x.lhs),
+                    .cast => |x| m.typeOf(body, x.value),
+                    .call => |x| m.functions.items[x.callee].type,
+                    else => null,
+                };
+                if (m.holdsInt64(in.type) or (operand != null and m.holdsInt64(operand.?))) return true;
+            };
+        }
+        return false;
+    }
+
+    /// Whether type `t` is `i64` or is made of one: an array, vector, pointer, struct or function type with one inside.
+    fn holdsInt64(m: *const Module, t: TypeId) bool {
+        return switch (m.types.items[t]) {
+            .int => |bits| bits == 64,
+            .array => |r| m.holdsInt64(r.elem),
+            .vector => |r| m.holdsInt64(r.elem),
+            .pointer => |p| m.holdsInt64(p.pointee),
+            .@"struct" => |st| for (st.elems) |e| {
+                if (m.holdsInt64(e)) break true;
+            } else false,
+            .function => |f| blk: {
+                if (m.holdsInt64(f.ret)) break :blk true;
+                for (f.params) |q| if (m.holdsInt64(q)) break :blk true;
+                break :blk false;
+            },
+            else => false,
+        };
+    }
+
     /// Whether type `t` is `half` or is made of one: an array, vector, pointer, struct or function type with one inside.
     fn holdsHalf(m: *const Module, t: TypeId) bool {
         return switch (m.types.items[t]) {
@@ -456,12 +500,13 @@ pub fn alignCode(alignment: u32) u64 {
 
 /// The sign-folded form of `v` (LLVM's `emitSignedInt64ToBitcode`): twice its magnitude, plus one when negative.
 pub fn signedVbr(v: i64) u64 {
-    return if (v >= 0) @as(u64, @intCast(v)) << 1 else (@as(u64, @intCast(-%v)) << 1) | 1;
+    return if (v >= 0) @as(u64, @intCast(v)) << 1 else (@as(u64, @bitCast(-%v)) << 1) | 1;
 }
 
 /// The value `signedVbr` folded.
 pub fn unsignedVbr(v: u64) i64 {
     const mag: i64 = @bitCast(v >> 1);
+    if (v == 1) return std.math.minInt(i64);
     return if (v & 1 == 0) mag else -%mag;
 }
 
@@ -862,8 +907,10 @@ test "half: its constants intern apart from float's; an instruction that makes o
 }
 
 test "signed VBR folding is LLVM's both ways" {
-    for ([_]i64{ 0, 1, -1, 41, -41, std.math.maxInt(i32), std.math.minInt(i32) }) |v| try testing.expectEqual(v, unsignedVbr(signedVbr(v)));
+    for ([_]i64{ 0, 1, -1, 41, -41, std.math.maxInt(i32), std.math.minInt(i32), std.math.maxInt(i64), std.math.minInt(i64) + 1, std.math.minInt(i64) }) |v| try testing.expectEqual(v, unsignedVbr(signedVbr(v)));
     try testing.expectEqual(@as(u64, 3), signedVbr(-1));
+    // The most negative `i64` folds to a 1: its magnitude, twice, wraps to 0.
+    try testing.expectEqual(@as(u64, 1), signedVbr(std.math.minInt(i64)));
     try testing.expectEqual(@as(u64, 186), signedVbr(93));
     try testing.expectEqual(@as(u64, 0), alignCode(0));
     try testing.expectEqual(@as(u64, 3), alignCode(4));

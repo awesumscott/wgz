@@ -453,6 +453,8 @@ pub fn globalVar(c: *Checker, node: Index) Error!void {
         }
         // 16-bit push constants need Vulkan's storagePushConstant16, which `shader_f16` does not ask for.
         if (c.pool.holdsF16(store)) return c.failSpan(type_span, try diag.unsupportedMessage(c.gpa, "f16 in the immediate address space"));
+        // The immediate address space is 32-bit words on D3D12 (root constants).
+        if (c.pool.holdsInt64(store)) return c.failSpan(type_span, try diag.unsupportedMessage(c.gpa, "64-bit integer in the immediate address space"));
     }
     var group: ?u32 = null;
     var binding: ?u32 = null;
@@ -828,6 +830,8 @@ fn locationDecl(c: *Checker, ctx: *IoCtx, dir: Dir, attr: Index, interpolate: ?I
     const numeric = if (c.pool.scalarOf(ty)) |s| s != .bool else false;
     if (!numeric) return c.failSpan(name_span, try std.fmt.allocPrint(c.gpa, "cannot apply '@location' to declaration of type '{s}'", .{try c.typeName(ty)}));
     if (ctx.stage == .compute) return c.failToken(at, "'@location' cannot be used by compute shaders", .{});
+    // Vulkan has no 64-bit vertex input and D3D12 no 64-bit signature element.
+    if (c.pool.holdsInt64(ty)) return c.failSpan(name_span, try diag.unsupportedMessage(c.gpa, "64-bit integer at a location"));
     for (ctx.list(dir).items) |other| {
         if (other.kind != .location or other.kind.location.n != n) continue;
         const src = blend_src orelse return c.failToken(at, "'@location({d})' appears multiple times", .{n});

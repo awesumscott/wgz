@@ -1,0 +1,254 @@
+; SPIR-V 1.3, bound 162
+OpCapability Shader
+OpCapability Linkage
+OpCapability Int64
+%87 = OpExtInstImport "GLSL.std.450"
+OpMemoryModel Logical GLSL450
+OpName %26 "x"
+OpName %1 "i64_from_i32"
+OpName %31 "x"
+OpName %2 "i64_from_u32"
+OpName %37 "x"
+OpName %3 "u64_from_i32"
+OpName %41 "x"
+OpName %4 "u64_from_u32"
+OpName %45 "x"
+OpName %5 "i32_from_i64"
+OpName %49 "x"
+OpName %6 "u32_from_i64"
+OpName %53 "x"
+OpName %7 "i32_from_u64"
+OpName %58 "x"
+OpName %8 "u32_from_u64"
+OpName %62 "x"
+OpName %9 "u64_from_i64"
+OpName %66 "x"
+OpName %10 "i64_from_u64"
+OpName %71 "x"
+OpName %11 "f32_from_i64"
+OpName %75 "x"
+OpName %12 "f32_from_u64"
+OpName %79 "x"
+OpName %13 "i64_from_f32"
+OpName %96 "x"
+OpName %14 "u64_from_f32"
+OpName %109 "x"
+OpName %15 "bool_from_i64"
+OpName %114 "x"
+OpName %16 "bool_from_u64"
+OpName %119 "x"
+OpName %17 "i64_from_bool"
+OpName %124 "x"
+OpName %18 "u64_from_bool"
+OpName %131 "x"
+OpName %19 "v_i64_from_i32"
+OpName %137 "x"
+OpName %20 "v_u64_from_f32"
+OpName %152 "x"
+OpName %21 "v_i32_from_u64"
+OpName %157 "x"
+OpName %22 "abstract_to_wide"
+%23 = OpTypeInt 64 1
+%24 = OpTypeInt 32 1
+%25 = OpTypeFunction %23 %24
+%29 = OpTypeInt 32 0
+%30 = OpTypeFunction %23 %29
+%33 = OpTypeInt 64 0
+%36 = OpTypeFunction %33 %24
+%40 = OpTypeFunction %33 %29
+%44 = OpTypeFunction %24 %23
+%48 = OpTypeFunction %29 %23
+%52 = OpTypeFunction %24 %33
+%57 = OpTypeFunction %29 %33
+%61 = OpTypeFunction %33 %23
+%65 = OpTypeFunction %23 %33
+%69 = OpTypeFloat 32
+%70 = OpTypeFunction %69 %23
+%74 = OpTypeFunction %69 %33
+%78 = OpTypeFunction %23 %69
+%81 = OpTypeBool
+%83 = OpConstant %69 0
+%85 = OpConstant %69 3741319168
+%86 = OpConstant %69 1593835519
+%91 = OpConstant %69 1593835520
+%93 = OpConstant %23 4294967295 2147483647
+%95 = OpTypeFunction %33 %69
+%100 = OpConstant %69 1602224127
+%104 = OpConstant %69 1602224128
+%106 = OpConstant %33 4294967295 4294967295
+%108 = OpTypeFunction %81 %23
+%111 = OpConstant %23 0 0
+%113 = OpTypeFunction %81 %33
+%116 = OpConstant %33 0 0
+%118 = OpTypeFunction %23 %81
+%121 = OpConstant %23 1 0
+%123 = OpTypeFunction %33 %81
+%126 = OpConstant %33 1 0
+%128 = OpTypeVector %23 2
+%129 = OpTypeVector %24 2
+%130 = OpTypeFunction %128 %129
+%134 = OpTypeVector %33 2
+%135 = OpTypeVector %69 2
+%136 = OpTypeFunction %134 %135
+%139 = OpTypeVector %81 2
+%141 = OpConstantComposite %135 %83 %83
+%143 = OpConstantComposite %135 %100 %100
+%147 = OpConstantComposite %135 %104 %104
+%149 = OpConstantComposite %134 %106 %106
+%151 = OpTypeFunction %129 %134
+%154 = OpTypeVector %29 2
+%159 = OpConstant %23 705032704 1
+%1 = OpFunction %23 0 %25
+%26 = OpFunctionParameter %24
+%27 = OpLabel
+%28 = OpSConvert %23 %26
+OpReturnValue %28
+OpFunctionEnd
+%2 = OpFunction %23 0 %30
+%31 = OpFunctionParameter %29
+%32 = OpLabel
+%34 = OpUConvert %33 %31
+%35 = OpBitcast %23 %34
+OpReturnValue %35
+OpFunctionEnd
+%3 = OpFunction %33 0 %36
+%37 = OpFunctionParameter %24
+%38 = OpLabel
+%39 = OpSConvert %33 %37
+OpReturnValue %39
+OpFunctionEnd
+%4 = OpFunction %33 0 %40
+%41 = OpFunctionParameter %29
+%42 = OpLabel
+%43 = OpUConvert %33 %41
+OpReturnValue %43
+OpFunctionEnd
+%5 = OpFunction %24 0 %44
+%45 = OpFunctionParameter %23
+%46 = OpLabel
+%47 = OpSConvert %24 %45
+OpReturnValue %47
+OpFunctionEnd
+%6 = OpFunction %29 0 %48
+%49 = OpFunctionParameter %23
+%50 = OpLabel
+%51 = OpSConvert %29 %49
+OpReturnValue %51
+OpFunctionEnd
+%7 = OpFunction %24 0 %52
+%53 = OpFunctionParameter %33
+%54 = OpLabel
+%55 = OpUConvert %29 %53
+%56 = OpBitcast %24 %55
+OpReturnValue %56
+OpFunctionEnd
+%8 = OpFunction %29 0 %57
+%58 = OpFunctionParameter %33
+%59 = OpLabel
+%60 = OpUConvert %29 %58
+OpReturnValue %60
+OpFunctionEnd
+%9 = OpFunction %33 0 %61
+%62 = OpFunctionParameter %23
+%63 = OpLabel
+%64 = OpBitcast %33 %62
+OpReturnValue %64
+OpFunctionEnd
+%10 = OpFunction %23 0 %65
+%66 = OpFunctionParameter %33
+%67 = OpLabel
+%68 = OpBitcast %23 %66
+OpReturnValue %68
+OpFunctionEnd
+%11 = OpFunction %69 0 %70
+%71 = OpFunctionParameter %23
+%72 = OpLabel
+%73 = OpConvertSToF %69 %71
+OpReturnValue %73
+OpFunctionEnd
+%12 = OpFunction %69 0 %74
+%75 = OpFunctionParameter %33
+%76 = OpLabel
+%77 = OpConvertUToF %69 %75
+OpReturnValue %77
+OpFunctionEnd
+%13 = OpFunction %23 0 %78
+%79 = OpFunctionParameter %69
+%80 = OpLabel
+%82 = OpFOrdEqual %81 %79 %79
+%84 = OpSelect %69 %82 %79 %83
+%88 = OpExtInst %69 %87 FMax %84 %85
+%89 = OpExtInst %69 %87 FMin %88 %86
+%90 = OpConvertFToS %23 %89
+%92 = OpFOrdGreaterThanEqual %81 %84 %91
+%94 = OpSelect %23 %92 %93 %90
+OpReturnValue %94
+OpFunctionEnd
+%14 = OpFunction %33 0 %95
+%96 = OpFunctionParameter %69
+%97 = OpLabel
+%98 = OpFOrdEqual %81 %96 %96
+%99 = OpSelect %69 %98 %96 %83
+%101 = OpExtInst %69 %87 FMax %99 %83
+%102 = OpExtInst %69 %87 FMin %101 %100
+%103 = OpConvertFToU %33 %102
+%105 = OpFOrdGreaterThanEqual %81 %99 %104
+%107 = OpSelect %33 %105 %106 %103
+OpReturnValue %107
+OpFunctionEnd
+%15 = OpFunction %81 0 %108
+%109 = OpFunctionParameter %23
+%110 = OpLabel
+%112 = OpINotEqual %81 %109 %111
+OpReturnValue %112
+OpFunctionEnd
+%16 = OpFunction %81 0 %113
+%114 = OpFunctionParameter %33
+%115 = OpLabel
+%117 = OpINotEqual %81 %114 %116
+OpReturnValue %117
+OpFunctionEnd
+%17 = OpFunction %23 0 %118
+%119 = OpFunctionParameter %81
+%120 = OpLabel
+%122 = OpSelect %23 %119 %121 %111
+OpReturnValue %122
+OpFunctionEnd
+%18 = OpFunction %33 0 %123
+%124 = OpFunctionParameter %81
+%125 = OpLabel
+%127 = OpSelect %33 %124 %126 %116
+OpReturnValue %127
+OpFunctionEnd
+%19 = OpFunction %128 0 %130
+%131 = OpFunctionParameter %129
+%132 = OpLabel
+%133 = OpSConvert %128 %131
+OpReturnValue %133
+OpFunctionEnd
+%20 = OpFunction %134 0 %136
+%137 = OpFunctionParameter %135
+%138 = OpLabel
+%140 = OpFOrdEqual %139 %137 %137
+%142 = OpSelect %135 %140 %137 %141
+%144 = OpExtInst %135 %87 FMax %142 %141
+%145 = OpExtInst %135 %87 FMin %144 %143
+%146 = OpConvertFToU %134 %145
+%148 = OpFOrdGreaterThanEqual %139 %142 %147
+%150 = OpSelect %134 %148 %149 %146
+OpReturnValue %150
+OpFunctionEnd
+%21 = OpFunction %129 0 %151
+%152 = OpFunctionParameter %134
+%153 = OpLabel
+%155 = OpUConvert %154 %152
+%156 = OpBitcast %129 %155
+OpReturnValue %156
+OpFunctionEnd
+%22 = OpFunction %23 0 %25
+%157 = OpFunctionParameter %24
+%158 = OpLabel
+%160 = OpSConvert %23 %157
+%161 = OpIAdd %23 %159 %160
+OpReturnValue %161
+OpFunctionEnd

@@ -43,7 +43,7 @@ pub const Io = interface.Io;
 /// A `@group`/`@binding` pair.
 pub const Binding = interface.Binding;
 
-/// A constant: `value` is of type `type` (concrete: bool, i32, u32, f32, f16, or a vector, matrix, array or struct of them). An
+/// A constant: `value` is of type `type` (concrete: bool, i32, u32, f32, f16, i64, u64, or a vector, matrix, array or struct of them). An
 /// `f16` scalar is a `Value.f16`.
 /// A matrix is a composite of column vectors, a struct a composite of its members; a `splat` stands for equal elements.
 pub const Const = struct { type: TypeId, value: Value };
@@ -113,6 +113,26 @@ pub const Module = struct {
         for (m.entry_points) |ep| for (ep.inputs) |io| {
             if (io.kind == .builtin and (io.kind.builtin == .subgroup_invocation_id or io.kind.builtin == .subgroup_size)) return true;
         };
+        return false;
+    }
+
+    /// Whether a type of the module holds an `i64` or `u64`, like `usesF16`: a module whose 64-bit values all folded into
+    /// constants of other types has none.
+    pub fn usesInt64(m: *const Module) bool {
+        for (m.constants) |c| if (m.types.holdsInt64(c.type)) return true;
+        for (m.globals) |g| if (m.types.holdsInt64(g.type)) return true;
+        for (m.functions) |f| {
+            if (f.result) |r| if (m.types.holdsInt64(r)) return true;
+            for (f.params) |p| if (m.types.holdsInt64(p.type)) return true;
+            for (f.locals) |l| if (m.types.holdsInt64(l.type)) return true;
+            for (f.insts) |in| if (in.type) |t| if (m.types.holdsInt64(t)) return true;
+        }
+        return false;
+    }
+
+    /// Whether a global of the module is or holds an `atomic<i64>` or `atomic<u64>`.
+    pub fn usesInt64Atomics(m: *const Module) bool {
+        for (m.globals) |g| if (m.types.holdsInt64Atomic(g.type)) return true;
         return false;
     }
 
@@ -290,7 +310,7 @@ pub const SubgroupOp = enum {
     }
 };
 
-/// An atomic operation on an `atomic<T>` (`T` an `i32` or `u32`) in `workgroup` or `storage` memory.
+/// An atomic operation on an `atomic<T>` (`T` an `i32`, `u32`, `i64` or `u64`) in `workgroup` or `storage` memory.
 pub const AtomicOp = enum {
     /// No operand besides the pointer; the value.
     load,

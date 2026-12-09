@@ -707,7 +707,8 @@ pub const Device = struct {
 
 /// The Vulkan 1.1, 1.2 and 1.3 features a device on the 1.3 path enables, and `VK_EXT_robustness2`'s for `binding_arrays`. One on
 /// the 1.1 path enables none of Vulkan 1.2 and 1.3, which a 1.1 device does not know; for `shader_f16` it chains the 16-bit
-/// storage features (core in 1.1) and `VK_KHR_shader_float16_int8`'s `shaderFloat16` (core in 1.2), and nothing otherwise.
+/// storage features (core in 1.1) and `VK_KHR_shader_float16_int8`'s `shaderFloat16` (core in 1.2), for `shader_int64_atomics`
+/// `VK_KHR_shader_atomic_int64`'s (core in 1.2), and nothing otherwise.
 pub const LaterFeatures = struct {
     v11: vc.VkPhysicalDeviceVulkan11Features,
     v12: vc.VkPhysicalDeviceVulkan12Features,
@@ -715,25 +716,36 @@ pub const LaterFeatures = struct {
     r2: vc.VkPhysicalDeviceRobustness2FeaturesEXT,
     s16: vc.VkPhysicalDevice16BitStorageFeatures,
     f16: vc.VkPhysicalDeviceShaderFloat16Int8Features,
+    a64: vc.VkPhysicalDeviceShaderAtomicInt64Features,
 
     /// Fills the features and chains them, `v11`, `v12`, `v13`, then `r2` when `wanted` holds `binding_arrays`: the head of the
-    /// chain. On the 1.1 path (`fallback`) it is `s16` then `f16` when `wanted` holds `shader_f16`, else null. Of the optional
+    /// chain. On the 1.1 path (`fallback`) it is `s16` then `f16` when `wanted` holds `shader_f16`, then `a64` when it holds
+    /// `shader_int64_atomics`, else null. Of the optional
     /// ones, `drawIndirectCount` is on when `wanted` holds `multi_draw_indirect_count`, `shaderSampledImageArrayNonUniformIndexing`
     /// and `nullDescriptor` when it holds `binding_arrays`, and `shaderFloat16` and the 16-bit storage features when it holds
-    /// `shader_f16`. Call where `self` stays.
+    /// `shader_f16`, and `shaderBufferInt64Atomics` and `shaderSharedInt64Atomics` when it holds `shader_int64_atomics`. Call where
+    /// `self` stays.
     pub fn init(self: *LaterFeatures, fallback: bool, wanted: FeatureSet) ?*anyopaque {
         const half: vc.VkBool32 = @intFromBool(wanted.contains(.shader_f16));
+        const wide = wanted.contains(.shader_int64_atomics);
         if (fallback) {
-            if (half == 0) return null;
-            self.f16 = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES, .shaderFloat16 = vc.VK_TRUE };
-            self.s16 = .{
-                .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES,
-                .pNext = &self.f16,
-                .storageBuffer16BitAccess = vc.VK_TRUE,
-                .uniformAndStorageBuffer16BitAccess = vc.VK_TRUE,
-                .storageInputOutput16 = vc.VK_TRUE,
-            };
-            return &self.s16;
+            var head: ?*anyopaque = null;
+            if (wide) {
+                self.a64 = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES, .shaderBufferInt64Atomics = vc.VK_TRUE, .shaderSharedInt64Atomics = vc.VK_TRUE };
+                head = &self.a64;
+            }
+            if (half != 0) {
+                self.f16 = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES, .pNext = head, .shaderFloat16 = vc.VK_TRUE };
+                self.s16 = .{
+                    .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES,
+                    .pNext = &self.f16,
+                    .storageBuffer16BitAccess = vc.VK_TRUE,
+                    .uniformAndStorageBuffer16BitAccess = vc.VK_TRUE,
+                    .storageInputOutput16 = vc.VK_TRUE,
+                };
+                head = &self.s16;
+            }
+            return head;
         }
         const arrays = wanted.contains(.binding_arrays);
         self.r2 = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT, .nullDescriptor = vc.VK_TRUE };
@@ -756,6 +768,8 @@ pub const LaterFeatures = struct {
             .drawIndirectCount = @intFromBool(wanted.contains(.multi_draw_indirect_count)),
             .shaderSampledImageArrayNonUniformIndexing = @intFromBool(arrays),
             .shaderFloat16 = half,
+            .shaderBufferInt64Atomics = @intFromBool(wide),
+            .shaderSharedInt64Atomics = @intFromBool(wide),
         };
         self.v11 = .{
             .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
@@ -791,6 +805,7 @@ fn createVkDevice(instance: *const vk_instance.Instance, adapter: *const vk_adap
             .depthClamp = @intFromBool(wanted.contains(.depth_clip_control)),
             .shaderClipDistance = @intFromBool(wanted.contains(.clip_distances)),
             .dualSrcBlend = @intFromBool(wanted.contains(.dual_source_blending)),
+            .shaderInt64 = @intFromBool(wanted.contains(.shader_int64)),
         },
     };
     const priority: f32 = 1.0;
@@ -800,7 +815,7 @@ fn createVkDevice(instance: *const vk_instance.Instance, adapter: *const vk_adap
         .queueCount = 1,
         .pQueuePriorities = &priority,
     };
-    var extensions: [3][*:0]const u8 = undefined;
+    var extensions: [4][*:0]const u8 = undefined;
     var ext_count: u32 = 0;
     if (adapter.desc.has_swapchain) {
         extensions[ext_count] = "VK_KHR_swapchain";
@@ -814,6 +829,11 @@ fn createVkDevice(instance: *const vk_instance.Instance, adapter: *const vk_adap
     // Below Vulkan 1.2 `shaderFloat16` is the extension's, which `shader_f16` is reported only with.
     if (fallback and wanted.contains(.shader_f16) and adapter.desc.api_version < vk.makeVersion(1, 2, 0)) {
         extensions[ext_count] = vk_adapter.shader_float16_int8;
+        ext_count += 1;
+    }
+    // Likewise `VK_KHR_shader_atomic_int64`.
+    if (fallback and wanted.contains(.shader_int64_atomics) and adapter.desc.api_version < vk.makeVersion(1, 2, 0)) {
+        extensions[ext_count] = vk_adapter.shader_atomic_int64;
         ext_count += 1;
     }
     const info: vc.VkDeviceCreateInfo = .{

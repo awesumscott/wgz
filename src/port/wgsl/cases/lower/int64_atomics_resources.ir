@@ -1,0 +1,78 @@
+struct U size 16 align 16 { m: vec4<f32> @0, }
+global @0 "u" uniform read group(0) binding(0) : U
+global @1 "counter" storage read_write group(0) binding(1) : atomic<u64>
+global @2 "t" handle read group(0) binding(2) : texture_2d<f32>
+global @3 "s" handle read group(0) binding(3) : sampler
+global @4 "out" handle write group(0) binding(4) : texture_storage_2d<rgba8unorm, write>
+global @5 "ts" handle read group(0) binding(5) : binding_array<texture_2d<f32>, 2>
+global @6 "readable" storage read group(0) binding(7) : array<u32, 4>
+global @7 "w" workgroup read_write : atomic<u64>
+fn#0 "main"(i: u32) {
+  %0 = param 0 : u32
+  %1 = global_ptr @7 "w" : ptr<workgroup, atomic<u64>, read_write>
+  %2 = const 1lu : u64
+  %3 = atomic_add %1 %2 : u64
+  %4 = global_ptr @2 "t" : ptr<handle, texture_2d<f32>, read>
+  %5 = load %4 : texture_2d<f32>
+  %6 = global_ptr @3 "s" : ptr<handle, sampler, read>
+  %7 = load %6 : sampler
+  %8 = const splat(0.5f x 2) : vec2<f32>
+  %9 = const 0.0f : f32
+  %10 = sample %5 %7 %8 lod %9 : vec4<f32>
+  %11 = global_ptr @5 "ts" : ptr<handle, binding_array<texture_2d<f32>, 2>, read>
+  %12 = const 2u : u32
+  %13 = rem %0 %12 : u32
+  %14 = const 1u : u32
+  %15 = min %13 %14 : u32
+  %16 = access %11 %15 : ptr<handle, texture_2d<f32>, read>
+  %17 = load %16 : texture_2d<f32>
+  %18 = const splat(0i x 2) : vec2<i32>
+  %19 = const 0i : i32
+  %20 = load_texel %17 %18 level %19 : vec4<f32>
+  %21 = add %10 %20 : vec4<f32>
+  %22 = global_ptr @1 "counter" : ptr<storage, atomic<u64>, read_write>
+  %23 = access_const %21 [0] : f32
+  %24 = const 100.0f : f32
+  %25 = mul %23 %24 : f32
+  %26 = eq %25 %25 : bool
+  %27 = const 0.0f : f32
+  %28 = select %26 ? %25 : %27 : f32
+  %29 = const 0.0f : f32
+  %30 = const 18446743000000000000.0f : f32
+  %31 = clamp %28 %29 %30 : f32
+  %32 = convert %31 : u64
+  %33 = const 18446744000000000000.0f : f32
+  %34 = ge %28 %33 : bool
+  %35 = const 18446744073709551615lu : u64
+  %36 = select %34 ? %35 : %32 : u64
+  %37 = global_ptr @0 "u" : ptr<uniform, U, read>
+  %38 = access_const %37 [0] : ptr<uniform, vec4<f32>, read>
+  %39 = access_const %38 [0] : ptr<uniform, f32, read>
+  %40 = load %39 : f32
+  %41 = eq %40 %40 : bool
+  %42 = const 0.0f : f32
+  %43 = select %41 ? %40 : %42 : f32
+  %44 = const 0.0f : f32
+  %45 = const 18446743000000000000.0f : f32
+  %46 = clamp %43 %44 %45 : f32
+  %47 = convert %46 : u64
+  %48 = const 18446744000000000000.0f : f32
+  %49 = ge %43 %48 : bool
+  %50 = const 18446744073709551615lu : u64
+  %51 = select %49 ? %50 : %47 : u64
+  %52 = add %36 %51 : u64
+  %53 = global_ptr @6 "readable" : ptr<storage, array<u32, 4>, read>
+  %54 = access %53 %0 : ptr<storage, u32, read>
+  %55 = load %54 : u32
+  %56 = convert %55 : u64
+  %57 = add %52 %56 : u64
+  %58 = atomic_add %22 %57 : u64
+  %59 = global_ptr @4 "out" : ptr<handle, texture_storage_2d<rgba8unorm, write>, write>
+  %60 = load %59 : texture_storage_2d<rgba8unorm, write>
+  %61 = const splat(0i x 2) : vec2<i32>
+  store_texel %60 %61 %21
+  return
+}
+entry compute "main" fn#0 workgroup_size(2, 1, 1)
+  in param 0 builtin(local_invocation_index) : u32
+  resources @0 @1 @2 @3 @4 @5 @6

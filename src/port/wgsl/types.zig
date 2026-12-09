@@ -21,6 +21,9 @@ pub const TypeId = enum(u32) {
     sampler,
     /// `f16` (`enable f16;`). After `sampler`, so that the ids before it keep their values.
     f16,
+    /// `i64` and `u64` (`enable wgz_shader_int64;`), after `f16` for the same reason.
+    i64,
+    u64,
     /// No type: the entry of a node that is not an expression or declaration.
     invalid = std.math.maxInt(u32),
     _,
@@ -48,6 +51,8 @@ pub const Type = union(enum) {
     f32,
     sampler,
     f16,
+    i64,
+    u64,
     vec: struct { n: u8, elem: TypeId },
     /// `cols` columns of `vec<rows>`.
     mat: struct { cols: u8, rows: u8, elem: TypeId },
@@ -61,7 +66,7 @@ pub const Type = union(enum) {
     texture_storage: struct { format: resolve.Predeclared, access: Access },
     /// `binding_array<elem, count>`: `count` sampled textures or samplers (`elem`) bound as one variable.
     binding_array: struct { elem: TypeId, count: u32 },
-    /// `atomic<elem>`, `elem` an `i32` or `u32`: laid out as `elem`, never a value (no load, no copy), only reached through a
+    /// `atomic<elem>`, `elem` an `i32`, `u32`, `i64` or `u64`: laid out as `elem`, never a value (no load, no copy), only reached through a
     /// pointer by the atomic built-in functions.
     atomic: TypeId,
     ptr: Indirection,
@@ -84,7 +89,7 @@ pub const Pool = struct {
     /// A pool holding the fixed types. `gpa` is meant to be an arena: nothing is freed.
     pub fn init(gpa: Allocator) Allocator.Error!Pool {
         var p: Pool = .{ .gpa = gpa };
-        inline for (.{ .abstract_int, .abstract_float, .bool, .i32, .u32, .f32, .sampler, .f16 }) |tag| {
+        inline for (.{ .abstract_int, .abstract_float, .bool, .i32, .u32, .f32, .sampler, .f16, .i64, .u64 }) |tag| {
             const t: Type = tag;
             _ = try p.intern(t);
         }
@@ -134,7 +139,7 @@ pub const Pool = struct {
     /// The struct `atomicCompareExchangeWeak` gives for atomics of `elem`: `old_value: elem` and `exchanged: bool`, named
     /// `__atomic_compare_exchange_result_<elem>` as Tint prints it. One per `elem`.
     pub fn compareExchangeResult(p: *Pool, elem: TypeId) Allocator.Error!TypeId {
-        const result_name = try std.fmt.allocPrint(p.gpa, "__atomic_compare_exchange_result_{s}", .{if (elem == .i32) "i32" else "u32"});
+        const result_name = try std.fmt.allocPrint(p.gpa, "__atomic_compare_exchange_result_{s}", .{@tagName(p.get(elem))});
         for (p.structs.items, 0..) |s, i| {
             if (s.node == compare_exchange_node and std.mem.eql(u8, s.name, result_name)) return p.intern(.{ .@"struct" = @intCast(i) });
         }
@@ -207,16 +212,16 @@ pub const Pool = struct {
     /// The scalar type of a scalar or the element of a vector; null for anything else.
     pub fn scalarOf(p: *const Pool, id: TypeId) ?TypeId {
         return switch (p.get(id)) {
-            .abstract_int, .abstract_float, .bool, .i32, .u32, .f32, .f16 => id,
+            .abstract_int, .abstract_float, .bool, .i32, .u32, .f32, .f16, .i64, .u64 => id,
             .vec => |v| v.elem,
             else => null,
         };
     }
 
-    /// Whether `id` is one of the seven scalar types.
+    /// Whether `id` is one of the nine scalar types.
     pub fn isScalar(p: *const Pool, id: TypeId) bool {
         return switch (p.get(id)) {
-            .abstract_int, .abstract_float, .bool, .i32, .u32, .f32, .f16 => true,
+            .abstract_int, .abstract_float, .bool, .i32, .u32, .f32, .f16, .i64, .u64 => true,
             else => false,
         };
     }
@@ -235,7 +240,7 @@ pub const Pool = struct {
     /// Whether the scalar type `id` is an integer (abstract included).
     pub fn isInteger(p: *const Pool, id: TypeId) bool {
         return switch (p.get(id)) {
-            .abstract_int, .i32, .u32 => true,
+            .abstract_int, .i32, .u32, .i64, .u64 => true,
             else => false,
         };
     }
@@ -273,6 +278,8 @@ pub const Pool = struct {
                 .abstract_float => 5,
                 .f32 => 6,
                 .f16 => 7,
+                .i64 => 8,
+                .u64 => 9,
                 else => null,
             },
             .abstract_float => switch (p.get(to)) {
@@ -299,7 +306,7 @@ pub const Pool = struct {
     /// Whether values of `id` may be stored in a `uniform` or `storage` buffer: no `bool`, texture or sampler anywhere inside.
     pub fn hostShareable(p: *const Pool, id: TypeId) bool {
         return switch (p.get(id)) {
-            .abstract_int, .abstract_float, .i32, .u32, .f32, .f16 => true,
+            .abstract_int, .abstract_float, .i32, .u32, .f32, .f16, .i64, .u64 => true,
             .bool, .sampler, .texture_sampled, .texture_storage, .binding_array, .ptr, .ref => false,
             .atomic => true,
             .vec => |v| p.hostShareable(v.elem),
@@ -337,11 +344,40 @@ pub const Pool = struct {
         };
     }
 
+    /// Whether `id` is `i64` or `u64` or holds one: a vector, array or atomic of it, or a struct with such a member.
+    pub fn holdsInt64(p: *const Pool, id: TypeId) bool {
+        return switch (p.get(id)) {
+            .i64, .u64 => true,
+            .vec => |v| v.elem == .i64 or v.elem == .u64,
+            .atomic => |e| e == .i64 or e == .u64,
+            .array => |a| p.holdsInt64(a.elem),
+            .@"struct" => |i| for (p.structs.items[i].members) |m| {
+                if (p.holdsInt64(m.type)) break true;
+            } else false,
+            else => false,
+        };
+    }
+
+    /// Whether `id` is an atomic of a 64-bit integer or holds one: an array of them, or a struct with such a member.
+    pub fn holdsInt64Atomic(p: *const Pool, id: TypeId) bool {
+        return switch (p.get(id)) {
+            .atomic => |e| e == .i64 or e == .u64,
+            .array => |a| p.holdsInt64Atomic(a.elem),
+            .@"struct" => |i| for (p.structs.items[i].members) |m| {
+                if (p.holdsInt64Atomic(m.type)) break true;
+            } else false,
+            else => false,
+        };
+    }
+
     /// AlignOf(`id`) in bytes (the spec's table); for a struct, the alignment `setStructLayout` recorded. An `f16` component
-    /// is 2 bytes where the others are 4, so its vectors and matrices align to half as much.
+    /// is 2 bytes where the others are 4 and a 64-bit integer 8, so their vectors and matrices align to half as much and
+    /// twice as much.
     pub fn alignOf(p: *const Pool, id: TypeId) u32 {
         return switch (p.get(id)) {
             .f16 => 2,
+            .i64, .u64 => 8,
+            .atomic => |e| p.alignOf(e),
             .vec => |v| (if (v.n == 2) @as(u32, 2) else 4) * p.alignOf(v.elem),
             .mat => |m| (if (m.rows == 2) @as(u32, 2) else 4) * p.alignOf(m.elem),
             .array => |a| p.alignOf(a.elem),
@@ -354,6 +390,8 @@ pub const Pool = struct {
     pub fn sizeOf(p: *const Pool, id: TypeId) u64 {
         return switch (p.get(id)) {
             .f16 => 2,
+            .i64, .u64 => 8,
+            .atomic => |e| p.sizeOf(e),
             .vec => |v| v.n * p.sizeOf(v.elem),
             .mat => |m| m.cols * (if (m.rows == 2) @as(u64, 2) else 4) * p.sizeOf(m.elem),
             .array => |a| @as(u64, a.count orelse 1) *| p.stride(a.elem),
@@ -377,6 +415,8 @@ pub const Pool = struct {
             .u32 => try w.writeAll("u32"),
             .f32 => try w.writeAll("f32"),
             .f16 => try w.writeAll("f16"),
+            .i64 => try w.writeAll("i64"),
+            .u64 => try w.writeAll("u64"),
             .sampler => try w.writeAll("sampler"),
             .atomic => |e| {
                 try w.writeAll("atomic<");
@@ -706,4 +746,40 @@ test "the compare-exchange result struct is made once per integer type, with Tin
     try std.testing.expectEqual(TypeId.i32, members[0].type);
     try std.testing.expectEqualStrings("exchanged", members[1].name);
     try std.testing.expectEqual(TypeId.bool, members[1].type);
+}
+
+test "64-bit integers: ids, names, layout, ranks and what holds them" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var p = try Pool.init(gpa);
+    try std.testing.expectEqual(Type.i64, p.get(.i64));
+    try std.testing.expectEqual(Type.u64, p.get(.u64));
+    try std.testing.expectEqualStrings("i64", try p.name(gpa, .i64));
+    try std.testing.expectEqualStrings("vec3<u64>", try p.name(gpa, try p.vec(3, .u64)));
+    try std.testing.expect(p.isScalar(.i64) and p.isInteger(.u64) and !p.isFloat(.i64));
+    try std.testing.expectEqual(@as(?TypeId, .u64), p.scalarOf(.u64));
+    try std.testing.expectEqual(@as(u32, 8), p.alignOf(.i64));
+    try std.testing.expectEqual(@as(u64, 8), p.sizeOf(.u64));
+    const v2 = try p.vec(2, .i64);
+    const v3 = try p.vec(3, .u64);
+    try std.testing.expectEqual(@as(u32, 16), p.alignOf(v2));
+    try std.testing.expectEqual(@as(u64, 16), p.sizeOf(v2));
+    try std.testing.expectEqual(@as(u32, 32), p.alignOf(v3));
+    try std.testing.expectEqual(@as(u64, 24), p.sizeOf(v3));
+    try std.testing.expectEqual(@as(u64, 32), p.stride(v3));
+    try std.testing.expectEqual(@as(?u8, 8), p.conversionRank(.abstract_int, .i64));
+    try std.testing.expectEqual(@as(?u8, 9), p.conversionRank(.abstract_int, .u64));
+    try std.testing.expectEqual(@as(?u8, null), p.conversionRank(.abstract_float, .i64));
+    try std.testing.expectEqual(@as(?u8, null), p.conversionRank(.i32, .i64));
+    try std.testing.expect(p.hostShareable(.u64) and p.hostShareable(v2));
+    const a = try p.atomic(.u64);
+    const s = try p.addStruct(1, "S", &.{.{ .name = "a", .type = try p.array(a, 2) }});
+    try std.testing.expect(p.holdsInt64(.i64) and p.holdsInt64(v3) and p.holdsInt64(a) and p.holdsInt64(s));
+    try std.testing.expect(!p.holdsInt64(.i32) and !p.holdsInt64(try p.vec(2, .u32)) and !p.holdsInt64(try p.atomic(.i32)));
+    try std.testing.expectEqual(@as(u32, 8), p.alignOf(a));
+    try std.testing.expectEqual(@as(u64, 8), p.sizeOf(a));
+    try std.testing.expect(p.holdsInt64Atomic(a) and p.holdsInt64Atomic(s) and !p.holdsInt64Atomic(v3) and !p.holdsInt64Atomic(try p.atomic(.u32)));
+    try std.testing.expectEqualStrings("__atomic_compare_exchange_result_i64", p.structInfo(try p.compareExchangeResult(.i64)).name);
+    try std.testing.expectEqualStrings("__atomic_compare_exchange_result_u32", p.structInfo(try p.compareExchangeResult(.u32)).name);
 }

@@ -465,14 +465,25 @@ const Emitter = struct {
             .bool => return e.typeInst(.TypeBool, &.{}),
             .i32, .abstract_int => return e.typeInst(.TypeInt, &.{ 32, 1 }),
             .u32 => return e.typeInst(.TypeInt, &.{ 32, 0 }),
+            .i64 => {
+                try e.b.capability(.Int64);
+                return e.typeInst(.TypeInt, &.{ 64, 1 });
+            },
+            .u64 => {
+                try e.b.capability(.Int64);
+                return e.typeInst(.TypeInt, &.{ 64, 0 });
+            },
             .f32, .abstract_float => return e.typeInst(.TypeFloat, &.{32}),
             .f16 => {
                 try e.b.capability(.Float16);
                 return e.typeInst(.TypeFloat, &.{16});
             },
             .sampler => return e.typeInst(.TypeSampler, &.{}),
-            // An atomic is its integer in memory; what makes it atomic is the instruction.
-            .atomic => |elem| return e.tyId(elem, .plain),
+            // An atomic is its integer in memory; what makes it atomic is the instruction, and a 64-bit one needs its capability.
+            .atomic => |elem| {
+                if (elem == .i64 or elem == .u64) try e.b.capability(.Int64Atomics);
+                return e.tyId(elem, .plain);
+            },
             .vec => |v| return e.typeInst(.TypeVector, &.{ try e.tyId(v.elem, .plain), v.n }),
             .mat => |mt| {
                 const column = try e.typeInst(.TypeVector, &.{ try e.tyId(mt.elem, .plain), mt.rows });
@@ -628,6 +639,9 @@ const Emitter = struct {
             .bool => |x| return e.constInst(if (x) .ConstantTrue else .ConstantFalse, ty, &.{}),
             .i32 => |x| return e.constInst(.Constant, ty, &.{@bitCast(x)}),
             .u32 => |x| return e.constInst(.Constant, ty, &.{x}),
+            // A 64-bit constant is two words, the low one first.
+            .i64 => |x| return e.constInst(.Constant, ty, &.{ @truncate(@as(u64, @bitCast(x))), @truncate(@as(u64, @bitCast(x)) >> 32) }),
+            .u64 => |x| return e.constInst(.Constant, ty, &.{ @truncate(x), @truncate(x >> 32) }),
             .f32 => |x| return e.constInst(.Constant, ty, &.{@bitCast(x)}),
             // A 16-bit float takes the low half of its word, the high half zero.
             .f16 => |x| return e.constInst(.Constant, ty, &.{@as(u16, @bitCast(x))}),
@@ -1224,8 +1238,8 @@ const Emitter = struct {
             else => t,
         };
         return switch (e.pool.get(scalar)) {
-            .i32, .abstract_int => .s,
-            .u32 => .u,
+            .i32, .abstract_int, .i64 => .s,
+            .u32, .u64 => .u,
             .bool => .b,
             else => .f,
         };
@@ -1233,9 +1247,13 @@ const Emitter = struct {
 
     /// The constant of numeric scalar or vector type `t` whose components are all `n`.
     fn constAll(e: *Emitter, t: TypeId, n: u8) Allocator.Error!Id {
+        const wide = switch (e.pool.scalarOf(t).?) {
+            .i64, .u64 => true,
+            else => false,
+        };
         const scalar: Value = switch (e.kind(t)) {
-            .s => .{ .i32 = n },
-            .u => .{ .u32 = n },
+            .s => if (wide) .{ .i64 = n } else .{ .i32 = n },
+            .u => if (wide) .{ .u64 = n } else .{ .u32 = n },
             else => if (e.pool.scalarOf(t).? == .f16) .{ .f16 = @floatFromInt(n) } else .{ .f32 = @floatFromInt(n) },
         };
         if (e.pool.get(t) != .vec) return e.constId(t, scalar, .plain);
@@ -1256,7 +1274,28 @@ const Emitter = struct {
         // NaN converts to true: unordered not-equal.
         if (kt == .b) return e.value(c, i, if (kf == .f) .FUnordNotEqual else .INotEqual, &.{ v, try e.constAll(from, 0) });
         if (kt == .f and kf == .f) return e.value(c, i, .FConvert, &.{v});
+        const bits_to = intBits(e.pool.scalarOf(to).?);
+        if (kt != .f and kf != .f and bits_to != intBits(e.pool.scalarOf(from).?)) {
+            // A width change: OpSConvert for a signed operand, whatever the result's signedness; for an unsigned one OpUConvert, which
+            // wants an unsigned result, then a bitcast to a signed result.
+            if (kf == .s) return e.value(c, i, .SConvert, &.{v});
+            if (kt == .u) return e.value(c, i, .UConvert, &.{v});
+            const unsigned = try e.withScalarType(to, if (bits_to == 64) .u64 else .u32);
+            const converted = try e.bodyInst(c, .UConvert, unsigned, &.{v});
+            return e.value(c, i, .Bitcast, &.{converted});
+        }
         try e.value(c, i, convert_ops[@backingInt(kt)][@backingInt(kf)].?, &.{v});
+    }
+
+    /// The bit width of the numeric scalar type `s` (32 for a float: only integers are asked).
+    fn intBits(s: TypeId) u32 {
+        return if (s == .i64 or s == .u64) 64 else 32;
+    }
+
+    /// The SPIR-V type with the shape (scalar or vector) of `t` and the component type `scalar`.
+    fn withScalarType(e: *Emitter, t: TypeId, scalar: TypeId) Allocator.Error!Id {
+        const component = try e.tyId(scalar, .plain);
+        return if (e.pool.get(t) == .vec) e.typeInst(.TypeVector, &.{ component, e.pool.get(t).vec.n }) else component;
     }
 
     fn isMat(e: *const Emitter, t: TypeId) bool {

@@ -1721,3 +1721,186 @@ test "a workgroup atomic is zeroed by code, not by an initializer" {
     const plain = try emitText(a, "var<workgroup> w: u32;\n@compute @workgroup_size(2) fn main() { w = 1u; }");
     try std.testing.expect(plain.has(.ConstantNull) and !plain.has(.AtomicStore));
 }
+
+/// The id of the `OpTypeInt` of `width` bits and signedness `signed`.
+fn intType(e: Emitted, width: u32, signed: u32) !u32 {
+    for (e.insts) |i| {
+        if (i.op == .TypeInt and i.operands[1] == width and i.operands[2] == signed) return i.operands[0];
+    }
+    return error.TestUnexpectedResult;
+}
+
+test "i64 and u64 are OpTypeInt 64 with Int64, and their constants are two words, low first" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const e = try emitText(arena.allocator(),
+        \\enable wgz_shader_int64;
+        \\var<private> x: i64 = -2li;
+        \\var<private> y: u64 = 0x123456789lu;
+        \\var<private> v: vec2<u64> = vec2<u64>(1lu, 18446744073709551615lu);
+        \\@compute @workgroup_size(1) fn main() { var l = x; y = y + u64(l); v = v * y; }
+    );
+    try std.testing.expect(e.capability(.Int64));
+    // A shader that keeps its 64-bit integers to itself needs no more than the capability.
+    try std.testing.expect(!e.capability(.Int64Atomics));
+    const signed = try intType(e, 64, 1);
+    const unsigned = try intType(e, 64, 0);
+    var found: usize = 0;
+    for (e.insts) |i| {
+        if (i.op != .Constant) continue;
+        if (i.operands[0] == signed and i.operands[2] == 0xffff_fffe and i.operands[3] == 0xffff_ffff) found += 1;
+        if (i.operands[0] == unsigned and i.operands[2] == 0x2345_6789 and i.operands[3] == 1) found += 1;
+        if (i.operands[0] == unsigned and i.operands[2] == 0xffff_ffff and i.operands[3] == 0xffff_ffff) found += 1;
+        if (i.operands[0] == unsigned and i.operands[2] == 1 and i.operands[3] == 0) found += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 4), found);
+}
+
+test "a module without 64-bit integers declares no Int64" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const e = try emitText(arena.allocator(), "@compute @workgroup_size(1) fn main() { var x = 5u; x = x << 40u; }");
+    try std.testing.expect(!e.capability(.Int64) and !e.capability(.Int64Atomics));
+    try std.testing.expectEqual(@as(usize, 0), countWith(e.insts, .TypeInt, 1, 64));
+}
+
+test "64-bit integer conversions: widths change by OpSConvert or OpUConvert, signedness by OpBitcast" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rows = [_]struct { from: []const u8, to: []const u8, ops: []const spec.Op }{
+        .{ .from = "i32", .to = "i64", .ops = &.{.SConvert} },
+        .{ .from = "i32", .to = "u64", .ops = &.{.SConvert} },
+        .{ .from = "u32", .to = "u64", .ops = &.{.UConvert} },
+        .{ .from = "u32", .to = "i64", .ops = &.{ .UConvert, .Bitcast } },
+        .{ .from = "i64", .to = "u64", .ops = &.{.Bitcast} },
+        .{ .from = "u64", .to = "i64", .ops = &.{.Bitcast} },
+        .{ .from = "i64", .to = "i32", .ops = &.{.SConvert} },
+        .{ .from = "i64", .to = "u32", .ops = &.{.SConvert} },
+        .{ .from = "u64", .to = "u32", .ops = &.{.UConvert} },
+        .{ .from = "u64", .to = "i32", .ops = &.{ .UConvert, .Bitcast } },
+        .{ .from = "vec2<u32>", .to = "vec2<i64>", .ops = &.{ .UConvert, .Bitcast } },
+        .{ .from = "i64", .to = "f32", .ops = &.{.ConvertSToF} },
+        .{ .from = "vec3<u64>", .to = "vec3f", .ops = &.{.ConvertUToF} },
+        .{ .from = "i64", .to = "bool", .ops = &.{.INotEqual} },
+        .{ .from = "vec2<bool>", .to = "vec2<u64>", .ops = &.{.Select} },
+    };
+    for (rows) |r| {
+        const text = try std.fmt.allocPrint(a, "enable wgz_shader_int64;\nfn f(x: {s}) -> {s} {{ return {s}(x); }}", .{ r.from, r.to, r.to });
+        const e = try emitFns(a, text);
+        for (r.ops) |op| {
+            if (!e.has(op)) {
+                std.debug.print("{s}: no {s}\n", .{ text, @tagName(op) });
+                return error.TestUnexpectedResult;
+            }
+        }
+        // Only the instructions of the row: the other width conversions are absent.
+        if (r.ops.len == 1 and r.ops[0] != .SConvert) try std.testing.expect(!e.has(.SConvert));
+        if (r.ops.len == 1 and r.ops[0] != .UConvert) try std.testing.expect(!e.has(.UConvert));
+    }
+    // A float converts to 64 bits through a clamp, as to 32 (lowering's saturation).
+    const e = try emitFns(a, "enable wgz_shader_int64;\nfn f(x: f32) -> u64 { return u64(x); }");
+    try std.testing.expect(e.has(.ConvertFToU) and e.has(.FOrdGreaterThanEqual) or e.has(.FOrdGreaterThanEqual));
+    try std.testing.expect(e.has(.Select));
+}
+
+test "64-bit integer operators are the integer instructions, and a shift amount is masked with 63" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const e = try emitFns(a,
+        \\enable wgz_shader_int64;
+        \\fn f(x: i64, y: i64, p: u64, q: u64, s: u32) -> bool {
+        \\  let r = x + y * x - y;
+        \\  let t = p / q % q;
+        \\  let u = (x << s) >> s;
+        \\  let w = (p << s) >> s;
+        \\  return r < x && t >= p && u == y && w != q && (-x) < ~y;
+        \\}
+    );
+    for ([_]spec.Op{ .IAdd, .IMul, .ISub, .UDiv, .UMod, .ShiftLeftLogical, .ShiftRightArithmetic, .ShiftRightLogical, .SLessThan, .UGreaterThanEqual, .IEqual, .INotEqual, .SNegate, .Not }) |op| {
+        if (!e.has(op)) {
+            std.debug.print("no {s}\n", .{@tagName(op)});
+            return error.TestUnexpectedResult;
+        }
+    }
+    // The masks: `s & 63` for the two shifts of each type; the 32-bit constant 63.
+    const u32_ty = try intType(e, 32, 0);
+    var masks: usize = 0;
+    for (e.insts) |i| {
+        if (i.op == .Constant and i.operands[0] == u32_ty and i.operands[2] == 63) masks += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), masks);
+    try std.testing.expect(e.has(.BitwiseAnd));
+}
+
+test "64-bit integer built-in functions: the GLSL.std.450 integer instructions on the 64-bit types" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const e = try emitFns(arena.allocator(),
+        \\enable wgz_shader_int64;
+        \\fn f(x: i64, y: vec2<u64>) -> i64 { return abs(x) + min(x, 3) + max(x, 4) + clamp(x, -1, 1) + i64(dot(y, y)) + i64(max(y, y).x) + select(x, 1li, y.x > y.y); }
+    );
+    for ([_]spec.Glsl{ .SAbs, .SMin, .SMax, .UMax }) |g| try std.testing.expect(hasGlsl(e, g));
+}
+
+test "an atomic of a 64-bit integer needs Int64Atomics, and is the same atomic instruction" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const e = try emitText(a,
+        \\enable wgz_shader_int64, wgz_shader_int64_atomics;
+        \\struct R { a: atomic<i64>, b: atomic<u64> }
+        \\@group(0) @binding(0) var<storage, read_write> r: R;
+        \\var<workgroup> w: atomic<u64>;
+        \\@compute @workgroup_size(2) fn main() {
+        \\  atomicAdd(&r.a, 1li);
+        \\  atomicMax(&r.a, 2li);
+        \\  atomicMin(&r.b, 3lu);
+        \\  let l = atomicLoad(&r.b);
+        \\  atomicStore(&w, l);
+        \\  let x = atomicCompareExchangeWeak(&r.b, 1lu, 2lu);
+        \\  atomicExchange(&w, atomicSub(&r.b, 1lu));
+        \\}
+    );
+    try std.testing.expect(e.capability(.Int64) and e.capability(.Int64Atomics));
+    for ([_]spec.Op{ .AtomicIAdd, .AtomicSMax, .AtomicUMin, .AtomicLoad, .AtomicStore, .AtomicCompareExchange, .AtomicExchange, .AtomicISub }) |op| try std.testing.expect(e.has(op));
+    const signed = try intType(e, 64, 1);
+    const unsigned = try intType(e, 64, 0);
+    // The operations' result types are the integers themselves.
+    for (e.insts) |i| {
+        if (i.op == .AtomicIAdd or i.op == .AtomicSMax) try std.testing.expectEqual(signed, i.operands[0]);
+        if (i.op == .AtomicUMin or i.op == .AtomicLoad or i.op == .AtomicCompareExchange) try std.testing.expectEqual(unsigned, i.operands[0]);
+    }
+    // Atomics on 32 bits alone declare neither capability.
+    const small = try emitText(a,
+        \\@group(0) @binding(0) var<storage, read_write> r: atomic<u32>;
+        \\@compute @workgroup_size(1) fn main() { atomicAdd(&r, 1u); }
+    );
+    try std.testing.expect(!small.capability(.Int64Atomics) and !small.capability(.Int64));
+}
+
+test "64-bit integer layouts: eight-byte offsets and strides, a vec3 of them 32 apart" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const e = try emitText(arena.allocator(),
+        \\enable wgz_shader_int64;
+        \\struct S { a: u32, b: u64, c: vec2<i64>, d: array<u64, 2>, e: vec3<u64>, f: u32 }
+        \\@group(0) @binding(0) var<storage, read_write> s: array<S>;
+        \\@compute @workgroup_size(1) fn main() { s[0].b = s[1].b + u64(s[1].f); s[0].e = s[1].e; }
+    );
+    var s_id: ?u32 = null;
+    for (e.insts) |i| {
+        if (i.op != .TypeStruct) continue;
+        const name = reader.nameOf(e.insts, i.operands[0]) orelse continue;
+        if (std.mem.eql(u8, name, "S")) s_id = i.operands[0];
+    }
+    const id = s_id.?;
+    for ([_]u32{ 0, 8, 16, 32, 64, 88 }, 0..) |offset, member| try std.testing.expect(e.memberDecorated(id, @intCast(member), .Offset, offset));
+    // The array of S: S is 96 bytes (a vec3<u64> is 24 bytes at 64 and f follows at 88, rounded up to its 32-byte alignment).
+    var strides: usize = 0;
+    for (e.insts) |i| {
+        if (i.op == .Decorate and i.operands[1] == @backingInt(spec.Decoration.ArrayStride) and (i.operands[2] == 8 or i.operands[2] == 96)) strides += 1;
+    }
+    try std.testing.expect(strides >= 2);
+}

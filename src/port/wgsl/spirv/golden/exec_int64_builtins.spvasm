@@ -1,0 +1,169 @@
+; SPIR-V 1.3, bound 98
+OpCapability Shader
+OpCapability Linkage
+OpCapability Int64
+%18 = OpExtInstImport "GLSL.std.450"
+OpMemoryModel Logical GLSL450
+OpName %16 "a"
+OpName %1 "abs_i"
+OpName %22 "a"
+OpName %2 "abs_u"
+OpName %25 "a"
+OpName %26 "b"
+OpName %3 "min_i"
+OpName %30 "a"
+OpName %31 "b"
+OpName %4 "max_u"
+OpName %35 "a"
+OpName %36 "lo"
+OpName %37 "hi"
+OpName %5 "clamp_i"
+OpName %42 "a"
+OpName %43 "lo"
+OpName %44 "hi"
+OpName %6 "clamp_u"
+OpName %50 "a"
+OpName %51 "b"
+OpName %52 "c"
+OpName %7 "select_u"
+OpName %56 "a"
+OpName %57 "b"
+OpName %58 "c"
+OpName %8 "select_i"
+OpName %64 "a"
+OpName %65 "b"
+OpName %66 "c"
+OpName %9 "vselect"
+OpName %71 "a"
+OpName %72 "b"
+OpName %10 "dot_u"
+OpName %80 "a"
+OpName %81 "b"
+OpName %11 "dot_i"
+OpName %90 "a"
+OpName %91 "b"
+OpName %12 "vmax"
+OpName %95 "a"
+OpName %13 "vabs"
+%14 = OpTypeInt 64 1
+%15 = OpTypeFunction %14 %14
+%20 = OpTypeInt 64 0
+%21 = OpTypeFunction %20 %20
+%24 = OpTypeFunction %14 %14 %14
+%29 = OpTypeFunction %20 %20 %20
+%34 = OpTypeFunction %14 %14 %14 %14
+%41 = OpTypeFunction %20 %20 %20 %20
+%48 = OpTypeBool
+%49 = OpTypeFunction %20 %20 %20 %48
+%55 = OpTypeFunction %14 %14 %14 %48
+%61 = OpTypeVector %14 2
+%62 = OpTypeVector %48 2
+%63 = OpTypeFunction %61 %61 %61 %62
+%69 = OpTypeVector %20 2
+%70 = OpTypeFunction %20 %69 %69
+%78 = OpTypeVector %14 3
+%79 = OpTypeFunction %14 %78 %78
+%89 = OpTypeFunction %61 %61 %61
+%94 = OpTypeFunction %78 %78
+%1 = OpFunction %14 0 %15
+%16 = OpFunctionParameter %14
+%17 = OpLabel
+%19 = OpExtInst %14 %18 SAbs %16
+OpReturnValue %19
+OpFunctionEnd
+%2 = OpFunction %20 0 %21
+%22 = OpFunctionParameter %20
+%23 = OpLabel
+OpReturnValue %22
+OpFunctionEnd
+%3 = OpFunction %14 0 %24
+%25 = OpFunctionParameter %14
+%26 = OpFunctionParameter %14
+%27 = OpLabel
+%28 = OpExtInst %14 %18 SMin %25 %26
+OpReturnValue %28
+OpFunctionEnd
+%4 = OpFunction %20 0 %29
+%30 = OpFunctionParameter %20
+%31 = OpFunctionParameter %20
+%32 = OpLabel
+%33 = OpExtInst %20 %18 UMax %30 %31
+OpReturnValue %33
+OpFunctionEnd
+%5 = OpFunction %14 0 %34
+%35 = OpFunctionParameter %14
+%36 = OpFunctionParameter %14
+%37 = OpFunctionParameter %14
+%38 = OpLabel
+%39 = OpExtInst %14 %18 SMax %35 %36
+%40 = OpExtInst %14 %18 SMin %39 %37
+OpReturnValue %40
+OpFunctionEnd
+%6 = OpFunction %20 0 %41
+%42 = OpFunctionParameter %20
+%43 = OpFunctionParameter %20
+%44 = OpFunctionParameter %20
+%45 = OpLabel
+%46 = OpExtInst %20 %18 UMax %42 %43
+%47 = OpExtInst %20 %18 UMin %46 %44
+OpReturnValue %47
+OpFunctionEnd
+%7 = OpFunction %20 0 %49
+%50 = OpFunctionParameter %20
+%51 = OpFunctionParameter %20
+%52 = OpFunctionParameter %48
+%53 = OpLabel
+%54 = OpSelect %20 %52 %51 %50
+OpReturnValue %54
+OpFunctionEnd
+%8 = OpFunction %14 0 %55
+%56 = OpFunctionParameter %14
+%57 = OpFunctionParameter %14
+%58 = OpFunctionParameter %48
+%59 = OpLabel
+%60 = OpSelect %14 %58 %57 %56
+OpReturnValue %60
+OpFunctionEnd
+%9 = OpFunction %61 0 %63
+%64 = OpFunctionParameter %61
+%65 = OpFunctionParameter %61
+%66 = OpFunctionParameter %62
+%67 = OpLabel
+%68 = OpSelect %61 %66 %65 %64
+OpReturnValue %68
+OpFunctionEnd
+%10 = OpFunction %20 0 %70
+%71 = OpFunctionParameter %69
+%72 = OpFunctionParameter %69
+%73 = OpLabel
+%74 = OpIMul %69 %71 %72
+%75 = OpCompositeExtract %20 %74 0
+%76 = OpCompositeExtract %20 %74 1
+%77 = OpIAdd %20 %75 %76
+OpReturnValue %77
+OpFunctionEnd
+%11 = OpFunction %14 0 %79
+%80 = OpFunctionParameter %78
+%81 = OpFunctionParameter %78
+%82 = OpLabel
+%83 = OpIMul %78 %80 %81
+%84 = OpCompositeExtract %14 %83 0
+%85 = OpCompositeExtract %14 %83 1
+%86 = OpIAdd %14 %84 %85
+%87 = OpCompositeExtract %14 %83 2
+%88 = OpIAdd %14 %86 %87
+OpReturnValue %88
+OpFunctionEnd
+%12 = OpFunction %61 0 %89
+%90 = OpFunctionParameter %61
+%91 = OpFunctionParameter %61
+%92 = OpLabel
+%93 = OpExtInst %61 %18 SMax %90 %91
+OpReturnValue %93
+OpFunctionEnd
+%13 = OpFunction %78 0 %94
+%95 = OpFunctionParameter %78
+%96 = OpLabel
+%97 = OpExtInst %78 %18 SAbs %95
+OpReturnValue %97
+OpFunctionEnd

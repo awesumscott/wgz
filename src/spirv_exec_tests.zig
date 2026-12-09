@@ -52,6 +52,9 @@ const Skip = enum {
     resources,
     /// The case uses f16 and a device of the run lacks `shader_f16` (the port's lavapipe, which has no `storageInputOutput16`).
     f16,
+    /// The case uses 64-bit integers and a device of the run lacks `shader_int64` (a wgpu-native build, which reports no native
+    /// feature).
+    int64,
 };
 
 /// A leg of the harness that runs on the GPU.
@@ -169,6 +172,11 @@ const Devices = struct {
         return if (leg == .dxil) d.dxil orelse d.main else d.main;
     }
 
+    /// Whether every device has `shader_int64`, which a case with 64-bit integers needs.
+    fn haveInt64(d: Devices) bool {
+        return d.main.has(.shader_int64) and (d.dxil == null or d.dxil.?.has(.shader_int64));
+    }
+
     /// Whether every device has `shader_f16`, which an f16 case's legs need.
     fn haveF16(d: Devices) bool {
         return d.main.has(.shader_f16) and (d.dxil == null or d.dxil.?.has(.shader_f16));
@@ -196,7 +204,7 @@ fn mainLegs(backend: gpu.BackendType) Legs {
 
 test "every run line agrees across the legs this device takes (naga's WGSL, the emitted SPIR-V or DXIL) and the IR interpreter" {
     var h: Headless = undefined;
-    try h.init(.{ .optional_features = &.{.shader_f16} });
+    try h.init(.{ .optional_features = &.{ .shader_f16, .shader_int64 } });
     defer h.deinit();
     const legs = mainLegs(h.info.backend);
     const tally = try runAll(.{ .main = &h }, legs);
@@ -212,10 +220,10 @@ test "every run line agrees across the legs this device takes (naga's WGSL, the 
 test "differential: every run line agrees between the emitted SPIR-V through Vulkan and the emitted DXIL through D3D12 on the GPU" {
     if (!Headless.differentialRun()) return error.SkipZigTest;
     var vk: Headless = undefined;
-    try vk.init(.{ .backend = .vulkan, .software = false, .optional_features = &.{.shader_f16} });
+    try vk.init(.{ .backend = .vulkan, .software = false, .optional_features = &.{ .shader_f16, .shader_int64 } });
     defer vk.deinit();
     var dx: Headless = undefined;
-    try dx.init(.{ .backend = .d3d12, .software = false, .optional_features = &.{.shader_f16} });
+    try dx.init(.{ .backend = .d3d12, .software = false, .optional_features = &.{ .shader_f16, .shader_int64 } });
     defer dx.deinit();
     const devs: Devices = .{ .main = &vk, .dxil = &dx };
     const legs: Legs = .initMany(&.{ .spirv, .dxil });
@@ -232,6 +240,7 @@ fn deviationsOf(legs: Legs, devs: Devices) usize {
     for (naga_results) |d| {
         // An f16 case does not run where a device lacks `shader_f16` (Skip.f16), so its deviations are not seen.
         if (std.mem.indexOf(u8, d.case, "f16") != null and !devs.haveF16()) continue;
+        if (std.mem.indexOf(u8, d.case, "int64") != null and !devs.haveInt64()) continue;
         if (legs.contains(d.leg) and resultApplies(d, devs.of(d.leg).info)) n += 1;
     }
     return n;
@@ -355,7 +364,7 @@ fn runCase(a: Allocator, devs: Devices, tally: *Tally, legs: Legs, phase: []cons
         try slot.value_ptr.append(a, run);
     }
     for (funcs.keys(), funcs.values()) |fi, runs| {
-        const skip: ?Skip = if (m.usesF16() and !devs.haveF16()) .f16 else if (header.globals.len != 0) .globals else try skipOf(a, m, &pool, fi);
+        const skip: ?Skip = if (m.usesF16() and !devs.haveF16()) .f16 else if (m.usesInt64() and !devs.haveInt64()) .int64 else if (header.globals.len != 0) .globals else try skipOf(a, m, &pool, fi);
         if (skip) |s| {
             tally.skipped.getPtr(s).* += runs.items.len;
             continue;
@@ -405,6 +414,12 @@ fn store(pool: *types.Pool, t: TypeId, v: V, bytes: []u8, at: usize) Allocator.E
             try store(pool, pt, part, bytes, at + offset);
         },
         else => {
+            // A 64-bit integer takes two words, the low one first.
+            switch (v) {
+                .il => |x| return std.mem.writeInt(i64, bytes[at..][0..8], x, .little),
+                .ul => |x| return std.mem.writeInt(u64, bytes[at..][0..8], x, .little),
+                else => {},
+            }
             const word: u32 = switch (v) {
                 .b => |x| @intFromBool(x),
                 .i => |x| @bitCast(x),
@@ -438,6 +453,8 @@ fn load(a: Allocator, pool: *types.Pool, t: TypeId, as: TypeId, bytes: []const u
         },
         else => {
             if (as == .f16) return .{ .h = @bitCast(std.mem.readInt(u16, bytes[at..][0..2], .little)) };
+            if (as == .i64) return .{ .il = std.mem.readInt(i64, bytes[at..][0..8], .little) };
+            if (as == .u64) return .{ .ul = std.mem.readInt(u64, bytes[at..][0..8], .little) };
             const word = std.mem.readInt(u32, bytes[at..][0..4], .little);
             return switch (pool.get(as)) {
                 .bool => .{ .b = word != 0 },

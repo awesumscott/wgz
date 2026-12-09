@@ -71,6 +71,8 @@ const Printer = struct {
             .bool => |x| try w.writeAll(if (x) "true" else "false"),
             .i32 => |x| try w.print("{d}i", .{x}),
             .u32 => |x| try w.print("{d}u", .{x}),
+            .i64 => |x| try w.print("{d}li", .{x}),
+            .u64 => |x| try w.print("{d}lu", .{x}),
             .f32 => |x| try float(w, x, 'f'),
             .f16 => |x| try float(w, x, 'h'),
             // Never in a verified module; printed so that a module the verifier rejects can still be read.

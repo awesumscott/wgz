@@ -110,6 +110,9 @@ const Tally = struct {
     no_ir: usize = 0,
     /// Of `valid` and `linkage`, the modules that use f16.
     f16: usize = 0,
+    /// Likewise the modules that use `i64` or `u64`, and of those the ones with an atomic of one.
+    int64: usize = 0,
+    int64_atomics: usize = 0,
     invalid: usize = 0,
 };
 
@@ -135,6 +138,8 @@ fn validateText(tally: *Tally, label: []const u8, text: []const u8) !void {
     }
     if (lone) tally.linkage += 1 else tally.valid += 1;
     if (module.usesF16()) tally.f16 += 1;
+    if (module.usesInt64()) tally.int64 += 1;
+    if (module.usesInt64Atomics()) tally.int64_atomics += 1;
 }
 
 test "spirv-val accepts the SPIR-V of every accept case and corpus file" {
@@ -146,11 +151,13 @@ test "spirv-val accepts the SPIR-V of every accept case and corpus file" {
         try validateText(&tally, try std.fmt.bufPrint(&buf, "{s}/{s}", .{ case.phase, case.name }), case.text);
     }
     for (cases.corpus) |case| try validateText(&tally, case.name, case.text);
-    std.debug.print("spirv-val, cases: {d} valid (Vulkan 1.3, and their 1.1 modules in Vulkan 1.1), {d} without an entry point valid with Linkage (universal 1.3), {d} without IR; {d} of the valid ones use f16\n", .{ tally.valid, tally.linkage, tally.no_ir, tally.f16 });
+    std.debug.print("spirv-val, cases: {d} valid (Vulkan 1.3, and their 1.1 modules in Vulkan 1.1), {d} without an entry point valid with Linkage (universal 1.3), {d} without IR; {d} of the valid ones use f16, {d} use 64-bit integers, {d} of those 64-bit atomics\n", .{ tally.valid, tally.linkage, tally.no_ir, tally.f16, tally.int64, tally.int64_atomics });
     try std.testing.expectEqual(@as(usize, 0), tally.invalid);
     try std.testing.expect(tally.valid > 0);
     try std.testing.expect(tally.linkage > 0);
     try std.testing.expect(tally.f16 > 0);
+    try std.testing.expect(tally.int64 > 0);
+    try std.testing.expect(tally.int64_atomics > 0);
 }
 
 test "spirv-val accepts every uniform buffer of the accept cases in the 1.1 module's extended layout, which their 1.3 module's two-row matrices break" {
