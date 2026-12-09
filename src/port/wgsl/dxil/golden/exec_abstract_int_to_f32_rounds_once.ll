@@ -1,7 +1,6 @@
 ; entry main (compute)
 define void @main() {
 bb0:
-  %0 = fsub float 18014400000000000, 18014399000000000
   ret void
 }
 
