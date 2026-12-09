@@ -31,7 +31,10 @@ fn put(at: u32, values: array<u32, 5>, n: u32) {
   if (job.kind == 0u) {
     a[3] = data[at + 3u];
     words = 4u;
-    if (job.first_instance == 0u && a[3] != 0u) { a[1] = 0u; }
+    if (job.first_instance == 0u && a[3] != 0u) {
+      a[1] = 0u;
+      a[3] = 0u;
+    }
     lead = array<u32, 5>(a[2], a[3], 0u, 0u, 0u);
   } else if (job.kind == 1u) {
     a[3] = data[at + 3u];
@@ -42,6 +45,7 @@ fn put(at: u32, values: array<u32, 5>, n: u32) {
       a[0] = 0u;
       a[1] = 0u;
     }
+    if (job.first_instance == 0u) { a[4] = 0u; }
     lead = array<u32, 5>(a[3], a[4], 0u, 0u, 0u);
   } else {
     if (a[0] > job.limit || a[1] > job.limit || a[2] > job.limit) {
