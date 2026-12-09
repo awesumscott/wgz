@@ -740,8 +740,27 @@ const ListObj = struct {
     index: ?IndexView = null,
     /// The occlusion query begun and not yet ended.
     active_query: ?QueryRef = null,
+    /// The words of the immediates set under the root signature of dispatches (0) and of draws (1), as bits; and whether a root
+    /// signature change took some away (a draw or dispatch under the new one needs them set again).
+    immediates: [2]u32 = .{ 0, 0 },
+    immediates_lost: [2]bool = .{ false, false },
     /// What it recorded since its last reset, executed in order by `ExecuteCommandLists`.
     cmds: std.ArrayList(Cmd) = .empty,
+
+    /// A root signature change for `which` (0 dispatches, 1 draws) forgets the immediates set under the one before.
+    fn forgetImmediates(l: *ListObj, which: usize) void {
+        if (l.immediates[which] != 0) l.immediates_lost[which] = true;
+        l.immediates[which] = 0;
+    }
+
+    /// Whether a draw or dispatch under root signature `r` runs with the immediates a signature change took away: it has
+    /// immediates and none were set since.
+    fn immediatesGone(l: *const ListObj, which: usize, r: usize) bool {
+        for (roots[r].params[0..roots[r].count]) |p| {
+            if (p.constants != 0 and p.register == 1) return l.immediates_lost[which] and l.immediates[which] == 0;
+        }
+        return false;
+    }
 };
 
 /// A query of a heap, as the query commands name it.
@@ -1152,7 +1171,8 @@ fn listRelease(this: [*c]dc.ID3D12GraphicsCommandList) callconv(.c) c_ulong {
 
 fn listClose(this: [*c]dc.ID3D12GraphicsCommandList) callconv(.c) HRESULT {
     const l = of(ListObj, this);
-    if (gpu.bad(!l.open or l.events_open != 0, @src())) return d3d.E_FAIL;
+    // A list may not close with an occlusion query open.
+    if (gpu.bad(!l.open or l.events_open != 0 or l.active_query != null, @src())) return d3d.E_FAIL;
     l.open = false;
     return d3d.S_OK;
 }
@@ -1170,6 +1190,8 @@ fn listReset(this: [*c]dc.ID3D12GraphicsCommandList, allocator: [*c]dc.ID3D12Com
     l.compute_args = @splat(null);
     l.constants = null;
     l.active_query = null;
+    l.immediates = .{ 0, 0 };
+    l.immediates_lost = .{ false, false };
     return d3d.S_OK;
 }
 
@@ -1884,6 +1906,7 @@ fn setComputeRoot(this: [*c]dc.ID3D12GraphicsCommandList, rs: [*c]dc.ID3D12RootS
     if (l.roots[0] != r) {
         l.compute_args = @splat(null);
         l.constants = null;
+        l.forgetImmediates(0);
     }
     l.roots[0] = r;
     seen.compute_roots_set += 1;
@@ -1897,6 +1920,7 @@ fn setGraphicsRoot(this: [*c]dc.ID3D12GraphicsCommandList, rs: [*c]dc.ID3D12Root
     if (l.roots[1] != r) {
         l.graphics_args = @splat(null);
         l.draw_constants = null;
+        l.forgetImmediates(1);
     }
     l.roots[1] = r;
     seen.graphics_roots_set += 1;
@@ -2155,9 +2179,11 @@ fn setPipelineState(this: [*c]dc.ID3D12GraphicsCommandList, pso: [*c]dc.ID3D12Pi
 }
 
 /// Sets root constants of the immediates (`b1`): `count` words from `offset`, inside the parameter's.
-fn setImmediateConstants(root: usize, compute: bool, index: dc.UINT, count: dc.UINT, data: ?*const anyopaque, offset: dc.UINT) void {
+fn setImmediateConstants(l: *ListObj, root: usize, compute: bool, index: dc.UINT, count: dc.UINT, data: ?*const anyopaque, offset: dc.UINT) void {
     const p = roots[root].params[index];
     if (gpu.bad(p.constants == 0 or count == 0 or offset + count > p.constants or data == null, @src())) return;
+    l.immediates[@intFromBool(!compute)] |= (@as(u32, 1) << @intCast(count)) -% 1 << @intCast(offset);
+    l.immediates_lost[@intFromBool(!compute)] = false;
     seen.immediate_sets += 1;
     seen.last_immediates = .{ .compute = compute, .offset = offset, .count = count };
     @memcpy(seen.last_immediates.words[0..count], @as([*]const u32, @ptrCast(@alignCast(data.?)))[0..count]);
@@ -2168,7 +2194,7 @@ fn setComputeConstants(this: [*c]dc.ID3D12GraphicsCommandList, index: dc.UINT, c
     const l = recording(this) orelse return;
     const r = l.roots[0] orelse return gpu.violate(@src());
     if (gpu.bad(index >= roots[r].count, @src())) return;
-    if (roots[r].params[index].register == 1) return setImmediateConstants(r, true, index, count, data, offset);
+    if (roots[r].params[index].register == 1) return setImmediateConstants(l, r, true, index, count, data, offset);
     if (gpu.bad(roots[r].params[index].constants != 3 or count != 3 or offset != 0, @src())) return;
     l.constants = @as(*const [3]u32, @ptrCast(@alignCast(data.?))).*;
 }
@@ -2191,6 +2217,7 @@ fn dispatchOf(l: *ListObj, count: [3]u32) ?Dispatch {
         return null;
     };
     if (gpu.bad(pipelines[pso].root != r or pipelines[pso].graphics, @src())) return null;
+    if (gpu.bad(l.immediatesGone(0, r), @src())) return null;
     var cmd: Dispatch = .{ .count = count, .pso = pso, .constants = l.constants, .tables = @splat(null) };
     var views: usize = 0;
     for (roots[r].params[0..roots[r].count], 0..) |p, k| if (p.table) {
@@ -2296,7 +2323,7 @@ fn setGraphicsConstants(this: [*c]dc.ID3D12GraphicsCommandList, index: dc.UINT, 
     const l = recording(this) orelse return;
     const r = l.roots[1] orelse return gpu.violate(@src());
     if (gpu.bad(index >= roots[r].count, @src())) return;
-    if (roots[r].params[index].register == 1) return setImmediateConstants(r, false, index, count, data, offset);
+    if (roots[r].params[index].register == 1) return setImmediateConstants(l, r, false, index, count, data, offset);
     if (gpu.bad(roots[r].params[index].constants != 3 or count != 2 or offset != 0, @src())) return;
     l.draw_constants = @as(*const [2]u32, @ptrCast(@alignCast(data.?))).*;
 }
@@ -2328,6 +2355,7 @@ fn drawOf(l: *ListObj, indexed: bool, count: u32, instances: u32, first: u32, ba
         return null;
     };
     if (gpu.bad(pipelines[pso].root != r or !pipelines[pso].graphics or l.topology == 0, @src())) return null;
+    if (gpu.bad(l.immediatesGone(1, r), @src())) return null;
     var cmd: Draw = .{ .indexed = indexed, .count = count, .instances = instances, .first = first, .base_vertex = base_vertex, .first_instance = first_instance, .pso = pso, .constants = l.draw_constants, .tables = @splat(null), .topology = l.topology, .vertex = l.vertex, .index = l.index };
     var views: usize = 0;
     for (roots[r].params[0..roots[r].count], 0..) |p, k| if (p.table) {
@@ -3973,4 +4001,55 @@ pub fn expectNothingLive() !void {
         };
     }
     try t.expectEqual(@as(u32, 0), gpu.log.violations);
+}
+
+test "the fake counts a list closed with an occlusion query still open as a violation" {
+    reset(.{});
+    defer reset(.{});
+    query_heaps[0] = .{ .used = true, .count = 2, .occlusion = true };
+    lists[0] = .{ .used = true };
+    const l = &lists[0];
+    beginQuery(&l.com, &query_heaps[0].com, dc.D3D12_QUERY_TYPE_BINARY_OCCLUSION, 0);
+    try std.testing.expectEqual(@as(u32, 0), gpu.log.violations);
+    _ = listClose(&l.com);
+    try std.testing.expectEqual(@as(u32, 1), gpu.log.violations);
+    // One that ended its query closes cleanly.
+    lists[1] = .{ .used = true };
+    beginQuery(&lists[1].com, &query_heaps[0].com, dc.D3D12_QUERY_TYPE_BINARY_OCCLUSION, 0);
+    endQuery(&lists[1].com, &query_heaps[0].com, dc.D3D12_QUERY_TYPE_BINARY_OCCLUSION, 0);
+    _ = listClose(&lists[1].com);
+    try std.testing.expectEqual(@as(u32, 1), gpu.log.violations);
+}
+
+test "the fake counts a dispatch after a root signature change that took the immediates with it, until they are set again" {
+    reset(.{});
+    defer reset(.{});
+    // Two signatures with the immediates (register b1) as root parameter 0, and a compute pipeline over each.
+    for (0..2) |i| {
+        roots[i] = .{ .used = true, .count = 1 };
+        roots[i].params[0] = .{ .constants = 4, .register = 1 };
+        pipelines[i] = .{ .used = true, .root = i };
+    }
+    const words = [4]u32{ 1, 2, 3, 4 };
+    lists[0] = .{ .used = true };
+    const l = &lists[0];
+    setComputeRoot(&l.com, &roots[0].com);
+    setPipelineState(&l.com, &pipelines[0].com);
+    dispatch(&l.com, 1, 1, 1);
+    try std.testing.expectEqual(@as(u32, 0), gpu.log.violations);
+    setComputeConstants(&l.com, 0, 2, &words, 0);
+    dispatch(&l.com, 1, 1, 1);
+    try std.testing.expectEqual(@as(u32, 0), gpu.log.violations);
+    // The same signature again keeps them; another forgets them.
+    setComputeRoot(&l.com, &roots[0].com);
+    dispatch(&l.com, 1, 1, 1);
+    try std.testing.expectEqual(@as(u32, 0), gpu.log.violations);
+    setComputeRoot(&l.com, &roots[1].com);
+    setPipelineState(&l.com, &pipelines[1].com);
+    dispatch(&l.com, 1, 1, 1);
+    try std.testing.expectEqual(@as(u32, 1), gpu.log.violations);
+    setComputeConstants(&l.com, 0, 4, &words, 0);
+    dispatch(&l.com, 1, 1, 1);
+    try std.testing.expectEqual(@as(u32, 1), gpu.log.violations);
+    gpu.log.violations = 0;
 }
