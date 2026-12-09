@@ -153,7 +153,7 @@ fn#0 "main"(i: u32, sid: u32, ss: u32) {
   %144 = const 1u : u32
   %145 = subgroup_shuffle_up %0 %144 : u32
   %146 = add %143 %145 : u32
-  %147 = const 2i : i32
+  %147 = const 2u : u32
   %148 = subgroup_shuffle_down %0 %147 : u32
   %149 = add %146 %148 : u32
   store %134 %149

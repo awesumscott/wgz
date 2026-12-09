@@ -355,6 +355,14 @@ pub const Fn = enum {
         return @backingInt(f) >= @backingInt(Fn.subgroupAdd);
     }
 
+    /// Whether the function takes a lane index, delta or mask as its second argument (the shuffles and the two broadcasts).
+    pub fn hasLane(f: Fn) bool {
+        return switch (f) {
+            .subgroupBroadcast, .subgroupShuffle, .subgroupShuffleDown, .subgroupShuffleUp, .subgroupShuffleXor, .quadBroadcast => true,
+            else => false,
+        };
+    }
+
     /// Whether a call with constant arguments is itself a constant (the functions marked `@const`).
     pub fn isConst(f: Fn) bool {
         return switch (f) {
@@ -540,13 +548,22 @@ pub fn resolveCall(pool: *Pool, f: Fn, args: []const TypeId) Allocator.Error!?Ca
     }
 }
 
-/// The lane index of a shuffle or broadcast: an `i32` or `u32` (an abstract integer becomes `i32`).
+/// The lane index of `subgroupShuffle`, `subgroupBroadcast` or `quadBroadcast`: an `i32` or `u32` (an abstract integer becomes `i32`).
 fn laneIndex(t: TypeId) ?TypeId {
     return integerIndex(t);
 }
 
+/// The delta of `subgroupShuffleUp` and `subgroupShuffleDown` and the mask of `subgroupShuffleXor`: a `u32` only (an abstract
+/// integer becomes `u32`, so a negative literal is a conversion error).
+fn laneDelta(t: TypeId) ?TypeId {
+    return switch (t) {
+        .abstract_int, .u32 => .u32,
+        else => null,
+    };
+}
+
 /// The subgroup and quad functions: `T` is a concrete numeric scalar or vector (an integer one for the bitwise reductions), the
-/// lane index of a shuffle or broadcast an `i32` or `u32`.
+/// lane index of a shuffle or broadcast an `i32` or `u32` (the delta and mask of the other shuffles a `u32`).
 fn resolveSubgroup(pool: *Pool, f: Fn, args: []const TypeId) Allocator.Error!?Call {
     switch (f) {
         .subgroupElect => return if (args.len == 0) .{ .result = .bool, .len = 0 } else null,
@@ -558,7 +575,10 @@ fn resolveSubgroup(pool: *Pool, f: Fn, args: []const TypeId) Allocator.Error!?Ca
             const t = try shaped(pool, u);
             var call: Call = .{ .result = t, .len = 2 };
             call.params[0] = t;
-            call.params[1] = laneIndex(args[1]) orelse return null;
+            call.params[1] = (switch (f) {
+                .subgroupShuffleDown, .subgroupShuffleUp, .subgroupShuffleXor => laneDelta(args[1]),
+                else => laneIndex(args[1]),
+            }) orelse return null;
             return call;
         },
         else => {

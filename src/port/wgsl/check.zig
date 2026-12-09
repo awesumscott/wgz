@@ -908,7 +908,7 @@ pub const Checker = struct {
             try c.uses.append(c.gpa, .{ .function = c.cur_fn, .node = at, .kind = .compute_builtin });
         }
         if (f.isSubgroup() and c.in_body) try c.uses.append(c.gpa, .{ .function = c.cur_fn, .node = node, .kind = .subgroup_builtin });
-        if (f == .subgroupBroadcast or f == .quadBroadcast) try c.checkLane(f, arg_nodes[1], converted[1]);
+        if (f.isSubgroup() and f.hasLane()) try c.checkLane(f, arg_nodes[1], converted[1]);
         if (f == .textureSample or f == .textureSampleLevel) {
             const offset_at: usize = if (f == .textureSample) 3 else 4;
             if (args.len > offset_at) try c.checkOffset(f, arg_nodes[offset_at], converted[offset_at], gaps[offset_at]);
@@ -930,17 +930,28 @@ pub const Checker = struct {
         return out;
     }
 
-    /// The lane of `subgroupBroadcast` or `quadBroadcast`: a const-expression, not negative, and below 4 for a quad.
+    /// The lane, delta or mask of a subgroup shuffle or broadcast, or the id of `quadBroadcast`: a const-expression for the two
+    /// broadcasts, and when constant not negative and below 128 (below 4 for a quad), as Tint checks.
     fn checkLane(c: *Checker, f: builtins.Fn, node: Index, lane: Info) Error!void {
-        const name: []const u8 = if (f == .quadBroadcast) "id" else "sourceLaneIndex";
-        const v = lane.value orelse return c.failAt(node, "the '{s}' argument of '{s}' must be a const-expression", .{ name, f.text() });
+        const name: []const u8 = switch (f) {
+            .quadBroadcast => "id",
+            .subgroupShuffleUp, .subgroupShuffleDown => "delta",
+            .subgroupShuffleXor => "mask",
+            else => "sourceLaneIndex",
+        };
+        const must_be_const = f == .subgroupBroadcast or f == .quadBroadcast;
+        const v = lane.value orelse {
+            if (must_be_const) return c.failAt(node, "the '{s}' argument of '{s}' must be a const-expression", .{ name, f.text() });
+            return;
+        };
         const n: i64 = switch (v) {
             .i32 => |x| x,
             .u32 => |x| x,
             else => unreachable, // the parameter is an `i32` or a `u32`
         };
         if (n < 0) return c.failAt(node, "the {s} argument of {s} must be greater than or equal to zero", .{ name, f.text() });
-        if (f == .quadBroadcast and n >= 4) return c.failAt(node, "the {s} argument of {s} must be less than 4", .{ name, f.text() });
+        const limit: i64 = if (f == .quadBroadcast) 4 else 128;
+        if (n >= limit) return c.failAt(node, "the {s} argument of {s} must be less than {d}", .{ name, f.text(), limit });
     }
 
     /// The `offset` argument of a texture sample: a constant `vec2<i32>` with every component in [-8, 7].
