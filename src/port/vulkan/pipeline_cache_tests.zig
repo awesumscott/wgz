@@ -145,3 +145,20 @@ test "a pipeline cache the driver cannot make leaves a device that works without
     try t.expectEqualStrings("", try backendData(&rig, bytes));
     try rig.deinit();
 }
+
+test "the cache's identity holds the Vulkan driver version and pipeline cache UUID, which no driver text need carry" {
+    var rig: Rig = undefined;
+    try rig.init(.{});
+    const before = pipeline_cache.identityHash(rig.device.adapter.hal.identity());
+    try t.expectEqual(@as(usize, 20), rig.device.adapter.hal.identity().cache_key.len);
+    try rig.deinit();
+    var d = dt.discreteDevice("versions");
+    std.mem.writeInt(u32, d.desc.cache_key[0..4], 0x1234, .little);
+    d.desc.cache_key[4..].* = @splat(0xA5);
+    try rig.init(.{ .devices = &.{d} });
+    const key = rig.device.adapter.hal.identity().cache_key;
+    try t.expectEqual(@as(u32, 0x1234), std.mem.readInt(u32, key[0..4], .little));
+    try t.expectEqualSlices(u8, &@as([16]u8, @splat(0xA5)), key[4..20]);
+    try t.expect(pipeline_cache.identityHash(rig.device.adapter.hal.identity()) != before);
+    try rig.deinit();
+}

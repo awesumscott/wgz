@@ -390,6 +390,11 @@ pub const Seen = struct {
     int64_buffer_atomics_enabled: bool = false,
     int64_shared_atomics_enabled: bool = false,
     atomic_int64_extension_enabled: bool = false,
+    /// Whether the device enabled `shaderSubgroupExtendedTypes` (Vulkan 1.2's structure, or below 1.2
+    /// `VK_KHR_shader_subgroup_extended_types`'s), and that extension. A module with a subgroup operation on an `f16` without it is
+    /// a violation.
+    subgroup_extended_types_enabled: bool = false,
+    subgroup_extended_types_extension_enabled: bool = false,
     /// The subgroup operations the device being used supports (`VkSubgroupFeatureFlags`): a module declaring a `GroupNonUniform`
     /// capability the device lacks is a violation. Subgroup operations are Vulkan 1.1's and enable nothing.
     subgroup_operations: u32 = 0,
@@ -998,6 +1003,8 @@ const impl = struct {
         props.*.properties.vendorID = d.vendor_id;
         props.*.properties.deviceID = d.device_id;
         props.*.properties.deviceName = d.device_name;
+        props.*.properties.driverVersion = std.mem.readInt(u32, d.cache_key[0..4], .little);
+        props.*.properties.pipelineCacheUUID = d.cache_key[4..].*;
         props.*.properties.limits = d.limits;
         props.*.properties.limits.framebufferColorSampleCounts = d.sample_counts.color;
         props.*.properties.limits.framebufferDepthSampleCounts = d.sample_counts.depth;
@@ -1026,6 +1033,12 @@ const impl = struct {
                     sg.*.supportedStages = d.subgroup.stages;
                     sg.*.supportedOperations = d.subgroup.operations;
                     sg.*.quadOperationsInAllStages = @intFromBool(d.subgroup.quad_in_all_stages);
+                },
+                vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES => {
+                    needs(d.api_version, 3, @src());
+                    const v13: [*c]vc.VkPhysicalDeviceVulkan13Properties = @ptrCast(@alignCast(node));
+                    v13.*.minSubgroupSize = d.subgroup.min_size;
+                    v13.*.maxSubgroupSize = d.subgroup.max_size;
                 },
                 vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES => {
                     needs(d.api_version, 3, @src());
@@ -1077,6 +1090,12 @@ const impl = struct {
                 a64.*.shaderBufferInt64Atomics = @intFromBool(f.shader_buffer_int64_atomics);
                 a64.*.shaderSharedInt64Atomics = @intFromBool(f.shader_shared_int64_atomics);
             }
+            if (node.*.sType == vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_EXTENDED_TYPES_FEATURES) {
+                // Asked of a device below 1.2 only where it has the extension (which the fake offers with the feature).
+                _ = gpu.bad(version < vk.makeVersion(1, 2, 0) and !f.shader_subgroup_extended_types, @src());
+                const ext_types: [*c]vc.VkPhysicalDeviceShaderSubgroupExtendedTypesFeatures = @ptrCast(@alignCast(@constCast(node)));
+                ext_types.*.shaderSubgroupExtendedTypes = @intFromBool(f.shader_subgroup_extended_types);
+            }
             if (node.*.sType == vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT) {
                 // Asked only of a device that has the extension.
                 _ = gpu.bad(!f.null_descriptor, @src());
@@ -1092,6 +1111,7 @@ const impl = struct {
             v12.*.shaderFloat16 = @intFromBool(f.shader_float16);
             v12.*.shaderBufferInt64Atomics = @intFromBool(f.shader_buffer_int64_atomics);
             v12.*.shaderSharedInt64Atomics = @intFromBool(f.shader_shared_int64_atomics);
+            v12.*.shaderSubgroupExtendedTypes = @intFromBool(f.shader_subgroup_extended_types);
         }
     }
 
@@ -1111,7 +1131,7 @@ const impl = struct {
         // `VK_EXT_robustness2` where the device has its null descriptors (`null_descriptor`), and below Vulkan 1.2
         // `VK_KHR_shader_float16_int8` where it has `shaderFloat16`.
         const desc = config.devices[deviceIndex(physical)].desc;
-        var list: [5]vc.VkExtensionProperties = .{ extension("VK_KHR_maintenance1"), undefined, undefined, undefined, undefined };
+        var list: [6]vc.VkExtensionProperties = .{ extension("VK_KHR_maintenance1"), undefined, undefined, undefined, undefined, undefined };
         var n: usize = 1;
         if (desc.has_swapchain) {
             list[n] = extension("VK_KHR_swapchain");
@@ -1129,6 +1149,10 @@ const impl = struct {
             list[n] = extension(adapter.shader_atomic_int64);
             n += 1;
         }
+        if (desc.api_version < vk.makeVersion(1, 2, 0) and desc.features.shader_subgroup_extended_types) {
+            list[n] = extension(adapter.shader_subgroup_extended_types);
+            n += 1;
+        }
         return twoCall(vc.VkExtensionProperties, list[0..n], count, out);
     }
 
@@ -1140,13 +1164,14 @@ const impl = struct {
         seen.device_extension_count = info.*.enabledExtensionCount;
         seen.device_queue_family = info.*.pQueueCreateInfos[0].queueFamilyIndex;
         // What this device enables of Vulkan 1.2 and 1.3: nothing unless its chain says so.
-        inline for (.{ "timeline_semaphore_enabled", "uniform_standard_layout_enabled", "dynamic_rendering_enabled", "synchronization2_enabled", "maintenance4_enabled", "robust_image_access_enabled", "demote_enabled", "zero_init_workgroup_enabled", "draw_indirect_count_enabled", "non_uniform_indexing_enabled", "null_descriptor_enabled", "float16_enabled", "storage_buffer_16_enabled", "uniform_buffer_16_enabled", "input_output_16_enabled", "float16_int8_extension_enabled", "int64_enabled", "int64_buffer_atomics_enabled", "int64_shared_atomics_enabled", "atomic_int64_extension_enabled" }) |name| @field(seen, name) = false;
+        inline for (.{ "timeline_semaphore_enabled", "uniform_standard_layout_enabled", "dynamic_rendering_enabled", "synchronization2_enabled", "maintenance4_enabled", "robust_image_access_enabled", "demote_enabled", "zero_init_workgroup_enabled", "draw_indirect_count_enabled", "non_uniform_indexing_enabled", "null_descriptor_enabled", "float16_enabled", "storage_buffer_16_enabled", "uniform_buffer_16_enabled", "input_output_16_enabled", "float16_int8_extension_enabled", "int64_enabled", "int64_buffer_atomics_enabled", "int64_shared_atomics_enabled", "atomic_int64_extension_enabled", "subgroup_extended_types_enabled", "subgroup_extended_types_extension_enabled" }) |name| @field(seen, name) = false;
         var robustness2 = false;
         for (0..info.*.enabledExtensionCount) |k| {
             const name = std.mem.span(info.*.ppEnabledExtensionNames[k]);
             robustness2 = robustness2 or std.mem.eql(u8, name, "VK_EXT_robustness2");
             seen.float16_int8_extension_enabled = seen.float16_int8_extension_enabled or std.mem.eql(u8, name, adapter.shader_float16_int8);
             seen.atomic_int64_extension_enabled = seen.atomic_int64_extension_enabled or std.mem.eql(u8, name, adapter.shader_atomic_int64);
+            seen.subgroup_extended_types_extension_enabled = seen.subgroup_extended_types_extension_enabled or std.mem.eql(u8, name, adapter.shader_subgroup_extended_types);
         }
         var node: [*c]const vc.VkBaseInStructure = @ptrCast(@alignCast(info.*.pNext));
         while (node != null) : (node = node.*.pNext) {
@@ -1166,6 +1191,13 @@ const impl = struct {
                     seen.float16_enabled = f.*.shaderFloat16 != 0;
                     seen.int64_buffer_atomics_enabled = f.*.shaderBufferInt64Atomics != 0;
                     seen.int64_shared_atomics_enabled = f.*.shaderSharedInt64Atomics != 0;
+                    seen.subgroup_extended_types_enabled = f.*.shaderSubgroupExtendedTypes != 0;
+                },
+                vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_EXTENDED_TYPES_FEATURES => {
+                    // Core in Vulkan 1.2; below it, the structure of an extension the device enables.
+                    _ = gpu.bad(device_version < vk.makeVersion(1, 2, 0) and !seen.subgroup_extended_types_extension_enabled, @src());
+                    const f: [*c]const vc.VkPhysicalDeviceShaderSubgroupExtendedTypesFeatures = @ptrCast(@alignCast(node));
+                    seen.subgroup_extended_types_enabled = f.*.shaderSubgroupExtendedTypes != 0;
                 },
                 vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES => {
                     // Core in Vulkan 1.2; below it, the structure of an extension the device enables.
@@ -1977,6 +2009,8 @@ const impl = struct {
         _ = gpu.bad(declaresCapability(words, 4433) and !seen.storage_buffer_16_enabled, @src());
         _ = gpu.bad(declaresCapability(words, 4434) and !seen.uniform_buffer_16_enabled, @src());
         _ = gpu.bad(declaresCapability(words, 4436) and !seen.input_output_16_enabled, @src());
+        // ClipDistance needs `shaderClipDistance`, which a device enables only for `clip_distances`.
+        _ = gpu.bad(declaresCapability(words, 32) and seen.core_features.shaderClipDistance == 0, @src());
         // Int64 needs `shaderInt64`; Int64Atomics the buffer and shared atomics of `shader_int64_atomics`.
         _ = gpu.bad(declaresCapability(words, 11) and !seen.int64_enabled, @src());
         _ = gpu.bad(declaresCapability(words, 12) and !(seen.int64_buffer_atomics_enabled and seen.int64_shared_atomics_enabled), @src());
@@ -1992,6 +2026,8 @@ const impl = struct {
             .{ .cap = 68, .feature = vc.VK_SUBGROUP_FEATURE_QUAD_BIT },
         };
         for (group_capabilities) |g| _ = gpu.bad(declaresCapability(words, g.cap) and seen.subgroup_operations & g.feature == 0, @src());
+        // A subgroup operation on an f16 needs `shaderSubgroupExtendedTypes` (VUID-RuntimeSpirv-None-06275).
+        _ = gpu.bad(subgroupOperatesOnHalf(words) and !seen.subgroup_extended_types_enabled, @src());
         shaders[i] = .{ .used = true, .bindings = scanBindings(info.*.pCode[0 .. info.*.codeSize / 4]) };
         out.* = handle(vc.VkShaderModule, shader_tag + i * 8);
         seen.live_shaders += 1;
@@ -2622,7 +2658,8 @@ const impl = struct {
     pub fn vkCmdCopyQueryPoolResults(cmd: vc.VkCommandBuffer, pool: vc.VkQueryPool, first: u32, count: u32, dst: vc.VkBuffer, dst_offset: vc.VkDeviceSize, stride: vc.VkDeviceSize, flags: vc.VkQueryResultFlags) callconv(.c) void {
         const slot = &cmds[cmdIndex(cmd)];
         const i = slot.queryPool(pool);
-        if (gpu.bad(slot.state != .recording or !query_pools[i].used or count == 0 or first + count > query_pools[i].count, @src())) return;
+        // A copy is no render pass command either: it is a transfer.
+        if (gpu.bad(slot.state != .recording or slot.rendering or !query_pools[i].used or count == 0 or first + count > query_pools[i].count, @src())) return;
         slot.ops.append(std.heap.page_allocator, .{ .copy_queries = .{ .pool = i, .first = first, .count = count, .dst = slot.buf(dst), .dst_offset = dst_offset, .stride = stride, .flags = flags } }) catch @panic("fake: out of memory");
     }
 
@@ -3158,6 +3195,30 @@ const Shader = struct { used: bool = false, bindings: BindingBits = .{} };
 /// Reads which bindings the SPIR-V in `words` declares and whether they are `NonWritable` (decorations only: ids that carry both a
 /// `DescriptorSet` and a `Binding`). Anything that does not parse as SPIR-V gives no bindings.
 /// Whether the module `words` declares capability `cap` (its `OpCapability` instructions, two words each, come first).
+/// Whether the module has a `GroupNonUniform` instruction (`OpGroupNonUniformElect` 333 to `OpGroupNonUniformQuadSwap` 366) whose
+/// result type is a 16-bit float or a vector of them.
+fn subgroupOperatesOnHalf(words: []const u32) bool {
+    var halves: [64]u32 = undefined;
+    var n: usize = 0;
+    var at: usize = 5;
+    while (at < words.len) {
+        const op = words[at] & 0xFFFF;
+        const len = words[at] >> 16;
+        if (len == 0 or at + len > words.len) break;
+        defer at += len;
+        if (op == 22 and len == 3 and words[at + 2] == 16 and n < halves.len) {
+            halves[n] = words[at + 1];
+            n += 1;
+        } else if (op == 23 and len == 4 and n < halves.len) {
+            if (std.mem.indexOfScalar(u32, halves[0..n], words[at + 2]) != null) {
+                halves[n] = words[at + 1];
+                n += 1;
+            }
+        } else if (op >= 333 and op <= 366 and len >= 3 and std.mem.indexOfScalar(u32, halves[0..n], words[at + 1]) != null) return true;
+    }
+    return false;
+}
+
 fn declaresCapability(words: []const u32, cap: u32) bool {
     var at: usize = 5;
     while (at + 1 < words.len and words[at] == (2 << 16) | 17) : (at += 2) {
@@ -5611,6 +5672,25 @@ test "the fake counts timestamp misuse as violations" {
         try std.testing.expect(gpu.log.violations >= 1);
         h.deinit();
     }
+}
+
+test "the fake counts a copy of query results recorded inside a render pass instance as a violation, and one after it as none" {
+    reset(timestampDevice());
+    defer reset(.{});
+    const h = try QueryHarness.init(2);
+    impl.vkCmdResetQueryPool(h.cmd, h.pool, 0, 1);
+    h.write(0);
+    const info: vc.VkRenderingInfo = .{ .sType = vc.VK_STRUCTURE_TYPE_RENDERING_INFO, .layerCount = 1 };
+    impl.vkCmdBeginRendering(h.cmd, &info);
+    try std.testing.expectEqual(@as(u32, 0), gpu.log.violations);
+    h.copy(0, 1, copy_flags);
+    try std.testing.expectEqual(@as(u32, 1), gpu.log.violations);
+    impl.vkCmdEndRendering(h.cmd);
+    h.copy(0, 1, copy_flags);
+    try std.testing.expectEqual(@as(u32, 1), gpu.log.violations);
+    try h.submit();
+    gpu.log.violations = 0;
+    h.deinit();
 }
 
 test "the fake counts a timestamp pool the device cannot write timestamps to, or a pool of another type, as a violation, and truncates valid bits" {

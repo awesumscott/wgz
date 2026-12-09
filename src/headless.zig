@@ -155,7 +155,8 @@ lost_reason: ?gpu.LostReason = null,
 /// Message of the loss, truncated.
 lost_message: [256]u8 = undefined,
 lost_message_len: usize = 0,
-enabled: [16]gpu.Feature = undefined,
+/// The features asked for, each once: no more than there are features.
+enabled: [std.enums.values(gpu.Feature).len]gpu.Feature = undefined,
 enabled_len: usize = 0,
 
 const Headless = @This();
@@ -203,6 +204,7 @@ pub fn init(self: *Headless, opts: Options) InitError!void {
 }
 
 fn addFeature(self: *Headless, f: gpu.Feature) void {
+    if (std.mem.indexOfScalar(gpu.Feature, self.enabled[0..self.enabled_len], f) != null) return;
     self.enabled[self.enabled_len] = f;
     self.enabled_len += 1;
 }
@@ -215,10 +217,10 @@ pub fn deinit(self: *Headless) void {
     self.instance.deinit();
 }
 
-/// Whether `f` was enabled on the device.
+/// Whether the device has `f`: one asked for, or one a feature asked for implies (`multi_draw_indirect_count` has
+/// `multi_draw_indirect`).
 pub fn has(self: *const Headless, f: gpu.Feature) bool {
-    for (self.enabled[0..self.enabled_len]) |e| if (e == f) return true;
-    return false;
+    return self.device.hasFeature(f);
 }
 
 /// The last uncaptured error message ("" if none).

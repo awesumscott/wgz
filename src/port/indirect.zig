@@ -97,7 +97,8 @@ pub const Walk = struct {
     compute: ?*pipeline_mod.ComputePipeline = null,
     /// Indices in the bound index buffer's range.
     indices: u32 = 0,
-    /// The scratch words the jobs of the current batch take so far.
+    /// The scratch words the jobs of the current batch take so far, held at the most a u32 counts (`std.math.maxInt(u32)`, which no
+    /// device's storage binding holds, so a batch that reaches it is refused as out of memory, and its jobs never run).
     used: u32 = 0,
 
     /// Follows `command`; returns the job of an indirect call that needs one. A render pass starts a batch; so does each dispatch.
@@ -129,6 +130,7 @@ pub const Walk = struct {
         const rec = kind.size() / 4;
         const counted: u32 = @intFromBool(i.count != null);
         const read = rec * i.max + counted;
+        const base: u64 = self.used;
         const j: Job = .{
             .source = i.buffer,
             .source_offset = i.offset,
@@ -136,11 +138,11 @@ pub const Walk = struct {
             .count_source = i.count,
             .params = .{
                 .src = self.used,
-                .dst = self.used + read,
+                .dst = held(base + read),
                 .count = i.max,
                 .stride = rec,
-                .count_src = if (i.count != null) self.used + rec * i.max else no_count,
-                .count_dst = if (i.count != null) self.used + read + i.max * (rec + constants) else 0,
+                .count_src = if (i.count != null) held(base + rec * i.max) else no_count,
+                .count_dst = if (i.count != null) held(base + read + i.max * (rec + constants)) else 0,
                 .kind = @backingInt(kind),
                 .first_instance = @intFromBool(first_instance),
                 .limit = switch (kind) {
@@ -151,8 +153,13 @@ pub const Walk = struct {
                 .constants = constants,
             },
         };
-        self.used += j.words();
+        self.used = held(base + j.words());
         return j;
+    }
+
+    /// `words` as a word count of a batch: at most what a u32 holds.
+    fn held(words: u64) u32 {
+        return @intCast(@min(words, std.math.maxInt(u32)));
     }
 };
 

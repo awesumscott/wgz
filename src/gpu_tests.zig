@@ -250,6 +250,18 @@ fn computeRoundTripOn(h: *Headless) !void {
     try std.testing.expectEqual(@as(usize, 0), h.error_count);
 }
 
+test "headless: the same feature listed over and over fits, and a feature a requested one implies is had" {
+    // More entries than there are features, as a caller passing a long list twice would.
+    var many: [64]gpu.Feature = @splat(.multi_draw_indirect_count);
+    var h: Headless = undefined;
+    try startHeadless(&h, .{ .optional_features = &many });
+    defer h.deinit();
+    if (!h.has(.multi_draw_indirect_count)) return error.SkipZigTest;
+    // `multi_draw_indirect_count` implies `multi_draw_indirect`, which the device has although nobody listed it.
+    try std.testing.expect(h.has(.multi_draw_indirect));
+    try std.testing.expectEqual(@as(usize, 0), h.error_count);
+}
+
 test "compute: workgroup memory starts at zero in every workgroup (on the port's Vulkan 1.1 path, zeroed by the shader)" {
     // `WGZ_VK_FORCE_1_1=1 zig build test` runs this on the 1.1 path, whose words zero the memory themselves and whose device
     // does not enable `shaderZeroInitializeWorkgroupMemory`. wgpu-native with WGSL: on lavapipe it hands a workgroup the memory an
@@ -1825,9 +1837,9 @@ const presence = [_]struct {
     /// Features the device must not report, where it lacks what they need: a row that lists none of them is not just stale.
     absent: []const gpu.Feature = &.{},
 }{
-    .{ .name = "llvmpipe", .backend = .vulkan, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count, .binding_arrays, .depth_clip_control, .clip_distances, .dual_source_blending, .shader_f16, .shader_int64, .shader_int64_atomics } },
+    .{ .name = "llvmpipe", .backend = .vulkan, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count, .binding_arrays, .depth_clip_control, .clip_distances, .dual_source_blending, .shader_f16, .shader_int64, .shader_int64_atomics }, .absent = &.{ .subgroups, .texture_formats_tier1, .texture_formats_tier2 } },
     .{ .name = "Arc(TM) 140T", .backend = .vulkan, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .texture_formats_tier1, .texture_formats_tier2, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count, .binding_arrays, .depth_clip_control, .clip_distances, .dual_source_blending, .shader_f16, .subgroups, .shader_int64 }, .absent = &.{.shader_int64_atomics} },
-    .{ .name = "Arc(TM) 140T", .backend = .vulkan, .android = true, .features = &.{ .timestamp_query, .texture_formats_tier1, .texture_formats_tier2, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count, .depth_clip_control, .clip_distances, .dual_source_blending, .shader_f16, .shader_int64 }, .absent = &.{ .timestamp_query_inside_passes, .binding_arrays, .shader_int64_atomics } },
+    .{ .name = "Arc(TM) 140T", .backend = .vulkan, .android = true, .features = &.{ .timestamp_query, .texture_formats_tier1, .texture_formats_tier2, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count, .depth_clip_control, .clip_distances, .dual_source_blending, .shader_f16, .subgroups, .shader_int64 }, .absent = &.{ .timestamp_query_inside_passes, .binding_arrays, .shader_int64_atomics } },
     .{ .name = "Arc(TM) 140T", .backend = .d3d12, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .texture_formats_tier1, .texture_formats_tier2, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count, .binding_arrays, .depth_clip_control, .clip_distances, .dual_source_blending, .shader_f16, .subgroups, .shader_int64 }, .absent = &.{.shader_int64_atomics} },
     .{ .name = "Microsoft Basic Render Driver", .backend = .d3d12, .features = &.{ .timestamp_query, .timestamp_query_inside_passes, .texture_formats_tier1, .texture_formats_tier2, .rg11b10_ufloat_renderable, .depth32_float_stencil8, .float32_filterable, .float32_blendable, .bgra8_unorm_storage, .immediates, .indirect_first_instance, .multi_draw_indirect, .multi_draw_indirect_count, .binding_arrays, .depth_clip_control, .clip_distances, .dual_source_blending, .shader_f16, .subgroups, .shader_int64, .shader_int64_atomics } },
 };

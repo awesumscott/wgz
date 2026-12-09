@@ -866,6 +866,44 @@ test "timestamps inside a pass: each query once per pass, in range, of a live se
     try rig.deinit();
 }
 
+test "a device asked only for timestamp_query_inside_passes has timestamp_query too, and makes timestamp sets" {
+    var rig: Rig = undefined;
+    if (android) return error.SkipZigTest; // the port does not report the feature there
+    devices[0] = tsDevice(64);
+    // The feature needs the sets to write into, as in Dawn and wgpu.
+    try rig.initWith(.{ .devices = &devices }, std.heap.page_allocator, true, &.{@backingInt(adapter_mod.Feature.timestamp_query_inside_passes)});
+    try t.expectEqual(@as(u32, 1), port.wgpuDeviceHasFeature(rig.dev, c.WGPUFeatureName_TimestampQuery));
+    const set = querySet(&rig, 2);
+    try t.expectEqual(@as(usize, 0), rig.errorCount());
+    port.wgpuQuerySetRelease(set);
+    try rig.deinit();
+}
+
+test "a timestamp inside a pass goes only into a timestamp set, in every build" {
+    var rig: Rig = undefined;
+    try initInside(&rig);
+    const tex = simple(&rig, 4, 4, rgba8, attachment);
+    const view = viewOf(tex);
+    const d: c.WGPUQuerySetDescriptor = .{ .type = c.WGPUQueryType_Occlusion, .count = 2 };
+    const occlusion = port.wgpuDeviceCreateQuerySet(rig.dev, &d);
+    const enc = rig.encoder();
+    const pass = renderPass(enc, view, null);
+    ext.renderPassWriteTimestamp(pass, occlusion, 0);
+    endRender(pass);
+    try t.expectEqualStrings("In wgpuCommandEncoderFinish: wgzRenderPassWriteTimestamp: the query set is not a timestamp set", finishError(&rig, enc));
+    const enc2 = rig.encoder();
+    const cpass = computePass(enc2, null);
+    ext.computePassWriteTimestamp(cpass, occlusion, 1);
+    endCompute(cpass);
+    try t.expectEqualStrings("In wgpuCommandEncoderFinish: wgzComputePassWriteTimestamp: the query set is not a timestamp set", finishError(&rig, enc2));
+    try t.expectEqual(@as(u32, 0), gpu.log.timestamp_writes);
+    try t.expectEqual(@as(u32, 0), gpu.log.violations);
+    port.wgpuQuerySetRelease(occlusion);
+    port.wgpuTextureViewRelease(view);
+    port.wgpuTextureRelease(tex);
+    try rig.deinit();
+}
+
 test "a host allocation that fails while a pass notes a timestamp inside it fails the encoder and leaks nothing" {
     var failing: bt.FailOnce = .{ .backing = t.allocator, .fail_at = std.math.maxInt(usize) };
     devices[0] = tsDevice(64);

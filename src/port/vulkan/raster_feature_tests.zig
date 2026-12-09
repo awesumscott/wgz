@@ -155,3 +155,26 @@ test "the fake counts an unclipped or dual-source pipeline that reaches the driv
     port.wgpuShaderModuleRelease(mod);
     try rig.deinit();
 }
+
+/// A module whose words declare `Shader` and `cap`, with a compute entry point `main`.
+fn moduleDeclaring(rig: *Rig, cap: u32) c.WGPUShaderModule {
+    const ct = @import("compute_tests.zig");
+    const words = [_]u32{ 0x07230203, 0x00010300, 0, 8, 0, (2 << 16) | 17, 1, (2 << 16) | 17, cap };
+    const compute_entries = [_]abi.WgzEntryPoint{ct.entry("main", ct.compute, .{ 1, 1, 1 }, &.{})};
+    var src: ct.Source = undefined;
+    src.init(&words, &compute_entries);
+    return ct.module(rig, &src);
+}
+
+test "the fake counts a module declaring ClipDistance on a device that did not enable shaderClipDistance" {
+    var rig: Rig = undefined;
+    try rig.init(.{});
+    port.wgpuShaderModuleRelease(moduleDeclaring(&rig, 32));
+    try t.expectEqual(@as(u32, 1), gpu.log.violations);
+    gpu.log.violations = 0;
+    try rig.deinit();
+    try rig.initWith(.{}, std.heap.page_allocator, true, &all);
+    port.wgpuShaderModuleRelease(moduleDeclaring(&rig, 32));
+    try t.expectEqual(@as(u32, 0), gpu.log.violations);
+    try rig.deinit();
+}

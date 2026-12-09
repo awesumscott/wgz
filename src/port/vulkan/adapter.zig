@@ -71,12 +71,19 @@ pub const Features = struct {
     /// or below Vulkan 1.2 those of `VK_KHR_shader_atomic_int64` (false without the extension).
     shader_buffer_int64_atomics: bool = false,
     shader_shared_int64_atomics: bool = false,
+    /// `shaderSubgroupExtendedTypes`, for `subgroups` beside `shader_f16`: a subgroup operation on an `f16` (Vulkan 1.2's, or below
+    /// 1.2 that of `VK_KHR_shader_subgroup_extended_types`; false without the extension).
+    shader_subgroup_extended_types: bool = false,
 };
 
 /// What `VkPhysicalDeviceSubgroupProperties` (core in Vulkan 1.1) says of a device's subgroups, for `subgroups`.
 pub const Subgroup = struct {
     /// `subgroupSize`.
     size: u32 = 32,
+    /// `VkPhysicalDeviceVulkan13Properties`' `minSubgroupSize` and `maxSubgroupSize` (subgroup size control); 0 where the device
+    /// has none (below Vulkan 1.3), when `size` is both.
+    min_size: u32 = 0,
+    max_size: u32 = 0,
     /// `supportedStages`: the shader stages a subgroup operation may run in.
     stages: vc.VkShaderStageFlags = vc.VK_SHADER_STAGE_COMPUTE_BIT | vc.VK_SHADER_STAGE_FRAGMENT_BIT,
     /// `supportedOperations`.
@@ -89,6 +96,16 @@ pub const Subgroup = struct {
     /// The operations WGSL's subgroup and quad functions need (the clustered ones it has no use for).
     pub const needed_operations: vc.VkSubgroupFeatureFlags = vc.VK_SUBGROUP_FEATURE_BASIC_BIT | vc.VK_SUBGROUP_FEATURE_VOTE_BIT | vc.VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
         vc.VK_SUBGROUP_FEATURE_BALLOT_BIT | vc.VK_SUBGROUP_FEATURE_SHUFFLE_BIT | vc.VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT | vc.VK_SUBGROUP_FEATURE_QUAD_BIT;
+
+    /// The smallest subgroup the device runs: Vulkan 1.3's `minSubgroupSize`, else `subgroupSize`.
+    pub fn smallest(g: Subgroup) u32 {
+        return if (g.min_size != 0) g.min_size else g.size;
+    }
+
+    /// The largest subgroup the device runs: Vulkan 1.3's `maxSubgroupSize`, else `subgroupSize`.
+    pub fn largest(g: Subgroup) u32 {
+        return if (g.max_size != 0) g.max_size else g.size;
+    }
 
     /// Whether a device with these properties runs every operation of WGSL's `subgroups` in the stages it names.
     pub fn complete(g: Subgroup) bool {
@@ -105,6 +122,9 @@ pub const Description = struct {
     device_name: [256]u8 = @splat(0),
     driver_name: [256]u8 = @splat(0),
     driver_info: [256]u8 = @splat(0),
+    /// `driverVersion` (4 bytes, little-endian) and `pipelineCacheUUID` (16): what the driver says a pipeline cache of its own
+    /// depends on, the bytes the adapter's identity carries for the cache's header.
+    cache_key: [4 + vc.VK_UUID_SIZE]u8 = @splat(0),
     /// The first queue family with graphics and compute, if any.
     queue_family: ?u32 = 0,
     /// `timestampValidBits` of that family: how many low bits of a timestamp mean something (0: it writes none).
@@ -135,6 +155,7 @@ pub const Description = struct {
         .shader_int64 = true,
         .shader_buffer_int64_atomics = true,
         .shader_shared_int64_atomics = true,
+        .shader_subgroup_extended_types = true,
     },
     limits: vc.VkPhysicalDeviceLimits = typicalLimits(),
     /// Its subgroup properties.
@@ -175,6 +196,9 @@ pub const shader_float16_int8 = "VK_KHR_shader_float16_int8";
 /// The extension that has the 64-bit integer atomics below Vulkan 1.2 (core from 1.2).
 pub const shader_atomic_int64 = "VK_KHR_shader_atomic_int64";
 
+/// The extension that has `shaderSubgroupExtendedTypes` below Vulkan 1.2 (core from 1.2).
+pub const shader_subgroup_extended_types = "VK_KHR_shader_subgroup_extended_types";
+
 /// Reads `physical` through the instance's entry points. Allocates only temporarily, from `gpa`.
 pub fn describe(gpa: Allocator, fns: *const vk.InstanceFns, physical: vc.VkPhysicalDevice) (vk.Error || Allocator.Error)!Description {
     var d: Description = .{};
@@ -200,12 +224,21 @@ pub fn describe(gpa: Allocator, fns: *const vk.InstanceFns, physical: vc.VkPhysi
     d.device_name = props.properties.deviceName;
     d.driver_name = drv.driverName;
     d.driver_info = drv.driverInfo;
+    std.mem.writeInt(u32, d.cache_key[0..4], props.properties.driverVersion, .little);
+    d.cache_key[4..].* = props.properties.pipelineCacheUUID;
     d.limits = props.properties.limits;
     // Subgroup operations are Vulkan 1.1's: the properties are read the same way on every device.
     var sg: vc.VkPhysicalDeviceSubgroupProperties = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES };
     var with_sg: vc.VkPhysicalDeviceProperties2 = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &sg };
     fns.vkGetPhysicalDeviceProperties2.?(physical, &with_sg);
     d.subgroup = .{ .size = sg.subgroupSize, .stages = sg.supportedStages, .operations = sg.supportedOperations, .quad_in_all_stages = sg.quadOperationsInAllStages != 0 };
+    if (v13) {
+        var v13p: vc.VkPhysicalDeviceVulkan13Properties = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES };
+        var with_v13: vc.VkPhysicalDeviceProperties2 = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &v13p };
+        fns.vkGetPhysicalDeviceProperties2.?(physical, &with_v13);
+        d.subgroup.min_size = v13p.minSubgroupSize;
+        d.subgroup.max_size = v13p.maxSubgroupSize;
+    }
     // Before 1.2 nothing says which counts an integer color attachment has, so it is taken to have one sample.
     d.sample_counts = .of(&props.properties.limits, if (v12) v12p.framebufferIntegerColorSampleCounts else vc.VK_SAMPLE_COUNT_1_BIT);
     fns.vkGetPhysicalDeviceMemoryProperties.?(physical, &d.memory);
@@ -242,6 +275,7 @@ pub fn describe(gpa: Allocator, fns: *const vk.InstanceFns, physical: vc.VkPhysi
         .shader_int64 = feats.features.shaderInt64 != 0,
         .shader_buffer_int64_atomics = v12f.shaderBufferInt64Atomics != 0,
         .shader_shared_int64_atomics = v12f.shaderSharedInt64Atomics != 0,
+        .shader_subgroup_extended_types = v12f.shaderSubgroupExtendedTypes != 0,
     };
 
     var family_count: u32 = 0;
@@ -282,6 +316,13 @@ pub fn describe(gpa: Allocator, fns: *const vk.InstanceFns, physical: vc.VkPhysi
         fns.vkGetPhysicalDeviceFeatures2.?(physical, &with_a64);
         d.features.shader_buffer_int64_atomics = a64.shaderBufferInt64Atomics != 0;
         d.features.shader_shared_int64_atomics = a64.shaderSharedInt64Atomics != 0;
+    }
+    // Likewise `shaderSubgroupExtendedTypes`.
+    if (!v12 and hasExtension(exts[0..ext_count], shader_subgroup_extended_types)) {
+        var ext_types: vc.VkPhysicalDeviceShaderSubgroupExtendedTypesFeatures = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_EXTENDED_TYPES_FEATURES };
+        var with_types: vc.VkPhysicalDeviceFeatures2 = .{ .sType = vc.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &ext_types };
+        fns.vkGetPhysicalDeviceFeatures2.?(physical, &with_types);
+        d.features.shader_subgroup_extended_types = ext_types.shaderSubgroupExtendedTypes != 0;
     }
     return d;
 }
@@ -391,7 +432,7 @@ pub fn deviceType(t: vc.VkPhysicalDeviceType) adapter_mod.DeviceType {
 /// Vulkan 1.0 features, so on the 1.1 path too; from N12 `shader_f16` (`shaderFloat16` and the two 16-bit buffer access features;
 /// an f16 location goes through f32, so lavapipe, which lacks `storageInputOutput16`, has it), on the 1.1 path too; from N13 `subgroups` (every operation of WGSL's subgroup and
 /// quad functions in compute and fragment shaders, from `VkPhysicalDeviceSubgroupProperties`, core in Vulkan 1.1 and with no feature
-/// to enable, so on the 1.1 path too); from N14b `shader_int64` (`shaderInt64`, a Vulkan 1.0 feature, so on the 1.1 path too) and
+/// to enable, so on the 1.1 path too, but with `shaderSubgroupExtendedTypes` where `shader_f16` is); from N14b `shader_int64` (`shaderInt64`, a Vulkan 1.0 feature, so on the 1.1 path too) and
 /// `shader_int64_atomics` (with it `shaderBufferInt64Atomics` and `shaderSharedInt64Atomics`, Vulkan 1.2's, or
 /// `VK_KHR_shader_atomic_int64`'s on the 1.1 path).
 /// The features the front end lacks are not reported; wgz's own features join as their slices land (native-features.md,
@@ -424,7 +465,10 @@ pub fn featuresFor(d: *const Description) FeatureSet {
     if (d.features.dual_src_blend) set.insert(.dual_source_blending);
     const f = d.features;
     if (f.shader_float16 and f.storage_buffer_16bit_access and f.uniform_and_storage_buffer_16bit_access) set.insert(.shader_f16);
-    if (d.subgroup.complete()) set.insert(.subgroups);
+    // A device with both features runs subgroup operations on an f16 (WebGPU's `subgroups` and `shader-f16` are independent, and a
+    // module with both may mix them), which Vulkan does only with `shaderSubgroupExtendedTypes`: where a device can do f16 and
+    // lacks it, `subgroups` is not reported, rather than reported with a hole.
+    if (d.subgroup.complete() and (!set.contains(.shader_f16) or f.shader_subgroup_extended_types)) set.insert(.subgroups);
     if (f.shader_int64) {
         set.insert(.shader_int64);
         if (f.shader_buffer_int64_atomics and f.shader_shared_int64_atomics) set.insert(.shader_int64_atomics);
@@ -509,6 +553,7 @@ pub const Adapter = struct {
 
     /// What `wgpuAdapterGetInfo` reports: the device name, the driver name and info.
     pub fn identity(self: *const Adapter) adapter_mod.Identity {
+        const has_subgroups = self.features().contains(.subgroups);
         return .{
             .name = self.desc.name(),
             .driver = std.mem.sliceTo(&self.desc.driver_name, 0),
@@ -517,6 +562,9 @@ pub const Adapter = struct {
             .device_type = deviceType(self.desc.device_type),
             .vendor_id = self.desc.vendor_id,
             .device_id = self.desc.device_id,
+            .cache_key = &self.desc.cache_key,
+            .subgroup_min_size = if (has_subgroups) self.desc.subgroup.smallest() else 0,
+            .subgroup_max_size = if (has_subgroups) self.desc.subgroup.largest() else 0,
         };
     }
 

@@ -170,6 +170,7 @@ test {
     _ = @import("vulkan/compute_tests.zig");
     _ = @import("vulkan/immediates_tests.zig");
     _ = @import("indirect.zig");
+    _ = @import("indirect_prepass_tests.zig");
     _ = @import("vulkan/indirect_tests.zig");
     _ = @import("vulkan/render_tests.zig");
     _ = @import("vulkan/depth_tests.zig");
