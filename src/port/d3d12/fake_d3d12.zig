@@ -43,6 +43,10 @@ pub const Adapter = struct {
     native_16bit: bool = true,
     /// `D3D12_OPTIONS1.WaveOps`.
     wave_ops: bool = true,
+    /// `D3D12_OPTIONS1.Int64ShaderOps`.
+    int64_ops: bool = true,
+    /// `D3D12_OPTIONS9.AtomicInt64OnGroupSharedSupported`.
+    atomic_int64_group_shared: bool = true,
     uma: bool = false,
     /// The direct queue's timestamp ticks per second; 0 makes `GetTimestampFrequency` fail.
     timestamp_frequency: u64 = 12_000_000,
@@ -596,7 +600,12 @@ fn checkFeatureSupport(this: [*c]dc.ID3D12Device, feature: dc.D3D12_FEATURE, dat
         dc.D3D12_FEATURE_D3D12_OPTIONS1 => {
             const o: *dc.D3D12_FEATURE_DATA_D3D12_OPTIONS1 = @ptrCast(@alignCast(data.?));
             if (gpu.bad(size != @sizeOf(@TypeOf(o.*)), @src())) return d3d.E_INVALIDARG;
-            o.* = .{ .WaveOps = @intFromBool(cfg.wave_ops), .WaveLaneCountMin = 4, .WaveLaneCountMax = 32, .TotalLaneCount = 256 };
+            o.* = .{ .WaveOps = @intFromBool(cfg.wave_ops), .WaveLaneCountMin = 4, .WaveLaneCountMax = 32, .TotalLaneCount = 256, .Int64ShaderOps = @intFromBool(cfg.int64_ops) };
+        },
+        dc.D3D12_FEATURE_D3D12_OPTIONS9 => {
+            const o: *dc.D3D12_FEATURE_DATA_D3D12_OPTIONS9 = @ptrCast(@alignCast(data.?));
+            if (gpu.bad(size != @sizeOf(@TypeOf(o.*)), @src())) return d3d.E_INVALIDARG;
+            o.* = .{ .AtomicInt64OnGroupSharedSupported = @intFromBool(cfg.atomic_int64_group_shared) };
         },
         dc.D3D12_FEATURE_D3D12_OPTIONS4 => {
             const o: *dc.D3D12_FEATURE_DATA_D3D12_OPTIONS4 = @ptrCast(@alignCast(data.?));

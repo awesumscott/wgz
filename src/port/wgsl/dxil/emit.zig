@@ -122,6 +122,8 @@ pub const max_workgroup = struct {
 /// with a `half`, and the validator version DXC 1.10.2611 declares, which fixes `PSV0`'s layout.
 const shader_model: container.Version = .{ .major = 6, .minor = 0 };
 const shader_model_16bit: container.Version = .{ .major = 6, .minor = 2 };
+/// The shader model that has 64-bit atomics (`atomicBinOp.i64`, `atomicrmw` on an `i64`).
+const shader_model_int64_atomics: container.Version = .{ .major = 6, .minor = 6 };
 const valver: container.Version = .{ .major = 1, .minor = 10 };
 
 /// Emits every entry point of `module`, which must pass `ir_verify`. Everything is allocated in `arena`.
@@ -198,6 +200,9 @@ const Root = struct {
 const Handles = struct {
     class: resources.Class,
     register: u32,
+    /// What `newHandle` annotates an element's handle with at shader model 6.6.
+    binding: resources.Binding,
+    elem: ?Texel,
     /// Set by `createHandles`.
     range_id: u32 = 0,
 };
@@ -330,6 +335,11 @@ const Emitter = struct {
     uav_multi_load: bool = false,
     /// Whether the entry point runs a wave operation or reads a lane built-in (the `WaveOps` shader flag and feature).
     wave_ops: bool = false,
+    /// Whether the module has an atomic on a 64-bit integer, which is shader model 6.6's: handles are then made by binding and
+    /// annotated (`newHandle`), as `CreateHandle` is not allowed there.
+    int64_atomics: bool = false,
+    /// Whether the entry point has such an atomic in group-shared memory.
+    int64_shared_atomics: bool = false,
 
     fn init(a: Allocator, m: *const ir.Module, opts: Options) Error!Emitter {
         var e: Emitter = .{ .a = a, .m = m, .pool = &m.types, .opts = opts, .body = undefined, .t_void = 0, .t_bool = 0, .t_i8 = 0, .t_i32 = 0, .t_f32 = 0, .globals = try a.alloc(?*const Root, m.globals.len) };
@@ -341,6 +351,7 @@ const Emitter = struct {
         e.t_i8 = try e.out.int(a, 8);
         e.t_i32 = try e.out.int(a, 32);
         e.t_f32 = try e.out.intern(a, .float);
+        e.int64_atomics = m.usesInt64Atomics();
         return e;
     }
 
@@ -424,8 +435,19 @@ const Emitter = struct {
             .bool => e.t_bool,
             .f32 => e.t_f32,
             .f16 => e.tHalf(),
+            .i64, .u64 => e.tI64(),
             else => e.t_i32,
         };
+    }
+
+    /// `i64`, interned on first use.
+    fn tI64(e: *Emitter) Error!llvm.TypeId {
+        return e.out.int(e.a, 64);
+    }
+
+    /// The integer constant of the type of `like` (an `i32` or `i64` value) holding the low bits of `v`.
+    fn intLike(e: *Emitter, like: Value, v: u64) Error!Value {
+        return e.out.constInt(e.a, e.out.typeOf(e.body, like), v);
     }
 
     /// The LLVM type of an IR scalar in memory, where a `bool` is an `i32`.
@@ -472,6 +494,8 @@ const Emitter = struct {
             .bool => try out.append(e.a, try e.boolc(v.bool)),
             .i32 => try out.append(e.a, try e.i32c(@bitCast(v.i32))),
             .u32 => try out.append(e.a, try e.i32c(v.u32)),
+            .i64 => try out.append(e.a, try e.out.constInt(e.a, try e.tI64(), @bitCast(v.i64))),
+            .u64 => try out.append(e.a, try e.out.constInt(e.a, try e.tI64(), v.u64)),
             .f32 => try out.append(e.a, try e.f32c(v.f32)),
             .f16 => try out.append(e.a, try e.f16c(v.f16)),
             .vec => |vt| for (0..vt.n) |i| try e.constant(vt.elem, v.at(@intCast(i)), out),
@@ -492,6 +516,7 @@ const Emitter = struct {
             .bool => try e.boolc(false),
             .f32 => try e.f32c(0),
             .f16 => try e.f16c(0),
+            .i64, .u64 => try e.out.constInt(e.a, try e.tI64(), 0),
             else => try e.i32c(0),
         };
         return out;
@@ -569,6 +594,7 @@ const Emitter = struct {
         const name = switch (e.out.types.items[t]) {
             .half => "dx.op.binary.f16",
             .float => "dx.op.binary.f32",
+            .int => |bits| if (bits == 64) "dx.op.binary.i64" else "dx.op.binary.i32",
             else => "dx.op.binary.i32",
         };
         return e.call(try e.dxop(name, t, &.{ e.t_i32, t, t }, .readnone), code, &.{ x, y });
@@ -787,8 +813,7 @@ const Emitter = struct {
                     .konst => |k| try e.i32c(h.register + k),
                     .dyn => |d| if (h.register == 0) d else try e.binop(.add, d, try e.i32c(h.register)),
                 };
-                const f = try e.dxop("dx.op.createHandle", try e.handleType(), &.{ e.t_i32, e.t_i8, e.t_i32, e.t_i32, e.t_bool }, .readonly);
-                out[0] = try e.call(f, 57, &.{ try e.out.constInt(e.a, e.t_i8, @backingInt(h.class)), try e.i32c(h.range_id), index, try e.boolc(at == .dyn) });
+                out[0] = try e.newHandle(h.binding, h.elem, 0, h.range_id, index, try e.boolc(at == .dyn));
             },
         }
         return out;
@@ -1003,11 +1028,12 @@ const Emitter = struct {
                 if (e.pool.get(gl.type) == .binding_array) {
                     const n = e.pool.get(gl.type).binding_array.count;
                     const h = try a.create(Handles);
-                    h.* = .{ .class = res.binding.class, .register = res.binding.register };
+                    h.* = .{ .class = res.binding.class, .register = res.binding.register, .binding = res.binding, .elem = res.elem };
                     r.kind = .{ .handles = h };
                     res.slot = null;
                     res.handles = h;
                     res.binding.count = n;
+                    h.binding.count = n;
                     res.symbol = try e.out.intern(a, .{ .array = .{ .len = n, .elem = res.symbol } });
                 }
             },
@@ -1030,16 +1056,43 @@ const Emitter = struct {
         };
         if (e.res.items.len == 0) return;
         std.mem.sort(Res, e.res.items, {}, rank.lessThan);
-        const handle = try e.handleType();
-        const f = try e.dxop("dx.op.createHandle", handle, &.{ e.t_i32, e.t_i8, e.t_i32, e.t_i32, e.t_bool }, .readonly);
+        // Declared first, as every module has always had it.
+        if (!e.int64_atomics) _ = try e.dxop("dx.op.createHandle", try e.handleType(), &.{ e.t_i32, e.t_i8, e.t_i32, e.t_i32, e.t_bool }, .readonly);
         for (e.res.items, 0..) |r, i| {
-            const class = r.binding.class;
             if (r.handles) |h| {
                 h.range_id = e.rangeId(i);
                 continue;
             }
-            r.slot.?.* = try e.call(f, 57, &.{ try e.out.constInt(e.a, e.t_i8, @backingInt(class)), try e.i32c(e.rangeId(i)), try e.i32c(r.binding.register), try e.boolc(false) });
+            r.slot.?.* = try e.newHandle(r.binding, r.elem, r.size, e.rangeId(i), try e.i32c(r.binding.register), try e.boolc(false));
         }
+    }
+
+    /// A handle to the resource `binding` (a texture's element `elem`, a CBV's `size`): `CreateHandle` of its class and range
+    /// `range_id` at `index` (a register), and from shader model 6.6 on `CreateHandleFromBinding` of its register range and
+    /// `AnnotateHandle` with its properties.
+    fn newHandle(e: *Emitter, binding: resources.Binding, elem: ?Texel, size: u32, range_id: u32, index: Value, non_uniform: Value) Error!Value {
+        const handle = try e.handleType();
+        if (!e.int64_atomics) {
+            const f = try e.dxop("dx.op.createHandle", handle, &.{ e.t_i32, e.t_i8, e.t_i32, e.t_i32, e.t_bool }, .readonly);
+            return e.call(f, 57, &.{ try e.out.constInt(e.a, e.t_i8, @backingInt(binding.class)), try e.i32c(range_id), index, non_uniform });
+        }
+        const bind_t = try e.structType("dx.types.ResBind", &.{ e.t_i32, e.t_i32, e.t_i32, e.t_i8 });
+        const lower = try e.i32c(binding.register);
+        const upper = try e.i32c(binding.register + binding.count - 1);
+        const bind = try e.out.constAggregate(e.a, bind_t, &.{ lower.index, upper.index, (try e.i32c(binding.space)).index, (try e.out.constInt(e.a, e.t_i8, @backingInt(binding.class))).index });
+        const f = try e.dxop("dx.op.createHandleFromBinding", handle, &.{ e.t_i32, bind_t, e.t_i32, e.t_bool }, .readnone);
+        const bound = try e.call(f, 217, &.{ bind, index, non_uniform });
+        // The properties: the kind and whether it is a UAV, then a texture's component type and count or a CBV's size.
+        const props_t = try e.structType("dx.types.ResourceProperties", &.{ e.t_i32, e.t_i32 });
+        const first: u32 = @as(u32, @backingInt(binding.kind)) | (if (binding.class == .uav) @as(u32, 0x1000) else 0);
+        const second: u32 = switch (binding.kind) {
+            .cbuffer => size,
+            .texture2d => if (elem) |t| @as(u32, @backingInt(t.comp)) | (@as(u32, t.n) << 8) else 0,
+            else => 0,
+        };
+        const props = try e.out.constAggregate(e.a, props_t, &.{ (try e.i32c(first)).index, (try e.i32c(second)).index });
+        const annotate = try e.dxop("dx.op.annotateHandle", handle, &.{ e.t_i32, handle, props_t }, .readnone);
+        return e.call(annotate, 216, &.{ bound, props });
     }
 
     /// The range id of sorted resource `i`: its position among its class's.
@@ -1138,6 +1191,65 @@ const Emitter = struct {
         return (if (rows == 2) @as(u32, 2) else 4) * @as(u32, @intCast(e.pool.sizeOf(elem)));
     }
 
+    /// What a run of scalars is read and written as: the 32-bit words of memory, a 64-bit scalar being two of them (low first).
+    const Words = struct { kinds: []const Kind, at: []const u32, wide: bool };
+
+    fn isWide(s: TypeId) bool {
+        return s == .i64 or s == .u64;
+    }
+
+    /// `scalars`, at the byte offsets `offs`, as words.
+    fn wordsOf(e: *Emitter, scalars: []const TypeId, offs: []const u32) Error!Words {
+        var n: usize = 0;
+        for (scalars) |s| n += if (isWide(s)) 2 else 1;
+        const kinds = try e.a.alloc(Kind, n);
+        const at = try e.a.alloc(u32, n);
+        var k: usize = 0;
+        for (scalars, offs) |s, off| {
+            kinds[k] = .of(s);
+            at[k] = off;
+            k += 1;
+            if (isWide(s)) {
+                kinds[k] = .i32;
+                at[k] = off + 4;
+                k += 1;
+            }
+        }
+        return .{ .kinds = kinds, .at = at, .wide = n != scalars.len };
+    }
+
+    /// The 64-bit scalars of `scalars` from their `words`, low word first: `lo | hi << 32`.
+    fn joinWords(e: *Emitter, scalars: []const TypeId, words: []const Value, out: []Value) Error!void {
+        const t = try e.tI64();
+        var k: usize = 0;
+        for (scalars, out) |s, *o| {
+            if (!isWide(s)) {
+                o.* = words[k];
+                k += 1;
+                continue;
+            }
+            const lo = try e.cast(.zext, words[k], t);
+            const hi = try e.cast(.zext, words[k + 1], t);
+            o.* = try e.binop(.@"or", lo, try e.binop(.shl, hi, try e.out.constInt(e.a, t, 32)));
+            k += 2;
+        }
+    }
+
+    /// The words of `vals`, the values of `scalars`: a 64-bit one is its low and its high word.
+    fn splitWords(e: *Emitter, scalars: []const TypeId, vals: []const Value) Error![]const Value {
+        var out: std.ArrayList(Value) = .empty;
+        for (scalars, vals) |s, v| {
+            if (!isWide(s)) {
+                try out.append(e.a, v);
+                continue;
+            }
+            const t = try e.tI64();
+            try out.append(e.a, try e.cast(.trunc, v, e.t_i32));
+            try out.append(e.a, try e.cast(.trunc, try e.binop(.lshr, v, try e.out.constInt(e.a, t, 32)), e.t_i32));
+        }
+        return out.items;
+    }
+
     /// The byte offset of each of `t`'s scalars (in `layout`'s order) from `base`.
     fn scalarOffsets(e: *Emitter, t: TypeId, base: u32, out: *std.ArrayList(u32)) Error!void {
         switch (e.pool.get(t)) {
@@ -1168,12 +1280,13 @@ const Emitter = struct {
         var offs: std.ArrayList(u32) = .empty;
         try e.scalarOffsets(p.type, 0, &offs);
         const l = try e.layout(p.type);
+        const words = try e.wordsOf(l.scalars, offs.items);
+        const loaded = if (words.wide) try e.a.alloc(Value, words.kinds.len) else out;
         const Row = struct { row: u32, kind: Kind, ret: Value };
         var rows: std.ArrayList(Row) = .empty;
         // The dynamic offset's rows, when it moves by whole rows.
         const dyn_rows: ?Value = if (o.dyn) |d| (if (o.dyn_align % 16 == 0) try e.binop(.lshr, d, try e.i32c(4)) else null) else null;
-        for (out, offs.items, l.scalars) |*v, off, s| {
-            const kind: Kind = .of(s);
+        for (loaded, words.at, words.kinds) |*v, off, kind| {
             const size = kind.size();
             if (o.dyn == null or dyn_rows != null) {
                 const at = o.konst + off;
@@ -1199,6 +1312,7 @@ const Emitter = struct {
                 v.* = try e.select(try e.cmp(.icmp_eq, col, try e.i32c(c)), cols[c], v.*);
             }
         }
+        if (words.wide) try e.joinWords(l.scalars, loaded, out);
     }
 
     /// Reads (`write` null, into `out`) or writes `p`'s pointee in raw buffer `handle`: an operation per run of up to four
@@ -1210,18 +1324,22 @@ const Emitter = struct {
         try e.scalarOffsets(p.type, 0, &offs);
         const l = try e.layout(p.type);
         const t_handle = try e.handleType();
+        // A 64-bit scalar is accessed as two words.
+        const words = try e.wordsOf(l.scalars, offs.items);
+        const loaded = if (words.wide and write == null) try e.a.alloc(Value, words.kinds.len) else out;
+        const stored: ?[]const Value = if (write) |w| (if (words.wide) try e.splitWords(l.scalars, w) else w) else null;
         var k: usize = 0;
-        while (k < out.len) {
-            const kind: Kind = .of(l.scalars[k]);
+        while (k < words.kinds.len) {
+            const kind: Kind = words.kinds[k];
             const size = kind.size();
             var n: usize = 1;
-            while (k + n < out.len and n < 4 and Kind.of(l.scalars[k + n]) == kind and offs.items[k + n] == offs.items[k] + size * n) n += 1;
+            while (k + n < words.kinds.len and n < 4 and words.kinds[k + n] == kind and words.at[k + n] == words.at[k] + size * n) n += 1;
             const t = try e.kindType(kind);
-            const at = try e.address(o, offs.items[k]);
+            const at = try e.address(o, words.at[k]);
             const undef = try e.out.undef(e.a, e.t_i32);
             // The components a store writes, or a raw load reads.
             const mask: u8 = (@as(u8, 1) << @intCast(n)) - 1;
-            if (write) |vals| {
+            if (stored) |vals| {
                 var args: [9]Value = .{ handle, at, undef, undefined, undefined, undefined, undefined, try e.out.constInt(e.a, e.t_i8, mask), undefined };
                 for (args[3..7], 0..) |*v, j| v.* = if (j < n) vals[k + j] else try e.out.undef(e.a, t);
                 if (kind == .f16) {
@@ -1241,10 +1359,11 @@ const Emitter = struct {
                     const f = try e.dxop(if (kind == .f32) "dx.op.bufferLoad.f32" else "dx.op.bufferLoad.i32", try e.resRetOf(kind), &.{ e.t_i32, t_handle, e.t_i32, e.t_i32 }, .readonly);
                     break :blk try e.call(f, 68, &.{ handle, at, undef });
                 };
-                for (out[k..][0..n], 0..) |*v, j| v.* = try e.extract(ret, @intCast(j));
+                for (loaded[k..][0..n], 0..) |*v, j| v.* = try e.extract(ret, @intCast(j));
             }
             k += n;
         }
+        if (words.wide and write == null) try e.joinWords(l.scalars, loaded, out);
     }
 
     /// `getDimensions` of `handle` at mip level `level` (undef for a buffer).
@@ -1775,28 +1894,40 @@ const Emitter = struct {
         const from = e.pool.scalarOf(from_t).?;
         const to = e.pool.scalarOf(to_t).?;
         const out = try e.a.alloc(Value, xs.len);
+        const signed_from = from == .i32 or from == .i64;
         for (out, xs) |*o, x| o.* = switch (to) {
             .f32 => switch (from) {
-                .i32 => try e.cast(.sitofp, x, e.t_f32),
-                .u32 => try e.cast(.uitofp, x, e.t_f32),
+                .i32, .i64 => try e.cast(.sitofp, x, e.t_f32),
+                .u32, .u64 => try e.cast(.uitofp, x, e.t_f32),
                 .f16 => try e.cast(.fpext, x, e.t_f32),
                 else => try e.select(x, try e.f32c(1), try e.f32c(0)),
             },
             .f16 => switch (from) {
-                .i32 => try e.cast(.sitofp, x, try e.tHalf()),
-                .u32 => try e.cast(.uitofp, x, try e.tHalf()),
+                .i32, .i64 => try e.cast(.sitofp, x, try e.tHalf()),
+                .u32, .u64 => try e.cast(.uitofp, x, try e.tHalf()),
                 .f32 => try e.cast(.fptrunc, x, try e.tHalf()),
                 else => try e.select(x, try e.f16c(1), try e.f16c(0)),
             },
-            .bool => if (e.pool.isFloat(from)) try e.cmp(.fcmp_une, x, try e.floatLike(x, 0)) else try e.cmp(.icmp_ne, x, try e.i32c(0)),
+            .bool => if (e.pool.isFloat(from)) try e.cmp(.fcmp_une, x, try e.floatLike(x, 0)) else try e.cmp(.icmp_ne, x, try e.intLike(x, 0)),
+            // i64 or u64: widened from the 32-bit integers by sign for an `i32` and by zeros for the rest, the same bits from the
+            // other 64-bit type.
+            .i64, .u64 => switch (from) {
+                .f32 => try e.cast(if (to == .i64) .fptosi else .fptoui, x, try e.tI64()),
+                .bool => try e.cast(.zext, x, try e.tI64()),
+                .i32 => try e.cast(.sext, x, try e.tI64()),
+                .u32 => try e.cast(.zext, x, try e.tI64()),
+                else => x,
+            },
             // i32 or u32, from anything but f16, which lowering converts to f32 first.
             else => switch (from) {
                 .f32 => try e.cast(if (to == .i32) .fptosi else .fptoui, x, e.t_i32),
                 .bool => try e.cast(.zext, x, e.t_i32),
+                .i64, .u64 => try e.cast(.trunc, x, e.t_i32),
                 // The other integer type: the same bits.
                 else => x,
             },
         };
+        _ = signed_from;
         return out;
     }
 
@@ -1804,9 +1935,9 @@ const Emitter = struct {
         const s = e.pool.scalarOf(t).?;
         const out = try e.a.alloc(Value, xs.len);
         for (out, xs) |*o, x| o.* = switch (op) {
-            .neg => if (e.pool.isFloat(s)) try e.binop(.sub, try e.floatLike(x, -0.0), x) else try e.binop(.sub, try e.i32c(0), x),
+            .neg => if (e.pool.isFloat(s)) try e.binop(.sub, try e.floatLike(x, -0.0), x) else try e.binop(.sub, try e.intLike(x, 0), x),
             .not => try e.binop(.xor, x, try e.boolc(true)),
-            .complement => try e.binop(.xor, x, try e.i32c(0xffff_ffff)),
+            .complement => try e.binop(.xor, x, try e.intLike(x, std.math.maxInt(u64))),
         };
         return out;
     }
@@ -1826,8 +1957,14 @@ const Emitter = struct {
         return out;
     }
 
+    /// The `u32` shift amount `y` as the type of the shifted scalar `s`: widened for a 64-bit one.
+    fn shiftAmount(e: *Emitter, s: TypeId, y: Value) Error!Value {
+        if (s != .i64 and s != .u64) return y;
+        return e.cast(.zext, y, try e.tI64());
+    }
+
     fn scalarBinary(e: *Emitter, op: ir.BinaryOp, s: TypeId, x: Value, y: Value) Error!Value {
-        const signed = s == .i32;
+        const signed = s == .i32 or s == .i64;
         if (e.pool.isFloat(s)) {
             // The float writes of the binary operators share their integer codes; bitwise operators and shifts take no floats.
             const code: ?llvm.BinOp = switch (op) {
@@ -1857,8 +1994,9 @@ const Emitter = struct {
             .bit_and => e.binop(.@"and", x, y),
             .bit_or => e.binop(.@"or", x, y),
             .bit_xor => e.binop(.xor, x, y),
-            .shl => e.binop(.shl, x, y),
-            .shr => e.binop(if (signed) .ashr else .lshr, x, y),
+            // A shift amount is a `u32`; LLVM wants the shifted type's width.
+            .shl => e.binop(.shl, x, try e.shiftAmount(s, y)),
+            .shr => e.binop(if (signed) .ashr else .lshr, x, try e.shiftAmount(s, y)),
             .eq => e.cmp(.icmp_eq, x, y),
             .ne => e.cmp(.icmp_ne, x, y),
             .lt => e.cmp(if (signed) .icmp_slt else .icmp_ult, x, y),
@@ -1927,14 +2065,19 @@ const Emitter = struct {
     /// `atomicCompareExchange` (79) on its handle at the byte offset. A load is an `or` of zero and a store an exchange, as HLSL
     /// (and Tint) have them.
     fn atomic(e: *Emitter, frame: *const Frame, op: ir.AtomicOp, p: Ptr, args: []const InstId) Error!?Value {
-        const unsigned = e.pool.get(p.type).atomic == .u32;
-        const zero = try e.i32c(0);
+        const elem = e.pool.get(p.type).atomic;
+        const unsigned = elem == .u32 or elem == .u64;
+        const wide = elem == .i64 or elem == .u64;
+        const t = if (wide) try e.tI64() else e.t_i32;
+        const width: []const u8 = if (wide) "i64" else "i32";
+        const zero = try e.out.constInt(e.a, t, 0);
         const first: ?Value = if (args.len > 0) valsOf(frame, args[0])[0] else null;
         switch (p.root.kind) {
             .memory => |leaves| {
+                if (wide) e.int64_shared_atomics = true;
                 const at = try e.memAt(p, leaves, 0);
                 if (op == .compare_exchange) {
-                    const pair = try e.structType(llvm.cmpxchg_struct_name, &.{ e.t_i32, e.t_bool });
+                    const pair = try e.structType(if (wide) llvm.cmpxchg_struct_name_i64 else llvm.cmpxchg_struct_name, &.{ t, e.t_bool });
                     const swapped = try e.add(.{ .cmpxchg = .{ .ptr = at, .cmp = first.?, .new = valsOf(frame, args[1])[0] } }, pair);
                     return try e.extract(swapped, 0);
                 }
@@ -1950,17 +2093,21 @@ const Emitter = struct {
                     .bit_xor => .xor,
                     .compare_exchange => unreachable, // above
                 };
-                const old = try e.add(.{ .atomicrmw = .{ .code = code, .ptr = at, .value = first orelse zero } }, e.t_i32);
+                const old = try e.add(.{ .atomicrmw = .{ .code = code, .ptr = at, .value = first orelse zero } }, t);
                 return if (op == .store) null else old;
             },
             else => {
                 const handle = p.root.kind.buffer.handle;
+                if (wide) for (e.res.items) |*r| {
+                    // The resource the handle is of: `PSV0` says an atomic of 64 bits touches it.
+                    if (r.slot != null and @intFromPtr(r.slot.?) == @intFromPtr(&p.root.kind.buffer.handle)) r.binding.atomic64 = true;
+                };
                 const o = try e.bufferOffset(p);
                 const at = try e.address(o, 0);
                 const undef = try e.out.undef(e.a, e.t_i32);
                 const t_handle = try e.handleType();
                 if (op == .compare_exchange) {
-                    const f = try e.dxop("dx.op.atomicCompareExchange.i32", e.t_i32, &.{ e.t_i32, t_handle, e.t_i32, e.t_i32, e.t_i32, e.t_i32, e.t_i32 }, .write);
+                    const f = try e.dxop(try std.fmt.allocPrint(e.a, "dx.op.atomicCompareExchange.{s}", .{width}), t, &.{ e.t_i32, t_handle, e.t_i32, e.t_i32, e.t_i32, t, t }, .write);
                     return try e.call(f, 79, &.{ handle, at, undef, undef, first.?, valsOf(frame, args[1])[0] });
                 }
                 const code: u32 = switch (op) {
@@ -1978,7 +2125,7 @@ const Emitter = struct {
                     .sub => try e.binop(.sub, zero, first.?),
                     else => first.?,
                 };
-                const f = try e.dxop("dx.op.atomicBinOp.i32", e.t_i32, &.{ e.t_i32, t_handle, e.t_i32, e.t_i32, e.t_i32, e.t_i32, e.t_i32 }, .write);
+                const f = try e.dxop(try std.fmt.allocPrint(e.a, "dx.op.atomicBinOp.{s}", .{width}), t, &.{ e.t_i32, t_handle, e.t_i32, e.t_i32, e.t_i32, e.t_i32, t }, .write);
                 const old = try e.call(f, 78, &.{ handle, try e.i32c(code), at, undef, undef, operand });
                 return if (op == .store) null else old;
             },
@@ -2133,7 +2280,7 @@ const Emitter = struct {
             o.* = switch (f) {
                 .abs => switch (s) {
                     .f32, .f16 => try e.unaryF(6, x),
-                    .i32 => try e.binaryOp(37, x, try e.binop(.sub, try e.i32c(0), x)),
+                    .i32, .i64 => try e.binaryOp(37, x, try e.binop(.sub, try e.intLike(x, 0), x)),
                     else => x,
                 },
                 .min, .max => try e.minMax(f == .min, s, x, arg(frame, args, 1, k)),
@@ -2177,7 +2324,7 @@ const Emitter = struct {
     fn minMax(e: *Emitter, min: bool, s: TypeId, x: Value, y: Value) Error!Value {
         const code: u32 = switch (s) {
             .f32, .f16 => if (min) 36 else 35,
-            .i32 => if (min) 38 else 37,
+            .i32, .i64 => if (min) 38 else 37,
             else => if (min) 40 else 39,
         };
         return e.binaryOp(code, x, y);
@@ -2298,7 +2445,9 @@ const Emitter = struct {
         // a constant that went unused) is no use of them.
         e.out.native_16bit = e.out.usesHalf();
         const native16 = e.out.native_16bit;
-        const sm = if (native16) shader_model_16bit else shader_model;
+        var sm = if (native16) shader_model_16bit else shader_model;
+        // 64-bit atomics are shader model 6.6's.
+        if (e.int64_atomics) sm = shader_model_int64_atomics;
         const dxil_version: container.Version = .{ .major = 1, .minor = sm.minor };
         try e.out.namedNode(a, "dx.version", &.{try e.mdNode(&.{ try e.mdInt(e.t_i32, dxil_version.major), try e.mdInt(e.t_i32, dxil_version.minor) })});
         try e.out.namedNode(a, "dx.valver", &.{try e.mdNode(&.{ try e.mdInt(e.t_i32, valver.major), try e.mdInt(e.t_i32, valver.minor) })});
@@ -2331,6 +2480,16 @@ const Emitter = struct {
         if (e.wave_ops) {
             flags |= 0x8_0000;
             features |= 0x4000;
+        }
+        // `Int64Ops` (the flag is bit 20, the feature `0x8000`), and for atomics on a group-shared 64-bit integer `AtomicInt64OnGroupShared`
+        // (bit 28) and its feature.
+        if (e.out.usesInt64()) {
+            flags |= 0x10_0000;
+            features |= 0x8000;
+        }
+        if (e.int64_shared_atomics) {
+            flags |= 0x1000_0000;
+            features |= 0x80_0000;
         }
         var props: std.ArrayList(?u32) = .empty;
         if (flags != 0) try props.appendSlice(a, &.{ try e.mdInt(e.t_i32, 0), try e.mdInt(try e.out.int(a, 64), flags) });

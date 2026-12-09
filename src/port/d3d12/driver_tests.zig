@@ -622,6 +622,9 @@ fn report(a: *const @import("adapter.zig").Adapter, d: *const d3d_device.Device)
     var o1: dc.D3D12_FEATURE_DATA_D3D12_OPTIONS1 = .{};
     _ = d3d.invoke(d.device, "CheckFeatureSupport", .{ dc.D3D12_FEATURE_D3D12_OPTIONS1, @as(?*anyopaque, @ptrCast(&o1)), @as(dc.UINT, @sizeOf(@TypeOf(o1))) });
     p("  typed UAV load of additional formats {}, ROVs {}, wave ops {} (lanes {d}-{d}), int64 {}\n", .{ o.TypedUAVLoadAdditionalFormats != 0, o.ROVsSupported != 0, o1.WaveOps != 0, o1.WaveLaneCountMin, o1.WaveLaneCountMax, o1.Int64ShaderOps != 0 });
+    var o9: dc.D3D12_FEATURE_DATA_D3D12_OPTIONS9 = .{};
+    _ = d3d.invoke(d.device, "CheckFeatureSupport", .{ dc.D3D12_FEATURE_D3D12_OPTIONS9, @as(?*anyopaque, @ptrCast(&o9)), @as(dc.UINT, @sizeOf(@TypeOf(o9))) });
+    p("  64-bit atomics on group-shared memory {}, on typed resources {}\n", .{ o9.AtomicInt64OnGroupSharedSupported != 0, o9.AtomicInt64OnTypedResourceSupported != 0 });
     const formats = [_]struct { []const u8, dc.DXGI_FORMAT }{
         .{ "R8G8B8A8_UNORM", dc.DXGI_FORMAT_R8G8B8A8_UNORM },         .{ "B8G8R8A8_UNORM", dc.DXGI_FORMAT_B8G8R8A8_UNORM },
         .{ "R16G16B16A16_FLOAT", dc.DXGI_FORMAT_R16G16B16A16_FLOAT }, .{ "R32G32B32A32_FLOAT", dc.DXGI_FORMAT_R32G32B32A32_FLOAT },
@@ -634,4 +637,22 @@ fn report(a: *const @import("adapter.zig").Adapter, d: *const d3d_device.Device)
         _ = d3d.invoke(d.device, "CheckFeatureSupport", .{ dc.D3D12_FEATURE_FORMAT_SUPPORT, @as(?*anyopaque, @ptrCast(&fs)), @as(dc.UINT, @sizeOf(@TypeOf(fs))) });
         p("  {s}: support1 0x{x:0>8} support2 0x{x:0>8}\n", .{ f[0], fs.Support1, fs.Support2 });
     }
+}
+
+test "64-bit integer operations are read from D3D12_OPTIONS1 and the 64-bit atomics from D3D12_OPTIONS9 and the shader model" {
+    fake.reset(.{ .adapters = &.{
+        .{ .name = "wide" },
+        .{ .name = "no int64", .int64_ops = false },
+        .{ .name = "no shared atomics", .atomic_int64_group_shared = false },
+        .{ .name = "sm 6.5", .shader_model = dc.D3D_SHADER_MODEL_6_5 },
+    } });
+    const inst = try newInstance(.{});
+    const ar = request(inst, d3d12_only);
+    try t.expect(inst.adapters[0].d3d12.features().contains(.shader_int64) and inst.adapters[0].d3d12.features().contains(.shader_int64_atomics));
+    try t.expect(!inst.adapters[1].d3d12.features().contains(.shader_int64) and !inst.adapters[1].d3d12.features().contains(.shader_int64_atomics));
+    try t.expect(inst.adapters[2].d3d12.features().contains(.shader_int64) and !inst.adapters[2].d3d12.features().contains(.shader_int64_atomics));
+    try t.expect(inst.adapters[3].d3d12.features().contains(.shader_int64) and !inst.adapters[3].d3d12.features().contains(.shader_int64_atomics));
+    object.release(ar.adapterPtr());
+    inst.releasePublic();
+    try fake.expectNothingLive();
 }

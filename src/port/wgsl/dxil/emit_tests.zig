@@ -773,7 +773,8 @@ fn expectedBindings(a: Allocator, m: *const wgsl.ir.Module, ep: ?wgsl.ir.EntryPo
                 else => |st| .{ if (st.texture_storage.access == .read) .srv else .uav, .texture2d },
             },
         };
-        try out.append(a, .{ .class = class, .kind = kind, .space = b.group, .register = b.binding, .count = count });
+        // A storage buffer that holds a 64-bit atomic is touched by one (`PSV0`'s `UsedByAtomic64`).
+        try out.append(a, .{ .class = class, .kind = kind, .space = b.group, .register = b.binding, .count = count, .atomic64 = gl.space == .storage and m.types.holdsInt64Atomic(gl.type) });
     }
     std.mem.sort(resources.Binding, out.items, {}, struct {
         fn lessThan(_: void, x: resources.Binding, y: resources.Binding) bool {
@@ -1637,4 +1638,229 @@ test "atomics in group-shared memory are atomicrmw and cmpxchg, sequentially con
         "cmpxchg i32 addrspace(3)* @w, i32 1, i32 2 seq_cst seq_cst",
         "extractvalue",
     });
+}
+
+test "an entry point that uses 64-bit integers has the Int64Ops flag and SFI0 feature; the others stay as they are" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const list = try emitAll(arena.allocator(),
+        \\enable wgz_shader_int64;
+        \\var<private> p: u64 = 5lu;
+        \\const folded = 7lu;
+        \\@compute @workgroup_size(1) fn wide(@builtin(local_invocation_index) i: u32) { p = p * 3lu + u64(i); }
+        \\@compute @workgroup_size(1) fn plain(@builtin(local_invocation_index) i: u32) { let x = i + u32(folded); }
+    );
+    try std.testing.expectEqual(@as(usize, 2), list.len);
+    // 64-bit integers need no more than shader model 6.0.
+    const w = try program(list[0]);
+    try std.testing.expectEqual(container.Version{ .major = 6, .minor = 0 }, w.model);
+    try expectLines(list[0].listing, &.{ "mul i64 5, 3", "zext i32 %", " to i64", "add i64 %" });
+    try std.testing.expectEqual(@as(u64, 0x10_0000), (try flags(list[0])).shader & 0x10_0000);
+    try std.testing.expectEqual(@as(u64, 0x8000), (try flags(list[0])).features & 0x8000);
+    // The constant folded into a u32, so this entry point has no i64.
+    try expectNoLines(list[1].listing, &.{"i64"});
+    try std.testing.expectEqual(@as(u64, 0), (try flags(list[1])).shader & 0x10_0000);
+    try std.testing.expectEqual(@as(u64, 0), (try flags(list[1])).features & 0x8000);
+}
+
+test "64-bit integer conversions: sext and zext widen, trunc narrows, the float ones take the 64-bit type" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const e = try emitOne(arena.allocator(),
+        \\enable wgz_shader_int64;
+        \\@fragment fn fs(@location(0) x: f32, @location(1) @interpolate(flat) i: i32, @location(2) @interpolate(flat) u: u32) -> @location(0) vec4f {
+        \\    let a = i64(i) + i64(u) + i64(x > 0.0) + i64(x);
+        \\    let b = u64(i) + u64(u) + u64(x);
+        \\    let c = f32(a) + f32(b);
+        \\    let d = i32(a) + i32(b) + i32(u32(a) + u32(b));
+        \\    return vec4f(c, f32(d), f32(bool(a)), f32(i64(b) == a));
+        \\}
+    );
+    try expectLines(e.listing, &.{
+        "sext i32 %",     " to i64",      "zext i32 %",   "zext i1 %",   "fptosi float %", " to i64",
+        "fptoui float %", "sitofp i64 %", "uitofp i64 %", "trunc i64 %", " to i32",        "icmp ne i64 %",
+    });
+}
+
+test "64-bit integer operators: i64 instructions, shifts by an amount widened to 64 bits" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const e = try emitOne(arena.allocator(),
+        \\enable wgz_shader_int64;
+        \\@group(0) @binding(0) var<storage, read_write> o: array<u32, 2>;
+        \\@compute @workgroup_size(1) fn main(@builtin(local_invocation_index) s: u32) {
+        \\  var x = i64(s) - 3li;
+        \\  var p = u64(s) + 7lu;
+        \\  x = x / (x | 1li) % 5li;
+        \\  p = p / (p | 1lu) % 5lu;
+        \\  x = (x << s) >> s;
+        \\  p = (p << s) >> s;
+        \\  x = -x ^ (~x & x);
+        \\  o[0] = u32(x < 3li) + u32(p >= 4lu) + u32(x != 1li) + u32(p == 2lu) + u32(p > 1lu);
+        \\}
+    );
+    try expectLines(e.listing, &.{
+        "sdiv i64 %",   "udiv i64 %", "srem i64 %", "urem i64 %",     "shl i64 %",      "ashr i64 %",    "lshr i64 %",
+        "sub i64 0, %", "xor i64 %",  ", -1",       "icmp slt i64 %", "icmp uge i64 %", "icmp ne i64 %", "icmp ugt i64 %",
+        "and i32 %",    ", 63",
+    });
+}
+
+test "64-bit integer built-in functions: the dx.op binary overloads on i64, abs as a maximum with the negation" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const e = try emitOne(arena.allocator(),
+        \\enable wgz_shader_int64;
+        \\@group(0) @binding(0) var<storage, read_write> o: array<u32, 2>;
+        \\@compute @workgroup_size(1) fn main(@builtin(local_invocation_index) s: u32) {
+        \\  let x = i64(s) - 3li;
+        \\  let p = u64(s);
+        \\  let a = abs(x) + min(x, 3li) + max(x, 4li) + clamp(x, -1li, 1li);
+        \\  let b = min(p, 3lu) + max(p, 4lu) + clamp(p, 1lu, 2lu) + select(p, 8lu, s > 1u);
+        \\  o[0] = u32(a) + u32(b) + u32(dot(vec2<u64>(p, p), vec2<u64>(p, 1lu)));
+        \\}
+    );
+    try expectLines(e.listing, &.{
+        "@dx.op.binary.i64(i32 37,", "@dx.op.binary.i64(i32 38,", "@dx.op.binary.i64(i32 39,", "@dx.op.binary.i64(i32 40,",
+        "select i1 %",               "mul i64 %",
+    });
+}
+
+test "64-bit integers in a storage buffer are two 32-bit words, low first, joined by shifts and ors" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const e = try emitOne(arena.allocator(),
+        \\enable wgz_shader_int64;
+        \\struct S { a: u32, b: u64, c: vec2<i64> }
+        \\@group(0) @binding(0) var<storage, read_write> s: S;
+        \\@compute @workgroup_size(1) fn main() {
+        \\  s.b = s.b + 1lu;
+        \\  s.c = s.c + vec2<i64>(1li, 2li);
+        \\}
+    );
+    // The words of b at 8 and 12, of c at 16 to 31: loaded and stored with the 32-bit operations.
+    try expectLines(e.listing, &.{
+        "@dx.op.bufferLoad.i32(i32 68,", "i32 8,",      "i32 16,",                        "zext i32 %", "shl i64 %", "or i64 %",
+        "lshr i64 %",                    "trunc i64 %", "@dx.op.bufferStore.i32(i32 69,",
+    });
+    try expectNoLines(e.listing, &.{ "rawBufferLoad.i64", "bufferLoad.i64", "bufferStore.i64" });
+}
+
+test "64-bit integers in a uniform buffer are two words of a row, joined" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const e = try emitOne(arena.allocator(),
+        \\enable wgz_shader_int64;
+        \\struct U { a: u32, b: u64, c: vec2<u64> }
+        \\@group(0) @binding(0) var<uniform> u: U;
+        \\@group(0) @binding(1) var<storage, read_write> o: array<u32, 2>;
+        \\@compute @workgroup_size(1) fn main() { o[0] = u32(u.b + u.c.y); }
+    );
+    try expectLines(e.listing, &.{ "@dx.op.cbufferLoadLegacy.i32(i32 59,", "zext i32 %", "shl i64 %", "or i64 %" });
+}
+
+test "64-bit integers in private and group-shared memory are i64 allocas and globals, aligned to 8" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const e = try emitOne(arena.allocator(),
+        \\enable wgz_shader_int64;
+        \\var<workgroup> w: array<u64, 4>;
+        \\@group(0) @binding(0) var<storage, read_write> o: array<u32, 2>;
+        \\@compute @workgroup_size(4) fn main(@builtin(local_invocation_index) i: u32) {
+        \\  var l: array<i64, 3>;
+        \\  l[i % 3u] = i64(i);
+        \\  w[i] = u64(l[2]);
+        \\  workgroupBarrier();
+        \\  o[0] = u32(w[(i + 1u) % 4u] + u64(l[0]));
+        \\}
+    );
+    try expectLines(e.listing, &.{ "alloca [3 x i64]", "[4 x i64] addrspace(3)*" });
+    var m = e.module;
+    try std.testing.expectEqual(@as(u32, 8), llvm.alignOf(&m, try m.int(arena.allocator(), 64)));
+}
+
+test "atomics on 64-bit integers: atomicBinOp.i64 on a storage buffer, atomicrmw and cmpxchg i64 in group-shared memory, shader model 6.6" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const e = try emitOne(a,
+        \\enable wgz_shader_int64, wgz_shader_int64_atomics;
+        \\struct S { a: atomic<u64>, b: array<atomic<i64>, 2> }
+        \\@group(0) @binding(0) var<storage, read_write> s: S;
+        \\var<workgroup> w: atomic<u64>;
+        \\var<workgroup> v: array<atomic<i64>, 4>;
+        \\@compute @workgroup_size(4) fn main(@builtin(local_invocation_index) i: u32) {
+        \\  atomicStore(&s.a, 1lu);
+        \\  let a = atomicLoad(&s.a) + atomicAdd(&s.a, 1lu) + atomicSub(&s.a, 2lu) + atomicMax(&s.a, 3lu) + atomicMin(&s.a, 3lu);
+        \\  let b = atomicAnd(&s.a, 3lu) + atomicOr(&s.a, 3lu) + atomicXor(&s.a, 3lu) + atomicExchange(&s.a, 3lu);
+        \\  let c = atomicMax(&s.b[1], -1li) + atomicMin(&s.b[0], -1li);
+        \\  let d = atomicCompareExchangeWeak(&s.a, 1lu, 2lu);
+        \\  atomicStore(&w, 1lu);
+        \\  let f = atomicLoad(&w) + atomicAdd(&w, 1lu) + atomicSub(&w, 1lu) + atomicMax(&w, 2lu) + atomicMin(&w, 2lu);
+        \\  let g = atomicAnd(&w, 3lu) + atomicOr(&w, 3lu) + atomicXor(&w, 3lu) + atomicExchange(&w, 3lu);
+        \\  let h = atomicMax(&v[i], -1li) + atomicMin(&v[i], -1li);
+        \\  let j = atomicCompareExchangeWeak(&w, 1lu, 2lu);
+        \\  atomicStore(&s.a, a + b + u64(c) + d.old_value + f + g + u64(h) + j.old_value);
+        \\}
+    );
+    try expectLines(e.listing, &.{
+        "@dx.op.atomicBinOp.i64(i32 78, %dx.types.Handle %1, i32 8,",    "@dx.op.atomicBinOp.i64(i32 78, %dx.types.Handle %1, i32 2,",
+        "@dx.op.atomicBinOp.i64(i32 78, %dx.types.Handle %1, i32 7,",    "@dx.op.atomicBinOp.i64(i32 78, %dx.types.Handle %1, i32 5,",
+        "@dx.op.atomicCompareExchange.i64(i32 79, %dx.types.Handle %1,", "sub i64 0, 2",
+        "atomicrmw xchg i64 addrspace(3)* @w, i64 1 seq_cst",            "atomicrmw umax i64 addrspace(3)* @w, i64 2 seq_cst",
+        "atomicrmw max i64 addrspace(3)*",                               "cmpxchg i64 addrspace(3)* @w, i64 1, i64 2 seq_cst seq_cst",
+    });
+    const p = try program(e);
+    try std.testing.expectEqual(container.Version{ .major = 6, .minor = 6 }, p.model);
+    try std.testing.expectEqual(container.Version{ .major = 1, .minor = 6 }, p.dxil);
+    // Int64Ops and AtomicInt64OnGroupShared; the group-shared 64-bit atomics' feature in SFI0.
+    try std.testing.expectEqual(@as(u64, 0x1010_0000), (try flags(e)).shader & 0x1010_0000);
+    try std.testing.expectEqual(@as(u64, 0x80_8000), (try flags(e)).features & 0x80_8000);
+}
+
+test "at shader model 6.6 every handle is made by binding and annotated with its properties, never by CreateHandle" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source = for (cases.all) |case| {
+        if (std.mem.eql(u8, case.phase, "lower") and std.mem.eql(u8, case.name, "int64_atomics_resources")) break case.text;
+    } else return error.TestUnexpectedResult;
+    const e = try emitOne(a, source);
+    const p = try program(e);
+    try std.testing.expectEqual(container.Version{ .major = 6, .minor = 6 }, p.model);
+    try expectNoLines(e.listing, &.{"@dx.op.createHandle("});
+    // Each resource: its register range and class, then its kind (a UAV adds 0x1000), a texture's component type and count (f32 is
+    // 9, four channels 1033) or a CBV's size.
+    try expectLines(e.listing, &.{
+        "@dx.op.createHandleFromBinding(i32 217, %dx.types.ResBind [i32 0, i32 0, i32 0, i8 2], i32 0, i1 false)",
+        "%dx.types.ResourceProperties [i32 13, i32 16]",
+        "%dx.types.ResBind [i32 1, i32 1, i32 0, i8 1], i32 1, i1 false)",
+        "%dx.types.ResourceProperties [i32 4107, i32 0]",
+        "%dx.types.ResBind [i32 2, i32 2, i32 0, i8 0], i32 2, i1 false)",
+        "%dx.types.ResourceProperties [i32 2, i32 1033]",
+        "%dx.types.ResBind [i32 3, i32 3, i32 0, i8 3], i32 3, i1 false)",
+        "%dx.types.ResourceProperties [i32 14, i32 0]",
+        "%dx.types.ResBind [i32 4, i32 4, i32 0, i8 1], i32 4, i1 false)",
+        "%dx.types.ResourceProperties [i32 4098, i32 1033]",
+        "%dx.types.ResBind [i32 7, i32 7, i32 0, i8 0], i32 7, i1 false)",
+        "%dx.types.ResourceProperties [i32 11, i32 0]",
+        // The binding array: its registers 5 and 6, the element picked at run time.
+        "%dx.types.ResBind [i32 5, i32 6, i32 0, i8 0], i32 %",
+        "@dx.op.annotateHandle(i32 216,",
+    });
+    // The UAV the atomic touches says so in PSV0.
+    var atomic_uavs: usize = 0;
+    for (try bindings(a, e)) |b| atomic_uavs += @intFromBool(b.atomic64);
+    try std.testing.expectEqual(@as(usize, 1), atomic_uavs);
+}
+
+test "64-bit integers convert to f16 by sitofp and uitofp, as the 32-bit ones do" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const e = try emitOne(arena.allocator(),
+        \\enable wgz_shader_int64;
+        \\enable f16;
+        \\fn f(x: i64, y: u64) -> f16 { return f16(x) + f16(y); }
+    );
+    try expectLines(e.listing, &.{ "sitofp i64 0 to half", "uitofp i64 0 to half" });
 }

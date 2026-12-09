@@ -475,7 +475,7 @@ const FnDecoder = struct {
                 const i1_t = try f.boolType();
                 var result: ?TypeId = null;
                 for (m.types.items, 0..) |t, k| {
-                    if (t == .@"struct" and t.@"struct".elems.len == 2 and t.@"struct".elems[0] == cmp.type and t.@"struct".elems[1] == i1_t and std.mem.eql(u8, t.@"struct".name, llvm.cmpxchg_struct_name)) result = @intCast(k);
+                    if (t == .@"struct" and t.@"struct".elems.len == 2 and t.@"struct".elems[0] == cmp.type and t.@"struct".elems[1] == i1_t and (std.mem.eql(u8, t.@"struct".name, llvm.cmpxchg_struct_name) or std.mem.eql(u8, t.@"struct".name, llvm.cmpxchg_struct_name_i64))) result = @intCast(k);
                 }
                 break :blk .{ .op = .{ .cmpxchg = .{ .ptr = p.value, .cmp = cmp.value, .new = new } }, .type = result orelse return error.Unsupported };
             },
